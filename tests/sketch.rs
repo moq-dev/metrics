@@ -215,3 +215,154 @@ fn from_parts_rejects_negative_zero_thresholds() {
             .is_none()
     );
 }
+
+fn from_counts(
+    offset: i32,
+    positive: &[u64],
+    negative: &[u64],
+    zeros: u64,
+    count: u64,
+) -> Option<ExpHistogram> {
+    ExpHistogram::from_parts(
+        0,
+        160,
+        finite(0.0),
+        zeros,
+        offset,
+        positive,
+        offset,
+        negative,
+        count,
+        0.0,
+        None,
+        None,
+    )
+}
+
+#[test]
+fn imported_counts_must_add_up_without_saturation() {
+    let limit = u64::MAX;
+    for (positive, negative, zeros) in [
+        (&[limit, 1][..], &[][..], 0),
+        (&[], &[1, limit], 0),
+        (&[limit], &[1], 0),
+        (&[limit], &[], 1),
+        (&[limit - 1], &[], 0),
+    ] {
+        assert!(from_counts(0, positive, negative, zeros, limit).is_none());
+    }
+    let mut full = from_counts(0, &[limit - 2], &[1], 1, limit).unwrap();
+    assert_eq!(full.positive_count(), limit - 2);
+    assert!(!full.observe(finite(1.0), 1));
+    assert_eq!(full.count(), limit);
+}
+
+#[test]
+fn imported_bucket_ranges_need_a_representable_exclusive_end() {
+    let end = i32::MAX;
+    assert!(from_counts(end, &[], &[], 0, 0).is_some());
+    assert!(from_counts(end, &[1], &[], 0, 1).is_none());
+    assert!(from_counts(end, &[], &[1], 0, 1).is_none());
+    assert!(from_counts(end - 1, &[0, 1], &[], 0, 1).is_none());
+    assert!(from_counts(end - 1, &[], &[1, 0], 0, 1).is_none());
+    for offset in [i32::MIN, end - 2] {
+        let mut both = from_counts(offset, &[1, 2], &[3, 4], 1, 11).unwrap();
+        assert_eq!(both.positive_offset(), offset);
+        assert_eq!(both.negative_offset(), offset);
+        assert_eq!(both.positive_bucket(1), 2);
+        assert_eq!(both.negative_bucket(1), 4);
+        assert!(!both.observe(finite(1.0), 1));
+        assert_eq!(both.count(), 11);
+        assert_eq!(both.scale(), 0);
+    }
+
+    // Exercise the final legal slot through merge, including its span calculation.
+    let mut both = from_counts(end - 2, &[1, 2], &[3, 4], 1, 11).unwrap();
+    assert!(both.merge(&from_counts(end - 1, &[2], &[3], 0, 5).unwrap()));
+    assert_eq!(both.positive_bucket(1), 4);
+    assert_eq!(both.negative_bucket(1), 7);
+    assert_eq!(both.count(), 16);
+}
+
+#[test]
+fn weighted_ranks_cross_empty_buckets_and_zero_in_order() {
+    // Count minus one is a power of two so each q maps exactly to its rank.
+    let h = from_counts(-1, &[2, 0, 1], &[1, 0, 3], 2, 9).unwrap();
+    let mut previous = f64::NEG_INFINITY;
+    for (rank, (low, high)) in [
+        (-4.0, -2.0),
+        (-4.0, -2.0),
+        (-4.0, -2.0),
+        (-1.0, -0.5),
+        (0.0, 0.0),
+        (0.0, 0.0),
+        (0.5, 1.0),
+        (0.5, 1.0),
+        (2.0, 4.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let got = h.quantile(finite(rank as f64 / 8.0)).unwrap().get();
+        assert!((low..=high).contains(&got), "rank {rank} gave {got}");
+        assert!(got >= previous);
+        previous = got;
+    }
+}
+
+#[test]
+fn folding_can_transfer_the_last_available_count_to_zero() {
+    let mut full = from_counts(-1, &[u64::MAX - 3], &[2], 1, u64::MAX).unwrap();
+    let threshold = make_histogram(0, 160)
+        .with_zero_threshold(finite(1.0))
+        .unwrap();
+    assert!(full.merge(&threshold));
+    assert_eq!(full.zero_count(), u64::MAX);
+    assert_eq!(full.positive_count(), 0);
+    assert_eq!(full.negative_count(), 0);
+
+    let old = from_counts(-1, &[], &[], 1, 1).unwrap();
+    let current = from_counts(-1, &[1], &[], 0, 1)
+        .unwrap()
+        .with_zero_threshold(finite(1.0))
+        .unwrap();
+    assert!(current.sub_delta(&old).is_none());
+    assert!(old.sub_delta(&current).is_some());
+}
+
+#[test]
+fn shifts_and_folds_match_rebinning_the_original_observations() {
+    let mut h = make_histogram(6, 8);
+    let mut observations = Vec::new();
+    for (index, value) in [1.5, -1.0, 1.47, -0.8, 1.0, 12.5, -0.01, 0.001, -70.0, 0.0]
+        .into_iter()
+        .enumerate()
+    {
+        let weight = 1u64 << index;
+        assert!(h.observe(finite(value), weight));
+        observations.push((value, weight));
+        assert_eq!(h.count(), (weight << 1) - 1);
+        for (negative, offset, len) in [
+            (true, h.negative_offset(), h.negative_len()),
+            (false, h.positive_offset(), h.positive_len()),
+        ] {
+            assert!(len <= h.max_buckets());
+            let mut expected = vec![0u64; usize::from(len)];
+            for &(x, count) in &observations {
+                if x == 0.0 || (x < 0.0) != negative {
+                    continue;
+                }
+                let slot = reference_index(x.abs(), h.scale()) - offset;
+                expected[usize::try_from(slot).unwrap()] += count;
+            }
+            for i in 0..len {
+                let got = if negative {
+                    h.negative_bucket(i)
+                } else {
+                    h.positive_bucket(i)
+                };
+                assert_eq!(got, expected[usize::from(i)]);
+            }
+        }
+    }
+}

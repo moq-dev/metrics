@@ -30,7 +30,7 @@ Inside `nix develop`, use these commands for individual checks.
 
 After changing a translated crate, run `quest gate snek prove --write --affected metrics_smoke` on Linux, substituting the crate you changed.
 Commit the hashes in `mir/`. Keep generated code and binaries in `.tmp/`.
-A maintainer with [MIR store access](https://github.com/kixel-ai/rattle2/blob/main/docs/proving.md#in-another-repository) runs `quest gate snek upload` to publish missing packages by hash before the full gate. Anyone can fetch them. Fetching checks that the MIR matches the sources and proves nothing locally.
+A maintainer with [MIR store access](https://github.com/kixel-ai/snek/blob/main/docs/proving.md#in-another-repository) runs `quest gate snek upload` to publish missing packages by hash before the full gate. Anyone can fetch them. Fetching checks that the MIR matches the sources and proves nothing locally.
 
 # Landing
 

@@ -27,10 +27,6 @@ Non-goals: exponential histogram math/merging (owned by `/quest/m0/histogram-and
   - Prove `#![never_panics]`, bounds safety, termination on arbitrary hostile byte slices, and `decode(encode(batch)) == Ok(batch)` for valid canonical batches in Rattle.
   - Verify `mir2rs` Rust output and `mir2llvm -> wasm32` browser output against recorded interpreter cases plus random fuzz corpora.
 
-## Required
-
-- [Bootstrap snek/Rattle toolchain, Nix dev shell, and CI queue](/quest/m0/toolchain-and-ci.md) - needs the `snek` workspace and proof runner
-
 ## Related
 
 - [Proven base-2 exponential histograms and quantile sketches (metrics_sketch)](/quest/m0/histogram-and-sketches.md) - shares the wire representation of `ExpHistogram`

@@ -1,0 +1,33 @@
+set shell := ["sh", "-eu", "-c"]
+
+default:
+    @just --list
+
+# Check quest links, formatting and workflows.
+check:
+    quest check
+    quest test --tier gate --all --tag check
+
+# Reprove and compare with the committed hashes on x86-64 or ARM64 Linux.
+prove:
+    snek prove --check
+
+# Test the generated Rust and both web packages against the same contract.
+test:
+    snek fetch metrics_smoke
+    snek rs emit metrics_smoke
+    rustc --edition=2024 --crate-type=lib --crate-name metrics_smoke .tmp/generated/metrics_smoke/lib.rs --out-dir .tmp
+    rustc --edition=2024 --test tests/smoke.rs --extern metrics_smoke=.tmp/libmetrics_smoke.rlib -o .tmp/smoke
+    .tmp/smoke
+    snek js metrics_smoke
+    # mir2llvm checks every .rt hash, including the printers bundled into snek.
+    mkdir -p .tmp/web/rattle
+    ln -sfn "$PWD/rattle/metrics_smoke" "$RATTLE2/rattle/interpret" "$RATTLE2/rattle/mirtext" .tmp/web/rattle/
+    mir2llvm-web .tmp/wasm32 .tmp/web/rattle/metrics_smoke
+    node tests/smoke.mjs
+
+# Run all checks for this host. Pass --no-cache to rerun cached tasks.
+[positional-arguments]
+ci *args:
+    quest check
+    quest test --tier gate --all "$@"

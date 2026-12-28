@@ -8,10 +8,12 @@
 - **Bound peer resources by design:** Every series map, label dictionary, ring buffer, active query, and event batch must enforce hard memory/cardinality ceilings with proven per-prefix overflow handling (exact folding for Delta streams, fail-loud shedding with diagnostic counters for uncapped cumulative streams) and seeded hashing (`SeededState`) so hostile or high-cardinality inputs can never OOM or hash-flood the engine.
 - **Fail loud on invalid math/inputs:** Handle `NaN`, `±Inf`, and timestamp/counter boundary violations explicitly at ingestion (`MaybeNan<f64>`, explicit `Option<start_ms>` reset semantics, and explicit end-of-series markers); never let `NaN` silently poison gauges or histograms.
 - **Observability only:** Never couple billing/invoicing guarantees to the metrics pipeline.
-- **Zero Rust↔JS divergence:** Export Rust crates via `mir2rs` and browser/JS bindings via `snek js` (`mir2llvm -> wasm32`) from the same `.rt` cores rather than hand-writing parallel implementations.
+- **Zero Rust↔JS divergence:** Generate Rust crates (`mir2rs`) and browser bindings (wasm32) from the same `.rt` cores. Keep the implementation in Rattle.
 
 # Development
 
-PRs target `main`. Run `quest check` on quest edits. Once `/quest/m0/toolchain-and-ci.md` lands `flake.nix` and `justfile`, run `just ci` before pushing (`nix develop --command quest gate just ci` where Nix is installed); proving runs on x86-64 and ARM64 Linux (`snek`) while macOS and other hosts test generated MIR/Rust/WASM outputs.
+PRs target `main`. Run `quest check` on quest edits and `nix develop --command quest gate just ci` before pushing.
+After a Rattle change, regenerate the MIR hashes on x86-64 or ARM64 Linux. A maintainer with MIR store access publishes the package as described in [CONTRIBUTING.md](CONTRIBUTING.md).
+macOS fetches the matching MIR and tests the generated Rust and WebAssembly.
 
 Quests: before any work, run `quest context` and follow it, or read https://github.com/kixel-ai/quest/blob/main/docs/context.md where `quest` is not installed, unless this session already holds its rules.

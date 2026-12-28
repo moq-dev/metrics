@@ -68,6 +68,13 @@ fn scope_authorization_and_overflow_queries_are_explicit() {
     );
     assert!(
         parse(
+            "metrics('cdn/p1/**') | where city == 'Cote d''Ivoire' | sum",
+            GRANT
+        )
+        .is_ok()
+    );
+    assert!(
+        parse(
             "metrics('cdn/p1/**') | where name != 'debug_bytes' | sum",
             GRANT
         )

@@ -303,20 +303,55 @@ fn total_series_limit_allows_the_configured_final_slot() {
 #[test]
 fn dedup_window_replaces_the_oldest_emitter() {
     let mut ring = HotRing::new(Limits::new(8, 8, 4, 65536, 8, 8, 8).unwrap(), 31, 32);
-    for emitter in 0..32 {
+    assert_eq!(
+        ring.ingest_delta(1, "a", "bytes", "", 1, 1, 1),
+        IngestStatus::Accepted
+    );
+    for emitter in 2..33 {
         assert_eq!(
             ring.ingest_delta(1, "a", "bytes", "", emitter, 1, 1),
             IngestStatus::Accepted
         );
     }
     assert_eq!(
-        ring.ingest_delta(1, "a", "bytes", "", 32, 1, 1),
+        ring.ingest_delta(1, "a", "bytes", "", 1, 2, 1),
         IngestStatus::Accepted
     );
     assert_eq!(
-        ring.ingest_delta(1, "a", "bytes", "", 32, 1, 1),
+        ring.ingest_delta(1, "a", "bytes", "", 33, 1, 1),
+        IngestStatus::Accepted
+    );
+    assert_eq!(
+        ring.ingest_delta(1, "a", "bytes", "", 1, 2, 1),
         IngestStatus::Duplicate
     );
+}
+
+#[test]
+fn full_point_window_keeps_accepting_delta_batches() {
+    let mut ring = HotRing::new(Limits::new(8, 8, 4, 1000, 64, 8, 8).unwrap(), 41, 42);
+    for batch in 0..32 {
+        assert_eq!(
+            ring.ingest_delta(1, "a", "bytes", "", 1, batch, 1),
+            IngestStatus::Accepted
+        );
+    }
+    assert_eq!(ring.series_delta_total(0), Some(32));
+    assert!(ring.memory_bytes() <= 1000);
+}
+
+#[test]
+fn late_delta_values_still_contribute_to_the_total() {
+    let mut ring = HotRing::new(limits(), 43, 44);
+    assert_eq!(
+        ring.ingest_delta(100, "a", "bytes", "", 1, 1, 2),
+        IngestStatus::Accepted
+    );
+    assert_eq!(
+        ring.ingest_delta(99, "a", "bytes", "", 2, 1, 3),
+        IngestStatus::Accepted
+    );
+    assert_eq!(ring.series_delta_total(0), Some(5));
 }
 
 #[test]

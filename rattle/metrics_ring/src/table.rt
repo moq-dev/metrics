@@ -51,6 +51,7 @@ pub struct HotRing {
     pub(crate) series: Vec<Series>,
     pub(crate) events: Vec<EventRecord>,
     pub(crate) dedup: Vec<DedupEntry>,
+    pub(crate) next_dedup_order: u64,
     pub(crate) open_delta_emitter: Option<u64>,
     pub(crate) open_delta_batch: Option<u64>,
     pub(crate) next_cursor: u64,
@@ -84,6 +85,7 @@ impl HotRing {
             series: Vec::new(),
             events: Vec::new(),
             dedup: Vec::new(),
+            next_dedup_order: 1,
             open_delta_emitter: None,
             open_delta_batch: None,
             next_cursor: 1,
@@ -152,23 +154,26 @@ impl HotRing {
         for (index, existing) in self.series.iter().enumerate() {
             if existing.tag == tag && existing.scope.as_str() == scope && existing.metric.as_str() == metric && existing.labels.as_str() == labels && existing.kind == kind && existing.overflow == overflow { return Some(index); }
         }
-        if self.series.len() >= self.limits.max_total_series as usize {
-            let mut reclaim = None;
+        let mut reclaim = None;
+        for (index, existing) in self.series.iter().enumerate() {
+            if existing.ended && existing.scope.as_str() == scope { reclaim = Some(index); break; }
+        }
+        if reclaim.is_none() && self.series.len() >= self.limits.max_total_series as usize {
             for (index, existing) in self.series.iter().enumerate() {
                 if existing.ended { reclaim = Some(index); break; }
             }
-            if let Some(index) = reclaim {
-                if let Some(existing) = self.series.get(index) {
-                    self.ring_bytes = self.ring_bytes.saturating_sub((existing.points.len() as u64).saturating_mul(POINT_BYTES as u64));
-                    for point in &existing.points {
-                        self.evicted_points = self.evicted_points.saturating_add(1);
-                        if self.flushed_cursor.map(|cursor| point.cursor > cursor).unwrap_or(true) { self.unflushed_evictions = self.unflushed_evictions.saturating_add(1); }
-                    }
+        }
+        if let Some(index) = reclaim {
+            if let Some(existing) = self.series.get(index) {
+                self.ring_bytes = self.ring_bytes.saturating_sub((existing.points.len() as u64).saturating_mul(POINT_BYTES as u64));
+                for point in &existing.points {
+                    self.evicted_points = self.evicted_points.saturating_add(1);
+                    if self.flushed_cursor.map(|cursor| point.cursor > cursor).unwrap_or(true) { self.unflushed_evictions = self.unflushed_evictions.saturating_add(1); }
                 }
-                if index >= self.series.len() { return None; }
-                self.series.remove(index);
-                self.evicted_series = self.evicted_series.saturating_add(1);
             }
+            if index >= self.series.len() { return None; }
+            self.series.remove(index);
+            self.evicted_series = self.evicted_series.saturating_add(1);
         }
         if self.series.len() >= self.limits.max_total_series as usize { return None; }
         let identity_bytes = (scope.len() as u64).saturating_add(metric.len() as u64).saturating_add(labels.len() as u64).saturating_add(key.len() as u64).saturating_add(SERIES_BYTES as u64);
@@ -202,13 +207,21 @@ impl HotRing {
             if first { distinct_emitters = distinct_emitters.saturating_add(1); }
         }
         if emitter_entries == 0 && distinct_emitters >= MAX_DEDUP_EMITTERS as u32 {
-            let Some(oldest_emitter) = self.dedup.first().map(|entry| entry.emitter_id) else { return false; };
+            let mut oldest_emitter = None;
+            let mut oldest_newest = u64::MAX;
+            for entry in &self.dedup {
+                let mut newest = entry.order;
+                for other in &self.dedup {
+                    if other.emitter_id == entry.emitter_id && other.order > newest { newest = other.order; }
+                }
+                if newest < oldest_newest { oldest_newest = newest; oldest_emitter = Some(entry.emitter_id); }
+            }
+            let Some(oldest_emitter) = oldest_emitter else { return false; };
             let mut index = 0usize;
             while index < self.dedup.len() {
                 if self.dedup.get(index).map(|entry| entry.emitter_id == oldest_emitter).unwrap_or(false) { self.dedup.remove(index); } else { index = index.saturating_add(1); }
             }
         }
-        if self.memory_bytes().saturating_add(24) > self.limits.max_ring_bytes { return false; }
         while emitter_entries >= self.limits.max_dedup_batches {
             let mut removed = false;
             let mut index = 0usize;
@@ -223,7 +236,12 @@ impl HotRing {
             }
             if !removed { break; }
         }
-        self.dedup.try_push(DedupEntry { emitter_id, batch_id }).is_ok()
+        while self.memory_bytes().saturating_add(32) > self.limits.max_ring_bytes {
+            if !self.remove_oldest_point() { return false; }
+        }
+        let order = self.next_dedup_order;
+        self.next_dedup_order = self.next_dedup_order.saturating_add(1);
+        self.dedup.try_push(DedupEntry { emitter_id, batch_id, order }).is_ok()
     }
 
     #[partial]
@@ -233,19 +251,14 @@ impl HotRing {
         }
         let scope_count = cardinality::scope_series_count(&self.series, scope);
         if scope_count >= self.limits.max_series_per_scope {
-            if kind == StreamKind::Cumulative {
-                if self.series.iter().any(|series| series.ended) { return Some((own_text(scope)?, false)); }
-                return None;
-            }
+            if self.series.iter().any(|series| series.scope.as_str() == scope && series.ended) { return Some((own_text(scope)?, false)); }
+            if kind == StreamKind::Cumulative { return None; }
             let mut overflow = own_text(scope)?;
             overflow.try_push_str("/.overflow").ok()?;
             return Some((overflow, true));
         }
         if let Some(overflow) = cardinality::overflow_scope(&self.series, scope, self.limits.max_children_per_prefix) {
-            if kind == StreamKind::Cumulative {
-                if self.series.iter().any(|series| series.ended) { return Some((own_text(scope)?, false)); }
-                return None;
-            }
+            if kind == StreamKind::Cumulative { return None; }
             return Some((overflow, true));
         }
         if self.series.len().saturating_add(1) > self.limits.max_total_series as usize {
@@ -315,14 +328,6 @@ impl HotRing {
             return IngestStatus::Dropped;
         }
         let Some(series) = self.series.get(index) else { return IngestStatus::Dropped; };
-        if series.ended && series.ended_at_ms.map(|ended_at| timestamp_ms <= ended_at).unwrap_or(false) { return IngestStatus::Ended; }
-        if let Some(previous_time) = series.last_timestamp_ms {
-            if timestamp_ms < previous_time {
-                self.out_of_order_dropped = self.out_of_order_dropped.saturating_add(1);
-                self.delta_dropped = self.delta_dropped.saturating_add(1);
-                return IngestStatus::Dropped;
-            }
-        }
         if series.delta_total.checked_add(value).is_none() || !self.append_point(index, timestamp_ms, value, PointKind::Delta, 0) {
             self.delta_dropped = self.delta_dropped.saturating_add(1);
             return IngestStatus::Dropped;
@@ -330,7 +335,7 @@ impl HotRing {
         let Some(series) = self.series.get_mut(index) else { return IngestStatus::Dropped; };
         series.ended = false;
         series.ended_at_ms = None;
-        series.last_timestamp_ms = Some(timestamp_ms);
+        if series.last_timestamp_ms.map(|previous| timestamp_ms > previous).unwrap_or(true) { series.last_timestamp_ms = Some(timestamp_ms); }
         series.delta_total = series.delta_total.saturating_add(value);
         if overflow { self.folded_count = self.folded_count.saturating_add(1); IngestStatus::Folded } else { IngestStatus::Accepted }
     }
@@ -613,7 +618,7 @@ impl HotRing {
         for event in &self.events {
             total = total.saturating_add((event.scope.len() as u64).saturating_add(event.kind.len() as u64).saturating_add(event.labels.len() as u64).saturating_add(event.payload.len() as u64).saturating_add(EVENT_BYTES as u64));
         }
-        total.saturating_add((self.dedup.len() as u64).saturating_mul(24))
+        total.saturating_add((self.dedup.len() as u64).saturating_mul(32))
     }
     pub fn cardinality_dropped(&self) -> u64 { self.cardinality_dropped }
     pub fn delta_dropped(&self) -> u64 { self.delta_dropped }

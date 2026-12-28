@@ -162,11 +162,11 @@ fn event_cursors_support_incremental_flushes() {
     let mut ring = HotRing::new(limits(), 25, 26);
     assert_eq!(ring.push_event(1, "cdn/a", 4, 8), IngestStatus::Accepted);
     assert_eq!(ring.push_event(2, "cdn/a", 4, 9), IngestStatus::Accepted);
-    assert_eq!(ring.event_cursor(0), Some(0));
-    assert_eq!(ring.event_cursor(1), Some(1));
-    assert_eq!(ring.event_flush_count_after(0), 1);
-    ring.mark_events_flushed(0);
-    assert_eq!(ring.event_flush_count_after(0), 1);
+    assert_eq!(ring.event_cursor(0), Some(1));
+    assert_eq!(ring.event_cursor(1), Some(2));
+    assert_eq!(ring.event_flush_count_after(0), 2);
+    ring.mark_events_flushed(1);
+    assert_eq!(ring.event_flush_count_after(1), 1);
 }
 
 #[test]
@@ -225,6 +225,46 @@ fn nested_prefix_overflow_preserves_deeper_parent_and_event_payload_is_readable(
 }
 
 #[test]
+fn scope_caps_fold_into_the_full_nested_scope() {
+    let mut ring = HotRing::new(Limits::new(1, 8, 8, 4096, 8, 8, 8).unwrap(), 37, 38);
+    assert_eq!(
+        ring.ingest_delta(1, "cdn/pid/room", "bytes", "", 1, 1, 1),
+        IngestStatus::Accepted
+    );
+    assert_eq!(
+        ring.ingest_delta(2, "cdn/pid/room", "requests", "", 1, 2, 2),
+        IngestStatus::Folded
+    );
+    assert_eq!(ring.series_scope(1), Some("cdn/pid/room/.overflow"));
+    assert_eq!(ring.prefix_delta_total("cdn/pid/room/.overflow"), 2);
+}
+
+#[test]
+fn existing_overflow_metrics_keep_their_identity_after_metric_cap() {
+    let mut ring = HotRing::new(Limits::new(8, 1, 32, 16384, 8, 8, 8).unwrap(), 39, 40);
+    assert_eq!(
+        ring.ingest_delta(1, "cdn/a/room1", "m0", "", 1, 1, 1),
+        IngestStatus::Accepted
+    );
+    for metric in 1..8 {
+        let name = format!("m{metric}");
+        assert_eq!(
+            ring.ingest_delta(2, "cdn/a/room2", &name, "", 1, metric + 1, 1),
+            IngestStatus::Folded
+        );
+    }
+    assert_eq!(
+        ring.ingest_delta(3, "cdn/a/room3", "m0", "", 1, 10, 2),
+        IngestStatus::Folded
+    );
+    assert!((0..ring.series_count()).any(|index| {
+        ring.series_overflow(index) == Some(true)
+            && ring.series_metric(index) == Some("m0")
+            && ring.series_delta_total(index) == Some(2)
+    }));
+}
+
+#[test]
 fn child_caps_are_scoped_to_the_parent_and_count_unique_children() {
     let mut ring = HotRing::new(Limits::new(8, 2, 16, 8192, 8, 8, 8).unwrap(), 21, 22);
     assert_eq!(
@@ -261,6 +301,58 @@ fn total_series_limit_allows_the_configured_final_slot() {
 }
 
 #[test]
+fn dedup_window_replaces_the_oldest_emitter() {
+    let mut ring = HotRing::new(Limits::new(8, 8, 4, 65536, 8, 8, 8).unwrap(), 31, 32);
+    for emitter in 0..32 {
+        assert_eq!(
+            ring.ingest_delta(1, "a", "bytes", "", emitter, 1, 1),
+            IngestStatus::Accepted
+        );
+    }
+    assert_eq!(
+        ring.ingest_delta(1, "a", "bytes", "", 32, 1, 1),
+        IngestStatus::Accepted
+    );
+    assert_eq!(
+        ring.ingest_delta(1, "a", "bytes", "", 32, 1, 1),
+        IngestStatus::Duplicate
+    );
+}
+
+#[test]
+fn folded_end_marker_terminates_the_reserved_overflow_series() {
+    let mut ring = HotRing::new(Limits::new(8, 1, 8, 4096, 8, 8, 8).unwrap(), 33, 34);
+    assert_eq!(
+        ring.ingest_delta(1, "cdn/a/room1", "bytes", "", 1, 1, 1),
+        IngestStatus::Accepted
+    );
+    assert_eq!(
+        ring.ingest_delta(2, "cdn/a/room2", "bytes", "", 1, 2, 1),
+        IngestStatus::Folded
+    );
+    assert_eq!(
+        ring.end_series(3, "cdn/a/room2", "bytes", ""),
+        IngestStatus::Ended
+    );
+    assert_eq!(ring.series_ended(1), Some(true));
+}
+
+#[test]
+fn ended_series_slots_are_reclaimed_for_new_cumulative_streams() {
+    let mut ring = HotRing::new(Limits::new(8, 8, 1, 4096, 8, 8, 8).unwrap(), 35, 36);
+    assert_eq!(
+        ring.ingest_cumulative(1, "a", "old", "", Some(1), 1),
+        IngestStatus::Baseline
+    );
+    assert_eq!(ring.end_series(2, "a", "old", ""), IngestStatus::Ended);
+    assert_eq!(
+        ring.ingest_cumulative(3, "b", "new", "", Some(3), 2),
+        IngestStatus::Baseline
+    );
+    assert_eq!(ring.series_scope(0), Some("b"));
+}
+
+#[test]
 fn idle_series_eviction_rebaselines_cumulative_streams() {
     let limits = Limits::new(8, 8, 8, 4096, 8, 8, 8)
         .unwrap()
@@ -291,6 +383,6 @@ fn point_flush_cursor_reports_unflushed_eviction() {
         IngestStatus::Accepted
     );
     assert_eq!(ring.unflushed_evictions(), 1);
-    ring.mark_flushed(1);
-    assert_eq!(ring.flush_count_after(1), 0);
+    ring.mark_flushed(2);
+    assert_eq!(ring.flush_count_after(2), 0);
 }

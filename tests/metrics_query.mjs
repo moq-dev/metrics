@@ -1,16 +1,17 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { load as loadGC } from "../.tmp/js/index.mjs";
 import { load as loadLLVM } from "../.tmp/wasm32/index.mjs";
 
 const encoder = new TextEncoder();
 const grant = "cdn/p1";
 const fixtures = [
-	"metrics('cdn/p1/**') | where name == 'totals' | sum",
+	"metrics('cdn/p1/**') | where name == 'egress_bytes' | sum",
 	"metrics('cdn/p1/**') | where name == 'egress_bytes' | sum by (region)",
 	"metrics('cdn/p1/**') | where name == 'egress_bytes' | sum by (protocol)",
 	"metrics('cdn/p1/**') | where name == 'egress_bytes' | sum by (country)",
-	"metrics('cdn/p1/**') | where name == 'egress_bytes' | topk(10, value) by (key)",
-	"metrics('cdn/p1/**') | where name == 'broadcast' | sum by (rel)",
+	"metrics('cdn/p1/**') | where name == 'egress_bytes' | topk(10, value) by (country)",
+	"metrics('cdn/p1/broadcast/webrtc') | where name == 'egress_bytes' | sum",
 	"metrics('cdn/p1/**') | where name == 'egress_bytes' | sum by (prefix(2))",
 	"metrics('cdn/p1/**') | where name == 'session' | count_distinct(session)",
 	"metrics('cdn/p1/**') | where name == 'egress_bytes' | sum by (outcome)",
@@ -60,16 +61,23 @@ function track(api, text) {
 }
 
 const expected = [];
+const vectors = readFileSync(new URL("./metrics_query_vectors.txt", import.meta.url), "utf8")
+	.trim()
+	.split(/\s+/)
+	.map((value) => Uint8Array.from(value.match(/../g).map((byte) => Number.parseInt(byte, 16))));
+assert.equal(vectors.length, fixtures.length);
 for (const load of [loadGC, loadLLVM]) {
 	const api = await load();
 	try {
 		const bytes = fixtures.map((text) => canonical(api, text));
+		for (let index = 0; index < bytes.length; index += 1) assert.deepEqual(bytes[index], vectors[index], fixtures[index]);
 		if (expected.length === 0) expected.push(...bytes);
 		else for (let index = 0; index < bytes.length; index += 1) assert.deepEqual(bytes[index], expected[index], fixtures[index]);
 
 		const first = fixtures[1];
-		const equivalent = "metrics('cdn/p1/**') | where name == 'egress_bytes' | sum by (region)";
-		assert.deepEqual(canonical(api, first), canonical(api, equivalent));
+		const equivalent = "metrics('cdn/p1/**') | where region == 'eu' | where name == 'egress_bytes' | sum by (protocol, region) | every 1s";
+		const normalized = "metrics('cdn/p1/**') | where name == 'egress_bytes' | where region == 'eu' | sum by (region, protocol) | every 1s";
+		assert.deepEqual(canonical(api, equivalent), canonical(api, normalized));
 
 		const named = track(api, first);
 		assert.match(named, /^cdn\/p1\/.metrics\/q\//);

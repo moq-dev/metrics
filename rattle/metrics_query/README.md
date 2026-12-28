@@ -13,6 +13,11 @@ recursive subtrees with `/**`, and `overflow(path)`. Wildcard selectors include
 overflow series in aggregate matches. Pushed scope prefixes reject wildcards.
 The caller's granted prefix is checked before a plan is returned.
 
+Regex predicates use a bounded syntax with literals, groups, alternation,
+anchors, character classes, escaped characters, and single `*`, `+`, or `?`
+quantifiers. Repetition braces are rejected. Glob predicates use `*` and `?`
+over the bounded, control-free text value.
+
 All peer-controlled text, predicates, group keys, top-k values, durations, AST
 depth, and encoded track bytes have hard ceilings. Predicates and group keys are
 sorted as they enter the plan, while duplicate keys are rejected. Canonical

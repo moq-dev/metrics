@@ -83,6 +83,7 @@ pub struct Plan { pub(crate) scope: ScopeSelector, pub(crate) filter: MetricFilt
 impl Plan {
     pub fn new(scope: ScopeSelector, filter: MetricFilter, rate: RateOp, aggregate: AggregateOp, mut group_by: Vec<GroupKey>, window: WindowSpec) -> Result<Plan, QueryError> {
         if group_by.len() > MAX_GROUP_KEYS { return Err(QueryError::Limit); }
+        if !valid_rate(rate) { return Err(QueryError::Invalid); }
         if let AggregateOp::TopK { k, .. } = &aggregate { if *k == 0 || *k > MAX_TOPK { return Err(QueryError::Limit); } }
         if let AggregateOp::Quantile { milli } = &aggregate { if *milli > 1_000_000 { return Err(QueryError::Invalid); } }
         let mut canonical = Vec::new();
@@ -125,6 +126,7 @@ pub fn own_text(text: &str, max: usize) -> Result<String, QueryError> { validate
 pub fn has_wildcard(text: &str) -> bool { let mut segment = Vec::new(); for byte in text.as_bytes() { if *byte == b'/' { if segment.as_slice() == b"*" || segment.as_slice() == b"**" { return true; } segment.clear(); } else if segment.try_push(*byte).is_err() { return true; } } segment.as_slice() == b"*" || segment.as_slice() == b"**" }
 pub fn boundary_prefix(prefix: &str, scope: &str) -> bool { scope == prefix || (scope.len() > prefix.len() && scope.as_bytes().get(prefix.len()) == Some(&b'/') && scope.get(..prefix.len()) == Some(prefix)) }
 fn direct_child(prefix: &str, scope: &str) -> bool { if !boundary_prefix(prefix, scope) || scope == prefix { return false; } let Some(start) = prefix.len().checked_add(1) else { return false }; let Some(rest) = scope.get(start..) else { return false }; let mut escaped = false; for byte in rest.as_bytes() { if escaped { escaped = false; } else if *byte == b'\\' { escaped = true; } else if *byte == b'/' { return false; } } !escaped }
+fn valid_rate(rate: RateOp) -> bool { match rate { RateOp::Raw => true, RateOp::Rate { window_ms } | RateOp::Increase { window_ms } | RateOp::Delta { window_ms } => window_ms > 0 && window_ms <= MAX_WINDOW_MS } }
 fn predicate_before(a: &LabelPredicate, b: &LabelPredicate) -> bool { a.key.as_str() < b.key.as_str() || (a.key.as_str() == b.key.as_str() && (rank(a.op) < rank(b.op) || (rank(a.op) == rank(b.op) && a.value.as_str() < b.value.as_str()))) }
 fn same_predicate(a: &LabelPredicate, b: &LabelPredicate) -> bool { a.op == b.op && same_bytes(a.key.as_bytes(), b.key.as_bytes()) && same_bytes(a.value.as_bytes(), b.value.as_bytes()) }
 pub fn same_bytes(a: &[u8], b: &[u8]) -> bool { if a.len() != b.len() { return false; } for index in 0..a.len() { if a[index] != b[index] { return false; } } true }
@@ -133,19 +135,33 @@ fn group_before(a: &GroupKey, b: &GroupKey) -> bool { match (a, b) { (GroupKey::
 fn same_group(a: &GroupKey, b: &GroupKey) -> bool { match (a, b) { (GroupKey::Label { name: an }, GroupKey::Label { name: bn }) => an.as_str() == bn.as_str(), (GroupKey::Prefix { depth: ad }, GroupKey::Prefix { depth: bd }) => ad == bd, _ => false } }
 
 fn validate_pattern(value: &str, op: PredicateOp) -> Result<(), QueryError> {
+    if op == PredicateOp::Glob { return Ok(()); }
     let mut parens = 0usize;
-    let mut brackets = 0usize;
+    let mut escaped = false;
+    let mut in_class = false;
+    let mut class_has_value = false;
+    let mut atom = false;
     for byte in value.as_bytes() {
-        match op {
-            PredicateOp::Glob => if !(*byte == b'*' || *byte == b'?' || byte.is_ascii_alphanumeric() || b"_./:-".contains(byte)) { return Err(QueryError::Invalid); },
-            PredicateOp::Regex => if !(*byte == b'(' || *byte == b')' || *byte == b'[' || *byte == b']' || *byte == b'|' || *byte == b'^' || *byte == b'$' || *byte == b'+' || *byte == b'?' || *byte == b'*' || *byte == b'\\' || byte.is_ascii_alphanumeric() || b"_./:-".contains(byte)) { return Err(QueryError::Invalid); },
-            _ => return Ok(()),
+        if *byte < 0x20 || *byte == 0x7f { return Err(QueryError::Invalid); }
+        if escaped { escaped = false; if in_class { class_has_value = true; } else { atom = true; } continue; }
+        if *byte == b'\\' { escaped = true; continue; }
+        if in_class {
+            if *byte == b']' {
+                if !class_has_value { return Err(QueryError::Invalid); }
+                in_class = false; atom = true;
+            } else { class_has_value = true; }
+            continue;
         }
-        if *byte == b'(' { parens = parens.checked_add(1).ok_or(QueryError::Overflow)?; if parens > 16 { return Err(QueryError::Limit); } }
-        if *byte == b')' { if parens == 0 { return Err(QueryError::Invalid); } parens -= 1; }
-        if *byte == b'[' { brackets = brackets.checked_add(1).ok_or(QueryError::Overflow)?; if brackets > 16 { return Err(QueryError::Limit); } }
-        if *byte == b']' { if brackets == 0 { return Err(QueryError::Invalid); } brackets -= 1; }
+        match *byte {
+            b'[' => { in_class = true; class_has_value = false; }
+            b'(' => { parens = parens.checked_add(1).ok_or(QueryError::Overflow)?; if parens > 16 { return Err(QueryError::Limit); } atom = false; }
+            b')' => { if parens == 0 || !atom { return Err(QueryError::Invalid); } parens -= 1; atom = true; }
+            b'|' => { if !atom { return Err(QueryError::Invalid); } atom = false; }
+            b'*' | b'+' | b'?' => { if !atom { return Err(QueryError::Invalid); } atom = false; }
+            b'{' | b'}' => return Err(QueryError::Invalid),
+            _ => atom = true,
+        }
     }
-    if parens != 0 || brackets != 0 { return Err(QueryError::Invalid); }
+    if escaped || in_class || parens != 0 || !atom { return Err(QueryError::Invalid); }
     Ok(())
 }

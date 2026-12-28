@@ -35,19 +35,29 @@ fn canonicalization_deduplicates_equivalent_pipeline_orderings() {
 #[test]
 fn all_standard_views_fit_the_same_ast() {
     let queries = [
-        "metrics('cdn/p1/**') | where name == 'totals' | sum",
-        "metrics('cdn/p1/**') | where name == 'regions' | sum by (region)",
-        "metrics('cdn/p1/**') | where name == 'protocols' | sum by (protocol)",
-        "metrics('cdn/p1/**') | where name == 'country' | sum by (country)",
-        "metrics('cdn/p1/**') | where name == 'top/key' | topk(10, value)",
-        "metrics('cdn/p1/**') | where name == 'broadcast/rel' | sum by (broadcast, rel)",
-        "metrics('cdn/p1/**') | where name == 'group/prefix' | sum by (prefix(2))",
-        "metrics('cdn/p1/**') | where name == 'sessions' | count_distinct(session)",
-        "metrics('cdn/p1/**') | where name == 'outcomes' | sum by (outcome)",
+        "metrics('cdn/p1/**') | where name == 'egress_bytes' | sum",
+        "metrics('cdn/p1/**') | where name == 'egress_bytes' | sum by (region)",
+        "metrics('cdn/p1/**') | where name == 'egress_bytes' | sum by (protocol)",
+        "metrics('cdn/p1/**') | where name == 'egress_bytes' | sum by (country)",
+        "metrics('cdn/p1/**') | where name == 'egress_bytes' | topk(10, value) by (country)",
+        "metrics('cdn/p1/broadcast/webrtc') | where name == 'egress_bytes' | sum",
+        "metrics('cdn/p1/**') | where name == 'egress_bytes' | sum by (prefix(2))",
+        "metrics('cdn/p1/**') | where name == 'session' | count_distinct(session)",
+        "metrics('cdn/p1/**') | where name == 'egress_bytes' | sum by (outcome)",
     ];
-    for query in queries {
-        assert!(!encoded(query).is_empty(), "{query}");
+    let vectors: Vec<&str> = include_str!("metrics_query_vectors.txt").lines().collect();
+    assert_eq!(vectors.len(), queries.len());
+    for (query, vector) in queries.into_iter().zip(vectors) {
+        assert_eq!(hex(&encoded(query)), vector, "{query}");
     }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut output = String::new();
+    for byte in bytes {
+        output.push_str(&format!("{byte:02x}"));
+    }
+    output
 }
 
 #[test]
@@ -66,6 +76,22 @@ fn scope_authorization_and_overflow_queries_are_explicit() {
         )
         .is_ok()
     );
+    for query in [
+        "metrics('cdn/p1/**') | where path ~ '*' | sum",
+        "metrics('cdn/p1/**') | where path ~ 'a|*' | sum",
+        "metrics('cdn/p1/**') | where path ~ '[(])' | sum",
+        "metrics('cdn/p1/**') | where path ~ 'foo\\' | sum",
+    ] {
+        assert!(parse(query, GRANT).is_err(), "{query}");
+    }
+    assert!(
+        parse(
+            "metrics('cdn/p1/**') | where path ~ 'foo\\(bar' | sum",
+            GRANT
+        )
+        .is_ok()
+    );
+    assert!(parse("metrics('cdn/p1/**') | where path ~ '[(]' | sum", GRANT).is_ok());
     assert!(
         parse(
             "metrics('cdn/p1/**') | where city == 'Cote d''Ivoire' | sum",
@@ -91,6 +117,28 @@ fn scope_authorization_and_overflow_queries_are_explicit() {
             GRANT
         ),
         Err(QueryError::NonCanonical)
+    ));
+
+    let valid = encoded("metrics('cdn/p1/**') | rate(1s) | sum");
+    let marker = valid
+        .windows(3)
+        .position(|it| it == [1, 232, 7])
+        .expect("rate marker");
+    let mut zero = valid.clone();
+    zero[marker + 1] = 0;
+    zero.remove(marker + 2);
+    assert!(matches!(
+        decode_plan(&zero, GRANT),
+        Err(QueryError::Invalid)
+    ));
+    let mut huge = valid.clone();
+    huge.splice(
+        marker + 1..marker + 3,
+        [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01],
+    );
+    assert!(matches!(
+        decode_plan(&huge, GRANT),
+        Err(QueryError::Invalid)
     ));
 }
 

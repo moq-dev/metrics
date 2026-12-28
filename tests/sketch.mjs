@@ -26,8 +26,14 @@ for (const load of loaders) {
 			api.metrics_sketch.ExpHistogram.zero_count(histogram),
 		7n,
 	);
-	const quantile = some(optionFinite, api.metrics_sketch.ExpHistogram.quantile(histogram, finite(0.5)));
-	assert.ok(Number.isFinite(api.metrics_sketch.FiniteF64.get(quantile)));
+	let last = -Infinity;
+	for (let rank = 0; rank < 7; rank++) {
+		const quantile = some(optionFinite, api.metrics_sketch.ExpHistogram.quantile(histogram, finite(rank / 6)));
+		const value = api.metrics_sketch.FiniteF64.get(quantile);
+		assert.ok(Number.isFinite(value) && value >= last);
+		assert.equal(Math.sign(value), Math.sign(rank - 1));
+		last = value;
+	}
 	assert.equal(api.metrics_sketch.bucket_index(finite(1), 8), -1);
 	const previous = some(optionHistogram, api.metrics_sketch.ExpHistogram.new(8, 160));
 	const current = some(optionHistogram, api.metrics_sketch.ExpHistogram.new(8, 160));

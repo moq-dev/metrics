@@ -1,0 +1,84 @@
+-- How byte strings and lists of runs come apart.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Int use Fits
+from Rattle.metrics_wire.specs.Lemmas.Varints use varint-some
+from Rattle.metrics_wire.specs.Values use AreRuns, IsAfter, bound, offsets, placed, runs, total
+from Rattle.metrics_wire.specs.Wire use framed, varint
+from Rattle.metrics_wire.types use model-BucketRun as BucketRun, model-Finite as Finite
+from RattleIntegers.Integer use pos, ℤ
+from native.List use drop, drop-drop, drop-take, drop_left, length, length-append, length-drop, take, take_left
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub uncons : {A : Type 0} (list : List A) → 0 < length list → (first : A) × (rest : List A) × (list ≡ first ∷ rest)
+uncons [] more = absurd (omega only more)
+uncons (first ∷ rest) _ = (first, rest, refl)
+
+pub empty : {A : Type 0} (list : List A) → length list ≡ 0 → list ≡ []
+empty [] _ = refl
+empty (_ ∷ _) none-left = absurd (omega only none-left)
+
+-- What `drop` leaves tells how much there was.
+pub reach : {A : Type 0} (list front back : List A) (at : ℕ) → drop at list ≡ front ++ back → 0 < length front
+    → at + length front + length back ≡ length list
+reach list front back at here some-front =
+    omega only (sym (length-drop at list), ap length here, length-append front back, some-front)
+
+pub piece : {A : Type 0} (list front back : List A) (at : ℕ) → drop at list ≡ front ++ back
+    → (drop at (take (at + length front) list) ≡ front) × (drop (at + length front) list ≡ back)
+piece list front back at here =
+    let width : at + length front - at ≡ length front = omega in
+    ( drop-take at (at + length front) list ∙ ap (λ it. take it (drop at list)) width ∙ ap (take (length front)) here ∙ take_left front back
+    , sym (drop-drop (length front) at list) ∙ ap (drop (length front)) here ∙ drop_left front back )
+
+pub framed-is : (bytes : List ℕ) → framed bytes ≡ varint (length bytes) ++ bytes
+unfolding framed
+framed-is _ = refl
+
+pub framed-some : (bytes : List ℕ) → 0 < length (varint (length bytes))
+framed-some bytes = varint-some (length bytes)
+
+pub bound-none : bound none ≡ [ 0 ]
+unfolding bound
+bound-none = refl
+
+pub bound-some : (value : Finite) → bound (some value) ≡ 1 ∷ varint value.field-0
+unfolding bound
+bound-some _ = refl
+
+pub runs-is : (its : List BucketRun) → runs its ≡ varint (length its) ++ offsets (pos 0) its
+unfolding runs
+runs-is _ = refl
+
+pub offsets-none : (previous : ℤ) → offsets previous [] ≡ []
+unfolding offsets
+offsets-none _ = refl
+
+pub offsets-more : (previous : ℤ) (run : BucketRun) (rest : List BucketRun)
+    → offsets previous (run ∷ rest) ≡ placed previous run ++ offsets run.offset rest
+unfolding offsets
+offsets-more _ _ _ = refl
+
+pub total-none : total [] ≡ 0
+unfolding total
+total-none = refl
+
+pub total-more : (run : BucketRun) (rest : List BucketRun) → total (run ∷ rest) ≡ run.count + total rest
+unfolding total
+total-more _ _ = refl
+
+pub runs-none : (previous : Option ℤ) → AreRuns previous []
+unfolding AreRuns
+runs-none _ = _
+
+pub runs-more : (previous : Option ℤ) (run : BucketRun) (rest : List BucketRun) → AreRuns previous (run ∷ rest)
+    → IsAfter previous run.offset × Fits 32 run.offset × (0 < run.count) × (run.count < 2 ^ 64) × AreRuns (some run.offset) rest
+unfolding AreRuns
+runs-more _ _ _ are = are
+
+pub more-runs : (previous : Option ℤ) (run : BucketRun) (rest : List BucketRun)
+    → IsAfter previous run.offset × Fits 32 run.offset × (0 < run.count) × (run.count < 2 ^ 64) × AreRuns (some run.offset) rest
+    → AreRuns previous (run ∷ rest)
+unfolding AreRuns
+more-runs _ _ _ are = are

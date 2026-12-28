@@ -1,4 +1,4 @@
-`moq-dev/metrics` is a MoQ-native live and historical metrics and structured-events engine, written in Rattle via `snek` (`kixel-ai/rattle2`). See [README.md](README.md), [VISION.md](VISION.md), and [quest/README.md](quest/README.md).
+`moq-dev/metrics` is a MoQ-native live and historical metrics and structured-events engine, written in Rattle via `snek` (`kixel-ai/snek`). See [README.md](README.md), [VISION.md](VISION.md), and [quest/README.md](quest/README.md).
 
 # Required
 
@@ -9,6 +9,7 @@
 - **Fail loud on invalid math/inputs:** Handle `NaN`, `±Inf`, and timestamp/counter boundary violations explicitly at ingestion (`MaybeNan<f64>`, explicit `Option<start_ms>` reset semantics, and explicit end-of-series markers); never let `NaN` silently poison gauges or histograms.
 - **Observability only:** Never couple billing/invoicing guarantees to the metrics pipeline.
 - **Zero Rust↔JS divergence:** Generate Rust crates (`mir2rs`) and browser bindings (wasm32) from the same `.rt` cores. Keep the implementation in Rattle.
+- **Report Rattle/Snek improvements:** File GitHub issues for any improvements you want in the Rattle language, compiler, stdlib, or prover on `kixel-ai/rattle`, and for `snek`, translation (`mir2rs`, `mir2llvm`, `snek js`), FFI, or packaging improvements on `kixel-ai/snek` (include the `moq-dev/metrics` crate/PR, concrete use-case, and any workaround).
 
 # Development
 

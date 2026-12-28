@@ -1,0 +1,188 @@
+-- What a timestamp's bytes say about the step to it.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metrics_wire.specs.Wire use AreTimes, IsStep, Moves, apart, behind, kept, later, moment, timestamps, varint
+from native.Bool use eqb, ltb, ltb-eq-false_iff, ltb-eq-true_iff
+from std.Bool use Bool, beq, cond, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub sign : Bool → ℕ
+sign negative = cond negative 1 0
+
+-- ---- Steps
+
+pub grew : (negative : Bool) (before after earlier last now : ℕ) → Moves negative before earlier last
+    → Moves negative after last now → before ≤ after → Moves negative (after - before) (last + last) (now + earlier)
+grew false _ _ _ _ _ one two less = omega only (one, two, less)
+grew true _ _ _ _ _ one two less = omega only (one, two, less)
+
+pub shrank : (negative : Bool) (before after earlier last now : ℕ) → Moves negative before earlier last
+    → Moves negative after last now → after < before → Moves (not negative) (before - after) (last + last) (now + earlier)
+shrank false _ _ _ _ _ one two less = omega only (one, two, less)
+shrank true _ _ _ _ _ one two less = omega only (one, two, less)
+
+pub turned : (negative : Bool) (before after earlier last now : ℕ) → Moves (not negative) before earlier last
+    → Moves negative after last now → Moves negative (after + before) (last + last) (now + earlier)
+turned false _ _ _ _ _ one two = omega only (one, two)
+turned true _ _ _ _ _ one two = omega only (one, two)
+
+pub further : (negative : Bool) (before delta earlier last now : ℕ) → Moves negative before earlier last
+    → Moves negative delta (last + last) (now + earlier) → Moves negative (before + delta) last now
+further false _ _ _ _ _ one two = omega only (one, two)
+further true _ _ _ _ _ one two = omega only (one, two)
+
+pub slower : (negative : Bool) (before delta earlier last now : ℕ) → Moves negative before earlier last
+    → Moves (not negative) delta (last + last) (now + earlier) → delta ≤ before → Moves negative (before - delta) last now
+slower false _ _ _ _ _ one two less = omega only (one, two, less)
+slower true _ _ _ _ _ one two less = omega only (one, two, less)
+
+pub reversed : (negative : Bool) (before delta earlier last now : ℕ) → Moves negative before earlier last
+    → Moves (not negative) delta (last + last) (now + earlier) → before < delta → Moves (not negative) (delta - before) last now
+reversed false _ _ _ _ _ one two less = omega only (one, two, less)
+reversed true _ _ _ _ _ one two less = omega only (one, two, less)
+
+pub in-word : (negative : Bool) (magnitude last now : ℕ) → Moves negative magnitude last now → last < 2 ^ 64 → now < 2 ^ 64
+    → magnitude < 2 ^ 64
+in-word false _ _ _ one two three = omega only (one, two, three)
+in-word true _ _ _ one two three = omega only (one, two, three)
+
+-- ---- Their bytes
+
+-- Every step has one sign: none that stays put is negative.
+pub told : (negative : Bool) (magnitude start end : ℕ) → Moves negative magnitude start end → (negative ≡ true → 0 < magnitude)
+    → (behind start end ≡ sign negative) × (apart start end ≡ magnitude)
+told false magnitude start end moves _ =
+    let ahead = (ltb-eq-false_iff end start).1 (omega only moves) in
+    (ap (λ it. cond it 1 0) ahead, ap (λ it. cond it (start - end) (end - start)) ahead ∙ omega only moves)
+told true magnitude start end moves some-back =
+    let back = (ltb-eq-true_iff end start).1 (omega only (moves, some-back refl)) in
+    (ap (λ it. cond it 1 0) back, ap (λ it. cond it (start - end) (end - start)) back ∙ omega only moves)
+
+pub signed : (start end : ℕ) → (negative : Bool) × (magnitude : ℕ) × Moves negative magnitude start end × (negative ≡ true → 0 < magnitude)
+signed start end =
+    let cases : (start ≤ end) ⊎ (end < start) = omega in
+    elim cases [
+      | inl ahead ↦ (false, end - start, omega only ahead, λ is. absurd (grind_qf only is))
+      | inr back ↦ (true, start - end, omega only back, λ _. omega only back)
+    ]
+
+pub first-moment : (negative : Bool) (magnitude last now : ℕ) → Moves negative magnitude last now → (negative ≡ true → 0 < magnitude)
+    → (moment none last now ≡ 1 ∷ sign negative ∷ varint magnitude) × (kept none last now ≡ some last)
+unfolding kept moment
+first-moment negative magnitude last now moves some-back =
+    let is = told negative magnitude last now moves some-back in
+    (rw (is.0, is.1) refl, refl)
+
+pub near-moment : (negative : Bool) (delta earlier last now : ℕ) → Moves negative delta (last + last) (now + earlier)
+    → (negative ≡ true → 0 < delta) → delta < 2 ^ 64
+    → (moment (some earlier) last now ≡ 0 ∷ sign negative ∷ varint delta) × (kept (some earlier) last now ≡ some last)
+unfolding kept moment
+near-moment negative delta earlier last now moves some-back near =
+    let is = told negative delta (last + last) (now + earlier) moves some-back in
+    let fits = (ltb-eq-true_iff delta (2 ^ 64)).1 near in
+    (rw (is.0, is.1, fits) refl, rw (is.1, fits) refl)
+
+pub far-moment : (negative : Bool) (delta earlier last now : ℕ) → Moves negative delta (last + last) (now + earlier)
+    → (negative ≡ true → 0 < delta) → 2 ^ 64 ≤ delta
+    → (moment (some earlier) last now ≡ 2 ∷ varint now) × (kept (some earlier) last now ≡ none)
+unfolding kept moment
+far-moment negative delta earlier last now moves some-back far =
+    let is = told negative delta (last + last) (now + earlier) moves some-back in
+    let over = (ltb-eq-false_iff delta (2 ^ 64)).1 far in
+    (rw (is.1, over) refl, rw (is.1, over) refl)
+
+-- ---- The codec's state
+
+pub fresh : (negative : Bool) (magnitude last : ℕ) → IsStep false negative magnitude last none
+unfolding IsStep
+fresh _ _ _ = refl
+
+pub stepping : (negative : Bool) (magnitude last now : ℕ) → Moves negative magnitude last now → IsStep true negative magnitude now (some last)
+unfolding IsStep
+stepping _ _ _ _ moves = (refl, moves)
+
+pub is-still : (stepped negative : Bool) (magnitude last : ℕ) → IsStep stepped negative magnitude last none → stepped ≡ false
+unfolding IsStep
+is-still _ _ _ _ still = still
+
+pub is-stepping : (stepped negative : Bool) (magnitude last earlier : ℕ) → IsStep stepped negative magnitude last (some earlier)
+    → (stepped ≡ true) × Moves negative magnitude earlier last
+unfolding IsStep
+is-stepping _ _ _ _ _ step = step
+
+-- ---- Reading
+
+-- A step from `last`, or one from where the last step would lead again.
+abbrev pub Tells : (stepped before : Bool) (magnitude last now mode : ℕ) (negative : Bool) (delta : ℕ) → Type 0
+Tells stepped before magnitude last now mode negative delta =
+    ((mode ≡ 1) × Moves negative delta last now)
+    ⊎ ((mode ≡ 0) × (stepped ≡ true) × ((earlier : ℕ) × Moves before magnitude earlier last × Moves negative delta (last + last) (now + earlier)))
+
+abbrev pub Told : (stepped before : Bool) (magnitude last : ℕ) (earlier : Option ℕ) (now : ℕ) → Type 0
+Told stepped before magnitude last earlier now =
+    ((moment earlier last now ≡ 2 ∷ varint now) × (kept earlier last now ≡ none))
+    ⊎ ((mode : ℕ) × (negative : Bool) × (delta : ℕ) × (moment earlier last now ≡ mode ∷ sign negative ∷ varint delta)
+      × (kept earlier last now ≡ some last) × (delta < 2 ^ 64) × Tells stepped before magnitude last now mode negative delta)
+
+pub reading : (stepped before : Bool) (magnitude last : ℕ) (earlier : Option ℕ) (now : ℕ)
+    → IsStep stepped before magnitude last earlier → last < 2 ^ 64 → now < 2 ^ 64 → Told stepped before magnitude last earlier now
+unfolding IsStep
+reading stepped before magnitude last none now _ small-last small-now =
+    let (negative, delta, moves, some-back) = signed last now in
+    let (bytes, keeps) = first-moment negative delta last now moves some-back in
+    inr (1, negative, delta, bytes, keeps, in-word negative delta last now moves small-last small-now, inl (refl, moves))
+reading stepped before magnitude last (some earlier) now (moving, moved) small-last small-now =
+    let (negative, delta, moves, some-back) = signed (last + last) (now + earlier) in
+    let cases : (delta < 2 ^ 64) ⊎ (2 ^ 64 ≤ delta) = omega in
+    elim cases [
+      | inl near ↦
+        let (bytes, keeps) = near-moment negative delta earlier last now moves some-back near in
+        inr (0, negative, delta, bytes, keeps, near, inr (refl, moving, (earlier, moved, moves)))
+      | inr far ↦ inl (far-moment negative delta earlier last now moves some-back far)
+    ]
+
+pub agree : (a b : Bool) → beq a b ≡ true → a ≡ b
+agree true true _ = refl
+agree false false _ = refl
+agree true false is = absurd (grind_qf only is)
+agree false true is = absurd (grind_qf only is)
+
+pub differ : (a b : Bool) → beq a b ≡ false → b ≡ not a
+differ true false _ = refl
+differ false true _ = refl
+differ true true is = absurd (grind_qf only is)
+differ false false is = absurd (grind_qf only is)
+
+pub sign-back : (negative : Bool) → not (eqb (sign negative) 0) ≡ negative
+sign-back false = refl
+sign-back true = refl
+
+pub low-mode : (stepped before : Bool) (magnitude last now mode : ℕ) (negative : Bool) (delta : ℕ)
+    → Tells stepped before magnitude last now mode negative delta → mode < 2
+low-mode _ _ _ _ _ _ _ _ (inl (is, _)) = omega only is
+low-mode _ _ _ _ _ _ _ _ (inr (is, _, _)) = omega only is
+
+-- ---- Lists
+
+pub later-more : (earlier : Option ℕ) (last now : ℕ) (rest : List ℕ)
+    → later earlier last (now ∷ rest) ≡ moment earlier last now ++ later (kept earlier last now) now rest
+unfolding later
+later-more _ _ _ _ = refl
+
+pub later-none : (earlier : Option ℕ) (last : ℕ) → later earlier last [] ≡ []
+unfolding later
+later-none _ _ = refl
+
+pub timestamps-more : (first : ℕ) (rest : List ℕ) → timestamps (first ∷ rest) ≡ varint first ++ later none first rest
+unfolding timestamps
+timestamps-more _ _ = refl
+
+pub timestamps-none : timestamps [] ≡ []
+unfolding timestamps
+timestamps-none = refl
+
+pub times-more : (first : ℕ) (rest : List ℕ) → AreTimes (first ∷ rest) → first < 2 ^ 64 × AreTimes rest
+unfolding AreTimes
+times-more _ _ are = are

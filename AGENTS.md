@@ -8,7 +8,7 @@
 - **Bound peer resources by design:** Every series map, label dictionary, ring buffer, active query, and event batch must enforce hard memory/cardinality ceilings with proven per-prefix overflow handling (exact folding for Delta streams, fail-loud shedding with diagnostic counters for uncapped cumulative streams) and seeded hashing (`SeededState`) so hostile or high-cardinality inputs can never OOM or hash-flood the engine.
 - **Fail loud on invalid math/inputs:** Handle `NaN`, `±Inf`, and timestamp/counter boundary violations explicitly at ingestion (`MaybeNan<f64>`, explicit `Option<start_ms>` reset semantics, and explicit end-of-series markers); never let `NaN` silently poison gauges or histograms.
 - **Observability only:** Never couple billing/invoicing guarantees to the metrics pipeline.
-- **Zero Rust↔JS divergence:** Export Rust crates via `mir2rs` and browser/JS bindings via `mir2llvm` for wasm32 (`mir2llvm-web` at this pin) and `snek js` for WasmGC from the same `.rt` cores rather than hand-writing parallel implementations.
+- **Zero Rust↔JS divergence:** Generate Rust crates (`mir2rs`) and browser bindings (wasm32) from the same `.rt` cores. Keep the implementation in Rattle.
 
 # Development
 

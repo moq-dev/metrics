@@ -124,12 +124,23 @@ pub fn validate_scope_prefix(scope: &str) -> Result<(), QueryError> { if !valid_
 pub fn validate_text(text: &str, max: usize) -> Result<(), QueryError> { if text.is_empty() || text.len() > max || text.as_bytes().iter().any(|it| *it < 0x20 || *it == 0x7f) { Err(QueryError::Invalid) } else { Ok(()) } }
 pub fn own_text(text: &str, max: usize) -> Result<String, QueryError> { validate_text(text, max)?; let mut out = String::new(); out.try_push_str(text).map_err(|_| QueryError::Allocation)?; Ok(out) }
 pub fn has_wildcard(text: &str) -> bool { let mut segment = Vec::new(); for byte in text.as_bytes() { if *byte == b'/' { if segment.as_slice() == b"*" || segment.as_slice() == b"**" { return true; } segment.clear(); } else if segment.try_push(*byte).is_err() { return true; } } segment.as_slice() == b"*" || segment.as_slice() == b"**" }
-pub fn boundary_prefix(prefix: &str, scope: &str) -> bool { scope == prefix || (scope.len() > prefix.len() && scope.as_bytes().get(prefix.len()) == Some(&b'/') && scope.get(..prefix.len()) == Some(prefix)) }
+pub fn boundary_prefix(prefix: &str, scope: &str) -> bool
+    ensures { result ≡ true → specs.boundary_prefix prefix.now scope.now ≡ true }
+{
+    let prefix_bytes = prefix.as_bytes();
+    let scope_bytes = scope.as_bytes();
+    if !scope_bytes.starts_with(prefix_bytes) { return false; }
+    if scope.len() == prefix.len() { return true; }
+    if scope_bytes[prefix.len()] != b'/' { return false; }
+    true
+}
 fn direct_child(prefix: &str, scope: &str) -> bool { if !boundary_prefix(prefix, scope) || scope == prefix { return false; } let Some(start) = prefix.len().checked_add(1) else { return false }; let Some(rest) = scope.get(start..) else { return false }; let mut escaped = false; for byte in rest.as_bytes() { if escaped { escaped = false; } else if *byte == b'\\' { escaped = true; } else if *byte == b'/' { return false; } } !escaped }
 fn valid_rate(rate: RateOp) -> bool { match rate { RateOp::Raw => true, RateOp::Rate { window_ms } | RateOp::Increase { window_ms } | RateOp::Delta { window_ms } => window_ms > 0 && window_ms <= MAX_WINDOW_MS } }
 fn predicate_before(a: &LabelPredicate, b: &LabelPredicate) -> bool { a.key.as_str() < b.key.as_str() || (a.key.as_str() == b.key.as_str() && (rank(a.op) < rank(b.op) || (rank(a.op) == rank(b.op) && a.value.as_str() < b.value.as_str()))) }
 fn same_predicate(a: &LabelPredicate, b: &LabelPredicate) -> bool { a.op == b.op && same_bytes(a.key.as_bytes(), b.key.as_bytes()) && same_bytes(a.value.as_bytes(), b.value.as_bytes()) }
-pub fn same_bytes(a: &[u8], b: &[u8]) -> bool { if a.len() != b.len() { return false; } for index in 0..a.len() { if a[index] != b[index] { return false; } } true }
+pub fn same_bytes(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ true → a.now ≡ b.now }
+{ if a.len() != b.len() { return false; } for index in 0..a.len() { if a[index] != b[index] { return false; } } true }
 fn rank(op: PredicateOp) -> u8 { match op { PredicateOp::Equal => 0, PredicateOp::NotEqual => 1, PredicateOp::Prefix => 2, PredicateOp::Glob => 3, PredicateOp::Regex => 4 } }
 fn group_before(a: &GroupKey, b: &GroupKey) -> bool { match (a, b) { (GroupKey::Label { name: an }, GroupKey::Label { name: bn }) => an.as_str() < bn.as_str(), (GroupKey::Label { .. }, GroupKey::Prefix { .. }) => true, (GroupKey::Prefix { .. }, GroupKey::Label { .. }) => false, (GroupKey::Prefix { depth: ad }, GroupKey::Prefix { depth: bd }) => ad < bd } }
 fn same_group(a: &GroupKey, b: &GroupKey) -> bool { match (a, b) { (GroupKey::Label { name: an }, GroupKey::Label { name: bn }) => an.as_str() == bn.as_str(), (GroupKey::Prefix { depth: ad }, GroupKey::Prefix { depth: bd }) => ad == bd, _ => false } }

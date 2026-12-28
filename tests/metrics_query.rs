@@ -1,6 +1,6 @@
 use metrics_query::{
-    QueryError, decode_plan, decode_track, encode_plan, hash_plan, hostile_case, matches_plan,
-    name_plan, parse, parse_bytes, query_cases,
+    QueryError, canonical_round_trip, decode_plan, decode_track, encode_plan, hash_plan,
+    hostile_case, matches_plan, name_plan, parse, parse_bytes, query_cases,
 };
 
 const GRANT: &str = "cdn/p1";
@@ -113,9 +113,9 @@ fn scope_authorization_and_overflow_queries_are_explicit() {
     );
     assert!(parse("metrics('cdn/p1/**') | quantile(0.9999)", GRANT).is_ok());
     let direct = parse("metrics('cdn/p1/*') | sum", GRANT).expect("direct selector");
-    assert!(matches_plan(direct, "cdn/p1", true));
+    assert!(matches_plan(direct, GRANT, "cdn/p1", true));
     let escaped = parse("metrics('cdn/p1/*') | sum", GRANT).expect("escaped scope");
-    assert!(matches_plan(escaped, "cdn/p1/room\\/a", false));
+    assert!(matches_plan(escaped, GRANT, "cdn/p1/room\\/a", false));
     assert!(matches!(
         parse(
             "metrics('cdn/p1/**') | where region == 'eu' | where region == 'eu'",
@@ -123,6 +123,12 @@ fn scope_authorization_and_overflow_queries_are_explicit() {
         ),
         Err(QueryError::NonCanonical)
     ));
+
+    let bytes = encoded("metrics('cdn/p1/**') | sum");
+    assert_eq!(
+        canonical_round_trip(&bytes, GRANT).expect("canonical round trip"),
+        bytes
+    );
 
     let valid = encoded("metrics('cdn/p1/**') | rate(1s) | sum");
     let marker = valid

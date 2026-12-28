@@ -1,0 +1,39 @@
+# Canonical metrics query core
+
+`metrics_query` is the bounded Rattle core for structured metrics queries. It
+contains the query AST, a small pipeline parser, scope authorization, and a
+deterministic binary representation used directly in MoQ track names. Query
+time ranges are intentionally absent from the AST. A subscription carries its
+range separately so a relative range does not change a shared live track.
+
+The parser accepts `metrics('scope')` followed by `where`, `event`, rate or
+delta operations, aggregates, `by (...)` grouping, and `every` or `stale`
+durations. Scope selectors support exact paths, direct children with `/*`,
+recursive subtrees with `/**`, and `overflow(path)`. Wildcard selectors include
+overflow series in aggregate matches. Pushed scope prefixes reject wildcards.
+The caller's granted prefix is checked before a plan is returned.
+
+All peer-controlled text, predicates, group keys, top-k values, durations, AST
+depth, and encoded track bytes have hard ceilings. Predicates and group keys are
+sorted as they enter the plan, while duplicate keys are rejected. Canonical
+bytes use a versioned compact encoding, and the track name is
+`<scope>/.metrics/q/<base64url>` with a 1,024-byte total limit. `count_distinct`
+retains its label argument in that encoding.
+
+The public Rust and WebAssembly APIs pass `Plan` as an opaque generated handle.
+The handle is consumed exactly once by `encode_plan`, `hash_plan`, or
+`name_plan`, so callers do not need a byte re-encoding shim for the nested AST.
+
+<!-- proven -->
+| Claim | How we know |
+| --- | --- |
+| The parser, AST validation, authorization check, canonical encoder, FNV hash, and base64url track-name encoder have no undefined behavior, never panic, and terminate for arbitrary byte slices and strings. | **Proven** by Rattle for the MIR of [the `.rt` sources](src), with fallible allocations as the only allowance in [the allocation policy](specs/Allows.antt). |
+| Scope matching is boundary-aware, wildcard selectors include overflow series, pushed scopes reject wildcards, and plans cannot authorize outside their granted prefix. | **Proven** for the corresponding MIR invariants where the proof obligations close, and **tested** at the generated boundary in [Rust](../../tests/metrics_query.rs) and [Node.js](../../tests/metrics_query.mjs). |
+| Predicate and group-key ordering is normalized, duplicate entries are refused, limits are enforced, and equivalent pipelines have identical bytes, hashes, and track names. | **Tested** in [Rust](../../tests/metrics_query.rs) and [Node.js](../../tests/metrics_query.mjs). |
+| Rust, WasmGC, and LLVM wasm32 parse the same dashboard and relay view queries and return the same canonical bytes and authorization errors. | **Tested** in [Rust](../../tests/metrics_query.rs) and [Node.js](../../tests/metrics_query.mjs) against generated outputs. |
+| Translation, JavaScript runtimes, WebAssembly engines, and allocator behavior at the foreign boundary are correct. | **Tested**, not proven, by the generated Rust and both WebAssembly packages. |
+<!-- /proven -->
+
+The proof ends at MIR. This crate has no network, storage, TLS, or other
+foreign-function assumptions. Run `just prove` to check the committed MIR
+hashes and `just test` to exercise generated Rust, WasmGC, and LLVM wasm32.

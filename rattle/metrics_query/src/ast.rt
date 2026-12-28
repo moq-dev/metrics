@@ -140,28 +140,29 @@ fn validate_pattern(value: &str, op: PredicateOp) -> Result<(), QueryError> {
     let mut escaped = false;
     let mut in_class = false;
     let mut class_has_value = false;
-    let mut atom = false;
+    let mut term = false;
+    let mut quantifiable = false;
     for byte in value.as_bytes() {
         if *byte < 0x20 || *byte == 0x7f { return Err(QueryError::Invalid); }
-        if escaped { escaped = false; if in_class { class_has_value = true; } else { atom = true; } continue; }
+        if escaped { escaped = false; if in_class { class_has_value = true; } else { term = true; quantifiable = true; } continue; }
         if *byte == b'\\' { escaped = true; continue; }
         if in_class {
             if *byte == b']' {
                 if !class_has_value { return Err(QueryError::Invalid); }
-                in_class = false; atom = true;
+                in_class = false; term = true; quantifiable = true;
             } else { class_has_value = true; }
             continue;
         }
         match *byte {
-            b'[' => { in_class = true; class_has_value = false; }
-            b'(' => { parens = parens.checked_add(1).ok_or(QueryError::Overflow)?; if parens > 16 { return Err(QueryError::Limit); } atom = false; }
-            b')' => { if parens == 0 || !atom { return Err(QueryError::Invalid); } parens -= 1; atom = true; }
-            b'|' => { if !atom { return Err(QueryError::Invalid); } atom = false; }
-            b'*' | b'+' | b'?' => { if !atom { return Err(QueryError::Invalid); } atom = false; }
+            b'[' => { in_class = true; class_has_value = false; quantifiable = false; }
+            b'(' => { parens = parens.checked_add(1).ok_or(QueryError::Overflow)?; if parens > 16 { return Err(QueryError::Limit); } term = false; quantifiable = false; }
+            b')' => { if parens == 0 || !term { return Err(QueryError::Invalid); } parens -= 1; term = true; quantifiable = true; }
+            b'|' => { if !term { return Err(QueryError::Invalid); } term = false; quantifiable = false; }
+            b'*' | b'+' | b'?' => { if !quantifiable { return Err(QueryError::Invalid); } quantifiable = false; }
             b'{' | b'}' => return Err(QueryError::Invalid),
-            _ => atom = true,
+            _ => { term = true; quantifiable = true; },
         }
     }
-    if escaped || in_class || parens != 0 || !atom { return Err(QueryError::Invalid); }
+    if escaped || in_class || parens != 0 || !term { return Err(QueryError::Invalid); }
     Ok(())
 }

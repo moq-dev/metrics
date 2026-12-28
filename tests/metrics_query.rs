@@ -92,6 +92,11 @@ fn scope_authorization_and_overflow_queries_are_explicit() {
         .is_ok()
     );
     assert!(parse("metrics('cdn/p1/**') | where path ~ '[(]' | sum", GRANT).is_ok());
+    assert!(parse("metrics('cdn/p1/**') | where path ~ 'foo.*' | sum", GRANT).is_ok());
+    assert!(parse("metrics('cdn/p1/**') | where path ~ '[0-9]+' | sum", GRANT).is_ok());
+    assert!(parse("metrics('cdn/p1/**') | where path ~ '(a+)' | sum", GRANT).is_ok());
+    assert!(parse("metrics('cdn/p1/**') | where path ~ 'a+|b' | sum", GRANT).is_ok());
+    assert!(parse("metrics('cdn/p1/**') | where path ~ 'a**' | sum", GRANT).is_err());
     assert!(
         parse(
             "metrics('cdn/p1/**') | where city == 'Cote d''Ivoire' | sum",

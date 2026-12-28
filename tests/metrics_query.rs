@@ -1,5 +1,6 @@
 use metrics_query::{
-    QueryError, encode_plan, hash_plan, hostile_case, name_plan, parse, parse_bytes, query_cases,
+    QueryError, decode_plan, decode_track, encode_plan, hash_plan, hostile_case, matches_plan,
+    name_plan, parse, parse_bytes, query_cases,
 };
 
 const GRANT: &str = "cdn/p1";
@@ -22,6 +23,13 @@ fn canonicalization_deduplicates_equivalent_pipeline_orderings() {
     let track = name_plan(parse(first, GRANT).expect("query parses")).expect("track name");
     assert!(track.starts_with("cdn/p1/.metrics/q/"));
     assert!(track.len() <= 1024);
+    let decoded = decode_track(&track, GRANT).expect("track decodes");
+    assert_eq!(encode_plan(decoded).expect("decoded bytes"), encoded(first));
+    let bytes = encoded(first);
+    assert_eq!(
+        encode_plan(decode_plan(&bytes, GRANT).expect("bytes decode")).expect("decoded bytes"),
+        bytes
+    );
 }
 
 #[test]
@@ -50,6 +58,26 @@ fn scope_authorization_and_overflow_queries_are_explicit() {
     assert!(parse("metrics('cdn/p1/*') | sum", GRANT).is_ok());
     assert!(parse("metrics('cdn/p1/**') | delta(10s) | stale 1m", GRANT).is_ok());
     assert!(parse("metrics('cdn/p1/**') | raw | sum", GRANT).is_ok());
+    assert!(parse("metrics('cdn/p1/**') | sum | topk(10, value)", GRANT).is_err());
+    assert!(
+        parse(
+            "metrics('cdn/p1/**') | where protocol ~ 'quic|webrtc' | sum",
+            GRANT
+        )
+        .is_ok()
+    );
+    assert!(
+        parse(
+            "metrics('cdn/p1/**') | where name != 'debug_bytes' | sum",
+            GRANT
+        )
+        .is_err()
+    );
+    assert!(parse("metrics('cdn/p1/**') | quantile(0.9999)", GRANT).is_ok());
+    let direct = parse("metrics('cdn/p1/*') | sum", GRANT).expect("direct selector");
+    assert!(matches_plan(direct, "cdn/p1", true));
+    let escaped = parse("metrics('cdn/p1/room\\\\/a/*') | sum", GRANT).expect("escaped scope");
+    assert!(matches_plan(escaped, "cdn/p1/room\\\\/a/child", false));
     assert!(matches!(
         parse(
             "metrics('cdn/p1/**') | where region == 'eu' | where region == 'eu'",

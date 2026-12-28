@@ -2,7 +2,6 @@
 use crate::ast::*;
 
 pub fn parse(input: &str, grant: &str) -> Result<Plan, QueryError> { parse_bytes(input.as_bytes(), grant) }
-pub fn parse_unchecked(input: &str) -> Result<Plan, QueryError> { parse(input, "*") }
 pub fn parse_bytes(input: &[u8], grant: &str) -> Result<Plan, QueryError> {
     if input.len() > MAX_QUERY_BYTES { return Err(QueryError::Limit); }
     let text = std::str::from_utf8(input).map_err(|_| QueryError::InvalidUtf8)?;
@@ -15,21 +14,27 @@ pub fn parse_bytes(input: &[u8], grant: &str) -> Result<Plan, QueryError> {
     let mut groups: Vec<GroupKey> = Vec::new();
     let mut every = DEFAULT_EVERY_MS;
     let mut stale = DEFAULT_STALENESS_MS;
+    let mut saw_rate = false;
+    let mut saw_aggregate = false;
+    let mut saw_every = false;
+    let mut saw_stale = false;
+    let mut saw_event = false;
+    let mut saw_name = false;
     for field in fields.iter().skip(1) {
-        if field.starts_with("where ") { parse_where(field, &mut filter)?; }
-        else if field.starts_with("event ") { let value = quoted_after(field, "event ")?; filter.set_event_kind(value)?; }
-        else if *field == "raw" { rate = RateOp::Raw; }
-        else if field.starts_with("rate(") { rate = RateOp::Rate { window_ms: parse_duration(field, "rate")? }; }
-        else if field.starts_with("increase(") { rate = RateOp::Increase { window_ms: parse_duration(field, "increase")? }; }
-        else if field.starts_with("delta(") { rate = RateOp::Delta { window_ms: parse_duration(field, "delta")? }; }
-        else if field.starts_with("every ") { every = parse_duration_word(field, "every ")?; }
-        else if field.starts_with("stale ") { stale = parse_duration_word(field, "stale ")?; }
-        else { let (op, parsed_groups) = parse_aggregate(field)?; aggregate = op; groups = parsed_groups; }
+        if field.starts_with("where ") { let is_name = parse_where(field, &mut filter)?; if is_name { if saw_name { return Err(QueryError::NonCanonical); } saw_name = true; } }
+        else if field.starts_with("event ") { if saw_event { return Err(QueryError::NonCanonical); } let value = quoted_after(field, "event ")?; filter.set_event_kind(value.as_str())?; saw_event = true; }
+        else if *field == "raw" { if saw_rate { return Err(QueryError::NonCanonical); } rate = RateOp::Raw; saw_rate = true; }
+        else if field.starts_with("rate(") { if saw_rate { return Err(QueryError::NonCanonical); } rate = RateOp::Rate { window_ms: parse_duration(field, "rate")? }; saw_rate = true; }
+        else if field.starts_with("increase(") { if saw_rate { return Err(QueryError::NonCanonical); } rate = RateOp::Increase { window_ms: parse_duration(field, "increase")? }; saw_rate = true; }
+        else if field.starts_with("delta(") { if saw_rate { return Err(QueryError::NonCanonical); } rate = RateOp::Delta { window_ms: parse_duration(field, "delta")? }; saw_rate = true; }
+        else if field.starts_with("every ") { if saw_every { return Err(QueryError::NonCanonical); } every = parse_duration_word(field, "every ")?; saw_every = true; }
+        else if field.starts_with("stale ") { if saw_stale { return Err(QueryError::NonCanonical); } stale = parse_duration_word(field, "stale ")?; saw_stale = true; }
+        else { if saw_aggregate { return Err(QueryError::NonCanonical); } let (op, parsed_groups) = parse_aggregate(field)?; aggregate = op; groups = parsed_groups; saw_aggregate = true; }
     }
-    let scope = if scope_text.ends_with("/**") { ScopeSelector::recursive(sub(scope_text, 0, scope_text.len() - 3)?)? }
-        else if scope_text.ends_with("/*") { ScopeSelector::direct(sub(scope_text, 0, scope_text.len() - 2)?)? }
-        else if scope_text.starts_with("overflow(") { ScopeSelector::overflow(inside_parens(scope_text)?)? }
-        else { ScopeSelector::exact(scope_text)? };
+    let scope = if scope_text.ends_with("/**") { ScopeSelector::recursive(sub(scope_text.as_str(), 0, scope_text.len() - 3)?)? }
+        else if scope_text.ends_with("/*") { ScopeSelector::direct(sub(scope_text.as_str(), 0, scope_text.len() - 2)?)? }
+        else if scope_text.starts_with("overflow(") { ScopeSelector::overflow(inside_parens(scope_text.as_str())?)? }
+        else { ScopeSelector::exact(scope_text.as_str())? };
     let plan = Plan::new(scope, filter, rate, aggregate, groups, window_spec(every, stale)?)?;
     plan.authorize(grant)?;
     Ok(plan)
@@ -38,18 +43,50 @@ pub fn parse_bytes(input: &[u8], grant: &str) -> Result<Plan, QueryError> {
 fn sub<'a>(text: &'a str, start: usize, end: usize) -> Result<&'a str, QueryError> { text.get(start..end).ok_or(QueryError::Invalid) }
 fn split_pipes(text: &str) -> Result<Vec<&str>, QueryError> {
     let mut result = Vec::new();
-    for field in text.split('|') { if result.len() >= MAX_PIPELINE_FIELDS { return Err(QueryError::Limit); } let field = field.trim(); if field.is_empty() { return Err(QueryError::Invalid); } result.try_push(field).map_err(|_| QueryError::Allocation)?; }
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut quoted = false;
+    for (at, byte) in bytes.iter().enumerate() {
+        if *byte == b'\'' {
+            quoted = !quoted;
+        } else if *byte == b'|' && !quoted {
+            if result.len() >= MAX_PIPELINE_FIELDS { return Err(QueryError::Limit); }
+            let field = text.get(start..at).ok_or(QueryError::Invalid)?.trim();
+            if field.is_empty() { return Err(QueryError::Invalid); }
+            result.try_push(field).map_err(|_| QueryError::Allocation)?;
+            start = at.checked_add(1).ok_or(QueryError::Overflow)?;
+        }
+    }
+    if quoted { return Err(QueryError::Invalid); }
+    if result.len() >= MAX_PIPELINE_FIELDS { return Err(QueryError::Limit); }
+    let field = text.get(start..).ok_or(QueryError::Invalid)?.trim();
+    if field.is_empty() { return Err(QueryError::Invalid); }
+    result.try_push(field).map_err(|_| QueryError::Allocation)?;
     Ok(result)
 }
 fn trim(text: &str) -> &str { text.trim() }
-fn parse_metrics_scope(field: &str) -> Result<&str, QueryError> { if !field.starts_with("metrics(") || !field.ends_with(')') { return Err(QueryError::Invalid); } quoted(sub(field, 8, field.len() - 1)?) }
-fn quoted(text: &str) -> Result<&str, QueryError> { if text.len() < 2 || !text.starts_with('\'') || !text.ends_with('\'') { return Err(QueryError::Invalid); } let inner = sub(text, 1, text.len() - 1)?; if inner.as_bytes().iter().any(|it| *it == b'\'') { return Err(QueryError::Invalid); } Ok(inner) }
-fn quoted_after<'a>(field: &'a str, prefix: &str) -> Result<&'a str, QueryError> { quoted(trim(field.get(prefix.len()..).ok_or(QueryError::Invalid)?)) }
+fn parse_metrics_scope(field: &str) -> Result<String, QueryError> { if !field.starts_with("metrics(") || !field.ends_with(')') { return Err(QueryError::Invalid); } quoted(sub(field, 8, field.len() - 1)?) }
+fn quoted(text: &str) -> Result<String, QueryError> {
+    if text.len() < 2 || !text.starts_with('\'') || !text.ends_with('\'') { return Err(QueryError::Invalid); }
+    let inner = sub(text, 1, text.len() - 1)?;
+    if inner.as_bytes().iter().any(|it| *it == b'\'') { return Err(QueryError::Invalid); }
+    own_text(inner, MAX_TEXT_BYTES)
+}
+fn quoted_after(field: &str, prefix: &str) -> Result<String, QueryError> { quoted(trim(field.get(prefix.len()..).ok_or(QueryError::Invalid)?)) }
 fn inside_parens(field: &str) -> Result<&str, QueryError> { if !field.starts_with("overflow(") || !field.ends_with(')') { return Err(QueryError::Invalid); } Ok(sub(field, 9, field.len() - 1)?) }
-fn parse_where(field: &str, filter: &mut MetricFilter) -> Result<(), QueryError> {
-    let expression = trim(field.get(6..).ok_or(QueryError::Invalid)?); let operators = [" != ", " == ", " ^= ", " ~= ", " ~ "];
-    for operator in operators { if let Some(at) = find_bytes(expression.as_bytes(), operator.as_bytes()) { let key = trim(sub(expression, 0, at)?); let value = quoted(trim(expression.get(at.checked_add(operator.len()).ok_or(QueryError::Overflow)?..).ok_or(QueryError::Invalid)?))?; if key == "name" && operator == " == " { filter.name = own_text(value, MAX_NAME_BYTES)?; return Ok(()); } let op = match operator { " == " => PredicateOp::Equal, " != " => PredicateOp::NotEqual, " ^= " => PredicateOp::Prefix, " ~= " => PredicateOp::Glob, _ => PredicateOp::Regex }; filter.push_predicate(LabelPredicate::new(key, op, value)?)?; return Ok(()); } }
-    Err(QueryError::Invalid)
+fn parse_where(field: &str, filter: &mut MetricFilter) -> Result<bool, QueryError> {
+    let expression = trim(field.get(6..).ok_or(QueryError::Invalid)?);
+    let Some((at, operator)) = find_operator(expression) else { return Err(QueryError::Invalid); };
+    let key = trim(sub(expression, 0, at)?);
+    let value = quoted(trim(expression.get(at.checked_add(operator.len()).ok_or(QueryError::Overflow)?..).ok_or(QueryError::Invalid)?))?;
+    if key == "name" {
+        if operator != " == " { return Err(QueryError::Invalid); }
+        filter.name = own_text(value.as_str(), MAX_NAME_BYTES)?;
+        return Ok(true);
+    }
+    let op = match operator { " == " => PredicateOp::Equal, " != " => PredicateOp::NotEqual, " ^= " => PredicateOp::Prefix, " ~= " => PredicateOp::Glob, _ => PredicateOp::Regex };
+    filter.push_predicate(LabelPredicate::new(key, op, value.as_str())?)?;
+    Ok(false)
 }
 fn parse_aggregate(field: &str) -> Result<(AggregateOp, Vec<GroupKey>), QueryError> {
     let (operation, grouping) = if let Some(at) = find_bytes(field.as_bytes(), b" by ") { (sub(field, 0, at)?, field.get(at.checked_add(4).ok_or(QueryError::Overflow)?..).ok_or(QueryError::Invalid)?) } else { (field, "") };
@@ -69,10 +106,13 @@ fn split_comma(text: &str) -> Result<Vec<&str>, QueryError> {
 }
 fn parse_duration(field: &str, name: &str) -> Result<u64, QueryError> { if !field.starts_with(name) || !field.ends_with(')') { return Err(QueryError::Invalid); } parse_duration_word(sub(field, name.len() + 1, field.len() - 1)?, "") }
 fn parse_duration_word(field: &str, prefix: &str) -> Result<u64, QueryError> { let value = trim(field.get(prefix.len()..).ok_or(QueryError::Invalid)?); if value.len() < 2 { return Err(QueryError::Invalid); } let unit = value.as_bytes()[value.len() - 1]; let number = parse_u64(sub(value, 0, value.len() - 1)?)?; let multiplier = match unit { b's' => 1000, b'm' => 60 * 1000, b'h' => 60 * 60 * 1000, _ => return Err(QueryError::Invalid) }; let result = number.checked_mul(multiplier).ok_or(QueryError::Overflow)?; if result == 0 || result > MAX_WINDOW_MS { Err(QueryError::Limit) } else { Ok(result) } }
-fn parse_quantile(value: &str) -> Result<u16, QueryError> {
-    let value = trim(value); let pieces = split_decimal(value)?; let whole = parse_u16(pieces.0)?; if whole > 1 { return Err(QueryError::Invalid); }
-    let fraction = match pieces.1.len() { 0 => 0, 1 => parse_u16(pieces.1)?.checked_mul(100).ok_or(QueryError::Overflow)?, 2 => parse_u16(pieces.1)?.checked_mul(10).ok_or(QueryError::Overflow)?, 3 => parse_u16(pieces.1)?, _ => return Err(QueryError::Invalid) };
-    let milli = whole.checked_mul(1000).and_then(|it| it.checked_add(fraction)).ok_or(QueryError::Overflow)?; if milli > 1000 { return Err(QueryError::Invalid); } Ok(milli)
+fn parse_quantile(value: &str) -> Result<u32, QueryError> {
+    let value = trim(value); let pieces = split_decimal(value)?; let whole = parse_u32(pieces.0)?; if whole > 1 || pieces.1.len() > 6 { return Err(QueryError::Invalid); }
+    let digits = parse_u32(if pieces.1.is_empty() { "0" } else { pieces.1 })?;
+    let mut multiplier = 1u32;
+    for _ in pieces.1.len()..6 { multiplier = multiplier.checked_mul(10).ok_or(QueryError::Overflow)?; }
+    let fraction = digits.checked_mul(multiplier).ok_or(QueryError::Overflow)?;
+    let million = whole.checked_mul(1_000_000).and_then(|it| it.checked_add(fraction)).ok_or(QueryError::Overflow)?; if million > 1_000_000 { return Err(QueryError::Invalid); } Ok(million)
 }
 fn split_decimal(value: &str) -> Result<(&str, &str), QueryError> { let bytes = value.as_bytes(); let mut at = None; for (index, byte) in bytes.iter().enumerate() { if *byte == b'.' { if at.is_some() { return Err(QueryError::Invalid); } at = Some(index); } } match at { Some(index) => Ok((sub(value, 0, index)?, value.get(index.checked_add(1).ok_or(QueryError::Overflow)?..).ok_or(QueryError::Invalid)?)), None => Ok((value, "")) } }
 fn parse_u8(value: &str) -> Result<u8, QueryError> { let n = parse_u64(value)?; u8::try_from(n).map_err(|_| QueryError::Limit) }
@@ -80,3 +120,4 @@ fn parse_u16(value: &str) -> Result<u16, QueryError> { let n = parse_u64(value)?
 fn parse_u32(value: &str) -> Result<u32, QueryError> { let n = parse_u64(value)?; u32::try_from(n).map_err(|_| QueryError::Limit) }
 fn parse_u64(value: &str) -> Result<u64, QueryError> { let bytes = value.as_bytes(); if bytes.is_empty() { return Err(QueryError::Invalid); } let mut out = 0u64; for byte in bytes { if *byte < b'0' || *byte > b'9' { return Err(QueryError::Invalid); } out = out.checked_mul(10).and_then(|it| it.checked_add((*byte - b'0') as u64)).ok_or(QueryError::Overflow)?; } Ok(out) }
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> { if needle.is_empty() { return Some(0); } haystack.windows(needle.len()).position(|it| it == needle) }
+fn find_operator(expression: &str) -> Option<(usize, &'static str)> { let operators = [" != ", " == ", " ^= ", " ~= ", " ~ "]; let mut found: Option<(usize, &'static str)> = None; for operator in operators { if let Some(at) = find_bytes(expression.as_bytes(), operator.as_bytes()) { if found.is_none_or(|current| at < current.0) { found = Some((at, operator)); } } } found }

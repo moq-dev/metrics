@@ -29,7 +29,7 @@ impl ScopeSelector {
         if !valid_scope(scope) { return false; }
         match self.kind {
             ScopeKind::Exact => !overflow && scope == self.prefix.as_str(),
-            ScopeKind::Direct => direct_child(self.prefix.as_str(), scope),
+            ScopeKind::Direct => direct_child(self.prefix.as_str(), scope) || (overflow && scope == self.prefix.as_str()),
             ScopeKind::Recursive => boundary_prefix(self.prefix.as_str(), scope),
             ScopeKind::Overflow => overflow && scope == self.prefix.as_str(),
         }
@@ -43,6 +43,7 @@ pub struct LabelPredicate { pub key: String, pub op: PredicateOp, pub value: Str
 impl LabelPredicate {
     pub fn new(key: &str, op: PredicateOp, value: &str) -> Result<LabelPredicate, QueryError> {
         validate_text(key, MAX_NAME_BYTES)?; validate_text(value, MAX_TEXT_BYTES)?;
+        if matches!(op, PredicateOp::Glob | PredicateOp::Regex) { validate_pattern(value, op)?; }
         Ok(LabelPredicate { key: own_text(key, MAX_NAME_BYTES)?, op, value: own_text(value, MAX_TEXT_BYTES)? })
     }
 }
@@ -65,7 +66,7 @@ pub enum RateOp { Raw, Rate { window_ms: u64 }, Increase { window_ms: u64 }, Del
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub enum OrderBy { Value, Name }
 #[derive(Eq, PartialEq, Drop)]
-pub enum AggregateOp { Sum, Avg, Min, Max, Count, CountDistinct { label: String }, Quantile { milli: u16 }, TopK { k: u32, order_by: OrderBy } }
+pub enum AggregateOp { Sum, Avg, Min, Max, Count, CountDistinct { label: String }, Quantile { milli: u32 }, TopK { k: u32, order_by: OrderBy } }
 #[derive(Eq, PartialEq, Drop)]
 pub enum GroupKey { Label { name: String }, Prefix { depth: u8 } }
 impl GroupKey {
@@ -83,7 +84,7 @@ impl Plan {
     pub fn new(scope: ScopeSelector, filter: MetricFilter, rate: RateOp, aggregate: AggregateOp, mut group_by: Vec<GroupKey>, window: WindowSpec) -> Result<Plan, QueryError> {
         if group_by.len() > MAX_GROUP_KEYS { return Err(QueryError::Limit); }
         if let AggregateOp::TopK { k, .. } = &aggregate { if *k == 0 || *k > MAX_TOPK { return Err(QueryError::Limit); } }
-        if let AggregateOp::Quantile { milli } = &aggregate { if *milli > 1000 { return Err(QueryError::Invalid); } }
+        if let AggregateOp::Quantile { milli } = &aggregate { if *milli > 1_000_000 { return Err(QueryError::Invalid); } }
         let mut canonical = Vec::new();
         for group in group_by {
             canonical.try_reserve(1).map_err(|_| QueryError::Allocation)?;
@@ -95,24 +96,56 @@ impl Plan {
         group_by = canonical;
         Ok(Plan { scope, filter, rate, aggregate, group_by, window })
     }
-    pub fn authorize(&self, grant: &str) -> Result<(), QueryError> { if grant == "*" { return Ok(()); } validate_scope_prefix(grant)?; if !boundary_prefix(grant, self.scope.prefix.as_str()) { Err(QueryError::Unauthorized) } else { Ok(()) } }
+    pub fn authorize(&self, grant: &str) -> Result<(), QueryError> { validate_scope_prefix(grant)?; if !boundary_prefix(grant, self.scope.prefix.as_str()) { Err(QueryError::Unauthorized) } else { Ok(()) } }
     pub fn matches_scope(&self, scope: &str, overflow: bool) -> bool { self.scope.matches(scope, overflow) }
+    pub fn scope(&self) -> &ScopeSelector { &self.scope }
+    pub fn filter(&self) -> &MetricFilter { &self.filter }
+    pub fn rate(&self) -> RateOp { self.rate }
+    pub fn aggregate(&self) -> &AggregateOp { &self.aggregate }
+    pub fn group_by(&self) -> &[GroupKey] { &self.group_by }
+    pub fn window(&self) -> WindowSpec { self.window }
 }
 fn valid_scope(scope: &str) -> bool {
     if scope.is_empty() || scope.len() > MAX_SCOPE_BYTES { return false; }
-    let mut count = 0usize;
-    for part in scope.split('/') { count = count.saturating_add(1); if count > MAX_SCOPE_PARTS || part.is_empty() || part.as_bytes().iter().any(|it| *it < 0x20 || *it == 0x7f) { return false; } }
-    true
+    let mut parts = 1usize;
+    let mut segment = Vec::new();
+    let mut escaped = false;
+    for byte in scope.as_bytes() {
+        if escaped { if *byte != b'/' && *byte != b'\\' { return false; } if segment.try_push(*byte).is_err() { return false; } escaped = false; }
+        else if *byte == b'\\' { escaped = true; }
+        else if *byte == b'/' { if forbidden_segment(segment.as_slice()) { return false; } segment.clear(); parts = parts.saturating_add(1); if parts > MAX_SCOPE_PARTS { return false; } }
+        else { if *byte < 0x20 || *byte == 0x7f || segment.try_push(*byte).is_err() { return false; } }
+    }
+    !escaped && !forbidden_segment(segment.as_slice())
 }
+fn forbidden_segment(segment: &[u8]) -> bool { segment.is_empty() || segment == b"." || segment == b".." || segment == b".overflow" || segment == b"*" || segment == b"**" }
 pub fn validate_scope_prefix(scope: &str) -> Result<(), QueryError> { if !valid_scope(scope) || has_wildcard(scope) { Err(QueryError::Invalid) } else { Ok(()) } }
 pub fn validate_text(text: &str, max: usize) -> Result<(), QueryError> { if text.is_empty() || text.len() > max || text.as_bytes().iter().any(|it| *it < 0x20 || *it == 0x7f) { Err(QueryError::Invalid) } else { Ok(()) } }
 pub fn own_text(text: &str, max: usize) -> Result<String, QueryError> { validate_text(text, max)?; let mut out = String::new(); out.try_push_str(text).map_err(|_| QueryError::Allocation)?; Ok(out) }
-pub fn has_wildcard(text: &str) -> bool { text.as_bytes().iter().any(|it| *it == b'*') }
+pub fn has_wildcard(text: &str) -> bool { let mut segment = Vec::new(); for byte in text.as_bytes() { if *byte == b'/' { if segment.as_slice() == b"*" || segment.as_slice() == b"**" { return true; } segment.clear(); } else if segment.try_push(*byte).is_err() { return true; } } segment.as_slice() == b"*" || segment.as_slice() == b"**" }
 pub fn boundary_prefix(prefix: &str, scope: &str) -> bool { scope == prefix || (scope.len() > prefix.len() && scope.as_bytes().get(prefix.len()) == Some(&b'/') && scope.get(..prefix.len()) == Some(prefix)) }
-fn direct_child(prefix: &str, scope: &str) -> bool { if !boundary_prefix(prefix, scope) || scope == prefix { return false; } let Some(start) = prefix.len().checked_add(1) else { return false }; let Some(rest) = scope.get(start..) else { return false }; !rest.as_bytes().contains(&b'/') }
+fn direct_child(prefix: &str, scope: &str) -> bool { if !boundary_prefix(prefix, scope) || scope == prefix { return false; } let Some(start) = prefix.len().checked_add(1) else { return false }; let Some(rest) = scope.get(start..) else { return false }; let mut escaped = false; for byte in rest.as_bytes() { if escaped { escaped = false; } else if *byte == b'\\' { escaped = true; } else if *byte == b'/' { return false; } } !escaped }
 fn predicate_before(a: &LabelPredicate, b: &LabelPredicate) -> bool { a.key.as_str() < b.key.as_str() || (a.key.as_str() == b.key.as_str() && (rank(a.op) < rank(b.op) || (rank(a.op) == rank(b.op) && a.value.as_str() < b.value.as_str()))) }
 fn same_predicate(a: &LabelPredicate, b: &LabelPredicate) -> bool { a.op == b.op && same_bytes(a.key.as_bytes(), b.key.as_bytes()) && same_bytes(a.value.as_bytes(), b.value.as_bytes()) }
-fn same_bytes(a: &[u8], b: &[u8]) -> bool { if a.len() != b.len() { return false; } for index in 0..a.len() { if a[index] != b[index] { return false; } } true }
+pub fn same_bytes(a: &[u8], b: &[u8]) -> bool { if a.len() != b.len() { return false; } for index in 0..a.len() { if a[index] != b[index] { return false; } } true }
 fn rank(op: PredicateOp) -> u8 { match op { PredicateOp::Equal => 0, PredicateOp::NotEqual => 1, PredicateOp::Prefix => 2, PredicateOp::Glob => 3, PredicateOp::Regex => 4 } }
 fn group_before(a: &GroupKey, b: &GroupKey) -> bool { match (a, b) { (GroupKey::Label { name: an }, GroupKey::Label { name: bn }) => an.as_str() < bn.as_str(), (GroupKey::Label { .. }, GroupKey::Prefix { .. }) => true, (GroupKey::Prefix { .. }, GroupKey::Label { .. }) => false, (GroupKey::Prefix { depth: ad }, GroupKey::Prefix { depth: bd }) => ad < bd } }
 fn same_group(a: &GroupKey, b: &GroupKey) -> bool { match (a, b) { (GroupKey::Label { name: an }, GroupKey::Label { name: bn }) => an.as_str() == bn.as_str(), (GroupKey::Prefix { depth: ad }, GroupKey::Prefix { depth: bd }) => ad == bd, _ => false } }
+
+fn validate_pattern(value: &str, op: PredicateOp) -> Result<(), QueryError> {
+    let mut parens = 0usize;
+    let mut brackets = 0usize;
+    for byte in value.as_bytes() {
+        match op {
+            PredicateOp::Glob => if !(*byte == b'*' || *byte == b'?' || byte.is_ascii_alphanumeric() || b"_./:-".contains(byte)) { return Err(QueryError::Invalid); },
+            PredicateOp::Regex => if !(*byte == b'(' || *byte == b')' || *byte == b'[' || *byte == b']' || *byte == b'|' || *byte == b'^' || *byte == b'$' || *byte == b'+' || *byte == b'?' || *byte == b'*' || *byte == b'\\' || byte.is_ascii_alphanumeric() || b"_./:-".contains(byte)) { return Err(QueryError::Invalid); },
+            _ => return Ok(()),
+        }
+        if *byte == b'(' { parens = parens.checked_add(1).ok_or(QueryError::Overflow)?; if parens > 16 { return Err(QueryError::Limit); } }
+        if *byte == b')' { if parens == 0 { return Err(QueryError::Invalid); } parens -= 1; }
+        if *byte == b'[' { brackets = brackets.checked_add(1).ok_or(QueryError::Overflow)?; if brackets > 16 { return Err(QueryError::Limit); } }
+        if *byte == b']' { if brackets == 0 { return Err(QueryError::Invalid); } brackets -= 1; }
+    }
+    if parens != 0 || brackets != 0 { return Err(QueryError::Invalid); }
+    Ok(())
+}

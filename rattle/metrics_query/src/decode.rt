@@ -1,0 +1,93 @@
+//! Bounded inverse for canonical plan bytes and self-describing track names.
+use crate::ast::*;
+use crate::ast::same_bytes;
+
+pub fn decode_plan(bytes: &[u8], grant: &str) -> Result<Plan, QueryError> {
+    if bytes.is_empty() || bytes.len() > MAX_TRACK_BYTES { return Err(QueryError::Truncated); }
+    let mut reader = Reader { bytes, at: 0 };
+    if reader.byte()? != 1 { return Err(QueryError::Unsupported); }
+    let kind = match reader.byte()? { 0 => ScopeKind::Exact, 1 => ScopeKind::Direct, 2 => ScopeKind::Recursive, 3 => ScopeKind::Overflow, _ => return Err(QueryError::Unsupported) };
+    let scope = ScopeSelector::new(kind, reader.text(MAX_SCOPE_BYTES)?.as_str())?;
+    let mut filter = MetricFilter::new(reader.text(MAX_NAME_BYTES)?.as_str())?;
+    let predicates = reader.count(MAX_PREDICATES)?;
+    for _ in 0..predicates {
+        let key = reader.text(MAX_NAME_BYTES)?;
+        let op = match reader.byte()? { 0 => PredicateOp::Equal, 1 => PredicateOp::NotEqual, 2 => PredicateOp::Prefix, 3 => PredicateOp::Glob, 4 => PredicateOp::Regex, _ => return Err(QueryError::Unsupported) };
+        let value = reader.text(MAX_TEXT_BYTES)?;
+        filter.push_predicate(LabelPredicate::new(key.as_str(), op, value.as_str())?)?;
+    }
+    match reader.byte()? { 0 => {}, 1 => filter.set_event_kind(reader.text(MAX_TEXT_BYTES)?.as_str())?, _ => return Err(QueryError::Unsupported) }
+    let rate = match reader.byte()? { 0 => RateOp::Raw, 1 => RateOp::Rate { window_ms: reader.u64()? }, 2 => RateOp::Increase { window_ms: reader.u64()? }, 3 => RateOp::Delta { window_ms: reader.u64()? }, _ => return Err(QueryError::Unsupported) };
+    let aggregate = match reader.byte()? {
+        0 => AggregateOp::Sum,
+        1 => AggregateOp::Avg,
+        2 => AggregateOp::Min,
+        3 => AggregateOp::Max,
+        4 => AggregateOp::Count,
+        5 => AggregateOp::CountDistinct { label: reader.text(MAX_NAME_BYTES)? },
+        6 => AggregateOp::Quantile { milli: u32::try_from(reader.u64()?).map_err(|_| QueryError::Limit)? },
+        7 => { let k = u32::try_from(reader.u64()?).map_err(|_| QueryError::Limit)?; let order_by = match reader.byte()? { 0 => OrderBy::Value, 1 => OrderBy::Name, _ => return Err(QueryError::Unsupported) }; AggregateOp::TopK { k, order_by } },
+        _ => return Err(QueryError::Unsupported),
+    };
+    let groups = reader.count(MAX_GROUP_KEYS)?;
+    let mut group_by = Vec::new();
+    for _ in 0..groups { group_by.try_push(match reader.byte()? { 0 => GroupKey::label(reader.text(MAX_NAME_BYTES)?.as_str())?, 1 => GroupKey::prefix(u8::try_from(reader.u64()?).map_err(|_| QueryError::Limit)?)?, _ => return Err(QueryError::Unsupported) }).map_err(|_| QueryError::Allocation)?; }
+    let window = window_spec(reader.u64()?, reader.u64()?)?;
+    if reader.at != bytes.len() { return Err(QueryError::NonCanonical); }
+    let plan = Plan::new(scope, filter, rate, aggregate, group_by, window)?;
+    plan.authorize(grant)?;
+    let canonical = plan.canonical_bytes()?;
+    if !same_bytes(canonical.as_slice(), bytes) { return Err(QueryError::NonCanonical); }
+    Ok(plan)
+}
+
+pub fn decode_track(track: &str, grant: &str) -> Result<Plan, QueryError> {
+    if track.len() > MAX_TRACK_BYTES { return Err(QueryError::Limit); }
+    let Some(at) = track.rfind("/.metrics/q/") else { return Err(QueryError::Invalid); };
+    let outer = track.get(..at).ok_or(QueryError::Invalid)?;
+    let encoded = track.get(at.checked_add(12).ok_or(QueryError::Overflow)?..).ok_or(QueryError::Invalid)?;
+    let bytes = base64url_decode(encoded)?;
+    let plan = decode_plan(bytes.as_slice(), grant)?;
+    if plan.scope.prefix.as_str() != outer { return Err(QueryError::Unauthorized); }
+    if plan.track_name()?.as_str() != track { return Err(QueryError::NonCanonical); }
+    Ok(plan)
+}
+
+#[derive(Drop)]
+struct Reader<'a> { bytes: &'a [u8], at: usize }
+impl<'a> Reader<'a> {
+    fn byte(&mut self) -> Result<u8, QueryError> { let value = *self.bytes.get(self.at).ok_or(QueryError::Truncated)?; self.at = self.at.checked_add(1).ok_or(QueryError::Overflow)?; Ok(value) }
+    fn u64(&mut self) -> Result<u64, QueryError> {
+        let mut value = 0u64;
+        for index in 0..10usize {
+            let byte = self.byte()?;
+            let shift = index.checked_mul(7).ok_or(QueryError::Overflow)?;
+            if shift == 63 && byte > 1 { return Err(QueryError::Overflow); }
+            value |= ((byte & 0x7f) as u64) << shift;
+            if byte & 0x80 == 0 {
+                if index > 0 && value < (1u64 << shift) { return Err(QueryError::NonCanonical); }
+                return Ok(value);
+            }
+        }
+        Err(QueryError::Overflow)
+    }
+    fn count(&mut self, max: usize) -> Result<usize, QueryError> { let value = usize::try_from(self.u64()?).map_err(|_| QueryError::Limit)?; if value > max { Err(QueryError::Limit) } else { Ok(value) } }
+    fn text(&mut self, max: usize) -> Result<String, QueryError> { let length = self.count(max)?; let end = self.at.checked_add(length).ok_or(QueryError::Overflow)?; let bytes = self.bytes.get(self.at..end).ok_or(QueryError::Truncated)?; self.at = end; let text = std::str::from_utf8(bytes).map_err(|_| QueryError::InvalidUtf8)?; own_text(text, max) }
+}
+
+fn base64url_decode(text: &str) -> Result<Vec<u8>, QueryError> {
+    if text.len() % 4 == 1 { return Err(QueryError::Invalid); }
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    for chunk in bytes.chunks(4) {
+        let a = decode_base64_byte(*chunk.first().ok_or(QueryError::Invalid)?)? as u32;
+        let b = decode_base64_byte(*chunk.get(1).ok_or(QueryError::Invalid)?)? as u32;
+        out.try_push(u8::try_from((a << 2) | (b >> 4)).map_err(|_| QueryError::Overflow)?).map_err(|_| QueryError::Allocation)?;
+        if chunk.len() > 2 { let c = decode_base64_byte(*chunk.get(2).ok_or(QueryError::Invalid)?)? as u32; out.try_push(u8::try_from((b & 15) << 4 | (c >> 2)).map_err(|_| QueryError::Overflow)?).map_err(|_| QueryError::Allocation)?; if chunk.len() > 3 { let d = decode_base64_byte(*chunk.get(3).ok_or(QueryError::Invalid)?)? as u32; out.try_push(u8::try_from((c & 3) << 6 | d).map_err(|_| QueryError::Overflow)?).map_err(|_| QueryError::Allocation)?; } }
+    }
+    Ok(out)
+}
+
+fn decode_base64_byte(byte: u8) -> Result<u8, QueryError> {
+    match byte { b'A'..=b'Z' => Ok(byte - b'A'), b'a'..=b'z' => Ok(byte - b'a' + 26), b'0'..=b'9' => Ok(byte - b'0' + 52), b'-' => Ok(62), b'_' => Ok(63), _ => Err(QueryError::Invalid) }
+}

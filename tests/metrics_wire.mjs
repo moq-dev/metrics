@@ -210,6 +210,159 @@ const expected = {
 	}],
 };
 
+/** The digest of `seeded` frames that `metrics_wire.rs` also has to write. */
+const CORPUS_DIGEST = 0x88a7a5f16113fef2n;
+const SHARED_BATCHES = 64;
+const MAX = 2n ** 64n - 1n;
+const u64 = (value) => BigInt.asUintN(64, value);
+
+/** Valid batches from a seed. `Seeded` in `metrics_wire.rs` makes the same draws in the same order. */
+function* seeded(w) {
+	let state = 0x9e3779b97f4a7c15n;
+	let bits = 0n;
+	const next = () => {
+		state ^= state >> 12n;
+		state ^= u64(state << 25n);
+		state ^= state >> 27n;
+		return u64(state * 0x2545f4914f6cdd1dn);
+	};
+	const pick = (below) => next() % BigInt(below);
+	const view = new DataView(new ArrayBuffer(8));
+	const float = () => {
+		switch (pick(8)) {
+			case 0n: bits = 0n; break;
+			case 1n: bits = 1n << 63n; break;
+			case 2n: bits ^= 1n << pick(52); break;
+			case 3n: bits ^= 0xffn << 20n; break;
+			case 4n: bits ^= 3n << 30n; break;
+			case 5n: break;
+			case 6n: bits = next(); break;
+			default: bits = 1n;
+		}
+		if (((bits >> 52n) & 0x7ffn) === 0x7ffn) bits ^= 1n << 62n;
+		view.setBigUint64(0, bits);
+		return view.getFloat64(0);
+	};
+	const time = (last) => {
+		switch (pick(8)) {
+			case 0n: return 0n;
+			case 1n: return MAX;
+			case 2n: return next();
+			case 3n:
+			case 4n: return last;
+			case 5n: return u64(last - pick(1000));
+			default: return u64(last + pick(1000));
+		}
+	};
+	const drawLabels = () => w.labels(["a", "b", "c"].slice(0, Number(pick(4))).map((key) => [key, `v${pick(10)}`]));
+	const runs = () => {
+		const near = Number(pick(100));
+		let offset = pick(2) === 0n ? -(2 ** 31) : near;
+		const got = [];
+		for (let left = pick(5); left > 0n; left--) {
+			got.push([offset, 1n + pick(1000)]);
+			if (offset === 2 ** 31 - 1) break;
+			offset = pick(3) === 0n ? 2 ** 31 - 1 : offset + 1 + Number(pick(50));
+		}
+		return got;
+	};
+	const histogram = () => {
+		const scale = Number(pick(25)) - 4;
+		const threshold = pick(2) === 0n ? 0 : 0.25;
+		const zeros = pick(100);
+		const sum = float();
+		const [min, max] = pick(2) === 0n ? [null, null] : [-2, 8];
+		const made = w.histogram(scale, threshold, zeros, sum, min, max);
+		for (const [offset, count] of runs()) assert.equal(w.positive(made, offset, count), null);
+		for (const [offset, count] of runs()) assert.equal(w.negative(made, offset, count), null);
+		return w.histogramValue(made);
+	};
+	for (;;) {
+		const high = next();
+		const batch = w.batch((high << 64n) | next(), next());
+		let [at, kind, counter] = [next(), 0n, 0n];
+		const integer = () => {
+			switch (pick(5)) {
+				case 0n: counter = 0n; break;
+				case 1n: counter = MAX; break;
+				case 2n: counter = next(); break;
+				default: counter += pick(1000);
+			}
+			if (counter > MAX) counter = MAX;
+			return counter;
+		};
+		const signed = () => {
+			switch (pick(4)) {
+				case 0n: return -(2n ** 63n);
+				case 1n: return 2n ** 63n - 1n;
+				case 2n: return BigInt.asIntN(64, next());
+				default: return pick(2000) - 1000n;
+			}
+		};
+		const value = () => {
+			switch (kind) {
+				case 0n: return w.counter("Integer", integer());
+				case 1n: return w.counter("Float", w.finite(float()));
+				case 2n: return w.gauge("Integer", signed());
+				case 3n: return w.gauge("Float", w.finite(float()));
+				case 4n: return histogram();
+				default: return w.ended();
+			}
+		};
+		const temporality = () => {
+			switch (pick(3)) {
+				case 0n: return w.start(null);
+				case 1n: return w.start(next() % (at + 1n));
+				default: return w.delta(1n + pick(1000));
+			}
+		};
+		for (let left = pick(24); left > 0n; left--) {
+			at = time(at);
+			if (pick(3) === 0n) kind = pick(6);
+			const [drawn, over] = [value(), temporality()];
+			const [scope, name] = [`tenant/s${pick(3)}`, `m${pick(5)}`];
+			assert.equal(w.pushSample(batch, w.sample(at, scope, name, drawLabels(), over, drawn)), null);
+		}
+		for (let left = pick(4); left > 0n; left--) {
+			const [seq, when] = [next(), next()];
+			const [scope, kind] = [`tenant/s${pick(3)}`, `k${pick(3)}`];
+			const event = w.event(seq, when, scope, kind, drawLabels());
+			for (let fields = pick(4); fields > 0n; fields--) {
+				const [key, value] = [`f${pick(5)}`, "\u00e9".repeat(Number(pick(10)))];
+				assert.equal(w.field(event, key, value), null);
+			}
+			assert.equal(w.pushEvent(batch, event), null);
+		}
+		yield batch;
+	}
+}
+
+/** Checks that `batch` comes back from its frame, and gives the frame. */
+function roundTrip(w, batch) {
+	const frame = w.encode(batch);
+	assert.ok(frame instanceof Uint8Array);
+	const decoded = w.decode(frame);
+	// Strict equality tells -0 from 0.
+	assert.deepEqual(w.dump(decoded), w.dump(batch));
+	assert.deepEqual(w.encode(decoded), frame);
+	for (const it of [batch, decoded]) it[Symbol.dispose]();
+	return frame;
+}
+
+/** The timestamps, integers and floats that the codecs find hardest. */
+function extremes(w) {
+	const batch = w.batch(1n, 1n);
+	const push = (at, value) =>
+		assert.equal(w.pushSample(batch, w.sample(at, "s", "m", w.labels([]), w.start(null), value)), null);
+	for (const at of [10n, 5n, 5n, 6n, 4n, 4n, 0n, MAX, 0n, MAX, MAX, 0n, 0n]) push(at, w.ended());
+	for (const it of [0n, MAX, 0n, MAX, MAX, 1n]) push(1n, w.counter("Integer", it));
+	for (const it of [-(2n ** 63n), 2n ** 63n - 1n, -1n, 0n, -(2n ** 63n)]) push(1n, w.gauge("Integer", it));
+	for (const it of [1, 1.5, 1.25, 1 + Number.EPSILON, -0, 0, 0, -0, Number.MIN_VALUE, Number.MAX_VALUE]) {
+		push(1n, w.gauge("Float", w.finite(it)));
+	}
+	return batch;
+}
+
 const corpus = [new Uint8Array(), encoder.encode("MW01"), new Uint8Array(1024 * 1024 + 1).fill(0xff)];
 let state = 0x6d2b79f5;
 for (let length = 0; length < 128; length++) {
@@ -252,6 +405,13 @@ for (const load of [loadGC, loadLLVM]) {
 	for (const [name, input, answer] of recorded) {
 		assert.equal(w.recorded(name, new Uint8Array(Buffer.from(input, "hex"))), BigInt(answer), name);
 	}
+	roundTrip(w, extremes(w));
+	const batches = seeded(w);
+	let digest = 0xcbf29ce484222325n;
+	for (let index = 0; index < SHARED_BATCHES; index++) {
+		for (const byte of roundTrip(w, batches.next().value)) digest = u64((digest ^ BigInt(byte)) * 0x100000001b3n);
+	}
+	assert.equal(digest, CORPUS_DIGEST);
 	// Each package reads every hostile frame, and both have to say the same of it.
 	answers.push(corpus.map((data) => {
 		const got = w.decode(data);

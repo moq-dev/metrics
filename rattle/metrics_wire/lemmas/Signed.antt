@@ -1,0 +1,47 @@
+-- Zig-zag, as `put_i64` and `get_i64` reckon it with wrapping operations.
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Int use Fits, wrapped
+from Rattle.metrics_wire.specs.Wire use zigzag
+from RattleIntegers.Integer use neg_ℤ, negsuc, pos, positive_part, ℤ, ◌-ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from native.Bits use bit_and-two-pow-sub-one, mul-two-pow-bit_or
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub flip : (n : ℕ) → n < 2 ^ 63 → wrapped 64 (wrapped 64 (neg_ℤ (negsuc n)) -ℤ pos 1) ≡ pos n
+flip n small = grind_qf only small
+
+pub flip-back : (n : ℕ) → n < 2 ^ 63 → wrapped 64 (wrapped 64 (neg_ℤ (pos n)) -ℤ pos 1) ≡ negsuc n
+flip-back zero small = refl
+flip-back (suc n) small = grind_qf only small
+
+pub zigzag-small : (value : ℤ) → Fits 64 value → zigzag value < 2 ^ 64
+unfolding zigzag
+zigzag-small (pos n) fits = omega only (fits.1.by_parts)
+zigzag-small (negsuc n) fits = omega only (fits.0.by_parts)
+
+pub written-positive : (value : ℤ) → Fits 64 value → pos 0 ≤ℤ value
+    → positive_part value * 2 ^ 1 % 2 ^ 64 ≡ zigzag value
+unfolding zigzag
+written-positive (pos n) fits _ = omega only (fits.1.by_parts)
+written-positive (negsuc n) fits above = absurd (omega only (above.by_parts))
+
+pub written-negative : (value : ℤ) → Fits 64 value → value <ℤ pos 0
+    → bit_or (positive_part (wrapped 64 (wrapped 64 (neg_ℤ value) -ℤ pos 1)) * 2 ^ 1 % 2 ^ 64) 1 ≡ zigzag value
+unfolding zigzag
+written-negative (pos n) fits below = absurd (omega only (below.by_parts))
+written-negative (negsuc n) fits _ =
+    let small : n < 2 ^ 63 = omega only (fits.0.by_parts) in
+    let whole : n * 2 ^ 1 % 2 ^ 64 ≡ n * 2 ^ 1 = omega only small in
+    rw (flip n small, whole) (mul-two-pow-bit_or 1 n 1 omega)
+
+pub read-even : (value : ℤ) → bit_and (zigzag value) 1 ≡ 0 → pos (zigzag value / 2 ^ 1) ≡ value
+unfolding zigzag
+read-even (pos n) _ = ap pos omega
+read-even (negsuc n) even = absurd (omega only (even, bit_and-two-pow-sub-one 1 (n * 2 + 1)))
+
+pub read-odd : (value : ℤ) → Fits 64 value → ¬ (bit_and (zigzag value) 1 ≡ 0)
+    → wrapped 64 (wrapped 64 (neg_ℤ (pos (zigzag value / 2 ^ 1))) -ℤ pos 1) ≡ value
+unfolding zigzag
+read-odd (pos n) fits odd = absurd (odd (bit_and-two-pow-sub-one 1 (n * 2) ∙ omega))
+read-odd (negsuc n) fits _ =
+    let half : (n * 2 + 1) / 2 ^ 1 ≡ n = omega in
+    rw half (flip-back n (omega only (fits.0.by_parts)))

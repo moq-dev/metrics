@@ -367,3 +367,429 @@ fn hostile_frames_are_refused_or_read_back_the_same() {
         }
     }
 }
+
+/// The digest of `seeded` frames that `metrics_wire.mjs` also has to write.
+const CORPUS_DIGEST: u64 = 0x88a7_a5f1_6113_fef2;
+const SHARED_BATCHES: u64 = 64;
+
+/// Valid batches from a seed. `metrics_wire.mjs` makes the same draws in the same order.
+struct Seeded {
+    state: u64,
+    bits: u64,
+}
+
+impl Seeded {
+    fn next(&mut self) -> u64 {
+        self.state ^= self.state >> 12;
+        self.state ^= self.state << 25;
+        self.state ^= self.state >> 27;
+        self.state.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn pick(&mut self, below: u64) -> u64 {
+        self.next() % below
+    }
+
+    /// Mostly near the last one, so that its window is kept or has to widen.
+    fn float(&mut self) -> Finite {
+        self.bits = match self.pick(8) {
+            0 => 0,
+            1 => 1 << 63,
+            2 => self.bits ^ 1 << self.pick(52),
+            3 => self.bits ^ 0xff << 20,
+            4 => self.bits ^ 3 << 30,
+            5 => self.bits,
+            6 => self.next(),
+            _ => 1,
+        };
+        if self.bits >> 52 & 0x7ff == 0x7ff {
+            self.bits ^= 1 << 62;
+        }
+        finite(f64::from_bits(self.bits))
+    }
+
+    fn time(&mut self, last: u64) -> u64 {
+        match self.pick(8) {
+            0 => 0,
+            1 => u64::MAX,
+            2 => self.next(),
+            3 | 4 => last,
+            5 => last.wrapping_sub(self.pick(1000)),
+            _ => last.wrapping_add(self.pick(1000)),
+        }
+    }
+
+    fn labels(&mut self) -> Labels {
+        let mut labels = Labels::empty();
+        for key in &["a", "b", "c"][..self.pick(4) as usize] {
+            let value = format!("v{}", self.pick(10));
+            labels.insert(key, &value).expect("label");
+        }
+        labels
+    }
+
+    fn runs(&mut self) -> Vec<(i32, u64)> {
+        let mut offset = [i32::MIN, self.pick(100) as i32][self.pick(2) as usize];
+        let mut runs = Vec::new();
+        for _ in 0..self.pick(5) {
+            runs.push((offset, 1 + self.pick(1000)));
+            if offset == i32::MAX {
+                break;
+            }
+            offset = match self.pick(3) {
+                0 => i32::MAX,
+                _ => offset + 1 + self.pick(50) as i32,
+            };
+        }
+        runs
+    }
+
+    fn histogram(&mut self) -> ExpHistogram {
+        let scale = self.pick(25) as i8 - 4;
+        let threshold = finite([0.0, 0.25][self.pick(2) as usize]);
+        let zeros = self.pick(100);
+        let sum = self.float();
+        let (min, max) = match self.pick(2) {
+            0 => (None, None),
+            _ => (Some(finite(-2.0)), Some(finite(8.0))),
+        };
+        let mut histogram =
+            ExpHistogram::new(scale, threshold, zeros, sum, min, max).expect("histogram");
+        for (offset, count) in self.runs() {
+            histogram.push_positive(offset, count).expect("run");
+        }
+        for (offset, count) in self.runs() {
+            histogram.push_negative(offset, count).expect("run");
+        }
+        histogram
+    }
+
+    fn batch(&mut self) -> Batch {
+        let run_id = u128::from(self.next()) << 64 | u128::from(self.next());
+        let mut batch = Batch::new(run_id, self.next());
+        let (mut at, mut kind, mut counter) = (self.next(), 0, 0u64);
+        for _ in 0..self.pick(24) {
+            at = self.time(at);
+            if self.pick(3) == 0 {
+                kind = self.pick(6);
+            }
+            let value = match kind {
+                0 => {
+                    counter = match self.pick(5) {
+                        0 => 0,
+                        1 => u64::MAX,
+                        2 => self.next(),
+                        _ => counter.saturating_add(self.pick(1000)),
+                    };
+                    SampleValue::Counter(CounterValue::Integer(counter))
+                }
+                1 => SampleValue::Counter(CounterValue::Float(self.float())),
+                2 => SampleValue::Gauge(GaugeValue::Integer(match self.pick(4) {
+                    0 => i64::MIN,
+                    1 => i64::MAX,
+                    2 => self.next() as i64,
+                    _ => self.pick(2000) as i64 - 1000,
+                })),
+                3 => SampleValue::Gauge(GaugeValue::Float(self.float())),
+                4 => SampleValue::Histogram(self.histogram()),
+                _ => SampleValue::EndOfSeries,
+            };
+            let temporality = match self.pick(3) {
+                0 => UNKNOWN_START,
+                1 => {
+                    let start = self.next();
+                    let start = at.checked_add(1).map_or(start, |end| start % end);
+                    Temporality::Cumulative {
+                        start_ms: Some(start),
+                    }
+                }
+                _ => Temporality::Delta {
+                    window_ms: 1 + self.pick(1000),
+                },
+            };
+            let scope = format!("tenant/s{}", self.pick(3));
+            let name = format!("m{}", self.pick(5));
+            let labels = self.labels();
+            let sample = MetricSample::new(at, &scope, &name, labels, temporality, value);
+            batch.push_sample(sample.expect("sample")).expect("room");
+        }
+        for _ in 0..self.pick(4) {
+            let (seq, at) = (self.next(), self.next());
+            let scope = format!("tenant/s{}", self.pick(3));
+            let kind = format!("k{}", self.pick(3));
+            let labels = self.labels();
+            let mut event = Event::new(seq, at, &scope, &kind, labels).expect("event");
+            for _ in 0..self.pick(4) {
+                let key = format!("f{}", self.pick(5));
+                let value = "\u{e9}".repeat(self.pick(10) as usize);
+                event.push_field(&key, &value).expect("field");
+            }
+            batch.push_event(event).expect("room");
+        }
+        batch
+    }
+}
+
+fn exact(value: &Finite) -> u64 {
+    value.get().to_bits()
+}
+
+/// All that a batch says, with floats by their bits.
+fn dump(batch: &Batch) -> Vec<String> {
+    let mut lines = vec![format!("{} {}", batch.run_id(), batch.batch_id())];
+    for at in 0..batch.sample_count() {
+        let value = match (batch.sample_counter(at), batch.sample_gauge(at)) {
+            (Some(CounterValue::Integer(it)), None) => format!("counter {it}"),
+            (Some(CounterValue::Float(it)), None) => format!("counter bits {}", exact(&it)),
+            (None, Some(GaugeValue::Integer(it))) => format!("gauge {it}"),
+            (None, Some(GaugeValue::Float(it))) => format!("gauge bits {}", exact(&it)),
+            _ => match batch.sample_histogram(at) {
+                Some(it) => format!(
+                    "histogram {} {} {} {} {} {:?} {:?} {:?} {:?}",
+                    it.scale,
+                    exact(&it.zero_threshold),
+                    it.zero_count,
+                    it.count,
+                    exact(&it.sum),
+                    it.min.as_ref().map(exact),
+                    it.max.as_ref().map(exact),
+                    (0..it.positive_runs)
+                        .map(|run| batch.sample_positive_run(at, run).expect("a run"))
+                        .map(|run| (run.offset, run.count))
+                        .collect::<Vec<_>>(),
+                    (0..it.negative_runs)
+                        .map(|run| batch.sample_negative_run(at, run).expect("a run"))
+                        .map(|run| (run.offset, run.count))
+                        .collect::<Vec<_>>(),
+                ),
+                None => {
+                    assert!(batch.sample_kind(at) == Some(SampleKind::EndOfSeries));
+                    "end".to_owned()
+                }
+            },
+        };
+        let temporality = match batch.sample_temporality(at).expect("a sample") {
+            Temporality::Cumulative { start_ms } => format!("since {start_ms:?}"),
+            Temporality::Delta { window_ms } => format!("over {window_ms}"),
+        };
+        let labels: Vec<_> = (0..batch.sample_label_count(at).expect("a sample"))
+            .map(|it| {
+                (
+                    batch.sample_label_key(at, it),
+                    batch.sample_label_value(at, it),
+                )
+            })
+            .collect();
+        lines.push(format!(
+            "{:?} {:?} {:?} {labels:?} {temporality} {value}",
+            batch.sample_timestamp_ms(at),
+            batch.sample_scope(at),
+            batch.sample_name(at),
+        ));
+    }
+    for at in 0..batch.event_count() {
+        let labels: Vec<_> = (0..batch.event_label_count(at).expect("an event"))
+            .map(|it| {
+                (
+                    batch.event_label_key(at, it),
+                    batch.event_label_value(at, it),
+                )
+            })
+            .collect();
+        let fields: Vec<_> = (0..batch.event_field_count(at).expect("an event"))
+            .map(|it| {
+                (
+                    batch.event_field_key(at, it),
+                    batch.event_field_value(at, it),
+                )
+            })
+            .collect();
+        lines.push(format!(
+            "{:?} {:?} {:?} {:?} {labels:?} {fields:?}",
+            batch.event_seq(at),
+            batch.event_timestamp_ms(at),
+            batch.event_scope(at),
+            batch.event_kind(at),
+        ));
+    }
+    lines
+}
+
+fn check_round_trip(batch: &Batch) -> Vec<u8> {
+    let frame = batch.encode().expect("a frame");
+    let decoded = Batch::decode(&frame).expect("its own frame");
+    assert_eq!(dump(&decoded), dump(batch));
+    assert_eq!(decoded.encode().expect("a frame"), frame);
+    frame
+}
+
+#[test]
+fn seeded_batches_round_trip() {
+    let mut seeded = Seeded {
+        state: 0x9e37_79b9_7f4a_7c15,
+        bits: 0,
+    };
+    let mut digest = 0xcbf2_9ce4_8422_2325_u64;
+    for index in 0..4096 {
+        let frame = check_round_trip(&seeded.batch());
+        if index < SHARED_BATCHES {
+            for byte in frame {
+                digest = (digest ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+    }
+    assert_eq!(digest, CORPUS_DIGEST, "got {digest:#x}");
+}
+
+/// Reads the values back through the accessors instead of trusting `==`.
+#[test]
+fn columns_keep_their_extremes() {
+    let ends = |times: &[u64]| {
+        let mut batch = Batch::new(1, 1);
+        for at in times {
+            push(
+                &mut batch,
+                *at,
+                "m",
+                UNKNOWN_START,
+                SampleValue::EndOfSeries,
+            );
+        }
+        batch
+    };
+    const MAX: u64 = u64::MAX;
+    for times in [
+        &[10, 5, 5][..],
+        &[10, 5, 5, 6, 4, 4, 9],
+        &[5, 10, 10, 3, 3],
+        &[0, MAX, 0, MAX, MAX, 0, 0],
+        &[MAX, 0, 1, 2, MAX, MAX - 1, MAX - 2],
+        &[MAX, MAX, 1 << 63, 0, 1 << 63],
+    ] {
+        let decoded = Batch::decode(&check_round_trip(&ends(times))).expect("a batch");
+        let got: Vec<_> = (0..decoded.sample_count())
+            .map(|it| decoded.sample_timestamp_ms(it).expect("a sample"))
+            .collect();
+        assert_eq!(got, times);
+    }
+
+    let mut batch = Batch::new(1, 1);
+    let bits = [
+        1.0f64.to_bits(),
+        // The same window, one inside it, and wider ones on either side.
+        1.0f64.to_bits() ^ 0xff << 20,
+        1.0f64.to_bits() ^ 0x3c << 20,
+        1.0f64.to_bits() ^ 1,
+        1 << 63,
+        0,
+        0,
+        1 << 63,
+        1,
+        f64::MAX.to_bits(),
+        f64::MIN.to_bits(),
+    ];
+    for bits in bits {
+        let value = finite(f64::from_bits(bits));
+        let value = SampleValue::Gauge(GaugeValue::Float(value));
+        push(&mut batch, 1, "m", UNKNOWN_START, value);
+    }
+    let decoded = Batch::decode(&check_round_trip(&batch)).expect("a batch");
+    for (index, bits) in bits.into_iter().enumerate() {
+        let Some(GaugeValue::Float(value)) = decoded.sample_gauge(index as u32) else {
+            panic!("no float at {index}");
+        };
+        assert_eq!(value.get().to_bits(), bits);
+    }
+
+    let mut batch = Batch::new(1, 1);
+    let integers = [i64::MIN, i64::MAX, -1, 0, 1, i64::MIN];
+    for value in integers {
+        let value = SampleValue::Gauge(GaugeValue::Integer(value));
+        push(&mut batch, 1, "m", UNKNOWN_START, value);
+    }
+    let decoded = Batch::decode(&check_round_trip(&batch)).expect("a batch");
+    for (index, integer) in integers.into_iter().enumerate() {
+        let got = decoded.sample_gauge(index as u32);
+        assert!(matches!(got, Some(GaugeValue::Integer(it)) if it == integer));
+    }
+}
+
+#[test]
+fn a_full_dictionary_round_trips() {
+    // Two strings for the scope and name, 64 keys, and a value for every label.
+    let build = |values: usize| {
+        let mut batch = Batch::new(1, 1);
+        for first in (0..values).step_by(64) {
+            let mut labels = Labels::empty();
+            for index in first..values.min(first + 64) {
+                let (key, value) = (format!("k{:02}", index % 64), format!("v{index}"));
+                labels.insert(&key, &value).expect("label");
+            }
+            let end = SampleValue::EndOfSeries;
+            let sample = MetricSample::new(1, "s", "n", labels, UNKNOWN_START, end);
+            batch.push_sample(sample.expect("sample")).expect("room");
+        }
+        batch
+    };
+    check_round_trip(&build(4096 - 66 - 1));
+    check_round_trip(&build(4096 - 66));
+    assert!(matches!(build(4096 - 65).encode(), Err(WireError::Limit)));
+}
+
+/// `events` full events and one whose values share `spare` bytes.
+fn padded(events: u64, width: usize, spare: usize) -> Batch {
+    let mut batch = Batch::new(1, 1);
+    for seq in 0..=events {
+        let mut event = Event::new(seq, 1, "a", "kind", Labels::empty()).expect("event");
+        for field in 0..64 {
+            let width = match seq == events {
+                true => spare.saturating_sub(field * 256).min(256),
+                false => width,
+            };
+            event.push_field("key", &"v".repeat(width)).expect("field");
+        }
+        batch.push_event(event).expect("event");
+    }
+    batch
+}
+
+/// The most spare bytes that still have a frame.
+fn largest(events: u64, width: usize) -> usize {
+    let (mut fits, mut over) = (0, 64 * 256);
+    assert!(padded(events, width, fits).encode().is_ok());
+    assert!(matches!(
+        padded(events, width, over).encode(),
+        Err(WireError::Limit)
+    ));
+    while fits + 1 < over {
+        let middle = (fits + over) / 2;
+        match padded(events, width, middle).encode() {
+            Ok(_) => fits = middle,
+            Err(error) => {
+                assert!(error == WireError::Limit);
+                over = middle;
+            }
+        }
+    }
+    fits
+}
+
+#[test]
+fn frames_right_at_the_byte_limits_round_trip() {
+    // Long values fill the frame first.
+    let frame = check_round_trip(&padded(63, 256, largest(63, 256)));
+    assert_eq!(frame.len(), MAX_FRAME_BYTES);
+
+    // Empty ones cost the decoder more than their bytes: 83 a field, 189 an event and 71 for the
+    // other lists, all by `DecodeBudget`.
+    let decoded = |events: usize, spare: usize| {
+        let strings = 3 * 24 + "a".len() + "kind".len() + "key".len();
+        let event = 128 + 17 + 20 + 24 + 24 + 64 * (48 + 19 + 16);
+        strings + 4 * 24 + (events + 1) * event + spare
+    };
+    let events = (2 * MAX_FRAME_BYTES - decoded(0, 0)) / (decoded(1, 0) - decoded(0, 0)) - 1;
+    let spare = largest(events as u64, 0);
+    let frame = check_round_trip(&padded(events as u64, 0, spare));
+    assert!(frame.len() < MAX_FRAME_BYTES);
+    assert_eq!(decoded(events, spare), 2 * MAX_FRAME_BYTES);
+}

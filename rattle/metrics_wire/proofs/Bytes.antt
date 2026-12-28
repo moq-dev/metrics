@@ -1,0 +1,117 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Bytes ⦃this_target : ThisTarget⦄ where
+
+from Rattle.metrics_wire.crate.needs use
+    codec-get_bytes-returns-clause-reads-goal,
+    codec-get_bytes-returns-in_err-bytes-clause-reads-goal,
+    codec-get_bytes-returns-in_err-encoded_len-clause-reads-goal,
+    codec-get_bytes-returns-in_err-end-clause-reads-goal,
+    codec-get_bytes-returns-then-encoded_len-max-clause-reads-goal,
+    codec-put_bytes-loop-byte-init-goal,
+    codec-put_bytes-loop-byte-preserved-goal,
+    codec-put_bytes-returns-clause-wrote-goal
+from Rattle.core.specs.Sequences.Slice use Gets, IsRange, between
+from Rattle.metrics_wire.specs.Lemmas.Lists use framed-is, piece, reach
+from Rattle.metrics_wire.specs.Lemmas.Varints use varint-some
+from Rattle.metrics_wire.specs.Wire use framed, varint
+from RattleGenerated.Prelude use List, Option, [], drop, length, usize_bits, ℕ, ◌++◌, ◌+◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
+from RattleLanguage.Target use address_space
+from RattleOwnership.References use RefValue
+from native.List use length-append, take
+from std.List use append-nil, append_assoc
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌
+
+pub codec-put_bytes-loop-byte-init {𝓁} : codec-put_bytes-loop-byte-init-goal {𝓁}
+codec-put_bytes-loop-byte-init known =
+    let out = known.args.out.old in
+    let bytes = known.args.bytes.now in
+    let wrote = known.put_varint.ensures.wrote known.in_ok-put_varint.is ∙ ap (λ it. out ++ varint it) known.len-2.ensures.value in
+    ap (λ it. it ++ known.into_iter.result) (known.try_reserve.ensures.keeps ∙ wrote)
+      ∙ ap (λ it. out ++ varint (length bytes) ++ it) known.into_iter.ensures.value
+      ∙ append_assoc out (varint (length bytes)) bytes ∙ ap (λ it. out ++ it) (sym (framed-is bytes))
+
+pub codec-put_bytes-loop-byte-preserved {𝓁} : codec-put_bytes-loop-byte-preserved-goal {𝓁}
+codec-put_bytes-loop-byte-preserved known =
+    let out = known.loop-byte.out in
+    let byte = known.in-Some.field-0.now in
+    let next = (rw known.in-Some.is at known.next.ensures.value).lower in
+    ap (λ it. it ++ known.borrow-next.new) (known.put_byte.ensures.wrote known.in_ok-put_byte.is)
+      ∙ append_assoc out [ byte ] known.borrow-next.new ∙ ap (λ it. out ++ it) (sym next) ∙ known.loop-byte.invariant
+
+pub codec-put_bytes-returns-clause-wrote {𝓁} : codec-put_bytes-returns-clause-wrote-goal {𝓁}
+codec-put_bytes-returns-clause-wrote known _ =
+    let out = known.loop-byte.out in
+    let done = (rw known.in-None.is at known.next.ensures.value).lower.0 in
+    known.end-out ∙ sym (ap (λ it. out ++ it) done ∙ append-nil out) ∙ known.loop-byte.invariant
+
+pub codec-get_bytes-returns-in_err-encoded_len-clause-reads {𝓁} : codec-get_bytes-returns-in_err-encoded_len-clause-reads-goal {𝓁}
+codec-get_bytes-returns-in_err-encoded_len-clause-reads known bytes rest short small here =
+    let read = known.get_varint-encoded_len.ensures.reads (length bytes) (bytes ++ rest) small
+      (here ∙ ap (λ it. it ++ rest) (framed-is bytes) ∙ append_assoc (varint (length bytes)) bytes rest) in
+    absurd (grind_qf only (read.0, known.in_err-encoded_len.is))
+
+pub codec-get_bytes-returns-then-encoded_len-max-clause-reads {𝓁} : codec-get_bytes-returns-then-encoded_len-max-clause-reads-goal {𝓁}
+codec-get_bytes-returns-then-encoded_len-max-clause-reads known bytes rest short small here =
+    let read = known.get_varint-encoded_len.ensures.reads (length bytes) (bytes ++ rest) small
+      (here ∙ ap (λ it. it ++ rest) (framed-is bytes) ∙ append_assoc (varint (length bytes)) bytes rest) in
+    let long : known.in_ok-encoded_len.field-0 ≡ length bytes = grind_qf only (read.0, known.in_ok-encoded_len.is) in
+    absurd (omega only (long, short, known.if-encoded_len-max.is))
+
+pub codec-get_bytes-returns-in_err-end-clause-reads {𝓁} : codec-get_bytes-returns-in_err-end-clause-reads-goal {𝓁}
+codec-get_bytes-returns-in_err-end-clause-reads known bytes rest short small here =
+    let read = known.get_varint-encoded_len.ensures.reads (length bytes) (bytes ++ rest) small
+      (here ∙ ap (λ it. it ++ rest) (framed-is bytes) ∙ append_assoc (varint (length bytes)) bytes rest) in
+    let long : known.in_ok-encoded_len.field-0 ≡ length bytes = grind_qf only (read.0, known.in_ok-encoded_len.is) in
+    let same : known.in_ok-len.field-0 ≡ length bytes =
+      grind_qf only (known.try_from.ensures.value, known.map_err-len.ensures.value, known.in_ok-len.is, long) in
+    let start = known.borrow-get_varint.new in
+    let whole = reach known.args.data.now (varint (length bytes)) (bytes ++ rest) known.args.at.old
+      (here ∙ ap (λ it. it ++ rest) (framed-is bytes) ∙ append_assoc (varint (length bytes)) bytes rest) (varint-some (length bytes)) in
+    let inside : start + length bytes ≤ length known.args.data.now = omega only (whole, read.1, length-append bytes rest) in
+    let over : ¬ (start + length bytes < 2 ^ usize_bits) =
+      grind_qf only (known.checked_add.ensures.value, known.ok_or-end.ensures.value, known.in_err-end.is, same) in
+    absurd (over (omega only (inside, known.ranges.data-length, known.target-width)))
+
+pub codec-get_bytes-returns-in_err-bytes-clause-reads {𝓁} : codec-get_bytes-returns-in_err-bytes-clause-reads-goal {𝓁}
+codec-get_bytes-returns-in_err-bytes-clause-reads known bytes rest short small here =
+    let read = known.get_varint-encoded_len.ensures.reads (length bytes) (bytes ++ rest) small
+      (here ∙ ap (λ it. it ++ rest) (framed-is bytes) ∙ append_assoc (varint (length bytes)) bytes rest) in
+    let long : known.in_ok-encoded_len.field-0 ≡ length bytes = grind_qf only (read.0, known.in_ok-encoded_len.is) in
+    let same : known.in_ok-len.field-0 ≡ length bytes =
+      grind_qf only (known.try_from.ensures.value, known.map_err-len.ensures.value, known.in_ok-len.is, long) in
+    let start = known.borrow-get_varint.new in
+    let whole = reach known.args.data.now (varint (length bytes)) (bytes ++ rest) known.args.at.old
+      (here ∙ ap (λ it. it ++ rest) (framed-is bytes) ∙ append_assoc (varint (length bytes)) bytes rest) (varint-some (length bytes)) in
+    let inside : start + length bytes ≤ length known.args.data.now = omega only (whole, read.1, length-append bytes rest) in
+    let end : known.in_ok-end.field-0 ≡ start + length bytes =
+      grind_qf only (known.checked_add.ensures.value, known.ok_or-end.ensures.value, known.in_ok-end.is, same) in
+    absurd (go known.get.result known.get.ensures.value (omega only end, omega only (end, inside)) refl)
+  where
+    go : (found : Option (RefValue (List ℕ)))
+        → Gets (IsRange known.args.data.now known.borrow-get_varint.new known.in_ok-end.field-0)
+            (λ part. part.now ≡ between known.args.data.now known.borrow-get_varint.new known.in_ok-end.field-0) found
+        → IsRange known.args.data.now known.borrow-get_varint.new known.in_ok-end.field-0 → known.get.result ≡ found → ⊥
+    go (some _) _ _ is = absurd (grind_qf only (is, known.ok_or-bytes.ensures.value, known.in_err-bytes.is))
+    go none gets fits _ = gets fits
+
+pub codec-get_bytes-returns-clause-reads {𝓁} : codec-get_bytes-returns-clause-reads-goal {𝓁}
+codec-get_bytes-returns-clause-reads known bytes rest short small here =
+    let read = known.get_varint-encoded_len.ensures.reads (length bytes) (bytes ++ rest) small
+      (here ∙ ap (λ it. it ++ rest) (framed-is bytes) ∙ append_assoc (varint (length bytes)) bytes rest) in
+    let long : known.in_ok-encoded_len.field-0 ≡ length bytes = grind_qf only (read.0, known.in_ok-encoded_len.is) in
+    let same : known.in_ok-len.field-0 ≡ length bytes =
+      grind_qf only (known.try_from.ensures.value, known.map_err-len.ensures.value, known.in_ok-len.is, long) in
+    let start = known.borrow-get_varint.new in
+    let whole = reach known.args.data.now (varint (length bytes)) (bytes ++ rest) known.args.at.old
+      (here ∙ ap (λ it. it ++ rest) (framed-is bytes) ∙ append_assoc (varint (length bytes)) bytes rest) (varint-some (length bytes)) in
+    let inside : start + length bytes ≤ length known.args.data.now = omega only (whole, read.1, length-append bytes rest) in
+    let end : known.in_ok-end.field-0 ≡ start + length bytes =
+      grind_qf only (known.checked_add.ensures.value, known.ok_or-end.ensures.value, known.in_ok-end.is, same) in
+    let part = known.in_ok-bytes.field-0 in
+    let got : known.get.result ≡ some part = grind_qf only (known.ok_or-bytes.ensures.value, known.in_ok-bytes.is) in
+    let picks = (rw got at known.get.ensures.value).1 in
+    let pieces = piece known.args.data.now bytes rest start read.2 in
+    ( (part, refl, picks ∙ ap (λ it. drop start (take it known.args.data.now)) end ∙ pieces.0)
+    , omega only (known.end-at, end, read.1, ap length (framed-is bytes), length-append (varint (length bytes)) bytes)
+    , ap (λ it. drop it known.args.data.now) (known.end-at ∙ end) ∙ pieces.1 )

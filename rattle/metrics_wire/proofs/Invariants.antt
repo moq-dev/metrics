@@ -1,0 +1,75 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.metrics_wire.crate.given use
+    codec-get_runs-given, codec-get_timestamp_column-given, codec-get_varint-given, codec-put_bytes-given, codec-put_runs-given,
+    codec-put_timestamp_column-given, codec-put_varint-given, model-check_runs-given
+from Rattle.metrics_wire.specs.Lemmas.Varints use Reading
+from Rattle.core.specs.Numbers.Int use Fits
+from Rattle.metrics_wire.specs.Values use AreRuns, offsets, runs, total
+from Rattle.metrics_wire.specs.Wire use AreTimes, IsStep, framed, later, leb, timestamps, varint
+from Rattle.metrics_wire.types use model-BucketRun as BucketRun
+use Rattle.metrics_wire.types as types
+from std.List use map
+from std.Option use Option, none
+from RattleIntegers.Integer use ℤ
+from RattleGenerated.Prelude use List, length, drop, ℕ, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌≡◌, ◌≤◌
+
+abbrev pub codec-put_varint {𝓁} : codec-put_varint-given {𝓁, _}
+codec-put_varint = record {
+  loop-value = λ now. now.out.old ++ leb (10 - now.for-counter) now.value ≡ now.args.out.old ++ varint now.args.value;
+}
+
+abbrev pub codec-get_varint {𝓁} : codec-get_varint-given {𝓁, _}
+codec-get_varint = record {
+  loop-index = λ now. (value : ℕ) (rest : List ℕ) → value < 2 ^ 64
+    → drop now.args.at.old now.args.data.now ≡ varint value ++ rest
+    → Reading now.index now.value value (drop now.at.old now.args.data.now) rest
+      × (now.at.old + length (drop now.at.old now.args.data.now) ≡ now.args.at.old + length (drop now.args.at.old now.args.data.now));
+}
+
+abbrev pub codec-put_bytes {𝓁} : codec-put_bytes-given {𝓁, _}
+codec-put_bytes = record { loop-byte = λ now. now.out.old ++ now.byte-iterator ≡ now.args.out.old ++ framed now.args.bytes.now; }
+
+abbrev pub codec-put_runs {𝓁} : codec-put_runs-given {𝓁, _}
+codec-put_runs = record {
+  loop-run = λ now. now.out.old ++ offsets now.previous now.run-iterator ≡ now.args.out.old ++ runs now.args.runs.now;
+}
+
+abbrev pub codec-get_runs {𝓁} : codec-get_runs-given {𝓁, _}
+codec-get_runs = record {
+  loop-data = λ now. (its : List BucketRun) (rest : List ℕ) → AreRuns none its → length its ≤ types.model-MAX_HISTOGRAM_RUNS
+    → now.args.budget.old.used + length its * 16 + 24 ≤ types.model-MAX_DECODED_BYTES
+    → drop now.args.at.old now.args.data.now ≡ runs its ++ rest
+    → (left : List BucketRun) × (before : Option ℤ) × AreRuns before left × (now.runs ++ left ≡ its)
+      × (now.for-counter + length left ≡ now.length) × Fits 32 now.previous
+      × (drop now.at.old now.args.data.now ≡ offsets now.previous left ++ rest)
+      × (now.at.old + length (offsets now.previous left) ≡ now.args.at.old + length (runs its));
+}
+
+abbrev pub model-check_runs {𝓁} : model-check_runs-given {𝓁, _}
+model-check_runs = record {
+  loop-run = λ now. (AreRuns none now.args.runs.now → AreRuns now.previous now.run-iterator)
+    × (AreRuns now.previous now.run-iterator → AreRuns none now.args.runs.now)
+    × (now.total + total now.run-iterator ≡ now.args.total + total now.args.runs.now);
+}
+
+abbrev pub codec-put_timestamp_column {𝓁} : codec-put_timestamp_column-given {𝓁, _}
+codec-put_timestamp_column = record {
+  loop-sample = λ now. (earlier : Option ℕ)
+    × IsStep now.clock.stepped now.clock.negative now.clock.magnitude now.clock.last earlier
+    × (now.out.old ++ later earlier now.clock.last (map (λ it. it.timestamp_ms) now.sample-iterator)
+        ≡ now.args.out.old ++ timestamps (map (λ it. it.timestamp_ms) now.args.samples.now));
+}
+
+abbrev pub codec-get_timestamp_column {𝓁} : codec-get_timestamp_column-given {𝓁, _}
+codec-get_timestamp_column = record {
+  loop-data = λ now. (times rest : List ℕ) → AreTimes times → length times ≡ now.args.count
+    → now.args.budget.old.used + now.args.count * 8 + 24 ≤ types.model-MAX_DECODED_BYTES
+    → drop now.args.at.old now.args.data.now ≡ timestamps times ++ rest
+    → (left : List ℕ) × (earlier : Option ℕ) × AreTimes left × (now.timestamps ++ left ≡ times)
+      × (now.for-counter + length left ≡ now.args.count)
+      × IsStep now.clock.stepped now.clock.negative now.clock.magnitude now.clock.last earlier
+      × (drop now.at.old now.args.data.now ≡ later earlier now.clock.last left ++ rest)
+      × (now.at.old + length (later earlier now.clock.last left) ≡ now.args.at.old + length (timestamps times));
+}

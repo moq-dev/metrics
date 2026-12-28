@@ -338,6 +338,30 @@ fn cumulative_streams_count_only_what_is_new() {
 }
 
 #[test]
+fn points_say_their_start_and_the_last_value_is_kept() {
+    let mut f = Fixture::new(wide());
+    let sent = [
+        (Some(5), 1000),
+        (None, 1010),
+        (Some(NOW), 3),
+        (Some(NOW), 9),
+    ];
+    for (start_ms, value) in sent {
+        f.now += 1;
+        let temporality = Temporality::Cumulative { start_ms };
+        f.send(f.now, "a", "n", &[], temporality, integer(value));
+    }
+    let key = f.only("a", false, "n");
+    let starts: Vec<_> = (0..4).map(|at| f.ring.point_start_ms(key, at)).collect();
+    assert_eq!(starts, [Some(5), Some(5), Some(NOW), Some(NOW)]);
+    let increases: Vec<u64> = f.counted(key).iter().map(|point| point.1).collect();
+    assert_eq!(increases, [1000, 10, 3, 6]);
+    let Some(CounterValue::Integer(9)) = f.ring.series_last_counter(key) else {
+        panic!("not the last value");
+    };
+}
+
+#[test]
 fn a_series_that_was_evicted_comes_back_as_a_baseline() {
     let limits = wide().with_times(1000, 1000, 0).unwrap();
     let mut f = Fixture::new(limits);

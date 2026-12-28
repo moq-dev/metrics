@@ -76,6 +76,8 @@ pub struct Point {
     pub timestamp_ms: u64,
     /// Grows with each stored point of any series, for a block writer to go on from.
     pub cursor: u64,
+    /// The start that a cumulative stream had, if it said one.
+    pub start_ms: Option<u64>,
     pub kind: PointKind,
     pub value: PointValue,
 }
@@ -96,6 +98,7 @@ pub struct Series {
     /// All increases since the series is here, and for a histogram the number of its observations.
     pub total: CounterValue,
     pub start_ms: Option<u64>,
+    /// The last snapshot of a cumulative counter, as the emitter sent it.
     pub last: Option<CounterValue>,
     pub last_histogram: Option<ExpHistogram>,
     pub last_ms: Option<u64>,
@@ -210,7 +213,7 @@ impl Series {
     }
 
     /// Stores a point. If the ring or the budget is full, the oldest points of this series make room, and no other's.
-    fn append(&mut self, store: &mut Store<'_>, timestamp_ms: u64, kind: PointKind, value: PointValue, buckets: Option<ExpHistogram>) -> bool {
+    fn append(&mut self, store: &mut Store<'_>, timestamp_ms: u64, start_ms: Option<u64>, kind: PointKind, value: PointValue, buckets: Option<ExpHistogram>) -> bool {
         let heap = match &buckets { Some(buckets) => histogram::heap_bytes(buckets), None => 0 };
         if heap > store.budget.left().saturating_add(self.heap_bytes) { return false; }
         for _ in 0..self.points.len() {
@@ -227,7 +230,7 @@ impl Series {
         if !store.budget.charge(heap) { return false; }
         self.heap_bytes = self.heap_bytes.saturating_add(heap);
         if self.kind.is_histogram() && !self.histograms.push(buckets) { self.free(store.budget, heap); return false; }
-        self.points.push(Point { timestamp_ms, cursor: store.cursor, kind, value })
+        self.points.push(Point { timestamp_ms, cursor: store.cursor, start_ms, kind, value })
     }
 
     /// Adds to a recent point of the same step that no block writer has read.
@@ -282,7 +285,7 @@ impl Series {
         let total = add(self.total, increase).ok_or(Refusal::Range)?;
         if !(self.overflow && self.join(store, timestamp_ms, value, buckets)) {
             let owned = match buckets { Some(buckets) => Some(histogram::copy(buckets).ok_or(Refusal::Bytes)?), None => None };
-            if !self.append(store, timestamp_ms, PointKind::Delta, value, owned) { return Err(Refusal::Bytes); }
+            if !self.append(store, timestamp_ms, None, PointKind::Delta, value, owned) { return Err(Refusal::Bytes); }
         }
         self.total = total;
         self.seen(timestamp_ms, store.now_ms);
@@ -291,14 +294,14 @@ impl Series {
 
     pub fn set_gauge(&mut self, store: &mut Store<'_>, timestamp_ms: u64, value: GaugeValue) -> Result<(), Refusal> {
         if self.is_past(timestamp_ms) { return Err(Refusal::Late); }
-        if !self.append(store, timestamp_ms, PointKind::Gauge, PointValue::Gauge(value), None) { return Err(Refusal::Bytes); }
+        if !self.append(store, timestamp_ms, None, PointKind::Gauge, PointValue::Gauge(value), None) { return Err(Refusal::Bytes); }
         self.seen(timestamp_ms, store.now_ms);
         Ok(())
     }
 
     pub fn end(&mut self, store: &mut Store<'_>, timestamp_ms: u64) -> Result<(), Refusal> {
         if self.is_past(timestamp_ms) { return Err(Refusal::Late); }
-        if !self.append(store, timestamp_ms, PointKind::EndOfSeries, PointValue::EndOfSeries, None) { return Err(Refusal::Bytes); }
+        if !self.append(store, timestamp_ms, None, PointKind::EndOfSeries, PointValue::EndOfSeries, None) { return Err(Refusal::Bytes); }
         self.seen(timestamp_ms, store.now_ms);
         self.ended_ms = Some(timestamp_ms);
         Ok(())
@@ -334,6 +337,11 @@ impl Series {
         Ok(())
     }
 
+    /// The start after a snapshot. One that says none, but goes on, keeps what is known.
+    fn start_of(&self, start_ms: Option<u64>, kind: PointKind) -> Option<u64> {
+        if start_ms.is_none() && kind == PointKind::Increase { self.start_ms } else { start_ms }
+    }
+
     fn commit(&mut self, store: &mut Store<'_>, timestamp_ms: u64, start_ms: Option<u64>, kind: PointKind, total: CounterValue) {
         match kind {
             PointKind::Baseline => count(&mut store.stats.baselines),
@@ -341,7 +349,7 @@ impl Series {
             _ => (),
         }
         self.total = total;
-        if start_ms.is_some() || kind != PointKind::Increase { self.start_ms = start_ms; }
+        self.start_ms = self.start_of(start_ms, kind);
         self.seen(timestamp_ms, store.now_ms);
     }
 
@@ -364,7 +372,7 @@ impl Series {
             Counted::Difference => change.ok_or(Refusal::Range)?,
         };
         let total = add(self.total, increase).ok_or(Refusal::Range)?;
-        if !self.append(store, timestamp_ms, kind, PointValue::Counter(increase), None) { return Err(Refusal::Bytes); }
+        if !self.append(store, timestamp_ms, self.start_of(start_ms, kind), kind, PointValue::Counter(increase), None) { return Err(Refusal::Bytes); }
         self.last = Some(value);
         self.commit(store, timestamp_ms, start_ms, kind, total);
         Ok(())
@@ -392,7 +400,7 @@ impl Series {
         let snapshot = histogram::copy(value).ok_or(Refusal::Bytes)?;
         let heap = histogram::heap_bytes(&snapshot);
         if !store.budget.charge(heap) { return Err(Refusal::Bytes); }
-        if !self.append(store, timestamp_ms, kind, PointValue::Histogram, Some(increase)) {
+        if !self.append(store, timestamp_ms, self.start_of(start_ms, kind), kind, PointValue::Histogram, Some(increase)) {
             store.budget.refund(heap);
             return Err(Refusal::Bytes);
         }

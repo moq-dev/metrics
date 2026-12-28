@@ -8,7 +8,7 @@
 
 - **Series** are keyed by scope, whether it is an overflow, name and canonical labels. A lookup hashes them once with SipHash-1-3 under the caller's keys and walks one chain of a [slab](src/slab.rt) with a fixed number of slots. The series that was unused for the longest goes first, once it is idle for the TTL. If the table is full, a new series takes the slot of one that has ended.
 - **Points** are in a [circular buffer](src/ring.rt) for each series, which doubles up to its limit. If the limit or the byte budget is reached, a series only loses its own oldest points, so a busy one can't take the window of another.
-- **Counters and histograms** are stored as increases, so the sum or merge of the points in a range is what happened in it. `PointKind` says how each came to be:
+- **Counters and histograms** are stored as increases, so the sum or merge of the points in a range is what happened in it. Each point also has the start of its stream, and a series its last counter as it was sent. `PointKind` says how each came to be:
 
   | Sample | Counted |
   | --- | --- |
@@ -41,7 +41,7 @@ An integer total is exact or the sample is refused whole. A histogram's counts a
 | --- | --- |
 | No call panics, overflows, indexes out of bounds or has undefined behavior, for any arguments in any order, and each one ends. | **Proven** by Rattle for the MIR of [the `.rt` sources](src), with `#![never_panics]` and `#![total]` on the whole crate and no `#[partial]`. |
 | Lack of memory never aborts. A call then refuses what it can't store. | **Proven**, with [fallible allocation](specs/Allows.antt) as the only allowance. |
-| The total over all scopes is the exact sum of the accepted integer Delta samples, whatever is folded. So is that at each prefix, but for what a shorter one folded. | **Tested** in [Rust](../../tests/ring.rs) against a plain sum over random hostile traffic, and at each depth for fixed cases. No theorem says it. |
+| Until a series is evicted, which takes its total with it, the total over all scopes is the exact sum of the accepted integer Delta samples, whatever is folded. So is that at each prefix, but for what a shorter one folded. | **Tested** in [Rust](../../tests/ring.rs) against a plain sum over random hostile traffic, and at each depth for fixed cases. No theorem says it. |
 | The bytes in `memory_bytes` never exceed `max_bytes`, and are at least what the allocator has given out between calls. All of them are refunded once everything is evicted. | **Tested** in Rust with a counting allocator over the same traffic. A ring or list that grows also has its old copy for that moment. No theorem says it. |
 | Series, prefixes, points, events and emitters stay within their limits. | **Tested** in Rust. No theorem says it. |
 | No cumulative stream is counted twice, and unknown starts and evicted series add nothing. | **Tested** in Rust for each row of the table above. No theorem says it. |

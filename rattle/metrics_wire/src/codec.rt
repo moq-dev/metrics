@@ -1,0 +1,315 @@
+//! Versioned, bounded binary codec. Strings are length-prefixed and all integers are unsigned LEB128.
+
+use crate::model::*;
+use std::num::MaybeNan;
+
+const MAGIC: [u8; 4] = *b"MW01";
+const VERSION: u8 = 1;
+
+#[partial]
+fn put_byte(out: &mut Vec<u8>, byte: u8) -> Result<(), WireError> {
+    out.try_push(byte).map_err(|_| WireError::Allocation)
+}
+
+#[partial]
+fn put_varint(out: &mut Vec<u8>, value: u64) -> Result<(), WireError> {
+    for byte in value.to_le_bytes() { put_byte(out, byte)?; }
+    Ok(())
+}
+
+#[partial]
+fn get_byte(data: &[u8], at: &mut usize) -> Result<u8, WireError> {
+    let byte = *data.get(*at).ok_or(WireError::Truncated)?;
+    *at += 1;
+    Ok(byte)
+}
+
+#[partial]
+fn get_varint(data: &[u8], at: &mut usize) -> Result<u64, WireError> {
+    let mut bytes = [0; 8];
+    for byte in &mut bytes { *byte = get_byte(data, at)?; }
+    Ok(u64::from_le_bytes(bytes))
+}
+
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), WireError> {
+    if bytes.len() > MAX_DECODED_BYTES { return Err(WireError::Limit); }
+    put_varint(out, u64::try_from(bytes.len()).map_err(|_| WireError::Overflow)?)?;
+    if out.try_reserve(bytes.len()).is_err() { return Err(WireError::Allocation); }
+    for byte in bytes { put_byte(out, *byte)?; }
+    Ok(())
+}
+
+#[partial]
+fn get_bytes<'a>(data: &'a [u8], at: &mut usize, max: usize) -> Result<&'a [u8], WireError> {
+    let encoded_len = get_varint(data, at)?;
+    let max_u64 = u64::try_from(max).map_err(|_| WireError::Limit)?;
+    if encoded_len > max_u64 { return Err(WireError::Limit); }
+    let len = usize::try_from(encoded_len).map_err(|_| WireError::Limit)?;
+    let start = *at;
+    let end = start.checked_add(len).ok_or(WireError::Overflow)?;
+    let bytes = data.get(start..end).ok_or(WireError::Truncated)?;
+    *at = end;
+    Ok(bytes)
+}
+
+#[partial]
+fn put_string(out: &mut Vec<u8>, text: &str, max: usize) -> Result<(), WireError> {
+    if text.len() > max { return Err(WireError::Limit); }
+    put_bytes(out, text.as_bytes())
+}
+
+#[partial]
+fn get_string(data: &[u8], at: &mut usize, max: usize) -> Result<String, WireError> {
+    let bytes = get_bytes(data, at, max)?;
+    let text = std::str::from_utf8(bytes).map_err(|_| WireError::Invalid)?;
+    let mut out = String::new();
+    out.try_push_str(text).map_err(|_| WireError::Allocation)?;
+    Ok(out)
+}
+
+#[partial]
+fn put_finite(out: &mut Vec<u8>, value: Finite) -> Result<(), WireError> {
+    put_u64(out, value.0)
+}
+
+#[partial]
+fn get_finite(data: &[u8], at: &mut usize) -> Result<Finite, WireError> {
+    Finite::new(MaybeNan::new(f64::from_bits(get_u64(data, at)?)))
+}
+
+#[partial]
+fn put_u64(out: &mut Vec<u8>, value: u64) -> Result<(), WireError> { put_varint(out, value) }
+#[partial]
+fn get_u64(data: &[u8], at: &mut usize) -> Result<u64, WireError> { get_varint(data, at) }
+
+#[partial]
+fn put_i64(out: &mut Vec<u8>, value: i64) -> Result<(), WireError> {
+    for byte in value.to_le_bytes() { put_byte(out, byte)?; }
+    Ok(())
+}
+
+#[partial]
+fn get_i64(data: &[u8], at: &mut usize) -> Result<i64, WireError> {
+    let mut bytes = [0; 8];
+    for byte in &mut bytes { *byte = get_byte(data, at)?; }
+    Ok(i64::from_le_bytes(bytes))
+}
+
+fn put_labels(out: &mut Vec<u8>, labels: &Labels) -> Result<(), WireError> {
+    if labels.pairs.len() > MAX_LABELS { return Err(WireError::Limit); }
+    put_u64(out, u64::try_from(labels.pairs.len()).map_err(|_| WireError::Overflow)?)?;
+    for label in &labels.pairs {
+        put_string(out, &label.key, MAX_LABEL_KEY_BYTES)?;
+        put_string(out, &label.value, MAX_LABEL_VALUE_BYTES)?;
+    }
+    Ok(())
+}
+
+#[partial]
+fn get_labels(data: &[u8], at: &mut usize) -> Result<Labels, WireError> {
+    let encoded_count = get_u64(data, at)?;
+    if encoded_count > 64u64 { return Err(WireError::Limit); }
+    let count = usize::try_from(encoded_count).map_err(|_| WireError::Limit)?;
+    if count > MAX_LABELS { return Err(WireError::Limit); }
+    let mut pairs = Vec::new();
+    for _ in 0..count {
+        let key = get_string(data, at, MAX_LABEL_KEY_BYTES)?;
+        let value = get_string(data, at, MAX_LABEL_VALUE_BYTES)?;
+        pairs.try_push(Label { key, value }).map_err(|_| WireError::Allocation)?;
+    }
+    Labels::new(pairs)
+}
+
+#[partial]
+fn put_temporality(out: &mut Vec<u8>, value: Temporality) -> Result<(), WireError> {
+    match value {
+        Temporality::Cumulative { start_ms } => { put_byte(out, 0)?; match start_ms { None => put_byte(out, 0), Some(value) => { put_byte(out, 1)?; put_u64(out, value) } } },
+        Temporality::Delta { window_ms } => { if window_ms == 0 { return Err(WireError::Invalid); } put_byte(out, 1)?; put_u64(out, window_ms) },
+    }
+}
+
+#[partial]
+fn get_temporality(data: &[u8], at: &mut usize) -> Result<Temporality, WireError> {
+    match get_byte(data, at)? {
+        0 => match get_byte(data, at)? { 0 => Ok(Temporality::Cumulative { start_ms: None }), 1 => Ok(Temporality::Cumulative { start_ms: Some(get_u64(data, at)?) }), _ => Err(WireError::Invalid) },
+        1 => { let window_ms = get_u64(data, at)?; if window_ms == 0 { Err(WireError::Invalid) } else { Ok(Temporality::Delta { window_ms }) } },
+        _ => Err(WireError::Invalid),
+    }
+}
+
+#[partial]
+fn put_histogram(out: &mut Vec<u8>, histogram: &ExpHistogram) -> Result<(), WireError> {
+    histogram.validate()?;
+    for byte in histogram.scale.to_le_bytes() { put_byte(out, byte)?; }
+    put_finite(out, histogram.zero_threshold)?;
+    put_u64(out, histogram.zero_count)?;
+    put_u64(out, histogram.count)?;
+    put_finite(out, histogram.sum)?;
+    match histogram.min { None => put_byte(out, 0)?, Some(value) => { put_byte(out, 1)?; put_finite(out, value)?; } }
+    match histogram.max { None => put_byte(out, 0)?, Some(value) => { put_byte(out, 1)?; put_finite(out, value)?; } }
+    for runs in [&histogram.positive, &histogram.negative] {
+        put_u64(out, u64::try_from(runs.len()).map_err(|_| WireError::Overflow)?)?;
+        for run in runs { for byte in run.offset.to_le_bytes() { put_byte(out, byte)?; } put_u64(out, run.count)?; }
+    }
+    Ok(())
+}
+
+#[partial]
+fn get_histogram(data: &[u8], at: &mut usize) -> Result<ExpHistogram, WireError> {
+    let scale = i8::from_le_bytes([get_byte(data, at)?]);
+    let zero_threshold = get_finite(data, at)?;
+    let zero_count = get_u64(data, at)?;
+    let count = get_u64(data, at)?;
+    let sum = get_finite(data, at)?;
+    let min = match get_byte(data, at)? { 0 => None, 1 => Some(get_finite(data, at)?), _ => return Err(WireError::Invalid) };
+    let max = match get_byte(data, at)? { 0 => None, 1 => Some(get_finite(data, at)?), _ => return Err(WireError::Invalid) };
+    let mut positive = Vec::new();
+    let mut negative = Vec::new();
+    for runs in [&mut positive, &mut negative] {
+        let encoded_length = get_u64(data, at)?;
+        if encoded_length > 160u64 { return Err(WireError::Limit); }
+        let length = usize::try_from(encoded_length).map_err(|_| WireError::Limit)?;
+        if length > MAX_HISTOGRAM_RUNS { return Err(WireError::Limit); }
+        for _ in 0..length {
+            let mut offset_bytes = [0; 4];
+            for byte in &mut offset_bytes { *byte = get_byte(data, at)?; }
+            let offset = i32::from_le_bytes(offset_bytes);
+            runs.try_push(BucketRun { offset, count: get_u64(data, at)? }).map_err(|_| WireError::Allocation)?;
+        }
+    }
+    let histogram = ExpHistogram { scale, zero_threshold, zero_count, count, sum, min, max, positive, negative };
+    histogram.validate()?;
+    Ok(histogram)
+}
+
+#[partial]
+fn put_value(out: &mut Vec<u8>, value: &SampleValue) -> Result<(), WireError> {
+    match value {
+        SampleValue::Counter(CounterValue::Integer(value)) => { put_byte(out, 0)?; put_u64(out, *value) },
+        SampleValue::Counter(CounterValue::Float(value)) => { put_byte(out, 1)?; put_finite(out, *value) },
+        SampleValue::Gauge(GaugeValue::Integer(value)) => { put_byte(out, 2)?; put_i64(out, *value) },
+        SampleValue::Gauge(GaugeValue::Float(value)) => { put_byte(out, 3)?; put_finite(out, *value) },
+        SampleValue::Histogram(value) => { put_byte(out, 4)?; put_histogram(out, value) },
+        SampleValue::EndOfSeries => put_byte(out, 5),
+    }
+}
+
+#[partial]
+fn get_value(data: &[u8], at: &mut usize) -> Result<SampleValue, WireError> {
+    match get_byte(data, at)? {
+        0 => Ok(SampleValue::Counter(CounterValue::Integer(get_u64(data, at)?))),
+        1 => Ok(SampleValue::Counter(CounterValue::Float(get_finite(data, at)?))),
+        2 => Ok(SampleValue::Gauge(GaugeValue::Integer(get_i64(data, at)?))),
+        3 => Ok(SampleValue::Gauge(GaugeValue::Float(get_finite(data, at)?))),
+        4 => Ok(SampleValue::Histogram(get_histogram(data, at)?)),
+        5 => Ok(SampleValue::EndOfSeries),
+        _ => Err(WireError::Invalid),
+    }
+}
+
+#[partial]
+fn put_sample(out: &mut Vec<u8>, sample: &MetricSample) -> Result<(), WireError> {
+    sample.validate()?;
+    put_u64(out, sample.timestamp_ms)?;
+    put_string(out, &sample.scope.text, MAX_SCOPE_BYTES)?;
+    put_string(out, &sample.name, MAX_NAME_BYTES)?;
+    put_labels(out, &sample.labels)?;
+    put_temporality(out, sample.temporality)?;
+    put_value(out, &sample.value)
+}
+
+#[partial]
+fn get_sample(data: &[u8], at: &mut usize) -> Result<MetricSample, WireError> {
+    let timestamp_ms = get_u64(data, at)?;
+    let scope = Scope::parse(&get_string(data, at, MAX_SCOPE_BYTES)?)?;
+    let name = get_string(data, at, MAX_NAME_BYTES)?;
+    let labels = get_labels(data, at)?;
+    let temporality = get_temporality(data, at)?;
+    let value = get_value(data, at)?;
+    let sample = MetricSample { timestamp_ms, scope, name, labels, temporality, value };
+    sample.validate()?;
+    Ok(sample)
+}
+
+#[partial]
+fn put_event(out: &mut Vec<u8>, event: &Event) -> Result<(), WireError> {
+    event.validate()?;
+    put_string(out, &event.verified_principal, MAX_NAME_BYTES)?;
+    for byte in event.run_id { put_byte(out, byte)?; }
+    put_u64(out, event.seq)?;
+    put_u64(out, event.timestamp_ms)?;
+    put_string(out, &event.scope.text, MAX_SCOPE_BYTES)?;
+    put_string(out, &event.kind, MAX_NAME_BYTES)?;
+    put_labels(out, &event.labels)?;
+    put_u64(out, u64::try_from(event.fields.len()).map_err(|_| WireError::Overflow)?)?;
+    for field in &event.fields { put_string(out, &field.key, MAX_NAME_BYTES)?; put_string(out, &field.value, MAX_FIELD_BYTES)?; }
+    Ok(())
+}
+
+#[partial]
+fn get_event(data: &[u8], at: &mut usize) -> Result<Event, WireError> {
+    let verified_principal = get_string(data, at, MAX_NAME_BYTES)?;
+    let mut run_id = [0; 16];
+    for byte in &mut run_id { *byte = get_byte(data, at)?; }
+    let seq = get_u64(data, at)?;
+    let timestamp_ms = get_u64(data, at)?;
+    let scope = Scope::parse(&get_string(data, at, MAX_SCOPE_BYTES)?)?;
+    let kind = get_string(data, at, MAX_NAME_BYTES)?;
+    let labels = get_labels(data, at)?;
+    let encoded_count = get_u64(data, at)?;
+    if encoded_count > 64u64 { return Err(WireError::Limit); }
+    let count = usize::try_from(encoded_count).map_err(|_| WireError::Limit)?;
+    if count > MAX_FIELDS { return Err(WireError::Limit); }
+    let mut fields = Vec::new();
+    for _ in 0..count {
+        let key = get_string(data, at, MAX_NAME_BYTES)?;
+        let value = get_string(data, at, MAX_FIELD_BYTES)?;
+        fields.try_push(Field { key, value }).map_err(|_| WireError::Allocation)?;
+    }
+    let event = Event { verified_principal, run_id, seq, timestamp_ms, scope, kind, labels, fields };
+    event.validate()?;
+    Ok(event)
+}
+
+#[partial]
+pub fn encode_batch(batch: &Batch) -> Result<Vec<u8>, WireError> {
+    batch.validate()?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(32).map_err(|_| WireError::Allocation)?;
+    for byte in MAGIC { put_byte(&mut out, byte)?; }
+    put_byte(&mut out, VERSION)?;
+    for byte in batch.run_id { put_byte(&mut out, byte)?; }
+    put_u64(&mut out, batch.batch_id)?;
+    put_u64(&mut out, u64::try_from(batch.samples.len()).map_err(|_| WireError::Overflow)?)?;
+    put_u64(&mut out, u64::try_from(batch.events.len()).map_err(|_| WireError::Overflow)?)?;
+    for sample in &batch.samples { put_sample(&mut out, sample)?; }
+    for event in &batch.events { put_event(&mut out, event)?; }
+    if out.len() > MAX_DECODED_BYTES { return Err(WireError::Limit); }
+    Ok(out)
+}
+
+#[partial]
+pub fn decode_batch(data: &[u8]) -> Result<Batch, WireError> {
+    if data.len() > MAX_DECODED_BYTES { return Err(WireError::Limit); }
+    let mut at = 0usize;
+    for expected in MAGIC { if get_byte(data, &mut at)? != expected { return Err(WireError::Invalid); } }
+    if get_byte(data, &mut at)? != VERSION { return Err(WireError::Unsupported); }
+    let mut run_id = [0; 16];
+    for byte in &mut run_id { *byte = get_byte(data, &mut at)?; }
+    let batch_id = get_u64(data, &mut at)?;
+    let encoded_sample_count = get_u64(data, &mut at)?;
+    let encoded_event_count = get_u64(data, &mut at)?;
+    if encoded_sample_count > 1024u64 || encoded_event_count > 1024u64 { return Err(WireError::Limit); }
+    let sample_count = usize::try_from(encoded_sample_count).map_err(|_| WireError::Limit)?;
+    let event_count = usize::try_from(encoded_event_count).map_err(|_| WireError::Limit)?;
+    if sample_count > MAX_BATCH_SAMPLES || event_count > MAX_BATCH_EVENTS { return Err(WireError::Limit); }
+    let mut samples = Vec::new();
+    let mut events = Vec::new();
+    if samples.try_reserve_exact(sample_count).is_err() || events.try_reserve_exact(event_count).is_err() { return Err(WireError::Allocation); }
+    for _ in 0..sample_count { samples.try_push(get_sample(data, &mut at)?).map_err(|_| WireError::Allocation)?; }
+    for _ in 0..event_count { events.try_push(get_event(data, &mut at)?).map_err(|_| WireError::Allocation)?; }
+    if at != data.len() { return Err(WireError::Invalid); }
+    let batch = Batch { run_id, batch_id, samples, events };
+    batch.validate()?;
+    Ok(batch)
+}

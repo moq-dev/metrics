@@ -1,0 +1,83 @@
+//! Interpreter and translation contract cases for the wire core.
+
+use std::num::MaybeNan;
+use crate::codec::{decode_batch, encode_batch};
+use crate::model::*;
+
+#[partial]
+fn sample() -> MetricSample {
+    let pairs = vec![Label { key: String::from("method"), value: String::from("GET") }, Label { key: String::from("status"), value: String::from("200") }];
+    MetricSample {
+        timestamp_ms: 1_700_000_000_000,
+        scope: Scope { text: String::from("tenant/service") },
+        name: String::from("requests_total"),
+        labels: Labels { pairs },
+        temporality: Temporality::Cumulative { start_ms: Some(1_699_999_000_000) },
+        value: SampleValue::Counter(CounterValue::Integer(9007199254740993)),
+    }
+}
+
+#[partial]
+fn event() -> Event {
+    let fields = vec![Field { key: String::from("outcome"), value: String::from("ok") }];
+    Event {
+        verified_principal: String::from("collector"),
+        run_id: [7; 16],
+        seq: 42,
+        timestamp_ms: 1_700_000_000_001,
+        scope: Scope { text: String::from("tenant/service") },
+        kind: String::from("request.complete"),
+        labels: Labels::empty(),
+        fields,
+    }
+}
+
+#[partial]
+fn error_code(error: WireError) -> u64 {
+    match error {
+        WireError::Invalid => 1,
+        WireError::Truncated => 2,
+        WireError::Unsupported => 3,
+        WireError::Limit => 4,
+        WireError::Allocation => 5,
+        WireError::NonFinite => 6,
+        WireError::NonCanonical => 7,
+        WireError::Overflow => 8,
+    }
+}
+
+#[partial]
+pub fn wire_cases(data: &[u8]) -> u64 {
+    let mut samples = Vec::new();
+    samples.push(sample());
+    let mut events = Vec::new();
+    events.push(event());
+    let batch = Batch { run_id: [3; 16], batch_id: 9, samples, events };
+    let Ok(encoded) = encode_batch(&batch) else { return 0 };
+    let Ok(decoded) = decode_batch(&encoded) else { return 0 };
+    if decoded != batch { return 0 }
+    match decode_batch(data) {
+        Ok(decoded) => decoded.batch_id | 1,
+        Err(error) => error_code(error),
+    }
+}
+
+#[partial]
+pub fn hostile_case(data: &[u8]) -> u64 {
+    match decode_batch(data) {
+        Ok(batch) => batch.samples.is_empty() as u64 ^ ((batch.events.is_empty() as u64) << 1),
+        Err(error) => error_code(error),
+    }
+}
+
+#[partial]
+pub fn finite_case(data: &[u8]) -> u64 {
+    let bits = match data.first() {
+        None | Some(0) => 0,
+        Some(1) => 0x7ff0_0000_0000_0000,
+        Some(2) => 0xfff0_0000_0000_0000,
+        Some(3) => 0x7ff8_0000_0000_0000,
+        Some(_) => 4,
+    };
+    Finite::new(MaybeNan::new(f64::from_bits(bits))).is_ok() as u64
+}

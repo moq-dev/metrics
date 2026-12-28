@@ -20,7 +20,8 @@ Traditional observability splits **live telemetry** and **historical TSDBs** int
 
 ## Status
 
-Planning and initial architecture. See [VISION.md](VISION.md) and [quest/README.md](quest/README.md).
+The [smoke crate](rattle/metrics_smoke/README.md) exercises Rattle proofs and generated Rust and WebAssembly.
+See [CONTRIBUTING.md](CONTRIBUTING.md) to run it and [VISION.md](VISION.md) and [the quest plan](quest/README.md) for the engine design.
 
 ## License
 

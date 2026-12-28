@@ -12,6 +12,7 @@
 
 # Development
 
-PRs target `main`. Run `quest check` on quest edits. Once `/quest/m0/toolchain-and-ci.md` lands `flake.nix` and `justfile`, run `just ci` before pushing (`nix develop --command quest gate just ci` where Nix is installed); proving runs on x86-64 and ARM64 Linux (`snek`) while macOS and other hosts test generated MIR/Rust/WASM outputs.
+PRs target `main`. Run `quest check` on quest edits and `nix develop --command quest gate just ci` before pushing.
+After a Rattle change, regenerate the MIR hashes and publish the package from x86-64 or ARM64 Linux as described in [CONTRIBUTING.md](CONTRIBUTING.md). macOS fetches the matching MIR and tests the generated Rust and WebAssembly.
 
 Quests: before any work, run `quest context` and follow it, or read https://github.com/kixel-ai/quest/blob/main/docs/context.md where `quest` is not installed, unless this session already holds its rules.

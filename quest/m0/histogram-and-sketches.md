@@ -20,10 +20,6 @@ Non-goals: DDSketch (exponential base-2 aligns directly with OTel + Prometheus R
   - Prove `#![never_panics]`, bounded bucket count invariant across arbitrary `observe`/`downscale`/`merge` sequences, count conservation (`sum(buckets) + zero_count == count`), and monotonicity of quantile lookups.
   - Differential test against reference OTel/Prometheus exponential histogram bucket index formulas and verify quantile relative-error bounds across synthetic log-normal, bimodal, and heavy-tail distributions (including `moq-net` lag edges `[50ms..5s]`).
 
-## Required
-
-- [Bootstrap snek/Rattle toolchain, Nix dev shell, and CI queue](/quest/m0/toolchain-and-ci.md) - needs the `snek` workspace and proof runner
-
 ## Related
 
 - [Proven Rattle data model and binary columnar wire codec (metrics_wire)](/quest/m0/data-model-and-wire.md) - encodes `ExpHistogram` payloads on the wire

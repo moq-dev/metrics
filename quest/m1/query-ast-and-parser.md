@@ -1,0 +1,37 @@
+# [M] Canonical query AST, pipeline/SQL parser, and track-name canonicalizer (metrics_query)
+
+## Goal
+
+Ship `rattle/metrics_query`: a proven, zero-panic Rattle core defining the canonical structured query AST, a concise pipeline/SQL text parser, strict scope-bound authorization checks, and deterministic canonicalization into a MoQ track identifier so any two subscribers running the same logical query share one cached MoQ track across relays.
+
+Non-goals: PromQL compatibility frontend (`/quest/m4/promql-compat-and-alerts.md`) or query execution (`/quest/m1/incremental-views.md` and `/quest/m2/object-store-cold-tier.md`).
+
+## Plan
+
+- **Canonical query AST (`rattle/metrics_query/src/ast.rt`):**
+  - `ScopeSelector`: exact prefix (`cdn/p1/live/cam`), direct children (`cdn/p1/*`), or recursive subtree (`cdn/p1/**`), always intersected with the caller's granted MoQ path prefix so a query can never escape its authorized scope.
+  - `MetricFilter`: metric name + label predicates (`=`, `!=`, prefix, bounded regex/glob) + optional event kind filter.
+  - `RateOp`: `raw`, `rate(window)`, `increase(window)`, `delta(window)` (reset-aware via `start_time`).
+  - `AggregateOp`: `sum`, `avg`, `min`, `max`, `count`, `count_distinct(label)`, `quantile(q)` (on `ExpHistogram`), `topk(k, order_by)`, grouped `by (label | prefix(depth))`.
+  - `WindowSpec`: step interval (`every 1s`, `10s`, `1m`, `1h`), staleness timeout (replacing hardcoded `RATE_WINDOW` / `ANNOUNCE_STALE` constants in `moq-dash`), and optional `Time(start..end)` range (open-ended for live tail).
+- **Concise pipeline syntax (`rattle/metrics_query/src/parse.rt`):**
+  - Support a clean, agent-friendly pipeline syntax (e.g. `metrics('cdn/p1/**') | where name == 'egress_bytes' | rate(10s) | sum by (region, protocol) | every 1s`) alongside a compact JSON/binary AST encoding for programmatic SDKs.
+  - Enforce hard AST depth, predicate count, `topk` ceiling, and group-by key limits at parse time so hostile queries cannot explode planner or live-view memory.
+- **Deterministic canonicalization & track naming (`rattle/metrics_query/src/canonical.rt`):**
+  - Normalize predicate ordering, group-by key ordering, and default options into a canonical binary encoding + SHA-256 track key (`<scope>/.metrics/q/<hash>`), ensuring equivalent queries from different tabs/viewers deduplicate onto a single MoQ track.
+- **Proofs & verification:**
+  - Prove `#![never_panics]`, parser termination on arbitrary untrusted UTF-8/byte inputs, scope-containment invariant (a query parsed under grant `G` never matches a scope outside `G`), and idempotence (`canonicalize(canonicalize(q)) == canonicalize(q)`).
+  - Verify all downstream dashboard queries (`totals`, `regions`, `protocols`, `country`, `top/<key>`, `broadcast/<rel>`, `group/<prefix>`, `sessions`, `outcomes`) express cleanly in the AST with no special-case media types.
+
+## Required
+
+- [Proven Rattle data model and binary columnar wire codec (metrics_wire)](/quest/m0/data-model-and-wire.md) - reuses `Scope` and `Labels` validation
+
+## Related
+
+- [Incremental materialized views for 1-second live tracks (metrics_live)](/quest/m1/incremental-views.md) - executes compiled query plans incrementally
+- [PromQL read compatibility and typed alerting rules](/quest/m4/promql-compat-and-alerts.md) - lowers PromQL expressions into this same AST
+
+## Hosts
+
+- linux - Rattle proving requires x86-64 or ARM64 Linux

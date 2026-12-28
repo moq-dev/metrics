@@ -9,21 +9,17 @@ Non-goals: tightening v2 decoding to prove a canonical-wire bijection (`encode(d
 ## Plan
 
 - **Dictionary and record-level round-trip lemmas (`rattle/metrics_wire/specs/`, `proofs/`):**
-  - Prove `collect_dictionary` (`codec.rt:238-255`) interns every string referenced by `batch.samples` and `batch.events` so subsequent `Dictionary::intern` calls during encoding (`codec.rt:45-55`) never mutate the dictionary and return an in-bounds index whose `Dictionary::get` (`codec.rt:57-63`) yields the exact original `String`.
-  - Prove `put_labels`/`get_labels` (`codec.rt:296-318`), `put_temporality`/`get_temporality` (`codec.rt:320-333`), and `put_events`/`get_event` (`codec.rt:553-583`) invert each other on validated `Labels`, `Temporality`, and `Event` values (`model.rt:161-171`, `model.rt:413-421`), and prove `put_sample_metadata`/`get_sample_metadata` (`codec.rt:450-459`) recovers the exact `(scope, name, labels, temporality)` fields of a validated `MetricSample` (`model.rt:345-361`) while preserving the caller-supplied `timestamp_ms` and setting `value` to `SampleValue::EndOfSeries` (leaving timestamps and values to their dedicated column lemmas).
-- **Exact `DecodeBudget` equivalence (`codec.rt:270-294` vs `codec.rt:615-654`):**
+  - Prove `collect_dictionary` interns every string referenced by `batch.samples` and `batch.events` so subsequent `Dictionary::intern` calls during encoding never mutate the dictionary and return an in-bounds index whose `Dictionary::get` yields the exact original `String`.
+  - Prove `put_labels`/`get_labels`, `put_temporality`/`get_temporality`, and `put_events`/`get_event` invert each other on validated `Labels`, `Temporality`, and `Event` values, and prove `put_sample_metadata`/`get_sample_metadata` recovers the exact `(scope, name, labels, temporality)` fields of a validated `MetricSample` while preserving the caller-supplied `timestamp_ms` and setting `value` to `SampleValue::EndOfSeries` (leaving timestamps and values to their dedicated column lemmas).
+- **Exact `DecodeBudget` equivalence (`estimate_decoded_cost` vs `decode_batch`):**
   - Prove that whenever `estimate_decoded_cost(batch, &dictionary)` succeeds (`Ok(())`), the sequence of `DecodeBudget::charge_*` calls performed by `decode_batch` over the encoded frame consumes the exact same byte total (never returning `WireError::Limit` or `WireError::Overflow`).
-- **End-to-end `Batch::decode(encode(batch))` theorem (`batch.rt:47-71`, `codec.rt:585-654`):**
-  - Compose header framing (`MAGIC`, `VERSION`, `run_id`, `batch_id`, counts), dictionary decode, timestamp column, sample metadata column, value column, event records, trailing-byte check (`at == data.len()`), and final `batch.validate()` (`batch.rt:66-71`) using the column round-trip lemmas from `/quest/m0/wire-column-roundtrip-proofs.md`.
-  - Because `Finite(pub(crate) u64)` (`model.rt:177-191`) compares raw IEEE-754 bits, structural equality `decoded == batch` holds bit-for-bit including `-0.0` vs `+0.0`.
+- **End-to-end `Batch::decode(encode(batch))` theorem:**
+  - Compose header framing (`MAGIC`, `VERSION`, `run_id`, `batch_id`, counts), dictionary decode, timestamp column, sample metadata column, value column, event records, trailing-byte check (`at == data.len()`), and final `batch.validate()` using the contracts of the primitive and column codecs in `rattle/metrics_wire/src/codec.rt`, whose specs are in `rattle/metrics_wire/specs/`.
+  - Because `Finite(pub(crate) u64)` compares raw IEEE-754 bits, structural equality `decoded == batch` holds bit-for-bit including `-0.0` vs `+0.0`.
   - State the allocation assumption cleanly per `specs/Allows.antt`: if `batch.encode() == Ok(bytes)` and `Batch::decode(&bytes)` does not fail with `WireError::Allocation`, then `Batch::decode(&bytes) == Ok(batch)`.
 - **Documentation and verification:**
-  - Update the `<!-- proven -->` table in `rattle/metrics_wire/README.md` (`README.md:49-58`) to replace `"No theorem says that decode undoes encode."` with the proven left-inverse theorem, explicitly noting that v2 decode does not enforce canonical wire encoding (`encode(decode(bytes))` is out of scope) and that allocation failure during decode still returns `Err(WireError::Allocation)`.
+  - Update the `<!-- proven -->` table in `rattle/metrics_wire/README.md` to replace the statement that no theorem says yet that `decode` undoes `encode` with the proven left-inverse theorem, explicitly noting that v2 decode does not enforce canonical wire encoding (`encode(decode(bytes))` is out of scope) and that allocation failure during decode still returns `Err(WireError::Allocation)`.
   - Regenerate MIR hashes on Linux with `quest gate snek prove --write --affected metrics_wire`, verify with `just prove`, and pass `just test` (Rust, WasmGC, and LLVM wasm32), keeping `tests/metrics_wire.hex` unchanged.
-
-## Required
-
-- [Prove primitive and column codec round-trip lemmas for metrics_wire](/quest/m0/wire-column-roundtrip-proofs.md) - supplies the primitive and column round-trip lemmas composed here
 
 ## Related
 

@@ -2,6 +2,8 @@
 
 use std::num::MaybeNan;
 
+ghost { from std.Option use none };
+
 pub const MAX_SCOPE_BYTES: usize = 4096;
 pub const MAX_SCOPE_PARTS: usize = 32;
 pub const MAX_DICTIONARY_ENTRIES: usize = 4096;
@@ -177,7 +179,10 @@ impl Labels {
 pub struct Finite(pub(crate) u64);
 
 impl Finite {
-    pub fn new(value: MaybeNan<f64>) -> Result<Finite, WireError> {
+    pub fn new(value: MaybeNan<f64>) -> Result<Finite, WireError>
+        ensures accepts { (made : types.model-Finite) → specs.IsFinite made.field-0 → value ≡ specs.number made.field-0 → result ≡ Ok made }
+        ensures checks { (made : types.model-Finite) → result ≡ Ok made → specs.IsFinite made.field-0 × (value ≡ specs.number made.field-0) }
+    {
         if value.is_nan() || value == MaybeNan::new(f64::INFINITY) || value == MaybeNan::new(f64::NEG_INFINITY) {
             return Err(WireError::NonFinite);
         }
@@ -186,7 +191,10 @@ impl Finite {
 
     pub fn get(&self) -> MaybeNan<f64> { MaybeNan::new(f64::from_bits(self.0)) }
 
-    pub fn validate(&self) -> Result<(), WireError> {
+    pub fn validate(&self) -> Result<(), WireError>
+        ensures accepts { specs.IsFinite self.now.field-0 → result ≡ Ok tt }
+        ensures checks { result ≡ Ok tt → specs.IsFinite self.now.field-0 }
+    {
         Finite::new(MaybeNan::new(f64::from_bits(self.0))).map(|_| ())
     }
 }
@@ -263,7 +271,10 @@ impl ExpHistogram {
         Ok(())
     }
 
-    pub fn validate(&self) -> Result<(), WireError> {
+    pub fn validate(&self) -> Result<(), WireError>
+        ensures accepts { specs.IsHistogram self.now → result ≡ Ok tt }
+        ensures checks { result ≡ Ok tt → specs.IsHistogram self.now }
+    {
         self.zero_threshold.validate()?;
         self.sum.validate()?;
         if let Some(value) = self.min { value.validate()?; }
@@ -279,21 +290,28 @@ impl ExpHistogram {
         if self.positive.len() > MAX_HISTOGRAM_RUNS || self.negative.len() > MAX_HISTOGRAM_RUNS {
             return Err(WireError::Limit);
         }
-        let mut total = self.zero_count;
-        for runs in [&self.positive, &self.negative] {
-            let mut previous: Option<i32> = None;
-            for run in runs {
-                if let Some(offset) = previous {
-                    if run.offset <= offset { return Err(WireError::NonCanonical); }
-                }
-                if run.count == 0 { return Err(WireError::NonCanonical); }
-                total = total.checked_add(run.count).ok_or(WireError::Overflow)?;
-                previous = Some(run.offset);
-            }
-        }
+        let total = check_runs(&self.positive, self.zero_count)?;
+        let total = check_runs(&self.negative, total)?;
         if total != self.count { return Err(WireError::Invalid); }
         Ok(())
     }
+}
+
+/// Refuses runs that a canonical histogram can't have, and otherwise adds their counts to `total`.
+fn check_runs(runs: &[BucketRun], mut total: u64) -> Result<u64, WireError>
+    ensures accepts { specs.AreRuns none runs.now → total + specs.total runs.now < 2 ^ 64 → result ≡ Ok (total + specs.total runs.now) }
+    ensures checks { (sum : ℕ) → result ≡ Ok sum → specs.AreRuns none runs.now × (sum ≡ total + specs.total runs.now) }
+{
+    let mut previous: Option<i32> = None;
+    for run in runs {
+        if let Some(offset) = previous {
+            if run.offset <= offset { return Err(WireError::NonCanonical); }
+        }
+        if run.count == 0 { return Err(WireError::NonCanonical); }
+        total = total.checked_add(run.count).ok_or(WireError::Overflow)?;
+        previous = Some(run.offset);
+    }
+    Ok(total)
 }
 
 fn push_run(runs: &mut Vec<BucketRun>, total: u64, offset: i32, count: u64) -> Result<u64, WireError> {

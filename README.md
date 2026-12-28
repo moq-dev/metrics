@@ -16,7 +16,7 @@ Traditional observability splits **live telemetry** and **historical TSDBs** int
   2. **Tier 2 (Warm local LSM):** Immutable columnar blocks sorted by `(scope_prefix, metric_id, series_key, timestamp)` with per-block dictionaries and roaring label postings (no global RAM inverted index), double-delta/Gorilla/scaled-int/zstd compression, and automatic `1m`/`1h` rollups.
   3. **Tier 3 (Cold object storage):** Write-once time-keyed blocks (`<scope>/<res>/<start>-<end>.blk`) on S3/B2/R2.
 - **Pull-out (`Service::Moq` timed tracks):** Canonical queries (excluding time range) map deterministically to self-describing cached timed MoQ tracks (`Timescale::MILLI`). Subscribing to `Time(now - 24h .. ∞)` replays compacted Tier 3/2 blocks faster than real time and transitions seamlessly into Tier 1's 1-second live tail on the same track — fanned out by relays at O(1) cost to the engine, scoped directly by MoQ path permissions.
-- **Rattle-first, single core:** The entire engine lives in proven native `.rt` crates compiled to a static x86-64 Linux server binary (with minimal audited FFI seams only where Rattle lacks OS/TLS/HTTP/S3 syscalls) and exported via `mir2rs` and `snek js` (`mir2llvm -> wasm32`) so Rust servers and browser dashboards share one proven core.
+- **Rattle-first, single core:** The entire engine lives in proven native `.rt` crates compiled to a static x86-64 Linux server binary (with minimal audited FFI seams only where Rattle lacks OS/TLS/HTTP/S3 syscalls) and exported via `mir2rs` for Rust and `mir2llvm` for wasm32 so Rust servers and browser dashboards share one proven core.
 
 ## Status
 

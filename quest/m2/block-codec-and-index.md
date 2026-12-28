@@ -27,7 +27,6 @@ Non-goals: multi-block compaction scheduling (`/quest/m2/compaction-and-rollups.
 ## Required
 
 - [Proven Rattle data model and binary columnar wire codec (metrics_wire)](/quest/m0/data-model-and-wire.md) - defines canonical types and encodings
-- [Proven base-2 exponential histograms and quantile sketches (metrics_sketch)](/quest/m0/histogram-and-sketches.md) - defines histogram chunk encoding
 
 ## Related
 

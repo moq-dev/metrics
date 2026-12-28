@@ -34,6 +34,15 @@ test:
     ln -sfn "$PWD/rattle/metrics_sketch" "$RATTLE2/rattle/interpret" "$RATTLE2/rattle/mirtext" .tmp/web/rattle/
     mir2llvm-web .tmp/wasm32 .tmp/web/rattle/metrics_sketch
     node tests/sketch.mjs
+    snek fetch metrics_wire
+    snek rs emit metrics_wire
+    rustc --edition=2024 --crate-type=lib --crate-name metrics_wire .tmp/generated/metrics_wire/lib.rs --out-dir .tmp
+    rustc --edition=2024 --test tests/metrics_wire.rs --extern metrics_wire=.tmp/libmetrics_wire.rlib -o .tmp/metrics_wire
+    .tmp/metrics_wire
+    snek js --include-tests metrics_wire
+    ln -sfn "$PWD/rattle/metrics_wire" .tmp/web/rattle/metrics_wire
+    mir2llvm-web .tmp/wasm32 .tmp/web/rattle/metrics_wire
+    node tests/metrics_wire.mjs
 
 # Run all checks for this host. Pass --no-cache to rerun cached tasks.
 [positional-arguments]

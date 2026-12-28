@@ -1,0 +1,82 @@
+//! What Rattle's interpreter and every translation answer to the same bytes.
+
+use std::num::MaybeNan;
+use crate::batch::{Batch, SampleKind};
+use crate::model::*;
+
+fn error_code(error: WireError) -> u64 {
+    match error {
+        WireError::Invalid => 1,
+        WireError::Truncated => 2,
+        WireError::Unsupported => 3,
+        WireError::Limit => 4,
+        WireError::Allocation => 5,
+        WireError::NonFinite => 6,
+        WireError::NonCanonical => 7,
+        WireError::Overflow => 8,
+    }
+}
+
+/// One of each kind of sample, and an event.
+fn full_batch() -> Result<Batch, WireError> {
+    let mut batch = Batch::new(0x0303_0303_0303_0303_0303_0303_0303_0303, 9);
+    let mut labels = Labels::empty();
+    labels.insert("status", "200")?;
+    labels.insert("method", "GET")?;
+    let started = Temporality::Cumulative { start_ms: Some(1_699_999_000_000) };
+    let counter = SampleValue::Counter(CounterValue::Integer(9_007_199_254_740_993));
+    batch.push_sample(MetricSample::new(1_700_000_000_000, "tenant/service", "requests_total", labels, started, counter)?)?;
+
+    let half = Finite::new(MaybeNan::new(0.5))?;
+    let gauge = SampleValue::Gauge(GaugeValue::Float(half));
+    batch.push_sample(MetricSample::new(10, "tenant/service", "load", Labels::empty(), Temporality::Delta { window_ms: 5 }, gauge)?)?;
+
+    let mut histogram = ExpHistogram::new(2, half, 1, half, Some(half), None)?;
+    histogram.push_positive(i32::MIN, 1)?;
+    histogram.push_positive(i32::MAX, 2)?;
+    histogram.push_negative(-2, 3)?;
+    let unknown = Temporality::Cumulative { start_ms: None };
+    batch.push_sample(MetricSample::new(9, "tenant/service", "latency", Labels::empty(), unknown, SampleValue::Histogram(histogram))?)?;
+    batch.push_sample(MetricSample::new(12, "tenant/service", "ended", Labels::empty(), unknown, SampleValue::EndOfSeries)?)?;
+
+    let mut event = Event::new(42, 1_700_000_000_001, "tenant/service", "request.complete", Labels::empty())?;
+    event.push_field("outcome", "ok")?;
+    batch.push_event(event)?;
+    Ok(batch)
+}
+
+/// Whether the full batch survives a round trip and reads back by index. Otherwise 0, and else what `data` decodes to.
+pub fn wire_cases(data: &[u8]) -> u64 {
+    let Ok(batch) = full_batch() else { return 0 };
+    let Ok(encoded) = batch.encode() else { return 0 };
+    let Ok(decoded) = Batch::decode(&encoded) else { return 0 };
+    if decoded != batch { return 0 }
+    if decoded.sample_label_key(0, 0) != Some("method") || decoded.sample_label_value(0, 1) != Some("200") { return 0 }
+    if decoded.sample_kind(3) != Some(SampleKind::EndOfSeries) || decoded.sample_kind(4).is_some() { return 0 }
+    let Some(histogram) = decoded.sample_histogram(2) else { return 0 };
+    if histogram.count != 7 || histogram.positive_runs != 2 { return 0 }
+    if decoded.sample_positive_run(2, 1) != Some(BucketRun { offset: i32::MAX, count: 2 }) { return 0 }
+    if decoded.event_field_value(0, 0) != Some("ok") || decoded.event_field_key(0, 1).is_some() { return 0 }
+    match Batch::decode(data) {
+        Ok(decoded) => decoded.batch_id() | 1,
+        Err(error) => error_code(error),
+    }
+}
+
+pub fn hostile_case(data: &[u8]) -> u64 {
+    match Batch::decode(data) {
+        Ok(batch) => 0x100 | ((batch.sample_count() == 0) as u64) | (((batch.event_count() == 0) as u64) << 1),
+        Err(error) => error_code(error),
+    }
+}
+
+pub fn finite_case(data: &[u8]) -> u64 {
+    let bits = match data.first() {
+        None | Some(0) => 0,
+        Some(1) => 0x7ff0_0000_0000_0000,
+        Some(2) => 0xfff0_0000_0000_0000,
+        Some(3) => 0x7ff8_0000_0000_0000,
+        Some(_) => 4,
+    };
+    Finite::new(MaybeNan::new(f64::from_bits(bits))).is_ok() as u64
+}

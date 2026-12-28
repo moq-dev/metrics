@@ -23,10 +23,6 @@ Non-goals: PromQL compatibility frontend (`/quest/m4/promql-compat-and-alerts.md
   - Prove `#![never_panics]`, parser termination on arbitrary untrusted UTF-8/byte inputs, scope-containment invariant (a query parsed under grant `G` never matches a scope outside `G`), and idempotence (`canonicalize(canonicalize(q)) == canonicalize(q)`).
   - Verify all common relay/dashboard views (`totals`, `regions`, `protocols`, `country`, `top/<key>`, `broadcast/<rel>`, `group/<prefix>`, `sessions`, `outcomes`) express cleanly in the AST with no special-case media types.
 
-## Required
-
-- [Proven Rattle data model and binary columnar wire codec (metrics_wire)](/quest/m0/data-model-and-wire.md) - reuses `Scope` and `Labels` validation
-
 ## Related
 
 - [Incremental materialized views for 1-second live tracks (metrics_live)](/quest/m1/incremental-views.md) - executes compiled query plans incrementally

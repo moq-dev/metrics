@@ -24,10 +24,6 @@ Non-goals: durable disk compaction (`/quest/m2/block-codec-and-index.md`) or inc
   - Prove `#![never_panics]`, OOM-abort freedom under `specs/Allows.antt` on hot-path ingest, strict upper bound on live series & memory across arbitrary adversarial inputs, exact conservation of totals for Delta overflow folding, and zero fake spikes when an evicted or unknown-start cumulative series arrives.
   - Property-test counter reset detection (`Some` and `None` `start_ms`), `EndOfSeries` termination, out-of-order late sample handling within window bounds, and ring wraparound.
 
-## Required
-
-- [Proven Rattle data model and binary columnar wire codec (metrics_wire)](/quest/m0/data-model-and-wire.md) - defines `Scope`, `Labels`, `Instrument`, and `Event`
-
 ## Related
 
 - [Incremental materialized views for 1-second live tracks (metrics_live)](/quest/m1/incremental-views.md) - attaches live view listeners to ring mutations

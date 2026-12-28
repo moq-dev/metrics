@@ -27,7 +27,6 @@ Non-goals: durable disk compaction (`/quest/m2/block-codec-and-index.md`) or inc
 ## Required
 
 - [Proven Rattle data model and binary columnar wire codec (metrics_wire)](/quest/m0/data-model-and-wire.md) - defines `Scope`, `Labels`, `Instrument`, and `Event`
-- [Proven base-2 exponential histograms and quantile sketches (metrics_sketch)](/quest/m0/histogram-and-sketches.md) - stored in histogram ring slots
 
 ## Related
 

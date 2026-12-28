@@ -1,0 +1,22 @@
+# Proven exponential histogram and sketch
+
+`metrics_sketch` is the bounded Rattle core for base-2 exponential histograms. It accepts finite observations with an optional weight, folds sign buckets when a range exceeds the configured capacity, merges cumulative snapshots, computes interval deltas, and estimates quantiles.
+
+The bucket index follows the OpenTelemetry and Prometheus Native Histogram rule
+
+`ceil(log2(value) * 2^scale) - 1`
+
+for non-negative scales. Negative scales use the corresponding coarser logarithmic step. Scales are clamped to `[-4, 20]`. Each sign has a preallocated 160-slot vector, and observations at the minimum scale fold into the edge bucket when the range still exceeds the cap.
+
+<!-- proven -->
+| Claim | How we know |
+| --- | --- |
+| `metrics_sketch` has no panic or out-of-bounds access in its MIR, and its sign storage stays at the fixed 160-slot capacity. | **Proven** by Rattle for the MIR of [the program](src/main.rt) with the pinned standard library. |
+| Finite-value admission, observation, bounded downsampling, merge, delta subtraction, and quantile lookup behave as specified by the generated Rust API. | **Tested** across lag edges, count conservation, resets and underflow, and reference bucket indexes in [Rust](../../tests/sketch.rs). |
+| The same operations and finite-value rejection work through both generated WebAssembly bindings. | **Tested** in [Node.js](../../tests/sketch.mjs) against the WasmGC and LLVM wasm32 packages. |
+| Quantile relative error stays below the contract used by this crate for log-normal, bimodal, and heavy-tail inputs. | **Tested** on deterministic synthetic distributions in [Rust](../../tests/sketch.rs), including the `50ms` to `5s` lag range. |
+<!-- /proven -->
+
+The proof ends at MIR. It covers neither translation nor the Rust, WebAssembly, and JavaScript runtimes that execute generated code. The differential and distribution checks exercise those foreign boundaries separately.
+
+Run `just prove` to reprove the crate and compare its MIR hashes. Run `just test` to fetch the matching MIR and test the generated Rust and both WebAssembly packages.

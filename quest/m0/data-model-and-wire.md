@@ -29,7 +29,6 @@ Non-goals: exponential histogram math/merging (owned by `/quest/m0/histogram-and
 
 ## Related
 
-- [Proven base-2 exponential histograms and quantile sketches (metrics_sketch)](/quest/m0/histogram-and-sketches.md) - shares the wire representation of `ExpHistogram`
 - [Proven hot ring and per-prefix cardinality bounds (metrics_ring)](/quest/m1/hot-ring-and-cardinality.md) - primary consumer of decoded batches
 
 ## Hosts

@@ -10,15 +10,18 @@ Non-goals: historical block scanning (`/quest/m2/object-store-cold-tier.md`) or 
 
 - **Incremental operator pipeline (`rattle/metrics_live/src/view.rt`):**
   - Compile a canonical `metrics_query::Plan` into a stateful incremental pipeline subscribed only to series matching its `(scope, metric, label_predicates)` index.
-  - **Per-series rate/delta operator:** maintains a tiny sliding window over `(ts, start_ms, value)` so each incoming sample computes the updated rate/increase delta in O(1), automatically expiring stale series to 0 when silence exceeds the query's staleness window (replacing `moq-dash`'s custom `RATE_WINDOW` / `NodeStat` decay logic generically).
-  - **Grouped fold operator:** updates `sum`/`count`/`min`/`max`/`avg`, `count_distinct`, and merged `ExpHistogram` accumulators incrementally on `(old_contrib, new_contrib)` deltas, with bounded group cardinality and overflow folding (`__other__`).
-  - **Live Top-K operator:** maintains a bounded top-K table (e.g. top 100 broadcasts by egress or viewers) updated incrementally on group delta changes rather than sorting all active series every second.
-  - **Structured event stream operator:** filters and forwards matching live `Event`s (e.g. session outcomes) with optional per-step summary rollups.
+  - **Per-series rate/delta operator:** maintains a tiny sliding window over `(ts, start_ms, value)` so each incoming sample computes the updated rate/increase delta in O(1), clearing immediately on `EndOfSeries` or expiring stale series to 0 once silence exceeds the query's staleness window.
+  - **Grouped fold operator:**
+    - Invertible folds (`sum`, `count`, `avg`, and merged `ExpHistogram` bucket counts) update in **O(1)** on `(old_contrib, new_contrib)` deltas.
+    - Non-invertible extrema (`min`, `max`) maintain a bounded ordered multiset per group (`O(log m)` insert/retract, or rescan of the bounded group on retraction) so expiring the series holding the current max/min updates accurately.
+    - Group cardinality is bounded with deterministic `__other__` folding for Delta groups and explicit overflow counting.
+  - **Live Top-K operator:** maintains the full bounded group table alongside an ordered index (`BTreeMap<(OrderKey, GroupId)>`, `O(log G)` per update where `G <= max_groups`) and emits the top-K prefix on each tick, so when `#1` drops or expires, `#K+1` promotes cleanly with zero missing rows.
+  - **Structured event stream operator:** filters and forwards matching live `Event`s (e.g. session outcomes) deduplicated by `(emitter_id, seq)` with optional per-step summary rollups.
 - **Output frame encoding (`rattle/metrics_live/src/frame.rt`):**
   - Emit periodic full keyframes (for late joiners / group boundaries) and compact delta frames (only changed rows/groups since the previous tick) so steady-state 1s dashboard streams stay tiny.
   - Reference-count shared canonical views: multiple subscribers to the same canonical query share one view instance, and the view tears down cleanly after a short idle grace once demand drops to zero.
 - **Proofs & verification:**
-  - Prove `#![never_panics]`, OOM-abort freedom under `specs/Allows.antt`, and exact equivalence between incremental fold output and brute-force batch evaluation over the underlying `metrics_ring` state (differential oracle test across random streams with resets, out-of-order ticks, staleness expiration, and series churn).
+  - Prove `#![never_panics]`, OOM-abort freedom under `specs/Allows.antt`, and exact equivalence between incremental view output and brute-force batch evaluation over the underlying `metrics_ring` state (differential oracle test across random streams with resets, `EndOfSeries`, staleness expiration, falling top-K leaders, expiring `min`/`max` holders, and series churn).
   - Benchmark per-sample update cost and 1s tick latency at 10,000 active series × 20 concurrent live views (targeting sub-millisecond ticks).
 
 ## Required

@@ -11,13 +11,13 @@
 
 ## Architecture pillars
 
-- **Ingest via `kixel-net` `PUBLISH` (`Service::MoqPush`):** Zero announce/route bloat for ephemeral emitters, relay-verified `Metadata` for tamper-proof host/scope labels, direct P2P mode so infrastructure alerting never depends on a media relay mesh, and native `PUBLISH_UPDATE` freshness/backpressure. Cumulative counters carry an explicit `start_time` (eliminating multi-node grace/reset hacks), with opt-in Delta temporality for ephemeral emitters. Ecosystem bridges cover Prometheus Remote Write 2.0, OTLP/HTTP, and local `/metrics` scraping.
+- **Ingest via `kixel-net` `PUBLISH` (`Service::MoqPush`):** Zero announce/route bloat for ephemeral emitters, relay-verified `Metadata` (and cert-derived identity on direct P2P links) for tamper-proof host/scope labels, direct P2P mode so infrastructure alerting never depends on a media relay mesh, and native `PUBLISH_UPDATE` freshness/backpressure. Cumulative counters carry an explicit `Option<start_ms>` (eliminating multi-node grace/reset hacks while preventing false spikes on legacy unknown-start scrapes), with opt-in Delta temporality and explicit `EndOfSeries` markers. Ecosystem bridges cover Prometheus Remote Write 2.0, Prometheus text import, OTLP/HTTP, and local/remote `/metrics` scraping.
 - **3-Tier Streaming-First Storage:**
-  - *Tier 1 (Hot RAM):* Fixed-memory rings + incremental materialized views + proven per-prefix overflow rollups (`specs/Allows.antt` OOM-abort freedom).
-  - *Tier 2 (Warm local LSM):* Sorted columnar/TSDB blocks `(scope, metric, series, ts)` with per-block dictionaries + bitmap postings (no global RAM inverted index) + automatic `1m`/`1h` rollups.
-  - *Tier 3 (Cold object storage):* Immutable `<scope>/<res>/<start>-<end>.blk` objects on S3/B2/R2.
+  - *Tier 1 (Hot RAM):* Fixed-memory rings + incremental materialized views + proven per-prefix cardinality ceilings (`specs/Allows.antt` OOM-abort freedom; exact overflow folding for Delta streams and fail-loud shedding for uncapped cumulative series).
+  - *Tier 2 (Warm local LSM):* Sorted columnar/TSDB blocks `(scope, metric, series, ts)` with per-block dictionaries + bitmap postings (no global RAM inverted index) + `zstd` compression + prompt `1m`/`1h` rollups.
+  - *Tier 3 (Cold object storage):* Per-scope-partitioned immutable `<scope>/<res>/<start>-<end>-<gen>-<hash>.blk` objects on S3/B2/R2.
 - **Signals:** Typed metrics (`Counter`, `Gauge`, `ExponentialHistogram`) plus structured `Event`s / outcomes.
-- **Query surface:** Canonical structured query AST + concise pipeline/SQL syntax mapping 1:1 to cached MoQ timed tracks and an HTTP/JSON API for CLI and agents, with an optional PromQL read compatibility layer and typed alert evaluator for smooth migrations from Prometheus/VictoriaMetrics.
+- **Query surface:** Canonical structured query AST (excluding time range) + concise pipeline/SQL syntax encoded statelessly into cached MoQ timed track names and an authenticated HTTP/JSON API for CLI and agents, with an optional PromQL read evaluation layer and typed alert evaluator for smooth migrations from Prometheus/VictoriaMetrics.
 
 ## Anti-goals
 

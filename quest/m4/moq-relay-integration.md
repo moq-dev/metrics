@@ -9,17 +9,18 @@ Non-goals: modifying `moq-dev/moq` directly in this repo (upstream wiring lands 
 ## Plan
 
 - **Documented MoQ semantic conventions (`doc/moq-conventions.md`):**
-  - Every relay media metric is emitted under its broadcast's own MoQ path `scope` (`<root>/<broadcast>`) with verified relay `Metadata` (`node`, `region`, `pop`) and bounded labels (`tier`, `role`, `transport`, `country`, `label`):
-    - Counters (`Cumulative { start_ms }`): `moq.bytes`, `moq.frames`, `moq.groups`, `moq.dropped_bytes`, `moq.dropped_frames`, `moq.dropped_groups`, `moq.sessions_opened`, `moq.sessions_closed`, `moq.refusals`.
+  - Every relay media metric is emitted under its broadcast's own MoQ path `scope` (`<root>/<broadcast>`) with verified relay `Metadata` (`node`, `region`, `pop`, `principal_role=relay`) and bounded labels (`tier`, `role`, `transport`, `country`, `label`):
+    - **Reserved namespace security:** the `moq.*` metric and event name prefix is reserved exclusively for authenticated relay principals (enforced by `/quest/m3/kixel-push-ingest.md` and HTTP ingest adapters); tenant publishers pushing custom metrics under the same scope are refused (`UNAUTHORIZED`) if they attempt to emit `moq.*`, preventing traffic/session forgery.
+    - Counters (`Cumulative { start_ms: Some(boot_ms) }`): `moq.bytes`, `moq.frames`, `moq.groups`, `moq.dropped_bytes`, `moq.dropped_frames`, `moq.dropped_groups`, `moq.sessions_opened`, `moq.sessions_closed`, `moq.refusals`.
     - Gauges: `moq.sessions_active`, `moq.announced` (boolean/start timestamp per side), `moq.viewers_active`.
     - ExponentialHistograms (byte-weighted): `moq.egress_lag_ms`, `moq.ingress_drift_ms`.
-    - Structured `Event`s: `moq.session.refused`, `moq.session.failed`, `moq.session.summary` (matching `moq-stats`'s `Outcome` taxonomy).
+    - Structured `Event`s (with monotonic `(emitter_id, seq)`): `moq.session.refused`, `moq.session.failed`, `moq.session.summary` (matching `moq-stats`'s `Outcome` taxonomy).
 - **Relay emitter bridge (`rs/moq-metrics-relay/`):**
   - Drains `moq_net::stats::Registry` (or hooks directly into relay events) and pushes compact columnar batches over `kixel-net` `PUBLISH`, replacing per-node JSON snapshot broadcasts and custom `grace`/`epoch` folding.
 - **Canonical query catalog for dashboards:**
   - Verify and test standard pipeline queries reproducing every view formerly hand-coded in `moq-stats::aggregate` and downstream aggregators: global totals, per-region, per-protocol/tier, per-country, top-N broadcasts, prefix rollups (`by (prefix(depth))`), single-broadcast breakdown, active sessions, and recent history + live tail.
 - **Verification:**
-  - Run a multi-relay integration test (including relay crashes, restarts, mid-stream reconnects, and high-cardinality ephemeral paths triggering prefix overflow rollup) comparing `moq-dev/metrics` query outputs against `moq-stats` ground truth with zero counter regressions.
+  - Run a multi-relay integration test (including relay crashes, restarts, mid-stream reconnects, tenant attempt to forge `moq.bytes` rejected with `UNAUTHORIZED`, and high-cardinality ephemeral paths triggering cardinality limits) comparing `moq-dev/metrics` query outputs against `moq-stats` ground truth with zero counter regressions.
 
 ## Required
 

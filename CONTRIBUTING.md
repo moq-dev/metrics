@@ -17,5 +17,4 @@ Keep the body short and structured, not narrated. Include:
 
 # Landing
 
-Pull requests run no CI on self-hosted runners; the merge queue runs `just ci` on each merge candidate before landing to `main`.
-Run `just ci` locally (or on a Linux proving host for `.rt` changes) before marking a PR ready.
+Pull requests run no CI on self-hosted runners. Until `/quest/m0/toolchain-and-ci.md` lands the Nix/Rattle toolchain and merge-queue workflow, validate quest changes with `quest check`; once landed, run `just ci` locally (or on a Linux proving host for `.rt` changes) before marking a PR ready.

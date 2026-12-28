@@ -8,10 +8,10 @@ Non-goals: PromQL syntax parsing (`/quest/m4/promql-compat-and-alerts.md`) or cu
 
 ## Plan
 
-- **Query registration & track addressing (`rattle/metrics_serve/src/tracks.rt`):**
-  - Support two ergonomic MoQ-native query paths under any authorized `<scope>`:
-    1. **Direct parameterized tracks** for common built-in views and canonical query strings (URL/path-safe encoded pipeline query or hash after lightweight registration over `kixel-net` `DIAL` / HTTP / track metadata), strictly scoped so a subscriber under grant `<scope>` can never read metrics outside `<scope>`.
-    2. **Named / preset views** (optional config-defined aliases such as `totals`, `regions`, `top-egress`) backed by the exact same canonical `metrics_query::Plan` so dashboards and CLI users can bookmark short paths while sharing cache entries with equivalent ad-hoc queries.
+- **Stateless track addressing (`rattle/metrics_serve/src/tracks.rt`):**
+  - Support two stateless MoQ-native query paths under any authorized `<scope>` (zero server-side query registration state, surviving restarts and HA failover identically):
+    1. **Self-describing canonical query tracks:** `<scope>/.metrics/q/<canonical-b64url>` carrying the canonicalized binary `metrics_query::Plan` directly in the track name (<= 1,024 bytes, excluding `Time(start..end)` which rides on the MoQ subscription). The server decodes, validates, and intersects the query with the subscriber's MoQ `Subscribe` grant on `<scope>`, refusing any query escaping `<scope>` with `UNAUTHORIZED`.
+    2. **Named / preset views:** `<scope>/.metrics/view/<name>` (config-defined aliases such as `totals`, `regions`, `top-egress`) compiled into the exact same canonical `metrics_query::Plan` so short bookmarked paths share the underlying live view with equivalent ad-hoc queries.
 - **Timed group framing (`rattle/metrics_serve/src/stream.rt`):**
   - Every track uses `Timescale::MILLI` with group start = bucket/tick Unix milliseconds (matching `moq-control`'s `Feed` pattern):
     - Historical `Time(start..end)` requests stream compacted Tier 3/2 buckets at full transport speed (faster-than-real-time backfill) with keyframe groups at clean boundaries.

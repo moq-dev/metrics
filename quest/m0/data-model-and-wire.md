@@ -9,14 +9,15 @@ Non-goals: exponential histogram math/merging (owned by `/quest/m0/histogram-and
 ## Plan
 
 - **Canonical schema (`rattle/metrics_wire/src/model.rt`):**
-  - `Scope`: normalized MoQ path prefix (`kixel-net` path rules, segment-clean, bounded byte length, no `.`/`..` traversal) so every metric and event inherits MoQ path-based tenancy and authorization.
+  - `Scope`: normalized MoQ path prefix (`kixel-net` path rules, segment-clean, bounded byte length, no `.`, `..`, `*`, `**`, or `.overflow` segments) so every metric and event inherits MoQ path-based tenancy and authorization without colliding with wildcard query selectors or synthetic overflow markers.
   - `Labels`: sorted, deduplicated `(key, value)` pairs with strict hard caps (max label pairs per series, max key/value bytes, UTF-8 without control characters) so label canonicalization is deterministic and hash-stable.
-  - `Temporality`: `Cumulative { start_ms: u64 }` (default for reliable counters/histograms, making restarts explicit and eliminating multi-node grace/epoch heuristics) or `Delta { window_ms: u64 }` (opt-in for ephemeral emitters).
-  - `Instrument`:
+  - `Temporality`: `Cumulative { start_ms: Option<u64> }` (default for reliable counters/histograms: `Some(t)` makes restarts explicit without multi-node grace/epoch heuristics, while `None` represents legacy scrape sources lacking created timestamps so first samples establish a baseline without false spikes) or `Delta { window_ms: u64 }` (opt-in for ephemeral or pre-folded emitters).
+  - `SampleValue`:
     - `CounterInt(u64)` (exact byte/frame/packet/request counts without `f64` precision loss past 2^53) and `CounterFloat(FiniteF64)`
     - `GaugeInt(i64)` and `GaugeFloat(FiniteF64)` (explicitly rejecting `NaN` / `±Inf` via `MaybeNan<f64>` boundary checks)
-    - `ExpHistogram(EncodedExpHistogram)` (scale, count, sum, zero_count, positive/negative sparse bucket runs)
-  - `Event`: structured timestamped event/outcome `(ts_ms, scope, kind, labels, fields)` with bounded payload size so `moq-stats` session outcomes and future structured logs ride the same wire batch.
+    - `ExpHistogram(EncodedExpHistogram)` carrying `scale`, `zero_threshold`, `zero_count`, `count`, `sum`, optional `min`/`max`, and positive/negative sparse bucket runs (lossless with `metrics_sketch` and OTLP)
+    - `EndOfSeries` — explicit staleness/termination marker (cleanly representing ended targets and Prometheus `STALE_NAN` without admitting raw `NaN` into numeric values).
+  - `Event`: structured timestamped event/outcome `(emitter_id, seq: u64, ts_ms, scope, kind, labels, fields)` with bounded payload size and unique per-emitter monotonic `seq` so concurrent events in the same millisecond never collide during compaction or stitching.
 - **Compact binary columnar batch codec (`rattle/metrics_wire/src/codec.rt`):**
   - Per-batch string dictionary (interns repeated scopes, metric names, label keys, and label values once per batch, matching OTel Arrow's 50–80% wire reduction over Protobuf).
   - Columnar sample layout: varint/delta-of-delta timestamps, varint-delta integer counters, Gorilla XOR floats, and run-length/varint histogram buckets.

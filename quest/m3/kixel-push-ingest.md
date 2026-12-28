@@ -9,15 +9,19 @@ Non-goals: implementing `kixel-00-wip` wire/session primitives themselves (track
 ## Plan
 
 - **Collector listener (`rattle/metrics_push/src/listen.rt`):**
-  - Claim configurable `Listen` path prefixes (e.g. `metrics/ingest` or per-tenant `<scope>/.metrics/ingest`) on the `Service::MoqPush` service.
-  - Validate every incoming `PUBLISH` offer against verified `Metadata` (never trusting self-asserted `Publisher Identity` alone for host/scope labels); refuse unauthorized or malformed offers with `PUBLISH_REFUSE` (`UNAUTHORIZED` / `INVALID_METADATA` / `NO_CAPACITY`).
+  - Claim configurable `Listen` path prefixes (e.g. `metrics/ingest/<collector-id>` or per-tenant `<scope>/.metrics/ingest`) on the `Service::MoqPush` service.
+  - **Strict link-role identity & revocation enforcement:**
+    - *Trusted relay links* (explicitly configured relay mTLS identities): accept relay-stamped `kixel-net` `Metadata` (`scope`, `node`, `region`, `pop`, `principal_role`).
+    - *Direct point-to-point links* (hosts/agents connecting straight to the collector without a relay): **refuse** any peer-supplied `Metadata` with `PUBLISH_REFUSE(UNAUTHORIZED)` (matching `draft-lcurley-kixel.md`), and derive verified `scope`, `node`, `region`, `pop`, and `principal_role` solely from the peer's authenticated mTLS certificate / connection grant in collector config.
+    - *Reserved metric namespaces:* enforce principal-level metric prefix reservations (e.g. reserving `moq.*` for relay principals so tenant publishers pushing under their own scope cannot forge relay traffic or session metrics; refuse reserved names from non-privileged principals with `UNAUTHORIZED`).
+    - *Live grant revocation & expiry:* watch the configured revocation/grant source and immediately reset any open `PUBLISH` stream with `UNAUTHORIZED` when its certificate/grant is revoked, narrows past the pushed scope, or expires.
   - Negotiate `PUBLISH_OK` and dynamically send `PUBLISH_UPDATE` under collector load: keep durable rollups and critical events high priority with generous `Max Delay`, while tightening `Max Delay` on high-frequency 1s live tracks so congested emitters drop stale groups cleanly (`OLD` / `TOO_FAR_BEHIND`) rather than building head-of-line queues.
   - Decode each `Publish Group` via `metrics_wire` and feed `metrics_store` (WAL + `metrics_ring` + `metrics_live`).
 - **Emitter client (`rattle/metrics_push/src/emit.rt`):**
-  - Sans-IO emitter state machine supporting both direct-to-collector mode (explicit endpoint + mTLS cert) and relayed mode (push toward a relay claiming the collector prefix), with bounded local ring buffering, clean retry/reconnect preserving cumulative `start_time`, and graceful track-end FIN confirmation.
+  - Sans-IO emitter state machine supporting both direct-to-collector mode (one or more explicit endpoints + mTLS cert, dual-pushing to every configured HA collector so both nodes receive the full stream despite `Service::MoqPush`'s single-listener routing) and relayed mode (push toward distinct HA listener prefixes such as `metrics/ingest/a` and `metrics/ingest/b`), with bounded local buffering, clean retry/reconnect preserving cumulative `start_ms`, and graceful track-end FIN confirmation.
 - **Proofs & verification:**
   - Prove `#![never_panics]` and bounded per-publisher memory/push-count ceilings on the sans-IO listener and emitter state machines.
-  - Interop-test end-to-end against both native Rattle `native_moq` and `moq-dev/moq`'s `moq-relay` (direct P2P and 2-hop relayed push), verifying spoofed metadata rejection, `PUBLISH_UPDATE` load shedding, and clean reconnect without counter regressions.
+  - Interop-test end-to-end against both native Rattle `native_moq` and `moq-dev/moq`'s `moq-relay` (direct P2P and 2-hop relayed push), verifying: spoofed metadata rejection on direct links, reserved `moq.*` metric refusal from non-relay publishers, live revocation/expiry closing open `PUBLISH` sessions, `PUBLISH_UPDATE` load shedding, dual-push HA delivery, and clean reconnect without counter regressions.
 
 ## Waiting
 

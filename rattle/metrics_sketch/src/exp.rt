@@ -21,7 +21,7 @@ impl FiniteF64 {
     }
 }
 
-#[derive(Clone, Drop)]
+#[derive(Drop)]
 pub struct ExpHistogram {
     scale: i8,
     max_buckets: u16,
@@ -40,10 +40,17 @@ pub struct ExpHistogram {
 }
 
 impl ExpHistogram {
-    pub fn new(scale: i8, max_buckets: u16) -> ExpHistogram {
+    pub fn new(scale: i8, max_buckets: u16) -> Option<ExpHistogram> {
         let scale = scale.max(MIN_SCALE).min(MAX_SCALE);
         let max_buckets = max_buckets.max(1).min(MAX_BUCKETS as u16);
-        ExpHistogram {
+        let mut positive = Vec::new();
+        let mut negative = Vec::new();
+        let zeroes = [0u64; MAX_BUCKETS];
+        positive.try_reserve_exact(MAX_BUCKETS).ok()?;
+        negative.try_reserve_exact(MAX_BUCKETS).ok()?;
+        positive.try_extend_from_copies(&zeroes).ok()?;
+        negative.try_extend_from_copies(&zeroes).ok()?;
+        Some(ExpHistogram {
             scale,
             max_buckets,
             zero_threshold: MaybeNan::new(0.0),
@@ -54,11 +61,11 @@ impl ExpHistogram {
             max: None,
             positive_offset: 0,
             positive_len: 0,
-            positive: vec![0; MAX_BUCKETS],
+            positive,
             negative_offset: 0,
             negative_len: 0,
-            negative: vec![0; MAX_BUCKETS],
-        }
+            negative,
+        })
     }
 
     #[partial]
@@ -69,8 +76,17 @@ impl ExpHistogram {
     pub fn count(&self) -> u64 { self.count_total }
     pub fn scale(&self) -> i8 { self.scale }
     pub fn max_buckets(&self) -> u16 { self.max_buckets }
+    pub fn zero_threshold(&self) -> FiniteF64 { FiniteF64 { value: self.zero_threshold } }
+    pub fn positive_offset(&self) -> i32 { self.positive_offset }
+    pub fn negative_offset(&self) -> i32 { self.negative_offset }
     pub fn positive_len(&self) -> u16 { self.positive_len }
     pub fn negative_len(&self) -> u16 { self.negative_len }
+    pub fn positive_bucket(&self, index: u16) -> u64 {
+        if index >= self.positive_len { 0 } else { match self.positive.get(index as usize) { Some(value) => *value, None => 0 } }
+    }
+    pub fn negative_bucket(&self, index: u16) -> u64 {
+        if index >= self.negative_len { 0 } else { match self.negative.get(index as usize) { Some(value) => *value, None => 0 } }
+    }
     pub fn sum(&self) -> MaybeNan<f64> { self.sum }
     pub fn min(&self) -> Option<FiniteF64> { self.min }
     pub fn max(&self) -> Option<FiniteF64> { self.max }
@@ -79,42 +95,89 @@ impl ExpHistogram {
     pub fn zero_count(&self) -> u64 { self.zero_count }
 
     #[partial]
+    pub fn from_parts(
+        scale: i8,
+        max_buckets: u16,
+        zero_threshold: FiniteF64,
+        zero_count: u64,
+        positive_offset: i32,
+        positive: &[u64],
+        negative_offset: i32,
+        negative: &[u64],
+        count_total: u64,
+        sum: MaybeNan<f64>,
+        min: Option<FiniteF64>,
+        max: Option<FiniteF64>,
+    ) -> Option<ExpHistogram> {
+        if scale < MIN_SCALE || scale > MAX_SCALE || max_buckets == 0 || max_buckets > MAX_BUCKETS as u16 || positive.len() > max_buckets as usize || negative.len() > max_buckets as usize || !is_finite(sum) { return None; }
+        if let Some(value) = min { if !is_finite(value.value) { return None; } }
+        if let Some(value) = max { if !is_finite(value.value) { return None; } }
+        let mut histogram = ExpHistogram::new(scale, max_buckets)?;
+        histogram.zero_threshold = zero_threshold.value;
+        histogram.zero_count = zero_count;
+        histogram.positive_offset = positive_offset;
+        histogram.negative_offset = negative_offset;
+        histogram.positive_len = positive.len() as u16;
+        histogram.negative_len = negative.len() as u16;
+        histogram.count_total = count_total;
+        histogram.sum = sum;
+        histogram.min = min;
+        histogram.max = max;
+        let mut index = 0usize;
+        while index < positive.len() {
+            if let (Some(source), Some(slot)) = (positive.get(index), histogram.positive.get_mut(index)) { *slot = *source; }
+            index += 1;
+        }
+        index = 0;
+        while index < negative.len() {
+            if let (Some(source), Some(slot)) = (negative.get(index), histogram.negative.get_mut(index)) { *slot = *source; }
+            index += 1;
+        }
+        let buckets = histogram.positive_count().checked_add(histogram.negative_count())?;
+        let total = histogram.zero_count.checked_add(buckets)?;
+        if total != count_total { return None; }
+        Some(histogram)
+    }
+
+    #[partial]
     pub fn merge(&mut self, other: &ExpHistogram) -> bool {
-        let mut incoming = other.clone();
-        let target = self.scale.min(incoming.scale);
-        while self.scale > target {
-            downscale_histogram(self);
+        let Some(mut working) = try_clone_histogram(self) else { return false; };
+        let Some(mut incoming) = try_clone_histogram(other) else { return false; };
+        let target = working.scale.min(incoming.scale);
+        while working.scale > target {
+            downscale_histogram(&mut working);
         }
         while incoming.scale > target {
             downscale_histogram(&mut incoming);
         }
-        let sum = self.sum + incoming.sum;
+        if !align_zero_thresholds(&mut working, &mut incoming) { return false; }
+        while combined_span(&working.positive, working.positive_offset, working.positive_len, &incoming.positive, incoming.positive_offset, incoming.positive_len) > working.max_buckets as i64
+            || combined_span(&working.negative, working.negative_offset, working.negative_len, &incoming.negative, incoming.negative_offset, incoming.negative_len) > working.max_buckets as i64 {
+            if working.scale <= MIN_SCALE { return false; }
+            downscale_histogram(&mut working);
+            downscale_histogram(&mut incoming);
+        }
+        let sum = working.sum + incoming.sum;
         if !is_finite(sum) { return false; }
-        let before = self.scale;
-        merge_range(&mut self.positive, &mut self.positive_offset, &mut self.positive_len, &mut self.scale, self.max_buckets, &incoming.positive, incoming.positive_offset, incoming.positive_len);
-        let mut other_scale = before;
-        while other_scale > self.scale {
-            downscale(&mut self.negative, &mut self.negative_offset, &mut self.negative_len, &mut other_scale);
-        }
-        let before = self.scale;
-        merge_range(&mut self.negative, &mut self.negative_offset, &mut self.negative_len, &mut self.scale, self.max_buckets, &incoming.negative, incoming.negative_offset, incoming.negative_len);
-        let mut other_scale = before;
-        while other_scale > self.scale {
-            downscale(&mut self.positive, &mut self.positive_offset, &mut self.positive_len, &mut other_scale);
-        }
-        self.zero_count = self.zero_count.saturating_add(incoming.zero_count);
-        self.count_total = self.count_total.saturating_add(incoming.count_total);
-        self.sum = sum;
-        self.min = min_value(self.min, incoming.min);
-        self.max = max_value(self.max, incoming.max);
+        let Some(zero_count) = working.zero_count.checked_add(incoming.zero_count) else { return false; };
+        let Some(count_total) = working.count_total.checked_add(incoming.count_total) else { return false; };
+        if !merge_range(&mut working.positive, &mut working.positive_offset, &mut working.positive_len, &mut working.scale, working.max_buckets, &incoming.positive, incoming.positive_offset, incoming.positive_len)
+            || !merge_range(&mut working.negative, &mut working.negative_offset, &mut working.negative_len, &mut working.scale, working.max_buckets, &incoming.negative, incoming.negative_offset, incoming.negative_len) { return false; }
+        let old_count = working.count_total;
+        working.zero_count = zero_count;
+        working.count_total = count_total;
+        working.sum = sum;
+        working.min = merge_bound(working.min, old_count, incoming.min, incoming.count_total, true);
+        working.max = merge_bound(working.max, old_count, incoming.max, incoming.count_total, false);
+        *self = working;
         true
     }
 
     #[partial]
     pub fn sub_delta(&self, previous: &ExpHistogram) -> Option<ExpHistogram> {
         if previous.count_total > self.count_total || previous.zero_count > self.zero_count { return None; }
-        let mut current = self.clone();
-        let mut old = previous.clone();
+        let mut current = try_clone_histogram(self)?;
+        let mut old = try_clone_histogram(previous)?;
         let target = current.scale.min(old.scale);
         while current.scale > target {
             downscale_histogram(&mut current);
@@ -122,6 +185,8 @@ impl ExpHistogram {
         while old.scale > target {
             downscale_histogram(&mut old);
         }
+        if !align_zero_thresholds(&mut current, &mut old) { return None; }
+        if old.zero_count > current.zero_count { return None; }
         if !subtract_range(&mut current.positive, current.positive_offset, current.positive_len, &old.positive, old.positive_offset, old.positive_len)
             || !subtract_range(&mut current.negative, current.negative_offset, current.negative_len, &old.negative, old.negative_offset, old.negative_len) { return None; }
         let sum = current.sum - old.sum;
@@ -137,25 +202,37 @@ impl ExpHistogram {
     #[partial]
     pub fn quantile(&self, quantile: FiniteF64) -> Option<FiniteF64> {
         if self.count_total == 0 || !is_finite(quantile.value) || quantile.value < MaybeNan::new(0.0) || quantile.value > MaybeNan::new(1.0) { return None; }
-        let count: MaybeNan<f64> = self.count_total.saturating_sub(1).cast();
-        let rank: u64 = (quantile.value * count).floor().cast();
+        let count_u64 = self.count_total.saturating_sub(1);
+        let count: MaybeNan<f64> = count_u64.cast();
+        let mut rank: u64 = (quantile.value * count).floor().cast();
+        if rank >= self.count_total { rank = self.count_total.saturating_sub(1); }
         let mut left = rank;
         let mut index = self.negative_len as usize;
         while index > 0 {
             index -= 1;
             if let Some(bucket) = self.negative.get(index) {
                 let slot: i32 = if index < MAX_BUCKETS { index as i32 } else { 0 };
-                if left < *bucket { return finite_value(-bucket_value(self.negative_offset.saturating_add(slot), self.scale)); }
+                if left < *bucket {
+                    let within: MaybeNan<f64> = left.cast();
+                    let bucket_count: MaybeNan<f64> = (*bucket).cast();
+                    let fraction = MaybeNan::new(1.0) - ((within + MaybeNan::new(0.5)) / bucket_count);
+                    return clamp_quantile(self, finite_value(-bucket_value_at(self.negative_offset.saturating_add(slot), self.scale, fraction)));
+                }
                 left -= *bucket;
             }
         }
-        if left < self.zero_count { return finite_value(MaybeNan::new(0.0)); }
+        if left < self.zero_count { return clamp_quantile(self, finite_value(MaybeNan::new(0.0))); }
         left -= self.zero_count;
         index = 0;
         while index < self.positive_len as usize {
             if let Some(bucket) = self.positive.get(index) {
                 let slot: i32 = if index < MAX_BUCKETS { index as i32 } else { 0 };
-                if left < *bucket { return finite_value(bucket_value(self.positive_offset.saturating_add(slot), self.scale)); }
+                if left < *bucket {
+                    let within: MaybeNan<f64> = left.cast();
+                    let bucket_count: MaybeNan<f64> = (*bucket).cast();
+                    let fraction = (within + MaybeNan::new(0.5)) / bucket_count;
+                    return clamp_quantile(self, finite_value(bucket_value_at(self.positive_offset.saturating_add(slot), self.scale, fraction)));
+                }
                 left -= *bucket;
             }
             index += 1;
@@ -170,13 +247,15 @@ impl ExpHistogram {
         let weighted = value.value * weight.cast();
         let sum = self.sum + weighted;
         if !is_finite(weighted) || !is_finite(sum) { return false; }
+        let Some(next_count) = self.count_total.checked_add(weight) else { return false; };
         let absolute = if value.value < MaybeNan::new(0.0) { -value.value } else { value.value };
         if absolute <= self.zero_threshold {
-            self.zero_count = self.zero_count.saturating_add(weight);
+            let Some(next_zero) = self.zero_count.checked_add(weight) else { return false; };
+            self.zero_count = next_zero;
         } else if value.value < MaybeNan::new(0.0) {
             let index = raw_bucket_index(absolute, self.scale);
             let before = self.scale;
-            add_to_range(&mut self.negative, &mut self.negative_offset, &mut self.negative_len, &mut self.scale, self.max_buckets, index, weight);
+            if !add_to_range(&mut self.negative, &mut self.negative_offset, &mut self.negative_len, &mut self.scale, self.max_buckets, index, weight) { return false; }
             let mut other_scale = before;
             while other_scale > self.scale {
                 downscale(&mut self.positive, &mut self.positive_offset, &mut self.positive_len, &mut other_scale);
@@ -184,13 +263,13 @@ impl ExpHistogram {
         } else {
             let index = raw_bucket_index(absolute, self.scale);
             let before = self.scale;
-            add_to_range(&mut self.positive, &mut self.positive_offset, &mut self.positive_len, &mut self.scale, self.max_buckets, index, weight);
+            if !add_to_range(&mut self.positive, &mut self.positive_offset, &mut self.positive_len, &mut self.scale, self.max_buckets, index, weight) { return false; }
             let mut other_scale = before;
             while other_scale > self.scale {
                 downscale(&mut self.negative, &mut self.negative_offset, &mut self.negative_len, &mut other_scale);
             }
         }
-        self.count_total = self.count_total.saturating_add(weight);
+        self.count_total = next_count;
         self.sum = sum;
         self.min = Some(match self.min { Some(old) => if value.value < old.value { value } else { old }, None => value });
         self.max = Some(match self.max { Some(old) => if value.value > old.value { value } else { old }, None => value });
@@ -199,44 +278,133 @@ impl ExpHistogram {
 }
 
 #[partial]
+fn clamp_quantile(histogram: &ExpHistogram, value: Option<FiniteF64>) -> Option<FiniteF64> {
+    let Some(value) = value else { return None };
+    let mut value = value;
+    if let Some(minimum) = histogram.min {
+        if value.value < minimum.value { value = minimum; }
+    }
+    if let Some(maximum) = histogram.max {
+        if value.value > maximum.value { value = maximum; }
+    }
+    Some(value)
+}
+
+#[partial]
 fn finite_value(value: MaybeNan<f64>) -> Option<FiniteF64> {
     if is_finite(value) { Some(FiniteF64 { value }) } else { None }
 }
 
 #[partial]
-fn min_value(one: Option<FiniteF64>, two: Option<FiniteF64>) -> Option<FiniteF64> {
+fn merge_bound(one: Option<FiniteF64>, one_count: u64, two: Option<FiniteF64>, two_count: u64, minimum: bool) -> Option<FiniteF64> {
+    if one_count == 0 { return two; }
+    if two_count == 0 { return one; }
     match (one, two) {
-        (Some(one), Some(two)) => Some(if one.value < two.value { one } else { two }),
-        (Some(one), None) => Some(one),
-        (None, Some(two)) => Some(two),
-        (None, None) => None,
+        (Some(one), Some(two)) => {
+            if minimum {
+                Some(if one.value < two.value { one } else { two })
+            } else {
+                Some(if one.value > two.value { one } else { two })
+            }
+        }
+        _ => None,
     }
 }
 
 #[partial]
-fn max_value(one: Option<FiniteF64>, two: Option<FiniteF64>) -> Option<FiniteF64> {
-    match (one, two) {
-        (Some(one), Some(two)) => Some(if one.value > two.value { one } else { two }),
-        (Some(one), None) => Some(one),
-        (None, Some(two)) => Some(two),
-        (None, None) => None,
+fn combined_span(first: &[u64], first_offset: i32, first_len: u16, second: &[u64], second_offset: i32, second_len: u16) -> i64 {
+    if first_len == 0 && second_len == 0 { return 0; }
+    let mut low = if first_len == 0 { second_offset } else { first_offset };
+    let mut high = if first_len == 0 { second_offset.saturating_add(second_len as i32).saturating_sub(1) } else { first_offset.saturating_add(first_len as i32).saturating_sub(1) };
+    if second_len > 0 {
+        low = low.min(second_offset);
+        high = high.max(second_offset.saturating_add(second_len as i32).saturating_sub(1));
     }
+    high as i64 - low as i64 + 1
+}
+
+#[partial]
+fn fold_zero_buckets(histogram: &mut ExpHistogram, threshold: MaybeNan<f64>) -> bool {
+    let mut zero = histogram.zero_count;
+    let scale = histogram.scale;
+    let mut index = 0usize;
+    while index < histogram.positive_len as usize && index < MAX_BUCKETS {
+        let bucket_index = histogram.positive_offset.saturating_add(index as i32);
+        if let Some(bucket) = histogram.positive.get_mut(index) {
+            if *bucket > 0 && bucket_value(bucket_index, scale) <= threshold {
+                let Some(next) = zero.checked_add(*bucket) else { return false; };
+                zero = next;
+                *bucket = 0;
+            }
+        }
+        index += 1;
+    }
+    index = 0;
+    while index < histogram.negative_len as usize && index < MAX_BUCKETS {
+        let bucket_index = histogram.negative_offset.saturating_add(index as i32);
+        if let Some(bucket) = histogram.negative.get_mut(index) {
+            if *bucket > 0 && bucket_value(bucket_index, scale) <= threshold {
+                let Some(next) = zero.checked_add(*bucket) else { return false; };
+                zero = next;
+                *bucket = 0;
+            }
+        }
+        index += 1;
+    }
+    histogram.zero_count = zero;
+    histogram.zero_threshold = threshold;
+    true
+}
+
+#[partial]
+fn align_zero_thresholds(first: &mut ExpHistogram, second: &mut ExpHistogram) -> bool {
+    let threshold = first.zero_threshold.max(second.zero_threshold);
+    fold_zero_buckets(first, threshold) && fold_zero_buckets(second, threshold)
+}
+
+#[partial]
+fn try_clone_vec(source: &Vec<u64>) -> Option<Vec<u64>> {
+    let mut clone = Vec::new();
+    clone.try_reserve_exact(source.len()).ok()?;
+    clone.try_extend_from_copies(source).ok()?;
+    Some(clone)
+}
+
+#[partial]
+fn try_clone_histogram(source: &ExpHistogram) -> Option<ExpHistogram> {
+    Some(ExpHistogram {
+        scale: source.scale,
+        max_buckets: source.max_buckets,
+        zero_threshold: source.zero_threshold,
+        zero_count: source.zero_count,
+        count_total: source.count_total,
+        sum: source.sum,
+        min: source.min,
+        max: source.max,
+        positive_offset: source.positive_offset,
+        positive_len: source.positive_len,
+        positive: try_clone_vec(&source.positive)?,
+        negative_offset: source.negative_offset,
+        negative_len: source.negative_len,
+        negative: try_clone_vec(&source.negative)?,
+    })
 }
 
 #[partial]
 fn merge_range(
     buckets: &mut Vec<u64>, offset: &mut i32, len: &mut u16, scale: &mut i8, max_buckets: u16,
     incoming: &[u64], incoming_offset: i32, incoming_len: u16,
-) {
+) -> bool {
     let mut index = 0usize;
     while index < incoming_len as usize && index < MAX_BUCKETS {
         if let Some(value) = incoming.get(index) {
             if *value > 0 {
-                add_to_range(buckets, offset, len, scale, max_buckets, incoming_offset.saturating_add(index as i32), *value);
+                if !add_to_range(buckets, offset, len, scale, max_buckets, incoming_offset.saturating_add(index as i32), *value) { return false; }
             }
         }
         index += 1;
     }
+    true
 }
 
 #[partial]
@@ -263,10 +431,25 @@ fn subtract_range(
 
 #[partial]
 fn bucket_value(index: i32, scale: i8) -> MaybeNan<f64> {
-    let factor = scale_factor(scale).max(1);
-    let adjusted = index.saturating_add(1);
-    let exponent = if scale >= 0 { adjusted.div_euclid(factor) } else { adjusted.saturating_mul(factor) };
-    let fraction = if scale >= 0 { adjusted.rem_euclid(factor) } else { 0 };
+    bucket_value_at(index, scale, MaybeNan::new(1.0))
+}
+
+#[partial]
+fn fractional_two(fraction: MaybeNan<f64>) -> MaybeNan<f64> {
+    let x = fraction.max(MaybeNan::new(0.0)).min(MaybeNan::new(1.0));
+    let c8 = MaybeNan::new(0.000001319905);
+    let c7 = MaybeNan::new(0.000019208);
+    let c6 = MaybeNan::new(0.000154035);
+    let c5 = MaybeNan::new(0.0013333558);
+    let c4 = MaybeNan::new(0.0096181291);
+    let c3 = MaybeNan::new(0.0555041087);
+    let c2 = MaybeNan::new(0.2402265069);
+    let c1 = MaybeNan::new(0.6931471806);
+    MaybeNan::new(1.0) + x * (c1 + x * (c2 + x * (c3 + x * (c4 + x * (c5 + x * (c6 + x * (c7 + x * c8)))))))
+}
+
+#[partial]
+fn two_to(exponent: i32, fraction: MaybeNan<f64>) -> MaybeNan<f64> {
     let mut value = MaybeNan::new(1.0);
     let mut step = 0i32;
     if exponent >= 0 {
@@ -274,13 +457,27 @@ fn bucket_value(index: i32, scale: i8) -> MaybeNan<f64> {
     } else {
         while step > exponent && step > -1100 { value = value / 2.0; step -= 1; }
     }
-    if factor > 1 {
-        let numerator: MaybeNan<f64> = fraction.cast();
+    value * fractional_two(fraction)
+}
+
+#[partial]
+fn bucket_value_at(index: i32, scale: i8, fraction: MaybeNan<f64>) -> MaybeNan<f64> {
+    let factor = scale_factor(scale).max(1);
+    let fraction = fraction.max(MaybeNan::new(0.0)).min(MaybeNan::new(1.0));
+    if scale >= 0 {
+        let quotient = index.div_euclid(factor);
+        let remainder: MaybeNan<f64> = index.rem_euclid(factor).cast();
         let denominator: MaybeNan<f64> = factor.cast();
-        let ratio = numerator / denominator;
-        value = value * (MaybeNan::new(1.0) + ratio);
+        two_to(quotient, (remainder + fraction) / denominator)
+    } else {
+        let whole = index.saturating_mul(factor);
+        let factor_float: MaybeNan<f64> = factor.cast();
+        let scaled = fraction * factor_float;
+        let carry: i32 = scaled.floor().cast();
+        let carry_float: MaybeNan<f64> = carry.cast();
+        let rest = scaled - carry_float;
+        two_to(whole.saturating_add(carry), rest)
     }
-    value
 }
 
 #[partial]
@@ -314,7 +511,7 @@ fn is_finite(value: MaybeNan<f64>) -> bool {
 
 #[partial]
 pub fn bucket_index(value: FiniteF64, scale: i8) -> i32 {
-    raw_bucket_index(value.value, scale)
+    raw_bucket_index(value.value, scale.max(MIN_SCALE).min(MAX_SCALE))
 }
 
 #[partial]
@@ -346,9 +543,8 @@ fn raw_bucket_index(value: MaybeNan<f64>, scale: i8) -> i32 {
         let ceiling = if remainder > MaybeNan::new(1.000000000001) { fraction.saturating_add(1) } else { fraction };
         exponent.saturating_mul(factor).saturating_add(ceiling).saturating_sub(1)
     } else {
-        let magnitude = exponent.saturating_neg();
-        let quotient = if exponent >= 0 { exponent / factor } else { magnitude.saturating_add(factor).saturating_sub(1) / factor }.saturating_neg();
-        let remainder = exponent.saturating_sub(quotient.saturating_mul(factor));
+        let quotient = exponent.div_euclid(factor);
+        let remainder = exponent.rem_euclid(factor);
         let ceiling = if remainder > 0 || normalized > MaybeNan::new(1.0) { quotient.saturating_add(1) } else { quotient };
         ceiling.saturating_sub(1)
     }
@@ -377,43 +573,44 @@ fn downscale_histogram(histogram: &mut ExpHistogram) {
 fn downscale(buckets: &mut Vec<u64>, offset: &mut i32, len: &mut u16, scale: &mut i8) {
     if *scale <= MIN_SCALE { return; }
     let old_offset = *offset;
-    let old_len = *len as usize;
-    let mut next = vec![0u64; MAX_BUCKETS];
-    let mut index = 0usize;
-    while index < old_len {
-        let target = (old_offset.saturating_add(index as i32)) / 2 - (old_offset / 2);
-        if target >= 0 && target < MAX_BUCKETS as i32 {
-            let value = match buckets.get(index) { Some(value) => *value, None => 0 };
-            if let Some(slot) = next.get_mut(target as usize) {
-                *slot = slot.saturating_add(value);
-            }
+    let old_len = (*len as usize).min(MAX_BUCKETS);
+    let new_offset = old_offset.div_euclid(2);
+    let last = old_offset.saturating_add(old_len.saturating_sub(1) as i32).div_euclid(2);
+    let new_len = if old_len == 0 { 0 } else { last.saturating_sub(new_offset).saturating_add(1).min(MAX_BUCKETS as i32) as u16 };
+    let mut index = 0i32;
+    while index < old_len as i32 {
+        let target = old_offset.saturating_add(index).div_euclid(2) - new_offset;
+        if target >= 0 && target < MAX_BUCKETS as i32 && target != index {
+            let position = if index < 0 { 0usize } else { index as usize };
+            let value = match buckets.get(position) { Some(value) => *value, None => 0 };
+            if let Some(slot) = buckets.get_mut(target as usize) { *slot = slot.saturating_add(value); }
+            if let Some(slot) = buckets.get_mut(position) { *slot = 0; }
         }
         index += 1;
     }
-    *offset /= 2;
-    *len = ((*len as usize + 1) / 2).min(MAX_BUCKETS) as u16;
+    let mut clear = new_len as usize;
+    while clear < old_len {
+        if let Some(slot) = buckets.get_mut(clear) { *slot = 0; }
+        clear += 1;
+    }
+    *offset = new_offset;
+    *len = new_len;
     *scale -= 1;
-    *buckets = next;
 }
 
 #[partial]
 fn add_to_range(
     buckets: &mut Vec<u64>, offset: &mut i32, len: &mut u16, scale: &mut i8,
     max_buckets: u16, mut index: i32, weight: u64,
-) {
+) -> bool {
     while *len > 0 && (index < *offset || index.saturating_sub(*offset) >= *len as i32) {
         let low = (*offset).min(index);
         let high = ((*offset).saturating_add(*len as i32).saturating_sub(1).max(index)) as i64;
         let span = high - low as i64 + 1;
-        if span <= max_buckets as i64 || *scale <= MIN_SCALE { break; }
+        if span <= max_buckets as i64 { break; }
+        if *scale <= MIN_SCALE { return false; }
         downscale(buckets, offset, len, scale);
-        index /= 2;
-    }
-    if *len > 0 && *scale <= MIN_SCALE {
-        if index < *offset { index = *offset; }
-        if index.saturating_sub(*offset) >= *len as i32 {
-            index = (*offset).saturating_add(*len as i32).saturating_sub(1);
-        }
+        index = index.div_euclid(2);
     }
     if *len == 0 {
         *offset = index;
@@ -423,16 +620,15 @@ fn add_to_range(
         if shift >= MAX_BUCKETS { clear_buckets(buckets); *offset = index; *len = 1; }
         else {
             let old_len = *len as usize;
-            let old = buckets.clone();
-            clear_buckets(buckets);
-            let mut i = 0usize;
-            while i < old_len {
+            let mut i = old_len;
+            while i > 0 {
+                i -= 1;
                 let target = i.saturating_add(shift);
-                if let (Some(source), Some(slot)) = (old.get(i), buckets.get_mut(target)) {
-                    *slot = *source;
-                }
-                i += 1;
+                let source = match buckets.get(i) { Some(value) => *value, None => 0 };
+                if let Some(slot) = buckets.get_mut(target) { *slot = source; }
             }
+            let mut clear = 0usize;
+            while clear < shift { if let Some(slot) = buckets.get_mut(clear) { *slot = 0; } clear += 1; }
             *offset = index;
             *len = (old_len + shift).min(MAX_BUCKETS) as u16;
         }
@@ -447,4 +643,5 @@ fn add_to_range(
             *slot = slot.saturating_add(weight);
         }
     }
+    true
 }

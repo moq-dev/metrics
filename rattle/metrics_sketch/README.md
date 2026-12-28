@@ -8,11 +8,13 @@ The bucket index follows the OpenTelemetry and Prometheus Native Histogram rule
 
 for non-negative scales. Negative scales use the corresponding coarser logarithmic step. Scales are clamped to `[-4, 20]`. Each sign has a preallocated 160-slot vector, and observations at the minimum scale fold into the edge bucket when the range still exceeds the cap.
 
+Allocation failure returns `false` or `None` through the fallible vector paths. The fixed sign capacity is a hard bound on every peer-controlled histogram.
+
 <!-- proven -->
 | Claim | How we know |
 | --- | --- |
-| `metrics_sketch` has no panic or out-of-bounds access in its MIR, and its sign storage stays at the fixed 160-slot capacity. | **Proven** by Rattle for the MIR of [the program](src/main.rt) with the pinned standard library. |
-| Finite-value admission, observation, bounded downsampling, merge, delta subtraction, and quantile lookup behave as specified by the generated Rust API. | **Tested** across lag edges, count conservation, resets and underflow, and reference bucket indexes in [Rust](../../tests/sketch.rs). |
+| `metrics_sketch` has no undefined behavior in its MIR, and its storage operations use the declared fallible-allocation policy. | **Proven** by Rattle for the MIR of [the program](src/main.rt) with the pinned standard library and `specs/Allows.antt`. |
+| Finite-value admission, bounded sign ranges, downsampling count conservation, scale alignment, merge, delta subtraction, and quantile lookup behave as specified by the generated Rust API. | **Tested** across lag edges, resets and underflow, merge stress, and reference bucket indexes in [Rust](../../tests/sketch.rs). |
 | The same operations and finite-value rejection work through both generated WebAssembly bindings. | **Tested** in [Node.js](../../tests/sketch.mjs) against the WasmGC and LLVM wasm32 packages. |
 | Quantile relative error stays below the contract used by this crate for log-normal, bimodal, and heavy-tail inputs. | **Tested** on deterministic synthetic distributions in [Rust](../../tests/sketch.rs), including the `50ms` to `5s` lag range. |
 <!-- /proven -->

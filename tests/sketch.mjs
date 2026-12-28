@@ -8,13 +8,14 @@ const loaders = [
 for (const load of loaders) {
 	const api = await load();
 	const optionFinite = "Option_metrics_sketch_exp_FiniteF64";
+	const optionHistogram = "Option_metrics_sketch_exp_ExpHistogram";
 	const some = (type, value) => {
 		const result = api.types[type].split(value);
 		assert.equal(result.tag, "Some");
 		return result.fields._0;
 	};
 	const finite = (value) => some(optionFinite, api.metrics_sketch.FiniteF64.new(value));
-	const histogram = api.metrics_sketch.ExpHistogram.new(8, 160);
+	const histogram = some(optionHistogram, api.metrics_sketch.ExpHistogram.new(8, 160));
 	for (const value of [-1, 0, 0.05, 0.1, 1, 2, 5]) {
 		assert.equal(api.metrics_sketch.ExpHistogram.observe(histogram, finite(value), 1n), true);
 	}
@@ -28,6 +29,14 @@ for (const load of loaders) {
 	const quantile = some(optionFinite, api.metrics_sketch.ExpHistogram.quantile(histogram, finite(0.5)));
 	assert.ok(Number.isFinite(api.metrics_sketch.FiniteF64.get(quantile)));
 	assert.equal(api.metrics_sketch.bucket_index(finite(1), 8), -1);
+	const previous = some(optionHistogram, api.metrics_sketch.ExpHistogram.new(8, 160));
+	const current = some(optionHistogram, api.metrics_sketch.ExpHistogram.new(8, 160));
+	assert.equal(api.metrics_sketch.ExpHistogram.observe(previous, finite(1), 2n), true);
+	assert.equal(api.metrics_sketch.ExpHistogram.observe(current, finite(1), 2n), true);
+	assert.equal(api.metrics_sketch.ExpHistogram.observe(current, finite(5), 3n), true);
+	assert.equal(api.metrics_sketch.ExpHistogram.merge(histogram, previous), true);
+	const delta = some(optionHistogram, api.metrics_sketch.ExpHistogram.sub_delta(current, previous));
+	assert.equal(api.metrics_sketch.ExpHistogram.count(delta), 3n);
 	const invalid = api.types[optionFinite].split(api.metrics_sketch.FiniteF64.new(Number.NaN));
 	assert.equal(invalid.tag, "None");
 }

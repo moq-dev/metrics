@@ -113,9 +113,10 @@ fn scope_authorization_and_overflow_queries_are_explicit() {
     );
     assert!(parse("metrics('cdn/p1/**') | quantile(0.9999)", GRANT).is_ok());
     let direct = parse("metrics('cdn/p1/*') | sum", GRANT).expect("direct selector");
-    assert!(matches_plan(direct, GRANT, "cdn/p1", true));
+    assert!(matches_plan(&direct, GRANT, "cdn/p1", true));
+    assert!(!matches_plan(&direct, GRANT, "cdn/p1/room", true));
     let escaped = parse("metrics('cdn/p1/*') | sum", GRANT).expect("escaped scope");
-    assert!(matches_plan(escaped, GRANT, "cdn/p1/room\\/a", false));
+    assert!(matches_plan(&escaped, GRANT, "cdn/p1/room\\/a", false));
     assert!(matches!(
         parse(
             "metrics('cdn/p1/**') | where region == 'eu' | where region == 'eu'",

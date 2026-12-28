@@ -89,6 +89,7 @@ for (const load of [loadGC, loadLLVM]) {
 
 		const direct = parsePlan(api, "metrics('cdn/p1/*') | sum");
 		assert.equal(api.metrics_query.matches_plan(direct, api.copy(encoder.encode(grant)), api.copy(encoder.encode("cdn/p1")), true), true);
+		assert.equal(api.metrics_query.matches_plan(direct, api.copy(encoder.encode(grant)), api.copy(encoder.encode("cdn/p1/room")), true), false);
 
 		const unauthorized = api.metrics_query.parse(api.copy(encoder.encode("metrics('cdn/p2/**') | sum")), api.copy(encoder.encode(grant)));
 		const denied = api.types.Result_metrics_query_ast_Plan_metrics_query_ast_QueryError.split(unauthorized);

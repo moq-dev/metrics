@@ -25,11 +25,14 @@ impl ScopeSelector {
     pub fn direct(prefix: &str) -> Result<ScopeSelector, QueryError> { Self::new(ScopeKind::Direct, prefix) }
     pub fn recursive(prefix: &str) -> Result<ScopeSelector, QueryError> { Self::new(ScopeKind::Recursive, prefix) }
     pub fn overflow(prefix: &str) -> Result<ScopeSelector, QueryError> { Self::new(ScopeKind::Overflow, prefix) }
-    pub fn matches(&self, scope: &str, overflow: bool) -> bool {
+    pub fn matches(&self, scope: &str, overflow: bool) -> bool
+        ensures { result ≡ true → specs.boundary_prefix self.now.prefix scope.now ≡ true }
+    {
         if !valid_scope(scope) { return false; }
+        if !boundary_prefix(self.prefix.as_str(), scope) { return false; }
         match self.kind {
             ScopeKind::Exact => !overflow && scope == self.prefix.as_str(),
-            ScopeKind::Direct => direct_child(self.prefix.as_str(), scope) || (overflow && scope == self.prefix.as_str()),
+            ScopeKind::Direct => (!overflow && direct_child(self.prefix.as_str(), scope)) || (overflow && scope == self.prefix.as_str()),
             ScopeKind::Recursive => boundary_prefix(self.prefix.as_str(), scope),
             ScopeKind::Overflow => overflow && scope == self.prefix.as_str(),
         }
@@ -97,8 +100,12 @@ impl Plan {
         group_by = canonical;
         Ok(Plan { scope, filter, rate, aggregate, group_by, window })
     }
-    pub fn authorize(&self, grant: &str) -> Result<(), QueryError> { validate_scope_prefix(grant)?; if !boundary_prefix(grant, self.scope.prefix.as_str()) { Err(QueryError::Unauthorized) } else { Ok(()) } }
-    pub fn matches_scope(&self, scope: &str, overflow: bool) -> bool { self.scope.matches(scope, overflow) }
+    pub fn authorize(&self, grant: &str) -> Result<(), QueryError>
+        ensures { result ≡ Ok tt → specs.boundary_prefix grant.now self.now.scope.prefix ≡ true }
+    { validate_scope_prefix(grant)?; if !boundary_prefix(grant, self.scope.prefix.as_str()) { Err(QueryError::Unauthorized) } else { Ok(()) } }
+    pub fn matches_scope(&self, scope: &str, overflow: bool) -> bool
+        ensures { result ≡ true → specs.boundary_prefix self.now.scope.prefix scope.now ≡ true }
+    { self.scope.matches(scope, overflow) }
     pub fn scope(&self) -> &ScopeSelector { &self.scope }
     pub fn filter(&self) -> &MetricFilter { &self.filter }
     pub fn rate(&self) -> RateOp { self.rate }

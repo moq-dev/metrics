@@ -1,6 +1,5 @@
 //! Prefix accounting and seeded keys for the hot ring.
-
-use crate::model::{valid_scope, valid_text, MAX_SCOPE_PARTS, MAX_TEXT_BYTES};
+use crate::model::{valid_scope, valid_text, MAX_OVERFLOW_LABELS, MAX_SCOPE_PARTS, MAX_TEXT_BYTES, StreamKind};
 use crate::table::Series;
 
 /// The key is supplied by the caller, while tags are made with these private keys.
@@ -23,6 +22,18 @@ impl SeededState {
         }
         hash ^ self.key1.rotate_left(17)
     }
+
+    pub fn identity_tag(&self, scope: &str, metric: &str, labels: &str, kind: StreamKind, overflow: bool) -> u64 {
+        let mut tag = self.tag(scope);
+        tag ^= self.tag(metric).rotate_left(11);
+        tag ^= self.tag(labels).rotate_left(23);
+        tag ^= (scope.len() as u64).rotate_left(31);
+        tag ^= (metric.len() as u64).rotate_left(37);
+        tag ^= (labels.len() as u64).rotate_left(43);
+        tag ^= match kind { StreamKind::Delta => 0x11, StreamKind::Cumulative => 0x22, StreamKind::Gauge => 0x33 };
+        if overflow { tag ^= 0x44; }
+        tag
+    }
 }
 
 #[partial]
@@ -31,20 +42,63 @@ pub fn valid_identity(scope: &str, metric: &str, labels: &str) -> bool {
 }
 
 pub fn parts(scope: &str) -> usize {
-    let _ = scope;
-    1
+    let mut count = 1usize;
+    for byte in scope.as_bytes() {
+        if *byte == b'/' { count = count.saturating_add(1); }
+    }
+    count.min(MAX_SCOPE_PARTS)
 }
 
 pub fn prefix(scope: &str, count: usize) -> Option<String> {
-    if count == 1 { super::model::own_text(scope) } else { None }
+    if count == 0 || count > parts(scope) { return None; }
+    let mut seen = 1usize;
+    let mut end = scope.len();
+    for (index, byte) in scope.as_bytes().iter().enumerate() {
+        if *byte == b'/' {
+            if seen == count { end = index; break; }
+            seen = seen.saturating_add(1);
+        }
+    }
+    super::model::own_text(scope.get(..end)?)
 }
 
 pub fn segment(scope: &str, index: usize) -> Option<&str> {
-    if index == 0 { Some(scope) } else { None }
+    if index >= parts(scope) { return None; }
+    let mut start = 0usize;
+    let mut current = 0usize;
+    for (position, byte) in scope.as_bytes().iter().enumerate() {
+        if *byte != b'/' { continue; }
+        if current == index { return scope.get(start..position); }
+        current = current.saturating_add(1);
+        start = position.saturating_add(1);
+    }
+    if current == index { scope.get(start..) } else { None }
 }
 
-pub fn has_scope(series: &[Series], scope: &str, metric: &str, labels: &str) -> bool {
-    series.iter().any(|it| !it.overflow && it.scope.as_str() == scope && it.metric.as_str() == metric && it.labels.as_str() == labels)
+pub fn has_scope(series: &[Series], scope: &str, metric: &str, labels: &str, kind: StreamKind) -> bool {
+    series.iter().any(|it| !it.overflow && it.scope.as_str() == scope && it.metric.as_str() == metric && it.labels.as_str() == labels && it.kind == kind)
+}
+
+pub fn has_overflow_labels(series: &[Series], scope: &str, metric: &str, labels: &str) -> bool {
+    series.iter().any(|it| it.overflow && it.scope.as_str() == scope && it.metric.as_str() == metric && it.labels.as_str() == labels)
+}
+
+#[partial]
+pub fn overflow_labels(series: &[Series], scope: &str, metric: &str, labels: &str) -> Option<String> {
+    if !series.iter().any(|it| it.overflow && it.scope.as_str() == scope && it.metric.as_str() == metric) {
+        return super::model::own_text(labels);
+    }
+    if has_overflow_labels(series, scope, metric, labels) { return super::model::own_text(labels); }
+    let mut distinct = 0u32;
+    for existing in series {
+        if !existing.overflow || existing.scope.as_str() != scope || existing.metric.as_str() != metric || existing.labels.as_str() == "__other__" { continue; }
+        let mut first = true;
+        for prior in series {
+            if prior.overflow && prior.scope.as_str() == scope && prior.metric.as_str() == metric && prior.labels.as_str() == existing.labels.as_str() && prior.scope.as_str() < existing.scope.as_str() { first = false; }
+        }
+        if first { distinct = distinct.saturating_add(1); }
+    }
+    if distinct < MAX_OVERFLOW_LABELS { super::model::own_text(labels) } else { super::model::own_text("__other__") }
 }
 
 pub fn scope_series_count(series: &[Series], scope: &str) -> u32 {
@@ -53,38 +107,54 @@ pub fn scope_series_count(series: &[Series], scope: &str) -> u32 {
     count
 }
 
+fn child_scope<'a>(scope: &'a str, parent: &str) -> Option<&'a str> {
+    let prefix_len = parent.len().checked_add(1)?;
+    let rest = scope.get(prefix_len..)?;
+    Some(rest.split_once('/').map(|parts| parts.0).unwrap_or(rest))
+}
+
 fn has_child(series: &[Series], parent: &str, child: &str) -> bool {
-    let _ = (series, parent, child);
-    false
+    series.iter().any(|it| !it.overflow && child_scope(it.scope.as_str(), parent) == Some(child))
+}
+
+fn child_count(series: &[Series], parent: &str) -> u32 {
+    let mut count = 0u32;
+    for existing in series {
+        if existing.overflow { continue; }
+        let Some(child) = child_scope(existing.scope.as_str(), parent) else { continue; };
+        let mut first = true;
+        for prior in series {
+            if prior.overflow { continue; }
+            if let Some(prior_child) = child_scope(prior.scope.as_str(), parent) {
+                if prior_child == child && prior.scope.as_str() < existing.scope.as_str() { first = false; }
+            }
+        }
+        if first { count = count.saturating_add(1); }
+    }
+    count
 }
 
 /// Returns the first scope prefix whose child budget is full. The returned scope
 /// is the reserved internal overflow scope for that prefix.
+#[partial]
 pub fn overflow_scope(series: &[Series], scope: &str, max_children: u32) -> Option<String> {
-    let child = scope.rsplit('/').next().unwrap_or("");
-    let mut children = 0u32;
-    for existing in series {
-        if existing.overflow { continue; }
-        let existing_child = existing.scope.as_str().rsplit('/').next().unwrap_or("");
-        if existing_child == child { continue; }
-        let mut first = true;
-        for prior in series {
-            if prior.overflow { continue; }
-            let prior_child = prior.scope.as_str().rsplit('/').next().unwrap_or("");
-            if prior_child == existing_child && prior.scope.as_str() < existing.scope.as_str() { first = false; }
+    let depth = parts(scope);
+    if depth < 2 { return None; }
+    let mut level = 1usize;
+    while level < depth {
+        let Some(parent) = prefix(scope, level) else { return None; };
+        let Some(child) = segment(scope, level) else { return None; };
+        if !has_child(series, parent.as_str(), child) && child_count(series, parent.as_str()) >= max_children {
+            let mut out = parent;
+            out.try_push_str("/.overflow").ok()?;
+            return Some(out);
         }
-        if first { children = children.saturating_add(1); }
-    }
-    if children >= max_children {
-        let Some((parent, _)) = scope.rsplit_once('/') else { return super::model::own_text("__overflow__"); };
-        let mut out = super::model::own_text(parent)?;
-        out.try_push_str("/__overflow__").ok()?;
-        return Some(out);
+        level = level.saturating_add(1);
     }
     None
 }
 
-pub fn key(scope: &str, metric: &str, labels: &str, overflow: bool) -> Option<String> {
+pub fn key(scope: &str, metric: &str, labels: &str, kind: StreamKind, overflow: bool) -> Option<String> {
     let mut out = String::new();
     out.try_push_str(scope).ok()?;
     out.try_push('|').ok()?;
@@ -93,5 +163,6 @@ pub fn key(scope: &str, metric: &str, labels: &str, overflow: bool) -> Option<St
     out.try_push_str(labels).ok()?;
     out.try_push('|').ok()?;
     out.try_push(if overflow { '1' } else { '0' }).ok()?;
+    out.try_push(match kind { StreamKind::Delta => 'd', StreamKind::Cumulative => 'c', StreamKind::Gauge => 'g' }).ok()?;
     Some(out)
 }

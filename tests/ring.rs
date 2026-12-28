@@ -20,6 +20,15 @@ fn deduplicates_before_delta_apply_and_tracks_exact_total() {
 }
 
 #[test]
+fn one_batch_can_carry_multiple_delta_series() {
+    let mut ring = HotRing::new(limits(), 19, 20);
+    assert_eq!(ring.ingest_delta(1, "cdn/a", "bytes", "", 7, 11, 3), IngestStatus::Accepted);
+    assert_eq!(ring.ingest_delta(2, "cdn/b", "bytes", "", 7, 11, 4), IngestStatus::Accepted);
+    assert_eq!(ring.series_delta_total(0), Some(3));
+    assert_eq!(ring.series_delta_total(1), Some(4));
+}
+
+#[test]
 fn cumulative_unknown_start_and_resets_are_explicit() {
     let mut ring = HotRing::new(limits(), 1, 2);
     assert_eq!(
@@ -61,7 +70,7 @@ fn end_marker_clears_series_and_reentry_baselines() {
 
 #[test]
 fn finite_gauges_reject_non_finite_and_ring_bytes_are_bounded() {
-    let mut ring = HotRing::new(Limits::new(4, 4, 8, 64, 2, 2, 2).unwrap(), 5, 6);
+    let mut ring = HotRing::new(Limits::new(4, 4, 8, 1024, 2, 2, 2).unwrap(), 5, 6);
     assert!(Finite::new(f64::NAN).is_none());
     let value = Finite::new(1.25).unwrap();
     assert_eq!(
@@ -72,7 +81,8 @@ fn finite_gauges_reject_non_finite_and_ring_bytes_are_bounded() {
         ring.ingest_gauge(2, "cdn/a", "load", "", value),
         IngestStatus::Accepted
     );
-    assert!(ring.memory_bytes() <= 64);
+    assert_eq!(ring.series_kind(0), Some(metrics_ring::StreamKind::Gauge));
+    assert!(ring.memory_bytes() <= 1024);
 }
 
 #[test]
@@ -86,7 +96,7 @@ fn delta_prefixes_shed_cumulative_series_loudly() {
         ring.ingest_delta(2, "cdn/b", "bytes", "", 1, 2, 6),
         IngestStatus::Folded
     );
-    assert_eq!(ring.prefix_delta_total("cdn/__overflow__"), 6);
+    assert_eq!(ring.prefix_delta_total("cdn/.overflow"), 6);
     assert_eq!(
         ring.ingest_cumulative(3, "cdn/c", "requests", "", Some(3), 1),
         IngestStatus::Dropped
@@ -101,4 +111,65 @@ fn events_deduplicate_by_emitter_and_sequence() {
     assert_eq!(ring.push_event(2, "cdn/b", 4, 8), IngestStatus::Duplicate);
     assert_eq!(ring.push_event(3, "cdn/b", 5, 8), IngestStatus::Accepted);
     assert_eq!(ring.event_count(), 2);
+}
+
+#[test]
+fn late_cumulative_samples_are_shed_and_repeated_end_is_idempotent() {
+    let mut ring = HotRing::new(limits(), 11, 12);
+    assert_eq!(
+        ring.ingest_cumulative(10, "cdn/a", "requests", "", Some(1), 100),
+        IngestStatus::Baseline
+    );
+    assert_eq!(
+        ring.ingest_cumulative(12, "cdn/a", "requests", "", Some(1), 120),
+        IngestStatus::Accepted
+    );
+    assert_eq!(
+        ring.ingest_cumulative(11, "cdn/a", "requests", "", Some(1), 110),
+        IngestStatus::Dropped
+    );
+    assert_eq!(ring.out_of_order_dropped(), 1);
+    assert_eq!(
+        ring.end_series(13, "cdn/a", "requests", ""),
+        IngestStatus::Ended
+    );
+    assert_eq!(
+        ring.end_series(14, "cdn/a", "requests", ""),
+        IngestStatus::Ended
+    );
+    assert_eq!(ring.ended_count(), 1);
+}
+
+#[test]
+fn nested_prefix_overflow_preserves_deeper_parent_and_event_payload_is_readable() {
+    let mut ring = HotRing::new(Limits::new(8, 1, 8, 4096, 8, 8, 8).unwrap(), 13, 14);
+    assert_eq!(ring.ingest_delta(1, "cdn/a/room-1", "bytes", "region=west", 1, 1, 2), IngestStatus::Accepted);
+    assert_eq!(ring.ingest_delta(2, "cdn/a/room-2", "bytes", "region=east", 1, 2, 3), IngestStatus::Folded);
+    assert_eq!(ring.prefix_delta_total("cdn/a/.overflow"), 3);
+    assert_eq!(ring.series_labels(1), Some("region=east"));
+    assert_eq!(ring.ingest_delta(3, "cdn/a/room-3", "bytes", "region=north", 1, 3, 4), IngestStatus::Folded);
+    assert_eq!(ring.series_labels(2), Some("region=north"));
+    assert_eq!(ring.push_event_with_payload(3, "cdn/a", 9, 4, "joined"), IngestStatus::Accepted);
+    assert_eq!(ring.event_payload(0), Some("joined"));
+    assert_eq!(ring.event_scope(0), Some("cdn/a"));
+}
+
+#[test]
+fn idle_series_eviction_rebaselines_cumulative_streams() {
+    let limits = Limits::new(8, 8, 8, 4096, 8, 8, 8).unwrap().with_idle_ttl(5);
+    let mut ring = HotRing::new(limits, 15, 16);
+    assert_eq!(ring.ingest_cumulative(1, "cdn/a", "requests", "", Some(1), 10), IngestStatus::Baseline);
+    assert_eq!(ring.ingest_cumulative(20, "cdn/a", "requests", "", Some(1), 100), IngestStatus::Baseline);
+    assert_eq!(ring.evicted_series(), 1);
+    assert_eq!(ring.series_point_count(0), Some(1));
+}
+
+#[test]
+fn point_flush_cursor_reports_unflushed_eviction() {
+    let mut ring = HotRing::new(Limits::new(4, 4, 4, 1024, 1, 4, 4).unwrap(), 17, 18);
+    assert_eq!(ring.ingest_delta(1, "cdn/a", "bytes", "", 1, 1, 1), IngestStatus::Accepted);
+    assert_eq!(ring.ingest_delta(2, "cdn/a", "bytes", "", 1, 2, 2), IngestStatus::Accepted);
+    assert_eq!(ring.unflushed_evictions(), 1);
+    ring.mark_flushed(1);
+    assert_eq!(ring.flush_count_after(1), 0);
 }

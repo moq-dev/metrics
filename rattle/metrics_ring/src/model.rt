@@ -5,13 +5,18 @@ use std::num::MaybeNan;
 pub const MAX_TEXT_BYTES: usize = 256;
 pub const MAX_SCOPE_BYTES: usize = 4096;
 pub const MAX_SCOPE_PARTS: usize = 32;
+pub const MAX_EVENT_BYTES: usize = 4096;
 pub const POINT_BYTES: usize = 32;
 pub const MAX_DEDUP_WINDOW: usize = 128;
+pub const MAX_DEDUP_EMITTERS: usize = 32;
+pub const MAX_EVENT_SCOPES: usize = 32;
+pub const MAX_OVERFLOW_LABELS: u32 = 8;
 
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub enum StreamKind {
     Delta,
     Cumulative,
+    Gauge,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
@@ -19,6 +24,7 @@ pub enum PointKind {
     Delta,
     Baseline,
     Value,
+    Gauge,
     Reset,
     EndOfSeries,
 }
@@ -68,12 +74,14 @@ pub struct EventRecord {
     pub emitter_id: u64,
     pub scope_tag: u64,
     pub scope: String,
+    pub payload: String,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub struct DedupEntry {
     pub emitter_id: u64,
     pub batch_id: u64,
+    pub series_tag: u64,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
@@ -85,6 +93,7 @@ pub struct Limits {
     pub max_points_per_series: u32,
     pub max_events: u32,
     pub max_dedup_batches: u32,
+    pub idle_ttl_ms: u64,
 }
 
 impl Limits {
@@ -108,8 +117,14 @@ impl Limits {
                 max_points_per_series,
                 max_events,
                 max_dedup_batches: max_dedup_batches.min(MAX_DEDUP_WINDOW as u32),
+                idle_ttl_ms: 0,
             })
         }
+    }
+
+    pub fn with_idle_ttl(mut self, idle_ttl_ms: u64) -> Limits {
+        self.idle_ttl_ms = idle_ttl_ms;
+        self
     }
 }
 
@@ -118,7 +133,18 @@ pub fn valid_text(text: &str, max: usize) -> bool {
 }
 
 pub fn valid_scope(scope: &str) -> bool {
-    valid_text(scope, MAX_SCOPE_BYTES) && !scope.starts_with('/') && !scope.ends_with('/') && !scope.contains("//")
+    if !valid_text(scope, MAX_SCOPE_BYTES) || scope.starts_with('/') || scope.ends_with('/') || scope.contains("//") { return false; }
+    let mut start = 0usize;
+    let mut parts = 1usize;
+    for (index, byte) in scope.as_bytes().iter().enumerate() {
+        if *byte != b'/' { continue; }
+        let Some(segment) = scope.get(start..index) else { return false; };
+        if segment == ".overflow" || segment == "*" { return false; }
+        parts = parts.saturating_add(1);
+        start = index.saturating_add(1);
+    }
+    let Some(segment) = scope.get(start..) else { return false; };
+    parts <= MAX_SCOPE_PARTS && segment != ".overflow" && segment != "*"
 }
 
 pub fn own_text(text: &str) -> Option<String> {

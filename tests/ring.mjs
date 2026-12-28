@@ -28,6 +28,8 @@ for (const load of [loadGC, loadLLVM]) {
 	assert.equal(status(call(own.HotRing.ingest_cumulative, ring, 3n, "cdn/a", "requests", "", some("Option_u64", 1n), 9n)), "Baseline");
 	assert.equal(status(call(own.HotRing.end_series, ring, 4n, "cdn/a", "requests", "")), "Ended");
 	assert.equal(unwrap("Option_bool", own.HotRing.series_ended(ring, 1)), true);
+	assert.equal(status(call(own.HotRing.push_event, ring, 5n, "cdn/a", 4n, 8n)), "Accepted");
+	assert.equal(status(call(own.HotRing.push_event, ring, 6n, "cdn/b", 4n, 8n)), "Duplicate");
 	ring[Symbol.dispose]();
 }
 

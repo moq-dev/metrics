@@ -4,7 +4,7 @@
 
 Implement the `kixel-net` `Service::MoqPush` (`PUBLISH` / `0x32` + `Publish Group` / `0x30`) collector listener and emitter client in native Rattle, supporting both direct point-to-point QUIC links (so infrastructure alerting never depends on a relay mesh) and multi-hop relayed fan-in, stamping verified `Metadata` (`scope`, `node`, `region`, `pop`) onto ingested batches, and using `PUBLISH_UPDATE` (`Max Delay`, `Subscriber Priority`) for native backpressure and freshness shedding.
 
-Non-goals: implementing `kixel-00-wip` wire/session primitives themselves (tracked upstream in `moq-dev/moq#14679` and `moq-dev/moq#13046`).
+Non-goals: implementing `kixel-00-wip` wire/session primitives themselves (tracked upstream in `moq-dev/moq#14679`).
 
 ## Plan
 
@@ -26,8 +26,8 @@ Non-goals: implementing `kixel-00-wip` wire/session primitives themselves (track
 
 ## Waiting
 
-- moq-dev/moq: `kixel-00-wip` wire stabilization and default-on ([moq-dev/moq#13046](https://github.com/moq-dev/moq/issues/13046); `kixel-push-metadata` landed in [moq-dev/moq#14390](https://github.com/moq-dev/moq/pull/14390) and `kixel-push-track-end` in [moq-dev/moq#14482](https://github.com/moq-dev/moq/pull/14482))
-- moq-dev/moq: native Rattle port of `kixel-00-wip` link control and `Service::MoqPush` (`PUBLISH` + relay `Metadata`) ([moq-dev/moq#14679](https://github.com/moq-dev/moq/issues/14679), moved from closed `kixel-ai/rattle2#594`)
+- moq-dev/moq: `kixel-00-wip` `Service::MoqPush` wire stability (tracked in [moq-dev/moq's `quest/0.23/kixel-net/lite-08-and-defaults.md`](https://github.com/moq-dev/moq/blob/main/quest/0.23/kixel-net/lite-08-and-defaults.md); `kixel-push-metadata` landed in [moq-dev/moq#14390](https://github.com/moq-dev/moq/pull/14390) and `kixel-push-track-end` in [moq-dev/moq#14482](https://github.com/moq-dev/moq/pull/14482))
+- moq-dev/moq: native Rattle port of `kixel-00-wip` link control and `Service::MoqPush` (`PUBLISH` + relay `Metadata`) in `moq-dev/moq`'s Rattle `moq_wire` / `moq_session` / `native_moq` crates ([moq-dev/moq#14679](https://github.com/moq-dev/moq/issues/14679), moved from closed `kixel-ai/rattle2#594`)
 
 ## Required
 

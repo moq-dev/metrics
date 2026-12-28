@@ -4,7 +4,7 @@
 
 Define the open, documented MoQ relay telemetry schema (metric names, label conventions, exponential histograms, and structured session outcomes) and ship a `moq-relay` emitter adapter (`moq-metrics-relay`) that replaces every capability of `moq-stats` (`Totals`, `Bucket`, `Prefix`, `Presence`, `Announced`, `Histogram` lag/drift, and `Outcome`s) using generic `moq-dev/metrics` primitives — proving full functional parity so `moq-dev/moq` can deprecate and retire `moq-stats`.
 
-Non-goals: modifying `moq-dev/moq` directly in this repo (upstream wiring lands via `moq-dev/moq#14674` once this adapter ships) or billing/invoicing logic.
+Non-goals: modifying `moq-dev/moq` directly in this repo (upstream wiring will reopen or refile `moq-dev/moq#14674` once this adapter ships) or billing/invoicing logic.
 
 ## Plan
 
@@ -28,4 +28,4 @@ Non-goals: modifying `moq-dev/moq` directly in this repo (upstream wiring lands 
 
 ## Related
 
-- [moq-dev/moq#14674](https://github.com/moq-dev/moq/issues/14674) - upstream `moq-relay` integration and `moq-stats` retirement tracking issue
+- [moq-dev/moq#14674](https://github.com/moq-dev/moq/issues/14674) - closed as unready until this adapter ships; reopen or refile for upstream `moq-relay` integration and `moq-stats` retirement

@@ -1,0 +1,39 @@
+# [M] Incremental materialized views for 1-second live tracks (metrics_live)
+
+## Goal
+
+Ship `rattle/metrics_live`: the Tier 1 streaming query engine that attaches to `metrics_ring` updates and maintains incremental materialized views (O(1) per-sample folds for invertible aggregates and O(log n) ordered indexes for `topk`/`min`/`max`) for every active query subscription, emitting compact binary delta/snapshot frames every step (e.g. 1 second) without rescanning raw series.
+
+Non-goals: historical block scanning (`/quest/m2/object-store-cold-tier.md`) or MoQ wire transport (`/quest/m3/moq-query-tracks.md`).
+
+## Plan
+
+- **Incremental operator pipeline (`rattle/metrics_live/src/view.rt`):**
+  - Compile a canonical `metrics_query::Plan` into a stateful incremental pipeline subscribed only to series matching its `(scope, metric, label_predicates)` index.
+  - **Per-series rate/delta operator:** maintains a tiny sliding window over `(ts, start_ms, value)` so each incoming sample computes the updated rate/increase delta in O(1), clearing immediately on `EndOfSeries` or expiring stale series to 0 once silence exceeds the query's staleness window.
+  - **Grouped fold operator:**
+    - Invertible folds (`sum`, `count`, `avg`, and merged `ExpHistogram` bucket counts) update in **O(1)** on `(old_contrib, new_contrib)` deltas.
+    - Non-invertible extrema (`min`, `max`) maintain a bounded ordered multiset per group (`O(log m)` insert/retract, or rescan of the bounded group on retraction) so expiring the series holding the current max/min updates accurately.
+    - Group cardinality is bounded with deterministic `__other__` folding for Delta groups and explicit overflow counting.
+  - **Live Top-K operator:** maintains the full bounded group table alongside an ordered index (`BTreeMap<(OrderKey, GroupId)>`, `O(log G)` per update where `G <= max_groups`) and emits the top-K prefix on each tick, so when `#1` drops or expires, `#K+1` promotes cleanly with zero missing rows.
+  - **Structured event stream operator:** filters and forwards matching live `Event`s (e.g. session outcomes) deduplicated by `(emitter_id, seq)` with optional per-step summary rollups.
+- **Output frame encoding (`rattle/metrics_live/src/frame.rt`):**
+  - Emit periodic full keyframes (for late joiners / group boundaries) and compact delta frames (only changed rows/groups since the previous tick) so steady-state 1s dashboard streams stay tiny.
+  - Reference-count shared canonical views: multiple subscribers to the same canonical query share one view instance, and the view tears down cleanly after a short idle grace once demand drops to zero.
+- **Proofs & verification:**
+  - Prove `#![never_panics]`, OOM-abort freedom under `specs/Allows.antt`, and exact equivalence between incremental view output and brute-force batch evaluation over the underlying `metrics_ring` state (differential oracle test across random streams with resets, `EndOfSeries`, staleness expiration, falling top-K leaders, expiring `min`/`max` holders, and series churn).
+  - Benchmark per-sample update cost and 1s tick latency at 10,000 active series × 20 concurrent live views (targeting sub-millisecond ticks).
+
+## Required
+
+- [Proven hot ring and per-prefix cardinality bounds (metrics_ring)](/quest/m1/hot-ring-and-cardinality.md) - feeds live sample mutations and initial view backfill
+- [Canonical query AST, pipeline/SQL parser, and track-name canonicalizer (metrics_query)](/quest/m1/query-ast-and-parser.md) - supplies compiled canonical query plans
+
+## Related
+
+- [Cold object-store tier, WAL recovery, and 3-tier range stitching (metrics_store)](/quest/m2/object-store-cold-tier.md) - hands historical queries off cleanly into this live tail
+- [Serve canonical live+historical queries over Service::Moq timed tracks](/quest/m3/moq-query-tracks.md) - wraps each live view as a cached MoQ timed track
+
+## Hosts
+
+- linux - Rattle proving requires x86-64 or ARM64 Linux

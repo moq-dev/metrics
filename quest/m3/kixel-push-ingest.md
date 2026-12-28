@@ -1,0 +1,43 @@
+# [M] kixel-net PUBLISH ingest listener and emitter in native Rattle
+
+## Goal
+
+Implement the `kixel-net` `Service::MoqPush` (`PUBLISH` / `0x32` + `Publish Group` / `0x30`) collector listener and emitter client in native Rattle, supporting both direct point-to-point QUIC links (so infrastructure alerting never depends on a relay mesh) and multi-hop relayed fan-in, stamping verified `Metadata` (`scope`, `node`, `region`, `pop`) onto ingested batches, and using `PUBLISH_UPDATE` (`Max Delay`, `Subscriber Priority`) for native backpressure and freshness shedding.
+
+Non-goals: implementing `kixel-00-wip` wire/session primitives themselves (tracked upstream in `kixel-ai/rattle2#594` and `moq-dev/moq#14674`).
+
+## Plan
+
+- **Collector listener (`rattle/metrics_push/src/listen.rt`):**
+  - Claim configurable `Listen` path prefixes (e.g. `metrics/ingest/<collector-id>` or per-tenant `<scope>/.metrics/ingest`) on the `Service::MoqPush` service.
+  - **Strict link-role identity & revocation enforcement:**
+    - *Trusted relay links* (explicitly configured relay mTLS identities): accept relay-stamped `kixel-net` `Metadata` (`scope`, `node`, `region`, `pop`, `principal_role`).
+    - *Direct point-to-point links* (hosts/agents connecting straight to the collector without a relay): **refuse** any peer-supplied `Metadata` with `PUBLISH_REFUSE(UNAUTHORIZED)` (matching `draft-lcurley-kixel.md`), and derive verified `scope`, `node`, `region`, `pop`, and `principal_role` solely from the peer's authenticated mTLS certificate / connection grant in collector config.
+    - *Reserved metric namespaces:* enforce principal-level metric prefix reservations (e.g. reserving `moq.*` for relay principals so tenant publishers pushing under their own scope cannot forge relay traffic or session metrics; refuse reserved names from non-privileged principals with `UNAUTHORIZED`).
+    - *Live grant revocation & expiry:* watch the configured revocation/grant source and immediately reset any open `PUBLISH` stream with `UNAUTHORIZED` when its certificate/grant is revoked, narrows past the pushed scope, or expires.
+  - Negotiate `PUBLISH_OK` and dynamically send `PUBLISH_UPDATE` under collector load: keep durable rollups and critical events high priority with generous `Max Delay`, while tightening `Max Delay` on high-frequency 1s live tracks so congested emitters drop stale groups cleanly (`OLD` / `TOO_FAR_BEHIND`) rather than building head-of-line queues.
+  - Decode each `Publish Group` via `metrics_wire`, deduplicating retried Delta batches by `(emitter_id, batch_id)` before applying or overflow-folding into `metrics_store` (WAL + `metrics_ring` + `metrics_live`).
+- **Emitter client (`rattle/metrics_push/src/emit.rt`):**
+  - Sans-IO emitter state machine supporting both direct-to-collector mode (one or more explicit endpoints + mTLS cert, dual-pushing to every configured HA collector so both nodes receive the full stream despite `Service::MoqPush`'s single-listener routing) and relayed mode (push toward distinct HA listener prefixes such as `metrics/ingest/a` and `metrics/ingest/b`), with bounded local buffering, clean retry/reconnect preserving cumulative `start_ms`, and graceful track-end FIN confirmation.
+  - **Zero-loss, zero-double-count Delta counters (per destination collector):** for Delta counter emitters backed by local cumulative counters, maintain `last_acked` and at most **one unresolved Delta batch** independently **per destination collector** (so dual-push HA collectors A and B never interfere when one ACKs and the other sheds). Only compute the next interval's `current - last_acked` batch once the prior batch for that destination is either **acknowledged** (advancing `last_acked`) or **explicitly known undelivered** via a Publish Group reset/shed (`OLD` / `TOO_FAR_BEHIND`, leaving `last_acked` unchanged so the next batch folds the missed increment forward automatically). If a disconnect leaves an in-flight batch's delivery ambiguous, keep it unresolved and resend the exact same samples under the same `(emitter_id, batch_id)` until acknowledged or replaced after explicit negative status, with the collector deduplicating `(emitter_id, batch_id)` before applying or overflow-folding.
+- **Proofs & verification:**
+  - Prove `#![never_panics]` and bounded per-publisher memory/push-count ceilings on the sans-IO listener and emitter state machines.
+  - Interop-test end-to-end against both native Rattle `native_moq` and `moq-dev/moq`'s `moq-relay` (direct P2P and 2-hop relayed push), verifying: spoofed metadata rejection on direct links, reserved `moq.*` metric refusal from non-relay publishers, live revocation/expiry closing open `PUBLISH` sessions, `PUBLISH_UPDATE` load shedding with Delta forward-merge losing zero counts, slow collector ACKs exceeding the emit interval (zero double-counting while a batch is in flight), one HA collector shedding while its peer ACKs (independent per-destination `last_acked` baselines), ambiguous-disconnect retry `(emitter_id, batch_id)` deduplication before overflow folding, dual-push HA delivery, and clean reconnect without counter regressions.
+
+## Waiting
+
+- moq-dev/moq: `kixel-push-metadata.md`, `kixel-push-track-end.md`, and `kixel-00-wip` `Service::MoqPush` wire stability ([moq-dev/moq#14674](https://github.com/moq-dev/moq/issues/14674))
+- kixel-ai/rattle2: `kixel-00-wip` `Service::MoqPush` (`PUBLISH` + relay `Metadata`) in Rattle `moq_wire` / `moq_session` / `native_moq` ([kixel-ai/rattle2#594](https://github.com/kixel-ai/rattle2/issues/594))
+
+## Required
+
+- [Cold object-store tier, WAL recovery, and 3-tier range stitching (metrics_store)](/quest/m2/object-store-cold-tier.md) - ingest destination
+
+## Related
+
+- [Assemble native x86-64 Linux Rattle server binary and HTTP/JSON API](/quest/m3/native-server-and-http.md) - hosts the `PUBLISH` listener
+- [Prometheus Remote Write 2.0, OTLP/HTTP, and local scrape ingest adapters](/quest/m3/ingest-adapters.md) - local scraper uses this emitter to push metrics
+
+## Hosts
+
+- linux - Rattle proving and native `kixel-net` interop run on Linux

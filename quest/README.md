@@ -20,7 +20,7 @@ Decided 2026-12-27 (maintainer, `/quest-plan`):
 ### Milestones
 
 - **`m0`** — Repository bootstrap (`snek`/Rattle toolchain, CI, merge queue), canonical data model & binary columnar wire codec (`metrics_wire`), and proven base-2 exponential histograms (`metrics_sketch`).
-- **`m1`** — Tier 1 live streaming engine: bounded hot rings with proven per-prefix cardinality overflow (`metrics_ring`), canonical query AST & parser (`metrics_query`), and O(1) incremental materialized views (`metrics_live`).
+- **`m1`** — Tier 1 live streaming engine: bounded hot rings with proven per-prefix cardinality ceilings (`metrics_ring`), canonical query AST & parser (`metrics_query`), and incremental materialized views (`metrics_live`).
 - **`m2`** — Tier 2 & Tier 3 durable storage: immutable columnar block codec & per-block bitmap postings (`metrics_block`), LSM compaction & automatic `1m`/`1h` rollups (`metrics_compact`), and cold object-store tier + WAL + seamless 3-tier range stitching (`metrics_store`).
 - **`m3`** — MoQ transport & native Rattle server: `kixel-net` `PUBLISH` ingest listener/emitter (`kixel-00-wip`), `Service::Moq` live+historical timed query tracks, native x86-64 Linux server binary + HTTP/JSON API, and Prometheus Remote Write 2.0 / OTLP / local scrape adapters.
 - **`m4`** — Zero-divergence Rust (`mir2rs`) & browser WASM (`snek js`) SDKs, `moq-relay` emitter integration replacing `moq-stats`, and PromQL read compatibility + typed alerting rules.

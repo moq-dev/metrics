@@ -17,7 +17,7 @@ Non-goals: hand-maintained TypeScript reimplementations of codecs, histograms, o
   - Compile `metrics_wire`, `metrics_sketch`, `metrics_query`, and `metrics_live`'s frame decoder into one small `wasm32` module via `mir2llvm` (`snek js`).
   - Expose a clean TypeScript API accepting any `@moq/net` connection/origin: `client.query("metrics('...') | rate(10s) | sum by (region)")` returns an async iterable / reactive signal of stitched history + 1s live updates, plus client-side quantile/delta helpers.
 - **Verification:**
-  - Verify bit-for-bit parity between native Rattle, `mir2rs` Rust, and `wasm32` (Node, Bun, headless Chromium) across recorded wire frames, exponential histogram quantiles, and canonical query track hashes.
+  - Verify bit-for-bit parity between native Rattle, `mir2rs` Rust, and `wasm32` (Node, Bun, headless Chromium) across recorded wire frames, exponential histogram quantiles, and canonical query track names.
   - Measure `.wasm` gzipped bundle size and per-frame decode latency in browser benchmarks.
 
 ## Required

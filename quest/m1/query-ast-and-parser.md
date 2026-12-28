@@ -9,7 +9,7 @@ Non-goals: PromQL compatibility frontend (`/quest/m4/promql-compat-and-alerts.md
 ## Plan
 
 - **Canonical query AST (`rattle/metrics_query/src/ast.rt`):**
-  - `ScopeSelector`: exact prefix (`cdn/p1/live/cam`), direct children (`cdn/p1/*`), recursive subtree (`cdn/p1/**`), or explicit overflow inspection (`overflow(prefix)` targeting the reserved `overflow: true` marker without colliding with `*` wildcards), always intersected with the caller's granted MoQ path prefix so a query can never escape its authorized scope.
+  - `ScopeSelector`: exact prefix (`cdn/p1/live/cam`), direct children (`cdn/p1/*`), recursive subtree (`cdn/p1/**`), or explicit overflow inspection (`overflow(prefix)` targeting only the reserved `overflow: true` series). Both `*` and `**` wildcard selectors **include** matching `overflow: true` series in aggregates so parent sums stay exact when Delta overflow triggers, while never colliding with pushed paths (`*`/`**` are rejected in `Scope`). Every selector is intersected with the caller's granted MoQ path prefix so a query can never escape its authorized scope.
   - `MetricFilter`: metric name + label predicates (`=`, `!=`, prefix, bounded regex/glob) + optional event kind filter.
   - `RateOp`: `raw`, `rate(window)`, `increase(window)`, `delta(window)` (reset-aware via `Option<start_ms>` and `EndOfSeries`).
   - `AggregateOp`: `sum`, `avg`, `min`, `max`, `count`, `count_distinct(label)`, `quantile(q)` (on `ExpHistogram`), `topk(k, order_by)`, grouped `by (label | prefix(depth))`.

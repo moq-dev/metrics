@@ -2,7 +2,7 @@
 
 ## Goal
 
-Ship `rattle/metrics_live`: the Tier 1 streaming query engine that attaches to `metrics_ring` updates and maintains O(1)-per-sample incremental materialized views (DBSP-style incremental folds) for every active query subscription, emitting compact binary delta/snapshot frames every step (e.g. 1 second) without rescanning raw series.
+Ship `rattle/metrics_live`: the Tier 1 streaming query engine that attaches to `metrics_ring` updates and maintains incremental materialized views (O(1) per-sample folds for invertible aggregates and O(log n) ordered indexes for `topk`/`min`/`max`) for every active query subscription, emitting compact binary delta/snapshot frames every step (e.g. 1 second) without rescanning raw series.
 
 Non-goals: historical block scanning (`/quest/m2/object-store-cold-tier.md`) or MoQ wire transport (`/quest/m3/moq-query-tracks.md`).
 

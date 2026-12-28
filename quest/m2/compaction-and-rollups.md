@@ -23,7 +23,7 @@ Non-goals: disk or object-store I/O (`/quest/m2/object-store-cold-tier.md`).
   - Independent retention windows per resolution tier (e.g. raw 1s for 7 days, `1m` for 30 days, `1h` for 365 days; configurable per scope) modeled on `rattle/moq_archive`'s proven retention pruner so pruning never deletes the latest active horizon or blocks still referenced by an active reader.
 - **Proofs & verification:**
   - Prove `#![never_panics]`, sorted-order preservation across K-way merge, retention safety (pruner only returns blocks strictly older than horizon and never drops active-reader leases), event preservation across same-millisecond bursts, and rollup conservation (`sum` of `1m` counter increases equals raw increase across aligned intervals, including after late-data rebuilds/merges).
-  - Differential test K-way merge + rollup output against brute-force full-scan aggregation on randomized multi-block histories with restarts, out-of-order late flushes, same-ms event bursts, and duplicate retries.
+  - Differential test K-way merge + rollup output against brute-force full-scan aggregation on randomized multi-block histories with restarts (including emitter restarts minting a fresh `run_id` and resetting `seq` to 1 without dropping post-restart events), out-of-order late flushes, same-ms event bursts, and duplicate retries.
 
 ## Required
 

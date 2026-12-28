@@ -24,10 +24,6 @@ Non-goals: multi-block compaction scheduling (`/quest/m2/compaction-and-rollups.
   - Prove `#![never_panics]`, bounds safety, termination on arbitrary corrupted bytes, and write/read round-trip theorems (`decode(encode(series_chunks)) == Ok(series_chunks)`, modeled on `rattle/moq_archive`).
   - Benchmark compression ratio (bytes/sample) and scan throughput against synthetic 1s fleet & high-cardinality per-broadcast workloads (target <= 2 bytes/sample for steady counters/gauges).
 
-## Required
-
-- [Proven Rattle data model and binary columnar wire codec (metrics_wire)](/quest/m0/data-model-and-wire.md) - defines canonical types and encodings
-
 ## Related
 
 - [LSM compaction, retention pruning, and automatic 1m/1h rollups (metrics_compact)](/quest/m2/compaction-and-rollups.md) - merges blocks produced by this codec

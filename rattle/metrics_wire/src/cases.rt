@@ -1,35 +1,9 @@
-//! Interpreter and translation contract cases for the wire core.
+//! What Rattle's interpreter and every translation answer to the same bytes.
 
 use std::num::MaybeNan;
-use crate::codec::{decode_batch, encode_batch};
+use crate::batch::{Batch, SampleKind};
 use crate::model::*;
 
-#[partial]
-fn sample() -> MetricSample {
-    let pairs = vec![Label { key: String::from("method"), value: String::from("GET") }, Label { key: String::from("status"), value: String::from("200") }];
-    MetricSample {
-        timestamp_ms: 1_700_000_000_000,
-        scope: Scope { text: String::from("tenant/service") },
-        name: String::from("requests_total"),
-        labels: Labels { pairs },
-        temporality: Temporality::Cumulative { start_ms: Some(1_699_999_000_000) },
-        value: SampleValue::Counter(CounterValue::Integer(9007199254740993)),
-    }
-}
-#[partial]
-fn event() -> Event {
-    let fields = vec![Field { key: String::from("outcome"), value: String::from("ok") }];
-    Event {
-        seq: 42,
-        timestamp_ms: 1_700_000_000_001,
-        scope: Scope { text: String::from("tenant/service") },
-        kind: String::from("request.complete"),
-        labels: Labels::empty(),
-        fields,
-    }
-}
-
-#[partial]
 fn error_code(error: WireError) -> u64 {
     match error {
         WireError::Invalid => 1,
@@ -43,81 +17,59 @@ fn error_code(error: WireError) -> u64 {
     }
 }
 
-#[partial]
+/// One of each kind of sample, and an event.
+fn full_batch() -> Result<Batch, WireError> {
+    let mut batch = Batch::new(0x0303_0303_0303_0303_0303_0303_0303_0303, 9);
+    let mut labels = Labels::empty();
+    labels.insert("status", "200")?;
+    labels.insert("method", "GET")?;
+    let started = Temporality::Cumulative { start_ms: Some(1_699_999_000_000) };
+    let counter = SampleValue::Counter(CounterValue::Integer(9_007_199_254_740_993));
+    batch.push_sample(MetricSample::new(1_700_000_000_000, "tenant/service", "requests_total", labels, started, counter)?)?;
+
+    let half = Finite::new(MaybeNan::new(0.5))?;
+    let gauge = SampleValue::Gauge(GaugeValue::Float(half));
+    batch.push_sample(MetricSample::new(10, "tenant/service", "load", Labels::empty(), Temporality::Delta { window_ms: 5 }, gauge)?)?;
+
+    let mut histogram = ExpHistogram::new(2, half, 1, half, Some(half), None)?;
+    histogram.push_positive(i32::MIN, 1)?;
+    histogram.push_positive(i32::MAX, 2)?;
+    histogram.push_negative(-2, 3)?;
+    let unknown = Temporality::Cumulative { start_ms: None };
+    batch.push_sample(MetricSample::new(9, "tenant/service", "latency", Labels::empty(), unknown, SampleValue::Histogram(histogram))?)?;
+    batch.push_sample(MetricSample::new(12, "tenant/service", "ended", Labels::empty(), unknown, SampleValue::EndOfSeries)?)?;
+
+    let mut event = Event::new(42, 1_700_000_000_001, "tenant/service", "request.complete", Labels::empty())?;
+    event.push_field("outcome", "ok")?;
+    batch.push_event(event)?;
+    Ok(batch)
+}
+
+/// Whether the full batch survives a round trip and reads back by index. Otherwise 0, and else what `data` decodes to.
 pub fn wire_cases(data: &[u8]) -> u64 {
-    let mut samples = Vec::new();
-    samples.push(sample());
-    let mut events = Vec::new();
-    events.push(event());
-    let batch = Batch { run_id: [3; 16], batch_id: 9, samples, events };
-    let Ok(encoded) = encode_batch(batch) else { return 0 };
-    let Ok(decoded) = decode_batch(&encoded) else { return 0 };
-    if decoded.batch_id != 9 || decoded.run_id != [3; 16] || decoded.samples.len() != 1 || decoded.events.len() != 1 { return 0 }
-    let Some(decoded_event) = decoded.events.first() else { return 0 };
-    let Some(decoded_field) = decoded_event.fields.first() else { return 0 };
-    if decoded_field.key != "outcome" || decoded_field.value != "ok" { return 0 }
-    match decode_batch(data) {
-        Ok(decoded) => decoded.batch_id | 1,
+    let Ok(batch) = full_batch() else { return 0 };
+    let Ok(encoded) = batch.encode() else { return 0 };
+    let Ok(decoded) = Batch::decode(&encoded) else { return 0 };
+    if decoded != batch { return 0 }
+    if decoded.sample_label_key(0, 0) != Some("method") || decoded.sample_label_value(0, 1) != Some("200") { return 0 }
+    if decoded.sample_kind(3) != Some(SampleKind::EndOfSeries) || decoded.sample_kind(4).is_some() { return 0 }
+    let Some(histogram) = decoded.sample_histogram(2) else { return 0 };
+    if histogram.count != 7 || histogram.positive_runs != 2 { return 0 }
+    if decoded.sample_positive_run(2, 1) != Some(BucketRun { offset: i32::MAX, count: 2 }) { return 0 }
+    if decoded.event_field_value(0, 0) != Some("ok") || decoded.event_field_key(0, 1).is_some() { return 0 }
+    match Batch::decode(data) {
+        Ok(decoded) => decoded.batch_id() | 1,
         Err(error) => error_code(error),
     }
 }
 
-/// Byte-oriented adapters keep the structured Batch API native while making the
-/// same codec callable from generated Rust and browser bindings.
-#[partial]
-pub fn encode_bytes(_data: &[u8]) -> Vec<u8> {
-    let mut samples = Vec::new();
-    samples.push(sample());
-    let mut events = Vec::new();
-    events.push(event());
-    match encode_batch(Batch { run_id: [3; 16], batch_id: 9, samples, events }) {
-        Ok(bytes) => bytes,
-        Err(_) => Vec::new(),
-    }
-}
-
-#[partial]
-pub fn decode_batch_id(data: &[u8]) -> u64 {
-    match decode_batch(data) {
-        Ok(batch) => batch.batch_id,
-        Err(_) => 0,
-    }
-}
-
-#[partial]
-pub fn rich_bytes(_data: &[u8]) -> Vec<u8> {
-    let finite = Finite::new(MaybeNan::new(1.5)).unwrap_or(Finite(0));
-    let histogram = ExpHistogram {
-        scale: 2,
-        zero_threshold: finite,
-        zero_count: 1,
-        count: 5,
-        sum: finite,
-        min: Some(finite),
-        max: Some(finite),
-        positive: vec![BucketRun { offset: 2, count: 1 }, BucketRun { offset: 5, count: 1 }],
-        negative: vec![BucketRun { offset: -2, count: 1 }, BucketRun { offset: 1, count: 1 }],
-    };
-    let samples = vec![
-        MetricSample { timestamp_ms: 10, scope: Scope { text: String::from("tenant/service") }, name: String::from("gauge"), labels: Labels::empty(), temporality: Temporality::Delta { window_ms: 5 }, value: SampleValue::Gauge(GaugeValue::Float(finite)) },
-        MetricSample { timestamp_ms: 9, scope: Scope { text: String::from("tenant/service") }, name: String::from("histogram"), labels: Labels::empty(), temporality: Temporality::Cumulative { start_ms: None }, value: SampleValue::Histogram(histogram) },
-        MetricSample { timestamp_ms: 12, scope: Scope { text: String::from("tenant/service") }, name: String::from("ended"), labels: Labels::empty(), temporality: Temporality::Cumulative { start_ms: None }, value: SampleValue::EndOfSeries },
-    ];
-    match encode_batch(Batch { run_id: [4; 16], batch_id: 10, samples, events: Vec::new() }) {
-        Ok(bytes) => bytes,
-        Err(_) => Vec::new(),
-    }
-}
-
-#[partial]
 pub fn hostile_case(data: &[u8]) -> u64 {
-    match decode_batch(data) {
-        Ok(batch) => 0x100 | (batch.samples.is_empty() as u64) | ((batch.events.is_empty() as u64) << 1),
+    match Batch::decode(data) {
+        Ok(batch) => 0x100 | ((batch.sample_count() == 0) as u64) | (((batch.event_count() == 0) as u64) << 1),
         Err(error) => error_code(error),
     }
 }
 
-#[partial]
 pub fn finite_case(data: &[u8]) -> u64 {
     let bits = match data.first() {
         None | Some(0) => 0,
@@ -128,116 +80,3 @@ pub fn finite_case(data: &[u8]) -> u64 {
     };
     Finite::new(MaybeNan::new(f64::from_bits(bits))).is_ok() as u64
 }
-
-fn encode_or_empty(batch: Batch) -> Vec<u8> { match encode_batch(batch) { Ok(bytes) => bytes, Err(_) => Vec::new() } }
-fn own_name(name: &str) -> Option<String> {
-    if !valid_text(name, MAX_NAME_BYTES) { return None; }
-    let mut out = String::new();
-    if out.try_push_str(name).is_err() { None } else { Some(out) }
-}
-fn append_sample(batch: &mut Batch, sample: MetricSample) -> bool {
-    if batch.samples.len() >= MAX_BATCH_SAMPLES { return false }
-    batch.samples.try_push(sample).is_ok()
-}
-fn append_event(batch: &mut Batch, event: Event) -> bool {
-    if batch.events.len() >= MAX_BATCH_EVENTS { return false }
-    batch.events.try_push(event).is_ok()
-}
-
-#[partial]
-pub fn wire_bytes_new(batch_id: u64) -> Vec<u8> { encode_or_empty(Batch { run_id: [0; 16], batch_id, samples: Vec::new(), events: Vec::new() }) }
-
-#[partial]
-pub fn wire_bytes_push_counter(data: &[u8], timestamp_ms: u64, scope: &str, name: &str, value: u64) -> Vec<u8> {
-    let Ok(mut batch) = decode_batch(data) else { return Vec::new() };
-    let Ok(scope) = Scope::parse(scope) else { return Vec::new() };
-    let Some(name) = own_name(name) else { return Vec::new() };
-    if !append_sample(&mut batch, MetricSample { timestamp_ms, scope, name, labels: Labels::empty(), temporality: Temporality::Cumulative { start_ms: None }, value: SampleValue::Counter(CounterValue::Integer(value)) }) { return Vec::new() }
-    encode_or_empty(batch)
-}
-
-#[partial]
-pub fn wire_bytes_push_gauge(data: &[u8], timestamp_ms: u64, scope: &str, name: &str, value: i64) -> Vec<u8> {
-    let Ok(mut batch) = decode_batch(data) else { return Vec::new() };
-    let Ok(scope) = Scope::parse(scope) else { return Vec::new() };
-    let Some(name) = own_name(name) else { return Vec::new() };
-    if !append_sample(&mut batch, MetricSample { timestamp_ms, scope, name, labels: Labels::empty(), temporality: Temporality::Cumulative { start_ms: None }, value: SampleValue::Gauge(GaugeValue::Integer(value)) }) { return Vec::new() }
-    encode_or_empty(batch)
-}
-
-#[partial]
-pub fn wire_bytes_push_counter_float(data: &[u8], timestamp_ms: u64, scope: &str, name: &str, bits: u64) -> Vec<u8> {
-    let Ok(mut batch) = decode_batch(data) else { return Vec::new() };
-    let Ok(scope) = Scope::parse(scope) else { return Vec::new() };
-    let Ok(value) = Finite::new(MaybeNan::new(f64::from_bits(bits))) else { return Vec::new() };
-    let Some(name) = own_name(name) else { return Vec::new() };
-    if !append_sample(&mut batch, MetricSample { timestamp_ms, scope, name, labels: Labels::empty(), temporality: Temporality::Cumulative { start_ms: None }, value: SampleValue::Counter(CounterValue::Float(value)) }) { return Vec::new() }
-    encode_or_empty(batch)
-}
-
-#[partial]
-pub fn wire_bytes_push_gauge_float(data: &[u8], timestamp_ms: u64, scope: &str, name: &str, bits: u64) -> Vec<u8> {
-    let Ok(mut batch) = decode_batch(data) else { return Vec::new() };
-    let Ok(scope) = Scope::parse(scope) else { return Vec::new() };
-    let Ok(value) = Finite::new(MaybeNan::new(f64::from_bits(bits))) else { return Vec::new() };
-    let Some(name) = own_name(name) else { return Vec::new() };
-    if !append_sample(&mut batch, MetricSample { timestamp_ms, scope, name, labels: Labels::empty(), temporality: Temporality::Cumulative { start_ms: None }, value: SampleValue::Gauge(GaugeValue::Float(value)) }) { return Vec::new() }
-    encode_or_empty(batch)
-}
-
-#[partial]
-pub fn wire_bytes_push_end_of_series(data: &[u8], timestamp_ms: u64, scope: &str, name: &str) -> Vec<u8> {
-    let Ok(mut batch) = decode_batch(data) else { return Vec::new() };
-    let Ok(scope) = Scope::parse(scope) else { return Vec::new() };
-    let Some(name) = own_name(name) else { return Vec::new() };
-    if !append_sample(&mut batch, MetricSample { timestamp_ms, scope, name, labels: Labels::empty(), temporality: Temporality::Cumulative { start_ms: None }, value: SampleValue::EndOfSeries }) { return Vec::new() }
-    encode_or_empty(batch)
-}
-
-#[partial]
-pub fn wire_bytes_push_event(data: &[u8], seq: u64, timestamp_ms: u64, scope: &str, kind: &str) -> Vec<u8> {
-    let Ok(mut batch) = decode_batch(data) else { return Vec::new() };
-    let Ok(scope) = Scope::parse(scope) else { return Vec::new() };
-    let Some(kind) = own_name(kind) else { return Vec::new() };
-    if !append_event(&mut batch, Event { seq, timestamp_ms, scope, kind, labels: Labels::empty(), fields: Vec::new() }) { return Vec::new() }
-    encode_or_empty(batch)
-}
-
-#[partial]
-pub fn wire_bytes_batch_id(data: &[u8]) -> u64 { match decode_batch(data) { Ok(batch) => batch.batch_id, Err(_) => 0 } }
-#[partial]
-pub fn wire_bytes_sample_count(data: &[u8]) -> u64 { match decode_batch(data) { Ok(batch) => batch.samples.len() as u64, Err(_) => 0 } }
-#[partial]
-pub fn wire_bytes_event_count(data: &[u8]) -> u64 { match decode_batch(data) { Ok(batch) => batch.events.len() as u64, Err(_) => 0 } }
-
-#[partial]
-pub fn wire_bytes_sample_timestamp(data: &[u8], index: u64) -> u64 {
-    let Ok(batch) = decode_batch(data) else { return 0 }; let Ok(index) = usize::try_from(index) else { return 0 };
-    match batch.samples.get(index) { Some(sample) => sample.timestamp_ms, None => 0 }
-}
-
-#[partial]
-pub fn wire_bytes_sample_kind(data: &[u8], index: u64) -> u8 {
-    let Ok(batch) = decode_batch(data) else { return 255 }; let Ok(index) = usize::try_from(index) else { return 255 }; let Some(sample) = batch.samples.get(index) else { return 255 };
-    match &sample.value { SampleValue::Counter(CounterValue::Integer(_)) => 0, SampleValue::Counter(CounterValue::Float(_)) => 1, SampleValue::Gauge(GaugeValue::Integer(_)) => 2, SampleValue::Gauge(GaugeValue::Float(_)) => 3, SampleValue::Histogram(_) => 4, SampleValue::EndOfSeries => 5 }
-}
-
-#[partial]
-pub fn wire_bytes_sample_counter(data: &[u8], index: u64) -> u64 {
-    let Ok(batch) = decode_batch(data) else { return 0 }; let Ok(index) = usize::try_from(index) else { return 0 }; let Some(sample) = batch.samples.get(index) else { return 0 };
-    match &sample.value { SampleValue::Counter(CounterValue::Integer(value)) => *value, _ => 0 }
-}
-#[partial]
-pub fn wire_bytes_sample_gauge(data: &[u8], index: u64) -> i64 {
-    let Ok(batch) = decode_batch(data) else { return 0 }; let Ok(index) = usize::try_from(index) else { return 0 }; let Some(sample) = batch.samples.get(index) else { return 0 };
-    match &sample.value { SampleValue::Gauge(GaugeValue::Integer(value)) => *value, _ => 0 }
-}
-#[partial]
-pub fn wire_bytes_sample_float_bits(data: &[u8], index: u64) -> u64 {
-    let Ok(batch) = decode_batch(data) else { return 0 }; let Ok(index) = usize::try_from(index) else { return 0 }; let Some(sample) = batch.samples.get(index) else { return 0 };
-    match &sample.value { SampleValue::Counter(CounterValue::Float(value)) => value.0, SampleValue::Gauge(GaugeValue::Float(value)) => value.0, _ => 0 }
-}
-#[partial]
-pub fn wire_bytes_event_seq(data: &[u8], index: u64) -> u64 { let Ok(batch) = decode_batch(data) else { return 0 }; let Ok(index) = usize::try_from(index) else { return 0 }; match batch.events.get(index) { Some(event) => event.seq, None => 0 } }
-#[partial]
-pub fn wire_bytes_event_timestamp(data: &[u8], index: u64) -> u64 { let Ok(batch) = decode_batch(data) else { return 0 }; let Ok(index) = usize::try_from(index) else { return 0 }; match batch.events.get(index) { Some(event) => event.timestamp_ms, None => 0 } }

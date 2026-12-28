@@ -1,10 +1,13 @@
 //! Versioned, bounded columnar codec with a per-batch string dictionary.
 
+use crate::batch::Batch;
 use crate::model::*;
 use std::num::MaybeNan;
 
 const MAGIC: [u8; 4] = *b"MW01";
 const VERSION: u8 = 2;
+/// Seven bits a byte, for the 64 of a `u64`.
+const MAX_VARINT_BYTES: u32 = 10;
 const DECODE_STRING_OVERHEAD: usize = 16;
 const DECODE_VECTOR_OVERHEAD: usize = 24;
 
@@ -60,37 +63,33 @@ impl Dictionary {
     }
 }
 
-#[partial]
 fn put_byte(out: &mut Vec<u8>, byte: u8) -> Result<(), WireError> {
     out.try_push(byte).map_err(|_| WireError::Allocation)
 }
 
-#[partial]
 fn put_varint(out: &mut Vec<u8>, mut value: u64) -> Result<(), WireError> {
-    while value >= 128 {
+    for _ in 0..MAX_VARINT_BYTES {
+        if value < 128 { return put_byte(out, value as u8); }
         put_byte(out, ((value % 128) as u8) | 0x80)?;
         value >>= 7;
     }
-    put_byte(out, value as u8)
+    Err(WireError::Overflow)
 }
 
-#[partial]
 fn get_byte(data: &[u8], at: &mut usize) -> Result<u8, WireError> {
     let byte = *data.get(*at).ok_or(WireError::Truncated)?;
     *at = at.checked_add(1).ok_or(WireError::Overflow)?;
     Ok(byte)
 }
 
-#[partial]
 fn get_varint(data: &[u8], at: &mut usize) -> Result<u64, WireError> {
     let mut value = 0u64;
-    let mut shift = 0u32;
-    while shift < 64 {
+    for index in 0..MAX_VARINT_BYTES {
+        let shift = index * 7;
         let byte = get_byte(data, at)?;
         if shift == 63 && byte > 1 { return Err(WireError::Overflow); }
         value |= ((byte & 0x7f) as u64) << shift;
         if byte & 0x80 == 0 { return Ok(value); }
-        shift += 7;
     }
     Err(WireError::Overflow)
 }
@@ -103,7 +102,6 @@ fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), WireError> {
     Ok(())
 }
 
-#[partial]
 fn get_bytes<'a>(data: &'a [u8], at: &mut usize, max: usize) -> Result<&'a [u8], WireError> {
     let encoded_len = get_varint(data, at)?;
     if encoded_len > max as u64 { return Err(WireError::Limit); }
@@ -115,13 +113,11 @@ fn get_bytes<'a>(data: &'a [u8], at: &mut usize, max: usize) -> Result<&'a [u8],
     Ok(bytes)
 }
 
-#[partial]
 fn put_string(out: &mut Vec<u8>, text: &str, max: usize) -> Result<(), WireError> {
     if text.len() > max { return Err(WireError::Limit); }
     put_bytes(out, text.as_bytes())
 }
 
-#[partial]
 fn get_string(data: &[u8], at: &mut usize, max: usize, budget: &mut DecodeBudget) -> Result<String, WireError> {
     let bytes = get_bytes(data, at, max)?;
     let text = std::str::from_utf8(bytes).map_err(|_| WireError::Invalid)?;
@@ -131,28 +127,22 @@ fn get_string(data: &[u8], at: &mut usize, max: usize, budget: &mut DecodeBudget
     Ok(out)
 }
 
-#[partial]
 fn put_u64(out: &mut Vec<u8>, value: u64) -> Result<(), WireError> { put_varint(out, value) }
-#[partial]
 fn get_u64(data: &[u8], at: &mut usize) -> Result<u64, WireError> { get_varint(data, at) }
 
-#[partial]
 fn put_i64(out: &mut Vec<u8>, value: i64) -> Result<(), WireError> {
     let encoded = if value >= 0 { (value as u64) << 1 } else { (value.wrapping_neg().wrapping_sub(1) as u64) << 1 | 1 };
     put_u64(out, encoded)
 }
 
-#[partial]
 fn get_i64(data: &[u8], at: &mut usize) -> Result<i64, WireError> {
     let encoded = get_u64(data, at)?;
     let magnitude = (encoded >> 1) as i64;
     if encoded & 1 == 0 { Ok(magnitude) } else { Ok(magnitude.wrapping_neg().wrapping_sub(1)) }
 }
 
-#[partial]
 fn put_finite(out: &mut Vec<u8>, value: Finite) -> Result<(), WireError> { put_u64(out, value.0) }
 
-#[partial]
 fn get_finite(data: &[u8], at: &mut usize) -> Result<Finite, WireError> {
     Finite::new(MaybeNan::new(f64::from_bits(get_u64(data, at)?)))
 }
@@ -313,7 +303,6 @@ fn put_labels(out: &mut Vec<u8>, dictionary: &mut Dictionary, labels: &Labels) -
     Ok(())
 }
 
-#[partial]
 fn get_labels(data: &[u8], at: &mut usize, dictionary: &Dictionary, budget: &mut DecodeBudget) -> Result<Labels, WireError> {
     let count = usize::try_from(get_u64(data, at)?).map_err(|_| WireError::Limit)?;
     if count > MAX_LABELS { return Err(WireError::Limit); }
@@ -328,7 +317,6 @@ fn get_labels(data: &[u8], at: &mut usize, dictionary: &Dictionary, budget: &mut
     Ok(labels)
 }
 
-#[partial]
 fn put_temporality(out: &mut Vec<u8>, value: Temporality) -> Result<(), WireError> {
     match value {
         Temporality::Cumulative { start_ms } => { put_byte(out, 0)?; match start_ms { None => put_byte(out, 0), Some(value) => { put_byte(out, 1)?; put_u64(out, value) } } },
@@ -336,7 +324,6 @@ fn put_temporality(out: &mut Vec<u8>, value: Temporality) -> Result<(), WireErro
     }
 }
 
-#[partial]
 fn get_temporality(data: &[u8], at: &mut usize) -> Result<Temporality, WireError> {
     match get_byte(data, at)? {
         0 => match get_byte(data, at)? { 0 => Ok(Temporality::Cumulative { start_ms: None }), 1 => Ok(Temporality::Cumulative { start_ms: Some(get_u64(data, at)?) }), _ => Err(WireError::Invalid) },
@@ -345,7 +332,6 @@ fn get_temporality(data: &[u8], at: &mut usize) -> Result<Temporality, WireError
     }
 }
 
-#[partial]
 fn put_histogram(out: &mut Vec<u8>, histogram: &ExpHistogram) -> Result<(), WireError> {
     histogram.validate()?;
     put_i64(out, histogram.scale as i64)?;
@@ -357,18 +343,18 @@ fn put_histogram(out: &mut Vec<u8>, histogram: &ExpHistogram) -> Result<(), Wire
     match histogram.max { None => put_byte(out, 0)?, Some(value) => { put_byte(out, 1)?; put_finite(out, value)?; } }
     for runs in [&histogram.positive, &histogram.negative] {
         put_u64(out, runs.len() as u64)?;
-        let mut previous: Option<i32> = None;
+        // Two offsets can be further apart than an `i32` reaches.
+        let mut previous = 0i64;
         for run in runs {
-            let delta = match previous { None => run.offset, Some(value) => run.offset.checked_sub(value).ok_or(WireError::Overflow)? };
-            put_i64(out, delta as i64)?;
+            let offset = run.offset as i64;
+            put_i64(out, offset.checked_sub(previous).ok_or(WireError::Overflow)?)?;
             put_u64(out, run.count)?;
-            previous = Some(run.offset);
+            previous = offset;
         }
     }
     Ok(())
 }
 
-#[partial]
 fn get_histogram(data: &[u8], at: &mut usize, budget: &mut DecodeBudget) -> Result<ExpHistogram, WireError> {
     let scale = i8::try_from(get_i64(data, at)?).map_err(|_| WireError::Invalid)?;
     let zero_threshold = get_finite(data, at)?;
@@ -384,12 +370,12 @@ fn get_histogram(data: &[u8], at: &mut usize, budget: &mut DecodeBudget) -> Resu
         if length > MAX_HISTOGRAM_RUNS { return Err(WireError::Limit); }
         budget.charge_vector(length, 16)?;
         runs.try_reserve_exact(length).map_err(|_| WireError::Allocation)?;
-        let mut previous: Option<i32> = None;
+        let mut previous = 0i64;
         for _ in 0..length {
-            let delta = i32::try_from(get_i64(data, at)?).map_err(|_| WireError::Invalid)?;
-            let offset = match previous { None => delta, Some(value) => value.checked_add(delta).ok_or(WireError::Overflow)? };
+            let wide = previous.checked_add(get_i64(data, at)?).ok_or(WireError::Overflow)?;
+            let offset = i32::try_from(wide).map_err(|_| WireError::Invalid)?;
             runs.try_push(BucketRun { offset, count: get_u64(data, at)? }).map_err(|_| WireError::Allocation)?;
-            previous = Some(offset);
+            previous = wide;
         }
     }
     let histogram = ExpHistogram { scale, zero_threshold, zero_count, count, sum, min, max, positive, negative };
@@ -397,7 +383,6 @@ fn get_histogram(data: &[u8], at: &mut usize, budget: &mut DecodeBudget) -> Resu
     Ok(histogram)
 }
 
-#[partial]
 fn put_value(
     out: &mut Vec<u8>,
     value: &SampleValue,
@@ -430,7 +415,6 @@ fn put_value(
     }
 }
 
-#[partial]
 fn get_value(
     data: &[u8],
     at: &mut usize,
@@ -470,7 +454,6 @@ fn put_sample_metadata(out: &mut Vec<u8>, dictionary: &mut Dictionary, sample: &
     put_temporality(out, sample.temporality)
 }
 
-#[partial]
 fn get_sample_metadata(data: &[u8], at: &mut usize, dictionary: &Dictionary, budget: &mut DecodeBudget, timestamp_ms: u64) -> Result<MetricSample, WireError> {
     Ok(MetricSample { timestamp_ms, scope: Scope::parse(&get_index(data, at, dictionary, budget)?)?, name: get_index(data, at, dictionary, budget)?, labels: get_labels(data, at, dictionary, budget)?, temporality: get_temporality(data, at)?, value: SampleValue::EndOfSeries })
 }
@@ -524,7 +507,6 @@ fn put_timestamp_column(out: &mut Vec<u8>, samples: &[MetricSample]) -> Result<(
     Ok(())
 }
 
-#[partial]
 fn get_timestamp_column(data: &[u8], at: &mut usize, count: usize, budget: &mut DecodeBudget) -> Result<Vec<u64>, WireError> {
     let mut timestamps = Vec::new();
     budget.charge_vector(count, 8)?;
@@ -581,7 +563,6 @@ fn put_events(out: &mut Vec<u8>, dictionary: &mut Dictionary, events: &[Event]) 
     Ok(())
 }
 
-#[partial]
 fn get_event(data: &[u8], at: &mut usize, dictionary: &Dictionary, budget: &mut DecodeBudget) -> Result<Event, WireError> {
     let seq = get_u64(data, at)?;
     let timestamp_ms = get_u64(data, at)?;
@@ -601,16 +582,15 @@ fn get_event(data: &[u8], at: &mut usize, dictionary: &Dictionary, budget: &mut 
     Ok(event)
 }
 
-#[partial]
-pub fn encode_batch(batch: Batch) -> Result<Vec<u8>, WireError> {
+pub(crate) fn encode_batch(batch: &Batch) -> Result<Vec<u8>, WireError> {
     batch.validate()?;
-    let mut dictionary = collect_dictionary(&batch)?;
-    estimate_decoded_cost(&batch, &dictionary)?;
+    let mut dictionary = collect_dictionary(batch)?;
+    estimate_decoded_cost(batch, &dictionary)?;
     let mut out = Vec::new();
     out.try_reserve_exact(32).map_err(|_| WireError::Allocation)?;
     for byte in MAGIC { put_byte(&mut out, byte)?; }
     put_byte(&mut out, VERSION)?;
-    for byte in batch.run_id { put_byte(&mut out, byte)?; }
+    for byte in batch.run_id.to_be_bytes() { put_byte(&mut out, byte)?; }
     put_u64(&mut out, batch.batch_id)?;
     put_u64(&mut out, batch.samples.len() as u64)?;
     put_u64(&mut out, batch.events.len() as u64)?;
@@ -632,8 +612,7 @@ pub fn encode_batch(batch: Batch) -> Result<Vec<u8>, WireError> {
     Ok(out)
 }
 
-#[partial]
-pub fn decode_batch(data: &[u8]) -> Result<Batch, WireError> {
+pub(crate) fn decode_batch(data: &[u8]) -> Result<Batch, WireError> {
     if data.len() > MAX_FRAME_BYTES { return Err(WireError::Limit); }
     let mut at = 0usize;
     for expected in MAGIC { if get_byte(data, &mut at)? != expected { return Err(WireError::Invalid); } }
@@ -669,7 +648,7 @@ pub fn decode_batch(data: &[u8]) -> Result<Batch, WireError> {
     events.try_reserve_exact(event_count).map_err(|_| WireError::Allocation)?;
     for _ in 0..event_count { events.try_push(get_event(data, &mut at, &dictionary, &mut budget)?).map_err(|_| WireError::Allocation)?; }
     if at != data.len() { return Err(WireError::Invalid); }
-    let batch = Batch { run_id, batch_id, samples, events };
+    let batch = Batch { run_id: u128::from_be_bytes(run_id), batch_id, samples, events };
     batch.validate()?;
     Ok(batch)
 }

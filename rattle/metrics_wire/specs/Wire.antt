@@ -1,0 +1,54 @@
+-- The bytes that `codec.rt` writes for each value.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from native.Bool use ltb
+from native.List use drop, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- These stay shut, so that a goal shows `varint n` and not its ten cases.
+
+-- LEB128 with room for `room` bytes: seven bits a byte, the lowest first, and a mark on all but the last.
+unfoldable pub leb : (room value : ℕ) → List ℕ
+leb zero _ = []
+leb (suc room) value = cond (ltb value 128) [ value ] ((value % 128 + 128) ∷ leb room (value / 128))
+
+unfoldable pub varint : ℕ → List ℕ
+varint = leb 10
+
+-- Signed numbers take turns: 0, -1, 1, -2, and so on.
+unfoldable pub zigzag : ℤ → ℕ
+zigzag (pos n) = n * 2
+zigzag (negsuc n) = n * 2 + 1
+
+-- Bytes after their count.
+unfoldable pub framed : List ℕ → List ℕ
+framed bytes = varint (length bytes) ++ bytes
+
+-- How far `now` is from `then`, and whether it is behind.
+abbrev pub behind : (then now : ℕ) → ℕ
+behind then now = cond (ltb now then) 1 0
+
+abbrev pub apart : (then now : ℕ) → ℕ
+apart then now = cond (ltb now then) (then - now) (now - then)
+
+-- The timestamps after `last`. With the one before that, `now` is told by how far it is from where the last step
+-- would lead again: that is `now + earlier - 2 * last`, which has one sign and no negative zero. One that is too far
+-- for 64 bits starts over.
+unfoldable pub later : (earlier : Option ℕ) (last : ℕ) → List ℕ → List ℕ
+later _ _ [] = []
+later none last (now ∷ rest) = 1 ∷ behind last now ∷ (varint (apart last now) ++ later (some last) now rest)
+later (some earlier) last (now ∷ rest) =
+    cond (ltb (apart (last + last) (now + earlier)) (2 ^ 64))
+      (0 ∷ behind (last + last) (now + earlier) ∷ (varint (apart (last + last) (now + earlier)) ++ later (some last) now rest))
+      (2 ∷ (varint now ++ later none now rest))
+
+unfoldable pub timestamps : List ℕ → List ℕ
+timestamps [] = []
+timestamps (first ∷ rest) = varint first ++ later none first rest
+
+unfoldable pub AreTimes : List ℕ → Type 0
+AreTimes [] = Unit {0}
+AreTimes (time ∷ rest) = time < 2 ^ 64 × AreTimes rest

@@ -4,6 +4,11 @@ use crate::batch::Batch;
 use crate::model::*;
 use std::num::MaybeNan;
 
+ghost { from Rattle.core.specs.Numbers.Int use Fits };
+ghost { from Rattle.core.specs.Text.Utf8 use IsUtf8 };
+ghost { from native.List use drop };
+ghost { from std.List use map };
+
 const MAGIC: [u8; 4] = *b"MW01";
 const VERSION: u8 = 2;
 /// Seven bits a byte, for the 64 of a `u64`.
@@ -19,16 +24,27 @@ struct DecodeBudget {
 impl DecodeBudget {
     fn new() -> DecodeBudget { DecodeBudget { used: 0 } }
 
-    fn charge(&mut self, bytes: usize) -> Result<(), WireError> {
+    fn charge(&mut self, bytes: usize) -> Result<(), WireError>
+        ensures charges { self.old.used + bytes ≤ types.model-MAX_DECODED_BYTES → (result ≡ Ok tt) × (self.new.used ≡ self.old.used + bytes) }
+    {
         self.used = self.used.checked_add(bytes).ok_or(WireError::Overflow)?;
         if self.used > MAX_DECODED_BYTES { Err(WireError::Limit) } else { Ok(()) }
     }
 
-    fn charge_string(&mut self, bytes: usize) -> Result<(), WireError> {
+    fn charge_string(&mut self, bytes: usize) -> Result<(), WireError>
+        ensures charges {
+            self.old.used + bytes + 16 ≤ types.model-MAX_DECODED_BYTES → (result ≡ Ok tt) × (self.new.used ≡ self.old.used + bytes + 16)
+        }
+    {
         self.charge(bytes.checked_add(DECODE_STRING_OVERHEAD).ok_or(WireError::Overflow)?)
     }
 
-    fn charge_vector(&mut self, count: usize, item_bytes: usize) -> Result<(), WireError> {
+    fn charge_vector(&mut self, count: usize, item_bytes: usize) -> Result<(), WireError>
+        ensures charges {
+            self.old.used + count * item_bytes + 24 ≤ types.model-MAX_DECODED_BYTES
+            → (result ≡ Ok tt) × (self.new.used ≡ self.old.used + count * item_bytes + 24)
+        }
+    {
         let bytes = count.checked_mul(item_bytes).ok_or(WireError::Overflow)?;
         self.charge(bytes.checked_add(DECODE_VECTOR_OVERHEAD).ok_or(WireError::Overflow)?)
     }
@@ -63,11 +79,15 @@ impl Dictionary {
     }
 }
 
-fn put_byte(out: &mut Vec<u8>, byte: u8) -> Result<(), WireError> {
+fn put_byte(out: &mut Vec<u8>, byte: u8) -> Result<(), WireError>
+    ensures wrote { result ≡ Ok tt → out.new ≡ out.old ++ [ byte ] }
+{
     out.try_push(byte).map_err(|_| WireError::Allocation)
 }
 
-fn put_varint(out: &mut Vec<u8>, mut value: u64) -> Result<(), WireError> {
+fn put_varint(out: &mut Vec<u8>, mut value: u64) -> Result<(), WireError>
+    ensures wrote { result ≡ Ok tt → out.new ≡ out.old ++ specs.varint value }
+{
     for _ in 0..MAX_VARINT_BYTES {
         if value < 128 { return put_byte(out, value as u8); }
         put_byte(out, ((value % 128) as u8) | 0x80)?;
@@ -76,13 +96,23 @@ fn put_varint(out: &mut Vec<u8>, mut value: u64) -> Result<(), WireError> {
     Err(WireError::Overflow)
 }
 
-fn get_byte(data: &[u8], at: &mut usize) -> Result<u8, WireError> {
+fn get_byte(data: &[u8], at: &mut usize) -> Result<u8, WireError>
+    ensures reads {
+        (byte : ℕ) (rest : List ℕ) → drop at.old data.now ≡ byte ∷ rest
+        → (result ≡ Ok byte) × (at.new ≡ at.old + 1) × (drop at.new data.now ≡ rest)
+    }
+{
     let byte = *data.get(*at).ok_or(WireError::Truncated)?;
     *at = at.checked_add(1).ok_or(WireError::Overflow)?;
     Ok(byte)
 }
 
-fn get_varint(data: &[u8], at: &mut usize) -> Result<u64, WireError> {
+fn get_varint(data: &[u8], at: &mut usize) -> Result<u64, WireError>
+    ensures reads {
+        (value : ℕ) (rest : List ℕ) → value < 2 ^ 64 → drop at.old data.now ≡ specs.varint value ++ rest
+        → (result ≡ Ok value) × (at.new ≡ at.old + length (specs.varint value)) × (drop at.new data.now ≡ rest)
+    }
+{
     let mut value = 0u64;
     for index in 0..MAX_VARINT_BYTES {
         let shift = index * 7;
@@ -94,7 +124,9 @@ fn get_varint(data: &[u8], at: &mut usize) -> Result<u64, WireError> {
     Err(WireError::Overflow)
 }
 
-fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), WireError> {
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), WireError>
+    ensures wrote { result ≡ Ok tt → out.new ≡ out.old ++ specs.framed bytes.now }
+{
     if bytes.len() > MAX_DECODED_BYTES { return Err(WireError::Limit); }
     put_varint(out, bytes.len() as u64)?;
     if out.try_reserve(bytes.len()).is_err() { return Err(WireError::Allocation); }
@@ -102,7 +134,12 @@ fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), WireError> {
     Ok(())
 }
 
-fn get_bytes<'a>(data: &'a [u8], at: &mut usize, max: usize) -> Result<&'a [u8], WireError> {
+fn get_bytes<'a>(data: &'a [u8], at: &mut usize, max: usize) -> Result<&'a [u8], WireError>
+    ensures reads {
+        (bytes rest : List ℕ) → length bytes ≤ max → length bytes < 2 ^ 64 → drop at.old data.now ≡ specs.framed bytes ++ rest
+        → ((found : _) × (result ≡ Ok found) × (found.now ≡ bytes)) × (at.new ≡ at.old + length (specs.framed bytes)) × (drop at.new data.now ≡ rest)
+    }
+{
     let encoded_len = get_varint(data, at)?;
     if encoded_len > max as u64 { return Err(WireError::Limit); }
     let len = usize::try_from(encoded_len).map_err(|_| WireError::Limit)?;
@@ -113,12 +150,22 @@ fn get_bytes<'a>(data: &'a [u8], at: &mut usize, max: usize) -> Result<&'a [u8],
     Ok(bytes)
 }
 
-fn put_string(out: &mut Vec<u8>, text: &str, max: usize) -> Result<(), WireError> {
+fn put_string(out: &mut Vec<u8>, text: &str, max: usize) -> Result<(), WireError>
+    ensures wrote { result ≡ Ok tt → out.new ≡ out.old ++ specs.framed text.now }
+{
     if text.len() > max { return Err(WireError::Limit); }
     put_bytes(out, text.as_bytes())
 }
 
-fn get_string(data: &[u8], at: &mut usize, max: usize, budget: &mut DecodeBudget) -> Result<String, WireError> {
+fn get_string(data: &[u8], at: &mut usize, max: usize, budget: &mut DecodeBudget) -> Result<String, WireError>
+    ensures reads {
+        (text rest : List ℕ) → IsUtf8 text → length text ≤ max → budget.old.used + length text + 16 ≤ types.model-MAX_DECODED_BYTES
+        → drop at.old data.now ≡ specs.framed text ++ rest
+        → (result ≡ Err types.model-WireError.Allocation)
+          ⊎ ((result ≡ Ok text) × (at.new ≡ at.old + length (specs.framed text)) × (drop at.new data.now ≡ rest)
+            × (budget.new.used ≡ budget.old.used + length text + 16))
+    }
+{
     let bytes = get_bytes(data, at, max)?;
     let text = std::str::from_utf8(bytes).map_err(|_| WireError::Invalid)?;
     budget.charge_string(text.len())?;
@@ -127,23 +174,51 @@ fn get_string(data: &[u8], at: &mut usize, max: usize, budget: &mut DecodeBudget
     Ok(out)
 }
 
-fn put_u64(out: &mut Vec<u8>, value: u64) -> Result<(), WireError> { put_varint(out, value) }
-fn get_u64(data: &[u8], at: &mut usize) -> Result<u64, WireError> { get_varint(data, at) }
+fn put_u64(out: &mut Vec<u8>, value: u64) -> Result<(), WireError>
+    ensures wrote { result ≡ Ok tt → out.new ≡ out.old ++ specs.varint value }
+{
+    put_varint(out, value)
+}
 
-fn put_i64(out: &mut Vec<u8>, value: i64) -> Result<(), WireError> {
+fn get_u64(data: &[u8], at: &mut usize) -> Result<u64, WireError>
+    ensures reads {
+        (value : ℕ) (rest : List ℕ) → value < 2 ^ 64 → drop at.old data.now ≡ specs.varint value ++ rest
+        → (result ≡ Ok value) × (at.new ≡ at.old + length (specs.varint value)) × (drop at.new data.now ≡ rest)
+    }
+{
+    get_varint(data, at)
+}
+
+fn put_i64(out: &mut Vec<u8>, value: i64) -> Result<(), WireError>
+    ensures wrote { result ≡ Ok tt → out.new ≡ out.old ++ specs.varint (specs.zigzag value) }
+{
     let encoded = if value >= 0 { (value as u64) << 1 } else { (value.wrapping_neg().wrapping_sub(1) as u64) << 1 | 1 };
     put_u64(out, encoded)
 }
 
-fn get_i64(data: &[u8], at: &mut usize) -> Result<i64, WireError> {
+fn get_i64(data: &[u8], at: &mut usize) -> Result<i64, WireError>
+    ensures reads {
+        (value : ℤ) (rest : List ℕ) → Fits 64 value → drop at.old data.now ≡ specs.varint (specs.zigzag value) ++ rest
+        → (result ≡ Ok value) × (at.new ≡ at.old + length (specs.varint (specs.zigzag value))) × (drop at.new data.now ≡ rest)
+    }
+{
     let encoded = get_u64(data, at)?;
     let magnitude = (encoded >> 1) as i64;
     if encoded & 1 == 0 { Ok(magnitude) } else { Ok(magnitude.wrapping_neg().wrapping_sub(1)) }
 }
 
-fn put_finite(out: &mut Vec<u8>, value: Finite) -> Result<(), WireError> { put_u64(out, value.0) }
+fn put_finite(out: &mut Vec<u8>, value: Finite) -> Result<(), WireError>
+    ensures wrote { result ≡ Ok tt → out.new ≡ out.old ++ specs.varint value.field-0 }
+{
+    put_u64(out, value.0)
+}
 
-fn get_finite(data: &[u8], at: &mut usize) -> Result<Finite, WireError> {
+fn get_finite(data: &[u8], at: &mut usize) -> Result<Finite, WireError>
+    ensures reads {
+        (value : types.model-Finite) (rest : List ℕ) → specs.IsFinite value.field-0 → drop at.old data.now ≡ specs.varint value.field-0 ++ rest
+        → (result ≡ Ok value) × (at.new ≡ at.old + length (specs.varint value.field-0)) × (drop at.new data.now ≡ rest)
+    }
+{
     Finite::new(MaybeNan::new(f64::from_bits(get_u64(data, at)?)))
 }
 
@@ -154,7 +229,14 @@ fn put_float(
     previous_leading: &mut u8,
     previous_trailing: &mut u8,
     has_window: &mut bool,
-) -> Result<(), WireError> {
+) -> Result<(), WireError>
+    ensures wrote {
+        specs.IsWindow (specs.floats previous.old previous_leading.old previous_trailing.old has_window.old) → result ≡ Ok tt
+        → ((bytes : List ℕ) × (out.new ≡ out.old ++ bytes)
+            × specs.WritesFloat (specs.floats previous.old previous_leading.old previous_trailing.old has_window.old) value.field-0 bytes (specs.floats previous.new previous_leading.new previous_trailing.new has_window.new))
+          × specs.IsWindow (specs.floats previous.new previous_leading.new previous_trailing.new has_window.new)
+    }
+{
     let xor = value.0 ^ *previous;
     if xor == 0 {
         put_byte(out, 0)?;
@@ -180,6 +262,20 @@ fn put_float(
     Ok(())
 }
 
+/// The digits that changed, of which there are `width`, put back `trailing` places up.
+fn get_payload(data: &[u8], at: &mut usize, width: u8, trailing: u8) -> Result<u64, WireError>
+    ensures reads {
+        (payload : ℕ) (rest : List ℕ) → 0 < width → width + trailing ≤ 64 → payload < 2 ^ width
+        → drop at.old data.now ≡ specs.varint payload ++ rest
+        → (result ≡ Ok (payload * 2 ^ trailing)) × (at.new ≡ at.old + length (specs.varint payload)) × (drop at.new data.now ≡ rest)
+    }
+{
+    if width == 0 { return Err(WireError::Invalid); }
+    let payload = get_u64(data, at)?;
+    if width < 64 && payload >= (1u64 << width) { return Err(WireError::Invalid); }
+    payload.checked_shl(trailing as u32).ok_or(WireError::Overflow)
+}
+
 fn get_float(
     data: &[u8],
     at: &mut usize,
@@ -187,30 +283,33 @@ fn get_float(
     previous_leading: &mut u8,
     previous_trailing: &mut u8,
     has_window: &mut bool,
-) -> Result<Finite, WireError> {
+) -> Result<Finite, WireError>
+    ensures reads {
+        (value : types.model-Finite) (bytes rest : List ℕ) (next : specs.Floats) → specs.IsFinite value.field-0
+        → specs.WritesFloat (specs.floats previous.old previous_leading.old previous_trailing.old has_window.old) value.field-0 bytes next
+        → drop at.old data.now ≡ bytes ++ rest
+        → (result ≡ Ok value) × (at.new ≡ at.old + length bytes) × (drop at.new data.now ≡ rest)
+          × (specs.floats previous.new previous_leading.new previous_trailing.new has_window.new ≡ next)
+    }
+{
     let marker = get_byte(data, at)?;
     let xor = match marker {
         0 => 0,
         1 => {
             if !*has_window { return Err(WireError::Invalid); }
-            if *previous_leading > 63 || *previous_trailing > 63 { return Err(WireError::Invalid); }
-            let width = 64u8.checked_sub(*previous_leading).and_then(|it| it.checked_sub(*previous_trailing)).ok_or(WireError::Invalid)?;
-            if width == 0 { return Err(WireError::Invalid); }
-            let payload = get_u64(data, at)?;
-            if width < 64 && payload >= (1u64 << width) { return Err(WireError::Invalid); }
-            payload.checked_shl(*previous_trailing as u32).ok_or(WireError::Overflow)?
+            let trailing = *previous_trailing;
+            let width = 64u8.checked_sub(*previous_leading).and_then(|it| it.checked_sub(trailing)).ok_or(WireError::Invalid)?;
+            get_payload(data, at, width, trailing)?
         },
         2 => {
             let leading = get_byte(data, at)?;
             let width = get_byte(data, at)?;
-            if leading > 63 || width == 0 || width > 64 - leading { return Err(WireError::Invalid); }
             let trailing = 64u8.checked_sub(leading).and_then(|it| it.checked_sub(width)).ok_or(WireError::Invalid)?;
-            let payload = get_u64(data, at)?;
-            if width < 64 && payload >= (1u64 << width) { return Err(WireError::Invalid); }
+            let xor = get_payload(data, at, width, trailing)?;
             *previous_leading = leading;
             *previous_trailing = trailing;
             *has_window = true;
-            payload.checked_shl(trailing as u32).ok_or(WireError::Overflow)?
+            xor
         },
         _ => return Err(WireError::Invalid),
     };
@@ -332,7 +431,10 @@ fn get_temporality(data: &[u8], at: &mut usize) -> Result<Temporality, WireError
     }
 }
 
-fn put_histogram(out: &mut Vec<u8>, histogram: &ExpHistogram) -> Result<(), WireError> {
+fn put_histogram(out: &mut Vec<u8>, histogram: &ExpHistogram) -> Result<(), WireError>
+    ensures valid { result ≡ Ok tt → specs.IsHistogram histogram.now }
+    ensures wrote { result ≡ Ok tt → out.new ≡ out.old ++ specs.histogram histogram.now }
+{
     histogram.validate()?;
     put_i64(out, histogram.scale as i64)?;
     put_finite(out, histogram.zero_threshold)?;
@@ -355,7 +457,16 @@ fn put_histogram(out: &mut Vec<u8>, histogram: &ExpHistogram) -> Result<(), Wire
     Ok(())
 }
 
-fn get_histogram(data: &[u8], at: &mut usize, budget: &mut DecodeBudget) -> Result<ExpHistogram, WireError> {
+fn get_histogram(data: &[u8], at: &mut usize, budget: &mut DecodeBudget) -> Result<ExpHistogram, WireError>
+    ensures reads {
+        (value : types.model-ExpHistogram) (rest : List ℕ) → specs.IsHistogram value
+        → budget.old.used + specs.histogram_cost value ≤ types.model-MAX_DECODED_BYTES
+        → drop at.old data.now ≡ specs.histogram value ++ rest
+        → (result ≡ Err types.model-WireError.Allocation)
+          ⊎ ((result ≡ Ok value) × (at.new ≡ at.old + length (specs.histogram value)) × (drop at.new data.now ≡ rest)
+            × (budget.new.used ≡ budget.old.used + specs.histogram_cost value))
+    }
+{
     let scale = i8::try_from(get_i64(data, at)?).map_err(|_| WireError::Invalid)?;
     let zero_threshold = get_finite(data, at)?;
     let zero_count = get_u64(data, at)?;
@@ -392,7 +503,16 @@ fn put_value(
     previous_leading: &mut u8,
     previous_trailing: &mut u8,
     has_float_window: &mut bool,
-) -> Result<(), WireError> {
+) -> Result<(), WireError>
+    ensures wrote {
+        specs.IsWindow (specs.floats previous_float.old previous_leading.old previous_trailing.old has_float_window.old)
+        → result ≡ Ok tt
+        → ((bytes : List ℕ) × (out.new ≡ out.old ++ bytes)
+            × specs.WritesValue (specs.column previous_counter.old has_counter.old previous_float.old previous_leading.old previous_trailing.old has_float_window.old) value.now bytes
+                (specs.column previous_counter.new has_counter.new previous_float.new previous_leading.new previous_trailing.new has_float_window.new))
+          × specs.IsWindow (specs.floats previous_float.new previous_leading.new previous_trailing.new has_float_window.new)
+    }
+{
     match value {
         SampleValue::Counter(CounterValue::Integer(value)) => {
             put_byte(out, 0)?;
@@ -425,7 +545,19 @@ fn get_value(
     previous_trailing: &mut u8,
     has_float_window: &mut bool,
     budget: &mut DecodeBudget,
-) -> Result<SampleValue, WireError> {
+) -> Result<SampleValue, WireError>
+    ensures reads {
+        (value : types.model-SampleValue) (bytes rest : List ℕ) (next : specs.Column) → specs.IsValue value
+        → specs.WritesValue (specs.column previous_counter.old has_counter.old previous_float.old previous_leading.old previous_trailing.old has_float_window.old) value bytes next
+        → budget.old.used + specs.value_cost value ≤ types.model-MAX_DECODED_BYTES
+        → drop at.old data.now ≡ bytes ++ rest
+        → (result ≡ Err types.model-WireError.Allocation)
+          ⊎ ((result ≡ Ok value) × (at.new ≡ at.old + length bytes) × (drop at.new data.now ≡ rest)
+            × (budget.new.used ≡ budget.old.used + specs.value_cost value)
+            × (specs.column previous_counter.new has_counter.new previous_float.new previous_leading.new previous_trailing.new has_float_window.new
+                ≡ next))
+    }
+{
     match get_byte(data, at)? {
         0 => {
             let mode = get_byte(data, at)?;
@@ -458,7 +590,9 @@ fn get_sample_metadata(data: &[u8], at: &mut usize, dictionary: &Dictionary, bud
     Ok(MetricSample { timestamp_ms, scope: Scope::parse(&get_index(data, at, dictionary, budget)?)?, name: get_index(data, at, dictionary, budget)?, labels: get_labels(data, at, dictionary, budget)?, temporality: get_temporality(data, at)?, value: SampleValue::EndOfSeries })
 }
 
-fn put_timestamp_column(out: &mut Vec<u8>, samples: &[MetricSample]) -> Result<(), WireError> {
+fn put_timestamp_column(out: &mut Vec<u8>, samples: &[MetricSample]) -> Result<(), WireError>
+    ensures wrote { result ≡ Ok tt → out.new ≡ out.old ++ specs.timestamps (map (λ it. it.timestamp_ms) samples.now) }
+{
     let Some(first) = samples.first() else { return Ok(()) };
     put_u64(out, first.timestamp_ms)?;
     let mut previous = first.timestamp_ms;
@@ -507,7 +641,16 @@ fn put_timestamp_column(out: &mut Vec<u8>, samples: &[MetricSample]) -> Result<(
     Ok(())
 }
 
-fn get_timestamp_column(data: &[u8], at: &mut usize, count: usize, budget: &mut DecodeBudget) -> Result<Vec<u64>, WireError> {
+fn get_timestamp_column(data: &[u8], at: &mut usize, count: usize, budget: &mut DecodeBudget) -> Result<Vec<u64>, WireError>
+    ensures reads {
+        (times rest : List ℕ) → specs.AreTimes times → length times ≡ count
+        → budget.old.used + count * 8 + 24 ≤ types.model-MAX_DECODED_BYTES
+        → drop at.old data.now ≡ specs.timestamps times ++ rest
+        → (result ≡ Err types.model-WireError.Allocation)
+          ⊎ ((result ≡ Ok times) × (at.new ≡ at.old + length (specs.timestamps times)) × (drop at.new data.now ≡ rest)
+            × (budget.new.used ≡ budget.old.used + count * 8 + 24))
+    }
+{
     let mut timestamps = Vec::new();
     budget.charge_vector(count, 8)?;
     timestamps.try_reserve_exact(count).map_err(|_| WireError::Allocation)?;

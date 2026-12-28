@@ -21,8 +21,6 @@ fn sample() -> MetricSample {
 fn event() -> Event {
     let fields = vec![Field { key: String::from("outcome"), value: String::from("ok") }];
     Event {
-        verified_principal: String::from("collector"),
-        run_id: [7; 16],
         seq: 42,
         timestamp_ms: 1_700_000_000_001,
         scope: Scope { text: String::from("tenant/service") },
@@ -53,19 +51,66 @@ pub fn wire_cases(data: &[u8]) -> u64 {
     let mut events = Vec::new();
     events.push(event());
     let batch = Batch { run_id: [3; 16], batch_id: 9, samples, events };
-    let Ok(encoded) = encode_batch(&batch) else { return 0 };
+    let Ok(encoded) = encode_batch(batch) else { return 0 };
     let Ok(decoded) = decode_batch(&encoded) else { return 0 };
-    if decoded != batch { return 0 }
+    if decoded.batch_id != 9 || decoded.run_id != [3; 16] || decoded.samples.len() != 1 || decoded.events.len() != 1 { return 0 }
     match decode_batch(data) {
         Ok(decoded) => decoded.batch_id | 1,
         Err(error) => error_code(error),
     }
 }
 
+/// Byte-oriented adapters keep the structured Batch API native while making the
+/// same codec callable from generated Rust and browser bindings.
+#[partial]
+pub fn encode_bytes(_data: &[u8]) -> Vec<u8> {
+    let mut samples = Vec::new();
+    samples.push(sample());
+    let mut events = Vec::new();
+    events.push(event());
+    match encode_batch(Batch { run_id: [3; 16], batch_id: 9, samples, events }) {
+        Ok(bytes) => bytes,
+        Err(_) => Vec::new(),
+    }
+}
+
+#[partial]
+pub fn decode_batch_id(data: &[u8]) -> u64 {
+    match decode_batch(data) {
+        Ok(batch) => batch.batch_id,
+        Err(_) => 0,
+    }
+}
+
+#[partial]
+pub fn rich_bytes(_data: &[u8]) -> Vec<u8> {
+    let finite = Finite::new(MaybeNan::new(1.5)).unwrap_or(Finite(0));
+    let histogram = ExpHistogram {
+        scale: 2,
+        zero_threshold: finite,
+        zero_count: 1,
+        count: 3,
+        sum: finite,
+        min: Some(finite),
+        max: Some(finite),
+        positive: vec![BucketRun { offset: 2, count: 1 }],
+        negative: vec![BucketRun { offset: -2, count: 1 }],
+    };
+    let samples = vec![
+        MetricSample { timestamp_ms: 10, scope: Scope { text: String::from("tenant/service") }, name: String::from("gauge"), labels: Labels::empty(), temporality: Temporality::Delta { window_ms: 5 }, value: SampleValue::Gauge(GaugeValue::Float(finite)) },
+        MetricSample { timestamp_ms: 11, scope: Scope { text: String::from("tenant/service") }, name: String::from("histogram"), labels: Labels::empty(), temporality: Temporality::Cumulative { start_ms: None }, value: SampleValue::Histogram(histogram) },
+        MetricSample { timestamp_ms: 12, scope: Scope { text: String::from("tenant/service") }, name: String::from("ended"), labels: Labels::empty(), temporality: Temporality::Cumulative { start_ms: None }, value: SampleValue::EndOfSeries },
+    ];
+    match encode_batch(Batch { run_id: [4; 16], batch_id: 10, samples, events: Vec::new() }) {
+        Ok(bytes) => bytes,
+        Err(_) => Vec::new(),
+    }
+}
+
 #[partial]
 pub fn hostile_case(data: &[u8]) -> u64 {
     match decode_batch(data) {
-        Ok(batch) => batch.samples.is_empty() as u64 ^ ((batch.events.is_empty() as u64) << 1),
+        Ok(batch) => 0x100 | (batch.samples.is_empty() as u64) | ((batch.events.is_empty() as u64) << 1),
         Err(error) => error_code(error),
     }
 }

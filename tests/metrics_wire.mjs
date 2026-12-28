@@ -16,6 +16,34 @@ function call(api, functionName, data) {
 	}
 }
 
+function encode(api, data) {
+	const region = api.copy(data);
+	try {
+		const owned = api.metrics_wire.encode_bytes(region);
+		try {
+			return api.types.Vec.bytes(owned);
+		} finally {
+			owned[Symbol.dispose]();
+		}
+	} finally {
+		api.end();
+	}
+}
+
+function encodeRich(api) {
+	const region = api.copy(new Uint8Array());
+	try {
+		const owned = api.metrics_wire.rich_bytes(region);
+		try {
+			return api.types.Vec.bytes(owned);
+		} finally {
+			owned[Symbol.dispose]();
+		}
+	} finally {
+		api.end();
+	}
+}
+
 const cases = [new Uint8Array(), new Uint8Array([0]), new TextEncoder().encode("MW01"), new TextEncoder().encode("MW01\x01")];
 let state = 0x6d2b79f5;
 for (let length = 0; length < 128; length++) {
@@ -42,3 +70,30 @@ assert.equal(call(gc, "finite_case", new Uint8Array([0])), 1n);
 assert.equal(call(gc, "finite_case", new Uint8Array([1])), 0n);
 assert.equal(call(gc, "finite_case", new Uint8Array([2])), 0n);
 assert.equal(call(gc, "finite_case", new Uint8Array([3])), 0n);
+
+const encodedGC = encode(gc, new Uint8Array());
+const encodedLLVM = encode(llvm, new Uint8Array());
+assert.deepEqual(encodedGC, encodedLLVM);
+assert.equal(call(gc, "decode_batch_id", encodedGC), 9n);
+assert.equal(call(llvm, "decode_batch_id", encodedLLVM), 9n);
+const richGC = encodeRich(gc);
+const richLLVM = encodeRich(llvm);
+assert.deepEqual(richGC, richLLVM);
+assert.equal(call(gc, "decode_batch_id", richGC), 10n);
+assert.equal(call(llvm, "decode_batch_id", richLLVM), 10n);
+
+for (const frame of [encodedGC, richGC]) {
+	for (const cut of [0, 1, 5, 16, 32, 64, 128]) {
+		if (cut < frame.length) {
+			const truncated = frame.slice(0, cut);
+			assert.equal(call(gc, "hostile_case", truncated), call(llvm, "hostile_case", truncated));
+		}
+	}
+	for (const index of [0, 4, 17, 31, 63]) {
+		if (index < frame.length) {
+			const mutated = frame.slice();
+			mutated[index] ^= 0x5a;
+			assert.equal(call(gc, "hostile_case", mutated), call(llvm, "hostile_case", mutated));
+		}
+	}
+}

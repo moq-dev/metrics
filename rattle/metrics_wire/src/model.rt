@@ -3,6 +3,8 @@
 use std::num::MaybeNan;
 
 pub const MAX_SCOPE_BYTES: usize = 4096;
+pub const MAX_SCOPE_PARTS: usize = 32;
+pub const MAX_DICTIONARY_ENTRIES: usize = 4096;
 pub const MAX_LABELS: usize = 64;
 pub const MAX_LABEL_KEY_BYTES: usize = 128;
 pub const MAX_LABEL_VALUE_BYTES: usize = 256;
@@ -14,7 +16,7 @@ pub const MAX_BATCH_SAMPLES: usize = 1024;
 pub const MAX_BATCH_EVENTS: usize = 1024;
 pub const MAX_DECODED_BYTES: usize = 1024 * 1024;
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Drop)]
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub enum WireError {
     Invalid,
     Truncated,
@@ -26,7 +28,7 @@ pub enum WireError {
     Overflow,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Drop)]
+#[derive(Eq, PartialEq, Drop)]
 pub struct Scope {
     pub text: String,
 }
@@ -40,10 +42,21 @@ impl Scope {
         let mut first = 0u8;
         let mut second = 0u8;
         let mut overflow_match = true;
+        let mut segments = 1usize;
+        let mut escaping = false;
         for byte in bytes {
-            if byte.is_ascii_control() || *byte == b'\\' { return Err(WireError::Invalid); }
-            if *byte == b'/' {
+            if byte.is_ascii_control() { return Err(WireError::Invalid); }
+            if escaping {
+                if *byte != b'/' && *byte != b'\\' { return Err(WireError::Invalid); }
+                segment_len = segment_len.checked_add(1).ok_or(WireError::Overflow)?;
+                escaping = false;
+            } else if *byte == b'\\' {
+                escaping = true;
+                overflow_match = false;
+            } else if *byte == b'/' {
                 if segment_forbidden(segment_len, first, second, overflow_match) { return Err(WireError::Invalid); }
+                segments = segments.checked_add(1).ok_or(WireError::Overflow)?;
+                if segments > MAX_SCOPE_PARTS { return Err(WireError::Limit); }
                 segment_len = 0;
                 first = 0;
                 second = 0;
@@ -55,7 +68,7 @@ impl Scope {
                 segment_len = segment_len.checked_add(1).ok_or(WireError::Overflow)?;
             }
         }
-        if segment_len == 0 || segment_forbidden(segment_len, first, second, overflow_match) { return Err(WireError::Invalid); }
+        if escaping || segment_len == 0 || segment_forbidden(segment_len, first, second, overflow_match) { return Err(WireError::Invalid); }
         let mut out = String::new();
         if out.try_push_str(text).is_err() { return Err(WireError::Allocation); }
         Ok(Scope { text: out })
@@ -72,7 +85,7 @@ fn segment_forbidden(length: usize, first: u8, second: u8, overflow_match: bool)
         (length == 9 && first == b'.' && overflow_match)
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Drop)]
+#[derive(Eq, PartialEq, Drop)]
 pub struct Label {
     pub key: String,
     pub value: String,
@@ -108,30 +121,36 @@ fn valid_text(text: &str, max: usize) -> bool {
     !text.is_empty() && text.len() <= max && !text.chars().any(|it| it.is_control())
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Drop)]
+#[derive(Eq, PartialEq, Drop)]
 pub struct Labels {
     pub pairs: Vec<Label>,
 }
 
 impl Labels {
-    pub fn new(mut pairs: Vec<Label>) -> Result<Labels, WireError> {
+    pub fn new(pairs: Vec<Label>) -> Result<Labels, WireError> {
         if pairs.len() > MAX_LABELS { return Err(WireError::Limit); }
-        for pair in &pairs { pair.validate()?; }
-        pairs.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| a.value.cmp(&b.value)));
-        pairs.dedup_by(|a, b| a.key == b.key && a.value == b.value);
-        Ok(Labels { pairs })
+        let labels = Labels { pairs };
+        labels.validate()?;
+        Ok(labels)
     }
 
     pub fn empty() -> Labels { Labels { pairs: Vec::new() } }
 
     pub fn validate(&self) -> Result<(), WireError> {
         if self.pairs.len() > MAX_LABELS { return Err(WireError::Limit); }
-        for pair in &self.pairs { pair.validate()?; }
+        let mut previous: Option<&str> = None;
+        for pair in &self.pairs {
+            pair.validate()?;
+            if let Some(key) = previous {
+                if key >= pair.key.as_str() { return Err(WireError::NonCanonical); }
+            }
+            previous = Some(pair.key.as_str());
+        }
         Ok(())
     }
 }
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Drop)]
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub struct Finite(pub u64);
 
 impl Finite {
@@ -147,31 +166,31 @@ impl Finite {
     }
 }
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Drop)]
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub enum Temporality {
     Cumulative { start_ms: Option<u64> },
     Delta { window_ms: u64 },
 }
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Drop)]
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub enum CounterValue {
     Integer(u64),
     Float(Finite),
 }
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Drop)]
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub enum GaugeValue {
     Integer(i64),
     Float(Finite),
 }
 
-#[derive(Debug, Copy, Clone, Eq, PartialEq, Drop)]
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub struct BucketRun {
     pub offset: i32,
     pub count: u64,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Drop)]
+#[derive(Eq, PartialEq, Drop)]
 pub struct ExpHistogram {
     pub scale: i8,
     pub zero_threshold: Finite,
@@ -202,16 +221,23 @@ impl ExpHistogram {
             return Err(WireError::Limit);
         }
         let mut total = self.zero_count;
-        for run in self.positive.iter().chain(self.negative.iter()) {
-            if run.count == 0 { return Err(WireError::NonCanonical); }
-            total = total.checked_add(run.count).ok_or(WireError::Overflow)?;
+        for runs in [&self.positive, &self.negative] {
+            let mut previous: Option<i32> = None;
+            for run in runs {
+                if let Some(offset) = previous {
+                    if run.offset <= offset { return Err(WireError::NonCanonical); }
+                }
+                if run.count == 0 { return Err(WireError::NonCanonical); }
+                total = total.checked_add(run.count).ok_or(WireError::Overflow)?;
+                previous = Some(run.offset);
+            }
         }
         if total != self.count { return Err(WireError::Invalid); }
         Ok(())
     }
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Drop)]
+#[derive(Eq, PartialEq, Drop)]
 pub enum SampleValue {
     Counter(CounterValue),
     Gauge(GaugeValue),
@@ -219,7 +245,7 @@ pub enum SampleValue {
     EndOfSeries,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Drop)]
+#[derive(Eq, PartialEq, Drop)]
 pub struct MetricSample {
     pub timestamp_ms: u64,
     pub scope: Scope,
@@ -249,7 +275,7 @@ impl MetricSample {
     }
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Drop)]
+#[derive(Eq, PartialEq, Drop)]
 pub struct Field {
     pub key: String,
     pub value: String,
@@ -257,7 +283,7 @@ pub struct Field {
 
 impl Field {
     pub fn new(key: &str, value: &str) -> Result<Field, WireError> {
-        if !valid_text(key, MAX_NAME_BYTES) || !valid_text(value, MAX_FIELD_BYTES) { return Err(WireError::Invalid); }
+        if !valid_text(key, MAX_NAME_BYTES) || value.len() > MAX_FIELD_BYTES { return Err(WireError::Invalid); }
         let mut own_key = String::new();
         let mut own_value = String::new();
         if own_key.try_push_str(key).is_err() || own_value.try_push_str(value).is_err() { return Err(WireError::Allocation); }
@@ -265,7 +291,7 @@ impl Field {
     }
 
     fn validate(&self) -> Result<(), WireError> {
-        if !valid_text(&self.key, MAX_NAME_BYTES) || !valid_text(&self.value, MAX_FIELD_BYTES) {
+        if !valid_text(&self.key, MAX_NAME_BYTES) || self.value.len() > MAX_FIELD_BYTES {
             Err(WireError::Invalid)
         } else {
             Ok(())
@@ -273,10 +299,8 @@ impl Field {
     }
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Drop)]
+#[derive(Eq, PartialEq, Drop)]
 pub struct Event {
-    pub verified_principal: String,
-    pub run_id: [u8; 16],
     pub seq: u64,
     pub timestamp_ms: u64,
     pub scope: Scope,
@@ -288,7 +312,7 @@ pub struct Event {
 impl Event {
     pub fn validate(&self) -> Result<(), WireError> {
         Scope::parse(&self.scope.text)?;
-        if !valid_text(&self.verified_principal, MAX_NAME_BYTES) || !valid_text(&self.kind, MAX_NAME_BYTES) || self.fields.len() > MAX_FIELDS {
+        if !valid_text(&self.kind, MAX_NAME_BYTES) || self.fields.len() > MAX_FIELDS {
             return Err(WireError::Invalid);
         }
         self.labels.validate()?;
@@ -297,7 +321,7 @@ impl Event {
     }
 }
 
-#[derive(Debug, Clone, Eq, PartialEq, Drop)]
+#[derive(Eq, PartialEq, Drop)]
 pub struct Batch {
     pub run_id: [u8; 16],
     pub batch_id: u64,

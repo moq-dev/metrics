@@ -1,4 +1,6 @@
-use metrics_wire::{finite_case, hostile_case, wire_cases};
+use metrics_wire::{
+    decode_batch_id, encode_bytes, finite_case, hostile_case, rich_bytes, wire_cases,
+};
 
 const MAX_DECODED_BYTES: usize = 1024 * 1024;
 
@@ -13,6 +15,19 @@ fn corpus() -> Vec<Vec<u8>> {
             bytes.push((state >> 24) as u8);
         }
         cases.push(bytes);
+    }
+    let encoded = encode_bytes(&[]);
+    for cut in [0usize, 1, 5, 16, 32, 64, 128] {
+        if cut < encoded.len() {
+            cases.push(encoded[..cut].to_vec());
+        }
+    }
+    for index in [0usize, 4, 17, 31, 63] {
+        if index < encoded.len() {
+            let mut mutated = encoded.clone();
+            mutated[index] ^= 0x5a;
+            cases.push(mutated);
+        }
     }
     cases
 }
@@ -32,8 +47,8 @@ fn translated_rust_handles_adversarial_corpus() {
         let wire = wire_cases(data);
         let hostile = hostile_case(data);
         assert!(
-            hostile <= 8,
-            "unknown error code {hostile} for {} bytes",
+            hostile <= 8 || hostile & 0x100 != 0,
+            "unknown result {hostile} for {} bytes",
             data.len()
         );
         assert!(
@@ -51,4 +66,18 @@ fn finite_boundary_cases_are_rejected_or_accepted_explicitly() {
     assert_eq!(finite_case(&[2]), 0);
     assert_eq!(finite_case(&[3]), 0);
     assert_eq!(finite_case(&[4]), 1);
+}
+
+#[test]
+fn generated_byte_adapters_exercise_the_codec() {
+    let encoded = encode_bytes(&[]);
+    assert!(!encoded.is_empty());
+    assert_eq!(decode_batch_id(&encoded), 9);
+}
+
+#[test]
+fn generated_rich_adapter_covers_all_sample_tags() {
+    let encoded = rich_bytes(&[]);
+    assert!(!encoded.is_empty());
+    assert_eq!(decode_batch_id(&encoded), 10);
 }

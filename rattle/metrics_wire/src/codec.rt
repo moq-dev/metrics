@@ -263,6 +263,46 @@ fn collect_dictionary(batch: &Batch) -> Result<Dictionary, WireError> {
     Ok(dictionary)
 }
 
+fn charge_decoded_labels(budget: &mut DecodeBudget, labels: &Labels) -> Result<(), WireError> {
+    budget.charge_vector(labels.pairs.len(), 48)?;
+    for label in &labels.pairs {
+        budget.charge_string(label.key.len())?;
+        budget.charge_string(label.value.len())?;
+    }
+    Ok(())
+}
+
+fn charge_decoded_histogram(budget: &mut DecodeBudget, histogram: &ExpHistogram) -> Result<(), WireError> {
+    budget.charge_vector(histogram.positive.len(), 16)?;
+    budget.charge_vector(histogram.negative.len(), 16)
+}
+
+fn estimate_decoded_cost(batch: &Batch, dictionary: &Dictionary) -> Result<(), WireError> {
+    let mut budget = DecodeBudget::new();
+    budget.charge_vector(dictionary.values.len(), 8)?;
+    for value in &dictionary.values { budget.charge_string(value.len())?; }
+    budget.charge_vector(batch.samples.len(), 8)?;
+    budget.charge_vector(batch.samples.len(), 128)?;
+    for sample in &batch.samples {
+        budget.charge_string(sample.scope.text.len())?;
+        budget.charge_string(sample.name.len())?;
+        charge_decoded_labels(&mut budget, &sample.labels)?;
+        if let SampleValue::Histogram(histogram) = &sample.value { charge_decoded_histogram(&mut budget, histogram)?; }
+    }
+    budget.charge_vector(batch.events.len(), 128)?;
+    for event in &batch.events {
+        budget.charge_string(event.scope.text.len())?;
+        budget.charge_string(event.kind.len())?;
+        charge_decoded_labels(&mut budget, &event.labels)?;
+        budget.charge_vector(event.fields.len(), 48)?;
+        for field in &event.fields {
+            budget.charge_string(field.key.len())?;
+            budget.charge_string(field.value.len())?;
+        }
+    }
+    Ok(())
+}
+
 fn put_labels(out: &mut Vec<u8>, dictionary: &mut Dictionary, labels: &Labels) -> Result<(), WireError> {
     labels.validate()?;
     put_u64(out, labels.pairs.len() as u64)?;
@@ -565,6 +605,7 @@ fn get_event(data: &[u8], at: &mut usize, dictionary: &Dictionary, budget: &mut 
 pub fn encode_batch(batch: Batch) -> Result<Vec<u8>, WireError> {
     batch.validate()?;
     let mut dictionary = collect_dictionary(&batch)?;
+    estimate_decoded_cost(&batch, &dictionary)?;
     let mut out = Vec::new();
     out.try_reserve_exact(32).map_err(|_| WireError::Allocation)?;
     for byte in MAGIC { put_byte(&mut out, byte)?; }
@@ -587,13 +628,13 @@ pub fn encode_batch(batch: Batch) -> Result<Vec<u8>, WireError> {
         put_value(&mut out, &sample.value, &mut previous_counter, &mut has_counter, &mut previous_float, &mut previous_leading, &mut previous_trailing, &mut has_float_window)?;
     }
     put_events(&mut out, &mut dictionary, &batch.events)?;
-    if out.len() > MAX_DECODED_BYTES { return Err(WireError::Limit); }
+    if out.len() > MAX_FRAME_BYTES { return Err(WireError::Limit); }
     Ok(out)
 }
 
 #[partial]
 pub fn decode_batch(data: &[u8]) -> Result<Batch, WireError> {
-    if data.len() > MAX_DECODED_BYTES { return Err(WireError::Limit); }
+    if data.len() > MAX_FRAME_BYTES { return Err(WireError::Limit); }
     let mut at = 0usize;
     for expected in MAGIC { if get_byte(data, &mut at)? != expected { return Err(WireError::Invalid); } }
     if get_byte(data, &mut at)? != VERSION { return Err(WireError::Unsupported); }

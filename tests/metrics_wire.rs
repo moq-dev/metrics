@@ -7,11 +7,11 @@ use metrics_wire::{
     wire_bytes_sample_gauge, wire_bytes_sample_kind, wire_bytes_sample_timestamp, wire_cases,
 };
 
-const MAX_DECODED_BYTES: usize = 1024 * 1024;
+const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 fn corpus() -> Vec<Vec<u8>> {
     let mut cases = vec![Vec::new(), vec![0], b"MW01".to_vec(), b"MW01\x01".to_vec()];
-    cases.push(vec![0xff; MAX_DECODED_BYTES + 1]);
+    cases.push(vec![0xff; MAX_FRAME_BYTES + 1]);
     let mut state = 0x6d2b_79f5_u32;
     for length in (0..128).map(|it| (it * 37) % 1025) {
         let mut bytes = Vec::with_capacity(length);

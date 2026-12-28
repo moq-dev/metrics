@@ -1,1 +1,123 @@
-pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.metrics_sketch.crate.needs use exp-align_scale-loop-histogram-preserved-goal, exp-range_scale-plan-preserved-goal
+from Rattle.metrics_sketch.specs use Aligned, Located, Ordered, Packed, Reduced, half, last, mass, prefix, shrink, steps
+from Rattle.metrics_sketch.types use exp-ExpHistogram, exp-Position, Negative, Zero, Positive
+from RattleGenerated.Prelude use inl, inr, List, ℕ, refl, length, ◌+◌, ◌<◌, ◌≤◌, ◌≡◌, ◌⊎◌
+from RattleIntegers.Integer use floor_div, negsuc, pos, ℤ, ◌+ℤ◌, ◌≤ℤ◌
+from native.List use get_elem?-eq-get_or, get_or, get_or-replicate, replicate, set, get_or-set_same, get_or-set-ne
+
+-- A write affects exactly the prefixes ending after its slot.
+pub start : (xs : List ℕ) → prefix xs 0 ≡ 0
+unfolding prefix
+start xs = refl
+
+pub next : (xs : List ℕ) (i : ℕ) → prefix xs (suc i) ≡ prefix xs i + get_or xs i 0
+unfolding prefix
+next xs i = refl
+
+pub growing : (xs : List ℕ) (i j : ℕ) → i ≤ j → prefix xs i ≤ prefix xs j
+growing xs zero j h = omega (start xs)
+growing xs (suc i) zero h = absurd omega
+growing xs (suc i) (suc j) h =
+    let cases : (i ≡ j) ⊎ (suc i ≤ j) = omega in
+    elim cases [ inl same ↦ grind | inr lt ↦ omega (next xs j, growing xs (suc i) j lt) ]
+
+pub empty : (n : ℕ) (i : ℕ) → i ≤ n → prefix (replicate n 0) i ≡ 0
+empty n zero h = start _
+empty n (suc i) h = omega (next (replicate n 0) i, empty n i omega, get_or-replicate {A = ℕ} 0 0 n h)
+
+pub untouched : (xs : List ℕ) (i v n : ℕ) → n ≤ i → prefix (set xs i v) n ≡ prefix xs n
+untouched xs i v zero h = grind start
+untouched xs i v (suc n) h =
+    omega (next (set xs i v) n, next xs n, untouched xs i v n omega, get_or-set-ne xs i n v 0 (λ eq. absurd omega))
+
+pub changed : (xs : List ℕ) (i v n : ℕ) → i < length xs → i < n
+    → prefix (set xs i v) n + get_or xs i 0 ≡ prefix xs n + v
+changed xs i v zero bound h = absurd omega
+changed xs i v (suc n) bound h =
+    let cases : (i ≡ n) ⊎ (i < n) = omega in
+    elim cases [
+      | inl same ↦ grind (next (set xs i v) n, next xs n, untouched xs i v n omega, get_or-set_same xs i v 0 bound)
+      | inr lt ↦ omega (next (set xs i v) n, next xs n, changed xs i v n bound lt,
+          get_or-set-ne xs i n v 0 (λ eq. absurd omega))
+    ]
+
+pub step : (xs : List ℕ) (i : ℕ)
+    → prefix xs (i + 1) ≡ prefix xs i + get_or xs i 0
+step xs i = grind (next xs i)
+
+pub zero_tail : (xs : List ℕ) (n i : ℕ) → Packed xs n → n ≤ i → i < length xs → get_or xs i 0 ≡ 0
+zero_tail xs n i packed lower upper =
+    omega (growing xs n i lower, next xs i, growing xs (suc i) (length xs) upper)
+
+pub room : (xs : List ℕ) (i : ℕ) → i < length xs → get_or xs i 0 ≤ mass xs
+room xs i h = omega (next xs i, growing xs (suc i) (length xs) h)
+
+pub half_bound : (x : ℤ) → (floor_div x 2 +ℤ floor_div x 2 ≤ℤ x) × (x ≤ℤ floor_div x 2 +ℤ floor_div x 2 +ℤ pos 1)
+half_bound (pos n) = grind auto
+half_bound (negsuc n) = grind auto
+
+pub unscaled : (x : ℤ) → shrink x 0 ≡ x
+unfolding shrink
+unscaled x = refl
+
+pub halved : (x : ℤ) (n : ℕ) → shrink x (n + 1) ≡ half (shrink x n)
+unfolding shrink
+halved x n = grind
+
+pub once : (x : ℤ) → shrink x 1 ≡ half x
+unfolding shrink
+once x = refl
+
+pub ruleset default_tactic = (auto, unscaled, once, start, empty, step, changed, untouched, half_bound, room, growing, get_elem?-eq-get_or)
+
+-- Applies to any two results of lookup on the same histogram. The equations
+-- in Located put every rank strictly inside its bucket's half-open interval.
+pub monotone : (h : exp-ExpHistogram) (r s : ℕ) (a b : exp-Position)
+    → r ≤ s → Located h r a → Located h s b → Ordered h a b
+monotone h r s (Negative i w c) (Negative j v d) le a b =
+    let order : j ≤ i = grind (step h.negative j, growing h.negative (i + 1) j) in
+    grind auto
+monotone h r s (Negative _ _ _) Zero le a b = tt
+monotone h r s (Negative _ _ _) (Positive _ _ _) le a b = tt
+monotone h r s Zero (Negative j v d) le a b = absurd (omega (step h.negative j))
+monotone h r s Zero Zero le a b = tt
+monotone h r s Zero (Positive _ _ _) le a b = tt
+monotone h r s (Positive _ _ _) (Negative j v d) le a b = absurd (omega (step h.negative j))
+monotone h r s (Positive _ _ _) Zero le a b = absurd omega
+monotone h r s (Positive i w c) (Positive j v d) le a b =
+    let order : i ≤ j = grind (step h.positive j, growing h.positive (j + 1) i) in
+    grind auto
+
+-- One scale decrease adds one shift to both the plan and the data.
+pub exp-range_scale-plan-preserved {𝓁} : exp-range_scale-plan-preserved-goal {𝓁}
+exp-range_scale-plan-preserved known =
+    let k = steps known.args.scale known.plan.target in
+    grind (auto, halved known.args.offset k, halved (last known.args.offset known.args.len) k)
+
+advance : (x y z : ℤ) (i j m k : ℕ) → Reduced x i y j k → Reduced y j z m 1 → Reduced x i z m (k + 1)
+advance x y z i j m k before after =
+    grind_qf (once y, once (last y j), halved x k, halved (last x i) k)
+
+aligned_step : (a b c : exp-ExpHistogram)
+    → Aligned a b → Aligned b c → steps b.scale c.scale ≡ 1
+    → steps a.scale c.scale ≡ steps a.scale b.scale + 1 → Aligned a c
+aligned_step a b c ab bc one more =
+    let halves = rw one at bc in
+    rw more (
+        advance _ _ _ _ _ _ _ ab.0 halves.0,
+        advance _ _ _ _ _ _ _ ab.1 halves.1)
+
+pub exp-align_scale-loop-histogram-preserved {𝓁} : exp-align_scale-loop-histogram-preserved-goal {𝓁}
+exp-align_scale-loop-histogram-preserved known =
+    let inv = known.loop-histogram.invariant in
+    let down = known.downscale_histogram.ensures.value in
+    let aligned = aligned_step known.args.histogram.old known.loop-histogram.histogram
+        known.borrow-downscale_histogram.new inv.2 down.0
+        (grind only (auto, down.1)) (grind only (auto, down.1, inv.1)) in
+    (grind only (auto, down.1, known.loop-histogram-test.is), grind only (auto, down.1, inv.1),
+        aligned, grind_qf only (inv.3, down.2), grind_qf only (inv.4, down.3), grind_qf only (inv.5, down.4))

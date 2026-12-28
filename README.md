@@ -1,6 +1,6 @@
 # moq-dev/metrics
 
-A MoQ-native live and historical metrics and structured-events engine, written in [Rattle](https://github.com/kixel-ai/rattle) via [snek](https://github.com/kixel-ai/rattle2).
+A MoQ-native live and historical metrics and structured-events engine, written in [Rattle](https://github.com/kixel-ai/rattle) via [snek](https://github.com/kixel-ai/snek).
 
 ## Why
 

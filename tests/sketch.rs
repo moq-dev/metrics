@@ -210,18 +210,8 @@ fn unknown_delta_bounds_stay_unknown_when_observing_more_data() {
 
 #[test]
 fn from_parts_rejects_negative_zero_thresholds() {
-    assert!(ExpHistogram::from_parts(
-        8,
-        160,
-        finite(-1.0),
-        0,
-        0,
-        &[],
-        0,
-        &[],
-        0,
-        0.0,
-        None,
-        None,
-    ).is_none());
+    assert!(
+        ExpHistogram::from_parts(8, 160, finite(-1.0), 0, 0, &[], 0, &[], 0, 0.0, None, None,)
+            .is_none()
+    );
 }

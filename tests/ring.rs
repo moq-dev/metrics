@@ -22,6 +22,7 @@ fn deduplicates_before_delta_apply_and_tracks_exact_total() {
 #[test]
 fn one_batch_can_carry_multiple_delta_series() {
     let mut ring = HotRing::new(limits(), 19, 20);
+    assert_eq!(ring.begin_delta_batch(7, 11), IngestStatus::Accepted);
     assert_eq!(
         ring.ingest_delta(1, "cdn/a", "bytes", "", 7, 11, 3),
         IngestStatus::Accepted
@@ -30,8 +31,26 @@ fn one_batch_can_carry_multiple_delta_series() {
         ring.ingest_delta(2, "cdn/b", "bytes", "", 7, 11, 4),
         IngestStatus::Accepted
     );
+    assert_eq!(ring.end_delta_batch(7, 11), IngestStatus::Accepted);
     assert_eq!(ring.series_delta_total(0), Some(3));
     assert_eq!(ring.series_delta_total(1), Some(4));
+}
+
+#[test]
+fn histograms_keep_count_and_finite_sum_in_the_point() {
+    let mut ring = HotRing::new(limits(), 23, 24);
+    let sum = Finite::new(2.5).unwrap();
+    assert_eq!(
+        ring.ingest_histogram(1, "cdn/a", "latency", "", 7, sum),
+        IngestStatus::Accepted
+    );
+    assert_eq!(
+        ring.series_kind(0),
+        Some(metrics_ring::StreamKind::Histogram)
+    );
+    assert_eq!(ring.point_kind(0, 0), Some(PointKind::Histogram));
+    assert_eq!(ring.point_value(0, 0), Some(7));
+    assert_eq!(ring.point_aux(0, 0), Some(sum.get().to_bits()));
 }
 
 #[test]
@@ -72,6 +91,25 @@ fn end_marker_clears_series_and_reentry_baselines() {
     );
     assert_eq!(ring.baseline_count(), 2);
     assert_eq!(ring.point_kind(0, 1), Some(PointKind::EndOfSeries));
+}
+
+#[test]
+fn end_series_marks_each_matching_stream_kind() {
+    let mut ring = HotRing::new(limits(), 27, 28);
+    let gauge = Finite::new(1.0).unwrap();
+    assert_eq!(
+        ring.ingest_delta(1, "cdn/a", "same", "", 1, 1, 1),
+        IngestStatus::Accepted
+    );
+    assert_eq!(
+        ring.ingest_gauge(1, "cdn/a", "same", "", gauge),
+        IngestStatus::Accepted
+    );
+    assert_eq!(ring.end_series(2, "cdn/a", "same", ""), IngestStatus::Ended);
+    assert_eq!(ring.series_count(), 2);
+    assert_eq!(ring.series_ended(0), Some(true));
+    assert_eq!(ring.series_ended(1), Some(true));
+    assert_eq!(ring.ended_count(), 2);
 }
 
 #[test]
@@ -117,6 +155,18 @@ fn events_deduplicate_by_emitter_and_sequence() {
     assert_eq!(ring.push_event(2, "cdn/b", 4, 8), IngestStatus::Duplicate);
     assert_eq!(ring.push_event(3, "cdn/b", 5, 8), IngestStatus::Accepted);
     assert_eq!(ring.event_count(), 2);
+}
+
+#[test]
+fn event_cursors_support_incremental_flushes() {
+    let mut ring = HotRing::new(limits(), 25, 26);
+    assert_eq!(ring.push_event(1, "cdn/a", 4, 8), IngestStatus::Accepted);
+    assert_eq!(ring.push_event(2, "cdn/a", 4, 9), IngestStatus::Accepted);
+    assert_eq!(ring.event_cursor(0), Some(0));
+    assert_eq!(ring.event_cursor(1), Some(1));
+    assert_eq!(ring.event_flush_count_after(0), 1);
+    ring.mark_events_flushed(0);
+    assert_eq!(ring.event_flush_count_after(0), 1);
 }
 
 #[test]
@@ -175,6 +225,42 @@ fn nested_prefix_overflow_preserves_deeper_parent_and_event_payload_is_readable(
 }
 
 #[test]
+fn child_caps_are_scoped_to_the_parent_and_count_unique_children() {
+    let mut ring = HotRing::new(Limits::new(8, 2, 16, 8192, 8, 8, 8).unwrap(), 21, 22);
+    assert_eq!(
+        ring.ingest_delta(1, "a/x", "bytes", "", 1, 1, 1),
+        IngestStatus::Accepted
+    );
+    assert_eq!(
+        ring.ingest_delta(2, "a/x", "requests", "", 1, 2, 1),
+        IngestStatus::Accepted
+    );
+    assert_eq!(
+        ring.ingest_delta(3, "b/y", "bytes", "", 1, 3, 1),
+        IngestStatus::Accepted
+    );
+    assert_eq!(
+        ring.ingest_delta(4, "c/z", "bytes", "", 1, 4, 1),
+        IngestStatus::Accepted
+    );
+    assert_eq!(ring.series_overflow(3), Some(false));
+}
+
+#[test]
+fn total_series_limit_allows_the_configured_final_slot() {
+    let mut ring = HotRing::new(Limits::new(8, 8, 2, 4096, 8, 8, 8).unwrap(), 29, 30);
+    assert_eq!(
+        ring.ingest_delta(1, "a/x", "bytes", "", 1, 1, 1),
+        IngestStatus::Accepted
+    );
+    assert_eq!(
+        ring.ingest_delta(2, "b/y", "bytes", "", 1, 2, 1),
+        IngestStatus::Accepted
+    );
+    assert_eq!(ring.series_count(), 2);
+}
+
+#[test]
 fn idle_series_eviction_rebaselines_cumulative_streams() {
     let limits = Limits::new(8, 8, 8, 4096, 8, 8, 8)
         .unwrap()
@@ -184,6 +270,7 @@ fn idle_series_eviction_rebaselines_cumulative_streams() {
         ring.ingest_cumulative(1, "cdn/a", "requests", "", Some(1), 10),
         IngestStatus::Baseline
     );
+    ring.evict_idle(20);
     assert_eq!(
         ring.ingest_cumulative(20, "cdn/a", "requests", "", Some(1), 100),
         IngestStatus::Baseline

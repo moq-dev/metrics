@@ -5,7 +5,7 @@ use crate::table::{HotRing, Series};
 
 impl HotRing {
     #[partial]
-    pub(crate) fn append_point(&mut self, series: usize, timestamp_ms: u64, value: u64, kind: PointKind) -> bool {
+    pub(crate) fn append_point(&mut self, series: usize, timestamp_ms: u64, value: u64, kind: PointKind, aux: u64) -> bool {
         let Some(_) = self.series.get(series) else { return false; };
         while self.memory_bytes().saturating_add(POINT_BYTES as u64) > self.limits.max_ring_bytes {
             if !self.remove_oldest_point() { return false; }
@@ -22,7 +22,7 @@ impl HotRing {
             self.evicted_points = self.evicted_points.saturating_add(1);
             self.ring_bytes = self.ring_bytes.saturating_sub(POINT_BYTES as u64);
         }
-        let point = Point { timestamp_ms, value, kind, cursor: self.next_cursor };
+        let point = Point { timestamp_ms, value, kind, cursor: self.next_cursor, aux };
         self.next_cursor = self.next_cursor.saturating_add(1);
         let Some(current) = self.series.get_mut(series) else { return false; };
         if current.points.try_push(point).is_err() { return false; }
@@ -31,7 +31,7 @@ impl HotRing {
     }
 
     #[partial]
-    fn remove_oldest_point(&mut self) -> bool {
+    pub(crate) fn remove_oldest_point(&mut self) -> bool {
         let mut found = false;
         let mut found_series = 0usize;
         let mut found_cursor = u64::MAX;
@@ -47,8 +47,9 @@ impl HotRing {
             series.points.remove(0);
             self.evicted_points = self.evicted_points.saturating_add(1);
             self.ring_bytes = self.ring_bytes.saturating_sub(POINT_BYTES as u64);
+            return true;
         }
-        found
+        false
     }
 
     #[partial]
@@ -65,6 +66,9 @@ impl HotRing {
             let mut index = 0usize;
             while index < self.events.len() {
                 if self.events.get(index).map(|event| event.scope.as_str() == scope).unwrap_or(false) {
+                    if let Some(event) = self.events.get(index) {
+                        if self.event_flushed_cursor.map(|cursor| event.cursor > cursor).unwrap_or(true) { self.unflushed_event_evictions = self.unflushed_event_evictions.saturating_add(1); }
+                    }
                     self.events.remove(index);
                     scope_events = scope_events.saturating_sub(1);
                     removed = true;
@@ -77,14 +81,20 @@ impl HotRing {
         let total_limit = (self.limits.max_events as usize).saturating_mul(MAX_EVENT_SCOPES);
         while self.events.len() >= total_limit {
             if self.events.is_empty() { break; }
+            if let Some(event) = self.events.first() {
+                if self.event_flushed_cursor.map(|cursor| event.cursor > cursor).unwrap_or(true) { self.unflushed_event_evictions = self.unflushed_event_evictions.saturating_add(1); }
+            }
             self.events.remove(0);
         }
         let Some(owned_scope) = crate::model::own_text(scope) else { return false; };
         let Some(owned_kind) = crate::model::own_text(kind) else { return false; };
         let Some(owned_labels) = crate::model::own_text(labels) else { return false; };
         let Some(owned_payload) = crate::model::own_text(payload) else { return false; };
-        if self.memory_bytes().saturating_add((scope.len() as u64).saturating_add(kind.len() as u64).saturating_add(labels.len() as u64).saturating_add(payload.len() as u64).saturating_add(64)) > self.limits.max_ring_bytes { return false; }
-        self.events.try_push(EventRecord { timestamp_ms, seq, emitter_id, scope_tag, scope: owned_scope, kind: owned_kind, labels: owned_labels, payload: owned_payload }).is_ok()
+        let event_bytes = (scope.len() as u64).saturating_add(kind.len() as u64).saturating_add(labels.len() as u64).saturating_add(payload.len() as u64).saturating_add(64);
+        if self.memory_bytes().saturating_add(event_bytes) > self.limits.max_ring_bytes { return false; }
+        let cursor = self.next_event_cursor;
+        self.next_event_cursor = self.next_event_cursor.saturating_add(1);
+        self.events.try_push(EventRecord { timestamp_ms, seq, emitter_id, scope_tag, scope: owned_scope, kind: owned_kind, labels: owned_labels, payload: owned_payload, cursor }).is_ok()
     }
 
     pub fn sample_count(&self) -> u64 {
@@ -114,6 +124,13 @@ impl HotRing {
         total
     }
 
+    pub fn event_cursor(&self, index: u32) -> Option<u64> { Some(self.events.get(index as usize)?.cursor) }
+    pub fn event_flush_count_after(&self, cursor: u64) -> u64 {
+        let mut total = 0u64;
+        for event in &self.events { if event.cursor > cursor { total = total.saturating_add(1); } }
+        total
+    }
+
     pub fn flush_point_cursor(&self, series: u32, point: u32) -> Option<u64> {
         Some(self.series.get(series as usize)?.points.get(point as usize)?.cursor)
     }
@@ -124,6 +141,10 @@ impl HotRing {
 
     pub fn point_value(&self, series: u32, point: u32) -> Option<u64> {
         Some(self.series.get(series as usize)?.points.get(point as usize)?.value)
+    }
+
+    pub fn point_aux(&self, series: u32, point: u32) -> Option<u64> {
+        Some(self.series.get(series as usize)?.points.get(point as usize)?.aux)
     }
 
     pub fn point_kind(&self, series: u32, point: u32) -> Option<PointKind> {

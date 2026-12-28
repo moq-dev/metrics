@@ -7,19 +7,24 @@ and event is stored in a bounded vector. A seeded tag is used before string
 comparison, so a peer cannot choose the fixed hash seed used by an ordinary
 map.
 
-Delta ingestion remembers `(emitter_id, batch_id)` before applying a value.
+Delta ingestion can reserve a whole `(emitter_id, batch_id)` envelope before
+applying any of its series values, so retries cannot double-apply a batch.
+The single-value API also remembers the pair before accepting a later retry.
 When a scope or path child reaches a configured limit, Delta values go to an
 internal `.overflow` series and retain their exact sum. Cumulative values
 are refused at the same boundary and increment `cardinality_dropped` and
 `cumulative_dropped`. Cumulative samples with an unknown start, a new start,
 or a series that returned after `EndOfSeries` first create a baseline point.
 An explicit start change or decrease creates a reset point. `EndOfSeries` is a
-separate point kind and marks the series ended immediately.
+separate point kind and marks every matching stream kind ended immediately.
+Histogram points retain a finite sum in their auxiliary field alongside the
+observation count.
 
 The point window is a bounded FIFO ring per series with a global byte ceiling.
-Point cursors let a block writer ask for records after a flush cursor, and
-unflushed eviction is counted explicitly. Events carry a bounded payload,
-deduplicate by `(emitter_id, seq)`, and enforce per-scope and global windows.
+Point and event cursors let a block writer ask for records after a flush cursor,
+and unflushed eviction is counted explicitly. Events carry bounded kind, label,
+and payload fields, deduplicate by `(emitter_id, seq)`, and enforce per-scope
+and global windows.
 
 <!-- proven -->
 | Claim | How we know |

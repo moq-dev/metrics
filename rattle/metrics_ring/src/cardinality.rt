@@ -30,7 +30,7 @@ impl SeededState {
         tag ^= (scope.len() as u64).rotate_left(31);
         tag ^= (metric.len() as u64).rotate_left(37);
         tag ^= (labels.len() as u64).rotate_left(43);
-        tag ^= match kind { StreamKind::Delta => 0x11, StreamKind::Cumulative => 0x22, StreamKind::Gauge => 0x33 };
+        tag ^= match kind { StreamKind::Delta => 0x11, StreamKind::Cumulative => 0x22, StreamKind::Gauge => 0x33, StreamKind::Histogram => 0x44 };
         if overflow { tag ^= 0x44; }
         tag
     }
@@ -101,6 +101,19 @@ pub fn overflow_labels(series: &[Series], scope: &str, metric: &str, labels: &st
     if distinct < MAX_OVERFLOW_LABELS { super::model::own_text(labels) } else { super::model::own_text("__other__") }
 }
 
+pub fn overflow_metric_count(series: &[Series], scope: &str) -> u32 {
+    let mut count = 0u32;
+    for (index, existing) in series.iter().enumerate() {
+        if !existing.overflow || existing.scope.as_str() != scope { continue; }
+        let mut first = true;
+        for prior in series.iter().take(index) {
+            if prior.overflow && prior.scope.as_str() == scope && prior.metric.as_str() == existing.metric.as_str() { first = false; }
+        }
+        if first { count = count.saturating_add(1); }
+    }
+    count
+}
+
 pub fn scope_series_count(series: &[Series], scope: &str) -> u32 {
     let mut count = 0u32;
     for it in series { if it.scope.as_str() == scope && !it.overflow { count = count.saturating_add(1); } }
@@ -109,6 +122,7 @@ pub fn scope_series_count(series: &[Series], scope: &str) -> u32 {
 
 fn child_scope<'a>(scope: &'a str, parent: &str) -> Option<&'a str> {
     let prefix_len = parent.len().checked_add(1)?;
+    if scope.get(..parent.len())? != parent || !scope.get(parent.len()..)?.starts_with('/') { return None; }
     let rest = scope.get(prefix_len..)?;
     Some(rest.split_once('/').map(|parts| parts.0).unwrap_or(rest))
 }
@@ -119,14 +133,14 @@ fn has_child(series: &[Series], parent: &str, child: &str) -> bool {
 
 fn child_count(series: &[Series], parent: &str) -> u32 {
     let mut count = 0u32;
-    for existing in series {
+    for (existing_index, existing) in series.iter().enumerate() {
         if existing.overflow { continue; }
         let Some(child) = child_scope(existing.scope.as_str(), parent) else { continue; };
         let mut first = true;
-        for prior in series {
+        for prior in series.iter().take(existing_index) {
             if prior.overflow { continue; }
             if let Some(prior_child) = child_scope(prior.scope.as_str(), parent) {
-                if prior_child == child && prior.scope.as_str() < existing.scope.as_str() { first = false; }
+                if prior_child == child { first = false; }
             }
         }
         if first { count = count.saturating_add(1); }
@@ -163,6 +177,6 @@ pub fn key(scope: &str, metric: &str, labels: &str, kind: StreamKind, overflow: 
     out.try_push_str(labels).ok()?;
     out.try_push('|').ok()?;
     out.try_push(if overflow { '1' } else { '0' }).ok()?;
-    out.try_push(match kind { StreamKind::Delta => 'd', StreamKind::Cumulative => 'c', StreamKind::Gauge => 'g' }).ok()?;
+    out.try_push(match kind { StreamKind::Delta => 'd', StreamKind::Cumulative => 'c', StreamKind::Gauge => 'g', StreamKind::Histogram => 'h' }).ok()?;
     Some(out)
 }

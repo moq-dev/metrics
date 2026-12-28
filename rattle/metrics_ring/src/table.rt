@@ -49,6 +49,8 @@ pub struct HotRing {
     pub(crate) series: Vec<Series>,
     pub(crate) events: Vec<EventRecord>,
     pub(crate) dedup: Vec<DedupEntry>,
+    pub(crate) open_delta_emitter: Option<u64>,
+    pub(crate) open_delta_batch: Option<u64>,
     pub(crate) next_cursor: u64,
     pub(crate) ring_bytes: u64,
     pub(crate) cardinality_dropped: u64,
@@ -64,6 +66,10 @@ pub struct HotRing {
     pub(crate) evicted_series: u64,
     pub(crate) flushed_cursor: Option<u64>,
     pub(crate) unflushed_evictions: u64,
+    pub(crate) events_dropped: u64,
+    pub(crate) next_event_cursor: u64,
+    pub(crate) event_flushed_cursor: Option<u64>,
+    pub(crate) unflushed_event_evictions: u64,
 }
 
 impl HotRing {
@@ -74,6 +80,8 @@ impl HotRing {
             series: Vec::new(),
             events: Vec::new(),
             dedup: Vec::new(),
+            open_delta_emitter: None,
+            open_delta_batch: None,
             next_cursor: 0,
             ring_bytes: 0,
             cardinality_dropped: 0,
@@ -89,6 +97,10 @@ impl HotRing {
             evicted_series: 0,
             flushed_cursor: None,
             unflushed_evictions: 0,
+            events_dropped: 0,
+            next_event_cursor: 0,
+            event_flushed_cursor: None,
+            unflushed_event_evictions: 0,
         }
     }
 
@@ -100,7 +112,7 @@ impl HotRing {
     }
 
     #[partial]
-    fn evict_stale(&mut self, timestamp_ms: u64) {
+    pub fn evict_idle(&mut self, timestamp_ms: u64) {
         let ttl = self.limits.idle_ttl_ms;
         if ttl == 0 { return; }
         let mut index = 0usize;
@@ -112,6 +124,12 @@ impl HotRing {
             if stale {
                 if let Some(series) = self.series.get(index) {
                     self.ring_bytes = self.ring_bytes.saturating_sub((series.points.len() as u64).saturating_mul(crate::model::POINT_BYTES as u64));
+                    for point in &series.points {
+                        if self.flushed_cursor.map(|cursor| point.cursor > cursor).unwrap_or(true) {
+                            self.evicted_points = self.evicted_points.saturating_add(1);
+                            self.unflushed_evictions = self.unflushed_evictions.saturating_add(1);
+                        }
+                    }
                 }
                 self.series.remove(index);
                 self.evicted_series = self.evicted_series.saturating_add(1);
@@ -121,6 +139,7 @@ impl HotRing {
         }
     }
 
+    #[partial]
     fn add_series(&mut self, scope: &str, metric: &str, labels: &str, kind: StreamKind, overflow: bool) -> Option<usize> {
         let key = cardinality::key(scope, metric, labels, kind, overflow)?;
         let tag = self.seeds.identity_tag(scope, metric, labels, kind, overflow);
@@ -129,6 +148,9 @@ impl HotRing {
         }
         if self.series.len() >= self.limits.max_total_series as usize { return None; }
         let identity_bytes = (scope.len() as u64).saturating_add(metric.len() as u64).saturating_add(labels.len() as u64).saturating_add(key.len() as u64).saturating_add(96);
+        while self.memory_bytes().saturating_add(POINT_BYTES as u64) > self.limits.max_ring_bytes {
+            if !self.remove_oldest_point() { return None; }
+        }
         if self.memory_bytes().saturating_add(identity_bytes) > self.limits.max_ring_bytes { return None; }
         let series = Series::new(key, scope, metric, labels, tag, kind, overflow)?;
         self.series.try_push(series).ok()?;
@@ -136,19 +158,26 @@ impl HotRing {
     }
 
     #[partial]
-    fn seen_batch(&self, emitter_id: u64, batch_id: u64, series_tag: u64) -> bool {
+    fn seen_batch(&self, emitter_id: u64, batch_id: u64) -> bool {
         for entry in &self.dedup {
-            if entry.emitter_id == emitter_id && entry.batch_id == batch_id && entry.series_tag == series_tag { return true; }
+            if entry.emitter_id == emitter_id && entry.batch_id == batch_id { return true; }
         }
         false
     }
 
     #[partial]
-    fn remember_batch(&mut self, emitter_id: u64, batch_id: u64, series_tag: u64) -> bool {
+    fn remember_batch(&mut self, emitter_id: u64, batch_id: u64) -> bool {
         let mut emitter_entries = 0u32;
-        for entry in &self.dedup {
+        let mut distinct_emitters = 0u32;
+        for (entry_index, entry) in self.dedup.iter().enumerate() {
             if entry.emitter_id == emitter_id { emitter_entries = emitter_entries.saturating_add(1); }
+            let mut first = true;
+            for prior in self.dedup.iter().take(entry_index) {
+                if prior.emitter_id == entry.emitter_id { first = false; }
+            }
+            if first { distinct_emitters = distinct_emitters.saturating_add(1); }
         }
+        if emitter_entries == 0 && distinct_emitters >= MAX_DEDUP_EMITTERS as u32 { return false; }
         while emitter_entries >= self.limits.max_dedup_batches {
             let mut removed = false;
             let mut index = 0usize;
@@ -163,12 +192,7 @@ impl HotRing {
             }
             if !removed { break; }
         }
-        let total_limit = (self.limits.max_dedup_batches as usize).saturating_mul(MAX_DEDUP_EMITTERS);
-        while self.dedup.len() >= total_limit {
-            if self.dedup.is_empty() { break; }
-            self.dedup.remove(0);
-        }
-        self.dedup.try_push(DedupEntry { emitter_id, batch_id, series_tag }).is_ok()
+        self.dedup.try_push(DedupEntry { emitter_id, batch_id }).is_ok()
     }
 
     #[partial]
@@ -186,7 +210,7 @@ impl HotRing {
             if kind == StreamKind::Cumulative { return None; }
             return Some((overflow, true));
         }
-        if self.series.len().saturating_add(1) >= self.limits.max_total_series as usize {
+        if self.series.len().saturating_add(1) > self.limits.max_total_series as usize {
             if kind == StreamKind::Cumulative { return None; }
             let Some((parent, _)) = scope.rsplit_once('/') else { return Some((own_text(".overflow")?, true)); };
             let mut out = own_text(parent)?;
@@ -198,11 +222,37 @@ impl HotRing {
 
     /// Ingests one Delta value. The batch identity is checked before any folding or addition.
     #[partial]
+    pub fn begin_delta_batch(&mut self, emitter_id: u64, batch_id: u64) -> IngestStatus {
+        if self.open_delta_emitter.is_some() { return IngestStatus::Dropped; }
+        if self.seen_batch(emitter_id, batch_id) {
+            self.duplicate_batches = self.duplicate_batches.saturating_add(1);
+            return IngestStatus::Duplicate;
+        }
+        if !self.remember_batch(emitter_id, batch_id) { return IngestStatus::Dropped; }
+        self.open_delta_emitter = Some(emitter_id);
+        self.open_delta_batch = Some(batch_id);
+        IngestStatus::Accepted
+    }
+
+    #[partial]
+    pub fn end_delta_batch(&mut self, emitter_id: u64, batch_id: u64) -> IngestStatus {
+        if self.open_delta_emitter != Some(emitter_id) || self.open_delta_batch != Some(batch_id) { return IngestStatus::Invalid; }
+        self.open_delta_emitter = None;
+        self.open_delta_batch = None;
+        IngestStatus::Accepted
+    }
+
+    /// Ingests one Delta value. The batch identity is checked before any folding or addition.
+    #[partial]
     pub fn ingest_delta(&mut self, timestamp_ms: u64, scope: &str, metric: &str, labels: &str, emitter_id: u64, batch_id: u64, value: u64) -> IngestStatus {
         if !cardinality::valid_identity(scope, metric, labels) { return IngestStatus::Invalid; }
-        self.evict_stale(timestamp_ms);
-        let dedup_tag = self.seeds.identity_tag(scope, metric, labels, StreamKind::Delta, false);
-        if self.seen_batch(emitter_id, batch_id, dedup_tag) {
+        if self.open_delta_emitter != Some(emitter_id) || self.open_delta_batch != Some(batch_id) {
+            if self.seen_batch(emitter_id, batch_id) {
+                self.duplicate_batches = self.duplicate_batches.saturating_add(1);
+                return IngestStatus::Duplicate;
+            }
+        }
+        if self.seen_batch(emitter_id, batch_id) && self.open_delta_emitter != Some(emitter_id) {
             self.duplicate_batches = self.duplicate_batches.saturating_add(1);
             return IngestStatus::Duplicate;
         }
@@ -211,14 +261,15 @@ impl HotRing {
             self.delta_dropped = self.delta_dropped.saturating_add(1);
             return IngestStatus::Dropped;
         };
-        let Some(routed_labels) = cardinality::overflow_labels(&self.series, route_scope.as_str(), metric, labels) else { return IngestStatus::Dropped; };
-        let Some(index) = self.add_series(route_scope.as_str(), metric, routed_labels.as_str(), StreamKind::Delta, overflow) else {
+        let routed_metric = if overflow && cardinality::overflow_metric_count(&self.series, route_scope.as_str()) >= MAX_OVERFLOW_METRICS { "__other__" } else { metric };
+        let Some(routed_labels) = cardinality::overflow_labels(&self.series, route_scope.as_str(), routed_metric, labels) else { return IngestStatus::Dropped; };
+        let Some(index) = self.add_series(route_scope.as_str(), routed_metric, routed_labels.as_str(), StreamKind::Delta, overflow) else {
             self.cardinality_dropped = self.cardinality_dropped.saturating_add(1);
             self.delta_dropped = self.delta_dropped.saturating_add(1);
             return IngestStatus::Dropped;
         };
         let Some(series) = self.series.get(index) else { return IngestStatus::Dropped; };
-        if series.delta_total.checked_add(value).is_none() || !self.append_point(index, timestamp_ms, value, PointKind::Delta) {
+        if series.delta_total.checked_add(value).is_none() || !self.append_point(index, timestamp_ms, value, PointKind::Delta, 0) {
             self.delta_dropped = self.delta_dropped.saturating_add(1);
             return IngestStatus::Dropped;
         }
@@ -226,7 +277,7 @@ impl HotRing {
         series.ended = false;
         series.last_timestamp_ms = Some(timestamp_ms);
         series.delta_total = series.delta_total.saturating_add(value);
-        let _ = self.remember_batch(emitter_id, batch_id, dedup_tag);
+        if self.open_delta_emitter != Some(emitter_id) || self.open_delta_batch != Some(batch_id) { let _ = self.remember_batch(emitter_id, batch_id); }
         if overflow { self.folded_count = self.folded_count.saturating_add(1); IngestStatus::Folded } else { IngestStatus::Accepted }
     }
 
@@ -234,7 +285,6 @@ impl HotRing {
     #[partial]
     pub fn ingest_cumulative(&mut self, timestamp_ms: u64, scope: &str, metric: &str, labels: &str, start_ms: Option<u64>, value: u64) -> IngestStatus {
         if !cardinality::valid_identity(scope, metric, labels) { return IngestStatus::Invalid; }
-        self.evict_stale(timestamp_ms);
         let Some((route_scope, overflow)) = self.route(scope, metric, labels, StreamKind::Cumulative) else {
             self.cardinality_dropped = self.cardinality_dropped.saturating_add(1);
             self.cumulative_dropped = self.cumulative_dropped.saturating_add(1);
@@ -250,6 +300,14 @@ impl HotRing {
             self.cumulative_dropped = self.cumulative_dropped.saturating_add(1);
             return IngestStatus::Dropped;
         };
+        let Some(previous_series) = self.series.get(index) else { return IngestStatus::Dropped; };
+        let old_last_start_ms = previous_series.last_start_ms;
+        let old_last_value = previous_series.last_value;
+        let old_last_timestamp_ms = previous_series.last_timestamp_ms;
+        let old_has_baseline = previous_series.has_baseline;
+        let old_ended = previous_series.ended;
+        let old_baseline_count = self.baseline_count;
+        let old_reset_count = self.reset_count;
         let Some(series) = self.series.get_mut(index) else { return IngestStatus::Dropped; };
         if let Some(previous_time) = series.last_timestamp_ms {
             if timestamp_ms < previous_time {
@@ -302,14 +360,23 @@ impl HotRing {
             series.last_value = value;
             status = IngestStatus::Accepted;
         }
-        if !self.append_point(index, timestamp_ms, point_value, point_kind) { return IngestStatus::Dropped; }
+        if !self.append_point(index, timestamp_ms, point_value, point_kind, 0) {
+            let Some(series) = self.series.get_mut(index) else { return IngestStatus::Dropped; };
+            series.last_start_ms = old_last_start_ms;
+            series.last_value = old_last_value;
+            series.last_timestamp_ms = old_last_timestamp_ms;
+            series.has_baseline = old_has_baseline;
+            series.ended = old_ended;
+            self.baseline_count = old_baseline_count;
+            self.reset_count = old_reset_count;
+            return IngestStatus::Dropped;
+        }
         status
     }
 
     #[partial]
     pub fn ingest_gauge(&mut self, timestamp_ms: u64, scope: &str, metric: &str, labels: &str, value: Finite) -> IngestStatus {
         if !cardinality::valid_identity(scope, metric, labels) { return IngestStatus::Invalid; }
-        self.evict_stale(timestamp_ms);
         let Some((route_scope, overflow)) = self.route(scope, metric, labels, StreamKind::Gauge) else {
             self.cardinality_dropped = self.cardinality_dropped.saturating_add(1);
             return IngestStatus::Dropped;
@@ -322,7 +389,26 @@ impl HotRing {
             self.cardinality_dropped = self.cardinality_dropped.saturating_add(1);
             return IngestStatus::Dropped;
         };
-        if !self.append_point(index, timestamp_ms, value.bits(), PointKind::Gauge) { return IngestStatus::Dropped; }
+        if !self.append_point(index, timestamp_ms, value.bits(), PointKind::Gauge, 0) { return IngestStatus::Dropped; }
+        let Some(series) = self.series.get_mut(index) else { return IngestStatus::Dropped; };
+        series.ended = false;
+        series.last_timestamp_ms = Some(timestamp_ms);
+        IngestStatus::Accepted
+    }
+
+    #[partial]
+    pub fn ingest_histogram(&mut self, timestamp_ms: u64, scope: &str, metric: &str, labels: &str, count: u64, sum: Finite) -> IngestStatus {
+        if !cardinality::valid_identity(scope, metric, labels) { return IngestStatus::Invalid; }
+        let Some((route_scope, overflow)) = self.route(scope, metric, labels, StreamKind::Histogram) else {
+            self.cardinality_dropped = self.cardinality_dropped.saturating_add(1);
+            return IngestStatus::Dropped;
+        };
+        if overflow { self.cardinality_dropped = self.cardinality_dropped.saturating_add(1); return IngestStatus::Dropped; }
+        let Some(index) = self.add_series(route_scope.as_str(), metric, labels, StreamKind::Histogram, false) else {
+            self.cardinality_dropped = self.cardinality_dropped.saturating_add(1);
+            return IngestStatus::Dropped;
+        };
+        if !self.append_point(index, timestamp_ms, count, PointKind::Histogram, sum.bits()) { return IngestStatus::Dropped; }
         let Some(series) = self.series.get_mut(index) else { return IngestStatus::Dropped; };
         series.ended = false;
         series.last_timestamp_ms = Some(timestamp_ms);
@@ -331,16 +417,26 @@ impl HotRing {
 
     #[partial]
     pub fn end_series(&mut self, timestamp_ms: u64, scope: &str, metric: &str, labels: &str) -> IngestStatus {
-        let mut found = None;
-        for (index, series) in self.series.iter().enumerate() {
-            if series.scope.as_str() == scope && series.metric.as_str() == metric && series.labels.as_str() == labels { found = Some(index); break; }
+        let mut found = false;
+        let mut ending = 0u64;
+        for series in &self.series {
+            if series.scope.as_str() != scope || series.metric.as_str() != metric || series.labels.as_str() != labels { continue; }
+            found = true;
+            if !series.ended { ending = ending.saturating_add(1); }
         }
-        let Some(index) = found else { return IngestStatus::Invalid; };
-        let Some(series) = self.series.get_mut(index) else { return IngestStatus::Invalid; };
-        if series.ended { return IngestStatus::Ended; }
-        series.ended = true;
-        if !self.append_point(index, timestamp_ms, 0, PointKind::EndOfSeries) { return IngestStatus::Dropped; }
-        self.ended_count = self.ended_count.saturating_add(1);
+        if !found { return IngestStatus::Invalid; }
+        if ending == 0 { return IngestStatus::Ended; }
+        let mut index = 0usize;
+        while index < self.series.len() {
+            let matches = self.series.get(index).map(|series| series.scope.as_str() == scope && series.metric.as_str() == metric && series.labels.as_str() == labels && !series.ended).unwrap_or(false);
+            if matches {
+                if !self.append_point(index, timestamp_ms, 0, PointKind::EndOfSeries, 0) { return IngestStatus::Dropped; }
+                let Some(series) = self.series.get_mut(index) else { return IngestStatus::Dropped; };
+                series.ended = true;
+                self.ended_count = self.ended_count.saturating_add(1);
+            }
+            index = index.saturating_add(1);
+        }
         IngestStatus::Ended
     }
 
@@ -364,7 +460,7 @@ impl HotRing {
         for event in &self.events {
             if event.seq == seq && event.emitter_id == emitter_id { return IngestStatus::Duplicate; }
         }
-        if self.append_event(timestamp_ms, scope, emitter_id, seq, tag, kind, labels, payload) { IngestStatus::Accepted } else { IngestStatus::Dropped }
+        if self.append_event(timestamp_ms, scope, emitter_id, seq, tag, kind, labels, payload) { IngestStatus::Accepted } else { self.events_dropped = self.events_dropped.saturating_add(1); IngestStatus::Dropped }
     }
 
     #[partial]
@@ -412,6 +508,9 @@ impl HotRing {
     pub fn out_of_order_dropped(&self) -> u64 { self.out_of_order_dropped }
     pub fn evicted_series(&self) -> u64 { self.evicted_series }
     pub fn unflushed_evictions(&self) -> u64 { self.unflushed_evictions }
+    pub fn events_dropped(&self) -> u64 { self.events_dropped }
+    pub fn unflushed_event_evictions(&self) -> u64 { self.unflushed_event_evictions }
+    pub fn mark_events_flushed(&mut self, cursor: u64) { if self.event_flushed_cursor.map(|current| cursor > current).unwrap_or(true) { self.event_flushed_cursor = Some(cursor); } }
     pub fn mark_flushed(&mut self, cursor: u64) {
         if self.flushed_cursor.map(|current| cursor > current).unwrap_or(true) { self.flushed_cursor = Some(cursor); }
     }

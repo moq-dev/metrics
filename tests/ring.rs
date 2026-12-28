@@ -165,10 +165,12 @@ fn nested_prefix_overflow_preserves_deeper_parent_and_event_payload_is_readable(
     );
     assert_eq!(ring.series_labels(2), Some("region=north"));
     assert_eq!(
-        ring.push_event_with_payload(3, "cdn/a", 9, 4, "joined"),
+        ring.push_event_full(3, "cdn/a", 9, 4, "joined", "region=west", "payload"),
         IngestStatus::Accepted
     );
-    assert_eq!(ring.event_payload(0), Some("joined"));
+    assert_eq!(ring.event_kind(0), Some("joined"));
+    assert_eq!(ring.event_labels(0), Some("region=west"));
+    assert_eq!(ring.event_payload(0), Some("payload"));
     assert_eq!(ring.event_scope(0), Some("cdn/a"));
 }
 

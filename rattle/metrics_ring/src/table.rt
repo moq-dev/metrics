@@ -346,18 +346,25 @@ impl HotRing {
 
     #[partial]
     pub fn push_event(&mut self, timestamp_ms: u64, scope: &str, emitter_id: u64, seq: u64) -> IngestStatus {
-        self.push_event_with_payload(timestamp_ms, scope, emitter_id, seq, "")
+        self.push_event_full(timestamp_ms, scope, emitter_id, seq, "", "", "")
     }
 
     #[partial]
     pub fn push_event_with_payload(&mut self, timestamp_ms: u64, scope: &str, emitter_id: u64, seq: u64, payload: &str) -> IngestStatus {
+        self.push_event_full(timestamp_ms, scope, emitter_id, seq, "", "", payload)
+    }
+
+    #[partial]
+    pub fn push_event_full(&mut self, timestamp_ms: u64, scope: &str, emitter_id: u64, seq: u64, kind: &str, labels: &str, payload: &str) -> IngestStatus {
         if !valid_scope(scope) { return IngestStatus::Invalid; }
+        if !kind.is_empty() && !valid_text(kind, MAX_TEXT_BYTES) { return IngestStatus::Invalid; }
+        if labels.len() > MAX_LABEL_BYTES || labels.chars().any(|it| it.is_control()) { return IngestStatus::Invalid; }
         if payload.len() > MAX_EVENT_BYTES || payload.chars().any(|it| it.is_control()) { return IngestStatus::Invalid; }
         let tag = self.seeds.tag(scope);
         for event in &self.events {
             if event.seq == seq && event.emitter_id == emitter_id { return IngestStatus::Duplicate; }
         }
-        if self.append_event(timestamp_ms, scope, emitter_id, seq, tag, payload) { IngestStatus::Accepted } else { IngestStatus::Dropped }
+        if self.append_event(timestamp_ms, scope, emitter_id, seq, tag, kind, labels, payload) { IngestStatus::Accepted } else { IngestStatus::Dropped }
     }
 
     #[partial]
@@ -389,7 +396,7 @@ impl HotRing {
             total = total.saturating_add((series.scope.len() as u64).saturating_add(series.metric.len() as u64).saturating_add(series.labels.len() as u64).saturating_add(series.key.len() as u64).saturating_add(96));
         }
         for event in &self.events {
-            total = total.saturating_add((event.scope.len() as u64).saturating_add(event.payload.len() as u64).saturating_add(64));
+            total = total.saturating_add((event.scope.len() as u64).saturating_add(event.kind.len() as u64).saturating_add(event.labels.len() as u64).saturating_add(event.payload.len() as u64).saturating_add(64));
         }
         total.saturating_add((self.dedup.len() as u64).saturating_mul(24))
     }
@@ -411,6 +418,8 @@ impl HotRing {
 
     pub fn event_timestamp_ms(&self, index: u32) -> Option<u64> { Some(self.events.get(index as usize)?.timestamp_ms) }
     pub fn event_scope(&self, index: u32) -> Option<&str> { Some(self.events.get(index as usize)?.scope.as_str()) }
+    pub fn event_kind(&self, index: u32) -> Option<&str> { Some(self.events.get(index as usize)?.kind.as_str()) }
+    pub fn event_labels(&self, index: u32) -> Option<&str> { Some(self.events.get(index as usize)?.labels.as_str()) }
     pub fn event_payload(&self, index: u32) -> Option<&str> { Some(self.events.get(index as usize)?.payload.as_str()) }
     pub fn event_emitter_id(&self, index: u32) -> Option<u64> { Some(self.events.get(index as usize)?.emitter_id) }
     pub fn event_seq(&self, index: u32) -> Option<u64> { Some(self.events.get(index as usize)?.seq) }

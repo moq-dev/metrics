@@ -4,7 +4,7 @@
 
 Ship `rattle/metrics_wire`: the proven, zero-panic Rattle core defining the canonical metrics and structured-events schema (`Scope`, `Labels`, `Counter`, `Gauge`, `ExpHistogram`, `Event`, `Temporality`) and a compact binary columnar batch codec that round-trips cleanly, rejects hostile or unbounded inputs without panicking or aborting on OOM, and compiles via `mir2rs` and `snek js` for both Rust and browsers.
 
-Non-goals: exponential histogram math/merging (owned by `/quest/m0/histogram-and-sketches.md`), network framing (`kixel-net` `PUBLISH`), or on-disk storage blocks (`/quest/m2/block-codec-and-index.md`).
+Non-goals: exponential histogram math/merging (owned by `rattle/metrics_sketch`), network framing (`kixel-net` `PUBLISH`), or on-disk storage blocks (`/quest/m2/block-codec-and-index.md`).
 
 ## Plan
 
@@ -29,7 +29,6 @@ Non-goals: exponential histogram math/merging (owned by `/quest/m0/histogram-and
 
 ## Related
 
-- [Proven base-2 exponential histograms and quantile sketches (metrics_sketch)](/quest/m0/histogram-and-sketches.md) - shares the wire representation of `ExpHistogram`
 - [Proven hot ring and per-prefix cardinality bounds (metrics_ring)](/quest/m1/hot-ring-and-cardinality.md) - primary consumer of decoded batches
 
 ## Hosts

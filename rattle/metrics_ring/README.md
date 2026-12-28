@@ -49,4 +49,4 @@ An integer total is exact or the sample is refused whole. A histogram's counts a
 | A retry of a batch changes nothing, and Rust, WasmGC and LLVM wasm32 answer as Rattle's interpreter does. | **Tested** on [recorded scripts](mir/cases.txt) in Rust and [Node.js](../../tests/ring.mjs). |
 <!-- /proven -->
 
-[Theorems for conservation and the bounds](https://github.com/moq-dev/metrics/issues/) are a follow-up. The proof ends at the MIR: translations, allocators and JavaScript engines are tested. That the caller's keys are random and secret is an assumption. The crate has no foreign functions, clock, network or storage.
+[Theorems for conservation and the bounds](https://github.com/moq-dev/metrics/issues/16) are a follow-up. The proof ends at the MIR: translations, allocators and JavaScript engines are tested. That the caller's keys are random and secret is an assumption. The crate has no foreign functions, clock, network or storage.

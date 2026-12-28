@@ -44,6 +44,49 @@ function encodeRich(api) {
 	}
 }
 
+function ownedBytes(owned, api) {
+	try {
+		return api.types.Vec.bytes(owned);
+	} finally {
+		owned[Symbol.dispose]();
+	}
+}
+
+function newBatch(api, batchId) {
+	return ownedBytes(api.metrics_wire.wire_bytes_new(batchId), api);
+}
+
+function pushBytes(api, functionName, data, ...args) {
+	const region = api.copy(data);
+	const staged = args.map((value) => typeof value === "string" ? api.copy(new TextEncoder().encode(value)) : value);
+	try {
+		return ownedBytes(api.metrics_wire[functionName](region, ...staged), api);
+	} finally {
+		api.end();
+	}
+}
+
+function callIndex(api, functionName, data, index) {
+	const region = api.copy(data);
+	try {
+		return api.metrics_wire[functionName](region, index);
+	} finally {
+		api.end();
+	}
+}
+
+function buildBatch(api) {
+	let frame = newBatch(api, 77n);
+	frame = pushBytes(api, "wire_bytes_push_counter", frame, 100n, "tenant/service", "requests", 9007199254740993n);
+	frame = pushBytes(api, "wire_bytes_push_counter", frame, 101n, "tenant/service", "requests", 9007199254740994n);
+	frame = pushBytes(api, "wire_bytes_push_gauge", frame, 102n, "tenant/service", "temperature", -17n);
+	frame = pushBytes(api, "wire_bytes_push_counter_float", frame, 103n, "tenant/service", "ratio", 0x3ff0000000000000n);
+	frame = pushBytes(api, "wire_bytes_push_gauge_float", frame, 104n, "tenant/service", "load", 0x3fe0000000000000n);
+	frame = pushBytes(api, "wire_bytes_push_end_of_series", frame, 105n, "tenant/service", "ended");
+	frame = pushBytes(api, "wire_bytes_push_event", frame, 42n, 106n, "tenant/service", "ready");
+	return frame;
+}
+
 const cases = [new Uint8Array(), new Uint8Array([0]), new TextEncoder().encode("MW01"), new TextEncoder().encode("MW01\x01")];
 let state = 0x6d2b79f5;
 for (let length = 0; length < 128; length++) {
@@ -96,4 +139,25 @@ for (const frame of [encodedGC, richGC]) {
 			assert.equal(call(gc, "hostile_case", mutated), call(llvm, "hostile_case", mutated));
 		}
 	}
+}
+
+const builtGC = buildBatch(gc);
+const builtLLVM = buildBatch(llvm);
+assert.deepEqual(builtGC, builtLLVM);
+for (const api of [gc, llvm]) {
+	assert.equal(call(api, "wire_bytes_batch_id", builtGC), 77n);
+	assert.equal(call(api, "wire_bytes_sample_count", builtGC), 6n);
+	assert.equal(call(api, "wire_bytes_event_count", builtGC), 1n);
+	assert.deepEqual(
+		[0, 1, 2, 3, 4, 5].map((index) => callIndex(api, "wire_bytes_sample_kind", builtGC, BigInt(index))),
+		[0, 0, 2, 1, 3, 5],
+	);
+	assert.equal(callIndex(api, "wire_bytes_sample_counter", builtGC, 0n), 9007199254740993n);
+	assert.equal(callIndex(api, "wire_bytes_sample_counter", builtGC, 1n), 9007199254740994n);
+	assert.equal(callIndex(api, "wire_bytes_sample_gauge", builtGC, 2n), -17n);
+	assert.equal(callIndex(api, "wire_bytes_sample_float_bits", builtGC, 3n), 0x3ff0000000000000n);
+	assert.equal(callIndex(api, "wire_bytes_sample_float_bits", builtGC, 4n), 0x3fe0000000000000n);
+	assert.equal(callIndex(api, "wire_bytes_sample_timestamp", builtGC, 5n), 105n);
+	assert.equal(callIndex(api, "wire_bytes_event_seq", builtGC, 0n), 42n);
+	assert.equal(callIndex(api, "wire_bytes_event_timestamp", builtGC, 0n), 106n);
 }

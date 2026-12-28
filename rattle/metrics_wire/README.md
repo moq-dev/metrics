@@ -9,8 +9,10 @@ histogram run list, sample list, and event list has a hard limit.
 The wire frame starts with `MW01`, followed by version 2, a 128-bit run
 identifier, a batch identifier, sample and event counts, a per-batch string
 dictionary, timestamp and metadata columns, value columns, and event records.
-Integers use LEB128, signed values use zig-zag encoding, timestamps use delta
-encoding, and float columns use XOR deltas. The codec rejects truncated frames,
+Integers use LEB128, signed values use zig-zag encoding, counters use reset-safe
+deltas, timestamps use delta-of-delta encoding, float columns use Gorilla-style
+XOR windows, and histogram offsets use deltas. Event field keys use the
+dictionary while field values stay inline. The codec rejects truncated frames,
 unknown versions, invalid UTF-8, invalid scopes, non-finite values, zero-width
 delta windows, inconsistent histogram counts, non-canonical labels or bucket
 runs, and frames that exceed the byte or cardinality budgets. `EndOfSeries` is a
@@ -38,6 +40,6 @@ The crate has no network, storage, TLS, or other foreign-function assumptions.
 `just prove` checks the committed MIR hashes on a proving Linux host. `just test`
 fetches the same MIR, compiles the Rust output, and runs the Rust, WasmGC, and
 wasm32 corpus tests. The structured `encode_batch` and `decode_batch` functions
-are the native Rattle API. The generated bindings expose byte adapters used by
-the cross-language tests because their FFI cannot marshal a nested `Batch` with
-vectors directly.
+are the native Rattle API. Generated bindings expose byte-oriented batch
+builders and scalar accessors because their FFI cannot marshal a nested `Batch`
+with vectors directly.

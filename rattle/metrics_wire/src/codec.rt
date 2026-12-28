@@ -5,6 +5,31 @@ use std::num::MaybeNan;
 
 const MAGIC: [u8; 4] = *b"MW01";
 const VERSION: u8 = 2;
+const DECODE_STRING_OVERHEAD: usize = 16;
+const DECODE_VECTOR_OVERHEAD: usize = 24;
+
+#[derive(Drop)]
+struct DecodeBudget {
+    used: usize,
+}
+
+impl DecodeBudget {
+    fn new() -> DecodeBudget { DecodeBudget { used: 0 } }
+
+    fn charge(&mut self, bytes: usize) -> Result<(), WireError> {
+        self.used = self.used.checked_add(bytes).ok_or(WireError::Overflow)?;
+        if self.used > MAX_DECODED_BYTES { Err(WireError::Limit) } else { Ok(()) }
+    }
+
+    fn charge_string(&mut self, bytes: usize) -> Result<(), WireError> {
+        self.charge(bytes.checked_add(DECODE_STRING_OVERHEAD).ok_or(WireError::Overflow)?)
+    }
+
+    fn charge_vector(&mut self, count: usize, item_bytes: usize) -> Result<(), WireError> {
+        let bytes = count.checked_mul(item_bytes).ok_or(WireError::Overflow)?;
+        self.charge(bytes.checked_add(DECODE_VECTOR_OVERHEAD).ok_or(WireError::Overflow)?)
+    }
+}
 
 #[derive(Drop)]
 struct Dictionary {
@@ -26,8 +51,9 @@ impl Dictionary {
         Ok(index)
     }
 
-    fn get(&self, index: u64) -> Result<String, WireError> {
+    fn get(&self, index: u64, budget: &mut DecodeBudget) -> Result<String, WireError> {
         let value = self.values.get(usize::try_from(index).map_err(|_| WireError::Limit)?).ok_or(WireError::Invalid)?;
+        budget.charge_string(value.len())?;
         let mut out = String::new();
         out.try_push_str(value).map_err(|_| WireError::Allocation)?;
         Ok(out)
@@ -96,9 +122,10 @@ fn put_string(out: &mut Vec<u8>, text: &str, max: usize) -> Result<(), WireError
 }
 
 #[partial]
-fn get_string(data: &[u8], at: &mut usize, max: usize) -> Result<String, WireError> {
+fn get_string(data: &[u8], at: &mut usize, max: usize, budget: &mut DecodeBudget) -> Result<String, WireError> {
     let bytes = get_bytes(data, at, max)?;
     let text = std::str::from_utf8(bytes).map_err(|_| WireError::Invalid)?;
+    budget.charge_string(text.len())?;
     let mut out = String::new();
     out.try_push_str(text).map_err(|_| WireError::Allocation)?;
     Ok(out)
@@ -130,12 +157,84 @@ fn get_finite(data: &[u8], at: &mut usize) -> Result<Finite, WireError> {
     Finite::new(MaybeNan::new(f64::from_bits(get_u64(data, at)?)))
 }
 
+fn put_float(
+    out: &mut Vec<u8>,
+    value: Finite,
+    previous: &mut u64,
+    previous_leading: &mut u8,
+    previous_trailing: &mut u8,
+    has_window: &mut bool,
+) -> Result<(), WireError> {
+    let xor = value.0 ^ *previous;
+    if xor == 0 {
+        put_byte(out, 0)?;
+    } else {
+        let leading = xor.leading_zeros() as u8;
+        let trailing = xor.trailing_zeros() as u8;
+        if *has_window && leading >= *previous_leading && trailing >= *previous_trailing {
+            put_byte(out, 1)?;
+            put_u64(out, xor >> *previous_trailing)?;
+        } else {
+            put_byte(out, 2)?;
+            put_byte(out, leading)?;
+            let width = 64u8.checked_sub(leading).and_then(|it| it.checked_sub(trailing)).ok_or(WireError::Overflow)?;
+            if width == 0 { return Err(WireError::Invalid); }
+            put_byte(out, width)?;
+            put_u64(out, xor >> trailing)?;
+            *previous_leading = leading;
+            *previous_trailing = trailing;
+            *has_window = true;
+        }
+    }
+    *previous = value.0;
+    Ok(())
+}
+
+fn get_float(
+    data: &[u8],
+    at: &mut usize,
+    previous: &mut u64,
+    previous_leading: &mut u8,
+    previous_trailing: &mut u8,
+    has_window: &mut bool,
+) -> Result<Finite, WireError> {
+    let marker = get_byte(data, at)?;
+    let xor = match marker {
+        0 => 0,
+        1 => {
+            if !*has_window { return Err(WireError::Invalid); }
+            if *previous_leading > 63 || *previous_trailing > 63 { return Err(WireError::Invalid); }
+            let width = 64u8.checked_sub(*previous_leading).and_then(|it| it.checked_sub(*previous_trailing)).ok_or(WireError::Invalid)?;
+            if width == 0 { return Err(WireError::Invalid); }
+            let payload = get_u64(data, at)?;
+            if width < 64 && payload >= (1u64 << width) { return Err(WireError::Invalid); }
+            payload.checked_shl(*previous_trailing as u32).ok_or(WireError::Overflow)?
+        },
+        2 => {
+            let leading = get_byte(data, at)?;
+            let width = get_byte(data, at)?;
+            if leading > 63 || width == 0 || width > 64 - leading { return Err(WireError::Invalid); }
+            let trailing = 64u8.checked_sub(leading).and_then(|it| it.checked_sub(width)).ok_or(WireError::Invalid)?;
+            let payload = get_u64(data, at)?;
+            if width < 64 && payload >= (1u64 << width) { return Err(WireError::Invalid); }
+            *previous_leading = leading;
+            *previous_trailing = trailing;
+            *has_window = true;
+            payload.checked_shl(trailing as u32).ok_or(WireError::Overflow)?
+        },
+        _ => return Err(WireError::Invalid),
+    };
+    let bits = *previous ^ xor;
+    *previous = bits;
+    Finite::new(MaybeNan::new(f64::from_bits(bits)))
+}
+
 fn put_index(out: &mut Vec<u8>, dictionary: &mut Dictionary, text: &str) -> Result<(), WireError> {
     put_u64(out, dictionary.intern(text)?)
 }
 
-fn get_index(data: &[u8], at: &mut usize, dictionary: &Dictionary) -> Result<String, WireError> {
-    dictionary.get(get_u64(data, at)?)
+fn get_index(data: &[u8], at: &mut usize, dictionary: &Dictionary, budget: &mut DecodeBudget) -> Result<String, WireError> {
+    dictionary.get(get_u64(data, at)?, budget)
 }
 
 fn collect_labels(dictionary: &mut Dictionary, labels: &Labels) -> Result<(), WireError> {
@@ -159,7 +258,6 @@ fn collect_dictionary(batch: &Batch) -> Result<Dictionary, WireError> {
         collect_labels(&mut dictionary, &event.labels)?;
         for field in &event.fields {
             dictionary.intern(&field.key)?;
-            dictionary.intern(&field.value)?;
         }
     }
     Ok(dictionary)
@@ -176,13 +274,14 @@ fn put_labels(out: &mut Vec<u8>, dictionary: &mut Dictionary, labels: &Labels) -
 }
 
 #[partial]
-fn get_labels(data: &[u8], at: &mut usize, dictionary: &Dictionary) -> Result<Labels, WireError> {
+fn get_labels(data: &[u8], at: &mut usize, dictionary: &Dictionary, budget: &mut DecodeBudget) -> Result<Labels, WireError> {
     let count = usize::try_from(get_u64(data, at)?).map_err(|_| WireError::Limit)?;
     if count > MAX_LABELS { return Err(WireError::Limit); }
+    budget.charge_vector(count, 48)?;
     let mut pairs = Vec::new();
     pairs.try_reserve_exact(count).map_err(|_| WireError::Allocation)?;
     for _ in 0..count {
-        pairs.try_push(Label { key: get_index(data, at, dictionary)?, value: get_index(data, at, dictionary)? }).map_err(|_| WireError::Allocation)?;
+        pairs.try_push(Label { key: get_index(data, at, dictionary, budget)?, value: get_index(data, at, dictionary, budget)? }).map_err(|_| WireError::Allocation)?;
     }
     let labels = Labels { pairs };
     labels.validate()?;
@@ -218,13 +317,19 @@ fn put_histogram(out: &mut Vec<u8>, histogram: &ExpHistogram) -> Result<(), Wire
     match histogram.max { None => put_byte(out, 0)?, Some(value) => { put_byte(out, 1)?; put_finite(out, value)?; } }
     for runs in [&histogram.positive, &histogram.negative] {
         put_u64(out, runs.len() as u64)?;
-        for run in runs { put_i64(out, run.offset as i64)?; put_u64(out, run.count)?; }
+        let mut previous: Option<i32> = None;
+        for run in runs {
+            let delta = match previous { None => run.offset, Some(value) => run.offset.checked_sub(value).ok_or(WireError::Overflow)? };
+            put_i64(out, delta as i64)?;
+            put_u64(out, run.count)?;
+            previous = Some(run.offset);
+        }
     }
     Ok(())
 }
 
 #[partial]
-fn get_histogram(data: &[u8], at: &mut usize) -> Result<ExpHistogram, WireError> {
+fn get_histogram(data: &[u8], at: &mut usize, budget: &mut DecodeBudget) -> Result<ExpHistogram, WireError> {
     let scale = i8::try_from(get_i64(data, at)?).map_err(|_| WireError::Invalid)?;
     let zero_threshold = get_finite(data, at)?;
     let zero_count = get_u64(data, at)?;
@@ -237,10 +342,14 @@ fn get_histogram(data: &[u8], at: &mut usize) -> Result<ExpHistogram, WireError>
     for runs in [&mut positive, &mut negative] {
         let length = usize::try_from(get_u64(data, at)?).map_err(|_| WireError::Limit)?;
         if length > MAX_HISTOGRAM_RUNS { return Err(WireError::Limit); }
+        budget.charge_vector(length, 16)?;
         runs.try_reserve_exact(length).map_err(|_| WireError::Allocation)?;
+        let mut previous: Option<i32> = None;
         for _ in 0..length {
-            let offset = i32::try_from(get_i64(data, at)?).map_err(|_| WireError::Invalid)?;
+            let delta = i32::try_from(get_i64(data, at)?).map_err(|_| WireError::Invalid)?;
+            let offset = match previous { None => delta, Some(value) => value.checked_add(delta).ok_or(WireError::Overflow)? };
             runs.try_push(BucketRun { offset, count: get_u64(data, at)? }).map_err(|_| WireError::Allocation)?;
+            previous = Some(offset);
         }
     }
     let histogram = ExpHistogram { scale, zero_threshold, zero_count, count, sum, min, max, positive, negative };
@@ -249,26 +358,67 @@ fn get_histogram(data: &[u8], at: &mut usize) -> Result<ExpHistogram, WireError>
 }
 
 #[partial]
-fn put_value(out: &mut Vec<u8>, value: &SampleValue, previous_float: &mut u64) -> Result<(), WireError> {
+fn put_value(
+    out: &mut Vec<u8>,
+    value: &SampleValue,
+    previous_counter: &mut u64,
+    has_counter: &mut bool,
+    previous_float: &mut u64,
+    previous_leading: &mut u8,
+    previous_trailing: &mut u8,
+    has_float_window: &mut bool,
+) -> Result<(), WireError> {
     match value {
-        SampleValue::Counter(CounterValue::Integer(value)) => { put_byte(out, 0)?; put_u64(out, *value) },
-        SampleValue::Counter(CounterValue::Float(value)) => { put_byte(out, 1)?; let xor = value.0 ^ *previous_float; *previous_float = value.0; put_u64(out, xor) },
-        SampleValue::Gauge(GaugeValue::Integer(value)) => { put_byte(out, 2)?; put_i64(out, *value) },
-        SampleValue::Gauge(GaugeValue::Float(value)) => { put_byte(out, 3)?; let xor = value.0 ^ *previous_float; *previous_float = value.0; put_u64(out, xor) },
-        SampleValue::Histogram(value) => { put_byte(out, 4)?; put_histogram(out, value) },
-        SampleValue::EndOfSeries => put_byte(out, 5),
+        SampleValue::Counter(CounterValue::Integer(value)) => {
+            put_byte(out, 0)?;
+            if *has_counter && *value >= *previous_counter {
+                put_byte(out, 0)?;
+                put_u64(out, *value - *previous_counter)?;
+            } else {
+                put_byte(out, 1)?;
+                put_u64(out, *value)?;
+            }
+            *previous_counter = *value;
+            *has_counter = true;
+            Ok(())
+        },
+        SampleValue::Counter(CounterValue::Float(value)) => { put_byte(out, 1)?; put_float(out, *value, previous_float, previous_leading, previous_trailing, has_float_window)?; *has_counter = false; Ok(()) },
+        SampleValue::Gauge(GaugeValue::Integer(value)) => { put_byte(out, 2)?; put_i64(out, *value)?; *has_counter = false; Ok(()) },
+        SampleValue::Gauge(GaugeValue::Float(value)) => { put_byte(out, 3)?; put_float(out, *value, previous_float, previous_leading, previous_trailing, has_float_window)?; *has_counter = false; Ok(()) },
+        SampleValue::Histogram(value) => { put_byte(out, 4)?; put_histogram(out, value)?; *has_counter = false; Ok(()) },
+        SampleValue::EndOfSeries => { put_byte(out, 5)?; *has_counter = false; Ok(()) },
     }
 }
 
 #[partial]
-fn get_value(data: &[u8], at: &mut usize, previous_float: &mut u64) -> Result<SampleValue, WireError> {
+fn get_value(
+    data: &[u8],
+    at: &mut usize,
+    previous_counter: &mut u64,
+    has_counter: &mut bool,
+    previous_float: &mut u64,
+    previous_leading: &mut u8,
+    previous_trailing: &mut u8,
+    has_float_window: &mut bool,
+    budget: &mut DecodeBudget,
+) -> Result<SampleValue, WireError> {
     match get_byte(data, at)? {
-        0 => Ok(SampleValue::Counter(CounterValue::Integer(get_u64(data, at)?))),
-        1 => { let bits = get_u64(data, at)? ^ *previous_float; *previous_float = bits; Ok(SampleValue::Counter(CounterValue::Float(Finite::new(MaybeNan::new(f64::from_bits(bits)))?))) },
-        2 => Ok(SampleValue::Gauge(GaugeValue::Integer(get_i64(data, at)?))),
-        3 => { let bits = get_u64(data, at)? ^ *previous_float; *previous_float = bits; Ok(SampleValue::Gauge(GaugeValue::Float(Finite::new(MaybeNan::new(f64::from_bits(bits)))?))) },
-        4 => Ok(SampleValue::Histogram(get_histogram(data, at)?)),
-        5 => Ok(SampleValue::EndOfSeries),
+        0 => {
+            let mode = get_byte(data, at)?;
+            let value = match mode {
+                0 if *has_counter => (*previous_counter).checked_add(get_u64(data, at)?).ok_or(WireError::Overflow)?,
+                1 => get_u64(data, at)?,
+                _ => return Err(WireError::Invalid),
+            };
+            *previous_counter = value;
+            *has_counter = true;
+            Ok(SampleValue::Counter(CounterValue::Integer(value)))
+        },
+        1 => { let value = get_float(data, at, previous_float, previous_leading, previous_trailing, has_float_window)?; *has_counter = false; Ok(SampleValue::Counter(CounterValue::Float(value))) },
+        2 => { let value = get_i64(data, at)?; *has_counter = false; Ok(SampleValue::Gauge(GaugeValue::Integer(value))) },
+        3 => { let value = get_float(data, at, previous_float, previous_leading, previous_trailing, has_float_window)?; *has_counter = false; Ok(SampleValue::Gauge(GaugeValue::Float(value))) },
+        4 => { *has_counter = false; Ok(SampleValue::Histogram(get_histogram(data, at, budget)?)) },
+        5 => { *has_counter = false; Ok(SampleValue::EndOfSeries) },
         _ => Err(WireError::Invalid),
     }
 }
@@ -281,33 +431,98 @@ fn put_sample_metadata(out: &mut Vec<u8>, dictionary: &mut Dictionary, sample: &
 }
 
 #[partial]
-fn get_sample_metadata(data: &[u8], at: &mut usize, dictionary: &Dictionary, timestamp_ms: u64) -> Result<MetricSample, WireError> {
-    Ok(MetricSample { timestamp_ms, scope: Scope::parse(&get_index(data, at, dictionary)?)?, name: get_index(data, at, dictionary)?, labels: get_labels(data, at, dictionary)?, temporality: get_temporality(data, at)?, value: SampleValue::EndOfSeries })
+fn get_sample_metadata(data: &[u8], at: &mut usize, dictionary: &Dictionary, budget: &mut DecodeBudget, timestamp_ms: u64) -> Result<MetricSample, WireError> {
+    Ok(MetricSample { timestamp_ms, scope: Scope::parse(&get_index(data, at, dictionary, budget)?)?, name: get_index(data, at, dictionary, budget)?, labels: get_labels(data, at, dictionary, budget)?, temporality: get_temporality(data, at)?, value: SampleValue::EndOfSeries })
 }
 
 fn put_timestamp_column(out: &mut Vec<u8>, samples: &[MetricSample]) -> Result<(), WireError> {
     let Some(first) = samples.first() else { return Ok(()) };
     put_u64(out, first.timestamp_ms)?;
     let mut previous = first.timestamp_ms;
+    let mut previous_negative = false;
+    let mut previous_magnitude = 0u64;
+    let mut has_delta = false;
     for sample in samples.iter().skip(1) {
-        if sample.timestamp_ms >= previous { put_byte(out, 0)?; put_u64(out, sample.timestamp_ms - previous)?; }
-        else { put_byte(out, 1)?; put_u64(out, previous - sample.timestamp_ms)?; }
+        let (negative, magnitude) = if sample.timestamp_ms >= previous {
+            (false, sample.timestamp_ms - previous)
+        } else {
+            (true, previous - sample.timestamp_ms)
+        };
+        if !has_delta {
+            put_byte(out, 1)?;
+            put_byte(out, negative as u8)?;
+            put_u64(out, magnitude)?;
+            has_delta = true;
+        } else {
+            let (delta_negative, delta_magnitude) = if negative == previous_negative {
+                if !negative {
+                    if magnitude >= previous_magnitude { (false, magnitude - previous_magnitude) }
+                    else { (true, previous_magnitude - magnitude) }
+                } else if previous_magnitude >= magnitude {
+                    (false, previous_magnitude - magnitude)
+                } else {
+                    (true, magnitude - previous_magnitude)
+                }
+            } else {
+                let Some(sum) = magnitude.checked_add(previous_magnitude) else {
+                    put_byte(out, 2)?;
+                    put_u64(out, sample.timestamp_ms)?;
+                    previous = sample.timestamp_ms;
+                    has_delta = false;
+                    continue;
+                };
+                (negative, sum)
+            };
+            put_byte(out, 0)?;
+            put_byte(out, delta_negative as u8)?;
+            put_u64(out, delta_magnitude)?;
+        }
+        previous_negative = negative;
+        previous_magnitude = magnitude;
         previous = sample.timestamp_ms;
     }
     Ok(())
 }
 
 #[partial]
-fn get_timestamp_column(data: &[u8], at: &mut usize, count: usize) -> Result<Vec<u64>, WireError> {
+fn get_timestamp_column(data: &[u8], at: &mut usize, count: usize, budget: &mut DecodeBudget) -> Result<Vec<u64>, WireError> {
     let mut timestamps = Vec::new();
+    budget.charge_vector(count, 8)?;
     timestamps.try_reserve_exact(count).map_err(|_| WireError::Allocation)?;
     if count == 0 { return Ok(timestamps); }
     let mut previous = get_u64(data, at)?;
+    let mut previous_negative = false;
+    let mut previous_magnitude = 0u64;
+    let mut has_delta = false;
     timestamps.try_push(previous).map_err(|_| WireError::Allocation)?;
     for _ in 1..count {
-        let direction = get_byte(data, at)?;
-        let delta = get_u64(data, at)?;
-        previous = match direction { 0 => previous.checked_add(delta).ok_or(WireError::Overflow)?, 1 => previous.checked_sub(delta).ok_or(WireError::Invalid)?, _ => return Err(WireError::Invalid) };
+        let mode = get_byte(data, at)?;
+        if mode == 2 {
+            previous = get_u64(data, at)?;
+            has_delta = false;
+            timestamps.try_push(previous).map_err(|_| WireError::Allocation)?;
+            continue;
+        }
+        let (negative, magnitude) = match mode {
+            1 => (get_byte(data, at)? != 0, get_u64(data, at)?),
+            0 => {
+                if !has_delta { return Err(WireError::Invalid); }
+                let delta_negative = get_byte(data, at)? != 0;
+                let delta_magnitude = get_u64(data, at)?;
+                if delta_negative == previous_negative {
+                    (delta_negative, previous_magnitude.checked_add(delta_magnitude).ok_or(WireError::Overflow)?)
+                } else if previous_magnitude >= delta_magnitude {
+                    (previous_negative, previous_magnitude - delta_magnitude)
+                } else {
+                    (delta_negative, delta_magnitude - previous_magnitude)
+                }
+            },
+            _ => return Err(WireError::Invalid),
+        };
+        previous = if negative { previous.checked_sub(magnitude).ok_or(WireError::Invalid)? } else { previous.checked_add(magnitude).ok_or(WireError::Overflow)? };
+        previous_negative = negative;
+        previous_magnitude = magnitude;
+        has_delta = true;
         timestamps.try_push(previous).map_err(|_| WireError::Allocation)?;
     }
     Ok(timestamps)
@@ -321,24 +536,25 @@ fn put_events(out: &mut Vec<u8>, dictionary: &mut Dictionary, events: &[Event]) 
         put_index(out, dictionary, &event.kind)?;
         put_labels(out, dictionary, &event.labels)?;
         put_u64(out, event.fields.len() as u64)?;
-        for field in &event.fields { put_index(out, dictionary, &field.key)?; put_index(out, dictionary, &field.value)?; }
+        for field in &event.fields { put_index(out, dictionary, &field.key)?; put_string(out, &field.value, MAX_FIELD_BYTES)?; }
     }
     Ok(())
 }
 
 #[partial]
-fn get_event(data: &[u8], at: &mut usize, dictionary: &Dictionary) -> Result<Event, WireError> {
+fn get_event(data: &[u8], at: &mut usize, dictionary: &Dictionary, budget: &mut DecodeBudget) -> Result<Event, WireError> {
     let seq = get_u64(data, at)?;
     let timestamp_ms = get_u64(data, at)?;
-    let scope = Scope::parse(&get_index(data, at, dictionary)?)?;
-    let kind = get_index(data, at, dictionary)?;
-    let labels = get_labels(data, at, dictionary)?;
+    let scope = Scope::parse(&get_index(data, at, dictionary, budget)?)?;
+    let kind = get_index(data, at, dictionary, budget)?;
+    let labels = get_labels(data, at, dictionary, budget)?;
     let count = usize::try_from(get_u64(data, at)?).map_err(|_| WireError::Limit)?;
     if count > MAX_FIELDS { return Err(WireError::Limit); }
     let mut fields = Vec::new();
+    budget.charge_vector(count, 48)?;
     fields.try_reserve_exact(count).map_err(|_| WireError::Allocation)?;
     for _ in 0..count {
-        fields.try_push(Field { key: get_index(data, at, dictionary)?, value: get_index(data, at, dictionary)? }).map_err(|_| WireError::Allocation)?;
+        fields.try_push(Field { key: get_index(data, at, dictionary, budget)?, value: get_string(data, at, MAX_FIELD_BYTES, budget)? }).map_err(|_| WireError::Allocation)?;
     }
     let event = Event { seq, timestamp_ms, scope, kind, labels, fields };
     event.validate()?;
@@ -361,8 +577,15 @@ pub fn encode_batch(batch: Batch) -> Result<Vec<u8>, WireError> {
     for value in &dictionary.values { put_string(&mut out, value, MAX_DECODED_BYTES)?; }
     put_timestamp_column(&mut out, &batch.samples)?;
     for sample in &batch.samples { put_sample_metadata(&mut out, &mut dictionary, sample)?; }
+    let mut previous_counter = 0u64;
+    let mut has_counter = false;
     let mut previous_float = 0u64;
-    for sample in &batch.samples { put_value(&mut out, &sample.value, &mut previous_float)?; }
+    let mut previous_leading = 0u8;
+    let mut previous_trailing = 0u8;
+    let mut has_float_window = false;
+    for sample in &batch.samples {
+        put_value(&mut out, &sample.value, &mut previous_counter, &mut has_counter, &mut previous_float, &mut previous_leading, &mut previous_trailing, &mut has_float_window)?;
+    }
     put_events(&mut out, &mut dictionary, &batch.events)?;
     if out.len() > MAX_DECODED_BYTES { return Err(WireError::Limit); }
     Ok(out)
@@ -381,18 +604,29 @@ pub fn decode_batch(data: &[u8]) -> Result<Batch, WireError> {
     let event_count = usize::try_from(get_u64(data, &mut at)?).map_err(|_| WireError::Limit)?;
     let dictionary_count = usize::try_from(get_u64(data, &mut at)?).map_err(|_| WireError::Limit)?;
     if sample_count > MAX_BATCH_SAMPLES || event_count > MAX_BATCH_EVENTS || dictionary_count > MAX_DICTIONARY_ENTRIES { return Err(WireError::Limit); }
+    let mut budget = DecodeBudget::new();
     let mut dictionary = Dictionary::new();
+    budget.charge_vector(dictionary_count, 8)?;
     dictionary.values.try_reserve_exact(dictionary_count).map_err(|_| WireError::Allocation)?;
-    for _ in 0..dictionary_count { dictionary.values.try_push(get_string(data, &mut at, MAX_DECODED_BYTES)?).map_err(|_| WireError::Allocation)?; }
-    let timestamps = get_timestamp_column(data, &mut at, sample_count)?;
+    for _ in 0..dictionary_count { dictionary.values.try_push(get_string(data, &mut at, MAX_DECODED_BYTES, &mut budget)?).map_err(|_| WireError::Allocation)?; }
+    let timestamps = get_timestamp_column(data, &mut at, sample_count, &mut budget)?;
     let mut samples = Vec::new();
+    budget.charge_vector(sample_count, 128)?;
     samples.try_reserve_exact(sample_count).map_err(|_| WireError::Allocation)?;
-    for timestamp in timestamps { samples.try_push(get_sample_metadata(data, &mut at, &dictionary, timestamp)?).map_err(|_| WireError::Allocation)?; }
+    for timestamp in timestamps { samples.try_push(get_sample_metadata(data, &mut at, &dictionary, &mut budget, timestamp)?).map_err(|_| WireError::Allocation)?; }
+    let mut previous_counter = 0u64;
+    let mut has_counter = false;
     let mut previous_float = 0u64;
-    for sample in &mut samples { sample.value = get_value(data, &mut at, &mut previous_float)?; }
+    let mut previous_leading = 0u8;
+    let mut previous_trailing = 0u8;
+    let mut has_float_window = false;
+    for sample in &mut samples {
+        sample.value = get_value(data, &mut at, &mut previous_counter, &mut has_counter, &mut previous_float, &mut previous_leading, &mut previous_trailing, &mut has_float_window, &mut budget)?;
+    }
     let mut events = Vec::new();
+    budget.charge_vector(event_count, 128)?;
     events.try_reserve_exact(event_count).map_err(|_| WireError::Allocation)?;
-    for _ in 0..event_count { events.try_push(get_event(data, &mut at, &dictionary)?).map_err(|_| WireError::Allocation)?; }
+    for _ in 0..event_count { events.try_push(get_event(data, &mut at, &dictionary, &mut budget)?).map_err(|_| WireError::Allocation)?; }
     if at != data.len() { return Err(WireError::Invalid); }
     let batch = Batch { run_id, batch_id, samples, events };
     batch.validate()?;

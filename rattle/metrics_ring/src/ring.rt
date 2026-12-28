@@ -1,0 +1,96 @@
+//! Fixed-window point and event storage.
+
+use crate::model::{EventRecord, Point, PointKind, POINT_BYTES};
+use crate::table::{HotRing, Series};
+
+impl HotRing {
+    #[partial]
+    pub(crate) fn append_point(&mut self, series: usize, timestamp_ms: u64, value: u64, kind: PointKind) -> bool {
+        let Some(_) = self.series.get(series) else { return false; };
+        while self.ring_bytes.saturating_add(POINT_BYTES as u64) > self.limits.max_ring_bytes {
+            if !self.remove_oldest_point() { return false; }
+        }
+        let max_points = self.limits.max_points_per_series as usize;
+        loop {
+            let Some(current) = self.series.get(series) else { return false; };
+            if current.points.len() < max_points { break; }
+            let Some(current) = self.series.get_mut(series) else { return false; };
+            let Some(_) = current.points.first() else { return false; };
+            current.points.remove(0);
+            self.ring_bytes = self.ring_bytes.saturating_sub(POINT_BYTES as u64);
+        }
+        let point = Point { timestamp_ms, value, kind, cursor: self.next_cursor };
+        self.next_cursor = self.next_cursor.saturating_add(1);
+        let Some(current) = self.series.get_mut(series) else { return false; };
+        if current.points.try_push(point).is_err() { return false; }
+        self.ring_bytes = self.ring_bytes.saturating_add(POINT_BYTES as u64);
+        true
+    }
+
+    #[partial]
+    fn remove_oldest_point(&mut self) -> bool {
+        let mut found = false;
+        let mut found_series = 0usize;
+        let mut found_cursor = u64::MAX;
+        for (series_index, series) in self.series.iter().enumerate() {
+            let Some(point) = series.points.first() else { continue; };
+            if point.cursor < found_cursor { found = true; found_series = series_index; found_cursor = point.cursor; }
+        }
+        if found {
+            let Some(series) = self.series.get_mut(found_series) else { return false; };
+            let Some(_) = series.points.first() else { return false; };
+            series.points.remove(0);
+            self.ring_bytes = self.ring_bytes.saturating_sub(POINT_BYTES as u64);
+        }
+        found
+    }
+
+    #[partial]
+    pub(crate) fn append_event(&mut self, timestamp_ms: u64, scope: &str, emitter_id: u64, seq: u64, scope_tag: u64) -> bool {
+        for event in &self.events {
+            if event.seq == seq && event.emitter_id == emitter_id { return false; }
+        }
+        while self.events.len() >= self.limits.max_events as usize {
+            if self.events.is_empty() { break; }
+            self.events.remove(0);
+        }
+        let Some(owned_scope) = crate::model::own_text(scope) else { return false; };
+        self.events.try_push(EventRecord { timestamp_ms, seq, emitter_id, scope_tag, scope: owned_scope }).is_ok()
+    }
+
+    pub fn sample_count(&self) -> u64 {
+        let mut total = 0u64;
+        for series in &self.series { total = total.saturating_add(series.points.len() as u64); }
+        total
+    }
+
+    #[partial]
+    pub fn event_count(&self) -> u32 { u32::try_from(self.events.len()).unwrap_or(u32::MAX) }
+
+    pub fn flush_count_after(&self, cursor: u64) -> u64 {
+        let mut total = 0u64;
+        for series in &self.series {
+            for point in &series.points { if point.cursor >= cursor { total = total.saturating_add(1); } }
+        }
+        total
+    }
+
+    pub fn flush_point_cursor(&self, series: u32, point: u32) -> Option<u64> {
+        Some(self.series.get(series as usize)?.points.get(point as usize)?.cursor)
+    }
+
+    pub fn point_timestamp_ms(&self, series: u32, point: u32) -> Option<u64> {
+        Some(self.series.get(series as usize)?.points.get(point as usize)?.timestamp_ms)
+    }
+
+    pub fn point_value(&self, series: u32, point: u32) -> Option<u64> {
+        Some(self.series.get(series as usize)?.points.get(point as usize)?.value)
+    }
+
+    pub fn point_kind(&self, series: u32, point: u32) -> Option<PointKind> {
+        Some(self.series.get(series as usize)?.points.get(point as usize)?.kind)
+    }
+}
+
+// Keep the imported type in this module's public MIR surface for generated docs.
+fn _point_size(_: &Series) -> usize { POINT_BYTES }

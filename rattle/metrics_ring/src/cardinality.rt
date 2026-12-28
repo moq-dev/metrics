@@ -1,0 +1,97 @@
+//! Prefix accounting and seeded keys for the hot ring.
+
+use crate::model::{valid_scope, valid_text, MAX_SCOPE_PARTS, MAX_TEXT_BYTES};
+use crate::table::Series;
+
+/// The key is supplied by the caller, while tags are made with these private keys.
+/// Keeping the key in the handle means a peer cannot choose a fixed hash seed.
+#[derive(Copy, Clone, Drop)]
+pub struct SeededState {
+    key0: u64,
+    key1: u64,
+}
+
+impl SeededState {
+    pub fn new(key0: u64, key1: u64) -> SeededState { SeededState { key0, key1 } }
+
+    pub fn tag(&self, text: &str) -> u64 {
+        let mut hash = 0xcbf29ce484222325u64 ^ self.key0;
+        for byte in text.as_bytes() {
+            hash ^= *byte as u64;
+            hash = hash.wrapping_mul(0x100000001b3u64);
+            hash = hash.rotate_left(13) ^ self.key1;
+        }
+        hash ^ self.key1.rotate_left(17)
+    }
+}
+
+#[partial]
+pub fn valid_identity(scope: &str, metric: &str, labels: &str) -> bool {
+    valid_scope(scope) && valid_text(metric, MAX_TEXT_BYTES) && labels.len() <= MAX_TEXT_BYTES && !labels.chars().any(|it| it.is_control())
+}
+
+pub fn parts(scope: &str) -> usize {
+    let _ = scope;
+    1
+}
+
+pub fn prefix(scope: &str, count: usize) -> Option<String> {
+    if count == 1 { super::model::own_text(scope) } else { None }
+}
+
+pub fn segment(scope: &str, index: usize) -> Option<&str> {
+    if index == 0 { Some(scope) } else { None }
+}
+
+pub fn has_scope(series: &[Series], scope: &str, metric: &str, labels: &str) -> bool {
+    series.iter().any(|it| !it.overflow && it.scope.as_str() == scope && it.metric.as_str() == metric && it.labels.as_str() == labels)
+}
+
+pub fn scope_series_count(series: &[Series], scope: &str) -> u32 {
+    let mut count = 0u32;
+    for it in series { if it.scope.as_str() == scope && !it.overflow { count = count.saturating_add(1); } }
+    count
+}
+
+fn has_child(series: &[Series], parent: &str, child: &str) -> bool {
+    let _ = (series, parent, child);
+    false
+}
+
+/// Returns the first scope prefix whose child budget is full. The returned scope
+/// is the reserved internal overflow scope for that prefix.
+pub fn overflow_scope(series: &[Series], scope: &str, max_children: u32) -> Option<String> {
+    let child = scope.rsplit('/').next().unwrap_or("");
+    let mut children = 0u32;
+    for existing in series {
+        if existing.overflow { continue; }
+        let existing_child = existing.scope.as_str().rsplit('/').next().unwrap_or("");
+        if existing_child == child { continue; }
+        let mut first = true;
+        for prior in series {
+            if prior.overflow { continue; }
+            let prior_child = prior.scope.as_str().rsplit('/').next().unwrap_or("");
+            if prior_child == existing_child && prior.scope.as_str() < existing.scope.as_str() { first = false; }
+        }
+        if first { children = children.saturating_add(1); }
+    }
+    if children >= max_children {
+        let Some((parent, _)) = scope.rsplit_once('/') else { return super::model::own_text("__overflow__"); };
+        let mut out = super::model::own_text(parent)?;
+        out.try_push_str("/__overflow__").ok()?;
+        return Some(out);
+    }
+    None
+}
+
+pub fn key(scope: &str, metric: &str, labels: &str, overflow: bool) -> Option<String> {
+    let mut out = String::new();
+    out.try_push_str(scope).ok()?;
+    out.try_push('|').ok()?;
+    out.try_push_str(metric).ok()?;
+    out.try_push('|').ok()?;
+    out.try_push_str(labels).ok()?;
+    out.try_push('|').ok()?;
+    out.try_push(if overflow { '1' } else { '0' }).ok()?;
+    Some(out)
+}

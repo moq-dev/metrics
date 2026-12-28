@@ -1,0 +1,307 @@
+//! The bounded owner of live series, counters and the hot sample window.
+
+use crate::cardinality::{self, SeededState};
+use crate::model::*;
+
+#[derive(Drop)]
+pub struct Series {
+    pub(crate) key: String,
+    pub(crate) scope: String,
+    pub(crate) metric: String,
+    pub(crate) labels: String,
+    pub(crate) tag: u64,
+    pub(crate) kind: StreamKind,
+    pub(crate) overflow: bool,
+    pub(crate) last_start_ms: Option<u64>,
+    pub(crate) last_value: u64,
+    pub(crate) has_baseline: bool,
+    pub(crate) ended: bool,
+    pub(crate) delta_total: u64,
+    pub(crate) points: Vec<Point>,
+}
+
+impl Series {
+    fn new(key: String, scope: &str, metric: &str, labels: &str, tag: u64, kind: StreamKind, overflow: bool) -> Option<Series> {
+        Some(Series {
+            key,
+            scope: own_text(scope)?,
+            metric: own_text(metric)?,
+            labels: own_text(labels)?,
+            tag,
+            kind,
+            overflow,
+            last_start_ms: None,
+            last_value: 0,
+            has_baseline: false,
+            ended: false,
+            delta_total: 0,
+            points: Vec::new(),
+        })
+    }
+}
+
+#[derive(Drop)]
+pub struct HotRing {
+    pub(crate) limits: Limits,
+    pub(crate) seeds: SeededState,
+    pub(crate) series: Vec<Series>,
+    pub(crate) events: Vec<EventRecord>,
+    pub(crate) dedup: Vec<DedupEntry>,
+    pub(crate) next_cursor: u64,
+    pub(crate) ring_bytes: u64,
+    pub(crate) cardinality_dropped: u64,
+    pub(crate) delta_dropped: u64,
+    pub(crate) cumulative_dropped: u64,
+    pub(crate) duplicate_batches: u64,
+    pub(crate) reset_count: u64,
+    pub(crate) baseline_count: u64,
+    pub(crate) ended_count: u64,
+    pub(crate) folded_count: u64,
+}
+
+impl HotRing {
+    pub fn new(limits: Limits, key0: u64, key1: u64) -> HotRing {
+        HotRing {
+            limits,
+            seeds: SeededState::new(key0, key1),
+            series: Vec::new(),
+            events: Vec::new(),
+            dedup: Vec::new(),
+            next_cursor: 0,
+            ring_bytes: 0,
+            cardinality_dropped: 0,
+            delta_dropped: 0,
+            cumulative_dropped: 0,
+            duplicate_batches: 0,
+            reset_count: 0,
+            baseline_count: 0,
+            ended_count: 0,
+            folded_count: 0,
+        }
+    }
+
+    fn find(&self, key: &str, tag: u64) -> Option<usize> {
+        for (index, series) in self.series.iter().enumerate() {
+            if series.tag == tag && series.key.as_str() == key { return Some(index); }
+        }
+        None
+    }
+
+    fn add_series(&mut self, scope: &str, metric: &str, labels: &str, kind: StreamKind, overflow: bool) -> Option<usize> {
+        let key = cardinality::key(scope, metric, labels, overflow)?;
+        let tag = self.seeds.tag(key.as_str());
+        if let Some(index) = self.find(key.as_str(), tag) { return Some(index); }
+        if self.series.len() >= self.limits.max_total_series as usize { return None; }
+        let series = Series::new(key, scope, metric, labels, tag, kind, overflow)?;
+        self.series.try_push(series).ok()?;
+        Some(self.series.len() - 1)
+    }
+
+    #[partial]
+    fn remember_batch(&mut self, emitter_id: u64, batch_id: u64) -> bool {
+        for entry in &self.dedup {
+            if entry.emitter_id == emitter_id && entry.batch_id == batch_id { return false; }
+        }
+        while self.dedup.len() >= self.limits.max_dedup_batches as usize {
+            if self.dedup.is_empty() { break; }
+            self.dedup.remove(0);
+        }
+        self.dedup.try_push(DedupEntry { emitter_id, batch_id }).is_ok()
+    }
+
+    #[partial]
+    fn route(&self, scope: &str, metric: &str, labels: &str, kind: StreamKind) -> Option<(String, bool)> {
+        if cardinality::has_scope(&self.series, scope, metric, labels) {
+            return Some((own_text(scope)?, false));
+        }
+        let scope_count = cardinality::scope_series_count(&self.series, scope);
+        if scope_count >= self.limits.max_series_per_scope {
+            if kind == StreamKind::Cumulative { return None; }
+            let overflow = cardinality::prefix(scope, 1).unwrap_or_else(|| String::new());
+            return Some((if overflow.is_empty() { own_text("__overflow__")? } else { let mut out = overflow; let _ = out.try_push_str("/__overflow__"); out }, true));
+        }
+        if let Some(overflow) = cardinality::overflow_scope(&self.series, scope, self.limits.max_children_per_prefix) {
+            if kind == StreamKind::Cumulative { return None; }
+            return Some((overflow, true));
+        }
+        if self.series.len() >= self.limits.max_total_series as usize {
+            if kind == StreamKind::Cumulative { return None; }
+            return Some((own_text("__overflow__")?, true));
+        }
+        Some((own_text(scope)?, false))
+    }
+
+    /// Ingests one Delta value. The batch identity is checked before any folding or addition.
+    #[partial]
+    pub fn ingest_delta(&mut self, timestamp_ms: u64, scope: &str, metric: &str, labels: &str, emitter_id: u64, batch_id: u64, value: u64) -> IngestStatus {
+        if !cardinality::valid_identity(scope, metric, labels) { return IngestStatus::Invalid; }
+        if !self.remember_batch(emitter_id, batch_id) {
+            self.duplicate_batches = self.duplicate_batches.saturating_add(1);
+            return IngestStatus::Duplicate;
+        }
+        let Some((route_scope, overflow)) = self.route(scope, metric, labels, StreamKind::Delta) else {
+            self.cardinality_dropped = self.cardinality_dropped.saturating_add(1);
+            self.delta_dropped = self.delta_dropped.saturating_add(1);
+            return IngestStatus::Dropped;
+        };
+        let Some(index) = self.add_series(route_scope.as_str(), metric, labels, StreamKind::Delta, overflow) else {
+            self.cardinality_dropped = self.cardinality_dropped.saturating_add(1);
+            self.delta_dropped = self.delta_dropped.saturating_add(1);
+            return IngestStatus::Dropped;
+        };
+        let Some(series) = self.series.get(index) else { return IngestStatus::Dropped; };
+        if series.delta_total.checked_add(value).is_none() || !self.append_point(index, timestamp_ms, value, PointKind::Delta) {
+            self.delta_dropped = self.delta_dropped.saturating_add(1);
+            return IngestStatus::Dropped;
+        }
+        let Some(series) = self.series.get_mut(index) else { return IngestStatus::Dropped; };
+        series.delta_total = series.delta_total.saturating_add(value);
+        if overflow { self.folded_count = self.folded_count.saturating_add(1); IngestStatus::Folded } else { IngestStatus::Accepted }
+    }
+
+    /// Ingests a cumulative counter. The first value after an unknown start or an eviction is baseline-only.
+    #[partial]
+    pub fn ingest_cumulative(&mut self, timestamp_ms: u64, scope: &str, metric: &str, labels: &str, start_ms: Option<u64>, value: u64) -> IngestStatus {
+        if !cardinality::valid_identity(scope, metric, labels) { return IngestStatus::Invalid; }
+        let Some((route_scope, overflow)) = self.route(scope, metric, labels, StreamKind::Cumulative) else {
+            self.cardinality_dropped = self.cardinality_dropped.saturating_add(1);
+            self.cumulative_dropped = self.cumulative_dropped.saturating_add(1);
+            return IngestStatus::Dropped;
+        };
+        if overflow {
+            self.cardinality_dropped = self.cardinality_dropped.saturating_add(1);
+            self.cumulative_dropped = self.cumulative_dropped.saturating_add(1);
+            return IngestStatus::Dropped;
+        }
+        let Some(index) = self.add_series(route_scope.as_str(), metric, labels, StreamKind::Cumulative, false) else {
+            self.cardinality_dropped = self.cardinality_dropped.saturating_add(1);
+            self.cumulative_dropped = self.cumulative_dropped.saturating_add(1);
+            return IngestStatus::Dropped;
+        };
+        let Some(series) = self.series.get_mut(index) else { return IngestStatus::Dropped; };
+        if series.ended { series.ended = false; series.has_baseline = false; }
+        let mut point_kind = PointKind::Value;
+        let mut point_value = value;
+        let status;
+        if !series.has_baseline {
+            series.has_baseline = true;
+            series.last_start_ms = start_ms;
+            series.last_value = value;
+            point_kind = PointKind::Baseline;
+            point_value = 0;
+            self.baseline_count = self.baseline_count.saturating_add(1);
+            status = IngestStatus::Baseline;
+        } else if let (Some(previous), Some(current)) = (series.last_start_ms, start_ms) {
+            if previous != current {
+                series.last_start_ms = start_ms;
+                series.last_value = value;
+                point_kind = PointKind::Reset;
+                point_value = 0;
+                self.reset_count = self.reset_count.saturating_add(1);
+                status = IngestStatus::Reset;
+            } else if value < series.last_value {
+                series.last_value = value;
+                point_kind = PointKind::Reset;
+                point_value = 0;
+                self.reset_count = self.reset_count.saturating_add(1);
+                status = IngestStatus::Reset;
+            } else {
+                point_value = value - series.last_value;
+                series.last_value = value;
+                status = IngestStatus::Accepted;
+            }
+        } else if value < series.last_value {
+            series.last_start_ms = start_ms;
+            series.last_value = value;
+            point_kind = PointKind::Reset;
+            point_value = 0;
+            self.reset_count = self.reset_count.saturating_add(1);
+            status = IngestStatus::Reset;
+        } else {
+            point_value = value - series.last_value;
+            series.last_value = value;
+            status = IngestStatus::Accepted;
+        }
+        if !self.append_point(index, timestamp_ms, point_value, point_kind) { return IngestStatus::Dropped; }
+        status
+    }
+
+    #[partial]
+    pub fn ingest_gauge(&mut self, timestamp_ms: u64, scope: &str, metric: &str, labels: &str, value: Finite) -> IngestStatus {
+        if !cardinality::valid_identity(scope, metric, labels) { return IngestStatus::Invalid; }
+        let Some((route_scope, overflow)) = self.route(scope, metric, labels, StreamKind::Delta) else {
+            self.cardinality_dropped = self.cardinality_dropped.saturating_add(1);
+            return IngestStatus::Dropped;
+        };
+        if overflow {
+            self.cardinality_dropped = self.cardinality_dropped.saturating_add(1);
+            return IngestStatus::Dropped;
+        }
+        let Some(index) = self.add_series(route_scope.as_str(), metric, labels, StreamKind::Delta, false) else {
+            self.cardinality_dropped = self.cardinality_dropped.saturating_add(1);
+            return IngestStatus::Dropped;
+        };
+        if !self.append_point(index, timestamp_ms, value.bits(), PointKind::Value) { return IngestStatus::Dropped; }
+        IngestStatus::Accepted
+    }
+
+    #[partial]
+    pub fn end_series(&mut self, timestamp_ms: u64, scope: &str, metric: &str, labels: &str) -> IngestStatus {
+        let Some(key) = cardinality::key(scope, metric, labels, false) else { return IngestStatus::Invalid; };
+        let Some(index) = self.find(key.as_str(), self.seeds.tag(key.as_str())) else { return IngestStatus::Invalid; };
+        let Some(series) = self.series.get_mut(index) else { return IngestStatus::Invalid; };
+        series.ended = true;
+        if !self.append_point(index, timestamp_ms, 0, PointKind::EndOfSeries) { return IngestStatus::Dropped; }
+        self.ended_count = self.ended_count.saturating_add(1);
+        IngestStatus::Ended
+    }
+
+    #[partial]
+    pub fn push_event(&mut self, timestamp_ms: u64, scope: &str, emitter_id: u64, seq: u64) -> IngestStatus {
+        if !valid_scope(scope) { return IngestStatus::Invalid; }
+        let tag = self.seeds.tag(scope);
+        for event in &self.events {
+            if event.seq == seq && event.emitter_id == emitter_id { return IngestStatus::Duplicate; }
+        }
+        if self.append_event(timestamp_ms, scope, emitter_id, seq, tag) { IngestStatus::Accepted } else { IngestStatus::Dropped }
+    }
+
+    #[partial]
+    pub fn series_count(&self) -> u32 { u32::try_from(self.series.len()).unwrap_or(u32::MAX) }
+    pub fn series_scope(&self, index: u32) -> Option<&str> { Some(self.series.get(index as usize)?.scope.as_str()) }
+    pub fn series_metric(&self, index: u32) -> Option<&str> { Some(self.series.get(index as usize)?.metric.as_str()) }
+    pub fn series_labels(&self, index: u32) -> Option<&str> { Some(self.series.get(index as usize)?.labels.as_str()) }
+    pub fn series_overflow(&self, index: u32) -> Option<bool> { Some(self.series.get(index as usize)?.overflow) }
+    pub fn series_ended(&self, index: u32) -> Option<bool> { Some(self.series.get(index as usize)?.ended) }
+    #[partial]
+    pub fn series_point_count(&self, index: u32) -> Option<u32> { Some(u32::try_from(self.series.get(index as usize)?.points.len()).unwrap_or(u32::MAX)) }
+    pub fn series_delta_total(&self, index: u32) -> Option<u64> { Some(self.series.get(index as usize)?.delta_total) }
+
+    pub fn prefix_delta_total(&self, prefix: &str) -> u64 {
+        let mut total = 0u64;
+        for series in &self.series {
+            if series.kind != StreamKind::Delta { continue; }
+            if series.scope.as_str() == prefix || series.scope.as_str().starts_with(&format_prefix(prefix)) {
+                total = total.saturating_add(series.delta_total);
+            }
+        }
+        total
+    }
+
+    pub fn memory_bytes(&self) -> u64 { self.ring_bytes }
+    pub fn cardinality_dropped(&self) -> u64 { self.cardinality_dropped }
+    pub fn delta_dropped(&self) -> u64 { self.delta_dropped }
+    pub fn cumulative_dropped(&self) -> u64 { self.cumulative_dropped }
+    pub fn duplicate_batches(&self) -> u64 { self.duplicate_batches }
+    pub fn reset_count(&self) -> u64 { self.reset_count }
+    pub fn baseline_count(&self) -> u64 { self.baseline_count }
+    pub fn ended_count(&self) -> u64 { self.ended_count }
+    pub fn folded_count(&self) -> u64 { self.folded_count }
+}
+
+fn format_prefix(prefix: &str) -> String {
+    let mut out = String::new();
+    let _ = out.try_push_str(prefix);
+    let _ = out.try_push('/');
+    out
+}

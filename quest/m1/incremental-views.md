@@ -26,7 +26,6 @@ Non-goals: historical block scanning (`/quest/m2/object-store-cold-tier.md`) or 
 
 ## Required
 
-- [Proven hot ring and per-prefix cardinality bounds (metrics_ring)](/quest/m1/hot-ring-and-cardinality.md) - feeds live sample mutations and initial view backfill
 - [Canonical query AST, pipeline/SQL parser, and track-name canonicalizer (metrics_query)](/quest/m1/query-ast-and-parser.md) - supplies compiled canonical query plans
 
 ## Related

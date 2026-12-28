@@ -1,0 +1,135 @@
+//! The tree of scope prefixes, whose nodes count their children and reserve room for their own overflow.
+
+use metrics_wire::model::{Label, Labels, Scope};
+use crate::limits::{first_reserve, Limits, MAX_PREFIX_VALUES};
+use crate::seed::{Position, SeededState, Stamped};
+
+/// The value of a label that is over its budget, and the only label of the series that takes everything else.
+pub const OTHER: &str = "__other__";
+
+/// The heap of a string that was made at once.
+pub fn text_bytes(text: &str) -> u64 { if text.is_empty() { 0 } else { text.len().max(8) as u64 } }
+
+pub fn own(text: &str) -> Option<String> {
+    let mut out = String::new();
+    out.try_push_str(text).ok()?;
+    Some(out)
+}
+
+/// A value of a label key that this prefix keeps in its overflow, by seeded tags.
+#[derive(Copy, Clone, Drop)]
+struct Kept {
+    key: u64,
+    pair: u64,
+}
+
+#[derive(Drop)]
+pub struct Prefix {
+    pub parent: Option<u32>,
+    pub scope: Scope,
+    /// Prefixes one segment longer that are here.
+    pub children: u32,
+    /// Series of this very scope, without the overflow ones.
+    pub series: u32,
+    pub overflow: u32,
+    pub first_overflow: Option<u32>,
+    pub events: u32,
+    pub first_event: Option<u32>,
+    pub last_event: Option<u32>,
+    /// Set while one call works on this prefix, so that nothing it evicts takes the prefix away.
+    pub held: bool,
+    kept: Vec<Kept>,
+}
+
+impl Prefix {
+    /// The text is a valid scope up to the end of a segment, or empty for the root.
+    pub fn new(parent: Option<u32>, text: &str) -> Option<Prefix> {
+        let mut kept = Vec::new();
+        kept.try_reserve_exact(MAX_PREFIX_VALUES as usize).ok()?;
+        Some(Prefix {
+            parent, scope: Scope { text: own(text)? }, children: 0, series: 0, overflow: 0, first_overflow: None,
+            events: 0, first_event: None, last_event: None, held: false, kept,
+        })
+    }
+
+    /// All that a prefix charges, with the bytes of every overflow series that it may ever have.
+    pub fn bytes(text: &str, limits: &Limits) -> u64 {
+        let kept = (MAX_PREFIX_VALUES as u64).saturating_mul(std::mem::size_of::<Kept>() as u64);
+        text_bytes(text).saturating_add(kept).saturating_add(first_reserve(limits).saturating_mul(limits.overflow_per_prefix() as u64))
+    }
+
+    pub fn is_unused(&self) -> bool {
+        !self.held && self.children == 0 && self.series == 0 && self.overflow == 0 && self.events == 0
+    }
+
+    /// Whether the overflow keeps this value of the label. The first values of a key are kept, up to its budget.
+    fn keeps(&mut self, seeds: &SeededState, label: &Label, max_values: u32) -> bool {
+        let pair = seeds.pair(&label.key, &label.value);
+        let key = seeds.pair(&label.key, "");
+        let mut values = 0u32;
+        for kept in &self.kept {
+            if kept.pair == pair { return true; }
+            if kept.key == key { values = values.saturating_add(1); }
+        }
+        if values >= max_values || self.kept.len() >= MAX_PREFIX_VALUES as usize { return false; }
+        self.kept.try_push(Kept { key, pair }).is_ok()
+    }
+
+    /// The labels with each value that is over the budget of its key replaced. Verified labels have no budget.
+    pub fn fold_values(&mut self, seeds: &SeededState, labels: &Stamped<'_>, max_values: u32) -> Option<Labels> {
+        let mut pairs = Vec::new();
+        pairs.try_reserve_exact(labels.bound()).ok()?;
+        let mut at = Position { peer: 0, verified: 0 };
+        for _ in 0..labels.bound() {
+            let Some((label, next)) = labels.next(at) else { break; };
+            let is_kept = next.verified != at.verified || self.keeps(seeds, label, max_values);
+            pairs.try_push(Label::new(&label.key, if is_kept { &label.value } else { OTHER }).ok()?).ok()?;
+            at = next;
+        }
+        Labels::new(pairs).ok()
+    }
+}
+
+pub fn build(labels: &Stamped<'_>) -> Option<Labels> {
+    let mut pairs = Vec::new();
+    pairs.try_reserve_exact(labels.bound()).ok()?;
+    let mut at = Position { peer: 0, verified: 0 };
+    for _ in 0..labels.bound() {
+        let Some((label, next)) = labels.next(at) else { break; };
+        pairs.try_push(Label::new(&label.key, &label.value).ok()?).ok()?;
+        at = next;
+    }
+    Labels::new(pairs).ok()
+}
+
+/// The verified labels and one that says that the peer's are gone.
+pub fn build_verified(verified: &[Label]) -> Option<Labels> {
+    let other = Label::new(OTHER, OTHER).ok()?;
+    let mut others = Vec::new();
+    others.try_push(other).ok()?;
+    build(&Stamped { peer: &others, verified })
+}
+
+/// What `build` allocates for these labels.
+pub fn stamped_bytes(labels: &Stamped<'_>) -> u64 {
+    let mut total = (labels.bound() as u64).saturating_mul(std::mem::size_of::<Label>() as u64);
+    let mut at = Position { peer: 0, verified: 0 };
+    for _ in 0..labels.bound() {
+        let Some((label, next)) = labels.next(at) else { break; };
+        total = total.saturating_add(text_bytes(&label.key)).saturating_add(text_bytes(&label.value));
+        at = next;
+    }
+    total
+}
+
+/// Where the segment that starts here ends. An escaped slash is part of its segment.
+pub fn segment_end(text: &str, start: usize) -> usize {
+    let mut escaped = false;
+    for (index, byte) in text.as_bytes().iter().enumerate() {
+        if index < start { continue; }
+        if escaped { escaped = false; }
+        else if *byte == b'\\' { escaped = true; }
+        else if *byte == b'/' { return index; }
+    }
+    text.len()
+}

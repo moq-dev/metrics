@@ -1,0 +1,406 @@
+//! One series: its identity, its total, what its last snapshot was, and the ring of its recent points.
+
+use std::num::MaybeNan;
+use metrics_wire::model::{CounterValue, ExpHistogram, Finite, GaugeValue, Labels, SampleValue, Temporality};
+use crate::histogram::{self, Combined};
+use crate::limits::{count, Budget, Limits, Stats, FIRST_POINTS};
+use crate::ring::Ring;
+
+/// What a series measures and how its samples add up. It never changes while the series is here.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum StreamKind {
+    DeltaInteger,
+    DeltaFloat,
+    DeltaHistogram,
+    CumulativeInteger,
+    CumulativeFloat,
+    CumulativeHistogram,
+    Gauge,
+}
+
+impl StreamKind {
+    /// Nothing for an end marker, which fits every kind.
+    pub fn of(value: &SampleValue, temporality: Temporality) -> Option<StreamKind> {
+        let is_delta = match temporality { Temporality::Delta { .. } => true, Temporality::Cumulative { .. } => false };
+        match value {
+            SampleValue::Counter(CounterValue::Integer(_)) => Some(if is_delta { StreamKind::DeltaInteger } else { StreamKind::CumulativeInteger }),
+            SampleValue::Counter(CounterValue::Float(_)) => Some(if is_delta { StreamKind::DeltaFloat } else { StreamKind::CumulativeFloat }),
+            SampleValue::Histogram(_) => Some(if is_delta { StreamKind::DeltaHistogram } else { StreamKind::CumulativeHistogram }),
+            SampleValue::Gauge(_) => Some(StreamKind::Gauge),
+            SampleValue::EndOfSeries => None,
+        }
+    }
+
+    /// Whether samples of several series can be added up without the state of each.
+    pub fn is_delta(&self) -> bool {
+        match self { StreamKind::DeltaInteger | StreamKind::DeltaFloat | StreamKind::DeltaHistogram => true, _ => false }
+    }
+
+    pub fn is_cumulative(&self) -> bool {
+        match self { StreamKind::CumulativeInteger | StreamKind::CumulativeFloat | StreamKind::CumulativeHistogram => true, _ => false }
+    }
+
+    pub fn is_histogram(&self) -> bool {
+        match self { StreamKind::DeltaHistogram | StreamKind::CumulativeHistogram => true, _ => false }
+    }
+}
+
+/// How a point came to its value, which for counters and histograms is always the increase to add.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum PointKind {
+    /// The emitter sent an increment. In an overflow series, a point may add up those of one step.
+    Delta,
+    /// A cumulative stream that was already running. What it counted before is unknown, so this adds nothing.
+    Baseline,
+    /// A new cumulative stream with a known start. This has all that it counted since.
+    Start,
+    /// A cumulative stream went on. This has the difference to its last snapshot.
+    Increase,
+    /// A cumulative stream started over. This has what it counted since, or nothing if its start didn't change.
+    Reset,
+    Gauge,
+    EndOfSeries,
+}
+
+/// The value of a point. The buckets of a histogram are in a ring of their own.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum PointValue {
+    Counter(CounterValue),
+    Gauge(GaugeValue),
+    Histogram,
+    EndOfSeries,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct Point {
+    pub timestamp_ms: u64,
+    /// Grows with each stored point of any series, for a block writer to go on from.
+    pub cursor: u64,
+    pub kind: PointKind,
+    pub value: PointValue,
+}
+
+/// Why a sample changed nothing.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum Refusal { Late, Range, Bytes }
+
+#[derive(Drop)]
+pub struct Series {
+    pub node: u32,
+    pub overflow: bool,
+    /// The next overflow series of the same prefix.
+    pub next_overflow: Option<u32>,
+    pub name: String,
+    pub labels: Labels,
+    pub kind: StreamKind,
+    /// All increases since the series is here, and for a histogram the number of its observations.
+    pub total: CounterValue,
+    pub start_ms: Option<u64>,
+    pub last: Option<CounterValue>,
+    pub last_histogram: Option<ExpHistogram>,
+    pub last_ms: Option<u64>,
+    pub ended_ms: Option<u64>,
+    pub seen_ms: u64,
+    pub points: Ring<Point>,
+    /// One for each point of a histogram, and nothing for its end markers.
+    pub histograms: Ring<Option<ExpHistogram>>,
+    pub identity_bytes: u64,
+    pub ring_bytes: u64,
+    pub heap_bytes: u64,
+}
+
+pub fn first_capacity(limits: &Limits) -> usize { FIRST_POINTS.min(limits.max_points_per_series as usize) }
+
+pub fn ring_bytes(capacity: usize, has_histograms: bool) -> u64 {
+    let histograms = if has_histograms { Ring::<Option<ExpHistogram>>::bytes(capacity) } else { 0 };
+    Ring::<Point>::bytes(capacity).saturating_add(histograms)
+}
+
+fn sum(one: Finite, two: Finite) -> Option<Finite> { Finite::new(one.get() + two.get()).ok() }
+
+fn add(one: CounterValue, two: CounterValue) -> Option<CounterValue> {
+    match (one, two) {
+        (CounterValue::Integer(one), CounterValue::Integer(two)) => Some(CounterValue::Integer(one.checked_add(two)?)),
+        (CounterValue::Float(one), CounterValue::Float(two)) => Some(CounterValue::Float(sum(one, two)?)),
+        _ => None,
+    }
+}
+
+/// Nothing if the counter went back.
+fn difference(now: CounterValue, before: CounterValue) -> Option<CounterValue> {
+    match (now, before) {
+        (CounterValue::Integer(now), CounterValue::Integer(before)) => Some(CounterValue::Integer(now.checked_sub(before)?)),
+        (CounterValue::Float(now), CounterValue::Float(before)) => {
+            if now.get() < before.get() { return None; }
+            Some(CounterValue::Float(Finite::new(now.get() - before.get()).ok()?))
+        }
+        _ => None,
+    }
+}
+
+pub fn is_negative(value: &SampleValue) -> bool {
+    match value { SampleValue::Counter(CounterValue::Float(value)) => value.get() < MaybeNan::new(0.0), _ => false }
+}
+
+/// How much of a cumulative snapshot is new.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+enum Counted { Nothing, Whole, Difference }
+
+/// What the rings, the budget and the counts of a point need besides the series.
+#[derive(Drop)]
+pub struct Store<'a> {
+    pub limits: Limits,
+    pub budget: &'a mut Budget,
+    pub stats: &'a mut Stats,
+    pub now_ms: u64,
+    pub cursor: u64,
+    pub flushed: u64,
+    pub sealed: u64,
+}
+
+/// How many of the newest points an overflow series looks at for one of the same step.
+const STEP_SCAN: usize = 8;
+
+impl Series {
+    pub fn new(node: u32, overflow: bool, name: String, labels: Labels, kind: StreamKind, now_ms: u64, limits: &Limits) -> Option<Series> {
+        let capacity = first_capacity(limits);
+        let mut points = Ring::new();
+        let mut histograms = Ring::new();
+        if !points.grow(capacity) || (kind.is_histogram() && !histograms.grow(capacity)) { return None; }
+        let total = match kind {
+            StreamKind::DeltaFloat | StreamKind::CumulativeFloat => CounterValue::Float(Finite::new(MaybeNan::new(0.0)).ok()?),
+            _ => CounterValue::Integer(0),
+        };
+        Some(Series {
+            node, overflow, next_overflow: None, name, labels, kind, total,
+            start_ms: None, last: None, last_histogram: None, last_ms: None, ended_ms: None, seen_ms: now_ms,
+            points, histograms, identity_bytes: 0, ring_bytes: 0, heap_bytes: 0,
+        })
+    }
+
+    /// All that the budget was charged for this series.
+    pub fn charged(&self) -> u64 { self.identity_bytes.saturating_add(self.ring_bytes).saturating_add(self.heap_bytes) }
+
+    fn free(&mut self, budget: &mut Budget, bytes: u64) {
+        self.heap_bytes = self.heap_bytes.saturating_sub(bytes);
+        budget.refund(bytes);
+    }
+
+    fn pop(&mut self, store: &mut Store<'_>) -> bool {
+        let Some(point) = self.points.pop() else { return false; };
+        if let Some(Some(histogram)) = self.histograms.pop() { self.free(store.budget, histogram::heap_bytes(&histogram)); }
+        count(&mut store.stats.evicted_points);
+        if point.cursor > store.flushed { count(&mut store.stats.unflushed_points); }
+        true
+    }
+
+    /// Doubles the rings within the limit. Both the old and the new ones are charged while both are here.
+    fn grow(&mut self, store: &mut Store<'_>) {
+        let capacity = self.points.capacity().saturating_mul(2).min(store.limits.max_points_per_series as usize);
+        if capacity <= self.points.capacity() { return; }
+        let bytes = ring_bytes(capacity, self.kind.is_histogram());
+        if !store.budget.charge(bytes) { return; }
+        let has_room = !self.kind.is_histogram() || self.histograms.capacity() >= capacity || self.histograms.grow(capacity);
+        if has_room { self.points.grow(capacity); }
+        // Without memory only one of them may have grown, so charge what they have now.
+        store.budget.refund(bytes);
+        store.budget.refund(self.ring_bytes);
+        let actual = Ring::<Point>::bytes(self.points.capacity()).saturating_add(Ring::<Option<ExpHistogram>>::bytes(self.histograms.capacity()));
+        self.ring_bytes = if store.budget.charge(actual) { actual } else { 0 };
+    }
+
+    /// Stores a point. If the ring or the budget is full, the oldest points of this series make room, and no other's.
+    fn append(&mut self, store: &mut Store<'_>, timestamp_ms: u64, kind: PointKind, value: PointValue, buckets: Option<ExpHistogram>) -> bool {
+        let heap = match &buckets { Some(buckets) => histogram::heap_bytes(buckets), None => 0 };
+        if heap > store.budget.left().saturating_add(self.heap_bytes) { return false; }
+        for _ in 0..self.points.len() {
+            let Some(point) = self.points.get(0) else { break; };
+            if point.timestamp_ms.saturating_add(store.limits.window_ms) >= store.now_ms { break; }
+            self.pop(store);
+        }
+        for _ in 0..self.points.len() {
+            if store.budget.left() >= heap { break; }
+            self.pop(store);
+        }
+        if self.points.is_full() { self.grow(store); }
+        if self.points.is_full() { self.pop(store); }
+        if !store.budget.charge(heap) { return false; }
+        self.heap_bytes = self.heap_bytes.saturating_add(heap);
+        if self.kind.is_histogram() && !self.histograms.push(buckets) { self.free(store.budget, heap); return false; }
+        self.points.push(Point { timestamp_ms, cursor: store.cursor, kind, value })
+    }
+
+    /// Adds to a recent point of the same step that no block writer has read.
+    fn join(&mut self, store: &mut Store<'_>, timestamp_ms: u64, value: PointValue, buckets: Option<&ExpHistogram>) -> bool {
+        let step = timestamp_ms.checked_div(store.limits.overflow_step_ms);
+        for back in 1..STEP_SCAN {
+            let Some(index) = self.points.len().checked_sub(back) else { return false; };
+            let Some(point) = self.points.get_mut(index) else { return false; };
+            if point.cursor <= store.sealed { return false; }
+            if point.timestamp_ms.checked_div(store.limits.overflow_step_ms) != step { continue; }
+            match (point.value, value) {
+                (PointValue::Counter(old), PointValue::Counter(new)) => {
+                    let Some(both) = add(old, new) else { return false; };
+                    point.value = PointValue::Counter(both);
+                    return true;
+                }
+                (PointValue::Histogram, PointValue::Histogram) => {
+                    let (Some(Some(old)), Some(new)) = (self.histograms.get_mut(index), buckets) else { return false; };
+                    let Combined::Made(both) = histogram::add(old, new) else { return false; };
+                    let before = histogram::heap_bytes(old);
+                    let after = histogram::heap_bytes(&both);
+                    if !store.budget.charge(after) { return false; }
+                    *old = both;
+                    self.heap_bytes = self.heap_bytes.saturating_add(after);
+                    self.free(store.budget, before);
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn seen(&mut self, timestamp_ms: u64, now_ms: u64) {
+        self.seen_ms = now_ms;
+        if self.last_ms.map(|last| timestamp_ms > last).unwrap_or(true) { self.last_ms = Some(timestamp_ms); }
+        if self.ended_ms.map(|ended| timestamp_ms > ended).unwrap_or(false) { self.ended_ms = None; }
+    }
+
+    /// Whether a series whose order matters is already past this time.
+    fn is_past(&self, timestamp_ms: u64) -> bool {
+        self.last_ms.map(|last| timestamp_ms < last).unwrap_or(false) || self.ended_ms.map(|ended| timestamp_ms <= ended).unwrap_or(false)
+    }
+
+    /// Adds an increment. One that comes late, but within the window, counts like any other.
+    pub fn add_delta(&mut self, store: &mut Store<'_>, timestamp_ms: u64, sample: &SampleValue) -> Result<(), Refusal> {
+        let (value, increase, buckets) = match sample {
+            SampleValue::Counter(value) => (PointValue::Counter(*value), *value, None),
+            SampleValue::Histogram(value) => (PointValue::Histogram, CounterValue::Integer(value.count()), Some(value)),
+            _ => return Err(Refusal::Range),
+        };
+        let total = add(self.total, increase).ok_or(Refusal::Range)?;
+        if !(self.overflow && self.join(store, timestamp_ms, value, buckets)) {
+            let owned = match buckets { Some(buckets) => Some(histogram::copy(buckets).ok_or(Refusal::Bytes)?), None => None };
+            if !self.append(store, timestamp_ms, PointKind::Delta, value, owned) { return Err(Refusal::Bytes); }
+        }
+        self.total = total;
+        self.seen(timestamp_ms, store.now_ms);
+        Ok(())
+    }
+
+    pub fn set_gauge(&mut self, store: &mut Store<'_>, timestamp_ms: u64, value: GaugeValue) -> Result<(), Refusal> {
+        if self.is_past(timestamp_ms) { return Err(Refusal::Late); }
+        if !self.append(store, timestamp_ms, PointKind::Gauge, PointValue::Gauge(value), None) { return Err(Refusal::Bytes); }
+        self.seen(timestamp_ms, store.now_ms);
+        Ok(())
+    }
+
+    pub fn end(&mut self, store: &mut Store<'_>, timestamp_ms: u64) -> Result<(), Refusal> {
+        if self.is_past(timestamp_ms) { return Err(Refusal::Late); }
+        if !self.append(store, timestamp_ms, PointKind::EndOfSeries, PointValue::EndOfSeries, None) { return Err(Refusal::Bytes); }
+        self.seen(timestamp_ms, store.now_ms);
+        self.ended_ms = Some(timestamp_ms);
+        Ok(())
+    }
+
+    /// Which part of a snapshot to count, given whether some of its counts went back. Nothing for one from an older start.
+    fn judge(&self, start_ms: Option<u64>, went_back: bool) -> Option<(PointKind, Counted)> {
+        let goes_on = if went_back { (PointKind::Reset, Counted::Whole) } else { (PointKind::Increase, Counted::Difference) };
+        match (self.start_ms, start_ms) {
+            (Some(old), Some(new)) => {
+                if new < old { return None; }
+                if new > old { return Some((PointKind::Reset, Counted::Whole)); }
+                // The lifetime since this start was counted, so what is left of it isn't new.
+                Some(if went_back { (PointKind::Reset, Counted::Nothing) } else { goes_on })
+            }
+            (None, Some(new)) => {
+                let is_after = self.last_ms.map(|last| new > last).unwrap_or(false);
+                Some(if is_after { (PointKind::Reset, Counted::Whole) } else { goes_on })
+            }
+            // After an end, a stream without a start may be another one.
+            (_, None) => Some(if self.ended_ms.is_some() { (PointKind::Baseline, Counted::Nothing) } else { goes_on }),
+        }
+    }
+
+    /// Takes a snapshot of a cumulative stream. `is_new` says that no earlier part of it was ever counted here.
+    pub fn observe(&mut self, store: &mut Store<'_>, timestamp_ms: u64, start_ms: Option<u64>, is_new: bool, sample: &SampleValue) -> Result<(), Refusal> {
+        if self.is_past(timestamp_ms) { return Err(Refusal::Late); }
+        match sample {
+            SampleValue::Counter(value) => self.observe_counter(store, timestamp_ms, start_ms, is_new, *value)?,
+            SampleValue::Histogram(value) => self.observe_histogram(store, timestamp_ms, start_ms, is_new, value)?,
+            _ => return Err(Refusal::Range),
+        }
+        Ok(())
+    }
+
+    fn commit(&mut self, store: &mut Store<'_>, timestamp_ms: u64, start_ms: Option<u64>, kind: PointKind, total: CounterValue) {
+        match kind {
+            PointKind::Baseline => count(&mut store.stats.baselines),
+            PointKind::Reset => count(&mut store.stats.resets),
+            _ => (),
+        }
+        self.total = total;
+        if start_ms.is_some() || kind != PointKind::Increase { self.start_ms = start_ms; }
+        self.seen(timestamp_ms, store.now_ms);
+    }
+
+    fn observe_counter(&mut self, store: &mut Store<'_>, timestamp_ms: u64, start_ms: Option<u64>, is_new: bool, value: CounterValue) -> Result<(), Refusal> {
+        let nothing = match value {
+            CounterValue::Integer(_) => CounterValue::Integer(0),
+            CounterValue::Float(_) => CounterValue::Float(Finite::new(MaybeNan::new(0.0)).map_err(|_| Refusal::Range)?),
+        };
+        let (kind, counted, change) = match self.last {
+            None => if is_new { (PointKind::Start, Counted::Whole, None) } else { (PointKind::Baseline, Counted::Nothing, None) },
+            Some(last) => {
+                let change = difference(value, last);
+                let (kind, counted) = self.judge(start_ms, change.is_none()).ok_or(Refusal::Late)?;
+                (kind, counted, change)
+            }
+        };
+        let increase = match counted {
+            Counted::Nothing => nothing,
+            Counted::Whole => value,
+            Counted::Difference => change.ok_or(Refusal::Range)?,
+        };
+        let total = add(self.total, increase).ok_or(Refusal::Range)?;
+        if !self.append(store, timestamp_ms, kind, PointValue::Counter(increase), None) { return Err(Refusal::Bytes); }
+        self.last = Some(value);
+        self.commit(store, timestamp_ms, start_ms, kind, total);
+        Ok(())
+    }
+
+    fn observe_histogram(&mut self, store: &mut Store<'_>, timestamp_ms: u64, start_ms: Option<u64>, is_new: bool, value: &ExpHistogram) -> Result<(), Refusal> {
+        let (kind, counted, change) = match &self.last_histogram {
+            None => if is_new { (PointKind::Start, Counted::Whole, None) } else { (PointKind::Baseline, Counted::Nothing, None) },
+            Some(last) => {
+                let change = match histogram::subtract(value, last) {
+                    Combined::Made(change) => Some(change),
+                    Combined::Decreased => None,
+                    Combined::Failed => return Err(Refusal::Range),
+                };
+                let (kind, counted) = self.judge(start_ms, change.is_none()).ok_or(Refusal::Late)?;
+                (kind, counted, change)
+            }
+        };
+        let increase = match counted {
+            Counted::Nothing => histogram::empty(value),
+            Counted::Whole => histogram::copy(value),
+            Counted::Difference => change,
+        }.ok_or(Refusal::Bytes)?;
+        let total = add(self.total, CounterValue::Integer(increase.count())).ok_or(Refusal::Range)?;
+        let snapshot = histogram::copy(value).ok_or(Refusal::Bytes)?;
+        let heap = histogram::heap_bytes(&snapshot);
+        if !store.budget.charge(heap) { return Err(Refusal::Bytes); }
+        if !self.append(store, timestamp_ms, kind, PointValue::Histogram, Some(increase)) {
+            store.budget.refund(heap);
+            return Err(Refusal::Bytes);
+        }
+        self.heap_bytes = self.heap_bytes.saturating_add(heap);
+        let before = match &self.last_histogram { Some(last) => histogram::heap_bytes(last), None => 0 };
+        self.last_histogram = Some(snapshot);
+        self.free(store.budget, before);
+        self.commit(store, timestamp_ms, start_ms, kind, total);
+        Ok(())
+    }
+}

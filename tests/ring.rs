@@ -1,423 +1,999 @@
-use metrics_ring::{Finite, HotRing, IngestStatus, Limits, PointKind};
+use metrics_ring::{
+    Batch, BatchStatus, BucketRun, CounterValue, Event, ExpHistogram, Finite, GaugeValue, HotRing,
+    IngestReport, Labels, Limits, MetricSample, PointKind, SampleValue, Source, StreamKind,
+    Temporality, WireError, ring_cases,
+};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::collections::HashMap;
 
-fn limits() -> Limits {
-    Limits::new(4, 2, 16, 4096, 8, 8, 8).expect("valid limits")
+/// Counts the heap of each test's own thread, as the oracle of what the ring says that it uses.
+struct Counting;
+thread_local! { static LIVE: Cell<i64> = const { Cell::new(0) }; }
+
+fn add_live(bytes: i64) {
+    let _ = LIVE.try_with(|live| live.set(live.get() + bytes));
+}
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        add_live(layout.size() as i64);
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        add_live(-(layout.size() as i64));
+        unsafe { System.dealloc(at, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+const NOW: u64 = 1_000_000;
+const DELTA: Temporality = Temporality::Delta { window_ms: 1000 };
+const UNKNOWN: Temporality = Temporality::Cumulative { start_ms: None };
+
+fn since(start_ms: u64) -> Temporality {
+    Temporality::Cumulative {
+        start_ms: Some(start_ms),
+    }
+}
+
+fn integer(value: u64) -> SampleValue {
+    SampleValue::Counter(CounterValue::Integer(value))
+}
+
+fn finite(value: f64) -> Finite {
+    Finite::new(value).expect("finite")
+}
+
+fn labels(pairs: &[(&str, &str)]) -> Labels {
+    let mut labels = Labels::empty();
+    for (key, value) in pairs {
+        labels.insert(key, value).expect("valid label");
+    }
+    labels
+}
+
+fn histogram(scale: i8, zeros: u64, sum: f64, runs: &[(i32, u64)]) -> ExpHistogram {
+    let mut out =
+        ExpHistogram::new(scale, finite(0.0), zeros, finite(sum), None, None).expect("histogram");
+    for (offset, count) in runs {
+        out.push_positive(*offset, *count).expect("run");
+    }
+    out
+}
+
+/// A ring and an emitter that numbers its batches.
+struct Fixture {
+    ring: HotRing,
+    source: Source,
+    sent: u64,
+    now: u64,
+}
+
+impl Fixture {
+    fn new(limits: Limits) -> Fixture {
+        Fixture {
+            ring: HotRing::new(limits, 0x1020_3040, 0x5060_7080).expect("room for the tables"),
+            source: Source::new(1, Labels::empty()),
+            sent: 0,
+            now: NOW,
+        }
+    }
+
+    fn batch(&mut self) -> Batch {
+        self.sent += 1;
+        Batch::new(1, self.sent)
+    }
+
+    fn send(
+        &mut self,
+        at: u64,
+        scope: &str,
+        name: &str,
+        pairs: &[(&str, &str)],
+        temporality: Temporality,
+        value: SampleValue,
+    ) -> IngestReport {
+        let mut batch = self.batch();
+        batch
+            .push_sample(
+                MetricSample::new(at, scope, name, labels(pairs), temporality, value)
+                    .expect("sample"),
+            )
+            .expect("room");
+        self.ring.ingest(self.now, &self.source, &batch)
+    }
+
+    fn delta(&mut self, scope: &str, name: &str, value: u64) -> IngestReport {
+        self.send(self.now, scope, name, &[], DELTA, integer(value))
+    }
+
+    fn keys(&self) -> Vec<u64> {
+        std::iter::successors(self.ring.next_series(None), |key| {
+            self.ring.next_series(Some(*key))
+        })
+        .collect()
+    }
+
+    fn find(&self, scope: &str, overflow: bool, name: &str) -> Vec<u64> {
+        self.keys()
+            .into_iter()
+            .filter(|key| {
+                self.ring.series_scope(*key) == Some(scope)
+                    && self.ring.series_overflow(*key) == Some(overflow)
+                    && self.ring.series_name(*key) == Some(name)
+            })
+            .collect()
+    }
+
+    fn only(&self, scope: &str, overflow: bool, name: &str) -> u64 {
+        let found = self.find(scope, overflow, name);
+        assert_eq!(found.len(), 1, "{scope} {name}");
+        found[0]
+    }
+
+    /// Each point's kind and increase.
+    fn counted(&self, key: u64) -> Vec<(PointKind, u64)> {
+        (0..self.ring.series_point_count(key).unwrap())
+            .map(|index| {
+                let value = match self.ring.point_counter(key, index) {
+                    Some(CounterValue::Integer(value)) => value,
+                    _ => 0,
+                };
+                (self.ring.point_kind(key, index).unwrap(), value)
+            })
+            .collect()
+    }
+
+    fn total(&self, key: u64) -> u64 {
+        match self.ring.series_total(key) {
+            Some(CounterValue::Integer(total)) => total,
+            _ => panic!("no integer total"),
+        }
+    }
+
+    fn label_pairs(&self, key: u64) -> Vec<(String, String)> {
+        (0..self.ring.series_label_count(key).unwrap())
+            .map(|at| {
+                (
+                    self.ring.series_label_key(key, at).unwrap().to_owned(),
+                    self.ring.series_label_value(key, at).unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+}
+
+fn wide() -> Limits {
+    Limits::new(64_000_000, 64, 16, 16).expect("valid limits")
+}
+
+fn narrow(max_series: u32, per_scope: u32, children: u32) -> Limits {
+    Limits::new(16_000_000, max_series, per_scope, children).expect("valid limits")
+}
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, end: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % end
+    }
 }
 
 #[test]
-fn deduplicates_before_delta_apply_and_tracks_exact_total() {
-    let mut ring = HotRing::new(limits(), 0x1020_3040_5060_7080, 0x90a0_b0c0_d0e0_f000);
-    assert_eq!(
-        ring.ingest_delta(1, "cdn/a", "bytes", "", 7, 11, 3),
-        IngestStatus::Accepted
-    );
-    assert_eq!(
-        ring.ingest_delta(2, "cdn/a", "bytes", "", 7, 11, 3),
-        IngestStatus::Duplicate
-    );
-    assert_eq!(ring.series_delta_total(0), Some(3));
-    assert_eq!(ring.duplicate_batches(), 1);
+fn answers_the_recorded_cases_like_the_interpreter() {
+    let mut count = 0;
+    for line in include_str!("../rattle/metrics_ring/mir/cases.txt").lines() {
+        let parts: Vec<&str> = line.split(' ').collect();
+        let input: Vec<u8> = (0..parts[1].len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&parts[1][at..at + 2], 16).unwrap())
+            .collect();
+        assert_eq!(ring_cases(&input).to_string(), parts[2], "{line}");
+        count += 1;
+    }
+    assert!(count > 10);
 }
 
 #[test]
-fn one_batch_can_carry_multiple_delta_series() {
-    let mut ring = HotRing::new(limits(), 19, 20);
-    assert_eq!(ring.begin_delta_batch(7, 11), IngestStatus::Accepted);
-    assert_eq!(
-        ring.ingest_delta(1, "cdn/a", "bytes", "", 7, 11, 3),
-        IngestStatus::Accepted
-    );
-    assert_eq!(
-        ring.ingest_delta(2, "cdn/b", "bytes", "", 7, 11, 4),
-        IngestStatus::Accepted
-    );
-    assert_eq!(ring.end_delta_batch(7, 11), IngestStatus::Accepted);
-    assert_eq!(ring.series_delta_total(0), Some(3));
-    assert_eq!(ring.series_delta_total(1), Some(4));
-}
-
-#[test]
-fn histograms_keep_count_and_finite_sum_in_the_point() {
-    let mut ring = HotRing::new(limits(), 23, 24);
-    let sum = Finite::new(2.5).unwrap();
-    assert_eq!(
-        ring.ingest_histogram(1, "cdn/a", "latency", "", 7, sum),
-        IngestStatus::Accepted
-    );
-    assert_eq!(
-        ring.series_kind(0),
-        Some(metrics_ring::StreamKind::Histogram)
-    );
-    assert_eq!(ring.point_kind(0, 0), Some(PointKind::Histogram));
-    assert_eq!(ring.point_value(0, 0), Some(7));
-    assert_eq!(ring.point_aux(0, 0), Some(sum.get().to_bits()));
-}
-
-#[test]
-fn cumulative_unknown_start_and_resets_are_explicit() {
-    let mut ring = HotRing::new(limits(), 1, 2);
-    assert_eq!(
-        ring.ingest_cumulative(1, "cdn/a", "requests", "", None, 100),
-        IngestStatus::Baseline
-    );
-    assert_eq!(
-        ring.ingest_cumulative(2, "cdn/a", "requests", "", None, 120),
-        IngestStatus::Accepted
-    );
-    assert_eq!(
-        ring.ingest_cumulative(3, "cdn/a", "requests", "", None, 2),
-        IngestStatus::Reset
-    );
-    assert_eq!(ring.reset_count(), 1);
-    assert_eq!(ring.point_kind(0, 0), Some(PointKind::Baseline));
-    assert_eq!(ring.point_kind(0, 2), Some(PointKind::Reset));
-}
-
-#[test]
-fn end_marker_clears_series_and_reentry_baselines() {
-    let mut ring = HotRing::new(limits(), 3, 4);
-    assert_eq!(
-        ring.ingest_cumulative(1, "cdn/a", "requests", "", Some(1), 5),
-        IngestStatus::Baseline
-    );
-    assert_eq!(
-        ring.end_series(2, "cdn/a", "requests", ""),
-        IngestStatus::Ended
-    );
-    assert_eq!(ring.series_ended(0), Some(true));
-    assert_eq!(
-        ring.ingest_cumulative(3, "cdn/a", "requests", "", Some(1), 100),
-        IngestStatus::Baseline
-    );
-    assert_eq!(ring.baseline_count(), 2);
-    assert_eq!(ring.point_kind(0, 1), Some(PointKind::EndOfSeries));
-}
-
-#[test]
-fn end_series_marks_each_matching_stream_kind() {
-    let mut ring = HotRing::new(limits(), 27, 28);
-    let gauge = Finite::new(1.0).unwrap();
-    assert_eq!(
-        ring.ingest_delta(1, "cdn/a", "same", "", 1, 1, 1),
-        IngestStatus::Accepted
-    );
-    assert_eq!(
-        ring.ingest_gauge(1, "cdn/a", "same", "", gauge),
-        IngestStatus::Accepted
-    );
-    assert_eq!(ring.end_series(2, "cdn/a", "same", ""), IngestStatus::Ended);
-    assert_eq!(ring.series_count(), 2);
-    assert_eq!(ring.series_ended(0), Some(true));
-    assert_eq!(ring.series_ended(1), Some(true));
-    assert_eq!(ring.ended_count(), 2);
-}
-
-#[test]
-fn finite_gauges_reject_non_finite_and_ring_bytes_are_bounded() {
-    let mut ring = HotRing::new(Limits::new(4, 4, 8, 1024, 2, 2, 2).unwrap(), 5, 6);
-    assert!(Finite::new(f64::NAN).is_none());
-    let value = Finite::new(1.25).unwrap();
-    assert_eq!(
-        ring.ingest_gauge(1, "cdn/a", "load", "", value),
-        IngestStatus::Accepted
-    );
-    assert_eq!(
-        ring.ingest_gauge(2, "cdn/a", "load", "", value),
-        IngestStatus::Accepted
-    );
-    assert_eq!(ring.series_kind(0), Some(metrics_ring::StreamKind::Gauge));
-    assert!(ring.memory_bytes() <= 1024);
-}
-
-#[test]
-fn delta_prefixes_shed_cumulative_series_loudly() {
-    let mut ring = HotRing::new(Limits::new(1, 1, 2, 1024, 4, 4, 4).unwrap(), 7, 8);
-    assert_eq!(
-        ring.ingest_delta(1, "cdn/a", "bytes", "", 1, 1, 5),
-        IngestStatus::Accepted
-    );
-    assert_eq!(
-        ring.ingest_delta(2, "cdn/b", "bytes", "", 1, 2, 6),
-        IngestStatus::Folded
-    );
-    assert_eq!(ring.prefix_delta_total("cdn/.overflow"), 6);
-    assert_eq!(
-        ring.ingest_cumulative(3, "cdn/c", "requests", "", Some(3), 1),
-        IngestStatus::Dropped
-    );
-    assert_eq!(ring.cumulative_dropped(), 1);
-}
-
-#[test]
-fn events_deduplicate_by_emitter_and_sequence() {
-    let mut ring = HotRing::new(limits(), 9, 10);
-    assert_eq!(ring.push_event(1, "cdn/a", 4, 8), IngestStatus::Accepted);
-    assert_eq!(ring.push_event(2, "cdn/b", 4, 8), IngestStatus::Duplicate);
-    assert_eq!(ring.push_event(3, "cdn/b", 5, 8), IngestStatus::Accepted);
-    assert_eq!(ring.event_count(), 2);
-}
-
-#[test]
-fn event_cursors_support_incremental_flushes() {
-    let mut ring = HotRing::new(limits(), 25, 26);
-    assert_eq!(ring.push_event(1, "cdn/a", 4, 8), IngestStatus::Accepted);
-    assert_eq!(ring.push_event(2, "cdn/a", 4, 9), IngestStatus::Accepted);
-    assert_eq!(ring.event_cursor(0), Some(1));
-    assert_eq!(ring.event_cursor(1), Some(2));
-    assert_eq!(ring.event_flush_count_after(0), 2);
-    ring.mark_events_flushed(1);
-    assert_eq!(ring.event_flush_count_after(1), 1);
-}
-
-#[test]
-fn late_cumulative_samples_are_shed_and_repeated_end_is_idempotent() {
-    let mut ring = HotRing::new(limits(), 11, 12);
-    assert_eq!(
-        ring.ingest_cumulative(10, "cdn/a", "requests", "", Some(1), 100),
-        IngestStatus::Baseline
-    );
-    assert_eq!(
-        ring.ingest_cumulative(12, "cdn/a", "requests", "", Some(1), 120),
-        IngestStatus::Accepted
-    );
-    assert_eq!(
-        ring.ingest_cumulative(11, "cdn/a", "requests", "", Some(1), 110),
-        IngestStatus::Dropped
-    );
-    assert_eq!(ring.out_of_order_dropped(), 1);
-    assert_eq!(
-        ring.end_series(13, "cdn/a", "requests", ""),
-        IngestStatus::Ended
-    );
-    assert_eq!(
-        ring.end_series(14, "cdn/a", "requests", ""),
-        IngestStatus::Ended
-    );
-    assert_eq!(ring.ended_count(), 1);
-}
-
-#[test]
-fn nested_prefix_overflow_preserves_deeper_parent_and_event_payload_is_readable() {
-    let mut ring = HotRing::new(Limits::new(8, 1, 8, 4096, 8, 8, 8).unwrap(), 13, 14);
-    assert_eq!(
-        ring.ingest_delta(1, "cdn/a/room-1", "bytes", "region=west", 1, 1, 2),
-        IngestStatus::Accepted
-    );
-    assert_eq!(
-        ring.ingest_delta(2, "cdn/a/room-2", "bytes", "region=east", 1, 2, 3),
-        IngestStatus::Folded
-    );
-    assert_eq!(ring.prefix_delta_total("cdn/a/.overflow"), 3);
-    assert_eq!(ring.series_labels(1), Some("region=east"));
-    assert_eq!(
-        ring.ingest_delta(3, "cdn/a/room-3", "bytes", "region=north", 1, 3, 4),
-        IngestStatus::Folded
-    );
-    assert_eq!(ring.series_labels(2), Some("region=north"));
-    assert_eq!(
-        ring.push_event_full(3, "cdn/a", 9, 4, "joined", "region=west", "payload"),
-        IngestStatus::Accepted
-    );
-    assert_eq!(ring.event_kind(0), Some("joined"));
-    assert_eq!(ring.event_labels(0), Some("region=west"));
-    assert_eq!(ring.event_payload(0), Some("payload"));
-    assert_eq!(ring.event_scope(0), Some("cdn/a"));
-}
-
-#[test]
-fn scope_caps_fold_into_the_full_nested_scope() {
-    let mut ring = HotRing::new(Limits::new(1, 8, 8, 4096, 8, 8, 8).unwrap(), 37, 38);
-    assert_eq!(
-        ring.ingest_delta(1, "cdn/pid/room", "bytes", "", 1, 1, 1),
-        IngestStatus::Accepted
-    );
-    assert_eq!(
-        ring.ingest_delta(2, "cdn/pid/room", "requests", "", 1, 2, 2),
-        IngestStatus::Folded
-    );
-    assert_eq!(ring.series_scope(1), Some("cdn/pid/room/.overflow"));
-    assert_eq!(ring.prefix_delta_total("cdn/pid/room/.overflow"), 2);
-}
-
-#[test]
-fn existing_overflow_metrics_keep_their_identity_after_metric_cap() {
-    let mut ring = HotRing::new(Limits::new(8, 1, 32, 16384, 8, 8, 8).unwrap(), 39, 40);
-    assert_eq!(
-        ring.ingest_delta(1, "cdn/a/room1", "m0", "", 1, 1, 1),
-        IngestStatus::Accepted
-    );
-    for metric in 1..8 {
-        let name = format!("m{metric}");
+fn a_batch_counts_once() {
+    let mut f = Fixture::new(wide());
+    let make = |id| {
+        let mut batch = Batch::new(9, id);
+        for name in ["bytes", "requests"] {
+            let sample =
+                MetricSample::new(NOW, "cdn/a", name, Labels::empty(), DELTA, integer(3)).unwrap();
+            batch.push_sample(sample).unwrap();
+        }
+        batch
+    };
+    // Any order within the window counts, and any retry doesn't.
+    for id in [5, 3, 4, 100] {
         assert_eq!(
-            ring.ingest_delta(2, "cdn/a/room2", &name, "", 1, metric + 1, 1),
-            IngestStatus::Folded
+            f.ring.ingest(NOW, &f.source, &make(id)).status,
+            BatchStatus::Applied
+        );
+    }
+    for id in [5, 3, 4, 100] {
+        assert_eq!(
+            f.ring.ingest(NOW, &f.source, &make(id)).status,
+            BatchStatus::Duplicate
         );
     }
     assert_eq!(
-        ring.ingest_delta(3, "cdn/a/room3", "m0", "", 1, 10, 2),
-        IngestStatus::Folded
+        f.ring.ingest(NOW, &f.source, &make(228)).status,
+        BatchStatus::Applied
     );
-    assert!((0..ring.series_count()).any(|index| {
-        ring.series_overflow(index) == Some(true)
-            && ring.series_metric(index) == Some("m0")
-            && ring.series_delta_total(index) == Some(2)
-    }));
+    assert_eq!(
+        f.ring.ingest(NOW, &f.source, &make(100)).status,
+        BatchStatus::Stale
+    );
+    assert_eq!(f.ring.delta_total("", "bytes"), Some(15));
+    // Another authenticated emitter has batches of its own.
+    let other = Source::new(2, Labels::empty());
+    assert_eq!(
+        f.ring.ingest(NOW, &other, &make(5)).status,
+        BatchStatus::Applied
+    );
 }
 
 #[test]
-fn child_caps_are_scoped_to_the_parent_and_count_unique_children() {
-    let mut ring = HotRing::new(Limits::new(8, 2, 16, 8192, 8, 8, 8).unwrap(), 21, 22);
-    assert_eq!(
-        ring.ingest_delta(1, "a/x", "bytes", "", 1, 1, 1),
-        IngestStatus::Accepted
-    );
-    assert_eq!(
-        ring.ingest_delta(2, "a/x", "requests", "", 1, 2, 1),
-        IngestStatus::Accepted
-    );
-    assert_eq!(
-        ring.ingest_delta(3, "b/y", "bytes", "", 1, 3, 1),
-        IngestStatus::Accepted
-    );
-    assert_eq!(
-        ring.ingest_delta(4, "c/z", "bytes", "", 1, 4, 1),
-        IngestStatus::Accepted
-    );
-    assert_eq!(ring.series_overflow(3), Some(false));
-}
-
-#[test]
-fn total_series_limit_allows_the_configured_final_slot() {
-    let mut ring = HotRing::new(Limits::new(8, 8, 2, 4096, 8, 8, 8).unwrap(), 29, 30);
-    assert_eq!(
-        ring.ingest_delta(1, "a/x", "bytes", "", 1, 1, 1),
-        IngestStatus::Accepted
-    );
-    assert_eq!(
-        ring.ingest_delta(2, "b/y", "bytes", "", 1, 2, 1),
-        IngestStatus::Accepted
-    );
-    assert_eq!(ring.series_count(), 2);
-}
-
-#[test]
-fn dedup_window_replaces_the_oldest_emitter() {
-    let mut ring = HotRing::new(Limits::new(8, 8, 4, 65536, 8, 8, 8).unwrap(), 31, 32);
-    assert_eq!(
-        ring.ingest_delta(1, "a", "bytes", "", 1, 1, 1),
-        IngestStatus::Accepted
-    );
-    for emitter in 2..33 {
+fn a_retry_from_before_a_restart_is_known() {
+    let mut f = Fixture::new(wide());
+    for (run, id, status) in [
+        (1, 7, BatchStatus::Applied),
+        (2, 1, BatchStatus::Applied),
+        (1, 7, BatchStatus::Duplicate),
+        (1, 8, BatchStatus::Applied),
+        (2, 1, BatchStatus::Duplicate),
+    ] {
         assert_eq!(
-            ring.ingest_delta(1, "a", "bytes", "", emitter, 1, 1),
-            IngestStatus::Accepted
+            f.ring.ingest(NOW, &f.source, &Batch::new(run, id)).status,
+            status
         );
     }
-    assert_eq!(
-        ring.ingest_delta(1, "a", "bytes", "", 1, 2, 1),
-        IngestStatus::Accepted
-    );
-    assert_eq!(
-        ring.ingest_delta(1, "a", "bytes", "", 33, 1, 1),
-        IngestStatus::Accepted
-    );
-    assert_eq!(
-        ring.ingest_delta(1, "a", "bytes", "", 1, 2, 1),
-        IngestStatus::Duplicate
-    );
 }
 
 #[test]
-fn full_point_window_keeps_accepting_delta_batches() {
-    let mut ring = HotRing::new(Limits::new(8, 8, 4, 1000, 64, 8, 8).unwrap(), 41, 42);
-    for batch in 0..32 {
-        assert_eq!(
-            ring.ingest_delta(1, "a", "bytes", "", 1, batch, 1),
-            IngestStatus::Accepted
-        );
-    }
-    assert_eq!(ring.series_delta_total(0), Some(32));
-    assert!(ring.memory_bytes() <= 1000);
-}
-
-#[test]
-fn late_delta_values_still_contribute_to_the_total() {
-    let mut ring = HotRing::new(limits(), 43, 44);
-    assert_eq!(
-        ring.ingest_delta(100, "a", "bytes", "", 1, 1, 2),
-        IngestStatus::Accepted
-    );
-    assert_eq!(
-        ring.ingest_delta(99, "a", "bytes", "", 2, 1, 3),
-        IngestStatus::Accepted
-    );
-    assert_eq!(ring.series_delta_total(0), Some(5));
-}
-
-#[test]
-fn folded_end_marker_terminates_the_reserved_overflow_series() {
-    let mut ring = HotRing::new(Limits::new(8, 1, 8, 4096, 8, 8, 8).unwrap(), 33, 34);
-    assert_eq!(
-        ring.ingest_delta(1, "cdn/a/room1", "bytes", "", 1, 1, 1),
-        IngestStatus::Accepted
-    );
-    assert_eq!(
-        ring.ingest_delta(2, "cdn/a/room2", "bytes", "", 1, 2, 1),
-        IngestStatus::Folded
-    );
-    assert_eq!(
-        ring.end_series(3, "cdn/a/room2", "bytes", ""),
-        IngestStatus::Ended
-    );
-    assert_eq!(ring.series_ended(1), Some(true));
-}
-
-#[test]
-fn ended_series_slots_are_reclaimed_for_new_cumulative_streams() {
-    let mut ring = HotRing::new(Limits::new(8, 8, 1, 4096, 8, 8, 8).unwrap(), 35, 36);
-    assert_eq!(
-        ring.ingest_cumulative(1, "a", "old", "", Some(1), 1),
-        IngestStatus::Baseline
-    );
-    assert_eq!(ring.end_series(2, "a", "old", ""), IngestStatus::Ended);
-    assert_eq!(
-        ring.ingest_cumulative(3, "b", "new", "", Some(3), 2),
-        IngestStatus::Baseline
-    );
-    assert_eq!(ring.series_scope(0), Some("b"));
-}
-
-#[test]
-fn idle_series_eviction_rebaselines_cumulative_streams() {
-    let limits = Limits::new(8, 8, 8, 4096, 8, 8, 8)
+fn active_emitters_are_never_forgotten() {
+    let limits = wide()
+        .with_emitters(2)
         .unwrap()
-        .with_idle_ttl(5);
-    let mut ring = HotRing::new(limits, 15, 16);
-    assert_eq!(
-        ring.ingest_cumulative(1, "cdn/a", "requests", "", Some(1), 10),
-        IngestStatus::Baseline
-    );
-    ring.evict_idle(20);
-    assert_eq!(
-        ring.ingest_cumulative(20, "cdn/a", "requests", "", Some(1), 100),
-        IngestStatus::Baseline
-    );
-    assert_eq!(ring.evicted_series(), 1);
-    assert_eq!(ring.series_point_count(0), Some(1));
+        .with_times(1000, 1000, 0)
+        .unwrap();
+    let mut f = Fixture::new(limits);
+    let ingest = |f: &mut Fixture, now, id| {
+        f.ring
+            .ingest(now, &Source::new(id, Labels::empty()), &Batch::new(1, 1))
+            .status
+    };
+    assert_eq!(ingest(&mut f, NOW, 1), BatchStatus::Applied);
+    assert_eq!(ingest(&mut f, NOW, 2), BatchStatus::Applied);
+    assert_eq!(ingest(&mut f, NOW, 3), BatchStatus::Refused);
+    assert_eq!(ingest(&mut f, NOW, 1), BatchStatus::Duplicate);
+    assert_eq!(f.ring.stats().refused_batches, 1);
+    assert_eq!(ingest(&mut f, NOW + 1001, 3), BatchStatus::Applied);
 }
 
 #[test]
-fn point_flush_cursor_reports_unflushed_eviction() {
-    let mut ring = HotRing::new(Limits::new(4, 4, 4, 1024, 1, 4, 4).unwrap(), 17, 18);
+fn cumulative_streams_count_only_what_is_new() {
+    use PointKind::*;
+    let cases: &[(&[(Option<u64>, u64)], &[(PointKind, u64)])] = &[
+        // A new stream with a known start brings its lifetime.
+        (
+            &[(Some(10), 100), (Some(10), 130), (Some(10), 130)],
+            &[(Start, 100), (Increase, 30), (Increase, 0)],
+        ),
+        // Without one, the first value may be old. After a decrease, all of the value is new.
+        (
+            &[(None, 100), (None, 130), (None, 20)],
+            &[(Baseline, 0), (Increase, 30), (Reset, 20)],
+        ),
+        // A later start is a restart, even if the value is higher.
+        (
+            &[(Some(10), 100), (Some(20), 150)],
+            &[(Start, 100), (Reset, 150)],
+        ),
+        // A decrease under the same start contradicts it, so nothing counts.
+        (
+            &[(Some(10), 100), (Some(10), 40), (Some(10), 45)],
+            &[(Start, 100), (Reset, 0), (Increase, 5)],
+        ),
+        // An older start is a leftover of the process before.
+        (
+            &[(Some(20), 100), (Some(10), 500), (Some(20), 101)],
+            &[(Start, 100), (Increase, 1)],
+        ),
+        // A start that is learned later is of the same stream if it was before what is here.
+        (
+            &[(None, 100), (Some(10), 130), (None, 140)],
+            &[(Baseline, 0), (Increase, 30), (Increase, 10)],
+        ),
+        (
+            &[(None, 100), (Some(NOW + 1), 130)],
+            &[(Baseline, 0), (Reset, 130)],
+        ),
+    ];
+    for (sent, expected) in cases {
+        let mut f = Fixture::new(wide());
+        for (step, (start_ms, value)) in sent.iter().enumerate() {
+            let temporality = Temporality::Cumulative {
+                start_ms: *start_ms,
+            };
+            f.now = NOW + step as u64 * 10;
+            f.send(f.now, "a", "n", &[], temporality, integer(*value));
+        }
+        let key = f.only("a", false, "n");
+        assert_eq!(f.counted(key), *expected);
+        assert_eq!(
+            f.total(key),
+            expected.iter().map(|point| point.1).sum::<u64>()
+        );
+    }
+}
+
+#[test]
+fn a_series_that_was_evicted_comes_back_as_a_baseline() {
+    let limits = wide().with_times(1000, 1000, 0).unwrap();
+    let mut f = Fixture::new(limits);
+    f.send(NOW, "a", "n", &[], since(5), integer(100));
+    f.now += 2000;
+    f.ring.sweep(f.now);
     assert_eq!(
-        ring.ingest_delta(1, "cdn/a", "bytes", "", 1, 1, 1),
-        IngestStatus::Accepted
+        (f.ring.series_count(), f.ring.stats().evicted_series),
+        (0, 1)
+    );
+    // Another series with a known start is still new.
+    f.send(f.now, "a", "other", &[], since(5), integer(7));
+    f.send(f.now, "a", "n", &[], since(5), integer(160));
+    f.send(f.now, "a", "n", &[], since(5), integer(165));
+    let key = f.only("a", false, "n");
+    assert_eq!(
+        f.counted(key),
+        [(PointKind::Baseline, 0), (PointKind::Increase, 5)]
+    );
+    let other = f.only("a", false, "other");
+    assert_eq!(f.counted(other), [(PointKind::Start, 7)]);
+}
+
+#[test]
+fn evictions_beyond_what_is_remembered_never_count_twice() {
+    // Two tombstones, but three evicted series.
+    let limits = narrow(2, 2, 2).with_times(1000, 1000, 0).unwrap();
+    let mut f = Fixture::new(limits);
+    let mut last = 0;
+    for name in ["one", "two", "three"] {
+        last = f.now;
+        f.send(f.now, "a", name, &[], since(5), integer(100));
+        f.now += 2000;
+    }
+    f.ring.sweep(f.now);
+    // The first one was forgotten, so a start from before it went is a baseline.
+    f.send(f.now, "a", "one", &[], since(5), integer(200));
+    let key = f.only("a", false, "one");
+    assert_eq!(f.counted(key), [(PointKind::Baseline, 0)]);
+    // A process that started since can't have been counted.
+    f.send(f.now, "a", "new", &[], since(last), integer(3));
+    let key = f.only("a", false, "new");
+    assert_eq!(f.counted(key), [(PointKind::Start, 3)]);
+}
+
+#[test]
+fn a_refused_first_sample_doesnt_forget_the_eviction() {
+    let limits = wide().with_times(1000, 1000, 0).unwrap();
+    let mut f = Fixture::new(limits);
+    f.send(
+        NOW,
+        "a",
+        "n",
+        &[],
+        since(5),
+        SampleValue::Histogram(histogram(0, 9, 1.0, &[])),
+    );
+    f.now += 2000;
+    // Late samples of a series that isn't here are refused before it is made.
+    f.send(NOW, "a", "n", &[], since(5), integer(1));
+    f.send(
+        f.now,
+        "a",
+        "n",
+        &[],
+        since(5),
+        SampleValue::Histogram(histogram(0, 20, 1.0, &[])),
+    );
+    let key = f.only("a", false, "n");
+    assert_eq!(f.counted(key), [(PointKind::Baseline, 0)]);
+}
+
+#[test]
+fn an_end_marker_is_immediate_and_a_known_stream_goes_on() {
+    let mut f = Fixture::new(wide());
+    f.send(NOW, "a", "n", &[], since(5), integer(10));
+    f.send(NOW + 1, "a", "n", &[], since(5), SampleValue::EndOfSeries);
+    let key = f.only("a", false, "n");
+    assert_eq!(f.ring.series_ended_ms(key), Some(NOW + 1));
+    f.send(NOW + 2, "a", "n", &[], since(5), SampleValue::EndOfSeries);
+    assert_eq!(f.ring.stats().ended, 1);
+    // Not later than the end.
+    assert_eq!(
+        f.send(NOW + 1, "a", "n", &[], since(5), integer(11))
+            .dropped,
+        1
+    );
+    f.send(NOW + 3, "a", "n", &[], since(5), integer(14));
+    assert_eq!(f.ring.series_ended_ms(key), None);
+    assert_eq!(
+        f.counted(key),
+        [
+            (PointKind::Start, 10),
+            (PointKind::EndOfSeries, 0),
+            (PointKind::Increase, 4)
+        ]
+    );
+    // Without a start, it could be another stream.
+    f.send(NOW, "a", "m", &[], UNKNOWN, integer(10));
+    f.send(NOW + 1, "a", "m", &[], UNKNOWN, SampleValue::EndOfSeries);
+    f.send(NOW + 2, "a", "m", &[], UNKNOWN, integer(90));
+    assert_eq!(f.total(f.only("a", false, "m")), 0);
+}
+
+#[test]
+fn the_end_of_a_folded_child_leaves_its_siblings_alone() {
+    let mut f = Fixture::new(narrow(8, 8, 1));
+    f.delta("a/one", "n", 1);
+    f.delta("a/two", "n", 2);
+    f.delta("a/three", "n", 3);
+    f.send(NOW, "a/two", "n", &[], DELTA, SampleValue::EndOfSeries);
+    let key = f.only("a", true, "n");
+    assert_eq!(f.ring.series_ended_ms(key), None);
+    assert_eq!(f.ring.stats().unmatched_ends, 1);
+    assert_eq!(f.total(key), 5);
+}
+
+#[test]
+fn overflow_is_exact_at_each_depth_and_never_a_scope() {
+    let mut f = Fixture::new(narrow(64, 2, 2));
+    for (scope, value) in [
+        ("cdn/pid/a", 1),
+        ("cdn/pid/b", 2),
+        ("cdn/pid/c", 4),
+        ("cdn/pid/d/deep", 8),
+        ("cdn/other", 16),
+        ("edge/x", 32),
+        ("third", 64),
+    ] {
+        f.delta(scope, "bytes", value);
+    }
+    // The scope's own cap folds other names into its own overflow.
+    f.delta("cdn/pid/a", "one", 1);
+    let report = f.delta("cdn/pid/a", "two", 5);
+    assert_eq!((report.stored, report.folded, report.dropped), (0, 1, 0));
+    assert_eq!(f.total(f.only("cdn/pid", true, "bytes")), 12);
+    assert_eq!(f.total(f.only("", true, "bytes")), 64);
+    assert_eq!(f.total(f.only("cdn/pid/a", true, "two")), 5);
+    for (prefix, total) in [
+        ("cdn/pid", 15),
+        ("cdn", 31),
+        ("edge", 32),
+        ("", 127),
+        ("cd", 0),
+    ] {
+        assert_eq!(f.ring.delta_total(prefix, "bytes"), Some(total), "{prefix}");
+    }
+    let refused = MetricSample::new(
+        NOW,
+        "cdn/.overflow",
+        "n",
+        Labels::empty(),
+        DELTA,
+        integer(1),
+    );
+    assert!(matches!(refused, Err(WireError::Invalid)));
+}
+
+#[test]
+fn an_escaped_slash_doesnt_split_a_scope() {
+    let mut f = Fixture::new(narrow(8, 8, 1));
+    f.delta("a\\/b/c", "n", 1);
+    f.delta("a\\/b/d", "n", 2);
+    assert_eq!(f.total(f.only("a\\/b", true, "n")), 2);
+}
+
+#[test]
+fn overflow_keeps_verified_and_low_cardinality_labels() {
+    let limits = narrow(8, 8, 1).with_overflow(1, 16, 2, 1000).unwrap();
+    let mut f = Fixture::new(limits);
+    f.source = Source::new(1, labels(&[("node", "n1")]));
+    f.delta("a/first", "n", 1);
+    for user in 0..20u64 {
+        let user = user.to_string();
+        let region = if user.len() == 1 { "us" } else { "eu" };
+        // The peer can't replace what the collector verified.
+        let pairs = [
+            ("node", "forged"),
+            ("region", region),
+            ("user", user.as_str()),
+        ];
+        assert_eq!(
+            f.send(NOW, "a/second", "n", &pairs, DELTA, integer(1))
+                .folded,
+            1
+        );
+    }
+    let mut seen = HashMap::new();
+    for key in f.find("a", true, "n") {
+        let pairs = f.label_pairs(key);
+        assert_eq!(pairs[0], ("node".to_owned(), "n1".to_owned()));
+        seen.insert((pairs[1].1.clone(), pairs[2].1.clone()), f.total(key));
+    }
+    let expected = [
+        ("us", "0", 1),
+        ("us", "1", 1),
+        ("us", "__other__", 8),
+        ("eu", "__other__", 10),
+    ];
+    assert_eq!(seen.len(), expected.len(), "{seen:?}");
+    for (region, user, total) in expected {
+        assert_eq!(seen[&(region.to_owned(), user.to_owned())], total);
+    }
+}
+
+#[test]
+fn overflow_gives_up_peer_labels_before_verified_ones() {
+    let limits = narrow(8, 8, 1).with_overflow(1, 3, 16, 1000).unwrap();
+    let mut f = Fixture::new(limits);
+    f.delta("a/first", "n", 1);
+    for (node, value) in [("n1", 1), ("n1", 2), ("n2", 4), ("n3", 8)] {
+        f.source = Source::new(value, labels(&[("node", node)]));
+        let region = value.to_string();
+        f.send(
+            NOW,
+            "a/second",
+            "n",
+            &[("region", &region)],
+            DELTA,
+            integer(value),
+        );
+    }
+    let mut seen: Vec<_> = f
+        .find("a", true, "n")
+        .into_iter()
+        .map(|key| (f.total(key), f.label_pairs(key).len()))
+        .collect();
+    seen.sort();
+    // All of n1's first region, n1 without its region, and then nothing but the total.
+    assert_eq!(seen, [(1, 2), (2, 2), (12, 1)]);
+    assert_eq!(f.ring.delta_total("a", "n"), Some(16));
+    // A second name has no room, and says so.
+    assert_eq!(f.delta("a/second", "m", 1).dropped, 1);
+    assert_eq!(f.ring.stats().cardinality_dropped, 1);
+}
+
+#[test]
+fn reserved_overflow_survives_a_full_table() {
+    let mut f = Fixture::new(narrow(2, 8, 8));
+    f.delta("a/x", "n", 1);
+    f.delta("b/x", "n", 1);
+    for scope in ["a/y", "b/y", "c/y"] {
+        assert_eq!(f.delta(scope, "n", 10).folded, 1, "{scope}");
+        let cumulative = f.send(NOW, scope, "c", &[], since(1), integer(9));
+        assert_eq!(cumulative.dropped, 1);
+        let gauge = SampleValue::Gauge(GaugeValue::Integer(1));
+        assert_eq!(f.send(NOW, scope, "g", &[], UNKNOWN, gauge).dropped, 1);
+    }
+    assert_eq!(f.ring.stats().cardinality_dropped, 6);
+    assert_eq!(f.ring.delta_total("", "n"), Some(32));
+}
+
+#[test]
+fn an_ended_series_makes_room_only_when_there_is_none() {
+    let mut f = Fixture::new(narrow(1, 8, 8));
+    f.send(NOW, "a", "old", &[], since(1), integer(1));
+    assert_eq!(
+        f.send(NOW, "b", "new", &[], since(1), integer(2)).dropped,
+        1
+    );
+    f.send(NOW, "a", "old", &[], since(1), SampleValue::EndOfSeries);
+    assert_eq!(f.ring.series_count(), 1);
+    assert_eq!(f.send(NOW, "b", "new", &[], since(1), integer(2)).stored, 1);
+    assert_eq!(f.total(f.only("b", false, "new")), 2);
+}
+
+#[test]
+fn a_name_has_one_kind() {
+    let mut f = Fixture::new(wide());
+    f.delta("a", "n", 1);
+    let gauge = SampleValue::Gauge(GaugeValue::Integer(1));
+    assert_eq!(f.send(NOW, "a", "n", &[], UNKNOWN, gauge).dropped, 1);
+    assert_eq!(f.send(NOW, "a", "n", &[], since(1), integer(1)).dropped, 1);
+    assert_eq!(f.ring.stats().kind_dropped, 2);
+    assert_eq!(
+        f.ring.series_kind(f.only("a", false, "n")),
+        Some(StreamKind::DeltaInteger)
+    );
+}
+
+#[test]
+fn values_that_fit_no_total_are_refused_whole() {
+    let mut f = Fixture::new(wide());
+    f.delta("a", "n", u64::MAX);
+    assert_eq!(f.delta("a", "n", 1).dropped, 1);
+    let float = |value| SampleValue::Counter(CounterValue::Float(finite(value)));
+    assert_eq!(f.send(NOW, "a", "f", &[], DELTA, float(-1.0)).dropped, 1);
+    assert_eq!(f.send(NOW, "a", "f", &[], DELTA, float(f64::MAX)).stored, 1);
+    assert_eq!(
+        f.send(NOW, "a", "f", &[], DELTA, float(f64::MAX)).dropped,
+        1
+    );
+    assert_eq!(f.ring.stats().range_dropped, 3);
+    assert_eq!(f.total(f.only("a", false, "n")), u64::MAX);
+}
+
+#[test]
+fn late_samples_count_within_the_window() {
+    let limits = wide().with_times(5000, 5000, 100).unwrap();
+    let mut f = Fixture::new(limits);
+    f.delta("a", "n", 1);
+    assert_eq!(
+        f.send(NOW - 5000, "a", "n", &[], DELTA, integer(2)).stored,
+        1
     );
     assert_eq!(
-        ring.ingest_delta(2, "cdn/a", "bytes", "", 1, 2, 2),
-        IngestStatus::Accepted
+        f.send(NOW - 5001, "a", "n", &[], DELTA, integer(4)).dropped,
+        1
     );
-    assert_eq!(ring.unflushed_evictions(), 1);
-    ring.mark_flushed(2);
-    assert_eq!(ring.flush_count_after(2), 0);
+    assert_eq!(
+        f.send(NOW + 100, "a", "n", &[], DELTA, integer(8)).stored,
+        1
+    );
+    assert_eq!(
+        f.send(NOW + 101, "a", "n", &[], DELTA, integer(16)).dropped,
+        1
+    );
+    assert_eq!(f.ring.delta_total("", "n"), Some(11));
+    let key = f.only("a", false, "n");
+    assert_eq!(f.ring.next_in_range(key, 0, NOW - 9000, NOW - 1), Some(1));
+    assert_eq!(f.ring.next_in_range(key, 1, NOW, NOW), None);
+    // An ordered series has no place for an older value.
+    let gauge = |value| SampleValue::Gauge(GaugeValue::Integer(value));
+    f.send(NOW, "a", "g", &[], UNKNOWN, gauge(1));
+    assert_eq!(f.send(NOW - 1, "a", "g", &[], UNKNOWN, gauge(2)).dropped, 1);
+    let stats = f.ring.stats();
+    assert_eq!((stats.late_dropped, stats.future_dropped), (2, 1));
+}
+
+#[test]
+fn the_ring_wraps_and_counts_what_was_not_flushed() {
+    let mut f = Fixture::new(wide().with_storage(8, 5).unwrap());
+    for value in 1..=12u64 {
+        f.delta("a", "n", value);
+        if value == 9 {
+            assert_eq!(f.ring.seal(), 9);
+            f.ring.mark_flushed(4);
+        }
+    }
+    let key = f.only("a", false, "n");
+    let values: Vec<u64> = f.counted(key).iter().map(|point| point.1).collect();
+    assert_eq!(values, [8, 9, 10, 11, 12]);
+    let stats = f.ring.stats();
+    // Points 1 to 4 went before the flush, and 5 to 7 after the cursor that it had.
+    assert_eq!((stats.evicted_points, stats.unflushed_points), (7, 7));
+    assert_eq!(f.ring.first_after(key, 0), Some(0));
+    assert_eq!(f.ring.first_after(key, 9), Some(2));
+    assert_eq!(f.ring.first_after(key, 12), None);
+    // Nobody can have flushed what isn't sealed.
+    f.ring.mark_flushed(u64::MAX);
+    assert_eq!(f.ring.flushed_cursor(), 9);
+    f.delta("a", "n", 13);
+    f.delta("a", "n", 14);
+    assert_eq!(f.ring.stats().unflushed_points, 7);
+    f.delta("a", "n", 15);
+    assert_eq!(f.ring.stats().unflushed_points, 8);
+}
+
+#[test]
+fn an_overflow_point_joins_a_step_until_it_is_sealed() {
+    let mut f = Fixture::new(narrow(8, 8, 1));
+    f.delta("a/one", "n", 1);
+    for value in [1, 2, 4] {
+        f.delta("a/two", "n", value);
+    }
+    f.ring.seal();
+    f.delta("a/two", "n", 8);
+    f.send(NOW + 1000, "a/two", "n", &[], DELTA, integer(16));
+    f.send(NOW, "a/three", "n", &[], DELTA, integer(32));
+    let key = f.only("a", true, "n");
+    let values: Vec<u64> = f.counted(key).iter().map(|point| point.1).collect();
+    assert_eq!(values, [7, 40, 16]);
+}
+
+fn runs(ring: &HotRing, key: u64, index: u32) -> Vec<(i32, u64)> {
+    let summary = ring.point_histogram(key, index).expect("a histogram");
+    (0..summary.positive_runs)
+        .map(|run| {
+            let BucketRun { offset, count } = ring.point_positive_run(key, index, run).unwrap();
+            (offset, count)
+        })
+        .collect()
+}
+
+#[test]
+fn histograms_keep_every_bucket() {
+    let mut f = Fixture::new(wide());
+    let send = |f: &mut Fixture, at, start, value| {
+        f.send(
+            at,
+            "a",
+            "h",
+            &[],
+            since(start),
+            SampleValue::Histogram(value),
+        )
+    };
+    send(&mut f, NOW, 5, histogram(2, 1, 10.0, &[(-3, 2), (4, 5)]));
+    send(
+        &mut f,
+        NOW + 1,
+        5,
+        histogram(2, 1, 16.0, &[(-3, 2), (4, 6), (9, 1)]),
+    );
+    // A coarser snapshot of the same stream: -3 and 4 are now -2 and 2.
+    send(
+        &mut f,
+        NOW + 2,
+        5,
+        histogram(1, 2, 20.0, &[(-2, 2), (2, 6), (4, 3)]),
+    );
+    send(&mut f, NOW + 3, 9, histogram(1, 0, 2.0, &[(0, 1)]));
+    let key = f.only("a", false, "h");
+    let kinds: Vec<_> = f.counted(key).iter().map(|point| point.0).collect();
+    use PointKind::*;
+    assert_eq!(kinds, [Start, Increase, Increase, Reset]);
+    assert_eq!(runs(&f.ring, key, 0), [(-3, 2), (4, 5)]);
+    assert_eq!(runs(&f.ring, key, 1), [(4, 1), (9, 1)]);
+    assert_eq!(runs(&f.ring, key, 2), [(4, 2)]);
+    assert_eq!(runs(&f.ring, key, 3), [(0, 1)]);
+    let summary = f.ring.point_histogram(key, 2).unwrap();
+    assert_eq!((summary.zero_count, summary.count), (1, 3));
+    assert_eq!(summary.sum.get(), 4.0);
+    assert_eq!(f.total(key), 8 + 2 + 3 + 1);
+}
+
+#[test]
+fn folded_histograms_add_up_bucket_by_bucket() {
+    let mut f = Fixture::new(narrow(8, 8, 1));
+    f.delta("a/first", "n", 1);
+    let mut random = Random(3);
+    let mut model: HashMap<i32, u64> = HashMap::new();
+    let mut zeros = 0;
+    for _ in 0..200 {
+        // 200 distinct indexes don't fit in 160 runs, so the scale has to go down.
+        let mut offsets: Vec<i32> = (0..5).map(|_| random.below(2000) as i32 - 1000).collect();
+        offsets.sort();
+        offsets.dedup();
+        let made: Vec<(i32, u64)> = offsets
+            .into_iter()
+            .map(|offset| (offset, 1 + random.below(9)))
+            .collect();
+        for (offset, count) in &made {
+            *model.entry(*offset).or_default() += count;
+        }
+        zeros += 1;
+        let value = SampleValue::Histogram(histogram(8, 1, 0.5, &made));
+        assert_eq!(f.send(NOW, "a/more", "h", &[], DELTA, value).folded, 1);
+    }
+    let key = f.only("a", true, "h");
+    assert_eq!(f.ring.series_point_count(key), Some(1));
+    let summary = f.ring.point_histogram(key, 0).unwrap();
+    assert!(summary.scale < 8);
+    let mut coarse: HashMap<i32, u64> = HashMap::new();
+    for (offset, count) in model {
+        *coarse
+            .entry(offset.div_euclid(1 << (8 - summary.scale)))
+            .or_default() += count;
+    }
+    let mut expected: Vec<_> = coarse.into_iter().collect();
+    expected.sort();
+    assert_eq!(runs(&f.ring, key, 0), expected);
+    assert_eq!(summary.zero_count, zeros);
+    assert_eq!(summary.sum.get(), 100.0);
+}
+
+#[test]
+fn a_wider_zero_bucket_takes_the_buckets_below_it() {
+    let mut f = Fixture::new(narrow(8, 8, 1).with_overflow(4, 4, 4, 1000).unwrap());
+    f.delta("a/first", "n", 1);
+    let fine = histogram(0, 1, 1.0, &[(-4, 2), (-1, 3), (3, 4)]);
+    // A threshold of 1 lies at the top of bucket -1, which holds up to 1.
+    let wide = ExpHistogram::new(0, finite(1.0), 5, finite(1.0), None, None).unwrap();
+    for value in [fine, wide] {
+        f.send(NOW, "a/x", "h", &[], DELTA, SampleValue::Histogram(value));
+    }
+    let key = f.only("a", true, "h");
+    let summary = f.ring.point_histogram(key, 0).unwrap();
+    assert_eq!(summary.count, 15);
+    assert_eq!(summary.zero_count + runs(&f.ring, key, 0)[0].1, 11);
+}
+
+fn event(seq: u64, scope: &str) -> Event {
+    let mut event = Event::new(seq, NOW, scope, "joined", labels(&[("region", "us")])).unwrap();
+    event.push_field("viewer", "7").unwrap();
+    event
+}
+
+#[test]
+fn events_are_whole_deduplicated_and_bounded_by_scope() {
+    let mut f = Fixture::new(wide().with_events(4, 2).unwrap());
+    f.source = Source::new(1, labels(&[("node", "n1")]));
+    for (seq, scope) in [(1, "a"), (1, "a"), (2, "a"), (3, "b"), (4, "a")] {
+        let mut batch = f.batch();
+        batch.push_event(event(seq, scope)).unwrap();
+        f.ring.ingest(NOW, &f.source, &batch);
+    }
+    let stats = f.ring.stats();
+    assert_eq!((stats.duplicate_events, stats.evicted_events), (1, 1));
+    let keys: Vec<u64> =
+        std::iter::successors(f.ring.first_event(), |key| f.ring.next_event(*key)).collect();
+    let seqs: Vec<_> = keys
+        .iter()
+        .map(|key| f.ring.event_seq(*key).unwrap())
+        .collect();
+    // The scope's own oldest one went, and not that of the other scope.
+    assert_eq!(seqs, [2, 3, 4]);
+    assert_eq!(f.ring.event_scope(keys[1]), Some("b"));
+    assert_eq!(f.ring.event_kind(keys[1]), Some("joined"));
+    assert_eq!(f.ring.event_label_value(keys[1], 0), Some("n1"));
+    assert_eq!(f.ring.event_label_key(keys[1], 1), Some("region"));
+    assert_eq!(f.ring.event_field_value(keys[1], 0), Some("7"));
+    assert_eq!(f.ring.event_run_id(keys[1]), Some(1));
+    // A full table takes the oldest of all for a scope that has none.
+    for (seq, scope) in [(5, "c"), (6, "d")] {
+        let mut batch = f.batch();
+        batch.push_event(event(seq, scope)).unwrap();
+        assert_eq!(f.ring.ingest(NOW, &f.source, &batch).events_stored, 1);
+    }
+    assert_eq!(f.ring.event_count(), 4);
+    assert_eq!(f.ring.event_seq(keys[0]), None);
+    f.ring.sweep(NOW + 900_001);
+    assert_eq!((f.ring.event_count(), f.ring.prefix_count()), (0, 1));
+}
+
+#[test]
+fn an_event_that_evicts_its_own_child_keeps_its_prefix() {
+    let mut f = Fixture::new(wide().with_events(1, 1).unwrap());
+    for (seq, scope) in [(1, "a/b"), (2, "a"), (3, "a/b/c"), (4, "a/b")] {
+        let mut batch = f.batch();
+        batch.push_event(event(seq, scope)).unwrap();
+        assert_eq!(f.ring.ingest(NOW, &f.source, &batch).events_stored, 1);
+        assert_eq!(
+            f.ring.prefix_count() as usize,
+            2 + scope.matches('/').count()
+        );
+    }
+}
+
+/// Random hostile traffic against small limits. The totals, the counts and the allocator are the oracles.
+#[test]
+fn no_traffic_breaks_a_bound_or_loses_a_delta() {
+    for seed in 1..=24u64 {
+        let mut random = Random(seed * 7919);
+        let limits = Limits::new(1_200_000, 24, 4, 3)
+            .unwrap()
+            .with_storage(24, 1 + random.below(40) as u32)
+            .unwrap()
+            .with_overflow(3, 5, 3, 1000)
+            .unwrap()
+            .with_events(16, 5)
+            .unwrap()
+            .with_emitters(4)
+            .unwrap()
+            .with_times(30_000, 60_000, 1000)
+            .unwrap();
+        let before = LIVE.get();
+        let mut f = Fixture::new(limits);
+        let empty = f.ring.memory_bytes();
+        let mut accepted: HashMap<(String, String), u64> = HashMap::new();
+        let mut dropped = 0;
+        for _ in 0..1500 {
+            let depth = 1 + random.below(4);
+            let scope: Vec<String> = (0..depth)
+                .map(|_| format!("s{}", random.below(5)))
+                .collect();
+            let scope = scope.join("/");
+            let name = format!("n{}", random.below(3));
+            let user = random.below(12).to_string();
+            let pairs = [("user", user.as_str()), ("zone", "z")];
+            let pairs = &pairs[..random.below(3) as usize];
+            let at = f.now - random.below(3000);
+            let value = random.below(1000);
+            f.now += random.below(20);
+            match random.below(8) {
+                0..=3 => {
+                    let report = f.send(at, &scope, &name, pairs, DELTA, integer(value));
+                    dropped += report.dropped as u64;
+                    if report.stored + report.folded == 1 {
+                        *accepted.entry((scope, name)).or_default() += value;
+                    }
+                }
+                4 => {
+                    dropped += f
+                        .send(at, &scope, "c", pairs, since(1), integer(value))
+                        .dropped as u64
+                }
+                5 => {
+                    let mut offsets: Vec<i32> = (0..random.below(60))
+                        .map(|_| random.0 as i32 ^ random.below(1 << 31) as i32)
+                        .collect();
+                    offsets.sort();
+                    offsets.dedup();
+                    let made: Vec<_> = offsets.into_iter().map(|offset| (offset, 1)).collect();
+                    let value = SampleValue::Histogram(histogram(20, 0, 1.0, &made));
+                    let temporality = if random.below(2) == 0 {
+                        DELTA
+                    } else {
+                        since(1)
+                    };
+                    let name = if temporality == DELTA { "h" } else { "hc" };
+                    dropped += f.send(at, &scope, name, pairs, temporality, value).dropped as u64;
+                }
+                6 => {
+                    let end = SampleValue::EndOfSeries;
+                    dropped += f.send(at, &scope, "c", pairs, since(1), end).dropped as u64;
+                }
+                _ => {
+                    let seq = random.below(4000);
+                    let mut batch = f.batch();
+                    batch
+                        .push_event(Event::new(seq, at, &scope, "e", labels(pairs)).unwrap())
+                        .unwrap();
+                    f.ring.ingest(f.now, &f.source, &batch);
+                }
+            }
+            assert!(f.ring.memory_bytes() <= limits.max_bytes);
+            assert!(LIVE.get() - before <= f.ring.memory_bytes() as i64 + 4096);
+            assert!(f.ring.series_count() <= 24 + 24 * 15);
+            assert!(f.ring.prefix_count() <= 24);
+        }
+        let stats = f.ring.stats();
+        assert!(stats.folded > 0);
+        let counted = stats.cardinality_dropped
+            + stats.late_dropped
+            + stats.future_dropped
+            + stats.kind_dropped
+            + stats.range_dropped
+            + stats.bytes_dropped
+            + stats.unmatched_ends;
+        assert_eq!(counted, dropped);
+        // Ended cumulative series may have gone, but no Delta one did, so each depth has all that was accepted.
+        for name in ["n0", "n1", "n2"] {
+            for prefix in ["", "s0", "s1", "s1/s2", "s4/s0/s1"] {
+                let sum: u64 = accepted
+                    .iter()
+                    .filter(|((scope, of), _)| {
+                        of == name
+                            && (prefix.is_empty()
+                                || scope == prefix
+                                || scope.starts_with(&format!("{prefix}/")))
+                    })
+                    .map(|(_, value)| value)
+                    .sum();
+                // What a shorter prefix folded isn't below a longer one, which can only miss some of it.
+                let total = f.ring.delta_total(prefix, name).unwrap();
+                if prefix.is_empty() {
+                    assert_eq!(total, sum, "seed {seed} {name}");
+                } else {
+                    assert!(total <= sum, "seed {seed} {prefix} {name}");
+                }
+            }
+        }
+        // Nothing stays charged once everything went.
+        f.ring.sweep(f.now + 100_000);
+        assert_eq!((f.ring.series_count(), f.ring.prefix_count()), (0, 1));
+        assert_eq!(f.ring.memory_bytes(), empty);
+    }
 }

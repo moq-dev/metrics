@@ -1,660 +1,601 @@
-//! The bounded owner of live series, counters and the hot sample window.
+//! The owner of every series, prefix, emitter and event, and the one way in: a whole batch of an authenticated emitter.
 
-use crate::cardinality::{self, SeededState};
-use crate::model::*;
+use metrics_wire::batch::Batch;
+use metrics_wire::model::{Event, Label, Labels, MetricSample, SampleValue, Temporality, MAX_SCOPE_PARTS};
+use crate::emitter::{BatchStatus, Emitter};
+use crate::limits::{count, Budget, Limits, Stats, OVERFLOW_IDENTITY_BYTES};
+use crate::prefix::{build, build_verified, own, segment_end, stamped_bytes, text_bytes, Prefix, OTHER};
+use crate::seed::{SeededState, Stamped};
+use crate::series::{first_capacity, is_negative, ring_bytes, Refusal, Series, Store, StreamKind};
+use crate::slab::Slab;
+
+/// How many of the longest unused series a new one looks at for one that has ended, if there is no free slot.
+const RECLAIM_SCAN: u32 = 64;
+
+/// Who sent a batch, as the collector or relay authenticated it. Nothing here comes from the frame.
+#[derive(Drop)]
+pub struct Source {
+    pub(crate) emitter_id: u64,
+    pub(crate) metadata: Labels,
+}
+
+impl Source {
+    /// The metadata, such as the node and region, replaces the peer's labels of the same keys.
+    pub fn new(emitter_id: u64, metadata: Labels) -> Source { Source { emitter_id, metadata } }
+}
+
+/// What became of the samples and events of one batch.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct IngestReport {
+    pub status: BatchStatus,
+    pub stored: u32,
+    /// Delta samples that an overflow series counted.
+    pub folded: u32,
+    pub dropped: u32,
+    pub events_stored: u32,
+    /// Duplicates, and those that no limit had room for.
+    pub events_dropped: u32,
+}
+
+/// A series that went after a cumulative stream was counted. If the stream comes back, its lifetime isn't new.
+#[derive(Copy, Clone, Drop)]
+struct Tombstone {
+    last_ms: u64,
+}
 
 #[derive(Drop)]
-pub struct Series {
-    pub(crate) key: String,
-    pub(crate) scope: String,
-    pub(crate) metric: String,
-    pub(crate) labels: String,
-    pub(crate) tag: u64,
-    pub(crate) kind: StreamKind,
-    pub(crate) overflow: bool,
-    pub(crate) last_start_ms: Option<u64>,
-    pub(crate) last_value: u64,
-    pub(crate) last_timestamp_ms: Option<u64>,
-    pub(crate) ended_at_ms: Option<u64>,
-    pub(crate) has_baseline: bool,
-    pub(crate) ended: bool,
-    pub(crate) delta_total: u64,
-    pub(crate) points: Vec<Point>,
+pub struct StoredEvent {
+    pub node: u32,
+    pub emitter_id: u64,
+    pub run_id: u128,
+    pub cursor: u64,
+    pub seen_ms: u64,
+    /// The next event of the same prefix.
+    pub next: Option<u32>,
+    pub bytes: u64,
+    pub event: Event,
 }
 
-impl Series {
-    fn new(key: String, scope: &str, metric: &str, labels: &str, tag: u64, kind: StreamKind, overflow: bool) -> Option<Series> {
-        Some(Series {
-            key,
-            scope: own_text(scope)?,
-            metric: own_text(metric)?,
-            labels: own_text(labels)?,
-            tag,
-            kind,
-            overflow,
-            last_start_ms: None,
-            last_value: 0,
-            last_timestamp_ms: None,
-            ended_at_ms: None,
-            has_baseline: false,
-            ended: false,
-            delta_total: 0,
-            points: Vec::new(),
-        })
-    }
-}
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+enum Outcome { Stored, Folded, Dropped }
 
 #[derive(Drop)]
 pub struct HotRing {
     pub(crate) limits: Limits,
     pub(crate) seeds: SeededState,
-    pub(crate) series: Vec<Series>,
-    pub(crate) events: Vec<EventRecord>,
-    pub(crate) dedup: Vec<DedupEntry>,
-    pub(crate) next_dedup_order: u64,
-    pub(crate) open_delta_emitter: Option<u64>,
-    pub(crate) open_delta_batch: Option<u64>,
-    pub(crate) next_cursor: u64,
-    pub(crate) ring_bytes: u64,
-    pub(crate) cardinality_dropped: u64,
-    pub(crate) delta_dropped: u64,
-    pub(crate) cumulative_dropped: u64,
-    pub(crate) gauge_dropped: u64,
-    pub(crate) histogram_dropped: u64,
-    pub(crate) duplicate_batches: u64,
-    pub(crate) reset_count: u64,
-    pub(crate) baseline_count: u64,
-    pub(crate) ended_count: u64,
-    pub(crate) folded_count: u64,
-    pub(crate) evicted_points: u64,
-    pub(crate) out_of_order_dropped: u64,
-    pub(crate) evicted_series: u64,
-    pub(crate) flushed_cursor: Option<u64>,
-    pub(crate) unflushed_evictions: u64,
-    pub(crate) events_dropped: u64,
-    pub(crate) next_event_cursor: u64,
-    pub(crate) event_flushed_cursor: Option<u64>,
-    pub(crate) unflushed_event_evictions: u64,
+    pub(crate) budget: Budget,
+    pub(crate) stats: Stats,
+    pub(crate) series: Slab<Series>,
+    /// Series that don't overflow. The other slots are reserved.
+    pub(crate) exact: u32,
+    pub(crate) prefixes: Slab<Prefix>,
+    pub(crate) root: u32,
+    pub(crate) events: Slab<StoredEvent>,
+    emitters: Slab<Emitter>,
+    tombstones: Slab<Tombstone>,
+    /// The latest time in a tombstone that had to go. A stream that started before may be one that was counted.
+    forgotten_ms: Option<u64>,
+    pub(crate) now_ms: u64,
+    pub(crate) cursor: u64,
+    pub(crate) sealed: u64,
+    pub(crate) flushed: u64,
+}
+
+/// The heap of an event, whose fields are pushed one by one.
+fn event_bytes(event: &Event, labels: &Stamped<'_>) -> u64 {
+    let slots = if event.fields().is_empty() { 0 } else { (event.fields().len() as u64).saturating_mul(2).max(4) };
+    let mut total = stamped_bytes(labels)
+        .saturating_add(text_bytes(&event.scope.text))
+        .saturating_add(text_bytes(&event.kind))
+        .saturating_add(slots.saturating_mul(std::mem::size_of::<metrics_wire::model::Field>() as u64));
+    for field in event.fields() {
+        total = total.saturating_add(text_bytes(&field.key)).saturating_add(text_bytes(&field.value));
+    }
+    total
+}
+
+fn copy_event(event: &Event, labels: &Stamped<'_>) -> Option<Event> {
+    let mut out = Event::new(event.seq, event.timestamp_ms, &event.scope.text, &event.kind, build(labels)?).ok()?;
+    for field in event.fields() { out.push_field(&field.key, &field.value).ok()?; }
+    Some(out)
 }
 
 impl HotRing {
-    pub fn new(limits: Limits, key0: u64, key1: u64) -> HotRing {
-        HotRing {
+    /// Allocates every table at once. Both keys have to be random and stay in this process. `None` says that there is no
+    /// memory, or that `max_bytes` has no room for the tables that the other limits ask for.
+    pub fn new(limits: Limits, key0: u64, key1: u64) -> Option<HotRing> {
+        let slots = limits.series_slots()?;
+        let mut budget = Budget::new(limits.max_bytes);
+        let tables = Slab::<Series>::bytes(slots)
+            .saturating_add(Slab::<Prefix>::bytes(limits.max_prefixes))
+            .saturating_add(Slab::<StoredEvent>::bytes(limits.max_events))
+            .saturating_add(Slab::<Emitter>::bytes(limits.max_emitters))
+            .saturating_add(Slab::<Tombstone>::bytes(limits.max_series))
+            .saturating_add(Prefix::bytes("", &limits));
+        if !budget.charge(tables) { return None; }
+        let mut prefixes = Slab::new(limits.max_prefixes)?;
+        let root = prefixes.insert(0, Prefix::new(None, "")?)?;
+        Some(HotRing {
             limits,
             seeds: SeededState::new(key0, key1),
-            series: Vec::new(),
-            events: Vec::new(),
-            dedup: Vec::new(),
-            next_dedup_order: 1,
-            open_delta_emitter: None,
-            open_delta_batch: None,
-            next_cursor: 1,
-            ring_bytes: 0,
-            cardinality_dropped: 0,
-            delta_dropped: 0,
-            cumulative_dropped: 0,
-            gauge_dropped: 0,
-            histogram_dropped: 0,
-            duplicate_batches: 0,
-            reset_count: 0,
-            baseline_count: 0,
-            ended_count: 0,
-            folded_count: 0,
-            evicted_points: 0,
-            out_of_order_dropped: 0,
-            evicted_series: 0,
-            flushed_cursor: None,
-            unflushed_evictions: 0,
-            events_dropped: 0,
-            next_event_cursor: 1,
-            event_flushed_cursor: None,
-            unflushed_event_evictions: 0,
+            budget,
+            stats: Stats::new(),
+            series: Slab::new(slots)?,
+            exact: 0,
+            prefixes,
+            root,
+            events: Slab::new(limits.max_events)?,
+            emitters: Slab::new(limits.max_emitters)?,
+            tombstones: Slab::new(limits.max_series)?,
+            forgotten_ms: None,
+            now_ms: 0,
+            cursor: 1,
+            sealed: 0,
+            flushed: 0,
+        })
+    }
+
+    /// Applies a batch once. `now_ms` is the time of the collector, which never goes back.
+    ///
+    /// The batch is known before any of its values counts, so a retry of any part of it changes nothing.
+    pub fn ingest(&mut self, now_ms: u64, source: &Source, batch: &Batch) -> IngestReport {
+        self.sweep(now_ms);
+        let status = self.accept(source.emitter_id, batch.run_id(), batch.batch_id());
+        let mut report = IngestReport { status, stored: 0, folded: 0, dropped: 0, events_stored: 0, events_dropped: 0 };
+        match status {
+            BatchStatus::Applied => (),
+            BatchStatus::Duplicate => { count(&mut self.stats.duplicate_batches); return report; }
+            BatchStatus::Stale => { count(&mut self.stats.stale_batches); return report; }
+            BatchStatus::Refused => { count(&mut self.stats.refused_batches); return report; }
+        }
+        for sample in batch.samples() {
+            match self.apply(source.metadata.pairs(), sample) {
+                Outcome::Stored => report.stored = report.stored.saturating_add(1),
+                Outcome::Folded => report.folded = report.folded.saturating_add(1),
+                Outcome::Dropped => report.dropped = report.dropped.saturating_add(1),
+            }
+        }
+        for event in batch.events() {
+            if self.store_event(source, batch.run_id(), event) {
+                report.events_stored = report.events_stored.saturating_add(1);
+            } else {
+                report.events_dropped = report.events_dropped.saturating_add(1);
+            }
+        }
+        report
+    }
+
+    /// Evicts the series, emitters and events that are past their time. Each call takes time only for what goes.
+    pub fn sweep(&mut self, now_ms: u64) {
+        self.now_ms = self.now_ms.max(now_ms);
+        for _ in 0..self.series.len() {
+            let Some(oldest) = self.series.oldest() else { break; };
+            let Some(series) = self.series.get(oldest) else { break; };
+            if !self.is_idle(series.seen_ms) { break; }
+            self.evict(oldest);
+        }
+        for _ in 0..self.emitters.len() {
+            let Some(oldest) = self.emitters.oldest() else { break; };
+            let Some(emitter) = self.emitters.get(oldest) else { break; };
+            if !self.is_idle(emitter.seen_ms) { break; }
+            self.emitters.remove(oldest);
+        }
+        for _ in 0..self.events.len() {
+            let Some(oldest) = self.events.oldest() else { break; };
+            let Some(event) = self.events.get(oldest) else { break; };
+            if event.seen_ms.saturating_add(self.limits.window_ms) >= self.now_ms { break; }
+            self.evict_event(oldest);
         }
     }
 
-    fn find(&self, key: &str, tag: u64) -> Option<usize> {
-        for (index, series) in self.series.iter().enumerate() {
-            if series.tag == tag && series.key.as_str() == key { return Some(index); }
+    fn is_idle(&self, seen_ms: u64) -> bool { seen_ms.saturating_add(self.limits.idle_ttl_ms) < self.now_ms }
+
+    fn accept(&mut self, emitter_id: u64, run_id: u128, batch_id: u64) -> BatchStatus {
+        let now_ms = self.now_ms;
+        let tag = self.seeds.emitter(emitter_id);
+        let mut at = self.emitters.first(tag);
+        for _ in 0..self.emitters.len() {
+            let Some(index) = at else { break; };
+            if let Some(emitter) = self.emitters.get_mut(index) {
+                if emitter.id == emitter_id {
+                    let status = emitter.accept(run_id, batch_id);
+                    emitter.seen_ms = now_ms;
+                    self.emitters.touch(index);
+                    return status;
+                }
+            }
+            at = self.emitters.after(index, tag);
+        }
+        match self.emitters.insert(tag, Emitter::new(emitter_id, now_ms, run_id, batch_id)) {
+            Some(_) => BatchStatus::Applied,
+            None => BatchStatus::Refused,
+        }
+    }
+
+    fn apply(&mut self, verified: &[Label], sample: &MetricSample) -> Outcome {
+        let at = sample.timestamp_ms;
+        if at > self.now_ms.saturating_add(self.limits.max_future_ms) { count(&mut self.stats.future_dropped); return Outcome::Dropped; }
+        if at.saturating_add(self.limits.window_ms) < self.now_ms { count(&mut self.stats.late_dropped); return Outcome::Dropped; }
+        if is_negative(sample.value()) { count(&mut self.stats.range_dropped); return Outcome::Dropped; }
+        let labels = Stamped { peer: sample.labels.pairs(), verified };
+        let Some(kind) = StreamKind::of(sample.value(), sample.temporality) else { return self.end(sample, &labels); };
+        let Some((index, is_new)) = self.place(sample, &labels, kind) else {
+            count(&mut self.stats.cardinality_dropped);
+            return Outcome::Dropped;
+        };
+        match self.record(index, sample, kind) {
+            Ok(outcome) => outcome,
+            Err(()) => {
+                // A series whose first sample was refused would take a slot for nothing.
+                if is_new { self.remove(index); }
+                Outcome::Dropped
+            }
+        }
+    }
+
+    fn record(&mut self, index: u32, sample: &MetricSample, kind: StreamKind) -> Result<Outcome, ()> {
+        let tag = self.series.tag(index).ok_or(())?;
+        let start_ms = match sample.temporality { Temporality::Cumulative { start_ms } => start_ms, Temporality::Delta { .. } => None };
+        let tombstone = self.tombstones.first(tag);
+        let is_known = match (start_ms, self.forgotten_ms) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some(start), Some(forgotten)) => start > forgotten,
+        };
+        let is_new = is_known && tombstone.is_none();
+        let mut store = Store {
+            limits: self.limits, budget: &mut self.budget, stats: &mut self.stats,
+            now_ms: self.now_ms, cursor: self.cursor, flushed: self.flushed, sealed: self.sealed,
+        };
+        let series = self.series.get_mut(index).ok_or(())?;
+        if series.kind != kind { count(&mut store.stats.kind_dropped); return Err(()); }
+        let result = if kind.is_cumulative() {
+            series.observe(&mut store, sample.timestamp_ms, start_ms, is_new, sample.value())
+        } else {
+            match sample.value() {
+                SampleValue::Gauge(value) => series.set_gauge(&mut store, sample.timestamp_ms, *value),
+                value => series.add_delta(&mut store, sample.timestamp_ms, value),
+            }
+        };
+        let overflow = series.overflow;
+        match result {
+            Ok(()) => (),
+            Err(Refusal::Late) => { count(&mut store.stats.late_dropped); return Err(()); }
+            Err(Refusal::Range) => { count(&mut store.stats.range_dropped); return Err(()); }
+            Err(Refusal::Bytes) => { count(&mut store.stats.bytes_dropped); return Err(()); }
+        }
+        if overflow { count(&mut store.stats.folded); }
+        self.cursor = self.cursor.saturating_add(1);
+        self.series.touch(index);
+        if kind.is_cumulative() {
+            if let Some(tombstone) = tombstone { self.tombstones.remove(tombstone); }
+        }
+        Ok(if overflow { Outcome::Folded } else { Outcome::Stored })
+    }
+
+    /// Ends the series at once. One that was folded shares its series with others, which go on.
+    fn end(&mut self, sample: &MetricSample, labels: &Stamped<'_>) -> Outcome {
+        let tag = self.seeds.series(&sample.scope.text, false, &sample.name, labels);
+        let Some(index) = self.find(tag, &sample.scope.text, false, &sample.name, labels) else {
+            count(&mut self.stats.unmatched_ends);
+            return Outcome::Dropped;
+        };
+        let mut store = Store {
+            limits: self.limits, budget: &mut self.budget, stats: &mut self.stats,
+            now_ms: self.now_ms, cursor: self.cursor, flushed: self.flushed, sealed: self.sealed,
+        };
+        let Some(series) = self.series.get_mut(index) else { return Outcome::Dropped; };
+        // A repeated marker says nothing new.
+        if series.ended_ms.is_some() { return Outcome::Stored; }
+        match series.end(&mut store, sample.timestamp_ms) {
+            Ok(()) => {
+                count(&mut store.stats.ended);
+                self.cursor = self.cursor.saturating_add(1);
+                self.series.touch(index);
+                Outcome::Stored
+            }
+            Err(Refusal::Late) => { count(&mut store.stats.late_dropped); Outcome::Dropped }
+            Err(_) => { count(&mut store.stats.bytes_dropped); Outcome::Dropped }
+        }
+    }
+
+    fn find(&self, tag: u64, scope: &str, overflow: bool, name: &str, labels: &Stamped<'_>) -> Option<u32> {
+        let mut at = self.series.first(tag);
+        for _ in 0..self.series.len() {
+            let index = at?;
+            let series = self.series.get(index)?;
+            if series.overflow == overflow && series.name.as_str() == name && labels.matches(series.labels.pairs()) {
+                if self.prefixes.get(series.node)?.scope.text.as_str() == scope { return Some(index); }
+            }
+            at = self.series.after(index, tag);
         }
         None
     }
 
-    #[partial]
-    pub fn evict_idle(&mut self, timestamp_ms: u64) {
-        let ttl = self.limits.idle_ttl_ms;
-        if ttl == 0 { return; }
-        let mut index = 0usize;
-        while index < self.series.len() {
-            let stale = match self.series.get(index).and_then(|series| series.last_timestamp_ms) {
-                Some(last) => timestamp_ms.saturating_sub(last) > ttl,
-                None => true,
-            };
-            if stale {
-                if let Some(series) = self.series.get(index) {
-                    self.ring_bytes = self.ring_bytes.saturating_sub((series.points.len() as u64).saturating_mul(crate::model::POINT_BYTES as u64));
-                    for point in &series.points {
-                        self.evicted_points = self.evicted_points.saturating_add(1);
-                        if self.flushed_cursor.map(|cursor| point.cursor > cursor).unwrap_or(true) {
-                            self.unflushed_evictions = self.unflushed_evictions.saturating_add(1);
-                        }
-                    }
-                }
-                self.series.remove(index);
-                self.evicted_series = self.evicted_series.saturating_add(1);
-            } else {
-                index = index.saturating_add(1);
-            }
+    /// The series of a sample, and whether it was made for it. A new one that is over a limit goes to the overflow of the
+    /// longest prefix that is here, if its samples add up without the state of each stream.
+    fn place(&mut self, sample: &MetricSample, labels: &Stamped<'_>, kind: StreamKind) -> Option<(u32, bool)> {
+        let scope = sample.scope.text.as_str();
+        let tag = self.seeds.series(scope, false, &sample.name, labels);
+        if let Some(index) = self.find(tag, scope, false, &sample.name, labels) { return Some((index, false)); }
+        let bytes = text_bytes(&sample.name)
+            .saturating_add(stamped_bytes(labels))
+            .saturating_add(ring_bytes(first_capacity(&self.limits), kind.is_histogram()));
+        let wanted = bytes.saturating_add(Prefix::bytes(scope, &self.limits));
+        if self.exact >= self.limits.max_series || self.prefixes.is_full() || self.budget.left() < wanted { self.reclaim(); }
+        let (node, is_whole) = self.reach(scope);
+        let mut placed = None;
+        if is_whole { placed = self.admit(tag, node, &sample.name, labels, kind, bytes); }
+        if placed.is_none() && kind.is_delta() { placed = self.fold(node, &sample.name, labels, kind); }
+        self.release(node);
+        placed
+    }
+
+    /// The longest prefix of the scope that is here or that the limits let in, and whether that is all of it.
+    /// It stays held until `release`.
+    fn reach(&mut self, scope: &str) -> (u32, bool) {
+        let mut node = self.root;
+        let mut tag = 0u64;
+        let mut start = 0usize;
+        let mut is_whole = false;
+        for _ in 0..MAX_SCOPE_PARTS {
+            let end = segment_end(scope, start);
+            let (Some(segment), Some(text)) = (scope.get(start..end), scope.get(..end)) else { break; };
+            tag = self.seeds.prefix(tag, segment);
+            let found = match self.child(tag, node, text) { Some(found) => Some(found), None => self.add_prefix(tag, node, text) };
+            let Some(found) = found else { break; };
+            node = found;
+            if end >= scope.len() { is_whole = true; break; }
+            start = end.saturating_add(1);
+        }
+        if let Some(prefix) = self.prefixes.get_mut(node) { prefix.held = true; }
+        (node, is_whole)
+    }
+
+    fn child(&self, tag: u64, parent: u32, text: &str) -> Option<u32> {
+        let mut at = self.prefixes.first(tag);
+        for _ in 0..self.prefixes.len() {
+            let index = at?;
+            let prefix = self.prefixes.get(index)?;
+            if prefix.parent == Some(parent) && prefix.scope.text.as_str() == text { return Some(index); }
+            at = self.prefixes.after(index, tag);
+        }
+        None
+    }
+
+    fn add_prefix(&mut self, tag: u64, parent: u32, text: &str) -> Option<u32> {
+        if self.prefixes.is_full() || self.prefixes.get(parent)?.children >= self.limits.max_children_per_prefix { return None; }
+        let bytes = Prefix::bytes(text, &self.limits);
+        if !self.budget.charge(bytes) { return None; }
+        let made = match Prefix::new(Some(parent), text) { Some(prefix) => self.prefixes.insert(tag, prefix), None => None };
+        if made.is_none() { self.budget.refund(bytes); return None; }
+        if let Some(parent) = self.prefixes.get_mut(parent) { parent.children = parent.children.saturating_add(1); }
+        made
+    }
+
+    fn release(&mut self, node: u32) {
+        if let Some(prefix) = self.prefixes.get_mut(node) { prefix.held = false; }
+        self.prune(node);
+    }
+
+    /// Frees the prefix, and then each shorter one, as long as nothing uses it.
+    fn prune(&mut self, node: u32) {
+        let mut at = node;
+        for _ in 0..MAX_SCOPE_PARTS {
+            if at == self.root { return; }
+            let Some(prefix) = self.prefixes.get(at) else { return; };
+            if !prefix.is_unused() { return; }
+            let Some(prefix) = self.prefixes.remove(at) else { return; };
+            self.budget.refund(Prefix::bytes(&prefix.scope.text, &self.limits));
+            let Some(parent) = prefix.parent else { return; };
+            if let Some(parent) = self.prefixes.get_mut(parent) { parent.children = parent.children.saturating_sub(1); }
+            at = parent;
         }
     }
 
-    #[partial]
-    fn add_series(&mut self, scope: &str, metric: &str, labels: &str, kind: StreamKind, overflow: bool) -> Option<usize> {
-        let key = cardinality::key(scope, metric, labels, kind, overflow)?;
-        let tag = self.seeds.identity_tag(scope, metric, labels, kind, overflow);
-        for (index, existing) in self.series.iter().enumerate() {
-            if existing.tag == tag && existing.scope.as_str() == scope && existing.metric.as_str() == metric && existing.labels.as_str() == labels && existing.kind == kind && existing.overflow == overflow { return Some(index); }
-        }
-        let mut reclaim = None;
-        if cardinality::scope_series_count(&self.series, scope) >= self.limits.max_series_per_scope {
-            for (index, existing) in self.series.iter().enumerate() {
-                if existing.ended && !existing.overflow && existing.scope.as_str() == scope { reclaim = Some(index); break; }
-            }
-        }
-        if reclaim.is_none() && self.series.len() >= self.limits.max_total_series as usize {
-            for (index, existing) in self.series.iter().enumerate() {
-                if existing.ended && !existing.overflow { reclaim = Some(index); break; }
-            }
-        }
-        if let Some(index) = reclaim {
-            if let Some(existing) = self.series.get(index) {
-                self.ring_bytes = self.ring_bytes.saturating_sub((existing.points.len() as u64).saturating_mul(POINT_BYTES as u64));
-                for point in &existing.points {
-                    self.evicted_points = self.evicted_points.saturating_add(1);
-                    if self.flushed_cursor.map(|cursor| point.cursor > cursor).unwrap_or(true) { self.unflushed_evictions = self.unflushed_evictions.saturating_add(1); }
-                }
-            }
-            if index >= self.series.len() { return None; }
-            self.series.remove(index);
-            self.evicted_series = self.evicted_series.saturating_add(1);
-        }
-        if self.series.len() >= self.limits.max_total_series as usize { return None; }
-        let identity_bytes = (scope.len() as u64).saturating_add(metric.len() as u64).saturating_add(labels.len() as u64).saturating_add(key.len() as u64).saturating_add(SERIES_BYTES as u64);
-        while self.memory_bytes().saturating_add(POINT_BYTES as u64) > self.limits.max_ring_bytes {
-            if !self.remove_oldest_point() { return None; }
-        }
-        if self.memory_bytes().saturating_add(identity_bytes) > self.limits.max_ring_bytes { return None; }
-        let series = Series::new(key, scope, metric, labels, tag, kind, overflow)?;
-        self.series.try_push(series).ok()?;
-        Some(self.series.len() - 1)
+    fn admit(&mut self, tag: u64, node: u32, name: &str, labels: &Stamped<'_>, kind: StreamKind, bytes: u64) -> Option<(u32, bool)> {
+        if self.exact >= self.limits.max_series || self.prefixes.get(node)?.series >= self.limits.max_series_per_scope { return None; }
+        if !self.budget.charge(bytes) { return None; }
+        let made = self.make(tag, node, false, name, build(labels), kind, bytes);
+        let Some(index) = made else { self.budget.refund(bytes); return None; };
+        self.exact = self.exact.saturating_add(1);
+        if let Some(prefix) = self.prefixes.get_mut(node) { prefix.series = prefix.series.saturating_add(1); }
+        Some((index, true))
     }
 
-    #[partial]
-    fn seen_batch(&self, emitter_id: u64, batch_id: u64) -> bool {
-        for entry in &self.dedup {
-            if entry.emitter_id == emitter_id && entry.batch_id == batch_id { return true; }
+    fn make(&mut self, tag: u64, node: u32, overflow: bool, name: &str, labels: Option<Labels>, kind: StreamKind, bytes: u64) -> Option<u32> {
+        let mut series = Series::new(node, overflow, own(name)?, labels?, kind, self.now_ms, &self.limits)?;
+        series.ring_bytes = if overflow { 0 } else { ring_bytes(first_capacity(&self.limits), kind.is_histogram()) };
+        series.identity_bytes = bytes.saturating_sub(series.ring_bytes);
+        self.series.insert(tag, series)
+    }
+
+    /// The overflow series of a Delta sample at this prefix. Its slot and first bytes are the prefix's own, so other
+    /// prefixes can't take them. Labels go only as far as they have to: first the values that are over the budget of their
+    /// key, then all of the peer's, and at last the verified ones too.
+    fn fold(&mut self, node: u32, name: &str, labels: &Stamped<'_>, kind: StreamKind) -> Option<(u32, bool)> {
+        let max_values = self.limits.max_label_values;
+        let values = self.prefixes.get_mut(node)?.fold_values(&self.seeds, labels, max_values)?;
+        let max = self.limits.max_overflow_series_per_name;
+        if let Some(placed) = self.fold_as(node, name, values, kind, max.saturating_sub(2)) { return Some(placed); }
+        if !labels.verified.is_empty() {
+            let verified = build_verified(labels.verified)?;
+            if let Some(placed) = self.fold_as(node, name, verified, kind, max.saturating_sub(1)) { return Some(placed); }
+        }
+        self.fold_as(node, name, build_verified(&[])?, kind, max)
+    }
+
+    /// Finds the overflow series, or makes it if its name has fewer than `max` of them.
+    fn fold_as(&mut self, node: u32, name: &str, labels: Labels, kind: StreamKind, max: u32) -> Option<(u32, bool)> {
+        let same = Stamped { peer: labels.pairs(), verified: &[] };
+        let prefix = self.prefixes.get(node)?;
+        let tag = self.seeds.series(&prefix.scope.text, true, name, &same);
+        if let Some(index) = self.find(tag, &prefix.scope.text, true, name, &same) { return Some((index, false)); }
+        let mut of_name = 0u32;
+        let mut names = 0u32;
+        let mut at = prefix.first_overflow;
+        for _ in 0..prefix.overflow {
+            let Some(index) = at else { break; };
+            let series = self.series.get(index)?;
+            if series.name.as_str() == name { of_name = of_name.saturating_add(1); }
+            if self.is_first_of_name(prefix.first_overflow, prefix.overflow, index, &series.name) { names = names.saturating_add(1); }
+            at = series.next_overflow;
+        }
+        if of_name >= max || (of_name == 0 && names >= self.limits.max_overflow_names) { return None; }
+        let bytes = text_bytes(name).saturating_add(stamped_bytes(&same));
+        if bytes > OVERFLOW_IDENTITY_BYTES { return None; }
+        let next = prefix.first_overflow;
+        let index = self.make(tag, node, true, name, Some(labels), kind, 0)?;
+        if let Some(series) = self.series.get_mut(index) { series.next_overflow = next; }
+        if let Some(prefix) = self.prefixes.get_mut(node) {
+            prefix.first_overflow = Some(index);
+            prefix.overflow = prefix.overflow.saturating_add(1);
+        }
+        Some((index, true))
+    }
+
+    /// Whether no earlier series of the prefix's list has this name.
+    fn is_first_of_name(&self, first: Option<u32>, length: u32, index: u32, name: &str) -> bool {
+        let mut at = first;
+        for _ in 0..length {
+            let Some(current) = at else { break; };
+            if current == index { return true; }
+            let Some(series) = self.series.get(current) else { break; };
+            if series.name.as_str() == name { return false; }
+            at = series.next_overflow;
+        }
+        true
+    }
+
+    /// Evicts one series that has ended, if one of those that were unused for the longest has.
+    fn reclaim(&mut self) {
+        let mut at = self.series.oldest();
+        for _ in 0..RECLAIM_SCAN {
+            let Some(index) = at else { return; };
+            let Some(series) = self.series.get(index) else { return; };
+            if series.ended_ms.is_some() { self.evict(index); return; }
+            at = self.series.newer(index);
+        }
+    }
+
+    /// Frees a series and its place in the prefix. The caller decides what to remember of it.
+    fn remove(&mut self, index: u32) -> Option<Series> {
+        let series = self.series.remove(index)?;
+        self.budget.refund(series.charged());
+        if series.overflow {
+            self.unlink_overflow(series.node, index, series.next_overflow);
+        } else {
+            self.exact = self.exact.saturating_sub(1);
+            if let Some(prefix) = self.prefixes.get_mut(series.node) { prefix.series = prefix.series.saturating_sub(1); }
+        }
+        self.prune(series.node);
+        Some(series)
+    }
+
+    fn unlink_overflow(&mut self, node: u32, index: u32, next: Option<u32>) {
+        let Some(prefix) = self.prefixes.get_mut(node) else { return; };
+        let length = prefix.overflow;
+        prefix.overflow = prefix.overflow.saturating_sub(1);
+        if prefix.first_overflow == Some(index) { prefix.first_overflow = next; return; }
+        let mut at = prefix.first_overflow;
+        for _ in 0..length {
+            let Some(current) = at else { return; };
+            let Some(series) = self.series.get_mut(current) else { return; };
+            if series.next_overflow == Some(index) { series.next_overflow = next; return; }
+            at = series.next_overflow;
+        }
+    }
+
+    fn evict(&mut self, index: u32) {
+        let Some(tag) = self.series.tag(index) else { return; };
+        let Some(series) = self.remove(index) else { return; };
+        count(&mut self.stats.evicted_series);
+        for at in 0..series.points.len() {
+            count(&mut self.stats.evicted_points);
+            if series.points.get(at).map(|point| point.cursor > self.flushed).unwrap_or(false) { count(&mut self.stats.unflushed_points); }
+        }
+        if series.kind.is_cumulative() { self.remember(tag, series.last_ms.unwrap_or(self.now_ms)); }
+    }
+
+    /// If the oldest tombstone has to make room, streams from before it count as seen, so none is ever counted twice.
+    fn remember(&mut self, tag: u64, last_ms: u64) {
+        if self.tombstones.is_full() {
+            let oldest = match self.tombstones.oldest() { Some(oldest) => self.tombstones.remove(oldest), None => None };
+            if let Some(oldest) = oldest { self.forget(oldest.last_ms); }
+        }
+        if self.tombstones.insert(tag, Tombstone { last_ms }).is_none() { self.forget(last_ms); }
+    }
+
+    fn forget(&mut self, last_ms: u64) { self.forgotten_ms = Some(self.forgotten_ms.unwrap_or(0).max(last_ms)); }
+
+    fn store_event(&mut self, source: &Source, run_id: u128, event: &Event) -> bool {
+        let at = event.timestamp_ms;
+        let is_future = at > self.now_ms.saturating_add(self.limits.max_future_ms);
+        if is_future || at.saturating_add(self.limits.window_ms) < self.now_ms { count(&mut self.stats.events_dropped); return false; }
+        let tag = self.seeds.event(source.emitter_id, run_id, event.seq);
+        if self.has_event(tag, source.emitter_id, run_id, event.seq) { count(&mut self.stats.duplicate_events); return false; }
+        let labels = Stamped { peer: event.labels.pairs(), verified: source.metadata.pairs() };
+        let (node, _) = self.reach(&event.scope.text);
+        let is_stored = self.append_event(tag, node, source.emitter_id, run_id, event, &labels);
+        self.release(node);
+        if !is_stored { count(&mut self.stats.events_dropped); }
+        is_stored
+    }
+
+    fn has_event(&self, tag: u64, emitter_id: u64, run_id: u128, seq: u64) -> bool {
+        let mut at = self.events.first(tag);
+        for _ in 0..self.events.len() {
+            let Some(index) = at else { return false; };
+            let Some(stored) = self.events.get(index) else { return false; };
+            if stored.emitter_id == emitter_id && stored.run_id == run_id && stored.event.seq == seq { return true; }
+            at = self.events.after(index, tag);
         }
         false
     }
 
-    #[partial]
-    fn remember_batch(&mut self, emitter_id: u64, batch_id: u64) -> bool {
-        let mut emitter_entries = 0u32;
-        let mut distinct_emitters = 0u32;
-        for (entry_index, entry) in self.dedup.iter().enumerate() {
-            if entry.emitter_id == emitter_id { emitter_entries = emitter_entries.saturating_add(1); }
-            let mut first = true;
-            for prior in self.dedup.iter().take(entry_index) {
-                if prior.emitter_id == entry.emitter_id { first = false; }
-            }
-            if first { distinct_emitters = distinct_emitters.saturating_add(1); }
+    /// The prefix's own oldest events make room for a new one, and then the oldest of all if every slot is taken.
+    fn append_event(&mut self, tag: u64, node: u32, emitter_id: u64, run_id: u128, event: &Event, labels: &Stamped<'_>) -> bool {
+        let bytes = event_bytes(event, labels);
+        let Some(prefix) = self.prefixes.get(node) else { return false; };
+        for _ in 0..prefix.events {
+            let Some(prefix) = self.prefixes.get(node) else { return false; };
+            let has_room = prefix.events < self.limits.max_events_per_scope && !self.events.is_full() && self.budget.left() >= bytes;
+            if has_room { break; }
+            let Some(oldest) = prefix.first_event else { break; };
+            self.evict_event(oldest);
         }
-        if emitter_entries == 0 && distinct_emitters >= MAX_DEDUP_EMITTERS as u32 {
-            let mut oldest_emitter = None;
-            let mut oldest_newest = u64::MAX;
-            for entry in &self.dedup {
-                let mut newest = entry.order;
-                for other in &self.dedup {
-                    if other.emitter_id == entry.emitter_id && other.order > newest { newest = other.order; }
-                }
-                if newest < oldest_newest { oldest_newest = newest; oldest_emitter = Some(entry.emitter_id); }
-            }
-            let Some(oldest_emitter) = oldest_emitter else { return false; };
-            let mut index = 0usize;
-            while index < self.dedup.len() {
-                if self.dedup.get(index).map(|entry| entry.emitter_id == oldest_emitter).unwrap_or(false) { self.dedup.remove(index); } else { index = index.saturating_add(1); }
-            }
+        if self.budget.left() < bytes { return false; }
+        if self.events.is_full() {
+            let Some(oldest) = self.events.oldest() else { return false; };
+            self.evict_event(oldest);
         }
-        while emitter_entries >= self.limits.max_dedup_batches {
-            let mut removed = false;
-            let mut index = 0usize;
-            while index < self.dedup.len() {
-                if self.dedup.get(index).map(|entry| entry.emitter_id == emitter_id).unwrap_or(false) {
-                    self.dedup.remove(index);
-                    emitter_entries = emitter_entries.saturating_sub(1);
-                    removed = true;
-                    break;
-                }
-                index = index.saturating_add(1);
-            }
-            if !removed { break; }
+        let Some(event) = copy_event(event, labels) else { return false; };
+        if !self.budget.charge(bytes) { return false; }
+        let stored = StoredEvent { node, emitter_id, run_id, cursor: self.cursor, seen_ms: self.now_ms, next: None, bytes, event };
+        let Some(index) = self.events.insert(tag, stored) else { self.budget.refund(bytes); return false; };
+        self.cursor = self.cursor.saturating_add(1);
+        let Some(prefix) = self.prefixes.get_mut(node) else { return false; };
+        let last = prefix.last_event;
+        prefix.last_event = Some(index);
+        prefix.events = prefix.events.saturating_add(1);
+        if last.is_none() { prefix.first_event = Some(index); }
+        if let Some(last) = last {
+            if let Some(stored) = self.events.get_mut(last) { stored.next = Some(index); }
         }
-        while self.memory_bytes().saturating_add(32) > self.limits.max_ring_bytes {
-            if !self.remove_oldest_point() { return false; }
-        }
-        let order = self.next_dedup_order;
-        self.next_dedup_order = self.next_dedup_order.saturating_add(1);
-        self.dedup.try_push(DedupEntry { emitter_id, batch_id, order }).is_ok()
+        true
     }
 
-    #[partial]
-    fn route(&self, scope: &str, metric: &str, labels: &str, kind: StreamKind) -> Option<(String, bool)> {
-        if cardinality::has_scope(&self.series, scope, metric, labels, kind) {
-            return Some((own_text(scope)?, false));
+    /// The event is the oldest of its prefix: events are evicted in the order in which they came.
+    fn evict_event(&mut self, index: u32) {
+        let Some(stored) = self.events.remove(index) else { return; };
+        self.budget.refund(stored.bytes);
+        count(&mut self.stats.evicted_events);
+        if stored.cursor > self.flushed { count(&mut self.stats.unflushed_events); }
+        if let Some(prefix) = self.prefixes.get_mut(stored.node) {
+            prefix.first_event = stored.next;
+            if stored.next.is_none() { prefix.last_event = None; }
+            prefix.events = prefix.events.saturating_sub(1);
         }
-        let scope_count = cardinality::scope_series_count(&self.series, scope);
-        if scope_count >= self.limits.max_series_per_scope {
-            if self.series.iter().any(|series| series.scope.as_str() == scope && series.ended) { return Some((own_text(scope)?, false)); }
-            if kind == StreamKind::Cumulative { return None; }
-            let mut overflow = own_text(scope)?;
-            overflow.try_push_str("/.overflow").ok()?;
-            return Some((overflow, true));
-        }
-        if let Some(overflow) = cardinality::overflow_scope(&self.series, scope, self.limits.max_children_per_prefix) {
-            if kind == StreamKind::Cumulative { return None; }
-            return Some((overflow, true));
-        }
-        if self.series.len().saturating_add(1) > self.limits.max_total_series as usize {
-            if kind == StreamKind::Cumulative {
-                if self.series.iter().any(|series| series.ended) { return Some((own_text(scope)?, false)); }
-                return None;
-            }
-            let Some((parent, _)) = scope.rsplit_once('/') else { return Some((own_text(".overflow")?, true)); };
-            let mut out = own_text(parent)?;
-            out.try_push_str("/.overflow").ok()?;
-            return Some((out, true));
-        }
-        Some((own_text(scope)?, false))
+        self.prune(stored.node);
     }
-
-    /// Ingests one Delta value. The batch identity is checked before any folding or addition.
-    #[partial]
-    pub fn begin_delta_batch(&mut self, emitter_id: u64, batch_id: u64) -> IngestStatus {
-        if self.open_delta_emitter.is_some() { return IngestStatus::Dropped; }
-        if self.seen_batch(emitter_id, batch_id) {
-            self.duplicate_batches = self.duplicate_batches.saturating_add(1);
-            return IngestStatus::Duplicate;
-        }
-        if !self.remember_batch(emitter_id, batch_id) { return IngestStatus::Dropped; }
-        self.open_delta_emitter = Some(emitter_id);
-        self.open_delta_batch = Some(batch_id);
-        IngestStatus::Accepted
-    }
-
-    #[partial]
-    pub fn end_delta_batch(&mut self, emitter_id: u64, batch_id: u64) -> IngestStatus {
-        if self.open_delta_emitter != Some(emitter_id) || self.open_delta_batch != Some(batch_id) { return IngestStatus::Invalid; }
-        self.open_delta_emitter = None;
-        self.open_delta_batch = None;
-        IngestStatus::Accepted
-    }
-
-    /// Ingests one Delta value. The batch identity is checked before any folding or addition.
-    #[partial]
-    pub fn ingest_delta(&mut self, timestamp_ms: u64, scope: &str, metric: &str, labels: &str, emitter_id: u64, batch_id: u64, value: u64) -> IngestStatus {
-        if !cardinality::valid_identity(scope, metric, labels) { return IngestStatus::Invalid; }
-        if self.open_delta_emitter != Some(emitter_id) || self.open_delta_batch != Some(batch_id) {
-            if self.seen_batch(emitter_id, batch_id) {
-                self.duplicate_batches = self.duplicate_batches.saturating_add(1);
-                return IngestStatus::Duplicate;
-            }
-        }
-        if self.seen_batch(emitter_id, batch_id) && self.open_delta_emitter != Some(emitter_id) {
-            self.duplicate_batches = self.duplicate_batches.saturating_add(1);
-            return IngestStatus::Duplicate;
-        }
-        let Some((route_scope, overflow)) = self.route(scope, metric, labels, StreamKind::Delta) else {
-            self.cardinality_dropped = self.cardinality_dropped.saturating_add(1);
-            self.delta_dropped = self.delta_dropped.saturating_add(1);
-            return IngestStatus::Dropped;
-        };
-        let routed_metric = if overflow && cardinality::overflow_metric_count(&self.series, route_scope.as_str()) >= MAX_OVERFLOW_METRICS && !cardinality::has_overflow_metric(&self.series, route_scope.as_str(), metric) { "__other__" } else { metric };
-        let Some(routed_labels) = cardinality::overflow_labels(&self.series, route_scope.as_str(), routed_metric, labels) else { return IngestStatus::Dropped; };
-        let Some(index) = self.add_series(route_scope.as_str(), routed_metric, routed_labels.as_str(), StreamKind::Delta, overflow) else {
-            self.cardinality_dropped = self.cardinality_dropped.saturating_add(1);
-            self.delta_dropped = self.delta_dropped.saturating_add(1);
-            return IngestStatus::Dropped;
-        };
-        let explicit_batch = self.open_delta_emitter == Some(emitter_id) && self.open_delta_batch == Some(batch_id);
-        if !explicit_batch && !self.remember_batch(emitter_id, batch_id) {
-            self.delta_dropped = self.delta_dropped.saturating_add(1);
-            return IngestStatus::Dropped;
-        }
-        let Some(series) = self.series.get(index) else { return IngestStatus::Dropped; };
-        if series.delta_total.checked_add(value).is_none() || !self.append_point(index, timestamp_ms, value, PointKind::Delta, 0) {
-            self.delta_dropped = self.delta_dropped.saturating_add(1);
-            return IngestStatus::Dropped;
-        }
-        let Some(series) = self.series.get_mut(index) else { return IngestStatus::Dropped; };
-        series.ended = false;
-        series.ended_at_ms = None;
-        if series.last_timestamp_ms.map(|previous| timestamp_ms > previous).unwrap_or(true) { series.last_timestamp_ms = Some(timestamp_ms); }
-        series.delta_total = series.delta_total.saturating_add(value);
-        if overflow { self.folded_count = self.folded_count.saturating_add(1); IngestStatus::Folded } else { IngestStatus::Accepted }
-    }
-
-    /// Ingests a cumulative counter. The first value after an unknown start or an eviction is baseline-only.
-    #[partial]
-    pub fn ingest_cumulative(&mut self, timestamp_ms: u64, scope: &str, metric: &str, labels: &str, start_ms: Option<u64>, value: u64) -> IngestStatus {
-        if !cardinality::valid_identity(scope, metric, labels) { return IngestStatus::Invalid; }
-        let Some((route_scope, overflow)) = self.route(scope, metric, labels, StreamKind::Cumulative) else {
-            self.cardinality_dropped = self.cardinality_dropped.saturating_add(1);
-            self.cumulative_dropped = self.cumulative_dropped.saturating_add(1);
-            return IngestStatus::Dropped;
-        };
-        if overflow {
-            self.cardinality_dropped = self.cardinality_dropped.saturating_add(1);
-            self.cumulative_dropped = self.cumulative_dropped.saturating_add(1);
-            return IngestStatus::Dropped;
-        }
-        let Some(index) = self.add_series(route_scope.as_str(), metric, labels, StreamKind::Cumulative, false) else {
-            self.cardinality_dropped = self.cardinality_dropped.saturating_add(1);
-            self.cumulative_dropped = self.cumulative_dropped.saturating_add(1);
-            return IngestStatus::Dropped;
-        };
-        let Some(previous_series) = self.series.get(index) else { return IngestStatus::Dropped; };
-        let old_last_start_ms = previous_series.last_start_ms;
-        let old_last_value = previous_series.last_value;
-        let old_last_timestamp_ms = previous_series.last_timestamp_ms;
-        let old_has_baseline = previous_series.has_baseline;
-        let old_ended = previous_series.ended;
-        let old_ended_at_ms = previous_series.ended_at_ms;
-        let old_baseline_count = self.baseline_count;
-        let old_reset_count = self.reset_count;
-        let Some(series) = self.series.get_mut(index) else { return IngestStatus::Dropped; };
-        if let Some(previous_time) = series.last_timestamp_ms {
-            if timestamp_ms < previous_time {
-                self.out_of_order_dropped = self.out_of_order_dropped.saturating_add(1);
-                return IngestStatus::Dropped;
-            }
-        }
-        if series.ended {
-            if series.ended_at_ms.map(|ended_at| timestamp_ms <= ended_at).unwrap_or(false) { return IngestStatus::Ended; }
-            series.ended = false;
-            series.ended_at_ms = None;
-            series.has_baseline = false;
-        }
-        series.last_timestamp_ms = Some(timestamp_ms);
-        let mut point_kind = PointKind::Value;
-        let mut point_value = value;
-        let status;
-        if !series.has_baseline {
-            series.has_baseline = true;
-            series.last_start_ms = start_ms;
-            series.last_value = value;
-            point_kind = PointKind::Baseline;
-            point_value = 0;
-            self.baseline_count = self.baseline_count.saturating_add(1);
-            status = IngestStatus::Baseline;
-        } else if let (Some(previous), Some(current)) = (series.last_start_ms, start_ms) {
-            if previous != current {
-                series.last_start_ms = start_ms;
-                series.last_value = value;
-                point_kind = PointKind::Reset;
-                point_value = value;
-                self.reset_count = self.reset_count.saturating_add(1);
-                status = IngestStatus::Reset;
-            } else if value < series.last_value {
-                series.last_value = value;
-                point_kind = PointKind::Reset;
-                point_value = 0;
-                self.reset_count = self.reset_count.saturating_add(1);
-                status = IngestStatus::Reset;
-            } else {
-                point_value = value - series.last_value;
-                series.last_value = value;
-                status = IngestStatus::Accepted;
-            }
-        } else if value < series.last_value {
-            series.last_start_ms = start_ms;
-            series.last_value = value;
-            point_kind = PointKind::Reset;
-            point_value = value;
-            self.reset_count = self.reset_count.saturating_add(1);
-            status = IngestStatus::Reset;
-        } else {
-            if start_ms.is_some() { series.last_start_ms = start_ms; }
-            point_value = value - series.last_value;
-            series.last_value = value;
-            status = IngestStatus::Accepted;
-        }
-        if !self.append_point(index, timestamp_ms, point_value, point_kind, 0) {
-            let Some(series) = self.series.get_mut(index) else { return IngestStatus::Dropped; };
-            series.last_start_ms = old_last_start_ms;
-            series.last_value = old_last_value;
-            series.last_timestamp_ms = old_last_timestamp_ms;
-            series.has_baseline = old_has_baseline;
-            series.ended = old_ended;
-            series.ended_at_ms = old_ended_at_ms;
-            self.baseline_count = old_baseline_count;
-            self.reset_count = old_reset_count;
-            self.cumulative_dropped = self.cumulative_dropped.saturating_add(1);
-            return IngestStatus::Dropped;
-        }
-        status
-    }
-
-    #[partial]
-    pub fn ingest_gauge(&mut self, timestamp_ms: u64, scope: &str, metric: &str, labels: &str, value: Finite) -> IngestStatus {
-        if !cardinality::valid_identity(scope, metric, labels) { return IngestStatus::Invalid; }
-        let Some((route_scope, overflow)) = self.route(scope, metric, labels, StreamKind::Gauge) else {
-            self.cardinality_dropped = self.cardinality_dropped.saturating_add(1);
-            return IngestStatus::Dropped;
-        };
-        if overflow {
-            self.cardinality_dropped = self.cardinality_dropped.saturating_add(1);
-            return IngestStatus::Dropped;
-        }
-        let Some(index) = self.add_series(route_scope.as_str(), metric, labels, StreamKind::Gauge, false) else {
-            self.cardinality_dropped = self.cardinality_dropped.saturating_add(1);
-            return IngestStatus::Dropped;
-        };
-        if let Some(series) = self.series.get(index) {
-            if series.ended && series.ended_at_ms.map(|ended_at| timestamp_ms <= ended_at).unwrap_or(false) { return IngestStatus::Ended; }
-            if series.last_timestamp_ms.map(|previous| timestamp_ms < previous).unwrap_or(false) {
-                self.out_of_order_dropped = self.out_of_order_dropped.saturating_add(1);
-                self.gauge_dropped = self.gauge_dropped.saturating_add(1);
-                return IngestStatus::Dropped;
-            }
-        }
-        if !self.append_point(index, timestamp_ms, value.bits(), PointKind::Gauge, 0) {
-            self.gauge_dropped = self.gauge_dropped.saturating_add(1);
-            return IngestStatus::Dropped;
-        }
-        let Some(series) = self.series.get_mut(index) else { return IngestStatus::Dropped; };
-        series.ended = false;
-        series.ended_at_ms = None;
-        series.last_timestamp_ms = Some(timestamp_ms);
-        IngestStatus::Accepted
-    }
-
-    #[partial]
-    pub fn ingest_histogram(&mut self, timestamp_ms: u64, scope: &str, metric: &str, labels: &str, count: u64, sum: Finite) -> IngestStatus {
-        if !cardinality::valid_identity(scope, metric, labels) { return IngestStatus::Invalid; }
-        let Some((route_scope, overflow)) = self.route(scope, metric, labels, StreamKind::Histogram) else {
-            self.cardinality_dropped = self.cardinality_dropped.saturating_add(1);
-            return IngestStatus::Dropped;
-        };
-        if overflow { self.cardinality_dropped = self.cardinality_dropped.saturating_add(1); return IngestStatus::Dropped; }
-        let Some(index) = self.add_series(route_scope.as_str(), metric, labels, StreamKind::Histogram, false) else {
-            self.cardinality_dropped = self.cardinality_dropped.saturating_add(1);
-            return IngestStatus::Dropped;
-        };
-        if let Some(series) = self.series.get(index) {
-            if series.ended && series.ended_at_ms.map(|ended_at| timestamp_ms <= ended_at).unwrap_or(false) { return IngestStatus::Ended; }
-            if series.last_timestamp_ms.map(|previous| timestamp_ms < previous).unwrap_or(false) {
-                self.out_of_order_dropped = self.out_of_order_dropped.saturating_add(1);
-                self.histogram_dropped = self.histogram_dropped.saturating_add(1);
-                return IngestStatus::Dropped;
-            }
-        }
-        if !self.append_point(index, timestamp_ms, count, PointKind::Histogram, sum.bits()) {
-            self.histogram_dropped = self.histogram_dropped.saturating_add(1);
-            return IngestStatus::Dropped;
-        }
-        let Some(series) = self.series.get_mut(index) else { return IngestStatus::Dropped; };
-        series.ended = false;
-        series.ended_at_ms = None;
-        series.last_timestamp_ms = Some(timestamp_ms);
-        IngestStatus::Accepted
-    }
-
-    #[partial]
-    pub fn end_series(&mut self, timestamp_ms: u64, scope: &str, metric: &str, labels: &str) -> IngestStatus {
-        let mut fallback = false;
-        let mut target_scope = own_text(scope);
-        let mut target_metric = own_text(metric);
-        let mut target_labels = own_text(labels);
-        let mut found = false;
-        for series in &self.series {
-            if series.scope.as_str() == scope && series.metric.as_str() == metric && series.labels.as_str() == labels { found = true; break; }
-        }
-        if !found {
-            let Some((route_scope, overflow)) = self.route(scope, metric, labels, StreamKind::Delta) else { return IngestStatus::Invalid; };
-            if !overflow { return IngestStatus::Invalid; }
-            let routed_metric = if cardinality::overflow_metric_count(&self.series, route_scope.as_str()) >= MAX_OVERFLOW_METRICS && !cardinality::has_overflow_metric(&self.series, route_scope.as_str(), metric) { "__other__" } else { metric };
-            let Some(routed_labels) = cardinality::overflow_labels(&self.series, route_scope.as_str(), routed_metric, labels) else { return IngestStatus::Invalid; };
-            target_scope = Some(route_scope);
-            target_metric = own_text(routed_metric);
-            target_labels = Some(routed_labels);
-            fallback = true;
-            for series in &self.series {
-                if series.overflow && Some(series.scope.as_str()) == target_scope.as_deref() && Some(series.metric.as_str()) == target_metric.as_deref() && Some(series.labels.as_str()) == target_labels.as_deref() { found = true; break; }
-            }
-        }
-        let mut ending = 0u64;
-        for series in &self.series {
-            let matches = if fallback {
-                series.overflow && Some(series.scope.as_str()) == target_scope.as_deref() && Some(series.metric.as_str()) == target_metric.as_deref() && Some(series.labels.as_str()) == target_labels.as_deref()
-            } else {
-                series.scope.as_str() == scope && series.metric.as_str() == metric && series.labels.as_str() == labels
-            };
-            if !matches { continue; }
-            if !series.ended { ending = ending.saturating_add(1); }
-        }
-        if !found { return IngestStatus::Invalid; }
-        if ending == 0 { return IngestStatus::Ended; }
-        let mut index = 0usize;
-        while index < self.series.len() {
-            let matches = self.series.get(index).map(|series| {
-                let identity_matches = if fallback {
-                    series.overflow && Some(series.scope.as_str()) == target_scope.as_deref() && Some(series.metric.as_str()) == target_metric.as_deref() && Some(series.labels.as_str()) == target_labels.as_deref()
-                } else {
-                    series.scope.as_str() == scope && series.metric.as_str() == metric && series.labels.as_str() == labels
-                };
-                identity_matches && !series.ended
-            }).unwrap_or(false);
-            if matches {
-                if self.series.get(index).and_then(|series| series.last_timestamp_ms).map(|last| timestamp_ms < last).unwrap_or(false) { index = index.saturating_add(1); continue; }
-                if !self.append_point(index, timestamp_ms, 0, PointKind::EndOfSeries, 0) { return IngestStatus::Dropped; }
-                let Some(series) = self.series.get_mut(index) else { return IngestStatus::Dropped; };
-                series.ended = true;
-                series.ended_at_ms = Some(timestamp_ms);
-                self.ended_count = self.ended_count.saturating_add(1);
-            }
-            index = index.saturating_add(1);
-        }
-        IngestStatus::Ended
-    }
-
-    #[partial]
-    pub fn push_event(&mut self, timestamp_ms: u64, scope: &str, emitter_id: u64, seq: u64) -> IngestStatus {
-        self.push_event_full(timestamp_ms, scope, emitter_id, seq, "", "", "")
-    }
-
-    #[partial]
-    pub fn push_event_with_payload(&mut self, timestamp_ms: u64, scope: &str, emitter_id: u64, seq: u64, payload: &str) -> IngestStatus {
-        self.push_event_full(timestamp_ms, scope, emitter_id, seq, "", "", payload)
-    }
-
-    #[partial]
-    pub fn push_event_full(&mut self, timestamp_ms: u64, scope: &str, emitter_id: u64, seq: u64, kind: &str, labels: &str, payload: &str) -> IngestStatus {
-        if !valid_scope(scope) { return IngestStatus::Invalid; }
-        if !kind.is_empty() && !valid_text(kind, MAX_TEXT_BYTES) { return IngestStatus::Invalid; }
-        if labels.len() > MAX_LABEL_BYTES || labels.chars().any(|it| it.is_control()) { return IngestStatus::Invalid; }
-        if payload.len() > MAX_EVENT_BYTES || payload.chars().any(|it| it.is_control()) { return IngestStatus::Invalid; }
-        let tag = self.seeds.tag(scope);
-        for event in &self.events {
-            if event.seq == seq && event.emitter_id == emitter_id { return IngestStatus::Duplicate; }
-        }
-        if self.append_event(timestamp_ms, scope, emitter_id, seq, tag, kind, labels, payload) { IngestStatus::Accepted } else { self.events_dropped = self.events_dropped.saturating_add(1); IngestStatus::Dropped }
-    }
-
-    #[partial]
-    pub fn series_count(&self) -> u32 { u32::try_from(self.series.len()).unwrap_or(u32::MAX) }
-    pub fn series_scope(&self, index: u32) -> Option<&str> { Some(self.series.get(index as usize)?.scope.as_str()) }
-    pub fn series_metric(&self, index: u32) -> Option<&str> { Some(self.series.get(index as usize)?.metric.as_str()) }
-    pub fn series_labels(&self, index: u32) -> Option<&str> { Some(self.series.get(index as usize)?.labels.as_str()) }
-    pub fn series_kind(&self, index: u32) -> Option<StreamKind> { Some(self.series.get(index as usize)?.kind) }
-    pub fn series_overflow(&self, index: u32) -> Option<bool> { Some(self.series.get(index as usize)?.overflow) }
-    pub fn series_ended(&self, index: u32) -> Option<bool> { Some(self.series.get(index as usize)?.ended) }
-    #[partial]
-    pub fn series_point_count(&self, index: u32) -> Option<u32> { Some(u32::try_from(self.series.get(index as usize)?.points.len()).unwrap_or(u32::MAX)) }
-    pub fn series_delta_total(&self, index: u32) -> Option<u64> { Some(self.series.get(index as usize)?.delta_total) }
-
-    pub fn prefix_delta_total(&self, prefix: &str) -> u64 {
-        let mut total = 0u64;
-        for series in &self.series {
-            if series.kind != StreamKind::Delta { continue; }
-            if series.scope.as_str() == prefix || series.scope.as_str().starts_with(&format_prefix(prefix)) {
-                total = total.saturating_add(series.delta_total);
-            }
-        }
-        total
-    }
-
-    pub fn memory_bytes(&self) -> u64 {
-        let mut total = self.ring_bytes;
-        for series in &self.series {
-            total = total.saturating_add((series.scope.len() as u64).saturating_add(series.metric.len() as u64).saturating_add(series.labels.len() as u64).saturating_add(series.key.len() as u64).saturating_add(SERIES_BYTES as u64));
-        }
-        for event in &self.events {
-            total = total.saturating_add((event.scope.len() as u64).saturating_add(event.kind.len() as u64).saturating_add(event.labels.len() as u64).saturating_add(event.payload.len() as u64).saturating_add(EVENT_BYTES as u64));
-        }
-        total.saturating_add((self.dedup.len() as u64).saturating_mul(32))
-    }
-    pub fn cardinality_dropped(&self) -> u64 { self.cardinality_dropped }
-    pub fn delta_dropped(&self) -> u64 { self.delta_dropped }
-    pub fn cumulative_dropped(&self) -> u64 { self.cumulative_dropped }
-    pub fn gauge_dropped(&self) -> u64 { self.gauge_dropped }
-    pub fn histogram_dropped(&self) -> u64 { self.histogram_dropped }
-    pub fn duplicate_batches(&self) -> u64 { self.duplicate_batches }
-    pub fn reset_count(&self) -> u64 { self.reset_count }
-    pub fn baseline_count(&self) -> u64 { self.baseline_count }
-    pub fn ended_count(&self) -> u64 { self.ended_count }
-    pub fn folded_count(&self) -> u64 { self.folded_count }
-    pub fn evicted_points(&self) -> u64 { self.evicted_points }
-    pub fn out_of_order_dropped(&self) -> u64 { self.out_of_order_dropped }
-    pub fn evicted_series(&self) -> u64 { self.evicted_series }
-    pub fn unflushed_evictions(&self) -> u64 { self.unflushed_evictions }
-    pub fn events_dropped(&self) -> u64 { self.events_dropped }
-    pub fn unflushed_event_evictions(&self) -> u64 { self.unflushed_event_evictions }
-    pub fn mark_events_flushed(&mut self, cursor: u64) { if self.event_flushed_cursor.map(|current| cursor > current).unwrap_or(true) { self.event_flushed_cursor = Some(cursor); } }
-    pub fn mark_flushed(&mut self, cursor: u64) {
-        if self.flushed_cursor.map(|current| cursor > current).unwrap_or(true) { self.flushed_cursor = Some(cursor); }
-    }
-
-    pub fn event_timestamp_ms(&self, index: u32) -> Option<u64> { Some(self.events.get(index as usize)?.timestamp_ms) }
-    pub fn event_scope(&self, index: u32) -> Option<&str> { Some(self.events.get(index as usize)?.scope.as_str()) }
-    pub fn event_kind(&self, index: u32) -> Option<&str> { Some(self.events.get(index as usize)?.kind.as_str()) }
-    pub fn event_labels(&self, index: u32) -> Option<&str> { Some(self.events.get(index as usize)?.labels.as_str()) }
-    pub fn event_payload(&self, index: u32) -> Option<&str> { Some(self.events.get(index as usize)?.payload.as_str()) }
-    pub fn event_emitter_id(&self, index: u32) -> Option<u64> { Some(self.events.get(index as usize)?.emitter_id) }
-    pub fn event_seq(&self, index: u32) -> Option<u64> { Some(self.events.get(index as usize)?.seq) }
-}
-
-fn format_prefix(prefix: &str) -> String {
-    let mut out = String::new();
-    let _ = out.try_push_str(prefix);
-    let _ = out.try_push('/');
-    out
 }

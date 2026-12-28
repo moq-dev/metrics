@@ -1,43 +1,52 @@
-# Proven bounded hot ring and cardinality core
+# Bounded hot ring and cardinality core
 
-`metrics_ring` owns the Tier 1 in-memory window for recent metric samples and
-structured-event identities. The `HotRing` handle takes caller-provided seed
-keys and hard limits. Every series identity, path prefix, dedup entry, point,
-and event is stored in a bounded vector. A seeded tag is used before string
-comparison, so a peer cannot choose the fixed hash seed used by an ordinary
-map.
+`metrics_ring` is Tier 1: the recent samples and structured events of each active series, in memory, for live views and for the writer of Tier 2 blocks. It takes and gives the values of [`metrics_wire`](../metrics_wire/README.md), with every bucket of a histogram.
 
-Delta ingestion can reserve a whole `(emitter_id, batch_id)` envelope before
-applying any of its series values, so retries cannot double-apply a batch.
-The single-value API also remembers the pair before accepting a later retry.
-When a scope or path child reaches a configured limit, Delta values go to an
-internal `.overflow` series and retain their exact sum. Cumulative values
-are refused at the same boundary and increment `cardinality_dropped` and
-`cumulative_dropped`. Cumulative samples with an unknown start, a new start,
-or a series that returned after `EndOfSeries` first create a baseline point.
-An explicit start change or decrease creates a reset point. `EndOfSeries` is a
-separate point kind and marks every matching stream kind ended immediately.
-Histogram points retain a finite sum in their auxiliary field alongside the
-observation count.
+`HotRing::new(limits, key0, key1)` allocates every table at once. The caller draws both keys at random and keeps them in the process. The one way in is `ingest(now_ms, source, batch)`, where `Source` has what the collector authenticated: the emitter and its metadata labels, which replace the peer's labels of the same keys.
 
-The point window is a bounded FIFO ring per series with a global byte ceiling.
-Point and event cursors let a block writer ask for records after a flush cursor,
-and unflushed eviction is counted explicitly. Events carry bounded kind, label,
-and payload fields, deduplicate by `(emitter_id, seq)`, and enforce per-scope
-and global windows.
+## What it keeps
+
+- **Series** are keyed by scope, whether it is an overflow, name and canonical labels. A lookup hashes them once with SipHash-1-3 under the caller's keys and walks one chain of a [slab](src/slab.rt) with a fixed number of slots. The series that was unused for the longest goes first, once it is idle for the TTL. If the table is full, a new series takes the slot of one that has ended.
+- **Points** are in a [circular buffer](src/ring.rt) for each series, which doubles up to its limit. If the limit or the byte budget is reached, a series only loses its own oldest points, so a busy one can't take the window of another.
+- **Counters and histograms** are stored as increases, so the sum or merge of the points in a range is what happened in it. `PointKind` says how each came to be:
+
+  | Sample | Counted |
+  | --- | --- |
+  | Delta | All of it, also if it is late but within the window |
+  | The first of a new cumulative stream with a known start | All of it (`Start`) |
+  | The first without a start, or after the series was evicted | Nothing (`Baseline`) |
+  | Later ones | The difference (`Increase`) |
+  | A later start, or a decrease without a known start | All of it (`Reset`) |
+  | A decrease under the same start | Nothing (`Reset`) |
+  | An older start than the one here | Refused as late |
+
+  Evicted cumulative series leave a tombstone, one for each slot of `max_series`. When one has to make room for another, any stream that started before its time counts as seen. So a stream is never counted twice, and in the worst case a new one starts as a baseline.
+- **Batches** count once for each emitter, run and batch ID, which is settled before any value of the batch is applied. A retry is known within 128 IDs of the newest of its run, for the two newest runs of an emitter, until that is idle for the TTL. Older IDs are refused. A new emitter is refused while the table is full of active ones.
+- **Events** are whole and bounded by scope and in total. One is a duplicate if the same emitter, run and sequence number is still here.
+
+## Overflow
+
+A new series is over a limit if its scope has `max_series_per_scope`, one of its prefixes has `max_children_per_prefix`, or the slots, prefixes or bytes are used up. Then a Delta sample goes to the overflow of the longest prefix that is here. That is a series of the prefix with `overflow: true`, which no scope, label or name of a peer can spell. Cumulative samples and gauges can't be added up without the state of each stream, so they are refused and counted in `cardinality_dropped`.
+
+Each prefix reserves the slots, names, labels and first points of its whole overflow when it is made, so no other prefix can take them. A prefix without that room isn't made, and its samples go to a shorter one. For each name it has `max_overflow_series_per_name` series. Verified labels are kept, and the peer's until a key has more than `max_label_values` values or the prefix has 64. Further values become `__other__`. If the series of a name run out, the peer's labels go, and then the verified ones. Names never fold into each other: those beyond `max_overflow_names` are refused and counted.
+
+Points of an overflow series in the same step are added up, until `seal` fixes them for a block writer.
+
+An integer total is exact or the sample is refused whole. A histogram's counts are exact too, but its scale goes down if the buckets don't fit in the wire's 160 runs. Float sums round. A histogram needs bytes for its buckets that aren't reserved, so without any it is refused and counted in `bytes_dropped`.
+
+## Proven and tested
 
 <!-- proven -->
 | Claim | How we know |
 | --- | --- |
-| The Rattle core has no panics or undefined behavior and uses only the declared fallible allocation allowance. | **Proven** by Rattle for the MIR of [the `.rt` sources](src) under [the allocation specification](specs/Allows.antt). The ingestion and eviction helpers use explicit bounded loops and are exercised by the total crate entry point. |
-| Series, point, identity, event, and byte ceilings stay within their configured limits for exercised inputs. | **Tested** in [Rust](../../tests/ring.rs) and [Node.js](../../tests/ring.mjs). The MIR proof covers memory safety and fallible allocation, while the contract tests cover these operational ceilings. |
-| Seeded identity tags, per-emitter Delta deduplication, exact Delta overflow sums, cumulative baseline and reset handling, idle eviction, end markers, FIFO eviction, bounded event payloads, and event deduplication follow the API contract. | **Tested in part** in [Rust](../../tests/ring.rs) and [Node.js](../../tests/ring.mjs) against generated Rust, WasmGC, and LLVM wasm32 bindings. |
-| The generated Rust, WasmGC and wasm32 implementations agree. | **Tested** by the cross-target tests. Translation, allocators, and the JavaScript runtimes are outside the MIR proof. |
+| No call panics, overflows, indexes out of bounds or has undefined behavior, for any arguments in any order, and each one ends. | **Proven** by Rattle for the MIR of [the `.rt` sources](src), with `#![never_panics]` and `#![total]` on the whole crate and no `#[partial]`. |
+| Lack of memory never aborts. A call then refuses what it can't store. | **Proven**, with [fallible allocation](specs/Allows.antt) as the only allowance. |
+| The total over all scopes is the exact sum of the accepted integer Delta samples, whatever is folded. So is that at each prefix, but for what a shorter one folded. | **Tested** in [Rust](../../tests/ring.rs) against a plain sum over random hostile traffic, and at each depth for fixed cases. No theorem says it. |
+| The bytes in `memory_bytes` never exceed `max_bytes`, and are at least what the allocator has given out between calls. All of them are refunded once everything is evicted. | **Tested** in Rust with a counting allocator over the same traffic. A ring or list that grows also has its old copy for that moment. No theorem says it. |
+| Series, prefixes, points, events and emitters stay within their limits. | **Tested** in Rust. No theorem says it. |
+| No cumulative stream is counted twice, and unknown starts and evicted series add nothing. | **Tested** in Rust for each row of the table above. No theorem says it. |
+| Folded histograms have the count of every bucket. | **Tested** in Rust against a map of bucket counts. |
+| A retry of a batch changes nothing, and Rust, WasmGC and LLVM wasm32 answer as Rattle's interpreter does. | **Tested** on [recorded scripts](mir/cases.txt) in Rust and [Node.js](../../tests/ring.mjs). |
 <!-- /proven -->
 
-The proof ends at MIR. It does not prove foreign runtimes, generated-code
-translation, or network and storage durability. This crate has no foreign
-functions, network, filesystem, or billing behavior.
-
-Run `just prove` to reprove the crate and compare its MIR hashes. Run `just
-test` to fetch the matching MIR and run the Rust and WebAssembly tests.
+[Theorems for conservation and the bounds](https://github.com/moq-dev/metrics/issues/) are a follow-up. The proof ends at the MIR: translations, allocators and JavaScript engines are tested. That the caller's keys are random and secret is an assumption. The crate has no foreign functions, clock, network or storage.

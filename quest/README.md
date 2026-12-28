@@ -27,5 +27,5 @@ Decided 2026-12-27 (maintainer, `/quest-plan`):
 
 ### Cross-repo coordination
 
-- [moq-dev/moq#14674](https://github.com/moq-dev/moq/issues/14674) — replacing `moq-stats` and coordinating `kixel-net` `PUBLISH` prerequisites (`kixel-push-metadata`, `kixel-push-track-end`, `kixel-00-wip` default-on).
-- [kixel-ai/rattle2#594](https://github.com/kixel-ai/rattle2/issues/594) — adding `kixel-00-wip` `Service::MoqPush` (`PUBLISH` + relay `Metadata`) to Rattle's `moq_wire` / `moq_session` / `native_moq` crates.
+- [moq-dev/moq#14679](https://github.com/moq-dev/moq/issues/14679) — porting `kixel-00-wip` link control and `Service::MoqPush` (`PUBLISH` + relay `Metadata`) to native Rattle (moved from closed `kixel-ai/rattle2#594`).
+- [moq-dev/moq#13046](https://github.com/moq-dev/moq/issues/13046) — `kixel-00-wip` wire stabilization and default-on (`kixel-push-metadata` landed in [moq-dev/moq#14390](https://github.com/moq-dev/moq/pull/14390), `kixel-push-track-end` in [moq-dev/moq#14482](https://github.com/moq-dev/moq/pull/14482); `moq-relay` integration [moq-dev/moq#14674](https://github.com/moq-dev/moq/issues/14674) was closed as unready until `m4/moq-relay-integration.md` ships).

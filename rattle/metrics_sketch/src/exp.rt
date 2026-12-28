@@ -109,7 +109,7 @@ impl ExpHistogram {
         min: Option<FiniteF64>,
         max: Option<FiniteF64>,
     ) -> Option<ExpHistogram> {
-        if scale < MIN_SCALE || scale > MAX_SCALE || max_buckets == 0 || max_buckets > MAX_BUCKETS as u16 || positive.len() > max_buckets as usize || negative.len() > max_buckets as usize || !is_finite(sum) { return None; }
+        if scale < MIN_SCALE || scale > MAX_SCALE || max_buckets == 0 || max_buckets > MAX_BUCKETS as u16 || zero_threshold.value < MaybeNan::new(0.0) || positive.len() > max_buckets as usize || negative.len() > max_buckets as usize || !is_finite(sum) { return None; }
         if let Some(value) = min { if !is_finite(value.value) { return None; } }
         if let Some(value) = max { if !is_finite(value.value) { return None; } }
         let mut histogram = ExpHistogram::new(scale, max_buckets)?;
@@ -249,11 +249,13 @@ impl ExpHistogram {
         if !is_finite(weighted) || !is_finite(sum) { return false; }
         let Some(next_count) = self.count_total.checked_add(weight) else { return false; };
         let absolute = if value.value < MaybeNan::new(0.0) { -value.value } else { value.value };
+        let old_count = self.count_total;
         if absolute <= self.zero_threshold {
             let Some(next_zero) = self.zero_count.checked_add(weight) else { return false; };
             self.zero_count = next_zero;
         } else if value.value < MaybeNan::new(0.0) {
             let index = raw_bucket_index(absolute, self.scale);
+            if range_scale(self.negative_offset, self.negative_len, self.scale, self.max_buckets, index).is_none() { return false; }
             let before = self.scale;
             if !add_to_range(&mut self.negative, &mut self.negative_offset, &mut self.negative_len, &mut self.scale, self.max_buckets, index, weight) { return false; }
             let mut other_scale = before;
@@ -262,6 +264,7 @@ impl ExpHistogram {
             }
         } else {
             let index = raw_bucket_index(absolute, self.scale);
+            if range_scale(self.positive_offset, self.positive_len, self.scale, self.max_buckets, index).is_none() { return false; }
             let before = self.scale;
             if !add_to_range(&mut self.positive, &mut self.positive_offset, &mut self.positive_len, &mut self.scale, self.max_buckets, index, weight) { return false; }
             let mut other_scale = before;
@@ -271,8 +274,13 @@ impl ExpHistogram {
         }
         self.count_total = next_count;
         self.sum = sum;
-        self.min = Some(match self.min { Some(old) => if value.value < old.value { value } else { old }, None => value });
-        self.max = Some(match self.max { Some(old) => if value.value > old.value { value } else { old }, None => value });
+        if old_count == 0 {
+            self.min = Some(value);
+            self.max = Some(value);
+        } else {
+            if let Some(old) = self.min { if value.value < old.value { self.min = Some(value); } }
+            if let Some(old) = self.max { if value.value > old.value { self.max = Some(value); } }
+        }
         true
     }
 }
@@ -437,8 +445,9 @@ fn bucket_value(index: i32, scale: i8) -> MaybeNan<f64> {
 #[partial]
 fn fractional_two(fraction: MaybeNan<f64>) -> MaybeNan<f64> {
     let x = fraction.max(MaybeNan::new(0.0)).min(MaybeNan::new(1.0));
+    if x >= MaybeNan::new(1.0) { return MaybeNan::new(2.0); }
     let c8 = MaybeNan::new(0.000001319905);
-    let c7 = MaybeNan::new(0.000019208);
+    let c7 = MaybeNan::new(0.0000152527);
     let c6 = MaybeNan::new(0.000154035);
     let c5 = MaybeNan::new(0.0013333558);
     let c4 = MaybeNan::new(0.0096181291);
@@ -596,6 +605,27 @@ fn downscale(buckets: &mut Vec<u64>, offset: &mut i32, len: &mut u16, scale: &mu
     *offset = new_offset;
     *len = new_len;
     *scale -= 1;
+}
+
+#[partial]
+fn range_scale(offset: i32, len: u16, scale: i8, max_buckets: u16, mut index: i32) -> Option<i8> {
+    let mut offset = offset;
+    let mut len = len;
+    let mut scale = scale;
+    while len > 0 && (index < offset || index.saturating_sub(offset) >= len as i32) {
+        let low = offset.min(index);
+        let high = offset.saturating_add(len as i32).saturating_sub(1).max(index) as i64;
+        let span = high - low as i64 + 1;
+        if span <= max_buckets as i64 { return Some(scale); }
+        if scale <= MIN_SCALE { return None; }
+        let new_offset = offset.div_euclid(2);
+        let last = offset.saturating_add((len as usize).saturating_sub(1) as i32).div_euclid(2);
+        offset = new_offset;
+        len = last.saturating_sub(new_offset).saturating_add(1).min(MAX_BUCKETS as i32) as u16;
+        scale -= 1;
+        index = index.div_euclid(2);
+    }
+    Some(scale)
 }
 
 #[partial]

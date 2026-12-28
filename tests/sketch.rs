@@ -54,6 +54,15 @@ fn downscale_preserves_count_with_odd_offsets_and_rejects_unrepresentable_spans(
     assert!(minimum.observe(finite(0.5), 1));
     assert!(!minimum.observe(finite(1e9), 1));
     assert_eq!(minimum.count(), 1);
+
+    let mut mixed = make_histogram(0, 2);
+    assert!(mixed.observe(finite(-0.001), 1));
+    assert!(mixed.observe(finite(0.5), 1));
+    let scale_before = mixed.scale();
+    assert!(!mixed.observe(finite(1e9), 1));
+    assert_eq!(mixed.scale(), scale_before);
+    assert_eq!(mixed.count(), 2);
+    assert!(mixed.quantile(finite(0.0)).expect("negative minimum").get() < -0.0005);
 }
 
 #[test]
@@ -97,6 +106,7 @@ fn assert_distribution(values: Vec<f64>) {
     for value in &values {
         assert!(histogram.observe(finite(*value), 1));
     }
+    let mut previous = f64::NEG_INFINITY;
     for q in [0.5, 0.9, 0.99, 0.999] {
         let expected = exact_quantile(values.clone(), q);
         let got = histogram
@@ -108,6 +118,8 @@ fn assert_distribution(values: Vec<f64>) {
             relative < 0.2,
             "q={q} got={got} expected={expected} relative={relative}"
         );
+        assert!(got >= previous, "quantiles must be monotonic at q={q}");
+        previous = got;
     }
 }
 
@@ -181,4 +193,35 @@ fn delta_rejects_counter_resets_and_bucket_underflow() {
     let mut current = make_histogram(8, 160);
     assert!(current.observe(finite(1.0), 2));
     assert!(current.sub_delta(&previous).is_none());
+}
+
+#[test]
+fn unknown_delta_bounds_stay_unknown_when_observing_more_data() {
+    let empty = make_histogram(8, 160);
+    let mut cumulative = make_histogram(8, 160);
+    assert!(cumulative.observe(finite(100.0), 1));
+    let mut delta = cumulative.sub_delta(&empty).expect("delta from empty");
+    assert!(delta.min().is_none());
+    assert!(delta.max().is_none());
+    assert!(delta.observe(finite(1.0), 1));
+    assert!(delta.max().is_none());
+    assert!(delta.quantile(finite(1.0)).expect("quantile").get() > 50.0);
+}
+
+#[test]
+fn from_parts_rejects_negative_zero_thresholds() {
+    assert!(ExpHistogram::from_parts(
+        8,
+        160,
+        finite(-1.0),
+        0,
+        0,
+        &[],
+        0,
+        &[],
+        0,
+        0.0,
+        None,
+        None,
+    ).is_none());
 }

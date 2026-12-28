@@ -6,7 +6,7 @@ The bucket index follows the OpenTelemetry and Prometheus Native Histogram rule
 
 `ceil(log2(value) * 2^scale) - 1`
 
-for non-negative scales. Negative scales use the corresponding coarser logarithmic step. Scales are clamped to `[-4, 20]`. Each sign has a preallocated 160-slot vector, and observations at the minimum scale fold into the edge bucket when the range still exceeds the cap.
+for non-negative scales. Negative scales use the corresponding coarser logarithmic step. Scales are clamped to `[-4, 20]`. Each sign has a preallocated 160-slot vector. An observation that cannot fit even at the minimum scale is rejected with `false`, leaving the histogram unchanged.
 
 Allocation failure returns `false` or `None` through the fallible vector paths. The fixed sign capacity is a hard bound on every peer-controlled histogram.
 

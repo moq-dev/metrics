@@ -19,7 +19,7 @@ Non-goals: adding native `snek-ffi` (`borrowBytes`) tests (no native JS consumer
     - `tests/ring.mjs:56` — `types.Slice.make(...)` (2×) → `types.Slice_metrics_sketch_exp_BucketRun.make(...)`
     - `tests/metrics_query.mjs:25` — `types.Vec.split(vec)` → `types.Vec_u8.split(vec)` (expanded to 4 sites in PR `#38`: `encode`, `decodeEncode`, `canonical`, `authorizedEncode`)
     - `tests/metrics_alert.mjs:29,36` — `types.Slice.make(...)` (2×) → `types.Slice_metrics_alert_eval_EvaluatedSeries.make(...)`; `tests/metrics_alert.mjs:38` — `types.Vec.split(events.fields._0)` → `types.Vec_metrics_alert_eval_AlertEvent.split(...)`
-  - `tests/smoke.mjs` and `tests/core.mjs` already avoid unqualified `Slice`/`Vec` aliases (`tests/core.mjs` uses qualified `Option_*` names, and `types.str`/`types.String` stay unqualified).
+  - `tests/core.mjs` already avoids unqualified `Slice`/`Vec` aliases (it uses qualified `Option_*` names, and `types.str`/`types.String` stay unqualified).
 - **Update SDK quest wording (`quest/m4/wasm-sdk.md`):**
   - If [`quest/m4/wasm-sdk.md`](/quest/m4/wasm-sdk.md) still exists when this quest runs, update line 13 (which currently mentions `reserve(len)` and obsolete `view(handle)`) to describe `Region.{write,readBytes,fill}` and `withView`/`copyOut`/`copyBytes`/`copyText`.
 - **MIR regeneration & verification:**

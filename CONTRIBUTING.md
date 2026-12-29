@@ -24,12 +24,12 @@ Supported gate platforms are `linux/x86_64`, `linux/aarch64`, and `macos/aarch64
 
 ## Proving and MIR hashes
 
-For a quick trial on Linux, use a function prefix from Rattle's diagnostics. The trial skips callees and proves nothing. These examples try the smoke crate, search the pinned library for a lemma, and explain which steps ran or came from cache.
+For a quick trial on Linux, use a function prefix from Rattle's diagnostics. The trial skips callees and proves nothing. These examples try `metrics_core`, search the pinned library for a lemma, and explain which steps ran or came from cache.
 
 ```sh
-just check-proof metrics_smoke increment  # snek check metrics_smoke --only increment
+just check-proof metrics_core scope-valid_text  # snek check metrics_core --only scope-valid_text
 just lookup length append
-just explain metrics_smoke
+just explain metrics_core
 ```
 
 For each interpreted function, mark one inexpensive input in `mir/cases.txt` with a trailing ` miri` after its answer. The proof and upload checks require this marker.

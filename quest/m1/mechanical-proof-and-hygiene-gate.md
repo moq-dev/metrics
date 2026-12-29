@@ -28,7 +28,6 @@ Decided 2026-12-29 (maintainer, `/quest-plan`):
 
 ## Required
 
-- [Prune dead metrics_smoke crate and stale quest references](/quest/m0/prune-metrics-smoke-and-stale-refs.md) - deletes `metrics_smoke` rather than grandfathering its missing `Allows.antt` and `#![total]`
 - [Polish metrics_core hot-path/layout gaps, tighten metrics_query Allows.antt, and drop stray test-alert recipe](/quest/m1/core-and-query-zero-alloc-polish.md) - removes `justfile`'s stray `test-alert` recipe and flips `metrics_query` to `("", no_more)`
 
 ## Related

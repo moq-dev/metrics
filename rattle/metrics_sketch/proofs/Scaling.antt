@@ -1,12 +1,12 @@
 -- The binary64 multiply by a power of two costs at most one half of a
 -- subnormal unit. Above the normal threshold we absorb this term in ε.
-from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌, ◌≤◌ as ◌≤ℕ◌
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌, ◌≤◌ as ◌≤ℕ◌, ◌*◌ as ◌*ₙ◌
 from Rattle.metrics_sketch.crate.proofs.Accuracy use ε, scaled, fractional_bound, unit
 from Rattle.metrics_sketch.crate.proofs.Power use binade, top, product, rounded, exact, exponent, maximum
 from Rattle.metrics_sketch.specs.Interpolation use fractional, two
 from Rattle.core.specs.Numbers.Elementary.Models.Ops use lit
-from Rattle.core.specs.Lemmas.Numbers.Elementary.Moves use exp2-add, exp2-whole, exp2_mono
-from Rattle.core.specs.Numbers.Elementary.Functions use exp2
+from Rattle.core.specs.Lemmas.Numbers.Elementary.Moves use exp2-add, exp2-whole, exp2_mono, ln_2_bounds
+from Rattle.core.specs.Numbers.Elementary.Functions use exp2, ln_2
 from RattleFloats.Ieee use Float, binary64, le
 from RattleFloats.Value use IsFinite, val, fl, largest, underflow_error
 from RattleFloats.Proofs.FloatOps use le_iff
@@ -15,11 +15,14 @@ from RattleFloats.Proofs.Scaling use fl_error_scaled
 use RattleFloats.Proofs.Real as Real
 from RattleFloats.Solve.Real use atom, follows, lin, multiple, of_≡, ◌&◌, ◌✕◌
 from RattleIntegers.Integer use ℤ, difference, pos, negsuc, ltb_ℤ, eqb_ℤ, ◌≤ℤ◌, ◌+ℤ◌, positive_part
+from reals.Analysis.Exp use exp_lower
 from reals.Dedekind use ℝ
-from reals.Dedekind.Real use ℝ_field
-from reals.Field.CompleteField use rat, whole, 𝟙, ◌+◌, ◌-◌, ◌*◌, ◌≤◌, ◌≤±◌
+from reals.Dedekind.Real use ℝ_archimedean, ℝ_complete, ℝ_field
+from reals.Field.CompleteField use neg, rat, whole, 𝟘, 𝟙, ◌+◌, ◌-◌, ◌*◌, ◌<◌ as ◌<ᵣ◌, ◌≤◌, ◌≤±◌
+from reals.Field.FieldLaws use <_of_gap
+from reals.Field.Strict use zero-lt-one
 use reals.Rational.Rat as Q
-from reals.Rational.Rat use ◌//◌, ◌*◌ as ◌*ℚ◌
+from reals.Rational.Rat use ◌//◌, ◌*◌ as ◌*ℚ◌, ◌≤◌ as ◌≤ℚ◌
 use reals.Rational.RatLaws as L
 from std.Bool use Bool, true, false
 from std.Logic use inl, inr, ◌⊎◌
@@ -36,7 +39,7 @@ half = rat (1 // (2 ^ 1075))
 
 -- The branch tests are those of two_to, including the exceptional top
 -- binade where rounding the polynomial down could hide a real overflow.
-value : (n : ℕ) → n < 2098 → (x : Float) → top n x ≡ false → answer n x ≡ product n x
+pub value : (n : ℕ) → n < 2098 → (x : Float) → top n x ≡ false → answer n x ≡ product n x
 value n bound x ok =
     let low : ltb_ℤ (difference n 1074) (negsuc 1073) ≡ false = grind_qf in
     let high : ltb_ℤ (pos 1023) (difference n 1074) ≡ false = grind_qf in
@@ -77,3 +80,52 @@ normal n low bound x X ok =
     (valid, (lin (a & of_≡ (exact n) & b & near.0) (reify atom) unfold follows in tt,
             lin (a & of_≡ (exact n) & b & near.1) (reify atom) unfold follows in tt))
 
+-- The largest finite value, with 1 to spare, under 2^1024 (1 - 2^-53 0.6932).
+room : Q.◌+◌ (Q.◌+◌ (val maximum) Q.𝟙) (binade 2098 *ℚ (6932 // (10000 *ₙ 2 ^ 53))) ≤ℚ binade 2098
+unfolding val Q.computes
+room = tt
+
+almost_one : Q.◌-◌ Q.𝟙 (1 // (2 ^ 53)) ≤ℚ val (lit 0x3fefffffffffffff)
+unfolding val Q.computes
+almost_one = tt
+
+-- The same with the binade and its power abstract, so that the solver sees
+-- only products of variables and one small constant.
+cut : (b l p e t m : ℝ) → 𝟘 ≤ b → m + 𝟙 + b * rat (6932 // (10000 *ₙ 2 ^ 53)) ≤ b →
+    l ≤ rat (6932 // 10000) → 𝟙 + neg (rat (1 // (2 ^ 53))) * l ≤ p → b * p ≡ e → e ≤ t → m + 𝟙 ≤ t
+cut b l p e t m nonneg fits log power same above =
+    lin (fits & nonneg ✕ log & nonneg ✕ power & of_≡ same & above) (reify atom) unfold follows in tt
+
+-- `top` fires only on a real overflow. At the predecessor of 1 the real power is
+-- already above the largest finite value, since exp (-2^-53 ln 2) >= 1 - 2^-53 ln 2 and ln 2 < 1.
+pub exceeds : (n : ℕ) → n < 2098 → (x : Float) → unit x → top n x ≡ true →
+    rat (val maximum) + 𝟙 ≤ target n x
+exceeds n bound x X h =
+    let last : n ≡ 2097 = grind_qf in
+    let at_end : le (lit 0x3fefffffffffffff) x ≡ true = rw last at h in
+    let least = L.≤_trans (Q.◌-◌ Q.𝟙 (1 // (2 ^ 53))) (val (lit 0x3fefffffffffffff)) (val x) almost_one
+        ((le_iff (lit 0x3fefffffffffffff) x tt X.0.0).0 (rw at_end tt)) in
+    let below = Real.rat_mono (Q.◌-◌ Q.𝟙 (1 // (2 ^ 53))) (val x) least in
+    let gap : ℝ = neg (rat (1 // (2 ^ 53))) in
+    let power = exp2_mono (exponent 2098 + gap) (exponent 2097 + rat (val x))
+        (lin below (reify atom) unfold follows in tt) in
+    let small = exp_lower (gap * ln_2) in
+    let edge = Real.rat_nonneg (binade 2098) (L.//_nonneg (2 ^ 2098) (2 ^ 1074)) in
+    let c = 6932 // (10000 *ₙ 2 ^ 53) in
+    let limit = Real.rat_mono (Q.◌+◌ (Q.◌+◌ (val maximum) Q.𝟙) (binade 2098 *ℚ c)) (binade 2098) room in
+    let B : ℝ = rat (binade 2098) in
+    let fits : rat (val maximum) + 𝟙 + B * rat c ≤ B =
+        rw (sym (Real.rat-mul (binade 2098) c), sym (Real.rat-add (val maximum) Q.𝟙),
+            sym (Real.rat-add (Q.◌+◌ (val maximum) Q.𝟙) (binade 2098 *ℚ c))) limit in
+    let same = ap (λ w. w * exp2 gap) (exact 2098) ∙ sym (exp2-add (exponent 2098) gap) in
+    rw last (cut B ln_2 (exp2 gap) (exp2 (exponent 2098 + gap)) (target 2097 x) (rat (val maximum))
+        edge fits ln_2_bounds.1 small same power)
+
+-- The same on the argument of two_to itself.
+pub real_overflow : (x : Float) → unit x → le (lit 0x3fefffffffffffff) x ≡ true →
+    rat (val maximum) <ᵣ exp2 (whole 1023 + rat (val x))
+real_overflow x X h =
+    let above = exceeds 2097 omega x X h in
+    let same : exponent 2097 + rat (val x) ≡ whole 1023 + rat (val x) =
+        Real.≤_antisymm _ _ (lin tt (reify atom) unfold follows in tt) (lin tt (reify atom) unfold follows in tt) in
+    <_of_gap _ _ 𝟙 (zero-lt-one ℝ) (rw same at above)

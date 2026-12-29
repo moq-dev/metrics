@@ -1,110 +1,477 @@
--- Real interpolation targets and scaling bounds before signed-run selection.
-from RattleGenerated.Prelude use ThisTarget, ℤ, true, false
+-- Compose argument reduction, the power of two and the extrema clamp into
+-- one bound against the real interpolation target.
+from RattleGenerated.Prelude use ThisTarget
 mod Quantile ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ℕ, ◌≤◌ as ◌≤ₙ◌, ◌<◌ as ◌<ₙ◌
-from Rattle.metrics_sketch.crate.proofs.Bucket use z, width
-from Rattle.metrics_sketch.crate.proofs.MappingReal use Within
-from Rattle.metrics_sketch.crate.proofs.Scaling use normal as scaling_normal, power_bound, overflow, target as scaling_target, answer, half
+from native.Bits use two-pow-le-two-pow, two-pow-pos
+from native.Bool use eqb
+from Prim.Native.Nat use ℕ, suc, ◌%◌, ◌/◌, ◌^◌, ◌≤◌ as ◌≤ₙ◌, ◌<◌ as ◌<ₙ◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Numbers.Elementary.Moves use exp2_mono, exp_moves, ln_2_bounds
+from Rattle.core.specs.Numbers.Elementary.Functions use exp2, ln_2
+from Rattle.core.specs.Numbers.Elementary.Models.Ops use lit, ◌-◌ as ◌-f◌
+from Rattle.core.specs.Numbers.F64 use forget_nan_bits, from_bits
+from Rattle.core.specs.Numbers.Int use div_euclid, saturated
+from Rattle.metrics_core.types use number-Finite as Finite
+from Rattle.metrics_sketch.crate.needs use
+    exp-finite-returns-clause-accepts-goal, exp-impl-ExpHistogram-quantile-returns-goal,
+    exp-impl-ExpHistogram-quantile-returns-in_err-value-clause-answers-goal,
+    mapping-bucket_value_at-returns-clause-accurate-goal
 from Rattle.metrics_sketch.crate.proofs.Accuracy use unit, ε
-from Rattle.metrics_sketch.crate.proofs.Power use top, maximum
-from Rattle.metrics_sketch.specs use factor, interpolate, clamped, two
-from Rattle.core.specs.Numbers.Int use div_euclid, rem_euclid
-from Rattle.core.specs.Numbers.F64 use rounded as int_float
-from Rattle.core.specs.Numbers.Elementary.Functions use exp2
-from Rattle.core.specs.Numbers.Elementary.Models.Ops use ◌+◌ as ◌+Float◌, ◌/◌ as ◌/Float◌
-from Rattle.core.specs.Lemmas.Numbers.Elementary.Moves use exp2_mono
-from RattleFloats.Ieee use Float
-from RattleFloats.Value use val, IsFinite
+from Rattle.metrics_sketch.crate.proofs.Bucket use add, division, inverse, le, mul, width, z
+from Rattle.metrics_sketch.crate.proofs.Edges use mono
+from Rattle.metrics_sketch.crate.proofs.Magnitude use nonnegative, shift_exp
+from Rattle.metrics_sketch.crate.proofs.MappingReal use endpoints
+from Rattle.metrics_sketch.crate.proofs.Power use at_most, binade, exact, exponent, maximum, top
+from Rattle.metrics_sketch.crate.proofs.Reduction use Close, coarse, fine, input, reduced, rest, scaled, δ
+from Rattle.metrics_sketch.crate.proofs.Scaling use answer, exceeds, half, overflow, power_bound, target, value
+from Rattle.metrics_sketch.specs use at, clamp_extrema, estimate, Located, lower, margin, queried, selected_estimate, upper
+from Rattle.metrics_sketch.specs.Interpolation use clamped, interpolate, midpoint, two
+from Rattle.metrics_sketch.specs.Mapping use factor
+from Rattle.metrics_sketch.specs.Quantile use
+    Approximates, bounded, error, FiniteBounds, geometric, interpolated, largest_finite, real, smallest,
+    tolerance
+from Rattle.metrics_sketch.types use exp-Bounds as Bounds, exp-ExpHistogram, exp-Position, Negative, Positive, Zero
+from RattleFloats.Ieee use fin, Float, inf, lt, nan, neg as opposite
+from RattleFloats.Proofs.FloatOps use lt_iff, neg_val
+use RattleFloats.Proofs.Real as Real
+from RattleFloats.Solve.Real use atom, follows, lin, multiple, of_≡, ◌&◌, ◌✕◌
+from RattleFloats.Value use IsFinite, val
+from RattleIeee.Float use canonicalize
+from RattleIntegers.Integer use difference, ltb_ℤ, modulo, negsuc, pos, positive_part, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌≤ℤ◌
+from reals.Analysis.Exp use exp_nonneg
 from reals.Dedekind use ℝ
-from reals.Dedekind.Real use ℝ_field
-from reals.Field.CompleteField use rat, 𝟘, 𝟙, ◌≤±◌, ◌≤◌, ◌-◌, ◌*◌, ◌+◌
-from RattleFloats.Solve.Real use atom, follows, lin, ◌&◌, ◌✕◌
-from std.Path use ◌≡◌, sym, subst, refl
-from reals.Rational.Rat use ◌//◌
-from RattleIntegers.Integer use ltb_ℤ, pos
+from reals.Dedekind.Real use ℝ_archimedean, ℝ_complete, ℝ_field
+from reals.Field.CompleteField use max, min, neg, operations, rat, whole, 𝟘, 𝟙, ◌*◌, ◌+◌, ◌-◌, ◌≤±◌, ◌≤◌
+from reals.Field.FieldLaws use le-min, max-le, not-≤_of_<, rat-pos, ≤_refl
+from reals.Field.RatField use rat-neg, ℚ_field
+use reals.Rational.Rat as Q
+from reals.Rational.Rat use ℚ, ◌//◌, ◌*◌ as ◌*ℚ◌, ◌≤◌ as ◌≤ℚ◌
+use reals.Rational.RatLaws as L
+from std.Bool use cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, Option, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
 
-abbrev pub ε_normal : ℝ
-ε_normal = rat (114 // 1000000000)
+-- The branches of two_to: the scaled product, the exact lower clamp, and the
+-- exact upper clamp. `slack` is what argument reduction adds to the clamps.
+abbrev pub Outcome : ℝ → ℝ → Float → ℝ → Type 0
+Outcome error slack v t =
+    (IsFinite v × (val v ≤ℚ val maximum) × (rat (val v) - t ≤± error * t + half))
+    ⊎ (((v ≡ lit 1) × (t ≤ (𝟙 + slack) * smallest))
+    ⊎ ((v ≡ maximum) × (largest_finite ≤ (𝟙 + slack) * t)))
 
-abbrev pub target : ℤ → ℤ → ℝ → ℝ
-target scale index fraction = (z index + fraction) * width scale
+ceiling : Q.◌+◌ (val maximum) Q.𝟙 ≤ℚ binade 2098
+unfolding val Q.computes
+ceiling = tt
 
-abbrev pub Closed : ℝ → ℝ → ℝ → ℝ → Type 0
-Closed lo hi error value = (lo - error ≤ value) × (value ≤ hi + error)
+pub nonneg : (x : ℝ) → 𝟘 ≤ exp2 x
+nonneg x = exp_nonneg (x * ln_2)
 
-pub target_interval : (scale index : ℤ) (fraction : ℝ) →
-    𝟘 ≤ width scale → 𝟘 ≤ fraction → fraction ≤ 𝟙 →
-    Closed (exp2 (z index * width scale)) (exp2 ((z index + 𝟙) * width scale)) 𝟘 (exp2 (target scale index fraction))
-target_interval scale index fraction positive nonnegative bounded =
-    let low : z index * width scale ≤ target scale index fraction =
-        lin (positive ✕ nonnegative) (reify atom) unfold follows in tt in
-    let between : 𝟘 ≤ 𝟙 - fraction = lin (nonnegative & bounded) (reify atom) unfold follows in tt in
-    let high : target scale index fraction ≤ (z index + 𝟙) * width scale =
-        lin (positive ✕ between) (reify atom) unfold follows in tt in
-    (lin (exp2_mono _ _ low) (reify atom) unfold follows in tt,
-     lin (exp2_mono _ _ high) (reify atom) unfold follows in tt)
+inside : (n : ℕ) → n <ₙ 2098 → (x : Float) → unit x → Outcome ε 𝟘 (answer n x) (target n x)
+inside n bound x X =
+    let test : (top n x ≡ true) ⊎ (top n x ≡ false) = grind_qf in
+    elim test [
+      | inl fires ↦ inr (inr (overflow n x fires, lin (exceeds n bound x X fires) (reify atom) unfold follows in tt))
+      | inr ok ↦
+        let (valid, near) = power_bound n bound x X ok in
+        let shape = value n bound x ok in
+        inl (valid, rw shape (at_most n x (rw shape at valid)), near)
+    ]
 
--- The runtime `two_to` path is the `Scaling` certificate.
-pub normal_two_to : (n : ℕ) → 52 ≤ₙ n → n <ₙ 2098 → (x : Float) → unit x →
-    top n x ≡ false → IsFinite (answer n x) ×
-    (rat (val (answer n x)) - scaling_target n x ≤± ε_normal * scaling_target n x)
-normal_two_to n low bound x X ok = scaling_normal n low bound x X ok
+-- Outside the binary64 exponents the clamps are exact.
+under : (e : ℤ) (x : Float) (u error extra : ℝ) → e ≤ℤ negsuc 1074 → u ≤ neg (whole 1074) → 𝟘 ≤ extra →
+    Outcome error extra (two e x) (exp2 u)
+under e x u error extra low bound positive =
+    let test : ltb_ℤ e (negsuc 1073) ≡ true = grind_qf in
+    let up = exp2_mono u (exponent 0) (lin bound (reify atom) unfold follows in tt) in
+    let room : 𝟘 ≤ smallest = lin tt (reify atom) unfold follows in tt in
+    rw test (inr (inl (refl, lin (up & of_≡ (exact 0) & positive ✕ room) (reify atom) unfold follows in tt)))
 
-pub subnormal_two_to : (n : ℕ) → n <ₙ 52 → n <ₙ 2098 → (x : Float) → unit x →
-    top n x ≡ false → IsFinite (answer n x) ×
-    (rat (val (answer n x)) - scaling_target n x ≤± ε * scaling_target n x + half)
-subnormal_two_to n low bound x X ok = power_bound n bound x X ok
+over : (e : ℤ) (x : Float) (u error extra : ℝ) → pos 1024 ≤ℤ e → whole 1024 ≤ u → 𝟘 ≤ extra →
+    Outcome error extra (two e x) (exp2 u)
+over e x u error extra high bound positive =
+    let test : ltb_ℤ e (negsuc 1073) ≡ false = grind_qf in
+    let again : ltb_ℤ (pos 1023) e ≡ true = grind_qf in
+    let up = exp2_mono (exponent 2098) u (lin bound (reify atom) unfold follows in tt) in
+    let edge = Real.rat_mono (Q.◌+◌ (val maximum) Q.𝟙) (binade 2098) ceiling in
+    rw (test, again) (inr (inr (refl,
+        lin (up & of_≡ (exact 2098) & edge & of_≡ (Real.rat-add (val maximum) Q.𝟙) & positive ✕ nonneg u)
+            (reify atom) unfold follows in tt)))
 
-pub clamped_two_to : (n : ℕ) (x : Float) → top n x ≡ true →
-    answer n x ≡ maximum
-clamped_two_to n x = overflow n x
+pub two_outcome : (e : ℤ) (x : Float) → unit x → Outcome ε 𝟘 (two e x) (exp2 (z e + rat (val x)))
+two_outcome e x X =
+    let cases : (e ≤ℤ negsuc 1074) ⊎ ((pos 1024 ≤ℤ e) ⊎ ((negsuc 1073 ≤ℤ e) × (e ≤ℤ pos 1023))) = grind_qf in
+    let l = Real.rat_nonneg _ X.1 in
+    let h = Real.rat_mono (val x) Q.𝟙 X.2 in
+    let u = z e + rat (val x) in
+    elim cases [
+      | inl low ↦ under e x u _ _ low (lin (le _ _ low & h) (reify atom) unfold follows in tt) (≤_refl 𝟘)
+      | inr (inl high) ↦ over e x u _ _ high (lin (le _ _ high & l) (reify atom) unfold follows in tt) (≤_refl 𝟘)
+      | inr (inr (low, high)) ↦
+        let n = positive_part (e +ℤ pos 1074) in
+        let bound : n <ₙ 2098 = grind_qf in
+        let same : difference n 1074 ≡ e = grind_qf in
+        let power : z e + whole 1074 ≡ whole n = shift_exp e 1074 n grind_qf in
+        let place : z e + rat (val x) ≡ exponent n + rat (val x) =
+            Real.≤_antisymm _ _ (lin (of_≡ power) (reify atom) unfold follows in tt)
+                (lin (of_≡ power) (reify atom) unfold follows in tt) in
+        subst (λ w. Outcome ε 𝟘 (two w x) (exp2 (z e + rat (val x)))) same (rw place (inside n bound x X))
+    ]
 
--- Reduction identity for the nonnegative-scale interpolation branch.
-pub fine_operational : (index scale exponent : ℤ) (fraction x : Float) →
-    ltb_ℤ scale (pos 0) ≡ false →
-    exponent ≡ div_euclid index (factor scale) →
-    x ≡ (int_float (rem_euclid index (factor scale)) +Float clamped fraction) /Float
-        int_float (factor scale) →
-    interpolate index scale fraction ≡ two exponent x
-fine_operational index scale exponent fraction x branch quotient reduced =
-    rw (branch, quotient, reduced) refl
+abbrev pub drift : ℝ
+drift = rat (2 // 10000000000000)
 
--- Both interval lemmas require exact argument reduction. For rounded
--- arguments, Reduction.fine and Reduction.coarse give only Close. Their
--- error still needs to be carried through exp2 before applying scaling.
-pub normal_bucket_interval : (scale index : ℤ) (fraction : ℝ) (n : ℕ) (x : Float) (value : ℝ) →
-    𝟘 ≤ width scale → 𝟘 ≤ fraction → fraction ≤ 𝟙 →
-    52 ≤ₙ n → n <ₙ 2098 → unit x → top n x ≡ false →
-    value ≡ rat (val (answer n x)) →
-    scaling_target n x ≡ exp2 (target scale index fraction) →
-    Within (exp2 (z index * width scale))
-        (exp2 ((z index + 𝟙) * width scale))
-        (ε_normal * exp2 (target scale index fraction)) value
-normal_bucket_interval scale index fraction n x value positive fraction_nonnegative fraction_bounded n_low n_bound X ok same exact =
-    let (_, power) = normal_two_to n n_low n_bound x X ok in
-    let near_scaled : value - scaling_target n x ≤± ε_normal * scaling_target n x =
-        subst (λ w. w - scaling_target n x ≤± ε_normal * scaling_target n x) (sym same) power in
-    let near : value - exp2 (target scale index fraction) ≤± ε_normal * exp2 (target scale index fraction) =
-        subst (λ w. value - w ≤± ε_normal * w) exact near_scaled in
-    let interval = target_interval scale index fraction positive fraction_nonnegative fraction_bounded in
-    (lin (interval.0 & near.0) (reify atom) unfold follows in tt,
-     lin (interval.1 & near.1) (reify atom) unfold follows in tt)
+abbrev pub slack : ℝ
+slack = rat (1 // 1000000000000)
 
-pub subnormal_bucket_interval : (scale index : ℤ) (fraction : ℝ) (n : ℕ) (x : Float) (value : ℝ) →
-    𝟘 ≤ width scale → 𝟘 ≤ fraction → fraction ≤ 𝟙 →
-    n <ₙ 52 → n <ₙ 2098 → unit x → top n x ≡ false →
-    value ≡ rat (val (answer n x)) →
-    scaling_target n x ≡ exp2 (target scale index fraction) →
-    Within (exp2 (z index * width scale))
-        (exp2 ((z index + 𝟙) * width scale))
-        (ε * exp2 (target scale index fraction) + half) value
-subnormal_bucket_interval scale index fraction n x value positive fraction_nonnegative fraction_bounded n_low n_bound X ok same exact =
-    let (_, power) = subnormal_two_to n n_low n_bound x X ok in
-    let near_scaled : value - scaling_target n x ≤± ε * scaling_target n x + half =
-        subst (λ w. w - scaling_target n x ≤± ε * scaling_target n x + half) (sym same) power in
-    let near : value - exp2 (target scale index fraction) ≤± ε * exp2 (target scale index fraction) + half =
-        subst (λ w. value - w ≤± ε * w + half) exact near_scaled in
-    let interval = target_interval scale index fraction positive fraction_nonnegative fraction_bounded in
-    (lin (interval.0 & near.0) (reify atom) unfold follows in tt,
-     lin (interval.1 & near.1) (reify atom) unfold follows in tt)
+abbrev pub ε_reduced : ℝ
+ε_reduced = rat (1131 // 10000000000)
+
+-- Half of `slack`, so that it can be divided out on either side.
+moved : (a b : ℝ) → a - b ≤± drift → exp2 a - exp2 b ≤± rat (1 // 2000000000000) * exp2 b
+moved a b h =
+    let (l, u) = ln_2_bounds in
+    let up : 𝟘 ≤ drift - (a - b) = lin h.1 (reify atom) unfold follows in tt in
+    let down : 𝟘 ≤ drift + (a - b) = lin h.0 (reify atom) unfold follows in tt in
+    let near : a * ln_2 - b * ln_2 ≤± drift =
+        (lin (down ✕ l & u & h.0) (reify atom) unfold follows in tt,
+         lin (up ✕ l & u & h.1) (reify atom) unfold follows in tt) in
+    let (x, y) = exp_moves (a * ln_2) (b * ln_2) drift near (lin tt (reify atom) unfold follows in tt) in
+    let positive = nonneg b in
+    (lin (x & positive) (reify atom) unfold follows in tt,
+     lin (y & positive) (reify atom) unfold follows in tt)
+
+carried : (v : Float) (a b : ℝ) → a - b ≤± drift → Outcome ε 𝟘 v (exp2 a) → Outcome ε_reduced slack v (exp2 b)
+carried v a b h was =
+    let (x, y) = moved a b h in
+    let positive = nonneg b in
+    elim was [
+      | inl (valid, cap, near) ↦ inl (valid, cap,
+            (lin (near.0 & x & y & positive) (reify atom) unfold follows in tt,
+             lin (near.1 & x & y & positive) (reify atom) unfold follows in tt))
+      | inr (inl (is, near)) ↦ inr (inl (is, lin (near & x & positive) (reify atom) unfold follows in tt))
+      | inr (inr (is, near)) ↦ inr (inr (is, lin (near & y & positive) (reify atom) unfold follows in tt))
+    ]
+
+-- ---- Argument reduction
+
+-- The tolerance of `Reduction`, in the reals.
+close : (x f : ℚ) (r d : ℕ) → Close (x *ℚ Q.nat d) (Q.◌+◌ (Q.nat r) f) (Q.nat d) →
+    rat {R = ℝ} x * whole d - (whole r + rat f) ≤± rat δ * whole d
+close x f r d (a, b) =
+    let D = Q.nat d in
+    let y = x *ℚ D in
+    let s = Q.◌+◌ (Q.nat r) f in
+    let e = δ *ℚ D in
+    let facts = of_≡ (Real.rat-mul x D) & of_≡ (Real.rat-add (Q.nat r) f) & of_≡ (Real.rat-mul δ D) in
+    (lin (Real.rat_mono s (Q.◌+◌ y e) a & of_≡ (Real.rat-add y e) & facts) (reify atom) unfold follows in tt,
+     lin (Real.rat_mono y (Q.◌+◌ s e) b & of_≡ (Real.rat-add s e) & facts) (reify atom) unfold follows in tt)
+
+close_coarse : (x f : ℚ) (m d : ℕ) → Close (Q.◌+◌ (Q.nat m) x) (f *ℚ Q.nat d) (Q.nat 16) →
+    whole m + rat {R = ℝ} x - rat f * whole d ≤± drift
+close_coarse x f m d (a, b) =
+    let y = Q.◌+◌ (Q.nat m) x in
+    let s = f *ℚ Q.nat d in
+    let e = δ *ℚ Q.nat 16 in
+    let facts = of_≡ (Real.rat-mul f (Q.nat d)) & of_≡ (Real.rat-add (Q.nat m) x) & of_≡ (Real.rat-mul δ (Q.nat 16)) in
+    (lin (Real.rat_mono s (Q.◌+◌ y e) a & of_≡ (Real.rat-add y e) & facts) (reify atom) unfold follows in tt,
+     lin (Real.rat_mono y (Q.◌+◌ s e) b & of_≡ (Real.rat-add s e) & facts) (reify atom) unfold follows in tt)
+
+-- Multiply by the bucket width, the reciprocal of the divisor.
+rescale : (q i x f r d w : ℝ) → 𝟘 ≤ w → d * w ≡ 𝟙 → i ≡ q * d + r →
+    x * d - (r + f) ≤± rat δ * d → q + x - (i + f) * w ≤± drift
+rescale q i x f r d w W one split near =
+    let facts = multiple q (of_≡ one) & multiple x (of_≡ one) & multiple w (of_≡ split) & of_≡ one in
+    (lin (facts & W ✕ near.0) (reify atom) unfold follows in tt,
+     lin (facts & W ✕ near.1) (reify atom) unfold follows in tt)
+
+abbrev pub Reduced : ℤ → ℤ → Float → Type 0
+Reduced index scale fraction =
+    Outcome ε_reduced slack (interpolate index scale fraction) (geometric index scale (rat (val (clamped fraction))))
+
+fine_branch : (index : ℤ) (n : ℕ) (fraction : Float) → n ≤ₙ 20 → Reduced index (pos n) fraction
+fine_branch index n fraction h =
+    let d = 2 ^ n in
+    let F : factor (pos n) ≡ pos d = grind_qf only (endpoints (pos n) grind_qf grind_qf) in
+    let f = clamped fraction in
+    let q = div_euclid index (pos d) in
+    let r = modulo index d in
+    let p = two-pow-pos n in
+    let (split, small) = division index d p in
+    let (X, near) = fine r d f small (two-pow-le-two-pow n 20 h) (input fraction) in
+    let x = reduced r d f in
+    let w = width (pos n) in
+    let W : 𝟘 ≤ w = nonnegative (pos n) in
+    let unit_width = inverse n h in
+    let whole_index = ap z split ∙ add (q *ℤ pos d) r in
+    let argument : z q + rat (val x) - (z index + rat (val f)) * w ≤± drift =
+        rescale (z q) (z index) (rat (val x)) (rat (val f)) (whole r) (whole d) w W unit_width
+            (whole_index ∙ ap (λ t. t + whole r) (mul q d)) (close (val x) (val f) r d near) in
+    let sign : ltb_ℤ (pos n) (pos 0) ≡ false = grind_qf in
+    let shape : interpolate index (pos n) fraction ≡ two q x = rw (sign, F) refl in
+    rw shape (carried (two q x) _ _ argument (two_outcome q x X))
+
+coarse_branch : (index : ℤ) (n : ℕ) (fraction : Float) → n ≤ₙ 3 → Reduced index (negsuc n) fraction
+coarse_branch index n fraction h =
+    let d = 2 ^ suc n in
+    let F : factor (negsuc n) ≡ pos d = grind_qf only (endpoints (negsuc n) grind_qf grind_qf) in
+    let f = clamped fraction in
+    let I = input fraction in
+    let size = two-pow-le-two-pow (suc n) 4 omega in
+    let (m, cast, count, X, near) = coarse d f (two-pow-pos (suc n)) size I in
+    let y = scaled d f in
+    let x = rest m y in
+    let k = index *ℤ pos d in
+    let e = saturated 32 (saturated 32 k +ℤ pos m) in
+    let D = mono d 16 size in
+    let fl = Real.rat_nonneg _ I.1 in
+    let fh = Real.rat_mono (val f) Q.𝟙 I.2 in
+    let positive = mono 0 d omega in
+    let u = (z index + rat (val f)) * whole d in
+    let origin = of_≡ (mul index d) in
+    let cases : (e ≡ k +ℤ pos m) ⊎ (((pos 1024 ≤ℤ e) × (pos 1024 ≤ℤ k)) ⊎ ((e ≤ℤ negsuc 1074) × (k ≤ℤ negsuc 1999))) =
+        grind_qf only (count, size) in
+    let extra : 𝟘 ≤ slack = lin tt (reify atom) unfold follows in tt in
+    let sign : ltb_ℤ (negsuc n) (pos 0) ≡ true = grind_qf in
+    let shape : interpolate index (negsuc n) fraction ≡ two e x = rw (sign, F, cast) refl in
+    rw shape (elim cases [
+      | inl exactly ↦
+        let near = close_coarse (val x) (val f) m d near in
+        let place = of_≡ (ap z exactly ∙ add k m) in
+        carried (two e x) _ _
+            (lin (place & origin & near.0) (reify atom) unfold follows in tt,
+             lin (place & origin & near.1) (reify atom) unfold follows in tt)
+            (two_outcome e x X)
+      | inr (inl (high, start)) ↦
+        over e x u _ _ high (lin (le _ _ start & origin & fl ✕ positive) (reify atom) unfold follows in tt) extra
+      | inr (inr (low, start)) ↦
+        under e x u _ _ low (lin (le _ _ start & origin & D & fh ✕ positive) (reify atom) unfold follows in tt) extra
+    ])
+
+-- Every argument, over both signs of the scale.
+pub interpolation : (index scale : ℤ) (fraction : Float) → negsuc 3 ≤ℤ scale → scale ≤ℤ pos 20 →
+    Reduced index scale fraction
+interpolation index (pos n) fraction lo hi = fine_branch index n fraction (grind_qf only hi)
+interpolation index (negsuc n) fraction lo hi = coarse_branch index n fraction (grind_qf only lo)
+
+least_value : val (lit 1) ≡ 1 // (2 ^ 1074)
+unfolding val Q.computes
+least_value = L.≤_antisymm _ _ tt tt
+
+below_min : (x y : ℝ) → (min x y ≤ x) × (min x y ≤ y)
+below_min x y = (le-min x y _).0 (≤_refl _)
+
+above_max : (x y : ℝ) → (x ≤ max x y) × (y ≤ max x y)
+above_max x y = (max-le x y _).0 (≤_refl _)
+
+large : Q.𝟘 ≤ℚ val maximum
+unfolding val Q.computes
+large = tt
+
+impossible : (t : ℝ) → rat (1 // (2 ^ 1022)) ≤ t → ¬ (t ≤ (𝟙 + slack) * smallest)
+impossible t a b = not-≤_of_< _ _ (rat-pos ℝ (1 // (2 ^ 1022)) unfold Q.computes in (λ x. x))
+    (lin (a & b) (reify atom) unfold follows in tt)
+
+-- Saturate the target instead of naming the branches.
+saturated_error : (v : Float) (t : ℝ) → 𝟘 ≤ t → Outcome ε_reduced slack v t →
+    Approximates v (error (min t largest_finite)) (min t largest_finite)
+saturated_error v t positive outcome =
+    let M = largest_finite in
+    let m = min t M in
+    let room : 𝟘 ≤ M = Real.rat_nonneg _ large in
+    let below = below_min t M in
+    let lowest = (le-min t M 𝟘).1 (positive, room) in
+    let c : ℝ = rat (1000000000 // 1000000114) in
+    let finish : (x : ℝ) → c * (x - smallest) ≤ t → c * (x - smallest) ≤ M → x - m ≤ error m =
+        λ x a b. lin ((le-min t M (c * (x - smallest))).1 (a, b)) (reify atom) unfold follows in tt in
+    elim outcome [
+      | inl (valid, cap, near) ↦
+        let top = Real.rat_mono _ _ cap in
+        (valid, (lin (near.0 & below.0 & positive & lowest) (reify atom) unfold follows in tt,
+         finish (rat (val v)) (lin (near.1 & positive) (reify atom) unfold follows in tt)
+            (lin (top & room) (reify atom) unfold follows in tt)))
+      | inr (inl (is, near)) ↦
+        let same = of_≡ (ap (rat {R = ℝ}) least_value) in
+        rw is (tt, (lin (same & near & below.0 & lowest) (reify atom) unfold follows in tt,
+            lin (same & lowest) (reify atom) unfold follows in tt))
+      | inr (inr (is, near)) ↦
+        rw is (tt, (lin (below.1 & lowest) (reify atom) unfold follows in tt,
+            finish M (lin (near & positive & room) (reify atom) unfold follows in tt)
+                (lin room (reify atom) unfold follows in tt)))
+    ]
+
+pub accurate : (index scale : ℤ) (fraction : Float) → negsuc 3 ≤ℤ scale → scale ≤ℤ pos 20 →
+    let t = interpolated index scale fraction in
+    Approximates (interpolate index scale fraction) (error t) t
+accurate index scale fraction lo hi =
+    saturated_error _ _ (nonneg _) (interpolation index scale fraction lo hi)
+
+-- On normal targets the subnormal unit disappears into the relative error.
+pub normal : (index scale : ℤ) (fraction : Float) → negsuc 3 ≤ℤ scale → scale ≤ℤ pos 20 →
+    let t = geometric index scale (rat (val (clamped fraction))) in
+    rat (1 // (2 ^ 1022)) ≤ t → t ≤ largest_finite →
+    rat (val (interpolate index scale fraction)) - t ≤± tolerance * t
+normal index scale fraction lo hi least most =
+    let t = geometric index scale (rat (val (clamped fraction))) in
+    elim (interpolation index scale fraction lo hi) [
+      | inl (_, _, near) ↦
+        (lin (near.0 & least) (reify atom) unfold follows in tt,
+         lin (near.1 & least) (reify atom) unfold follows in tt)
+      | inr (inl (_, near)) ↦ absurd (impossible t least near)
+      | inr (inr (is, near)) ↦
+        rw is (lin (most & least) (reify atom) unfold follows in tt,
+            lin (near & least) (reify atom) unfold follows in tt)
+    ]
+
+-- The target itself lies between the edges of its bucket.
+pub target_interval : (index scale : ℤ) (fraction : Float) →
+    let t = geometric index scale (rat (val (clamped fraction))) in
+    (geometric index scale 𝟘 ≤ t) × (t ≤ geometric index scale 𝟙)
+target_interval index scale fraction =
+    let I = input fraction in
+    let W = nonnegative scale in
+    let f : ℝ = rat (val (clamped fraction)) in
+    let down : 𝟘 ≤ f = Real.rat_nonneg _ I.1 in
+    let up : 𝟘 ≤ 𝟙 - f = lin (Real.rat_mono (val (clamped fraction)) Q.𝟙 I.2) (reify atom) unfold follows in tt in
+    let i = z index in
+    let w = width scale in
+    (exp2_mono ((i + 𝟘) * w) ((i + f) * w) (lin (W ✕ down) (reify atom) unfold follows in tt),
+     exp2_mono ((i + f) * w) ((i + 𝟙) * w) (lin (W ✕ up) (reify atom) unfold follows in tt))
+
+-- ---- Signs and extrema
+
+canonical : (v : Float) → IsFinite v → canonicalize v ≡ v
+canonical (fin s m e) _ = refl
+canonical (inf s) never = absurd never
+canonical (nan s q p) never = absurd never
+
+negated : (v : Float) (m t : ℝ) → Approximates v m t → Approximates (canonicalize (opposite v)) m (neg t)
+negated v m t (valid, near) =
+    let (fine, same) = neg_val v valid in
+    let plain = canonical (opposite v) fine in
+    let flip : rat {R = ℝ} (Q.neg (val v)) ≡ neg (rat (val v)) = unfold operations ℚ_field in rat-neg ℝ (val v) in
+    let e = of_≡ (ap (rat {R = ℝ}) same) & of_≡ flip in
+    rw plain (fine, (lin (e & near.1) (reify atom) unfold follows in tt, lin (e & near.0) (reify atom) unfold follows in tt))
+
+at_least : (x y : Float) → IsFinite x → IsFinite y → lt x y ≡ false → val y ≤ℚ val x
+at_least x y X Y h = elim (L.≤_dec (val y) (val x)) [
+  | inl ok ↦ ok
+  | inr wrong ↦ absurd (rw h at ((lt_iff x y X Y).1 wrong))
+]
+
+-- Clamping both a value and its target to the same bound moves them no
+-- further apart.
+raised : (v b : Finite) (m t : ℝ) → 𝟘 ≤ m → IsFinite (real b) → Approximates (real v) m t →
+    Approximates (real (cond (lt (real v) (real b)) b v)) m (max t (rat (val (real b))))
+raised v b m t room B (V, near) =
+    let test : (lt (real v) (real b) ≡ true) ⊎ (lt (real v) (real b) ≡ false) = grind_qf in
+    let r : ℝ = rat (val (real b)) in
+    let x : ℝ = rat (val (real v)) in
+    let above = above_max t r in
+    elim test [
+      | inl low ↦
+        let order : x ≤ r = Real.rat_mono _ _ (L.total _ _ ((lt_iff (real v) (real b) V B).0 (rw low tt))) in
+        let most = (max-le t r (r + m)).1 (lin (near.0 & order) (reify atom) unfold follows in tt,
+            lin room (reify atom) unfold follows in tt) in
+        rw low (B, (lin most (reify atom) unfold follows in tt, lin (above.1 & room) (reify atom) unfold follows in tt))
+      | inr high ↦
+        let order : r ≤ x = Real.rat_mono _ _ (at_least (real v) (real b) V B high) in
+        let most = (max-le t r (x + m)).1 (lin near.0 (reify atom) unfold follows in tt,
+            lin (room & order) (reify atom) unfold follows in tt) in
+        rw high (V, (lin most (reify atom) unfold follows in tt, lin (above.0 & near.1) (reify atom) unfold follows in tt))
+    ]
+
+lowered : (v b : Finite) (m t : ℝ) → 𝟘 ≤ m → IsFinite (real b) → Approximates (real v) m t →
+    Approximates (real (cond (lt (real b) (real v)) b v)) m (min t (rat (val (real b))))
+lowered v b m t room B (V, near) =
+    let test : (lt (real b) (real v) ≡ true) ⊎ (lt (real b) (real v) ≡ false) = grind_qf in
+    let r : ℝ = rat (val (real b)) in
+    let x : ℝ = rat (val (real v)) in
+    let below = below_min t r in
+    elim test [
+      | inl high ↦
+        let order : r ≤ x = Real.rat_mono _ _ (L.total _ _ ((lt_iff (real b) (real v) B V).0 (rw high tt))) in
+        let least = (le-min t r (r - m)).1 (lin (near.1 & order) (reify atom) unfold follows in tt,
+            lin room (reify atom) unfold follows in tt) in
+        rw high (B, (lin (below.1 & room) (reify atom) unfold follows in tt, lin least (reify atom) unfold follows in tt))
+      | inr low ↦
+        let order : x ≤ r = Real.rat_mono _ _ (at_least (real b) (real v) B V low) in
+        let least = (le-min t r (x - m)).1 (lin near.1 (reify atom) unfold follows in tt,
+            lin (room & order) (reify atom) unfold follows in tt) in
+        rw low (V, (lin (below.0 & near.0) (reify atom) unfold follows in tt, lin least (reify atom) unfold follows in tt))
+    ]
+
+pub extrema : (v : Finite) (b : Option Bounds) (m t : ℝ) → 𝟘 ≤ m → FiniteBounds b → Approximates (real v) m t →
+    Approximates (real (clamp_extrema v (lower b) (upper b))) m (bounded b t)
+extrema v none m t room B near = near
+extrema v (some b) m t room (L, H) near =
+    lowered (cond (lt (real v) (real b.min)) b.min v) b.max m _ room H (raised v b.min m t room L near)
+
+error_nonneg : (t : ℝ) → 𝟘 ≤ t → 𝟘 ≤ error t
+error_nonneg t h = lin h (reify atom) unfold follows in tt
+
+target_nonneg : (index scale : ℤ) (fraction : Float) → 𝟘 ≤ interpolated index scale fraction
+target_nonneg index scale fraction =
+    let t = geometric index scale (rat (val (clamped fraction))) in
+    (le-min t largest_finite 𝟘).1 (nonneg _, Real.rat_nonneg _ large)
+
+pub margin_nonneg : (h : exp-ExpHistogram) (p : exp-Position) → 𝟘 ≤ margin h p
+margin_nonneg h (Negative i w c) = error_nonneg _ (target_nonneg (at h.negative i).offset h.scale.value (lit 0x3ff0000000000000 -f midpoint w c))
+margin_nonneg h Zero = ≤_refl 𝟘
+margin_nonneg h (Positive i w c) = error_nonneg _ (target_nonneg (at h.positive i).offset h.scale.value (midpoint w c))
+
+zero_value : val (lit 0) ≡ Q.𝟘
+unfolding val Q.computes
+zero_value = refl
+
+pub selected : (h : exp-ExpHistogram) (p : exp-Position) → negsuc 3 ≤ℤ h.scale.value → h.scale.value ≤ℤ pos 20 →
+    Approximates (selected_estimate h p) (margin h p) (estimate h p)
+selected h (Negative i w c) lo hi =
+    negated _ _ _ (accurate (at h.negative i).offset h.scale.value (lit 0x3ff0000000000000 -f midpoint w c) lo hi)
+selected h Zero lo hi =
+    let e = of_≡ (ap (rat {R = ℝ}) zero_value) in
+    (tt, (lin e (reify atom) unfold follows in tt, lin e (reify atom) unfold follows in tt))
+selected h (Positive i w c) lo hi = accurate (at h.positive i).offset h.scale.value (midpoint w c) lo hi
+
+pub mapping-bucket_value_at-returns-clause-accurate {𝓁} : mapping-bucket_value_at-returns-clause-accurate-goal {𝓁}
+mapping-bucket_value_at-returns-clause-accurate known lo hi =
+    let same : known.if-scale-ge0.value ≡ interpolate known.args.index known.args.scale known.args.fraction = grind auto in
+    rw same (accurate known.args.index known.args.scale known.args.fraction (grind_qf only lo) hi)
+
+-- A finite value has a finite pattern.
+finite_pattern : (bits : ℕ) → IsFinite (forget_nan_bits (from_bits bits)) → ¬ (bits / 2 ^ 52 % 2048 ≡ 2047)
+finite_pattern bits good special =
+    let field : bits % 2 ^ 63 / 2 ^ 52 ≡ 2047 = omega only special in
+    let digits : (eqb (bits % 2 ^ 52) 0 ≡ true) ⊎ (eqb (bits % 2 ^ 52) 0 ≡ false) = grind_qf in
+    elim digits [
+      | inl zero ↦ rw (field, zero) at good
+      | inr payload ↦ rw (field, payload) at good
+    ]
+
+pub exp-finite-returns-clause-accepts {𝓁} : exp-finite-returns-clause-accepts-goal {𝓁}
+exp-finite-returns-clause-accepts known good =
+    let bits = known.to_bits.result in
+    let v : Finite = record { field-0 = bits } in
+    let same : forget_nan_bits (from_bits bits) ≡ known.args.value = known.to_bits.ensures.value in
+    (v, known.from_bits.ensures.accepts v refl (finite_pattern bits (rw same good)))
+
+pub exp-impl-ExpHistogram-quantile-returns {𝓁} : exp-impl-ExpHistogram-quantile-returns-goal {𝓁}
+exp-impl-ExpHistogram-quantile-returns known out is finite_bounds =
+    let h = known.args.self.now in
+    let p = known.lookup.result in
+    let place : Located h (queried known.args.quantile h.count_total) p = grind auto in
+    let v = known.in_ok-value.field-0 in
+    let same : real v ≡ selected_estimate h p = grind auto in
+    let result : out ≡ clamp_extrema v (lower h.bounds) (upper h.bounds) = grind auto in
+    let near = selected h p (grind auto) (grind auto) in
+    (p, place, rw result (extrema v h.bounds (margin h p) (estimate h p) (margin_nonneg h p) finite_bounds (rw same near)))
+
+pub exp-impl-ExpHistogram-quantile-returns-in_err-value-clause-answers {𝓁} : exp-impl-ExpHistogram-quantile-returns-in_err-value-clause-answers-goal {𝓁}
+exp-impl-ExpHistogram-quantile-returns-in_err-value-clause-answers known _ _ =
+    let h = known.args.self.now in
+    let p = known.lookup.result in
+    let (good, _) = selected h p (grind auto) (grind auto) in
+    let same : known.selected_estimate-estimate.result ≡ selected_estimate h p = grind auto in
+    let (value, some_value) = known.finite.ensures.accepts (rw same good) in
+    absurd (grind only (some_value, known.ok_or-value.ensures.value, known.in_err-value.is))

@@ -1,0 +1,63 @@
+-- Real targets for bucket interpolation and quantile estimates.
+from Prim.Native.Nat use suc, ◌^◌, ◌-◌ as ◌-ₙ◌
+from Rattle.core.specs.Numbers.Elementary.Functions use exp2
+from Rattle.core.specs.Numbers.Elementary.Models.Ops use lit
+from Rattle.core.specs.Numbers.F64 use from_bits, forget_nan_bits
+from Rattle.metrics_core.types use number-Finite as Finite
+from Rattle.metrics_sketch.specs.Interpolation use clamped
+from Rattle.metrics_sketch.types use exp-Bounds as Bounds
+from RattleFloats.Value use IsFinite, val
+from RattleIeee.Float use Float
+from RattleIntegers.Integer use negative_part, negsuc, pos, positive_part, ℤ
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_field
+from reals.Field.CompleteField use max, min, rat, whole, ◌*◌, ◌+◌, ◌-◌, ◌≤±◌
+from reals.Rational.Rat use ◌//◌
+from RattleGenerated.Prelude use ⊤
+from std.Option use none, Option, some
+
+abbrev pub z : ℤ → ℝ
+z i = whole (positive_part i) - whole (negative_part i)
+
+-- The width of one bucket in units of log2, which is 2^-scale.
+abbrev pub width : ℤ → ℝ
+width (pos n) = whole (2 ^ (20 -ₙ n)) * rat (1 // 1048576)
+width (negsuc n) = whole (2 ^ suc n)
+
+-- The geometric interpolation at a real fraction, before any rounding.
+abbrev pub geometric : ℤ → ℤ → ℝ → ℝ
+geometric index scale fraction = exp2 ((z index + fraction) * width scale)
+
+abbrev pub largest_finite : ℝ
+largest_finite = rat (val (lit 0x7fefffffffffffff))
+
+abbrev pub smallest : ℝ
+smallest = rat (1 // (2 ^ 1074))
+
+abbrev pub tolerance : ℝ
+tolerance = rat (114 // 1000000000)
+
+-- What `bucket_value_at` approximates. The fraction is the one it is given,
+-- clamped to [0, 1], and the result saturates at the largest finite value.
+abbrev pub interpolated : ℤ → ℤ → Float → ℝ
+interpolated index scale fraction = min (geometric index scale (rat (val (clamped fraction)))) largest_finite
+
+-- The relative error, and one subnormal unit where the result is that small.
+abbrev pub error : ℝ → ℝ
+error target = tolerance * target + smallest
+
+abbrev pub Approximates : Float → ℝ → ℝ → Type 0
+Approximates value margin target = IsFinite value × (rat (val value) - target ≤± margin)
+
+abbrev pub real : Finite → Float
+real value = forget_nan_bits (from_bits value.field-0)
+
+-- `Finite` only guards its bits at its constructors, so a claim about the
+-- extrema has to say that they are finite.
+abbrev pub FiniteBounds : Option Bounds → Type 0
+FiniteBounds none = ⊤
+FiniteBounds (some b) = IsFinite (real b.min) × IsFinite (real b.max)
+
+abbrev pub bounded : Option Bounds → ℝ → ℝ
+bounded none x = x
+bounded (some b) x = min (max x (rat (val (real b.min)))) (rat (val (real b.max)))

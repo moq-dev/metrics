@@ -1,16 +1,23 @@
 pub mod Allows
 pub mod Interpolation
 pub mod Mapping
+pub mod Quantile
 pub from Mapping use *
+pub from Quantile use Approximates, bounded, error, FiniteBounds, interpolated, real
 pub from Interpolation use fractional, two, clamped, interpolate, midpoint, rank
 
-from Prim.Native.Nat use suc, zero, ◌^◌, ◌%◌, ◌-◌
+from Prim.Native.Nat use min as minₙ, suc, zero, ◌^◌, ◌%◌, ◌-◌
 from Rattle.core.specs.Numbers.F64 use from_bits, forget_nan_bits
 from Rattle.metrics_core.types use number-Finite as Finite
 from Rattle.core.specs.Numbers.Elementary.Models.Ops use neg, lit, ◌-◌ as ◌-f◌
 from RattleIeee.Float use Float
 from RattleIeee.Compare use lt
 from RattleIntegers.Integer use negsuc
+pub from RattleFloats.Value use IsFinite
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_field
+use reals.Field.CompleteField as Field
+from reals.Field.CompleteField use 𝟘
 from std.Option use none, some, Option
 from Rattle.metrics_sketch.types use exp-ExpHistogram, exp-Position, exp-BucketRun as Run, Negative, Zero, Positive
 from Rattle.metrics_sketch.types use exp-Bounds as Bounds
@@ -70,6 +77,11 @@ Located h rank (Positive i w c) =
     Sorted h.positive (length h.positive) × (i < length h.positive) × (w < c) × (c ≡ (at h.positive i).count)
     × (rank ≡ mass h.negative + h.zero_count + prefix h.positive i + w)
 
+abbrev pub Occupied : exp-ExpHistogram → exp-Position → Type 0
+Occupied h (Negative i _ _) = i < length h.negative
+Occupied h Zero = ⊤
+Occupied h (Positive i _ _) = i < length h.positive
+
 abbrev pub KeyLe : ℤ → ℕ → ℤ → ℕ → Type 0
 KeyLe a w b v = (a <ℤ b) ⊎ ((a ≡ b) × (w ≤ v))
 
@@ -127,3 +139,37 @@ Importable h =
     × InDomain h.scale.value h.positive (length h.positive) × InDomain h.scale.value h.negative (length h.negative)
     × Retained h.scale.value edge h.positive (length h.positive) × Retained h.scale.value edge h.negative (length h.negative)
     × Extrema h.scale.value h.zero_threshold.value.field-0 h.zero_count h.positive h.negative h.count_total h.sum h.bounds
+
+abbrev pub lower : Option Bounds → Option Finite
+lower none = none
+lower (some b) = some b.min
+
+abbrev pub upper : Option Bounds → Option Finite
+upper none = none
+upper (some b) = some b.max
+
+-- The check `quantile` makes on its argument.
+abbrev pub InUnit : Finite → Type 0
+InUnit q = (lt (real q) (lit 0x0000000000000000) ≡ false) × (lt (lit 0x3ff0000000000000) (real q) ≡ false)
+
+-- The rank that `quantile` looks up, in [0, count).
+abbrev pub queried : Finite → ℕ → ℕ
+queried q count = minₙ (rank (real q) (count - 1)) (count - 1)
+
+-- The real estimate at a position, and how far a binary64 one may be from it.
+-- A zero is exact.
+abbrev pub estimate : exp-ExpHistogram → exp-Position → ℝ
+estimate h (Negative i w c) = Field.neg (interpolated (at h.negative i).offset h.scale.value (lit 0x3ff0000000000000 -f midpoint w c))
+estimate h Zero = 𝟘
+estimate h (Positive i w c) = interpolated (at h.positive i).offset h.scale.value (midpoint w c)
+
+abbrev pub margin : exp-ExpHistogram → exp-Position → ℝ
+margin h (Negative i w c) = error (interpolated (at h.negative i).offset h.scale.value (lit 0x3ff0000000000000 -f midpoint w c))
+margin h Zero = 𝟘
+margin h (Positive i w c) = error (interpolated (at h.positive i).offset h.scale.value (midpoint w c))
+
+-- `out` answers the query of `rank`: it is within the margin of the real
+-- estimate at the position that holds this rank, clamped to the known extrema.
+abbrev pub Answers : exp-ExpHistogram → ℕ → Finite → Type 0
+Answers h rank out = (p : exp-Position) × Located h rank p
+    × Approximates (real out) (margin h p) (bounded h.bounds (estimate h p))

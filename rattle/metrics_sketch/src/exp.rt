@@ -101,8 +101,12 @@ impl ExpHistogram {
     pub fn bounds(&self) -> Option<Bounds>
         ensures { result ≡ self.now.bounds }
     { self.bounds }
-    pub fn min(&self) -> Option<Finite> { Some(self.bounds?.min) }
-    pub fn max(&self) -> Option<Finite> { Some(self.bounds?.max) }
+    pub fn min(&self) -> Option<Finite>
+        ensures { result ≡ specs.lower self.now.bounds }
+    { Some(self.bounds?.min) }
+    pub fn max(&self) -> Option<Finite>
+        ensures { result ≡ specs.upper self.now.bounds }
+    { Some(self.bounds?.max) }
     pub fn positive_count(&self) -> u64 { sum_runs(&self.positive) }
     pub fn negative_count(&self) -> u64 { sum_runs(&self.negative) }
 
@@ -268,14 +272,22 @@ impl ExpHistogram {
         Ok(())
     }
 
-    pub fn quantile(&self, quantile: Finite) -> Result<Option<Finite>, SketchError> {
+    pub fn quantile(&self, quantile: Finite) -> Result<Option<Finite>, SketchError>
+        ensures {
+            (out : _) → result ≡ Ok (Some out) → specs.FiniteBounds self.now.bounds
+            → specs.Answers self.now (specs.queried quantile self.now.count_total) out
+        }
+        ensures answers {
+            specs.InUnit quantile → 0 < self.now.count_total → (out : _) × (result ≡ Ok (Some out))
+        }
+    {
         let q = quantile.get();
         if q < MaybeNan::new(0.0) || q > MaybeNan::new(1.0) { return Err(SketchError::InvalidQuantile); }
         if self.count_total == 0 { return Ok(None); }
         let last = self.count_total - 1;
         let rank = rank_of(q, last);
-        let estimate = selected_estimate(self, lookup(self, rank.min(last))).ok_or(SketchError::InvalidRuns)?;
-        let value = Finite::new(estimate).ok_or(SketchError::Overflow)?;
+        let estimate = selected_estimate(self, lookup(self, rank.min(last)));
+        let value = finite(estimate).ok_or(SketchError::Overflow)?;
         Ok(Some(clamp_extrema(value, self.min(), self.max())))
     }
 }
@@ -313,19 +325,20 @@ fn lookup(h: &ExpHistogram, rank: u64) -> Position
     unreachable!()
 }
 
-fn selected_estimate(h: &ExpHistogram, position: Position) -> Option<MaybeNan<f64>>
-    ensures { (value : _) → result ≡ Some value → value ≡ specs.selected_estimate h.now position }
+fn selected_estimate(h: &ExpHistogram, position: Position) -> MaybeNan<f64>
+    requires { specs.Occupied h.now position }
+    ensures { result ≡ specs.selected_estimate h.now position }
 {
     match position {
-        Position::Zero => Some(MaybeNan::new(0.0)),
+        Position::Zero => MaybeNan::new(0.0),
         Position::Negative(i, within, count) => {
-            let run = h.negative.get(i)?;
+            let run = read_run(&h.negative, i);
             let fraction = MaybeNan::new(1.0) - midpoint(within, count);
-            Some(-bucket_value_at(run.offset, h.scale.get(), fraction))
+            -bucket_value_at(run.offset, h.scale.get(), fraction)
         }
         Position::Positive(i, within, count) => {
-            let run = h.positive.get(i)?;
-            Some(bucket_value_at(run.offset, h.scale.get(), midpoint(within, count)))
+            let run = read_run(&h.positive, i);
+            bucket_value_at(run.offset, h.scale.get(), midpoint(within, count))
         }
     }
 }
@@ -337,6 +350,15 @@ fn clamp_extrema(value: Finite, minimum: Option<Finite>, maximum: Option<Finite>
     if let Some(minimum) = minimum { if value.get() < minimum.get() { value = minimum; } }
     if let Some(maximum) = maximum { if value.get() > maximum.get() { value = maximum; } }
     value
+}
+
+// `Finite::new` has no postcondition. Go through the bits, which do.
+fn finite(value: MaybeNan<f64>) -> Option<Finite>
+    ensures { (out : _) → result ≡ Some out → specs.real out ≡ value }
+    ensures accepts { specs.IsFinite value → (out : _) × (result ≡ Some out) }
+{
+    if value.is_nan() { return None; }
+    Finite::from_bits(value.to_bits())
 }
 
 fn rank_of(q: MaybeNan<f64>, last: u64) -> u64

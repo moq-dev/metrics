@@ -32,10 +32,6 @@ Decided 2026-12-28 (afk, /quest-afk):
   - If `metrics_ring` has not yet been reshaped, include the minimal compile-and-test-passing update in `metrics_ring` so `just ci` stays green.
   - Regenerate MIR hashes with `quest gate snek prove --write --affected metrics_wire`, update `tests/metrics_wire.hex`, `rattle/metrics_wire/README.md`, and cross-target Rust and wasm32 contract tests covering every newly unrepresentable/rejected case (including overlong varints, duplicate dictionary entries, and worst-case 1,024-group decode latency).
 
-## Required
-
-- [Make metrics_sketch fail-closed with typed errors, bounds, and extrema checks](/quest/m0/sketch-fail-closed-errors-and-bounds.md) - supplies hardened `ExpHistogram` with `Scale`, `BucketLimit`, and validated `Bounds`
-
 ## Related
 
 - [Reshape metrics_ring with pooled overflow, string interning, unified histograms, and O(1) live hooks](/quest/m1/ring-reshape-and-live-hooks.md) - ingests typed v4 `SeriesGroup`s directly

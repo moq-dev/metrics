@@ -1,6 +1,7 @@
 use metrics_wire::{
-    Batch, BucketRun, CounterValue, Event, ExpHistogram, Finite, GaugeValue, Labels, MetricSample,
-    SampleKind, SampleValue, Temporality, WireError, finite_case, hostile_case, wire_cases,
+    Batch, Bounds, BucketLimit, BucketRun, CounterValue, Event, ExpHistogram, Finite, GaugeValue,
+    Labels, MetricSample, NonNegativeFinite, SampleKind, SampleValue, Scale, SketchError,
+    Temporality, WireError, finite_case, hostile_case, wire_cases,
 };
 
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -62,9 +63,9 @@ fn full_batch() -> Batch {
     push(&mut batch, 104, "load", UNKNOWN_START, load);
 
     let histogram = ExpHistogram::from_runs(
-        2,
-        37,
-        finite(0.25),
+        Scale::new(2).unwrap(),
+        BucketLimit::new(37).unwrap(),
+        NonNegativeFinite::new(0.25).unwrap(),
         3,
         &[
             BucketRun {
@@ -82,8 +83,7 @@ fn full_batch() -> Batch {
         }],
         10,
         finite(12.5),
-        Some(finite(-2.0)),
-        Some(finite(8.0)),
+        Some(Bounds::new(finite(-0.3125), finite(f64::MAX)).unwrap()),
     )
     .expect("histogram");
     push(
@@ -177,8 +177,8 @@ fn check_full(batch: &Batch) {
         (histogram.zero_threshold.get(), histogram.sum.get()),
         (0.25, 12.5)
     );
-    assert_eq!(histogram.min.map(|it| it.get()), Some(-2.0));
-    assert_eq!(histogram.max.map(|it| it.get()), Some(8.0));
+    assert_eq!(histogram.min.map(|it| it.get()), Some(-0.3125));
+    assert_eq!(histogram.max.map(|it| it.get()), Some(f64::MAX));
     assert_eq!((histogram.positive_runs, histogram.negative_runs), (2, 1));
     let run = |offset, count| Some(BucketRun { offset, count });
     assert!(batch.sample_positive_run(5, 0) == run(-8, 1));
@@ -250,30 +250,28 @@ fn invalid_values_are_refused_where_they_are_made() {
     let later = Temporality::Cumulative { start_ms: Some(6) };
     assert!(new("a", "name", later) == Some(WireError::Invalid));
 
-    let zero = || finite(0.0);
-    assert!(
-        ExpHistogram::from_runs(
-            0,
-            160,
-            zero(),
-            0,
-            &[],
-            &[],
-            0,
-            zero(),
-            Some(finite(2.0)),
-            Some(finite(1.0))
-        )
-        .is_none()
+    assert_eq!(
+        Bounds::new(finite(2.), finite(1.)).err(),
+        Some(SketchError::InvalidBounds)
     );
     let check = |zeros, runs: &[BucketRun], total| {
-        ExpHistogram::from_runs(0, 160, zero(), zeros, runs, &[], total, zero(), None, None)
+        ExpHistogram::from_runs(
+            Scale::new(0).unwrap(),
+            BucketLimit::new(160).unwrap(),
+            NonNegativeFinite::new(0.).unwrap(),
+            zeros,
+            runs,
+            &[],
+            total,
+            finite(0.),
+            None,
+        )
     };
     let run = BucketRun {
         offset: 3,
         count: 1,
     };
-    assert!(check(u64::MAX, &[run], 0).is_none());
+    assert!(check(u64::MAX, &[run], 0).is_err());
     assert!(
         check(
             0,
@@ -283,12 +281,12 @@ fn invalid_values_are_refused_where_they_are_made() {
             }],
             0
         )
-        .is_none()
+        .is_err()
     );
-    assert!(check(0, &[run], 1).is_some());
-    assert!(check(0, &[run, run], 2).is_none());
+    assert!(check(0, &[run], 1).is_ok());
+    assert!(check(0, &[run, run], 2).is_err());
     for offset in [-1076, 1024] {
-        assert!(check(0, &[BucketRun { offset, count: 1 }], 1).is_none());
+        assert!(check(0, &[BucketRun { offset, count: 1 }], 1).is_err());
     }
 }
 
@@ -305,15 +303,14 @@ fn every_list_stops_at_its_limit() {
         .collect();
     let histogram = |n| {
         ExpHistogram::from_runs(
-            0,
-            160,
-            finite(0.0),
+            Scale::new(0).unwrap(),
+            BucketLimit::new(160).unwrap(),
+            NonNegativeFinite::new(0.0).unwrap(),
             0,
             &[],
             &runs[..n],
             n as u64,
             finite(0.0),
-            None,
             None,
         )
     };
@@ -326,7 +323,7 @@ fn every_list_stops_at_its_limit() {
         SampleValue::Histogram(histogram(160).unwrap()),
     );
     check_round_trip(&one);
-    assert!(histogram(161).is_none());
+    assert!(histogram(161).is_err());
 
     let event = || Event::new(1, 1, "a", "kind", Labels::empty()).expect("event");
     let mut full = event();
@@ -439,7 +436,7 @@ fn hostile_frames_are_refused_or_read_back_the_same() {
 }
 
 /// The digest of `seeded` frames that `metrics_wire.mjs` also has to write.
-const CORPUS_DIGEST: u64 = 0x7361_3584_f89e_0d3a;
+const CORPUS_DIGEST: u64 = 0x1e9e_7041_03e9_dd94;
 const SHARED_BATCHES: u64 = 64;
 
 /// Valid batches from a seed. `metrics_wire.mjs` makes the same draws in the same order.
@@ -520,21 +517,42 @@ impl Seeded {
 
     fn histogram(&mut self) -> ExpHistogram {
         let scale = self.pick(25) as i8 - 4;
-        let threshold = finite([0.0, 0.25][self.pick(2) as usize]);
+        let threshold = NonNegativeFinite::new([0.0, 0.25][self.pick(2) as usize]).unwrap();
         let zeros = self.pick(100);
         let sum = self.float();
-        let (min, max) = match self.pick(2) {
-            0 => (None, None),
-            _ => (Some(finite(-2.0)), Some(finite(8.0))),
+        let bounded = self.pick(2) != 0;
+        let mut positive = self.runs(scale);
+        let mut negative = self.runs(scale);
+        // Pin each outermost run to the known endpoint when reporting extrema.
+        let bounds = if bounded {
+            let last = (64 << (scale + 4)) - 1;
+            for runs in [&mut positive, &mut negative] {
+                if runs.last().map(|r| r.offset) != Some(last) {
+                    runs.push(BucketRun {
+                        offset: last,
+                        count: 1,
+                    });
+                }
+            }
+            Some(Bounds::new(finite(f64::MIN), finite(f64::MAX)).unwrap())
+        } else {
+            None
         };
-        let positive = self.runs(scale);
-        let negative = self.runs(scale);
         let total = positive
             .iter()
             .chain(&negative)
             .fold(zeros, |sum, r| sum + r.count);
+        let sum = if total == 0 { finite(0.) } else { sum };
         ExpHistogram::from_runs(
-            scale, 160, threshold, zeros, &positive, &negative, total, sum, min, max,
+            Scale::new(scale).unwrap(),
+            BucketLimit::new(160).unwrap(),
+            threshold,
+            zeros,
+            &positive,
+            &negative,
+            total,
+            sum,
+            bounds,
         )
         .expect("histogram")
     }

@@ -1,19 +1,74 @@
 //! Bucket intervals are open on the left and closed on the right.
-use metrics_core::Finite;
+use metrics_core::{Finite, NonNegativeFinite};
 ghost { from Rattle.core.specs.Numbers.F64 use from_bits };
 use std::num::MaybeNan;
 use std::num::casts::FloatCast;
 
 pub const MIN_SCALE: i8 = -4;
 pub const MAX_SCALE: i8 = 20;
+pub const MAX_BUCKETS: u16 = 160;
 const SIGN: u64 = 1u64 << 63;
 const UNIT: u64 = 1u64 << 52;
 const MAX_FINITE: u64 = 0x7fefffffffffffff;
 
-pub fn bucket_index(value: Finite, scale: i8) -> i32
-    ensures { result ≡ specs.raw (value.field-0 % 2 ^ 63) (specs.clamp scale) }
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum SketchError {
+    InvalidScale,
+    InvalidCapacity,
+    InvalidThreshold,
+    InvalidBounds,
+    InvalidRuns,
+    InvalidQuantile,
+    Reset,
+    Overflow,
+    Full,
+    Allocation,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct Scale {
+    value: i8,
+    ghost valid: { (pos 0 -ℤ pos 4 ≤ℤ value) × (value ≤ℤ pos 20) },
+}
+
+impl Scale {
+    pub fn new(value: i8) -> Result<Scale, SketchError>
+        ensures { (v : _) → result ≡ Ok v → v.value ≡ value }
+        ensures accepts { (pos 0 -ℤ pos 4 ≤ℤ value) → (value ≤ℤ pos 20) → (v : _) × (result ≡ Ok v) }
+    {
+        if value < MIN_SCALE || value > MAX_SCALE { return Err(SketchError::InvalidScale); }
+        Ok(Scale { value })
+    }
+
+    pub fn get(&self) -> i8
+        ensures { result ≡ self.now.value }
+    { self.value }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct BucketLimit {
+    value: u16,
+    ghost valid: { (1 ≤ value) × (value ≤ 160) },
+}
+
+impl BucketLimit {
+    pub fn new(value: u16) -> Result<BucketLimit, SketchError>
+        ensures { (v : _) → result ≡ Ok v → v.value ≡ value }
+        ensures accepts { (1 ≤ value) → (value ≤ 160) → (v : _) × (result ≡ Ok v) }
+    {
+        if value == 0 || value > MAX_BUCKETS as u16 { return Err(SketchError::InvalidCapacity); }
+        Ok(BucketLimit { value })
+    }
+
+    pub fn get(&self) -> u16
+        ensures { result ≡ self.now.value }
+    { self.value }
+}
+
+pub fn bucket_index(value: Finite, scale: Scale) -> i32
+    ensures { result ≡ specs.raw (value.field-0 % 9223372036854775808) scale.value }
 {
-    raw_bucket_index(value.bits() % SIGN, scale.max(MIN_SCALE).min(MAX_SCALE))
+    raw_bucket_index(value.bits() % SIGN, scale.value)
 }
 
 fn raw_bucket_index(bits: u64, scale: i8) -> i32
@@ -61,18 +116,18 @@ fn raw_bucket_index(bits: u64, scale: i8) -> i32
 
 /// First bucket with a representable magnitude strictly above threshold.
 /// Looking up the successor avoids rounding the bucket's upper edge to zero.
-pub fn zero_boundary(threshold: Finite, scale: i8) -> i32
-    ensures { result ≡ specs.boundary threshold.field-0 scale }
+pub fn zero_boundary(threshold: NonNegativeFinite, scale: Scale) -> i32
+    ensures { result ≡ specs.boundary threshold.value.field-0 scale.value }
 {
     let bits = threshold.bits() % SIGN;
     if bits == 0 { return i32::MIN; }
     if bits >= MAX_FINITE { return i32::MAX; }
-    raw_bucket_index(bits + 1, scale.max(MIN_SCALE).min(MAX_SCALE))
+    raw_bucket_index(bits + 1, scale.value)
 }
 
 // For positive scales some indices near zero sit entirely between adjacent
 // subnormals. Check imported runs in that region against the actual map.
-pub fn populated(offset: i32, scale: i8) -> bool
+pub(crate) fn populated(offset: i32, scale: i8) -> bool
     ensures { result ≡ specs.occupied offset scale }
 {
     if scale <= 0 { return true; }
@@ -136,7 +191,7 @@ fn clamp_fraction(fraction: MaybeNan<f64>) -> MaybeNan<f64>
     fraction.max(MaybeNan::new(0.0)).min(MaybeNan::new(1.0))
 }
 
-pub fn bucket_value_at(index: i32, scale: i8, fraction: MaybeNan<f64>) -> MaybeNan<f64>
+pub(crate) fn bucket_value_at(index: i32, scale: i8, fraction: MaybeNan<f64>) -> MaybeNan<f64>
     ensures { result ≡ specs.interpolate index scale fraction }
 {
     let factor = scale_factor(scale).max(1);
@@ -171,7 +226,7 @@ fn scale_factor(scale: i8) -> i32
     }
 }
 
-pub fn bounds(scale: i8) -> (i32, i32)
+pub(crate) fn bounds(scale: i8) -> (i32, i32)
     ensures { (result.0 ≡ specs.low scale) × (result.1 ≡ specs.high scale) }
 {
     // 2^-1074 is an exact upper edge. The largest finite value lies

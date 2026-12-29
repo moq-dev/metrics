@@ -51,10 +51,17 @@ function contract(api) {
 		batch[Symbol.dispose]();
 		return [own.BatchStatus.split(fields.status).tag, fields.stored, fields.folded, fields.dropped];
 	};
-	const histogram = option("metrics_sketch_exp_ExpHistogram",
-		api.metrics_sketch.ExpHistogram.from_runs(2, 160, finite(0), 1n,
-			types.Slice.make([api.metrics_sketch.BucketRun.make({ offset: -3, count: 5n })]), types.Slice.make([]),
-			6n, finite(4), none("metrics_core_number_Finite"), none("metrics_core_number_Finite")));
+	const { Scale, BucketLimit, ExpHistogram, BucketRun } = api.metrics_sketch;
+	const sketch = (type, value) => {
+		const { tag, fields } = types[`Result_metrics_sketch_${type}_metrics_sketch_mapping_SketchError`].split(value);
+		assert.equal(tag, "Ok");
+		return fields._0;
+	};
+	const histogram = sketch("exp_ExpHistogram", ExpHistogram.from_runs(
+		sketch("mapping_Scale", Scale.new(2)), sketch("mapping_BucketLimit", BucketLimit.new(160)),
+		option("metrics_core_number_NonNegativeFinite", api.metrics_core.NonNegativeFinite.new(0)), 1n,
+		types.Slice.make([BucketRun.make({ offset: -3, count: 5n })]), types.Slice.make([]),
+		6n, finite(4), none("metrics_sketch_exp_Bounds")));
 	const started = wire.Temporality.make("Cumulative", { start_ms: some("u64", 5n) });
 	const reports = [
 		send(1n, "cdn/a", "bytes", delta(), integer(3n)),

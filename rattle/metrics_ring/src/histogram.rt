@@ -1,8 +1,8 @@
 //! Adapt the shared sketch to the ring's memory and reset accounting.
 
 use std::num::MaybeNan;
-use metrics_core::Finite;
-use metrics_sketch::{BucketRun, ExpHistogram, bucket_index, zero_boundary};
+use metrics_core::{Finite, NonNegativeFinite};
+use metrics_sketch::{BucketLimit, BucketRun, ExpHistogram, Scale, SketchError, bucket_index, zero_boundary};
 use metrics_sketch::exp::MAX_BUCKETS;
 
 #[derive(Drop)]
@@ -26,24 +26,26 @@ fn run_bytes(runs: usize) -> u64 {
 
 // Use the ring's own capacity for folding, independent of emitter settings.
 pub fn copy(source: &ExpHistogram) -> Option<ExpHistogram> {
-    ExpHistogram::from_runs(source.scale(), MAX_BUCKETS as u16, source.zero_threshold(), source.zero_count(),
-        source.positive(), source.negative(), source.count(), source.sum(), source.min(), source.max())
+    let cap = BucketLimit::new(MAX_BUCKETS as u16).ok()?;
+    ExpHistogram::from_runs(source.scale(), cap, source.zero_threshold(), source.zero_count(),
+        source.positive(), source.negative(), source.count(), source.sum(), source.bounds()).ok()
 }
 
 pub fn empty(source: &ExpHistogram) -> Option<ExpHistogram> {
-    ExpHistogram::from_runs(source.scale(), MAX_BUCKETS as u16, source.zero_threshold(), 0,
-        &[], &[], 0, Finite::zero(), None, None)
+    let cap = BucketLimit::new(MAX_BUCKETS as u16).ok()?;
+    ExpHistogram::from_runs(source.scale(), cap, source.zero_threshold(), 0,
+        &[], &[], 0, Finite::zero(), None).ok()
 }
 
 pub fn add(one: &ExpHistogram, two: &ExpHistogram) -> Combined {
     let Some(mut both) = copy(one) else { return Combined::Failed; };
-    if both.merge(two) { Combined::Made(both) } else { Combined::Failed }
+    match both.merge(two) { Ok(()) => Combined::Made(both), Err(_) => Combined::Failed }
 }
 
 // Cumulative senders can round a folded edge down. Preserve the ring's
 // one-part-per-billion allowance (the finest bucket spans over 600 ppb).
 // At the smallest subnormals the product rounds back to the input.
-fn boundary_of(threshold: Finite, scale: i8) -> i32 {
+fn boundary_of(threshold: NonNegativeFinite, scale: Scale) -> i32 {
     let exact = zero_boundary(threshold, scale);
     match Finite::new(threshold.get() * MaybeNan::new(1.000000001)) {
         Some(above) => exact.max(bucket_index(above, scale)),
@@ -59,42 +61,37 @@ fn retained<'a>(runs: &'a [BucketRun], boundary: i32, zeros: &mut u64) -> Option
     Some(&[])
 }
 
-fn aligned(source: &ExpHistogram, scale: i8, threshold: Finite) -> Option<ExpHistogram> {
+fn aligned(source: &ExpHistogram, scale: Scale, threshold: NonNegativeFinite) -> Option<ExpHistogram> {
     let mut h = copy(source)?;
-    if !h.downscale(scale) { return None; }
+    if h.downscale(scale).is_err() { return None; }
     if threshold.get() <= h.zero_threshold().get() { return Some(h); }
     let boundary = boundary_of(threshold, scale);
     let mut zeros = h.zero_count();
     let positive = retained(h.positive(), boundary, &mut zeros)?;
     let negative = retained(h.negative(), boundary, &mut zeros)?;
-    ExpHistogram::from_runs(scale, MAX_BUCKETS as u16, threshold, zeros, positive, negative, h.count(), h.sum(), h.min(), h.max())
-}
-
-// A failed allocation or sum in sub_delta must never be mistaken for a reset.
-fn decreased(current: &[BucketRun], previous: &[BucketRun]) -> bool {
-    let mut at = 0usize;
-    for run in current {
-        let Some(old) = previous.get(at) else { return false; };
-        if old.offset < run.offset { return true; }
-        if old.offset == run.offset {
-            if old.count > run.count { return true; }
-            at = at.saturating_add(1);
-        }
-    }
-    at < previous.len()
+    let cap = BucketLimit::new(MAX_BUCKETS as u16).ok()?;
+    // A tolerated fold may move an extremum just outside the zero interval.
+    // Only a side with no retained runs draws its extremum from that interval.
+    let bounds = match h.bounds() {
+        Some(b) if zeros > 0 && (
+            (positive.is_empty() && (b.max().get() > threshold.get() || b.max().get() < -threshold.get()))
+            || (negative.is_empty() && (b.min().get() > threshold.get() || b.min().get() < -threshold.get()))
+        ) => None,
+        other => other,
+    };
+    ExpHistogram::from_runs(scale, cap, threshold, zeros, positive, negative, h.count(), h.sum(), bounds).ok()
 }
 
 pub fn subtract(current: &ExpHistogram, previous: &ExpHistogram) -> Combined {
-    let scale = current.scale().min(previous.scale());
+    let Some(scale) = Scale::new(current.scale().get().min(previous.scale().get())).ok() else { return Combined::Failed; };
     let threshold = if current.zero_threshold().get() < previous.zero_threshold().get() {
         previous.zero_threshold()
     } else { current.zero_threshold() };
     let Some(first) = aligned(current, scale, threshold) else { return Combined::Failed; };
     let Some(second) = aligned(previous, scale, threshold) else { return Combined::Failed; };
-    if first.zero_count() < second.zero_count() || decreased(first.positive(), second.positive())
-        || decreased(first.negative(), second.negative()) { return Combined::Decreased; }
     match first.sub_delta(&second) {
-        Some(delta) => Combined::Made(delta),
-        None => Combined::Failed,
+        Ok(delta) => Combined::Made(delta),
+        Err(SketchError::Reset) => Combined::Decreased,
+        Err(_) => Combined::Failed,
     }
 }

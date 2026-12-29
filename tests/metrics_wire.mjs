@@ -65,13 +65,20 @@ function wire(api) {
 			for (const [key, value] of pairs) assert.equal(w.insert(labels, key, value), null);
 			return labels;
 		},
-		histogram: (scale, cap, threshold, zeros, sum, min, max, positive, negative) => {
-			const bound = (value) => some("metrics_core_number_Finite", value === null ? null : w.finite(value));
-			const slice = (runs) => types.Slice.make(runs.map(([offset, count]) => api.metrics_sketch.BucketRun.make({ offset, count })));
+		histogram: (scale, cap, threshold, zeros, sum, extrema, positive, negative) => {
+			const { Scale, BucketLimit, Bounds, BucketRun, ExpHistogram } = api.metrics_sketch;
+			const ok = (type, value) => {
+				const { tag, fields } = types[`Result_metrics_sketch_${type}_metrics_sketch_mapping_SketchError`].split(value);
+				assert.equal(tag, "Ok");
+				return fields._0;
+			};
+			const slice = (runs) => types.Slice.make(runs.map(([offset, count]) => BucketRun.make({ offset, count })));
 			const total = [...positive, ...negative].reduce((n, [, count]) => n + count, zeros);
-			const made = api.metrics_sketch.ExpHistogram.from_runs(scale, cap, w.finite(threshold), zeros,
-				slice(positive), slice(negative), total, w.finite(sum), bound(min), bound(max));
-			return option("metrics_sketch_exp_ExpHistogram", made);
+			const bounds = extrema === null ? null : ok("exp_Bounds", Bounds.new(...extrema.map(w.finite)));
+			const made = ExpHistogram.from_runs(ok("mapping_Scale", Scale.new(scale)), ok("mapping_BucketLimit", BucketLimit.new(cap)),
+				option("metrics_core_number_NonNegativeFinite", api.metrics_core.NonNegativeFinite.new(threshold)), zeros,
+				slice(positive), slice(negative), total, w.finite(sum), some("metrics_sketch_exp_Bounds", bounds));
+			return ok("exp_ExpHistogram", made);
 		},
 		sample: (...args) => result("metrics_wire_model_MetricSample", call(own.MetricSample.new, ...args)),
 		event: (...args) => result("metrics_wire_model_Event", call(own.Event.new, ...args)),
@@ -172,7 +179,7 @@ function build(w) {
 	push(103n, "ratio", w.delta(5n), w.counter("Float", w.finite(1.5)));
 	push(102n, "temperature", w.start(null), w.gauge("Integer", -(2n ** 63n)));
 	push(104n, "load", w.start(null), w.gauge("Float", w.finite(-0)));
-	const histogram = w.histogram(2, 37, 0.25, 3n, 12.5, -2, 8, [[-8, 1n], [4095, 2n]], [[-7, 4n]]);
+	const histogram = w.histogram(2, 37, 0.25, 3n, 12.5, [-0.3125, Number.MAX_VALUE], [[-8, 1n], [4095, 2n]], [[-7, 4n]]);
 	push(105n, "latency", w.delta(5n), w.histogramValue(histogram));
 	push(106n, "ended", w.start(null), w.ended());
 	const event = w.event(42n, 107n, scope, "ready", w.labels([["region", "eu"]]));
@@ -197,7 +204,7 @@ const expected = {
 		sample(104n, "load", ["Cumulative", null], "Gauge", { gauge: ["Float", -0] }),
 		sample(105n, "latency", ["Delta", 5n], "Histogram", {
 			histogram: {
-				scale: 2, max_buckets: 37, zero_threshold: 0.25, zero_count: 3n, count: 10n, sum: 12.5, min: -2, max: 8,
+				scale: 2, max_buckets: 37, zero_threshold: 0.25, zero_count: 3n, count: 10n, sum: 12.5, min: -0.3125, max: Number.MAX_VALUE,
 				positive: [{ offset: -8, count: 1n }, { offset: 4095, count: 2n }],
 				negative: [{ offset: -7, count: 4n }],
 			},
@@ -210,7 +217,7 @@ const expected = {
 };
 
 /** The digest of `seeded` frames that `metrics_wire.rs` also has to write. */
-const CORPUS_DIGEST = 0x73613584f89e0d3an;
+const CORPUS_DIGEST = 0x1e9e704103e9dd94n;
 const SHARED_BATCHES = 64;
 const MAX = 2n ** 64n - 1n;
 const u64 = (value) => BigInt.asUintN(64, value);
@@ -270,8 +277,17 @@ function* seeded(w) {
 		const threshold = pick(2) === 0n ? 0 : 0.25;
 		const zeros = pick(100);
 		const sum = float();
-		const [min, max] = pick(2) === 0n ? [null, null] : [-2, 8];
-		const made = w.histogram(scale, 160, threshold, zeros, sum, min, max, runs(scale), runs(scale));
+		const bounds = pick(2) === 0n ? null : [-Number.MAX_VALUE, Number.MAX_VALUE];
+		const positive = runs(scale);
+		const negative = runs(scale);
+		if (bounds !== null) {
+			const last = 2 ** (10 + scale) - 1;
+			for (const side of [positive, negative]) {
+				if (side.at(-1)?.[0] !== last) side.push([last, 1n]);
+			}
+		}
+		const empty = zeros === 0n && !positive.length && !negative.length;
+		const made = w.histogram(scale, 160, threshold, zeros, empty ? 0 : sum, bounds, positive, negative);
 		return w.histogramValue(made);
 	};
 	for (;;) {
@@ -395,7 +411,10 @@ api.arena(() => {
 	own[Symbol.dispose]();
 	assert.deepEqual(w.sample(5n, "a/../b", "name", w.labels([]), w.start(null), w.ended()), { error: "Invalid" });
 	assert.deepEqual(w.sample(5n, "a", "name", w.labels([]), w.delta(0n), w.ended()), { error: "Invalid" });
-	assert.equal(w.histogram(0, 160, 0, 0n, 0, 2, 1, [], []), null);
+	const reversed = api.metrics_sketch.Bounds.new(w.finite(2), w.finite(1));
+	const result = api.types.Result_metrics_sketch_exp_Bounds_metrics_sketch_mapping_SketchError.split(reversed);
+	assert.equal(result.tag, "Err");
+	assert.equal(api.metrics_sketch.SketchError.split(result.fields._0).tag, "InvalidBounds");
 
 	for (const [name, input, answer] of recorded) {
 		assert.equal(w.recorded(name, new Uint8Array(Buffer.from(input, "hex"))), BigInt(answer), name);

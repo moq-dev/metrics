@@ -1,18 +1,19 @@
 pub mod Allows
-pub mod Mapping
 pub mod Interpolation
+pub mod Mapping
 pub from Mapping use *
 pub from Interpolation use fractional, two, clamped, interpolate, midpoint, rank
 
-from Prim.Native.Nat use suc, zero, ◌^◌
+from Prim.Native.Nat use suc, zero, ◌^◌, ◌%◌, ◌-◌
 from Rattle.core.specs.Numbers.F64 use from_bits, forget_nan_bits
 from Rattle.metrics_core.types use number-Finite as Finite
-from Rattle.core.specs.Numbers.Elementary.Models.Ops use neg, lit, ◌-◌
+from Rattle.core.specs.Numbers.Elementary.Models.Ops use neg, lit, ◌-◌ as ◌-f◌
 from RattleIeee.Float use Float
 from RattleIeee.Compare use lt
 from RattleIntegers.Integer use negsuc
 from std.Option use none, some, Option
 from Rattle.metrics_sketch.types use exp-ExpHistogram, exp-Position, exp-BucketRun as Run, Negative, Zero, Positive
+from Rattle.metrics_sketch.types use exp-Bounds as Bounds
 from RattleGenerated.Prelude use Bool, cond, true, false, List, ℕ, ℤ, pos, ◌+◌, ◌-ℤ◌, ◌<◌, ◌<ℤ◌, ◌≤◌, ◌≤ℤ◌, ◌≡◌, ◌⊎◌, length, ⊤
 from native.List use get_or
 
@@ -23,9 +24,9 @@ abbrev pub at : List Run → ℕ → Run
 at xs i = get_or xs i empty_run
 
 abbrev pub selected_estimate : exp-ExpHistogram → exp-Position → Float
-selected_estimate h (Negative i w c) = neg (interpolate (at h.negative i).offset h.scale (lit 0x3ff0000000000000 - midpoint w c))
+selected_estimate h (Negative i w c) = neg (interpolate (at h.negative i).offset h.scale.value (lit 0x3ff0000000000000 -f midpoint w c))
 selected_estimate h Zero = lit 0x0000000000000000
-selected_estimate h (Positive i w c) = interpolate (at h.positive i).offset h.scale (midpoint w c)
+selected_estimate h (Positive i w c) = interpolate (at h.positive i).offset h.scale.value (midpoint w c)
 
 abbrev pub clamp_extrema : Finite → Option Finite → Option Finite → Finite
 clamp_extrema value minimum maximum =
@@ -85,9 +86,27 @@ Ordered h (Positive _ _ _) Zero = ⊥
 Ordered h (Positive i w _) (Positive j v _) =
     KeyLe (at h.positive i).offset w (at h.positive j).offset v
 
-abbrev pub OrderedBounds : Option Finite → Option Finite → Type 0
-OrderedBounds (some lo) (some hi) = lt (forget_nan_bits (from_bits hi.field-0)) (forget_nan_bits (from_bits lo.field-0)) ≡ false
-OrderedBounds _ _ = ⊤
+abbrev pub OrderedBounds : Option Bounds → Type 0
+OrderedBounds none = ⊤
+OrderedBounds (some b) = lt (forget_nan_bits (from_bits b.max.field-0)) (forget_nan_bits (from_bits b.min.field-0)) ≡ false
+
+-- For the maximum, 'outer' is the positive side. Swapping sides and
+-- signs gives exactly the minimum check. A straddling run is retained.
+abbrev pub Signed : Bool → ℕ → Type 0
+Signed true bits = 2 ^ 63 < bits
+Signed false bits = (0 < bits) × (bits < 2 ^ 63)
+
+abbrev pub Extreme : ℤ → ℕ → ℕ → List Run → List Run → Bool → Bool → Finite → Type 0
+Extreme s t z outer inner neg opposite v =
+    let k = raw (v.field-0 % 2 ^ 63) s in
+    (0 < length outer → Signed neg v.field-0 × (k ≡ (at outer (length outer - 1)).offset))
+    × (length outer ≡ 0 → 0 < z → v.field-0 % 2 ^ 63 ≤ t)
+    × (length outer ≡ 0 → z ≡ 0 → (0 < length inner) × Signed opposite v.field-0 × (k ≡ (at inner 0).offset))
+
+abbrev pub Extrema : ℤ → ℕ → ℕ → List Run → List Run → ℕ → Finite → Option Bounds → Type 0
+Extrema s t z p m n sum none = (n ≡ 0 → sum.field-0 ≡ 0)
+Extrema s t z p m n sum (some b) =
+    (0 < n) × OrderedBounds (some b) × Extreme s t z p m false true b.max × Extreme s t z m p true false b.min
 
 abbrev pub InDomain : ℤ → List Run → ℕ → Type 0
 InDomain scale xs n = (i : ℕ) → i < n →
@@ -99,10 +118,12 @@ Retained scale edge xs n = (i : ℕ) → i < n →
 
 abbrev pub Importable : exp-ExpHistogram → Type 0
 Importable h =
-    let edge = boundary h.zero_threshold.field-0 h.scale in
-    Valid h.scale h.max_buckets h.count_total h.zero_count h.positive h.negative
+    let edge = boundary h.zero_threshold.value.field-0 h.scale.value in
+    Valid h.scale.value h.max_buckets.value h.count_total h.zero_count h.positive h.negative
     × (h.count_total < 2 ^ 64)
-    × (lt (forget_nan_bits (from_bits h.zero_threshold.field-0)) (forget_nan_bits (from_bits 0)) ≡ false)
-    × OrderedBounds h.min h.max
-    × InDomain h.scale h.positive (length h.positive) × InDomain h.scale h.negative (length h.negative)
-    × Retained h.scale edge h.positive (length h.positive) × Retained h.scale edge h.negative (length h.negative)
+    × (h.zero_threshold.value.field-0 < 0x7ff0000000000000)
+    × (h.count_total ≡ 0 → h.sum.field-0 ≡ 0)
+    × OrderedBounds h.bounds
+    × InDomain h.scale.value h.positive (length h.positive) × InDomain h.scale.value h.negative (length h.negative)
+    × Retained h.scale.value edge h.positive (length h.positive) × Retained h.scale.value edge h.negative (length h.negative)
+    × Extrema h.scale.value h.zero_threshold.value.field-0 h.zero_count h.positive h.negative h.count_total h.sum h.bounds

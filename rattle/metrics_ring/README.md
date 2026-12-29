@@ -49,6 +49,8 @@ Step 4 always has its reserved series. A name with two kinds is two metrics. Met
 
 Points of an overflow series in the same step are added up, until `seal` fixes them for a block writer.
 
+The ring copies histograms with its own 160-run capacity per sign. Cumulative subtraction tolerates a zero edge rounded down by one part per billion. If folding across that edge would put an extremum outside the new zero interval, the adapter drops the pair of bounds. Only `SketchError::Reset` signals a decrease. Other subtraction errors refuse the sample.
+
 An integer total is exact or the sample is refused whole. A histogram's counts are exact too, but its scale goes down if the buckets don't fit in the wire's 160 runs. Float sums round. A histogram needs bytes for its buckets that aren't reserved, so without any it is refused and counted in `bytes_dropped`.
 
 ## Proven and tested
@@ -64,6 +66,7 @@ An integer total is exact or the sample is refused whole. A histogram's counts a
 | Series, prefixes, points, events and emitters stay within their limits. | **Tested** in Rust. No theorem says it. |
 | No cumulative stream is counted twice, and unknown starts and evicted series add nothing. | **Tested** in Rust for each row of the table above, interleaved groups, verified label overrides and a full batch of restarts. No theorem says it. |
 | Nine metrics from ten nodes keep the exact total of each node and region at a prefix that is over its limit, and for counters a used-up pool or budget costs only labels. | **Tested** in Rust with peer labels of low and high cardinality. No theorem says it. |
+| A rounded edge with populated bounds still yields the correct cumulative increase. | **Tested** in [Rust](../../tests/ring.rs). |
 | Folded histograms have the count of every bucket. | **Tested** in Rust against a map of bucket counts. |
 | A retry of a batch changes nothing, and Rust and wasm32 answer as Rattle's interpreter does. | **Tested** on [recorded scripts](mir/cases.txt) in Rust and [Node.js](../../tests/ring.mjs). |
 <!-- /proven -->

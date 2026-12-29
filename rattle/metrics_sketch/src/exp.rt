@@ -1,9 +1,9 @@
-use metrics_core::Finite;
+use metrics_core::{Finite, NonNegativeFinite};
 use std::num::MaybeNan;
 use std::num::casts::FloatCast;
-use crate::mapping::{MIN_SCALE, MAX_SCALE, bucket_index, bucket_value_at, populated, zero_boundary};
+use crate::mapping::{BucketLimit, Scale, SketchError, MIN_SCALE, bucket_index, bucket_value_at, populated, zero_boundary};
 
-pub const MAX_BUCKETS: usize = 160;
+pub const MAX_BUCKETS: usize = crate::mapping::MAX_BUCKETS as usize;
 
 #[derive(Clone, Copy, Eq, PartialEq, Drop)]
 pub struct BucketRun {
@@ -11,34 +11,56 @@ pub struct BucketRun {
     pub count: u64,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq, Drop)]
+pub struct Bounds {
+    min: Finite,
+    max: Finite,
+}
+
+impl Bounds {
+    pub fn new(min: Finite, max: Finite) -> Result<Bounds, SketchError>
+        ensures { (out : _) → result ≡ Ok out → (out.min ≡ min) × (out.max ≡ max) × specs.OrderedBounds (Some out) }
+        ensures accepts { (b : types.exp-Bounds) → specs.OrderedBounds (Some b) → b.min ≡ min → b.max ≡ max → result ≡ Ok b }
+    {
+        if min.get() > max.get() { return Err(SketchError::InvalidBounds); }
+        Ok(Bounds { min, max })
+    }
+
+    pub fn min(&self) -> Finite
+        ensures { result ≡ self.now.min }
+    { self.min }
+
+    pub fn max(&self) -> Finite
+        ensures { result ≡ self.now.max }
+    { self.max }
+}
+
 #[derive(Eq, PartialEq, Drop)]
 pub struct ExpHistogram {
-    scale: i8,
-    max_buckets: u16,
-    zero_threshold: Finite,
+    scale: Scale,
+    max_buckets: BucketLimit,
+    zero_threshold: NonNegativeFinite,
     zero_count: u64,
     count_total: u64,
     sum: Finite,
-    min: Option<Finite>,
-    max: Option<Finite>,
+    bounds: Option<Bounds>,
     positive: Vec<BucketRun>,
     negative: Vec<BucketRun>,
-    ghost valid: { specs.Valid scale max_buckets count_total zero_count positive negative },
+    ghost valid: { specs.Valid scale.value max_buckets.value count_total zero_count positive negative },
 }
 
 impl ExpHistogram {
-    pub fn new(scale: i8, max_buckets: u16) -> ExpHistogram
+    pub fn new(scale: Scale, max_buckets: BucketLimit) -> ExpHistogram
         ensures { (result.count_total ≡ 0) × (result.zero_count ≡ 0) × (result.positive ≡ []) × (result.negative ≡ []) }
     {
         ExpHistogram {
-            scale: scale.max(MIN_SCALE).min(MAX_SCALE),
-            max_buckets: max_buckets.max(1).min(MAX_BUCKETS as u16),
-            zero_threshold: Finite::zero(),
+            scale,
+            max_buckets,
+            zero_threshold: NonNegativeFinite::zero(),
             zero_count: 0,
             count_total: 0,
             sum: Finite::zero(),
-            min: None,
-            max: None,
+            bounds: None,
             positive: Vec::new(),
             negative: Vec::new(),
         }
@@ -47,13 +69,13 @@ impl ExpHistogram {
     pub fn count(&self) -> u64
         ensures { result ≡ self.now.count_total }
     { self.count_total }
-    pub fn scale(&self) -> i8
+    pub fn scale(&self) -> Scale
         ensures { result ≡ self.now.scale }
     { self.scale }
-    pub fn max_buckets(&self) -> u16
+    pub fn max_buckets(&self) -> BucketLimit
         ensures { result ≡ self.now.max_buckets }
     { self.max_buckets }
-    pub fn zero_threshold(&self) -> Finite
+    pub fn zero_threshold(&self) -> NonNegativeFinite
         ensures { result ≡ self.now.zero_threshold }
     { self.zero_threshold }
     pub fn zero_count(&self) -> u64
@@ -76,61 +98,66 @@ impl ExpHistogram {
     pub fn sum(&self) -> Finite
         ensures { result ≡ self.now.sum }
     { self.sum }
-    pub fn min(&self) -> Option<Finite>
-        ensures { result ≡ self.now.min }
-    { self.min }
-    pub fn max(&self) -> Option<Finite>
-        ensures { result ≡ self.now.max }
-    { self.max }
+    pub fn bounds(&self) -> Option<Bounds>
+        ensures { result ≡ self.now.bounds }
+    { self.bounds }
+    pub fn min(&self) -> Option<Finite> { Some(self.bounds?.min) }
+    pub fn max(&self) -> Option<Finite> { Some(self.bounds?.max) }
     pub fn positive_count(&self) -> u64 { sum_runs(&self.positive) }
     pub fn negative_count(&self) -> u64 { sum_runs(&self.negative) }
 
     pub fn from_runs(
-        scale: i8, max_buckets: u16, zero_threshold: Finite, zero_count: u64,
+        scale: Scale, max_buckets: BucketLimit, zero_threshold: NonNegativeFinite, zero_count: u64,
         positive: &[BucketRun], negative: &[BucketRun], count_total: u64,
-        sum: Finite, min: Option<Finite>, max: Option<Finite>,
-    ) -> Option<ExpHistogram>
+        sum: Finite, bounds: Option<Bounds>,
+    ) -> Result<ExpHistogram, SketchError>
         ensures {
-            (h : _) → result ≡ Some h → (h.count_total ≡ count_total)
+            (h : _) → result ≡ Ok h → (h.count_total ≡ count_total)
                 × (specs.mass positive.now + specs.mass negative.now + zero_count ≡ count_total)
         }
     {
-        if positive.len() > MAX_BUCKETS || negative.len() > MAX_BUCKETS { return None; }
+        if positive.len() > max_buckets.get() as usize || negative.len() > max_buckets.get() as usize { return Err(SketchError::InvalidRuns); }
         Self::from_owned_runs(scale, max_buckets, zero_threshold, zero_count,
-            copy_runs(positive)?, copy_runs(negative)?, count_total, sum, min, max)
+            copy_runs(positive).ok_or(SketchError::Allocation)?, copy_runs(negative).ok_or(SketchError::Allocation)?, count_total, sum, bounds)
     }
 
     /// Import an already budgeted pair of vectors without an extra allocation.
     pub fn from_owned_runs(
-        scale: i8, max_buckets: u16, zero_threshold: Finite, zero_count: u64,
+        scale: Scale, max_buckets: BucketLimit, zero_threshold: NonNegativeFinite, zero_count: u64,
         positive: Vec<BucketRun>, negative: Vec<BucketRun>, count_total: u64,
-        sum: Finite, min: Option<Finite>, max: Option<Finite>,
-    ) -> Option<ExpHistogram>
+        sum: Finite, bounds: Option<Bounds>,
+    ) -> Result<ExpHistogram, SketchError>
         ensures {
-            (h : _) → result ≡ Some h → (h.count_total ≡ count_total)
+            (h : _) → result ≡ Ok h → (h.count_total ≡ count_total)
                 × (specs.mass positive + specs.mass negative + zero_count ≡ count_total)
                 × (h.scale ≡ scale) × (h.max_buckets ≡ max_buckets) × (h.zero_threshold ≡ zero_threshold)
                 × (h.zero_count ≡ zero_count) × (h.positive ≡ positive) × (h.negative ≡ negative)
-                × (h.sum ≡ sum) × (h.min ≡ min) × (h.max ≡ max)
+                × (0 < count_total → h.sum ≡ sum) × (h.bounds ≡ bounds)
         }
         ensures restores {
             (h : types.exp-ExpHistogram) → specs.Importable h → h.scale ≡ scale → h.max_buckets ≡ max_buckets
             → h.zero_threshold ≡ zero_threshold → h.zero_count ≡ zero_count
             → h.positive ≡ positive → h.negative ≡ negative → h.count_total ≡ count_total
-            → h.sum ≡ sum → h.min ≡ min → h.max ≡ max → result ≡ Some h
+            → h.sum ≡ sum → h.bounds ≡ bounds → result ≡ Ok h
         }
     {
-        if scale < MIN_SCALE || scale > MAX_SCALE || max_buckets == 0 || max_buckets > MAX_BUCKETS as u16
-            || positive.len() > max_buckets as usize || negative.len() > max_buckets as usize
-            || zero_threshold.get() < MaybeNan::new(0.0) { return None; }
-        if let (Some(lo), Some(hi)) = (min, max) { if lo.get() > hi.get() { return None; } }
-        let pos = validate(&positive, scale)?;
-        let neg = validate(&negative, scale)?;
-        if pos.checked_add(neg)?.checked_add(zero_count)? != count_total { return None; }
+        if positive.len() > max_buckets.get() as usize || negative.len() > max_buckets.get() as usize {
+            return Err(SketchError::InvalidRuns);
+        }
+        let pos = validate(&positive, scale.get())?;
+        let neg = validate(&negative, scale.get())?;
+        let mass = pos.checked_add(neg).ok_or(SketchError::Overflow)?.checked_add(zero_count).ok_or(SketchError::Overflow)?;
+        if mass != count_total { return Err(SketchError::InvalidRuns); }
         let boundary = zero_boundary(zero_threshold, scale);
-        if !retained(&positive, scale, boundary) || !retained(&negative, scale, boundary) { return None; }
-        Some(ExpHistogram {
-            scale, max_buckets, zero_threshold, zero_count, count_total, sum, min, max,
+        if !retained(&positive, scale.get(), boundary) || !retained(&negative, scale.get(), boundary) {
+            return Err(SketchError::InvalidRuns);
+        }
+        let sum = if count_total == 0 && sum.bits() == 0x8000000000000000 { Finite::zero() } else { sum };
+        if !valid_extrema(scale, zero_threshold, zero_count, &positive, &negative, count_total, sum, bounds) {
+            return Err(SketchError::InvalidBounds);
+        }
+        Ok(ExpHistogram {
+            scale, max_buckets, zero_threshold, zero_count, count_total, sum, bounds,
             positive, negative,
         })
     }
@@ -139,25 +166,26 @@ impl ExpHistogram {
     pub fn is_importable(&self) -> bool
         ensures { result ≡ true → specs.Importable self.now }
     {
-        if self.zero_threshold.get() < MaybeNan::new(0.0) { return false; }
-        if let (Some(lo), Some(hi)) = (self.min, self.max) { if lo.get() > hi.get() { return false; } }
         let edge = zero_boundary(self.zero_threshold, self.scale);
-        validate(&self.positive, self.scale).is_some() && validate(&self.negative, self.scale).is_some()
-            && retained(&self.positive, self.scale, edge) && retained(&self.negative, self.scale, edge)
+        let Ok(_) = validate(&self.positive, self.scale.get()) else { return false; };
+        let Ok(_) = validate(&self.negative, self.scale.get()) else { return false; };
+        retained(&self.positive, self.scale.get(), edge) && retained(&self.negative, self.scale.get(), edge)
+            && valid_extrema(self.scale, self.zero_threshold, self.zero_count,
+                &self.positive, &self.negative, self.count_total, self.sum, self.bounds)
     }
 
-    pub fn observe(&mut self, value: Finite, weight: u64) -> bool
-        ensures success { result ≡ true → self.new.count_total ≡ self.old.count_total + weight }
-        ensures failure { result ≡ false → self.new ≡ self.old }
+    pub fn observe(&mut self, value: Finite, weight: u64) -> Result<(), SketchError>
+        ensures success { result ≡ Ok tt → self.new.count_total ≡ self.old.count_total + weight }
+        ensures failure { (e : _) → result ≡ Err e → self.new ≡ self.old }
     {
-        if weight == 0 { return true; }
-        let Some(weighted) = Finite::new(value.get() * weight.cast()) else { return false; };
-        let Some(sum) = Finite::new(self.sum.get() + weighted.get()) else { return false; };
-        let Some(total) = self.count_total.checked_add(weight) else { return false; };
+        if weight == 0 { return Ok(()); }
+        let weighted = Finite::new(value.get() * weight.cast()).ok_or(SketchError::Overflow)?;
+        let sum = Finite::new(self.sum.get() + weighted.get()).ok_or(SketchError::Overflow)?;
+        let total = self.count_total.checked_add(weight).ok_or(SketchError::Overflow)?;
         let negative = value.get() < MaybeNan::new(0.0);
         let absolute = if negative { -value.get() } else { value.get() };
         if absolute <= self.zero_threshold.get() {
-            self.zero_count += weight;
+            self.zero_count = self.zero_count.checked_add(weight).ok_or(SketchError::Overflow)?;
         } else {
             let offset = bucket_index(value, self.scale);
             let found = if negative {
@@ -170,86 +198,85 @@ impl ExpHistogram {
                 // the same transactional path as merging a second source.
                 let mut sample = ExpHistogram::new(self.scale, self.max_buckets);
                 sample.zero_threshold = self.zero_threshold;
-                sample.min = Some(value);
-                sample.max = Some(value);
+                sample.bounds = Some(Bounds { min: value, max: value });
                 sample.sum = weighted;
                 let run = BucketRun { offset, count: weight };
                 if negative {
-                    if sample.negative.try_push(run).is_err() { return false; }
+                    if sample.negative.try_push(run).is_err() { return Err(SketchError::Allocation); }
                 } else {
-                    if sample.positive.try_push(run).is_err() { return false; }
+                    if sample.positive.try_push(run).is_err() { return Err(SketchError::Allocation); }
                 }
                 sample.count_total = weight;
                 return self.merge(&sample);
             }
         }
-        self.min = merge_bound(self.min, self.count_total, Some(value), weight, true);
-        self.max = merge_bound(self.max, self.count_total, Some(value), weight, false);
+        self.bounds = merge_bounds(self.bounds, self.count_total, Some(Bounds { min: value, max: value }), weight);
         self.count_total = total;
         self.sum = sum;
-        true
+        Ok(())
     }
 
     /// Align at the finest common scale which can hold the distinct runs.
     /// Capacity alone can ask for a coarser scale. Arithmetic and allocation
     /// failures leave the receiver untouched.
-    pub fn merge(&mut self, other: &ExpHistogram) -> bool
-        ensures success { result ≡ true → self.new.count_total ≡ self.old.count_total + other.now.count_total }
-        ensures failure { result ≡ false → self.new ≡ self.old }
+    pub fn merge(&mut self, other: &ExpHistogram) -> Result<(), SketchError>
+        ensures success { result ≡ Ok tt → self.new.count_total ≡ self.old.count_total + other.now.count_total }
+        ensures failure { (e : _) → result ≡ Err e → self.new ≡ self.old }
     {
         let mut target = common_scale(self, other);
         let threshold = wider(self, other);
         for _ in 0..25 {
             match combine(self, other, target, threshold, false) {
-                Ok(next) => { *self = next; return true; }
-                Err(Failure::Full) => {
-                    if target <= MIN_SCALE { return false; }
-                    target -= 1;
+                Ok(next) => { *self = next; return Ok(()); }
+                Err(SketchError::Full) => {
+                    if target.get() <= MIN_SCALE { return Err(SketchError::Full); }
+                    target = Scale::new(target.get() - 1)?;
                 }
-                Err(Failure::Invalid) => return false,
+                Err(error) => return Err(error),
             }
         }
-        false
+        Err(SketchError::Full)
     }
 
-    pub fn sub_delta(&self, previous: &ExpHistogram) -> Option<ExpHistogram>
-        ensures { (delta : _) → result ≡ Some delta → delta.count_total + previous.now.count_total ≡ self.now.count_total }
+    pub fn sub_delta(&self, previous: &ExpHistogram) -> Result<ExpHistogram, SketchError>
+        ensures { (delta : _) → result ≡ Ok delta → delta.count_total + previous.now.count_total ≡ self.now.count_total }
     {
-        if previous.count_total > self.count_total || previous.zero_count > self.zero_count { return None; }
-        combine(self, previous, common_scale(self, previous), wider(self, previous), true).ok()
+        if previous.count_total > self.count_total || previous.zero_count > self.zero_count { return Err(SketchError::Reset); }
+        combine(self, previous, common_scale(self, previous), wider(self, previous), true)
     }
 
-    pub fn downscale(&mut self, target: i8) -> bool
+    pub fn downscale(&mut self, target: Scale) -> Result<(), SketchError>
         ensures { self.new.count_total ≡ self.old.count_total }
-        ensures failure { result ≡ false → self.new ≡ self.old }
-        ensures success { result ≡ true → self.new.scale ≡ target }
+        ensures failure { (e : _) → result ≡ Err e → self.new ≡ self.old }
+        ensures success { result ≡ Ok tt → self.new.scale ≡ target }
     {
-        if target < MIN_SCALE || target > self.scale { return false; }
-        if target == self.scale { return true; }
-        let Some(next) = aligned(self, target, self.zero_threshold) else { return false; };
+        if target.get() > self.scale.get() { return Err(SketchError::InvalidScale); }
+        if target == self.scale { return Ok(()); }
+        let next = aligned(self, target, self.zero_threshold)?;
         *self = next;
-        true
+        Ok(())
     }
 
-    pub fn fold_zero(&mut self, threshold: Finite) -> bool
+    pub fn fold_zero(&mut self, threshold: NonNegativeFinite) -> Result<(), SketchError>
         ensures { self.new.count_total ≡ self.old.count_total }
-        ensures failure { result ≡ false → self.new ≡ self.old }
+        ensures failure { (e : _) → result ≡ Err e → self.new ≡ self.old }
     {
-        if threshold.get() < self.zero_threshold.get() { return false; }
-        if threshold.get() == MaybeNan::new(0.0) { return true; }
-        let Some(next) = aligned(self, self.scale, threshold) else { return false; };
+        if threshold.get() < self.zero_threshold.get() { return Err(SketchError::InvalidThreshold); }
+        if threshold == self.zero_threshold { return Ok(()); }
+        let next = aligned(self, self.scale, threshold)?;
         *self = next;
-        true
+        Ok(())
     }
 
-    pub fn quantile(&self, quantile: Finite) -> Option<Finite> {
+    pub fn quantile(&self, quantile: Finite) -> Result<Option<Finite>, SketchError> {
         let q = quantile.get();
-        if self.count_total == 0 || q < MaybeNan::new(0.0) || q > MaybeNan::new(1.0) { return None; }
+        if q < MaybeNan::new(0.0) || q > MaybeNan::new(1.0) { return Err(SketchError::InvalidQuantile); }
+        if self.count_total == 0 { return Ok(None); }
         let last = self.count_total - 1;
         let rank = rank_of(q, last);
-        let estimate = selected_estimate(self, lookup(self, rank.min(last)))?;
-        let value = Finite::new(estimate)?;
-        Some(clamp_extrema(value, self.min, self.max))
+        let estimate = selected_estimate(self, lookup(self, rank.min(last))).ok_or(SketchError::InvalidRuns)?;
+        let value = Finite::new(estimate).ok_or(SketchError::Overflow)?;
+        Ok(Some(clamp_extrema(value, self.min(), self.max())))
     }
 }
 
@@ -294,11 +321,11 @@ fn selected_estimate(h: &ExpHistogram, position: Position) -> Option<MaybeNan<f6
         Position::Negative(i, within, count) => {
             let run = h.negative.get(i)?;
             let fraction = MaybeNan::new(1.0) - midpoint(within, count);
-            Some(-bucket_value_at(run.offset, h.scale, fraction))
+            Some(-bucket_value_at(run.offset, h.scale.get(), fraction))
         }
         Position::Positive(i, within, count) => {
             let run = h.positive.get(i)?;
-            Some(bucket_value_at(run.offset, h.scale, midpoint(within, count)))
+            Some(bucket_value_at(run.offset, h.scale.get(), midpoint(within, count)))
         }
     }
 }
@@ -327,26 +354,23 @@ fn midpoint(within: u64, count: u64) -> MaybeNan<f64>
     (within + MaybeNan::new(0.5)) / count
 }
 
-fn merge_bound(one: Option<Finite>, one_count: u64, two: Option<Finite>, two_count: u64, minimum: bool) -> Option<Finite> {
+fn merge_bounds(one: Option<Bounds>, one_count: u64, two: Option<Bounds>, two_count: u64) -> Option<Bounds> {
     if one_count == 0 { return two; }
     if two_count == 0 { return one; }
     match (one, two) {
-        (Some(one), Some(two)) => {
-            if minimum {
-                Some(if one.get() < two.get() { one } else { two })
-            } else {
-                Some(if one.get() > two.get() { one } else { two })
-            }
-        }
+        (Some(one), Some(two)) => Some(Bounds {
+            min: if one.min.get() < two.min.get() { one.min } else { two.min },
+            max: if one.max.get() > two.max.get() { one.max } else { two.max },
+        }),
         _ => None,
     }
 }
 
-fn common_scale(a: &ExpHistogram, b: &ExpHistogram) -> i8 {
-    if b.count_total == 0 { a.scale } else if a.count_total == 0 { b.scale } else { a.scale.min(b.scale) }
+fn common_scale(a: &ExpHistogram, b: &ExpHistogram) -> Scale {
+    if b.count_total == 0 { a.scale } else if a.count_total == 0 { b.scale } else if a.scale.get() <= b.scale.get() { a.scale } else { b.scale }
 }
 
-fn wider(a: &ExpHistogram, b: &ExpHistogram) -> Finite {
+fn wider(a: &ExpHistogram, b: &ExpHistogram) -> NonNegativeFinite {
     if a.zero_threshold.get() < b.zero_threshold.get() { b.zero_threshold } else { a.zero_threshold }
 }
 
@@ -406,12 +430,51 @@ fn retained(xs: &[BucketRun], scale: i8, edge: i32) -> bool
     true
 }
 
-fn validate(xs: &[BucketRun], scale: i8) -> Option<u64>
-    ensures { (total : ℕ) → result ≡ Some total → specs.Sorted xs.now (length xs.now) × (total ≡ specs.mass xs.now) }
-    ensures domain { (total : ℕ) → result ≡ Some total → specs.InDomain scale xs.now (length xs.now) }
+fn signed(value: Finite, negative: bool) -> bool
+    ensures checks { result ≡ true → specs.Signed negative value.field-0 }
+    ensures accepts { specs.Signed negative value.field-0 → result ≡ true }
+{
+    let bits = value.bits();
+    if negative { bits > 0x8000000000000000 } else { bits > 0 && bits < 0x8000000000000000 }
+}
+
+// The outermost run wins, then zero, then the opposite sign's nearest run.
+fn extreme(scale: Scale, threshold: NonNegativeFinite, zeros: u64, outer: &[BucketRun],
+    inner: &[BucketRun], negative: bool, value: Finite) -> bool
+    ensures checks { result ≡ true → specs.Extreme scale.value threshold.value.field-0 zeros outer.now inner.now negative (not negative) value }
+    ensures accepts { specs.Extreme scale.value threshold.value.field-0 zeros outer.now inner.now negative (not negative) value → result ≡ true }
+{
+    if outer.len() > 0 {
+        return signed(value, negative) && bucket_index(value, scale) == read_run(outer, outer.len() - 1).offset;
+    }
+    if zeros > 0 { return value.bits() % 0x8000000000000000 <= threshold.bits(); }
+    inner.len() > 0 && signed(value, !negative) && bucket_index(value, scale) == read_run(inner, 0).offset
+}
+
+fn valid_extrema(
+    scale: Scale, threshold: NonNegativeFinite, zero_count: u64,
+    positive: &[BucketRun], negative: &[BucketRun], count_total: u64,
+    sum: Finite, bounds: Option<Bounds>,
+) -> bool
+    ensures checks {
+        result ≡ true → (count_total ≡ 0 → sum.field-0 ≡ 0) × specs.OrderedBounds bounds × specs.Extrema scale.value threshold.value.field-0 zero_count positive.now negative.now count_total sum bounds
+    }
+    ensures accepts {
+        specs.Extrema scale.value threshold.value.field-0 zero_count positive.now negative.now count_total sum bounds → result ≡ true
+    }
+{
+    let Some(b) = bounds else { return count_total != 0 || sum.bits() == 0; };
+    if count_total == 0 || b.min.get() > b.max.get() { return false; }
+    extreme(scale, threshold, zero_count, positive, negative, false, b.max)
+        && extreme(scale, threshold, zero_count, negative, positive, true, b.min)
+}
+
+fn validate(xs: &[BucketRun], scale: i8) -> Result<u64, SketchError>
+    ensures { (total : ℕ) → result ≡ Ok total → specs.Sorted xs.now (length xs.now) × (total ≡ specs.mass xs.now) }
+    ensures domain { (total : ℕ) → result ≡ Ok total → specs.InDomain scale xs.now (length xs.now) }
     ensures accepts {
         specs.Sorted xs.now (length xs.now) → specs.InDomain scale xs.now (length xs.now)
-        → specs.mass xs.now < 2 ^ 64 → result ≡ Some (specs.mass xs.now)
+        → specs.mass xs.now < 2 ^ 64 → result ≡ Ok (specs.mass xs.now)
     }
 {
     let (lo, hi) = crate::mapping::bounds(scale);
@@ -420,31 +483,28 @@ fn validate(xs: &[BucketRun], scale: i8) -> Option<u64>
     let mut index = 0usize;
     while index < xs.len() {
         let run = read_run(xs, index);
-        if run.count == 0 || run.offset <= previous || run.offset < lo || run.offset > hi { return None; }
+        if run.count == 0 || run.offset <= previous || run.offset < lo || run.offset > hi { return Err(SketchError::InvalidRuns); }
         previous = run.offset;
-        total = total.checked_add(run.count)?;
+        total = total.checked_add(run.count).ok_or(SketchError::Overflow)?;
         index += 1;
     }
-    Some(total)
+    Ok(total)
 }
 
-#[derive(Drop)]
-enum Failure { Full, Invalid }
-
 // The destination never grows beyond the limit, even during alignment.
-fn append(xs: &mut Vec<BucketRun>, cap: u16, run: BucketRun) -> Result<(), Failure>
+fn append(xs: &mut Vec<BucketRun>, cap: u16, run: BucketRun) -> Result<(), SketchError>
     ensures { result ≡ Ok tt → specs.mass xs.new ≡ specs.mass xs.old + run.count }
 {
     if run.count == 0 { return Ok(()); }
-    if xs.len() >= cap as usize { return Err(Failure::Full); }
-    xs.try_push(run).map_err(|_| Failure::Invalid)
+    if xs.len() >= cap as usize { return Err(SketchError::Full); }
+    xs.try_push(run).map_err(|_| SketchError::Allocation)
 }
 
 // Floor division of signed offsets maps children to their parent. Accumulate
 // a pending parent so neither zero runs nor duplicate offsets are emitted.
-fn project(xs: &[BucketRun], shift: u32, boundary: i32, zeros: &mut u64) -> Option<Vec<BucketRun>>
+fn project(xs: &[BucketRun], shift: u32, boundary: i32, zeros: &mut u64) -> Result<Vec<BucketRun>, SketchError>
     ensures {
-        (out : _) → result ≡ Some out → specs.mass out + zeros.new ≡ specs.mass xs.now + zeros.old
+        (out : _) → result ≡ Ok out → specs.mass out + zeros.new ≡ specs.mass xs.now + zeros.old
     }
 {
     let mut out = Vec::new();
@@ -454,41 +514,40 @@ fn project(xs: &[BucketRun], shift: u32, boundary: i32, zeros: &mut u64) -> Opti
         let run = read_run(xs, i);
         let offset = run.offset >> shift.min(31);
         if offset < boundary {
-            *zeros = zeros.checked_add(run.count)?;
+            *zeros = zeros.checked_add(run.count).ok_or(SketchError::Overflow)?;
         } else if offset == pending.offset {
-            pending.count = pending.count.checked_add(run.count)?;
+            pending.count = pending.count.checked_add(run.count).ok_or(SketchError::Overflow)?;
         } else {
-            append(&mut out, MAX_BUCKETS as u16, pending).ok()?;
+            append(&mut out, MAX_BUCKETS as u16, pending)?;
             pending = BucketRun { offset, count: run.count };
         }
         i += 1;
     }
-    append(&mut out, MAX_BUCKETS as u16, pending).ok()?;
-    Some(out)
+    append(&mut out, MAX_BUCKETS as u16, pending)?;
+    Ok(out)
 }
 
-fn aligned(h: &ExpHistogram, scale: i8, threshold: Finite) -> Option<ExpHistogram>
-    ensures { (out : _) → result ≡ Some out → (out.count_total ≡ h.now.count_total) × (out.scale ≡ scale) }
+fn aligned(h: &ExpHistogram, scale: Scale, threshold: NonNegativeFinite) -> Result<ExpHistogram, SketchError>
+    ensures { (out : _) → result ≡ Ok out → (out.count_total ≡ h.now.count_total) × (out.scale ≡ scale) }
 {
-    if scale < MIN_SCALE || scale > MAX_SCALE { return None; }
-    if scale > h.scale && h.count_total != 0 { return None; }
-    let shift = (h.scale as i32 - scale as i32).max(0) as u32;
+    if scale.get() > h.scale.get() && h.count_total != 0 { return Err(SketchError::InvalidScale); }
+    let shift = (h.scale.get() as i32 - scale.get() as i32).max(0) as u32;
     let boundary = zero_boundary(threshold, scale);
     let mut zero_count = h.zero_count;
     let positive = project(&h.positive, shift, boundary, &mut zero_count)?;
     let negative = project(&h.negative, shift, boundary, &mut zero_count)?;
-    if positive.len() > h.max_buckets as usize || negative.len() > h.max_buckets as usize { return None; }
-    validate(&positive, scale)?;
-    validate(&negative, scale)?;
-    Some(ExpHistogram {
+    if positive.len() > h.max_buckets.get() as usize || negative.len() > h.max_buckets.get() as usize { return Err(SketchError::Full); }
+    validate(&positive, scale.get())?;
+    validate(&negative, scale.get())?;
+    Ok(ExpHistogram {
         scale, max_buckets: h.max_buckets, zero_threshold: threshold, zero_count,
-        count_total: h.count_total, sum: h.sum, min: h.min, max: h.max, positive, negative,
+        count_total: h.count_total, sum: h.sum, bounds: h.bounds, positive, negative,
     })
 }
 
 // Walk the union of the keys in order. In subtraction a missing key in the
 // current snapshot has count zero, so the same checked subtraction rejects it.
-fn join(a: &[BucketRun], b: &[BucketRun], cap: u16, subtract: bool) -> Result<Vec<BucketRun>, Failure>
+fn join(a: &[BucketRun], b: &[BucketRun], cap: u16, subtract: bool) -> Result<Vec<BucketRun>, SketchError>
     ensures {
         (out : _) → result ≡ Ok out → specs.Combined subtract (specs.mass a.now) (specs.mass b.now) (specs.mass out)
     }
@@ -506,12 +565,12 @@ fn join(a: &[BucketRun], b: &[BucketRun], cap: u16, subtract: bool) -> Result<Ve
         if i < a.len() && x.offset == offset { left = x.count; i += 1; }
         if j < b.len() && y.offset == offset { right = y.count; j += 1; }
         let count = if subtract { left.checked_sub(right) } else { left.checked_add(right) };
-        append(&mut out, cap, BucketRun { offset, count: count.ok_or(Failure::Invalid)? })?;
+        append(&mut out, cap, BucketRun { offset, count: count.ok_or(if subtract { SketchError::Reset } else { SketchError::Overflow })? })?;
     }
     Ok(out)
 }
 
-fn combine(a: &ExpHistogram, b: &ExpHistogram, scale: i8, threshold: Finite, subtract: bool) -> Result<ExpHistogram, Failure>
+fn combine(a: &ExpHistogram, b: &ExpHistogram, scale: Scale, threshold: NonNegativeFinite, subtract: bool) -> Result<ExpHistogram, SketchError>
     ensures {
         (out : _) → result ≡ Ok out → specs.Combined subtract a.now.count_total b.now.count_total out.count_total
     }
@@ -521,34 +580,33 @@ fn combine(a: &ExpHistogram, b: &ExpHistogram, scale: i8, threshold: Finite, sub
     let left = if a.scale == scale && a.zero_threshold == threshold {
         a
     } else {
-        first = aligned(a, scale, threshold).ok_or(Failure::Invalid)?;
+        first = aligned(a, scale, threshold)?;
         &first
     };
     let right = if b.scale == scale && b.zero_threshold == threshold {
         b
     } else {
-        second = aligned(b, scale, threshold).ok_or(Failure::Invalid)?;
+        second = aligned(b, scale, threshold)?;
         &second
     };
-    if scale < MIN_SCALE || scale > MAX_SCALE { return Err(Failure::Invalid); }
     let max_buckets = a.max_buckets;
-    let (count_total, zero_count, sum, min, max) = if subtract {
+    let (count_total, zero_count, sum, bounds) = if subtract {
         // A reset may only become visible after aligning the zero buckets.
-        (a.count_total.checked_sub(b.count_total).ok_or(Failure::Invalid)?,
-            left.zero_count.checked_sub(right.zero_count).ok_or(Failure::Invalid)?,
-            a.sum.get() - b.sum.get(), None, None)
+        (a.count_total.checked_sub(b.count_total).ok_or(SketchError::Reset)?,
+            left.zero_count.checked_sub(right.zero_count).ok_or(SketchError::Reset)?,
+            a.sum.get() - b.sum.get(), None)
     } else {
-        (a.count_total.checked_add(b.count_total).ok_or(Failure::Invalid)?,
-            left.zero_count.checked_add(right.zero_count).ok_or(Failure::Invalid)?,
+        (a.count_total.checked_add(b.count_total).ok_or(SketchError::Overflow)?,
+            left.zero_count.checked_add(right.zero_count).ok_or(SketchError::Overflow)?,
             a.sum.get() + b.sum.get(),
-            merge_bound(a.min, a.count_total, b.min, b.count_total, true),
-            merge_bound(a.max, a.count_total, b.max, b.count_total, false))
+            merge_bounds(a.bounds, a.count_total, b.bounds, b.count_total))
     };
-    let sum = Finite::new(sum).ok_or(Failure::Invalid)?;
-    let positive = join(&left.positive, &right.positive, max_buckets, subtract)?;
-    let negative = join(&left.negative, &right.negative, max_buckets, subtract)?;
-    if positive.len() > max_buckets as usize || negative.len() > max_buckets as usize { return Err(Failure::Invalid); }
-    validate(&positive, scale).ok_or(Failure::Invalid)?;
-    validate(&negative, scale).ok_or(Failure::Invalid)?;
-    Ok(ExpHistogram { scale, max_buckets, zero_threshold: threshold, zero_count, count_total, sum, min, max, positive, negative })
+    let positive = join(&left.positive, &right.positive, max_buckets.get(), subtract)?;
+    let negative = join(&left.negative, &right.negative, max_buckets.get(), subtract)?;
+    if positive.len() > max_buckets.get() as usize || negative.len() > max_buckets.get() as usize { return Err(SketchError::Full); }
+    validate(&positive, scale.get())?;
+    validate(&negative, scale.get())?;
+    let sum = Finite::new(sum).ok_or(SketchError::Overflow)?;
+    let sum = if count_total == 0 { Finite::zero() } else { sum };
+    Ok(ExpHistogram { scale, max_buckets, zero_threshold: threshold, zero_count, count_total, sum, bounds, positive, negative })
 }

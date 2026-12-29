@@ -399,13 +399,23 @@ impl Series {
         let (kind, counted, change) = match &self.last_histogram {
             None => if is_new { (PointKind::Start, Counted::Whole, None) } else { (PointKind::Baseline, Counted::Nothing, None) },
             Some(last) => {
-                let change = match histogram::subtract(value, last) {
-                    Combined::Made(change) => Some(change),
-                    Combined::Decreased => None,
-                    Combined::Failed => return Err(Refusal::Range),
-                };
-                let (kind, counted) = self.judge(start_ms, change.is_none()).ok_or(Refusal::Late)?;
-                (kind, counted, change)
+                // A newer explicit start identifies a fresh lifetime even when
+                // the two snapshots have equal counts and their sums cannot be
+                // subtracted into a valid zero-count delta. Check that marker
+                // before attempting the histogram subtraction.
+                let before = self.judge(start_ms, false).ok_or(Refusal::Late)?;
+                match before {
+                    (PointKind::Reset, Counted::Whole) => (PointKind::Reset, Counted::Whole, None),
+                    _ => {
+                        let change = match histogram::subtract(value, last) {
+                            Combined::Made(change) => Some(change),
+                            Combined::Decreased => None,
+                            Combined::Failed => return Err(Refusal::Range),
+                        };
+                        let (kind, counted) = self.judge(start_ms, change.is_none()).ok_or(Refusal::Late)?;
+                        (kind, counted, change)
+                    }
+                }
             }
         };
         let increase = match counted {

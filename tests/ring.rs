@@ -1,7 +1,7 @@
 use metrics_ring::{
-    Batch, BatchStatus, BucketRun, CounterValue, Event, ExpHistogram, Finite, GaugeValue, HotRing,
-    IngestReport, Labels, Limits, MetricSample, PointKind, SampleValue, Source, StreamKind,
-    Temporality, WireError, ring_cases,
+    Batch, BatchStatus, BucketLimit, BucketRun, CounterValue, Event, ExpHistogram, Finite,
+    GaugeValue, HotRing, IngestReport, Labels, Limits, MetricSample, NonNegativeFinite, PointKind,
+    SampleValue, Scale, Source, StreamKind, Temporality, WireError, ring_cases,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -71,16 +71,18 @@ fn with_threshold(
         .map(|&(offset, count)| BucketRun { offset, count })
         .collect();
     let total = positive.iter().fold(zeros, |n, run| n + run.count);
+    let scale = Scale::new(scale).expect("valid scale");
+    let max_buckets = BucketLimit::new(160).expect("valid capacity");
+    let threshold = NonNegativeFinite::new(threshold).expect("valid threshold");
     ExpHistogram::from_runs(
         scale,
-        160,
-        finite(threshold),
+        max_buckets,
+        threshold,
         zeros,
         &positive,
         &[],
         total,
         finite(sum),
-        None,
         None,
     )
     .expect("histogram")
@@ -953,10 +955,18 @@ fn a_rounded_zero_threshold_does_not_reset_a_cumulative_histogram() {
     // A v2 emitter using exp(-27 * ln(2) / 2) can round below the
     // upper edge of bucket -28, even though it has folded that bucket.
     let edge = f64::from_bits(0x3f16_a09e_667f_3bcb);
-    for (scale, offset, threshold) in [(1, -28, edge), (0, -1075, f64::from_bits(1))] {
+    for (scale, threshold) in [(1, edge), (0, f64::from_bits(1))] {
         let mut f = Fixture::new(wide());
-        let old = histogram(scale, 0, threshold, &[(offset, 3)]);
-        let new = with_threshold(scale, threshold, 4, threshold, &[]);
+        // The exact scale-1 edge is just above the rounded threshold.
+        // Observing it gives the previous snapshot a populated pair of bounds.
+        let sample = if scale == 1 {
+            threshold.next_up()
+        } else {
+            threshold
+        };
+        let mut old = ExpHistogram::new(Scale::new(scale).unwrap(), BucketLimit::new(1).unwrap());
+        old.observe(finite(sample), 3).unwrap();
+        let new = with_threshold(scale, threshold, 4, 3.0 * sample, &[]);
         for value in [old, new] {
             assert_eq!(
                 f.send(NOW, "a", "h", &[], since(1), SampleValue::Histogram(value))
@@ -969,6 +979,28 @@ fn a_rounded_zero_threshold_does_not_reset_a_cumulative_histogram() {
         let increase = f.ring.point_histogram(key, 1).unwrap();
         assert_eq!((increase.count, increase.zero_count), (1, 1));
     }
+}
+
+#[test]
+fn a_new_histogram_start_is_counted_before_subtracting_equal_counts() {
+    let mut f = Fixture::new(wide());
+    let send = |f: &mut Fixture, at, start, sum| {
+        f.send(
+            at,
+            "a",
+            "h",
+            &[],
+            since(start),
+            SampleValue::Histogram(histogram(0, 0, sum, &[(0, 1)])),
+        )
+    };
+    send(&mut f, NOW, 1, 1.5);
+    send(&mut f, NOW + 1, 2, 1.7);
+
+    let key = f.only("a", false, "h");
+    let kinds: Vec<_> = f.counted(key).iter().map(|point| point.0).collect();
+    assert_eq!(kinds, [PointKind::Start, PointKind::Reset]);
+    assert_eq!(f.total(key), 2);
 }
 
 #[test]
@@ -1118,7 +1150,7 @@ fn no_traffic_breaks_a_bound_or_loses_a_delta() {
                     offsets.sort();
                     offsets.dedup();
                     let made: Vec<_> = offsets.into_iter().map(|offset| (offset, 1)).collect();
-                    let value = SampleValue::Histogram(histogram(20, 0, 1.0, &made));
+                    let value = SampleValue::Histogram(histogram(20, 0, made.len() as f64, &made));
                     let temporality = if random.below(2) == 0 {
                         DELTA
                     } else {

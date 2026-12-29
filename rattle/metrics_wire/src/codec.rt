@@ -10,7 +10,9 @@ ghost { from native.List use drop, get_elem? };
 ghost { from Rattle.metrics_sketch.types use exp-BucketRun as BucketRun, exp-ExpHistogram as ExpHistogram };
 ghost { from Rattle.metrics_core.types use scope-Scope as Scope };
 ghost { from Rattle.core.specs.Numbers.Bits use little_endian, big_endian };
-ghost { from Rattle.metrics_core.types use number-Finite as Finite };
+ghost { from Rattle.metrics_core.types use number-Finite as Finite, number-NonNegativeFinite as NonNegativeFinite };
+ghost { from Rattle.metrics_sketch.types use exp-Bounds as Bounds };
+ghost { from Rattle.metrics_sketch.specs use OrderedBounds };
 
 const MAGIC: [u8; 4] = *b"MW01";
 const VERSION: u8 = 3;
@@ -342,25 +344,58 @@ fn get_bound(data: &[u8], at: &mut usize) -> Result<Option<Finite>, WireError>
     }
 }
 
+fn put_bounds(out: &mut Vec<u8>, bounds: Option<Bounds>) -> Result<(), WireError>
+    ensures wrote { result ≡ Ok tt → out.new ≡ out.old ++ specs.bounds bounds }
+    ensures valid { result ≡ Ok tt → specs.IsBounds bounds }
+{
+    match bounds {
+        Some(bounds) => { put_bound(out, Some(bounds.min()))?; put_bound(out, Some(bounds.max())) }
+        None => { put_bound(out, None)?; put_bound(out, None) }
+    }
+}
+
+fn get_bounds(data: &[u8], at: &mut usize) -> Result<Option<Bounds>, WireError>
+    ensures reads {
+        (b : Option Bounds) (rest : List ℕ) → specs.IsBounds b → OrderedBounds b
+        → drop at.old data.now ≡ specs.bounds b ++ rest
+        → (result ≡ Ok b) × (at.new ≡ at.old + length (specs.bounds b)) × (drop at.new data.now ≡ rest)
+    }
+{
+    match (get_bound(data, at)?, get_bound(data, at)?) {
+        (None, None) => Ok(None),
+        (Some(min), Some(max)) => Ok(Some(Bounds::new(min, max).map_err(|_| WireError::Invalid)?)),
+        _ => Err(WireError::Invalid),
+    }
+}
+
+fn get_threshold(data: &[u8], at: &mut usize) -> Result<NonNegativeFinite, WireError>
+    ensures reads {
+        (v : NonNegativeFinite) (rest : List ℕ) → specs.IsFinite v.value → v.value.field-0 < 0x7ff0000000000000
+        → drop at.old data.now ≡ little_endian 8 v.value.field-0 ++ rest
+        → (result ≡ Ok v) × (at.new ≡ at.old + 8) × (drop at.new data.now ≡ rest)
+    }
+{
+    NonNegativeFinite::from_bits(get_finite(data, at)?.bits()).ok_or(WireError::Invalid)
+}
+
 fn put_histogram(out: &mut Vec<u8>, h: &ExpHistogram, budget: &mut DecodeBudget) -> Result<(), WireError>
+    ensures valid { result ≡ Ok tt → specs.IsHistogram h.now }
     ensures wrote {
         result ≡ Ok tt → (out.new ≡ out.old ++ specs.histogram h.now)
           × (budget.new.used ≡ budget.old.used + specs.histogram_cost h.now)
           × (budget.new.used ≤ types.model-MAX_DECODED_BYTES) × (budget.new.points ≡ budget.old.points)
     }
-    ensures valid { result ≡ Ok tt → specs.IsHistogram h.now }
 {
     if !h.is_importable() { return Err(WireError::Invalid); }
     budget.charge_vector(h.positive_len(), 16)?;
     budget.charge_vector(h.negative_len(), 16)?;
-    put_i64(out, h.scale() as i64)?;
-    put_u64(out, h.max_buckets() as u64)?;
-    put_finite(out, h.zero_threshold())?;
+    put_i64(out, h.scale().get() as i64)?;
+    put_u64(out, h.max_buckets().get() as u64)?;
+    put_finite(out, h.zero_threshold().finite())?;
     put_u64(out, h.zero_count())?;
     put_u64(out, h.count())?;
     put_finite(out, h.sum())?;
-    put_bound(out, h.min())?;
-    put_bound(out, h.max())?;
+    put_bounds(out, h.bounds())?;
     put_runs(out, h.positive())?;
     put_runs(out, h.negative())
 }
@@ -375,18 +410,17 @@ fn get_histogram(data: &[u8], at: &mut usize, budget: &mut DecodeBudget) -> Resu
             × (budget.new.used ≡ budget.old.used + specs.histogram_cost h) × (budget.new.points ≡ budget.old.points))
     }
 {
-    let scale = i8::try_from(get_i64(data, at)?).map_err(|_| WireError::Invalid)?;
-    let cap = u16::try_from(get_u64(data, at)?).map_err(|_| WireError::Invalid)?;
-    let threshold = get_finite(data, at)?;
+    let scale = Scale::new(i8::try_from(get_i64(data, at)?).map_err(|_| WireError::Invalid)?).map_err(|_| WireError::Invalid)?;
+    let cap = BucketLimit::new(u16::try_from(get_u64(data, at)?).map_err(|_| WireError::Invalid)?).map_err(|_| WireError::Invalid)?;
+    let threshold = get_threshold(data, at)?;
     let zeros = get_u64(data, at)?;
     let total = get_u64(data, at)?;
     let sum = get_finite(data, at)?;
-    let min = get_bound(data, at)?;
-    let max = get_bound(data, at)?;
+    let bounds = get_bounds(data, at)?;
     let positive = get_runs(data, at, budget)?;
     let negative = get_runs(data, at, budget)?;
-    ExpHistogram::from_owned_runs(scale, cap, threshold, zeros, positive, negative, total, sum, min, max)
-        .ok_or(WireError::Invalid)
+    ExpHistogram::from_owned_runs(scale, cap, threshold, zeros, positive, negative, total, sum, bounds)
+        .map_err(|_| WireError::Invalid)
 }
 
 fn put_temporality(out: &mut Vec<u8>, value: Temporality) -> Result<(), WireError>

@@ -1,15 +1,28 @@
-use metrics_sketch::{BucketRun, ExpHistogram, Finite, bucket_index};
+use metrics_sketch::{
+    Bounds, BucketLimit, BucketRun, ExpHistogram, Finite, NonNegativeFinite, Scale, SketchError,
+    bucket_index,
+};
 
 fn finite(value: f64) -> Finite {
     Finite::new(value).expect("the test input is finite")
 }
 
 fn make_histogram(scale: i8, max_buckets: u16) -> ExpHistogram {
-    ExpHistogram::new(scale, max_buckets)
+    ExpHistogram::new(
+        Scale::new(scale).unwrap(),
+        BucketLimit::new(max_buckets).unwrap(),
+    )
+}
+
+fn index(value: Finite, scale: i8) -> i32 {
+    bucket_index(value, Scale::new(scale).unwrap())
+}
+
+fn nn(value: f64) -> NonNegativeFinite {
+    NonNegativeFinite::new(value).expect("non-negative finite")
 }
 
 fn reference_index(value: f64, scale: i8) -> i32 {
-    let scale = scale.clamp(-4, 20);
     let factor = 2f64.powi(i32::from(scale.max(0)));
     if scale >= 0 {
         (value.log2() * factor).ceil() as i32 - 1
@@ -28,9 +41,9 @@ fn accepts_only_finite_observations() {
 #[test]
 fn matches_exponential_bucket_index_reference() {
     let values = [0.05, 0.1, 0.25, 0.5, 1.0, 1.1, 1.3, 1.5, 2.0, 5.0];
-    for scale in [-5, -4, -2, 0, 4, 8, 21] {
+    for scale in [-4, -2, 0, 4, 8] {
         for value in values {
-            let got = bucket_index(finite(value), scale);
+            let got = index(finite(value), scale);
             let expected = reference_index(value, scale);
             assert!(
                 got == expected,
@@ -43,13 +56,17 @@ fn matches_exponential_bucket_index_reference() {
 #[test]
 fn merge_aligns_scales_before_consuming_incoming_buckets() {
     let mut left = make_histogram(4, 160);
-    assert!(left.observe(finite(0.05), 1));
-    assert!(left.observe(finite(5.0), 1));
+    assert!(left.observe(finite(0.05), 1).is_ok());
+    assert!(left.observe(finite(5.0), 1).is_ok());
     let mut right = make_histogram(4, 160);
-    assert!(right.observe(finite(100.0), 1));
-    assert!(right.observe(finite(1000.0), 1));
-    assert!(left.merge(&right));
-    let maximum = left.quantile(finite(1.0)).expect("merged maximum").get();
+    assert!(right.observe(finite(100.0), 1).is_ok());
+    assert!(right.observe(finite(1000.0), 1).is_ok());
+    assert!(left.merge(&right).is_ok());
+    let maximum = left
+        .quantile(finite(1.0))
+        .expect("merged maximum")
+        .expect("non-empty")
+        .get();
     assert!(
         maximum > 900.0 && maximum < 1100.0,
         "merged maximum {maximum}"
@@ -61,7 +78,7 @@ fn lag_edges_keep_counts_and_bound_memory() {
     let mut histogram = make_histogram(8, 160);
     for step in 0..4000u64 {
         let value = 0.05 + (step % 1000) as f64 * 0.00495;
-        assert!(histogram.observe(finite(value), 1));
+        assert!(histogram.observe(finite(value), 1).is_ok());
         assert_eq!(
             histogram.count(),
             histogram.positive_count() + histogram.negative_count() + histogram.zero_count()
@@ -79,14 +96,15 @@ fn exact_quantile(mut values: Vec<f64>, q: f64) -> f64 {
 fn assert_distribution(values: Vec<f64>) {
     let mut histogram = make_histogram(12, 160);
     for value in &values {
-        assert!(histogram.observe(finite(*value), 1));
+        assert!(histogram.observe(finite(*value), 1).is_ok());
     }
     let mut previous = f64::NEG_INFINITY;
     for q in [0.5, 0.9, 0.99, 0.999] {
         let expected = exact_quantile(values.clone(), q);
         let got = histogram
             .quantile(finite(q))
-            .expect("non-empty histogram")
+            .expect("valid rank")
+            .expect("non-empty")
             .get();
         let relative = (got - expected).abs() / expected.max(f64::MIN_POSITIVE);
         assert!(
@@ -137,13 +155,13 @@ fn quantiles_hold_for_log_normal_bimodal_and_heavy_tail_inputs() {
 #[test]
 fn merge_and_delta_conserve_the_interval() {
     let mut previous = make_histogram(8, 160);
-    assert!(previous.observe(finite(0.05), 2));
-    assert!(previous.observe(finite(-0.1), 3));
+    assert!(previous.observe(finite(0.05), 2).is_ok());
+    assert!(previous.observe(finite(-0.1), 3).is_ok());
     let mut current = make_histogram(8, 160);
-    assert!(current.observe(finite(0.05), 2));
-    assert!(current.observe(finite(-0.1), 3));
-    assert!(current.observe(finite(1.0), 4));
-    assert!(current.observe(finite(5.0), 5));
+    assert!(current.observe(finite(0.05), 2).is_ok());
+    assert!(current.observe(finite(-0.1), 3).is_ok());
+    assert!(current.observe(finite(1.0), 4).is_ok());
+    assert!(current.observe(finite(5.0), 5).is_ok());
     let delta = current.sub_delta(&previous).expect("no reset or underflow");
     assert_eq!(delta.count(), 9);
     assert_eq!(
@@ -152,35 +170,43 @@ fn merge_and_delta_conserve_the_interval() {
     );
 
     let mut merged = make_histogram(8, 160);
-    assert!(merged.merge(&previous));
-    assert!(merged.merge(&delta));
+    assert!(merged.merge(&previous).is_ok());
+    assert!(merged.merge(&delta).is_ok());
     assert_eq!(merged.count(), current.count());
 }
 
 #[test]
 fn delta_rejects_counter_resets_and_bucket_underflow() {
     let mut previous = make_histogram(8, 160);
-    assert!(previous.observe(finite(1.0), 3));
+    assert!(previous.observe(finite(1.0), 3).is_ok());
     let mut reset = make_histogram(8, 160);
-    assert!(reset.observe(finite(1.0), 1));
-    assert!(reset.sub_delta(&previous).is_none());
+    assert!(reset.observe(finite(1.0), 1).is_ok());
+    assert_eq!(reset.sub_delta(&previous).err(), Some(SketchError::Reset));
 
     let mut current = make_histogram(8, 160);
-    assert!(current.observe(finite(1.0), 2));
-    assert!(current.sub_delta(&previous).is_none());
+    current.observe(finite(1.0), 2).unwrap();
+    current.observe(finite(2.0), 2).unwrap();
+    assert_eq!(current.sub_delta(&previous).err(), Some(SketchError::Reset));
 }
 
 #[test]
 fn unknown_delta_bounds_stay_unknown_when_observing_more_data() {
     let empty = make_histogram(8, 160);
     let mut cumulative = make_histogram(8, 160);
-    assert!(cumulative.observe(finite(100.0), 1));
+    assert!(cumulative.observe(finite(100.0), 1).is_ok());
     let mut delta = cumulative.sub_delta(&empty).expect("delta from empty");
     assert!(delta.min().is_none());
     assert!(delta.max().is_none());
-    assert!(delta.observe(finite(1.0), 1));
+    assert!(delta.observe(finite(1.0), 1).is_ok());
     assert!(delta.max().is_none());
-    assert!(delta.quantile(finite(1.0)).expect("quantile").get() > 50.0);
+    assert!(
+        delta
+            .quantile(finite(1.0))
+            .expect("quantile")
+            .expect("non-empty")
+            .get()
+            > 50.0
+    );
 }
 
 fn import(
@@ -191,17 +217,17 @@ fn import(
     count: u64,
 ) -> Option<ExpHistogram> {
     ExpHistogram::from_runs(
-        scale,
-        160,
-        finite(0.0),
+        Scale::new(scale).unwrap(),
+        BucketLimit::new(160).unwrap(),
+        nn(0.0),
         zeros,
         positive,
         negative,
         count,
         finite(0.0),
         None,
-        None,
     )
+    .ok()
 }
 
 fn from_counts(
@@ -246,29 +272,17 @@ fn runs(h: &ExpHistogram, negative: bool) -> Vec<(i32, u64)> {
 
 #[test]
 fn import_checks_structure_and_representable_domain() {
-    for (scale, cap, threshold) in [
-        (-5, 160, 0.),
-        (21, 160, 0.),
-        (0, 0, 0.),
-        (0, 161, 0.),
-        (8, 160, -1.),
-    ] {
-        assert!(
-            ExpHistogram::from_runs(
-                scale,
-                cap,
-                finite(threshold),
-                0,
-                &[],
-                &[],
-                0,
-                finite(0.),
-                None,
-                None
-            )
-            .is_none()
+    for scale in [i8::MIN, -5, 21, i8::MAX] {
+        assert_eq!(Scale::new(scale).err(), Some(SketchError::InvalidScale));
+    }
+    for cap in [0, 161, u16::MAX] {
+        assert_eq!(
+            BucketLimit::new(cap).err(),
+            Some(SketchError::InvalidCapacity)
         );
     }
+    assert!(NonNegativeFinite::new(-1.).is_none());
+    assert_eq!(nn(-0.).get().to_bits(), 0);
     let run = |offset| BucketRun { offset, count: 1 };
     for bad in [
         vec![run(1), run(1)],
@@ -305,23 +319,38 @@ fn import_checks_structure_and_representable_domain() {
 fn spread_costs_only_occupied_runs_and_capacity_failures_are_atomic() {
     let mut h = make_histogram(20, 2);
     for value in [f64::from_bits(1), f64::MAX] {
-        assert!(h.observe(finite(value), 1));
+        assert!(h.observe(finite(value), 1).is_ok());
     }
-    assert_eq!((h.scale(), h.positive_len()), (20, 2));
+    assert_eq!((h.scale().get(), h.positive_len()), (20, 2));
     let before = runs(&h, false);
-    assert!(!h.observe(finite(1.), 1));
-    assert_eq!((h.scale(), h.count(), runs(&h, false)), (20, 2, before));
-    assert!(!h.observe(finite(f64::MAX), 1));
-    assert!(h.downscale(-4));
+    assert_eq!(h.observe(finite(1.), 1).err(), Some(SketchError::Full));
+    assert_eq!(
+        (h.scale().get(), h.count(), runs(&h, false)),
+        (20, 2, before)
+    );
+    assert_eq!(
+        h.observe(finite(f64::MAX), 1).err(),
+        Some(SketchError::Overflow)
+    );
+    assert!(h.downscale(Scale::new(-4).unwrap()).is_ok());
     assert_eq!(runs(&h, false), [(-68, 1), (63, 1)]);
-    assert!(!h.downscale(-5));
-    assert!(!h.downscale(0));
+    assert_eq!(
+        h.downscale(Scale::new(0).unwrap()).err(),
+        Some(SketchError::InvalidScale)
+    );
     let mut mixed = make_histogram(0, 1);
-    assert!(mixed.observe(finite(-0.001), 1));
-    assert!(mixed.observe(finite(0.5), 1));
-    assert!(!mixed.observe(finite(1e9), 1));
-    assert_eq!((mixed.scale(), mixed.count()), (0, 2));
-    assert!(mixed.quantile(finite(0.)).unwrap().get() < -0.0005);
+    assert!(mixed.observe(finite(-0.001), 1).is_ok());
+    assert!(mixed.observe(finite(0.5), 1).is_ok());
+    assert_eq!(mixed.observe(finite(1e9), 1).err(), Some(SketchError::Full));
+    assert_eq!((mixed.scale().get(), mixed.count()), (0, 2));
+    assert!(
+        mixed
+            .quantile(finite(0.))
+            .unwrap()
+            .expect("non-empty")
+            .get()
+            < -0.0005
+    );
 }
 
 #[test]
@@ -331,34 +360,41 @@ fn subnormals_are_not_zero_after_merge_in_either_order() {
         for scale in [-4, 0, 1, 8, 20] {
             for bits in 1..=4 {
                 let value = sign * f64::from_bits(bits);
-                let index = reference_index(value.abs(), scale);
-                assert_eq!(bucket_index(finite(value), scale), index);
+                let bucket = reference_index(value.abs(), scale);
+                assert_eq!(index(finite(value), scale), bucket);
                 let mut h = make_histogram(scale, 160);
-                assert!(h.observe(finite(value), 1));
-                assert!(h.fold_zero(finite(-0.0)));
+                assert!(h.observe(finite(value), 1).is_ok());
+                assert!(h.fold_zero(nn(-0.0)).is_ok());
                 let mut empty = make_histogram(-4, 160);
-                assert!(h.merge(&empty));
-                assert!(empty.merge(&h));
+                assert!(h.merge(&empty).is_ok());
+                assert!(empty.merge(&h).is_ok());
                 for got in [&h, &empty] {
-                    assert_eq!((got.scale(), got.zero_count()), (scale, 0));
-                    assert_eq!(runs(got, sign < 0.), [(index, 1)]);
+                    assert_eq!((got.scale().get(), got.zero_count()), (scale, 0));
+                    assert_eq!(runs(got, sign < 0.), [(bucket, 1)]);
                     assert_eq!(
-                        got.quantile(finite(0.5)).unwrap().get().to_bits(),
+                        got.quantile(finite(0.5))
+                            .unwrap()
+                            .expect("non-empty")
+                            .get()
+                            .to_bits(),
                         value.to_bits()
                     );
                     assert_eq!(got.sub_delta(&h).unwrap().count(), 0);
                 }
                 let mut threshold = make_histogram(scale, 160);
-                assert!(threshold.fold_zero(finite(tiny)));
-                assert!(threshold.merge(&h));
-                assert!(h.fold_zero(finite(tiny)));
+                assert!(threshold.fold_zero(nn(tiny)).is_ok());
+                assert!(threshold.merge(&h).is_ok());
+                assert!(h.fold_zero(nn(tiny)).is_ok());
                 // Coarse buckets can also contain values above the threshold.
-                let folded = u64::from(index < reference_index(2. * tiny, scale));
+                let folded = u64::from(bucket < reference_index(2. * tiny, scale));
                 for got in [&h, &threshold] {
                     assert_eq!(got.zero_count(), folded);
                     assert_eq!(got.negative_count() + got.positive_count(), 1 - folded);
                 }
-                assert!(!h.fold_zero(finite(0.)));
+                assert_eq!(
+                    h.fold_zero(nn(0.)).err(),
+                    Some(SketchError::InvalidThreshold)
+                );
             }
         }
     }
@@ -370,40 +406,40 @@ fn threshold_edges_and_delta_resets_are_exact() {
     let mut h = make_histogram(8, 160);
     for bits in 1..=4 {
         for sign in [-1., 1.] {
-            assert!(h.observe(finite(sign * f64::from_bits(bits)), 1));
+            assert!(h.observe(finite(sign * f64::from_bits(bits)), 1).is_ok());
         }
     }
     let mut old = make_histogram(0, 160);
     for sign in [-1., 1.] {
-        assert!(old.observe(finite(sign * tiny), 1));
+        assert!(old.observe(finite(sign * tiny), 1).is_ok());
     }
-    assert!(h.downscale(0));
+    assert!(h.downscale(Scale::new(0).unwrap()).is_ok());
     assert_eq!(runs(&h, false), [(-1075, 1), (-1074, 1), (-1073, 2)]);
     let delta = h.sub_delta(&old).unwrap();
     for negative in [false, true] {
         assert_eq!(runs(&delta, negative), [(-1074, 1), (-1073, 2)]);
     }
-    assert!(h.fold_zero(finite(3. * tiny)));
+    assert!(h.fold_zero(nn(3. * tiny)).is_ok());
     assert_eq!(h.zero_count(), 4);
-    assert!(h.fold_zero(finite(4. * tiny)));
+    assert!(h.fold_zero(nn(4. * tiny)).is_ok());
     assert_eq!(h.zero_count(), 8);
     // The pre-alignment test must not lose a reset hidden by folding.
     let mut zeros = make_histogram(0, 160);
-    assert!(zeros.fold_zero(finite(tiny)));
-    assert!(zeros.observe(finite(0.), 1));
-    assert!(old.sub_delta(&zeros).is_none());
+    assert!(zeros.fold_zero(nn(tiny)).is_ok());
+    assert!(zeros.observe(finite(0.), 1).is_ok());
+    assert_eq!(old.sub_delta(&zeros).err(), Some(SketchError::Reset));
     // Both raw zero counts are zero, but aligning the old buckets underflows.
     let mut current = make_histogram(0, 160);
-    assert!(current.fold_zero(finite(tiny)));
-    assert!(current.observe(finite(1.), 2));
-    assert!(current.sub_delta(&old).is_none());
+    assert!(current.fold_zero(nn(tiny)).is_ok());
+    assert!(current.observe(finite(1.), 2).is_ok());
+    assert_eq!(current.sub_delta(&old).err(), Some(SketchError::Reset));
     let mut near = make_histogram(20, 160);
-    assert!(near.observe(finite(1.), 1));
-    assert!(near.observe(finite(1.0f64.next_up()), 2));
+    assert!(near.observe(finite(1.), 1).is_ok());
+    assert!(near.observe(finite(1.0f64.next_up()), 2).is_ok());
     assert_eq!(runs(&near, false), [(-1, 1), (0, 2)]);
-    assert!(near.fold_zero(finite(1.0f64.next_down())));
+    assert!(near.fold_zero(nn(1.0f64.next_down())).is_ok());
     assert_eq!(near.zero_count(), 0);
-    assert!(near.fold_zero(finite(1.)));
+    assert!(near.fold_zero(nn(1.)).is_ok());
     assert_eq!(near.zero_count(), 1);
 }
 #[test]
@@ -420,7 +456,10 @@ fn imported_counts_must_add_up_without_saturation() {
     }
     let mut full = from_counts(0, &[limit - 2], &[1], 1, limit).unwrap();
     assert_eq!(full.positive_count(), limit - 2);
-    assert!(!full.observe(finite(1.0), 1));
+    assert_eq!(
+        full.observe(finite(1.0), 1).err(),
+        Some(SketchError::Overflow)
+    );
     assert_eq!(full.count(), limit);
 }
 
@@ -443,7 +482,11 @@ fn weighted_ranks_cross_empty_buckets_and_zero_in_order() {
     .into_iter()
     .enumerate()
     {
-        let got = h.quantile(finite(rank as f64 / 8.0)).unwrap().get();
+        let got = h
+            .quantile(finite(rank as f64 / 8.0))
+            .unwrap()
+            .expect("non-empty")
+            .get();
         assert!((low..=high).contains(&got), "rank {rank} gave {got}");
         assert!(got >= previous);
         previous = got;
@@ -454,14 +497,17 @@ fn weighted_ranks_cross_empty_buckets_and_zero_in_order() {
 fn folding_can_transfer_the_last_available_count_to_zero() {
     let mut full = from_counts(-1, &[u64::MAX - 3], &[2], 1, u64::MAX).unwrap();
     let mut threshold = make_histogram(0, 160);
-    assert!(threshold.fold_zero(finite(1.0)));
-    assert!(full.merge(&threshold));
+    assert!(threshold.fold_zero(nn(1.0)).is_ok());
+    assert!(full.merge(&threshold).is_ok());
     assert_eq!(full.zero_count(), u64::MAX);
     assert_eq!(full.positive_len() + full.negative_len(), 0);
     let current = from_counts(-1, &[1], &[], 0, 1).unwrap();
-    assert!(threshold.observe(finite(0.), 1));
-    assert!(current.sub_delta(&threshold).is_none());
-    assert!(threshold.sub_delta(&current).is_some());
+    assert!(threshold.observe(finite(0.), 1).is_ok());
+    assert_eq!(
+        current.sub_delta(&threshold).err(),
+        Some(SketchError::Reset)
+    );
+    assert!(threshold.sub_delta(&current).is_ok());
 }
 
 #[test]
@@ -473,20 +519,22 @@ fn shifts_and_folds_match_rebinning_the_original_observations() {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
         let x = (seed >> 11) as f64 / (1u64 << 53) as f64 * 2. - 1.;
         let weight = i % 11 + 1;
-        assert!(h.observe(finite(x), weight));
+        assert!(h.observe(finite(x), weight).is_ok());
         observations.push((x, weight));
         for negative in [true, false] {
             let mut want = std::collections::BTreeMap::new();
             for &(x, count) in &observations {
                 if x != 0. && (x < 0.) == negative {
-                    *want.entry(reference_index(x.abs(), h.scale())).or_default() += count;
+                    *want
+                        .entry(reference_index(x.abs(), h.scale().get()))
+                        .or_default() += count;
                 }
             }
-            assert!(want.len() <= usize::from(h.max_buckets()));
+            assert!(want.len() <= usize::from(h.max_buckets().get()));
             assert_eq!(runs(&h, negative), want.into_iter().collect::<Vec<_>>());
         }
     }
-    assert!(h.scale() < 6);
+    assert!(h.scale().get() < 6);
 }
 
 #[test]
@@ -499,12 +547,12 @@ fn fractional_boundaries_do_not_round_across_adjacent_floats() {
     ] {
         let low = f64::from_bits(below);
         let high = f64::from_bits(below + 1);
-        assert_eq!(bucket_index(finite(low), scale), i - 1);
-        assert_eq!(bucket_index(finite(high), scale), i);
+        assert_eq!(index(finite(low), scale), i - 1);
+        assert_eq!(index(finite(high), scale), i);
         let mut h = make_histogram(scale, 160);
-        assert!(h.observe(finite(low), 1));
-        assert!(h.observe(finite(high), 1));
-        assert!(h.fold_zero(finite(low)));
+        assert!(h.observe(finite(low), 1).is_ok());
+        assert!(h.observe(finite(high), 1).is_ok());
+        assert!(h.fold_zero(nn(low)).is_ok());
         assert_eq!(h.zero_count(), 1);
         assert_eq!(runs(&h, false), [(i, 1)]);
     }
@@ -514,10 +562,16 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 struct AllocationCounter;
-thread_local! { static ALLOCATIONS: Cell<usize> = const { Cell::new(0) }; }
+thread_local! {
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+    static FAIL_NEXT: Cell<bool> = const { Cell::new(false) };
+}
 
 unsafe impl GlobalAlloc for AllocationCounter {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if FAIL_NEXT.try_with(|n| n.replace(false)).unwrap_or(false) {
+            return std::ptr::null_mut();
+        }
         let _ = ALLOCATIONS.try_with(|n| n.set(n.get() + 1));
         unsafe { System.alloc(layout) }
     }
@@ -533,14 +587,14 @@ static ALLOCATOR: AllocationCounter = AllocationCounter;
 #[test]
 fn empty_and_existing_runs_do_not_allocate() {
     let before = ALLOCATIONS.get();
-    let mut h = std::hint::black_box(ExpHistogram::new(8, 160));
-    assert!(h.observe(finite(0.), 1));
+    let mut h = std::hint::black_box(make_histogram(8, 160));
+    assert!(h.observe(finite(0.), 1).is_ok());
     assert_eq!(ALLOCATIONS.get(), before);
-    assert!(h.observe(finite(1.), 1));
-    assert!(h.observe(finite(-1.), 1));
+    assert!(h.observe(finite(1.), 1).is_ok());
+    assert!(h.observe(finite(-1.), 1).is_ok());
     let before = ALLOCATIONS.get();
-    assert!(h.observe(finite(1.), 2));
-    assert!(h.observe(finite(-1.), 3));
+    assert!(h.observe(finite(1.), 2).is_ok());
+    assert!(h.observe(finite(-1.), 3).is_ok());
     assert_eq!(ALLOCATIONS.get(), before);
     assert_eq!(
         (h.positive_count(), h.negative_count(), h.zero_count()),
@@ -549,20 +603,12 @@ fn empty_and_existing_runs_do_not_allocate() {
 }
 
 #[test]
-fn bucket_index_contract_covers_clamped_scale_and_signed_bits() {
+fn bucket_index_contract_covers_valid_scale_and_signed_bits() {
     let tiny = f64::from_bits(1);
     let largest = f64::from_bits(0x7fefffffffffffff);
     for value in [tiny, 1.0, largest] {
-        for scale in [-100, -4, 0, 20, 100] {
-            let clamped = scale.clamp(-4, 20);
-            assert_eq!(
-                bucket_index(finite(value), scale),
-                bucket_index(finite(value), clamped)
-            );
-            assert_eq!(
-                bucket_index(finite(-value), scale),
-                bucket_index(finite(value), scale)
-            );
+        for scale in [-4, 0, 20] {
+            assert_eq!(index(finite(-value), scale), index(finite(value), scale));
         }
     }
 }
@@ -578,8 +624,20 @@ fn quantile_clamps_exact_power_before_polynomial_rounding() {
     let high = import(0, &[run], &[], 0, count).unwrap();
     // The last midpoint is 1 - 2^-53. Its exact power is greater than
     // MAX_FINITE because 2^-d > 1 - d for d > 0.
-    assert_eq!(high.quantile(finite(1.0)).unwrap().get(), f64::MAX);
-    assert!(high.quantile(finite(0.5)).unwrap().get() < f64::MAX);
+    assert_eq!(
+        high.quantile(finite(1.0))
+            .unwrap()
+            .expect("non-empty")
+            .get(),
+        f64::MAX
+    );
+    assert!(
+        high.quantile(finite(0.5))
+            .unwrap()
+            .expect("non-empty")
+            .get()
+            < f64::MAX
+    );
     let low = import(
         0,
         &[BucketRun {
@@ -591,5 +649,149 @@ fn quantile_clamps_exact_power_before_polynomial_rounding() {
         1,
     )
     .unwrap();
-    assert_eq!(low.quantile(finite(0.5)).unwrap().get().to_bits(), 1);
+    assert_eq!(
+        low.quantile(finite(0.5))
+            .unwrap()
+            .expect("non-empty")
+            .get()
+            .to_bits(),
+        1
+    );
+}
+
+#[test]
+fn allocation_refusals_do_not_mutate_or_reset() {
+    let mut h = make_histogram(0, 160);
+    h.observe(finite(1.), 2).unwrap();
+    let empty = make_histogram(0, 160);
+    FAIL_NEXT.set(true);
+    let result = h.sub_delta(&empty);
+    assert_eq!(result.err(), Some(SketchError::Allocation));
+    FAIL_NEXT.set(true);
+    let result = h.observe(finite(2.), 1);
+    assert_eq!(result, Err(SketchError::Allocation));
+    assert_eq!(runs(&h, false), [(-1, 2)]);
+    assert_eq!((h.count(), h.sum().get()), (2, 2.));
+    assert_eq!(h.max().unwrap().get(), 1.);
+}
+
+#[test]
+fn signed_envelope_includes_zero_and_the_nearest_opposite_run() {
+    let make = |p: &[BucketRun], n: &[BucketRun], z, sum, extrema: Option<(f64, f64)>| {
+        let total = (p.len() + n.len()) as u64 + z;
+        ExpHistogram::from_runs(
+            Scale::new(0).unwrap(),
+            BucketLimit::new(160).unwrap(),
+            nn(0.25),
+            z,
+            p,
+            n,
+            total,
+            finite(sum),
+            extrema.map(|(lo, hi)| Bounds::new(finite(lo), finite(hi)).unwrap()),
+        )
+    };
+    assert_eq!(
+        Bounds::new(finite(2.), finite(1.)).err(),
+        Some(SketchError::InvalidBounds)
+    );
+    assert_eq!(
+        make(&[], &[], 0, -0., None).unwrap().sum().get().to_bits(),
+        0
+    );
+    assert_eq!(
+        make(&[], &[], 0, 1., None).err(),
+        Some(SketchError::InvalidBounds)
+    );
+    assert_eq!(
+        make(&[], &[], 0, 0., Some((0., 0.))).err(),
+        Some(SketchError::InvalidBounds)
+    );
+    let side = [
+        BucketRun {
+            offset: -1,
+            count: 1,
+        },
+        BucketRun {
+            offset: 2,
+            count: 1,
+        },
+    ];
+    for (positive, negative, zeros, good, bad) in [
+        (&side[..], &[][..], 0, (1., 8.), (2., 8.)),
+        (&[], &side, 0, (-8., -1.), (-8., -2.)),
+        (&side, &side, 0, (-8., 8.), (-4., 8.)),
+        (&side, &side, 0, (-8., 8.), (-8., 16.)),
+        (&side, &[], 1, (-0.25, 8.), (1., 8.)),
+        (&[], &side, 1, (-8., 0.25), (-8., -1.)),
+        (&[], &[], 2, (-0.25, 0.25), (-0.5, 0.25)),
+    ] {
+        let h = make(positive, negative, zeros, 0., Some(good)).unwrap();
+        assert!(h.is_importable());
+        assert_eq!(
+            make(positive, negative, zeros, 0., Some(bad)).err(),
+            Some(SketchError::InvalidBounds)
+        );
+    }
+}
+
+#[test]
+fn invalid_ranks_and_overflow_are_distinct_from_empty_and_reset() {
+    let empty = make_histogram(0, 160);
+    assert!(empty.quantile(finite(0.5)).unwrap().is_none());
+    for q in [-0.01, 1.01] {
+        assert_eq!(
+            empty.quantile(finite(q)).err(),
+            Some(SketchError::InvalidQuantile)
+        );
+    }
+    let snapshot = |count, sum| {
+        ExpHistogram::from_runs(
+            Scale::new(0).unwrap(),
+            BucketLimit::new(160).unwrap(),
+            nn(0.),
+            count,
+            &[],
+            &[],
+            count,
+            finite(sum),
+            None,
+        )
+        .unwrap()
+    };
+    let current = snapshot(2, f64::MAX);
+    let previous = snapshot(1, f64::MIN);
+    assert_eq!(
+        current.sub_delta(&previous).err(),
+        Some(SketchError::Overflow)
+    );
+    assert_eq!(previous.sub_delta(&current).err(), Some(SketchError::Reset));
+    assert_eq!(current.sub_delta(&snapshot(2, 0.)).err(), None);
+    let zero = current.sub_delta(&snapshot(2, 0.)).unwrap();
+    assert_eq!((zero.count(), zero.sum().get().to_bits()), (0, 0));
+    let oversized = [
+        BucketRun {
+            offset: -1,
+            count: u64::MAX,
+        },
+        BucketRun {
+            offset: 1,
+            count: 1,
+        },
+    ];
+    assert_eq!(
+        ExpHistogram::from_runs(
+            Scale::new(0).unwrap(),
+            BucketLimit::new(160).unwrap(),
+            nn(0.),
+            0,
+            &oversized,
+            &[],
+            0,
+            finite(0.),
+            None
+        )
+        .err(),
+        Some(SketchError::Overflow)
+    );
 }

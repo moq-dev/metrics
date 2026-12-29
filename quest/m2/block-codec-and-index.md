@@ -25,10 +25,6 @@ Non-goals: multi-block compaction scheduling (`/quest/m2/compaction-and-rollups.
   - Prove `#![never_panics]`, bounds safety, termination on arbitrary corrupted bytes, fail-closed `specs/Allows.antt` (`("", no_more)` default with `fallible_allocations` on decode/encode), and write/read round-trip theorems (`decode(encode(series_chunks)) == Ok(series_chunks)`, modeled on `rattle/moq_archive`) using `impl Model`, `bytes`/`joining`/`signed` stdlib rulesets, and `#[cold]` on malformed-input paths (plus `native.Bool.eq_of_all_below` wherever finite tag/lookup tables exist).
   - Benchmark compression ratio (bytes/sample) and scan throughput against synthetic 1s fleet & high-cardinality per-broadcast workloads (target <= 2 bytes/sample for steady counters/gauges).
 
-## Required
-
-- [Make metrics_sketch fail-closed with typed errors, bounds, and extrema checks](/quest/m0/sketch-fail-closed-errors-and-bounds.md) - supplies hardened sparse `ExpHistogram` with `Scale`, `BucketLimit`, and validated `Bounds`
-
 ## Related
 
 - [Enforce typed series groups, non-negative counters, and strict schema in metrics_wire](/quest/m0/wire-typed-series-and-strict-schema.md) - aligns wire `SeriesKind` and event schemas with Tier 2 block chunks

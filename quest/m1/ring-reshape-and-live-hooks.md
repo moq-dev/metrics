@@ -40,7 +40,6 @@ Decided 2026-12-28 (afk, /quest-afk):
 ## Required
 
 - [Enforce typed series groups, non-negative counters, and strict schema in metrics_wire](/quest/m0/wire-typed-series-and-strict-schema.md) - supplies typed v4 `SeriesGroup`s and hardened `ExpHistogram`
-- [Make metrics_sketch fail-closed with typed errors, bounds, and extrema checks](/quest/m0/sketch-fail-closed-errors-and-bounds.md) - supplies `SketchError::Reset` vs `Overflow`/`Full`/`Allocation` needed to delete `histogram.rt` safely
 
 ## Related
 

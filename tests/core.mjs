@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { load as loadGC } from "../.tmp/js/index.mjs";
-import { load as loadLLVM } from "../.tmp/wasm32/index.mjs";
+import { load as loadGC } from "../.tmp/crates/metrics_core/js/index.mjs";
+import { load as loadLLVM } from "../.tmp/crates/metrics_core/wasm32/index.mjs";
 
 for (const load of [loadGC, loadLLVM]) {
 	const api = await load();

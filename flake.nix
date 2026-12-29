@@ -56,6 +56,7 @@
             packages = [
               pkgs.rust-bin.stable.latest.rustfmt
               pkgs.just
+              pkgs.nodejs_24
             ];
           };
 

@@ -13,8 +13,9 @@ Non-goals: hand-maintained TypeScript reimplementations of codecs, histograms, o
 - **Rust emitter & consumer (`rs/moq-metrics-client/`):**
   - Wrap `mir2rs`-generated `metrics_wire`, `metrics_sketch`, and `metrics_query` behind an ergonomic Rust registry API (`counter()`, `gauge()`, `histogram()`, `event()`, scoped handles) that batches and pushes via `kixel-net` `PUBLISH` on a configurable tick (default 1s) without blocking hot media/request threads.
   - Provide typed query subscription streams over `moq-net` / `kixel-net` returning stitched historical + live frames.
-- **Browser / Node / Bun WASM SDK (`js/metrics/` via `snek js`):**
-  - Compile `metrics_wire`, `metrics_sketch`, `metrics_query`, and `metrics_live`'s frame decoder into one small `wasm32` module via `mir2llvm`. The bootstrap pin uses `mir2llvm-web` for this. Use `snek js` once the pin includes [the wasm32 backend](https://github.com/kixel-ai/rattle2/issues/568).
+- **Browser / Node / Bun WASM SDK (`rattle/metrics_sdk/` + `js/metrics/` via `snek js`):**
+  - Wrap `metrics_core`, `metrics_wire`, `metrics_sketch`, `metrics_query`, and `metrics_live`'s frame decoder inside one thin `rattle/metrics_sdk` facade crate compiled into a single small `wasm32` module via `mir2llvm` (using `mir2llvm-web` until the pin includes [the wasm32 backend](https://github.com/kixel-ai/rattle2/issues/568)).
+  - Exchange **flat columnar typed-array buffers** across the JS↔WASM boundary (header offsets + contiguous numeric `Float64Array`/`BigInt64Array` columns + one UTF-8 string table per frame) rather than fine-grained per-field opaque handle getters, so decoding a 1,000-row live tick takes **1 WASM call + 1 `TextDecoder.decode`** with zero per-field `Symbol.dispose()` boilerplate.
   - Expose a clean TypeScript API accepting any `@moq/net` connection/origin: `client.query("metrics('...') | rate(10s) | sum by (region)")` returns an async iterable / reactive signal of stitched history + 1s live updates, plus client-side quantile/delta helpers.
 - **Verification:**
   - Verify bit-for-bit parity between native Rattle, `mir2rs` Rust, and `wasm32` (Node, Bun, headless Chromium) across recorded wire frames, exponential histogram quantiles, and canonical query track names.

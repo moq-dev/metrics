@@ -13,14 +13,16 @@ Traditional observability splits live telemetry and historical TSDBs into separa
 `moq-dev/metrics` unifies all three over Media over QUIC:
 
 - **Push-in (`kixel-net` `PUBLISH`):** Emitters push compact binary columnar batches (`Counter`, `Gauge`, `ExponentialHistogram`, and structured `Event`s) with zero route-table overhead, relay-verified `Metadata` (node/region/scope), and built-in backpressure (`PUBLISH_UPDATE`). Supports direct point-to-point pushes as well as multi-hop relay fan-in, plus Prometheus Remote Write 2.0, OTLP/HTTP, and `/metrics` scrape adapters.
-- **3-tier streaming-first engine:**
-  1. **Tier 1 (Live RAM):** Bounded per-series hot rings and incremental materialized views (`O(1)` folds for invertible aggregates, ordered indexes for `topk`/`min`/`max`, merged exponential histograms) with proven per-prefix cardinality ceilings.
+- **3-tier streaming-first engine (design):**
+  1. **Tier 1 (Live RAM):** Bounded per-series hot rings and incremental materialized views (`O(1)` folds for invertible aggregates, ordered indexes for `topk`/`min`/`max`, merged exponential histograms) with per-prefix cardinality ceilings (tested limits, with proven panic and OOM-abort freedom).
   2. **Tier 2 (Warm local LSM):** Immutable columnar blocks sorted by `(scope_prefix, metric_id, series_key, timestamp)` with per-block dictionaries and bitmap postings (no global RAM inverted index), columnar compression, and `1m`/`1h` rollups.
   3. **Tier 3 (Cold object storage):** Write-once time-keyed blocks (`<scope>/<res>/<start>-<end>.blk`) on S3/B2/R2.
 - **Pull-out (`Service::Moq` timed tracks):** Canonical queries (excluding time range) map deterministically to self-describing cached timed MoQ tracks (`Timescale::MILLI`). Subscribing to `Time(now - 24h .. ∞)` replays Tier 3/2 blocks faster than real time and transitions into Tier 1's 1-second live tail on the same track, fanned out by relays at `O(1)` engine cost and scoped by MoQ path permissions.
-- **One proven Rattle core:** Protocol codecs, histograms, query planning, cardinality bounds, incremental views, and block compaction live in proven `.rt` crates compiled to a static x86-64 Linux server binary and exported to Rust (`mir2rs`) and WebAssembly (`snek js` / `mir2llvm`) with zero Rust↔JS divergence.
+- **One Rattle core:** Protocol codecs, histograms, query planning, cardinality bounds, incremental views, and block compaction are being built in `.rt` crates targeting a static x86-64 Linux server binary plus Rust (`mir2rs`) and WebAssembly (`snek js` / `mir2llvm`) bindings with zero Rust↔JS divergence.
 
-## Crates
+## Status and crates
+
+The foundational `m0` and initial `m1` crates listed below are implemented today; incremental views, durable storage tiers, ingest adapters, MoQ query tracks, and the native server binary are planned across `m1`–`m4` (see [quest/README.md](quest/README.md)).
 
 | Crate | Purpose | Proven vs. tested |
 | --- | --- | --- |

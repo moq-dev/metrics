@@ -16,7 +16,7 @@
   - Cumulative counters carry an explicit `Option<start_ms>` (avoiding reset heuristics and false spikes on unknown-start scrapes), alongside opt-in Delta temporality and explicit `EndOfSeries` markers.
   - Ecosystem bridges cover Prometheus Remote Write 2.0, Prometheus text import, OTLP/HTTP, and local/remote `/metrics` scraping.
 - **3-tier streaming-first storage:**
-  - **Tier 1 (Hot RAM):** Fixed-memory rings, incremental materialized views, and proven per-prefix cardinality ceilings (`specs/Allows.antt` OOM-abort freedom; exact overflow folding for Delta streams and fail-loud shedding for uncapped cumulative series).
+  - **Tier 1 (Hot RAM):** Fixed-memory rings, incremental materialized views, and hard per-prefix cardinality ceilings (`specs/Allows.antt` proven OOM-abort freedom; exact overflow folding for Delta streams and fail-loud shedding for uncapped cumulative series).
   - **Tier 2 (Warm local LSM):** Sorted columnar blocks `(scope, metric, series, ts)` with per-block dictionaries, bitmap postings (no global RAM inverted index), `zstd` compression, and prompt `1m`/`1h` rollups.
   - **Tier 3 (Cold object storage):** Per-scope-partitioned immutable `<scope>/<res>/<start>-<end>-<gen>-<hash>.blk` objects on S3/B2/R2.
 - **Signals:** Typed metrics (`Counter`, `Gauge`, `ExponentialHistogram`) plus structured `Event`s / outcomes.

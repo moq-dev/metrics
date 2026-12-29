@@ -9,7 +9,7 @@ Query time ranges are intentionally absent from the AST: a MoQ subscription carr
 Pipelines start with `metrics('<scope>')` and accept pipe-separated stages (in any order, at most once per stage class except `where`):
 
 - **Scope selector:** exact (`a/b`), direct children (`a/b/*`), recursive subtree (`a/b/**`), or overflow (`overflow(a/b)`). Wildcard selectors match overflow series in aggregate queries; granted prefixes reject wildcards.
-- **Filters:** `where <key> <op> '<value>'` with `==`, `!=`, `^=` (prefix), `~=` (glob), or `~` (regex); `where name == '<metric>'` sets the metric name (defaults to `'*'`, at most once). Single quotes inside string literals escape as `''`. Regex validation permits literals, groups (up to depth `16`), alternation, non-empty character classes, backslash escapes, and non-stacked `*`, `+`, or `?` quantifiers; `{`/`}` repetition braces are rejected.
+- **Filters:** `where <key> <op> '<value>'` with `==`, `!=`, `^=` (prefix), `~=` (glob using `*` and `?` over bounded, control-free text), or `~` (regex). `where name == '<metric>'` sets the metric name (defaults to `'*'`, at most once; `name` accepts only `==`). Single quotes inside string literals escape as `''`. Regex validation permits literals, groups (up to depth `16`), alternation, anchors, non-empty character classes, backslash escapes, and non-stacked `*`, `+`, or `?` quantifiers; `{`/`}` repetition braces are rejected.
 - **Event kind:** `event '<kind>'`.
 - **Rate operation:** `raw` (default), `rate(<dur>)`, `increase(<dur>)`, or `delta(<dur>)` with `s`/`m`/`h` units.
 - **Aggregate and grouping:** `sum` (default), `avg`, `min`, `max`, `count`, `count_distinct(<label>)`, `quantile(<0..1>)`, or `topk(<k>, value|name)`, optionally followed by `by (<label | prefix(<depth>)>, ...)`.
@@ -17,12 +17,13 @@ Pipelines start with `metrics('<scope>')` and accept pipe-separated stages (in a
 
 Predicates and group keys are canonically sorted on insertion, and duplicate predicates or group keys are rejected (`QueryError::NonCanonical`). Canonical encoding produces version `1` compact bytes (retaining the label argument of `count_distinct`), hashed with 64-bit FNV-1a, and formatted into self-describing track names `<scope>/.metrics/q/<base64url>`.
 
-Hard ceilings enforced at parse and decode time:
+Hard ceilings enforced across parsing, encoding, and decoding (syntax and AST limits apply at parse and decode; canonical-byte and track-name limits apply when encoding/naming and decoding):
 
 | Budget | Limit |
 | --- | --- |
 | Query text / pipeline stages | `16 KiB` / `64` |
-| Scope length / path segments | `4,096` bytes / `32` |
+| Scope selector (in query / canonical encoding) | `512` bytes / `32` segments |
+| Grant or matched scope (`authorize` / `matches_plan`) | `4,096` bytes / `32` segments |
 | Name / text literal length | `256` / `512` bytes |
 | Predicates / group keys | `32` / `16` |
 | Regex group nesting depth | `16` |

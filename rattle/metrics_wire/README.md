@@ -10,14 +10,14 @@ Frames start with magic `MW01` and version `2`, followed by:
 2. Sample count, event count, and per-batch string dictionary.
 3. Timestamp column (delta-of-delta encoded).
 4. Sample metadata (dictionary-indexed scope/name/labels and temporality).
-5. Sample value column (reset-safe integer counter deltas, zig-zag LEB128 integer gauges, Gorilla-style XOR float windows, delta-encoded histogram bucket runs, and `EndOfSeries`).
+5. Sample value column (reset-safe integer counter deltas, zig-zag LEB128 integer gauges, Gorilla-style XOR float windows, histogram bucket runs with delta-encoded offsets and plain LEB128 counts, and `EndOfSeries`).
 6. Event records (dictionary-indexed scope, kind, labels, and field keys; inline field values).
 
 The codec rejects truncated or trailing-byte frames, unknown versions, invalid UTF-8, invalid scopes, non-finite values, zero-width delta windows, `start_ms > timestamp_ms`, inconsistent histogram counts, non-canonical labels or bucket runs, and frames exceeding byte or cardinality budgets. `EndOfSeries` is a distinct sample value so staleness never enters numeric gauges or histograms as `NaN`.
 
 Event identity is deliberately outside the untrusted frame: `run_id` marks the emitter restart boundary, and a collector or relay attaches its authenticated principal after decoding.
 
-Hard ceilings enforced at construction and decode time:
+Hard ceilings enforced across construction, encoding, and decoding (per-value and batch-count limits apply at construction and decode; frame size, decoded memory budget, and dictionary entry limits apply at encode and decode):
 
 | Budget | Limit |
 | --- | --- |
@@ -48,7 +48,7 @@ Rattle callers can also borrow slices directly via `samples()` and `events()`.
 | The core never panics, always terminates (`#![total]`), and has no undefined behavior for any bytes or calls on a `Batch`. Each allocation can fail without aborting. | **Proven** by Rattle for the MIR of [src](src), with [fallible allocation](specs/Allows.antt) as the only allowance. |
 | Scopes, labels, finite values, temporality, histograms, events, and limits are checked where each value is made, and a refused push changes nothing. | **Tested** in [Rust](../../tests/metrics_wire.rs), and in part in [Node.js](../../tests/metrics_wire.mjs). |
 | Each primitive and column codec reads back what it wrote and stops right after it, whatever bytes precede or follow: varints, zig-zag integers, byte strings and text, floats by their bits, the timestamp column, bucket runs, histograms, and each sample value with the counter and float state it carries. | **Proven** by Rattle as [contracts on the codecs](src/codec.rt), against the format in [specs](specs). They hold where the writer succeeds; allocating readers may still return `Allocation` and require remaining decode budget. |
-| Every field of a batch survives a round trip. Every truncation of a frame is refused, and every mutated frame is refused or decodes to a batch that round-trips. | **Tested** in the interpreter and in [Rust](../../tests/metrics_wire.rs) across 4,096 seeded batches, column extremes, a full dictionary, and frames at both byte limits. Whole-batch proof work (dictionary, labels, temporality, events, and full frame) is tracked in [wire-batch-roundtrip-proof.md](../../quest/m0/wire-batch-roundtrip-proof.md). |
+| Every field of a batch survives a round trip. Every truncation of a frame is refused, and every mutated frame is refused or decodes to a batch that round-trips. | **Tested** in the interpreter and in [Rust](../../tests/metrics_wire.rs) across 4,096 seeded batches, column extremes, a full dictionary, and frames at both byte limits. No theorem says yet that `decode` undoes `encode`: the dictionary, labels, temporality, events, and whole frame remain tracked in [wire-batch-roundtrip-proof.md](../../quest/m0/wire-batch-roundtrip-proof.md). |
 | Rust, WasmGC, and LLVM wasm32 write [the same golden frame](../../tests/metrics_wire.hex) and read identical fields from it. All three write identical bytes for 64 seeded batches, and both WebAssembly packages agree on the hostile corpus. | **Tested** in [Rust](../../tests/metrics_wire.rs) and [Node.js](../../tests/metrics_wire.mjs) on the output of `mir2rs`, `mir2wasmgc`, and `mir2llvm`. |
 <!-- /proven -->
 

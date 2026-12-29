@@ -28,7 +28,7 @@ After changing a Rattle crate, regenerate its MIR hashes on `linux/x86_64` or `l
 nix develop --command quest gate snek prove --write --affected <crate>
 ```
 
-Commit the updated hashes (and any recorded interpreter answers in `mir/cases.txt`) under `rattle/<crate>/mir/`. Keep generated code and build artifacts in `.tmp/`.
+Commit every updated `rattle/*/mir/` folder (hashes and any recorded interpreter answers in `mir/cases.txt`), including dependent crates re-proved by `--affected` (for example, `metrics_ring` when `metrics_wire` or `metrics_sketch` changes). Keep generated code and build artifacts in `.tmp/`.
 
 A maintainer with [MIR store access](https://github.com/kixel-ai/snek/blob/main/docs/proving.md#in-another-repository) publishes missing packages to `https://mir.moq.dev` with `quest gate snek upload` before the full gate runs. Anyone can fetch published MIR; fetching verifies that the MIR matches the committed sources without running the prover locally.
 

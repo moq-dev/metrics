@@ -1,29 +1,25 @@
-# Proven exponential histogram and sketch
+# Sparse exponential histograms
 
-`metrics_sketch` is the bounded Rattle core for base-2 exponential histograms. It accepts finite observations with a `u64` weight (weight `0` is a no-op), folds buckets when a range exceeds the configured capacity, merges snapshots, computes interval deltas, and estimates quantiles.
+`ExpHistogram` stores strictly increasing `BucketRun { offset: i32, count: u64 }` entries for each sign and a separate zero count. A gap costs no slots. Empty histograms allocate nothing. Adding weight to an existing run uses binary search and updates it in place.
 
 ## Model and limits
 
-- **Bucket mapping:** For non-negative scales, bucket index follows the OpenTelemetry and Prometheus Native Histogram rule `ceil(log2(value) * 2^scale) - 1`. Negative scales use the corresponding coarser logarithmic step.
-- **Scale and capacity:** Valid scales lie in `[-4, 20]` and `max_buckets` lies in `[1, 160]`. `ExpHistogram::new` clamps both (`bucket_index` also clamps `scale`), while `from_parts` rejects out-of-range values with `None`.
-- **Bounded storage:** Each sign preallocates a 160-slot vector using fallible allocation (returning `false` or `None` on OOM).
-- **Failure semantics:** `observe` returns `false` and leaves the histogram unchanged if an observation cannot fit at scale `-4`, produces a non-finite sum, or overflows `u64` counts. `from_parts` rejects negative `zero_threshold`, non-finite `sum`/`min`/`max`, overflowing or mismatched counts (even at `u64::MAX`), and unrepresentable exclusive ends (`offset + len > i32::MAX`, so a one-slot range can start at `i32::MAX - 1` but not `i32::MAX`).
+- The offset for a nonzero magnitude is `ceil(log2(abs(value)) * 2^scale) - 1`. An exact power of two belongs to the interval ending there. [Bucket mapping](src/mapping.rt) extracts the exponent and significand from [`Finite`](../metrics_core/README.md), normalizing subnormals with a shift. At most 20 fixed-point squarings resolve the fractional digits. Quantile estimates construct powers directly from binary64 bits.
+- `new` clamps scale to `[-4, 20]` and capacity to `[1, 160]` occupied runs per sign. `from_runs` rejects invalid settings, unsorted or duplicate offsets, zero counts, unreachable indices (including gaps between subnormals), wholly folded runs, negative thresholds, reversed extrema, and inconsistent or overflowing totals.
+- `observe` accepts a finite value and a `u64` weight. Zero weight does nothing. `merge` chooses the finest common scale that fits the receiver's capacity. An empty operand does not force a scale change. At scale `-4`, an overfull result fails. Failed mutations, including allocation failures and non-finite sums, leave the histogram unchanged.
+- `downscale` coalesces adjacent runs with the same parent using signed floor division. `fold_zero` only widens the zero bucket. A zero threshold never folds a sign bucket. For a positive threshold the first retained bucket contains the next representable magnitude above it. A bucket straddling the threshold stays intact.
+- `sub_delta` rejects decreases in count or zero count before alignment, then checks zero and both signs again at the common scale and threshold. A successful delta has unknown extrema. `quantile` traverses negative runs in reverse order, then zeros and positive runs, interpolating within the selected bucket and clamping to known extrema.
 
-## Proven vs. tested
+## Proven and tested
 
 <!-- proven -->
-| Claim | How we know |
+| Claim | Evidence |
 | --- | --- |
-| The MIR terminates (`#![total]`), never panics, has no undefined behavior, and uses only fallible allocation. | **Proven** by Rattle for [src/main.rt](src/main.rt) with the pinned standard library and [allocation policy](specs/Allows.antt). |
-| Each sign has 160 slots, a zero tail, `len ≤ max_buckets` with `1 ≤ max_buckets ≤ 160`, and an exclusive end that fits in `i32`. Scale stays in `[-4, 20]`. | **Proven** by the [histogram invariant](specs/Lib.antt) and [zero-tail lemma](proofs/Lib.antt). |
-| The mathematical sum of both active ranges and the zero bucket equals the stored count. Observation, merge, and delta update the total exactly on success; folding and downscaling preserve it. | **Proven** using natural-number prefix sums and [loop invariants](proofs/Invariants.antt). The proof holds for either outcome of each floating-point threshold comparison. |
-| Every integer rank below the count selects a position. Increasing ranks give nondecreasing keys ordered by sign (negative, zero, positive), signed bucket index (negated for negative values), then rank within the bucket. | **Proven** by `lookup` in [src/exp.rt](src/exp.rt) (`Located` contract) and the [monotone theorem](proofs/Lib.antt). All zero ranks share one position. |
-| Finite-value checks, bucket placement, scale and threshold alignment, and the IEEE-754 path from a quantile to a rank and from a position to an interpolated, clamped value behave as expected. | **Tested** in [Rust](../../tests/sketch.rs) and [Node.js](../../tests/sketch.mjs) with WasmGC and LLVM wasm32. Floating-point monotonicity and accuracy are outside the proof. |
-| Quantile relative error stays below the tested bound for log-normal, bimodal, and heavy-tail inputs. | **Tested** on deterministic synthetic distributions in [Rust](../../tests/sketch.rs), including the `50ms` to `5s` lag range. |
+| MIR terminates, never panics, has no undefined behavior, and permits only fallible allocation. | **Proven** by Rattle with [Allows.antt](specs/Allows.antt). |
+| Scale and capacity stay in range, both vectors fit the capacity, all counts are positive and offsets strictly increase on each side. | **Proven** by the [histogram invariant](specs/Lib.antt). |
+| Both sign masses plus the zero bucket equal the stored count. Observation, merge, and subtraction update that total exactly on success. Folding and downscaling conserve it. | **Proven** with natural-number [prefix sums](proofs/Lib.antt), [loop invariants](proofs/Invariants.antt) and [method contracts](src/exp.rt). These hold for either outcome of threshold comparisons. |
+| Each integer rank below the count has a position. Increasing ranks give nondecreasing keys by sign, signed offset and rank within a bucket. | **Proven** by the `lookup` contract and [monotone theorem](proofs/Lib.antt). |
+| Bit mapping, representable offsets, threshold alignment, reset detection and quantile accuracy. | **Tested** against independent expectations in [Rust](../../tests/sketch.rs) and [WasmGC and LLVM wasm32](../../tests/sketch.mjs). Rust also checks allocations, seeded rebinning and relative error on synthetic distributions. |
 <!-- /proven -->
 
-The proof ends at MIR. Translation by `mir2rs`, `mir2wasmgc`, and `mir2llvm`, allocators, and execution in Rust, WebAssembly, and JavaScript are outside it. This crate performs no network, storage, or foreign-function I/O.
-
-## Checks
-
-Run `just prove` on Linux to reprove the crate and compare its MIR hashes. Run `just test` to fetch the matching MIR and test the generated Rust and both WebAssembly packages.
+The proof ends at MIR. Floating-point accuracy, translation by `mir2rs`, `mir2wasmgc` and `mir2llvm`, JavaScript glue and host allocation are tested separately. This crate uses no foreign axioms, network or storage. Run `just prove` on Linux and `just test` in the development shell.

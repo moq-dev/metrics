@@ -25,10 +25,6 @@ Non-goals: full PromQL expression parsing or regex matching (owned by `/quest/m4
   - Keep `#![never_panics]`, `#![total]`, `specs/Allows.antt`, `Plan::authorize` / `matches_plan` scope-containment proofs, and canonical round-trip proof.
   - Update `tests/metrics_query.rs`, `tests/metrics_query.mjs`, `tests/metrics_query_vectors.txt`, and `rattle/metrics_query/README.md`, covering composed `rate(10s) | sum by (country) | topk(10, value)`, raw `events('...') | where kind == 'moq.session.failed'`, `In` / `Glob` matching, `ms`/`d` durations, and flexible whitespace across Rust, WasmGC, and LLVM wasm32.
 
-## Required
-
-- [Extract metrics_core and unify ExpHistogram into one bit-exact sparse core](/quest/m0/core-and-sparse-histogram.md) - supplies shared `Scope`, `ScopeSelector`, `valid_text`, and canonical varints
-
 ## Related
 
 - [Incremental materialized views for 1-second live tracks (metrics_live)](/quest/m1/incremental-views.md) - executes v2 `Plan`s and `Plan::matches_labels`

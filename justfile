@@ -39,8 +39,8 @@ test-crate crate test_base mode="":
     mir2llvm-web "$out/wasm32" "$out/web/rattle/$crate"
     node "tests/$base.mjs"
 
-# Run all checks for this host. Pass --no-cache to rerun cached tasks.
+# Run checks affected by the diff. Pass --all for every gate check on this host or --no-cache to rerun cached tasks.
 [positional-arguments]
 ci *args:
     quest check
-    quest test --tier gate --all "$@"
+    quest test --tier gate "$@"

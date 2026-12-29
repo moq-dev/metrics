@@ -32,7 +32,8 @@
       perSystem =
         { pkgs, system, ... }:
         let
-          # Until rattle2#568, snek js emits WasmGC. Build its wasm32 sibling from the same pin.
+          # Remove this override when flake.lock pins rattle2 with kixel-ai/snek#568.
+          # Until then, build the wasm32 sibling of snek js from the same pin.
           snek = rattle2.packages.${system}.snek.overrideAttrs (old: {
             cargoBuildFlags = old.cargoBuildFlags ++ [
               "--bin"
@@ -49,6 +50,16 @@
           llvm = rattle2.devShells.${system}.llvm;
         in
         {
+          # Run local checks with `nix develop .#check --command just check`.
+          devShells.check = pkgs.mkShell {
+            inputsFrom = [ self.devShells.${system}.lint ];
+            packages = [
+              pkgs.rust-bin.stable.latest.rustfmt
+              pkgs.just
+              pkgs.nodejs_24
+            ];
+          };
+
           shell = {
             inputsFrom = [ llvm ];
             inherit (llvm) MIR2LLVM_CLANG;

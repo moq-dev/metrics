@@ -3,7 +3,8 @@
 //! A bucket's index at half the scale is the floor of half its index, as in `metrics_sketch`.
 
 use std::num::MaybeNan;
-use metrics_sketch::exp::{bucket_index, FiniteF64};
+use metrics_core::Finite as CoreFinite;
+use metrics_sketch::{bucket_index, zero_boundary};
 use metrics_wire::model::{BucketRun, ExpHistogram, Finite, WireError};
 
 const MIN_SCALE: i8 = -4;
@@ -67,15 +68,16 @@ fn copy_runs(out: &mut ExpHistogram, is_positive: bool, runs: &[BucketRun], shif
     Some(())
 }
 
-/// The first bucket that isn't wholly in a zero bucket up to `threshold`. A threshold within a billionth of a bucket's
-/// upper bound is that bound, since emitters compute it. The narrowest buckets are 600 times as wide.
+/// Wire v2 emitters can round a computed upper edge down. Keep the ring's
+/// one-part-per-billion allowance (the finest bucket spans over 600 ppb).
+/// At the smallest subnormals this multiplication rounds back to the input,
+/// so always honor the sketch's exact representable boundary too.
 fn boundary_of(threshold: Finite, scale: i8) -> Option<i32> {
-    let index = bucket_index(FiniteF64::new(threshold.get())?, scale);
-    let is_bound = match FiniteF64::new(threshold.get() * MaybeNan::new(1.000000001)) {
-        Some(above) => bucket_index(above, scale) > index,
-        None => false,
-    };
-    Some(if is_bound { index.saturating_add(1) } else { index })
+    let exact = zero_boundary(CoreFinite::new(threshold.get())?, scale);
+    match CoreFinite::new(threshold.get() * MaybeNan::new(1.000000001)) {
+        Some(above) => Some(exact.max(bucket_index(above, scale))),
+        None => Some(exact),
+    }
 }
 
 /// A copy at this scale, no finer than its own, whose zero bucket reaches at least to `threshold`.

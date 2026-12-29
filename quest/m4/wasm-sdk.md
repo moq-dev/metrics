@@ -14,11 +14,15 @@ Non-goals: hand-maintained TypeScript reimplementations of codecs, histograms, o
 - **Headless TypeScript SDK (`js/metrics/` — `@moq/metrics`):**
   - Expose a clean TypeScript API accepting any `@moq/net` connection/origin: `client.query("metrics('...') | rate(10s) | sum by (region)")` returns an async iterable / reactive signal of stitched history + 1s live updates, plus client-side quantile/delta helpers and batch encoding.
 - **Verification:**
-  - Verify bit-for-bit parity between native Rattle, `mir2rs` Rust, and `wasm32` (Node, Bun, headless Chromium) across recorded `metrics_wire` v3 frames, `metrics_serve` timed groups, exponential histogram quantiles, and canonical query track names.
+  - Verify bit-for-bit parity between native Rattle, `mir2rs` Rust, and `wasm32` (Node, Bun, headless Chromium) across recorded `metrics_wire` v4 frames, `metrics_serve` timed groups, exponential histogram quantiles, and canonical query track names.
   - Retain typed-array views across asynchronous ticks and forced WASM memory growth. Verify column alignment and that older frames retain their original bytes.
   - Measure `.wasm` gzipped bundle size and per-frame decode latency in browser benchmarks.
 
+Decided 2026-12-28 (afk, `/quest-afk` anti-misuse contract):
+- ✅ Preserve scoped `DataQuality` in decoded frames and use typed bounded client APIs. Emitter handles carry per-destination typestate so invalid publish destinations fail before transport.
+
 ## Required
+- [Typed auth, range, and quality primitives](/quest/m0/core-auth-and-range-primitives.md) - supplies `DataQuality`
 
 - [Sans-IO MoQ query track router and timed group framing (metrics_serve)](/quest/m3/moq-query-tracks-core.md) - supplies the canonical timed-group wire framing and track-name contract
 

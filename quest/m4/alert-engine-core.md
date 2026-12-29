@@ -20,6 +20,13 @@ Non-goals: PromQL expression parsing or evaluation (`/quest/m4/promql-evaluator-
   - Prove `#![never_panics]`, `#![total]`, OOM-abort freedom under `specs/Allows.antt` (`fallible_allocations` for table growth and payloads, `no_more` for read-only lookups), and bounded active-alert / pending-dispatch ceilings across `Pending` / `Firing` / `Resolved` / `Held` transitions.
   - Ship a deterministic simulated-clock replay test suite verifying `for` durations, flapping and resolve-on-healthy transitions, maintenance-hold suppression, alert grouping/repeat intervals, HA active/standby promotion without double-paging, dead-man heartbeat timing, and retry backoff caps.
 
+
+Decided 2026-12-28 (afk, `/quest-afk` anti-misuse contract):
+- ✅ Require explicit `AlertHaMode::Standalone | Primary { peer } | Standby { primary }` and `OnIncompleteData::Hold | Alert | EvaluateAnyway`. Alert evaluation consumes scoped `DataQuality`, including `TYPE_MISMATCH_SKIPPED`, so incomplete data never silently resolves an incident.
+
+## Required
+- [Typed auth, range, and quality primitives](/quest/m0/core-auth-and-range-primitives.md) - supplies `DataQuality`
+
 ## Related
 
 - [Mount PromQL HTTP endpoints, alert loop, webhook delivery, and alert-test CLI](/quest/m4/promql-compat-and-alerts.md) - mounts `metrics_alert` on `moq-metrics` with HTTP/SMTP delivery and `moq-metrics alert-test`

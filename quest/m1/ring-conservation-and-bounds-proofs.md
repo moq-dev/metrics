@@ -15,13 +15,13 @@ Non-goals: modifying `HotRing`'s public API or runtime layout beyond minor proof
 - **Theorem-level safety & conservation properties:**
   - **Delta conservation:** for any metric name, the sum of totals across live integer Delta series (exact + overflow) plus evicted series totals equals the sum of all integer Delta samples that `ingest` reported as stored or folded; for Delta exponential histograms, total observation counts conserve identically across live + evicted series, and per-bucket counts conserve across currently held points plus ghost-tracked evicted/wrapped points up to scale reduction (composing with `metrics_sketch`'s proven mass conservation).
   - **No fake increase:** a cumulative snapshot adds `0` when its `start_ms` is `None` and the series has no prior snapshot, when the series still has an active tombstone, or when its `start_ms` is `Some(t)` with `t <= forgotten_ms` after tombstone displacement (while genuinely new post-`forgotten_ms` streams with `start_ms > forgotten_ms` count in full).
-  - **Strict `Limits` & byte bounds:** series, prefixes, overflow floors/caps, points, events, emitters, and symbol-pool entries remain within `Limits`, and `memory_bytes` equals the charged total and never exceeds `max_bytes`.
+  - **Strict `Limits`, auth containment, transactional dedup, & byte bounds:** series, prefixes, overflow floors/caps, points, events, emitters, and symbol-pool entries remain within `Limits`, `memory_bytes` equals the charged total and never exceeds `max_bytes`, `HotRing::ingest` never stores a sample or event outside `source.grant` / `source.role`, and `IngestOutcome::Unauthorized` / `Backpressure` leave the emitter dedup bitmap unchanged.
 - **Verification:**
-  - Regenerate MIR hashes on Linux with `quest gate snek prove --write --affected metrics_ring`, verify with `just prove`, pass `just test` (Rust and WebAssembly via `snek js`), and update `rattle/metrics_ring/README.md` to promote these four claims from tested to proven.
+  - Regenerate MIR hashes on Linux with `quest gate snek prove --write --affected metrics_ring`, verify with `just prove`, pass `just test` (Rust, WasmGC, LLVM wasm32), and update `rattle/metrics_ring/README.md` to promote these claims from tested to proven.
 
 ## Required
 
-- [Reshape metrics_ring with pooled overflow, string interning, unified histograms, and O(1) live hooks](/quest/m1/ring-reshape-and-live-hooks.md) - proves invariants over the simplified 2-slab, string-interned `HotRing`
+- [Enforce fail-closed auth, transactional dedup, and typed handles in metrics_ring](/quest/m1/ring-fail-closed-ingest-contract.md) - proves invariants once over the final reshaped and fail-closed `HotRing`
 
 ## Closes
 

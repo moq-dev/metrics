@@ -9,7 +9,7 @@ Non-goals: writing the pure PromQL parser/NFA/evaluator (`/quest/m4/promql-evalu
 ## Plan
 
 - **PromQL HTTP endpoints (`rattle/metrics_server/`):**
-  - Mount authenticated `/api/v1/query`, `/api/v1/query_range`, `/api/v1/series`, `/api/v1/labels`, and `/api/v1/label/<name>/values` JSON routes on `moq-metrics`, enforcing each caller's granted `ScopeSelector`, executing lowered `metrics_query` v2 leaf selectors against `metrics_store`, and evaluating expressions through `rattle/metrics_promql`.
+  - Mount authenticated `/api/v1/query`, `/api/v1/query_range`, `/api/v1/series`, `/api/v1/labels`, and `/api/v1/label/<name>/values` JSON routes on `moq-metrics`, enforcing each caller's granted `ScopeSelector`, executing lowered `metrics_query` v3 leaf selectors against `metrics_store`, and evaluating expressions through `rattle/metrics_promql`.
 - **Live alert loop, HA failover, webhook FFI, & `alert-test` CLI (`rattle/metrics_server/`):**
   - Drive `rattle/metrics_alert::Evaluator` on `moq-metrics`'s timer loop for both canonical `metrics_query` pipelines and `metrics_promql` rules, wiring active/standby primary-heartbeat promotion and audited HTTP/SMTP notification transport (Discord, email/SMTP, PagerDuty/incident.io, templated JSON webhooks) plus dead-man heartbeat dispatch.
   - Add the `moq-metrics alert-test` CLI subcommand evaluating rule configs deterministically against fixture series with a simulated clock via `metrics_alert` + `metrics_promql`.

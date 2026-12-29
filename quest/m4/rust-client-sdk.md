@@ -16,7 +16,11 @@ Non-goals: browser/TypeScript WASM bindings (`/quest/m4/wasm-sdk.md`) or `moq-re
   - Verify bit-for-bit parity between native Rattle and `mir2rs` Rust using the same recorded wire frames, exponential histogram quantiles, canonical query track names, and `metrics_serve` timed groups as the WASM SDK. Check the `metrics_live` column offsets, little-endian values and UTF-8 table through the generated decoder.
   - End-to-end test emitter push and live+historical query subscriptions against `moq-metrics`.
 
+Decided 2026-12-28 (afk, `/quest-afk` anti-misuse contract):
+- ✅ Expose typed bounded instruments and per-destination emitter typestate, propagate scoped `DataQuality` through query streams, and enforce local cardinality ceilings before enqueueing.
+
 ## Required
+- [Typed auth, range, and quality primitives](/quest/m0/core-auth-and-range-primitives.md) - supplies `DataQuality`
 
 - [Mount Service::Moq query tracks on moq-metrics and relay fan-out soak](/quest/m3/moq-query-tracks.md) - supplies the live `Service::Moq` timed query track server endpoint tested end to end
 - [kixel-net PUBLISH ingest listener and emitter in native Rattle](/quest/m3/kixel-push-ingest.md) - supplies the native `PUBLISH` wire contract and collector target for the Rust emitter SDK

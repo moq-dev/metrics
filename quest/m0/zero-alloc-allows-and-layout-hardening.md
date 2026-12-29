@@ -4,7 +4,7 @@
 
 Upgrade the four foundational Rattle crates already settled on `main` (`metrics_core`, `metrics_sketch`, `metrics_wire`, and `metrics_ring`) from blanket `("", fallible_allocations)` effect policies to granular per-prefix **`no_more`** zero-allocation proofs on all pure math, lookup, validation, and read paths (keeping allocating and heap-freeing paths on `fallible_allocations`), while applying zero-cost layout/codegen attributes (`#[repr(transparent)]`, `#[repr(u8)]`, `#[cold]`), `impl Model` / `NAME-fields` / `ExactClone` cleanup, `PREFIX-default_tactic` scoping, and 1-`refl` finite table proofs (`native.Bool.eq_of_all_below`).
 
-Non-goals: changing public wire/track byte formats, breaking public Rust/WASM API signatures, touching `metrics_query` while `/quest/m1/query-v2-and-shared-core.md` (which removes `valid_scope`'s `Vec` allocation and adds `Plan::matches_labels`) is in flight, or proving `metrics_sketch`'s real-number error bounds (`/quest/m0/sketch-real-analysis-and-error-proofs.md`) or `metrics_ring`'s conservation theorems (`/quest/m1/ring-conservation-and-bounds-proofs.md`).
+Non-goals: changing public wire/track byte formats, breaking public Rust/WASM API signatures, touching `metrics_query` while `/quest/m1/query-fail-closed-and-typed-auth.md` (which removes `valid_scope`'s `Vec` allocation and adds `Plan::matches_labels`) is in flight, or proving `metrics_sketch`'s real-number error bounds (`/quest/m0/sketch-real-analysis-and-error-proofs.md`) or `metrics_ring`'s conservation theorems (`/quest/m1/ring-conservation-and-bounds-proofs.md`).
 
 ## Plan
 

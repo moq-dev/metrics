@@ -1,15 +1,20 @@
 # Rattle smoke test
 
-`increment` widens a byte to 16 bits before adding one. The largest input, 255, must yield 256.
-The program calls it from `main` so Rattle includes it in the MIR.
+`metrics_smoke` is a minimal Rattle crate that verifies the end-to-end proof and codegen pipeline.
+`increment` widens a `u8` to `u16` before adding one so `255` yields `256` without overflow; `main` calls it so Rattle retains it in the MIR.
+
+## Proven vs. tested
 
 <!-- proven -->
 | Claim | How we know |
 | --- | --- |
-| `metrics_smoke` never panics and `increment` terminates with the exact successor of every byte. | **Proven** by Rattle for the MIR of [this program](src/main.rt) with the pinned standard library. |
+| `metrics_smoke` never panics and `increment` terminates with the exact successor of every byte. | **Proven** by Rattle for the MIR of [src/main.rt](src/main.rt) with the pinned standard library. |
 | The generated Rust and both JavaScript bindings return that successor. | **Tested** on all 256 inputs in [Rust](../../tests/smoke.rs) and [Node.js](../../tests/smoke.mjs). |
 <!-- /proven -->
 
-`just prove` checks the proof and hashes on Linux. `just test` uses that same MIR for `mir2rs`, `snek js` (WasmGC) and `mir2llvm` (wasm32).
-Until [the upstream switch](https://github.com/kixel-ai/rattle2/issues/568), the Nix shell builds the wasm32 generator separately.
-The proof ends at MIR. It covers neither translation nor the compilers and runtimes that execute the generated code.
+The proof ends at MIR and uses no allocation, network, storage, or foreign-function allowances. Translation (`mir2rs`, `snek js`, `mir2llvm`) and target runtimes are tested, not proven.
+
+## Checks
+
+Run `just prove` on Linux to verify the proof and committed MIR hashes, and `just test` to test the generated Rust (`mir2rs`), WasmGC (`snek js`), and LLVM wasm32 (`mir2llvm-web`) targets.
+While `flake.lock` predates [the upstream wasm32 switch](https://github.com/kixel-ai/snek/issues/568), the Nix shell builds `mir2llvm-web` separately.

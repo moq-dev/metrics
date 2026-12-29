@@ -1,37 +1,50 @@
-# Commits
+# Contributing
 
-PRs into `main` land as squash commits, so the PR title becomes the commit subject.
-
-- Use conventional-commit subjects (`feat: ...`, `fix: ...`, `chore: ...`, `docs: ...`).
-- Never commit compiled binaries or build output.
-
-# PRs
-
-Keep the body short and structured, not narrated. Include:
-
-- **Problem**: why this change is needed.
-- **Approach**: what changed and what is proven vs tested.
-- **Impact**: any public API, wire format, or storage block format change.
-- **Alternatives**: notable alternatives considered.
-- **Follow-ups**: linked issues or quests.
-
-# Development
+## Development
 
 Install [Nix with flakes](https://nixos.org/download/) and [Quest](https://github.com/kixel-ai/quest/blob/main/SETUP.md).
-Run `nix develop --command quest gate just ci` before pushing. The lock file pins Quest's shell and the Rattle tools.
-Inside `nix develop`, use these commands for individual checks.
+The flake lock pins the Quest shell, `snek`, and the Rattle/LLVM tools.
+
+Run the full gate before pushing:
+
+```sh
+nix develop --command quest gate just ci
+```
+
+Supported gate platforms are `linux/x86_64`, `linux/aarch64`, and `macos/aarch64`. Inside `nix develop`, run individual checks with `just`:
 
 | Command | What it checks |
 | --- | --- |
-| `just check` | Quest links, Rust, Nix, TOML and shell formatting, and workflow linting. Use `quest fmt` to format files. |
-| `just prove` | On x86-64 or ARM64 Linux, prove the Rattle crates and compare their MIR with the committed hashes. |
-| `just test` | Fetch matching MIR and run the [smoke tests](rattle/metrics_smoke/README.md) in Rust and Node.js on Linux or Apple silicon macOS. |
-| `just ci` | Run the full gate for this host, including a public MIR availability check. Pass `--no-cache` to rerun Quest tasks. |
+| `just check` | Quest links (`quest check`), Rust/Nix/TOML/shell formatting, and GitHub workflow linting (`actionlint`, `zizmor`). Run `quest fmt` to format files. |
+| `just prove` | On `linux/x86_64` or `linux/aarch64`, prove every Rattle crate and verify its MIR matches the committed hashes (`snek prove --check`). |
+| `just test` | Fetch matching MIR and run the Rust (`mir2rs`), WasmGC (`snek js`), and LLVM wasm32 (`mir2llvm-web`) contract tests for all translated crates on Linux or Apple silicon macOS. |
+| `just ci` | Run all gate checks for the current host, including public MIR availability (`snek upload --check`). Pass `--no-cache` to rerun cached Quest tasks. |
 
-After changing a translated crate, run `quest gate snek prove --write --affected metrics_smoke` on Linux, substituting the crate you changed.
-Commit the hashes in `mir/`. Keep generated code and binaries in `.tmp/`.
-A maintainer with [MIR store access](https://github.com/kixel-ai/snek/blob/main/docs/proving.md#in-another-repository) runs `quest gate snek upload` to publish missing packages by hash before the full gate. Anyone can fetch them. Fetching checks that the MIR matches the sources and proves nothing locally.
+## Proving and MIR hashes
 
-# Landing
+After changing a Rattle crate, regenerate its MIR hashes on `linux/x86_64` or `linux/aarch64`:
 
-PR branches run no CI. The merge queue runs `just ci --fail-fast` on a protected candidate using the reusable workflow from `main`.
+```sh
+nix develop --command quest gate snek prove --write --affected <crate>
+```
+
+Commit the updated hashes (and any recorded interpreter answers in `mir/cases.txt`) under `rattle/<crate>/mir/`. Keep generated code and build artifacts in `.tmp/`.
+
+A maintainer with [MIR store access](https://github.com/kixel-ai/snek/blob/main/docs/proving.md#in-another-repository) publishes missing packages to `https://mir.moq.dev` with `quest gate snek upload` before the full gate runs. Anyone can fetch published MIR; fetching verifies that the MIR matches the committed sources without running the prover locally.
+
+## Commits and PRs
+
+PRs target `main` and land as squash commits, so the PR title becomes the commit subject.
+
+- Use conventional-commit PR titles (`feat: ...`, `fix: ...`, `chore: ...`, `docs: ...`).
+- Never commit compiled binaries or build output.
+- Keep PR bodies short and structured:
+  - **Problem**: why this change is needed.
+  - **Approach**: what changed and what is proven vs. tested.
+  - **Impact**: any public API, wire format, or storage block format change.
+  - **Alternatives**: notable alternatives considered.
+  - **Follow-ups**: linked issues or quests.
+
+## Landing
+
+PR branches run no CI. The merge queue runs `nix develop --command just ci --fail-fast` on a protected candidate using the reusable workflow on `main`.

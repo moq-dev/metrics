@@ -1,48 +1,57 @@
 # Canonical metrics query core
 
-`metrics_query` is the bounded Rattle core for structured metrics queries. It
-contains the query AST, a small pipeline parser, scope authorization, and a
-deterministic binary representation used directly in MoQ track names. Query
-time ranges are intentionally absent from the AST. A subscription carries its
-range separately so a relative range does not change a shared live track.
+`metrics_query` is the bounded Rattle core for structured metrics queries. It provides the query AST, a deterministic pipeline parser, scope authorization, and a canonical binary representation embedded directly in stateless MoQ track names.
 
-The parser accepts `metrics('scope')` followed by `where`, `event`, rate or
-delta operations, aggregates, `by (...)` grouping, and `every` or `stale`
-durations. Scope selectors support exact paths, direct children with `/*`,
-recursive subtrees with `/**`, and `overflow(path)`. Wildcard selectors include
-overflow series in aggregate matches. Pushed scope prefixes reject wildcards.
-The caller's granted prefix is checked before a plan is returned.
+Query time ranges are intentionally absent from the AST: a MoQ subscription carries its range separately so relative time windows share a single cached live track.
 
-Regex predicates use a bounded syntax with literals, groups, alternation,
-anchors, character classes, escaped characters, and single `*`, `+`, or `?`
-quantifiers. Repetition braces are rejected. Glob predicates use `*` and `?`
-over the bounded, control-free text value.
+## Pipeline syntax and limits
 
-All peer-controlled text, predicates, group keys, top-k values, durations, AST
-depth, and encoded track bytes have hard ceilings. Predicates and group keys are
-sorted as they enter the plan, while duplicate keys are rejected. Canonical
-bytes use a versioned compact encoding, and the track name is
-`<scope>/.metrics/q/<base64url>` with a 1,024-byte total limit. `count_distinct`
-retains its label argument in that encoding.
+Pipelines start with `metrics('<scope>')` and accept pipe-separated stages (in any order, at most once per stage class except `where`):
 
-The public Rust and WebAssembly APIs pass `Plan` as an opaque generated handle.
-The handle is consumed exactly once by `encode_plan`, `hash_plan`, or
-`name_plan`, so callers do not need a byte re-encoding shim for the nested AST.
+- **Scope selector:** exact (`a/b`), direct children (`a/b/*`), recursive subtree (`a/b/**`), or overflow (`overflow(a/b)`). Wildcard selectors match overflow series in aggregate queries; granted prefixes reject wildcards.
+- **Filters:** `where <key> <op> '<value>'` with `==`, `!=`, `^=` (prefix), `~=` (glob), or `~` (regex); `where name == '<metric>'` sets the metric name (defaults to `'*'`, at most once). Single quotes inside string literals escape as `''`. Regex validation permits literals, groups (up to depth `16`), alternation, non-empty character classes, backslash escapes, and non-stacked `*`, `+`, or `?` quantifiers; `{`/`}` repetition braces are rejected.
+- **Event kind:** `event '<kind>'`.
+- **Rate operation:** `raw` (default), `rate(<dur>)`, `increase(<dur>)`, or `delta(<dur>)` with `s`/`m`/`h` units.
+- **Aggregate and grouping:** `sum` (default), `avg`, `min`, `max`, `count`, `count_distinct(<label>)`, `quantile(<0..1>)`, or `topk(<k>, value|name)`, optionally followed by `by (<label | prefix(<depth>)>, ...)`.
+- **Window:** `every <dur>` (default `1s`) and `stale <dur>` (default `30s`).
 
-Canonical bytes and self-describing track names can be decoded with the same
-bounded core, and decoding reauthorizes the plan and rejects non-canonical
-bytes.
+Predicates and group keys are canonically sorted on insertion, and duplicate predicates or group keys are rejected (`QueryError::NonCanonical`). Canonical encoding produces version `1` compact bytes (retaining the label argument of `count_distinct`), hashed with 64-bit FNV-1a, and formatted into self-describing track names `<scope>/.metrics/q/<base64url>`.
+
+Hard ceilings enforced at parse and decode time:
+
+| Budget | Limit |
+| --- | --- |
+| Query text / pipeline stages | `16 KiB` / `64` |
+| Scope length / path segments | `4,096` bytes / `32` |
+| Name / text literal length | `256` / `512` bytes |
+| Predicates / group keys | `32` / `16` |
+| Regex group nesting depth | `16` |
+| `topk` `k` / max window duration | `1,000` / `7d` |
+| Canonical bytes and track name | `1,024` bytes |
+
+## Public API
+
+Rust and WebAssembly bindings pass `Plan` as an opaque handle so nested fields do not need re-encoding shims:
+
+- **Construct & authorize:** `parse`, `parse_bytes`, `decode_plan`, and `decode_track` validate, canonicalize, and authorize the plan against the caller's granted prefix before returning a `Plan` handle. `decode_plan` and `decode_track` reject non-canonical encodings.
+- **Inspect (borrowing):** `matches_plan(&plan, grant, scope, overflow)` checks whether `scope` is authorized under `grant` and matched by `plan` without consuming the handle.
+- **Encode (consuming):** `encode_plan`, `hash_plan`, and `name_plan` consume `Plan` once to produce canonical bytes, the 64-bit FNV-1a hash, or the MoQ track name.
+- **Verify:** `canonical_round_trip(bytes, grant)` decodes, authorizes, and re-encodes canonical bytes.
+
+## Proven vs. tested
 
 <!-- proven -->
 | Claim | How we know |
 | --- | --- |
-| The parser, AST validation, canonical encoder, FNV hash, base64url track-name encoder, and bounded decoder have no undefined behavior, never panic, and terminate for arbitrary byte slices and strings. | **Proven** by Rattle for the MIR of [the `.rt` sources](src), with fallible allocations as the only allowance in [the allocation policy](specs/Allows.antt). |
-| A successful `ScopeSelector::matches` or `Plan::matches_scope` result implies that the requested scope is within the selector prefix. `Plan::authorize` implies that the plan prefix is within the grant prefix, and `matches_plan` checks the requested scope against the grant before returning. | **Proven** by Rattle postconditions for the MIR of [the `.rt` sources](src). Wildcard, overflow, authorization-error, and escaped-scope behavior is also **tested** at the generated boundary in [Rust](../../tests/metrics_query.rs) and [Node.js](../../tests/metrics_query.mjs). |
-| Predicate and group-key ordering is normalized, duplicate entries are refused, limits are enforced, and equivalent pipelines have identical bytes, hashes, and track names. | **Tested** in [Rust](../../tests/metrics_query.rs) and [Node.js](../../tests/metrics_query.mjs). The MIR also proves that a successful `canonical_round_trip` returns the exact input bytes after bounded decode and re-encode. |
-| Rust, WasmGC, and LLVM wasm32 parse the same dashboard and relay view queries and return the same canonical bytes and authorization errors. | **Tested** in [Rust](../../tests/metrics_query.rs) and [Node.js](../../tests/metrics_query.mjs) against generated outputs. |
+| The parser, AST validation, canonical encoder, FNV-1a hash, base64url track-name encoder, and bounded decoder have no undefined behavior, never panic, and terminate (`#![total]`) for arbitrary byte slices and strings. | **Proven** by Rattle for the MIR of [src](src), with [fallible allocation](specs/Allows.antt) as the only allowance. |
+| A successful `ScopeSelector::matches` or `Plan::matches_scope` implies that the requested scope is within the selector prefix. `Plan::authorize` implies that the plan prefix is within the grant prefix, and `matches_plan` checks the requested scope against the grant before returning. | **Proven** by Rattle postconditions for the MIR of [src](src). Wildcard, overflow, authorization-error, and escaped-scope behavior is also **tested** at the generated boundary in [Rust](../../tests/metrics_query.rs) and [Node.js](../../tests/metrics_query.mjs). |
+| Predicate and group-key ordering is normalized, duplicate entries are refused, limits are enforced, and equivalent pipelines produce identical bytes, hashes, and track names. | **Tested** in [Rust](../../tests/metrics_query.rs) and [Node.js](../../tests/metrics_query.mjs). The MIR also **proves** that a successful `canonical_round_trip` returns the exact input bytes after bounded decode and re-encode. |
+| Rust, WasmGC, and LLVM wasm32 parse the same dashboard and relay view queries and return identical canonical bytes and authorization errors. | **Tested** in [Rust](../../tests/metrics_query.rs) and [Node.js](../../tests/metrics_query.mjs) against [metrics_query_vectors.txt](../../tests/metrics_query_vectors.txt). |
 | Translation, JavaScript runtimes, WebAssembly engines, and allocator behavior at the foreign boundary are correct. | **Tested**, not proven, by the generated Rust and both WebAssembly packages. |
 <!-- /proven -->
 
-The proof ends at MIR. This crate has no network, storage, TLS, or other
-foreign-function assumptions. Run `just prove` to check the committed MIR
-hashes and `just test` to exercise generated Rust, WasmGC, and LLVM wasm32.
+The proof ends at MIR. This crate has no network, storage, TLS, or other foreign-function assumptions.
+
+## Checks
+
+Run `just prove` on Linux to check the committed MIR hashes and `just test` to exercise generated Rust, WasmGC, and LLVM wasm32.

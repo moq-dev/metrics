@@ -1,0 +1,66 @@
+//! Which batches of each authenticated emitter were already applied.
+
+/// How far behind the newest batch of a run a retry is still told from a new one.
+pub const BATCH_WINDOW: u64 = 128;
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum BatchStatus {
+    Applied,
+    /// The batch was applied before.
+    Duplicate,
+    /// The batch is too far behind the newest one of its run to know.
+    Stale,
+    /// The table has no room for another active emitter.
+    Refused,
+}
+
+/// Bit `n` says that batch `newest - n` was applied.
+#[derive(Copy, Clone, Drop)]
+struct Run {
+    run_id: u128,
+    newest: u64,
+    applied: u128,
+}
+
+impl Run {
+    fn accept(&mut self, batch_id: u64) -> BatchStatus {
+        if batch_id > self.newest {
+            let ahead = batch_id - self.newest;
+            self.applied = if ahead < BATCH_WINDOW { (self.applied << ahead as u32) | 1 } else { 1 };
+            self.newest = batch_id;
+            return BatchStatus::Applied;
+        }
+        let behind = self.newest - batch_id;
+        if behind >= BATCH_WINDOW { return BatchStatus::Stale; }
+        let bit = 1u128 << behind as u32;
+        if self.applied & bit != 0 { return BatchStatus::Duplicate; }
+        self.applied |= bit;
+        BatchStatus::Applied
+    }
+}
+
+/// The two newest runs, so that a retry from before a restart is still known.
+#[derive(Drop)]
+pub struct Emitter {
+    pub id: u64,
+    pub seen_ms: u64,
+    current: Run,
+    previous: Option<Run>,
+}
+
+impl Emitter {
+    /// An emitter whose first batch is applied.
+    pub fn new(id: u64, seen_ms: u64, run_id: u128, batch_id: u64) -> Emitter {
+        Emitter { id, seen_ms, current: Run { run_id, newest: batch_id, applied: 1 }, previous: None }
+    }
+
+    pub fn accept(&mut self, run_id: u128, batch_id: u64) -> BatchStatus {
+        if self.current.run_id == run_id { return self.current.accept(batch_id); }
+        if let Some(previous) = &mut self.previous {
+            if previous.run_id == run_id { return previous.accept(batch_id); }
+        }
+        self.previous = Some(self.current);
+        self.current = Run { run_id, newest: batch_id, applied: 1 };
+        BatchStatus::Applied
+    }
+}

@@ -1,0 +1,169 @@
+//! Reads for live views and block writers. A key names one series or event until it is evicted, and finds nothing after.
+
+use metrics_wire::batch::HistogramSummary;
+use metrics_wire::model::{BucketRun, CounterValue, Event, ExpHistogram, GaugeValue, Labels};
+use crate::limits::Stats;
+use crate::series::{Point, PointKind, PointValue, Series, StreamKind};
+use crate::table::{HotRing, StoredEvent};
+
+fn length(count: usize) -> u32 { u32::try_from(count).unwrap_or(u32::MAX) }
+
+/// Whether a prefix covers a scope: it is empty, or the same, or ends where a segment of the scope does.
+fn covers(prefix: &str, scope: &str) -> bool {
+    if prefix.is_empty() || prefix == scope { return true; }
+    scope.starts_with(prefix) && scope.as_bytes().get(prefix.len()) == Some(&b'/')
+}
+
+impl HotRing {
+    pub fn stats(&self) -> Stats { self.stats }
+    /// What is charged against `max_bytes`: every table, and an upper bound of the heap of what is in them.
+    pub fn memory_bytes(&self) -> u64 { self.budget.used() }
+    pub fn series_count(&self) -> u32 { self.series.len() }
+    /// The prefixes of all scopes, with the empty one.
+    pub fn prefix_count(&self) -> u32 { self.prefixes.len() }
+
+    /// The first series, or the first one in a slot after that of `key`, which may be gone.
+    pub fn next_series(&self, key: Option<u64>) -> Option<u64> {
+        let start = match key { Some(key) => ((key & 0xffff_ffff) as u32).checked_add(1)?, None => 0 };
+        self.series.key(self.series.used_from(start)?)
+    }
+
+    /// The series, for other crates of Rattle.
+    pub fn series(&self, key: u64) -> Option<&Series> { self.series.get(self.series.resolve(key)?) }
+
+    /// The scope, which for an overflow series is the prefix that it is for, and empty for that of all scopes.
+    pub fn series_scope(&self, key: u64) -> Option<&str> { Some(self.prefixes.get(self.series(key)?.node)?.scope.text.as_str()) }
+    pub fn series_overflow(&self, key: u64) -> Option<bool> { Some(self.series(key)?.overflow) }
+    pub fn series_name(&self, key: u64) -> Option<&str> { Some(self.series(key)?.name.as_str()) }
+    pub fn series_kind(&self, key: u64) -> Option<StreamKind> { Some(self.series(key)?.kind) }
+    pub fn series_start_ms(&self, key: u64) -> Option<u64> { self.series(key)?.start_ms }
+    /// The last value of a cumulative counter as it was sent. The increases of its points give those since its last reset.
+    pub fn series_last_counter(&self, key: u64) -> Option<CounterValue> { self.series(key)?.last }
+    /// When the series ended, unless it went on since.
+    pub fn series_ended_ms(&self, key: u64) -> Option<u64> { self.series(key)?.ended_ms }
+    /// All increases since the series is here. For a histogram, the number of its observations.
+    pub fn series_total(&self, key: u64) -> Option<CounterValue> { Some(self.series(key)?.total) }
+    pub fn series_label_count(&self, key: u64) -> Option<u32> { Some(length(self.series(key)?.labels.pairs().len())) }
+    pub fn series_label_key(&self, key: u64, label: u32) -> Option<&str> { label_key(&self.series(key)?.labels, label) }
+    pub fn series_label_value(&self, key: u64, label: u32) -> Option<&str> { label_value(&self.series(key)?.labels, label) }
+    pub fn series_point_count(&self, key: u64) -> Option<u32> { Some(length(self.series(key)?.points.len())) }
+
+    /// The total of all integer Delta counters of this name at or below the prefix, with every folded one. An empty prefix
+    /// has all scopes. A series that is evicted takes its total with it. `None` if the sum has no value in a `u64`. This looks at every series.
+    pub fn delta_total(&self, prefix: &str, name: &str) -> Option<u64> {
+        let mut total = 0u64;
+        let mut at = self.series.used_from(0);
+        for _ in 0..self.series.len() {
+            let Some(index) = at else { break; };
+            let series = self.series.get(index)?;
+            if series.kind == StreamKind::DeltaInteger && series.name.as_str() == name {
+                if covers(prefix, &self.prefixes.get(series.node)?.scope.text) {
+                    if let CounterValue::Integer(value) = series.total { total = total.checked_add(value)?; }
+                }
+            }
+            at = self.series.used_from(index.saturating_add(1));
+        }
+        Some(total)
+    }
+
+    /// The points of a series are in the order of their cursors, the oldest at index 0.
+    pub fn point(&self, key: u64, index: u32) -> Option<&Point> { self.series(key)?.points.get(index as usize) }
+    pub fn point_timestamp_ms(&self, key: u64, index: u32) -> Option<u64> { Some(self.point(key, index)?.timestamp_ms) }
+    pub fn point_start_ms(&self, key: u64, index: u32) -> Option<u64> { self.point(key, index)?.start_ms }
+    pub fn point_cursor(&self, key: u64, index: u32) -> Option<u64> { Some(self.point(key, index)?.cursor) }
+    pub fn point_kind(&self, key: u64, index: u32) -> Option<PointKind> { Some(self.point(key, index)?.kind) }
+
+    pub fn point_counter(&self, key: u64, index: u32) -> Option<CounterValue> {
+        match self.point(key, index)?.value { PointValue::Counter(value) => Some(value), _ => None }
+    }
+
+    pub fn point_gauge(&self, key: u64, index: u32) -> Option<GaugeValue> {
+        match self.point(key, index)?.value { PointValue::Gauge(value) => Some(value), _ => None }
+    }
+
+    /// The whole histogram of a point, for other crates of Rattle.
+    pub fn histogram(&self, key: u64, index: u32) -> Option<&ExpHistogram> { self.series(key)?.histograms.get(index as usize)?.as_ref() }
+
+    pub fn point_histogram(&self, key: u64, index: u32) -> Option<HistogramSummary> {
+        let histogram = self.histogram(key, index)?;
+        Some(HistogramSummary {
+            scale: histogram.scale,
+            zero_threshold: histogram.zero_threshold,
+            zero_count: histogram.zero_count,
+            count: histogram.count(),
+            sum: histogram.sum,
+            min: histogram.min,
+            max: histogram.max,
+            positive_runs: length(histogram.positive().len()),
+            negative_runs: length(histogram.negative().len()),
+        })
+    }
+    pub fn point_positive_run(&self, key: u64, index: u32, run: u32) -> Option<BucketRun> {
+        self.histogram(key, index)?.positive().get(run as usize).copied()
+    }
+    pub fn point_negative_run(&self, key: u64, index: u32, run: u32) -> Option<BucketRun> {
+        self.histogram(key, index)?.negative().get(run as usize).copied()
+    }
+
+    /// The first point at or after `from` whose time is in the range. Late Delta samples come after newer ones, so a
+    /// range can have gaps.
+    pub fn next_in_range(&self, key: u64, from: u32, start_ms: u64, end_ms: u64) -> Option<u32> {
+        let series = self.series(key)?;
+        for index in from as usize..series.points.len() {
+            let point = series.points.get(index)?;
+            if point.timestamp_ms >= start_ms && point.timestamp_ms <= end_ms { return u32::try_from(index).ok(); }
+        }
+        None
+    }
+
+    /// The first point that was stored after this cursor, by halving.
+    pub fn first_after(&self, key: u64, cursor: u64) -> Option<u32> {
+        let series = self.series(key)?;
+        let mut low = 0usize;
+        let mut high = series.points.len();
+        for _ in 0..64 {
+            if low >= high { break; }
+            let middle = low.saturating_add((high - low) / 2);
+            if series.points.get(middle)?.cursor <= cursor { low = middle.saturating_add(1); } else { high = middle; }
+        }
+        if low < series.points.len() { u32::try_from(low).ok() } else { None }
+    }
+
+    /// Fixes every point and event that is here, and gives the cursor of the newest. Later folded samples get points of
+    /// their own, so a block writer can read up to this cursor while samples come in.
+    pub fn seal(&mut self) -> u64 {
+        self.sealed = self.cursor.saturating_sub(1);
+        self.sealed
+    }
+
+    /// Says that everything up to this cursor is stored elsewhere. No cursor beyond the last seal counts.
+    pub fn mark_flushed(&mut self, cursor: u64) { self.flushed = self.flushed.max(cursor.min(self.sealed)); }
+    pub fn flushed_cursor(&self) -> u64 { self.flushed }
+
+    fn stored_event(&self, key: u64) -> Option<&StoredEvent> { self.events.get(self.events.resolve(key)?) }
+
+    pub fn event_count(&self) -> u32 { self.events.len() }
+    /// The oldest event.
+    pub fn first_event(&self) -> Option<u64> { self.events.key(self.events.oldest()?) }
+    /// The one that came next.
+    pub fn next_event(&self, key: u64) -> Option<u64> { self.events.key(self.events.newer(self.events.resolve(key)?)?) }
+
+    /// The event, for other crates of Rattle.
+    pub fn event(&self, key: u64) -> Option<&Event> { Some(&self.stored_event(key)?.event) }
+    pub fn event_cursor(&self, key: u64) -> Option<u64> { Some(self.stored_event(key)?.cursor) }
+    pub fn event_emitter_id(&self, key: u64) -> Option<u64> { Some(self.stored_event(key)?.emitter_id) }
+    pub fn event_run_id(&self, key: u64) -> Option<u128> { Some(self.stored_event(key)?.run_id) }
+    pub fn event_seq(&self, key: u64) -> Option<u64> { Some(self.event(key)?.seq) }
+    pub fn event_timestamp_ms(&self, key: u64) -> Option<u64> { Some(self.event(key)?.timestamp_ms) }
+    pub fn event_scope(&self, key: u64) -> Option<&str> { Some(self.event(key)?.scope.text.as_str()) }
+    pub fn event_kind(&self, key: u64) -> Option<&str> { Some(self.event(key)?.kind.as_str()) }
+    pub fn event_label_count(&self, key: u64) -> Option<u32> { Some(length(self.event(key)?.labels.pairs().len())) }
+    pub fn event_label_key(&self, key: u64, label: u32) -> Option<&str> { label_key(&self.event(key)?.labels, label) }
+    pub fn event_label_value(&self, key: u64, label: u32) -> Option<&str> { label_value(&self.event(key)?.labels, label) }
+    pub fn event_field_count(&self, key: u64) -> Option<u32> { Some(length(self.event(key)?.fields().len())) }
+    pub fn event_field_key(&self, key: u64, field: u32) -> Option<&str> { Some(self.event(key)?.fields().get(field as usize)?.key.as_str()) }
+    pub fn event_field_value(&self, key: u64, field: u32) -> Option<&str> { Some(self.event(key)?.fields().get(field as usize)?.value.as_str()) }
+}
+
+fn label_key(labels: &Labels, index: u32) -> Option<&str> { Some(labels.pairs().get(index as usize)?.key.as_str()) }
+fn label_value(labels: &Labels, index: u32) -> Option<&str> { Some(labels.pairs().get(index as usize)?.value.as_str()) }

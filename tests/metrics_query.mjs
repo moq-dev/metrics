@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { load as loadGC } from "../.tmp/js/index.mjs";
-import { load as loadLLVM } from "../.tmp/wasm32/index.mjs";
+import { load as loadGC } from "../.tmp/crates/metrics_query/js/index.mjs";
+import { load as loadLLVM } from "../.tmp/crates/metrics_query/wasm32/index.mjs";
 
 const encoder = new TextEncoder();
 const grant = "cdn/p1";

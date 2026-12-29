@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { load as loadGC } from "../.tmp/js/index.mjs";
-import { load as loadLLVM } from "../.tmp/wasm32/index.mjs";
+import { load as loadGC } from "../.tmp/crates/metrics_ring/js/index.mjs";
+import { load as loadLLVM } from "../.tmp/crates/metrics_ring/wasm32/index.mjs";
 
 const cases = readFileSync(new URL("../rattle/metrics_ring/mir/cases.txt", import.meta.url), "utf8").trim().split("\n");
 const encoder = new TextEncoder();

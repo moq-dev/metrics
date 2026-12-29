@@ -4,7 +4,7 @@
 
 Eliminate redundant CI work on docs-only and single-crate PRs, prevent a hung merge-queue build from wedging the `public-linux-arm64` runner for 6 hours, report merge-queue telemetry to Kixel Quest, and stop wrapping `just ci` in an outer `quest gate` that bypasses `quest test`'s per-task CPU/RAM admission control.
 
-Non-goals: granting `id-token: write` on the candidate build job before the `quest-queue/*/candidate` ruleset and runner lifetime are settled (`/quest/m0/queue-task-cache-publishing.md`), or splitting per-crate tasks in `quest.toml` (`/quest/m0/parameterized-justfile-and-snek-issues.md`).
+Non-goals: granting `id-token: write` on the candidate build job before the `quest-queue/*/candidate` ruleset and runner lifetime are settled (`/quest/m0/queue-task-cache-publishing.md`), or splitting per-crate tasks in `quest.toml`.
 
 ## Plan
 
@@ -22,6 +22,5 @@ Non-goals: granting `id-token: write` on the candidate build job before the `que
 
 ## Related
 
-- [Split per-crate parallel test tasks, isolate .tmp paths, and file upstream snek issues](/quest/m0/parameterized-justfile-and-snek-issues.md) - multiplies the benefit of diff-scoping by narrowing `quest.toml` task `paths` per crate
 - [Enable remote task-cache publishing on merge-queue builds](/quest/m0/queue-task-cache-publishing.md) - follow-up once the `quest-queue/*/candidate` ruleset and runner lifetime are settled
 - [Cache Nix devShells and split a lightweight check shell](/quest/m0/nix-devshell-caching-and-split.md) - pairs `.#check` with diff-scoped `just ci` so docs-only queue runs avoid realizing the full shell

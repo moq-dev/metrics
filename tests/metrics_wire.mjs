@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { load as loadGC } from "../.tmp/js/index.mjs";
-import { load as loadLLVM } from "../.tmp/wasm32/index.mjs";
+import { load as loadGC } from "../.tmp/crates/metrics_wire/js/index.mjs";
+import { load as loadLLVM } from "../.tmp/crates/metrics_wire/wasm32/index.mjs";
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8").trim();
 const golden = new Uint8Array(Buffer.from(read("metrics_wire.hex"), "hex"));

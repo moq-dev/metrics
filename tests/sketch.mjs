@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 
 const loaders = [
-	(await import("../.tmp/js/index.mjs")).load,
-	(await import("../.tmp/wasm32/index.mjs")).load,
+	(await import("../.tmp/crates/metrics_sketch/js/index.mjs")).load,
+	(await import("../.tmp/crates/metrics_sketch/wasm32/index.mjs")).load,
 ];
 
 for (const load of loaders) {

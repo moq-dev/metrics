@@ -4,7 +4,7 @@
 
 Publish `moq-dev/metrics`'s Nix devShells (including the custom `snek` + `mir2llvm-web` derivation) to `https://nix.kixel.quest` so fresh hosts, CI runners, and `rattle2` flake bumps substitute them instead of hitting `HTTP 404` and compiling `snek` + `mir2llvm` in release mode from source, and isolate fast lint/format tasks onto a lightweight shell that does not realize or key on `snek`/LLVM/`nodejs_24`.
 
-Non-goals: modifying `kixel-ai/snek` directly (upstream wasm32 support is tracked in `kixel-ai/snek#568`) or changing `just test` crate recipes (`/quest/m0/parameterized-justfile-and-snek-issues.md`).
+Non-goals: modifying `kixel-ai/snek` directly (upstream wasm32 support is tracked in `kixel-ai/snek#568`) or changing `just test` crate recipes.
 
 ## Plan
 
@@ -23,5 +23,4 @@ Non-goals: modifying `kixel-ai/snek` directly (upstream wasm32 support is tracke
 
 ## Related
 
-- [Split per-crate parallel test tasks, isolate .tmp paths, and file upstream snek issues](/quest/m0/parameterized-justfile-and-snek-issues.md) - also modifies `quest.toml` task definitions
 - [Diff-scope just ci and merge queue, add timeout and telemetry, and drop outer quest gate](/quest/m0/ci-queue-diff-scoping-and-gating.md) - pairs diff-scoped `just ci` with `.#check` so docs-only runs skip both heavy tasks and the full devShell

@@ -58,3 +58,9 @@ explain *crates:
 ci *args:
     quest check
     quest test --tier gate "$@"
+
+# Test the bounded alert evaluator through native Rust and wasm32.
+
+# Run the alert evaluator's native and wasm32 contract suites.
+test-alert:
+    just test-crate metrics_alert metrics_alert --include-tests

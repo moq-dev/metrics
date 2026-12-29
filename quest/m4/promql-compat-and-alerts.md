@@ -20,7 +20,6 @@ Non-goals: writing the pure PromQL parser/NFA/evaluator (`/quest/m4/promql-evalu
 
 - [Assemble native x86-64 Linux Rattle server binary and HTTP/JSON API](/quest/m3/native-server-and-http.md) - hosts the PromQL HTTP endpoints and alert evaluator loop
 - [Proven PromQL parser, bounded NFA regex matcher, and vector evaluator (metrics_promql)](/quest/m4/promql-evaluator-core.md) - supplies the proven PromQL parser, NFA regex matcher, and evaluator
-- [Proven sans-IO alert evaluator and notification state machine (metrics_alert)](/quest/m4/alert-engine-core.md) - supplies the proven sans-IO alert evaluator and notification state machine
 
 ## Related
 

@@ -1,0 +1,40 @@
+//! Deterministic replay cases used by both translated test surfaces.
+use std::num::MaybeNan;
+use metrics_core::{DataQuality, Finite};
+use crate::eval::*;
+use crate::ha::*;
+use crate::notify::*;
+
+fn finite(value: f64) -> Option<Finite> { Finite::new(MaybeNan::new(value)) }
+
+pub fn replay_cases(_data: &[u8]) -> u8 {
+    let Some(threshold) = finite(10.0) else { return 1; };
+    let Ok(rule) = AlertRule::new("cpu", "query/cpu", Comparator::Greater, threshold, 1000,
+        true, true, OnIncompleteData::Hold, "ops", 5000) else { return 2; };
+    let Ok(mut evaluator) = Evaluator::new(rule, 8) else { return 3; };
+    let Some(high_value) = finite(12.0) else { return 4; };
+    let high = EvaluatedSeries::new(7, Some(high_value), DataQuality::exact(), false);
+    let Ok(events) = evaluator.tick(0, &[high]) else { return 5; };
+    if !events.is_empty() { return 6; }
+    let Ok(events) = evaluator.tick(999, &[high]) else { return 7; };
+    if !events.is_empty() { return 8; }
+    let Ok(events) = evaluator.tick(1000, &[high]) else { return 9; };
+    if events.len() != 1 || events[0].state() != AlertState::Firing { return 10; }
+    let held = EvaluatedSeries::new(7, Some(high_value), DataQuality::type_mismatch_skipped(), false);
+    let Ok(events) = evaluator.tick(1100, &[held]) else { return 11; };
+    if events.len() != 1 { return 12; }
+    let Some(low_value) = finite(1.0) else { return 13; };
+    let healthy = EvaluatedSeries::new(7, Some(low_value), DataQuality::exact(), false);
+    let Ok(events) = evaluator.tick(1200, &[healthy]) else { return 14; };
+    if events.len() != 1 { return 15; }
+
+    let Ok(mode) = AlertHaMode::standby("peer") else { return 16; };
+    let Ok(mut ha) = HaState::new(mode, 100) else { return 17; };
+    if ha.tick(0) != HaAction::Suppress || ha.receive_primary_heartbeat(10) != HaAction::Suppress
+        || ha.tick(20) != HaAction::Suppress || ha.tick(110) != HaAction::Promoted
+        || ha.receive_primary_heartbeat(110) != HaAction::Yielded { return 18; }
+    let Ok(mut dead) = DeadMan::new(1000) else { return 19; };
+    if !dead.tick(0) || dead.tick(999) || !dead.tick(1000) { return 20; }
+
+    0
+}

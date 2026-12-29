@@ -1,0 +1,170 @@
+//! Explicit active/standby ownership and dead-man heartbeats.
+use metrics_core::valid_text;
+
+pub const MAX_PEER_TEXT: usize = 256;
+
+#[derive(Eq, PartialEq, Drop)]
+pub enum AlertHaMode {
+    Standalone,
+    Primary { peer: String },
+    Standby { primary: String },
+}
+
+#[derive(Eq, PartialEq, Drop)]
+pub struct DedupKey {
+    rule_id: String,
+    fingerprint: u64,
+    starts_at: u64,
+}
+
+impl DedupKey {
+    /// Receivers use all three fields. Keeping the start in the key makes a
+    /// reset a new incident even when the fingerprint is unchanged.
+    pub fn new(rule_id: &str, fingerprint: u64, starts_at: u64) -> Result<DedupKey, HaError> {
+        if !valid_text(rule_id, MAX_PEER_TEXT) { return Err(HaError::Invalid); }
+        let mut id = String::new();
+        id.try_push_str(rule_id).map_err(|_| HaError::Allocation)?;
+        Ok(DedupKey { rule_id: id, fingerprint, starts_at })
+    }
+    pub fn rule_id(&self) -> &str { &self.rule_id }
+    pub fn fingerprint(&self) -> u64 { self.fingerprint }
+    pub fn starts_at(&self) -> u64 { self.starts_at }
+    pub fn token(&self) -> Option<String> {
+        let mut out = String::new();
+        out.try_push_str(self.rule_id.as_str()).ok()?;
+        out.try_push(':').ok()?;
+        let alphabet = b"0123456789abcdef";
+        for byte in self.hash().to_be_bytes() {
+            let high = (byte >> 4) as usize;
+            let low = (byte & 15) as usize;
+            out.try_push(*alphabet.get(high)? as char).ok()?;
+            out.try_push(*alphabet.get(low)? as char).ok()?;
+        }
+        Some(out)
+    }
+    pub fn hash(&self) -> u64 {
+        // This stable hint mixes every component. Receivers still compare the
+        // complete tuple because a hash is not an identity guarantee.
+        let mut mixed = 14695981039346656037u64;
+        for byte in self.rule_id.as_bytes() {
+            mixed = (mixed ^ (*byte as u64)).wrapping_mul(1099511628211u64);
+        }
+        mixed = (mixed ^ self.fingerprint).wrapping_mul(1099511628211u64);
+        (mixed ^ self.starts_at).wrapping_mul(1099511628211u64)
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum HaAction { Emit, Suppress, Promoted, Yielded }
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum HaError { Invalid, Allocation, Overflow }
+
+#[derive(Drop)]
+pub struct HaState {
+    mode: AlertHaMode,
+    heartbeat_timeout_ms: u64,
+    last_primary_heartbeat: Option<u64>,
+    started_at: Option<u64>,
+    active: bool,
+}
+
+impl AlertHaMode {
+    pub fn standalone() -> AlertHaMode { AlertHaMode::Standalone }
+    pub fn primary(peer: &str) -> Result<AlertHaMode, HaError> {
+        if !valid_text(peer, MAX_PEER_TEXT) { return Err(HaError::Invalid); }
+        let mut text = String::new();
+        text.try_push_str(peer).map_err(|_| HaError::Allocation)?;
+        Ok(AlertHaMode::Primary { peer: text })
+    }
+    pub fn standby(primary: &str) -> Result<AlertHaMode, HaError> {
+        if !valid_text(primary, MAX_PEER_TEXT) { return Err(HaError::Invalid); }
+        let mut text = String::new();
+        text.try_push_str(primary).map_err(|_| HaError::Allocation)?;
+        Ok(AlertHaMode::Standby { primary: text })
+    }
+}
+
+impl HaState {
+    pub fn new(mode: AlertHaMode, heartbeat_timeout_ms: u64) -> Result<HaState, HaError> {
+        if heartbeat_timeout_ms == 0 { return Err(HaError::Invalid); }
+        match &mode {
+            AlertHaMode::Standalone => {}
+            AlertHaMode::Primary { peer } | AlertHaMode::Standby { primary: peer } => {
+                if !valid_text(peer.as_str(), MAX_PEER_TEXT) { return Err(HaError::Invalid); }
+            }
+        }
+        Ok(HaState { active: matches!(mode, AlertHaMode::Standalone | AlertHaMode::Primary { .. }),
+            mode, heartbeat_timeout_ms, last_primary_heartbeat: None, started_at: None })
+    }
+
+    pub fn active(&self) -> bool { self.active }
+    pub fn heartbeat_timeout_ms(&self) -> u64 { self.heartbeat_timeout_ms }
+    pub fn last_primary_heartbeat(&self) -> Option<u64> { self.last_primary_heartbeat }
+    pub fn mode(&self) -> &AlertHaMode { &self.mode }
+    pub fn mode_tag(&self) -> u8 {
+        match self.mode {
+            AlertHaMode::Standalone => 0,
+            AlertHaMode::Primary { .. } => 1,
+            AlertHaMode::Standby { .. } => 2,
+        }
+    }
+
+    /// A primary emits every tick. A standby emits only after a timed-out heartbeat.
+    pub fn tick(&mut self, now_ms: u64) -> HaAction {
+        match self.mode {
+            AlertHaMode::Standalone | AlertHaMode::Primary { .. } => { self.active = true; HaAction::Emit }
+            AlertHaMode::Standby { .. } => {
+                if self.started_at.is_none() { self.started_at = Some(now_ms); }
+                let timed_out = match self.last_primary_heartbeat {
+                    None => now_ms.saturating_sub(self.started_at.unwrap_or(now_ms)) >= self.heartbeat_timeout_ms,
+                    Some(last) => now_ms.saturating_sub(last) >= self.heartbeat_timeout_ms,
+                };
+                if timed_out {
+                    let was_active = self.active;
+                    self.active = true;
+                    if was_active { HaAction::Emit } else { HaAction::Promoted }
+                } else {
+                    let was_active = self.active;
+                    self.active = false;
+                    if was_active { HaAction::Yielded } else { HaAction::Suppress }
+                }
+            }
+        }
+    }
+
+    /// A standby receiving a valid primary heartbeat immediately yields ownership.
+    pub fn receive_primary_heartbeat(&mut self, at_ms: u64) -> HaAction {
+        if let Some(last) = self.last_primary_heartbeat {
+            if at_ms < last { return HaAction::Suppress; }
+        }
+        self.last_primary_heartbeat = Some(at_ms);
+        if matches!(self.mode, AlertHaMode::Standby { .. }) {
+            let was_active = self.active;
+            self.active = false;
+            if was_active { HaAction::Yielded } else { HaAction::Suppress }
+        } else { HaAction::Suppress }
+    }
+}
+
+#[derive(Drop)]
+pub struct DeadMan {
+    interval_ms: u64,
+    last_emit: Option<u64>,
+}
+
+impl DeadMan {
+    pub fn new(interval_ms: u64) -> Result<DeadMan, HaError> {
+        if interval_ms == 0 { Err(HaError::Invalid) } else { Ok(DeadMan { interval_ms, last_emit: None }) }
+    }
+    pub fn interval_ms(&self) -> u64 { self.interval_ms }
+    pub fn last_emit(&self) -> Option<u64> { self.last_emit }
+    pub fn tick(&mut self, now_ms: u64) -> bool {
+        let due = match self.last_emit {
+            None => true,
+            Some(last) => now_ms.saturating_sub(last) >= self.interval_ms,
+        };
+        if due { self.last_emit = Some(now_ms); }
+        due
+    }
+}

@@ -1,0 +1,464 @@
+//! Typed alert rules and a deterministic, bounded evaluator.
+use std::collections::BTreeMap;
+use std::num::MaybeNan;
+use metrics_core::{DataQuality, Finite, valid_text};
+
+pub const MAX_RULE_TEXT: usize = 256;
+pub const MAX_QUERY_REF: usize = 512;
+pub const MAX_ACTIVE_ALERTS: usize = 4096;
+pub const MAX_EVALUATED_SERIES: usize = 1024;
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum AlertError { Invalid, Allocation, Capacity, Overflow }
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum Comparator { Greater, GreaterEqual, Less, LessEqual, Equal, NotEqual }
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum OnIncompleteData { Hold, Alert, EvaluateAnyway }
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum AlertState { Pending, Firing, Resolved, Held }
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum AlertAction { None, Started, Repeated, Resolved, Held }
+
+#[derive(Eq, PartialEq, Drop)]
+pub struct AlertRule {
+    rule_id: String,
+    query_ref: String,
+    comparator: Comparator,
+    threshold: Finite,
+    for_ms: u64,
+    resolve_on_healthy: bool,
+    maintenance_hold: bool,
+    on_incomplete: OnIncompleteData,
+    group: String,
+    repeat_ms: u64,
+}
+
+impl AlertRule {
+    pub fn new(
+        rule_id: &str,
+        query_ref: &str,
+        comparator: Comparator,
+        threshold: Finite,
+        for_ms: u64,
+        resolve_on_healthy: bool,
+        maintenance_hold: bool,
+        on_incomplete: OnIncompleteData,
+        group: &str,
+        repeat_ms: u64,
+    ) -> Result<AlertRule, AlertError> {
+        if !valid_text(rule_id, MAX_RULE_TEXT) || !valid_text(query_ref, MAX_QUERY_REF)
+            || !valid_text(group, MAX_RULE_TEXT) { return Err(AlertError::Invalid); }
+        let mut id = String::new();
+        let mut query = String::new();
+        let mut owned_group = String::new();
+        id.try_push_str(rule_id).map_err(|_| AlertError::Allocation)?;
+        query.try_push_str(query_ref).map_err(|_| AlertError::Allocation)?;
+        owned_group.try_push_str(group).map_err(|_| AlertError::Allocation)?;
+        Ok(AlertRule { rule_id: id, query_ref: query, comparator, threshold, for_ms,
+            resolve_on_healthy, maintenance_hold, on_incomplete, group: owned_group, repeat_ms })
+    }
+
+    pub fn rule_id(&self) -> &str { &self.rule_id }
+    pub fn query_ref(&self) -> &str { &self.query_ref }
+    pub fn comparator(&self) -> Comparator { self.comparator }
+    pub fn threshold(&self) -> Finite { self.threshold }
+    pub fn for_ms(&self) -> u64 { self.for_ms }
+    pub fn resolve_on_healthy(&self) -> bool { self.resolve_on_healthy }
+    pub fn maintenance_hold(&self) -> bool { self.maintenance_hold }
+    pub fn on_incomplete(&self) -> OnIncompleteData { self.on_incomplete }
+    pub fn group(&self) -> &str { &self.group }
+    pub fn repeat_ms(&self) -> u64 { self.repeat_ms }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct EvaluatedSeries {
+    fingerprint: u64,
+    value: Option<Finite>,
+    quality: DataQuality,
+    maintenance: bool,
+    observed_at: Option<u64>,
+    end_of_series: bool,
+}
+
+impl EvaluatedSeries {
+    pub fn new(fingerprint: u64, value: Option<Finite>, quality: DataQuality, maintenance: bool) -> EvaluatedSeries {
+        EvaluatedSeries { fingerprint, value, quality, maintenance, observed_at: None, end_of_series: false }
+    }
+    pub fn with_timestamp(fingerprint: u64, value: Option<Finite>, quality: DataQuality,
+        maintenance: bool, observed_at: u64) -> EvaluatedSeries {
+        EvaluatedSeries { fingerprint, value, quality, maintenance, observed_at: Some(observed_at), end_of_series: false }
+    }
+    pub fn end_of_series(fingerprint: u64, quality: DataQuality) -> EvaluatedSeries {
+        EvaluatedSeries { fingerprint, value: None, quality, maintenance: false,
+            observed_at: None, end_of_series: true }
+    }
+    pub fn fingerprint(&self) -> u64 { self.fingerprint }
+    pub fn value(&self) -> Option<Finite> { self.value }
+    pub fn quality(&self) -> DataQuality { self.quality }
+    pub fn maintenance(&self) -> bool { self.maintenance }
+    pub fn observed_at(&self) -> Option<u64> { self.observed_at }
+    pub fn is_end_of_series(&self) -> bool { self.end_of_series }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct AlertEvent {
+    fingerprint: u64,
+    incident_fingerprint: u64,
+    state: AlertState,
+    action: AlertAction,
+    starts_at: u64,
+    incident_starts_at: u64,
+    at_ms: u64,
+    quality: DataQuality,
+    notification: bool,
+}
+
+impl AlertEvent {
+    pub fn fingerprint(&self) -> u64 { self.fingerprint }
+    pub fn incident_fingerprint(&self) -> u64 { self.incident_fingerprint }
+    pub fn state(&self) -> AlertState { self.state }
+    pub fn action(&self) -> AlertAction { self.action }
+    pub fn starts_at(&self) -> u64 { self.starts_at }
+    pub fn incident_starts_at(&self) -> u64 { self.incident_starts_at }
+    pub fn at_ms(&self) -> u64 { self.at_ms }
+    pub fn quality(&self) -> DataQuality { self.quality }
+    pub fn notification(&self) -> bool { self.notification }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+struct ActiveAlert {
+    state: AlertState,
+    held_from: AlertState,
+    starts_at: u64,
+    last_notification: u64,
+    quality: DataQuality,
+    notified: bool,
+    fired_at: Option<u64>,
+}
+
+#[derive(Drop)]
+pub struct Evaluator {
+    rule: AlertRule,
+    active: BTreeMap<u64, ActiveAlert>,
+    capacity: usize,
+    group_last_notification: Option<u64>,
+    group_fingerprint: Option<u64>,
+    group_starts_at: Option<u64>,
+    firing_count: usize,
+    shed_count: u64,
+}
+
+impl Evaluator {
+    pub fn new(rule: AlertRule, capacity: u32) -> Result<Evaluator, AlertError> {
+        let capacity = capacity as usize;
+        if capacity == 0 || capacity > MAX_ACTIVE_ALERTS { return Err(AlertError::Capacity); }
+        Ok(Evaluator { rule, active: BTreeMap::new(), capacity,
+            group_last_notification: None, group_fingerprint: None, group_starts_at: None,
+            firing_count: 0, shed_count: 0 })
+    }
+
+    pub fn rule(&self) -> &AlertRule { &self.rule }
+    pub fn rule_id_copy(&self) -> Option<String> {
+        let mut id = String::new();
+        id.try_push_str(self.rule.rule_id.as_str()).ok()?;
+        Some(id)
+    }
+    pub fn rule_group_copy(&self) -> Option<String> {
+        let mut group = String::new();
+        group.try_push_str(self.rule.group.as_str()).ok()?;
+        Some(group)
+    }
+    pub fn active_count(&self) -> u64 { self.active.len() as u64 }
+    pub fn capacity(&self) -> u64 { self.capacity as u64 }
+    pub fn shed_count(&self) -> u64 { self.shed_count }
+    pub fn state(&self, fingerprint: u64) -> Option<AlertState> {
+        Some(self.active.get(&fingerprint)?.state)
+    }
+    pub fn starts_at(&self, fingerprint: u64) -> Option<u64> {
+        Some(self.active.get(&fingerprint)?.starts_at)
+    }
+
+    pub fn tick(&mut self, now_ms: u64, series: &[EvaluatedSeries]) -> Result<Vec<AlertEvent>, AlertError> {
+        self.tick_owned(now_ms, series, true)
+    }
+
+    /// Evaluate a batch while the caller owns or suppresses notification delivery.
+    /// Suppressed firing transitions remain eligible for `replay_firing` after promotion.
+    pub fn tick_owned(&mut self, now_ms: u64, series: &[EvaluatedSeries], emit: bool)
+        -> Result<Vec<AlertEvent>, AlertError> {
+        if series.len() > MAX_EVALUATED_SERIES { return Err(AlertError::Capacity); }
+        self.shed_count = 0;
+        let mut events = Vec::new();
+        for sample in series {
+            if self.active.get(&sample.fingerprint).is_some() || sample.end_of_series {
+                self.append_tick(now_ms, sample, emit, &mut events)?;
+            }
+        }
+        for sample in series {
+            if self.active.get(&sample.fingerprint).is_some() || sample.end_of_series { continue; }
+            self.append_tick(now_ms, sample, emit, &mut events)?;
+        }
+        Ok(events)
+    }
+
+    fn append_tick(&mut self, now_ms: u64, sample: &EvaluatedSeries, emit: bool,
+        events: &mut Vec<AlertEvent>) -> Result<(), AlertError> {
+        match self.tick_one(now_ms, sample, emit) {
+            Ok(Some(event)) => events.try_push(event).map_err(|_| AlertError::Allocation),
+            Ok(None) => Ok(()),
+            Err(AlertError::Capacity) => {
+                self.shed_count = self.shed_count.saturating_add(1);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Re-emit firing incidents that were evaluated while notification ownership was suppressed.
+    pub fn replay_firing(&mut self, now_ms: u64, last_primary_heartbeat: Option<u64>)
+        -> Result<Vec<AlertEvent>, AlertError> {
+        let mut keys = Vec::new();
+        let mut already_announced = Vec::new();
+        for (fingerprint, alert) in self.active.iter() {
+            if alert.state == AlertState::Firing && !alert.notified {
+                if last_primary_heartbeat.map(|at| alert.fired_at.unwrap_or(alert.starts_at) <= at).unwrap_or(false) {
+                    already_announced.try_push(*fingerprint).map_err(|_| AlertError::Allocation)?;
+                    continue;
+                }
+                keys.try_push(*fingerprint).map_err(|_| AlertError::Allocation)?;
+            }
+        }
+        for fingerprint in &already_announced {
+            if let Some(stored) = self.active.get_mut(fingerprint) { stored.notified = true; }
+        }
+        if !already_announced.is_empty() {
+            self.group_last_notification = last_primary_heartbeat.or(Some(now_ms));
+        }
+        let mut events = Vec::new();
+        for fingerprint in keys {
+            let joined = self.group_join_notification(now_ms);
+            let Some(alert) = self.active.get_mut(&fingerprint) else { continue; };
+            if !joined {
+                alert.notified = true;
+                continue;
+            }
+            alert.notified = true;
+            alert.last_notification = now_ms;
+            let incident_fingerprint = self.group_fingerprint.unwrap_or(fingerprint);
+            let incident_starts_at = self.group_starts_at.unwrap_or(alert.starts_at);
+            events.try_push(AlertEvent { fingerprint, incident_fingerprint, state: AlertState::Firing,
+                action: AlertAction::Started, starts_at: alert.starts_at, incident_starts_at,
+                at_ms: now_ms, quality: alert.quality, notification: true }).map_err(|_| AlertError::Allocation)?;
+        }
+        Ok(events)
+    }
+
+    fn tick_one(&mut self, now_ms: u64, sample: &EvaluatedSeries, emit: bool)
+        -> Result<Option<AlertEvent>, AlertError> {
+        if sample.end_of_series {
+            return Ok(self.expire(now_ms, sample, emit));
+        }
+        if sample.maintenance && self.rule.maintenance_hold {
+            return self.hold(now_ms, sample);
+        }
+        let incomplete = sample.quality.bits() != 0 || sample.value.is_none();
+        let breach = match self.rule.on_incomplete {
+            OnIncompleteData::Hold if incomplete => return self.hold(now_ms, sample),
+            OnIncompleteData::Alert if incomplete => true,
+            OnIncompleteData::EvaluateAnyway if sample.value.is_none() => return self.hold(now_ms, sample),
+            _ => match sample.value {
+                Some(value) => self.matches(value),
+                None => false,
+            },
+        };
+        if breach { self.breaching(now_ms, sample, emit) } else { self.healthy(now_ms, sample, emit) }
+    }
+
+    fn matches(&self, value: Finite) -> bool {
+        let left = value.get();
+        let right = self.rule.threshold.get();
+        match self.rule.comparator {
+            Comparator::Greater => left > right,
+            Comparator::GreaterEqual => left >= right,
+            Comparator::Less => left < right,
+            Comparator::LessEqual => left <= right,
+            Comparator::Equal => left == right,
+            Comparator::NotEqual => left != right,
+        }
+    }
+
+    fn room(&mut self) -> Result<(), AlertError> {
+        if self.active.len() < self.capacity { Ok(()) } else { Err(AlertError::Capacity) }
+    }
+
+    fn insert(&mut self, fingerprint: u64, alert: ActiveAlert) -> Result<(), AlertError> {
+        self.room()?;
+        match self.active.try_put(fingerprint, alert) {
+            Ok(_) => Ok(()),
+            Err(_) => Err(AlertError::Allocation),
+        }
+    }
+
+    fn hold(&mut self, now_ms: u64, sample: &EvaluatedSeries) -> Result<Option<AlertEvent>, AlertError> {
+        let fingerprint = sample.fingerprint;
+        let old = self.active.get(&fingerprint).map(|it| *it);
+        let Some(previous) = old else { return Ok(None); };
+        let starts_at = previous.starts_at;
+        let held_from = if previous.state == AlertState::Held { previous.held_from } else { previous.state };
+        match self.active.get_mut(&fingerprint) {
+            Some(alert) => {
+                alert.state = AlertState::Held;
+                alert.held_from = held_from;
+                alert.quality = sample.quality;
+            }
+            None => return Ok(None),
+        }
+        if old.map(|it| it.state) == Some(AlertState::Held) { return Ok(None); }
+        Ok(Some(AlertEvent { fingerprint, incident_fingerprint: self.group_fingerprint.unwrap_or(fingerprint),
+            state: AlertState::Held, action: AlertAction::Held, starts_at,
+            incident_starts_at: self.group_starts_at.unwrap_or(starts_at),
+            at_ms: now_ms, quality: sample.quality, notification: false }))
+    }
+
+    fn breaching(&mut self, now_ms: u64, sample: &EvaluatedSeries, emit: bool)
+        -> Result<Option<AlertEvent>, AlertError> {
+        let fingerprint = sample.fingerprint;
+        let old = self.active.get(&fingerprint).map(|it| *it);
+        let starts_at = sample.observed_at.unwrap_or(now_ms);
+        if old.is_none() { self.room()?; }
+        let mut alert = old.unwrap_or(ActiveAlert { state: AlertState::Pending, held_from: AlertState::Pending,
+            starts_at, last_notification: now_ms, quality: sample.quality, notified: false, fired_at: None });
+        if old.is_none() || alert.state == AlertState::Resolved {
+            alert.state = AlertState::Pending;
+            alert.held_from = AlertState::Pending;
+            alert.starts_at = starts_at;
+            alert.last_notification = now_ms;
+            alert.notified = false;
+            alert.fired_at = None;
+        } else if alert.state == AlertState::Held {
+            alert.state = alert.held_from;
+        }
+        alert.quality = sample.quality;
+        let elapsed = now_ms.saturating_sub(alert.starts_at);
+        let mut action = AlertAction::None;
+        let mut notification = false;
+        if alert.state == AlertState::Pending && elapsed >= self.rule.for_ms {
+            alert.state = AlertState::Firing;
+            alert.last_notification = now_ms;
+            action = AlertAction::Started;
+            alert.fired_at = Some(now_ms);
+            self.firing_count = self.firing_count.saturating_add(1);
+            self.ensure_group_identity(fingerprint, alert.starts_at);
+            notification = emit && self.group_should_notify(now_ms, action);
+        } else if alert.state == AlertState::Firing && !alert.notified {
+            action = AlertAction::Started;
+            notification = emit && self.group_join_notification(now_ms);
+        } else if alert.state == AlertState::Firing && self.rule.repeat_ms > 0
+            && now_ms.saturating_sub(alert.last_notification) >= self.rule.repeat_ms {
+            alert.last_notification = now_ms;
+            action = AlertAction::Repeated;
+            notification = emit && self.group_should_notify(now_ms, action);
+        }
+        if notification || (emit && action == AlertAction::Started
+            && self.group_last_notification == Some(now_ms)) { alert.notified = true; }
+        match self.active.get_mut(&fingerprint) {
+            Some(stored) => *stored = alert,
+            None => self.insert(fingerprint, alert)?,
+        }
+        if action == AlertAction::None { Ok(None) } else {
+            Ok(Some(AlertEvent { fingerprint, incident_fingerprint: self.group_fingerprint.unwrap_or(fingerprint),
+                state: alert.state, action, starts_at: alert.starts_at,
+                incident_starts_at: self.group_starts_at.unwrap_or(alert.starts_at),
+                at_ms: now_ms, quality: sample.quality, notification }))
+        }
+    }
+
+    fn healthy(&mut self, now_ms: u64, sample: &EvaluatedSeries, emit: bool)
+        -> Result<Option<AlertEvent>, AlertError> {
+        let fingerprint = sample.fingerprint;
+        let Some(previous) = self.active.get(&fingerprint).map(|it| *it) else { return Ok(None); };
+        let old_state = previous.state;
+        let restored = if old_state == AlertState::Held { previous.held_from } else { old_state };
+        if restored == AlertState::Pending {
+            self.active.remove(&fingerprint);
+            return Ok(None);
+        }
+        if !self.rule.resolve_on_healthy { return Ok(None); }
+        let notification = emit && restored == AlertState::Firing && self.firing_count == 1
+            && self.group_last_notification.is_some();
+        let incident_fingerprint = self.group_fingerprint.unwrap_or(fingerprint);
+        let incident_starts_at = self.group_starts_at.unwrap_or(previous.starts_at);
+        if restored == AlertState::Firing { self.firing_count = self.firing_count.saturating_sub(1); }
+        self.active.remove(&fingerprint);
+        if self.firing_count == 0 {
+            self.group_last_notification = None;
+            self.group_fingerprint = None;
+            self.group_starts_at = None;
+        }
+        if matches!(old_state, AlertState::Firing | AlertState::Held) {
+            Ok(Some(AlertEvent { fingerprint, incident_fingerprint,
+                state: AlertState::Resolved, action: AlertAction::Resolved,
+                starts_at: previous.starts_at, incident_starts_at,
+                at_ms: now_ms, quality: sample.quality, notification }))
+        } else { Ok(None) }
+    }
+
+    fn group_should_notify(&mut self, now_ms: u64, action: AlertAction) -> bool {
+        match action {
+            AlertAction::Started => {
+                if self.group_last_notification.is_none() {
+                    self.group_last_notification = Some(now_ms);
+                    true
+                } else { false }
+            }
+            AlertAction::Repeated => {
+                let Some(last) = self.group_last_notification else { return false; };
+                if now_ms.saturating_sub(last) >= self.rule.repeat_ms {
+                    self.group_last_notification = Some(now_ms);
+                    true
+                } else { false }
+            }
+            _ => false,
+        }
+    }
+
+    fn ensure_group_identity(&mut self, fingerprint: u64, starts_at: u64) {
+        if self.group_fingerprint.is_none() {
+            self.group_fingerprint = Some(fingerprint);
+            self.group_starts_at = Some(starts_at);
+        }
+    }
+
+    fn group_join_notification(&mut self, now_ms: u64) -> bool {
+        if self.group_last_notification == Some(now_ms) { return false; }
+        self.group_last_notification = Some(now_ms);
+        true
+    }
+
+    fn expire(&mut self, now_ms: u64, sample: &EvaluatedSeries, emit: bool) -> Option<AlertEvent> {
+        let fingerprint = sample.fingerprint;
+        let Some(previous) = self.active.remove(&fingerprint) else { return None; };
+        let restored = if previous.state == AlertState::Held { previous.held_from } else { previous.state };
+        let incident_fingerprint = self.group_fingerprint.unwrap_or(fingerprint);
+        let incident_starts_at = self.group_starts_at.unwrap_or(previous.starts_at);
+        let group_was_announced = self.group_last_notification.is_some();
+        if restored == AlertState::Firing { self.firing_count = self.firing_count.saturating_sub(1); }
+        if self.firing_count == 0 {
+            self.group_last_notification = None;
+            self.group_fingerprint = None;
+            self.group_starts_at = None;
+        }
+        if restored == AlertState::Firing {
+            return Some(AlertEvent { fingerprint, incident_fingerprint,
+                state: AlertState::Resolved, action: AlertAction::Resolved,
+                starts_at: previous.starts_at, incident_starts_at,
+                at_ms: now_ms, quality: sample.quality,
+                notification: emit && group_was_announced && self.firing_count == 0 });
+        }
+        None
+    }
+}

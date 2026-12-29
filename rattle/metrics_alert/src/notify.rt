@@ -1,0 +1,320 @@
+//! Bounded notification payloads and sans-I/O retry dispatch.
+use std::collections::BTreeMap;
+use metrics_core::valid_text;
+use crate::ha::DedupKey;
+
+pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+pub const MAX_DESTINATION_BYTES: usize = 1024;
+pub const MAX_TITLE_BYTES: usize = 512;
+pub const MAX_DISCORD_BYTES: usize = 2000;
+pub const MAX_EMAIL_LINE_BYTES: usize = 998;
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum NotifyError { Invalid, Limit, Allocation, Capacity, Duplicate, Overflow }
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum NotificationKind { Discord, EmailSmtp, PagerDuty, IncidentIo, JsonWebhook }
+
+#[derive(Eq, PartialEq, Drop)]
+pub struct NotificationPayload {
+    kind: NotificationKind,
+    destination: String,
+    content_type: String,
+    body: String,
+}
+
+impl NotificationPayload {
+    pub fn kind(&self) -> NotificationKind { self.kind }
+    pub fn destination(&self) -> &str { &self.destination }
+    pub fn content_type(&self) -> &str { &self.content_type }
+    pub fn body(&self) -> &str { &self.body }
+    pub fn len(&self) -> u64 { self.body.len() as u64 }
+}
+
+fn put(out: &mut String, text: &str, max: usize) -> Result<(), NotifyError> {
+    if out.len().checked_add(text.len()).ok_or(NotifyError::Overflow)? > max { return Err(NotifyError::Limit); }
+    out.try_push_str(text).map_err(|_| NotifyError::Allocation)
+}
+
+fn put_char(out: &mut String, byte: u8, max: usize) -> Result<(), NotifyError> {
+    if out.len().checked_add(1).ok_or(NotifyError::Overflow)? > max { return Err(NotifyError::Limit); }
+    out.try_push(byte as char).map_err(|_| NotifyError::Allocation)
+}
+
+fn valid_body(text: &str, max: usize) -> bool {
+    if text.is_empty() || text.len() > max { return false; }
+    let mut c2 = false;
+    for byte in text.as_bytes() {
+        let value = *byte;
+        if (value < 32 && value != b'\t' && value != b'\n' && value != b'\r')
+            || value == 127 || (c2 && value < 160) { return false; }
+        c2 = value == 194;
+    }
+    true
+}
+
+fn put_json(out: &mut String, text: &str, max: usize) -> Result<(), NotifyError> {
+    let mut start = 0usize;
+    for (index, byte) in text.as_bytes().iter().enumerate() {
+        if *byte != b'"' && *byte != b'\\' && *byte != b'\n'
+            && *byte != b'\r' && *byte != b'\t' { continue; }
+        let prefix = text.get(start..index).ok_or(NotifyError::Invalid)?;
+        put(out, prefix, max)?;
+        match *byte {
+            b'"' => put(out, "\\\"", max)?,
+            b'\\' => put(out, "\\\\", max)?,
+            b'\n' => put(out, "\\n", max)?,
+            b'\r' => put(out, "\\r", max)?,
+            _ => put(out, "\\t", max)?,
+        }
+        start = index.checked_add(1).ok_or(NotifyError::Overflow)?;
+    }
+    let suffix = text.get(start..).ok_or(NotifyError::Invalid)?;
+    put(out, suffix, max)
+}
+
+fn put_email_body(out: &mut String, text: &str, max: usize) -> Result<(), NotifyError> {
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte != b'\n' { continue; }
+        let segment_end = if index > start && bytes.get(index.saturating_sub(1)) == Some(&b'\r') {
+            index.saturating_sub(1)
+        } else { index };
+        let segment = text.get(start..segment_end).ok_or(NotifyError::Invalid)?;
+        if segment.len() > MAX_EMAIL_LINE_BYTES { return Err(NotifyError::Limit); }
+        put(out, segment, max)?;
+        put(out, "\r\n", max)?;
+        start = index.checked_add(1).ok_or(NotifyError::Overflow)?;
+    }
+    let suffix = text.get(start..).ok_or(NotifyError::Invalid)?;
+    if suffix.len() > MAX_EMAIL_LINE_BYTES { return Err(NotifyError::Limit); }
+    put(out, suffix, max)
+}
+
+fn put_email_subject(out: &mut String, text: &str, max: usize) -> Result<(), NotifyError> {
+    let ascii = text.as_bytes().iter().all(|byte| *byte < 128);
+    if ascii { return put(out, text, max); }
+    put(out, "=?UTF-8?B?", max)?;
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for chunk in text.as_bytes().chunks(3) {
+        let a = *chunk.first().unwrap_or(&0) as usize;
+        let b = *chunk.get(1).unwrap_or(&0) as usize;
+        let c = *chunk.get(2).unwrap_or(&0) as usize;
+        put_char(out, *alphabet.get(a >> 2).ok_or(NotifyError::Invalid)?, max)?;
+        put_char(out, *alphabet.get(((a & 3) << 4) | (b >> 4)).ok_or(NotifyError::Invalid)?, max)?;
+        if chunk.len() > 1 {
+            put_char(out, *alphabet.get(((b & 15) << 2) | (c >> 6)).ok_or(NotifyError::Invalid)?, max)?;
+        } else { put(out, "=", max)?; }
+        if chunk.len() > 2 {
+            put_char(out, *alphabet.get(c & 63).ok_or(NotifyError::Invalid)?, max)?;
+        } else { put(out, "=", max)?; }
+    }
+    put(out, "?=", max)
+}
+
+/// Build a transport-ready firing payload without ever growing past the caller's bound.
+pub fn build_payload(kind: NotificationKind, destination: &str, title: &str, body: &str, max_bytes: u32) -> Result<NotificationPayload, NotifyError> {
+    build_payload_state(kind, destination, title, body, "metrics-alert@localhost",
+        "Thu, 01 Jan 1970 00:00:00 +0000", true, max_bytes)
+}
+
+/// Build a transport-ready firing or resolving payload with provider state included.
+pub fn build_payload_state(kind: NotificationKind, destination: &str, title: &str, body: &str,
+    sender: &str, date: &str, firing: bool, max_bytes: u32) -> Result<NotificationPayload, NotifyError> {
+    build_payload_inner(kind, destination, title, body, sender, date, firing, None, max_bytes)
+}
+
+/// Build a provider payload with a stable incident identity from a `DedupKey`.
+pub fn build_payload_with_key(kind: NotificationKind, destination: &str, title: &str, body: &str,
+    sender: &str, date: &str, firing: bool, dedup_key: &DedupKey, max_bytes: u32)
+    -> Result<NotificationPayload, NotifyError> {
+    build_payload_inner(kind, destination, title, body, sender, date, firing,
+        Some(dedup_key), max_bytes)
+}
+
+fn build_payload_inner(kind: NotificationKind, destination: &str, title: &str, body: &str,
+    sender: &str, date: &str, firing: bool, dedup_key: Option<&DedupKey>, max_bytes: u32)
+    -> Result<NotificationPayload, NotifyError> {
+    let max = max_bytes as usize;
+    if max == 0 || max > MAX_PAYLOAD_BYTES || !valid_text(destination, MAX_DESTINATION_BYTES)
+        || !valid_text(title, MAX_TITLE_BYTES) || !valid_body(body, MAX_PAYLOAD_BYTES)
+        || !valid_text(sender, MAX_DESTINATION_BYTES) || !valid_text(date, MAX_TITLE_BYTES) {
+        return Err(NotifyError::Invalid);
+    }
+    if matches!(kind, NotificationKind::PagerDuty | NotificationKind::IncidentIo)
+        && dedup_key.is_none() { return Err(NotifyError::Invalid); }
+    let dedup_text = match dedup_key {
+        Some(key) => key.token().ok_or(NotifyError::Allocation)?,
+        None => {
+            let mut fallback = String::new();
+            fallback.try_push_str(destination).map_err(|_| NotifyError::Allocation)?;
+            fallback
+        }
+    };
+    let output_limit = if matches!(kind, NotificationKind::Discord) {
+        max.min(MAX_DISCORD_BYTES)
+    } else { max };
+    let mut target = String::new();
+    let mut content_type = String::new();
+    let mut out = String::new();
+    put(&mut target, destination, MAX_DESTINATION_BYTES)?;
+    match kind {
+        NotificationKind::Discord => {
+            put(&mut content_type, "application/json", 64)?;
+            put(&mut out, "{\"content\":\"", output_limit)?;
+            put_json(&mut out, title, output_limit)?;
+            put(&mut out, "\\n", output_limit)?;
+            put_json(&mut out, body, output_limit)?;
+            put(&mut out, "\"}", output_limit)?;
+        }
+        NotificationKind::EmailSmtp => {
+            put(&mut content_type, "message/rfc822", 64)?;
+            put(&mut out, "From: ", output_limit)?;
+            put(&mut out, sender, output_limit)?;
+            put(&mut out, "\r\n", output_limit)?;
+            put(&mut out, "To: ", output_limit)?;
+            put(&mut out, destination, output_limit)?;
+            put(&mut out, "\r\nSubject: ", output_limit)?;
+            put_email_subject(&mut out, title, output_limit)?;
+            put(&mut out, "\r\nDate: ", output_limit)?;
+            put(&mut out, date, output_limit)?;
+            put(&mut out, "\r\n", output_limit)?;
+            put(&mut out, "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n", output_limit)?;
+            put_email_body(&mut out, body, output_limit)?;
+        }
+        NotificationKind::PagerDuty => {
+            put(&mut content_type, "application/json", 64)?;
+            put(&mut out, "{\"routing_key\":\"", output_limit)?;
+            put_json(&mut out, destination, output_limit)?;
+            put(&mut out, "\",\"event_action\":\"", output_limit)?;
+            put(&mut out, if firing { "trigger" } else { "resolve" }, output_limit)?;
+            put(&mut out, "\",\"dedup_key\":\"", output_limit)?;
+            put_json(&mut out, &dedup_text, output_limit)?;
+            put(&mut out, "\",\"payload\":{\"summary\":\"", output_limit)?;
+            put_json(&mut out, title, output_limit)?;
+            put(&mut out, "\",\"source\":\"metrics_alert\",\"severity\":\"critical\",\"custom_details\":{\"body\":\"", output_limit)?;
+            put_json(&mut out, body, output_limit)?;
+            put(&mut out, "\"}}}", output_limit)?;
+        }
+        NotificationKind::IncidentIo => {
+            put(&mut content_type, "application/json", 64)?;
+            put(&mut out, "{\"alert_key\":\"", output_limit)?;
+            put_json(&mut out, destination, output_limit)?;
+            put(&mut out, "\",\"deduplication_key\":\"", output_limit)?;
+            put_json(&mut out, &dedup_text, output_limit)?;
+            put(&mut out, "\",\"status\":\"", output_limit)?;
+            put(&mut out, if firing { "firing" } else { "resolved" }, output_limit)?;
+            put(&mut out, "\",\"title\":\"", output_limit)?;
+            put_json(&mut out, title, output_limit)?;
+            put(&mut out, "\",\"description\":\"", output_limit)?;
+            put_json(&mut out, body, output_limit)?;
+            put(&mut out, "\",\"source\":\"metrics_alert\"}", output_limit)?;
+        }
+        NotificationKind::JsonWebhook => {
+            put(&mut content_type, "application/json", 64)?;
+            put(&mut out, "{\"title\":\"", output_limit)?;
+            put_json(&mut out, title, output_limit)?;
+            put(&mut out, "\",\"body\":\"", output_limit)?;
+            put_json(&mut out, body, output_limit)?;
+            put(&mut out, "\"}", output_limit)?;
+        }
+    }
+    Ok(NotificationPayload { kind, destination: target, content_type, body: out })
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum RetryState { Pending, InFlight, Delivered, Exhausted }
+
+#[derive(Eq, PartialEq, Drop)]
+struct RetryEntry { payload: NotificationPayload, attempts: u8, next_at: u64, state: RetryState }
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum DispatchAction { None, Send, Delivered, RetryScheduled, Exhausted }
+
+#[derive(Drop)]
+pub struct DispatchQueue {
+    entries: BTreeMap<u64, RetryEntry>,
+    capacity: usize,
+    base_backoff_ms: u64,
+    max_backoff_ms: u64,
+}
+
+impl DispatchQueue {
+    pub fn new(capacity: u32, base_backoff_ms: u64, max_backoff_ms: u64) -> Result<DispatchQueue, NotifyError> {
+        if capacity == 0 || base_backoff_ms == 0 || max_backoff_ms < base_backoff_ms { return Err(NotifyError::Invalid); }
+        Ok(DispatchQueue { entries: BTreeMap::new(), capacity: capacity as usize,
+            base_backoff_ms, max_backoff_ms })
+    }
+    pub fn len(&self) -> u64 { self.entries.len() as u64 }
+    pub fn capacity(&self) -> u64 { self.capacity as u64 }
+    /// Number of bounded dispatch slots currently occupied by entries.
+    pub fn pending(&self) -> u64 { self.entries.len() as u64 }
+    pub fn state(&self, id: u64) -> Option<RetryState> { Some(self.entries.get(&id)?.state) }
+    pub fn attempts(&self, id: u64) -> Option<u8> { Some(self.entries.get(&id)?.attempts) }
+    pub fn next_at(&self, id: u64) -> Option<u64> { Some(self.entries.get(&id)?.next_at) }
+    pub fn payload(&self, id: u64) -> Option<&NotificationPayload> { Some(&self.entries.get(&id)?.payload) }
+    pub fn payload_body(&self, id: u64) -> Option<String> {
+        let payload = &self.entries.get(&id)?.payload;
+        let mut body = String::new();
+        body.try_push_str(payload.body.as_str()).ok()?;
+        Some(body)
+    }
+    pub fn payload_destination(&self, id: u64) -> Option<String> {
+        let payload = &self.entries.get(&id)?.payload;
+        let mut destination = String::new();
+        destination.try_push_str(payload.destination.as_str()).ok()?;
+        Some(destination)
+    }
+    pub fn payload_kind(&self, id: u64) -> Option<NotificationKind> {
+        Some(self.entries.get(&id)?.payload.kind)
+    }
+    pub fn payload_content_type(&self, id: u64) -> Option<String> {
+        let payload = &self.entries.get(&id)?.payload;
+        let mut content_type = String::new();
+        content_type.try_push_str(payload.content_type.as_str()).ok()?;
+        Some(content_type)
+    }
+
+    pub fn enqueue(&mut self, id: u64, payload: NotificationPayload, now_ms: u64) -> Result<(), NotifyError> {
+        if self.entries.contains_key(&id) { return Err(NotifyError::Duplicate); }
+        if self.entries.len() >= self.capacity { return Err(NotifyError::Capacity); }
+        let entry = RetryEntry { payload, attempts: 0, next_at: now_ms, state: RetryState::Pending };
+        match self.entries.try_put(id, entry) {
+            Ok(_) => Ok(()),
+            Err(_) => Err(NotifyError::Allocation),
+        }
+    }
+
+    /// Claim one deterministic due entry. The host performs I/O after this call.
+    pub fn due(&mut self, now_ms: u64) -> Option<u64> {
+        let mut selected = None;
+        for (id, entry) in self.entries.iter() {
+            if entry.state == RetryState::Pending && now_ms >= entry.next_at {
+                selected = Some(*id);
+                break;
+            }
+        }
+        let id = selected?;
+        if let Some(entry) = self.entries.get_mut(&id) { entry.state = RetryState::InFlight; }
+        Some(id)
+    }
+
+    pub fn complete(&mut self, id: u64, now_ms: u64, succeeded: bool) -> DispatchAction {
+        let Some(entry) = self.entries.get_mut(&id) else { return DispatchAction::None; };
+        if entry.state != RetryState::InFlight { return DispatchAction::None; }
+        if succeeded {
+            entry.state = RetryState::Delivered;
+            return DispatchAction::Delivered;
+        }
+        if entry.attempts >= 31 { entry.state = RetryState::Exhausted; return DispatchAction::Exhausted; }
+        entry.attempts += 1;
+        let factor = 1u64 << entry.attempts.min(31);
+        let delay = self.base_backoff_ms.saturating_mul(factor).min(self.max_backoff_ms);
+        entry.next_at = now_ms.saturating_add(delay);
+        entry.state = RetryState::Pending;
+        DispatchAction::RetryScheduled
+    }
+
+    pub fn remove(&mut self, id: u64) -> bool { self.entries.remove(&id).is_some() }
+}

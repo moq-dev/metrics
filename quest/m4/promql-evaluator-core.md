@@ -30,7 +30,6 @@ Decided 2026-12-28 (afk, `/quest-afk` anti-misuse contract):
 ## Related
 
 - [Mount PromQL HTTP endpoints, alert loop, webhook delivery, and alert-test CLI](/quest/m4/promql-compat-and-alerts.md) - exposes `metrics_promql` on `/api/v1/query`, `/api/v1/query_range`, and metadata endpoints
-- [Proven sans-IO alert evaluator and notification state machine (metrics_alert)](/quest/m4/alert-engine-core.md) - consumes evaluated PromQL results in alert rules
 
 ## Hosts
 

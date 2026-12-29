@@ -26,14 +26,14 @@ The foundational `m0` and initial `m1` crates listed below are implemented today
 
 | Crate | Purpose | Proven vs. tested |
 | --- | --- | --- |
-| [`metrics_core`](rattle/metrics_core/README.md) | Shared scopes, selectors, finite binary64 values, and canonical varints. | Termination, panic freedom, fallible allocation, prefix containment and finite bit construction **proven**. Escapes and integer encodings **tested** across Rust and WebAssembly. |
-| [`metrics_wire`](rattle/metrics_wire/README.md) | Series-grouped `MW01` v3 frames with labels, shared finite values and sparse histograms, `EndOfSeries`, and structured events. | Termination, panic freedom, fallible allocation and exact batch round-trip modulo allocation failure **proven**. Rust and WebAssembly parity **tested**. |
-| [`metrics_sketch`](rattle/metrics_sketch/README.md) | Bounded sparse base-2 exponential histograms with folding, merge, interval delta, and quantile estimation. | `#![never_panics]`, `#![total]`, bucket layout, exact count conservation, and monotone rank lookup **proven**; IEEE-754 quantile error and Rust/WASM parity **tested**. |
-| [`metrics_ring`](rattle/metrics_ring/README.md) | Tier 1 in-memory hot rings, SipHash-1-3 slab indexing, deduplication, and per-prefix cardinality ceilings with overflow folding. | `#![never_panics]`, `#![total]`, and fallible allocation **proven**; exact Delta conservation, memory/limit bounds, and Rust/WASM parity **tested**. |
-| [`metrics_query`](rattle/metrics_query/README.md) | Canonical query AST, bounded pipeline parser, scope authorization, and self-describing `<scope>/.metrics/q/<base64url>` track names. | `#![never_panics]`, `#![total]`, prefix/authorization postconditions, and `canonical_round_trip` **proven**; normalization and Rust/WASM parity **tested**. |
-| [`metrics_smoke`](rattle/metrics_smoke/README.md) | Minimal end-to-end smoke crate exercising Rattle proofs and Rust, WasmGC, and LLVM wasm32 codegen. | Exact successor of every `u8` **proven**; generated Rust and both WebAssembly bindings **tested**. |
+| [`metrics_core`](rattle/metrics_core/README.md) | Shared scopes, selectors, finite binary64 values, and canonical varints. | Termination, panic freedom, fallible allocation, prefix containment and finite bit construction **proven**. Escapes and integer encodings **tested** across Rust and wasm32. |
+| [`metrics_wire`](rattle/metrics_wire/README.md) | Series-grouped `MW01` v3 frames with labels, shared finite values and sparse histograms, `EndOfSeries`, and structured events. | Termination, panic freedom, fallible allocation and exact batch round-trip modulo allocation failure **proven**. Rust and wasm32 parity **tested**. |
+| [`metrics_sketch`](rattle/metrics_sketch/README.md) | Bounded sparse base-2 exponential histograms with folding, merge, interval delta, and quantile estimation. | `#![never_panics]`, `#![total]`, bucket layout, exact count conservation, and monotone rank lookup **proven**; IEEE-754 quantile error and Rust/wasm32 parity **tested**. |
+| [`metrics_ring`](rattle/metrics_ring/README.md) | Tier 1 in-memory hot rings, SipHash-1-3 slab indexing, deduplication, and per-prefix cardinality ceilings with overflow folding. | `#![never_panics]`, `#![total]`, and fallible allocation **proven**; exact Delta conservation, memory/limit bounds, and Rust/wasm32 parity **tested**. |
+| [`metrics_query`](rattle/metrics_query/README.md) | Canonical query AST, bounded pipeline parser, scope authorization, and self-describing `<scope>/.metrics/q/<base64url>` track names. | `#![never_panics]`, `#![total]`, prefix/authorization postconditions, and `canonical_round_trip` **proven**; normalization and Rust/wasm32 parity **tested**. |
+| [`metrics_smoke`](rattle/metrics_smoke/README.md) | End-to-end smoke test for Rattle proofs and code generation. | Exact successor of every `u8` **proven**; generated Rust and wasm32 bindings **tested**. |
 
-Each crate's README documents the exact proof boundary. Proofs cover the Rattle MIR; translation (`mir2rs`, `mir2wasmgc`, `mir2llvm`) and target runtimes are tested.
+Each crate's README documents the exact proof boundary. Proofs cover Rattle MIR. Tests exercise generated Rust (`mir2rs`), wasm32 (`snek js` via `mir2llvm`) and their runtimes.
 
 ## Development
 

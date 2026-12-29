@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
-import { load as loadGC } from "../.tmp/crates/metrics_sketch/js/index.mjs";
-import { load as loadLLVM } from "../.tmp/crates/metrics_sketch/wasm32/index.mjs";
+import { load } from "../.tmp/crates/metrics_sketch/wasm32/index.mjs";
 
-for (const load of [loadGC, loadLLVM]) {
-	const api = await load();
+const api = await load();
+api.arena(() => {
 	const { metrics_core: { Finite }, metrics_sketch: { ExpHistogram: H, BucketRun, bucket_index }, types } = api;
 	const optionFinite = types.Option_metrics_core_number_Finite;
 	const optionHistogram = types.Option_metrics_sketch_exp_ExpHistogram;
@@ -107,5 +106,5 @@ for (const load of [loadGC, loadLLVM]) {
 		1n, finite(tiny), optionFinite.make("None", {}), optionFinite.make("None", {}));
 	assert.equal(quantile(some(optionHistogram, imported(-1075)), 0.5), tiny);
 	assert.equal(optionHistogram.split(imported(2147483647)).tag, "None");
-}
-console.log("metrics_sketch WebAssembly contracts passed");
+});
+console.log("metrics_sketch wasm32 contracts passed");

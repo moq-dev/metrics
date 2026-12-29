@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { load as loadGC } from "../.tmp/crates/metrics_ring/js/index.mjs";
-import { load as loadLLVM } from "../.tmp/crates/metrics_ring/wasm32/index.mjs";
+import { load } from "../.tmp/crates/metrics_ring/wasm32/index.mjs";
 
 const cases = readFileSync(new URL("../rattle/metrics_ring/mir/cases.txt", import.meta.url), "utf8").trim().split("\n");
 const encoder = new TextEncoder();
 const NOW = 1_000_000n;
 
-/** What one package says of a short stream with a folded child and a histogram, as plain JavaScript. */
+/** Observe a short stream with a folded child and a histogram, as plain JavaScript. */
 function contract(api) {
 	const { types, metrics_ring: own, metrics_wire: wire } = api;
 	const call = (run, ...args) => {
@@ -99,8 +98,8 @@ function contract(api) {
 }
 
 const node = "n1";
-for (const load of [loadGC, loadLLVM]) {
-	assert.deepEqual(contract(await load()), {
+const api = await load();
+	assert.deepEqual(api.arena(() => contract(api)), {
 		reports: [
 			["Applied", 1, 0, 0],
 			["Duplicate", 0, 0, 0],
@@ -116,6 +115,5 @@ for (const load of [loadGC, loadLLVM]) {
 		],
 		total: 7n,
 	});
-}
 
-console.log("metrics_ring WasmGC and wasm32 contract passed");
+console.log("metrics_ring wasm32 contract passed");

@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
-import { load as loadGC } from "../.tmp/crates/metrics_core/js/index.mjs";
-import { load as loadLLVM } from "../.tmp/crates/metrics_core/wasm32/index.mjs";
+import { load } from "../.tmp/crates/metrics_core/wasm32/index.mjs";
 
-for (const load of [loadGC, loadLLVM]) {
-	const api = await load();
+const api = await load();
+api.arena(() => {
 	const { metrics_core: core, types } = api;
 	const call = (fn, ...args) => {
 		try {
@@ -45,5 +44,5 @@ for (const load of [loadGC, loadLLVM]) {
 	for (const bad of [[128, 0], [255], Array(10).fill(255)]) {
 		assert.equal(option("metrics_core_varint_Varint", call(core.decode_varint, Uint8Array.from(bad))), null);
 	}
-}
-console.log("metrics_core WebAssembly contracts passed");
+});
+console.log("metrics_core wasm32 contracts passed");

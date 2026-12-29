@@ -24,7 +24,7 @@
 | A successful prefix check or selector match implies byte-prefix containment ending at equality or a slash. | **Proven** by the [postconditions](src/scope.rt) and [boundary proof](proofs/Lib.antt). |
 | A scope accepted by the shared validator retains its bytes. Reconstructing that scope from the same owned text succeeds. | **Proven** against the [byte scan](specs/Lib.antt) by [constructor contracts](src/scope.rt) and [loop invariants](proofs/Invariants.antt). |
 | `Finite::from_bits` accepts exactly the patterns without an all-ones exponent and preserves the bits. | **Proven** by the [constructor contract](src/number.rt). |
-| Escape and control handling, selector semantics, float conversions, varint canonicality and signed round trips. | **Tested** using [Rust](../../tests/core.rs), [WasmGC and LLVM wasm32](../../tests/core.mjs). |
+| Escape and control handling, selector semantics, float conversions, varint canonicality and signed round trips. | **Tested** using [Rust](../../tests/core.rs) and [wasm32](../../tests/core.mjs). |
 <!-- /proven -->
 
 The proofs cover Rattle MIR. Generated Rust, WebAssembly, JavaScript glue and host allocators are tested separately. This crate uses no foreign axioms, network or storage. Run `just prove` on Linux and `just test` in the development shell.

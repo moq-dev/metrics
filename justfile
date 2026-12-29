@@ -17,7 +17,7 @@ prove:
 test:
     quest test --tier gate --all --tag crate --no-cache
 
-# Pass --include-tests for interpreter replay, or --native-only to skip both web targets.
+# Pass --include-tests for interpreter replay, or --native-only to skip the wasm32 target.
 [positional-arguments]
 test-crate crate test_base mode="":
     #!/usr/bin/env bash
@@ -35,10 +35,23 @@ test-crate crate test_base mode="":
     rustc --edition=2024 --test "tests/$base.rs" --extern "$crate=$out/rs/lib$crate.rlib" -o "$out/rs/test"
     "$out/rs/test"
     if [[ ${3:-} == --native-only ]]; then exit 0; fi
-    snek js --out "$out/js" ${3:+"$3"} "$crate"
-    node tests/crates.mjs "$crate"
-    mir2llvm-web "$out/wasm32" "$out/web/rattle/$crate"
+    snek js --out "$out/wasm32" ${3:+"$3"} "$crate"
     node "tests/$base.mjs"
+
+# Try only proof obligations matching PREFIX. This is diagnostic and proves nothing.
+[positional-arguments]
+check-proof crate prefix:
+    snek check "$1" --only "$2"
+
+# Find pinned Rattle lemmas, specs and contracts by name.
+[positional-arguments]
+lookup *words:
+    snek lookup "$@"
+
+# Explain why the last proof run was reused or rerun.
+[positional-arguments]
+explain *crates:
+    snek explain "$@"
 
 # Run checks affected by the diff. Pass --all for every gate check on this host or --no-cache to rerun cached tasks.
 [positional-arguments]

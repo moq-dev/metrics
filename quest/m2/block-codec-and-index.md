@@ -24,10 +24,6 @@ Non-goals: multi-block compaction scheduling (`/quest/m2/compaction-and-rollups.
   - Prove `#![never_panics]`, bounds safety, termination on arbitrary corrupted bytes, granular `specs/Allows.antt` (`fallible_allocations` on decode/encode, `no_more` on checksum/posting-intersect/header-parse helpers), and write/read round-trip theorems (`decode(encode(series_chunks)) == Ok(series_chunks)`, modeled on `rattle/moq_archive`) using `impl Model`, `native.Bool.eq_of_all_below` table proofs, `bytes`/`joining`/`signed` stdlib rulesets, `PREFIX-default_tactic`, and `#[cold]` on malformed-input paths.
   - Benchmark compression ratio (bytes/sample) and scan throughput against synthetic 1s fleet & high-cardinality per-broadcast workloads (target <= 2 bytes/sample for steady counters/gauges).
 
-## Required
-
-- [Bump snek pin to Rattle Wave-1 intrinsics and native mir2llvm snek js](/quest/m0/bump-snek-pin-and-wasm32-cutover.md) - unlocks `carryless_mul`, `core::simd::sha256`, `funnel_shl`/`funnel_shr`, `bit_deposit`/`bit_extract`, and `core::hint::prefetch`
-
 ## Related
 
 - [LSM compaction, retention pruning, and automatic 1m/1h rollups (metrics_compact)](/quest/m2/compaction-and-rollups.md) - merges blocks produced by this codec

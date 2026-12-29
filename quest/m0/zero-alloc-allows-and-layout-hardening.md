@@ -24,7 +24,6 @@ Non-goals: changing public wire/track byte formats, breaking public Rust/WASM AP
 
 ## Related
 
-- [Bump snek pin to Rattle Wave-1 intrinsics and native mir2llvm snek js](/quest/m0/bump-snek-pin-and-wasm32-cutover.md) - both rewrite `rattle/*/mir/*.sha256`, so whichever lands second merges `main` and reruns `snek prove --write` + `snek upload`
 - [Prove metrics_sketch real-number bucket mapping and quantile error bounds](/quest/m0/sketch-real-analysis-and-error-proofs.md) - builds on `no_more` in `metrics_sketch::mapping`
 - [Reshape metrics_ring with pooled overflow, string interning, unified histograms, and O(1) live hooks](/quest/m1/ring-reshape-and-live-hooks.md) - preserves `no_more` on read and lookup paths
 

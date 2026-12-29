@@ -8,7 +8,7 @@ const RUN_ID: u128 = 0x0011_2233_4455_6677_8899_aabb_ccdd_eeff;
 const SCOPE: &str = "tenant/service";
 const UNKNOWN_START: Temporality = Temporality::Cumulative { start_ms: None };
 
-/// The frame that both WebAssembly packages also have to write and read.
+/// The frame that the wasm32 package also has to write and read.
 fn golden() -> Vec<u8> {
     let text = include_str!("metrics_wire.hex").trim();
     (0..text.len())

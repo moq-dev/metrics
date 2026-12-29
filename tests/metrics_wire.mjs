@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { load as loadGC } from "../.tmp/crates/metrics_wire/js/index.mjs";
-import { load as loadLLVM } from "../.tmp/crates/metrics_wire/wasm32/index.mjs";
+import { load } from "../.tmp/crates/metrics_wire/wasm32/index.mjs";
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8").trim();
 const golden = new Uint8Array(Buffer.from(read("metrics_wire.hex"), "hex"));
@@ -370,7 +369,6 @@ for (let length = 0; length < 128; length++) {
 	}));
 }
 for (let index = 0; index < golden.length; index++) {
-	corpus.push(golden.slice(0, index));
 	for (const flip of [1, 0x5a, 0x80, 0xff]) {
 		const mutated = golden.slice();
 		mutated[index] ^= flip;
@@ -379,10 +377,9 @@ for (let index = 0; index < golden.length; index++) {
 }
 const recorded = read("../rattle/metrics_wire/mir/cases.txt").split("\n").map((line) => line.split(" "));
 
-const answers = [];
-for (const load of [loadGC, loadLLVM]) {
-	const api = await load();
-	const w = wire(api);
+const api = await load();
+const w = wire(api);
+api.arena(() => {
 
 	const batch = build(w);
 	assert.deepEqual(w.dump(batch), expected);
@@ -410,16 +407,23 @@ for (const load of [loadGC, loadLLVM]) {
 		for (const byte of roundTrip(w, batches.next().value)) digest = u64((digest ^ BigInt(byte)) * 0x100000001b3n);
 	}
 	assert.equal(digest, CORPUS_DIGEST);
-	// Each package reads every hostile frame, and both have to say the same of it.
-	answers.push(corpus.map((data) => {
-		const got = w.decode(data);
-		if ("error" in got) return got;
-		const dump = w.dump(got);
-		got[Symbol.dispose]();
-		return dump;
-	}));
-}
-assert.deepEqual(answers[0], answers[1]);
-assert.ok(answers[0].some((it) => "error" in it) && answers[0].some((it) => "samples" in it));
+});
 
-console.log("metrics_wire Rust/WASM contract passed");
+for (let cut = 0; cut < golden.length; cut++) {
+	api.arena(() => assert.ok("error" in w.decode(golden.slice(0, cut)), `cut at ${cut}`));
+}
+
+// Match the Rust hostile_case results and round-trip every accepted mutation.
+let sawError = false;
+let sawBatch = false;
+for (const data of corpus) {
+	api.arena(() => {
+		const answer = w.recorded("hostile_case", data);
+		const got = w.decode(data);
+		assert.equal("error" in got, answer < 0x100n);
+		if (!("error" in got)) { sawBatch = true; roundTrip(w, got); } else sawError = true;
+	});
+}
+assert.ok(sawError && sawBatch);
+
+console.log("metrics_wire wasm32 contract passed");

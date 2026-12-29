@@ -64,7 +64,7 @@ An integer total is exact or the sample is refused whole. A histogram's counts a
 | No cumulative stream is counted twice, and unknown starts and evicted series add nothing. | **Tested** in Rust for each row of the table above, interleaved groups, verified label overrides and a full batch of restarts. No theorem says it. |
 | Nine metrics from ten nodes keep the exact total of each node and region at a prefix that is over its limit, and for counters a used-up pool or budget costs only labels. | **Tested** in Rust with peer labels of low and high cardinality. No theorem says it. |
 | Folded histograms have the count of every bucket. | **Tested** in Rust against a map of bucket counts. |
-| A retry of a batch changes nothing, and Rust, WasmGC and LLVM wasm32 answer as Rattle's interpreter does. | **Tested** on [recorded scripts](mir/cases.txt) in Rust and [Node.js](../../tests/ring.mjs). |
+| A retry of a batch changes nothing, and Rust and wasm32 answer as Rattle's interpreter does. | **Tested** on [recorded scripts](mir/cases.txt) in Rust and [Node.js](../../tests/ring.mjs). |
 <!-- /proven -->
 
 [Theorems for conservation and the bounds](https://github.com/moq-dev/metrics/issues/16) are a follow-up. The proof ends at the MIR: translations, allocators and JavaScript engines are tested. That the caller's keys are random and secret is an assumption. The crate has no foreign functions, clock, network or storage.

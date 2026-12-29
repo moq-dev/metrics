@@ -19,10 +19,20 @@ Supported gate platforms are `linux/x86_64`, `linux/aarch64`, and `macos/aarch64
 | --- | --- |
 | `just check` | Quest links (`quest check`), Rust/Nix/TOML/shell formatting, and GitHub workflow linting (`actionlint`, `zizmor`). Run `quest fmt` to format files. |
 | `just prove` | On `linux/x86_64` or `linux/aarch64`, prove every Rattle crate and verify its MIR matches the committed hashes (`snek prove --check`). |
-| `just test` | Fetch matching MIR and run the Rust (`mir2rs`), WasmGC (`snek js`), and LLVM wasm32 (`mir2llvm-web`) contract tests for all translated crates on Linux or Apple silicon macOS. |
+| `just test` | Fetch matching MIR and run the Rust (`mir2rs`) and wasm32 (`snek js`) contract tests for all translated crates on Linux or Apple silicon macOS. |
 | `just ci` | Check quest links and run gate checks affected by the diff. Pass `--all` for every gate check on this host, including public MIR availability (`snek upload --check`), or `--no-cache` to rerun cached tasks. |
 
 ## Proving and MIR hashes
+
+For a quick trial on Linux, use a function prefix from Rattle's diagnostics. The trial skips callees and proves nothing. These examples try the smoke crate, search the pinned library for a lemma, and explain which steps ran or came from cache.
+
+```sh
+just check-proof metrics_smoke increment  # snek check metrics_smoke --only increment
+just lookup length append
+just explain metrics_smoke
+```
+
+For each interpreted function, mark one inexpensive input in `mir/cases.txt` with a trailing ` miri` after its answer. The proof and upload checks require this marker.
 
 After changing a Rattle crate, regenerate its MIR hashes on `linux/x86_64` or `linux/aarch64`:
 

@@ -3,7 +3,7 @@
 use metrics_wire::batch::Batch;
 use metrics_wire::model::{Event, Label, Labels, MetricSample, SampleValue, Temporality, MAX_SCOPE_PARTS};
 use crate::emitter::{BatchStatus, Emitter};
-use crate::limits::{count, Budget, Limits, Stats, OVERFLOW_IDENTITY_BYTES};
+use crate::limits::{count, Budget, Limits, Stats, DETAIL_IDENTITY_BYTES};
 use crate::prefix::{build, build_folded, build_verified, fold_widest, has_folded, own, segment_end, stamped_bytes, text_bytes, Prefix};
 use crate::seed::{SeededState, Stamped};
 use crate::series::{first_capacity, is_negative, ring_bytes, Refusal, Series, Store, StreamKind};
@@ -11,6 +11,16 @@ use crate::slab::Slab;
 
 /// How many of the longest unused series a new one looks at for one that has ended, if there is no free slot.
 const RECLAIM_SCAN: u32 = 64;
+
+/// How many eighths of the pool, and of what one prefix may have of it, the overflow series of each step may fill.
+/// Half is left for verified labels, whose values a peer can't make up.
+const WHOLE_SHARE: u32 = 2;
+/// Whole label sets can't take the slots of those that are without their widest key.
+const BUDGETED_SHARE: u32 = 3;
+const WIDEST_SHARE: u32 = 4;
+const VERIFIED_SHARE: u32 = 8;
+
+fn eighths(limit: u32, share: u32) -> u64 { (limit as u64).saturating_mul(share as u64) / 8 }
 
 /// Who sent a batch, as the collector or relay authenticated it. Nothing here comes from the frame.
 #[derive(Drop)]
@@ -66,8 +76,10 @@ pub struct HotRing {
     pub(crate) budget: Budget,
     pub(crate) stats: Stats,
     pub(crate) series: Slab<Series>,
-    /// Series that don't overflow. The other slots are reserved.
+    /// Series that don't overflow.
     pub(crate) exact: u32,
+    /// Overflow series that aren't catch-alls. The slots beyond both limits are reserved for the catch-alls.
+    detail: u32,
     pub(crate) prefixes: Slab<Prefix>,
     pub(crate) root: u32,
     pub(crate) events: Slab<StoredEvent>,
@@ -123,6 +135,7 @@ impl HotRing {
             stats: Stats::new(),
             series: Slab::new(slots)?,
             exact: 0,
+            detail: 0,
             prefixes,
             root,
             events: Slab::new(limits.max_events)?,
@@ -415,24 +428,21 @@ impl HotRing {
 
     fn make(&mut self, tag: u64, node: u32, overflow: bool, name: &str, labels: Option<Labels>, kind: StreamKind, bytes: u64) -> Option<u32> {
         let mut series = Series::new(node, overflow, own(name)?, labels?, kind, self.now_ms, &self.limits)?;
-        series.ring_bytes = if overflow { 0 } else { ring_bytes(first_capacity(&self.limits, false), kind.is_histogram()) };
+        // The prefix has paid for its catch-alls, so they come with 0 bytes.
+        series.ring_bytes = ring_bytes(first_capacity(&self.limits, overflow), kind.is_histogram()).min(bytes);
         series.identity_bytes = bytes.saturating_sub(series.ring_bytes);
         self.series.insert(tag, series)
     }
 
-    /// The overflow series of a Delta sample at this prefix. Its slot and first bytes are the prefix's own, so other
-    /// prefixes can't take them.
+    /// The overflow series of a Delta sample at this prefix. The slot and first bytes of a catch-all are the prefix's
+    /// own, so other prefixes can't take them. Those that keep labels share a pool.
     ///
     /// Labels go only as far as they have to: first the values that are over the budget of their key, then those of the
     /// keys with the most values, then all of the peer's labels, and at last the verified ones too. Each step may use more
-    /// of the slots than the one before, so many label sets can't take those of the coarser ones.
+    /// of the pool than the one before, so many label sets can't take the slots of the coarser ones.
     fn fold(&mut self, node: u32, name: &str, labels: &Stamped<'_>, kind: StreamKind) -> Option<(u32, bool)> {
-        let spare = self.limits.max_overflow_series.saturating_sub(self.limits.max_overflow_names);
-        let half = spare / 2;
-        let most = half.saturating_add(spare / 4);
         let mut plan = self.prefixes.get_mut(node)?.plan(&self.seeds, labels, self.limits.max_label_values)?;
-        // Whole label sets can't take the slots of those that are without their widest key.
-        let first = if has_folded(&plan) { half.saturating_add(spare / 8) } else { half };
+        let first = if has_folded(&plan) { BUDGETED_SHARE } else { WHOLE_SHARE };
         if let Some(placed) = self.fold_as(node, name, build_folded(labels, &plan)?, kind, Some(first)) { return Some(placed); }
         // 1, 2, 4 and so on more keys at a time, since a peer can send 64.
         let mut step = 1u32;
@@ -440,40 +450,49 @@ impl HotRing {
             let mut has_changed = false;
             for _ in 0..step { if fold_widest(&mut plan) { has_changed = true; } else { break; } }
             if !has_changed { break; }
-            if let Some(placed) = self.fold_as(node, name, build_folded(labels, &plan)?, kind, Some(most)) { return Some(placed); }
+            if let Some(placed) = self.fold_as(node, name, build_folded(labels, &plan)?, kind, Some(WIDEST_SHARE)) { return Some(placed); }
             step = step.saturating_mul(2);
         }
         if !labels.verified.is_empty() {
-            if let Some(placed) = self.fold_as(node, name, build_verified(labels.verified)?, kind, Some(spare)) { return Some(placed); }
+            if let Some(placed) = self.fold_as(node, name, build_verified(labels.verified)?, kind, Some(VERIFIED_SHARE)) { return Some(placed); }
         }
         self.fold_as(node, name, build_verified(&[])?, kind, None)
     }
 
-    /// Finds the overflow series or makes it, if the prefix has fewer than `max` that aren't catch-alls. Without a `max`
-    /// it is the catch-all of its metric, for which each metric that gets in has a slot.
-    fn fold_as(&mut self, node: u32, name: &str, labels: Labels, kind: StreamKind, max: Option<u32>) -> Option<(u32, bool)> {
+    /// Finds the overflow series or makes it, if the prefix and the pool have filled less than this share for detail.
+    /// Without a share it is the catch-all of its metric, for which each metric that gets in has a slot and bytes.
+    fn fold_as(&mut self, node: u32, name: &str, labels: Labels, kind: StreamKind, share: Option<u32>) -> Option<(u32, bool)> {
         let same = Stamped { peer: labels.pairs(), verified: &[] };
         let prefix = self.prefixes.get(node)?;
         let tag = self.seeds.series(&prefix.scope.text, Some(kind), name, &same);
         if let Some(index) = self.find(tag, &prefix.scope.text, Some(kind), name, &same) { return Some((index, false)); }
-        if let Some(max) = max {
-            if prefix.overflow.saturating_sub(prefix.catch_alls) >= max { return None; }
+        if let Some(share) = share {
+            if prefix.detail as u64 >= eighths(self.limits.max_prefix_detail, share) { return None; }
+            if self.detail as u64 >= eighths(self.limits.max_detail_series, share) { return None; }
         }
         let is_known = self.has_metric(node, name, kind);
         if !is_known && prefix.metrics >= self.limits.max_overflow_names { return None; }
-        if text_bytes(name).saturating_add(stamped_bytes(&same)) > OVERFLOW_IDENTITY_BYTES { return None; }
         let next = prefix.first_overflow;
-        let index = self.make(tag, node, true, name, Some(labels), kind, 0)?;
+        let mut bytes = 0u64;
+        if share.is_some() {
+            let identity = text_bytes(name).saturating_add(stamped_bytes(&same));
+            if identity > DETAIL_IDENTITY_BYTES { return None; }
+            bytes = identity.saturating_add(ring_bytes(first_capacity(&self.limits, true), kind.is_histogram()));
+        }
+        if !self.budget.charge(bytes) { return None; }
+        let made = self.make(tag, node, true, name, Some(labels), kind, bytes);
+        let Some(index) = made else { self.budget.refund(bytes); return None; };
         if let Some(series) = self.series.get_mut(index) {
             series.next_overflow = next;
-            series.is_catch_all = max.is_none();
+            series.is_catch_all = share.is_none();
         }
         if let Some(prefix) = self.prefixes.get_mut(node) {
             prefix.first_overflow = Some(index);
             prefix.overflow = prefix.overflow.saturating_add(1);
             if !is_known { prefix.metrics = prefix.metrics.saturating_add(1); }
-            if max.is_none() { prefix.catch_alls = prefix.catch_alls.saturating_add(1); }
+            if share.is_some() { prefix.detail = prefix.detail.saturating_add(1); }
         }
+        if share.is_some() { self.detail = self.detail.saturating_add(1); }
         Some((index, true))
     }
 
@@ -513,10 +532,11 @@ impl HotRing {
         self.budget.refund(series.charged());
         if series.overflow {
             self.unlink_overflow(series.node, index, series.next_overflow);
+            if !series.is_catch_all { self.detail = self.detail.saturating_sub(1); }
             let is_known = self.has_metric(series.node, &series.name, series.kind);
             if let Some(prefix) = self.prefixes.get_mut(series.node) {
                 if !is_known { prefix.metrics = prefix.metrics.saturating_sub(1); }
-                if series.is_catch_all { prefix.catch_alls = prefix.catch_alls.saturating_sub(1); }
+                if !series.is_catch_all { prefix.detail = prefix.detail.saturating_sub(1); }
             }
         } else {
             self.exact = self.exact.saturating_sub(1);

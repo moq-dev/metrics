@@ -28,7 +28,11 @@
 
 A new series is over a limit if its scope has `max_series_per_scope`, one of its prefixes has `max_children_per_prefix`, or the slots, prefixes or bytes are used up. Then a Delta sample goes to the overflow of the longest prefix that is here. That is a series of the prefix with `overflow: true`, which no scope, label or name of a peer can spell. Cumulative samples and gauges can't be added up without the state of each stream, so they are refused and counted in `cardinality_dropped`.
 
-Each prefix reserves the slots, names, labels and first points of its whole overflow when it is made, so no other prefix can take them. A prefix without that room isn't made, and its samples go to a shorter one. With the defaults that is about 70 kB for 64 series.
+Each prefix reserves a catch-all series for each of its `max_overflow_names` metrics when it is made: the slot, the name and the first point. No other prefix can take them, so its totals are sure to have a place. A prefix without that room isn't made, and its samples go to a shorter one. With the defaults that is about 11 kB for 16 metrics, and 7 kB more of slots in the table.
+
+Overflow series that keep labels come from a pool for the whole ring. By default it has a quarter of `max_series`, but at least 1,024, and one prefix may have up to 256 of them (`with_detail`). A prefix pays for them only while they are here, from the bytes that are free. They aren't reserved, so many busy or hostile prefixes can use up the pool. Others then lose labels and never totals, until a series is idle for the TTL.
+
+The ring has room for `max_prefixes` prefixes over all scopes, which by default are a quarter of `max_series` and 8 more. Deep or sparse trees need more (`with_storage`).
 
 Labels go only as far as they have to, and the first step that finds a series or room for one wins:
 
@@ -37,7 +41,9 @@ Labels go only as far as they have to, and the first step that finds a series or
 3. All of the peer's labels go, and the verified ones stay.
 4. The verified ones go too, so that only the name and the kind are left.
 
-Each step may use more of `max_overflow_series` than the one before, and each of the `max_overflow_names` metrics always has a series for step 4. A name with two kinds is two metrics. Metrics never fold into each other: those beyond the limit are refused and counted, and not passed on to a shorter prefix, where they would take the names of its other children.
+The steps may fill the pool, and what one prefix may have of it, up to different shares: whole label sets a quarter, those with folded values three eighths, step 2 half, and step 3 all. So half is only for verified labels, whose values a peer can't make up. With the defaults nine metrics from ten nodes, which are 90 series, keep each node and region whatever labels the peers send. Labels also go if a series with them would have more than 1,024 bytes of text and labels, or if there are no bytes for it.
+
+Step 4 always has its reserved series. A name with two kinds is two metrics. Metrics never fold into each other: those beyond the limit are refused and counted, and not passed on to a shorter prefix, where they would take the names of its other children.
 
 Points of an overflow series in the same step are added up, until `seal` fixes them for a block writer.
 
@@ -54,6 +60,7 @@ An integer total is exact or the sample is refused whole. A histogram's counts a
 | The bytes in `memory_bytes` never exceed `max_bytes`, and are at least what the allocator has given out between calls. All of them are refunded once everything is evicted. | **Tested** in Rust with a counting allocator over the same traffic. A ring or list that grows also has its old copy for that moment. No theorem says it. |
 | Series, prefixes, points, events and emitters stay within their limits. | **Tested** in Rust. No theorem says it. |
 | No cumulative stream is counted twice, and unknown starts and evicted series add nothing. | **Tested** in Rust for each row of the table above. No theorem says it. |
+| Nine metrics from ten nodes keep the exact total of each node and region at a prefix that is over its limit, and a used-up pool or budget costs only labels. | **Tested** in Rust with peer labels of low and high cardinality. No theorem says it. |
 | Folded histograms have the count of every bucket. | **Tested** in Rust against a map of bucket counts. |
 | A retry of a batch changes nothing, and Rust, WasmGC and LLVM wasm32 answer as Rattle's interpreter does. | **Tested** on [recorded scripts](mir/cases.txt) in Rust and [Node.js](../../tests/ring.mjs). |
 <!-- /proven -->

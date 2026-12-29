@@ -543,7 +543,7 @@ fn an_escaped_slash_doesnt_split_a_scope() {
 
 #[test]
 fn overflow_keeps_verified_and_low_cardinality_labels() {
-    let limits = narrow(8, 8, 1).with_overflow(1, 16, 2, 1000).unwrap();
+    let limits = narrow(8, 8, 1).with_overflow(1, 2, 1000).unwrap();
     let mut f = Fixture::new(limits);
     f.source = Source::new(1, labels(&[("node", "n1")]));
     f.delta("a/first", "n", 1);
@@ -582,10 +582,20 @@ fn overflow_keeps_verified_and_low_cardinality_labels() {
 
 #[test]
 fn overflow_gives_up_peer_labels_before_verified_ones() {
-    let limits = narrow(8, 8, 1).with_overflow(1, 3, 16, 1000).unwrap();
+    let limits = narrow(8, 8, 1)
+        .with_overflow(1, 16, 1000)
+        .and_then(|limits| limits.with_detail(4, 4))
+        .unwrap();
     let mut f = Fixture::new(limits);
     f.delta("a/first", "n", 1);
-    for (node, value) in [("n1", 1), ("n1", 2), ("n2", 4), ("n3", 8)] {
+    for (node, value) in [
+        ("n1", 1),
+        ("n1", 2),
+        ("n2", 4),
+        ("n3", 8),
+        ("n4", 16),
+        ("n5", 32),
+    ] {
         f.source = Source::new(value, labels(&[("node", node)]));
         let region = value.to_string();
         f.send(
@@ -603,9 +613,9 @@ fn overflow_gives_up_peer_labels_before_verified_ones() {
         .map(|key| (f.total(key), f.label_pairs(key).len()))
         .collect();
     seen.sort();
-    // All of n1's first region, n1 without its region, and then nothing but the total.
-    assert_eq!(seen, [(1, 2), (2, 2), (12, 1)]);
-    assert_eq!(f.ring.delta_total("a", "n"), Some(16));
+    // All of n1's first region, n1 without its region, n2 and n3 without the peer's labels, and then only the total.
+    assert_eq!(seen, [(1, 2), (2, 2), (4, 2), (8, 2), (48, 1)]);
+    assert_eq!(f.ring.delta_total("a", "n"), Some(64));
     // A second name has no room, and says so.
     assert_eq!(f.delta("a/second", "m", 1).dropped, 1);
     assert_eq!(f.ring.stats().cardinality_dropped, 1);
@@ -843,7 +853,7 @@ fn folded_histograms_add_up_bucket_by_bucket() {
 
 #[test]
 fn a_wider_zero_bucket_takes_the_buckets_below_it() {
-    let mut f = Fixture::new(narrow(8, 8, 1).with_overflow(4, 4, 4, 1000).unwrap());
+    let mut f = Fixture::new(narrow(8, 8, 1).with_overflow(4, 4, 1000).unwrap());
     f.delta("a/first", "n", 1);
     let fine = histogram(0, 1, 1.0, &[(-4, 2), (-1, 3), (3, 4)]);
     // A threshold of 1 lies at the top of bucket -1, which holds up to 1.
@@ -947,7 +957,9 @@ fn no_traffic_breaks_a_bound_or_loses_a_delta() {
             .unwrap()
             .with_storage(24, 1 + random.below(40) as u32)
             .unwrap()
-            .with_overflow(3, 5, 3, 1000)
+            .with_overflow(3, 3, 1000)
+            .unwrap()
+            .with_detail(20, 8)
             .unwrap()
             .with_events(16, 5)
             .unwrap()
@@ -1017,7 +1029,7 @@ fn no_traffic_breaks_a_bound_or_loses_a_delta() {
             }
             assert!(f.ring.memory_bytes() <= limits.max_bytes);
             assert!(LIVE.get() - before <= f.ring.memory_bytes() as i64 + 4096);
-            assert!(f.ring.series_count() <= 24 + 24 * 15);
+            assert!(f.ring.series_count() <= 24 + 24 * 3 + 20);
             assert!(f.ring.prefix_count() <= 24);
         }
         let stats = f.ring.stats();
@@ -1064,7 +1076,8 @@ fn tight(spare: u64, max_series: u32) -> Limits {
     let with = |max_bytes| {
         Limits::new(max_bytes, max_series, 8, 8)
             .and_then(|limits| limits.with_storage(4, 900))
-            .and_then(|limits| limits.with_overflow(1, 1, 1, 1000))
+            .and_then(|limits| limits.with_overflow(1, 1, 1000))
+            .and_then(|limits| limits.with_detail(0, 0))
             .and_then(|limits| limits.with_events(64, 64))
             .and_then(|limits| limits.with_emitters(1))
             .unwrap()
@@ -1209,4 +1222,139 @@ fn folded_children_may_differ_in_kind() {
         .collect();
     totals.sort_by(f64::total_cmp);
     assert_eq!(totals, [0.5, 7.0]);
+}
+
+/// Nine metrics from ten nodes, each with several values of two peer labels, at one prefix that is over its limit.
+fn send_nodes(f: &mut Fixture, scope: &str, expected: &mut HashMap<(String, String, String), u64>) {
+    for round in 0..20u64 {
+        for node in 0..10u64 {
+            let region = format!("r{}", node % 3);
+            let name = format!("n{node}");
+            f.source = Source::new(node, labels(&[("node", &name), ("region", &region)]));
+            for metric in 0..9u64 {
+                let status = format!("{}", 200 + round % 5);
+                let user = format!("u{}", round * 90 + node * 9 + metric);
+                let pairs = [
+                    ("region", "forged"),
+                    ("status", status.as_str()),
+                    ("user", user.as_str()),
+                ];
+                let (value, metric) = (1 + round * node + metric, format!("m{metric}"));
+                let report = f.send(NOW, scope, &metric, &pairs, DELTA, integer(value));
+                assert_eq!(report.folded, 1);
+                *expected
+                    .entry((metric, name.clone(), region.clone()))
+                    .or_default() += value;
+            }
+        }
+    }
+}
+
+/// The totals of the overflow at a prefix by metric, node and region, which are empty if they were given up.
+fn by_node(f: &Fixture, prefix: &str) -> HashMap<(String, String, String), u64> {
+    let mut seen = HashMap::new();
+    for metric in 0..9 {
+        let metric = format!("m{metric}");
+        for key in f.find(prefix, true, &metric) {
+            let pairs: HashMap<_, _> = f.label_pairs(key).into_iter().collect();
+            let label = |key: &str| pairs.get(key).cloned().unwrap_or_default();
+            *seen
+                .entry((metric.clone(), label("node"), label("region")))
+                .or_default() += f.total(key);
+        }
+    }
+    seen
+}
+
+#[test]
+fn many_metrics_and_nodes_keep_their_verified_labels() {
+    let mut f = Fixture::new(narrow(8, 8, 1));
+    f.delta("a/first", "n", 1);
+    let mut expected = HashMap::new();
+    send_nodes(&mut f, "a/second", &mut expected);
+    assert_eq!(expected.len(), 90);
+    assert_eq!(by_node(&f, "a"), expected);
+    for metric in 0..9 {
+        let metric = format!("m{metric}");
+        let sum = expected
+            .iter()
+            .filter(|((name, _, _), _)| *name == metric)
+            .map(|(_, value)| value)
+            .sum();
+        assert_eq!(f.ring.delta_total("a", &metric), Some(sum), "{metric}");
+    }
+}
+
+#[test]
+fn a_used_up_pool_costs_only_labels_until_it_is_free() {
+    let limits = Limits::new(16_000_000, 8, 8, 1)
+        .and_then(|limits| limits.with_detail(100, 60))
+        .and_then(|limits| limits.with_times(900_000, 10_000, 60_000))
+        .unwrap();
+    let mut f = Fixture::new(limits);
+    f.delta("a/b/first", "n", 1);
+    let detail = |f: &Fixture, prefix: &str| {
+        let seen = by_node(f, prefix);
+        seen.keys().filter(|(_, node, _)| !node.is_empty()).count()
+    };
+    // The scope of one prefix can't have more than its cap, and that of the other gets what is left of the pool.
+    let mut first = HashMap::new();
+    send_nodes(&mut f, "a/b/second", &mut first);
+    let mut second = HashMap::new();
+    send_nodes(&mut f, "a/c", &mut second);
+    let kept = [detail(&f, "a/b"), detail(&f, "a")];
+    assert!(kept[0] > 0 && kept[0] <= 60, "{kept:?}");
+    assert!(kept[1] > 0 && kept[1] <= 40, "{kept:?}");
+    for (prefix, sent) in [("a/b", &first), ("a", &second)] {
+        for metric in 0..9 {
+            let metric = format!("m{metric}");
+            let of = |totals: &HashMap<(String, String, String), u64>| -> u64 {
+                let named = totals.iter().filter(|((name, _, _), _)| *name == metric);
+                named.map(|(_, value)| value).sum()
+            };
+            assert_eq!(of(&by_node(&f, prefix)), of(sent), "{prefix} {metric}");
+        }
+    }
+    // Once the first prefix is idle, its slots are for the others.
+    f.now += 6_000;
+    f.delta("a/b/first", "n", 1);
+    let mut again = HashMap::new();
+    send_nodes(&mut f, "a/c", &mut again);
+    f.now += 6_000;
+    f.delta("a/b/first", "n", 1);
+    assert_eq!(detail(&f, "a/b"), 0);
+    send_nodes(&mut f, "a/c", &mut again);
+    assert!(detail(&f, "a") > kept[1]);
+}
+
+#[test]
+fn without_free_bytes_only_the_labels_go() {
+    let detailed = |max_bytes| {
+        let limits = Limits::new(max_bytes, 8, 8, 8).unwrap();
+        limits.with_detail(8, 8).unwrap()
+    };
+    let tables = Fixture::new(detailed(64_000_000)).ring.memory_bytes();
+    let mut f = Fixture::new(detailed(tables));
+    f.source = Source::new(1, labels(&[("node", "n1")]));
+    // There is no room for a prefix or for label detail, but the catch-all of all scopes is reserved.
+    for value in [1, 2] {
+        assert_eq!(f.delta("a/b", "n", value).folded, 1);
+    }
+    let key = f.only("", true, "n");
+    let other = "__other__".to_owned();
+    assert_eq!(f.label_pairs(key), [(other.clone(), other)]);
+    assert_eq!((f.total(key), f.ring.memory_bytes()), (3, tables));
+}
+
+#[test]
+fn limits_say_what_they_default_to() {
+    let limits = narrow(16_384, 8, 8);
+    assert_eq!(limits.max_prefixes, 16_384 / 4 + 8);
+    assert_eq!(
+        (limits.max_detail_series, limits.max_prefix_detail),
+        (4096, 256)
+    );
+    assert_eq!(narrow(8, 8, 8).max_detail_series, 1024);
+    // One prefix can't have more than there is.
+    assert!(limits.with_detail(10, 11).is_none());
 }

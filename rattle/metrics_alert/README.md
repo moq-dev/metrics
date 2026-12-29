@@ -30,6 +30,8 @@ Host integrations must reject a rule ID longer than 218 bytes while loading conf
 | A non-exact `DataQuality`, including `TYPE_MISMATCH_SKIPPED`, cannot silently resolve an incident under `Hold`. | **Proven** by the transition code and **tested** by the Rust and wasm32 replay contracts. |
 | The generated Rust and wasm32 bindings are translations of the same MIR. | **Tested** by the native and Node.js contract suites. |
 | `for` windows, flapping, resolve-on-healthy, maintenance holds, incomplete-data policies, grouping metadata, repeat intervals, HA promotion and yielding, dead-man timing, bounded payloads, and retry caps behave as intended. | **Tested** with deterministic simulated-clock replay cases in `tests/metrics_alert.rs` and `tests/metrics_alert.mjs`. |
+| Without memory, rules, ticks, replays, payloads and `enqueue` give `Allocation`, change nothing and leak nothing. | **Tested** by refusing each allocation in turn in [Rust](../../tests/metrics_alert.rs). |
+| Any sequence of calls and any payload text comes to the same in Rust and wasm32. | **Tested** by mutated call scripts and texts in [Rust](../../tests/metrics_alert.rs), whose answers [Node.js](../../tests/metrics_alert.mjs) repeats. |
 <!-- /proven -->
 
 Rattle proves the MIR, memory safety, totality, bounds, and fail-closed allocation allowances. Rust/WASM code generation, JavaScript handle ownership, allocator behavior, JSON escaping, and external delivery durability are tested at their respective seams. The provider wire format and the removal of `DedupKey::hash()` are breaking public API changes.

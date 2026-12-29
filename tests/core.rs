@@ -1,3 +1,8 @@
+#[path = "common/alloc.rs"]
+mod alloc;
+#[path = "common/fuzz.rs"]
+mod fuzz;
+
 use metrics_core::{
     DataQuality, Finite, Grant, NonNegativeFinite, PrincipalRole, Scope, ScopeKind, ScopeSelector,
     TimeRange, decode_varint, encode_varint, unzigzag, valid_peer_label_key, valid_text, zigzag,
@@ -278,5 +283,218 @@ fn quality_union_keeps_every_reason_and_rejects_unknown_bits() {
                 assert_eq!(q.union(Q::from_bits(b).unwrap()).bits(), a | b);
             }
         }
+    }
+}
+
+#[test]
+fn refused_allocations_are_errors_that_leak_nothing() {
+    let refused = |_: &()| true;
+    let text = r"tenant\/a/room";
+    alloc::sweep(
+        "Scope::parse",
+        || (),
+        || (),
+        |_, _| Scope::parse(text).ok_or(()),
+        refused,
+        |_, scope| scope.map(|it| it.as_str().to_owned()),
+    );
+    alloc::sweep(
+        "Grant::parse",
+        || (),
+        || (),
+        |_, _| Grant::parse(text).ok_or(()),
+        refused,
+        |_, grant| grant.map(|it| it.allows(&Scope::parse(text).unwrap())),
+    );
+    alloc::sweep(
+        "ScopeSelector::new",
+        || (),
+        || (),
+        |_, _| ScopeSelector::new(ScopeKind::Direct, text).ok_or(()),
+        refused,
+        |_, selector| selector.map(|it| it.prefix().to_owned()),
+    );
+    alloc::sweep(
+        "encode_varint",
+        || (),
+        || (),
+        |_, _| encode_varint(u64::MAX).ok_or(()),
+        refused,
+        |_, bytes| bytes,
+    );
+}
+
+/// What the README says of a scope, apart from the crate's own scan of its bytes.
+fn is_scope(text: &str) -> bool {
+    if text.is_empty() || text.len() > 4096 || text.chars().any(char::is_control) {
+        return false;
+    }
+    let mut parts = vec![String::new()];
+    let mut chars = text.chars();
+    while let Some(it) = chars.next() {
+        let part = parts.last_mut().unwrap();
+        match it {
+            '/' => parts.push(String::new()),
+            '\\' => match chars.next() {
+                Some(escaped @ ('/' | '\\')) => part.extend(['\\', escaped]),
+                _ => return false,
+            },
+            _ => part.push(it),
+        }
+    }
+    let reserved = ["", ".", "..", "*", "**", ".overflow", ".metrics"];
+    parts.len() <= 32 && !parts.iter().any(|it| reserved.contains(&it.as_str()))
+}
+
+fn scope_answer(text: &str) -> String {
+    let scope = Scope::parse(text);
+    assert_eq!(scope.is_some(), is_scope(text), "{text:?}");
+    let Some(scope) = scope else {
+        assert!(Grant::parse(text).is_none());
+        return "none".into();
+    };
+    assert_eq!(scope.as_str(), text);
+    assert!(Grant::parse(text).unwrap().allows(&scope));
+    let exact = ScopeSelector::new(ScopeKind::Exact, text).unwrap();
+    assert!(exact.matches(text, false) && !exact.matches(text, true));
+    format!("{} {text}", scope.is_system_scope())
+}
+
+/// LEB128 in 128 bits, where nothing can overflow.
+fn varint_oracle(bytes: &[u8]) -> Option<(u64, usize)> {
+    let length = 1 + bytes.iter().take_while(|it| **it > 127).count();
+    if length > 10 || length > bytes.len() || (length > 1 && bytes[length - 1] == 0) {
+        return None;
+    }
+    let value = bytes[..length]
+        .iter()
+        .rev()
+        .fold(0u128, |value, byte| value << 7 | u128::from(byte & 127));
+    Some((u64::try_from(value).ok()?, length))
+}
+
+fn varint_answer(bytes: &[u8]) -> String {
+    let got = decode_varint(bytes).map(|it| (it.value, it.length));
+    assert_eq!(got, varint_oracle(bytes), "{bytes:?}");
+    let Some((value, length)) = got else {
+        return "none".into();
+    };
+    assert_eq!(encode_varint(value).unwrap(), bytes[..length]);
+    assert_eq!(fuzz::varint(value), bytes[..length]);
+    format!("{value} {length}")
+}
+
+const SCOPES: [&str; 6] = [
+    "tenant/service",
+    ".self/cam",
+    r"a\/b/c\\/d",
+    "中/.overflow1/é",
+    "a/.metrics/b",
+    "1/2/3/4/5/6/7/8/9/10/11/12/13/14/15/16/17/18/19/20/21/22/23/24/25/26/27/28/29/30/31/32",
+];
+
+#[test]
+fn mutated_scopes_and_varints_agree_with_their_oracles() {
+    fuzz::cases("core scopes", 5000, |rng| {
+        let golden = *rng.pick(&SCOPES);
+        scope_answer(&fuzz::mutate_text(rng, golden));
+    });
+    fuzz::cases("core varints", 5000, |rng| {
+        let value = rng.wide();
+        let mut bytes = fuzz::varint(value);
+        varint_answer(&bytes);
+        bytes = match rng.below(2) {
+            0 => fuzz::mutate(rng, &bytes),
+            _ => fuzz::boundary_varint(rng),
+        };
+        varint_answer(&bytes);
+    });
+}
+
+#[test]
+fn records_answers_for_wasm32() {
+    let mut parity = fuzz::Parity::new();
+    let mut scope = |text: &str| parity.add("scope", text.as_bytes(), &scope_answer(text));
+    for golden in SCOPES {
+        (0..=golden.len())
+            .filter_map(|end| golden.get(..end))
+            .for_each(&mut scope);
+    }
+    let rng = &mut fuzz::Rng::new(1);
+    for _ in 0..fuzz::iterations(1000) {
+        let golden = *rng.pick(&SCOPES);
+        scope(&fuzz::mutate_text(rng, golden));
+    }
+    for _ in 0..fuzz::iterations(1000) {
+        let bytes = match rng.below(2) {
+            0 => {
+                let golden = fuzz::varint(rng.wide());
+                fuzz::mutate(rng, &golden)
+            }
+            _ => fuzz::boundary_varint(rng),
+        };
+        parity.add("varint", &bytes, &varint_answer(&bytes));
+    }
+    parity.write();
+}
+
+/// The sweep has to notice each fault that it is there for.
+mod broken {
+    use super::alloc;
+
+    /// Reserves room and says whether that worked.
+    fn reserve(list: &mut Vec<u8>) -> Result<(), ()> {
+        list.try_reserve_exact(1000).map_err(|_| ())
+    }
+
+    fn sweep(call: impl Fn(&mut Vec<u8>) -> Result<(), ()>) {
+        alloc::sweep(
+            "a broken call",
+            Vec::new,
+            || (),
+            |list, _| call(list),
+            |_| true,
+            |list, _| list.clone(),
+        );
+    }
+
+    #[test]
+    fn a_right_call_passes() {
+        sweep(|list| {
+            reserve(list)?;
+            list.push(1);
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "Once: changed")]
+    fn a_change_before_the_error() {
+        sweep(|list| {
+            let mut other = std::mem::take(list);
+            reserve(&mut other)?;
+            other.push(1);
+            *list = other;
+            reserve(&mut Vec::new()).inspect_err(|_| list.push(2))
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "succeeded without memory")]
+    fn an_ignored_refusal() {
+        sweep(|list| {
+            let _ = reserve(list);
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "leaked bytes")]
+    fn a_leak_on_the_way_out() {
+        sweep(|_| {
+            let mut first = Vec::new();
+            reserve(&mut first)?;
+            reserve(&mut Vec::new()).inspect_err(|_| std::mem::forget(first))
+        });
     }
 }

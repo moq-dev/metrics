@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { globSync } from "node:fs";
+import { globSync, readFileSync } from "node:fs";
 
 function toml(path) {
 	return JSON.parse(execFileSync("taplo", ["get", "-f", path, "-o", "json"]));
@@ -25,5 +25,15 @@ for (const path of globSync("rattle/*/snek.toml")) {
 	for (const dep of closure(name)) {
 		const input = `rattle/${dep}/**`;
 		if (!task.paths.includes(input)) throw new Error(`[tests.${key}] paths must include ${input}`);
+	}
+	// An edit to the shared harness has to run every suite that includes it.
+	const suite = task.run.split(" ")[3];
+	const sources = [`tests/${suite}.rs`, `tests/${suite}.mjs`];
+	for (const source of sources) {
+		if (!task.paths.includes(source)) throw new Error(`[tests.${key}] paths must include ${source}`);
+	}
+	const isShared = sources.some((source) => /["/]common\//.test(readFileSync(source, "utf8")));
+	if (isShared && !task.paths.includes("tests/common/**")) {
+		throw new Error(`[tests.${key}] paths must include tests/common/**`);
 	}
 }

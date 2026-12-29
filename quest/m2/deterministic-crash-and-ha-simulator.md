@@ -4,7 +4,7 @@
 
 Build a deterministic, seeded simulation harness (`tests/sim/`) that drives the sans-IO `metrics_ring`, `metrics_live`, `metrics_block`, `metrics_compact`, `metrics_store`, and `metrics_alert` cores under synthetic `SIGKILL` crashes, stalled `fsync`s, clock jumps, partial Tier 3 compactions, asymmetric dual-push HA shedding, and active/standby alert failovers against an in-memory reference oracle — verifying operational blast-radius containment before assembling and deploying `moq-metrics`.
 
-Non-goals: single-crate OOM-injection and byte-mutation testing (`/quest/m1/cross-crate-oom-and-mutation-harness.md`), live OS socket/relay soak testing (`/quest/m3/native-server-and-http.md`, `/quest/m3/moq-query-tracks.md`), or adding Cargo workspace manifests at the repo root.
+Non-goals: single-crate OOM-injection and byte-mutation testing (`tests/common/`), live OS socket/relay soak testing (`/quest/m3/native-server-and-http.md`, `/quest/m3/moq-query-tracks.md`), or adding Cargo workspace manifests at the repo root.
 
 ## Plan
 
@@ -32,6 +32,5 @@ Decided 2026-12-29 (maintainer, `/quest-plan`):
 
 ## Related
 
-- [Cross-crate OOM-injection and byte-mutation verification harness](/quest/m1/cross-crate-oom-and-mutation-harness.md) - sibling single-crate adversarial harness
 - [Assemble native x86-64 Linux Rattle server binary and HTTP/JSON API](/quest/m3/native-server-and-http.md) - inherits verified crash-recovery and `ClockJump` behavior
 - [Mount PromQL HTTP endpoints, alert loop, webhook delivery, and alert-test CLI](/quest/m4/promql-compat-and-alerts.md) - shares deterministic alert HA failover scenarios

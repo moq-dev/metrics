@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { load } from "../.tmp/crates/metrics_ring/wasm32/index.mjs";
+import { bits, replay } from "./common/parity.mjs";
 
 const cases = readFileSync(new URL("../rattle/metrics_ring/mir/cases.txt", import.meta.url), "utf8").trim().split("\n");
 const encoder = new TextEncoder();
@@ -123,4 +124,59 @@ const api = await load();
 		total: 7n,
 	});
 
+const { metrics_ring: own, metrics_wire: wire, types } = api;
+const { HotRing } = own;
+const option = (type, value) => {
+	const { tag, fields } = types[`Option_${type}`].split(value);
+	return tag === "Some" ? fields._0 : null;
+};
+const some = (type, value) => types[`Option_${type}`].make(...(value === null ? ["None", {}] : ["Some", { _0: value }]));
+const text = (value) => types.str.split(option("str", value));
+const counter = (value) => {
+	const got = option("metrics_wire_model_CounterValue", value);
+	if (got === null) return "none";
+	const { tag, fields } = wire.CounterValue.split(got);
+	return tag === "Integer" ? `${fields._0}` : `f${bits(api.metrics_core.Finite.get(fields._0))}`;
+};
+const dump = (ring) => {
+	let all = "";
+	const next = (key) => option("u64", HotRing.next_series(ring, some("u64", key)));
+	for (let key = next(null); key !== null; key = next(key)) {
+		all += [text(HotRing.series_scope(ring, key)), text(HotRing.series_name(ring, key)),
+			option("bool", HotRing.series_overflow(ring, key)), counter(HotRing.series_total(ring, key))].join(" ");
+		for (let at = 0; at < option("u32", HotRing.series_label_count(ring, key)); at++) {
+			all += ` ${text(HotRing.series_label_key(ring, key, at))}=${text(HotRing.series_label_value(ring, key, at))}`;
+		}
+		for (let at = 0; at < option("u32", HotRing.series_point_count(ring, key)); at++) {
+			const kind = own.PointKind.split(option("metrics_ring_series_PointKind", HotRing.point_kind(ring, key, at))).tag;
+			all += ` ${kind}@${option("u64", HotRing.point_timestamp_ms(ring, key, at))}:${counter(HotRing.point_counter(ring, key, at))}`;
+		}
+		all += ";";
+	}
+	for (let key = option("u64", HotRing.first_event(ring)); key !== null; key = option("u64", HotRing.next_event(ring, key))) {
+		all += [option("u64", HotRing.event_seq(ring, key)), text(HotRing.event_scope(ring, key)),
+			text(HotRing.event_kind(ring, key)), option("u32", HotRing.event_field_count(ring, key))].join(" ") + ";";
+	}
+	return all;
+};
+const smallRing = () => {
+	const { Limits } = own;
+	const limits = [[Limits.with_storage, 16, 8], [Limits.with_overflow, 2, 2, 1000n], [Limits.with_detail, 4, 2],
+		[Limits.with_events, 4, 2], [Limits.with_emitters, 2]].reduce(
+		(limits, [set, ...args]) => option("metrics_ring_limits_Limits", set(limits, ...args)),
+		option("metrics_ring_limits_Limits", Limits.new(16_000_000n, 8, 4, 2)),
+	);
+	return option("metrics_ring_table_HotRing", HotRing.new(limits, 1n, 2n));
+};
+replay(api, "metrics_ring", {
+	frame: (input) => {
+		const { tag, fields } = types.Result_metrics_wire_batch_Batch_metrics_wire_model_WireError.split(wire.Batch.decode(api.copy(input)));
+		if (tag === "Err") return wire.WireError.split(fields._0).tag;
+		const ring = smallRing();
+		const report = own.IngestReport.split(HotRing.ingest(ring, 110n, own.Source.new(1n, wire.Labels.empty()), fields._0)).fields;
+		const counts = [report.stored, report.folded, report.dropped, report.events_stored, report.events_dropped];
+		return `${own.BatchStatus.split(report.status).tag} ${counts.join(" ")};${dump(ring)}`;
+	},
+	script: (input) => `${BigInt.asUintN(64, own.ring_cases(api.copy(input)))}`,
+});
 console.log("metrics_ring wasm32 contract passed");

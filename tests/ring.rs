@@ -1,33 +1,14 @@
+#[path = "common/alloc.rs"]
+mod alloc;
+#[path = "common/fuzz.rs"]
+mod fuzz;
+
 use metrics_ring::{
     Batch, BatchStatus, BucketLimit, BucketRun, CounterValue, Event, ExpHistogram, Finite,
     GaugeValue, HotRing, IngestReport, Labels, Limits, MetricSample, NonNegativeFinite, PointKind,
     SampleValue, Scale, Source, StreamKind, Temporality, WireError, ring_cases,
 };
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::collections::HashMap;
-
-/// Counts the heap of each test's own thread, as the oracle of what the ring says that it uses.
-struct Counting;
-thread_local! { static LIVE: Cell<i64> = const { Cell::new(0) }; }
-
-fn add_live(bytes: i64) {
-    let _ = LIVE.try_with(|live| live.set(live.get() + bytes));
-}
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        add_live(layout.size() as i64);
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
-        add_live(-(layout.size() as i64));
-        unsafe { System.dealloc(at, layout) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
 
 const NOW: u64 = 1_000_000;
 const DELTA: Temporality = Temporality::Delta { window_ms: 1000 };
@@ -196,17 +177,6 @@ fn wide() -> Limits {
 
 fn narrow(max_series: u32, per_scope: u32, children: u32) -> Limits {
     Limits::new(16_000_000, max_series, per_scope, children).expect("valid limits")
-}
-
-struct Random(u64);
-
-impl Random {
-    fn below(&mut self, end: u64) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0 % end
-    }
 }
 
 #[test]
@@ -914,7 +884,7 @@ fn histograms_keep_every_bucket() {
 fn folded_histograms_add_up_bucket_by_bucket() {
     let mut f = Fixture::new(narrow(8, 8, 1));
     f.delta("a/first", "n", 1);
-    let mut random = Random(3);
+    let mut random = fuzz::Rng::new(3);
     let mut model: HashMap<i32, u64> = HashMap::new();
     let mut zeros = 0;
     for _ in 0..200 {
@@ -1097,7 +1067,7 @@ fn an_event_that_evicts_its_own_child_keeps_its_prefix() {
 #[test]
 fn no_traffic_breaks_a_bound_or_loses_a_delta() {
     for seed in 1..=24u64 {
-        let mut random = Random(seed * 7919);
+        let mut random = fuzz::Rng::new(seed);
         let limits = Limits::new(1_200_000, 24, 4, 3)
             .unwrap()
             .with_storage(24, 1 + random.below(40) as u32)
@@ -1112,7 +1082,7 @@ fn no_traffic_breaks_a_bound_or_loses_a_delta() {
             .unwrap()
             .with_times(30_000, 60_000, 1000)
             .unwrap();
-        let before = LIVE.get();
+        let before = alloc::live();
         let mut f = Fixture::new(limits);
         let empty = f.ring.memory_bytes();
         let mut accepted: HashMap<(String, String), u64> = HashMap::new();
@@ -1173,7 +1143,7 @@ fn no_traffic_breaks_a_bound_or_loses_a_delta() {
                 }
             }
             assert!(f.ring.memory_bytes() <= limits.max_bytes);
-            assert!(LIVE.get() - before <= f.ring.memory_bytes() as i64 + 4096);
+            assert!(alloc::live() - before <= f.ring.memory_bytes() as i64 + 4096);
             assert!(f.ring.series_count() <= 24 + 24 * 3 + 20);
             assert!(f.ring.prefix_count() <= 24);
         }
@@ -1502,4 +1472,229 @@ fn limits_say_what_they_default_to() {
     assert_eq!(narrow(8, 8, 8).max_detail_series, 1024);
     // One prefix can't have more than there is.
     assert!(limits.with_detail(10, 11).is_none());
+}
+
+/// Turn this on with `IngestOutcome::Backpressure` (`/quest/m1/ring-reshape-and-live-hooks.md`). Until then `ingest`
+/// remembers a batch before it applies any of it, so what the heap refuses is dropped, and a retry is a duplicate.
+const INGEST_IS_TRANSACTIONAL: bool = false;
+
+/// All series, points and events of a ring.
+fn dump(ring: &HotRing) -> String {
+    let counter = |value| match value {
+        Some(CounterValue::Integer(value)) => value.to_string(),
+        Some(CounterValue::Float(value)) => format!("f{}", value.get().to_bits()),
+        None => "none".into(),
+    };
+    let mut text = String::new();
+    let series = std::iter::successors(ring.next_series(None), |key| ring.next_series(Some(*key)));
+    for key in series {
+        text += &format!(
+            "{} {} {} {}",
+            ring.series_scope(key).unwrap(),
+            ring.series_name(key).unwrap(),
+            ring.series_overflow(key).unwrap(),
+            counter(ring.series_total(key)),
+        );
+        for at in 0..ring.series_label_count(key).unwrap() {
+            let key_text = ring.series_label_key(key, at).unwrap();
+            text += &format!(" {key_text}={}", ring.series_label_value(key, at).unwrap());
+        }
+        for at in 0..ring.series_point_count(key).unwrap() {
+            text += &format!(
+                " {:?}@{}:{}",
+                ring.point_kind(key, at).unwrap(),
+                ring.point_timestamp_ms(key, at).unwrap(),
+                counter(ring.point_counter(key, at)),
+            );
+        }
+        text += ";";
+    }
+    let events = std::iter::successors(ring.first_event(), |key| ring.next_event(*key));
+    for key in events {
+        text += &format!(
+            "{} {} {} {};",
+            ring.event_seq(key).unwrap(),
+            ring.event_scope(key).unwrap(),
+            ring.event_kind(key).unwrap(),
+            ring.event_field_count(key).unwrap(),
+        );
+    }
+    text
+}
+
+fn report_text(report: &IngestReport) -> String {
+    let IngestReport {
+        status,
+        stored,
+        folded,
+        dropped,
+        events_stored,
+        events_dropped,
+    } = report;
+    format!("{status:?} {stored} {folded} {dropped} {events_stored} {events_dropped};")
+}
+
+/// The frame that `metrics_wire` writes for one of each kind of sample and an event.
+fn golden() -> Vec<u8> {
+    let text = include_str!("metrics_wire.hex").trim();
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+        .collect()
+}
+
+const GOLDEN_NOW: u64 = 110;
+const GOLDEN_SAMPLES: u32 = 7;
+
+fn small_ring() -> Option<HotRing> {
+    let limits = Limits::new(16_000_000, 8, 4, 2)?
+        .with_storage(16, 8)?
+        .with_overflow(2, 2, 1000)?
+        .with_detail(4, 2)?
+        .with_events(4, 2)?
+        .with_emitters(2)?;
+    HotRing::new(limits, 1, 2)
+}
+
+#[test]
+fn refused_allocations_drop_samples_but_break_and_leak_nothing() {
+    alloc::sweep(
+        "HotRing::new",
+        || (),
+        || (),
+        |_, _| small_ring().ok_or(()),
+        |_| true,
+        |_, ring| ring.map(|it| it.memory_bytes()),
+    );
+
+    let batch = |id| {
+        let mut batch = Batch::decode(&golden()).unwrap();
+        // These fold into the overflow, whose labels are given up step by step.
+        for scope in ["tenant/one", "tenant/two", "tenant/three"] {
+            let peer = labels(&[("region", scope), ("user", "u")]);
+            let sample = MetricSample::new(100, scope, "folded", peer, DELTA, integer(id));
+            batch.push_sample(sample.unwrap()).unwrap();
+        }
+        batch
+    };
+    let samples = GOLDEN_SAMPLES + 3;
+    let source = Source::new(1, labels(&[("node", "n1")]));
+    let empty = small_ring().unwrap().memory_bytes();
+    let clean = {
+        let (mut ring, batch) = (small_ring().unwrap(), batch(1));
+        let before = alloc::allocations();
+        let report = ring.ingest(GOLDEN_NOW, &source, &batch);
+        let count = alloc::allocations() - before;
+        // The golden frame ends a series that the ring has never seen.
+        assert_eq!((report.dropped, report.events_dropped), (1, 0));
+        (count, dump(&ring))
+    };
+    assert!(clean.0 > 10);
+    for refusal in [alloc::Refusal::Once, alloc::Refusal::Onward] {
+        for after in 0..clean.0 {
+            let _step = alloc::Step::new("HotRing::ingest", "refused allocation", after);
+            alloc::leaks_nothing(|| {
+                let (mut ring, batch) = (small_ring().unwrap(), batch(1));
+                let before = alloc::live();
+                let (report, refused) =
+                    alloc::refuse(after, refusal, || ring.ingest(GOLDEN_NOW, &source, &batch));
+                assert!(refused > 0);
+                if INGEST_IS_TRANSACTIONAL {
+                    assert!(report.status != BatchStatus::Applied);
+                    assert_eq!((dump(&ring), ring.memory_bytes()), (String::new(), empty));
+                    ring.ingest(GOLDEN_NOW, &source, &batch);
+                    assert_eq!(dump(&ring), clean.1);
+                } else {
+                    // Everything is accounted for, and the budget has at least what the heap does.
+                    assert_eq!(report.status, BatchStatus::Applied);
+                    assert_eq!(report.stored + report.folded + report.dropped, samples);
+                    assert_eq!(report.events_stored + report.events_dropped, 1);
+                    let after = dump(&ring);
+                    let retry = ring.ingest(GOLDEN_NOW, &source, &batch);
+                    assert_eq!((retry.status, retry.stored), (BatchStatus::Duplicate, 0));
+                    assert_eq!(dump(&ring), after);
+                }
+                let grown = alloc::live() - before;
+                assert!(grown <= (ring.memory_bytes() - empty) as i64 + 4096);
+                // The ring goes on, and nothing stays charged once everything went.
+                let mut next = Batch::new(1, 1000);
+                let sample =
+                    MetricSample::new(120, "next", "n", Labels::empty(), DELTA, integer(1));
+                next.push_sample(sample.unwrap()).unwrap();
+                let report = ring.ingest(120, &source, &next);
+                assert_eq!(report.stored + report.folded, 1);
+                ring.sweep(10_000_000);
+                assert_eq!((ring.series_count(), ring.event_count()), (0, 0));
+                assert_eq!((ring.prefix_count(), ring.memory_bytes()), (1, empty));
+            });
+        }
+    }
+
+    // A sweep has nothing to allocate, so it can't fail either.
+    let mut ring = small_ring().unwrap();
+    ring.ingest(GOLDEN_NOW, &source, &batch(1));
+    let ((), refused) = alloc::refuse(0, alloc::Refusal::Onward, || ring.sweep(10_000_000));
+    assert_eq!((refused, ring.memory_bytes()), (0, empty));
+}
+
+/// What a ring makes of a hostile frame, or why it isn't one. `ring.mjs` asks wasm32 the same.
+fn frame_answer(frame: &[u8]) -> String {
+    let batch = match Batch::decode(frame) {
+        Ok(batch) => batch,
+        Err(error) => {
+            assert!(error != WireError::Allocation);
+            return format!("{error:?}");
+        }
+    };
+    let mut ring = small_ring().unwrap();
+    let empty = ring.memory_bytes();
+    let source = Source::new(1, Labels::empty());
+    let first = ring.ingest(GOLDEN_NOW, &source, &batch);
+    let text = report_text(&first) + &dump(&ring);
+    let retry = ring.ingest(GOLDEN_NOW, &source, &batch);
+    assert_eq!(first.status, BatchStatus::Applied);
+    assert_eq!(retry.status, BatchStatus::Duplicate);
+    assert_eq!(
+        report_text(&first) + &dump(&ring),
+        text,
+        "a retry changed it"
+    );
+    assert!(ring.memory_bytes() <= 16_000_000);
+    ring.sweep(u64::MAX);
+    assert!(ring.memory_bytes() >= empty);
+    text
+}
+
+#[test]
+fn mutated_frames_never_break_the_ring() {
+    let golden = golden();
+    let text = frame_answer(&golden);
+    assert!(text.starts_with("Applied"), "{text}");
+    fuzz::cases("ring frames", 1000, |rng| {
+        frame_answer(&fuzz::mutate(rng, &golden));
+    });
+
+    let mut parity = fuzz::Parity::new();
+    let mut add = |frame: &[u8]| parity.add("frame", frame, &frame_answer(frame));
+    add(&golden);
+    let rng = &mut fuzz::Rng::new(1);
+    for _ in 0..fuzz::iterations(500) {
+        add(&fuzz::mutate(rng, &golden));
+    }
+    let scripts: Vec<Vec<u8>> = include_str!("../rattle/metrics_ring/mir/cases.txt")
+        .lines()
+        .map(|line| line.split(' ').nth(1).unwrap())
+        .map(|hex| {
+            (0..hex.len())
+                .step_by(2)
+                .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+                .collect()
+        })
+        .collect();
+    for _ in 0..fuzz::iterations(500) {
+        let script = rng.pick(&scripts).clone();
+        let script = fuzz::mutate(rng, &script);
+        parity.add("script", &script, &ring_cases(&script).to_string());
+    }
+    parity.write();
 }

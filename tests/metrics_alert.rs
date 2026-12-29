@@ -1,31 +1,13 @@
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
-use std::ptr;
-
-struct FailingAllocator;
-thread_local! { static FAIL_ALLOCATIONS: Cell<bool> = const { Cell::new(false) }; }
-unsafe impl GlobalAlloc for FailingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if FAIL_ALLOCATIONS.with(Cell::get) {
-            ptr::null_mut()
-        } else {
-            unsafe { System.alloc(layout) }
-        }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe {
-            System.dealloc(ptr, layout);
-        }
-    }
-}
-#[global_allocator]
-static ALLOCATOR: FailingAllocator = FailingAllocator;
+#[path = "common/alloc.rs"]
+mod alloc;
+#[path = "common/fuzz.rs"]
+mod fuzz;
 
 use metrics_alert::{
-    AlertAction, AlertHaMode, AlertRule, AlertState, Comparator, DataQuality, DeadMan, DedupKey,
-    DispatchAction, DispatchQueue, EvaluatedSeries, Evaluator, Finite, HaAction, HaState,
-    NotificationKind, NotifyError, OnIncompleteData, RetryState, build_payload,
-    build_payload_state, build_payload_with_key,
+    AlertAction, AlertError, AlertEvent, AlertHaMode, AlertRule, AlertState, Comparator,
+    DataQuality, DeadMan, DedupKey, DispatchAction, DispatchQueue, EvaluatedSeries, Evaluator,
+    Finite, HaAction, HaError, HaState, NotificationKind, NotifyError, OnIncompleteData,
+    RetryState, build_payload, build_payload_state, build_payload_with_key,
 };
 
 fn finite(value: f64) -> Finite {
@@ -646,9 +628,14 @@ fn allocation_failure_preserves_single_and_multi_sample_state() {
     let mut evaluator =
         Evaluator::new(rule(0, true, false, OnIncompleteData::EvaluateAnyway, 0), 2).unwrap();
     let first = sample(Some(12.0), exact(), false);
-    FAIL_ALLOCATIONS.with(|flag| flag.set(true));
-    assert!(evaluator.tick_owned(0, &[first], true).is_err());
-    FAIL_ALLOCATIONS.with(|flag| flag.set(false));
+    let without_memory = |evaluator: &mut Evaluator, now_ms, series: &[EvaluatedSeries]| {
+        let tick = || evaluator.tick_owned(now_ms, series, true).err();
+        assert_eq!(
+            alloc::refuse(0, alloc::Refusal::Onward, tick).0,
+            Some(AlertError::Allocation)
+        );
+    };
+    without_memory(&mut evaluator, 0, &[first]);
     assert_eq!(evaluator.active_count(), 0);
     assert!(evaluator.tick(0, &[first]).unwrap()[0].notification());
 
@@ -659,9 +646,7 @@ fn allocation_failure_preserves_single_and_multi_sample_state() {
     .unwrap();
     assert!(pending.tick(0, &[first]).unwrap().is_empty());
     let second = EvaluatedSeries::new(8, Some(finite(12.0)), exact(), false);
-    FAIL_ALLOCATIONS.with(|flag| flag.set(true));
-    assert!(pending.tick_owned(1_000, &[first, second], true).is_err());
-    FAIL_ALLOCATIONS.with(|flag| flag.set(false));
+    without_memory(&mut pending, 1_000, &[first, second]);
     assert_eq!(pending.state(7), Some(AlertState::Pending));
     assert_eq!(pending.state(8), None);
     let retried = pending.tick_owned(1_000, &[first, second], true).unwrap();
@@ -703,4 +688,343 @@ fn sorted_tables_cover_empty_duplicate_capacity_expiration_and_replay_order() {
 #[test]
 fn interpreter_replay_is_stable() {
     assert_eq!(metrics_alert::replay_cases(&[]), 0);
+}
+
+fn event_text(event: &AlertEvent) -> String {
+    format!(
+        "{:?} {:?} {} {} {} {} {} {};",
+        event.state(),
+        event.action(),
+        event.fingerprint(),
+        event.incident_fingerprint(),
+        event.starts_at(),
+        event.incident_starts_at(),
+        event.at_ms(),
+        event.notification(),
+    )
+}
+
+const FINGERPRINTS: u64 = 6;
+
+/// All that an evaluator says about its alerts.
+fn dump(evaluator: &Evaluator) -> String {
+    let mut text = format!("{} {}", evaluator.active_count(), evaluator.shed_count());
+    for fingerprint in 0..FINGERPRINTS {
+        if let Some(state) = evaluator.state(fingerprint) {
+            let starts_at = evaluator.starts_at(fingerprint).unwrap();
+            text += &format!(" {fingerprint}:{state:?}:{starts_at}");
+        }
+    }
+    text
+}
+
+/// What an evaluator does next, which also depends on the group that it doesn't show.
+fn future(evaluator: &mut Evaluator) -> String {
+    let at =
+        |fingerprint, value| EvaluatedSeries::new(fingerprint, Some(finite(value)), exact(), false);
+    let mut text = String::new();
+    for (now_ms, series) in [
+        (5_000, [at(1, 12.0), at(2, 12.0), at(4, 12.0)]),
+        (6_000, [at(1, 1.0), at(2, 1.0), at(4, 1.0)]),
+    ] {
+        for event in evaluator.tick(now_ms, &series).unwrap() {
+            text += &event_text(&event);
+        }
+    }
+    text + &dump(evaluator)
+}
+
+#[test]
+fn refused_allocations_change_and_leak_nothing() {
+    let is_refusal = |error: &AlertError| *error == AlertError::Allocation;
+    let make = || rule(500, true, false, OnIncompleteData::Hold, 1_000);
+    let high = |fingerprint| EvaluatedSeries::new(fingerprint, Some(finite(12.0)), exact(), false);
+    alloc::sweep(
+        "AlertRule::new",
+        || (),
+        || (),
+        |_, _| {
+            AlertRule::new(
+                "cpu",
+                "query/cpu",
+                Comparator::Greater,
+                finite(10.0),
+                1,
+                true,
+                true,
+                OnIncompleteData::Hold,
+                "ops",
+                5,
+            )
+        },
+        is_refusal,
+        |_, rule| rule.map(|it| [it.rule_id(), it.query_ref(), it.group()].map(str::to_owned)),
+    );
+    // Neither of these has anything to allocate yet, so they can't fail.
+    let whole = rule(0, true, false, OnIncompleteData::Hold, 0);
+    let (evaluator, refused) = alloc::refuse(0, alloc::Refusal::Onward, || {
+        Evaluator::new(whole, 4).is_ok() && DispatchQueue::new(2, 1, 1).is_ok()
+    });
+    assert_eq!((evaluator, refused), (true, 0));
+
+    // Alert 1 fires and 2 is pending, so the next tick starts, resolves and adds some.
+    let evaluator = |emit| {
+        move || {
+            let mut evaluator = Evaluator::new(make(), 8).unwrap();
+            evaluator.tick_owned(0, &[high(1)], emit).unwrap();
+            evaluator
+                .tick_owned(600, &[high(1), high(2)], emit)
+                .unwrap();
+            evaluator
+        }
+    };
+    let next = [
+        EvaluatedSeries::new(1, Some(finite(1.0)), exact(), false),
+        high(2),
+        high(3),
+        high(4),
+        high(5),
+    ];
+    let texts = |events: Vec<AlertEvent>| events.iter().map(event_text).collect::<String>();
+    alloc::sweep(
+        "Evaluator::tick",
+        evaluator(true),
+        || (),
+        |evaluator, _| evaluator.tick(1_200, &next),
+        is_refusal,
+        |evaluator, events| {
+            let text = dump(evaluator);
+            (text, events.map(|it| (texts(it), future(evaluator))))
+        },
+    );
+    alloc::sweep(
+        "Evaluator::replay_firing",
+        evaluator(false),
+        || (),
+        |evaluator, _| evaluator.replay_firing(700, None),
+        is_refusal,
+        |evaluator, events| {
+            let text = dump(evaluator);
+            (text, events.map(|it| (texts(it), future(evaluator))))
+        },
+    );
+    alloc::sweep(
+        "DedupKey::new",
+        || (),
+        || (),
+        |_, _| DedupKey::new("cpu", 1, 2),
+        |error| *error == HaError::Allocation,
+        |_, key| key.map(|it| it.token().unwrap()),
+    );
+
+    let is_refusal = |error: &NotifyError| *error == NotifyError::Allocation;
+    let key = DedupKey::new("cpu", 1, 2).unwrap();
+    for kind in [
+        NotificationKind::Discord,
+        NotificationKind::EmailSmtp,
+        NotificationKind::PagerDuty,
+        NotificationKind::IncidentIo,
+        NotificationKind::JsonWebhook,
+    ] {
+        alloc::sweep(
+            "build_payload_with_key",
+            || (),
+            || (),
+            |_, _| {
+                build_payload_with_key(
+                    kind,
+                    "dest",
+                    "CPU \u{e9}lev\u{e9}",
+                    "a\n\"b\"",
+                    "from",
+                    "date",
+                    true,
+                    &key,
+                    4096,
+                )
+            },
+            is_refusal,
+            |_, payload| {
+                payload
+                    .map(|it| [it.body(), it.content_type(), it.destination()].map(str::to_owned))
+            },
+        );
+    }
+    // Four entries fill the first room that the table made, so the next one has to grow it.
+    let payload = || build_payload(NotificationKind::JsonWebhook, "d", "t", "b", 128).unwrap();
+    for held in [0, 4] {
+        alloc::sweep(
+            "DispatchQueue::enqueue",
+            || {
+                let mut queue = DispatchQueue::new(8, 10, 100).unwrap();
+                (0..held).for_each(|id| queue.enqueue(id, payload(), id).unwrap());
+                queue
+            },
+            payload,
+            |queue, payload| queue.enqueue(9, payload, 3),
+            is_refusal,
+            |queue, _| {
+                (0..10)
+                    .map(|id| (queue.state(id), queue.next_at(id), queue.payload_body(id)))
+                    .collect::<Vec<_>>()
+            },
+        );
+    }
+}
+
+/// Reads bytes as calls on an evaluator and a queue. `metrics_alert.mjs` reads them the same.
+fn script_answer(bytes: &[u8]) -> String {
+    let mut bytes = bytes.iter().copied();
+    let mut next = || bytes.next().unwrap_or(0);
+    let comparator = [
+        Comparator::Greater,
+        Comparator::GreaterEqual,
+        Comparator::Less,
+        Comparator::LessEqual,
+        Comparator::Equal,
+        Comparator::NotEqual,
+    ][usize::from(next() % 6)];
+    let incomplete = [
+        OnIncompleteData::Hold,
+        OnIncompleteData::Alert,
+        OnIncompleteData::EvaluateAnyway,
+    ][usize::from(next() % 3)];
+    let flags = next();
+    let (for_ms, repeat_ms) = (u64::from(next() % 4), u64::from(next() % 4));
+    let rule = AlertRule::new(
+        "cpu",
+        "query/cpu",
+        comparator,
+        finite(10.0),
+        for_ms,
+        flags & 1 != 0,
+        flags & 2 != 0,
+        incomplete,
+        "ops",
+        repeat_ms,
+    )
+    .unwrap();
+    let capacity = 1 + u32::from(next() % 4);
+    let mut evaluator = Evaluator::new(rule, capacity).unwrap();
+    let mut queue = DispatchQueue::new(2, 2, 9).unwrap();
+    let mut now_ms = 0;
+    let mut answer = String::new();
+    while let Some(code) = bytes.next() {
+        let mut next = || bytes.next().unwrap_or(0);
+        now_ms += u64::from(code >> 4 & 3);
+        let is_set = code & 128 != 0;
+        let result = match code % 4 {
+            0 | 1 => {
+                let series: Vec<_> = (0..next() % 4)
+                    .map(|_| {
+                        let (fingerprint, flags) = (u64::from(next()) % FINGERPRINTS, next());
+                        let value = [None, Some(12.0), Some(1.0), Some(10.0)];
+                        let quality = DataQuality::from_bits(next()).unwrap_or(exact());
+                        if flags & 8 != 0 {
+                            return EvaluatedSeries::end_of_series(fingerprint, quality);
+                        }
+                        let value = value[usize::from(flags & 3)].map(finite);
+                        EvaluatedSeries::new(fingerprint, value, quality, flags & 4 != 0)
+                    })
+                    .collect();
+                evaluator.tick_owned(now_ms, &series, is_set)
+            }
+            2 => evaluator.replay_firing(now_ms, is_set.then(|| now_ms.saturating_sub(1))),
+            _ => {
+                let (code, id) = (next(), u64::from(next() % 4));
+                answer += &match code % 4 {
+                    0 => {
+                        let payload =
+                            build_payload(NotificationKind::JsonWebhook, "d", "t", "b", 64);
+                        let got = queue.enqueue(id, payload.unwrap(), now_ms);
+                        got.map_or_else(|it| format!("{it:?}"), |()| "ok".into())
+                    }
+                    1 => queue.due(now_ms).map_or("none".into(), |id| id.to_string()),
+                    2 => format!("{:?}", queue.complete(id, now_ms, is_set)),
+                    _ => queue.remove(id).to_string(),
+                };
+                assert!(queue.len() <= 2);
+                answer += ";";
+                continue;
+            }
+        };
+        let events = result.expect("only the heap can refuse this few");
+        events.iter().for_each(|it| answer += &event_text(it));
+        assert!(evaluator.active_count() <= u64::from(capacity));
+    }
+    answer + &dump(&evaluator)
+}
+
+/// Pending, firing, repeated, held, resolved and expired alerts, and a queue that retries.
+const SCRIPT: [u8; 58] = [
+    0, 0, 3, 1, 2, 2, // The rule, its times and the capacity.
+    128, 2, 1, 1, 0, 2, 1, 0, // Two alerts are pending.
+    160, 3, 1, 1, 0, 2, 1, 0, 3, 1, 0, // They fire, and a third is new.
+    160, 2, 1, 1, 0, 2, 0, 0, // One repeats and one is held.
+    3, 0, 1, 3, 1, 0, 19, 2, 1, 51, 1, 0, 131, 2, 1, // A queue fails and then delivers.
+    130, 160, 1, 1, 2, 0, 148, 1, 2, 8, // One resolves and one expires.
+];
+
+/// Undoes the JSON escapes that a payload may have.
+fn unescaped(text: &str) -> String {
+    let mut chars = text.chars();
+    std::iter::from_fn(|| {
+        Some(match chars.next()? {
+            '\\' => match chars.next().expect("an escape") {
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                it => it,
+            },
+            it => {
+                assert!(it != '"' && it >= ' ', "{it:?} isn't escaped");
+                it
+            }
+        })
+    })
+    .collect()
+}
+
+fn payload_answer(text: &str) -> String {
+    let answer = |kind| match build_payload(kind, "d", "t", text, 4096) {
+        Ok(payload) => payload.body().to_owned(),
+        Err(error) => {
+            assert!(error != NotifyError::Allocation);
+            format!("{error:?}")
+        }
+    };
+    let json = answer(NotificationKind::JsonWebhook);
+    if let Some(body) = json.strip_prefix(r#"{"title":"t","body":""#) {
+        assert_eq!(unescaped(body.strip_suffix("\"}").unwrap()), text);
+    }
+    let [discord, email] = [NotificationKind::Discord, NotificationKind::EmailSmtp].map(answer);
+    format!("{json}|{discord}|{email}")
+}
+
+const BODY: &str = "CPU is \"high\" on a\\b\r\nfor 5 m\u{e9}t\tnow";
+
+#[test]
+fn mutated_scripts_and_payloads_keep_every_invariant() {
+    fuzz::cases("alert scripts", 3000, |rng| {
+        script_answer(&fuzz::mutate(rng, &SCRIPT));
+    });
+    fuzz::cases("alert payloads", 3000, |rng| {
+        payload_answer(&fuzz::mutate_text(rng, BODY));
+    });
+}
+
+#[test]
+fn records_answers_for_wasm32() {
+    let mut parity = fuzz::Parity::new();
+    for end in 0..=SCRIPT.len() {
+        parity.add("script", &SCRIPT[..end], &script_answer(&SCRIPT[..end]));
+    }
+    let rng = &mut fuzz::Rng::new(1);
+    for _ in 0..fuzz::iterations(1000) {
+        let script = fuzz::mutate(rng, &SCRIPT);
+        parity.add("script", &script, &script_answer(&script));
+        let body = fuzz::mutate_text(rng, BODY);
+        parity.add("payload", body.as_bytes(), &payload_answer(&body));
+    }
+    parity.write();
 }

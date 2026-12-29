@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { load } from "../.tmp/crates/metrics_sketch/wasm32/index.mjs";
+import { Script, bits, replay } from "./common/parity.mjs";
 
 const api = await load();
 api.arena(() => {
@@ -152,5 +153,66 @@ api.arena(() => {
 	const high = histogramResult(imported(1023, 1n << 52n));
 	assert.equal(quantile(high, 1), Number.MAX_VALUE);
 	assert.ok(quantile(high, 0.5) < Number.MAX_VALUE);
+});
+
+const { metrics_core: core, metrics_sketch: own, types } = api;
+const { ExpHistogram, Scale, BucketLimit } = own;
+const option = (type, value) => {
+	const { tag, fields } = types[`Option_${type}`].split(value);
+	return tag === "Some" ? fields._0 : null;
+};
+const result = (type, value) => {
+	const { tag, fields } = types[`Result_${type}_metrics_sketch_mapping_SketchError`].split(value);
+	return tag === "Ok" ? { ok: fields._0 } : { error: own.SketchError.split(fields._0).tag };
+};
+const dump = (h) => {
+	const number = (value) => bits(core.Finite.get(value));
+	const bound = (value) => {
+		const got = option("metrics_core_number_Finite", value);
+		return got === null ? "none" : number(got);
+	};
+	const side = (name) => Array.from({ length: Number(ExpHistogram[`${name}_len`](h)) }, (_, at) => {
+		const run = option("metrics_sketch_exp_BucketRun", ExpHistogram[`${name}_run`](h, BigInt(at)));
+		const { offset, count } = own.BucketRun.split(run).fields;
+		return `${offset}:${count}`;
+	}).join(",");
+	return [
+		Scale.get(ExpHistogram.scale(h)), BucketLimit.get(ExpHistogram.max_buckets(h)),
+		bits(core.NonNegativeFinite.get(ExpHistogram.zero_threshold(h))), ExpHistogram.zero_count(h), ExpHistogram.count(h),
+		number(ExpHistogram.sum(h)), bound(ExpHistogram.min(h)), bound(ExpHistogram.max(h)),
+		`[${side("positive")}]`, `[${side("negative")}]`,
+	].join(" ");
+};
+replay(api, "metrics_sketch", {
+	script: (input) => {
+		const script = new Script(input);
+		const scale = () => result("metrics_sketch_mapping_Scale", Scale.new((script.byte() % 25) - 4)).ok;
+		const make = () => ExpHistogram.new(scale(), result("metrics_sketch_mapping_BucketLimit", BucketLimit.new(1 + (script.byte() % 160))).ok);
+		const pair = [make(), make()];
+		let answer = "";
+		while (!script.done) {
+			const code = script.byte() % 6;
+			let got;
+			if (code < 2) {
+				const value = option("metrics_core_number_Finite", core.Finite.new(script.float()));
+				const weight = BigInt(script.byte());
+				if (value === null) { answer += "none "; continue; }
+				got = result("unit", ExpHistogram.observe(pair[code], value, weight));
+			} else if (code === 2) {
+				got = result("unit", ExpHistogram.merge(pair[0], pair[1]));
+			} else if (code === 3) {
+				got = result("unit", ExpHistogram.downscale(pair[0], scale()));
+			} else if (code === 4) {
+				const threshold = option("metrics_core_number_NonNegativeFinite", core.NonNegativeFinite.new(script.float()));
+				if (threshold === null) { answer += "none "; continue; }
+				got = result("unit", ExpHistogram.fold_zero(pair[0], threshold));
+			} else {
+				got = result("metrics_sketch_exp_ExpHistogram", ExpHistogram.sub_delta(pair[0], pair[1]));
+				if ("ok" in got) pair[1] = got.ok;
+			}
+			answer += `${got.error ?? "ok"} `;
+		}
+		return answer + pair.map((h) => `${dump(h)};`).join("");
+	},
 });
 console.log("metrics_sketch wasm32 contracts passed");

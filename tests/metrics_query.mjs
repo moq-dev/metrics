@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { load } from "../.tmp/crates/metrics_query/wasm32/index.mjs";
+import { hex, replay } from "./common/parity.mjs";
 
 const encoder = new TextEncoder();
 const vectors = readFileSync(new URL("./metrics_query_vectors.txt", import.meta.url), "utf8").trim().split("\n");
@@ -116,6 +117,21 @@ api.arena(() => {
 	assert.throws(() => q.canonical(noncanonical, g), /NonCanonical/);
 
 	assert.equal(api.metrics_query.query_cases(api.copy(new Uint8Array())), 0);
+});
+
+const { metrics_query: own, types } = api;
+/** The value inside, or the name of the error. */
+const attempt = (type, value, then) => {
+	const { tag, fields } = types[`Result_${type}_metrics_query_ast_QueryError`].split(value);
+	return tag === "Ok" ? then(fields._0) : own.QueryError.split(fields._0).tag;
+};
+const bytes = (value) => attempt("Vec_u8", value, (it) => hex(types.Vec.split(it)));
+const authorized = (value) => attempt("metrics_query_ast_AuthorizedPlan", value, (plan) => bytes(own.authorized_encode(plan)));
+const cdn = () => query(api).grant("cdn/p1");
+replay(api, "metrics_query", {
+	plan: (input) => authorized(own.decode_plan_binding(api.copy(input), cdn())),
+	track: (input) => authorized(own.decode_track_binding(api.copy(input), cdn())),
+	text: (input) => attempt("metrics_query_ast_Plan", own.parse_bytes(api.copy(input)), (plan) => bytes(own.encode_plan(plan))),
 });
 
 console.log("metrics_query v3 Rust/WASM contract passed");

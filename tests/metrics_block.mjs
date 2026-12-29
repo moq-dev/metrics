@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import { load } from "../.tmp/crates/metrics_block/wasm32/index.mjs";
+import { bits, replay } from "./common/parity.mjs";
 
 const TRAILER = 44;
 const START = 1_700_000_000_000n;
@@ -185,4 +186,36 @@ for (let at = 0; at < golden.length; at++) {
 	});
 }
 
+replay(api, "metrics_block", {
+	block: (input) => `${own.hostile_case(lend(input))}`,
+	page: ([page, ...bytes]) => {
+		const index = open(golden, golden.length);
+		const at = BigInt(page);
+		if (at < own.Index.event_page_count(index)) {
+			const events = result(own.Index.events(index, at, lend(Uint8Array.from(bytes))));
+			if ("error" in Object(events)) return events.error;
+			return Array.from({ length: Number(own.Events.len(events)) }, (_, it) => {
+				const key = fields("EventKey", option(own.Events.key(events, BigInt(it))));
+				return `${key.ts_ms} ${key.emitter} ${key.seq};`;
+			}).join("");
+		}
+		const chunks = result(own.Index.chunks(index, at, lend(Uint8Array.from(bytes))));
+		if ("error" in Object(chunks)) return chunks.error;
+		return types.Vec_metrics_block_chunk_Chunk.split(chunks).map((chunk) => {
+			const kind = own.SeriesKind.split(own.Chunk.kind(chunk)).tag;
+			const timestamps = [...types.Slice_u64.split(own.Chunk.timestamps(chunk))];
+			const values = timestamps.map((_, n) => {
+				const at = BigInt(n);
+				if (kind.endsWith("Histogram")) {
+					const got = result(own.Chunk.histogram(chunk, at));
+					return "error" in Object(got) ? got.error : api.metrics_sketch.ExpHistogram.count(option(got));
+				}
+				if (kind.endsWith("Float")) return bits(number(option(own.Chunk.real(chunk, at))));
+				return option(kind === "GaugeInt" ? own.Chunk.signed(chunk, at) : own.Chunk.integer(chunk, at));
+			});
+			const ends = [...types.Slice_u64.split(own.Chunk.ends(chunk))];
+			return `${kind} ${timestamps.join(",")} ${values.join(",")} ${ends.join(",")};`;
+		}).join("");
+	},
+});
 console.log("metrics_block wasm32 contract passed");

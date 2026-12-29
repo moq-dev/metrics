@@ -1,3 +1,8 @@
+#[path = "common/alloc.rs"]
+mod alloc;
+#[path = "common/fuzz.rs"]
+mod fuzz;
+
 use metrics_wire::{
     Batch, Bounds, BucketLimit, BucketRun, CounterValue, Event, ExpHistogram, Finite, GaugeValue,
     Labels, MetricSample, NonNegativeFinite, SampleKind, SampleValue, Scale, SketchError,
@@ -404,13 +409,9 @@ fn hostile_frames_are_refused_or_read_back_the_same() {
         b"MW01".to_vec(),
         vec![0xff; MAX_FRAME_BYTES + 1],
     ];
-    let mut state = 0x6d2b_79f5_u32;
-    let mut random = || {
-        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        (state >> 24) as u8
-    };
+    let rng = &mut fuzz::Rng::new(1);
     for length in (0..128).map(|it| (it * 37) % 1025) {
-        cases.push((0..length).map(|_| random()).collect());
+        cases.push((0..length).map(|_| rng.next() as u8).collect());
     }
     for cut in 0..golden.len() {
         assert!(Batch::decode(&golden[..cut]).is_err(), "cut at {cut}");
@@ -425,14 +426,173 @@ fn hostile_frames_are_refused_or_read_back_the_same() {
         }
     }
     for data in &cases {
-        let hostile = hostile_case(data);
-        assert!((1..=8).contains(&hostile) || hostile & 0x100 != 0);
-        if let Ok(batch) = Batch::decode(data) {
-            let frame = batch.encode().expect("a decoded batch has a frame");
-            let again = Batch::decode(&frame).expect("its own frame");
-            assert_eq!(again.encode().expect("a frame"), frame);
+        frame_answer(data);
+    }
+    fuzz::cases("wire mutations", 3000, |rng| {
+        frame_answer(&fuzz::mutate(rng, &golden));
+    });
+
+    // wasm32 answers all of these too, and mutations of frames that aren't as full.
+    let mut parity = fuzz::Parity::new();
+    let mut add = |data: &[u8]| parity.add("frame", data, &frame_answer(data));
+    cases.iter().for_each(|data| add(data));
+    let mut seeded = Seeded::new();
+    let frames: Vec<_> = (0..32).map(|_| seeded.batch().encode().unwrap()).collect();
+    let rng = &mut fuzz::Rng::new(2);
+    for _ in 0..fuzz::iterations(1000) {
+        let frame = match rng.below(2) {
+            0 => &golden,
+            _ => rng.pick(&frames),
+        };
+        add(&fuzz::mutate(rng, frame));
+    }
+    parity.write();
+}
+
+/// What a frame reads as, or its error. A batch has to survive its own frame.
+fn frame_answer(data: &[u8]) -> String {
+    let hostile = hostile_case(data);
+    match Batch::decode(data) {
+        Err(error) => {
+            assert!((1..=8).contains(&hostile) && error != WireError::Allocation);
+            format!("{error:?}")
+        }
+        Ok(batch) => {
+            assert!(hostile & 0x100 != 0);
+            let frame = check_round_trip(&batch);
+            frame.iter().map(|it| format!("{it:02x}")).collect()
         }
     }
+}
+
+#[test]
+fn refused_allocations_change_and_leak_nothing() {
+    let is_refusal = |error: &WireError| *error == WireError::Allocation;
+    let sample = |name: &str, value| {
+        let labels = labels(&[("status", "200"), ("method", "GET")]);
+        MetricSample::new(9, SCOPE, name, labels, UNKNOWN_START, value).unwrap()
+    };
+    let integer = |value| SampleValue::Counter(CounterValue::Integer(value));
+    let event = || {
+        let mut event = Event::new(1, 2, SCOPE, "ready", labels(&[("region", "eu")])).unwrap();
+        event.push_field("outcome", "ok").unwrap();
+        event
+    };
+    let with_sample = |sample| {
+        let mut batch = Batch::new(1, 1);
+        batch.push_sample(sample).unwrap();
+        dump(&batch)
+    };
+    let with_event = |event| {
+        let mut batch = Batch::new(1, 1);
+        batch.push_event(event).unwrap();
+        dump(&batch)
+    };
+
+    // Labels, samples and events only show what they hold as part of a batch, which consumes them.
+    alloc::sweep(
+        "Labels::insert",
+        || Some(labels(&[("a", "1"), ("c", "3"), ("d", "4"), ("e", "5")])),
+        || (),
+        |labels, _| labels.as_mut().unwrap().insert("b", "2"),
+        is_refusal,
+        |labels, done| {
+            done.map(|()| {
+                let end = SampleValue::EndOfSeries;
+                let labels = labels.take().unwrap();
+                with_sample(MetricSample::new(1, "s", "n", labels, UNKNOWN_START, end).unwrap())
+            })
+        },
+    );
+    alloc::sweep(
+        "MetricSample::new",
+        || (),
+        || labels(&[("a", "1")]),
+        |_, labels| MetricSample::new(9, SCOPE, "n", labels, UNKNOWN_START, integer(1)),
+        is_refusal,
+        |_, sample| sample.map(with_sample),
+    );
+    alloc::sweep(
+        "Event::new",
+        || (),
+        || labels(&[("a", "1")]),
+        |_, labels| Event::new(1, 2, SCOPE, "ready", labels),
+        is_refusal,
+        |_, event| event.map(with_event),
+    );
+    alloc::sweep(
+        "Event::push_field",
+        || Some(event()),
+        || (),
+        |event, _| event.as_mut().unwrap().push_field("detail", "x"),
+        is_refusal,
+        |event, done| done.map(|()| with_event(event.take().unwrap())),
+    );
+
+    let full = |name| {
+        move || {
+            let mut batch = full_batch();
+            // Fill the spare room of each list, so that the next push has to grow it.
+            for at in 0..64 {
+                push(&mut batch, at, "grown", UNKNOWN_START, integer(at));
+                let name = format!("{name}{at}");
+                push(&mut batch, at, &name, UNKNOWN_START, integer(at));
+                batch.push_event(event()).unwrap();
+            }
+            for at in 0..64 {
+                if batch.group_count().is_power_of_two() {
+                    break;
+                }
+                let name = format!("more{at}");
+                push(&mut batch, at, &name, UNKNOWN_START, integer(at));
+            }
+            for _ in batch.event_count()..batch.event_count().next_power_of_two() {
+                batch.push_event(event()).unwrap();
+            }
+            batch
+        }
+    };
+    alloc::sweep(
+        "push_sample to a new series",
+        full("m"),
+        || sample("another", integer(1)),
+        |batch, sample| batch.push_sample(sample),
+        is_refusal,
+        |batch, _| dump(batch),
+    );
+    alloc::sweep(
+        "push_sample to a known series",
+        full("m"),
+        || sample("grown", integer(1)),
+        |batch, sample| batch.push_sample(sample),
+        is_refusal,
+        |batch, _| dump(batch),
+    );
+    alloc::sweep(
+        "push_event",
+        full("m"),
+        event,
+        |batch, event| batch.push_event(event),
+        is_refusal,
+        |batch, _| dump(batch),
+    );
+    alloc::sweep(
+        "encode",
+        full_batch,
+        || (),
+        |batch, _| batch.encode(),
+        is_refusal,
+        |batch, frame| (dump(batch), frame),
+    );
+    let golden = golden();
+    alloc::sweep(
+        "decode",
+        || (),
+        || (),
+        |_, _| Batch::decode(&golden),
+        is_refusal,
+        |_, batch| batch.map(|it| dump(&it)),
+    );
 }
 
 /// The digest of `seeded` frames that `metrics_wire.mjs` also has to write.
@@ -441,20 +601,24 @@ const SHARED_BATCHES: u64 = 64;
 
 /// Valid batches from a seed. `metrics_wire.mjs` makes the same draws in the same order.
 struct Seeded {
-    state: u64,
+    rng: fuzz::Rng,
     bits: u64,
 }
 
 impl Seeded {
+    fn new() -> Self {
+        Seeded {
+            rng: fuzz::Rng::from_state(0x9e37_79b9_7f4a_7c15),
+            bits: 0,
+        }
+    }
+
     fn next(&mut self) -> u64 {
-        self.state ^= self.state >> 12;
-        self.state ^= self.state << 25;
-        self.state ^= self.state >> 27;
-        self.state.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        self.rng.next()
     }
 
     fn pick(&mut self, below: u64) -> u64 {
-        self.next() % below
+        self.rng.below(below)
     }
 
     /// Include adjacent bit patterns, signed zeros and subnormals.
@@ -722,10 +886,7 @@ fn check_round_trip(batch: &Batch) -> Vec<u8> {
 
 #[test]
 fn seeded_batches_round_trip() {
-    let mut seeded = Seeded {
-        state: 0x9e37_79b9_7f4a_7c15,
-        bits: 0,
-    };
+    let mut seeded = Seeded::new();
     let mut digest = 0xcbf2_9ce4_8422_2325_u64;
     for index in 0..4096 {
         let frame = check_round_trip(&seeded.batch());

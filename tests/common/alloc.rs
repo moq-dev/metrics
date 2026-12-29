@@ -1,0 +1,212 @@
+//! The global allocator of every crate suite. It counts what each thread asks for and holds, and refuses on demand.
+//!
+//! A suite includes this as `#[path = "common/alloc.rs"] mod alloc;`. `sweep` is the usual way in: it refuses each
+//! allocation of one call in turn and checks what the call leaves behind.
+#![allow(dead_code)]
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::fmt::Debug;
+
+struct Adversary;
+
+const DISARMED: u64 = u64::MAX;
+
+// Tests run in parallel, so everything is per thread. Constant initializers never allocate.
+thread_local! {
+    static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
+    static LIVE: Cell<i64> = const { Cell::new(0) };
+    /// How many more allocations succeed before one is refused.
+    static LEFT: Cell<u64> = const { Cell::new(DISARMED) };
+    static REFUSAL: Cell<Refusal> = const { Cell::new(Refusal::Once) };
+    static REFUSED: Cell<u64> = const { Cell::new(0) };
+    static STEP: Cell<Option<(&'static str, &'static str, u64)>> = const { Cell::new(None) };
+}
+
+/// What happens after the first refusal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Refusal {
+    /// The heap recovers, so code that ignores the failure goes on with a hole in its state.
+    Once,
+    /// The heap stays exhausted, so error paths can't allocate either.
+    Onward,
+}
+
+fn is_refused() -> bool {
+    match LEFT.get() {
+        DISARMED => false,
+        0 => {
+            if REFUSAL.get() == Refusal::Once {
+                LEFT.set(DISARMED);
+            }
+            REFUSED.set(REFUSED.get() + 1);
+            true
+        }
+        left => {
+            LEFT.set(left - 1);
+            false
+        }
+    }
+}
+
+// `realloc` and `alloc_zeroed` keep their default bodies, which call `alloc`. So growing in place counts too.
+unsafe impl GlobalAlloc for Adversary {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if is_refused() {
+            return std::ptr::null_mut();
+        }
+        ALLOCATIONS.set(ALLOCATIONS.get() + 1);
+        LIVE.set(LIVE.get() + layout.size() as i64);
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        LIVE.set(LIVE.get() - layout.size() as i64);
+        unsafe { System.dealloc(at, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Adversary = Adversary;
+
+/// How often this thread has allocated.
+pub fn allocations() -> u64 {
+    ALLOCATIONS.get()
+}
+
+/// The bytes that this thread has allocated and not freed.
+pub fn live() -> i64 {
+    LIVE.get()
+}
+
+/// Runs `call` while the allocation after the next `after` ones fails. Gives how many were refused too.
+///
+/// `call` should be nothing but the code under test, since Rust's own collections abort without memory.
+pub fn refuse<T>(after: u64, refusal: Refusal, call: impl FnOnce() -> T) -> (T, u64) {
+    struct Disarm;
+    impl Drop for Disarm {
+        fn drop(&mut self) {
+            LEFT.set(DISARMED);
+        }
+    }
+    REFUSED.set(0);
+    REFUSAL.set(refusal);
+    let disarm = Disarm;
+    LEFT.set(after);
+    let result = call();
+    drop(disarm);
+    (result, REFUSED.get())
+}
+
+/// Checks that whatever `run` allocates is freed when it returns.
+pub fn leaks_nothing<T>(run: impl FnOnce() -> T) {
+    let before = live();
+    drop(run());
+    assert_eq!(live(), before, "leaked bytes");
+}
+
+/// Refuses each allocation of a call in turn, once and from there on, and gives how many there are.
+///
+/// Each refusal has to give an error that `is_refusal` takes, leave the state as `view` had it, and leak nothing. The
+/// same call then has to succeed on that state and come to what it does without any refusal. `view` may take the state
+/// apart once it gets the result, for values that can only be read by consuming them.
+pub fn sweep<S, A, T, E: Debug, V: PartialEq + Debug>(
+    name: &'static str,
+    state: impl Fn() -> S,
+    args: impl Fn() -> A,
+    call: impl Fn(&mut S, A) -> Result<T, E>,
+    is_refusal: impl Fn(&E) -> bool,
+    view: impl Fn(&mut S, Option<T>) -> V,
+) -> u64 {
+    let (count, clean) = {
+        let (mut state, args) = (state(), args());
+        let before = allocations();
+        let result = call(&mut state, args);
+        let count = allocations() - before;
+        let result = result.unwrap_or_else(|error| panic!("{name} without refusals: {error:?}"));
+        (count, view(&mut state, Some(result)))
+    };
+    assert!(count > 0, "{name} doesn't allocate, so nothing was tested");
+    for refusal in [Refusal::Once, Refusal::Onward] {
+        for after in 0..count {
+            let _step = Step::new(name, "refused allocation", after);
+            leaks_nothing(|| {
+                let (mut state, first) = (state(), args());
+                let before = view(&mut state, None);
+                let (result, refused) = refuse(after, refusal, || call(&mut state, first));
+                assert!(refused > 0, "{refusal:?}: the call took another path");
+                match result {
+                    Ok(_) => panic!("{refusal:?}: succeeded without memory"),
+                    Err(error) => assert!(is_refusal(&error), "{refusal:?}: {error:?}"),
+                }
+                assert_eq!(view(&mut state, None), before, "{refusal:?}: changed");
+                let again = call(&mut state, args());
+                let again = again.unwrap_or_else(|error| panic!("{refusal:?}: retry: {error:?}"));
+                assert_eq!(view(&mut state, Some(again)), clean, "{refusal:?}: retry");
+            });
+        }
+    }
+    count
+}
+
+/// Names the step that a test is at, if it ends there. Generated code aborts instead of unwinding, so that is seen too.
+pub struct Step {
+    outer: Option<(&'static str, &'static str, u64)>,
+}
+
+impl Step {
+    pub fn new(name: &'static str, what: &'static str, value: u64) -> Self {
+        unsafe extern "C" {
+            fn signal(number: i32, handler: extern "C" fn(i32)) -> usize;
+        }
+        const SIGABRT: i32 = 6;
+        static HANDLER: std::sync::Once = std::sync::Once::new();
+        HANDLER.call_once(|| {
+            unsafe { signal(SIGABRT, on_abort) };
+        });
+        Step {
+            outer: STEP.replace(Some((name, what, value))),
+        }
+    }
+}
+
+impl Drop for Step {
+    fn drop(&mut self) {
+        if let (Some((name, what, value)), true) = (STEP.get(), std::thread::panicking()) {
+            eprintln!("{name} failed at {what}={value}");
+        }
+        STEP.set(self.outer);
+    }
+}
+
+/// Runs on the thread that aborted. The heap may be what broke, so this only writes from the stack.
+extern "C" fn on_abort(_: i32) {
+    unsafe extern "C" {
+        fn write(file: i32, bytes: *const std::ffi::c_void, len: usize) -> isize;
+    }
+    let print = |bytes: &[u8]| unsafe { write(2, bytes.as_ptr().cast(), bytes.len()) };
+    let Some((name, what, mut value)) = STEP.get() else {
+        return;
+    };
+    let mut digits = [b'0'; 20];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    for part in [
+        b"\n",
+        name.as_bytes(),
+        b" aborted at ",
+        what.as_bytes(),
+        b"=",
+        &digits[at..],
+        b"\n",
+    ] {
+        print(part);
+    }
+}

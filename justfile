@@ -33,6 +33,7 @@ test-crate crate test_base mode="":
     snek rs emit "$crate" --out "$out/rs"
     rustc --edition=2024 --crate-type=lib --crate-name "$crate" "$out/rs/lib.rs" --out-dir "$out/rs"
     rustc --edition=2024 --test "tests/$base.rs" --extern "$crate=$out/rs/lib$crate.rlib" -o "$out/rs/test"
+    rm -f "$out/parity.bin"
     "$out/rs/test"
     if [[ ${3:-} == --native-only ]]; then exit 0; fi
     snek js --out "$out/wasm32" ${3:+"$3"} "$crate"

@@ -1,6 +1,11 @@
+use fuzz::Rng;
 use metrics_block::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[path = "common/alloc.rs"]
+mod alloc;
+#[path = "common/fuzz.rs"]
+mod fuzz;
 #[path = "../rattle/metrics_block/ffi/zstd.rs"]
 mod zstd;
 
@@ -8,52 +13,14 @@ const START: u64 = 1_700_000_000_000;
 const END: u64 = START + 3_600_000;
 const CASES: &str = include_str!("../rattle/metrics_block/mir/cases.txt");
 
-/// Marsaglia's xorshift64*, so that a failure names the seed that repeats it.
-struct Rng(u64);
-
-impl Rng {
-    fn new(seed: u64) -> Self {
-        Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
-    }
-
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
-    }
-
-    fn below(&mut self, limit: u64) -> u64 {
-        self.next() % limit
-    }
-
-    fn one_in(&mut self, chances: u64) -> bool {
-        self.below(chances) == 0
-    }
-
-    /// Any width, so that every length of a varint comes up.
-    fn wide(&mut self) -> u64 {
-        let shift = self.below(64);
-        self.next() >> shift
-    }
-
-    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
-        &items[self.below(items.len() as u64) as usize]
-    }
-
-    fn shuffle<T>(&mut self, items: &mut [T]) {
-        for at in (1..items.len()).rev() {
-            items.swap(at, self.below(at as u64 + 1) as usize);
-        }
-    }
-}
-
 type Buckets = Vec<(i32, u64)>;
 
 /// A histogram's parts, by the bits of its floats.
 #[derive(Clone, Debug, PartialEq)]
 struct Bins {
     scale: i8,
+    max_buckets: u16,
+    threshold: u64,
     zeros: u64,
     positive: Buckets,
     negative: Buckets,
@@ -134,8 +101,8 @@ fn histogram(bins: &Bins) -> ExpHistogram {
         .map(|(min, max)| Bounds::new(finite(min), finite(max)).ok().expect("ordered"));
     ExpHistogram::from_runs(
         Scale::new(bins.scale).ok().expect("a scale"),
-        BucketLimit::new(160).ok().expect("a limit"),
-        positive(0),
+        BucketLimit::new(bins.max_buckets).ok().expect("a limit"),
+        positive(bins.threshold),
         bins.zeros,
         &runs(&bins.positive),
         &runs(&bins.negative),
@@ -155,6 +122,8 @@ fn bins(histogram: &ExpHistogram) -> Bins {
     };
     Bins {
         scale: histogram.scale().get(),
+        max_buckets: histogram.max_buckets().get(),
+        threshold: histogram.zero_threshold().get().to_bits(),
         zeros: histogram.zero_count(),
         positive: side(histogram.positive_len(), &|at| histogram.positive_run(at)),
         negative: side(histogram.negative_len(), &|at| histogram.negative_run(at)),
@@ -278,6 +247,8 @@ fn random_bins(rng: &mut Rng) -> Bins {
     };
     Bins {
         scale: 2,
+        max_buckets: 160,
+        threshold: 0,
         zeros,
         positive,
         negative,
@@ -482,6 +453,10 @@ fn seal(draft: Draft, codec: Codec) -> Block {
 }
 
 fn build(wanted: &Wanted, seed: u64) -> Block {
+    seal(builder(wanted, seed).build().unwrap(), wanted.codec)
+}
+
+fn builder(wanted: &Wanted, seed: u64) -> BlockBuilder {
     let rng = &mut Rng::new(!seed);
     let mut builder = BlockBuilder::new(meta(wanted.codec), 1 + rng.below(100) as u32);
     let mut series: Vec<_> = wanted.series.iter().collect();
@@ -532,7 +507,7 @@ fn build(wanted: &Wanted, seed: u64) -> Block {
             .push_quality(scope.clone(), DataQuality::from_bits(*bits & 1).unwrap())
             .unwrap();
     }
-    seal(builder.build().unwrap(), wanted.codec)
+    builder
 }
 
 /// The raw bytes of a page, as a reader would get them.
@@ -950,50 +925,470 @@ fn hostile_footers_and_pages_never_break_the_reader() {
     let footer_len = Trailer::read(&block).unwrap().footer_len as usize;
     let footer = &block[block.len() - TRAILER - footer_len..block.len() - TRAILER];
     assert!(explore(&resealed(&block, footer), block.len() as u64));
-    let rng = &mut Rng::new(77);
-    let mut opened = 0;
-    for _ in 0..30_000 {
-        let mut bytes = footer.to_vec();
-        for _ in 0..1 + rng.below(3) {
-            let at = rng.below(bytes.len() as u64) as usize;
-            match rng.below(4) {
-                0 => bytes[at] = rng.next() as u8,
-                1 => bytes[at] = 0xff,
-                2 => bytes.truncate(at.max(1)),
-                _ => bytes.insert(at, rng.next() as u8),
-            }
+    let index = Index::open(&block, block.len() as u64).unwrap();
+    assert_eq!(survives(&index, &block), Some(true));
+    let (mut opened, mut rebuilt) = (0, 0);
+    let iterations = fuzz::iterations(30_000);
+    fuzz::cases("block footers", 30_000, |rng| {
+        let hostile = resealed(&block, &fuzz::mutate(rng, footer));
+        if let Ok(index) = Index::open(&hostile, hostile.len() as u64) {
+            opened += 1;
+            rebuilt += u64::from(survives(&index, &hostile) == Some(true));
         }
-        let hostile = resealed(&block, &bytes);
-        opened += usize::from(Index::open(&hostile, hostile.len() as u64).is_ok());
         explore(&hostile, hostile.len() as u64);
-    }
+    });
+    let is_whole = std::env::var("METRICS_FUZZ_SEED").is_err();
     assert!(
-        opened > 100,
-        "too few footers got past the reader: {opened}"
+        !is_whole || (opened > iterations / 300 && rebuilt > 0),
+        "too few footers got past the reader: {opened}, of which {rebuilt} had all their pages"
     );
 
     // No checksum guards these decoders.
-    let index = Index::open(&block, block.len() as u64).unwrap();
     let mut read = 0;
-    for at in 0..index.page_count() {
-        let page = index.page(at).unwrap();
-        let stored = index.stored(at, &block).unwrap();
-        for _ in 0..10_000 {
-            let mut bytes = stored.to_vec();
-            let place = rng.below(page.raw_len.into()) as usize;
-            bytes[place] = if rng.one_in(2) {
-                rng.next() as u8
-            } else {
-                bytes[place] ^ 1
+    fuzz::cases("block pages", 30_000, |rng| {
+        let at = rng.below(index.page_count() as u64) as usize;
+        let bytes = mutated_page(rng, &index, at, &block);
+        if at < index.event_page_count() {
+            let Ok(events) = index.events(at, &bytes) else {
+                return;
             };
-            read += usize::from(index.events(at, &bytes).is_ok());
-            if let Ok(chunks) = index.chunks(at, &bytes) {
-                read += 1;
-                chunks.iter().for_each(|it| drop(it.histogram(0)));
+            read += 1;
+            assert!((0..events.len()).all(|it| events.key(it).is_some()));
+        } else if let Ok(chunks) = index.chunks(at, &bytes) {
+            read += 1;
+            for chunk in chunks {
+                let Some(samples) = readable(&chunk) else {
+                    continue;
+                };
+                let again = self::chunk(&samples).expect("what a reader took");
+                assert_eq!(self::samples(&again), samples);
             }
         }
+    });
+    assert!(
+        !is_whole || read > iterations / 300,
+        "too few pages got past the reader: {read}"
+    );
+}
+
+/// Half of the time only one byte changes, since most larger faults end at the first length.
+fn mutated_page(rng: &mut Rng, index: &Index, at: usize, block: &[u8]) -> Vec<u8> {
+    let mut bytes = index.stored(at, block).unwrap().to_vec();
+    if rng.one_in(2) {
+        return fuzz::mutate(rng, &bytes);
     }
-    assert!(read > 100, "too few pages got past the reader: {read}");
+    let place = rng.below(bytes.len() as u64) as usize;
+    bytes[place] ^= 1 << rng.below(8);
+    bytes
+}
+
+/// The samples of a chunk, unless one is a histogram that only looked like one until it was read.
+fn readable(chunk: &Chunk) -> Option<Samples> {
+    if matches!(
+        chunk.kind(),
+        SeriesKind::Histogram | SeriesKind::CumulativeHistogram
+    ) {
+        for at in 0..chunk.timestamps().len() {
+            chunk.histogram(at).ok()?;
+        }
+        chunk.latest_histogram().ok()?;
+    }
+    Some(samples(chunk))
+}
+
+/// Everything that a reader finds in a block. It fails as a whole if a page doesn't read.
+#[derive(Debug, PartialEq)]
+struct Contents {
+    meta: Meta,
+    series: Vec<(Key, Samples)>,
+    events: Vec<Event>,
+    qualities: Vec<(String, u8)>,
+}
+
+fn contents(index: &Index, block: &[u8]) -> Option<Contents> {
+    let text = |id| index.text(id).map(str::to_string);
+    let named = |labels: &[LabelId]| -> Option<Vec<Label>> {
+        labels
+            .iter()
+            .map(|it| {
+                Some(label(
+                    index.text(it.key)?,
+                    index.text(it.value)?,
+                    it.is_folded,
+                ))
+            })
+            .collect()
+    };
+    let (mut series, mut events) = (vec![], vec![]);
+    for page in 0..index.page_count() {
+        let bytes = index.stored(page, block).ok()?;
+        if page < index.event_page_count() {
+            let read = index.events(page, bytes).ok()?;
+            for at in 0..read.len() {
+                let key = read.key(at)?;
+                events.push(Event {
+                    scope: text(key.scope)?,
+                    kind: text(key.kind)?,
+                    ts_ms: key.ts_ms,
+                    emitter: key.emitter,
+                    run: key.run,
+                    seq: key.seq,
+                    labels: named(read.labels(at)?)?,
+                    fields: (0..)
+                        .map_while(|it| read.field(at, it))
+                        .map(|(key, value)| Some((text(key)?, value.to_string())))
+                        .collect::<Option<_>>()?,
+                });
+            }
+            continue;
+        }
+        for chunk in index.chunks(page, bytes).ok()? {
+            series.push((key(index, series.len()), readable(&chunk)?));
+        }
+    }
+    let (start_ms, end_ms) = index.time_range();
+    Some(Contents {
+        meta: Meta {
+            resolution: index.resolution(),
+            codec: index.codec(),
+            start_ms,
+            end_ms,
+            cursor_spans: (0..).map_while(|at| index.cursor_span(at)).collect(),
+            import_batch_hashes: (0..).map_while(|at| index.import_batch_hash(at)).collect(),
+            replaces: (0..).map_while(|at| index.replaced(at)).collect(),
+        },
+        series,
+        events,
+        qualities: (0..)
+            .map_while(|at| index.quality(at))
+            .map(|(scope, quality)| Some((text(scope)?, quality.bits())))
+            .collect::<Option<_>>()?,
+    })
+}
+
+/// Whether a block built from all that this one says reads the same. `None` if it doesn't read, or isn't of raw pages.
+fn survives(index: &Index, block: &[u8]) -> Option<bool> {
+    let first = contents(index, block).filter(|it| it.meta.codec == Codec::Raw)?;
+    let mut builder = BlockBuilder::new(first.meta.clone(), 6);
+    for ((scope, class, metric, labels, _, _), samples) in &first.series {
+        builder
+            .push_series(Series {
+                scope: scope.clone(),
+                class: *class,
+                metric: metric.clone(),
+                labels: labels
+                    .iter()
+                    .map(|(k, v, folded)| label(k, v, *folded))
+                    .collect(),
+                chunk: chunk(samples).expect("what a reader took"),
+            })
+            .unwrap();
+    }
+    for event in &first.events {
+        builder.push_event(event.clone()).unwrap();
+    }
+    for (scope, bits) in &first.qualities {
+        let quality = DataQuality::from_bits(*bits).unwrap();
+        builder.push_quality(scope.clone(), quality).unwrap();
+    }
+    let again = builder.build().expect("what a reader took").seal().unwrap();
+    assert_eq!(verify(&again.bytes), Ok(again.hash));
+    let index = Index::open(&again.bytes, again.bytes.len() as u64).unwrap();
+    assert_eq!(contents(&index, &again.bytes).as_ref(), Some(&first));
+    Some(true)
+}
+
+#[test]
+fn refused_allocations_change_and_leak_nothing() {
+    let is_refusal = |error: &BlockError| *error == BlockError::Allocation;
+    let block = golden_block().unwrap().bytes;
+    let total = block.len() as u64;
+    let index = Index::open(&block, total).unwrap();
+    alloc::sweep(
+        "Index::open",
+        || (),
+        || (),
+        |_, _| Index::open(&block, total),
+        is_refusal,
+        |_, index| index.map(|it| format!("{:?}", contents(&it, &block))),
+    );
+    for page in 0..index.page_count() {
+        let bytes = index.stored(page, &block).unwrap();
+        if page < index.event_page_count() {
+            alloc::sweep(
+                "Index::events",
+                || (),
+                || (),
+                |_, _| index.events(page, bytes),
+                is_refusal,
+                |_, events| {
+                    events.map(|it| {
+                        (0..it.len())
+                            .map(|at| it.key(at).unwrap().seq)
+                            .collect::<Vec<_>>()
+                    })
+                },
+            );
+        } else {
+            alloc::sweep(
+                "Index::chunks",
+                || (),
+                || (),
+                |_, _| index.chunks(page, bytes),
+                is_refusal,
+                |_, chunks| chunks.map(|it| it.iter().map(samples).collect::<Vec<_>>()),
+            );
+        }
+    }
+    alloc::sweep(
+        "Index::select",
+        || (),
+        || Query {
+            scope: Some("tenant".into()),
+            is_recursive: true,
+            class: None,
+            metric: Some("requests".into()),
+            labels: vec![
+                label("region", "us-iad", false),
+                label("protocol", "moq", false),
+            ],
+            start_ms: 0,
+            end_ms: u64::MAX,
+        },
+        |_, query| index.select(query),
+        is_refusal,
+        |_, chosen| chosen.map(|it| (it.count(), it.next(0))),
+    );
+    alloc::sweep(
+        "Index::select_events",
+        || (),
+        || Some("tenant".to_string()),
+        |_, scope| index.select_events(scope, true, 0, u64::MAX),
+        is_refusal,
+        |_, chosen| chosen.map(|it| (it.count(), it.next(0))),
+    );
+    alloc::sweep(
+        "read_all",
+        || (),
+        || (),
+        |_, _| read_all(&block),
+        is_refusal,
+        |_, count| count,
+    );
+
+    let made = Bins {
+        scale: 2,
+        max_buckets: 160,
+        threshold: 0,
+        zeros: 1,
+        positive: vec![(-3, 1), (5, 2)],
+        negative: vec![(2, 4)],
+        sum: 1.5f64.to_bits(),
+        bounds: None,
+    };
+    let made = histogram(&made);
+    alloc::sweep(
+        "StoredHistogram::of",
+        || (),
+        || (),
+        |_, _| StoredHistogram::of(&made),
+        is_refusal,
+        |_, stored| stored.map(|it| bins(&it.restore().unwrap())),
+    );
+    let stored = StoredHistogram::of(&made).unwrap();
+    alloc::sweep(
+        "StoredHistogram::restore",
+        || (),
+        || (),
+        |_, _| stored.restore(),
+        is_refusal,
+        |_, restored| restored.map(|it| bins(&it)),
+    );
+    let floats = || {
+        [12.5, -0.25, 12.75]
+            .map(|it| Finite::new(it).unwrap())
+            .to_vec()
+    };
+    let reals = |values: Values| {
+        (0..3)
+            .map(|at| values.real(at).unwrap().get().to_bits())
+            .collect::<Vec<_>>()
+    };
+    alloc::sweep(
+        "Values::reals",
+        || (),
+        floats,
+        |_, values| Values::reals(values),
+        is_refusal,
+        |_, values| values.map(reals),
+    );
+    alloc::sweep(
+        "Values::rounded",
+        || (),
+        floats,
+        |_, values| Values::rounded(&values, 1),
+        is_refusal,
+        |_, values| values.map(reals),
+    );
+
+    // A builder only shows what it holds once it has built it.
+    let wanted = (0..)
+        .map(random)
+        .find(|it| it.series.len() > 4 && it.events.len() > 4 && it.codec == Codec::Raw);
+    let wanted = wanted.unwrap();
+    let state = || Some(builder(&wanted, 1));
+    let finish = |builder: &mut Option<BlockBuilder>, done: Option<()>| {
+        done.map(|()| builder.take().unwrap().build().unwrap().seal().unwrap())
+    };
+    // The lists double, so one of a few pushes in a row has to grow them.
+    let pushes = 0..64u64;
+    let event = |seq| Event {
+        scope: "a".into(),
+        kind: "more".into(),
+        ts_ms: START,
+        emitter: 1,
+        run: 1,
+        seq,
+        labels: vec![label("region", "eu", false)],
+        fields: vec![],
+    };
+    alloc::sweep(
+        "BlockBuilder::push_event",
+        || {
+            // As many as fill the list: 4, 8, 16 and so on.
+            let mut builder = BlockBuilder::new(meta(Codec::Raw), 10);
+            pushes
+                .clone()
+                .for_each(|seq| builder.push_event(event(seq)).unwrap());
+            Some(builder)
+        },
+        || event(64),
+        |builder, event| builder.as_mut().unwrap().push_event(event),
+        is_refusal,
+        finish,
+    );
+    let series = |at: u64| Series {
+        scope: format!("s{at:02}"),
+        class: OverflowClass::Exact,
+        metric: "load".into(),
+        labels: vec![],
+        chunk: Chunk::new(
+            SeriesKind::GaugeInt,
+            vec![START],
+            vec![],
+            Values::Signed(vec![at as i64]),
+            vec![],
+            None,
+        )
+        .unwrap(),
+    };
+    alloc::sweep(
+        "BlockBuilder::push_series",
+        || {
+            let mut builder = BlockBuilder::new(meta(Codec::Raw), 10);
+            pushes
+                .clone()
+                .for_each(|at| builder.push_series(series(at)).unwrap());
+            Some(builder)
+        },
+        || series(64),
+        |builder, series| builder.as_mut().unwrap().push_series(series),
+        is_refusal,
+        finish,
+    );
+    let late = DataQuality::from_bits(8).unwrap();
+    alloc::sweep(
+        "BlockBuilder::push_quality",
+        || {
+            let mut builder = BlockBuilder::new(meta(Codec::Raw), 10);
+            pushes
+                .clone()
+                .for_each(|at| builder.push_quality(format!("s{at:02}"), late).unwrap());
+            Some(builder)
+        },
+        || "s64".to_string(),
+        |builder, scope| builder.as_mut().unwrap().push_quality(scope, late),
+        is_refusal,
+        finish,
+    );
+    alloc::sweep(
+        "BlockBuilder::build",
+        || (),
+        || state().unwrap(),
+        |_, builder| builder.build(),
+        is_refusal,
+        |_, draft| draft.map(|it| it.seal().unwrap()),
+    );
+    alloc::sweep(
+        "Draft::seal",
+        || (),
+        || state().unwrap().build().unwrap(),
+        |_, draft| draft.seal(),
+        is_refusal,
+        |_, block| block,
+    );
+}
+
+/// How the reader takes a page of the golden block, which `metrics_block.mjs` asks wasm32 too.
+fn page_answer(index: &Index, at: usize, bytes: &[u8]) -> String {
+    if at < index.event_page_count() {
+        return match index.events(at, bytes) {
+            Err(error) => format!("{error:?}"),
+            Ok(events) => (0..events.len())
+                .map(|it| events.key(it).unwrap())
+                .map(|it| format!("{} {} {};", it.ts_ms, it.emitter, it.seq))
+                .collect(),
+        };
+    }
+    let chunks = match index.chunks(at, bytes) {
+        Err(error) => return format!("{error:?}"),
+        Ok(chunks) => chunks,
+    };
+    chunks
+        .iter()
+        .map(|chunk| {
+            let values = (0..chunk.timestamps().len()).map(|at| match chunk.kind() {
+                SeriesKind::Histogram | SeriesKind::CumulativeHistogram => {
+                    match chunk.histogram(at) {
+                        Ok(histogram) => histogram.unwrap().count().to_string(),
+                        Err(error) => format!("{error:?}"),
+                    }
+                }
+                SeriesKind::GaugeInt => chunk.signed(at).unwrap().to_string(),
+                SeriesKind::CounterInt | SeriesKind::CumulativeInt => {
+                    chunk.integer(at).unwrap().to_string()
+                }
+                _ => chunk.real(at).unwrap().get().to_bits().to_string(),
+            });
+            let values: Vec<_> = values.collect();
+            let times = |it: &[u64]| it.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+            let (at, ends) = (times(chunk.timestamps()), times(chunk.ends()));
+            format!("{:?} {at} {} {ends};", chunk.kind(), values.join(","))
+        })
+        .collect()
+}
+
+#[test]
+fn records_answers_for_wasm32() {
+    let block = golden_block().unwrap().bytes;
+    let index = Index::open(&block, block.len() as u64).unwrap();
+    let footer_len = Trailer::read(&block).unwrap().footer_len as usize;
+    let footer = &block[block.len() - TRAILER - footer_len..block.len() - TRAILER];
+    let mut parity = fuzz::Parity::new();
+    let rng = &mut Rng::new(1);
+    for _ in 0..fuzz::iterations(1000) {
+        // Without right checksums hardly anything gets past the trailer.
+        let hostile = match rng.below(8) {
+            0 => fuzz::mutate(rng, &block),
+            _ => resealed(&block, &fuzz::mutate(rng, footer)),
+        };
+        parity.add("block", &hostile, &hostile_case(&hostile).to_string());
+        let at = rng.below(index.page_count() as u64) as usize;
+        let bytes = mutated_page(rng, &index, at, &block);
+        let answer = page_answer(&index, at, &bytes);
+        parity.add("page", &[&[at as u8], &bytes[..]].concat(), &answer);
+    }
+    parity.write();
 }
 
 /// The builder's refusals, each for one fault.

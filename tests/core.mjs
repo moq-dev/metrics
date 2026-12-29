@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { load } from "../.tmp/crates/metrics_core/wasm32/index.mjs";
+import { replay } from "./common/parity.mjs";
 
 const api = await load();
 api.arena(() => {
@@ -122,5 +123,23 @@ api.arena(() => {
 	for (const bad of [[128, 0], [255], Array(10).fill(255)]) {
 		assert.equal(option("metrics_core_varint_Varint", call(core.decode_varint, Uint8Array.from(bad))), null);
 	}
+});
+
+const { metrics_core: core, types } = api;
+const present = (type, value) => {
+	const { tag, fields } = types[`Option_${type}`].split(value);
+	return tag === "Some" ? fields._0 : null;
+};
+replay(api, "metrics_core", {
+	scope: (input) => {
+		const scope = present("metrics_core_scope_Scope", core.Scope.parse(api.copy(input)));
+		return scope === null ? "none" : `${core.Scope.is_system_scope(scope)} ${types.str.split(core.Scope.as_str(scope))}`;
+	},
+	varint: (input) => {
+		const got = present("metrics_core_varint_Varint", core.decode_varint(api.copy(input)));
+		if (got === null) return "none";
+		const { value, length } = core.Varint.split(got).fields;
+		return `${value} ${length}`;
+	},
 });
 console.log("metrics_core wasm32 contracts passed");

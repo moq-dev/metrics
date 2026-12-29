@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { load } from "../.tmp/crates/metrics_wire/wasm32/index.mjs";
+import { hex, replay } from "./common/parity.mjs";
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8").trim();
 const golden = new Uint8Array(Buffer.from(read("metrics_wire.hex"), "hex"));
@@ -376,21 +377,6 @@ function extremes(w) {
 	return batch;
 }
 
-const corpus = [new Uint8Array(), encoder.encode("MW01"), new Uint8Array(1024 * 1024 + 1).fill(0xff)];
-let state = 0x6d2b79f5;
-for (let length = 0; length < 128; length++) {
-	corpus.push(Uint8Array.from({ length: (length * 37) % 1025 }, () => {
-		state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-		return state >>> 24;
-	}));
-}
-for (let index = 0; index < golden.length; index++) {
-	for (const flip of [1, 0x5a, 0x80, 0xff]) {
-		const mutated = golden.slice();
-		mutated[index] ^= flip;
-		corpus.push(mutated);
-	}
-}
 const recorded = read("../rattle/metrics_wire/mir/cases.txt").split("\n").map((line) => line.split(" "));
 
 const api = await load();
@@ -432,17 +418,22 @@ for (let cut = 0; cut < golden.length; cut++) {
 	api.arena(() => assert.ok("error" in w.decode(golden.slice(0, cut)), `cut at ${cut}`));
 }
 
-// Match the Rust hostile_case results and round-trip every accepted mutation.
+// Every hostile frame that Rust read. Here too, what is accepted has to survive its own frame.
 let sawError = false;
 let sawBatch = false;
-for (const data of corpus) {
-	api.arena(() => {
+replay(api, "metrics_wire", {
+	frame: (data) => {
 		const answer = w.recorded("hostile_case", data);
 		const got = w.decode(data);
 		assert.equal("error" in got, answer < 0x100n);
-		if (!("error" in got)) { sawBatch = true; roundTrip(w, got); } else sawError = true;
-	});
-}
+		if ("error" in got) {
+			sawError = true;
+			return got.error;
+		}
+		sawBatch = true;
+		return hex(roundTrip(w, got));
+	},
+});
 assert.ok(sawError && sawBatch);
 
 console.log("metrics_wire wasm32 contract passed");

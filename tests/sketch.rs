@@ -1,3 +1,8 @@
+#[path = "common/alloc.rs"]
+mod alloc;
+#[path = "common/fuzz.rs"]
+mod fuzz;
+
 use metrics_sketch::{
     Bounds, BucketLimit, BucketRun, ExpHistogram, Finite, NonNegativeFinite, Scale, SketchError,
     bucket_index,
@@ -118,17 +123,11 @@ fn assert_distribution(values: Vec<f64>) {
 
 #[test]
 fn quantiles_hold_for_log_normal_bimodal_and_heavy_tail_inputs() {
-    let mut seed = 0x6d5a_56da_9f1b_4e23u64;
+    let mut rng = fuzz::Rng::new(1);
     let log_normal = (0..2000)
         .map(|_| {
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            let u1 = ((seed >> 11) as f64 + 1.0) / ((1u64 << 53) as f64 + 1.0);
-            seed = seed
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            let u2 = ((seed >> 11) as f64) / (1u64 << 53) as f64;
+            let u1 = ((rng.next() >> 11) as f64 + 1.0) / ((1u64 << 53) as f64 + 1.0);
+            let u2 = ((rng.next() >> 11) as f64) / (1u64 << 53) as f64;
             let z = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
             (0.2 * z).exp()
         })
@@ -513,11 +512,10 @@ fn folding_can_transfer_the_last_available_count_to_zero() {
 #[test]
 fn shifts_and_folds_match_rebinning_the_original_observations() {
     let mut h = make_histogram(6, 8);
-    let mut seed = 1234567u64;
+    let mut rng = fuzz::Rng::new(1);
     let mut observations = Vec::new();
     for i in 0..600 {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-        let x = (seed >> 11) as f64 / (1u64 << 53) as f64 * 2. - 1.;
+        let x = (rng.next() >> 11) as f64 / (1u64 << 53) as f64 * 2. - 1.;
         let weight = i % 11 + 1;
         assert!(h.observe(finite(x), weight).is_ok());
         observations.push((x, weight));
@@ -558,44 +556,18 @@ fn fractional_boundaries_do_not_round_across_adjacent_floats() {
     }
 }
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
-
-struct AllocationCounter;
-thread_local! {
-    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
-    static FAIL_NEXT: Cell<bool> = const { Cell::new(false) };
-}
-
-unsafe impl GlobalAlloc for AllocationCounter {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if FAIL_NEXT.try_with(|n| n.replace(false)).unwrap_or(false) {
-            return std::ptr::null_mut();
-        }
-        let _ = ALLOCATIONS.try_with(|n| n.set(n.get() + 1));
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: AllocationCounter = AllocationCounter;
-
 #[test]
 fn empty_and_existing_runs_do_not_allocate() {
-    let before = ALLOCATIONS.get();
+    let before = alloc::allocations();
     let mut h = std::hint::black_box(make_histogram(8, 160));
     assert!(h.observe(finite(0.), 1).is_ok());
-    assert_eq!(ALLOCATIONS.get(), before);
+    assert_eq!(alloc::allocations(), before);
     assert!(h.observe(finite(1.), 1).is_ok());
     assert!(h.observe(finite(-1.), 1).is_ok());
-    let before = ALLOCATIONS.get();
+    let before = alloc::allocations();
     assert!(h.observe(finite(1.), 2).is_ok());
     assert!(h.observe(finite(-1.), 3).is_ok());
-    assert_eq!(ALLOCATIONS.get(), before);
+    assert_eq!(alloc::allocations(), before);
     assert_eq!(
         (h.positive_count(), h.negative_count(), h.zero_count()),
         (3, 4, 1)
@@ -659,20 +631,237 @@ fn quantile_clamps_exact_power_before_polynomial_rounding() {
     );
 }
 
+/// All that a histogram says, with floats by their bits.
+fn dump(h: &ExpHistogram) -> String {
+    let bits = |it: Option<Finite>| it.map_or("none".into(), |it| it.get().to_bits().to_string());
+    let side = |negative| {
+        runs(h, negative)
+            .iter()
+            .map(|(offset, count)| format!("{offset}:{count}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!(
+        "{} {} {} {} {} {} {} {} [{}] [{}]",
+        h.scale().get(),
+        h.max_buckets().get(),
+        h.zero_threshold().get().to_bits(),
+        h.zero_count(),
+        h.count(),
+        h.sum().get().to_bits(),
+        bits(h.min()),
+        bits(h.max()),
+        side(false),
+        side(true),
+    )
+}
+
 #[test]
-fn allocation_refusals_do_not_mutate_or_reset() {
-    let mut h = make_histogram(0, 160);
-    h.observe(finite(1.), 2).unwrap();
-    let empty = make_histogram(0, 160);
-    FAIL_NEXT.set(true);
-    let result = h.sub_delta(&empty);
-    assert_eq!(result.err(), Some(SketchError::Allocation));
-    FAIL_NEXT.set(true);
-    let result = h.observe(finite(2.), 1);
-    assert_eq!(result, Err(SketchError::Allocation));
-    assert_eq!(runs(&h, false), [(-1, 2)]);
-    assert_eq!((h.count(), h.sum().get()), (2, 2.));
-    assert_eq!(h.max().unwrap().get(), 1.);
+fn refused_allocations_change_and_leak_nothing() {
+    let is_refusal = |error: &SketchError| *error == SketchError::Allocation;
+    let sample = || {
+        let mut h = make_histogram(4, 8);
+        for value in [-9.5, -2.0, 0.0, 0.3, 1.0, 7.0, 1e6] {
+            h.observe(finite(value), 2).unwrap();
+        }
+        h
+    };
+    // Sweeps a change to that histogram.
+    let change = |name, call: &dyn Fn(&mut ExpHistogram) -> Result<(), SketchError>| {
+        alloc::sweep(
+            name,
+            sample,
+            || (),
+            |h, _| call(h),
+            is_refusal,
+            |h, _| dump(h),
+        );
+    };
+    let other = {
+        let mut h = make_histogram(6, 8);
+        for value in [-1e3, -2.0, 0.7, 55.0] {
+            h.observe(finite(value), 1).unwrap();
+        }
+        h
+    };
+    change("observe a new run", &|h| h.observe(finite(3.0), 1));
+    change("observe a negative run", &|h| h.observe(finite(-3.0), 1));
+    // Both signs shrink until they fit.
+    change("merge", &|h| h.merge(&other));
+    change("downscale", &|h| h.downscale(Scale::new(-1).unwrap()));
+    change("fold_zero", &|h| h.fold_zero(nn(0.5)));
+    alloc::sweep(
+        "sub_delta",
+        || {
+            let mut h = sample();
+            h.merge(&other).unwrap();
+            h
+        },
+        || (),
+        |h, _| h.sub_delta(&other),
+        is_refusal,
+        |h, delta| (dump(h), delta.map(|it| dump(&it))),
+    );
+    let (positive, negative) = ([(-1, 2), (4, 1)], [(3, 5)]);
+    let side = |runs: &[(i32, u64)]| -> Vec<_> {
+        runs.iter()
+            .map(|&(offset, count)| BucketRun { offset, count })
+            .collect()
+    };
+    let (positive, negative) = (side(&positive), side(&negative));
+    alloc::sweep(
+        "from_runs",
+        || (),
+        || (),
+        |_, _| {
+            ExpHistogram::from_runs(
+                Scale::new(0).unwrap(),
+                BucketLimit::new(160).unwrap(),
+                nn(0.),
+                1,
+                &positive,
+                &negative,
+                9,
+                finite(4.),
+                None,
+            )
+        },
+        is_refusal,
+        |_, h| h.map(|it| dump(&it)),
+    );
+}
+
+/// Reads bytes as calls on two histograms. `sketch.mjs` reads them the same.
+struct Script<'a>(std::slice::Iter<'a, u8>);
+
+impl Script<'_> {
+    fn byte(&mut self) -> u8 {
+        self.0.next().copied().unwrap_or(0)
+    }
+
+    fn float(&mut self) -> f64 {
+        f64::from_le_bytes([(); 8].map(|()| self.byte()))
+    }
+}
+
+fn script_answer(bytes: &[u8]) -> String {
+    let mut script = Script(bytes.iter());
+    let mut pair = [(); 2].map(|()| {
+        let scale = (script.byte() % 25) as i8 - 4;
+        make_histogram(scale, 1 + u16::from(script.byte() % 160))
+    });
+    let mut answer = String::new();
+    while script.0.len() > 0 {
+        let code = script.byte() % 6;
+        let before = dump(&pair[0]);
+        let second = dump(&pair[1]);
+        let [one, two] = &mut pair;
+        let result = match code {
+            0 | 1 => {
+                let (value, weight) = (Finite::new(script.float()), u64::from(script.byte()));
+                let Some(value) = value else {
+                    answer += "none ";
+                    continue;
+                };
+                [&mut *one, &mut *two][usize::from(code)].observe(value, weight)
+            }
+            2 => one.merge(two),
+            3 => one.downscale(Scale::new((script.byte() % 25) as i8 - 4).unwrap()),
+            4 => {
+                let Some(threshold) = NonNegativeFinite::new(script.float()) else {
+                    answer += "none ";
+                    continue;
+                };
+                one.fold_zero(threshold)
+            }
+            _ => one.sub_delta(two).map(|delta| *two = delta),
+        };
+        match result {
+            Ok(()) => answer += "ok ",
+            Err(error) => {
+                assert!(error != SketchError::Allocation);
+                assert_eq!((dump(one), dump(two)), (before, second), "{error:?}");
+                answer += &format!("{error:?} ");
+            }
+        }
+    }
+    for h in &pair {
+        let total = h.positive_count() + h.negative_count() + h.zero_count();
+        assert_eq!(h.count(), total);
+        assert!(h.positive_len().max(h.negative_len()) <= usize::from(h.max_buckets().get()));
+        if h.is_importable() {
+            let [positive, negative] = [false, true].map(|negative| -> Vec<_> {
+                runs(h, negative)
+                    .iter()
+                    .map(|&(offset, count)| BucketRun { offset, count })
+                    .collect()
+            });
+            let again = ExpHistogram::from_runs(
+                h.scale(),
+                h.max_buckets(),
+                h.zero_threshold(),
+                h.zero_count(),
+                &positive,
+                &negative,
+                h.count(),
+                h.sum(),
+                h.bounds(),
+            );
+            assert_eq!(dump(&again.expect("importable")), dump(h));
+        }
+        answer += &dump(h);
+        answer += ";";
+    }
+    answer
+}
+
+/// Two busy histograms that are merged, subtracted, folded and made coarser.
+fn golden_script() -> Vec<u8> {
+    let mut bytes = vec![12, 7, 14, 9];
+    for (at, value) in [
+        1.0,
+        2.5,
+        -3.0,
+        0.0,
+        1e-3,
+        1e9,
+        -0.7,
+        40.0,
+        1.1,
+        f64::from_bits(3),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        bytes.push(at as u8 % 2);
+        bytes.extend(f64::to_le_bytes(value));
+        bytes.push(1 + at as u8);
+    }
+    bytes.extend([2, 5, 2, 3, 3, 4]);
+    bytes.extend(f64::to_le_bytes(0.5));
+    bytes.extend([2, 5]);
+    bytes
+}
+
+#[test]
+fn mutated_scripts_keep_every_invariant() {
+    let golden = golden_script();
+    fuzz::cases("sketch scripts", 1000, |rng| {
+        script_answer(&fuzz::mutate(rng, &golden));
+    });
+}
+
+#[test]
+fn records_answers_for_wasm32() {
+    let golden = golden_script();
+    let mut parity = fuzz::Parity::new();
+    let mut add = |bytes: &[u8]| parity.add("script", bytes, &script_answer(bytes));
+    (0..=golden.len()).for_each(|end| add(&golden[..end]));
+    let rng = &mut fuzz::Rng::new(1);
+    for _ in 0..fuzz::iterations(1000) {
+        add(&fuzz::mutate(rng, &golden));
+    }
+    parity.write();
 }
 
 #[test]

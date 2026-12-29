@@ -108,6 +108,8 @@ The builder ends a page before what it holds could pass 64 MiB, so only a single
 | Every cut and every flipped bit of a block is refused, and a hostile footer or page behind valid checksums does no harm. | The harm is **proven** absent. The refusals are **tested** on [one block](src/cases.rt), as is reading on after 30,000 changed footers and changed pages. |
 | Rust and wasm32 write the same block and read the same values from it, and the interpreter agrees. | **Tested** by the [recorded cases](mir/cases.txt) and both contract suites, in [Rust](../../tests/metrics_block.rs) and [Node.js](../../tests/metrics_block.mjs). |
 | zstd gives back what it compressed, stays inside its buffers and never yields more than a page's raw length. | **Assumed** of libzstd, and **tested**. A wrong page is an error or wrong samples, but no unsafety of the proven core. |
+| Without memory, the builder and every reader give `Allocation`, change nothing and leak nothing. | **Tested** by refusing each allocation in turn in [Rust](../../tests/metrics_block.rs). |
+| Mutated footers and pages fail, or read as values that build a block which reads the same. Rust and wasm32 agree on each. | **Tested** by seeded mutations in [Rust](../../tests/metrics_block.rs), whose answers [Node.js](../../tests/metrics_block.mjs) repeats. |
 <!-- /proven -->
 
 The proof ends at MIR. Translation by `mir2rs` and `snek js`, `rustc`, WebAssembly engines and the allocator are tested, not proven.

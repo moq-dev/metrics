@@ -1,3 +1,8 @@
+#[path = "common/alloc.rs"]
+mod alloc;
+#[path = "common/fuzz.rs"]
+mod fuzz;
+
 use metrics_query::{
     Grant, QueryError, Scope, SignalKind, authorized_encode, authorized_matches_scope,
     authorized_name, canonical_round_trip_binding, check_signal_operator, decode_plan_binding,
@@ -359,4 +364,174 @@ fn hostile_inputs_stay_bounded() {
         decode_plan_binding(&bytes, &grant()),
         Err(QueryError::Unsupported)
     ));
+}
+
+/// The queries of the shared vectors.
+fn queries() -> impl Iterator<Item = &'static str> {
+    include_str!("metrics_query_vectors.txt")
+        .lines()
+        .map(|line| line.split_once(' ').unwrap().1)
+}
+
+#[test]
+fn refused_allocations_are_errors_that_leak_nothing() {
+    // The copy of the scope is the one allocation whose refusal is called invalid, in either way to refuse it.
+    // https://github.com/moq-dev/metrics/issues/63
+    let invalid = std::cell::Cell::new(0);
+    let is_refusal = |error: &QueryError| match error {
+        QueryError::Invalid => {
+            invalid.set(invalid.get() + 1);
+            invalid.get() <= 2
+        }
+        _ => *error == QueryError::Allocation,
+    };
+    let g = grant();
+    for query in queries() {
+        let plan = parse(query).unwrap();
+        invalid.set(0);
+        let (bytes, track) = (encode_plan(&plan).unwrap(), name_plan(&plan).unwrap());
+        alloc::sweep(
+            "parse",
+            || (),
+            || (),
+            |_, _| parse(query),
+            is_refusal,
+            |_, plan| plan.map(|it| encode_plan(&it).unwrap()),
+        );
+        let authorized: [(_, &dyn Fn() -> Result<_, _>); 3] = [
+            ("parse_authorized", &|| parse_authorized_binding(query, &g)),
+            ("decode_plan", &|| decode_plan_binding(&bytes, &g)),
+            ("decode_track", &|| decode_track_binding(&track, &g)),
+        ];
+        for (name, call) in authorized {
+            assert_eq!(invalid.replace(0), 2, "fixed? Then expect `Allocation`");
+            alloc::sweep(
+                name,
+                || (),
+                || (),
+                |_, _| call(),
+                is_refusal,
+                |_, plan| plan.map(|it| authorized_encode(&it).unwrap()),
+            );
+        }
+        let is_refusal = |error: &QueryError| *error == QueryError::Allocation;
+        alloc::sweep(
+            "encode_plan",
+            || (),
+            || (),
+            |_, _| encode_plan(&plan),
+            is_refusal,
+            |_, bytes| bytes,
+        );
+        alloc::sweep(
+            "name_plan",
+            || (),
+            || (),
+            |_, _| name_plan(&plan),
+            is_refusal,
+            |_, name| name,
+        );
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|it| format!("{it:02x}")).collect()
+}
+
+/// The bytes that an accepted input comes to, or the name of its error.
+fn answer(result: Result<Vec<u8>, QueryError>) -> String {
+    match result {
+        Ok(bytes) => hex(&bytes),
+        Err(error) => {
+            assert!(error != QueryError::Allocation);
+            format!("{error:?}")
+        }
+    }
+}
+
+/// Only canonical bytes are a plan.
+fn plan_answer(bytes: &[u8]) -> String {
+    let g = grant();
+    let got = decode_plan_binding(bytes, &g).and_then(|plan| {
+        let track = authorized_name(&plan).unwrap();
+        let again = decode_track_binding(&track, &g).unwrap();
+        assert_eq!(authorized_encode(&again).unwrap(), bytes);
+        authorized_encode(&plan)
+    });
+    if let Ok(encoded) = &got {
+        assert_eq!(encoded, bytes);
+    }
+    answer(got)
+}
+
+fn track_answer(track: &str) -> String {
+    let got = decode_track_binding(track, &grant()).and_then(|plan| {
+        assert_eq!(authorized_name(&plan).unwrap(), track);
+        authorized_encode(&plan)
+    });
+    if let Ok(encoded) = &got {
+        plan_answer(encoded);
+    }
+    answer(got)
+}
+
+fn text_answer(text: &[u8]) -> String {
+    let got = metrics_query::parse_bytes(text).and_then(|plan| encode_plan(&plan));
+    if let Ok(encoded) = &got {
+        let root = Grant::root();
+        assert_eq!(
+            canonical_round_trip_binding(encoded, &root).unwrap(),
+            *encoded
+        );
+    }
+    answer(got)
+}
+
+/// Sends mutations of every vector to each reader.
+fn mutated(rng: &mut fuzz::Rng, mut send: impl FnMut(&'static str, &[u8], String)) {
+    let query = *rng.pick(&queries().collect::<Vec<_>>());
+    match rng.below(3) {
+        0 => {
+            let bytes = fuzz::mutate(rng, &encoded(query));
+            send("plan", &bytes, plan_answer(&bytes));
+        }
+        1 => {
+            let track = name_plan(&parse(query).unwrap()).unwrap();
+            let track = fuzz::mutate_text(rng, &track);
+            send("track", track.as_bytes(), track_answer(&track));
+        }
+        _ => {
+            let text = fuzz::mutate(rng, query.as_bytes());
+            send("text", &text, text_answer(&text));
+        }
+    }
+}
+
+#[test]
+fn mutated_plans_tracks_and_queries_fail_or_round_trip() {
+    let mut accepted = 0;
+    fuzz::cases("query mutations", 3000, |rng| {
+        mutated(rng, |_, _, answer| {
+            accepted += u32::from(answer.starts_with("03"))
+        });
+    });
+    assert!(accepted > 0 || std::env::var("METRICS_FUZZ_SEED").is_ok());
+}
+
+#[test]
+fn records_answers_for_wasm32() {
+    let mut parity = fuzz::Parity::new();
+    for query in queries() {
+        let bytes = encoded(query);
+        for end in 0..=bytes.len() {
+            parity.add("plan", &bytes[..end], &plan_answer(&bytes[..end]));
+        }
+    }
+    let rng = &mut fuzz::Rng::new(1);
+    for _ in 0..fuzz::iterations(1500) {
+        mutated(rng, |question, input, answer| {
+            parity.add(question, input, &answer)
+        });
+    }
+    parity.write();
 }

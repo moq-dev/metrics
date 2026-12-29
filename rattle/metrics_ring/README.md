@@ -69,6 +69,8 @@ An integer total is exact or the sample is refused whole. A histogram's counts a
 | A rounded edge with populated bounds still yields the correct cumulative increase. | **Tested** in [Rust](../../tests/ring.rs). |
 | Folded histograms have the count of every bucket. | **Tested** in Rust against a map of bucket counts. |
 | A retry of a batch changes nothing, and Rust and wasm32 answer as Rattle's interpreter does. | **Tested** on [recorded scripts](mir/cases.txt) in Rust and [Node.js](../../tests/ring.mjs). |
+| Without memory, `HotRing::new` gives `None`. `ingest` counts what it had to drop, charges no more than it holds, leaks nothing and goes on. A retry of that batch is a duplicate. | **Tested** by refusing each allocation in turn in [Rust](../../tests/ring.rs). |
+| Rust and wasm32 make the same of hostile frames. | **Tested** by seeded mutations in [Rust](../../tests/ring.rs), whose answers [Node.js](../../tests/ring.mjs) repeats. |
 <!-- /proven -->
 
 [Theorems for conservation and the bounds](https://github.com/moq-dev/metrics/issues/16) are a follow-up. The proof ends at the MIR: translations, allocators and JavaScript engines are tested. That the caller's keys are random and secret is an assumption. The crate has no foreign functions, clock, network or storage.

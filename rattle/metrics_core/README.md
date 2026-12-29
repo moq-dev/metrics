@@ -36,6 +36,7 @@ Native Rattle exposes `Grant::Prefix(Scope)` and `Grant::Root`. Rust and JavaScr
 | `NonNegativeFinite::from_bits` accepts words below the +infinity encoding plus negative zero, canonicalizing the latter to 0. | **Proven** by the [constructor and invariant](src/number.rt). |
 | Bounded ranges have strictly ordered endpoints. Membership and overlap use exclusive ends. Quality union is bitwise OR. | **Proven** by [range](src/time.rt) and [quality](src/quality.rt) contracts. |
 | Escape and control handling, grant direction, role combinations, selector semantics, float conversions, interval endpoints, quality flags, varint canonicality and signed round trips. | **Tested** using [Rust](../../tests/core.rs) and [wasm32](../../tests/core.mjs). |
+| Without memory, `Scope::parse`, `Grant::parse`, `ScopeSelector::new` and `encode_varint` give `None` and leak nothing. Hostile scopes and varints read as independent oracles say, in Rust and wasm32. | **Tested** by refusing each allocation in turn and by seeded mutations in [Rust](../../tests/core.rs), whose answers [wasm32](../../tests/core.mjs) repeats. |
 <!-- /proven -->
 
 The proofs cover Rattle MIR. Generated Rust, WebAssembly, JavaScript glue and host allocators are tested separately. This crate uses no foreign axioms, network or storage. Run `just prove` on Linux and `just test` in the development shell.

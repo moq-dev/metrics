@@ -22,6 +22,15 @@ Supported gate platforms are `linux/x86_64`, `linux/aarch64`, and `macos/aarch64
 | `just test` | Fetch matching MIR and run the Rust (`mir2rs`) and wasm32 (`snek js`) contract tests for all translated crates on Linux or Apple silicon macOS. |
 | `just ci` | Check quest links and run gate checks affected by the diff. Pass `--all` for every gate check on this host, including public MIR availability (`snek upload --check`), or `--no-cache` to rerun cached tasks. |
 
+### Hostile inputs and refused allocations
+
+Every crate suite includes the harness in [`tests/common/`](tests/common), which refuses each allocation of a call in turn, mutates golden inputs, and records Rust's answers in `.tmp/crates/<crate>/parity.bin` for wasm32 to match. The gate runs few mutations. Run more after changing a parser or the harness, or repeat one failing case by its seed:
+
+```sh
+METRICS_FUZZ_ITERS=50000 nix develop --command quest gate just test-crate metrics_wire metrics_wire --include-tests
+METRICS_FUZZ_SEED=1234 .tmp/crates/metrics_wire/rs/test hostile_frames
+```
+
 ## Proving and MIR hashes
 
 For a quick trial on Linux, use a function prefix from Rattle's diagnostics. The trial skips callees and proves nothing. These examples try `metrics_core`, search the pinned library for a lemma, and explain which steps ran or came from cache.

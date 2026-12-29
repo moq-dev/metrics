@@ -1,0 +1,56 @@
+/// Seven payload bits per byte, with just one bit left in the tenth.
+pub const MAX_VARINT_BYTES: usize = 10;
+
+pub fn zigzag(value: i64) -> u64 {
+    if value >= 0 { (value as u64) << 1 } else { ((value.wrapping_neg().wrapping_sub(1) as u64) << 1) | 1 }
+}
+
+pub fn unzigzag(value: u64) -> i64 {
+    ((value >> 1) as i64) ^ 0i64.wrapping_sub((value & 1) as i64)
+}
+
+pub fn put_varint(out: &mut Vec<u8>, mut value: u64) -> Option<()> {
+    out.try_reserve(MAX_VARINT_BYTES).ok()?;
+    for _ in 0..MAX_VARINT_BYTES {
+        if value < 128 { return out.try_push(value as u8).ok(); }
+        out.try_push(((value % 128) as u8) | 0x80).ok()?;
+        value >>= 7;
+    }
+    None
+}
+
+/// Reject truncation, overflow and redundant leading groups. Advance only on success.
+pub fn get_varint(data: &[u8], at: &mut usize) -> Option<u64> {
+    let mut value = 0u64;
+    for index in 0..MAX_VARINT_BYTES {
+        let pos = at.checked_add(index)?;
+        let byte = *data.get(pos)?;
+        if index == 9 && byte > 1 { return None; }
+        value |= ((byte & 127) as u64) << (index * 7);
+        if byte < 128 {
+            if index != 0 && byte == 0 { return None; }
+            *at = pos.checked_add(1)?;
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// Bindings return the consumed length instead of borrowing a mutable cursor.
+#[derive(Copy, Clone, Drop)]
+pub struct Varint {
+    pub value: u64,
+    pub length: usize,
+}
+
+pub fn decode_varint(data: &[u8]) -> Option<Varint> {
+    let mut length = 0usize;
+    let value = get_varint(data, &mut length)?;
+    Some(Varint { value, length })
+}
+
+pub fn encode_varint(value: u64) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    put_varint(&mut out, value)?;
+    Some(out)
+}

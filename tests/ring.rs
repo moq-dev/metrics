@@ -852,6 +852,30 @@ fn folded_histograms_add_up_bucket_by_bucket() {
 }
 
 #[test]
+fn a_rounded_zero_threshold_does_not_reset_a_cumulative_histogram() {
+    // A v2 emitter using exp(-27 * ln(2) / 2) can round below the
+    // upper edge of bucket -28, even though it has folded that bucket.
+    let edge = f64::from_bits(0x3f16_a09e_667f_3bcb);
+    for (scale, offset, threshold) in [(1, -28, edge), (0, -1075, f64::from_bits(1))] {
+        let mut f = Fixture::new(wide());
+        let old = histogram(scale, 0, threshold, &[(offset, 3)]);
+        let new =
+            ExpHistogram::new(scale, finite(threshold), 4, finite(threshold), None, None).unwrap();
+        for value in [old, new] {
+            assert_eq!(
+                f.send(NOW, "a", "h", &[], since(1), SampleValue::Histogram(value))
+                    .stored,
+                1
+            );
+        }
+        let key = f.only("a", false, "h");
+        assert_eq!(f.ring.point_kind(key, 1), Some(PointKind::Increase));
+        let increase = f.ring.point_histogram(key, 1).unwrap();
+        assert_eq!((increase.count, increase.zero_count), (1, 1));
+    }
+}
+
+#[test]
 fn a_wider_zero_bucket_takes_the_buckets_below_it() {
     let mut f = Fixture::new(narrow(8, 8, 1).with_overflow(4, 4, 1000).unwrap());
     f.delta("a/first", "n", 1);

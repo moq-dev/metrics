@@ -1,46 +1,43 @@
 pub mod Allows
 
 from Prim.Native.Nat use suc, zero
-from Rattle.metrics_sketch.types use exp-ExpHistogram, exp-Position, Negative, Zero, Positive
-from RattleGenerated.Prelude use List, ℕ, ℤ, pos, ◌+◌, ◌+ℤ◌, ◌-ℤ◌, ◌<◌, ◌<ℤ◌, ◌≤◌, ◌≤ℤ◌, ◌≡◌, ◌⊎◌, length, ⊤
-from RattleIntegers.Integer use floor_div, positive_part
+from Rattle.metrics_sketch.types use exp-ExpHistogram, exp-Position, exp-BucketRun as Run, Negative, Zero, Positive
+from RattleGenerated.Prelude use Bool, true, false, List, ℕ, ℤ, pos, ◌+◌, ◌-ℤ◌, ◌<◌, ◌<ℤ◌, ◌≤◌, ◌≤ℤ◌, ◌≡◌, ◌⊎◌, length, ⊤
 from native.List use get_or
 
--- Natural-number mass up to an exclusive slot boundary.
-unfoldable pub prefix : List ℕ → ℕ → ℕ
-prefix xs zero = 0
-prefix xs (suc i) = prefix xs i + get_or xs i 0
+abbrev pub empty_run : Run
+empty_run = record { offset = pos 0; count = 0 }
 
-abbrev pub mass : List ℕ → ℕ
+abbrev pub at : List Run → ℕ → Run
+at xs i = get_or xs i empty_run
+
+unfoldable pub prefix : List Run → ℕ → ℕ
+prefix xs zero = 0
+prefix xs (suc i) = prefix xs i + (at xs i).count
+
+abbrev pub mass : List Run → ℕ
 mass xs = prefix xs (length xs)
 
--- Nonnegative counts make equality with the full mass equivalent to a zero tail.
-abbrev pub Packed : List ℕ → ℕ → Type 0
-Packed xs n = (length xs ≡ 160) × (prefix xs n ≡ mass xs)
+abbrev pub Sorted : List Run → ℕ → Type 0
+Sorted xs n = ((i : ℕ) → i < n → 0 < (at xs i).count)
+    × ((i j : ℕ) → i < j → j < n → (at xs i).offset <ℤ (at xs j).offset)
 
-abbrev pub Span : ℤ → ℕ → ℕ → Type 0
-Span offset n cap = (n ≤ cap) × (offset +ℤ pos n ≤ℤ pos 2147483647)
-
-abbrev pub Range : List ℕ → ℤ → ℕ → ℕ → Type 0
-Range xs offset n cap = Packed xs n × Span offset n cap
-
-abbrev pub Valid : ℤ → ℕ → ℕ → ℕ → List ℕ → ℤ → ℕ → List ℕ → ℤ → ℕ → Type 0
-Valid scale cap total zeros p po pn m mo mn =
+abbrev pub Valid : ℤ → ℕ → ℕ → ℕ → List Run → List Run → Type 0
+Valid scale cap total zeros p m =
     (pos 0 -ℤ pos 4 ≤ℤ scale) × (scale ≤ℤ pos 20) × (1 ≤ cap) × (cap ≤ 160)
-    × Range p po pn cap × Range m mo mn cap × (mass p + mass m + zeros ≡ total)
+    × (length p ≤ cap) × (length m ≤ cap) × Sorted p (length p) × Sorted m (length m)
+    × (mass p + mass m + zeros ≡ total)
 
-abbrev pub at : List ℕ → ℕ → ℕ
-at xs i = get_or xs i 0
+abbrev pub Combined : Bool → ℕ → ℕ → ℕ → Type 0
+Combined subtract a b c = (subtract ≡ true → c + b ≡ a) × (subtract ≡ false → c ≡ a + b)
 
--- The interval occupied by each bucket in rank order. Negative buckets
--- consume a suffix of their array before reaching slot i.
 abbrev pub Located : exp-ExpHistogram → ℕ → exp-Position → Type 0
 Located h rank (Negative i w c) =
-    (i < h.negative_len) × (w < c) × (c ≡ at h.negative i)
+    Sorted h.negative (length h.negative) × (i < length h.negative) × (w < c) × (c ≡ (at h.negative i).count)
     × (rank + prefix h.negative (i + 1) ≡ mass h.negative + w)
 Located h rank Zero = (mass h.negative ≤ rank) × (rank < mass h.negative + h.zero_count)
 Located h rank (Positive i w c) =
-    (i < h.positive_len) × (w < c) × (c ≡ at h.positive i)
+    Sorted h.positive (length h.positive) × (i < length h.positive) × (w < c) × (c ≡ (at h.positive i).count)
     × (rank ≡ mass h.negative + h.zero_count + prefix h.positive i + w)
 
 abbrev pub KeyLe : ℤ → ℕ → ℤ → ℕ → Type 0
@@ -48,7 +45,7 @@ KeyLe a w b v = (a <ℤ b) ⊎ ((a ≡ b) × (w ≤ v))
 
 abbrev pub Ordered : exp-ExpHistogram → exp-Position → exp-Position → Type 0
 Ordered h (Negative i w _) (Negative j v _) =
-    KeyLe (pos 0 -ℤ (h.negative_offset +ℤ pos i)) w (pos 0 -ℤ (h.negative_offset +ℤ pos j)) v
+    KeyLe (pos 0 -ℤ (at h.negative i).offset) w (pos 0 -ℤ (at h.negative j).offset) v
 Ordered h (Negative _ _ _) Zero = ⊤
 Ordered h (Negative _ _ _) (Positive _ _ _) = ⊤
 Ordered h Zero (Negative _ _ _) = ⊥
@@ -57,36 +54,4 @@ Ordered h Zero (Positive _ _ _) = ⊤
 Ordered h (Positive _ _ _) (Negative _ _ _) = ⊥
 Ordered h (Positive _ _ _) Zero = ⊥
 Ordered h (Positive i w _) (Positive j v _) =
-    KeyLe (h.positive_offset +ℤ pos i) w (h.positive_offset +ℤ pos j) v
-
--- Preflight and compaction must compute the same endpoints even across
--- several scale changes. A signed right shift rounds toward minus infinity.
-abbrev pub half : ℤ → ℤ
-half x = floor_div x 2
-
-unfoldable pub shrink : ℤ → ℕ → ℤ
-shrink x zero = x
-shrink x (suc n) = half (shrink x n)
-
-abbrev pub steps : ℤ → ℤ → ℕ
-steps scale target = positive_part (scale -ℤ target)
-
-abbrev pub last : ℤ → ℕ → ℤ
-last off n = off +ℤ pos n -ℤ pos 1
-
-abbrev pub Reduced : ℤ → ℕ → ℤ → ℕ → ℕ → Type 0
-Reduced off n lo m k = (lo ≡ shrink off k)
-    × (n ≡ 0 → m ≡ 0)
-    × (0 < n → (0 < m) × (last lo m ≡ shrink (last off n) k))
-
-abbrev pub Aligned : exp-ExpHistogram → exp-ExpHistogram → Type 0
-Aligned a b = Reduced a.positive_offset a.positive_len b.positive_offset b.positive_len (steps a.scale b.scale)
-    × Reduced a.negative_offset a.negative_len b.negative_offset b.negative_len (steps a.scale b.scale)
-
--- Cross distances suffice because each range already fits on its own.
-abbrev pub Fits : ℤ → ℤ → ℤ → ℕ → Type 0
-Fits lo hi x cap = (x <ℤ lo +ℤ pos cap) × (hi <ℤ x +ℤ pos cap)
-
-abbrev pub Together : ℤ → ℕ → ℤ → ℕ → ℕ → Type 0
-Together off n other m cap = (m ≤ cap) × (0 < n → 0 < m →
-    (last other m <ℤ off +ℤ pos cap) × (last off n <ℤ other +ℤ pos cap))
+    KeyLe (at h.positive i).offset w (at h.positive j).offset v

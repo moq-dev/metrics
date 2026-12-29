@@ -1,0 +1,152 @@
+//! Bucket intervals are open on the left and closed on the right.
+use metrics_core::Finite;
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+
+pub const MIN_SCALE: i8 = -4;
+pub const MAX_SCALE: i8 = 20;
+const SIGN: u64 = 1u64 << 63;
+const UNIT: u64 = 1u64 << 52;
+const MAX_FINITE: u64 = 0x7fefffffffffffff;
+
+pub fn bucket_index(value: Finite, scale: i8) -> i32 {
+    raw_bucket_index(value.bits() % SIGN, scale.max(MIN_SCALE).min(MAX_SCALE))
+}
+
+fn raw_bucket_index(bits: u64, scale: i8) -> i32 {
+    if bits == 0 || bits > MAX_FINITE { return 0; }
+
+    // Shift the leading one of a subnormal into the implicit bit.
+    let (exponent, mantissa) = if bits < UNIT {
+        let shift = bits.leading_zeros().saturating_sub(11).min(52);
+        (-1022i32 - shift as i32, (bits << shift) % UNIT)
+    } else {
+        ((bits >> 52) as i32 - 1023, bits % UNIT)
+    };
+    let factor = scale_factor(scale).max(1);
+    if scale <= 0 {
+        let inside = if mantissa == 0 { exponent - 1 } else { exponent };
+        return inside.div_euclid(factor);
+    }
+    let base = exponent.saturating_mul(factor);
+    if mantissa == 0 { return base.saturating_sub(1); }
+
+    // Each square exposes one more binary digit of log2(m). Only exact
+    // powers of two can be dyadic boundaries, handled above. No epsilon.
+    // Keep 95 fractional bits. Squaring in binary64 instead can round a
+    // neighbor of a fractional boundary across it (e.g. 2^(1/8)).
+    let mut remainder = ((UNIT | mantissa) as u128) << 43;
+    let mut index = base;
+    let mut place = factor / 2;
+    while place > 0 {
+        // For x = hi * 2^48 + lo, compute floor(x*x / 2^95) in two
+        // limbs. Both inputs are below 2^48, all intermediates below 2^98.
+        let hi = remainder >> 48;
+        let lo = remainder % (1u128 << 48);
+        let cross = (hi.wrapping_mul(lo) << 1).wrapping_add(lo.wrapping_mul(lo) >> 48);
+        remainder = (hi.wrapping_mul(hi) << 1).wrapping_add(cross >> 47);
+        if remainder >= 1u128 << 96 {
+            remainder >>= 1;
+            index = index.saturating_add(place);
+        }
+        place /= 2;
+    }
+    index
+}
+
+/// First bucket with a representable magnitude strictly above threshold.
+/// Looking up the successor avoids rounding the bucket's upper edge to zero.
+pub fn zero_boundary(threshold: Finite, scale: i8) -> i32 {
+    let bits = threshold.bits() % SIGN;
+    if bits == 0 { return i32::MIN; }
+    if bits >= MAX_FINITE { return i32::MAX; }
+    raw_bucket_index(bits + 1, scale.max(MIN_SCALE).min(MAX_SCALE))
+}
+
+// For positive scales some indices near zero sit entirely between adjacent
+// subnormals. Check imported runs in that region against the actual map.
+pub fn populated(offset: i32, scale: i8) -> bool {
+    if scale <= 0 { return true; }
+    let factor = scale_factor(scale);
+    // At magnitude 2^(scale+1) subnormal units, each interval is wider
+    // than one unit (2 * ln(2) > 1).
+    let dense = (-1073i32).saturating_add(scale as i32).saturating_mul(factor);
+    if offset >= dense { return true; }
+    let mut lo = 1u64;
+    let mut hi = 1u64 << 22;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let index = raw_bucket_index(mid, scale);
+        if index == offset { return true; }
+        if index < offset { lo = mid + 1; } else { hi = mid - 1; }
+    }
+    false
+}
+
+fn fractional_two(fraction: MaybeNan<f64>) -> MaybeNan<f64> {
+    let x = fraction.max(MaybeNan::new(0.0)).min(MaybeNan::new(1.0));
+    if x >= MaybeNan::new(1.0) { return MaybeNan::new(2.0); }
+    let c8 = MaybeNan::new(0.000001319905);
+    let c7 = MaybeNan::new(0.0000152527);
+    let c6 = MaybeNan::new(0.000154035);
+    let c5 = MaybeNan::new(0.0013333558);
+    let c4 = MaybeNan::new(0.0096181291);
+    let c3 = MaybeNan::new(0.0555041087);
+    let c2 = MaybeNan::new(0.2402265069);
+    let c1 = MaybeNan::new(0.6931471806);
+    MaybeNan::new(1.0) + x * (c1 + x * (c2 + x * (c3 + x * (c4 + x * (c5 + x * (c6 + x * (c7 + x * c8)))))))
+}
+
+fn two_to(exponent: i32, fraction: MaybeNan<f64>) -> MaybeNan<f64> {
+    let significand = fractional_two(fraction);
+    let max = MaybeNan::new(f64::from_bits(MAX_FINITE));
+    let min = MaybeNan::new(f64::from_bits(1));
+    if exponent < -1074 { return min; }
+    if exponent > 1023 { return max; }
+    let power = if exponent < -1022 {
+        1u64 << ((exponent + 1074) as u32)
+    } else {
+        ((exponent + 1023) as u64) << 52
+    };
+    (MaybeNan::new(f64::from_bits(power)) * significand).min(max)
+}
+
+pub fn bucket_value_at(index: i32, scale: i8, fraction: MaybeNan<f64>) -> MaybeNan<f64> {
+    let factor = scale_factor(scale).max(1);
+    let fraction = fraction.max(MaybeNan::new(0.0)).min(MaybeNan::new(1.0));
+    if scale >= 0 {
+        let quotient = index.div_euclid(factor);
+        let remainder: MaybeNan<f64> = index.rem_euclid(factor).cast();
+        let denominator: MaybeNan<f64> = factor.cast();
+        two_to(quotient, (remainder + fraction) / denominator)
+    } else {
+        let whole = index.saturating_mul(factor);
+        let factor_float: MaybeNan<f64> = factor.cast();
+        let scaled = fraction * factor_float;
+        let carry: i32 = scaled.floor().cast();
+        let carry_float: MaybeNan<f64> = carry.cast();
+        let rest = scaled - carry_float;
+        two_to(whole.saturating_add(carry), rest)
+    }
+}
+
+fn scale_factor(scale: i8) -> i32 {
+    match scale {
+        -4 => 16, -3 => 8, -2 => 4, -1 => 2,
+        0 => 1, 1 => 2, 2 => 4, 3 => 8, 4 => 16, 5 => 32,
+        6 => 64, 7 => 128, 8 => 256, 9 => 512, 10 => 1024, 11 => 2048,
+        12 => 4096, 13 => 8192, 14 => 16384, 15 => 32768, 16 => 65536,
+        17 => 131072, 18 => 262144, 19 => 524288, _ => 1048576,
+    }
+}
+
+pub fn bounds(scale: i8) -> (i32, i32) {
+    // 2^-1074 is an exact upper edge. The largest finite value lies
+    // immediately below 2^1024. Negative scales merge those same buckets.
+    let factor = scale_factor(scale).max(1);
+    if scale < 0 {
+        ((-1075i32).div_euclid(factor), 1023i32.div_euclid(factor))
+    } else {
+        ((-1074i32).saturating_mul(factor).saturating_sub(1), 1024i32.saturating_mul(factor).saturating_sub(1))
+    }
+}

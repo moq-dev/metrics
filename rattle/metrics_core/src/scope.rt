@@ -1,0 +1,100 @@
+pub const MAX_SCOPE_BYTES: usize = 4096;
+pub const MAX_SCOPE_PARTS: usize = 32;
+
+pub fn valid_text(text: &str, max: usize) -> bool {
+    !text.is_empty() && text.len() <= max && !text.chars().any(|c| c.is_control())
+}
+
+fn forbidden(segment: &[u8]) -> bool {
+    segment.is_empty() || segment == b"." || segment == b".." || segment == b".overflow"
+        || segment == b"*" || segment == b"**"
+}
+
+// Neither legal escape decodes to a byte in a reserved name. Compare the
+// original segment slices and count only unescaped separators.
+fn depth(text: &str) -> Option<usize> {
+    if !valid_text(text, MAX_SCOPE_BYTES) { return None; }
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut parts = 1usize;
+    let mut escaped = false;
+    for index in 0..bytes.len() {
+        let byte = bytes[index];
+        if escaped {
+            if byte != b'/' && byte != b'\\' { return None; }
+            escaped = false;
+        } else if byte == b'\\' {
+            escaped = true;
+        } else if byte == b'/' {
+            if parts >= MAX_SCOPE_PARTS || forbidden(bytes.get(start..index)?) { return None; }
+            parts += 1;
+            start = index + 1;
+        }
+    }
+    if escaped || forbidden(bytes.get(start..)?) { None } else { Some(parts) }
+}
+
+#[derive(Eq, PartialEq, Drop)]
+pub struct Scope { text: String }
+
+impl Scope {
+    pub fn parse(text: &str) -> Option<Scope> {
+        depth(text)?;
+        let mut owned = String::new();
+        owned.try_push_str(text).ok()?;
+        Some(Scope { text: owned })
+    }
+
+    pub fn as_str(&self) -> &str { self.text.as_str() }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum ScopeKind { Exact, Direct, Recursive, Overflow }
+
+#[derive(Eq, PartialEq, Drop)]
+pub struct ScopeSelector {
+    pub kind: ScopeKind,
+    prefix: Scope,
+}
+
+impl ScopeSelector {
+    pub fn new(kind: ScopeKind, prefix: &str) -> Option<ScopeSelector> {
+        Some(ScopeSelector { kind, prefix: Scope::parse(prefix)? })
+    }
+
+    pub fn prefix(&self) -> &str { self.prefix.as_str() }
+
+    pub fn matches(&self, scope: &str, overflow: bool) -> bool
+        ensures { result ≡ true → specs.boundary_prefix self.now.prefix.text scope.now ≡ true }
+    {
+        let prefix = self.prefix.text.as_str();
+        let Some(parent) = depth(prefix) else { return false; };
+        let Some(child) = depth(scope) else { return false; };
+        if !at_boundary(prefix, scope) { return false; }
+        match self.kind {
+            ScopeKind::Exact => !overflow && parent == child,
+            ScopeKind::Direct => if overflow { parent == child } else { parent.checked_add(1) == Some(child) },
+            ScopeKind::Recursive => true,
+            ScopeKind::Overflow => overflow && parent == child,
+        }
+    }
+}
+
+/// A validated prefix cannot end in a lone backslash that escapes the
+/// following slash. A two-backslash suffix is a complete escaped backslash.
+pub fn boundary_prefix(prefix: &str, scope: &str) -> bool
+    ensures { result ≡ true → specs.boundary_prefix prefix.now scope.now ≡ true }
+{
+    depth(prefix).is_some() && depth(scope).is_some() && at_boundary(prefix, scope)
+}
+
+fn at_boundary(prefix: &str, scope: &str) -> bool
+    ensures { result ≡ true → specs.boundary_prefix prefix.now scope.now ≡ true }
+{
+    let prefix_bytes = prefix.as_bytes();
+    let scope_bytes = scope.as_bytes();
+    if !scope_bytes.starts_with(prefix_bytes) { return false; }
+    if scope.len() == prefix.len() { return true; }
+    if scope_bytes[prefix.len()] != b'/' { return false; }
+    true
+}

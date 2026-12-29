@@ -26,10 +26,6 @@ Non-goals: keeping backward wire compatibility with pre-release v2 frames (no pr
   - Prove `#![never_panics]`, `#![total]`, `specs/Allows.antt` fallible-allocation freedom, and the full end-to-end left-inverse theorem on the canonical series-grouped `Batch`: whenever `batch.encode() == Ok(bytes)` and `Batch::decode(&bytes)` does not fail with `WireError::Allocation`, `Batch::decode(&bytes) == Ok(batch)` (exact bit-for-bit equality via `Finite(u64)`).
   - Regenerate MIR hashes with `quest gate snek prove --write --affected metrics_wire` (and any updated dependent), verify with `just prove` and `just test`, update `rattle/metrics_wire/README.md` (`<!-- proven -->` table) to document v3 and the proven end-to-end round-trip theorem, regenerate `tests/metrics_wire.hex` for v3, and verify cross-target parity across Rust, WasmGC, and LLVM wasm32 plus full-batch encode latency improvements.
 
-## Required
-
-- [Extract metrics_core and unify ExpHistogram into one bit-exact sparse core](/quest/m0/core-and-sparse-histogram.md) - supplies shared `Scope`, `Finite`, canonical varints, and sparse `ExpHistogram`
-
 ## Closes
 
 - [Prove that metrics_wire's decode undoes encode](https://github.com/moq-dev/metrics/issues/8)

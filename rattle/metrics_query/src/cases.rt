@@ -2,10 +2,39 @@ use crate::ast::*;
 use crate::parse::*;
 
 pub fn query_cases(data: &[u8]) -> u8 {
-    let Ok(plan) = parse("metrics('cdn/p1/**') | where name == 'egress_bytes' | rate(10s) | sum by (protocol, region) | every 1s", "cdn/p1") else { return 1 };
+    let query = "metrics('cdn/p1/**') | where name=='egress_bytes' | rate(10s) | sum by (country) | topk(10,value)";
+    let Ok(plan) = parse(query, "cdn/p1") else { return 1; };
     if !plan.matches_scope("cdn/p1/live", false) || plan.matches_scope("cdn/p2/live", false) { return 2; }
-    let Ok(track) = plan.track_name() else { return 3 };
+    let Ok(track) = plan.track_name() else { return 3; };
     if track.len() > MAX_TRACK_BYTES || !track.starts_with("cdn/p1/.metrics/q/") { return 4; }
-    match parse_bytes(data, "cdn/p1") { Ok(_) => 0, Err(_) => 0 }
+    let QueryKind::Metrics { name, rate, aggregate, group_by, topk } = plan.kind() else { return 5; };
+    if name.is_none() || *rate != (RateOp::Rate { window_ms: 10000 }) || *aggregate != AggregateOp::Sum
+        || group_by.len() != 1 || *topk != Some(TopKSpec { k: 10, order_by: OrderBy::Value }) { return 6; }
+
+    let events = "events('cdn/p1')|where kind=='moq.session.failed'|where region in ('eu','us')|where host~='edge-*'";
+    let Ok(stream) = parse(events, "cdn") else { return 7; };
+    if !matches!(stream.kind(), QueryKind::Events { kind: Some(_), rollup: None }) { return 8; }
+    if !stream.matches_labels(&[("host", "edge-a"), ("region", "eu")]) { return 9; }
+    if stream.matches_labels(&[("host", "edge-a")]) || stream.matches_labels(&[("host", "core"), ("region", "eu")]) { return 10; }
+
+    if let Ok(other) = parse_bytes(data, "cdn/p1") {
+        if other.authorize("cdn/p1").is_err() { return 11; }
+    }
+    0
 }
-pub fn hostile_case(data: &[u8]) -> u64 { match parse_bytes(data, "cdn/p1") { Ok(plan) => 0x100, Err(error) => match error { QueryError::Invalid => 1, QueryError::InvalidUtf8 => 2, QueryError::Limit => 3, QueryError::Allocation => 4, QueryError::Unauthorized => 5, QueryError::NonCanonical => 6, QueryError::Truncated => 7, QueryError::Unsupported => 8, QueryError::Overflow => 9 } } }
+
+pub fn hostile_case(data: &[u8]) -> u64 {
+    match parse_bytes(data, "cdn/p1") {
+        Ok(_) => 0x100,
+        Err(error) => match error {
+            QueryError::Invalid => 1, QueryError::InvalidUtf8 => 2, QueryError::Limit => 3,
+            QueryError::Allocation => 4, QueryError::Unauthorized => 5, QueryError::NonCanonical => 6,
+            QueryError::Truncated => 7, QueryError::Unsupported => 8, QueryError::Overflow => 9,
+        },
+    }
+}
+
+// Supply borrowed labels to the same matcher from both generated bindings.
+pub fn labels_case(plan: &Plan, key: &str, value: &str) -> bool {
+    plan.matches_labels(&[(key, value)])
+}

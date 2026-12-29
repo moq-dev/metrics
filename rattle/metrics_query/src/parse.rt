@@ -1,43 +1,228 @@
-//! Small, deterministic pipeline parser. It consumes at most MAX_QUERY_BYTES.
+//! A bounded pipeline of stages, each scanned one token at a time.
 use crate::ast::*;
 
 pub fn parse(input: &str, grant: &str) -> Result<Plan, QueryError> { parse_bytes(input.as_bytes(), grant) }
+
 pub fn parse_bytes(input: &[u8], grant: &str) -> Result<Plan, QueryError> {
     if input.len() > MAX_QUERY_BYTES { return Err(QueryError::Limit); }
     let text = std::str::from_utf8(input).map_err(|_| QueryError::InvalidUtf8)?;
     let fields = split_pipes(text)?;
-    if fields.is_empty() { return Err(QueryError::Invalid); }
-    let scope_text = parse_metrics_scope(fields[0])?;
-    let mut filter = MetricFilter::new("*")?;
-    let mut rate = RateOp::Raw;
-    let mut aggregate = AggregateOp::Sum;
-    let mut groups: Vec<GroupKey> = Vec::new();
-    let mut every = DEFAULT_EVERY_MS;
-    let mut stale = DEFAULT_STALENESS_MS;
-    let mut saw_rate = false;
-    let mut saw_aggregate = false;
-    let mut saw_every = false;
-    let mut saw_stale = false;
-    let mut saw_event = false;
-    let mut saw_name = false;
+    let mut source = Tokens { rest: *fields.first().ok_or(QueryError::Invalid)? };
+    let events = match source.word()? {
+        "events" => true,
+        "metrics" => false,
+        _ => return Err(QueryError::Invalid),
+    };
+    source.expect("(")?;
+    let selector = source.quoted(MAX_SCOPE_BYTES + 10)?;
+    source.expect(")")?;
+    source.finish()?;
+    let scope = parse_scope(selector.as_str())?;
+    let mut name = None;
+    let mut predicates = Vec::new();
+    let mut rate = None;
+    let mut aggregate = None;
+    let mut groups = Vec::new();
+    let mut topk = None;
+    let mut every = None;
+    let mut stale = None;
     for field in fields.iter().skip(1) {
-        if field.starts_with("where ") { let is_name = parse_where(field, &mut filter)?; if is_name { if saw_name { return Err(QueryError::NonCanonical); } saw_name = true; } }
-        else if field.starts_with("event ") { if saw_event { return Err(QueryError::NonCanonical); } let value = quoted_after(field, "event ")?; filter.set_event_kind(value.as_str())?; saw_event = true; }
-        else if *field == "raw" { if saw_rate { return Err(QueryError::NonCanonical); } rate = RateOp::Raw; saw_rate = true; }
-        else if field.starts_with("rate(") { if saw_rate { return Err(QueryError::NonCanonical); } rate = RateOp::Rate { window_ms: parse_duration(field, "rate")? }; saw_rate = true; }
-        else if field.starts_with("increase(") { if saw_rate { return Err(QueryError::NonCanonical); } rate = RateOp::Increase { window_ms: parse_duration(field, "increase")? }; saw_rate = true; }
-        else if field.starts_with("delta(") { if saw_rate { return Err(QueryError::NonCanonical); } rate = RateOp::Delta { window_ms: parse_duration(field, "delta")? }; saw_rate = true; }
-        else if field.starts_with("every ") { if saw_every { return Err(QueryError::NonCanonical); } every = parse_duration_word(field, "every ")?; saw_every = true; }
-        else if field.starts_with("stale ") { if saw_stale { return Err(QueryError::NonCanonical); } stale = parse_duration_word(field, "stale ")?; saw_stale = true; }
-        else { if saw_aggregate { return Err(QueryError::NonCanonical); } let (op, parsed_groups) = parse_aggregate(field)?; aggregate = op; groups = parsed_groups; saw_aggregate = true; }
+        let mut stage = Tokens { rest: *field };
+        let keyword = stage.word()?;
+        match keyword {
+            "where" => {
+                let key = stage.word()?;
+                if key == (if events { "kind" } else { "name" }) {
+                    if name.is_some() { return Err(QueryError::NonCanonical); }
+                    stage.expect("==")?;
+                    name = Some(stage.quoted(if events { MAX_TEXT_BYTES } else { MAX_NAME_BYTES })?);
+                } else {
+                    if predicates.len() >= MAX_PREDICATES { return Err(QueryError::Limit); }
+                    let key = own_text(key, MAX_NAME_BYTES)?;
+                    let op = stage.predicate()?;
+                    predicates.try_push(LabelPredicate { key, op }).map_err(|_| QueryError::Allocation)?;
+                }
+            },
+            "every" => {
+                if every.is_some() { return Err(QueryError::NonCanonical); }
+                every = Some(duration(stage.word()?)?);
+            },
+            "stale" if !events => {
+                if stale.is_some() { return Err(QueryError::NonCanonical); }
+                stale = Some(duration(stage.word()?)?);
+            },
+            "raw" | "rate" | "increase" | "delta" if !events => {
+                if rate.is_some() { return Err(QueryError::NonCanonical); }
+                rate = Some(match keyword {
+                    "raw" => RateOp::Raw,
+                    "rate" => RateOp::Rate { window_ms: duration(stage.argument()?)? },
+                    "increase" => RateOp::Increase { window_ms: duration(stage.argument()?)? },
+                    _ => RateOp::Delta { window_ms: duration(stage.argument()?)? },
+                });
+            },
+            "topk" if !events => {
+                if topk.is_some() { return Err(QueryError::NonCanonical); }
+                stage.expect("(")?;
+                let k = parse_u32(stage.word()?)?;
+                stage.expect(",")?;
+                let order_by = match stage.word()? {
+                    "value" => OrderBy::Value,
+                    "name" => OrderBy::Name,
+                    _ => return Err(QueryError::Invalid),
+                };
+                stage.expect(")")?;
+                topk = Some(TopKSpec { k, order_by });
+            },
+            _ => {
+                if events && keyword != "count" { return Err(QueryError::Invalid); }
+                if aggregate.is_some() { return Err(QueryError::NonCanonical); }
+                aggregate = Some(match keyword {
+                    "sum" => AggregateOp::Sum,
+                    "avg" => AggregateOp::Avg,
+                    "min" => AggregateOp::Min,
+                    "max" => AggregateOp::Max,
+                    "count" => AggregateOp::Count,
+                    "count_distinct" => AggregateOp::CountDistinct { label: own_text(stage.argument()?, MAX_NAME_BYTES)? },
+                    "quantile" => AggregateOp::Quantile { milli: parse_quantile(stage.argument()?)? },
+                    _ => return Err(QueryError::Invalid),
+                });
+                if !stage.rest.is_empty() { groups = stage.groups()?; }
+            },
+        }
+        stage.finish()?;
     }
-    let scope = if scope_text.ends_with("/**") { ScopeSelector::recursive(sub(scope_text.as_str(), 0, scope_text.len() - 3)?)? }
-        else if scope_text.ends_with("/*") { ScopeSelector::direct(sub(scope_text.as_str(), 0, scope_text.len() - 2)?)? }
-        else if scope_text.starts_with("overflow(") { ScopeSelector::overflow(inside_parens(scope_text.as_str())?)? }
-        else { ScopeSelector::exact(scope_text.as_str())? };
-    let plan = Plan::new(scope, filter, rate, aggregate, groups, window_spec(every, stale)?)?;
+    let kind = if events {
+        if every.is_some() && aggregate.is_none() { return Err(QueryError::Invalid); }
+        let rollup = if aggregate.is_some() { Some(EventRollup::Count { group_by: groups }) } else { None };
+        QueryKind::Events { kind: name, rollup }
+    } else {
+        QueryKind::Metrics {
+            name, rate: rate.unwrap_or(RateOp::Raw), aggregate: aggregate.unwrap_or(AggregateOp::Sum),
+            group_by: groups, topk,
+        }
+    };
+    let window = WindowSpec {
+        every_ms: every.unwrap_or(DEFAULT_EVERY_MS),
+        staleness_ms: stale.unwrap_or(DEFAULT_STALENESS_MS),
+    };
+    let plan = Plan::new(scope, kind, predicates, window)?;
     plan.authorize(grant)?;
     Ok(plan)
+}
+
+fn parse_scope(text: &str) -> Result<ScopeSelector, QueryError> {
+    if let Some(inner) = text.strip_prefix("overflow(") {
+        return ScopeSelector::new(ScopeKind::Overflow, inner.strip_suffix(")").ok_or(QueryError::Invalid)?);
+    }
+    // An escaped slash before a star belongs to an exact segment.
+    if text.ends_with("*") && !metrics_core::boundary_prefix(text, text) {
+        if let Some(prefix) = text.strip_suffix("/**") { return ScopeSelector::new(ScopeKind::Recursive, prefix); }
+        if let Some(prefix) = text.strip_suffix("/*") { return ScopeSelector::new(ScopeKind::Direct, prefix); }
+    }
+    ScopeSelector::new(ScopeKind::Exact, text)
+}
+
+#[derive(Drop)]
+struct Tokens<'a> { rest: &'a str }
+
+impl<'a> Tokens<'a> {
+    fn finish(&self) -> Result<(), QueryError> {
+        if self.rest.is_empty() { Ok(()) } else { Err(QueryError::Invalid) }
+    }
+    fn eat(&mut self, token: &str) -> bool {
+        let Some(rest) = self.rest.strip_prefix(token) else { return false; };
+        self.rest = rest.trim();
+        true
+    }
+    fn expect(&mut self, token: &str) -> Result<(), QueryError> {
+        if self.eat(token) { Ok(()) } else { Err(QueryError::Invalid) }
+    }
+    fn word(&mut self) -> Result<&'a str, QueryError> {
+        let mut end = self.rest.len();
+        for (at, ch) in self.rest.char_indices() {
+            if ch.is_whitespace() || matches!(ch, '(' | ')' | ',' | '\'' | '!' | '=' | '^' | '~') {
+                end = at;
+                break;
+            }
+        }
+        if end == 0 { return Err(QueryError::Invalid); }
+        let word = self.rest.get(..end).ok_or(QueryError::Invalid)?;
+        self.rest = self.rest.get(end..).ok_or(QueryError::Invalid)?.trim();
+        Ok(word)
+    }
+    fn argument(&mut self) -> Result<&'a str, QueryError> {
+        self.expect("(")?;
+        let value = self.word()?;
+        self.expect(")")?;
+        Ok(value)
+    }
+
+    fn quoted(&mut self, max: usize) -> Result<String, QueryError> {
+        let text = self.rest.strip_prefix("'").ok_or(QueryError::Invalid)?;
+        let mut start = 0usize;
+        let mut out = String::new();
+        for (at, byte) in text.as_bytes().iter().enumerate() {
+            if at < start || *byte != b'\'' { continue; }
+            let piece = text.get(start..at).ok_or(QueryError::Invalid)?;
+            if out.len().saturating_add(piece.len()) > max { return Err(QueryError::Limit); }
+            out.try_push_str(piece).map_err(|_| QueryError::Allocation)?;
+            let next = at.checked_add(1).ok_or(QueryError::Overflow)?;
+            let tail = text.get(next..).ok_or(QueryError::Invalid)?;
+            if !tail.starts_with("'") {
+                self.rest = tail.trim();
+                validate_text(out.as_str(), max)?;
+                return Ok(out);
+            }
+            out.try_push('\'').map_err(|_| QueryError::Allocation)?;
+            start = next.checked_add(1).ok_or(QueryError::Overflow)?;
+        }
+        Err(QueryError::Invalid)
+    }
+
+    fn predicate(&mut self) -> Result<PredicateOp, QueryError> {
+        if self.eat("==") { return Ok(PredicateOp::Equal(self.quoted(MAX_TEXT_BYTES)?)); }
+        if self.eat("!=") { return Ok(PredicateOp::NotEqual(self.quoted(MAX_TEXT_BYTES)?)); }
+        if self.eat("^=") { return Ok(PredicateOp::Prefix(self.quoted(MAX_TEXT_BYTES)?)); }
+        if self.eat("~=") { return Ok(PredicateOp::Glob(self.quoted(MAX_TEXT_BYTES)?)); }
+        if self.word()? != "in" { return Err(QueryError::Invalid); }
+        self.expect("(")?;
+        let mut values = Vec::new();
+        for _ in 0..MAX_IN_VALUES {
+            values.try_push(self.quoted(MAX_TEXT_BYTES)?).map_err(|_| QueryError::Allocation)?;
+            if self.eat(")") { return Ok(PredicateOp::In(values)); }
+            self.expect(",")?;
+        }
+        Err(QueryError::Limit)
+    }
+
+    fn groups(&mut self) -> Result<Vec<GroupKey>, QueryError> {
+        if self.word()? != "by" { return Err(QueryError::Invalid); }
+        self.expect("(")?;
+        let mut groups = Vec::new();
+        for _ in 0..MAX_GROUP_KEYS {
+            let label = self.word()?;
+            let group = if label == "prefix" && self.rest.starts_with("(") {
+                GroupKey::Prefix { depth: parse_u8(self.argument()?)? }
+            } else {
+                GroupKey::Label { name: own_text(label, MAX_NAME_BYTES)? }
+            };
+            groups.try_push(group).map_err(|_| QueryError::Allocation)?;
+            if self.eat(")") { return Ok(groups); }
+            self.expect(",")?;
+        }
+        Err(QueryError::Limit)
+    }
+}
+
+fn duration(word: &str) -> Result<u64, QueryError> {
+    let (number, multiplier) = if let Some(n) = word.strip_suffix("ms") { (n, 1) }
+        else if let Some(n) = word.strip_suffix("s") { (n, 1000) }
+        else if let Some(n) = word.strip_suffix("m") { (n, 60 * 1000) }
+        else if let Some(n) = word.strip_suffix("h") { (n, 60 * 60 * 1000) }
+        else if let Some(n) = word.strip_suffix("d") { (n, 24 * 60 * 60 * 1000) }
+        else { return Err(QueryError::Invalid); };
+    let ms = parse_u64(number)?.checked_mul(multiplier).ok_or(QueryError::Overflow)?;
+    if ms == 0 || ms > MAX_WINDOW_MS { Err(QueryError::Limit) } else { Ok(ms) }
 }
 
 fn sub<'a>(text: &'a str, start: usize, end: usize) -> Result<&'a str, QueryError> { text.get(start..end).ok_or(QueryError::Invalid) }
@@ -64,57 +249,8 @@ fn split_pipes(text: &str) -> Result<Vec<&str>, QueryError> {
     result.try_push(field).map_err(|_| QueryError::Allocation)?;
     Ok(result)
 }
-fn trim(text: &str) -> &str { text.trim() }
-fn parse_metrics_scope(field: &str) -> Result<String, QueryError> { if !field.starts_with("metrics(") || !field.ends_with(')') { return Err(QueryError::Invalid); } quoted(sub(field, 8, field.len() - 1)?) }
-fn quoted(text: &str) -> Result<String, QueryError> {
-    if text.len() < 2 || !text.starts_with('\'') || !text.ends_with('\'') { return Err(QueryError::Invalid); }
-    let inner = sub(text, 1, text.len() - 1)?;
-    validate_text(inner, MAX_TEXT_BYTES)?;
-    let mut out = String::new();
-    for (index, piece) in inner.split("''").enumerate() {
-        if piece.as_bytes().iter().any(|it| *it == b'\'') { return Err(QueryError::Invalid); }
-        if index > 0 { out.try_push('\'').map_err(|_| QueryError::Allocation)?; }
-        out.try_push_str(piece).map_err(|_| QueryError::Allocation)?;
-    }
-    if out.is_empty() { return Err(QueryError::Invalid); }
-    Ok(out)
-}
-fn quoted_after(field: &str, prefix: &str) -> Result<String, QueryError> { quoted(trim(field.get(prefix.len()..).ok_or(QueryError::Invalid)?)) }
-fn inside_parens(field: &str) -> Result<&str, QueryError> { if !field.starts_with("overflow(") || !field.ends_with(')') { return Err(QueryError::Invalid); } Ok(sub(field, 9, field.len() - 1)?) }
-fn parse_where(field: &str, filter: &mut MetricFilter) -> Result<bool, QueryError> {
-    let expression = trim(field.get(6..).ok_or(QueryError::Invalid)?);
-    let Some((at, operator)) = find_operator(expression) else { return Err(QueryError::Invalid); };
-    let key = trim(sub(expression, 0, at)?);
-    let value = quoted(trim(expression.get(at.checked_add(operator.len()).ok_or(QueryError::Overflow)?..).ok_or(QueryError::Invalid)?))?;
-    if key == "name" {
-        if operator != " == " { return Err(QueryError::Invalid); }
-        filter.name = own_text(value.as_str(), MAX_NAME_BYTES)?;
-        return Ok(true);
-    }
-    let op = match operator { " == " => PredicateOp::Equal, " != " => PredicateOp::NotEqual, " ^= " => PredicateOp::Prefix, " ~= " => PredicateOp::Glob, _ => PredicateOp::Regex };
-    filter.push_predicate(LabelPredicate::new(key, op, value.as_str())?)?;
-    Ok(false)
-}
-fn parse_aggregate(field: &str) -> Result<(AggregateOp, Vec<GroupKey>), QueryError> {
-    let (operation, grouping) = if let Some(at) = find_bytes(field.as_bytes(), b" by ") { (sub(field, 0, at)?, field.get(at.checked_add(4).ok_or(QueryError::Overflow)?..).ok_or(QueryError::Invalid)?) } else { (field, "") };
-    let op = if operation == "sum" { AggregateOp::Sum } else if operation == "avg" { AggregateOp::Avg } else if operation == "min" { AggregateOp::Min } else if operation == "max" { AggregateOp::Max } else if operation == "count" { AggregateOp::Count }
-        else if operation.starts_with("count_distinct(") && operation.ends_with(')') { AggregateOp::CountDistinct { label: own_text(trim(sub(operation, 15, operation.len() - 1)?), MAX_NAME_BYTES)? } }
-        else if operation.starts_with("quantile(") && operation.ends_with(')') { AggregateOp::Quantile { milli: parse_quantile(sub(operation, 9, operation.len() - 1)?)? } }
-        else if operation.starts_with("topk(") && operation.ends_with(')') { let inside = sub(operation, 5, operation.len() - 1)?; let pieces = split_comma(inside)?; if pieces.len() != 2 { return Err(QueryError::Invalid); } AggregateOp::TopK { k: parse_u32(trim(pieces[0]))?, order_by: if trim(pieces[1]) == "name" { OrderBy::Name } else if trim(pieces[1]) == "value" { OrderBy::Value } else { return Err(QueryError::Invalid); } } }
-        else { return Err(QueryError::Invalid); };
-    let groups = if grouping.is_empty() { Vec::new() } else { parse_groups(grouping)? };
-    Ok((op, groups))
-}
-fn parse_groups(text: &str) -> Result<Vec<GroupKey>, QueryError> { if !text.starts_with('(') || !text.ends_with(')') { return Err(QueryError::Invalid); } let pieces = split_comma(sub(text, 1, text.len() - 1)?)?; let mut result = Vec::new(); for piece in pieces { let piece = trim(piece); if piece.starts_with("prefix(") && piece.ends_with(')') { result.try_push(GroupKey::prefix(parse_u8(sub(piece, 7, piece.len() - 1)?)?)?).map_err(|_| QueryError::Allocation)?; } else { result.try_push(GroupKey::label(piece)?).map_err(|_| QueryError::Allocation)?; } } Ok(result) }
-fn split_comma(text: &str) -> Result<Vec<&str>, QueryError> {
-    let mut result = Vec::new();
-    for field in text.split(',') { let field = trim(field); if field.is_empty() { return Err(QueryError::Invalid); } result.try_push(field).map_err(|_| QueryError::Allocation)?; }
-    Ok(result)
-}
-fn parse_duration(field: &str, name: &str) -> Result<u64, QueryError> { if !field.starts_with(name) || !field.ends_with(')') { return Err(QueryError::Invalid); } parse_duration_word(sub(field, name.len() + 1, field.len() - 1)?, "") }
-fn parse_duration_word(field: &str, prefix: &str) -> Result<u64, QueryError> { let value = trim(field.get(prefix.len()..).ok_or(QueryError::Invalid)?); if value.len() < 2 { return Err(QueryError::Invalid); } let unit = value.as_bytes()[value.len() - 1]; let number = parse_u64(sub(value, 0, value.len() - 1)?)?; let multiplier = match unit { b's' => 1000, b'm' => 60 * 1000, b'h' => 60 * 60 * 1000, _ => return Err(QueryError::Invalid) }; let result = number.checked_mul(multiplier).ok_or(QueryError::Overflow)?; if result == 0 || result > MAX_WINDOW_MS { Err(QueryError::Limit) } else { Ok(result) } }
 fn parse_quantile(value: &str) -> Result<u32, QueryError> {
-    let value = trim(value); let pieces = split_decimal(value)?; let whole = parse_u32(pieces.0)?; if whole > 1 || pieces.1.len() > 6 { return Err(QueryError::Invalid); }
+    let pieces = split_decimal(value)?; let whole = parse_u32(pieces.0)?; if whole > 1 || pieces.1.len() > 6 { return Err(QueryError::Invalid); }
     let digits = parse_u32(if pieces.1.is_empty() { "0" } else { pieces.1 })?;
     let mut multiplier = 1u32;
     for _ in pieces.1.len()..6 { multiplier = multiplier.checked_mul(10).ok_or(QueryError::Overflow)?; }
@@ -123,8 +259,5 @@ fn parse_quantile(value: &str) -> Result<u32, QueryError> {
 }
 fn split_decimal(value: &str) -> Result<(&str, &str), QueryError> { let bytes = value.as_bytes(); let mut at = None; for (index, byte) in bytes.iter().enumerate() { if *byte == b'.' { if at.is_some() { return Err(QueryError::Invalid); } at = Some(index); } } match at { Some(index) => Ok((sub(value, 0, index)?, value.get(index.checked_add(1).ok_or(QueryError::Overflow)?..).ok_or(QueryError::Invalid)?)), None => Ok((value, "")) } }
 fn parse_u8(value: &str) -> Result<u8, QueryError> { let n = parse_u64(value)?; u8::try_from(n).map_err(|_| QueryError::Limit) }
-fn parse_u16(value: &str) -> Result<u16, QueryError> { let n = parse_u64(value)?; u16::try_from(n).map_err(|_| QueryError::Limit) }
 fn parse_u32(value: &str) -> Result<u32, QueryError> { let n = parse_u64(value)?; u32::try_from(n).map_err(|_| QueryError::Limit) }
 fn parse_u64(value: &str) -> Result<u64, QueryError> { let bytes = value.as_bytes(); if bytes.is_empty() { return Err(QueryError::Invalid); } let mut out = 0u64; for byte in bytes { if *byte < b'0' || *byte > b'9' { return Err(QueryError::Invalid); } out = out.checked_mul(10).and_then(|it| it.checked_add((*byte - b'0') as u64)).ok_or(QueryError::Overflow)?; } Ok(out) }
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> { if needle.is_empty() { return Some(0); } haystack.windows(needle.len()).position(|it| it == needle) }
-fn find_operator(expression: &str) -> Option<(usize, &'static str)> { let operators = [" != ", " == ", " ^= ", " ~= ", " ~ "]; let mut found: Option<(usize, &'static str)> = None; for operator in operators { if let Some(at) = find_bytes(expression.as_bytes(), operator.as_bytes()) { if found.is_none_or(|current| at < current.0) { found = Some((at, operator)); } } } found }

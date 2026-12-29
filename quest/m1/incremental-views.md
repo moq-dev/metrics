@@ -27,7 +27,6 @@ Non-goals: historical block scanning (`/quest/m2/object-store-cold-tier.md`) or 
 ## Required
 
 - [Reshape metrics_ring with pooled overflow, string interning, unified histograms, and O(1) live hooks](/quest/m1/ring-reshape-and-live-hooks.md) - supplies per-prefix `first_series` indexing, `IngestDelta` hooks, and unified `ExpHistogram`
-- [Revise metrics_query to AST/track v2 on metrics_core and drop Tier-1 regex](/quest/m1/query-v2-and-shared-core.md) - supplies v2 `Plan` (orthogonal `topk`, `Events` mode) and proven `Plan::matches_labels`
 
 ## Related
 

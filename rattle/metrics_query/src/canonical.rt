@@ -1,44 +1,122 @@
 //! Stable binary plan encoding and self-describing MoQ track names.
 use crate::ast::*;
+use metrics_core::{boundary_prefix, put_varint};
+
+pub(crate) const VERSION: u8 = 2;
+pub(crate) const TRACK_PATH: &str = "/.metrics/q/";
 
 impl Plan {
-    pub fn canonical_bytes(&self) -> Result<Vec<u8>, QueryError> {
+    pub(crate) fn encode(&self, include_scope: bool) -> Result<Vec<u8>, QueryError> {
         let mut out = Vec::new();
-        put_byte(&mut out, 1)?;
-        put_byte(&mut out, match self.scope.kind { ScopeKind::Exact => 0, ScopeKind::Direct => 1, ScopeKind::Recursive => 2, ScopeKind::Overflow => 3 })?;
-        put_text(&mut out, self.scope.prefix.as_str())?;
-        put_text(&mut out, self.filter.name.as_str())?;
-        put_u64(&mut out, self.filter.predicates.len() as u64)?;
-        for predicate in &self.filter.predicates { put_text(&mut out, predicate.key.as_str())?; put_byte(&mut out, match predicate.op { PredicateOp::Equal => 0, PredicateOp::NotEqual => 1, PredicateOp::Prefix => 2, PredicateOp::Glob => 3, PredicateOp::Regex => 4 })?; put_text(&mut out, predicate.value.as_str())?; }
-        match &self.filter.event_kind { None => put_byte(&mut out, 0)?, Some(kind) => { put_byte(&mut out, 1)?; put_text(&mut out, kind.as_str())?; } }
-        match self.rate { RateOp::Raw => put_byte(&mut out, 0)?, RateOp::Rate { window_ms } => { put_byte(&mut out, 1)?; put_u64(&mut out, window_ms)?; }, RateOp::Increase { window_ms } => { put_byte(&mut out, 2)?; put_u64(&mut out, window_ms)?; }, RateOp::Delta { window_ms } => { put_byte(&mut out, 3)?; put_u64(&mut out, window_ms)?; } }
-        match &self.aggregate { AggregateOp::Sum => put_byte(&mut out, 0)?, AggregateOp::Avg => put_byte(&mut out, 1)?, AggregateOp::Min => put_byte(&mut out, 2)?, AggregateOp::Max => put_byte(&mut out, 3)?, AggregateOp::Count => put_byte(&mut out, 4)?, AggregateOp::CountDistinct { label } => { put_byte(&mut out, 5)?; put_text(&mut out, label.as_str())?; }, AggregateOp::Quantile { milli } => { put_byte(&mut out, 6)?; put_u64(&mut out, *milli as u64)?; }, AggregateOp::TopK { k, order_by } => { put_byte(&mut out, 7)?; put_u64(&mut out, *k as u64)?; put_byte(&mut out, match order_by { OrderBy::Value => 0, OrderBy::Name => 1 })?; } }
-        put_u64(&mut out, self.group_by.len() as u64)?;
-        for group in &self.group_by { match group { GroupKey::Label { name } => { put_byte(&mut out, 0)?; put_text(&mut out, name.as_str())?; }, GroupKey::Prefix { depth } => { put_byte(&mut out, 1)?; put_byte(&mut out, *depth)?; } } }
-        put_u64(&mut out, self.window.every_ms)?; put_u64(&mut out, self.window.staleness_ms)?;
+        put_byte(&mut out, VERSION)?;
+        put_byte(&mut out, match self.scope.kind {
+            ScopeKind::Exact => 0, ScopeKind::Direct => 1, ScopeKind::Recursive => 2, ScopeKind::Overflow => 3,
+        })?;
+        if include_scope { put_text(&mut out, self.scope.prefix())?; }
+        match &self.kind {
+            QueryKind::Metrics { name, rate, aggregate, group_by, topk } => {
+                put_byte(&mut out, 0)?;
+                put_optional(&mut out, name)?;
+                match rate {
+                    RateOp::Raw => put_byte(&mut out, 0)?,
+                    RateOp::Rate { window_ms } => { put_byte(&mut out, 1)?; put_u64(&mut out, *window_ms)?; },
+                    RateOp::Increase { window_ms } => { put_byte(&mut out, 2)?; put_u64(&mut out, *window_ms)?; },
+                    RateOp::Delta { window_ms } => { put_byte(&mut out, 3)?; put_u64(&mut out, *window_ms)?; },
+                }
+                match aggregate {
+                    AggregateOp::Sum => put_byte(&mut out, 0)?,
+                    AggregateOp::Avg => put_byte(&mut out, 1)?,
+                    AggregateOp::Min => put_byte(&mut out, 2)?,
+                    AggregateOp::Max => put_byte(&mut out, 3)?,
+                    AggregateOp::Count => put_byte(&mut out, 4)?,
+                    AggregateOp::CountDistinct { label } => { put_byte(&mut out, 5)?; put_text(&mut out, label.as_str())?; },
+                    AggregateOp::Quantile { milli } => { put_byte(&mut out, 6)?; put_u64(&mut out, *milli as u64)?; },
+                }
+                put_groups(&mut out, group_by)?;
+                match topk {
+                    None => put_byte(&mut out, 0)?,
+                    Some(spec) => {
+                        put_byte(&mut out, 1)?;
+                        put_u64(&mut out, spec.k as u64)?;
+                        put_byte(&mut out, match spec.order_by { OrderBy::Value => 0, OrderBy::Name => 1 })?;
+                    },
+                }
+                put_u64(&mut out, self.window.every_ms)?;
+                put_u64(&mut out, self.window.staleness_ms)?;
+            },
+            QueryKind::Events { kind, rollup } => {
+                put_byte(&mut out, 1)?;
+                put_optional(&mut out, kind)?;
+                match rollup {
+                    None => put_byte(&mut out, 0)?,
+                    Some(EventRollup::Count { group_by }) => {
+                        put_byte(&mut out, 1)?;
+                        put_groups(&mut out, group_by)?;
+                        put_u64(&mut out, self.window.every_ms)?;
+                    },
+                }
+            },
+        }
+        put_u64(&mut out, self.predicates.len() as u64)?;
+        for predicate in &self.predicates {
+            put_text(&mut out, predicate.key.as_str())?;
+            put_byte(&mut out, predicate.op.tag())?;
+            match &predicate.op {
+                PredicateOp::In(values) => {
+                    put_u64(&mut out, values.len() as u64)?;
+                    for s in values { put_text(&mut out, s.as_str())?; }
+                },
+                PredicateOp::Equal(s) | PredicateOp::NotEqual(s) | PredicateOp::Prefix(s) | PredicateOp::Glob(s) =>
+                    put_text(&mut out, s.as_str())?,
+            }
+        }
         if out.len() > MAX_TRACK_BYTES { return Err(QueryError::Limit); }
         Ok(out)
     }
-    pub fn canonical_hash(&self) -> Result<u64, QueryError> { let bytes = self.canonical_bytes()?; Ok(hash_bytes(&bytes)) }
+
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, QueryError> { self.encode(true) }
+    pub fn canonical_hash(&self) -> Result<u64, QueryError> { Ok(hash_bytes(&self.canonical_bytes()?)) }
+
     pub fn track_name(&self) -> Result<String, QueryError> {
-        let bytes = self.canonical_bytes()?; let prefix = self.scope.prefix.as_str(); let encoded = base64url(&bytes)?; let total = prefix.len().checked_add(12).and_then(|it| it.checked_add(encoded.len())).ok_or(QueryError::Overflow)?;
+        let prefix = self.scope.prefix();
+        let encoded = base64url(&self.encode(false)?)?;
+        let total = prefix.len().checked_add(TRACK_PATH.len()).and_then(|n| n.checked_add(encoded.len())).ok_or(QueryError::Overflow)?;
         if total > MAX_TRACK_BYTES { return Err(QueryError::Limit); }
-        let mut out = String::new(); out.try_push_str(prefix).map_err(|_| QueryError::Allocation)?; out.try_push_str("/.metrics/q/").map_err(|_| QueryError::Allocation)?; out.try_push_str(encoded.as_str()).map_err(|_| QueryError::Allocation)?; Ok(out)
+        let mut out = String::new();
+        out.try_push_str(prefix).map_err(|_| QueryError::Allocation)?;
+        out.try_push_str(TRACK_PATH).map_err(|_| QueryError::Allocation)?;
+        out.try_push_str(encoded.as_str()).map_err(|_| QueryError::Allocation)?;
+        Ok(out)
     }
-}
-pub fn canonicalize(plan: Plan) -> Result<Vec<u8>, QueryError> { plan.canonical_bytes() }
-pub fn canonical_hash(plan: Plan) -> Result<u64, QueryError> { plan.canonical_hash() }
-pub fn track_name(plan: Plan) -> Result<String, QueryError> { plan.track_name() }
-fn put_byte(out: &mut Vec<u8>, byte: u8) -> Result<(), QueryError> { out.try_push(byte).map_err(|_| QueryError::Allocation) }
-fn put_u64(out: &mut Vec<u8>, mut value: u64) -> Result<(), QueryError> {
-    for _ in 0..10 {
-        if value < 128 { return put_byte(out, u8::try_from(value).unwrap_or(0)); }
-        put_byte(out, u8::try_from(value & 0x7f).unwrap_or(0) | 0x80)?; value >>= 7;
-    }
-    Err(QueryError::Overflow)
 }
 
-fn put_text(out: &mut Vec<u8>, text: &str) -> Result<(), QueryError> { if text.len() > MAX_TEXT_BYTES { return Err(QueryError::Limit); } put_u64(out, text.len() as u64)?; out.try_extend_from_slice(text.as_bytes()).map_err(|_| QueryError::Allocation) }
+fn put_byte(out: &mut Vec<u8>, byte: u8) -> Result<(), QueryError> {
+    out.try_push(byte).map_err(|_| QueryError::Allocation)
+}
+fn put_u64(out: &mut Vec<u8>, value: u64) -> Result<(), QueryError> {
+    put_varint(out, value).ok_or(QueryError::Allocation)
+}
+fn put_text(out: &mut Vec<u8>, text: &str) -> Result<(), QueryError> {
+    put_u64(out, text.len() as u64)?;
+    if out.len().saturating_add(text.len()) > MAX_TRACK_BYTES { return Err(QueryError::Limit); }
+    out.try_extend_from_slice(text.as_bytes()).map_err(|_| QueryError::Allocation)
+}
+fn put_optional(out: &mut Vec<u8>, text: &Option<String>) -> Result<(), QueryError> {
+    match text {
+        Some(value) => put_text(out, value.as_str()),
+        None => put_u64(out, 0),
+    }
+}
+fn put_groups(out: &mut Vec<u8>, groups: &[GroupKey]) -> Result<(), QueryError> {
+    put_u64(out, groups.len() as u64)?;
+    for group in groups {
+        match group {
+            GroupKey::Label { name } => { put_byte(out, 0)?; put_text(out, name.as_str())?; },
+            GroupKey::Prefix { depth } => { put_byte(out, 1)?; put_byte(out, *depth)?; },
+        }
+    }
+    Ok(())
+}
 fn hash_bytes(bytes: &[u8]) -> u64 { let mut hash = 0xcbf29ce484222325u64; for byte in bytes { hash = (hash ^ (*byte as u64)).wrapping_mul(0x100000001b3u64); } hash }
 fn base64url(bytes: &[u8]) -> Result<String, QueryError> {
     let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"; let mut out = String::new();
@@ -52,12 +130,9 @@ fn base64url(bytes: &[u8]) -> Result<String, QueryError> {
     Ok(out)
 }
 
-/// Handle-friendly entry points take ownership of the opaque Plan, so generated
-/// Rust and both WebAssembly bindings never re-encode its Vec fields. The
-/// `matches_plan` entry point borrows the plan so callers can reuse its handle.
-pub fn encode_plan(plan: Plan) -> Result<Vec<u8>, QueryError> { plan.canonical_bytes() }
-pub fn hash_plan(plan: Plan) -> Result<u64, QueryError> { plan.canonical_hash() }
-pub fn name_plan(plan: Plan) -> Result<String, QueryError> { plan.track_name() }
+pub fn encode_plan(plan: &Plan) -> Result<Vec<u8>, QueryError> { plan.canonical_bytes() }
+pub fn hash_plan(plan: &Plan) -> Result<u64, QueryError> { plan.canonical_hash() }
+pub fn name_plan(plan: &Plan) -> Result<String, QueryError> { plan.track_name() }
 pub fn matches_plan(plan: &Plan, grant: &str, scope: &str, overflow: bool) -> bool
     ensures { result ≡ true → specs.boundary_prefix grant.now scope.now ≡ true }
 {

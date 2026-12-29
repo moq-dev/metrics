@@ -1,7 +1,8 @@
 //! Bounded canonical query values.
+pub use metrics_core::scope::{ScopeKind, MAX_SCOPE_BYTES, MAX_SCOPE_PARTS};
+use metrics_core::{boundary_prefix, valid_text};
+
 pub const MAX_QUERY_BYTES: usize = 16 * 1024;
-pub const MAX_SCOPE_BYTES: usize = 4096;
-pub const MAX_SCOPE_PARTS: usize = 32;
 pub const MAX_NAME_BYTES: usize = 256;
 pub const MAX_TEXT_BYTES: usize = 512;
 pub const MAX_PREDICATES: usize = 32;
@@ -15,172 +16,307 @@ pub const MAX_TRACK_BYTES: usize = 1024;
 
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub enum QueryError { Invalid, InvalidUtf8, Limit, Allocation, Unauthorized, NonCanonical, Truncated, Unsupported, Overflow }
-#[derive(Copy, Clone, Eq, PartialEq, Drop)]
-pub enum ScopeKind { Exact, Direct, Recursive, Overflow }
+
+// Keep the owned prefix directly visible to the authorize postcondition.
+// The core prefix accessor has no postcondition relating it to its owner.
 #[derive(Eq, PartialEq, Drop)]
-pub struct ScopeSelector { pub kind: ScopeKind, pub prefix: String }
+pub struct ScopeSelector { pub kind: ScopeKind, prefix: String }
+
 impl ScopeSelector {
-    pub fn new(kind: ScopeKind, prefix: &str) -> Result<ScopeSelector, QueryError> { validate_scope_prefix(prefix)?; Ok(ScopeSelector { kind, prefix: own_text(prefix, MAX_SCOPE_BYTES)? }) }
-    pub fn exact(prefix: &str) -> Result<ScopeSelector, QueryError> { Self::new(ScopeKind::Exact, prefix) }
-    pub fn direct(prefix: &str) -> Result<ScopeSelector, QueryError> { Self::new(ScopeKind::Direct, prefix) }
-    pub fn recursive(prefix: &str) -> Result<ScopeSelector, QueryError> { Self::new(ScopeKind::Recursive, prefix) }
-    pub fn overflow(prefix: &str) -> Result<ScopeSelector, QueryError> { Self::new(ScopeKind::Overflow, prefix) }
+    pub fn new(kind: ScopeKind, prefix: &str) -> Result<ScopeSelector, QueryError> {
+        if !boundary_prefix(prefix, prefix) { return Err(QueryError::Invalid); }
+        Ok(ScopeSelector { kind, prefix: own_text(prefix, MAX_SCOPE_BYTES)? })
+    }
+    pub fn prefix(&self) -> &str
+        ensures { result.now ≡ self.now.prefix }
+    { self.prefix.as_str() }
+
     pub fn matches(&self, scope: &str, overflow: bool) -> bool
         ensures { result ≡ true → specs.boundary_prefix self.now.prefix scope.now ≡ true }
     {
-        if !valid_scope(scope) { return false; }
-        if !boundary_prefix(self.prefix.as_str(), scope) { return false; }
+        let prefix = self.prefix.as_str();
+        if !boundary_prefix(prefix, scope) { return false; }
         match self.kind {
-            ScopeKind::Exact => !overflow && scope == self.prefix.as_str(),
-            ScopeKind::Direct => (!overflow && direct_child(self.prefix.as_str(), scope)) || (overflow && scope == self.prefix.as_str()),
-            ScopeKind::Recursive => boundary_prefix(self.prefix.as_str(), scope),
-            ScopeKind::Overflow => overflow && scope == self.prefix.as_str(),
+            ScopeKind::Exact => !overflow && scope == prefix,
+            ScopeKind::Recursive => true,
+            ScopeKind::Overflow => overflow && scope == prefix,
+            ScopeKind::Direct => {
+                if overflow { return scope == prefix; }
+                // Both inputs are valid. Count only unescaped separators after the boundary.
+                let Some(rest) = scope.get(prefix.len().saturating_add(1)..) else { return false; };
+                let mut escaped = false;
+                for byte in rest.as_bytes() {
+                    if escaped { escaped = false; }
+                    else if *byte == b'\\' { escaped = true; }
+                    else if *byte == b'/' { return false; }
+                }
+                true
+            },
         }
     }
-    pub fn contains(&self, scope: &str, overflow: bool) -> bool { self.matches(scope, overflow) }
 }
-#[derive(Copy, Clone, Eq, PartialEq, Drop)]
-pub enum PredicateOp { Equal, NotEqual, Prefix, Glob, Regex }
+
+// One membership test can list as many alternatives as a plan has predicates.
+pub const MAX_IN_VALUES: usize = MAX_PREDICATES;
+// Same ceiling as a metrics_wire label set.
+pub const MAX_LABELS: usize = 64;
+
 #[derive(Eq, PartialEq, Drop)]
-pub struct LabelPredicate { pub key: String, pub op: PredicateOp, pub value: String }
-impl LabelPredicate {
-    pub fn new(key: &str, op: PredicateOp, value: &str) -> Result<LabelPredicate, QueryError> {
-        validate_text(key, MAX_NAME_BYTES)?; validate_text(value, MAX_TEXT_BYTES)?;
-        if matches!(op, PredicateOp::Glob | PredicateOp::Regex) { validate_pattern(value, op)?; }
-        Ok(LabelPredicate { key: own_text(key, MAX_NAME_BYTES)?, op, value: own_text(value, MAX_TEXT_BYTES)? })
+pub enum PredicateOp { Equal(String), NotEqual(String), Prefix(String), Glob(String), In(Vec<String>) }
+
+#[derive(Eq, PartialEq, Drop)]
+pub struct LabelPredicate { pub key: String, pub op: PredicateOp }
+
+impl PredicateOp {
+    pub(crate) fn tag(&self) -> u8 {
+        match self {
+            PredicateOp::Equal(_) => 0,
+            PredicateOp::NotEqual(_) => 1,
+            PredicateOp::Prefix(_) => 2,
+            PredicateOp::Glob(_) => 3,
+            PredicateOp::In(_) => 4,
+        }
+    }
+
+    fn matches(&self, value: &str) -> bool {
+        match self {
+            PredicateOp::Equal(s) => value == s.as_str(),
+            PredicateOp::NotEqual(s) => value != s.as_str(),
+            PredicateOp::Prefix(s) => value.starts_with(s.as_str()),
+            PredicateOp::Glob(pattern) => glob(pattern.as_str(), value),
+            PredicateOp::In(values) => values.iter().any(|s| s.as_str() == value),
+        }
     }
 }
-#[derive(Eq, PartialEq, Drop)]
-pub struct MetricFilter { pub name: String, pub predicates: Vec<LabelPredicate>, pub event_kind: Option<String> }
-impl MetricFilter {
-    pub fn new(name: &str) -> Result<MetricFilter, QueryError> { validate_text(name, MAX_NAME_BYTES)?; Ok(MetricFilter { name: own_text(name, MAX_NAME_BYTES)?, predicates: Vec::new(), event_kind: None }) }
-    pub fn push_predicate(&mut self, predicate: LabelPredicate) -> Result<(), QueryError> {
-        if self.predicates.len() >= MAX_PREDICATES { return Err(QueryError::Limit); }
-        if self.predicates.iter().any(|it| same_predicate(it, &predicate)) { return Err(QueryError::NonCanonical); }
-        self.predicates.try_reserve(1).map_err(|_| QueryError::Allocation)?;
-        let mut carried = predicate;
-        for pair in &mut self.predicates { if predicate_before(&carried, pair) { std::mem::swap(pair, &mut carried); } }
-        self.predicates.try_push(carried).map_err(|_| QueryError::Allocation)
+
+// One row of the glob automaton. At column j, the first j pattern characters
+// match the text consumed so far. A star can consume nothing or one more
+// character. '?' consumes one Unicode scalar. No recursion or backtracking.
+fn glob(pattern: &str, value: &str) -> bool {
+    let mut row = [false; MAX_TEXT_BYTES + 1];
+    row[0] = true;
+    let mut width = 0usize;
+    for token in pattern.chars() {
+        if width >= MAX_TEXT_BYTES { return false; }
+        let empty = token == '*' && row[width];
+        width += 1;
+        row[width] = empty;
     }
-    pub fn set_event_kind(&mut self, kind: &str) -> Result<(), QueryError> { validate_text(kind, MAX_TEXT_BYTES)?; self.event_kind = Some(own_text(kind, MAX_TEXT_BYTES)?); Ok(()) }
+    for ch in value.chars() {
+        let mut diagonal = row[0];
+        let mut left = false;
+        row[0] = false;
+        for (token, cell) in pattern.chars().zip(row.iter_mut().skip(1)) {
+            let above = *cell;
+            *cell = if token == '*' { above || left } else { diagonal && (token == '?' || token == ch) };
+            left = *cell;
+            diagonal = above;
+        }
+    }
+    row.get(width).copied().unwrap_or(false)
 }
+
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub enum RateOp { Raw, Rate { window_ms: u64 }, Increase { window_ms: u64 }, Delta { window_ms: u64 } }
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub enum OrderBy { Value, Name }
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct TopKSpec { pub k: u32, pub order_by: OrderBy }
 #[derive(Eq, PartialEq, Drop)]
-pub enum AggregateOp { Sum, Avg, Min, Max, Count, CountDistinct { label: String }, Quantile { milli: u32 }, TopK { k: u32, order_by: OrderBy } }
+pub enum AggregateOp { Sum, Avg, Min, Max, Count, CountDistinct { label: String }, Quantile { milli: u32 } }
 #[derive(Eq, PartialEq, Drop)]
 pub enum GroupKey { Label { name: String }, Prefix { depth: u8 } }
-impl GroupKey {
-    pub fn label(name: &str) -> Result<GroupKey, QueryError> { validate_text(name, MAX_NAME_BYTES)?; Ok(GroupKey::Label { name: own_text(name, MAX_NAME_BYTES)? }) }
-    pub fn prefix(depth: u8) -> Result<GroupKey, QueryError> { if depth == 0 || depth as usize > MAX_SCOPE_PARTS { return Err(QueryError::Invalid); } Ok(GroupKey::Prefix { depth }) }
+#[derive(Eq, PartialEq, Drop)]
+pub enum EventRollup { Count { group_by: Vec<GroupKey> } }
+#[derive(Eq, PartialEq, Drop)]
+pub enum QueryKind {
+    Metrics {
+        name: Option<String>,
+        rate: RateOp,
+        aggregate: AggregateOp,
+        group_by: Vec<GroupKey>,
+        topk: Option<TopKSpec>,
+    },
+    Events { kind: Option<String>, rollup: Option<EventRollup> },
 }
+
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub struct WindowSpec { pub every_ms: u64, pub staleness_ms: u64 }
-pub fn window_spec(every_ms: u64, staleness_ms: u64) -> Result<WindowSpec, QueryError> {
-    if every_ms == 0 || staleness_ms == 0 || every_ms > MAX_WINDOW_MS || staleness_ms > MAX_WINDOW_MS { Err(QueryError::Invalid) } else { Ok(WindowSpec { every_ms, staleness_ms }) }
-}
+
 #[derive(Eq, PartialEq, Drop)]
-pub struct Plan { pub(crate) scope: ScopeSelector, pub(crate) filter: MetricFilter, pub(crate) rate: RateOp, pub(crate) aggregate: AggregateOp, pub(crate) group_by: Vec<GroupKey>, pub(crate) window: WindowSpec }
+pub struct Plan {
+    pub(crate) scope: ScopeSelector,
+    pub(crate) kind: QueryKind,
+    pub(crate) predicates: Vec<LabelPredicate>,
+    pub(crate) window: WindowSpec,
+}
+
 impl Plan {
-    pub fn new(scope: ScopeSelector, filter: MetricFilter, rate: RateOp, aggregate: AggregateOp, mut group_by: Vec<GroupKey>, window: WindowSpec) -> Result<Plan, QueryError> {
-        if group_by.len() > MAX_GROUP_KEYS { return Err(QueryError::Limit); }
-        if !valid_rate(rate) { return Err(QueryError::Invalid); }
-        if let AggregateOp::TopK { k, .. } = &aggregate { if *k == 0 || *k > MAX_TOPK { return Err(QueryError::Limit); } }
-        if let AggregateOp::Quantile { milli } = &aggregate { if *milli > 1_000_000 { return Err(QueryError::Invalid); } }
-        let mut canonical = Vec::new();
-        for group in group_by {
-            canonical.try_reserve(1).map_err(|_| QueryError::Allocation)?;
-            let mut carried = group;
-            for pair in &mut canonical { if group_before(&carried, pair) { std::mem::swap(pair, &mut carried); } }
-            canonical.try_push(carried).map_err(|_| QueryError::Allocation)?;
+    pub fn new(scope: ScopeSelector, mut kind: QueryKind, predicates: Vec<LabelPredicate>, window: WindowSpec) -> Result<Plan, QueryError> {
+        if predicates.len() > MAX_PREDICATES { return Err(QueryError::Limit); }
+        if window.every_ms == 0 || window.every_ms > MAX_WINDOW_MS ||
+            window.staleness_ms == 0 || window.staleness_ms > MAX_WINDOW_MS { return Err(QueryError::Invalid); }
+        let reserved = match &mut kind {
+            QueryKind::Metrics { name, rate, aggregate, group_by, topk } => {
+                if let Some(s) = name { validate_text(s.as_str(), MAX_NAME_BYTES)?; }
+                if !valid_rate(*rate) { return Err(QueryError::Invalid); }
+                if let Some(spec) = topk {
+                    if spec.k == 0 || spec.k > MAX_TOPK { return Err(QueryError::Limit); }
+                }
+                if let AggregateOp::Quantile { milli } = aggregate {
+                    if *milli > 1_000_000 { return Err(QueryError::Invalid); }
+                }
+                if let AggregateOp::CountDistinct { label } = aggregate { validate_text(label.as_str(), MAX_NAME_BYTES)?; }
+                normalize_groups(group_by)?;
+                "name"
+            },
+            QueryKind::Events { kind, rollup } => {
+                if let Some(s) = kind { validate_text(s.as_str(), MAX_TEXT_BYTES)?; }
+                if let Some(EventRollup::Count { group_by }) = rollup { normalize_groups(group_by)?; }
+                if window.staleness_ms != DEFAULT_STALENESS_MS || (rollup.is_none() && window.every_ms != DEFAULT_EVERY_MS) {
+                    return Err(QueryError::Invalid);
+                }
+                "kind"
+            },
+        };
+        let mut sorted = Vec::new();
+        for mut predicate in predicates {
+            validate_text(predicate.key.as_str(), MAX_NAME_BYTES)?;
+            if predicate.key.as_str() == reserved { return Err(QueryError::Invalid); }
+            match &mut predicate.op {
+                PredicateOp::In(values) => normalize_values(values)?,
+                PredicateOp::Equal(s) | PredicateOp::NotEqual(s) | PredicateOp::Glob(s) | PredicateOp::Prefix(s) =>
+                    validate_text(s.as_str(), MAX_TEXT_BYTES)?,
+            }
+            for other in &mut sorted {
+                if predicate == *other { return Err(QueryError::NonCanonical); }
+                if predicate_before(&predicate, other) { std::mem::swap(&mut predicate, other); }
+            }
+            sorted.try_push(predicate).map_err(|_| QueryError::Allocation)?;
         }
-        for index in 1..canonical.len() { if same_group(&canonical[index], &canonical[index - 1]) { return Err(QueryError::NonCanonical); } }
-        group_by = canonical;
-        Ok(Plan { scope, filter, rate, aggregate, group_by, window })
+        Ok(Plan { scope, kind, predicates: sorted, window })
     }
+
     pub fn authorize(&self, grant: &str) -> Result<(), QueryError>
         ensures { result ≡ Ok tt → specs.boundary_prefix grant.now self.now.scope.prefix ≡ true }
-    { validate_scope_prefix(grant)?; if !boundary_prefix(grant, self.scope.prefix.as_str()) { Err(QueryError::Unauthorized) } else { Ok(()) } }
+    {
+        if !boundary_prefix(grant, self.scope.prefix()) { return Err(QueryError::Unauthorized); }
+        Ok(())
+    }
+
     pub fn matches_scope(&self, scope: &str, overflow: bool) -> bool
         ensures { result ≡ true → specs.boundary_prefix self.now.scope.prefix scope.now ≡ true }
     { self.scope.matches(scope, overflow) }
+
+    /// Conjunction over the labels of one series or event. A missing key
+    /// never matches, even for !=. Names and event kinds are separate fields.
+    pub fn matches_labels(&self, labels: &[(&str, &str)]) -> bool
+        ensures { result ≡ true → length labels.now ≤ 64 }
+    {
+        if labels.len() > MAX_LABELS { return false; }
+        for predicate in &self.predicates {
+            let mut found = false;
+            for (key, value) in labels {
+                if *key == predicate.key.as_str() {
+                    if found || !valid_text(value, MAX_TEXT_BYTES) || !predicate.op.matches(value) { return false; }
+                    found = true;
+                }
+            }
+            if !found { return false; }
+        }
+        true
+    }
+
     pub fn scope(&self) -> &ScopeSelector { &self.scope }
-    pub fn filter(&self) -> &MetricFilter { &self.filter }
-    pub fn rate(&self) -> RateOp { self.rate }
-    pub fn aggregate(&self) -> &AggregateOp { &self.aggregate }
-    pub fn group_by(&self) -> &[GroupKey] { &self.group_by }
+    pub fn kind(&self) -> &QueryKind { &self.kind }
+    pub fn predicates(&self) -> &[LabelPredicate] { &self.predicates }
     pub fn window(&self) -> WindowSpec { self.window }
 }
-fn valid_scope(scope: &str) -> bool {
-    if scope.is_empty() || scope.len() > MAX_SCOPE_BYTES { return false; }
-    let mut parts = 1usize;
-    let mut segment = Vec::new();
-    let mut escaped = false;
-    for byte in scope.as_bytes() {
-        if escaped { if *byte != b'/' && *byte != b'\\' { return false; } if segment.try_push(*byte).is_err() { return false; } escaped = false; }
-        else if *byte == b'\\' { escaped = true; }
-        else if *byte == b'/' { if forbidden_segment(segment.as_slice()) { return false; } segment.clear(); parts = parts.saturating_add(1); if parts > MAX_SCOPE_PARTS { return false; } }
-        else { if *byte < 0x20 || *byte == 0x7f || segment.try_push(*byte).is_err() { return false; } }
+
+fn normalize_groups(groups: &mut Vec<GroupKey>) -> Result<(), QueryError> {
+    if groups.len() > MAX_GROUP_KEYS { return Err(QueryError::Limit); }
+    let mut sorted = Vec::new();
+    for mut group in std::mem::take(groups) {
+        match &group {
+            GroupKey::Label { name } => validate_text(name.as_str(), MAX_NAME_BYTES)?,
+            GroupKey::Prefix { depth } => if *depth == 0 || *depth as usize > MAX_SCOPE_PARTS { return Err(QueryError::Invalid); },
+        }
+        for other in &mut sorted {
+            if group == *other { return Err(QueryError::NonCanonical); }
+            if group_before(&group, other) { std::mem::swap(&mut group, other); }
+        }
+        sorted.try_push(group).map_err(|_| QueryError::Allocation)?;
     }
-    !escaped && !forbidden_segment(segment.as_slice())
+    *groups = sorted;
+    Ok(())
 }
-fn forbidden_segment(segment: &[u8]) -> bool { segment.is_empty() || segment == b"." || segment == b".." || segment == b".overflow" || segment == b"*" || segment == b"**" }
-pub fn validate_scope_prefix(scope: &str) -> Result<(), QueryError> { if !valid_scope(scope) || has_wildcard(scope) { Err(QueryError::Invalid) } else { Ok(()) } }
-pub fn validate_text(text: &str, max: usize) -> Result<(), QueryError> { if text.is_empty() || text.len() > max || text.as_bytes().iter().any(|it| *it < 0x20 || *it == 0x7f) { Err(QueryError::Invalid) } else { Ok(()) } }
-pub fn own_text(text: &str, max: usize) -> Result<String, QueryError> { validate_text(text, max)?; let mut out = String::new(); out.try_push_str(text).map_err(|_| QueryError::Allocation)?; Ok(out) }
-pub fn has_wildcard(text: &str) -> bool { let mut segment = Vec::new(); for byte in text.as_bytes() { if *byte == b'/' { if segment.as_slice() == b"*" || segment.as_slice() == b"**" { return true; } segment.clear(); } else if segment.try_push(*byte).is_err() { return true; } } segment.as_slice() == b"*" || segment.as_slice() == b"**" }
-pub fn boundary_prefix(prefix: &str, scope: &str) -> bool
-    ensures { result ≡ true → specs.boundary_prefix prefix.now scope.now ≡ true }
+
+fn normalize_values(values: &mut Vec<String>) -> Result<(), QueryError> {
+    if values.is_empty() { return Err(QueryError::Invalid); }
+    if values.len() > MAX_IN_VALUES { return Err(QueryError::Limit); }
+    let mut sorted: Vec<String> = Vec::new();
+    for mut value in std::mem::take(values) {
+        validate_text(value.as_str(), MAX_TEXT_BYTES)?;
+        if sorted.iter().any(|s| s.as_str() == value.as_str()) { continue; }
+        for other in &mut sorted {
+            if value.as_str() < other.as_str() { std::mem::swap(&mut value, other); }
+        }
+        sorted.try_push(value).map_err(|_| QueryError::Allocation)?;
+    }
+    *values = sorted;
+    Ok(())
+}
+
+fn predicate_before(a: &LabelPredicate, b: &LabelPredicate) -> bool {
+    if a.key != b.key { return a.key.as_str() < b.key.as_str(); }
+    if a.op.tag() != b.op.tag() { return a.op.tag() < b.op.tag(); }
+    match (&a.op, &b.op) {
+        (PredicateOp::In(xs), PredicateOp::In(ys)) => {
+            for (x, y) in xs.iter().zip(ys.iter()) {
+                if x != y { return x.as_str() < y.as_str(); }
+            }
+            xs.len() < ys.len()
+        },
+        (PredicateOp::Equal(x), PredicateOp::Equal(y)) |
+        (PredicateOp::NotEqual(x), PredicateOp::NotEqual(y)) |
+        (PredicateOp::Prefix(x), PredicateOp::Prefix(y)) |
+        (PredicateOp::Glob(x), PredicateOp::Glob(y)) => x.as_str() < y.as_str(),
+        _ => false,
+    }
+}
+
+pub(crate) fn validate_text(text: &str, max: usize) -> Result<(), QueryError> {
+    if valid_text(text, max) { Ok(()) } else { Err(QueryError::Invalid) }
+}
+
+pub(crate) fn own_text(text: &str, max: usize) -> Result<String, QueryError> {
+    validate_text(text, max)?;
+    let mut out = String::new();
+    out.try_push_str(text).map_err(|_| QueryError::Allocation)?;
+    Ok(out)
+}
+
+fn valid_rate(rate: RateOp) -> bool {
+    match rate {
+        RateOp::Raw => true,
+        RateOp::Rate { window_ms } | RateOp::Increase { window_ms } | RateOp::Delta { window_ms } =>
+            window_ms > 0 && window_ms <= MAX_WINDOW_MS,
+    }
+}
+
+pub(crate) fn same_bytes(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ true → a.now ≡ b.now }
 {
-    let prefix_bytes = prefix.as_bytes();
-    let scope_bytes = scope.as_bytes();
-    if !scope_bytes.starts_with(prefix_bytes) { return false; }
-    if scope.len() == prefix.len() { return true; }
-    if scope_bytes[prefix.len()] != b'/' { return false; }
+    if a.len() != b.len() { return false; }
+    for index in 0..a.len() { if a[index] != b[index] { return false; } }
     true
 }
-fn direct_child(prefix: &str, scope: &str) -> bool { if !boundary_prefix(prefix, scope) || scope == prefix { return false; } let Some(start) = prefix.len().checked_add(1) else { return false }; let Some(rest) = scope.get(start..) else { return false }; let mut escaped = false; for byte in rest.as_bytes() { if escaped { escaped = false; } else if *byte == b'\\' { escaped = true; } else if *byte == b'/' { return false; } } !escaped }
-fn valid_rate(rate: RateOp) -> bool { match rate { RateOp::Raw => true, RateOp::Rate { window_ms } | RateOp::Increase { window_ms } | RateOp::Delta { window_ms } => window_ms > 0 && window_ms <= MAX_WINDOW_MS } }
-fn predicate_before(a: &LabelPredicate, b: &LabelPredicate) -> bool { a.key.as_str() < b.key.as_str() || (a.key.as_str() == b.key.as_str() && (rank(a.op) < rank(b.op) || (rank(a.op) == rank(b.op) && a.value.as_str() < b.value.as_str()))) }
-fn same_predicate(a: &LabelPredicate, b: &LabelPredicate) -> bool { a.op == b.op && same_bytes(a.key.as_bytes(), b.key.as_bytes()) && same_bytes(a.value.as_bytes(), b.value.as_bytes()) }
-pub fn same_bytes(a: &[u8], b: &[u8]) -> bool
-    ensures { result ≡ true → a.now ≡ b.now }
-{ if a.len() != b.len() { return false; } for index in 0..a.len() { if a[index] != b[index] { return false; } } true }
-fn rank(op: PredicateOp) -> u8 { match op { PredicateOp::Equal => 0, PredicateOp::NotEqual => 1, PredicateOp::Prefix => 2, PredicateOp::Glob => 3, PredicateOp::Regex => 4 } }
-fn group_before(a: &GroupKey, b: &GroupKey) -> bool { match (a, b) { (GroupKey::Label { name: an }, GroupKey::Label { name: bn }) => an.as_str() < bn.as_str(), (GroupKey::Label { .. }, GroupKey::Prefix { .. }) => true, (GroupKey::Prefix { .. }, GroupKey::Label { .. }) => false, (GroupKey::Prefix { depth: ad }, GroupKey::Prefix { depth: bd }) => ad < bd } }
-fn same_group(a: &GroupKey, b: &GroupKey) -> bool { match (a, b) { (GroupKey::Label { name: an }, GroupKey::Label { name: bn }) => an.as_str() == bn.as_str(), (GroupKey::Prefix { depth: ad }, GroupKey::Prefix { depth: bd }) => ad == bd, _ => false } }
 
-fn validate_pattern(value: &str, op: PredicateOp) -> Result<(), QueryError> {
-    if op == PredicateOp::Glob { return Ok(()); }
-    let mut parens = 0usize;
-    let mut escaped = false;
-    let mut in_class = false;
-    let mut class_has_value = false;
-    let mut term = false;
-    let mut quantifiable = false;
-    for byte in value.as_bytes() {
-        if *byte < 0x20 || *byte == 0x7f { return Err(QueryError::Invalid); }
-        if escaped { escaped = false; if in_class { class_has_value = true; } else { term = true; quantifiable = true; } continue; }
-        if *byte == b'\\' { escaped = true; continue; }
-        if in_class {
-            if *byte == b']' {
-                if !class_has_value { return Err(QueryError::Invalid); }
-                in_class = false; term = true; quantifiable = true;
-            } else { class_has_value = true; }
-            continue;
-        }
-        match *byte {
-            b'[' => { in_class = true; class_has_value = false; quantifiable = false; }
-            b'(' => { parens = parens.checked_add(1).ok_or(QueryError::Overflow)?; if parens > 16 { return Err(QueryError::Limit); } term = false; quantifiable = false; }
-            b')' => { if parens == 0 || !term { return Err(QueryError::Invalid); } parens -= 1; term = true; quantifiable = true; }
-            b'|' => { if !term { return Err(QueryError::Invalid); } term = false; quantifiable = false; }
-            b'*' | b'+' | b'?' => { if !quantifiable { return Err(QueryError::Invalid); } quantifiable = false; }
-            b'{' | b'}' => return Err(QueryError::Invalid),
-            _ => { term = true; quantifiable = true; },
-        }
+fn group_before(a: &GroupKey, b: &GroupKey) -> bool {
+    match (a, b) {
+        (GroupKey::Label { name: an }, GroupKey::Label { name: bn }) => an.as_str() < bn.as_str(),
+        (GroupKey::Label { .. }, GroupKey::Prefix { .. }) => true,
+        (GroupKey::Prefix { .. }, GroupKey::Label { .. }) => false,
+        (GroupKey::Prefix { depth: ad }, GroupKey::Prefix { depth: bd }) => ad < bd,
     }
-    if escaped || in_class || parens != 0 || !term { return Err(QueryError::Invalid); }
-    Ok(())
 }

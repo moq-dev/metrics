@@ -4,7 +4,7 @@
 
 Close the concrete `metrics_core` hot-path, layout, and ergonomic gaps left by PRs #35 and #31 (`ScopeSelector::matches` re-scanning `depth(prefix)` on every call, missing `#[repr]` attributes, missing `DataQuality` query helpers), tighten `rattle/metrics_query/specs/Allows.antt` to fail-closed `("", no_more)` once v3 lands, and remove the stray bespoke `test-alert` `justfile` recipe added by PR #39.
 
-Non-goals: changing wire/track byte formats, adding `impl Model` field contracts or nonexistent lookup-table proofs (dropped with `zero-alloc-allows-and-layout-hardening.md`), or refactoring `metrics_ring`/`metrics_wire` (handled in their own quests).
+Non-goals: changing wire/track byte formats, inventing artificial lookup tables solely for `eq_of_all_below` proofs, or refactoring `metrics_ring`/`metrics_wire` (handled in their own quests).
 
 ## Plan
 
@@ -22,7 +22,7 @@ Non-goals: changing wire/track byte formats, adding `impl Model` field contracts
 
 ## Related
 
-- [Reshape metrics_ring with pooled overflow, unified histograms, and O(1) live hooks](/quest/m1/ring-reshape-and-live-hooks.md) - benefits from `ScopeSelector::matches_scope` and `DataQuality` helpers
+- [Reshape metrics_ring with pooled overflow, string interning, unified histograms, and O(1) live hooks](/quest/m1/ring-reshape-and-live-hooks.md) - benefits from `ScopeSelector::matches_scope` and `DataQuality` helpers
 - [Incremental materialized views for 1-second live tracks (metrics_live)](/quest/m1/incremental-views.md) - benefits from `ScopeSelector::matches_scope`, `DataQuality`, and `no_more` on `metrics_query` matchers
 
 ## Hosts

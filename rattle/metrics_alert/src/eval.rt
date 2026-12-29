@@ -1,5 +1,5 @@
 //! Typed alert rules and a deterministic, bounded evaluator.
-use std::collections::BTreeMap;
+use crate::table::Table;
 use std::num::MaybeNan;
 use metrics_core::{DataQuality, Finite, valid_text};
 
@@ -143,8 +143,7 @@ struct ActiveAlert {
 #[derive(Drop)]
 pub struct Evaluator {
     rule: AlertRule,
-    active: BTreeMap<u64, ActiveAlert>,
-    capacity: usize,
+    active: Table<ActiveAlert>,
     group_last_notification: Option<u64>,
     group_fingerprint: Option<u64>,
     group_starts_at: Option<u64>,
@@ -156,7 +155,7 @@ impl Evaluator {
     pub fn new(rule: AlertRule, capacity: u32) -> Result<Evaluator, AlertError> {
         let capacity = capacity as usize;
         if capacity == 0 || capacity > MAX_ACTIVE_ALERTS { return Err(AlertError::Capacity); }
-        Ok(Evaluator { rule, active: BTreeMap::new(), capacity,
+        Ok(Evaluator { rule, active: Table::new(capacity),
             group_last_notification: None, group_fingerprint: None, group_starts_at: None,
             firing_count: 0, shed_count: 0 })
     }
@@ -173,7 +172,7 @@ impl Evaluator {
         Some(group)
     }
     pub fn active_count(&self) -> u64 { self.active.len() as u64 }
-    pub fn capacity(&self) -> u64 { self.capacity as u64 }
+    pub fn capacity(&self) -> u64 { self.active.capacity() as u64 }
     pub fn shed_count(&self) -> u64 { self.shed_count }
     pub fn state(&self, fingerprint: u64) -> Option<AlertState> {
         Some(self.active.get(&fingerprint)?.state)
@@ -191,16 +190,22 @@ impl Evaluator {
     pub fn tick_owned(&mut self, now_ms: u64, series: &[EvaluatedSeries], emit: bool)
         -> Result<Vec<AlertEvent>, AlertError> {
         if series.len() > MAX_EVALUATED_SERIES { return Err(AlertError::Capacity); }
-        self.shed_count = 0;
         let mut events = Vec::new();
-        for sample in series {
+        if !self.active.reserve(series.len()) { return Err(AlertError::Allocation); }
+        events.try_reserve(series.len()).map_err(|_| AlertError::Allocation)?;
+        self.shed_count = 0;
+        // Tracked samples run first. An expiration can remove a key later in this
+        // pass, so membership alone cannot tell whether we already ran a sample.
+        let mut deferred = [false; MAX_EVALUATED_SERIES];
+        for (sample, later) in series.iter().zip(deferred.iter_mut()) {
             if self.active.get(&sample.fingerprint).is_some() || sample.end_of_series {
                 self.append_tick(now_ms, sample, emit, &mut events)?;
-            }
+            } else { *later = true; }
         }
-        for sample in series {
-            if self.active.get(&sample.fingerprint).is_some() || sample.end_of_series { continue; }
-            self.append_tick(now_ms, sample, emit, &mut events)?;
+        for (sample, later) in series.iter().zip(deferred.iter()) {
+            if *later && self.active.get(&sample.fingerprint).is_none() {
+                self.append_tick(now_ms, sample, emit, &mut events)?;
+            }
         }
         Ok(events)
     }
@@ -208,7 +213,7 @@ impl Evaluator {
     fn append_tick(&mut self, now_ms: u64, sample: &EvaluatedSeries, emit: bool,
         events: &mut Vec<AlertEvent>) -> Result<(), AlertError> {
         match self.tick_one(now_ms, sample, emit) {
-            Ok(Some(event)) => events.try_push(event).map_err(|_| AlertError::Allocation),
+            Ok(Some(event)) => events.push_within_capacity(event).map_err(|_| AlertError::Allocation),
             Ok(None) => Ok(()),
             Err(AlertError::Capacity) => {
                 self.shed_count = self.shed_count.saturating_add(1);
@@ -221,38 +226,38 @@ impl Evaluator {
     /// Re-emit firing incidents that were evaluated while notification ownership was suppressed.
     pub fn replay_firing(&mut self, now_ms: u64, last_primary_heartbeat: Option<u64>)
         -> Result<Vec<AlertEvent>, AlertError> {
-        let mut keys = Vec::new();
-        let mut already_announced = Vec::new();
-        for (fingerprint, alert) in self.active.iter() {
-            if alert.state == AlertState::Firing && !alert.notified {
-                if last_primary_heartbeat.map(|at| alert.fired_at.unwrap_or(alert.starts_at) <= at).unwrap_or(false) {
-                    already_announced.try_push(*fingerprint).map_err(|_| AlertError::Allocation)?;
-                    continue;
-                }
-                keys.try_push(*fingerprint).map_err(|_| AlertError::Allocation)?;
+        // Each evaluator has one group. Only the lowest eligible key can page.
+        // Build that page before acknowledging any members, including those
+        // already covered by the primary heartbeat.
+        let mut first = None;
+        let mut last = self.group_last_notification;
+        for (fingerprint, alert) in self.active.rows_mut() {
+            if alert.state != AlertState::Firing || alert.notified { continue; }
+            if last_primary_heartbeat.map(|at| alert.fired_at.unwrap_or(alert.starts_at) <= at).unwrap_or(false) {
+                last = last_primary_heartbeat;
+            } else if first.is_none() {
+                first = Some((*fingerprint, *alert));
             }
-        }
-        for fingerprint in &already_announced {
-            if let Some(stored) = self.active.get_mut(fingerprint) { stored.notified = true; }
-        }
-        if !already_announced.is_empty() {
-            self.group_last_notification = last_primary_heartbeat.or(Some(now_ms));
         }
         let mut events = Vec::new();
-        for fingerprint in keys {
-            let joined = self.group_join_notification(now_ms);
-            let Some(alert) = self.active.get_mut(&fingerprint) else { continue; };
-            if !joined {
-                alert.notified = true;
-                continue;
+        let mut paged = None;
+        if let Some((fingerprint, alert)) = first {
+            if last != Some(now_ms) {
+                events.try_push(AlertEvent { fingerprint,
+                    incident_fingerprint: self.group_fingerprint.unwrap_or(fingerprint),
+                    state: AlertState::Firing, action: AlertAction::Started, starts_at: alert.starts_at,
+                    incident_starts_at: self.group_starts_at.unwrap_or(alert.starts_at),
+                    at_ms: now_ms, quality: alert.quality, notification: true }).map_err(|_| AlertError::Allocation)?;
+                paged = Some(fingerprint);
+                last = Some(now_ms);
             }
-            alert.notified = true;
-            alert.last_notification = now_ms;
-            let incident_fingerprint = self.group_fingerprint.unwrap_or(fingerprint);
-            let incident_starts_at = self.group_starts_at.unwrap_or(alert.starts_at);
-            events.try_push(AlertEvent { fingerprint, incident_fingerprint, state: AlertState::Firing,
-                action: AlertAction::Started, starts_at: alert.starts_at, incident_starts_at,
-                at_ms: now_ms, quality: alert.quality, notification: true }).map_err(|_| AlertError::Allocation)?;
+        }
+        self.group_last_notification = last;
+        for (fingerprint, alert) in self.active.rows_mut() {
+            if alert.state == AlertState::Firing && !alert.notified {
+                alert.notified = true;
+                if paged == Some(*fingerprint) { alert.last_notification = now_ms; }
+            }
         }
         Ok(events)
     }
@@ -291,18 +296,6 @@ impl Evaluator {
         }
     }
 
-    fn room(&mut self) -> Result<(), AlertError> {
-        if self.active.len() < self.capacity { Ok(()) } else { Err(AlertError::Capacity) }
-    }
-
-    fn insert(&mut self, fingerprint: u64, alert: ActiveAlert) -> Result<(), AlertError> {
-        self.room()?;
-        match self.active.try_put(fingerprint, alert) {
-            Ok(_) => Ok(()),
-            Err(_) => Err(AlertError::Allocation),
-        }
-    }
-
     fn hold(&mut self, now_ms: u64, sample: &EvaluatedSeries) -> Result<Option<AlertEvent>, AlertError> {
         let fingerprint = sample.fingerprint;
         let old = self.active.get(&fingerprint).map(|it| *it);
@@ -329,7 +322,6 @@ impl Evaluator {
         let fingerprint = sample.fingerprint;
         let old = self.active.get(&fingerprint).map(|it| *it);
         let starts_at = sample.observed_at.unwrap_or(now_ms);
-        if old.is_none() { self.room()?; }
         let mut alert = old.unwrap_or(ActiveAlert { state: AlertState::Pending, held_from: AlertState::Pending,
             starts_at, last_notification: now_ms, quality: sample.quality, notified: false, fired_at: None });
         if old.is_none() || alert.state == AlertState::Resolved {
@@ -343,6 +335,11 @@ impl Evaluator {
             alert.state = alert.held_from;
         }
         alert.quality = sample.quality;
+        // Secure the slot before committing group identity, counts or delivery.
+        if old.is_none() {
+            if self.active.len() >= self.active.capacity() { return Err(AlertError::Capacity); }
+            if !self.active.insert_reserved(fingerprint, alert) { return Err(AlertError::Allocation); }
+        }
         let elapsed = now_ms.saturating_sub(alert.starts_at);
         let mut action = AlertAction::None;
         let mut notification = false;
@@ -365,10 +362,7 @@ impl Evaluator {
         }
         if notification || (emit && action == AlertAction::Started
             && self.group_last_notification == Some(now_ms)) { alert.notified = true; }
-        match self.active.get_mut(&fingerprint) {
-            Some(stored) => *stored = alert,
-            None => self.insert(fingerprint, alert)?,
-        }
+        if let Some(stored) = self.active.get_mut(&fingerprint) { *stored = alert; }
         if action == AlertAction::None { Ok(None) } else {
             Ok(Some(AlertEvent { fingerprint, incident_fingerprint: self.group_fingerprint.unwrap_or(fingerprint),
                 state: alert.state, action, starts_at: alert.starts_at,

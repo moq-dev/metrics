@@ -1,3 +1,26 @@
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::ptr;
+
+struct FailingAllocator;
+thread_local! { static FAIL_ALLOCATIONS: Cell<bool> = const { Cell::new(false) }; }
+unsafe impl GlobalAlloc for FailingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if FAIL_ALLOCATIONS.with(Cell::get) {
+            ptr::null_mut()
+        } else {
+            unsafe { System.alloc(layout) }
+        }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe {
+            System.dealloc(ptr, layout);
+        }
+    }
+}
+#[global_allocator]
+static ALLOCATOR: FailingAllocator = FailingAllocator;
+
 use metrics_alert::{
     AlertAction, AlertHaMode, AlertRule, AlertState, Comparator, DataQuality, DeadMan, DedupKey,
     DispatchAction, DispatchQueue, EvaluatedSeries, Evaluator, Finite, HaAction, HaState,
@@ -504,6 +527,65 @@ fn payload_builders_and_retry_backoff_are_bounded() {
             )
             .is_err()
     );
+}
+
+#[test]
+fn allocation_failure_preserves_single_and_multi_sample_state() {
+    let mut evaluator =
+        Evaluator::new(rule(0, true, false, OnIncompleteData::EvaluateAnyway, 0), 2).unwrap();
+    let first = sample(Some(12.0), exact(), false);
+    FAIL_ALLOCATIONS.with(|flag| flag.set(true));
+    assert!(evaluator.tick_owned(0, &[first], true).is_err());
+    FAIL_ALLOCATIONS.with(|flag| flag.set(false));
+    assert_eq!(evaluator.active_count(), 0);
+    assert!(evaluator.tick(0, &[first]).unwrap()[0].notification());
+
+    let mut pending = Evaluator::new(
+        rule(1_000, true, false, OnIncompleteData::EvaluateAnyway, 0),
+        2,
+    )
+    .unwrap();
+    assert!(pending.tick(0, &[first]).unwrap().is_empty());
+    let second = EvaluatedSeries::new(8, Some(finite(12.0)), exact(), false);
+    FAIL_ALLOCATIONS.with(|flag| flag.set(true));
+    assert!(pending.tick_owned(1_000, &[first, second], true).is_err());
+    FAIL_ALLOCATIONS.with(|flag| flag.set(false));
+    assert_eq!(pending.state(7), Some(AlertState::Pending));
+    assert_eq!(pending.state(8), None);
+    let retried = pending.tick_owned(1_000, &[first, second], true).unwrap();
+    assert_eq!(retried[0].action(), AlertAction::Started);
+    assert_eq!(pending.state(7), Some(AlertState::Firing));
+    assert_eq!(pending.state(8), Some(AlertState::Pending));
+}
+
+#[test]
+fn sorted_tables_cover_empty_duplicate_capacity_expiration_and_replay_order() {
+    let payload = || build_payload(NotificationKind::JsonWebhook, "d", "t", "b", 128).unwrap();
+    let mut queue = DispatchQueue::new(2, 10, 100).unwrap();
+    assert_eq!(queue.due(0), None);
+    queue.enqueue(9, payload(), 0).unwrap();
+    queue.enqueue(3, payload(), 0).unwrap();
+    assert_eq!(queue.due(0), Some(3));
+    assert_eq!(queue.due(0), Some(9));
+    assert!(queue.enqueue(9, payload(), 0).is_err());
+    assert!(queue.enqueue(11, payload(), 0).is_err());
+
+    let mut evaluator =
+        Evaluator::new(rule(0, true, false, OnIncompleteData::EvaluateAnyway, 0), 3).unwrap();
+    let high9 = EvaluatedSeries::new(9, Some(finite(12.0)), exact(), false);
+    let high3 = EvaluatedSeries::new(3, Some(finite(12.0)), exact(), false);
+    let high7 = EvaluatedSeries::new(7, Some(finite(12.0)), exact(), false);
+    evaluator
+        .tick_owned(0, &[high9, high3, high7], false)
+        .unwrap();
+    let replay = evaluator.replay_firing(1, None).unwrap();
+    assert_eq!(replay.len(), 1);
+    assert_eq!(replay[0].fingerprint(), 3);
+    assert_eq!(evaluator.state(9), Some(AlertState::Firing));
+    let ended = EvaluatedSeries::end_of_series(3, exact());
+    let resolved = evaluator.tick(2, &[ended]).unwrap();
+    assert_eq!(resolved[0].fingerprint(), 3);
+    assert_eq!(evaluator.active_count(), 2);
 }
 
 #[test]

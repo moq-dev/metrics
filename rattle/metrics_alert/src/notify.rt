@@ -1,5 +1,5 @@
 //! Bounded notification payloads and sans-I/O retry dispatch.
-use std::collections::BTreeMap;
+use crate::table::Table;
 use metrics_core::valid_text;
 use crate::ha::DedupKey;
 
@@ -234,8 +234,7 @@ pub enum DispatchAction { None, Send, Delivered, RetryScheduled, Exhausted }
 
 #[derive(Drop)]
 pub struct DispatchQueue {
-    entries: BTreeMap<u64, RetryEntry>,
-    capacity: usize,
+    entries: Table<RetryEntry>,
     base_backoff_ms: u64,
     max_backoff_ms: u64,
 }
@@ -243,11 +242,11 @@ pub struct DispatchQueue {
 impl DispatchQueue {
     pub fn new(capacity: u32, base_backoff_ms: u64, max_backoff_ms: u64) -> Result<DispatchQueue, NotifyError> {
         if capacity == 0 || base_backoff_ms == 0 || max_backoff_ms < base_backoff_ms { return Err(NotifyError::Invalid); }
-        Ok(DispatchQueue { entries: BTreeMap::new(), capacity: capacity as usize,
+        Ok(DispatchQueue { entries: Table::new(capacity as usize),
             base_backoff_ms, max_backoff_ms })
     }
     pub fn len(&self) -> u64 { self.entries.len() as u64 }
-    pub fn capacity(&self) -> u64 { self.capacity as u64 }
+    pub fn capacity(&self) -> u64 { self.entries.capacity() as u64 }
     /// Number of bounded dispatch slots currently occupied by entries.
     pub fn pending(&self) -> u64 { self.entries.len() as u64 }
     pub fn state(&self, id: u64) -> Option<RetryState> { Some(self.entries.get(&id)?.state) }
@@ -277,27 +276,18 @@ impl DispatchQueue {
     }
 
     pub fn enqueue(&mut self, id: u64, payload: NotificationPayload, now_ms: u64) -> Result<(), NotifyError> {
-        if self.entries.contains_key(&id) { return Err(NotifyError::Duplicate); }
-        if self.entries.len() >= self.capacity { return Err(NotifyError::Capacity); }
-        let entry = RetryEntry { payload, attempts: 0, next_at: now_ms, state: RetryState::Pending };
-        match self.entries.try_put(id, entry) {
-            Ok(_) => Ok(()),
-            Err(_) => Err(NotifyError::Allocation),
-        }
+        self.entries.try_insert(id, RetryEntry { payload, attempts: 0, next_at: now_ms, state: RetryState::Pending }).map_err(|error| match error { 0 => NotifyError::Duplicate, 1 => NotifyError::Capacity, _ => NotifyError::Allocation })
     }
 
     /// Claim one deterministic due entry. The host performs I/O after this call.
     pub fn due(&mut self, now_ms: u64) -> Option<u64> {
-        let mut selected = None;
-        for (id, entry) in self.entries.iter() {
+        for (id, entry) in self.entries.rows_mut() {
             if entry.state == RetryState::Pending && now_ms >= entry.next_at {
-                selected = Some(*id);
-                break;
+                entry.state = RetryState::InFlight;
+                return Some(*id);
             }
         }
-        let id = selected?;
-        if let Some(entry) = self.entries.get_mut(&id) { entry.state = RetryState::InFlight; }
-        Some(id)
+        None
     }
 
     pub fn complete(&mut self, id: u64, now_ms: u64, succeeded: bool) -> DispatchAction {

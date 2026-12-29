@@ -1,0 +1,61 @@
+//! Small tables with caller-selected limits and ascending unsigned keys.
+#[derive(Drop)]
+pub struct Table<V> {
+    rows: Vec<(u64, V)>,
+    limit: usize,
+}
+
+impl<V> Table<V> {
+    pub fn new(limit: usize) -> Table<V> {
+        Table { rows: Vec::new(), limit }
+    }
+
+    pub fn len(&self) -> usize { self.rows.len() }
+    pub fn capacity(&self) -> usize { self.limit }
+    pub fn rows_mut(&mut self) -> &mut [(u64, V)] { &mut self.rows }
+
+    pub fn get(&self, key: &u64) -> Option<&V> {
+        let index = self.rows.binary_search_by_key(key, |row| row.0).ok()?;
+        Some(&self.rows[index].1)
+    }
+
+    pub fn get_mut(&mut self, key: &u64) -> Option<&mut V> {
+        let index = self.rows.binary_search_by_key(key, |row| row.0).ok()?;
+        Some(&mut self.rows[index].1)
+    }
+
+    pub fn remove(&mut self, key: &u64) -> Option<V> {
+        let index = self.rows.binary_search_by_key(key, |row| row.0).ok()?;
+        Some(self.rows.remove(index).1)
+    }
+
+    pub fn reserve(&mut self, samples: usize) -> bool
+        ensures { self.new ≡ self.old }
+    {
+        self.rows.try_reserve(samples.min(self.limit.saturating_sub(self.rows.len()))).is_ok()
+    }
+
+    // The evaluator checks for an existing entry and reserves before processing the batch.
+    pub fn insert_reserved(&mut self, key: u64, value: V) -> bool where V: Drop
+        ensures { result ≡ false → self.new ≡ self.old }
+        ensures { result ≡ true → length self.new.rows ≤ self.old.limit }
+    {
+        if self.rows.len() >= self.limit { return false; }
+        let Err(index) = self.rows.binary_search_by_key(&key, |row| row.0) else { return false; };
+        if self.rows.push_within_capacity((key, value)).is_err() { return false; }
+        self.rows[index..].rotate_right(1);
+        true
+    }
+
+    pub fn try_insert(&mut self, key: u64, value: V) -> Result<(), u8> where V: Drop
+        ensures { (e : _) → result ≡ Err e → self.new ≡ self.old }
+        ensures { result ≡ Ok tt → length self.new.rows ≤ self.old.limit }
+    {
+        let Err(index) = self.rows.binary_search_by_key(&key, |row| row.0)
+            else { return Err(0); };
+        if self.rows.len() >= self.limit { return Err(1); }
+        self.rows.try_push((key, value)).map_err(|_| 2u8)?;
+        self.rows[index..].rotate_right(1);
+        Ok(())
+    }
+}

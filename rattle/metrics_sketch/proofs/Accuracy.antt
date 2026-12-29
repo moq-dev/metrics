@@ -1,0 +1,145 @@
+-- Bound the difference between the tracked rational Taylor approximation
+-- and exp2. Keep argument reduction, truncation and arithmetic independent.
+from Prim.Native.Nat use ℕ
+from Rattle.metrics_sketch.crate.proofs.Polynomial use terms, log_two, rounding
+from Rattle.metrics_sketch.specs.Interpolation use fractional, horner as polynomial
+from Rattle.core.specs.Numbers.Elementary.Models.Ops use lit
+from RattleFloats.Proofs.Compare use le_iff
+from RattleFloats.Ieee use le
+from std.Bool use true, false
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.core.specs.Lemmas.Numbers.Elementary.Horner use horner, horner_ℚ, rat-horner
+from Rattle.core.specs.Lemmas.Numbers.Elementary.LogConstants use ln_2_near
+from Rattle.core.specs.Lemmas.Numbers.Elementary.Moves use exp2-add, exp2-whole, exp_moves
+from Rattle.core.specs.Numbers.Elementary.Functions use exp2, ln_2
+from RattleFloats.Ieee use Float
+from RattleFloats.Tracked use Good
+from RattleFloats.Value use val
+use RattleFloats.Proofs.Real as Real
+from RattleFloats.Solve.Real use atom, follows, lin, of_≡, ◌&◌, ◌✕◌
+from reals.Analysis.Exp use exp, exp_nonneg, exp_remainder, one-≤-exp
+from reals.Analysis.Series use Past, divided, factorial, partial
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_archimedean, ℝ_complete, ℝ_field
+from reals.Field.CompleteField use rat, whole, 𝟘, 𝟙, ◌*◌, ◌+◌, ◌-◌, ◌≤±◌, ◌≤◌
+from reals.Field.Size use ≤±_more
+from reals.Field.RatField use rat-neg, ℚ_field
+from reals.Field.CompleteField use operations, neg
+use reals.Field.Solve as Field
+from reals.Field.Sum use sum
+use reals.Rational.Rat as Q
+from reals.Rational.Rat use ℚ, ◌//◌, ◌≤◌ as ◌≤ℚ◌, ◌*◌ as ◌*ℚ◌
+from reals.Rational.RatLaws use ℚ_algebra
+from reals.Solver.Order use neg-≤-abs, ≤-abs
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+series : (r : ℝ) → partial (λ (k : ℕ). Q.𝟙) 12 r ≡ horner terms r
+unfolding partial sum factorial
+series = Field.over (Field.algebra ℝ) 1 _
+    λ ρ. simp (Field.reify, Field.fold-rat ρ) (Field.ring _ _ _ _ unfold Field.alike in tt)
+
+truncation : (z : ℚ) → rat {R = ℝ} z ≤± rat (7 // 10) →
+    exp (rat {R = ℝ} z) - rat (horner_ℚ terms z) ≤± rat (6 // 100000000000)
+truncation z size =
+    let m : ℝ = rat (7 // 10) in
+    let past : Past m 12 = lin tt (reify atom) unfold follows in tt in
+    let small : whole 2 * divided 12 m ≤ rat (6 // 100000000000) =
+        unfold divided factorial in lin tt (reify atom) unfold follows in tt in
+    subst (λ (w : ℝ). exp (rat z) - w ≤± rat (6 // 100000000000))
+        (series (rat z) ∙ sym (rat-horner terms z))
+        (≤±_more _ _ _ (exp_remainder 12 (rat z) m size past) small)
+
+reduction : (x : ℚ) → Q.𝟘 ≤ℚ x → x ≤ℚ Q.𝟙 →
+    let y : ℝ = rat (x *ℚ log_two) in
+    (y ≤± rat (7 // 10)) × (𝟙 ≤ exp2 (rat x)) ×
+    (exp y - exp2 (rat x) ≤± rat (1 // 1000000000000) * exp2 (rat x))
+reduction x l h =
+    let a = Real.rat_mono _ _ l in
+    let b = Real.rat_mono _ _ h in
+    let same = Real.rat-mul x log_two in
+    let y : ℝ = rat (x *ℚ log_two) in
+    let small : y ≤± rat (7 // 10) =
+        (lin (a & of_≡ same) (reify atom) unfold follows in tt,
+         lin (b & of_≡ same) (reify atom) unfold follows in tt) in
+    let positive : 𝟘 ≤ rat x * ln_2 = lin (a & a ✕ ln_2_near.0) (reify atom) unfold follows in tt in
+    let above = one-≤-exp _ positive in
+    let d : ℝ = rat (1 // 10000000000000) in
+    let gap : y - rat x * ln_2 ≤± d =
+        (lin (of_≡ same & a ✕ ln_2_near.1 & b & a) (reify atom) unfold follows in tt,
+         lin (of_≡ same & a ✕ ln_2_near.0 & b & a) (reify atom) unfold follows in tt) in
+    let moved = exp_moves _ _ d gap (lin tt (reify atom) unfold follows in tt) in
+    (small, above, ≤±_more _ _ _ moved (lin above (reify atom) unfold follows in tt))
+
+lift : (u v : ℚ) → Q.abs (Q.◌-◌ u v) ≤ℚ 112 // 1000000000 →
+    rat {R = ℝ} u - rat v ≤± rat (112 // 1000000000)
+lift u v h =
+    let delta = Q.◌-◌ u v in
+    let lo = Real.rat_mono _ _ (neg-≤-abs ℚ_algebra delta) in
+    let hi = Real.rat_mono _ _ (≤-abs ℚ_algebra delta) in
+    let bound = Real.rat_mono _ _ h in
+    let same = Real.rat-sub u v in
+    let negated : rat {R = ℝ} (Q.neg delta) ≡ neg (rat delta) = unfold operations ℚ_field in rat-neg ℝ delta in
+    (lin (lo & bound & of_≡ same & of_≡ negated) (reify atom) unfold follows in tt,
+     lin (hi & bound & of_≡ same) (reify atom) unfold follows in tt)
+
+pub accurate : (x : Float) → Good x → Q.𝟘 ≤ℚ val x → val x ≤ℚ Q.𝟙 →
+    let y = exp2 (rat (val x)) in
+    Good (polynomial x) × (rat (val (polynomial x)) - y ≤± rat (113 // 1000000000) * y)
+accurate x good l h =
+    let (valid, _, _, error) = rounding x good l h in
+    let (size, above, moved) = reduction (val x) l h in
+    let tail = truncation (val x *ℚ log_two) size in
+    let rounded = lift _ _ error in
+    (valid, (lin (rounded.0 & tail.1 & moved.0 & above) (reify atom) unfold follows in tt,
+            lin (rounded.1 & tail.0 & moved.1 & above) (reify atom) unfold follows in tt))
+
+abbrev pub ε : ℝ
+ε = rat (113 // 1000000000)
+
+abbrev pub unit : Float → Type 0
+unit x = Good x × (Q.𝟘 ≤ℚ val x) × (val x ≤ℚ Q.𝟙)
+
+pub fractional_bound : (x : Float) → unit x →
+    let y = exp2 (rat (val x)) in
+    Good (fractional x) × (rat (val (fractional x)) - y ≤± ε * y)
+unfolding val RattleFloats.Ieee.fits
+fractional_bound x (good, l, h) =
+    let one = lit 0x3ff0000000000000 in
+    let test : (le one x ≡ true) ⊎ (le one x ≡ false) = grind_qf in
+    elim test [
+      | inr lower ↦ rw lower (accurate x good l h)
+      | inl upper ↦
+        let at_least = (le_iff one x tt good.0).0 (rw upper tt) in
+        let equal : rat {R = ℝ} (val x) ≡ 𝟙 =
+            Real.≤_antisymm _ _ (Real.rat_mono _ _ h) (Real.rat_mono _ _ at_least) in
+        let exact = ap exp2 equal ∙ exp2-whole 1 in
+        rw upper ((tt, tt), lin (of_≡ exact) (reify atom) unfold follows in tt)
+    ]
+
+pub scaled : (x : Float) → unit x → (e : ℝ) →
+    let y = exp2 (e + rat (val x)) in
+    exp2 e * rat (val (fractional x)) - y ≤± ε * y
+scaled x X e =
+    let (_, near) = fractional_bound x X in
+    let positive = exp_nonneg (e * ln_2) in
+    let exact = of_≡ (exp2-add e (rat (val x))) in
+    (lin (exact & positive ✕ near.0) (reify atom) unfold follows in tt,
+     lin (exact & positive ✕ near.1) (reify atom) unfold follows in tt)
+
+pub size : (x : Float) → unit x →
+    (Q.𝟘 ≤ℚ val (fractional x)) × (val (fractional x) ≤ℚ Q.nat 2)
+    × (le (lit 0x3fefffffffffffff) x ≡ false → val (fractional x) ≤ℚ 1999999999 // 1000000000)
+unfolding val Q.computes
+size x (good, l, h) =
+    let one = lit 0x3ff0000000000000 in
+    let test : (le one x ≡ true) ⊎ (le one x ≡ false) = grind_qf in
+    elim test [
+      | inr lower ↦
+        let (_, a, b, _) = rounding x good l h in
+        rw lower (a, reals.Rational.RatLaws.≤_trans (val (polynomial x)) (1999999999 // 1000000000) (Q.nat 2) b tt, λ _. b)
+      | inl upper ↦
+        let large = (le_iff one x tt good.0).0 (rw upper tt) in
+        let pass = (le_iff (lit 0x3fefffffffffffff) x tt good.0).1
+            (reals.Rational.RatLaws.≤_trans (val (lit 0x3fefffffffffffff)) (val one) (val x) tt large) in
+        rw upper (tt, tt, λ fail. absurd (rw fail at pass))
+    ]

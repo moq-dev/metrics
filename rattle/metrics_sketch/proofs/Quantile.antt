@@ -1,0 +1,110 @@
+-- Real interpolation targets and scaling bounds before signed-run selection.
+from RattleGenerated.Prelude use ThisTarget, ℤ, true, false
+mod Quantile ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌≤◌ as ◌≤ₙ◌, ◌<◌ as ◌<ₙ◌
+from Rattle.metrics_sketch.crate.proofs.Bucket use z, width
+from Rattle.metrics_sketch.crate.proofs.MappingReal use Within
+from Rattle.metrics_sketch.crate.proofs.Scaling use normal as scaling_normal, power_bound, overflow, target as scaling_target, answer, half
+from Rattle.metrics_sketch.crate.proofs.Accuracy use unit, ε
+from Rattle.metrics_sketch.crate.proofs.Power use top, maximum
+from Rattle.metrics_sketch.specs use factor, interpolate, clamped, two
+from Rattle.core.specs.Numbers.Int use div_euclid, rem_euclid
+from Rattle.core.specs.Numbers.F64 use rounded as int_float
+from Rattle.core.specs.Numbers.Elementary.Functions use exp2
+from Rattle.core.specs.Numbers.Elementary.Models.Ops use ◌+◌ as ◌+Float◌, ◌/◌ as ◌/Float◌
+from Rattle.core.specs.Lemmas.Numbers.Elementary.Moves use exp2_mono
+from RattleFloats.Ieee use Float
+from RattleFloats.Value use val, IsFinite
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_field
+from reals.Field.CompleteField use rat, 𝟘, 𝟙, ◌≤±◌, ◌≤◌, ◌-◌, ◌*◌, ◌+◌
+from RattleFloats.Solve.Real use atom, follows, lin, ◌&◌, ◌✕◌
+from std.Path use ◌≡◌, sym, subst, refl
+from reals.Rational.Rat use ◌//◌
+from RattleIntegers.Integer use ltb_ℤ, pos
+
+abbrev pub ε_normal : ℝ
+ε_normal = rat (114 // 1000000000)
+
+abbrev pub target : ℤ → ℤ → ℝ → ℝ
+target scale index fraction = (z index + fraction) * width scale
+
+abbrev pub Closed : ℝ → ℝ → ℝ → ℝ → Type 0
+Closed lo hi error value = (lo - error ≤ value) × (value ≤ hi + error)
+
+pub target_interval : (scale index : ℤ) (fraction : ℝ) →
+    𝟘 ≤ width scale → 𝟘 ≤ fraction → fraction ≤ 𝟙 →
+    Closed (exp2 (z index * width scale)) (exp2 ((z index + 𝟙) * width scale)) 𝟘 (exp2 (target scale index fraction))
+target_interval scale index fraction positive nonnegative bounded =
+    let low : z index * width scale ≤ target scale index fraction =
+        lin (positive ✕ nonnegative) (reify atom) unfold follows in tt in
+    let between : 𝟘 ≤ 𝟙 - fraction = lin (nonnegative & bounded) (reify atom) unfold follows in tt in
+    let high : target scale index fraction ≤ (z index + 𝟙) * width scale =
+        lin (positive ✕ between) (reify atom) unfold follows in tt in
+    (lin (exp2_mono _ _ low) (reify atom) unfold follows in tt,
+     lin (exp2_mono _ _ high) (reify atom) unfold follows in tt)
+
+-- The runtime `two_to` path is the `Scaling` certificate.
+pub normal_two_to : (n : ℕ) → 52 ≤ₙ n → n <ₙ 2098 → (x : Float) → unit x →
+    top n x ≡ false → IsFinite (answer n x) ×
+    (rat (val (answer n x)) - scaling_target n x ≤± ε_normal * scaling_target n x)
+normal_two_to n low bound x X ok = scaling_normal n low bound x X ok
+
+pub subnormal_two_to : (n : ℕ) → n <ₙ 52 → n <ₙ 2098 → (x : Float) → unit x →
+    top n x ≡ false → IsFinite (answer n x) ×
+    (rat (val (answer n x)) - scaling_target n x ≤± ε * scaling_target n x + half)
+subnormal_two_to n low bound x X ok = power_bound n bound x X ok
+
+pub clamped_two_to : (n : ℕ) (x : Float) → top n x ≡ true →
+    answer n x ≡ maximum
+clamped_two_to n x = overflow n x
+
+-- Reduction identity for the nonnegative-scale interpolation branch.
+pub fine_operational : (index scale exponent : ℤ) (fraction x : Float) →
+    ltb_ℤ scale (pos 0) ≡ false →
+    exponent ≡ div_euclid index (factor scale) →
+    x ≡ (int_float (rem_euclid index (factor scale)) +Float clamped fraction) /Float
+        int_float (factor scale) →
+    interpolate index scale fraction ≡ two exponent x
+fine_operational index scale exponent fraction x branch quotient reduced =
+    rw (branch, quotient, reduced) refl
+
+-- Both interval lemmas require exact argument reduction. For rounded
+-- arguments, Reduction.fine and Reduction.coarse give only Close. Their
+-- error still needs to be carried through exp2 before applying scaling.
+pub normal_bucket_interval : (scale index : ℤ) (fraction : ℝ) (n : ℕ) (x : Float) (value : ℝ) →
+    𝟘 ≤ width scale → 𝟘 ≤ fraction → fraction ≤ 𝟙 →
+    52 ≤ₙ n → n <ₙ 2098 → unit x → top n x ≡ false →
+    value ≡ rat (val (answer n x)) →
+    scaling_target n x ≡ exp2 (target scale index fraction) →
+    Within (exp2 (z index * width scale))
+        (exp2 ((z index + 𝟙) * width scale))
+        (ε_normal * exp2 (target scale index fraction)) value
+normal_bucket_interval scale index fraction n x value positive fraction_nonnegative fraction_bounded n_low n_bound X ok same exact =
+    let (_, power) = normal_two_to n n_low n_bound x X ok in
+    let near_scaled : value - scaling_target n x ≤± ε_normal * scaling_target n x =
+        subst (λ w. w - scaling_target n x ≤± ε_normal * scaling_target n x) (sym same) power in
+    let near : value - exp2 (target scale index fraction) ≤± ε_normal * exp2 (target scale index fraction) =
+        subst (λ w. value - w ≤± ε_normal * w) exact near_scaled in
+    let interval = target_interval scale index fraction positive fraction_nonnegative fraction_bounded in
+    (lin (interval.0 & near.0) (reify atom) unfold follows in tt,
+     lin (interval.1 & near.1) (reify atom) unfold follows in tt)
+
+pub subnormal_bucket_interval : (scale index : ℤ) (fraction : ℝ) (n : ℕ) (x : Float) (value : ℝ) →
+    𝟘 ≤ width scale → 𝟘 ≤ fraction → fraction ≤ 𝟙 →
+    n <ₙ 52 → n <ₙ 2098 → unit x → top n x ≡ false →
+    value ≡ rat (val (answer n x)) →
+    scaling_target n x ≡ exp2 (target scale index fraction) →
+    Within (exp2 (z index * width scale))
+        (exp2 ((z index + 𝟙) * width scale))
+        (ε * exp2 (target scale index fraction) + half) value
+subnormal_bucket_interval scale index fraction n x value positive fraction_nonnegative fraction_bounded n_low n_bound X ok same exact =
+    let (_, power) = subnormal_two_to n n_low n_bound x X ok in
+    let near_scaled : value - scaling_target n x ≤± ε * scaling_target n x + half =
+        subst (λ w. w - scaling_target n x ≤± ε * scaling_target n x + half) (sym same) power in
+    let near : value - exp2 (target scale index fraction) ≤± ε * exp2 (target scale index fraction) + half =
+        subst (λ w. value - w ≤± ε * w + half) exact near_scaled in
+    let interval = target_interval scale index fraction positive fraction_nonnegative fraction_bounded in
+    (lin (interval.0 & near.0) (reify atom) unfold follows in tt,
+     lin (interval.1 & near.1) (reify atom) unfold follows in tt)

@@ -101,10 +101,14 @@ api.arena(() => {
 	observe(reset, 1, 2n);
 	assert.equal(optionHistogram.split(H.sub_delta(reset, previous)).tag, "None");
 
-	const imported = offset => H.from_runs(0, 160, finite(0), 0n,
-		types.Slice.make([BucketRun.make({offset, count: 1n})]), types.Slice.make([]),
-		1n, finite(tiny), optionFinite.make("None", {}), optionFinite.make("None", {}));
+	const imported = (offset, count = 1n) => H.from_runs(0, 160, finite(0), 0n,
+		types.Slice.make([BucketRun.make({offset, count})]), types.Slice.make([]),
+		count, finite(0), optionFinite.make("None", {}), optionFinite.make("None", {}));
 	assert.equal(quantile(some(optionHistogram, imported(-1075)), 0.5), tiny);
 	assert.equal(optionHistogram.split(imported(2147483647)).tag, "None");
+	// The last midpoint 1 - 2^-53 makes the exact power overflow.
+	const high = some(optionHistogram, imported(1023, 1n << 52n));
+	assert.equal(quantile(high, 1), Number.MAX_VALUE);
+	assert.ok(quantile(high, 0.5) < Number.MAX_VALUE);
 });
 console.log("metrics_sketch wasm32 contracts passed");

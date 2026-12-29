@@ -1,0 +1,71 @@
+from Rattle.metrics_sketch.specs.Mapping use factor
+from Rattle.core.specs.Numbers.Int use div_euclid, rem_euclid, saturated
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_signed, float_as_unsigned
+from Rattle.core.specs.Numbers.F64 use rounded
+from Rattle.core.specs.Numbers.Elementary.Models.Ops use ◌/◌, ◌-◌, to_whole
+from Rattle.core.specs.Numbers.F64.Plain use toward_negative
+from RattleIntegers.Integer use ◌*ℤ◌
+
+-- Binary64 model of the fractional power. The certificate in Polynomial
+-- must reduce to precisely this expression, including operand order.
+from Prim.Native.Nat use ℕ, ◌^◌, ◌*◌ as ◌*ℕ◌, ◌%◌
+from RattleIntegers.Integer use ℤ, pos, negsuc, positive_part, ltb_ℤ, eqb_ℤ, ◌+ℤ◌
+from Rattle.core.specs.Numbers.Elementary.Models.Ops use from_bits
+from Rattle.core.specs.Numbers.F64.Plain use least, greatest
+from std.Bool use ◌&&◌
+from Rattle.core.specs.Numbers.Elementary.Models.Ops use lit, ◌+◌, ◌*◌
+from RattleIeee.Compare use le
+from RattleIeee.Float use Float
+from std.Bool use cond
+
+abbrev pub horner : Float → Float
+horner x =
+    let c8 = lit 0x3eb624f2e522a19b in
+    let c7 = lit 0x3eeffcbb2028c9b6 in
+    let c6 = lit 0x3f24308e932b4076 in
+    let c5 = lit 0x3f55d87fe3840129 in
+    let c4 = lit 0x3f83b2ab6f7734a9 in
+    let c3 = lit 0x3fac6b08d751fc70 in
+    let c2 = lit 0x3fcebfbdff6247df in
+    let c1 = lit 0x3fe62e42feffbb3c in
+    lit 0x3ff0000000000000 + x * (c1 + x * (c2 + x * (c3 + x * (c4 + x * (c5 + x * (c6 + x * (c7 + x * c8)))))))
+
+abbrev pub fractional : Float → Float
+fractional x = cond (le (lit 0x3ff0000000000000) x) (lit 0x4000000000000000) (horner x)
+
+abbrev pub power : ℤ → ℕ
+power e = cond (ltb_ℤ e (negsuc 1021))
+    (1 *ℕ 2 ^ positive_part (e +ℤ pos 1074) % 2 ^ 64)
+    (positive_part (e +ℤ pos 1023) *ℕ 2 ^ 52 % 2 ^ 64)
+
+abbrev pub clamp : Float → Float
+clamp y = least y (lit 0x7fefffffffffffff)
+
+abbrev pub two : ℤ → Float → Float
+two e x = cond (ltb_ℤ e (negsuc 1073)) (lit 1)
+    (cond (ltb_ℤ (pos 1023) e) (lit 0x7fefffffffffffff)
+    (cond (eqb_ℤ e (pos 1023) && le (lit 0x3fefffffffffffff) x)
+        (lit 0x7fefffffffffffff) (clamp (from_bits (power e) * fractional x))))
+
+
+-- The same endpoint clamp used by `bucket_value_at` before reduction.
+abbrev pub clamped : Float → Float
+clamped x = least (greatest x (lit 0x0000000000000000)) (lit 0x3ff0000000000000)
+
+abbrev pub fine : (i d : ℤ) → Float → Float
+fine i d f = two (div_euclid i d) ((rounded (rem_euclid i d) + f) / rounded d)
+
+abbrev pub coarse : (i d : ℤ) → Float → Float
+coarse i d f =
+    let scaled = f * rounded d in
+    let carry = float_as_signed 32 scaled in
+    two (saturated 32 (saturated 32 (i *ℤ d) +ℤ carry)) (scaled - rounded carry)
+
+abbrev pub interpolate : (i s : ℤ) → Float → Float
+interpolate i s f = cond (ltb_ℤ s (pos 0)) (coarse i (factor s) (clamped f)) (fine i (factor s) (clamped f))
+
+abbrev pub midpoint : ℕ → ℕ → Float
+midpoint w c = (rounded (pos w) + lit 0x3fe0000000000000) / rounded (pos c)
+
+abbrev pub rank : Float → ℕ → ℕ
+rank q last = float_as_unsigned 64 (to_whole toward_negative (q * rounded (pos last)))

@@ -24,8 +24,8 @@ Non-goals: changing public wire/track byte formats, breaking public Rust/WASM AP
 
 ## Related
 
-- [Prove metrics_sketch real-number bucket mapping and quantile error bounds](/quest/m0/sketch-real-analysis-and-error-proofs.md) - builds on `no_more` in `metrics_sketch::mapping`
 - [Reshape metrics_ring with pooled overflow, string interning, unified histograms, and O(1) live hooks](/quest/m1/ring-reshape-and-live-hooks.md) - preserves `no_more` on read and lookup paths
+- [Prove metrics_sketch real-analysis and quantile error bounds](/quest/m0/sketch-real-analysis-and-error-proofs.md) - tracks the remaining interpolation, quantile, and overflow composition proofs
 
 ## Hosts
 

@@ -1,0 +1,79 @@
+-- The binary64 multiply by a power of two costs at most one half of a
+-- subnormal unit. Above the normal threshold we absorb this term in ε.
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌, ◌≤◌ as ◌≤ℕ◌
+from Rattle.metrics_sketch.crate.proofs.Accuracy use ε, scaled, fractional_bound, unit
+from Rattle.metrics_sketch.crate.proofs.Power use binade, top, product, rounded, exact, exponent, maximum
+from Rattle.metrics_sketch.specs.Interpolation use fractional, two
+from Rattle.core.specs.Numbers.Elementary.Models.Ops use lit
+from Rattle.core.specs.Lemmas.Numbers.Elementary.Moves use exp2-add, exp2-whole, exp2_mono
+from Rattle.core.specs.Numbers.Elementary.Functions use exp2
+from RattleFloats.Ieee use Float, binary64, le
+from RattleFloats.Value use IsFinite, val, fl, largest, underflow_error
+from RattleFloats.Proofs.FloatOps use le_iff
+from RattleFloats.Proofs.Rounding use step_mono
+from RattleFloats.Proofs.Scaling use fl_error_scaled
+use RattleFloats.Proofs.Real as Real
+from RattleFloats.Solve.Real use atom, follows, lin, multiple, of_≡, ◌&◌, ◌✕◌
+from RattleIntegers.Integer use ℤ, difference, pos, negsuc, ltb_ℤ, eqb_ℤ, ◌≤ℤ◌, ◌+ℤ◌, positive_part
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_field
+from reals.Field.CompleteField use rat, whole, 𝟙, ◌+◌, ◌-◌, ◌*◌, ◌≤◌, ◌≤±◌
+use reals.Rational.Rat as Q
+from reals.Rational.Rat use ◌//◌, ◌*◌ as ◌*ℚ◌
+use reals.Rational.RatLaws as L
+from std.Bool use Bool, true, false
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub target : ℕ → Float → ℝ
+target n x = exp2 (exponent n + rat (val x))
+
+abbrev pub answer : ℕ → Float → Float
+answer n x = two (difference n 1074) x
+
+abbrev pub half : ℝ
+half = rat (1 // (2 ^ 1075))
+
+-- The branch tests are those of two_to, including the exceptional top
+-- binade where rounding the polynomial down could hide a real overflow.
+value : (n : ℕ) → n < 2098 → (x : Float) → top n x ≡ false → answer n x ≡ product n x
+value n bound x ok =
+    let low : ltb_ℤ (difference n 1074) (negsuc 1073) ≡ false = grind_qf in
+    let high : ltb_ℤ (pos 1023) (difference n 1074) ≡ false = grind_qf in
+    rw (low, high, ok) refl
+
+pub overflow : (n : ℕ) → (x : Float) → top n x ≡ true → answer n x ≡ maximum
+overflow n x h =
+    let last : n ≡ 2097 = grind_qf in
+    let at_end : le (lit 0x3fefffffffffffff) x ≡ true = rw last at h in
+    rw (last, at_end) refl
+
+pub power_bound : (n : ℕ) → n < 2098 → (x : Float) → unit x → top n x ≡ false →
+    IsFinite (answer n x) × (rat (val (answer n x)) - target n x ≤± ε * target n x + half)
+power_bound n bound x X ok =
+    let (finite, r) = rounded n bound x X ok in
+    let (good, _) = fractional_bound x X in
+    let p = binade n *ℚ val (fractional x) in
+    let z = underflow_error binary64 in
+    let a = fl_error_scaled binary64 (fractional x) n 1074 good.1 good.0 in
+    let b = rw (L.mul_comm (val (fractional x)) (binade n)) at a in
+    let u = Real.rat_mono _ _ b.0 in
+    let v = Real.rat_mono _ _ b.1 in
+    let same = of_≡ (ap (rat {R = ℝ}) r) in
+    let factor = of_≡ (Real.rat-mul (binade n) (val (fractional x)) ∙
+        ap (λ t. t * rat (val (fractional x))) (exact n)) in
+    let near = scaled x X (exponent n) in
+    rw (value n bound x ok) (finite,
+        (lin (same & factor & near.0 & v & of_≡ (Real.rat-add (fl binary64 p) z)) (reify atom) unfold follows in tt,
+         lin (same & factor & near.1 & u & of_≡ (Real.rat-add p z)) (reify atom) unfold follows in tt))
+
+pub normal : (n : ℕ) → 52 ≤ℕ n → n < 2098 → (x : Float) → unit x → top n x ≡ false →
+    IsFinite (answer n x) × (rat (val (answer n x)) - target n x ≤± rat (114 // 1000000000) * target n x)
+normal n low bound x X ok =
+    let (valid, near) = power_bound n bound x X ok in
+    let a = Real.rat_mono _ _ (step_mono binary64 52 n low) in
+    let b = exp2_mono (exponent n) (exponent n + rat (val x))
+        (lin (Real.rat_nonneg _ X.1) (reify atom) unfold follows in tt) in
+    (valid, (lin (a & of_≡ (exact n) & b & near.0) (reify atom) unfold follows in tt,
+            lin (a & of_≡ (exact n) & b & near.1) (reify atom) unfold follows in tt))
+

@@ -1,0 +1,207 @@
+-- IEEE patterns in increasing magnitude order, including the binade
+-- with a zero exponent field and no implicit leading digit.
+from RattleGenerated.Prelude use ThisTarget
+mod Magnitude ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, log2, suc, ◌^◌, ◌%◌, ◌/◌, ◌*◌ as ◌*ₙ◌, ◌+◌ as ◌+ₙ◌, ◌-◌ as ◌-ₙ◌, ◌≤◌ as ◌≤ₙ◌, ◌<◌ as ◌<ₙ◌
+from Rattle.core.specs.Numbers.F64 use from_bits
+from RattleFloats.Ieee use Float, binary64, odd
+from RattleFloats.Value use val
+from RattleFloats.Proofs.Patterns use of_bits_normal, steps
+from RattleFloats.Proofs.FloatOps use HasVal-of_HasValue
+from RattleFloats.Proofs.Fractions use nat-mul-//
+from RattleSep.Proofs.Ieee.Exact use odd_sign
+from Rattle.metrics_sketch.specs.Mapping use exponent, mantissa, shift, clamp, raw, boundary
+from Rattle.metrics_sketch.crate.proofs.Bucket use z, normalized, add, InBucket, raw_interval, width, width_lower, le
+from Rattle.metrics_sketch.crate.proofs.Edges use mono, whole_mul, whole_add, significand
+use Rattle.metrics_sketch.crate.proofs.Power as P
+from Rattle.core.specs.Lemmas.Numbers.Elementary.Moves use exp2-add, exp2-whole, exp2_mono
+from Rattle.core.specs.Numbers.Elementary.Functions use exp2
+from RattleFloats.Proofs.Real use rat-mul
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_field
+from reals.Field.CompleteField use rat, whole, 𝟘, 𝟙, ◌*◌, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from reals.Field.FieldLaws use not-≤_of_<, <_of_gap
+from RattleFloats.Solve.Real use atom, follows, lin, of_≡, multiple, to_≡, ◌&◌, ◌✕◌
+from RattleIntegers.Integer use ℤ, pos, negsuc, ◌-ℤ◌, ◌+ℤ◌, ◌≤ℤ◌
+from native.Bits use log2_self-le, lt-log2_self, two-pow-le-two-pow, two-pow-pos, mul-two-pow-lt-two-pow
+from native.Nat use mul-le-mul_right, pow-add
+from native.Bool use ltb, leb
+from std.Bool use false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, ◌≡◌, refl, sym, ◌∙◌
+
+
+from reals.Rational.Rat use ◌//◌
+from native.Nat use mul-lt-mul_of_pos_right, mul-le-mul_left, pow-suc
+from reals.Field.FieldLaws use rat-pos, ≤_of_<
+use reals.Rational.Rat as Q
+
+abbrev pub real : ℕ → ℝ
+real b = rat (val (from_bits b))
+
+sub : (b : ℕ) → b <ₙ 2 ^ 52 → val (from_bits b) ≡ steps b 0
+sub b h =
+    let sign : leb (2 ^ 63) b ≡ false = grind_qf in
+    let field : b % 2 ^ 63 / 2 ^ 52 ≡ 0 = omega in
+    let digits : b % 2 ^ 52 ≡ b = omega in
+    let eq : from_bits b ≡ odd 53 false b 0 1074 = rw (sign, field, digits) refl in
+    let (_, v) = HasVal-of_HasValue _ _ _ _ (two-pow-pos 1074) (odd_sign 53 false b 0 1074) in
+    ap val eq ∙ v ∙ sym (nat-mul-// b _ _)
+
+normal : (b : ℕ) → 2 ^ 52 ≤ₙ b → b ≤ₙ 9218868437227405311 →
+    val (from_bits b) ≡ steps (2 ^ 52 +ₙ b % 2 ^ 52) (b / 2 ^ 52 -ₙ 1)
+normal b l h =
+    let k = b / 2 ^ 52 -ₙ 1 in
+    let n = 2 ^ 52 +ₙ b % 2 ^ 52 in
+    let eq : b ≡ k *ₙ 2 ^ 52 +ₙ n = omega in
+    ap (λ t. val (from_bits t)) eq ∙ (of_bits_normal k n omega omega omega).1
+
+pub shift_exp : (e : ℤ) (n k : ℕ) → e +ℤ pos n ≡ pos k →
+    z e + whole n ≡ whole k
+shift_exp e n k h = sym (add e n) ∙ ap z h ∙ to_≡ (lin tt (reify atom) unfold follows in tt)
+
+decode : (b : ℕ) → 0 <ₙ b → b ≤ₙ 9218868437227405311 → real b ≡ normalized b
+decode b l h =
+    let e = exponent b in
+    let cases : (b <ₙ 2 ^ 52) ⊎ (2 ^ 52 ≤ₙ b) = omega in
+    elim cases [
+      | inr above ↦
+        let k = b / 2 ^ 52 -ₙ 1 in
+        let n = 2 ^ 52 +ₙ b % 2 ^ 52 in
+        let m : mantissa b ≡ b % 2 ^ 52 = grind_qf only above in
+        let ex = shift_exp e 1022 k (grind_qf only above) in
+        let eq : z e ≡ P.exponent k + whole 52 = to_≡ (lin (of_≡ ex) (reify atom) unfold follows in tt) in
+        let scale = ap exp2 eq ∙ exp2-add _ _ ∙ ap (λ t. exp2 (P.exponent k) * t) (exp2-whole 52) in
+        let v = ap (rat {R = ℝ}) (normal b above h) ∙ rat-mul _ _ in
+        rw m (to_≡ (lin (of_≡ v & multiple (whole n) (of_≡ (P.exact k)) & multiple (whole n) (of_≡ scale))
+            (reify atom) unfold follows in tt))
+      | inl small ↦
+        let a = log2 b in
+        let d = shift b in
+        let limit : a <ₙ 52 = grind_qf only (log2_self-le b l, small, two-pow-le-two-pow 52 a) in
+        let low = mul-le-mul_right (2 ^ d) (log2_self-le b l) in
+        let fit = mul-two-pow-lt-two-pow (suc a) d 53 b (lt-log2_self b) (omega only limit) in
+        let sum : a +ₙ d ≡ 52 = omega only limit in
+        let scale : 2 ^ a *ₙ 2 ^ d ≡ 2 ^ 52 = sym (pow-add 2 a d) ∙ ap (λ i. 2 ^ i) sum in
+        let m : 2 ^ 52 +ₙ mantissa b ≡ b *ₙ 2 ^ d = grind_qf only (small, low, scale, fit) in
+        let ex = shift_exp e (1022 +ₙ d) 0 (grind_qf only small) in
+        let eq : z e + whole d ≡ P.exponent 0 + whole 52 =
+            to_≡ (lin (of_≡ ex & of_≡ (whole_add 1022 d)) (reify atom) unfold follows in tt) in
+        let move = sym (exp2-add (z e) (whole d)) ∙ ap exp2 eq ∙ exp2-add _ _ in
+        let v = ap (rat {R = ℝ}) (sub b small) ∙ rat-mul _ _ in
+        rw m (to_≡ (lin (of_≡ v & multiple (whole b) (of_≡ (P.exact 0)) & multiple (whole b) (of_≡ move)
+            & multiple (whole b * exp2 (z e)) (of_≡ (exp2-whole d))
+            & multiple (whole b * exp2 (P.exponent 0)) (of_≡ (exp2-whole 52))
+            & multiple (exp2 (z e)) (of_≡ (whole_mul b (2 ^ d)))) (reify atom) unfold follows in tt))
+    ]
+
+pub bucket_index : (bits : ℕ) (s : ℤ) → 0 <ₙ bits % 2 ^ 63 → bits % 2 ^ 63 ≤ₙ 9218868437227405311 →
+    let b = bits % 2 ^ 63 in InBucket (clamp s) (raw b (clamp s)) (real b)
+bucket_index bits s l h =
+    let b = bits % 2 ^ 63 in
+    rw (decode b l h) (raw_interval b (clamp s) l h grind_qf grind_qf)
+
+-- For a nonzero, non-maximal threshold, `boundary` names the bucket of
+-- the next representable magnitude. The zero and maximal sentinels stay
+-- explicit in the operational definition.
+pub successor_bucket : (bits : ℕ) (s : ℤ) → 0 <ₙ bits → bits <ₙ 9218868437227405311 →
+    negsuc 3 ≤ℤ s → s ≤ℤ pos 20 →
+    InBucket (clamp s) (boundary bits s) (real (bits +ₙ 1))
+successor_bucket bits s positive below sl sh =
+    let next : bits +ₙ 1 ≤ₙ 9218868437227405311 = omega only below in
+    let below_sign : bits <ₙ 2 ^ 63 = omega only below in
+    let bmod : bits % 2 ^ 63 ≡ bits = omega only below_sign in
+    let map : boundary bits s ≡ raw (bits +ₙ 1) (clamp s) =
+        rw bmod (grind_qf only (positive, below, bmod)) in
+    let next_positive : 0 <ₙ bits +ₙ 1 = omega only positive in
+    let got = raw_interval (bits +ₙ 1) (clamp s)
+        next_positive next (grind_qf only sl) (grind_qf only sh) in
+    let decoded = decode (bits +ₙ 1) next_positive next in
+    rw (map, decoded) got
+
+pub nonnegative : (s : ℤ) → 𝟘 ≤ width s
+nonnegative (pos n) = lin (width_lower n) (reify atom) unfold follows in tt
+nonnegative (negsuc n) = mono 0 _ omega
+
+-- Compare the counts of least subnormal units, including carries.
+abbrev digits : ℕ → ℕ
+digits b = b -ₙ (b / 2 ^ 52 -ₙ 1) *ₙ 2 ^ 52
+
+abbrev units : ℕ → ℕ
+units b = digits b *ₙ 2 ^ (b / 2 ^ 52 -ₙ 1)
+
+counted : (b : ℕ) → b ≤ₙ 9218868437227405311 →
+    real b ≡ whole (units b) * rat (1 // (2 ^ 1074))
+counted b h =
+    let k = b / 2 ^ 52 -ₙ 1 in
+    let cases : (b <ₙ 2 ^ 52) ⊎ (2 ^ 52 ≤ₙ b) = omega in
+    let e : val (from_bits b) ≡ steps (digits b) k = elim cases [
+      | inl l ↦
+        let d : digits b ≡ b = omega in
+        let a : k ≡ 0 = omega in
+        rw (d, a) (sub b l)
+      | inr l ↦
+        let d : digits b ≡ 2 ^ 52 +ₙ b % 2 ^ 52 = omega in
+        rw d (normal b l h)
+    ] in
+    let same : units b *ₙ 1 ≡ units b = omega in
+    ap rat (e ∙ nat-mul-// _ _ _ ∙ ap (λ n. n // (2 ^ 1074)) (sym same)
+        ∙ sym (nat-mul-// (units b) 1 (2 ^ 1074))) ∙ rat-mul _ _
+
+increasing : (a b : ℕ) → a <ₙ b → b ≤ₙ 9218868437227405311 → real a < real b
+
+increasing a b order h =
+    let i = a / 2 ^ 52 -ₙ 1 in
+    let j = b / 2 ^ 52 -ₙ 1 in
+    let cases : (i ≡ j) ⊎ (i <ₙ j) = omega in
+    let count : units a <ₙ units b = elim cases [
+      | inl same ↦ rw same (mul-lt-mul_of_pos_right (omega only (order, same)) (two-pow-pos j))
+      | inr next ↦
+        let low = mul-lt-mul_of_pos_right {m = digits a} {n = 2 ^ 53} (omega) (two-pow-pos i) in
+        let mid = mul-le-mul_left (2 ^ 52) (two-pow-le-two-pow (suc i) j next) in
+        let large : 2 ^ 52 ≤ₙ digits b = omega only next in
+        let high = mul-le-mul_right (2 ^ j) large in
+        omega only (low, mid, high, pow-suc 2 i)
+    ] in
+    let shift = mono (units a +ₙ 1) (units b) (omega only count) in
+    <_of_gap _ _ (rat (1 // (2 ^ 1074))) (unfold Q.computes in rat-pos ℝ _ (λ x. x))
+        (lin (shift & of_≡ (whole_add (units a) 1) & of_≡ (counted a omega) & of_≡ (counted b h))
+            (reify atom) unfold follows in tt)
+
+ordered : (s a b : ℤ) (x y : ℝ) → InBucket s a x → InBucket s b y → x ≤ y → a ≤ℤ b
+ordered s a b x y here there order =
+    let cases : (a ≤ℤ b) ⊎ (b +ℤ pos 1 ≤ℤ a) = grind_qf in
+    elim cases [
+      | inl ok ↦ ok
+      | inr wrong ↦
+        let gap : z b + 𝟙 ≤ z a = lin (le _ _ wrong & of_≡ (add b 1)) (reify atom) unfold follows in tt in
+        let beyond = exp2_mono ((z b + 𝟙) * width s) (z a * width s)
+            (lin (gap ✕ nonnegative s) (reify atom) unfold follows in tt) in
+        absurd (not-≤_of_< _ _ here.0 (lin (order & there.1 & beyond) (reify atom) unfold follows in tt))
+    ]
+
+nondecreasing : (a b : ℕ) → a ≤ₙ b → b ≤ₙ 9218868437227405311 → real a ≤ real b
+nondecreasing a b ord hi =
+    let cases : (a ≡ b) ⊎ (a <ₙ b) = omega in
+    elim cases [
+      | inl same ↦ lin (of_≡ (ap real same)) (reify atom) unfold follows in tt
+      | inr lt ↦ ≤_of_< _ _ (increasing a b lt hi)
+    ]
+
+pub first : (b : ℕ) (s : ℤ) → 0 <ₙ b → b <ₙ 9218868437227405311 →
+    negsuc 3 ≤ℤ s → s ≤ℤ pos 20 →
+    (real b < real (b +ₙ 1)) × InBucket (clamp s) (boundary b s) (real (b +ₙ 1))
+    × ((t : ℕ) (k : ℤ) → t ≤ₙ 9218868437227405311 → real b < real t →
+        InBucket (clamp s) k (real t) → boundary b s ≤ℤ k)
+first b s low hi sl sh =
+    let next = successor_bucket b s low hi sl sh in
+    (increasing b (b +ₙ 1) omega omega, next, λ t k limit above there.
+        let cases : (t ≤ₙ b) ⊎ (b +ₙ 1 ≤ₙ t) = omega in
+        elim cases [
+          | inl small ↦ absurd (not-≤_of_< _ _ above (nondecreasing t b small omega))
+          | inr large ↦ ordered _ _ _ _ _ next there (nondecreasing _ _ large limit)
+        ])
+
+pub sentinels : (s : ℤ) → (boundary 0 s ≡ negsuc 2147483647) × (boundary 9218868437227405311 s ≡ pos 2147483647)
+sentinels s = (refl, refl)

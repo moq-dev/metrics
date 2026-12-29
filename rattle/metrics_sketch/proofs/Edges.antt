@@ -1,0 +1,142 @@
+-- On the finest grid the rounded fixed-point comparisons have to
+-- distinguish binary64 significands from all 2^20 - 1 interior edges.
+-- Walk the edges in order using a 128-bit approximation of exp2(2^-20).
+from Prim.Native.Nat use ℕ, zero, suc, ◌<◌, ◌≤◌ as ◌≤ℕ◌, ◌^◌, ◌*◌ as ◌*ℕ◌, ◌%◌, ◌/◌
+from native.Bool use leb
+from Prim.Native.Nat use ◌+◌ as ◌+ℕ◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Bool use Bool, ◌&&◌, true
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from Rattle.core.specs.Lemmas.Numbers.Elementary.LogConstants use ln_2_near
+from Rattle.core.specs.Lemmas.Numbers.Elementary.Moves use exp2-add, exp2-whole, exp2_mono
+from Rattle.core.specs.Numbers.Elementary.Functions use exp2, ln_2
+from RattleFloats.Proofs.Real use rat_mono, rat-mul, rat-add
+from RattleFloats.Solve.Real use atom, follows, lin, of_≡, multiple, to_≡, ◌&◌, ◌✕◌
+from reals.Analysis.Exp use exp, exp_remainder, exp_mono
+from reals.Analysis.Series use Past, divided, factorial, partial
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_archimedean, ℝ_complete, ℝ_field
+from reals.Field.CompleteField use rat, whole, 𝟘, 𝟙, ◌*◌, ◌+◌, ◌-◌, ◌≤±◌, ◌≤◌
+from reals.Field.Sum use sum
+use reals.Rational.Rat as Q
+from reals.Rational.Rat use ◌//◌
+from reals.Rational.RatLaws use nat_mono, nat-mul, nat-add
+
+abbrev ratio : ℕ
+ratio = 340282591860133317712432962519222523747
+
+abbrev step : ℕ → ℕ
+step a = a *ℕ ratio / 2 ^ 128
+
+abbrev clear : ℕ → Bool
+clear a = leb (2 ^ 49) (a % 2 ^ 76) && leb (a % 2 ^ 76) 75557863162964369997824
+
+unfoldable scan : ℕ → ℕ → Bool
+scan zero a = true
+scan (suc k) a = clear (step a) && scan k (step a)
+
+checked : scan 1048575 (2 ^ 128) ≡ true
+unfolding scan
+checked = refl
+
+abbrev pub edge : ℕ → ℝ
+edge i = exp2 (whole i * rat (1 // 1048576))
+
+abbrev approx : ℕ → ℝ
+approx a = whole a * rat (1 // (2 ^ 128))
+
+growth : exp2 (rat (1 // 1048576)) - approx ratio ≤± rat (2 // (2 ^ 128))
+unfolding partial sum factorial divided
+growth =
+    let m : ℝ = rat (1 // 1000000) in
+    let l : ℝ = rat (693147180559945309417232121458176568 // 1048576000000000000000000000000000000000000) in
+    let h : ℝ = rat (693147180559945309417232121458176569 // 1048576000000000000000000000000000000000000) in
+    let past : Past m 7 = lin tt (reify atom) unfold follows in tt in
+    let below = exp_mono l (rat (1 // 1048576) * ln_2) (lin ln_2_near.0 (reify atom) unfold follows in tt) in
+    let above = exp_mono (rat (1 // 1048576) * ln_2) h (lin ln_2_near.1 (reify atom) unfold follows in tt) in
+    let a = exp_remainder 7 l m (lin tt (reify atom) unfold follows in tt) past in
+    let b = exp_remainder 7 h m (lin tt (reify atom) unfold follows in tt) past in
+    (lin (below & a.0) (reify atom) unfold follows in tt,
+     lin (above & b.1) (reify atom) unfold follows in tt)
+
+-- The per-step error includes one integer floor. The coefficient of the
+-- previous error is less than 1 + 0.7 / 2^20, so 2^-118 per step suffices.
+abbrev near : ℕ → ℕ → Type 0
+near i a = edge i - approx a ≤± whole i * rat (1 // (2 ^ 118))
+
+pub whole_add : (i j : ℕ) → whole {R = ℝ} (i +ℕ j) ≡ whole i + whole j
+whole_add i j = ap rat (nat-add i j) ∙ rat-add _ _
+
+pub whole_mul : (i j : ℕ) → whole {R = ℝ} (i *ℕ j) ≡ whole i * whole j
+whole_mul i j = ap rat (nat-mul i j) ∙ rat-mul _ _
+
+pub mono : (i j : ℕ) → i ≤ℕ j → whole {R = ℝ} i ≤ whole j
+mono i j h = rat_mono _ _ (nat_mono i j h)
+
+pub at_least_one : (i : ℕ) → 𝟙 ≤ edge i
+at_least_one i =
+    let h = exp2_mono (whole 0) (whole i * rat (1 // 1048576))
+        (lin (mono 0 i omega) (reify atom) unfold follows in tt) in
+    lin (h & of_≡ (exp2-whole 0)) (reify atom) unfold follows in tt
+
+advance : (i a : ℕ) → i < 1048576 → near i a → near (suc i) (step a)
+advance i a bound old =
+    let upper = mono i 1048576 (omega only bound) in
+    let limit = exp2_mono (whole i * rat (1 // 1048576)) (whole 1)
+        (lin upper (reify atom) unfold follows in tt) in
+    let small : edge i ≤ whole 2 = lin (limit & of_≡ (exp2-whole 1)) (reify atom) unfold follows in tt in
+    let pos : 𝟘 ≤ edge i = lin (at_least_one i) (reify atom) unfold follows in tt in
+    let succ : suc i ≡ i +ℕ 1 = omega in
+    let next : whole {R = ℝ} (suc i) ≡ whole i + 𝟙 =
+        ap (whole {R = ℝ}) succ ∙ whole_add i 1 in
+    let shift : whole {R = ℝ} (suc i) * rat (1 // 1048576)
+            ≡ whole i * rat (1 // 1048576) + rat (1 // 1048576) =
+        to_≡ (lin (of_≡ next) (reify atom) unfold follows in tt) in
+    let move = of_≡ (ap exp2 shift ∙ exp2-add _ _) in
+    let lo = mono (step a *ℕ 2 ^ 128) (a *ℕ ratio) omega in
+    let hi = mono (a *ℕ ratio) (step a *ℕ 2 ^ 128 +ℕ 2 ^ 128) omega in
+    let fact = of_≡ (whole_mul a ratio) & of_≡ (whole_mul (step a) (2 ^ 128)) in
+    let add = of_≡ (whole_add (step a *ℕ 2 ^ 128) (2 ^ 128)) in
+    (lin (move & pos ✕ growth.0 & small & old.0 & upper & of_≡ next & fact & lo) (reify atom) unfold follows in tt,
+     lin (move & pos ✕ growth.1 & small & old.1 & upper & of_≡ next & fact & hi & add) (reify atom) unfold follows in tt)
+
+walk : (i a k j : ℕ) → near i a → scan k a ≡ true → i < j → j ≤ℕ i +ℕ k → j < 1048576 →
+    (v : ℕ) × (clear v ≡ true) × near j v
+unfolding scan
+walk i a zero j h ok low high bound = absurd omega
+walk i a (suc k) j h ok low high bound =
+    let at_next = advance i a (omega only (low, bound)) h in
+    let pass : clear (step a) ≡ true = grind_qf in
+    let tail : scan k (step a) ≡ true = grind_qf in
+    let cases : (j ≡ suc i) ⊎ (suc i < j) = omega in
+    elim cases [
+      | inl first ↦ rw first (step a, pass, at_next)
+      | inr later ↦ walk (suc i) (step a) k j at_next tail later omega bound
+    ]
+
+-- Every 53-bit input is separated from each interior boundary by a
+-- margin larger than the fixed-point loop's cumulative error.
+abbrev pub margin : ℝ
+margin = rat (1 // (2 ^ 80))
+
+abbrev pub significand : ℕ → ℝ
+significand m = whole m * rat (1 // (2 ^ 52))
+
+pub separate : (i m : ℕ) → 0 < i → i < 1048576 →
+    (edge i + margin ≤ significand m) ⊎ (significand m + margin ≤ edge i)
+separate i m l h =
+    let start : near 0 (2 ^ 128) =
+        let z : whole {R = ℝ} 0 * rat (1 // 1048576) ≡ whole 0 =
+            to_≡ (lin tt (reify atom) unfold follows in tt) in
+        lin (of_≡ (ap exp2 z ∙ exp2-whole 0)) (reify atom) unfold follows in tt in
+    let (v, clear_v, close) = walk 0 (2 ^ 128) 1048575 i start checked l omega h in
+    let possible : (v +ℕ 2 ^ 49 ≤ℕ m *ℕ 2 ^ 76) ⊎ (m *ℕ 2 ^ 76 +ℕ 2 ^ 49 ≤ℕ v) =
+        grind_qf only clear_v in
+    let bound = mono i 1048576 (omega only h) in
+    let scale = of_≡ (whole_mul m (2 ^ 76)) in
+    elim possible [
+      | inl above ↦ inl (lin (mono _ _ above & scale & of_≡ (whole_add v (2 ^ 49)) & bound & close.1)
+            (reify atom) unfold follows in tt)
+      | inr below ↦ inr (lin (mono _ _ below & scale & of_≡ (whole_add (m *ℕ 2 ^ 76) (2 ^ 49)) & bound & close.0)
+            (reify atom) unfold follows in tt)
+    ]

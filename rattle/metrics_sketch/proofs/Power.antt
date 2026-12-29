@@ -1,0 +1,126 @@
+from RattleFloats.Proofs.Rounding use fl_mono, step_mono
+from RattleFloats.Proofs.Exact use fl-val
+-- Number the binary64 binades from -1074 to 1023, including single-bit subnormals.
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from Rattle.metrics_sketch.crate.proofs.Accuracy use ε, size, scaled, fractional_bound, unit
+from Rattle.metrics_sketch.specs.Interpolation use power, fractional, two, clamp
+from Rattle.core.specs.Numbers.Elementary.Models.Ops use from_bits, lit
+from Rattle.core.specs.Lemmas.Numbers.Elementary.Moves use exp2-add, exp2-whole, exp2-neg-whole, exp2_mono
+from Rattle.core.specs.Numbers.Elementary.Functions use exp2
+from RattleFloats.Ieee use Float, binary64, finite, lt, le, mul
+from RattleFloats.Value use IsFinite, val, fl, largest, underflow_error
+from RattleFloats.Proofs.FloatOps use InRange, mul_val, lt_iff, le_iff
+from RattleFloats.Proofs.Scaling use fl_error_scaled
+use RattleFloats.Proofs.Real as Real
+from RattleFloats.Solve.Rat use atom, follows, lin, multiple, ◌&◌, ◌✕◌
+use RattleFloats.Solve.Real as S
+from RattleIntegers.Integer use ℤ, difference, pos, negsuc, ltb_ℤ, eqb_ℤ, ◌≤ℤ◌, ◌+ℤ◌, positive_part
+from native.Bool use of_all_below
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_field
+use reals.Field.CompleteField as R
+from reals.Field.CompleteField use rat, whole
+from reals.Rational.Dec use T
+use reals.Rational.Rat as Q
+from reals.Rational.Rat use ℚ, 𝟘, ◌//◌, ◌*◌, ◌≤◌, ◌+◌
+use reals.Rational.RatLaws as L
+from std.Bool use Bool, true, false, ◌&&◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub binade : ℕ → ℚ
+binade n = (2 ^ n) // (2 ^ 1074)
+
+abbrev base : ℕ → Float
+base n = from_bits (power (difference n 1074))
+
+abbrev test : ℕ → Bool
+test n = finite (base n) && Q.leb (val (base n)) (binade n) && Q.leb (binade n) (val (base n))
+
+table : (n : ℕ) → n < 2098 → test n ≡ true
+unfolding val Q.computes
+table = of_all_below 2098 test refl
+
+split : (a b c : Bool) → (a && b && c) ≡ true → T a × T b × T c
+split true true true _ = (tt, tt, tt)
+split true true false h = absurd (grind_qf)
+split true false _ h = absurd (grind_qf)
+split false _ _ h = absurd (grind_qf)
+
+bits : (n : ℕ) → n < 2098 → IsFinite (base n) × (val (base n) ≡ binade n)
+bits n h =
+    let (ok, a, b) = split _ _ _ (table n h) in
+    (ok, L.≤_antisymm _ _ (L.leb→≤ _ _ a) (L.leb→≤ _ _ b))
+
+abbrev pub exponent : ℕ → ℝ
+exponent n = R.◌+◌ (whole n) (R.neg (whole 1074))
+
+pub exact : (n : ℕ) → rat {R = ℝ} (binade n) ≡ exp2 (exponent n)
+exact n =
+    let e = exp2-neg-whole 1074 in
+    let w : R.◌*◌ (rat (binade n)) (whole (2 ^ 1074)) ≡ whole {R = ℝ} (2 ^ n) =
+        sym (Real.rat-mul _ _) ∙ ap rat (L.//-mul (2 ^ n) (2 ^ 1074) omega) in
+    let d = R.neg {R = ℝ} (whole 1074) in
+    let a = S.multiple (rat (binade n)) (S.of_≡ e) in
+    let b = S.multiple (exp2 d) (S.of_≡ (w ∙ sym (exp2-whole n))) in
+    let c = S.of_≡ (exp2-add (whole n) d) in
+    Real.≤_antisymm _ _
+        (S.lin (S.◌&◌ a (S.◌&◌ b c)) (reify S.atom) unfold S.follows in tt)
+        (S.lin (S.◌&◌ a (S.◌&◌ b c)) (reify S.atom) unfold S.follows in tt)
+
+
+abbrev pub maximum : Float
+maximum = lit 0x7fefffffffffffff
+
+-- A multiply which does not take the upper saturation branch cannot
+-- overflow. At the top binade use the independently tracked Horner span.
+abbrev pub top : ℕ → Float → Bool
+top n x = eqb_ℤ (difference n 1074) (pos 1023) && le (lit 0x3fefffffffffffff) x
+
+range : (n : ℕ) → n < 2098 → (x : Float) → unit x → top n x ≡ false →
+    InRange binary64 (binade n * val (fractional x))
+range n bound x X ok =
+    let (lo, hi, strict) = size x X in
+    let positive = L.//_nonneg (2 ^ n) (2 ^ 1074) in
+    let cases : (n < 2097) ⊎ (n ≡ 2097) = omega in
+    (lin (positive ✕ lo) (reify atom) unfold follows in tt,
+     elim cases [
+       | inl h ↦ lin (positive ✕ hi & step_mono binary64 n 2096 (omega only h)) (reify atom) unfold follows in tt
+       | inr h ↦
+         let small : le (lit 0x3fefffffffffffff) x ≡ false = rw h at ok in
+         rw h (lin (strict small) (reify atom) unfold follows in tt)
+     ])
+
+kept : (y : Float) → IsFinite y → val y ≤ largest binary64 →
+    IsFinite (clamp y) × (val (clamp y) ≡ val y)
+unfolding val Q.computes
+kept y Y below =
+    let cmp : (lt y maximum ≡ true) ⊎ (lt y maximum ≡ false) = grind_qf in
+    elim cmp [
+      | inl smaller ↦ rw smaller (Y, refl)
+      | inr saturates ↦
+        let least : val maximum ≤ val y =
+            elim (L.≤_dec (val maximum) (val y)) [
+              | inl h ↦ h
+              | inr h ↦ absurd (rw saturates at ((lt_iff y maximum Y tt).1 h))
+            ] in
+        rw saturates (tt, L.≤_antisymm _ _ least below)
+    ]
+
+abbrev pub product : ℕ → Float → Float
+product n x = clamp (mul binary64 (base n) (fractional x))
+
+pub rounded : (n : ℕ) → n < 2098 → (x : Float) → unit x → top n x ≡ false →
+    IsFinite (product n x) × (val (product n x) ≡ fl binary64 (binade n * val (fractional x)))
+unfolding val RattleFloats.Ieee.fits Q.computes
+rounded n bound x X ok =
+    let (B, v) = bits n bound in
+    let G = (fractional_bound x X).0 in
+    let h = range n bound x X ok in
+    let (Y, result) = mul_val binary64 (base n) (fractional x) B G.0 (rw v h) in
+    let exact_max : fl binary64 (largest binary64) ≡ largest binary64 =
+        fl-val binary64 maximum tt tt in
+    let upper = fl_mono binary64 (binade n * val (fractional x)) (largest binary64) h.1 in
+    let same = result ∙ ap (fl binary64) (ap (λ z. z * val (fractional x)) v) in
+    let (valid, c) = kept (mul binary64 (base n) (fractional x)) Y (rw same (rw exact_max at upper)) in
+    (valid, c ∙ same)

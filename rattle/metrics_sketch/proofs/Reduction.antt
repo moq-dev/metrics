@@ -1,0 +1,171 @@
+-- Binary64 argument reduction. Work over rationals up to the interface
+-- with the analytic proof. Keep the fine error in units of the divisor.
+use Prim.Native.Nat as N
+from Prim.Native.Nat use ℕ, ◌^◌
+from Rattle.metrics_sketch.crate.proofs.Accuracy use unit
+from Rattle.metrics_sketch.specs.Interpolation use clamped
+from Rattle.core.specs.Numbers.Elementary.Models.Ops use lit
+from Rattle.core.specs.Numbers.F64 use rounded
+from Rattle.core.specs.Numbers.Int.Conversions use float_as_signed
+from RattleIntegers.Integer use pos
+from RattleFloats.Ieee use Float, binary64, add, mul, div, sub, lt, fin, inf, nan, up, down
+from RattleFloats.Value use val, IsFinite, fl
+from RattleFloats.Proofs.Whole use of_int_exact
+from RattleFloats.Proofs.FloatOps use add_val, div_val, mul_val, sub_val, lt_iff, InRange
+from RattleFloats.Proofs.ErrorFree use div-fits, sub-fits
+from RattleSep.Proofs.Ieee.Fits use down_pos
+from RattleFloats.Proofs.Exact use //_pos
+from native.Nat use div-add-mod', mod-lt
+from RattleFloats.Proofs.RoundRat use fl-nat
+from RattleFloats.Proofs.Rounding use fl_error, fl_nonneg, fl_mono
+from RattleFloats.Solve.Rat use atom, lin, follows, multiple, ◌&◌, ◌✕◌
+from reals.Rational.Rat use ℚ, nat, abs, inv, 𝟘, 𝟙, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌//◌, ◌≤◌, ◌<◌
+use reals.Rational.RatLaws as L
+from reals.Rational.RatLaws use ℚ_algebra
+from reals.Rational.RatFacts use mul-inv_of_pos
+from reals.Solver.Order use abs_of_nonneg, mul_cancel
+from std.Bool use true, false
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, sym, ◌≡◌
+
+abbrev pub Input : Float → Type 0
+Input x = IsFinite x × (𝟘 ≤ val x) × (val x ≤ 𝟙)
+
+pub input : (x : Float) → Input (clamped x)
+unfolding val reals.Rational.Rat.computes
+input (nan _ _ _) = (tt, tt, tt)
+input (inf false) = (tt, tt, tt)
+input (inf true) = (tt, tt, tt)
+input (fin s m e) =
+    let x = fin s m e in
+    let a : (lt (lit 0) x ≡ true) ⊎ (lt (lit 0) x ≡ false) = grind_qf in
+    let b : (lt x (lit 0x3ff0000000000000) ≡ true) ⊎ (lt x (lit 0x3ff0000000000000) ≡ false) = grind_qf in
+    elim a [
+      | inr below ↦ rw below (tt, tt, tt)
+      | inl above ↦ elim b [
+        | inr high ↦ rw (above, high) (tt, tt, tt)
+        | inl low ↦ rw (above, low) (tt,
+            L.total (val x) (val (lit 0)) ((lt_iff (lit 0) x tt tt).0 (rw above tt)),
+            L.total (val (lit 0x3ff0000000000000)) (val x) ((lt_iff x (lit 0x3ff0000000000000) tt tt).0 (rw low tt)))
+      ]
+    ]
+
+abbrev pub δ : ℚ
+δ = 1 // 100000000000000
+
+abbrev pub Close : ℚ → ℚ → ℚ → Type 0
+Close y x d = (x ≤ y + δ * d) × (y ≤ x + δ * d)
+
+bounded : (q : ℚ) (d : ℕ) → N.◌≤◌ d (2 ^ 20) → 𝟘 ≤ q → q ≤ nat d →
+    InRange binary64 q × (𝟘 ≤ fl binary64 q) × (fl binary64 q ≤ nat d)
+bounded q d size a b =
+    (lin (a & b & L.nat_mono _ _ size) (reify atom) unfold follows in tt,
+     fl_nonneg binary64 q a, rw (← fl-nat binary64 d (omega only size)) (fl_mono binary64 q _ b))
+
+near : (q y d : ℚ) → 𝟙 ≤ d → 𝟘 ≤ q → q ≤ d → y ≡ fl binary64 q →
+    (q ≤ y + (1 // 1000000000000000) * d) × (y ≤ q + (1 // 1000000000000000) * d)
+near q y d D a b e =
+    lin (D & b & e & abs_of_nonneg ℚ_algebra q a & fl_error binary64 q) (reify atom) unfold follows in tt
+
+abbrev pub reduced : ℕ → ℕ → Float → Float
+reduced r d f = div binary64 (add binary64 (rounded (pos r)) f) (rounded (pos d))
+
+pub fine : (r d : ℕ) (f : Float) → N.◌<◌ r d → N.◌≤◌ d (2 ^ 20) → Input f →
+    let x = reduced r d f in
+    unit x × Close (val x * nat d) (nat r + val f) (nat d)
+fine r d f small size (F, lo, hi) =
+    let D = nat d in
+    let a = rounded (pos r) in
+    let b = rounded (pos d) in
+    let (A, av) = of_int_exact (pos r) (omega only (small, size)) in
+    let (B, bv) = of_int_exact (pos d) (omega only size) in
+    let one = L.nat_mono 1 d (omega only small) in
+    let p : 𝟘 < D = lin one (reify atom) unfold follows in tt in
+    let s = val a + val f in
+    let l : 𝟘 ≤ s = lin (av & L.//_nonneg r 1 & lo) (reify atom) unfold follows in tt in
+    let h : s ≤ D = lin (av & hi & L.nat-add r 1 & L.nat_mono (N.◌+◌ r 1) d (omega only small)) (reify atom) unfold follows in tt in
+    let (safe, sl, sh) = bounded s d size l h in
+    let (S, sv) = add_val binary64 a f A.0 F safe in
+    let t = add binary64 a f in
+    let q = val t / D in
+    let same : q * D ≡ val t = lin (multiple (val t) (mul-inv_of_pos D p)) (reify atom) unfold follows in tt in
+    let ql : 𝟘 ≤ q = mul_cancel ℚ_algebra _ _ _ p (lin (same & sl & sv) (reify atom) unfold follows in tt) in
+    let qh : q ≤ 𝟙 = mul_cancel ℚ_algebra _ _ _ p (lin (same & sh & sv) (reify atom) unfold follows in tt) in
+    let (range, qlo, qhi) = bounded q 1 omega ql qh in
+    let nz : ¬ (val b ≡ 𝟘) = λ e. p (lin (e & bv) (reify atom) unfold follows in tt) in
+    let (X, xv) = div_val binary64 t b S B.0 nz (rw bv range) in
+    let v : val (reduced r d f) ≡ fl binary64 q = rw bv at xv in
+    let err = near s (val t) D one l h sv in
+    let next = near q (val (reduced r d f)) 𝟙 (lin tt (reify atom) unfold follows in tt) ql qh v in
+    let positive = L.//_nonneg d 1 in
+    (((X, div-fits binary64 t b), rw v qlo, rw v qhi),
+     lin (err & same & av & positive & positive ✕ next.0 & positive ✕ next.1) (reify atom) unfold follows in tt)
+
+
+-- Truncation of a nonnegative float, including the -0 encoding.
+part : (a b : ℕ) → N.◌<◌ 0 b →
+    let n = N.◌/◌ a b in
+    (nat n ≤ a // b) × (a // b ≤ nat n + 𝟙)
+part a b B =
+    let n = N.◌/◌ a b in
+    let p = //_pos b 1 B omega in
+    let t = div-add-mod' a b in
+    let m = mod-lt a B in
+    let lo = L.nat_mono (N.◌*◌ n b) a (omega only t) in
+    let hi = L.nat_mono a (N.◌+◌ (N.◌*◌ n b) b) (omega only (m, t)) in
+    let same = L.nat-mul n b & L.//-mul a b B in
+    (mul_cancel ℚ_algebra _ _ _ p (lin (lo & same) (reify atom) unfold follows in tt),
+     mul_cancel ℚ_algebra _ _ _ p (lin (hi & same & L.nat-add (N.◌*◌ n b) b) (reify atom) unfold follows in tt))
+
+carry : (x : Float) → IsFinite x → 𝟘 ≤ val x → val x ≤ nat 16 →
+    (n : ℕ) × (float_as_signed 32 x ≡ pos n) × (nat n ≤ val x) × (val x ≤ nat n + 𝟙)
+unfolding val
+carry (fin false m e) X lo hi =
+    let a = N.◌*◌ m (up e) in
+    let n = N.◌/◌ a (down e) in
+    let (l,h) = part a (down e) (down_pos e) in
+    let size = L.nat_reflects n 16 (L.≤_trans _ _ _ l hi) in
+    (n, grind_qf only size, l, h)
+carry (fin true m e) X lo hi =
+    let a = N.◌*◌ m (up e) in
+    let n = N.◌/◌ a (down e) in
+    let (l,h) = part a (down e) (down_pos e) in
+    let size = L.nat_reflects n 0 (lin (lo & l) (reify atom) unfold follows in tt) in
+    (0, grind_qf only size, lo, lin (L.//_nonneg a (down e)) (reify atom) unfold follows in tt)
+carry _ X _ _ = absurd X
+
+abbrev pub scaled : ℕ → Float → Float
+scaled d f = mul binary64 f (rounded (pos d))
+
+abbrev pub rest : ℕ → Float → Float
+rest n x = sub binary64 x (rounded (pos n))
+
+pub coarse : (d : ℕ) (f : Float) → N.◌<◌ 0 d → N.◌≤◌ d 16 → Input f →
+    let y = scaled d f in
+    (n : ℕ) × (float_as_signed 32 y ≡ pos n) × (N.◌≤◌ n d) × unit (rest n y)
+        × Close (nat n + val (rest n y)) (val f * nat d) (nat 16)
+coarse d f p size (F, lo, hi) =
+    let D = nat d in
+    let (B, bv) = of_int_exact (pos d) (omega only size) in
+    let q = val f * D in
+    let y = scaled d f in
+    let positive = L.//_nonneg d 1 in
+    let l : 𝟘 ≤ q = lin (lo ✕ positive) (reify atom) unfold follows in tt in
+    let h : q ≤ D = lin (hi ✕ positive) (reify atom) unfold follows in tt in
+    let (safe, a, b) = bounded q d (omega only size) l h in
+    let (Y, v) = mul_val binary64 f (rounded (pos d)) F B.0 (rw bv safe) in
+    let yv : val y ≡ fl binary64 q = rw bv at v in
+    let bound = L.nat_mono d 16 size in
+    let (n, cast, low, high) = carry y Y (rw yv a) (rw yv (L.≤_trans _ _ _ b bound)) in
+    let small = L.nat_reflects n d (L.≤_trans _ _ _ low (rw yv b)) in
+    let (C, cv) = of_int_exact (pos n) (omega only (small, size)) in
+    let r = val y - nat n in
+    let rl : 𝟘 ≤ r = lin low (reify atom) unfold follows in tt in
+    let rh : r ≤ 𝟙 = lin high (reify atom) unfold follows in tt in
+    let (range, u, w) = bounded r 1 omega rl rh in
+    let (X, z) = sub_val binary64 y (rounded (pos n)) Y C.0 (rw cv range) in
+    let xv : val (rest n y) ≡ fl binary64 r = rw cv at z in
+    let err = near q (val y) D (L.nat_mono 1 d p) l h yv in
+    let tail = near r (val (rest n y)) 𝟙 (lin tt (reify atom) unfold follows in tt) rl rh xv in
+    (n, cast, small, ((X, sub-fits binary64 y (rounded (pos n))), rw xv u, rw xv w),
+     lin (err & tail & bound) (reify atom) unfold follows in tt)

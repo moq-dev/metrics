@@ -1,0 +1,85 @@
+-- Check the 16 separate roundings of the degree-eight Horner code against
+-- the Taylor series through degree eleven. The atom is the input fraction.
+from Prim.Native.Nat use ℕ
+from Rattle.metrics_sketch.specs.Interpolation use horner
+from Rattle.core.specs.Lemmas.Numbers.Elementary.Horner use horner_ℚ
+from RattleFloats.Code use add_loosely, done, lit, mul_loosely, Then
+from RattleFloats.Ieee use Float
+from RattleFloats.Proofs.Tracking use accurate
+from RattleFloats.Proofs.Using use good_at
+from RattleFloats.Solve.Rat use atom, follows, lin, ◌&◌
+from RattleFloats.Tracked use Good, Sized
+from RattleFloats.Tracking use Atom, Claim, Setting, Step, accepts, look, run, tests, zero_float
+from RattleFloats.Value use val
+from reals.Rational.Dec use T
+from reals.Rational.Rat use abs, ℚ, 𝟘, 𝟙, ◌*◌, ◌-◌, ◌//◌, ◌≤◌
+from reals.Rational.RatLaws use ℚ_algebra
+from reals.Solver.Order use abs_nonneg, abs_of_nonneg, ≤-abs, neg-≤-abs
+from reals.Solver.Poly use Expr, con, var, ◌⊕◌, ◌⊗◌
+from reals.Solver.Ring use eval
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+abbrev coeffs : List ℕ
+coeffs = [ 0x3ff0000000000000, 0x3fe62e42feffbb3c, 0x3fcebfbdff6247df,
+    0x3fac6b08d751fc70, 0x3f83b2ab6f7734a9, 0x3f55d87fe3840129,
+    0x3f24308e932b4076, 0x3eeffcbb2028c9b6, 0x3eb624f2e522a19b ]
+
+-- The constant is on the left of the add, as in mapping.rt.
+abbrev chain : List ℕ → Then
+chain [] k = lit 0 k
+chain [ c ] k = lit c k
+chain (c ∷ cs) k = chain cs λ r. mul_loosely 0 r λ p. lit c λ a. add_loosely a p k
+
+abbrev code : List Step
+code = chain coeffs (λ _. done) 1
+
+abbrev pub terms : List ℚ
+terms = [ 1 // 1, 1 // 1, 1 // 2, 1 // 6, 1 // 24, 1 // 120, 1 // 720, 1 // 5040,
+          1 // 40320, 1 // 362880, 1 // 3628800, 1 // 39916800 ]
+
+abbrev series : List ℚ → Expr → Expr
+series [] x = con 𝟘
+series (c ∷ cs) x = con c ⊕ x ⊗ series cs x
+
+abbrev pub log_two : ℚ
+log_two = 69314718056 // 100000000000
+
+abbrev setup : Setting
+setup = record { ranges = []; rules = []; rounds = 0; given = 1; small = 𝟘 }
+
+abbrev input : Atom
+input = record { least = 𝟘; most = 𝟙; powers = [] }
+
+abbrev target : Claim
+target = record { computed = var 25; wanted = series terms (var 0 ⊗ con log_two);
+                  most = 112 // 1000000000; powers = [] }
+
+-- In particular, multiplying by 2^1023 cannot overflow.
+abbrev span : Claim
+span = record { computed = var 25; wanted = con 𝟙; most = 999999999 // 1000000000; powers = [] }
+
+certificate : T (accepts setup [ input ] [ var 0 ] code [ target, span ])
+unfolding tests
+certificate = tt
+
+pub same : (x : Float) → look zero_float (run code [ x ]) 25 ≡ horner x
+unfolding look run
+same x = refl
+
+pub rounding : (x : Float) → Good x → 𝟘 ≤ val x → val x ≤ 𝟙 →
+    Good (horner x) × (𝟘 ≤ val (horner x)) × (val (horner x) ≤ 1999999999 // 1000000000)
+    × (abs (val (horner x) - horner_ℚ terms (val x * log_two)) ≤ 112 // 1000000000)
+unfolding eval look run
+rounding x good l h =
+    let size : Sized [] input (val x) =
+        (lin tt (reify atom) unfold follows in tt, lin tt (reify atom) unfold follows in tt,
+         lin (abs_nonneg ℚ_algebra (val x)) (reify atom) unfold follows in tt,
+         lin (abs_of_nonneg ℚ_algebra (val x) l & h) (reify atom) unfold follows in tt) in
+    let (ok, bounds) = accurate _ _ _ _ _ certificate [] [ val x ] [ x ] tt refl
+        (size, tt) tt ((good, refl), tt) tt in
+    let d = val (horner x) - 𝟙 in
+    (good_at (run code [ x ]) 25 ok,
+     lin (neg-≤-abs ℚ_algebra d & bounds.1.0) (reify atom) unfold follows in tt,
+     lin (≤-abs ℚ_algebra d & bounds.1.0) (reify atom) unfold follows in tt,
+     lin bounds.0 (reify atom) unfold follows in tt)

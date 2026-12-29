@@ -547,3 +547,49 @@ fn empty_and_existing_runs_do_not_allocate() {
         (3, 4, 1)
     );
 }
+
+#[test]
+fn bucket_index_contract_covers_clamped_scale_and_signed_bits() {
+    let tiny = f64::from_bits(1);
+    let largest = f64::from_bits(0x7fefffffffffffff);
+    for value in [tiny, 1.0, largest] {
+        for scale in [-100, -4, 0, 20, 100] {
+            let clamped = scale.clamp(-4, 20);
+            assert_eq!(
+                bucket_index(finite(value), scale),
+                bucket_index(finite(value), clamped)
+            );
+            assert_eq!(
+                bucket_index(finite(-value), scale),
+                bucket_index(finite(value), scale)
+            );
+        }
+    }
+}
+
+// A high bucket has an exact overflow boundary before extrema are applied.
+#[test]
+fn quantile_clamps_exact_power_before_polynomial_rounding() {
+    let count = 1_u64 << 52;
+    let run = BucketRun {
+        offset: 1023,
+        count,
+    };
+    let high = import(0, &[run], &[], 0, count).unwrap();
+    // The last midpoint is 1 - 2^-53. Its exact power is greater than
+    // MAX_FINITE because 2^-d > 1 - d for d > 0.
+    assert_eq!(high.quantile(finite(1.0)).unwrap().get(), f64::MAX);
+    assert!(high.quantile(finite(0.5)).unwrap().get() < f64::MAX);
+    let low = import(
+        0,
+        &[BucketRun {
+            offset: -1075,
+            count: 1,
+        }],
+        &[],
+        0,
+        1,
+    )
+    .unwrap();
+    assert_eq!(low.quantile(finite(0.5)).unwrap().get().to_bits(), 1);
+}

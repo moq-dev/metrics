@@ -1,0 +1,207 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Bucket ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_or, log2, zero, suc, ℕ, ◌^◌, ◌/◌, ◌%◌, ◌<◌ as ◌<ₙ◌, ◌≤◌ as ◌≤ₙ◌, ◌+◌ as ◌+ₙ◌, ◌-◌ as ◌-ₙ◌, ◌*◌ as ◌*ₙ◌
+from Rattle.metrics_sketch.crate.proofs.Edges use edge, mono, whole_mul, whole_add, margin, significand
+from Rattle.metrics_sketch.crate.proofs.Refine use exact, margin_pos
+from Rattle.metrics_sketch.crate.proofs.Coarse use Inside, coarse, translate, strict
+from Rattle.metrics_sketch.crate.proofs.MappingReal use endpoints
+from Rattle.metrics_sketch.specs.Mapping use refine, raw, shift, exponent, mantissa, factor, clamp, boundary
+from Rattle.core.specs.Numbers.Int use saturated, div_euclid, rem_euclid, signum
+from Rattle.core.specs.Lemmas.Numbers.Elementary.Moves use exp2_mono, exp2-whole
+from Rattle.core.specs.Numbers.Elementary.Functions use exp2
+from RattleFloats.Solve.Real use atom, follows, lin, of_≡, to_≡, multiple, ◌&◌, ◌✕◌
+from RattleIntegers.Integer use pos, negsuc, ℤ, magnitude, positive_part, negative_part, ltb_ℤ, modulo, ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌, ◌/ℤ◌, ◌≤ℤ◌, ◌<ℤ◌
+from native.Nat use pow-suc, pow-add, mul-le-mul, div-add-mod, mod-lt
+from native.Bits use two-pow-pos, two-pow-le-two-pow, mul-two-pow-bit_or
+from native.Bool use ltb, eqb
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_field
+from reals.Field.CompleteField use rat, whole, 𝟘, 𝟙, ◌*◌, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from reals.Field.FieldLaws use <_of_gap, mul-one, ≤_refl
+from reals.Field.Strict use zero-lt-one
+from reals.Rational.Rat use ◌//◌
+from std.Bool use cond, true, false
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub z : ℤ → ℝ
+z i = whole (positive_part i) - whole (negative_part i)
+
+pub le : (a b : ℤ) → a ≤ℤ b → z a ≤ z b
+le a b h = lin (mono _ _ h.by_parts & of_≡ (whole_add (positive_part a) (negative_part b))
+    & of_≡ (whole_add (positive_part b) (negative_part a))) (reify atom) unfold follows in tt
+
+pub add : (i : ℤ) (n : ℕ) → z (i +ℤ pos n) ≡ z i + whole n
+add i n =
+    let k = i +ℤ pos n in
+    let a = positive_part i in
+    let b = negative_part i in
+    let eq : positive_part k +ₙ b ≡ a +ₙ n +ₙ negative_part k = grind_qf in
+    to_≡ (lin (of_≡ (sym (whole_add _ _) ∙ ap (whole {R = ℝ}) eq ∙ whole_add _ _)
+        & of_≡ (whole_add a n)) (reify atom) unfold follows in tt)
+
+pub mul : (i : ℤ) (n : ℕ) → z (i *ℤ pos n) ≡ z i * whole n
+mul (pos i) n = to_≡ (lin (of_≡ (whole_mul i n)) (reify atom) unfold follows in tt)
+mul (negsuc i) n =
+    let x = suc i *ₙ n in
+    let e : negsuc i *ℤ pos n +ℤ pos x ≡ pos 0 = grind_qf in
+    to_≡ (lin (of_≡ (whole_mul (suc i) n) & of_≡ (sym (add (negsuc i *ℤ pos n) x) ∙ ap z e))
+        (reify atom) unfold follows in tt)
+
+pub division : (i : ℤ) (d : ℕ) → 0 <ₙ d →
+    (i ≡ div_euclid i (pos d) *ℤ pos d +ℤ pos (modulo i d)) × (modulo i d <ₙ d)
+division (pos i) d p =
+    let sign : signum (pos d) ≡ pos 1 = grind_qf in
+    let a = div-add-mod i d in
+    rw sign (grind_qf, mod-lt i {m = d} p)
+division (negsuc i) d p =
+    let sign : signum (pos d) ≡ pos 1 = grind_qf in
+    let a = div-add-mod i d in
+    let b = mod-lt i {m = d} p in
+    rw sign (grind_qf, omega)
+
+pub quotient : (i : ℤ) (d : ℕ) → 0 <ₙ d →
+    let q = z (div_euclid i (pos d)) in
+    (q * whole d ≤ z i) × (z i + 𝟙 ≤ (q + 𝟙) * whole d)
+quotient i d p =
+    let (split, h) = division i d p in
+    let q = div_euclid i (pos d) in
+    let r = modulo i d in
+    let e = of_≡ (ap z split ∙ add (q *ℤ pos d) r) & of_≡ (mul q d) in
+    (lin (e & mono 0 r omega) (reify atom) unfold follows in tt,
+     lin (e & mono (r +ₙ 1) d omega & of_≡ (whole_add r 1)) (reify atom) unfold follows in tt)
+
+abbrev pub width : ℤ → ℝ
+width (pos n) = whole (2 ^ (20 -ₙ n)) * rat (1 // 1048576)
+width (negsuc n) = whole (2 ^ suc n)
+
+abbrev pub InBucket : ℤ → ℤ → ℝ → Type 0
+InBucket s k v = Inside (z k * width s) v ((z k + 𝟙) * width s)
+
+abbrev pub normalized : ℕ → ℝ
+normalized bits = exp2 (z (exponent bits)) * significand (2 ^ 52 +ₙ mantissa bits)
+
+pub grid : (n : ℕ) → n ≤ₙ 20 → 2 ^ n *ₙ 2 ^ (20 -ₙ n) ≡ 1048576
+grid n h =
+    let exponent : n +ₙ (20 -ₙ n) ≡ 20 = omega only h in
+    sym (pow-add 2 n (20 -ₙ n)) ∙ ap (λ i. 2 ^ i) exponent
+
+pub inverse : (n : ℕ) → n ≤ₙ 20 → whole (2 ^ n) * width (pos n) ≡ 𝟙
+inverse n h =
+    let eq = sym (whole_mul (2 ^ n) (2 ^ (20 -ₙ n))) ∙ ap (whole {R = ℝ}) (grid n h) in
+    to_≡ (lin (of_≡ eq) (reify atom) unfold follows in tt)
+
+
+pub width_lower : (n : ℕ) → margin ≤ width (pos n)
+width_lower n = lin (mono 1 _ (two-pow-pos (20 -ₙ n))) (reify atom) unfold follows in tt
+
+pub base_range : (e : ℤ) (n : ℕ) → negsuc 1073 ≤ℤ e → e ≤ℤ pos 1023 → n ≤ₙ 20 →
+    let base = e *ℤ pos (2 ^ n) in
+    (negsuc 2147483646 ≤ℤ base) × (base +ℤ pos (2 ^ n) ≤ℤ pos 2147483647)
+base_range e n l h p =
+    let a = two-pow-le-two-pow n 20 p in
+    let b = mul-le-mul {n₁ = negative_part e} {n₂ = 1074} (grind_qf only l) a in
+    let c = mul-le-mul {n₁ = positive_part e} {n₂ = 1023} (grind_qf only h) a in
+    (grind_qf, grind_qf)
+
+pub previous : (e : ℤ) → z (e -ℤ pos 1) + 𝟙 ≡ z e
+previous e =
+    let eq : e -ℤ pos 1 +ℤ pos 1 ≡ e = grind_qf in
+    sym (add (e -ℤ pos 1) 1) ∙ ap z eq
+
+abbrev start : ℕ → ℕ
+start m = bit_or (2 ^ 52) m *ₙ 2 ^ 43 % 2 ^ 128
+
+initial : (m : ℕ) → m <ₙ 2 ^ 52 → start m ≡ (2 ^ 52 +ₙ m) *ₙ 2 ^ 43
+initial m h =
+    let bits : bit_or (2 ^ 52) m ≡ 2 ^ 52 +ₙ m = mul-two-pow-bit_or 52 1 m h in
+    rw bits (omega only h)
+
+abbrev fine : ℤ → ℕ → ℕ → ℤ
+fine e m n =
+    let f = pos (2 ^ n) in
+    let b = saturated 32 (e *ℤ f) in
+    cond (eqb m 0) (saturated 32 (b -ℤ pos 1)) (refine 524288 (start m) b (f /ℤ pos 2))
+
+fine_bucket : (e : ℤ) (m n : ℕ) → negsuc 1073 ≤ℤ e → e ≤ℤ pos 1023 → m <ₙ 2 ^ 52 → n ≤ₙ 20 →
+    InBucket (pos n) (fine e m n) (exp2 (z e) * significand (2 ^ 52 +ₙ m))
+fine_bucket e m n l h size count =
+    let f = 2 ^ n in
+    let d = 2 ^ (20 -ₙ n) in
+    let base = e *ℤ pos f in
+    let w = width (pos n) in
+    let (lo, hi) = base_range e n l h count in
+    let sat : saturated 32 base ≡ base = grind_qf only (lo, hi) in
+    let origin : z base * w ≡ z e =
+        to_≡ (lin (multiple w (of_≡ (mul e f)) & multiple (z e) (of_≡ (inverse n count)))
+            (reify atom) unfold follows in tt) in
+    let cases : (m ≡ 0) ⊎ (0 <ₙ m) = omega in
+    elim cases [
+      | inl power ↦
+        let prev = base -ℤ pos 1 in
+        let safe : saturated 32 prev ≡ prev = grind_qf only (lo, hi) in
+        let end = multiple w (of_≡ (previous base)) & of_≡ origin in
+        let before = <_of_gap (z prev * w) (z e) margin margin_pos
+            (lin (end & width_lower n) (reify atom) unfold follows in tt) in
+        let one : significand (2 ^ 52 +ₙ 0) ≡ 𝟙 = to_≡ (lin tt (reify atom) unfold follows in tt) in
+        rw (power, sat, safe, one, mul-one (exp2 (z e)))
+            (strict _ _ before, exp2_mono _ _ (lin end (reify atom) unfold follows in tt))
+      | inr interior ↦
+        let nonzero : eqb m 0 ≡ false = grind_qf only interior in
+        let (j, bound, index, a, b) = exact n d (2 ^ 52 +ₙ m) base count (grid n count)
+            (omega only interior) (omega only size) (grind_qf only lo) hi in
+        let k = base +ℤ pos j in
+        let offset = multiple w (of_≡ (add base j)) & of_≡ origin in
+        let first : z k * w ≡ z e + whole (j *ₙ d) * rat (1 // 1048576) =
+            to_≡ (lin (offset & of_≡ (whole_mul j d)) (reify atom) unfold follows in tt) in
+        let last : (z k + 𝟙) * w ≡ z e + whole ((j +ₙ 1) *ₙ d) * rat (1 // 1048576) =
+            to_≡ (lin (offset & of_≡ (whole_mul (j +ₙ 1) d) & multiple (whole d) (of_≡ (whole_add j 1)))
+                (reify atom) unfold follows in tt) in
+        rw (nonzero, sat, initial m size, index, first, last)
+            (translate (z e) _ _ _ (a, b))
+    ]
+
+abbrev parent : ℤ → ℕ → ℕ → ℤ
+parent e m d = div_euclid (cond (eqb m 0) (e -ℤ pos 1) e) (pos d)
+
+coarse_bucket : (e : ℤ) (m d : ℕ) → m <ₙ 2 ^ 52 → 0 <ₙ d →
+    let q = z (parent e m d) in
+    Inside (q * whole d) (exp2 (z e) * significand (2 ^ 52 +ₙ m)) ((q + 𝟙) * whole d)
+coarse_bucket e m d size p =
+    let cases : (m ≡ 0) ⊎ (0 <ₙ m) = omega in
+    elim cases [
+      | inl power ↦
+        let (a, b) = quotient (e -ℤ pos 1) d p in
+        let last = of_≡ (previous e) in
+        let one : significand (2 ^ 52 +ₙ 0) ≡ 𝟙 = to_≡ (lin tt (reify atom) unfold follows in tt) in
+        rw (power, one, mul-one (exp2 (z e)))
+            (strict _ _ (<_of_gap _ _ _ (zero-lt-one ℝ) (lin (a & last) (reify atom) unfold follows in tt)),
+             exp2_mono _ _ (lin (b & last) (reify atom) unfold follows in tt))
+      | inr interior ↦
+        let nonzero : eqb m 0 ≡ false = grind_qf only interior in
+        let (l, h) = quotient e d p in
+        let low = mono (2 ^ 52 +ₙ 1) (2 ^ 52 +ₙ m) (omega only interior) in
+        let high = mono (2 ^ 52 +ₙ m) (2 ^ 53) (omega only size) in
+        rw nonzero (coarse _ _ _ _ l h
+            (<_of_gap _ _ margin margin_pos (lin low (reify atom) unfold follows in tt))
+            (lin high (reify atom) unfold follows in tt))
+    ]
+
+pub raw_interval : (bits : ℕ) (s : ℤ) → 0 <ₙ bits → bits ≤ₙ 9218868437227405311 →
+    negsuc 3 ≤ℤ s → s ≤ℤ pos 20 → InBucket s (raw bits s) (normalized bits)
+raw_interval bits (pos zero) l h sl sh =
+    let map : raw bits (pos 0) ≡ parent (exponent bits) (mantissa bits) 1 = grind_qf only (l, h) in
+    let unit : width (pos 0) ≡ whole 1 = to_≡ (lin tt (reify atom) unfold follows in tt) in
+    rw (map, unit) (coarse_bucket _ _ 1 omega omega)
+raw_interval bits (negsuc n) l h sl sh =
+    let f = (endpoints (negsuc n) sl sh).0 in
+    let map : raw bits (negsuc n) ≡ parent (exponent bits) (mantissa bits) (2 ^ suc n) =
+        grind_qf only (l, h, f) in
+    rw map (coarse_bucket _ _ _ omega (two-pow-pos (suc n)))
+raw_interval bits (pos (suc n)) l h sl sh =
+    let f = (endpoints (pos (suc n)) sl sh).0 in
+    let map : raw bits (pos (suc n)) ≡ fine (exponent bits) (mantissa bits) (suc n) =
+        grind_qf only (l, h, f) in
+    rw map (fine_bucket (exponent bits) (mantissa bits) (suc n)
+        (grind_qf only l) (grind_qf only h) omega (grind_qf only sh))

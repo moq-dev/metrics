@@ -246,22 +246,10 @@ impl ExpHistogram {
         let q = quantile.get();
         if self.count_total == 0 || q < MaybeNan::new(0.0) || q > MaybeNan::new(1.0) { return None; }
         let last = self.count_total - 1;
-        let count: MaybeNan<f64> = last.cast();
-        let rank: u64 = (q * count).floor().cast();
-        let estimate = match lookup(self, rank.min(last)) {
-            Position::Zero => MaybeNan::new(0.0),
-            Position::Negative(i, within, count) => {
-                let fraction = MaybeNan::new(1.0) - midpoint(within, count);
-                -bucket_value_at(self.negative.get(i)?.offset, self.scale, fraction)
-            }
-            Position::Positive(i, within, count) => {
-                bucket_value_at(self.positive.get(i)?.offset, self.scale, midpoint(within, count))
-            }
-        };
-        let mut value = Finite::new(estimate)?;
-        if let Some(min) = self.min { if value.get() < min.get() { value = min; } }
-        if let Some(max) = self.max { if value.get() > max.get() { value = max; } }
-        Some(value)
+        let rank = rank_of(q, last);
+        let estimate = selected_estimate(self, lookup(self, rank.min(last)))?;
+        let value = Finite::new(estimate)?;
+        Some(clamp_extrema(value, self.min, self.max))
     }
 }
 
@@ -298,7 +286,42 @@ fn lookup(h: &ExpHistogram, rank: u64) -> Position
     unreachable!()
 }
 
-fn midpoint(within: u64, count: u64) -> MaybeNan<f64> {
+fn selected_estimate(h: &ExpHistogram, position: Position) -> Option<MaybeNan<f64>>
+    ensures { (value : _) → result ≡ Some value → value ≡ specs.selected_estimate h.now position }
+{
+    match position {
+        Position::Zero => Some(MaybeNan::new(0.0)),
+        Position::Negative(i, within, count) => {
+            let run = h.negative.get(i)?;
+            let fraction = MaybeNan::new(1.0) - midpoint(within, count);
+            Some(-bucket_value_at(run.offset, h.scale, fraction))
+        }
+        Position::Positive(i, within, count) => {
+            let run = h.positive.get(i)?;
+            Some(bucket_value_at(run.offset, h.scale, midpoint(within, count)))
+        }
+    }
+}
+
+fn clamp_extrema(value: Finite, minimum: Option<Finite>, maximum: Option<Finite>) -> Finite
+    ensures { result ≡ specs.clamp_extrema value minimum maximum }
+{
+    let mut value = value;
+    if let Some(minimum) = minimum { if value.get() < minimum.get() { value = minimum; } }
+    if let Some(maximum) = maximum { if value.get() > maximum.get() { value = maximum; } }
+    value
+}
+
+fn rank_of(q: MaybeNan<f64>, last: u64) -> u64
+    ensures { result ≡ specs.rank q last }
+{
+    let count: MaybeNan<f64> = last.cast();
+    (q * count).floor().cast()
+}
+
+fn midpoint(within: u64, count: u64) -> MaybeNan<f64>
+    ensures { result ≡ specs.midpoint within count }
+{
     let within: MaybeNan<f64> = within.cast();
     let count: MaybeNan<f64> = count.cast();
     (within + MaybeNan::new(0.5)) / count

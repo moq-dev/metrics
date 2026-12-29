@@ -1,0 +1,249 @@
+//! How samples are put together: those of one instant in a merge, and those of one minute or hour in a rollup.
+//!
+//! Each kind of sample adds up in any order and grouping, so that late data can come as a small block of its own.
+
+use metrics_block::{IntRollup, RealRollup, Resolution};
+use metrics_core::{Finite, NonNegativeFinite};
+use metrics_sketch::{ExpHistogram, SketchError};
+use std::marker::Unconditional;
+use crate::error::{CompactError, refused};
+
+/// How long the buckets of a resolution are.
+pub fn width_ms(resolution: Resolution) -> u64
+    ensures { 0 < result }
+{
+    match resolution { Resolution::Raw => 1, Resolution::OneMinute => 60_000, Resolution::OneHour => 3_600_000 }
+}
+
+/// The last millisecond of a time's bucket, which stands for all of it. So no start or last sample is later.
+pub fn stamp(ts_ms: u64, width: u64) -> Option<u64>
+    ensures { (last : _) → result ≡ Some last → last ≡ specs.stamp width ts_ms }
+    ensures inside { (last : _) → result ≡ Some last → (ts_ms ≤ last) × (last < ts_ms + width) }
+{
+    if width == 0 { return None; }
+    (ts_ms - ts_ms % width).checked_add(width - 1)
+}
+
+/// What a series counts or measures, once it is out of its columns.
+pub(crate) trait Sample: Drop {
+    /// How much it counts, for what is conserved. Nothing for what isn't a count.
+    ghost mass: { Self → ℕ };
+
+    /// Adds what came later in the order of the inputs. `false` says that it didn't fit, and is as near as can be.
+    fn absorb(&mut self, later: Self) -> Result<bool, CompactError>
+        ensures { result ≡ Ok true → mass self.new ≡ mass self.old + mass later };
+}
+
+/// An increase of an integer counter, or a count of events.
+#[derive(Copy, Clone, Drop)]
+pub(crate) struct Count(pub(crate) u64);
+
+impl Sample for Count {
+    ghost mass = { λ it. it.field-0 };
+
+    fn absorb(&mut self, later: Count) -> Result<bool, CompactError> {
+        let (sum, fits) = add_counts(self.0, later.0);
+        self.0 = sum;
+        Ok(fits)
+    }
+}
+
+/// An increase of a float counter. Its sums round.
+#[derive(Copy, Clone, Drop)]
+pub(crate) struct Amount(pub(crate) NonNegativeFinite);
+
+impl Sample for Amount {
+    ghost mass = { λ _. 0 };
+
+    fn absorb(&mut self, later: Amount) -> Result<bool, CompactError> {
+        match NonNegativeFinite::new(self.0.get() + later.0.get()) {
+            Some(sum) => { self.0 = sum; Ok(true) }
+            None => {
+                self.0 = NonNegativeFinite::from_bits(LARGEST).ok_or(CompactError::Limit)?;
+                Ok(false)
+            }
+        }
+    }
+}
+
+/// The greatest finite float.
+const LARGEST: u64 = 0x7fef_ffff_ffff_ffff;
+const SIGN: u64 = 0x8000_0000_0000_0000;
+
+/// A gauge at one instant. If it was written twice, the last writer wins.
+#[derive(Copy, Clone, Drop)]
+pub(crate) struct Level<T: Copy + Drop>(pub(crate) T);
+
+impl<T: Copy + Drop> Sample for Level<T> {
+    ghost mass = { λ _. 0 };
+
+    fn absorb(&mut self, later: Level<T>) -> Result<bool, CompactError> {
+        *self = later;
+        Ok(true)
+    }
+}
+
+impl Sample for ExpHistogram {
+    ghost mass = { λ it. it.count_total };
+
+    fn absorb(&mut self, later: ExpHistogram) -> Result<bool, CompactError> {
+        match self.merge(&later) {
+            Ok(()) => Ok(true),
+            Err(SketchError::Allocation) => refused(CompactError::Allocation),
+            Err(_) => {
+                if self.count() < later.count() { *self = later; }
+                Ok(false)
+            }
+        }
+    }
+}
+
+/// The sum, or the greatest count if it is more.
+fn add_counts(a: u64, b: u64) -> (u64, bool)
+    ensures { result.0 ≡ specs.capped (a + b) }
+    ensures fits { result.1 ≡ true → result.0 ≡ a + b }
+{
+    match a.checked_add(b) { Some(sum) => (sum, true), None => (u64::MAX, false) }
+}
+
+impl Sample for IntRollup {
+    ghost mass = { λ it. it.count };
+
+    fn absorb(&mut self, later: IntRollup) -> Result<bool, CompactError> {
+        let (merged, fits) = merge_ints(*self, later);
+        *self = merged;
+        Ok(fits)
+    }
+}
+
+/// What two rollups of one integer gauge come to. The order and the grouping don't matter.
+pub fn merge_ints(a: IntRollup, b: IntRollup) -> (IntRollup, bool)
+    ensures { result.0 ≡ specs.merged_ints a b }
+    ensures fits { result.1 ≡ true → result.0.count ≡ a.count + b.count }
+{
+    let (count, fits) = add_counts(a.count, b.count);
+    let is_later = a.last_ts_ms < b.last_ts_ms || (a.last_ts_ms == b.last_ts_ms && a.last < b.last);
+    (IntRollup {
+        min: if b.min < a.min { b.min } else { a.min },
+        max: if a.max < b.max { b.max } else { a.max },
+        // Fewer than 2^64 samples can't pass 128 bits.
+        sum: a.sum.wrapping_add(b.sum),
+        count,
+        last: if is_later { b.last } else { a.last },
+        last_ts_ms: if is_later { b.last_ts_ms } else { a.last_ts_ms },
+    }, fits)
+}
+
+impl Sample for RealRollup {
+    ghost mass = { λ it. it.count };
+
+    fn absorb(&mut self, later: RealRollup) -> Result<bool, CompactError> {
+        let (count, fits) = add_counts(self.count, later.count);
+        let (sum, is_finite) = match Finite::new(self.sum.get() + later.sum.get()) {
+            Some(sum) => (sum, true),
+            // Only two of one sign can pass the greatest float.
+            None => (Finite::from_bits(LARGEST | (self.sum.bits() & SIGN)).ok_or(CompactError::Limit)?, false),
+        };
+        let is_later = self.last_ts_ms < later.last_ts_ms || (self.last_ts_ms == later.last_ts_ms && self.last.get() < later.last.get());
+        *self = RealRollup {
+            min: if later.min.get() < self.min.get() { later.min } else { self.min },
+            max: if self.max.get() < later.max.get() { later.max } else { self.max },
+            sum,
+            count,
+            last: if is_later { later.last } else { self.last },
+            last_ts_ms: if is_later { later.last_ts_ms } else { self.last_ts_ms },
+        };
+        Ok(fits && is_finite)
+    }
+}
+
+/// One sample of a series, on its way from blocks to a block.
+#[derive(Drop)]
+pub(crate) struct Point<S: Sample> {
+    pub(crate) ts_ms: u64,
+    /// When its increase began, if that is known.
+    pub(crate) start_ms: Option<u64>,
+    pub(crate) resets: u64,
+    /// Whether a rollup has this instant already.
+    pub(crate) is_known: bool,
+    pub(crate) sample: S,
+}
+
+impl<S: Sample> Point<S> {
+    /// Adds a later point to this one, which keeps its time.
+    fn absorb(&mut self, later: Point<S>) -> Result<bool, CompactError>
+        ensures {
+            result ≡ Ok true → (S-Sample.mass self.new.sample ≡ S-Sample.mass self.old.sample + S-Sample.mass later.sample)
+            × (self.new.resets ≡ self.old.resets + later.resets)
+        }
+        ensures stays { self.new.ts_ms ≡ self.old.ts_ms }
+    {
+        let Point { ts_ms: _, start_ms, resets, is_known, sample } = later;
+        let (resets, fits) = add_counts(self.resets, resets);
+        self.resets = resets;
+        self.start_ms = newest(self.start_ms, start_ms);
+        self.is_known = self.is_known || is_known;
+        Ok(self.sample.absorb(sample)? && fits)
+    }
+}
+
+/// The later of two starts. One that is known is later than one that isn't.
+fn newest(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) { (Some(a), Some(b)) => Some(if a < b { b } else { a }), (None, b) => b, (a, None) => a }
+}
+
+/// Puts the points of each bucket together. They have to be in order of time. `false` says that some sum didn't fit.
+///
+/// Otherwise any choice of buckets has just what its points had, and there is one point for each bucket.
+pub(crate) fn fuse<S: Sample>(points: Vec<Point<S>>, width: u64) -> Result<(Vec<Point<S>>, bool), CompactError>
+    ensures counts {
+        (out : _) → result ≡ Ok (out, true) → (chosen : ℕ → Bool)
+        → specs.held (specs.mass_of S-Sample.mass) 1 chosen out ≡ specs.held (specs.mass_of S-Sample.mass) width chosen points
+    }
+    ensures resets { (out : _) → result ≡ Ok (out, true) → (chosen : ℕ → Bool) → specs.held specs.resets_of 1 chosen out ≡ specs.held specs.resets_of width chosen points }
+    ensures rises { (out : _) (exact : _) → result ≡ Ok (out, exact) → specs.rises None out ≡ true }
+{
+    let mut out: Vec<Point<S>> = Vec::new();
+    let mut open: Option<Point<S>> = None;
+    let mut exact = true;
+    for mut point in points {
+        let Some(bucket) = stamp(point.ts_ms, width) else { return refused(CompactError::Limit); };
+        point.ts_ms = bucket;
+        open = Some(match open {
+            None => point,
+            Some(mut last) => {
+                if bucket < last.ts_ms { return refused(CompactError::Invalid); }
+                if bucket == last.ts_ms {
+                    let fits = last.absorb(point)?;
+                    exact = exact && fits;
+                    last
+                } else {
+                    out.try_push(last).map_err(|_| CompactError::Allocation)?;
+                    point
+                }
+            }
+        });
+    }
+    if let Some(last) = open { out.try_push(last).map_err(|_| CompactError::Allocation)?; }
+    Ok((out, exact))
+}
+
+/// Rolls up what gauges measured, one sample each. Points that a rollup has already are left out.
+pub(crate) fn lift<T: Copy + Drop, S: Sample, F: Fn(T, u64) -> S + Unconditional + Drop>(points: Vec<Point<Level<T>>>, roll: F) -> Result<Vec<Point<S>>, CompactError> {
+    let mut out = Vec::new();
+    for point in points {
+        if point.is_known { continue; }
+        let sample = roll(point.sample.0, point.ts_ms);
+        let point = Point { ts_ms: point.ts_ms, start_ms: None, resets: 0, is_known: false, sample };
+        out.try_push(point).map_err(|_| CompactError::Allocation)?;
+    }
+    Ok(out)
+}
+
+pub fn int_rollup(value: i64, ts_ms: u64) -> IntRollup
+    ensures { result ≡ record { min = value; max = value; sum = value; count = 1; last = value; last_ts_ms = ts_ms } }
+{ IntRollup { min: value, max: value, sum: value as i128, count: 1, last: value, last_ts_ms: ts_ms } }
+
+pub fn real_rollup(value: Finite, ts_ms: u64) -> RealRollup
+    ensures { result ≡ record { min = value; max = value; sum = value; count = 1; last = value; last_ts_ms = ts_ms } }
+{ RealRollup { min: value, max: value, sum: value, count: 1, last: value, last_ts_ms: ts_ms } }

@@ -9,6 +9,7 @@ Non-goals: unified 3-tier range query evaluation and live tail handoff (`/quest/
 ## Plan
 
 - **zstd for blocks:** `metrics_block` never compresses. It hands out raw pages and takes stored ones, and its only binding, `rattle/metrics_block/ffi/zstd.rs`, is Rust that no `.rt` crate can call. Expose the same two functions through a small audited `native_ffi` seam here, where pages meet I/O: compress each page before `seal_stored`, and decompress to exactly the raw length in the footer before `Index::chunks` and `Index::events`. `metrics_compact` stays sans-IO and gets and gives raw pages.
+- **Compaction:** run one `metrics_compact` planner for each store, as its [README](/rattle/metrics_compact/README.md) describes. Give each `<tenant_scope>` its own `Catalog` and its own `prune` listing, since the blocks of one flush name the same ring cursors in every partition. Delete only what `prune` names, replaced blocks included, since it checks the leases of readers. A flush that is sent again has to have the same cursors. Alarm on `Catalog::stranded`.
 - **Micro-block durability, ACK semantics, & crash-safe startup (`rattle/metrics_store/src/durable.rt`):**
   - Flush sealed immutable Tier 2 micro-blocks directly from `metrics_ring` on a short cadence (default 10–30s, validated `< hot_window_ms`) using verified native **`std::os::linux` + `std::fs::logged`** (atomic `renameat`, `fsync`/`fdatasync`, directory `fsync`, and vectored `writev`/`readv`, eliminating disk-durability FFI from `native_ffi`), with **`do { ... } finally { ... }`** guaranteeing temp-file unlink, fd close, and reader-lease release on every early `?` return. Keep the flush/recovery coordinator sans-IO behind a thin panic-free `DiskOps` / `LogStore` trait (backed directly by `std::os::linux` + `std::fs::logged` in production, and injectable by `/quest/m2/deterministic-crash-and-ha-simulator.md` for torn-write/dropped-rename/stalled-`fsync` simulation).
   - Use `HotRing::seal() -> SealToken` and `HotRing::mark_flushed(token)` only after atomic rename + directory `fsync`, persisting the applied `(emitter_id, run_id, batch_id)` dedup watermark checkpoint alongside each flush so restarted collectors never re-apply already-flushed retries. On uncertain persistence retry exactly the same immutable block and cursor span under the same `SealToken`. Resolve any pending publication against the checkpoint at recovery before sealing another span.
@@ -28,7 +29,6 @@ Non-goals: unified 3-tier range query evaluation and live tail handoff (`/quest/
 ## Required
 
 - [Rewrite metrics_ring v2: pooled overflow, string interning, fail-closed auth/dedup, and O(1) live hooks](/quest/m1/ring-reshape-and-live-hooks.md) - supplies authenticated `Source`, admission checks, `SealToken`, and baseline recovery
-- [LSM compaction, retention pruning, and automatic 1m/1h rollups (metrics_compact)](/quest/m2/compaction-and-rollups.md) - produces compacted Tier 2/Tier 3 blocks and rollups
 
 ## Related
 

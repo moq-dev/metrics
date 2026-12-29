@@ -6,6 +6,7 @@ use metrics_sketch::exp::{Bounds, BucketRun, ExpHistogram};
 use metrics_sketch::mapping::{BucketLimit, Scale};
 use crate::block::{Block, verify};
 use crate::build::{BlockBuilder, Draft, Event, Label, Series};
+use crate::columns::{IntRollup, RealRollup};
 use crate::chunk::{Chunk, Latest, StoredHistogram, Total, Values};
 use crate::dictionary::copy_text;
 use crate::error::BlockError;
@@ -99,21 +100,35 @@ pub fn golden_draft() -> Result<Draft, BlockError> {
     let mut builder = BlockBuilder::new(meta, 6);
     let starts = [Some(1_699_999_999_000), None, None];
     let latest = Latest { total: Total::Integer(9_007_199_254_740_993), start_ms: None, ts_ms: 1_700_000_002_001 };
-    let requests = Chunk::new(SeriesKind::CumulativeInt, vec_of(&TIMES)?, vec_of(&starts)?, Values::Integers(vec_of(&[5, 0, u64::MAX])?), vec_of(&[1_700_000_003_000])?, Some(latest))?;
+    let requests = Chunk::new(SeriesKind::CumulativeInt, vec_of(&TIMES)?, vec_of(&starts)?, vec_of(&[0, 0, 2])?, Values::Integers(vec_of(&[5, 0, u64::MAX])?), vec_of(&[1_700_000_003_000])?, Some(latest))?;
     builder.push_series(series("tenant/b", OverflowClass::Exact, "requests", "us-iad", false, requests)?)?;
-    let ratio = Chunk::new(SeriesKind::CounterFloat, vec_of(&TIMES)?, vec_of(&starts)?, Values::positives(vec_of(&[positive(0.1)?, positive(1e300)?, positive(0.0)?])?)?, Vec::new(), None)?;
+    let ratio = Chunk::new(SeriesKind::CounterFloat, vec_of(&TIMES)?, vec_of(&starts)?, Vec::new(), Values::positives(vec_of(&[positive(0.1)?, positive(1e300)?, positive(0.0)?])?)?, Vec::new(), None)?;
     builder.push_series(series("tenant/b", OverflowClass::OverflowDetail, "ratio", "__other__", true, ratio)?)?;
-    let load = Chunk::new(SeriesKind::GaugeFloat, vec_of(&TIMES)?, Vec::new(), Values::reals(vec_of(&[finite(12.5)?, finite(-0.25)?, finite(12.75)?])?)?, Vec::new(), None)?;
+    let load = Chunk::new(SeriesKind::GaugeFloat, vec_of(&TIMES)?, Vec::new(), Vec::new(), Values::reals(vec_of(&[finite(12.5)?, finite(-0.25)?, finite(12.75)?])?)?, Vec::new(), None)?;
     builder.push_series(series("tenant", OverflowClass::Exact, "load", "__other__", false, load)?)?;
-    let noise = Chunk::new(SeriesKind::GaugeFloat, vec_of(&TIMES)?, Vec::new(), Values::reals(vec_of(&[finite(0.1234567890123)?, finite(-0.0)?, finite(-1e-300)?])?)?, Vec::new(), None)?;
+    let noise = Chunk::new(SeriesKind::GaugeFloat, vec_of(&TIMES)?, Vec::new(), Vec::new(), Values::reals(vec_of(&[finite(0.1234567890123)?, finite(-0.0)?, finite(-1e-300)?])?)?, Vec::new(), None)?;
     builder.push_series(series("tenant-c", OverflowClass::Exact, "load", "us-iad", false, noise)?)?;
-    let depth = Chunk::new(SeriesKind::GaugeInt, vec_of(&TIMES)?, Vec::new(), Values::Signed(vec_of(&[i64::MIN, 0, i64::MAX])?), Vec::new(), None)?;
+    let depth = Chunk::new(SeriesKind::GaugeInt, vec_of(&TIMES)?, Vec::new(), Vec::new(), Values::Signed(vec_of(&[i64::MIN, 0, i64::MAX])?), Vec::new(), None)?;
     builder.push_series(series("tenant/a", OverflowClass::Exact, "depth", "us-iad", false, depth)?)?;
     let mut increases = Vec::new();
     for count in 1..=3u64 { increases.try_push(histogram(count)?).map_err(|_| BlockError::Allocation)?; }
     let total = Latest { total: Total::Histogram(histogram(40)?), start_ms: Some(1), ts_ms: 1_700_000_002_001 };
-    let latency = Chunk::new(SeriesKind::CumulativeHistogram, vec_of(&TIMES)?, vec_of(&starts)?, Values::Histograms(increases), Vec::new(), Some(total))?;
+    let latency = Chunk::new(SeriesKind::CumulativeHistogram, vec_of(&TIMES)?, vec_of(&starts)?, Vec::new(), Values::Histograms(increases), Vec::new(), Some(total))?;
     builder.push_series(series("tenant/a", OverflowClass::OverflowCatchAll, "latency", "eu", false, latency)?)?;
+    let ints = [
+        IntRollup { min: -3, max: 9, sum: 12, count: 4, last: 6, last_ts_ms: TIMES[0] },
+        IntRollup { min: i64::MIN, max: i64::MIN, sum: i64::MIN as i128 * 18_446_744_073_709_551_615, count: u64::MAX, last: i64::MIN, last_ts_ms: TIMES[0] + 7 },
+    ];
+    let depths = Chunk::new(SeriesKind::GaugeIntRollup, vec_of(TIMES.split_at(2).0)?, Vec::new(), Vec::new(), Values::IntRollups(vec_of(&ints)?), Vec::new(), None)?;
+    builder.push_series(series("tenant/b", OverflowClass::Exact, "depth", "us-iad", false, depths)?)?;
+    let reals = [
+        RealRollup { min: finite(-0.5)?, max: finite(2.5)?, sum: finite(1.75)?, count: 3, last: finite(-0.25)?, last_ts_ms: TIMES[0] },
+        RealRollup { min: finite(0.1)?, max: finite(1e300)?, sum: finite(1e300)?, count: 2, last: finite(0.1)?, last_ts_ms: TIMES[1] },
+    ];
+    let loads = Chunk::new(SeriesKind::GaugeFloatRollup, vec_of(TIMES.split_at(2).0)?, Vec::new(), Vec::new(), Values::RealRollups(vec_of(&reals)?), Vec::new(), None)?;
+    builder.push_series(series("tenant/b", OverflowClass::Exact, "load", "us-iad", false, loads)?)?;
+    let ended = Chunk::new(SeriesKind::EventCount, vec_of(TIMES.split_at(1).0)?, vec_of(&[None])?, Vec::new(), Values::Integers(vec_of(&[2])?), Vec::new(), None)?;
+    builder.push_series(series("tenant/b", OverflowClass::Exact, "session.end", "eu", false, ended)?)?;
     for seq in [2u64, 1] {
         let mut labels = Vec::new();
         labels.try_push(label("region", "eu", false)?).map_err(|_| BlockError::Allocation)?;
@@ -178,13 +193,13 @@ fn golden() -> Result<u64, BlockError> {
         }
         at = at.wrapping_add(1);
     }
-    // In order: tenant, tenant-c, tenant/a (two), tenant/b (two).
+    // In order: tenant, tenant-c, tenant/a (two), tenant/b (five).
     if selected(index, "tenant", false, "__other__", false)? != 0b1 { return Ok(0); }
-    if selected(index, "tenant", true, "us-iad", false)? != 0b10100 { return Ok(0); }
-    if selected(index, "tenant", true, "__other__", true)? != 0b100000 { return Ok(0); }
+    if selected(index, "tenant", true, "us-iad", false)? != 0b1110100 { return Ok(0); }
+    if selected(index, "tenant", true, "__other__", true)? != 0b100000000 { return Ok(0); }
     if selected(index, "tenant/", true, "eu", false)? != 0 { return Ok(0); }
     let block = draft.seal()?;
-    if read_all(&block.bytes)? != 20 { return Ok(0); }
+    if read_all(&block.bytes)? != 25 { return Ok(0); }
     Ok((block.hash.high >> 64) as u64)
 }
 

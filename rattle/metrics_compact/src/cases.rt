@@ -1,0 +1,201 @@
+//! What Rattle's interpreter and every translation answer to the same bytes.
+
+use metrics_block::{
+    Block, BlockBuilder, BlockHash, Chunk, Codec, CursorSpan, Event, Index, Label, Latest, Meta, OverflowClass, Resolution, Series, SeriesKind, Total,
+    Values, verify,
+};
+use metrics_core::DataQuality;
+use crate::catalog::{BlockInfo, copy_text};
+use crate::error::{CompactError, of_block, refused};
+use crate::merge::{Merger, Shape};
+use crate::plan::{Catalog, Limits, Task};
+
+/// The start of a minute.
+const START: u64 = 1_699_999_980_000;
+
+fn error_code(error: CompactError) -> u64 {
+    match error {
+        CompactError::Invalid => 1,
+        CompactError::Unordered => 2,
+        CompactError::Partial => 3,
+        CompactError::Limit => 4,
+        CompactError::Allocation => 5,
+        CompactError::Block(_) => 6,
+    }
+}
+
+fn vec_of<T: Copy + Drop>(items: &[T]) -> Result<Vec<T>, CompactError> {
+    let mut copy = Vec::new();
+    copy.try_extend_from_copies(items).map_err(|_| CompactError::Allocation)?;
+    Ok(copy)
+}
+
+fn label(key: &str, value: &str) -> Result<Vec<Label>, CompactError> {
+    let mut labels = Vec::new();
+    labels.try_push(Label { key: copy_text(key)?, value: copy_text(value)?, is_folded: false }).map_err(|_| CompactError::Allocation)?;
+    Ok(labels)
+}
+
+fn series(metric: &str, chunk: Chunk) -> Result<Series, CompactError> {
+    Ok(Series { scope: copy_text("tenant/a")?, class: OverflowClass::Exact, metric: copy_text(metric)?, labels: label("region", "eu")?, chunk })
+}
+
+/// A flush of the cursors `first..=last`: a counter that rises by `rise` twice, a gauge at the start of the minute, whose
+/// value is always 5, and the event `seq`.
+fn flushed(first: u64, last: u64, from: u64, rise: u64, seq: u64) -> Result<Block, CompactError> {
+    let meta = Meta {
+        resolution: Resolution::Raw, codec: Codec::Raw, start_ms: START, end_ms: START + 120_000,
+        cursor_spans: vec_of(&[CursorSpan { ring_epoch: 7, min_cursor: first, max_cursor: last }])?, import_batch_hashes: Vec::new(), replaces: Vec::new(),
+    };
+    let mut builder = BlockBuilder::new(meta, 4);
+    let from = START.wrapping_add(from % 60_000);
+    let times = vec_of(&[from, from.wrapping_add(1000)])?;
+    let latest = Latest { total: Total::Integer(rise), start_ms: Some(START), ts_ms: from.wrapping_add(1000) };
+    let counter = Chunk::new(SeriesKind::CumulativeInt, times, vec_of(&[None, Some(START)])?, vec_of(&[1, 0])?, Values::Integers(vec_of(&[rise, rise])?), Vec::new(), Some(latest));
+    builder.push_series(series("requests", counter.map_err(of_block)?)?).map_err(of_block)?;
+    let gauge = Chunk::new(SeriesKind::GaugeInt, vec_of(&[START])?, Vec::new(), Vec::new(), Values::Signed(vec_of(&[5])?), vec_of(&[from])?, None);
+    builder.push_series(series("depth", gauge.map_err(of_block)?)?).map_err(of_block)?;
+    let event = Event { scope: copy_text("tenant/b")?, kind: copy_text("session.end")?, ts_ms: START, emitter: 1, run: 9, seq, labels: label("region", "us")?, fields: Vec::new() };
+    builder.push_event(event).map_err(of_block)?;
+    builder.push_quality(copy_text("tenant/a")?, DataQuality::late_or_lagged()).map_err(of_block)?;
+    builder.build().map_err(of_block)?.seal().map_err(of_block)
+}
+
+fn opened(block: &Block) -> Result<Index, CompactError> { Index::open(&block.bytes, block.bytes.len() as u64).map_err(of_block) }
+
+fn listing(blocks: &[Block]) -> Result<Vec<BlockInfo>, CompactError> {
+    let mut infos = Vec::new();
+    for block in blocks { infos.try_push(BlockInfo::of(&opened(block)?, block.hash, block.bytes.len() as u64)?).map_err(|_| CompactError::Allocation)?; }
+    Ok(infos)
+}
+
+fn find(blocks: &[Block], hash: Option<BlockHash>) -> Result<&Block, CompactError> {
+    for block in blocks { if Some(block.hash) == hash { return Ok(block); } }
+    refused(CompactError::Invalid)
+}
+
+/// Runs a task on blocks in memory. The page of the step `swapped` comes with other bytes.
+fn run(blocks: &[Block], catalog: &Catalog, task: &Task, swapped: Option<(usize, &[u8])>) -> Result<Option<Block>, CompactError> {
+    let mut sources = Vec::new();
+    let mut indexes = Vec::new();
+    let job = catalog.job(task)?;
+    for at in job.blocks() {
+        let block = find(blocks, catalog.hash(*at))?;
+        indexes.try_push(opened(block)?).map_err(|_| CompactError::Allocation)?;
+        sources.try_push(block).map_err(|_| CompactError::Allocation)?;
+    }
+    let mut pages = 1usize;
+    for index in &indexes { pages = pages.saturating_add(index.pages().len()); }
+    let mut merger = Merger::new(job, indexes, Shape::new(Codec::Raw, 16, 2)?)?;
+    for step in 0..pages {
+        let Some((input, at)) = merger.wants() else { break; };
+        let Some(block) = sources.get(input) else { return refused(CompactError::Invalid); };
+        let index = opened(block)?;
+        let page = match swapped {
+            Some((place, other)) if place == step => other,
+            _ => index.stored(at, &block.bytes).map_err(of_block)?,
+        };
+        merger.supply(page)?;
+    }
+    match merger.finish()? { None => Ok(None), Some(draft) => Ok(Some(draft.seal().map_err(of_block)?)) }
+}
+
+/// Rolls up all that the minutes lack, and then merges the raw blocks. Gives the new blocks.
+fn compacted(blocks: &mut Vec<Block>) -> Result<(), CompactError> {
+    let catalog = Catalog::new(listing(blocks)?)?;
+    let limits = Limits::new(2, 8, 1 << 20)?;
+    let Some(task) = catalog.plan_rollup(&limits, Resolution::OneMinute, u64::MAX)? else { return refused(CompactError::Invalid); };
+    let Some(minutes) = run(blocks, &catalog, &task, None)? else { return refused(CompactError::Invalid); };
+    blocks.try_push(minutes).map_err(|_| CompactError::Allocation)?;
+    let catalog = Catalog::new(listing(blocks)?)?;
+    if catalog.plan_rollup(&limits, Resolution::OneMinute, u64::MAX)?.is_some() { return refused(CompactError::Invalid); }
+    for task in catalog.plan_merges(&limits)? {
+        let Some(merged) = run(blocks, &catalog, &task, None)? else { return refused(CompactError::Invalid); };
+        blocks.try_push(merged).map_err(|_| CompactError::Allocation)?;
+    }
+    Ok(())
+}
+
+/// The first bytes of the hash of every block that a compaction of two flushes and a repeated one writes, together.
+fn golden() -> Result<u64, CompactError> {
+    let mut blocks = Vec::new();
+    for (first, last, seq) in [(1, 10, 1), (21, 30, 2), (1, 10, 1)] {
+        blocks.try_push(flushed(first, last, first.wrapping_mul(1000), first, seq)?).map_err(|_| CompactError::Allocation)?;
+    }
+    compacted(&mut blocks)?;
+    let mut all = blocks.len() as u64;
+    for block in &blocks { all = all.rotate_left(7) ^ (block.hash.high >> 64) as u64; }
+    Ok(all)
+}
+
+pub fn golden_case(_data: &[u8]) -> u64 { match golden() { Ok(code) => code, Err(error) => error_code(error) } }
+
+/// What the counters of a block's tier add up to.
+fn requests(block: &Block) -> Result<u64, CompactError> {
+    let index = opened(block)?;
+    let mut sum = 0u64;
+    for at in index.event_spans().len()..index.pages().len() {
+        for chunk in index.chunks(at, index.stored(at, &block.bytes).map_err(of_block)?).map_err(of_block)? {
+            if chunk.kind() != SeriesKind::CumulativeInt { continue; }
+            for at in 0..chunk.timestamps().len() { sum = sum.wrapping_add(chunk.values().integer(at).unwrap_or(0)); }
+        }
+    }
+    Ok(sum)
+}
+
+/// A flush for each two bytes, which say when and how much, rolled up into one block. Its counter must have it all.
+fn conserved(data: &[u8]) -> Result<u64, CompactError> {
+    let mut blocks = Vec::new();
+    let mut wanted = 0u64;
+    let mut cursor = 1u64;
+    let mut left = data;
+    for _ in 0..8 {
+        let [from, rise, rest @ ..] = left else { break; };
+        blocks.try_push(flushed(cursor, cursor, *from as u64 * 230, *rise as u64, cursor)?).map_err(|_| CompactError::Allocation)?;
+        wanted = wanted.wrapping_add(*rise as u64 * 2);
+        cursor = cursor.wrapping_add(2);
+        left = rest;
+    }
+    let flushes = blocks.len();
+    compacted(&mut blocks)?;
+    let mut code = 0u64;
+    let mut at = 0usize;
+    for block in &blocks {
+        verify(&block.bytes).map_err(of_block)?;
+        if at >= flushes {
+            if requests(block)? != wanted { return refused(CompactError::Limit); }
+            code = code.rotate_left(9) ^ (block.hash.high >> 64) as u64;
+        }
+        at = at.wrapping_add(1);
+    }
+    Ok(code)
+}
+
+pub fn conserved_case(data: &[u8]) -> u64 { match conserved(data) { Ok(code) => code, Err(error) => error_code(error) } }
+
+/// A merge or a rollup of two flushes, whose first byte says which it is and at which step a page is swapped for the
+/// rest of the bytes. Gives the first bytes of the new block's hash.
+fn swapped(data: &[u8]) -> Result<u64, CompactError> {
+    let [plan, page @ ..] = data else { return refused(CompactError::Invalid); };
+    let output = if *plan >= 128 { Resolution::OneMinute } else { Resolution::Raw };
+    let mut blocks = Vec::new();
+    for (first, last) in [(1, 10), (21, 30)] {
+        blocks.try_push(flushed(first, last, 0, first, first)?).map_err(|_| CompactError::Allocation)?;
+    }
+    let catalog = Catalog::new(listing(&blocks)?)?;
+    let task = Task { output, inputs: vec_of(&[0, 1])? };
+    match run(&blocks, &catalog, &task, Some(((*plan % 128) as usize, page)))? {
+        Some(block) => { verify(&block.bytes).map_err(of_block)?; Ok((block.hash.high >> 64) as u64) }
+        None => Ok(0),
+    }
+}
+
+pub fn swapped_case(data: &[u8]) -> u64 { match swapped(data) { Ok(code) => code, Err(error) => error_code(error) } }
+
+/// A page like the one that `swapped_case` reads at a step, to change.
+pub fn golden_page(step: u8) -> Result<Vec<u8>, CompactError> {
+    let (first, last) = if step % 2 == 0 { (1, 10) } else { (21, 30) };
+    let block = flushed(first, last, 0, first, first)?;
+    let index = opened(&block)?;
+    vec_of(index.stored((step / 2) as usize, &block.bytes).map_err(of_block)?)
+}

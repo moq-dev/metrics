@@ -1,9 +1,9 @@
 -- How the chunk of a series is read.
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌, ◌≤◌
 from RattleIntegers.Integer use ℤ, pos
-from Rattle.metrics_block.specs.Columns use bucket, changed, delta, plain_list, positive, real, start, time, times_after, times_start
+from Rattle.metrics_block.specs.Columns use bucket, changed, delta, int_rollup, plain_list, positive, real, real_rollup, start, time, times_after, times_start
 from Rattle.metrics_block.specs.Format use Format, fail, return, ◌>>=◌
-from Rattle.metrics_block.specs.Model use is_gauge, kind
+from Rattle.metrics_block.specs.Model use is_cumulative, is_gauge, kind
 from Rattle.metrics_block.specs.Primitives use both, byte, integer, listed, narrow, optional, pair, varint
 from Rattle.metrics_block.types use
     chunk-MAX_DECIMALS as MAX_DECIMALS, chunk-Chunk as Chunk, chunk-Latest as Latest, chunk-StoredHistogram as StoredHistogram,
@@ -11,10 +11,13 @@ from Rattle.metrics_block.types use
     chunk-Values as Values, chunk-Values.Integers as Integers, chunk-Values.Positives as Positives,
     chunk-Values.ScaledPositives as ScaledPositives, chunk-Values.Signed as Signed, chunk-Values.Reals as Reals,
     chunk-Values.ScaledReals as ScaledReals, chunk-Values.Histograms as Histograms,
+    chunk-Values.IntRollups as IntRollups, chunk-Values.RealRollups as RealRollups,
     model-SeriesKind as SeriesKind, model-SeriesKind.CounterInt as CounterInt, model-SeriesKind.CounterFloat as CounterFloat,
     model-SeriesKind.CumulativeInt as CumulativeInt, model-SeriesKind.CumulativeFloat as CumulativeFloat,
     model-SeriesKind.GaugeInt as GaugeInt, model-SeriesKind.GaugeFloat as GaugeFloat,
-    model-SeriesKind.Histogram as HistogramKind, model-SeriesKind.CumulativeHistogram as CumulativeHistogram
+    model-SeriesKind.Histogram as HistogramKind, model-SeriesKind.CumulativeHistogram as CumulativeHistogram,
+    model-SeriesKind.GaugeIntRollup as GaugeIntRollup, model-SeriesKind.GaugeFloatRollup as GaugeFloatRollup,
+    model-SeriesKind.EventCount as EventCount, columns-IntRollup as IntRollup, columns-RealRollup as RealRollup
 from Rattle.metrics_core.types use number-Finite as Finite, number-NonNegativeFinite as Positive
 from Rattle.metrics_sketch.types use exp-BucketRun as BucketRun, exp-ExpHistogram as ExpHistogram
 from native.Bool use eqb, leb, ltb
@@ -43,6 +46,12 @@ positive_list = listed positive (λ _ now. record { last = now.value.field-0 }) 
 unfoldable pub real_list : Format (List Finite)
 real_list = listed real (λ _ now. record { last = now.field-0 }) (record { last = 0 })
 
+unfoldable pub int_rollup_list : Format (List IntRollup)
+int_rollup_list = listed int_rollup (λ _ now. record { last = now.last; ts = now.last_ts_ms }) (record { last = pos 0; ts = 0 })
+
+unfoldable pub real_rollup_list : Format (List RealRollup)
+real_rollup_list = listed real_rollup (λ _ now. record { last = now.last.field-0; ts = now.last_ts_ms }) (record { last = 0; ts = 0 })
+
 unfoldable pub histogram : Format StoredHistogram
 histogram = integer >>= λ scale. narrow >>= λ max_buckets. changed >>= λ zero_threshold. varint >>= λ zero_count.
     varint >>= λ count. changed >>= λ sum. optional (pair varint varint) >>= λ bounds.
@@ -59,10 +68,13 @@ count_values (Signed items) = length items
 count_values (Reals items) = length items
 count_values (ScaledReals _ items) = length items
 count_values (Histograms items) = length items
+count_values (IntRollups items) = length items
+count_values (RealRollups items) = length items
 
 abbrev pub suit : SeriesKind → Values → Bool
 suit CounterInt (Integers _) = true
 suit CumulativeInt (Integers _) = true
+suit EventCount (Integers _) = true
 suit CounterFloat (Positives _) = true
 suit CumulativeFloat (Positives _) = true
 suit CounterFloat (ScaledPositives decimals _) = leb decimals MAX_DECIMALS
@@ -72,6 +84,8 @@ suit GaugeFloat (Reals _) = true
 suit GaugeFloat (ScaledReals decimals _) = leb decimals MAX_DECIMALS
 suit HistogramKind (Histograms _) = true
 suit CumulativeHistogram (Histograms _) = true
+suit GaugeIntRollup (IntRollups _) = true
+suit GaugeFloatRollup (RealRollups _) = true
 suit _ _ = false
 
 unfoldable pub values : Format Values
@@ -82,7 +96,9 @@ values = byte >>= λ tag.
     (cond (eqb tag 3) (delta_list >>= λ items. return (Signed items))
     (cond (eqb tag 4) (real_list >>= λ items. return (Reals items))
     (cond (eqb tag 5) (byte >>= λ decimals. delta_list >>= λ items. return (ScaledReals decimals items))
-    (cond (eqb tag 6) (plain_list histogram >>= λ items. return (Histograms items)) fail))))))
+    (cond (eqb tag 6) (plain_list histogram >>= λ items. return (Histograms items))
+    (cond (eqb tag 7) (int_rollup_list >>= λ items. return (IntRollups items))
+    (cond (eqb tag 8) (real_rollup_list >>= λ items. return (RealRollups items)) fail))))))))
 
 abbrev pub suits_total : SeriesKind → Total → Bool
 suits_total CumulativeInt (Integer _) = true
@@ -114,6 +130,9 @@ starts_fit [] (_ ∷ _) = false
 starts_fit (_ ∷ _) [] = false
 starts_fit (start ∷ starts) (ts ∷ timestamps) = both (starts_by start ts) (starts_fit starts timestamps)
 
+abbrev pub resets_fit : List ℕ → ℕ → Bool → Bool
+resets_fit resets count cumulative = cond (eqb (length resets) 0) true (both cumulative (eqb (length resets) count))
+
 abbrev pub latest_suits : SeriesKind → Option Latest → Bool
 latest_suits _ none = true
 latest_suits which (some it) = suits_total which it.total
@@ -123,13 +142,13 @@ valid_chunk c =
     both (eqb (count_values c.values) (length c.timestamps)) (both (suit c.kind c.values)
       (both (ltb 0 (length c.timestamps + length c.ends))
         (both (cond (is_gauge c.kind) (eqb (length c.starts) 0) (starts_fit c.starts c.timestamps))
-          (latest_suits c.kind c.latest))))
+          (both (resets_fit c.resets (length c.timestamps) (is_cumulative c.kind)) (latest_suits c.kind c.latest)))))
 
 unfoldable pub chunk : Format Chunk
-chunk = kind >>= λ kind. time_list >>= λ timestamps. start_list >>= λ starts. values >>= λ values.
+chunk = kind >>= λ kind. time_list >>= λ timestamps. start_list >>= λ starts. plain_list varint >>= λ resets. values >>= λ values.
     time_list >>= λ ends. optional latest >>= λ latest.
-    cond (valid_chunk (record { kind = kind; timestamps = timestamps; starts = starts; values = values; ends = ends; latest = latest }))
-      (return (record { kind = kind; timestamps = timestamps; starts = starts; values = values; ends = ends; latest = latest })) fail
+    cond (valid_chunk (record { kind = kind; timestamps = timestamps; starts = starts; resets = resets; values = values; ends = ends; latest = latest }))
+      (return (record { kind = kind; timestamps = timestamps; starts = starts; resets = resets; values = values; ends = ends; latest = latest })) fail
 
 abbrev pub IsFinite : (bits : ℕ) → Type 0
 IsFinite bits = ¬ (bits / 2 ^ 52 % 2048 ≡ 2047)

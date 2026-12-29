@@ -1,0 +1,67 @@
+-- What samples of one bucket come to, and what a list of them holds.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.core.specs.Numbers.Int use wrapped
+from Rattle.core.specs.Traits.Cmp use Ordering, nat_cmp
+from Rattle.metrics_block.types use columns-IntRollup as IntRollup
+from Rattle.metrics_compact.types use rollup-Point as Point
+from RattleIntegers.Integer use ltb_ℤ, ◌+ℤ◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub stamp : ℕ → ℕ → ℕ
+stamp width ts_ms = ts_ms / width * width + (width - 1)
+
+abbrev pub capped : ℕ → ℕ
+capped n = cond (leb n (2 ^ 64 - 1)) n (2 ^ 64 - 1)
+
+abbrev pub is_later : IntRollup → IntRollup → Bool
+is_later a b = cond (ltb a.last_ts_ms b.last_ts_ms) true (cond (eqb a.last_ts_ms b.last_ts_ms) (ltb_ℤ a.last b.last) false)
+
+abbrev pub merged_ints : IntRollup → IntRollup → IntRollup
+merged_ints a b = record {
+  min = cond (ltb_ℤ b.min a.min) b.min a.min;
+  max = cond (ltb_ℤ a.max b.max) b.max a.max;
+  sum = wrapped 128 (a.sum +ℤ b.sum);
+  count = capped (a.count + b.count);
+  last = cond (is_later a b) b.last a.last;
+  last_ts_ms = cond (is_later a b) b.last_ts_ms a.last_ts_ms;
+}
+
+abbrev pub mass_of : {S : Type 0} → (S → ℕ) → Point S → ℕ
+mass_of mass it = mass it.sample
+
+abbrev pub resets_of : {S : Type 0} → Point S → ℕ
+resets_of it = it.resets
+
+-- How much the points of the chosen buckets have. A bucket goes by its last millisecond.
+abbrev pub held : {S : Type 0} → (Point S → ℕ) → (width : ℕ) → (chosen : ℕ → Bool) → List (Point S) → ℕ
+held _ _ _ [] = 0
+held amount width chosen (it ∷ rest) = cond (chosen (stamp width it.ts_ms)) (amount it) 0 + held amount width chosen rest
+
+abbrev pub is_after : Option ℕ → ℕ → Bool
+is_after none _ = true
+is_after (some last) now = ltb last now
+
+abbrev pub rises : {S : Type 0} → Option ℕ → List (Point S) → Bool
+rises _ [] = true
+rises last (it ∷ rest) = cond (is_after last it.ts_ms) (rises (some it.ts_ms) rest) false
+
+-- The time of the last point, or what came before all of them.
+abbrev pub final : {S : Type 0} → Option ℕ → List (Point S) → Option ℕ
+final last [] = last
+final _ (it ∷ rest) = final (some it.ts_ms) rest
+
+abbrev pub held_open : {S : Type 0} → (Point S → ℕ) → (chosen : ℕ → Bool) → Option (Point S) → ℕ
+held_open _ _ none = 0
+held_open amount chosen (some it) = cond (chosen it.ts_ms) (amount it) 0
+
+-- Once a point has gone out, another is always open.
+abbrev pub rises_open : {S : Type 0} → Option ℕ → Option (Point S) → Bool
+rises_open none none = true
+rises_open (some _) none = false
+rises_open last (some it) = is_after last it.ts_ms
+
+abbrev pub by_time : {S : Type 0} → Point S → Point S → Ordering
+by_time a b = nat_cmp a.ts_ms b.ts_ms

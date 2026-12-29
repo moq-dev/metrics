@@ -1,0 +1,363 @@
+//! What to merge and what to roll up. The grouping is a heuristic: `Catalog::job` and `Merger` check each plan.
+
+use metrics_block::{BlockHash, Resolution};
+use crate::catalog::BlockInfo;
+use crate::error::{CompactError, refused};
+use crate::order::sort;
+use crate::provenance::{Claims, Provenance, in_write_order};
+use crate::retain::sources;
+use crate::rollup::{stamp, width_ms};
+use crate::set::BlockSet;
+
+/// How much one job takes on.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct Limits { fanout: u32, inputs: u32, bytes: u64 }
+
+impl Limits {
+    /// A merge waits for `fanout` blocks of about one size. No plan merges more than `inputs` blocks or `bytes`, but for a
+    /// rollup of a single block. A rollup also reads the rolled up blocks of the same time, to find repeats.
+    pub fn new(fanout: u32, inputs: u32, bytes: u64) -> Result<Limits, CompactError>
+        ensures { (it : _) → result ≡ Ok it → (2 ≤ it.fanout) × (it.fanout ≤ it.inputs) × (0 < it.bytes) }
+    {
+        if fanout < 2 || inputs < fanout || bytes == 0 { return refused(CompactError::Invalid); }
+        Ok(Limits { fanout, inputs, bytes })
+    }
+}
+
+/// Blocks to merge, by their places in the catalog, and what tier their merge is for.
+#[derive(Eq, PartialEq, Drop)]
+pub struct Task {
+    pub output: Resolution,
+    pub inputs: Vec<usize>,
+}
+
+/// The visible blocks that no other replaces, oldest first.
+#[derive(Drop)]
+pub struct Catalog {
+    blocks: Vec<BlockInfo>,
+    /// Whether each block has sources that no other of its tier has. One that doesn't is a flush that came twice, and no
+    /// plan takes it: merged with others, it would share some of its sources with the block that has them already.
+    is_own: Vec<bool>,
+    /// Every visible block, replaced or not.
+    visible: BlockSet,
+}
+
+/// A checked task, as `Merger` takes it.
+#[derive(Drop)]
+pub struct Job {
+    pub(crate) output: Resolution,
+    pub(crate) input: Resolution,
+    /// The places of the blocks to read: the inputs from the first written to the last, and then the known ones.
+    pub(crate) blocks: Vec<usize>,
+    pub(crate) inputs: Vec<Provenance>,
+    /// Blocks that a rollup has already, whose gauges and events the inputs may repeat.
+    pub(crate) known: Vec<Provenance>,
+    /// What the output's tier and the coarser ones have already.
+    pub(crate) done: Provenance,
+    pub(crate) replaces: Vec<BlockHash>,
+}
+
+impl Job {
+    pub fn output(&self) -> Resolution { self.output }
+    /// The places in the catalog of the blocks whose footers `Merger::new` takes, in this order.
+    pub fn blocks(&self) -> &[usize] { &self.blocks }
+    /// The blocks to delete once the output is stored and no reader holds them. `prune` names them then.
+    pub fn replaces(&self) -> &[BlockHash] { &self.replaces }
+}
+
+/// The key that puts blocks in order, and a block's place.
+#[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
+struct Placed { end_ms: u64, start_ms: u64, hash: BlockHash, at: usize }
+
+/// Blocks of one tier, time partition and size go together.
+#[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Ord, Drop)]
+struct Group { tier: Resolution, partition: u64, level: u32 }
+
+#[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
+struct Grouped { group: Group, at: usize }
+
+/// The next coarser tier.
+fn above(tier: Resolution) -> Option<Resolution> {
+    match tier { Resolution::Raw => Some(Resolution::OneMinute), Resolution::OneMinute => Some(Resolution::OneHour), Resolution::OneHour => None }
+}
+
+/// The tier that a rollup reads.
+fn below(tier: Resolution) -> Option<Resolution> {
+    match tier { Resolution::Raw => None, Resolution::OneMinute => Some(Resolution::Raw), Resolution::OneHour => Some(Resolution::OneMinute) }
+}
+
+/// How much time the blocks of a tier may cover once they are merged: an hour, a day or thirty days.
+fn partition_ms(tier: Resolution) -> u64 {
+    match tier { Resolution::Raw => 3_600_000, Resolution::OneMinute => 86_400_000, Resolution::OneHour => 2_592_000_000 }
+}
+
+/// How many times `fanout` goes into a size, so that a block is rewritten about once for each.
+fn level_of(bytes: u64, fanout: u32) -> u32 {
+    let mut left = bytes;
+    let mut level = 0u32;
+    for _ in 0..64 {
+        left = left.checked_div(fanout as u64).unwrap_or(0);
+        if left == 0 { break; }
+        level = level.wrapping_add(1);
+    }
+    level
+}
+
+impl Catalog {
+    /// Takes all blocks that a listing shows.
+    pub fn new(blocks: Vec<BlockInfo>) -> Result<Catalog, CompactError> {
+        let mut visible = BlockSet::new();
+        let mut replaced = BlockSet::new();
+        for block in &blocks { visible.insert(block.hash)?; replaced.insert_all(&block.replaces)?; }
+        let mut places = Vec::new();
+        let mut waiting = Vec::new();
+        let mut at = 0usize;
+        for block in blocks {
+            if !replaced.has(block.hash) {
+                places.try_push(Placed { end_ms: block.end_ms, start_ms: block.start_ms, hash: block.hash, at }).map_err(|_| CompactError::Allocation)?;
+            }
+            waiting.try_push(Some(block)).map_err(|_| CompactError::Allocation)?;
+            at = at.wrapping_add(1);
+        }
+        sort(&mut places)?;
+        let mut live = Vec::new();
+        for place in places {
+            let Some(slot) = waiting.get_mut(place.at) else { return refused(CompactError::Invalid); };
+            let Some(block) = slot.take() else { return refused(CompactError::Invalid); };
+            live.try_push(block).map_err(|_| CompactError::Allocation)?;
+        }
+        let is_own = owners(&live)?;
+        Ok(Catalog { blocks: live, is_own, visible })
+    }
+
+    fn is_own(&self, at: usize) -> bool { match self.is_own.get(at) { Some(is_own) => *is_own, None => false } }
+
+    pub fn blocks(&self) -> &[BlockInfo] { &self.blocks }
+    pub fn len(&self) -> usize { self.blocks.len() }
+    pub fn hash(&self, at: usize) -> Option<BlockHash> { Some(self.blocks.get(at)?.hash) }
+
+    /// What a tier and the coarser ones have. A flush may come again after a finer rollup of it is gone.
+    fn done(&self, output: Resolution) -> Result<Provenance, CompactError> {
+        let mut all = sources(&self.blocks, output)?;
+        let mut next = above(output);
+        for _ in 0..2 {
+            let Some(tier) = next else { break; };
+            all = all.union(&sources(&self.blocks, tier)?)?;
+            next = above(tier);
+        }
+        Ok(all)
+    }
+
+    /// The oldest blocks that a tier still lacks, once the first of their buckets has closed. Late data is just another
+    /// block that the tier lacks, and so becomes a small rollup of its own. It passes over what is `stranded`.
+    pub fn plan_rollup(&self, limits: &Limits, output: Resolution, now_ms: u64) -> Result<Option<Task>, CompactError> {
+        let Some(input) = below(output) else { return refused(CompactError::Invalid); };
+        let done = self.done(output)?;
+        let mut picked = Provenance::empty();
+        let mut inputs: Vec<usize> = Vec::new();
+        let mut bytes = 0u64;
+        let mut at = 0usize;
+        for block in &self.blocks {
+            let is_closed = match stamp(block.start_ms, width_ms(output)) { Some(last) => last < now_ms, None => false };
+            let is_free = block.resolution == input && self.is_own(at) && !done.shares_with(&block.provenance);
+            if is_closed && is_free && !picked.shares_with(&block.provenance) {
+                let more = bytes.saturating_add(block.bytes);
+                if !inputs.is_empty() && (inputs.len() as u64 >= limits.inputs as u64 || more > limits.bytes) { break; }
+                bytes = more;
+                picked = picked.union(&block.provenance)?;
+                inputs.try_push(at).map_err(|_| CompactError::Allocation)?;
+            }
+            at = at.wrapping_add(1);
+        }
+        if inputs.is_empty() { return Ok(None); }
+        Ok(Some(Task { output, inputs }))
+    }
+
+    /// The blocks that a tier will never take, as it has only some of their sources. Only a flush that came again with
+    /// other cursors makes one, so this is worth an alarm.
+    pub fn stranded(&self, output: Resolution) -> Result<Vec<usize>, CompactError> {
+        let Some(input) = below(output) else { return refused(CompactError::Invalid); };
+        let done = self.done(output)?;
+        let mut all = Vec::new();
+        let mut at = 0usize;
+        for block in &self.blocks {
+            if block.resolution == input && done.shares_with(&block.provenance) && !done.covers(&block.provenance) {
+                all.try_push(at).map_err(|_| CompactError::Allocation)?;
+            }
+            at = at.wrapping_add(1);
+        }
+        Ok(all)
+    }
+
+    /// Merges of blocks of one tier, time partition and about one size. A block that the next tier lacks waits, as a merge
+    /// of it with one that is rolled up already couldn't be rolled up any more.
+    pub fn plan_merges(&self, limits: &Limits) -> Result<Vec<Task>, CompactError> {
+        let minutes = self.done(Resolution::OneMinute)?;
+        let hours = self.done(Resolution::OneHour)?;
+        let mut ready = Vec::new();
+        let mut at = 0usize;
+        for block in &self.blocks {
+            let is_ready = match above(block.resolution) {
+                None => true,
+                Some(Resolution::OneMinute) => minutes.covers(&block.provenance),
+                Some(_) => hours.covers(&block.provenance),
+            };
+            if is_ready && self.is_own(at) && block.bytes < limits.bytes {
+                let partition = block.start_ms.checked_div(partition_ms(block.resolution)).unwrap_or(0);
+                let group = Group { tier: block.resolution, partition, level: level_of(block.bytes, limits.fanout) };
+                ready.try_push(Grouped { group, at }).map_err(|_| CompactError::Allocation)?;
+            }
+            at = at.wrapping_add(1);
+        }
+        sort(&mut ready)?;
+        let mut tasks = Vec::new();
+        let mut open: Option<(Group, Vec<usize>, u64)> = None;
+        for next in ready {
+            let Some(block) = self.blocks.get(next.at) else { return refused(CompactError::Invalid); };
+            open = Some(match open {
+                Some((group, mut inputs, bytes)) => {
+                    let more = bytes.saturating_add(block.bytes);
+                    if group == next.group && (inputs.len() as u64) < limits.inputs as u64 && more <= limits.bytes {
+                        inputs.try_push(next.at).map_err(|_| CompactError::Allocation)?;
+                        (group, inputs, more)
+                    } else {
+                        add_task(&mut tasks, group.tier, inputs, limits)?;
+                        (next.group, one(next.at)?, block.bytes)
+                    }
+                }
+                None => (next.group, one(next.at)?, block.bytes),
+            });
+        }
+        if let Some((group, inputs, _)) = open { add_task(&mut tasks, group.tier, inputs, limits)?; }
+        Ok(tasks)
+    }
+
+    /// Checks a task, whoever made it, and says which blocks its output replaces.
+    ///
+    /// A merge replaces each of its inputs, and what they replaced themselves if that is still visible. So nothing that
+    /// was merged comes back, whenever a crash keeps old blocks around.
+    pub fn job(&self, task: &Task) -> Result<Job, CompactError>
+        ensures replaces {
+            (job : _) → result ≡ Ok job → job.input ≡ job.output → specs.AllReplaced self.now.blocks job.replaces task.now.inputs
+        }
+    {
+        let Some(first) = task.inputs.first() else { return refused(CompactError::Invalid); };
+        let Some(first) = self.blocks.get(*first) else { return refused(CompactError::Invalid); };
+        let input = first.resolution;
+        let is_merge = input == task.output;
+        if !is_merge && below(task.output) != Some(input) { return refused(CompactError::Invalid); }
+        let mut blocks = self.written(&task.inputs, input)?;
+        let inputs = self.provenances(&blocks)?;
+        let replaces = if is_merge { self.replaced_by(&task.inputs)? } else { Vec::new() };
+        let done = if is_merge { Provenance::empty() } else { self.done(task.output)? };
+        // Only raw blocks have what can repeat under other sources.
+        let places = if is_merge || input != Resolution::Raw { Vec::new() } else { self.known(&task.inputs, &done)? };
+        let known = self.provenances(&places)?;
+        blocks.try_extend_from_copies(&places).map_err(|_| CompactError::Allocation)?;
+        Ok(Job { output: task.output, input, blocks, inputs, known, done, replaces })
+    }
+
+    /// The inputs from the first written to the last, all of one tier and none twice.
+    fn written(&self, places: &[usize], tier: Resolution) -> Result<Vec<usize>, CompactError> {
+        let mut taken = BlockSet::new();
+        let mut blocks = Vec::new();
+        for at in places {
+            let Some(block) = self.blocks.get(*at) else { return refused(CompactError::Invalid); };
+            if block.resolution != tier || taken.has(block.hash) { return refused(CompactError::Invalid); }
+            taken.insert(block.hash)?;
+            blocks.try_push((&block.provenance, block.end_ms)).map_err(|_| CompactError::Allocation)?;
+        }
+        let mut order = Vec::new();
+        for place in in_write_order(&blocks)? {
+            let Some(at) = places.get(place) else { return refused(CompactError::Invalid); };
+            order.try_push(*at).map_err(|_| CompactError::Allocation)?;
+        }
+        Ok(order)
+    }
+
+    /// The raw blocks that a rollup has and that overlap the inputs in time.
+    fn known(&self, inputs: &[usize], done: &Provenance) -> Result<Vec<usize>, CompactError> {
+        let mut start_ms = u64::MAX;
+        let mut end_ms = 0u64;
+        for at in inputs {
+            let Some(block) = self.blocks.get(*at) else { return refused(CompactError::Invalid); };
+            start_ms = start_ms.min(block.start_ms);
+            end_ms = end_ms.max(block.end_ms);
+        }
+        let mut known = Vec::new();
+        let mut at = 0usize;
+        for block in &self.blocks {
+            let overlaps = block.start_ms < end_ms && start_ms < block.end_ms;
+            if block.resolution == Resolution::Raw && overlaps && self.is_own(at) && done.covers(&block.provenance) {
+                known.try_push(at).map_err(|_| CompactError::Allocation)?;
+            }
+            at = at.wrapping_add(1);
+        }
+        Ok(known)
+    }
+
+    fn provenances(&self, places: &[usize]) -> Result<Vec<Provenance>, CompactError> {
+        let mut all = Vec::new();
+        for at in places {
+            let Some(block) = self.blocks.get(*at) else { return refused(CompactError::Invalid); };
+            all.try_push(block.provenance.copy()?).map_err(|_| CompactError::Allocation)?;
+        }
+        Ok(all)
+    }
+
+    fn replaced_by(&self, inputs: &[usize]) -> Result<Vec<BlockHash>, CompactError>
+        ensures { (all : _) → result ≡ Ok all → specs.AllReplaced self.now.blocks all inputs.now }
+    {
+        let mut all = Vec::new();
+        for at in inputs {
+            let Some(block) = self.blocks.get(*at) else { return refused(CompactError::Invalid); };
+            all.try_push(block.hash).map_err(|_| CompactError::Allocation)?;
+        }
+        self.carry(inputs, &mut all)?;
+        Ok(all)
+    }
+
+    /// Adds what the inputs replace and a listing still shows, each once.
+    fn carry(&self, inputs: &[usize], all: &mut Vec<BlockHash>) -> Result<(), CompactError>
+        ensures { result ≡ Ok tt → (more : _) × (all.new ≡ all.old ++ more) }
+    {
+        let mut seen = BlockSet::new();
+        seen.insert_all(all)?;
+        for at in inputs {
+            let Some(block) = self.blocks.get(*at) else { return refused(CompactError::Invalid); };
+            for hash in &block.replaces {
+                if !self.visible.has(*hash) || seen.has(*hash) { continue; }
+                seen.insert(*hash)?;
+                all.try_push(*hash).map_err(|_| CompactError::Allocation)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn owners(blocks: &[BlockInfo]) -> Result<Vec<bool>, CompactError> {
+    let mut marks = Vec::new();
+    let (mut raw, mut minutes, mut hours) = (Claims::new(), Claims::new(), Claims::new());
+    let mut at = 0usize;
+    for block in blocks {
+        marks.try_push(false).map_err(|_| CompactError::Allocation)?;
+        let claims = match block.resolution { Resolution::Raw => &mut raw, Resolution::OneMinute => &mut minutes, Resolution::OneHour => &mut hours };
+        claims.add(at, &block.provenance)?;
+        at = at.wrapping_add(1);
+    }
+    raw.mark_own(&mut marks)?;
+    minutes.mark_own(&mut marks)?;
+    hours.mark_own(&mut marks)?;
+    Ok(marks)
+}
+
+fn one(at: usize) -> Result<Vec<usize>, CompactError> {
+    let mut all = Vec::new();
+    all.try_push(at).map_err(|_| CompactError::Allocation)?;
+    Ok(all)
+}
+
+fn add_task(tasks: &mut Vec<Task>, output: Resolution, inputs: Vec<usize>, limits: &Limits) -> Result<(), CompactError> {
+    if (inputs.len() as u64) < limits.fanout as u64 { return Ok(()); }
+    tasks.try_push(Task { output, inputs }).map_err(|_| CompactError::Allocation)
+}

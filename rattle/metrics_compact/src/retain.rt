@@ -1,0 +1,185 @@
+//! Which blocks are past their time. Nothing here deletes one.
+
+use std::cmp::Ordering;
+use metrics_block::{BlockHash, Resolution};
+use crate::catalog::BlockInfo;
+use crate::error::{CompactError, refused};
+use crate::provenance::Provenance;
+use crate::set::BlockSet;
+
+/// How long each tier keeps its blocks. A coarser tier keeps them at least as long as a finer one, so that no time
+/// between them is in no tier.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct Retention {
+    hot_ms: u64,
+    raw_ms: u64,
+    minute_ms: u64,
+    hour_ms: u64,
+    ghost ordered: { (hot_ms ≤ raw_ms) × (raw_ms ≤ minute_ms) × (minute_ms ≤ hour_ms) },
+}
+
+impl Retention {
+    /// Refuses windows that aren't in order. It never clamps one.
+    pub fn new(hot_ms: u64, raw_ms: u64, minute_ms: u64, hour_ms: u64) -> Result<Retention, CompactError>
+        ensures accepts {
+            (hot_ms ≤ raw_ms) × (raw_ms ≤ minute_ms) × (minute_ms ≤ hour_ms) → (it : _) × (result ≡ Ok it)
+        }
+        ensures keeps {
+            (it : _) → result ≡ Ok it → (it.hot_ms ≡ hot_ms) × (it.raw_ms ≡ raw_ms) × (it.minute_ms ≡ minute_ms) × (it.hour_ms ≡ hour_ms)
+        }
+    {
+        if hot_ms > raw_ms || raw_ms > minute_ms || minute_ms > hour_ms { return refused(CompactError::Unordered); }
+        Ok(Retention { hot_ms, raw_ms, minute_ms, hour_ms })
+    }
+
+    /// How long memory keeps samples, before a flush.
+    pub fn hot_ms(&self) -> u64 { self.hot_ms }
+
+    pub fn window_ms(&self, tier: Resolution) -> u64
+        ensures { result ≡ specs.window self.now tier }
+    { match tier { Resolution::Raw => self.raw_ms, Resolution::OneMinute => self.minute_ms, Resolution::OneHour => self.hour_ms } }
+}
+
+/// The retention of every scope: one for all, and others for some scopes and those below them.
+#[derive(Drop)]
+pub struct Policy { all: Retention, scopes: Vec<(String, Retention)> }
+
+/// Where a scope sorts among those below another: before, among or after them. `above` itself sorts before.
+fn side(scope: &str, above: &str) -> Ordering {
+    let (scope, above) = (scope.as_bytes(), above.as_bytes());
+    match scope.split_at_checked(above.len()) {
+        Some((front, [next, ..])) => front.cmp(above).then(next.cmp(&b'/')),
+        _ => if scope > above { Ordering::Greater } else { Ordering::Less },
+    }
+}
+
+impl Policy {
+    pub fn new(all: Retention) -> Policy { Policy { all, scopes: Vec::new() } }
+
+    /// Sets what a scope and those below it keep. The longest scope that has one decides.
+    pub fn set(&mut self, scope: String, retention: Retention) -> Result<(), CompactError> {
+        // `new` sets what the root keeps.
+        if scope.is_empty() { return refused(CompactError::Invalid); }
+        for it in &self.scopes { if it.0 == scope { return refused(CompactError::Invalid); } }
+        self.scopes.try_push((scope, retention)).map_err(|_| CompactError::Allocation)
+    }
+
+    /// How long to keep a block that has scopes from `first` through `last`. One that scopes share stays for whichever
+    /// keeps it longest.
+    fn window_ms(&self, scopes: Option<(&str, &str)>, tier: Resolution) -> u64 {
+        let Some((first, last)) = scopes else { return self.all.window_ms(tier); };
+        // The longest that decides for every scope of the block.
+        let mut depth = 0usize;
+        let mut longest = self.all.window_ms(tier);
+        for it in &self.scopes {
+            let above = it.0.as_str();
+            let has_all = (first == above && last == above) || (side(first, above) == Ordering::Equal && side(last, above) == Ordering::Equal);
+            if has_all && above.len() > depth { depth = above.len(); longest = it.1.window_ms(tier); }
+        }
+        // And any longer one that decides for some of them, as far as the first and the last tell.
+        for it in &self.scopes {
+            let above = it.0.as_str();
+            let may_have = (first <= above && above <= last) || (side(first, above) != Ordering::Greater && side(last, above) != Ordering::Less);
+            if may_have && above.len() > depth { longest = longest.max(it.1.window_ms(tier)); }
+        }
+        longest
+    }
+}
+
+/// Whether a time range ended a window ago.
+fn is_past(end_ms: u64, now_ms: u64, window_ms: u64) -> bool
+    ensures { result ≡ specs.is_past end_ms now_ms window_ms }
+{ end_ms <= now_ms && now_ms - end_ms >= window_ms }
+
+/// When the newest block of a tier ends. That block is its horizon.
+fn horizon_ms(blocks: &[BlockInfo], tier: Resolution) -> u64
+    ensures { result ≡ specs.horizon tier blocks.now }
+{
+    let mut newest = 0u64;
+    for block in blocks { if block.resolution == tier && block.end_ms > newest { newest = block.end_ms; } }
+    newest
+}
+
+/// Whether a block that isn't held may go, given the horizon of its tier and its window.
+fn is_expired(block: &BlockInfo, horizon_ms: u64, now_ms: u64, window_ms: u64) -> bool
+    ensures { result ≡ specs.is_expired block.now horizon_ms now_ms window_ms }
+{ block.end_ms < horizon_ms && is_past(block.end_ms, now_ms, window_ms) }
+
+/// The blocks that may be deleted, by their places in the list, which has every visible block.
+///
+/// A block goes once another replaced it, or once its window is past. Until then it stays, and so does one that is in
+/// `leased`, the newest of each tier, one whose samples a coarser tier still lacks and should have, and one that
+/// replaces a block that is still there. The last would come back to life. A rollup also stays while a finer block has
+/// any of its sources, or that block would be rolled up again, or be stranded.
+pub fn prune(blocks: &[BlockInfo], policy: &Policy, now_ms: u64, leased: &BlockSet) -> Result<Vec<usize>, CompactError>
+    ensures {
+        (gone : _) → result ≡ Ok gone → specs.All (λ at. specs.MayGo blocks.now leased.now now_ms at) gone
+    }
+{
+    let mut visible = BlockSet::new();
+    let mut replaced = BlockSet::new();
+    for block in blocks { visible.insert(block.hash)?; replaced.insert_all(&block.replaces)?; }
+    let raw = sources(blocks, Resolution::Raw)?;
+    let (minutes, hours) = (sources(blocks, Resolution::OneMinute)?, sources(blocks, Resolution::OneHour)?);
+    let horizons = (horizon_ms(blocks, Resolution::Raw), horizon_ms(blocks, Resolution::OneMinute), horizon_ms(blocks, Resolution::OneHour));
+    let known = Known { policy, now_ms, leased, visible: &visible, replaced: &replaced, raw: &raw, minutes: &minutes, hours: &hours };
+    let mut gone = Vec::new();
+    let mut at = 0usize;
+    for block in blocks {
+        let horizon_ms = match block.resolution { Resolution::Raw => horizons.0, Resolution::OneMinute => horizons.1, Resolution::OneHour => horizons.2 };
+        if known.may_go(block, horizon_ms) { gone.try_push(at).map_err(|_| CompactError::Allocation)?; }
+        at += 1;
+    }
+    Ok(gone)
+}
+
+/// What decides for each block, once for all of them.
+#[derive(Drop)]
+struct Known<'a> {
+    policy: &'a Policy,
+    now_ms: u64,
+    leased: &'a BlockSet,
+    visible: &'a BlockSet,
+    replaced: &'a BlockSet,
+    raw: &'a Provenance,
+    minutes: &'a Provenance,
+    hours: &'a Provenance,
+}
+
+impl Known<'_> {
+    fn may_go(&self, block: &BlockInfo, horizon_ms: u64) -> bool
+        ensures {
+            result ≡ true → (specs.holds self.now.leased.now.hashes block.now.hash ≡ false)
+            × ((specs.holds self.now.replaced.now.hashes block.now.hash ≡ true)
+              ⊎ ((window_ms : ℕ) × (specs.is_expired block.now horizon_ms self.now.now_ms window_ms ≡ true)))
+        }
+    {
+        if self.leased.has(block.hash) || any_of(self.visible, &block.replaces) { return false; }
+        if self.replaced.has(block.hash) { return true; }
+        let scopes = match &block.scopes { None => None, Some((first, last)) => Some((first.as_str(), last.as_str())) };
+        let sources = &block.provenance;
+        let is_in_hours = self.hours.covers(sources) || self.is_past(block, scopes, Resolution::OneHour);
+        let is_done = match block.resolution {
+            Resolution::Raw => self.minutes.covers(sources) || (is_in_hours && self.is_past(block, scopes, Resolution::OneMinute)),
+            Resolution::OneMinute => is_in_hours && !self.raw.shares_with(sources),
+            Resolution::OneHour => !self.raw.shares_with(sources) && !self.minutes.shares_with(sources),
+        };
+        is_done && is_expired(block, horizon_ms, self.now_ms, self.policy.window_ms(scopes, block.resolution))
+    }
+
+    fn is_past(&self, block: &BlockInfo, scopes: Option<(&str, &str)>, tier: Resolution) -> bool {
+        is_past(block.end_ms, self.now_ms, self.policy.window_ms(scopes, tier))
+    }
+}
+
+fn any_of(set: &BlockSet, hashes: &[BlockHash]) -> bool {
+    for hash in hashes { if set.has(*hash) { return true; } }
+    false
+}
+
+/// Everything that a tier has, whichever of its blocks has it.
+pub(crate) fn sources(blocks: &[BlockInfo], tier: Resolution) -> Result<Provenance, CompactError> {
+    let mut all = Provenance::empty();
+    for block in blocks { if block.resolution == tier { all.add(&block.provenance)?; } }
+    all.joined()
+}

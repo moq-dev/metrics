@@ -3,7 +3,7 @@
 use metrics_core::{Finite, NonNegativeFinite};
 use metrics_sketch::exp::{Bounds, BucketRun, ExpHistogram};
 use metrics_sketch::mapping::{BucketLimit, Scale};
-use crate::columns::{Buckets, Deltas, Positives, Reals, Starts, Times, finite, get_changed, get_list, put_changed, put_list};
+use crate::columns::{Buckets, Deltas, IntRollup, IntRollups, Positives, RealRollup, RealRollups, Reals, Starts, Times, finite, get_changed, get_list, put_changed, put_list};
 use crate::error::BlockError;
 use crate::model::SeriesKind;
 use crate::wire::{Reader, Wire, get_listed, put_listed, refused};
@@ -150,6 +150,10 @@ pub enum Values {
     /// Float gauges that are whole numbers of `10^-decimals`.
     ScaledReals(u8, Vec<i64>),
     Histograms(Vec<StoredHistogram>),
+    /// Integer gauges, rolled up.
+    IntRollups(Vec<IntRollup>),
+    /// Float gauges, rolled up.
+    RealRollups(Vec<RealRollup>),
 }
 
 impl Values {
@@ -164,6 +168,8 @@ impl Values {
             Values::Reals(items) => items.len(),
             Values::ScaledReals(_, items) => items.len(),
             Values::Histograms(items) => items.len(),
+            Values::IntRollups(items) => items.len(),
+            Values::RealRollups(items) => items.len(),
         }
     }
 
@@ -171,13 +177,15 @@ impl Values {
         ensures { result ≡ specs.suit kind self.now }
     {
         match (kind, self) {
-            (SeriesKind::CounterInt | SeriesKind::CumulativeInt, Values::Integers(_)) => true,
+            (SeriesKind::CounterInt | SeriesKind::CumulativeInt | SeriesKind::EventCount, Values::Integers(_)) => true,
             (SeriesKind::CounterFloat | SeriesKind::CumulativeFloat, Values::Positives(_)) => true,
             (SeriesKind::CounterFloat | SeriesKind::CumulativeFloat, Values::ScaledPositives(decimals, _)) => *decimals <= MAX_DECIMALS,
             (SeriesKind::GaugeInt, Values::Signed(_)) => true,
             (SeriesKind::GaugeFloat, Values::Reals(_)) => true,
             (SeriesKind::GaugeFloat, Values::ScaledReals(decimals, _)) => *decimals <= MAX_DECIMALS,
             (SeriesKind::Histogram | SeriesKind::CumulativeHistogram, Values::Histograms(_)) => true,
+            (SeriesKind::GaugeIntRollup, Values::IntRollups(_)) => true,
+            (SeriesKind::GaugeFloatRollup, Values::RealRollups(_)) => true,
             _ => false,
         }
     }
@@ -195,6 +203,8 @@ impl Wire for Values {
             Values::Reals(items) => { 4u8.put(out)?; put_listed(Reals::new(), items, out) }
             Values::ScaledReals(decimals, items) => { 5u8.put(out)?; decimals.put(out)?; put_listed(Deltas::new(), items, out) }
             Values::Histograms(items) => { 6u8.put(out)?; put_list(items, out) }
+            Values::IntRollups(items) => { 7u8.put(out)?; put_listed(IntRollups::new(), items, out) }
+            Values::RealRollups(items) => { 8u8.put(out)?; put_listed(RealRollups::new(), items, out) }
         }
     }
 
@@ -207,6 +217,8 @@ impl Wire for Values {
         if tag == 4 { return Ok(Values::Reals(get_listed(Reals::new(), input)?)); }
         if tag == 5 { let decimals = u8::get(input)?; return Ok(Values::ScaledReals(decimals, get_listed(Deltas::new(), input)?)); }
         if tag == 6 { return Ok(Values::Histograms(get_list(input)?)); }
+        if tag == 7 { return Ok(Values::IntRollups(get_listed(IntRollups::new(), input)?)); }
+        if tag == 8 { return Ok(Values::RealRollups(get_listed(RealRollups::new(), input)?)); }
         refused(BlockError::Unsupported)
     }
 }
@@ -289,11 +301,18 @@ pub struct Chunk {
     pub(crate) timestamps: Vec<u64>,
     /// When each increase began, if its source said. Gauges have none.
     pub(crate) starts: Vec<Option<u64>>,
+    /// How often a cumulative source started over in each sample. Nothing if it never did, or isn't cumulative.
+    pub(crate) resets: Vec<u64>,
     pub(crate) values: Values,
     /// When the series ended, which is no sample.
     pub(crate) ends: Vec<u64>,
     pub(crate) latest: Option<Latest>,
 }
+
+/// Whether there is one count of resets for each sample of a cumulative series, or none at all.
+fn resets_fit(resets: &[u64], count: usize, is_cumulative: bool) -> bool
+    ensures { result ≡ specs.resets_fit resets.now count is_cumulative }
+{ resets.is_empty() || (is_cumulative && resets.len() == count) }
 
 /// Whether there is one start for each timestamp, and none is later.
 fn starts_fit(starts: &[Option<u64>], timestamps: &[u64]) -> bool
@@ -313,14 +332,15 @@ fn starts_fit(starts: &[Option<u64>], timestamps: &[u64]) -> bool
 impl Chunk {
     /// Refuses columns that don't belong together. The timestamps have to rise, which `encode_chunks` checks.
     pub fn new(
-        kind: SeriesKind, timestamps: Vec<u64>, starts: Vec<Option<u64>>, values: Values, ends: Vec<u64>, latest: Option<Latest>,
+        kind: SeriesKind, timestamps: Vec<u64>, starts: Vec<Option<u64>>, resets: Vec<u64>, values: Values, ends: Vec<u64>,
+        latest: Option<Latest>,
     ) -> Result<Chunk, BlockError>
         ensures {
             (chunk : _) → result ≡ Ok chunk → (chunk.kind ≡ kind) × (chunk.timestamps ≡ timestamps) × (chunk.starts ≡ starts)
-            × (chunk.values ≡ values) × (chunk.ends ≡ ends) × (chunk.latest ≡ latest)
+            × (chunk.resets ≡ resets) × (chunk.values ≡ values) × (chunk.ends ≡ ends) × (chunk.latest ≡ latest)
         }
     {
-        let chunk = Chunk { kind, timestamps, starts, values, ends, latest };
+        let chunk = Chunk { kind, timestamps, starts, resets, values, ends, latest };
         if !chunk.is_valid() { return refused(BlockError::Invalid); }
         Ok(chunk)
     }
@@ -329,18 +349,23 @@ impl Chunk {
     pub fn timestamps(&self) -> &[u64] { &self.timestamps }
     /// When each increase began, if its source said. A gauge has none.
     pub fn starts(&self) -> &[Option<u64>] { &self.starts }
+    /// How often a cumulative source started over in each sample. Empty if it never did.
+    pub fn resets(&self) -> &[u64] { &self.resets }
     pub fn values(&self) -> &Values { &self.values }
     /// When the series ended.
     pub fn ends(&self) -> &[u64] { &self.ends }
     pub fn latest(&self) -> Option<&Latest> { self.latest.as_ref() }
+    pub fn into_latest(self) -> Option<Latest> { self.latest }
 
     /// More bytes than it is written in, reckoned from its lengths alone.
     pub(crate) fn most_bytes(&self) -> u64 {
-        // A timestamp takes at most 10 bytes, a start 11 and a float 11. An end takes 10.
-        let mut most = 100 + 32 * (self.timestamps.len() as u64).min(0xffff_ffff) + 10 * (self.ends.len() as u64).min(0xffff_ffff);
+        // A timestamp takes at most 10 bytes, a start 11, a count of resets 10 and a float 11. An end takes 10.
+        let mut most = 100 + 42 * (self.timestamps.len() as u64).min(0xffff_ffff) + 10 * (self.ends.len() as u64).min(0xffff_ffff);
         if let Values::Histograms(items) = &self.values {
             for item in items { most = most.saturating_add(item.most_bytes()); }
         }
+        // A rollup takes at most 4 floats, or 3 integers and 20 bytes, and then 20 more.
+        if matches!(&self.values, Values::IntRollups(_) | Values::RealRollups(_)) { most = most.saturating_add(70 * (self.timestamps.len() as u64).min(0xffff_ffff)); }
         if let Some(Latest { total: Total::Histogram(total), .. }) = &self.latest { most = most.saturating_add(total.most_bytes()); }
         most
     }
@@ -354,6 +379,7 @@ impl Chunk {
         if self.kind.is_gauge() {
             if !self.starts.is_empty() { return false; }
         } else if !starts_fit(&self.starts, &self.timestamps) { return false; }
+        if !resets_fit(&self.resets, self.timestamps.len(), self.kind.is_cumulative()) { return false; }
         match &self.latest {
             None => true,
             Some(latest) => latest.total.suits(self.kind),
@@ -369,6 +395,7 @@ impl Wire for Chunk {
         self.kind.put(out)?;
         put_listed(Times::new(), &self.timestamps, out)?;
         put_listed(Starts::new(), &self.starts, out)?;
+        put_list(&self.resets, out)?;
         self.values.put(out)?;
         put_listed(Times::new(), &self.ends, out)?;
         self.latest.put(out)
@@ -378,10 +405,11 @@ impl Wire for Chunk {
         let kind = SeriesKind::get(input)?;
         let timestamps = get_listed(Times::new(), input)?;
         let starts = get_listed(Starts::new(), input)?;
+        let resets = get_list(input)?;
         let values = Values::get(input)?;
         let ends = get_listed(Times::new(), input)?;
         let latest = <Option<Latest>>::get(input)?;
-        let chunk = Chunk { kind, timestamps, starts, values, ends, latest };
+        let chunk = Chunk { kind, timestamps, starts, resets, values, ends, latest };
         if !chunk.is_valid() { return refused(BlockError::Invalid); }
         Ok(chunk)
     }

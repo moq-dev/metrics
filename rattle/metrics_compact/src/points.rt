@@ -1,0 +1,230 @@
+//! The samples of one series on their way: out of the columns of many chunks, together, and back into columns.
+
+use core::slice::sort::{Order, sort_stably, spare_len};
+use std::marker::Unconditional;
+use std::slot::Slots;
+use metrics_block::{Chunk, IntRollup, RealRollup, SeriesKind, StoredHistogram, Values};
+use metrics_core::{Finite, NonNegativeFinite};
+use metrics_sketch::ExpHistogram;
+use crate::error::{CompactError, of_block, refused};
+use crate::rollup::{Amount, Count, Level, Point, Sample, fuse, int_rollup, lift, real_rollup};
+
+ghost { from Rattle.core.specs.Sequences.Sort use Moves };
+
+/// By time alone, so that points of one instant stay in the order of the inputs.
+#[derive(Drop)]
+struct ByTime;
+
+impl<level l, S: Sample> Order<l, Point<S>> for ByTime {
+    ghost goes_by = { λ _ cmp. Lift {0, l} ((x y : _) → specs.by_time x y ≡ cmp x y) };
+
+    fn is_less(&mut self, left: &Point<S>, right: &Point<S>) -> bool { left.ts_ms < right.ts_ms }
+}
+
+fn sort_by_time<S: Sample>(points: &mut Vec<Point<S>>) -> Result<(), CompactError>
+    ensures moves { Moves points }
+{
+    let mut spare = Slots::try_with_capacity(spare_len::<Point<S>>(points.len())).map_err(|_| CompactError::Allocation)?;
+    sort_stably(points.as_mut_slice(), spare.as_mut_slice(), ByTime);
+    Ok(())
+}
+
+/// Puts the points of each bucket together, whatever their order.
+pub(crate) fn gather<S: Sample>(mut points: Vec<Point<S>>, width: u64) -> Result<(Vec<Point<S>>, bool), CompactError>
+    ensures counts {
+        (out : _) → result ≡ Ok (out, true) → (chosen : ℕ → Bool)
+        → specs.held (specs.mass_of S-Sample.mass) 1 chosen out ≡ specs.held (specs.mass_of S-Sample.mass) width chosen points
+    }
+    ensures resets { (out : _) → result ≡ Ok (out, true) → (chosen : ℕ → Bool) → specs.held specs.resets_of 1 chosen out ≡ specs.held specs.resets_of width chosen points }
+    ensures rises { (out : _) (exact : _) → result ≡ Ok (out, exact) → specs.rises None out ≡ true }
+{
+    sort_by_time(&mut points)?;
+    fuse(points, width)
+}
+
+/// The points of a series, by what they hold.
+#[derive(Drop)]
+pub(crate) enum Points {
+    Counts(Vec<Point<Count>>),
+    Amounts(Vec<Point<Amount>>),
+    Ints(Vec<Point<Level<i64>>>),
+    Reals(Vec<Point<Level<Finite>>>),
+    Histograms(Vec<Point<ExpHistogram>>),
+    IntRollups(Vec<Point<IntRollup>>),
+    RealRollups(Vec<Point<RealRollup>>),
+}
+
+/// Takes each sample of a chunk by its place.
+fn read<S: Sample, F: Fn(&Values, usize) -> Result<Option<S>, CompactError> + Unconditional + Drop>(
+    out: &mut Vec<Point<S>>, chunk: &Chunk, is_known: bool, take: F,
+) -> Result<(), CompactError> {
+    let mut at = 0usize;
+    for ts_ms in chunk.timestamps() {
+        let Some(sample) = take(chunk.values(), at)? else { return refused(CompactError::Invalid); };
+        let start_ms = match chunk.starts().get(at) { Some(start) => *start, None => None };
+        let resets = match chunk.resets().get(at) { Some(resets) => *resets, None => 0 };
+        out.try_push(Point { ts_ms: *ts_ms, start_ms, resets, is_known, sample }).map_err(|_| CompactError::Allocation)?;
+        at = at.wrapping_add(1);
+    }
+    Ok(())
+}
+
+/// Cuts points into lists of at most `most`.
+fn cut<S: Sample>(points: Vec<Point<S>>, most: usize) -> Result<Vec<Vec<Point<S>>>, CompactError> {
+    let mut parts = Vec::new();
+    let mut part = Vec::new();
+    for point in points {
+        if part.len() >= most {
+            parts.try_push(part).map_err(|_| CompactError::Allocation)?;
+            part = Vec::new();
+        }
+        part.try_push(point).map_err(|_| CompactError::Allocation)?;
+    }
+    parts.try_push(part).map_err(|_| CompactError::Allocation)?;
+    Ok(parts)
+}
+
+fn wrap<S: Sample, F: Fn(Vec<Point<S>>) -> Points + Unconditional + Drop>(parts: Vec<Vec<Point<S>>>, wrap: F) -> Result<Vec<Points>, CompactError> {
+    let mut out = Vec::new();
+    for part in parts { out.try_push(wrap(part)).map_err(|_| CompactError::Allocation)?; }
+    Ok(out)
+}
+
+/// Puts points into columns.
+fn write<S: Sample>(points: Vec<Point<S>>, columns: &mut Columns, samples: &mut Vec<S>) -> Result<(), CompactError> {
+    for point in points {
+        columns.timestamps.try_push(point.ts_ms).map_err(|_| CompactError::Allocation)?;
+        columns.starts.try_push(point.start_ms).map_err(|_| CompactError::Allocation)?;
+        columns.resets.try_push(point.resets).map_err(|_| CompactError::Allocation)?;
+        columns.has_resets = columns.has_resets || point.resets != 0;
+        samples.try_push(point.sample).map_err(|_| CompactError::Allocation)?;
+    }
+    Ok(())
+}
+
+fn each<S: Sample, T: Drop, F: Fn(S) -> Result<T, CompactError> + Unconditional + Drop>(samples: Vec<S>, turn: F) -> Result<Vec<T>, CompactError> {
+    let mut out = Vec::new();
+    for sample in samples { out.try_push(turn(sample)?).map_err(|_| CompactError::Allocation)?; }
+    Ok(out)
+}
+
+#[derive(Drop)]
+pub(crate) struct Columns {
+    pub(crate) timestamps: Vec<u64>,
+    pub(crate) starts: Vec<Option<u64>>,
+    pub(crate) resets: Vec<u64>,
+    pub(crate) has_resets: bool,
+}
+
+impl Points {
+    pub(crate) fn new(kind: SeriesKind) -> Points {
+        match kind {
+            SeriesKind::CounterInt | SeriesKind::CumulativeInt | SeriesKind::EventCount => Points::Counts(Vec::new()),
+            SeriesKind::CounterFloat | SeriesKind::CumulativeFloat => Points::Amounts(Vec::new()),
+            SeriesKind::GaugeInt => Points::Ints(Vec::new()),
+            SeriesKind::GaugeFloat => Points::Reals(Vec::new()),
+            SeriesKind::Histogram | SeriesKind::CumulativeHistogram => Points::Histograms(Vec::new()),
+            SeriesKind::GaugeIntRollup => Points::IntRollups(Vec::new()),
+            SeriesKind::GaugeFloatRollup => Points::RealRollups(Vec::new()),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Points::Counts(it) => it.len(),
+            Points::Amounts(it) => it.len(),
+            Points::Ints(it) => it.len(),
+            Points::Reals(it) => it.len(),
+            Points::Histograms(it) => it.len(),
+            Points::IntRollups(it) => it.len(),
+            Points::RealRollups(it) => it.len(),
+        }
+    }
+
+    /// Adds an event to the points of an event count.
+    pub(crate) fn count(&mut self, ts_ms: u64) -> Result<(), CompactError> {
+        let Points::Counts(out) = self else { return refused(CompactError::Invalid); };
+        out.try_push(Point { ts_ms, start_ms: None, resets: 0, is_known: false, sample: Count(1) }).map_err(|_| CompactError::Allocation)
+    }
+
+    pub(crate) fn read(&mut self, chunk: &Chunk, is_known: bool) -> Result<(), CompactError> {
+        match self {
+            Points::Counts(out) => read(out, chunk, is_known, |values, at| Ok(values.integer(at).map(Count))),
+            Points::Amounts(out) => read(out, chunk, is_known, |values, at| match values.real(at) {
+                None => Ok(None),
+                Some(value) => Ok(Some(Amount(NonNegativeFinite::from_bits(value.bits()).ok_or(CompactError::Invalid)?))),
+            }),
+            Points::Ints(out) => read(out, chunk, is_known, |values, at| Ok(values.signed(at).map(Level))),
+            Points::Reals(out) => read(out, chunk, is_known, |values, at| Ok(values.real(at).map(Level))),
+            Points::Histograms(out) => read(out, chunk, is_known, |values, at| match values.histogram(at) {
+                None => Ok(None),
+                Some(stored) => Ok(Some(stored.restore().map_err(of_block)?)),
+            }),
+            Points::IntRollups(out) => read(out, chunk, is_known, |values, at| Ok(values.int_rollup(at))),
+            Points::RealRollups(out) => read(out, chunk, is_known, |values, at| Ok(values.real_rollup(at))),
+        }
+    }
+
+    /// Puts the points of an instant together, and if `width` is more than one, those of each bucket. `false` says that
+    /// some sum didn't fit. A gauge keeps its last writer at each instant before it is rolled up.
+    pub(crate) fn settle(self, width: u64) -> Result<(Points, bool), CompactError> {
+        Ok(match self {
+            Points::Counts(it) => { let (it, fits) = gather(it, width)?; (Points::Counts(it), fits) }
+            Points::Amounts(it) => { let (it, fits) = gather(it, width)?; (Points::Amounts(it), fits) }
+            Points::Histograms(it) => { let (it, fits) = gather(it, width)?; (Points::Histograms(it), fits) }
+            Points::IntRollups(it) => { let (it, fits) = gather(it, width)?; (Points::IntRollups(it), fits) }
+            Points::RealRollups(it) => { let (it, fits) = gather(it, width)?; (Points::RealRollups(it), fits) }
+            Points::Ints(it) => {
+                let (it, _) = gather(it, 1)?;
+                if width == 1 { return Ok((Points::Ints(it), true)); }
+                let (it, fits) = fuse(lift(it, int_rollup)?, width)?;
+                (Points::IntRollups(it), fits)
+            }
+            Points::Reals(it) => {
+                let (it, _) = gather(it, 1)?;
+                if width == 1 { return Ok((Points::Reals(it), true)); }
+                let (it, fits) = fuse(lift(it, real_rollup)?, width)?;
+                (Points::RealRollups(it), fits)
+            }
+        })
+    }
+
+    /// Cuts the points into parts of at most `most`, for a chunk each. There is at least one.
+    pub(crate) fn cut(self, most: usize) -> Result<Vec<Points>, CompactError> {
+        match self {
+            Points::Counts(it) => wrap(cut(it, most)?, Points::Counts),
+            Points::Amounts(it) => wrap(cut(it, most)?, Points::Amounts),
+            Points::Ints(it) => wrap(cut(it, most)?, Points::Ints),
+            Points::Reals(it) => wrap(cut(it, most)?, Points::Reals),
+            Points::Histograms(it) => wrap(cut(it, most)?, Points::Histograms),
+            Points::IntRollups(it) => wrap(cut(it, most)?, Points::IntRollups),
+            Points::RealRollups(it) => wrap(cut(it, most)?, Points::RealRollups),
+        }
+    }
+
+    pub(crate) fn columns(self) -> Result<(Columns, Values), CompactError> {
+        let mut columns = Columns { timestamps: Vec::new(), starts: Vec::new(), resets: Vec::new(), has_resets: false };
+        let values = match self {
+            Points::Counts(it) => { let mut out = Vec::new(); write(it, &mut columns, &mut out)?; Values::Integers(each(out, |it: Count| Ok(it.0))?) }
+            Points::Amounts(it) => {
+                let mut out = Vec::new();
+                write(it, &mut columns, &mut out)?;
+                Values::positives(each(out, |it: Amount| Ok(it.0))?).map_err(of_block)?
+            }
+            Points::Ints(it) => { let mut out = Vec::new(); write(it, &mut columns, &mut out)?; Values::Signed(each(out, |it: Level<i64>| Ok(it.0))?) }
+            Points::Reals(it) => {
+                let mut out = Vec::new();
+                write(it, &mut columns, &mut out)?;
+                Values::reals(each(out, |it: Level<Finite>| Ok(it.0))?).map_err(of_block)?
+            }
+            Points::Histograms(it) => {
+                let mut out = Vec::new();
+                write(it, &mut columns, &mut out)?;
+                Values::Histograms(each(out, |it: ExpHistogram| StoredHistogram::of(&it).map_err(of_block))?)
+            }
+            Points::IntRollups(it) => { let mut out = Vec::new(); write(it, &mut columns, &mut out)?; Values::IntRollups(out) }
+            Points::RealRollups(it) => { let mut out = Vec::new(); write(it, &mut columns, &mut out)?; Values::RealRollups(out) }
+        };
+        Ok((columns, values))
+    }
+}

@@ -1,0 +1,53 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Plan ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from Rattle.metrics_block.types use model-BlockHash as BlockHash
+from Rattle.metrics_compact.crate.needs use
+    plan-impl-Catalog-replaced_by-loop-at-preserved-goal, plan-impl-Catalog-replaced_by-returns-goal
+from Rattle.metrics_compact.specs.Set use AllReplaced, is_listed
+from Rattle.metrics_compact.types use catalog-BlockInfo as BlockInfo
+from native.List use get_elem?
+from std.Bool use cond, true
+from std.List use List, append-nil, append_assoc, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use subst, ◌≡◌
+
+pub listed-append : (one two : List BlockHash) (hash : BlockHash) → is_listed (one ++ two) hash ≡ cond (is_listed one hash) true (is_listed two hash)
+listed-append [] _ _ = grind
+listed-append (x ∷ one) two hash = grind (listed-append one two hash)
+
+pub listed-itself : (hash : BlockHash) → is_listed (hash ∷ []) hash ≡ true
+listed-itself hash = grind
+
+-- A longer list still names them all.
+pub still-replaced : (blocks : List BlockInfo) (one two : List BlockHash) (places : List ℕ)
+    → AllReplaced blocks one places → AllReplaced blocks (one ++ two) places
+still-replaced _ _ _ [] _ = tt
+still-replaced blocks one two (at ∷ rest) all =
+    ((all.0.0, all.0.1, grind (all.0.2, listed-append one two all.0.0.hash)), still-replaced blocks one two rest all.1)
+
+pub replaced-append : (blocks : List BlockInfo) (all : List BlockHash) (places : List ℕ) (at : ℕ) (it : BlockInfo)
+    → AllReplaced blocks all places → get_elem? blocks at ≡ some it → AllReplaced blocks (all ++ (it.hash ∷ [])) (places ++ (at ∷ []))
+replaced-append blocks all [] at it _ here = ((it, here, grind (listed-append all (it.hash ∷ []) it.hash, listed-itself it.hash)), tt)
+replaced-append blocks all (place ∷ places) at it old here =
+    ((old.0.0, old.0.1, grind (old.0.2, listed-append all (it.hash ∷ []) old.0.0.hash)), replaced-append blocks all places at it old.1 here)
+
+pub plan-impl-Catalog-replaced_by-loop-at-preserved {𝓁} : plan-impl-Catalog-replaced_by-loop-at-preserved-goal {𝓁}
+plan-impl-Catalog-replaced_by-loop-at-preserved known =
+    let old = known.loop-at.invariant in
+    let at = known.in-Some.field-0.now in
+    let block = known.in-Some-get.field-0.now in
+    let here : get_elem? known.args.self.now.blocks at ≡ some block = grind only (known.get-block.ensures, known.deref.ensures.value, known.in-Some-get.is) in
+    let pushed : known.loop-at.all ++ (block.hash ∷ []) ≡ known.borrow-try_push.new = grind only (known.try_push.ensures.value, known.map_err.ensures.value, known.in_ok-map_err.is) in
+    (old.0 ++ (at ∷ []), grind only (old.1, known.next.ensures.value, known.in-Some.is, append_assoc),
+      subst (λ all. AllReplaced known.args.self.now.blocks all (old.0 ++ (at ∷ []))) pushed (replaced-append _ _ old.0 at block old.2 here))
+
+pub plan-impl-Catalog-replaced_by-returns {𝓁} : plan-impl-Catalog-replaced_by-returns-goal {𝓁}
+plan-impl-Catalog-replaced_by-returns known all is =
+    let old = known.loop-at.invariant in
+    let whole : old.0 ≡ known.args.inputs.now = grind (old.1, known.next.ensures.value, known.in-None-next.is, append-nil old.0) in
+    let more = known.carry.ensures.value (grind only (known.in_ok-carry.is)) in
+    let same : known.loop-at.all ++ more.0 ≡ all = grind only (more.1, is) in
+    subst (λ places. AllReplaced known.args.self.now.blocks all places) whole
+      (subst (λ list. AllReplaced known.args.self.now.blocks list old.0) same (still-replaced _ _ more.0 _ old.2))

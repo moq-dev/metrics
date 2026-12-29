@@ -1,0 +1,50 @@
+-- When a block may be deleted.
+from Prim.Native.Nat use ℕ, ◌-◌
+from Rattle.metrics_block.types use
+    model-Resolution as Resolution, model-Resolution.Raw as Raw, model-Resolution.OneMinute as OneMinute, model-Resolution.OneHour as OneHour
+from Rattle.metrics_compact.types use catalog-BlockInfo as BlockInfo, retain-Retention as Retention, set-BlockSet as BlockSet
+from Rattle.metrics_compact.specs.Set use holds, is_replaced
+from native.Bool use leb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub window : Retention → Resolution → ℕ
+window it Raw = it.raw_ms
+window it OneMinute = it.minute_ms
+window it OneHour = it.hour_ms
+
+abbrev pub is_past : (end_ms now_ms window_ms : ℕ) → Bool
+is_past end_ms now_ms window_ms = cond (leb end_ms now_ms) (leb window_ms (now_ms - end_ms)) false
+
+abbrev pub is_of : Resolution → Resolution → Bool
+is_of Raw Raw = true
+is_of OneMinute OneMinute = true
+is_of OneHour OneHour = true
+is_of _ _ = false
+
+-- The end of the newest block of a tier.
+abbrev pub horizon_from : ℕ → Resolution → List BlockInfo → ℕ
+horizon_from newest _ [] = newest
+horizon_from newest tier (it ∷ rest) =
+    horizon_from (cond (is_of it.resolution tier) (cond (ltb newest it.end_ms) it.end_ms newest) newest) tier rest
+
+abbrev pub horizon : Resolution → List BlockInfo → ℕ
+horizon tier blocks = horizon_from 0 tier blocks
+
+abbrev pub is_expired : BlockInfo → (horizon_ms now_ms window_ms : ℕ) → Bool
+is_expired it horizon_ms now_ms window_ms = cond (ltb it.end_ms horizon_ms) (is_past it.end_ms now_ms window_ms) false
+
+abbrev pub All : (ℕ → Type 0) → List ℕ → Type 0
+All _ [] = Unit {0}
+All Holds (it ∷ rest) = Holds it × All Holds rest
+
+-- Nobody reads the block, and either a visible one has replaced it, or it is past some window and a newer one of its
+-- tier stays.
+abbrev pub MayGo : List BlockInfo → BlockSet → (now_ms at : ℕ) → Type 0
+MayGo blocks leased now_ms at =
+    (it : BlockInfo) × (get_elem? blocks at ≡ some it) × (holds leased.hashes it.hash ≡ false)
+    × ((is_replaced blocks it.hash ≡ true) ⊎ ((window_ms : ℕ) × (is_expired it (horizon it.resolution blocks) now_ms window_ms ≡ true)))

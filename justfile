@@ -70,6 +70,10 @@ test-alert:
 test-block:
     just test-crate metrics_block metrics_block --include-tests
 
+# Run the compaction contract suite on native Rust and wasm32.
+test-compact:
+    just test-crate metrics_compact metrics_compact --include-tests
+
 # Measure bytes per sample and scan speed of blocks, compressed with zstd.
 bench-block:
     #!/usr/bin/env bash

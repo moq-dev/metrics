@@ -18,10 +18,10 @@ It uses the [shared finite values and `DataQuality`](../metrics_core/README.md) 
 
 | Part | Bytes |
 | --- | --- |
-| Magic | `MB01` |
+| Magic | `MB02` |
 | Pages | Those of events, then those of chunks (granules), one after another, each compressed apart from the rest |
 | Footer | Described below, never compressed |
-| Trailer | Footer length and footer CRC-32C (`u32`, little-endian), SHA-256 of all that comes before it, `MB01` |
+| Trailer | Footer length and footer CRC-32C (`u32`, little-endian), SHA-256 of all that comes before it, `MB02` |
 
 Unsigned integers are LEB128 varints, as in `metrics_core::varint`, and signed ones are zigzag varints. A `u128` is its high and its low half. Tags and `bool`s take a byte. A number that takes more bytes than it needs is refused. Each list starts with its length. Text is UTF-8 without control characters.
 
@@ -37,19 +37,25 @@ Unsigned integers are LEB128 varints, as in `metrics_core::varint`, and signed o
 
 A label is a key, a value and whether overflow folded the value. So a folded value differs from a literal `__other__`.
 
-**A chunk** has its kind, timestamps, starts, values, ends of series, and the latest running total of a cumulative series:
+**What a block came from** is all or nothing. Its cursor spans and import hashes say that everything from those sources is in it, at its resolution. Its replaced blocks are those whose content it took over, so a reader that sees both skips them.
+
+**A chunk** has its kind, timestamps, starts, resets, values, ends of series, and the latest running total of a cumulative series:
 
 | Column | Coding |
 | --- | --- |
 | Timestamps, ends | How much the distance to the last one changed. They rise strictly |
 | Starts of increases, absent for gauges | `0` the same as the last, `1` unknown, `2` and a time, `3` and the distance to the last start |
-| Integer counters | The increase |
+| Resets of a cumulative series | How often its source started over in each sample. The list is empty if it never did |
+| Integer counters, counts of events | The increase |
 | Integer gauges | The difference from the last |
 | Floats that are whole numbers of 10<sup>-n</sup>, up to 9 decimals | `n`, then the units like integers |
 | Any other finite floats | XOR with the last one's bits: the count of zeros below the change and one, then the change without them. `0` if nothing changed |
 | Histograms | Every field of `ExpHistogram`, whose bucket offsets are differences |
+| Rollups of a gauge | The last value like a gauge of its type, the least and the greatest by their difference from that, the sum, the count, and the difference to the last time. The sum of integers has 128 bits. Floats go by the XOR |
 
 `Values::reals` and `Values::positives` pick the decimal form only if every value comes back bit for bit. `Values::rounded` is the one lossy choice, and a caller has to ask for it.
+
+**A rollup** has one sample for each bucket of a minute or an hour, stamped with the bucket's last millisecond. A counter or histogram has the same kind as the raw series, a gauge is a `GaugeIntRollup` or `GaugeFloatRollup`, and events are counted by an `EventCount` series named after their kind. A rollup of no samples, or whose last value isn't between the least and the greatest, is refused.
 
 **A page of events** has columns of scope, kind, timestamp, emitter id, run, sequence number, labels, and sorted fields. Emitter ids are `u64`s, coded like sequence numbers by the difference from the last.
 

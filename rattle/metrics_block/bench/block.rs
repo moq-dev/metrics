@@ -219,6 +219,7 @@ fn block(workload: &Workload, only: Option<usize>) -> (Block, u64) {
             kind,
             timestamps,
             starts,
+            vec![],
             make(rng, workload.samples),
             vec![],
             None,
@@ -390,12 +391,12 @@ fn main() {
         let rng = &mut Rng(42);
         let (mut packed, mut ours, mut held) = (vec![], vec![], vec![]);
         for _ in 0..100 {
-            let values = SHAPES[at].2(rng, 3600);
-            let floats: Vec<f64> = (0..3600).map(|n| values.real(n).unwrap().get()).collect();
+            let chunk = at_even_times(3600, SHAPES[at].2(rng, 3600));
+            let floats: Vec<f64> = (0..3600).map(|n| chunk.real(n).unwrap().get()).collect();
             packed.extend(gorilla(&floats));
             let xor = Values::Reals(floats.iter().map(|it| Finite::new(*it).unwrap()).collect());
-            ours.extend(value_bytes(xor));
-            held.extend(value_bytes(values));
+            ours.extend(value_bytes(at_even_times(3600, xor)));
+            held.extend(value_bytes(chunk));
         }
         let each = |bytes: usize| bytes as f64 / 360_000.0;
         let small = |bytes: &[u8]| each(zstd::compress(bytes, LEVEL).unwrap().len());
@@ -420,30 +421,31 @@ fn main() {
     );
 }
 
-/// The page of a chunk of these floats at even times, whose other columns take a few bytes.
-fn value_bytes(values: Values) -> Vec<u8> {
-    let timestamps: Vec<u64> = (0..values.len() as u64)
-        .map(|at| START + 1000 * at)
-        .collect();
-    let end_ms = START + 1000 * values.len() as u64;
-    let meta = Meta {
-        resolution: Resolution::Raw,
-        codec: Codec::Raw,
-        start_ms: START,
-        end_ms,
-        cursor_spans: vec![],
-        import_batch_hashes: vec![],
-        replaces: vec![],
-    };
-    let chunk = Chunk::new(
+fn at_even_times(count: u64, values: Values) -> Chunk {
+    let timestamps = (0..count).map(|at| START + 1000 * at).collect();
+    Chunk::new(
         SeriesKind::GaugeFloat,
         timestamps,
+        vec![],
         vec![],
         values,
         vec![],
         None,
     )
-    .unwrap();
+    .unwrap()
+}
+
+/// The page of a chunk of floats at even times, whose other columns take a few bytes.
+fn value_bytes(chunk: Chunk) -> Vec<u8> {
+    let meta = Meta {
+        resolution: Resolution::Raw,
+        codec: Codec::Raw,
+        start_ms: START,
+        end_ms: START + 1000 * chunk.timestamps().len() as u64,
+        cursor_spans: vec![],
+        import_batch_hashes: vec![],
+        replaces: vec![],
+    };
     let mut builder = BlockBuilder::new(meta, 1);
     builder
         .push_series(Series {

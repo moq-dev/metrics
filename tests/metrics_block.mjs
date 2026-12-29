@@ -9,8 +9,8 @@ const START = 1_700_000_000_000n;
 const cases = readFileSync(new URL("../rattle/metrics_block/mir/cases.txt", import.meta.url), "utf8")
 	.trim().split("\n").map((line) => line.split(" "));
 const fromHex = (hex) => new Uint8Array(Buffer.from(hex, "hex"));
-// The block that Rust writes too, whose 18 samples and 2 events all read back.
-const golden = fromHex(cases.find(([name, , answer]) => name === "hostile_case" && answer === "276")[1]);
+// The block that Rust writes too, whose 23 samples and 2 events all read back.
+const golden = fromHex(cases.find(([name, , answer]) => name === "hostile_case" && answer === "281")[1]);
 
 const api = await load();
 const { metrics_block: own, types } = api;
@@ -73,6 +73,11 @@ const read = (index, block) => {
 		});
 		const value = (n) => {
 			if (kind.endsWith("Histogram")) return bins(option(result(own.Chunk.histogram(chunk, n))));
+			if (kind.endsWith("Rollup")) {
+				const [name, type, amount] = kind === "GaugeIntRollup" ? ["int_rollup", "IntRollup", (it) => it] : ["real_rollup", "RealRollup", number];
+				const { min, max, sum, count, last, last_ts_ms } = fields(type, option(own.Chunk[name](chunk, n)));
+				return [amount(min), amount(max), amount(sum), count, amount(last), last_ts_ms];
+			}
 			if (kind.endsWith("Float")) return number(option(own.Chunk.real(chunk, n)));
 			return option(kind === "GaugeInt" ? own.Chunk.signed(chunk, n) : own.Chunk.integer(chunk, n));
 		};
@@ -86,6 +91,7 @@ const read = (index, block) => {
 			timestamps,
 			starts: timestamps.map((_, n) => option(own.Chunk.start_ms(chunk, BigInt(n)))),
 			values: timestamps.map((_, n) => value(BigInt(n))),
+			resets: timestamps.map((_, n) => option(own.Chunk.reset_count(chunk, BigInt(n)))),
 			ends: [...types.Slice_u64.split(own.Chunk.ends(chunk))],
 		};
 	});
@@ -115,7 +121,9 @@ api.arena(() => {
 	const index = open(golden.slice(-TRAILER - footer_len), golden.length);
 	const timestamps = [START, START + 1000n, START + 2001n];
 	const moq = ["protocol", "moq", false];
-	const gauge = { class: "Exact", timestamps, starts: [null, null, null], ends: [] };
+	const gauge = { class: "Exact", timestamps, starts: [null, null, null], resets: [0n, 0n, 0n], ends: [] };
+	const first = (count) => ({ class: "Exact", timestamps: timestamps.slice(0, count), starts: Array(count).fill(null), resets: Array(count).fill(0n), ends: [] });
+	const low = -(2n ** 63n);
 	const counter = { ...gauge, starts: [START - 1000n, null, null] };
 	const bin = (count) => ({ count: count + 3n, sum: 12.5, positive: [[-3, count], [5, 2n]] });
 	assert.deepEqual(read(index, golden), [
@@ -123,14 +131,17 @@ api.arena(() => {
 		{ ...gauge, scope: "tenant-c", metric: "load", kind: "GaugeFloat", labels: [moq, ["region", "us-iad", false]], values: [0.1234567890123, -0, -1e-300] },
 		{ ...gauge, scope: "tenant/a", metric: "depth", kind: "GaugeInt", labels: [moq, ["region", "us-iad", false]], values: [-(2n ** 63n), 0n, 2n ** 63n - 1n] },
 		{ ...counter, scope: "tenant/a", class: "OverflowCatchAll", metric: "latency", kind: "CumulativeHistogram", labels: [moq, ["region", "eu", false]], values: [bin(1n), bin(2n), bin(3n)] },
-		{ ...counter, scope: "tenant/b", metric: "requests", kind: "CumulativeInt", labels: [moq, ["region", "us-iad", false]], values: [5n, 0n, 2n ** 64n - 1n], ends: [START + 3000n] },
+		{ ...first(2), scope: "tenant/b", metric: "depth", kind: "GaugeIntRollup", labels: [moq, ["region", "us-iad", false]], values: [[-3n, 9n, 12n, 4n, 6n, START], [low, low, low * (2n ** 64n - 1n), 2n ** 64n - 1n, low, START + 7n]] },
+		{ ...first(2), scope: "tenant/b", metric: "load", kind: "GaugeFloatRollup", labels: [moq, ["region", "us-iad", false]], values: [[-0.5, 2.5, 1.75, 3n, -0.25, START], [0.1, 1e300, 1e300, 2n, 0.1, START + 1000n]] },
+		{ ...counter, scope: "tenant/b", metric: "requests", kind: "CumulativeInt", labels: [moq, ["region", "us-iad", false]], values: [5n, 0n, 2n ** 64n - 1n], resets: [0n, 0n, 2n], ends: [START + 3000n] },
+		{ ...first(1), scope: "tenant/b", metric: "session.end", kind: "EventCount", labels: [moq, ["region", "eu", false]], values: [2n] },
 		{ ...counter, scope: "tenant/b", class: "OverflowDetail", metric: "ratio", kind: "CounterFloat", labels: [moq, ["region", "__other__", true]], values: [0.1, 1e300, 0] },
 	]);
 	// A folded value isn't the literal text that it looks like.
-	assert.deepEqual(select(index, "tenant", true, [["region", "__other__", true]]), [5]);
+	assert.deepEqual(select(index, "tenant", true, [["region", "__other__", true]]), [8]);
 	assert.deepEqual(select(index, "tenant", true, [["region", "__other__", false]]), [0]);
-	assert.deepEqual(select(index, "tenant", true, [["region", "us-iad", false], ["protocol", "moq", false]]), [2, 4]);
-	assert.deepEqual(select(index, null, false, []), [0, 1, 2, 3, 4, 5]);
+	assert.deepEqual(select(index, "tenant", true, [["region", "us-iad", false], ["protocol", "moq", false]]), [2, 4, 5, 6]);
+	assert.deepEqual(select(index, null, false, []), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
 	assert.deepEqual(select(index, null, false, [], START), []);
 
 	assert.equal(own.Index.event_page_count(index), 1n);
@@ -155,7 +166,7 @@ api.arena(() => {
 	const timestamps = Array.from({ length: 600 }, (_, at) => START + 1000n * BigInt(at));
 	const gauge = (at) => timestamps.map((_, n) => 20n - BigInt((n * at) % 7));
 	for (const at of [3, 1, 2]) {
-		const chunk = result(own.Chunk.new(own.SeriesKind.make("GaugeInt", {}), types.Vec_u64.make(timestamps), types.Vec_Option_u64.make([]),
+		const chunk = result(own.Chunk.new(own.SeriesKind.make("GaugeInt", {}), types.Vec_u64.make(timestamps), types.Vec_Option_u64.make([]), types.Vec_u64.make([]),
 			own.Values.make("Signed", { _0: types.Vec_i64.make(gauge(at)) }), types.Vec_u64.make([]), some("metrics_block_chunk_Latest", null)));
 		const series = own.Series.make({
 			scope: string(`fleet/${at}`), class: own.OverflowClass.make("Exact", {}), metric: string("depth"), labels: labels([["host", `é${at}`, false]]), chunk,
@@ -210,11 +221,17 @@ replay(api, "metrics_block", {
 					const got = result(own.Chunk.histogram(chunk, at));
 					return "error" in Object(got) ? got.error : api.metrics_sketch.ExpHistogram.count(option(got));
 				}
+				if (kind.endsWith("Rollup")) {
+					const [name, type, amount] = kind === "GaugeIntRollup" ? ["int_rollup", "IntRollup", (it) => it] : ["real_rollup", "RealRollup", (it) => bits(number(it))];
+					const { min, max, sum, count, last, last_ts_ms } = fields(type, option(own.Chunk[name](chunk, at)));
+					return [amount(min), amount(max), amount(sum), count, amount(last), last_ts_ms].join(" ");
+				}
 				if (kind.endsWith("Float")) return bits(number(option(own.Chunk.real(chunk, at))));
 				return option(kind === "GaugeInt" ? own.Chunk.signed(chunk, at) : own.Chunk.integer(chunk, at));
 			});
 			const ends = [...types.Slice_u64.split(own.Chunk.ends(chunk))];
-			return `${kind} ${timestamps.join(",")} ${values.join(",")} ${ends.join(",")};`;
+			const resets = [...types.Slice_u64.split(own.Chunk.resets(chunk))];
+			return `${kind} ${timestamps.join(",")} ${values.join(",")} ${ends.join(",")} ${resets.join(",")};`;
 		}).join("");
 	},
 });

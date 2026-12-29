@@ -1,0 +1,356 @@
+//! Merges blocks into one, or rolls them up into one of the next tier. It asks for one page at a time.
+//!
+//! The footers alone say which sources each block has. So counts of one instant add up, since `checked` has made sure
+//! that no source is in twice. Gauges and events carry what tells a repeat, and only the last or the first counts.
+
+use core::cmp::Ordering;
+use metrics_block::{BlockBuilder, Chunk, Codec, Draft, Index, Latest, Meta, Resolution, SeriesKind, Total};
+use metrics_core::DataQuality;
+use crate::catalog::copy_text;
+use crate::choose::{checked, choose};
+use crate::error::{CompactError, of_block, refused};
+use crate::happen::{Happenings, Name, tally};
+use crate::head::{Head, compare, labels, text};
+use crate::order::sort;
+use crate::plan::Job;
+use crate::points::{Columns, Points};
+use crate::provenance::Provenance;
+use crate::rollup::{stamp, width_ms};
+
+/// How the output is laid out.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct Shape { codec: Codec, page_items: u32, chunk_samples: u32 }
+
+impl Shape {
+    /// Takes the `page_items` of a `BlockBuilder`, and how many samples a chunk may have.
+    pub fn new(codec: Codec, page_items: u32, chunk_samples: u32) -> Result<Shape, CompactError>
+        ensures { (it : _) → result ≡ Ok it → (0 < it.page_items) × (0 < it.chunk_samples) }
+    {
+        if page_items == 0 || chunk_samples == 0 { return refused(CompactError::Invalid); }
+        Ok(Shape { codec, page_items, chunk_samples })
+    }
+}
+
+/// The series that chunks are being gathered for.
+#[derive(Drop)]
+struct Open { head: usize, header: usize, kind: SeriesKind, points: Points, ends: Vec<u64>, latest: Option<Latest> }
+
+/// What to do about the least of the next chunks.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+enum Next { Take(usize), Pass(usize), Open(usize), End }
+
+/// A merge that waits for a page, or is done.
+#[derive(Drop)]
+pub struct Merger {
+    heads: Vec<Head>,
+    width: u64,
+    shape: Shape,
+    /// The time range of the inputs that are kept.
+    start_ms: u64,
+    end_ms: u64,
+    builder: BlockBuilder,
+    /// `None` once all events are in.
+    happenings: Option<Happenings>,
+    open: Option<Open>,
+    /// The head that needs a page, and which.
+    waits: Option<(usize, usize)>,
+    /// Whether everything is in the builder. An error leaves it `false` for good.
+    is_done: bool,
+}
+
+impl Merger {
+    /// Takes the footers of a job's blocks, in the order of `Job::blocks`.
+    pub fn new(job: Job, indexes: Vec<Index>, shape: Shape) -> Result<Merger, CompactError> {
+        let Job { output, input, blocks: _, inputs, known, done, replaces } = job;
+        let inputs_len = inputs.len();
+        if indexes.len() as u64 != (inputs_len as u64).saturating_add(known.len() as u64) { return refused(CompactError::Invalid); }
+        let choices = choose(&done, inputs)?;
+        let kept = checked(&done, &choices)?;
+        let mut heads = Vec::new();
+        let mut start_ms = u64::MAX;
+        let mut end_ms = 0u64;
+        let mut at = 0usize;
+        for index in indexes {
+            let is_known = at >= inputs_len;
+            let (expected, is_kept) = if is_known {
+                let Some(it) = known.get(at.wrapping_sub(inputs_len)) else { return refused(CompactError::Invalid); };
+                (it, true)
+            } else {
+                let Some(it) = choices.get(at) else { return refused(CompactError::Invalid); };
+                (&it.provenance, it.is_kept)
+            };
+            if !fits_job(&index, input, expected)? { return refused(CompactError::Invalid); }
+            if is_kept {
+                if !is_known {
+                    start_ms = start_ms.min(index.meta().start_ms);
+                    end_ms = end_ms.max(index.meta().end_ms);
+                }
+                heads.try_push(Head::new(index, at, is_known)).map_err(|_| CompactError::Allocation)?;
+            }
+            at = at.wrapping_add(1);
+        }
+        let width = if input == output { 1 } else { width_ms(output) };
+        let (start_ms, end_ms) = if start_ms < end_ms { aligned(start_ms, end_ms, width)? } else { (start_ms, end_ms) };
+        let meta = Meta {
+            resolution: output, codec: shape.codec, start_ms, end_ms, cursor_spans: kept.spans()?, import_batch_hashes: kept.imports()?, replaces,
+        };
+        let mut merger = Merger {
+            heads, width, shape, start_ms, end_ms, builder: BlockBuilder::new(meta, shape.page_items), happenings: Some(Happenings::new()),
+            open: None, waits: None, is_done: false,
+        };
+        merger.run()?;
+        Ok(merger)
+    }
+
+    /// The block to read next, by its place in `Job::blocks`, and its page. `None` once `finish` may follow.
+    pub fn wants(&self) -> Option<(usize, usize)> {
+        let (head, page) = self.waits?;
+        Some((self.heads.get(head)?.input, page))
+    }
+
+    /// Takes the page that `wants` asked for, decompressed. After an error only another merger can go on.
+    pub fn supply(&mut self, page: &[u8]) -> Result<(), CompactError> {
+        let Some((at, number)) = self.waits.take() else { return refused(CompactError::Invalid); };
+        let Some(head) = self.heads.get_mut(at) else { return refused(CompactError::Invalid); };
+        match &mut self.happenings {
+            Some(happenings) => {
+                let events = head.index.events(number, page).map_err(of_block)?;
+                happenings.read(&head.index, &events, head.is_known)?;
+                head.event_page = number.saturating_add(1);
+            }
+            None => head.supply(page)?,
+        }
+        self.run()
+    }
+
+    /// The merged block, whose pages are yet to be compressed. `None` if another block has all of it already, so that
+    /// there is nothing to write.
+    pub fn finish(self) -> Result<Option<Draft>, CompactError> {
+        let Merger { heads, builder, start_ms, end_ms, is_done, .. } = self;
+        if !is_done { return refused(CompactError::Invalid); }
+        if start_ms >= end_ms { return Ok(None); }
+        let mut builder = builder;
+        for head in &heads {
+            if head.is_known { continue; }
+            for it in head.index.qualities() {
+                let Some(quality) = it.quality() else { return refused(CompactError::Invalid); };
+                builder.push_quality(copy_text(text(&head.index, it.scope())?)?, quality).map_err(of_block)?;
+            }
+        }
+        Ok(Some(builder.build().map_err(of_block)?))
+    }
+
+    /// Goes on until it needs a page or is done.
+    fn run(&mut self) -> Result<(), CompactError> {
+        // Nothing is kept, so there is nothing to read.
+        if self.start_ms >= self.end_ms { self.is_done = true; return Ok(()); }
+        if self.happenings.is_some() {
+            if let Some(waits) = self.next_events() { self.waits = Some(waits); return Ok(()); }
+            self.close_events()?;
+        }
+        let mut left = 1usize;
+        for head in &self.heads { left = left.saturating_add(head.index.headers().len().saturating_sub(head.at())); }
+        // Each turn passes a chunk, and the last one ends.
+        for _ in 0..left {
+            match self.next()? {
+                Next::End => {
+                    self.close()?;
+                    self.is_done = true;
+                    return Ok(());
+                }
+                Next::Pass(at) => { if let Some(head) = self.heads.get_mut(at) { head.pass(); } }
+                Next::Open(at) => {
+                    self.close()?;
+                    let Some(head) = self.heads.get(at) else { return refused(CompactError::Invalid); };
+                    let Some(header) = head.header() else { return refused(CompactError::Invalid); };
+                    let kind = header.key.kind;
+                    self.open = Some(Open { head: at, header: head.at(), kind, points: Points::new(kind), ends: Vec::new(), latest: None });
+                    if !self.take(at)? { return Ok(()); }
+                }
+                Next::Take(at) => if !self.take(at)? { return Ok(()); }
+            }
+        }
+        refused(CompactError::Invalid)
+    }
+
+    /// The next page of events. Of the known blocks it leaves out those that are apart in time.
+    fn next_events(&mut self) -> Option<(usize, usize)> {
+        let mut at = 0usize;
+        for head in &mut self.heads {
+            let Some((_, spans)) = head.index.event_spans().split_at_checked(head.event_page) else { return None; };
+            for span in spans {
+                if !head.is_known || (span.start_ms < self.end_ms && self.start_ms < span.end_ms) { return Some((at, head.event_page)); }
+                head.event_page = head.event_page.saturating_add(1);
+            }
+            at = at.wrapping_add(1);
+        }
+        None
+    }
+
+    fn close_events(&mut self) -> Result<(), CompactError> {
+        let Some(happenings) = self.happenings.take() else { return Ok(()); };
+        let events = happenings.once()?;
+        if self.width == 1 {
+            for event in events { self.builder.push_event(event).map_err(of_block)?; }
+            return Ok(());
+        }
+        for it in tally(events)? {
+            let (name, points) = it.parts()?;
+            self.write(&name, SeriesKind::EventCount, points, Vec::new(), None)?;
+        }
+        Ok(())
+    }
+
+    /// Finds the least series among the next chunks, the first head's if several have it.
+    fn next(&self) -> Result<Next, CompactError> {
+        let mut least: Option<(usize, &Head)> = None;
+        let mut at = 0usize;
+        for head in &self.heads {
+            if let Some(header) = head.header() {
+                let is_less = match least {
+                    None => true,
+                    Some((_, other)) => match other.header() {
+                        None => true,
+                        Some(first) => compare(&head.index, header, &other.index, first)? == Ordering::Less,
+                    },
+                };
+                if is_less { least = Some((at, head)); }
+            }
+            at = at.wrapping_add(1);
+        }
+        let Some((at, head)) = least else { return Ok(Next::End); };
+        let Some(header) = head.header() else { return refused(CompactError::Invalid); };
+        let is_open = match &self.open {
+            None => false,
+            Some(open) => {
+                let Some(owner) = self.heads.get(open.head) else { return refused(CompactError::Invalid); };
+                let Some(first) = owner.index.headers().get(open.header) else { return refused(CompactError::Invalid); };
+                compare(&head.index, header, &owner.index, first)? == Ordering::Equal
+            }
+        };
+        if head.is_known {
+            // A repeat can only be told from a gauge's own time. Counts of other sources always add up.
+            let can_repeat = header.key.kind.is_gauge() && header.key.first_ms < self.end_ms && self.start_ms <= header.last_ms;
+            return Ok(if is_open && can_repeat { Next::Take(at) } else { Next::Pass(at) });
+        }
+        Ok(if is_open { Next::Take(at) } else { Next::Open(at) })
+    }
+
+    /// Takes the next chunk of a head into the open series. `false` if its page has to be read first.
+    fn take(&mut self, at: usize) -> Result<bool, CompactError> {
+        let Some(head) = self.heads.get_mut(at) else { return refused(CompactError::Invalid); };
+        if let Some(page) = head.wants() { self.waits = Some((at, page)); return Ok(false); }
+        let chunk = head.take()?;
+        let is_known = head.is_known;
+        head.pass();
+        let Some(open) = &mut self.open else { return refused(CompactError::Invalid); };
+        open.points.read(&chunk, is_known)?;
+        if is_known { return Ok(true); }
+        open.ends.try_extend_from_copies(chunk.ends()).map_err(|_| CompactError::Allocation)?;
+        open.latest = newest(open.latest.take(), chunk.into_latest());
+        Ok(true)
+    }
+
+    /// Writes the open series.
+    fn close(&mut self) -> Result<(), CompactError> {
+        let Some(open) = self.open.take() else { return Ok(()); };
+        let Open { head, header, kind, points, ends, latest } = open;
+        let name = {
+            let Some(head) = self.heads.get(head) else { return refused(CompactError::Invalid); };
+            let Some(header) = head.index.headers().get(header) else { return refused(CompactError::Invalid); };
+            let (index, key) = (&head.index, &header.key);
+            Name { scope: copy_text(text(index, key.scope)?)?, class: key.class, metric: copy_text(text(index, key.metric)?)?, labels: labels(index, &key.labels)? }
+        };
+        self.write(&name, kind, points, ends, latest)
+    }
+
+    /// Settles the points of a series, and cuts them into chunks that don't overlap.
+    fn write(&mut self, name: &Name, kind: SeriesKind, points: Points, mut ends: Vec<u64>, latest: Option<Latest>) -> Result<(), CompactError> {
+        sort(&mut ends)?;
+        let (points, is_exact) = points.settle(self.width)?;
+        if !is_exact { self.builder.push_quality(copy_text(&name.scope)?, DataQuality::CARDINALITY_SHED).map_err(of_block)?; }
+        if points.len() == 0 && ends.is_empty() && latest.is_none() { return Ok(()); }
+        let kind = if self.width == 1 { kind } else { rolled(kind) };
+        let mut written: Option<(Columns, metrics_block::Values)> = None;
+        let mut ends = &ends[..];
+        for part in points.cut(self.shape.chunk_samples as usize)? {
+            let next = part.columns()?;
+            if let Some((columns, values)) = written {
+                let before = match next.0.timestamps.first() { Some(first) => ends.partition_point(|end| *end < *first), None => ends.len() };
+                let Some((some, more)) = ends.split_at_checked(before) else { return refused(CompactError::Invalid); };
+                ends = more;
+                self.push(name, kind, columns, values, some, None)?;
+            }
+            written = Some(next);
+        }
+        let Some((columns, values)) = written else { return refused(CompactError::Invalid); };
+        if columns.timestamps.is_empty() && ends.is_empty() { return Ok(()); }
+        self.push(name, kind, columns, values, ends, latest)
+    }
+
+    fn push(
+        &mut self, name: &Name, kind: SeriesKind, columns: Columns, values: metrics_block::Values, ends: &[u64], latest: Option<Latest>,
+    ) -> Result<(), CompactError> {
+        let Columns { timestamps, starts, resets, has_resets } = columns;
+        let starts = if kind.is_gauge() { Vec::new() } else { starts };
+        let resets = if has_resets { resets } else { Vec::new() };
+        let mut some: Vec<u64> = Vec::new();
+        for end in ends {
+            if some.last() != Some(end) { some.try_push(*end).map_err(|_| CompactError::Allocation)?; }
+        }
+        let chunk = Chunk::new(kind, timestamps, starts, resets, values, some, latest).map_err(of_block)?;
+        self.builder.push_series(name.of(chunk)?).map_err(of_block)
+    }
+}
+
+/// Whether a footer is of the tier and the sources that the job is about, with only the kinds that its tier may have.
+fn fits_job(index: &Index, tier: Resolution, provenance: &Provenance) -> Result<bool, CompactError> {
+    let meta = index.meta();
+    let own = Provenance::of(meta)?;
+    if meta.resolution != tier || own.is_empty() || own != *provenance { return Ok(false); }
+    let is_raw = tier == Resolution::Raw;
+    if !is_raw && !index.event_spans().is_empty() { return Ok(false); }
+    for header in index.headers() {
+        let suits = match header.key.kind {
+            SeriesKind::GaugeInt | SeriesKind::GaugeFloat => is_raw,
+            SeriesKind::GaugeIntRollup | SeriesKind::GaugeFloatRollup | SeriesKind::EventCount => !is_raw,
+            _ => true,
+        };
+        if !suits { return Ok(false); }
+    }
+    Ok(true)
+}
+
+/// Widens a time range to whole buckets.
+fn aligned(start_ms: u64, end_ms: u64, width: u64) -> Result<(u64, u64), CompactError> {
+    let last = stamp(end_ms.saturating_sub(1), width).and_then(|it| it.checked_add(1));
+    match (start_ms.checked_div(width), last) {
+        (Some(bucket), Some(end)) => Ok((bucket.saturating_mul(width), end)),
+        _ => refused(CompactError::Limit),
+    }
+}
+
+/// What a kind is once it is rolled up.
+fn rolled(kind: SeriesKind) -> SeriesKind {
+    match kind { SeriesKind::GaugeInt => SeriesKind::GaugeIntRollup, SeriesKind::GaugeFloat => SeriesKind::GaugeFloatRollup, _ => kind }
+}
+
+/// The newer of two totals: the one that was sampled last, then the one that started last, then the greater.
+fn newest(a: Option<Latest>, b: Option<Latest>) -> Option<Latest> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(if is_newer(&a, &b) { a } else { b }),
+        (None, b) => b,
+        (a, None) => a,
+    }
+}
+
+fn is_newer(a: &Latest, b: &Latest) -> bool {
+    if a.ts_ms != b.ts_ms { return b.ts_ms < a.ts_ms; }
+    if a.start_ms != b.start_ms { return b.start_ms < a.start_ms; }
+    match (&a.total, &b.total) {
+        (Total::Integer(a), Total::Integer(b)) => b < a,
+        (Total::Float(a), Total::Float(b)) => b.get() < a.get(),
+        (Total::Histogram(a), Total::Histogram(b)) => b.count() < a.count(),
+        _ => false,
+    }
+}

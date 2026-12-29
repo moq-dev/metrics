@@ -28,6 +28,9 @@ struct Bins {
     bounds: Option<(u64, u64)>,
 }
 
+/// A rollup of a gauge: least, greatest, sum, count, last and its time. Floats go by their bits.
+type Gauges = (u64, u64, u128, u64, u64, u64);
+
 /// The values of a chunk as the test means them, floats by their bits.
 #[derive(Clone, Debug, PartialEq)]
 enum Data {
@@ -35,6 +38,7 @@ enum Data {
     Signed(Vec<i64>),
     Floats(Vec<u64>),
     Bins(Vec<Bins>),
+    Rollups(Vec<Gauges>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -42,6 +46,7 @@ struct Samples {
     kind: SeriesKind,
     timestamps: Vec<u64>,
     starts: Vec<Option<u64>>,
+    resets: Vec<u64>,
     data: Data,
     ends: Vec<u64>,
     /// A total of one item, its start and its timestamp.
@@ -60,7 +65,7 @@ fn class_rank(class: OverflowClass) -> u8 {
     }
 }
 
-const KINDS: [SeriesKind; 8] = [
+const KINDS: [SeriesKind; 11] = [
     SeriesKind::CounterInt,
     SeriesKind::CounterFloat,
     SeriesKind::CumulativeInt,
@@ -69,6 +74,9 @@ const KINDS: [SeriesKind; 8] = [
     SeriesKind::GaugeFloat,
     SeriesKind::Histogram,
     SeriesKind::CumulativeHistogram,
+    SeriesKind::GaugeIntRollup,
+    SeriesKind::GaugeFloatRollup,
+    SeriesKind::EventCount,
 ];
 
 fn kind_rank(kind: SeriesKind) -> usize {
@@ -144,6 +152,32 @@ fn values(data: &Data, kind: SeriesKind) -> Values {
         Data::Floats(items) => {
             Values::positives(items.iter().map(|it| positive(*it)).collect()).unwrap()
         }
+        Data::Rollups(items) if kind == SeriesKind::GaugeIntRollup => Values::IntRollups(
+            items
+                .iter()
+                .map(|&(min, max, sum, count, last, last_ts_ms)| IntRollup {
+                    min: min as i64,
+                    max: max as i64,
+                    sum: sum as i128,
+                    count,
+                    last: last as i64,
+                    last_ts_ms,
+                })
+                .collect(),
+        ),
+        Data::Rollups(items) => Values::RealRollups(
+            items
+                .iter()
+                .map(|&(min, max, sum, count, last, last_ts_ms)| RealRollup {
+                    min: finite(min),
+                    max: finite(max),
+                    sum: finite(sum as u64),
+                    count,
+                    last: finite(last),
+                    last_ts_ms,
+                })
+                .collect(),
+        ),
         Data::Bins(items) => Values::Histograms(
             items
                 .iter()
@@ -164,7 +198,7 @@ fn chunk(samples: &Samples) -> Result<Chunk, BlockError> {
                 Data::Bins(items) => {
                     Total::Histogram(StoredHistogram::of(&histogram(&items[0])).unwrap())
                 }
-                Data::Signed(_) => unreachable!("a gauge has no total"),
+                Data::Signed(_) | Data::Rollups(_) => unreachable!("a gauge has no total"),
             },
             start_ms: *start_ms,
             ts_ms: *ts_ms,
@@ -173,6 +207,7 @@ fn chunk(samples: &Samples) -> Result<Chunk, BlockError> {
         samples.kind,
         samples.timestamps.clone(),
         samples.starts.clone(),
+        samples.resets.clone(),
         values(&samples.data, samples.kind),
         samples.ends.clone(),
         latest,
@@ -184,9 +219,28 @@ fn samples(chunk: &Chunk) -> Samples {
     let kind = chunk.kind();
     let count = chunk.timestamps().len();
     let data = match kind {
-        SeriesKind::CounterInt | SeriesKind::CumulativeInt => {
+        SeriesKind::CounterInt | SeriesKind::CumulativeInt | SeriesKind::EventCount => {
             Data::Unsigned((0..count).map(|at| chunk.integer(at).unwrap()).collect())
         }
+        SeriesKind::GaugeIntRollup => Data::Rollups(
+            (0..count)
+                .map(|at| chunk.int_rollup(at).unwrap())
+                .map(|it| {
+                    let (min, max, last) = (it.min as u64, it.max as u64, it.last as u64);
+                    (min, max, it.sum as u128, it.count, last, it.last_ts_ms)
+                })
+                .collect(),
+        ),
+        SeriesKind::GaugeFloatRollup => Data::Rollups(
+            (0..count)
+                .map(|at| chunk.real_rollup(at).unwrap())
+                .map(|it| {
+                    let [min, max, sum, last] =
+                        [it.min, it.max, it.sum, it.last].map(|it| it.get().to_bits());
+                    (min, max, sum.into(), it.count, last, it.last_ts_ms)
+                })
+                .collect(),
+        ),
         SeriesKind::GaugeInt => {
             Data::Signed((0..count).map(|at| chunk.signed(at).unwrap()).collect())
         }
@@ -221,6 +275,7 @@ fn samples(chunk: &Chunk) -> Samples {
         } else {
             (0..count).map(|at| chunk.start_ms(at)).collect()
         },
+        resets: chunk.resets().to_vec(),
         data,
         ends: chunk.ends().to_vec(),
         latest,
@@ -276,10 +331,32 @@ fn random_float(rng: &mut Rng, is_gauge: bool) -> f64 {
     }
 }
 
+fn random_rollup(rng: &mut Rng, is_int: bool) -> Gauges {
+    let count = 1 + rng.wide() / 2;
+    let last_ts_ms = rng.wide();
+    if is_int {
+        let mut all = [(); 3].map(|()| rng.wide() as i64);
+        all.sort();
+        let sum = rng.next() as i64 as i128 * rng.wide() as i128;
+        let [min, last, max] = all.map(|it| it as u64);
+        return (min, max, sum as u128, count, last, last_ts_ms);
+    }
+    let mut all = [(); 3].map(|()| random_float(rng, true));
+    all.sort_by(f64::total_cmp);
+    let [min, last, max] = all.map(f64::to_bits);
+    let sum = random_float(rng, true).to_bits().into();
+    (min, max, sum, count, last, last_ts_ms)
+}
+
 fn random_data(rng: &mut Rng, kind: SeriesKind, count: usize) -> Data {
     let is_decimal = rng.one_in(2);
     match kind {
-        SeriesKind::CounterInt | SeriesKind::CumulativeInt => {
+        SeriesKind::GaugeIntRollup | SeriesKind::GaugeFloatRollup => Data::Rollups(
+            (0..count)
+                .map(|_| random_rollup(rng, kind == SeriesKind::GaugeIntRollup))
+                .collect(),
+        ),
+        SeriesKind::CounterInt | SeriesKind::CumulativeInt | SeriesKind::EventCount => {
             Data::Unsigned((0..count).map(|_| rng.wide()).collect())
         }
         SeriesKind::GaugeInt => Data::Signed(
@@ -343,9 +420,15 @@ fn random_samples(rng: &mut Rng, kind: SeriesKind, from: u64) -> Samples {
         .collect();
     let latest =
         (kind.is_cumulative() && rng.one_in(2)).then(|| (random_data(rng, kind, 1), start, now));
+    let resets = if kind.is_cumulative() && rng.one_in(2) {
+        (0..count).map(|_| rng.wide()).collect()
+    } else {
+        vec![]
+    };
     Samples {
         kind,
         data: random_data(rng, kind, count),
+        resets,
         starts: if kind.is_gauge() { vec![] } else { starts },
         ends: if rng.one_in(5) {
             vec![now, now + 7]
@@ -812,6 +895,7 @@ fn pages_end_before_they_get_too_big() {
                     SeriesKind::GaugeInt,
                     (START..START + count).collect(),
                     vec![],
+                    vec![],
                     Values::Signed((0..count as i64).collect()),
                     vec![],
                     None,
@@ -887,7 +971,7 @@ fn resealed(block: &[u8], footer: &[u8]) -> Vec<u8> {
     let hash = BlockHash::of(&bytes).unwrap();
     bytes.extend_from_slice(&hash.high.to_be_bytes());
     bytes.extend_from_slice(&hash.low.to_be_bytes());
-    bytes.extend_from_slice(b"MB01");
+    bytes.extend_from_slice(b"MB02");
     bytes
 }
 
@@ -1210,8 +1294,10 @@ fn refused_allocations_change_and_leak_nothing() {
             .to_vec()
     };
     let reals = |values: Values| {
+        let (kind, times) = (SeriesKind::GaugeFloat, vec![1, 2, 3]);
+        let chunk = Chunk::new(kind, times, vec![], vec![], values, vec![], None).unwrap();
         (0..3)
-            .map(|at| values.real(at).unwrap().get().to_bits())
+            .map(|at| chunk.real(at).unwrap().get().to_bits())
             .collect::<Vec<_>>()
     };
     alloc::sweep(
@@ -1275,6 +1361,7 @@ fn refused_allocations_change_and_leak_nothing() {
         chunk: Chunk::new(
             SeriesKind::GaugeInt,
             vec![START],
+            vec![],
             vec![],
             Values::Signed(vec![at as i64]),
             vec![],
@@ -1355,15 +1442,30 @@ fn page_answer(index: &Index, at: usize, bytes: &[u8]) -> String {
                     }
                 }
                 SeriesKind::GaugeInt => chunk.signed(at).unwrap().to_string(),
-                SeriesKind::CounterInt | SeriesKind::CumulativeInt => {
+                SeriesKind::CounterInt | SeriesKind::CumulativeInt | SeriesKind::EventCount => {
                     chunk.integer(at).unwrap().to_string()
+                }
+                SeriesKind::GaugeIntRollup => {
+                    let it = chunk.int_rollup(at).unwrap();
+                    let (sum, count) = (it.sum, it.count);
+                    format!(
+                        "{} {} {sum} {count} {} {}",
+                        it.min, it.max, it.last, it.last_ts_ms
+                    )
+                }
+                SeriesKind::GaugeFloatRollup => {
+                    let it = chunk.real_rollup(at).unwrap();
+                    let [min, max, sum, last] =
+                        [it.min, it.max, it.sum, it.last].map(|it| it.get().to_bits());
+                    format!("{min} {max} {sum} {} {last} {}", it.count, it.last_ts_ms)
                 }
                 _ => chunk.real(at).unwrap().get().to_bits().to_string(),
             });
             let values: Vec<_> = values.collect();
             let times = |it: &[u64]| it.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
             let (at, ends) = (times(chunk.timestamps()), times(chunk.ends()));
-            format!("{:?} {at} {} {ends};", chunk.kind(), values.join(","))
+            let (kind, resets) = (chunk.kind(), times(chunk.resets()));
+            format!("{kind:?} {at} {} {ends} {resets};", values.join(","))
         })
         .collect()
 }
@@ -1399,6 +1501,7 @@ fn the_builder_refuses_what_no_reader_would_take() {
         Chunk::new(
             SeriesKind::GaugeInt,
             timestamps.to_vec(),
+            vec![],
             vec![],
             values,
             vec![],
@@ -1483,8 +1586,9 @@ fn the_builder_refuses_what_no_reader_would_take() {
         )])
         .is_some()
     );
-    let mismatched =
-        |kind, starts, values| Chunk::new(kind, vec![5], starts, values, vec![], None).is_err();
+    let mismatched = |kind, starts, values| {
+        Chunk::new(kind, vec![5], starts, vec![], values, vec![], None).is_err()
+    };
     assert!(mismatched(
         SeriesKind::GaugeInt,
         vec![],
@@ -1515,6 +1619,49 @@ fn the_builder_refuses_what_no_reader_would_take() {
         vec![Some(5)],
         Values::Integers(vec![1])
     ));
+
+    // Only a running total can start over, and then each sample says how often.
+    let resetting = |kind, resets| {
+        let values = Values::Integers(vec![1]);
+        Chunk::new(kind, vec![5], vec![None], resets, values, vec![], None).is_ok()
+    };
+    assert!(resetting(SeriesKind::CumulativeInt, vec![3]));
+    assert!(!resetting(SeriesKind::CumulativeInt, vec![3, 3]));
+    assert!(!resetting(SeriesKind::CounterInt, vec![3]));
+    assert!(!resetting(SeriesKind::EventCount, vec![3]));
+
+    // The last value of a rollup lies between its bounds, and there is one.
+    let rollup = |min, max, last, count| {
+        let (int, sum, last_ts_ms) = (SeriesKind::GaugeIntRollup, 0, 5);
+        let it = IntRollup {
+            min,
+            max,
+            sum,
+            count,
+            last,
+            last_ts_ms,
+        };
+        let real = |it: i64| Finite::new(it as f64).unwrap();
+        let same = RealRollup {
+            min: real(min),
+            max: real(max),
+            sum: real(0),
+            count,
+            last: real(last),
+            last_ts_ms,
+        };
+        assert_eq!(it.is_possible(), same.is_possible());
+        let build = |kind, values| {
+            let chunk = Chunk::new(kind, vec![START], vec![], vec![], values, vec![], None);
+            built(vec![series(vec![], chunk.unwrap())]).is_none()
+        };
+        let is_kept = build(int, Values::IntRollups(vec![it]));
+        let float = SeriesKind::GaugeFloatRollup;
+        assert_eq!(build(float, Values::RealRollups(vec![same])), is_kept);
+        is_kept
+    };
+    assert!(rollup(-1, 3, 3, 2) && rollup(2, 2, 2, 1));
+    assert!(!rollup(-1, 3, 4, 2) && !rollup(-1, 3, -2, 2) && !rollup(2, 2, 2, 0));
 }
 
 /// An hour of cursors with a gap, a rollup's hashes and its resolution.
@@ -1571,6 +1718,7 @@ fn a_page_has_the_bytes_that_the_readme_says() {
         SeriesKind::CounterInt,
         timestamps.clone(),
         vec![None, None, Some(START), Some(START), Some(START + 1)],
+        vec![],
         Values::Integers(increases.clone()),
         vec![],
         None,
@@ -1611,6 +1759,7 @@ fn a_page_has_the_bytes_that_the_readme_says() {
     assert_eq!([varint(), varint()], [2, START]);
     assert_eq!(varint(), 0, "the same");
     assert_eq!([varint(), varint()], [3, 2], "one later, in zigzag");
+    assert_eq!(varint(), 0, "no resets, as it isn't cumulative");
     assert_eq!([varint(), varint()], [0, 5]);
     assert_eq!([(); 5].map(|()| varint()).to_vec(), increases);
     assert_eq!([varint(), varint()], [0, 0], "no end and no total");
@@ -1633,6 +1782,8 @@ fn scaled_floats_come_back_bit_for_bit() {
         let held =
             Values::reals(values.iter().map(|it| Finite::new(*it).unwrap()).collect()).unwrap();
         scaled += usize::from(matches!(held, Values::ScaledReals(..)));
+        let (kind, times) = (SeriesKind::GaugeFloat, vec![1, 2, 3, 4]);
+        let held = Chunk::new(kind, times, vec![], vec![], held, vec![], None).unwrap();
         for (at, value) in values.iter().enumerate() {
             assert_eq!(
                 held.real(at).unwrap().get().to_bits(),

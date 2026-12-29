@@ -1,0 +1,99 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Provenance ⦃this_target : ThisTarget⦄ where
+
+from Rattle.metrics_compact.crate.needs use
+    provenance-joined-loop-next-preserved-goal,
+    provenance-joined-returns-goal,
+    provenance-impl-Provenance-union-returns-goal,
+    provenance-impl-Provenance-joined-returns-goal,
+    provenance-impl-Provenance-beside-returns-goal,
+    provenance-impl-Provenance-covers-loop-inner-preserved-goal,
+    provenance-impl-Provenance-is_apart_from-returns-goal
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.metrics_compact.specs.Provenance use all_follow, apart, code, extends, follows, has, has_open, spans, times
+from Rattle.metrics_compact.types use provenance-Stretch as Stretch
+from native.Bool use leb, ltb
+from native.List use get_elem?
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Bool use cond, false, true
+from std.List use List, Permᴰ, [], ◌++◌, ◌∷◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+pub has-append : (xs ys : List Stretch) (source cursor : ℕ)
+    → has (xs ++ ys) source cursor ≡ cond (has xs source cursor) true (has ys source cursor)
+has-append [] _ _ _ = refl
+has-append (x ∷ xs) ys source cursor = grind (has-append xs ys source cursor)
+
+pub has-times : (xs : List Stretch) (source cursor : ℕ) → has xs source cursor ≡ ltb 0 (times xs source cursor)
+has-times [] _ _ = refl
+has-times (x ∷ xs) source cursor = grind (has-times xs source cursor)
+
+pub times-append : (xs ys : List Stretch) (source cursor : ℕ)
+    → times (xs ++ ys) source cursor ≡ times xs source cursor + times ys source cursor
+times-append [] _ _ _ = grind
+times-append (x ∷ xs) ys source cursor = grind (times-append xs ys source cursor)
+
+pub times-perm : {xs ys : List Stretch} (source cursor : ℕ) → Permᴰ xs ys → times xs source cursor ≡ times ys source cursor
+times-perm _ _ Permᴰ.nil = refl
+times-perm source cursor (Permᴰ.cons same rest) = grind (same, times-perm source cursor rest)
+times-perm source cursor (Permᴰ.swap one two) = grind (one, two)
+times-perm source cursor (Permᴰ.trans one two) = times-perm source cursor one ∙ times-perm source cursor two
+
+pub has-perm : {xs ys : List Stretch} (source cursor : ℕ) → Permᴰ xs ys → has xs source cursor ≡ has ys source cursor
+has-perm {xs} {ys} source cursor moved = grind (has-times xs source cursor, has-times ys source cursor, times-perm source cursor moved)
+
+-- A stretch that extends another makes one with it that has just what the two have.
+pub joins : (last next : Stretch) (source cursor : ℕ) → extends last next ≡ true
+    → spans (record { source = last.source; first = last.first; last = cond (ltb last.last next.last) next.last last.last }) source cursor
+      ≡ cond (spans last source cursor) true (spans next source cursor)
+joins last next source cursor on = grind on
+
+-- What follows a stretch has nothing that comes before its end.
+past : (last : Stretch) (rest : List Stretch) (source cursor : ℕ) → all_follow last rest ≡ true
+    → cond (ltb source (code last.source)) true (cond (leb source (code last.source)) (leb cursor last.last) false) ≡ true
+    → times rest source cursor ≡ 0
+past _ [] _ _ _ _ = refl
+past last (next ∷ rest) source cursor on before = grind (on, before, past next rest source cursor)
+
+once : (last : Stretch) (rest : List Stretch) (source cursor : ℕ) → all_follow last rest ≡ true
+    → cond (spans last source cursor) 1 0 + times rest source cursor ≤ 1
+once _ [] _ _ _ = grind
+once last (next ∷ rest) source cursor on = grind (on, once next rest source cursor, past last (next ∷ rest) source cursor on)
+
+pub apart-once : (all : List Stretch) (source cursor : ℕ) → apart all ≡ true → times all source cursor ≤ 1
+apart-once [] _ _ _ = grind
+apart-once (first ∷ rest) source cursor on = grind (on, once first rest source cursor)
+
+pub has-at : (all : List Stretch) (at : ℕ) (outer : Stretch) (source cursor : ℕ) → get_elem? all at ≡ some outer
+    → spans outer source cursor ≡ true → has all source cursor ≡ true
+has-at [] _ _ _ _ found _ = grind found
+has-at (x ∷ rest) at outer source cursor found on =
+    let cases : (at ≡ 0) ⊎ (at ≡ (at - 1) + 1) = omega in elim cases [
+      | inl zero ↦ grind (zero, found, on)
+      | inr more ↦ grind (more, found, has-at rest (at - 1) outer source cursor (grind (more, found)) on)
+    ]
+
+pub provenance-joined-loop-next-preserved {𝓁} : provenance-joined-loop-next-preserved-goal {𝓁}
+provenance-joined-loop-next-preserved known source cursor = grind (known.loop-next.invariant source cursor, has-append, joins)
+
+pub provenance-joined-returns {𝓁} : provenance-joined-returns-goal {𝓁}
+provenance-joined-returns known out is source cursor = grind (known.loop-next.invariant source cursor, is, has-append)
+
+pub provenance-impl-Provenance-union-returns {𝓁} : provenance-impl-Provenance-union-returns-goal {𝓁}
+provenance-impl-Provenance-union-returns known both is source cursor = grind (is, has-times)
+
+pub provenance-impl-Provenance-joined-returns {𝓁} : provenance-impl-Provenance-joined-returns-goal {𝓁}
+provenance-impl-Provenance-joined-returns known out is source cursor =
+    grind (is, has-perm source cursor known.sort.ensures.moves, known.joined.ensures.value)
+
+pub provenance-impl-Provenance-beside-returns {𝓁} : provenance-impl-Provenance-beside-returns-goal {𝓁}
+provenance-impl-Provenance-beside-returns known all is source cursor =
+    grind (is, times-append, times-perm source cursor known.sort.ensures.moves, known.map_err.ensures.value, known.map_err-2.ensures.value)
+
+pub provenance-impl-Provenance-covers-loop-inner-preserved {𝓁} : provenance-impl-Provenance-covers-loop-inner-preserved-goal {𝓁}
+provenance-impl-Provenance-covers-loop-inner-preserved known source cursor there =
+    grind (known.loop-inner.invariant source cursor there, known.get-outer.ensures, known.is_within.ensures.value, known.if-not-is_within, has-at known.args.self.now.stretches known.in-Some-checked_sub.field-0 _ source cursor)
+
+pub provenance-impl-Provenance-is_apart_from-returns {𝓁} : provenance-impl-Provenance-is_apart_from-returns-goal {𝓁}
+provenance-impl-Provenance-is_apart_from-returns known is source cursor = grind (is, apart-once, known.beside.ensures.value _ _ source cursor)

@@ -1,0 +1,101 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Rollup ⦃this_target : ThisTarget⦄ where
+
+from Rattle.metrics_compact.crate.needs use rollup-fuse-loop-point-preserved-goal
+from Prim.Native.Nat use ℕ, ◌+◌, ◌^◌
+from Rattle.metrics_block.types use columns-IntRollup as IntRollup
+from Rattle.metrics_compact.specs.Rollup use capped, final, held, is_after, is_later, merged_ints, rises, stamp
+from Rattle.metrics_compact.types use rollup-Point as Point
+from Rattle.core.specs.Numbers.Int use Fits, wrapped
+from RattleIntegers.Integer use ltb_ℤ, pos, ℤ, ◌+ℤ◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub stamp-one : (ts_ms : ℕ) → stamp 1 ts_ms ≡ ts_ms
+stamp-one ts_ms = grind
+
+pub held-append : {S : Type 0} (amount : Point S → ℕ) (width : ℕ) (chosen : ℕ → Bool) (xs ys : List (Point S))
+    → held amount width chosen (xs ++ ys) ≡ held amount width chosen xs + held amount width chosen ys
+held-append _ _ _ [] _ = grind
+held-append amount width chosen (x ∷ xs) ys = grind (held-append amount width chosen xs ys)
+
+pub final-append : {S : Type 0} (last : Option ℕ) (xs : List (Point S)) (y : Point S) → final last (xs ++ (y ∷ [])) ≡ some y.ts_ms
+final-append _ [] _ = refl
+final-append _ (x ∷ xs) y = final-append (some x.ts_ms) xs y
+
+pub rises-append : {S : Type 0} (last : Option ℕ) (xs : List (Point S)) (y : Point S)
+    → rises last (xs ++ (y ∷ [])) ≡ cond (rises last xs) (is_after (final last xs) y.ts_ms) false
+rises-append _ [] _ = grind
+rises-append last (x ∷ xs) y = grind (rises-append (some x.ts_ms) xs y)
+
+-- An hour's bucket has whole minutes, so rolling up by the minute first changes no hour.
+pub stamp-twice : (ts_ms : ℕ) → stamp 3600000 (stamp 60000 ts_ms) ≡ stamp 3600000 ts_ms
+stamp-twice ts_ms = omega
+
+least-comm : (a b : ℤ) → cond (ltb_ℤ b a) b a ≡ cond (ltb_ℤ a b) a b
+least-comm a b = grind
+greatest-comm : (a b : ℤ) → cond (ltb_ℤ a b) b a ≡ cond (ltb_ℤ b a) a b
+greatest-comm a b = grind
+
+turn : ℤ
+turn = pos (2 ^ 128)
+
+wraps : (a b : ℤ) → Fits 128 a → Fits 128 b
+    → (wrapped 128 (a +ℤ b) ≡ a +ℤ b) ⊎ ((wrapped 128 (a +ℤ b) +ℤ turn ≡ a +ℤ b) ⊎ (wrapped 128 (a +ℤ b) ≡ (a +ℤ b) +ℤ turn))
+unfolding turn
+wraps a b here there = grind
+
+wrapped-fits : (a : ℤ) → Fits 128 (wrapped 128 a)
+wrapped-fits a = grind
+
+pub counts-assoc : (a b c : ℕ) → capped (capped (a + b) + c) ≡ capped (a + capped (b + c))
+counts-assoc a b c = grind
+
+same-ints : (a b : IntRollup) → a.min ≡ b.min → a.max ≡ b.max → a.sum ≡ b.sum → a.count ≡ b.count → a.last ≡ b.last
+    → a.last_ts_ms ≡ b.last_ts_ms → a ≡ b
+same-ints a b min max sum count last when = grind
+
+sum-comm : (a b : ℤ) → wrapped 128 (a +ℤ b) ≡ wrapped 128 (b +ℤ a)
+sum-comm a b = grind
+
+-- One full turn changes nothing.
+shift : (x : ℤ) → wrapped 128 (x +ℤ turn) ≡ wrapped 128 x
+unfolding turn
+shift x = grind
+
+settles : (n c : ℤ) → (wrapped 128 n ≡ n) ⊎ ((wrapped 128 n +ℤ turn ≡ n) ⊎ (wrapped 128 n ≡ n +ℤ turn))
+    → wrapped 128 (wrapped 128 n +ℤ c) ≡ wrapped 128 (n +ℤ c)
+settles n c way =
+    let moved : (n +ℤ turn) +ℤ c ≡ (n +ℤ c) +ℤ turn = grind only in
+    let back : (wrapped 128 n +ℤ turn) +ℤ c ≡ (wrapped 128 n +ℤ c) +ℤ turn = grind only in
+    elim way [
+      | inl same ↦ rw same refl
+      | inr (inl less) ↦ sym (shift (wrapped 128 n +ℤ c)) ∙ ap (wrapped 128) (sym back) ∙ ap (λ it. wrapped 128 (it +ℤ c)) less
+      | inr (inr more) ↦ ap (λ it. wrapped 128 (it +ℤ c)) more ∙ ap (wrapped 128) moved ∙ shift (n +ℤ c)
+    ]
+
+sum-assoc : (a b c : ℤ) → Fits 128 a → Fits 128 b → Fits 128 c
+    → wrapped 128 (wrapped 128 (a +ℤ b) +ℤ c) ≡ wrapped 128 (a +ℤ wrapped 128 (b +ℤ c))
+sum-assoc a b c fa fb fc =
+    let left = settles (a +ℤ b) c (wraps a b fa fb) in
+    let right = settles (b +ℤ c) a (wraps b c fb fc) in
+    let same : (a +ℤ b) +ℤ c ≡ (b +ℤ c) +ℤ a = grind only in
+    left ∙ ap (wrapped 128) same ∙ sym right ∙ sum-comm (wrapped 128 (b +ℤ c)) a
+
+-- The order and the grouping of rollups don't matter. Late data can so be its own block.
+pub merged-comm : (a b : IntRollup) → merged_ints a b ≡ merged_ints b a
+merged-comm a b = same-ints _ _ (least-comm a.min b.min) (greatest-comm a.max b.max) (sum-comm a.sum b.sum) grind grind grind
+
+pub merged-assoc : (a b c : IntRollup) → Fits 128 a.sum → Fits 128 b.sum → Fits 128 c.sum
+    → merged_ints (merged_ints a b) c ≡ merged_ints a (merged_ints b c)
+merged-assoc a b c fa fb fc = same-ints _ _ (grind only) (grind only) (sum-assoc a.sum b.sum c.sum fa fb fc) (counts-assoc a.count b.count c.count) (grind only) (grind only)
+
+pub rollup-fuse-loop-point-preserved {𝓁} : rollup-fuse-loop-point-preserved-goal {𝓁}
+rollup-fuse-loop-point-preserved generics known =
+    let old = known.loop-point.invariant in
+    ( λ exact chosen. grind (old, exact, stamp-one, held-append)
+    , grind (old, rises-append)
+    , grind (old, final-append, rises-append) )

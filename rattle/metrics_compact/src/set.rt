@@ -1,0 +1,38 @@
+//! Blocks by their hashes: which readers hold, which others replace.
+
+use std::collections::BTreeSet;
+use metrics_block::BlockHash;
+use crate::error::CompactError;
+
+/// A set of blocks.
+#[derive(Drop)]
+pub struct BlockSet { hashes: BTreeSet<BlockHash> }
+
+impl BlockSet {
+    pub fn new() -> BlockSet
+        ensures { (hash : _) → specs.holds result.hashes hash ≡ false }
+    { BlockSet { hashes: BTreeSet::new() } }
+
+    pub fn insert(&mut self, hash: BlockHash) -> Result<(), CompactError>
+        ensures only {
+            result ≡ Ok tt → (other : _) → specs.holds self.new.hashes other ≡ true
+            → specs.is_listed [ hash ] other || specs.holds self.old.hashes other ≡ true
+        }
+    {
+        match self.hashes.try_put(hash) { Ok(_) => Ok(()), Err(_) => Err(CompactError::Allocation) }
+    }
+
+    pub fn insert_all(&mut self, hashes: &[BlockHash]) -> Result<(), CompactError>
+        ensures only {
+            result ≡ Ok tt → (other : _) → specs.holds self.new.hashes other ≡ true
+            → specs.is_listed hashes.now other || specs.holds self.old.hashes other ≡ true
+        }
+    {
+        for hash in hashes { self.insert(*hash)?; }
+        Ok(())
+    }
+
+    pub fn has(&self, hash: BlockHash) -> bool
+        ensures { result ≡ specs.holds self.now.hashes hash }
+    { self.hashes.contains(&hash) }
+}

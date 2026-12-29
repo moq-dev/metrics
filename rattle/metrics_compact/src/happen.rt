@@ -1,0 +1,145 @@
+//! The events of a merge: each is kept once, and a rollup counts them.
+
+use metrics_block::{Event, Events, Index, Label, OverflowClass, Series, SeriesKind};
+use crate::catalog::copy_text;
+use crate::error::{CompactError, refused};
+use crate::head::{labels, text};
+use crate::order::sort;
+use crate::points::Points;
+
+/// What makes an event itself. Its time and text don't, and a restarted emitter has another `run`.
+#[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
+struct Identity { scope: String, emitter: u64, run: u128, seq: u64 }
+
+/// An event of the inputs, or one that a rollup has already. Known ones come first of those with one identity.
+#[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
+struct Placed { identity: Identity, is_new: bool, at: usize }
+
+#[derive(Drop)]
+pub(crate) struct Happenings { placed: Vec<Placed>, events: Vec<Option<Event>> }
+
+/// What events are counted by. Labels go by their parts, as `Label` has no order.
+#[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
+struct Counted { scope: String, kind: String, labels: Vec<(String, String, bool)>, ts_ms: u64 }
+
+impl Happenings {
+    pub(crate) fn new() -> Happenings { Happenings { placed: Vec::new(), events: Vec::new() } }
+
+    /// Takes in a page of events, all of them or only which they are.
+    pub(crate) fn read(&mut self, index: &Index, page: &Events, is_known: bool) -> Result<(), CompactError> {
+        for at in 0..page.len() {
+            let (Some(key), Some(ids), Some(payload)) = (page.key(at), page.labels(at), page.fields(at)) else { return refused(CompactError::Invalid); };
+            let scope = text(index, key.scope)?;
+            let identity = Identity { scope: copy_text(scope)?, emitter: key.emitter, run: key.run, seq: key.seq };
+            self.placed.try_push(Placed { identity, is_new: !is_known, at: self.events.len() }).map_err(|_| CompactError::Allocation)?;
+            if is_known { continue; }
+            let mut fields = Vec::new();
+            for field in payload {
+                fields.try_push((copy_text(text(index, field.key)?)?, copy_text(&field.value)?)).map_err(|_| CompactError::Allocation)?;
+            }
+            let event = Event {
+                scope: copy_text(scope)?, kind: copy_text(text(index, key.kind)?)?, ts_ms: key.ts_ms,
+                emitter: key.emitter, run: key.run, seq: key.seq, labels: labels(index, ids)?, fields,
+            };
+            self.events.try_push(Some(event)).map_err(|_| CompactError::Allocation)?;
+        }
+        Ok(())
+    }
+
+    /// The first of each identity, unless a rollup has it.
+    pub(crate) fn once(self) -> Result<Vec<Event>, CompactError> {
+        let Happenings { mut placed, mut events } = self;
+        sort(&mut placed)?;
+        let mut out = Vec::new();
+        for it in firsts(placed)? {
+            let Some(slot) = events.get_mut(it.at) else { return refused(CompactError::Invalid); };
+            let Some(event) = slot.take() else { return refused(CompactError::Invalid); };
+            out.try_push(event).map_err(|_| CompactError::Allocation)?;
+        }
+        Ok(out)
+    }
+}
+
+/// Drops an event only for one that has the same identity, right before it, or because a rollup has it. So a burst of one
+/// millisecond and what follows a restart stay whole, in whatever order the list is.
+fn firsts(placed: Vec<Placed>) -> Result<Vec<Placed>, CompactError>
+    ensures { (kept : _) → result ≡ Ok kept → (identity : _) → specs.Listed placed identity → specs.Listed kept identity ⊎ specs.Known placed identity }
+{
+    let mut kept = Vec::new();
+    let mut open: Option<Placed> = None;
+    for next in placed {
+        open = Some(match open {
+            None => next,
+            Some(last) => if is_same(&last, &next) { last } else { keep(&mut kept, last)?; next },
+        });
+    }
+    if let Some(last) = open { keep(&mut kept, last)?; }
+    Ok(kept)
+}
+
+fn is_same(a: &Placed, b: &Placed) -> bool
+    ensures { result ≡ true → a.now.identity ≡ b.now.identity }
+{ a.identity == b.identity }
+
+/// Keeps an event unless a rollup has it.
+fn keep(kept: &mut Vec<Placed>, last: Placed) -> Result<(), CompactError>
+    ensures { result ≡ Ok tt → kept.new ≡ kept.old ++ specs.if_new last }
+{
+    if !last.is_new { return Ok(()); }
+    kept.try_push(last).map_err(|_| CompactError::Allocation)
+}
+
+/// The series that count events, each still to be settled into buckets.
+pub(crate) fn tally(events: Vec<Event>) -> Result<Vec<Tally>, CompactError> {
+    let mut all = Vec::new();
+    for event in events {
+        let Event { scope, kind, ts_ms, emitter: _, run: _, seq: _, labels, fields: _ } = event;
+        let mut names = Vec::new();
+        for Label { key, value, is_folded } in labels { names.try_push((key, value, is_folded)).map_err(|_| CompactError::Allocation)?; }
+        sort(&mut names)?;
+        all.try_push(Counted { scope, kind, labels: names, ts_ms }).map_err(|_| CompactError::Allocation)?;
+    }
+    sort(&mut all)?;
+    let mut out: Vec<Tally> = Vec::new();
+    for Counted { scope, kind, labels, ts_ms } in all {
+        if let Some(last) = out.last_mut() {
+            if last.scope == scope && last.kind == kind && last.labels == labels {
+                last.points.count(ts_ms)?;
+                continue;
+            }
+        }
+        let mut points = Points::new(SeriesKind::EventCount);
+        points.count(ts_ms)?;
+        out.try_push(Tally { scope, kind, labels, points }).map_err(|_| CompactError::Allocation)?;
+    }
+    Ok(out)
+}
+
+/// The events of one kind and set of labels.
+#[derive(Drop)]
+pub(crate) struct Tally { scope: String, kind: String, labels: Vec<(String, String, bool)>, points: Points }
+
+impl Tally {
+    pub(crate) fn parts(self) -> Result<(Name, Points), CompactError> {
+        let Tally { scope, kind, labels: names, points } = self;
+        let mut labels = Vec::new();
+        for (key, value, is_folded) in names { labels.try_push(Label { key, value, is_folded }).map_err(|_| CompactError::Allocation)?; }
+        Ok((Name { scope, class: OverflowClass::Exact, metric: kind, labels }, points))
+    }
+}
+
+/// Who a series is, by its text.
+#[derive(Drop)]
+pub(crate) struct Name { pub(crate) scope: String, pub(crate) class: OverflowClass, pub(crate) metric: String, pub(crate) labels: Vec<Label> }
+
+impl Name {
+    /// Names one of the chunks of a series.
+    pub(crate) fn of(&self, chunk: metrics_block::Chunk) -> Result<Series, CompactError> {
+        let mut labels = Vec::new();
+        for it in &self.labels {
+            let label = Label { key: copy_text(&it.key)?, value: copy_text(&it.value)?, is_folded: it.is_folded };
+            labels.try_push(label).map_err(|_| CompactError::Allocation)?;
+        }
+        Ok(Series { scope: copy_text(&self.scope)?, class: self.class, metric: copy_text(&self.metric)?, labels, chunk })
+    }
+}

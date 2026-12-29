@@ -1,0 +1,97 @@
+//! How far a merge has read one block. Its footer says whose chunk comes next, so that no page is read too soon.
+
+use core::cmp::Ordering;
+use metrics_block::{Chunk, Header, Index, Label, LabelId};
+use crate::catalog::copy_text;
+use crate::error::{CompactError, of_block, refused};
+
+#[derive(Drop)]
+pub(crate) struct Head {
+    pub(crate) index: Index,
+    /// The place of the block in `Job::blocks`.
+    pub(crate) input: usize,
+    /// Whether a rollup has the block already.
+    pub(crate) is_known: bool,
+    /// The next page of events.
+    pub(crate) event_page: usize,
+    /// The next chunk, and the page that has it.
+    at: usize,
+    page: usize,
+    /// The first chunk of that page.
+    first: usize,
+    /// The chunks of the page, once it is read.
+    chunks: Option<Vec<Option<Chunk>>>,
+}
+
+impl Head {
+    pub(crate) fn new(index: Index, input: usize, is_known: bool) -> Head {
+        let page = index.event_spans().len();
+        Head { index, input, is_known, event_page: 0, at: 0, page, first: 0, chunks: None }
+    }
+
+    /// The place of the next chunk.
+    pub(crate) fn at(&self) -> usize { self.at }
+    pub(crate) fn header(&self) -> Option<&Header> { self.index.headers().get(self.at) }
+
+    /// The page to read before `take`, unless it is there.
+    pub(crate) fn wants(&self) -> Option<usize> { if self.chunks.is_some() { None } else { Some(self.page) } }
+
+    pub(crate) fn supply(&mut self, page: &[u8]) -> Result<(), CompactError> {
+        let read = self.index.chunks(self.page, page).map_err(of_block)?;
+        let mut chunks = Vec::new();
+        for chunk in read { chunks.try_push(Some(chunk)).map_err(|_| CompactError::Allocation)?; }
+        self.chunks = Some(chunks);
+        Ok(())
+    }
+
+    /// Gives the next chunk, whose page must be there.
+    pub(crate) fn take(&mut self) -> Result<Chunk, CompactError> {
+        let place = self.at.saturating_sub(self.first);
+        let Some(chunks) = &mut self.chunks else { return refused(CompactError::Invalid); };
+        let Some(slot) = chunks.get_mut(place) else { return refused(CompactError::Invalid); };
+        match slot.take() { Some(chunk) => Ok(chunk), None => refused(CompactError::Invalid) }
+    }
+
+    /// Goes on to the next chunk.
+    pub(crate) fn pass(&mut self) {
+        self.at = self.at.saturating_add(1);
+        let items = match self.index.pages().get(self.page) { Some(page) => page.items as usize, None => 0 };
+        if self.at.saturating_sub(self.first) >= items {
+            self.first = self.at;
+            self.page = self.page.saturating_add(1);
+            self.chunks = None;
+        }
+    }
+}
+
+/// The text of an id, which every footer that opened has.
+pub(crate) fn text(index: &Index, id: u32) -> Result<&str, CompactError> {
+    match index.text(id) { Some(text) => Ok(text), None => refused(CompactError::Invalid) }
+}
+
+pub(crate) fn labels(index: &Index, ids: &[LabelId]) -> Result<Vec<Label>, CompactError> {
+    let mut out = Vec::new();
+    for id in ids {
+        let label = Label { key: copy_text(text(index, id.key)?)?, value: copy_text(text(index, id.value)?)?, is_folded: id.is_folded };
+        out.try_push(label).map_err(|_| CompactError::Allocation)?;
+    }
+    Ok(out)
+}
+
+/// Which of two series comes first. It is the order of every footer, by text as the ids of two blocks don't compare.
+pub(crate) fn compare(a: &Index, one: &Header, b: &Index, two: &Header) -> Result<Ordering, CompactError> {
+    let (one, two) = (&one.key, &two.key);
+    match text(a, one.scope)?.cmp(text(b, two.scope)?) { Ordering::Equal => {} other => { return Ok(other); } }
+    match one.class.cmp(&two.class) { Ordering::Equal => {} other => { return Ok(other); } }
+    match text(a, one.metric)?.cmp(text(b, two.metric)?) { Ordering::Equal => {} other => { return Ok(other); } }
+    let mut at = 0usize;
+    for label in &one.labels {
+        let Some(other) = two.labels.get(at) else { return Ok(Ordering::Greater); };
+        match text(a, label.key)?.cmp(text(b, other.key)?) { Ordering::Equal => {} other => { return Ok(other); } }
+        match text(a, label.value)?.cmp(text(b, other.value)?) { Ordering::Equal => {} other => { return Ok(other); } }
+        match label.is_folded.cmp(&other.is_folded) { Ordering::Equal => {} other => { return Ok(other); } }
+        at = at.wrapping_add(1);
+    }
+    if at < two.labels.len() { return Ok(Ordering::Less); }
+    Ok(one.kind.cmp(&two.kind))
+}

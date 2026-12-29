@@ -1,0 +1,56 @@
+//! What a plan needs to know of a block, without its series.
+
+use metrics_block::{BlockHash, Index, Resolution};
+use crate::error::{CompactError, of_block};
+use crate::provenance::Provenance;
+
+#[derive(Eq, PartialEq, Drop)]
+pub struct BlockInfo {
+    pub hash: BlockHash,
+    pub resolution: Resolution,
+    pub start_ms: u64,
+    /// Outside the block's time range.
+    pub end_ms: u64,
+    pub bytes: u64,
+    /// The first and the last scope that it says anything of.
+    pub scopes: Option<(String, String)>,
+    pub provenance: Provenance,
+    pub replaces: Vec<BlockHash>,
+}
+
+pub(crate) fn copy_text(text: &str) -> Result<String, CompactError> {
+    let mut copy = String::new();
+    copy.try_push_str(text).map_err(|_| CompactError::Allocation)?;
+    Ok(copy)
+}
+
+/// Widens a range of ids to one more.
+fn widened(range: Option<(u32, u32)>, first: u32, last: u32) -> Option<(u32, u32)> {
+    match range { None => Some((first, last)), Some((a, b)) => Some((a.min(first), b.max(last))) }
+}
+
+impl BlockInfo {
+    /// Reads a footer. Ids compare as their text does, so the ends of a range of ids are those of the scopes.
+    pub fn of(index: &Index, hash: BlockHash, bytes: u64) -> Result<BlockInfo, CompactError> {
+        let meta = index.meta();
+        let mut range = None;
+        if let (Some(first), Some(last)) = (index.headers().first(), index.headers().last()) {
+            range = widened(range, first.key.scope, last.key.scope);
+        }
+        for span in index.event_spans() { range = widened(range, span.first_scope, span.last_scope); }
+        for quality in index.qualities() { range = widened(range, quality.scope(), quality.scope()); }
+        let scopes = match range {
+            None => None,
+            Some((first, last)) => {
+                let (Some(first), Some(last)) = (index.text(first), index.text(last)) else { return Err(CompactError::Invalid); };
+                Some((copy_text(first)?, copy_text(last)?))
+            }
+        };
+        let mut replaces = Vec::new();
+        replaces.try_extend_from_copies(&meta.replaces).map_err(|_| CompactError::Allocation)?;
+        Ok(BlockInfo {
+            hash, resolution: meta.resolution, start_ms: meta.start_ms, end_ms: meta.end_ms, bytes, scopes,
+            provenance: Provenance::of(meta)?, replaces,
+        })
+    }
+}

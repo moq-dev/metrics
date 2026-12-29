@@ -1,0 +1,2027 @@
+//! Random histories of flushes, compacted and rolled up, against a scan of everything that was ever flushed.
+
+use fuzz::Rng;
+use metrics_compact::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[path = "common/alloc.rs"]
+mod alloc;
+#[path = "common/fuzz.rs"]
+mod fuzz;
+
+/// The start of an hour.
+const START: u64 = 472_222 * HOUR;
+const MINUTE: u64 = 60_000;
+const HOUR: u64 = 3_600_000;
+
+/// A value that depends on its place alone, so that a repeat says the same.
+fn fixed(parts: &[u64]) -> u64 {
+    parts
+        .iter()
+        .fold(7, |all, part| Rng::new(all ^ part.rotate_left(32)).next())
+}
+
+const KINDS: [SeriesKind; 8] = [
+    SeriesKind::CounterInt,
+    SeriesKind::CounterFloat,
+    SeriesKind::CumulativeInt,
+    SeriesKind::CumulativeFloat,
+    SeriesKind::GaugeInt,
+    SeriesKind::GaugeFloat,
+    SeriesKind::Histogram,
+    SeriesKind::CumulativeHistogram,
+];
+/// What the test calls a count of events.
+const EVENTS: usize = 8;
+
+/// A kind before it was rolled up.
+fn kind_rank(kind: SeriesKind) -> usize {
+    match kind {
+        SeriesKind::GaugeIntRollup => 4,
+        SeriesKind::GaugeFloatRollup => 5,
+        SeriesKind::EventCount => EVENTS,
+        _ => KINDS.iter().position(|it| *it == kind).unwrap(),
+    }
+}
+
+/// Floats of the test are quarters, so that all sums are exact.
+fn float(quarters: i64) -> f64 {
+    quarters as f64 / 4.0
+}
+
+fn quarters(value: f64) -> i128 {
+    assert_eq!((value * 4.0).fract(), 0.0);
+    (value * 4.0) as i128
+}
+
+fn finite(value: i64) -> Finite {
+    Finite::new(float(value)).expect("finite")
+}
+
+fn positive(value: u64) -> NonNegativeFinite {
+    NonNegativeFinite::new(float(value as i64)).expect("finite and not negative")
+}
+
+/// Buckets by offset. The greatest offsets are the negative side's.
+type Buckets = BTreeMap<i32, u64>;
+const NEGATIVE: i32 = 1000;
+
+fn histogram(zeros: u64, buckets: &Buckets, sum: i64) -> ExpHistogram {
+    let side = |is_negative: bool| -> Vec<BucketRun> {
+        buckets
+            .iter()
+            .filter(|it| (*it.0 >= NEGATIVE) == is_negative)
+            .map(|(offset, count)| BucketRun {
+                offset: offset % NEGATIVE,
+                count: *count,
+            })
+            .collect()
+    };
+    ExpHistogram::from_runs(
+        Scale::new(2).ok().unwrap(),
+        BucketLimit::new(160).ok().unwrap(),
+        positive(0),
+        zeros,
+        &side(false),
+        &side(true),
+        zeros + buckets.values().sum::<u64>(),
+        finite(sum),
+        None,
+    )
+    .ok()
+    .expect("a histogram that agrees with itself")
+}
+
+/// What a series has at one time, or in one bucket.
+#[derive(Clone, Debug, PartialEq)]
+enum Cell {
+    Count {
+        sum: u128,
+        resets: u64,
+        start: Option<u64>,
+    },
+    Bins {
+        zeros: u64,
+        buckets: Buckets,
+        sum: i128,
+        resets: u64,
+        start: Option<u64>,
+    },
+    Level(i128),
+    Rollup {
+        min: i128,
+        max: i128,
+        sum: i128,
+        count: u64,
+        last: i128,
+        last_ts: u64,
+    },
+}
+
+impl Cell {
+    fn add(&mut self, later: Cell) {
+        *self = match (self.clone(), later) {
+            (
+                Cell::Count {
+                    sum: a,
+                    resets: r,
+                    start: s,
+                },
+                Cell::Count { sum, resets, start },
+            ) => Cell::Count {
+                sum: a + sum,
+                resets: r + resets,
+                start: s.max(start),
+            },
+            (
+                Cell::Bins {
+                    zeros: z,
+                    buckets: mut all,
+                    sum: a,
+                    resets: r,
+                    start: s,
+                },
+                Cell::Bins {
+                    zeros,
+                    buckets,
+                    sum,
+                    resets,
+                    start,
+                },
+            ) => {
+                for (offset, count) in buckets {
+                    *all.entry(offset).or_default() += count;
+                }
+                Cell::Bins {
+                    zeros: z + zeros,
+                    buckets: all,
+                    sum: a + sum,
+                    resets: r + resets,
+                    start: s.max(start),
+                }
+            }
+            (Cell::Level(_), Cell::Level(it)) => Cell::Level(it),
+            (
+                Cell::Rollup {
+                    min: a,
+                    max: b,
+                    sum: c,
+                    count: d,
+                    last: e,
+                    last_ts: f,
+                },
+                Cell::Rollup {
+                    min,
+                    max,
+                    sum,
+                    count,
+                    last,
+                    last_ts,
+                },
+            ) => {
+                let (last_ts, last) = (f, e).max((last_ts, last));
+                Cell::Rollup {
+                    min: a.min(min),
+                    max: b.max(max),
+                    sum: c + sum,
+                    count: d + count,
+                    last,
+                    last_ts,
+                }
+            }
+            (one, two) => panic!("{one:?} and {two:?} don't add up"),
+        }
+    }
+}
+
+type Labels = BTreeSet<(String, String, bool)>;
+/// Scope, metric, labels and kind.
+type Name = (String, String, Labels, usize);
+/// Scope, emitter, run and sequence number.
+type Identity = (String, u64, u128, u64);
+/// Kind, time, labels and payload.
+type Happening = (String, u64, Labels, Vec<(String, String)>);
+
+/// All that blocks say, free of how they say it.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Facts {
+    cells: BTreeMap<(Name, u64), Cell>,
+    events: BTreeMap<Identity, Happening>,
+    ends: BTreeMap<Name, BTreeSet<u64>>,
+    /// The time and the start of a series' newest total, and how much it is.
+    latest: BTreeMap<Name, (u64, Option<u64>, i128)>,
+    qualities: BTreeMap<String, u8>,
+}
+
+impl Facts {
+    fn add(&mut self, more: &Facts) {
+        for (key, cell) in &more.cells {
+            match self.cells.get_mut(key) {
+                Some(old) => old.add(cell.clone()),
+                None => {
+                    self.cells.insert(key.clone(), cell.clone());
+                }
+            }
+        }
+        for (key, it) in &more.events {
+            self.events.entry(key.clone()).or_insert_with(|| it.clone());
+        }
+        for (key, it) in &more.ends {
+            self.ends.entry(key.clone()).or_default().extend(it);
+        }
+        for (key, it) in &more.latest {
+            let newest = self.latest.entry(key.clone()).or_insert(*it);
+            *newest = (*newest).max(*it);
+        }
+        for (key, it) in &more.qualities {
+            *self.qualities.entry(key.clone()).or_default() |= it;
+        }
+    }
+
+    /// The scan that a rollup has to agree with.
+    fn rolled(&self, width: u64) -> Facts {
+        let mut out = Facts {
+            ends: self.ends.clone(),
+            latest: self.latest.clone(),
+            qualities: self.qualities.clone(),
+            ..Facts::default()
+        };
+        let mut put = |name: &Name, ts: u64, cell: Cell| match out
+            .cells
+            .entry((name.clone(), ts / width * width + width - 1))
+        {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(cell);
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => slot.get_mut().add(cell),
+        };
+        for ((name, ts), cell) in &self.cells {
+            let cell = match cell {
+                Cell::Level(it) => Cell::Rollup {
+                    min: *it,
+                    max: *it,
+                    sum: *it,
+                    count: 1,
+                    last: *it,
+                    last_ts: *ts,
+                },
+                other => other.clone(),
+            };
+            put(name, *ts, cell);
+        }
+        for ((scope, ..), (kind, ts, labels, _)) in &self.events {
+            let name = (scope.clone(), kind.clone(), labels.clone(), EVENTS);
+            put(
+                &name,
+                *ts,
+                Cell::Count {
+                    sum: 1,
+                    resets: 0,
+                    start: None,
+                },
+            );
+        }
+        out
+    }
+}
+
+/// One flush: where it came from, and what it had.
+#[derive(Clone)]
+struct Flush {
+    /// The ring's epoch and its first and last cursor, or a batch.
+    source: Result<(u128, u64, u64), BlockHash>,
+    start_ms: u64,
+    end_ms: u64,
+    facts: Facts,
+}
+
+const SCOPES: [&str; 4] = ["a", "a/b", "b", "b-c"];
+const REGIONS: [&str; 3] = ["eu", "us", "__other__"];
+
+fn label_set(rng: &mut Rng) -> Labels {
+    let mut labels = Labels::new();
+    if rng.one_in(2) {
+        labels.insert((
+            "region".into(),
+            rng.pick(&REGIONS).to_string(),
+            rng.one_in(2),
+        ));
+    }
+    if rng.one_in(3) {
+        labels.insert(("host".into(), "h".into(), false));
+    }
+    labels
+}
+
+struct Ring {
+    epoch: u128,
+    cursor: u64,
+    run: u128,
+    seq: u64,
+}
+
+impl Ring {
+    fn new(rng: &mut Rng) -> Ring {
+        Ring {
+            epoch: u128::from(rng.next()) << 64 | u128::from(rng.next()),
+            cursor: 1,
+            run: u128::from(rng.next()) << 50,
+            seq: 1,
+        }
+    }
+}
+
+struct History {
+    rng: Rng,
+    rings: Vec<Ring>,
+    names: Vec<Name>,
+    now: u64,
+    flushes: Vec<Flush>,
+    /// Whether gauges and events may come again under other cursors.
+    repeats: bool,
+}
+
+impl History {
+    fn new(seed: u64) -> History {
+        let mut rng = Rng::new(seed);
+        let rings = (0..2).map(|_| Ring::new(&mut rng)).collect();
+        // A gauge's value goes by its place in this list, so no name may come twice.
+        let names: BTreeSet<Name> = (0..10)
+            .map(|_| {
+                let labels = label_set(&mut rng);
+                (
+                    rng.pick(&SCOPES).to_string(),
+                    format!("m{}", rng.below(2)),
+                    labels,
+                    rng.below(8) as usize,
+                )
+            })
+            .collect();
+        let names = names.into_iter().collect();
+        History {
+            rng,
+            rings,
+            names,
+            now: START,
+            flushes: vec![],
+            repeats: true,
+        }
+    }
+
+    fn cell(&mut self, name: &Name, at: usize, ts: u64) -> Cell {
+        let rng = &mut self.rng;
+        let is_cumulative = [2, 3, 7].contains(&name.3);
+        let resets = if is_cumulative && rng.one_in(6) { 1 } else { 0 };
+        let start = if rng.one_in(4) {
+            None
+        } else {
+            Some(ts - rng.below(90_000))
+        };
+        match name.3 {
+            4 | 5 => Cell::Level(i128::from(fixed(&[at as u64, ts]) % 2000) - 1000),
+            6 | 7 => {
+                let mut buckets = Buckets::new();
+                for _ in 0..rng.below(4) {
+                    let side = if rng.one_in(3) { NEGATIVE } else { 0 };
+                    buckets.insert(side + rng.below(20) as i32, 1 + rng.below(9));
+                }
+                let zeros = rng.below(3);
+                let is_empty = zeros == 0 && buckets.is_empty();
+                let sum = if is_empty {
+                    0
+                } else {
+                    i128::from(rng.below(400))
+                };
+                Cell::Bins {
+                    zeros,
+                    buckets,
+                    sum,
+                    resets,
+                    start,
+                }
+            }
+            // A cumulative source that repeats itself adds nothing.
+            _ => Cell::Count {
+                sum: if rng.one_in(4) {
+                    0
+                } else {
+                    rng.below(1000).into()
+                },
+                resets,
+                start,
+            },
+        }
+    }
+
+    fn flush(&mut self) -> Flush {
+        if self.rng.one_in(8) {
+            let at = self.rng.below(2) as usize;
+            self.rings[at] = Ring::new(&mut self.rng);
+        }
+        self.now += self.rng.below(6 * MINUTE);
+        // Some come out of order.
+        let late = if self.rng.one_in(4) {
+            self.rng.below(self.now - START + 1)
+        } else {
+            0
+        };
+        let start_ms = (self.now - late) / 1000 * 1000;
+        let end_ms = start_ms + 30_000;
+        let mut facts = Facts::default();
+        for at in 0..self.names.len() {
+            if self.rng.one_in(2) {
+                continue;
+            }
+            let name = self.names[at].clone();
+            for step in 0..30 {
+                if self.rng.one_in(3) {
+                    let ts = start_ms + step * 1000;
+                    let cell = self.cell(&name, at, ts);
+                    facts.cells.insert((name.clone(), ts), cell);
+                }
+            }
+            let is_cumulative = [2, 3, 7].contains(&name.3);
+            let has_some = facts.cells.keys().any(|key| key.0 == name);
+            if is_cumulative && has_some && self.rng.one_in(2) {
+                let ts = start_ms + self.rng.below(30_000);
+                let start = if self.rng.one_in(4) {
+                    None
+                } else {
+                    Some(ts - self.rng.below(100))
+                };
+                facts.latest.insert(
+                    name.clone(),
+                    (ts, start, 1 + i128::from(self.rng.below(1 << 20))),
+                );
+            }
+            if self.rng.one_in(8) {
+                facts
+                    .ends
+                    .insert(name, BTreeSet::from([start_ms + self.rng.below(30_000)]));
+            }
+        }
+        let at = self.rng.below(2) as usize;
+        let mut burst = start_ms;
+        for _ in 0..self.rng.below(12) {
+            if self.rng.one_in(3) {
+                burst = start_ms + self.rng.below(30_000);
+            }
+            let ring = &mut self.rings[at];
+            let identity = ("a/b".to_string(), at as u64, ring.run, ring.seq);
+            ring.seq += 1;
+            let kind = format!("session.{}", self.rng.below(2));
+            let labels = label_set(&mut self.rng);
+            facts.events.insert(
+                identity,
+                (
+                    kind,
+                    burst,
+                    labels,
+                    vec![("why".into(), format!("{burst}"))],
+                ),
+            );
+        }
+        // A source that lost an answer sends gauges and events again, under other cursors.
+        if self.repeats && self.rng.one_in(3) && !self.flushes.is_empty() {
+            let old = self.rng.pick(&self.flushes).facts.clone();
+            for (key, cell) in &old.cells {
+                if matches!(cell, Cell::Level(_)) && self.rng.one_in(2) {
+                    facts.cells.insert(key.clone(), cell.clone());
+                }
+            }
+            for (key, it) in &old.events {
+                if self.rng.one_in(2) {
+                    facts.events.insert(key.clone(), it.clone());
+                }
+            }
+        }
+        if !self.repeats {
+            // Late flushes may have a time of another by chance.
+            facts.cells.retain(|key, cell| {
+                let is_new = self
+                    .flushes
+                    .iter()
+                    .all(|it| !it.facts.cells.contains_key(key));
+                is_new || !matches!(cell, Cell::Level(_))
+            });
+        }
+        if self.rng.one_in(6) {
+            facts
+                .qualities
+                .insert(self.rng.pick(&SCOPES).to_string(), 1 << self.rng.below(5));
+        }
+        let source = if self.rng.one_in(8) {
+            Err(BlockHash {
+                high: self.rng.next().into(),
+                low: self.rng.next().into(),
+            })
+        } else {
+            let ring = &mut self.rings[at];
+            // A gap is what another block has, or what was lost.
+            let first = ring.cursor + if self.rng.one_in(4) { 5 } else { 0 };
+            ring.cursor = first + 1 + self.rng.below(20);
+            Ok((ring.epoch, first, ring.cursor - 1))
+        };
+        let times = facts
+            .cells
+            .keys()
+            .map(|it| it.1)
+            .chain(facts.events.values().map(|it| it.1));
+        let (from, to) = times.fold((start_ms, end_ms), |(a, b), ts| (a.min(ts), b.max(ts + 1)));
+        let flush = Flush {
+            source,
+            start_ms: from,
+            end_ms: to,
+            facts,
+        };
+        self.flushes.push(flush.clone());
+        flush
+    }
+}
+
+fn labels(set: &Labels) -> Vec<Label> {
+    set.iter()
+        .map(|(key, value, is_folded)| Label {
+            key: key.clone(),
+            value: value.clone(),
+            is_folded: *is_folded,
+        })
+        .collect()
+}
+
+fn total(kind: SeriesKind, size: i128) -> Total {
+    match kind {
+        SeriesKind::CumulativeInt => Total::Integer(size as u64),
+        SeriesKind::CumulativeFloat => Total::Float(positive(size as u64)),
+        _ => Total::Histogram(
+            StoredHistogram::of(&histogram(size as u64, &Buckets::new(), 0)).unwrap(),
+        ),
+    }
+}
+
+/// The columns of one series.
+fn chunk(facts: &Facts, name: &Name) -> Chunk {
+    let kind = KINDS[name.3];
+    let cells: Vec<(u64, &Cell)> = facts
+        .cells
+        .iter()
+        .filter(|it| it.0.0 == *name)
+        .map(|it| (it.0.1, it.1))
+        .collect();
+    let mut starts = vec![];
+    let mut resets = vec![];
+    let (mut integers, mut signed, mut histograms) = (vec![], vec![], vec![]);
+    for (_, cell) in &cells {
+        match cell {
+            Cell::Count {
+                sum,
+                resets: count,
+                start,
+            } => {
+                integers.push(*sum as u64);
+                resets.push(*count);
+                starts.push(*start);
+            }
+            Cell::Bins {
+                zeros,
+                buckets,
+                sum,
+                resets: count,
+                start,
+            } => {
+                histograms
+                    .push(StoredHistogram::of(&histogram(*zeros, buckets, *sum as i64)).unwrap());
+                resets.push(*count);
+                starts.push(*start);
+            }
+            Cell::Level(it) => signed.push(*it as i64),
+            Cell::Rollup { .. } => unreachable!("a flush is raw"),
+        }
+    }
+    if resets.iter().all(|it| *it == 0) {
+        resets.clear();
+    }
+    let values = match name.3 {
+        0 | 2 => Values::Integers(integers),
+        1 | 3 => Values::positives(integers.into_iter().map(positive).collect()).unwrap(),
+        4 => Values::Signed(signed),
+        5 => Values::reals(signed.into_iter().map(finite).collect()).unwrap(),
+        _ => Values::Histograms(histograms),
+    };
+    let ends = facts
+        .ends
+        .get(name)
+        .map(|it| it.iter().copied().collect())
+        .unwrap_or_default();
+    let latest = facts
+        .latest
+        .get(name)
+        .map(|(ts_ms, start_ms, size)| Latest {
+            total: total(kind, *size),
+            start_ms: *start_ms,
+            ts_ms: *ts_ms,
+        });
+    Chunk::new(
+        kind,
+        cells.iter().map(|it| it.0).collect(),
+        starts,
+        resets,
+        values,
+        ends,
+        latest,
+    )
+    .unwrap()
+}
+
+fn seal(flush: &Flush, page_items: u32) -> Block {
+    let facts = &flush.facts;
+    let mut meta = Meta {
+        resolution: Resolution::Raw,
+        codec: Codec::Raw,
+        start_ms: flush.start_ms,
+        end_ms: flush.end_ms,
+        cursor_spans: vec![],
+        import_batch_hashes: vec![],
+        replaces: vec![],
+    };
+    match flush.source {
+        Ok((ring_epoch, min_cursor, max_cursor)) => meta.cursor_spans.push(CursorSpan {
+            ring_epoch,
+            min_cursor,
+            max_cursor,
+        }),
+        Err(hash) => meta.import_batch_hashes.push(hash),
+    }
+    let mut builder = BlockBuilder::new(meta, page_items);
+    let names: BTreeSet<&Name> = facts
+        .cells
+        .keys()
+        .map(|it| &it.0)
+        .chain(facts.ends.keys())
+        .collect();
+    for name in names {
+        let series = Series {
+            scope: name.0.clone(),
+            class: OverflowClass::Exact,
+            metric: name.1.clone(),
+            labels: labels(&name.2),
+            chunk: chunk(facts, name),
+        };
+        builder.push_series(series).unwrap();
+    }
+    for ((scope, emitter, run, seq), (kind, ts_ms, names, fields)) in &facts.events {
+        let event = Event {
+            scope: scope.clone(),
+            kind: kind.clone(),
+            ts_ms: *ts_ms,
+            emitter: *emitter,
+            run: *run,
+            seq: *seq,
+            labels: labels(names),
+            fields: fields.clone(),
+        };
+        builder.push_event(event).unwrap();
+    }
+    for (scope, bits) in &facts.qualities {
+        builder
+            .push_quality(scope.clone(), DataQuality::from_bits(*bits).unwrap())
+            .unwrap();
+    }
+    builder.build().unwrap().seal().unwrap()
+}
+
+fn open(block: &[u8]) -> Index {
+    Index::open(block, block.len() as u64).unwrap()
+}
+
+fn page(index: &Index, at: usize, block: &[u8]) -> Vec<u8> {
+    index.stored(at, block).unwrap().to_vec()
+}
+
+/// Reads a block item by item. Two samples of one series and time would be a defect of their own.
+fn read(block: &[u8], most_samples: usize) -> Facts {
+    let index = open(block);
+    let text = |id| index.text(id).unwrap().to_string();
+    let mut facts = Facts::default();
+    let mut at = 0;
+    for number in index.event_page_count()..index.page_count() {
+        for chunk in index.chunks(number, &page(&index, number, block)).unwrap() {
+            let info = index.chunk_info(at).unwrap();
+            let names = (0..info.labels)
+                .map(|it| index.chunk_label(at, it).unwrap())
+                .map(|it| (text(it.key), text(it.value), it.is_folded))
+                .collect();
+            let name = (
+                text(info.scope),
+                text(info.metric),
+                names,
+                kind_rank(info.kind),
+            );
+            at += 1;
+            assert!(chunk.timestamps().len() <= most_samples);
+            for (at, ts) in chunk.timestamps().iter().enumerate() {
+                let (resets, start) = (
+                    chunk.reset_count(at).unwrap(),
+                    if info.kind.is_gauge() {
+                        None
+                    } else {
+                        chunk.start_ms(at)
+                    },
+                );
+                let cell = match info.kind {
+                    SeriesKind::CounterInt | SeriesKind::CumulativeInt | SeriesKind::EventCount => {
+                        Cell::Count {
+                            sum: chunk.integer(at).unwrap().into(),
+                            resets,
+                            start,
+                        }
+                    }
+                    SeriesKind::CounterFloat | SeriesKind::CumulativeFloat => Cell::Count {
+                        sum: quarters(chunk.real(at).unwrap().get()) as u128,
+                        resets,
+                        start,
+                    },
+                    SeriesKind::GaugeInt => Cell::Level(chunk.signed(at).unwrap().into()),
+                    SeriesKind::GaugeFloat => Cell::Level(quarters(chunk.real(at).unwrap().get())),
+                    SeriesKind::GaugeIntRollup => {
+                        let it = chunk.int_rollup(at).unwrap();
+                        Cell::Rollup {
+                            min: it.min.into(),
+                            max: it.max.into(),
+                            sum: it.sum,
+                            count: it.count,
+                            last: it.last.into(),
+                            last_ts: it.last_ts_ms,
+                        }
+                    }
+                    SeriesKind::GaugeFloatRollup => {
+                        let it = chunk.real_rollup(at).unwrap();
+                        let [min, max, sum, last] =
+                            [it.min, it.max, it.sum, it.last].map(|it| quarters(it.get()));
+                        Cell::Rollup {
+                            min,
+                            max,
+                            sum,
+                            count: it.count,
+                            last,
+                            last_ts: it.last_ts_ms,
+                        }
+                    }
+                    SeriesKind::Histogram | SeriesKind::CumulativeHistogram => {
+                        let it = chunk.histogram(at).unwrap().unwrap();
+                        assert_eq!(it.scale().get(), 2);
+                        let positive = (0..it.positive_len())
+                            .map(|at| it.positive_run(at).unwrap())
+                            .map(|run| (run.offset, run.count));
+                        let negative = (0..it.negative_len())
+                            .map(|at| it.negative_run(at).unwrap())
+                            .map(|run| (NEGATIVE + run.offset, run.count));
+                        let buckets = positive.chain(negative).collect();
+                        Cell::Bins {
+                            zeros: it.zero_count(),
+                            buckets,
+                            sum: quarters(it.sum().get()),
+                            resets,
+                            start,
+                        }
+                    }
+                };
+                assert_eq!(facts.cells.insert((name.clone(), *ts), cell), None);
+            }
+            if let Some((start_ms, ts_ms)) = chunk.latest_ms() {
+                let size = match info.kind {
+                    SeriesKind::CumulativeInt => chunk.latest_integer().unwrap().into(),
+                    SeriesKind::CumulativeFloat => quarters(chunk.latest_real().unwrap().get()),
+                    _ => chunk.latest_histogram().unwrap().unwrap().count().into(),
+                };
+                assert_eq!(
+                    facts.latest.insert(name.clone(), (ts_ms, start_ms, size)),
+                    None
+                );
+            }
+            if !chunk.ends().is_empty() {
+                facts.ends.entry(name).or_default().extend(chunk.ends());
+            }
+        }
+    }
+    for number in 0..index.event_page_count() {
+        let events = index.events(number, &page(&index, number, block)).unwrap();
+        for at in 0..events.len() {
+            let key = events.key(at).unwrap();
+            let names = events
+                .labels(at)
+                .unwrap()
+                .iter()
+                .map(|it| (text(it.key), text(it.value), it.is_folded))
+                .collect();
+            let fields = (0..)
+                .map_while(|it| events.field(at, it))
+                .map(|(key, value)| (text(key), value.to_string()))
+                .collect();
+            let old = facts.events.insert(
+                (text(key.scope), key.emitter, key.run, key.seq),
+                (text(key.kind), key.ts_ms, names, fields),
+            );
+            assert_eq!(old, None);
+        }
+    }
+    facts.qualities = (0..)
+        .map_while(|at| index.quality(at))
+        .map(|(scope, it)| (text(scope), it.bits()))
+        .collect();
+    facts
+}
+
+/// The cursors of a block one by one. A batch has an epoch that no ring of the test has.
+fn cursors(block: &[u8]) -> BTreeSet<(u128, u128, u64)> {
+    let index = open(block);
+    let spans = (0..).map_while(|at| index.cursor_span(at));
+    let imports = (0..).map_while(|at| index.import_batch_hash(at));
+    spans
+        .flat_map(|it| {
+            (it.min_cursor..=it.max_cursor).map(move |cursor| (0, it.ring_epoch, cursor))
+        })
+        .chain(imports.map(|it| (1 + it.high, it.low, 0)))
+        .collect()
+}
+
+const MOST_SAMPLES: u32 = 7;
+
+/// Stored blocks. A listing is in order of hash, which says nothing of age.
+#[derive(Default)]
+struct Store {
+    blocks: BTreeMap<(u128, u128), Vec<u8>>,
+}
+
+impl Store {
+    fn put(&mut self, block: Block) {
+        self.blocks
+            .insert((block.hash.high, block.hash.low), block.bytes);
+    }
+
+    fn listing(&self) -> Vec<BlockInfo> {
+        self.blocks
+            .iter()
+            .map(|((high, low), bytes)| {
+                BlockInfo::of(
+                    &open(bytes),
+                    BlockHash {
+                        high: *high,
+                        low: *low,
+                    },
+                    bytes.len() as u64,
+                )
+                .unwrap()
+            })
+            .collect()
+    }
+
+    fn catalog(&self) -> Catalog {
+        Catalog::new(self.listing()).unwrap()
+    }
+
+    fn get(&self, hash: BlockHash) -> &Vec<u8> {
+        &self.blocks[&(hash.high, hash.low)]
+    }
+
+    /// The blocks that a job reads, in its order.
+    fn read_by(&self, catalog: &Catalog, job: &Job) -> Vec<&Vec<u8>> {
+        let hashes = job.blocks().iter().map(|at| catalog.hash(*at).unwrap());
+        hashes.map(|hash| self.get(hash)).collect()
+    }
+
+    /// Runs a job as storage would.
+    fn run(&self, catalog: &Catalog, task: &Task) -> Result<Option<Block>, CompactError> {
+        let job = catalog.job(task)?;
+        let blocks = self.read_by(catalog, &job);
+        let shape = Shape::new(Codec::Raw, 20, MOST_SAMPLES).unwrap();
+        let mut merger = Merger::new(job, blocks.iter().map(|it| open(it)).collect(), shape)?;
+        let mut asked = BTreeSet::new();
+        while let Some((input, at)) = merger.wants() {
+            assert!(asked.insert((input, at)), "a page is read once");
+            merger.supply(&page(&open(blocks[input]), at, blocks[input]))?;
+        }
+        Ok(merger.finish()?.map(|draft| draft.seal().unwrap()))
+    }
+
+    /// Runs a merge or a rollup, and leaves what it replaces if the process crashes before it deletes.
+    fn compact(&mut self, catalog: &Catalog, task: &Task, crashes: bool) {
+        let Some(block) = self.run(catalog, task).unwrap() else {
+            return;
+        };
+        let index = open(&block.bytes);
+        let inputs: Vec<BlockHash> = task
+            .inputs
+            .iter()
+            .map(|at| catalog.hash(*at).unwrap())
+            .collect();
+        let replaced: Vec<BlockHash> = (0..).map_while(|at| index.replaced(at)).collect();
+        let had: BTreeSet<_> = inputs
+            .iter()
+            .flat_map(|it| cursors(self.get(*it)))
+            .collect();
+        let has = cursors(&block.bytes);
+        if task.output == open(self.get(inputs[0])).resolution() {
+            assert!(inputs.iter().all(|it| replaced.contains(it)));
+            assert_eq!(has, had, "the exact union, with no gap filled");
+        } else {
+            assert_eq!(replaced, vec![], "a rollup supersedes no block");
+            assert!(has.is_subset(&had));
+        }
+        self.put(block);
+        if !crashes {
+            for hash in replaced {
+                self.blocks.remove(&(hash.high, hash.low));
+            }
+        }
+    }
+
+    /// One round of what a server does.
+    fn maintain(&mut self, rng: &mut Rng, now: u64) -> bool {
+        let limits =
+            Limits::new(2 + rng.below(3) as u32, 5 + rng.below(4) as u32, 1 << 20).unwrap();
+        let mut is_busy = false;
+        for output in [Resolution::OneMinute, Resolution::OneHour] {
+            let catalog = self.catalog();
+            if let Some(task) = catalog.plan_rollup(&limits, output, now).unwrap() {
+                self.compact(&catalog, &task, false);
+                is_busy = true;
+            }
+        }
+        let catalog = self.catalog();
+        for task in catalog.plan_merges(&limits).unwrap() {
+            // One of the tasks may have failed.
+            if !rng.one_in(8) {
+                self.compact(&catalog, &task, rng.one_in(3));
+            }
+            is_busy = true;
+        }
+        is_busy
+    }
+
+    /// What a reader of a tier finds: all blocks that no visible one replaces, and of blocks with the same sources one.
+    fn facts(&self, tier: Resolution) -> Facts {
+        let indexes: Vec<(&(u128, u128), &Vec<u8>, Index)> = self
+            .blocks
+            .iter()
+            .map(|(hash, bytes)| (hash, bytes, open(bytes)))
+            .collect();
+        let replaced: BTreeSet<_> = indexes
+            .iter()
+            .flat_map(|it| (0..).map_while(|at| it.2.replaced(at)))
+            .map(|it| (it.high, it.low))
+            .collect();
+        let mut live: Vec<_> = indexes
+            .iter()
+            .filter(|it| it.2.resolution() == tier && !replaced.contains(it.0))
+            .map(|it| (cursors(it.1), it.1))
+            .collect();
+        live.sort_by_key(|it| std::cmp::Reverse(it.0.len()));
+        let mut taken = BTreeSet::new();
+        let mut facts = Facts::default();
+        for (has, bytes) in live {
+            if has.is_subset(&taken) {
+                assert_eq!(tier, Resolution::Raw, "no rollup has a source twice");
+                continue;
+            }
+            assert!(has.is_disjoint(&taken));
+            taken.extend(has);
+            facts.add(&read(bytes, usize::MAX));
+        }
+        facts
+    }
+}
+
+/// The scan of every flush, each once.
+fn truth(flushes: &[Flush]) -> Facts {
+    let mut facts = Facts::default();
+    for flush in flushes {
+        facts.add(&flush.facts);
+    }
+    facts
+}
+
+fn simulated(seed: u64) -> (Store, History) {
+    let mut history = History::new(seed);
+    let mut store = Store::default();
+    for _ in 0..12 + seed % 30 {
+        let flush = history.flush();
+        store.put(seal(&flush, 20));
+        if history.rng.one_in(5) {
+            // The answer to a flush was lost, and it came again as other bytes.
+            let again = history.rng.pick(&history.flushes).clone();
+            store.put(seal(&again, 1));
+        }
+        if history.rng.one_in(2) {
+            let now = history.now;
+            store.maintain(&mut history.rng, now);
+        }
+    }
+    (store, history)
+}
+
+fn compare(found: &Facts, wanted: &Facts, what: &str) {
+    for (key, cell) in &wanted.cells {
+        assert_eq!(found.cells.get(key), Some(cell), "{what}: {key:?}");
+    }
+    assert_eq!(found, wanted, "{what}");
+}
+
+fn every_tier_agrees(seeds: std::ops::Range<u64>) {
+    for seed in seeds {
+        let (mut store, mut history) = simulated(seed);
+        let truth = truth(&history.flushes);
+        compare(
+            &store.facts(Resolution::Raw),
+            &truth,
+            &format!("seed {seed}, raw"),
+        );
+        let mut rounds = 0;
+        while store.maintain(&mut history.rng, u64::MAX) && rounds < 60 {
+            rounds += 1;
+        }
+        compare(
+            &store.facts(Resolution::Raw),
+            &truth,
+            &format!("seed {seed}, raw at the end"),
+        );
+        compare(
+            &store.facts(Resolution::OneMinute),
+            &truth.rolled(MINUTE),
+            &format!("seed {seed}, minutes"),
+        );
+        compare(
+            &store.facts(Resolution::OneHour),
+            &truth.rolled(HOUR),
+            &format!("seed {seed}, hours"),
+        );
+    }
+}
+
+#[test]
+fn every_tier_agrees_with_a_scan_0() {
+    every_tier_agrees(0..40);
+}
+
+#[test]
+fn every_tier_agrees_with_a_scan_1() {
+    every_tier_agrees(40..80);
+}
+
+#[test]
+fn every_tier_agrees_with_a_scan_2() {
+    every_tier_agrees(80..120);
+}
+
+#[test]
+fn every_tier_agrees_with_a_scan_3() {
+    every_tier_agrees(120..160);
+}
+
+const REQUESTS: usize = 2;
+const DEPTH: usize = 4;
+
+fn name(scope: &str, kind: usize) -> Name {
+    (scope.into(), "m".into(), Labels::new(), kind)
+}
+
+fn count(sum: u128) -> Cell {
+    Cell::Count {
+        sum,
+        resets: 0,
+        start: None,
+    }
+}
+
+fn ring(epoch: u128, first: u64, last: u64) -> Flush {
+    Flush {
+        source: Ok((epoch, first, last)),
+        start_ms: START,
+        end_ms: START + MINUTE,
+        facts: Facts::default(),
+    }
+}
+
+impl Flush {
+    fn cell(mut self, scope: &str, kind: usize, at: u64, cell: Cell) -> Flush {
+        self.facts
+            .cells
+            .insert((name(scope, kind), START + at), cell);
+        self
+    }
+
+    fn event(mut self, run: u128, seq: u64, at: u64) -> Flush {
+        self.facts.events.insert(
+            ("a".into(), 1, run, seq),
+            ("end".into(), START + at, Labels::new(), vec![]),
+        );
+        self
+    }
+}
+
+/// Runs one task on all blocks.
+fn job(output: Resolution, flushes: &[Flush]) -> Result<Option<Block>, CompactError> {
+    let mut store = Store::default();
+    let hashes: Vec<BlockHash> = flushes
+        .iter()
+        .map(|flush| {
+            let block = seal(flush, 20);
+            let hash = block.hash;
+            store.put(block);
+            hash
+        })
+        .collect();
+    let catalog = store.catalog();
+    let inputs = hashes
+        .iter()
+        .map(|hash| {
+            (0..catalog.len())
+                .find(|at| catalog.hash(*at) == Some(*hash))
+                .unwrap()
+        })
+        .collect();
+    store.run(&catalog, &Task { output, inputs })
+}
+
+fn merged(output: Resolution, flushes: &[Flush]) -> Facts {
+    read(
+        &job(output, flushes).unwrap().unwrap().bytes,
+        MOST_SAMPLES as usize,
+    )
+}
+
+fn spans(block: &Block) -> Vec<(u128, u64, u64)> {
+    let index = open(&block.bytes);
+    (0..)
+        .map_while(|at| index.cursor_span(at))
+        .map(|it| (it.ring_epoch, it.min_cursor, it.max_cursor))
+        .collect()
+}
+
+#[test]
+fn a_restart_counts_again_from_cursor_one() {
+    let flushes = [ring(8, 1, 10), ring(3, 1, 10), ring(8, 1, 10)]
+        .map(|it| it.cell("a", REQUESTS, 5, count(7)));
+    let block = job(Resolution::Raw, &flushes[..2]).unwrap().unwrap();
+    assert_eq!(spans(&block), [(3, 1, 10), (8, 1, 10)]);
+    assert_eq!(
+        read(&block.bytes, 7).cells[&(name("a", REQUESTS), START + 5)],
+        count(14)
+    );
+}
+
+#[test]
+fn a_gap_is_kept_for_what_fills_it() {
+    let flush = |first, last| ring(8, first, last).cell("a", REQUESTS, first, count(first.into()));
+    let apart = job(Resolution::Raw, &[flush(1, 10), flush(21, 30)])
+        .unwrap()
+        .unwrap();
+    assert_eq!(spans(&apart), [(8, 1, 10), (8, 21, 30)]);
+    let whole = job(
+        Resolution::Raw,
+        &[flush(1, 10), flush(21, 30), flush(11, 20)],
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(spans(&whole), [(8, 1, 30)]);
+    assert_eq!(read(&whole.bytes, 7).cells.len(), 3);
+    // Whose samples the shared cursors brought can't be told.
+    assert_eq!(
+        job(Resolution::Raw, &[flush(1, 10), flush(5, 15)]).err(),
+        Some(CompactError::Partial)
+    );
+    // One that has all of another stands for both.
+    assert_eq!(
+        spans(
+            &job(Resolution::Raw, &[flush(1, 10), flush(1, 15)])
+                .unwrap()
+                .unwrap()
+        ),
+        [(8, 1, 15)]
+    );
+}
+
+#[test]
+fn a_retry_in_the_same_millisecond_adds_nothing() {
+    for order in [[0, 1], [1, 0]] {
+        let mut flushes = [ring(8, 1, 1), ring(8, 2, 2)];
+        flushes[0] = flushes[0].clone().cell("a", REQUESTS, 5, count(1000));
+        flushes[1] = flushes[1].clone().cell("a", REQUESTS, 5, count(0));
+        for (flush, total) in flushes.iter_mut().zip([
+            (START + 5, Some(START), 1000),
+            (START + 5, Some(START + 1), 40),
+        ]) {
+            flush.facts.latest.insert(name("a", REQUESTS), total);
+        }
+        for tier in [Resolution::Raw, Resolution::OneMinute] {
+            let facts = merged(tier, &order.map(|at| flushes[at].clone()));
+            assert_eq!(facts.cells.into_values().collect::<Vec<_>>(), [count(1000)]);
+            assert_eq!(
+                facts.latest[&name("a", REQUESTS)],
+                (START + 5, Some(START + 1), 40),
+                "the source that started last"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_burst_and_a_restarted_emitter_keep_every_event() {
+    let burst = (1..=9).fold(ring(8, 1, 9), |it, seq| it.event(1, seq, 5));
+    let restarted = ring(9, 1, 2).event(2, 1, 5).event(2, 2, 5);
+    // The sixth came twice, under other cursors.
+    let repeated = ring(8, 10, 10).event(1, 6, 5);
+    let flushes = [burst, restarted, repeated];
+    let raw = merged(Resolution::Raw, &flushes);
+    assert_eq!(
+        raw.events.keys().map(|it| (it.2, it.3)).collect::<Vec<_>>(),
+        (1..=9)
+            .map(|seq| (1, seq))
+            .chain([(2, 1), (2, 2)])
+            .collect::<Vec<_>>()
+    );
+    let minutes = merged(Resolution::OneMinute, &flushes);
+    assert!(minutes.events.is_empty());
+    assert_eq!(
+        minutes.cells.into_iter().collect::<Vec<_>>(),
+        [(
+            (
+                ("a".into(), "end".into(), Labels::new(), EVENTS),
+                START + MINUTE - 1
+            ),
+            count(11)
+        )]
+    );
+}
+
+#[test]
+fn the_last_writer_of_a_gauge_wins_until_it_is_rolled_up() {
+    let flushes = [ring(8, 1, 1), ring(8, 2, 2)];
+    let [one, two] = [(0, 5), (1, 9)].map(|(at, value): (usize, i128)| {
+        flushes[at].clone().cell("a", DEPTH, 5, Cell::Level(value))
+    });
+    let value = |flushes: &[Flush]| {
+        merged(Resolution::Raw, flushes)
+            .cells
+            .into_values()
+            .next()
+            .unwrap()
+    };
+    assert_eq!(value(&[one.clone(), two.clone()]), Cell::Level(9));
+    assert_eq!(value(&[two.clone(), one.clone()]), Cell::Level(9));
+    // The later flush has only late samples, so that its time ends first.
+    let mut late = two.clone();
+    late.end_ms = START + 6;
+    assert_eq!(value(&[one.clone(), late.clone()]), Cell::Level(9));
+    // A ring that started later wins over the greater cursors of the one before.
+    let mut restarted = ring(3, 1, 1).cell("a", DEPTH, 5, Cell::Level(7));
+    restarted.end_ms = START + 2 * MINUTE;
+    assert_eq!(
+        value(&[restarted, two.clone(), one.clone()]),
+        Cell::Level(7)
+    );
+
+    let mut store = Store::default();
+    let limits = Limits::new(2, 8, 1 << 20).unwrap();
+    store.put(seal(&one, 20));
+    let first = store.catalog();
+    store.compact(
+        &first,
+        &first
+            .plan_rollup(&limits, Resolution::OneMinute, u64::MAX)
+            .unwrap()
+            .unwrap(),
+        false,
+    );
+    let before = store.facts(Resolution::OneMinute);
+    store.put(seal(&two, 20));
+    let second = store.catalog();
+    let task = second
+        .plan_rollup(&limits, Resolution::OneMinute, u64::MAX)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        second.job(&task).unwrap().blocks().len(),
+        2,
+        "one input, and the block that the minutes have"
+    );
+    store.compact(&second, &task, false);
+    assert_eq!(
+        store.facts(Resolution::OneMinute),
+        before,
+        "a correction comes too late"
+    );
+    assert!(
+        store
+            .catalog()
+            .plan_rollup(&limits, Resolution::OneMinute, u64::MAX)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn a_sum_that_does_not_fit_marks_its_scope_alone() {
+    let flush = |at| {
+        ring(8, at, at)
+            .cell("a", REQUESTS, 5, count(u64::MAX.into()))
+            .cell("b", REQUESTS, 5, count(3))
+    };
+    let mut flushes = [flush(1), flush(2)];
+    flushes[1].facts.qualities.insert("c".into(), 1);
+    for tier in [Resolution::Raw, Resolution::OneMinute] {
+        let facts = merged(tier, &flushes);
+        assert_eq!(
+            facts.cells.into_values().collect::<Vec<_>>(),
+            [count(u64::MAX.into()), count(6)]
+        );
+        assert_eq!(
+            facts.qualities,
+            BTreeMap::from([("a".into(), 4), ("c".into(), 1)])
+        );
+    }
+}
+
+#[test]
+fn a_rollup_waits_for_its_bucket_to_close() {
+    let mut store = Store::default();
+    store.put(seal(&ring(8, 1, 1).cell("a", REQUESTS, 5, count(1)), 20));
+    let limits = Limits::new(2, 8, 1 << 20).unwrap();
+    let plan = |output, now| {
+        store
+            .catalog()
+            .plan_rollup(&limits, output, now)
+            .map(|it| it.is_some())
+    };
+    assert_eq!(plan(Resolution::OneMinute, START + MINUTE - 1), Ok(false));
+    assert_eq!(plan(Resolution::OneMinute, START + MINUTE), Ok(true));
+    assert_eq!(
+        plan(Resolution::OneHour, u64::MAX),
+        Ok(false),
+        "an hour is made of minutes"
+    );
+    assert_eq!(plan(Resolution::Raw, u64::MAX), Err(CompactError::Invalid));
+}
+
+#[test]
+fn what_does_not_fit_the_job_is_refused() {
+    let flushes = [1, 2].map(|at| {
+        ring(8, at, at)
+            .cell("a", REQUESTS, 5, count(1))
+            .event(1, at, 5)
+    });
+    let mut store = Store::default();
+    let hashes = flushes.each_ref().map(|flush| {
+        let block = seal(flush, 20);
+        store.put(Block {
+            bytes: block.bytes,
+            hash: block.hash,
+        });
+        block.hash
+    });
+    let catalog = store.catalog();
+    let places = hashes.map(|hash| (0..2).find(|at| catalog.hash(*at) == Some(hash)).unwrap());
+    let task = |inputs: &[usize]| Task {
+        output: Resolution::Raw,
+        inputs: inputs.to_vec(),
+    };
+    let both = task(&places);
+    let shape = || Shape::new(Codec::Raw, 20, 7).unwrap();
+    let indexes = |order: [usize; 2]| {
+        order
+            .map(|at| open(store.get(hashes[at])))
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    let refused = Some(CompactError::Invalid);
+
+    for bad in [task(&[]), task(&[0, 0]), task(&[0, 2])] {
+        assert_eq!(catalog.job(&bad).err(), refused);
+    }
+    let hours = Task {
+        output: Resolution::OneHour,
+        inputs: vec![0],
+    };
+    assert_eq!(catalog.job(&hours).err(), refused, "a rollup skips no tier");
+    assert_eq!(
+        Merger::new(catalog.job(&both).unwrap(), indexes([1, 0]), shape()).err(),
+        refused
+    );
+    assert_eq!(
+        Merger::new(catalog.job(&both).unwrap(), vec![], shape()).err(),
+        refused
+    );
+    assert_eq!(Shape::new(Codec::Raw, 0, 1).err(), refused);
+    assert_eq!(Shape::new(Codec::Raw, 1, 0).err(), refused);
+    for (fanout, inputs, bytes) in [(1, 8, 1), (4, 3, 1), (2, 2, 0)] {
+        assert_eq!(Limits::new(fanout, inputs, bytes).err(), refused);
+    }
+
+    let early = Merger::new(catalog.job(&both).unwrap(), indexes([0, 1]), shape()).unwrap();
+    assert_eq!(early.finish().err(), refused, "pages are missing");
+    // Whichever page is damaged, no block comes out of it.
+    let mut steps = 0;
+    for damaged in 0.. {
+        let mut merger =
+            Merger::new(catalog.job(&both).unwrap(), indexes([0, 1]), shape()).unwrap();
+        let mut failed = false;
+        for step in 0.. {
+            let Some((input, at)) = merger.wants() else {
+                break;
+            };
+            let block = store.get(hashes[input]);
+            let mut bytes = page(&open(block), at, block);
+            if step == damaged {
+                bytes.pop();
+            }
+            if merger.supply(&bytes).is_err() {
+                failed = true;
+                assert_eq!(merger.wants(), None);
+                assert_eq!(merger.supply(&bytes).err(), refused);
+                break;
+            }
+        }
+        if !failed {
+            assert!(merger.finish().unwrap().is_some());
+            break;
+        }
+        assert_eq!(merger.finish().err(), refused);
+        steps += 1;
+    }
+    assert_eq!(
+        steps, 4,
+        "two blocks have a page of events and one of chunks each"
+    );
+}
+
+#[test]
+fn hostile_pages_give_a_block_or_an_error() {
+    let mut history = History::new(5);
+    let mut store = Store::default();
+    store.put(seal(&history.flush(), 20));
+    store.put(seal(&history.flush(), 20));
+    let catalog = store.catalog();
+    let mut built = 0;
+    fuzz::cases("merged pages", 1000, |rng| {
+        let output = *rng.pick(&[Resolution::Raw, Resolution::OneMinute]);
+        let task = Task {
+            output,
+            inputs: vec![0, 1],
+        };
+        let shape = Shape::new(Codec::Raw, 9, 3).unwrap();
+        let job = catalog.job(&task).unwrap();
+        let sources = store.read_by(&catalog, &job);
+        let indexes = sources.iter().map(|it| open(it)).collect();
+        let mut merger = Merger::new(job, indexes, shape).unwrap();
+        while let Some((input, at)) = merger.wants() {
+            let mut bytes = page(&open(sources[input]), at, sources[input]);
+            match rng.below(8) {
+                0 => bytes = fuzz::mutate(rng, &bytes),
+                1 => {
+                    let at = rng.below(bytes.len() as u64) as usize;
+                    bytes[at] ^= 1 << rng.below(8);
+                }
+                _ => {}
+            }
+            if merger.supply(&bytes).is_err() {
+                break;
+            }
+        }
+        let Ok(Some(draft)) = merger.finish() else {
+            return;
+        };
+        // It may say other things now, but it's a block like any other.
+        built += 1;
+        let block = draft.seal().unwrap();
+        let index = open(&block.bytes);
+        for at in 0..index.page_count() {
+            let bytes = page(&index, at, &block.bytes);
+            if at < index.event_page_count() {
+                index.events(at, &bytes).unwrap();
+            } else {
+                let chunks = index.chunks(at, &bytes).unwrap();
+                assert!(chunks.iter().all(|it| it.timestamps().len() <= 3));
+            }
+        }
+    });
+    let is_whole = std::env::var("METRICS_FUZZ_SEED").is_err();
+    assert!(!is_whole || built > 0, "every case failed");
+}
+
+#[test]
+fn wasm32_has_to_answer_the_same() {
+    let mut parity = fuzz::Parity::new();
+    let rng = &mut Rng::new(1);
+    let pages: Vec<Vec<u8>> = (0..4).map(|step| golden_page(step).unwrap()).collect();
+    for _ in 0..fuzz::iterations(500) {
+        let step = rng.below(4) as u8;
+        let mut input = vec![step | (rng.next() as u8 & 128)];
+        input.extend(fuzz::mutate(rng, &pages[step as usize]));
+        parity.add("swapped", &input, &swapped_case(&input).to_string());
+    }
+    for _ in 0..fuzz::iterations(500).div_ceil(10) {
+        let input: Vec<u8> = (0..rng.below(16)).map(|_| rng.next() as u8).collect();
+        parity.add("conserved", &input, &conserved_case(&input).to_string());
+    }
+    parity.write();
+}
+
+#[test]
+fn refused_allocations_change_and_leak_nothing() {
+    let is_refusal = |error: &CompactError| *error == CompactError::Allocation;
+    let mut history = History::new(6);
+    let mut store = Store::default();
+    let mut blocks = vec![];
+    for _ in 0..3 {
+        let mut flush = history.flush();
+        // Two series of each kind are enough, and each refusal repeats the whole merge.
+        flush.facts.cells = flush.facts.cells.into_iter().step_by(9).collect();
+        flush.facts.latest.clear();
+        // They overlap, so that a rollup looks for repeats.
+        (flush.start_ms, flush.end_ms) = (START, START + HOUR);
+        let block = seal(&flush, 20);
+        blocks.push(block.hash);
+        store.put(block);
+    }
+    let bytes = store.get(blocks[0]);
+    let (index, hash) = (open(bytes), blocks[0]);
+    let nothing = || ();
+    alloc::sweep(
+        "BlockInfo::of",
+        nothing,
+        nothing,
+        |_, _| BlockInfo::of(&index, hash, 9),
+        is_refusal,
+        |_, info| info.map(|it| (it.start_ms, it.end_ms, it.scopes)),
+    );
+    alloc::sweep(
+        "Catalog::new",
+        nothing,
+        || store.listing(),
+        |_, listing| Catalog::new(listing),
+        is_refusal,
+        |_, catalog| catalog.map(|it| (0..it.len()).map(|at| it.hash(at)).collect::<Vec<_>>()),
+    );
+    let catalog = store.catalog();
+    let limits = Limits::new(2, 8, 1 << 20).unwrap();
+    let show = |task: &Task| (task.output, task.inputs.clone());
+    let minutes = Resolution::OneMinute;
+    alloc::sweep(
+        "Catalog::plan_rollup",
+        nothing,
+        nothing,
+        |_, _| catalog.plan_rollup(&limits, minutes, u64::MAX),
+        is_refusal,
+        |_, task| task.map(|it| show(&it.unwrap())),
+    );
+    // Only what the minutes have is merged.
+    let mut rolled = Store {
+        blocks: store.blocks.clone(),
+    };
+    let task = catalog.plan_rollup(&limits, minutes, u64::MAX).unwrap();
+    rolled.compact(&catalog, &task.unwrap(), false);
+    let ready = rolled.catalog();
+    alloc::sweep(
+        "Catalog::plan_merges",
+        nothing,
+        nothing,
+        |_, _| ready.plan_merges(&limits),
+        is_refusal,
+        |_, tasks| {
+            tasks.map(|it| {
+                assert!(!it.is_empty());
+                it.iter().map(show).collect::<Vec<_>>()
+            })
+        },
+    );
+    // The minutes have one of the blocks, which a rollup of the others reads too.
+    let one = Task {
+        output: minutes,
+        inputs: vec![0],
+    };
+    store.compact(&catalog, &one, false);
+    let catalog = store.catalog();
+    let all = (0..catalog.len())
+        .filter(|at| open(store.get(catalog.hash(*at).unwrap())).resolution() == Resolution::Raw);
+    let all = Task {
+        output: Resolution::Raw,
+        inputs: all.collect(),
+    };
+    let rest = catalog.plan_rollup(&limits, minutes, u64::MAX).unwrap();
+    for (task, inputs) in [(all, 3), (rest.unwrap(), 2)] {
+        assert_eq!(task.inputs.len(), inputs);
+        alloc::sweep(
+            "Catalog::job",
+            nothing,
+            nothing,
+            |_, _| catalog.job(&task),
+            is_refusal,
+            |_, job| job.map(|it| (0..).map_while(|at| it.replaced(at)).count()),
+        );
+        let sources = store.read_by(&catalog, &catalog.job(&task).unwrap());
+        assert_eq!(sources.len(), 3);
+        let shape = || Shape::new(Codec::Raw, 20, 2).unwrap();
+        let start = || {
+            let indexes: Vec<Index> = sources.iter().map(|it| open(it)).collect();
+            (catalog.job(&task).unwrap(), indexes)
+        };
+        let mut pages = vec![];
+        let (job, indexes) = start();
+        let mut merger = Merger::new(job, indexes, shape()).unwrap();
+        while let Some((input, at)) = merger.wants() {
+            pages.push(page(&open(sources[input]), at, sources[input]));
+            merger.supply(pages.last().unwrap()).unwrap();
+        }
+        alloc::sweep(
+            "Merger",
+            nothing,
+            start,
+            |_, (job, indexes)| {
+                let mut merger = Merger::new(job, indexes, shape())?;
+                for page in &pages {
+                    merger.supply(page)?;
+                }
+                merger.finish()
+            },
+            is_refusal,
+            |_, draft| draft.map(|it| it.unwrap().seal().unwrap().hash),
+        );
+    }
+    alloc::sweep(
+        "prune_listed",
+        nothing,
+        || store.listing(),
+        |_, listing| {
+            let policy = Policy::new(retention(0, 0, 0));
+            prune_listed(listing, &policy, u64::MAX, &BlockSet::new())
+        },
+        is_refusal,
+        |_, gone| gone,
+    );
+}
+
+#[test]
+fn steady_flushes_leave_few_blocks_and_are_rewritten_a_few_times() {
+    let limits = Limits::new(4, 16, 1 << 20).unwrap();
+    let mut store = Store::default();
+    let (mut flushed, mut written, mut most) = (0, 0, 0);
+    let count_of = 256;
+    for at in 0..count_of {
+        let mut flush = ring(8, at + 1, at + 1);
+        flush = (0..10).fold(flush, |it, step| {
+            it.cell(
+                "a",
+                REQUESTS,
+                at * 1000 + step * 100,
+                count(u128::from(fixed(&[at, step]) % 1000)),
+            )
+        });
+        (flush.start_ms, flush.end_ms) = (START + at * 1000, START + (at + 1) * 1000);
+        let block = seal(&flush, 1000);
+        flushed += block.bytes.len();
+        store.put(block);
+        // A block is merged once the next tier has it.
+        for tier in [Resolution::OneMinute, Resolution::OneHour] {
+            let catalog = store.catalog();
+            let task = catalog
+                .plan_rollup(&limits, tier, u64::MAX)
+                .unwrap()
+                .unwrap();
+            store.compact(&catalog, &task, false);
+        }
+        loop {
+            let catalog = store.catalog();
+            let tasks = catalog.plan_merges(&limits).unwrap();
+            if tasks.is_empty() {
+                break;
+            }
+            for task in tasks {
+                assert!(task.inputs.len() >= 4 && task.inputs.len() <= 16);
+                let before: BTreeSet<_> = store.blocks.keys().copied().collect();
+                store.compact(&catalog, &task, false);
+                if task.output == Resolution::Raw {
+                    written += store
+                        .blocks
+                        .iter()
+                        .filter(|it| !before.contains(it.0))
+                        .map(|it| it.1.len())
+                        .sum::<usize>();
+                }
+            }
+        }
+        most = most.max(store.catalog().len());
+    }
+    // Up to three wait at each of a few sizes, for each of three tiers.
+    assert!(most <= 18, "{most} blocks at once");
+    assert!(
+        written < 3 * flushed,
+        "{written} bytes written for {flushed}"
+    );
+    assert_eq!(
+        store.facts(Resolution::Raw).cells.len(),
+        10 * count_of as usize
+    );
+}
+
+fn retention(raw: u64, minute: u64, hour: u64) -> Retention {
+    Retention::new(0, raw, minute, hour).unwrap()
+}
+
+#[test]
+fn retention_never_lets_a_coarser_tier_go_first() {
+    let windows = [0, 1, 5, u64::MAX];
+    for at in 0..256 {
+        let [hot, raw, minute, hour] =
+            [at % 4, at / 4 % 4, at / 16 % 4, at / 64].map(|it| windows[it]);
+        let is_ordered = hot <= raw && raw <= minute && minute <= hour;
+        match Retention::new(hot, raw, minute, hour) {
+            Ok(it) => {
+                assert!(is_ordered);
+                assert_eq!(
+                    [Resolution::Raw, Resolution::OneMinute, Resolution::OneHour]
+                        .map(|tier| it.window_ms(tier)),
+                    [raw, minute, hour]
+                );
+            }
+            Err(error) => assert!(!is_ordered && error == CompactError::Unordered),
+        }
+    }
+    let mut policy = Policy::new(retention(1, 2, 3));
+    assert_eq!(policy.set("a".into(), retention(4, 5, 6)), Ok(()));
+    assert_eq!(
+        policy.set("a".into(), retention(4, 5, 6)),
+        Err(CompactError::Invalid)
+    );
+    assert_eq!(
+        policy.set("".into(), retention(4, 5, 6)),
+        Err(CompactError::Invalid)
+    );
+}
+
+const TIERS: [Resolution; 3] = [Resolution::Raw, Resolution::OneMinute, Resolution::OneHour];
+
+#[test]
+fn pruning_follows_the_rules_and_loses_nothing_early() {
+    let mut pruned = 0;
+    for seed in 200..260 {
+        let (store, mut history) = simulated(seed);
+        let rng = &mut history.rng;
+        let mut windows = [(); 3].map(|()| rng.below(4 * HOUR));
+        windows.sort();
+        let mut own = windows.map(|it| it + rng.below(HOUR));
+        own.sort();
+        let has_own = rng.one_in(2);
+        let mut policy = Policy::new(retention(windows[0], windows[1], windows[2]));
+        if has_own {
+            policy
+                .set("a".into(), retention(own[0], own[1], own[2]))
+                .unwrap();
+        }
+        let now = history.now + rng.below(4 * HOUR);
+        let listing = store.listing();
+        let mut leased = BlockSet::new();
+        let mut held = BTreeSet::new();
+        for block in &listing {
+            if rng.one_in(6) {
+                leased.insert(block.hash).unwrap();
+                held.insert((block.hash.high, block.hash.low));
+            }
+        }
+        let gone: BTreeSet<usize> = prune_listed(store.listing(), &policy, now, &leased)
+            .unwrap()
+            .into_iter()
+            .collect();
+        pruned += gone.len();
+
+        let visible: BTreeSet<_> = store.blocks.keys().copied().collect();
+        let replaces = |at: usize| {
+            listing[at]
+                .replaces
+                .iter()
+                .map(|it| (it.high, it.low))
+                .collect::<BTreeSet<_>>()
+        };
+        let replaced: BTreeSet<_> = (0..listing.len()).flat_map(replaces).collect();
+        let tiers = TIERS.map(|tier| {
+            store
+                .blocks
+                .values()
+                .filter(|it| open(it).resolution() == tier)
+                .flat_map(|it| cursors(it))
+                .collect::<BTreeSet<_>>()
+        });
+        for (at, block) in listing.iter().enumerate() {
+            let hash = (block.hash.high, block.hash.low);
+            let tier = TIERS.iter().position(|it| *it == block.resolution).unwrap();
+            let index = open(&store.blocks[&hash]);
+            let mut scopes: BTreeSet<String> = (0..index.chunk_count())
+                .map(|at| {
+                    index
+                        .text(index.chunk_info(at).unwrap().scope)
+                        .unwrap()
+                        .into()
+                })
+                .collect();
+            scopes.extend(
+                (0..)
+                    .map_while(|at| index.quality(at))
+                    .map(|it| index.text(it.0).unwrap().to_string()),
+            );
+            scopes.extend(
+                read(&store.blocks[&hash], usize::MAX)
+                    .events
+                    .into_keys()
+                    .map(|it| it.0),
+            );
+            let window = |tier: usize| {
+                let of = |scope: &String| {
+                    if has_own && (scope == "a" || scope.starts_with("a/")) {
+                        own[tier]
+                    } else {
+                        windows[tier]
+                    }
+                };
+                scopes.iter().map(of).max().unwrap_or(windows[tier])
+            };
+            let is_past = |tier: usize| now >= block.end_ms && now - block.end_ms >= window(tier);
+            let newest = listing
+                .iter()
+                .filter(|it| it.resolution == block.resolution)
+                .map(|it| it.end_ms)
+                .max()
+                .unwrap();
+            let has = cursors(&store.blocks[&hash]);
+            let is_in_hours = has.is_subset(&tiers[2]) || is_past(2);
+            // Either the next tier has it, or that tier would have dropped it and the hours don't lack it.
+            let is_done = match tier {
+                0 => has.is_subset(&tiers[1]) || (is_past(1) && is_in_hours),
+                1 => is_in_hours,
+                _ => true,
+            };
+            let is_rolled = is_done && tiers[..tier].iter().all(|finer| has.is_disjoint(finer));
+            let is_free = !held.contains(&hash) && replaces(at).is_disjoint(&visible);
+            let may_go = is_free
+                && (replaced.contains(&hash)
+                    || (block.end_ms < newest && is_past(tier) && is_rolled));
+            assert_eq!(gone.contains(&at), may_go, "seed {seed}, block {at}");
+        }
+    }
+    assert!(pruned > 100, "{pruned} pruned");
+}
+
+#[test]
+fn interpreter_cases_replay() {
+    for line in include_str!("../rattle/metrics_compact/mir/cases.txt").lines() {
+        let mut parts = line.split(' ');
+        let [name, hex, answer] = [(); 3].map(|()| parts.next().unwrap());
+        let data: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+            .collect();
+        let got = match name {
+            "golden_case" => golden_case(&data),
+            "conserved_case" => conserved_case(&data),
+            "swapped_case" => swapped_case(&data),
+            _ => panic!("no case named {name}"),
+        };
+        assert_eq!(got.to_string(), answer, "{name} {hex}");
+    }
+}
+
+#[test]
+fn the_hours_get_everything_while_finer_tiers_are_pruned() {
+    let mut pruned = [0; 3];
+    for seed in 300..380 {
+        let mut history = History::new(seed);
+        // Repeats are only told apart while their raw blocks are there.
+        history.repeats = false;
+        let mut store = Store::default();
+        let mut windows = || {
+            let [a, b] = [(); 2].map(|()| history.rng.below(HOUR));
+            retention(a.min(b), a.max(b), u64::MAX)
+        };
+        let mut policy = Policy::new(windows());
+        policy.set("a".into(), windows()).unwrap();
+        let mut sweep = |store: &mut Store, now| {
+            let listing = store.listing();
+            for at in prune_listed(store.listing(), &policy, now, &BlockSet::new()).unwrap() {
+                let block = &listing[at];
+                let tier = TIERS.iter().position(|it| *it == block.resolution);
+                pruned[tier.unwrap()] += 1;
+                store.blocks.remove(&(block.hash.high, block.hash.low));
+            }
+        };
+        for _ in 0..12 + seed % 30 {
+            let flush = history.flush();
+            store.put(seal(&flush, 20));
+            if history.rng.one_in(5) {
+                let again = history.rng.pick(&history.flushes).clone();
+                store.put(seal(&again, 1));
+            }
+            let now = history.now;
+            if history.rng.one_in(2) {
+                store.maintain(&mut history.rng, now);
+            }
+            if history.rng.one_in(2) {
+                sweep(&mut store, now);
+            }
+            for output in [Resolution::OneMinute, Resolution::OneHour] {
+                assert_eq!(store.catalog().stranded(output), Ok(vec![]), "seed {seed}");
+            }
+        }
+        let mut rounds = 0;
+        while store.maintain(&mut history.rng, u64::MAX) && rounds < 60 {
+            sweep(&mut store, history.now + rounds * MINUTE);
+            rounds += 1;
+        }
+        compare(
+            &store.facts(Resolution::OneHour),
+            &truth(&history.flushes).rolled(HOUR),
+            &format!("seed {seed}, hours"),
+        );
+    }
+    assert!(
+        pruned[0] > 100 && pruned[1] > 100,
+        "{pruned:?} pruned of each tier"
+    );
+}
+
+#[test]
+fn a_backfill_past_the_minutes_stays_until_the_hours_have_it() {
+    let old = ring(8, 1, 1).cell("a", REQUESTS, 5, count(7));
+    let mut new = ring(8, 2, 2);
+    (new.start_ms, new.end_ms) = (START + 9 * HOUR, START + 9 * HOUR + MINUTE);
+    let mut store = Store::default();
+    let old_block = seal(&old, 20);
+    let old_hash = (old_block.hash.high, old_block.hash.low);
+    store.put(old_block);
+    store.put(seal(&new, 20));
+    let policy = Policy::new(retention(MINUTE, HOUR, u64::MAX));
+    let limits = Limits::new(2, 8, 1 << 20).unwrap();
+    let sweep = |store: &mut Store| {
+        let listing = store.listing();
+        let gone = prune_listed(store.listing(), &policy, new.end_ms, &BlockSet::new()).unwrap();
+        for at in &gone {
+            let hash = listing[*at].hash;
+            store.blocks.remove(&(hash.high, hash.low));
+        }
+        gone.len()
+    };
+    assert_eq!(sweep(&mut store), 0, "no tier has it yet");
+    for output in [Resolution::OneMinute, Resolution::OneHour] {
+        assert!(store.blocks.contains_key(&old_hash) || output == Resolution::OneHour);
+        let catalog = store.catalog();
+        let task = catalog.plan_rollup(&limits, output, u64::MAX).unwrap();
+        store.compact(&catalog, &task.unwrap(), false);
+        sweep(&mut store);
+    }
+    assert!(!store.blocks.contains_key(&old_hash));
+    assert_eq!(
+        store.facts(Resolution::OneHour).cells,
+        truth(&[old]).rolled(HOUR).cells
+    );
+}
+
+#[test]
+fn a_flush_that_comes_again_with_more_is_named_and_stops_nothing() {
+    let flush = |first, last| ring(8, first, last).cell("a", REQUESTS, first, count(1));
+    let limits = Limits::new(2, 8, 1 << 20).unwrap();
+    let minutes = Resolution::OneMinute;
+    let mut store = Store::default();
+    store.put(seal(&flush(1, 10), 20));
+    let catalog = store.catalog();
+    let task = catalog.plan_rollup(&limits, minutes, u64::MAX).unwrap();
+    store.compact(&catalog, &task.unwrap(), false);
+
+    let larger = seal(&flush(1, 15), 20);
+    let hash = larger.hash;
+    store.put(larger);
+    store.put(seal(&flush(16, 20), 20));
+    let catalog = store.catalog();
+    let place = (0..catalog.len()).find(|at| catalog.hash(*at) == Some(hash));
+    let place = place.unwrap();
+    assert_eq!(catalog.stranded(minutes), Ok(vec![place]));
+    let task = Task {
+        output: minutes,
+        inputs: vec![place],
+    };
+    assert_eq!(
+        store.run(&catalog, &task).err(),
+        Some(CompactError::Partial)
+    );
+    // The flush after it is rolled up nonetheless.
+    let task = catalog.plan_rollup(&limits, minutes, u64::MAX).unwrap();
+    store.compact(&catalog, &task.unwrap(), false);
+    let catalog = store.catalog();
+    assert!(
+        catalog
+            .plan_rollup(&limits, minutes, u64::MAX)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(store.facts(minutes).cells.len(), 1);
+    assert_eq!(
+        store.facts(minutes).cells.into_values().next(),
+        Some(count(2))
+    );
+}

@@ -1,0 +1,138 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Happen ⦃this_target : ThisTarget⦄ where
+
+from Rattle.metrics_compact.crate.needs use happen-firsts-loop-next-preserved-goal, happen-firsts-returns-goal, happen-is_same-returns-goal
+from Rattle.metrics_compact.specs.Happen use Carried, Known, Listed, if_new
+from Rattle.metrics_compact.types use happen-Identity as Identity, happen-Placed as Placed
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Traits.Cmp use Equal, nat_cmp, text_cmp
+from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_cmp
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.metrics_compact.crate.invariants use opened
+from std.Option use some
+from std.Path use subst, refl, sym, ◌∙◌, ◌≡◌
+
+same-text : (xs ys : List ℕ) → text_cmp xs ys ≡ Equal → xs ≡ ys
+same-text xs ys same = same_if_list_cmp nat_cmp xs ys same (λ x y is. grind)
+
+in-first : (xs ys : List Placed) (identity : Identity) → Listed xs identity → Listed (xs ++ ys) identity
+in-first [] _ _ none = elim none [ ]
+in-first (_ ∷ _) _ _ (inl same) = inl same
+in-first (_ ∷ xs) ys identity (inr rest) = inr (in-first xs ys identity rest)
+
+in-second : (xs ys : List Placed) (identity : Identity) → Listed ys identity → Listed (xs ++ ys) identity
+in-second [] _ _ there = there
+in-second (_ ∷ xs) ys identity there = inr (in-second xs ys identity there)
+
+-- An event that is let go is kept, or a rollup has it.
+let-go : (it : Placed) (identity : Identity) → it.identity ≡ identity → Listed (if_new it) identity ⊎ Known (it ∷ []) identity
+let-go it identity same = go it.is_new refl where
+  go : (is_new : _) → it.is_new ≡ is_new → Listed (if_new it) identity ⊎ Known (it ∷ []) identity
+  go true is = inl (rw is (inl same))
+  go false is = inr (inl (same , is))
+
+-- The first event is held back.
+holds-first : (placed left kept : List Placed) (next : Placed) → Carried placed (next ∷ left) [] kept → Carried placed left (next ∷ []) kept
+holds-first placed left kept next old = (moves, (knows, λ identity it. old.1.1 identity (inr it))) where
+  moves : (identity : Identity) → Listed placed identity → (Listed left identity ⊎ Listed (next ∷ []) identity) ⊎ (Listed kept identity ⊎ Known placed identity)
+  moves identity there = elim (old.0 identity there) [
+    | inl (inl (inl same)) ↦ inl (inr (inl same))
+    | inl (inl (inr later)) ↦ inl (inl later)
+    | inl (inr none) ↦ elim none [ ]
+    | inr done ↦ inr done
+  ]
+  knows : (identity : Identity) → Known (next ∷ []) identity → Known placed identity
+  knows identity (inl it) = old.1.1 identity (inl it)
+  knows identity (inr none) = elim none [ ]
+
+-- One that repeats what is held back is dropped.
+drops-repeat : (placed left kept : List Placed) (last next : Placed) → last.identity ≡ next.identity
+    → Carried placed (next ∷ left) (last ∷ []) kept → Carried placed left (last ∷ []) kept
+drops-repeat placed left kept last next repeats old = (moves, (old.1.0, λ identity it. old.1.1 identity (inr it))) where
+  moves : (identity : Identity) → Listed placed identity → (Listed left identity ⊎ Listed (last ∷ []) identity) ⊎ (Listed kept identity ⊎ Known placed identity)
+  moves identity there = elim (old.0 identity there) [
+    | inl (inl (inl same)) ↦ inl (inr (inl (repeats ∙ same)))
+    | inl (inl (inr later)) ↦ inl (inl later)
+    | inl (inr held) ↦ inl (inr held)
+    | inr done ↦ inr done
+  ]
+
+-- What was held back is kept, unless a rollup has it.
+settles : (placed kept : List Placed) (last : Placed) (identity : Identity) → ((identity : _) → Known (last ∷ []) identity → Known placed identity)
+    → Listed (last ∷ []) identity → Listed (kept ++ if_new last) identity ⊎ Known placed identity
+settles _ _ _ _ _ (inr none) = elim none [ ]
+settles placed kept last identity knows (inl same) = elim (let-go last identity same) [
+  | inl there ↦ inl (in-second kept (if_new last) identity there)
+  | inr it ↦ inr (knows identity it)
+]
+
+goes-on : (placed left kept : List Placed) (last next : Placed)
+    → Carried placed (next ∷ left) (last ∷ []) kept → Carried placed left (next ∷ []) (kept ++ if_new last)
+goes-on placed left kept last next old = (moves, (knows, λ identity it. old.1.1 identity (inr it))) where
+  moves : (identity : Identity) → Listed placed identity
+      → (Listed left identity ⊎ Listed (next ∷ []) identity) ⊎ (Listed (kept ++ if_new last) identity ⊎ Known placed identity)
+  moves identity there = elim (old.0 identity there) [
+    | inl (inl (inl same)) ↦ inl (inr (inl same))
+    | inl (inl (inr later)) ↦ inl (inl later)
+    | inl (inr held) ↦ inr (settles placed kept last identity old.1.0 held)
+    | inr (inl there) ↦ inr (inl (in-first kept (if_new last) identity there))
+    | inr (inr it) ↦ inr (inr it)
+  ]
+  knows : (identity : Identity) → Known (next ∷ []) identity → Known placed identity
+  knows identity (inl it) = old.1.1 identity (inl it)
+  knows identity (inr none) = elim none [ ]
+
+pub happen-is_same-returns {𝓁} : happen-is_same-returns-goal {𝓁}
+happen-is_same-returns known is = grind only (known.eq.ensures.value, is, same-text known.args.a.now.identity.scope known.args.b.now.identity.scope)
+
+pub happen-firsts-loop-next-preserved {𝓁} : happen-firsts-loop-next-preserved-goal {𝓁}
+happen-firsts-loop-next-preserved known = 
+    let placed = known.args.placed in
+    let next = known.in-Some.field-0 in
+    let left = known.borrow-next.new in
+    let first : known.loop-next.next-iterator ≡ next ∷ left = grind only (known.next.ensures.value, known.in-Some.is) in
+    let old = subst (λ all. Carried placed all (opened known.loop-next.open) known.loop-next.kept) first known.loop-next.invariant in
+    elim known.match-open.branch [
+      | inl way ↦ rw way.kept-is (rw way.value-is
+          (holds-first placed left known.loop-next.kept next (subst (λ it. Carried placed (next ∷ left) (opened it) known.loop-next.kept) way.in-None.is old)))
+      | inr way ↦
+          let last = way.in-Some-open.field-0 in
+          let held = subst (λ it. Carried placed (next ∷ left) (opened it) known.loop-next.kept) way.in-Some-open.is old in
+          elim way.if-is_same.branch [
+            | inl same ↦
+                let repeats : last.identity ≡ next.identity = grind only (way.is_same.ensures.value, same.if-is_same.is) in
+                rw (way.kept-is ∙ same.kept-is) (rw (way.value-is ∙ same.value-is) (drops-repeat placed left known.loop-next.kept last next repeats held))
+            | inr other ↦
+                let all : known.loop-next.kept ++ if_new last ≡ known.match-open.kept =
+                    grind only (other.keep.ensures.value, other.in_ok-keep.is, other.kept-is, way.kept-is) in
+                rw (way.value-is ∙ other.value-is) (subst (λ it. Carried placed left (next ∷ []) it) all (goes-on placed left known.loop-next.kept last next held))
+          ]
+    ]
+
+pub happen-firsts-returns {𝓁} : happen-firsts-returns-goal {𝓁}
+happen-firsts-returns known = λ kept is identity there.
+    let placed = known.args.placed in
+    let none : known.loop-next.next-iterator ≡ [] = grind only (known.next.ensures.value, known.in-None-next.is) in
+    let old = subst (λ all. Carried placed all (opened known.loop-next.open) known.loop-next.kept) none known.loop-next.invariant in
+    elim known.after-match-open.branch [
+      | inl way ↦
+          let last = way.in-Some-open-2.field-0 in
+          let held = subst (λ it. Carried placed [] (opened it) known.loop-next.kept) way.in-Some-open-2.is old in
+          let all : known.loop-next.kept ++ if_new last ≡ kept = grind only (way.keep-in-Some.ensures.value, way.in_ok-keep-2.is, way.kept-is, is) in
+          subst (λ it. Listed it identity ⊎ Known placed identity) all (elim (held.0 identity there) [
+            | inl (inl none) ↦ elim none [ ]
+            | inl (inr it) ↦ settles placed known.loop-next.kept last identity held.1.0 it
+            | inr (inl it) ↦ inl (in-first known.loop-next.kept (if_new last) identity it)
+            | inr (inr it) ↦ inr it
+          ])
+      | inr way ↦
+          let held = subst (λ it. Carried placed [] (opened it) known.loop-next.kept) way.in-None-open.is old in
+          let all : known.loop-next.kept ≡ kept = grind only (way.kept-is, is) in
+          subst (λ it. Listed it identity ⊎ Known placed identity) all (elim (held.0 identity there) [
+            | inl (inl none) ↦ elim none [ ]
+            | inl (inr none) ↦ elim none [ ]
+            | inr done ↦ done
+          ])
+    ]

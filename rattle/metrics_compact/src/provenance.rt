@@ -1,0 +1,287 @@
+//! Where the samples of a block came from, so that nothing is merged twice and no gap is taken for data.
+//!
+//! A block's sources are all or nothing: everything that a cursor or an import brought is in it.
+
+use metrics_block::{BlockHash, CursorSpan, Meta};
+use crate::error::CompactError;
+use crate::order::sort;
+
+/// One ring's run, or one imported batch.
+#[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Ord, Drop)]
+struct Source {
+    /// 0 is a ring, whose epoch is `low`. 1 is a batch, whose digest is `high` and `low`.
+    class: u8,
+    high: u128,
+    low: u128,
+}
+
+/// The cursors `first..=last` of a source. A batch has only cursor 0.
+#[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Ord, Drop)]
+struct Stretch { source: Source, first: u64, last: u64 }
+
+/// The exact sources of one or more blocks, in order and without a gap filled.
+#[derive(Eq, PartialEq, Drop)]
+pub struct Provenance { stretches: Vec<Stretch> }
+
+fn precedes(a: &Source, b: &Source) -> bool
+    ensures { result ≡ ltb (specs.code a.now) (specs.code b.now) }
+{ a.class < b.class || (a.class == b.class && (a.high < b.high || (a.high == b.high && a.low < b.low))) }
+
+fn is_same(a: &Source, b: &Source) -> bool
+    ensures { result ≡ eqb (specs.code a.now) (specs.code b.now) }
+{ a.class == b.class && a.high == b.high && a.low == b.low }
+
+/// Whether `next` starts inside `last` or right after it.
+fn extends(last: &Stretch, next: &Stretch) -> bool
+    ensures { result ≡ specs.extends last.now next.now }
+{
+    is_same(&last.source, &next.source) && last.first <= next.first && (next.first <= last.last || next.first - last.last == 1)
+}
+
+/// Whether all of `next` comes after all of `last`.
+fn follows(last: &Stretch, next: &Stretch) -> bool
+    ensures { result ≡ specs.follows last.now next.now }
+{
+    next.first <= next.last && (precedes(&last.source, &next.source) || (is_same(&last.source, &next.source) && last.last < next.first))
+}
+
+/// Joins what touches or overlaps. It has the same cursors, whatever the order of the stretches.
+fn joined(all: &[Stretch]) -> Result<Vec<Stretch>, CompactError>
+    ensures { (out : _) → result ≡ Ok out → (source cursor : ℕ) → specs.has out source cursor ≡ specs.has all.now source cursor }
+{
+    let mut out: Vec<Stretch> = Vec::new();
+    let mut open: Option<Stretch> = None;
+    for next in all {
+        open = match open {
+            None => Some(*next),
+            Some(last) => if extends(&last, next) {
+                Some(Stretch { source: last.source, first: last.first, last: if last.last < next.last { next.last } else { last.last } })
+            } else {
+                out.try_push(last).map_err(|_| CompactError::Allocation)?;
+                Some(*next)
+            },
+        };
+    }
+    if let Some(last) = open { out.try_push(last).map_err(|_| CompactError::Allocation)?; }
+    Ok(out)
+}
+
+/// Whether each stretch follows the one before it.
+fn are_apart(all: &[Stretch]) -> bool
+    ensures { result ≡ specs.apart all.now }
+{
+    let mut last: Option<&Stretch> = None;
+    for next in all {
+        if let Some(last) = last {
+            if !follows(last, next) { return false; }
+        } else if next.first > next.last { return false; }
+        last = Some(next);
+    }
+    true
+}
+
+fn is_within(outer: &Stretch, inner: &Stretch) -> bool
+    ensures { result ≡ specs.within outer.now inner.now }
+{ is_same(&outer.source, &inner.source) && outer.first <= inner.first && inner.last <= outer.last }
+
+impl Provenance {
+    pub fn empty() -> Provenance
+        ensures { result.stretches ≡ [] }
+    { Provenance { stretches: Vec::new() } }
+
+    /// Reads a footer, whose lists are in order.
+    pub fn of(meta: &Meta) -> Result<Provenance, CompactError> {
+        let mut stretches = Vec::new();
+        for span in &meta.cursor_spans {
+            let source = Source { class: 0, high: 0, low: span.ring_epoch };
+            stretches.try_push(Stretch { source, first: span.min_cursor, last: span.max_cursor }).map_err(|_| CompactError::Allocation)?;
+        }
+        for hash in &meta.import_batch_hashes {
+            let source = Source { class: 1, high: hash.high, low: hash.low };
+            stretches.try_push(Stretch { source, first: 0, last: 0 }).map_err(|_| CompactError::Allocation)?;
+        }
+        Ok(Provenance { stretches })
+    }
+
+    pub(crate) fn copy(&self) -> Result<Provenance, CompactError>
+        ensures { (it : _) → result ≡ Ok it → it ≡ self.now }
+    {
+        let mut stretches = Vec::new();
+        stretches.try_extend_from_copies(&self.stretches).map_err(|_| CompactError::Allocation)?;
+        Ok(Provenance { stretches })
+    }
+
+    pub fn is_empty(&self) -> bool { self.stretches.is_empty() }
+
+    /// How many cursors and batches there are, to compare sizes.
+    pub fn size(&self) -> u128 {
+        let mut size = 0u128;
+        for it in &self.stretches { size = size.saturating_add(it.last.saturating_sub(it.first) as u128).saturating_add(1); }
+        size
+    }
+
+    /// Both, with nothing that neither has.
+    pub fn union(&self, other: &Provenance) -> Result<Provenance, CompactError>
+        ensures {
+            (both : _) → result ≡ Ok both → (source cursor : ℕ)
+            → specs.has both.stretches source cursor ≡ (specs.has self.now.stretches source cursor || specs.has other.now.stretches source cursor)
+        }
+    {
+        let all = self.beside(other)?;
+        Ok(Provenance { stretches: joined(&all)? })
+    }
+
+    /// Adds another without joining, for many at once. `joined` has to follow.
+    pub(crate) fn add(&mut self, other: &Provenance) -> Result<(), CompactError>
+        ensures { result ≡ Ok tt → self.new.stretches ≡ self.old.stretches ++ other.now.stretches }
+    { self.stretches.try_extend_from_copies(&other.stretches).map_err(|_| CompactError::Allocation) }
+
+    pub(crate) fn joined(mut self) -> Result<Provenance, CompactError>
+        ensures { (out : _) → result ≡ Ok out → (source cursor : ℕ) → specs.has out.stretches source cursor ≡ specs.has self.stretches source cursor }
+    {
+        sort(&mut self.stretches)?;
+        Ok(Provenance { stretches: joined(&self.stretches)? })
+    }
+
+    fn beside(&self, other: &Provenance) -> Result<Vec<Stretch>, CompactError>
+        ensures {
+            (all : _) → result ≡ Ok all → (source cursor : ℕ)
+            → specs.times all source cursor ≡ specs.times self.now.stretches source cursor + specs.times other.now.stretches source cursor
+        }
+    {
+        let mut all = Vec::new();
+        all.try_extend_from_copies(&self.stretches).map_err(|_| CompactError::Allocation)?;
+        all.try_extend_from_copies(&other.stretches).map_err(|_| CompactError::Allocation)?;
+        sort(&mut all)?;
+        Ok(all)
+    }
+
+    /// Whether this has everything that the other has. It is only sure of a yes.
+    pub fn covers(&self, other: &Provenance) -> bool
+        ensures {
+            result ≡ true → (source cursor : ℕ) → specs.has other.now.stretches source cursor ≡ true
+            → specs.has self.now.stretches source cursor ≡ true
+        }
+    {
+        for inner in &other.stretches {
+            let after = self.stretches.partition_point(|it| (it.source, it.first) <= (inner.source, inner.first));
+            let Some(at) = after.checked_sub(1) else { return false; };
+            let Some(outer) = self.stretches.get(at) else { return false; };
+            if !is_within(outer, inner) { return false; }
+        }
+        true
+    }
+
+    /// Whether this has anything that the other has. Both have to be in order, as `joined` and footers are.
+    pub fn shares_with(&self, other: &Provenance) -> bool {
+        for inner in &other.stretches {
+            let after = self.stretches.partition_point(|it| (it.source, it.first) <= (inner.source, inner.last));
+            let Some(at) = after.checked_sub(1) else { continue; };
+            let Some(outer) = self.stretches.get(at) else { continue; };
+            if outer.source == inner.source && inner.first <= outer.last { return true; }
+        }
+        false
+    }
+
+    /// Whether nothing is in both, nor twice in one.
+    pub fn is_apart_from(&self, other: &Provenance) -> Result<bool, CompactError>
+        ensures {
+            result ≡ Ok true → (source cursor : ℕ)
+            → specs.times self.now.stretches source cursor + specs.times other.now.stretches source cursor ≤ 1
+        }
+    { Ok(are_apart(&self.beside(other)?)) }
+
+    /// The parts of a footer, in its order.
+    pub fn spans(&self) -> Result<Vec<CursorSpan>, CompactError> {
+        let mut spans = Vec::new();
+        for it in &self.stretches {
+            if it.source.class != 0 { continue; }
+            let span = CursorSpan { ring_epoch: it.source.low, min_cursor: it.first, max_cursor: it.last };
+            spans.try_push(span).map_err(|_| CompactError::Allocation)?;
+        }
+        Ok(spans)
+    }
+
+    pub fn imports(&self) -> Result<Vec<BlockHash>, CompactError> {
+        let mut hashes = Vec::new();
+        for it in &self.stretches {
+            if it.source.class != 1 { continue; }
+            hashes.try_push(BlockHash { high: it.source.high, low: it.source.low }).map_err(|_| CompactError::Allocation)?;
+        }
+        Ok(hashes)
+    }
+}
+
+/// A stretch of one of many blocks. The longest of those that begin together comes first, and of equal ones that of the
+/// block with the most sources, so that a repeated flush never comes before a merge that has it.
+#[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
+struct Claim { source: Source, first: u64, shortness: u64, smallness: u128, at: usize }
+
+/// What many blocks have, to find those that only repeat others.
+#[derive(Drop)]
+pub(crate) struct Claims { all: Vec<Claim> }
+
+impl Claims {
+    pub(crate) fn new() -> Claims { Claims { all: Vec::new() } }
+
+    pub(crate) fn add(&mut self, at: usize, provenance: &Provenance) -> Result<(), CompactError> {
+        let smallness = u128::MAX - provenance.size();
+        for it in &provenance.stretches {
+            let claim = Claim { source: it.source, first: it.first, shortness: u64::MAX - it.last, smallness, at };
+            self.all.try_push(claim).map_err(|_| CompactError::Allocation)?;
+        }
+        Ok(())
+    }
+
+    /// Marks each block that has a stretch of its own, which is inside no other one. What the others have is all in
+    /// marked blocks, as the widest stretch around each of theirs belongs to one. So a block that another
+    /// has all of stays unmarked, and of equal blocks only the first is marked.
+    pub(crate) fn mark_own(mut self, marks: &mut [bool]) -> Result<(), CompactError> {
+        sort(&mut self.all)?;
+        let mut widest: Option<(Source, u64)> = None;
+        for claim in &self.all {
+            let is_inside = match widest { Some((source, shortness)) => source == claim.source && shortness <= claim.shortness, None => false };
+            if is_inside { continue; }
+            widest = Some((claim.source, claim.shortness));
+            if let Some(mark) = marks.get_mut(claim.at) { *mark = true; }
+        }
+        Ok(())
+    }
+}
+
+/// What tells which of two blocks was written last: the source that got furthest in time, and how far the block has it.
+/// Cursors order the flushes of one ring, and only time the rings and batches.
+#[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
+struct Written { reached_ms: u64, source: Source, cursor: u64, at: usize }
+
+/// How far a source got in time, by the ends of the blocks that have it.
+#[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
+struct Reached { source: Source, end_ms: u64 }
+
+/// The places of blocks, each with its end, from the first that was written to the last. Blocks that were merged from
+/// flushes far apart go by the last of them.
+pub(crate) fn in_write_order(blocks: &[(&Provenance, u64)]) -> Result<Vec<usize>, CompactError> {
+    let mut all = Vec::new();
+    for block in blocks {
+        for it in &block.0.stretches { all.try_push(Reached { source: it.source, end_ms: block.1 }).map_err(|_| CompactError::Allocation)?; }
+    }
+    sort(&mut all)?;
+    let mut written = Vec::new();
+    let mut at = 0usize;
+    for block in blocks {
+        let mut last = Written { reached_ms: 0, source: Source { class: 0, high: 0, low: 0 }, cursor: 0, at };
+        for it in &block.0.stretches {
+            // The last entry of a source has its greatest end.
+            let after = all.partition_point(|other| other.source <= it.source);
+            let Some(reached) = after.checked_sub(1).and_then(|place| all.get(place)) else { continue; };
+            let next = Written { reached_ms: reached.end_ms, source: it.source, cursor: it.last, at };
+            if last < next { last = next; }
+        }
+        written.try_push(last).map_err(|_| CompactError::Allocation)?;
+        at = at.wrapping_add(1);
+    }
+    sort(&mut written)?;
+    let mut places = Vec::new();
+    for it in &written { places.try_push(it.at).map_err(|_| CompactError::Allocation)?; }
+    Ok(places)
+}

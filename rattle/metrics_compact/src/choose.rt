@@ -1,0 +1,60 @@
+//! Which inputs a merge takes, so that each sample gets in once: a guess, and the check that it is right.
+
+use crate::error::{CompactError, refused};
+use crate::order::sort;
+use crate::provenance::Provenance;
+
+/// An input, and whether it is merged. One that isn't has nothing that others don't.
+#[derive(Eq, PartialEq, Drop)]
+pub(crate) struct Choice { pub(crate) provenance: Provenance, pub(crate) is_kept: bool }
+
+/// The greatest first, and then in the order of the inputs.
+#[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
+struct Placed { smallness: u128, at: usize }
+
+/// Keeps the greatest inputs, and leaves out what they or `done` have. It proves nothing: `checked` has to follow.
+pub(crate) fn choose(done: &Provenance, inputs: Vec<Provenance>) -> Result<Vec<Choice>, CompactError> {
+    let mut places = Vec::new();
+    let mut choices = Vec::new();
+    let mut at = 0usize;
+    for provenance in inputs {
+        places.try_push(Placed { smallness: u128::MAX - provenance.size(), at }).map_err(|_| CompactError::Allocation)?;
+        choices.try_push(Choice { provenance, is_kept: false }).map_err(|_| CompactError::Allocation)?;
+        at = at.wrapping_add(1);
+    }
+    sort(&mut places)?;
+    let mut taken = done.copy()?;
+    for place in &places {
+        let Some(choice) = choices.get_mut(place.at) else { return refused(CompactError::Invalid); };
+        if taken.covers(&choice.provenance) { continue; }
+        choice.is_kept = true;
+        taken = taken.union(&choice.provenance)?;
+    }
+    Ok(choices)
+}
+
+/// What the kept inputs have, once it is sure that nothing is lost or counted twice. An input that shares only some of
+/// its sources with others is refused, as its samples can't be told apart.
+pub(crate) fn checked(done: &Provenance, choices: &[Choice]) -> Result<Provenance, CompactError>
+    ensures once {
+        (kept : _) → result ≡ Ok kept → (source cursor : ℕ)
+        → specs.times done.now.stretches source cursor + specs.taken choices.now source cursor ≤ 1
+    }
+    ensures only { (kept : _) → result ≡ Ok kept → (source cursor : ℕ) → specs.has kept.stretches source cursor ≡ ltb 0 (specs.taken choices.now source cursor) }
+    ensures whole {
+        (kept : _) → result ≡ Ok kept → (source cursor : ℕ) → specs.offered choices.now source cursor ≡ true
+        → specs.has kept.stretches source cursor || specs.has done.now.stretches source cursor ≡ true
+    }
+{
+    let mut all = Provenance::empty();
+    for choice in choices {
+        if choice.is_kept { all.add(&choice.provenance)?; }
+    }
+    if !done.is_apart_from(&all)? { return refused(CompactError::Partial); }
+    let kept = all.joined()?;
+    let both = kept.union(done)?;
+    for choice in choices {
+        if !both.covers(&choice.provenance) { return refused(CompactError::Partial); }
+    }
+    Ok(kept)
+}

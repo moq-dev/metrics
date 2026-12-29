@@ -25,6 +25,7 @@ Non-goals: modifying `moq-dev/moq` directly in this repo (upstream wiring will r
 ## Required
 
 - [Zero-divergence Rust (mir2rs) and browser WASM (snek js) SDKs](/quest/m4/rust-and-wasm-sdks.md) - builds on the Rust emitter and query SDKs
+- [kixel-net PUBLISH ingest listener and emitter in native Rattle](/quest/m3/kixel-push-ingest.md) - enforces collector-side ACK, dedup, and reserved `moq.*` authorization tested end to end
 
 ## Related
 

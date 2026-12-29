@@ -11,6 +11,8 @@ Before pushing, run the checks affected by your changes. Quest allocates CPU and
 nix develop --command just ci
 ```
 
+For quest links, formatting, and workflow linting, run `nix develop .#check --command just check`. This shell skips the Rattle toolchain.
+
 Supported gate platforms are `linux/x86_64`, `linux/aarch64`, and `macos/aarch64`. Inside `nix develop`, run individual checks with `just`:
 
 | Command | What it checks |
@@ -47,4 +49,4 @@ PRs target `main` and land as squash commits, so the PR title becomes the commit
 
 ## Landing
 
-PR branches run no CI. The merge queue checks each squashed pick and runs `nix develop --command just ci --fail-fast` against the combined diff of a protected candidate using the reusable workflow on `main`.
+PR branches run no CI. The merge queue checks each squashed pick and runs `nix develop .#check --command just ci --fail-fast` against the combined diff of a protected candidate using the reusable workflow on `main`.

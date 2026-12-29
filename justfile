@@ -10,6 +10,7 @@ check:
 
 # Reprove and compare with the committed hashes on x86-64 or ARM64 Linux.
 prove:
+    snek toolchain
     snek prove --check
 
 # Test every crate through the same tasks as CI.

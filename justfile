@@ -63,8 +63,8 @@ test:
     mir2llvm-web .tmp/wasm32 .tmp/web/rattle/metrics_query
     node tests/metrics_query.mjs
 
-# Run all checks for this host. Pass --no-cache to rerun cached tasks.
+# Run checks affected by the diff. Pass --all for every gate check on this host or --no-cache to rerun cached tasks.
 [positional-arguments]
 ci *args:
     quest check
-    quest test --tier gate --all "$@"
+    quest test --tier gate "$@"

@@ -20,7 +20,3 @@ Non-goals: adding `id-token: write` to untrusted PR workflows, or granting `id-t
 - Maintainer: Is the `public-linux-arm64` self-hosted runner ephemeral or persistent across jobs?
   - Ephemeral runner (Recommended if ephemeral) - grant `id-token: write` on the candidate build job once the ruleset is active
   - Persistent runner - drop this quest (or switch the runner to ephemeral first) and never expose OIDC to candidate code on a persistent host
-
-## Required
-
-- [Diff-scope just ci and merge queue, add timeout and telemetry, and drop outer quest gate](/quest/m0/ci-queue-diff-scoping-and-gating.md) - establishes the updated `queue.yml` and `queue-build.yml` permissions and `post` job structure

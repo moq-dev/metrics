@@ -26,8 +26,9 @@ The foundational `m0` and initial `m1` crates listed below are implemented today
 
 | Crate | Purpose | Proven vs. tested |
 | --- | --- | --- |
+| [`metrics_core`](rattle/metrics_core/README.md) | Shared scopes, selectors, finite binary64 values, and canonical varints. | Termination, panic freedom, fallible allocation, prefix containment and finite bit construction **proven**. Escapes and integer encodings **tested** across Rust and WebAssembly. |
 | [`metrics_wire`](rattle/metrics_wire/README.md) | Canonical scopes, labels, finite numeric values, `EndOfSeries`, structured events, and `MW01` v2 columnar batch codec. | `#![never_panics]`, `#![total]`, fallible allocation, and primitive/column codec round-trips **proven**; full batch round-trip and Rust/WASM parity **tested**. |
-| [`metrics_sketch`](rattle/metrics_sketch/README.md) | Bounded base-2 exponential histograms with folding, merge, interval delta, and quantile estimation. | `#![never_panics]`, `#![total]`, bucket layout, exact count conservation, and monotone rank lookup **proven**; IEEE-754 quantile error and Rust/WASM parity **tested**. |
+| [`metrics_sketch`](rattle/metrics_sketch/README.md) | Bounded sparse base-2 exponential histograms with folding, merge, interval delta, and quantile estimation. | `#![never_panics]`, `#![total]`, bucket layout, exact count conservation, and monotone rank lookup **proven**; IEEE-754 quantile error and Rust/WASM parity **tested**. |
 | [`metrics_ring`](rattle/metrics_ring/README.md) | Tier 1 in-memory hot rings, SipHash-1-3 slab indexing, deduplication, and per-prefix cardinality ceilings with overflow folding. | `#![never_panics]`, `#![total]`, and fallible allocation **proven**; exact Delta conservation, memory/limit bounds, and Rust/WASM parity **tested**. |
 | [`metrics_query`](rattle/metrics_query/README.md) | Canonical query AST, bounded pipeline parser, scope authorization, and self-describing `<scope>/.metrics/q/<base64url>` track names. | `#![never_panics]`, `#![total]`, prefix/authorization postconditions, and `canonical_round_trip` **proven**; normalization and Rust/WASM parity **tested**. |
 | [`metrics_smoke`](rattle/metrics_smoke/README.md) | Minimal end-to-end smoke crate exercising Rattle proofs and Rust, WasmGC, and LLVM wasm32 codegen. | Exact successor of every `u8` **proven**; generated Rust and both WebAssembly bindings **tested**. |
@@ -39,7 +40,7 @@ Each crate's README documents the exact proof boundary. Proofs cover the Rattle 
 With [Nix (flakes enabled)](https://nixos.org/download/) and [Quest](https://github.com/kixel-ai/quest/blob/main/SETUP.md) installed:
 
 ```sh
-nix develop --command quest gate just ci
+nix develop --command just ci
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for individual `just` commands, MIR hash regeneration, and PR conventions.

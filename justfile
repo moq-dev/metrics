@@ -25,6 +25,15 @@ test:
     ln -sfn "$PWD/rattle/metrics_smoke" "$RATTLE2/rattle/interpret" "$RATTLE2/rattle/mirtext" .tmp/web/rattle/
     mir2llvm-web .tmp/wasm32 .tmp/web/rattle/metrics_smoke
     node tests/smoke.mjs
+    snek fetch metrics_core
+    snek rs emit metrics_core
+    rustc --edition=2024 --crate-type=lib --crate-name metrics_core .tmp/generated/metrics_core/lib.rs --out-dir .tmp
+    rustc --edition=2024 --test tests/core.rs --extern metrics_core=.tmp/libmetrics_core.rlib -o .tmp/core
+    .tmp/core
+    snek js metrics_core
+    ln -sfn "$PWD/rattle/metrics_core" .tmp/web/rattle/
+    mir2llvm-web .tmp/wasm32 .tmp/web/rattle/metrics_core
+    node tests/core.mjs
     snek fetch metrics_sketch
     snek rs emit metrics_sketch
     rustc --edition=2024 --crate-type=lib --crate-name metrics_sketch .tmp/generated/metrics_sketch/lib.rs --out-dir .tmp
@@ -63,8 +72,8 @@ test:
     mir2llvm-web .tmp/wasm32 .tmp/web/rattle/metrics_query
     node tests/metrics_query.mjs
 
-# Run all checks for this host. Pass --no-cache to rerun cached tasks.
+# Run checks affected by the diff. Pass --all for every gate check on this host or --no-cache to rerun cached tasks.
 [positional-arguments]
 ci *args:
     quest check
-    quest test --tier gate --all "$@"
+    quest test --tier gate "$@"

@@ -21,7 +21,7 @@ Non-goals: rewriting existing crate logic to use new intrinsics (owned by downst
 
 - [Immutable columnar block codec and per-block bitmap postings (metrics_block)](/quest/m2/block-codec-and-index.md) - consumes `carryless_mul`, `core::simd::sha256`, `funnel_shl`/`funnel_shr`, `bit_deposit`/`bit_extract`, and `core::hint::prefetch` unlocked by this pin
 - [Tighten zero-alloc Allows.antt policies and layout/hot-path hardening across m0/m1 crates](/quest/m0/zero-alloc-allows-and-layout-hardening.md) - both rewrite `rattle/*/mir/*.sha256`, so whichever lands second merges `main` and reruns `snek prove --write` + `snek upload`
-- [Zero-divergence Rust (mir2rs) and browser WASM (snek js) SDKs](/quest/m4/rust-and-wasm-sdks.md) - builds directly on native `snek js` multi-crate `library.toml` support
+- [Zero-divergence browser and JS WASM SDK (metrics_sdk and @moq/metrics)](/quest/m4/wasm-sdk.md) - builds directly on native `snek js` multi-crate `library.toml` support
 
 ## Hosts
 

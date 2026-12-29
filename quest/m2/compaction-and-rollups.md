@@ -32,7 +32,8 @@ Non-goals: disk or object-store I/O (`/quest/m2/object-store-cold-tier.md`).
 
 ## Related
 
-- [Cold object-store tier, micro-block recovery, and 3-tier range stitching (metrics_store)](/quest/m2/object-store-cold-tier.md) - executes compaction and retention plans against disk and object storage
+- [Tier 2 micro-block durability and Tier 3 cold object-store (metrics_store)](/quest/m2/object-store-cold-tier.md) - executes compaction and retention plans against disk and object storage
+- [Unified 3-tier range query reader and live handoff (metrics_store)](/quest/m2/three-tier-range-reader.md) - reads compacted blocks and filters superseded `replaces` hashes
 
 ## Hosts
 

@@ -26,14 +26,14 @@ Non-goals: gating the server binary on upstream `kixel-net` Rattle porting (`/qu
 
 ## Required
 
-- [Cold object-store tier, micro-block recovery, and 3-tier range stitching (metrics_store)](/quest/m2/object-store-cold-tier.md) - 3-tier storage and stitched query backend
+- [Unified 3-tier range query reader and live handoff (metrics_store)](/quest/m2/three-tier-range-reader.md) - 3-tier storage and stitched query backend
 
 ## Related
 
 - [kixel-net PUBLISH ingest listener and emitter in native Rattle](/quest/m3/kixel-push-ingest.md) - plugs native `PUBLISH` ingest onto this server once upstream `moq-dev/moq#14679` lands
-- [Serve canonical live+historical queries over Service::Moq timed tracks](/quest/m3/moq-query-tracks.md) - plugs timed MoQ query tracks onto this server
-- [Server-side Prometheus Remote Write 2.0, text import, and OTLP/HTTP ingest adapters](/quest/m3/ingest-adapters.md) - mounts optional PRW2 / OTLP / text import HTTP routes on this binary
-- [PromQL read compatibility and typed alerting rules](/quest/m4/promql-compat-and-alerts.md) - adds PromQL routes and alert evaluation to this binary
+- [Mount Service::Moq query tracks on moq-metrics and relay fan-out soak](/quest/m3/moq-query-tracks.md) - plugs timed MoQ query tracks onto this server
+- [Mount PRW 2.0, text import, and OTLP/HTTP ingest routes on moq-metrics](/quest/m3/ingest-adapters.md) - mounts optional PRW2 / OTLP / text import HTTP routes on this binary
+- [Mount PromQL HTTP endpoints, alert loop, webhook delivery, and alert-test CLI](/quest/m4/promql-compat-and-alerts.md) - adds PromQL routes and alert evaluation to this binary
 
 ## Hosts
 

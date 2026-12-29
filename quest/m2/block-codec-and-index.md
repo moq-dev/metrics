@@ -12,8 +12,8 @@ Non-goals: multi-block compaction scheduling (`/quest/m2/compaction-and-rollups.
   - **Sort order:** rows/chunks strictly ordered by `(scope_prefix, metric_name, series_key, ts_ms)` using `core::slice::sort::sort_stably` so any scope-prefix or single-metric scan is a contiguous range read with sparse granule offsets (combining ClickHouse `MergeTree` primary locality with VictoriaMetrics block compactness).
   - **Per-block string dictionary + sparse index:** scope segments, metric names, label keys, and label values are dictionary-encoded per block (bounded dict size; zero global inverted index in RAM) with **`core::marker::Brand`**-branded `DictId`s so cross-block dictionary index confusion is unrepresentable and index bounds stay proven without defensive checks.
   - **Per-block label postings:** compact sorted bitmaps/roaring runs (zero-initialized via `Vec::try_resize(len, 0)` or `snek`'s proven `slab_store` zeroed-buffer pattern until `kixel-ai/rattle#3`'s `Vec::try_zeroed` lands in a `snek` pin, and intersected with `Simd` + `bit_deposit`/`bit_extract` where profitable) mapping `(label_key_id, label_val_id) -> local_series_ids` inside the block footer so `WHERE region='us-iad' AND protocol='moq'` skips non-matching chunks without decoding payloads.
-  - **Columnar chunk codecs + `zstd` framing (reusing `metrics_core`, `metrics_sketch::ExpHistogram`, and `metrics_wire` v3 primitives):**
-    - Timestamps: signed `wrapping_sub` double-delta zigzag varint (`ts[i] - 2*ts[i-1] + ts[i-2]`) with `chunk_at_mut`/`copy_run` bulk helpers and `core::hint::prefetch` on sequential granule reads.
+  - **Columnar chunk codecs + `zstd` framing (reusing `metrics_core` and `metrics_sketch::ExpHistogram` directly, without importing `metrics_wire`):**
+    - Timestamps: signed `wrapping_sub` double-delta zigzag varint (`ts[i] - 2*ts[i-1] + ts[i-2]`) via `metrics_core::varint` with `chunk_at_mut`/`copy_run` bulk helpers and `core::hint::prefetch` on sequential granule reads.
     - Integer counters (`CounterInt`): zig-zag delta + varint (exact 64-bit bytes/packets with `Option<start_ms>` and `EndOfSeries` side-channel).
     - Floats (`GaugeFloat` / `CounterFloat`): Gorilla XOR bit-packing (branchless bit-stream packing via **`funnel_shl`/`funnel_shr`**, with optional configurable decimal rounding mode for noisy floats) over `metrics_core::Finite`.
     - `ExpHistogram`: delta-encoded sparse `BucketRun`s directly from `metrics_sketch::ExpHistogram` (preserving `zero_threshold` and optional `min`/`max`).
@@ -31,7 +31,8 @@ Non-goals: multi-block compaction scheduling (`/quest/m2/compaction-and-rollups.
 ## Related
 
 - [LSM compaction, retention pruning, and automatic 1m/1h rollups (metrics_compact)](/quest/m2/compaction-and-rollups.md) - merges blocks produced by this codec
-- [Cold object-store tier, micro-block recovery, and 3-tier range stitching (metrics_store)](/quest/m2/object-store-cold-tier.md) - persists and reads these blocks on disk and S3/B2/R2
+- [Tier 2 micro-block durability and Tier 3 cold object-store (metrics_store)](/quest/m2/object-store-cold-tier.md) - persists and reads these blocks on disk and S3/B2/R2
+- [Unified 3-tier range query reader and live handoff (metrics_store)](/quest/m2/three-tier-range-reader.md) - scans these blocks and label postings during range queries
 - [kixel-ai/rattle#91](https://github.com/kixel-ai/rattle/issues/91) - `std::vec::Gap` re-export for optional zero-alloc in-place bitmap run coalescing once available
 - [kixel-ai/snek#661](https://github.com/kixel-ai/snek/issues/661) - `arena::Arena` stdlib exposure for bounded per-decode scratch arenas once available
 

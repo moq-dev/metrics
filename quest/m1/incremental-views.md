@@ -4,7 +4,7 @@
 
 Ship `rattle/metrics_live`: the Tier 1 streaming query engine that attaches to `metrics_ring` updates and maintains incremental materialized views (O(1) per-sample folds for invertible aggregates and O(log n) ordered indexes for `topk`/`min`/`max`) for every active query subscription, emitting compact binary delta/snapshot frames every step (e.g. 1 second) without rescanning raw series.
 
-Non-goals: historical block scanning (`/quest/m2/object-store-cold-tier.md`) or MoQ wire transport (`/quest/m3/moq-query-tracks.md`).
+Non-goals: historical block scanning (`/quest/m2/three-tier-range-reader.md`) or MoQ wire transport (`/quest/m3/moq-query-tracks-core.md`).
 
 ## Plan
 
@@ -30,8 +30,8 @@ Non-goals: historical block scanning (`/quest/m2/object-store-cold-tier.md`) or 
 
 ## Related
 
-- [Cold object-store tier, micro-block recovery, and 3-tier range stitching (metrics_store)](/quest/m2/object-store-cold-tier.md) - hands historical queries off cleanly into this live tail
-- [Serve canonical live+historical queries over Service::Moq timed tracks](/quest/m3/moq-query-tracks.md) - wraps each live view as a cached MoQ timed track
+- [Unified 3-tier range query reader and live handoff (metrics_store)](/quest/m2/three-tier-range-reader.md) - hands historical queries off cleanly into this live tail
+- [Sans-IO MoQ query track router and timed group framing (metrics_serve)](/quest/m3/moq-query-tracks-core.md) - wraps each live view as a cached MoQ timed track
 
 ## Hosts
 

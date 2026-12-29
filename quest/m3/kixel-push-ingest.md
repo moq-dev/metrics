@@ -29,11 +29,11 @@ Non-goals: implementing `kixel-00-wip` wire/session primitives themselves (track
 ## Waiting
 
 - moq-dev/moq: `kixel-00-wip` `Service::MoqPush` wire stability (tracked in [moq-dev/moq's `quest/0.23/kixel-net/lite-08-and-defaults.md`](https://github.com/moq-dev/moq/blob/main/quest/0.23/kixel-net/lite-08-and-defaults.md); `kixel-push-metadata` landed in [moq-dev/moq#14390](https://github.com/moq-dev/moq/pull/14390) and `kixel-push-track-end` in [moq-dev/moq#14482](https://github.com/moq-dev/moq/pull/14482))
-- moq-dev/moq: native Rattle port of `kixel-00-wip` link control and `Service::MoqPush` (`PUBLISH` + relay `Metadata`) in `moq-dev/moq`'s Rattle `moq_wire` / `moq_session` / `native_moq` crates ([moq-dev/moq#14679](https://github.com/moq-dev/moq/issues/14679), moved from closed `kixel-ai/rattle2#594`)
+- moq-dev/moq: native Rattle port of `kixel-00-wip` link control and `Service::MoqPush` (`PUBLISH` + relay `Metadata`) in `moq-dev/moq`'s `rattle/kixel_link_*` and `rattle/moq_push_*` crates ([moq-dev/moq#14679](https://github.com/moq-dev/moq/issues/14679), tracked in [moq-dev/moq's `quest/0.24/rattle-kixel-push/README.md`](https://github.com/moq-dev/moq/blob/main/quest/0.24/rattle-kixel-push/README.md))
 
 ## Required
 
-- [Cold object-store tier, micro-block recovery, and 3-tier range stitching (metrics_store)](/quest/m2/object-store-cold-tier.md) - ingest destination
+- [Tier 2 micro-block durability and Tier 3 cold object-store (metrics_store)](/quest/m2/object-store-cold-tier.md) - durable ingest destination
 - [Assemble native x86-64 Linux Rattle server binary and HTTP/JSON API](/quest/m3/native-server-and-http.md) - hosts the `PUBLISH` listener on its transport-agnostic `Engine`
 
 ## Related

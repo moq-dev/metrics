@@ -1,33 +1,32 @@
-# [M] PromQL read compatibility and typed alerting rules
+# [S] Mount PromQL HTTP endpoints, alert loop, webhook delivery, and alert-test CLI
 
 ## Goal
 
-Add a proven Rattle PromQL read-subset frontend (`/api/v1/query` and `/api/v1/query_range` Prometheus HTTP API compatibility) and an integrated typed alerting rule engine (supporting `for` durations, maintenance-hold suppression, heartbeat dead-man webhooks, and generic Discord/Webhook dispatch) so Prometheus/VictoriaMetrics/Grafana deployments can migrate alerting and dashboards onto `moq-dev/metrics` with zero external alertmanager or Grafana dependency.
+Mount `rattle/metrics_promql` and `rattle/metrics_alert` onto `moq-metrics`: expose authenticated Prometheus-compatible HTTP read/metadata endpoints (`/api/v1/query`, `/api/v1/query_range`, `/api/v1/series`, `/api/v1/labels`, `/api/v1/label/<name>/values`) for Grafana shadow validation and migrations, drive the continuous alert evaluation loop with active/standby HA failover and audited HTTP/SMTP webhook delivery, and ship the deterministic `moq-metrics alert-test` CLI replay subcommand.
 
-Non-goals: 100% obscure PromQL/MetricsQL parity beyond standard operational primitives (`rate`, `increase`, `irate`, `sum`/`avg`/`min`/`max`/`count`/`topk`, `histogram_quantile`, `max_over_time`/`avg_over_time`/`min_over_time`, `absent`, binary vector matching `on()`/`ignoring()`/`group_left()`/`unless`/`or`, scalar arithmetic).
+Non-goals: writing the pure PromQL parser/NFA/evaluator (`/quest/m4/promql-evaluator-core.md`) or the pure alert evaluator/notification state machine (`/quest/m4/alert-engine-core.md`).
 
 ## Plan
 
-- **PromQL expression evaluation layer (`rattle/metrics_promql/`):**
-  - Parse operational PromQL expressions in Rattle (`#![never_panics]`, bounded AST) into a dedicated `metrics_promql` plan layer sitting **above** `metrics_query` v2 leaf selectors and `metrics_store` range scans — keeping `m1`'s canonical single-pipeline track AST small and hash-stable while owning full regex label matchers (`=~`, `!~`, bounded linear-time NFA), binary vector operators, `on()`/`ignoring()`/`group_left()`/`unless`/`or`, scalar arithmetic, `irate`, `absent`, `*_over_time`, and native `ExpHistogram` `histogram_quantile`.
-  - Because `metrics_promql` runs on the native Linux server (not `wasm32`), use Rattle's proved 0.5-ULP **`f64::*_nearest` / `*_almost_nearest`** elementary functions (`ln_nearest`, `exp_nearest`, `log2_nearest`, `log10_nearest`, `powf_almost_nearest`) for PromQL math functions so results are bit-identical across x86-64/ARM64/Rust, and use `CallsEnd`/`CallsNeverPanic` on PromQL operator dispatch tables.
-  - Expose authenticated Prometheus-compatible `/api/v1/query`, `/api/v1/query_range`, `/api/v1/series`, `/api/v1/labels`, and `/api/v1/label/<name>/values` JSON endpoints (each enforcing the caller's scope grant) on `moq-metrics` so existing Grafana dashboards (including `label_values()` template variables) work during shadow validation before switching to native MoQ live UIs.
-- **Typed alert evaluator (`rattle/metrics_alert/`):**
-  - Declarative rule config (supporting both canonical pipeline queries and PromQL expressions), continuous incremental or periodic evaluation with `for` pending→firing transitions, explicit resolve-on-healthy-value semantics, maintenance-hold suppression hooks, alert grouping/repeat intervals, and a built-in heartbeat emitter so external dead-man monitors detect evaluator stalls.
-  - **HA deduplication:** in a dual-push active/active HA pair, either designate a single alerting-enabled node (with standby promotion on primary heartbeat loss) or emit a deterministic `(rule_id, fingerprint, starts_at)` deduplication key to receivers that support it, so non-deduping webhooks (such as Discord) never double-page per incident.
-  - Generic notification router supporting Discord, email/SMTP, PagerDuty/incident.io, and templated JSON webhooks (bounded payload size, backoff via shared retry rules) + synthetic replay test harness (`moq-metrics alert-test`) evaluating rules deterministically against fixture series with a simulated clock.
+- **PromQL HTTP endpoints (`rattle/metrics_server/`):**
+  - Mount authenticated `/api/v1/query`, `/api/v1/query_range`, `/api/v1/series`, `/api/v1/labels`, and `/api/v1/label/<name>/values` JSON routes on `moq-metrics`, enforcing each caller's granted `ScopeSelector`, executing lowered `metrics_query` v2 leaf selectors against `metrics_store`, and evaluating expressions through `rattle/metrics_promql`.
+- **Live alert loop, HA failover, webhook FFI, & `alert-test` CLI (`rattle/metrics_server/`):**
+  - Drive `rattle/metrics_alert::Evaluator` on `moq-metrics`'s timer loop for both canonical `metrics_query` pipelines and `metrics_promql` rules, wiring active/standby primary-heartbeat promotion and audited HTTP/SMTP notification transport (Discord, email/SMTP, PagerDuty/incident.io, templated JSON webhooks) plus dead-man heartbeat dispatch.
+  - Add the `moq-metrics alert-test` CLI subcommand evaluating rule configs deterministically against fixture series with a simulated clock via `metrics_alert` + `metrics_promql`.
 - **Verification:**
-  - Prove `#![never_panics]` on the PromQL parser/evaluator and alert state machine (`Pending` / `Firing` / `Resolved` / `Held` transitions).
-  - Differential-test PromQL evaluation results against VictoriaMetrics/Prometheus reference vectors across synthetic counters, resets, staleness gaps, histograms, and `on() group_left()` joins; verify a templated Grafana dashboard using `/api/v1/label/<name>/values`, HA single-delivery alerting, and deterministic alert replay tests.
+  - Integration-test the compiled `moq-metrics` binary with a templated Grafana dashboard using `/api/v1/label/<name>/values`, dual-push HA single-delivery alerting (verifying non-deduping webhooks such as Discord never double-page on primary/standby failover), and deterministic `moq-metrics alert-test` replay fixtures.
 
 ## Required
 
 - [Assemble native x86-64 Linux Rattle server binary and HTTP/JSON API](/quest/m3/native-server-and-http.md) - hosts the PromQL HTTP endpoints and alert evaluator loop
+- [Proven PromQL parser, bounded NFA regex matcher, and vector evaluator (metrics_promql)](/quest/m4/promql-evaluator-core.md) - supplies the proven PromQL parser, NFA regex matcher, and evaluator
+- [Proven sans-IO alert evaluator and notification state machine (metrics_alert)](/quest/m4/alert-engine-core.md) - supplies the proven sans-IO alert evaluator and notification state machine
 
 ## Related
 
-- [Server-side Prometheus Remote Write 2.0, text import, and OTLP/HTTP ingest adapters](/quest/m3/ingest-adapters.md) - ingests existing Prometheus/VictoriaMetrics metrics into the same store
+- [Mount PRW 2.0, text import, and OTLP/HTTP ingest routes on moq-metrics](/quest/m3/ingest-adapters.md) - ingests existing Prometheus/VictoriaMetrics metrics into the same store
 
 ## Hosts
 
-- linux - Rattle proving runs on Linux
+- linux - native Rattle server binary and integration tests run on Linux
+- x86_64 - native executable backend targets x86-64 Linux

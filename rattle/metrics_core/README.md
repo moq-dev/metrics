@@ -26,6 +26,7 @@ Native Rattle exposes `Grant::Prefix(Scope)` and `Grant::Root`. Rust and JavaScr
 <!-- proven -->
 | Claim | Evidence |
 | --- | --- |
+| Numeric, range and quality operations, varint decoding, text and scope validation, root grant construction, and read-only authorization and selector checks perform no heap operations. | **Proven** by the `no_more` default in [Allows.antt](specs/Allows.antt). Owned scope, selector and prefix grant construction, their destructors, and varint writes retain `fallible_allocations`. This includes the opaque grant wrapper. |
 | MIR terminates, never panics, has no undefined behavior, and permits only fallible allocation. | **Proven** by Rattle with [Allows.antt](specs/Allows.antt). |
 | A successful prefix check or selector match implies byte-prefix containment ending at equality or a slash. | **Proven** by the [postconditions](src/scope.rt) and [boundary proof](proofs/Lib.antt). |
 | Prefix grants only authorize scopes and selector prefixes within their boundary. Parsing preserves prefix bytes and cannot grant root. Only root authorizes root overflow. | **Proven** by the [grant contracts](src/scope.rt). |

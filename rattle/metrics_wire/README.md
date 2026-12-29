@@ -52,6 +52,7 @@ Rattle callers can iterate `groups()` and each group's `points`, or borrow `even
 <!-- proven -->
 | Claim | How we know |
 | --- | --- |
+| Batch read-only accessors and their lookup helpers perform no heap operations. | **Proven** by the granular `no_more` entries in [Allows.antt](specs/Allows.antt). Frame construction, decoding and pushes retain `fallible_allocations`. |
 | The core never panics, always terminates (`#![total]`), and has no undefined behavior for any bytes or calls on a `Batch`. Each allocation can fail without aborting. | **Proven** by Rattle for the MIR of [src](src), with [fallible allocation](specs/Allows.antt) as the only allowance. |
 | Scopes, labels, finite values, temporality, histograms, events, and limits are checked where each value is made, and a refused push changes nothing. | **Tested** in [Rust](../../tests/metrics_wire.rs), and in part in [Node.js](../../tests/metrics_wire.mjs). |
 | If `batch.encode()` returns bytes, `Batch::decode(&bytes)` returns `Ok(batch)` or `Err(WireError::Allocation)`. Equality includes every group, point, event and float bit pattern. | **Proven** for the public [MIR methods](src/batch.rt). The encoder supplies a [frame witness](specs/Records.antt) including exact dictionary references and charges. The decoder consumes that frame to its end. [The composition](src/cases.rt) applies to an arbitrary batch. |

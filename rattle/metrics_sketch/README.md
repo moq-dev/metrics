@@ -15,6 +15,7 @@
 <!-- proven -->
 | Claim | Evidence |
 | --- | --- |
+| Mapping, histogram lookup, run validation and scalar getters perform no heap operations. | **Proven** by the granular `no_more` entries in [Allows.antt](specs/Allows.antt). Mutating and rebinning paths retain `fallible_allocations`. |
 | MIR terminates, never panics, has no undefined behavior, and permits only fallible allocation. | **Proven** by Rattle with [Allows.antt](specs/Allows.antt). |
 | Scale and capacity stay in range, both vectors fit the capacity, all counts are positive and offsets strictly increase on each side. | **Proven** by the [histogram invariant](specs/Lib.antt). |
 | Both sign masses plus the zero bucket equal the stored count. Observation, merge, and subtraction update that total exactly on success. Folding and downscaling conserve it. | **Proven** with natural-number [prefix sums](proofs/Lib.antt), [loop invariants](proofs/Invariants.antt) and [method contracts](src/exp.rt). These hold for either outcome of threshold comparisons. |

@@ -29,7 +29,8 @@ Non-goals: switching `metrics_sketch` to `f64::exp2_nearest` / `f64::log2_neares
 
 ## Related
 
-- [Tighten zero-alloc Allows.antt policies and layout/hot-path hardening across m0/m1 crates](/quest/m0/zero-alloc-allows-and-layout-hardening.md) - proves `no_more` zero-allocation on `mapping.rt` and `quantile`
+- [Tighten zero-alloc Allows.antt policies and layout/hot-path hardening across m0/m1 crates](/quest/m0/zero-alloc-allows-and-layout-hardening.md) - proves `no_more` on pure paths and retains the follow-up model/table-proof work
+
 - [kixel-ai/rattle#89](https://github.com/kixel-ai/rattle/issues/89) - mounting `antt/lib/solver` in `//bazel:logic` (optional speedup if available; `RattleFloats.Solve.{Rat,Real}` works today)
 - [kixel-ai/rattle#91](https://github.com/kixel-ai/rattle/issues/91) - `std::vec::Gap` re-export for future zero-alloc in-place `project()` downscaling
 

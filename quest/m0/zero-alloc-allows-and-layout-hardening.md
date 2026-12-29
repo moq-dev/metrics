@@ -30,3 +30,7 @@ Non-goals: changing public wire/track byte formats, breaking public Rust/WASM AP
 ## Hosts
 
 - linux - Rattle proving requires x86-64 or ARM64 Linux
+
+## Waiting
+
+- Maintainer: retain the remaining model-field contracts and finite byte/ASCII/escape table proofs as follow-up work. The current core value types do not expose model-field contracts and the implementation has no finite lookup tables for `eq_of_all_below` proofs.

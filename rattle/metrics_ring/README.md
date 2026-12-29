@@ -56,6 +56,7 @@ An integer total is exact or the sample is refused whole. A histogram's counts a
 <!-- proven -->
 | Claim | How we know |
 | --- | --- |
+| Emitter, limits, seeded arithmetic, prefix math and scalar series helpers have explicit no-heap boundaries. | **Proven** by the granular `no_more` entries in [Allows.antt](specs/Allows.antt). Ring growth, slab mutation and storage accounting retain `fallible_allocations`. |
 | No call panics, overflows, indexes out of bounds or has undefined behavior, for any arguments in any order, and each one ends. | **Proven** by Rattle for the MIR of [the `.rt` sources](src), with `#![never_panics]` and `#![total]` on the whole crate and no `#[partial]`. |
 | Lack of memory never aborts. A call then refuses what it can't store. | **Proven**, with [fallible allocation](specs/Allows.antt) as the only allowance. |
 | Until a series is evicted, which takes its total with it, the total over all scopes is the exact sum of the accepted integer Delta samples, whatever is folded. So is that at each prefix, but for what a shorter one folded. | **Tested** in [Rust](../../tests/ring.rs) against a plain sum over random hostile traffic, and at each depth for fixed cases. No theorem says it. |

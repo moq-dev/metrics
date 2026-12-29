@@ -10,7 +10,7 @@ Non-goals: PromQL syntax parsing (`/quest/m4/promql-compat-and-alerts.md`) or cu
 
 - **Stateless track addressing (`rattle/metrics_serve/src/tracks.rt`):**
   - Support two stateless MoQ-native query paths under any authorized `<scope>` (zero server-side query registration state, surviving restarts and HA failover identically):
-    1. **Self-describing canonical query tracks:** `<scope>/.metrics/q/<canonical-b64url>` carrying the canonicalized binary `metrics_query::Plan` directly in the track name (<= 1,024 bytes, excluding `Time(start..end)` which rides on the MoQ subscription). The server decodes, validates, and intersects the query with the subscriber's MoQ `Subscribe` grant on `<scope>`, refusing any query escaping `<scope>` with `UNAUTHORIZED`.
+    1. **Self-describing canonical query tracks:** `<scope>/.metrics/q/<canonical-b64url>` carrying the canonicalized binary `metrics_query` v2 `Plan` (with `scope.prefix` omitted from the base64url suffix and reconstructed from `<scope>`, <= 1,024 bytes total, excluding `Time(start..end)` which rides on the MoQ subscription). The server decodes, validates, and intersects the query with the subscriber's MoQ `Subscribe` grant on `<scope>`, refusing any query escaping `<scope>` with `UNAUTHORIZED`.
     2. **Named / preset views:** `<scope>/.metrics/view/<name>` (config-defined aliases such as `totals`, `regions`, `top-egress`) compiled into the exact same canonical `metrics_query::Plan` so short bookmarked paths share the underlying live view with equivalent ad-hoc queries.
 - **Timed group framing (`rattle/metrics_serve/src/stream.rt`):**
   - Every track uses `Timescale::MILLI` with group start = bucket/tick Unix milliseconds (matching `moq-control`'s `Feed` pattern):
@@ -23,7 +23,7 @@ Non-goals: PromQL syntax parsing (`/quest/m4/promql-compat-and-alerts.md`) or cu
 
 ## Required
 
-- [Cold object-store tier, WAL recovery, and 3-tier range stitching (metrics_store)](/quest/m2/object-store-cold-tier.md) - supplies the stitched history-to-live stream
+- [Cold object-store tier, micro-block recovery, and 3-tier range stitching (metrics_store)](/quest/m2/object-store-cold-tier.md) - supplies the stitched history-to-live stream
 
 ## Related
 

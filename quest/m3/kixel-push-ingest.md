@@ -16,7 +16,7 @@ Non-goals: implementing `kixel-00-wip` wire/session primitives themselves (track
     - *Reserved metric namespaces:* enforce principal-level metric prefix reservations (e.g. reserving `moq.*` for relay principals so tenant publishers pushing under their own scope cannot forge relay traffic or session metrics; refuse reserved names from non-privileged principals with `UNAUTHORIZED`).
     - *Live grant revocation & expiry:* watch the configured revocation/grant source and immediately reset any open `PUBLISH` stream with `UNAUTHORIZED` when its certificate/grant is revoked, narrows past the pushed scope, or expires.
   - Negotiate `PUBLISH_OK` and dynamically send `PUBLISH_UPDATE` under collector load: keep durable rollups and critical events high priority with generous `Max Delay`, while tightening `Max Delay` on high-frequency 1s live tracks so congested emitters drop stale groups cleanly (`OLD` / `TOO_FAR_BEHIND`) rather than building head-of-line queues.
-  - Decode each `Publish Group` via `metrics_wire`, deduplicating retried Delta batches by `(emitter_id, batch_id)` before applying or overflow-folding into `metrics_store` (WAL + `metrics_ring` + `metrics_live`).
+  - Decode each `Publish Group` via `metrics_wire` v3, deduplicating retried Delta batches by `(emitter_id, batch_id)` before applying or overflow-folding into `metrics_store` (Tier 2 micro-blocks + `metrics_ring` + `metrics_live`).
 - **Emitter client (`rattle/metrics_push/src/emit.rt`):**
   - Sans-IO emitter state machine supporting both direct-to-collector mode (one or more explicit endpoints + mTLS cert, dual-pushing to every configured HA collector so both nodes receive the full stream despite `Service::MoqPush`'s single-listener routing) and relayed mode (push toward distinct HA listener prefixes such as `metrics/ingest/a` and `metrics/ingest/b`), with bounded local buffering, clean retry/reconnect preserving cumulative `start_ms`, and graceful track-end FIN confirmation.
   - **Zero-loss, zero-double-count Delta counters (per destination collector):** for Delta counter emitters backed by local cumulative counters, maintain `last_acked` and at most **one unresolved Delta batch** independently **per destination collector** (so dual-push HA collectors A and B never interfere when one ACKs and the other sheds). Only compute the next interval's `current - last_acked` batch once the prior batch for that destination is either **acknowledged** (advancing `last_acked`) or **explicitly known undelivered** via a Publish Group reset/shed (`OLD` / `TOO_FAR_BEHIND`, leaving `last_acked` unchanged so the next batch folds the missed increment forward automatically). If a disconnect leaves an in-flight batch's delivery ambiguous, keep it unresolved and resend the exact same samples under the same `(emitter_id, batch_id)` until acknowledged or replaced after explicit negative status, with the collector deduplicating `(emitter_id, batch_id)` before applying or overflow-folding.
@@ -31,12 +31,12 @@ Non-goals: implementing `kixel-00-wip` wire/session primitives themselves (track
 
 ## Required
 
-- [Cold object-store tier, WAL recovery, and 3-tier range stitching (metrics_store)](/quest/m2/object-store-cold-tier.md) - ingest destination
+- [Cold object-store tier, micro-block recovery, and 3-tier range stitching (metrics_store)](/quest/m2/object-store-cold-tier.md) - ingest destination
 
 ## Related
 
-- [Assemble native x86-64 Linux Rattle server binary and HTTP/JSON API](/quest/m3/native-server-and-http.md) - hosts the `PUBLISH` listener
-- [Prometheus Remote Write 2.0, OTLP/HTTP, and local scrape ingest adapters](/quest/m3/ingest-adapters.md) - local scraper uses this emitter to push metrics
+- [Assemble native x86-64 Linux Rattle server binary and HTTP/JSON API](/quest/m3/native-server-and-http.md) - hosts the `PUBLISH` listener on its transport-agnostic `Engine`
+- [Companion Prometheus scraper and shipper (moq-metrics-agent)](/quest/m3/metrics-agent-scraper.md) - uses this emitter to push scraped metrics
 
 ## Hosts
 

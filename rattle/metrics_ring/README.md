@@ -60,7 +60,7 @@ An integer total is exact or the sample is refused whole. A histogram's counts a
 | The bytes in `memory_bytes` never exceed `max_bytes`, and are at least what the allocator has given out between calls. All of them are refunded once everything is evicted. | **Tested** in Rust with a counting allocator over the same traffic. A ring or list that grows also has its old copy for that moment. No theorem says it. |
 | Series, prefixes, points, events and emitters stay within their limits. | **Tested** in Rust. No theorem says it. |
 | No cumulative stream is counted twice, and unknown starts and evicted series add nothing. | **Tested** in Rust for each row of the table above. No theorem says it. |
-| Nine metrics from ten nodes keep the exact total of each node and region at a prefix that is over its limit, and a used-up pool or budget costs only labels. | **Tested** in Rust with peer labels of low and high cardinality. No theorem says it. |
+| Nine metrics from ten nodes keep the exact total of each node and region at a prefix that is over its limit, and for counters a used-up pool or budget costs only labels. | **Tested** in Rust with peer labels of low and high cardinality. No theorem says it. |
 | Folded histograms have the count of every bucket. | **Tested** in Rust against a map of bucket counts. |
 | A retry of a batch changes nothing, and Rust, WasmGC and LLVM wasm32 answer as Rattle's interpreter does. | **Tested** on [recorded scripts](mir/cases.txt) in Rust and [Node.js](../../tests/ring.mjs). |
 <!-- /proven -->

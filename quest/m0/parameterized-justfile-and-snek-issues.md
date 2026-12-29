@@ -20,5 +20,4 @@ Non-goals: changing any Rattle crate's wire format or API, or modifying `kixel-a
 
 ## Related
 
-- [Proven hot ring and per-prefix cardinality bounds (metrics_ring)](/quest/m1/hot-ring-and-cardinality.md) - adds `metrics_ring` to `justfile` in PR #9
 - [Zero-divergence Rust (mir2rs) and browser WASM (snek js) SDKs](/quest/m4/rust-and-wasm-sdks.md) - benefits directly from single-module WASM and flat-buffer ergonomics

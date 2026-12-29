@@ -26,7 +26,6 @@ Non-goals: proving the theorem-level conservation and memory-bound invariants (o
 
 ## Required
 
-- [Proven hot ring and per-prefix cardinality bounds (metrics_ring)](/quest/m1/hot-ring-and-cardinality.md) - lands the initial `metrics_ring` implementation before this reshape
 - [Rewrite metrics_wire on wire v3 (series-grouped) with proven end-to-end round-trip](/quest/m0/wire-v3-series-grouped-codec.md) - supplies v3 `Batch` and unified `metrics_sketch::ExpHistogram`
 
 ## Related

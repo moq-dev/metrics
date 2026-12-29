@@ -1,0 +1,207 @@
+//! Sums and differences of the wire's sparse histograms, which keep every observation in a bucket.
+//!
+//! A bucket's index at half the scale is the floor of half its index, as in `metrics_sketch`.
+
+use std::num::MaybeNan;
+use metrics_sketch::exp::{bucket_index, FiniteF64};
+use metrics_wire::model::{BucketRun, ExpHistogram, Finite, WireError};
+
+const MIN_SCALE: i8 = -4;
+/// From the finest scale, 20, down to the coarsest.
+const SCALES: u32 = 25;
+
+#[derive(Drop)]
+pub enum Combined {
+    Made(ExpHistogram),
+    /// The first has fewer observations in some bucket than the second, so it isn't a later snapshot of it.
+    Decreased,
+    /// A count or the sum has no value of its type, the buckets don't fit, or there was no memory.
+    Failed,
+}
+
+/// The heap that the bucket runs may take. A vector that is pushed to has up to twice the room it needs.
+pub fn heap_bytes(histogram: &ExpHistogram) -> u64 {
+    run_bytes(histogram.positive().len()).saturating_add(run_bytes(histogram.negative().len()))
+}
+
+fn run_bytes(runs: usize) -> u64 {
+    if runs == 0 { return 0; }
+    (runs as u64).saturating_mul(2).max(4).saturating_mul(std::mem::size_of::<BucketRun>() as u64)
+}
+
+/// What a bucket's index is at a scale that is coarser by `shift`.
+fn coarse(offset: i32, shift: u8) -> i32 { offset >> shift.min(31) as u32 }
+
+/// The count of the buckets that lie wholly in a zero bucket that reaches into bucket `boundary`.
+fn below(runs: &[BucketRun], shift: u8, boundary: i32) -> Option<u64> {
+    let mut total = 0u64;
+    for run in runs {
+        if coarse(run.offset, shift) < boundary { total = total.checked_add(run.count)?; }
+    }
+    Some(total)
+}
+
+fn push(histogram: &mut ExpHistogram, is_positive: bool, offset: i32, count: u64) -> Result<(), WireError> {
+    if is_positive { histogram.push_positive(offset, count) } else { histogram.push_negative(offset, count) }
+}
+
+/// Copies the runs from `boundary` on at the coarser scale, joining those that get the same index.
+fn copy_runs(out: &mut ExpHistogram, is_positive: bool, runs: &[BucketRun], shift: u8, boundary: i32) -> Option<()> {
+    let mut pending: Option<BucketRun> = None;
+    for run in runs {
+        let offset = coarse(run.offset, shift);
+        if offset < boundary { continue; }
+        pending = match pending {
+            None => Some(BucketRun { offset, count: run.count }),
+            Some(last) => {
+                if last.offset == offset {
+                    Some(BucketRun { offset, count: last.count.checked_add(run.count)? })
+                } else {
+                    push(out, is_positive, last.offset, last.count).ok()?;
+                    Some(BucketRun { offset, count: run.count })
+                }
+            }
+        };
+    }
+    if let Some(last) = pending { push(out, is_positive, last.offset, last.count).ok()?; }
+    Some(())
+}
+
+/// The first bucket that isn't wholly in a zero bucket up to `threshold`. A threshold within a billionth of a bucket's
+/// upper bound is that bound, since emitters compute it. The narrowest buckets are 600 times as wide.
+fn boundary_of(threshold: Finite, scale: i8) -> Option<i32> {
+    let index = bucket_index(FiniteF64::new(threshold.get())?, scale);
+    let is_bound = match FiniteF64::new(threshold.get() * MaybeNan::new(1.000000001)) {
+        Some(above) => bucket_index(above, scale) > index,
+        None => false,
+    };
+    Some(if is_bound { index.saturating_add(1) } else { index })
+}
+
+/// A copy at this scale, no finer than its own, whose zero bucket reaches at least to `threshold`.
+fn aligned(source: &ExpHistogram, scale: i8, threshold: Finite) -> Option<ExpHistogram> {
+    let shift = u8::try_from((source.scale as i32).saturating_sub(scale as i32)).ok()?;
+    let widens = threshold.get() > source.zero_threshold.get();
+    let boundary = if widens { boundary_of(threshold, scale)? } else { i32::MIN };
+    let zero_threshold = if widens { threshold } else { source.zero_threshold };
+    let zeros = source.zero_count
+        .checked_add(below(source.positive(), shift, boundary)?)?
+        .checked_add(below(source.negative(), shift, boundary)?)?;
+    let mut out = ExpHistogram::new(scale, zero_threshold, zeros, source.sum, source.min, source.max).ok()?;
+    copy_runs(&mut out, true, source.positive(), shift, boundary)?;
+    copy_runs(&mut out, false, source.negative(), shift, boundary)?;
+    Some(out)
+}
+
+pub fn copy(source: &ExpHistogram) -> Option<ExpHistogram> { aligned(source, source.scale, source.zero_threshold) }
+
+/// No observations, in the layout of `source`.
+pub fn empty(source: &ExpHistogram) -> Option<ExpHistogram> {
+    ExpHistogram::new(source.scale, source.zero_threshold, 0, Finite::new(MaybeNan::new(0.0)).ok()?, None, None).ok()
+}
+
+fn wider(one: &ExpHistogram, two: &ExpHistogram) -> Finite {
+    if one.zero_threshold.get() < two.zero_threshold.get() { two.zero_threshold } else { one.zero_threshold }
+}
+
+fn bound(one: Option<Finite>, one_count: u64, two: Option<Finite>, two_count: u64, is_min: bool) -> Option<Finite> {
+    if one_count == 0 { return two; }
+    if two_count == 0 { return one; }
+    let (Some(first), Some(second)) = (one, two) else { return None; };
+    if (first.get() < second.get()) == is_min { Some(first) } else { Some(second) }
+}
+
+/// Adds the runs of both, in the order of their indexes.
+fn add_runs(out: &mut ExpHistogram, is_positive: bool, one: &[BucketRun], two: &[BucketRun]) -> Result<(), WireError> {
+    let mut left = 0usize;
+    let mut right = 0usize;
+    for _ in 0..one.len().saturating_add(two.len()) {
+        match (one.get(left), two.get(right)) {
+            (None, None) => break,
+            (Some(run), None) => { push(out, is_positive, run.offset, run.count)?; left = left.saturating_add(1); }
+            (None, Some(run)) => { push(out, is_positive, run.offset, run.count)?; right = right.saturating_add(1); }
+            (Some(first), Some(second)) => {
+                if first.offset < second.offset {
+                    push(out, is_positive, first.offset, first.count)?;
+                    left = left.saturating_add(1);
+                } else if second.offset < first.offset {
+                    push(out, is_positive, second.offset, second.count)?;
+                    right = right.saturating_add(1);
+                } else {
+                    push(out, is_positive, first.offset, first.count.checked_add(second.count).ok_or(WireError::Overflow)?)?;
+                    left = left.saturating_add(1);
+                    right = right.saturating_add(1);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn add_at(one: &ExpHistogram, two: &ExpHistogram, scale: i8) -> Result<ExpHistogram, WireError> {
+    let threshold = wider(one, two);
+    let first = aligned(one, scale, threshold).ok_or(WireError::Allocation)?;
+    let second = aligned(two, scale, threshold).ok_or(WireError::Allocation)?;
+    let zeros = first.zero_count.checked_add(second.zero_count).ok_or(WireError::Overflow)?;
+    let sum = Finite::new(one.sum.get() + two.sum.get())?;
+    let min = bound(one.min, one.count(), two.min, two.count(), true);
+    let max = bound(one.max, one.count(), two.max, two.count(), false);
+    let mut out = ExpHistogram::new(scale, threshold, zeros, sum, min, max)?;
+    add_runs(&mut out, true, first.positive(), second.positive())?;
+    add_runs(&mut out, false, first.negative(), second.negative())?;
+    Ok(out)
+}
+
+/// Both together, at the finest scale at which the runs fit.
+pub fn add(one: &ExpHistogram, two: &ExpHistogram) -> Combined {
+    let mut scale = one.scale.min(two.scale);
+    for _ in 0..SCALES {
+        match add_at(one, two, scale) {
+            Ok(out) => return Combined::Made(out),
+            Err(WireError::Limit) => {
+                if scale <= MIN_SCALE { return Combined::Failed; }
+                scale = scale.saturating_sub(1);
+            }
+            Err(_) => return Combined::Failed,
+        }
+    }
+    Combined::Failed
+}
+
+/// `Ok(false)` if some bucket of `previous` has more than that of `current`.
+fn subtract_runs(out: &mut ExpHistogram, is_positive: bool, current: &[BucketRun], previous: &[BucketRun]) -> Result<bool, WireError> {
+    let mut at = 0usize;
+    for run in current {
+        let old = match previous.get(at) {
+            Some(old) => {
+                if old.offset < run.offset { return Ok(false); }
+                if old.offset == run.offset { at = at.saturating_add(1); old.count } else { 0 }
+            }
+            None => 0,
+        };
+        let Some(count) = run.count.checked_sub(old) else { return Ok(false); };
+        if count > 0 { push(out, is_positive, run.offset, count)?; }
+    }
+    Ok(at >= previous.len())
+}
+
+/// What was observed between two snapshots of one stream. Their extremes say nothing of that, so it has none.
+pub fn subtract(current: &ExpHistogram, previous: &ExpHistogram) -> Combined {
+    let scale = current.scale.min(previous.scale);
+    let threshold = wider(current, previous);
+    let Some(first) = aligned(current, scale, threshold) else { return Combined::Failed; };
+    let Some(second) = aligned(previous, scale, threshold) else { return Combined::Failed; };
+    let Some(zeros) = first.zero_count.checked_sub(second.zero_count) else { return Combined::Decreased; };
+    let Ok(sum) = Finite::new(current.sum.get() - previous.sum.get()) else { return Combined::Failed; };
+    let Ok(mut out) = ExpHistogram::new(scale, threshold, zeros, sum, None, None) else { return Combined::Failed; };
+    match subtract_runs(&mut out, true, first.positive(), second.positive()) {
+        Ok(true) => (),
+        Ok(false) => return Combined::Decreased,
+        Err(_) => return Combined::Failed,
+    }
+    match subtract_runs(&mut out, false, first.negative(), second.negative()) {
+        Ok(true) => Combined::Made(out),
+        Ok(false) => Combined::Decreased,
+        Err(_) => Combined::Failed,
+    }
+}

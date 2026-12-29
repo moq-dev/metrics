@@ -24,6 +24,7 @@ Non-goals: hand-maintained TypeScript reimplementations of codecs, histograms, o
 ## Required
 
 - [Serve canonical live+historical queries over Service::Moq timed tracks](/quest/m3/moq-query-tracks.md) - wire contract consumed by both SDKs
+- [kixel-net PUBLISH ingest listener and emitter in native Rattle](/quest/m3/kixel-push-ingest.md) - supplies the native `PUBLISH` wire contract and collector target for the Rust emitter SDK
 
 ## Related
 

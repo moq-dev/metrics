@@ -17,7 +17,7 @@ Non-goals: 100% obscure PromQL/MetricsQL parity beyond standard operational prim
   - Evaluate instant and range queries purely over supplied series slices (counters with `Option<start_ms>` reset handling, gauges, staleness gaps, and native sparse `metrics_sketch::ExpHistogram` for `histogram_quantile`).
   - Because `metrics_promql` runs on the native Linux server (not `wasm32`), use Rattle's proved 0.5-ULP **`f64::*_nearest` / `*_almost_nearest`** elementary functions (`ln_nearest`, `exp_nearest`, `log2_nearest`, `log10_nearest`, `powf_almost_nearest`) for PromQL math functions so results are bit-identical across x86-64/ARM64/Rust, and use `CallsEnd`/`CallsNeverPanic` on PromQL operator dispatch tables.
 - **Proofs & verification:**
-  - Prove `#![never_panics]`, OOM-abort freedom under `specs/Allows.antt` with `fallible_allocations`, and bounded AST/NFA resource ceilings in Rattle.
+  - Prove `#![never_panics]`, `#![total]`, fail-closed `("", no_more)` default in `specs/Allows.antt` (naming only allocating/dropping paths under `fallible_allocations`, matching `/quest/m1/mechanical-proof-and-hygiene-gate.md`), and bounded AST/NFA resource ceilings in Rattle. Pin any differential-oracle CLI tools (such as `prometheus.cli`) in `flake.nix` rather than `justfile`.
   - Differential-test `metrics_promql` evaluation outputs against VictoriaMetrics/Prometheus reference vectors across synthetic counters, resets, staleness gaps, exponential histograms, regex matchers, and `on() group_left()` joins.
 
 

@@ -1,20 +1,27 @@
-`moq-dev/metrics` is a MoQ-native live and historical metrics and structured-events engine, written in Rattle via `snek` (`kixel-ai/snek`). See [README.md](README.md), [VISION.md](VISION.md), and [quest/README.md](quest/README.md).
+`moq-dev/metrics` is a MoQ-native live and historical metrics and structured-events engine in Rattle via [`snek`](https://github.com/kixel-ai/snek). See [README.md](README.md), [VISION.md](VISION.md), and [quest/README.md](quest/README.md).
 
-# Required
+# Architecture & Quality
 
-- **Public repository discipline:** Keep this repository completely generic and standalone. Never mention customers, partners, prospects, or private deployment details (including in commit messages and issues). `moq-dev/moq.pro` may be named only as a downstream consumer when needed.
-- **Rattle-first:** All protocol codecs, compression, histogram/sketch math, hot-ring/cardinality bounds, incremental query evaluation, and block/compaction logic live in native `.rt` crates proven via `snek`. Keep OS/network/storage edges (TLS/AEAD, batched UDP, disk fsync, HTTP/OTLP/PRW, S3/B2) behind small, audited `native_ffi` seams (and platform shims where needed) until Rattle's stdlib absorbs them.
-- **State what is proven vs tested:** Rattle proves properties about its MIR (memory safety, `#![never_panics]`, bounds, round-trips, OOM-abort freedom under `specs/Allows.antt`). Foreign axioms, `mir2rs`/`mir2llvm` codegen, network I/O, and storage durability are tested — document both explicitly in each crate's README.
-- **Bound peer resources by design:** Every series map, label dictionary, ring buffer, active query, and event batch must enforce hard memory/cardinality ceilings with proven per-prefix overflow handling (exact folding for Delta streams, fail-loud shedding with diagnostic counters for uncapped cumulative streams) and seeded hashing (`SeededState`) so hostile or high-cardinality inputs can never OOM or hash-flood the engine.
-- **Fail loud on invalid math/inputs:** Handle `NaN`, `±Inf`, and timestamp/counter boundary violations explicitly at ingestion (`MaybeNan<f64>`, explicit `Option<start_ms>` reset semantics, and explicit end-of-series markers); never let `NaN` silently poison gauges or histograms.
+- **Public repository discipline:** Keep this repository generic and standalone. Never mention customers, partners, prospects, or private deployment details (including commits and issues). `moq-dev/moq.pro` may be named only as a downstream consumer when needed.
 - **Observability only:** Never couple billing/invoicing guarantees to the metrics pipeline.
-- **Zero Rust↔JS divergence:** Generate Rust crates (`mir2rs`) and browser bindings (wasm32) from the same `.rt` cores. Keep the implementation in Rattle.
-- **Report Rattle/Snek improvements:** File GitHub issues for any improvements you want in the Rattle language, compiler, stdlib, or prover on `kixel-ai/rattle`, and for `snek`, translation (`mir2rs`, `mir2llvm`, `snek js`), FFI, or packaging improvements on `kixel-ai/snek` (include the `moq-dev/metrics` crate/PR, concrete use-case, and any workaround).
+- **Rattle-first, zero divergence:** Put all codecs, columnar encoders, sketch/histogram math, ring/cardinality bounds, query/PromQL/alert engines, ingest parsers (`metrics_prom`, `metrics_otlp`), and compaction/storage logic in proven `.rt` crates. Generate Rust (`mir2rs`) and browser WASM (`snek js`) from the same `.rt` cores. Use native `std::os::linux` / `std::fs::logged` / `std::net::dns` for disk and DNS; keep only unavoidable OS/crypto/compression edges (`zstd`/`snappy`, TLS/AEAD, batched UDP, HTTP/S3 sockets) behind small audited `native_ffi` seams and shrink them as Rattle's stdlib absorbs them.
+- **Edge-only migration shims:** Keep Prometheus/OTLP/PromQL/Grafana compatibility quarantined in edge adapters. Never weaken native wire, ring, query, or block invariants for legacy quirks.
+- **Prune and rewrite boldly:** Pre-1.0, prefer clean rewrites and breaking format upgrades over compat crutches or stacking patches on weak foundations. Delete code, shims, duplicate helpers, and stale quests that your change makes obsolete; file an issue or quest for unrelated dead weight.
+- **Prove maximally; never weaken guarantees:**
+  - Pure/sans-IO crates must use `#![never_panics]`, `#![total]`, fail-closed `("", no_more)` defaults in `specs/Allows.antt` (naming only allocating/dropping paths under `fallible_allocations`, **never** `unrestricted`), and a `<!-- proven -->` table in each crate's `README.md` stating what MIR proves vs. what tests cover. OS-facing binaries must use `calls_named [...]` syscall allowlists and Landlock.
+  - Encode invariants in types (`ghost valid`, private validated fields) and write bidirectional contracts (`ensures accepts`, round-trip specs on shared codecs like `metrics_core::varint`) — never weaken specs or allowances to get green.
+  - Make invalid math, ranges, and auth unrepresentable past the parse edge (`metrics_core::{Finite, NonNegativeFinite, Scope, Grant, PrincipalRole, TimeRange}`) and propagate degradation explicitly via `DataQuality`; never let `NaN`/`±Inf`, counter resets, or overflow silently poison results.
+  - Bound peer memory, cardinality, and CPU (no quadratic scans, linear-time regex NFA, `SeededState` SipHash-1-3, exact Delta prefix-overflow folding, fail-loud cumulative shedding).
+  - Back every unproven boundary (`mir2rs`, `snek js`, FFI, allocators, concurrency, durability) with differential oracles, byte-mutation/truncation fuzzing, OOM-injection tests, or deterministic crash/HA simulations.
+- **Report Rattle/Snek improvements:** File GitHub issues on `kixel-ai/rattle` (language, compiler, stdlib, prover) and `kixel-ai/snek` (`snek`, `mir2rs`, `mir2llvm`, `snek js`, FFI, packaging) with the `moq-dev/metrics` crate/PR, concrete use-case, and workaround.
 
 # Development
 
-PRs target `main`. Run `quest check` on quest edits and `nix develop --command just ci` before pushing.
-After a Rattle change, regenerate the MIR hashes on x86-64 or ARM64 Linux. A maintainer with MIR store access publishes the package as described in [CONTRIBUTING.md](CONTRIBUTING.md).
-macOS fetches the matching MIR and tests the generated Rust and WebAssembly.
+PRs target `main` (PR branches run no CI; the merge queue gates each squashed pick).
+
+- **Docs/quest/workflow edits:** `nix develop .#check --command just check` (skips the Rattle toolchain).
+- **Code/Rattle edits:** `nix develop --command just ci` (diff-scoped; pass `--all` after shared infra/pin edits).
+- **Fast proof loop (Linux):** `just check-proof <crate> <prefix>`, `just lookup <words>`, `just explain <crate>`.
+- **Regenerate & publish MIR (x86-64 or ARM64 Linux):** `nix develop --command quest gate snek prove --write --affected <crate>` and commit all updated `rattle/*/mir/` directories; a maintainer with MIR store access publishes missing packages with `quest gate snek upload` (see [CONTRIBUTING.md](CONTRIBUTING.md)). macOS fetches published MIR and tests Rust and wasm32.
 
 Quests: before any work, run `quest context` and follow it, or read https://github.com/kixel-ai/quest/blob/main/docs/context.md where `quest` is not installed, unless this session already holds its rules.

@@ -29,7 +29,7 @@ Decided 2026-12-28 (afk, /quest-afk):
 
 ## Required
 
-- [Enforce fail-closed auth, transactional dedup, and typed handles in metrics_ring](/quest/m1/ring-fail-closed-ingest-contract.md) - supplies hardened `HotRing`, `first_series`/`IngestDelta` hooks, and prefix `DataQuality` watermarks
+- [Rewrite metrics_ring v2: pooled overflow, string interning, fail-closed auth/dedup, and O(1) live hooks](/quest/m1/ring-reshape-and-live-hooks.md) - supplies hardened `HotRing` v2, `first_series`/`IngestDelta` hooks, and prefix `DataQuality` watermarks
 
 ## Related
 

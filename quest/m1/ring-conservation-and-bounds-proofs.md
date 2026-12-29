@@ -21,7 +21,7 @@ Non-goals: modifying `HotRing`'s public API or runtime layout beyond minor proof
 
 ## Required
 
-- [Enforce fail-closed auth, transactional dedup, and typed handles in metrics_ring](/quest/m1/ring-fail-closed-ingest-contract.md) - proves invariants once over the final reshaped and fail-closed `HotRing`
+- [Rewrite metrics_ring v2: pooled overflow, string interning, fail-closed auth/dedup, and O(1) live hooks](/quest/m1/ring-reshape-and-live-hooks.md) - proves invariants once over the final reshaped and fail-closed `HotRing` v2
 
 ## Closes
 

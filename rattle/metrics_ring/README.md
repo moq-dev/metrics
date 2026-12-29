@@ -6,8 +6,8 @@
 
 ## What it keeps
 
-- **Series** are keyed by scope, whether it is an overflow, name and canonical labels. A lookup hashes them once with SipHash-1-3 under the caller's keys and walks one chain of a [slab](src/slab.rt) with a fixed number of slots. The series that was unused for the longest goes first, once it is idle for the TTL. If the table is full, a new series takes the slot of one that has ended.
-- **Points** are in a [circular buffer](src/ring.rt) for each series, which doubles up to its limit. If the limit or the byte budget is reached, a series only loses its own oldest points, so a busy one can't take the window of another.
+- **Series** are keyed by scope, whether it is an overflow, name and canonical labels. A lookup hashes them once with SipHash-1-3 under the caller's keys and walks one chain of a [slab](src/slab.rt) with a fixed number of slots. The series that was unused for the longest goes first, once it is idle for the TTL. If the table or the bytes are used up, a new series takes the place of one that has ended, but only if that is enough for it.
+- **Points** are in a [circular buffer](src/ring.rt) for each series, which doubles up to its limit. If the limit or the byte budget is reached, a series only loses its own oldest points, so a busy one can't take the window of another. Points leave an eighth of the bytes free for new series and events.
 - **Counters and histograms** are stored as increases, so the sum or merge of the points in a range is what happened in it. Each point also has the start of its stream, and a series its last counter as it was sent. `PointKind` says how each came to be:
 
   | Sample | Counted |
@@ -21,14 +21,23 @@
   | An older start than the one here | Refused as late |
 
   Evicted cumulative series leave a tombstone, one for each slot of `max_series`. When one has to make room for another, any stream that started before its time counts as seen. So a stream is never counted twice, and in the worst case a new one starts as a baseline.
-- **Batches** count once for each emitter, run and batch ID, which is settled before any value of the batch is applied. A retry is known within 128 IDs of the newest of its run, for the two newest runs of an emitter, until that is idle for the TTL. Older IDs are refused. A new emitter is refused while the table is full of active ones.
+- **Batches** count once for each emitter, run and batch ID, which is settled before any value of the batch is applied. A retry is known within 128 IDs of the newest of its run, for the two newest runs of an emitter, until that is idle for the TTL and too old for its samples to be accepted. Older IDs are refused. A new emitter is refused while the table is full of active ones.
 - **Events** are whole and bounded by scope and in total. One is a duplicate if the same emitter, run and sequence number is still here.
 
 ## Overflow
 
 A new series is over a limit if its scope has `max_series_per_scope`, one of its prefixes has `max_children_per_prefix`, or the slots, prefixes or bytes are used up. Then a Delta sample goes to the overflow of the longest prefix that is here. That is a series of the prefix with `overflow: true`, which no scope, label or name of a peer can spell. Cumulative samples and gauges can't be added up without the state of each stream, so they are refused and counted in `cardinality_dropped`.
 
-Each prefix reserves the slots, names, labels and first points of its whole overflow when it is made, so no other prefix can take them. A prefix without that room isn't made, and its samples go to a shorter one. For each name it has `max_overflow_series_per_name` series. Verified labels are kept, and the peer's until a key has more than `max_label_values` values or the prefix has 64. Further values become `__other__`. If the series of a name run out, the peer's labels go, and then the verified ones. Names never fold into each other: those beyond `max_overflow_names` are refused and counted.
+Each prefix reserves the slots, names, labels and first points of its whole overflow when it is made, so no other prefix can take them. A prefix without that room isn't made, and its samples go to a shorter one. With the defaults that is about 70 kB for 64 series.
+
+Labels go only as far as they have to, and the first step that finds a series or room for one wins:
+
+1. A key keeps its first `max_label_values` values, and the prefix 64 in all. Further values become `__other__`. Verified labels are exempt.
+2. The key with the most values becomes `__other__` whole, then the next ones. So a user ID goes before a region.
+3. All of the peer's labels go, and the verified ones stay.
+4. The verified ones go too, so that only the name and the kind are left.
+
+Each step may use more of `max_overflow_series` than the one before, and each of the `max_overflow_names` metrics always has a series for step 4. A name with two kinds is two metrics. Metrics never fold into each other: those beyond the limit are refused and counted, and not passed on to a shorter prefix, where they would take the names of its other children.
 
 Points of an overflow series in the same step are added up, until `seal` fixes them for a block writer.
 

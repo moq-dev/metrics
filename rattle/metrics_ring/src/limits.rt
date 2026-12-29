@@ -18,7 +18,7 @@ pub struct Limits {
     pub max_prefixes: u32,
     pub max_points_per_series: u32,
     pub max_overflow_names: u32,
-    pub max_overflow_series_per_name: u32,
+    pub max_overflow_series: u32,
     pub max_label_values: u32,
     pub max_events: u32,
     pub max_events_per_scope: u32,
@@ -37,10 +37,10 @@ impl Limits {
             max_series,
             max_series_per_scope,
             max_children_per_prefix,
-            max_prefixes: max_series.saturating_add(1),
+            max_prefixes: (max_series / 4).saturating_add(8),
             max_points_per_series: 900,
-            max_overflow_names: 4,
-            max_overflow_series_per_name: 4,
+            max_overflow_names: 16,
+            max_overflow_series: 64,
             max_label_values: 16,
             max_events: 1024,
             max_events_per_scope: 256,
@@ -60,10 +60,11 @@ impl Limits {
         self.check()
     }
 
-    /// What each prefix reserves for its overflow, and how many values of one label key it keeps there.
-    pub fn with_overflow(mut self, max_names: u32, max_series_per_name: u32, max_label_values: u32, step_ms: u64) -> Option<Limits> {
+    /// What each prefix reserves for its overflow: series, of which each of `max_names` metrics is sure to get one. And
+    /// how many values of one label key it keeps there.
+    pub fn with_overflow(mut self, max_names: u32, max_series: u32, max_label_values: u32, step_ms: u64) -> Option<Limits> {
         self.max_overflow_names = max_names;
-        self.max_overflow_series_per_name = max_series_per_name;
+        self.max_overflow_series = max_series;
         self.max_label_values = max_label_values;
         self.overflow_step_ms = step_ms;
         self.check()
@@ -91,18 +92,15 @@ impl Limits {
     fn check(self) -> Option<Limits> {
         if self.max_series == 0 || self.max_series_per_scope == 0 || self.max_children_per_prefix == 0 { return None; }
         if self.max_prefixes < 2 || self.max_points_per_series == 0 || self.max_events == 0 || self.max_events_per_scope == 0 { return None; }
-        // One series for exact labels, one for the verified ones, and one for everything else.
-        if self.max_overflow_names == 0 || self.max_overflow_series_per_name < 3 || self.max_label_values == 0 { return None; }
+        if self.max_overflow_names == 0 || self.max_overflow_series < self.max_overflow_names || self.max_label_values == 0 { return None; }
         if self.max_emitters == 0 || self.window_ms == 0 || self.idle_ttl_ms == 0 || self.overflow_step_ms == 0 { return None; }
         self.series_slots()?;
         Some(self)
     }
 
-    pub fn overflow_per_prefix(&self) -> u32 { self.max_overflow_names.saturating_mul(self.max_overflow_series_per_name) }
-
     /// Slots for all series, with those that the prefixes reserve.
     pub fn series_slots(&self) -> Option<u32> {
-        let reserved = self.max_overflow_names.checked_mul(self.max_overflow_series_per_name)?.checked_mul(self.max_prefixes)?;
+        let reserved = self.max_overflow_series.checked_mul(self.max_prefixes)?;
         let slots = reserved.checked_add(self.max_series)?;
         if slots == u32::MAX { None } else { Some(slots) }
     }
@@ -110,7 +108,7 @@ impl Limits {
 
 /// What a prefix reserves for each of its overflow series: the identity and the first rings.
 pub fn first_reserve(limits: &Limits) -> u64 {
-    OVERFLOW_IDENTITY_BYTES.saturating_add(ring_bytes(first_capacity(limits), true))
+    OVERFLOW_IDENTITY_BYTES.saturating_add(ring_bytes(first_capacity(limits, true), true))
 }
 
 /// Bytes are charged before they are allocated, and refunded after they are freed.
@@ -118,10 +116,16 @@ pub fn first_reserve(limits: &Limits) -> u64 {
 pub struct Budget {
     used: u64,
     max: u64,
+    /// What stored points leave free, so that new series and events find room among busy ones.
+    headroom: u64,
 }
 
 impl Budget {
-    pub fn new(max: u64) -> Budget { Budget { used: 0, max } }
+    pub fn new(max: u64) -> Budget { Budget { used: 0, max, headroom: 0 } }
+    /// Keeps an eighth of what the tables leave from the rings.
+    pub fn keep_headroom(&mut self) { self.headroom = self.left() / 8; }
+    /// Whether points may take these bytes too.
+    pub fn is_ample(&self, bytes: u64) -> bool { self.left() >= bytes.saturating_add(self.headroom) }
     pub fn used(&self) -> u64 { self.used }
     pub fn left(&self) -> u64 { self.max.saturating_sub(self.used) }
 

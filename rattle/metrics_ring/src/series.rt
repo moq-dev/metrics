@@ -90,6 +90,8 @@ pub enum Refusal { Late, Range, Bytes }
 pub struct Series {
     pub node: u32,
     pub overflow: bool,
+    /// The overflow series of a metric that takes what no other one has room for.
+    pub is_catch_all: bool,
     /// The next overflow series of the same prefix.
     pub next_overflow: Option<u32>,
     pub name: String,
@@ -112,7 +114,10 @@ pub struct Series {
     pub heap_bytes: u64,
 }
 
-pub fn first_capacity(limits: &Limits) -> usize { FIRST_POINTS.min(limits.max_points_per_series as usize) }
+/// Each prefix reserves this for its overflow, so that one starts with a single point.
+pub fn first_capacity(limits: &Limits, overflow: bool) -> usize {
+    if overflow { 1 } else { FIRST_POINTS.min(limits.max_points_per_series as usize) }
+}
 
 pub fn ring_bytes(capacity: usize, has_histograms: bool) -> u64 {
     let histograms = if has_histograms { Ring::<Option<ExpHistogram>>::bytes(capacity) } else { 0 };
@@ -166,7 +171,7 @@ const STEP_SCAN: usize = 8;
 
 impl Series {
     pub fn new(node: u32, overflow: bool, name: String, labels: Labels, kind: StreamKind, now_ms: u64, limits: &Limits) -> Option<Series> {
-        let capacity = first_capacity(limits);
+        let capacity = first_capacity(limits, overflow);
         let mut points = Ring::new();
         let mut histograms = Ring::new();
         if !points.grow(capacity) || (kind.is_histogram() && !histograms.grow(capacity)) { return None; }
@@ -175,7 +180,7 @@ impl Series {
             _ => CounterValue::Integer(0),
         };
         Some(Series {
-            node, overflow, next_overflow: None, name, labels, kind, total,
+            node, overflow, is_catch_all: false, next_overflow: None, name, labels, kind, total,
             start_ms: None, last: None, last_histogram: None, last_ms: None, ended_ms: None, seen_ms: now_ms,
             points, histograms, identity_bytes: 0, ring_bytes: 0, heap_bytes: 0,
         })
@@ -202,7 +207,7 @@ impl Series {
         let capacity = self.points.capacity().saturating_mul(2).min(store.limits.max_points_per_series as usize);
         if capacity <= self.points.capacity() { return; }
         let bytes = ring_bytes(capacity, self.kind.is_histogram());
-        if !store.budget.charge(bytes) { return; }
+        if !store.budget.is_ample(bytes) || !store.budget.charge(bytes) { return; }
         let has_room = !self.kind.is_histogram() || self.histograms.capacity() >= capacity || self.histograms.grow(capacity);
         if has_room { self.points.grow(capacity); }
         // Without memory only one of them may have grown, so charge what they have now.
@@ -212,19 +217,29 @@ impl Series {
         self.ring_bytes = if store.budget.charge(actual) { actual } else { 0 };
     }
 
+    /// Evicts this series' own oldest points until the bytes fit. Beyond the headroom it gives up no more than it takes.
+    fn make_room(&mut self, store: &mut Store<'_>, bytes: u64) -> bool {
+        let snapshot = match &self.last_histogram { Some(last) => histogram::heap_bytes(last), None => 0 };
+        if bytes > store.budget.left().saturating_add(self.heap_bytes.saturating_sub(snapshot)) { return false; }
+        let before = store.budget.left();
+        for _ in 0..self.points.len() {
+            if store.budget.is_ample(bytes) { break; }
+            let has_paid = store.budget.left().saturating_sub(before) >= bytes;
+            if has_paid && store.budget.left() >= bytes { break; }
+            self.pop(store);
+        }
+        store.budget.left() >= bytes
+    }
+
     /// Stores a point. If the ring or the budget is full, the oldest points of this series make room, and no other's.
     fn append(&mut self, store: &mut Store<'_>, timestamp_ms: u64, start_ms: Option<u64>, kind: PointKind, value: PointValue, buckets: Option<ExpHistogram>) -> bool {
         let heap = match &buckets { Some(buckets) => histogram::heap_bytes(buckets), None => 0 };
-        if heap > store.budget.left().saturating_add(self.heap_bytes) { return false; }
         for _ in 0..self.points.len() {
             let Some(point) = self.points.get(0) else { break; };
             if point.timestamp_ms.saturating_add(store.limits.window_ms) >= store.now_ms { break; }
             self.pop(store);
         }
-        for _ in 0..self.points.len() {
-            if store.budget.left() >= heap { break; }
-            self.pop(store);
-        }
+        if !self.make_room(store, heap) { return false; }
         if self.points.is_full() { self.grow(store); }
         if self.points.is_full() { self.pop(store); }
         if !store.budget.charge(heap) { return false; }
@@ -399,6 +414,8 @@ impl Series {
         let total = add(self.total, CounterValue::Integer(increase.count())).ok_or(Refusal::Range)?;
         let snapshot = histogram::copy(value).ok_or(Refusal::Bytes)?;
         let heap = histogram::heap_bytes(&snapshot);
+        // The old snapshot is only freed after this, so both need room, beside the new point.
+        if !self.make_room(store, heap.saturating_add(histogram::heap_bytes(&increase))) { return Err(Refusal::Bytes); }
         if !store.budget.charge(heap) { return Err(Refusal::Bytes); }
         if !self.append(store, timestamp_ms, self.start_of(start_ms, kind), kind, PointValue::Histogram, Some(increase)) {
             store.budget.refund(heap);

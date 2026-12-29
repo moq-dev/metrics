@@ -33,7 +33,11 @@ pub struct Prefix {
     pub series: u32,
     pub overflow: u32,
     pub first_overflow: Option<u32>,
+    /// Pairs of a name and a kind in the overflow, and how many of those have their catch-all series.
+    pub metrics: u32,
+    pub catch_alls: u32,
     pub events: u32,
+    pub event_bytes: u64,
     pub first_event: Option<u32>,
     pub last_event: Option<u32>,
     /// Set while one call works on this prefix, so that nothing it evicts takes the prefix away.
@@ -48,14 +52,14 @@ impl Prefix {
         kept.try_reserve_exact(MAX_PREFIX_VALUES as usize).ok()?;
         Some(Prefix {
             parent, scope: Scope { text: own(text)? }, children: 0, series: 0, overflow: 0, first_overflow: None,
-            events: 0, first_event: None, last_event: None, held: false, kept,
+            metrics: 0, catch_alls: 0, events: 0, event_bytes: 0, first_event: None, last_event: None, held: false, kept,
         })
     }
 
     /// All that a prefix charges, with the bytes of every overflow series that it may ever have.
     pub fn bytes(text: &str, limits: &Limits) -> u64 {
         let kept = (MAX_PREFIX_VALUES as u64).saturating_mul(std::mem::size_of::<Kept>() as u64);
-        text_bytes(text).saturating_add(kept).saturating_add(first_reserve(limits).saturating_mul(limits.overflow_per_prefix() as u64))
+        text_bytes(text).saturating_add(kept).saturating_add(first_reserve(limits).saturating_mul(limits.max_overflow_series as u64))
     }
 
     pub fn is_unused(&self) -> bool {
@@ -75,19 +79,66 @@ impl Prefix {
         self.kept.try_push(Kept { key, pair }).is_ok()
     }
 
-    /// The labels with each value that is over the budget of its key replaced. Verified labels have no budget.
-    pub fn fold_values(&mut self, seeds: &SeededState, labels: &Stamped<'_>, max_values: u32) -> Option<Labels> {
-        let mut pairs = Vec::new();
-        pairs.try_reserve_exact(labels.bound()).ok()?;
+    /// How many values this prefix keeps of a key.
+    fn values(&self, seeds: &SeededState, label: &Label) -> u32 {
+        let key = seeds.pair(&label.key, "");
+        let mut values = 0u32;
+        for kept in &self.kept { if kept.key == key { values = values.saturating_add(1); } }
+        values
+    }
+
+    /// Decides for each label whether its value goes. Those over the budget of their key do. Verified labels have none.
+    pub fn plan(&mut self, seeds: &SeededState, labels: &Stamped<'_>, max_values: u32) -> Option<Vec<Fold>> {
+        let mut plan = Vec::new();
+        plan.try_reserve_exact(labels.bound()).ok()?;
         let mut at = Position { peer: 0, verified: 0 };
         for _ in 0..labels.bound() {
             let Some((label, next)) = labels.next(at) else { break; };
-            let is_kept = next.verified != at.verified || self.keeps(seeds, label, max_values);
-            pairs.try_push(Label::new(&label.key, if is_kept { &label.value } else { OTHER }).ok()?).ok()?;
+            let is_verified = next.verified != at.verified;
+            let is_folded = !is_verified && !self.keeps(seeds, label, max_values);
+            let values = if is_verified || is_folded { 0 } else { self.values(seeds, label) };
+            plan.try_push(Fold { is_folded, values }).ok()?;
             at = next;
         }
-        Labels::new(pairs).ok()
+        Some(plan)
     }
+}
+
+#[derive(Copy, Clone, Drop)]
+pub struct Fold {
+    is_folded: bool,
+    /// How many values the key has at this prefix, and 0 if this one can't go.
+    values: u32,
+}
+
+/// Folds the value of the key with the most values that is left. `false` if none is.
+pub fn fold_widest(plan: &mut Vec<Fold>) -> bool {
+    let mut widest = None;
+    let mut most = 0u32;
+    for (index, fold) in plan.iter().enumerate() {
+        if !fold.is_folded && fold.values > most { most = fold.values; widest = Some(index); }
+    }
+    let Some(widest) = widest else { return false; };
+    if let Some(fold) = plan.get_mut(widest) { fold.is_folded = true; }
+    true
+}
+
+pub fn has_folded(plan: &[Fold]) -> bool {
+    for fold in plan { if fold.is_folded { return true; } }
+    false
+}
+
+/// The labels with `__other__` for each value that goes.
+pub fn build_folded(labels: &Stamped<'_>, plan: &[Fold]) -> Option<Labels> {
+    let mut pairs = Vec::new();
+    pairs.try_reserve_exact(labels.bound()).ok()?;
+    let mut at = Position { peer: 0, verified: 0 };
+    for fold in plan {
+        let Some((label, next)) = labels.next(at) else { break; };
+        pairs.try_push(Label::new(&label.key, if fold.is_folded { OTHER } else { &label.value }).ok()?).ok()?;
+        at = next;
+    }
+    Labels::new(pairs).ok()
 }
 
 pub fn build(labels: &Stamped<'_>) -> Option<Labels> {

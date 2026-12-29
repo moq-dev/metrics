@@ -281,6 +281,19 @@ fn active_emitters_are_never_forgotten() {
 }
 
 #[test]
+fn a_retry_is_known_for_as_long_as_its_samples_are_accepted() {
+    let limits = wide().with_times(60_000, 1000, 5000).unwrap();
+    let mut f = Fixture::new(limits);
+    let mut batch = f.batch();
+    let sample = MetricSample::new(NOW + 5000, "a", "n", Labels::empty(), DELTA, integer(1));
+    batch.push_sample(sample.unwrap()).unwrap();
+    assert_eq!(f.ring.ingest(NOW, &f.source, &batch).stored, 1);
+    // The series is long gone by then, but the sample is still within the window.
+    let retry = f.ring.ingest(NOW + 65_000, &f.source, &batch);
+    assert_eq!((retry.status, retry.stored), (BatchStatus::Duplicate, 0));
+}
+
+#[test]
 fn cumulative_streams_count_only_what_is_new() {
     use PointKind::*;
     let cases: &[(&[(Option<u64>, u64)], &[(PointKind, u64)])] = &[
@@ -834,14 +847,38 @@ fn a_wider_zero_bucket_takes_the_buckets_below_it() {
     f.delta("a/first", "n", 1);
     let fine = histogram(0, 1, 1.0, &[(-4, 2), (-1, 3), (3, 4)]);
     // A threshold of 1 lies at the top of bucket -1, which holds up to 1.
-    let wide = ExpHistogram::new(0, finite(1.0), 5, finite(1.0), None, None).unwrap();
-    for value in [fine, wide] {
+    let zeros = ExpHistogram::new(0, finite(1.0), 5, finite(1.0), None, None).unwrap();
+    for value in [fine, zeros] {
         f.send(NOW, "a/x", "h", &[], DELTA, SampleValue::Histogram(value));
     }
     let key = f.only("a", true, "h");
     let summary = f.ring.point_histogram(key, 0).unwrap();
     assert_eq!(summary.count, 15);
-    assert_eq!(summary.zero_count + runs(&f.ring, key, 0)[0].1, 11);
+    assert_eq!(
+        (summary.zero_count, runs(&f.ring, key, 0)),
+        (11, vec![(3, 4)])
+    );
+    // The same holds between two snapshots of a cumulative stream.
+    let snapshots = [
+        ExpHistogram::new(0, finite(0.0), 1, finite(1.0), None, None).map(|mut value| {
+            value.push_positive(-1, 3).unwrap();
+            value.push_positive(3, 4).unwrap();
+            value
+        }),
+        ExpHistogram::new(0, finite(1.0), 6, finite(2.0), None, None).map(|mut value| {
+            value.push_positive(3, 5).unwrap();
+            value
+        }),
+    ];
+    let mut f = Fixture::new(wide());
+    for value in snapshots {
+        let value = SampleValue::Histogram(value.unwrap());
+        assert_eq!(f.send(NOW, "a", "h", &[], since(1), value).stored, 1);
+    }
+    let key = f.only("a", false, "h");
+    assert_eq!(f.ring.point_kind(key, 1), Some(PointKind::Increase));
+    assert_eq!(f.ring.point_histogram(key, 1).unwrap().zero_count, 2);
+    assert_eq!(runs(&f.ring, key, 1), [(3, 1)]);
 }
 
 fn event(seq: u64, scope: &str) -> Event {
@@ -1020,4 +1057,156 @@ fn no_traffic_breaks_a_bound_or_loses_a_delta() {
         assert_eq!((f.ring.series_count(), f.ring.prefix_count()), (0, 1));
         assert_eq!(f.ring.memory_bytes(), empty);
     }
+}
+
+/// Limits that leave this many bytes beside the tables.
+fn tight(spare: u64, max_series: u32) -> Limits {
+    let with = |max_bytes| {
+        Limits::new(max_bytes, max_series, 8, 8)
+            .and_then(|limits| limits.with_storage(4, 900))
+            .and_then(|limits| limits.with_overflow(1, 1, 1, 1000))
+            .and_then(|limits| limits.with_events(64, 64))
+            .and_then(|limits| limits.with_emitters(1))
+            .unwrap()
+    };
+    let tables = Fixture::new(with(64_000_000)).ring.memory_bytes();
+    with(tables + spare)
+}
+
+#[test]
+fn a_cumulative_histogram_goes_on_without_free_bytes() {
+    let mut f = Fixture::new(tight(30_000, 2));
+    for round in 1..=200u64 {
+        let runs: Vec<_> = (0..100).map(|at| (at * 2, round)).collect();
+        let value = SampleValue::Histogram(histogram(3, 0, round as f64, &runs));
+        let report = f.send(NOW + round, "a", "h", &[], since(1), value);
+        assert_eq!(report.stored, 1, "round {round}");
+    }
+    let stats = f.ring.stats();
+    assert!(stats.evicted_points > 0);
+    assert_eq!((stats.bytes_dropped, stats.resets), (0, 0));
+    let key = f.only("a", false, "h");
+    let newest = f.ring.series_point_count(key).unwrap() - 1;
+    assert_eq!(f.ring.point_histogram(key, newest).unwrap().count, 100);
+}
+
+#[test]
+fn a_busy_series_leaves_room_for_new_ones() {
+    let mut f = Fixture::new(tight(40_000, 4));
+    for at in 0..900 {
+        f.now = NOW + at;
+        assert_eq!(f.delta("a", "busy", 1).stored, 1);
+    }
+    assert!(f.ring.stats().evicted_points > 0);
+    assert_eq!(f.delta("b", "new", 1).stored, 1);
+    let mut batch = f.batch();
+    batch.push_event(event(1, "b")).unwrap();
+    assert_eq!(f.ring.ingest(f.now, &f.source, &batch).events_stored, 1);
+}
+
+#[test]
+fn an_event_that_cant_fit_evicts_nothing() {
+    let mut f = Fixture::new(tight(12_000, 1));
+    for seq in 1..=3 {
+        let mut batch = f.batch();
+        batch.push_event(event(seq, "a")).unwrap();
+        assert_eq!(f.ring.ingest(NOW, &f.source, &batch).events_stored, 1);
+    }
+    let mut huge = event(4, "a");
+    for at in 0..60 {
+        huge.push_field(&format!("field{at}"), &"x".repeat(250))
+            .unwrap();
+    }
+    let mut batch = f.batch();
+    batch.push_event(huge).unwrap();
+    assert_eq!(f.ring.ingest(NOW, &f.source, &batch).events_dropped, 1);
+    assert_eq!(
+        (f.ring.event_count(), f.ring.stats().evicted_events),
+        (3, 0)
+    );
+}
+
+#[test]
+fn an_ended_series_stays_if_its_slot_is_no_help() {
+    let mut f = Fixture::new(narrow(2, 8, 1));
+    f.send(NOW, "a/x", "old", &[], since(1), integer(1));
+    f.send(NOW, "a/x", "old", &[], since(1), SampleValue::EndOfSeries);
+    f.delta("a/x", "n", 1);
+    // The table is full, but it is the children of the prefix that refuse this scope.
+    assert_eq!(f.delta("a/y", "n", 1).folded, 1);
+    assert_eq!(f.total(f.only("a/x", false, "old")), 1);
+}
+
+#[test]
+fn overflow_gives_up_the_widest_label_first() {
+    let mut f = Fixture::new(narrow(8, 8, 1));
+    f.source = Source::new(1, labels(&[("node", "n1")]));
+    f.delta("a/first", "n", 1);
+    let mut expected: HashMap<(String, String), u64> = HashMap::new();
+    for user in 0..600u64 {
+        let region = format!("r{}", user % 3);
+        let pop = format!("p{}", user % 4);
+        let user = user.to_string();
+        let pairs = [
+            ("pop", pop.as_str()),
+            ("region", region.as_str()),
+            ("user", user.as_str()),
+        ];
+        let report = f.send(NOW, "a/second", "n", &pairs, DELTA, integer(1));
+        assert_eq!(report.folded, 1);
+        *expected.entry((pop, region)).or_default() += 1;
+    }
+    let mut seen: HashMap<(String, String), u64> = HashMap::new();
+    for key in f.find("a", true, "n") {
+        let pairs = f.label_pairs(key);
+        assert_eq!(pairs[0].1, "n1");
+        *seen
+            .entry((pairs[1].1.clone(), pairs[2].1.clone()))
+            .or_default() += f.total(key);
+    }
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn many_label_sets_leave_room_for_other_names() {
+    let mut f = Fixture::new(narrow(8, 8, 1));
+    f.delta("a/first", "n", 1);
+    for value in 0..400u64 {
+        let (one, two) = ((value % 20).to_string(), (value / 20).to_string());
+        let pairs = [("one", one.as_str()), ("two", two.as_str())];
+        f.send(NOW, "a/second", "n0", &pairs, DELTA, integer(1));
+    }
+    for name in 1..16 {
+        let name = format!("n{name}");
+        for region in ["eu", "us"] {
+            let pairs = [("region", region)];
+            let report = f.send(NOW, "a/second", &name, &pairs, DELTA, integer(1));
+            assert_eq!(report.folded, 1, "{name}");
+        }
+        assert_eq!(f.ring.delta_total("a", &name), Some(2));
+    }
+    assert_eq!(f.ring.delta_total("a", "n0"), Some(400));
+    // The names are used up, which is counted.
+    assert_eq!(f.delta("a/second", "n16", 1).dropped, 1);
+    assert_eq!(f.ring.stats().cardinality_dropped, 1);
+}
+
+#[test]
+fn folded_children_may_differ_in_kind() {
+    let mut f = Fixture::new(narrow(8, 8, 1));
+    f.delta("a/first", "x", 1);
+    f.delta("a/second", "n", 3);
+    let float = SampleValue::Counter(CounterValue::Float(finite(0.5)));
+    assert_eq!(f.send(NOW, "a/third", "n", &[], DELTA, float).folded, 1);
+    assert_eq!(f.delta("a/second", "n", 4).folded, 1);
+    let mut totals: Vec<_> = f
+        .find("a", true, "n")
+        .into_iter()
+        .map(|key| match f.ring.series_total(key).unwrap() {
+            CounterValue::Integer(total) => total as f64,
+            CounterValue::Float(total) => total.get(),
+        })
+        .collect();
+    totals.sort_by(f64::total_cmp);
+    assert_eq!(totals, [0.5, 7.0]);
 }

@@ -4,7 +4,7 @@
 
 Eliminate sequential copy-pasted crate tests, shared `.tmp/` path clobbering, and whole-repo test cache invalidation across `justfile`, `quest.toml`, and `tests/*.mjs` so `quest test` caches and runs affected crates in parallel, enforce that no crate or dependency can silently drop out of `quest.toml`, and file the remaining non-duplicate upstream `kixel-ai/snek` binding ergonomics issues.
 
-Non-goals: changing any Rattle crate's wire format or API, modifying `kixel-ai/snek` directly, splitting `[tests.prove]` per crate (single-task `snek prove --check` already reuses unchanged steps in `~/.cache/snek/steps` and avoids multiplying `JOBS = 5` memory bursts tracked in `kixel-ai/snek#644`), or splitting Nix devShells (`/quest/m0/nix-devshell-caching-and-split.md`).
+Non-goals: changing any Rattle crate's wire format or API, modifying `kixel-ai/snek` directly, splitting `[tests.prove]` per crate (single-task `snek prove --check` already reuses unchanged steps in `~/.cache/snek/steps` and avoids multiplying `JOBS = 5` memory bursts tracked in `kixel-ai/snek#644`), or splitting Nix devShells.
 
 ## Plan
 

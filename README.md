@@ -39,7 +39,7 @@ Each crate's README documents the exact proof boundary. Proofs cover the Rattle 
 With [Nix (flakes enabled)](https://nixos.org/download/) and [Quest](https://github.com/kixel-ai/quest/blob/main/SETUP.md) installed:
 
 ```sh
-nix develop --command quest gate just ci
+nix develop --command just ci
 ```
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for individual `just` commands, MIR hash regeneration, and PR conventions.

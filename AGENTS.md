@@ -13,7 +13,7 @@
 
 # Development
 
-PRs target `main`. Run `quest check` on quest edits and `nix develop --command quest gate just ci` before pushing.
+PRs target `main`. Run `quest check` on quest edits and `nix develop --command just ci` before pushing.
 After a Rattle change, regenerate the MIR hashes on x86-64 or ARM64 Linux. A maintainer with MIR store access publishes the package as described in [CONTRIBUTING.md](CONTRIBUTING.md).
 macOS fetches the matching MIR and tests the generated Rust and WebAssembly.
 

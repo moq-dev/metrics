@@ -24,8 +24,8 @@ static ALLOCATOR: FailingAllocator = FailingAllocator;
 use metrics_alert::{
     AlertAction, AlertHaMode, AlertRule, AlertState, Comparator, DataQuality, DeadMan, DedupKey,
     DispatchAction, DispatchQueue, EvaluatedSeries, Evaluator, Finite, HaAction, HaState,
-    NotificationKind, OnIncompleteData, RetryState, build_payload, build_payload_state,
-    build_payload_with_key,
+    NotificationKind, NotifyError, OnIncompleteData, RetryState, build_payload,
+    build_payload_state, build_payload_with_key,
 };
 
 fn finite(value: f64) -> Finite {
@@ -211,8 +211,27 @@ fn ha_promotion_yields_on_recovery_and_dead_man_is_clock_driven() {
     assert_eq!(key.rule_id(), "cpu");
     assert_eq!(key.fingerprint(), 7);
     assert_eq!(key.starts_at(), 1000);
-    assert_eq!(key.hash(), DedupKey::new("cpu", 7, 1000).unwrap().hash());
-    assert_ne!(key.hash(), DedupKey::new("memory", 7, 1000).unwrap().hash());
+    assert_eq!(
+        key.token().as_deref(),
+        Some("v1:0000000000000007:00000000000003e8:cpu")
+    );
+    assert_eq!(
+        DedupKey::new("zero", 0, 0).unwrap().token().as_deref(),
+        Some("v1:0000000000000000:0000000000000000:zero")
+    );
+    assert_eq!(
+        DedupKey::new("max", u64::MAX, u64::MAX)
+            .unwrap()
+            .token()
+            .as_deref(),
+        Some("v1:ffffffffffffffff:ffffffffffffffff:max")
+    );
+    assert_ne!(
+        key.token(),
+        DedupKey::new("memory", 7, 1000).unwrap().token()
+    );
+    assert_ne!(key.token(), DedupKey::new("cpu", 8, 1000).unwrap().token());
+    assert_ne!(key.token(), DedupKey::new("cpu", 7, 1001).unwrap().token());
 
     let mut dead = DeadMan::new(1_000).unwrap();
     assert!(dead.tick(0));
@@ -361,7 +380,11 @@ fn payload_builders_and_retry_backoff_are_bounded() {
     .unwrap();
     assert!(pager.body().contains("\"routing_key\":\"route\""));
     assert!(pager.body().contains("\"event_action\":\"trigger\""));
-    assert!(pager.body().contains("\"dedup_key\":\"cpu:"));
+    assert!(
+        pager
+            .body()
+            .contains("\"dedup_key\":\"v1:0000000000000007:00000000000003e8:cpu\"")
+    );
     let pager_resolved = build_payload_with_key(
         NotificationKind::PagerDuty,
         "route",
@@ -391,7 +414,11 @@ fn payload_builders_and_retry_backoff_are_bounded() {
         1024,
     )
     .unwrap();
-    assert!(incident.body().contains("\"deduplication_key\":\"cpu:"));
+    assert!(
+        incident
+            .body()
+            .contains("\"deduplication_key\":\"v1:0000000000000007:00000000000003e8:cpu\"")
+    );
     let incident_resolved = build_payload_with_key(
         NotificationKind::IncidentIo,
         "alert-key",
@@ -437,7 +464,11 @@ fn payload_builders_and_retry_backoff_are_bounded() {
         1024,
     )
     .unwrap();
-    assert!(keyed.body().contains("cpu:"));
+    assert!(
+        keyed
+            .body()
+            .contains("v1:0000000000000007:00000000000003e8:cpu")
+    );
     assert!(!keyed.body().contains("\"dedup_key\":\"route\""));
     assert!(
         build_payload(
@@ -527,6 +558,87 @@ fn payload_builders_and_retry_backoff_are_bounded() {
             )
             .is_err()
     );
+}
+
+#[test]
+fn provider_keys_preserve_identity_and_boundaries() {
+    let special = "a:b\"c\\d-é";
+    let key = DedupKey::new(special, 0x0123, 0x4567).unwrap();
+    let token = key.token().unwrap();
+    assert_eq!(token, "v1:0000000000000123:0000000000004567:a:b\"c\\d-é");
+    for kind in [NotificationKind::PagerDuty, NotificationKind::IncidentIo] {
+        let trigger = build_payload_with_key(
+            kind, "route", "title", "body", "from", "date", true, &key, 4096,
+        )
+        .unwrap();
+        let resolve = build_payload_with_key(
+            kind, "route", "title", "body", "from", "date", false, &key, 4096,
+        )
+        .unwrap();
+        let escaped = "v1:0000000000000123:0000000000004567:a:b\\\"c\\\\d-é";
+        assert!(trigger.body().contains(escaped));
+        assert!(resolve.body().contains(escaped));
+    }
+
+    let ascii_218 = "a".repeat(218);
+    let utf8_218 = "é".repeat(109);
+    for id in [&ascii_218, &utf8_218] {
+        let key = DedupKey::new(id, 1, 2).unwrap();
+        assert_eq!(key.token().unwrap().len(), 255);
+        for kind in [NotificationKind::PagerDuty, NotificationKind::IncidentIo] {
+            assert!(
+                build_payload_with_key(
+                    kind, "route", "title", "body", "from", "date", true, &key, 4096
+                )
+                .is_ok()
+            );
+            assert!(
+                build_payload_with_key(
+                    kind, "route", "title", "body", "from", "date", false, &key, 4096
+                )
+                .is_ok()
+            );
+        }
+    }
+    let id_219 = "a".repeat(219);
+    let oversized = DedupKey::new(&id_219, 1, 2).unwrap();
+    assert_eq!(oversized.token().unwrap().len(), 256);
+    for kind in [NotificationKind::PagerDuty, NotificationKind::IncidentIo] {
+        assert!(matches!(
+            build_payload_with_key(
+                kind, "route", "title", "body", "from", "date", true, &oversized, 4096
+            ),
+            Err(NotifyError::Limit)
+        ));
+    }
+    for kind in [
+        NotificationKind::Discord,
+        NotificationKind::EmailSmtp,
+        NotificationKind::JsonWebhook,
+    ] {
+        assert!(
+            build_payload_with_key(
+                kind, "route", "title", "body", "from", "date", true, &oversized, 4096
+            )
+            .is_ok()
+        );
+    }
+    assert!(
+        AlertRule::new(
+            &"a".repeat(256),
+            "query",
+            Comparator::Greater,
+            finite(1.0),
+            0,
+            true,
+            false,
+            OnIncompleteData::Hold,
+            "group",
+            0
+        )
+        .is_ok()
+    );
+    assert!(DedupKey::new(&"a".repeat(256), 1, 2).is_ok());
 }
 
 #[test]

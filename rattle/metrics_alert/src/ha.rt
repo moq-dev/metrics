@@ -2,6 +2,7 @@
 use metrics_core::valid_text;
 
 pub const MAX_PEER_TEXT: usize = 256;
+pub const DEDUP_TOKEN_PREFIX_BYTES: usize = 37;
 
 #[derive(Eq, PartialEq, Drop)]
 pub enum AlertHaMode {
@@ -29,29 +30,31 @@ impl DedupKey {
     pub fn rule_id(&self) -> &str { &self.rule_id }
     pub fn fingerprint(&self) -> u64 { self.fingerprint }
     pub fn starts_at(&self) -> u64 { self.starts_at }
+    /// Canonical incident identity, independent of provider limits.
     pub fn token(&self) -> Option<String> {
         let mut out = String::new();
-        out.try_push_str(self.rule_id.as_str()).ok()?;
-        out.try_push(':').ok()?;
-        let alphabet = b"0123456789abcdef";
-        for byte in self.hash().to_be_bytes() {
-            let high = (byte >> 4) as usize;
-            let low = (byte & 15) as usize;
-            out.try_push(*alphabet.get(high)? as char).ok()?;
-            out.try_push(*alphabet.get(low)? as char).ok()?;
+        out.try_push_str("v1:").ok()?;
+        for byte in self.fingerprint.to_be_bytes() {
+            out.try_push(hex_digit(byte >> 4) as char).ok()?;
+            out.try_push(hex_digit(byte & 15) as char).ok()?;
         }
+        out.try_push(':').ok()?;
+        for byte in self.starts_at.to_be_bytes() {
+            out.try_push(hex_digit(byte >> 4) as char).ok()?;
+            out.try_push(hex_digit(byte & 15) as char).ok()?;
+        }
+        out.try_push(':').ok()?;
+        out.try_push_str(self.rule_id.as_str()).ok()?;
         Some(out)
     }
-    pub fn hash(&self) -> u64 {
-        // This stable hint mixes every component. Receivers still compare the
-        // complete tuple because a hash is not an identity guarantee.
-        let mut mixed = 14695981039346656037u64;
-        for byte in self.rule_id.as_bytes() {
-            mixed = (mixed ^ (*byte as u64)).wrapping_mul(1099511628211u64);
-        }
-        mixed = (mixed ^ self.fingerprint).wrapping_mul(1099511628211u64);
-        (mixed ^ self.starts_at).wrapping_mul(1099511628211u64)
-    }
+}
+
+// The nibble range is fixed, so this helper is a total, allocation-free proof path.
+fn hex_digit(n: u8) -> u8
+    requires { n < 16 }
+    ensures { result < 128 }
+{
+    if n < 10 { b'0' + n } else { b'a' + n - 10 }
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]

@@ -1,13 +1,14 @@
 //! Bounded notification payloads and sans-I/O retry dispatch.
 use crate::table::Table;
 use metrics_core::valid_text;
-use crate::ha::DedupKey;
+use crate::ha::{DedupKey, DEDUP_TOKEN_PREFIX_BYTES};
 
 pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 pub const MAX_DESTINATION_BYTES: usize = 1024;
 pub const MAX_TITLE_BYTES: usize = 512;
 pub const MAX_DISCORD_BYTES: usize = 2000;
 pub const MAX_EMAIL_LINE_BYTES: usize = 998;
+pub const MAX_PROVIDER_DEDUP_KEY_BYTES: usize = 255;
 
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub enum NotifyError { Invalid, Limit, Allocation, Capacity, Duplicate, Overflow }
@@ -142,16 +143,13 @@ fn build_payload_inner(kind: NotificationKind, destination: &str, title: &str, b
         || !valid_text(sender, MAX_DESTINATION_BYTES) || !valid_text(date, MAX_TITLE_BYTES) {
         return Err(NotifyError::Invalid);
     }
-    if matches!(kind, NotificationKind::PagerDuty | NotificationKind::IncidentIo)
-        && dedup_key.is_none() { return Err(NotifyError::Invalid); }
-    let dedup_text = match dedup_key {
-        Some(key) => key.token().ok_or(NotifyError::Allocation)?,
-        None => {
-            let mut fallback = String::new();
-            fallback.try_push_str(destination).map_err(|_| NotifyError::Allocation)?;
-            fallback
+    let dedup_text: Option<String> = if matches!(kind, NotificationKind::PagerDuty | NotificationKind::IncidentIo) {
+        let key = dedup_key.ok_or(NotifyError::Invalid)?;
+        if DEDUP_TOKEN_PREFIX_BYTES + key.rule_id().len() > MAX_PROVIDER_DEDUP_KEY_BYTES {
+            return Err(NotifyError::Limit);
         }
-    };
+        Some(key.token().ok_or(NotifyError::Allocation)?)
+    } else { None };
     let output_limit = if matches!(kind, NotificationKind::Discord) {
         max.min(MAX_DISCORD_BYTES)
     } else { max };
@@ -184,13 +182,17 @@ fn build_payload_inner(kind: NotificationKind, destination: &str, title: &str, b
             put_email_body(&mut out, body, output_limit)?;
         }
         NotificationKind::PagerDuty => {
+            let dedup = match &dedup_text {
+                Some(text) => text.as_str(),
+                None => return Err(NotifyError::Invalid),
+            };
             put(&mut content_type, "application/json", 64)?;
             put(&mut out, "{\"routing_key\":\"", output_limit)?;
             put_json(&mut out, destination, output_limit)?;
             put(&mut out, "\",\"event_action\":\"", output_limit)?;
             put(&mut out, if firing { "trigger" } else { "resolve" }, output_limit)?;
             put(&mut out, "\",\"dedup_key\":\"", output_limit)?;
-            put_json(&mut out, &dedup_text, output_limit)?;
+            put_json(&mut out, dedup, output_limit)?;
             put(&mut out, "\",\"payload\":{\"summary\":\"", output_limit)?;
             put_json(&mut out, title, output_limit)?;
             put(&mut out, "\",\"source\":\"metrics_alert\",\"severity\":\"critical\",\"custom_details\":{\"body\":\"", output_limit)?;
@@ -198,11 +200,15 @@ fn build_payload_inner(kind: NotificationKind, destination: &str, title: &str, b
             put(&mut out, "\"}}}", output_limit)?;
         }
         NotificationKind::IncidentIo => {
+            let dedup = match &dedup_text {
+                Some(text) => text.as_str(),
+                None => return Err(NotifyError::Invalid),
+            };
             put(&mut content_type, "application/json", 64)?;
             put(&mut out, "{\"alert_key\":\"", output_limit)?;
             put_json(&mut out, destination, output_limit)?;
             put(&mut out, "\",\"deduplication_key\":\"", output_limit)?;
-            put_json(&mut out, &dedup_text, output_limit)?;
+            put_json(&mut out, dedup, output_limit)?;
             put(&mut out, "\",\"status\":\"", output_limit)?;
             put(&mut out, if firing { "firing" } else { "resolved" }, output_limit)?;
             put(&mut out, "\",\"title\":\"", output_limit)?;

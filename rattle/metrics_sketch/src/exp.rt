@@ -11,7 +11,7 @@ pub struct BucketRun {
     pub count: u64,
 }
 
-#[derive(Drop)]
+#[derive(Eq, PartialEq, Drop)]
 pub struct ExpHistogram {
     scale: i8,
     max_buckets: u16,
@@ -44,20 +44,44 @@ impl ExpHistogram {
         }
     }
 
-    pub fn count(&self) -> u64 { self.count_total }
-    pub fn scale(&self) -> i8 { self.scale }
-    pub fn max_buckets(&self) -> u16 { self.max_buckets }
-    pub fn zero_threshold(&self) -> Finite { self.zero_threshold }
-    pub fn zero_count(&self) -> u64 { self.zero_count }
-    pub fn positive(&self) -> &[BucketRun] { &self.positive }
-    pub fn negative(&self) -> &[BucketRun] { &self.negative }
-    pub fn positive_len(&self) -> usize { self.positive.len() }
-    pub fn negative_len(&self) -> usize { self.negative.len() }
+    pub fn count(&self) -> u64
+        ensures { result ≡ self.now.count_total }
+    { self.count_total }
+    pub fn scale(&self) -> i8
+        ensures { result ≡ self.now.scale }
+    { self.scale }
+    pub fn max_buckets(&self) -> u16
+        ensures { result ≡ self.now.max_buckets }
+    { self.max_buckets }
+    pub fn zero_threshold(&self) -> Finite
+        ensures { result ≡ self.now.zero_threshold }
+    { self.zero_threshold }
+    pub fn zero_count(&self) -> u64
+        ensures { result ≡ self.now.zero_count }
+    { self.zero_count }
+    pub fn positive(&self) -> &[BucketRun]
+        ensures { result.now ≡ self.now.positive }
+    { &self.positive }
+    pub fn negative(&self) -> &[BucketRun]
+        ensures { result.now ≡ self.now.negative }
+    { &self.negative }
+    pub fn positive_len(&self) -> usize
+        ensures { result ≡ length self.now.positive }
+    { self.positive.len() }
+    pub fn negative_len(&self) -> usize
+        ensures { result ≡ length self.now.negative }
+    { self.negative.len() }
     pub fn positive_run(&self, i: usize) -> Option<BucketRun> { Some(*self.positive.get(i)?) }
     pub fn negative_run(&self, i: usize) -> Option<BucketRun> { Some(*self.negative.get(i)?) }
-    pub fn sum(&self) -> Finite { self.sum }
-    pub fn min(&self) -> Option<Finite> { self.min }
-    pub fn max(&self) -> Option<Finite> { self.max }
+    pub fn sum(&self) -> Finite
+        ensures { result ≡ self.now.sum }
+    { self.sum }
+    pub fn min(&self) -> Option<Finite>
+        ensures { result ≡ self.now.min }
+    { self.min }
+    pub fn max(&self) -> Option<Finite>
+        ensures { result ≡ self.now.max }
+    { self.max }
     pub fn positive_count(&self) -> u64 { sum_runs(&self.positive) }
     pub fn negative_count(&self) -> u64 { sum_runs(&self.negative) }
 
@@ -71,20 +95,55 @@ impl ExpHistogram {
                 × (specs.mass positive.now + specs.mass negative.now + zero_count ≡ count_total)
         }
     {
+        if positive.len() > MAX_BUCKETS || negative.len() > MAX_BUCKETS { return None; }
+        Self::from_owned_runs(scale, max_buckets, zero_threshold, zero_count,
+            copy_runs(positive)?, copy_runs(negative)?, count_total, sum, min, max)
+    }
+
+    /// Import an already budgeted pair of vectors without an extra allocation.
+    pub fn from_owned_runs(
+        scale: i8, max_buckets: u16, zero_threshold: Finite, zero_count: u64,
+        positive: Vec<BucketRun>, negative: Vec<BucketRun>, count_total: u64,
+        sum: Finite, min: Option<Finite>, max: Option<Finite>,
+    ) -> Option<ExpHistogram>
+        ensures {
+            (h : _) → result ≡ Some h → (h.count_total ≡ count_total)
+                × (specs.mass positive + specs.mass negative + zero_count ≡ count_total)
+                × (h.scale ≡ scale) × (h.max_buckets ≡ max_buckets) × (h.zero_threshold ≡ zero_threshold)
+                × (h.zero_count ≡ zero_count) × (h.positive ≡ positive) × (h.negative ≡ negative)
+                × (h.sum ≡ sum) × (h.min ≡ min) × (h.max ≡ max)
+        }
+        ensures restores {
+            (h : types.exp-ExpHistogram) → specs.Importable h → h.scale ≡ scale → h.max_buckets ≡ max_buckets
+            → h.zero_threshold ≡ zero_threshold → h.zero_count ≡ zero_count
+            → h.positive ≡ positive → h.negative ≡ negative → h.count_total ≡ count_total
+            → h.sum ≡ sum → h.min ≡ min → h.max ≡ max → result ≡ Some h
+        }
+    {
         if scale < MIN_SCALE || scale > MAX_SCALE || max_buckets == 0 || max_buckets > MAX_BUCKETS as u16
             || positive.len() > max_buckets as usize || negative.len() > max_buckets as usize
             || zero_threshold.get() < MaybeNan::new(0.0) { return None; }
         if let (Some(lo), Some(hi)) = (min, max) { if lo.get() > hi.get() { return None; } }
-        let pos = validate(positive, scale)?;
-        let neg = validate(negative, scale)?;
+        let pos = validate(&positive, scale)?;
+        let neg = validate(&negative, scale)?;
         if pos.checked_add(neg)?.checked_add(zero_count)? != count_total { return None; }
         let boundary = zero_boundary(zero_threshold, scale);
-        for run in positive { if run.offset < boundary || !populated(run.offset, scale) { return None; } }
-        for run in negative { if run.offset < boundary || !populated(run.offset, scale) { return None; } }
+        if !retained(&positive, scale, boundary) || !retained(&negative, scale, boundary) { return None; }
         Some(ExpHistogram {
             scale, max_buckets, zero_threshold, zero_count, count_total, sum, min, max,
-            positive: copy_runs(positive)?, negative: copy_runs(negative)?,
+            positive, negative,
         })
+    }
+
+    /// Can this histogram be imported verbatim? No allocation or rebinning.
+    pub fn is_importable(&self) -> bool
+        ensures { result ≡ true → specs.Importable self.now }
+    {
+        if self.zero_threshold.get() < MaybeNan::new(0.0) { return false; }
+        if let (Some(lo), Some(hi)) = (self.min, self.max) { if lo.get() > hi.get() { return false; } }
+        let edge = zero_boundary(self.zero_threshold, self.scale);
+        validate(&self.positive, self.scale).is_some() && validate(&self.negative, self.scale).is_some()
+            && retained(&self.positive, self.scale, edge) && retained(&self.negative, self.scale, edge)
     }
 
     pub fn observe(&mut self, value: Finite, weight: u64) -> bool
@@ -311,8 +370,26 @@ fn copy_runs(xs: &[BucketRun]) -> Option<Vec<BucketRun>>
     Some(copy)
 }
 
+fn retained(xs: &[BucketRun], scale: i8, edge: i32) -> bool
+    ensures accepts { specs.Retained scale edge xs.now (length xs.now) → result ≡ true }
+    ensures checks { result ≡ true → specs.Retained scale edge xs.now (length xs.now) }
+{
+    let mut index = 0usize;
+    while index < xs.len() {
+        let run = read_run(xs, index);
+        if run.offset < edge || !populated(run.offset, scale) { return false; }
+        index += 1;
+    }
+    true
+}
+
 fn validate(xs: &[BucketRun], scale: i8) -> Option<u64>
     ensures { (total : ℕ) → result ≡ Some total → specs.Sorted xs.now (length xs.now) × (total ≡ specs.mass xs.now) }
+    ensures domain { (total : ℕ) → result ≡ Some total → specs.InDomain scale xs.now (length xs.now) }
+    ensures accepts {
+        specs.Sorted xs.now (length xs.now) → specs.InDomain scale xs.now (length xs.now)
+        → specs.mass xs.now < 2 ^ 64 → result ≡ Some (specs.mass xs.now)
+    }
 {
     let (lo, hi) = crate::mapping::bounds(scale);
     let mut previous = i32::MIN;

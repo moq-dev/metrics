@@ -1,17 +1,18 @@
 //! Bounded, canonical values shared by every metrics transport.
 
-use std::num::MaybeNan;
-
+ghost { from Rattle.metrics_core.specs use Text };
 ghost { from std.Option use none };
 
-pub const MAX_SCOPE_BYTES: usize = 4096;
-pub const MAX_SCOPE_PARTS: usize = 32;
+pub use metrics_core::{Finite, Scope, valid_text};
+pub use metrics_core::scope::{MAX_SCOPE_BYTES, MAX_SCOPE_PARTS};
+pub use metrics_sketch::{BucketRun, ExpHistogram};
+pub use metrics_sketch::exp::MAX_BUCKETS as MAX_HISTOGRAM_RUNS;
+
 pub const MAX_DICTIONARY_ENTRIES: usize = 4096;
 pub const MAX_LABELS: usize = 64;
 pub const MAX_LABEL_KEY_BYTES: usize = 128;
 pub const MAX_LABEL_VALUE_BYTES: usize = 256;
 pub const MAX_NAME_BYTES: usize = 256;
-pub const MAX_HISTOGRAM_RUNS: usize = 160;
 pub const MAX_FIELDS: usize = 64;
 pub const MAX_FIELD_BYTES: usize = 256;
 pub const MAX_BATCH_SAMPLES: usize = 1024;
@@ -32,62 +33,6 @@ pub enum WireError {
 }
 
 #[derive(Eq, PartialEq, Drop)]
-pub struct Scope {
-    pub text: String,
-}
-
-impl Scope {
-    pub fn parse(text: &str) -> Result<Scope, WireError> {
-        if text.is_empty() || text.len() > MAX_SCOPE_BYTES { return Err(WireError::Invalid); }
-        let bytes = text.as_bytes();
-        let mut segment_len = 0usize;
-        let mut first = 0u8;
-        let mut second = 0u8;
-        let mut overflow_match = true;
-        let mut segments = 1usize;
-        let mut escaping = false;
-        for byte in bytes {
-            if byte.is_ascii_control() { return Err(WireError::Invalid); }
-            if escaping {
-                if *byte != b'/' && *byte != b'\\' { return Err(WireError::Invalid); }
-                segment_len = segment_len.checked_add(1).ok_or(WireError::Overflow)?;
-                escaping = false;
-            } else if *byte == b'\\' {
-                escaping = true;
-                overflow_match = false;
-            } else if *byte == b'/' {
-                if segment_forbidden(segment_len, first, second, overflow_match) { return Err(WireError::Invalid); }
-                segments = segments.checked_add(1).ok_or(WireError::Overflow)?;
-                if segments > MAX_SCOPE_PARTS { return Err(WireError::Limit); }
-                segment_len = 0;
-                first = 0;
-                second = 0;
-                overflow_match = true;
-            } else {
-                if segment_len == 0 { first = *byte; }
-                if segment_len == 1 { second = *byte; }
-                overflow_match = overflow_match && overflow_byte(segment_len) == *byte;
-                segment_len = segment_len.checked_add(1).ok_or(WireError::Overflow)?;
-            }
-        }
-        if escaping || segment_len == 0 || segment_forbidden(segment_len, first, second, overflow_match) { return Err(WireError::Invalid); }
-        let mut out = String::new();
-        if out.try_push_str(text).is_err() { return Err(WireError::Allocation); }
-        Ok(Scope { text: out })
-    }
-}
-
-fn overflow_byte(index: usize) -> u8 {
-    match index { 0 => b'.', 1 => b'o', 2 => b'v', 3 => b'e', 4 => b'r', 5 => b'f', 6 => b'l', 7 => b'o', 8 => b'w', _ => 0 }
-}
-
-fn segment_forbidden(length: usize, first: u8, second: u8, overflow_match: bool) -> bool {
-    length == 0 || (length == 1 && (first == b'.' || first == b'*')) ||
-        (length == 2 && ((first == b'.' && second == b'.') || (first == b'*' && second == b'*'))) ||
-        (length == 9 && first == b'.' && overflow_match)
-}
-
-#[derive(Eq, PartialEq, Drop)]
 pub struct Label {
     pub key: String,
     pub value: String,
@@ -104,12 +49,18 @@ impl Label {
         Ok(Label { key: own_key, value: own_value })
     }
 
-    fn validate(&self) -> Result<(), WireError> {
+    fn validate(&self) -> Result<(), WireError>
+        ensures checks { result ≡ Ok tt → Text self.now.key 128 × Text self.now.value 256 }
+        ensures accepts { Text self.now.key 128 → Text self.now.value 256 → result ≡ Ok tt }
+    {
         validate_label_text(&self.key, &self.value)
     }
 }
 
-pub fn validate_label_text(key: &str, value: &str) -> Result<(), WireError> {
+pub fn validate_label_text(key: &str, value: &str) -> Result<(), WireError>
+    ensures checks { result ≡ Ok tt → Text key.now 128 × Text value.now 256 }
+    ensures accepts { Text key.now 128 → Text value.now 256 → result ≡ Ok tt }
+{
     if !valid_text(key, MAX_LABEL_KEY_BYTES) || !valid_text(value, MAX_LABEL_VALUE_BYTES) {
         Err(WireError::Invalid)
     } else {
@@ -117,8 +68,11 @@ pub fn validate_label_text(key: &str, value: &str) -> Result<(), WireError> {
     }
 }
 
-pub fn valid_text(text: &str, max: usize) -> bool {
-    !text.is_empty() && text.len() <= max && !text.chars().any(|it| it.is_control())
+fn parse_scope(text: &str) -> Result<Scope, WireError> {
+    if text.len() > MAX_SCOPE_BYTES { return Err(WireError::Limit); }
+    let mut own = String::new();
+    own.try_push_str(text).map_err(|_| WireError::Allocation)?;
+    Scope::from_string(own).ok_or(WireError::Invalid)
 }
 
 fn own_name(name: &str) -> Result<String, WireError> {
@@ -135,7 +89,11 @@ pub struct Labels {
 }
 
 impl Labels {
-    pub fn new(pairs: Vec<Label>) -> Result<Labels, WireError> {
+    pub fn new(pairs: Vec<Label>) -> Result<Labels, WireError>
+        ensures accepts {
+            (ls : types.model-Labels) → ls.pairs ≡ pairs → length pairs ≤ 64 → specs.Canonical none pairs → result ≡ Ok ls
+        }
+    {
         if pairs.len() > MAX_LABELS { return Err(WireError::Limit); }
         let labels = Labels { pairs };
         labels.validate()?;
@@ -160,7 +118,10 @@ impl Labels {
         self.pairs.try_push(carried).map_err(|_| WireError::Allocation)
     }
 
-    pub fn validate(&self) -> Result<(), WireError> {
+    pub fn validate(&self) -> Result<(), WireError>
+        ensures checks { result ≡ Ok tt → (length self.now.pairs ≤ 64) × specs.Canonical none self.now.pairs }
+        ensures accepts { length self.now.pairs ≤ 64 → specs.Canonical none self.now.pairs → result ≡ Ok tt }
+    {
         if self.pairs.len() > MAX_LABELS { return Err(WireError::Limit); }
         let mut previous: Option<&str> = None;
         for pair in &self.pairs {
@@ -171,31 +132,6 @@ impl Labels {
             previous = Some(pair.key.as_str());
         }
         Ok(())
-    }
-}
-
-/// A finite `f64`, kept as its bits so that equality and round trips are exact.
-#[derive(Copy, Clone, Eq, PartialEq, Drop)]
-pub struct Finite(pub(crate) u64);
-
-impl Finite {
-    pub fn new(value: MaybeNan<f64>) -> Result<Finite, WireError>
-        ensures accepts { (made : types.model-Finite) → specs.IsFinite made.field-0 → value ≡ specs.number made.field-0 → result ≡ Ok made }
-        ensures checks { (made : types.model-Finite) → result ≡ Ok made → specs.IsFinite made.field-0 × (value ≡ specs.number made.field-0) }
-    {
-        if value.is_nan() || value == MaybeNan::new(f64::INFINITY) || value == MaybeNan::new(f64::NEG_INFINITY) {
-            return Err(WireError::NonFinite);
-        }
-        Ok(Finite(value.to_bits()))
-    }
-
-    pub fn get(&self) -> MaybeNan<f64> { MaybeNan::new(f64::from_bits(self.0)) }
-
-    pub fn validate(&self) -> Result<(), WireError>
-        ensures accepts { specs.IsFinite self.now.field-0 → result ≡ Ok tt }
-        ensures checks { result ≡ Ok tt → specs.IsFinite self.now.field-0 }
-    {
-        Finite::new(MaybeNan::new(f64::from_bits(self.0))).map(|_| ())
     }
 }
 
@@ -215,114 +151,6 @@ pub enum CounterValue {
 pub enum GaugeValue {
     Integer(i64),
     Float(Finite),
-}
-
-#[derive(Copy, Clone, Eq, PartialEq, Drop)]
-pub struct BucketRun {
-    pub offset: i32,
-    pub count: u64,
-}
-
-#[derive(Eq, PartialEq, Drop)]
-pub struct ExpHistogram {
-    pub scale: i8,
-    pub zero_threshold: Finite,
-    pub zero_count: u64,
-    pub(crate) count: u64,
-    pub sum: Finite,
-    pub min: Option<Finite>,
-    pub max: Option<Finite>,
-    pub(crate) positive: Vec<BucketRun>,
-    pub(crate) negative: Vec<BucketRun>,
-}
-
-impl ExpHistogram {
-    pub fn count(&self) -> u64 { self.count }
-
-    /// The runs above zero, for other crates of Rattle.
-    pub fn positive(&self) -> &[BucketRun] { &self.positive }
-
-    /// The runs below zero, for other crates of Rattle.
-    pub fn negative(&self) -> &[BucketRun] { &self.negative }
-
-    /// A histogram with no bucket runs yet, whose count is that of its zero bucket.
-    pub fn new(
-        scale: i8,
-        zero_threshold: Finite,
-        zero_count: u64,
-        sum: Finite,
-        min: Option<Finite>,
-        max: Option<Finite>,
-    ) -> Result<ExpHistogram, WireError> {
-        let histogram = ExpHistogram { scale, zero_threshold, zero_count, count: zero_count, sum, min, max, positive: Vec::new(), negative: Vec::new() };
-        histogram.validate()?;
-        Ok(histogram)
-    }
-
-    /// Adds a run above all earlier ones and its count to the total. An error leaves the histogram unchanged.
-    pub fn push_positive(&mut self, offset: i32, count: u64) -> Result<(), WireError> {
-        self.count = push_run(&mut self.positive, self.count, offset, count)?;
-        Ok(())
-    }
-
-    /// As `push_positive`, for observations below zero.
-    pub fn push_negative(&mut self, offset: i32, count: u64) -> Result<(), WireError> {
-        self.count = push_run(&mut self.negative, self.count, offset, count)?;
-        Ok(())
-    }
-
-    pub fn validate(&self) -> Result<(), WireError>
-        ensures accepts { specs.IsHistogram self.now → result ≡ Ok tt }
-        ensures checks { result ≡ Ok tt → specs.IsHistogram self.now }
-    {
-        self.zero_threshold.validate()?;
-        self.sum.validate()?;
-        if let Some(value) = self.min { value.validate()?; }
-        if let Some(value) = self.max { value.validate()?; }
-        if self.scale < -4 || self.scale > 20 || MaybeNan::new(f64::from_bits(self.zero_threshold.0)) < MaybeNan::new(0.0) {
-            return Err(WireError::Invalid);
-        }
-        if let (Some(min), Some(max)) = (self.min, self.max) {
-            if MaybeNan::new(f64::from_bits(min.0)) > MaybeNan::new(f64::from_bits(max.0)) {
-                return Err(WireError::Invalid);
-            }
-        }
-        if self.positive.len() > MAX_HISTOGRAM_RUNS || self.negative.len() > MAX_HISTOGRAM_RUNS {
-            return Err(WireError::Limit);
-        }
-        let total = check_runs(&self.positive, self.zero_count)?;
-        let total = check_runs(&self.negative, total)?;
-        if total != self.count { return Err(WireError::Invalid); }
-        Ok(())
-    }
-}
-
-/// Refuses runs that a canonical histogram can't have, and otherwise adds their counts to `total`.
-fn check_runs(runs: &[BucketRun], mut total: u64) -> Result<u64, WireError>
-    ensures accepts { specs.AreRuns none runs.now → total + specs.total runs.now < 2 ^ 64 → result ≡ Ok (total + specs.total runs.now) }
-    ensures checks { (sum : ℕ) → result ≡ Ok sum → specs.AreRuns none runs.now × (sum ≡ total + specs.total runs.now) }
-{
-    let mut previous: Option<i32> = None;
-    for run in runs {
-        if let Some(offset) = previous {
-            if run.offset <= offset { return Err(WireError::NonCanonical); }
-        }
-        if run.count == 0 { return Err(WireError::NonCanonical); }
-        total = total.checked_add(run.count).ok_or(WireError::Overflow)?;
-        previous = Some(run.offset);
-    }
-    Ok(total)
-}
-
-fn push_run(runs: &mut Vec<BucketRun>, total: u64, offset: i32, count: u64) -> Result<u64, WireError> {
-    if runs.len() >= MAX_HISTOGRAM_RUNS { return Err(WireError::Limit); }
-    if count == 0 { return Err(WireError::NonCanonical); }
-    if let Some(last) = runs.last() {
-        if offset <= last.offset { return Err(WireError::NonCanonical); }
-    }
-    let total = total.checked_add(count).ok_or(WireError::Overflow)?;
-    runs.try_push(BucketRun { offset, count }).map_err(|_| WireError::Allocation)?;
-    Ok(total)
 }
 
 #[derive(Eq, PartialEq, Drop)]
@@ -355,27 +183,66 @@ impl MetricSample {
         temporality: Temporality,
         value: SampleValue,
     ) -> Result<MetricSample, WireError> {
-        let sample = MetricSample { timestamp_ms, scope: Scope::parse(scope)?, name: own_name(name)?, labels, temporality, value };
+        let sample = MetricSample { timestamp_ms, scope: parse_scope(scope)?, name: own_name(name)?, labels, temporality, value };
         sample.validate()?;
         Ok(sample)
     }
 
     pub fn validate(&self) -> Result<(), WireError> {
-        Scope::parse(&self.scope.text)?;
         if !valid_text(&self.name, MAX_NAME_BYTES) { return Err(WireError::Invalid); }
         self.labels.validate()?;
-        match &self.value {
-            SampleValue::Counter(CounterValue::Float(value)) => value.validate()?,
-            SampleValue::Gauge(GaugeValue::Float(value)) => value.validate()?,
-            SampleValue::Histogram(histogram) => histogram.validate()?,
-            _ => (),
+        self.temporality.check(self.timestamp_ms)
+    }
+}
+
+impl Temporality {
+    pub(crate) fn check(&self, timestamp_ms: u64) -> Result<(), WireError>
+        ensures accepts { specs.AtTime self.now timestamp_ms → result ≡ Ok tt }
+        ensures checks { result ≡ Ok tt → specs.AtTime self.now timestamp_ms }
+    {
+        match self {
+            Temporality::Cumulative { start_ms: Some(start) } if *start > timestamp_ms => Err(WireError::Invalid),
+            Temporality::Delta { window_ms: 0 } => Err(WireError::Invalid),
+            _ => Ok(()),
         }
-        match self.temporality {
-            Temporality::Cumulative { start_ms: Some(start_ms) } if start_ms > self.timestamp_ms => return Err(WireError::Invalid),
-            Temporality::Delta { window_ms } if window_ms == 0 => return Err(WireError::Invalid),
-            _ => (),
-        }
-        Ok(())
+    }
+}
+
+#[derive(Eq, PartialEq, Drop)]
+pub struct SamplePoint {
+    pub timestamp_ms: u64,
+    pub value: SampleValue,
+}
+
+/// A series keeps its position at first use. Markers and changes of value kind stay in order.
+#[derive(Eq, PartialEq, Drop)]
+pub struct SeriesGroup {
+    pub scope: Scope,
+    pub name: String,
+    pub labels: Labels,
+    pub temporality: Temporality,
+    pub points: Vec<SamplePoint>,
+}
+
+fn same_time(a: Temporality, b: Temporality) -> bool
+    ensures equal { result ≡ true → a ≡ b }
+    ensures distinct { result ≡ false → ¬ (a ≡ b) }
+{ a == b }
+
+fn same_labels(a: &Labels, b: &Labels) -> bool
+    ensures equal { result ≡ true → a.now ≡ b.now }
+    ensures distinct { result ≡ false → ¬ (a.now ≡ b.now) }
+{ *a == *b }
+
+impl SeriesGroup {
+    pub(crate) fn matches(&self, scope: &Scope, name: &str, labels: &Labels, temporality: Temporality) -> bool
+        ensures equal { result ≡ true → (scope.now, name.now, labels.now, temporality) ≡ specs.key self.now }
+        ensures distinct { result ≡ false → ¬ ((scope.now, name.now, labels.now, temporality) ≡ specs.key self.now) }
+    {
+        if !same_time(self.temporality, temporality) { return false; }
+        if self.name.as_str() != name { return false; }
+        if self.scope.as_str() != scope.as_str() { return false; }
+        same_labels(&self.labels, labels)
     }
 }
 
@@ -419,7 +286,7 @@ impl Event {
 
     pub fn new(seq: u64, timestamp_ms: u64, scope: &str, kind: &str, labels: Labels) -> Result<Event, WireError> {
         labels.validate()?;
-        Ok(Event { seq, timestamp_ms, scope: Scope::parse(scope)?, kind: own_name(kind)?, labels, fields: Vec::new() })
+        Ok(Event { seq, timestamp_ms, scope: parse_scope(scope)?, kind: own_name(kind)?, labels, fields: Vec::new() })
     }
 
     /// Adds a field after the earlier ones. An error leaves the event unchanged.
@@ -429,7 +296,6 @@ impl Event {
     }
 
     pub fn validate(&self) -> Result<(), WireError> {
-        Scope::parse(&self.scope.text)?;
         if !valid_text(&self.kind, MAX_NAME_BYTES) || self.fields.len() > MAX_FIELDS {
             return Err(WireError::Invalid);
         }

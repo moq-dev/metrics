@@ -27,14 +27,14 @@ fn full_batch() -> Result<Batch, WireError> {
     let counter = SampleValue::Counter(CounterValue::Integer(9_007_199_254_740_993));
     batch.push_sample(MetricSample::new(1_700_000_000_000, "tenant/service", "requests_total", labels, started, counter)?)?;
 
-    let half = Finite::new(MaybeNan::new(0.5))?;
+    let half = Finite::new(MaybeNan::new(0.5)).ok_or(WireError::NonFinite)?;
     let gauge = SampleValue::Gauge(GaugeValue::Float(half));
     batch.push_sample(MetricSample::new(10, "tenant/service", "load", Labels::empty(), Temporality::Delta { window_ms: 5 }, gauge)?)?;
 
-    let mut histogram = ExpHistogram::new(2, half, 1, half, Some(half), None)?;
-    histogram.push_positive(i32::MIN, 1)?;
-    histogram.push_positive(i32::MAX, 2)?;
-    histogram.push_negative(-2, 3)?;
+    let positive = [BucketRun { offset: -3, count: 1 }, BucketRun { offset: 4095, count: 2 }];
+    let negative = [BucketRun { offset: -2, count: 3 }];
+    let histogram = ExpHistogram::from_runs(2, 160, half, 1, &positive, &negative, 7, half, Some(half), None)
+        .ok_or(WireError::Invalid)?;
     let unknown = Temporality::Cumulative { start_ms: None };
     batch.push_sample(MetricSample::new(9, "tenant/service", "latency", Labels::empty(), unknown, SampleValue::Histogram(histogram))?)?;
     batch.push_sample(MetricSample::new(12, "tenant/service", "ended", Labels::empty(), unknown, SampleValue::EndOfSeries)?)?;
@@ -45,17 +45,27 @@ fn full_batch() -> Result<Batch, WireError> {
     Ok(batch)
 }
 
+/// Compose the public MIR contracts on an arbitrary batch. None means
+/// encoding failed. Once it succeeds, only allocation can prevent equality.
+fn round_trip(batch: &Batch) -> Option<Result<Batch, WireError>>
+    ensures inverse {
+        (r : _) → result ≡ Some r → (r ≡ Ok batch.now) ⊎ (r ≡ Err types.model-WireError.Allocation)
+    }
+{
+    let encoded = batch.encode().ok()?;
+    Some(Batch::decode(&encoded))
+}
+
 /// Whether the full batch survives a round trip and reads back by index. Otherwise 0, and else what `data` decodes to.
 pub fn wire_cases(data: &[u8]) -> u64 {
     let Ok(batch) = full_batch() else { return 0 };
-    let Ok(encoded) = batch.encode() else { return 0 };
-    let Ok(decoded) = Batch::decode(&encoded) else { return 0 };
+    let Some(Ok(decoded)) = round_trip(&batch) else { return 0 };
     if decoded != batch { return 0 }
     if decoded.sample_label_key(0, 0) != Some("method") || decoded.sample_label_value(0, 1) != Some("200") { return 0 }
     if decoded.sample_kind(3) != Some(SampleKind::EndOfSeries) || decoded.sample_kind(4).is_some() { return 0 }
     let Some(histogram) = decoded.sample_histogram(2) else { return 0 };
     if histogram.count != 7 || histogram.positive_runs != 2 { return 0 }
-    if decoded.sample_positive_run(2, 1) != Some(BucketRun { offset: i32::MAX, count: 2 }) { return 0 }
+    if decoded.sample_positive_run(2, 1) != Some(BucketRun { offset: 4095, count: 2 }) { return 0 }
     if decoded.event_field_value(0, 0) != Some("ok") || decoded.event_field_key(0, 1).is_some() { return 0 }
     match Batch::decode(data) {
         Ok(decoded) => decoded.batch_id() | 1,
@@ -78,5 +88,5 @@ pub fn finite_case(data: &[u8]) -> u64 {
         Some(3) => 0x7ff8_0000_0000_0000,
         Some(_) => 4,
     };
-    Finite::new(MaybeNan::new(f64::from_bits(bits))).is_ok() as u64
+    Finite::new(MaybeNan::new(f64::from_bits(bits))).is_some() as u64
 }

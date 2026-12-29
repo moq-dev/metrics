@@ -24,10 +24,6 @@ Non-goals: proving the theorem-level conservation and memory-bound invariants (o
   - Preserve `#![never_panics]`, `#![total]`, and `specs/Allows.antt` fallible-allocation freedom across the crate.
   - Verify against PR #9's 24-seed hostile traffic and counting-allocator harness plus a noisy-neighbor multi-tenant overflow stress test (proving tenant A flooding prefixes cannot cause tenant B's Delta samples to drop), benchmark RSS at 10,000 active leaf broadcasts, and test `IngestDelta` delivery (including `EventStored`, overflow series updates, `lagged` overflow handling) and `first_child`/`first_series`/`first_overflow` traversal across Rust, WasmGC, and LLVM wasm32.
 
-## Required
-
-- [Rewrite metrics_wire on wire v3 (series-grouped) with proven end-to-end round-trip](/quest/m0/wire-v3-series-grouped-codec.md) - supplies v3 `Batch` and unified `metrics_sketch::ExpHistogram`
-
 ## Related
 
 - [Prove Delta conservation, no-fake-increase, and memory bounds for metrics_ring](/quest/m1/ring-conservation-and-bounds-proofs.md) - proves conservation and memory theorems over this reshaped `HotRing`

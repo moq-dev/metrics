@@ -1,25 +1,41 @@
 pub const MAX_SCOPE_BYTES: usize = 4096;
 pub const MAX_SCOPE_PARTS: usize = 32;
 
-pub fn valid_text(text: &str, max: usize) -> bool {
-    !text.is_empty() && text.len() <= max && !text.chars().any(|c| c.is_control())
+pub fn valid_text(text: &str, max: usize) -> bool
+    ensures accepts { specs.Text text.now max → result ≡ true }
+    ensures checks { result ≡ true → specs.Text text.now max }
+{
+    if text.is_empty() || text.len() > max { return false; }
+    // In a valid str the byte following C2 is always a continuation byte.
+    let mut c2 = false;
+    for byte in text.as_bytes() {
+        if *byte < 32 || *byte == 127 || (c2 && *byte < 160) { return false; }
+        c2 = *byte == 194;
+    }
+    true
 }
 
-fn forbidden(segment: &[u8]) -> bool {
+fn forbidden(segment: &[u8]) -> bool
+    ensures { result ≡ specs.reserved segment.now }
+{
     segment.is_empty() || segment == b"." || segment == b".." || segment == b".overflow"
         || segment == b"*" || segment == b"**"
 }
 
 // Neither legal escape decodes to a byte in a reserved name. Compare the
 // original segment slices and count only unescaped separators.
-fn depth(text: &str) -> Option<usize> {
+fn depth(text: &str) -> Option<usize>
+    ensures checks { (n : ℕ) → result ≡ Some n → specs.ValidScope text.now }
+    ensures accepts { specs.ValidScope text.now → (n : ℕ) × (result ≡ Some n) }
+{
     if !valid_text(text, MAX_SCOPE_BYTES) { return None; }
     let bytes = text.as_bytes();
     let mut start = 0usize;
     let mut parts = 1usize;
     let mut escaped = false;
-    for index in 0..bytes.len() {
-        let byte = bytes[index];
+    let mut index = 0usize;
+    for item in bytes {
+        let byte = *item;
         if escaped {
             if byte != b'/' && byte != b'\\' { return None; }
             escaped = false;
@@ -30,12 +46,16 @@ fn depth(text: &str) -> Option<usize> {
             parts += 1;
             start = index + 1;
         }
+        index += 1;
     }
     if escaped || forbidden(bytes.get(start..)?) { None } else { Some(parts) }
 }
 
 #[derive(Eq, PartialEq, Drop)]
-pub struct Scope { text: String }
+pub struct Scope {
+    text: String,
+    ghost valid: { specs.ValidScope text },
+}
 
 impl Scope {
     pub fn parse(text: &str) -> Option<Scope> {
@@ -45,7 +65,19 @@ impl Scope {
         Some(Scope { text: owned })
     }
 
-    pub fn as_str(&self) -> &str { self.text.as_str() }
+    /// Validate a string that the caller has already allocated.
+    pub fn from_string(text: String) -> Option<Scope>
+        ensures { (scope : _) → result ≡ Some scope → scope.text ≡ text }
+        ensures restores { (scope : types.scope-Scope) → scope.text ≡ text → specs.ValidScope text → result ≡ Some scope }
+    {
+        depth(&text)?;
+        Some(Scope { text })
+    }
+
+    pub fn as_str(&self) -> &str
+        ensures { result.now ≡ self.now.text }
+        ensures valid { specs.ValidScope result.now }
+    { self.text.as_str() }
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]

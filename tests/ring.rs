@@ -56,12 +56,34 @@ fn labels(pairs: &[(&str, &str)]) -> Labels {
 }
 
 fn histogram(scale: i8, zeros: u64, sum: f64, runs: &[(i32, u64)]) -> ExpHistogram {
-    let mut out =
-        ExpHistogram::new(scale, finite(0.0), zeros, finite(sum), None, None).expect("histogram");
-    for (offset, count) in runs {
-        out.push_positive(*offset, *count).expect("run");
-    }
-    out
+    with_threshold(scale, 0.0, zeros, sum, runs)
+}
+
+fn with_threshold(
+    scale: i8,
+    threshold: f64,
+    zeros: u64,
+    sum: f64,
+    runs: &[(i32, u64)],
+) -> ExpHistogram {
+    let positive: Vec<_> = runs
+        .iter()
+        .map(|&(offset, count)| BucketRun { offset, count })
+        .collect();
+    let total = positive.iter().fold(zeros, |n, run| n + run.count);
+    ExpHistogram::from_runs(
+        scale,
+        160,
+        finite(threshold),
+        zeros,
+        &positive,
+        &[],
+        total,
+        finite(sum),
+        None,
+        None,
+    )
+    .expect("histogram")
 }
 
 /// A ring and an emitter that numbers its batches.
@@ -348,6 +370,81 @@ fn cumulative_streams_count_only_what_is_new() {
             expected.iter().map(|point| point.1).sum::<u64>()
         );
     }
+}
+
+#[test]
+fn cumulative_resets_are_merged_across_wire_groups() {
+    use PointKind::*;
+    for verified in [false, true] {
+        let mut f = Fixture::new(wide());
+        if verified {
+            f.source = Source::new(1, labels(&[("node", "verified")]));
+        }
+        let mut batch = f.batch();
+        for (time, temporality, value) in [
+            (10, UNKNOWN, 100),
+            (20, since(NOW + 15), 5),
+            (30, UNKNOWN, 110),
+        ] {
+            let peer = if verified && time == 20 {
+                labels(&[("node", "peer")])
+            } else {
+                Labels::empty()
+            };
+            let sample = MetricSample::new(NOW + time, "a", "n", peer, temporality, integer(value));
+            batch.push_sample(sample.unwrap()).unwrap();
+        }
+        let report = f.ring.ingest(NOW + 30, &f.source, &batch);
+        let key = f.only("a", false, "n");
+        assert_eq!((report.stored, report.dropped), (3, 0));
+        assert_eq!(f.counted(key), [(Baseline, 0), (Reset, 5), (Increase, 105)]);
+        assert_eq!(f.total(key), 110);
+    }
+}
+
+#[test]
+fn merging_groups_respects_first_use_ties_and_order_within_a_group() {
+    use PointKind::*;
+    let mut f = Fixture::new(narrow(1, 1, 1));
+    let mut batch = f.batch();
+    for (name, time, temporality, value) in [
+        ("first", 30, UNKNOWN, 100),
+        ("other", 10, UNKNOWN, 200), // Earlier, but the first series gets the slot.
+        ("first", 30, since(NOW + 15), 110), // Tie goes to the first group.
+        ("first", 20, UNKNOWN, 90),  // Late within that group.
+    ] {
+        let sample = MetricSample::new(
+            NOW + time,
+            "a",
+            name,
+            Labels::empty(),
+            temporality,
+            integer(value),
+        );
+        batch.push_sample(sample.unwrap()).unwrap();
+    }
+    let report = f.ring.ingest(NOW + 30, &f.source, &batch);
+    assert_eq!((report.stored, report.dropped), (2, 2));
+    assert_eq!(f.ring.stats().late_dropped, 1);
+    assert_eq!(f.ring.stats().cardinality_dropped, 1);
+    assert_eq!(
+        f.counted(f.only("a", false, "first")),
+        [(Baseline, 0), (Increase, 10)]
+    );
+}
+
+#[test]
+fn a_full_batch_of_restarts_counts_each_lifetime_once() {
+    let mut f = Fixture::new(wide().with_storage(8, 1024).unwrap());
+    let mut batch = f.batch();
+    for at in (NOW..NOW + 1024).rev() {
+        let sample = MetricSample::new(at, "a", "n", Labels::empty(), since(at), integer(1));
+        batch.push_sample(sample.unwrap()).unwrap();
+    }
+    let report = f.ring.ingest(NOW + 1024, &f.source, &batch);
+    assert_eq!((report.stored, report.dropped), (1024, 0));
+    assert_eq!(f.ring.stats().resets, 1023);
+    assert_eq!(f.total(f.only("a", false, "n")), 1024);
 }
 
 #[test]
@@ -859,8 +956,7 @@ fn a_rounded_zero_threshold_does_not_reset_a_cumulative_histogram() {
     for (scale, offset, threshold) in [(1, -28, edge), (0, -1075, f64::from_bits(1))] {
         let mut f = Fixture::new(wide());
         let old = histogram(scale, 0, threshold, &[(offset, 3)]);
-        let new =
-            ExpHistogram::new(scale, finite(threshold), 4, finite(threshold), None, None).unwrap();
+        let new = with_threshold(scale, threshold, 4, threshold, &[]);
         for value in [old, new] {
             assert_eq!(
                 f.send(NOW, "a", "h", &[], since(1), SampleValue::Histogram(value))
@@ -881,7 +977,7 @@ fn a_wider_zero_bucket_takes_the_buckets_below_it() {
     f.delta("a/first", "n", 1);
     let fine = histogram(0, 1, 1.0, &[(-4, 2), (-1, 3), (3, 4)]);
     // A threshold of 1 lies at the top of bucket -1, which holds up to 1.
-    let zeros = ExpHistogram::new(0, finite(1.0), 5, finite(1.0), None, None).unwrap();
+    let zeros = with_threshold(0, 1.0, 5, 1.0, &[]);
     for value in [fine, zeros] {
         f.send(NOW, "a/x", "h", &[], DELTA, SampleValue::Histogram(value));
     }
@@ -894,19 +990,12 @@ fn a_wider_zero_bucket_takes_the_buckets_below_it() {
     );
     // The same holds between two snapshots of a cumulative stream.
     let snapshots = [
-        ExpHistogram::new(0, finite(0.0), 1, finite(1.0), None, None).map(|mut value| {
-            value.push_positive(-1, 3).unwrap();
-            value.push_positive(3, 4).unwrap();
-            value
-        }),
-        ExpHistogram::new(0, finite(1.0), 6, finite(2.0), None, None).map(|mut value| {
-            value.push_positive(3, 5).unwrap();
-            value
-        }),
+        histogram(0, 1, 1.0, &[(-1, 3), (3, 4)]),
+        with_threshold(0, 1.0, 6, 2.0, &[(3, 5)]),
     ];
     let mut f = Fixture::new(wide());
     for value in snapshots {
-        let value = SampleValue::Histogram(value.unwrap());
+        let value = SampleValue::Histogram(value);
         assert_eq!(f.send(NOW, "a", "h", &[], since(1), value).stored, 1);
     }
     let key = f.only("a", false, "h");
@@ -1024,7 +1113,7 @@ fn no_traffic_breaks_a_bound_or_loses_a_delta() {
                 }
                 5 => {
                     let mut offsets: Vec<i32> = (0..random.below(60))
-                        .map(|_| random.0 as i32 ^ random.below(1 << 31) as i32)
+                        .map(|_| random.below(1 << 31) as i32 - (1 << 30))
                         .collect();
                     offsets.sort();
                     offsets.dedup();

@@ -1,5 +1,6 @@
 -- The bytes that `codec.rt` writes for each value.
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Int use signed
 from RattleIntegers.Integer use negsuc, pos, ℤ
 from native.Bool use ltb
 from native.List use drop, length
@@ -27,46 +28,10 @@ zigzag (negsuc n) = n * 2 + 1
 unfoldable pub framed : List ℕ → List ℕ
 framed bytes = varint (length bytes) ++ bytes
 
--- How far `now` is from `then`, and whether it is behind.
-abbrev pub behind : (then now : ℕ) → ℕ
-behind then now = cond (ltb now then) 1 0
+-- Interpret a modular difference as the signed number with those bits.
+abbrev pub delta : (last now : ℕ) → ℤ
+delta last now = signed 64 ((now + 2 ^ 64 - last) % 2 ^ 64)
 
-abbrev pub apart : (then now : ℕ) → ℕ
-apart then now = cond (ltb now then) (then - now) (now - then)
-
--- A timestamp after `last`. With the one before that, it is told by how far it is from where the last step would lead
--- again: that is `now + earlier - 2 * last`, which has one sign and no negative zero. One too far for 64 bits is told
--- whole, and the next can't lean on a step.
-unfoldable pub moment : (earlier : Option ℕ) (last now : ℕ) → List ℕ
-moment none last now = 1 ∷ behind last now ∷ varint (apart last now)
-moment (some earlier) last now =
-    cond (ltb (apart (last + last) (now + earlier)) (2 ^ 64))
-      (0 ∷ behind (last + last) (now + earlier) ∷ varint (apart (last + last) (now + earlier)))
-      (2 ∷ varint now)
-
--- What comes before `now` for the one after it.
-unfoldable pub kept : (earlier : Option ℕ) (last now : ℕ) → Option ℕ
-kept none last now = some last
-kept (some earlier) last now = cond (ltb (apart (last + last) (now + earlier)) (2 ^ 64)) (some last) none
-
-unfoldable pub later : (earlier : Option ℕ) (last : ℕ) → List ℕ → List ℕ
-later _ _ [] = []
-later earlier last (now ∷ rest) = moment earlier last now ++ later (kept earlier last now) now rest
-
--- `end` is `magnitude` away from `start`, on the side that `negative` says.
-abbrev pub Moves : (negative : Bool) (magnitude start end : ℕ) → Type 0
-Moves false magnitude start end = end ≡ start + magnitude
-Moves true magnitude start end = start ≡ end + magnitude
-
--- The step from `earlier` to `last` as the codec keeps it.
-unfoldable pub IsStep : (stepped negative : Bool) (magnitude last : ℕ) (earlier : Option ℕ) → Type 0
-IsStep stepped negative magnitude last none = stepped ≡ false
-IsStep stepped negative magnitude last (some earlier) = (stepped ≡ true) × Moves negative magnitude earlier last
-
-unfoldable pub timestamps : List ℕ → List ℕ
-timestamps [] = []
-timestamps (first ∷ rest) = varint first ++ later none first rest
-
-unfoldable pub AreTimes : List ℕ → Type 0
-AreTimes [] = Unit {0}
-AreTimes (time ∷ rest) = time < 2 ^ 64 × AreTimes rest
+abbrev pub time : Option ℕ → ℕ → List ℕ
+time none now = varint now
+time (some last) now = varint (zigzag (delta last now))

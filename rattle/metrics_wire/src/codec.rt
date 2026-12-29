@@ -2,31 +2,66 @@
 
 use crate::batch::Batch;
 use crate::model::*;
-use std::num::MaybeNan;
+use crate::dictionary::Dictionary;
 
 ghost { from Rattle.core.specs.Numbers.Int use Fits };
 ghost { from Rattle.core.specs.Text.Utf8 use IsUtf8 };
-ghost { from native.List use drop };
-ghost { from std.List use map };
-ghost { from std.Option use none };
+ghost { from native.List use drop, get_elem? };
+ghost { from Rattle.metrics_sketch.types use exp-BucketRun as BucketRun, exp-ExpHistogram as ExpHistogram };
+ghost { from Rattle.metrics_core.types use scope-Scope as Scope };
+ghost { from Rattle.core.specs.Numbers.Bits use little_endian, big_endian };
+ghost { from Rattle.metrics_core.types use number-Finite as Finite };
 
 const MAGIC: [u8; 4] = *b"MW01";
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 /// Seven bits a byte, for the 64 of a `u64`.
 const MAX_VARINT_BYTES: u32 = 10;
 const DECODE_STRING_OVERHEAD: usize = 16;
 const DECODE_VECTOR_OVERHEAD: usize = 24;
+// Fixed wire accounting across targets. Allow the 64-bit layout of two
+// strings, a labels vector, a payload vector and temporality or two u64s.
+// A point includes its timestamp, discriminant and inline histogram.
+const RECORD_BYTES: usize = 128;
+const POINT_BYTES: usize = 160;
+const PAIR_BYTES: usize = 48;
+const STRING_BYTES: usize = 24;
 
 #[derive(Drop)]
 struct DecodeBudget {
     used: usize,
+    points: usize,
 }
 
 impl DecodeBudget {
-    fn new() -> DecodeBudget { DecodeBudget { used: 0 } }
+    fn new() -> DecodeBudget
+        ensures { (result.used ≡ 0) × (result.points ≡ 0) }
+    { DecodeBudget { used: 0, points: 0 } }
+
+    fn points(&mut self, count: usize) -> Result<(), WireError>
+        ensures charged {
+            result ≡ Ok tt → (0 < count) × (self.new.points ≡ self.old.points + count)
+              × (self.new.points ≤ types.model-MAX_BATCH_SAMPLES) × (self.new.used ≡ self.old.used + count * 160 + 24)
+              × (self.new.used ≤ types.model-MAX_DECODED_BYTES)
+        }
+        ensures charges {
+            0 < count → self.old.points + count ≤ types.model-MAX_BATCH_SAMPLES
+            → self.old.used + count * 160 + 24 ≤ types.model-MAX_DECODED_BYTES
+            → (result ≡ Ok tt) × (self.new.points ≡ self.old.points + count) × (self.new.used ≡ self.old.used + count * 160 + 24)
+        }
+    {
+        if count == 0 { return Err(WireError::NonCanonical); }
+        self.points = self.points.checked_add(count).ok_or(WireError::Overflow)?;
+        if self.points > MAX_BATCH_SAMPLES { return Err(WireError::Limit); }
+        self.charge_vector(count, POINT_BYTES)
+    }
 
     fn charge(&mut self, bytes: usize) -> Result<(), WireError>
         ensures charges { self.old.used + bytes ≤ types.model-MAX_DECODED_BYTES → (result ≡ Ok tt) × (self.new.used ≡ self.old.used + bytes) }
+        ensures charged {
+            result ≡ Ok tt → (self.new.used ≡ self.old.used + bytes)
+              × (self.new.used ≤ types.model-MAX_DECODED_BYTES) × (self.new.points ≡ self.old.points)
+        }
+        ensures samples { self.new.points ≡ self.old.points }
     {
         self.used = self.used.checked_add(bytes).ok_or(WireError::Overflow)?;
         if self.used > MAX_DECODED_BYTES { Err(WireError::Limit) } else { Ok(()) }
@@ -36,6 +71,11 @@ impl DecodeBudget {
         ensures charges {
             self.old.used + bytes + 16 ≤ types.model-MAX_DECODED_BYTES → (result ≡ Ok tt) × (self.new.used ≡ self.old.used + bytes + 16)
         }
+        ensures charged {
+            result ≡ Ok tt → (self.new.used ≡ self.old.used + bytes + 16)
+              × (self.new.used ≤ types.model-MAX_DECODED_BYTES) × (self.new.points ≡ self.old.points)
+        }
+        ensures samples { self.new.points ≡ self.old.points }
     {
         self.charge(bytes.checked_add(DECODE_STRING_OVERHEAD).ok_or(WireError::Overflow)?)
     }
@@ -45,38 +85,14 @@ impl DecodeBudget {
             self.old.used + count * item_bytes + 24 ≤ types.model-MAX_DECODED_BYTES
             → (result ≡ Ok tt) × (self.new.used ≡ self.old.used + count * item_bytes + 24)
         }
+        ensures charged {
+            result ≡ Ok tt → (self.new.used ≡ self.old.used + count * item_bytes + 24)
+              × (self.new.used ≤ types.model-MAX_DECODED_BYTES) × (self.new.points ≡ self.old.points)
+        }
+        ensures samples { self.new.points ≡ self.old.points }
     {
         let bytes = count.checked_mul(item_bytes).ok_or(WireError::Overflow)?;
         self.charge(bytes.checked_add(DECODE_VECTOR_OVERHEAD).ok_or(WireError::Overflow)?)
-    }
-}
-
-#[derive(Drop)]
-struct Dictionary {
-    values: Vec<String>,
-}
-
-impl Dictionary {
-    fn new() -> Dictionary { Dictionary { values: Vec::new() } }
-
-    fn intern(&mut self, text: &str) -> Result<u64, WireError> {
-        for (index, value) in self.values.iter().enumerate() {
-            if value == text { return Ok(index as u64); }
-        }
-        if self.values.len() >= MAX_DICTIONARY_ENTRIES { return Err(WireError::Limit); }
-        let mut value = String::new();
-        value.try_push_str(text).map_err(|_| WireError::Allocation)?;
-        let index = self.values.len() as u64;
-        self.values.try_push(value).map_err(|_| WireError::Allocation)?;
-        Ok(index)
-    }
-
-    fn get(&self, index: u64, budget: &mut DecodeBudget) -> Result<String, WireError> {
-        let value = self.values.get(usize::try_from(index).map_err(|_| WireError::Limit)?).ok_or(WireError::Invalid)?;
-        budget.charge_string(value.len())?;
-        let mut out = String::new();
-        out.try_push_str(value).map_err(|_| WireError::Allocation)?;
-        Ok(out)
     }
 }
 
@@ -153,6 +169,7 @@ fn get_bytes<'a>(data: &'a [u8], at: &mut usize, max: usize) -> Result<&'a [u8],
 
 fn put_string(out: &mut Vec<u8>, text: &str, max: usize) -> Result<(), WireError>
     ensures wrote { result ≡ Ok tt → out.new ≡ out.old ++ specs.framed text.now }
+    ensures valid { result ≡ Ok tt → IsUtf8 text.now × (length text.now ≤ max) }
 {
     if text.len() > max { return Err(WireError::Limit); }
     put_bytes(out, text.as_bytes())
@@ -166,6 +183,7 @@ fn get_string(data: &[u8], at: &mut usize, max: usize, budget: &mut DecodeBudget
           ⊎ ((result ≡ Ok text) × (at.new ≡ at.old + length (specs.framed text)) × (drop at.new data.now ≡ rest)
             × (budget.new.used ≡ budget.old.used + length text + 16))
     }
+    ensures samples { budget.new.points ≡ budget.old.points }
 {
     let bytes = get_bytes(data, at, max)?;
     let text = std::str::from_utf8(bytes).map_err(|_| WireError::Invalid)?;
@@ -208,247 +226,9 @@ fn get_i64(data: &[u8], at: &mut usize) -> Result<i64, WireError>
     if encoded & 1 == 0 { Ok(magnitude) } else { Ok(magnitude.wrapping_neg().wrapping_sub(1)) }
 }
 
-fn put_finite(out: &mut Vec<u8>, value: Finite) -> Result<(), WireError>
-    ensures wrote { result ≡ Ok tt → out.new ≡ out.old ++ specs.varint value.field-0 }
-{
-    put_u64(out, value.0)
-}
-
-fn get_finite(data: &[u8], at: &mut usize) -> Result<Finite, WireError>
-    ensures reads {
-        (value : types.model-Finite) (rest : List ℕ) → specs.IsFinite value.field-0 → drop at.old data.now ≡ specs.varint value.field-0 ++ rest
-        → (result ≡ Ok value) × (at.new ≡ at.old + length (specs.varint value.field-0)) × (drop at.new data.now ≡ rest)
-    }
-{
-    Finite::new(MaybeNan::new(f64::from_bits(get_u64(data, at)?)))
-}
-
-fn put_float(
-    out: &mut Vec<u8>,
-    value: Finite,
-    previous: &mut u64,
-    previous_leading: &mut u8,
-    previous_trailing: &mut u8,
-    has_window: &mut bool,
-) -> Result<(), WireError>
-    ensures wrote {
-        specs.IsWindow (specs.floats previous.old previous_leading.old previous_trailing.old has_window.old) → result ≡ Ok tt
-        → ((bytes : List ℕ) × (out.new ≡ out.old ++ bytes)
-            × specs.WritesFloat (specs.floats previous.old previous_leading.old previous_trailing.old has_window.old) value.field-0 bytes (specs.floats previous.new previous_leading.new previous_trailing.new has_window.new))
-          × specs.IsWindow (specs.floats previous.new previous_leading.new previous_trailing.new has_window.new)
-    }
-{
-    let xor = value.0 ^ *previous;
-    if xor == 0 {
-        put_byte(out, 0)?;
-    } else {
-        let leading = xor.leading_zeros() as u8;
-        let trailing = xor.trailing_zeros() as u8;
-        if *has_window && leading >= *previous_leading && trailing >= *previous_trailing {
-            put_byte(out, 1)?;
-            put_u64(out, xor >> *previous_trailing)?;
-        } else {
-            put_byte(out, 2)?;
-            put_byte(out, leading)?;
-            let width = 64u8.checked_sub(leading).and_then(|it| it.checked_sub(trailing)).ok_or(WireError::Overflow)?;
-            if width == 0 { return Err(WireError::Invalid); }
-            put_byte(out, width)?;
-            put_u64(out, xor >> trailing)?;
-            *previous_leading = leading;
-            *previous_trailing = trailing;
-            *has_window = true;
-        }
-    }
-    *previous = value.0;
-    Ok(())
-}
-
-/// The digits that changed, of which there are `width`, put back `trailing` places up.
-fn get_payload(data: &[u8], at: &mut usize, width: u8, trailing: u8) -> Result<u64, WireError>
-    ensures reads {
-        (payload : ℕ) (rest : List ℕ) → 0 < width → width + trailing ≤ 64 → payload < 2 ^ width
-        → drop at.old data.now ≡ specs.varint payload ++ rest
-        → (result ≡ Ok (payload * 2 ^ trailing)) × (at.new ≡ at.old + length (specs.varint payload)) × (drop at.new data.now ≡ rest)
-    }
-{
-    if width == 0 { return Err(WireError::Invalid); }
-    let payload = get_u64(data, at)?;
-    if width < 64 && payload >= (1u64 << width) { return Err(WireError::Invalid); }
-    payload.checked_shl(trailing as u32).ok_or(WireError::Overflow)
-}
-
-fn get_float(
-    data: &[u8],
-    at: &mut usize,
-    previous: &mut u64,
-    previous_leading: &mut u8,
-    previous_trailing: &mut u8,
-    has_window: &mut bool,
-) -> Result<Finite, WireError>
-    ensures reads {
-        (value : types.model-Finite) (bytes rest : List ℕ) (next : specs.Floats) → specs.IsFinite value.field-0
-        → specs.WritesFloat (specs.floats previous.old previous_leading.old previous_trailing.old has_window.old) value.field-0 bytes next
-        → drop at.old data.now ≡ bytes ++ rest
-        → (result ≡ Ok value) × (at.new ≡ at.old + length bytes) × (drop at.new data.now ≡ rest)
-          × (specs.floats previous.new previous_leading.new previous_trailing.new has_window.new ≡ next)
-    }
-{
-    let marker = get_byte(data, at)?;
-    let xor = match marker {
-        0 => 0,
-        1 => {
-            if !*has_window { return Err(WireError::Invalid); }
-            let trailing = *previous_trailing;
-            let width = 64u8.checked_sub(*previous_leading).and_then(|it| it.checked_sub(trailing)).ok_or(WireError::Invalid)?;
-            get_payload(data, at, width, trailing)?
-        },
-        2 => {
-            let leading = get_byte(data, at)?;
-            let width = get_byte(data, at)?;
-            let trailing = 64u8.checked_sub(leading).and_then(|it| it.checked_sub(width)).ok_or(WireError::Invalid)?;
-            let xor = get_payload(data, at, width, trailing)?;
-            *previous_leading = leading;
-            *previous_trailing = trailing;
-            *has_window = true;
-            xor
-        },
-        _ => return Err(WireError::Invalid),
-    };
-    let bits = *previous ^ xor;
-    *previous = bits;
-    Finite::new(MaybeNan::new(f64::from_bits(bits)))
-}
-
-fn put_index(out: &mut Vec<u8>, dictionary: &mut Dictionary, text: &str) -> Result<(), WireError> {
-    put_u64(out, dictionary.intern(text)?)
-}
-
-fn get_index(data: &[u8], at: &mut usize, dictionary: &Dictionary, budget: &mut DecodeBudget) -> Result<String, WireError> {
-    dictionary.get(get_u64(data, at)?, budget)
-}
-
-fn collect_labels(dictionary: &mut Dictionary, labels: &Labels) -> Result<(), WireError> {
-    for label in &labels.pairs {
-        dictionary.intern(&label.key)?;
-        dictionary.intern(&label.value)?;
-    }
-    Ok(())
-}
-
-fn collect_dictionary(batch: &Batch) -> Result<Dictionary, WireError> {
-    let mut dictionary = Dictionary::new();
-    for sample in &batch.samples {
-        dictionary.intern(&sample.scope.text)?;
-        dictionary.intern(&sample.name)?;
-        collect_labels(&mut dictionary, &sample.labels)?;
-    }
-    for event in &batch.events {
-        dictionary.intern(&event.scope.text)?;
-        dictionary.intern(&event.kind)?;
-        collect_labels(&mut dictionary, &event.labels)?;
-        for field in &event.fields {
-            dictionary.intern(&field.key)?;
-        }
-    }
-    Ok(dictionary)
-}
-
-fn charge_decoded_labels(budget: &mut DecodeBudget, labels: &Labels) -> Result<(), WireError> {
-    budget.charge_vector(labels.pairs.len(), 48)?;
-    for label in &labels.pairs {
-        budget.charge_string(label.key.len())?;
-        budget.charge_string(label.value.len())?;
-    }
-    Ok(())
-}
-
-fn charge_decoded_histogram(budget: &mut DecodeBudget, histogram: &ExpHistogram) -> Result<(), WireError> {
-    budget.charge_vector(histogram.positive.len(), 16)?;
-    budget.charge_vector(histogram.negative.len(), 16)
-}
-
-fn estimate_decoded_cost(batch: &Batch, dictionary: &Dictionary) -> Result<(), WireError> {
-    let mut budget = DecodeBudget::new();
-    budget.charge_vector(dictionary.values.len(), 8)?;
-    for value in &dictionary.values { budget.charge_string(value.len())?; }
-    budget.charge_vector(batch.samples.len(), 8)?;
-    budget.charge_vector(batch.samples.len(), 128)?;
-    for sample in &batch.samples {
-        budget.charge_string(sample.scope.text.len())?;
-        budget.charge_string(sample.name.len())?;
-        charge_decoded_labels(&mut budget, &sample.labels)?;
-        if let SampleValue::Histogram(histogram) = &sample.value { charge_decoded_histogram(&mut budget, histogram)?; }
-    }
-    budget.charge_vector(batch.events.len(), 128)?;
-    for event in &batch.events {
-        budget.charge_string(event.scope.text.len())?;
-        budget.charge_string(event.kind.len())?;
-        charge_decoded_labels(&mut budget, &event.labels)?;
-        budget.charge_vector(event.fields.len(), 48)?;
-        for field in &event.fields {
-            budget.charge_string(field.key.len())?;
-            budget.charge_string(field.value.len())?;
-        }
-    }
-    Ok(())
-}
-
-fn put_labels(out: &mut Vec<u8>, dictionary: &mut Dictionary, labels: &Labels) -> Result<(), WireError> {
-    labels.validate()?;
-    put_u64(out, labels.pairs.len() as u64)?;
-    for label in &labels.pairs {
-        put_index(out, dictionary, &label.key)?;
-        put_index(out, dictionary, &label.value)?;
-    }
-    Ok(())
-}
-
-fn get_labels(data: &[u8], at: &mut usize, dictionary: &Dictionary, budget: &mut DecodeBudget) -> Result<Labels, WireError> {
-    let count = usize::try_from(get_u64(data, at)?).map_err(|_| WireError::Limit)?;
-    if count > MAX_LABELS { return Err(WireError::Limit); }
-    budget.charge_vector(count, 48)?;
-    let mut pairs = Vec::new();
-    pairs.try_reserve_exact(count).map_err(|_| WireError::Allocation)?;
-    for _ in 0..count {
-        pairs.try_push(Label { key: get_index(data, at, dictionary, budget)?, value: get_index(data, at, dictionary, budget)? }).map_err(|_| WireError::Allocation)?;
-    }
-    let labels = Labels { pairs };
-    labels.validate()?;
-    Ok(labels)
-}
-
-fn put_temporality(out: &mut Vec<u8>, value: Temporality) -> Result<(), WireError> {
-    match value {
-        Temporality::Cumulative { start_ms } => { put_byte(out, 0)?; match start_ms { None => put_byte(out, 0), Some(value) => { put_byte(out, 1)?; put_u64(out, value) } } },
-        Temporality::Delta { window_ms } => { if window_ms == 0 { return Err(WireError::Invalid); } put_byte(out, 1)?; put_u64(out, window_ms) },
-    }
-}
-
-fn get_temporality(data: &[u8], at: &mut usize) -> Result<Temporality, WireError> {
-    match get_byte(data, at)? {
-        0 => match get_byte(data, at)? { 0 => Ok(Temporality::Cumulative { start_ms: None }), 1 => Ok(Temporality::Cumulative { start_ms: Some(get_u64(data, at)?) }), _ => Err(WireError::Invalid) },
-        1 => { let window_ms = get_u64(data, at)?; if window_ms == 0 { Err(WireError::Invalid) } else { Ok(Temporality::Delta { window_ms }) } },
-        _ => Err(WireError::Invalid),
-    }
-}
-
-fn put_bound(out: &mut Vec<u8>, value: Option<Finite>) -> Result<(), WireError>
-    ensures wrote { result ≡ Ok tt → out.new ≡ out.old ++ specs.bound value }
-{
-    match value { None => put_byte(out, 0), Some(value) => { put_byte(out, 1)?; put_finite(out, value) } }
-}
-
-fn get_bound(data: &[u8], at: &mut usize) -> Result<Option<Finite>, WireError>
-    ensures reads {
-        (value : _) (rest : List ℕ) → specs.IsBound value → drop at.old data.now ≡ specs.bound value ++ rest
-        → (result ≡ Ok value) × (at.new ≡ at.old + length (specs.bound value)) × (drop at.new data.now ≡ rest)
-    }
-{
-    match get_byte(data, at)? { 0 => Ok(None), 1 => Ok(Some(get_finite(data, at)?)), _ => Err(WireError::Invalid) }
-}
-
 fn put_runs(out: &mut Vec<u8>, runs: &[BucketRun]) -> Result<(), WireError>
     ensures wrote { result ≡ Ok tt → out.new ≡ out.old ++ specs.runs runs.now }
+    ensures widths { specs.AreRuns runs.now }
 {
     put_u64(out, runs.len() as u64)?;
     // Two offsets can be further apart than an `i32` reaches.
@@ -464,7 +244,7 @@ fn put_runs(out: &mut Vec<u8>, runs: &[BucketRun]) -> Result<(), WireError>
 
 fn get_run(data: &[u8], at: &mut usize, previous: i64) -> Result<BucketRun, WireError>
     ensures reads {
-        (run : types.model-BucketRun) (rest : List ℕ) → Fits 32 previous → Fits 32 run.offset → run.count < 2 ^ 64
+        (run : BucketRun) (rest : List ℕ) → Fits 32 previous → Fits 32 run.offset → run.count < 2 ^ 64
         → drop at.old data.now ≡ specs.placed previous run ++ rest
         → (result ≡ Ok run) × (at.new ≡ at.old + length (specs.placed previous run)) × (drop at.new data.now ≡ rest)
     }
@@ -476,13 +256,14 @@ fn get_run(data: &[u8], at: &mut usize, previous: i64) -> Result<BucketRun, Wire
 
 fn get_runs(data: &[u8], at: &mut usize, budget: &mut DecodeBudget) -> Result<Vec<BucketRun>, WireError>
     ensures reads {
-        (its : List types.model-BucketRun) (rest : List ℕ) → specs.AreRuns none its → length its ≤ types.model-MAX_HISTOGRAM_RUNS
+        (its : List BucketRun) (rest : List ℕ) → specs.AreRuns its → length its ≤ 160
         → budget.old.used + length its * 16 + 24 ≤ types.model-MAX_DECODED_BYTES
         → drop at.old data.now ≡ specs.runs its ++ rest
         → (result ≡ Err types.model-WireError.Allocation)
           ⊎ ((result ≡ Ok its) × (at.new ≡ at.old + length (specs.runs its)) × (drop at.new data.now ≡ rest)
             × (budget.new.used ≡ budget.old.used + length its * 16 + 24))
     }
+    ensures samples { budget.new.points ≡ budget.old.points }
 {
     let length = usize::try_from(get_u64(data, at)?).map_err(|_| WireError::Limit)?;
     if length > MAX_HISTOGRAM_RUNS { return Err(WireError::Limit); }
@@ -498,373 +279,667 @@ fn get_runs(data: &[u8], at: &mut usize, budget: &mut DecodeBudget) -> Result<Ve
     Ok(runs)
 }
 
-fn put_histogram(out: &mut Vec<u8>, histogram: &ExpHistogram) -> Result<(), WireError>
-    ensures valid { result ≡ Ok tt → specs.IsHistogram histogram.now }
-    ensures wrote { result ≡ Ok tt → out.new ≡ out.old ++ specs.histogram histogram.now }
+fn read_word<const N: usize>(data: &[u8], at: &mut usize) -> Result<[u8; N], WireError>
+    ensures reads {
+        (bytes rest : List ℕ) → length bytes ≡ N → 0 < N → drop at.old data.now ≡ bytes ++ rest
+        → (result ≡ Ok bytes) × (at.new ≡ at.old + N) × (drop at.new data.now ≡ rest)
+    }
 {
-    histogram.validate()?;
-    put_i64(out, histogram.scale as i64)?;
-    put_finite(out, histogram.zero_threshold)?;
-    put_u64(out, histogram.zero_count)?;
-    put_u64(out, histogram.count)?;
-    put_finite(out, histogram.sum)?;
-    put_bound(out, histogram.min)?;
-    put_bound(out, histogram.max)?;
-    put_runs(out, &histogram.positive)?;
-    put_runs(out, &histogram.negative)
+    let start = *at;
+    if start > data.len() || N > data.len() - start { return Err(WireError::Truncated); }
+    *at = start + N;
+    Ok(core::slice::copy_chunk_at(data, start))
+}
+
+fn put_finite(out: &mut Vec<u8>, value: Finite) -> Result<(), WireError>
+    ensures wrote { result ≡ Ok tt → out.new ≡ out.old ++ little_endian 8 value.field-0 }
+    ensures valid { result ≡ Ok tt → specs.IsFinite value }
+{
+    if Finite::from_bits(value.bits()).is_none() { return Err(WireError::NonFinite); }
+    out.try_extend_from_copies(&value.bits().to_le_bytes()).map_err(|_| WireError::Allocation)
+}
+
+fn get_finite(data: &[u8], at: &mut usize) -> Result<Finite, WireError>
+    ensures reads {
+        (value : Finite) (rest : List ℕ) → value.field-0 < 2 ^ 64 → ¬ (value.field-0 / 2 ^ 52 % 2048 ≡ 2047)
+        → drop at.old data.now ≡ little_endian 8 value.field-0 ++ rest
+        → (result ≡ Ok value) × (at.new ≡ at.old + 8) × (drop at.new data.now ≡ rest)
+    }
+{
+    let bits = u64::from_le_bytes(read_word::<8>(data, at)?);
+    Finite::from_bits(bits).ok_or(WireError::NonFinite)
+}
+
+fn get_id(data: &[u8], at: &mut usize) -> Result<u128, WireError>
+    ensures reads {
+        (value : ℕ) (rest : List ℕ) → value < 2 ^ 128 → drop at.old data.now ≡ big_endian 16 value ++ rest
+        → (result ≡ Ok value) × (at.new ≡ at.old + 16) × (drop at.new data.now ≡ rest)
+    }
+{
+    Ok(u128::from_be_bytes(read_word::<16>(data, at)?))
+}
+
+fn put_bound(out: &mut Vec<u8>, bound: Option<Finite>) -> Result<(), WireError>
+    ensures wrote { result ≡ Ok tt → out.new ≡ out.old ++ specs.bound bound }
+    ensures valid { result ≡ Ok tt → specs.IsBound bound }
+{
+    match bound {
+        None => put_byte(out, 0),
+        Some(value) => { put_byte(out, 1)?; put_finite(out, value) }
+    }
+}
+
+fn get_bound(data: &[u8], at: &mut usize) -> Result<Option<Finite>, WireError>
+    ensures reads {
+        (value : Option Finite) (rest : List ℕ) → specs.IsBound value → drop at.old data.now ≡ specs.bound value ++ rest
+        → (result ≡ Ok value) × (at.new ≡ at.old + length (specs.bound value)) × (drop at.new data.now ≡ rest)
+    }
+{
+    match get_byte(data, at)? {
+        0 => Ok(None),
+        1 => Ok(Some(get_finite(data, at)?)),
+        _ => Err(WireError::Invalid),
+    }
+}
+
+fn put_histogram(out: &mut Vec<u8>, h: &ExpHistogram, budget: &mut DecodeBudget) -> Result<(), WireError>
+    ensures wrote {
+        result ≡ Ok tt → (out.new ≡ out.old ++ specs.histogram h.now)
+          × (budget.new.used ≡ budget.old.used + specs.histogram_cost h.now)
+          × (budget.new.used ≤ types.model-MAX_DECODED_BYTES) × (budget.new.points ≡ budget.old.points)
+    }
+    ensures valid { result ≡ Ok tt → specs.IsHistogram h.now }
+{
+    if !h.is_importable() { return Err(WireError::Invalid); }
+    budget.charge_vector(h.positive_len(), 16)?;
+    budget.charge_vector(h.negative_len(), 16)?;
+    put_i64(out, h.scale() as i64)?;
+    put_u64(out, h.max_buckets() as u64)?;
+    put_finite(out, h.zero_threshold())?;
+    put_u64(out, h.zero_count())?;
+    put_u64(out, h.count())?;
+    put_finite(out, h.sum())?;
+    put_bound(out, h.min())?;
+    put_bound(out, h.max())?;
+    put_runs(out, h.positive())?;
+    put_runs(out, h.negative())
 }
 
 fn get_histogram(data: &[u8], at: &mut usize, budget: &mut DecodeBudget) -> Result<ExpHistogram, WireError>
     ensures reads {
-        (value : types.model-ExpHistogram) (rest : List ℕ) → specs.IsHistogram value
-        → budget.old.used + specs.histogram_cost value ≤ types.model-MAX_DECODED_BYTES
-        → drop at.old data.now ≡ specs.histogram value ++ rest
+        (h : ExpHistogram) (rest : List ℕ) → specs.IsHistogram h
+        → budget.old.used + specs.histogram_cost h ≤ types.model-MAX_DECODED_BYTES
+        → drop at.old data.now ≡ specs.histogram h ++ rest
         → (result ≡ Err types.model-WireError.Allocation)
-          ⊎ ((result ≡ Ok value) × (at.new ≡ at.old + length (specs.histogram value)) × (drop at.new data.now ≡ rest)
-            × (budget.new.used ≡ budget.old.used + specs.histogram_cost value))
+          ⊎ ((result ≡ Ok h) × (at.new ≡ at.old + length (specs.histogram h)) × (drop at.new data.now ≡ rest)
+            × (budget.new.used ≡ budget.old.used + specs.histogram_cost h) × (budget.new.points ≡ budget.old.points))
     }
 {
     let scale = i8::try_from(get_i64(data, at)?).map_err(|_| WireError::Invalid)?;
-    let zero_threshold = get_finite(data, at)?;
-    let zero_count = get_u64(data, at)?;
-    let count = get_u64(data, at)?;
+    let cap = u16::try_from(get_u64(data, at)?).map_err(|_| WireError::Invalid)?;
+    let threshold = get_finite(data, at)?;
+    let zeros = get_u64(data, at)?;
+    let total = get_u64(data, at)?;
     let sum = get_finite(data, at)?;
     let min = get_bound(data, at)?;
     let max = get_bound(data, at)?;
     let positive = get_runs(data, at, budget)?;
     let negative = get_runs(data, at, budget)?;
-    let histogram = ExpHistogram { scale, zero_threshold, zero_count, count, sum, min, max, positive, negative };
-    histogram.validate()?;
-    Ok(histogram)
+    ExpHistogram::from_owned_runs(scale, cap, threshold, zeros, positive, negative, total, sum, min, max)
+        .ok_or(WireError::Invalid)
 }
 
-fn put_value(
-    out: &mut Vec<u8>,
-    value: &SampleValue,
-    previous_counter: &mut u64,
-    has_counter: &mut bool,
-    previous_float: &mut u64,
-    previous_leading: &mut u8,
-    previous_trailing: &mut u8,
-    has_float_window: &mut bool,
-) -> Result<(), WireError>
-    ensures wrote {
-        specs.IsWindow (specs.floats previous_float.old previous_leading.old previous_trailing.old has_float_window.old)
-        → result ≡ Ok tt
-        → ((bytes : List ℕ) × (out.new ≡ out.old ++ bytes)
-            × specs.WritesValue (specs.column previous_counter.old has_counter.old previous_float.old previous_leading.old previous_trailing.old has_float_window.old) value.now bytes
-                (specs.column previous_counter.new has_counter.new previous_float.new previous_leading.new previous_trailing.new has_float_window.new))
-          × specs.IsWindow (specs.floats previous_float.new previous_leading.new previous_trailing.new has_float_window.new)
-    }
+fn put_temporality(out: &mut Vec<u8>, value: Temporality) -> Result<(), WireError>
+    ensures wrote { result ≡ Ok tt → out.new ≡ out.old ++ specs.temporality value }
 {
     match value {
-        SampleValue::Counter(CounterValue::Integer(value)) => {
-            put_byte(out, 0)?;
-            if *has_counter && *value >= *previous_counter {
-                put_byte(out, 0)?;
-                put_u64(out, *value - *previous_counter)?;
-            } else {
-                put_byte(out, 1)?;
-                put_u64(out, *value)?;
-            }
-            *previous_counter = *value;
-            *has_counter = true;
-            Ok(())
-        },
-        SampleValue::Counter(CounterValue::Float(value)) => { put_byte(out, 1)?; put_float(out, *value, previous_float, previous_leading, previous_trailing, has_float_window)?; *has_counter = false; Ok(()) },
-        SampleValue::Gauge(GaugeValue::Integer(value)) => { put_byte(out, 2)?; put_i64(out, *value)?; *has_counter = false; Ok(()) },
-        SampleValue::Gauge(GaugeValue::Float(value)) => { put_byte(out, 3)?; put_float(out, *value, previous_float, previous_leading, previous_trailing, has_float_window)?; *has_counter = false; Ok(()) },
-        SampleValue::Histogram(value) => { put_byte(out, 4)?; put_histogram(out, value)?; *has_counter = false; Ok(()) },
-        SampleValue::EndOfSeries => { put_byte(out, 5)?; *has_counter = false; Ok(()) },
+        Temporality::Cumulative { start_ms: None } => put_byte(out, 0),
+        Temporality::Cumulative { start_ms: Some(start) } => { put_byte(out, 1)?; put_u64(out, start) }
+        Temporality::Delta { window_ms } => { put_byte(out, 2)?; put_u64(out, window_ms) }
     }
 }
 
-fn get_value(
-    data: &[u8],
-    at: &mut usize,
-    previous_counter: &mut u64,
-    has_counter: &mut bool,
-    previous_float: &mut u64,
-    previous_leading: &mut u8,
-    previous_trailing: &mut u8,
-    has_float_window: &mut bool,
-    budget: &mut DecodeBudget,
-) -> Result<SampleValue, WireError>
+fn get_temporality(data: &[u8], at: &mut usize) -> Result<Temporality, WireError>
     ensures reads {
-        (value : types.model-SampleValue) (bytes rest : List ℕ) (next : specs.Column) → specs.IsValue value
-        → specs.WritesValue (specs.column previous_counter.old has_counter.old previous_float.old previous_leading.old previous_trailing.old has_float_window.old) value bytes next
-        → budget.old.used + specs.value_cost value ≤ types.model-MAX_DECODED_BYTES
-        → drop at.old data.now ≡ bytes ++ rest
-        → (result ≡ Err types.model-WireError.Allocation)
-          ⊎ ((result ≡ Ok value) × (at.new ≡ at.old + length bytes) × (drop at.new data.now ≡ rest)
-            × (budget.new.used ≡ budget.old.used + specs.value_cost value)
-            × (specs.column previous_counter.new has_counter.new previous_float.new previous_leading.new previous_trailing.new has_float_window.new
-                ≡ next))
+        (value : types.model-Temporality) (rest : List ℕ) → specs.FitsTime value → drop at.old data.now ≡ specs.temporality value ++ rest
+        → (result ≡ Ok value) × (at.new ≡ at.old + length (specs.temporality value)) × (drop at.new data.now ≡ rest)
     }
 {
     match get_byte(data, at)? {
-        0 => {
-            let mode = get_byte(data, at)?;
-            let value = match mode {
-                0 if *has_counter => (*previous_counter).checked_add(get_u64(data, at)?).ok_or(WireError::Overflow)?,
-                1 => get_u64(data, at)?,
-                _ => return Err(WireError::Invalid),
-            };
-            *previous_counter = value;
-            *has_counter = true;
-            Ok(SampleValue::Counter(CounterValue::Integer(value)))
-        },
-        1 => { let value = get_float(data, at, previous_float, previous_leading, previous_trailing, has_float_window)?; *has_counter = false; Ok(SampleValue::Counter(CounterValue::Float(value))) },
-        2 => { let value = get_i64(data, at)?; *has_counter = false; Ok(SampleValue::Gauge(GaugeValue::Integer(value))) },
-        3 => { let value = get_float(data, at, previous_float, previous_leading, previous_trailing, has_float_window)?; *has_counter = false; Ok(SampleValue::Gauge(GaugeValue::Float(value))) },
-        4 => { *has_counter = false; Ok(SampleValue::Histogram(get_histogram(data, at, budget)?)) },
-        5 => { *has_counter = false; Ok(SampleValue::EndOfSeries) },
+        0 => Ok(Temporality::Cumulative { start_ms: None }),
+        1 => Ok(Temporality::Cumulative { start_ms: Some(get_u64(data, at)?) }),
+        2 => Ok(Temporality::Delta { window_ms: get_u64(data, at)? }),
         _ => Err(WireError::Invalid),
     }
 }
 
-fn put_sample_metadata(out: &mut Vec<u8>, dictionary: &mut Dictionary, sample: &MetricSample) -> Result<(), WireError> {
-    put_index(out, dictionary, &sample.scope.text)?;
-    put_index(out, dictionary, &sample.name)?;
-    put_labels(out, dictionary, &sample.labels)?;
-    put_temporality(out, sample.temporality)
-}
-
-fn get_sample_metadata(data: &[u8], at: &mut usize, dictionary: &Dictionary, budget: &mut DecodeBudget, timestamp_ms: u64) -> Result<MetricSample, WireError> {
-    Ok(MetricSample { timestamp_ms, scope: Scope::parse(&get_index(data, at, dictionary, budget)?)?, name: get_index(data, at, dictionary, budget)?, labels: get_labels(data, at, dictionary, budget)?, temporality: get_temporality(data, at)?, value: SampleValue::EndOfSeries })
-}
-
-/// What the timestamp column keeps between samples. The last step only counts once `stepped`.
-#[derive(Drop)]
-struct Clock {
-    last: u64,
-    stepped: bool,
-    negative: bool,
-    magnitude: u64,
-}
-
-impl Clock {
-    fn new(last: u64) -> Clock
-        ensures starts { (result.last ≡ last) × specs.IsStep result.stepped result.negative result.magnitude last none }
-    {
-        Clock { last, stepped: false, negative: false, magnitude: 0 }
+fn put_time(out: &mut Vec<u8>, previous: Option<u64>, now: u64) -> Result<(), WireError>
+    ensures wrote { result ≡ Ok tt → out.new ≡ out.old ++ specs.time previous now }
+{
+    match previous {
+        None => put_u64(out, now),
+        Some(last) => put_i64(out, now.wrapping_sub(last).cast_signed()),
     }
 }
 
-fn put_time(out: &mut Vec<u8>, clock: &mut Clock, now: u64) -> Result<(), WireError>
+fn get_time(data: &[u8], at: &mut usize, previous: Option<u64>) -> Result<u64, WireError>
+    ensures reads {
+        (now : ℕ) (rest : List ℕ) → now < 2 ^ 64 → drop at.old data.now ≡ specs.time previous now ++ rest
+        → (result ≡ Ok now) × (at.new ≡ at.old + length (specs.time previous now)) × (drop at.new data.now ≡ rest)
+    }
+{
+    match previous {
+        None => get_u64(data, at),
+        Some(last) => Ok(last.wrapping_add(get_i64(data, at)?.cast_unsigned())),
+    }
+}
+
+fn counter(value: &SampleValue) -> Option<u64>
+    ensures { result ≡ specs.counter value.now }
+{
+    match value { SampleValue::Counter(CounterValue::Integer(n)) => Some(*n), _ => None }
+}
+
+// The tag itself distinguishes an absolute counter from an increment.
+// A reset or intervening marker starts a fresh run.
+fn put_value(out: &mut Vec<u8>, previous: Option<u64>, value: &SampleValue, budget: &mut DecodeBudget) -> Result<(), WireError>
     ensures wrote {
-        (earlier : _) → specs.IsStep clock.old.stepped clock.old.negative clock.old.magnitude clock.old.last earlier → result ≡ Ok tt
-        → (out.new ≡ out.old ++ specs.moment earlier clock.old.last now) × (clock.new.last ≡ now)
-          × specs.IsStep clock.new.stepped clock.new.negative clock.new.magnitude now (specs.kept earlier clock.old.last now)
+        result ≡ Ok tt → (out.new ≡ out.old ++ specs.value previous value.now)
+          × (budget.new.used ≡ budget.old.used + specs.value_cost value.now)
+          × (budget.new.points ≡ budget.old.points) × specs.IsValue value.now
+    }
+    ensures limit {
+        result ≡ Ok tt → budget.old.used ≤ types.model-MAX_DECODED_BYTES → budget.new.used ≤ types.model-MAX_DECODED_BYTES
     }
 {
-    let (negative, magnitude) = if now >= clock.last { (false, now - clock.last) } else { (true, clock.last - now) };
-    if !clock.stepped {
-        put_byte(out, 1)?;
-        put_byte(out, negative as u8)?;
-        put_u64(out, magnitude)?;
-    } else {
-        let (delta_negative, delta_magnitude) = if negative == clock.negative {
-            // A step back grows downwards.
-            if magnitude >= clock.magnitude { (negative && magnitude != clock.magnitude, magnitude - clock.magnitude) }
-            else { (!negative, clock.magnitude - magnitude) }
-        } else {
-            let Some(sum) = magnitude.checked_add(clock.magnitude) else {
-                put_byte(out, 2)?;
-                put_u64(out, now)?;
-                *clock = Clock::new(now);
-                return Ok(());
-            };
-            (negative, sum)
-        };
-        put_byte(out, 0)?;
-        put_byte(out, delta_negative as u8)?;
-        put_u64(out, delta_magnitude)?;
-    }
-    *clock = Clock { last: now, stepped: true, negative, magnitude };
-    Ok(())
-}
-
-/// The step that `delta` leads to from the last one.
-fn next_step(clock: &Clock, delta_negative: bool, delta: u64) -> Result<(bool, u64), WireError>
-    ensures steps {
-        (earlier now : ℕ) → specs.Moves clock.now.negative clock.now.magnitude earlier clock.now.last
-        → specs.Moves delta_negative delta (clock.now.last + clock.now.last) (now + earlier) → now < 2 ^ 64
-        → (found : _) × (result ≡ Ok found) × specs.Moves found.0 found.1 clock.now.last now
-    }
-{
-    if delta_negative == clock.negative {
-        Ok((delta_negative, clock.magnitude.checked_add(delta).ok_or(WireError::Overflow)?))
-    } else if clock.magnitude >= delta {
-        Ok((clock.negative, clock.magnitude - delta))
-    } else {
-        Ok((delta_negative, delta - clock.magnitude))
+    match value {
+        SampleValue::Counter(CounterValue::Integer(n)) => {
+            if let Some(last) = previous {
+                if *n >= last { put_byte(out, 6)?; return put_u64(out, *n - last); }
+            }
+            put_byte(out, 0)?;
+            put_u64(out, *n)
+        }
+        SampleValue::Counter(CounterValue::Float(n)) => { put_byte(out, 1)?; put_finite(out, *n) }
+        SampleValue::Gauge(GaugeValue::Integer(n)) => { put_byte(out, 2)?; put_i64(out, *n) }
+        SampleValue::Gauge(GaugeValue::Float(n)) => { put_byte(out, 3)?; put_finite(out, *n) }
+        SampleValue::Histogram(h) => { put_byte(out, 4)?; put_histogram(out, h, budget) }
+        SampleValue::EndOfSeries => put_byte(out, 5),
     }
 }
 
-fn moved(last: u64, negative: bool, magnitude: u64) -> Result<u64, WireError>
-    ensures moves { (now : ℕ) → specs.Moves negative magnitude last now → now < 2 ^ 64 → result ≡ Ok now }
-{
-    if negative { last.checked_sub(magnitude).ok_or(WireError::Invalid) } else { last.checked_add(magnitude).ok_or(WireError::Overflow) }
-}
-
-fn get_time(data: &[u8], at: &mut usize, clock: &mut Clock) -> Result<u64, WireError>
+fn get_value(data: &[u8], at: &mut usize, previous: Option<u64>, budget: &mut DecodeBudget) -> Result<SampleValue, WireError>
     ensures reads {
-        (earlier : _) (now : ℕ) (rest : List ℕ) → specs.IsStep clock.old.stepped clock.old.negative clock.old.magnitude clock.old.last earlier
-        → now < 2 ^ 64 → drop at.old data.now ≡ specs.moment earlier clock.old.last now ++ rest
-        → (result ≡ Ok now) × (at.new ≡ at.old + length (specs.moment earlier clock.old.last now)) × (drop at.new data.now ≡ rest)
-          × (clock.new.last ≡ now)
-          × specs.IsStep clock.new.stepped clock.new.negative clock.new.magnitude now (specs.kept earlier clock.old.last now)
-    }
-{
-    let mode = get_byte(data, at)?;
-    if mode == 2 {
-        let now = get_u64(data, at)?;
-        *clock = Clock::new(now);
-        return Ok(now);
-    }
-    if mode > 2 || mode == 0 && !clock.stepped { return Err(WireError::Invalid); }
-    let written_negative = get_byte(data, at)? != 0;
-    let written = get_u64(data, at)?;
-    let (negative, magnitude) = if mode == 1 { (written_negative, written) } else { next_step(clock, written_negative, written)? };
-    let now = moved(clock.last, negative, magnitude)?;
-    *clock = Clock { last: now, stepped: true, negative, magnitude };
-    Ok(now)
-}
-
-fn put_timestamp_column(out: &mut Vec<u8>, samples: &[MetricSample]) -> Result<(), WireError>
-    ensures wrote { result ≡ Ok tt → out.new ≡ out.old ++ specs.timestamps (map (λ it. it.timestamp_ms) samples.now) }
-{
-    let Some((first, rest)) = samples.split_first() else { return Ok(()) };
-    put_u64(out, first.timestamp_ms)?;
-    let mut clock = Clock::new(first.timestamp_ms);
-    for sample in rest { put_time(out, &mut clock, sample.timestamp_ms)?; }
-    Ok(())
-}
-
-fn get_timestamp_column(data: &[u8], at: &mut usize, count: usize, budget: &mut DecodeBudget) -> Result<Vec<u64>, WireError>
-    ensures reads {
-        (times rest : List ℕ) → specs.AreTimes times → length times ≡ count
-        → budget.old.used + count * 8 + 24 ≤ types.model-MAX_DECODED_BYTES
-        → drop at.old data.now ≡ specs.timestamps times ++ rest
+        (v : types.model-SampleValue) (rest : List ℕ) → specs.IsValue v
+        → budget.old.used + specs.value_cost v ≤ types.model-MAX_DECODED_BYTES
+        → drop at.old data.now ≡ specs.value previous v ++ rest
         → (result ≡ Err types.model-WireError.Allocation)
-          ⊎ ((result ≡ Ok times) × (at.new ≡ at.old + length (specs.timestamps times)) × (drop at.new data.now ≡ rest)
-            × (budget.new.used ≡ budget.old.used + count * 8 + 24))
+          ⊎ ((result ≡ Ok v) × (at.new ≡ at.old + length (specs.value previous v)) × (drop at.new data.now ≡ rest)
+            × (budget.new.used ≡ budget.old.used + specs.value_cost v) × (budget.new.points ≡ budget.old.points))
     }
 {
-    let mut timestamps = Vec::new();
-    budget.charge_vector(count, 8)?;
-    timestamps.try_reserve_exact(count).map_err(|_| WireError::Allocation)?;
-    if count == 0 { return Ok(timestamps); }
-    let first = get_u64(data, at)?;
-    let mut clock = Clock::new(first);
-    timestamps.try_push(first).map_err(|_| WireError::Allocation)?;
-    for _ in 1..count {
-        let now = get_time(data, at, &mut clock)?;
-        timestamps.try_push(now).map_err(|_| WireError::Allocation)?;
+    match get_byte(data, at)? {
+        0 => Ok(SampleValue::Counter(CounterValue::Integer(get_u64(data, at)?))),
+        1 => Ok(SampleValue::Counter(CounterValue::Float(get_finite(data, at)?))),
+        2 => Ok(SampleValue::Gauge(GaugeValue::Integer(get_i64(data, at)?))),
+        3 => Ok(SampleValue::Gauge(GaugeValue::Float(get_finite(data, at)?))),
+        4 => Ok(SampleValue::Histogram(get_histogram(data, at, budget)?)),
+        5 => Ok(SampleValue::EndOfSeries),
+        6 => {
+            let last = previous.ok_or(WireError::Invalid)?;
+            let n = last.checked_add(get_u64(data, at)?).ok_or(WireError::Overflow)?;
+            Ok(SampleValue::Counter(CounterValue::Integer(n)))
+        }
+        _ => Err(WireError::Invalid),
     }
-    Ok(timestamps)
 }
 
-fn put_events(out: &mut Vec<u8>, dictionary: &mut Dictionary, events: &[Event]) -> Result<(), WireError> {
-    for event in events {
-        put_u64(out, event.seq)?;
-        put_u64(out, event.timestamp_ms)?;
-        put_index(out, dictionary, &event.scope.text)?;
-        put_index(out, dictionary, &event.kind)?;
-        put_labels(out, dictionary, &event.labels)?;
-        put_u64(out, event.fields.len() as u64)?;
-        for field in &event.fields { put_index(out, dictionary, &field.key)?; put_string(out, &field.value, MAX_FIELD_BYTES)?; }
+fn get_count(data: &[u8], at: &mut usize, max: usize) -> Result<usize, WireError>
+    ensures reads {
+        (n : ℕ) (rest : List ℕ) → n ≤ max → drop at.old data.now ≡ specs.varint n ++ rest
+        → (result ≡ Ok n) × (at.new ≡ at.old + length (specs.varint n)) × (drop at.new data.now ≡ rest)
+    }
+{
+    let count = usize::try_from(get_u64(data, at)?).map_err(|_| WireError::Limit)?;
+    if count > max { return Err(WireError::Limit); }
+    Ok(count)
+}
+
+fn put_index(out: &mut Vec<u8>, dict: &Dictionary<'_>, text: &str, budget: &mut DecodeBudget) -> Result<(), WireError>
+    ensures wrote {
+        result ≡ Ok tt → specs.Found dict.now text.now × (out.new ≡ out.old ++ specs.reference dict.now text.now)
+          × (budget.new.used ≡ budget.old.used + length text.now + 16)
+          × (budget.new.used ≤ types.model-MAX_DECODED_BYTES) × (budget.new.points ≡ budget.old.points)
+    }
+{
+    budget.charge_string(text.len())?;
+    put_u64(out, dict.index(text)?)
+}
+
+fn get_index(data: &[u8], at: &mut usize, dict: &[String], budget: &mut DecodeBudget) -> Result<String, WireError>
+    ensures reads {
+        (i : ℕ) (text rest : List ℕ) → i < length dict.now → get_elem? dict.now i ≡ Some text
+        → budget.old.used + length text + 16 ≤ types.model-MAX_DECODED_BYTES
+        → drop at.old data.now ≡ specs.varint i ++ rest
+        → (result ≡ Err types.model-WireError.Allocation)
+          ⊎ ((result ≡ Ok text) × (at.new ≡ at.old + length (specs.varint i)) × (drop at.new data.now ≡ rest)
+            × (budget.new.used ≡ budget.old.used + length text + 16) × (budget.new.points ≡ budget.old.points))
+    }
+{
+    let index = usize::try_from(get_u64(data, at)?).map_err(|_| WireError::Invalid)?;
+    let text = dict.get(index).ok_or(WireError::Invalid)?;
+    budget.charge_string(text.len())?;
+    let mut copy = String::new();
+    copy.try_push_str(text).map_err(|_| WireError::Allocation)?;
+    Ok(copy)
+}
+
+fn put_metadata(out: &mut Vec<u8>, dict: &Dictionary<'_>, scope: &Scope, name: &str, labels: &Labels, budget: &mut DecodeBudget) -> Result<(), WireError>
+    ensures wrote {
+        result ≡ Ok tt → (out.new ≡ out.old ++ specs.metadata dict.now scope.now name.now labels.now)
+          × (budget.new.used ≡ budget.old.used + specs.meta_cost scope.now name.now labels.now)
+          × (budget.new.used ≤ types.model-MAX_DECODED_BYTES) × (budget.new.points ≡ budget.old.points)
+          × specs.ValidMeta dict.now scope.now name.now labels.now
+    }
+{
+    if !valid_text(name, MAX_NAME_BYTES) { return Err(WireError::Invalid); }
+    put_index(out, dict, scope.as_str(), budget)?;
+    put_index(out, dict, name, budget)?;
+    put_labels(out, dict, labels, budget)
+}
+
+fn put_labels(out: &mut Vec<u8>, dict: &Dictionary<'_>, labels: &Labels, budget: &mut DecodeBudget) -> Result<(), WireError>
+    ensures wrote {
+        result ≡ Ok tt → (out.new ≡ out.old ++ specs.labels dict.now labels.now)
+          × (budget.new.used ≡ budget.old.used + specs.labels_cost labels.now)
+          × (budget.new.used ≤ types.model-MAX_DECODED_BYTES) × (budget.new.points ≡ budget.old.points)
+          × specs.ValidLabels dict.now labels.now
+    }
+{
+    labels.validate()?;
+    budget.charge_vector(labels.pairs.len(), PAIR_BYTES)?;
+    put_u64(out, labels.pairs.len() as u64)?;
+    for label in &labels.pairs {
+        put_index(out, dict, &label.key, budget)?;
+        put_index(out, dict, &label.value, budget)?;
     }
     Ok(())
 }
 
-fn get_event(data: &[u8], at: &mut usize, dictionary: &Dictionary, budget: &mut DecodeBudget) -> Result<Event, WireError> {
+fn get_metadata(data: &[u8], at: &mut usize, dict: &[String], budget: &mut DecodeBudget) -> Result<(Scope, String, Labels), WireError>
+    ensures reads {
+        (d : types.dictionary-Dictionary) (scope : Scope) (name : List ℕ) (ls : types.model-Labels) (rest : List ℕ)
+        → dict.now ≡ specs.texts d.values → specs.ValidMeta d scope name ls
+        → budget.old.used + specs.meta_cost scope name ls ≤ types.model-MAX_DECODED_BYTES
+        → drop at.old data.now ≡ specs.metadata d scope name ls ++ rest
+        → (result ≡ Err types.model-WireError.Allocation)
+          ⊎ ((result ≡ Ok (scope, name, ls)) × (at.new ≡ at.old + length (specs.metadata d scope name ls)) × (drop at.new data.now ≡ rest)
+            × (budget.new.used ≡ budget.old.used + specs.meta_cost scope name ls) × (budget.new.points ≡ budget.old.points))
+    }
+{
+    let scope = Scope::from_string(get_index(data, at, dict, budget)?).ok_or(WireError::Invalid)?;
+    let name = get_index(data, at, dict, budget)?;
+    if !valid_text(&name, MAX_NAME_BYTES) { return Err(WireError::Invalid); }
+    Ok((scope, name, get_labels(data, at, dict, budget)?))
+}
+
+fn get_labels(data: &[u8], at: &mut usize, dict: &[String], budget: &mut DecodeBudget) -> Result<Labels, WireError>
+    ensures reads {
+        (d : types.dictionary-Dictionary) (ls : types.model-Labels) (rest : List ℕ)
+        → dict.now ≡ specs.texts d.values → specs.ValidLabels d ls
+        → budget.old.used + specs.labels_cost ls ≤ types.model-MAX_DECODED_BYTES
+        → drop at.old data.now ≡ specs.labels d ls ++ rest
+        → (result ≡ Err types.model-WireError.Allocation)
+          ⊎ ((result ≡ Ok ls) × (at.new ≡ at.old + length (specs.labels d ls)) × (drop at.new data.now ≡ rest)
+            × (budget.new.used ≡ budget.old.used + specs.labels_cost ls) × (budget.new.points ≡ budget.old.points))
+    }
+{
+    let count = get_count(data, at, MAX_LABELS)?;
+    budget.charge_vector(count, PAIR_BYTES)?;
+    let mut pairs = Vec::new();
+    pairs.try_reserve_exact(count).map_err(|_| WireError::Allocation)?;
+    for _ in 0..count {
+        let key = get_index(data, at, dict, budget)?;
+        let value = get_index(data, at, dict, budget)?;
+        pairs.try_push(Label { key, value }).map_err(|_| WireError::Allocation)?;
+    }
+    Labels::new(pairs)
+}
+
+fn put_group(out: &mut Vec<u8>, dict: &Dictionary<'_>, group: &SeriesGroup, budget: &mut DecodeBudget) -> Result<(), WireError>
+    ensures wrote {
+        result ≡ Ok tt → (out.new ≡ out.old ++ specs.group dict.now group.now)
+          × (budget.new.used ≡ budget.old.used + specs.group_cost group.now)
+          × (budget.new.used ≤ types.model-MAX_DECODED_BYTES) × (budget.new.points ≡ budget.old.points + length group.now.points)
+          × (budget.new.points ≤ types.model-MAX_BATCH_SAMPLES)
+          × specs.ValidGroup dict.now group.now
+    }
+{
+    put_metadata(out, dict, &group.scope, &group.name, &group.labels, budget)?;
+    put_temporality(out, group.temporality)?;
+    put_points(out, group.temporality, &group.points, budget)
+}
+
+fn put_points(out: &mut Vec<u8>, t: Temporality, points: &[SamplePoint], budget: &mut DecodeBudget) -> Result<(), WireError>
+    ensures wrote {
+        result ≡ Ok tt → (out.new ≡ out.old ++ specs.points points.now)
+          × (budget.new.used ≡ budget.old.used + specs.points_cost points.now)
+          × (budget.new.used ≤ types.model-MAX_DECODED_BYTES)
+          × (budget.new.points ≡ budget.old.points + length points.now)
+          × (budget.new.points ≤ types.model-MAX_BATCH_SAMPLES)
+          × (0 < length points.now) × specs.ValidStream t points.now
+    }
+{
+    budget.points(points.len())?;
+    put_u64(out, points.len() as u64)?;
+    let mut last = None;
+    let mut previous = None;
+    for point in points {
+        t.check(point.timestamp_ms)?;
+        put_time(out, last, point.timestamp_ms)?;
+        put_value(out, previous, &point.value, budget)?;
+        last = Some(point.timestamp_ms);
+        previous = counter(&point.value);
+    }
+    Ok(())
+}
+
+fn get_group(data: &[u8], at: &mut usize, dict: &[String], budget: &mut DecodeBudget) -> Result<SeriesGroup, WireError>
+    ensures reads {
+        (d : types.dictionary-Dictionary) (x : types.model-SeriesGroup) (rest : List ℕ)
+        → dict.now ≡ specs.texts d.values → specs.ValidGroup d x
+        → budget.old.points + length x.points ≤ types.model-MAX_BATCH_SAMPLES
+        → budget.old.used + specs.group_cost x ≤ types.model-MAX_DECODED_BYTES
+        → drop at.old data.now ≡ specs.group d x ++ rest
+        → (result ≡ Err types.model-WireError.Allocation)
+          ⊎ ((result ≡ Ok x) × (at.new ≡ at.old + length (specs.group d x)) × (drop at.new data.now ≡ rest)
+            × (budget.new.used ≡ budget.old.used + specs.group_cost x) × (budget.new.points ≡ budget.old.points + length x.points))
+    }
+{
+    let (scope, name, labels) = get_metadata(data, at, dict, budget)?;
+    let temporality = get_temporality(data, at)?;
+    let points = get_points(data, at, temporality, budget)?;
+    Ok(SeriesGroup { scope, name, labels, temporality, points })
+}
+
+fn get_points(data: &[u8], at: &mut usize, temporality: Temporality, budget: &mut DecodeBudget) -> Result<Vec<SamplePoint>, WireError>
+    ensures reads {
+        (xs : List types.model-SamplePoint) (rest : List ℕ) → specs.ValidStream temporality xs → 0 < length xs
+        → budget.old.points + length xs ≤ types.model-MAX_BATCH_SAMPLES
+        → budget.old.used + specs.points_cost xs ≤ types.model-MAX_DECODED_BYTES
+        → drop at.old data.now ≡ specs.points xs ++ rest
+        → (result ≡ Err types.model-WireError.Allocation)
+          ⊎ ((result ≡ Ok xs) × (at.new ≡ at.old + length (specs.points xs)) × (drop at.new data.now ≡ rest)
+            × (budget.new.used ≡ budget.old.used + specs.points_cost xs)
+            × (budget.new.points ≡ budget.old.points + length xs))
+    }
+{
+    let count = get_count(data, at, MAX_BATCH_SAMPLES)?;
+    budget.points(count)?;
+    let mut points = Vec::new();
+    points.try_reserve_exact(count).map_err(|_| WireError::Allocation)?;
+    let mut last = None;
+    let mut previous = None;
+    for _ in 0..count {
+        let timestamp_ms = get_time(data, at, last)?;
+        temporality.check(timestamp_ms)?;
+        let value = get_value(data, at, previous, budget)?;
+        last = Some(timestamp_ms);
+        previous = counter(&value);
+        points.try_push(SamplePoint { timestamp_ms, value }).map_err(|_| WireError::Allocation)?;
+    }
+    Ok(points)
+}
+
+fn put_event(out: &mut Vec<u8>, dict: &Dictionary<'_>, event: &Event, budget: &mut DecodeBudget) -> Result<(), WireError>
+    ensures wrote {
+        result ≡ Ok tt → (out.new ≡ out.old ++ specs.event dict.now event.now)
+          × (budget.new.used ≡ budget.old.used + specs.event_cost event.now)
+          × (budget.new.used ≤ types.model-MAX_DECODED_BYTES) × (budget.new.points ≡ budget.old.points)
+          × specs.ValidEvent dict.now event.now
+    }
+{
+    put_u64(out, event.seq)?;
+    put_u64(out, event.timestamp_ms)?;
+    put_metadata(out, dict, &event.scope, &event.kind, &event.labels, budget)?;
+    put_fields(out, dict, &event.fields, budget)
+}
+
+fn put_fields(out: &mut Vec<u8>, dict: &Dictionary<'_>, fields: &[Field], budget: &mut DecodeBudget) -> Result<(), WireError>
+    ensures wrote {
+        result ≡ Ok tt → (out.new ≡ out.old ++ specs.fields dict.now fields.now)
+          × (budget.new.used ≡ budget.old.used + specs.fields_cost fields.now)
+          × (budget.new.used ≤ types.model-MAX_DECODED_BYTES) × (budget.new.points ≡ budget.old.points)
+          × (length fields.now ≤ 64) × specs.ValidFields dict.now fields.now
+    }
+{
+    if fields.len() > MAX_FIELDS { return Err(WireError::Limit); }
+    budget.charge_vector(fields.len(), PAIR_BYTES)?;
+    put_u64(out, fields.len() as u64)?;
+    for field in fields {
+        if !valid_text(&field.key, MAX_NAME_BYTES) { return Err(WireError::Invalid); }
+        put_index(out, dict, &field.key, budget)?;
+        budget.charge_string(field.value.len())?;
+        put_string(out, &field.value, MAX_FIELD_BYTES)?;
+    }
+    Ok(())
+}
+
+fn get_event(data: &[u8], at: &mut usize, dict: &[String], budget: &mut DecodeBudget) -> Result<Event, WireError>
+    ensures reads {
+        (d : types.dictionary-Dictionary) (x : types.model-Event) (rest : List ℕ)
+        → dict.now ≡ specs.texts d.values → specs.ValidEvent d x
+        → budget.old.used + specs.event_cost x ≤ types.model-MAX_DECODED_BYTES
+        → drop at.old data.now ≡ specs.event d x ++ rest
+        → (result ≡ Err types.model-WireError.Allocation)
+          ⊎ ((result ≡ Ok x) × (at.new ≡ at.old + length (specs.event d x)) × (drop at.new data.now ≡ rest)
+            × (budget.new.used ≡ budget.old.used + specs.event_cost x) × (budget.new.points ≡ budget.old.points))
+    }
+{
     let seq = get_u64(data, at)?;
     let timestamp_ms = get_u64(data, at)?;
-    let scope = Scope::parse(&get_index(data, at, dictionary, budget)?)?;
-    let kind = get_index(data, at, dictionary, budget)?;
-    let labels = get_labels(data, at, dictionary, budget)?;
-    let count = usize::try_from(get_u64(data, at)?).map_err(|_| WireError::Limit)?;
-    if count > MAX_FIELDS { return Err(WireError::Limit); }
-    let mut fields = Vec::new();
-    budget.charge_vector(count, 48)?;
-    fields.try_reserve_exact(count).map_err(|_| WireError::Allocation)?;
-    for _ in 0..count {
-        fields.try_push(Field { key: get_index(data, at, dictionary, budget)?, value: get_string(data, at, MAX_FIELD_BYTES, budget)? }).map_err(|_| WireError::Allocation)?;
-    }
-    let event = Event { seq, timestamp_ms, scope, kind, labels, fields };
-    event.validate()?;
-    Ok(event)
+    let (scope, kind, labels) = get_metadata(data, at, dict, budget)?;
+    let fields = get_fields(data, at, dict, budget)?;
+    Ok(Event { seq, timestamp_ms, scope, kind, labels, fields })
 }
 
-pub(crate) fn encode_batch(batch: &Batch) -> Result<Vec<u8>, WireError> {
-    batch.validate()?;
-    let mut dictionary = collect_dictionary(batch)?;
-    estimate_decoded_cost(batch, &dictionary)?;
-    let mut out = Vec::new();
-    out.try_reserve_exact(32).map_err(|_| WireError::Allocation)?;
-    for byte in MAGIC { put_byte(&mut out, byte)?; }
-    put_byte(&mut out, VERSION)?;
-    for byte in batch.run_id.to_be_bytes() { put_byte(&mut out, byte)?; }
-    put_u64(&mut out, batch.batch_id)?;
-    put_u64(&mut out, batch.samples.len() as u64)?;
-    put_u64(&mut out, batch.events.len() as u64)?;
-    put_u64(&mut out, dictionary.values.len() as u64)?;
-    for value in &dictionary.values { put_string(&mut out, value, MAX_DECODED_BYTES)?; }
-    put_timestamp_column(&mut out, &batch.samples)?;
-    for sample in &batch.samples { put_sample_metadata(&mut out, &mut dictionary, sample)?; }
-    let mut previous_counter = 0u64;
-    let mut has_counter = false;
-    let mut previous_float = 0u64;
-    let mut previous_leading = 0u8;
-    let mut previous_trailing = 0u8;
-    let mut has_float_window = false;
-    for sample in &batch.samples {
-        put_value(&mut out, &sample.value, &mut previous_counter, &mut has_counter, &mut previous_float, &mut previous_leading, &mut previous_trailing, &mut has_float_window)?;
+fn get_fields(data: &[u8], at: &mut usize, dict: &[String], budget: &mut DecodeBudget) -> Result<Vec<Field>, WireError>
+    ensures reads {
+        (d : types.dictionary-Dictionary) (x : List types.model-Field) (rest : List ℕ)
+        → dict.now ≡ specs.texts d.values → (length x ≤ 64) × specs.ValidFields d x
+        → budget.old.used + specs.fields_cost x ≤ types.model-MAX_DECODED_BYTES
+        → drop at.old data.now ≡ specs.fields d x ++ rest
+        → (result ≡ Err types.model-WireError.Allocation)
+          ⊎ ((result ≡ Ok x) × (at.new ≡ at.old + length (specs.fields d x)) × (drop at.new data.now ≡ rest)
+            × (budget.new.used ≡ budget.old.used + specs.fields_cost x) × (budget.new.points ≡ budget.old.points))
     }
-    put_events(&mut out, &mut dictionary, &batch.events)?;
+{
+    let count = get_count(data, at, MAX_FIELDS)?;
+    budget.charge_vector(count, PAIR_BYTES)?;
+    let mut fields = Vec::new();
+    fields.try_reserve_exact(count).map_err(|_| WireError::Allocation)?;
+    for _ in 0..count {
+        let key = get_index(data, at, dict, budget)?;
+        if !valid_text(&key, MAX_NAME_BYTES) { return Err(WireError::Invalid); }
+        let value = get_string(data, at, MAX_FIELD_BYTES, budget)?;
+        fields.try_push(Field { key, value }).map_err(|_| WireError::Allocation)?;
+    }
+    Ok(fields)
+}
+
+
+fn put_groups(out: &mut Vec<u8>, dict: &Dictionary<'_>, groups: &[SeriesGroup], budget: &mut DecodeBudget) -> Result<(), WireError>
+    requires { budget.old.points ≤ types.model-MAX_BATCH_SAMPLES }
+    ensures wrote {
+        result ≡ Ok tt → (out.new ≡ out.old ++ specs.groups dict.now groups.now)
+          × (budget.new.used ≡ budget.old.used + specs.groups_cost groups.now)
+          × (budget.new.used ≤ types.model-MAX_DECODED_BYTES) × (budget.new.points ≡ budget.old.points + specs.samples groups.now)
+          × (budget.new.points ≤ types.model-MAX_BATCH_SAMPLES)
+          × (length groups.now ≤ 1024) × specs.ValidGroups dict.now groups.now
+    }
+{
+    if groups.len() > MAX_BATCH_SAMPLES { return Err(WireError::Limit); }
+    budget.charge_vector(groups.len(), RECORD_BYTES)?;
+    put_u64(out, groups.len() as u64)?;
+    for group in groups {
+        put_group(out, dict, group, budget)?;
+    }
+    Ok(())
+}
+
+fn get_groups(data: &[u8], at: &mut usize, dict: &[String], budget: &mut DecodeBudget) -> Result<Vec<SeriesGroup>, WireError>
+    ensures reads {
+        (d : types.dictionary-Dictionary) (xs : List types.model-SeriesGroup) (rest : List ℕ)
+        → dict.now ≡ specs.texts d.values → length xs ≤ 1024 → specs.ValidGroups d xs
+        → specs.Unique (specs.keys xs) → budget.old.points + specs.samples xs ≤ types.model-MAX_BATCH_SAMPLES
+        → budget.old.used + specs.groups_cost xs ≤ types.model-MAX_DECODED_BYTES
+        → drop at.old data.now ≡ specs.groups d xs ++ rest
+        → (result ≡ Err types.model-WireError.Allocation)
+          ⊎ ((result ≡ Ok xs) × (at.new ≡ at.old + length (specs.groups d xs)) × (drop at.new data.now ≡ rest)
+            × (budget.new.used ≡ budget.old.used + specs.groups_cost xs) × (budget.new.points ≡ budget.old.points + specs.samples xs))
+    }
+    ensures unique { (xs : _) → result ≡ Ok xs → specs.Unique (specs.keys xs) }
+{
+    let count = get_count(data, at, MAX_BATCH_SAMPLES)?;
+    budget.charge_vector(count, RECORD_BYTES)?;
+    let mut groups: Vec<SeriesGroup> = Vec::new();
+    groups.try_reserve_exact(count).map_err(|_| WireError::Allocation)?;
+    for _ in 0..count {
+        let group = get_group(data, at, dict, budget)?;
+        if crate::batch::find(&groups, &group.scope, &group.name, &group.labels, group.temporality).is_some() {
+            return Err(WireError::NonCanonical);
+        }
+        groups.try_push(group).map_err(|_| WireError::Allocation)?;
+    }
+    Ok(groups)
+}
+
+fn put_events(out: &mut Vec<u8>, dict: &Dictionary<'_>, events: &[Event], budget: &mut DecodeBudget) -> Result<(), WireError>
+    ensures wrote {
+        result ≡ Ok tt → (out.new ≡ out.old ++ specs.events dict.now events.now)
+          × (budget.new.used ≡ budget.old.used + specs.events_cost events.now)
+          × (budget.new.used ≤ types.model-MAX_DECODED_BYTES) × (budget.new.points ≡ budget.old.points)
+          × (length events.now ≤ 1024) × specs.ValidEvents dict.now events.now
+    }
+{
+    if events.len() > MAX_BATCH_EVENTS { return Err(WireError::Limit); }
+    budget.charge_vector(events.len(), RECORD_BYTES)?;
+    put_u64(out, events.len() as u64)?;
+    for event in events {
+        put_event(out, dict, event, budget)?;
+    }
+    Ok(())
+}
+
+fn get_events(data: &[u8], at: &mut usize, dict: &[String], budget: &mut DecodeBudget) -> Result<Vec<Event>, WireError>
+    ensures reads {
+        (d : types.dictionary-Dictionary) (xs : List types.model-Event) (rest : List ℕ)
+        → dict.now ≡ specs.texts d.values → length xs ≤ 1024 → specs.ValidEvents d xs
+        → budget.old.used + specs.events_cost xs ≤ types.model-MAX_DECODED_BYTES
+        → drop at.old data.now ≡ specs.events d xs ++ rest
+        → (result ≡ Err types.model-WireError.Allocation)
+          ⊎ ((result ≡ Ok xs) × (at.new ≡ at.old + length (specs.events d xs)) × (drop at.new data.now ≡ rest)
+            × (budget.new.used ≡ budget.old.used + specs.events_cost xs) × (budget.new.points ≡ budget.old.points))
+    }
+{
+    let count = get_count(data, at, MAX_BATCH_EVENTS)?;
+    budget.charge_vector(count, RECORD_BYTES)?;
+    let mut events: Vec<Event> = Vec::new();
+    events.try_reserve_exact(count).map_err(|_| WireError::Allocation)?;
+    for _ in 0..count {
+        let event = get_event(data, at, dict, budget)?;
+        events.try_push(event).map_err(|_| WireError::Allocation)?;
+    }
+    Ok(events)
+}
+
+fn put_dictionary(out: &mut Vec<u8>, dict: &Dictionary<'_>, budget: &mut DecodeBudget) -> Result<(), WireError>
+    ensures wrote {
+        result ≡ Ok tt → (out.new ≡ out.old ++ specs.dictionary (specs.texts dict.now.values))
+          × (budget.new.used ≡ budget.old.used + specs.dictionary_cost (specs.texts dict.now.values))
+          × (budget.new.used ≤ types.model-MAX_DECODED_BYTES) × (budget.new.points ≡ budget.old.points)
+          × (length (specs.texts dict.now.values) ≤ 4096) × specs.ValidDictionary (specs.texts dict.now.values)
+    }
+{
+    if dict.values.len() > MAX_DICTIONARY_ENTRIES { return Err(WireError::Limit); }
+    budget.charge_vector(dict.values.len(), STRING_BYTES)?;
+    put_u64(out, dict.values.len() as u64)?;
+    for text in &dict.values {
+        budget.charge_string(text.len())?;
+        put_string(out, text, MAX_SCOPE_BYTES)?;
+    }
+    Ok(())
+}
+
+fn get_dictionary(data: &[u8], at: &mut usize, budget: &mut DecodeBudget) -> Result<Vec<String>, WireError>
+    ensures reads {
+        (xs : List (List ℕ)) (rest : List ℕ)
+        → length xs ≤ 4096 → specs.ValidDictionary xs
+        → budget.old.used + specs.dictionary_cost xs ≤ types.model-MAX_DECODED_BYTES
+        → drop at.old data.now ≡ specs.dictionary xs ++ rest
+        → (result ≡ Err types.model-WireError.Allocation)
+          ⊎ ((result ≡ Ok xs) × (at.new ≡ at.old + length (specs.dictionary xs)) × (drop at.new data.now ≡ rest)
+            × (budget.new.used ≡ budget.old.used + specs.dictionary_cost xs) × (budget.new.points ≡ budget.old.points))
+    }
+{
+    let count = get_count(data, at, MAX_DICTIONARY_ENTRIES)?;
+    budget.charge_vector(count, STRING_BYTES)?;
+    let mut dict: Vec<String> = Vec::new();
+    dict.try_reserve_exact(count).map_err(|_| WireError::Allocation)?;
+    for _ in 0..count {
+        let text = get_string(data, at, MAX_SCOPE_BYTES, budget)?;
+        dict.try_push(text).map_err(|_| WireError::Allocation)?;
+    }
+    Ok(dict)
+}
+
+pub(crate) fn encode_batch(batch: &Batch) -> Result<Vec<u8>, WireError>
+    ensures writes {
+        (bytes : List ℕ) → result ≡ Ok bytes → (d : types.dictionary-Dictionary) × specs.Frame d batch.now bytes
+    }
+{
+    let dict = Dictionary::collect(batch)?;
+    let mut budget = DecodeBudget::new();
+    let mut out = Vec::new();
+    out.try_extend_from_copies(&MAGIC).map_err(|_| WireError::Allocation)?;
+    put_byte(&mut out, VERSION)?;
+    out.try_extend_from_copies(&batch.run_id.to_be_bytes()).map_err(|_| WireError::Allocation)?;
+    put_u64(&mut out, batch.batch_id)?;
+    put_dictionary(&mut out, &dict, &mut budget)?;
+    put_groups(&mut out, &dict, &batch.groups, &mut budget)?;
+    put_events(&mut out, &dict, &batch.events, &mut budget)?;
     if out.len() > MAX_FRAME_BYTES { return Err(WireError::Limit); }
     Ok(out)
 }
 
-pub(crate) fn decode_batch(data: &[u8]) -> Result<Batch, WireError> {
+fn get_magic(data: &[u8], at: &mut usize) -> Result<(), WireError>
+    ensures reads {
+        (rest : List ℕ) → drop at.old data.now ≡ [ 77, 87, 48, 49, 3 ] ++ rest
+        → (result ≡ Ok tt) × (at.new ≡ at.old + 5) × (drop at.new data.now ≡ rest)
+    }
+{
+    for expected in MAGIC {
+        if get_byte(data, at)? != expected { return Err(WireError::Invalid); }
+    }
+    if get_byte(data, at)? != VERSION { return Err(WireError::Unsupported); }
+    Ok(())
+}
+
+pub(crate) fn decode_batch(data: &[u8]) -> Result<Batch, WireError>
+    ensures reads {
+        (d : types.dictionary-Dictionary) (batch : types.batch-Batch) → specs.Frame d batch data.now
+        → (result ≡ Ok batch) ⊎ (result ≡ Err types.model-WireError.Allocation)
+    }
+{
     if data.len() > MAX_FRAME_BYTES { return Err(WireError::Limit); }
     let mut at = 0usize;
-    for expected in MAGIC { if get_byte(data, &mut at)? != expected { return Err(WireError::Invalid); } }
-    if get_byte(data, &mut at)? != VERSION { return Err(WireError::Unsupported); }
-    let mut run_id = [0; 16];
-    for byte in &mut run_id { *byte = get_byte(data, &mut at)?; }
+    get_magic(data, &mut at)?;
+    let run_id = get_id(data, &mut at)?;
     let batch_id = get_u64(data, &mut at)?;
-    let sample_count = usize::try_from(get_u64(data, &mut at)?).map_err(|_| WireError::Limit)?;
-    let event_count = usize::try_from(get_u64(data, &mut at)?).map_err(|_| WireError::Limit)?;
-    let dictionary_count = usize::try_from(get_u64(data, &mut at)?).map_err(|_| WireError::Limit)?;
-    if sample_count > MAX_BATCH_SAMPLES || event_count > MAX_BATCH_EVENTS || dictionary_count > MAX_DICTIONARY_ENTRIES { return Err(WireError::Limit); }
     let mut budget = DecodeBudget::new();
-    let mut dictionary = Dictionary::new();
-    budget.charge_vector(dictionary_count, 8)?;
-    dictionary.values.try_reserve_exact(dictionary_count).map_err(|_| WireError::Allocation)?;
-    for _ in 0..dictionary_count { dictionary.values.try_push(get_string(data, &mut at, MAX_DECODED_BYTES, &mut budget)?).map_err(|_| WireError::Allocation)?; }
-    let timestamps = get_timestamp_column(data, &mut at, sample_count, &mut budget)?;
-    let mut samples = Vec::new();
-    budget.charge_vector(sample_count, 128)?;
-    samples.try_reserve_exact(sample_count).map_err(|_| WireError::Allocation)?;
-    for timestamp in timestamps { samples.try_push(get_sample_metadata(data, &mut at, &dictionary, &mut budget, timestamp)?).map_err(|_| WireError::Allocation)?; }
-    let mut previous_counter = 0u64;
-    let mut has_counter = false;
-    let mut previous_float = 0u64;
-    let mut previous_leading = 0u8;
-    let mut previous_trailing = 0u8;
-    let mut has_float_window = false;
-    for sample in &mut samples {
-        sample.value = get_value(data, &mut at, &mut previous_counter, &mut has_counter, &mut previous_float, &mut previous_leading, &mut previous_trailing, &mut has_float_window, &mut budget)?;
-    }
-    let mut events = Vec::new();
-    budget.charge_vector(event_count, 128)?;
-    events.try_reserve_exact(event_count).map_err(|_| WireError::Allocation)?;
-    for _ in 0..event_count { events.try_push(get_event(data, &mut at, &dictionary, &mut budget)?).map_err(|_| WireError::Allocation)?; }
+    let dict = get_dictionary(data, &mut at, &mut budget)?;
+    let groups = get_groups(data, &mut at, &dict, &mut budget)?;
+    let events = get_events(data, &mut at, &dict, &mut budget)?;
     if at != data.len() { return Err(WireError::Invalid); }
-    let batch = Batch { run_id: u128::from_be_bytes(run_id), batch_id, samples, events };
-    batch.validate()?;
-    Ok(batch)
+    Ok(Batch { run_id, batch_id, groups, events })
 }

@@ -1,105 +1,26 @@
--- The bytes that `codec.rt` writes for floats, histograms and samples, and what the decoder asks of those.
-from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.core.specs.Numbers.F64 use from_bits, forget_nan_bits
+-- Sparse runs on either side of a histogram.
+from Prim.Native.Nat use ℕ, ◌-◌, ◌*◌, ◌≤◌, ◌%◌, ◌/◌, ◌+◌, ◌<◌, ◌^◌
 from Rattle.core.specs.Numbers.Int use Fits
-from Rattle.metrics_wire.specs.Wire use varint, zigzag
-from Rattle.metrics_wire.types use
-    Counter, EndOfSeries, Gauge, Histogram, model-BucketRun as BucketRun, model-CounterValue as CounterValue,
-    model-ExpHistogram as ExpHistogram, model-Finite as Finite, model-GaugeValue as GaugeValue,
-    model-SampleValue as SampleValue
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.metrics_core.types use number-Finite as Finite
+from Rattle.metrics_wire.types use Cumulative, Delta, model-Temporality as Temporality
+from Rattle.metrics_wire.types use Counter, EndOfSeries, Gauge, Histogram, model-SampleValue as SampleValue, model-SamplePoint as Point
 use Rattle.metrics_wire.types as types
-from RattleIeee.Compare use lt
-from RattleIeee.Float use Float
-from RattleIntegers.Integer use negsuc, pos, ℤ, ◌-ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
 from native.Bool use leb
-from native.List use length
-from std.Bool use Bool, cond, false, true, ◌&&◌
-from std.List use List, [], ◌++◌, ◌∷◌
-from std.Logic use ◌⊎◌
-from std.Option use Option, none, some
+from std.Bool use cond
 from std.Path use ◌≡◌
+from Rattle.metrics_wire.specs.Wire use varint, zigzag, time
+from Rattle.metrics_sketch.types use exp-BucketRun as BucketRun, exp-ExpHistogram as ExpHistogram
+from Rattle.metrics_sketch.specs use Importable
+from RattleIntegers.Integer use pos, ℤ, ◌-ℤ◌, ◌<ℤ◌
+from native.List use length, get_elem?
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
 
--- ---- Floats, as their bits
-
--- Only infinities and NaNs have all ones in the exponent's field.
-unfoldable pub IsFinite : ℕ → Type 0
-IsFinite bits = bits < 2 ^ 64 × ¬ (bits / 2 ^ 52 % 2 ^ 11 ≡ 2047)
-
--- What a float column keeps from one value to the next: the last bits, and the window that the last new one opened.
-pub record Floats : Type 0 where
-  pub previous : ℕ
-  pub leading : ℕ
-  pub trailing : ℕ
-  pub windowed : Bool
-
-abbrev pub floats : (previous leading trailing : ℕ) (windowed : Bool) → Floats
-floats previous leading trailing windowed =
-    record { previous = previous; leading = leading; trailing = trailing; windowed = windowed }
-
-abbrev pub IsWindow : Floats → Type 0
-IsWindow state = state.windowed ≡ true → state.leading + state.trailing < 64
-
--- `payload` stands `trailing` bits up in the digits that changed, and has no more than `width`.
-abbrev pub Changes : (previous bits payload trailing width : ℕ) → Type 0
-Changes previous bits payload trailing width =
-    (bit_xor bits previous ≡ payload * 2 ^ trailing) × (payload < 2 ^ width)
-
--- `bytes` stand for `bits` after `state`, and leave `next`.
-abbrev pub WritesFloat : (state : Floats) (bits : ℕ) (bytes : List ℕ) (next : Floats) → Type 0
-WritesFloat state bits bytes next =
-    ((bits ≡ state.previous) × (bytes ≡ [ 0 ]) × (next ≡ state))
-    ⊎ (((payload : ℕ) × (state.windowed ≡ true) × (state.leading + state.trailing < 64)
-        × Changes state.previous bits payload state.trailing (64 - state.leading - state.trailing)
-        × (bytes ≡ 1 ∷ varint payload) × (next ≡ floats bits state.leading state.trailing true))
-    ⊎ ((payload leading width trailing : ℕ) × (leading + width + trailing ≡ 64) × (0 < width)
-        × Changes state.previous bits payload trailing width
-        × (bytes ≡ 2 ∷ leading ∷ width ∷ varint payload) × (next ≡ floats bits leading trailing true)))
-
--- ---- Histograms
-
-unfoldable pub total : List BucketRun → ℕ
-total [] = 0
-total (run ∷ rest) = run.count + total rest
-
-abbrev pub IsAfter : Option ℤ → ℤ → Type 0
-IsAfter none _ = Unit {0}
-IsAfter (some previous) offset = previous <ℤ offset
-
-unfoldable pub AreRuns : (previous : Option ℤ) → List BucketRun → Type 0
-AreRuns _ [] = Unit {0}
-AreRuns previous (run ∷ rest) =
-    IsAfter previous run.offset × Fits 32 run.offset × (0 < run.count) × (run.count < 2 ^ 64)
-    × AreRuns (some run.offset) rest
-
-abbrev pub number : ℕ → Float
-number bits = forget_nan_bits (from_bits bits)
-
-abbrev pub IsBound : Option Finite → Type 0
-IsBound none = Unit {0}
-IsBound (some value) = IsFinite value.field-0
-
-abbrev pub AreOrdered : (least most : Option Finite) → Type 0
-AreOrdered (some least) (some most) = lt (number most.field-0) (number least.field-0) ≡ false
-AreOrdered _ _ = Unit {0}
-
--- All that `ExpHistogram::validate` checks.
-pub record IsHistogram (it : ExpHistogram) : Type 0 where
-  pub threshold : IsFinite it.zero_threshold.field-0
-  pub sum : IsFinite it.sum.field-0
-  pub least : IsBound it.min
-  pub most : IsBound it.max
-  pub scale : negsuc 3 ≤ℤ it.scale × it.scale ≤ℤ pos 20
-  pub above_zero : lt (number it.zero_threshold.field-0) (number 0) ≡ false
-  pub ordered : AreOrdered it.min it.max
-  pub short : length it.positive ≤ types.model-MAX_HISTOGRAM_RUNS × length it.negative ≤ types.model-MAX_HISTOGRAM_RUNS
-  pub positive : AreRuns none it.positive
-  pub negative : AreRuns none it.negative
-  pub count : it.zero_count + total it.positive + total it.negative ≡ it.count
-  pub fits : it.count < 2 ^ 64
-
-unfoldable pub bound : Option Finite → List ℕ
-bound none = [ 0 ]
-bound (some value) = 1 ∷ varint value.field-0
+-- The run reader needs only the scalar widths. The shared importer
+-- checks strict ordering, reachability, counts and the zero boundary.
+abbrev pub AreRuns : List BucketRun → Type 0
+AreRuns xs = (i : ℕ) (run : BucketRun) → get_elem? xs i ≡ some run → Fits 32 run.offset × (run.count < 2 ^ 64)
 
 abbrev pub placed : (previous : ℤ) → BucketRun → List ℕ
 placed previous run = varint (zigzag (run.offset -ℤ previous)) ++ varint run.count
@@ -111,63 +32,90 @@ offsets previous (run ∷ rest) = placed previous run ++ offsets run.offset rest
 unfoldable pub runs : List BucketRun → List ℕ
 runs its = varint (length its) ++ offsets (pos 0) its
 
-unfoldable pub histogram : ExpHistogram → List ℕ
-histogram it =
-    varint (zigzag it.scale) ++ (varint it.zero_threshold.field-0 ++ (varint it.zero_count ++ (varint it.count
-    ++ (varint it.sum.field-0 ++ (bound it.min ++ (bound it.max ++ (runs it.positive ++ runs it.negative)))))))
+abbrev pub IsFinite : Finite → Type 0
+IsFinite value = value.field-0 < 2 ^ 64 × ¬ (value.field-0 / 2 ^ 52 % 2048 ≡ 2047)
 
--- ---- Samples
+abbrev pub IsBound : Option Finite → Type 0
+IsBound none = Unit {0}
+IsBound (some value) = IsFinite value
 
--- What the value column keeps from one sample to the next.
-pub record Column : Type 0 where
-  pub counter : ℕ
-  pub counting : Bool
-  pub floats : Floats
+abbrev pub bound : Option Finite → List ℕ
+bound none = [ 0 ]
+bound (some value) = 1 ∷ little_endian 8 value.field-0
 
-abbrev pub column : (counter : ℕ) (counting : Bool) (previous leading trailing : ℕ) (windowed : Bool) → Column
-column counter counting previous leading trailing windowed =
-    record { counter = counter; counting = counting; floats = floats previous leading trailing windowed }
+abbrev pub temporality : Temporality → List ℕ
+temporality (Cumulative none) = [ 0 ]
+temporality (Cumulative (some start)) = 1 ∷ varint start
+temporality (Delta window) = 2 ∷ varint window
 
--- A counter goes by its growth, unless it was reset or nothing came before it.
-abbrev pub WritesCounter : (state : Column) (value : ℕ) (bytes : List ℕ) (next : Column) → Type 0
-WritesCounter state value bytes next =
-    (bytes ≡ 0 ∷ cond (state.counting && leb state.counter value) (0 ∷ varint (value - state.counter)) (1 ∷ varint value))
-    × (next ≡ record { counter = value; counting = true; floats = state.floats })
+abbrev pub FitsTime : Temporality → Type 0
+FitsTime (Cumulative none) = Unit {0}
+FitsTime (Cumulative (some start)) = start < 2 ^ 64
+FitsTime (Delta window) = window < 2 ^ 64
 
--- Any other sample ends the run of counters.
-abbrev pub stopped : Column → Floats → Column
-stopped state next = record { counter = state.counter; counting = false; floats = next }
+abbrev pub IsHistogram : ExpHistogram → Type 0
+IsHistogram h =
+    Importable h × Fits 8 h.scale × (h.max_buckets < 2 ^ 16) × (h.zero_count < 2 ^ 64)
+    × IsFinite h.zero_threshold × IsFinite h.sum × IsBound h.min × IsBound h.max
+    × AreRuns h.positive × AreRuns h.negative
 
-abbrev pub WritesFloatAs : (kind : ℕ) (state : Column) (bits : ℕ) (bytes : List ℕ) (next : Column) → Type 0
-WritesFloatAs kind state bits bytes next =
-    (float : List ℕ) × (after : Floats) × WritesFloat state.floats bits float after × (bytes ≡ kind ∷ float)
-    × (next ≡ stopped state after)
+abbrev pub histogram_cost : ExpHistogram → ℕ
+histogram_cost h = length h.positive * 16 + length h.negative * 16 + 48
 
--- `bytes` stand for `value` after `state`, and leave `next`.
-abbrev pub WritesValue : (state : Column) (value : SampleValue) (bytes : List ℕ) (next : Column) → Type 0
-WritesValue state (Counter (types.model-CounterValue.Integer value)) bytes next = WritesCounter state value bytes next
-WritesValue state (Counter (types.model-CounterValue.Float value)) bytes next = WritesFloatAs 1 state value.field-0 bytes next
-WritesValue state (Gauge (types.model-GaugeValue.Integer value)) bytes next =
-    (bytes ≡ 2 ∷ varint (zigzag value)) × (next ≡ stopped state state.floats)
-WritesValue state (Gauge (types.model-GaugeValue.Float value)) bytes next = WritesFloatAs 3 state value.field-0 bytes next
-WritesValue state (Histogram value) bytes next = (bytes ≡ 4 ∷ histogram value) × (next ≡ stopped state state.floats)
-WritesValue state EndOfSeries bytes next = (bytes ≡ [ 5 ]) × (next ≡ stopped state state.floats)
+abbrev pub histogram : ExpHistogram → List ℕ
+histogram h =
+    varint (zigzag h.scale) ++ (varint h.max_buckets ++ (little_endian 8 h.zero_threshold.field-0 ++
+    (varint h.zero_count ++ (varint h.count_total ++ (little_endian 8 h.sum.field-0 ++
+    (bound h.min ++ (bound h.max ++ (runs h.positive ++ runs h.negative))))))))
 
--- A value that `MetricSample::validate` lets pass, in the range of its type.
+abbrev pub counter : SampleValue → Option ℕ
+counter (Counter (types.model-CounterValue.Integer n)) = some n
+counter _ = none
+
+abbrev pub counted : Option ℕ → ℕ → List ℕ
+counted none n = 0 ∷ varint n
+counted (some last) n = cond (leb last n) (6 ∷ varint (n - last)) (0 ∷ varint n)
+
+abbrev pub value : Option ℕ → SampleValue → List ℕ
+value previous (Counter (types.model-CounterValue.Integer n)) = counted previous n
+value _ (Counter (types.model-CounterValue.Float n)) = 1 ∷ little_endian 8 n.field-0
+value _ (Gauge (types.model-GaugeValue.Integer n)) = 2 ∷ varint (zigzag n)
+value _ (Gauge (types.model-GaugeValue.Float n)) = 3 ∷ little_endian 8 n.field-0
+value _ (Histogram h) = 4 ∷ histogram h
+value _ EndOfSeries = [ 5 ]
+
 abbrev pub IsValue : SampleValue → Type 0
-IsValue (Counter (types.model-CounterValue.Integer value)) = value < 2 ^ 64
-IsValue (Counter (types.model-CounterValue.Float value)) = IsFinite value.field-0
-IsValue (Gauge (types.model-GaugeValue.Integer value)) = Fits 64 value
-IsValue (Gauge (types.model-GaugeValue.Float value)) = IsFinite value.field-0
-IsValue (Histogram value) = IsHistogram value
+IsValue (Counter (types.model-CounterValue.Integer n)) = n < 2 ^ 64
+IsValue (Counter (types.model-CounterValue.Float n)) = IsFinite n
+IsValue (Gauge (types.model-GaugeValue.Integer n)) = Fits 64 n
+IsValue (Gauge (types.model-GaugeValue.Float n)) = IsFinite n
+IsValue (Histogram h) = IsHistogram h
 IsValue EndOfSeries = Unit {0}
 
--- What the decoder charges for a histogram's runs, and for a value.
-abbrev pub histogram_cost : ExpHistogram → ℕ
-histogram_cost it = length it.positive * 16 + 24 + (length it.negative * 16 + 24)
-
 abbrev pub value_cost : SampleValue → ℕ
-value_cost (Histogram value) = histogram_cost value
-value_cost (Counter _) = 0
-value_cost (Gauge _) = 0
-value_cost EndOfSeries = 0
+value_cost (Histogram h) = histogram_cost h
+value_cost _ = 0
+
+abbrev pub AtTime : Temporality → ℕ → Type 0
+AtTime (Cumulative none) _ = Unit {0}
+AtTime (Cumulative (some start)) now = start ≤ now
+AtTime (Delta window) _ = 0 < window
+
+abbrev pub stream : Option ℕ → Option ℕ → List Point → List ℕ
+stream _ _ [] = []
+stream last previous (p ∷ tail) =
+    time last p.timestamp_ms ++ (value previous p.value ++ stream (some p.timestamp_ms) (counter p.value) tail)
+
+abbrev pub payload : List Point → ℕ
+payload [] = 0
+payload (p ∷ tail) = value_cost p.value + payload tail
+
+abbrev pub ValidStream : Temporality → List Point → Type 0
+ValidStream _ [] = Unit {0}
+ValidStream t (p ∷ tail) = (p.timestamp_ms < 2 ^ 64) × AtTime t p.timestamp_ms × IsValue p.value × ValidStream t tail
+
+abbrev pub points : List Point → List ℕ
+points xs = varint (length xs) ++ stream none none xs
+
+abbrev pub points_cost : List Point → ℕ
+points_cost xs = length xs * 160 + 24 + payload xs

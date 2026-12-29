@@ -2,7 +2,7 @@
 
 `metrics_core` is a leaf crate. It owns the values and checks that can be shared without pulling in a frame codec, query engine, or histogram.
 
-- `Scope::parse` accepts a nonempty path of up to 4,096 UTF-8 bytes and 32 segments, matching the existing wire and query limits. Only `\/` and `\\` are escapes. Empty segments, `.`, `..`, `*`, `**`, `.overflow`, and Unicode control characters are invalid. Validation borrows slices of the input. Only the owned result needs a string allocation.
+- `Scope::parse` accepts a nonempty path of up to 4,096 UTF-8 bytes and 32 segments, matching the existing wire and query limits. Only `\/` and `\\` are escapes. Empty segments, `.`, `..`, `*`, `**`, `.overflow`, and Unicode control characters are invalid. Validation borrows slices of the input. Only the owned result needs a string allocation. `Scope::from_string` validates an existing allocation and takes ownership.
 - `boundary_prefix` validates both paths before comparing their encoded bytes. This keeps the slash in `a\/b` inside the segment. `ScopeSelector::matches` checks the same boundary and uses the unescaped depth and the separate overflow flag.
 - `valid_text` checks nonempty text against a caller-supplied byte limit and rejects Unicode controls.
 - `Finite` keeps the binary64 bits, including both signs of zero and subnormals. Both constructors reject NaNs and infinities.
@@ -22,7 +22,8 @@
 | --- | --- |
 | MIR terminates, never panics, has no undefined behavior, and permits only fallible allocation. | **Proven** by Rattle with [Allows.antt](specs/Allows.antt). |
 | A successful prefix check or selector match implies byte-prefix containment ending at equality or a slash. | **Proven** by the [postconditions](src/scope.rt) and [boundary proof](proofs/Lib.antt). |
-| Successful `Finite::from_bits` preserves the bits and excludes the all-ones exponent. | **Proven** by the [constructor contract](src/number.rt). |
+| A scope accepted by the shared validator retains its bytes. Reconstructing that scope from the same owned text succeeds. | **Proven** against the [byte scan](specs/Lib.antt) by [constructor contracts](src/scope.rt) and [loop invariants](proofs/Invariants.antt). |
+| `Finite::from_bits` accepts exactly the patterns without an all-ones exponent and preserves the bits. | **Proven** by the [constructor contract](src/number.rt). |
 | Escape and control handling, selector semantics, float conversions, varint canonicality and signed round trips. | **Tested** using [Rust](../../tests/core.rs), [WasmGC and LLVM wasm32](../../tests/core.mjs). |
 <!-- /proven -->
 

@@ -17,16 +17,17 @@ fn sample(op: u8, pick: u8, at: u64, amount: u8) -> Result<MetricSample, WireErr
     let started = Temporality::Cumulative { start_ms: Some(1) };
     let unknown = Temporality::Cumulative { start_ms: None };
     let integer = SampleValue::Counter(CounterValue::Integer(amount as u64));
-    let sum = Finite::new(MaybeNan::new(amount as f64))?;
+    let sum = Finite::new(MaybeNan::new(amount as f64)).ok_or(WireError::NonFinite)?;
     match op % 8 {
         0 | 1 => MetricSample::new(at, scope, "bytes", labels, delta, integer),
         2 => MetricSample::new(at, scope, "requests", labels, started, integer),
         3 => MetricSample::new(at, scope, "legacy", labels, unknown, integer),
         4 => MetricSample::new(at, scope, "load", labels, unknown, SampleValue::Gauge(GaugeValue::Integer(amount as i64))),
         5 | 6 => {
-            let mut histogram = ExpHistogram::new(3, Finite::new(MaybeNan::new(0.0))?, 1, sum, None, None)?;
-            histogram.push_positive(amount as i32, 1)?;
-            histogram.push_positive((amount as i32).saturating_add(5), pick as u64 | 1)?;
+            let runs = [BucketRun { offset: amount as i32, count: 1 },
+                BucketRun { offset: amount as i32 + 5, count: pick as u64 | 1 }];
+            let histogram = ExpHistogram::from_runs(3, 160, Finite::zero(), 1, &runs, &[], 2 + (pick as u64 | 1), sum, None, None)
+                .ok_or(WireError::Invalid)?;
             MetricSample::new(at, scope, if op % 8 == 5 { "latency" } else { "lifetime" }, labels, if op % 8 == 5 { delta } else { started }, SampleValue::Histogram(histogram))
         }
         _ => MetricSample::new(at, scope, "requests", labels, started, SampleValue::EndOfSeries),

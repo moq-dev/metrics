@@ -61,18 +61,31 @@ fn full_batch() -> Batch {
     let load = SampleValue::Gauge(GaugeValue::Float(finite(-0.0)));
     push(&mut batch, 104, "load", UNKNOWN_START, load);
 
-    let mut histogram = ExpHistogram::new(
-        -4,
+    let histogram = ExpHistogram::from_runs(
+        2,
+        37,
         finite(0.25),
         3,
+        &[
+            BucketRun {
+                offset: -8,
+                count: 1,
+            },
+            BucketRun {
+                offset: 4095,
+                count: 2,
+            },
+        ],
+        &[BucketRun {
+            offset: -7,
+            count: 4,
+        }],
+        10,
         finite(12.5),
         Some(finite(-2.0)),
         Some(finite(8.0)),
     )
     .expect("histogram");
-    histogram.push_positive(i32::MIN, 1).expect("first run");
-    histogram.push_positive(i32::MAX, 2).expect("widest gap");
-    histogram.push_negative(-7, 4).expect("negative run");
     push(
         &mut batch,
         105,
@@ -152,8 +165,13 @@ fn check_full(batch: &Batch) {
 
     let histogram = batch.sample_histogram(5).expect("a histogram");
     assert_eq!(
-        (histogram.scale, histogram.zero_count, histogram.count),
-        (-4, 3, 10)
+        (
+            histogram.scale,
+            histogram.max_buckets,
+            histogram.zero_count,
+            histogram.count
+        ),
+        (2, 37, 3, 10)
     );
     assert_eq!(
         (histogram.zero_threshold.get(), histogram.sum.get()),
@@ -163,8 +181,8 @@ fn check_full(batch: &Batch) {
     assert_eq!(histogram.max.map(|it| it.get()), Some(8.0));
     assert_eq!((histogram.positive_runs, histogram.negative_runs), (2, 1));
     let run = |offset, count| Some(BucketRun { offset, count });
-    assert!(batch.sample_positive_run(5, 0) == run(i32::MIN, 1));
-    assert!(batch.sample_positive_run(5, 1) == run(i32::MAX, 2));
+    assert!(batch.sample_positive_run(5, 0) == run(-8, 1));
+    assert!(batch.sample_positive_run(5, 1) == run(4095, 2));
     assert!(batch.sample_positive_run(5, 2).is_none());
     assert!(batch.sample_negative_run(5, 0) == run(-7, 4));
 
@@ -212,7 +230,7 @@ fn accessors_give_nothing_for_another_kind_or_index() {
 #[test]
 fn invalid_values_are_refused_where_they_are_made() {
     for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        assert!(matches!(Finite::new(value), Err(WireError::NonFinite)));
+        assert!(Finite::new(value).is_none());
     }
 
     let mut own = labels(&[("b", "2"), ("a", "1")]);
@@ -233,14 +251,45 @@ fn invalid_values_are_refused_where_they_are_made() {
     assert!(new("a", "name", later) == Some(WireError::Invalid));
 
     let zero = || finite(0.0);
-    let backwards = ExpHistogram::new(0, zero(), 0, zero(), Some(finite(2.0)), Some(finite(1.0)));
-    assert!(matches!(backwards, Err(WireError::Invalid)));
-    let mut histogram = ExpHistogram::new(0, zero(), u64::MAX, zero(), None, None).expect("empty");
-    assert!(histogram.push_positive(0, 1) == Err(WireError::Overflow));
-    let mut histogram = ExpHistogram::new(0, zero(), 0, zero(), None, None).expect("empty");
-    assert!(histogram.push_positive(0, 0) == Err(WireError::NonCanonical));
-    assert!(histogram.push_positive(3, 1).is_ok());
-    assert!(histogram.push_positive(3, 1) == Err(WireError::NonCanonical));
+    assert!(
+        ExpHistogram::from_runs(
+            0,
+            160,
+            zero(),
+            0,
+            &[],
+            &[],
+            0,
+            zero(),
+            Some(finite(2.0)),
+            Some(finite(1.0))
+        )
+        .is_none()
+    );
+    let check = |zeros, runs: &[BucketRun], total| {
+        ExpHistogram::from_runs(0, 160, zero(), zeros, runs, &[], total, zero(), None, None)
+    };
+    let run = BucketRun {
+        offset: 3,
+        count: 1,
+    };
+    assert!(check(u64::MAX, &[run], 0).is_none());
+    assert!(
+        check(
+            0,
+            &[BucketRun {
+                offset: 1,
+                count: 0
+            }],
+            0
+        )
+        .is_none()
+    );
+    assert!(check(0, &[run], 1).is_some());
+    assert!(check(0, &[run, run], 2).is_none());
+    for offset in [-1076, 1024] {
+        assert!(check(0, &[BucketRun { offset, count: 1 }], 1).is_none());
+    }
 }
 
 #[test]
@@ -251,12 +300,33 @@ fn every_list_stops_at_its_limit() {
     }
     assert!(own.insert("one-more", "v") == Err(WireError::Limit));
 
-    let mut histogram =
-        ExpHistogram::new(0, finite(0.0), 0, finite(0.0), None, None).expect("empty");
-    for offset in 0..160 {
-        assert!(histogram.push_negative(offset, 1).is_ok());
-    }
-    assert!(histogram.push_negative(160, 1) == Err(WireError::Limit));
+    let runs: Vec<_> = (0..=160)
+        .map(|offset| BucketRun { offset, count: 1 })
+        .collect();
+    let histogram = |n| {
+        ExpHistogram::from_runs(
+            0,
+            160,
+            finite(0.0),
+            0,
+            &[],
+            &runs[..n],
+            n as u64,
+            finite(0.0),
+            None,
+            None,
+        )
+    };
+    let mut one = Batch::new(1, 1);
+    push(
+        &mut one,
+        1,
+        "h",
+        UNKNOWN_START,
+        SampleValue::Histogram(histogram(160).unwrap()),
+    );
+    check_round_trip(&one);
+    assert!(histogram(161).is_none());
 
     let event = || Event::new(1, 1, "a", "kind", Labels::empty()).expect("event");
     let mut full = event();
@@ -369,7 +439,7 @@ fn hostile_frames_are_refused_or_read_back_the_same() {
 }
 
 /// The digest of `seeded` frames that `metrics_wire.mjs` also has to write.
-const CORPUS_DIGEST: u64 = 0x88a7_a5f1_6113_fef2;
+const CORPUS_DIGEST: u64 = 0x7361_3584_f89e_0d3a;
 const SHARED_BATCHES: u64 = 64;
 
 /// Valid batches from a seed. `metrics_wire.mjs` makes the same draws in the same order.
@@ -390,7 +460,7 @@ impl Seeded {
         self.next() % below
     }
 
-    /// Mostly near the last one, so that its window is kept or has to widen.
+    /// Include adjacent bit patterns, signed zeros and subnormals.
     fn float(&mut self) -> Finite {
         self.bits = match self.pick(8) {
             0 => 0,
@@ -428,17 +498,21 @@ impl Seeded {
         labels
     }
 
-    fn runs(&mut self) -> Vec<(i32, u64)> {
-        let mut offset = [i32::MIN, self.pick(100) as i32][self.pick(2) as usize];
+    fn runs(&mut self, scale: i8) -> Vec<BucketRun> {
+        let last = (64 << (scale + 4)) - 1;
+        let mut offset = self.pick(8) as i32;
         let mut runs = Vec::new();
         for _ in 0..self.pick(5) {
-            runs.push((offset, 1 + self.pick(1000)));
-            if offset == i32::MAX {
+            runs.push(BucketRun {
+                offset,
+                count: 1 + self.pick(1000),
+            });
+            if offset == last {
                 break;
             }
             offset = match self.pick(3) {
-                0 => i32::MAX,
-                _ => offset + 1 + self.pick(50) as i32,
+                0 => last,
+                _ => (offset + 1 + self.pick(50) as i32).min(last),
             };
         }
         runs
@@ -453,15 +527,16 @@ impl Seeded {
             0 => (None, None),
             _ => (Some(finite(-2.0)), Some(finite(8.0))),
         };
-        let mut histogram =
-            ExpHistogram::new(scale, threshold, zeros, sum, min, max).expect("histogram");
-        for (offset, count) in self.runs() {
-            histogram.push_positive(offset, count).expect("run");
-        }
-        for (offset, count) in self.runs() {
-            histogram.push_negative(offset, count).expect("run");
-        }
-        histogram
+        let positive = self.runs(scale);
+        let negative = self.runs(scale);
+        let total = positive
+            .iter()
+            .chain(&negative)
+            .fold(zeros, |sum, r| sum + r.count);
+        ExpHistogram::from_runs(
+            scale, 160, threshold, zeros, &positive, &negative, total, sum, min, max,
+        )
+        .expect("histogram")
     }
 
     fn batch(&mut self) -> Batch {
@@ -536,7 +611,10 @@ fn exact(value: &Finite) -> u64 {
 
 /// All that a batch says, with floats by their bits.
 fn dump(batch: &Batch) -> Vec<String> {
-    let mut lines = vec![format!("{} {}", batch.run_id(), batch.batch_id())];
+    let sizes: Vec<_> = (0..batch.group_count())
+        .map(|i| batch.group_size(i).unwrap())
+        .collect();
+    let mut lines = vec![format!("{} {} {sizes:?}", batch.run_id(), batch.batch_id())];
     for at in 0..batch.sample_count() {
         let value = match (batch.sample_counter(at), batch.sample_gauge(at)) {
             (Some(CounterValue::Integer(it)), None) => format!("counter {it}"),
@@ -545,8 +623,9 @@ fn dump(batch: &Batch) -> Vec<String> {
             (None, Some(GaugeValue::Float(it))) => format!("gauge bits {}", exact(&it)),
             _ => match batch.sample_histogram(at) {
                 Some(it) => format!(
-                    "histogram {} {} {} {} {} {:?} {:?} {:?} {:?}",
+                    "histogram {} {} {} {} {} {} {:?} {:?} {:?} {:?}",
                     it.scale,
+                    it.max_buckets,
                     exact(&it.zero_threshold),
                     it.zero_count,
                     it.count,
@@ -676,7 +755,7 @@ fn columns_keep_their_extremes() {
     let mut batch = Batch::new(1, 1);
     let bits = [
         1.0f64.to_bits(),
-        // The same window, one inside it, and wider ones on either side.
+        // Change individual bytes, then the exponent and sign.
         1.0f64.to_bits() ^ 0xff << 20,
         1.0f64.to_bits() ^ 0x3c << 20,
         1.0f64.to_bits() ^ 1,
@@ -783,13 +862,147 @@ fn frames_right_at_the_byte_limits_round_trip() {
     // Empty ones cost the decoder more than their bytes: 83 a field, 189 an event and 71 for the
     // other lists, all by `DecodeBudget`.
     let decoded = |events: usize, spare: usize| {
-        let strings = 3 * 24 + "a".len() + "kind".len() + "key".len();
+        let strings = 3 * (24 + 16) + "a".len() + "kind".len() + "key".len();
         let event = 128 + 17 + 20 + 24 + 24 + 64 * (48 + 19 + 16);
-        strings + 4 * 24 + (events + 1) * event + spare
+        strings + 3 * 24 + (events + 1) * event + spare
     };
     let events = (2 * MAX_FRAME_BYTES - decoded(0, 0)) / (decoded(1, 0) - decoded(0, 0)) - 1;
     let spare = largest(events as u64, 0);
     let frame = check_round_trip(&padded(events as u64, 0, spare));
     assert!(frame.len() < MAX_FRAME_BYTES);
     assert_eq!(decoded(events, spare), 2 * MAX_FRAME_BYTES);
+}
+
+#[test]
+fn interleaved_series_keep_first_use_order_and_markers() {
+    let mut batch = Batch::new(0, 1);
+    let mut add = |at, scope: &str, name: &str, region: &str, t, value| {
+        let labels = labels(&[("region", region)]);
+        let sample = MetricSample::new(at, scope, name, labels, t, value).expect("valid");
+        batch.push_sample(sample).expect("push");
+    };
+    let n = |n| SampleValue::Counter(CounterValue::Integer(n));
+    let end = || SampleValue::EndOfSeries;
+    add(10, "ab", "a", "a", UNKNOWN_START, n(500));
+    add(11, "a", "a", "a", UNKNOWN_START, end());
+    add(12, "ab", "abc", "a", UNKNOWN_START, end());
+    add(13, "ab", "a", "a", UNKNOWN_START, end());
+    add(14, "ab", "a", "ab", UNKNOWN_START, end());
+    add(
+        15,
+        "ab",
+        "a",
+        "a",
+        Temporality::Cumulative { start_ms: Some(0) },
+        end(),
+    );
+    add(
+        16,
+        "ab",
+        "a",
+        "a",
+        Temporality::Delta { window_ms: 1 },
+        end(),
+    );
+    add(
+        17,
+        "ab",
+        "a",
+        "a",
+        Temporality::Delta { window_ms: 2 },
+        end(),
+    );
+    add(18, "ab", "a", "a", UNKNOWN_START, n(800));
+    add(19, "a", "a", "a", UNKNOWN_START, n(3));
+    add(
+        20,
+        "ab",
+        "a",
+        "a",
+        UNKNOWN_START,
+        SampleValue::Gauge(GaugeValue::Integer(-3)),
+    );
+
+    assert_eq!(batch.group_count(), 7);
+    assert_eq!(batch.group_size(0), Some(4));
+    assert_eq!(batch.group_size(1), Some(2));
+    assert_eq!(batch.group_size(7), None);
+    let times: Vec<_> = (0..batch.sample_count())
+        .map(|i| batch.sample_timestamp_ms(i).unwrap())
+        .collect();
+    assert_eq!(times, [10, 13, 18, 20, 11, 19, 12, 14, 15, 16, 17]);
+    let frame = check_round_trip(&batch);
+    // The scope, name, label values and keys collide by prefix or repeat across roles.
+    assert_eq!(frame[22], 4);
+}
+
+fn header() -> Vec<u8> {
+    let mut bytes = b"MW01\x03".to_vec();
+    bytes.extend([0; 17]); // Run ID and batch ID.
+    bytes
+}
+
+#[test]
+fn counter_increments_restart_after_resets_and_markers() {
+    let mut batch = Batch::new(0, 0);
+    for (at, n) in [Some(300), Some(301), Some(2), Some(2), None, Some(3)]
+        .into_iter()
+        .enumerate()
+    {
+        let value = n.map_or(SampleValue::EndOfSeries, |x| {
+            SampleValue::Counter(CounterValue::Integer(x))
+        });
+        let sample = MetricSample::new(at as u64, "s", "s", Labels::empty(), UNKNOWN_START, value)
+            .expect("counter");
+        batch.push_sample(sample).expect("point");
+    }
+    let mut expected = header();
+    expected.extend([1, 1, b's', 1, 0, 0, 0, 0, 6]); // Dictionary, group count, metadata and point count.
+    expected.extend([0, 0, 172, 2, 2, 6, 1, 2, 0, 2, 2, 6, 0, 2, 5, 2, 0, 3, 0]);
+    assert_eq!(check_round_trip(&batch), expected);
+}
+
+#[test]
+fn malformed_groups_and_overflowing_increments_are_rejected() {
+    let decode = |body: &[u8]| {
+        let mut bytes = header();
+        bytes.extend([1, 1, b's']);
+        bytes.extend(body);
+        Batch::decode(&bytes).err()
+    };
+    assert!(decode(&[1, 0, 0, 0, 0, 0, 0]) == Some(WireError::NonCanonical));
+    assert!(
+        decode(&[2, 0, 0, 0, 0, 1, 0, 5, 0, 0, 0, 0, 1, 0, 5, 0]) == Some(WireError::NonCanonical)
+    );
+    assert!(decode(&[1, 0, 0, 0, 0, 1, 0, 6, 1, 0]) == Some(WireError::Invalid));
+    let mut body = vec![1, 0, 0, 0, 0, 2, 0, 0];
+    body.extend([255; 9]);
+    body.extend([1, 2, 6, 1, 0]);
+    assert!(decode(&body) == Some(WireError::Overflow));
+
+    let mut body = vec![2, 0, 0, 0, 0, 128, 8]; // 1,024 in one group.
+    for _ in 0..1024 {
+        body.extend([0, 5]);
+    }
+    body.extend([0, 0, 0, 2, 1, 1, 0, 5, 0]); // One more in a different window.
+    assert!(decode(&body) == Some(WireError::Limit));
+}
+
+#[test]
+fn repeated_dictionary_references_exhaust_the_decoded_budget_on_both_paths() {
+    let mut bytes = header();
+    let scope = "x".repeat(4096);
+    bytes.extend([2, 128, 32]);
+    bytes.extend(scope.as_bytes());
+    bytes.extend([1, b'k', 0, 128, 4]); // No groups and 512 events.
+    let mut batch = Batch::new(0, 0);
+    for _ in 0..512 {
+        bytes.extend([0, 0, 0, 1, 0, 0]);
+        batch
+            .push_event(Event::new(0, 0, &scope, "k", Labels::empty()).expect("event"))
+            .expect("room");
+    }
+    assert!(bytes.len() < 8192);
+    assert!(matches!(Batch::decode(&bytes), Err(WireError::Limit)));
+    assert!(matches!(batch.encode(), Err(WireError::Limit)));
 }

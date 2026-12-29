@@ -1,0 +1,90 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Mapping ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Numbers.Int use saturated
+from Rattle.metrics_sketch.crate.needs use
+    mapping-raw_bucket_index-loop-place-init-goal,
+    mapping-raw_bucket_index-loop-place-preserved-goal,
+    mapping-raw_bucket_index-returns-goal,
+    mapping-populated-returns-then-index-offset-goal, mapping-populated-loop-lo-preserved-goal,
+    mapping-populated-returns-goal
+from Rattle.metrics_sketch.specs.Mapping use raw, refine, square, search
+from RattleIntegers.Integer use ltb_ℤ, pos, positive_part, ℤ, ◌+ℤ◌, ◌/ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from native.Bool use ltb
+from std.Bool use cond, false, true
+from std.Logic use inl, inr
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+done : (fuel x : ℕ) (i p : ℤ) → p ≤ℤ pos 0 → refine fuel x i p ≡ i
+unfolding refine
+done zero x i p _ = refl
+done (suc fuel) x i p small = grind
+
+more : (fuel x : ℕ) (i p : ℤ) → pos 0 <ℤ p
+    → refine (suc fuel) x i p ≡
+        refine fuel (cond (ltb (square x) (2 ^ 96)) (square x) (square x / 2))
+          (cond (ltb (square x) (2 ^ 96)) i (saturated 32 (i +ℤ p))) (p /ℤ pos 2)
+unfolding refine
+more fuel x i p large = grind
+
+pub mapping-raw_bucket_index-loop-place-init {𝓁} : mapping-raw_bucket_index-loop-place-init-goal {𝓁}
+mapping-raw_bucket_index-loop-place-init known =
+    (524288, grind auto, elim known.if-bits-lt4503599627370496.branch [
+      | inl sub ↦ grind (auto, sub.leading_zeros.ensures.value.above_one (grind auto))
+      | inr normal ↦ grind auto
+    ])
+
+pub mapping-raw_bucket_index-loop-place-preserved {𝓁} : mapping-raw_bucket_index-loop-place-preserved-goal {𝓁}
+mapping-raw_bucket_index-loop-place-preserved known =
+    let (fuel, bound, was) = known.loop-place.invariant in
+    let old = known.loop-place in
+    let step = more (fuel - 1) old.remainder old.index old.place known.loop-place-test.is in
+    let enough : suc (fuel - 1) ≡ fuel = grind auto in
+    let y : known.wrapping_add-remainder.result ≡ square old.remainder = grind auto in
+    (fuel - 1, grind auto, elim known.if-remainder.branch [
+      | inl large ↦ grind auto
+      | inr small ↦ grind auto
+    ])
+
+pub mapping-raw_bucket_index-returns {𝓁} : mapping-raw_bucket_index-returns-goal {𝓁}
+mapping-raw_bucket_index-returns known =
+    let (fuel, _, was) = known.loop-place.invariant in
+    sym (done fuel _ _ _ known.loop-place-test.is) ∙ was
+
+miss : (fuel lo hi : ℕ) (offset scale : ℤ) → hi < lo → search fuel lo hi offset scale ≡ false
+unfolding search
+miss zero lo hi offset scale _ = refl
+miss (suc fuel) lo hi offset scale after = grind
+
+step : (fuel lo hi : ℕ) (offset scale : ℤ) → lo ≤ hi →
+    let mid = lo + (hi - lo) / 2 in
+    let index = raw mid scale in
+    search (suc fuel) lo hi offset scale ≡
+        cond (ltb_ℤ index offset) (search fuel (mid + 1) hi offset scale)
+            (cond (ltb_ℤ offset index) (search fuel lo (mid - 1) offset scale) true)
+unfolding search
+step fuel lo hi offset scale before = grind
+
+pub mapping-populated-returns-then-index-offset {𝓁} : mapping-populated-returns-then-index-offset-goal {𝓁}
+mapping-populated-returns-then-index-offset known =
+    let (fuel, bound, was) = known.loop-lo.invariant.2 in
+    let enough : suc (fuel - 1) ≡ fuel = grind auto in
+    let read = step (fuel - 1) _ _ known.args.offset known.args.scale known.loop-lo-test.is in
+    grind auto
+
+pub mapping-populated-loop-lo-preserved {𝓁} : mapping-populated-loop-lo-preserved-goal {𝓁}
+mapping-populated-loop-lo-preserved known =
+    let (fuel, bound, was) = known.loop-lo.invariant.2 in
+    let enough : suc (fuel - 1) ≡ fuel = grind auto in
+    let read = step (fuel - 1) _ _ known.args.offset known.args.scale known.loop-lo-test.is in
+    (grind auto, grind auto, (fuel - 1, grind auto, elim known.if-index-offset-2.branch [
+      | inl lower ↦ grind auto
+      | inr higher ↦ grind auto
+    ]))
+
+pub mapping-populated-returns {𝓁} : mapping-populated-returns-goal {𝓁}
+mapping-populated-returns known =
+    let (fuel, _, was) = known.loop-lo.invariant.2 in
+    sym (miss fuel _ _ _ _ known.loop-lo-test.is) ∙ was

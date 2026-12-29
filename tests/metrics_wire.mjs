@@ -37,7 +37,7 @@ function wire(api) {
 		return lent === null ? null : types.str.split(lent);
 	};
 	const number = (value) => {
-		const got = own.Finite.get(value);
+		const got = api.metrics_core.Finite.get(value);
 		value[Symbol.dispose]();
 		return got;
 	};
@@ -48,12 +48,12 @@ function wire(api) {
 	};
 	const range = (count) => Array.from({ length: count }, (_, index) => index);
 	const run = (value) => {
-		const got = option("metrics_wire_model_BucketRun", value);
-		return got === null ? null : { ...own.BucketRun.split(got).fields };
+		const got = option("metrics_sketch_exp_BucketRun", value);
+		return got === null ? null : { ...api.metrics_sketch.BucketRun.split(got).fields };
 	};
 
 	const w = {
-		finite: (value) => result("metrics_wire_model_Finite", own.Finite.new(value)),
+		finite: (value) => option("metrics_core_number_Finite", api.metrics_core.Finite.new(value)),
 		start: (value) => own.Temporality.make("Cumulative", { start_ms: some("u64", value) }),
 		delta: (window_ms) => own.Temporality.make("Delta", { window_ms }),
 		counter: (tag, value) => own.SampleValue.make("Counter", { _0: own.CounterValue.make(tag, { _0: value }) }),
@@ -66,13 +66,14 @@ function wire(api) {
 			for (const [key, value] of pairs) assert.equal(w.insert(labels, key, value), null);
 			return labels;
 		},
-		histogram: (scale, threshold, zeros, sum, min, max) => {
-			const bound = (value) => some("metrics_wire_model_Finite", value === null ? null : w.finite(value));
-			const made = own.ExpHistogram.new(scale, w.finite(threshold), zeros, w.finite(sum), bound(min), bound(max));
-			return result("metrics_wire_model_ExpHistogram", made);
+		histogram: (scale, cap, threshold, zeros, sum, min, max, positive, negative) => {
+			const bound = (value) => some("metrics_core_number_Finite", value === null ? null : w.finite(value));
+			const slice = (runs) => types.Slice.make(runs.map(([offset, count]) => api.metrics_sketch.BucketRun.make({ offset, count })));
+			const total = [...positive, ...negative].reduce((n, [, count]) => n + count, zeros);
+			const made = api.metrics_sketch.ExpHistogram.from_runs(scale, cap, w.finite(threshold), zeros,
+				slice(positive), slice(negative), total, w.finite(sum), bound(min), bound(max));
+			return option("metrics_sketch_exp_ExpHistogram", made);
 		},
-		positive: (histogram, offset, count) => result("unit", own.ExpHistogram.push_positive(histogram, offset, count)),
-		negative: (histogram, offset, count) => result("unit", own.ExpHistogram.push_negative(histogram, offset, count)),
 		sample: (...args) => result("metrics_wire_model_MetricSample", call(own.MetricSample.new, ...args)),
 		event: (...args) => result("metrics_wire_model_Event", call(own.Event.new, ...args)),
 		field: (event, key, value) => result("unit", call(own.Event.push_field, event, key, value)),
@@ -94,7 +95,7 @@ function wire(api) {
 				return [tag, tag === "Delta" ? fields.window_ms : option("u64", fields.start_ms)];
 			};
 			const bound = (value) => {
-				const got = option("metrics_wire_model_Finite", value);
+				const got = option("metrics_core_number_Finite", value);
 				return got === null ? null : number(got);
 			};
 			const histogram = (index) => {
@@ -102,7 +103,7 @@ function wire(api) {
 				if (got === null) return null;
 				const { fields } = own.HistogramSummary.split(got);
 				return {
-					scale: fields.scale,
+					scale: fields.scale, max_buckets: fields.max_buckets,
 					zero_threshold: number(fields.zero_threshold),
 					zero_count: fields.zero_count,
 					count: fields.count,
@@ -116,6 +117,7 @@ function wire(api) {
 			return {
 				run_id: b.run_id(batch),
 				batch_id: b.batch_id(batch),
+				groups: range(b.group_count(batch)).map((i) => option("u32", b.group_size(batch, i))),
 				samples: range(b.sample_count(batch)).map((index) => ({
 					at: option("u64", b.sample_timestamp_ms(batch, index)),
 					scope: text(b.sample_scope(batch, index)),
@@ -171,10 +173,7 @@ function build(w) {
 	push(103n, "ratio", w.delta(5n), w.counter("Float", w.finite(1.5)));
 	push(102n, "temperature", w.start(null), w.gauge("Integer", -(2n ** 63n)));
 	push(104n, "load", w.start(null), w.gauge("Float", w.finite(-0)));
-	const histogram = w.histogram(-4, 0.25, 3n, 12.5, -2, 8);
-	assert.equal(w.positive(histogram, -(2 ** 31), 1n), null);
-	assert.equal(w.positive(histogram, 2 ** 31 - 1, 2n), null);
-	assert.equal(w.negative(histogram, -7, 4n), null);
+	const histogram = w.histogram(2, 37, 0.25, 3n, 12.5, -2, 8, [[-8, 1n], [4095, 2n]], [[-7, 4n]]);
 	push(105n, "latency", w.delta(5n), w.histogramValue(histogram));
 	push(106n, "ended", w.start(null), w.ended());
 	const event = w.event(42n, 107n, scope, "ready", w.labels([["region", "eu"]]));
@@ -190,6 +189,7 @@ const sample = (at, name, temporality, kind, value) => ({
 const expected = {
 	run_id: runId,
 	batch_id: 77n,
+	groups: [2, 1, 1, 1, 1, 1],
 	samples: [
 		sample(100n, "requests", ["Cumulative", 50n], "Counter", { counter: ["Integer", 9007199254740993n] }),
 		sample(101n, "requests", ["Cumulative", 50n], "Counter", { counter: ["Integer", 9007199254740994n] }),
@@ -198,8 +198,8 @@ const expected = {
 		sample(104n, "load", ["Cumulative", null], "Gauge", { gauge: ["Float", -0] }),
 		sample(105n, "latency", ["Delta", 5n], "Histogram", {
 			histogram: {
-				scale: -4, zero_threshold: 0.25, zero_count: 3n, count: 10n, sum: 12.5, min: -2, max: 8,
-				positive: [{ offset: -(2 ** 31), count: 1n }, { offset: 2 ** 31 - 1, count: 2n }],
+				scale: 2, max_buckets: 37, zero_threshold: 0.25, zero_count: 3n, count: 10n, sum: 12.5, min: -2, max: 8,
+				positive: [{ offset: -8, count: 1n }, { offset: 4095, count: 2n }],
 				negative: [{ offset: -7, count: 4n }],
 			},
 		}),
@@ -211,7 +211,7 @@ const expected = {
 };
 
 /** The digest of `seeded` frames that `metrics_wire.rs` also has to write. */
-const CORPUS_DIGEST = 0x88a7a5f16113fef2n;
+const CORPUS_DIGEST = 0x73613584f89e0d3an;
 const SHARED_BATCHES = 64;
 const MAX = 2n ** 64n - 1n;
 const u64 = (value) => BigInt.asUintN(64, value);
@@ -255,14 +255,14 @@ function* seeded(w) {
 		}
 	};
 	const drawLabels = () => w.labels(["a", "b", "c"].slice(0, Number(pick(4))).map((key) => [key, `v${pick(10)}`]));
-	const runs = () => {
-		const near = Number(pick(100));
-		let offset = pick(2) === 0n ? -(2 ** 31) : near;
+	const runs = (scale) => {
+		const last = 2 ** (10 + scale) - 1;
+		let offset = Number(pick(8));
 		const got = [];
 		for (let left = pick(5); left > 0n; left--) {
 			got.push([offset, 1n + pick(1000)]);
-			if (offset === 2 ** 31 - 1) break;
-			offset = pick(3) === 0n ? 2 ** 31 - 1 : offset + 1 + Number(pick(50));
+			if (offset === last) break;
+			offset = pick(3) === 0n ? last : Math.min(last, offset + 1 + Number(pick(50)));
 		}
 		return got;
 	};
@@ -272,9 +272,7 @@ function* seeded(w) {
 		const zeros = pick(100);
 		const sum = float();
 		const [min, max] = pick(2) === 0n ? [null, null] : [-2, 8];
-		const made = w.histogram(scale, threshold, zeros, sum, min, max);
-		for (const [offset, count] of runs()) assert.equal(w.positive(made, offset, count), null);
-		for (const [offset, count] of runs()) assert.equal(w.negative(made, offset, count), null);
+		const made = w.histogram(scale, 160, threshold, zeros, sum, min, max, runs(scale), runs(scale));
 		return w.histogramValue(made);
 	};
 	for (;;) {
@@ -394,13 +392,13 @@ for (const load of [loadGC, loadLLVM]) {
 	assert.deepEqual(w.dump(decoded), expected);
 	for (const it of [batch, decoded]) it[Symbol.dispose]();
 
-	assert.deepEqual(w.finite(Number.NaN), { error: "NonFinite" });
+	assert.equal(w.finite(Number.NaN), null);
 	const own = w.labels([["a", "1"]]);
 	assert.deepEqual(w.insert(own, "a", "2"), { error: "NonCanonical" });
 	own[Symbol.dispose]();
 	assert.deepEqual(w.sample(5n, "a/../b", "name", w.labels([]), w.start(null), w.ended()), { error: "Invalid" });
 	assert.deepEqual(w.sample(5n, "a", "name", w.labels([]), w.delta(0n), w.ended()), { error: "Invalid" });
-	assert.deepEqual(w.histogram(0, 0, 0n, 0, 2, 1), { error: "Invalid" });
+	assert.equal(w.histogram(0, 160, 0, 0n, 0, 2, 1, [], []), null);
 
 	for (const [name, input, answer] of recorded) {
 		assert.equal(w.recorded(name, new Uint8Array(Buffer.from(input, "hex"))), BigInt(answer), name);

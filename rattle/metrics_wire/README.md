@@ -1,23 +1,32 @@
 # Metrics wire core
 
-`metrics_wire` is the bounded Rattle core for metrics samples, structured events, and the versioned columnar wire codec. It owns canonical scopes and labels, finite numeric values, temporality, explicit `EndOfSeries` markers, and exponential-histogram bucket runs.
+`metrics_wire` groups live samples by series and carries structured events alongside them. It uses [shared scopes and finite binary64 values](../metrics_core/README.md) and the [sparse exponential histogram](../metrics_sketch/README.md). Version 3 replaces the pre-release v2 format. Readers reject earlier versions.
 
 ## Wire format and limits
 
-Frames start with magic `MW01` and version `2`, followed by:
+Counts, lengths, dictionary indices and unsigned integers use unsigned LEB128. Signed integers use zigzag followed by unsigned LEB128. Floats use eight little-endian bytes, preserving signed zero and subnormal bits. Strings have a byte length followed by UTF-8.
 
-1. Big-endian 128-bit `run_id` and LEB128 `batch_id`.
-2. Sample count, event count, and per-batch string dictionary.
-3. Timestamp column (delta-of-delta encoded).
-4. Sample metadata (dictionary-indexed scope/name/labels and temporality).
-5. Sample value column (reset-safe integer counter deltas, zig-zag LEB128 integer gauges, Gorilla-style XOR float windows, histogram bucket runs with delta-encoded offsets and plain LEB128 counts, and `EndOfSeries`).
-6. Event records (dictionary-indexed scope, kind, labels, and field keys; inline field values).
+1. The header contains `MW01`, the byte `3`, a big-endian 128-bit `run_id` and a `batch_id`.
+2. The dictionary contains a count and the strings in first-use order. A [compressed binary trie](src/dictionary.rt) interns strings in one pass. Bit tests advance strictly down the trie. A zero terminator distinguishes a prefix from a longer string because indexed text excludes NUL. Each distinct string uses one leaf and at most one branch. Emission only reads this index and checks equality at the candidate leaf.
+3. The group count precedes the groups. A group stores scope and name indices, a label count and sorted key/value index pairs, temporality, a nonzero point count, then timestamp/value pairs. Temporality tag `0` means cumulative with unknown start, `1` carries the start in milliseconds, and `2` carries a nonzero delta window in milliseconds.
+4. The first timestamp is absolute. Later timestamps encode the low 64 bits of the difference as a signed integer. Addition wraps on read. Each group starts with fresh timestamp and counter state.
+5. The event count precedes events in insertion order. Each event stores sequence number, timestamp, scope and kind indices, labels, and a field count. Field keys use dictionary indices and values are inline strings, including empty strings and control characters.
 
-The codec rejects truncated or trailing-byte frames, unknown versions, invalid UTF-8, invalid scopes, non-finite values, zero-width delta windows, `start_ms > timestamp_ms`, inconsistent histogram counts, non-canonical labels or bucket runs, and frames exceeding byte or cardinality budgets. `EndOfSeries` is a distinct sample value so staleness never enters numeric gauges or histograms as `NaN`.
+| Point tag | Payload |
+| --- | --- |
+| `0` | Absolute unsigned counter at the start of a run or after a decrease |
+| `1` | Floating-point counter |
+| `2` | Signed integer gauge |
+| `3` | Floating-point gauge |
+| `4` | Sparse histogram |
+| `5` | End of series, no payload |
+| `6` | Unsigned increment from the immediately preceding integer counter |
 
-Event identity is deliberately outside the untrusted frame: `run_id` marks the emitter restart boundary, and a collector or relay attaches its authenticated principal after decoding.
+A histogram carries signed scale, capacity per sign, zero threshold, zero count, total count, sum, optional minimum and maximum (presence byte then float if present), then positive and negative runs. Each side starts with a count. Each run contains a signed offset difference from the previous offset (initially zero) and an unsigned count. The shared importer checks that offsets represent reachable buckets and that counts agree.
 
-Hard ceilings enforced across construction, encoding, and decoding (per-value and batch-count limits apply at construction and decode; frame size, decoded memory budget, and dictionary entry limits apply at encode and decode):
+The decoder rejects truncated and trailing frames, duplicate group keys, invalid references, noncanonical labels, invalid scopes, non-finite values, inconsistent histograms and timestamps before a known cumulative start. The authenticated emitter identity travels outside the frame. The run ID marks one start of the emitter.
+
+Construction bounds counts and individual values. Both codec paths use the same `DecodeBudget` to account for strings, each dictionary reference copied into a record, vectors, points, runs and events. Decoding charges before reserving memory. The budget uses fixed sizes on all targets. It bounds the decoded representation independently of the frame limit.
 
 | Budget | Limit |
 | --- | --- |
@@ -32,13 +41,11 @@ Hard ceilings enforced across construction, encoding, and decoding (per-value an
 
 ## The `Batch` handle
 
-`Batch` is the shared opaque API across Rattle, Rust, and both WebAssembly packages. Every value is validated at construction so a batch never holds an invalid sample or event:
+Build a batch with `Batch::new(run_id, batch_id)`, then `push_sample` and `push_event`. A series key is the scope, name, canonical labels and complete temporality, including any start or window. The first occurrence fixes group order. A value-kind change or `EndOfSeries` marker stays in the same point sequence. Interleaved pushes A1, B1, A2 therefore read back as A1, A2, B1. Failed pushes leave the batch unchanged.
 
-- **Write:** `Batch::new(run_id, batch_id)`, then `push_sample` and `push_event`. `MetricSample::new` validates the timestamp, scope, name, `Labels`, `Temporality`, and `SampleValue`. `Labels::insert` maintains canonical key order. `ExpHistogram::new` with `push_positive` and `push_negative` maintains the total count. `Event::new` takes the sequence number, timestamp, scope, kind, and labels, and `push_field` appends fields. A refused push returns `WireError` and leaves state unchanged.
-- **Frame:** `Batch::encode` and `Batch::decode`. A batch within every per-field cardinality limit can still exceed the `1 MiB` frame or `2 MiB` decoded budget, in which case `encode` returns `WireError::Limit` without modifying the batch.
-- **Read:** Indexed accessors (`sample_*`, `event_*`) return `None` for out-of-range indices or mismatched kinds, run in `O(1)` time, and lend strings without copying. `sample_histogram` returns summary fields while `sample_positive_run` and `sample_negative_run` read bucket runs by index.
+Rattle callers can iterate `groups()` and each group's `points`, or borrow `events()`. Rust and WebAssembly expose `group_count` and `group_size`. The flat `sample_*` accessors scan groups in order and return `None` for missing indices or a mismatched value kind. Event access is indexed directly. `sample_histogram` includes `max_buckets`, and the run accessors return one bucket at a time.
 
-Rattle callers can also borrow slices directly via `samples()` and `events()`.
+`encode` can return `Limit` for a batch over the dictionary, frame or decoded budget. The decoder reconstructs each group once, with no per-point copies of the metadata.
 
 ## Proven vs. tested
 
@@ -47,8 +54,8 @@ Rattle callers can also borrow slices directly via `samples()` and `events()`.
 | --- | --- |
 | The core never panics, always terminates (`#![total]`), and has no undefined behavior for any bytes or calls on a `Batch`. Each allocation can fail without aborting. | **Proven** by Rattle for the MIR of [src](src), with [fallible allocation](specs/Allows.antt) as the only allowance. |
 | Scopes, labels, finite values, temporality, histograms, events, and limits are checked where each value is made, and a refused push changes nothing. | **Tested** in [Rust](../../tests/metrics_wire.rs), and in part in [Node.js](../../tests/metrics_wire.mjs). |
-| Each primitive and column codec reads back what it wrote and stops right after it, whatever bytes precede or follow: varints, zig-zag integers, byte strings and text, floats by their bits, the timestamp column, bucket runs, histograms, and each sample value with the counter and float state it carries. | **Proven** by Rattle as [contracts on the codecs](src/codec.rt), against the format in [specs](specs). They hold where the writer succeeds; allocating readers may still return `Allocation` and require remaining decode budget. |
-| Every field of a batch survives a round trip. Every truncation of a frame is refused, and every mutated frame is refused or decodes to a batch that round-trips. | **Tested** in the interpreter and in [Rust](../../tests/metrics_wire.rs) across 4,096 seeded batches, column extremes, a full dictionary, and frames at both byte limits. No theorem says yet that `decode` undoes `encode`: end-to-end round-trip proving moves to [wire v3](../../quest/m0/wire-v3-series-grouped-codec.md). |
+| If `batch.encode()` returns bytes, `Batch::decode(&bytes)` returns `Ok(batch)` or `Err(WireError::Allocation)`. Equality includes every group, point, event and float bit pattern. | **Proven** for the public [MIR methods](src/batch.rt). The encoder supplies a [frame witness](specs/Records.antt) including exact dictionary references and charges. The decoder consumes that frame to its end. [The composition](src/cases.rt) applies to an arbitrary batch. |
+| Every truncation of the golden frame is refused. Mutations either fail or yield a batch that round-trips. Boundary and randomized batches exercise exact decoded values and re-encoding. | **Tested** with [interpreter cases](mir/cases.txt) and [Rust](../../tests/metrics_wire.rs), including 4,096 seeded batches, wrapping clocks, resets, interleaving, a full dictionary and both byte limits. The inverse theorem concerns bytes from successful encodes. It makes no claim of canonical input bytes for arbitrary accepted frames. |
 | Rust, WasmGC, and LLVM wasm32 write [the same golden frame](../../tests/metrics_wire.hex) and read identical fields from it. All three write identical bytes for 64 seeded batches, and both WebAssembly packages agree on the hostile corpus. | **Tested** in [Rust](../../tests/metrics_wire.rs) and [Node.js](../../tests/metrics_wire.mjs) on the output of `mir2rs`, `mir2wasmgc`, and `mir2llvm`. |
 <!-- /proven -->
 

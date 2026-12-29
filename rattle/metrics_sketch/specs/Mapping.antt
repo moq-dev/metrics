@@ -1,0 +1,83 @@
+-- Deterministic bucket selection for the import checks. These are operational
+-- definitions, independent of any approximation error in the logarithm.
+from Prim.Native.Nat use bit_or, log2, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.core.specs.Numbers.Int use div_euclid, saturated
+from RattleIntegers.Integer use ltb_ℤ, magnitude, negsuc, pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌/ℤ◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+
+abbrev pub factor : ℤ → ℤ
+factor scale = cond (ltb_ℤ scale (negsuc 3)) (pos 1048576)
+    (cond (ltb_ℤ (pos 19) scale) (pos 1048576) (pos (2 ^ magnitude scale)))
+
+abbrev pub low : ℤ → ℤ
+low scale = cond (ltb_ℤ scale (pos 0))
+    (div_euclid (negsuc 1074) (factor scale))
+    (saturated 32 (saturated 32 (negsuc 1073 *ℤ factor scale) -ℤ pos 1))
+
+abbrev pub high : ℤ → ℤ
+high scale = cond (ltb_ℤ scale (pos 0))
+    (div_euclid (pos 1023) (factor scale))
+    (saturated 32 (saturated 32 (pos 1024 *ℤ factor scale) -ℤ pos 1))
+
+-- The two limbs in one fixed-point square. Model the machine operations
+-- exactly, including the width of each wrapping operation.
+abbrev pub square : ℕ → ℕ
+square x =
+    let hi = x / 2 ^ 48 in
+    let lo = x % 2 ^ 48 in
+    let cross = (((hi * lo) % 2 ^ 128 * 2) % 2 ^ 128 + ((lo * lo) % 2 ^ 128) / 2 ^ 48) % 2 ^ 128 in
+    (((hi * hi) % 2 ^ 128 * 2) % 2 ^ 128 + cross / 2 ^ 47) % 2 ^ 128
+
+unfoldable pub refine : (fuel x : ℕ) → (index place : ℤ) → ℤ
+refine zero _ index _ = index
+refine (suc fuel) x index place =
+    cond (ltb_ℤ (pos 0) place)
+        (let y = square x in
+         let small = ltb y (2 ^ 96) in
+         refine fuel (cond small y (y / 2)) (cond small index (saturated 32 (index +ℤ place))) (place /ℤ pos 2))
+        index
+
+abbrev pub shift : ℕ → ℕ
+shift bits = 52 - log2 bits
+
+abbrev pub exponent : ℕ → ℤ
+exponent bits = cond (ltb bits (2 ^ 52)) (negsuc 1021 -ℤ pos (shift bits)) (pos (bits / 2 ^ 52) -ℤ pos 1023)
+
+abbrev pub mantissa : ℕ → ℕ
+mantissa bits = cond (ltb bits (2 ^ 52)) (bits * 2 ^ shift bits % 2 ^ 64) bits % 2 ^ 52
+
+abbrev pub raw : ℕ → ℤ → ℤ
+raw bits scale =
+    let e = exponent bits in
+    let m = mantissa bits in
+    let base = saturated 32 (e *ℤ factor scale) in
+    cond (eqb bits 0) (pos 0)
+      (cond (ltb 9218868437227405311 bits) (pos 0)
+        (cond (ltb_ℤ (pos 0) scale)
+          (cond (eqb m 0) (saturated 32 (base -ℤ pos 1))
+            (refine 524288 (bit_or (2 ^ 52) m * 2 ^ 43 % 2 ^ 128) base (factor scale /ℤ pos 2)))
+          (div_euclid (cond (eqb m 0) (e -ℤ pos 1) e) (factor scale))))
+
+abbrev pub clamp : ℤ → ℤ
+clamp scale = cond (ltb_ℤ scale (negsuc 3)) (negsuc 3) (cond (ltb_ℤ (pos 20) scale) (pos 20) scale)
+
+abbrev pub boundary : ℕ → ℤ → ℤ
+boundary threshold scale =
+    let bits = threshold % 2 ^ 63 in
+    cond (eqb bits 0) (negsuc 2147483647)
+        (cond (ltb bits 9218868437227405311) (raw (bits + 1) (clamp scale)) (pos 2147483647))
+
+unfoldable pub search : (fuel lo hi : ℕ) (offset scale : ℤ) → Bool
+search zero _ _ _ _ = false
+search (suc fuel) lo hi offset scale =
+    let mid = lo + (hi - lo) / 2 in
+    let index = raw mid scale in
+    cond (ltb hi lo) false
+        (cond (ltb_ℤ index offset) (search fuel (mid + 1) hi offset scale)
+            (cond (ltb_ℤ offset index) (search fuel lo (mid - 1) offset scale) true))
+
+abbrev pub occupied : (offset scale : ℤ) → Bool
+occupied offset scale =
+    let dense = saturated 32 (saturated 32 (negsuc 1072 +ℤ scale) *ℤ factor scale) in
+    cond (ltb_ℤ (pos 0) scale) (cond (ltb_ℤ offset dense) (search 4194304 1 4194304 offset scale) true) true

@@ -29,7 +29,7 @@ function contract(api) {
 		return fields._0;
 	};
 	const text = (value) => types.str.split(option("str", value));
-	const finite = (value) => ok("metrics_wire_model_Finite", wire.Finite.new(value));
+	const finite = (value) => option("metrics_core_number_Finite", api.metrics_core.Finite.new(value));
 	const integer = (value) => wire.SampleValue.make("Counter", { _0: wire.CounterValue.make("Integer", { _0: value }) });
 	const delta = () => wire.Temporality.make("Delta", { window_ms: 1000n });
 
@@ -52,11 +52,10 @@ function contract(api) {
 		batch[Symbol.dispose]();
 		return [own.BatchStatus.split(fields.status).tag, fields.stored, fields.folded, fields.dropped];
 	};
-	const histogram = ok(
-		"metrics_wire_model_ExpHistogram",
-		wire.ExpHistogram.new(2, finite(0), 1n, finite(4), none("metrics_wire_model_Finite"), none("metrics_wire_model_Finite")),
-	);
-	ok("unit", wire.ExpHistogram.push_positive(histogram, -3, 5n));
+	const histogram = option("metrics_sketch_exp_ExpHistogram",
+		api.metrics_sketch.ExpHistogram.from_runs(2, 160, finite(0), 1n,
+			types.Slice.make([api.metrics_sketch.BucketRun.make({ offset: -3, count: 5n })]), types.Slice.make([]),
+			6n, finite(4), none("metrics_core_number_Finite"), none("metrics_core_number_Finite")));
 	const started = wire.Temporality.make("Cumulative", { start_ms: some("u64", 5n) });
 	const reports = [
 		send(1n, "cdn/a", "bytes", delta(), integer(3n)),
@@ -64,18 +63,33 @@ function contract(api) {
 		send(2n, "cdn/b", "bytes", delta(), integer(4n)),
 		send(3n, "cdn/a", "latency", started, wire.SampleValue.make("Histogram", { _0: histogram })),
 	];
+	// Unknown, known, unknown start times split one counter across two wire groups.
+	const batch = wire.Batch.new(1n, 4n);
+	for (const [time, start, value] of [[10n, null, 100n], [20n, NOW + 15n, 5n], [30n, null, 110n]]) {
+		const temporality = wire.Temporality.make("Cumulative", { start_ms: start === null ? none("u64") : some("u64", start) });
+		const sample = call(wire.MetricSample.new, NOW + time, "cdn/a", "resets", wire.Labels.empty(), temporality, integer(value));
+		ok("unit", wire.Batch.push_sample(batch, ok("metrics_wire_model_MetricSample", sample)));
+	}
+	const { fields } = own.IngestReport.split(own.HotRing.ingest(ring, NOW + 30n, source, batch));
+	reports.push([own.BatchStatus.split(fields.status).tag, fields.stored, fields.folded, fields.dropped]);
+	batch[Symbol.dispose]();
 	const series = [];
 	for (let key = option("u64", own.HotRing.next_series(ring, none("u64"))); key !== null; key = option("u64", own.HotRing.next_series(ring, some("u64", key)))) {
 		const summary = option("metrics_wire_batch_HistogramSummary", own.HotRing.point_histogram(ring, key, 0));
-		const run = option("metrics_wire_model_BucketRun", own.HotRing.point_positive_run(ring, key, 0, 0));
+		const run = option("metrics_sketch_exp_BucketRun", own.HotRing.point_positive_run(ring, key, 0, 0));
+		const name = text(own.HotRing.series_name(ring, key));
+		if (name === "resets") {
+			const counter = option("metrics_wire_model_CounterValue", own.HotRing.series_total(ring, key));
+			assert.equal(wire.CounterValue.split(counter).fields._0, 110n);
+		}
 		series.push({
 			scope: text(own.HotRing.series_scope(ring, key)),
-			name: text(own.HotRing.series_name(ring, key)),
+			name,
 			node: text(own.HotRing.series_label_value(ring, key, 0)),
 			overflow: option("bool", own.HotRing.series_overflow(ring, key)),
 			point: own.PointKind.split(option("metrics_ring_series_PointKind", own.HotRing.point_kind(ring, key, 0))).tag,
 			count: summary === null ? null : wire.HistogramSummary.split(summary).fields.count,
-			run: run === null ? null : { ...wire.BucketRun.split(run).fields },
+			run: run === null ? null : { ...api.metrics_sketch.BucketRun.split(run).fields },
 		});
 	}
 	const total = option("u64", call(own.HotRing.delta_total, ring, "cdn", "bytes"));
@@ -92,11 +106,13 @@ for (const load of [loadGC, loadLLVM]) {
 			["Duplicate", 0, 0, 0],
 			["Applied", 0, 1, 0],
 			["Applied", 1, 0, 0],
+			["Applied", 3, 0, 0],
 		],
 		series: [
 			{ scope: "cdn/a", name: "bytes", node, overflow: false, point: "Delta", count: null, run: null },
 			{ scope: "cdn", name: "bytes", node, overflow: true, point: "Delta", count: null, run: null },
 			{ scope: "cdn/a", name: "latency", node, overflow: false, point: "Start", count: 6n, run: { offset: -3, count: 5n } },
+			{ scope: "cdn/a", name: "resets", node, overflow: false, point: "Baseline", count: null, run: null },
 		],
 		total: 7n,
 	});

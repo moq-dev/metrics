@@ -1,8 +1,10 @@
 # Bounded hot ring and cardinality core
 
-`metrics_ring` is Tier 1: the recent samples and structured events of each active series, in memory, for live views and for the writer of Tier 2 blocks. It takes and gives the values of [`metrics_wire`](../metrics_wire/README.md), with every bucket of a histogram.
+`metrics_ring` is Tier 1: the recent samples and structured events of each active series, in memory, for live views and for the writer of Tier 2 blocks. It takes and gives the values of [`metrics_wire`](../metrics_wire/README.md), with every bucket of a histogram. The ring uses the shared [sparse histogram](../metrics_sketch/README.md) for aggregation and cumulative subtraction.
 
 `HotRing::new(limits, key0, key1)` allocates every table at once. The caller draws both keys at random and keeps them in the process. The one way in is `ingest(now_ms, source, batch)`, where `Source` has what the collector authenticated: the emitter and its metadata labels, which replace the peer's labels of the same keys.
+
+Wire v3 groups by the full temporality. A change in start time or a verified label override can leave several groups for one ring series. Ingestion merges their pending points by timestamp, preserving insertion order within each group and breaking ties by first group use. Other series keep their original positions for admission. The merge uses fixed scratch space bounded by the wire limit of 1,024 samples.
 
 ## What it keeps
 
@@ -59,7 +61,7 @@ An integer total is exact or the sample is refused whole. A histogram's counts a
 | Until a series is evicted, which takes its total with it, the total over all scopes is the exact sum of the accepted integer Delta samples, whatever is folded. So is that at each prefix, but for what a shorter one folded. | **Tested** in [Rust](../../tests/ring.rs) against a plain sum over random hostile traffic, and at each depth for fixed cases. No theorem says it. |
 | The bytes in `memory_bytes` never exceed `max_bytes`, and are at least what the allocator has given out between calls. All of them are refunded once everything is evicted. | **Tested** in Rust with a counting allocator over the same traffic. A ring or list that grows also has its old copy for that moment. No theorem says it. |
 | Series, prefixes, points, events and emitters stay within their limits. | **Tested** in Rust. No theorem says it. |
-| No cumulative stream is counted twice, and unknown starts and evicted series add nothing. | **Tested** in Rust for each row of the table above. No theorem says it. |
+| No cumulative stream is counted twice, and unknown starts and evicted series add nothing. | **Tested** in Rust for each row of the table above, interleaved groups, verified label overrides and a full batch of restarts. No theorem says it. |
 | Nine metrics from ten nodes keep the exact total of each node and region at a prefix that is over its limit, and for counters a used-up pool or budget costs only labels. | **Tested** in Rust with peer labels of low and high cardinality. No theorem says it. |
 | Folded histograms have the count of every bucket. | **Tested** in Rust against a map of bucket counts. |
 | A retry of a batch changes nothing, and Rust, WasmGC and LLVM wasm32 answer as Rattle's interpreter does. | **Tested** on [recorded scripts](mir/cases.txt) in Rust and [Node.js](../../tests/ring.mjs). |

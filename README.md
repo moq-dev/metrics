@@ -22,7 +22,7 @@ Traditional observability splits live telemetry and historical TSDBs into separa
 
 ## Status and crates
 
-The foundational `m0`, initial `m1`, and standalone `m4` alerting crates listed below are implemented today; incremental views, durable storage tiers, ingest adapters, MoQ query tracks, PromQL, SDKs, and the native server binary are planned across `m1`–`m4` (see [quest/README.md](quest/README.md)).
+The foundational `m0`, initial `m1`, `m2` block codec, and standalone `m4` alerting crates listed below are implemented today; incremental views, durable storage tiers, ingest adapters, MoQ query tracks, PromQL, SDKs, and the native server binary are planned across `m1`–`m4` (see [quest/README.md](quest/README.md)).
 
 | Crate | Purpose | Proven vs. tested |
 | --- | --- | --- |
@@ -32,6 +32,7 @@ The foundational `m0`, initial `m1`, and standalone `m4` alerting crates listed 
 | [`metrics_ring`](rattle/metrics_ring/README.md) | Tier 1 in-memory hot rings, SipHash-1-3 slab indexing, deduplication, and per-prefix cardinality ceilings with overflow folding. | `#![never_panics]`, `#![total]`, `no_more` pure helpers, and fallible allocation **proven**; exact Delta conservation, memory/limit bounds, and Rust/wasm32 parity **tested**. |
 | [`metrics_query`](rattle/metrics_query/README.md) | Canonical query AST, bounded pipeline parser, scope authorization, and self-describing `<scope>/.metrics/q/<base64url>` track names. | `#![never_panics]`, `#![total]`, prefix/authorization postconditions, and `canonical_round_trip` **proven**; normalization and Rust/wasm32 parity **tested**. |
 | [`metrics_alert`](rattle/metrics_alert/README.md) | Sans-IO alert rule evaluator, `OnIncompleteData`/`DataQuality` handling, active/standby HA deduplication, dead-man heartbeat, and bounded notification builders. | `#![never_panics]`, `#![total]`, fail-closed `no_more` lookup/iteration paths, bounded sorted-`Vec` insertion contracts, and explicit `fallible_allocations` boundaries **proven**; table/queue ceilings, allocation-failure state preservation, state transitions, HA failover, and Rust/wasm32 parity **tested**. |
+| [`metrics_block`](rattle/metrics_block/README.md) | Immutable columnar blocks of series and events: per-block dictionaries, label postings, delta-of-delta/decimal/XOR columns, CRC-32C and SHA-256, and a footer that answers queries without decoding. | `#![never_panics]`, `#![total]`, exact round trips of footers, chunk and event pages modulo allocation failure, both digests, and rejection of every byte string outside the format **proven**; the builder, `select`, the zstd binding, and Rust/wasm32 parity **tested**. |
 | [`metrics_smoke`](rattle/metrics_smoke/README.md) | End-to-end smoke test for Rattle proofs and code generation. | Exact successor of every `u8` **proven**; generated Rust and wasm32 bindings **tested**. |
 
 Each crate's README documents the exact proof boundary. Proofs cover Rattle MIR. Tests exercise generated Rust (`mir2rs`), wasm32 (`snek js` via `mir2llvm`) and their runtimes.

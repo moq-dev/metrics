@@ -1,0 +1,76 @@
+-- How a file is put together.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.metrics_block.specs.Digest use crc32c, sha256
+from Rattle.metrics_block.specs.Format use Format, and_then, fail, return, ◌>>=◌
+from Rattle.metrics_block.specs.Index use index
+from Rattle.metrics_block.specs.Primitives use both, hash, hash_of, word
+from Rattle.metrics_block.types use block-MAGIC as MAGIC, block-Block as Block, model-BlockHash as BlockHash, block-Trailer as Trailer, index-Index as Index, model-Page as Page
+from native.Bool use eqb, leb
+from native.List use drop, get_elem?, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+unfoldable pub trailer : Format Trailer
+trailer = word >>= λ footer_len. word >>= λ checksum. hash >>= λ hash. word >>= λ magic.
+    cond (eqb magic MAGIC) (return (record { footer_len = footer_len; checksum = checksum; hash = hash })) fail
+
+unfoldable pub trailer_of : (tail : List ℕ) → Option Trailer
+trailer_of tail = cond (leb 44 (length tail)) (and_then (λ (value, _). some value) (trailer.read (drop (length tail - 44) tail))) none
+
+unfoldable pub holds : Page → List ℕ → Bool
+holds page stored = both (eqb (length stored) page.stored_len) (eqb (crc32c stored) page.checksum)
+
+unfoldable pub all_hold : List Page → List (List ℕ) → Bool
+all_hold [] [] = true
+all_hold [] (_ ∷ _) = false
+all_hold (_ ∷ _) [] = false
+all_hold (page ∷ pages) (bytes ∷ stored) = both (holds page bytes) (all_hold pages stored)
+
+unfoldable pub joined : List (List ℕ) → List ℕ
+joined [] = []
+joined (bytes ∷ stored) = bytes ++ joined stored
+
+unfoldable pub end_from : ℕ → List Page → ℕ
+end_from start [] = start
+end_from start (page ∷ pages) = end_from (start + page.stored_len) pages
+
+-- What a footer says, if it matches its trailer and the length of the whole block.
+unfoldable pub footer_of : Trailer → (footer : List ℕ) → (total : ℕ) → Option Index
+footer_of trailer footer total = cond (eqb (crc32c footer) trailer.checksum)
+    (and_then (λ (i, rest). cond (both (eqb (length rest) 0) (eqb (end_from 4 i.pages + (length footer + 44)) total)) (some i) none)
+      (index.read footer)) none
+
+unfoldable pub opened : (tail : List ℕ) (total : ℕ) → Option Index
+opened tail total = and_then (λ trailer. cond (leb trailer.footer_len (length tail - 44))
+    (footer_of trailer (drop (length tail - 44 - trailer.footer_len) (take (length tail - 44) tail)) total) none) (trailer_of tail)
+
+abbrev pub same_hash : BlockHash → BlockHash → Bool
+same_hash a b = both (eqb a.high b.high) (eqb a.low b.low)
+
+-- The hash of a block that has its magic at both ends and matches the hash in its trailer.
+unfoldable pub intact : List ℕ → Option BlockHash
+intact file = cond (leb 48 (length file)) (and_then (λ (magic, _). cond (eqb magic MAGIC)
+    (and_then (λ (digest, end). and_then (λ (magic, _). cond (eqb magic MAGIC)
+        (cond (same_hash (hash_of (sha256 (take (length file - 36) file))) digest) (some digest) none) none) (word.read end))
+      (hash.read (drop (length file - 36) file))) none) (word.read file)) none
+
+-- Where a page starts, and how long it is.
+unfoldable pub extent : (start : ℕ) → List Page → (at : ℕ) → Option (ℕ × ℕ)
+extent start [] at = none
+extent start (page ∷ pages) zero = some (start, page.stored_len)
+extent start (page ∷ pages) (suc at) = extent (start + page.stored_len) pages at
+
+abbrev pub cut : List ℕ → Option (ℕ × ℕ) → Option (List ℕ)
+cut file none = none
+cut file (some (start, len)) = some (take len (drop start file))
+
+-- What sealing gives. Reading the block gives back the footer and each page, byte for byte.
+pub record Sealed (i : Index) (pages : List (List ℕ)) (block : Block) : Type 0 where
+  pub opens : opened block.bytes (length block.bytes) ≡ some i
+  pub is_intact : intact block.bytes ≡ some block.hash
+  pub finds : (at : ℕ) (bytes : List ℕ) → get_elem? pages at ≡ some bytes
+      → cut block.bytes (extent 4 i.pages at) ≡ some bytes
+  pub checks : (at : ℕ) (bytes : List ℕ) (page : Page) → get_elem? pages at ≡ some bytes
+      → get_elem? i.pages at ≡ some page → holds page bytes ≡ true

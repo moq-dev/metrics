@@ -1,0 +1,333 @@
+//! What reading and writing a type means, and the one loop that all columns and lists go through.
+
+use std::cmp::Ordering;
+use std::marker::Model;
+use crate::error::BlockError;
+
+ghost { from Rattle.metrics_block.specs.Format use Format, Reads, Writes };
+
+#[cold]
+#[inline(never)]
+pub(crate) fn refused<T: Drop>(error: BlockError) -> Result<T, BlockError>
+    ensures { result ≡ Err error }
+{ Err(error) }
+
+/// The bytes that are left to read.
+#[derive(Drop)]
+pub(crate) struct Reader<'a> { bytes: &'a [u8] }
+
+impl<'a> Model for Reader<'a> {
+    ghost Value = { List ℕ };
+    ghost Reader = { λ bytes. bytes.now };
+}
+
+impl<'a> Reader<'a> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self
+        ensures { result ≡ bytes.now }
+    { Reader { bytes } }
+
+    pub(crate) fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+    { self.bytes.len() }
+
+    pub(crate) fn raw(&mut self, len: usize) -> Result<&'a [u8], BlockError>
+        ensures { (bytes : _) → result ≡ Ok bytes → (specs.raw len).read self.old ≡ Some (bytes.now, self.new) }
+        ensures refuses { (error : _) → result ≡ Err error → (specs.raw len).read self.old ≡ None }
+    {
+        let Some((bytes, rest)) = self.bytes.split_at_checked(len) else {
+            return refused(BlockError::Truncated);
+        };
+        self.bytes = rest;
+        Ok(bytes)
+    }
+}
+
+/// How a type is written, and read back.
+pub(crate) trait Wire: Drop {
+    ghost format: { Format Self };
+
+    fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError>
+        ensures { Writes format self.now result out.old out.new };
+
+    fn get(input: &mut Reader<'_>) -> Result<Self, BlockError>
+        ensures { Reads format result input.old input.new };
+}
+
+/// What a list is sorted by.
+pub(crate) trait Keyed {
+    type Key: Ord;
+    ghost key: { Self → Self-Key };
+
+    fn key(&self) -> &Self::Key
+        ensures { result.now ≡ key self.now };
+}
+
+/// Whether each key is greater than the one before it, so that none repeats.
+pub(crate) fn ascending<T: Keyed>(items: &[T]) -> bool
+    ensures { result ≡ specs.ascending T-Key-Ord.cmp T-Keyed.key items.now }
+{
+    let mut last: Option<&T::Key> = None;
+    for item in items {
+        let key = item.key();
+        if let Some(last) = last {
+            if last.cmp(key) != Ordering::Less { return false; }
+        }
+        last = Some(key);
+    }
+    true
+}
+
+/// Whether text has no control characters: nothing below a space, no DEL, and none of U+0080 to U+009F.
+pub(crate) fn is_clean(text: &str) -> bool
+    ensures { result ≡ specs.is_clean false text.now }
+{
+    let mut after_c2 = false;
+    for byte in text.as_bytes() {
+        if *byte < 32 || *byte == 127 || (after_c2 && *byte < 160) { return false; }
+        after_c2 = *byte == 194;
+    }
+    true
+}
+
+impl Keyed for String {
+    type Key = String;
+    ghost key = { λ it. it };
+    fn key(&self) -> &String { self }
+}
+
+/// How the next item of a column is written, given what the items before it left.
+pub(crate) trait Column: Drop {
+    type Item: Drop;
+    ghost format: { Self → Format Self-Item };
+    ghost after: { Self → Self-Item → Self };
+
+    fn put(&mut self, item: &Self::Item, out: &mut Vec<u8>) -> Result<(), BlockError>
+        ensures { Writes (format self.old) item.now result out.old out.new }
+        ensures next { result ≡ Ok tt → self.new ≡ after self.old item.now };
+
+    fn get(&mut self, input: &mut Reader<'_>) -> Result<Self::Item, BlockError>
+        ensures { Reads (format self.old) result input.old input.new }
+        ensures next { (item : _) → result ≡ Ok item → self.new ≡ after self.old item };
+}
+
+pub(crate) fn put_all<C: Column>(mut column: C, items: &[C::Item], out: &mut Vec<u8>) -> Result<(), BlockError>
+    ensures { Writes (specs.chain C-Column.format C-Column.after column (length items.now)) items.now result out.old out.new }
+{
+    for item in items {
+        column.put(item, out)?;
+    }
+    Ok(())
+}
+
+/// Enough for an hour of samples, one a second.
+const MAX_RESERVED: usize = 4096;
+
+pub(crate) fn get_all<C: Column>(mut column: C, count: u32, input: &mut Reader<'_>) -> Result<Vec<C::Item>, BlockError>
+    ensures { Reads (specs.chain C-Column.format C-Column.after column count) result input.old input.new }
+{
+    // A lying count reserves no more than this. Past it, a list grows by what the input really has.
+    let mut items = Vec::new();
+    items.try_reserve((count as usize).min(MAX_RESERVED)).map_err(|_| BlockError::Allocation)?;
+    for _ in 0..count {
+        items.try_push(column.get(input)?).map_err(|_| BlockError::Allocation)?;
+    }
+    Ok(items)
+}
+
+pub(crate) fn put_byte(out: &mut Vec<u8>, byte: u8) -> Result<(), BlockError>
+    ensures wrote { result ≡ Ok tt → out.new ≡ out.old ++ [ byte ] }
+{
+    out.try_push(byte).map_err(|_| BlockError::Allocation)
+}
+
+pub(crate) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), BlockError>
+    ensures { Writes (specs.raw (length bytes.now)) bytes.now result out.old out.new }
+{
+    out.try_extend_from_copies(bytes).map_err(|_| BlockError::Allocation)
+}
+
+pub(crate) fn put_listed<C: Column>(column: C, items: &[C::Item], out: &mut Vec<u8>) -> Result<(), BlockError>
+    ensures { Writes (specs.listed C-Column.format C-Column.after column) items.now result out.old out.new }
+{
+    put_len(out, items.len())?;
+    put_all(column, items, out)
+}
+
+pub(crate) fn get_listed<C: Column>(column: C, input: &mut Reader<'_>) -> Result<Vec<C::Item>, BlockError>
+    ensures { Reads (specs.listed C-Column.format C-Column.after column) result input.old input.new }
+{
+    let count = u32::get(input)?;
+    get_all(column, count, input)
+}
+
+const MAX_VARINT_BYTES: u32 = 10;
+
+// These are the shortest bytes of `metrics_core::varint`, whose functions have no contract to prove a round trip from.
+pub(crate) fn put_varint(out: &mut Vec<u8>, mut value: u64) -> Result<(), BlockError>
+    ensures { Writes specs.varint value result out.old out.new }
+{
+    for _ in 0..MAX_VARINT_BYTES {
+        if value < 128 { return put_byte(out, value as u8); }
+        put_byte(out, ((value % 128) as u8) | 0x80)?;
+        value >>= 7;
+    }
+    refused(BlockError::Overflow)
+}
+
+impl Wire for u8 {
+    ghost format = { specs.byte };
+
+    fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> { put_byte(out, *self) }
+
+    fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> { Ok(input.raw(1)?[0]) }
+}
+
+/// LEB128. Refuses truncation, a value over 64 bits, and more bytes than the value needs.
+impl Wire for u64 {
+    ghost format = { specs.varint };
+
+    fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> { put_varint(out, *self) }
+
+    fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
+        let mut value = 0u64;
+        for index in 0..MAX_VARINT_BYTES {
+            let shift = index * 7;
+            let byte = u8::get(input)?;
+            if shift == 63 && byte > 1 { return refused(BlockError::Overflow); }
+            if byte == 0 && shift != 0 { return refused(BlockError::NonCanonical); }
+            value |= ((byte & 0x7f) as u64) << shift;
+            if byte & 0x80 == 0 { return Ok(value); }
+        }
+        refused(BlockError::Overflow)
+    }
+}
+
+/// Flags and small enums use the low values of a byte.
+impl Wire for bool {
+    ghost format = { specs.flag };
+
+    fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> { (if *self { 1u8 } else { 0u8 }).put(out) }
+
+    fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
+        let byte = u8::get(input)?;
+        if byte == 0 { return Ok(false); }
+        if byte == 1 { return Ok(true); }
+        refused(BlockError::Invalid)
+    }
+}
+
+impl Wire for u32 {
+    ghost format = { specs.narrow };
+
+    fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> { (*self as u64).put(out) }
+
+    fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
+        let wide = u64::get(input)?;
+        if wide > 0xffff_ffff { return refused(BlockError::Limit); }
+        Ok(wide as u32)
+    }
+}
+
+pub(crate) fn put_len(out: &mut Vec<u8>, len: usize) -> Result<(), BlockError>
+    ensures { Writes specs.narrow len result out.old out.new }
+{
+    if len as u64 > 0xffff_ffff { return refused(BlockError::Limit); }
+    (len as u32).put(out)
+}
+
+/// Four bytes, the lowest first, so that they are found from the end.
+pub(crate) fn put_word(out: &mut Vec<u8>, value: u32) -> Result<(), BlockError>
+    ensures { Writes specs.word value result out.old out.new }
+{
+    ((value % 256) as u8).put(out)?;
+    ((value / 256 % 256) as u8).put(out)?;
+    ((value / 65536 % 256) as u8).put(out)?;
+    ((value / 16_777_216) as u8).put(out)
+}
+
+pub(crate) fn get_word(input: &mut Reader<'_>) -> Result<u32, BlockError>
+    ensures { Reads specs.word result input.old input.new }
+{
+    let a = u8::get(input)? as u32;
+    let b = u8::get(input)? as u32;
+    let c = u8::get(input)? as u32;
+    let d = u8::get(input)? as u32;
+    Ok(a + 256 * b + 65536 * c + 16_777_216 * d)
+}
+
+impl Wire for i64 {
+    ghost format = { specs.integer };
+
+    fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        let value = *self;
+        let encoded = if value >= 0 { (value as u64) << 1 } else { (value.wrapping_neg().wrapping_sub(1) as u64) << 1 | 1 };
+        encoded.put(out)
+    }
+
+    fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
+        let encoded = u64::get(input)?;
+        let magnitude = (encoded >> 1) as i64;
+        if encoded & 1 == 0 { Ok(magnitude) } else { Ok(magnitude.wrapping_neg().wrapping_sub(1)) }
+    }
+}
+
+impl Wire for u128 {
+    ghost format = { specs.wide };
+
+    fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        ((*self >> 64) as u64).put(out)?;
+        ((*self % 0x1_0000_0000_0000_0000) as u64).put(out)
+    }
+
+    fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
+        let high = u64::get(input)?;
+        let low = u64::get(input)?;
+        Ok((high as u128) << 64 | (low as u128))
+    }
+}
+
+impl Wire for String {
+    ghost format = { specs.text };
+
+    fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        if !is_clean(self) { return refused(BlockError::Invalid); }
+        put_len(out, self.len())?;
+        put_bytes(out, self.as_bytes())
+    }
+
+    fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
+        let len = u32::get(input)?;
+        let bytes = input.raw(len as usize)?;
+        let text = std::str::from_utf8(bytes).map_err(|_| BlockError::Invalid)?;
+        if !is_clean(text) { return refused(BlockError::Invalid); }
+        let mut out = String::new();
+        out.try_push_str(text).map_err(|_| BlockError::Allocation)?;
+        Ok(out)
+    }
+}
+
+impl<T: Wire> Wire for Option<T> {
+    ghost format = { specs.optional T-Wire.format };
+
+    fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        match self {
+            None => false.put(out),
+            Some(value) => { true.put(out)?; value.put(out) }
+        }
+    }
+
+    fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
+        if bool::get(input)? { Ok(Some(T::get(input)?)) } else { Ok(None) }
+    }
+}
+
+impl<A: Wire, B: Wire> Wire for (A, B) {
+    ghost format = { specs.pair A-Wire.format B-Wire.format };
+
+    fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        self.0.put(out)?;
+        self.1.put(out)
+    }
+
+    fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> { Ok((A::get(input)?, B::get(input)?)) }
+}

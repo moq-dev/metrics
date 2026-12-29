@@ -1,0 +1,230 @@
+-- A sealed block reads back.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌≤◌, ◌^◌, ◌<◌
+from RattleGenerated.Prelude use Ok, Result
+from Rattle.metrics_block.specs.Block use Sealed, all_hold, cut, end_from, extent, footer_of, holds, intact, opened, joined, same_hash, trailer, trailer_of
+from Rattle.metrics_block.specs.Digest use crc32c, sha256
+from Rattle.metrics_block.specs.Index use index
+from Rattle.metrics_block.specs.Format use Format, StartsWith, Writes, fail, return, ◌>>=◌
+from Rattle.metrics_block.specs.Lemmas.Formats use formats
+from Rattle.metrics_block.specs.Primitives use both, byte, hash, hash_of, raw, word
+from Rattle.metrics_block.types use index-Index as Index, block-Trailer as Trailer, model-Page as Page, model-BlockHash as BlockHash, block-MAGIC as MAGIC, error-BlockError as BlockError
+from native.Bool use eqb, leb
+from native.List use drop, drop-append, drop-drop, drop-length, drop_left, get_elem?, length, length-append, length-drop, length-take, lengths, take, take-append-drop, take-length, take_left
+from std.Bool use false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub end-grows : (start : ℕ) (pages : List Page) → start ≤ end_from start pages
+unfolding end_from
+end-grows start [] = omega
+end-grows start (page ∷ pages) = let more = end-grows (start + page.stored_len) pages in omega
+
+-- What a writer added.
+pub record Added {A : Type 0} (format : Format A) (value : A) (old new : List ℕ) : Type 0 where
+  pub bytes : List ℕ
+  pub is : new ≡ old ++ bytes
+  pub reads : (rest : List ℕ) → format.read (bytes ++ rest) ≡ some (value, rest)
+
+pub added : {A : Type 0} (format : Format A) (value : A) (old new : List ℕ) → Writes format value (Ok tt) old new
+    → Added format value old new
+added format value old new writes =
+    let starts : take (length old) new ≡ old = writes.appends refl new (take-length new) in
+    let is : new ≡ old ++ drop (length old) new = sym (ap (λ it. it ++ drop (length old) new) (sym starts) ∙ take-append-drop (length old) new) in
+    record {
+      bytes = drop (length old) new;
+      is = is;
+      reads = λ rest.
+        let at = writes.reads_back refl (new ++ rest) (take_left new rest) in
+        let from : drop (length old) (new ++ rest) ≡ drop (length old) new ++ rest =
+          ap (λ it. drop (length old) (it ++ rest)) is ∙ ap (drop (length old)) (append_assoc old _ rest) ∙ drop_left old _ in
+        ap format.read (sym from) ∙ at ∙ ap (λ it. some (value, it)) (drop_left new rest);
+    }
+
+pub word-takes : (value : ℕ) (input rest : List ℕ) → word.read input ≡ some (value, rest) → length input ≡ 4 + length rest
+unfolding word byte raw ◌>>=◌ return
+word-takes value input rest reads = grind (length-drop, reads)
+
+pub page-found : (pages : List Page) (stored : List (List ℕ)) (start : ℕ) (file rest : List ℕ) (at : ℕ) (bytes : List ℕ)
+    → all_hold pages stored ≡ true → drop start file ≡ joined stored ++ rest → get_elem? stored at ≡ some bytes
+    → cut file (extent start pages at) ≡ some bytes
+unfolding all_hold joined extent holds
+page-found [] [] start file rest at bytes all lies found = absurd (grind only found)
+page-found [] (_ ∷ _) start file rest at bytes all lies found = absurd (grind only all)
+page-found (_ ∷ _) [] start file rest at bytes all lies found = absurd (grind only all)
+page-found (page ∷ pages) (first ∷ stored) start file rest zero bytes all lies found =
+    let len : length first ≡ page.stored_len = grind only all in
+    let same : first ≡ bytes = grind only found in
+    ap some (rw (← len, lies, append_assoc first (joined stored) rest) (take_left first _) ∙ same)
+page-found (page ∷ pages) (first ∷ stored) start file rest (suc at) bytes all lies found =
+    let len : length first ≡ page.stored_len = grind only all in
+    page-found pages stored (start + page.stored_len) file rest at bytes (grind only all)
+      (sym (drop-drop page.stored_len start file) ∙ ap (drop page.stored_len) (lies ∙ append_assoc first (joined stored) rest)
+        ∙ ap (λ n. drop n (first ++ (joined stored ++ rest))) (sym len) ∙ drop_left first _)
+      (grind only found)
+
+pub page-checked : (pages : List Page) (stored : List (List ℕ)) (at : ℕ) (bytes : List ℕ) (page : Page)
+    → all_hold pages stored ≡ true → get_elem? stored at ≡ some bytes → get_elem? pages at ≡ some page → holds page bytes ≡ true
+unfolding all_hold
+page-checked [] stored at bytes page all found there = absurd (grind only there)
+page-checked (_ ∷ _) [] at bytes page all found there = absurd (grind only found)
+page-checked (p ∷ pages) (first ∷ stored) zero bytes page all found there = grind only (all, found, there)
+page-checked (p ∷ pages) (first ∷ stored) (suc at) bytes page all found there =
+    page-checked pages stored at bytes page (grind only all) (grind only found) (grind only there)
+
+pub pages-end : (pages : List Page) (stored : List (List ℕ)) (start : ℕ) → all_hold pages stored ≡ true
+    → end_from start pages ≡ start + length (joined stored)
+unfolding all_hold joined end_from holds
+pages-end [] [] start all = grind
+pages-end [] (_ ∷ _) start all = absurd (grind only all)
+pages-end (_ ∷ _) [] start all = absurd (grind only all)
+pages-end (page ∷ pages) (first ∷ stored) start all =
+    let len : length first ≡ page.stored_len = grind only all in
+    pages-end pages stored (start + page.stored_len) (grind only all) ∙ omega only (len, length-append first (joined stored))
+
+pub hash-takes : (value : BlockHash) (input rest : List ℕ) → hash.read input ≡ some (value, rest) → length input ≡ 32 + length rest
+unfolding hash raw ◌>>=◌ return
+hash-takes value input rest reads = grind (length-drop, reads)
+
+-- The end of a block: what comes before the hash, and the hash.
+mod _ (front : List ℕ) (footer_len checksum : ℕ) (digest : BlockHash) (l c h m : List ℕ)
+      (l-reads : (rest : List ℕ) → word.read (l ++ rest) ≡ some (footer_len, rest))
+      (c-reads : (rest : List ℕ) → word.read (c ++ rest) ≡ some (checksum, rest))
+      (h-reads : (rest : List ℕ) → hash.read (h ++ rest) ≡ some (digest, rest))
+      (m-reads : (rest : List ℕ) → word.read (m ++ rest) ≡ some (MAGIC, rest)) where
+  abbrev pub tail : List ℕ
+  tail = l ++ (c ++ (h ++ m))
+
+  pub sizes : (length l ≡ 4) × (length c ≡ 4) × (length h ≡ 32) × (length m ≡ 4)
+  sizes =
+      let one = word-takes footer_len (l ++ []) [] (l-reads []) in
+      let two = word-takes checksum (c ++ []) [] (c-reads []) in
+      let three = hash-takes digest (h ++ []) [] (h-reads []) in
+      let four = word-takes MAGIC (m ++ []) [] (m-reads []) in
+      (grind only (one, append-nil l), grind only (two, append-nil c), grind only (three, append-nil h), grind only (four, append-nil m))
+
+  pub tail-size : length tail ≡ 44
+  tail-size = let (a, b, c', d) = sizes in omega only (a, b, c', d, length-append l (c ++ (h ++ m)), length-append c (h ++ m), length-append h m)
+
+  pub front-size : length (front ++ tail) - 44 ≡ length front
+  front-size = omega only (tail-size, length-append front tail)
+
+  pub trailer-reads : trailer.read tail ≡ some (record { footer_len = footer_len; checksum = checksum; hash = digest }, [])
+  unfolding trailer ◌>>=◌ return
+  trailer-reads = let last = ap word.read (sym (append-nil m)) ∙ m-reads [] in
+      grind only (l-reads (c ++ (h ++ m)), c-reads (h ++ m), h-reads m, last)
+
+  pub trailer-found : trailer_of (front ++ tail) ≡ some (record { footer_len = footer_len; checksum = checksum; hash = digest })
+  unfolding trailer_of
+  trailer-found =
+      let long : leb 44 (length (front ++ tail)) ≡ true = grind only (tail-size, length-append front tail) in
+      let cut : drop (length (front ++ tail) - 44) (front ++ tail) ≡ tail = ap (λ n. drop n (front ++ tail)) front-size ∙ drop_left front tail in
+      rw (long, cut, trailer-reads) refl
+
+  pub covered : length (front ++ tail) - 36 ≡ length (front ++ (l ++ c))
+  covered = let (a, b, c', d) = sizes in omega only (a, b, c', d, tail-size, length-append front tail, length-append front (l ++ c), length-append l c)
+
+  pub regroup : front ++ tail ≡ (front ++ (l ++ c)) ++ (h ++ m)
+  regroup = ap (λ it. front ++ it) (sym (append_assoc l c (h ++ m))) ∙ sym (append_assoc front (l ++ c) (h ++ m))
+
+pub footer-opens : (i : Index) (before footer tail : List ℕ) (digest : BlockHash)
+    → trailer_of ((before ++ footer) ++ tail) ≡ some (record { footer_len = length footer; checksum = crc32c footer; hash = digest })
+    → length tail ≡ 44 → index.read footer ≡ some (i, []) → end_from 4 i.pages ≡ length before
+    → opened ((before ++ footer) ++ tail) (length ((before ++ footer) ++ tail)) ≡ some i
+unfolding opened footer_of
+footer-opens i before footer tail digest found size reads ends =
+    let front : length ((before ++ footer) ++ tail) - 44 ≡ length (before ++ footer) = omega only (size, length-append (before ++ footer) tail) in
+    let start : length (before ++ footer) - length footer ≡ length before = omega only (length-append before footer) in
+    let fits : leb (length footer) (length (before ++ footer)) ≡ true = grind only (length-append before footer) in
+    let at : drop (length before) (take (length (before ++ footer)) ((before ++ footer) ++ tail)) ≡ footer =
+      ap (drop (length before)) (take_left (before ++ footer) tail) ∙ drop_left before footer in
+    let total : eqb (length before + (length footer + 44)) (length ((before ++ footer) ++ tail)) ≡ true =
+      grind only (size, length-append before footer, length-append (before ++ footer) tail) in
+    let sums : eqb (crc32c footer) (crc32c footer) ≡ true = grind in
+    rw (found, front, fits, start, at, sums, reads, ends, total) refl
+
+pub is-intact : (file covered h m : List ℕ) (digest : BlockHash) (rest : List ℕ)
+    → file ≡ covered ++ (h ++ m) → 48 ≤ length file → length h ≡ 32 → length m ≡ 4 → hash.read (h ++ m) ≡ some (digest, m)
+    → digest ≡ hash_of (sha256 covered) → word.read file ≡ some (MAGIC, rest) → word.read m ≡ some (MAGIC, []) → intact file ≡ some digest
+unfolding intact
+is-intact file covered h m digest rest is long h-size m-size names hashes magic last =
+    let size : length file - 36 ≡ length covered = omega only (ap length is, h-size, m-size, length-append covered (h ++ m), length-append h m) in
+    let front : take (length covered) file ≡ covered = ap (take (length covered)) is ∙ take_left covered (h ++ m) in
+    let back : drop (length covered) file ≡ h ++ m = ap (drop (length covered)) is ∙ drop_left covered (h ++ m) in
+    let enough : leb 48 (length file) ≡ true = grind only long in
+    let same : same_hash (hash_of (sha256 covered)) digest ≡ true = grind only hashes in
+    rw (enough, magic, size, front, back, names, last, same) refl
+
+pub long-enough : (tail : List ℕ) (value : Trailer) → trailer_of tail ≡ some value → 44 ≤ length tail
+unfolding trailer_of
+long-enough tail value found = grind only found
+
+-- What each step of sealing left makes a sealed block.
+pub seals : (i : Index) (pages : List (List ℕ)) (one three four five six seven file : List ℕ) (digest : BlockHash)
+    → Writes word MAGIC (Ok tt) [] one → all_hold i.pages pages ≡ true → three ≡ one ++ joined pages
+    → Writes index i (Ok tt) three four
+    → Writes word (length (drop (length three) four)) (Ok tt) four five
+    → Writes word (crc32c (drop (length three) four)) (Ok tt) five six
+    → digest ≡ hash_of (sha256 six) → Writes hash digest (Ok tt) six seven → Writes word MAGIC (Ok tt) seven file
+    → Sealed i pages (record { bytes = file; hash = digest })
+unfolding all_hold joined end_from holds
+seals i pages one three four five six seven file digest w1 all laid w4 w5 w6 hashes w7 w8 =
+    let a1 = added word MAGIC [] one w1 in
+    let a4 = added index i three four w4 in
+    let footer : drop (length three) four ≡ a4.bytes = ap (drop (length three)) a4.is ∙ drop_left three a4.bytes in
+    let a5 = added word _ four five w5 in
+    let a6 = added word _ five six w6 in
+    let a7 = added hash digest six seven w7 in
+    let a8 = added word MAGIC seven file w8 in
+    let end : List ℕ = a5.bytes ++ (a6.bytes ++ (a7.bytes ++ a8.bytes)) in
+    let six-is : six ≡ four ++ (a5.bytes ++ a6.bytes) = a6.is ∙ ap (λ it. it ++ a6.bytes) a5.is ∙ append_assoc four a5.bytes a6.bytes in
+    let regrouped : file ≡ six ++ (a7.bytes ++ a8.bytes) = a8.is ∙ ap (λ it. it ++ a8.bytes) a7.is ∙ append_assoc six a7.bytes a8.bytes in
+    let whole : file ≡ four ++ end = regrouped ∙ ap (λ it. it ++ (a7.bytes ++ a8.bytes)) six-is
+      ∙ sym (regroup four _ _ digest a5.bytes a6.bytes a7.bytes a8.bytes a5.reads a6.reads a7.reads a8.reads) in
+    let one-size : length one ≡ 4 = ap length a1.is ∙ grind only (word-takes MAGIC (a1.bytes ++ []) [] (a1.reads []), append-nil a1.bytes) in
+    let ends : end_from 4 i.pages ≡ length three =
+      pages-end i.pages pages 4 all
+      ∙ sym (ap length laid ∙ length-append one (joined pages) ∙ ap (λ n. n + length (joined pages)) one-size) in
+    let (s5, s6, s7, s8) = sizes four _ _ digest a5.bytes a6.bytes a7.bytes a8.bytes a5.reads a6.reads a7.reads a8.reads in
+    let size : length end ≡ 44 = tail-size four _ _ digest a5.bytes a6.bytes a7.bytes a8.bytes a5.reads a6.reads a7.reads a8.reads in
+    let found = trailer-found four _ _ digest a5.bytes a6.bytes a7.bytes a8.bytes a5.reads a6.reads a7.reads a8.reads in
+    let begins : file ≡ one ++ (joined pages ++ (a4.bytes ++ end)) =
+      whole ∙ ap (λ it. it ++ end) (a4.is ∙ ap (λ it. it ++ a4.bytes) laid ∙ append_assoc one _ a4.bytes) ∙ append_assoc one _ end
+        ∙ ap (λ it. one ++ it) (append_assoc _ a4.bytes end) in
+    record {
+      opens =
+        let same = whole ∙ ap (λ it. it ++ end) a4.is in
+        let opened-it = footer-opens i three a4.bytes end digest
+          (rw (← a4.is, ← footer) found) size (ap index.read (sym (append-nil a4.bytes)) ∙ a4.reads []) ends in
+        subst (λ it. opened it (length it) ≡ some i) (sym same) opened-it;
+      is_intact = is-intact file six a7.bytes a8.bytes digest _ regrouped
+        (omega only (ap length begins, one-size, size, ap length whole, length-append four end, ap length a4.is, length-append three a4.bytes, ap length laid, length-append one (joined pages)))
+        s7 s8 (a7.reads a8.bytes) hashes
+        (ap word.read (begins ∙ ap (λ it. it ++ (joined pages ++ (a4.bytes ++ end))) a1.is) ∙ a1.reads _)
+        (ap word.read (sym (append-nil a8.bytes)) ∙ a8.reads []);
+      finds = λ at bytes there. page-found i.pages pages 4 file (a4.bytes ++ end) at bytes all
+        (ap (drop 4) begins ∙ ap (λ n. drop n (one ++ (joined pages ++ (a4.bytes ++ end)))) (sym one-size) ∙ drop_left one _) there;
+      checks = λ at bytes page there listed. page-checked i.pages pages at bytes page all there listed;
+    }
+
+pub opens-short : (tail : List ℕ) (total : ℕ) (value : Trailer) → trailer_of tail ≡ some value → length tail - 44 < value.footer_len
+    → opened tail total ≡ none
+unfolding opened
+opens-short tail total value found short = let no : leb value.footer_len (length tail - 44) ≡ false = grind only short in rw (found, no) refl
+
+pub opens-long : (tail : List ℕ) (total : ℕ) (value : Trailer) → trailer_of tail ≡ some value → value.footer_len ≤ length tail - 44
+    → opened tail total ≡ footer_of value (drop (length tail - 44 - value.footer_len) (take (length tail - 44) tail)) total
+unfolding opened
+opens-long tail total value found long = let yes : leb value.footer_len (length tail - 44) ≡ true = grind only long in rw (found, yes) refl
+
+pub wrote : {A : Type 0} {format : Format A} {value : A} {result : Result Unit BlockError} {done : Unit} {old new : List ℕ}
+    → result ≡ Ok done → Writes format value result old new → Writes format value (Ok tt) old new
+wrote {format} {value} {old} {new} is writes = subst (λ it. Writes format value it old new) is writes
+
+pub writes-grow : {A : Type 0} (format : Format A) (value : A) (old new : List ℕ) → Writes format value (Ok tt) old new → length old ≤ length new
+writes-grow format value old new writes = let a = added format value old new writes in omega only (ap length a.is, length-append old a.bytes)
+
+pub reads-whole : {A : Type 0} (format : Format A) (value : A) (old new : List ℕ) → old ≡ [] → Writes format value (Ok tt) old new
+    → format.read new ≡ some (value, [])
+reads-whole format value old new empty writes = let a = added format value old new writes in
+    ap format.read (a.is ∙ ap (λ it. it ++ a.bytes) empty ∙ sym (append-nil a.bytes)) ∙ a.reads []

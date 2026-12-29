@@ -1,0 +1,131 @@
+-- How each combinator reads. With the set `formats`, `grind` proves most impls of `Wire`.
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleGenerated.Prelude use Err, Ok, Result
+from Rattle.metrics_block.specs.Format use Format, and_then, Reads, StartsWith, Writes, fail, return, ◌>>=◌
+from Rattle.metrics_block.specs.Lemmas.Varints use Reading, never-full, start, step
+from Rattle.metrics_block.specs.Primitives use both, byte, chain, leb-from, raw, resume, varint
+from Rattle.metrics_block.specs.Wire use leb
+from Rattle.metrics_block.types use error-BlockError as BlockError
+from native.Bool use eqb, ltb
+from native.List use drop, drop_left, get_or, length, length-append, take, take-append-drop, take_left
+from std.Bool use cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub read-return : {A : Type 0} (a : A) (input : List ℕ) → (return a).read input ≡ some (a, input)
+unfolding return
+read-return a input = refl
+
+pub read-fail : {A : Type 0} (input : List ℕ) → (fail {A = A}).read input ≡ none
+unfolding fail
+read-fail input = refl
+
+pub read-bind : {A B : Type 0} (first : Format A) (next : A → Format B) (input rest : List ℕ) (a : A)
+    → first.read input ≡ some (a, rest) → (first >>= next).read input ≡ (next a).read rest
+unfolding ◌>>=◌
+read-bind first next input rest a reads = rw reads
+
+pub read-bind_fails : {A B : Type 0} (first : Format A) (next : A → Format B) (input : List ℕ)
+    → first.read input ≡ none → (first >>= next).read input ≡ none
+unfolding ◌>>=◌
+read-bind_fails first next input fails = rw fails
+
+pub ruleset formats = (read-return, read-fail, read-bind, read-bind_fails)
+
+StartsWith-append : (file xs ys : List ℕ) → StartsWith file (xs ++ ys)
+    → file ≡ xs ++ (ys ++ drop (length (xs ++ ys)) file)
+StartsWith-append file xs ys starts =
+    let n = length (xs ++ ys) in cc (take-append-drop n file, append_assoc xs ys (drop n file), starts)
+
+-- A writer whose bytes are known.
+pub Writes-bytes : {A : Type 0} (format : Format A) (value : A) (result : Result Unit BlockError) (old new bytes : List ℕ)
+    → (result ≡ Ok tt → new ≡ old ++ bytes)
+    → ((rest : List ℕ) → format.read (bytes ++ rest) ≡ some (value, rest))
+    → Writes format value result old new
+Writes-bytes format value result old new bytes wrote reads = record {
+  appends = λ done file starts.
+      let whole = StartsWith-append file old bytes (rw (← wrote done) starts) in
+      ap (take (length old)) whole ∙ take_left old _;
+  reads_back = λ done file starts.
+      let whole = StartsWith-append file old bytes (rw (← wrote done) starts) in
+      let rest = drop (length (old ++ bytes)) file in
+      let from : drop (length old) file ≡ bytes ++ rest = ap (drop (length old)) whole ∙ drop_left old _ in
+      ap format.read from ∙ reads rest ∙ ap (λ it. some (value, drop (length it) file)) (sym (wrote done));
+}
+
+pub read-raw : (bytes rest : List ℕ) → (raw (length bytes)).read (bytes ++ rest) ≡ some (bytes, rest)
+unfolding raw
+read-raw bytes rest = grind (length-append, take_left bytes rest, drop_left bytes rest)
+
+pub read-byte : (one : ℕ) (rest : List ℕ) → byte.read (one ∷ rest) ≡ some (one, rest)
+unfolding byte raw return ◌>>=◌
+read-byte one rest = grind
+
+pub leb-reads : (fuel index low value : ℕ) (left rest : List ℕ) → index + fuel ≡ 10 → value < 2 ^ 64
+    → Reading index low value left rest → (leb-from fuel index low).read left ≡ some (value, rest)
+unfolding leb-from
+leb-reads zero index low value left rest whole fits state =
+    let full : index ≡ 10 = omega only whole in
+    absurd (never-full low value left rest fits (rw full at state))
+leb-reads (suc fuel) index low value left rest whole fits state =
+    let below : index < 10 = omega only whole in
+    let next = step index low value left rest below fits state in
+    let (one, more, here, top, needed, last, marked) = next in
+    let first : byte.read left ≡ some (one, more) = ap byte.read here ∙ read-byte one more in
+    let small : both (eqb (index * 7) 63) (ltb 1 one) ≡ false = grind only top in
+    let kept : both (eqb one 0) (ltb 0 index) ≡ false = grind only needed in
+    let cases : (bit_and one 128 ≡ 0) ⊎ (0 < bit_and one 128) = omega in
+    read-bind byte _ left more one first ∙ rw (small, kept) (elim cases [
+      | inl off ↦ let done = last off in grind only (off, done.0, done.1, read-return)
+      | inr some-mark ↦
+        let on : ¬ (bit_and one 128 ≡ 0) = omega in
+        let go = leb-reads fuel (index + 1) _ value more rest (omega only whole) fits (marked on) in
+        grind only (on, go)
+    ])
+
+pub varint-reads : (value : ℕ) (rest : List ℕ) → value < 2 ^ 64 → varint.read (leb 10 value ++ rest) ≡ some (value, rest)
+unfolding varint
+varint-reads value rest fits = leb-reads 10 0 0 value _ rest refl fits (start value rest)
+mod _ {S A : Type 0} (item : S → Format A) (after : S → A → S) where
+  unfolding chain resume
+
+  pub resume-start : (state : S) (n : ℕ) (input : List ℕ)
+      → (chain item after state n).read input ≡ (resume item after state n []).read input
+  unfolding ◌>>=◌ return
+  resume-start state n input = go ((chain item after state n).read input)
+    where
+      go : (found : Option (List A × List ℕ)) → found ≡ and_then {A = List A × List ℕ} {B = List A × List ℕ} (λ (value, rest). some ([] ++ value, rest)) found
+      go none = refl
+      go (some _) = refl
+
+  pub resume-end : (state : S) (items : List A) (input : List ℕ) → (resume item after state 0 items).read input ≡ some (items, input)
+  unfolding ◌>>=◌ return
+  resume-end state items input = ap (λ it. some (it, input)) (append-nil items)
+
+  pub resume-more : (state : S) (n : ℕ) (items : List A) (input middle : List ℕ) (x : A)
+      → (item state).read input ≡ some (x, middle)
+      → (resume item after state (suc n) items).read input ≡ (resume item after (after state x) n (items ++ [ x ])).read middle
+  unfolding ◌>>=◌ return
+  resume-more state n items input middle x reads = rw reads (go ((chain item after (after state x) n).read middle))
+    where
+      go : (found : Option (List A × List ℕ))
+          → and_then {A = List A × List ℕ} {B = List A × List ℕ} (λ (value, rest). some (items ++ value, rest)) (and_then {A = List A × List ℕ} {B = List A × List ℕ} (λ (value, rest). some (x ∷ value, rest)) found)
+          ≡ and_then {A = List A × List ℕ} {B = List A × List ℕ} (λ (value, rest). some ((items ++ [ x ]) ++ value, rest)) found
+      go none = refl
+      go (some (value, rest)) = ap (λ it. some (it, rest)) (sym (append_assoc items [ x ] value))
+
+  pub resume-fails : (state : S) (n : ℕ) (items : List A) (input : List ℕ)
+      → (item state).read input ≡ none → (resume item after state (suc n) items).read input ≡ none
+  unfolding ◌>>=◌
+  resume-fails state n items input fails = rw fails refl
+
+pub leb-step : (fuel index value : ℕ) → 0 < fuel → leb-from fuel index value ≡ (byte >>= λ next.
+    cond (both (eqb (index * 7) 63) (ltb 1 next)) fail (cond (both (eqb next 0) (ltb 0 index)) fail
+      (cond (eqb (bit_and next 128) 0)
+        (return (bit_or value (bit_and next 127 * 2 ^ (index * 7) % 2 ^ 64)))
+        (leb-from (fuel - 1) (index + 1) (bit_or value (bit_and next 127 * 2 ^ (index * 7) % 2 ^ 64))))))
+unfolding leb-from
+leb-step zero index value above = absurd (omega only above)
+leb-step (suc fuel) index value _ = let less : suc fuel - 1 ≡ fuel = omega in rw less refl

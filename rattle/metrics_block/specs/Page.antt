@@ -1,0 +1,79 @@
+-- What a page holds once it is decompressed.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.metrics_block.specs.Chunk use chunk
+from Rattle.metrics_block.specs.Columns use plain_list
+from Rattle.metrics_block.specs.Event use events
+from Rattle.metrics_block.specs.Format use Format, and_then, fail, return, ◌>>=◌
+from Rattle.metrics_block.specs.Model use kind_rank
+from Rattle.metrics_block.specs.Primitives use both
+from Rattle.metrics_block.types use
+    chunk-Chunk as Chunk, event-Events as Events, index-Index as Index, model-EventSpan as EventSpan, model-Header as Header, model-Page as Page
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub least : Option ℕ → Option ℕ → Option ℕ
+least none b = b
+least (some a) none = some a
+least (some a) (some b) = some (cond (ltb b a) b a)
+
+abbrev pub greatest : Option ℕ → Option ℕ → Option ℕ
+greatest none b = b
+greatest (some a) none = some a
+greatest (some a) (some b) = some (cond (ltb a b) b a)
+
+abbrev pub is_at : Option ℕ → ℕ → Bool
+is_at none _ = false
+is_at (some a) b = eqb a b
+
+-- A chunk spans its samples and the markers of where its series ended.
+unfoldable pub first_ms : Chunk → Option ℕ
+first_ms c = least (get_elem? c.timestamps 0) (get_elem? c.ends 0)
+
+unfoldable pub last_ms : Chunk → Option ℕ
+last_ms c = greatest (get_elem? c.timestamps (length c.timestamps - 1)) (get_elem? c.ends (length c.ends - 1))
+
+unfoldable pub describes : Header → Chunk → Bool
+describes h c = both (eqb (kind_rank h.key.kind) (kind_rank c.kind)) (both (eqb h.samples (length c.timestamps))
+    (both (is_at (first_ms c) h.key.first_ms)
+      (is_at (last_ms c) h.last_ms)))
+
+unfoldable pub all_describe : List Header → List Chunk → Bool
+all_describe [] [] = true
+all_describe [] (_ ∷ _) = false
+all_describe (_ ∷ _) [] = false
+all_describe (header ∷ headers) (first ∷ chunks) = both (describes header first) (all_describe headers chunks)
+
+-- The chunks that a granule's headers describe.
+unfoldable pub chunk_page : List Header → Format (List Chunk)
+chunk_page headers = plain_list chunk >>= λ chunks. cond (all_describe headers chunks) (return chunks) fail
+
+-- The events are in order of scope, so all lie between the first and the last.
+unfoldable pub fills : EventSpan → Events → Bool
+fills span events = both (is_at (get_elem? events.scopes 0) span.first_scope) (is_at (get_elem? events.scopes (length events.scopes - 1)) span.last_scope)
+
+unfoldable pub event_page : (strings : ℕ) → EventSpan → Format Events
+event_page strings span = events strings span.start_ms span.end_ms >>= λ events. cond (fills span events) (return events) fail
+
+-- A page has nothing after its last item.
+unfoldable pub whole : {A : Type 0} → Format A → List ℕ → Option A
+whole format bytes = and_then (λ (value, rest). cond (eqb (length rest) 0) (some value) none) (format.read bytes)
+
+-- The page of a granule, and the headers of its chunks.
+unfoldable pub granule_from : List Page → List Header → (at : ℕ) → Option (Page × List Header)
+granule_from [] headers at = none
+granule_from (page ∷ pages) headers zero = cond (leb page.items (length headers)) (some (page, take page.items headers)) none
+granule_from (page ∷ pages) headers (suc at) = cond (leb page.items (length headers)) (granule_from pages (drop page.items headers) at) none
+
+unfoldable pub chunks_at : Index → (at : ℕ) → List ℕ → Option (List Chunk)
+chunks_at i at bytes = cond (leb (length i.spans) at)
+    (and_then (λ (page, headers). cond (eqb (length bytes) page.raw_len) (whole (chunk_page headers) bytes) none)
+      (granule_from (drop (length i.spans) i.pages) i.headers (at - length i.spans))) none
+
+unfoldable pub events_of : Index → (at : ℕ) → List ℕ → Option Events
+events_of i at bytes = and_then (λ span. and_then (λ page. cond (eqb (length bytes) page.raw_len)
+    (and_then (λ events. cond (eqb (length events.scopes) page.items) (some events) none) (whole (event_page (length i.strings) span) bytes)) none)
+      (get_elem? i.pages at)) (get_elem? i.spans at)

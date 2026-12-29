@@ -1,0 +1,1328 @@
+use metrics_block::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[path = "../rattle/metrics_block/ffi/zstd.rs"]
+mod zstd;
+
+const START: u64 = 1_700_000_000_000;
+const END: u64 = START + 3_600_000;
+const CASES: &str = include_str!("../rattle/metrics_block/mir/cases.txt");
+
+/// Marsaglia's xorshift64*, so that a failure names the seed that repeats it.
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn below(&mut self, limit: u64) -> u64 {
+        self.next() % limit
+    }
+
+    fn one_in(&mut self, chances: u64) -> bool {
+        self.below(chances) == 0
+    }
+
+    /// Any width, so that every length of a varint comes up.
+    fn wide(&mut self) -> u64 {
+        let shift = self.below(64);
+        self.next() >> shift
+    }
+
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        &items[self.below(items.len() as u64) as usize]
+    }
+
+    fn shuffle<T>(&mut self, items: &mut [T]) {
+        for at in (1..items.len()).rev() {
+            items.swap(at, self.below(at as u64 + 1) as usize);
+        }
+    }
+}
+
+type Buckets = Vec<(i32, u64)>;
+
+/// A histogram's parts, by the bits of its floats.
+#[derive(Clone, Debug, PartialEq)]
+struct Bins {
+    scale: i8,
+    zeros: u64,
+    positive: Buckets,
+    negative: Buckets,
+    sum: u64,
+    bounds: Option<(u64, u64)>,
+}
+
+/// The values of a chunk as the test means them, floats by their bits.
+#[derive(Clone, Debug, PartialEq)]
+enum Data {
+    Unsigned(Vec<u64>),
+    Signed(Vec<i64>),
+    Floats(Vec<u64>),
+    Bins(Vec<Bins>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Samples {
+    kind: SeriesKind,
+    timestamps: Vec<u64>,
+    starts: Vec<Option<u64>>,
+    data: Data,
+    ends: Vec<u64>,
+    /// A total of one item, its start and its timestamp.
+    latest: Option<(Data, Option<u64>, u64)>,
+}
+
+/// Names in the order that a block has them.
+type Labels = BTreeSet<(String, String, bool)>;
+type Key = (String, OverflowClass, String, Labels, SeriesKind, u64);
+
+fn class_rank(class: OverflowClass) -> u8 {
+    match class {
+        OverflowClass::Exact => 0,
+        OverflowClass::OverflowDetail => 1,
+        OverflowClass::OverflowCatchAll => 2,
+    }
+}
+
+const KINDS: [SeriesKind; 8] = [
+    SeriesKind::CounterInt,
+    SeriesKind::CounterFloat,
+    SeriesKind::CumulativeInt,
+    SeriesKind::CumulativeFloat,
+    SeriesKind::GaugeInt,
+    SeriesKind::GaugeFloat,
+    SeriesKind::Histogram,
+    SeriesKind::CumulativeHistogram,
+];
+
+fn kind_rank(kind: SeriesKind) -> usize {
+    KINDS.iter().position(|it| *it == kind).unwrap()
+}
+
+fn finite(bits: u64) -> Finite {
+    Finite::new(f64::from_bits(bits)).expect("finite")
+}
+
+fn positive(bits: u64) -> NonNegativeFinite {
+    NonNegativeFinite::new(f64::from_bits(bits)).expect("finite and not negative")
+}
+
+fn histogram(bins: &Bins) -> ExpHistogram {
+    let runs = |side: &Buckets| -> Vec<BucketRun> {
+        side.iter()
+            .map(|&(offset, count)| BucketRun { offset, count })
+            .collect()
+    };
+    let count = bins.zeros
+        + bins
+            .positive
+            .iter()
+            .chain(&bins.negative)
+            .map(|it| it.1)
+            .sum::<u64>();
+    let bounds = bins
+        .bounds
+        .map(|(min, max)| Bounds::new(finite(min), finite(max)).ok().expect("ordered"));
+    ExpHistogram::from_runs(
+        Scale::new(bins.scale).ok().expect("a scale"),
+        BucketLimit::new(160).ok().expect("a limit"),
+        positive(0),
+        bins.zeros,
+        &runs(&bins.positive),
+        &runs(&bins.negative),
+        count,
+        finite(bins.sum),
+        bounds,
+    )
+    .ok()
+    .expect("a histogram that agrees with itself")
+}
+
+fn bins(histogram: &ExpHistogram) -> Bins {
+    let side = |len: usize, run: &dyn Fn(usize) -> Option<BucketRun>| -> Buckets {
+        (0..len)
+            .map(|at| run(at).map(|it| (it.offset, it.count)).unwrap())
+            .collect()
+    };
+    Bins {
+        scale: histogram.scale().get(),
+        zeros: histogram.zero_count(),
+        positive: side(histogram.positive_len(), &|at| histogram.positive_run(at)),
+        negative: side(histogram.negative_len(), &|at| histogram.negative_run(at)),
+        sum: histogram.sum().get().to_bits(),
+        bounds: histogram
+            .bounds()
+            .map(|it| (it.min().get().to_bits(), it.max().get().to_bits())),
+    }
+}
+
+fn values(data: &Data, kind: SeriesKind) -> Values {
+    match data {
+        Data::Unsigned(items) => Values::Integers(items.clone()),
+        Data::Signed(items) => Values::Signed(items.clone()),
+        Data::Floats(items) if kind == SeriesKind::GaugeFloat => {
+            Values::reals(items.iter().map(|it| finite(*it)).collect()).unwrap()
+        }
+        Data::Floats(items) => {
+            Values::positives(items.iter().map(|it| positive(*it)).collect()).unwrap()
+        }
+        Data::Bins(items) => Values::Histograms(
+            items
+                .iter()
+                .map(|it| StoredHistogram::of(&histogram(it)).unwrap())
+                .collect(),
+        ),
+    }
+}
+
+fn chunk(samples: &Samples) -> Result<Chunk, BlockError> {
+    let latest = samples
+        .latest
+        .as_ref()
+        .map(|(data, start_ms, ts_ms)| Latest {
+            total: match data {
+                Data::Unsigned(items) => Total::Integer(items[0]),
+                Data::Floats(items) => Total::Float(positive(items[0])),
+                Data::Bins(items) => {
+                    Total::Histogram(StoredHistogram::of(&histogram(&items[0])).unwrap())
+                }
+                Data::Signed(_) => unreachable!("a gauge has no total"),
+            },
+            start_ms: *start_ms,
+            ts_ms: *ts_ms,
+        });
+    Chunk::new(
+        samples.kind,
+        samples.timestamps.clone(),
+        samples.starts.clone(),
+        values(&samples.data, samples.kind),
+        samples.ends.clone(),
+        latest,
+    )
+}
+
+/// What a chunk has, read one item at a time.
+fn samples(chunk: &Chunk) -> Samples {
+    let kind = chunk.kind();
+    let count = chunk.timestamps().len();
+    let data = match kind {
+        SeriesKind::CounterInt | SeriesKind::CumulativeInt => {
+            Data::Unsigned((0..count).map(|at| chunk.integer(at).unwrap()).collect())
+        }
+        SeriesKind::GaugeInt => {
+            Data::Signed((0..count).map(|at| chunk.signed(at).unwrap()).collect())
+        }
+        SeriesKind::CounterFloat | SeriesKind::CumulativeFloat | SeriesKind::GaugeFloat => {
+            Data::Floats(
+                (0..count)
+                    .map(|at| chunk.real(at).unwrap().get().to_bits())
+                    .collect(),
+            )
+        }
+        SeriesKind::Histogram | SeriesKind::CumulativeHistogram => Data::Bins(
+            (0..count)
+                .map(|at| bins(&chunk.histogram(at).unwrap().unwrap()))
+                .collect(),
+        ),
+    };
+    let latest = chunk.latest_ms().map(|(start_ms, ts_ms)| {
+        let total = match kind {
+            SeriesKind::CumulativeInt => Data::Unsigned(vec![chunk.latest_integer().unwrap()]),
+            SeriesKind::CumulativeFloat => {
+                Data::Floats(vec![chunk.latest_real().unwrap().get().to_bits()])
+            }
+            _ => Data::Bins(vec![bins(&chunk.latest_histogram().unwrap().unwrap())]),
+        };
+        (total, start_ms, ts_ms)
+    });
+    Samples {
+        kind,
+        timestamps: chunk.timestamps().to_vec(),
+        starts: if kind.is_gauge() {
+            vec![]
+        } else {
+            (0..count).map(|at| chunk.start_ms(at)).collect()
+        },
+        data,
+        ends: chunk.ends().to_vec(),
+        latest,
+    }
+}
+
+fn random_bins(rng: &mut Rng) -> Bins {
+    let side = |rng: &mut Rng| -> Buckets {
+        let mut at = -40;
+        (0..rng.below(6))
+            .map(|_| {
+                at += 1 + rng.below(9) as i32;
+                (at, 1 + rng.below(1 << 20))
+            })
+            .collect()
+    };
+    let (positive, negative) = (side(rng), side(rng));
+    let zeros = rng.below(4);
+    let is_empty = zeros == 0 && positive.is_empty() && negative.is_empty();
+    let sum = if is_empty {
+        0.0
+    } else {
+        rng.wide() as f64 / 8.0
+    };
+    Bins {
+        scale: 2,
+        zeros,
+        positive,
+        negative,
+        sum: sum.to_bits(),
+        bounds: None,
+    }
+}
+
+fn random_float(rng: &mut Rng, is_gauge: bool) -> f64 {
+    let size = match rng.below(4) {
+        0 => rng.below(100_000) as f64 / 100.0,
+        1 => rng.below(1000) as f64,
+        2 => f64::from_bits(rng.next() >> 1),
+        _ => 0.0,
+    };
+    let size = if size.is_finite() {
+        size
+    } else {
+        f64::MIN_POSITIVE / 3.0
+    };
+    if is_gauge && rng.one_in(2) {
+        -size
+    } else {
+        size
+    }
+}
+
+fn random_data(rng: &mut Rng, kind: SeriesKind, count: usize) -> Data {
+    let is_decimal = rng.one_in(2);
+    match kind {
+        SeriesKind::CounterInt | SeriesKind::CumulativeInt => {
+            Data::Unsigned((0..count).map(|_| rng.wide()).collect())
+        }
+        SeriesKind::GaugeInt => Data::Signed(
+            (0..count)
+                .map(|_| {
+                    if rng.one_in(2) {
+                        !rng.wide() as i64
+                    } else {
+                        rng.wide() as i64
+                    }
+                })
+                .collect(),
+        ),
+        SeriesKind::Histogram | SeriesKind::CumulativeHistogram => {
+            Data::Bins((0..count).map(|_| random_bins(rng)).collect())
+        }
+        _ if is_decimal => Data::Floats(
+            (0..count)
+                .map(|_| (rng.below(1 << 30) as f64 / 1000.0).to_bits())
+                .collect(),
+        ),
+        _ => {
+            let is_gauge = kind == SeriesKind::GaugeFloat;
+            Data::Floats(
+                (0..count)
+                    .map(|_| random_float(rng, is_gauge).to_bits())
+                    .collect(),
+            )
+        }
+    }
+}
+
+/// Samples from `from` on.
+fn random_samples(rng: &mut Rng, kind: SeriesKind, from: u64) -> Samples {
+    let count = 1 + rng.below(20) as usize;
+    let mut now = from;
+    let timestamps: Vec<u64> = (0..count)
+        .map(|_| {
+            let this = now;
+            now += if rng.one_in(8) {
+                1 + rng.below(5000)
+            } else {
+                1000
+            };
+            this
+        })
+        .collect();
+    let mut start = None;
+    let starts = timestamps
+        .iter()
+        .map(|ts| {
+            if rng.one_in(4) {
+                start = if rng.one_in(2) {
+                    None
+                } else {
+                    Some(ts - rng.below(100_000))
+                };
+            }
+            start
+        })
+        .collect();
+    let latest =
+        (kind.is_cumulative() && rng.one_in(2)).then(|| (random_data(rng, kind, 1), start, now));
+    Samples {
+        kind,
+        data: random_data(rng, kind, count),
+        starts: if kind.is_gauge() { vec![] } else { starts },
+        ends: if rng.one_in(5) {
+            vec![now, now + 7]
+        } else {
+            vec![]
+        },
+        timestamps,
+        latest,
+    }
+}
+
+/// By sequence number. They have the ends of the range, and one that no `f64` holds.
+const EMITTERS: [u64; 4] = [u64::MAX, 0, 1 << 63, (1 << 53) + 1];
+const SCOPES: [&str; 6] = ["a", "a-b", "a/b", "a/b/c", "a/bc", "b"];
+const METRICS: [&str; 3] = ["load", "requests", "é"];
+const REGIONS: [&str; 4] = ["eu", "us", "__other__", ""];
+
+struct Wanted {
+    series: BTreeMap<(String, u8, String, Labels, usize, u64), Samples>,
+    events: Vec<(String, u64, u64, String)>,
+    qualities: BTreeMap<String, u8>,
+    codec: Codec,
+}
+
+fn random(seed: u64) -> Wanted {
+    let rng = &mut Rng::new(seed);
+    let mut series = BTreeMap::new();
+    for _ in 0..rng.below(60) {
+        let kind = *rng.pick(&KINDS);
+        let mut labels = Labels::new();
+        if rng.one_in(2) {
+            labels.insert((
+                "region".into(),
+                rng.pick(&REGIONS).to_string(),
+                rng.one_in(2),
+            ));
+        }
+        if rng.one_in(3) {
+            labels.insert(("host".into(), format!("h{}", rng.below(4)), false));
+        }
+        let scope = rng.pick(&SCOPES).to_string();
+        let metric = rng.pick(&METRICS).to_string();
+        let class = rng.below(3) as u8;
+        // Each part of a series starts where its last could not reach.
+        let from = START + 200_000 * rng.below(10);
+        series.insert(
+            (scope, class, metric, labels, kind_rank(kind), from),
+            random_samples(rng, kind, from),
+        );
+    }
+    let events = (0..rng.below(20))
+        .map(|seq| {
+            (
+                rng.pick(&SCOPES).to_string(),
+                START + rng.below(1000),
+                seq,
+                format!("v{}", rng.below(5)),
+            )
+        })
+        .collect();
+    let qualities = (0..rng.below(4))
+        .map(|_| (rng.pick(&SCOPES).to_string(), 1 + rng.below(31) as u8))
+        .collect();
+    Wanted {
+        series,
+        events,
+        qualities,
+        codec: if seed % 2 == 0 {
+            Codec::Raw
+        } else {
+            Codec::Zstd
+        },
+    }
+}
+
+fn label(key: &str, value: &str, is_folded: bool) -> Label {
+    Label {
+        key: key.into(),
+        value: value.into(),
+        is_folded,
+    }
+}
+
+fn meta(codec: Codec) -> Meta {
+    Meta {
+        resolution: Resolution::Raw,
+        codec,
+        start_ms: START,
+        end_ms: END,
+        cursor_spans: vec![],
+        import_batch_hashes: vec![],
+        replaces: vec![],
+    }
+}
+
+fn seal(draft: Draft, codec: Codec) -> Block {
+    if codec == Codec::Raw {
+        return draft.seal().unwrap();
+    }
+    let pages = (0..)
+        .map_while(|at| draft.page(at))
+        .map(|raw| zstd::compress(raw, 3).unwrap())
+        .collect();
+    draft.seal_stored(pages).unwrap()
+}
+
+fn build(wanted: &Wanted, seed: u64) -> Block {
+    let rng = &mut Rng::new(!seed);
+    let mut builder = BlockBuilder::new(meta(wanted.codec), 1 + rng.below(100) as u32);
+    let mut series: Vec<_> = wanted.series.iter().collect();
+    rng.shuffle(&mut series);
+    for ((scope, class, metric, names, _, _), samples) in series {
+        let mut labels: Vec<Label> = names
+            .iter()
+            .map(|(k, v, folded)| label(k, v, *folded))
+            .collect();
+        rng.shuffle(&mut labels);
+        builder
+            .push_series(Series {
+                scope: scope.clone(),
+                class: [
+                    OverflowClass::Exact,
+                    OverflowClass::OverflowDetail,
+                    OverflowClass::OverflowCatchAll,
+                ][*class as usize],
+                metric: metric.clone(),
+                labels,
+                chunk: chunk(samples).unwrap(),
+            })
+            .unwrap();
+    }
+    let mut events: Vec<_> = wanted.events.iter().collect();
+    rng.shuffle(&mut events);
+    for (scope, ts_ms, seq, value) in events {
+        builder
+            .push_event(Event {
+                scope: scope.clone(),
+                kind: "session.end".into(),
+                ts_ms: *ts_ms,
+                emitter: EMITTERS[*seq as usize % 4],
+                run: 5 << 90 | u128::from(seq % 3),
+                seq: *seq,
+                labels: vec![label("region", "us", false)],
+                fields: vec![("why".into(), value.clone()), ("track".into(), "".into())],
+            })
+            .unwrap();
+    }
+    let nothing = DataQuality::from_bits(0).unwrap();
+    builder.push_quality("a/exact".into(), nothing).unwrap();
+    for (scope, bits) in &wanted.qualities {
+        builder
+            .push_quality(scope.clone(), DataQuality::from_bits(*bits).unwrap())
+            .unwrap();
+        builder
+            .push_quality(scope.clone(), DataQuality::from_bits(*bits & 1).unwrap())
+            .unwrap();
+    }
+    seal(builder.build().unwrap(), wanted.codec)
+}
+
+/// The raw bytes of a page, as a reader would get them.
+fn raw_page(index: &Index, at: usize, block: &[u8]) -> Vec<u8> {
+    let stored = index.stored(at, block).unwrap();
+    match index.codec() {
+        Codec::Raw => stored.to_vec(),
+        Codec::Zstd => zstd::decompress(stored, index.page(at).unwrap().raw_len).unwrap(),
+    }
+}
+
+fn names(index: &Index, chunk: usize) -> Labels {
+    let count = index.chunk_info(chunk).unwrap().labels;
+    (0..count)
+        .map(|at| index.chunk_label(chunk, at).unwrap())
+        .map(|it| {
+            (
+                index.text(it.key).unwrap().into(),
+                index.text(it.value).unwrap().into(),
+                it.is_folded,
+            )
+        })
+        .collect()
+}
+
+fn key(index: &Index, chunk: usize) -> Key {
+    let info = index.chunk_info(chunk).unwrap();
+    let text = |id| index.text(id).unwrap().to_string();
+    (
+        text(info.scope),
+        info.class,
+        text(info.metric),
+        names(index, chunk),
+        info.kind,
+        info.first_ms,
+    )
+}
+
+/// Every chunk of a block, in order.
+fn all_chunks(index: &Index, block: &[u8]) -> Vec<Chunk> {
+    (index.event_page_count()..index.page_count())
+        .flat_map(|at| index.chunks(at, &raw_page(index, at, block)).unwrap())
+        .collect()
+}
+
+/// The scope and the time of every event in a page.
+fn event_places(index: &Index, at: usize, block: &[u8]) -> Vec<(String, u64)> {
+    let events = index.events(at, &raw_page(index, at, block)).unwrap();
+    (0..events.len())
+        .map(|at| events.key(at).unwrap())
+        .map(|key| (index.text(key.scope).unwrap().to_string(), key.ts_ms))
+        .collect()
+}
+
+#[test]
+fn blocks_give_back_what_went_in() {
+    for seed in 0..400 {
+        let wanted = random(seed);
+        let block = build(&wanted, seed);
+        assert_eq!(verify(&block.bytes), Ok(block.hash), "seed {seed}");
+
+        // A reader first asks for the trailer, then for the footer.
+        let total = block.bytes.len();
+        let trailer = Trailer::read(&block.bytes[total - TRAILER..]).unwrap();
+        assert_eq!(trailer.hash, block.hash);
+        let need = trailer.footer_len as usize + TRAILER;
+        assert_eq!(
+            Index::open(&block.bytes[total - need + 1..], total as u64).err(),
+            Some(BlockError::Truncated)
+        );
+        let index = Index::open(&block.bytes[total - need..], total as u64).unwrap();
+
+        // Equal keys come in the order of the test's own map, whose strings compare as bytes too.
+        let chunks = all_chunks(&index, &block.bytes);
+        assert_eq!(chunks.len(), wanted.series.len(), "seed {seed}");
+        assert_eq!(index.chunk_count(), chunks.len());
+        let mut found = BTreeMap::new();
+        let mut last = None;
+        for (at, chunk) in chunks.iter().enumerate() {
+            let (scope, class, metric, labels, kind, first_ms) = key(&index, at);
+            let main = (scope.clone(), class_rank(class), metric.clone());
+            assert!(
+                last.as_ref() <= Some(&main),
+                "seed {seed}: {main:?} is out of order"
+            );
+            last = Some(main);
+            let info = index.chunk_info(at).unwrap();
+            assert_eq!(chunk.span(), Some((info.first_ms, info.last_ms)));
+            assert_eq!(info.samples as usize, chunk.timestamps().len());
+            found.insert(
+                (
+                    scope,
+                    class_rank(class),
+                    metric,
+                    labels,
+                    kind_rank(kind),
+                    first_ms,
+                ),
+                samples(chunk),
+            );
+        }
+        assert_eq!(found, wanted.series, "seed {seed}");
+
+        let mut happened = vec![];
+        for page in 0..index.event_page_count() {
+            let events = index
+                .events(page, &raw_page(&index, page, &block.bytes))
+                .unwrap();
+            assert_eq!(events.len(), index.page(page).unwrap().items as usize);
+            happened.extend((0..events.len()).map(|at| {
+                let key = events.key(at).unwrap();
+                assert_eq!(index.text(key.kind), Some("session.end"));
+                assert_eq!(key.emitter, EMITTERS[key.seq as usize % 4]);
+                assert_eq!(key.run, 5 << 90 | u128::from(key.seq % 3));
+                assert_eq!(events.labels(at).unwrap().len(), 1);
+                let (track, empty) = events.field(at, 0).unwrap();
+                assert_eq!((index.text(track), empty), (Some("track"), ""));
+                let (why, value) = events.field(at, 1).unwrap();
+                assert_eq!(index.text(why), Some("why"));
+                assert_eq!(events.field(at, 2), None);
+                (
+                    index.text(key.scope).unwrap().to_string(),
+                    key.ts_ms,
+                    key.seq,
+                    value.to_string(),
+                )
+            }));
+        }
+        assert!(happened.is_sorted_by_key(|it| it.0.clone()));
+        happened.sort();
+        let mut expected = wanted.events.clone();
+        expected.sort();
+        assert_eq!(happened, expected, "seed {seed}");
+
+        let marks: BTreeMap<_, _> = (0..)
+            .map_while(|at| index.quality(at))
+            .map(|(scope, quality)| (index.text(scope).unwrap().to_string(), quality.bits()))
+            .collect();
+        assert_eq!(marks, wanted.qualities, "seed {seed}");
+    }
+}
+
+const TRAILER: usize = 44;
+
+/// `select` against a test of every chunk's own key.
+#[test]
+fn postings_select_what_a_scan_does() {
+    let mut hits = 0;
+    for seed in 0..200 {
+        let block = build(&random(seed), seed);
+        let index = Index::open(&block.bytes, block.bytes.len() as u64).unwrap();
+        let rng = &mut Rng::new(seed + 1000);
+        for _ in 0..50 {
+            let scope = rng
+                .one_in(2)
+                .then(|| rng.pick(&["a", "a/b", "a/", "b", "none", ""]).to_string());
+            let is_recursive = rng.one_in(2);
+            let class = rng
+                .one_in(3)
+                .then(|| *rng.pick(&[OverflowClass::Exact, OverflowClass::OverflowDetail]));
+            let metric = rng
+                .one_in(3)
+                .then(|| rng.pick(&["load", "none", "é"]).to_string());
+            let mut labels = vec![];
+            if rng.one_in(2) {
+                labels.push((
+                    "region".to_string(),
+                    rng.pick(&["us", "__other__", "none"]).to_string(),
+                    rng.one_in(2),
+                ));
+            }
+            if rng.one_in(3) {
+                labels.push(("host".to_string(), "h1".to_string(), false));
+            }
+            let start_ms = START + rng.below(2_000_000);
+            let end_ms = start_ms + rng.below(2_000_000);
+            let query = Query {
+                scope: scope.clone(),
+                is_recursive,
+                class,
+                metric: metric.clone(),
+                labels: labels
+                    .iter()
+                    .map(|(k, v, folded)| label(k, v, *folded))
+                    .collect(),
+                start_ms,
+                end_ms,
+            };
+            let expected: Vec<usize> = (0..index.chunk_count())
+                .filter(|&at| {
+                    let (own, own_class, own_metric, own_labels, _, first_ms) = key(&index, at);
+                    let last_ms = index.chunk_info(at).unwrap().last_ms;
+                    scope.as_ref().is_none_or(|it| {
+                        own == *it
+                            || is_recursive && (it.is_empty() || own.starts_with(&format!("{it}/")))
+                    }) && class.is_none_or(|it| it == own_class)
+                        && metric.as_ref().is_none_or(|it| *it == own_metric)
+                        && labels.iter().all(|it| own_labels.contains(it))
+                        && start_ms < end_ms
+                        && first_ms < end_ms
+                        && last_ms >= start_ms
+                })
+                .collect();
+            let chosen = index.select(query).unwrap();
+            let mut listed = vec![];
+            let mut from = 0;
+            while let Some(at) = chosen.next(from) {
+                listed.push(at);
+                from = at + 1;
+            }
+            assert_eq!(listed, expected, "seed {seed}");
+            assert_eq!(chosen.count(), expected.len() as u64);
+            assert!(expected.iter().all(|at| chosen.has(*at)));
+            assert!(!chosen.has(usize::MAX) && chosen.next(usize::MAX).is_none());
+            for at in expected {
+                let (page, inside) = index.place(at).unwrap();
+                let before: u32 = (index.event_page_count()..page)
+                    .map(|it| index.page(it).unwrap().items)
+                    .sum();
+                assert_eq!(before as usize + inside, at);
+                hits += 1;
+            }
+        }
+        assert_eq!(index.place(index.chunk_count()), None);
+    }
+    assert!(
+        hits > 1000,
+        "the queries have to find something, not {hits}"
+    );
+}
+
+/// `select_events` against the events that each page has.
+#[test]
+fn event_pages_are_picked_by_scope_and_time() {
+    let (mut picked, mut skipped) = (0, 0);
+    for seed in 0..200 {
+        let block = build(&random(seed), seed);
+        let index = Index::open(&block.bytes, block.bytes.len() as u64).unwrap();
+        let pages: Vec<_> = (0..index.event_page_count())
+            .map(|at| event_places(&index, at, &block.bytes))
+            .collect();
+        let rng = &mut Rng::new(seed + 2000);
+        for _ in 0..50 {
+            let scope = rng
+                .one_in(4)
+                .then(|| rng.pick(&["a", "a/b", "b", "none", ""]).to_string());
+            let is_recursive = rng.one_in(2);
+            let start_ms = START + rng.below(1000);
+            let end_ms = start_ms + rng.below(500);
+            let chosen = index
+                .select_events(scope.clone(), is_recursive, start_ms, end_ms)
+                .unwrap();
+            for (at, page) in pages.iter().enumerate() {
+                let is_wanted = page.iter().any(|(own, ts_ms)| {
+                    (start_ms..end_ms).contains(ts_ms)
+                        && scope.as_ref().is_none_or(|it| {
+                            own == it
+                                || is_recursive
+                                    && (it.is_empty() || own.starts_with(&format!("{it}/")))
+                        })
+                });
+                assert!(chosen.has(at) || !is_wanted, "seed {seed}, page {at}");
+                picked += usize::from(chosen.has(at));
+                skipped += usize::from(!chosen.has(at));
+            }
+            assert!(!chosen.has(pages.len()));
+        }
+    }
+    assert!(
+        picked > 1000 && skipped > 1000,
+        "picked {picked} and skipped {skipped}"
+    );
+}
+
+/// What would pass the limit of a page goes to the next one, however many items a page may have.
+#[test]
+fn pages_end_before_they_get_too_big() {
+    let mut builder = BlockBuilder::new(meta(Codec::Raw), u32::MAX);
+    for seq in 0..70 {
+        builder
+            .push_event(Event {
+                scope: "a".into(),
+                kind: "log".into(),
+                ts_ms: START,
+                emitter: 1,
+                run: 1,
+                seq,
+                labels: vec![],
+                fields: vec![("text".into(), "x".repeat(1 << 20))],
+            })
+            .unwrap();
+    }
+    let count = 1 << 20;
+    for at in 0..3 {
+        builder
+            .push_series(Series {
+                scope: "a".into(),
+                class: OverflowClass::Exact,
+                metric: format!("m{at}"),
+                labels: vec![],
+                chunk: Chunk::new(
+                    SeriesKind::GaugeInt,
+                    (START..START + count).collect(),
+                    vec![],
+                    Values::Signed((0..count as i64).collect()),
+                    vec![],
+                    None,
+                )
+                .unwrap(),
+            })
+            .unwrap();
+    }
+    let draft = builder.build().unwrap();
+    let sizes: Vec<_> = (0..)
+        .map_while(|at| draft.page(at))
+        .map(<[u8]>::len)
+        .collect();
+    assert_eq!(sizes.len(), 5, "two pages of events and one for each chunk");
+    assert!(sizes[0] > 60 << 20 && sizes[0] <= 64 << 20 && sizes[1] > 6 << 20);
+}
+
+/// Reads all that a hostile block lets us.
+fn explore(block: &[u8], total: u64) -> bool {
+    let Ok(index) = Index::open(block, total) else {
+        return false;
+    };
+    let raw = |at| {
+        let stored = index.stored(at, block).ok()?;
+        match index.codec() {
+            Codec::Raw => Some(stored.to_vec()),
+            Codec::Zstd => zstd::decompress(stored, index.page(at)?.raw_len),
+        }
+    };
+    for page in 0..index.event_page_count() {
+        let Some(Ok(events)) = raw(page).map(|bytes| index.events(page, &bytes)) else {
+            return false;
+        };
+        for at in 0..events.len() {
+            assert!(
+                events.key(at).is_some()
+                    && events.labels(at).is_some()
+                    && events.fields_fit(&index, at)
+            );
+        }
+    }
+    for at in index.event_page_count()..index.page_count() {
+        let Some(Ok(chunks)) = raw(at).map(|page| index.chunks(at, &page)) else {
+            return false;
+        };
+        for chunk in &chunks {
+            chunk.histogram(0).ok();
+            chunk.latest_histogram().ok();
+        }
+    }
+    true
+}
+
+trait FieldsFit {
+    fn fields_fit(&self, index: &Index, event: usize) -> bool;
+}
+
+impl FieldsFit for Events {
+    fn fields_fit(&self, index: &Index, event: usize) -> bool {
+        (0..)
+            .map_while(|at| self.field(event, at))
+            .all(|(key, _)| index.text(key).is_some())
+    }
+}
+
+/// Puts right checksums on a block whose footer changed, so that its decoder has to deal with it.
+fn resealed(block: &[u8], footer: &[u8]) -> Vec<u8> {
+    let trailer = Trailer::read(block).unwrap();
+    let mut bytes = block[..block.len() - TRAILER - trailer.footer_len as usize].to_vec();
+    bytes.extend_from_slice(footer);
+    bytes.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&crc32c(footer).to_le_bytes());
+    let hash = BlockHash::of(&bytes).unwrap();
+    bytes.extend_from_slice(&hash.high.to_be_bytes());
+    bytes.extend_from_slice(&hash.low.to_be_bytes());
+    bytes.extend_from_slice(b"MB01");
+    bytes
+}
+
+#[test]
+fn every_truncation_and_flipped_bit_is_refused() {
+    let block = golden_block().unwrap().bytes;
+    assert!(explore(&block, block.len() as u64));
+    for len in 0..block.len() {
+        assert!(
+            Index::open(&block[..len], len as u64).is_err(),
+            "{len} bytes"
+        );
+        assert!(verify(&block[..len]).is_err(), "{len} bytes");
+    }
+    for bit in 0..8 * block.len() {
+        let mut bytes = block.clone();
+        bytes[bit / 8] ^= 1 << (bit % 8);
+        assert!(verify(&bytes).is_err(), "bit {bit}");
+        assert!(
+            !explore(&bytes, block.len() as u64) || bit / 8 < 4 || is_hash(bit / 8, block.len()),
+            "bit {bit} of {}",
+            8 * block.len()
+        );
+    }
+}
+
+/// Whether a byte is part of the hash, which only `verify` checks. So it is with the magic at the front.
+fn is_hash(at: usize, len: usize) -> bool {
+    (len - 36..len - 4).contains(&at)
+}
+
+#[test]
+fn hostile_footers_and_pages_never_break_the_reader() {
+    let block = golden_block().unwrap().bytes;
+    let footer_len = Trailer::read(&block).unwrap().footer_len as usize;
+    let footer = &block[block.len() - TRAILER - footer_len..block.len() - TRAILER];
+    assert!(explore(&resealed(&block, footer), block.len() as u64));
+    let rng = &mut Rng::new(77);
+    let mut opened = 0;
+    for _ in 0..30_000 {
+        let mut bytes = footer.to_vec();
+        for _ in 0..1 + rng.below(3) {
+            let at = rng.below(bytes.len() as u64) as usize;
+            match rng.below(4) {
+                0 => bytes[at] = rng.next() as u8,
+                1 => bytes[at] = 0xff,
+                2 => bytes.truncate(at.max(1)),
+                _ => bytes.insert(at, rng.next() as u8),
+            }
+        }
+        let hostile = resealed(&block, &bytes);
+        opened += usize::from(Index::open(&hostile, hostile.len() as u64).is_ok());
+        explore(&hostile, hostile.len() as u64);
+    }
+    assert!(
+        opened > 100,
+        "too few footers got past the reader: {opened}"
+    );
+
+    // No checksum guards these decoders.
+    let index = Index::open(&block, block.len() as u64).unwrap();
+    let mut read = 0;
+    for at in 0..index.page_count() {
+        let page = index.page(at).unwrap();
+        let stored = index.stored(at, &block).unwrap();
+        for _ in 0..10_000 {
+            let mut bytes = stored.to_vec();
+            let place = rng.below(page.raw_len.into()) as usize;
+            bytes[place] = if rng.one_in(2) {
+                rng.next() as u8
+            } else {
+                bytes[place] ^ 1
+            };
+            read += usize::from(index.events(at, &bytes).is_ok());
+            if let Ok(chunks) = index.chunks(at, &bytes) {
+                read += 1;
+                chunks.iter().for_each(|it| drop(it.histogram(0)));
+            }
+        }
+    }
+    assert!(read > 100, "too few pages got past the reader: {read}");
+}
+
+/// The builder's refusals, each for one fault.
+#[test]
+fn the_builder_refuses_what_no_reader_would_take() {
+    let gauge = |timestamps: &[u64]| {
+        let values = Values::Signed(timestamps.iter().map(|_| 1).collect());
+        Chunk::new(
+            SeriesKind::GaugeInt,
+            timestamps.to_vec(),
+            vec![],
+            values,
+            vec![],
+            None,
+        )
+    };
+    let series = |labels: Vec<Label>, chunk: Chunk| Series {
+        scope: "a".into(),
+        class: OverflowClass::Exact,
+        metric: "load".into(),
+        labels,
+        chunk,
+    };
+    let built = |all: Vec<Series>| {
+        let mut builder = BlockBuilder::new(meta(Codec::Raw), 100);
+        all.into_iter()
+            .for_each(|it| builder.push_series(it).unwrap());
+        builder.build().err()
+    };
+    assert_eq!(built(vec![]), None);
+    let one = |at: u64| gauge(&[START + at, START + at + 5]).unwrap();
+    assert_eq!(
+        built(vec![series(vec![], one(0)), series(vec![], one(6))]),
+        None
+    );
+    assert!(built(vec![series(vec![], one(0)), series(vec![], one(0))]).is_some());
+    assert_eq!(
+        built(vec![series(vec![], one(0)), series(vec![], one(5))]),
+        Some(BlockError::NonCanonical)
+    );
+    let twice = vec![label("k", "1", false), label("k", "2", false)];
+    assert!(built(vec![series(twice, one(0))]).is_some());
+    assert!(built(vec![series(vec![label("k\n", "1", false)], one(0))]).is_some());
+    assert!(built(vec![series(vec![], gauge(&[START - 1]).unwrap())]).is_some());
+    assert!(built(vec![series(vec![], gauge(&[END]).unwrap())]).is_some());
+
+    // A page is refused before it is sealed, if its bytes aren't what its codec says.
+    let builder = BlockBuilder::new(meta(Codec::Zstd), 100);
+    assert_eq!(
+        builder.build().unwrap().seal().err(),
+        Some(BlockError::Unsupported)
+    );
+    let builder = BlockBuilder::new(
+        Meta {
+            replaces: vec![BlockHash { high: 1, low: 1 }; 2],
+            ..meta(Codec::Raw)
+        },
+        100,
+    );
+    assert_eq!(builder.build().err(), Some(BlockError::Invalid));
+    let span = |min_cursor, max_cursor| CursorSpan {
+        ring_epoch: 1,
+        min_cursor,
+        max_cursor,
+    };
+    let builder = BlockBuilder::new(
+        Meta {
+            cursor_spans: vec![span(5, 9), span(9, 12)],
+            ..meta(Codec::Raw)
+        },
+        100,
+    );
+    assert_eq!(builder.build().err(), Some(BlockError::Invalid));
+    let draft = BlockBuilder::new(meta(Codec::Raw), 100).build().unwrap();
+    assert_eq!(
+        draft.seal_stored(vec![]).err(),
+        Some(BlockError::Unsupported)
+    );
+
+    assert!(gauge(&[]).is_err());
+    assert!(
+        built(vec![series(
+            vec![],
+            gauge(&[START + 5, START + 5]).unwrap()
+        )])
+        .is_some()
+    );
+    assert!(
+        built(vec![series(
+            vec![],
+            gauge(&[START + 5, START + 4, START + 6]).unwrap()
+        )])
+        .is_some()
+    );
+    let mismatched =
+        |kind, starts, values| Chunk::new(kind, vec![5], starts, values, vec![], None).is_err();
+    assert!(mismatched(
+        SeriesKind::GaugeInt,
+        vec![],
+        Values::Integers(vec![1])
+    ));
+    assert!(mismatched(
+        SeriesKind::GaugeInt,
+        vec![None],
+        Values::Signed(vec![1])
+    ));
+    assert!(mismatched(
+        SeriesKind::CounterInt,
+        vec![],
+        Values::Integers(vec![1])
+    ));
+    assert!(mismatched(
+        SeriesKind::CounterInt,
+        vec![Some(6)],
+        Values::Integers(vec![1])
+    ));
+    assert!(mismatched(
+        SeriesKind::CounterInt,
+        vec![None],
+        Values::Integers(vec![1, 2])
+    ));
+    assert!(!mismatched(
+        SeriesKind::CounterInt,
+        vec![Some(5)],
+        Values::Integers(vec![1])
+    ));
+}
+
+/// An hour of cursors with a gap, a rollup's hashes and its resolution.
+#[test]
+fn footers_keep_where_a_block_came_from() {
+    let hash = |low| BlockHash {
+        high: 1 << 100,
+        low,
+    };
+    let span = |min_cursor, max_cursor| CursorSpan {
+        ring_epoch: 1 << 127,
+        min_cursor,
+        max_cursor,
+    };
+    let whole = Meta {
+        resolution: Resolution::OneHour,
+        cursor_spans: vec![span(1, 5), span(9, u64::MAX)],
+        import_batch_hashes: vec![hash(7), hash(3)],
+        replaces: vec![hash(u128::MAX)],
+        ..meta(Codec::Raw)
+    };
+    let block = BlockBuilder::new(whole, 1).build().unwrap().seal().unwrap();
+    let index = Index::open(&block.bytes, block.bytes.len() as u64).unwrap();
+    assert_eq!(index.resolution(), Resolution::OneHour);
+    assert_eq!(index.time_range(), (START, END));
+    let spans: Vec<_> = (0..)
+        .map_while(|at| index.cursor_span(at))
+        .map(|it| (it.min_cursor, it.max_cursor))
+        .collect();
+    assert_eq!(spans, [(1, 5), (9, u64::MAX)]);
+    assert_eq!(
+        (index.import_batch_hash(0), index.import_batch_hash(1)),
+        (Some(hash(3)), Some(hash(7)))
+    );
+    assert_eq!(
+        (index.replaced(0), index.replaced(1)),
+        (Some(hash(u128::MAX)), None)
+    );
+    assert_eq!(index.scope_range(), None);
+}
+
+/// Decodes the columns of one integer counter by the README, apart from the crate's own reader.
+#[test]
+fn a_page_has_the_bytes_that_the_readme_says() {
+    let timestamps: Vec<u64> = vec![
+        START,
+        START + 1000,
+        START + 2000,
+        START + 2999,
+        START + 9000,
+    ];
+    let increases: Vec<u64> = vec![0, 127, 128, u64::MAX, 1];
+    let chunk = Chunk::new(
+        SeriesKind::CounterInt,
+        timestamps.clone(),
+        vec![None, None, Some(START), Some(START), Some(START + 1)],
+        Values::Integers(increases.clone()),
+        vec![],
+        None,
+    )
+    .unwrap();
+    let mut builder = BlockBuilder::new(meta(Codec::Raw), 1);
+    builder
+        .push_series(Series {
+            scope: "a".into(),
+            class: OverflowClass::Exact,
+            metric: "m".into(),
+            labels: vec![],
+            chunk,
+        })
+        .unwrap();
+    let draft = builder.build().unwrap();
+    let page = draft.page(0).unwrap();
+    let mut at = 0;
+    let mut varint = || {
+        let it = decode_varint(&page[at..]).unwrap();
+        assert_eq!(encode_varint(it.value).unwrap(), page[at..at + it.length]);
+        at += it.length;
+        it.value
+    };
+    let zigzag = |it: u64| (it >> 1) ^ (it & 1).wrapping_neg();
+    assert_eq!(varint(), 1, "how many chunks");
+    assert_eq!(varint(), 0, "the kind");
+    assert_eq!(varint(), 5);
+    let (mut last, mut apart) = (0u64, 0u64);
+    for (at, wanted) in timestamps.iter().enumerate() {
+        let now = last.wrapping_add(apart).wrapping_add(zigzag(varint()));
+        assert_eq!(now, *wanted);
+        apart = if at == 0 { 0 } else { now - last };
+        last = now;
+    }
+    assert_eq!(varint(), 5);
+    assert_eq!([varint(), varint()], [0, 0], "still unknown");
+    assert_eq!([varint(), varint()], [2, START]);
+    assert_eq!(varint(), 0, "the same");
+    assert_eq!([varint(), varint()], [3, 2], "one later, in zigzag");
+    assert_eq!([varint(), varint()], [0, 5]);
+    assert_eq!([(); 5].map(|()| varint()).to_vec(), increases);
+    assert_eq!([varint(), varint()], [0, 0], "no end and no total");
+    assert_eq!(at, page.len());
+}
+
+#[test]
+fn scaled_floats_come_back_bit_for_bit() {
+    let rng = &mut Rng::new(5);
+    let mut scaled = 0;
+    for _ in 0..20_000 {
+        let decimals = rng.below(12) as i32;
+        let values: Vec<f64> = (0..4)
+            .map(|_| {
+                let units =
+                    (rng.wide() >> 10) as i64 as f64 * if rng.one_in(2) { -1.0 } else { 1.0 };
+                units / 10f64.powi(decimals)
+            })
+            .collect();
+        let held =
+            Values::reals(values.iter().map(|it| Finite::new(*it).unwrap()).collect()).unwrap();
+        scaled += usize::from(matches!(held, Values::ScaledReals(..)));
+        for (at, value) in values.iter().enumerate() {
+            assert_eq!(
+                held.real(at).unwrap().get().to_bits(),
+                value.to_bits(),
+                "{value:e}"
+            );
+        }
+    }
+    assert!(scaled > 5000, "{scaled}");
+    // Zero has a sign, which an integer hasn't.
+    let zeros = Values::reals(vec![Finite::new(-0.0).unwrap()]).unwrap();
+    assert!(matches!(zeros, Values::Reals(_)));
+    let noisy: Vec<Finite> = [1.23456, -1.23456, 0.0]
+        .map(|it| Finite::new(it).unwrap())
+        .to_vec();
+    let Values::ScaledReals(2, units) = Values::rounded(&noisy, 2).unwrap() else {
+        panic!("two decimals")
+    };
+    assert_eq!(units, [123, -123, 0]);
+    assert!(Values::rounded(&noisy, 10).is_err());
+}
+
+#[test]
+fn digests_match_their_published_vectors() {
+    // RFC 3720, B.4.
+    assert_eq!(crc32c(&[0; 32]), 0x8a91_36aa);
+    assert_eq!(crc32c(&[0xff; 32]), 0x62a8_ab43);
+    assert_eq!(crc32c(&(0..32).collect::<Vec<u8>>()), 0x46dd_794e);
+    assert_eq!(crc32c(b"123456789"), 0xe306_9283);
+    // FIPS 180-4's examples, by their first halves.
+    let half = |message: &[u8]| BlockHash::of(message).unwrap().high;
+    assert_eq!(half(b""), 0xe3b0_c442_98fc_1c14_9afb_f4c8_996f_b924);
+    assert_eq!(half(b"abc"), 0xba78_16bf_8f01_cfea_4141_40de_5dae_2223);
+    assert_eq!(
+        half(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+        0x248d_6a61_d206_38b8_e5c0_2693_0c3e_6039
+    );
+    assert_eq!(
+        half(&vec![b'a'; 1_000_000]),
+        0xcdc7_6e5c_9914_fb92_81a1_c7e2_84d7_3e67
+    );
+    let hash = BlockHash {
+        high: u128::from_be_bytes(*b"0123456789abcdef"),
+        low: u128::from_be_bytes(*b"ghijklmnopqrstuv"),
+    };
+    assert_eq!(
+        BlockHash::from_bytes(b"0123456789abcdefghijklmnopqrstuv"),
+        Some(hash)
+    );
+    assert_eq!(BlockHash::from_bytes(b"short"), None);
+}
+
+#[test]
+fn zstd_gives_exactly_the_length_that_was_asked() {
+    let raw = vec![7; 100_000];
+    let stored = zstd::compress(&raw, 3).unwrap();
+    assert!(stored.len() < 100);
+    assert_eq!(zstd::decompress(&stored, 100_000), Some(raw));
+    assert_eq!(zstd::decompress(&stored, 99_999), None);
+    assert_eq!(zstd::decompress(&stored, 100_001), None);
+    assert_eq!(zstd::decompress(&stored[..10], 100_000), None);
+    assert_eq!(zstd::decompress(b"not zstd", 8), None);
+}
+
+#[test]
+fn interpreter_cases_replay() {
+    for line in CASES.lines() {
+        let mut parts = line.split(' ');
+        let (name, hex, answer) = (
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+            parts.next().unwrap(),
+        );
+        let data: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
+            .collect();
+        let got = match name {
+            "golden_case" => golden_case(&data),
+            "hostile_case" => hostile_case(&data),
+            "page_case" => page_case(&data),
+            _ => panic!("no case named {name}"),
+        };
+        assert_eq!(got.to_string(), answer, "{name} {hex}");
+    }
+    let hash = golden_block().unwrap().hash;
+    assert_eq!(golden_case(&[]), (hash.high >> 64) as u64);
+}

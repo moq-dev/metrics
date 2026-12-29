@@ -1,0 +1,308 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Digest ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.metrics_block.crate.needs use
+    digest-crc32c-loop-byte-preserved-goal, digest-crc32c-returns-goal,
+    digest-compress-load-preserved-goal, digest-compress-rounds-init-goal, digest-compress-rounds-preserved-goal,
+    digest-compress-returns-goal,
+    digest-sha256-blocks-init-goal, digest-sha256-blocks-preserved-goal, digest-sha256-rest-preserved-goal, digest-sha256-returns-goal, digest-padding-loop-tail-preserved-goal, digest-padding-returns-goal
+use Rattle.metrics_block.types as types
+from Rattle.metrics_block.crate.contracts {0} use digest-REDUCED-value as REDUCED
+from Rattle.metrics_block.specs.Digest use add, blocks, compress, constants, crc_from, digest, groups, loaded, pad, sha256, shifted, shifts, window
+from Rattle.core.specs.Numbers.Sha256 use rounds, schedule
+from native.Bits use
+    bit_and-two-pow-sub-one, bit_xor-div-two-pow, bit_xor-mod-two-pow, bit_xor-zero, bit_xor_assoc, bit_xor_comm,
+    bit_xor_left_comm, bit_xor_self, mul-two-pow-bit_xor, zero-bit_xor
+from RattleGenerated.Prelude use Ok
+from RattleLanguage.Target use address_space
+from native.Bool use eq_of_all_below, eqb
+from Rattle.core.specs.Lemmas.Unsafe.Elements use written_next
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from native.List use drop, drop-append_of_le, drop-drop, length-drop, lengths, replicate, replicate-append-replicate, set, take, take-append_of_le, take_of_length-le, get_elem?, get_or, length
+from std.Bool use cond
+from std.List use List, [], append_assoc, zip_with, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- A step of the CRC is linear: it is a shift, and an exclusive or by a constant if the least bit is set.
+pub shifted-xor : (a b : ℕ) → shifted (bit_xor a b) ≡ bit_xor (shifted a) (shifted b)
+shifted-xor a b =
+    let half : bit_xor a b / 2 ≡ bit_xor (a / 2) (b / 2) = bit_xor-div-two-pow 1 a b in
+    let low : bit_xor a b % 2 ≡ bit_xor (a % 2) (b % 2) = bit_xor-mod-two-pow 1 a b in
+    let p : ℕ = 0x82f63b78 in
+    let lows : (a % 2 ≡ 0) ⊎ (a % 2 ≡ 1) = omega in
+    let ends : (b % 2 ≡ 0) ⊎ (b % 2 ≡ 1) = omega in
+    elim lows [
+      | inl x ↦ elim ends [
+        | inl y ↦ grind only (half, low, x, y, bit_xor-zero 0)
+        | inr y ↦ grind only (half, low, x, y, zero-bit_xor 1, bit_xor_assoc (a / 2) (b / 2) p) ]
+      | inr x ↦ elim ends [
+        | inl y ↦ grind only (half, low, x, y, bit_xor-zero 1, bit_xor_assoc (a / 2) (b / 2) p, bit_xor_assoc (a / 2) p (b / 2), bit_xor_comm (b / 2) p)
+        | inr y ↦ grind only (half, low, x, y, bit_xor_self 1, bit_xor_assoc (a / 2) p (bit_xor (b / 2) p),
+            bit_xor_left_comm p (b / 2) p, bit_xor_self p, bit_xor-zero (b / 2)) ]
+    ]
+
+pub shifts-xor : (n a b : ℕ) → shifts n (bit_xor a b) ≡ bit_xor (shifts n a) (shifts n b)
+unfolding shifts
+shifts-xor zero a b = refl
+shifts-xor (suc n) a b = ap (shifts n) (shifted-xor a b) ∙ shifts-xor n (shifted a) (shifted b)
+
+-- Bits that don't reach the end only move.
+pub shifts-high : (n y : ℕ) → shifts n (y * 2 ^ n) ≡ y
+unfolding shifts
+shifts-high zero y = omega
+shifts-high (suc n) y =
+    let whole : y * 2 ^ suc n ≡ y * 2 ^ n * 2 = grind in
+    let half : shifted (y * 2 ^ suc n) ≡ y * 2 ^ n = grind only whole in
+    ap (shifts n) half ∙ shifts-high n y
+
+reduced : (i : ℕ) → i < 256 → get_or REDUCED i 0 ≡ shifts 8 i
+unfolding shifts
+reduced i small = eq_of_all_below 256 (λ i. get_or REDUCED i 0) (shifts 8) refl i small
+
+pub read : (list : List ℕ) (i : ℕ) {x : ℕ} → get_elem? list i ≡ some x → x ≡ get_or list i 0
+read [] i is = grind_qf only is
+read (first ∷ rest) zero is = grind_qf only is
+read (first ∷ rest) (suc i) is = read rest i is
+
+pub one_byte : (crc byte found : ℕ) → byte < 256 → get_elem? REDUCED (bit_and (bit_xor crc byte) 255) ≡ some found
+    → bit_xor (crc / 2 ^ 8) found ≡ shifts 8 (bit_xor crc byte)
+one_byte crc byte found small at =
+    let x = bit_xor crc byte in
+    let low : bit_and x 255 ≡ x % 2 ^ 8 = bit_and-two-pow-sub-one 8 x in
+    let is : found ≡ shifts 8 (x % 2 ^ 8) =
+      read REDUCED (bit_and x 255) at ∙ ap (λ it. get_or REDUCED it 0) low ∙ reduced (x % 2 ^ 8) omega in
+    let high : x / 2 ^ 8 ≡ crc / 2 ^ 8 =
+      bit_xor-div-two-pow 8 crc byte ∙ ap (bit_xor (crc / 2 ^ 8)) (omega only small) ∙ bit_xor-zero (crc / 2 ^ 8) in
+    let whole : x ≡ bit_xor (x / 2 ^ 8 * 2 ^ 8) (x % 2 ^ 8) = omega only (mul-two-pow-bit_xor 8 (x / 2 ^ 8) (x % 2 ^ 8) omega) in
+    ap (bit_xor (crc / 2 ^ 8)) is ∙ ap (λ it. bit_xor it (shifts 8 (x % 2 ^ 8))) (sym high ∙ sym (shifts-high 8 (x / 2 ^ 8)))
+      ∙ sym (shifts-xor 8 (x / 2 ^ 8 * 2 ^ 8) (x % 2 ^ 8)) ∙ ap (shifts 8) (sym whole)
+
+pub sixteen : (w : List ℕ) → length w ≡ 16 → w ≡ [ get_or w 0 0, get_or w 1 0, get_or w 2 0, get_or w 3 0, get_or w 4 0, get_or w 5 0, get_or w 6 0, get_or w 7 0, get_or w 8 0, get_or w 9 0, get_or w 10 0, get_or w 11 0, get_or w 12 0, get_or w 13 0, get_or w 14 0, get_or w 15 0 ]
+sixteen ([]) is = absurd (omega only is)
+sixteen (a ∷ []) is = absurd (omega only is)
+sixteen (a ∷ b ∷ []) is = absurd (omega only is)
+sixteen (a ∷ b ∷ c ∷ []) is = absurd (omega only is)
+sixteen (a ∷ b ∷ c ∷ d ∷ []) is = absurd (omega only is)
+sixteen (a ∷ b ∷ c ∷ d ∷ e ∷ []) is = absurd (omega only is)
+sixteen (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ []) is = absurd (omega only is)
+sixteen (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ []) is = absurd (omega only is)
+sixteen (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ []) is = absurd (omega only is)
+sixteen (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ i ∷ []) is = absurd (omega only is)
+sixteen (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ i ∷ j ∷ []) is = absurd (omega only is)
+sixteen (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ i ∷ j ∷ k ∷ []) is = absurd (omega only is)
+sixteen (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ i ∷ j ∷ k ∷ l ∷ []) is = absurd (omega only is)
+sixteen (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ i ∷ j ∷ k ∷ l ∷ m ∷ []) is = absurd (omega only is)
+sixteen (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ i ∷ j ∷ k ∷ l ∷ m ∷ n ∷ []) is = absurd (omega only is)
+sixteen (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ i ∷ j ∷ k ∷ l ∷ m ∷ n ∷ o ∷ []) is = absurd (omega only is)
+sixteen (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ i ∷ j ∷ k ∷ l ∷ m ∷ n ∷ o ∷ p ∷ []) _ = refl
+sixteen (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ i ∷ j ∷ k ∷ l ∷ m ∷ n ∷ o ∷ p ∷ q ∷ rest) is = absurd (omega only is)
+
+pub digest-crc32c-loop-byte-preserved {𝓁} : digest-crc32c-loop-byte-preserved-goal {𝓁}
+unfolding crc_from
+digest-crc32c-loop-byte-preserved known =
+    let crc = known.loop-byte.crc in
+    let byte = known.in-Some.field-0.now in
+    let next = (rw known.in-Some.is at known.next.ensures.value).lower in
+    let one : known.crc.result ≡ shifts 8 (bit_xor crc byte) =
+      known.crc.is ∙ one_byte crc byte known.element-value.value known.ranges-byte.byte known.element-value.is in
+    (ap (λ it. crc_from it known.borrow-next.new) one ∙ sym (ap (crc_from crc) next) ∙ known.loop-byte.invariant.0, known.crc.range)
+
+pub digest-crc32c-returns {𝓁} : digest-crc32c-returns-goal {𝓁}
+unfolding crc_from
+digest-crc32c-returns known =
+    let done = (rw known.in-None.is at known.next.ensures.value).lower.0 in
+    ap (λ it. 2 ^ 32 - 1 - it) (sym (ap (crc_from known.loop-byte.crc) done) ∙ known.loop-byte.invariant.0)
+
+one_loaded : (n : ℕ) (block words : List ℕ) (word : ℕ) → take n words ≡ loaded n block → n < length words
+    → word ≡ of_big_endian (take 4 (drop (4 * n) block)) → take (n + 1) (set words n word) ≡ loaded (suc n) block
+one_loaded n block words word is fits word_is =
+    written_next words n word fits ∙ (λ i. is i ++ [ word_is i ])
+
+pub digest-compress-load-preserved {𝓁} : digest-compress-load-preserved-goal {𝓁}
+digest-compress-load-preserved known =
+    let n = known.load.i in
+    ( ap (λ it. take it (set known.load.window n known.from_be_bytes-window.result)) known.i.is
+        ∙ one_loaded n known.args.block.now known.load.window _ known.load.invariant.0 omega
+          (known.from_be_bytes-window.ensures.value.0 ∙ ap of_big_endian known.copy_chunk_at.ensures.value)
+        ∙ ap (λ it. loaded it known.args.block.now) {x = suc n} {y = known.i.result} omega
+    , omega, grind auto )
+
+pub digest-compress-rounds-init {𝓁} : digest-compress-rounds-init-goal {𝓁}
+unfolding window groups
+digest-compress-rounds-init known =
+    let full : known.load.i ≡ 16 = omega in
+    ( sym (take_of_length-le known.load.window {i = known.load.i} omega) ∙ known.load.invariant.0
+        ∙ ap (λ it. loaded it known.args.block.now) full
+    , grind auto, omega, known.load.invariant.2 )
+
+pub filled : (w : List ℕ) {a b c d e f g h i j k l m n o p : ℕ} → length w ≡ 16
+    → get_elem? w 0 ≡ some a
+    → get_elem? w 1 ≡ some b
+    → get_elem? w 2 ≡ some c
+    → get_elem? w 3 ≡ some d
+    → get_elem? w 4 ≡ some e
+    → get_elem? w 5 ≡ some f
+    → get_elem? w 6 ≡ some g
+    → get_elem? w 7 ≡ some h
+    → get_elem? w 8 ≡ some i
+    → get_elem? w 9 ≡ some j
+    → get_elem? w 10 ≡ some k
+    → get_elem? w 11 ≡ some l
+    → get_elem? w 12 ≡ some m
+    → get_elem? w 13 ≡ some n
+    → get_elem? w 14 ≡ some o
+    → get_elem? w 15 ≡ some p
+    → w ≡ [ a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p ]
+filled w full a-at b-at c-at d-at e-at f-at g-at h-at i-at j-at k-at l-at m-at n-at o-at p-at =
+    sixteen w full ∙ λ i. [ sym (read w 0 a-at) i, sym (read w 1 b-at) i, sym (read w 2 c-at) i, sym (read w 3 d-at) i, sym (read w 4 e-at) i, sym (read w 5 f-at) i, sym (read w 6 g-at) i, sym (read w 7 h-at) i, sym (read w 8 i-at) i, sym (read w 9 j-at) i, sym (read w 10 k-at) i, sym (read w 11 l-at) i, sym (read w 12 m-at) i, sym (read w 13 n-at) i, sym (read w 14 o-at) i, sym (read w 15 p-at) i ]
+
+four : (w : List ℕ) {q r s t : ℕ} → length w ≡ 4 → get_elem? w 0 ≡ some q → get_elem? w 1 ≡ some r
+    → get_elem? w 2 ≡ some s → get_elem? w 3 ≡ some t → [ q, r, s, t ] ≡ w
+four [] is _ _ _ _ = absurd (omega only is)
+four (_ ∷ []) is _ _ _ _ = absurd (omega only is)
+four (_ ∷ _ ∷ []) is _ _ _ _ = absurd (omega only is)
+four (_ ∷ _ ∷ _ ∷ []) is _ _ _ _ = absurd (omega only is)
+four (a ∷ b ∷ c ∷ d ∷ []) _ qs rs ss ts = λ i. [ read (a ∷ b ∷ c ∷ d ∷ []) 0 qs i, read (a ∷ b ∷ c ∷ d ∷ []) 1 rs i,
+    read (a ∷ b ∷ c ∷ d ∷ []) 2 ss i, read (a ∷ b ∷ c ∷ d ∷ []) 3 ts i ]
+four (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) is _ _ _ _ = absurd (omega only is)
+
+pub digest-compress-rounds-preserved {𝓁} : digest-compress-rounds-preserved-goal {𝓁}
+unfolding window groups
+digest-compress-rounds-preserved known =
+    let n = known.rounds.group in
+    let block = known.args.block.now in
+    let w = known.rounds.window in
+    let next : suc n ≡ known.group.result = omega only known.group.is in
+    let is = filled w known.ranges-rounds.window-length
+        known.element-window.is
+        known.element-window-2.is
+        known.element-window-3.is
+        known.element-window-4.is
+        known.element-window-5.is
+        known.element-window-6.is
+        known.element-window-7.is
+        known.element-window-8.is
+        known.element-window-9.is
+        known.element-window-10.is
+        known.element-window-11.is
+        known.element-window-12.is
+        known.element-window-13.is
+        known.element-window-14.is
+        known.element-window-15.is
+        known.element-window-16.is in
+    let old : w ≡ window n block = known.rounds.invariant.0 in
+    let words : known.to_array-q.result ≡ schedule w =
+      known.to_array-q.ensures.value ∙ known.schedule.ensures.value ∙ ap schedule known.from_array-3.ensures.value in
+    let last = four known.to_array-q.result known.to_array-q.range-length
+        known.element-value.is known.element-value-2.is known.element-value-3.is known.element-value-4.is ∙ words in
+    let front = ap (take 4) (sym is) in
+    let back = ap (drop 4) (sym is) in
+    let sums : known.add.result ≡ zip_with add (take 4 w) (constants n) =
+      known.add.ensures.value ∙ λ i. zip_with add ((known.from_array.ensures.value ∙ front) i)
+        ((known.from_array-2.ensures.value ∙ known.copy_chunk_at-2.ensures.value) i) in
+    ( (λ i. back i ++ last i) ∙ ap (λ it. drop 4 it ++ schedule it) old ∙ ap (λ it. window it block) next
+    , known.rounds-state.ensures.value
+        ∙ (λ i. rounds (known.rounds.invariant.1 i) ((sums ∙ ap (λ it. zip_with add (take 4 it) (constants n)) old) i))
+        ∙ ap (λ it. groups it block known.args.start) next
+    , omega, refl )
+
+pub digest-compress-returns {𝓁} : digest-compress-returns-goal {𝓁}
+unfolding compress
+digest-compress-returns known =
+    let all : known.rounds.group ≡ 16 = omega in
+    known.to_array.ensures.value ∙ known.add-2.ensures.value
+      ∙ λ i. zip_with add ((known.rounds.invariant.1 ∙ ap (λ it. groups it known.args.block.now known.args.start) all) i) (known.from_array-4.ensures.value i)
+
+-- What a longer list has where the shorter one has it already.
+pub within : (n i : ℕ) (xs ys : List ℕ) → i + n ≤ length xs → take n (drop i (xs ++ ys)) ≡ take n (drop i xs)
+within n i xs ys fits =
+    ap (take n) (drop-append_of_le i xs ys omega) ∙ take-append_of_le n (drop i xs) ys (omega (length-drop i xs))
+
+pub one_block : (n : ℕ) (padded block : List ℕ) (state : List ℕ) → state ≡ blocks n padded
+    → block ≡ take 64 (drop (64 * n) padded) → compress state block ≡ blocks (suc n) padded
+unfolding blocks
+one_block n padded block state is taken = λ i. compress (is i) (taken i)
+
+pub digest-sha256-blocks-init {𝓁} : digest-sha256-blocks-init-goal {𝓁}
+unfolding blocks
+digest-sha256-blocks-init known = (refl, omega)
+
+pub digest-sha256-blocks-preserved {𝓁} : digest-sha256-blocks-preserved-goal {𝓁}
+digest-sha256-blocks-preserved known =
+    let m = known.args.message.now in
+    let n = known.blocks.n in
+    ( known.compress-state.ensures.value
+        ∙ one_block n (pad m) _ _ known.blocks.invariant.0
+          (known.copy_chunk_at.ensures.value ∙ sym (within 64 (64 * n) m _ omega))
+        ∙ ap (λ it. blocks it (pad m)) {x = suc n} {y = known.n.result} omega
+    , omega )
+
+pub digest-sha256-rest-preserved {𝓁} : digest-sha256-rest-preserved-goal {𝓁}
+digest-sha256-rest-preserved known =
+    let p = pad known.args.message.now in
+    let whole = known.whole.result in
+    let m = known.rest-2.m in
+    let tail : known.in_ok-tail.field-0 ≡ drop (64 * whole) p = grind only (known.padding-tail.ensures.value, known.in_ok-tail.is) in
+    let start : 64 * whole + 64 * m ≡ 64 * (whole + m) = omega in
+    ( known.compress-state-2.ensures.value
+        ∙ one_block (whole + m) p _ _ known.rest-2.invariant.0
+          (known.copy_chunk_at-2.ensures.value ∙ ap (λ it. take 64 (drop (64 * m) it)) (known.deref.ensures.value ∙ tail)
+            ∙ ap (take 64) (drop-drop (64 * m) (64 * whole) p ∙ ap (λ it. drop it p) start))
+        ∙ ap (λ it. blocks it p) {x = suc (whole + m)} {y = whole + known.m.result} omega
+    , omega )
+eight : (w : List ℕ) → length w ≡ 8 → w ≡ [ get_or w 0 0, get_or w 1 0, get_or w 2 0, get_or w 3 0, get_or w 4 0, get_or w 5 0, get_or w 6 0, get_or w 7 0 ]
+eight ([]) is = absurd (omega only is)
+eight (a ∷ []) is = absurd (omega only is)
+eight (a ∷ b ∷ []) is = absurd (omega only is)
+eight (a ∷ b ∷ c ∷ []) is = absurd (omega only is)
+eight (a ∷ b ∷ c ∷ d ∷ []) is = absurd (omega only is)
+eight (a ∷ b ∷ c ∷ d ∷ e ∷ []) is = absurd (omega only is)
+eight (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ []) is = absurd (omega only is)
+eight (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ []) is = absurd (omega only is)
+eight (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ []) _ = refl
+eight (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ g ∷ h ∷ q ∷ rest) is = absurd (omega only is)
+
+pub digest-sha256-returns {𝓁} : digest-sha256-returns-goal {𝓁}
+unfolding sha256
+digest-sha256-returns known =
+    let p = pad known.args.message.now in
+    let state = known.rest-2.state in
+    let whole = known.whole.result in
+    let tail : known.in_ok-tail.field-0 ≡ drop (64 * whole) p = grind only (known.padding-tail.ensures.value, known.in_ok-tail.is) in
+    let long = ap length tail ∙ length-drop (64 * whole) p in
+    let count : whole + known.rest-2.m ≡ length p / 64 =
+      omega only (long, known.rest.is, known.len.ensures.value, known.rest-test.is, known.rest-2.invariant.1, whole-fits) in
+    let words : [ known.element-state.value, known.element-state-2.value, known.element-state-3.value, known.element-state-4.value, known.element-state-5.value, known.element-state-6.value, known.element-state-7.value, known.element-state-8.value ] ≡ state =
+      (λ i. [ read state 0 known.element-state.is i, read state 1 known.element-state-2.is i, read state 2 known.element-state-3.is i, read state 3 known.element-state-4.is i, read state 4 known.element-state-5.is i, read state 5 known.element-state-6.is i, read state 6 known.element-state-7.is i, read state 7 known.element-state-8.is i ]) ∙ sym (eight state known.ranges-rest.state-length) in
+    inr (ap Ok (known.bytes.ensures.value ∙ ap digest (words ∙ known.rest-2.invariant.0 ∙ ap (λ it. blocks it p) count)))
+  where
+    whole-fits : known.whole.result * 64 ≤ length (pad known.args.message.now)
+    whole-fits = grind (lengths, known.whole.is, known.len-len.ensures.value)
+
+pub digest-padding-loop-tail-preserved {𝓁} : digest-padding-loop-tail-preserved-goal {𝓁}
+unfolding replicate
+digest-padding-loop-tail-preserved known =
+    let n = known.loop-tail.for-counter in
+    let one : replicate n 0 ++ [ 0 ] ≡ replicate ((n + 1) % 2 ^ 32) 0 =
+      replicate-append-replicate n 1 0 ∙ ap (λ it. replicate it 0) omega in
+    let front = drop known.args.start known.args.message.now in
+    let pushed : known.borrow-try_push-2.new ≡ known.loop-tail.tail ++ [ 0 ] = grind auto in
+    pushed ∙ ap (λ it. it ++ [ 0 ]) known.loop-tail.invariant
+      ∙ append_assoc front ([ 0x80 ] ++ replicate n 0) [ 0 ] ∙ ap (λ it. front ++ ([ 0x80 ] ++ it)) one
+
+pub digest-padding-returns {𝓁} : digest-padding-returns-goal {𝓁}
+digest-padding-returns known =
+    let m = known.args.message.now in
+    let start = known.args.start in
+    let zeros = (119 - length m % 64) % 64 in
+    let bits = big_endian 8 (length m * 8 % 2 ^ 64) in
+    let count : known.loop-tail.for-counter ≡ zeros = omega in
+    let tail : known.borrow-try_extend_from_copies-2.new ≡ known.loop-tail.tail ++ bits = grind auto in
+    inr (ap Ok (tail ∙ ap (λ it. it ++ bits) known.loop-tail.invariant
+      ∙ append_assoc (drop start m) ([ 0x80 ] ++ replicate known.loop-tail.for-counter 0) bits
+      ∙ ap (λ it. drop start m ++ ([ 0x80 ] ++ (replicate it 0 ++ bits))) count
+      ∙ sym (drop-append_of_le start m _ omega)))

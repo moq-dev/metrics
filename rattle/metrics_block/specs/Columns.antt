@@ -1,0 +1,80 @@
+-- How the next item of each column is read, given what the items before it left.
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Int use unsigned, wrapped
+from RattleGenerated.Prelude use Err, Ok, Result
+from Rattle.metrics_block.specs.Format use Format, fail, return, ◌>>=◌
+from Rattle.metrics_block.specs.Primitives use both, byte, flag, integer, listed, varint, wide
+from Rattle.metrics_block.types use
+    error-BlockError as BlockError, Invalid, columns-Buckets as Buckets, columns-Deltas as Deltas, columns-Ids as Ids, columns-Plain as Plain,
+    columns-Positives as Positives, columns-Reals as Reals, columns-Starts as Starts, columns-Times as Times
+from Rattle.metrics_core.types use number-Finite as Finite, number-NonNegativeFinite as Positive
+from Rattle.metrics_sketch.types use exp-BucketRun as Run
+from RattleIntegers.Integer use ltb_ℤ, negsuc, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+unfoldable pub plain_list : {A : Type 0} → Format A → Format (List A)
+plain_list {A} item = listed {S = Plain (Unit {0})} (λ _. item) (λ state _. state) (record { kind = record {} })
+
+abbrev pub times_start : Times
+times_start = record { last = 0; apart = 0; begun = false }
+
+unfoldable pub times_after : Times → ℕ → Times
+times_after state now =
+    record { last = now; apart = cond state.begun ((now + 2 ^ 64 - state.last) % 2 ^ 64) 0; begun = true }
+
+unfoldable pub time_at : Times → ℤ → ℕ
+time_at state step = (state.last + (state.apart + unsigned 64 step) % 2 ^ 64) % 2 ^ 64
+
+unfoldable pub time : Times → Format ℕ
+time state = integer >>= λ step.
+    cond (both state.begun (leb (time_at state step) state.last)) fail (return (time_at state step))
+
+unfoldable pub delta : Deltas → Format ℤ
+delta state = integer >>= λ apart. return (wrapped 64 (state.last +ℤ apart))
+
+abbrev pub start_near : Option ℕ → Format (Option ℕ)
+start_near none = fail
+start_near (some last) = integer >>= λ step. return (some ((last + unsigned 64 step) % 2 ^ 64))
+
+unfoldable pub start : Starts → Format (Option ℕ)
+start state = byte >>= λ tag.
+    cond (eqb tag 0) (return state.last)
+      (cond (eqb tag 1) (return none)
+        (cond (eqb tag 2) (varint >>= λ now. return (some now))
+          (cond (eqb tag 3) (start_near state.last) fail)))
+
+unfoldable pub changed : Format ℕ
+changed = byte >>= λ zeros.
+    cond (eqb zeros 0) (return 0)
+      (cond (ltb 64 zeros) fail (varint >>= λ change. return (change * 2 ^ (zeros - 1) % 2 ^ 64)))
+
+abbrev pub is_finite : ℕ → Bool
+is_finite bits = cond (eqb (bits / 2 ^ 52 % 2048) 2047) false true
+
+unfoldable pub finite_of : ℕ → Result Finite BlockError
+finite_of bits = cond (is_finite bits) (Ok (record { field-0 = bits })) (Err Invalid)
+
+unfoldable pub real : Reals → Format Finite
+real state = changed >>= λ change.
+    cond (is_finite (bit_xor change state.last)) (return (record { field-0 = bit_xor change state.last })) fail
+
+unfoldable pub positive : Positives → Format Positive
+positive state = changed >>= λ change.
+    cond (leb 0x7ff0000000000000 (bit_xor change state.last)) fail
+      (return (record { value = record { field-0 = bit_xor change state.last } }))
+
+abbrev pub inside : (low high n : ℤ) → Bool
+inside low high n = cond (ltb_ℤ n low) false (cond (ltb_ℤ high n) false true)
+
+unfoldable pub bucket : Buckets → Format Run
+bucket state = integer >>= λ apart.
+    cond (inside (negsuc 0xfffffffe) (pos 0xffffffff) apart)
+      (cond (inside (negsuc 0x7fffffff) (pos 0x7fffffff) (state.last +ℤ apart))
+        (varint >>= λ count. return (record { offset = state.last +ℤ apart; count = count })) fail) fail
+
+unfoldable pub id : Ids → Format ℕ
+id state = flag >>= λ same. cond same (return state.last) wide

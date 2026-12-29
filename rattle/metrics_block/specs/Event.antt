@@ -1,0 +1,85 @@
+-- How the events of a block are read.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Numbers.Int use unsigned
+from Rattle.core.specs.Traits.Cmp use Ordering, nat_cmp, and_then
+from Rattle.metrics_block.specs.Columns use id
+from Rattle.metrics_block.specs.Format use Format, fail, return, ◌>>=◌
+from Rattle.metrics_block.specs.Model use labels
+from Rattle.metrics_block.specs.Primitives use both, integer, is_less, listed, narrow, text
+from Rattle.metrics_block.types use
+    columns-Ids as Ids, event-EventKey as EventKey, event-Events as Events, event-Field as Field, event-Fields as Fields,
+    event-LabelSets as LabelSets, event-Moments as Moments, event-Names as Names, event-Payloads as Payloads, event-Sequence as Sequence,
+    model-LabelId as LabelId
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+
+unfoldable pub name : Names → Format ℕ
+name state = narrow >>= λ n. cond (ltb n state.strings) (return n) fail
+
+unfoldable pub moment : Moments → Format ℕ
+moment state = integer >>= λ step.
+    cond (both (leb state.start_ms ((state.last + unsigned 64 step) % 2 ^ 64)) (ltb ((state.last + unsigned 64 step) % 2 ^ 64) state.end_ms))
+      (return ((state.last + unsigned 64 step) % 2 ^ 64)) fail
+
+unfoldable pub sequence : Sequence → Format ℕ
+sequence state = integer >>= λ step. return ((state.last + unsigned 64 step) % 2 ^ 64)
+
+unfoldable pub allows_field : Fields → ℕ → Bool
+allows_field state key = both (leb state.next key) (ltb key state.strings)
+
+unfoldable pub field : Fields → Format Field
+field state = narrow >>= λ key. cond (allows_field state key) (text >>= λ value. return (record { key = key; value = value })) fail
+
+abbrev pub fields : (strings : ℕ) → Format (List Field)
+fields strings = listed field (λ state now. record { strings = state.strings; next = now.key + 1 }) (record { strings = strings; next = 0 })
+
+unfoldable pub name_list : (strings : ℕ) → Format (List ℕ)
+name_list strings = listed name (λ state _. state) (record { strings = strings })
+
+unfoldable pub moment_list : (start_ms end_ms : ℕ) → Format (List ℕ)
+moment_list start_ms end_ms =
+    listed moment (λ state now. record { last = now; start_ms = state.start_ms; end_ms = state.end_ms })
+      (record { last = start_ms; start_ms = start_ms; end_ms = end_ms })
+
+unfoldable pub id_list : Format (List ℕ)
+id_list = listed id (λ _ now. record { last = now }) (record { last = 0 })
+
+unfoldable pub sequence_list : Format (List ℕ)
+sequence_list = listed sequence (λ _ now. record { last = now }) (record { last = 0 })
+
+unfoldable pub label_lists : (strings : ℕ) → Format (List (List LabelId))
+label_lists strings = listed {S = LabelSets} (λ state. labels state.strings) (λ state _. state) (record { strings = strings })
+
+unfoldable pub field_lists : (strings : ℕ) → Format (List (List Field))
+field_lists strings = listed {S = Payloads} (λ state. fields state.strings) (λ state _. state) (record { strings = strings })
+
+unfoldable pub are_even : Events → Bool
+are_even e = both (eqb (length e.kinds) (length e.scopes)) (both (eqb (length e.timestamps) (length e.scopes))
+    (both (eqb (length e.emitters) (length e.scopes)) (both (eqb (length e.runs) (length e.scopes))
+    (both (eqb (length e.seqs) (length e.scopes)) (both (eqb (length e.labels) (length e.scopes)) (eqb (length e.fields) (length e.scopes)))))))
+
+abbrev pub event_key : Events → ℕ → EventKey
+event_key e i = record {
+  scope = get_or e.scopes i 0; kind = get_or e.kinds i 0; ts_ms = get_or e.timestamps i 0;
+  emitter = get_or e.emitters i 0; run = get_or e.runs i 0; seq = get_or e.seqs i 0 }
+
+abbrev pub key_cmp : EventKey → EventKey → Ordering
+key_cmp a b = and_then (nat_cmp a.scope b.scope) (and_then (nat_cmp a.kind b.kind) (and_then (nat_cmp a.ts_ms b.ts_ms)
+    (and_then (nat_cmp a.emitter b.emitter) (and_then (nat_cmp a.run b.run) (nat_cmp a.seq b.seq)))))
+
+-- Whether the next `n` events after event `i` rise.
+unfoldable pub rise : Events → (i n : ℕ) → Bool
+rise e i zero = true
+rise e i (suc n) = both (is_less (key_cmp (event_key e i) (event_key e (i + 1)))) (rise e (i + 1) n)
+
+unfoldable pub valid_events : Events → Bool
+valid_events e = both (are_even e) (rise e 0 (length e.scopes - 1))
+
+unfoldable pub events : (strings start_ms end_ms : ℕ) → Format Events
+events strings start_ms end_ms = name_list strings >>= λ scopes. name_list strings >>= λ kinds.
+    moment_list start_ms end_ms >>= λ timestamps. sequence_list >>= λ emitters. id_list >>= λ runs.
+    sequence_list >>= λ seqs. label_lists strings >>= λ labels. field_lists strings >>= λ fields.
+    cond (valid_events (record { scopes = scopes; kinds = kinds; timestamps = timestamps; emitters = emitters; runs = runs; seqs = seqs; labels = labels; fields = fields }))
+      (return (record { scopes = scopes; kinds = kinds; timestamps = timestamps; emitters = emitters; runs = runs; seqs = seqs; labels = labels; fields = fields })) fail

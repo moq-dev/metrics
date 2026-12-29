@@ -64,3 +64,18 @@ ci *args:
 # Run the alert evaluator's native and wasm32 contract suites.
 test-alert:
     just test-crate metrics_alert metrics_alert --include-tests
+
+# Run the immutable block codec contract suite on native Rust and wasm32.
+test-block:
+    just test-crate metrics_block metrics_block --include-tests
+
+# Measure bytes per sample and scan speed of blocks, compressed with zstd.
+bench-block:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out=.tmp/crates/metrics_block/bench
+    snek fetch metrics_block
+    snek rs emit metrics_block --out "$out"
+    rustc --edition=2024 -C opt-level=3 -C codegen-units=1 --crate-type=lib --crate-name metrics_block "$out/lib.rs" --out-dir "$out"
+    rustc --edition=2024 -C opt-level=3 rattle/metrics_block/bench/block.rs --extern "metrics_block=$out/libmetrics_block.rlib" -o "$out/bench"
+    "$out/bench"

@@ -1,0 +1,76 @@
+-- How the footer is read.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from Rattle.core.specs.Traits.Cmp use Equal, Ordering, and_then, bool_cmp, list_cmp, nat_cmp
+from Rattle.metrics_block.specs.Columns use plain_list
+from Rattle.metrics_block.specs.Format use Format, fail, return, ◌>>=◌
+from Rattle.metrics_block.specs.Model use after_run, codec, event_span, header, kind_rank, page, posting, quality, resolution, span
+from Rattle.metrics_block.specs.Primitives use ascending, both, hash, listed, text, varint
+from Rattle.metrics_block.types use
+    index-Index as Index, index-Meta as Meta, model-CursorSpan as CursorSpan, model-Header as Header, model-Page as Page,
+    model-Posting as Posting, model-EventSpan as EventSpan, model-ScopeQuality as ScopeQuality, model-BlockHash as BlockHash, model-LabelId as LabelId, model-ChunkKey as ChunkKey,
+    model-OverflowClass as OverflowClass, model-OverflowClass.Exact as Exact, model-OverflowClass.OverflowDetail as OverflowDetail, model-OverflowClass.OverflowCatchAll as OverflowCatchAll,
+    model-SeriesKind as SeriesKind, model-SeriesKind.CounterInt as CounterInt, model-SeriesKind.CounterFloat as CounterFloat, model-SeriesKind.CumulativeInt as CumulativeInt, model-SeriesKind.CumulativeFloat as CumulativeFloat, model-SeriesKind.GaugeInt as GaugeInt, model-SeriesKind.GaugeFloat as GaugeFloat, model-SeriesKind.Histogram as Histogram, model-SeriesKind.CumulativeHistogram as CumulativeHistogram
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+unfoldable pub span_list : Format (List CursorSpan)
+span_list = listed span (λ _ now. record { last = some now }) (record { last = none })
+
+unfoldable pub meta : Format Meta
+meta = resolution >>= λ resolution. codec >>= λ codec. varint >>= λ start_ms. varint >>= λ end_ms.
+    span_list >>= λ spans. plain_list hash >>= λ imports. plain_list hash >>= λ replaces.
+    return (record { resolution = resolution; codec = codec; start_ms = start_ms; end_ms = end_ms; cursor_spans = spans;
+      import_batch_hashes = imports; replaces = replaces })
+
+unfoldable pub quality_list : (strings : ℕ) → Format (List ScopeQuality)
+quality_list strings = listed quality (λ state now. record { strings = state.strings; next = now.scope + 1 }) (record { strings = strings; next = 0 })
+
+unfoldable pub header_list : (strings start_ms end_ms : ℕ) → Format (List Header)
+header_list strings start_ms end_ms = listed header (λ state _. state) (record { strings = strings; start_ms = start_ms; end_ms = end_ms })
+
+unfoldable pub posting_list : (strings chunks : ℕ) → Format (List Posting)
+posting_list strings chunks = listed posting (λ state _. state) (record { strings = strings; chunks = chunks })
+
+unfoldable pub event_span_list : (strings start_ms end_ms : ℕ) → Format (List EventSpan)
+event_span_list strings start_ms end_ms = listed event_span (λ state _. state) (record { strings = strings; start_ms = start_ms; end_ms = end_ms })
+
+unfoldable pub adds_up : List Page → ℕ → Bool
+adds_up [] left = eqb left 0
+adds_up (page ∷ rest) left = cond (eqb page.items 0) false (cond (ltb left page.items) false (adds_up rest (left - page.items)))
+
+abbrev pub class_rank : OverflowClass → ℕ
+class_rank Exact = 0
+class_rank OverflowDetail = 1
+class_rank OverflowCatchAll = 2
+
+-- Each field in turn, as a derived `Ord` compares them.
+abbrev pub label_cmp : LabelId → LabelId → Ordering
+label_cmp a b = and_then (nat_cmp a.key b.key) (and_then (nat_cmp a.value b.value) (and_then (bool_cmp a.is_folded b.is_folded) Equal))
+
+-- Chunks are in order of scope, overflow class, metric, labels, kind and first timestamp.
+abbrev pub chunk_cmp : ChunkKey → ChunkKey → Ordering
+chunk_cmp a b = and_then (nat_cmp a.scope b.scope) (and_then (nat_cmp (class_rank a.class) (class_rank b.class))
+    (and_then (nat_cmp a.metric b.metric) (and_then (list_cmp label_cmp a.labels b.labels)
+    (and_then (nat_cmp (kind_rank a.kind) (kind_rank b.kind)) (and_then (nat_cmp a.first_ms b.first_ms) Equal)))))
+
+abbrev pub hashes_rise : List BlockHash → Bool
+hashes_rise = ascending (λ (a : BlockHash) b. and_then (nat_cmp a.high b.high) (and_then (nat_cmp a.low b.low) Equal)) (λ it. it)
+
+unfoldable pub headers_rise : List Header → Bool
+headers_rise = ascending chunk_cmp (λ it. it.key)
+
+unfoldable pub valid_index : Index → Bool
+valid_index i = both (ltb i.meta.start_ms i.meta.end_ms) (both (hashes_rise i.meta.import_batch_hashes)
+    (both (hashes_rise i.meta.replaces) (both (ascending {K = List ℕ} (list_cmp nat_cmp) (λ it. it) i.strings)
+    (both (headers_rise i.headers) (both (ascending label_cmp (λ it. it.label) i.postings)
+    (both (leb (length i.spans) (length i.pages)) (adds_up (drop (length i.spans) i.pages) (length i.headers))))))))
+
+unfoldable pub index : Format Index
+index = meta >>= λ meta. plain_list text >>= λ strings. quality_list (length strings) >>= λ qualities.
+    header_list (length strings) meta.start_ms meta.end_ms >>= λ headers. posting_list (length strings) (length headers) >>= λ postings.
+    event_span_list (length strings) meta.start_ms meta.end_ms >>= λ spans. plain_list page >>= λ pages.
+    cond (valid_index (record { meta = meta; strings = strings; qualities = qualities; headers = headers; postings = postings; spans = spans; pages = pages }))
+      (return (record { meta = meta; strings = strings; qualities = qualities; headers = headers; postings = postings; spans = spans; pages = pages })) fail

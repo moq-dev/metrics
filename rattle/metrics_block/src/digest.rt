@@ -1,0 +1,126 @@
+//! CRC32C for each page and SHA-256 for the whole block, with no foreign crypto.
+
+use core::simd::{sha256, u32x16, u32x4, u32x8};
+use core::slice::copy_chunk_at;
+use crate::error::BlockError;
+
+/// FIPS 180-4 section 4.2.2.
+const K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+const INITIAL: [u32; 8] =
+    [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+
+/// One byte through the reflected Castagnoli polynomial, by Barrett's reduction.
+const fn reduced(byte: u8) -> u32 {
+    let quotient = byte.carryless_mul(0xf1) as u64;
+    ((quotient.carryless_mul(0x1_05ec_76f1) >> 8) & 0xffff_ffff) as u32
+}
+
+/// The products above for every byte, so that a target without the instruction pays for them once.
+static REDUCED: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut byte = 0usize;
+    while byte < 256 {
+        table[byte] = reduced(byte as u8);
+        byte += 1;
+    }
+    table
+};
+
+/// CRC-32C (Castagnoli), as in iSCSI.
+pub fn crc32c(data: &[u8]) -> u32
+    ensures { result ≡ specs.crc32c data.now }
+{
+    let mut crc = u32::MAX;
+    for byte in data {
+        crc = (crc >> 8) ^ REDUCED[((crc ^ *byte as u32) & 0xff) as usize];
+    }
+    !crc
+}
+
+/// Advance the eight working variables by one 64-byte block.
+fn compress(start: [u32; 8], block: &[u8; 64]) -> [u32; 8]
+    ensures { result ≡ specs.compress start block.now }
+{
+    let mut window = [0u32; 16];
+    let mut i = 0usize;
+    'load: while i < 16 {
+        window[i] = u32::from_be_bytes(copy_chunk_at(block, 4 * i));
+        i += 1;
+    }
+    let mut state = u32x8::from_array(start);
+    let mut group = 0usize;
+    'rounds: while group < 16 {
+        let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = window;
+        state = sha256::rounds(state, u32x4::from_array([a, b, c, d]) + u32x4::from_array(copy_chunk_at(&K, 4 * group)));
+        let [q, r, s, t] = sha256::schedule(u32x16::from_array(window)).to_array();
+        window = [e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t];
+        group += 1;
+    }
+    (state + u32x8::from_array(start)).to_array()
+}
+
+/// SHA-256 (FIPS 180-4). Only the padding is copied, at most two blocks of it.
+pub fn sha256(message: &[u8]) -> Result<[u8; 32], BlockError>
+    ensures { (result ≡ Err types.error-BlockError.Allocation) ⊎ (result ≡ Ok (specs.sha256 message.now)) }
+{
+    let len = message.len();
+    let whole = len / 64;
+    let tail = padding(message, 64 * whole)?;
+    let mut state = INITIAL;
+    let mut n = 0usize;
+    'blocks: while n < whole {
+        state = compress(state, &copy_chunk_at(message, 64 * n));
+        n += 1;
+    }
+    let rest = tail.len() / 64;
+    let mut m = 0usize;
+    'rest: while m < rest {
+        state = compress(state, &copy_chunk_at(&tail, 64 * m));
+        m += 1;
+    }
+    let [a, b, c, d, e, f, g, h] = state;
+    Ok(bytes(a, b, c, d, e, f, g, h))
+}
+
+/// What is left of the padded message from `start`.
+fn padding(message: &[u8], start: usize) -> Result<Vec<u8>, BlockError>
+    requires { (start ≤ length message.now) × (length message.now < start + 64) }
+    ensures { (result ≡ Err types.error-BlockError.Allocation) ⊎ (result ≡ Ok (drop start (specs.pad message.now))) }
+{
+    let len = message.len();
+    let mut tail = Vec::new();
+    tail.try_reserve_exact(128).map_err(|_| BlockError::Allocation)?;
+    tail.try_extend_from_copies(message.split_at(start).1).map_err(|_| BlockError::Allocation)?;
+    tail.try_push(0x80).map_err(|_| BlockError::Allocation)?;
+    for _ in 0..((119 - len % 64) % 64) as u32 { tail.try_push(0).map_err(|_| BlockError::Allocation)?; }
+    tail.try_extend_from_copies(&(len as u64).wrapping_mul(8).to_be_bytes()).map_err(|_| BlockError::Allocation)?;
+    Ok(tail)
+}
+
+/// The digest order of the eight words.
+fn bytes(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, h: u32) -> [u8; 32]
+    ensures { result ≡ specs.digest [ a, b, c, d, e, f, g, h ] }
+{
+    let [a0, a1, a2, a3] = a.to_be_bytes();
+    let [b0, b1, b2, b3] = b.to_be_bytes();
+    let [c0, c1, c2, c3] = c.to_be_bytes();
+    let [d0, d1, d2, d3] = d.to_be_bytes();
+    let [e0, e1, e2, e3] = e.to_be_bytes();
+    let [f0, f1, f2, f3] = f.to_be_bytes();
+    let [g0, g1, g2, g3] = g.to_be_bytes();
+    let [h0, h1, h2, h3] = h.to_be_bytes();
+    [
+        a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3,
+        e0, e1, e2, e3, f0, f1, f2, f3, g0, g1, g2, g3, h0, h1, h2, h3,
+    ]
+}

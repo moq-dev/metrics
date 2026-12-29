@@ -1,0 +1,388 @@
+//! The samples of one series: timestamps, starts, values and end markers, each in a column of its own.
+
+use metrics_core::{Finite, NonNegativeFinite};
+use metrics_sketch::exp::{Bounds, BucketRun, ExpHistogram};
+use metrics_sketch::mapping::{BucketLimit, Scale};
+use crate::columns::{Buckets, Deltas, Positives, Reals, Starts, Times, finite, get_changed, get_list, put_changed, put_list};
+use crate::error::BlockError;
+use crate::model::SeriesKind;
+use crate::wire::{Reader, Wire, get_listed, put_listed, refused};
+
+ghost { from Rattle.metrics_block.specs.Format use Reads, Writes };
+ghost { from Rattle.metrics_sketch.types use exp-ExpHistogram as ExpHistogram };
+ghost { from Rattle.metrics_sketch.specs use Importable };
+
+/// Floats can be stored as integers over at most this power of ten.
+pub const MAX_DECIMALS: u8 = 9;
+
+/// The words of an `ExpHistogram`. Only `restore` makes one of them again, and checks what it means.
+///
+/// So a scan that skips a histogram doesn't pay to check it.
+#[derive(Eq, PartialEq, Drop)]
+pub struct StoredHistogram {
+    scale: i64,
+    max_buckets: u32,
+    zero_threshold: u64,
+    zero_count: u64,
+    count: u64,
+    sum: u64,
+    bounds: Option<(u64, u64)>,
+    positive: Vec<BucketRun>,
+    negative: Vec<BucketRun>,
+}
+
+fn copied(runs: &[BucketRun]) -> Result<Vec<BucketRun>, BlockError>
+    ensures { (copy : _) → result ≡ Ok copy → copy ≡ runs.now }
+    ensures refuses { (error : _) → result ≡ Err error → error ≡ types.error-BlockError.Allocation }
+{
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(runs.len()).map_err(|_| BlockError::Allocation)?;
+    copy.try_extend_from_copies(runs).map_err(|_| BlockError::Allocation)?;
+    Ok(copy)
+}
+
+/// The bits of a finite number, which `Finite::from_bits` takes back.
+fn finite_bits(value: Finite) -> Result<u64, BlockError>
+    ensures { (bits : _) → result ≡ Ok bits → (bits ≡ value.field-0) × specs.IsFinite bits }
+{
+    let bits = value.bits();
+    if Finite::from_bits(bits).is_none() { return refused(BlockError::Invalid); }
+    Ok(bits)
+}
+
+impl StoredHistogram {
+    /// Takes a histogram apart, if `restore` can make it again.
+    pub fn of(histogram: &ExpHistogram) -> Result<StoredHistogram, BlockError>
+        ensures { (stored : _) → result ≡ Ok stored → specs.Stores stored histogram.now × Importable histogram.now }
+    {
+        if !histogram.is_importable() { return refused(BlockError::Invalid); }
+        let bounds = match histogram.bounds() {
+            None => None,
+            Some(bounds) => Some((finite_bits(bounds.min())?, finite_bits(bounds.max())?)),
+        };
+        Ok(StoredHistogram {
+            scale: histogram.scale().get() as i64,
+            max_buckets: histogram.max_buckets().get() as u32,
+            zero_threshold: histogram.zero_threshold().bits(),
+            zero_count: histogram.zero_count(),
+            count: histogram.count(),
+            sum: finite_bits(histogram.sum())?,
+            bounds,
+            positive: copied(histogram.positive())?,
+            negative: copied(histogram.negative())?,
+        })
+    }
+
+    /// Makes the histogram that was stored, with all the checks of an import.
+    pub fn restore(&self) -> Result<ExpHistogram, BlockError>
+        ensures {
+            (histogram : _) → Importable histogram → specs.Stores self.now histogram
+            → (result ≡ Ok histogram) ⊎ (result ≡ Err types.error-BlockError.Allocation)
+        }
+    {
+        let (scale, max_buckets, zero_threshold) = (self.scale, self.max_buckets, self.zero_threshold);
+        if scale < -128 || scale > 127 || max_buckets > 65535 || zero_threshold >= 0x7ff0_0000_0000_0000 { return refused(BlockError::Invalid); }
+        let Ok(scale) = Scale::new(scale as i8) else { return refused(BlockError::Invalid); };
+        let Ok(max_buckets) = BucketLimit::new(max_buckets as u16) else { return refused(BlockError::Invalid); };
+        let Some(zero_threshold) = NonNegativeFinite::from_bits(zero_threshold) else { return refused(BlockError::Invalid); };
+        let Some(sum) = Finite::from_bits(self.sum) else { return refused(BlockError::Invalid); };
+        let bounds = match self.bounds {
+            None => None,
+            Some((min, max)) => {
+                let Some(min) = Finite::from_bits(min) else { return refused(BlockError::Invalid); };
+                let Some(max) = Finite::from_bits(max) else { return refused(BlockError::Invalid); };
+                let Ok(bounds) = Bounds::new(min, max) else { return refused(BlockError::Invalid); };
+                Some(bounds)
+            }
+        };
+        let positive = copied(&self.positive)?;
+        let negative = copied(&self.negative)?;
+        let restored = ExpHistogram::from_owned_runs(scale, max_buckets, zero_threshold, self.zero_count, positive, negative, self.count, sum, bounds);
+        let Ok(histogram) = restored else { return refused(BlockError::Invalid); };
+        Ok(histogram)
+    }
+
+    /// More bytes than it is written in.
+    fn most_bytes(&self) -> u64 { 100 + 20 * (self.positive.len() as u64).saturating_add(self.negative.len() as u64).min(0xffff_ffff) }
+
+    /// How many values it counted, without restoring it.
+    pub fn count(&self) -> u64 { self.count }
+}
+
+impl Wire for StoredHistogram {
+    ghost format = { specs.histogram };
+
+    fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        self.scale.put(out)?;
+        self.max_buckets.put(out)?;
+        put_changed(out, self.zero_threshold)?;
+        self.zero_count.put(out)?;
+        self.count.put(out)?;
+        put_changed(out, self.sum)?;
+        self.bounds.put(out)?;
+        put_listed(Buckets::new(), &self.positive, out)?;
+        put_listed(Buckets::new(), &self.negative, out)
+    }
+
+    fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
+        let scale = i64::get(input)?;
+        let max_buckets = u32::get(input)?;
+        let zero_threshold = get_changed(input)?;
+        let zero_count = u64::get(input)?;
+        let count = u64::get(input)?;
+        let sum = get_changed(input)?;
+        let bounds = <Option<(u64, u64)>>::get(input)?;
+        let positive = get_listed(Buckets::new(), input)?;
+        let negative = get_listed(Buckets::new(), input)?;
+        Ok(StoredHistogram { scale, max_buckets, zero_threshold, zero_count, count, sum, bounds, positive, negative })
+    }
+}
+
+/// The values of a chunk. Counters and histograms hold increases.
+#[derive(Eq, PartialEq, Drop)]
+pub enum Values {
+    Integers(Vec<u64>),
+    Positives(Vec<NonNegativeFinite>),
+    /// Float increases that are whole numbers of `10^-decimals`.
+    ScaledPositives(u8, Vec<u64>),
+    Signed(Vec<i64>),
+    Reals(Vec<Finite>),
+    /// Float gauges that are whole numbers of `10^-decimals`.
+    ScaledReals(u8, Vec<i64>),
+    Histograms(Vec<StoredHistogram>),
+}
+
+impl Values {
+    pub fn len(&self) -> usize
+        ensures { result ≡ specs.count_values self.now }
+    {
+        match self {
+            Values::Integers(items) => items.len(),
+            Values::Positives(items) => items.len(),
+            Values::ScaledPositives(_, items) => items.len(),
+            Values::Signed(items) => items.len(),
+            Values::Reals(items) => items.len(),
+            Values::ScaledReals(_, items) => items.len(),
+            Values::Histograms(items) => items.len(),
+        }
+    }
+
+    pub(crate) fn suit(&self, kind: SeriesKind) -> bool
+        ensures { result ≡ specs.suit kind self.now }
+    {
+        match (kind, self) {
+            (SeriesKind::CounterInt | SeriesKind::CumulativeInt, Values::Integers(_)) => true,
+            (SeriesKind::CounterFloat | SeriesKind::CumulativeFloat, Values::Positives(_)) => true,
+            (SeriesKind::CounterFloat | SeriesKind::CumulativeFloat, Values::ScaledPositives(decimals, _)) => *decimals <= MAX_DECIMALS,
+            (SeriesKind::GaugeInt, Values::Signed(_)) => true,
+            (SeriesKind::GaugeFloat, Values::Reals(_)) => true,
+            (SeriesKind::GaugeFloat, Values::ScaledReals(decimals, _)) => *decimals <= MAX_DECIMALS,
+            (SeriesKind::Histogram | SeriesKind::CumulativeHistogram, Values::Histograms(_)) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Wire for Values {
+    ghost format = { specs.values };
+
+    fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        match self {
+            Values::Integers(items) => { 0u8.put(out)?; put_list(items, out) }
+            Values::Positives(items) => { 1u8.put(out)?; put_listed(Positives::new(), items, out) }
+            Values::ScaledPositives(decimals, items) => { 2u8.put(out)?; decimals.put(out)?; put_list(items, out) }
+            Values::Signed(items) => { 3u8.put(out)?; put_listed(Deltas::new(), items, out) }
+            Values::Reals(items) => { 4u8.put(out)?; put_listed(Reals::new(), items, out) }
+            Values::ScaledReals(decimals, items) => { 5u8.put(out)?; decimals.put(out)?; put_listed(Deltas::new(), items, out) }
+            Values::Histograms(items) => { 6u8.put(out)?; put_list(items, out) }
+        }
+    }
+
+    fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
+        let tag = u8::get(input)?;
+        if tag == 0 { return Ok(Values::Integers(get_list(input)?)); }
+        if tag == 1 { return Ok(Values::Positives(get_listed(Positives::new(), input)?)); }
+        if tag == 2 { let decimals = u8::get(input)?; return Ok(Values::ScaledPositives(decimals, get_list(input)?)); }
+        if tag == 3 { return Ok(Values::Signed(get_listed(Deltas::new(), input)?)); }
+        if tag == 4 { return Ok(Values::Reals(get_listed(Reals::new(), input)?)); }
+        if tag == 5 { let decimals = u8::get(input)?; return Ok(Values::ScaledReals(decimals, get_listed(Deltas::new(), input)?)); }
+        if tag == 6 { return Ok(Values::Histograms(get_list(input)?)); }
+        refused(BlockError::Unsupported)
+    }
+}
+
+/// The last running total that a cumulative source sent.
+#[derive(Eq, PartialEq, Drop)]
+pub enum Total { Integer(u64), Float(NonNegativeFinite), Histogram(StoredHistogram) }
+
+impl Total {
+    fn suits(&self, kind: SeriesKind) -> bool
+        ensures { result ≡ specs.suits_total kind self.now }
+    {
+        match (kind, self) {
+            (SeriesKind::CumulativeInt, Total::Integer(_)) => true,
+            (SeriesKind::CumulativeFloat, Total::Float(_)) => true,
+            (SeriesKind::CumulativeHistogram, Total::Histogram(_)) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Wire for NonNegativeFinite {
+    ghost format = { specs.lone_positive };
+
+    fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> { put_changed(out, self.bits()) }
+
+    fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
+        let bits = get_changed(input)?;
+        if bits >= 0x7ff0_0000_0000_0000 { return refused(BlockError::Invalid); }
+        NonNegativeFinite::from_bits(bits).ok_or(BlockError::Invalid)
+    }
+}
+
+impl Wire for Total {
+    ghost format = { specs.total };
+
+    fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        match self {
+            Total::Integer(value) => { 0u8.put(out)?; value.put(out) }
+            Total::Float(value) => { 1u8.put(out)?; value.put(out) }
+            Total::Histogram(value) => { 2u8.put(out)?; value.put(out) }
+        }
+    }
+
+    fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
+        let tag = u8::get(input)?;
+        if tag == 0 { return Ok(Total::Integer(u64::get(input)?)); }
+        if tag == 1 { return Ok(Total::Float(<NonNegativeFinite as Wire>::get(input)?)); }
+        if tag == 2 { return Ok(Total::Histogram(StoredHistogram::get(input)?)); }
+        refused(BlockError::Unsupported)
+    }
+}
+
+/// A running total, when its source last sent it, and when the source began to count. The next increase
+/// is reckoned from it after a restart, or from historical data.
+#[derive(Eq, PartialEq, Drop)]
+pub struct Latest { pub total: Total, pub start_ms: Option<u64>, pub ts_ms: u64 }
+
+impl Wire for Latest {
+    ghost format = { specs.latest };
+
+    fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        self.total.put(out)?;
+        self.start_ms.put(out)?;
+        self.ts_ms.put(out)
+    }
+
+    fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
+        let total = Total::get(input)?;
+        let start_ms = <Option<u64>>::get(input)?;
+        let ts_ms = u64::get(input)?;
+        Ok(Latest { total, start_ms, ts_ms })
+    }
+}
+
+/// The samples of one series, in time order.
+#[derive(Eq, PartialEq, Drop)]
+pub struct Chunk {
+    pub(crate) kind: SeriesKind,
+    pub(crate) timestamps: Vec<u64>,
+    /// When each increase began, if its source said. Gauges have none.
+    pub(crate) starts: Vec<Option<u64>>,
+    pub(crate) values: Values,
+    /// When the series ended, which is no sample.
+    pub(crate) ends: Vec<u64>,
+    pub(crate) latest: Option<Latest>,
+}
+
+/// Whether there is one start for each timestamp, and none is later.
+fn starts_fit(starts: &[Option<u64>], timestamps: &[u64]) -> bool
+    ensures { result ≡ specs.starts_fit starts.now timestamps.now }
+{
+    if starts.len() != timestamps.len() { return false; }
+    let mut index = 0usize;
+    for start in starts {
+        if let Some(start) = start {
+            if *start > timestamps[index] { return false; }
+        }
+        index += 1;
+    }
+    true
+}
+
+impl Chunk {
+    /// Refuses columns that don't belong together. The timestamps have to rise, which `encode_chunks` checks.
+    pub fn new(
+        kind: SeriesKind, timestamps: Vec<u64>, starts: Vec<Option<u64>>, values: Values, ends: Vec<u64>, latest: Option<Latest>,
+    ) -> Result<Chunk, BlockError>
+        ensures {
+            (chunk : _) → result ≡ Ok chunk → (chunk.kind ≡ kind) × (chunk.timestamps ≡ timestamps) × (chunk.starts ≡ starts)
+            × (chunk.values ≡ values) × (chunk.ends ≡ ends) × (chunk.latest ≡ latest)
+        }
+    {
+        let chunk = Chunk { kind, timestamps, starts, values, ends, latest };
+        if !chunk.is_valid() { return refused(BlockError::Invalid); }
+        Ok(chunk)
+    }
+
+    pub fn kind(&self) -> SeriesKind { self.kind }
+    pub fn timestamps(&self) -> &[u64] { &self.timestamps }
+    /// When each increase began, if its source said. A gauge has none.
+    pub fn starts(&self) -> &[Option<u64>] { &self.starts }
+    pub fn values(&self) -> &Values { &self.values }
+    /// When the series ended.
+    pub fn ends(&self) -> &[u64] { &self.ends }
+    pub fn latest(&self) -> Option<&Latest> { self.latest.as_ref() }
+
+    /// More bytes than it is written in, reckoned from its lengths alone.
+    pub(crate) fn most_bytes(&self) -> u64 {
+        // A timestamp takes at most 10 bytes, a start 11 and a float 11. An end takes 10.
+        let mut most = 100 + 32 * (self.timestamps.len() as u64).min(0xffff_ffff) + 10 * (self.ends.len() as u64).min(0xffff_ffff);
+        if let Values::Histograms(items) = &self.values {
+            for item in items { most = most.saturating_add(item.most_bytes()); }
+        }
+        if let Some(Latest { total: Total::Histogram(total), .. }) = &self.latest { most = most.saturating_add(total.most_bytes()); }
+        most
+    }
+
+    /// What the writer and the reader both insist on.
+    pub(crate) fn is_valid(&self) -> bool
+        ensures { result ≡ specs.valid_chunk self.now }
+    {
+        if self.values.len() != self.timestamps.len() || !self.values.suit(self.kind) { return false; }
+        if self.timestamps.is_empty() && self.ends.is_empty() { return false; }
+        if self.kind.is_gauge() {
+            if !self.starts.is_empty() { return false; }
+        } else if !starts_fit(&self.starts, &self.timestamps) { return false; }
+        match &self.latest {
+            None => true,
+            Some(latest) => latest.total.suits(self.kind),
+        }
+    }
+}
+
+impl Wire for Chunk {
+    ghost format = { specs.chunk };
+
+    fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        if !self.is_valid() { return refused(BlockError::Invalid); }
+        self.kind.put(out)?;
+        put_listed(Times::new(), &self.timestamps, out)?;
+        put_listed(Starts::new(), &self.starts, out)?;
+        self.values.put(out)?;
+        put_listed(Times::new(), &self.ends, out)?;
+        self.latest.put(out)
+    }
+
+    fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
+        let kind = SeriesKind::get(input)?;
+        let timestamps = get_listed(Times::new(), input)?;
+        let starts = get_listed(Starts::new(), input)?;
+        let values = Values::get(input)?;
+        let ends = get_listed(Times::new(), input)?;
+        let latest = <Option<Latest>>::get(input)?;
+        let chunk = Chunk { kind, timestamps, starts, values, ends, latest };
+        if !chunk.is_valid() { return refused(BlockError::Invalid); }
+        Ok(chunk)
+    }
+}

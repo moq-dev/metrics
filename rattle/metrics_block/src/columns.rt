@@ -1,0 +1,299 @@
+//! How each column of a chunk is written: every item as its difference from what came before it.
+
+use std::marker::PhantomData;
+use metrics_core::{Finite, NonNegativeFinite};
+use metrics_sketch::exp::BucketRun;
+use crate::error::BlockError;
+ghost { from Rattle.metrics_block.specs.Format use Reads, Writes };
+use crate::wire::{Column, Reader, Wire, get_listed, put_listed, refused};
+
+ghost { from Rattle.metrics_core.types use number-Finite as Finite, number-NonNegativeFinite as NonNegativeFinite };
+
+/// Items that say nothing of each other.
+#[derive(Drop)]
+pub(crate) struct Plain<T> { kind: PhantomData<T> }
+
+impl<T> Plain<T> {
+    pub(crate) fn new() -> Self
+        ensures { result ≡ record { kind = record {} } }
+    { Plain { kind: PhantomData } }
+}
+
+impl<T: Wire> Column for Plain<T> {
+    type Item = T;
+    ghost format = { λ _. T-Wire.format };
+    ghost after = { λ state _. state };
+
+    fn put(&mut self, item: &T, out: &mut Vec<u8>) -> Result<(), BlockError> { item.put(out) }
+    fn get(&mut self, input: &mut Reader<'_>) -> Result<T, BlockError> { T::get(input) }
+}
+
+/// A list whose items say nothing of each other.
+pub(crate) fn put_list<T: Wire>(items: &[T], out: &mut Vec<u8>) -> Result<(), BlockError>
+    ensures { Writes (specs.plain_list T-Wire.format) items.now result out.old out.new }
+{ put_listed(Plain::<T>::new(), items, out) }
+
+pub(crate) fn get_list<T: Wire>(input: &mut Reader<'_>) -> Result<Vec<T>, BlockError>
+    ensures { Reads (specs.plain_list T-Wire.format) result input.old input.new }
+{ get_listed(Plain::<T>::new(), input) }
+
+/// Timestamps: how the distance to the last one differs from the distance before it. They only rise.
+#[derive(Drop)]
+pub(crate) struct Times { last: u64, apart: u64, begun: bool }
+
+impl Times {
+    pub(crate) fn new() -> Self
+        ensures { result ≡ specs.times_start }
+    { Times { last: 0, apart: 0, begun: false } }
+
+    fn step(&mut self, now: u64)
+        ensures { self.new ≡ specs.times_after self.old now }
+    {
+        *self = Times { last: now, apart: if self.begun { now.wrapping_sub(self.last) } else { 0 }, begun: true };
+    }
+}
+
+impl Column for Times {
+    type Item = u64;
+    ghost format = { specs.time };
+    ghost after = { specs.times_after };
+
+    fn put(&mut self, item: &u64, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        let now = *item;
+        if self.begun && now <= self.last { return refused(BlockError::Invalid); }
+        now.wrapping_sub(self.last).wrapping_sub(self.apart).cast_signed().put(out)?;
+        self.step(now);
+        Ok(())
+    }
+
+    fn get(&mut self, input: &mut Reader<'_>) -> Result<u64, BlockError> {
+        let now = self.last.wrapping_add(self.apart.wrapping_add(i64::get(input)?.cast_unsigned()));
+        if self.begun && now <= self.last { return refused(BlockError::Invalid); }
+        self.step(now);
+        Ok(now)
+    }
+}
+
+/// Integers as the difference from the last, modulo 2^64.
+#[derive(Drop)]
+pub(crate) struct Deltas { last: i64 }
+
+impl Deltas {
+    pub(crate) fn new() -> Self
+        ensures { result ≡ record { last = pos 0 } }
+    { Deltas { last: 0 } }
+}
+
+impl Column for Deltas {
+    type Item = i64;
+    ghost format = { specs.delta };
+    ghost after = { λ _ now. record { last = now } };
+
+    fn put(&mut self, item: &i64, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        let now = *item;
+        now.wrapping_sub(self.last).put(out)?;
+        self.last = now;
+        Ok(())
+    }
+
+    fn get(&mut self, input: &mut Reader<'_>) -> Result<i64, BlockError> {
+        let now = self.last.wrapping_add(i64::get(input)?);
+        self.last = now;
+        Ok(now)
+    }
+}
+
+/// When each increase began. Most often that is where the last one did.
+#[derive(Drop)]
+pub(crate) struct Starts { last: Option<u64> }
+
+impl Starts {
+    pub(crate) fn new() -> Self
+        ensures { result ≡ record { last = None } }
+    { Starts { last: None } }
+}
+
+impl Column for Starts {
+    type Item = Option<u64>;
+    ghost format = { specs.start };
+    ghost after = { λ _ now. record { last = now } };
+
+    fn put(&mut self, item: &Option<u64>, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        let last = self.last;
+        self.last = *item;
+        match (last, *item) {
+            (None, None) => 0u8.put(out),
+            (Some(_), None) => 1u8.put(out),
+            (None, Some(now)) => { 2u8.put(out)?; now.put(out) }
+            (Some(last), Some(now)) => {
+                if last == now { return 0u8.put(out); }
+                3u8.put(out)?;
+                now.wrapping_sub(last).cast_signed().put(out)
+            }
+        }
+    }
+
+    fn get(&mut self, input: &mut Reader<'_>) -> Result<Option<u64>, BlockError> {
+        let tag = u8::get(input)?;
+        if tag == 0 { return Ok(self.last); }
+        if tag == 1 { self.last = None; return Ok(None); }
+        if tag == 2 { let now = u64::get(input)?; self.last = Some(now); return Ok(Some(now)); }
+        if tag == 3 {
+            let Some(last) = self.last else { return refused(BlockError::Invalid); };
+            let now = last.wrapping_add(i64::get(input)?.cast_unsigned());
+            self.last = Some(now);
+            return Ok(Some(now));
+        }
+        refused(BlockError::Invalid)
+    }
+}
+
+/// What changed in a word: nothing, or the count of zeros below the change and then the change.
+///
+/// The bits of a run of like values repeat byte for byte, which `zstd` then folds. Packing them by the
+/// bit would hide that from it.
+pub(crate) fn put_changed(out: &mut Vec<u8>, word: u64) -> Result<(), BlockError>
+    ensures { Writes specs.changed word result out.old out.new }
+{
+    if word == 0 { return 0u8.put(out); }
+    let zeros = word.trailing_zeros();
+    ((zeros + 1) as u8).put(out)?;
+    (word >> zeros).put(out)
+}
+
+pub(crate) fn get_changed(input: &mut Reader<'_>) -> Result<u64, BlockError>
+    ensures { Reads specs.changed result input.old input.new }
+{
+    let zeros = u8::get(input)?;
+    if zeros == 0 { return Ok(0); }
+    if zeros > 64 { return refused(BlockError::Invalid); }
+    Ok(u64::get(input)? << (zeros as u32 - 1))
+}
+
+pub(crate) fn finite(bits: u64) -> Result<Finite, BlockError>
+    ensures { result ≡ specs.finite_of bits }
+{
+    Finite::from_bits(bits).ok_or(BlockError::Invalid)
+}
+
+/// Any finite floats, by the bits that differ from the last.
+#[derive(Drop)]
+pub(crate) struct Reals { last: u64 }
+
+impl Reals {
+    pub(crate) fn new() -> Self
+        ensures { result ≡ record { last = 0 } }
+    { Reals { last: 0 } }
+}
+
+impl Column for Reals {
+    type Item = Finite;
+    ghost format = { specs.real };
+    ghost after = { λ _ now. record { last = now.field-0 } };
+
+    fn put(&mut self, item: &Finite, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        let now = item.bits();
+        finite(now)?;
+        put_changed(out, now ^ self.last)?;
+        self.last = now;
+        Ok(())
+    }
+
+    fn get(&mut self, input: &mut Reader<'_>) -> Result<Finite, BlockError> {
+        let now = get_changed(input)? ^ self.last;
+        self.last = now;
+        finite(now)
+    }
+}
+
+/// Increases, which are finite and never negative.
+#[derive(Drop)]
+pub(crate) struct Positives { last: u64 }
+
+impl Positives {
+    pub(crate) fn new() -> Self
+        ensures { result ≡ record { last = 0 } }
+    { Positives { last: 0 } }
+}
+
+impl Column for Positives {
+    type Item = NonNegativeFinite;
+    ghost format = { specs.positive };
+    ghost after = { λ _ now. record { last = now.value.field-0 } };
+
+    fn put(&mut self, item: &NonNegativeFinite, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        let now = item.bits();
+        put_changed(out, now ^ self.last)?;
+        self.last = now;
+        Ok(())
+    }
+
+    fn get(&mut self, input: &mut Reader<'_>) -> Result<NonNegativeFinite, BlockError> {
+        let now = get_changed(input)? ^ self.last;
+        if now >= 0x7ff0_0000_0000_0000 { return refused(BlockError::Invalid); }
+        self.last = now;
+        NonNegativeFinite::from_bits(now).ok_or(BlockError::Invalid)
+    }
+}
+
+/// The buckets of a histogram, each by how far it lies from the last.
+#[derive(Drop)]
+pub(crate) struct Buckets { last: i32 }
+
+impl Buckets {
+    pub(crate) fn new() -> Self
+        ensures { result ≡ record { last = pos 0 } }
+    { Buckets { last: 0 } }
+}
+
+impl Column for Buckets {
+    type Item = BucketRun;
+    ghost format = { specs.bucket };
+    ghost after = { λ _ now. record { last = now.offset } };
+
+    fn put(&mut self, item: &BucketRun, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        (item.offset as i64 - self.last as i64).put(out)?;
+        item.count.put(out)?;
+        self.last = item.offset;
+        Ok(())
+    }
+
+    fn get(&mut self, input: &mut Reader<'_>) -> Result<BucketRun, BlockError> {
+        let apart = i64::get(input)?;
+        if apart < -0xffff_ffff || apart > 0xffff_ffff { return refused(BlockError::Invalid); }
+        let offset = self.last as i64 + apart;
+        if offset < -0x8000_0000 || offset > 0x7fff_ffff { return refused(BlockError::Invalid); }
+        let count = u64::get(input)?;
+        self.last = offset as i32;
+        Ok(BucketRun { offset: offset as i32, count })
+    }
+}
+
+/// 128-bit ids that mostly repeat, such as the run that emitted an event.
+#[derive(Drop)]
+pub(crate) struct Ids { last: u128 }
+
+impl Ids {
+    pub(crate) fn new() -> Self
+        ensures { result ≡ record { last = 0 } }
+    { Ids { last: 0 } }
+}
+
+impl Column for Ids {
+    type Item = u128;
+    ghost format = { specs.id };
+    ghost after = { λ _ now. record { last = now } };
+
+    fn put(&mut self, item: &u128, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        let now = *item;
+        if now == self.last { return true.put(out); }
+        self.last = now;
+        false.put(out)?;
+        now.put(out)
+    }
+
+    fn get(&mut self, input: &mut Reader<'_>) -> Result<u128, BlockError> {
+        if !bool::get(input)? { self.last = u128::get(input)?; }
+        Ok(self.last)
+    }
+}

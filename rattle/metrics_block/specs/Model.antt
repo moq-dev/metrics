@@ -1,0 +1,168 @@
+-- How the footer's records are read. Each check that a list depends on is part of how its next item is read.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.metrics_block.specs.Format use Format, fail, return, ◌>>=◌
+from Rattle.metrics_block.specs.Primitives use both, byte, flag, listed, narrow, varint, wide
+from Rattle.metrics_block.types use 
+    model-MAX_PAGE_BYTES as MAX_PAGE_BYTES,
+    model-ChunkKey as ChunkKey,
+    model-Header as Header,
+    model-Headers as Headers,
+    model-LabelId as LabelId,
+    model-LabelIds as LabelIds,
+    model-Run as Run,
+    model-Runs as Runs,
+    model-Posting as Posting,
+    model-Postings as Postings,
+    model-CursorSpan as CursorSpan,
+    model-Spans as Spans,
+    model-ScopeQuality as ScopeQuality,
+    model-EventSpan as EventSpan,
+    model-EventSpans as EventSpans,
+    model-Qualities as Qualities,
+    model-Page as Page,
+    model-Resolution as Resolution,
+    model-Resolution.Raw as RawSamples,
+    model-Resolution.OneMinute as OneMinute,
+    model-Resolution.OneHour as OneHour,
+    model-Codec as Codec,
+    model-Codec.Raw as RawPages,
+    model-Codec.Zstd as Zstd,
+    model-OverflowClass as OverflowClass,
+    model-OverflowClass.Exact as Exact,
+    model-OverflowClass.OverflowDetail as OverflowDetail,
+    model-OverflowClass.OverflowCatchAll as OverflowCatchAll,
+    model-SeriesKind as SeriesKind,
+    model-SeriesKind.CounterInt as CounterInt,
+    model-SeriesKind.CounterFloat as CounterFloat,
+    model-SeriesKind.CumulativeInt as CumulativeInt,
+    model-SeriesKind.CumulativeFloat as CumulativeFloat,
+    model-SeriesKind.GaugeInt as GaugeInt,
+    model-SeriesKind.GaugeFloat as GaugeFloat,
+    model-SeriesKind.Histogram as Histogram,
+    model-SeriesKind.CumulativeHistogram as CumulativeHistogram
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+unfoldable pub resolution : Format Resolution
+resolution = byte >>= λ tag.
+    cond (eqb tag 0) (return RawSamples) (cond (eqb tag 1) (return OneMinute) (cond (eqb tag 2) (return OneHour) fail))
+
+unfoldable pub codec : Format Codec
+codec = byte >>= λ tag.
+    cond (eqb tag 0) (return RawPages) (cond (eqb tag 1) (return Zstd) fail)
+
+unfoldable pub class : Format OverflowClass
+class = byte >>= λ tag.
+    cond (eqb tag 0) (return Exact) (cond (eqb tag 1) (return OverflowDetail) (cond (eqb tag 2) (return OverflowCatchAll) fail))
+
+unfoldable pub kind : Format SeriesKind
+kind = byte >>= λ tag.
+    cond (eqb tag 0) (return CounterInt) (cond (eqb tag 1) (return CounterFloat) (cond (eqb tag 2) (return CumulativeInt) (cond (eqb tag 3) (return CumulativeFloat) (cond (eqb tag 4) (return GaugeInt) (cond (eqb tag 5) (return GaugeFloat) (cond (eqb tag 6) (return Histogram) (cond (eqb tag 7) (return CumulativeHistogram) fail)))))))
+
+abbrev pub kind_rank : SeriesKind → ℕ
+kind_rank CounterInt = 0
+kind_rank CounterFloat = 1
+kind_rank CumulativeInt = 2
+kind_rank CumulativeFloat = 3
+kind_rank GaugeInt = 4
+kind_rank GaugeFloat = 5
+kind_rank Histogram = 6
+kind_rank CumulativeHistogram = 7
+
+abbrev pub is_gauge : SeriesKind → Bool
+is_gauge CounterInt = false
+is_gauge CounterFloat = false
+is_gauge CumulativeInt = false
+is_gauge CumulativeFloat = false
+is_gauge GaugeInt = true
+is_gauge GaugeFloat = true
+is_gauge Histogram = false
+is_gauge CumulativeHistogram = false
+
+abbrev pub is_cumulative : SeriesKind → Bool
+is_cumulative CounterInt = false
+is_cumulative CounterFloat = false
+is_cumulative CumulativeInt = true
+is_cumulative CumulativeFloat = true
+is_cumulative GaugeInt = false
+is_cumulative GaugeFloat = false
+is_cumulative Histogram = false
+is_cumulative CumulativeHistogram = true
+
+unfoldable pub allows_label : LabelIds → LabelId → Bool
+allows_label state label = both (leb state.next label.key) (both (ltb label.key state.strings) (ltb label.value state.strings))
+
+unfoldable pub label : LabelIds → Format LabelId
+label state = narrow >>= λ key. narrow >>= λ value. flag >>= λ is_folded.
+    cond (allows_label state (record { key = key; value = value; is_folded = is_folded }))
+      (return (record { key = key; value = value; is_folded = is_folded })) fail
+
+abbrev pub labels : (strings : ℕ) → Format (List LabelId)
+labels strings = listed label (λ state now. record { strings = state.strings; next = now.key + 1 }) (record { strings = strings; next = 0 })
+
+unfoldable pub allows_event_span : EventSpans → EventSpan → Bool
+allows_event_span state span =
+    both (leb span.first_scope span.last_scope) (both (ltb span.last_scope state.strings)
+      (both (leb state.start_ms span.start_ms) (both (ltb span.start_ms span.end_ms) (leb span.end_ms state.end_ms))))
+
+unfoldable pub event_span : EventSpans → Format EventSpan
+event_span state = narrow >>= λ first_scope. narrow >>= λ last_scope. varint >>= λ start_ms. varint >>= λ end_ms.
+    cond (allows_event_span state (record { first_scope = first_scope; last_scope = last_scope; start_ms = start_ms; end_ms = end_ms }))
+      (return (record { first_scope = first_scope; last_scope = last_scope; start_ms = start_ms; end_ms = end_ms })) fail
+
+unfoldable pub allows_header : Headers → (scope metric first_ms last_ms : ℕ) → Bool
+allows_header state scope metric first_ms last_ms =
+    both (ltb scope state.strings) (both (ltb metric state.strings)
+      (both (leb state.start_ms first_ms) (both (leb first_ms last_ms) (ltb last_ms state.end_ms))))
+
+unfoldable pub header : Headers → Format Header
+header state = narrow >>= λ scope. class >>= λ class. narrow >>= λ metric. labels state.strings >>= λ labels.
+    kind >>= λ kind. varint >>= λ first_ms. varint >>= λ last_ms. narrow >>= λ samples.
+    cond (allows_header state scope metric first_ms last_ms)
+      (return (record {
+        key = record { scope = scope; class = class; metric = metric; labels = labels; kind = kind; first_ms = first_ms };
+        last_ms = last_ms;
+        samples = samples }))
+      fail
+
+unfoldable pub allows_run : Runs → Run → Bool
+allows_run state run = both (leb state.next run.start) (both (ltb 0 run.len)
+    (both (ltb run.start state.chunks) (leb run.len (state.chunks - run.start))))
+
+abbrev pub after_run : Runs → Run → Runs
+after_run state run = record { chunks = state.chunks; next = run.start + run.len + 1 }
+
+unfoldable pub run : Runs → Format Run
+run state = narrow >>= λ start. narrow >>= λ len.
+    cond (allows_run state (record { start = start; len = len })) (return (record { start = start; len = len })) fail
+
+unfoldable pub posting : Postings → Format Posting
+posting state = label (record { strings = state.strings; next = 0 }) >>= λ label.
+    listed run after_run (record { chunks = state.chunks; next = 0 }) >>= λ runs. return (record { label = label; runs = runs })
+
+abbrev pub clears : Option CursorSpan → CursorSpan → Bool
+clears none span = true
+clears (some last) span = cond (ltb last.ring_epoch span.ring_epoch) true
+    (both (eqb last.ring_epoch span.ring_epoch) (ltb (last.max_cursor + 1) span.min_cursor))
+
+unfoldable pub allows_span : Option CursorSpan → CursorSpan → Bool
+allows_span last span = both (leb span.min_cursor span.max_cursor) (clears last span)
+
+unfoldable pub span : Spans → Format CursorSpan
+span state = wide >>= λ epoch. varint >>= λ low. varint >>= λ high.
+    cond (allows_span state.last (record { ring_epoch = epoch; min_cursor = low; max_cursor = high }))
+      (return (record { ring_epoch = epoch; min_cursor = low; max_cursor = high })) fail
+
+unfoldable pub allows_scope : Qualities → ℕ → Bool
+allows_scope state scope = both (leb state.next scope) (ltb scope state.strings)
+
+unfoldable pub quality : Qualities → Format ScopeQuality
+quality state = narrow >>= λ scope. byte >>= λ bits.
+    cond (both (allows_scope state scope) (ltb bits 32)) (return (record { scope = scope; bits = bits })) fail
+
+unfoldable pub page : Format Page
+page = narrow >>= λ items. narrow >>= λ stored. narrow >>= λ raw. narrow >>= λ checksum.
+    cond (both (leb raw MAX_PAGE_BYTES) (leb stored MAX_PAGE_BYTES))
+      (return (record { items = items; stored_len = stored; raw_len = raw; checksum = checksum })) fail

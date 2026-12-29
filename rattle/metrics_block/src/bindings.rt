@@ -1,0 +1,109 @@
+//! What Rust and JavaScript call where a slice of Rattle's own types can't cross: one item at a time.
+
+use metrics_core::{DataQuality, Finite, NonNegativeFinite};
+use metrics_sketch::ExpHistogram;
+use crate::build::Draft;
+use crate::chunk::{Chunk, Latest, Total};
+use crate::error::BlockError;
+use crate::event::Events;
+use crate::index::Index;
+use crate::model::{BlockHash, Codec, CursorSpan, EventSpan, LabelId, OverflowClass, Page, Resolution, SeriesKind};
+
+/// What the footer says of a chunk, without its labels.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct ChunkInfo {
+    pub scope: u32,
+    pub class: OverflowClass,
+    pub metric: u32,
+    pub kind: SeriesKind,
+    pub first_ms: u64,
+    pub last_ms: u64,
+    pub samples: u32,
+    pub labels: usize,
+}
+
+impl Draft {
+    /// A page, to compress.
+    pub fn page(&self, at: usize) -> Option<&[u8]> { Some(self.pages().get(at)?.as_slice()) }
+}
+
+impl Index {
+    pub fn resolution(&self) -> Resolution { self.meta.resolution }
+    pub fn codec(&self) -> Codec { self.meta.codec }
+
+    /// The time range, whose end is outside it.
+    pub fn time_range(&self) -> (u64, u64) { (self.meta.start_ms, self.meta.end_ms) }
+    pub fn cursor_span(&self, at: usize) -> Option<CursorSpan> { Some(*self.meta.cursor_spans.get(at)?) }
+    pub fn import_batch_hash(&self, at: usize) -> Option<BlockHash> { Some(*self.meta.import_batch_hashes.get(at)?) }
+    pub fn replaced(&self, at: usize) -> Option<BlockHash> { Some(*self.meta.replaces.get(at)?) }
+
+    /// How many pages there are. The first `event_page_count` have events, and the others chunks.
+    pub fn page_count(&self) -> usize { self.pages.len() }
+    pub fn event_page_count(&self) -> usize { self.spans.len() }
+    pub fn page(&self, at: usize) -> Option<Page> { Some(*self.pages.get(at)?) }
+    /// What lies in a page of events.
+    pub fn event_span(&self, at: usize) -> Option<EventSpan> { Some(*self.spans.get(at)?) }
+
+    pub fn chunk_count(&self) -> usize { self.headers.len() }
+
+    pub fn chunk_info(&self, chunk: usize) -> Option<ChunkInfo> {
+        let header = self.headers.get(chunk)?;
+        let key = &header.key;
+        Some(ChunkInfo {
+            scope: key.scope, class: key.class, metric: key.metric, kind: key.kind,
+            first_ms: key.first_ms, last_ms: header.last_ms, samples: header.samples, labels: key.labels.len(),
+        })
+    }
+
+    pub fn chunk_label(&self, chunk: usize, at: usize) -> Option<LabelId> {
+        Some(*self.headers.get(chunk)?.key.labels.get(at)?)
+    }
+
+    /// A scope that has more than exact data, and what it went through.
+    pub fn quality(&self, at: usize) -> Option<(u32, DataQuality)> {
+        let it = self.qualities.get(at)?;
+        Some((it.scope, it.quality()?))
+    }
+}
+
+impl Chunk {
+    pub fn integer(&self, at: usize) -> Option<u64> { self.values.integer(at) }
+    pub fn signed(&self, at: usize) -> Option<i64> { self.values.signed(at) }
+    pub fn real(&self, at: usize) -> Option<Finite> { self.values.real(at) }
+    /// A histogram of increases, with all the checks of an import.
+    pub fn histogram(&self, at: usize) -> Result<Option<ExpHistogram>, BlockError> {
+        match self.values.histogram(at) { None => Ok(None), Some(stored) => Ok(Some(stored.restore()?)) }
+    }
+
+    /// When the total that a sample adds to started over.
+    pub fn start_ms(&self, at: usize) -> Option<u64> { *self.starts.get(at)? }
+
+    /// When the latest total started, if that is known, and when it was sampled.
+    pub fn latest_ms(&self) -> Option<(Option<u64>, u64)> {
+        let latest = self.latest.as_ref()?;
+        Some((latest.start_ms, latest.ts_ms))
+    }
+
+    pub fn latest_integer(&self) -> Option<u64> {
+        match &self.latest.as_ref()?.total { Total::Integer(total) => Some(*total), _ => None }
+    }
+
+    pub fn latest_real(&self) -> Option<NonNegativeFinite> {
+        match &self.latest.as_ref()?.total { Total::Float(total) => Some(*total), _ => None }
+    }
+
+    pub fn latest_histogram(&self) -> Result<Option<ExpHistogram>, BlockError> {
+        match &self.latest {
+            Some(Latest { total: Total::Histogram(stored), .. }) => Ok(Some(stored.restore()?)),
+            _ => Ok(None),
+        }
+    }
+}
+
+impl Events {
+    /// The key of a payload's field, and its value.
+    pub fn field(&self, event: usize, at: usize) -> Option<(u32, &str)> {
+        let field = self.fields.get(event)?.get(at)?;
+        Some((field.key, field.value.as_str()))
+    }
+}

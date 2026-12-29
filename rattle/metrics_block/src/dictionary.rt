@@ -1,0 +1,102 @@
+//! The strings of one block, in order, and ids that can't be taken to another block.
+
+use std::marker::PhantomData;
+use crate::error::BlockError;
+
+/// The dictionary that an id belongs to.
+pub(crate) trait Strings {
+    ghost count: { ℕ };
+}
+
+impl Strings for std::marker::Brand {
+    ghost count = { 0 };
+}
+
+/// A place in the dictionary `K`, which has it. So `Dictionary::text` needs no check.
+#[keyed_by(Strings)]
+#[derive_where(Copy, Clone, Drop)]
+pub(crate) struct DictId<K: Strings> {
+    at: u32,
+    of: PhantomData<K>,
+    ghost is_there: { at < K-Strings.count },
+}
+
+impl<K: Strings> DictId<K> {
+    /// The id as the file has it. It orders as its string does.
+    pub(crate) fn raw(&self) -> u32 { self.at }
+}
+
+#[keyed_by(Strings)]
+#[derive_where(Copy, Clone, Drop)]
+pub(crate) struct Dictionary<'a, K: Strings> {
+    strings: &'a [String],
+    of: PhantomData<K>,
+    ghost is_whole: { length strings.now ≡ K-Strings.count },
+}
+
+impl<'a, K: Strings> Dictionary<'a, K> {
+    pub(crate) fn new(strings: &'a [String]) -> Self
+        requires { length strings.now ≡ K-Strings.count }
+    { Dictionary { strings, of: PhantomData } }
+
+    pub(crate) fn len(&self) -> usize { self.strings.len() }
+
+    pub(crate) fn find(&self, text: &str) -> Option<DictId<K>> {
+        let Ok(at) = self.strings.binary_search_by(|it| it.as_str().cmp(text)) else { return None; };
+        if at as u64 > 0xffff_ffff { return None; }
+        Some(DictId { at: at as u32, of: PhantomData })
+    }
+
+    /// The id that a record of the block holds.
+    pub(crate) fn id(&self, raw: u32) -> Option<DictId<K>> {
+        if raw as u64 >= self.strings.len() as u64 { return None; }
+        Some(DictId { at: raw, of: PhantomData })
+    }
+
+    pub(crate) fn text(&self, id: &DictId<K>) -> &'a str { self.strings[id.at as usize].as_str() }
+
+    /// The ids of the scopes below one, as the first and one past the last. They follow each other, because
+    /// they share its text and a slash.
+    pub(crate) fn below(&self, scope: &str) -> (usize, usize) {
+        let start = self.strings.partition_point(|it| against_children(it.as_bytes(), scope.as_bytes()) == Side::Before);
+        let end = self.strings.partition_point(|it| against_children(it.as_bytes(), scope.as_bytes()) != Side::After);
+        (start, end)
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+enum Side { Before, Within, After }
+
+/// Where a string stands among those that start with `scope` and a slash.
+fn against_children(text: &[u8], scope: &[u8]) -> Side {
+    let mut at = 0usize;
+    for byte in scope {
+        let Some(own) = text.get(at) else { return Side::Before; };
+        if *own < *byte { return Side::Before; }
+        if *own > *byte { return Side::After; }
+        at = at.wrapping_add(1);
+    }
+    let Some(own) = text.get(at) else { return Side::Before; };
+    if *own < 47 { return Side::Before; }
+    if *own > 47 { return Side::After; }
+    Side::Within
+}
+
+/// Copies each different string once, in order.
+pub(crate) fn sorted_strings(texts: &mut Vec<&str>) -> Result<Vec<String>, BlockError> {
+    crate::order::sort(texts)?;
+    let mut strings: Vec<String> = Vec::new();
+    for text in texts.iter() {
+        if let Some(last) = strings.last() {
+            if last.as_str() == *text { continue; }
+        }
+        strings.try_push(copy_text(text)?).map_err(|_| BlockError::Allocation)?;
+    }
+    Ok(strings)
+}
+
+pub(crate) fn copy_text(text: &str) -> Result<String, BlockError> {
+    let mut copy = String::new();
+    copy.try_push_str(text).map_err(|_| BlockError::Allocation)?;
+    Ok(copy)
+}

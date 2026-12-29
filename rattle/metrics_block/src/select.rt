@@ -1,0 +1,194 @@
+//! Which chunks and which pages of events a query has to read. It is answered from the footer alone.
+
+use std::marker::Brand;
+use crate::build::Label;
+use crate::dictionary::{Dictionary, Strings};
+use crate::error::BlockError;
+use crate::index::Index;
+use crate::model::{Header, LabelId, OverflowClass, Posting, Run};
+
+/// What a query asks of a chunk. Each part narrows it.
+#[derive(Drop)]
+pub struct Query {
+    pub scope: Option<String>,
+    /// Whether scopes below `scope` count too. All are below the empty scope.
+    pub is_recursive: bool,
+    pub class: Option<OverflowClass>,
+    pub metric: Option<String>,
+    /// The labels that a series must have. A folded value is apart from any literal text.
+    pub labels: Vec<Label>,
+    /// The time range, whose end is outside it.
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+/// A set of a block's chunks, or of its pages, one bit for each.
+#[derive(Drop)]
+pub struct Selection { words: Vec<u64> }
+
+impl Selection {
+    fn none(count: usize) -> Result<Selection, BlockError> {
+        let mut words = Vec::new();
+        words.try_resize(count.div_ceil(64), 0u64).map_err(|_| BlockError::Allocation)?;
+        Ok(Selection { words })
+    }
+
+    fn add(&mut self, at: usize) {
+        if let Some(word) = self.words.get_mut(at / 64) { *word |= 1u64 << (at % 64) as u32; }
+    }
+
+    fn add_run(&mut self, run: Run) {
+        let mut at = run.start as u64;
+        let end = at + run.len as u64;
+        for index in (at / 64) as usize..self.words.len() {
+            if at >= end { return; }
+            let low = (at % 64) as u32;
+            let left = end - at;
+            let count = if left < 64 - low as u64 { left } else { 64 - low as u64 };
+            let bits = (u64::MAX >> (64 - count) as u32) << low;
+            if let Some(word) = self.words.get_mut(index) { *word |= bits; }
+            at += count;
+        }
+    }
+
+    /// Keeps what both have.
+    fn keep(&mut self, other: &Selection) {
+        for index in 0..self.words.len() {
+            let kept = *other.words.get(index).unwrap_or(&0);
+            if let Some(word) = self.words.get_mut(index) { *word &= kept; }
+        }
+    }
+
+    pub fn has(&self, at: usize) -> bool {
+        match self.words.get(at / 64) {
+            None => false,
+            Some(word) => (*word >> (at % 64) as u32) & 1 == 1,
+        }
+    }
+
+    pub fn count(&self) -> u64 {
+        let mut count = 0u64;
+        for word in &self.words { count = count.wrapping_add(word.count_ones() as u64); }
+        count
+    }
+
+    /// The first that is selected from `at` on.
+    pub fn next(&self, at: usize) -> Option<usize> {
+        let start = at / 64;
+        let first = *self.words.get(start)? >> (at % 64) as u32;
+        if first != 0 { return at.checked_add(first.trailing_zeros() as usize); }
+        for index in start.checked_add(1)?..self.words.len() {
+            let word = self.words[index];
+            if word != 0 { return index.checked_mul(64)?.checked_add(word.trailing_zeros() as usize); }
+        }
+        None
+    }
+}
+
+impl Index {
+    /// The chunks that may have what a query asks for. It reads no page.
+    pub fn select(&self, query: Query) -> Result<Selection, BlockError> {
+        select_counted(self, &query, self.strings.len())
+    }
+
+    /// The pages that may have events of a scope and a time range, whose end is outside it. It reads no page.
+    pub fn select_events(&self, scope: Option<String>, is_recursive: bool, start_ms: u64, end_ms: u64) -> Result<Selection, BlockError> {
+        events_counted(self, &scope, is_recursive, start_ms, end_ms, self.strings.len())
+    }
+
+    /// The run of chunks whose scopes have ids from `start` to before `end`.
+    fn scoped(&self, start: usize, end: usize) -> (usize, usize) {
+        let from = self.headers.partition_point(|it| (it.key.scope as usize) < start);
+        let to = self.headers.partition_point(|it| (it.key.scope as usize) < end);
+        (from, to)
+    }
+}
+
+/// Names the dictionary of this one call, by how many strings it has.
+fn select_counted(index: &Index, query: &Query, count: usize) -> Result<Selection, BlockError>
+    requires { count ≡ length index.now.strings }
+{ select_in::<Brand>(index, query) }
+
+/// Names the dictionary of this one call, by how many strings it has.
+fn events_counted(index: &Index, scope: &Option<String>, is_recursive: bool, start_ms: u64, end_ms: u64, count: usize) -> Result<Selection, BlockError>
+    requires { count ≡ length index.now.strings }
+{ events_in::<Brand>(index, scope, is_recursive, start_ms, end_ms) }
+
+fn events_in<K: Strings>(index: &Index, scope: &Option<String>, is_recursive: bool, start_ms: u64, end_ms: u64) -> Result<Selection, BlockError>
+    requires { length index.now.strings ≡ K-Strings.count }
+{
+    let (own, below) = scopes_of(Dictionary::<K>::new(&index.strings), scope, is_recursive);
+    let mut chosen = Selection::none(index.spans.len())?;
+    if start_ms >= end_ms { return Ok(chosen); }
+    let mut at = 0usize;
+    for span in &index.spans {
+        let (first, last) = (span.first_scope as usize, span.last_scope as usize);
+        let is_near = (first < own.1 && own.0 <= last) || (below.0 < below.1 && first < below.1 && below.0 <= last);
+        if is_near && span.start_ms < end_ms && start_ms < span.end_ms { chosen.add(at); }
+        at = at.wrapping_add(1);
+    }
+    Ok(chosen)
+}
+
+/// The ids that a query's scope stands for, as two ranges: that of the scope itself, and that of the scopes below it.
+fn scopes_of<K: Strings>(dictionary: Dictionary<'_, K>, scope: &Option<String>, is_recursive: bool) -> ((usize, usize), (usize, usize)) {
+    let Some(scope) = scope else { return ((0, dictionary.len()), (0, 0)); };
+    if is_recursive && scope.is_empty() { return ((0, dictionary.len()), (0, 0)); }
+    let own = match dictionary.find(scope) {
+        None => (0, 0),
+        Some(id) => (id.raw() as usize, (id.raw() as usize).saturating_add(1)),
+    };
+    (own, if is_recursive { dictionary.below(scope) } else { (0, 0) })
+}
+
+fn select_in<K: Strings>(index: &Index, query: &Query) -> Result<Selection, BlockError>
+    requires { length index.now.strings ≡ K-Strings.count }
+{
+    let dictionary = Dictionary::<K>::new(&index.strings);
+    let count = index.headers.len();
+    let mut chosen = Selection::none(count)?;
+    if query.start_ms >= query.end_ms { return Ok(chosen); }
+    let metric = match &query.metric {
+        None => None,
+        Some(metric) => match dictionary.find(metric) {
+            None => return Ok(chosen),
+            Some(id) => Some(id.raw()),
+        },
+    };
+    let (own, below) = scopes_of(dictionary, &query.scope, query.is_recursive);
+    for (start, end) in [own, below] {
+        let (from, to) = index.scoped(start, end);
+        choose(index, from, to, query, metric, &mut chosen);
+    }
+    for label in &query.labels {
+        let mut having = Selection::none(count)?;
+        if let (Some(key), Some(value)) = (dictionary.find(&label.key), dictionary.find(&label.value)) {
+            let label = LabelId { key: key.raw(), value: value.raw(), is_folded: label.is_folded };
+            if let Ok(at) = index.postings.binary_search_by(|it: &Posting| it.label.cmp(&label)) {
+                if let Some(posting) = index.postings.get(at) {
+                    for run in &posting.runs { having.add_run(*run); }
+                }
+            }
+        }
+        chosen.keep(&having);
+    }
+    Ok(chosen)
+}
+
+fn choose(index: &Index, from: usize, to: usize, query: &Query, metric: Option<u32>, chosen: &mut Selection) {
+    for at in from..to {
+        let Some(header) = index.headers.get(at) else { return; };
+        if fits(header, query, metric) { chosen.add(at); }
+    }
+}
+
+fn fits(header: &Header, query: &Query, metric: Option<u32>) -> bool {
+    if header.key.first_ms >= query.end_ms || header.last_ms < query.start_ms { return false; }
+    if let Some(metric) = metric {
+        if header.key.metric != metric { return false; }
+    }
+    match query.class {
+        None => true,
+        Some(class) => header.key.class == class,
+    }
+}

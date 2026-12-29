@@ -1,0 +1,166 @@
+//! What a page holds once it is decompressed: the chunks of a granule, or events.
+
+use crate::chunk::Chunk;
+use crate::columns::{get_list, put_list};
+use crate::digest::crc32c;
+use crate::error::BlockError;
+use crate::event::Events;
+use crate::index::Index;
+use crate::model::{EventSpan, Header, MAX_PAGE_BYTES, Page};
+use crate::wire::{Reader, refused};
+
+ghost { from Rattle.metrics_block.specs.Format use Gives };
+
+impl Chunk {
+    /// The first and the last time in the chunk, of a sample or of the end of its series.
+    pub fn span(&self) -> Option<(u64, u64)>
+        ensures some { (span : _) → result ≡ Some span → (specs.first_ms self.now ≡ Some span.0) × (specs.last_ms self.now ≡ Some span.1) }
+        ensures none { result ≡ None → specs.first_ms self.now ≡ None }
+    {
+        match (self.timestamps.first(), self.timestamps.last(), self.ends.first(), self.ends.last()) {
+            (Some(first), Some(last), Some(ended), Some(ends)) =>
+                Some((if *ended < *first { *ended } else { *first }, if *last < *ends { *ends } else { *last })),
+            (Some(first), Some(last), _, _) => Some((*first, *last)),
+            (_, _, Some(ended), Some(ends)) => Some((*ended, *ends)),
+            _ => None,
+        }
+    }
+}
+
+impl Header {
+    /// Whether this is the header of a chunk, as far as the chunk says.
+    pub fn describes(&self, chunk: &Chunk) -> bool
+        ensures { result ≡ specs.describes self.now chunk.now }
+    {
+        let Some((first_ms, last_ms)) = chunk.span() else { return false; };
+        self.key.kind.tag() == chunk.kind.tag() && self.samples as u64 == chunk.timestamps.len() as u64
+            && self.key.first_ms == first_ms && self.last_ms == last_ms
+    }
+}
+
+fn all_describe(headers: &[Header], chunks: &[Chunk]) -> bool
+    ensures { result ≡ specs.all_describe headers.now chunks.now }
+{
+    if headers.len() != chunks.len() { return false; }
+    let mut n = 0usize;
+    for header in headers {
+        if !header.describes(&chunks[n]) { return false; }
+        n += 1;
+    }
+    true
+}
+
+/// Writes the chunks of a granule, which must be the ones that the headers describe.
+pub fn encode_chunks(headers: &[Header], chunks: &[Chunk]) -> Result<Vec<u8>, BlockError>
+    ensures { (page : _) → result ≡ Ok page → specs.whole (specs.chunk_page headers.now) page ≡ Some chunks.now }
+{
+    if !all_describe(headers, chunks) { return refused(BlockError::Invalid); }
+    let mut page = Vec::new();
+    put_list(chunks, &mut page)?;
+    Ok(page)
+}
+
+/// Reads the chunks of a granule, and checks them against their headers.
+pub fn decode_chunks(headers: &[Header], page: &[u8]) -> Result<Vec<Chunk>, BlockError>
+    ensures { Gives result (specs.whole (specs.chunk_page headers.now) page.now) }
+{
+    let mut input = Reader::new(page);
+    let chunks: Vec<Chunk> = get_list(&mut input)?;
+    if !all_describe(headers, &chunks) || input.len() != 0 { return refused(BlockError::Invalid); }
+    Ok(chunks)
+}
+
+impl Page {
+    /// Describes a page to the footer, once its bytes are as they will be stored.
+    pub fn of(items: u32, raw_len: usize, stored: &[u8]) -> Result<Page, BlockError>
+        ensures { (page : _) → result ≡ Ok page → specs.holds page stored.now ≡ true }
+    {
+        if raw_len as u64 > MAX_PAGE_BYTES as u64 || stored.len() as u64 > MAX_PAGE_BYTES as u64 { return refused(BlockError::Limit); }
+        Ok(Page { items, stored_len: stored.len() as u32, raw_len: raw_len as u32, checksum: crc32c(stored) })
+    }
+}
+
+impl EventSpan {
+    /// Whether events begin and end with these scopes. All events are between, as they are in order of scope.
+    fn is_filled(&self, events: &Events) -> bool
+        ensures { result ≡ specs.fills self.now events.now }
+    {
+        let (Some(first), Some(last)) = (events.scopes.first(), events.scopes.last()) else { return false; };
+        *first == self.first_scope && *last == self.last_scope
+    }
+}
+
+/// Writes a page of events, which must be what the span says. `strings` is the size of the block's dictionary.
+pub(crate) fn encode_events(strings: usize, span: &EventSpan, events: &Events) -> Result<Vec<u8>, BlockError>
+    ensures { (page : _) → result ≡ Ok page → specs.whole (specs.event_page strings span.now) page ≡ Some events.now }
+{
+    if !span.is_filled(events) { return refused(BlockError::Invalid); }
+    let mut page = Vec::new();
+    events.put(strings, span.start_ms, span.end_ms, &mut page)?;
+    Ok(page)
+}
+
+/// Reads a page of events, and checks them against their span.
+fn decode_events(strings: usize, span: &EventSpan, page: &[u8]) -> Result<Events, BlockError>
+    ensures { Gives result (specs.whole (specs.event_page strings span.now) page.now) }
+{
+    let mut input = Reader::new(page);
+    let events = Events::get(strings, span.start_ms, span.end_ms, &mut input)?;
+    if !span.is_filled(&events) || input.len() != 0 { return refused(BlockError::Invalid); }
+    Ok(events)
+}
+
+impl Index {
+    /// The page of a granule, and the headers of its chunks. This counts granules alone.
+    fn granule(&self, at: usize) -> Option<(&Page, &[Header])>
+        ensures { (found : _) → result ≡ Some found → specs.granule_from (drop (length self.now.spans) self.now.pages) self.now.headers at ≡ Some (found.0.now, found.1.now) }
+        ensures none { result ≡ None → specs.granule_from (drop (length self.now.spans) self.now.pages) self.now.headers at ≡ None }
+    {
+        let mut left = at;
+        let mut headers: &[Header] = &self.headers;
+        for page in self.granules() {
+            let (front, rest) = headers.split_at_checked(page.items as usize)?;
+            if left == 0 { return Some((page, front)); }
+            headers = rest;
+            left -= 1;
+        }
+        None
+    }
+
+    /// The headers of the chunks that a page has. `None` for a page of events.
+    pub fn page_headers(&self, at: usize) -> Option<&[Header]> { Some(self.granule(at.checked_sub(self.spans.len())?)?.1) }
+
+    /// The page that has a chunk, and which of the page's chunks it is.
+    pub fn place(&self, chunk: usize) -> Option<(usize, usize)> {
+        let mut left = chunk;
+        let mut at = self.spans.len();
+        for page in self.granules() {
+            if left < page.items as usize { return Some((at, left)); }
+            left -= page.items as usize;
+            at = at.wrapping_add(1);
+        }
+        None
+    }
+
+    /// Reads the chunks of a page once it is decompressed.
+    pub fn chunks(&self, at: usize, page: &[u8]) -> Result<Vec<Chunk>, BlockError>
+        ensures { Gives result (specs.chunks_at self.now at page.now) }
+    {
+        if at < self.spans.len() { return refused(BlockError::Invalid); }
+        let Some((described, headers)) = self.granule(at - self.spans.len()) else { return refused(BlockError::Invalid); };
+        if page.len() as u64 != described.raw_len as u64 { return refused(BlockError::Invalid); }
+        decode_chunks(headers, page)
+    }
+
+    /// Reads the events of a page once it is decompressed.
+    pub fn events(&self, at: usize, page: &[u8]) -> Result<Events, BlockError>
+        ensures { Gives result (specs.events_of self.now at page.now) }
+    {
+        let Some(span) = self.spans.get(at) else { return refused(BlockError::Invalid); };
+        let Some(described) = self.pages.get(at) else { return refused(BlockError::Invalid); };
+        if page.len() as u64 != described.raw_len as u64 { return refused(BlockError::Invalid); }
+        let events = decode_events(self.strings.len(), span, page)?;
+        if events.len() as u64 != described.items as u64 { return refused(BlockError::Invalid); }
+        Ok(events)
+    }
+}

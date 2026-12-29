@@ -1,0 +1,102 @@
+-- The formats that all others are built from.
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌^◌, ◌≤◌
+from Rattle.metrics_block.specs.Format use Format, fail, return, ◌>>=◌
+from Rattle.metrics_block.types use model-BlockHash as BlockHash
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from RattleIntegers.Integer use ℤ
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.core.specs.Text.Str use is_utf8
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, Less, Ordering
+from Rattle.metrics_block.specs.Wire use unzigzag
+
+abbrev pub both : Bool → Bool → Bool
+both a b = cond a b false
+
+unfoldable pub raw : ℕ → Format (List ℕ)
+raw n = record { read = λ input. cond (leb n (length input)) (some (take n input, drop n input)) none }
+
+-- `n` items, where each may change how the next is read.
+unfoldable pub chain : {S A : Type 0} → (S → Format A) → (S → A → S) → S → ℕ → Format (List A)
+chain item after state zero = return []
+chain item after state (suc n) =
+    item state >>= λ first. chain item after (after state first) n >>= λ rest. return (first ∷ rest)
+
+unfoldable pub byte : Format ℕ
+byte = raw 1 >>= λ bytes. return (get_or bytes 0 0)
+
+-- LEB128: seven bits a byte, the lowest first, and a mark on all but the last, which is no
+-- needless zero. `value` is what the
+-- first `index` bytes said.
+unfoldable pub leb-from : (fuel index value : ℕ) → Format ℕ
+leb-from zero index value = fail
+leb-from (suc fuel) index value = byte >>= λ next.
+    cond (both (eqb (index * 7) 63) (ltb 1 next)) fail (cond (both (eqb next 0) (ltb 0 index)) fail
+      (cond (eqb (bit_and next 128) 0)
+        (return (bit_or value (bit_and next 127 * 2 ^ (index * 7) % 2 ^ 64)))
+        (leb-from fuel (index + 1) (bit_or value (bit_and next 127 * 2 ^ (index * 7) % 2 ^ 64)))))
+
+unfoldable pub varint : Format ℕ
+varint = leb-from 10 0 0
+
+-- What is left to read of a chain after `items`.
+unfoldable pub resume : {S A : Type 0} → (S → Format A) → (S → A → S) → S → ℕ → List A → Format (List A)
+resume item after state n items = chain item after state n >>= λ rest. return (items ++ rest)
+
+unfoldable pub flag : Format Bool
+flag = byte >>= λ n. cond (eqb n 0) (return false) (cond (eqb n 1) (return true) fail)
+
+unfoldable pub narrow : Format ℕ
+narrow = varint >>= λ n. cond (ltb 0xffffffff n) fail (return n)
+
+unfoldable pub word : Format ℕ
+word = byte >>= λ a. byte >>= λ b. byte >>= λ c. byte >>= λ d. return (a + 256 * b + 65536 * c + 16777216 * d)
+
+unfoldable pub integer : Format ℤ
+integer = varint >>= λ n. return (unzigzag n)
+
+unfoldable pub wide : Format ℕ
+wide = varint >>= λ high. varint >>= λ low. return (high * 2 ^ 64 + low)
+
+unfoldable pub is_clean : (after_c2 : Bool) → List ℕ → Bool
+is_clean _ [] = true
+is_clean after_c2 (x ∷ rest) =
+    cond (ltb x 32) false (cond (eqb x 127) false (cond (both after_c2 (ltb x 160)) false (is_clean (eqb x 194) rest)))
+
+unfoldable pub text : Format (List ℕ)
+text = narrow >>= λ n. raw n >>= λ bytes. cond (both (is_utf8 bytes) (is_clean false bytes)) (return bytes) fail
+
+unfoldable pub optional : {A : Type 0} → Format A → Format (Option A)
+optional item = flag >>= λ there. cond there (item >>= λ value. return (some value)) (return none)
+
+unfoldable pub pair : {A B : Type 0} → Format A → Format B → Format (A × B)
+pair first second = first >>= λ a. second >>= λ b. return (a, b)
+
+unfoldable pub listed : {S A : Type 0} → (S → Format A) → (S → A → S) → S → Format (List A)
+listed item after state = narrow >>= λ n. chain item after state n
+
+abbrev pub is_less : Ordering → Bool
+is_less Less = true
+is_less Equal = false
+is_less Greater = false
+
+abbrev pub follows : {K : Type 0} → (K → K → Ordering) → Option K → K → Bool
+follows cmp none key = true
+follows cmp (some last) key = is_less (cmp last key)
+
+-- Whether each key is greater than the one before it.
+unfoldable pub ascending_after : {T K : Type 0} → (K → K → Ordering) → (T → K) → Option K → List T → Bool
+ascending_after cmp key last [] = true
+ascending_after cmp key last (x ∷ rest) = both (follows cmp last (key x)) (ascending_after cmp key (some (key x)) rest)
+
+abbrev pub ascending : {T K : Type 0} → (K → K → Ordering) → (T → K) → List T → Bool
+ascending cmp key items = ascending_after cmp key none items
+
+abbrev pub hash_of : List ℕ → BlockHash
+hash_of bytes = record { high = of_big_endian (take 16 bytes); low = of_big_endian (drop 16 bytes) }
+
+unfoldable pub hash : Format BlockHash
+hash = raw 16 >>= λ high. raw 16 >>= λ low. return (record { high = of_big_endian high; low = of_big_endian low })

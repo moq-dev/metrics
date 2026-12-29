@@ -1,0 +1,129 @@
+//! Floats that are whole numbers of a power of ten, such as `12.3`. As integers they have small differences,
+//! where their bits as floats look random.
+
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+use metrics_core::{Finite, NonNegativeFinite};
+use crate::chunk::{MAX_DECIMALS, StoredHistogram, Values};
+use crate::error::BlockError;
+use crate::wire::refused;
+
+/// Integers up to this are floats too.
+const MAX_EXACT: f64 = 9007199254740992.0;
+
+fn power(decimals: u8) -> MaybeNan<f64> {
+    MaybeNan::new(match decimals {
+        0 => 1.0,
+        1 => 10.0,
+        2 => 100.0,
+        3 => 1000.0,
+        4 => 10000.0,
+        5 => 100000.0,
+        6 => 1000000.0,
+        7 => 10000000.0,
+        8 => 100000000.0,
+        _ => 1000000000.0,
+    })
+}
+
+/// The float nearest to `units` over ten to the `decimals`, as nearly as one division gets.
+fn unscaled(units: i64, decimals: u8) -> Option<Finite> {
+    let number: MaybeNan<f64> = units.cast();
+    Finite::new(number / power(decimals))
+}
+
+/// The nearest whole number of units, unless that needs more than 53 bits.
+fn nearest(value: Finite, decimals: u8) -> Option<i64> {
+    let scaled = value.get() * power(decimals);
+    let half = MaybeNan::new(if scaled < MaybeNan::new(0.0) { -0.5 } else { 0.5 });
+    let rounded = scaled + half;
+    if rounded >= MaybeNan::new(MAX_EXACT) || rounded <= MaybeNan::new(-MAX_EXACT) { return None; }
+    Some(rounded.cast())
+}
+
+/// Turns every value into units, if each comes back bit for bit.
+fn exact(values: &[Finite], decimals: u8) -> Result<Option<Vec<i64>>, BlockError> {
+    let mut units = Vec::new();
+    for value in values {
+        let Some(unit) = nearest(*value, decimals) else { return Ok(None); };
+        let Some(back) = unscaled(unit, decimals) else { return Ok(None); };
+        if back.bits() != value.bits() { return Ok(None); }
+        units.try_push(unit).map_err(|_| BlockError::Allocation)?;
+    }
+    Ok(Some(units))
+}
+
+impl Values {
+    /// Holds float gauges the smaller way that loses nothing.
+    pub fn reals(values: Vec<Finite>) -> Result<Values, BlockError> {
+        for decimals in 0..=MAX_DECIMALS {
+            if let Some(units) = exact(&values, decimals)? { return Ok(Values::ScaledReals(decimals, units)); }
+        }
+        Ok(Values::Reals(values))
+    }
+
+    /// Holds float increases the smaller way that loses nothing.
+    pub fn positives(values: Vec<NonNegativeFinite>) -> Result<Values, BlockError> {
+        let mut finite = Vec::new();
+        for value in &values { finite.try_push(value.finite()).map_err(|_| BlockError::Allocation)?; }
+        for decimals in 0..=MAX_DECIMALS {
+            if let Some(signed) = exact(&finite, decimals)? {
+                let mut units = Vec::new();
+                for unit in &signed {
+                    let Ok(unit) = u64::try_from(*unit) else { return refused(BlockError::Invalid); };
+                    units.try_push(unit).map_err(|_| BlockError::Allocation)?;
+                }
+                return Ok(Values::ScaledPositives(decimals, units));
+            }
+        }
+        Ok(Values::Positives(values))
+    }
+
+    /// Rounds noisy float gauges to so many decimals, which loses what is beyond them.
+    pub fn rounded(values: &[Finite], decimals: u8) -> Result<Values, BlockError> {
+        if decimals > MAX_DECIMALS { return refused(BlockError::Invalid); }
+        let mut units = Vec::new();
+        for value in values {
+            let Some(unit) = nearest(*value, decimals) else { return refused(BlockError::Overflow); };
+            units.try_push(unit).map_err(|_| BlockError::Allocation)?;
+        }
+        Ok(Values::ScaledReals(decimals, units))
+    }
+
+    /// An integer increase.
+    pub fn integer(&self, at: usize) -> Option<u64> {
+        match self {
+            Values::Integers(items) => Some(*items.get(at)?),
+            _ => None,
+        }
+    }
+
+    /// An integer gauge.
+    pub fn signed(&self, at: usize) -> Option<i64> {
+        match self {
+            Values::Signed(items) => Some(*items.get(at)?),
+            _ => None,
+        }
+    }
+
+    /// A float increase or gauge, however it is held.
+    pub fn real(&self, at: usize) -> Option<Finite> {
+        match self {
+            Values::Positives(items) => Some(items.get(at)?.finite()),
+            Values::Reals(items) => Some(*items.get(at)?),
+            Values::ScaledReals(decimals, items) => unscaled(*items.get(at)?, *decimals),
+            Values::ScaledPositives(decimals, items) => {
+                let number: MaybeNan<f64> = (*items.get(at)?).cast();
+                Finite::new(number / power(*decimals))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn histogram(&self, at: usize) -> Option<&StoredHistogram> {
+        match self {
+            Values::Histograms(items) => items.get(at),
+            _ => None,
+        }
+    }
+}

@@ -1,0 +1,289 @@
+//! Structured events, each of whose parts is a column.
+
+use crate::columns::Ids;
+use crate::error::BlockError;
+use crate::model::{LabelId, LabelIds};
+use crate::wire::{Column, Reader, Wire, get_listed, put_listed, refused};
+
+ghost { from Rattle.metrics_block.specs.Format use Reads, Writes };
+
+/// Places in the dictionary.
+#[derive(Drop)]
+pub(crate) struct Names { strings: usize }
+
+impl Names {
+    pub(crate) fn new(strings: usize) -> Self
+        ensures { result ≡ record { strings = strings } }
+    { Names { strings } }
+}
+
+impl Column for Names {
+    type Item = u32;
+    ghost format = { specs.name };
+    ghost after = { λ state _. state };
+
+    fn put(&mut self, item: &u32, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        if *item as usize >= self.strings { return refused(BlockError::Invalid); }
+        item.put(out)
+    }
+
+    fn get(&mut self, input: &mut Reader<'_>) -> Result<u32, BlockError> {
+        let name = u32::get(input)?;
+        if name as usize >= self.strings { return refused(BlockError::Invalid); }
+        Ok(name)
+    }
+}
+
+/// When events happened, all in the block's range.
+#[derive(Drop)]
+pub(crate) struct Moments { last: u64, start_ms: u64, end_ms: u64 }
+
+impl Moments {
+    pub(crate) fn new(start_ms: u64, end_ms: u64) -> Self
+        ensures { result ≡ record { last = start_ms; start_ms = start_ms; end_ms = end_ms } }
+    { Moments { last: start_ms, start_ms, end_ms } }
+}
+
+impl Column for Moments {
+    type Item = u64;
+    ghost format = { specs.moment };
+    ghost after = { λ state now. record { last = now; start_ms = state.start_ms; end_ms = state.end_ms } };
+
+    fn put(&mut self, item: &u64, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        let now = *item;
+        if now < self.start_ms || now >= self.end_ms { return refused(BlockError::Invalid); }
+        now.wrapping_sub(self.last).cast_signed().put(out)?;
+        self.last = now;
+        Ok(())
+    }
+
+    fn get(&mut self, input: &mut Reader<'_>) -> Result<u64, BlockError> {
+        let now = self.last.wrapping_add(i64::get(input)?.cast_unsigned());
+        if now < self.start_ms || now >= self.end_ms { return refused(BlockError::Invalid); }
+        self.last = now;
+        Ok(now)
+    }
+}
+
+/// Emitters or their sequence numbers, each by its difference from the last.
+#[derive(Drop)]
+pub(crate) struct Sequence { last: u64 }
+
+impl Sequence {
+    pub(crate) fn new() -> Self
+        ensures { result ≡ record { last = 0 } }
+    { Sequence { last: 0 } }
+}
+
+impl Column for Sequence {
+    type Item = u64;
+    ghost format = { specs.sequence };
+    ghost after = { λ _ now. record { last = now } };
+
+    fn put(&mut self, item: &u64, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        let now = *item;
+        now.wrapping_sub(self.last).cast_signed().put(out)?;
+        self.last = now;
+        Ok(())
+    }
+
+    fn get(&mut self, input: &mut Reader<'_>) -> Result<u64, BlockError> {
+        let now = self.last.wrapping_add(i64::get(input)?.cast_unsigned());
+        self.last = now;
+        Ok(now)
+    }
+}
+
+/// The labels of each event.
+#[derive(Drop)]
+pub(crate) struct LabelSets { strings: usize }
+
+impl LabelSets {
+    pub(crate) fn new(strings: usize) -> Self
+        ensures { result ≡ record { strings = strings } }
+    { LabelSets { strings } }
+}
+
+impl Column for LabelSets {
+    type Item = Vec<LabelId>;
+    ghost format = { λ state. specs.labels state.strings };
+    ghost after = { λ state _. state };
+
+    fn put(&mut self, item: &Vec<LabelId>, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        put_listed(LabelIds::new(self.strings), item, out)
+    }
+
+    fn get(&mut self, input: &mut Reader<'_>) -> Result<Vec<LabelId>, BlockError> {
+        get_listed(LabelIds::new(self.strings), input)
+    }
+}
+
+/// One entry of an event's payload. The text is written out, as few payloads repeat.
+#[derive(Eq, PartialEq, Drop)]
+pub struct Field { pub key: u32, pub value: String }
+
+/// Fields whose keys are in the dictionary. A later field has a greater key.
+#[derive(Drop)]
+pub(crate) struct Fields { strings: usize, next: usize }
+
+impl Fields {
+    pub(crate) fn new(strings: usize) -> Self
+        ensures { result ≡ record { strings = strings; next = 0 } }
+    { Fields { strings, next: 0 } }
+
+    fn allows(&self, key: u32) -> bool
+        ensures { result ≡ specs.allows_field self.now key }
+    { self.next <= key as usize && (key as usize) < self.strings }
+}
+
+impl Column for Fields {
+    type Item = Field;
+    ghost format = { specs.field };
+    ghost after = { λ state now. record { strings = state.strings; next = now.key + 1 } };
+
+    fn put(&mut self, item: &Field, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        if !self.allows(item.key) { return refused(BlockError::Invalid); }
+        item.key.put(out)?;
+        item.value.put(out)?;
+        self.next = item.key as usize + 1;
+        Ok(())
+    }
+
+    fn get(&mut self, input: &mut Reader<'_>) -> Result<Field, BlockError> {
+        let key = u32::get(input)?;
+        if !self.allows(key) { return refused(BlockError::Invalid); }
+        let value = String::get(input)?;
+        self.next = key as usize + 1;
+        Ok(Field { key, value })
+    }
+}
+
+/// The payload of each event.
+#[derive(Drop)]
+pub(crate) struct Payloads { strings: usize }
+
+impl Payloads {
+    pub(crate) fn new(strings: usize) -> Self
+        ensures { result ≡ record { strings = strings } }
+    { Payloads { strings } }
+}
+
+impl Column for Payloads {
+    type Item = Vec<Field>;
+    ghost format = { λ state. specs.fields state.strings };
+    ghost after = { λ state _. state };
+
+    fn put(&mut self, item: &Vec<Field>, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        put_listed(Fields::new(self.strings), item, out)
+    }
+
+    fn get(&mut self, input: &mut Reader<'_>) -> Result<Vec<Field>, BlockError> {
+        get_listed(Fields::new(self.strings), input)
+    }
+}
+
+/// What events are sorted by, so that no two are the same.
+#[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Ord, Drop)]
+pub struct EventKey {
+    pub scope: u32,
+    pub kind: u32,
+    pub ts_ms: u64,
+    /// The emitter's id, as in `metrics_ring` and not in the dictionary.
+    pub emitter: u64,
+    pub run: u128,
+    pub seq: u64,
+}
+
+/// The events of a block. Each list has one item for each event.
+#[derive(Eq, PartialEq, Drop)]
+pub struct Events {
+    pub(crate) scopes: Vec<u32>,
+    pub(crate) kinds: Vec<u32>,
+    pub(crate) timestamps: Vec<u64>,
+    pub(crate) emitters: Vec<u64>,
+    pub(crate) runs: Vec<u128>,
+    pub(crate) seqs: Vec<u64>,
+    pub(crate) labels: Vec<Vec<LabelId>>,
+    pub(crate) fields: Vec<Vec<Field>>,
+}
+
+impl Events {
+    pub(crate) fn empty() -> Events {
+        Events {
+            scopes: Vec::new(), kinds: Vec::new(), timestamps: Vec::new(), emitters: Vec::new(),
+            runs: Vec::new(), seqs: Vec::new(), labels: Vec::new(), fields: Vec::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.scopes }
+    { self.scopes.len() }
+
+    fn are_even(&self) -> bool
+        ensures { result ≡ specs.are_even self.now }
+    {
+        let count = self.scopes.len();
+        self.kinds.len() == count && self.timestamps.len() == count && self.emitters.len() == count
+            && self.runs.len() == count && self.seqs.len() == count && self.labels.len() == count && self.fields.len() == count
+    }
+
+    pub fn key(&self, index: usize) -> Option<EventKey>
+        ensures { specs.are_even self.now ≡ true → index < length self.now.scopes → result ≡ Some (specs.event_key self.now index) }
+    {
+        Some(EventKey {
+            scope: *self.scopes.get(index)?,
+            kind: *self.kinds.get(index)?,
+            ts_ms: *self.timestamps.get(index)?,
+            emitter: *self.emitters.get(index)?,
+            run: *self.runs.get(index)?,
+            seq: *self.seqs.get(index)?,
+        })
+    }
+
+    pub fn labels(&self, index: usize) -> Option<&[LabelId]> { Some(self.labels.get(index)?.as_slice()) }
+
+    /// Keys are ids, in order. Values are the source's text.
+    pub fn fields(&self, index: usize) -> Option<&[Field]> { Some(self.fields.get(index)?.as_slice()) }
+
+    /// Whether the lists are of one length and each event's key is greater than the last.
+    pub(crate) fn is_valid(&self) -> bool
+        ensures { result ≡ specs.valid_events self.now }
+    {
+        if !self.are_even() { return false; }
+        for index in 1..self.scopes.len() {
+            let (Some(last), Some(key)) = (self.key(index - 1), self.key(index)) else { return false; };
+            if last.cmp(&key) != std::cmp::Ordering::Less { return false; }
+        }
+        true
+    }
+
+    pub(crate) fn put(&self, strings: usize, start_ms: u64, end_ms: u64, out: &mut Vec<u8>) -> Result<(), BlockError>
+        ensures { Writes (specs.events strings start_ms end_ms) self.now result out.old out.new }
+    {
+        if !self.is_valid() { return refused(BlockError::Invalid); }
+        put_listed(Names::new(strings), &self.scopes, out)?;
+        put_listed(Names::new(strings), &self.kinds, out)?;
+        put_listed(Moments::new(start_ms, end_ms), &self.timestamps, out)?;
+        put_listed(Sequence::new(), &self.emitters, out)?;
+        put_listed(Ids::new(), &self.runs, out)?;
+        put_listed(Sequence::new(), &self.seqs, out)?;
+        put_listed(LabelSets::new(strings), &self.labels, out)?;
+        put_listed(Payloads::new(strings), &self.fields, out)
+    }
+
+    pub(crate) fn get(strings: usize, start_ms: u64, end_ms: u64, input: &mut Reader<'_>) -> Result<Events, BlockError>
+        ensures { Reads (specs.events strings start_ms end_ms) result input.old input.new }
+    {
+        let scopes = get_listed(Names::new(strings), input)?;
+        let kinds = get_listed(Names::new(strings), input)?;
+        let timestamps = get_listed(Moments::new(start_ms, end_ms), input)?;
+        let emitters = get_listed(Sequence::new(), input)?;
+        let runs = get_listed(Ids::new(), input)?;
+        let seqs = get_listed(Sequence::new(), input)?;
+        let labels = get_listed(LabelSets::new(strings), input)?;
+        let fields = get_listed(Payloads::new(strings), input)?;
+        let events = Events { scopes, kinds, timestamps, emitters, runs, seqs, labels, fields };
+        if !events.is_valid() { return refused(BlockError::Invalid); }
+        Ok(events)
+    }
+}

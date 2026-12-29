@@ -53,6 +53,8 @@
               snek
               pkgs.binaryen
               pkgs.nodejs_24
+              # rattle/metrics_block/ffi/zstd.rs links it.
+              pkgs.zstd
             ];
           };
         };

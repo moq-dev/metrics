@@ -1,0 +1,394 @@
+//! Puts a block together from series and events that name things by their text.
+
+use std::marker::Brand;
+use metrics_core::DataQuality;
+use crate::block::Block;
+use crate::chunk::Chunk;
+use crate::dictionary::{DictId, Dictionary, Strings, sorted_strings};
+use crate::error::BlockError;
+use crate::event::{EventKey, Events, Field};
+use crate::index::{Index, Meta};
+use crate::model::{ChunkKey, Codec, EventSpan, Header, LabelId, MAX_PAGE_BYTES, OverflowClass, Page, Posting, Run, ScopeQuality};
+use crate::order::sort;
+use crate::page::{encode_chunks, encode_events};
+use crate::wire::{Wire, refused};
+
+/// A label as its source wrote it.
+#[derive(Eq, PartialEq, Drop)]
+pub struct Label {
+    pub key: String,
+    pub value: String,
+    /// Whether overflow put this value in place of the source's own.
+    pub is_folded: bool,
+}
+
+/// A chunk, and the series that it is of.
+#[derive(Eq, PartialEq, Drop)]
+pub struct Series {
+    pub scope: String,
+    pub class: OverflowClass,
+    pub metric: String,
+    /// In any order. A key can't repeat.
+    pub labels: Vec<Label>,
+    pub chunk: Chunk,
+}
+
+/// Something that happened once.
+#[derive(Eq, PartialEq, Drop)]
+pub struct Event {
+    pub scope: String,
+    pub kind: String,
+    pub ts_ms: u64,
+    /// The id that `metrics_ring` knows the emitter by.
+    pub emitter: u64,
+    pub run: u128,
+    pub seq: u64,
+    pub labels: Vec<Label>,
+    /// Keys and values, in any order. A key can't repeat.
+    pub fields: Vec<(String, String)>,
+}
+
+/// What a block is made from. `build` puts it in order.
+#[derive(Drop)]
+pub struct BlockBuilder {
+    meta: Meta,
+    page_items: u32,
+    series: Vec<Series>,
+    events: Vec<Event>,
+    qualities: Vec<(String, u8)>,
+}
+
+/// A block whose pages are yet to be compressed.
+#[derive(Drop)]
+pub struct Draft {
+    index: Index,
+    pages: Vec<Vec<u8>>,
+}
+
+impl BlockBuilder {
+    /// A page has at most `page_items` events, or gets no more chunks once it has that many samples. It ends
+    /// sooner if it could pass `MAX_PAGE_BYTES`.
+    pub fn new(meta: Meta, page_items: u32) -> BlockBuilder {
+        BlockBuilder { meta, page_items, series: Vec::new(), events: Vec::new(), qualities: Vec::new() }
+    }
+
+    pub fn push_series(&mut self, series: Series) -> Result<(), BlockError> {
+        self.series.try_push(series).map_err(|_| BlockError::Allocation)
+    }
+
+    pub fn push_event(&mut self, event: Event) -> Result<(), BlockError> {
+        self.events.try_push(event).map_err(|_| BlockError::Allocation)
+    }
+
+    /// Marks what a scope went through. Marks on one scope add up.
+    pub fn push_quality(&mut self, scope: String, quality: DataQuality) -> Result<(), BlockError> {
+        self.qualities.try_push((scope, quality.bits())).map_err(|_| BlockError::Allocation)
+    }
+
+    /// Sorts everything, and refuses what a reader would.
+    pub fn build(self) -> Result<Draft, BlockError> {
+        let BlockBuilder { mut meta, page_items, series, events, qualities } = self;
+        sort(&mut meta.import_batch_hashes)?;
+        sort(&mut meta.replaces)?;
+        let strings = strings_of(&series, &events, &qualities)?;
+        let (mut keys, mut marks, mut happened) = ids_counted(&strings, &series, &events, &qualities, strings.len())?;
+        sort(&mut keys)?;
+        sort(&mut happened)?;
+        let qualities = merged_marks(&mut marks)?;
+        let (headers, chunks) = in_order(keys, series)?;
+        let postings = postings_of(&headers)?;
+        let mut pages = Pages { described: Vec::new(), raw: Vec::new() };
+        let spans = event_pages(happened, strings.len(), page_items, &mut pages)?;
+        granules_of(&headers, &chunks, page_items, &mut pages)?;
+        let Pages { described, raw } = pages;
+        let index = Index { meta, strings, qualities, headers, postings, spans, pages: described };
+        // Writing the footer checks all that opening it would. Its length hardly depends on the codec.
+        index.put(&mut Vec::new())?;
+        Ok(Draft { index, pages: raw })
+    }
+}
+
+impl Draft {
+    pub fn index(&self) -> &Index { &self.index }
+
+    /// The pages, to compress each apart from the others.
+    pub fn pages(&self) -> &[Vec<u8>] { &self.pages }
+
+    /// Makes the block of pages that aren't compressed.
+    pub fn seal(self) -> Result<Block, BlockError> {
+        if self.index.meta.codec != Codec::Raw { return refused(BlockError::Unsupported); }
+        self.index.seal(&self.pages)
+    }
+
+    /// Makes the block of pages that the block's codec compressed.
+    pub fn seal_stored(self, pages: Vec<Vec<u8>>) -> Result<Block, BlockError> {
+        let Draft { mut index, pages: raw } = self;
+        if index.meta.codec == Codec::Raw { return refused(BlockError::Unsupported); }
+        if pages.len() != raw.len() { return refused(BlockError::Invalid); }
+        let mut at = 0usize;
+        for page in &mut index.pages {
+            let Some(stored) = pages.get(at) else { return refused(BlockError::Invalid); };
+            *page = Page::of(page.items, page.raw_len as usize, stored)?;
+            at = at.wrapping_add(1);
+        }
+        index.seal(&pages)
+    }
+}
+
+/// The pages so far, and what the footer says of each.
+#[derive(Drop)]
+struct Pages { described: Vec<Page>, raw: Vec<Vec<u8>> }
+
+impl Pages {
+    fn add(&mut self, items: usize, page: Vec<u8>) -> Result<(), BlockError> {
+        let Ok(items) = u32::try_from(items) else { return refused(BlockError::Limit); };
+        self.described.try_push(Page::of(items, page.len(), &page)?).map_err(|_| BlockError::Allocation)?;
+        self.raw.try_push(page).map_err(|_| BlockError::Allocation)
+    }
+}
+
+/// The key of an input and its place, which sorts like the key.
+#[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
+struct Placed { key: ChunkKey, at: usize }
+
+#[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
+struct Mark { scope: u32, bits: u8 }
+
+/// An event whose names are ids. The compiler derives the order, which the key decides.
+#[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
+struct Happened { key: EventKey, labels: Vec<LabelId>, fields: Vec<(u32, String)> }
+
+impl Happened {
+    /// More bytes than it is written in.
+    fn most_bytes(&self) -> u64 {
+        let mut most = 100 + 11 * (self.labels.len() as u64).min(0xffff_ffff);
+        for field in &self.fields { most = most.saturating_add(10).saturating_add(field.1.len() as u64); }
+        most
+    }
+}
+
+fn add<'a>(texts: &mut Vec<&'a str>, text: &'a str) -> Result<(), BlockError> {
+    texts.try_push(text).map_err(|_| BlockError::Allocation)
+}
+
+fn strings_of(series: &[Series], events: &[Event], qualities: &[(String, u8)]) -> Result<Vec<String>, BlockError> {
+    let mut texts: Vec<&str> = Vec::new();
+    for it in series {
+        add(&mut texts, &it.scope)?;
+        add(&mut texts, &it.metric)?;
+        for label in &it.labels { add(&mut texts, &label.key)?; add(&mut texts, &label.value)?; }
+    }
+    for it in events {
+        add(&mut texts, &it.scope)?;
+        add(&mut texts, &it.kind)?;
+        for label in &it.labels { add(&mut texts, &label.key)?; add(&mut texts, &label.value)?; }
+        for field in &it.fields { add(&mut texts, &field.0)?; }
+    }
+    for it in qualities { add(&mut texts, &it.0)?; }
+    sorted_strings(&mut texts)
+}
+
+fn found<K: Strings>(dictionary: Dictionary<'_, K>, text: &str) -> Result<u32, BlockError> {
+    match dictionary.find(text) {
+        None => refused(BlockError::Limit),
+        Some(id) => Ok(id.raw()),
+    }
+}
+
+fn labels_in<K: Strings>(dictionary: Dictionary<'_, K>, labels: &[Label]) -> Result<Vec<LabelId>, BlockError> {
+    let mut ids = Vec::new();
+    for label in labels {
+        let id = LabelId { key: found(dictionary, &label.key)?, value: found(dictionary, &label.value)?, is_folded: label.is_folded };
+        ids.try_push(id).map_err(|_| BlockError::Allocation)?;
+    }
+    sort(&mut ids)?;
+    Ok(ids)
+}
+
+type Ids = (Vec<Placed>, Vec<Mark>, Vec<Happened>);
+
+/// Names the dictionary of this one call, by how many strings it has.
+fn ids_counted(strings: &[String], series: &[Series], events: &[Event], qualities: &[(String, u8)], count: usize) -> Result<Ids, BlockError>
+    requires { count ≡ length strings.now }
+{ ids_of::<Brand>(strings, series, events, qualities) }
+
+fn ids_of<K: Strings>(strings: &[String], series: &[Series], events: &[Event], qualities: &[(String, u8)]) -> Result<Ids, BlockError>
+    requires { length strings.now ≡ K-Strings.count }
+{
+    let dictionary = Dictionary::<K>::new(strings);
+    let mut keys = Vec::new();
+    let mut at = 0usize;
+    for it in series {
+        let Some((first_ms, _)) = it.chunk.span() else { return refused(BlockError::Invalid); };
+        let key = ChunkKey {
+            scope: found(dictionary, &it.scope)?, class: it.class, metric: found(dictionary, &it.metric)?,
+            labels: labels_in(dictionary, &it.labels)?, kind: it.chunk.kind, first_ms,
+        };
+        keys.try_push(Placed { key, at }).map_err(|_| BlockError::Allocation)?;
+        at = at.wrapping_add(1);
+    }
+    let mut marks = Vec::new();
+    for it in qualities {
+        marks.try_push(Mark { scope: found(dictionary, &it.0)?, bits: it.1 }).map_err(|_| BlockError::Allocation)?;
+    }
+    let mut happened = Vec::new();
+    for it in events {
+        let key = EventKey {
+            scope: found(dictionary, &it.scope)?, kind: found(dictionary, &it.kind)?, ts_ms: it.ts_ms,
+            emitter: it.emitter, run: it.run, seq: it.seq,
+        };
+        let mut fields = Vec::new();
+        for field in &it.fields {
+            fields.try_push((found(dictionary, &field.0)?, crate::dictionary::copy_text(&field.1)?)).map_err(|_| BlockError::Allocation)?;
+        }
+        sort(&mut fields)?;
+        happened.try_push(Happened { key, labels: labels_in(dictionary, &it.labels)?, fields }).map_err(|_| BlockError::Allocation)?;
+    }
+    Ok((keys, marks, happened))
+}
+
+fn merged_marks(marks: &mut Vec<Mark>) -> Result<Vec<ScopeQuality>, BlockError> {
+    sort(marks)?;
+    let mut merged: Vec<ScopeQuality> = Vec::new();
+    for mark in marks.iter() {
+        if mark.bits == 0 { continue; }
+        if let Some(last) = merged.last_mut() {
+            if last.scope == mark.scope { last.bits |= mark.bits; continue; }
+        }
+        merged.try_push(ScopeQuality { scope: mark.scope, bits: mark.bits }).map_err(|_| BlockError::Allocation)?;
+    }
+    Ok(merged)
+}
+
+fn in_order(keys: Vec<Placed>, series: Vec<Series>) -> Result<(Vec<Header>, Vec<Chunk>), BlockError> {
+    let mut waiting: Vec<Option<Chunk>> = Vec::new();
+    for it in series { waiting.try_push(Some(it.chunk)).map_err(|_| BlockError::Allocation)?; }
+    let mut headers: Vec<Header> = Vec::new();
+    let mut chunks = Vec::new();
+    for placed in keys {
+        let Some(slot) = waiting.get_mut(placed.at) else { return refused(BlockError::Invalid); };
+        let Some(chunk) = slot.take() else { return refused(BlockError::Invalid); };
+        let Some((_, last_ms)) = chunk.span() else { return refused(BlockError::Invalid); };
+        let Ok(samples) = u32::try_from(chunk.timestamps.len()) else { return refused(BlockError::Limit); };
+        let key = placed.key;
+        if let Some(last) = headers.last() {
+            if same_series(&last.key, &key) && last.last_ms >= key.first_ms { return refused(BlockError::NonCanonical); }
+        }
+        headers.try_push(Header { key, last_ms, samples }).map_err(|_| BlockError::Allocation)?;
+        chunks.try_push(chunk).map_err(|_| BlockError::Allocation)?;
+    }
+    Ok((headers, chunks))
+}
+
+fn same_series(a: &ChunkKey, b: &ChunkKey) -> bool {
+    a.scope == b.scope && a.class == b.class && a.metric == b.metric && a.labels == b.labels && a.kind == b.kind
+}
+
+fn postings_of(headers: &[Header]) -> Result<Vec<Posting>, BlockError> {
+    let mut having: Vec<(LabelId, u32)> = Vec::new();
+    let mut at = 0u64;
+    for header in headers {
+        let Ok(chunk) = u32::try_from(at) else { return refused(BlockError::Limit); };
+        for label in &header.key.labels { having.try_push((*label, chunk)).map_err(|_| BlockError::Allocation)?; }
+        at = at.wrapping_add(1);
+    }
+    sort(&mut having)?;
+    let mut postings: Vec<Posting> = Vec::new();
+    for (label, chunk) in having.iter() {
+        if let Some(last) = postings.last_mut() {
+            if last.label == *label { extend_runs(&mut last.runs, *chunk)?; continue; }
+        }
+        let mut runs = Vec::new();
+        extend_runs(&mut runs, *chunk)?;
+        postings.try_push(Posting { label: *label, runs }).map_err(|_| BlockError::Allocation)?;
+    }
+    Ok(postings)
+}
+
+fn extend_runs(runs: &mut Vec<Run>, chunk: u32) -> Result<(), BlockError> {
+    if let Some(last) = runs.last_mut() {
+        if last.start.checked_add(last.len) == Some(chunk) {
+            last.len = last.len.wrapping_add(1);
+            return Ok(());
+        }
+    }
+    runs.try_push(Run { start: chunk, len: 1 }).map_err(|_| BlockError::Allocation)
+}
+
+/// Cuts events into pages, and writes each. Gives what each has.
+fn event_pages(happened: Vec<Happened>, strings: usize, budget: u32, pages: &mut Pages) -> Result<Vec<EventSpan>, BlockError> {
+    let mut spans = Vec::new();
+    let mut events = Events::empty();
+    let mut bytes = 0u64;
+    for it in happened {
+        let more = it.most_bytes();
+        if events.len() != 0 && (events.len() as u64 >= budget as u64 || bytes.saturating_add(more) > MAX_PAGE_BYTES as u64) {
+            add_events(&events, strings, &mut spans, pages)?;
+            events = Events::empty();
+            bytes = 0;
+        }
+        push_event(&mut events, it)?;
+        bytes = bytes.saturating_add(more);
+    }
+    if events.len() != 0 { add_events(&events, strings, &mut spans, pages)?; }
+    Ok(spans)
+}
+
+fn push_event(events: &mut Events, it: Happened) -> Result<(), BlockError> {
+    let Happened { key, labels, fields } = it;
+    events.scopes.try_push(key.scope).map_err(|_| BlockError::Allocation)?;
+    events.kinds.try_push(key.kind).map_err(|_| BlockError::Allocation)?;
+    events.timestamps.try_push(key.ts_ms).map_err(|_| BlockError::Allocation)?;
+    events.emitters.try_push(key.emitter).map_err(|_| BlockError::Allocation)?;
+    events.runs.try_push(key.run).map_err(|_| BlockError::Allocation)?;
+    events.seqs.try_push(key.seq).map_err(|_| BlockError::Allocation)?;
+    events.labels.try_push(labels).map_err(|_| BlockError::Allocation)?;
+    let mut payload = Vec::new();
+    for (key, value) in fields { payload.try_push(Field { key, value }).map_err(|_| BlockError::Allocation)?; }
+    events.fields.try_push(payload).map_err(|_| BlockError::Allocation)
+}
+
+fn add_events(events: &Events, strings: usize, spans: &mut Vec<EventSpan>, pages: &mut Pages) -> Result<(), BlockError> {
+    let (Some(first), Some(last)) = (events.scopes.first(), events.scopes.last()) else { return refused(BlockError::Invalid); };
+    let mut start_ms = u64::MAX;
+    let mut end_ms = 0u64;
+    for ts_ms in &events.timestamps {
+        start_ms = start_ms.min(*ts_ms);
+        end_ms = end_ms.max(ts_ms.saturating_add(1));
+    }
+    let span = EventSpan { first_scope: *first, last_scope: *last, start_ms, end_ms };
+    pages.add(events.len(), encode_events(strings, &span, events)?)?;
+    spans.try_push(span).map_err(|_| BlockError::Allocation)
+}
+
+/// Cuts the chunks into granules, and writes each.
+fn granules_of(headers: &[Header], chunks: &[Chunk], budget: u32, pages: &mut Pages) -> Result<(), BlockError> {
+    let mut headers = headers;
+    let mut chunks = chunks;
+    while !headers.is_empty() {
+        let len = granule_len(chunks, budget);
+        let Some((some_headers, more_headers)) = headers.split_at_checked(len) else { return refused(BlockError::Invalid); };
+        let Some((some_chunks, more_chunks)) = chunks.split_at_checked(len) else { return refused(BlockError::Invalid); };
+        pages.add(len, encode_chunks(some_headers, some_chunks)?)?;
+        headers = more_headers;
+        chunks = more_chunks;
+    }
+    Ok(())
+}
+
+/// How many chunks the next granule has, which is at least one.
+fn granule_len(chunks: &[Chunk], budget: u32) -> usize
+    ensures { 1 ≤ result }
+{
+    let mut samples = 0u64;
+    let mut bytes = 0u64;
+    let mut len = 0usize;
+    for chunk in chunks {
+        bytes = bytes.saturating_add(chunk.most_bytes());
+        if len != 0 && bytes > MAX_PAGE_BYTES as u64 { return len; }
+        len = len.saturating_add(1);
+        samples = samples.saturating_add(chunk.timestamps.len() as u64);
+        if samples >= budget as u64 { return len; }
+    }
+    if len == 0 { 1 } else { len }
+}

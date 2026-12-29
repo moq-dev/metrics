@@ -1,0 +1,52 @@
+-- A format is a type's reference decoder. The code that writes a value and the code that reads it are
+-- both held to it, in the manner of the encoding that Rattle's own compiler stores its files in.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌
+from RattleGenerated.Prelude use Err, Ok, Result
+from Rattle.metrics_block.types use error-BlockError as BlockError, Allocation
+from native.List use drop, length, take
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, map, none, some
+from std.Path use ◌≡◌
+
+abbrev pub and_then : {A B : Type 0} → (A → Option B) → Option A → Option B
+and_then _ none = none
+and_then next (some value) = next value
+
+abbrev pub result_ok : {A E : Type 0} → Result A E → Option A
+result_ok (Ok value) = some value
+result_ok (Err _) = none
+
+pub record Format (A : Type 0) : Type 0 where
+  -- The value at the front of the bytes, and the bytes after it.
+  pub read : List ℕ → Option (A × List ℕ)
+
+unfoldable pub return : {A : Type 0} → A → Format A
+return value = record { read = λ input. some (value, input) }
+
+unfoldable pub fail : {A : Type 0} → Format A
+fail = record { read = λ _. none }
+
+infixl 1 ◌>>=◌
+unfoldable pub ◌>>=◌ : {A B : Type 0} → Format A → (A → Format B) → Format B
+◌>>=◌ first next = record {
+  read = λ input. and_then (λ (value, rest). (next value).read rest) (first.read input);
+}
+
+-- A reader gives the format's answer and leaves the rest of the bytes, unless the allocator refused.
+abbrev pub Reads : {A : Type 0} → Format A → Result A BlockError → (input rest : List ℕ) → Type 0
+Reads format result input rest =
+    (result ≡ Err Allocation) ⊎ (format.read input ≡ map (λ value. (value, rest)) (result_ok result))
+
+abbrev pub StartsWith : (file front : List ℕ) → Type 0
+StartsWith file front = take (length front) file ≡ front
+
+-- A writer that succeeds adds bytes that the format reads back, whatever follows them.
+pub record Writes {A : Type 0} (format : Format A) (value : A) (result : Result Unit BlockError) (old new : List ℕ) : Type 0 where
+  pub appends : result ≡ Ok tt → (file : List ℕ) → StartsWith file new → StartsWith file old
+  pub reads_back : result ≡ Ok tt → (file : List ℕ) → StartsWith file new
+      → format.read (drop (length old) file) ≡ some (value, drop (length new) file)
+
+-- A function that fails exactly where its spec has no answer, unless the allocator refused.
+abbrev pub Gives : {A : Type 0} → Result A BlockError → Option A → Type 0
+Gives result answer = (result ≡ Err Allocation) ⊎ (result_ok result ≡ answer)

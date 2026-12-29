@@ -1,0 +1,204 @@
+//! What Rattle's interpreter and every translation answer to the same bytes.
+
+use std::num::MaybeNan;
+use metrics_core::{DataQuality, Finite, NonNegativeFinite};
+use metrics_sketch::exp::{Bounds, BucketRun, ExpHistogram};
+use metrics_sketch::mapping::{BucketLimit, Scale};
+use crate::block::{Block, verify};
+use crate::build::{BlockBuilder, Draft, Event, Label, Series};
+use crate::chunk::{Chunk, Latest, StoredHistogram, Total, Values};
+use crate::dictionary::copy_text;
+use crate::error::BlockError;
+use crate::index::{Index, Meta};
+use crate::model::{BlockHash, Codec, CursorSpan, Header, OverflowClass, Resolution, SeriesKind};
+use crate::page::{decode_chunks, encode_chunks};
+use crate::select::Query;
+
+ghost { from Rattle.metrics_block.specs.Format use Gives };
+
+fn error_code(error: BlockError) -> u64 {
+    match error {
+        BlockError::Invalid => 1,
+        BlockError::Truncated => 2,
+        BlockError::Unsupported => 3,
+        BlockError::Limit => 4,
+        BlockError::Allocation => 5,
+        BlockError::NonCanonical => 6,
+        BlockError::Overflow => 7,
+        BlockError::Checksum => 8,
+    }
+}
+
+/// Seals a block and opens it. `None` means that sealing refused. Once it succeeds, only the allocator can keep the
+/// footer from reading back the same.
+pub fn reopened(index: &Index, pages: &[Vec<u8>]) -> Option<Result<Index, BlockError>>
+    ensures inverse {
+        (opened : _) → result ≡ Some opened → (opened ≡ Ok index.now) ⊎ (opened ≡ Err types.error-BlockError.Allocation)
+    }
+{
+    let block = index.seal(pages).ok()?;
+    Some(Index::open(&block.bytes, block.bytes.len() as u64))
+}
+
+/// Writes the chunks of a granule and reads them. `None` means that writing refused. Once it succeeds, only the
+/// allocator can keep them from reading back the same.
+pub fn reread(headers: &[Header], chunks: &[Chunk]) -> Option<Result<Vec<Chunk>, BlockError>>
+    ensures inverse {
+        (read : _) → result ≡ Some read → (read ≡ Ok chunks.now) ⊎ (read ≡ Err types.error-BlockError.Allocation)
+    }
+{
+    let page = encode_chunks(headers, chunks).ok()?;
+    Some(decode_chunks(headers, &page))
+}
+
+fn vec_of<T: Copy + Drop>(items: &[T]) -> Result<Vec<T>, BlockError> {
+    let mut copy = Vec::new();
+    copy.try_extend_from_copies(items).map_err(|_| BlockError::Allocation)?;
+    Ok(copy)
+}
+
+fn finite(value: f64) -> Result<Finite, BlockError> { Finite::new(MaybeNan::new(value)).ok_or(BlockError::Invalid) }
+
+fn positive(value: f64) -> Result<NonNegativeFinite, BlockError> {
+    NonNegativeFinite::new(MaybeNan::new(value)).ok_or(BlockError::Invalid)
+}
+
+fn label(key: &str, value: &str, is_folded: bool) -> Result<Label, BlockError> {
+    Ok(Label { key: copy_text(key)?, value: copy_text(value)?, is_folded })
+}
+
+fn histogram(count: u64) -> Result<StoredHistogram, BlockError> {
+    let runs = [BucketRun { offset: -3, count }, BucketRun { offset: 5, count: 2 }];
+    let made = ExpHistogram::from_runs(
+        Scale::new(2).map_err(|_| BlockError::Invalid)?, BucketLimit::new(160).map_err(|_| BlockError::Invalid)?,
+        positive(0.0)?, 1, &runs, &[], count.checked_add(3).ok_or(BlockError::Overflow)?, finite(12.5)?,
+        Some(Bounds::new(finite(0.0)?, finite(2.5)?).map_err(|_| BlockError::Invalid)?),
+    ).map_err(|_| BlockError::Invalid)?;
+    StoredHistogram::of(&made)
+}
+
+fn series(scope: &str, class: OverflowClass, metric: &str, region: &str, is_folded: bool, chunk: Chunk) -> Result<Series, BlockError> {
+    let mut labels = Vec::new();
+    labels.try_push(label("region", region, is_folded)?).map_err(|_| BlockError::Allocation)?;
+    labels.try_push(label("protocol", "moq", false)?).map_err(|_| BlockError::Allocation)?;
+    Ok(Series { scope: copy_text(scope)?, class, metric: copy_text(metric)?, labels, chunk })
+}
+
+const TIMES: [u64; 3] = [1_700_000_000_000, 1_700_000_001_000, 1_700_000_002_001];
+
+/// One of each kind of series, and events, out of order.
+pub fn golden_draft() -> Result<Draft, BlockError> {
+    let mut spans = Vec::new();
+    spans.try_push(CursorSpan { ring_epoch: 7, min_cursor: 1, max_cursor: 9 }).map_err(|_| BlockError::Allocation)?;
+    spans.try_push(CursorSpan { ring_epoch: 7, min_cursor: 12, max_cursor: 12 }).map_err(|_| BlockError::Allocation)?;
+    let meta = Meta {
+        resolution: Resolution::Raw, codec: Codec::Raw, start_ms: 1_700_000_000_000, end_ms: 1_700_000_060_000,
+        cursor_spans: spans, import_batch_hashes: vec_of(&[BlockHash { high: 9, low: 1 }, BlockHash { high: 3, low: 2 }])?,
+        replaces: Vec::new(),
+    };
+    let mut builder = BlockBuilder::new(meta, 6);
+    let starts = [Some(1_699_999_999_000), None, None];
+    let latest = Latest { total: Total::Integer(9_007_199_254_740_993), start_ms: None, ts_ms: 1_700_000_002_001 };
+    let requests = Chunk::new(SeriesKind::CumulativeInt, vec_of(&TIMES)?, vec_of(&starts)?, Values::Integers(vec_of(&[5, 0, u64::MAX])?), vec_of(&[1_700_000_003_000])?, Some(latest))?;
+    builder.push_series(series("tenant/b", OverflowClass::Exact, "requests", "us-iad", false, requests)?)?;
+    let ratio = Chunk::new(SeriesKind::CounterFloat, vec_of(&TIMES)?, vec_of(&starts)?, Values::positives(vec_of(&[positive(0.1)?, positive(1e300)?, positive(0.0)?])?)?, Vec::new(), None)?;
+    builder.push_series(series("tenant/b", OverflowClass::OverflowDetail, "ratio", "__other__", true, ratio)?)?;
+    let load = Chunk::new(SeriesKind::GaugeFloat, vec_of(&TIMES)?, Vec::new(), Values::reals(vec_of(&[finite(12.5)?, finite(-0.25)?, finite(12.75)?])?)?, Vec::new(), None)?;
+    builder.push_series(series("tenant", OverflowClass::Exact, "load", "__other__", false, load)?)?;
+    let noise = Chunk::new(SeriesKind::GaugeFloat, vec_of(&TIMES)?, Vec::new(), Values::reals(vec_of(&[finite(0.1234567890123)?, finite(-0.0)?, finite(-1e-300)?])?)?, Vec::new(), None)?;
+    builder.push_series(series("tenant-c", OverflowClass::Exact, "load", "us-iad", false, noise)?)?;
+    let depth = Chunk::new(SeriesKind::GaugeInt, vec_of(&TIMES)?, Vec::new(), Values::Signed(vec_of(&[i64::MIN, 0, i64::MAX])?), Vec::new(), None)?;
+    builder.push_series(series("tenant/a", OverflowClass::Exact, "depth", "us-iad", false, depth)?)?;
+    let mut increases = Vec::new();
+    for count in 1..=3u64 { increases.try_push(histogram(count)?).map_err(|_| BlockError::Allocation)?; }
+    let total = Latest { total: Total::Histogram(histogram(40)?), start_ms: Some(1), ts_ms: 1_700_000_002_001 };
+    let latency = Chunk::new(SeriesKind::CumulativeHistogram, vec_of(&TIMES)?, vec_of(&starts)?, Values::Histograms(increases), Vec::new(), Some(total))?;
+    builder.push_series(series("tenant/a", OverflowClass::OverflowCatchAll, "latency", "eu", false, latency)?)?;
+    for seq in [2u64, 1] {
+        let mut labels = Vec::new();
+        labels.try_push(label("region", "eu", false)?).map_err(|_| BlockError::Allocation)?;
+        let mut fields = Vec::new();
+        fields.try_push((copy_text("track")?, copy_text("video")?)).map_err(|_| BlockError::Allocation)?;
+        fields.try_push((copy_text("reason")?, copy_text("")?)).map_err(|_| BlockError::Allocation)?;
+        builder.push_event(Event {
+            scope: copy_text("tenant/a")?, kind: copy_text("session.end")?, ts_ms: 1_700_000_000_005, emitter: u64::MAX,
+            run: 0x0303_0303_0303_0303_0303_0303_0303_0303, seq, labels, fields,
+        })?;
+    }
+    builder.push_quality(copy_text("tenant/a")?, DataQuality::overflow_folded())?;
+    builder.push_quality(copy_text("tenant/a")?, DataQuality::late_or_lagged())?;
+    builder.build()
+}
+
+pub fn golden_block() -> Result<Block, BlockError> { golden_draft()?.seal() }
+
+/// Reads everything in a block. Gives how many samples and events it has.
+pub fn read_all(block: &[u8]) -> Result<u64, BlockError> {
+    let index = Index::open(block, block.len() as u64)?;
+    let mut count = 0u64;
+    for at in 0..index.pages().len() {
+        let page = index.stored(at, block)?;
+        if at < index.event_spans().len() { count = count.wrapping_add(index.events(at, page)?.len() as u64); continue; }
+        for chunk in index.chunks(at, page)? { count = count.wrapping_add(chunk.timestamps().len() as u64); }
+    }
+    verify(block)?;
+    Ok(count)
+}
+
+fn selected(index: &Index, scope: &str, is_recursive: bool, region: &str, is_folded: bool) -> Result<u64, BlockError> {
+    let mut labels = Vec::new();
+    labels.try_push(label("region", region, is_folded)?).map_err(|_| BlockError::Allocation)?;
+    let query = Query { scope: Some(copy_text(scope)?), is_recursive, class: None, metric: None, labels, start_ms: 0, end_ms: u64::MAX };
+    let chosen = index.select(query)?;
+    let mut bits = 0u64;
+    let mut at = 0usize;
+    for _ in index.headers() {
+        if chosen.has(at) { bits |= 1u64 << (at % 64) as u32; }
+        at = at.wrapping_add(1);
+    }
+    Ok(bits)
+}
+
+/// 0 unless the golden block keeps what went into it. Otherwise the start of its hash.
+fn golden() -> Result<u64, BlockError> {
+    let draft = golden_draft()?;
+    let index = draft.index();
+    match reopened(index, draft.pages()) {
+        Some(Ok(opened)) => if opened != *index { return Ok(0); },
+        _ => return Ok(0),
+    }
+    let mut at = 0usize;
+    for page in draft.pages() {
+        if let Some(headers) = index.page_headers(at) {
+            let chunks = decode_chunks(headers, page)?;
+            match reread(headers, &chunks) {
+                Some(Ok(again)) => if again != chunks { return Ok(0); },
+                _ => return Ok(0),
+            }
+        }
+        at = at.wrapping_add(1);
+    }
+    // In order: tenant, tenant-c, tenant/a (two), tenant/b (two).
+    if selected(index, "tenant", false, "__other__", false)? != 0b1 { return Ok(0); }
+    if selected(index, "tenant", true, "us-iad", false)? != 0b10100 { return Ok(0); }
+    if selected(index, "tenant", true, "__other__", true)? != 0b100000 { return Ok(0); }
+    if selected(index, "tenant/", true, "eu", false)? != 0 { return Ok(0); }
+    let block = draft.seal()?;
+    if read_all(&block.bytes)? != 20 { return Ok(0); }
+    Ok((block.hash.high >> 64) as u64)
+}
+
+/// What the golden block comes to. The input doesn't matter.
+pub fn golden_case(_data: &[u8]) -> u64 {
+    match golden() { Ok(code) => code, Err(error) => error_code(error) }
+}
+
+/// How any bytes read as a block.
+pub fn hostile_case(data: &[u8]) -> u64 {
+    match read_all(data) { Ok(count) => 0x100 | count, Err(error) => error_code(error) }
+}
+
+/// How any bytes read as the page of one chunk, which no checksum guards.
+pub fn page_case(data: &[u8]) -> u64 {
+    match decode_chunks(&[], data) { Ok(chunks) => 0x100 | chunks.len() as u64, Err(error) => error_code(error) }
+}

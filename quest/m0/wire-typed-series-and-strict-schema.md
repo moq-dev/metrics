@@ -35,7 +35,7 @@ Decided 2026-12-28 (afk, /quest-afk):
 ## Related
 
 - [Reshape metrics_ring with pooled overflow, string interning, unified histograms, and O(1) live hooks](/quest/m1/ring-reshape-and-live-hooks.md) - ingests typed v4 `SeriesGroup`s directly
-- [Immutable columnar block codec and per-block bitmap postings (metrics_block)](/quest/m2/block-codec-and-index.md) - aligns Tier 2 columnar series typing with `SeriesKind`
+- [Immutable columnar blocks (metrics_block)](/rattle/metrics_block/README.md) - aligns Tier 2 columnar series typing with `SeriesKind`
 
 ## Hosts
 

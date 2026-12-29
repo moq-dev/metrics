@@ -1,0 +1,188 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
+import { load } from "../.tmp/crates/metrics_block/wasm32/index.mjs";
+
+const TRAILER = 44;
+const START = 1_700_000_000_000n;
+const cases = readFileSync(new URL("../rattle/metrics_block/mir/cases.txt", import.meta.url), "utf8")
+	.trim().split("\n").map((line) => line.split(" "));
+const fromHex = (hex) => new Uint8Array(Buffer.from(hex, "hex"));
+// The block that Rust writes too, whose 18 samples and 2 events all read back.
+const golden = fromHex(cases.find(([name, , answer]) => name === "hostile_case" && answer === "276")[1]);
+
+const api = await load();
+const { metrics_block: own, types } = api;
+
+const inner = (value) => {
+	const { tag, fields } = api.split(value);
+	return { tag, field: fields[0] ?? null };
+};
+/** What a `Result` holds, or the name of its error. */
+const result = (value) => {
+	const { tag, field } = inner(value);
+	return tag === "Ok" ? field : { error: api.split(field).tag };
+};
+const option = (value) => {
+	const { tag, field } = inner(value);
+	return tag === "Some" ? field : null;
+};
+const some = (type, value) => types[`Option_${type}`].make(...(value === null ? ["None", {}] : ["Some", { _0: value }]));
+const lend = (bytes) => api.copy(bytes);
+const string = (text) => types.String.make(text);
+const number = (value) => (value === null ? null : api.metrics_core.Finite.get(value));
+const labels = (all) => types.Vec_metrics_block_build_Label.make(
+	all.map(([key, value, is_folded]) => own.Label.make({ key: string(key), value: string(value), is_folded })));
+
+const open = (tail, total) => result(own.Index.open(lend(tail), BigInt(total)));
+const text = (index, id) => types.str.split(option(own.Index.text(index, id)));
+const fields = (type, value) => own[type].split(value).fields;
+
+/** The decompressed bytes of a page. */
+const raw = (index, at, block) => {
+	const stored = types.Slice_u8.split(result(own.Index.stored(index, BigInt(at), lend(block)))).slice();
+	if (own.Codec.split(own.Index.codec(index)).tag === "Raw") return stored;
+	const { raw_len } = fields("Page", option(own.Index.page(index, BigInt(at))));
+	return new Uint8Array(zstdDecompressSync(stored, { maxOutputLength: raw_len }));
+};
+
+const bins = (histogram) => {
+	const { ExpHistogram, BucketRun } = api.metrics_sketch;
+	const run = (value) => {
+		const { offset, count } = BucketRun.split(option(value)).fields;
+		return [offset, count];
+	};
+	const side = (name) => Array.from({ length: Number(ExpHistogram[`${name}_len`](histogram)) },
+		(_, at) => run(ExpHistogram[`${name}_run`](histogram, BigInt(at))));
+	return { count: ExpHistogram.count(histogram), sum: number(ExpHistogram.sum(histogram)), positive: side("positive") };
+};
+
+/** A series with its samples, or why they can't be read. */
+const read = (index, block) => {
+	const chunks = [];
+	for (let at = own.Index.event_page_count(index); at < own.Index.page_count(index); at++) {
+		chunks.push(...types.Vec_metrics_block_chunk_Chunk.split(result(own.Index.chunks(index, at, lend(raw(index, at, block))))));
+	}
+	return chunks.map((chunk, at) => {
+		const info = fields("ChunkInfo", option(own.Index.chunk_info(index, BigInt(at))));
+		const kind = own.SeriesKind.split(info.kind).tag;
+		const named = Array.from({ length: Number(info.labels) }, (_, n) => {
+			const label = fields("LabelId", option(own.Index.chunk_label(index, BigInt(at), BigInt(n))));
+			return [text(index, label.key), text(index, label.value), label.is_folded];
+		});
+		const value = (n) => {
+			if (kind.endsWith("Histogram")) return bins(option(result(own.Chunk.histogram(chunk, n))));
+			if (kind.endsWith("Float")) return number(option(own.Chunk.real(chunk, n)));
+			return option(kind === "GaugeInt" ? own.Chunk.signed(chunk, n) : own.Chunk.integer(chunk, n));
+		};
+		const timestamps = [...types.Slice_u64.split(own.Chunk.timestamps(chunk))];
+		return {
+			scope: text(index, info.scope),
+			class: own.OverflowClass.split(info.class).tag,
+			metric: text(index, info.metric),
+			kind,
+			labels: named,
+			timestamps,
+			starts: timestamps.map((_, n) => option(own.Chunk.start_ms(chunk, BigInt(n)))),
+			values: timestamps.map((_, n) => value(BigInt(n))),
+			ends: [...types.Slice_u64.split(own.Chunk.ends(chunk))],
+		};
+	});
+};
+
+const select = (index, scope, is_recursive, wanted, end_ms = 2n ** 64n - 1n) => {
+	const chosen = result(own.Index.select(index, own.Query.make({
+		scope: some("String", scope === null ? null : string(scope)), is_recursive,
+		class: some("metrics_block_model_OverflowClass", null), metric: some("String", null),
+		labels: labels(wanted), start_ms: 0n, end_ms,
+	})));
+	const found = [];
+	for (let at = option(own.Selection.next(chosen, 0n)); at !== null; at = option(own.Selection.next(chosen, at + 1n))) found.push(Number(at));
+	return found;
+};
+
+api.arena(() => {
+	for (const [name, hex, answer] of cases) assert.equal(own[name](lend(fromHex(hex))), BigInt(answer), `${name} ${hex.slice(0, 40)}`);
+	const { bytes, hash } = fields("Block", result(own.golden_block()));
+	assert.deepEqual(new Uint8Array(types.Vec_u8.split(bytes)), golden, "wasm32 and Rust write the same block");
+	assert.deepEqual(fields("BlockHash", result(own.verify(lend(golden)))), fields("BlockHash", hash));
+});
+
+api.arena(() => {
+	const { footer_len } = fields("Trailer", result(own.Trailer.read(lend(golden.slice(-TRAILER)))));
+	assert.deepEqual(open(golden.slice(-TRAILER - footer_len + 1), golden.length), { error: "Truncated" });
+	const index = open(golden.slice(-TRAILER - footer_len), golden.length);
+	const timestamps = [START, START + 1000n, START + 2001n];
+	const moq = ["protocol", "moq", false];
+	const gauge = { class: "Exact", timestamps, starts: [null, null, null], ends: [] };
+	const counter = { ...gauge, starts: [START - 1000n, null, null] };
+	const bin = (count) => ({ count: count + 3n, sum: 12.5, positive: [[-3, count], [5, 2n]] });
+	assert.deepEqual(read(index, golden), [
+		{ ...gauge, scope: "tenant", metric: "load", kind: "GaugeFloat", labels: [moq, ["region", "__other__", false]], values: [12.5, -0.25, 12.75] },
+		{ ...gauge, scope: "tenant-c", metric: "load", kind: "GaugeFloat", labels: [moq, ["region", "us-iad", false]], values: [0.1234567890123, -0, -1e-300] },
+		{ ...gauge, scope: "tenant/a", metric: "depth", kind: "GaugeInt", labels: [moq, ["region", "us-iad", false]], values: [-(2n ** 63n), 0n, 2n ** 63n - 1n] },
+		{ ...counter, scope: "tenant/a", class: "OverflowCatchAll", metric: "latency", kind: "CumulativeHistogram", labels: [moq, ["region", "eu", false]], values: [bin(1n), bin(2n), bin(3n)] },
+		{ ...counter, scope: "tenant/b", metric: "requests", kind: "CumulativeInt", labels: [moq, ["region", "us-iad", false]], values: [5n, 0n, 2n ** 64n - 1n], ends: [START + 3000n] },
+		{ ...counter, scope: "tenant/b", class: "OverflowDetail", metric: "ratio", kind: "CounterFloat", labels: [moq, ["region", "__other__", true]], values: [0.1, 1e300, 0] },
+	]);
+	// A folded value isn't the literal text that it looks like.
+	assert.deepEqual(select(index, "tenant", true, [["region", "__other__", true]]), [5]);
+	assert.deepEqual(select(index, "tenant", true, [["region", "__other__", false]]), [0]);
+	assert.deepEqual(select(index, "tenant", true, [["region", "us-iad", false], ["protocol", "moq", false]]), [2, 4]);
+	assert.deepEqual(select(index, null, false, []), [0, 1, 2, 3, 4, 5]);
+	assert.deepEqual(select(index, null, false, [], START), []);
+
+	assert.equal(own.Index.event_page_count(index), 1n);
+	const near = (scope, end_ms) => own.Selection.count(result(own.Index.select_events(index, some("String", string(scope)), true, START, end_ms)));
+	assert.deepEqual([near("tenant", START + 6n), near("tenant", START + 5n), near("tenant-c", START + 6n)], [1n, 0n, 0n]);
+	const events = result(own.Index.events(index, 0n, lend(raw(index, 0, golden))));
+	assert.equal(own.Events.len(events), 2n);
+	const keys = [0n, 1n].map((at) => fields("EventKey", option(own.Events.key(events, at))));
+	assert.deepEqual(keys.map((key) => [key.emitter, key.seq]), [[2n ** 64n - 1n, 1n], [2n ** 64n - 1n, 2n]]);
+	const field = types.Tuple_u32_str.split(option(own.Events.field(events, 0n, 1n))).fields;
+	assert.deepEqual([text(index, field._0), types.str.split(field._1)], ["track", "video"]);
+});
+
+// A block that JavaScript builds and compresses.
+api.arena(() => {
+	const none = (type) => types[`Vec_metrics_block_model_${type}`].make([]);
+	const meta = own.Meta.make({
+		resolution: own.Resolution.make("OneMinute", {}), codec: own.Codec.make("Zstd", {}), start_ms: START, end_ms: START + 10n ** 9n,
+		cursor_spans: none("CursorSpan"), import_batch_hashes: none("BlockHash"), replaces: none("BlockHash"),
+	});
+	const builder = own.BlockBuilder.new(meta, 100);
+	const timestamps = Array.from({ length: 600 }, (_, at) => START + 1000n * BigInt(at));
+	const gauge = (at) => timestamps.map((_, n) => 20n - BigInt((n * at) % 7));
+	for (const at of [3, 1, 2]) {
+		const chunk = result(own.Chunk.new(own.SeriesKind.make("GaugeInt", {}), types.Vec_u64.make(timestamps), types.Vec_Option_u64.make([]),
+			own.Values.make("Signed", { _0: types.Vec_i64.make(gauge(at)) }), types.Vec_u64.make([]), some("metrics_block_chunk_Latest", null)));
+		const series = own.Series.make({
+			scope: string(`fleet/${at}`), class: own.OverflowClass.make("Exact", {}), metric: string("depth"), labels: labels([["host", `é${at}`, false]]), chunk,
+		});
+		assert.equal(result(own.BlockBuilder.push_series(builder, series)), null);
+	}
+	const draft = result(own.BlockBuilder.build(builder));
+	const compress = (bytes) => types.Vec_u8.make(zstdCompressSync(types.Slice_u8.split(bytes)));
+	const pages = [0n, 1n, 2n].map((at) => compress(option(own.Draft.page(draft, at))));
+	assert.equal(option(own.Draft.page(draft, 3n)), null);
+	const sealed = result(own.Draft.seal_stored(draft, types.Vec_Vec_u8.make(pages)));
+	const block = new Uint8Array(types.Vec_u8.split(fields("Block", sealed).bytes));
+	const got = read(open(block, block.length), block);
+	assert.deepEqual(got.map((it) => [it.scope, it.labels[0][1]]), [["fleet/1", "é1"], ["fleet/2", "é2"], ["fleet/3", "é3"]]);
+	got.forEach((it, at) => {
+		assert.deepEqual(it.timestamps, timestamps);
+		assert.deepEqual(it.values, gauge(at + 1));
+	});
+	assert.ok(block.length < 1500, `${block.length} bytes for 1,800 samples`);
+});
+
+for (let at = 0; at < golden.length; at++) {
+	api.arena(() => {
+		assert.ok("error" in open(golden.slice(0, at), at), `cut at ${at}`);
+		const flipped = golden.slice();
+		flipped[at] ^= 0x41;
+		assert.ok("error" in result(own.verify(lend(flipped))), `byte ${at}`);
+	});
+}
+
+console.log("metrics_block wasm32 contract passed");

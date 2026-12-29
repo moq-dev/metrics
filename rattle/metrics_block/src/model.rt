@@ -1,0 +1,564 @@
+//! What a block says of its series: who they are, how they were folded, and where their chunks lie.
+
+use core::slice::copy_chunk_at;
+use metrics_core::DataQuality;
+use crate::error::BlockError;
+use crate::wire::{Column, Keyed, Reader, Wire, get_listed, put_bytes, put_listed, refused};
+
+ghost { from Rattle.metrics_block.specs.Format use Reads, Writes };
+
+/// A page holds at most this many bytes once it is decompressed.
+pub const MAX_PAGE_BYTES: u32 = 0x0400_0000;
+
+/// How far the samples of a block are rolled up.
+#[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Ord, Drop)]
+pub enum Resolution { Raw, OneMinute, OneHour }
+
+impl Wire for Resolution {
+    ghost format = { specs.resolution };
+
+    fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        (match self { Resolution::Raw => 0u8, Resolution::OneMinute => 1u8, Resolution::OneHour => 2u8 }).put(out)
+    }
+
+    fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
+        let tag = u8::get(input)?;
+        if tag == 0 { return Ok(Resolution::Raw); }
+        if tag == 1 { return Ok(Resolution::OneMinute); }
+        if tag == 2 { return Ok(Resolution::OneHour); }
+        refused(BlockError::Unsupported)
+    }
+}
+
+/// How pages are compressed.
+#[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Ord, Drop)]
+pub enum Codec { Raw, Zstd }
+
+impl Wire for Codec {
+    ghost format = { specs.codec };
+
+    fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        (match self { Codec::Raw => 0u8, Codec::Zstd => 1u8 }).put(out)
+    }
+
+    fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
+        let tag = u8::get(input)?;
+        if tag == 0 { return Ok(Codec::Raw); }
+        if tag == 1 { return Ok(Codec::Zstd); }
+        refused(BlockError::Unsupported)
+    }
+}
+
+/// Whether a series is itself, or what others were folded into.
+#[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Ord, Drop)]
+pub enum OverflowClass { Exact, OverflowDetail, OverflowCatchAll }
+
+impl Wire for OverflowClass {
+    ghost format = { specs.class };
+
+    fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        (match self { OverflowClass::Exact => 0u8, OverflowClass::OverflowDetail => 1u8, OverflowClass::OverflowCatchAll => 2u8 }).put(out)
+    }
+
+    fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
+        let tag = u8::get(input)?;
+        if tag == 0 { return Ok(OverflowClass::Exact); }
+        if tag == 1 { return Ok(OverflowClass::OverflowDetail); }
+        if tag == 2 { return Ok(OverflowClass::OverflowCatchAll); }
+        refused(BlockError::Unsupported)
+    }
+}
+
+/// What the samples of a series are. Counters and histograms are stored as increases, whose source sent either
+/// increases or a running total. A gauge has no such choice.
+#[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Ord, Drop)]
+pub enum SeriesKind { CounterInt, CounterFloat, CumulativeInt, CumulativeFloat, GaugeInt, GaugeFloat, Histogram, CumulativeHistogram }
+
+impl Wire for SeriesKind {
+    ghost format = { specs.kind };
+
+    fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        self.tag().put(out)
+    }
+
+    fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
+        let tag = u8::get(input)?;
+        if tag == 0 { return Ok(SeriesKind::CounterInt); }
+        if tag == 1 { return Ok(SeriesKind::CounterFloat); }
+        if tag == 2 { return Ok(SeriesKind::CumulativeInt); }
+        if tag == 3 { return Ok(SeriesKind::CumulativeFloat); }
+        if tag == 4 { return Ok(SeriesKind::GaugeInt); }
+        if tag == 5 { return Ok(SeriesKind::GaugeFloat); }
+        if tag == 6 { return Ok(SeriesKind::Histogram); }
+        if tag == 7 { return Ok(SeriesKind::CumulativeHistogram); }
+        refused(BlockError::Unsupported)
+    }
+}
+
+impl SeriesKind {
+    pub(crate) fn tag(self) -> u8
+        ensures { result ≡ specs.kind_rank self }
+    {
+        match self {
+            SeriesKind::CounterInt => 0,
+            SeriesKind::CounterFloat => 1,
+            SeriesKind::CumulativeInt => 2,
+            SeriesKind::CumulativeFloat => 3,
+            SeriesKind::GaugeInt => 4,
+            SeriesKind::GaugeFloat => 5,
+            SeriesKind::Histogram => 6,
+            SeriesKind::CumulativeHistogram => 7,
+        }
+    }
+
+    pub fn is_gauge(self) -> bool
+        ensures { result ≡ specs.is_gauge self }
+    { matches!(self, SeriesKind::GaugeInt | SeriesKind::GaugeFloat) }
+
+    pub fn is_cumulative(self) -> bool
+        ensures { result ≡ specs.is_cumulative self }
+    { matches!(self, SeriesKind::CumulativeInt | SeriesKind::CumulativeFloat | SeriesKind::CumulativeHistogram) }
+}
+
+/// A label by its places in the dictionary. A folded value is marked apart from its text, so that it can't be
+/// taken for a label whose value is `__other__`.
+#[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Ord, Drop)]
+pub struct LabelId { pub key: u32, pub value: u32, pub is_folded: bool }
+
+/// Labels whose ids are in the dictionary. A later label has a greater key.
+#[derive(Drop)]
+pub(crate) struct LabelIds { strings: usize, next: usize }
+
+impl LabelIds {
+    pub(crate) fn new(strings: usize) -> Self
+        ensures { result ≡ record { strings = strings; next = 0 } }
+    { LabelIds { strings, next: 0 } }
+
+    fn allows(&self, label: LabelId) -> bool
+        ensures { result ≡ specs.allows_label self.now label }
+    {
+        self.next <= label.key as usize && (label.key as usize) < self.strings && (label.value as usize) < self.strings
+    }
+}
+
+impl Column for LabelIds {
+    type Item = LabelId;
+    ghost format = { specs.label };
+    ghost after = { λ state now. record { strings = state.strings; next = now.key + 1 } };
+
+    fn put(&mut self, item: &LabelId, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        let label = *item;
+        if !self.allows(label) { return refused(BlockError::Invalid); }
+        label.key.put(out)?;
+        label.value.put(out)?;
+        label.is_folded.put(out)?;
+        self.next = label.key as usize + 1;
+        Ok(())
+    }
+
+    fn get(&mut self, input: &mut Reader<'_>) -> Result<LabelId, BlockError> {
+        let key = u32::get(input)?;
+        let value = u32::get(input)?;
+        let is_folded = bool::get(input)?;
+        let label = LabelId { key, value, is_folded };
+        if !self.allows(label) { return refused(BlockError::Invalid); }
+        self.next = label.key as usize + 1;
+        Ok(label)
+    }
+}
+
+/// What chunks are sorted by. Ids are ordered as their strings are, so this is the order of
+/// `(scope_prefix, overflow_class, metric_name, series_key, ts_ms)`, where the labels are the series key.
+#[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
+pub struct ChunkKey {
+    pub scope: u32,
+    pub class: OverflowClass,
+    pub metric: u32,
+    pub labels: Vec<LabelId>,
+    pub kind: SeriesKind,
+    pub first_ms: u64,
+}
+
+/// One chunk, as the footer describes it.
+#[derive(Eq, PartialEq, Drop)]
+pub struct Header {
+    pub key: ChunkKey,
+    /// The timestamp of the last sample or end marker.
+    pub last_ms: u64,
+    pub samples: u32,
+}
+
+impl Keyed for Header {
+    type Key = ChunkKey;
+    ghost key = { λ it. it.key };
+    fn key(&self) -> &ChunkKey { &self.key }
+}
+
+/// Headers whose ids are in the dictionary and whose times are in the block's range.
+#[derive(Drop)]
+pub(crate) struct Headers { strings: usize, start_ms: u64, end_ms: u64 }
+
+impl Headers {
+    pub(crate) fn new(strings: usize, start_ms: u64, end_ms: u64) -> Self
+        ensures { result ≡ record { strings = strings; start_ms = start_ms; end_ms = end_ms } }
+    { Headers { strings, start_ms, end_ms } }
+
+    fn allows(&self, scope: u32, metric: u32, first_ms: u64, last_ms: u64) -> bool
+        ensures { result ≡ specs.allows_header self.now scope metric first_ms last_ms }
+    {
+        (scope as usize) < self.strings && (metric as usize) < self.strings
+            && self.start_ms <= first_ms && first_ms <= last_ms && last_ms < self.end_ms
+    }
+}
+
+impl Column for Headers {
+    type Item = Header;
+    ghost format = { specs.header };
+    ghost after = { λ state _. state };
+
+    fn put(&mut self, item: &Header, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        let key = &item.key;
+        if !self.allows(key.scope, key.metric, key.first_ms, item.last_ms) { return refused(BlockError::Invalid); }
+        key.scope.put(out)?;
+        key.class.put(out)?;
+        key.metric.put(out)?;
+        put_listed(LabelIds::new(self.strings), &key.labels, out)?;
+        key.kind.put(out)?;
+        key.first_ms.put(out)?;
+        item.last_ms.put(out)?;
+        item.samples.put(out)
+    }
+
+    fn get(&mut self, input: &mut Reader<'_>) -> Result<Header, BlockError> {
+        let scope = u32::get(input)?;
+        let class = OverflowClass::get(input)?;
+        let metric = u32::get(input)?;
+        let labels = get_listed(LabelIds::new(self.strings), input)?;
+        let kind = SeriesKind::get(input)?;
+        let first_ms = u64::get(input)?;
+        let last_ms = u64::get(input)?;
+        let samples = u32::get(input)?;
+        if !self.allows(scope, metric, first_ms, last_ms) { return refused(BlockError::Invalid); }
+        Ok(Header { key: ChunkKey { scope, class, metric, labels, kind, first_ms }, last_ms, samples })
+    }
+}
+
+/// Chunks that follow each other, by their places among the headers.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct Run { pub start: u32, pub len: u32 }
+
+/// Runs of the block's chunks, which neither touch nor overlap.
+#[derive(Drop)]
+pub(crate) struct Runs { chunks: usize, next: u64 }
+
+impl Runs {
+    pub(crate) fn new(chunks: usize) -> Self
+        ensures { result ≡ record { chunks = chunks; next = 0 } }
+    { Runs { chunks, next: 0 } }
+
+    fn allows(&self, run: Run) -> bool
+        ensures { result ≡ specs.allows_run self.now run }
+    {
+        self.next <= run.start as u64 && 0 < run.len && (run.start as usize) < self.chunks
+            && run.len as usize <= self.chunks - run.start as usize
+    }
+
+    fn step(&mut self, run: Run)
+        ensures { self.new ≡ specs.after_run self.old run }
+    {
+        // A gap follows each run, or it would be one run with the next.
+        self.next = run.start as u64 + run.len as u64 + 1;
+    }
+}
+
+impl Column for Runs {
+    type Item = Run;
+    ghost format = { specs.run };
+    ghost after = { specs.after_run };
+
+    fn put(&mut self, item: &Run, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        let run = *item;
+        if !self.allows(run) { return refused(BlockError::Invalid); }
+        run.start.put(out)?;
+        run.len.put(out)?;
+        self.step(run);
+        Ok(())
+    }
+
+    fn get(&mut self, input: &mut Reader<'_>) -> Result<Run, BlockError> {
+        let start = u32::get(input)?;
+        let len = u32::get(input)?;
+        let run = Run { start, len };
+        if !self.allows(run) { return refused(BlockError::Invalid); }
+        self.step(run);
+        Ok(run)
+    }
+}
+
+/// The chunks that carry a label.
+#[derive(Eq, PartialEq, Drop)]
+pub struct Posting { pub label: LabelId, pub runs: Vec<Run> }
+
+impl Keyed for Posting {
+    type Key = LabelId;
+    ghost key = { λ it. it.label };
+    fn key(&self) -> &LabelId { &self.label }
+}
+
+#[derive(Drop)]
+pub(crate) struct Postings { strings: usize, chunks: usize }
+
+impl Postings {
+    pub(crate) fn new(strings: usize, chunks: usize) -> Self
+        ensures { result ≡ record { strings = strings; chunks = chunks } }
+    { Postings { strings, chunks } }
+}
+
+impl Column for Postings {
+    type Item = Posting;
+    ghost format = { specs.posting };
+    ghost after = { λ state _. state };
+
+    fn put(&mut self, item: &Posting, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        LabelIds::new(self.strings).put(&item.label, out)?;
+        put_listed(Runs::new(self.chunks), &item.runs, out)
+    }
+
+    fn get(&mut self, input: &mut Reader<'_>) -> Result<Posting, BlockError> {
+        let label = LabelIds::new(self.strings).get(input)?;
+        let runs = get_listed(Runs::new(self.chunks), input)?;
+        Ok(Posting { label, runs })
+    }
+}
+
+/// Where a page's samples came from: the cursors of one ring, from the first through the last.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct CursorSpan { pub ring_epoch: u128, pub min_cursor: u64, pub max_cursor: u64 }
+
+/// Spans in order. Two of one epoch leave a gap, or they would be one.
+#[derive(Drop)]
+pub(crate) struct Spans { last: Option<CursorSpan> }
+
+impl Spans {
+    pub(crate) fn new() -> Self
+        ensures { result ≡ record { last = None } }
+    { Spans { last: None } }
+
+    fn allows(&self, span: CursorSpan) -> bool
+        ensures { result ≡ specs.allows_span self.now.last span }
+    {
+        if span.min_cursor > span.max_cursor { return false; }
+        let Some(last) = self.last else { return true; };
+        if last.ring_epoch < span.ring_epoch { return true; }
+        last.ring_epoch == span.ring_epoch && last.max_cursor < span.min_cursor && 1 < span.min_cursor - last.max_cursor
+    }
+}
+
+impl Column for Spans {
+    type Item = CursorSpan;
+    ghost format = { specs.span };
+    ghost after = { λ _ now. record { last = Some now } };
+
+    fn put(&mut self, item: &CursorSpan, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        let span = *item;
+        if !self.allows(span) { return refused(BlockError::Invalid); }
+        span.ring_epoch.put(out)?;
+        span.min_cursor.put(out)?;
+        span.max_cursor.put(out)?;
+        self.last = Some(span);
+        Ok(())
+    }
+
+    fn get(&mut self, input: &mut Reader<'_>) -> Result<CursorSpan, BlockError> {
+        let ring_epoch = u128::get(input)?;
+        let min_cursor = u64::get(input)?;
+        let max_cursor = u64::get(input)?;
+        let span = CursorSpan { ring_epoch, min_cursor, max_cursor };
+        if !self.allows(span) { return refused(BlockError::Invalid); }
+        self.last = Some(span);
+        Ok(span)
+    }
+}
+
+/// How whole the data of a scope is, so that one tenant's losses don't mark another's.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct ScopeQuality { pub(crate) scope: u32, pub(crate) bits: u8 }
+
+impl ScopeQuality {
+    pub fn new(scope: u32, quality: DataQuality) -> ScopeQuality
+        ensures { result ≡ record { scope = scope; bits = quality.field-0 } }
+    { ScopeQuality { scope, bits: quality.bits() } }
+
+    pub fn scope(&self) -> u32
+        ensures { result ≡ self.now.scope }
+    { self.scope }
+
+    /// `None` only of a quality that no block can hold.
+    pub fn quality(&self) -> Option<DataQuality> { DataQuality::from_bits(self.bits) }
+}
+
+#[derive(Drop)]
+pub(crate) struct Qualities { strings: usize, next: usize }
+
+impl Qualities {
+    pub(crate) fn new(strings: usize) -> Self
+        ensures { result ≡ record { strings = strings; next = 0 } }
+    { Qualities { strings, next: 0 } }
+
+    fn allows(&self, scope: u32) -> bool
+        ensures { result ≡ specs.allows_scope self.now scope }
+    { self.next <= scope as usize && (scope as usize) < self.strings }
+}
+
+impl Column for Qualities {
+    type Item = ScopeQuality;
+    ghost format = { specs.quality };
+    ghost after = { λ state now. record { strings = state.strings; next = now.scope + 1 } };
+
+    fn put(&mut self, item: &ScopeQuality, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        if !self.allows(item.scope) { return refused(BlockError::Invalid); }
+        let bits = item.bits;
+        if bits >= 32 { return refused(BlockError::Invalid); }
+        item.scope.put(out)?;
+        bits.put(out)?;
+        self.next = item.scope as usize + 1;
+        Ok(())
+    }
+
+    fn get(&mut self, input: &mut Reader<'_>) -> Result<ScopeQuality, BlockError> {
+        let scope = u32::get(input)?;
+        let bits = u8::get(input)?;
+        if !self.allows(scope) { return refused(BlockError::Invalid); }
+        if bits >= 32 { return refused(BlockError::Invalid); }
+        self.next = scope as usize + 1;
+        Ok(ScopeQuality { scope, bits })
+    }
+}
+
+/// A run of bytes that is read, checked and decompressed as one.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct Page {
+    /// How many chunks or events it holds.
+    pub items: u32,
+    pub stored_len: u32,
+    pub raw_len: u32,
+    /// CRC32C of the stored bytes.
+    pub checksum: u32,
+}
+
+impl Wire for Page {
+    ghost format = { specs.page };
+
+    fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        if self.raw_len > MAX_PAGE_BYTES || self.stored_len > MAX_PAGE_BYTES { return refused(BlockError::Limit); }
+        self.items.put(out)?;
+        self.stored_len.put(out)?;
+        self.raw_len.put(out)?;
+        self.checksum.put(out)
+    }
+
+    fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
+        let items = u32::get(input)?;
+        let stored_len = u32::get(input)?;
+        let raw_len = u32::get(input)?;
+        let checksum = u32::get(input)?;
+        if raw_len > MAX_PAGE_BYTES || stored_len > MAX_PAGE_BYTES { return refused(BlockError::Limit); }
+        Ok(Page { items, stored_len, raw_len, checksum })
+    }
+}
+
+/// What lies in a page of events, so that a reader can tell whether it needs the page.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct EventSpan {
+    /// The scope of the first event, and that of the last. Events are in order of scope first.
+    pub first_scope: u32,
+    pub last_scope: u32,
+    /// The time range of the events, whose end is outside it.
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+/// Spans whose ids are in the dictionary and whose times are in the block's range.
+#[derive(Drop)]
+pub(crate) struct EventSpans { strings: usize, start_ms: u64, end_ms: u64 }
+
+impl EventSpans {
+    pub(crate) fn new(strings: usize, start_ms: u64, end_ms: u64) -> Self
+        ensures { result ≡ record { strings = strings; start_ms = start_ms; end_ms = end_ms } }
+    { EventSpans { strings, start_ms, end_ms } }
+
+    fn allows(&self, span: EventSpan) -> bool
+        ensures { result ≡ specs.allows_event_span self.now span }
+    {
+        span.first_scope <= span.last_scope && (span.last_scope as usize) < self.strings
+            && self.start_ms <= span.start_ms && span.start_ms < span.end_ms && span.end_ms <= self.end_ms
+    }
+}
+
+impl Column for EventSpans {
+    type Item = EventSpan;
+    ghost format = { specs.event_span };
+    ghost after = { λ state _. state };
+
+    fn put(&mut self, item: &EventSpan, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        let span = *item;
+        if !self.allows(span) { return refused(BlockError::Invalid); }
+        span.first_scope.put(out)?;
+        span.last_scope.put(out)?;
+        span.start_ms.put(out)?;
+        span.end_ms.put(out)
+    }
+
+    fn get(&mut self, input: &mut Reader<'_>) -> Result<EventSpan, BlockError> {
+        let first_scope = u32::get(input)?;
+        let last_scope = u32::get(input)?;
+        let start_ms = u64::get(input)?;
+        let end_ms = u64::get(input)?;
+        let span = EventSpan { first_scope, last_scope, start_ms, end_ms };
+        if !self.allows(span) { return refused(BlockError::Invalid); }
+        Ok(span)
+    }
+}
+
+/// SHA-256 of a whole block, or of a batch that was imported into it, as two big-endian halves.
+#[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Ord, Drop)]
+pub struct BlockHash { pub high: u128, pub low: u128 }
+
+impl BlockHash {
+    /// The hash of a message.
+    pub fn of(message: &[u8]) -> Result<BlockHash, BlockError>
+        ensures { (result ≡ Err types.error-BlockError.Allocation) ⊎ (result ≡ Ok (specs.hash_of (specs.sha256 message.now))) }
+    {
+        let digest = crate::digest::sha256(message)?;
+        let (high, low) = digest.split_at(16);
+        Ok(BlockHash { high: u128::from_be_bytes(copy_chunk_at(high, 0)), low: u128::from_be_bytes(copy_chunk_at(low, 0)) })
+    }
+
+    /// Takes the 32 bytes of a hash.
+    pub fn from_bytes(bytes: &[u8]) -> Option<BlockHash> {
+        if bytes.len() != 32 { return None; }
+        let (high, low) = bytes.split_at(16);
+        Some(BlockHash { high: u128::from_be_bytes(copy_chunk_at(high, 0)), low: u128::from_be_bytes(copy_chunk_at(low, 0)) })
+    }
+}
+
+impl Wire for BlockHash {
+    ghost format = { specs.hash };
+
+    fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        put_bytes(out, &self.high.to_be_bytes())?;
+        put_bytes(out, &self.low.to_be_bytes())
+    }
+
+    fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
+        let high = input.raw(16)?;
+        let low = input.raw(16)?;
+        Ok(BlockHash { high: u128::from_be_bytes(copy_chunk_at(high, 0)), low: u128::from_be_bytes(copy_chunk_at(low, 0)) })
+    }
+}
+
+impl Keyed for BlockHash {
+    type Key = BlockHash;
+    ghost key = { λ it. it };
+    fn key(&self) -> &BlockHash { self }
+}

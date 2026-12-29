@@ -1,0 +1,158 @@
+//! The footer: everything about a block but its samples, small enough to keep in memory.
+
+use crate::columns::{get_list, put_list};
+use crate::error::BlockError;
+use crate::model::{
+    BlockHash, Codec, CursorSpan, EventSpan, EventSpans, Header, Headers, Page, Posting, Postings, Qualities, Resolution, ScopeQuality, Spans,
+};
+use crate::wire::{Reader, Wire, ascending, get_listed, put_listed, refused};
+
+ghost { from Rattle.metrics_block.specs.Format use Reads, Writes };
+
+/// What a block is, and where it came from.
+#[derive(Eq, PartialEq, Drop)]
+pub struct Meta {
+    pub resolution: Resolution,
+    pub codec: Codec,
+    /// The time range, whose end is outside it.
+    pub start_ms: u64,
+    pub end_ms: u64,
+    /// The cursors that were flushed into this block. Empty for a historical import.
+    pub cursor_spans: Vec<CursorSpan>,
+    /// The digests of the batches that were imported into it, in order.
+    pub import_batch_hashes: Vec<BlockHash>,
+    /// The rollup blocks that this one supersedes, in order.
+    pub replaces: Vec<BlockHash>,
+}
+
+impl Wire for Meta {
+    ghost format = { specs.meta };
+
+    fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        self.resolution.put(out)?;
+        self.codec.put(out)?;
+        self.start_ms.put(out)?;
+        self.end_ms.put(out)?;
+        put_listed(Spans::new(), &self.cursor_spans, out)?;
+        put_list(&self.import_batch_hashes, out)?;
+        put_list(&self.replaces, out)
+    }
+
+    fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
+        let resolution = Resolution::get(input)?;
+        let codec = Codec::get(input)?;
+        let start_ms = u64::get(input)?;
+        let end_ms = u64::get(input)?;
+        let cursor_spans = get_listed(Spans::new(), input)?;
+        let import_batch_hashes = get_list(input)?;
+        let replaces = get_list(input)?;
+        Ok(Meta { resolution, codec, start_ms, end_ms, cursor_spans, import_batch_hashes, replaces })
+    }
+}
+
+/// The footer of a block. The ids in it are places in `strings`, which are in order, so ids compare as their
+/// strings do. Its headers are in the order of the chunks, and a granule is a page of chunks that follow each other.
+#[derive(Eq, PartialEq, Drop)]
+pub struct Index {
+    pub(crate) meta: Meta,
+    pub(crate) strings: Vec<String>,
+    pub(crate) qualities: Vec<ScopeQuality>,
+    pub(crate) headers: Vec<Header>,
+    pub(crate) postings: Vec<Posting>,
+    /// What lies in each page of events.
+    pub(crate) spans: Vec<EventSpan>,
+    /// The pages of events, one for each span, and then the granules.
+    pub(crate) pages: Vec<Page>,
+}
+
+/// Whether the granules hold `count` chunks between them, and each holds one.
+fn adds_up(granules: &[Page], count: u64) -> bool
+    ensures { result ≡ specs.adds_up granules.now count }
+{
+    let mut left = count;
+    for granule in granules {
+        let items = granule.items as u64;
+        if items == 0 || items > left { return false; }
+        left -= items;
+    }
+    left == 0
+}
+
+/// Whether chunks are in order of scope, overflow class, metric, labels, kind and first timestamp.
+fn headers_rise(headers: &[Header]) -> bool
+    ensures { result ≡ specs.headers_rise headers.now }
+{ ascending(headers) }
+
+impl Index {
+    pub fn meta(&self) -> &Meta { &self.meta }
+
+    /// What an id of this block stands for.
+    pub fn text(&self, id: u32) -> Option<&str> { Some(self.strings.get(id as usize)?.as_str()) }
+
+    /// The headers of all chunks, in order of scope, overflow class, metric, labels, kind and time.
+    pub fn headers(&self) -> &[Header] { &self.headers }
+
+    /// What each scope went through, in order of scope. A scope that isn't there has exact data.
+    pub fn qualities(&self) -> &[ScopeQuality] { &self.qualities }
+
+    /// The chunks that have each label, in order of label.
+    pub fn postings(&self) -> &[Posting] { &self.postings }
+
+    /// What lies in each page of events. These come first among the pages.
+    pub fn event_spans(&self) -> &[EventSpan] { &self.spans }
+
+    /// Every page, in the order of the block: those of events, then a granule each.
+    pub fn pages(&self) -> &[Page] { &self.pages }
+
+    pub(crate) fn granules(&self) -> &[Page]
+        ensures { result.now ≡ drop (length self.now.spans) self.now.pages }
+    {
+        match self.pages.split_at_checked(self.spans.len()) {
+            Some((_, granules)) => granules,
+            None => &[],
+        }
+    }
+
+    /// The first and the last scope that has a series.
+    pub fn scope_range(&self) -> Option<(&str, &str)> {
+        Some((self.text(self.headers.first()?.key.scope)?, self.text(self.headers.last()?.key.scope)?))
+    }
+
+    /// What the writer and the reader both insist on, beyond what each list checks of its own items.
+    pub(crate) fn is_valid(&self) -> bool
+        ensures { result ≡ specs.valid_index self.now }
+    {
+        self.meta.start_ms < self.meta.end_ms
+            && ascending(&self.meta.import_batch_hashes) && ascending(&self.meta.replaces)
+            && ascending(&self.strings) && headers_rise(&self.headers) && ascending(&self.postings)
+            && self.spans.len() <= self.pages.len() && adds_up(self.granules(), self.headers.len() as u64)
+    }
+}
+
+impl Wire for Index {
+    ghost format = { specs.index };
+
+    fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> {
+        if !self.is_valid() { return refused(BlockError::Invalid); }
+        self.meta.put(out)?;
+        put_list(&self.strings, out)?;
+        put_listed(Qualities::new(self.strings.len()), &self.qualities, out)?;
+        put_listed(Headers::new(self.strings.len(), self.meta.start_ms, self.meta.end_ms), &self.headers, out)?;
+        put_listed(Postings::new(self.strings.len(), self.headers.len()), &self.postings, out)?;
+        put_listed(EventSpans::new(self.strings.len(), self.meta.start_ms, self.meta.end_ms), &self.spans, out)?;
+        put_list(&self.pages, out)
+    }
+
+    fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
+        let meta = Meta::get(input)?;
+        let strings: Vec<String> = get_list(input)?;
+        let qualities = get_listed(Qualities::new(strings.len()), input)?;
+        let headers = get_listed(Headers::new(strings.len(), meta.start_ms, meta.end_ms), input)?;
+        let postings = get_listed(Postings::new(strings.len(), headers.len()), input)?;
+        let spans = get_listed(EventSpans::new(strings.len(), meta.start_ms, meta.end_ms), input)?;
+        let pages = get_list(input)?;
+        let index = Index { meta, strings, qualities, headers, postings, spans, pages };
+        if !index.is_valid() { return refused(BlockError::Invalid); }
+        Ok(index)
+    }
+}

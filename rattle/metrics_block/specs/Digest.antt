@@ -1,0 +1,64 @@
+-- CRC-32C one bit at a time, and SHA-256 as FIPS 180-4 chains the rounds that MIR defines.
+use Rattle.metrics_block.types as types
+from Prim.Native.Nat use bit_and, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.core.specs.Numbers.Sha256 use rounds, schedule
+from native.Bool use eqb
+from native.List use drop, get_or, length, replicate, take
+from std.Bool use cond
+from std.List use List, [], zip_with, ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- The least bit leaves, and the polynomial comes in if it was set. Bits are reflected.
+abbrev pub shifted : ℕ → ℕ
+shifted crc = cond (eqb (crc % 2) 1) (bit_xor (crc / 2) 0x82f63b78) (crc / 2)
+
+unfoldable pub shifts : ℕ → ℕ → ℕ
+shifts zero crc = crc
+shifts (suc n) crc = shifts n (shifted crc)
+
+unfoldable pub crc_from : ℕ → List ℕ → ℕ
+crc_from crc [] = crc
+crc_from crc (byte ∷ rest) = crc_from (shifts 8 (bit_xor crc byte)) rest
+
+abbrev pub crc32c : List ℕ → ℕ
+crc32c bytes = 2 ^ 32 - 1 - crc_from (2 ^ 32 - 1) bytes
+
+abbrev pub add : ℕ → ℕ → ℕ
+add a b = (a + b) % 2 ^ 32
+
+abbrev pub loaded : ℕ → List ℕ → List ℕ
+loaded zero _ = []
+loaded (suc n) block = loaded n block ++ [ of_big_endian (take 4 (drop (4 * n) block)) ]
+
+-- The sixteen words that are next after `n` groups of four rounds.
+unfoldable pub window : ℕ → List ℕ → List ℕ
+window zero block = loaded 16 block
+window (suc n) block = drop 4 (window n block) ++ schedule (window n block)
+
+abbrev pub constants : ℕ → List ℕ
+constants n = take 4 (drop (4 * n) types.digest-K)
+
+unfoldable pub groups : ℕ → List ℕ → List ℕ → List ℕ
+groups zero _ start = start
+groups (suc n) block start = rounds (groups n block start) (zip_with add (take 4 (window n block)) (constants n))
+
+unfoldable pub compress : List ℕ → List ℕ → List ℕ
+compress start block = zip_with add (groups 16 block start) start
+
+unfoldable pub blocks : ℕ → List ℕ → List ℕ
+blocks zero _ = types.digest-INITIAL
+blocks (suc n) padded = compress (blocks n padded) (take 64 (drop (64 * n) padded))
+
+-- Section 5.1.1.
+abbrev pub pad : List ℕ → List ℕ
+pad message =
+    message ++ ([ 0x80 ] ++ (replicate ((119 - length message % 64) % 64) 0
+    ++ big_endian 8 (length message * 8 % 2 ^ 64)))
+
+abbrev pub digest : List ℕ → List ℕ
+digest [] = []
+digest (word ∷ rest) = big_endian 4 word ++ digest rest
+
+unfoldable pub sha256 : List ℕ → List ℕ
+sha256 message = digest (blocks (length (pad message) / 64) (pad message))

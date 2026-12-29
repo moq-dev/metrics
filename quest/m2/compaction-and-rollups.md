@@ -25,6 +25,7 @@ Decided 2026-12-28 (afk, /quest-afk):
     - Counters: `(increase, last_value, last_start_ms, reset_count)` so `rate()` / `increase()` over 30–90 days stays exact across node restarts.
     - Gauges: `(min, max, sum, count, last, last_ts_ms)` so `avg`/`min`/`max`/`last` work at every resolution.
     - `ExpHistogram`: bucket-merged interval `ExpHistogram` so `histogram_quantile(0.99)` over 90 days stays accurate without raw samples.
+    - `metrics_block` has no column for `reset_count` or for a gauge's `(min, max, sum, count, last_ts_ms)` yet: add them to its `Values` with a new kind, and change the block's magic.
     - `Event`s: per-bucket counts by `(scope, kind, low-cardinality labels)`.
   - **Deduped delta-rollup late-data handling (no `generation: u64` full rebuilds):** never overwrite an existing rollup bucket. Whenever late data flushes for an already-closed `1m` or `1h` bucket **within raw retention**, first deduplicate the incoming late rows against the covering raw blocks by `(series, ts_ms)` (for `Gauge`s), per-epoch `cursor_spans` / `import_batch_hashes` (for Counters/Histograms — already pre-differenced into increases), or `(scope, emitter_id, run_id, seq)` (for events), then emit a small immutable delta rollup block for only the genuinely new rows (note: same-timestamp gauge value corrections are ignored once rolled up, matching append-only telemetry semantics). **Past raw retention**, emit the delta rollup block directly without raw-level deduplication (documented as additive-only past raw retention). On read and during LSM compaction, combine non-superseded overlapping rollup blocks using the exact commutative rollup merge monoid (`increase += late`, `min/max`, `sum/count`, `last` by `last_ts_ms`, `histogram.merge`, `event_count += late`, per-prefix `quality.union`).
 - **Retention pruning (`rattle/metrics_compact/src/retain.rt`):**
@@ -32,10 +33,6 @@ Decided 2026-12-28 (afk, /quest-afk):
 - **Proofs & verification:**
   - Prove `#![never_panics]`, `specs/Allows.antt` (`("", no_more)` default with `fallible_allocations` on merge/rollup allocation), sorted-order preservation across K-way merge, retention lease safety, exact per-epoch cursor unions without filling gaps, additive conservation of same-ms increases, event preservation across same-millisecond bursts and restarts, and rollup monoid associativity/commutativity + conservation (`sum` of `1m` counter increases equals raw increase across aligned intervals, including across late-data delta rollup merges) using parameterized `ghost` monoid imports, `impl Model`, and `joining`/`deduplicating`/`with_maps` stdlib rulesets.
   - Differential test K-way merge + monoid rollup output against brute-force full-scan aggregation on randomized multi-block histories with collector restarts (fresh `ring_epoch` restarting cursor at `1`), non-adjacent block merges (`[1,10]` + `[21,30]` preserving `[11,20]`), same-ms cumulative retries (`increase 1000` + `increase 0`), emitter restarts minting a fresh `run_id` and resetting `seq` to 1, `seal()`-split same-millisecond Delta overflow points, per-tenant `DataQuality` isolation, out-of-order late flushes, same-ms event bursts, and duplicate retries.
-
-## Required
-
-- [Immutable columnar block codec and per-block bitmap postings (metrics_block)](/quest/m2/block-codec-and-index.md) - merges and writes immutable blocks
 
 ## Related
 

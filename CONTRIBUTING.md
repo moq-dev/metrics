@@ -5,10 +5,10 @@
 Install [Nix with flakes](https://nixos.org/download/) and [Quest](https://github.com/kixel-ai/quest/blob/main/SETUP.md).
 The flake lock pins the Quest shell, `snek`, and the Rattle/LLVM tools.
 
-Run the full gate before pushing:
+Before pushing, run the checks affected by your changes. Quest allocates CPU and memory for each task.
 
 ```sh
-nix develop --command quest gate just ci
+nix develop --command just ci
 ```
 
 Supported gate platforms are `linux/x86_64`, `linux/aarch64`, and `macos/aarch64`. Inside `nix develop`, run individual checks with `just`:
@@ -18,7 +18,7 @@ Supported gate platforms are `linux/x86_64`, `linux/aarch64`, and `macos/aarch64
 | `just check` | Quest links (`quest check`), Rust/Nix/TOML/shell formatting, and GitHub workflow linting (`actionlint`, `zizmor`). Run `quest fmt` to format files. |
 | `just prove` | On `linux/x86_64` or `linux/aarch64`, prove every Rattle crate and verify its MIR matches the committed hashes (`snek prove --check`). |
 | `just test` | Fetch matching MIR and run the Rust (`mir2rs`), WasmGC (`snek js`), and LLVM wasm32 (`mir2llvm-web`) contract tests for all translated crates on Linux or Apple silicon macOS. |
-| `just ci` | Run all gate checks for the current host, including public MIR availability (`snek upload --check`). Pass `--no-cache` to rerun cached Quest tasks. |
+| `just ci` | Check quest links and run gate checks affected by the diff. Pass `--all` for every gate check on this host, including public MIR availability (`snek upload --check`), or `--no-cache` to rerun cached tasks. |
 
 ## Proving and MIR hashes
 
@@ -47,4 +47,4 @@ PRs target `main` and land as squash commits, so the PR title becomes the commit
 
 ## Landing
 
-PR branches run no CI. The merge queue runs `nix develop --command just ci --fail-fast` on a protected candidate using the reusable workflow on `main`.
+PR branches run no CI. The merge queue checks each squashed pick and runs `nix develop --command just ci --fail-fast` against the combined diff of a protected candidate using the reusable workflow on `main`.

@@ -24,4 +24,3 @@ Non-goals: modifying `kixel-ai/snek` directly (upstream wasm32 support is tracke
 ## Related
 
 - [Split per-crate parallel test tasks, isolate .tmp paths, and file upstream snek issues](/quest/m0/parameterized-justfile-and-snek-issues.md) - also modifies `quest.toml` task definitions
-- [Diff-scope just ci and merge queue, add timeout and telemetry, and drop outer quest gate](/quest/m0/ci-queue-diff-scoping-and-gating.md) - pairs diff-scoped `just ci` with `.#check` so docs-only runs skip both heavy tasks and the full devShell

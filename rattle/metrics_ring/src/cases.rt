@@ -1,0 +1,123 @@
+//! What Rattle's interpreter and every translation answer to the same calls.
+
+use std::num::MaybeNan;
+use metrics_wire::batch::Batch;
+use metrics_wire::model::*;
+use crate::limits::Limits;
+use crate::table::{HotRing, Source};
+
+const SCOPES: [&str; 6] = ["cdn/a/one", "cdn/a/two", "cdn/a/three", "cdn/b", "edge", "cdn/a"];
+const REGIONS: [&str; 5] = ["r0", "r1", "r2", "r3", "r4"];
+
+fn sample(op: u8, pick: u8, at: u64, amount: u8) -> Result<MetricSample, WireError> {
+    let scope = SCOPES.get((pick % 6) as usize).copied().unwrap_or("edge");
+    let mut labels = Labels::empty();
+    labels.insert("region", REGIONS.get((pick / 6 % 5) as usize).copied().unwrap_or("r0"))?;
+    let delta = Temporality::Delta { window_ms: 1000 };
+    let started = Temporality::Cumulative { start_ms: Some(1) };
+    let unknown = Temporality::Cumulative { start_ms: None };
+    let integer = SampleValue::Counter(CounterValue::Integer(amount as u64));
+    let sum = Finite::new(MaybeNan::new(amount as f64))?;
+    match op % 8 {
+        0 | 1 => MetricSample::new(at, scope, "bytes", labels, delta, integer),
+        2 => MetricSample::new(at, scope, "requests", labels, started, integer),
+        3 => MetricSample::new(at, scope, "legacy", labels, unknown, integer),
+        4 => MetricSample::new(at, scope, "load", labels, unknown, SampleValue::Gauge(GaugeValue::Integer(amount as i64))),
+        5 | 6 => {
+            let mut histogram = ExpHistogram::new(3, Finite::new(MaybeNan::new(0.0))?, 1, sum, None, None)?;
+            histogram.push_positive(amount as i32, 1)?;
+            histogram.push_positive((amount as i32).saturating_add(5), pick as u64 | 1)?;
+            MetricSample::new(at, scope, if op % 8 == 5 { "latency" } else { "lifetime" }, labels, if op % 8 == 5 { delta } else { started }, SampleValue::Histogram(histogram))
+        }
+        _ => MetricSample::new(at, scope, "requests", labels, started, SampleValue::EndOfSeries),
+    }
+}
+
+fn mix(digest: u64, value: u64) -> u64 { (digest ^ value).wrapping_mul(0x100_0000_01b3).rotate_left(23) }
+
+fn number(value: CounterValue) -> u64 {
+    match value { CounterValue::Integer(value) => value, CounterValue::Float(value) => value.get().to_bits() }
+}
+
+/// All that the ring says of its series and points, but not its bytes, which depend on the target's layout.
+fn digest(ring: &HotRing) -> u64 {
+    let mut out = 0xcbf2_9ce4_8422_2325u64;
+    let mut at = ring.next_series(None);
+    for _ in 0..ring.series_count() {
+        let Some(key) = at else { break; };
+        out = mix(out, key);
+        out = mix(out, ring.series_scope(key).map(|scope| scope.len() as u64).unwrap_or(0));
+        out = mix(out, (ring.series_overflow(key) == Some(true)) as u64);
+        out = mix(out, ring.series_total(key).map(|total| number(total)).unwrap_or(0));
+        for index in 0..ring.series_point_count(key).unwrap_or(0) {
+            out = mix(out, ring.point_timestamp_ms(key, index).unwrap_or(0));
+            out = mix(out, ring.point_cursor(key, index).unwrap_or(0));
+            if let Some(value) = ring.point_counter(key, index) { out = mix(out, number(value)); }
+            if let Some(summary) = ring.point_histogram(key, index) {
+                out = mix(out, summary.count);
+                out = mix(out, summary.positive_runs as u64);
+            }
+        }
+        at = ring.next_series(Some(key));
+    }
+    let stats = ring.stats();
+    for value in [stats.cardinality_dropped, stats.late_dropped, stats.folded, stats.baselines, stats.resets, stats.evicted_series, stats.evicted_points, stats.evicted_events] {
+        out = mix(out, value);
+    }
+    mix(out, ring.event_count() as u64)
+}
+
+fn small_ring() -> Option<HotRing> {
+    let limits = Limits::new(4_000_000, 6, 3, 2)?
+        .with_storage(8, 6)?
+        .with_overflow(2, 2, 1000)?
+        .with_detail(16, 8)?
+        .with_events(6, 3)?
+        .with_emitters(4)?
+        .with_times(20_000, 10_000, 5_000)?;
+    HotRing::new(limits, 0x1020_3040_5060_7080, 0x90a0_b0c0_d0e0_f000)
+}
+
+/// Runs a script of four bytes a call: what, which series, how much later, and how much. 0 says that something is wrong.
+fn run(script: &[u8]) -> Option<u64> {
+    let mut ring = small_ring()?;
+    let mut metadata = Labels::empty();
+    metadata.insert("node", "n1").ok()?;
+    let source = Source::new(1, metadata);
+    let mut now = 100_000u64;
+    let mut sent = 0u64;
+    for call in script.chunks_exact(4) {
+        let (Some(op), Some(pick), Some(later), Some(amount)) = (call.first(), call.get(1), call.get(2), call.get(3)) else { return None; };
+        now = now.saturating_add(*later as u64 * 16);
+        sent = sent.saturating_add(1);
+        let mut batch = Batch::new(7, sent);
+        // Some samples are up to 1.75 seconds late.
+        let at = now.saturating_sub((*op >> 5) as u64 * 250);
+        batch.push_sample(sample(*op, *pick, at, *amount).ok()?).ok()?;
+        if *amount & 7 == 0 {
+            let scope = SCOPES.get((*pick % 6) as usize).copied()?;
+            batch.push_event(Event::new((*amount >> 3) as u64, at, scope, "seen", Labels::empty()).ok()?).ok()?;
+        }
+        ring.ingest(now, &source, &batch);
+        // A retry of a whole batch never changes a thing.
+        let before = digest(&ring);
+        ring.ingest(now, &source, &batch);
+        if digest(&ring) != before { return None; }
+        if *op == 0 { let sealed = ring.seal(); ring.mark_flushed(sealed); }
+    }
+    Some(digest(&ring) | 1)
+}
+
+pub fn ring_cases(data: &[u8]) -> u64 {
+    // Three children where two have room: the third folds, and nothing of the total is lost.
+    let Some(mut ring) = small_ring() else { return 0; };
+    let source = Source::new(1, Labels::empty());
+    for index in 0..3u8 {
+        let mut batch = Batch::new(1, index as u64);
+        let Ok(sample) = sample(0, index, 100_000, 5) else { return 0; };
+        if batch.push_sample(sample).is_err() { return 0; }
+        ring.ingest(100_000, &source, &batch);
+    }
+    if ring.delta_total("cdn/a", "bytes") != Some(15) || ring.stats().folded != 1 { return 0; }
+    run(data).unwrap_or(0)
+}

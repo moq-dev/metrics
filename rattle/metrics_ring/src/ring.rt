@@ -1,0 +1,73 @@
+//! A circular buffer whose owner decides when it grows, so that its bytes can be charged before they are allocated.
+
+#[derive(Drop)]
+pub struct Ring<T: Drop> {
+    slots: Vec<Option<T>>,
+    head: usize,
+    len: usize,
+}
+
+impl<T: Drop> Ring<T> {
+    pub fn new() -> Ring<T> { Ring { slots: Vec::new(), head: 0, len: 0 } }
+
+    /// What a buffer with this capacity allocates.
+    pub fn bytes(capacity: usize) -> u64 {
+        (capacity as u64).saturating_mul(std::mem::size_of::<Option<T>>() as u64)
+    }
+
+    pub fn len(&self) -> usize { self.len }
+    pub fn capacity(&self) -> usize { self.slots.len() }
+    pub fn is_full(&self) -> bool { self.len >= self.slots.len() }
+
+    fn position(&self, index: usize) -> Option<usize> {
+        if index >= self.len { return None; }
+        let at = self.head.checked_add(index)?;
+        if at >= self.slots.len() { Some(at - self.slots.len()) } else { Some(at) }
+    }
+
+    /// The oldest value has index 0.
+    pub fn get(&self, index: usize) -> Option<&T> { self.slots.get(self.position(index)?)?.as_ref() }
+
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+        let at = self.position(index)?;
+        self.slots.get_mut(at)?.as_mut()
+    }
+
+    /// Moves everything to a buffer of this capacity. Without memory, or if it would be no larger, nothing changes.
+    pub fn grow(&mut self, capacity: usize) -> bool {
+        if capacity <= self.slots.len() { return false; }
+        let mut slots = Vec::new();
+        if slots.try_reserve_exact(capacity).is_err() { return false; }
+        for index in 0..capacity {
+            let value = match self.position(index) {
+                Some(at) => match self.slots.get_mut(at) { Some(value) => value.take(), None => None },
+                None => None,
+            };
+            // The room is reserved, so this can't fail.
+            if slots.try_push(value).is_err() { break; }
+        }
+        self.slots = slots;
+        self.head = 0;
+        true
+    }
+
+    /// Puts a value after the newest one, and refuses it if the buffer is full.
+    pub fn push(&mut self, value: T) -> bool {
+        if self.is_full() { return false; }
+        let Some(end) = self.head.checked_add(self.len) else { return false; };
+        let at = if end >= self.slots.len() { end - self.slots.len() } else { end };
+        let Some(place) = self.slots.get_mut(at) else { return false; };
+        *place = Some(value);
+        self.len = self.len.saturating_add(1);
+        true
+    }
+
+    pub fn pop(&mut self) -> Option<T> {
+        let at = self.position(0)?;
+        let value = self.slots.get_mut(at)?.take();
+        let next = at.saturating_add(1);
+        self.head = if next >= self.slots.len() { 0 } else { next };
+        self.len = self.len.saturating_sub(1);
+        value
+    }
+}

@@ -24,10 +24,6 @@ Non-goals: historical block scanning (`/quest/m2/object-store-cold-tier.md`) or 
   - Prove `#![never_panics]`, OOM-abort freedom under `specs/Allows.antt`, and exact equivalence between incremental view output and brute-force batch evaluation over the underlying `metrics_ring` state (differential oracle test across random streams with resets, `EndOfSeries`, staleness expiration, falling top-K leaders, expiring `min`/`max` holders, and series churn).
   - Benchmark per-sample update cost and 1s tick latency at 10,000 active series × 20 concurrent live views (targeting sub-millisecond ticks).
 
-## Required
-
-- [Proven hot ring and per-prefix cardinality bounds (metrics_ring)](/quest/m1/hot-ring-and-cardinality.md) - feeds live sample mutations and initial view backfill
-
 ## Related
 
 - [Cold object-store tier, WAL recovery, and 3-tier range stitching (metrics_store)](/quest/m2/object-store-cold-tier.md) - hands historical queries off cleanly into this live tail

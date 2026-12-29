@@ -1,0 +1,198 @@
+//! Every bound of the ring, what it has charged against them, and what it had to refuse.
+
+use crate::series::{first_capacity, ring_bytes};
+
+/// How many points a new series has room for before its ring grows.
+pub const FIRST_POINTS: usize = 4;
+/// What a catch-all series reserves for its text and its one label. A name is at most 256 bytes.
+const CATCH_ALL_IDENTITY_BYTES: u64 = 512;
+/// The text and labels that an overflow series with label detail may have. Larger ones give up labels.
+pub const DETAIL_IDENTITY_BYTES: u64 = 1024;
+/// How many label values one prefix remembers over all of its label keys.
+pub const MAX_PREFIX_VALUES: u32 = 64;
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct Limits {
+    pub max_bytes: u64,
+    pub max_series: u32,
+    pub max_series_per_scope: u32,
+    pub max_children_per_prefix: u32,
+    pub max_prefixes: u32,
+    pub max_points_per_series: u32,
+    pub max_overflow_names: u32,
+    pub max_detail_series: u32,
+    pub max_prefix_detail: u32,
+    pub max_label_values: u32,
+    pub max_events: u32,
+    pub max_events_per_scope: u32,
+    pub max_emitters: u32,
+    pub window_ms: u64,
+    pub idle_ttl_ms: u64,
+    pub max_future_ms: u64,
+    pub overflow_step_ms: u64,
+}
+
+impl Limits {
+    /// The four bounds that depend on the host and its tenants. The rest starts with defaults that `with_*` change.
+    pub fn new(max_bytes: u64, max_series: u32, max_series_per_scope: u32, max_children_per_prefix: u32) -> Option<Limits> {
+        let limits = Limits {
+            max_bytes,
+            max_series,
+            max_series_per_scope,
+            max_children_per_prefix,
+            max_prefixes: (max_series / 4).saturating_add(8),
+            max_points_per_series: 900,
+            max_overflow_names: 16,
+            max_detail_series: (max_series / 4).max(1024),
+            // Half is only for verified labels, so nine metrics from ten nodes, which are 90 series, keep theirs.
+            max_prefix_detail: 256,
+            max_label_values: 16,
+            max_events: 1024,
+            max_events_per_scope: 256,
+            max_emitters: 1024,
+            window_ms: 900_000,
+            idle_ttl_ms: 900_000,
+            max_future_ms: 60_000,
+            overflow_step_ms: 1000,
+        };
+        limits.check()
+    }
+
+    /// The prefixes of all scopes together, with the empty one, which are a quarter of `max_series` and 8 more by
+    /// default, and the points of one series.
+    pub fn with_storage(mut self, max_prefixes: u32, max_points_per_series: u32) -> Option<Limits> {
+        self.max_prefixes = max_prefixes;
+        self.max_points_per_series = max_points_per_series;
+        self.check()
+    }
+
+    /// How many metrics each prefix reserves a catch-all overflow series for, and how many values of one label key it
+    /// keeps in its overflow.
+    pub fn with_overflow(mut self, max_names: u32, max_label_values: u32, step_ms: u64) -> Option<Limits> {
+        self.max_overflow_names = max_names;
+        self.max_label_values = max_label_values;
+        self.overflow_step_ms = step_ms;
+        self.check()
+    }
+
+    /// The overflow series that keep labels: how many the prefixes share, and how many of those one prefix may have.
+    /// Nothing is reserved for a prefix, and with 0 each metric has only its catch-all.
+    pub fn with_detail(mut self, max_series: u32, max_per_prefix: u32) -> Option<Limits> {
+        self.max_detail_series = max_series;
+        self.max_prefix_detail = max_per_prefix;
+        self.check()
+    }
+
+    pub fn with_events(mut self, max_events: u32, max_events_per_scope: u32) -> Option<Limits> {
+        self.max_events = max_events;
+        self.max_events_per_scope = max_events_per_scope;
+        self.check()
+    }
+
+    pub fn with_emitters(mut self, max_emitters: u32) -> Option<Limits> {
+        self.max_emitters = max_emitters;
+        self.check()
+    }
+
+    /// How old a sample may be, how long a silent series or emitter stays, and how far a peer's clock may be ahead.
+    pub fn with_times(mut self, window_ms: u64, idle_ttl_ms: u64, max_future_ms: u64) -> Option<Limits> {
+        self.window_ms = window_ms;
+        self.idle_ttl_ms = idle_ttl_ms;
+        self.max_future_ms = max_future_ms;
+        self.check()
+    }
+
+    fn check(self) -> Option<Limits> {
+        if self.max_series == 0 || self.max_series_per_scope == 0 || self.max_children_per_prefix == 0 { return None; }
+        if self.max_prefixes < 2 || self.max_points_per_series == 0 || self.max_events == 0 || self.max_events_per_scope == 0 { return None; }
+        if self.max_overflow_names == 0 || self.max_label_values == 0 || self.max_prefix_detail > self.max_detail_series { return None; }
+        if self.max_emitters == 0 || self.window_ms == 0 || self.idle_ttl_ms == 0 || self.overflow_step_ms == 0 { return None; }
+        self.series_slots()?;
+        Some(self)
+    }
+
+    /// Slots for all series, with the catch-alls that the prefixes reserve and the pool for label detail.
+    pub fn series_slots(&self) -> Option<u32> {
+        let reserved = self.max_overflow_names.checked_mul(self.max_prefixes)?;
+        let slots = reserved.checked_add(self.max_series)?.checked_add(self.max_detail_series)?;
+        if slots == u32::MAX { None } else { Some(slots) }
+    }
+}
+
+/// What a prefix reserves for each of its catch-all series: the identity and the first rings.
+pub fn first_reserve(limits: &Limits) -> u64 {
+    CATCH_ALL_IDENTITY_BYTES.saturating_add(ring_bytes(first_capacity(limits, true), true))
+}
+
+/// Bytes are charged before they are allocated, and refunded after they are freed.
+#[derive(Drop)]
+pub struct Budget {
+    used: u64,
+    max: u64,
+    /// What stored points leave free, so that new series and events find room among busy ones.
+    headroom: u64,
+}
+
+impl Budget {
+    pub fn new(max: u64) -> Budget { Budget { used: 0, max, headroom: 0 } }
+    /// Keeps an eighth of what the tables leave from the rings.
+    pub fn keep_headroom(&mut self) { self.headroom = self.left() / 8; }
+    /// Whether points may take these bytes too.
+    pub fn is_ample(&self, bytes: u64) -> bool { self.left() >= bytes.saturating_add(self.headroom) }
+    pub fn used(&self) -> u64 { self.used }
+    pub fn left(&self) -> u64 { self.max.saturating_sub(self.used) }
+
+    pub fn charge(&mut self, bytes: u64) -> bool {
+        if bytes > self.left() { return false; }
+        self.used = self.used.saturating_add(bytes);
+        true
+    }
+
+    pub fn refund(&mut self, bytes: u64) { self.used = self.used.saturating_sub(bytes); }
+}
+
+/// Counts since the ring was made. Nothing is refused or evicted without one of these.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct Stats {
+    /// Samples of a new series that no limit had room for. This is `metrics.cardinality_dropped`.
+    pub cardinality_dropped: u64,
+    /// Samples older than the window, or than what an ordered series already has.
+    pub late_dropped: u64,
+    pub future_dropped: u64,
+    /// Samples whose kind or temporality differs from that of their series.
+    pub kind_dropped: u64,
+    /// Samples that would carry a total beyond what a `u64` or a finite `f64` holds, or negative counters.
+    pub range_dropped: u64,
+    /// Samples and events for which there were no bytes left.
+    pub bytes_dropped: u64,
+    /// Delta samples that went to an overflow series.
+    pub folded: u64,
+    pub baselines: u64,
+    pub resets: u64,
+    pub ended: u64,
+    /// End markers of a series that isn't here, such as one that was folded.
+    pub unmatched_ends: u64,
+    pub evicted_series: u64,
+    pub evicted_points: u64,
+    pub unflushed_points: u64,
+    pub events_dropped: u64,
+    pub duplicate_events: u64,
+    pub evicted_events: u64,
+    pub unflushed_events: u64,
+    pub duplicate_batches: u64,
+    pub stale_batches: u64,
+    pub refused_batches: u64,
+}
+
+impl Stats {
+    pub fn new() -> Stats {
+        Stats {
+            cardinality_dropped: 0, late_dropped: 0, future_dropped: 0, kind_dropped: 0, range_dropped: 0, bytes_dropped: 0,
+            folded: 0, baselines: 0, resets: 0, ended: 0, unmatched_ends: 0, evicted_series: 0, evicted_points: 0,
+            unflushed_points: 0, events_dropped: 0, duplicate_events: 0, evicted_events: 0, unflushed_events: 0,
+            duplicate_batches: 0, stale_batches: 0, refused_batches: 0,
+        }
+    }
+}
+
+pub fn count(counter: &mut u64) { *counter = counter.saturating_add(1); }

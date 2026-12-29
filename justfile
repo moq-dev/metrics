@@ -43,6 +43,15 @@ test:
     ln -sfn "$PWD/rattle/metrics_wire" .tmp/web/rattle/metrics_wire
     mir2llvm-web .tmp/wasm32 .tmp/web/rattle/metrics_wire
     node tests/metrics_wire.mjs
+    snek fetch metrics_ring
+    snek rs emit metrics_ring
+    rustc --edition=2024 --crate-type=lib --crate-name metrics_ring .tmp/generated/metrics_ring/lib.rs --out-dir .tmp
+    rustc --edition=2024 --test tests/ring.rs --extern metrics_ring=.tmp/libmetrics_ring.rlib -o .tmp/ring
+    .tmp/ring
+    snek js --include-tests metrics_ring
+    ln -sfn "$PWD/rattle/metrics_ring" "$PWD/rattle/metrics_wire" "$PWD/rattle/metrics_sketch" .tmp/web/rattle/
+    mir2llvm-web .tmp/wasm32 .tmp/web/rattle/metrics_ring
+    node tests/ring.mjs
     snek fetch metrics_query
     snek rs emit metrics_query
     rustc --edition=2024 --crate-type=lib --crate-name metrics_query .tmp/generated/metrics_query/lib.rs --out-dir .tmp

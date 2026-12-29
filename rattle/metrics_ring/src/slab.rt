@@ -1,0 +1,178 @@
+//! A fixed number of slots, found by a seeded tag and listed from the oldest use to the newest.
+//!
+//! All slots and hash heads are allocated by `new`, so nothing here grows on the hot path. A lookup walks one hash chain,
+//! an insertion, a removal and a touch each relink a constant number of slots.
+
+const NONE: u32 = u32::MAX;
+
+#[derive(Drop)]
+struct Entry<T: Drop> {
+    tag: u64,
+    generation: u32,
+    /// The next slot with the same head, or the next free one.
+    chain: u32,
+    older: u32,
+    newer: u32,
+    value: Option<T>,
+}
+
+#[derive(Drop)]
+pub struct Slab<T: Drop> {
+    heads: Vec<u32>,
+    entries: Vec<Entry<T>>,
+    capacity: u32,
+    len: u32,
+    free: u32,
+    oldest: u32,
+    newest: u32,
+}
+
+fn slot(index: u32) -> Option<u32> { if index == NONE { None } else { Some(index) } }
+
+impl<T: Drop> Slab<T> {
+    pub fn new(capacity: u32) -> Option<Slab<T>> {
+        if capacity == 0 || capacity == NONE { return None; }
+        let mut heads = Vec::new();
+        heads.try_reserve_exact(capacity as usize).ok()?;
+        for _ in 0..capacity { heads.try_push(NONE).ok()?; }
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(capacity as usize).ok()?;
+        Some(Slab { heads, entries, capacity, len: 0, free: NONE, oldest: NONE, newest: NONE })
+    }
+
+    /// What `new` allocates.
+    pub fn bytes(capacity: u32) -> u64 {
+        let entry = std::mem::size_of::<Entry<T>>() as u64;
+        (capacity as u64).saturating_mul(entry.saturating_add(4))
+    }
+
+    pub fn len(&self) -> u32 { self.len }
+    pub fn capacity(&self) -> u32 { self.capacity }
+    pub fn is_full(&self) -> bool { self.len >= self.capacity }
+
+    fn head(&self, tag: u64) -> usize { tag.checked_rem(self.heads.len() as u64).unwrap_or(0) as usize }
+
+    fn matching(&self, from: u32, tag: u64) -> Option<u32> {
+        let mut at = from;
+        for _ in 0..self.capacity {
+            let entry = self.entries.get(at as usize)?;
+            if entry.tag == tag { return Some(at); }
+            at = entry.chain;
+        }
+        None
+    }
+
+    /// The first slot with this tag. The caller compares the identity, and asks `after` for the next one.
+    pub fn first(&self, tag: u64) -> Option<u32> { self.matching(*self.heads.get(self.head(tag))?, tag) }
+
+    pub fn after(&self, index: u32, tag: u64) -> Option<u32> { self.matching(self.entries.get(index as usize)?.chain, tag) }
+
+    pub fn get(&self, index: u32) -> Option<&T> { self.entries.get(index as usize)?.value.as_ref() }
+    pub fn get_mut(&mut self, index: u32) -> Option<&mut T> { self.entries.get_mut(index as usize)?.value.as_mut() }
+    pub fn tag(&self, index: u32) -> Option<u64> { Some(self.entries.get(index as usize)?.tag) }
+
+    pub fn oldest(&self) -> Option<u32> { slot(self.oldest) }
+    pub fn newest(&self) -> Option<u32> { slot(self.newest) }
+    pub fn newer(&self, index: u32) -> Option<u32> { slot(self.entries.get(index as usize)?.newer) }
+    pub fn older(&self, index: u32) -> Option<u32> { slot(self.entries.get(index as usize)?.older) }
+
+    /// A name for what is in the slot now. It finds nothing once the slot has another value.
+    pub fn key(&self, index: u32) -> Option<u64> {
+        let entry = self.entries.get(index as usize)?;
+        if entry.value.is_none() { return None; }
+        Some(((entry.generation as u64) << 32) | index as u64)
+    }
+
+    pub fn resolve(&self, key: u64) -> Option<u32> {
+        let index = (key & 0xffff_ffff) as u32;
+        if self.key(index)? == key { Some(index) } else { None }
+    }
+
+    /// The first used slot at or after this one, in the order of slots.
+    pub fn used_from(&self, start: u32) -> Option<u32> {
+        for index in start..self.capacity {
+            match self.entries.get(index as usize) {
+                None => return None,
+                Some(entry) => if entry.value.is_some() { return Some(index); },
+            }
+        }
+        None
+    }
+
+    /// Links the slot in as the newest.
+    fn link(&mut self, index: u32) {
+        let newest = self.newest;
+        if let Some(entry) = self.entries.get_mut(index as usize) {
+            entry.older = newest;
+            entry.newer = NONE;
+        }
+        if let Some(entry) = self.entries.get_mut(newest as usize) { entry.newer = index; }
+        if self.oldest == NONE { self.oldest = index; }
+        self.newest = index;
+    }
+
+    fn unlink(&mut self, index: u32) {
+        let Some(entry) = self.entries.get(index as usize) else { return; };
+        let older = entry.older;
+        let newer = entry.newer;
+        if let Some(entry) = self.entries.get_mut(older as usize) { entry.newer = newer; }
+        if let Some(entry) = self.entries.get_mut(newer as usize) { entry.older = older; }
+        if self.oldest == index { self.oldest = newer; }
+        if self.newest == index { self.newest = older; }
+    }
+
+    pub fn touch(&mut self, index: u32) {
+        if self.newest == index || self.get(index).is_none() { return; }
+        self.unlink(index);
+        self.link(index);
+    }
+
+    /// Takes a free slot as the newest. Without one the value is dropped.
+    pub fn insert(&mut self, tag: u64, value: T) -> Option<u32> {
+        if self.is_full() { return None; }
+        let head = self.head(tag);
+        let chain = *self.heads.get(head)?;
+        let index = if self.free != NONE {
+            let index = self.free;
+            let entry = self.entries.get_mut(index as usize)?;
+            self.free = entry.chain;
+            entry.tag = tag;
+            entry.chain = chain;
+            entry.value = Some(value);
+            index
+        } else {
+            let index = u32::try_from(self.entries.len()).ok()?;
+            if index >= self.capacity { return None; }
+            self.entries.try_push(Entry { tag, generation: 0, chain, older: NONE, newer: NONE, value: Some(value) }).ok()?;
+            index
+        };
+        if let Some(first) = self.heads.get_mut(head) { *first = index; }
+        self.link(index);
+        self.len = self.len.saturating_add(1);
+        Some(index)
+    }
+
+    pub fn remove(&mut self, index: u32) -> Option<T> {
+        let entry = self.entries.get_mut(index as usize)?;
+        let value = entry.value.take()?;
+        let tag = entry.tag;
+        let chain = entry.chain;
+        entry.generation = entry.generation.wrapping_add(1);
+        self.unlink(index);
+        let head = self.head(tag);
+        let mut at = self.heads.get(head).copied().unwrap_or(NONE);
+        if at == index {
+            if let Some(first) = self.heads.get_mut(head) { *first = chain; }
+        } else {
+            for _ in 0..self.capacity {
+                let Some(entry) = self.entries.get_mut(at as usize) else { break; };
+                if entry.chain == index { entry.chain = chain; break; }
+                at = entry.chain;
+            }
+        }
+        if let Some(entry) = self.entries.get_mut(index as usize) { entry.chain = self.free; }
+        self.free = index;
+        self.len = self.len.saturating_sub(1);
+        Some(value)
+    }
+}

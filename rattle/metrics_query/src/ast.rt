@@ -1,6 +1,7 @@
 //! Bounded canonical query values.
-pub use metrics_core::scope::{ScopeKind, MAX_SCOPE_BYTES, MAX_SCOPE_PARTS};
-use metrics_core::{boundary_prefix, valid_text};
+ghost { use Rattle.metrics_core.types as core_types };
+pub use metrics_core::scope::{ScopeKind, ScopeSelector, MAX_SCOPE_BYTES, MAX_SCOPE_PARTS};
+use metrics_core::{Grant, Scope, valid_peer_label_key, valid_text};
 
 pub const MAX_QUERY_BYTES: usize = 16 * 1024;
 pub const MAX_NAME_BYTES: usize = 256;
@@ -10,55 +11,17 @@ pub const MAX_GROUP_KEYS: usize = 16;
 pub const MAX_PIPELINE_FIELDS: usize = 64;
 pub const MAX_TOPK: u32 = 1000;
 pub const MAX_WINDOW_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+pub const MIN_EVERY_MS: u64 = 100;
+pub const MIN_RATE_WINDOW_MS: u64 = 1_000;
 pub const DEFAULT_EVERY_MS: u64 = 1000;
 pub const DEFAULT_STALENESS_MS: u64 = 30 * 1000;
 pub const MAX_TRACK_BYTES: usize = 1024;
 
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
-pub enum QueryError { Invalid, InvalidUtf8, Limit, Allocation, Unauthorized, NonCanonical, Truncated, Unsupported, Overflow }
-
-// Keep the owned prefix directly visible to the authorize postcondition.
-// The core prefix accessor has no postcondition relating it to its owner.
-#[derive(Eq, PartialEq, Drop)]
-pub struct ScopeSelector { pub kind: ScopeKind, prefix: String }
-
-impl ScopeSelector {
-    pub fn new(kind: ScopeKind, prefix: &str) -> Result<ScopeSelector, QueryError> {
-        if !boundary_prefix(prefix, prefix) { return Err(QueryError::Invalid); }
-        Ok(ScopeSelector { kind, prefix: own_text(prefix, MAX_SCOPE_BYTES)? })
-    }
-    pub fn prefix(&self) -> &str
-        ensures { result.now ≡ self.now.prefix }
-    { self.prefix.as_str() }
-
-    pub fn matches(&self, scope: &str, overflow: bool) -> bool
-        ensures { result ≡ true → specs.boundary_prefix self.now.prefix scope.now ≡ true }
-    {
-        let prefix = self.prefix.as_str();
-        if !boundary_prefix(prefix, scope) { return false; }
-        match self.kind {
-            ScopeKind::Exact => !overflow && scope == prefix,
-            ScopeKind::Recursive => true,
-            ScopeKind::Overflow => overflow && scope == prefix,
-            ScopeKind::Direct => {
-                if overflow { return scope == prefix; }
-                // Both inputs are valid. Count only unescaped separators after the boundary.
-                let Some(rest) = scope.get(prefix.len().saturating_add(1)..) else { return false; };
-                let mut escaped = false;
-                for byte in rest.as_bytes() {
-                    if escaped { escaped = false; }
-                    else if *byte == b'\\' { escaped = true; }
-                    else if *byte == b'/' { return false; }
-                }
-                true
-            },
-        }
-    }
-}
+pub enum QueryError { Invalid, InvalidUtf8, Limit, Allocation, Unauthorized, NonCanonical, Truncated, Unsupported, Overflow, TypeMismatch }
 
 // One membership test can list as many alternatives as a plan has predicates.
 pub const MAX_IN_VALUES: usize = MAX_PREDICATES;
-// Same ceiling as a metrics_wire label set.
 pub const MAX_LABELS: usize = 64;
 
 #[derive(Eq, PartialEq, Drop)]
@@ -119,25 +82,52 @@ fn glob(pattern: &str, value: &str) -> bool {
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub enum RateOp { Raw, Rate { window_ms: u64 }, Increase { window_ms: u64 }, Delta { window_ms: u64 } }
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
-pub enum OrderBy { Value, Name }
+pub enum OrderBy { Value, Key }
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub struct TopKSpec { pub k: u32, pub order_by: OrderBy }
 #[derive(Eq, PartialEq, Drop)]
-pub enum AggregateOp { Sum, Avg, Min, Max, Count, CountDistinct { label: String }, Quantile { milli: u32 } }
+pub enum AggregateOp { Sum, Avg, Min, Max, Count, CountDistinct { label: String }, HistogramQuantile { milli: u32 } }
 #[derive(Eq, PartialEq, Drop)]
-pub enum GroupKey { Label { name: String }, Prefix { depth: u8 } }
+pub enum GroupKey { Label { name: String }, Prefix { relative_depth: u8 } }
 #[derive(Eq, PartialEq, Drop)]
 pub enum EventRollup { Count { group_by: Vec<GroupKey> } }
 #[derive(Eq, PartialEq, Drop)]
 pub enum QueryKind {
     Metrics {
-        name: Option<String>,
+        name: String,
         rate: RateOp,
         aggregate: AggregateOp,
         group_by: Vec<GroupKey>,
         topk: Option<TopKSpec>,
     },
     Events { kind: Option<String>, rollup: Option<EventRollup> },
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum SignalKind { Counter, Gauge, ExpHistogram }
+
+#[derive(Copy, Clone, Drop)]
+pub struct SignalOperatorMatrix;
+impl SignalOperatorMatrix {
+    pub fn check(signal: SignalKind, rate: RateOp, aggregate: &AggregateOp) -> Result<(), QueryError> {
+        match signal {
+            SignalKind::Counter => {
+                if !matches!(rate, RateOp::Rate { .. } | RateOp::Increase { .. }) { return Err(QueryError::TypeMismatch); }
+                if matches!(aggregate, AggregateOp::HistogramQuantile { .. }) { return Err(QueryError::TypeMismatch); }
+            },
+            SignalKind::Gauge => {
+                if !matches!(rate, RateOp::Raw | RateOp::Delta { .. }) { return Err(QueryError::TypeMismatch); }
+                if matches!(aggregate, AggregateOp::HistogramQuantile { .. }) { return Err(QueryError::TypeMismatch); }
+            },
+            SignalKind::ExpHistogram => {
+                if !matches!(rate, RateOp::Increase { .. }) { return Err(QueryError::TypeMismatch); }
+                if !matches!(aggregate, AggregateOp::HistogramQuantile { .. } | AggregateOp::Count | AggregateOp::Sum) {
+                    return Err(QueryError::TypeMismatch);
+                }
+            },
+        }
+        Ok(())
+    }
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
@@ -151,38 +141,45 @@ pub struct Plan {
     pub(crate) window: WindowSpec,
 }
 
+#[derive(Eq, PartialEq, Drop)]
+pub struct AuthorizedPlan {
+    plan: Plan,
+    grant: Grant,
+}
+
 impl Plan {
     pub fn new(scope: ScopeSelector, mut kind: QueryKind, predicates: Vec<LabelPredicate>, window: WindowSpec) -> Result<Plan, QueryError> {
         if predicates.len() > MAX_PREDICATES { return Err(QueryError::Limit); }
-        if window.every_ms == 0 || window.every_ms > MAX_WINDOW_MS ||
-            window.staleness_ms == 0 || window.staleness_ms > MAX_WINDOW_MS { return Err(QueryError::Invalid); }
-        let reserved = match &mut kind {
+        if window.every_ms < MIN_EVERY_MS || window.every_ms > MAX_WINDOW_MS ||
+            window.staleness_ms < window.every_ms || window.staleness_ms > MAX_WINDOW_MS { return Err(QueryError::Invalid); }
+        let scope_depth = scope_depth(scope.prefix()).ok_or(QueryError::Invalid)?;
+        match &mut kind {
             QueryKind::Metrics { name, rate, aggregate, group_by, topk } => {
-                if let Some(s) = name { validate_text(s.as_str(), MAX_NAME_BYTES)?; }
+                validate_text(name.as_str(), MAX_NAME_BYTES)?;
                 if !valid_rate(*rate) { return Err(QueryError::Invalid); }
                 if let Some(spec) = topk {
-                    if spec.k == 0 || spec.k > MAX_TOPK { return Err(QueryError::Limit); }
+                    if spec.k == 0 || spec.k > MAX_TOPK || group_by.is_empty() { return Err(QueryError::Invalid); }
                 }
-                if let AggregateOp::Quantile { milli } = aggregate {
+                if let AggregateOp::HistogramQuantile { milli } = aggregate {
                     if *milli > 1_000_000 { return Err(QueryError::Invalid); }
+                    if !matches!(rate, RateOp::Increase { .. }) { return Err(QueryError::TypeMismatch); }
                 }
-                if let AggregateOp::CountDistinct { label } = aggregate { validate_text(label.as_str(), MAX_NAME_BYTES)?; }
-                normalize_groups(group_by)?;
-                "name"
+                if let AggregateOp::CountDistinct { label } = aggregate {
+                    if !valid_peer_label_key(label.as_str(), MAX_NAME_BYTES) { return Err(QueryError::Invalid); }
+                }
+                normalize_groups(group_by, scope_depth)?;
             },
             QueryKind::Events { kind, rollup } => {
                 if let Some(s) = kind { validate_text(s.as_str(), MAX_TEXT_BYTES)?; }
-                if let Some(EventRollup::Count { group_by }) = rollup { normalize_groups(group_by)?; }
-                if window.staleness_ms != DEFAULT_STALENESS_MS || (rollup.is_none() && window.every_ms != DEFAULT_EVERY_MS) {
-                    return Err(QueryError::Invalid);
+                if let Some(EventRollup::Count { group_by }) = rollup { normalize_groups(group_by, scope_depth)?; }
+                if rollup.is_none() && (window.every_ms != DEFAULT_EVERY_MS || window.staleness_ms != DEFAULT_STALENESS_MS) {
+                    return Err(QueryError::NonCanonical);
                 }
-                "kind"
             },
-        };
+        }
         let mut sorted = Vec::new();
         for mut predicate in predicates {
-            validate_text(predicate.key.as_str(), MAX_NAME_BYTES)?;
-            if predicate.key.as_str() == reserved { return Err(QueryError::Invalid); }
+            if !valid_peer_label_key(predicate.key.as_str(), MAX_NAME_BYTES) { return Err(QueryError::Invalid); }
             match &mut predicate.op {
                 PredicateOp::In(values) => normalize_values(values)?,
                 PredicateOp::Equal(s) | PredicateOp::NotEqual(s) | PredicateOp::Glob(s) | PredicateOp::Prefix(s) =>
@@ -190,6 +187,11 @@ impl Plan {
             }
             for other in &mut sorted {
                 if predicate == *other { return Err(QueryError::NonCanonical); }
+                if contradictory(&predicate, other) { return Err(QueryError::Invalid); }
+            }
+            // Compare against every already accepted predicate before sorting. An
+            // insertion swap must never hide a contradiction from a later item.
+            for other in &mut sorted {
                 if predicate_before(&predicate, other) { std::mem::swap(&mut predicate, other); }
             }
             sorted.try_push(predicate).map_err(|_| QueryError::Allocation)?;
@@ -197,49 +199,82 @@ impl Plan {
         Ok(Plan { scope, kind, predicates: sorted, window })
     }
 
-    pub fn authorize(&self, grant: &str) -> Result<(), QueryError>
-        ensures { result ≡ Ok tt → specs.boundary_prefix grant.now self.now.scope.prefix ≡ true }
-    {
-        if !boundary_prefix(grant, self.scope.prefix()) { return Err(QueryError::Unauthorized); }
-        Ok(())
-    }
-
-    pub fn matches_scope(&self, scope: &str, overflow: bool) -> bool
-        ensures { result ≡ true → specs.boundary_prefix self.now.scope.prefix scope.now ≡ true }
-    { self.scope.matches(scope, overflow) }
-
-    /// Conjunction over the labels of one series or event. A missing key
-    /// never matches, even for !=. Names and event kinds are separate fields.
-    pub fn matches_labels(&self, labels: &[(&str, &str)]) -> bool
-        ensures { result ≡ true → length labels.now ≤ 64 }
-    {
-        if labels.len() > MAX_LABELS { return false; }
-        for predicate in &self.predicates {
-            let mut found = false;
-            for (key, value) in labels {
-                if *key == predicate.key.as_str() {
-                    if found || !valid_text(value, MAX_TEXT_BYTES) || !predicate.op.matches(value) { return false; }
-                    found = true;
-                }
-            }
-            if !found { return false; }
+    pub fn authorize(self, grant: &Grant) -> Result<AuthorizedPlan, QueryError>
+        ensures { (value : _) → result ≡ Ok value → (value.plan ≡ self) × (value.grant ≡ grant.now) }
+        ensures contained {
+            (value : _) (p : _) → result ≡ Ok value → grant.now ≡ core_types.scope-Grant.Prefix p →
+            specs.boundary_prefix p.text value.plan.scope.prefix.text ≡ true
         }
-        true
+    {
+        if !grant.allows_selector(&self.scope) { return Err(QueryError::Unauthorized); }
+        let owned = match grant {
+            Grant::Root => Grant::Root,
+            Grant::Prefix(prefix) => Grant::Prefix(Scope::parse(prefix.as_str()).ok_or(QueryError::Allocation)?),
+        };
+        Ok(AuthorizedPlan { plan: self, grant: owned })
     }
 
     pub fn scope(&self) -> &ScopeSelector { &self.scope }
     pub fn kind(&self) -> &QueryKind { &self.kind }
     pub fn predicates(&self) -> &[LabelPredicate] { &self.predicates }
     pub fn window(&self) -> WindowSpec { self.window }
+
+    /// Conjunction over the labels of one series or event. A missing key
+    /// never matches, even for !=. Names and event kinds are separate fields.
+    pub fn matches_labels(&self, labels: &[(&str, &str)]) -> bool {
+        matches_labels(&self.predicates, labels)
+    }
 }
 
-fn normalize_groups(groups: &mut Vec<GroupKey>) -> Result<(), QueryError> {
+impl AuthorizedPlan {
+    pub fn plan(&self) -> &Plan { &self.plan }
+    pub fn scope(&self) -> &ScopeSelector { self.plan.scope() }
+    pub fn kind(&self) -> &QueryKind { self.plan.kind() }
+    pub fn predicates(&self) -> &[LabelPredicate] { self.plan.predicates() }
+    pub fn window(&self) -> WindowSpec { self.plan.window() }
+    pub fn matches_labels(&self, labels: &[(&str, &str)]) -> bool { self.plan.matches_labels(labels) }
+
+    pub fn matches_scope(&self, scope: &Scope, overflow: bool) -> bool
+        ensures {
+            (p : _) → self.now.grant ≡ core_types.scope-Grant.Prefix p → result ≡ true →
+            specs.boundary_prefix p.text scope.now.text ≡ true
+        }
+        ensures selected {
+            result ≡ true → specs.boundary_prefix self.now.plan.scope.prefix.text scope.now.text ≡ true
+        }
+    {
+        self.grant.allows(scope) && self.plan.scope.matches(scope.as_str(), overflow)
+    }
+}
+
+fn matches_labels(predicates: &[LabelPredicate], labels: &[(&str, &str)]) -> bool {
+    if labels.len() > MAX_LABELS { return false; }
+    for predicate in predicates {
+        let mut found = false;
+        for (key, value) in labels {
+            if *key == predicate.key.as_str() {
+                if found || !valid_text(value, MAX_TEXT_BYTES) || !predicate.op.matches(value) { return false; }
+                found = true;
+            }
+        }
+        if !found { return false; }
+    }
+    true
+}
+
+fn normalize_groups(groups: &mut Vec<GroupKey>, scope_depth: usize) -> Result<(), QueryError> {
     if groups.len() > MAX_GROUP_KEYS { return Err(QueryError::Limit); }
     let mut sorted = Vec::new();
     for mut group in std::mem::take(groups) {
         match &group {
-            GroupKey::Label { name } => validate_text(name.as_str(), MAX_NAME_BYTES)?,
-            GroupKey::Prefix { depth } => if *depth == 0 || *depth as usize > MAX_SCOPE_PARTS { return Err(QueryError::Invalid); },
+            GroupKey::Label { name } => {
+                if !valid_peer_label_key(name.as_str(), MAX_NAME_BYTES) { return Err(QueryError::Invalid); }
+            },
+            GroupKey::Prefix { relative_depth } => {
+                if *relative_depth == 0 || scope_depth.checked_add(*relative_depth as usize).ok_or(QueryError::Overflow)? > MAX_SCOPE_PARTS {
+                    return Err(QueryError::Invalid);
+                }
+            },
         }
         for other in &mut sorted {
             if group == *other { return Err(QueryError::NonCanonical); }
@@ -252,12 +287,12 @@ fn normalize_groups(groups: &mut Vec<GroupKey>) -> Result<(), QueryError> {
 }
 
 fn normalize_values(values: &mut Vec<String>) -> Result<(), QueryError> {
-    if values.is_empty() { return Err(QueryError::Invalid); }
+    if values.len() < 2 { return Err(QueryError::NonCanonical); }
     if values.len() > MAX_IN_VALUES { return Err(QueryError::Limit); }
     let mut sorted: Vec<String> = Vec::new();
     for mut value in std::mem::take(values) {
         validate_text(value.as_str(), MAX_TEXT_BYTES)?;
-        if sorted.iter().any(|s| s.as_str() == value.as_str()) { continue; }
+        if sorted.iter().any(|s| s.as_str() == value.as_str()) { return Err(QueryError::NonCanonical); }
         for other in &mut sorted {
             if value.as_str() < other.as_str() { std::mem::swap(&mut value, other); }
         }
@@ -265,6 +300,16 @@ fn normalize_values(values: &mut Vec<String>) -> Result<(), QueryError> {
     }
     *values = sorted;
     Ok(())
+}
+
+fn contradictory(a: &LabelPredicate, b: &LabelPredicate) -> bool {
+    if a.key != b.key { return false; }
+    match (&a.op, &b.op) {
+        (PredicateOp::Equal(x), PredicateOp::Equal(y)) => x != y,
+        (PredicateOp::Equal(x), PredicateOp::NotEqual(y)) |
+        (PredicateOp::NotEqual(y), PredicateOp::Equal(x)) => x == y,
+        _ => false,
+    }
 }
 
 fn predicate_before(a: &LabelPredicate, b: &LabelPredicate) -> bool {
@@ -300,8 +345,20 @@ fn valid_rate(rate: RateOp) -> bool {
     match rate {
         RateOp::Raw => true,
         RateOp::Rate { window_ms } | RateOp::Increase { window_ms } | RateOp::Delta { window_ms } =>
-            window_ms > 0 && window_ms <= MAX_WINDOW_MS,
+            window_ms >= MIN_RATE_WINDOW_MS && window_ms <= MAX_WINDOW_MS,
     }
+}
+
+pub(crate) fn scope_depth(text: &str) -> Option<usize> {
+    if text.is_empty() { return None; }
+    let mut depth = 1usize;
+    let mut escaped = false;
+    for byte in text.as_bytes() {
+        if escaped { escaped = false; }
+        else if *byte == b'\\' { escaped = true; }
+        else if *byte == b'/' { depth = depth.checked_add(1)?; }
+    }
+    if escaped || depth > MAX_SCOPE_PARTS { None } else { Some(depth) }
 }
 
 pub(crate) fn same_bytes(a: &[u8], b: &[u8]) -> bool
@@ -317,6 +374,6 @@ fn group_before(a: &GroupKey, b: &GroupKey) -> bool {
         (GroupKey::Label { name: an }, GroupKey::Label { name: bn }) => an.as_str() < bn.as_str(),
         (GroupKey::Label { .. }, GroupKey::Prefix { .. }) => true,
         (GroupKey::Prefix { .. }, GroupKey::Label { .. }) => false,
-        (GroupKey::Prefix { depth: ad }, GroupKey::Prefix { depth: bd }) => ad < bd,
+        (GroupKey::Prefix { relative_depth: ad }, GroupKey::Prefix { relative_depth: bd }) => ad < bd,
     }
 }

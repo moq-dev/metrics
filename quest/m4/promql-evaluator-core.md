@@ -24,9 +24,6 @@ Non-goals: 100% obscure PromQL/MetricsQL parity beyond standard operational prim
 Decided 2026-12-28 (afk, `/quest-afk` anti-misuse contract):
 - ✅ Require query v3 `AuthorizedPlan` and `Grant`-authorized `scan_raw_series`. Propagate `DataQuality`, mark mixed-kind skips as `TYPE_MISMATCH_SKIPPED`, and fail with `TypeMismatch` when no usable kind remains.
 
-## Required
-- [Fail-closed query v3 and typed auth](/quest/m1/query-fail-closed-and-typed-auth.md) - supplies `AuthorizedPlan` and query v3
-
 ## Related
 
 - [Mount PromQL HTTP endpoints, alert loop, webhook delivery, and alert-test CLI](/quest/m4/promql-compat-and-alerts.md) - exposes `metrics_promql` on `/api/v1/query`, `/api/v1/query_range`, and metadata endpoints

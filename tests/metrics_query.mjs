@@ -3,7 +3,6 @@ import { readFileSync } from "node:fs";
 import { load } from "../.tmp/crates/metrics_query/wasm32/index.mjs";
 
 const encoder = new TextEncoder();
-const grant = "cdn/p1";
 const vectors = readFileSync(new URL("./metrics_query_vectors.txt", import.meta.url), "utf8").trim().split("\n");
 
 function query(api) {
@@ -12,90 +11,111 @@ function query(api) {
 	const result = (type, value) => {
 		const { tag, fields } = types["Result_" + type + "_metrics_query_ast_QueryError"].split(value);
 		if (tag === "Ok") return fields._0;
-		const error = own.QueryError.split(fields._0).tag;
-		fields._0[Symbol.dispose]();
-		throw new Error(error);
+		throw new Error(own.QueryError.split(fields._0).tag);
 	};
-	const plan = (value) => result("metrics_query_ast_Plan", value);
+	const grant = (text) => {
+		const option = own.Grant.parse(lend(text));
+		const { tag, fields } = types.Option_metrics_query_cases_Grant.split(option);
+		assert.equal(tag, "Some");
+		return fields._0;
+	};
+	const scope = (text) => {
+		const option = api.metrics_core.Scope.parse(lend(text));
+		const { tag, fields } = types.Option_metrics_core_scope_Scope.split(option);
+		assert.equal(tag, "Some");
+		return fields._0;
+	};
+	const parse = (text) => result("metrics_query_ast_Plan", own.parse(lend(text)));
+	const authorized = (text, g) => result("metrics_query_ast_AuthorizedPlan", own.parse_authorized_binding(lend(text), g));
 	return {
-		parse: (text) => plan(own.parse(lend(text), lend(grant))),
-		decode: (track) => plan(own.decode_track(lend(track), lend(grant))),
-		encode: (p) => {
-			const vec = result("Vec_u8", own.encode_plan(p));
-			const bytes = Buffer.from(types.Vec.split(vec));
-			vec[Symbol.dispose]();
-			return bytes;
+		grant,
+		scope,
+		encode: (text) => {
+			const vec = result("Vec_u8", own.encode_plan(parse(text)));
+			return Buffer.from(types.Vec.split(vec));
 		},
-		hash: (p) => result("u64", own.hash_plan(p)),
-		track: (p) => {
-			const name = result("String", own.name_plan(p));
-			const text = types.String.split(name);
-			name[Symbol.dispose]();
-			return text;
+		decodeEncode: (track, g) => {
+			const plan = result("metrics_query_ast_AuthorizedPlan", own.decode_track_binding(lend(track), g));
+			const vec = result("Vec_u8", own.authorized_encode(plan));
+			return Buffer.from(types.Vec.split(vec));
 		},
-		scope: (p, path, overflow) => own.matches_plan(p, lend(grant), lend(path), overflow),
-		matches: (p, key, value) => own.labels_case(p, lend(key), lend(value)),
+		canonical: (bytes, g) => {
+			const vec = result("Vec_u8", own.canonical_round_trip_binding(api.copy(bytes), g));
+			return Buffer.from(types.Vec.split(vec));
+		},
+		authorized,
+		authorizedEncode: (plan) => {
+			const vec = result("Vec_u8", own.authorized_encode(plan));
+			return Buffer.from(types.Vec.split(vec));
+		},
+		authorizedName: (plan) => {
+			const value = result("String", own.authorized_name(plan));
+			return types.String.split(value);
+		},
+		authorizedLabelMatch: (plan, key, value) => own.authorized_label_match(plan, lend(key), lend(value)),
+		track: (text) => {
+			const value = result("String", own.name_plan(parse(text)));
+			return types.String.split(value);
+		},
+		matchesScope: (text, g, s, overflow) => own.authorized_matches_scope(authorized(text, g), s, overflow),
+		matches: (text, key, value) => own.labels_case(parse(text), lend(key), lend(value)),
+		check: (signal, rate, aggregate) => result("unit", own.check_signal_operator(signal, rate, aggregate)),
 	};
 }
 
-{
-	const api = await load();
+const api = await load();
+api.arena(() => {
 	const q = query(api);
-	try {
-		assert.equal(api.metrics_query.query_cases(api.copy(new Uint8Array())), 0);
-		for (const line of vectors) {
-			const at = line.indexOf(" ");
-			const expected = Buffer.from(line.slice(0, at), "hex");
-			const text = line.slice(at + 1);
-			const p = q.parse(text);
-			assert.deepEqual(q.encode(p), expected, text);
-			const hash = expected.reduce((h, b) => BigInt.asUintN(64, (h ^ BigInt(b)) * 0x100000001b3n), 0xcbf29ce484222325n);
-			assert.equal(q.hash(p), hash);
-			const name = q.track(p);
-			// Every vector's prefix length fits in one varint byte.
-			const end = 3 + expected[2];
-			const prefix = expected.subarray(3, end).toString();
-			const payload = Buffer.concat([expected.subarray(0, 2), expected.subarray(end)]);
-			assert.equal(name, prefix + "/.metrics/q/" + payload.toString("base64url"));
-			const decoded = q.decode(name);
-			assert.deepEqual(q.encode(decoded), expected);
-			assert.equal(q.hash(decoded), hash);
-			assert.equal(q.track(decoded), name);
-			assert.throws(() => q.decode(name.replace(grant, "cdn/p2")), /Unauthorized/);
-			decoded[Symbol.dispose]();
-			p[Symbol.dispose]();
-			api.end();
-		}
-
-		const first = q.parse("metrics('cdn/p1/**') | where region=='eu' | sum by (region, country) | rate(10s) | topk(10,value)");
-		const second = q.parse("metrics ( 'cdn/p1/**' )|where region\u00a0== 'eu'|rate (10000ms)|sum\u2003by (country,region\u00a0)|topk ( 10, value )");
-		assert.deepEqual(q.encode(first), q.encode(second));
-		assert.equal(q.track(first), q.track(second));
-		assert.equal(q.hash(first), q.hash(second));
-		first[Symbol.dispose]();
-		second[Symbol.dispose]();
-
-		const direct = q.parse("metrics('cdn/p1/*')");
-		assert.equal(q.scope(direct, grant, true), true);
-		assert.equal(q.scope(direct, "cdn/p1/room", true), false);
-		assert.equal(q.scope(direct, "cdn/p1/room\\/a", false), true);
-		direct[Symbol.dispose]();
-
-		const events = q.parse("events('cdn/p1')|where kind=='moq.session.failed'|where region in ('us','eu','e🌍','eu')|where region~='e?'");
-		assert.equal(q.matches(events, "region", "eu"), true);
-		assert.equal(q.matches(events, "region", "e🌍"), true);
-		assert.equal(q.matches(events, "region", "us"), false);
-		assert.equal(q.matches(events, "region", "en"), false);
-		assert.equal(q.matches(events, "missing", "eu"), false);
-		events[Symbol.dispose]();
-
-		assert.throws(() => q.parse("metrics('cdn/p2/**')"), /Unauthorized/);
-		assert.throws(() => q.parse("metrics('cdn/p1')|where region ~ 'eu.*'"), /Invalid/);
-		assert.throws(() => q.parse("events('cdn/p1')|sum"), /Invalid/);
-		assert.throws(() => q.parse("metrics('cdn/p1')|rate(8d)"), /Limit/);
-	} finally {
-		api.end();
+	const g = q.grant("cdn/p1");
+	for (const line of vectors) {
+		const at = line.indexOf(" ");
+		const expected = Buffer.from(line.slice(0, at), "hex");
+		const text = line.slice(at + 1);
+		assert.deepEqual(q.encode(text), expected, text);
+		assert.equal(expected[0], 3);
+		const name = q.track(text);
+		assert.deepEqual(q.decodeEncode(name, g), expected);
+		assert.deepEqual(q.canonical(expected, g), expected);
 	}
-}
 
-console.log("metrics_query v2 Rust/WASM contract passed");
+	assert.equal(q.matchesScope("metrics('cdn/p1/**','bytes')|sum", g, q.scope("cdn/p1/child"), false), true);
+	assert.equal(q.matchesScope("events('cdn/p10/**')", api.metrics_query.Grant.root(), q.scope("cdn/p10"), false), true);
+	assert.throws(() => q.authorized("events('cdn/p10/**')", g), /Unauthorized/);
+	assert.equal(q.matchesScope("events('overflow(cdn/p1/live)')", g, q.scope("cdn/p1/live"), true), true);
+	assert.equal(q.matchesScope("events('overflow(cdn/p1/live)')", g, q.scope("cdn/p1/live"), false), false);
+	assert.throws(() => q.encode("events('cdn/p1')|where x in ('a')"), /NonCanonical/);
+	assert.throws(() => q.encode("events('cdn/p1')|stale 30s"), /Invalid/);
+	assert.throws(() => q.encode("metrics('cdn/p1','bytes')|increase(1s)|histogram_quantile(1.000001)"), /Invalid/);
+	assert.throws(() => q.matchesScope("metrics('cdn/p2/**','bytes')|sum", g, q.scope("cdn/p2/child"), false), /Unauthorized/);
+	assert.throws(() => q.encode("metrics('cdn/p1/**')|sum"), /Invalid/);
+	assert.throws(() => q.encode("metrics('cdn/p1/**','bytes')|sum|topk(1,value)"), /Invalid/);
+	assert.throws(() => q.encode("metrics('cdn/p1/**','bytes')|where x in ('a','a')|sum"), /NonCanonical/);
+	assert.throws(() => q.encode("metrics('cdn/p1/**','bytes')|where x!='a'|where x!='b'|where x=='b'|sum"), /Invalid/);
+	assert.throws(() => q.encode("metrics('cdn/p1/**','bytes')|rate(999ms)|sum"), /Invalid/);
+	assert.doesNotThrow(() => q.encode("events('cdn/p1')|count|every 1m|stale 2m"));
+	assert.throws(() => q.encode("events('cdn/p1')|count|every 1m|stale 50s"), /Invalid/);
+	assert.equal(q.matches("events('cdn/p1')|where name!='x'", "missing", "y"), false);
+	assert.equal(q.matches("events('cdn/p1')|where x~='e?*'", "x", "e😊"), true);
+	assert.equal(q.matches("events('cdn/p1')|where x~='e?*'", "x", "e"), false);
+	assert.throws(() => q.encode("metrics('cdn/p1/**','bytes')|where __internal=='x'|sum"), /Invalid/);
+
+	const authorized = q.authorized("metrics('cdn/p1/**','bytes')|where name=='pod'|sum", g);
+	assert.deepEqual(q.authorizedEncode(authorized), q.encode("metrics('cdn/p1/**','bytes')|where name=='pod'|sum"));
+	assert.equal(q.authorizedName(authorized).startsWith("cdn/p1/.metrics/q/"), true);
+	assert.equal(q.authorizedLabelMatch(authorized, "name", "pod"), true);
+	assert.equal(q.authorizedLabelMatch(authorized, "name", "other"), false);
+	assert.equal(api.metrics_query.authorized_matches_scope(authorized, q.scope("cdn/p1/child"), false), true);
+	assert.throws(() => q.authorized("metrics('cdn/p2/**','bytes')|sum", g), /Unauthorized/);
+
+	q.check(api.metrics_query.SignalKind.make("Counter", {}), api.metrics_query.RateOp.make("Rate", { window_ms: 1000n }), api.metrics_query.AggregateOp.make("Sum", {}));
+	assert.throws(() => q.check(api.metrics_query.SignalKind.make("Gauge", {}), api.metrics_query.RateOp.make("Rate", { window_ms: 1000n }), api.metrics_query.AggregateOp.make("Sum", {})), /TypeMismatch/);
+	assert.throws(() => q.encode("metrics('cdn/p1/**','bytes')|histogram_quantile(0.99)"), /TypeMismatch/);
+
+	const noncanonical = q.encode("events('cdn/p1')|where x in ('a','b')");
+	noncanonical[noncanonical.length - 1] = 0x61;
+	assert.throws(() => q.canonical(noncanonical, g), /NonCanonical/);
+
+	assert.equal(api.metrics_query.query_cases(api.copy(new Uint8Array())), 0);
+});
+
+console.log("metrics_query v3 Rust/WASM contract passed");

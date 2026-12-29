@@ -20,10 +20,6 @@ Non-goals: changing wire/track byte formats, adding `impl Model` field contracts
 - **Verification:**
   - Regenerate and publish MIR hashes (`quest gate snek prove --write --affected metrics_core metrics_query`, `snek upload`) and pass `just ci --all`.
 
-## Required
-
-- [Enforce fail-closed query grammar, typed AuthorizedPlan, and anti-DoS limits (metrics_query v3)](/quest/m1/query-fail-closed-and-typed-auth.md) - avoids conflicting with PR #38 on `metrics_core` and `metrics_query`
-
 ## Related
 
 - [Reshape metrics_ring with pooled overflow, unified histograms, and O(1) live hooks](/quest/m1/ring-reshape-and-live-hooks.md) - benefits from `ScopeSelector::matches_scope` and `DataQuality` helpers

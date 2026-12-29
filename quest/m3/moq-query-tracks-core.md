@@ -25,7 +25,6 @@ Non-goals: mounting onto the native `moq-metrics` server loop or running live `m
 
 ## Required
 
-- [Fail-closed query grammar and typed authorization](/quest/m1/query-fail-closed-and-typed-auth.md) - supplies v3 track decoding and `AuthorizedPlan`
 - [Unified 3-tier range query reader and live handoff (metrics_store)](/quest/m2/three-tier-range-reader.md) - supplies the stitched history-to-live stream
 
 ## Related

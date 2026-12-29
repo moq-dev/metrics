@@ -24,11 +24,6 @@ api.arena(() => {
 	for (const value of [NaN, Infinity, -Infinity]) {
 		assert.equal(option("metrics_core_number_Finite", core.Finite.new(value)), null);
 	}
-	for (const name of ["", "a//b", "*", "a/..", "a/.", ".overflow", "**", "a\\q", "a\u0085"]) {
-		assert.equal(call(core.boundary_prefix, name, name), false);
-	}
-	assert.equal(call(core.boundary_prefix, "a\\", "a\\/b"), false);
-	assert.equal(call(core.boundary_prefix, "a\\\\", "a\\\\/b"), true);
 	const direct = option("metrics_core_scope_ScopeSelector", call(core.ScopeSelector.new, core.ScopeKind.make("Direct", {}), "a"));
 	assert.equal(call(core.ScopeSelector.matches, direct, "a/b\\/c", false), true);
 	assert.equal(call(core.ScopeSelector.matches, direct, "a/b/c", false), false);
@@ -50,7 +45,6 @@ api.arena(() => {
 		assert.equal(scope(path), null);
 		assert.equal(grant(path), null);
 		assert.equal(selector(path), null);
-		assert.equal(call(core.boundary_prefix, path, path), false);
 	}
 	const root = Grant.root();
 	assert.equal(Grant.allows_root_overflow(root), true);

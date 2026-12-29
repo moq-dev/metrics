@@ -1,9 +1,14 @@
 //! A bounded pipeline of stages, each scanned one token at a time.
 use crate::ast::*;
+use metrics_core::Grant;
 
-pub fn parse(input: &str, grant: &str) -> Result<Plan, QueryError> { parse_bytes(input.as_bytes(), grant) }
+pub fn parse(input: &str) -> Result<Plan, QueryError> { parse_bytes(input.as_bytes()) }
 
-pub fn parse_bytes(input: &[u8], grant: &str) -> Result<Plan, QueryError> {
+pub fn parse_authorized(input: &str, grant: &Grant) -> Result<AuthorizedPlan, QueryError> {
+    parse(input)?.authorize(grant)
+}
+
+pub fn parse_bytes(input: &[u8]) -> Result<Plan, QueryError> {
     if input.len() > MAX_QUERY_BYTES { return Err(QueryError::Limit); }
     let text = std::str::from_utf8(input).map_err(|_| QueryError::InvalidUtf8)?;
     let fields = split_pipes(text)?;
@@ -15,10 +20,16 @@ pub fn parse_bytes(input: &[u8], grant: &str) -> Result<Plan, QueryError> {
     };
     source.expect("(")?;
     let selector = source.quoted(MAX_SCOPE_BYTES + 10)?;
+    let mut metric_name = None;
+    let mut event_kind = None;
+    if source.eat(",") {
+        let name = source.quoted(if events { MAX_TEXT_BYTES } else { MAX_NAME_BYTES })?;
+        if events { event_kind = Some(name); } else { metric_name = Some(name); }
+    }
     source.expect(")")?;
     source.finish()?;
+    if !events && metric_name.is_none() { return Err(QueryError::Invalid); }
     let scope = parse_scope(selector.as_str())?;
-    let mut name = None;
     let mut predicates = Vec::new();
     let mut rate = None;
     let mut aggregate = None;
@@ -31,23 +42,16 @@ pub fn parse_bytes(input: &[u8], grant: &str) -> Result<Plan, QueryError> {
         let keyword = stage.word()?;
         match keyword {
             "where" => {
-                let key = stage.word()?;
-                if key == (if events { "kind" } else { "name" }) {
-                    if name.is_some() { return Err(QueryError::NonCanonical); }
-                    stage.expect("==")?;
-                    name = Some(stage.quoted(if events { MAX_TEXT_BYTES } else { MAX_NAME_BYTES })?);
-                } else {
-                    if predicates.len() >= MAX_PREDICATES { return Err(QueryError::Limit); }
-                    let key = own_text(key, MAX_NAME_BYTES)?;
-                    let op = stage.predicate()?;
-                    predicates.try_push(LabelPredicate { key, op }).map_err(|_| QueryError::Allocation)?;
-                }
+                let key = own_text(stage.word()?, MAX_NAME_BYTES)?;
+                if predicates.len() >= MAX_PREDICATES { return Err(QueryError::Limit); }
+                let op = stage.predicate()?;
+                predicates.try_push(LabelPredicate { key, op }).map_err(|_| QueryError::Allocation)?;
             },
             "every" => {
                 if every.is_some() { return Err(QueryError::NonCanonical); }
                 every = Some(duration(stage.word()?)?);
             },
-            "stale" if !events => {
+            "stale" => {
                 if stale.is_some() { return Err(QueryError::NonCanonical); }
                 stale = Some(duration(stage.word()?)?);
             },
@@ -67,7 +71,7 @@ pub fn parse_bytes(input: &[u8], grant: &str) -> Result<Plan, QueryError> {
                 stage.expect(",")?;
                 let order_by = match stage.word()? {
                     "value" => OrderBy::Value,
-                    "name" => OrderBy::Name,
+                    "key" => OrderBy::Key,
                     _ => return Err(QueryError::Invalid),
                 };
                 stage.expect(")")?;
@@ -83,7 +87,7 @@ pub fn parse_bytes(input: &[u8], grant: &str) -> Result<Plan, QueryError> {
                     "max" => AggregateOp::Max,
                     "count" => AggregateOp::Count,
                     "count_distinct" => AggregateOp::CountDistinct { label: own_text(stage.argument()?, MAX_NAME_BYTES)? },
-                    "quantile" => AggregateOp::Quantile { milli: parse_quantile(stage.argument()?)? },
+                    "histogram_quantile" => AggregateOp::HistogramQuantile { milli: parse_quantile(stage.argument()?)? },
                     _ => return Err(QueryError::Invalid),
                 });
                 if !stage.rest.is_empty() { groups = stage.groups()?; }
@@ -92,34 +96,40 @@ pub fn parse_bytes(input: &[u8], grant: &str) -> Result<Plan, QueryError> {
         stage.finish()?;
     }
     let kind = if events {
-        if every.is_some() && aggregate.is_none() { return Err(QueryError::Invalid); }
+        if (every.is_some() || stale.is_some()) && aggregate.is_none() { return Err(QueryError::Invalid); }
         let rollup = if aggregate.is_some() { Some(EventRollup::Count { group_by: groups }) } else { None };
-        QueryKind::Events { kind: name, rollup }
+        QueryKind::Events { kind: event_kind, rollup }
     } else {
         QueryKind::Metrics {
-            name, rate: rate.unwrap_or(RateOp::Raw), aggregate: aggregate.unwrap_or(AggregateOp::Sum),
-            group_by: groups, topk,
+            name: metric_name.ok_or(QueryError::Invalid)?,
+            rate: rate.unwrap_or(RateOp::Raw),
+            aggregate: aggregate.ok_or(QueryError::Invalid)?,
+            group_by: groups,
+            topk,
         }
     };
+    let every_ms = every.unwrap_or(DEFAULT_EVERY_MS);
     let window = WindowSpec {
-        every_ms: every.unwrap_or(DEFAULT_EVERY_MS),
-        staleness_ms: stale.unwrap_or(DEFAULT_STALENESS_MS),
+        every_ms,
+        staleness_ms: stale.unwrap_or(DEFAULT_STALENESS_MS.max(every_ms)),
     };
-    let plan = Plan::new(scope, kind, predicates, window)?;
-    plan.authorize(grant)?;
-    Ok(plan)
+    Plan::new(scope, kind, predicates, window)
 }
 
 fn parse_scope(text: &str) -> Result<ScopeSelector, QueryError> {
     if let Some(inner) = text.strip_prefix("overflow(") {
-        return ScopeSelector::new(ScopeKind::Overflow, inner.strip_suffix(")").ok_or(QueryError::Invalid)?);
+        return ScopeSelector::new(ScopeKind::Overflow, inner.strip_suffix(")").ok_or(QueryError::Invalid)?).ok_or(QueryError::Invalid);
     }
-    // An escaped slash before a star belongs to an exact segment.
-    if text.ends_with("*") && !metrics_core::boundary_prefix(text, text) {
-        if let Some(prefix) = text.strip_suffix("/**") { return ScopeSelector::new(ScopeKind::Recursive, prefix); }
-        if let Some(prefix) = text.strip_suffix("/*") { return ScopeSelector::new(ScopeKind::Direct, prefix); }
+    if let Some(exact) = ScopeSelector::new(ScopeKind::Exact, text) {
+        return Ok(exact);
     }
-    ScopeSelector::new(ScopeKind::Exact, text)
+    if let Some(prefix) = text.strip_suffix("/**") {
+        if let Some(selector) = ScopeSelector::new(ScopeKind::Recursive, prefix) { return Ok(selector); }
+    }
+    if let Some(prefix) = text.strip_suffix("/*") {
+        if let Some(selector) = ScopeSelector::new(ScopeKind::Direct, prefix) { return Ok(selector); }
+    }
+    Err(QueryError::Invalid)
 }
 
 #[derive(Drop)]
@@ -202,7 +212,7 @@ impl<'a> Tokens<'a> {
         for _ in 0..MAX_GROUP_KEYS {
             let label = self.word()?;
             let group = if label == "prefix" && self.rest.starts_with("(") {
-                GroupKey::Prefix { depth: parse_u8(self.argument()?)? }
+                GroupKey::Prefix { relative_depth: parse_u8(self.argument()?)? }
             } else {
                 GroupKey::Label { name: own_text(label, MAX_NAME_BYTES)? }
             };

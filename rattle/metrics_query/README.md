@@ -1,63 +1,59 @@
 # Canonical query plans and MoQ tracks
 
-`metrics_query` parses bounded metric pipelines and structured event streams, authorizes a scope and produces a stateless v2 track name. Time ranges travel on the MoQ subscription so different ranges can reuse the same live track.
+`metrics_query` parses bounded metric pipelines and structured event streams, authorizes a scope with a typed `metrics_core::Grant`, and produces a stateless v3 track name. Time ranges travel on the MoQ subscription so different ranges reuse the same live track.
 
 ```text
-metrics('cdn/p1/**') | where name=='egress_bytes' | rate(10s) | sum by (country) | topk(10, value)
-events('cdn/p1') | where kind == 'moq.session.failed'
-events('cdn/p1/*') | where region in ('eu', 'us') | where host ~= 'edge-?' | count by (region) | every 250ms
+metrics('cdn/p1/**', 'egress_bytes') | rate(10s) | sum by (country) | topk(10, value)
+events('cdn/p1', 'moq.session.failed') | where region == 'eu'
+events('cdn/p1/*') | count by (region) | every 1s
 ```
 
 ## Pipelines
 
-Start with `metrics('<scope>')` or `events('<scope>')`. Separate stages with `|`. Unicode whitespace can surround operators, parentheses, commas and keywords. Single quotes enclose literal text. Write `''` for a literal quote. Spaces, commas and pipes inside a literal are data. In the text syntax, label keys are single words. They cannot contain whitespace, parentheses, commas, quotes, pipes or operator characters (`!`, `=`, `^`, `~`). Use the structured AST for keys that contain those characters.
+Start with `metrics('<scope>', '<metric_name>')` or `events('<scope>'[, '<event_kind>'])`. Metric names are required in the source selector. Event kinds remain optional. Label keys `name` and `kind` are ordinary labels in `where` predicates. Separate stages with `|`. Unicode whitespace may surround operators, parentheses, commas and keywords. Single quotes enclose literal text. Write `''` for a literal quote.
 
-- Scopes select an exact path (`a/b`), direct children (`a/b/*`), a subtree including its root (`a/b/**`) or only overflow at a path (`overflow(a/b)`). Direct selectors include overflow at their root. Recursive selectors include overflow throughout the subtree. Grants are literal prefixes. [Shared scope validation](../metrics_core/README.md) handles escaped slashes and backslashes.
-- Each `where` adds a condition. For metrics, `where name == 'x'` selects a metric. For events, `where kind == 'x'` selects an event kind. These selectors accept only equality and may appear once. Omitting the selector allows any name or kind. A quoted `'*'` is literal.
-- Other keys match labels. Use `==`, `!=`, `^=` for a prefix, `~=` for a glob or `in ('a', 'b')` for membership. A glob matches the entire string. `?` consumes one Unicode scalar and `*` consumes zero or more. Regex is outside Tier 1.
-- Metrics apply `raw` (default), `rate(duration)`, `increase(duration)` or `delta(duration)` before the aggregate. Choose `sum` (default), `avg`, `min`, `max`, `count`, `count_distinct(label)` or `quantile(0..1)` with up to six fractional digits. Follow the aggregate with an optional `by (label, prefix(depth), ...)`. A separate `topk(k, value)` or `topk(k, name)` ranks the resulting groups. Without `by`, the aggregate produces just one group. Move grouping from v1 `topk(10, value) by (country)` to `sum by (country) | topk(10, value)`.
-- Events stream raw records by default. Add `count` with optional grouping for per-step counts. Metric rates, other aggregates, ranking and staleness are invalid for events.
-- Metrics and event counts accept `every duration` (default `1s`). Metrics also accept `stale duration` (default `30s`). Durations are positive integers with units `ms`, `s`, `m`, `h` or `d`.
+- Scopes select an exact path (`a/b`), direct children (`a/b/*`), a subtree including its root (`a/b/**`) or only overflow at a path (`overflow(a/b)`). Grouping with `prefix(depth)` is relative to the queried scope and cannot move above it.
+- Each `where` adds a condition. Label keys must be valid text and cannot start with `__`. In the text syntax, whitespace, parentheses, commas, single quotes and the characters `!=^~` end a key. Use the structured AST for keys containing those characters.
+- Use `==`, `!=`, `^=` for a prefix, `~=` for a glob or `in ('a', 'b')` for membership. Membership values are sorted and must be unique, with at least two values. A missing label never matches, including for `!=`.
+- Metrics require an explicit aggregate. Choose `sum`, `avg`, `min`, `max`, `count`, `count_distinct(label)` or `histogram_quantile(0..1)`. Apply `raw`, `rate(duration)`, `increase(duration)` or `delta(duration)` before the aggregate. `topk(k, value)` or `topk(k, key)` requires grouping.
+- Events stream raw records by default. Add `count` with optional grouping for per-step counts. Only event counts and metrics accept `every` and `stale`.
+- Durations use an integer followed by `ms`, `s`, `m`, `h` or `d`. `every` is at least `100ms`. Rate, increase and delta windows are at least `1s`. The maximum window is seven days. Omitted `stale` defaults to `max(30s, every)`, and an explicit stale window cannot be shorter than `every`.
 
-Stage order normalizes to the same plan. Only `where` may repeat. Predicates and group keys are sorted and duplicates rejected. Each membership list is sorted and deduplicated.
+Predicates and group keys are sorted. Contradictory equalities and equality/inequality pairs are rejected. A valid pipeline can still be too long to publish as a track.
 
 | Budget | Limit |
 | --- | --- |
 | Query UTF-8 bytes / fields including source | 16 KiB / 64 |
-| Scope prefix or grant | 4,096 bytes / 32 segments |
+| Scope prefix | 4,096 bytes / 32 segments |
 | Name or key / text literal | 256 / 512 bytes |
-| Predicates / entries per membership list before deduplication / group keys | 32 / 32 / 16 |
-| Input labels per series or event | 64, matching the wire limit |
+| Predicates / membership entries / group keys | 32 / 32 / 16 |
+| Input labels per series or event | 64 |
 | Ranking size / window | 1,000 / 7 days |
 | Standalone canonical bytes / entire track name | 1,024 bytes each |
 
-The last two byte limits apply when encoding or decoding their respective forms. A valid pipeline may be too long to publish as a track.
+## AST and authorization
 
-## AST and bindings
+`parse` and `parse_bytes` return a `Plan` for syntax and canonicalization. `Plan::authorize(&Grant)`, `parse_authorized`, `decode_plan`, and `decode_track` construct an opaque `AuthorizedPlan`. It owns a copy of the grant and checks both the grant and the selector in `matches_scope(&Scope, overflow)`. Even root grants require a concrete selector on the track.
 
-`Plan::kind()` exposes `QueryKind::Metrics` with independent `aggregate` and optional `topk`, or `QueryKind::Events` with an optional `EventRollup::Count`. In Rattle, call `Plan::matches_labels` with a borrowed slice of key/value pairs from one series or event. All predicates must match. A missing or repeated queried key fails the match, including for `!=`. Check the signal, metric name or event kind and scope separately. The glob evaluator uses one fixed row of 513 booleans and visits at most one cell per pattern and input character pair.
+The Rattle APIs take native `metrics_core::Grant` values. Generated Rust and wasm32 callers use `Grant::parse` or explicit `Grant::root` to build an [opaque owner](https://github.com/kixel-ai/snek/issues/674) for `parse_authorized_binding`, `decode_plan_binding`, `decode_track_binding` and `canonical_round_trip_binding`. Reuse the returned plan with `authorized_matches_scope`, `authorized_encode`, `authorized_name` and `authorized_label_match`.
 
-Generated Rust and WebAssembly callers obtain an authorized opaque plan from `parse`, `parse_bytes`, `decode_plan` or `decode_track`. Borrow the same plan for `matches_plan(&plan, grant, scope, overflow)`, `encode_plan(&plan)`, `hash_plan(&plan)` and `name_plan(&plan)`. Dispose of the WebAssembly handle after its last use.
+Parsing cannot determine a metric's signal kind. Live and store evaluators must call `SignalOperatorMatrix::check` when attaching a series. Counters require `rate` or `increase` and gauges require `raw` or `delta`. Neither accepts histogram quantiles. Exponential histograms require `increase` with `histogram_quantile`, `count` or `sum`.
 
-## Canonical v2
+## Canonical v3
 
-Version 1 plans and tracks are rejected. Reparse the query to migrate. Standalone bytes start with version byte `2`, selector tag (exact, direct, recursive, overflow in order from zero) and a length-prefixed scope prefix. All lengths, counts, durations and integer arguments use canonical unsigned LEB128 from `metrics_core`. Strings contain UTF-8 bytes. A zero length denotes an omitted optional name or kind.
+Version 2 and earlier plans are rejected. Standalone bytes start with byte tag `3`, followed by a selector tag and a length-prefixed scope prefix. Metric plans use kind tag `0`, rate tags `0..3`, aggregate tags `0..6`, and event plans use kind tag `1` with rollup tag `0` or `1`. All lengths, counts, durations and integer arguments use canonical unsigned LEB128 from `metrics_core`. Metric names are length-prefixed required text. Event kinds use a zero length for omission. Group prefixes store relative depth. Event-count rollups encode both `every` and `stale`, while raw event plans retain the default windows. The suffix of `<scope>/.metrics/q/<base64url>` omits the scope prefix, which is restored from the path during decoding.
 
-- Signal tag `0` carries the optional metric name, rate, aggregate, group list, optional ranking, step and staleness. Rate and aggregate tags follow the order listed above, from zero. Quantiles store millionths. Group keys use `0` plus a label or `1` plus a depth. A present ranking uses `1`, size and order (`0` value, `1` name). Absence uses `0`.
-- Signal tag `1` carries the optional event kind, then `0` for raw records or `1` for counts with a group list and step.
-- Both end with a counted predicate list. Each entry contains the key, a tag from zero in the operator order above, then a string or a counted list of strings for membership.
-
-The 64-bit FNV-1a hash covers the standalone bytes including scope. A track uses `<scope>/.metrics/q/<base64url>`. The unpadded suffix encodes the same bytes with the scope length and text omitted. Decoding restores the prefix from the path and checks it against the grant. Both decoders re-encode to reject noncanonical input.
+Unseeded FNV-1a plan hashes are removed. Downstream view tables should key canonical bytes with their seeded hash state.
 
 ## Proven and tested
 
 <!-- proven -->
 | Claim | Evidence |
 | --- | --- |
-| The parser, AST, matcher, codecs and hash terminate without panics or undefined behavior and use only fallible allocation. A successful label match has at most 64 input labels. | **Proven** on Rattle MIR under [Allows.antt](specs/Allows.antt) and the [AST contracts](src/ast.rt). |
-| Successful scope matches imply selector containment. Authorization implies grant containment of the plan prefix. A successful `matches_plan` implies grant containment of the requested scope. | **Proven** by the [scope contracts](src/ast.rt), [binding contract](src/canonical.rt) and [shared prefix proof](../metrics_core/proofs/Lib.antt). |
-| Whenever `canonical_round_trip` succeeds, the returned bytes equal its input. | **Proven** by the [postcondition](src/canonical.rt) and [byte equality proof](proofs/Lib.antt). |
-| Predicate semantics, normalization, authorization behavior, exact bytes, hashes and track round trips agree across generated Rust and wasm32. | **Tested** in [Rust](../../tests/metrics_query.rs) and [Node](../../tests/metrics_query.mjs) using [shared vectors](../../tests/metrics_query_vectors.txt). Rust also compares globs with an independent recursive matcher. |
+| The parser, AST, matcher, codecs, authorization wrapper and signal matrix are total, never panic, and use only fallible allocation. | **Proven** on Rattle MIR under [Allows.antt](specs/Allows.antt) and the contracts in [ast.rt](src/ast.rt). |
+| Successful authorization preserves the original plan and grant. A scope match lies under both the granted prefix (if any) and the selector prefix. | **Proven** by the `Plan::authorize` and `AuthorizedPlan::matches_scope` postconditions and shared `metrics_core` contracts. |
+| Successful `canonical_round_trip` returns bytes identical to its input. | **Proven** by the postcondition in [canonical.rt](src/canonical.rt). |
+| Predicate semantics, normalization, authorization, exact bytes and track round trips agree across generated Rust and wasm32. | **Tested** in [Rust](../../tests/metrics_query.rs) and [Node](../../tests/metrics_query.mjs) using [shared vectors](../../tests/metrics_query_vectors.txt). |
 <!-- /proven -->
 
-Proofs end at MIR. Translation, bindings, host allocators and runtimes are tested. This crate uses no foreign axioms, network I/O or storage. Run `just prove` on Linux and `just test` in the development shell.
+Proofs cover Rattle MIR. Generated Rust, WebAssembly glue, host allocators and runtime behavior are tested separately. This crate uses no foreign I/O or storage. Run `just prove` on Linux and `just test` in the development shell.

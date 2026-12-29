@@ -1,8 +1,8 @@
 //! Stable binary plan encoding and self-describing MoQ track names.
 use crate::ast::*;
-use metrics_core::{boundary_prefix, put_varint};
+use metrics_core::put_varint;
 
-pub(crate) const VERSION: u8 = 2;
+pub(crate) const VERSION: u8 = 3;
 pub(crate) const TRACK_PATH: &str = "/.metrics/q/";
 
 impl Plan {
@@ -16,7 +16,7 @@ impl Plan {
         match &self.kind {
             QueryKind::Metrics { name, rate, aggregate, group_by, topk } => {
                 put_byte(&mut out, 0)?;
-                put_optional(&mut out, name)?;
+                put_text(&mut out, name.as_str())?;
                 match rate {
                     RateOp::Raw => put_byte(&mut out, 0)?,
                     RateOp::Rate { window_ms } => { put_byte(&mut out, 1)?; put_u64(&mut out, *window_ms)?; },
@@ -30,7 +30,7 @@ impl Plan {
                     AggregateOp::Max => put_byte(&mut out, 3)?,
                     AggregateOp::Count => put_byte(&mut out, 4)?,
                     AggregateOp::CountDistinct { label } => { put_byte(&mut out, 5)?; put_text(&mut out, label.as_str())?; },
-                    AggregateOp::Quantile { milli } => { put_byte(&mut out, 6)?; put_u64(&mut out, *milli as u64)?; },
+                    AggregateOp::HistogramQuantile { milli } => { put_byte(&mut out, 6)?; put_u64(&mut out, *milli as u64)?; },
                 }
                 put_groups(&mut out, group_by)?;
                 match topk {
@@ -38,7 +38,7 @@ impl Plan {
                     Some(spec) => {
                         put_byte(&mut out, 1)?;
                         put_u64(&mut out, spec.k as u64)?;
-                        put_byte(&mut out, match spec.order_by { OrderBy::Value => 0, OrderBy::Name => 1 })?;
+                        put_byte(&mut out, match spec.order_by { OrderBy::Value => 0, OrderBy::Key => 1 })?;
                     },
                 }
                 put_u64(&mut out, self.window.every_ms)?;
@@ -53,6 +53,7 @@ impl Plan {
                         put_byte(&mut out, 1)?;
                         put_groups(&mut out, group_by)?;
                         put_u64(&mut out, self.window.every_ms)?;
+                        put_u64(&mut out, self.window.staleness_ms)?;
                     },
                 }
             },
@@ -75,7 +76,6 @@ impl Plan {
     }
 
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, QueryError> { self.encode(true) }
-    pub fn canonical_hash(&self) -> Result<u64, QueryError> { Ok(hash_bytes(&self.canonical_bytes()?)) }
 
     pub fn track_name(&self) -> Result<String, QueryError> {
         let prefix = self.scope.prefix();
@@ -88,6 +88,18 @@ impl Plan {
         out.try_push_str(encoded.as_str()).map_err(|_| QueryError::Allocation)?;
         Ok(out)
     }
+}
+
+pub fn encode_plan(plan: &Plan) -> Result<Vec<u8>, QueryError> { plan.canonical_bytes() }
+pub fn name_plan(plan: &Plan) -> Result<String, QueryError> { plan.track_name() }
+
+pub fn canonical_round_trip(bytes: &[u8], grant: &metrics_core::Grant) -> Result<Vec<u8>, QueryError>
+    ensures { (value : List ℕ) → result ≡ Ok value → value ≡ bytes.now }
+{
+    let plan = crate::decode::decode_plan(bytes, grant)?;
+    let canonical = plan.plan().canonical_bytes()?;
+    if !same_bytes(canonical.as_slice(), bytes) { return Err(QueryError::NonCanonical); }
+    Ok(canonical)
 }
 
 fn put_byte(out: &mut Vec<u8>, byte: u8) -> Result<(), QueryError> {
@@ -112,12 +124,11 @@ fn put_groups(out: &mut Vec<u8>, groups: &[GroupKey]) -> Result<(), QueryError> 
     for group in groups {
         match group {
             GroupKey::Label { name } => { put_byte(out, 0)?; put_text(out, name.as_str())?; },
-            GroupKey::Prefix { depth } => { put_byte(out, 1)?; put_byte(out, *depth)?; },
+            GroupKey::Prefix { relative_depth } => { put_byte(out, 1)?; put_byte(out, *relative_depth)?; },
         }
     }
     Ok(())
 }
-fn hash_bytes(bytes: &[u8]) -> u64 { let mut hash = 0xcbf29ce484222325u64; for byte in bytes { hash = (hash ^ (*byte as u64)).wrapping_mul(0x100000001b3u64); } hash }
 fn base64url(bytes: &[u8]) -> Result<String, QueryError> {
     let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"; let mut out = String::new();
     for chunk in bytes.chunks(3) {
@@ -128,24 +139,4 @@ fn base64url(bytes: &[u8]) -> Result<String, QueryError> {
         if chunk.len() > 2 { let Some(four) = alphabet.get(c & 63) else { return Err(QueryError::Invalid); }; out.try_push(*four as char).map_err(|_| QueryError::Allocation)?; }
     }
     Ok(out)
-}
-
-pub fn encode_plan(plan: &Plan) -> Result<Vec<u8>, QueryError> { plan.canonical_bytes() }
-pub fn hash_plan(plan: &Plan) -> Result<u64, QueryError> { plan.canonical_hash() }
-pub fn name_plan(plan: &Plan) -> Result<String, QueryError> { plan.track_name() }
-pub fn matches_plan(plan: &Plan, grant: &str, scope: &str, overflow: bool) -> bool
-    ensures { result ≡ true → specs.boundary_prefix grant.now scope.now ≡ true }
-{
-    if !boundary_prefix(grant, scope) { return false; }
-    if plan.authorize(grant).is_err() { return false; }
-    plan.matches_scope(scope, overflow)
-}
-
-pub fn canonical_round_trip(bytes: &[u8], grant: &str) -> Result<Vec<u8>, QueryError>
-    ensures { (value : List ℕ) → result ≡ Ok value → value ≡ bytes.now }
-{
-    let plan = crate::decode::decode_plan(bytes, grant)?;
-    let canonical = plan.canonical_bytes()?;
-    if !same_bytes(canonical.as_slice(), bytes) { return Err(QueryError::NonCanonical); }
-    Ok(canonical)
 }

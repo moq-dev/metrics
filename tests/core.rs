@@ -1,7 +1,6 @@
 use metrics_core::{
     DataQuality, Finite, Grant, NonNegativeFinite, PrincipalRole, Scope, ScopeKind, ScopeSelector,
-    TimeRange, boundary_prefix, decode_varint, encode_varint, unzigzag, valid_peer_label_key,
-    valid_text, zigzag,
+    TimeRange, decode_varint, encode_varint, unzigzag, valid_peer_label_key, valid_text, zigzag,
 };
 
 #[test]
@@ -58,7 +57,6 @@ fn validation_counts_segments_and_bytes_not_escaped_slashes() {
     ] {
         assert!(Scope::parse(text).is_none(), "{text:?}");
         assert!(ScopeSelector::new(ScopeKind::Exact, text).is_none());
-        assert!(!boundary_prefix(text, text));
         assert!(Grant::parse(text).is_none());
     }
     for text in [r"a\/b", r"a\\/b", r"a\/**", "中/.overflow1", "a/b"] {
@@ -98,13 +96,12 @@ fn escaped_boundaries_and_overflow_are_distinct() {
                 "{name} overflow={overflow}"
             );
             if want {
-                assert!(boundary_prefix(parent, name));
+                let grant = Grant::parse(parent).unwrap();
+                let child = Scope::parse(name).unwrap();
+                assert!(grant.allows(&child));
             }
         }
     }
-    assert!(!boundary_prefix("a", r"a\/b"));
-    assert!(!boundary_prefix(r"a\", r"a\/b"));
-    assert!(boundary_prefix(r"a\\", r"a\\/b"));
 }
 
 #[test]

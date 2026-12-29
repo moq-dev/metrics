@@ -30,7 +30,6 @@ Decided 2026-12-28 (afk, /quest-afk):
 ## Required
 
 - [Enforce fail-closed auth, transactional dedup, and typed handles in metrics_ring](/quest/m1/ring-fail-closed-ingest-contract.md) - supplies hardened `HotRing`, `first_series`/`IngestDelta` hooks, and prefix `DataQuality` watermarks
-- [Enforce fail-closed query grammar, typed AuthorizedPlan, and anti-DoS limits (metrics_query v3)](/quest/m1/query-fail-closed-and-typed-auth.md) - supplies v3 `AuthorizedPlan`, `SignalOperatorMatrix`, and proven `Plan::matches_labels`
 
 ## Related
 

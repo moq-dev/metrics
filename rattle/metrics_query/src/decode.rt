@@ -1,27 +1,27 @@
 //! Bounded inverse for canonical plan bytes and self-describing track names.
 use crate::ast::*;
 use crate::canonical::{TRACK_PATH, VERSION};
-use metrics_core::get_varint;
+use metrics_core::{get_varint, Grant, ScopeSelector};
 
-pub fn decode_plan(bytes: &[u8], grant: &str) -> Result<Plan, QueryError> {
-    let plan = decode(bytes, None, grant)?;
-    if !same_bytes(plan.canonical_bytes()?.as_slice(), bytes) { return Err(QueryError::NonCanonical); }
+pub fn decode_plan(bytes: &[u8], grant: &Grant) -> Result<AuthorizedPlan, QueryError> {
+    let plan = decode(bytes, None)?.authorize(grant)?;
+    if !same_bytes(plan.plan().canonical_bytes()?.as_slice(), bytes) { return Err(QueryError::NonCanonical); }
     Ok(plan)
 }
 
-pub fn decode_track(track: &str, grant: &str) -> Result<Plan, QueryError> {
+pub fn decode_track(track: &str, grant: &Grant) -> Result<AuthorizedPlan, QueryError> {
     if track.len() > MAX_TRACK_BYTES { return Err(QueryError::Limit); }
     let at = track.rfind(TRACK_PATH).ok_or(QueryError::Invalid)?;
     let outer = track.get(..at).ok_or(QueryError::Invalid)?;
     let start = at.checked_add(TRACK_PATH.len()).ok_or(QueryError::Overflow)?;
     let encoded = track.get(start..).ok_or(QueryError::Invalid)?;
     let bytes = base64url_decode(encoded)?;
-    let plan = decode(bytes.as_slice(), Some(outer), grant)?;
-    if plan.track_name()?.as_str() != track { return Err(QueryError::NonCanonical); }
+    let plan = decode(bytes.as_slice(), Some(outer))?.authorize(grant)?;
+    if plan.plan().track_name()?.as_str() != track { return Err(QueryError::NonCanonical); }
     Ok(plan)
 }
 
-fn decode(bytes: &[u8], outer: Option<&str>, grant: &str) -> Result<Plan, QueryError> {
+fn decode(bytes: &[u8], outer: Option<&str>) -> Result<Plan, QueryError> {
     if bytes.len() > MAX_TRACK_BYTES { return Err(QueryError::Limit); }
     let mut reader = Reader { bytes, at: 0 };
     if reader.byte()? != VERSION { return Err(QueryError::Unsupported); }
@@ -30,11 +30,11 @@ fn decode(bytes: &[u8], outer: Option<&str>, grant: &str) -> Result<Plan, QueryE
         _ => return Err(QueryError::Unsupported),
     };
     let prefix = match outer { Some(value) => value, None => reader.text(MAX_SCOPE_BYTES)? };
-    let scope = ScopeSelector::new(selector, prefix)?;
+    let scope = ScopeSelector::new(selector, prefix).ok_or(QueryError::Invalid)?;
     let mut window = WindowSpec { every_ms: DEFAULT_EVERY_MS, staleness_ms: DEFAULT_STALENESS_MS };
     let kind = match reader.byte()? {
         0 => {
-            let name = reader.optional(MAX_NAME_BYTES)?;
+            let name = reader.owned(MAX_NAME_BYTES)?;
             let rate = match reader.byte()? {
                 0 => RateOp::Raw,
                 1 => RateOp::Rate { window_ms: reader.u64()? },
@@ -49,7 +49,7 @@ fn decode(bytes: &[u8], outer: Option<&str>, grant: &str) -> Result<Plan, QueryE
                 3 => AggregateOp::Max,
                 4 => AggregateOp::Count,
                 5 => AggregateOp::CountDistinct { label: reader.owned(MAX_NAME_BYTES)? },
-                6 => AggregateOp::Quantile { milli: reader.u32()? },
+                6 => AggregateOp::HistogramQuantile { milli: reader.u32()? },
                 _ => return Err(QueryError::Unsupported),
             };
             let group_by = reader.groups()?;
@@ -58,7 +58,7 @@ fn decode(bytes: &[u8], outer: Option<&str>, grant: &str) -> Result<Plan, QueryE
                 1 => {
                     let k = reader.u32()?;
                     let order_by = match reader.byte()? {
-                        0 => OrderBy::Value, 1 => OrderBy::Name, _ => return Err(QueryError::Unsupported),
+                        0 => OrderBy::Value, 1 => OrderBy::Key, _ => return Err(QueryError::Unsupported),
                     };
                     Some(TopKSpec { k, order_by })
                 },
@@ -75,6 +75,7 @@ fn decode(bytes: &[u8], outer: Option<&str>, grant: &str) -> Result<Plan, QueryE
                 1 => {
                     let group_by = reader.groups()?;
                     window.every_ms = reader.u64()?;
+                    window.staleness_ms = reader.u64()?;
                     Some(EventRollup::Count { group_by })
                 },
                 _ => return Err(QueryError::Unsupported),
@@ -103,9 +104,7 @@ fn decode(bytes: &[u8], outer: Option<&str>, grant: &str) -> Result<Plan, QueryE
         predicates.try_push(LabelPredicate { key, op }).map_err(|_| QueryError::Allocation)?;
     }
     if reader.at != bytes.len() { return Err(QueryError::NonCanonical); }
-    let plan = Plan::new(scope, kind, predicates, window)?;
-    plan.authorize(grant)?;
-    Ok(plan)
+    Plan::new(scope, kind, predicates, window)
 }
 
 #[derive(Drop)]
@@ -143,7 +142,7 @@ impl<'a> Reader<'a> {
         for _ in 0..self.count(MAX_GROUP_KEYS)? {
             let key = match self.byte()? {
                 0 => GroupKey::Label { name: self.owned(MAX_NAME_BYTES)? },
-                1 => GroupKey::Prefix { depth: self.byte()? },
+                1 => GroupKey::Prefix { relative_depth: self.byte()? },
                 _ => return Err(QueryError::Unsupported),
             };
             groups.try_push(key).map_err(|_| QueryError::Allocation)?;

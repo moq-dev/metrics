@@ -24,4 +24,3 @@ Non-goals: granting `id-token: write` on the candidate build job before the `que
 
 - [Split per-crate parallel test tasks, isolate .tmp paths, and file upstream snek issues](/quest/m0/parameterized-justfile-and-snek-issues.md) - multiplies the benefit of diff-scoping by narrowing `quest.toml` task `paths` per crate
 - [Enable remote task-cache publishing on merge-queue builds](/quest/m0/queue-task-cache-publishing.md) - follow-up once the `quest-queue/*/candidate` ruleset and runner lifetime are settled
-- [Cache Nix devShells and split a lightweight check shell](/quest/m0/nix-devshell-caching-and-split.md) - pairs `.#check` with diff-scoped `just ci` so docs-only queue runs avoid realizing the full shell

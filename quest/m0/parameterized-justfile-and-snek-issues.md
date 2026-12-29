@@ -26,6 +26,5 @@ Non-goals: changing any Rattle crate's wire format or API, modifying `kixel-ai/s
 
 ## Related
 
-- [Cache Nix devShells and split a lightweight check shell](/quest/m0/nix-devshell-caching-and-split.md) - also edits `quest.toml` to assign `dev_shell` and `[repo] cache`
 - [Diff-scope just ci and merge queue, add timeout and telemetry, and drop outer quest gate](/quest/m0/ci-queue-diff-scoping-and-gating.md) - also touches `justfile`'s `ci` recipe
 - [Zero-divergence Rust (mir2rs) and browser WASM (snek js) SDKs](/quest/m4/rust-and-wasm-sdks.md) - benefits directly from single-module WASM and flat-buffer ergonomics

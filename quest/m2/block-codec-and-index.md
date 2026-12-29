@@ -24,9 +24,12 @@ Non-goals: multi-block compaction scheduling (`/quest/m2/compaction-and-rollups.
   - Prove `#![never_panics]`, bounds safety, termination on arbitrary corrupted bytes, and write/read round-trip theorems (`decode(encode(series_chunks)) == Ok(series_chunks)`, modeled on `rattle/moq_archive`).
   - Benchmark compression ratio (bytes/sample) and scan throughput against synthetic 1s fleet & high-cardinality per-broadcast workloads (target <= 2 bytes/sample for steady counters/gauges).
 
+## Required
+
+- [Rewrite metrics_wire on wire v3 (series-grouped) with proven end-to-end round-trip](/quest/m0/wire-v3-series-grouped-codec.md) - supplies `metrics_core`, sparse `ExpHistogram`, and v3 series-grouped/zigzag primitives
+
 ## Related
 
-- [Rewrite metrics_wire on wire v3 (series-grouped) with proven end-to-end round-trip](/quest/m0/wire-v3-series-grouped-codec.md) - shares `metrics_core`, sparse `ExpHistogram`, and series-grouped/zigzag primitives
 - [LSM compaction, retention pruning, and automatic 1m/1h rollups (metrics_compact)](/quest/m2/compaction-and-rollups.md) - merges blocks produced by this codec
 - [Cold object-store tier, micro-block recovery, and 3-tier range stitching (metrics_store)](/quest/m2/object-store-cold-tier.md) - persists and reads these blocks on disk and S3/B2/R2
 

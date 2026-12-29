@@ -4,7 +4,7 @@
 
 use std::num::MaybeNan;
 use metrics_core::Finite as CoreFinite;
-use metrics_sketch::zero_boundary;
+use metrics_sketch::{bucket_index, zero_boundary};
 use metrics_wire::model::{BucketRun, ExpHistogram, Finite, WireError};
 
 const MIN_SCALE: i8 = -4;
@@ -68,12 +68,23 @@ fn copy_runs(out: &mut ExpHistogram, is_positive: bool, runs: &[BucketRun], shif
     Some(())
 }
 
+/// Wire v2 emitters can round a computed upper edge down. Keep the ring's
+/// one-part-per-billion allowance (the finest bucket spans over 600 ppb).
+/// At the smallest subnormals this multiplication rounds back to the input,
+/// so always honor the sketch's exact representable boundary too.
+fn boundary_of(threshold: Finite, scale: i8) -> Option<i32> {
+    let exact = zero_boundary(CoreFinite::new(threshold.get())?, scale);
+    match CoreFinite::new(threshold.get() * MaybeNan::new(1.000000001)) {
+        Some(above) => Some(exact.max(bucket_index(above, scale))),
+        None => Some(exact),
+    }
+}
 
 /// A copy at this scale, no finer than its own, whose zero bucket reaches at least to `threshold`.
 fn aligned(source: &ExpHistogram, scale: i8, threshold: Finite) -> Option<ExpHistogram> {
     let shift = u8::try_from((source.scale as i32).saturating_sub(scale as i32)).ok()?;
     let widens = threshold.get() > source.zero_threshold.get();
-    let boundary = if widens { zero_boundary(CoreFinite::new(threshold.get())?, scale) } else { i32::MIN };
+    let boundary = if widens { boundary_of(threshold, scale)? } else { i32::MIN };
     let zero_threshold = if widens { threshold } else { source.zero_threshold };
     let zeros = source.zero_count
         .checked_add(below(source.positive(), shift, boundary)?)?

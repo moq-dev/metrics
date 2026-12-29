@@ -9,10 +9,10 @@ Non-goals: server-side HTTP ingest routes (`/quest/m3/ingest-adapters.md`), jour
 ## Plan
 
 - **Scraper & config (`rattle/metrics_agent/`):**
-  - Scrape configured loopback targets (`node_exporter`, local services) and authenticated remote HTTPS targets (custom CA bundle + basic-auth or bearer credential files) on configurable intervals (e.g. 1s or 15s).
+  - Scrape configured loopback targets (`node_exporter`, local services) and authenticated remote HTTPS targets (custom CA bundle + basic-auth or bearer credential files) on configurable intervals (e.g. 1s or 15s), using panic-free `std::env::{try_args, var_bytes}`, `std::time::Instant::try_now()`, `std::net::dns::Resolver`, `std::signal::Signals`, and a `calls_named [...]` syscall allowlist in `specs/Allows.antt`.
   - Reuse the proven OpenMetrics / Prometheus text parser in `rattle/metrics_adapters` so `<name>_created` folds into `Cumulative { start_ms: Some(t) }` and plain Prometheus counters without `_created` emit `Cumulative { start_ms: None }` (preventing false spikes on agent restart).
 - **Bounded on-disk replay queue & `PUBLISH` dual-push:**
-  - Spool unsent timestamped `metrics_wire` v3 frames into a strictly bounded segmented disk queue (dropping oldest segments with explicit diagnostic counters if disk cap is reached) so collector restarts or cert renewals lose no recent scrape intervals.
+  - Spool unsent timestamped `metrics_wire` v3 frames into a strictly bounded segmented disk queue via native `std::os::linux` + `std::fs::logged` and `do { ... } finally { ... }` cleanup (dropping oldest segments with explicit diagnostic counters if disk cap is reached) so collector restarts or cert renewals lose no recent scrape intervals.
   - Drive `rattle/metrics_push`'s emitter state machine to dual-push to configured HA collectors (direct P2P mTLS or relayed prefixes) with independent per-destination retry/backpressure handling; replayed batches whose timestamps are older than the collector's hot-ring window route through `metrics_store`'s direct-to-Tier-2 `ingest_historical` path rather than being dropped by `metrics_ring`.
 - **Verification:**
   - Prove `#![never_panics]` and bounded queue/memory ceilings on the sans-IO scraper scheduler and spool ring in Rattle.

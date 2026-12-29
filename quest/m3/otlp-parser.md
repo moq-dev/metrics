@@ -10,7 +10,6 @@ Non-goals: Prometheus/OpenMetrics parsing (`/quest/m3/prom-and-openmetrics-parse
 
 - **OTLP/HTTP protobuf & JSON metrics decoders (`rattle/metrics_otlp/src/`):**
   - Decode `ExportMetricsServiceRequest` in both protobuf (bounded wire cursor built on `metrics_core::varint`) and JSON encodings with hard payload/nesting/series budgets.
-  - Once `kixel-ai/snek#661` lands, parse in a bounded per-request `arena::Arena` with O(1) `reset()`. Keep the output batch independent of scratch storage.
   - Validate each derived scope and metric against the authenticated `Grant` and `PrincipalRole`. Reject the whole request on a scope or reserved namespace violation (`moq.*`, leading `.self`). Use the strict wire v4 builders for labels and typed `SeriesKind` groups. Gauges have no temporality. Require `NonNegativeFinite` float counters. Preserve scoped `DataQuality` separately from per-reason drop counts.
   - Preserve OTLP metric semantics into canonical `metrics_wire` v4:
     - `Sum` → `Counter` (`Delta { window_ms }` or `Cumulative { start_ms }` preserving optional `start_time_unix_nano` → `start_ms`).

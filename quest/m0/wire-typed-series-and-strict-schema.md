@@ -23,11 +23,14 @@ Decided 2026-12-28 (afk, /quest-afk):
   - Enforce `metrics_core::valid_peer_label_key` in `Label::new` / `Labels::insert` (rejecting `__*` reserved internal keys while permitting `name`, `kind`, and all other non-control keys). Provide a required collector-internal label constructor (e.g. `Label::new_internal` / `Labels::insert_internal`, not exposed on peer wire decode) so existing `rattle/metrics_ring/src/prefix.rt::build_verified` (`"__other__"`) keeps passing tests until `/quest/m1/ring-reshape-and-live-hooks.md` replaces `"__other__"` with out-of-band `LabelValue::Folded`.
   - Enforce unique, canonically sorted keys (matching `Labels`) and control-character-free values (allowing empty `""` optional values, rejecting `c.is_control()`) on `Event` `fields` via `Event::insert_field` / `Fields`.
   - Keep all validated model struct fields private (read-only accessors only) so callers cannot mutate a validated `SeriesGroup`, `Label`, `Field`, or `Event` into an invalid state after construction.
-- **Wire v4 codec & proofs (`rattle/metrics_wire/src/codec.rt`, `proofs/`):**
+- **Wire v4 codec, DoS/varint fixes, & proofs (`rattle/metrics_wire/src/codec.rt`, `batch.rt`, `specs/Allows.antt`, `proofs/`):**
   - Bump wire header version byte from `3` to `4` (`MW01` + version `4`), omitting redundant per-point value-kind tags inside typed `SeriesGroup`s and validating `run_id != 0`, non-negative float counters, `__*`-free labels, and canonical sorted event fields on decode under the shared `DecodeBudget`.
+  - Reuse `metrics_core::{put_varint, get_varint, zigzag, unzigzag}` in `codec.rt` (deleting the duplicated local varint/zigzag helpers from v3 so non-canonical overlong varints such as `[0x80, 0x00]` are rejected consistently).
+  - Reject duplicate dictionary entries in `get_dictionary` and replace the quadratic O(N²) linear `batch::find` scan in `get_groups` and `push_sample` (which currently allows ~43,000× CPU amplification on hostile frames sharing long scopes/names) with O(1)/O(log N) dictionary-ID or indexed uniqueness lookup.
+  - Flip `rattle/metrics_wire/specs/Allows.antt` from `("", fallible_allocations)` + enumerated private function names to fail-closed `("", no_more)` with only allocating/dropping paths exempted under `fallible_allocations`.
   - Preserve `#![never_panics]`, `#![total]`, `specs/Allows.antt`, and the proven end-to-end left-inverse theorem (`Batch::decode(encode(batch)) == Ok(batch)` modulo `WireError::Allocation`).
   - If `metrics_ring` has not yet been reshaped, include the minimal compile-and-test-passing update in `metrics_ring` so `just ci` stays green.
-  - Regenerate MIR hashes with `quest gate snek prove --write --affected metrics_wire`, update `tests/metrics_wire.hex`, `rattle/metrics_wire/README.md`, and cross-target Rust/WasmGC/LLVM wasm32 contract tests covering every newly unrepresentable/rejected case.
+  - Regenerate MIR hashes with `quest gate snek prove --write --affected metrics_wire`, update `tests/metrics_wire.hex`, `rattle/metrics_wire/README.md`, and cross-target Rust and wasm32 contract tests covering every newly unrepresentable/rejected case (including overlong varints, duplicate dictionary entries, and worst-case 1,024-group decode latency).
 
 ## Required
 
@@ -35,7 +38,7 @@ Decided 2026-12-28 (afk, /quest-afk):
 
 ## Related
 
-- [Reshape metrics_ring with pooled overflow, string interning, unified histograms, and O(1) live hooks](/quest/m1/ring-reshape-and-live-hooks.md) - ingests typed v4 `SeriesGroup`s directly
+- [Reshape metrics_ring with pooled overflow, unified histograms, and O(1) live hooks](/quest/m1/ring-reshape-and-live-hooks.md) - ingests typed v4 `SeriesGroup`s directly
 - [Immutable columnar block codec and per-block bitmap postings (metrics_block)](/quest/m2/block-codec-and-index.md) - aligns Tier 2 columnar series typing with `SeriesKind`
 
 ## Hosts

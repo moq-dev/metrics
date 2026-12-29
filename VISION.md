@@ -18,9 +18,9 @@
 - **3-tier streaming-first storage:**
   - **Tier 1 (Hot RAM):** Fixed-memory rings, incremental materialized views, and hard per-prefix cardinality ceilings (`specs/Allows.antt` proven OOM-abort freedom; exact overflow folding for Delta streams and fail-loud shedding for uncapped cumulative series).
   - **Tier 2 (Warm local LSM):** Sorted columnar blocks `(scope, metric, series, ts)` with per-block dictionaries, bitmap postings (no global RAM inverted index), `zstd` compression, and prompt `1m`/`1h` rollups.
-  - **Tier 3 (Cold object storage):** Per-scope-partitioned immutable `<scope>/<res>/<start>-<end>-<gen>-<hash>.blk` objects on S3/B2/R2.
+  - **Tier 3 (Cold object storage):** Per-scope-partitioned immutable `<scope>/<res>/<start>-<end>-<hash>.blk` objects on S3/B2/R2.
 - **Signals:** Typed metrics (`Counter`, `Gauge`, `ExponentialHistogram`) plus structured `Event`s / outcomes.
-- **Query surface:** Canonical structured query AST (excluding time range) and concise pipeline/SQL syntax encoded statelessly into cached MoQ timed track names and an authenticated HTTP/JSON API for CLI and agents, with an optional PromQL read evaluation layer and typed alert evaluator for TSDB migrations.
+- **Query surface:** Canonical structured query AST (excluding time range) and concise pipeline syntax encoded statelessly into cached MoQ timed track names and an authenticated HTTP/JSON API for CLI and agents, with an optional PromQL read evaluation layer and typed alert evaluator for TSDB migrations.
 
 ## Anti-goals
 

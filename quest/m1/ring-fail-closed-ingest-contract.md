@@ -4,7 +4,7 @@
 
 Harden `rattle/metrics_ring`'s public ingest, authorization, dedup, clock, seal/flush, and configuration contracts so unauthorized cross-tenant writes, forged `moq.*`/`.self/*` telemetry, burned `batch_id`s causing silent Delta loss on transient memory backpressure, raw `u64` clock/cursor mixups, and silent `Limits` misconfiguration are unrepresentable or fail closed at the `HotRing` boundary.
 
-Non-goals: the internal 2-slab / string-interning reshape (`/quest/m1/ring-reshape-and-live-hooks.md`) or formal theorem-level conservation proofs (`/quest/m1/ring-conservation-and-bounds-proofs.md`).
+Non-goals: the internal 2-slab / hook reshape (`/quest/m1/ring-reshape-and-live-hooks.md`) or formal theorem-level conservation proofs (`/quest/m1/ring-conservation-and-bounds-proofs.md`).
 
 ## Plan
 
@@ -32,11 +32,11 @@ Decided 2026-12-28 (afk, /quest-afk):
   - Change `HotRing::new(limits: Limits, seed: HashSeed, initial_time: CollectorTime) -> Result<HotRing, RingInitError>` distinguishing `InsufficientMemoryBudget { required_bytes, max_bytes }` from `AllocationFailed`.
 - **Verification:**
   - Preserve `#![never_panics]`, `#![total]`, and `specs/Allows.antt` fallible-allocation freedom, adding postconditions that `HotRing::ingest` never stores a sample or event outside `source.grant`.
-  - Regenerate MIR hashes with `quest gate snek prove --write --affected metrics_ring`, update `rattle/metrics_ring/README.md`, and add Rust (`tests/ring.rs`), WasmGC, and LLVM wasm32 (`tests/ring.mjs`) tests covering: cross-tenant whole-batch rejection without mutating dedup, `Tenant` refusal on `moq.*` and `.self`, `Relay` permission on tenant dot-leading paths like `acme/.hidden`, `Backpressure` leaving `batch_id` uncommitted so retry succeeds without losing Delta counts, `ClockJump` refusal, recovery via `advance_clock`, and seeded `initial_time`, `CommitSummary.dropped_bytes`, `SealToken` enforcement, `(0, 0)` seed rejection, and `RingInitError::InsufficientMemoryBudget`.
+  - Regenerate MIR hashes with `quest gate snek prove --write --affected metrics_ring`, update `rattle/metrics_ring/README.md`, and add Rust (`tests/ring.rs`) and wasm32 (`tests/ring.mjs`) tests covering: cross-tenant whole-batch rejection without mutating dedup, `Tenant` refusal on `moq.*` and `.self`, `Relay` permission on tenant dot-leading paths like `acme/.hidden`, `Backpressure` leaving `batch_id` uncommitted so retry succeeds without losing Delta counts, `ClockJump` refusal, recovery via `advance_clock`, and seeded `initial_time`, `CommitSummary.dropped_bytes`, `SealToken` enforcement, `(0, 0)` seed rejection, and `RingInitError::InsufficientMemoryBudget`.
 
 ## Required
 
-- [Reshape metrics_ring with pooled overflow, string interning, unified histograms, and O(1) live hooks](/quest/m1/ring-reshape-and-live-hooks.md) - establishes the 2-slab, string-interned `HotRing` layout
+- [Reshape metrics_ring with pooled overflow, unified histograms, and O(1) live hooks](/quest/m1/ring-reshape-and-live-hooks.md) - establishes the 2-slab `HotRing` layout and live hooks
 
 ## Related
 

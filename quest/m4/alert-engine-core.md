@@ -24,9 +24,6 @@ Non-goals: PromQL expression parsing or evaluation (`/quest/m4/promql-evaluator-
 Decided 2026-12-28 (afk, `/quest-afk` anti-misuse contract):
 - ✅ Require explicit `AlertHaMode::Standalone | Primary { peer } | Standby { primary }` and `OnIncompleteData::Hold | Alert | EvaluateAnyway`. Alert evaluation consumes scoped `DataQuality`, including `TYPE_MISMATCH_SKIPPED`, so incomplete data never silently resolves an incident.
 
-## Required
-- [Typed auth, range, and quality primitives](/quest/m0/core-auth-and-range-primitives.md) - supplies `DataQuality`
-
 ## Related
 
 - [Mount PromQL HTTP endpoints, alert loop, webhook delivery, and alert-test CLI](/quest/m4/promql-compat-and-alerts.md) - mounts `metrics_alert` on `moq-metrics` with HTTP/SMTP delivery and `moq-metrics alert-test`

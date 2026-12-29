@@ -27,7 +27,6 @@ Non-goals: multi-block compaction scheduling (`/quest/m2/compaction-and-rollups.
 
 ## Required
 
-- [Add typed auth, range, and quality primitives to metrics_core](/quest/m0/core-auth-and-range-primitives.md) - supplies `Scope`, `Finite`, `NonNegativeFinite`, `TimeRange`, `DataQuality`, and canonical varints/zigzag
 - [Make metrics_sketch fail-closed with typed errors, bounds, and extrema checks](/quest/m0/sketch-fail-closed-errors-and-bounds.md) - supplies hardened sparse `ExpHistogram` with `Scale`, `BucketLimit`, and validated `Bounds`
 
 ## Related

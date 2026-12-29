@@ -35,7 +35,7 @@ Decided 2026-12-28 (afk, /quest-afk):
     - Enforce `MIN_EVERY_MS = 100`, `MIN_RATE_WINDOW_MS = 1_000`, and `staleness_ms >= every_ms` (keeping `MAX_WINDOW_MS = 7d`). When `stale` is omitted in pipeline text, default `staleness_ms` to `DEFAULT_STALENESS_MS.max(every_ms)` so queries like `every 1m` or `every 90s` succeed without requiring an explicit `stale` clause, while any explicit `stale < every` fails with `QueryError::Invalid`.
     - Define `GroupKey::Prefix { relative_depth: u8 }` strictly **relative to `scope.prefix`** (`relative_depth >= 1` and `scope_depth + relative_depth <= MAX_SCOPE_PARTS`), making above-grant prefix grouping unrepresentable.
 - **Compile-time `AuthorizedPlan` & removal of unseeded FNV-1a (`ast.rt`, `canonical.rt`, `decode.rt`):**
-  - Delete the duplicated local `ScopeSelector` in `metrics_query` and use `metrics_core::ScopeSelector` directly (unblocked by Issue #27 in `/quest/m0/core-auth-and-range-primitives.md`).
+  - Delete the duplicated local `ScopeSelector` in `metrics_query` and use `metrics_core::ScopeSelector` directly.
   - Split `Plan` (syntax/canonical AST) from `AuthorizedPlan` (constructible only via `Plan::authorize(self, grant: &Grant) -> Result<AuthorizedPlan, QueryError>`, `parse_authorized(input, grant: &Grant)`, `decode_plan(bytes, grant: &Grant)`, or `decode_track(track, grant: &Grant)`). Update `matches_scope(&self, scope: &Scope, overflow: bool) -> bool` on `AuthorizedPlan` to take typed `&Scope` instead of raw `(&str, &str)` strings. Note: canonical v3 MoQ track plans always address a concrete non-empty `ScopeSelector`; root-level all-scopes totals and root overflow remain accessible only to `Grant::Root` / `PrincipalRole::System` via `metrics_ring::delta_total(None, ..)`, `metrics_store::scan_raw_series(grant, None, ..)`, and `.self/` self-metrics.
   - Bump canonical binary version byte from `2` to `3`, keeping `scope.prefix` omitted from `<scope>/.metrics/q/<b64url>` suffixes (now proven unambiguous because `metrics_core::Scope` forbids `.metrics`).
   - Delete `canonical_hash` / `hash_plan` (unseeded 64-bit FNV-1a) from `metrics_query` and `rattle/metrics_query/snek.toml`. Downstream view tables (`metrics_live`, `metrics_serve`) key on `canonical_bytes()` with `SeededState` SipHash-1-3.
@@ -43,10 +43,6 @@ Decided 2026-12-28 (afk, /quest-afk):
 - **Proofs & verification:**
   - Prove `#![never_panics]`, `#![total]`, `specs/Allows.antt`, `Grant` containment on `AuthorizedPlan::matches_scope`, `SignalOperatorMatrix` totality, and `canonical_round_trip`.
   - Regenerate MIR hashes with `quest gate snek prove --write --affected metrics_core` and `metrics_query`, update `rattle/metrics_query/README.md`, `tests/metrics_query_vectors.txt`, `tests/metrics_query.rs`, and `tests/metrics_query.mjs` across Rust, WasmGC, and LLVM wasm32.
-
-## Required
-
-- [Add typed auth, range, and quality primitives to metrics_core](/quest/m0/core-auth-and-range-primitives.md) - supplies `Grant`, `.metrics`-forbidding `Scope`, and proven `ScopeSelector::prefix` (Issue #27)
 
 ## Related
 

@@ -33,10 +33,6 @@ Decided 2026-12-28 (afk, /quest-afk):
   - Preserve all proven MIR invariants (`#![never_panics]`, `#![total]`, `specs/Allows.antt`, bucket layout, exact count conservation, monotone rank lookup) and prove receiver immutability on `Err(_)`.
   - Regenerate MIR hashes with `quest gate snek prove --write --affected metrics_sketch`, update `rattle/metrics_sketch/README.md`, and test `SketchError::Reset` vs `Overflow`/`Full`/`Allocation`, invalid scale/capacity rejection, and forged `min`/`max`/`sum` rejection across Rust (`tests/sketch.rs`), WasmGC, and LLVM wasm32 (`tests/sketch.mjs`).
 
-## Required
-
-- [Add typed auth, range, and quality primitives to metrics_core](/quest/m0/core-auth-and-range-primitives.md) - supplies `NonNegativeFinite`
-
 ## Related
 
 - [Enforce typed series groups, non-negative counters, and strict schema in metrics_wire](/quest/m0/wire-typed-series-and-strict-schema.md) - embeds `ExpHistogram` with validated `Bounds`, `Scale`, and `NonNegativeFinite`

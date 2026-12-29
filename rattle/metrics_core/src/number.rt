@@ -1,3 +1,5 @@
+ghost { from native.Bool use eqb };
+ghost { from std.Bool use cond };
 use std::num::MaybeNan;
 ghost { from Rattle.core.specs.Numbers.F64 use from_bits, forget_nan_bits };
 
@@ -26,4 +28,42 @@ impl Finite {
     pub fn get(&self) -> MaybeNan<f64>
         ensures { result ≡ forget_nan_bits (from_bits self.now.field-0) }
     { MaybeNan::new(f64::from_bits(self.0)) }
+}
+
+/// The non-negative finite encodings are exactly the unsigned words below
+/// +infinity, after mapping the one other zero encoding to +0.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct NonNegativeFinite {
+    value: Finite,
+    ghost valid: { value.field-0 < 0x7ff0000000000000 },
+}
+
+impl NonNegativeFinite {
+    pub fn new(value: MaybeNan<f64>) -> Option<NonNegativeFinite>
+        ensures { (v : _) → result ≡ Some v → v.value.field-0 < 0x7ff0000000000000 }
+    {
+        if value.is_nan() { return None; }
+        NonNegativeFinite::from_bits(value.to_bits())
+    }
+
+    pub fn from_bits(bits: u64) -> Option<NonNegativeFinite>
+        ensures {
+            (v : _) → result ≡ Some v → (v.value.field-0 < 0x7ff0000000000000)
+            × (v.value.field-0 ≡ cond (eqb bits 0x8000000000000000) 0 bits)
+        }
+        ensures accepts { bits < 0x7ff0000000000000 → (v : _) × (result ≡ Some v) }
+        ensures zero { bits ≡ 0x8000000000000000 → (v : _) × (result ≡ Some v) × (v.value.field-0 ≡ 0) }
+    {
+        let word = if bits == 0x8000000000000000 { 0 } else { bits };
+        if word >= 0x7ff0000000000000 { return None; }
+        Some(NonNegativeFinite { value: Finite(word) })
+    }
+
+    pub fn bits(&self) -> u64
+        ensures { (result ≡ self.now.value.field-0) × (result < 0x7ff0000000000000) }
+    { self.value.bits() }
+
+    pub fn get(&self) -> MaybeNan<f64>
+        ensures { result ≡ forget_nan_bits (from_bits self.now.value.field-0) }
+    { self.value.get() }
 }

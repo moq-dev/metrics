@@ -2,10 +2,14 @@
 
 `metrics_core` is a leaf crate. It owns the values and checks that can be shared without pulling in a frame codec, query engine, or histogram.
 
-- `Scope::parse` accepts a nonempty path of up to 4,096 UTF-8 bytes and 32 segments, matching the existing wire and query limits. Only `\/` and `\\` are escapes. Empty segments, `.`, `..`, `*`, `**`, `.overflow`, and Unicode control characters are invalid. Validation borrows slices of the input. Only the owned result needs a string allocation. `Scope::from_string` validates an existing allocation and takes ownership.
-- `boundary_prefix` validates both paths before comparing their encoded bytes. This keeps the slash in `a\/b` inside the segment. `ScopeSelector::matches` checks the same boundary and uses the unescaped depth and the separate overflow flag.
-- `valid_text` checks nonempty text against a caller-supplied byte limit and rejects Unicode controls.
-- `Finite` keeps the binary64 bits, including both signs of zero and subnormals. Both constructors reject NaNs and infinities.
+- `Scope::parse` accepts a nonempty path of up to 4,096 UTF-8 bytes and 32 segments, matching the existing wire and query limits. Only `\/` and `\\` are escapes. Empty segments, `.`, `..`, `*`, `**`, `.overflow`, `.metrics` (reserved for control tracks), and Unicode control characters are invalid. Validation borrows slices of the input. Only the owned result needs a string allocation. `Scope::from_string` validates an existing allocation and takes ownership.
+- `Grant::parse` creates only a validated prefix grant. Use `grant.allows(&scope)` or `grant.allows_selector(&selector)`. The entire selector prefix must lie at or below the grant, even for direct and overflow selectors. Only explicit `Grant::root()` covers every scope and root overflow. The deprecated `boundary_prefix` remains for existing query callers. All comparisons keep the slash in `a\/b` inside the segment.
+- For writes, check **both** the grant and `PrincipalRole::allows_write` after validating the metric name or event kind. Only System can write to `.self` or its descendants. Relay and System may use `moq` and `moq.*`. Paths like `acme/.hidden/cam` and `acme/.self` are ordinary tenant paths.
+- `ScopeSelector::matches` uses unescaped depth and a separate overflow flag.
+- `valid_text` checks nonempty text against a caller-supplied byte limit and rejects Unicode controls. `valid_peer_label_key` also rejects the internal `__` prefix.
+- `Finite` keeps the binary64 bits, including both signs of zero and subnormals. Both constructors reject NaNs and infinities. `NonNegativeFinite` also rejects negative values and maps both zeros to the bits of +0.
+- `TimeRange::closed(start_ms, end_ms)` requires `start_ms < end_ms` and excludes the end. Adjacent ranges do not overlap. `TimeRange::live(start_ms)` includes every timestamp from the start through `u64::MAX`. Its `end_ms()` returns `None`.
+- `DataQuality::EXACT` is zero. `union` accumulates `OVERFLOW_FOLDED` (1), `OVERFLOW_EXCLUDED` (2), `CARDINALITY_SHED` (4), `LATE_OR_LAGGED` (8) and `TYPE_MISMATCH_SKIPPED` (16). `from_bits` rejects unknown flags. Bindings expose the constants as functions such as `DataQuality::exact()` and `DataQuality::overflow_folded()`.
 - `put_varint` and `get_varint` write and read canonical unsigned LEB128. A malformed, overflowing or truncated read leaves the cursor unchanged. `encode_varint` and `decode_varint` expose the same operations to bindings, returning the consumed length on decode. `zigzag` and `unzigzag` map signed integers, including both endpoints, onto unsigned ones.
 
 | Selector | Ordinary scope | Overflow scope |
@@ -15,6 +19,8 @@
 | Recursive | Same path or descendant | Same path or descendant |
 | Overflow | Never | Same path |
 
+Native Rattle exposes `Grant::Prefix(Scope)` and `Grant::Root`. Rust and JavaScript use an [opaque owner](src/bindings.rt) with the same methods because [mir2rs cannot borrow this enum](https://github.com/kixel-ai/snek/issues/674).
+
 ## Proven and tested
 
 <!-- proven -->
@@ -22,9 +28,13 @@
 | --- | --- |
 | MIR terminates, never panics, has no undefined behavior, and permits only fallible allocation. | **Proven** by Rattle with [Allows.antt](specs/Allows.antt). |
 | A successful prefix check or selector match implies byte-prefix containment ending at equality or a slash. | **Proven** by the [postconditions](src/scope.rt) and [boundary proof](proofs/Lib.antt). |
+| Prefix grants only authorize scopes and selector prefixes within their boundary. Parsing preserves prefix bytes and cannot grant root. Only root authorizes root overflow. | **Proven** by the [grant contracts](src/scope.rt). |
+| `Scope::as_str` and `ScopeSelector::prefix` preserve the stored bytes. Role and peer key checks implement the reserved namespaces. | **Proven** by the [accessor and authorization contracts](src/scope.rt) against [byte predicates](specs/Lib.antt). |
 | A scope accepted by the shared validator retains its bytes. Reconstructing that scope from the same owned text succeeds. | **Proven** against the [byte scan](specs/Lib.antt) by [constructor contracts](src/scope.rt) and [loop invariants](proofs/Invariants.antt). |
 | `Finite::from_bits` accepts exactly the patterns without an all-ones exponent and preserves the bits. | **Proven** by the [constructor contract](src/number.rt). |
-| Escape and control handling, selector semantics, float conversions, varint canonicality and signed round trips. | **Tested** using [Rust](../../tests/core.rs) and [wasm32](../../tests/core.mjs). |
+| `NonNegativeFinite::from_bits` accepts words below the +infinity encoding plus negative zero, canonicalizing the latter to 0. | **Proven** by the [constructor and invariant](src/number.rt). |
+| Bounded ranges have strictly ordered endpoints. Membership and overlap use exclusive ends. Quality union is bitwise OR. | **Proven** by [range](src/time.rt) and [quality](src/quality.rt) contracts. |
+| Escape and control handling, grant direction, role combinations, selector semantics, float conversions, interval endpoints, quality flags, varint canonicality and signed round trips. | **Tested** using [Rust](../../tests/core.rs) and [wasm32](../../tests/core.mjs). |
 <!-- /proven -->
 
 The proofs cover Rattle MIR. Generated Rust, WebAssembly, JavaScript glue and host allocators are tested separately. This crate uses no foreign axioms, network or storage. Run `just prove` on Linux and `just test` in the development shell.

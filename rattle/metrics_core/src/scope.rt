@@ -1,3 +1,5 @@
+ghost { from std.Bool use not, ◌||◌ };
+
 pub const MAX_SCOPE_BYTES: usize = 4096;
 pub const MAX_SCOPE_PARTS: usize = 32;
 
@@ -15,11 +17,18 @@ pub fn valid_text(text: &str, max: usize) -> bool
     true
 }
 
+pub fn valid_peer_label_key(key: &str, max: usize) -> bool
+    ensures checks { result ≡ true → specs.Text key.now max × (specs.internal_key key.now ≡ false) }
+    ensures accepts { specs.Text key.now max → specs.internal_key key.now ≡ false → result ≡ true }
+{
+    valid_text(key, max) && !key.as_bytes().starts_with(b"__")
+}
+
 fn forbidden(segment: &[u8]) -> bool
     ensures { result ≡ specs.reserved segment.now }
 {
     segment.is_empty() || segment == b"." || segment == b".." || segment == b".overflow"
-        || segment == b"*" || segment == b"**"
+        || segment == b".metrics" || segment == b"*" || segment == b"**"
 }
 
 // Neither legal escape decodes to a byte in a reserved name. Compare the
@@ -58,7 +67,9 @@ pub struct Scope {
 }
 
 impl Scope {
-    pub fn parse(text: &str) -> Option<Scope> {
+    pub fn parse(text: &str) -> Option<Scope>
+        ensures { (scope : _) → result ≡ Some scope → scope.text ≡ text.now }
+    {
         depth(text)?;
         let mut owned = String::new();
         owned.try_push_str(text).ok()?;
@@ -72,6 +83,13 @@ impl Scope {
     {
         depth(&text)?;
         Some(Scope { text })
+    }
+
+    pub fn is_system_scope(&self) -> bool
+        ensures { result ≡ specs.system_scope self.now.text }
+    {
+        let path = self.as_str().as_bytes();
+        path == b".self" || path.starts_with(b".self/")
     }
 
     pub fn as_str(&self) -> &str
@@ -94,7 +112,9 @@ impl ScopeSelector {
         Some(ScopeSelector { kind, prefix: Scope::parse(prefix)? })
     }
 
-    pub fn prefix(&self) -> &str { self.prefix.as_str() }
+    pub fn prefix(&self) -> &str
+        ensures { result.now ≡ self.now.prefix.text }
+    { self.prefix.as_str() }
 
     pub fn matches(&self, scope: &str, overflow: bool) -> bool
         ensures { result ≡ true → specs.boundary_prefix self.now.prefix.text scope.now ≡ true }
@@ -112,8 +132,71 @@ impl ScopeSelector {
     }
 }
 
+#[derive(Eq, PartialEq, Drop)]
+pub enum Grant { Prefix(Scope), Root }
+
+impl Grant {
+    pub fn parse(text: &str) -> Option<Grant>
+        ensures { (g : _) → result ≡ Some g → (p : _) × (g ≡ types.scope-Grant.Prefix p) × (p.text ≡ text.now) }
+    {
+        Some(Grant::Prefix(Scope::parse(text)?))
+    }
+
+    /// For explicit root configuration only. No path denotes root.
+    pub fn root() -> Grant
+        ensures { result ≡ types.scope-Grant.Root }
+    { Grant::Root }
+
+    pub fn allows_root_overflow(&self) -> bool
+        ensures { result ≡ true → self.now ≡ types.scope-Grant.Root }
+        ensures root { self.now ≡ types.scope-Grant.Root → result ≡ true }
+    {
+        matches!(self, Grant::Root)
+    }
+
+    pub fn allows(&self, scope: &Scope) -> bool
+        ensures { (p : _) → self.now ≡ types.scope-Grant.Prefix p → result ≡ specs.boundary_prefix p.text scope.now.text }
+        ensures root { self.now ≡ types.scope-Grant.Root → result ≡ true }
+    {
+        match self {
+            Grant::Root => true,
+            Grant::Prefix(prefix) => at_boundary(prefix.as_str(), scope.as_str()),
+        }
+    }
+
+    pub fn allows_selector(&self, selector: &ScopeSelector) -> bool
+        ensures { (p : _) → self.now ≡ types.scope-Grant.Prefix p → result ≡ specs.boundary_prefix p.text selector.now.prefix.text }
+        ensures root { self.now ≡ types.scope-Grant.Root → result ≡ true }
+    {
+        self.allows(&selector.prefix)
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum PrincipalRole { Tenant, Relay, System }
+
+impl PrincipalRole {
+    /// Namespace permission for an otherwise valid metric name or event kind.
+    /// The caller must also check the scope against the principal's grant.
+    pub fn allows_write(&self, scope: &Scope, name: &str) -> bool
+        ensures system { self.now ≡ types.scope-PrincipalRole.System → result ≡ true }
+        ensures relay { self.now ≡ types.scope-PrincipalRole.Relay → result ≡ not (specs.system_scope scope.now.text) }
+        ensures tenant { self.now ≡ types.scope-PrincipalRole.Tenant → result ≡ not (specs.system_scope scope.now.text || specs.relay_name name.now) }
+    {
+        match self {
+            PrincipalRole::System => true,
+            PrincipalRole::Relay => !scope.is_system_scope(),
+            PrincipalRole::Tenant => {
+                let bytes = name.as_bytes();
+                !scope.is_system_scope() && !(bytes == b"moq" || bytes.starts_with(b"moq."))
+            }
+        }
+    }
+}
+
 /// A validated prefix cannot end in a lone backslash that escapes the
 /// following slash. A two-backslash suffix is a complete escaped backslash.
+#[deprecated(note = "Use Grant::allows or Grant::allows_selector")]
 pub fn boundary_prefix(prefix: &str, scope: &str) -> bool
     ensures { result ≡ true → specs.boundary_prefix prefix.now scope.now ≡ true }
 {
@@ -121,12 +204,11 @@ pub fn boundary_prefix(prefix: &str, scope: &str) -> bool
 }
 
 fn at_boundary(prefix: &str, scope: &str) -> bool
-    ensures { result ≡ true → specs.boundary_prefix prefix.now scope.now ≡ true }
+    ensures { result ≡ specs.boundary_prefix prefix.now scope.now }
 {
     let prefix_bytes = prefix.as_bytes();
     let scope_bytes = scope.as_bytes();
     if !scope_bytes.starts_with(prefix_bytes) { return false; }
     if scope.len() == prefix.len() { return true; }
-    if scope_bytes[prefix.len()] != b'/' { return false; }
-    true
+    scope_bytes[prefix.len()] == b'/'
 }

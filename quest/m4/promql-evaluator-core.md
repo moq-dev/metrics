@@ -26,7 +26,6 @@ Decided 2026-12-28 (afk, `/quest-afk` anti-misuse contract):
 
 ## Required
 - [Fail-closed query v3 and typed auth](/quest/m1/query-fail-closed-and-typed-auth.md) - supplies `AuthorizedPlan` and query v3
-- [Typed auth, range, and quality primitives](/quest/m0/core-auth-and-range-primitives.md) - supplies `Grant`, `DataQuality`, and `TYPE_MISMATCH_SKIPPED`
 
 ## Related
 

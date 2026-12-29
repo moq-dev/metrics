@@ -33,6 +33,90 @@ api.arena(() => {
 	assert.equal(call(core.ScopeSelector.matches, direct, "a/b\\/c", false), true);
 	assert.equal(call(core.ScopeSelector.matches, direct, "a/b/c", false), false);
 	assert.equal(call(core.ScopeSelector.matches, direct, "a", true), true);
+	const { NonNegativeFinite: magnitude, Grant, Scope, ScopeSelector, PrincipalRole, TimeRange, DataQuality } = core;
+	const fromNumber = x => option("metrics_core_number_NonNegativeFinite", magnitude.new(x));
+	const fromBits = x => option("metrics_core_number_NonNegativeFinite", magnitude.from_bits(x));
+	for (const x of [NaN, Infinity, -Infinity, -1, -Number.MIN_VALUE]) assert.equal(fromNumber(x), null);
+	for (const bits of [0x8000000000000001n, 0x7ff0000000000000n, 0x7ff0000000000001n]) assert.equal(fromBits(bits), null);
+	for (const x of [0, -0, Number.MIN_VALUE, Number.MAX_VALUE]) assert.equal(magnitude.get(fromNumber(x)), Math.abs(x));
+	assert.equal(magnitude.bits(fromBits(1n << 63n)), 0n);
+	assert.equal(magnitude.bits(fromNumber(-0)), 0n);
+
+	const scope = path => option("metrics_core_scope_Scope", call(Scope.parse, path));
+	const grant = path => option("metrics_core_bindings_Grant", call(Grant.parse, path));
+	const selector = path => option("metrics_core_scope_ScopeSelector",
+		call(ScopeSelector.new, core.ScopeKind.make("Recursive", {}), path));
+	for (const path of ["", "*", ".metrics", ".metrics/a", "a/.metrics", "tenant/.metrics/q/evil"]) {
+		assert.equal(scope(path), null);
+		assert.equal(grant(path), null);
+		assert.equal(selector(path), null);
+		assert.equal(call(core.boundary_prefix, path, path), false);
+	}
+	const root = Grant.root();
+	assert.equal(Grant.allows_root_overflow(root), true);
+	for (const [prefix, path, expected] of [
+		["a", "a", true], ["a", "a/b", true], ["a/b", "a", false], ["a", "ab", false],
+		["a", "a\\/b", false], ["a\\/b", "a\\/b/中", true], ["root", ".self", false],
+	]) {
+		const g = grant(prefix);
+		const s = scope(path);
+		const sel = selector(path);
+		assert.equal(types.str.split(ScopeSelector.prefix(sel)), path);
+		assert.equal(Grant.allows_root_overflow(g), false);
+		assert.equal(Grant.allows(g, s), expected);
+		assert.equal(Grant.allows_selector(g, sel), expected);
+		assert.equal(Grant.allows(root, s), true);
+		assert.equal(Grant.allows_selector(root, sel), true);
+	}
+	for (const [path, system] of [
+		[".self", true], [".self/cam", true], [".selfish", false], [".self\\/cam", false],
+		["acme/.self", false], ["acme/.hidden/cam", false], ["acme/.metrics2", false],
+	]) {
+		const s = scope(path);
+		assert.equal(Scope.is_system_scope(s), system);
+		for (const [name, reserved] of [["moq", true], ["moq.", true], ["moq.session", true], ["moqs", false]]) {
+			const allows = role => call(PrincipalRole.allows_write, PrincipalRole.make(role, {}), s, name);
+			assert.equal(allows("Tenant"), !system && !reserved);
+			assert.equal(allows("Relay"), !system);
+			assert.equal(allows("System"), true);
+		}
+	}
+	for (const key of ["name", "kind", "_", "_x", "a__b"]) assert.equal(call(core.valid_peer_label_key, key, 4n), true);
+	for (const key of ["", "__", "__id", "\n", "longer"]) assert.equal(call(core.valid_peer_label_key, key, 4n), false);
+	assert.equal(call(core.valid_peer_label_key, "é", 1n), false);
+
+	const closed = (a, b) => option("metrics_core_time_TimeRange", TimeRange.closed(a, b));
+	const max = (1n << 64n) - 1n;
+	assert.equal(closed(1n, 1n), null);
+	assert.equal(closed(max, 0n), null);
+	const range = closed(1n, max);
+	const live = TimeRange.live(max);
+	assert.equal(TimeRange.start_ms(range), 1n);
+	assert.equal(option("u64", TimeRange.end_ms(range)), max);
+	assert.equal(option("u64", TimeRange.end_ms(live)), null);
+	assert.equal(TimeRange.contains(range, 0n), false);
+	assert.equal(TimeRange.contains(range, 1n), true);
+	assert.equal(TimeRange.contains(range, max - 1n), true);
+	assert.equal(TimeRange.contains(range, max), false);
+	assert.equal(TimeRange.contains(live, max), true);
+	assert.equal(TimeRange.overlaps(range, live), false);
+	assert.equal(TimeRange.overlaps(live, range), false);
+	assert.equal(TimeRange.overlaps(range, closed(0n, 1n)), false);
+	assert.equal(TimeRange.overlaps(range, TimeRange.live(max - 1n)), true);
+	assert.equal(TimeRange.overlaps(live, live), true);
+
+	const quality = bits => option("metrics_core_quality_DataQuality", DataQuality.from_bits(bits));
+	assert.equal(quality(32), null);
+	let combined = DataQuality.exact();
+	assert.equal(DataQuality.bits(combined), 0);
+	for (const [i, flag] of [DataQuality.overflow_folded, DataQuality.overflow_excluded, DataQuality.cardinality_shed,
+		DataQuality.late_or_lagged, DataQuality.type_mismatch_skipped].entries()) {
+		assert.equal(DataQuality.bits(flag()), 1 << i);
+		combined = DataQuality.union(combined, flag());
+	}
+	assert.equal(DataQuality.bits(combined), 31);
+	assert.equal(DataQuality.bits(DataQuality.union(combined, quality(17))), 31);
+
 	for (const x of [0n, -1n, 1n, 64n, -65n, -(1n << 63n), (1n << 63n) - 1n]) {
 		const n = core.zigzag(x);
 		assert.equal(core.unzigzag(n), x);

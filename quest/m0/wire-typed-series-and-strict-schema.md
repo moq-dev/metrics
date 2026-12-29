@@ -31,7 +31,6 @@ Decided 2026-12-28 (afk, /quest-afk):
 
 ## Required
 
-- [Add typed auth, range, and quality primitives to metrics_core](/quest/m0/core-auth-and-range-primitives.md) - supplies `NonNegativeFinite`, `valid_peer_label_key`, and `.metrics`-forbidding `Scope`
 - [Make metrics_sketch fail-closed with typed errors, bounds, and extrema checks](/quest/m0/sketch-fail-closed-errors-and-bounds.md) - supplies hardened `ExpHistogram` with `Scale`, `BucketLimit`, and validated `Bounds`
 
 ## Related

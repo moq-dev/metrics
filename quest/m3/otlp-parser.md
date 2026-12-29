@@ -26,7 +26,6 @@ Non-goals: Prometheus/OpenMetrics parsing (`/quest/m3/prom-and-openmetrics-parse
 ## Required
 
 - [Typed series and strict schema](/quest/m0/wire-typed-series-and-strict-schema.md) - supplies wire v4 groups, validated labels and non-zero `RunId`
-- [Typed auth, range, and quality primitives](/quest/m0/core-auth-and-range-primitives.md) - supplies `Grant`, `PrincipalRole`, `NonNegativeFinite` and `DataQuality`
 
 ## Related
 

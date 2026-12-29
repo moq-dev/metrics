@@ -1,0 +1,53 @@
+ghost { from native.Bool use ltb, leb };
+ghost { from std.Bool use ◌&&◌ };
+
+/// A nonempty half-open interval. Only live ranges have no end. Private
+/// fields keep an unordered pair out of both Rattle and generated Rust.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct TimeRange {
+    start_ms: u64,
+    end_ms: Option<u64>,
+    ghost ordered: { (end : ℕ) → end_ms ≡ Some end → start_ms < end },
+}
+
+impl TimeRange {
+    pub fn closed(start_ms: u64, end_ms: u64) -> Option<TimeRange>
+        ensures { (r : _) → result ≡ Some r → (r.start_ms ≡ start_ms) × (r.end_ms ≡ Some end_ms) × (start_ms < end_ms) }
+        ensures accepts { start_ms < end_ms → (r : _) × (result ≡ Some r) }
+    {
+        if start_ms >= end_ms { return None; }
+        Some(TimeRange { start_ms, end_ms: Some(end_ms) })
+    }
+
+    pub fn live(start_ms: u64) -> TimeRange
+        ensures { (result.start_ms ≡ start_ms) × (result.end_ms ≡ None) }
+    { TimeRange { start_ms, end_ms: None } }
+
+    pub fn start_ms(&self) -> u64
+        ensures { result ≡ self.now.start_ms }
+    { self.start_ms }
+
+    pub fn end_ms(&self) -> Option<u64>
+        ensures { result ≡ self.now.end_ms }
+    { self.end_ms }
+
+    fn before_end(&self, ts_ms: u64) -> bool
+        ensures { result ≡ elim self.now.end_ms [ Some end ↦ ltb ts_ms end | None ↦ true ] }
+    {
+        match self.end_ms {
+            Some(end) => ts_ms < end,
+            None => true,
+        }
+    }
+
+    pub fn contains(&self, ts_ms: u64) -> bool
+        ensures { result ≡ (leb self.now.start_ms ts_ms && elim self.now.end_ms [ Some end ↦ ltb ts_ms end | None ↦ true ]) }
+    { self.start_ms <= ts_ms && self.before_end(ts_ms) }
+
+    pub fn overlaps(&self, other: &TimeRange) -> bool
+        ensures {
+            result ≡ ((elim self.now.end_ms [ Some end ↦ ltb other.now.start_ms end | None ↦ true ])
+                         && (elim other.now.end_ms [ Some end ↦ ltb self.now.start_ms end | None ↦ true ]))
+        }
+    { self.before_end(other.start_ms) && other.before_end(self.start_ms) }
+}

@@ -37,7 +37,6 @@ Decided 2026-12-28 (afk, /quest-afk):
 ## Required
 
 - [Reshape metrics_ring with pooled overflow, string interning, unified histograms, and O(1) live hooks](/quest/m1/ring-reshape-and-live-hooks.md) - establishes the 2-slab, string-interned `HotRing` layout
-- [Add typed auth, range, and quality primitives to metrics_core](/quest/m0/core-auth-and-range-primitives.md) - supplies `Grant`, `PrincipalRole`, `TimeRange`, and `DataQuality`
 
 ## Related
 

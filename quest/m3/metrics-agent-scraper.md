@@ -13,7 +13,7 @@ Non-goals: server-side HTTP ingest routes (`/quest/m3/ingest-adapters.md`), jour
   - Reuse the proven OpenMetrics / Prometheus text parser in `rattle/metrics_adapters` so `<name>_created` folds into `Cumulative { start_ms: Some(t) }` and plain Prometheus counters without `_created` emit `Cumulative { start_ms: None }` (preventing false spikes on agent restart).
 - **Bounded on-disk replay queue & `PUBLISH` dual-push:**
   - Spool unsent timestamped `metrics_wire` v3 frames into a strictly bounded segmented disk queue (dropping oldest segments with explicit diagnostic counters if disk cap is reached) so collector restarts or cert renewals lose no recent scrape intervals.
-  - Drive `rattle/metrics_push`'s emitter state machine to dual-push to configured HA collectors (direct P2P mTLS or relayed prefixes) with independent per-destination retry/backpressure handling.
+  - Drive `rattle/metrics_push`'s emitter state machine to dual-push to configured HA collectors (direct P2P mTLS or relayed prefixes) with independent per-destination retry/backpressure handling; replayed batches whose timestamps are older than the collector's hot-ring window route through `metrics_store`'s direct-to-Tier-2 `ingest_historical` path rather than being dropped by `metrics_ring`.
 - **Verification:**
   - Prove `#![never_panics]` and bounded queue/memory ceilings on the sans-IO scraper scheduler and spool ring in Rattle.
   - Interop-test against `prometheus-node-exporter` and an authenticated remote HTTPS `/metrics` target, explicitly verifying: agent restart with unknown-start counters producing zero fake spike, bounded disk queue replay across a collector restart, and dual-push HA delivery over `kixel-net` `PUBLISH`.

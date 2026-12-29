@@ -9,7 +9,7 @@ Non-goals: historical block scanning (`/quest/m2/object-store-cold-tier.md`) or 
 ## Plan
 
 - **Incremental operator pipeline (`rattle/metrics_live/src/view.rt`):**
-  - Compile a canonical `metrics_query` v2 `Plan` (`QueryKind::Metrics` with orthogonal `aggregate` + `topk`, or `QueryKind::Events`) into a stateful incremental pipeline attached to `metrics_ring`'s per-prefix `first_series` index and `IngestDelta` mutation stream, matching series via `metrics_query`'s proven `Plan::matches_labels`.
+  - Compile a canonical `metrics_query` v2 `Plan` (`QueryKind::Metrics` with orthogonal `aggregate` + `topk`, or `QueryKind::Events`) into a stateful incremental pipeline that backfills by traversing matching prefixes via `metrics_ring`'s `first_child`/`next_sibling` tree and walking **both** `first_series` and `first_overflow` (plus `first_event` for event plans), then attaches to `IngestDelta` (covering exact series, overflow series, and `EventStored`/`EventEvicted`), matching labels via `metrics_query`'s proven `Plan::matches_labels`. If a bounded `IngestDelta` buffer reports `lagged`, rebuild affected views from the prefix index so TTL sweeps can never leave stale rows behind.
   - **Per-series rate/delta operator:** maintains a tiny sliding window over `(ts, start_ms, value)` so each incoming `IngestDelta` computes the updated rate/increase delta in O(1), clearing immediately on `EndOfSeries` or expiring stale series to 0 once silence exceeds the query's staleness window.
   - **Grouped fold operator:**
     - Invertible folds (`sum`, `count`, `avg`, and merged sparse `metrics_sketch::ExpHistogram` buckets) update in **O(1)** on `(old_contrib, new_contrib)` deltas.
@@ -32,7 +32,7 @@ Non-goals: historical block scanning (`/quest/m2/object-store-cold-tier.md`) or 
 
 ## Related
 
-- [Cold object-store tier, WAL recovery, and 3-tier range stitching (metrics_store)](/quest/m2/object-store-cold-tier.md) - hands historical queries off cleanly into this live tail
+- [Cold object-store tier, micro-block recovery, and 3-tier range stitching (metrics_store)](/quest/m2/object-store-cold-tier.md) - hands historical queries off cleanly into this live tail
 - [Serve canonical live+historical queries over Service::Moq timed tracks](/quest/m3/moq-query-tracks.md) - wraps each live view as a cached MoQ timed track
 
 ## Hosts

@@ -4,7 +4,7 @@
 
 Extract `rattle/metrics_core` for shared bounded primitives (`Scope`, `ScopeSelector`, `boundary_prefix`, `valid_text`, `Finite(u64)`, and canonical LEB128 varints) and rewrite `rattle/metrics_sketch` around `metrics_core::Finite` and one canonical sparse `ExpHistogram` using O(1) IEEE-754 bit extraction, fixing the subnormal folding bug so `metrics_wire`, `metrics_ring`, `metrics_live`, `metrics_block`, and `metrics_compact` all share one proven histogram type and math implementation.
 
-Non-goals: changing the wire frame codec (`/quest/m0/wire-v3-series-grouped-codec.md`) or updating `metrics_ring` (`/quest/m1/ring-reshape-and-live-hooks.md`).
+Non-goals: changing the wire frame codec (`/quest/m0/wire-v3-series-grouped-codec.md`) or performing the architectural reshape of `metrics_ring` (`/quest/m1/ring-reshape-and-live-hooks.md`). Where removing `FiniteF64` or updating `ExpHistogram` affects crates already on `main` (including `metrics_ring` if PR #9 has merged), include the minimal compile-and-test-passing update to those dependents so `just ci` stays green.
 
 ## Plan
 
@@ -20,7 +20,7 @@ Non-goals: changing the wire frame codec (`/quest/m0/wire-v3-series-grouped-code
 - **Proofs & verification:**
   - Adapt `metrics_sketch`'s structural, total-mass conservation, and rank-monotonicity proofs to sparse `BucketRun`s (`#![never_panics]`, `#![total]`, `specs/Allows.antt`).
   - Add exact Rust and WebAssembly (WasmGC + LLVM wasm32) tests covering `f64::from_bits(1..=4)` on both signs, zero and smallest positive subnormal thresholds, `merge(empty)` in both orders, scale changes, `sub_delta`, and quantile relative-error checks.
-  - Regenerate MIR hashes on Linux (`just prove`) and verify `just test`.
+  - Regenerate MIR hashes on Linux with `quest gate snek prove --write --affected metrics_core` and `quest gate snek prove --write --affected metrics_sketch` (and any updated dependent), then verify with `just prove` and `just test`.
 
 ## Closes
 

@@ -17,17 +17,19 @@ Non-goals: PromQL syntax parsing (`/quest/m4/promql-compat-and-alerts.md`) or cu
     - Historical `Time(start..end)` requests stream compacted Tier 3/2 buckets at full transport speed (faster-than-real-time backfill) with keyframe groups at clean boundaries.
     - Open-ended live requests transition at `handoff_ms` into Tier 1 `metrics_live` frames (keyframe every N ticks + compact delta frames in between) and drop gaps cleanly so late joiners never stall waiting on empty ticks.
     - Demand-driven lifecycle: spin up a `metrics_live` view only when a track has active demand and tear it down after a bounded idle grace when the last subscriber leaves (zero cost when unwatched).
+- **Server binary mounting (`rattle/metrics_server/`):**
+  - Mount `Service::Moq` query track serving directly onto `moq-metrics`'s transport-agnostic `Engine` and event loop (wiring MoQ `Subscribe` grant enforcement and live/historical stream handoff).
 - **Proofs & verification:**
   - Prove `#![never_panics]`, strict grant-scope containment (a subscriber granted `G` never observes a sample or event outside `G`), and monotonic group-key progression across history-to-live handoff.
-  - End-to-end relay fan-out test: 100 concurrent subscribers watching the same canonical query through `moq-relay` trigger exactly 1 live view evaluation on the metrics server.
+  - End-to-end relay fan-out & soak test against the `moq-metrics` binary: 100 concurrent subscribers watching the same canonical query through `moq-relay` trigger exactly 1 live view evaluation on the metrics server, sustaining 100k samples/sec ingest + concurrent live MoQ subscribers + background compaction without missed ticks or memory growth.
 
 ## Required
 
 - [Cold object-store tier, micro-block recovery, and 3-tier range stitching (metrics_store)](/quest/m2/object-store-cold-tier.md) - supplies the stitched history-to-live stream
+- [Assemble native x86-64 Linux Rattle server binary and HTTP/JSON API](/quest/m3/native-server-and-http.md) - hosts `Service::Moq` query tracks on its transport-agnostic `Engine`
 
 ## Related
 
-- [Assemble native x86-64 Linux Rattle server binary and HTTP/JSON API](/quest/m3/native-server-and-http.md) - wires track serving into the server binary
 - [Zero-divergence Rust (mir2rs) and browser WASM (snek js) SDKs](/quest/m4/rust-and-wasm-sdks.md) - consumes these timed tracks in Rust and browsers
 
 ## Hosts

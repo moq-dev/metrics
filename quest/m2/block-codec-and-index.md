@@ -19,7 +19,7 @@ Non-goals: multi-block compaction scheduling (`/quest/m2/compaction-and-rollups.
     - `ExpHistogram`: delta-encoded sparse `BucketRun`s directly from `metrics_sketch::ExpHistogram` (preserving `zero_threshold` and optional `min`/`max`).
     - Structured `Event`s: columnar `(emitter_id, seq, ts_ms)` + dictionary-encoded kind/labels + payload segment in the same block.
     - Block payloads compress with **`zstd`** (matching the settled plan in `/quest/README.md`, with a versioned codec tag in the block header and an audited small `zstd` FFI seam).
-  - **Block footer + checksum:** versioned magic, codec tag, min/max timestamps, resolution (`raw`, `1m`, `1h`), scope range, byte offsets, and integrity checksum (CRC32C/SHA-256) so partial/corrupted blocks fail loud.
+  - **Block footer + checksum:** versioned magic, codec tag, min/max timestamps, resolution (`raw`, `1m`, `1h`), `replaces: Vec<BlockHash>` (hashes of input rollup blocks atomically superseded by a compacted rollup block, empty for raw/initial blocks), scope range, byte offsets, and integrity checksum (CRC32C/SHA-256) so partial/corrupted blocks fail loud and crash-interrupted Tier 3 rollup compactions never double-count.
 - **Proofs & verification:**
   - Prove `#![never_panics]`, bounds safety, termination on arbitrary corrupted bytes, and write/read round-trip theorems (`decode(encode(series_chunks)) == Ok(series_chunks)`, modeled on `rattle/moq_archive`).
   - Benchmark compression ratio (bytes/sample) and scan throughput against synthetic 1s fleet & high-cardinality per-broadcast workloads (target <= 2 bytes/sample for steady counters/gauges).

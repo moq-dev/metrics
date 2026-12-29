@@ -2,7 +2,7 @@
 
 ## Goal
 
-Assemble `moq-metrics`: a single static native x86-64 Linux server binary compiled from Rattle via `snek` (`epoll` + `timerfd` + Landlock confinement + `specs/Allows.antt` OOM-abort freedom on Rattle allocations, with small audited `native_ffi` seams only for TLS/AEAD, batched UDP, disk fsync, HTTP, zstd, and S3/B2 HTTP) hosting a transport-agnostic sans-IO `Engine` (3-tier storage + background compaction + live views) and an authenticated HTTP/JSON query + v3 batch ingest API so the server ships and soak-tests immediately after `m2` while `kixel-net` `PUBLISH` and `Service::Moq` query tracks plug in independently.
+Assemble `moq-metrics`: a single static native x86-64 Linux server binary compiled from Rattle via `snek` (`epoll` + `timerfd` + Landlock confinement + `specs/Allows.antt` OOM-abort freedom on Rattle allocations, with small audited `native_ffi` seams only for TLS/AEAD, batched UDP, disk fsync, HTTP, zstd, and S3/B2 HTTP) hosting a transport-agnostic sans-IO `Engine` (3-tier storage + background compaction + live views) and an authenticated HTTP/JSON query API so the server binary ships and soak-tests immediately after `m2` while `m3/ingest-adapters.md`, `m3/kixel-push-ingest.md`, and `m3/moq-query-tracks.md` mount their HTTP and MoQ transports onto it.
 
 Non-goals: gating the server binary on upstream `kixel-net` Rattle porting (`/quest/m3/kixel-push-ingest.md`), PromQL HTTP endpoints (`/quest/m4/promql-compat-and-alerts.md`), or distributed sharding rings (HA runs as a dual-push active/active pair where emitters push to both nodes so each node holds a complete independent copy).
 
@@ -13,15 +13,15 @@ Non-goals: gating the server binary on upstream `kixel-net` Rattle porting (`/qu
   - Follow `rattle/native_relay` and `rattle/native_moq`: single-binary worker loop with explicit config (listen addresses, TLS/mTLS identity, revocation/grant table watcher, local Tier 2 data directory, optional S3/B2 Tier 3 bucket, retention & cardinality budgets).
   - Lock down filesystem paths (data dir + cert dir only) with `rattle/lockdown` (Landlock) before accepting any peer packet, and handle `SIGTERM`/`SIGINT` via `std::signal::Signals` to flush hot rings into sealed Tier 2 micro-blocks cleanly.
   - Document every foreign axiom explicitly in `.verdict.axioms` and `README.md` (`<!-- proven -->` table).
-- **Authenticated HTTP/JSON API for CLI, agents, and smoke ingest:**
+- **Authenticated HTTP/JSON API for CLI and agents:**
   - Every HTTP route requires an authenticated identity (mTLS client cert or verified `moq-auth` bearer token) carrying explicit granted `Scope` prefixes and principal role; unauthenticated or out-of-scope requests fail closed (`401`/`403`).
-  - `POST /v1/ingest` — accept authenticated `metrics_wire` v3 batches over HTTP (enforcing scope grants and reserved `moq.*` principal checks) so soak tests and HTTP pushers work before `kixel-net` lands.
   - `POST /v1/query` — execute one-shot range/instant pipeline query intersected with the caller's granted scope and return compact JSON/columnar response (alongside the deterministic stateless MoQ track path `<scope>/.metrics/q/<canonical-b64url>` if the caller wants to upgrade to a live subscription — zero server-side registration state).
   - `GET /health` and self-metrics (the server emits its own operational metrics into its own local ring under `.self/`).
+  - Do **not** invent a separate public binary HTTP ingest endpoint here; external HTTP ingest mounts via `/quest/m3/ingest-adapters.md` (PRW2 / OTLP / text import) and native push mounts via `/quest/m3/kixel-push-ingest.md`, while the soak harness drives `Engine` directly.
 - **Verification:**
   - Prove `#![never_panics]` and confinement on the native Rattle loop (modulo documented foreign axioms).
   - Integration-test HTTP auth enforcement (unauthenticated 401, cross-tenant scope 403, revoked cert rejection) and dual-push HA failover (killing node A while node B serves identical totals with stateless track paths).
-  - Soak-test the compiled binary on x86-64 Linux under sustained 100k samples/sec ingest + concurrent live queries + background compaction + `SIGKILL` crash/recovery, recording memory RSS, bytes/sample, and p99 tick latency.
+  - Soak-test the compiled binary on x86-64 Linux under sustained 100k samples/sec direct-`Engine` ingest + concurrent live queries + background compaction + `SIGKILL` crash/recovery, recording memory RSS, bytes/sample, and p99 tick latency (live MoQ transport soak runs when `/quest/m3/kixel-push-ingest.md` and `/quest/m3/moq-query-tracks.md` mount onto this binary).
 
 ## Required
 

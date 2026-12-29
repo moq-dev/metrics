@@ -10,17 +10,19 @@ Non-goals: proving the theorem-level conservation and memory-bound invariants (o
 
 - **Delete duplicate histogram math:**
   - Remove `rattle/metrics_ring/src/histogram.rt` and operate directly on `metrics_sketch::ExpHistogram` (ingested from `metrics_wire` v3), reusing `metrics_sketch`'s proven `merge` and `sub_delta` with identical zero-threshold and scale semantics.
-- **Two disjoint fixed slabs (`exact` + `overflow`):**
-  - Replace upfront per-prefix `max_overflow_names * max_overflow_series_per_name` slot reservation with two separate fixed-capacity slabs: `exact_series` and `overflow_series`, plus a per-prefix overflow series cap.
-  - Leaf prefixes reserve zero overflow slots until they actually overflow, while disjoint slabs guarantee exact series can never starve overflow capacity.
+- **Two disjoint fixed slabs (`exact` + `overflow`) with tenant-fair overflow floor:**
+  - Replace upfront per-prefix `max_overflow_names * max_overflow_series_per_name` (16-slot) reservation with two separate fixed-capacity slabs: `exact_series` and `overflow_series`.
+  - Guarantee cross-tenant Delta conservation by reserving a minimal **1-slot all-labels-folded (`__other__`) overflow floor** (plus its reserved symbol-pool bytes) per top-level tenant/root prefix quota (never per leaf broadcast), while letting any overflowing prefix borrow additional per-label overflow slots dynamically from the shared `overflow_series` pool up to its per-prefix cap. When the shared overflow pool is full, a prefix falls back cleanly to its guaranteed `__other__` floor (and if a new prefix cannot be admitted at all, folds into its parent's floor) so one noisy tenant can never exhaust another tenant's Delta folding.
 - **Bounded string/symbol interning arena:**
   - Store metric names, label keys, and label values in a bounded, fixed-capacity string/symbol pool allocated upfront in `HotRing::new` (reference-counted on series insert/evict), replacing cloned per-series `String`s and hand-estimated allocator doubling heuristics (`text_bytes`, `run_bytes`) with exact fixed-table byte accounting and O(1) integer symbol comparisons.
-- **O(1) prefix series index & `IngestDelta` hooks for `metrics_live`:**
-  - Link exact series onto their `Prefix` node (`first_series`, alongside `first_overflow` and `first_event`) so prefix-scoped backfills and queries visit only matching prefixes rather than scanning `0..max_series`.
-  - Expose a bounded `IngestDelta` stream (or observer callback) from `HotRing::ingest` and `sweep` reporting per-series point additions, counter resets, `EndOfSeries`, and evictions (with series key + delta value) so `metrics_live` updates active views in O(1) per sample.
+- **O(subtree) prefix traversal & `IngestDelta` hooks for `metrics_live`:**
+  - Link exact series onto their `Prefix` node (`first_series`, alongside `first_overflow` and `first_event`) AND link child prefixes onto their parent (`first_child` / `next_sibling`) so both direct (`/*`) and recursive (`/**`) backfills enumerate only matching descendant prefixes and walk both `first_series` and `first_overflow` without scanning `0..max_series` or `0..max_prefixes`.
+  - Expose an `IngestDelta` mutation feed from `HotRing::ingest` and `sweep` covering **both exact and overflow series** (point added, counter reset, `EndOfSeries`, series evicted) **and structured events** (`EventStored { event_key, prefix }`, `EventEvicted`) — either via a synchronous observer callback (zero loss in native Rattle) or a bounded ring buffer with an explicit sticky `lagged: bool` + counter on overflow that instructs `metrics_live` to rebuild affected views from the ring's prefix index rather than silently losing evictions during a large TTL sweep.
+- **Startup recovery support for `metrics_store`:**
+  - Expose `HotRing::set_forgotten_ms(ts_ms)` and `seed_cumulative_baseline(scope, name, labels, start_ms, last_val)` so `metrics_store` can seed active cumulative baselines from the newest Tier 2 micro-blocks on restart and mark older unseen streams baseline-only (preventing false spikes on deploy/restart).
 - **Verification:**
   - Preserve `#![never_panics]`, `#![total]`, and `specs/Allows.antt` fallible-allocation freedom across the crate.
-  - Verify against PR #9's 24-seed hostile traffic and counting-allocator harness, benchmark RSS at 10,000 active leaf broadcasts (verifying elimination of phantom overflow reservation), and test `IngestDelta` delivery + `first_series` traversal across Rust, WasmGC, and LLVM wasm32.
+  - Verify against PR #9's 24-seed hostile traffic and counting-allocator harness plus a noisy-neighbor multi-tenant overflow stress test (proving tenant A flooding prefixes cannot cause tenant B's Delta samples to drop), benchmark RSS at 10,000 active leaf broadcasts, and test `IngestDelta` delivery (including `EventStored`, overflow series updates, `lagged` overflow handling) and `first_child`/`first_series`/`first_overflow` traversal across Rust, WasmGC, and LLVM wasm32.
 
 ## Required
 

@@ -243,6 +243,33 @@ test("a queue of changes that is full says so until it is synced", () => {
 	assert.equal(next(), null);
 });
 
+test("event drop watermarks are scoped and late events do not stamp them", () => {
+	const ring = newRing(NOW, [16_000_000n, 8, 8, 1], { max_events: 8, max_events_per_scope: 8 });
+	const source = root(1n);
+	const batch = newBatch(1n);
+	pushEvent(batch, 1n, NOW, "a/x", "seen");
+	pushEvent(batch, 2n, NOW, "b/y", "seen");
+	assert.equal(outcome(HotRing.ingest(ring, clock(NOW), source, batch)), "Committed 0 0 0 1 1");
+	const rootKey = prefixKey(HotRing.root_prefix(ring));
+	assert.equal(option("u64", HotRing.last_event_drop_ms(ring, rootKey)), NOW);
+	assert.equal(HotRing.last_event_drop_seq(ring, rootKey), 1n);
+	const a = prefixKey(call(HotRing.find_prefix, ring, "a"));
+	assert.equal(option("u64", HotRing.last_event_drop_ms(ring, a)), null);
+
+	const late = newRing(NOW, [16_000_000n, 8, 8, 1], { window_ms: 1000n, max_future_ms: 10n });
+	const keep = newBatch(1n);
+	pushEvent(keep, 1n, NOW, "kept", "seen");
+	assert.equal(outcome(HotRing.ingest(late, clock(NOW), source, keep)), "Committed 0 0 0 1 0");
+	for (const [id, at] of [[2n, NOW - 1001n], [3n, NOW + 11n]]) {
+		const one = newBatch(id);
+		pushEvent(one, id, at, "kept", "late");
+		assert.equal(outcome(HotRing.ingest(late, clock(NOW), source, one)), "Committed 0 0 0 0 1");
+	}
+	const kept = prefixKey(call(HotRing.find_prefix, late, "kept"));
+	assert.equal(option("u64", HotRing.last_event_drop_ms(late, kept)), null);
+	assert.equal(HotRing.last_event_drop_seq(late, kept), 0n);
+});
+
 test("what is refused changes nothing, and can come again", () => {
 	const ring = newRing(NOW, [16_000_000n, 8, 8, 8], { max_emitters: 1, max_clock_jump_ms: 1000n });
 	const tenant = (role, scope) => own.Source.new(7n, option("metrics_core_scope_Grant", call(core.Grant.parse, scope)), core.PrincipalRole.make(role, {}), labels([]));

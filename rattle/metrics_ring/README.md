@@ -79,7 +79,7 @@ An integer total is exact or the sample is refused whole. A histogram's counts a
 
 - **Changes:** `next_delta` gives each new or joined point, stored event and eviction since the last call, in a queue of `max_deltas`. If the reader falls behind, `is_lagged` stays set and no more come until it calls `resync` and builds its view from the ring again.
 - **The tree:** `first_child`, `next_sibling`, `first_series`, `first_overflow` and `first_event` walk only what is below a prefix. `delta_total` takes a `ScopeSelector` and does the same. Without one it counts all scopes, which only the operator of the collector may ask for.
-- **Completeness:** `last_overflow_ms` and `last_cardinality_drop_ms` say when a prefix last folded or refused a sample. A prefix that goes leaves them to its parent.
+- **Completeness:** `last_overflow_ms` and `last_cardinality_drop_ms` say when a prefix last folded or refused a sample. `last_event_drop_ms` and `last_event_drop_seq` are a coarse, prefix-scoped signal for event drops. They are not an exact per-tenant count. A prefix that goes leaves all of these watermarks to its parent.
 - **Blocks:** `seal` fixes all points that are here and gives a `SealToken`. `mark_flushed` takes it once they are stored. It refuses a token of another ring, or one that is older than what is flushed.
 
 If a series or the budget is full, its oldest points go though they are still in the window. `series_evicted_ms` is the latest time of those, so what is asked of the series up to then may lack samples.

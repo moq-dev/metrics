@@ -91,6 +91,26 @@ api.arena(() => {
 	assert.equal(own.Engine.view_count(engine), 2);
 });
 
+// Prefix-scoped event drops make raw keyframes shed until the ring's event window ends.
+api.arena(() => {
+	const { fields } = ring.LimitsConfig.split(ring.LimitsConfig.new(16_000_000n, 8, 8, 1));
+	const hot = ok(ring.HotRing.new(ok(ring.Limits.new(ring.LimitsConfig.make({ ...fields, max_events: 8, max_events_per_scope: 8, window_ms: 1000n }))), ok(ring.HashSeed.new(21n, 22n)), clock(NOW)));
+	const { fields: liveFields } = own.LiveConfig.split(own.LiveConfig.new());
+	const engine = ok(own.Engine.new(hot, own.LiveConfig.make({ ...liveFields, keyframe_every: 1 } ), ok(ring.HashSeed.new(23n, 24n))));
+	const source = ring.Source.new(1n, core.Grant.root(), core.PrincipalRole.make("System", {}), labels([]));
+	const batch = wire.Batch.new(ok(wire.RunId.new(1n)), 1n);
+	ok(wire.Batch.push_event(batch, ok(call(wire.Event.new, 1n, NOW, "a/x", "seen", labels([])))));
+	ok(wire.Batch.push_event(batch, ok(call(wire.Event.new, 2n, NOW, "a/y", "seen", labels([])))));
+	assert.equal(ring.IngestOutcome.split(ring.HotRing.ingest(hot, clock(NOW), source, batch)).tag, "Committed");
+	const id = ok(call(own.subscribe_query, engine, hot, clock(NOW), "events('a/**')", core.Grant.root()));
+	const frameOf = () => ok(own.Frame.decode(api.copy(types.Vec_u8.split(ok(own.Engine.frame(engine, api.duplicate(id)))))));
+	assert.equal(core.DataQuality.bits(own.Meta.split(own.Frame.meta(frameOf())).fields.quality), 4);
+	ok(own.Engine.advance(engine, hot, clock(NOW + 999n)));
+	assert.equal(core.DataQuality.bits(own.Meta.split(own.Frame.meta(frameOf())).fields.quality), 4);
+	ok(own.Engine.advance(engine, hot, clock(NOW + 1_000n)));
+	assert.equal(core.DataQuality.bits(own.Meta.split(own.Frame.meta(frameOf())).fields.quality), 0);
+});
+
 const answer = (run) => (input) => `${BigInt.asUintN(64, run(api.copy(input)))}`;
 replay(api, "metrics_live", { frame: answer(own.frame_case), script: answer(own.live_cases) });
 console.log("metrics_live wasm32 contract passed");

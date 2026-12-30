@@ -1844,6 +1844,44 @@ fn a_new_view_without_room_for_all_events_says_so_with_each_keyframe() {
 }
 
 #[test]
+fn event_drop_quality_is_scoped_and_keyframe_watermarks_have_a_strict_horizon() {
+    let mut config = roomy();
+    config.max_children_per_prefix = 2;
+    config.window_ms = 1_000;
+    let mut live = LiveConfig::new();
+    live.keyframe_every = 1;
+    let mut f = Fixture::new(config, live);
+    f.event(1, "a/x", "seen", &[]);
+    f.event(2, "a/y", "seen", &[]);
+    f.event(3, "b/y", "seen", &[]);
+    f.event(4, "a/z", "seen", &[]);
+
+    // The root view sees the ancestor watermark, while the sibling view does not.
+    let (raw, mut raw_reader) = f.view("events('a/**')");
+    let (sibling, mut sibling_reader) = f.view("events('b/**')");
+    let (count, mut count_reader) = f.view("events('a/**') | count | every 100ms");
+    assert_eq!(f.tick(0, raw, &mut raw_reader), Ok(SHED));
+    assert_eq!(f.tick(0, sibling, &mut sibling_reader), Ok(0));
+    assert_eq!(f.tick(0, count, &mut count_reader), Ok(0));
+
+    // Repeated drops at the same millisecond still advance the sequence watermark.
+    f.event(5, "a/w", "seen", &[]);
+    assert_eq!(f.tick(0, raw, &mut raw_reader), Ok(SHED));
+    assert_eq!(f.tick(100, count, &mut count_reader), Ok(SHED));
+
+    // A fresh raw keyframe retains the coarse signal strictly before the event window expires.
+    let mut horizon_live = LiveConfig::new();
+    horizon_live.keyframe_every = 1;
+    let mut horizon = Fixture::new(config, horizon_live);
+    horizon.event(1, "a/x", "seen", &[]);
+    horizon.event(2, "a/y", "seen", &[]);
+    horizon.event(3, "a/z", "seen", &[]);
+    let (id, mut reader) = horizon.view("events('a/**')");
+    assert_eq!(horizon.tick(999, id, &mut reader), Ok(SHED));
+    assert_eq!(horizon.tick(1, id, &mut reader), Ok(0));
+}
+
+#[test]
 fn a_count_lacks_no_event_from_before_it() {
     let mut live = LiveConfig::new();
     (live.max_events, live.keyframe_every) = (3, 1);

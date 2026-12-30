@@ -2391,6 +2391,7 @@ fn a_refused_event_batch_rolls_back_its_drop_watermark() {
     let mut batch = Batch::new(RunId::new(1).unwrap(), 1);
     batch.push_event(event(1, "a/x")).unwrap();
     batch.push_event(event(2, "b/y")).unwrap();
+    batch.push_event(event(3, "a/x")).unwrap();
     let count = {
         let mut ring = HotRing::new(Limits::new(config).unwrap(), seed(), clock(NOW)).unwrap();
         let before = alloc::allocations();
@@ -2419,7 +2420,14 @@ fn a_refused_event_batch_rolls_back_its_drop_watermark() {
                 ),
                 (None, 0)
             );
-            assert_eq!(ring.stats().events_dropped, 0);
+            assert_eq!(
+                (
+                    ring.stats().events_dropped,
+                    ring.prefix_count(),
+                    ring.event_count()
+                ),
+                (0, 1, 0)
+            );
         }
     }
 }

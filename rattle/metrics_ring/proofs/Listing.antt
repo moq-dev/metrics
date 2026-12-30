@@ -1,0 +1,333 @@
+-- Lists by owner, whatever they are of: what one more slot, or one less, does to them.
+from RattleGenerated.Prelude use ThisTarget
+mod Listing ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use List, None, Option, Some, [], length, inl, inr, refl, ℕ, ⊤, ◌<◌, ◌≤◌, ◌≡◌, ◌⊎◌, ◌∷◌, ◌++◌
+from native.List use get_elem?-eq-none
+from std.Logic use ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.metrics_ring.crate.proofs.Links use Shift, both_append, both_back, both_end, both_front, both_runs, both_same, both_without, lists_back, lists_front, lists_same, lists_without, runs_after, runs_at, without
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.metrics_ring.crate.proofs.Cells use cell_at, edit_length, peek_far, peek_here, peek_kept
+from Rattle.metrics_ring.specs.Links use Both, Cell, Distinct, edit, joined, parted, pick, Has, Listing, Lists, nowhere, Row, Stop
+
+abbrev pub Own : Type 0
+Own = ℕ → Option ℕ
+abbrev pub To : Type 0
+To = ℕ → ℕ
+abbrev pub Ends : Type 0
+Ends = ℕ → Option (ℕ × Option ℕ)
+
+-- An owner that has nothing.
+abbrev pub Fresh : Own → ℕ → ℕ → Option ℕ → Type 0
+Fresh own p first stop = (first ≡ nowhere) × Stop stop nowhere × ((i : ℕ) → own i ≡ Some p → ⊥)
+
+abbrev pub Real : Own → Type 0
+Real own = (i p : ℕ) → own i ≡ Some p → i ≢ nowhere
+
+pub owned_once : (got : Option ℕ) (p q : ℕ) → got ≡ Some p → got ≡ Some q → p ≡ q
+owned_once got p q one two = grind only (one, two)
+
+pub owned_none : (got : Option ℕ) (p : ℕ) → got ≡ None → got ≡ Some p → ⊥
+owned_none got p none some = absurd (grind only (none, some))
+
+pub empty_row : (next previous : To) (first : ℕ) (stop : Option ℕ) (own : Own) (p : ℕ) → Fresh own p first stop → Row next previous first stop (λ i. own i ≡ Some p)
+empty_row next previous first stop own p (none, ends, nobody) = ([], nowhere, ends, (none, refl), (tt, λ i has. absurd has, λ i is. absurd (nobody i is)))
+
+row_same : (next previous next-2 previous-2 : To) (first : ℕ) (stop : Option ℕ) (P Q : ℕ → Type 0) → ((i : ℕ) → P i → (previous-2 i ≡ previous i) × (next-2 i ≡ next i))
+    → ((i : ℕ) → P i → Q i) → ((i : ℕ) → Q i → P i) → Row next previous first stop P → Row next-2 previous-2 first stop Q
+row_same next previous next-2 previous-2 first stop P Q links to from (row, last, ends, both, lists) =
+    (row, last, ends, both_same previous next previous-2 next-2 nowhere first last row (λ i has. links i (lists.1 i has)) both, lists_same P Q row to from lists)
+
+-- The first slot of a list is its owner's, if there is any.
+pub row_first : (next previous : To) (first : ℕ) (stop : Option ℕ) (P : ℕ → Type 0) → Row next previous first stop P → (first ≡ nowhere) ⊎ P first
+row_first next previous first stop P (row, last, _, both, lists) = elim (runs_at next first row (both_runs previous next nowhere first last row both)) [
+    | inl none ↦ inl none
+    | inr has ↦ inr (lists.1 first has) ]
+
+pub row_last : (next previous : To) (first last : ℕ) (P : ℕ → Type 0) → Row next previous first (Some last) P → (last ≡ nowhere) ⊎ P last
+row_last next previous first last P (row, end, is, both, lists) = elim (both_end previous next nowhere first end row both) [
+    | inl empty ↦ inl (sym is ∙ empty.1)
+    | inr has ↦ inr (subst P is (lists.1 end has)) ]
+
+row_around : (next previous : To) (first : ℕ) (stop : Option ℕ) (P : ℕ → Type 0) (x : ℕ) → Row next previous first stop P → P x
+    → ((next x ≡ nowhere) ⊎ P (next x)) × ((previous x ≡ nowhere) ⊎ P (previous x))
+row_around next previous first stop P x (row, last, _, both, lists) held =
+    ( elim (runs_after next first x row (both_runs previous next nowhere first last row both) (lists.2 x held)) [ inl none ↦ inl none | inr has ↦ inr (lists.1 (next x) has) ]
+    , elim (both_back previous next nowhere first last x row both (lists.2 x held)) [ inl first ↦ inl first.1 | inr has ↦ inr (lists.1 (previous x) has) ] )
+
+-- Nothing moved, though an owner may have come or gone.
+pub listing_same : (own own-2 : Own) (next previous next-2 previous-2 : To) (ends ends-2 : Ends) → ((i : ℕ) → own-2 i ≡ own i) → ((i : ℕ) → (previous-2 i ≡ previous i) × (next-2 i ≡ next i))
+    → ((p first : ℕ) (stop : Option ℕ) → ends-2 p ≡ Some (first, stop) → (ends p ≡ Some (first, stop)) ⊎ Fresh own-2 p first stop)
+    → Listing own next previous ends → Listing own-2 next-2 previous-2 ends-2
+listing_same own own-2 next previous next-2 previous-2 ends ends-2 owns links heads (rows, loose) =
+    ( λ p first stop is. elim (heads p first stop is) [
+        | inr fresh ↦ empty_row next-2 previous-2 first stop own-2 p fresh
+        | inl was ↦ row_same next previous next-2 previous-2 first stop (λ i. own i ≡ Some p) (λ i. own-2 i ≡ Some p) (λ i _. links i) (λ i is. owns i ∙ is) (λ i is. sym (owns i) ∙ is) (rows p first stop was) ]
+    , λ i none. let was = loose i (sym (owns i) ∙ none) in ((links i).1 ∙ was.0, (links i).0 ∙ was.1) )
+
+-- The slot comes before the first one of its owner.
+pub listing_front : (own own-2 : Own) (next previous next-2 previous-2 : To) (ends ends-2 : Ends) (x p first : ℕ)
+    → own x ≡ None → own-2 x ≡ Some p → ((i : ℕ) → i ≢ x → own-2 i ≡ own i) → Real own → ends p ≡ Some (first, None)
+    → ((q begin : ℕ) (stop : Option ℕ) → ends-2 q ≡ Some (begin, stop) → ((q ≡ p) × (begin ≡ x) × (stop ≡ None)) ⊎ ((q ≢ p) × ((ends q ≡ Some (begin, stop)) ⊎ Fresh own-2 q begin stop)))
+    → (previous-2 x ≡ nowhere) × (next-2 x ≡ first) → ((i : ℕ) → i ≢ x → (next-2 i ≡ next i) × ((i ≢ first → previous-2 i ≡ previous i) × (i ≡ first → own i ≢ None → previous-2 i ≡ x)))
+    → previous-2 nowhere ≡ nowhere → previous nowhere ≡ nowhere → Listing own next previous ends → Listing own-2 next-2 previous-2 ends-2
+listing_front own own-2 next previous next-2 previous-2 ends ends-2 x p first free mine others real head heads here links void void-2 (rows, loose) =
+    ( λ q begin stop is. elim (heads q begin stop is) [
+        | inl (same, begins, ends) ↦ rw (same, begins, ends) front
+        | inr (other, was) ↦ elim was [
+          | inr fresh ↦ empty_row next-2 previous-2 begin stop own-2 q fresh
+          | inl was ↦ row_same next previous next-2 previous-2 begin stop (λ i. own i ≡ Some q) (λ i. own-2 i ≡ Some q)
+              (λ i held. let away = away_from i q held in
+                ((links i away).1.0 (λ at_first. elim whose_first [ inl none ↦ real i q held (at_first ∙ none) | inr owned ↦ other (owned_once (own i) q p held (ap own at_first ∙ owned)) ]), (links i away).0))
+              (λ i held. others i (away_from i q held) ∙ held)
+              (λ i held. let away : i ≢ x = λ here. other (owned_once (own-2 x) q p (ap own-2 (sym here) ∙ held) mine) in sym (others i away) ∙ held)
+              (rows q begin stop was) ] ]
+    , λ i none.
+        let away : i ≢ x = λ here. owned_none (own-2 x) p (ap own-2 (sym here) ∙ none) mine in
+        let was = loose i (sym (others i away) ∙ none) in
+        ( (links i away).0 ∙ was.0
+        , elim (same_or_not i first) [
+            | inr other ↦ (links i away).1.0 other ∙ was.1
+            | inl at_first ↦ elim whose_first [
+              | inl nobody ↦ ap previous-2 (at_first ∙ nobody) ∙ void
+              | inr owned ↦ absurd (owned_none (own i) p (sym (others i away) ∙ none) (ap own at_first ∙ owned)) ] ] ) )
+  where
+    whose : Row next previous first None (λ i. own i ≡ Some p)
+    whose = rows p first None head
+    whose_first : (first ≡ nowhere) ⊎ (own first ≡ Some p)
+    whose_first = row_first next previous first None (λ i. own i ≡ Some p) whose
+    away_from : (i q : ℕ) → own i ≡ Some q → i ≢ x
+    away_from i q held here = owned_none (own i) q (ap own here ∙ free) held
+    moved : (row : List ℕ) → ((i : ℕ) → Has i row → own i ≡ Some p) → (i : ℕ) → Has i row → Shift (i ≡ first) x (previous i) (previous-2 i) × (next-2 i ≡ next i)
+    moved row owned i has =
+        let link = links i (away_from i p (owned i has)) in
+        ((λ at_first. link.1.1 at_first (λ none. owned_none (own i) p none (owned i has)), link.1.0), link.0)
+    front : Row next-2 previous-2 x None (λ i. own-2 i ≡ Some p)
+    front =
+        let (row, last, _, both, lists) = whose in
+        let from : (i : ℕ) → own-2 i ≡ Some p → i ≢ x → own i ≡ Some p = λ i held away. sym (others i away) ∙ held in
+        elim (same_or_not last nowhere) [
+          | inl none ↦ (x ∷ row, x, tt
+              , both_front previous next previous-2 next-2 x first last x row both lists.0 (moved row lists.1) here.0 here.1 (λ _. refl, λ some. absurd (some none)) (λ i has. real i p (lists.1 i has))
+              , lists_front (λ i. own i ≡ Some p) (λ i. own-2 i ≡ Some p) x row (λ i held. others i (away_from i p held) ∙ held) mine from (λ held. owned_none (own x) p free held) lists)
+          | inr some ↦ (x ∷ row, last, tt
+              , both_front previous next previous-2 next-2 x first last last row both lists.0 (moved row lists.1) here.0 here.1 (λ none. absurd (some none), λ _. refl) (λ i has. real i p (lists.1 i has))
+              , lists_front (λ i. own i ≡ Some p) (λ i. own-2 i ≡ Some p) x row (λ i held. others i (away_from i p held) ∙ held) mine from (λ held. owned_none (own x) p free held) lists) ]
+
+-- The slot comes after the last one of its owner, which keeps both ends.
+pub listing_back : (own own-2 : Own) (next previous next-2 previous-2 : To) (ends ends-2 : Ends) (x p first first-2 last : ℕ)
+    → own x ≡ None → own-2 x ≡ Some p → ((i : ℕ) → i ≢ x → own-2 i ≡ own i) → Real own → ends p ≡ Some (first, Some last) → Shift (first ≡ nowhere) x first first-2
+    → ((q begin : ℕ) (stop : Option ℕ) → ends-2 q ≡ Some (begin, stop) → ((q ≡ p) × (begin ≡ first-2) × (stop ≡ Some x)) ⊎ ((q ≢ p) × (ends q ≡ Some (begin, stop))))
+    → (previous-2 x ≡ last) × (next-2 x ≡ nowhere) → ((i : ℕ) → i ≢ x → (previous-2 i ≡ previous i) × ((i ≢ last → next-2 i ≡ next i) × (i ≡ last → own i ≢ None → next-2 i ≡ x)))
+    → next-2 nowhere ≡ nowhere → Listing own next previous ends → Listing own-2 next-2 previous-2 ends-2
+listing_back own own-2 next previous next-2 previous-2 ends ends-2 x p first first-2 last free mine others real head start heads here links void (rows, loose) =
+    ( λ q begin stop is. elim (heads q begin stop is) [
+        | inl (same, begins, ends) ↦ rw (same, begins, ends) back
+        | inr (other, was) ↦ row_same next previous next-2 previous-2 begin stop (λ i. own i ≡ Some q) (λ i. own-2 i ≡ Some q)
+              (λ i held. let away = away_from i q held in
+                ((links i away).0, (links i away).1.0 (λ at_last. elim whose_last [ inl none ↦ real i q held (at_last ∙ none) | inr owned ↦ other (owned_once (own i) q p held (ap own at_last ∙ owned)) ])))
+              (λ i held. others i (away_from i q held) ∙ held)
+              (λ i held. let away : i ≢ x = λ here. other (owned_once (own-2 x) q p (ap own-2 (sym here) ∙ held) mine) in sym (others i away) ∙ held)
+              (rows q begin stop was) ]
+    , λ i none.
+        let away : i ≢ x = λ here. owned_none (own-2 x) p (ap own-2 (sym here) ∙ none) mine in
+        let was = loose i (sym (others i away) ∙ none) in
+        ( elim (same_or_not i last) [
+            | inr other ↦ (links i away).1.0 other ∙ was.0
+            | inl at_last ↦ elim whose_last [
+              | inl nobody ↦ ap next-2 (at_last ∙ nobody) ∙ void
+              | inr owned ↦ absurd (owned_none (own i) p (sym (others i away) ∙ none) (ap own at_last ∙ owned)) ] ]
+        , (links i away).0 ∙ was.1 ) )
+  where
+    whose : Row next previous first (Some last) (λ i. own i ≡ Some p)
+    whose = rows p first (Some last) head
+    whose_last : (last ≡ nowhere) ⊎ (own last ≡ Some p)
+    whose_last = row_last next previous first last (λ i. own i ≡ Some p) whose
+    away_from : (i q : ℕ) → own i ≡ Some q → i ≢ x
+    away_from i q held here = owned_none (own i) q (ap own here ∙ free) held
+    back : Row next-2 previous-2 first-2 (Some x) (λ i. own-2 i ≡ Some p)
+    back =
+        let (row, end, is, both, lists) = whose in
+        ( row ++ (x ∷ []), x, refl
+        , both_append previous next previous-2 next-2 x nowhere first first-2 end row both lists.0
+            (λ i has. let link = links i (away_from i p (lists.1 i has)) in
+              (link.0, (λ at_end. link.1.1 (at_end ∙ is) (λ none. owned_none (own i) p none (lists.1 i has)), λ other. link.1.0 (λ at_last. other (at_last ∙ sym is)))))
+            (here.0 ∙ sym is) here.1 start (λ i has. real i p (lists.1 i has))
+        , lists_back (λ i. own i ≡ Some p) (λ i. own-2 i ≡ Some p) x row (λ i held. others i (away_from i p held) ∙ held) mine (λ i held away. sym (others i away) ∙ held) (λ held. owned_none (own x) p free held) lists )
+
+-- The slot is in no list anymore, and its neighbors are next to each other.
+pub listing_less : (own own-2 : Own) (next previous next-2 previous-2 : To) (ends ends-2 : Ends) (x p : ℕ)
+    → own x ≡ Some p → own-2 x ≡ None → ((i : ℕ) → i ≢ x → own-2 i ≡ own i) → Real own
+    → ((q begin : ℕ) (stop : Option ℕ) → ends-2 q ≡ Some (begin, stop)
+        → ((q ≡ p) × (first : ℕ) × (was : Option ℕ) × (ends p ≡ Some (first, was)) × Shift (first ≡ x) (next x) first begin
+            × elim was [ None ↦ stop ≡ None | Some last ↦ (last-2 : ℕ) × (stop ≡ Some last-2) × Shift (last ≡ x) (previous x) last last-2 ])
+          ⊎ ((q ≢ p) × (ends q ≡ Some (begin, stop))))
+    → (previous-2 x ≡ nowhere) × (next-2 x ≡ nowhere)
+    → ((i : ℕ) → i ≢ x → ((i ≢ next x → previous-2 i ≡ previous i) × (i ≡ next x → own i ≢ None → previous-2 i ≡ previous x))
+        × ((i ≢ previous x → next-2 i ≡ next i) × (i ≡ previous x → own i ≢ None → next-2 i ≡ next x)))
+    → (previous-2 nowhere ≡ nowhere) × (next-2 nowhere ≡ nowhere)
+    → ((first : ℕ) × (stop : Option ℕ) × (ends p ≡ Some (first, stop)))
+    → Listing own next previous ends → Listing own-2 next-2 previous-2 ends-2
+listing_less own own-2 next previous next-2 previous-2 ends ends-2 x p mine free others real heads here links void (first, stop, head) (rows, loose) =
+    ( λ q begin stop-2 is. elim (heads q begin stop-2 is) [
+        | inl (same, first, was, head, start, stops) ↦ subst (λ q. Row next-2 previous-2 begin stop-2 (λ i. own-2 i ≡ Some q)) (sym same) (less first begin was stop-2 head start stops)
+        | inr (other, was) ↦ row_same next previous next-2 previous-2 begin stop-2 (λ i. own i ≡ Some q) (λ i. own-2 i ≡ Some q)
+              (λ i held.
+                let away : i ≢ x = λ here. other (owned_once (own i) q p held (ap own here ∙ mine)) in
+                ( (links i away).0.0 (λ at_next. elim around.0 [ inl none ↦ real i q held (at_next ∙ none) | inr owned ↦ other (owned_once (own i) q p held (ap own at_next ∙ owned)) ])
+                , (links i away).1.0 (λ at_previous. elim around.1 [ inl none ↦ real i q held (at_previous ∙ none) | inr owned ↦ other (owned_once (own i) q p held (ap own at_previous ∙ owned)) ]) ))
+              (λ i held. let away : i ≢ x = λ here. other (owned_once (own i) q p held (ap own here ∙ mine)) in others i away ∙ held)
+              (λ i held. sym (others i (gone i q held)) ∙ held)
+              (rows q begin stop-2 was) ]
+    , λ i none. elim (same_or_not i x) [
+        | inl at_x ↦ (ap next-2 at_x ∙ here.1, ap previous-2 at_x ∙ here.0)
+        | inr away ↦
+          let was = loose i (sym (others i away) ∙ none) in
+          let unowned = sym (others i away) ∙ none in
+          ( elim (same_or_not i (previous x)) [
+              | inr other ↦ (links i away).1.0 other ∙ was.0
+              | inl same ↦ elim around.1 [ inl nobody ↦ ap next-2 (same ∙ nobody) ∙ void.1 | inr owned ↦ absurd (owned_none (own i) p unowned (ap own same ∙ owned)) ] ]
+          , elim (same_or_not i (next x)) [
+              | inr other ↦ (links i away).0.0 other ∙ was.1
+              | inl same ↦ elim around.0 [ inl nobody ↦ ap previous-2 (same ∙ nobody) ∙ void.0 | inr owned ↦ absurd (owned_none (own i) p unowned (ap own same ∙ owned)) ] ] ) ] )
+  where
+    around : ((next x ≡ nowhere) ⊎ (own (next x) ≡ Some p)) × ((previous x ≡ nowhere) ⊎ (own (previous x) ≡ Some p))
+    around = row_around next previous first stop (λ i. own i ≡ Some p) x (rows p first stop head) mine
+    gone : (i q : ℕ) → own-2 i ≡ Some q → i ≢ x
+    gone i q held here = owned_none (own-2 i) q (ap own-2 here ∙ free) held
+    both_less : (first begin last last-2 : ℕ) (row : List ℕ) → Both previous next nowhere first last row → Lists (λ i. own i ≡ Some p) row → Shift (first ≡ x) (next x) first begin → Shift (last ≡ x) (previous x) last last-2
+        → Both previous-2 next-2 nowhere begin last-2 (without x row) × Lists (λ i. own-2 i ≡ Some p) (without x row)
+    both_less first begin last last-2 row both lists start stop =
+        ( both_without previous next previous-2 next-2 x nowhere first begin last last-2 row both lists.0 (lists.2 x mine) (λ i has. real i p (lists.1 i has)) (λ has. real nowhere p (lists.1 nowhere has) refl)
+            (λ i has away. let link = links i away in let some : own i ≢ None = λ none. owned_none (own i) p none (lists.1 i has) in
+              ((λ same. link.0.1 same some, link.0.0), (λ same. link.1.1 same some, link.1.0)))
+            start stop
+        , lists_without (λ i. own i ≡ Some p) (λ i. own-2 i ≡ Some p) x row (λ i held away. others i away ∙ held) (λ i held. sym (others i (gone i p held)) ∙ held) (λ held. owned_none (own-2 x) p free held) lists )
+    less : (first begin : ℕ) (was stop-2 : Option ℕ) → ends p ≡ Some (first, was) → Shift (first ≡ x) (next x) first begin
+        → elim was [ None ↦ stop-2 ≡ None | Some last ↦ (last-2 : ℕ) × (stop-2 ≡ Some last-2) × Shift (last ≡ x) (previous x) last last-2 ]
+        → Row next-2 previous-2 begin stop-2 (λ i. own-2 i ≡ Some p)
+    less first begin None stop-2 head start stops =
+        let (row, last, _, both, lists) = rows p first None head in
+        elim (same_or_not last x) [
+          | inl is ↦ let (both-2, lists-2) = both_less first begin last (previous x) row both lists start (λ _. refl, λ other. absurd (other is)) in
+              (without x row, previous x, subst (λ stop. Stop stop (previous x)) (sym stops) tt, both-2, lists-2)
+          | inr other ↦ let (both-2, lists-2) = both_less first begin last last row both lists start (λ is. absurd (other is), λ _. refl) in
+              (without x row, last, subst (λ stop. Stop stop last) (sym stops) tt, both-2, lists-2) ]
+    less first begin (Some last) stop-2 head start (last-2, stops, shift) =
+        let (row, end, is, both, lists) = rows p first (Some last) head in
+        let (both-2, lists-2) = both_less first begin end last-2 row both lists start (λ at_x. shift.0 (sym is ∙ at_x), λ other. shift.1 (λ at_x. other (is ∙ at_x)) ∙ sym is) in
+        (without x row, last-2, subst (λ stop. Stop stop last-2) (sym stops) refl, both-2, lists-2)
+
+-- ---- What the slab does to the links
+
+abbrev next_in : List Cell → To
+next_in cells = pick (λ cell. cell.next) cells
+abbrev previous_in : List Cell → To
+previous_in cells = pick (λ cell. cell.previous) cells
+
+-- One edit of one kind of link.
+nexts : (to at : ℕ) (cells : List Cell) → let new = edit (λ cell. record cell { next = to }) at cells in
+    (length new ≡ length cells) × ((i : ℕ) → previous_in new i ≡ previous_in cells i) × ((i : ℕ) → i ≢ at → next_in new i ≡ next_in cells i) × (at < length cells → next_in new at ≡ to)
+nexts to at cells =
+    ( edit_length (λ cell. record cell { next = to }) at cells
+    , λ i. peek_kept nowhere (λ cell. cell.previous) (λ cell. record cell { next = to }) at i cells (λ _. refl)
+    , λ i other. peek_far nowhere (λ cell. cell.next) (λ cell. record cell { next = to }) at i cells other
+    , λ there. peek_here nowhere (λ cell. cell.next) (λ cell. record cell { next = to }) at cells to (λ _. refl) there )
+
+previouses : (to at : ℕ) (cells : List Cell) → let new = edit (λ cell. record cell { previous = to }) at cells in
+    (length new ≡ length cells) × ((i : ℕ) → next_in new i ≡ next_in cells i) × ((i : ℕ) → i ≢ at → previous_in new i ≡ previous_in cells i) × (at < length cells → previous_in new at ≡ to)
+previouses to at cells =
+    ( edit_length (λ cell. record cell { previous = to }) at cells
+    , λ i. peek_kept nowhere (λ cell. cell.next) (λ cell. record cell { previous = to }) at i cells (λ _. refl)
+    , λ i other. peek_far nowhere (λ cell. cell.previous) (λ cell. record cell { previous = to }) at i cells other
+    , λ there. peek_here nowhere (λ cell. cell.previous) (λ cell. record cell { previous = to }) at cells to (λ _. refl) there )
+
+-- What two edits in a row, of a slot and of its two neighbors, come to.
+abbrev pub Rewired : List Cell → List Cell → (x before after : ℕ) → (previous next to_after to_before : ℕ) → Type 0
+Rewired cells new x before after previous next to_after to_before =
+    (previous_in new x ≡ previous) × (next_in new x ≡ next)
+    × ((i : ℕ) → i ≢ x → ((i ≢ after → previous_in new i ≡ previous_in cells i) × (i ≡ after → i < length cells → previous_in new i ≡ to_after))
+        × ((i ≢ before → next_in new i ≡ next_in cells i) × (i ≡ before → i < length cells → next_in new i ≡ to_before)))
+
+rewired : (cells : List Cell) (x before after previous next to_after to_before : ℕ) → x < length cells → x ≢ before → x ≢ after
+    → (first second : List Cell) → (length first ≡ length cells) × ((i : ℕ) → (i ≢ x → (previous_in first i ≡ previous_in cells i) × (next_in first i ≡ next_in cells i))) × (previous_in first x ≡ previous) × (next_in first x ≡ next)
+    → second ≡ edit (λ cell. record cell { previous = to_after }) after (edit (λ cell. record cell { next = to_before }) before first)
+    → Rewired cells second x before after previous next to_after to_before
+rewired cells x before after previous next to_after to_before there far far-2 first second (long, others, back, on) is =
+    let mid = edit (λ cell. record cell { next = to_before }) before first in
+    let a = nexts to_before before first in
+    let b = previouses to_after after mid in
+    rw (is)
+      ( b.2 x far-2 ∙ a.1 x ∙ back, b.1 x ∙ a.2 x far ∙ on
+      , λ i away.
+        ( ( λ other. b.2 i other ∙ a.1 i ∙ (others i away).0
+          , λ here inside. ap (previous_in (edit (λ cell. record cell { previous = to_after }) after mid)) here ∙ b.3 (omega (inside, here, a.0, long)) )
+        , ( λ other. b.1 i ∙ a.2 i other ∙ (others i away).1
+          , λ here inside. b.1 i ∙ subst (λ i. next_in mid i ≡ to_before) (sym here) (a.3 (omega (inside, here, long))) ) ) )
+
+pub joined_links : (cells : List Cell) (before x after : ℕ) → x < length cells → x ≢ before → x ≢ after → Rewired cells (joined before x after cells) x before after before after x x
+joined_links cells before x after there far far-2 =
+    let one = edit (λ cell. record cell { previous = before }) x cells in
+    let two = edit (λ cell. record cell { next = after }) x one in
+    let a = previouses before x cells in
+    let b = nexts after x one in
+    rewired cells x before after before after x x there far far-2 two (joined before x after cells)
+      ( b.0 ∙ a.0, λ i away. (b.1 i ∙ a.2 i away, b.2 i away ∙ a.1 i), b.1 x ∙ a.3 there, b.3 (omega (there, a.0)) ) refl
+
+-- A slot past the end has no links.
+pub past : (f : Cell → ℕ) (cells : List Cell) (i : ℕ) → length cells ≤ i → pick f cells i ≡ nowhere
+past f cells i out = ap (λ found. elim found [ Some cell ↦ f cell | None ↦ nowhere ]) (get_elem?-eq-none cells out)
+
+pub parted_links : (cells : List Cell) (x : ℕ) → x < length cells → x ≢ previous_in cells x → x ≢ next_in cells x
+    → Rewired cells (parted x cells) x (previous_in cells x) (next_in cells x) nowhere nowhere (previous_in cells x) (next_in cells x)
+parted_links cells x there far far-2 =
+    let (gone, is) = cell_at cells x there in
+    let one = edit (λ cell. record cell { previous = nowhere }) x cells in
+    let two = edit (λ cell. record cell { next = nowhere }) x one in
+    let a = previouses nowhere x cells in
+    let b = nexts nowhere x one in
+    let back : previous_in cells x ≡ gone.previous = ap (λ found. elim found [ Some cell ↦ cell.previous | None ↦ nowhere ]) is in
+    let on : next_in cells x ≡ gone.next = ap (λ found. elim found [ Some cell ↦ cell.next | None ↦ nowhere ]) is in
+    rewired cells x (previous_in cells x) (next_in cells x) nowhere nowhere (previous_in cells x) (next_in cells x) there far far-2 two (parted x cells)
+      ( b.0 ∙ a.0, λ i away. (b.1 i ∙ a.2 i away, b.2 i away ∙ a.1 i), b.1 x ∙ a.3 there, b.3 (omega (there, a.0)) )
+      ( ap (λ found. elim found [
+          | Some gone ↦ edit (λ cell. record cell { previous = gone.previous }) gone.next (edit (λ cell. record cell { next = gone.next }) gone.previous two)
+          | None ↦ cells ]) is
+      ∙ rw (back, on) refl )
+
+-- Whoever is in no list leaves none.
+pub parted_loose : (cells : List Cell) (x : ℕ) → length cells ≤ nowhere → next_in cells x ≡ nowhere → previous_in cells x ≡ nowhere
+    → (length (parted x cells) ≡ length cells) → (i : ℕ) → (previous_in (parted x cells) i ≡ previous_in cells i) × (next_in (parted x cells) i ≡ next_in cells i)
+parted_loose cells x small on back long i = elim (split x (length cells)) [
+    | inr out ↦
+        let same : parted x cells ≡ cells = ap (λ found. elim found [
+          | Some gone ↦ edit (λ cell. record cell { previous = gone.previous }) gone.next
+              (edit (λ cell. record cell { next = gone.next }) gone.previous (edit (λ cell. record cell { next = nowhere }) x (edit (λ cell. record cell { previous = nowhere }) x cells)))
+          | None ↦ cells ]) (get_elem?-eq-none cells out) in
+        (ap (λ cells. previous_in cells i) same, ap (λ cells. next_in cells i) same)
+    | inl there ↦
+        let links = parted_links cells x there (λ is. absurd (omega (is, back, there, small))) (λ is. absurd (omega (is, on, there, small))) in
+        elim (same_or_not i x) [
+          | inl here ↦ (ap (previous_in (parted x cells)) here ∙ links.0 ∙ sym back ∙ ap (previous_in cells) (sym here), ap (next_in (parted x cells)) here ∙ links.1 ∙ sym on ∙ ap (next_in cells) (sym here))
+          | inr away ↦ elim (same_or_not i nowhere) [
+            | inl void ↦ ( past (λ cell. cell.previous) (parted x cells) i (omega (void, small, long)) ∙ sym (past (λ cell. cell.previous) cells i (omega (void, small)))
+                         , past (λ cell. cell.next) (parted x cells) i (omega (void, small, long)) ∙ sym (past (λ cell. cell.next) cells i (omega (void, small))) )
+            | inr real ↦ ((links.2 i away).0.0 (λ is. real (is ∙ on)), (links.2 i away).1.0 (λ is. real (is ∙ back))) ] ] ]
+  where
+    split : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+    split a b = omega
+
+-- No slot is its own neighbor.
+pub row_apart : (next previous : To) (first : ℕ) (stop : Option ℕ) (P : ℕ → Type 0) (x : ℕ) → ((i : ℕ) → P i → i ≢ nowhere) → Row next previous first stop P → P x → (x ≢ next x) × (x ≢ previous x)
+row_apart next previous first stop P x real (row, last, _, both, lists) held =
+    go nowhere first row both lists.0 (lists.2 x held) (λ i has. real i (lists.1 i has)) (λ is. real x held (sym is))
+  where
+    go : (before at : ℕ) (row : List ℕ) → Both previous next before at last row → Distinct row → Has x row → ((i : ℕ) → Has i row → i ≢ nowhere) → before ≢ x → (x ≢ next x) × (x ≢ previous x)
+    go before at [] both distinct has real apart = absurd has
+    go before at (i ∷ row) both distinct has real apart = elim has [
+        | inl here ↦
+          ( λ is. elim (runs_at next (next i) row (both_runs previous next i (next i) last row both.2)) [
+              | inl ends ↦ real i (inl refl) (sym here ∙ is ∙ ap next here ∙ ends)
+              | inr inside ↦ distinct.0 (subst (λ k. Has k row) (ap next (sym here) ∙ sym is ∙ here) inside) ]
+          , λ is. apart (sym both.1 ∙ ap previous (sym here) ∙ sym is) )
+        | inr there ↦ go i (next i) row both.2 distinct.1 there (λ j inside. real j (inr inside)) (λ is. distinct.0 (subst (λ k. Has k row) (sym is) there)) ]

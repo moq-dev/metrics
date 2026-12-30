@@ -5,6 +5,7 @@
 
 use std::marker::Model;
 use crate::seed::SeededState;
+ghost { from native.List use get_elem? };
 
 const NONE: u32 = u32::MAX;
 /// The sizes of the shared slots, from 8 bytes to the longest name or label value of the wire.
@@ -36,6 +37,8 @@ pub struct SymbolPool {
     text: Vec<u8>,
     free: [u32; CLASSES],
     ghost paired: { length heads ≡ length entries },
+    ghost apart: { specs.symbols.Apart entries },
+    ghost within: { specs.symbols.Within entries text },
 }
 
 /// A contract sees every slot, and that each has a hash head.
@@ -45,7 +48,11 @@ impl Model for SymbolPool {
     ghost facts = { λ pool. length pool.heads ≡ length pool.entries };
 }
 
-fn width(class: usize) -> u32 { match class { 0 => 8, 1 => 16, 2 => 32, 3 => 64, 4 => 128, _ => FLOOR_BYTES } }
+fn width(class: usize) -> u32
+    ensures { result ≡ specs.symbols.width class }
+{
+    match class { 0 => 8, 1 => 16, 2 => 32, 3 => 64, 4 => 128, _ => FLOOR_BYTES }
+}
 
 /// Most names and values are short: three quarters of the slots have up to 32 bytes, and each larger size half as many.
 fn slots(class: usize, shared: u32, floor: u32) -> u32
@@ -70,6 +77,7 @@ fn totals(shared: u32, floor: u32) -> Option<(u32, u32)>
 /// Links the slot before this one in the hash chain that starts here to the one after it.
 fn relink(entries: &mut [Entry], start: u32, index: u32, next: u32)
     ensures { length entries.new ≡ length entries.old }
+    ensures kept { specs.symbols.Rechained entries.old entries.new }
 {
     let mut at = start;
     for _ in 0..entries.len() {
@@ -89,6 +97,7 @@ impl SymbolPool {
 
     pub fn new(shared: u32, floor: u32) -> Option<SymbolPool>
         ensures { (pool : _) → result ≡ Some pool → length pool.entries ≤ shared + floor }
+        ensures fresh { (pool : _) → result ≡ Some pool → (i : ℕ) → specs.symbols.refs_at pool i ≡ 0 }
     {
         let (count, bytes) = totals(shared, floor)?;
         let mut heads = Vec::new();
@@ -107,7 +116,7 @@ impl SymbolPool {
                 index = index.saturating_add(1);
                 let chain = if is_last { NONE } else { index };
                 entries.try_push(Entry { tag: 0, refs: 0, chain, at, len: 0, class: class as u32 }).ok()?;
-                at = at.saturating_add(width(class));
+                at = at.checked_add(width(class))?;
             }
         }
         let mut text = Vec::new();
@@ -117,21 +126,38 @@ impl SymbolPool {
         Some(SymbolPool { heads, entries, text, free })
     }
 
-    fn slice(&self, entry: &Entry) -> Option<&[u8]> {
+    fn slice(&self, entry: &Entry) -> Option<&[u8]>
+        ensures {
+            elim result [
+                | Some bytes ↦ (bytes.now ≡ specs.symbols.between self.now.text entry.now.at (entry.now.at + entry.now.len)) × (entry.now.at + entry.now.len ≤ length self.now.text)
+                | None ↦ length self.now.text < entry.now.at + entry.now.len ]
+        }
+    {
         let start = entry.at as usize;
         self.text.get(start..start.checked_add(entry.len as usize)?)
     }
 
     pub fn text(&self, sym: Sym) -> Option<&str> { std::str::from_utf8(self.slice(self.entries.get(sym.0 as usize)?)?).ok() }
 
-    pub fn is(&self, sym: Sym, text: &str) -> bool {
+    pub fn is(&self, sym: Sym, text: &str) -> bool
+        ensures { 0 < specs.symbols.refs_at self.now sym.field-0 → (result ≡ true → specs.symbols.text_at self.now sym.field-0 ≡ Some text.now) × (specs.symbols.text_at self.now sym.field-0 ≡ Some text.now → result ≡ true) }
+        ensures found {
+            result ≡ true → (entry : types.symbol-Entry) × (get_elem? self.now.entries sym.field-0 ≡ Some entry)
+              × (specs.symbols.between self.now.text entry.at (entry.at + entry.len) ≡ text.now) × (entry.at + entry.len ≤ length self.now.text)
+        }
+    {
         let Some(entry) = self.entries.get(sym.0 as usize) else { return false; };
         match self.slice(entry) { Some(bytes) => bytes == text.as_bytes(), None => false }
     }
 
     fn head(&self, tag: u64) -> usize { tag.checked_rem(self.heads.len() as u64).unwrap_or(0) as usize }
 
-    fn find(&self, tag: u64, text: &str) -> Option<u32> {
+    fn find(&self, tag: u64, text: &str) -> Option<u32>
+        ensures {
+            (at : _) → result ≡ Some at → (entry : types.symbol-Entry) × (get_elem? self.now.entries at ≡ Some entry)
+              × (specs.symbols.between self.now.text entry.at (entry.at + entry.len) ≡ text.now) × (entry.at + entry.len ≤ length self.now.text)
+        }
+    {
         let mut at = *self.heads.get(self.head(tag))?;
         for _ in 0..self.entries.len() {
             let entry = self.entries.get(at as usize)?;
@@ -144,14 +170,16 @@ impl SymbolPool {
     /// Takes a free slot of this class and copies the text to it. The slot has one reference and no hash chain.
     fn fill(&mut self, class: usize, text: &str) -> Option<u32>
         ensures { length self.new.entries ≡ length self.old.entries }
+        ensures texts { specs.symbols.Interns result text.now self.old self.new }
     {
         let index = *self.free.get(class)?;
-        let len = u32::try_from(text.len()).ok()?;
         let entry = self.entries.get_mut(index as usize)?;
+        // A slot that is free has no references.
+        if entry.refs != 0 || text.len() > width(entry.class as usize) as usize { return None; }
         let start = entry.at as usize;
         let place = self.text.get_mut(start..start.checked_add(text.len())?)?;
-        for (to, from) in place.iter_mut().zip(text.as_bytes().iter()) { *to = *from; }
-        entry.len = len;
+        place.copy_from_slice(text.as_bytes());
+        entry.len = text.len() as u32;
         entry.refs = 1;
         let next = entry.chain;
         entry.chain = NONE;
@@ -162,6 +190,7 @@ impl SymbolPool {
     /// The symbol of a text, with one more reference. `None` if no slot that is large enough is free.
     pub fn intern(&mut self, seeds: &SeededState, text: &str) -> Option<Sym>
         ensures { length self.new.entries ≡ length self.old.entries }
+        ensures texts { specs.symbols.Interns (elim result [ Some sym ↦ Some sym.field-0 | None ↦ None ]) text.now self.old self.new }
     {
         let tag = seeds.symbol(text);
         if let Some(index) = self.find(tag, text) {
@@ -170,7 +199,6 @@ impl SymbolPool {
             return Some(Sym(index));
         }
         for class in 0..SHARED {
-            if text.len() > width(class) as usize { continue; }
             let Some(index) = self.fill(class, text) else { continue; };
             let head = self.head(tag);
             let chain = self.heads.get(head).copied().unwrap_or(NONE);
@@ -179,13 +207,6 @@ impl SymbolPool {
             return Some(Sym(index));
         }
         None
-    }
-
-    /// Gives up a reference to a text that has one.
-    pub fn release_text(&mut self, seeds: &SeededState, text: &str)
-        ensures { length self.new.entries ≡ length self.old.entries }
-    {
-        if let Some(index) = self.find(seeds.symbol(text), text) { self.release(Sym(index)); }
     }
 
     /// Whether giving up this reference frees a slot for a text of this length.
@@ -199,14 +220,13 @@ impl SymbolPool {
     /// A name in a slot of the floor. It is never shared, so whoever has the slot is the one that reserved it.
     pub fn intern_floor(&mut self, text: &str) -> Option<Sym>
         ensures { length self.new.entries ≡ length self.old.entries }
-    {
-        if text.len() > FLOOR_BYTES as usize { return None; }
-        Some(Sym(self.fill(FLOOR, text)?))
-    }
+        ensures texts { specs.symbols.Interns (elim result [ Some sym ↦ Some sym.field-0 | None ↦ None ]) text.now self.old self.new }
+    { Some(Sym(self.fill(FLOOR, text)?)) }
 
     /// Gives up one reference. The slot is free after the last.
     pub fn release(&mut self, sym: Sym)
         ensures { length self.new.entries ≡ length self.old.entries }
+        ensures texts { specs.symbols.Releases sym.field-0 self.old self.new }
     {
         let Some(entry) = self.entries.get_mut(sym.0 as usize) else { return; };
         if entry.refs == 0 { return; }
@@ -222,6 +242,7 @@ impl SymbolPool {
 
     fn unchain(&mut self, tag: u64, index: u32, chain: u32)
         ensures { length self.new.entries ≡ length self.old.entries }
+        ensures kept { specs.symbols.Rechained self.old.entries self.new.entries × (self.new.text ≡ self.old.text) }
     {
         let head = self.head(tag);
         let at = self.heads.get(head).copied().unwrap_or(NONE);

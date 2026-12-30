@@ -1,0 +1,88 @@
+-- What an emitter says of a batch that it sent before.
+from RattleGenerated.Prelude use ThisTarget
+mod Emitters ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, cond, false, true, ℕ, ⊤, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌, ◌<◌, ◌⊎◌, ◌∷◌
+from native.Bool use eqb, leb, ltb
+from native.Bits use test_bit
+use Rattle.metrics_ring.types as types
+from Rattle.metrics_ring.types use emitter-Emitter, emitter-Known, emitter-Run, seed-SeededState, slab-Entry
+from Rattle.metrics_ring.specs.Identity use emitter_tag
+from Rattle.metrics_ring.specs.Slab use at, tag_at
+from Rattle.metrics_ring.specs.Tables use Table
+
+-- Bit `n` says that batch `newest - n` was applied. Nobody knows what is further behind than there are bits.
+abbrev pub run_knows : emitter-Run → ℕ → emitter-Known
+run_knows run batch =
+    cond (ltb run.newest batch) types.emitter-Known.New
+      (cond (leb 128 (run.newest - batch)) types.emitter-Known.Stale
+        (cond (test_bit run.applied (run.newest - batch)) types.emitter-Known.Duplicate types.emitter-Known.New))
+
+abbrev pub knows : emitter-Emitter → ℕ → ℕ → emitter-Known
+knows emitter run batch =
+    cond (eqb emitter.current.run_id run) (run_knows emitter.current batch)
+      (elim emitter.previous [ Some previous ↦ cond (eqb previous.run_id run) (run_knows previous batch) types.emitter-Known.New | None ↦ types.emitter-Known.New ])
+
+-- This run is neither of the two that the emitter keeps.
+abbrev pub Displaced : emitter-Emitter → ℕ → Type 0
+Displaced emitter run = (eqb emitter.current.run_id run ≡ false) × elim emitter.previous [ Some previous ↦ eqb previous.run_id run ≡ false | None ↦ ⊤ ]
+
+-- What was applied stays known, until it is too far behind or its run is gone. Nothing else is ever taken for applied.
+abbrev pub Follows : (old new : emitter-Known) → Type 0
+Follows types.emitter-Known.Duplicate new = (new ≡ types.emitter-Known.Duplicate) ⊎ (new ≡ types.emitter-Known.Stale)
+Follows types.emitter-Known.Stale new = new ≡ types.emitter-Known.Stale
+Follows types.emitter-Known.New new = (new ≡ types.emitter-Known.New) ⊎ (new ≡ types.emitter-Known.Stale)
+
+abbrev pub RunAdds : emitter-Run → ℕ → emitter-Run → Type 0
+RunAdds old batch new = (new.run_id ≡ old.run_id)
+    × ((run_knows old batch ≡ types.emitter-Known.Stale → ⊥) → run_knows new batch ≡ types.emitter-Known.Duplicate)
+    × ((other : ℕ) → (other ≡ batch → ⊥) → Follows (run_knows old other) (run_knows new other))
+
+-- This batch was applied, and all others are as they were but for what the window or a new run leaves behind.
+abbrev pub Adds : emitter-Emitter → (run batch : ℕ) → emitter-Emitter → Type 0
+Adds old run batch new = (new.id ≡ old.id)
+    × ((knows old run batch ≡ types.emitter-Known.Stale → ⊥) → knows new run batch ≡ types.emitter-Known.Duplicate)
+    × ((r b : ℕ) → ((r ≡ run) × (b ≡ batch) → ⊥) → Follows (knows old r b) (knows new r b) ⊎ Displaced new r)
+
+-- ---- The table of emitters
+
+abbrev pub Senders : Type 0
+Senders = Table emitter-Emitter
+
+abbrev pub Sends : Senders → ℕ → ℕ → emitter-Emitter → Type 0
+Sends table id i emitter = (at table.entries i ≡ Some emitter) × (emitter.id ≡ id)
+
+-- Each emitter is under its tag, and nobody is here twice.
+abbrev pub Met : Senders → seed-SeededState → Type 0
+Met table seeds = (i : ℕ) (emitter : emitter-Emitter) → at table.entries i ≡ Some emitter
+    → (tag_at table.entries i ≡ emitter_tag seeds emitter.id) × ((j : ℕ) (other : emitter-Emitter) → Sends table emitter.id j other → j ≡ i)
+
+-- The answer of a lookup by the ID.
+abbrev pub Meets : Senders → ℕ → Option ℕ → Type 0
+Meets table id None = (i : ℕ) (emitter : emitter-Emitter) → Sends table id i emitter → ⊥
+Meets table id (Some i) = (emitter : emitter-Emitter) × Sends table id i emitter
+
+-- What the table says of a batch: whatever its emitter does, and that it is new if the emitter isn't here.
+abbrev pub Says : Senders → (id run batch : ℕ) → emitter-Known → Type 0
+Says table id run batch known = ((i : ℕ) (emitter : emitter-Emitter) → Sends table id i emitter → knows emitter run batch ≡ known)
+    × ((known ≡ types.emitter-Known.New) ⊎ ((i : ℕ) × (emitter : emitter-Emitter) × Sends table id i emitter))
+
+-- The same emitters in the same places, which know the same.
+abbrev pub SameSender : Option emitter-Emitter → Option emitter-Emitter → Type 0
+SameSender None new = new ≡ None
+SameSender (Some old) new = (now : emitter-Emitter) × (new ≡ Some now) × (now ≡ record old { seen_ms = now.seen_ms })
+
+abbrev pub SameSenders : Senders → Senders → Type 0
+SameSenders old new = (i : ℕ) → SameSender (at old.entries i) (at new.entries i)
+
+-- This batch, of all.
+abbrev pub IsBatch : emitter-Emitter → (id run batch r b : ℕ) → Type 0
+IsBatch emitter id run batch r b = (emitter.id ≡ id) × (r ≡ run) × (b ≡ batch)
+
+-- What an emitter knows from one time to a later one: this batch may be new to it, a run may be displaced, and the window moves.
+abbrev pub Learns : (id run batch : ℕ) → emitter-Emitter → emitter-Emitter → Type 0
+Learns id run batch old new = (new.id ≡ old.id) × ((r b : ℕ) → Follows (knows old r b) (knows new r b) ⊎ Displaced new r
+    ⊎ (IsBatch new id run batch r b × (knows new r b ≡ types.emitter-Known.Duplicate)))
+
+-- Nothing is known to be applied that wasn't, but for this batch.
+abbrev pub Newcomer : (id run batch : ℕ) → emitter-Emitter → Type 0
+Newcomer id run batch new = (new.id ≡ id) × ((r b : ℕ) → Follows types.emitter-Known.New (knows new r b) ⊎ IsBatch new id run batch r b)

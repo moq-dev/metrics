@@ -1,0 +1,162 @@
+-- The lists of the prefixes in the real tables: a slab with one more slot, or one less, and the prefix that says so.
+from RattleGenerated.Prelude use ThisTarget
+mod Catalog ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use List, None, Option, Some, [], inl, inr, length, refl, ℕ, ⊤, true, false, ◌<◌, ◌≤◌, ◌≡◌, ◌⊎◌, ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.metrics_ring.crate.proofs.Cells use cells_length, used_there, value_used
+from Rattle.metrics_ring.crate.proofs.Links use Shift
+from Rattle.metrics_ring.crate.proofs.Listing use Ends, Fresh, joined_links, listing_back, listing_front, listing_less, listing_same, owned_none, parted_links, parted_loose, past, Real, row_apart, row_first, row_last
+from Rattle.metrics_ring.specs.Links use Cell, joined, nowhere, parted, pick
+from Rattle.metrics_ring.specs.Slab use at, cells, next_at, previous_at, Relinked
+from Rattle.metrics_ring.specs.Tables use Catalog, of_slot, own_at, SameLists, Table
+from Rattle.metrics_ring.types use prefix-Prefix, slab-Entry
+
+abbrev pub Prefixes : Type 0
+Prefixes = Table prefix-Prefix
+abbrev pub Says : Type 0
+Says = prefix-Prefix → ℕ × Option ℕ
+abbrev pub ends_in : Says → Prefixes → Ends
+ends_in ends prefixes p = of_slot ends (at prefixes.entries p)
+
+-- One more slot has an owner. No link of another slot changed.
+abbrev pub Gains : {T : Type 0} → (T → Option ℕ) → ℕ → ℕ → Table T → Table T → Type 0
+Gains of x p old new = (own_at of old x ≡ None) × (own_at of new x ≡ Some p)
+    × ((i : ℕ) → i ≢ x → (own_at of new i ≡ own_at of old i) × (previous_at new.entries i ≡ previous_at old.entries i) × (next_at new.entries i ≡ next_at old.entries i))
+
+pub gains_same : {T : Type 0} (of : T → Option ℕ) (x p : ℕ) (old mid new : Table T) → Gains of x p old mid → SameLists of mid new → Gains of x p old new
+gains_same of x p old mid new (free, mine, others) same =
+    (free, (same x).0 ∙ mine, λ i away. ((same i).0 ∙ (others i away).0, (same i).1 ∙ (others i away).1, (same i).2 ∙ (others i away).2))
+
+own_there : {T : Type 0} (of : T → Option ℕ) (table : Table T) (i p : ℕ) → own_at of table i ≡ Some p → i < length table.entries
+own_there of table i p mine = go (at table.entries i) refl
+  where
+    go : (found : Option _) → at table.entries i ≡ found → i < length table.entries
+    go None none = absurd (owned_none (own_at of table i) p (ap (λ found. elim found [ Some value ↦ of value | None ↦ None ]) none) mine)
+    go (Some value) some = omega (used_there (cells table.entries) i (value_used table.entries i ∙ ap (λ found. elim found [ Some _ ↦ true | None ↦ false ]) some), cells_length table.entries)
+
+pub own_real : {T : Type 0} (of : T → Option ℕ) (table : Table T) → length table.entries ≤ nowhere → Real (own_at of table)
+own_real of table small i p mine is = absurd (omega (own_there of table i p mine, small, is))
+
+own_kept : {T : Type 0} (of : T → Option ℕ) (old new : Table T) → ((i : ℕ) → at new.entries i ≡ at old.entries i) → (i : ℕ) → own_at of new i ≡ own_at of old i
+own_kept of old new same i = ap (λ found. elim found [ Some value ↦ of value | None ↦ None ]) (same i)
+
+no_link : {T : Type 0} (f : Cell → ℕ) (table : Table T) → length table.entries ≤ nowhere → pick f (cells table.entries) nowhere ≡ nowhere
+no_link f table small = past f (cells table.entries) nowhere (omega (small, cells_length table.entries))
+
+pub catalog_same : {T : Type 0} (of : T → Option ℕ) (ends : Says) (old new : Table T) (pre pre-2 : Prefixes) → SameLists of old new
+    → ((p first : ℕ) (stop : Option ℕ) → ends_in ends pre-2 p ≡ Some (first, stop) → (ends_in ends pre p ≡ Some (first, stop)) ⊎ Fresh (own_at of new) p first stop)
+    → Catalog of ends old pre → Catalog of ends new pre-2
+catalog_same of ends old new pre pre-2 same heads =
+    listing_same (own_at of old) (own_at of new) (next_at old.entries) (previous_at old.entries) (next_at new.entries) (previous_at new.entries) (ends_in ends pre) (ends_in ends pre-2)
+      (λ i. (same i).0) (λ i. ((same i).1, (same i).2)) heads
+
+pub catalog_front : {T : Type 0} (of : T → Option ℕ) (ends : Says) (x p first : ℕ) (old mid new : Table T) (pre pre-2 : Prefixes) → Gains of x p old mid
+    → cells new.entries ≡ joined nowhere x first (cells mid.entries) → ((i : ℕ) → at new.entries i ≡ at mid.entries i) → length old.entries ≤ nowhere → length mid.entries ≤ nowhere → length new.entries ≤ nowhere
+    → ends_in ends pre p ≡ Some (first, None)
+    → ((q begin : ℕ) (stop : Option ℕ) → ends_in ends pre-2 q ≡ Some (begin, stop)
+        → ((q ≡ p) × (begin ≡ x) × (stop ≡ None)) ⊎ ((q ≢ p) × ((ends_in ends pre q ≡ Some (begin, stop)) ⊎ Fresh (own_at of new) q begin stop)))
+    → Catalog of ends old pre → Catalog of ends new pre-2
+catalog_front of ends x p first old mid new pre pre-2 (free, mine, others) links kept small small-2 small-3 head heads was =
+    let there : x < length (cells mid.entries) = omega (own_there of mid x p mine, cells_length mid.entries) in
+    let whose = row_first (next_at old.entries) (previous_at old.entries) first None (λ i. own_at of old i ≡ Some p) (was.0 p first None head) in
+    let far : x ≢ first = λ is. elim whose [ inl none ↦ absurd (omega (is, none, there, small-2, cells_length mid.entries)) | inr owned ↦ owned_none (own_at of old x) p free (ap (own_at of old) is ∙ owned) ] in
+    let rewired = joined_links (cells mid.entries) nowhere x first there (λ is. absurd (omega (is, there, small-2, cells_length mid.entries))) far in
+    let own-2 = own_kept of mid new kept in
+    let back = λ (i : ℕ). ap (λ cells. pick (λ cell. cell.previous) cells i) links in
+    let on = λ (i : ℕ). ap (λ cells. pick (λ cell. cell.next) cells i) links in
+    listing_front (own_at of old) (own_at of new) (next_at old.entries) (previous_at old.entries) (next_at new.entries) (previous_at new.entries) (ends_in ends pre) (ends_in ends pre-2)
+      x p first free (own-2 x ∙ mine) (λ i away. own-2 i ∙ (others i away).0) (own_real of old small) head heads (back x ∙ rewired.0, on x ∙ rewired.1)
+      (λ i away.
+        ( elim (same_or_not i nowhere) [
+            | inl void ↦ ap (next_at new.entries) void ∙ no_link (λ cell. cell.next) new small-3 ∙ sym (no_link (λ cell. cell.next) old small) ∙ ap (next_at old.entries) (sym void)
+            | inr real ↦ on i ∙ (rewired.2 i away).1.0 real ∙ (others i away).2 ]
+        , ( λ other. back i ∙ (rewired.2 i away).0.0 other ∙ (others i away).1
+          , λ is some. back i ∙ (rewired.2 i away).0.1 is (inside i away some) ) ))
+      (no_link (λ cell. cell.previous) new small-3) (no_link (λ cell. cell.previous) old small) was
+  where
+    inside : (i : ℕ) → i ≢ x → own_at of old i ≢ None → i < length (cells mid.entries)
+    inside i away some = go (own_at of old i) refl
+      where
+        go : (found : Option ℕ) → own_at of old i ≡ found → i < length (cells mid.entries)
+        go None none = absurd (some none)
+        go (Some q) is = omega (own_there of mid i q ((others i away).0 ∙ is), cells_length mid.entries)
+
+pub catalog_back : {T : Type 0} (of : T → Option ℕ) (ends : Says) (x p first first-2 last : ℕ) (old mid new : Table T) (pre pre-2 : Prefixes) → Gains of x p old mid
+    → cells new.entries ≡ joined last x nowhere (cells mid.entries) → ((i : ℕ) → at new.entries i ≡ at mid.entries i) → length old.entries ≤ nowhere → length mid.entries ≤ nowhere → length new.entries ≤ nowhere
+    → ends_in ends pre p ≡ Some (first, Some last) → Shift (first ≡ nowhere) x first first-2
+    → ((q begin : ℕ) (stop : Option ℕ) → ends_in ends pre-2 q ≡ Some (begin, stop)
+        → ((q ≡ p) × (begin ≡ first-2) × (stop ≡ Some x)) ⊎ ((q ≢ p) × (ends_in ends pre q ≡ Some (begin, stop))))
+    → Catalog of ends old pre → Catalog of ends new pre-2
+catalog_back of ends x p first first-2 last old mid new pre pre-2 (free, mine, others) links kept small small-2 small-3 head start heads was =
+    let there : x < length (cells mid.entries) = omega (own_there of mid x p mine, cells_length mid.entries) in
+    let whose = row_last (next_at old.entries) (previous_at old.entries) first last (λ i. own_at of old i ≡ Some p) (was.0 p first (Some last) head) in
+    let far : x ≢ last = λ is. elim whose [ inl none ↦ absurd (omega (is, none, there, small-2, cells_length mid.entries)) | inr owned ↦ owned_none (own_at of old x) p free (ap (own_at of old) is ∙ owned) ] in
+    let rewired = joined_links (cells mid.entries) last x nowhere there far (λ is. absurd (omega (is, there, small-2, cells_length mid.entries))) in
+    let own-2 = own_kept of mid new kept in
+    let back = λ (i : ℕ). ap (λ cells. pick (λ cell. cell.previous) cells i) links in
+    let on = λ (i : ℕ). ap (λ cells. pick (λ cell. cell.next) cells i) links in
+    listing_back (own_at of old) (own_at of new) (next_at old.entries) (previous_at old.entries) (next_at new.entries) (previous_at new.entries) (ends_in ends pre) (ends_in ends pre-2)
+      x p first first-2 last free (own-2 x ∙ mine) (λ i away. own-2 i ∙ (others i away).0) (own_real of old small) head start heads (back x ∙ rewired.0, on x ∙ rewired.1)
+      (λ i away.
+        ( elim (same_or_not i nowhere) [
+            | inl void ↦ ap (previous_at new.entries) void ∙ no_link (λ cell. cell.previous) new small-3 ∙ sym (no_link (λ cell. cell.previous) old small) ∙ ap (previous_at old.entries) (sym void)
+            | inr real ↦ back i ∙ (rewired.2 i away).0.0 real ∙ (others i away).1 ]
+        , ( λ other. on i ∙ (rewired.2 i away).1.0 other ∙ (others i away).2
+          , λ is some. on i ∙ (rewired.2 i away).1.1 is (inside i away some) ) ))
+      (no_link (λ cell. cell.next) new small-3) was
+  where
+    inside : (i : ℕ) → i ≢ x → own_at of old i ≢ None → i < length (cells mid.entries)
+    inside i away some = go (own_at of old i) refl
+      where
+        go : (found : Option ℕ) → own_at of old i ≡ found → i < length (cells mid.entries)
+        go None none = absurd (some none)
+        go (Some q) is = omega (own_there of mid i q ((others i away).0 ∙ is), cells_length mid.entries)
+
+-- One slot has no owner anymore, and all others keep theirs and their links.
+abbrev pub Loses : {T : Type 0} → (T → Option ℕ) → ℕ → Table T → Table T → Type 0
+Loses of x old new = (own_at of new x ≡ None)
+    × ((i : ℕ) → (i ≢ x → own_at of new i ≡ own_at of old i) × (previous_at new.entries i ≡ previous_at old.entries i) × (next_at new.entries i ≡ next_at old.entries i))
+
+pub loses_same : {T : Type 0} (of : T → Option ℕ) (x : ℕ) (old mid new : Table T) → Loses of x old mid → SameLists of mid new → Loses of x old new
+loses_same of x old mid new (free, others) same =
+    ((same x).0 ∙ free, λ i. (λ away. (same i).0 ∙ (others i).0 away, (same i).1 ∙ (others i).1, (same i).2 ∙ (others i).2))
+
+pub catalog_less : {T : Type 0} (of : T → Option ℕ) (ends : Says) (x p : ℕ) (old mid new : Table T) (pre pre-2 : Prefixes) → own_at of old x ≡ Some p
+    → cells mid.entries ≡ parted x (cells old.entries) → ((i : ℕ) → at mid.entries i ≡ at old.entries i) → Loses of x mid new → length old.entries ≤ nowhere → length new.entries ≤ nowhere
+    → ((first : ℕ) × (stop : Option ℕ) × (ends_in ends pre p ≡ Some (first, stop)))
+    → ((q begin : ℕ) (stop : Option ℕ) → ends_in ends pre-2 q ≡ Some (begin, stop)
+        → ((q ≡ p) × (first : ℕ) × (was : Option ℕ) × (ends_in ends pre p ≡ Some (first, was)) × Shift (first ≡ x) (next_at old.entries x) first begin
+            × elim was [ None ↦ stop ≡ None | Some last ↦ (last-2 : ℕ) × (stop ≡ Some last-2) × Shift (last ≡ x) (previous_at old.entries x) last last-2 ])
+          ⊎ ((q ≢ p) × (ends_in ends pre q ≡ Some (begin, stop))))
+    → Catalog of ends old pre → Catalog of ends new pre-2
+catalog_less of ends x p old mid new pre pre-2 mine links kept (free, others) small small-2 (first, stop, head) heads was =
+    let there : x < length (cells old.entries) = omega (own_there of old x p mine, cells_length old.entries) in
+    let apart = row_apart (next_at old.entries) (previous_at old.entries) first stop (λ i. own_at of old i ≡ Some p) x (λ i held. own_real of old small i p held) (was.0 p first stop head) mine in
+    let rewired = parted_links (cells old.entries) x there apart.1 apart.0 in
+    let own-2 = own_kept of old mid kept in
+    let back = λ (i : ℕ). (others i).1 ∙ ap (λ cells. pick (λ cell. cell.previous) cells i) links in
+    let on = λ (i : ℕ). (others i).2 ∙ ap (λ cells. pick (λ cell. cell.next) cells i) links in
+    listing_less (own_at of old) (own_at of new) (next_at old.entries) (previous_at old.entries) (next_at new.entries) (previous_at new.entries) (ends_in ends pre) (ends_in ends pre-2)
+      x p mine free (λ i away. (others i).0 away ∙ own-2 i) (own_real of old small) heads (back x ∙ rewired.0, on x ∙ rewired.1)
+      (λ i away.
+        ( (λ other. back i ∙ (rewired.2 i away).0.0 other, λ is some. back i ∙ (rewired.2 i away).0.1 is (inside i some))
+        , (λ other. on i ∙ (rewired.2 i away).1.0 other, λ is some. on i ∙ (rewired.2 i away).1.1 is (inside i some)) ))
+      (no_link (λ cell. cell.previous) new small-2, no_link (λ cell. cell.next) new small-2) (first, stop, head) was
+  where
+    inside : (i : ℕ) → own_at of old i ≢ None → i < length (cells old.entries)
+    inside i some = go (own_at of old i) refl
+      where
+        go : (found : Option ℕ) → own_at of old i ≡ found → i < length (cells old.entries)
+        go None none = absurd (some none)
+        go (Some q) is = omega (own_there of old i q is, cells_length old.entries)
+
+-- To part a slot that is in no list changes nothing.
+pub lists_loose : {T : Type 0} (of : T → Option ℕ) (ends : Says) (x : ℕ) (old mid : Table T) (pre : Prefixes) → own_at of old x ≡ None
+    → cells mid.entries ≡ parted x (cells old.entries) → Relinked old mid → length old.entries ≤ nowhere → Catalog of ends old pre → SameLists of old mid
+lists_loose of ends x old mid pre free links kept small was i =
+    let loose = was.1 x free in
+    let same = parted_loose (cells old.entries) x (omega (small, cells_length old.entries)) loose.0 loose.1
+        (ap length (sym links) ∙ omega (cells_length mid.entries, cells_length old.entries, kept.0.1)) i in
+    (own_kept of old mid kept.0.0 i, ap (λ cells. pick (λ cell. cell.previous) cells i) links ∙ same.0, ap (λ cells. pick (λ cell. cell.next) cells i) links ∙ same.1)

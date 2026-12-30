@@ -1,0 +1,271 @@
+-- The text of what a series refers to stays, since the pool counts every reference and a prefix with a series isn't dropped.
+from RattleGenerated.Prelude use ThisTarget
+mod Names ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, inl, inr, refl, true, ℕ, ⊤, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
+from Prim.Native.Nat use suc, zero
+from native.Bool use eqb, eqb-eq-true_iff
+from Rattle.metrics_ring.crate.proofs.Books use one_within
+from Rattle.metrics_ring.crate.needs use
+    tables-impl-Tables-add_prefix-returns-clause-homes-goal, tables-impl-Tables-drop_prefix-returns-clause-homes-goal
+from Rattle.metrics_ring.crate.proofs.Ledger use gave, linked_gives, took
+from Rattle.metrics_ring.crate.proofs.Slab use put_total, same_total
+from Rattle.metrics_ring.crate.proofs.Swaps use look
+from Rattle.metrics_ring.crate.proofs.Theory use found_here, moving_subject, taken_none, undone_row
+from Rattle.metrics_ring.specs.Ledger use Alike, Alikes, Aside, cell, Changes, found_at, Homes, is_id, Level, back_in, subject, taken_back, Reverses, Ring, SameNames, SameTold, Sets, side, Tables, told, Scopes
+from Rattle.metrics_ring.specs.Names use Backed, Gives, held_uses, label_uses, Named, Prefixes, scope_at, series_uses, tell, tell_labels, tell_of, tell_value, uses, value_uses
+from Rattle.metrics_ring.specs.Series use Moving, SameRow, Series, undone
+from Rattle.metrics_ring.specs.Slab use at, Put, Relinked, Swaps, total, weigh
+from Rattle.metrics_ring.specs.Symbols use Kept, once, Pool, refs_at, text_at
+from Rattle.metrics_ring.specs.Tables use is_at, is_detail_at, is_floor_at, Table, when, ListsChild, UnlistsChild
+use Rattle.metrics_ring.types as types
+from Rattle.metrics_ring.types use identity-LabelValue, identity-StoredLabel, prefix-Prefix, series-SeriesId, slab-Entry
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Scopes
+
+abbrev scope_of : Option prefix-Prefix → Option (List ℕ)
+scope_of found = elim found [ Some prefix ↦ Some prefix.scope | None ↦ None ]
+
+pub scopes_swaps : (R : prefix-Prefix → prefix-Prefix → Type 0) (n : ℕ) (old new : Prefixes) → Swaps R n old new
+    → ((before after : prefix-Prefix) → R before after → after.scope ≡ before.scope) → (i : ℕ) → scope_at new i ≡ scope_at old i
+scopes_swaps R n old new swaps same i = elim (look R n old new swaps i) [
+    | inl is ↦ ap scope_of is
+    | inr (_, before, after, was, now, changed) ↦ ap scope_of now ∙ ap Some (same before after changed) ∙ sym (ap scope_of was) ]
+
+pub scopes_linked : (old new : Prefixes) → Relinked old new → (i : ℕ) → scope_at new i ≡ scope_at old i
+scopes_linked old new linked i = ap scope_of (linked.0.0 i)
+
+pub homes_scopes : (old new : Tables) → Scopes old new → Homes old new
+homes_scopes old new same is_over i series is = same series.node.index
+
+-- Nothing is at this prefix.
+abbrev pub Empty : Tables → ℕ → Type 0
+Empty tables n = (is_over : Bool) (i : ℕ) (series : Series) → cell is_over i tables ≡ Some series → series.node.index ≡ n → ⊥
+
+pub empty_slot : (tables : Tables) (n : ℕ) → total (is_at n) tables.exact.entries ≡ 0 → total (is_floor_at n) tables.overflow.entries ≡ 0 → total (is_detail_at n) tables.overflow.entries ≡ 0
+    → Empty tables n
+empty_slot tables n none _ _ false i series is here =
+    absurd (omega (one_within (is_at n) tables.exact.entries i series is, none, ap when ((eqb-eq-true_iff series.node.index n).1 here)))
+empty_slot tables n _ floors detail true i series is here = go series.is_floor refl
+  where
+    one : when (eqb series.node.index n) ≡ 1
+    one = ap when ((eqb-eq-true_iff series.node.index n).1 here)
+    go : (floor : Bool) → series.is_floor ≡ floor → ⊥
+    go true floor = absurd (omega (one_within (is_floor_at n) tables.overflow.entries i series is, floors, ap (λ b. cond b (when (eqb series.node.index n)) 0) floor, one))
+    go false floor = absurd (omega (one_within (is_detail_at n) tables.overflow.entries i series is, detail, ap (λ b. cond b 0 (when (eqb series.node.index n))) floor, one))
+
+-- All prefixes have their scopes, but for one that nothing is at.
+pub homes_but : (old new : Tables) (n : ℕ) → Empty old n → ((i : ℕ) → (i ≡ n → ⊥) → scope_at new.prefixes i ≡ scope_at old.prefixes i) → Homes old new
+homes_but old new n empty same is_over i series is = same series.node.index (empty is_over i series is)
+
+-- ---- References
+
+-- The same series, whatever its numbers are.
+abbrev pub Rowed : Option Series → Option Series → Type 0
+Rowed None None = ⊤
+Rowed (Some old) (Some new) = SameRow old new
+Rowed _ _ = ⊥
+
+pub rowed_refl : (one : Option Series) → Rowed one one
+rowed_refl None = tt
+rowed_refl (Some one) = (refl, refl, refl, refl, refl, refl)
+
+pub rowed_alike : (one two : Option Series) → Alike one two → Rowed one two
+rowed_alike None None _ = tt
+rowed_alike (Some one) (Some two) alike = alike.0
+rowed_alike None (Some _) bad = absurd bad
+rowed_alike (Some _) None bad = absurd bad
+
+pub rowed_level : (one two : Option Series) → Level one two → Rowed one two
+rowed_level None None _ = tt
+rowed_level (Some one) (Some two) level = level.0
+rowed_level None (Some _) bad = absurd bad
+rowed_level (Some _) None bad = absurd bad
+
+rowed_trans : (one two three : Option Series) → Rowed one two → Rowed two three → Rowed one three
+rowed_trans None None None _ _ = tt
+rowed_trans (Some one) (Some two) (Some three) a b = (b.0 ∙ a.0, b.1 ∙ a.1, b.2 ∙ a.2, b.3 ∙ a.3, b.4 ∙ a.4, b.5 ∙ a.5)
+rowed_trans None (Some _) _ bad _ = absurd bad
+rowed_trans (Some _) None _ bad _ = absurd bad
+rowed_trans None None (Some _) _ bad = absurd bad
+rowed_trans (Some _) (Some _) None _ bad = absurd bad
+
+-- What takes a change of a series back leaves whose it is.
+rowed_back : (op : types.journal-Op) → ((one : Series) → taken_back op (Some one) ≡ Some (undone op one)) → (of : Option series-SeriesId) (is_over : Bool) (i : ℕ) (one : Option Series)
+    → Rowed one (back_in of op is_over i one)
+rowed_back op keeps None is_over i one = rowed_refl one
+rowed_back op keeps (Some id) is_over i one = go one (is_id id is_over i)
+  where
+    go : (one : Option Series) (is : Bool) → Rowed one (cond is (taken_back op one) one)
+    go one false = rowed_refl one
+    go None true = subst (Rowed None) (sym (taken_none op)) tt
+    go (Some one) true = subst (Rowed (Some one)) (sym (keeps one)) (undone_row op one)
+
+abbrev pub Rows : Tables → Tables → Type 0
+Rows old new = (is_over : Bool) (i : ℕ) → Rowed (cell is_over i old) (cell is_over i new)
+
+row_uses : (k : ℕ) (one two : Series) → SameRow one two → series_uses k two ≡ series_uses k one
+row_uses k one two (_, _, _, name, labels, _) = ap (λ (sym : types.symbol-Sym). once sym.field-0 k + label_uses two.labels k) name ∙ ap (λ labels. once one.name.field-0 k + label_uses labels k) labels
+
+rowed_uses : (k : ℕ) (one two : Option Series) → Rowed one two → weigh (series_uses k) two ≡ weigh (series_uses k) one
+rowed_uses k None None _ = refl
+rowed_uses k (Some one) (Some two) row = row_uses k one two row
+rowed_uses k None (Some _) bad = absurd bad
+rowed_uses k (Some _) None bad = absurd bad
+
+-- What weighs the same in each slot does so in the sum.
+pub same_weight : {T : Type 0} (f : T → ℕ) (one two : List (slab-Entry T)) → ((i : ℕ) → weigh f (at two i) ≡ weigh f (at one i)) → total f two ≡ total f one
+same_weight f [] [] same = refl
+same_weight f [] (entry ∷ two) same = let first = same zero in let rest = same_weight f [] two (λ i. same (suc i)) in omega (first, rest)
+same_weight f (entry ∷ one) [] same = let first = same zero in let rest = same_weight f one [] (λ i. same (suc i)) in omega (first, rest)
+same_weight f (_ ∷ one) (_ ∷ two) same = let first = same zero in let rest = same_weight f one two (λ i. same (suc i)) in omega (first, rest)
+
+abbrev pub uses_of : Tables → ℕ → ℕ
+uses_of tables = uses tables.exact tables.overflow
+
+pub uses_rows : (old new : Tables) → Rows old new → (k : ℕ) → uses_of new k ≡ uses_of old k
+uses_rows old new rows k =
+    omega ( same_weight (series_uses k) old.exact.entries new.exact.entries (λ i. rowed_uses k (cell false i old) (cell false i new) (rows false i))
+          , same_weight (series_uses k) old.overflow.entries new.overflow.entries (λ i. rowed_uses k (cell true i old) (cell true i new) (rows true i)) )
+
+pub backed_rows : (old new : Tables) (pool : Pool) → Rows old new → Backed old.exact old.overflow pool → Backed new.exact new.overflow pool
+backed_rows old new pool rows backed k = omega (uses_rows old new rows k, backed k)
+
+put_of : {T : Type 0} (n : ℕ) (value : Option T) (old new : List (slab-Entry T)) → ((i : ℕ) → at new i ≡ cond (eqb n i) value (at old i)) → Put n value old new
+put_of {T} n value old new cells =
+    (cells n ∙ ap (λ is. cond is value (at old n)) ((eqb-eq-true_iff n n).1 refl), λ j other. cells j ∙ apart j other (eqb n j) refl)
+  where
+    apart : (j : ℕ) → (j ≡ n → ⊥) → (is : Bool) → eqb n j ≡ is → cond (eqb n j) value (at old j) ≡ at old j
+    apart j other true is = absurd (other (sym ((eqb-eq-true_iff n j).0 is)))
+    apart j other false is = ap (λ is. cond is value (at old j)) is
+
+pub uses_sets : (id : series-SeriesId) (now : Option Series) (old new : Tables) → Sets id now old new
+    → (k : ℕ) → uses_of new k + weigh (series_uses k) (found_at id old) ≡ uses_of old k + weigh (series_uses k) now
+uses_sets (types.series-SeriesId.Exact slot) now old new sets k =
+    omega ( put_total (series_uses k) slot.index now old.exact.entries new.exact.entries (put_of slot.index now old.exact.entries new.exact.entries (sets.1 false))
+          , same_total (series_uses k) old.overflow.entries new.overflow.entries (sets.1 true) )
+uses_sets (types.series-SeriesId.Overflow slot) now old new sets k =
+    omega ( put_total (series_uses k) slot.index now old.overflow.entries new.overflow.entries (put_of slot.index now old.overflow.entries new.overflow.entries (sets.1 true))
+          , same_total (series_uses k) old.exact.entries new.exact.entries (sets.1 false) )
+
+pub gone_uses : (id : series-SeriesId) (series : Series) (old new : Tables) → Sets id None old new → found_at id old ≡ Some series → (k : ℕ) → uses_of new k + series_uses k series ≡ uses_of old k
+gone_uses id series old new sets there k = omega (uses_sets id None old new sets k, ap (weigh (series_uses k)) there)
+
+pub rows_alikes : (old new : Tables) → Alikes old new → Rows old new
+rows_alikes old new alikes is_over i = rowed_alike (cell is_over i old) (cell is_over i new) (alikes.1 is_over i).0
+
+pub rows_reverses : (op : types.journal-Op) → ((one : Series) → taken_back op (Some one) ≡ Some (undone op one)) → (old new : Tables) → Reverses op old new → Rows old new
+rows_reverses op keeps old new reverses is_over i =
+    let back = back_in (subject op) op is_over i (cell is_over i old) in
+    rowed_trans (cell is_over i old) back (cell is_over i new) (rowed_back op keeps (subject op) is_over i (cell is_over i old)) (rowed_alike back (cell is_over i new) (reverses.1 is_over i).0)
+
+pub rows_moving : (id : series-SeriesId) (op : types.journal-Op) → Moving id op → (old new : Tables) → Reverses op old new → Rows old new
+rows_moving id op moving = rows_reverses op (moving_subject id op moving).1
+
+pub rows_changes : (id : series-SeriesId) (batch : ℕ) (change : types.tables-Change) (point : _) (done : Bool) (old new : Tables) (ops ops-2 : List types.journal-Op) → Changes id batch change point done old new ops ops-2 → Rows old new
+rows_changes id batch change point done old new ops ops-2 (_, inl (_, same, _)) is_over i = subst (Rowed (cell is_over i old)) (sym (same is_over i)) (rowed_refl (cell is_over i old))
+rows_changes id batch change point done old new ops ops-2 (_, inr (was, now, found, cells, (row, _, _, _, _))) is_over i = go (is_id id is_over i) refl
+  where
+    go : (is : Bool) → is_id id is_over i ≡ is → Rowed (cell is_over i old) (cell is_over i new)
+    go true is = subst (λ one. Rowed one (cell is_over i new)) (sym (found_here id is_over i old was is found))
+        (subst (Rowed (Some was)) (sym (cells is_over i ∙ ap (λ b. cond b (Some now) (cell is_over i old)) is)) row)
+    go false is = subst (Rowed (cell is_over i old)) (sym (cells is_over i ∙ ap (λ b. cond b (Some now) (cell is_over i old)) is)) (rowed_refl (cell is_over i old))
+
+pub cell_uses : (is_over : Bool) (i : ℕ) (tables : Tables) (series : Series) → cell is_over i tables ≡ Some series → (k : ℕ) → series_uses k series ≤ uses_of tables k
+cell_uses false i tables series is k = omega (one_within (series_uses k) tables.exact.entries i series is)
+cell_uses true i tables series is k = omega (one_within (series_uses k) tables.overflow.entries i series is)
+
+-- ---- Texts
+
+pub once_self : (at : ℕ) → once at at ≡ 1
+once_self at = ap (λ is. cond is 1 0) ((eqb-eq-true_iff at at).1 refl)
+
+kept_text : (old new : Pool) → Kept old new → (at : ℕ) → once at at ≤ refs_at old at → once at at ≤ refs_at new at → text_at new at ≡ text_at old at
+kept_text old new kept at more more-2 = kept at (omega (more, once_self at)) (omega (more-2, once_self at))
+
+tell_value_kept : (old new : Pool) → Kept old new → (value : identity-LabelValue) → ((k : ℕ) → value_uses value k ≤ refs_at old k) → ((k : ℕ) → value_uses value k ≤ refs_at new k)
+    → tell_value new value ≡ tell_value old value
+tell_value_kept old new kept (types.identity-LabelValue.Exact value) less less-2 = ap Some (kept_text old new kept value.field-0 (less value.field-0) (less-2 value.field-0))
+tell_value_kept old new kept types.identity-LabelValue.Folded _ _ = refl
+
+pub tell_labels_kept : (old new : Pool) → Kept old new → (labels : List identity-StoredLabel) → ((k : ℕ) → label_uses labels k ≤ refs_at old k) → ((k : ℕ) → label_uses labels k ≤ refs_at new k)
+    → tell_labels new labels ≡ tell_labels old labels
+tell_labels_kept old new kept [] _ _ = refl
+tell_labels_kept old new kept (label ∷ labels) less less-2 =
+    let key = kept_text old new kept label.key.field-0 (omega (less label.key.field-0)) (omega (less-2 label.key.field-0)) in
+    let value = tell_value_kept old new kept label.value (λ k. omega (less k)) (λ k. omega (less-2 k)) in
+    let rest = tell_labels_kept old new kept labels (λ k. omega (less k)) (λ k. omega (less-2 k)) in
+    grind only (key, value, rest)
+
+pub tell_kept : (prefixes prefixes-2 : Prefixes) (old new : Pool) (one two : Series) → SameRow one two → scope_at prefixes-2 one.node.index ≡ scope_at prefixes one.node.index → Kept old new
+    → ((k : ℕ) → series_uses k one ≤ refs_at old k) → ((k : ℕ) → series_uses k one ≤ refs_at new k) → tell prefixes-2 new two ≡ tell prefixes old one
+tell_kept prefixes prefixes-2 old new one two row scope kept less less-2 =
+    let name = kept_text old new kept one.name.field-0 (omega (less one.name.field-0)) (omega (less-2 one.name.field-0)) in
+    let labels = tell_labels_kept old new kept one.labels (λ k. omega (less k)) (λ k. omega (less-2 k)) in
+    grind only (name, labels, scope, row)
+
+pub kept_refl : (pool : Pool) → Kept pool pool
+kept_refl pool i _ _ = refl
+
+pub kept_trans : (one two three : Pool) → Kept one two → Kept two three → ((i : ℕ) → 0 < refs_at one i → 0 < refs_at three i → 0 < refs_at two i) → Kept one three
+kept_trans one two three a b mid i some some-2 = let there = mid i some some-2 in b i there some-2 ∙ a i some there
+
+-- References only went.
+pub kept_less : (less : ℕ → ℕ) (one two three : Pool) → Kept one two → Gives less two three → Kept one three
+kept_less less one two three a (gone, b) = kept_trans one two three a b (λ i _ some. omega (gone i, some))
+
+-- A series that is in its slot before and after, whatever happened to its numbers and to other slots, is told the same.
+pub names_at : (prefixes prefixes-2 : Prefixes) (old new : Pool) (one two : Option Series) → Rowed one two
+    → ((series : Series) → one ≡ Some series → (scope_at prefixes-2 series.node.index ≡ scope_at prefixes series.node.index)
+        × ((k : ℕ) → series_uses k series ≤ refs_at old k) × ((k : ℕ) → series_uses k series ≤ refs_at new k))
+    → Kept old new → tell_of prefixes-2 new two ≡ tell_of prefixes old one
+names_at prefixes prefixes-2 old new None None _ _ _ = refl
+names_at prefixes prefixes-2 old new (Some one) (Some two) row here kept =
+    let (scope, less, less-2) = here one refl in ap Some (tell_kept prefixes prefixes-2 old new one two row scope kept less less-2)
+names_at prefixes prefixes-2 old new None (Some _) bad _ _ = absurd bad
+names_at prefixes prefixes-2 old new (Some _) None bad _ _ = absurd bad
+
+pub names_rows : (old new : Tables) (pool pool-2 : Pool) → Homes old new → Kept pool pool-2 → Backed old.exact old.overflow pool → Backed new.exact new.overflow pool-2
+    → (is_over : Bool) (i : ℕ) → Rowed (cell is_over i old) (cell is_over i new)
+    → tell_of new.prefixes pool-2 (cell is_over i new) ≡ tell_of old.prefixes pool (cell is_over i old)
+names_rows old new pool pool-2 homes kept backed backed-2 is_over i row =
+    names_at old.prefixes new.prefixes pool pool-2 (cell is_over i old) (cell is_over i new) row
+      (λ series is. ( homes is_over i series is, λ k. omega (cell_uses is_over i old series is k, backed k), λ k. omega (after series is k, backed-2 k) )) kept
+  where
+    after : (series : Series) → cell is_over i old ≡ Some series → (k : ℕ) → series_uses k series ≤ uses_of new k
+    after series is k = go (cell is_over i new) refl
+      where
+        go : (now : Option Series) → cell is_over i new ≡ now → series_uses k series ≤ uses_of new k
+        go None none = absurd (subst (λ two. Rowed (Some series) two) none (subst (λ one. Rowed one (cell is_over i new)) is row))
+        go (Some now) here =
+            let row-2 : SameRow series now = subst (λ two. Rowed (Some series) two) here (subst (λ one. Rowed one (cell is_over i new)) is row) in
+            omega (cell_uses is_over i new now here k, row_uses k series now row-2)
+
+-- ---- What the functions of the tables do to scopes
+
+pub tables-impl-Tables-add_prefix-returns-clause-homes {𝓁} : tables-impl-Tables-add_prefix-returns-clause-homes-goal {𝓁}
+tables-impl-Tables-add_prefix-returns-clause-homes known =
+    let self = known.args.self.old in
+    let slot = known.in_ok-made-2.field-0 in
+    let takes = took known.in_ok-made.field-0 self.prefixes known.borrow-insert.new known.insert.result slot (grind (known.map_err-made.ensures, known.in_ok-made-2.is)) known.insert.ensures.value in
+    let counted = known.ranges.self-invariant.counted slot.index in
+    let none = takes.0 in
+    let empty = empty_slot self slot.index (counted.0 ∙ ap (weigh (λ prefix. prefix.series)) none) (counted.1 ∙ ap (weigh (λ prefix. prefix.floors)) none) (counted.2 ∙ ap (weigh (λ prefix. prefix.detail)) none) in
+    homes_but self known.args.self.new slot.index empty (λ i other. rw (known.end-self) (
+        scopes_linked known.borrow-list_child.new known.borrow-join.new known.join.ensures.value i
+        ∙ scopes_swaps ListsChild known.args.parent.index known.borrow-insert.new known.borrow-list_child.new known.list_child-next.ensures.value (λ _ _ r. r.0.3) i
+        ∙ ap (λ found. elim found [ Some prefix ↦ Some prefix.scope | None ↦ None ]) (takes.1.1 i other)))
+
+pub tables-impl-Tables-drop_prefix-returns-clause-homes {𝓁} : tables-impl-Tables-drop_prefix-returns-clause-homes-goal {𝓁}
+tables-impl-Tables-drop_prefix-returns-clause-homes known =
+    let self = known.args.self.old in
+    let prefix = known.in_ok-prefix.field-0 in
+    let gives = linked_gives known.args.at.index prefix self.prefixes known.borrow-part.new known.borrow-remove.new known.part-next.ensures.value (gave known.args.at.index known.borrow-part.new known.borrow-remove.new known.remove-prefix.result prefix known.in_ok-prefix.is known.remove-prefix.ensures.value) in
+    let seen : known.in_ok-get.field-0.now ≡ prefix = grind (known.get.ensures.value, known.in_ok-get.is, gives.0) in
+    let zero = known.is_unused.ensures.value known.if-not-is_unused.is in
+    let counted = known.ranges.self-invariant.counted known.args.at.index in
+    let there : at self.prefixes.entries known.args.at.index ≡ Some known.in_ok-get.field-0.now = gives.0 ∙ ap Some (sym seen) in
+    let empty = empty_slot self known.args.at.index (counted.0 ∙ ap (weigh (λ prefix. prefix.series)) there ∙ zero.1) (counted.1 ∙ ap (weigh (λ prefix. prefix.floors)) there ∙ zero.2) (counted.2 ∙ ap (weigh (λ prefix. prefix.detail)) there ∙ zero.3) in
+    homes_but self known.args.self.new known.args.at.index empty (λ i other. rw (known.end-self) (
+        scopes_swaps UnlistsChild known.in_ok-prefix-2.field-0.index known.borrow-remove.new known.borrow-unlist_child.new known.unlist_child.ensures.value (λ _ _ r. r.0.3) i
+        ∙ ap (λ found. elim found [ Some prefix ↦ Some prefix.scope | None ↦ None ]) (gives.1.1 i other)))

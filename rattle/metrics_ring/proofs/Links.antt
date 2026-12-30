@@ -1,0 +1,232 @@
+-- What it does to a row of linked slots to take one out or to add one at an end.
+from Prim.Native.Nat use ℕ, zero, suc
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ◌≡◌, refl, sym, ap, subst, ◌∙◌
+from std.Logic use ◌≢◌, ◌⊎◌, inl, inr
+from std.Bool use cond, false, true
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.metrics_ring.specs.Links use Both, Distinct, Has, Lists, nowhere, Runs
+
+-- What a number is now depends on whether something holds.
+abbrev pub Shift : Type 0 → ℕ → ℕ → ℕ → Type 0
+Shift P then other now = (P → now ≡ then) × ((P → ⊥) → now ≡ other)
+
+abbrev pub without : ℕ → List ℕ → List ℕ
+without x [] = []
+without x (i ∷ row) = cond (eqb x i) row (i ∷ without x row)
+
+pub drops : (x i : ℕ) (row : List ℕ) → x ≡ i → without x (i ∷ row) ≡ row
+drops x i row same = ap (λ is. cond is row (i ∷ without x row)) ((eqb-eq-true_iff x i).1 same)
+
+pub skips : (x i : ℕ) (row : List ℕ) → x ≢ i → without x (i ∷ row) ≡ i ∷ without x row
+skips x i row other = ap (λ is. cond is row (i ∷ without x row)) ((eqb-eq-false_iff x i).1 other)
+
+-- ---- What is in a row
+
+pub has_without : (x j : ℕ) (row : List ℕ) → Has j (without x row) → Has j row
+has_without x j [] has = has
+has_without x j (i ∷ row) has = elim (same_or_not x i) [
+    | inl same ↦ inr (subst (Has j) (drops x i row same) has)
+    | inr other ↦ elim (subst (Has j) (skips x i row other) has) [
+      | inl here ↦ inl here
+      | inr there ↦ inr (has_without x j row there) ] ]
+
+pub without_has : (x j : ℕ) (row : List ℕ) → Has j row → j ≢ x → Has j (without x row)
+without_has x j [] has not = has
+without_has x j (i ∷ row) has not = elim (same_or_not x i) [
+    | inl same ↦ subst (Has j) (sym (drops x i row same)) (elim has [ inl here ↦ absurd (not (here ∙ sym same)) | inr there ↦ there ])
+    | inr other ↦ subst (Has j) (sym (skips x i row other)) (elim has [ inl here ↦ inl here | inr there ↦ inr (without_has x j row there not) ]) ]
+
+pub not_without : (x j : ℕ) (row : List ℕ) → Distinct row → Has j (without x row) → j ≢ x
+not_without x j [] distinct has = absurd has
+not_without x j (i ∷ row) distinct has = elim (same_or_not x i) [
+    | inl same ↦ λ is. distinct.0 (subst (λ j. Has j row) (is ∙ same) (subst (Has j) (drops x i row same) has))
+    | inr other ↦ elim (subst (Has j) (skips x i row other) has) [
+      | inl here ↦ λ is. other (sym is ∙ here)
+      | inr there ↦ not_without x j row distinct.1 there ] ]
+
+pub distinct_without : (x : ℕ) (row : List ℕ) → Distinct row → Distinct (without x row)
+distinct_without x [] distinct = tt
+distinct_without x (i ∷ row) distinct = elim (same_or_not x i) [
+    | inl same ↦ subst Distinct (sym (drops x i row same)) distinct.1
+    | inr other ↦ subst Distinct (sym (skips x i row other)) (λ has. distinct.0 (has_without x i row has), distinct_without x row distinct.1) ]
+
+pub has_append : (j x : ℕ) (row : List ℕ) → Has j (row ++ (x ∷ [])) → Has j row ⊎ (j ≡ x)
+has_append j x [] has = elim has [ inl here ↦ inr here | inr there ↦ absurd there ]
+has_append j x (i ∷ row) has = elim has [
+    | inl here ↦ inl (inl here)
+    | inr there ↦ elim (has_append j x row there) [ inl inside ↦ inl (inr inside) | inr is ↦ inr is ] ]
+
+pub append_has : (j x : ℕ) (row : List ℕ) → Has j row ⊎ (j ≡ x) → Has j (row ++ (x ∷ []))
+append_has j x [] either = elim either [ inl inside ↦ absurd inside | inr is ↦ inl is ]
+append_has j x (i ∷ row) either = elim either [
+    | inl inside ↦ elim inside [ inl here ↦ inl here | inr there ↦ inr (append_has j x row (inl there)) ]
+    | inr is ↦ inr (append_has j x row (inr is)) ]
+
+pub distinct_append : (x : ℕ) (row : List ℕ) → Distinct row → (Has x row → ⊥) → Distinct (row ++ (x ∷ []))
+distinct_append x [] distinct not = (λ ends. ends, tt)
+distinct_append x (i ∷ row) distinct not =
+    ( λ has. elim (has_append i x row has) [ inl inside ↦ distinct.0 inside | inr is ↦ not (inl (sym is)) ]
+    , distinct_append x row distinct.1 (λ inside. not (inr inside)) )
+
+-- ---- Rows that have exactly some slots
+
+pub lists_same : (P Q : ℕ → Type 0) (row : List ℕ) → ((i : ℕ) → P i → Q i) → ((i : ℕ) → Q i → P i) → Lists P row → Lists Q row
+lists_same P Q row to from lists = (lists.0, λ i has. to i (lists.1 i has), λ i holds. lists.2 i (from i holds))
+
+pub lists_front : (P Q : ℕ → Type 0) (x : ℕ) (row : List ℕ) → ((i : ℕ) → P i → Q i) → Q x → ((i : ℕ) → Q i → i ≢ x → P i) → (P x → ⊥)
+    → Lists P row → Lists Q (x ∷ row)
+lists_front P Q x row to here from not lists =
+    ( (λ has. not (lists.1 x has), lists.0)
+    , λ i has. elim has [ inl is ↦ subst Q (sym is) here | inr there ↦ to i (lists.1 i there) ]
+    , λ i holds. elim (same_or_not i x) [ inl is ↦ inl is | inr other ↦ inr (lists.2 i (from i holds other)) ] )
+
+pub lists_back : (P Q : ℕ → Type 0) (x : ℕ) (row : List ℕ) → ((i : ℕ) → P i → Q i) → Q x → ((i : ℕ) → Q i → i ≢ x → P i) → (P x → ⊥)
+    → Lists P row → Lists Q (row ++ (x ∷ []))
+lists_back P Q x row to here from not lists =
+    ( distinct_append x row lists.0 (λ has. not (lists.1 x has))
+    , λ i has. elim (has_append i x row has) [ inl there ↦ to i (lists.1 i there) | inr is ↦ subst Q (sym is) here ]
+    , λ i holds. append_has i x row (elim (same_or_not i x) [ inl is ↦ inr is | inr other ↦ inl (lists.2 i (from i holds other)) ]) )
+
+pub lists_without : (P Q : ℕ → Type 0) (x : ℕ) (row : List ℕ) → ((i : ℕ) → P i → i ≢ x → Q i) → ((i : ℕ) → Q i → P i) → (Q x → ⊥)
+    → Lists P row → Lists Q (without x row)
+lists_without P Q x row to from not lists =
+    ( distinct_without x row lists.0
+    , λ i has. to i (lists.1 i (has_without x i row has)) (not_without x i row lists.0 has)
+    , λ i holds. without_has x i row (lists.2 i (from i holds)) (λ is. not (subst Q is holds)) )
+
+-- ---- Links in one direction
+
+pub runs_at : (f : ℕ → ℕ) (at : ℕ) (row : List ℕ) → Runs f at row → (at ≡ nowhere) ⊎ Has at row
+runs_at f at [] runs = inl runs
+runs_at f at (i ∷ row) runs = inr (inl runs.0)
+
+pub runs_after : (f : ℕ → ℕ) (at j : ℕ) (row : List ℕ) → Runs f at row → Has j row → (f j ≡ nowhere) ⊎ Has (f j) row
+runs_after f at j [] runs has = absurd has
+runs_after f at j (i ∷ row) runs has = elim has [
+    | inl here ↦ elim (runs_at f (f i) row runs.1) [ inl end ↦ inl (ap f here ∙ end) | inr there ↦ inr (inr (subst (λ k. Has k row) (sym (ap f here)) there)) ]
+    | inr there ↦ elim (runs_after f (f i) j row runs.1 there) [ inl end ↦ inl end | inr inside ↦ inr (inr inside) ] ]
+
+pub runs_same : (f f-2 : ℕ → ℕ) (at : ℕ) (row : List ℕ) → ((i : ℕ) → Has i row → f-2 i ≡ f i) → Runs f at row → Runs f-2 at row
+runs_same f f-2 at [] same runs = runs
+runs_same f f-2 at (i ∷ row) same runs =
+    (runs.0, subst (λ k. Runs f-2 k row) (sym (same i (inl refl))) (runs_same f f-2 (f i) row (λ j has. same j (inr has)) runs.1))
+
+-- The slot before `x` now leads to the one after it.
+pub runs_without : (f f-2 : ℕ → ℕ) (x at at-2 : ℕ) (row : List ℕ) → Runs f at row → Distinct row → Has x row → x ≢ nowhere
+    → ((i : ℕ) → Has i row → i ≢ x → Shift (f i ≡ x) (f x) (f i) (f-2 i)) → Shift (at ≡ x) (f x) at at-2 → Runs f-2 at-2 (without x row)
+runs_without f f-2 x at at-2 [] runs distinct has real links start = absurd has
+runs_without f f-2 x at at-2 (i ∷ row) runs distinct has real links start = elim (same_or_not x i) [
+    | inl same ↦
+        let gone : Has x row → ⊥ = λ inside. distinct.0 (subst (λ k. Has k row) same inside) in
+        let from : at-2 ≡ f i = start.0 (runs.0 ∙ sym same) ∙ ap f same in
+        subst (Runs f-2 at-2) (sym (drops x i row same))
+          (subst (λ k. Runs f-2 k row) (sym from) (runs_same f f-2 (f i) row
+            (λ j inside. (links j (inr inside) (λ is. gone (subst (λ k. Has k row) is inside))).1
+              (λ to. elim (runs_after f (f i) j row runs.1 inside) [ inl end ↦ real (sym to ∙ end) | inr there ↦ gone (subst (λ k. Has k row) to there) ])) runs.1))
+    | inr other ↦
+        let there : Has x row = elim has [ inl here ↦ absurd (other here) | inr there ↦ there ] in
+        let from : at-2 ≡ i = start.1 (λ is. other (sym is ∙ runs.0)) ∙ runs.0 in
+        let rest = runs_without f f-2 x (f i) (f-2 i) row runs.1 distinct.1 there real (λ j inside. links j (inr inside)) (links i (inl refl) (λ is. other (sym is))) in
+        subst (Runs f-2 at-2) (sym (skips x i row other)) (from, rest) ]
+
+-- ---- Links in both directions
+
+pub both_runs : (g f : ℕ → ℕ) (b at e : ℕ) (row : List ℕ) → Both g f b at e row → Runs f at row
+both_runs g f b at e [] both = both.0
+both_runs g f b at e (i ∷ row) both = (both.0, both_runs g f i (f i) e row both.2)
+
+pub both_same : (g f g-2 f-2 : ℕ → ℕ) (b at e : ℕ) (row : List ℕ) → ((i : ℕ) → Has i row → (g-2 i ≡ g i) × (f-2 i ≡ f i)) → Both g f b at e row
+    → Both g-2 f-2 b at e row
+both_same g f g-2 f-2 b at e [] same both = both
+both_same g f g-2 f-2 b at e (i ∷ row) same both =
+    ( both.0, (same i (inl refl)).0 ∙ both.1
+    , subst (λ k. Both g-2 f-2 i k e row) (sym (same i (inl refl)).1) (both_same g f g-2 f-2 i (f i) e row (λ j has. same j (inr has)) both.2) )
+
+-- The slot before one that isn't the first is in the row, and the last one is, if any.
+pub both_back : (g f : ℕ → ℕ) (b at e x : ℕ) (row : List ℕ) → Both g f b at e row → Has x row → ((at ≡ x) × (g x ≡ b)) ⊎ Has (g x) row
+both_back g f b at e x [] both has = absurd has
+both_back g f b at e x (i ∷ row) both has = elim has [
+    | inl here ↦ inl (both.0 ∙ sym here, ap g here ∙ both.1)
+    | inr there ↦ elim (both_back g f i (f i) e x row both.2 there) [ inl first ↦ inr (inl first.1) | inr inside ↦ inr (inr inside) ] ]
+
+pub both_end : (g f : ℕ → ℕ) (b at e : ℕ) (row : List ℕ) → Both g f b at e row → ((row ≡ []) × (e ≡ b)) ⊎ Has e row
+both_end g f b at e [] both = inl (refl, both.1)
+both_end g f b at e (i ∷ row) both = elim (both_end g f i (f i) e row both.2) [ inl last ↦ inr (inl last.1) | inr there ↦ inr (inr there) ]
+
+pub both_first : (g f : ℕ → ℕ) (b at e : ℕ) (row : List ℕ) → Both g f b at e row → at ≢ nowhere → g at ≡ b
+both_first g f b at e [] both real = absurd (real both.0)
+both_first g f b at e (i ∷ row) both real = ap g both.0 ∙ both.1
+
+pub both_without : (g f g-2 f-2 : ℕ → ℕ) (x b at at-2 e e-2 : ℕ) (row : List ℕ) → Both g f b at e row → Distinct row → Has x row
+    → ((i : ℕ) → Has i row → i ≢ nowhere) → (Has b row → ⊥)
+    → ((i : ℕ) → Has i row → i ≢ x → Shift (i ≡ f x) (g x) (g i) (g-2 i) × Shift (i ≡ g x) (f x) (f i) (f-2 i))
+    → Shift (at ≡ x) (f x) at at-2 → Shift (e ≡ x) (g x) e e-2 → Both g-2 f-2 b at-2 e-2 (without x row)
+both_without g f g-2 f-2 x b at at-2 e e-2 [] both distinct has real out links start stop = absurd has
+both_without g f g-2 f-2 x b at at-2 e e-2 (i ∷ row) both distinct has real out links start stop = elim (same_or_not x i) [
+    | inl same ↦ subst (Both g-2 f-2 b at-2 e-2) (sym (drops x i row same))
+        (first row (subst (λ i. Both g f i (f i) e row) (sym same) both.2) (λ inside. distinct.0 (subst (λ k. Has k row) same inside)) distinct.1
+          (λ j inside. links j (inr inside)) (λ inside. out (inr inside)) (start.0 (both.0 ∙ sym same)) (ap g same ∙ both.1))
+    | inr other ↦
+        let there : Has x row = elim has [ inl here ↦ absurd (other here) | inr there ↦ there ] in
+        let from : at-2 ≡ i = start.1 (λ is. other (sym is ∙ both.0)) ∙ both.0 in
+        let after : i ≢ f x = λ is. elim (runs_after f (f i) x row (both_runs g f i (f i) e row both.2) there) [
+            | inl end ↦ real i (inl refl) (is ∙ end)
+            | inr inside ↦ distinct.0 (subst (λ k. Has k row) (sym is) inside) ] in
+        let mine = links i (inl refl) (λ is. other (sym is)) in
+        let next : Shift (f i ≡ x) (f x) (f i) (f-2 i) =
+            ( λ to. mine.1.0 (sym (ap g (sym to) ∙ both_first g f i (f i) e row both.2 (λ end. real x has (sym to ∙ end))))
+            , λ to. mine.1.1 (λ is. elim (both_back g f i (f i) e x row both.2 there) [ inl at ↦ to at.0 | inr inside ↦ distinct.0 (subst (λ k. Has k row) (sym is) inside) ]) ) in
+        subst (Both g-2 f-2 b at-2 e-2) (sym (skips x i row other))
+          (from, mine.0.1 after ∙ both.1, both_without g f g-2 f-2 x i (f i) (f-2 i) e e-2 row both.2 distinct.1 there (λ j inside. real j (inr inside)) distinct.0 (λ j inside. links j (inr inside)) next stop) ]
+  where
+    -- `x` was the first one, so the one after it is now.
+    first : (row : List ℕ) → Both g f x (f x) e row → (Has x row → ⊥) → Distinct row
+        → ((i : ℕ) → Has i row → i ≢ x → Shift (i ≡ f x) (g x) (g i) (g-2 i) × Shift (i ≡ g x) (f x) (f i) (f-2 i)) → (Has b row → ⊥)
+        → at-2 ≡ f x → g x ≡ b → Both g-2 f-2 b at-2 e-2 row
+    first [] both not distinct links out from back = (from ∙ both.0, stop.0 both.1 ∙ back)
+    first (j ∷ row) both not distinct links out from back =
+        let here = links j (inl refl) (λ is. not (inl (sym is))) in
+        let last : e-2 ≡ e = stop.1 (λ is. not (elim (both_end g f x (f x) e (j ∷ row) both) [ inl ends ↦ absurd (grind (ends.0)) | inr inside ↦ subst (λ k. Has k (j ∷ row)) is inside ])) in
+        ( from ∙ both.0, here.0.0 (sym both.0) ∙ back
+        , subst (λ e. Both g-2 f-2 j (f-2 j) e row) (sym last)
+            (subst (λ k. Both g-2 f-2 j k e row) (sym (here.1.1 (λ is. out (inl (sym (is ∙ back))))))
+              (both_same g f g-2 f-2 j (f j) e row
+                (λ k inside.
+                  let there = links k (inr inside) (λ is. not (inr (subst (λ k. Has k row) is inside))) in
+                  ( there.0.1 (λ is. distinct.0 (subst (λ k. Has k row) (is ∙ both.0) inside))
+                  , there.1.1 (λ is. out (inr (subst (λ k. Has k row) (is ∙ back) inside))) )) both.2)) )
+
+-- One more slot after the last one.
+pub both_append : (g f g-2 f-2 : ℕ → ℕ) (x b at at-2 e : ℕ) (row : List ℕ) → Both g f b at e row → Distinct row
+    → ((i : ℕ) → Has i row → (g-2 i ≡ g i) × Shift (i ≡ e) x (f i) (f-2 i)) → g-2 x ≡ e → f-2 x ≡ nowhere
+    → Shift (at ≡ nowhere) x at at-2 → ((i : ℕ) → Has i row → i ≢ nowhere) → Both g-2 f-2 b at-2 x (row ++ (x ∷ []))
+both_append g f g-2 f-2 x b at at-2 e [] both distinct links back end start real = (start.0 both.0, back ∙ both.1, (end, refl))
+both_append g f g-2 f-2 x b at at-2 e (i ∷ row) both distinct links back end start real =
+    let mine = links i (inl refl) in
+    let there : Shift (f i ≡ nowhere) x (f i) (f-2 i) =
+        ( λ ends. mine.1.0 (sym (elim (both_end g f i (f i) e row both.2) [ inl last ↦ last.1 | inr inside ↦ absurd (empty row both.2 ends (λ j inside. real j (inr inside)) inside) ]))
+        , λ more. mine.1.1 (λ is. elim (both_end g f i (f i) e row both.2) [
+            | inl last ↦ more (subst (Both g f i (f i) e) last.0 both.2).0
+            | inr inside ↦ distinct.0 (subst (λ k. Has k row) (sym is) inside) ]) ) in
+    ( start.1 (λ ends. real i (inl refl) (sym both.0 ∙ ends)) ∙ both.0, mine.0 ∙ both.1
+    , both_append g f g-2 f-2 x i (f i) (f-2 i) e row both.2 distinct.1 (λ j inside. links j (inr inside)) back end there (λ j inside. real j (inr inside)) )
+  where
+    empty : (row : List ℕ) → Both g f i (f i) e row → f i ≡ nowhere → ((j : ℕ) → Has j row → j ≢ nowhere) → Has e row → ⊥
+    empty [] both ends real inside = inside
+    empty (j ∷ row) both ends real inside = real j (inl refl) (sym both.0 ∙ ends)
+
+-- One more slot before the first one.
+pub both_front : (g f g-2 f-2 : ℕ → ℕ) (x at e e-2 : ℕ) (row : List ℕ) → Both g f nowhere at e row → Distinct row
+    → ((i : ℕ) → Has i row → Shift (i ≡ at) x (g i) (g-2 i) × (f-2 i ≡ f i)) → g-2 x ≡ nowhere → f-2 x ≡ at → Shift (e ≡ nowhere) x e e-2
+    → ((i : ℕ) → Has i row → i ≢ nowhere) → Both g-2 f-2 nowhere x e-2 (x ∷ row)
+both_front g f g-2 f-2 x at e e-2 [] both distinct links back next stop real = (refl, back, (next ∙ both.0, stop.0 both.1))
+both_front g f g-2 f-2 x at e e-2 (i ∷ row) both distinct links back next stop real =
+    let last : e-2 ≡ e = stop.1 (λ ends. elim (both_end g f nowhere at e (i ∷ row) both) [ inl empty ↦ absurd (grind (empty.0)) | inr inside ↦ real e inside ends ]) in
+    let mine = links i (inl refl) in
+    ( refl, back, (next ∙ both.0, mine.0.0 (sym both.0)
+    , subst (λ e. Both g-2 f-2 i (f-2 i) e row) (sym last)
+        (subst (λ k. Both g-2 f-2 i k e row) (sym mine.1)
+          (both_same g f g-2 f-2 i (f i) e row
+            (λ j inside. ((links j (inr inside)).0.1 (λ is. distinct.0 (subst (λ k. Has k row) (is ∙ both.0) inside)), (links j (inr inside)).1)) both.2))) )

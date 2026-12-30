@@ -4,7 +4,7 @@ use metrics_wire::batch::Batch;
 use metrics_wire::model::{Event, Field, Label, Labels, WireError};
 use crate::delta::IngestDelta;
 use crate::error::{BackpressureReason, Refusal};
-use crate::identity::{Position, Stamped};
+use crate::identity::Stamped;
 use crate::key::EventKey;
 use crate::limits::count;
 use crate::prefix::{text_bytes, EventSlot};
@@ -14,11 +14,11 @@ use crate::table::{HotRing, StoredEvent};
 /// What `stamp` allocates for these labels.
 fn stamped_bytes(labels: &Stamped<'_>) -> u64 {
     let mut total = (labels.bound() as u64).saturating_mul(std::mem::size_of::<Label>() as u64);
-    let mut at = Position::start();
+    let mut rest = *labels;
     for _ in 0..labels.bound() {
-        let Some((label, next)) = labels.next(at) else { break; };
+        let Some((label, after)) = rest.next() else { break; };
         total = total.saturating_add(text_bytes(label.key())).saturating_add(text_bytes(label.value()));
-        at = next;
+        rest = after;
     }
     total
 }
@@ -40,11 +40,11 @@ fn event_bytes(event: &Event, labels: &Stamped<'_>) -> u64 {
 fn stamp(labels: &Stamped<'_>) -> Result<Labels, WireError> {
     let mut pairs = Vec::new();
     pairs.try_reserve_exact(labels.bound()).map_err(|_| WireError::Allocation)?;
-    let mut at = Position::start();
+    let mut rest = *labels;
     for _ in 0..labels.bound() {
-        let Some((label, next)) = labels.next(at) else { break; };
+        let Some((label, after)) = rest.next() else { break; };
         pairs.try_push(Label::new_internal(label.key(), label.value())?).map_err(|_| WireError::Allocation)?;
-        at = next;
+        rest = after;
     }
     Labels::new_internal(pairs)
 }
@@ -141,7 +141,7 @@ impl HotRing {
     }
 
     pub(crate) fn store_events(&mut self, staged: Vec<StoredEvent>, summary: &mut CommitSummary)
-        ensures { specs.ledger.Beside self.old self.new }
+        ensures { specs.ledger.Tidies self.old self.new }
         ensures same { specs.story.Same summary.old summary.new }
     {
         for event in staged {
@@ -156,7 +156,7 @@ impl HotRing {
 
     /// The prefix's own oldest events make room for a new one, and then the oldest of all if every slot is taken.
     fn append_event(&mut self, mut stored: StoredEvent) -> bool
-        ensures { specs.ledger.Beside self.old self.new }
+        ensures { specs.ledger.Tidies self.old self.new }
     {
         let node = stored.node;
         let bytes = stored.bytes;
@@ -187,7 +187,8 @@ impl HotRing {
 
     #[cold]
     pub(crate) fn evict_event(&mut self, index: EventSlot)
-        ensures { specs.ledger.Beside self.old self.new }
+        ensures { specs.ledger.Tidies self.old self.new }
+        ensures gone { specs.ledger.Drops index.index self.old.tables.events self.new.tables.events }
     {
         let event = self.event_key(index);
         let Some(stored) = self.tables.remove_event(index) else { return; };

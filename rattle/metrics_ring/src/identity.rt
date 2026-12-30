@@ -63,34 +63,49 @@ pub struct Identity<'a> {
     pub plan: &'a [Fold],
 }
 
-impl<'a> Identity<'a> {
-    pub fn is_folded(&self, index: usize) -> bool { match self.plan.get(index) { Some(fold) => fold.is_folded, None => false } }
+/// Whether the next label is folded, and the plan for the ones after it.
+pub fn next_fold<'a>(plan: &'a [Fold]) -> (bool, &'a [Fold])
+    ensures { (result.0 ≡ specs.identity.folds plan.now) × (result.1.now ≡ specs.identity.later plan.now) }
+{ match plan.split_first() { Some((fold, rest)) => (fold.is_folded, rest), None => (false, &[]) } }
 
+impl<'a> Identity<'a> {
     /// The bytes of text in the name and labels that aren't folded.
     pub fn text_len(&self) -> usize {
         let mut total = self.name.len();
-        let mut at = Position::start();
-        for index in 0..self.labels.bound() {
-            let Some((label, next)) = self.labels.next(at) else { break; };
+        let mut rest = self.labels;
+        let mut plan = self.plan;
+        for _ in 0..rest.bound() {
+            let Some((label, after)) = rest.next() else { break; };
+            let (is_folded, later) = next_fold(plan);
             total = total.saturating_add(label.key().len());
-            if !self.is_folded(index) { total = total.saturating_add(label.value().len()); }
-            at = next;
+            if !is_folded { total = total.saturating_add(label.value().len()); }
+            rest = after;
+            plan = later;
         }
         total
     }
 
-    pub fn matches(&self, symbols: &SymbolPool, labels: &[StoredLabel]) -> bool {
-        let mut at = Position::start();
-        for (index, label) in labels.iter().enumerate() {
-            let Some((mine, next)) = self.labels.next(at) else { return false; };
+    /// The pool has to count all of the labels, or a slot could have another text by now.
+    pub fn matches(&self, symbols: &SymbolPool, labels: &[StoredLabel]) -> bool
+        ensures {
+            ((i : ℕ) → specs.names.label_uses labels.now i ≤ specs.symbols.refs_at symbols.now i)
+              → specs.identity.Tells result (specs.names.tell_labels symbols.now labels.now) (specs.identity.want self.now.plan.now (specs.identity.stamped self.now.labels.peer.now self.now.labels.verified.now))
+        }
+    {
+        let mut rest = self.labels;
+        let mut plan = self.plan;
+        for label in labels {
+            let Some((mine, after)) = rest.next() else { return false; };
+            let (is_folded, later) = next_fold(plan);
             if !symbols.is(label.key, mine.key()) { return false; }
             match label.value {
-                LabelValue::Folded => if !self.is_folded(index) { return false; },
-                LabelValue::Exact(value) => if self.is_folded(index) || !symbols.is(value, mine.value()) { return false; },
+                LabelValue::Folded => if !is_folded { return false; },
+                LabelValue::Exact(value) => if is_folded || !symbols.is(value, mine.value()) { return false; },
             }
-            at = next;
+            rest = after;
+            plan = later;
         }
-        self.labels.next(at).is_none()
+        rest.next().is_none()
     }
 }
 
@@ -102,16 +117,6 @@ pub struct Stamped<'a> {
     pub verified: &'a [Label],
 }
 
-#[derive(Copy, Clone, Drop)]
-pub struct Position {
-    pub peer: usize,
-    pub verified: usize,
-}
-
-impl Position {
-    pub fn start() -> Position { Position { peer: 0, verified: 0 } }
-}
-
 impl<'a> Stamped<'a> {
     /// No walk takes more steps than this.
     pub fn bound(&self) -> usize { self.peer.len().saturating_add(self.verified.len()) }
@@ -119,48 +124,49 @@ impl<'a> Stamped<'a> {
     /// How many labels there are.
     pub fn len(&self) -> usize {
         let mut len = 0usize;
-        let mut at = Position::start();
+        let mut rest = *self;
         for _ in 0..self.bound() {
-            let Some((_, next)) = self.next(at) else { break; };
+            let Some((_, after)) = rest.next() else { break; };
             len = len.saturating_add(1);
-            at = next;
+            rest = after;
         }
         len
     }
 
-    pub fn next(&self, at: Position) -> Option<(&'a Label, Position)> {
-        let peer = self.peer.get(at.peer);
-        let verified = self.verified.get(at.verified);
-        let after_peer = Position { peer: at.peer.saturating_add(1), verified: at.verified };
-        let after_verified = Position { peer: at.peer, verified: at.verified.saturating_add(1) };
-        match (peer, verified) {
-            (Some(one), Some(two)) => {
+    /// The label with the least key, and the ones after it.
+    pub fn next(self) -> Option<(&'a Label, Stamped<'a>)>
+        ensures {
+            specs.identity.step self.peer.now self.verified.now
+              ≡ elim result [ None ↦ None | Some found ↦ Some (found.0.now, found.1.peer.now, found.1.verified.now) ]
+        }
+    {
+        match (self.peer.split_first(), self.verified.split_first()) {
+            (Some((one, peer)), Some((two, verified))) => {
                 if one.key() < two.key() {
-                    Some((one, after_peer))
+                    Some((one, Stamped { peer, ..self }))
                 } else if one.key() == two.key() {
-                    Some((two, Position { peer: after_peer.peer, verified: after_verified.verified }))
+                    Some((two, Stamped { peer, verified }))
                 } else {
-                    Some((two, after_verified))
+                    Some((two, Stamped { verified, ..self }))
                 }
             }
-            (Some(one), None) => Some((one, after_peer)),
-            (None, Some(two)) => Some((two, after_verified)),
+            (Some((one, peer)), None) => Some((one, Stamped { peer, ..self })),
+            (None, Some((two, verified))) => Some((two, Stamped { verified, ..self })),
             (None, None) => None,
         }
     }
 
     /// Compare two sets of peer labels under the same verified metadata.
     pub fn same_peer(&self, peer: &[Label]) -> bool {
-        let other = Stamped { peer, verified: self.verified };
-        let mut left = Position::start();
-        let mut right = left;
+        let mut left = *self;
+        let mut right = Stamped { peer, verified: self.verified };
         for _ in 0..self.bound() {
-            let Some((a, next_left)) = self.next(left) else { break; };
-            let Some((b, next_right)) = other.next(right) else { return false; };
+            let Some((a, after_left)) = left.next() else { break; };
+            let Some((b, after_right)) = right.next() else { return false; };
             if a.key() != b.key() || a.value() != b.value() { return false; }
-            left = next_left;
-            right = next_right;
+            left = after_left;
+            right = after_right;
         }
-        other.next(right).is_none()
+        right.next().is_none()
     }
 }

@@ -2,15 +2,87 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Slabs ⦃this_target : ThisTarget⦄ where
 from Rattle.metrics_ring.crate.needs use
-    slab-empty-returns-goal, slab-empty-returns-in_err-entry-goal, slab-empty-returns-in_err-value-goal, slab-fill-returns-goal, slab-fill-returns-then-is_some-goal, slab-impl-Slab-K-T-get-returns-in_err-get-goal, slab-impl-Slab-K-T-get_mut-returns-clause-updates-goal, slab-impl-Slab-K-T-get_mut-returns-in_err-get_mut-clause-found-goal, slab-impl-Slab-K-T-get_mut-returns-in_err-get_mut-clause-updates-goal, slab-impl-Slab-K-T-insert-returns-goal, slab-impl-Slab-K-T-join-returns-goal, slab-impl-Slab-K-T-link-returns-goal, slab-impl-Slab-K-T-part-returns-goal, slab-impl-Slab-K-T-remove-returns-goal, slab-impl-Slab-K-T-unlink-returns-goal, slab-set_chain-returns-goal, slab-set_newer-returns-goal, slab-set_next-returns-goal, slab-set_older-returns-goal, slab-set_previous-returns-goal, slab-unchain-returns-then-after-index-goal
+    slab-empty-returns-clause-links-goal, slab-empty-returns-goal, slab-empty-returns-in_err-entry-goal, slab-empty-returns-in_err-value-goal, slab-fill-returns-clause-links-goal, slab-fill-returns-goal, slab-fill-returns-then-is_some-goal, slab-impl-Slab-K-T-get-returns-in_err-get-goal, slab-impl-Slab-K-T-get_mut-returns-clause-updates-goal, slab-impl-Slab-K-T-get_mut-returns-in_err-get_mut-clause-found-goal, slab-impl-Slab-K-T-get_mut-returns-in_err-get_mut-clause-updates-goal, slab-impl-Slab-K-T-insert-returns-goal, slab-impl-Slab-K-T-join-returns-goal, slab-impl-Slab-K-T-part-returns-goal, slab-impl-Slab-K-T-remove-returns-goal, slab-set_chain-returns-goal, slab-set_newer-returns-goal, slab-set_next-returns-goal, slab-set_older-returns-goal, slab-set_previous-returns-goal, slab-unchain-returns-then-after-index-goal, slab-unlink-returns-else-get-goal
 from Rattle.metrics_ring.crate.proofs.Lend use got_none, got_one, is_none, lent_none, lent_one, set_same, vec_got, vec_none, vec_one, vec_past
 from Rattle.metrics_ring.crate.proofs.Slab use at_none, edit_kept, edit_length, edit_missing, edit_there, kept_refl, kept_put, kept_trans, append_put, by_edit, gives, kept_four, takes, lent_put, put_total, same_total, set_put, total_append
-from RattleGenerated.Prelude use None, Option, Some, refl, inl, inr, length, [], ℕ, ◌+◌, ◌++◌, ◌-◌, ◌≡◌, ◌∷◌
-from native.List use get_elem?-eq-none, set
+from RattleGenerated.Prelude use Err, List, None, Ok, Option, Result, Some, refl, inl, inr, length, [], ℕ, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌
+from Prim.Native.Nat use suc, zero
+from native.List use get_elem?, get_elem?-eq-none, set
 from native.Nat use le_refl
-from Rattle.metrics_ring.specs.Slab use at, edit, held, Kept, Put, Relinked
+from Rattle.metrics_ring.crate.proofs.Cells use cells_append, cells_at, cells_edit, cells_length, cells_set, entry_part, value_used
+from Rattle.metrics_ring.crate.proofs.Linked use after_finds, empties, first_finds, last_in, leads_to, linked_empty, linked_push, linked_remove, linked_reuse, linked_same, linked_touch, newer_of, older_of, passed
+from Rattle.metrics_ring.specs.Links use filled, nowhere
+from Rattle.metrics_ring.specs.Slab use at, cell_of, cells, edit, held, Kept, passed_by, Put, put_last, Relinked, shift
 from Rattle.metrics_ring.types use slab-Entry
 from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- What the order of use has to do with values, which is nothing
+
+pub kept_last : {T : Type 0} (i newest : ℕ) (old new : List (slab-Entry T)) → new ≡ put_last i newest old → Kept old new
+kept_last {T} i newest old new is =
+    let one = edit (λ (entry : slab-Entry T). record entry { older = newest }) i old in
+    let two = edit (λ (entry : slab-Entry T). record entry { newer = nowhere }) i one in
+    subst (Kept old) (sym is)
+      (kept_trans old two (put_last i newest old)
+        (kept_trans old one two (edit_kept (λ (entry : slab-Entry T). record entry { older = newest }) i old (λ _. refl)) (edit_kept (λ (entry : slab-Entry T). record entry { newer = nowhere }) i one (λ _. refl)))
+        (edit_kept (λ (entry : slab-Entry T). record entry { newer = i }) newest two (λ _. refl)))
+
+abbrev pub Passes : {T : Type 0} → ℕ → List (slab-Entry T) → List (slab-Entry T) → ℕ → ℕ → ℕ → ℕ → Type 0
+Passes i old new oldest oldest-2 newest newest-2 = elim (get_elem? old i) [
+    | None ↦ (new ≡ old) × (oldest-2 ≡ oldest) × (newest-2 ≡ newest)
+    | Some entry ↦ (new ≡ passed_by entry old) × (oldest-2 ≡ shift i entry.newer oldest) × (newest-2 ≡ shift i entry.older newest) ]
+
+pub kept_passed : {T : Type 0} (i : ℕ) (old new : List (slab-Entry T)) (oldest oldest-2 newest newest-2 : ℕ) → Passes i old new oldest oldest-2 newest newest-2 → Kept old new
+kept_passed {T} i old new oldest oldest-2 newest newest-2 passes = go (get_elem? old i) passes
+  where
+    go : (found : Option (slab-Entry T)) → elim found [
+        | None ↦ (new ≡ old) × (oldest-2 ≡ oldest) × (newest-2 ≡ newest)
+        | Some entry ↦ (new ≡ passed_by entry old) × (oldest-2 ≡ shift i entry.newer oldest) × (newest-2 ≡ shift i entry.older newest) ] → Kept old new
+    go None is = subst (Kept old) (sym is.0) (kept_refl old)
+    go (Some gone) is =
+        let one = edit (λ (entry : slab-Entry T). record entry { newer = gone.newer }) gone.older old in
+        subst (Kept old) (sym is.0)
+          (kept_trans old one (passed_by gone old) (edit_kept (λ (entry : slab-Entry T). record entry { newer = gone.newer }) gone.older old (λ _. refl))
+            (edit_kept (λ (entry : slab-Entry T). record entry { older = gone.older }) gone.newer one (λ _. refl)))
+
+pub cells_last : {T : Type 0} (i newest : ℕ) (entries : List (slab-Entry T)) → cells (put_last i newest entries) ≡ last_in i newest (cells entries)
+cells_last {T} i newest entries =
+    let one = edit (λ (entry : slab-Entry T). record entry { older = newest }) i entries in
+    let two = edit (λ (entry : slab-Entry T). record entry { newer = nowhere }) i one in
+    cells_edit (λ (entry : slab-Entry T). record entry { newer = i }) (λ cell. record cell { newer = i }) newest two (λ _. refl)
+      ∙ ap (edit (λ cell. record cell { newer = i }) newest)
+          (cells_edit (λ (entry : slab-Entry T). record entry { newer = nowhere }) (λ cell. record cell { newer = nowhere }) i one (λ _. refl)
+            ∙ ap (edit (λ cell. record cell { newer = nowhere }) i) (cells_edit (λ (entry : slab-Entry T). record entry { older = newest }) (λ cell. record cell { older = newest }) i entries (λ _. refl)))
+
+pub cells_passed : {T : Type 0} (gone : slab-Entry T) (entries : List (slab-Entry T)) → cells (passed_by gone entries) ≡ passed gone.older gone.newer (cells entries)
+cells_passed {T} gone entries =
+    let one = edit (λ (entry : slab-Entry T). record entry { newer = gone.newer }) gone.older entries in
+    cells_edit (λ (entry : slab-Entry T). record entry { older = gone.older }) (λ cell. record cell { older = gone.older }) gone.newer one (λ _. refl)
+      ∙ ap (edit (λ cell. record cell { older = gone.older }) gone.newer)
+          (cells_edit (λ (entry : slab-Entry T). record entry { newer = gone.newer }) (λ cell. record cell { newer = gone.newer }) gone.older entries (λ _. refl))
+
+at_none_there : {T : Type 0} (entries : List (slab-Entry T)) (i : ℕ) → get_elem? entries i ≡ None → length entries ≤ i
+at_none_there [] i is = omega
+at_none_there (_ ∷ entries) zero is = absurd (grind only is)
+at_none_there (_ ∷ entries) (suc i) is = omega (at_none_there entries i is)
+
+-- What `unlink` does, for a slot that is there.
+pub passes_there : {T : Type 0} (i : ℕ) (old new : List (slab-Entry T)) (oldest oldest-2 newest newest-2 : ℕ) → Passes i old new oldest oldest-2 newest newest-2 → i < length old
+    → (cells new ≡ passed (older_of (cells old) i) (newer_of (cells old) i) (cells old)) × (oldest-2 ≡ shift i (newer_of (cells old) i) oldest) × (newest-2 ≡ shift i (older_of (cells old) i) newest)
+passes_there {T} i old new oldest oldest-2 newest newest-2 passes there = go (get_elem? old i) refl passes
+  where
+    go : (found : Option (slab-Entry T)) → get_elem? old i ≡ found → elim found [
+        | None ↦ (new ≡ old) × (oldest-2 ≡ oldest) × (newest-2 ≡ newest)
+        | Some entry ↦ (new ≡ passed_by entry old) × (oldest-2 ≡ shift i entry.newer oldest) × (newest-2 ≡ shift i entry.older newest) ]
+        → (cells new ≡ passed (older_of (cells old) i) (newer_of (cells old) i) (cells old)) × (oldest-2 ≡ shift i (newer_of (cells old) i) oldest) × (newest-2 ≡ shift i (older_of (cells old) i) newest)
+    go None is _ = absurd (grind only (at_none_there old i is, there))
+    go (Some gone) is does =
+        let older : older_of (cells old) i ≡ gone.older = entry_part nowhere (λ cell. cell.older) old i gone is in
+        let newer : newer_of (cells old) i ≡ gone.newer = entry_part nowhere (λ cell. cell.newer) old i gone is in
+        ( ap cells does.0 ∙ cells_passed gone old ∙ ap (λ o. passed o gone.newer (cells old)) (sym older) ∙ ap (λ n. passed (older_of (cells old) i) n (cells old)) (sym newer)
+        , does.1 ∙ ap (λ n. shift i n oldest) (sym newer), does.2 ∙ ap (λ o. shift i o newest) (sym older) )
+
+-- ---- Each function
 
 pub slab-set_chain-returns {𝓁} : slab-set_chain-returns-goal {𝓁}
 slab-set_chain-returns generics known =
@@ -94,16 +166,16 @@ slab-unchain-returns-then-after-index generics known =
 
 pub slab-fill-returns-then-is_some {𝓁} : slab-fill-returns-then-is_some-goal {𝓁}
 slab-fill-returns-then-is_some generics known =
-    let lent = vec_one known.args.entries known.deref_mut.result known.get_mut-entry.result known.args.index known.in_ok-entry.field-0
-      known.deref_mut.ensures.before known.deref_mut.ensures.after known.get_mut-entry.ensures.value known.in_ok-entry.is in
-    lent.1 ∙ ap (set known.args.entries.old known.args.index) known.end-entry ∙ set_same known.args.entries.old known.args.index known.in_ok-entry.field-0.old lent.0
+    let lent = vec_one known.args.entries known.deref_mut.result known.get_mut-entry.result known.args.index known.in-Some.field-0
+      known.deref_mut.ensures.before known.deref_mut.ensures.after known.get_mut-entry.ensures.value known.in-Some.is in
+    (lent.1 ∙ ap (set known.args.entries.old known.args.index) known.end-entry ∙ set_same known.args.entries.old known.args.index known.in-Some.field-0.old lent.0, refl)
 
 pub slab-fill-returns {𝓁} : slab-fill-returns-goal {𝓁}
 slab-fill-returns generics known =
-    let lent = vec_one known.args.entries known.deref_mut.result known.get_mut-entry.result known.args.index known.in_ok-entry.field-0
-      known.deref_mut.ensures.before known.deref_mut.ensures.after known.get_mut-entry.ensures.value known.in_ok-entry.is in
-    let none = is_none known.in_ok-entry.field-0.old.value (sym known.is_some.ensures.value ∙ known.if-is_some.is) in
-    let put = lent_put known.args.entries.old known.args.entries.new known.args.index known.in_ok-entry.field-0.old known.in_ok-entry.field-0.new (Some known.args.value)
+    let lent = vec_one known.args.entries known.deref_mut.result known.get_mut-entry.result known.args.index known.in-Some.field-0
+      known.deref_mut.ensures.before known.deref_mut.ensures.after known.get_mut-entry.ensures.value known.in-Some.is in
+    let none = is_none known.in-Some.field-0.old.value (sym known.is_some.ensures.value ∙ known.if-is_some.is) in
+    let put = lent_put known.args.entries.old known.args.entries.new known.args.index known.in-Some.field-0.old known.in-Some.field-0.new (Some known.args.value)
       lent.0 lent.1 (ap (λ (entry : slab-Entry generics.T.Value). entry.value) known.end-entry) in
     (ap held lent.0 ∙ none, put.0, put.1)
 
@@ -148,21 +220,6 @@ slab-impl-Slab-K-T-part-returns generics known =
     let step_3 = by_edit (λ (entry : slab-Entry T). record entry { previous = known.in-Some.field-0.now.previous }) (known.in-Some.field-0.now.next) known.borrow-set_next-2.new known.borrow-set_previous-2.new known.set_previous-2.ensures.value (λ _. refl) in
     rw (known.end-self, known.fields_of-self.is) (kept_four known.fields_of-self.entries known.borrow-set_previous.new known.borrow-set_next.new known.borrow-set_next-2.new known.borrow-set_previous-2.new step_0 step_1 step_2 step_3, refl, refl, refl, refl)
 
-pub slab-impl-Slab-K-T-link-returns {𝓁} : slab-impl-Slab-K-T-link-returns-goal {𝓁}
-slab-impl-Slab-K-T-link-returns generics known =
-    let T = generics.T.Value in
-    let step_0 = by_edit (λ (entry : slab-Entry T). record entry { older = known.fields_of-self.newest }) (known.args.index) known.fields_of-self.entries known.borrow-set_older.new known.set_older.ensures.value (λ _. refl) in
-    let step_1 = by_edit (λ (entry : slab-Entry T). record entry { newer = 4294967295 }) (known.args.index) known.borrow-set_older.new known.borrow-set_newer.new known.set_newer.ensures.value (λ _. refl) in
-    let step_2 = by_edit (λ (entry : slab-Entry T). record entry { newer = known.args.index }) (known.fields_of-self.newest) known.borrow-set_newer.new known.borrow-set_newer-2.new known.set_newer-2.ensures.value (λ _. refl) in
-    rw (known.end-self, known.fields_of-self.is) (kept_trans known.fields_of-self.entries known.borrow-set_newer.new known.borrow-set_newer-2.new (kept_trans known.fields_of-self.entries known.borrow-set_older.new known.borrow-set_newer.new step_0 step_1) step_2, refl, refl, refl, refl)
-
-pub slab-impl-Slab-K-T-unlink-returns {𝓁} : slab-impl-Slab-K-T-unlink-returns-goal {𝓁}
-slab-impl-Slab-K-T-unlink-returns generics known =
-    let T = generics.T.Value in
-    let step_0 = by_edit (λ (entry : slab-Entry T). record entry { newer = known.in-Some.field-0.now.newer }) (known.in-Some.field-0.now.older) known.fields_of-self.entries known.borrow-set_newer.new known.set_newer.ensures.value (λ _. refl) in
-    let step_1 = by_edit (λ (entry : slab-Entry T). record entry { older = known.in-Some.field-0.now.older }) (known.in-Some.field-0.now.newer) known.borrow-set_newer.new known.borrow-set_older.new known.set_older.ensures.value (λ _. refl) in
-    rw (known.end-self, known.fields_of-self.is) (kept_trans known.fields_of-self.entries known.borrow-set_newer.new known.borrow-set_older.new step_0 step_1, refl, refl, refl, refl)
-
 pub slab-impl-Slab-K-T-get-returns-in_err-get {𝓁} : slab-impl-Slab-K-T-get-returns-in_err-get-goal {𝓁}
 slab-impl-Slab-K-T-get-returns-in_err-get generics known =
     rw known.fields_of-self.is
@@ -199,15 +256,15 @@ slab-impl-Slab-K-T-insert-returns generics known =
       let room = known.if-is_full.is in let bound = known.ranges-fields_of-self.self-capacity in grind only (known.saturating_add-len.ensures.value, full, room, bound, old.is) in
     let put : (at old.entries step.index ≡ None) × Put step.index (Some known.args.value) old.entries step.self-entries = elim step.branch [
       | inl way ↦
-        let filled = subst (λ (result : Option ℕ). elim result [ None ↦ way.borrow-fill.new ≡ old.entries | Some _ ↦ (at old.entries old.free ≡ None) × Put old.free (Some known.args.value) old.entries way.borrow-fill.new × (length way.borrow-fill.new ≡ length old.entries) ])
+        let filled = subst (λ (result : Result ℕ (Option T)). elim result [ Err back ↦ (way.borrow-fill.new ≡ old.entries) × (back ≡ Some known.args.value) | Ok _ ↦ (at old.entries old.free ≡ None) × Put old.free (Some known.args.value) old.entries way.borrow-fill.new × (length way.borrow-fill.new ≡ length old.entries) ])
           way.in_ok-free.is way.fill-free.ensures.value in
         rw (way.self-entries-is, way.index-is) (filled.0, filled.1)
       | inr way ↦ 
-        let at_end : way.in_ok-index.field-0 ≡ length old.entries = grind only (way.in_ok-index.is, way.ok-index.ensures.value, way.try_from.ensures.value, way.len.ensures.value) in
-        let pushed : way.borrow-try_push.new ≡ old.entries ++ (record { tag = known.args.tag; generation = 0; chain = known.in_ok-chain.field-0.now; older = 4294967295; newer = 4294967295; next = 4294967295; previous = 4294967295; value = Some known.args.value } ∷ []) =
+        let at_end : way.in-Ok.field-0 ≡ length old.entries = grind only (way.in-Ok.is, way.try_from-index.ensures.value, way.len.ensures.value) in
+        let pushed : way.borrow-try_push.new ≡ old.entries ++ (record { tag = known.args.tag; generation = 0; chain = known.in-Some.field-0.now; older = 4294967295; newer = 4294967295; next = 4294967295; previous = 4294967295; value = Some known.args.value } ∷ []) =
           elim way.try_push.ensures.value [
             | inl done ↦ done.1
-            | inr failed ↦ absurd (grind only (failed.0, way.ok.ensures.value, way.in_ok-ok.is))
+            | inr failed ↦ absurd (grind only (failed.0, way.in-Ok-try_push.is))
           ] in
         rw (way.self-entries-is, way.index-is, at_end, pushed)
           (at_none old.entries (length old.entries) (le_refl _), append_put old.entries _)
@@ -215,25 +272,49 @@ slab-impl-Slab-K-T-insert-returns generics known =
     rw (known.end-self, old.is, known.at.ensures.value) 
       (takes (record { heads = old.heads; entries = old.entries; capacity = old.capacity; len = old.len; free = old.free; oldest = old.oldest; newest = old.newest })
         (record { heads = known.borrow-deref_mut.new; entries = step.self-entries; capacity = old.capacity; len = known.saturating_add-len.result; free = step.self-free; oldest = old.oldest; newest = old.newest })
-        known.borrow-link.new step.index known.args.value put.0 put.1 refl len known.link.ensures.value)
+        (record { heads = known.borrow-deref_mut.new; entries = known.borrow-link.new; capacity = old.capacity; len = known.saturating_add-len.result; free = step.self-free; oldest = known.borrow-link-2.new; newest = known.borrow-link-3.new })
+        step.index known.args.value put.0 put.1 refl len (kept_last step.index old.newest step.self-entries known.borrow-link.new known.link.ensures.value, refl, refl, refl, refl))
 
 pub slab-impl-Slab-K-T-remove-returns {𝓁} : slab-impl-Slab-K-T-remove-returns-goal {𝓁}
 slab-impl-Slab-K-T-remove-returns generics known =
     let T = generics.T.Value in
     let old = known.fields_of-self in
-    let mid = known.fields_of-self-2 in
     let step = known.if-at-index in
     let taken = subst (λ (result : Option (T × ℕ × ℕ)). elim result [
         | None ↦ (known.borrow-empty.new ≡ old.entries) × (at old.entries known.args.slot.index ≡ None)
         | Some taken ↦ (at old.entries known.args.slot.index ≡ Some taken.0) × Put known.args.slot.index None old.entries known.borrow-empty.new × (length known.borrow-empty.new ≡ length old.entries)
       ]) known.in_ok-value.is known.empty-value.ensures.value in
-    let unlinked = subst (Relinked (record { heads = old.heads; entries = known.borrow-empty.new; capacity = old.capacity; len = old.len; free = old.free; oldest = old.oldest; newest = old.newest }))
-      mid.is known.unlink.ensures.value in
-    let chained : Kept mid.entries step.self-entries = elim step.branch [
-      | inl way ↦ rw way.self-entries-is (kept_refl mid.entries)
+    let unlinked = kept_passed known.args.slot.index known.borrow-empty.new known.borrow-unlink.new old.oldest known.borrow-unlink-2.new old.newest known.borrow-unlink-3.new known.unlink.ensures.value in
+    let chained : Kept known.borrow-unlink.new step.self-entries = elim step.branch [
+      | inl way ↦ rw way.self-entries-is (kept_refl known.borrow-unlink.new)
       | inr way ↦ rw way.self-entries-is way.unchain.ensures.value
     ] in
-    let freed = by_edit (λ (entry : slab-Entry T). record entry { chain = mid.free }) known.args.slot.index step.self-entries known.borrow-set_chain.new known.set_chain.ensures.value (λ _. refl) in
-    let links = kept_trans known.borrow-empty.new step.self-entries known.borrow-set_chain.new (kept_trans known.borrow-empty.new mid.entries step.self-entries unlinked.0 chained) freed in
-    rw (known.end-self, old.is) (taken.0, kept_put known.args.slot.index None old.entries known.borrow-empty.new known.borrow-set_chain.new taken.1 links, unlinked.2,
-      known.saturating_sub-len.ensures.value ∙ ap (λ n. n - 1) unlinked.3)
+    let freed = by_edit (λ (entry : slab-Entry T). record entry { chain = old.free }) known.args.slot.index step.self-entries known.borrow-set_chain.new known.set_chain.ensures.value (λ _. refl) in
+    let links = kept_trans known.borrow-empty.new step.self-entries known.borrow-set_chain.new (kept_trans known.borrow-empty.new known.borrow-unlink.new step.self-entries unlinked chained) freed in
+    rw (known.end-self, old.is) (taken.0, kept_put known.args.slot.index None old.entries known.borrow-empty.new known.borrow-set_chain.new taken.1 links, refl, known.saturating_sub-len.ensures.value)
+
+pub slab-unlink-returns-else-get {𝓁} : slab-unlink-returns-else-get-goal {𝓁}
+slab-unlink-returns-else-get generics known =
+    let past = vec_past known.args.entries.old known.deref.result.now known.get-entry.result known.args.index known.deref.ensures.value known.get-entry.ensures.value known.in-None.is in
+    subst (λ found. elim found [
+        | None ↦ (known.args.entries.new ≡ known.args.entries.old) × (known.args.oldest.new ≡ known.args.oldest.old) × (known.args.newest.new ≡ known.args.newest.old)
+        | Some entry ↦ (known.args.entries.new ≡ passed_by entry known.args.entries.old) × (known.args.oldest.new ≡ shift known.args.index entry.newer known.args.oldest.old)
+            × (known.args.newest.new ≡ shift known.args.index entry.older known.args.newest.old) ])
+      (sym (get_elem?-eq-none known.args.entries.old past)) (known.end-entries, known.end-oldest, known.end-newest)
+
+pub slab-fill-returns-clause-links {𝓁} : slab-fill-returns-clause-links-goal {𝓁}
+slab-fill-returns-clause-links generics known = λ next is.
+    let lent = vec_one known.args.entries known.deref_mut.result known.get_mut-entry.result known.args.index known.in-Some.field-0
+      known.deref_mut.ensures.before known.deref_mut.ensures.after known.get_mut-entry.ensures.value known.in-Some.is in
+    ( grind (is, entry_part nowhere (λ cell. cell.chain) known.args.entries.old known.args.index known.in-Some.field-0.old lent.0)
+    , ap cells lent.1 ∙ cells_set known.args.entries.old known.args.index known.in-Some.field-0.old known.in-Some.field-0.new lent.0 (filled known.args.tag known.args.chain) (ap cell_of known.end-entry) )
+
+pub slab-empty-returns-clause-links {𝓁} : slab-empty-returns-clause-links-goal {𝓁}
+slab-empty-returns-clause-links generics known = λ taken is.
+    let lent = vec_one known.args.entries known.deref_mut.result known.get_mut-entry.result known.args.index known.in_ok-entry.field-0
+      known.deref_mut.ensures.before known.deref_mut.ensures.after known.get_mut-entry.ensures.value known.in_ok-entry.is in
+    let entry = known.in_ok-entry.field-0 in
+    ( grind (is, entry_part nowhere (λ cell. cell.tag) known.args.entries.old known.args.index entry.old lent.0)
+    , grind (is, entry_part nowhere (λ cell. cell.chain) known.args.entries.old known.args.index entry.old lent.0)
+    , ap cells lent.1 ∙ cells_set known.args.entries.old known.args.index entry.old entry.new lent.0 empties
+        (ap cell_of (known.end-entry ∙ ap (λ value. record entry.old { generation = known.wrapping_add-generation.result; value = value }) known.take-value.ensures.unnamed-2)) )

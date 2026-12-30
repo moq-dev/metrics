@@ -1,0 +1,78 @@
+-- What tells one series from another, as text: the slots of the pool and of the prefixes are only where it is kept.
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], ℕ, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌, ◌∷◌
+use Rattle.metrics_ring.types as types
+from Rattle.metrics_ring.types use identity-LabelValue, identity-SeriesClass, identity-StoredLabel, prefix-Prefix, series-StreamKind, symbol-Sym
+from Rattle.metrics_ring.specs.Series use Series
+from Rattle.metrics_ring.specs.Slab use at, total
+from Rattle.metrics_ring.specs.Symbols use Kept, once, Pool, refs_at, text_at
+from Rattle.metrics_ring.specs.Tables use Table
+
+abbrev pub Text : Type 0
+Text = List ℕ
+
+-- A value that isn't there was folded.
+pub record Named : Type 0 where
+  pub key : Option Text
+  pub value : Option (Option Text)
+
+pub record Told : Type 0 where
+  pub scope : Option Text
+  pub name : Option Text
+  pub labels : List Named
+  pub kind : series-StreamKind
+  pub class : identity-SeriesClass
+
+abbrev pub Prefixes : Type 0
+Prefixes = Table prefix-Prefix
+
+abbrev pub scope_at : Prefixes → ℕ → Option Text
+scope_at prefixes i = elim (at prefixes.entries i) [ Some prefix ↦ Some prefix.scope | None ↦ None ]
+
+abbrev pub tell_value : Pool → identity-LabelValue → Option (Option Text)
+tell_value pool (types.identity-LabelValue.Exact value) = Some (text_at pool value.field-0)
+tell_value pool types.identity-LabelValue.Folded = None
+
+abbrev pub tell_labels : Pool → List identity-StoredLabel → List Named
+tell_labels pool [] = []
+tell_labels pool (label ∷ labels) = record { key = text_at pool label.key.field-0; value = tell_value pool label.value } ∷ tell_labels pool labels
+
+abbrev pub tell : Prefixes → Pool → Series → Told
+tell prefixes pool series = record {
+  scope = scope_at prefixes series.node.index; name = text_at pool series.name.field-0; labels = tell_labels pool series.labels;
+  kind = series.kind; class = series.class }
+
+abbrev pub tell_of : Prefixes → Pool → Option Series → Option Told
+tell_of prefixes pool None = None
+tell_of prefixes pool (Some series) = Some (tell prefixes pool series)
+
+-- ---- How often a series refers to each text
+
+abbrev pub value_uses : identity-LabelValue → ℕ → ℕ
+value_uses (types.identity-LabelValue.Exact value) i = once value.field-0 i
+value_uses types.identity-LabelValue.Folded i = 0
+
+abbrev pub label_uses : List identity-StoredLabel → ℕ → ℕ
+label_uses [] i = 0
+label_uses (label ∷ labels) i = once label.key.field-0 i + value_uses label.value i + label_uses labels i
+
+abbrev pub series_uses : ℕ → Series → ℕ
+series_uses i series = once series.name.field-0 i + label_uses series.labels i
+
+abbrev pub uses : Table Series → Table Series → ℕ → ℕ
+uses exact overflow i = total (series_uses i) exact.entries + total (series_uses i) overflow.entries
+
+-- The pool knows of every reference that a series has.
+abbrev pub Backed : Table Series → Table Series → Pool → Type 0
+Backed exact overflow pool = (i : ℕ) → uses exact overflow i ≤ refs_at pool i
+
+abbrev pub held_uses : List symbol-Sym → ℕ → ℕ
+held_uses [] i = 0
+held_uses (sym ∷ held) i = once sym.field-0 i + held_uses held i
+
+-- What a list of labels has more refers to texts that the pool counts.
+abbrev pub Adds : Pool → List identity-StoredLabel → Pool → List identity-StoredLabel → Type 0
+Adds old labels new labels-2 = ((i : ℕ) → refs_at new i + label_uses labels i ≡ refs_at old i + label_uses labels-2 i) × Kept old new × ((i : ℕ) → refs_at old i ≤ refs_at new i)
+
+-- As many references went.
+abbrev pub Gives : (ℕ → ℕ) → Pool → Pool → Type 0
+Gives less old new = ((i : ℕ) → refs_at new i ≡ refs_at old i - less i) × Kept old new

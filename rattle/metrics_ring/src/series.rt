@@ -1,5 +1,7 @@
 //! One series: its identity, its total, what its last snapshot was, and the ring of its recent points.
 
+ghost { from native.List use get_elem? };
+
 use metrics_wire::model::{CounterValue, ExpHistogram, GaugeValue, NonNegativeFinite, SamplePoint, SamplePointValue, SeriesKind};
 use metrics_sketch::SketchError;
 use crate::adapter;
@@ -31,7 +33,9 @@ pub enum StreamKind {
 
 impl StreamKind {
     /// The ring identity component for a typed wire kind.
-    pub fn from_series_kind(kind: SeriesKind) -> Option<StreamKind> {
+    pub fn from_series_kind(kind: SeriesKind) -> Option<StreamKind>
+        ensures { result ≡ specs.series.stream_kind kind }
+    {
         match kind {
             SeriesKind::DeltaCounterInt { .. } => Some(StreamKind::DeltaInteger),
             SeriesKind::DeltaCounterFloat { .. } => Some(StreamKind::DeltaFloat),
@@ -46,7 +50,9 @@ impl StreamKind {
     }
 
     /// Nothing for an end marker, which fits every kind.
-    pub fn of(value: SamplePointValue<'_>, kind: SeriesKind) -> Option<StreamKind> {
+    pub fn of(value: SamplePointValue<'_>, kind: SeriesKind) -> Option<StreamKind>
+        ensures { (out : _) → result ≡ Some out → specs.series.stream_kind kind ≡ Some out }
+    {
         if matches!(value, SamplePointValue::EndOfSeries) { return None; }
         Self::from_series_kind(kind)
     }
@@ -60,7 +66,9 @@ impl StreamKind {
         ensures { result ≡ specs.series.cumulative self.now }
     { match self { StreamKind::CumulativeInteger | StreamKind::CumulativeFloat | StreamKind::CumulativeHistogram => true, _ => false } }
 
-    pub fn is_histogram(&self) -> bool {
+    pub fn is_histogram(&self) -> bool
+        ensures { result ≡ specs.series.histogrammed self.now }
+    {
         match self { StreamKind::DeltaHistogram | StreamKind::CumulativeHistogram => true, _ => false }
     }
 }
@@ -154,12 +162,14 @@ pub struct Series {
     pub identity_bytes: u64,
     pub ring_bytes: u64,
     pub heap_bytes: u64,
+    ghost paired: { specs.series.Paired kind points histograms },
 }
 
 /// Each tenant reserves this for its catch-alls, so an overflow series starts with a single point.
-pub fn first_capacity(limits: &Limits, is_overflow: bool) -> usize {
-    if is_overflow { 1 } else { FIRST_POINTS.min(limits.of.max_points_per_series as usize) }
-}
+/// No limit is zero, so the `max` changes nothing.
+pub fn first_capacity(limits: &Limits, is_overflow: bool) -> usize
+    ensures { 0 < result }
+{ if is_overflow { 1 } else { FIRST_POINTS.min(limits.of.max_points_per_series as usize).max(1) } }
 
 pub fn ring_bytes(capacity: usize, has_histograms: bool) -> u64 {
     let histograms = if has_histograms { Ring::<Option<ExpHistogram>>::bytes(capacity) } else { 0 };
@@ -221,7 +231,9 @@ const STEP_SCAN: usize = 8;
 
 impl Series {
     pub fn new(node: PrefixSlot, class: SeriesClass, name: Sym, labels: Vec<StoredLabel>, kind: StreamKind, now_ms: u64, points: Ring<Point>, histograms: Ring<Option<ExpHistogram>>) -> Series
-        ensures { specs.series.whole result.state.total ≡ 0 }
+        requires { specs.series.Paired kind points histograms }
+        ensures { (specs.series.whole result.state.total ≡ 0) × (result.histograms ≡ histograms) }
+        ensures identity { (result.node ≡ node) × (result.class ≡ class) × (result.name ≡ name) × (result.labels ≡ labels) × (result.kind ≡ kind) }
     {
         let total = match kind {
             StreamKind::DeltaFloat | StreamKind::CumulativeFloat => CounterValue::Float(NonNegativeFinite::zero()),
@@ -257,20 +269,38 @@ impl Series {
         ensures rest { self.new ≡ record self.old { heap_bytes = self.new.heap_bytes } }
     { self.heap_bytes = self.heap_bytes.saturating_add(budget.restore(bytes)); }
 
+    /// Notes a change that is done. One that the journal has no memory for is taken back at once.
+    fn note(&mut self, store: &mut Store<'_>, op: Op) -> Result<(), Refusal>
+        requires { specs.series.Paid self.old store.old.budget.old }
+        ensures noted { result ≡ Ok tt → (self.new ≡ self.old) × (store.new.budget.old ≡ store.old.budget.old) × (store.new.log.old.ops ≡ store.old.log.old.ops ++ [ op ]) }
+        ensures lost {
+            (refusal : _) → result ≡ Err refusal → specs.series.Reverts self.old self.new store.old.budget.old store.new.budget.old
+              × specs.series.SameStock (specs.series.undone op self.old) self.new × (self.new.state ≡ (specs.series.undone op self.old).state) × (store.new.log.old ≡ store.old.log.old)
+        }
+        ensures store { specs.series.SameStore store.old store.new }
+    {
+        match store.log.add(op) {
+            Ok(()) => Ok(()),
+            Err(op) => { self.undo(store.budget, op); Err(Refusal::Allocation) }
+        }
+    }
+
     fn pop(&mut self, store: &mut Store<'_>) -> Result<(), Refusal>
         requires { specs.series.Paid self.old store.old.budget.old }
         ensures { specs.series.Moves self.old self.new store.old store.new }
+        ensures sheds { specs.series.Sheds self.old self.new }
+        ensures room { result ≡ Ok tt → (length self.new.points.items ≡ length self.old.points.items - 1) × (self.new.points.capacity ≡ self.old.points.capacity) }
     {
         store.log.reserve(1)?;
         let Some(point) = self.points.pop() else { return Ok(()); };
         let histogram = self.histograms.pop();
         let bytes = match &histogram { Some(histogram) => adapter::heap_of(histogram), None => 0 };
         self.free(store.budget, bytes);
+        self.note(store, Op::Popped(store.id, point, histogram))?;
         count(&mut store.stats.evicted_points);
         let is_missed = point.kind != PointKind::EndOfSeries && point.timestamp_ms.saturating_add(store.limits.window_ms) >= store.now_ms;
         if is_missed && self.state.evicted_ms.map_or(true, |last| point.timestamp_ms > last) { self.state.evicted_ms = Some(point.timestamp_ms); }
         if point.cursor > store.flushed { count(&mut store.stats.unflushed_points); }
-        store.log.note(Op::Popped(store.id, point, histogram));
         Ok(())
     }
 
@@ -278,6 +308,8 @@ impl Series {
     fn grow(&mut self, store: &mut Store<'_>) -> Result<(), Refusal>
         requires { specs.series.Paid self.old store.old.budget.old }
         ensures { specs.series.Moves self.old self.new store.old store.new }
+        ensures sheds { specs.series.Sheds self.old self.new }
+        ensures room { (self.new.points.items ≡ self.old.points.items) × (self.old.points.capacity ≤ self.new.points.capacity) }
     {
         let capacity = self.points.capacity().saturating_mul(2).min(store.limits.max_points_per_series as usize);
         let bytes = ring_bytes(capacity, self.kind.is_histogram());
@@ -289,15 +321,16 @@ impl Series {
         let points = self.points.rehouse(points);
         let histograms = self.histograms.rehouse(histograms);
         store.budget.refund(self.ring_bytes);
-        store.log.note(Op::Grown(store.id, points, histograms, self.ring_bytes));
+        let before = self.ring_bytes;
         self.ring_bytes = bytes;
-        Ok(())
+        self.note(store, Op::Grown(store.id, points, histograms, before))
     }
 
     /// Evicts this series' own oldest points until the bytes fit. Beyond the headroom it gives up no more than it takes.
     fn make_room(&mut self, store: &mut Store<'_>, bytes: u64) -> Result<(), Refusal>
         requires { specs.series.Paid self.old store.old.budget.old }
         ensures { specs.series.Moves self.old self.new store.old store.new }
+        ensures sheds { specs.series.Sheds self.old self.new }
     {
         let snapshot = adapter::heap_of(&self.last_histogram);
         if bytes > store.budget.left().saturating_add(self.heap_bytes.saturating_sub(snapshot)) { return Err(store.full(bytes)); }
@@ -316,6 +349,8 @@ impl Series {
     fn make_way(&mut self, store: &mut Store<'_>, bytes: u64) -> Result<(), Refusal>
         requires { specs.series.Paid self.old store.old.budget.old }
         ensures { specs.series.Moves self.old self.new store.old store.new }
+        ensures sheds { specs.series.Sheds self.old self.new }
+        ensures room { result ≡ Ok tt → length self.new.points.items < self.new.points.capacity }
     {
         for _ in 0..self.points.len() {
             let Some(point) = self.points.get(0) else { break; };
@@ -325,29 +360,32 @@ impl Series {
         self.make_room(store, bytes)?;
         if self.points.is_full() { self.grow(store)?; }
         if self.points.is_full() { self.pop(store)?; }
-        store.log.reserve(1)
+        Ok(())
     }
 
     /// Stores a point, for which old ones may have to go.
     fn append(&mut self, store: &mut Store<'_>, timestamp_ms: u64, start_ms: Option<u64>, kind: PointKind, value: PointValue, buckets: Option<ExpHistogram>) -> Result<(), Refusal>
         requires { specs.series.Paid self.old store.old.budget.old }
         ensures { specs.series.Moves self.old self.new store.old store.new }
+        ensures added { result ≡ Ok tt → specs.series.histogrammed self.old.kind ≡ true → specs.series.Stocks buckets self.old self.new }
+        ensures ended { buckets ≡ None → specs.series.Sheds self.old self.new }
     {
         let heap = adapter::heap_of(&buckets);
         self.make_way(store, heap)?;
+        store.log.reserve(1)?;
         if !store.budget.charge(heap) { return Err(store.full(heap)); }
         self.heap_bytes = self.heap_bytes.saturating_add(heap);
         if self.kind.is_histogram() { self.histograms.push(buckets); }
         self.points.push(Point { timestamp_ms, cursor: store.cursor, start_ms, kind, value });
         let delta = IngestDelta::Point { series: store.key, cursor: store.cursor, timestamp_ms, start_ms, kind, value };
-        store.log.note(Op::Pushed(store.id, delta));
-        Ok(())
+        self.note(store, Op::Pushed(store.id, delta))
     }
 
     /// Adds to a recent point of the same step that no block writer has read. `false` if there is none.
     fn join(&mut self, store: &mut Store<'_>, timestamp_ms: u64, value: PointValue, buckets: Option<&ExpHistogram>) -> Result<bool, Refusal>
         requires { specs.series.Paid self.old store.old.budget.old }
         ensures { specs.series.Moves self.old self.new store.old store.new }
+        ensures merged { (is_joined : _) → result ≡ Ok is_joined → specs.series.Joins is_joined value (elim buckets [ Some value ↦ Some value.now | None ↦ None ]) self.old self.new }
     {
         let step = timestamp_ms.checked_div(store.limits.overflow_step_ms);
         for back in 1..STEP_SCAN {
@@ -373,17 +411,23 @@ impl Series {
 
     fn join_value(&mut self, store: &mut Store<'_>, index: usize, before: PointValue, after: PointValue, delta: IngestDelta) -> Result<bool, Refusal>
         requires { specs.series.Paid self.old store.old.budget.old }
+        requires at { specs.series.Values index before self.old }
         ensures { specs.series.Moves self.old self.new store.old store.new }
+        ensures same { result ≡ Ok true → self.new.histograms ≡ self.old.histograms }
+        ensures done { result ≡ Ok false → ⊥ }
     {
         store.log.reserve(1)?;
         self.set_value(index, after);
-        store.log.note(Op::Joined(store.id, index, before, None, delta));
+        self.note(store, Op::Joined(store.id, index, before, None, delta))?;
         Ok(true)
     }
 
     fn join_buckets(&mut self, store: &mut Store<'_>, index: usize, buckets: &ExpHistogram, delta: IngestDelta) -> Result<bool, Refusal>
         requires { specs.series.Paid self.old store.old.budget.old }
+        requires at { specs.series.Values index types.series-PointValue.Histogram self.old }
         ensures { specs.series.Moves self.old self.new store.old store.new }
+        ensures merged { result ≡ Ok true → specs.series.Merges buckets.now self.old self.new }
+        ensures same { result ≡ Ok false → self.new.histograms ≡ self.old.histograms }
     {
         let Some(Some(old)) = self.histograms.get(index) else { return Ok(false); };
         let mut both = adapter::copy(old).map_err(|error| refusal_of(error))?;
@@ -399,18 +443,21 @@ impl Series {
         self.free(store.budget, before);
         self.regain(store.budget, after);
         let old = self.set_buckets(index, Some(both));
-        store.log.note(Op::Joined(store.id, index, PointValue::Histogram, old, delta));
+        self.note(store, Op::Joined(store.id, index, PointValue::Histogram, old, delta))?;
         Ok(true)
     }
 
     fn set_value(&mut self, index: usize, value: PointValue)
-        ensures { self.new ≡ record self.old { points = self.new.points } }
-        ensures slots { length self.new.points.slots ≡ length self.old.points.slots }
+        ensures { self.new ≡ record self.old { points = specs.series.revalued index value self.old.points } }
     { if let Some(point) = self.points.get_mut(index) { point.value = value; } }
 
     fn set_buckets(&mut self, index: usize, buckets: Option<ExpHistogram>) -> Option<ExpHistogram>
-        ensures { self.new ≡ record self.old { histograms = self.new.histograms } }
-        ensures slots { length self.new.histograms.slots ≡ length self.old.histograms.slots }
+        ensures {
+            elim (get_elem? self.old.histograms.items index) [
+              | Some before ↦ (result ≡ before) × (self.new ≡ record self.old { histograms = specs.ring.written index buckets self.old.histograms })
+              | None ↦ (result ≡ None) × (self.new ≡ self.old)
+            ]
+        }
     {
         match self.histograms.get_mut(index) { Some(place) => std::mem::replace(place, buckets), None => None }
     }
@@ -423,7 +470,9 @@ impl Series {
     }
 
     /// When it ended, unless it went on since.
-    pub fn over_ms(&self) -> Option<u64> { self.state.ended_ms.filter(|ended| self.state.last_ms.map_or(true, |last| last <= *ended)) }
+    pub fn over_ms(&self) -> Option<u64>
+        ensures { result ≢ None → specs.ledger.Over self.now.state }
+    { self.state.ended_ms.filter(|ended| self.state.last_ms.map_or(true, |last| last <= *ended)) }
 
     /// Whether a series whose order matters is already past this time.
     fn is_past(&self, timestamp_ms: u64) -> bool {
@@ -433,7 +482,9 @@ impl Series {
     /// Joins the point of its step in an overflow series, or appends one.
     fn store_delta(&mut self, store: &mut Store<'_>, timestamp_ms: u64, value: PointValue, buckets: Option<&ExpHistogram>) -> Result<(), Refusal>
         requires { specs.series.Paid self.old store.old.budget.old }
+        requires whole { buckets ≢ None → value ≡ types.series-PointValue.Histogram }
         ensures { specs.series.Moves self.old self.new store.old store.new }
+        ensures added { result ≡ Ok tt → specs.series.histogrammed self.old.kind ≡ true → specs.series.Adds (specs.series.instead value (elim buckets [ Some value ↦ Some value.now | None ↦ None ])) self.old self.new }
     {
         if self.class != SeriesClass::Exact { if self.join(store, timestamp_ms, value, buckets)? { return Ok(()); } }
         let owned = match buckets { Some(buckets) => Some(adapter::copy(buckets).map_err(|error| refusal_of(error))?), None => None };
@@ -444,7 +495,7 @@ impl Series {
     pub fn take(&mut self, store: &mut Store<'_>, point: SamplePoint<'_>, change: Change) -> Result<(), Refusal>
         requires { specs.series.Paid self.old store.old.budget.old }
         ensures { specs.series.Alters self.old self.new store.old store.new }
-        ensures counts { result ≡ Ok tt → specs.series.Counts change (specs.series.counted_point point) self.old self.new }
+        ensures counts { result ≡ Ok tt → specs.series.Does change point self.old self.new }
     {
         let (at, start_ms) = (point.timestamp_ms(), point.start_ms());
         match change {
@@ -465,6 +516,7 @@ impl Series {
         requires { specs.series.Paid self.old store.old.budget.old }
         ensures { specs.series.Alters self.old self.new store.old store.new }
         ensures added { result ≡ Ok tt → specs.series.whole self.new.state.total ≡ specs.series.whole self.old.state.total + specs.series.amount sample }
+        ensures buckets { result ≡ Ok tt → specs.series.histogrammed self.old.kind ≡ true → specs.series.Adds (specs.series.buckets_of sample) self.old self.new }
         ensures refused { (refusal : _) → result ≡ Err refusal → specs.series.SameNumbers self.old.state self.new.state }
     {
         let (value, increase, buckets) = match sample {
@@ -484,6 +536,7 @@ impl Series {
         ensures { specs.series.Alters self.old self.new store.old store.new }
         ensures total { self.new.state.total ≡ self.old.state.total }
         ensures refused { (refusal : _) → result ≡ Err refusal → specs.series.SameNumbers self.old.state self.new.state }
+        ensures sheds { specs.series.Sheds self.old self.new }
     {
         if self.is_past(timestamp_ms) { return Err(Refusal::Late); }
         self.append(store, timestamp_ms, None, PointKind::Gauge, PointValue::Gauge(value), None)?;
@@ -496,6 +549,7 @@ impl Series {
         ensures { specs.series.Alters self.old self.new store.old store.new }
         ensures total { self.new.state.total ≡ self.old.state.total }
         ensures refused { (refusal : _) → result ≡ Err refusal → specs.series.SameNumbers self.old.state self.new.state }
+        ensures sheds { specs.series.Sheds self.old self.new }
     {
         if self.is_past(timestamp_ms) { return Err(Refusal::Late); }
         if start_ms.map_or(false, |start| start > timestamp_ms) { return Err(Refusal::Range); }
@@ -637,8 +691,7 @@ impl Series {
         self.heap_bytes = self.heap_bytes.saturating_add(heap);
         let before = std::mem::replace(&mut self.last_histogram, Some(snapshot));
         self.free(store.budget, adapter::heap_of(&before));
-        store.log.note(Op::Snapshot(store.id, before));
-        Ok(())
+        self.note(store, Op::Snapshot(store.id, before))
     }
 
     fn observe_histogram(&mut self, store: &mut Store<'_>, timestamp_ms: u64, start_ms: Option<u64>, is_new: bool, value: &ExpHistogram) -> Result<(), Refusal>
@@ -675,8 +728,7 @@ impl Series {
     pub fn undo(&mut self, budget: &mut Budget, op: Op)
         requires { specs.series.Paid self.old budget.old }
         ensures { specs.series.Reverts self.old self.new budget.old budget.new }
-        ensures numbers { (id : _) → (state : _) → op ≡ types.journal-Op.State id state → self.new.state ≡ state }
-        ensures neutral { specs.series.Neutral op → self.new.state ≡ self.old.state }
+        ensures back { specs.series.SameStock (specs.series.undone op self.old) self.new × (self.new.state ≡ (specs.series.undone op self.old).state) }
     {
         match op {
             Op::State(_, state) => self.state = state,
@@ -693,6 +745,7 @@ impl Series {
         requires { specs.series.Paid self.old budget.old }
         ensures { specs.series.Reverts self.old self.new budget.old budget.new }
         ensures state { self.new.state ≡ self.old.state }
+        ensures back { (id : _) → specs.series.SameStock (specs.series.undone (types.journal-Op.Snapshot id before) self.old) self.new }
     {
         let bytes = adapter::heap_of(&self.last_histogram);
         self.free(budget, bytes);
@@ -704,6 +757,7 @@ impl Series {
         requires { specs.series.Paid self.old budget.old }
         ensures { specs.series.Reverts self.old self.new budget.old budget.new }
         ensures state { self.new.state ≡ self.old.state }
+        ensures back { (id : _) → (delta : _) → specs.series.SameStock (specs.series.undone (types.journal-Op.Pushed id delta) self.old) self.new }
     {
         self.points.pop_last();
         let histogram = self.histograms.pop_last();
@@ -715,17 +769,19 @@ impl Series {
         requires { specs.series.Paid self.old budget.old }
         ensures { specs.series.Reverts self.old self.new budget.old budget.new }
         ensures state { self.new.state ≡ self.old.state }
+        ensures back { (id : _) → specs.series.SameStock (specs.series.undone (types.journal-Op.Popped id point histogram) self.old) self.new }
     {
         let bytes = match &histogram { Some(histogram) => adapter::heap_of(histogram), None => 0 };
         self.regain(budget, bytes);
         self.points.push_first(point);
-        if let Some(histogram) = histogram { self.histograms.push_first(histogram); }
+        if self.kind.is_histogram() { self.histograms.push_first(histogram.unwrap_or(None)); }
     }
 
     fn undo_join(&mut self, budget: &mut Budget, index: usize, value: PointValue, buckets: Option<ExpHistogram>)
         requires { specs.series.Paid self.old budget.old }
         ensures { specs.series.Reverts self.old self.new budget.old budget.new }
         ensures state { self.new.state ≡ self.old.state }
+        ensures back { (id : _) → (delta : _) → specs.series.SameStock (specs.series.undone (types.journal-Op.Joined id index value buckets delta) self.old) self.new }
     {
         self.set_value(index, value);
         if buckets.is_none() { return; }
@@ -740,8 +796,10 @@ impl Series {
         requires { specs.series.Paid self.old budget.old }
         ensures { specs.series.Reverts self.old self.new budget.old budget.new }
         ensures state { self.new.state ≡ self.old.state }
+        ensures back { (id : _) → specs.series.SameStock (specs.series.undone (types.journal-Op.Grown id points histograms bytes) self.old) self.new }
     {
-        if points.len() > self.points.capacity() || histograms.len() > self.histograms.capacity() { return; }
+        let places = if self.kind.is_histogram() { points.len() } else { 0 };
+        if points.is_empty() || points.len() > self.points.capacity() || histograms.len() != places { return; }
         self.points.rehouse(points);
         self.histograms.rehouse(histograms);
         budget.refund(self.ring_bytes);

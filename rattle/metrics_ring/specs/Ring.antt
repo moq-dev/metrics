@@ -1,0 +1,66 @@
+-- Which values a circular buffer has, and what its functions do to them.
+from Prim.Native.Nat use suc, zero
+from Rattle.metrics_ring.specs.Parts use RingParts
+from RattleGenerated.Prelude use Bool, cond, leb, length, List, ltb, None, Option, Some, true, ℕ, [], ◌+◌, ◌-◌, ◌++◌, ◌≡◌, ◌<◌, ◌≤◌, ◌⊎◌, ◌∷◌
+from native.List use get_or, set, take
+
+abbrev pub front : {T : Type 0} → Option T → List T → List T
+front None rest = rest
+front (Some value) rest = value ∷ rest
+
+-- The slot after this one, around the end.
+abbrev pub after : ℕ → ℕ → ℕ
+after capacity at = cond (ltb (at + 1) capacity) (at + 1) 0
+
+-- The slot this many further on.
+abbrev pub place : ℕ → ℕ → ℕ → ℕ
+place capacity head index = cond (ltb (head + index) capacity) (head + index) (head + index - capacity)
+
+-- The values in this many slots from here on.
+abbrev pub window : {T : Type 0} → List (Option T) → ℕ → ℕ → List T
+window slots at zero = []
+window slots at (suc n) = front (get_or slots at None) (window slots (after (length slots) at) n)
+
+-- Every slot in use has a value.
+abbrev pub Round : {T : Type 0} → List (Option T) → ℕ → ℕ → Type 0
+Round slots head len = (len ≤ length slots) × ((head < length slots) ⊎ (head ≡ 0)) × (length (window slots head len) ≡ len)
+
+abbrev pub newest_off : {T : Type 0} → List T → List T
+newest_off [] = []
+newest_off (_ ∷ []) = []
+newest_off (one ∷ (two ∷ rest)) = one ∷ newest_off (two ∷ rest)
+
+abbrev pub newest : {T : Type 0} → List T → Option T
+newest [] = None
+newest (one ∷ []) = Some one
+newest (one ∷ (two ∷ rest)) = newest (two ∷ rest)
+
+abbrev pub oldest : {T : Type 0} → List T → Option T
+oldest [] = None
+oldest (one ∷ _) = Some one
+
+abbrev pub oldest_off : {T : Type 0} → List T → List T
+oldest_off [] = []
+oldest_off (_ ∷ rest) = rest
+
+abbrev pub is_full : {T : Type 0} → RingParts T → Bool
+is_full ring = leb ring.capacity (length ring.items)
+
+-- What the functions make of a ring. A full one takes nothing.
+abbrev pub pushed : {T : Type 0} → T → RingParts T → RingParts T
+pushed value ring = cond (is_full ring) ring (record ring { items = ring.items ++ [ value ] })
+
+abbrev pub pushed_first : {T : Type 0} → T → RingParts T → RingParts T
+pushed_first value ring = cond (is_full ring) ring (record ring { items = value ∷ ring.items })
+
+abbrev pub popped : {T : Type 0} → RingParts T → RingParts T
+popped ring = record ring { items = oldest_off ring.items }
+
+abbrev pub popped_last : {T : Type 0} → RingParts T → RingParts T
+popped_last ring = record ring { items = newest_off ring.items }
+
+abbrev pub written : {T : Type 0} → ℕ → T → RingParts T → RingParts T
+written index value ring = record ring { items = set ring.items index value }
+
+abbrev pub rehoused : {T : Type 0} → ℕ → RingParts T → RingParts T
+rehoused capacity ring = record { capacity = capacity; items = take capacity ring.items }

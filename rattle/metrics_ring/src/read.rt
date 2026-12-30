@@ -58,11 +58,15 @@ impl HotRing {
     pub fn ring_epoch(&self) -> u128 { self.ring_epoch }
 
     /// The oldest change that wasn't taken yet.
-    pub fn next_delta(&mut self) -> Option<IngestDelta> { self.deltas.next() }
+    pub fn next_delta(&mut self) -> Option<IngestDelta>
+        ensures repaid { specs.ledger.Repays self.old self.new }
+    { self.deltas.next() }
     /// Whether changes were lost, because more than `max_deltas` waited. None come until `resync`.
     pub fn is_lagged(&self) -> bool { self.deltas.is_lagged() }
     /// Drops all changes that wait, and publishes the later ones again. The reader then builds its views from the ring.
-    pub fn resync(&mut self) { self.deltas.resync(); }
+    pub fn resync(&mut self)
+        ensures repaid { specs.ledger.Repays self.old self.new }
+    { self.deltas.resync(); }
 
     fn exact_key(&self, at: Slot<ExactSeries>) -> Option<SeriesKey> { self.series_key(SeriesId::Exact(at)) }
     fn overflow_key(&self, at: Slot<OverflowSeries>) -> Option<SeriesKey> { self.series_key(SeriesId::Overflow(at)) }
@@ -275,7 +279,9 @@ impl HotRing {
 
     /// Fixes every point and event that is here. Later folded samples get points of their own, so a block writer can read
     /// up to the cursor of the token while samples come in.
-    pub fn seal(&mut self) -> SealToken {
+    pub fn seal(&mut self) -> SealToken
+        ensures repaid { specs.ledger.Repays self.old self.new }
+    {
         self.sealed = self.cursor.saturating_sub(1);
         SealToken { ring_epoch: self.ring_epoch, cursor: self.sealed }
     }
@@ -284,6 +290,7 @@ impl HotRing {
     /// already, is refused.
     pub fn mark_flushed(&mut self, token: SealToken) -> Result<(), RingError>
         ensures { result ≡ Ok tt → (token.ring_epoch ≡ self.old.ring_epoch) × (self.new.flushed ≡ token.cursor) }
+        ensures repaid { specs.ledger.Repays self.old self.new }
     {
         if token.ring_epoch != self.ring_epoch || token.cursor > self.sealed || token.cursor < self.flushed { return Err(RingError::StaleSeal); }
         self.flushed = token.cursor;

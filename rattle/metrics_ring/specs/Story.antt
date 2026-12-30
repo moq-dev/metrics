@@ -1,25 +1,30 @@
 -- What a batch did, sample by sample. All sums follow from this, so no contract can choose what was evicted or accepted.
+from RattleGenerated.Prelude use ThisTarget
+mod Story ⦃this_target : ThisTarget⦄ where
 from RattleGenerated.Prelude use Bool, Err, List, None, Ok, Option, Result, Some, [], cond, false, min, true, ℕ, ⊤, ◌+◌, ◌-◌, ◌++◌, ◌≡◌, ◌<◌, ◌≤◌, ◌⊎◌, ◌∷◌
 from Prim.Native.Nat use suc
 use Rattle.metrics_ring.types as types
 from Rattle.metrics_ring.types use emitter-Emitter, error-BackpressureReason, series-SeriesId, series-StreamKind, slab-Entry, source-CommitSummary, source-IngestOutcome
-from Rattle.metrics_wire.types use model-SamplePoint
-from Rattle.metrics_wire.specs use counted_point, start_point
-from Rattle.metrics_ring.specs.Ledger use Balances, Calm, cell, found_at, is_id, Ring, Tables, Taken, Unwinds
-from Rattle.metrics_ring.specs.Series use Counts, SameRow, Series, whole
-from Rattle.metrics_ring.specs.Slab use at
+from Rattle.metrics_wire.types use model-Label, model-SamplePoint, model-SeriesGroup
+from Rattle.metrics_wire.specs use counted_point, point_at, start_point
+from Rattle.metrics_ring.specs.Identity use series_tag, Suits
+from Rattle.metrics_ring.specs.Emitters use Follows, knows, Learns, Newcomer, Senders, Sends
+from native.Bool use eqb
+from native.List use get_elem?
+from Rattle.metrics_ring.specs.Ledger use Balances, Calm, cell, Covers, found_at, is_id, Keeps, Part, Recalls, Fades, Lapses, Remembers, Ring, SameNames, teller, Tombs
+from Rattle.metrics_ring.specs.Series use cumulative, Does, SameRow, Series, stream_kind, whole
+from Rattle.metrics_ring.specs.Slab use at, Put, tag_at, Under
 
--- One accepted sample: the series that took it, before and after, and what is in all slots around that.
+-- One accepted sample: the series that took it, before and after, and the ring around that.
 pub record Step : Type 0 where
-  pub before : Tables
-  pub after : Tables
+  pub before : Ring
+  pub after : Ring
   pub id : series-SeriesId
   pub was : Series
   pub now : Series
   pub kind : series-StreamKind
   pub is_new : Bool
   pub point : model-SamplePoint
-  pub forgotten : Option ℕ
 
 abbrev pub is_over : series-SeriesId → Bool
 is_over (types.series-SeriesId.Exact _) = false
@@ -34,32 +39,47 @@ abbrev pub Starts : Option ℕ → Option ℕ → Type 0
 Starts None forgotten = ⊥
 Starts (Some start) forgotten = After forgotten start
 
--- The sample changes this one series, by exactly what it counts if it is a delta. See `Counts` for cumulative ones.
-abbrev pub Takes : Step → Type 0
-Takes step = (found_at step.id step.before ≡ Some step.was)
-    × ((is_over : Bool) (i : ℕ) → cell is_over i step.after ≡ cond (is_id step.id is_over i) (Some step.now) (cell is_over i step.before))
-    × SameRow step.was step.now × Counts (types.tables-Change.Sample step.kind step.is_new) (counted_point step.point) step.was step.now
-    × (step.is_new ≡ true → Starts (start_point step.point) step.forgotten)
+-- No evicted stream had this tag, or its tombstone made room, which `forgotten_ms` covers.
+abbrev pub Unburied : ℕ → Tombs → Type 0
+Unburied tag tombs = (i : ℕ) → Under tombs tag i → ⊥
 
--- Between two accepted samples series can go or be made, but no total changes.
-abbrev pub Story : Tables → List Step → Tables → Type 0
-Story old [] new = Calm old new
-Story old (step ∷ rest) new = Calm old step.before × Takes step × Story step.after rest new
+-- A series, and the tombstone of its stream, are filed under what the series tells.
+abbrev pub stream_tag : Ring → Series → ℕ
+stream_tag ring series = series_tag ring.seeds (teller ring series)
+
+-- What the ring remembers of evicted streams at each step comes from before: nothing of it is lost on the way.
+abbrev pub Recalled : Ring → Ring → Type 0
+Recalled old new = Recalls old.forgotten_ms old.tombstones new.forgotten_ms new.tombstones
+
+-- The sample changes this one series, by exactly what it counts if it is a delta. See `Counts` for cumulative ones: the
+-- first one of a stream counts in full exactly if the stream is new.
+abbrev pub Takes : Step → Type 0
+Takes step = (found_at step.id step.before.tables ≡ Some step.was)
+    × ((is_over : Bool) (i : ℕ) → cell is_over i step.after.tables ≡ cond (is_id step.id is_over i) (Some step.now) (cell is_over i step.before.tables))
+    × SameRow step.was step.now × Does (types.tables-Change.Sample step.kind step.is_new) step.point step.was step.now
+    × (step.is_new ≡ true → Starts (start_point step.point) step.before.forgotten_ms × Unburied (stream_tag step.before step.was) step.before.tombstones)
+    × (Starts (start_point step.point) step.before.forgotten_ms → Unburied (stream_tag step.before step.was) step.before.tombstones → step.is_new ≡ true)
+    × SameNames step.before step.after × Recalled step.before step.after
+
+-- Between two accepted samples series can go or be made, but no total changes, and no evicted stream is forgotten.
+abbrev pub Story : Ring → List Step → Ring → Type 0
+Story old [] new = Calm old new × Recalled old new
+Story old (step ∷ rest) new = Calm old step.before × Recalled old step.before × Takes step × Story step.after rest new
 
 -- What the samples added.
-abbrev pub came : List Step → List Taken
+abbrev pub came : List Step → List Part
 came [] = []
-came (step ∷ rest) = record { series = step.was; added = whole step.now.state.total - whole step.was.state.total } ∷ came rest
+came (step ∷ rest) = record { of = teller step.before step.was; counts = whole step.now.state.total - whole step.was.state.total } ∷ came rest
 
 -- Each of these was in a slot, with this total.
-abbrev pub From : Tables → List Series → Type 0
-From tables [] = ⊤
-From tables (series ∷ rest) = ((is_over : Bool) × (i : ℕ) × (cell is_over i tables ≡ Some series)) × From tables rest
+abbrev pub From : Ring → List Part → Type 0
+From ring [] = ⊤
+From ring (part ∷ rest) = ((is_over : Bool) × (i : ℕ) × (series : Series) × (cell is_over i ring.tables ≡ Some series) × (part.of ≡ teller ring series) × (part.counts ≡ whole series.state.total)) × From ring rest
 
 -- These series were there before some step, and not after it.
-abbrev pub Gone : Tables → List Step → List Series → Type 0
+abbrev pub Gone : Ring → List Step → List Part → Type 0
 Gone old [] gone = From old gone
-Gone old (step ∷ rest) gone = (one two : List Series) × (gone ≡ one ++ two) × From old one × Gone step.after rest two
+Gone old (step ∷ rest) gone = (one two : List Part) × (gone ≡ one ++ two) × From old one × Gone step.after rest two
 
 -- ---- What the summary says of it
 
@@ -72,11 +92,16 @@ bump n = min (n + 1) most
 abbrev pub Same : source-CommitSummary → source-CommitSummary → Type 0
 Same old new = (new.stored ≡ old.stored) × (new.folded ≡ old.folded)
 
+-- The series that took a sample of this group is that of its scope, name, kind and labels, or an overflow series for it.
+-- It counts the sample as the kind that the group has on the wire.
+abbrev pub Fitting : model-SeriesGroup → List model-Label → Step → Type 0
+Fitting group verified step = (stream_kind group.kind ≡ Some step.kind) × Suits group.scope.text group.name step.kind group.labels.pairs verified (teller step.before step.was)
+
 -- One sample is accepted by one series or by none. Only a sample that has nothing to count can be stored without one.
-abbrev pub Applies : model-SamplePoint → Tables → Tables → source-CommitSummary → source-CommitSummary → Type 0
-Applies point old new before after =
+abbrev pub Applies : model-SeriesGroup → List model-Label → model-SamplePoint → Ring → Ring → source-CommitSummary → source-CommitSummary → Type 0
+Applies group verified point old new before after =
     (Calm old new × (after.folded ≡ before.folded) × ((after.stored ≡ before.stored) ⊎ ((counted_point point ≡ 0) × (after.stored ≡ bump before.stored))))
-    ⊎ ((step : Step) × (step.point ≡ point) × Story old (step ∷ []) new
+    ⊎ ((step : Step) × (step.point ≡ point) × Fitting group verified step × Story old (step ∷ []) new
         × (after.stored ≡ cond (is_over step.id) before.stored (bump before.stored)) × (after.folded ≡ cond (is_over step.id) (bump before.folded) before.folded))
 
 abbrev pub folds : List Step → ℕ
@@ -87,35 +112,130 @@ abbrev pub stores : List Step → ℕ
 stores [] = 0
 stores (step ∷ rest) = cond (is_over step.id) 0 1 + stores rest
 
--- All of a batch. Besides the samples, `stored` counts the end markers.
-abbrev pub Commits : Tables → Tables → source-CommitSummary → source-CommitSummary → Type 0
-Commits old new before after = (steps : List Step) × (ends : ℕ) × Story old steps new
+-- ---- Which samples of the batch the steps are
+
+-- A sample by the index of its group, and its own in there.
+abbrev pub Spot : Type 0
+Spot = ℕ × ℕ
+
+abbrev pub IsAt : List model-SeriesGroup → List model-Label → Spot → Step → Type 0
+IsAt groups verified (g, p) step = (group : model-SeriesGroup) × (get_elem? groups g ≡ Some group) × (point_at group.points p ≡ Some step.point) × Fitting group verified step
+
+-- Each step took the sample at its spot.
+abbrev pub Own : List model-SeriesGroup → List model-Label → List Spot → List Step → Type 0
+Own groups verified [] [] = ⊤
+Own groups verified (spot ∷ spots) (step ∷ steps) = IsAt groups verified spot step × Own groups verified spots steps
+Own _ _ _ _ = ⊥
+
+abbrev pub Apart : Spot → List Spot → Type 0
+Apart spot [] = ⊤
+Apart spot (other ∷ rest) = (spot ≡ other → ⊥) × Apart spot rest
+
+-- No sample is here twice.
+abbrev pub Once : List Spot → Type 0
+Once [] = ⊤
+Once (spot ∷ rest) = Apart spot rest × Once rest
+
+-- All of a batch. Each step is one of its samples, and none counts twice. Besides the samples, `stored` counts the end markers.
+abbrev pub Did : List model-SeriesGroup → List model-Label → List Step → List Spot → ℕ → Ring → Ring → source-CommitSummary → source-CommitSummary → Type 0
+Did groups verified steps spots ends old new before after = Story old steps new × Own groups verified spots steps × Once spots
     × (after.folded ≡ min (before.folded + folds steps) most) × (after.stored ≡ min (before.stored + (stores steps + ends)) most)
 
--- Nothing of a batch is here, and nobody remembers it. Emitters may only have been forgotten.
-abbrev pub Fewer : List (slab-Entry emitter-Emitter) → List (slab-Entry emitter-Emitter) → Type 0
-Fewer old new = (i : ℕ) → (at new i ≡ at old i) ⊎ (at new i ≡ None)
+abbrev pub Commits : List model-SeriesGroup → List model-Label → Ring → Ring → source-CommitSummary → source-CommitSummary → Type 0
+Commits groups verified old new before after = (steps : List Step) × (spots : List Spot) × (ends : ℕ) × Did groups verified steps spots ends old new before after
+
+-- The same on the way. What each group's next sample is says which ones were taken.
+abbrev pub Before : (ℕ → ℕ) → List Spot → Type 0
+Before next [] = ⊤
+Before next ((g, p) ∷ rest) = (p < next g) × Before next rest
+
+abbrev pub Taking : List model-SeriesGroup → List model-Label → (ℕ → ℕ) → Ring → Ring → source-CommitSummary → source-CommitSummary → Type 0
+Taking groups verified next old new before after = (steps : List Step) × (spots : List Spot) × (ends : ℕ) × Before next spots
+    × Did groups verified steps spots ends old new before after
+
+abbrev pub next_of : List types.table-Cursor → ℕ → ℕ
+next_of cursors g = elim (get_elem? cursors g) [ Some cursor ↦ cursor.point | None ↦ 0 ]
+
+-- One group's next sample was taken.
+abbrev pub Turns : Option Spot → (ℕ → ℕ) → (ℕ → ℕ) → Type 0
+Turns None old new = (i : ℕ) → new i ≡ old i
+Turns (Some (g, p)) old new = (old g ≡ p) × ((i : ℕ) → new i ≡ cond (eqb g i) (p + 1) (old i))
+
+-- This emitter was silent for so long that nothing of it is accepted anymore, so none of its batches can come again.
+abbrev pub Silent : types.limits-Limits → ℕ → emitter-Emitter → Type 0
+Silent limits now emitter = (emitter.seen_ms + limits.of.idle_ttl_ms < now) × (emitter.seen_ms + limits.of.window_ms + limits.of.max_future_ms < now)
+
+-- Emitters may only be forgotten, and only silent ones.
+abbrev pub Forgets : types.limits-Limits → ℕ → Senders → Senders → Type 0
+Forgets limits now old new = (i : ℕ) → (at new.entries i ≡ at old.entries i)
+    ⊎ ((at new.entries i ≡ None) × (gone : emitter-Emitter) × (at old.entries i ≡ Some gone) × Silent limits now gone)
+
+abbrev pub Fewer : Ring → Ring → Type 0
+Fewer old new = Forgets old.tables.limits new.now_ms old.emitters new.emitters
 
 abbrev pub blank : source-CommitSummary → Type 0
 blank summary = (summary.stored ≡ 0) × (summary.folded ≡ 0)
 
-abbrev pub Ingests : source-IngestOutcome → Ring → Ring → Type 0
-Ingests (types.source-IngestOutcome.Committed summary) old new = (start : source-CommitSummary) × blank start × Commits old.tables new.tables start summary
-Ingests (types.source-IngestOutcome.Backpressure _) old new = Unwinds [] old.tables new.tables × Fewer old.emitters.entries new.emitters.entries
-Ingests _ old new = Unwinds [] old.tables new.tables
+abbrev pub Ingests : List model-SeriesGroup → List model-Label → source-IngestOutcome → Ring → Ring → Type 0
+Ingests groups verified (types.source-IngestOutcome.Committed summary) old new = (start : source-CommitSummary) × blank start × (staged : Ring) × Commits groups verified old staged start summary × Calm staged new
+    × Keeps staged.forgotten_ms staged.tombstones new.forgotten_ms new.tombstones new.tables
+Ingests _ _ (types.source-IngestOutcome.Backpressure _) old new = Fades old new × Lapses old new × Fewer old new
+Ingests _ _ _ old new = Fades old new × Lapses old new
 
 -- ---- What is remembered of an evicted cumulative stream
 
--- Every stream that started up to this time counts as seen.
-abbrev pub Covers : Option ℕ → ℕ → Type 0
-Covers None time = ⊥
-Covers (Some forgotten) time = time ≤ forgotten
+-- The new tombstone is there under the tag, or its time is covered.
+abbrev pub Buried : ℕ → ℕ → Ring → Type 0
+Buried tag last_ms ring = ((i : ℕ) × (at ring.tombstones.entries i ≡ Some (record { last_ms = last_ms })) × (tag_at ring.tombstones.entries i ≡ tag)) ⊎ Covers ring.forgotten_ms last_ms
 
-abbrev pub Remembered : Ring → Ring → Type 0
-Remembered old new = ((time : ℕ) → Covers old.forgotten_ms time → Covers new.forgotten_ms time)
-    × ((i : ℕ) (value : types.table-Tombstone) → at old.tombstones.entries i ≡ Some value → (at new.tombstones.entries i ≡ Some value) ⊎ Covers new.forgotten_ms value.last_ms)
+abbrev pub Buries : ℕ → ℕ → Ring → Ring → Type 0
+Buries tag last_ms old new = Remembers old.forgotten_ms old.tombstones new.forgotten_ms new.tombstones × Buried tag last_ms new
 
--- A tombstone stays, or its time is covered. That is also so for the new one.
-abbrev pub Buries : ℕ → Ring → Ring → Type 0
-Buries last_ms old new = Remembered old new
-    × (((i : ℕ) × (at new.tombstones.entries i ≡ Some (record { last_ms = last_ms }))) ⊎ Covers new.forgotten_ms last_ms)
+-- An evicted cumulative stream that had a sample is remembered with its last time.
+abbrev pub Mourns : Option Series → Ring → Ring → Type 0
+Mourns None old new = ⊤
+Mourns (Some series) old new = cumulative series.kind ≡ true → (last : ℕ) → series.state.last_ms ≡ Some last → (series.state.is_used ≡ true) ⊎ ((series.state.last ≡ None) → ⊥)
+    → Buried (stream_tag old series) last new
+
+-- ---- Which batches count
+
+abbrev pub Unknown : (id run batch : ℕ) → Ring → Ring → Type 0
+Unknown id run batch old new = (i : ℕ) (sender : emitter-Emitter) → Sends old.emitters id i sender
+    → (knows sender run batch ≡ types.emitter-Known.New) ⊎ Silent old.tables.limits new.now_ms sender
+
+-- An answer goes by what the emitter knew, if it isn't forgotten by now. A batch that counted is known from then on, and
+-- its emitter was seen now.
+abbrev pub Judges : (id run batch : ℕ) → source-IngestOutcome → Ring → Ring → Type 0
+Judges id run batch types.source-IngestOutcome.Unauthorized old new = ⊤
+Judges id run batch (types.source-IngestOutcome.ClockJump _ _) old new = ⊤
+Judges id run batch types.source-IngestOutcome.Duplicate old new = (i : ℕ) × (sender : emitter-Emitter) × Sends old.emitters id i sender × (knows sender run batch ≡ types.emitter-Known.Duplicate)
+Judges id run batch types.source-IngestOutcome.Stale old new = (i : ℕ) × (sender : emitter-Emitter) × Sends old.emitters id i sender × (knows sender run batch ≡ types.emitter-Known.Stale)
+Judges id run batch (types.source-IngestOutcome.Backpressure _) old new = Unknown id run batch old new
+Judges id run batch (types.source-IngestOutcome.Committed _) old new = Unknown id run batch old new
+    × ((i : ℕ) × (sender : emitter-Emitter) × Sends new.emitters id i sender × (knows sender run batch ≡ types.emitter-Known.Duplicate) × (sender.seen_ms ≡ new.now_ms))
+
+-- What each emitter knew stays known, and none knows of a batch that wasn't applied.
+abbrev pub Passes : (id run batch : ℕ) → Senders → Senders → Type 0
+Passes id run batch old new =
+    ((i : ℕ) (was : emitter-Emitter) → at old.entries i ≡ Some was → (now : emitter-Emitter) × (at new.entries i ≡ Some now) × Learns id run batch was now)
+    × ((i : ℕ) (now : emitter-Emitter) → at new.entries i ≡ Some now
+      → ((was : emitter-Emitter) × (at old.entries i ≡ Some was) × Learns id run batch was now) ⊎ Newcomer id run batch now)
+
+-- The same, but silent emitters may be forgotten.
+abbrev pub Recollects : (id run batch : ℕ) → Ring → Ring → Type 0
+Recollects id run batch old new = (kept : Senders) × Forgets old.tables.limits new.now_ms old.emitters kept × Passes id run batch kept new.emitters
+
+abbrev pub SameEntries : Senders → Senders → Type 0
+SameEntries old new = (i : ℕ) → at new.entries i ≡ at old.entries i
+
+-- The emitter was here, or it is now, with nothing applied.
+abbrev pub Welcomes : (id run batch : ℕ) → Option (types.slab-Slot ⊤ × Bool) → Senders → Senders → Type 0
+Welcomes id run batch None old new = new ≡ old
+Welcomes id run batch (Some (slot, is_new)) old new = cond is_new
+    ((sender : emitter-Emitter) × (at old.entries slot.index ≡ None) × Put slot.index (Some sender) old.entries new.entries × (sender.id ≡ id)
+      × (knows sender run batch ≡ types.emitter-Known.New) × ((r b : ℕ) → Follows types.emitter-Known.New (knows sender r b)))
+    ((new ≡ old) × ((sender : emitter-Emitter) × Sends old id slot.index sender))
+
+-- A batch that nobody knew was applied, and now its emitter knows it.
+abbrev pub Applied : (id run batch now : ℕ) → Senders → Senders → Type 0
+Applied id run batch now old new = ((i : ℕ) × (sender : emitter-Emitter) × Sends new id i sender × (knows sender run batch ≡ types.emitter-Known.Duplicate) × (sender.seen_ms ≡ now)) × Passes id run batch old new

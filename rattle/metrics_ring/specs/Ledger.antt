@@ -1,11 +1,17 @@
 -- What calls do to the numbers of all series, slot by slot, and what undoing a journal gives back.
-from RattleGenerated.Prelude use Bool, Err, List, None, Ok, Option, Result, Some, [], cond, length, false, true, ℕ, ⊤, ◌+◌, ◌++◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
+from RattleGenerated.Prelude use ThisTarget
+mod Ledger ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use Bool, Err, List, None, Ok, Option, Result, Some, [], cond, length, false, true, ℕ, ⊤, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
 from native.Bool use eqb
 use Rattle.metrics_ring.types as types
-from Rattle.metrics_ring.types use series-SeriesId, series-State, series-Store, journal-Op, tables-Change, error-Refusal
+from Rattle.metrics_ring.specs.Identity use Serves, series_tag
+from Rattle.metrics_wire.types use model-SamplePoint
+from Rattle.metrics_ring.types use table-StoredEvent, identity-Identity, identity-SeriesClass, seed-SeededState, series-SeriesId, series-State, series-Store, journal-Op, tables-Change, error-Refusal
 from Rattle.metrics_ring.specs.Parts use PoolParts, RingParts, State
-from Rattle.metrics_ring.specs.Series use AllNeutral, Counts, SameRow, Series, whole
-from Rattle.metrics_ring.specs.Slab use at, Of, Put, total
+from Rattle.metrics_ring.specs.Names use held_uses, scope_at, tell, tell_of, Told, uses
+from Rattle.metrics_ring.specs.Symbols use Pool, refs_at
+from Rattle.metrics_ring.specs.Series use AllMoving, Buckets, Does, held, SameRow, SameStock, Series, Sheds, undo_all, undone, whole
+from Rattle.metrics_ring.specs.Slab use at, Hunts, Left, Of, Put, tag_at, to_go, total, Under
 from Rattle.metrics_ring.specs.Tables use Table
 
 abbrev pub Tables : Type 0
@@ -22,167 +28,383 @@ abbrev pub is_id : series-SeriesId → Bool → ℕ → Bool
 is_id (types.series-SeriesId.Exact slot) is_over i = cond is_over false (eqb slot.index i)
 is_id (types.series-SeriesId.Overflow slot) is_over i = cond is_over (eqb slot.index i) false
 
--- The same series with the same numbers.
+-- The same series with the same numbers, points, buckets and last snapshot.
 abbrev pub Alike : Option Series → Option Series → Type 0
 Alike None None = ⊤
-Alike (Some old) (Some new) = SameRow old new × (new.state ≡ old.state)
+Alike (Some old) (Some new) = SameRow old new × (new.state ≡ old.state) × SameStock old new
 Alike _ _ = ⊥
 
--- The same series with the same total.
+-- The same series with the same total. A Delta histogram may have lost its oldest points, and nothing else of its buckets.
 abbrev pub Level : Option Series → Option Series → Type 0
 Level None None = ⊤
 Level (Some old) (Some new) = SameRow old new × (whole new.state.total ≡ whole old.state.total)
+    × (old.kind ≡ types.series-StreamKind.DeltaHistogram → Sheds old new)
 Level _ _ = ⊥
 
 -- Nothing here counts anything.
 abbrev pub Blank : Option Series → Type 0
 Blank None = ⊤
-Blank (Some series) = whole series.state.total ≡ 0
+Blank (Some series) = (whole series.state.total ≡ 0) × (series.kind ≡ types.series-StreamKind.DeltaHistogram → held series ≡ [])
 
-abbrev pub restored : series-State → Option Series → Option Series
-restored state None = None
-restored state (Some series) = Some (record series { state = state })
+-- A series after a change of it is taken back.
+abbrev pub taken_back : journal-Op → Option Series → Option Series
+taken_back (types.journal-Op.Created _) found = None
+taken_back op None = None
+taken_back op (Some series) = Some (undone op series)
+
+-- The series that a change is of.
+abbrev pub subject : journal-Op → Option series-SeriesId
+subject (types.journal-Op.Created id) = Some id
+subject (types.journal-Op.State id _) = Some id
+subject (types.journal-Op.Snapshot id _) = Some id
+subject (types.journal-Op.Pushed id _) = Some id
+subject (types.journal-Op.Popped id _ _) = Some id
+subject (types.journal-Op.Joined id _ _ _ _) = Some id
+subject (types.journal-Op.Grown id _ _ _) = Some id
+subject _ = None
+
+abbrev pub back_in : Option series-SeriesId → journal-Op → Bool → ℕ → Option Series → Option Series
+back_in None op is_over i found = found
+back_in (Some id) op is_over i found = cond (is_id id is_over i) (taken_back op found) found
 
 -- A slot after one change of the journal is taken back.
 abbrev pub unstep : journal-Op → Bool → ℕ → Option Series → Option Series
-unstep (types.journal-Op.State id state) is_over i found = cond (is_id id is_over i) (restored state found) found
-unstep (types.journal-Op.Created id) is_over i found = cond (is_id id is_over i) None found
-unstep _ _ _ found = found
+unstep op = back_in (subject op) op
 
 -- The same for all changes of a journal, from the newest on.
 abbrev pub rewind : List journal-Op → Bool → ℕ → Option Series → Option Series
 rewind [] is_over i found = found
 rewind (op ∷ ops) is_over i found = unstep op is_over i (rewind ops is_over i found)
 
--- Undoing these changes gives each slot its numbers back, but for a series that was evicted.
-abbrev pub Unwinds : List journal-Op → Tables → Tables → Type 0
-Unwinds ops old new = (is_over : Bool) (i : ℕ) → Alike (cell is_over i old) (rewind ops is_over i (cell is_over i new)) ⊎ (rewind ops is_over i (cell is_over i new) ≡ None)
+abbrev pub Ring : Type 0
+Ring = State Tables types.seed-SeededState types.limits-Stats types.table-Evicted Pool (types.delta-Deltas RingParts)
+    (Table types.emitter-Emitter) (Table types.table-Tombstone)
+
+-- What the scope, the name and the labels of the series in a slot say.
+abbrev pub told : Bool → ℕ → Ring → Option Told
+told is_over i ring = tell_of ring.tables.prefixes ring.symbols (cell is_over i ring.tables)
+
+abbrev pub SameTold : Ring → Ring → Bool → ℕ → Type 0
+SameTold old new is_over i = told is_over i new ≡ told is_over i old
+
+abbrev pub SameNames : Ring → Ring → Type 0
+SameNames old new = (is_over : Bool) (i : ℕ) → SameTold old new is_over i
+
+-- Each reference to a text is one that a series has. This is so wherever the ring isn't in the middle of a call.
+abbrev pub Accounted : Ring → Type 0
+Accounted ring = (i : ℕ) → refs_at ring.symbols i ≡ uses ring.tables.exact ring.tables.overflow i
+
+-- The pool counts as many more or less as the series have.
+abbrev pub Repays : Ring → Ring → Type 0
+Repays old new = (i : ℕ) → refs_at old.symbols i + uses new.tables.exact new.tables.overflow i ≡ refs_at new.symbols i + uses old.tables.exact old.tables.overflow i
+
+-- The same, but for those that the caller holds.
+abbrev pub Holds : Ring → List types.symbol-Sym → Ring → List types.symbol-Sym → Type 0
+Holds old held new held-2 = (i : ℕ) → refs_at old.symbols i + uses new.tables.exact new.tables.overflow i + held_uses held-2 i
+    ≡ refs_at new.symbols i + uses old.tables.exact old.tables.overflow i + held_uses held i
+
+-- ---- What may go
+
+-- A series that ended, and that no later sample came for.
+abbrev pub Over : series-State → Type 0
+Over state = (ended : ℕ) × (state.ended_ms ≡ Some ended) × ((last : ℕ) → state.last_ms ≡ Some last → last ≤ ended)
+
+abbrev pub Idle : Ring → Series → Type 0
+Idle ring series = series.seen_ms + ring.tables.limits.of.idle_ttl_ms < ring.now_ms
+
+abbrev pub Spent : Ring → Option Series → Type 0
+Spent ring None = ⊤
+Spent ring (Some series) = Over series.state ⊎ Idle ring series
+
+-- The same while a batch is applied, which no series goes for that it changed.
+abbrev pub Evictable : Ring → Option Series → Type 0
+Evictable ring None = ⊤
+Evictable ring (Some series) = (Over series.state × (series.batch ≡ ring.batch → ⊥)) ⊎ Idle ring series
+
+-- No time of use goes back, and a series that another batch changed last has its numbers from then.
+abbrev pub Dated : ℕ → Option Series → Option Series → Type 0
+Dated batch (Some old) (Some new) = (old.seen_ms ≤ new.seen_ms) × ((new.batch ≡ batch) ⊎ ((new.state ≡ old.state) × (new.batch ≡ old.batch)))
+Dated batch _ _ = ⊤
+
+-- What takes changes back makes no series, and leaves which batch changed it last.
+abbrev pub Ages : Option Series → Option Series → Type 0
+Ages (Some old) (Some new) = (new.batch ≡ old.batch) × (old.seen_ms ≤ new.seen_ms)
+Ages None (Some _) = ⊥
+Ages _ None = ⊤
+
+-- Undoing these changes gives a slot back what it had, but for a series that was evicted.
+abbrev pub Unwound : List journal-Op → Ring → Ring → Bool → ℕ → Type 0
+Unwound ops old new is_over i =
+    (Alike (cell is_over i old.tables) (rewind ops is_over i (cell is_over i new.tables)) × SameTold old new is_over i × Dated new.batch (cell is_over i old.tables) (cell is_over i new.tables))
+    ⊎ ((rewind ops is_over i (cell is_over i new.tables) ≡ None) × Evictable new (cell is_over i old.tables))
+
+-- The clock goes on, with the same limits and batch.
+abbrev pub Onward : Ring → Ring → Type 0
+Onward old new = (new.batch ≡ old.batch) × (new.tables.limits ≡ old.tables.limits) × (old.now_ms ≤ new.now_ms)
+
+abbrev pub Unwinds : List journal-Op → Ring → Ring → Type 0
+Unwinds ops old new = (is_over : Bool) (i : ℕ) → Unwound ops old new is_over i
+
+abbrev pub Older : Option Series → Option Series → Type 0
+Older (Some old) (Some new) = old.seen_ms ≤ new.seen_ms
+Older _ _ = ⊤
+
+-- Each series has what it had, or it is gone, and then it had ended or nobody had used it for long.
+abbrev pub Fades : Ring → Ring → Type 0
+Fades old new = (is_over : Bool) (i : ℕ)
+    → (Alike (cell is_over i old.tables) (cell is_over i new.tables) × SameTold old new is_over i × Older (cell is_over i old.tables) (cell is_over i new.tables))
+      ⊎ ((cell is_over i new.tables ≡ None) × Spent new (cell is_over i old.tables))
+
+-- No other slot of these events changes, and this one may only become free.
+abbrev pub Drops : ℕ → Table table-StoredEvent → Table table-StoredEvent → Type 0
+Drops i old new = (j : ℕ) → (at new.entries j ≡ at old.entries j) ⊎ ((j ≡ i) × (at new.entries j ≡ None))
+
+abbrev pub Past : Ring → table-StoredEvent → Type 0
+Past ring event = event.seen_ms + ring.tables.limits.of.window_ms < ring.now_ms
+
+-- Each event is as it was, or it is gone, and then it was past the window.
+abbrev pub Lapses : Ring → Ring → Type 0
+Lapses old new = (i : ℕ) → (at new.tables.events.entries i ≡ at old.tables.events.entries i)
+    ⊎ ((at new.tables.events.entries i ≡ None) × (gone : table-StoredEvent) × (at old.tables.events.entries i ≡ Some gone) × Past new gone)
 
 -- No total changed, though series may be new or gone.
-abbrev pub Calm : Tables → Tables → Type 0
-Calm old new = (is_over : Bool) (i : ℕ) → Level (cell is_over i old) (cell is_over i new) ⊎ Blank (cell is_over i new)
+abbrev pub Calm : Ring → Ring → Type 0
+Calm old new = (is_over : Bool) (i : ℕ) → (Level (cell is_over i old.tables) (cell is_over i new.tables) × SameTold old new is_over i) ⊎ Blank (cell is_over i new.tables)
 
--- Which series to count. It can go by all that never changes in one: its scope, name, labels, kind and class.
+-- Which series to count, by its scope, name, labels, kind and class.
 abbrev pub Choice : Type 0
-Choice = (pick : Series → Bool) × ((one other : Series) → SameRow one other → pick other ≡ pick one)
+Choice = Told → Bool
 
-abbrev pub mass : (Series → Bool) → Series → ℕ
-mass pick series = cond (pick series) (whole series.state.total) 0
+abbrev pub mass : (Series → Told) → Choice → Series → ℕ
+mass say pick series = cond (pick (say series)) (whole series.state.total) 0
+
+abbrev pub teller : Ring → Series → Told
+teller ring = tell ring.tables.prefixes ring.symbols
 
 -- The total over all the chosen series that are here.
-abbrev pub live : (Series → Bool) → Tables → ℕ
-live pick tables = total (mass pick) tables.exact.entries + total (mass pick) tables.overflow.entries
+abbrev pub live : Choice → Ring → ℕ
+live pick ring = total (mass (teller ring) pick) ring.tables.exact.entries + total (mass (teller ring) pick) ring.tables.overflow.entries
 
--- What the chosen ones of the evicted series had.
-abbrev pub lost : (Series → Bool) → List Series → ℕ
-lost pick [] = 0
-lost pick (series ∷ rest) = mass pick series + lost pick rest
+-- A series that was evicted and what it had, or a sample that a series took and what it added.
+pub record Part : Type 0 where
+  pub of : Told
+  pub counts : ℕ
 
--- A sample that a series took, and what it added.
-pub record Taken : Type 0 where
-  pub series : Series
-  pub added : ℕ
-
-abbrev pub taken : (Series → Bool) → List Taken → ℕ
-taken pick [] = 0
-taken pick (one ∷ rest) = cond (pick one.series) one.added 0 + taken pick rest
+abbrev pub sum : Choice → List Part → ℕ
+sum pick [] = 0
+sum pick (one ∷ rest) = cond (pick one.of) one.counts 0 + sum pick rest
 
 -- What is here and what went is what was here and what came, for every choice of series.
-abbrev pub Balances : Tables → Tables → List Series → List Taken → Type 0
-Balances old new gone came = (choice : Choice) → live choice.0 new + lost choice.0 gone ≡ live choice.0 old + taken choice.0 came
+abbrev pub Balances : Ring → Ring → List Part → List Part → Type 0
+Balances old new gone came = (pick : Choice) → live pick new + sum pick gone ≡ live pick old + sum pick came
 
 -- ---- What each function of the tables does to all slots
 
 -- Neither slab nor any limit changed.
+abbrev pub Apart : Tables → Tables → Type 0
+Apart old new = (new.exact ≡ old.exact) × (new.overflow ≡ old.overflow) × (new.limits ≡ old.limits)
+
+-- The same, and no event did.
 abbrev pub Aside : Tables → Tables → Type 0
-Aside old new = (new.exact ≡ old.exact) × (new.overflow ≡ old.overflow) × (new.limits ≡ old.limits)
+Aside old new = (new.exact ≡ old.exact) × (new.overflow ≡ old.overflow) × (new.limits ≡ old.limits) × (new.events ≡ old.events)
+
+abbrev pub Around : Tables → Tables → Type 0
+Around old new = (new.limits ≡ old.limits) × (new.events ≡ old.events)
 
 abbrev pub found_at : series-SeriesId → Tables → Option Series
 found_at (types.series-SeriesId.Exact slot) tables = at tables.exact.entries slot.index
 found_at (types.series-SeriesId.Overflow slot) tables = at tables.overflow.entries slot.index
 
+-- The tag that a series is found by.
+abbrev pub tag_of : series-SeriesId → Tables → ℕ
+tag_of (types.series-SeriesId.Exact slot) tables = tag_at tables.exact.entries slot.index
+tag_of (types.series-SeriesId.Overflow slot) tables = tag_at tables.overflow.entries slot.index
+
+abbrev pub SameTags : Tables → Tables → Type 0
+SameTags old new = (is_over : Bool) (i : ℕ) → tag_at (side is_over new).entries i ≡ tag_at (side is_over old).entries i
+
+-- This place has a new series under this tag.
+abbrev pub Tags : series-SeriesId → ℕ → Tables → Tables → Type 0
+Tags id tag old new = (tag_of id new ≡ tag) × ((is_over : Bool) (i : ℕ) → is_id id is_over i ≡ false → tag_at (side is_over new).entries i ≡ tag_at (side is_over old).entries i)
+
+abbrev pub is_folded : identity-SeriesClass → Bool
+is_folded types.identity-SeriesClass.Exact = false
+is_folded (types.identity-SeriesClass.Overflow _) = true
+
+-- Each series is in the slab of its class, under the tag of what it tells. So whoever asks for that finds it.
+abbrev pub Filed : Tables → Pool → seed-SeededState → Type 0
+Filed tables pool seeds = (is_over : Bool) (i : ℕ) (series : Series) → cell is_over i tables ≡ Some series
+    → (tag_at (side is_over tables).entries i ≡ series_tag seeds (tell tables.prefixes pool series)) × (is_folded series.class ≡ is_over)
+
 -- Only this place has something else.
 abbrev pub Sets : series-SeriesId → Option Series → Tables → Tables → Type 0
-Sets id now old new = (new.limits ≡ old.limits) × ((is_over : Bool) (i : ℕ) → cell is_over i new ≡ cond (is_id id is_over i) now (cell is_over i old))
+Sets id now old new = Around old new × ((is_over : Bool) (i : ℕ) → cell is_over i new ≡ cond (is_id id is_over i) now (cell is_over i old))
 
 abbrev pub Reverses : journal-Op → Tables → Tables → Type 0
-Reverses op old new = (new.limits ≡ old.limits) × ((is_over : Bool) (i : ℕ) → Alike (unstep op is_over i (cell is_over i old)) (cell is_over i new))
+Reverses op old new = Around old new × ((is_over : Bool) (i : ℕ) → Alike (unstep op is_over i (cell is_over i old)) (cell is_over i new) × Ages (cell is_over i old) (cell is_over i new))
 
 abbrev pub Alikes : Tables → Tables → Type 0
-Alikes old new = (new.limits ≡ old.limits) × ((is_over : Bool) (i : ℕ) → Alike (cell is_over i old) (cell is_over i new))
+Alikes old new = Around old new × ((is_over : Bool) (i : ℕ) → Alike (cell is_over i old) (cell is_over i new) × Ages (cell is_over i old) (cell is_over i new))
 
 abbrev pub Levels : Tables → Tables → Type 0
-Levels old new = (new.limits ≡ old.limits) × ((is_over : Bool) (i : ℕ) → Level (cell is_over i old) (cell is_over i new))
+Levels old new = Around old new × ((is_over : Bool) (i : ℕ) → Level (cell is_over i old) (cell is_over i new))
 
 abbrev pub is_done : Result ⊤ error-Refusal → Bool
 is_done (Ok _) = true
 is_done (Err _) = false
 
 -- What a sample does to the series of one slot, which the journal can take back. The journal has the numbers from before.
-abbrev pub Altered : series-SeriesId → tables-Change → ℕ → Bool → Series → Series → List journal-Op → List journal-Op → Type 0
-Altered id change n done was now ops ops-2 = SameRow was now × (done ≡ true → Counts change n was now)
-    × (more : List journal-Op) × (ops-2 ≡ ops ++ (types.journal-Op.State id was.state ∷ more)) × AllNeutral more
+abbrev pub Altered : series-SeriesId → ℕ → tables-Change → model-SamplePoint → Bool → Series → Series → List journal-Op → List journal-Op → Type 0
+Altered id batch change point done was now ops ops-2 = SameRow was now × (done ≡ true → Does change point was now)
+    × ((more : List journal-Op) × (ops-2 ≡ ops ++ (types.journal-Op.State id was.state ∷ more)) × AllMoving id more × SameStock was (undo_all more now))
+    × (now.batch ≡ batch) × (now.seen_ms ≡ was.seen_ms)
 
-abbrev pub AltersAt : ℕ → series-SeriesId → tables-Change → ℕ → Bool → Table Series → Table Series → List journal-Op → List journal-Op → Type 0
-AltersAt i id change n done old new ops ops-2 =
+abbrev pub AltersAt : ℕ → series-SeriesId → ℕ → tables-Change → model-SamplePoint → Bool → Table Series → Table Series → List journal-Op → List journal-Op → Type 0
+AltersAt i id batch change point done old new ops ops-2 =
     ((done ≡ false) × ((j : ℕ) → at new.entries j ≡ at old.entries j) × (ops-2 ≡ ops))
-    ⊎ ((was : Series) × (now : Series) × (at old.entries i ≡ Some was) × Put i (Some now) old.entries new.entries × Altered id change n done was now ops ops-2)
+    ⊎ ((was : Series) × (now : Series) × (at old.entries i ≡ Some was) × Put i (Some now) old.entries new.entries × Altered id batch change point done was now ops ops-2)
 
-abbrev pub Changes : series-SeriesId → tables-Change → ℕ → Bool → Tables → Tables → List journal-Op → List journal-Op → Type 0
-Changes id change n done old new ops ops-2 = (new.limits ≡ old.limits) × (
+abbrev pub Changes : series-SeriesId → ℕ → tables-Change → model-SamplePoint → Bool → Tables → Tables → List journal-Op → List journal-Op → Type 0
+Changes id batch change point done old new ops ops-2 = Around old new × (
     ((done ≡ false) × ((is_over : Bool) (i : ℕ) → cell is_over i new ≡ cell is_over i old) × (ops-2 ≡ ops))
     ⊎ ((was : Series) × (now : Series) × (found_at id old ≡ Some was) × ((is_over : Bool) (i : ℕ) → cell is_over i new ≡ cond (is_id id is_over i) (Some now) (cell is_over i old))
-        × Altered id change n done was now ops ops-2))
+        × Altered id batch change point done was now ops ops-2))
 
 abbrev pub is_ok : Result Bool error-Refusal → Bool
 is_ok (Ok _) = true
 is_ok (Err _) = false
 
-abbrev pub Restores : ℕ → series-State → Table Series → Table Series → Type 0
-Restores i state old new = (j : ℕ) → Alike (cond (eqb i j) (restored state (at old.entries j)) (at old.entries j)) (at new.entries j)
+-- The change is taken back in the series of one slab.
+abbrev pub Restores : ℕ → journal-Op → Table Series → Table Series → Type 0
+Restores i op old new = (j : ℕ) → Alike (cond (eqb i j) (taken_back op (at old.entries j)) (at old.entries j)) (at new.entries j) × Ages (at old.entries j) (at new.entries j)
 
 -- ---- What the functions of the ring do
 
-abbrev pub Ring : Type 0
-Ring = State Tables types.seed-SeededState types.limits-Stats types.table-Evicted (PoolParts types.symbol-Entry) (types.delta-Deltas RingParts)
-    (Table types.emitter-Emitter) (Table types.table-Tombstone)
+-- Every prefix has its scope from before.
+abbrev pub Scopes : Tables → Tables → Type 0
+Scopes old new = (i : ℕ) → scope_at new.prefixes i ≡ scope_at old.prefixes i
+
+-- Those that a series is at do.
+abbrev pub Homes : Tables → Tables → Type 0
+Homes old new = (is_over : Bool) (i : ℕ) (series : Series) → cell is_over i old ≡ Some series → scope_at new.prefixes series.node.index ≡ scope_at old.prefixes series.node.index
 
 -- What `new` allocates once is as large as the limits say.
-abbrev pub Housed : types.limits-Limits → Table types.emitter-Emitter → Table types.table-Tombstone → PoolParts types.symbol-Entry → Type 0
-Housed limits emitters tombstones symbols = (emitters.capacity ≡ limits.of.max_emitters) × (tombstones.capacity ≡ limits.of.max_series)
-    × (length symbols.entries ≤ limits.of.max_symbols + limits.floors)
+abbrev pub Housed : types.limits-Limits → Table types.emitter-Emitter → Table types.table-Tombstone → PoolParts types.symbol-Entry → types.delta-Deltas RingParts → Type 0
+Housed limits emitters tombstones symbols deltas = (emitters.capacity ≡ limits.of.max_emitters) × (tombstones.capacity ≡ limits.of.max_series)
+    × (length symbols.entries ≤ limits.of.max_symbols + limits.floors) × (deltas.queue.capacity ≡ limits.of.max_deltas)
+
+-- Every stream that started up to this time counts as seen.
+abbrev pub Covers : Option ℕ → ℕ → Type 0
+Covers None time = ⊥
+Covers (Some forgotten) time = time ≤ forgotten
+
+-- What is remembered of evicted cumulative streams.
+abbrev pub Tombs : Type 0
+Tombs = Table types.table-Tombstone
+
+-- A tombstone stays under its tag, or its time is covered from then on. That is never taken back.
+abbrev pub Remembers : Option ℕ → Tombs → Option ℕ → Tombs → Type 0
+Remembers was old now new = ((time : ℕ) → Covers was time → Covers now time)
+    × ((i : ℕ) (value : types.table-Tombstone) → at old.entries i ≡ Some value
+      → ((at new.entries i ≡ Some value) × (tag_at new.entries i ≡ tag_at old.entries i)) ⊎ Covers now value.last_ms)
+
+abbrev pub Recalls : Option ℕ → Tombs → Option ℕ → Tombs → Type 0
+Recalls was old now new = ((now ≡ was) × (new ≡ old)) ⊎ Remembers was old now new
 
 -- Nothing below `apply_batch` changes who sent what, the clock, what is sealed or the limits.
-abbrev pub Framed : Ring → Ring → Type 0
-Framed old new = (new.emitters ≡ old.emitters) × (new.seeds ≡ old.seeds) × (new.ring_epoch ≡ old.ring_epoch) × (new.batch ≡ old.batch)
+abbrev pub Steady : Ring → Ring → Type 0
+Steady old new = (new.emitters ≡ old.emitters) × (new.seeds ≡ old.seeds) × (new.ring_epoch ≡ old.ring_epoch) × (new.batch ≡ old.batch)
     × (new.now_ms ≡ old.now_ms) × (new.sealed ≡ old.sealed) × (new.flushed ≡ old.flushed) × (new.tables.limits ≡ old.tables.limits)
 
+-- The same, and no evicted stream is forgotten.
+abbrev pub Roams : Ring → Ring → Type 0
+Roams old new = (new.emitters ≡ old.emitters) × (new.seeds ≡ old.seeds) × (new.ring_epoch ≡ old.ring_epoch) × (new.batch ≡ old.batch)
+    × (new.now_ms ≡ old.now_ms) × (new.sealed ≡ old.sealed) × (new.flushed ≡ old.flushed) × (new.tables.limits ≡ old.tables.limits)
+    × Recalls old.forgotten_ms old.tombstones new.forgotten_ms new.tombstones
+
+-- The same, and no event changes.
+abbrev pub Framed : Ring → Ring → Type 0
+Framed old new = Roams old new × (new.tables.events ≡ old.tables.events) × Repays old new
+
 abbrev pub Still : Ring → Ring → Type 0
-Still old new = Framed old new × (new.tables ≡ old.tables)
+Still old new = Framed old new × (new.tables ≡ old.tables) × (new.symbols ≡ old.symbols)
 
--- No series changed, though prefixes or events may have.
+-- No series and no event changed, though prefixes may have.
 abbrev pub Beside : Ring → Ring → Type 0
-Beside old new = Framed old new × (new.tables.exact ≡ old.tables.exact) × (new.tables.overflow ≡ old.tables.overflow)
+Beside old new = Framed old new × (new.tables.exact ≡ old.tables.exact) × (new.tables.overflow ≡ old.tables.overflow) × SameNames old new
 
--- Some series may be gone, and all others have their numbers.
+-- The same, but events may have changed.
+abbrev pub Tidies : Ring → Ring → Type 0
+Tidies old new = Roams old new × (new.tables.exact ≡ old.tables.exact) × (new.tables.overflow ≡ old.tables.overflow) × SameNames old new × Repays old new
+
+-- Some series may be gone, and all others have what they had.
 abbrev pub Thins : Ring → Ring → Type 0
-Thins old new = Framed old new × Unwinds [] old.tables new.tables
+Thins old new = Framed old new × Unwinds [] old new
+
+-- The same while the caller holds texts.
+abbrev pub Loosens : Ring → Ring → Type 0
+Loosens old new = Roams old new × (new.tables.events ≡ old.tables.events) × Unwinds [] old new
+
+-- A series that is here has this tag.
+abbrev pub Lives : ℕ → Tables → Type 0
+Lives tag tables = (is_over : Bool) × (i : ℕ) × (series : Series) × (cell is_over i tables ≡ Some series) × (tag_at (side is_over tables).entries i ≡ tag)
+
+abbrev pub Stays : Tables → Tables → Type 0
+Stays old new = (tag : ℕ) → Lives tag old → Lives tag new
+
+-- A tombstone may also go once its stream is here again.
+abbrev pub Keeps : Option ℕ → Tombs → Option ℕ → Tombs → Tables → Type 0
+Keeps was old now new tables = ((time : ℕ) → Covers was time → Covers now time)
+    × ((i : ℕ) (value : types.table-Tombstone) → at old.entries i ≡ Some value
+      → ((at new.entries i ≡ Some value) × (tag_at new.entries i ≡ tag_at old.entries i)) ⊎ Covers now value.last_ms ⊎ Lives (tag_at old.entries i) tables)
+
+-- What a batch that stands does last.
+abbrev pub Settles : Ring → Ring → Type 0
+Settles old new = Steady old new × Unwinds [] old new × Stays old.tables new.tables
+    × Keeps old.forgotten_ms old.tombstones new.forgotten_ms new.tombstones new.tables × Repays old new
+
+-- Only tombstones under this tag went.
+abbrev pub Digs : ℕ → Option ℕ → Tombs → Option ℕ → Tombs → Type 0
+Digs tag was old now new = (now ≡ was) × ((i : ℕ) (value : types.table-Tombstone) → at old.entries i ≡ Some value
+    → ((at new.entries i ≡ Some value) × (tag_at new.entries i ≡ tag_at old.entries i)) ⊎ (tag_at old.entries i ≡ tag))
 
 -- What the journal can take back.
 abbrev pub Works : Ring → List journal-Op → Ring → List journal-Op → Type 0
-Works old ops new ops-2 = Framed old new × (more : List journal-Op) × (ops-2 ≡ ops ++ more) × Unwinds more old.tables new.tables
+Works old ops new ops-2 = Framed old new × (more : List journal-Op) × (ops-2 ≡ ops ++ more) × Unwinds more old new
 
 -- The same, and no total changed.
 abbrev pub Goes : Ring → List journal-Op → Ring → List journal-Op → Type 0
-Goes old ops new ops-2 = Framed old new × (more : List journal-Op) × (ops-2 ≡ ops ++ more) × Unwinds more old.tables new.tables × Calm old.tables new.tables
+Goes old ops new ops-2 = Framed old new × (more : List journal-Op) × (ops-2 ≡ ops ++ more) × Unwinds more old new × Calm old new
+
+-- A series that is here after an undo has the scope, name and labels from before it.
+abbrev pub Remains : Ring → Ring → Type 0
+Remains old new = (is_over : Bool) (i : ℕ) → SameTold old new is_over i ⊎ (cell is_over i new.tables ≡ None)
 
 -- All that was noted after the first changes is taken back.
 abbrev pub Undoes : ℕ → Ring → List journal-Op → Ring → List journal-Op → Type 0
-Undoes count old ops new ops-2 = Framed old new × ((first back : List journal-Op) → ops ≡ first ++ back → length first ≡ count
-    → (ops-2 ≡ first) × ((is_over : Bool) (i : ℕ) → Alike (rewind back is_over i (cell is_over i old.tables)) (cell is_over i new.tables)))
+Undoes count old ops new ops-2 = Framed old new × Remains old new × ((first back : List journal-Op) → ops ≡ first ++ back → length first ≡ count
+    → (ops-2 ≡ first) × ((is_over : Bool) (i : ℕ) → Alike (rewind back is_over i (cell is_over i old.tables)) (cell is_over i new.tables) × Ages (cell is_over i old.tables) (cell is_over i new.tables)))
 
 -- The same while it goes on: the last changes are taken back already, and the others are still in the journal.
 abbrev pub Undoing : ℕ → Ring → List journal-Op → Ring → List journal-Op → ℕ → Type 0
-Undoing count old ops now log counter = Framed old now × (length log + counter ≡ length ops + count) × ((first back : List journal-Op) → ops ≡ first ++ back → length first ≡ count
+Undoing count old ops now log counter = Framed old now × Remains old now × (length log + counter ≡ length ops + count) × ((first back : List journal-Op) → ops ≡ first ++ back → length first ≡ count
     → (left gone : List journal-Op) × (log ≡ first ++ left) × (back ≡ left ++ gone)
-        × ((is_over : Bool) (i : ℕ) → Alike (rewind gone is_over i (cell is_over i old.tables)) (cell is_over i now.tables)))
+        × ((is_over : Bool) (i : ℕ) → Alike (rewind gone is_over i (cell is_over i old.tables)) (cell is_over i now.tables) × Ages (cell is_over i old.tables) (cell is_over i now.tables)))
+
+-- ---- Lookups
+
+abbrev pub told_at : series-SeriesId → Ring → Option Told
+told_at id ring = tell_of ring.tables.prefixes ring.symbols (found_at id ring.tables)
+
+abbrev pub Seeks : Bool → ℕ → Told → Ring → Option ℕ → ℕ → Type 0
+Seeks is_over tag want ring = Hunts (side is_over ring.tables) tag (λ i. told is_over i ring ≡ Some want)
+
+-- The answer of a lookup: a series that tells what was asked, or there is none.
+abbrev pub Finds : Told → Ring → Option series-SeriesId → Type 0
+Finds want ring None = (is_over : Bool) (i : ℕ) → told is_over i ring ≡ Some want → ⊥
+Finds want ring (Some id) = told_at id ring ≡ Some want
+
+-- What was found or made for a sample is there, and may take it.
+abbrev pub Places : identity-Identity → Ring → Result series-SeriesId error-Refusal → Type 0
+Places identity ring (Ok id) = (told : Told) × (told_at id ring ≡ Some told) × Serves identity told
+Places identity ring (Err _) = ⊤

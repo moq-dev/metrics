@@ -1,15 +1,17 @@
 //! Where a sample goes: its own series, or if a limit has no room, an overflow series that adds it up with others.
 
-use metrics_core::scope::MAX_SCOPE_PARTS;
+use metrics_core::scope::{at_boundary, MAX_SCOPE_PARTS};
 use metrics_sketch::ExpHistogram;
 use crate::error::Refusal;
-use crate::identity::{fold_widest, has_folded, Identity, LabelValue, OverflowClass, Position, SeriesClass, Stamped, StoredLabel};
+use crate::identity::{fold_widest, has_folded, next_fold, Identity, LabelValue, OverflowClass, SeriesClass, Stamped, StoredLabel};
 use crate::journal::{Journal, Op};
 use crate::limits::DETAIL_TEXT_BYTES;
 use crate::prefix::{segment_end, text_bytes, PrefixSlot};
 use crate::ring::Ring;
 use crate::series::{first_capacity, ring_bytes, ExactSeries, OverflowSeries, Point, Series, SeriesId};
+use crate::seed::SeededState;
 use crate::slab::Slot;
+use crate::symbol::{Sym, SymbolPool};
 use crate::table::HotRing;
 
 /// How many of the longest unused series a new one looks at for one that has ended, if there is no free slot.
@@ -32,11 +34,6 @@ const VERIFIED_SHARE: u32 = 8;
 
 fn eighths(limit: u32, share: u32) -> u64 { (limit as u64).saturating_mul(share as u64) / 8 }
 
-/// Why a sample can't have a series of its own, or whether that is a matter of memory, for which the whole batch waits.
-fn unless_allocation<T: Drop>(made: Result<T, Refusal>) -> Result<Option<T>, Refusal> {
-    match made { Ok(made) => Ok(Some(made)), Err(Refusal::Allocation) => Err(Refusal::Allocation), Err(_) => Ok(None) }
-}
-
 /// The longest prefix of a scope that is here. It stays held until `release`.
 #[derive(Copy, Clone, Drop)]
 pub struct Reached {
@@ -45,16 +42,75 @@ pub struct Reached {
     pub refusal: Option<Refusal>,
 }
 
+// References to the texts of a series.
+
+/// `false` if some text has no slot. What was interned until then is in the labels.
+fn intern_labels(symbols: &mut SymbolPool, seeds: &SeededState, identity: &Identity<'_>, labels: &mut Vec<StoredLabel>) -> bool
+    ensures { length symbols.new.entries ≡ length symbols.old.entries }
+    ensures texts { specs.names.Adds symbols.old labels.old symbols.new labels.new }
+    ensures told {
+        result ≡ true → labels.old ≡ [] → specs.names.tell_labels symbols.new labels.new
+          ≡ specs.identity.want identity.now.plan.now (specs.identity.stamped identity.now.labels.peer.now identity.now.labels.verified.now)
+    }
+{
+    let mut rest = identity.labels;
+    let mut plan = identity.plan;
+    'walk: while let Some((label, after)) = rest.next() {
+        let (is_folded, later) = next_fold(plan);
+        let Some(key) = symbols.intern(seeds, label.key()) else { return false; };
+        let value = if is_folded { LabelValue::Folded } else {
+            match symbols.intern(seeds, label.value()) { Some(value) => LabelValue::Exact(value), None => { symbols.release(key); return false; } }
+        };
+        let label = StoredLabel { key, value };
+        // The room is reserved, so this can't fail.
+        if labels.try_push(label).is_err() { release_label(symbols, label); return false; }
+        rest = after;
+        plan = later;
+    }
+    true
+}
+
+fn release_label(symbols: &mut SymbolPool, label: StoredLabel)
+    ensures { length symbols.new.entries ≡ length symbols.old.entries }
+    ensures texts { specs.names.Gives (specs.names.label_uses [ label ]) symbols.old symbols.new }
+{
+    if let LabelValue::Exact(value) = label.value { symbols.release(value); }
+    symbols.release(label.key);
+}
+
+fn release_series(symbols: &mut SymbolPool, series: &Series)
+    ensures { length symbols.new.entries ≡ length symbols.old.entries }
+    ensures texts { specs.names.Gives (λ i. specs.names.series_uses i series.now) symbols.old symbols.new }
+{
+    symbols.release(series.name);
+    for label in &series.labels { release_label(symbols, *label); }
+}
+
+fn release_all(symbols: &mut SymbolPool, held: &[Sym])
+    ensures { length symbols.new.entries ≡ length symbols.old.entries }
+    ensures texts { specs.names.Gives (specs.names.held_uses held.now) symbols.old symbols.new }
+{ for sym in held { symbols.release(*sym); } }
+
 impl HotRing {
     pub(crate) fn ring_tag(&self) -> u32 { (self.ring_epoch & 0xffff_ffff) as u32 }
 
-    fn is_series(&self, series: &Series, identity: &Identity<'_>) -> bool {
+    fn is_series(&self, series: &Series, identity: &Identity<'_>) -> bool
+        ensures {
+            (is_over : Bool) (i : ℕ) → specs.ledger.cell is_over i self.now.tables ≡ Some series.now
+              → specs.identity.Tells result (specs.ledger.teller self.now series.now) (specs.identity.asked identity.now)
+        }
+    {
         if series.kind != identity.kind || series.class != identity.class || !self.symbols.is(series.name, identity.name) { return false; }
         let Some(prefix) = self.tables.prefixes.get(series.node) else { return false; };
         prefix.scope.as_str() == identity.scope && identity.matches(&self.symbols, &series.labels)
     }
 
-    fn find_exact(&self, tag: u64, identity: &Identity<'_>) -> Option<Slot<ExactSeries>> {
+    fn find_exact(&self, tag: u64, identity: &Identity<'_>) -> Option<Slot<ExactSeries>>
+        ensures {
+            tag ≡ specs.identity.series_tag self.now.seeds (specs.identity.asked identity.now) → specs.ledger.is_folded identity.now.class ≡ false
+              → specs.ledger.Finds (specs.identity.asked identity.now) self.now (elim result [ Some slot ↦ Some (types.series-SeriesId.Exact slot) | None ↦ None ])
+        }
+    {
         let mut at = self.tables.exact.first(tag);
         for _ in 0..self.tables.exact.len() {
             let index = at?;
@@ -64,7 +120,12 @@ impl HotRing {
         None
     }
 
-    fn find_overflow(&self, tag: u64, identity: &Identity<'_>) -> Option<Slot<OverflowSeries>> {
+    fn find_overflow(&self, tag: u64, identity: &Identity<'_>) -> Option<Slot<OverflowSeries>>
+        ensures {
+            tag ≡ specs.identity.series_tag self.now.seeds (specs.identity.asked identity.now) → specs.ledger.is_folded identity.now.class ≡ true
+              → specs.ledger.Finds (specs.identity.asked identity.now) self.now (elim result [ Some slot ↦ Some (types.series-SeriesId.Overflow slot) | None ↦ None ])
+        }
+    {
         let mut at = self.tables.overflow.first(tag);
         for _ in 0..self.tables.overflow.len() {
             let index = at?;
@@ -74,17 +135,23 @@ impl HotRing {
         None
     }
 
-    fn find_tagged(&self, tag: u64, identity: &Identity<'_>) -> Option<SeriesId> {
+    fn find_tagged(&self, tag: u64, identity: &Identity<'_>) -> Option<SeriesId>
+        ensures { tag ≡ specs.identity.series_tag self.now.seeds (specs.identity.asked identity.now) → specs.ledger.Finds (specs.identity.asked identity.now) self.now result }
+    {
         if identity.class == SeriesClass::Exact { Some(SeriesId::Exact(self.find_exact(tag, identity)?)) }
         else { Some(SeriesId::Overflow(self.find_overflow(tag, identity)?)) }
     }
 
-    pub(crate) fn find(&self, identity: &Identity<'_>) -> Option<SeriesId> { self.find_tagged(self.seeds.series(identity), identity) }
+    /// The series of an identity, if there is one.
+    pub(crate) fn find(&self, identity: &Identity<'_>) -> Option<SeriesId>
+        ensures { specs.ledger.Finds (specs.identity.asked identity.now) self.now result }
+    { self.find_tagged(self.seeds.series(identity), identity) }
 
     /// The series of a sample, which is made if it isn't here. A new one that is over a limit goes to the overflow of the
     /// longest prefix that is here, if its samples add up without the state of each stream.
     pub(crate) fn place(&mut self, log: &mut Journal, identity: &Identity<'_>) -> Result<SeriesId, Refusal>
         ensures { specs.ledger.Goes self.old log.old.ops self.new log.new.ops }
+        ensures placed { specs.ledger.Places identity.now self.new result }
     {
         let tag = self.seeds.series(identity);
         if let Some(id) = self.find_tagged(tag, identity) { return Ok(id); }
@@ -95,7 +162,9 @@ impl HotRing {
     }
 
     fn place_at(&mut self, log: &mut Journal, reached: Reached, tag: u64, identity: &Identity<'_>) -> Result<SeriesId, Refusal>
+        requires { tag ≡ specs.identity.series_tag self.old.seeds (specs.identity.asked identity.now) }
         ensures { specs.ledger.Goes self.old log.old.ops self.new log.new.ops }
+        ensures placed { specs.ledger.Places identity.now self.new result }
     {
         let refusal = match reached.refusal {
             Some(refusal) => refusal,
@@ -180,6 +249,7 @@ impl HotRing {
     /// Frees the prefix, and then each shorter one, as long as nothing uses it. The parent takes over its watermarks.
     pub(crate) fn prune(&mut self, node: PrefixSlot)
         ensures { specs.ledger.Beside self.old self.new }
+        ensures texts { self.new.symbols ≡ self.old.symbols }
     {
         let mut at = node;
         for _ in 0..MAX_SCOPE_PARTS { match self.tables.drop_prefix(at) { Some(up) => at = up, None => return } }
@@ -200,7 +270,9 @@ impl HotRing {
     }
 
     fn admit(&mut self, log: &mut Journal, node: PrefixSlot, tag: u64, identity: &Identity<'_>) -> Result<SeriesId, Refusal>
+        requires { tag ≡ specs.identity.series_tag self.old.seeds (specs.identity.asked identity.now) }
         ensures { specs.ledger.Goes self.old log.old.ops self.new log.new.ops }
+        ensures made { (id : _) → result ≡ Ok id → specs.ledger.told_at id self.new ≡ Some (specs.identity.asked identity.now) }
     {
         let count = self.tables.prefixes.get(node).map_or(0, |prefix| prefix.series);
         if count >= self.tables.limits.of.max_series_per_scope { return Err(Refusal::Cardinality); }
@@ -209,7 +281,7 @@ impl HotRing {
         if self.tables.exact.is_full() { return Err(Refusal::Cardinality); }
         match self.make(log, node, tag, identity, false) {
             // There is a slot for the series, so it is the texts that have none.
-            Err(Refusal::Cardinality) if self.find_room(identity) => self.make(log, node, tag, identity, false),
+            Err(Refusal::Cardinality) => if self.find_room(identity)? { self.make(log, node, tag, identity, false) } else { Err(Refusal::Cardinality) },
             made => made,
         }
     }
@@ -217,39 +289,46 @@ impl HotRing {
     /// Makes series that have ended give up their texts until the pool has a slot for each text of the identity at once.
     /// All texts share one scan, so a refused sample costs no more than one.
     #[cold]
-    fn find_room(&mut self, identity: &Identity<'_>) -> bool
+    fn find_room(&mut self, identity: &Identity<'_>) -> Result<bool, Refusal>
         ensures { specs.ledger.Thins self.old self.new }
     {
-        let mut scan = Scan { at: self.tables.exact.oldest(), left: RECLAIM_SCAN };
-        if !self.secure(identity.name, &mut scan) { return false; }
-        let mut has_all = true;
-        let mut end = Position::start();
-        let mut held = 0usize;
-        for _ in 0..identity.labels.bound() {
-            let Some((label, next)) = identity.labels.next(end) else { break; };
-            if !self.secure(label.key(), &mut scan) { has_all = false; break; }
-            if !self.secure(label.value(), &mut scan) { self.symbols.release_text(&self.seeds, label.key()); has_all = false; break; }
-            end = next;
-            held = held.saturating_add(1);
-        }
+        // Without a series nothing can give up a text.
+        let Some(oldest) = self.tables.exact.oldest() else { return Ok(false); };
+        let mut held = Vec::new();
+        held.try_reserve_exact(identity.labels.len().saturating_mul(2).saturating_add(1)).map_err(|_| Refusal::Allocation)?;
+        let has_all = self.secure_all(identity, oldest, &mut held);
         // Each reference only kept the slot from the later texts. The series takes its own.
-        self.symbols.release_text(&self.seeds, identity.name);
-        let mut at = Position::start();
-        for _ in 0..held {
-            let Some((label, next)) = identity.labels.next(at) else { break; };
-            self.symbols.release_text(&self.seeds, label.key());
-            self.symbols.release_text(&self.seeds, label.value());
-            at = next;
+        release_all(&mut self.symbols, &held);
+        Ok(has_all)
+    }
+
+    fn secure_all(&mut self, identity: &Identity<'_>, oldest: Slot<ExactSeries>, held: &mut Vec<Sym>) -> bool
+        ensures { specs.ledger.Loosens self.old self.new }
+        ensures holds { specs.ledger.Holds self.old held.old self.new held.new }
+    {
+        let mut scan = Scan { at: Some(oldest), left: RECLAIM_SCAN };
+        if !self.secure(identity.name, &mut scan, held) { return false; }
+        let mut rest = identity.labels;
+        for _ in 0..identity.labels.bound() {
+            let Some((label, after)) = rest.next() else { break; };
+            if !self.secure(label.key(), &mut scan, held) || !self.secure(label.value(), &mut scan, held) { return false; }
+            rest = after;
         }
-        has_all
+        true
     }
 
     /// Holds a text in the pool, for which the next series of the scan may have to go.
-    fn secure(&mut self, text: &str, scan: &mut Scan) -> bool
-        ensures { specs.ledger.Thins self.old self.new }
+    fn secure(&mut self, text: &str, scan: &mut Scan, held: &mut Vec<Sym>) -> bool
+        ensures { specs.ledger.Loosens self.old self.new }
+        ensures holds { specs.ledger.Holds self.old held.old self.new held.new }
     {
         for _ in 0..=RECLAIM_SCAN {
-            if self.symbols.intern(&self.seeds, text).is_some() { return true; }
+            if let Some(sym) = self.symbols.intern(&self.seeds, text) {
+                // The room is reserved, so this can't fail.
+                if held.try_push(sym).is_ok() { return true; }
+                self.symbols.release(sym);
+                return false;
+            }
             let Some(index) = scan.at else { return false; };
             if scan.left == 0 { return false; }
             scan.left = scan.left.saturating_sub(1);
@@ -277,11 +356,20 @@ impl HotRing {
         labels.saturating_add(ring_bytes(capacity, identity.kind.is_histogram()))
     }
 
+    fn is_at(&self, node: PrefixSlot, scope: &str) -> bool
+        ensures { result ≡ true → specs.names.scope_at self.now.tables.prefixes node.index ≡ Some scope.now }
+    { match self.tables.prefixes.get(node) { Some(prefix) => prefix.scope.as_str() == scope, None => false } }
+
     /// Makes the series of an identity that isn't here. A slot is free, as the caller saw. For the catch-all of a tenant
     /// the slot, the bytes and the place of the name are reserved.
     fn make(&mut self, log: &mut Journal, node: PrefixSlot, tag: u64, identity: &Identity<'_>, is_floor: bool) -> Result<SeriesId, Refusal>
+        requires { tag ≡ specs.identity.series_tag self.old.seeds (specs.identity.asked identity.now) }
         ensures { specs.ledger.Goes self.old log.old.ops self.new log.new.ops }
+        ensures refused { (refusal : _) → result ≡ Err refusal → (refusal ≡ types.error-Refusal.Allocation → ⊥) → specs.ledger.Beside self.old self.new }
+        ensures made { (id : _) → result ≡ Ok id → specs.ledger.told_at id self.new ≡ Some (specs.identity.asked identity.now) }
     {
+        // The series is found by its scope, which is that of its prefix.
+        if !self.is_at(node, identity.scope) { return Err(Refusal::Cardinality); }
         log.reserve(1)?;
         let is_overflow = identity.class != SeriesClass::Exact;
         let capacity = first_capacity(&self.tables.limits, is_overflow);
@@ -298,42 +386,13 @@ impl HotRing {
         series.batch = self.batch;
         series.ring_bytes = if is_floor { 0 } else { ring_bytes(capacity, has_histograms) };
         series.identity_bytes = bytes.saturating_sub(series.ring_bytes);
-        if !self.intern_labels(identity, &mut series.labels) { self.forget_symbols(&series); return Err(Refusal::Cardinality); }
+        if !intern_labels(&mut self.symbols, &self.seeds, identity, &mut series.labels) { release_series(&mut self.symbols, &series); return Err(Refusal::Cardinality); }
         let id = match self.tables.link(tag, series) {
             Ok(id) => id,
-            Err(back) => { if let Some(series) = back { self.forget_symbols(&series); } return Err(Refusal::Cardinality); }
+            Err(back) => { if let Some(series) = back { release_series(&mut self.symbols, &series); } return Err(Refusal::Cardinality); }
         };
         if !log.note(Op::Created(id)) { self.remove(id); return Err(Refusal::Allocation); }
         Ok(id)
-    }
-
-    /// `false` if some text has no slot. What was interned until then is in the labels.
-    fn intern_labels(&mut self, identity: &Identity<'_>, labels: &mut Vec<StoredLabel>) -> bool
-        ensures { specs.ledger.Still self.old self.new }
-    {
-        let mut at = Position::start();
-        for index in 0..identity.labels.bound() {
-            let Some((label, next)) = identity.labels.next(at) else { break; };
-            let Some(key) = self.symbols.intern(&self.seeds, label.key()) else { return false; };
-            let value = if identity.is_folded(index) { Some(LabelValue::Folded) } else {
-                match self.symbols.intern(&self.seeds, label.value()) { Some(value) => Some(LabelValue::Exact(value)), None => None }
-            };
-            let Some(value) = value else { self.symbols.release(key); return false; };
-            // The room is reserved, so this can't fail.
-            if labels.try_push(StoredLabel { key, value }).is_err() { return false; }
-            at = next;
-        }
-        true
-    }
-
-    fn forget_symbols(&mut self, series: &Series)
-        ensures { specs.ledger.Still self.old self.new }
-    {
-        self.symbols.release(series.name);
-        for label in &series.labels {
-            self.symbols.release(label.key);
-            if let LabelValue::Exact(value) = label.value { self.symbols.release(value); }
-        }
     }
 
     /// The prefix of one segment that this one is at or below. The empty one is its own.
@@ -357,6 +416,7 @@ impl HotRing {
     #[cold]
     fn fold(&mut self, log: &mut Journal, node: PrefixSlot, identity: &Identity<'_>) -> Result<SeriesId, Refusal>
         ensures { specs.ledger.Goes self.old log.old.ops self.new log.new.ops }
+        ensures placed { specs.ledger.Places identity.now self.new result }
     {
         let tenant = self.tenant(node);
         let floor = self.floor(log, tenant, identity)?;
@@ -390,6 +450,7 @@ impl HotRing {
     /// Makes sure that the prefix can remember label values. `false` if there are none or no bytes for them.
     fn remember(&mut self, log: &mut Journal, node: PrefixSlot, identity: &Identity<'_>) -> Result<bool, Refusal>
         ensures { specs.ledger.Goes self.old log.old.ops self.new log.new.ops }
+        ensures beside { specs.ledger.Beside self.old self.new }
     {
         if identity.labels.peer.is_empty() { return Ok(false); }
         log.reserve(1)?;
@@ -399,14 +460,21 @@ impl HotRing {
     }
 
     /// The scope of a sample up to where this prefix of it ends.
-    fn scope_at<'a>(&self, node: PrefixSlot, scope: &'a str) -> &'a str {
+    fn scope_at<'a>(&self, node: PrefixSlot, scope: &'a str) -> &'a str
+        ensures { specs.identity.Within result.now scope.now }
+    {
         let len = self.tables.prefixes.get(node).map_or(0, |prefix| prefix.scope.len());
-        scope.get(..len).unwrap_or("")
+        match scope.get(..len) { Some(part) if at_boundary(part, scope) => part, _ => "" }
     }
 
     /// The reserved catch-all of a metric, whose tenant has a number of them.
     fn floor(&mut self, log: &mut Journal, tenant: PrefixSlot, sample: &Identity<'_>) -> Result<Slot<OverflowSeries>, Refusal>
         ensures { specs.ledger.Goes self.old log.old.ops self.new log.new.ops }
+        ensures placed {
+            (at : _) → result ≡ Ok at → (part : specs.names.Text) × specs.identity.Within part sample.now.scope.now
+              × (specs.ledger.told_at (types.series-SeriesId.Overflow at) self.new
+                ≡ Some (specs.identity.wanted part sample.now.name.now sample.now.kind (types.identity-SeriesClass.Overflow types.identity-OverflowClass.CatchAll) [] [] []))
+        }
     {
         let labels = Stamped { peer: &[], verified: &[] };
         let class = SeriesClass::Overflow(OverflowClass::CatchAll);
@@ -425,15 +493,26 @@ impl HotRing {
     /// Finds the overflow series or makes it, if the prefix and the pool have filled less than this share.
     fn fold_as(&mut self, log: &mut Journal, node: PrefixSlot, sample: &Identity<'_>, share: u32) -> Result<Option<SeriesId>, Refusal>
         ensures { specs.ledger.Goes self.old log.old.ops self.new log.new.ops }
+        ensures placed {
+            (id : _) → result ≡ Ok (Some id) → (part : specs.names.Text) × specs.identity.Within part sample.now.scope.now
+              × (specs.ledger.told_at id self.new
+                ≡ Some (specs.identity.wanted part sample.now.name.now sample.now.kind sample.now.class sample.now.labels.peer.now sample.now.labels.verified.now sample.now.plan.now))
+        }
+        ensures none { result ≡ Ok None → specs.ledger.Beside self.old self.new }
     {
         let identity = Identity { scope: self.scope_at(node, sample.scope), ..*sample };
         let tag = self.seeds.series(&identity);
-        if let Some(at) = self.find_overflow(tag, &identity) { return Ok(Some(SeriesId::Overflow(at))); }
+        if let Some(id) = self.find_tagged(tag, &identity) { return Ok(Some(id)); }
         let count = self.tables.prefixes.get(node).map_or(0, |prefix| prefix.detail);
         if count as u64 >= eighths(self.tables.limits.of.max_prefix_detail, share) { return Ok(None); }
         if self.tables.detail as u64 >= eighths(self.tables.limits.of.max_detail_series, share) { return Ok(None); }
         if identity.text_len() > DETAIL_TEXT_BYTES { return Ok(None); }
-        unless_allocation(self.make(log, node, tag, &identity, false))
+        match self.make(log, node, tag, &identity, false) {
+            Ok(id) => Ok(Some(id)),
+            // For memory the whole batch waits.
+            Err(Refusal::Allocation) => Err(Refusal::Allocation),
+            Err(_) => Ok(None),
+        }
     }
 
     /// Evicts one of the longest unused series that has ended, if that is enough for the bytes, and for a prefix if one
@@ -459,9 +538,11 @@ impl HotRing {
     /// Frees a series and its place in the prefix. The caller decides what to remember of it.
     pub(crate) fn remove(&mut self, id: SeriesId) -> Option<Series>
         ensures { specs.ledger.Framed self.old self.new × specs.ledger.Sets id None self.old.tables self.new.tables }
+        ensures names { specs.ledger.Remains self.old self.new }
+        ensures taken { result ≡ specs.ledger.found_at id self.old.tables }
     {
         let series = self.tables.unlink(id)?;
-        self.forget_symbols(&series);
+        release_series(&mut self.symbols, &series);
         self.prune(series.node);
         Some(series)
     }

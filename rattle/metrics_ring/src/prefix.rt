@@ -1,7 +1,7 @@
 //! The tree of scope prefixes, whose nodes count what is at them and choose the labels that their overflow keeps.
 
 use crate::error::Refusal;
-use crate::identity::{Fold, Position, Stamped};
+use crate::identity::{Fold, Stamped};
 use crate::limits::MAX_PREFIX_VALUES;
 use crate::seed::SeededState;
 use crate::series::{ExactSeries, OverflowSeries};
@@ -88,6 +88,7 @@ impl Prefix {
             (made : _) → result ≡ Some made → (made.parent ≡ parent) × (made.scope ≡ text.now) × (made.kept ≡ None)
               × (made.series ≡ 0) × (made.floors ≡ 0) × (made.detail ≡ 0) × (made.events ≡ 0) × (made.children ≡ 0)
         }
+        ensures ends { (made : _) → result ≡ Some made → (made.first_series ≡ None) × (made.first_overflow ≡ None) × (made.first_child ≡ None) × (made.first_event ≡ None) × (made.last_event ≡ None) }
     {
         Some(Prefix {
             parent, scope: own(text)?, children: 0, first_child: None, series: 0, first_series: None, first_overflow: None,
@@ -120,6 +121,7 @@ impl Prefix {
     pub fn remember(&mut self) -> Result<(), Refusal>
         requires { self.old.kept ≡ None }
         ensures { elim result [ Ok _ ↦ specs.tables.Remembers self.old self.new | Err _ ↦ self.new ≡ self.old ] }
+        ensures ends { specs.tables.SameEnds self.old self.new }
     {
         let mut kept = Vec::new();
         if kept.try_reserve_exact(MAX_PREFIX_VALUES as usize).is_err() { return Err(Refusal::Allocation); }
@@ -130,6 +132,7 @@ impl Prefix {
     /// Goes back to the first values. Without any, their room is freed, and this says so.
     pub fn forget(&mut self, len: usize) -> bool
         ensures { cond result (specs.tables.Forgets self.old self.new) (specs.tables.Stays self.old self.new) }
+        ensures ends { specs.tables.SameEnds self.old self.new }
     {
         if len == 0 && self.kept.is_some() { self.kept = None; return true; }
         if let Some(kept) = &mut self.kept { kept.truncate(len); }
@@ -138,7 +141,8 @@ impl Prefix {
 
     /// Whether the overflow keeps this value of the label. The first values of a key are kept, up to its budget.
     fn keeps(&mut self, seeds: &SeededState, label: &Label, max_values: u32) -> bool
-        ensures { specs.tables.Stays self.old self.new }
+        ensures { specs.tables.Plans max_values self.old self.new }
+        ensures ends { specs.tables.SameEnds self.old self.new }
     {
         let pair = seeds.pair(label.key(), label.value());
         let key = seeds.pair(label.key(), "");
@@ -163,18 +167,19 @@ impl Prefix {
 
     /// Decides for each label whether its value goes. Those over the budget of their key do. Verified labels have none.
     pub fn plan(&mut self, seeds: &SeededState, labels: &Stamped<'_>, max_values: u32) -> Result<Vec<Fold>, Refusal>
-        ensures { specs.tables.Stays self.old self.new }
+        ensures { specs.tables.Plans max_values self.old self.new }
+        ensures ends { specs.tables.SameEnds self.old self.new }
     {
         let mut plan = Vec::new();
         plan.try_reserve_exact(labels.bound()).map_err(|_| Refusal::Allocation)?;
-        let mut at = Position::start();
+        let mut rest = *labels;
         for _ in 0..labels.bound() {
-            let Some((label, next)) = labels.next(at) else { break; };
-            let is_verified = next.verified != at.verified;
+            let Some((label, after)) = rest.next() else { break; };
+            let is_verified = after.verified.len() != rest.verified.len();
             let is_folded = !is_verified && !self.keeps(seeds, label, max_values);
             let values = if is_verified || is_folded { 0 } else { self.values(seeds, label) };
             plan.try_push(Fold { is_folded, values }).map_err(|_| Refusal::Allocation)?;
-            at = next;
+            rest = after;
         }
         Ok(plan)
     }

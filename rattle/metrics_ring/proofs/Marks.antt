@@ -1,0 +1,234 @@
+-- What each function of a slab does to tags and to the lists of the caller.
+from RattleGenerated.Prelude use ThisTarget
+mod Marks ⦃this_target : ThisTarget⦄ where
+from Rattle.metrics_ring.crate.needs use
+    slab-impl-Slab-K-T-get_mut-returns-clause-links-goal, slab-impl-Slab-K-T-insert-returns-clause-links-goal, slab-impl-Slab-K-T-join-returns-clause-links-goal, slab-impl-Slab-K-T-next-returns-goal, slab-impl-Slab-K-T-next-returns-in_err-get-goal, slab-impl-Slab-K-T-part-returns-clause-around-goal, slab-impl-Slab-K-T-part-returns-clause-links-goal, slab-impl-Slab-K-T-part-returns-else-get-clause-around-goal, slab-impl-Slab-K-T-part-returns-else-get-clause-links-goal, slab-impl-Slab-K-T-remove-returns-clause-links-goal, slab-impl-Slab-K-T-tag-returns-goal, slab-impl-Slab-K-T-tag-returns-in_err-get-goal, slab-impl-Slab-K-T-touch-returns-clause-links-goal
+from Rattle.metrics_ring.crate.proofs.Cells use cells_append, cells_at, cells_edit, cells_length, cells_set, edit_length, edit_none, entry_part, peek_far, peek_here, peek_kept, used_there, value_used
+from Rattle.metrics_ring.crate.proofs.Held use at_past, seen, still_used
+from Rattle.metrics_ring.crate.proofs.Lend use vec_got, vec_none, vec_one, vec_past
+from Rattle.metrics_ring.crate.proofs.Linked use chain_of, empties, free_first, last_in, leads_to, newer_of, older_of, passed, peek_append, peek_last, tag_of, unchained_kept
+from Rattle.metrics_ring.crate.proofs.Slab use at_none
+from Rattle.metrics_ring.crate.proofs.Slabs use cells_last, passes_there
+from Rattle.metrics_ring.specs.Links use Cell, edit, filled, is_used, joined, nowhere, parted, peek, pick, unchained, Used
+from Rattle.metrics_ring.specs.Slab use at, cell_of, cells, Put
+from Rattle.metrics_ring.types use slab-Entry
+from RattleGenerated.Prelude use Err, List, None, Ok, Option, Result, Some, refl, inl, inr, length, [], ℕ, true, false, Bool, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌, ◌⊎◌
+from native.List use get_elem?, get_elem?-eq-none, set
+from std.Path use ap, subst, sym, ◌∙◌
+from std.Logic use ◌≢◌
+
+abbrev next_of : List Cell → ℕ → ℕ
+next_of cells i = pick (λ cell. cell.next) cells i
+
+abbrev previous_of : List Cell → ℕ → ℕ
+previous_of cells i = pick (λ cell. cell.previous) cells i
+
+-- One slot is found by the same tag and has the same neighbors.
+abbrev Same : List Cell → List Cell → ℕ → Type 0
+Same one two i = (tag_of two i ≡ tag_of one i) × (next_of two i ≡ next_of one i) × (previous_of two i ≡ previous_of one i)
+
+same_trans : (one two three : List Cell) (i : ℕ) → Same one two i → Same two three i → Same one three i
+same_trans one two three i a b = (b.0 ∙ a.0, b.1 ∙ a.1, b.2 ∙ a.2)
+
+same_edit : (g : Cell → Cell) (x : ℕ) (cells : List Cell) → ((cell : Cell) → ((g cell).tag ≡ cell.tag) × ((g cell).next ≡ cell.next) × ((g cell).previous ≡ cell.previous)) → (i : ℕ) → Same cells (edit g x cells) i
+same_edit g x cells kept i =
+    ( peek_kept nowhere (λ cell. cell.tag) g x i cells (λ cell. (kept cell).0), peek_kept nowhere (λ cell. cell.next) g x i cells (λ cell. (kept cell).1)
+    , peek_kept nowhere (λ cell. cell.previous) g x i cells (λ cell. (kept cell).2) )
+
+same_far : (g : Cell → Cell) (x : ℕ) (cells : List Cell) (i : ℕ) → i ≢ x → Same cells (edit g x cells) i
+same_far g x cells i other = (peek_far nowhere (λ cell. cell.tag) g x i cells other, peek_far nowhere (λ cell. cell.next) g x i cells other, peek_far nowhere (λ cell. cell.previous) g x i cells other)
+
+same_passed : (older newer : ℕ) (cells : List Cell) (i : ℕ) → Same cells (passed older newer cells) i
+same_passed older newer cells i =
+    let mid = edit (λ cell. record cell { newer = newer }) older cells in
+    same_trans cells mid (passed older newer cells) i (same_edit (λ cell. record cell { newer = newer }) older cells (λ _. (refl, refl, refl)) i) (same_edit (λ cell. record cell { older = older }) newer mid (λ _. (refl, refl, refl)) i)
+
+same_last : (x newest : ℕ) (cells : List Cell) (i : ℕ) → Same cells (last_in x newest cells) i
+same_last x newest cells i =
+    let one = edit (λ cell. record cell { older = newest }) x cells in
+    let two = edit (λ cell. record cell { newer = nowhere }) x one in
+    same_trans cells two (last_in x newest cells) i
+      (same_trans cells one two i (same_edit (λ cell. record cell { older = newest }) x cells (λ _. (refl, refl, refl)) i) (same_edit (λ cell. record cell { newer = nowhere }) x one (λ _. (refl, refl, refl)) i))
+      (same_edit (λ cell. record cell { newer = x }) newest two (λ _. (refl, refl, refl)) i)
+
+same_unchained : (fuel from x next : ℕ) (cells : List Cell) (i : ℕ) → Same cells (unchained fuel from x next cells) i
+same_unchained fuel from x next cells i =
+    ( unchained_kept nowhere (λ cell. cell.tag) fuel from x next cells (λ _. refl) i, unchained_kept nowhere (λ cell. cell.next) fuel from x next cells (λ _. refl) i
+    , unchained_kept nowhere (λ cell. cell.previous) fuel from x next cells (λ _. refl) i )
+
+-- ---- Each function
+
+pub slab-impl-Slab-K-T-get_mut-returns-clause-links {𝓁} : slab-impl-Slab-K-T-get_mut-returns-clause-links-goal {𝓁}
+slab-impl-Slab-K-T-get_mut-returns-clause-links generics known =
+    let old = known.fields_of-self in
+    let lent = vec_one (record { old = old.entries; new = known.borrow-deref_mut.new }) known.deref_mut.result known.get_mut.result known.args.slot.index known.in_ok-get_mut.field-0
+      known.deref_mut.ensures.before known.deref_mut.ensures.after known.get_mut.ensures.value known.in_ok-get_mut.is in
+    let entry = known.in_ok-get_mut.field-0 in
+    let still = still_used entry.old.value known.borrow-as_mut.new known.as_mut.result known.as_mut.ensures.found known.as_mut.ensures.updates in
+    let same : cell_of entry.new ≡ cell_of entry.old = ap cell_of known.end-value ∙ ap (λ is. record (cell_of entry.old) { used = is }) still in
+    rw (known.end-self, old.is) (ap cells lent.1 ∙ cells_set old.entries known.args.slot.index entry.old entry.new lent.0 (λ cell. cell) same ∙ edit_none (λ cell. cell) known.args.slot.index (cells old.entries) (λ _. refl))
+
+pub slab-impl-Slab-K-T-tag-returns-in_err-get {𝓁} : slab-impl-Slab-K-T-tag-returns-in_err-get-goal {𝓁}
+slab-impl-Slab-K-T-tag-returns-in_err-get generics known =
+    let old = known.fields_of-self in
+    rw old.is (at_none old.entries known.args.slot.index (vec_past old.entries known.deref.result.now known.get.result known.args.slot.index known.deref.ensures.value known.get.ensures.value known.in_err-get.is))
+
+pub slab-impl-Slab-K-T-tag-returns {𝓁} : slab-impl-Slab-K-T-tag-returns-goal {𝓁}
+slab-impl-Slab-K-T-tag-returns generics known =
+    let old = known.fields_of-self in
+    rw old.is (sym (entry_part nowhere (λ cell. cell.tag) old.entries known.args.slot.index known.in_ok-get.field-0.now
+      (vec_got old.entries known.deref.result.now known.get.result known.args.slot.index known.in_ok-get.field-0 known.deref.ensures.value known.get.ensures.value known.in_ok-get.is)))
+
+pub slab-impl-Slab-K-T-next-returns-in_err-get {𝓁} : slab-impl-Slab-K-T-next-returns-in_err-get-goal {𝓁}
+slab-impl-Slab-K-T-next-returns-in_err-get generics known =
+    let old = known.fields_of-self in
+    let past = vec_past old.entries known.deref.result.now known.get.result known.args.at.index known.deref.ensures.value known.get.ensures.value known.in_err-get.is in
+    rw old.is (sym (ap (λ got. elim got [ Some cell ↦ cell.next | None ↦ nowhere ]) (at_past old.entries known.args.at.index past)))
+
+pub slab-impl-Slab-K-T-next-returns {𝓁} : slab-impl-Slab-K-T-next-returns-goal {𝓁}
+slab-impl-Slab-K-T-next-returns generics known =
+    let old = known.fields_of-self in
+    rw old.is (known.slot.ensures.value ∙ sym (entry_part nowhere (λ cell. cell.next) old.entries known.args.at.index known.in_ok-get.field-0.now
+      (vec_got old.entries known.deref.result.now known.get.result known.args.at.index known.in_ok-get.field-0 known.deref.ensures.value known.get.ensures.value known.in_ok-get.is)))
+
+nexts : {T : Type 0} (n i : ℕ) (one two : List (slab-Entry T)) → two ≡ edit (λ (entry : slab-Entry T). record entry { next = n }) i one → cells two ≡ edit (λ cell. record cell { next = n }) i (cells one)
+nexts {T} n i one two is = ap cells is ∙ cells_edit (λ (entry : slab-Entry T). record entry { next = n }) (λ cell. record cell { next = n }) i one (λ _. refl)
+
+previouses : {T : Type 0} (n i : ℕ) (one two : List (slab-Entry T)) → two ≡ edit (λ (entry : slab-Entry T). record entry { previous = n }) i one → cells two ≡ edit (λ cell. record cell { previous = n }) i (cells one)
+previouses {T} n i one two is = ap cells is ∙ cells_edit (λ (entry : slab-Entry T). record entry { previous = n }) (λ cell. record cell { previous = n }) i one (λ _. refl)
+
+pub slab-impl-Slab-K-T-join-returns-clause-links {𝓁} : slab-impl-Slab-K-T-join-returns-clause-links-goal {𝓁}
+slab-impl-Slab-K-T-join-returns-clause-links generics known =
+    let old = known.fields_of-self in
+    let x = known.args.at.index in
+    let before = known.place.result in
+    let after = known.place-2.result in
+    rw (known.end-self, old.is, sym known.place.ensures.value, sym known.place-2.ensures.value)
+      ( previouses x after known.borrow-set_next-2.new known.borrow-set_previous-2.new known.set_previous-2.ensures.value
+      ∙ ap (edit (λ cell. record cell { previous = x }) after) (nexts x before known.borrow-set_next.new known.borrow-set_next-2.new known.set_next-2.ensures.value
+      ∙ ap (edit (λ cell. record cell { next = x }) before) (nexts after x known.borrow-set_previous.new known.borrow-set_next.new known.set_next.ensures.value
+      ∙ ap (edit (λ cell. record cell { next = after }) x) (previouses before x old.entries known.borrow-set_previous.new known.set_previous.ensures.value))))
+
+pub slab-impl-Slab-K-T-part-returns-else-get-clause-links {𝓁} : slab-impl-Slab-K-T-part-returns-else-get-clause-links-goal {𝓁}
+slab-impl-Slab-K-T-part-returns-else-get-clause-links generics known =
+    let old = known.fields_of-self in
+    let past = at_past old.entries known.args.at.index (vec_past old.entries known.deref.result.now known.get-entry.result known.args.at.index known.deref.ensures.value known.get-entry.ensures.value known.in-None.is) in
+    let now = cells old.entries in
+    let x = known.args.at.index in
+    rw (known.end-self, old.is) (sym (ap (λ got. elim got [
+      | Some gone ↦ edit (λ cell. record cell { previous = gone.previous }) gone.next
+          (edit (λ cell. record cell { next = gone.next }) gone.previous (edit (λ cell. record cell { next = nowhere }) x (edit (λ cell. record cell { previous = nowhere }) x now)))
+      | None ↦ now ]) past))
+
+pub slab-impl-Slab-K-T-part-returns-else-get-clause-around {𝓁} : slab-impl-Slab-K-T-part-returns-else-get-clause-around-goal {𝓁}
+slab-impl-Slab-K-T-part-returns-else-get-clause-around generics known =
+    let old = known.fields_of-self in
+    let past = at_past old.entries known.args.at.index (vec_past old.entries known.deref.result.now known.get-entry.result known.args.at.index known.deref.ensures.value known.get-entry.ensures.value known.in-None.is) in
+    rw old.is ( sym (ap (λ got. elim got [ Some cell ↦ cell.previous | None ↦ nowhere ]) past), sym (ap (λ got. elim got [ Some cell ↦ cell.next | None ↦ nowhere ]) past) )
+
+pub slab-impl-Slab-K-T-part-returns-clause-links {𝓁} : slab-impl-Slab-K-T-part-returns-clause-links-goal {𝓁}
+slab-impl-Slab-K-T-part-returns-clause-links generics known =
+    let old = known.fields_of-self in
+    let now = cells old.entries in
+    let x = known.args.at.index in
+    let entry = known.in-Some.field-0.now in
+    let there = vec_got old.entries known.deref.result.now known.get-entry.result x known.in-Some.field-0 known.deref.ensures.value known.get-entry.ensures.value known.in-Some.is in
+    rw (known.end-self, old.is)
+      ( previouses entry.previous entry.next known.borrow-set_next-2.new known.borrow-set_previous-2.new known.set_previous-2.ensures.value
+      ∙ ap (edit (λ cell. record cell { previous = entry.previous }) entry.next) (nexts entry.next entry.previous known.borrow-set_next.new known.borrow-set_next-2.new known.set_next-2.ensures.value
+      ∙ ap (edit (λ cell. record cell { next = entry.next }) entry.previous) (nexts nowhere x known.borrow-set_previous.new known.borrow-set_next.new known.set_next.ensures.value
+      ∙ ap (edit (λ cell. record cell { next = nowhere }) x) (previouses nowhere x old.entries known.borrow-set_previous.new known.set_previous.ensures.value)))
+      ∙ sym (ap (λ got. elim got [
+        | Some gone ↦ edit (λ cell. record cell { previous = gone.previous }) gone.next
+            (edit (λ cell. record cell { next = gone.next }) gone.previous (edit (λ cell. record cell { next = nowhere }) x (edit (λ cell. record cell { previous = nowhere }) x now)))
+        | None ↦ now ]) (cells_at old.entries x ∙ ap (λ got. elim got [ Some entry ↦ Some (cell_of entry) | None ↦ None ]) there)) )
+
+pub slab-impl-Slab-K-T-part-returns-clause-around {𝓁} : slab-impl-Slab-K-T-part-returns-clause-around-goal {𝓁}
+slab-impl-Slab-K-T-part-returns-clause-around generics known =
+    let old = known.fields_of-self in
+    let x = known.args.at.index in
+    let there = vec_got old.entries known.deref.result.now known.get-entry.result x known.in-Some.field-0 known.deref.ensures.value known.get-entry.ensures.value known.in-Some.is in
+    rw old.is
+      ( known.slot.ensures.value ∙ sym (entry_part nowhere (λ cell. cell.previous) old.entries x known.in-Some.field-0.now there)
+      , known.slot-2.ensures.value ∙ sym (entry_part nowhere (λ cell. cell.next) old.entries x known.in-Some.field-0.now there) )
+
+pub slab-impl-Slab-K-T-touch-returns-clause-links {𝓁} : slab-impl-Slab-K-T-touch-returns-clause-links-goal {𝓁}
+slab-impl-Slab-K-T-touch-returns-clause-links generics known = λ i.
+    let old = known.fields_of-self in
+    let x = known.args.slot.index in
+    let is_used = seen old.entries x known.get.result known.is_none.result (rw old.is at known.get.ensures.value) known.is_none.ensures.value known.if-is_none.is in
+    let there = used_there (cells old.entries) x is_used in
+    let out = passes_there x old.entries known.borrow-unlink.new old.oldest known.borrow-unlink-2.new old.newest known.borrow-unlink-3.new known.unlink.ensures.value (omega (there, cells_length old.entries)) in
+    let mid = passed (older_of (cells old.entries) x) (newer_of (cells old.entries) x) (cells old.entries) in
+    let all : cells known.borrow-link.new ≡ last_in x known.borrow-unlink-3.new mid =
+      ap cells known.link.ensures.value ∙ cells_last x known.borrow-unlink-3.new known.borrow-unlink.new ∙ ap (last_in x known.borrow-unlink-3.new) out.0 in
+    rw (known.end-self, old.is, all)
+      (same_trans (cells old.entries) mid (last_in x known.borrow-unlink-3.new mid) i (same_passed (older_of (cells old.entries) x) (newer_of (cells old.entries) x) (cells old.entries) i) (same_last x known.borrow-unlink-3.new mid i))
+
+pub slab-impl-Slab-K-T-insert-returns-clause-links {𝓁} : slab-impl-Slab-K-T-insert-returns-clause-links-goal {𝓁}
+slab-impl-Slab-K-T-insert-returns-clause-links generics known = λ slot found.
+    let T = generics.T.Value in
+    let old = known.fields_of-self in
+    let step = known.if-free-ne4294967295 in
+    let was = cells old.entries in
+    let before = known.invariant_of-self.linked in
+    let index : slot.index ≡ step.index = ap (λ (got : Result _ _). elim got [ Ok slot ↦ slot.index | Err _ ↦ nowhere ]) (sym found) ∙ known.at.ensures.value in
+    let all : cells known.borrow-link.new ≡ last_in step.index old.newest (cells step.self-entries) = ap cells known.link.ensures.value ∙ cells_last step.index old.newest step.self-entries in
+    let made : (tag_of (cells step.self-entries) step.index ≡ known.args.tag) × ((i : ℕ) → i ≢ step.index → Same was (cells step.self-entries) i)
+        × (pick (λ cell. cell.next) (cells step.self-entries) step.index ≡ nowhere) × (pick (λ cell. cell.previous) (cells step.self-entries) step.index ≡ nowhere) = elim step.branch [
+      | inl way ↦
+        let filled_in = way.fill-free.ensures.links way.in_ok-free.field-0 way.in_ok-free.is in
+        let free = free_first old.heads was old.capacity old.len old.free old.oldest old.newest before way.if-free-ne4294967295.is in
+        let fill = filled known.args.tag known.in-Some.field-0.now in
+        rw (way.self-entries-is, way.index-is, filled_in.1)
+          (peek_here nowhere (λ cell. cell.tag) fill old.free was known.args.tag (λ _. refl) free.0, λ i other. same_far fill old.free was i other
+          , peek_here nowhere (λ cell. cell.next) fill old.free was nowhere (λ _. refl) free.0, peek_here nowhere (λ cell. cell.previous) fill old.free was nowhere (λ _. refl) free.0)
+      | inr way ↦
+        let at_end : way.in-Ok.field-0 ≡ length old.entries = grind only (way.in-Ok.is, way.try_from-index.ensures.value, way.len.ensures.value) in
+        let entry : slab-Entry T = record { tag = known.args.tag; generation = 0; chain = known.in-Some.field-0.now; older = 4294967295; newer = 4294967295; next = 4294967295; previous = 4294967295; value = Some known.args.value } in
+        let pushed : way.borrow-try_push.new ≡ old.entries ++ (entry ∷ []) =
+          elim way.try_push.ensures.value [
+            | inl done ↦ done.1
+            | inr failed ↦ absurd (grind only (failed.0, way.in-Ok-try_push.is))
+          ] in
+        rw (way.self-entries-is, way.index-is, at_end, pushed, cells_append old.entries (entry ∷ []), sym (cells_length old.entries))
+          ( peek_last nowhere (λ cell. cell.tag) was (cell_of entry)
+          , λ i other. ( peek_append nowhere (λ cell. cell.tag) was (cell_of entry) i other, peek_append nowhere (λ cell. cell.next) was (cell_of entry) i other
+                       , peek_append nowhere (λ cell. cell.previous) was (cell_of entry) i other )
+          , peek_last nowhere (λ cell. cell.next) was (cell_of entry), peek_last nowhere (λ cell. cell.previous) was (cell_of entry) )
+    ] in
+    let last = same_last step.index old.newest (cells step.self-entries) in
+    rw (known.end-self, old.is, all, index)
+      ( (last step.index).0 ∙ made.0, λ i other. same_trans was (cells step.self-entries) (last_in step.index old.newest (cells step.self-entries)) i (made.1 i other) (last i)
+      , (last step.index).1 ∙ made.2, (last step.index).2 ∙ made.3 )
+
+pub slab-impl-Slab-K-T-remove-returns-clause-links {𝓁} : slab-impl-Slab-K-T-remove-returns-clause-links-goal {𝓁}
+slab-impl-Slab-K-T-remove-returns-clause-links generics known = λ i.
+    let T = generics.T.Value in
+    let old = known.fields_of-self in
+    let step = known.if-at-index in
+    let x = known.args.slot.index in
+    let taken = known.in_ok-value.field-0 in
+    let was = cells old.entries in
+    let emptied = known.empty-value.ensures.links taken known.in_ok-value.is in
+    let had : at old.entries x ≡ Some taken.0 = (subst (λ (result : Option (T × ℕ × ℕ)). elim result [
+        | None ↦ (known.borrow-empty.new ≡ old.entries) × (at old.entries x ≡ None)
+        | Some taken ↦ (at old.entries x ≡ Some taken.0) × Put x None old.entries known.borrow-empty.new × (length known.borrow-empty.new ≡ length old.entries)
+      ]) known.in_ok-value.is known.empty-value.ensures.value).0 in
+    let there = used_there was x (value_used old.entries x ∙ ap (λ got. elim got [ Some _ ↦ true | None ↦ false ]) had) in
+    let one = cells known.borrow-empty.new in
+    let two = cells known.borrow-unlink.new in
+    let three = cells step.self-entries in
+    let out = passes_there x known.borrow-empty.new known.borrow-unlink.new old.oldest known.borrow-unlink-2.new old.newest known.borrow-unlink-3.new known.unlink.ensures.value
+      (omega (there, cells_length known.borrow-empty.new, ap length emptied.2, edit_length empties x was)) in
+    let first : Same was one i = subst (λ all. Same was all i) (sym emptied.2) (same_edit empties x was (λ _. (refl, refl, refl)) i) in
+    let second : Same one two i = subst (λ all. Same one all i) (sym out.0) (same_passed (older_of one x) (newer_of one x) one i) in
+    let third : Same two three i = elim step.branch [
+      | inl way ↦ rw way.self-entries-is (refl, refl, refl)
+      | inr way ↦ rw (way.self-entries-is, way.unchain.ensures.links) (same_unchained (length known.borrow-unlink.new) known.unwrap_or-at.result x taken.2 two i)
+    ] in
+    let last : cells known.borrow-set_chain.new ≡ edit (leads_to old.free) x three =
+      ap cells known.set_chain.ensures.value ∙ cells_edit (λ (entry : slab-Entry T). record entry { chain = old.free }) (leads_to old.free) x step.self-entries (λ _. refl) in
+    rw (known.end-self, old.is, last)
+      (same_trans was one (edit (leads_to old.free) x three) i first (same_trans one two (edit (leads_to old.free) x three) i second
+        (same_trans two three (edit (leads_to old.free) x three) i third (same_edit (leads_to old.free) x three (λ _. (refl, refl, refl)) i))))

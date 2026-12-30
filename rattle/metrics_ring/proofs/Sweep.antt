@@ -1,0 +1,203 @@
+-- What goes with the clock, how a series is reached, and how one change of a series is taken back.
+from RattleGenerated.Prelude use ThisTarget
+mod Sweep ⦃this_target : ThisTarget⦄ where
+from Rattle.metrics_ring.crate.needs use
+    place-impl-HotRing-add_prefix-returns-goal, place-impl-HotRing-add_prefix-returns-then-not-has_child_left-goal, place-impl-HotRing-place-returns-goal, place-impl-HotRing-reach-returns-goal, table-impl-HotRing-expire-loop-self-2-preserved-goal, table-impl-HotRing-expire-loop-self-3-preserved-goal, table-impl-HotRing-expire-loop-self-4-preserved-goal, table-impl-HotRing-expire-loop-self-preserved-goal, tables-impl-Tables-revert-returns-goal
+from native.Bool use eqb, eqb-eq-true_iff
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, inl, inr, refl, true, length, ℕ, ⊤, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from Rattle.metrics_ring.crate.proofs.Chain use beside_refl, repays_trans, cells_beside, goes_beside, goes_thins, goes_trans, recalls_trans, thins_beside, thins_trans
+from Rattle.metrics_ring.crate.proofs.Senders use forgets_then
+from Rattle.metrics_ring.crate.proofs.Texts use beside_aside, beside_kept
+from Rattle.metrics_ring.crate.proofs.Theory use ages_refl, alike_refl, fades_cells, fades_same, fades_trans, fades_unwinds, lapses_refl, lapses_same, lapses_trans, moving_subject
+from Rattle.metrics_ring.specs.Emitters use Senders
+from Rattle.metrics_ring.specs.Ledger use
+    Repays, Ages, Alike, Around, Aside, back_in, Beside, cell, Drops, Fades, Homes, Lapses, Past, Recalls, Restores, Reverses, Ring, SameNames, Scopes, subject, Tables, taken_back, Thins, Tidies, unstep
+from Rattle.metrics_ring.specs.Series use histogrammed, Moving, Series
+from Rattle.metrics_ring.specs.Names use Backed
+from Rattle.metrics_ring.crate.proofs.Names use kept_refl
+from Rattle.metrics_ring.specs.Slab use at, Put
+from Rattle.metrics_ring.specs.Story use Fewer, Silent
+from Rattle.metrics_ring.specs.Tables use Table
+from Rattle.metrics_ring.types use emitter-Emitter, journal-Op, series-SeriesId, slab-Slot, table-StoredEvent
+use Rattle.metrics_ring.types as types
+from std.Logic use ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- What goes with the clock
+
+abbrev Sweeps : Ring → Ring → Type 0
+Sweeps old new = Fades old new × Lapses old new × Fewer old new × (new.tables.limits ≡ old.tables.limits) × Recalls old.forgotten_ms old.tombstones new.forgotten_ms new.tombstones × Repays old new
+
+sweeps_thins : (one two three : Ring) → Sweeps one two → Thins two three → Sweeps one three
+sweeps_thins one two three a (((emitters, _, _, _, time, _, _, limits, recalls), events, repaid), back) =
+    ( fades_trans one two three limits (omega (time)) a.0 (fades_unwinds two three back)
+    , lapses_trans one two three limits (omega (time)) a.1 (lapses_same two three events)
+    , forgets_then one.tables.limits one.emitters two.emitters three.emitters two.now_ms three.now_ms time a.2 (λ i. ap (λ (table : Senders). at table.entries i) emitters)
+    , limits ∙ a.3
+    , recalls_trans one.forgotten_ms one.tombstones two.forgotten_ms two.tombstones three.forgotten_ms three.tombstones a.4 recalls
+    , repays_trans one two three a.5 repaid )
+
+sweeps_forget : (one two : Ring) (emitters : Senders) (silent : ℕ) (emitter : emitter-Emitter) → Sweeps one two → Put silent None two.emitters.entries emitters.entries
+    → at two.emitters.entries silent ≡ Some emitter → Silent two.tables.limits two.now_ms emitter → Sweeps one (record two { emitters = emitters })
+sweeps_forget one two emitters silent emitter a (gone, rest) here quiet =
+    let three : Ring = record two { emitters = emitters } in
+    ( fades_trans one two three refl omega a.0 (fades_same two three refl (λ _ _. refl))
+    , lapses_trans one two three refl omega a.1 (lapses_refl two)
+    , fewer, a.3, a.4, a.5 )
+  where
+    pick : (i : ℕ) (is : Bool) → eqb i silent ≡ is
+        → (at emitters.entries i ≡ at one.emitters.entries i) ⊎ ((at emitters.entries i ≡ None) × (was : emitter-Emitter) × (at one.emitters.entries i ≡ Some was) × Silent one.tables.limits two.now_ms was)
+    pick i false other =
+        let same : at emitters.entries i ≡ at two.emitters.entries i = rest i (λ is. grind (other, (eqb-eq-true_iff i silent).1 is)) in
+        elim (a.2 i) [ inl kept ↦ inl (same ∙ kept) | inr (none, was, there, old) ↦ inr (same ∙ none, was, there, old) ]
+    pick i true is =
+        let found : i ≡ silent = (eqb-eq-true_iff i silent).0 is in
+        let there : at two.emitters.entries i ≡ Some emitter = ap (at two.emitters.entries) found ∙ here in
+        elim (a.2 i) [
+        | inl kept ↦ inr (ap (at emitters.entries) found ∙ gone, emitter, sym kept ∙ there, subst (λ limits. Silent limits two.now_ms emitter) a.3 quiet)
+        | inr (none, _, _, _) ↦ absurd (grind (none, there)) ]
+    fewer : Fewer one (record two { emitters = emitters })
+    fewer i = pick i (eqb i silent) refl
+
+sweeps_event : (one two three : Ring) (i : ℕ) (event : table-StoredEvent) → Sweeps one two → Tidies two three → Drops i two.tables.events three.tables.events
+    → at two.tables.events.entries i ≡ Some event → Past two event → Sweeps one three
+sweeps_event one two three i event a ((emitters, _, _, _, time, _, _, limits, recalls), exact, overflow, names, repaid) drops here past =
+    ( fades_trans one two three limits (omega (time)) a.0 still
+    , lapses_trans one two three limits (omega (time)) a.1 lapse
+    , forgets_then one.tables.limits one.emitters two.emitters three.emitters two.now_ms three.now_ms time a.2 (λ i. ap (λ (table : Senders). at table.entries i) emitters)
+    , limits ∙ a.3
+    , recalls_trans one.forgotten_ms one.tombstones two.forgotten_ms two.tombstones three.forgotten_ms three.tombstones a.4 recalls
+    , repays_trans one two three a.5 repaid )
+  where
+    still : Fades two three
+    still = fades_cells two three (cells_beside two.tables three.tables exact overflow) names
+    lapse : Lapses two three
+    lapse j = elim (drops j) [
+      | inl same ↦ inl same
+      | inr (is, none) ↦ inr (none, event, ap (at two.tables.events.entries) is ∙ here, omega (past, time, ap (λ (of : types.limits-Limits). of.of.window_ms) limits)) ]
+
+pub table-impl-HotRing-expire-loop-self-preserved {𝓁} : table-impl-HotRing-expire-loop-self-preserved-goal {𝓁}
+table-impl-HotRing-expire-loop-self-preserved known =
+    sweeps_thins known.args.self.old known.loop-self.self known.borrow-evict.new known.loop-self.invariant known.evict.ensures.value
+
+pub table-impl-HotRing-expire-loop-self-2-preserved {𝓁} : table-impl-HotRing-expire-loop-self-2-preserved-goal {𝓁}
+table-impl-HotRing-expire-loop-self-2-preserved known =
+    sweeps_thins known.args.self.old known.loop-self-2.self known.borrow-evict-2.new known.loop-self-2.invariant known.evict-2.ensures.value
+
+pub table-impl-HotRing-expire-loop-self-3-preserved {𝓁} : table-impl-HotRing-expire-loop-self-3-preserved-goal {𝓁}
+table-impl-HotRing-expire-loop-self-3-preserved known =
+    let two = known.loop-self-3.self in
+    let (emitter, here, silent) = known.silent_emitter-silent.ensures.value known.in-Some-silent_emitter.field-0 known.in-Some-silent_emitter.is in
+    subst (Sweeps known.args.self.old) (sym known.forget.ensures.value)
+      (sweeps_forget known.args.self.old two known.borrow-forget.new.emitters known.in-Some-silent_emitter.field-0.index emitter known.loop-self-3.invariant known.forget.ensures.gone here silent)
+
+pub table-impl-HotRing-expire-loop-self-4-preserved {𝓁} : table-impl-HotRing-expire-loop-self-4-preserved-goal {𝓁}
+table-impl-HotRing-expire-loop-self-4-preserved known =
+    let two = known.loop-self-4.self in
+    let index = known.in-Some-oldest-2.field-0.index in
+    let event = known.in-Some-get-3.field-0.now in
+    let here : at two.tables.events.entries index ≡ Some event = grind (known.get-event.ensures.value, known.in-Some-get-3.is, known.fields_of-self-5.is) in
+    let past : Past two event = omega (known.saturating_add.ensures.value, known.if-saturating_add-now_ms.is, ap (λ (ring : Ring). ring.tables.limits.of.window_ms) known.fields_of-self-5.is, ap (λ (ring : Ring). ring.now_ms) known.fields_of-self-5.is, known.ranges-fields_of-self-5.self-now_ms) in
+    sweeps_event known.args.self.old two known.borrow-evict_event.new index event known.loop-self-4.invariant known.evict_event.ensures.value known.evict_event.ensures.gone here past
+
+-- ---- How a series is reached
+
+-- The same ring with other prefixes.
+beside_tables : (one : Ring) (tables : Tables) → Aside one.tables tables → Scopes one.tables tables → Beside one (record one { tables = tables })
+beside_tables one tables aside scopes =
+    beside_aside one (record one { tables = tables }) ((refl, refl, refl, refl, refl, refl, refl, aside.2, inl (refl, refl)), aside.3, rw (aside.0, aside.1) (λ _. refl)) refl aside scopes
+
+with_tables : (one two : Ring) (old new : Tables) → two ≡ record one { tables = new } → one.tables ≡ old → Aside old new → Scopes old new → Beside one two
+with_tables one two old new is was aside scopes = rw (is) (beside_tables one new (rw (was) aside) (rw (was) scopes))
+
+pub place-impl-HotRing-reach-returns {𝓁} : place-impl-HotRing-reach-returns-goal {𝓁}
+place-impl-HotRing-reach-returns known =
+    let start = known.args.self.old in
+    let one = known.loop-scope.self in
+    let two = known.after-loop-scope.self in
+    let come : Thins start one = known.loop-scope.invariant in
+    let there : Thins start two = elim known.after-loop-scope.branch [
+      | inl way ↦ rw (way.self-is) come
+      | inr (inl way) ↦ rw (way.self-is) (thins_trans start one way.borrow-add_prefix.new come way.add_prefix.ensures.value)
+      | inr (inr (inl way)) ↦ rw (way.self-is) (elim way.match-child.branch [
+        | inl found ↦ rw (found.self-is) come
+        | inr made ↦ rw (made.self-is) (thins_trans start one made.borrow-add_prefix.new come made.add_prefix.ensures.value) ])
+      | inr (inr (inr way)) ↦ rw (way.self-is) come ] in
+    let held : Thins two known.args.self.new =
+        thins_beside two known.args.self.new (with_tables two known.args.self.new known.fields_of-self-2.tables known.borrow-hold.new (grind (known.end-self, known.fields_of-self-2.is)) (grind (known.fields_of-self-2.is))
+          known.hold.ensures.value known.hold.ensures.scopes) in
+    thins_trans start two known.args.self.new there held
+
+pub place-impl-HotRing-place-returns {𝓁} : place-impl-HotRing-place-returns-goal {𝓁}
+place-impl-HotRing-place-returns known =
+    let one = known.args.self.old in
+    let two = known.borrow-reach.new in
+    let three = known.borrow-place_at-2.new in
+    let ops = known.args.log.old.ops in
+    let ops-2 = known.args.log.new.ops in
+    goes_trans one ops three ops-2 known.args.self.new ops-2
+      (goes_trans one ops two ops three ops-2 (goes_thins one ops two ops known.reach-reached.ensures.value refl) known.place_at-placed.ensures.value)
+      (goes_beside three ops-2 known.args.self.new ops-2 known.release.ensures.value refl)
+
+pub place-impl-HotRing-add_prefix-returns-then-not-has_child_left {𝓁} : place-impl-HotRing-add_prefix-returns-then-not-has_child_left-goal {𝓁}
+place-impl-HotRing-add_prefix-returns-then-not-has_child_left known =
+    rw (known.end-self) (thins_beside known.args.self.old known.args.self.old (beside_refl known.args.self.old))
+
+-- ---- One change of a series is taken back
+
+alike_ages : (one : Option Series) → Alike one one × Ages one one
+alike_ages one = (alike_refl one, ages_refl one)
+
+reverses_exact : (id : series-SeriesId) (slot : slab-Slot ⊤) (op : journal-Op) (old new : Tables) → id ≡ types.series-SeriesId.Exact slot → Around old new
+    → new.overflow ≡ old.overflow → Restores slot.index op old.exact new.exact → Moving id op → Reverses op old new
+reverses_exact id slot op old new is around rest restores moving = (around, go)
+  where
+    unstepped : (is_over : Bool) (i : ℕ) (found : Option Series) → unstep op is_over i found ≡ back_in (Some (types.series-SeriesId.Exact slot)) op is_over i found
+    unstepped is_over i found = ap (λ whose. back_in whose op is_over i found) ((moving_subject id op moving).0 ∙ ap Some is)
+    go : (is_over : Bool) (i : ℕ) → Alike (unstep op is_over i (cell is_over i old)) (cell is_over i new) × Ages (cell is_over i old) (cell is_over i new)
+    go true i = rw (unstepped true i (cell true i old), rest) (alike_ages (at old.overflow.entries i))
+    go false i = rw (unstepped false i (cell false i old)) (restores i)
+
+reverses_overflow : (id : series-SeriesId) (slot : slab-Slot ⊤) (op : journal-Op) (old new : Tables) → id ≡ types.series-SeriesId.Overflow slot → Around old new
+    → new.exact ≡ old.exact → Restores slot.index op old.overflow new.overflow → Moving id op → Reverses op old new
+reverses_overflow id slot op old new is around rest restores moving = (around, go)
+  where
+    unstepped : (is_over : Bool) (i : ℕ) (found : Option Series) → unstep op is_over i found ≡ back_in (Some (types.series-SeriesId.Overflow slot)) op is_over i found
+    unstepped is_over i found = ap (λ whose. back_in whose op is_over i found) ((moving_subject id op moving).0 ∙ ap Some is)
+    go : (is_over : Bool) (i : ℕ) → Alike (unstep op is_over i (cell is_over i old)) (cell is_over i new) × Ages (cell is_over i old) (cell is_over i new)
+    go false i = rw (unstepped false i (cell false i old), rest) (alike_ages (at old.exact.entries i))
+    go true i = rw (unstepped true i (cell true i old)) (restores i)
+
+pub tables-impl-Tables-revert-returns {𝓁} : tables-impl-Tables-revert-returns-goal {𝓁}
+tables-impl-Tables-revert-returns known = λ moving.
+    elim known.match-id.branch [
+      | inl way ↦ reverses_exact known.args.id way.in-Exact.field-0 known.args.op known.args.self.old known.args.self.new way.in-Exact.is (ap (λ x. x.limits) known.end-self, ap (λ x. x.events) known.end-self)
+          (ap (λ x. x.overflow) known.end-self ∙ way.self-overflow-is) (rw (ap (λ x. x.exact) known.end-self, way.self-exact-is) (way.revert_at.ensures.slots known.args.id moving)) moving
+      | inr way ↦ reverses_overflow known.args.id way.in-Overflow.field-0 known.args.op known.args.self.old known.args.self.new way.in-Overflow.is (ap (λ x. x.limits) known.end-self, ap (λ x. x.events) known.end-self)
+          (ap (λ x. x.exact) known.end-self ∙ way.self-exact-is) (rw (ap (λ x. x.overflow) known.end-self, way.self-overflow-is) (way.revert_at-in-Overflow.ensures.slots known.args.id moving)) moving ]
+
+last_prefix : (one two : Ring) (old new : Tables) → two ≡ record one { tables = new } → one.tables ≡ old → Aside old new → Homes old new → Backed one.tables.exact one.tables.overflow one.symbols → Beside one two
+last_prefix one two old new is was aside homes backed =
+    let same : Aside one.tables new = rw (was) aside in
+    let there : Backed new.exact new.overflow one.symbols = rw (same.0, same.1) backed in
+    rw (is) (beside_kept one (record one { tables = new }) ((refl, refl, refl, refl, refl, refl, refl, same.2, inl (refl, refl)), same.3, rw (same.0, same.1) (λ _. refl)) same.0 same.1 (rw (was) homes) (kept_refl one.symbols) backed there)
+
+pub place-impl-HotRing-add_prefix-returns {𝓁} : place-impl-HotRing-add_prefix-returns-goal {𝓁}
+place-impl-HotRing-add_prefix-returns known =
+    let start = known.args.self.old in
+    let two = known.after-if-is_full.self in
+    let tables = known.borrow-add_prefix.new in
+    let made = known.add_prefix.ensures in
+    let room : Thins start two × Backed two.tables.exact two.tables.overflow two.symbols = elim known.after-if-is_full.branch [
+      | inr way ↦ rw (way.self-is) (thins_beside start start (beside_refl start), rw (known.fields_of-self.is) known.invariant_of-self.backed)
+      | inl way ↦
+          let one : Ring = record start { tables = way.borrow-hold.new } in
+          let held : Beside start one = with_tables start one known.fields_of-self.tables way.borrow-hold.new refl (grind (known.fields_of-self.is)) way.hold.ensures.value way.hold.ensures.scopes in
+          let freed : Thins one way.borrow-reclaim.new = grind (way.reclaim.ensures.value, known.fields_of-self.is) in
+          let left : Beside way.borrow-reclaim.new two = with_tables way.borrow-reclaim.new two way.fields_of-self-2.tables way.borrow-let_go.new (grind (way.self-is, way.fields_of-self-2.is)) (grind (way.fields_of-self-2.is))
+            way.let_go.ensures.value way.let_go.ensures.scopes in
+          ( thins_trans start way.borrow-reclaim.new two (thins_trans start one way.borrow-reclaim.new (thins_beside start one held) freed) (thins_beside way.borrow-reclaim.new two left)
+          , rw (way.self-is, way.let_go.ensures.value.0, way.let_go.ensures.value.1) way.invariant_of-self-2.backed ) ] in
+    let last : Beside two known.args.self.new = last_prefix two known.args.self.new known.after-if-is_full.self-tables tables (grind (known.end-self, known.after-if-is_full.self-is_built)) (grind (known.after-if-is_full.self-is_built))
+        made.value made.homes room.1 in
+    thins_trans start two known.args.self.new room.0 (thins_beside two known.args.self.new last)

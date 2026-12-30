@@ -1,9 +1,9 @@
 //! Tags that a peer can't predict, from SipHash-1-3 with keys that only the owner of the ring has.
 
-use std::hash::{DefaultHasher, Hasher};
 use crate::error::RingInitError;
-use crate::identity::{Identity, OverflowClass, Position, SeriesClass, Stamped};
+use crate::identity::{next_fold, Identity, OverflowClass, SeriesClass, Stamped};
 use crate::series::StreamKind;
+use crate::sip::Sip;
 
 /// Two keys that the caller drew at random for this start of the process. There is no default, and none is all zeros.
 #[derive(Copy, Clone, Drop)]
@@ -25,40 +25,42 @@ impl HashSeed {
 #[derive(Copy, Clone, Drop)]
 pub struct SeededState { seed: HashSeed }
 
-/// Each part is preceded by its length, so no two lists of parts write the same bytes.
-fn write_part(hasher: &mut DefaultHasher, text: &str) {
-    hasher.write_u64(text.len() as u64);
-    hasher.write(text.as_bytes());
-}
-
-fn write_labels(hasher: &mut DefaultHasher, identity: &Identity<'_>) {
-    let mut at = Position::start();
-    for index in 0..identity.labels.bound() {
-        let Some((label, next)) = identity.labels.next(at) else { break; };
-        write_part(hasher, label.key());
+fn write_labels(sip: &mut Sip, identity: &Identity<'_>)
+    ensures { sip.new ≡ specs.identity.write_labels (specs.identity.want identity.now.plan.now (specs.identity.stamped identity.now.labels.peer.now identity.now.labels.verified.now)) sip.old }
+{
+    let mut rest = identity.labels;
+    let mut plan = identity.plan;
+    'walk: while let Some((label, after)) = rest.next() {
+        let (is_folded, later) = next_fold(plan);
+        sip.text(label.key());
         // No text has this length, so a folded value is none that a peer can send.
-        if identity.is_folded(index) { hasher.write_u64(u64::MAX); } else { write_part(hasher, label.value()); }
-        at = next;
+        if is_folded { sip.word(u64::MAX); } else { sip.text(label.value()); }
+        rest = after;
+        plan = later;
     }
 }
 
 impl SeededState {
     pub fn new(seed: HashSeed) -> SeededState { SeededState { seed } }
 
-    fn hasher(&self, domain: u64) -> DefaultHasher {
-        let mut hasher = DefaultHasher::new_with_keys(self.seed.key0, self.seed.key1);
-        hasher.write_u64(domain);
-        hasher
+    fn sip(&self, domain: u64) -> Sip
+        ensures { result ≡ specs.identity.domain domain self.now }
+    {
+        let mut sip = Sip::new(self.seed.key0, self.seed.key1);
+        sip.word(domain);
+        sip
     }
 
-    pub fn series(&self, identity: &Identity<'_>) -> u64 {
-        let mut hasher = self.hasher(1);
-        hasher.write_u64(match identity.class {
+    pub fn series(&self, identity: &Identity<'_>) -> u64
+        ensures { result ≡ specs.identity.series_tag self.now (specs.identity.asked identity.now) }
+    {
+        let mut sip = self.sip(1);
+        sip.word(match identity.class {
             SeriesClass::Exact => 0,
             SeriesClass::Overflow(OverflowClass::Detail) => 1,
             SeriesClass::Overflow(OverflowClass::CatchAll) => 2,
         });
-        hasher.write_u64(match identity.kind {
+        sip.word(match identity.kind {
             StreamKind::DeltaInteger => 0,
             StreamKind::DeltaFloat => 1,
             StreamKind::DeltaHistogram => 2,
@@ -68,80 +70,81 @@ impl SeededState {
             StreamKind::GaugeInteger => 6,
             StreamKind::GaugeFloat => 7,
         });
-        write_part(&mut hasher, identity.scope);
-        write_part(&mut hasher, identity.name);
-        write_labels(&mut hasher, identity);
-        hasher.finish()
+        sip.text(identity.scope);
+        sip.text(identity.name);
+        write_labels(&mut sip, identity);
+        sip.finish()
     }
 
     /// All kinds of series with one scope, name and labels.
     pub fn group(&self, scope: &str, name: &str, labels: &Stamped<'_>) -> u64 {
-        let mut hasher = self.hasher(2);
-        write_part(&mut hasher, scope);
-        write_part(&mut hasher, name);
-        let mut at = Position::start();
+        let mut sip = self.sip(2);
+        sip.text(scope);
+        sip.text(name);
+        let mut rest = *labels;
         for _ in 0..labels.bound() {
-            let Some((label, next)) = labels.next(at) else { break; };
-            write_part(&mut hasher, label.key());
-            write_part(&mut hasher, label.value());
-            at = next;
+            let Some((label, after)) = rest.next() else { break; };
+            sip.text(label.key());
+            sip.text(label.value());
+            rest = after;
         }
-        hasher.finish()
+        sip.finish()
     }
 
     /// A child's tag takes its parent's, so a whole path costs one pass over the scope.
     pub fn prefix(&self, parent: u64, segment: &str) -> u64 {
-        let mut hasher = self.hasher(3);
-        hasher.write_u64(parent);
-        write_part(&mut hasher, segment);
-        hasher.finish()
+        let mut sip = self.sip(3);
+        sip.word(parent);
+        sip.text(segment);
+        sip.finish()
     }
 
     pub fn pair(&self, key: &str, value: &str) -> u64 {
-        let mut hasher = self.hasher(4);
-        write_part(&mut hasher, key);
-        write_part(&mut hasher, value);
-        hasher.finish()
+        let mut sip = self.sip(4);
+        sip.text(key);
+        sip.text(value);
+        sip.finish()
     }
 
     pub fn event(&self, emitter_id: u64, run_id: u128, seq: u64, scope: &str) -> u64 {
-        let mut hasher = self.hasher(5);
-        hasher.write_u64(emitter_id);
-        hasher.write_u64((run_id >> 64) as u64);
-        hasher.write_u64((run_id & 0xffff_ffff_ffff_ffff) as u64);
-        hasher.write_u64(seq);
-        write_part(&mut hasher, scope);
-        hasher.finish()
+        let mut sip = self.sip(5);
+        sip.word(emitter_id);
+        sip.word((run_id >> 64) as u64);
+        sip.word((run_id & 0xffff_ffff_ffff_ffff) as u64);
+        sip.word(seq);
+        sip.text(scope);
+        sip.finish()
     }
 
-    pub fn emitter(&self, emitter_id: u64) -> u64 {
-        let mut hasher = self.hasher(6);
-        hasher.write_u64(emitter_id);
-        hasher.finish()
+    pub fn emitter(&self, emitter_id: u64) -> u64
+        ensures { result ≡ specs.identity.emitter_tag self.now emitter_id }
+    {
+        let mut sip = self.sip(6);
+        sip.word(emitter_id);
+        sip.finish()
     }
 
     pub fn symbol(&self, text: &str) -> u64 {
-        let mut hasher = self.hasher(7);
-        write_part(&mut hasher, text);
-        hasher.finish()
+        let mut sip = self.sip(7);
+        sip.text(text);
+        sip.finish()
     }
 
     /// Any bytes that a table beside the ring is keyed by, such as a canonical query.
     pub fn bytes(&self, bytes: &[u8]) -> u64 {
-        let mut hasher = self.hasher(10);
-        hasher.write_u64(bytes.len() as u64);
-        hasher.write(bytes);
-        hasher.finish()
+        let mut sip = self.sip(10);
+        sip.bytes(bytes);
+        sip.finish()
     }
 
     /// A name for the ring of this seed and first time. It is never 0.
     pub fn epoch(&self, initial_ms: u64) -> u128
         ensures { 0 < result }
     {
-        let mut high = self.hasher(8);
-        high.write_u64(initial_ms);
-        let mut low = self.hasher(9);
-        low.write_u64(initial_ms);
+        let mut high = self.sip(8);
+        high.word(initial_ms);
+        let mut low = self.sip(9);
+        low.word(initial_ms);
         (((high.finish() as u128) << 64) | (low.finish() as u128)).max(1)
     }
 }

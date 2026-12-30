@@ -1,0 +1,600 @@
+-- The lists of the prefixes through each change of the tables.
+from RattleGenerated.Prelude use ThisTarget
+mod Lists ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], inl, inr, length, refl, ℕ, ⊤, true, false, ◌+◌, ◌<◌, ◌≤◌, ◌≡◌, ◌⊎◌, ◌∷◌
+from Prim.Native.Nat use suc, zero
+from native.Bool use eqb
+from native.Bool use eqb-eq-false_iff, eqb-eq-true_iff
+from std.Logic use ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use same_or_not
+from Rattle.metrics_ring.crate.proofs.Catalog use catalog_back, catalog_front, catalog_less, catalog_same, ends_in, Gains, gains_same, lists_loose, Loses, loses_same, own_real, Prefixes, Says
+from Rattle.metrics_ring.crate.proofs.Links use Shift
+from Rattle.metrics_ring.crate.proofs.Listing use empty_row, Fresh, owned_none, owned_once, row_first
+from Rattle.metrics_ring.crate.proofs.Swaps use kept as kept_out, look, swapped, tick
+from Rattle.metrics_ring.specs.Links use Both, Cell, joined, Listing, Lists, nowhere, parted, Row, Stop
+from Rattle.metrics_ring.specs.Slab use at, cells, Gives, next_at, previous_at, Relinked, Swaps, Takes, total, weigh
+from Rattle.metrics_ring.specs.Series use Series
+from Rattle.metrics_ring.specs.Slab use Alike as Beside
+from Rattle.metrics_ring.specs.Tables use Catalog, child_ends, Counted, event_ends, event_node, exact_ends, first_of, instead, is_at, is_child_of, is_detail_at, is_event_at, is_floor_at, is_slot, Listed, node_of, of_slot, overflow_ends, own_at, parent_of, place, Points, SameEnds, SameLists, Slots, Table, when
+from Rattle.metrics_ring.types use prefix-Prefix, slab-Entry, slab-Slot, table-StoredEvent
+
+-- ---- What a sum says of one value
+
+pub there_by : {T : Type 0} (f : T → ℕ) (entries : List (slab-Entry T)) (i : ℕ) (value : T) → at entries i ≡ Some value → f value ≤ total f entries
+there_by f [] i value is = absurd (grind is)
+there_by f (entry ∷ entries) zero value is = omega (ap (weigh f) is)
+there_by f (entry ∷ entries) (suc i) value is = omega (there_by f entries i value is)
+
+abbrev Some-by : {T : Type 0} → (T → ℕ) → List (slab-Entry T) → Type 0
+Some-by {T} f entries = (i : ℕ) × (value : T) × (at entries i ≡ Some value) × (f value ≢ 0)
+
+pub some_by : {T : Type 0} (f : T → ℕ) (entries : List (slab-Entry T)) → total f entries ≢ 0 → Some-by f entries
+some_by f [] some = absurd (some refl)
+some_by {T} f (entry ∷ entries) some = go entry.value refl (some_by f entries)
+  where
+    go : (found : Option T) → entry.value ≡ found → (total f entries ≢ 0 → Some-by f entries) → Some-by f (entry ∷ entries)
+    go None is rest = let more = rest (λ none. some (omega (ap (weigh f) is, none))) in (suc more.0, more.1, more.2, more.3)
+    go (Some value) is rest = elim (same_or_not (f value) 0) [
+        | inl none ↦ let more = rest (λ no. some (omega (ap (weigh f) is, none, no))) in (suc more.0, more.1, more.2, more.3)
+        | inr one ↦ (0, value, is, one) ]
+
+pub weigh_some : {T : Type 0} (f : T → ℕ) (found : Option T) → weigh f found ≢ 0 → (value : T) × (found ≡ Some value)
+weigh_some f None some = absurd (some refl)
+weigh_some f (Some value) some = (value, refl)
+
+pub one_at : (x : ℕ) → when (eqb x x) ≡ 1
+one_at x = elim (tick x x) [ inl is ↦ is.1 | inr other ↦ absurd (other.0 refl) ]
+
+owned_by : {T : Type 0} (of : T → Option ℕ) (table : Table T) (i q : ℕ) → own_at of table i ≡ Some q → (value : T) × (at table.entries i ≡ Some value) × (of value ≡ Some q)
+owned_by {T} of table i q is = go (at table.entries i) refl
+  where
+    go : (found : Option T) → at table.entries i ≡ found → (value : T) × (at table.entries i ≡ Some value) × (of value ≡ Some q)
+    go None none = absurd (owned_none (own_at of table i) q (ap (λ found. elim found [ Some value ↦ of value | None ↦ None ]) none) is)
+    go (Some value) some = (value, some, sym (ap (λ found. elim found [ Some value ↦ of value | None ↦ None ]) some) ∙ is)
+
+own_by : {T : Type 0} (of : T → Option ℕ) (table : Table T) (i q : ℕ) (value : T) → at table.entries i ≡ Some value → of value ≡ Some q → own_at of table i ≡ Some q
+own_by of table i q value some is = ap (λ found. elim found [ Some value ↦ of value | None ↦ None ]) some ∙ is
+
+own_gone : {T : Type 0} (of : T → Option ℕ) (table : Table T) (i : ℕ) → at table.entries i ≡ None → own_at of table i ≡ None
+own_gone of table i none = ap (λ found. elim found [ Some value ↦ of value | None ↦ None ]) none
+
+nobody : {T : Type 0} (of : T → Option ℕ) (f g : T → ℕ) (table : Table T) (q : ℕ) → ((value : T) → of value ≡ Some q → f value + g value ≢ 0)
+    → total f table.entries ≡ 0 → total g table.entries ≡ 0 → (i : ℕ) → own_at of table i ≡ Some q → ⊥
+nobody of f g table q counts none-f none-g i mine =
+    let held = owned_by of table i q mine in
+    counts held.0 held.2 (omega (none-f, none-g, there_by f table.entries i held.0 held.1, there_by g table.entries i held.0 held.1))
+
+-- ---- The ends of the lists
+
+pub ends_from : (ends : Says) (prefixes : Prefixes) (q : ℕ) (e : ℕ × Option ℕ) → ends_in ends prefixes q ≡ Some e
+    → (prefix : prefix-Prefix) × (at prefixes.entries q ≡ Some prefix) × (ends prefix ≡ e)
+ends_from ends prefixes q e is = go (at prefixes.entries q) refl
+  where
+    go : (found : Option prefix-Prefix) → at prefixes.entries q ≡ found → (prefix : prefix-Prefix) × (at prefixes.entries q ≡ Some prefix) × (ends prefix ≡ e)
+    go None none = absurd (grind only (sym (ap (of_slot ends) none) ∙ is))
+    go (Some prefix) some = (prefix, some, grind only (sym (ap (of_slot ends) some) ∙ is))
+
+pair_same : (one two : ℕ × Option ℕ) → Some one ≡ Some two → (one.0 ≡ two.0) × (one.1 ≡ two.1)
+pair_same one two same =
+    let is : one ≡ two = grind only (same) in
+    (ap (λ e. e.0) is, ap (λ e. e.1) is)
+
+-- What the prefix that changed lists now.
+ends_now : (ends : Says) (after : prefix-Prefix) (pre : Prefixes) (p q begin first : ℕ) (stop last : Option ℕ) → q ≡ p → at pre.entries p ≡ Some after → ends after ≡ (first, last)
+    → ends_in ends pre q ≡ Some (begin, stop) → (first ≡ begin) × (last ≡ stop)
+ends_now ends after pre p q begin first stop last here now heads is =
+    pair_same (first, last) (begin, stop) (ap Some (sym heads) ∙ sym (ap (of_slot ends) (ap (at pre.entries) here ∙ now)) ∙ is)
+
+pub quiet_ends : (ends : Says) (R : prefix-Prefix → prefix-Prefix → Type 0) (n : ℕ) (pre pre-2 : Prefixes) → Swaps R n pre pre-2
+    → ((one other : prefix-Prefix) → R one other → ends other ≡ ends one) → (q : ℕ) → ends_in ends pre-2 q ≡ ends_in ends pre q
+quiet_ends ends R n pre pre-2 swaps same q = elim (look R n pre pre-2 swaps q) [
+    | inl is ↦ ap (of_slot ends) is
+    | inr (here, before, after, was, now, related) ↦ ap (of_slot ends) now ∙ ap Some (same before after related) ∙ sym (ap (of_slot ends) was) ]
+
+pub still : {T : Type 0} (of : T → Option ℕ) (ends : Says) (table : Table T) (pre pre-2 : Prefixes) → ((q : ℕ) → ends_in ends pre-2 q ≡ ends_in ends pre q)
+    → Catalog of ends table pre → Catalog of ends table pre-2
+still of ends table pre pre-2 quiet = catalog_same of ends table table pre pre-2 (λ i. (refl, refl, refl)) (λ q begin stop is. inl (sym (quiet q) ∙ is))
+
+pub points_lists : (R : prefix-Prefix → prefix-Prefix → Type 0) (n : ℕ) (old new : Prefixes) → Points n R old new → ((one other : prefix-Prefix) → R one other → other.parent ≡ one.parent)
+    → SameLists parent_of old new
+points_lists R n old new (_, links, swaps) same i =
+    ( elim (look R n old new swaps i) [
+        | inl is ↦ ap mine is
+        | inr (here, before, after, was, now, related) ↦ ap mine now ∙ ap (λ up. elim up [ Some up ↦ Some up.index | None ↦ None ]) (same before after related) ∙ sym (ap mine was) ]
+    , (links i).0, (links i).1 )
+  where
+    mine : Option prefix-Prefix → Option ℕ
+    mine found = elim found [ Some value ↦ parent_of value | None ↦ None ]
+
+pub quiet_children : (R : prefix-Prefix → prefix-Prefix → Type 0) (n : ℕ) (pre pre-2 : Prefixes) → Points n R pre pre-2 → ((one other : prefix-Prefix) → R one other → other.parent ≡ one.parent)
+    → ((one other : prefix-Prefix) → R one other → other.first_child ≡ one.first_child) → Catalog parent_of child_ends pre pre → Catalog parent_of child_ends pre-2 pre-2
+quiet_children R n pre pre-2 points parents firsts = catalog_same parent_of child_ends pre pre-2 pre pre-2 (points_lists R n pre pre-2 points parents)
+    (λ q begin stop is. inl (sym (quiet_ends child_ends R n pre pre-2 points.2 (λ one other same. ap (λ first. (place first, None)) (firsts one other same)) q) ∙ is))
+
+-- Nothing that a prefix lists changed.
+pub quiet_listed : (n : ℕ) (exact overflow : Table Series) (pre pre-2 : Prefixes) (events : Table table-StoredEvent) → Points n SameEnds pre pre-2
+    → Listed exact overflow pre events → Listed exact overflow pre-2 events
+quiet_listed n exact overflow pre pre-2 events points (a, b, c, d) =
+    let quiet = λ (ends : Says) (same : (one other : prefix-Prefix) → SameEnds one other → ends other ≡ ends one). quiet_ends ends SameEnds n pre pre-2 points.2 same in
+    ( still node_of exact_ends exact pre pre-2 (quiet exact_ends (λ one other same. ap (λ first. (place first, None)) same.1)) a
+    , still node_of overflow_ends overflow pre pre-2 (quiet overflow_ends (λ one other same. ap (λ first. (place first, None)) same.2)) b
+    , quiet_children SameEnds n pre pre-2 points (λ one other same. same.0) (λ one other same. same.3) c
+    , still event_node event_ends events pre pre-2 (quiet event_ends (λ one other same. grind only (same.4, same.5))) d )
+
+pub series_listed : (exact exact-2 overflow overflow-2 : Table Series) (prefixes : Prefixes) (events : Table table-StoredEvent) → SameLists node_of exact exact-2 → SameLists node_of overflow overflow-2
+    → Listed exact overflow prefixes events → Listed exact-2 overflow-2 prefixes events
+series_listed exact exact-2 overflow overflow-2 prefixes events one two (a, b, c, d) =
+    ( catalog_same node_of exact_ends exact exact-2 prefixes prefixes one (λ q begin stop is. inl is) a
+    , catalog_same node_of overflow_ends overflow overflow-2 prefixes prefixes two (λ q begin stop is. inl is) b
+    , c, d )
+
+pub same_lists : {T : Type 0} (of : T → Option ℕ) (table : Table T) → SameLists of table table
+same_lists of table i = (refl, refl, refl)
+
+-- ---- One more
+
+gains : {T : Type 0} (of : T → Option ℕ) (x p : ℕ) (value : T) (old new : Table T) → Takes x value old new → of value ≡ Some p → ((i : ℕ) → i ≢ x → Beside old new i) → Gains of x p old new
+gains of x p value old new takes mine beside =
+    ( own_gone of old x takes.0, own_by of new x p value takes.1.0 mine
+    , λ i away. (ap (λ found. elim found [ Some value ↦ of value | None ↦ None ]) (takes.1.1 i away), (beside i away).2, (beside i away).1) )
+
+pub linked : {T : Type 0} (of : T → Option ℕ) (ends : Says) (R : prefix-Prefix → prefix-Prefix → Type 0) (x p first : ℕ) (value : T) (above : prefix-Prefix) (old mid new : Table T) (pre pre-2 : Prefixes)
+    → Takes x value old mid → of value ≡ Some p → ((i : ℕ) → i ≢ x → Beside old mid i) → Relinked mid new → cells new.entries ≡ joined nowhere x first (cells mid.entries)
+    → length old.entries ≤ nowhere → length mid.entries ≤ nowhere
+    → at pre.entries p ≡ Some above → ends above ≡ (first, None) → Swaps R p pre pre-2 → ((after : prefix-Prefix) → R above after → ends after ≡ (x, None))
+    → Catalog of ends old pre → Catalog of ends new pre-2
+linked of ends R x p first value above old mid new pre pre-2 takes mine beside kept links small small-2 there head swaps heads =
+    let swap = swapped R p pre pre-2 swaps above there in
+    catalog_front of ends x p first old mid new pre pre-2 (gains of x p value old mid takes mine beside) links kept.0.0 small small-2 (omega (small-2, kept.0.1))
+      (ap (of_slot ends) there ∙ ap Some head)
+      (λ q begin stop is. elim (same_or_not q p) [
+        | inl here ↦
+            let got = ends_now ends swap.0 pre-2 p q begin x stop None here swap.2.0 (heads swap.0 swap.1) is in
+            inl (here, sym got.0, sym got.1)
+        | inr away ↦ inr (away, inl (sym (ap (of_slot ends) (swap.2.1 q away)) ∙ is)) ])
+
+pub linked_exact : (x : slab-Slot ⊤) (series : Series) (above : prefix-Prefix) (exact mid exact-2 overflow : Table Series) (pre pre-2 : Prefixes) (events : Table table-StoredEvent)
+    → Takes x.index series exact mid → ((i : ℕ) → i ≢ x.index → Beside exact mid i) → Relinked mid exact-2 → cells exact-2.entries ≡ joined nowhere x.index (place above.first_series) (cells mid.entries)
+    → length exact.entries ≤ nowhere → length mid.entries ≤ nowhere → at pre.entries series.node.index ≡ Some above
+    → Points series.node.index (λ old new. SameEnds (record old { first_series = Some x }) new) pre pre-2
+    → Listed exact overflow pre events → Listed exact-2 overflow pre-2 events
+linked_exact x series above exact mid exact-2 overflow pre pre-2 events takes beside kept links small small-2 there points (a, b, c, d) =
+    let n = series.node.index in
+    let R = λ (old new : prefix-Prefix). SameEnds (record old { first_series = Some x }) new in
+    ( linked node_of exact_ends R x.index n (place above.first_series) series above exact mid exact-2 pre pre-2 takes refl beside kept links small small-2 there refl points.2 (λ after same. ap (λ first. (place first, None)) same.1) a
+    , still node_of overflow_ends overflow pre pre-2 (quiet_ends overflow_ends R n pre pre-2 points.2 (λ one other same. ap (λ first. (place first, None)) same.2)) b
+    , quiet_children R n pre pre-2 points (λ one other same. same.0) (λ one other same. same.3) c
+    , still event_node event_ends events pre pre-2 (quiet_ends event_ends R n pre pre-2 points.2 (λ one other same. grind only (same.4, same.5))) d )
+
+pub linked_overflow : (x : slab-Slot ⊤) (series : Series) (above : prefix-Prefix) (exact overflow mid overflow-2 : Table Series) (pre pre-2 : Prefixes) (events : Table table-StoredEvent)
+    → Takes x.index series overflow mid → ((i : ℕ) → i ≢ x.index → Beside overflow mid i) → Relinked mid overflow-2 → cells overflow-2.entries ≡ joined nowhere x.index (place above.first_overflow) (cells mid.entries)
+    → length overflow.entries ≤ nowhere → length mid.entries ≤ nowhere → at pre.entries series.node.index ≡ Some above
+    → Points series.node.index (λ old new. SameEnds (record old { first_overflow = Some x }) new) pre pre-2
+    → Listed exact overflow pre events → Listed exact overflow-2 pre-2 events
+linked_overflow x series above exact overflow mid overflow-2 pre pre-2 events takes beside kept links small small-2 there points (a, b, c, d) =
+    let n = series.node.index in
+    let R = λ (old new : prefix-Prefix). SameEnds (record old { first_overflow = Some x }) new in
+    ( still node_of exact_ends exact pre pre-2 (quiet_ends exact_ends R n pre pre-2 points.2 (λ one other same. ap (λ first. (place first, None)) same.1)) a
+    , linked node_of overflow_ends R x.index n (place above.first_overflow) series above overflow mid overflow-2 pre pre-2 takes refl beside kept links small small-2 there refl points.2 (λ after same. ap (λ first. (place first, None)) same.2) b
+    , quiet_children R n pre pre-2 points (λ one other same. same.0) (λ one other same. same.3) c
+    , still event_node event_ends events pre pre-2 (quiet_ends event_ends R n pre pre-2 points.2 (λ one other same. grind only (same.4, same.5))) d )
+
+row_void : (next previous : ℕ → ℕ) (first : ℕ) (stop : Option ℕ) (P : ℕ → Type 0) → ((i : ℕ) → P i → i ≢ nowhere) → Row next previous first stop P → first ≡ nowhere → (i : ℕ) → P i → ⊥
+row_void next previous first stop P real (row, last, _, both, lists) void i held = go row both lists
+  where
+    go : (row : List ℕ) → Both previous next nowhere first last row → Lists P row → ⊥
+    go [] both lists = lists.2 i held
+    go (j ∷ row) both lists = real j (lists.1 j (inl refl)) (sym both.0 ∙ void)
+
+pub linked_event : (x : slab-Slot ⊤) (event : table-StoredEvent) (above : prefix-Prefix) (exact overflow : Table Series) (pre pre-2 : Prefixes) (events mid events-2 : Table table-StoredEvent)
+    → Takes x.index event events mid → ((i : ℕ) → i ≢ x.index → Beside events mid i) → Relinked mid events-2 → cells events-2.entries ≡ joined (place above.last_event) x.index nowhere (cells mid.entries)
+    → length events.entries ≤ nowhere → length mid.entries ≤ nowhere → at pre.entries event.node.index ≡ Some above → total (is_event_at event.node.index) events.entries ≡ above.events
+    → Points event.node.index (λ old new. SameEnds (record old { first_event = instead (eqb old.events 0) (Some x) old.first_event; last_event = Some x }) new) pre pre-2
+    → Listed exact overflow pre events → Listed exact overflow pre-2 events-2
+linked_event x event above exact overflow pre pre-2 events mid events-2 takes beside kept links small small-2 there counted points (a, b, c, d) =
+    ( still node_of exact_ends exact pre pre-2 (quiet_ends exact_ends R n pre pre-2 points.2 (λ one other same. ap (λ first. (place first, None)) same.1)) a
+    , still node_of overflow_ends overflow pre pre-2 (quiet_ends overflow_ends R n pre pre-2 points.2 (λ one other same. ap (λ first. (place first, None)) same.2)) b
+    , quiet_children R n pre pre-2 points (λ one other same. same.0) (λ one other same. same.3) c
+    , catalog_back event_node event_ends x.index n first first-2 last events mid events-2 pre pre-2 (gains event_node x.index n event events mid takes refl beside) links kept.0.0 small small-2 (omega (small-2, kept.0.1))
+        (ap (of_slot event_ends) there) start
+        (λ q begin stop is. elim (same_or_not q n) [
+          | inl here ↦
+              let got = ends_now event_ends swap.0 pre-2 n q begin (place swap.0.first_event) stop (Some (place swap.0.last_event)) here swap.2.0 refl is in
+              inl (here, sym got.0 ∙ ap place swap.1.4, sym got.1 ∙ ap (λ last. Some (place last)) swap.1.5)
+          | inr away ↦ inr (away, sym (ap (of_slot event_ends) (swap.2.1 q away)) ∙ is) ])
+        d )
+  where
+    n : ℕ
+    n = event.node.index
+    R : prefix-Prefix → prefix-Prefix → Type 0
+    R old new = SameEnds (record old { first_event = instead (eqb old.events 0) (Some x) old.first_event; last_event = Some x }) new
+    first : ℕ
+    first = place above.first_event
+    first-2 : ℕ
+    first-2 = place (instead (eqb above.events 0) (Some x) above.first_event)
+    last : ℕ
+    last = place above.last_event
+    swap : (after : prefix-Prefix) × R above after × ((at pre-2.entries n ≡ Some after) × ((j : ℕ) → j ≢ n → at pre-2.entries j ≡ at pre.entries j))
+    swap = swapped R n pre pre-2 points.2 above there
+    row : Row (next_at events.entries) (previous_at events.entries) first (Some last) (λ i. own_at event_node events i ≡ Some n)
+    row = d.0 n first (Some last) (ap (of_slot event_ends) there)
+    -- A list without a first slot is one of a prefix that counts nothing.
+    empty : first ≡ nowhere → above.events ≡ 0
+    empty void = elim (same_or_not above.events 0) [
+        | inl none ↦ none
+        | inr some ↦
+            let held = some_by (is_event_at n) events.entries (λ none. some (sym counted ∙ none)) in
+            let mine = own_by event_node events held.0 n held.1 held.2 (elim (tick held.1.node.index n) [ inl is ↦ ap Some is.0 | inr other ↦ absurd (held.3 other.1) ]) in
+            absurd (row_void (next_at events.entries) (previous_at events.entries) first (Some last) (λ i. own_at event_node events i ≡ Some n) (λ i. own_real event_node events small i n) row void held.0 mine) ]
+    start : Shift (first ≡ nowhere) x.index first first-2
+    start = (λ void. ap (λ is. place (instead is (Some x) above.first_event)) ((eqb-eq-true_iff above.events 0).1 (empty void))
+      , λ real. elim (row_first (next_at events.entries) (previous_at events.entries) first (Some last) (λ i. own_at event_node events i ≡ Some n) row) [
+          | inl void ↦ absurd (real void)
+          | inr mine ↦
+              let held = owned_by event_node events first n mine in
+              let one = there_by (is_event_at n) events.entries first held.0 held.1 in
+              let is : held.0.node.index ≡ n = grind only (held.2) in
+              ap (λ is. place (instead is (Some x) above.first_event)) ((eqb-eq-false_iff above.events 0).1 (λ none. absurd (omega (one, none, counted, ap (λ at. when (eqb at n)) is, one_at n)))) ])
+
+-- ---- One less
+
+lost : {T : Type 0} (of : T → Option ℕ) (x : ℕ) (value : T) (old new : Table T) → Gives x value old new → ((i : ℕ) → Beside old new i) → Loses of x old new
+lost of x value old new gives beside =
+    ( own_gone of new x gives.1.0
+    , λ i. (λ away. ap (λ found. elim found [ Some value ↦ of value | None ↦ None ]) (gives.1.1 i away), (beside i).2, (beside i).1) )
+
+pub shifted : (was next : Slots) (x : slab-Slot ⊤) (now : ℕ) → x.index ≢ nowhere → place next ≡ now → Shift (place was ≡ x.index) now (place was) (place (instead (is_slot was x) next was))
+shifted None next x now real is = (λ same. absurd (real (sym same)), λ _. refl)
+shifted (Some slot) next x now real is =
+    ( λ same. ap (λ is. place (instead is next (Some slot))) ((eqb-eq-true_iff slot.index x.index).1 same) ∙ is
+    , λ other. ap (λ is. place (instead is next (Some slot))) ((eqb-eq-false_iff slot.index x.index).1 other) )
+
+pub unlinked : {T : Type 0} (of : T → Option ℕ) (ends : Says) (R : prefix-Prefix → prefix-Prefix → Type 0) (x : slab-Slot ⊤) (p : ℕ) (first next : Slots) (value : T) (above : prefix-Prefix) (old mid new : Table T) (pre pre-2 : Prefixes)
+    → Relinked old mid → cells mid.entries ≡ parted x.index (cells old.entries) → Gives x.index value mid new → of value ≡ Some p → ((i : ℕ) → Beside mid new i)
+    → length old.entries ≤ nowhere → length new.entries ≤ nowhere → place next ≡ next_at old.entries x.index
+    → at pre.entries p ≡ Some above → ends above ≡ (place first, None) → Swaps R p pre pre-2 → ((after : prefix-Prefix) → R above after → ends after ≡ (place (instead (is_slot first x) next first), None))
+    → Catalog of ends old pre → Catalog of ends new pre-2
+unlinked of ends R x p first next value above old mid new pre pre-2 kept links gives mine beside small small-2 on there head swaps heads =
+    let swap = swapped R p pre pre-2 swaps above there in
+    let mine-2 = own_by of old x.index p value (sym (kept.0.0 x.index) ∙ gives.0) mine in
+    let begins = ap (of_slot ends) there ∙ ap Some head in
+    catalog_less of ends x.index p old mid new pre pre-2 mine-2 links kept.0.0 (lost of x.index value mid new gives beside) small small-2 (place first, None, begins)
+      (λ q begin stop is. elim (same_or_not q p) [
+        | inl here ↦
+            let got = ends_now ends swap.0 pre-2 p q begin (place (instead (is_slot first x) next first)) stop None here swap.2.0 (heads swap.0 swap.1) is in
+            inl (here, place first, None, begins, subst (Shift (place first ≡ x.index) (next_at old.entries x.index) (place first)) got.0 (shifted first next x (next_at old.entries x.index) (own_real of old small x.index p mine-2) on), sym got.1)
+        | inr away ↦ inr (away, sym (ap (of_slot ends) (swap.2.1 q away)) ∙ is) ])
+
+-- The prefix that a value is at is there, since it counts it.
+pub home : {T : Type 0} (f : T → ℕ) (g : prefix-Prefix → ℕ) (p x : ℕ) (value : T) (table : Table T) (prefixes : Prefixes) → at table.entries x ≡ Some value → f value ≡ 1
+    → total f table.entries ≡ weigh g (at prefixes.entries p) → (above : prefix-Prefix) × (at prefixes.entries p ≡ Some above)
+home f g p x value table prefixes held one counted = weigh_some g (at prefixes.entries p) (λ none. absurd (omega (none, counted, one, there_by f table.entries x value held)))
+
+pub unlinked_exact : (x : slab-Slot ⊤) (series : Series) (next : Slots) (exact mid exact-2 overflow : Table Series) (pre pre-2 : Prefixes) (events : Table table-StoredEvent)
+    → Relinked exact mid → cells mid.entries ≡ parted x.index (cells exact.entries) → Gives x.index series mid exact-2 → ((i : ℕ) → Beside mid exact-2 i)
+    → length exact.entries ≤ nowhere → length exact-2.entries ≤ nowhere → place next ≡ next_at exact.entries x.index → Counted exact overflow pre events
+    → Points series.node.index (λ old new. SameEnds (record old { first_series = instead (is_slot old.first_series x) next old.first_series }) new) pre pre-2
+    → Listed exact overflow pre events → Listed exact-2 overflow pre-2 events
+unlinked_exact x series next exact mid exact-2 overflow pre pre-2 events kept links gives beside small small-2 on counted points (a, b, c, d) =
+    let n = series.node.index in
+    let R = λ (old new : prefix-Prefix). SameEnds (record old { first_series = instead (is_slot old.first_series x) next old.first_series }) new in
+    let above = home (is_at n) (λ prefix. prefix.series) n x.index series exact pre (sym (kept.0.0 x.index) ∙ gives.0) (one_at n) (counted n).0 in
+    ( unlinked node_of exact_ends R x n above.0.first_series next series above.0 exact mid exact-2 pre pre-2 kept links gives refl beside small small-2 on above.1 refl points.2 (λ after same. ap (λ first. (place first, None)) same.1) a
+    , still node_of overflow_ends overflow pre pre-2 (quiet_ends overflow_ends R n pre pre-2 points.2 (λ one other same. ap (λ first. (place first, None)) same.2)) b
+    , quiet_children R n pre pre-2 points (λ one other same. same.0) (λ one other same. same.3) c
+    , still event_node event_ends events pre pre-2 (quiet_ends event_ends R n pre pre-2 points.2 (λ one other same. grind only (same.4, same.5))) d )
+
+is_near : (n : ℕ) (series : Series) → series.node.index ≡ n → is_floor_at n series + is_detail_at n series ≡ 1
+is_near n series is = go series.is_floor refl
+  where
+    go : (floor : Bool) → series.is_floor ≡ floor → is_floor_at n series + is_detail_at n series ≡ 1
+    go true floor = rw (floor, is) (omega (one_at n))
+    go false floor = rw (floor, is) (omega (one_at n))
+
+pub home_overflow : (x : ℕ) (series : Series) (exact overflow : Table Series) (pre : Prefixes) (events : Table table-StoredEvent) → at overflow.entries x ≡ Some series → Counted exact overflow pre events
+    → (above : prefix-Prefix) × (at pre.entries series.node.index ≡ Some above)
+home_overflow x series exact overflow pre events held counted =
+    let n = series.node.index in
+    let one = is_near n series refl in
+    let floors = there_by (is_floor_at n) overflow.entries x series held in
+    let detail = there_by (is_detail_at n) overflow.entries x series held in
+    weigh_some (λ prefix. prefix.floors + prefix.detail) (at pre.entries n) (λ none. absurd (omega (one, floors, detail, (counted n).1, (counted n).2, split (at pre.entries n), none)))
+  where
+    split : (found : Option prefix-Prefix) → weigh (λ prefix. prefix.floors + prefix.detail) found ≡ weigh (λ prefix. prefix.floors) found + weigh (λ prefix. prefix.detail) found
+    split None = refl
+    split (Some prefix) = refl
+
+pub unlinked_overflow : (x : slab-Slot ⊤) (series : Series) (next : Slots) (exact overflow mid overflow-2 : Table Series) (pre pre-2 : Prefixes) (events : Table table-StoredEvent)
+    → Relinked overflow mid → cells mid.entries ≡ parted x.index (cells overflow.entries) → Gives x.index series mid overflow-2 → ((i : ℕ) → Beside mid overflow-2 i)
+    → length overflow.entries ≤ nowhere → length overflow-2.entries ≤ nowhere → place next ≡ next_at overflow.entries x.index → Counted exact overflow pre events
+    → Points series.node.index (λ old new. SameEnds (record old { first_overflow = instead (is_slot old.first_overflow x) next old.first_overflow }) new) pre pre-2
+    → Listed exact overflow pre events → Listed exact overflow-2 pre-2 events
+unlinked_overflow x series next exact overflow mid overflow-2 pre pre-2 events kept links gives beside small small-2 on counted points (a, b, c, d) =
+    let n = series.node.index in
+    let R = λ (old new : prefix-Prefix). SameEnds (record old { first_overflow = instead (is_slot old.first_overflow x) next old.first_overflow }) new in
+    let above = home_overflow x.index series exact overflow pre events (sym (kept.0.0 x.index) ∙ gives.0) counted in
+    ( still node_of exact_ends exact pre pre-2 (quiet_ends exact_ends R n pre pre-2 points.2 (λ one other same. ap (λ first. (place first, None)) same.1)) a
+    , unlinked node_of overflow_ends R x n above.0.first_overflow next series above.0 overflow mid overflow-2 pre pre-2 kept links gives refl beside small small-2 on above.1 refl points.2 (λ after same. ap (λ first. (place first, None)) same.2) b
+    , quiet_children R n pre pre-2 points (λ one other same. same.0) (λ one other same. same.3) c
+    , still event_node event_ends events pre pre-2 (quiet_ends event_ends R n pre pre-2 points.2 (λ one other same. grind only (same.4, same.5))) d )
+
+pub unlinked_event : (x : slab-Slot ⊤) (event : table-StoredEvent) (previous next : Slots) (exact overflow : Table Series) (pre pre-2 : Prefixes) (events mid events-2 : Table table-StoredEvent)
+    → Relinked events mid → cells mid.entries ≡ parted x.index (cells events.entries) → Gives x.index event mid events-2 → ((i : ℕ) → Beside mid events-2 i)
+    → length events.entries ≤ nowhere → length events-2.entries ≤ nowhere → place previous ≡ previous_at events.entries x.index → place next ≡ next_at events.entries x.index → Counted exact overflow pre events
+    → Points event.node.index (λ old new. SameEnds (record old { first_event = instead (is_slot old.first_event x) next old.first_event; last_event = instead (is_slot old.last_event x) previous old.last_event }) new) pre pre-2
+    → Listed exact overflow pre events → Listed exact overflow pre-2 events-2
+unlinked_event x event previous next exact overflow pre pre-2 events mid events-2 kept links gives beside small small-2 back on counted points (a, b, c, d) =
+    let n = event.node.index in
+    let R = λ (old new : prefix-Prefix). SameEnds (record old { first_event = instead (is_slot old.first_event x) next old.first_event; last_event = instead (is_slot old.last_event x) previous old.last_event }) new in
+    let held = sym (kept.0.0 x.index) ∙ gives.0 in
+    let (above, there) = home (is_event_at n) (λ prefix. prefix.events) n x.index event events pre held (one_at n) (counted n).3 in
+    let swap = swapped R n pre pre-2 points.2 above there in
+    let mine = own_by event_node events x.index n event held refl in
+    let real = own_real event_node events small x.index n mine in
+    let begins = ap (of_slot event_ends) there in
+    ( still node_of exact_ends exact pre pre-2 (quiet_ends exact_ends R n pre pre-2 points.2 (λ one other same. ap (λ first. (place first, None)) same.1)) a
+    , still node_of overflow_ends overflow pre pre-2 (quiet_ends overflow_ends R n pre pre-2 points.2 (λ one other same. ap (λ first. (place first, None)) same.2)) b
+    , quiet_children R n pre pre-2 points (λ one other same. same.0) (λ one other same. same.3) c
+    , catalog_less event_node event_ends x.index n events mid events-2 pre pre-2 mine links kept.0.0 (lost event_node x.index event mid events-2 gives beside) small small-2 (place above.first_event, Some (place above.last_event), begins)
+        (λ q begin stop is. elim (same_or_not q n) [
+          | inl here ↦
+              let got = ends_now event_ends swap.0 pre-2 n q begin (place swap.0.first_event) stop (Some (place swap.0.last_event)) here swap.2.0 refl is in
+              inl (here, place above.first_event, Some (place above.last_event), begins
+                , subst (Shift (place above.first_event ≡ x.index) (next_at events.entries x.index) (place above.first_event)) (sym (ap place swap.1.4) ∙ got.0) (shifted above.first_event next x (next_at events.entries x.index) real on)
+                , (place swap.0.last_event, sym got.1
+                  , subst (Shift (place above.last_event ≡ x.index) (previous_at events.entries x.index) (place above.last_event)) (sym (ap place swap.1.5)) (shifted above.last_event previous x (previous_at events.entries x.index) real back)))
+          | inr away ↦ inr (away, sym (ap (of_slot event_ends) (swap.2.1 q away)) ∙ is) ])
+        d )
+
+-- ---- Nothing was there to take
+
+pub missed_exact : (x : ℕ) (exact mid exact-2 overflow : Table Series) (pre : Prefixes) (events : Table table-StoredEvent) → Relinked exact mid → cells mid.entries ≡ parted x (cells exact.entries)
+    → exact-2 ≡ mid → at mid.entries x ≡ None → length exact.entries ≤ nowhere → Listed exact overflow pre events → Listed exact-2 overflow pre events
+missed_exact x exact mid exact-2 overflow pre events kept links is none small listed =
+    subst (λ now. Listed now overflow pre events) (sym is)
+      (series_listed exact mid overflow overflow pre events (lists_loose node_of exact_ends x exact mid pre (own_gone node_of exact x (sym (kept.0.0 x) ∙ none)) links kept small listed.0) (same_lists node_of overflow) listed)
+
+pub missed_overflow : (x : ℕ) (exact overflow mid overflow-2 : Table Series) (pre : Prefixes) (events : Table table-StoredEvent) → Relinked overflow mid → cells mid.entries ≡ parted x (cells overflow.entries)
+    → overflow-2 ≡ mid → at mid.entries x ≡ None → length overflow.entries ≤ nowhere → Listed exact overflow pre events → Listed exact overflow-2 pre events
+missed_overflow x exact overflow mid overflow-2 pre events kept links is none small listed =
+    subst (λ now. Listed exact now pre events) (sym is)
+      (series_listed exact exact overflow mid pre events (same_lists node_of exact) (lists_loose node_of overflow_ends x overflow mid pre (own_gone node_of overflow x (sym (kept.0.0 x) ∙ none)) links kept small listed.1) listed)
+
+pub missed_event : (x : ℕ) (exact overflow : Table Series) (pre : Prefixes) (events mid events-2 : Table table-StoredEvent) → Relinked events mid → cells mid.entries ≡ parted x (cells events.entries)
+    → events-2 ≡ mid → at mid.entries x ≡ None → length events.entries ≤ nowhere → Listed exact overflow pre events → Listed exact overflow pre events-2
+missed_event x exact overflow pre events mid events-2 kept links is none small (a, b, c, d) =
+    subst (λ now. Listed exact overflow pre now) (sym is)
+      ( a, b, c
+      , catalog_same event_node event_ends events mid pre pre (lists_loose event_node event_ends x events mid pre (own_gone event_node events x (sym (kept.0.0 x) ∙ none)) links kept small d) (λ q begin stop has. inl has) d )
+
+-- ---- One prefix less, which is only there for what is left of it
+
+ends_kept : (ends : Says) (pre pre-2 : Prefixes) → ((q : ℕ) → at pre-2.entries q ≢ None → at pre-2.entries q ≡ at pre.entries q) → (q begin : ℕ) (stop : Option ℕ)
+    → ends_in ends pre-2 q ≡ Some (begin, stop) → ends_in ends pre q ≡ Some (begin, stop)
+ends_kept ends pre pre-2 same q begin stop is =
+    let (prefix, there, _) = ends_from ends pre-2 q (begin, stop) is in
+    sym (ap (of_slot ends) (same q (λ none. absurd (grind only (none, there))))) ∙ is
+
+pub fewer : {T : Type 0} (of : T → Option ℕ) (ends : Says) (table : Table T) (pre pre-2 : Prefixes) → ((q begin : ℕ) (stop : Option ℕ) → ends_in ends pre-2 q ≡ Some (begin, stop) → ends_in ends pre q ≡ Some (begin, stop))
+    → Catalog of ends table pre → Catalog of ends table pre-2
+fewer of ends table pre pre-2 less = catalog_same of ends table table pre pre-2 (same_lists of table) (λ q begin stop is. inl (less q begin stop is))
+
+-- One that has no shorter one.
+pub dropped_alone : (x : ℕ) (prefix : prefix-Prefix) (exact overflow : Table Series) (pre mid pre-2 : Prefixes) (events : Table table-StoredEvent)
+    → Relinked pre mid → cells mid.entries ≡ parted x (cells pre.entries) → Gives x prefix mid pre-2 → ((i : ℕ) → Beside mid pre-2 i) → prefix.parent ≡ None → length pre.entries ≤ nowhere
+    → Listed exact overflow pre events → Listed exact overflow pre-2 events
+dropped_alone x prefix exact overflow pre mid pre-2 events kept links gives beside alone small (a, b, c, d) =
+    let held = sym (kept.0.0 x) ∙ gives.0 in
+    let free : own_at parent_of pre x ≡ None = ap (λ found. elim found [ Some value ↦ parent_of value | None ↦ None ]) held ∙ ap (λ up. elim up [ Some up ↦ Some up.index | None ↦ None ]) alone in
+    let loose = lists_loose parent_of child_ends x pre mid pre free links kept small c in
+    let less = λ (ends : Says). ends_kept ends pre pre-2 (λ q there. elim (same_or_not q x) [
+        | inl is ↦ absurd (there (ap (at pre-2.entries) is ∙ gives.1.0))
+        | inr away ↦ gives.1.1 q away ∙ kept.0.0 q ]) in
+    ( fewer node_of exact_ends exact pre pre-2 (less exact_ends) a, fewer node_of overflow_ends overflow pre pre-2 (less overflow_ends) b
+    , catalog_same parent_of child_ends pre pre-2 pre pre-2
+        (λ i. ( elim (same_or_not i x) [
+                  | inl is ↦ ap (own_at parent_of pre-2) is ∙ own_gone parent_of pre-2 x gives.1.0 ∙ sym free ∙ ap (own_at parent_of pre) (sym is)
+                  | inr away ↦ ap (λ found. elim found [ Some value ↦ parent_of value | None ↦ None ]) (gives.1.1 i away ∙ kept.0.0 i) ]
+              , (beside i).2 ∙ (loose i).1, (beside i).1 ∙ (loose i).2 ))
+        (λ q begin stop is. inl (less child_ends q begin stop is)) c
+    , fewer event_node event_ends events pre pre-2 (less event_ends) d )
+
+pub dropped : (x up : slab-Slot ⊤) (next : Slots) (prefix : prefix-Prefix) (exact overflow : Table Series) (pre mid rem pre-2 : Prefixes) (events : Table table-StoredEvent)
+    → Relinked pre mid → cells mid.entries ≡ parted x.index (cells pre.entries) → Gives x.index prefix mid rem → ((i : ℕ) → Beside mid rem i) → prefix.parent ≡ Some up
+    → length pre.entries ≤ nowhere → length pre-2.entries ≤ nowhere → place next ≡ next_at pre.entries x.index → Counted exact overflow pre events
+    → Points up.index (λ old new. SameEnds (record old { first_child = instead (is_slot old.first_child x) next old.first_child }) new) rem pre-2
+    → Listed exact overflow pre events → Listed exact overflow pre-2 events
+dropped x up next prefix exact overflow pre mid rem pre-2 events stays links gives beside parent small small-2 on counted points (a, b, c, d) =
+    ( fewer node_of exact_ends exact pre pre-2 (less exact_ends (λ one other same. ap (λ first. (place first, None)) same.1)) a
+    , fewer node_of overflow_ends overflow pre pre-2 (less overflow_ends (λ one other same. ap (λ first. (place first, None)) same.2)) b
+    , catalog_less parent_of child_ends x.index p pre mid pre-2 pre pre-2 mine links stays.0.0
+        (loses_same parent_of x.index mid rem pre-2 (lost parent_of x.index prefix mid rem gives beside) (points_lists R p rem pre-2 points (λ one other same. same.0))) small small-2 (place above.0.first_child, None, begins) heads c
+    , fewer event_node event_ends events pre pre-2 (less event_ends (λ one other same. grind only (same.4, same.5))) d )
+  where
+    p : ℕ
+    p = up.index
+    R : prefix-Prefix → prefix-Prefix → Type 0
+    R old new = SameEnds (record old { first_child = instead (is_slot old.first_child x) next old.first_child }) new
+    before : (q : ℕ) → at rem.entries q ≢ None → at rem.entries q ≡ at pre.entries q
+    before q there = elim (same_or_not q x.index) [
+        | inl is ↦ absurd (there (ap (at rem.entries) is ∙ gives.1.0))
+        | inr away ↦ gives.1.1 q away ∙ stays.0.0 q ]
+    less : (ends : Says) → ((one other : prefix-Prefix) → R one other → ends other ≡ ends one) → (q begin : ℕ) (stop : Option ℕ) → ends_in ends pre-2 q ≡ Some (begin, stop) → ends_in ends pre q ≡ Some (begin, stop)
+    less ends same q begin stop is = ends_kept ends pre rem before q begin stop (sym (quiet_ends ends R p rem pre-2 points.2 same q) ∙ is)
+    held : at pre.entries x.index ≡ Some prefix
+    held = sym (stays.0.0 x.index) ∙ gives.0
+    mine : own_at parent_of pre x.index ≡ Some p
+    mine = own_by parent_of pre x.index p prefix held (ap (λ up. elim up [ Some up ↦ Some up.index | None ↦ None ]) parent)
+    above : (above : prefix-Prefix) × (at pre.entries p ≡ Some above)
+    above = home (is_child_of p) (λ prefix. prefix.children) p x.index prefix pre pre held (ap (λ up. elim up [ Some up ↦ when (eqb up.index p) | None ↦ 0 ]) parent ∙ one_at p) (counted p).4
+    begins : ends_in child_ends pre p ≡ Some (place above.0.first_child, None)
+    begins = ap (of_slot child_ends) above.1
+    heads : (q begin : ℕ) (stop : Option ℕ) → ends_in child_ends pre-2 q ≡ Some (begin, stop)
+        → ((q ≡ p) × (first : ℕ) × (was : Option ℕ) × (ends_in child_ends pre p ≡ Some (first, was)) × Shift (first ≡ x.index) (next_at pre.entries x.index) first begin
+            × elim was [ None ↦ stop ≡ None | Some last ↦ (last-2 : ℕ) × (stop ≡ Some last-2) × Shift (last ≡ x.index) (previous_at pre.entries x.index) last last-2 ])
+          ⊎ ((q ≢ p) × (ends_in child_ends pre q ≡ Some (begin, stop)))
+    heads q begin stop is = elim (same_or_not q p) [
+        | inl here ↦
+            let now = ends_from child_ends pre-2 q (begin, stop) is in
+            let live : at rem.entries p ≢ None = λ none. absurd (grind only (kept_out R p rem pre-2 points.2 none p, none, ap (at pre-2.entries) here, now.1)) in
+            let swap = swapped R p rem pre-2 points.2 above.0 (before p live ∙ above.1) in
+            let got = ends_now child_ends swap.0 pre-2 p q begin (place swap.0.first_child) stop None here swap.2.0 refl is in
+            inl (here, place above.0.first_child, None, begins
+              , subst (Shift (place above.0.first_child ≡ x.index) (next_at pre.entries x.index) (place above.0.first_child)) (sym (ap place swap.1.3) ∙ got.0)
+                  (shifted above.0.first_child next x (next_at pre.entries x.index) (own_real parent_of pre small x.index p mine) on)
+              , sym got.1)
+        | inr away ↦ inr (away, ends_kept child_ends pre rem before q begin stop (sym (ap (of_slot child_ends) (elsewhere q away)) ∙ is)) ]
+      where
+        elsewhere : (q : ℕ) → q ≢ p → at pre-2.entries q ≡ at rem.entries q
+        elsewhere q away = elim (look R p rem pre-2 points.2 q) [ inl is ↦ is | inr (is, _, _, _, _, _) ↦ absurd (away (sym is)) ]
+
+-- ---- One prefix more, which has nothing yet
+
+abbrev pub Bare : prefix-Prefix → Type 0
+Bare made = (made.first_series ≡ None) × (made.first_overflow ≡ None) × (made.first_child ≡ None) × (made.first_event ≡ None) × (made.last_event ≡ None)
+
+grows : (ends : Says) (x : ℕ) (made : prefix-Prefix) (last : Option ℕ) (pre ins : Prefixes) (own : ℕ → Option ℕ) → ends made ≡ (nowhere, last) → Stop last nowhere → ((i : ℕ) → own i ≡ Some x → ⊥)
+    → Takes x made pre ins → (q begin : ℕ) (stop : Option ℕ) → ends_in ends ins q ≡ Some (begin, stop) → (ends_in ends pre q ≡ Some (begin, stop)) ⊎ Fresh own q begin stop
+grows ends x made last pre ins own bare stops none takes q begin stop is = elim (same_or_not q x) [
+    | inl here ↦
+        let got = ends_now ends made ins x q begin nowhere stop last here takes.1.0 bare is in
+        inr (sym got.0, subst (λ stop. Stop stop nowhere) got.1 stops, λ i mine. none i (mine ∙ ap Some here))
+    | inr away ↦ inl (sym (ap (of_slot ends) (takes.1.1 q away)) ∙ is) ]
+
+none_of : {T : Type 0} (of : T → Option ℕ) (f g : T → ℕ) (j k : prefix-Prefix → ℕ) (x : ℕ) (table : Table T) (pre : Prefixes) → at pre.entries x ≡ None → ((value : T) → of value ≡ Some x → f value + g value ≢ 0)
+    → total f table.entries ≡ weigh j (at pre.entries x) → total g table.entries ≡ weigh k (at pre.entries x) → (i : ℕ) → own_at of table i ≡ Some x → ⊥
+none_of of f g j k x table pre none counts one two = nobody of f g table x counts (one ∙ ap (weigh j) none) (two ∙ ap (weigh k) none)
+
+at_node : (x : ℕ) (series : Series) → node_of series ≡ Some x → series.node.index ≡ x
+at_node x series is = grind only (is)
+
+pub added : (x up : slab-Slot ⊤) (made above : prefix-Prefix) (exact overflow : Table Series) (pre ins lst pre-2 : Prefixes) (events : Table table-StoredEvent)
+    → Takes x.index made pre ins → ((i : ℕ) → i ≢ x.index → Beside pre ins i) → Points up.index (λ old new. SameEnds (record old { first_child = Some x }) new) ins lst
+    → Relinked lst pre-2 → cells pre-2.entries ≡ joined nowhere x.index (place above.first_child) (cells lst.entries) → made.parent ≡ Some up → Bare made → at pre.entries up.index ≡ Some above
+    → length pre.entries ≤ nowhere → length ins.entries ≤ nowhere → Counted exact overflow pre events
+    → Listed exact overflow pre events → Listed exact overflow pre-2 events
+added x up made above exact overflow pre ins lst pre-2 events takes beside points kept links parent bare there small small-2 counted (a, b, c, d) =
+    ( catalog_same node_of exact_ends exact exact pre pre-2 (same_lists node_of exact)
+        (λ q begin stop is. grows exact_ends x.index made None pre ins (own_at node_of exact) (ap (λ first. (place first, None)) bare.0) tt
+          (none_of node_of (is_at x.index) (is_at x.index) (λ prefix. prefix.series) (λ prefix. prefix.series) x.index exact pre takes.0
+            (λ series is no. absurd (omega (no, ap (λ at. when (eqb at x.index)) (at_node x.index series is), one_at x.index))) (counted x.index).0 (counted x.index).0)
+          takes q begin stop (back exact_ends (λ one other same. ap (λ first. (place first, None)) same.1) q begin stop is)) a
+    , catalog_same node_of overflow_ends overflow overflow pre pre-2 (same_lists node_of overflow)
+        (λ q begin stop is. grows overflow_ends x.index made None pre ins (own_at node_of overflow) (ap (λ first. (place first, None)) bare.1) tt
+          (none_of node_of (is_floor_at x.index) (is_detail_at x.index) (λ prefix. prefix.floors) (λ prefix. prefix.detail) x.index overflow pre takes.0
+            (λ series is no. absurd (omega (no, is_near x.index series (at_node x.index series is)))) (counted x.index).1 (counted x.index).2)
+          takes q begin stop (back overflow_ends (λ one other same. ap (λ first. (place first, None)) same.2) q begin stop is)) b
+    , catalog_front parent_of child_ends x.index p (place above.first_child) pre lst pre-2 pre pre-2
+        (gains_same parent_of x.index p pre ins lst (gains parent_of x.index p made pre ins takes (ap (λ up. elim up [ Some up ↦ Some up.index | None ↦ None ]) parent) beside)
+          (points_lists R p ins lst points (λ one other same. same.0)))
+        links kept.0.0 small (omega (small-2, points.0)) (omega (small-2, points.0, kept.0.1)) (ap (of_slot child_ends) there) heads c
+    , catalog_same event_node event_ends events events pre pre-2 (same_lists event_node events)
+        (λ q begin stop is. grows event_ends x.index made (Some nowhere) pre ins (own_at event_node events) (rw (bare.3, bare.4) refl) refl
+          (none_of event_node (is_event_at x.index) (is_event_at x.index) (λ prefix. prefix.events) (λ prefix. prefix.events) x.index events pre takes.0
+            (λ event is no. absurd (omega (no, ap (λ at. when (eqb at x.index)) (at_event event is), one_at x.index))) (counted x.index).3 (counted x.index).3)
+          takes q begin stop (back event_ends (λ one other same. grind only (same.4, same.5)) q begin stop is)) d )
+  where
+    p : ℕ
+    p = up.index
+    R : prefix-Prefix → prefix-Prefix → Type 0
+    R old new = SameEnds (record old { first_child = Some x }) new
+    at_event : (event : table-StoredEvent) → event_node event ≡ Some x.index → event.node.index ≡ x.index
+    at_event event is = grind only (is)
+    apart : p ≢ x.index
+    apart is = absurd (grind only (sym (ap (at pre.entries) is) ∙ there, takes.0))
+    back : (ends : Says) → ((one other : prefix-Prefix) → R one other → ends other ≡ ends one) → (q begin : ℕ) (stop : Option ℕ) → ends_in ends pre-2 q ≡ Some (begin, stop) → ends_in ends ins q ≡ Some (begin, stop)
+    back ends same q begin stop is = sym (quiet_ends ends R p ins lst points.2 same q) ∙ sym (ap (of_slot ends) (kept.0.0 q)) ∙ is
+    orphan : (i : ℕ) → own_at parent_of pre-2 i ≡ Some x.index → ⊥
+    orphan i mine =
+        let mine-2 = sym (points_lists R p ins lst points (λ one other same. same.0) i).0 ∙ ap (λ found. elim found [ Some value ↦ parent_of value | None ↦ None ]) (sym (kept.0.0 i)) ∙ mine in
+        elim (same_or_not i x.index) [
+          | inl here ↦ apart (owned_once (own_at parent_of ins i) p x.index (ap (own_at parent_of ins) here ∙ own_by parent_of ins x.index p made takes.1.0 (ap (λ up. elim up [ Some up ↦ Some up.index | None ↦ None ]) parent)) mine-2)
+          | inr away ↦ none_of parent_of (is_child_of x.index) (is_child_of x.index) (λ prefix. prefix.children) (λ prefix. prefix.children) x.index pre pre takes.0 childs (counted x.index).4 (counted x.index).4 i
+              (ap (λ found. elim found [ Some value ↦ parent_of value | None ↦ None ]) (sym (takes.1.1 i away)) ∙ mine-2) ]
+      where
+        childs : (prefix : prefix-Prefix) → parent_of prefix ≡ Some x.index → is_child_of x.index prefix + is_child_of x.index prefix ≢ 0
+        childs prefix is free = go prefix.parent refl
+          where
+            go : (found : Slots) → prefix.parent ≡ found → ⊥
+            go None none = absurd (grind only (none, is))
+            go (Some up) some =
+                let at_x : up.index ≡ x.index = grind only (some, is) in
+                absurd (omega (free, ap (λ up. elim up [ Some up ↦ when (eqb up.index x.index) | None ↦ 0 ]) some, ap (λ at. when (eqb at x.index)) at_x, one_at x.index))
+    heads : (q begin : ℕ) (stop : Option ℕ) → ends_in child_ends pre-2 q ≡ Some (begin, stop)
+        → ((q ≡ p) × (begin ≡ x.index) × (stop ≡ None)) ⊎ ((q ≢ p) × ((ends_in child_ends pre q ≡ Some (begin, stop)) ⊎ Fresh (own_at parent_of pre-2) q begin stop))
+    heads q begin stop is =
+        let was = sym (ap (of_slot child_ends) (kept.0.0 q)) ∙ is in
+        elim (same_or_not q p) [
+          | inl here ↦
+              let swap = swapped R p ins lst points.2 above (takes.1.1 p apart ∙ there) in
+              let got = ends_now child_ends swap.0 lst p q begin x.index stop None here swap.2.0 (ap (λ first. (place first, None)) swap.1.3) was in
+              inl (here, sym got.0, sym got.1)
+          | inr away ↦ inr (away, grows child_ends x.index made None pre ins (own_at parent_of pre-2) (ap (λ first. (place first, None)) bare.2) tt orphan takes q begin stop
+              (elim (look R p ins lst points.2 q) [ inl same ↦ sym (ap (of_slot child_ends) same) ∙ was | inr (is, _, _, _, _, _) ↦ absurd (away (sym is)) ])) ]
+
+-- ---- What links and slots the calls speak of
+
+pub placed : (slot : Slots) → elim slot [ Some slot ↦ slot.index | None ↦ 4294967295 ] ≡ place slot
+placed None = refl
+placed (Some slot) = refl
+
+pub next_is : (of : prefix-Prefix → Slots) (next : Slots) (pre : Prefixes) (n : ℕ) (above : prefix-Prefix) → next ≡ first_of of pre n → at pre.entries n ≡ Some above
+    → elim next [ Some slot ↦ slot.index | None ↦ 4294967295 ] ≡ place (of above)
+next_is of next pre n above is there = placed next ∙ ap place (is ∙ ap (λ found. elim found [ Some prefix ↦ of prefix | None ↦ None ]) there)
+
+pub front_links : (of : prefix-Prefix → Slots) (next : Slots) (pre : Prefixes) (n x : ℕ) (above : prefix-Prefix) (mid new : List Cell)
+    → new ≡ joined nowhere x (elim next [ Some slot ↦ slot.index | None ↦ 4294967295 ]) mid → next ≡ first_of of pre n → at pre.entries n ≡ Some above → new ≡ joined nowhere x (place (of above)) mid
+front_links of next pre n x above mid new links is there = links ∙ ap (λ next. joined nowhere x next mid) (next_is of next pre n above is there)
+
+pub back_links : (of : prefix-Prefix → Slots) (last : Slots) (pre : Prefixes) (n x : ℕ) (above : prefix-Prefix) (mid new : List Cell)
+    → new ≡ joined (elim last [ Some slot ↦ slot.index | None ↦ 4294967295 ]) x nowhere mid → last ≡ first_of of pre n → at pre.entries n ≡ Some above → new ≡ joined (place (of above)) x nowhere mid
+back_links of last pre n x above mid new links is there = links ∙ ap (λ last. joined last x nowhere mid) (next_is of last pre n above is there)
+
+-- ---- No list at all
+
+no_list : {T : Type 0} (of : T → Option ℕ) (ends : Says) (table : Table T) (pre : Prefixes) → ((i : ℕ) → own_at of table i ≡ None) → ((i : ℕ) → (next_at table.entries i ≡ nowhere) × (previous_at table.entries i ≡ nowhere))
+    → ((q begin : ℕ) (stop : Option ℕ) → ends_in ends pre q ≡ Some (begin, stop) → (begin ≡ nowhere) × Stop stop nowhere) → Catalog of ends table pre
+no_list of ends table pre none links heads =
+    ( λ q begin stop is. let void = heads q begin stop is in
+        empty_row (next_at table.entries) (previous_at table.entries) begin stop (own_at of table) q (void.0, void.1, λ i mine. owned_none (own_at of table i) q (none i) mine)
+    , λ i _. links i )
+
+pub new_listed : (x : ℕ) (root : prefix-Prefix) (exact overflow : Table Series) (pre pre-2 : Prefixes) (events : Table table-StoredEvent) → exact.entries ≡ [] → overflow.entries ≡ [] → pre.entries ≡ [] → events.entries ≡ []
+    → Takes x root pre pre-2 → ((i : ℕ) → i ≢ x → Beside pre pre-2 i) → (next_at pre-2.entries x ≡ nowhere) × (previous_at pre-2.entries x ≡ nowhere) → root.parent ≡ None → Bare root
+    → Listed exact overflow pre-2 events
+new_listed x root exact overflow pre pre-2 events no_exact no_overflow no_prefix no_event takes beside alone top bare =
+    ( no_list node_of exact_ends exact pre-2 (rw no_exact (λ i. refl)) (rw no_exact (λ i. (refl, refl))) (heads exact_ends None (ap (λ first. (place first, None)) bare.0) tt)
+    , no_list node_of overflow_ends overflow pre-2 (rw no_overflow (λ i. refl)) (rw no_overflow (λ i. (refl, refl))) (heads overflow_ends None (ap (λ first. (place first, None)) bare.1) tt)
+    , no_list parent_of child_ends pre-2 pre-2
+        (λ i. elim (same_or_not i x) [
+          | inl here ↦ ap (own_at parent_of pre-2) here ∙ ap (λ found. elim found [ Some value ↦ parent_of value | None ↦ None ]) takes.1.0 ∙ ap (λ up. elim up [ Some up ↦ Some up.index | None ↦ None ]) top
+          | inr away ↦ own_gone parent_of pre-2 i (takes.1.1 i away ∙ rw no_prefix refl) ])
+        (λ i. elim (same_or_not i x) [
+          | inl here ↦ (ap (next_at pre-2.entries) here ∙ alone.0, ap (previous_at pre-2.entries) here ∙ alone.1)
+          | inr away ↦ ((beside i away).1 ∙ rw no_prefix refl, (beside i away).2 ∙ rw no_prefix refl) ])
+        (heads child_ends None (ap (λ first. (place first, None)) bare.2) tt)
+    , no_list event_node event_ends events pre-2 (rw no_event (λ i. refl)) (rw no_event (λ i. (refl, refl))) (heads event_ends (Some nowhere) (rw (bare.3, bare.4) refl) refl) )
+  where
+    heads : (ends : Says) (last : Option ℕ) → ends root ≡ (nowhere, last) → Stop last nowhere → (q begin : ℕ) (stop : Option ℕ) → ends_in ends pre-2 q ≡ Some (begin, stop) → (begin ≡ nowhere) × Stop stop nowhere
+    heads ends last void stops q begin stop is = elim (same_or_not q x) [
+        | inl here ↦ let got = ends_now ends root pre-2 x q begin nowhere stop last here takes.1.0 void is in (sym got.0, subst (λ stop. Stop stop nowhere) got.1 stops)
+        | inr away ↦ absurd (gone (takes.1.1 q away ∙ rw no_prefix refl)) ]
+      where
+        gone : at pre-2.entries q ≡ None → ⊥
+        gone none = absurd (grind only (sym (ap (of_slot ends) none) ∙ is))
+
+pub nothing_at : {T : Type 0} (i : ℕ) (old new : Table T) (found : Option T) → found ≡ None
+    → elim found [ None ↦ (new ≡ old) × (at old.entries i ≡ None) | Some value ↦ Gives i value old new ] → at old.entries i ≡ None
+nothing_at {T} i old new found is given =
+    (subst (λ (found : Option T). elim found [ None ↦ (new ≡ old) × (at old.entries i ≡ None) | Some value ↦ Gives i value old new ]) is given).1
+
+pub missed_prefix : (x : ℕ) (exact overflow : Table Series) (pre mid pre-2 : Prefixes) (events : Table table-StoredEvent) → Relinked pre mid → cells mid.entries ≡ parted x (cells pre.entries)
+    → pre-2 ≡ mid → at mid.entries x ≡ None → length pre.entries ≤ nowhere → Listed exact overflow pre events → Listed exact overflow pre-2 events
+missed_prefix x exact overflow pre mid pre-2 events kept links is none small (a, b, c, d) =
+    let same = λ (ends : Says) (q : ℕ). ap (of_slot ends) (kept.0.0 q) in
+    subst (λ now. Listed exact overflow now events) (sym is)
+      ( still node_of exact_ends exact pre mid (same exact_ends) a, still node_of overflow_ends overflow pre mid (same overflow_ends) b
+      , catalog_same parent_of child_ends pre mid pre mid (lists_loose parent_of child_ends x pre mid pre (own_gone parent_of pre x (sym (kept.0.0 x) ∙ none)) links kept small c)
+          (λ q begin stop has. inl (sym (same child_ends q) ∙ has)) c
+      , still event_node event_ends events pre mid (same event_ends) d )

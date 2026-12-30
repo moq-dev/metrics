@@ -1,0 +1,75 @@
+-- The count of one bucket, at the scale of a histogram or any coarser one.
+from Prim.Native.Nat use suc, zero, ◌^◌
+from RattleGenerated.Prelude use Bool, cond, false, length, List, true, ℕ, ℤ, pos, ◌+◌, ◌-ℤ◌, ◌<◌, ◌<ℤ◌, ◌≡◌, ◌≤◌, ◌≤ℤ◌, ◌⊎◌
+from RattleIntegers.Integer use ◌*ℤ◌, eqb_ℤ, floor_div, negsuc, positive_part
+from Rattle.metrics_sketch.specs.Mapping use boundary
+from Rattle.metrics_sketch.types use exp-BucketRun as Run, exp-ExpHistogram as Histogram
+from native.List use get_or
+
+-- The bucket that this one is part of, so many scales further down.
+abbrev pub parent : ℕ → ℤ → ℤ
+parent steps offset = floor_div offset (2 ^ steps)
+
+-- What a run counts for a bucket.
+abbrev pub share : ℕ → ℤ → Run → ℕ
+share steps bucket run = cond (eqb_ℤ (parent steps run.offset) bucket) run.count 0
+
+unfoldable pub tally : ℕ → ℤ → List Run → ℕ → ℕ
+tally steps bucket xs zero = 0
+tally steps bucket xs (suc i) = tally steps bucket xs i + share steps bucket (get_or xs i (record { offset = pos 0; count = 0 }))
+
+abbrev pub counted : ℕ → ℤ → List Run → ℕ
+counted steps bucket xs = tally steps bucket xs (length xs)
+
+abbrev pub side : Bool → Histogram → List Run
+side is_negative h = cond is_negative h.negative h.positive
+
+-- How many scales down it is.
+abbrev pub steps : ℤ → ℤ → ℕ
+steps from to = positive_part (from -ℤ to)
+
+-- Every part of the bucket is above the zero bucket.
+abbrev pub Kept : ℤ → ℕ → ℤ → Type 0
+Kept edge down bucket = (offset : ℤ) → negsuc 2147483647 ≤ℤ offset → offset ≤ℤ pos 2147483647 → parent down offset ≡ bucket → edge ≤ℤ offset
+
+-- ---- For the callers
+
+-- The count of a bucket at a scale that the histogram has or can be reduced to.
+abbrev pub count_at : ℤ → Bool → ℤ → Histogram → ℕ
+count_at scale is_negative bucket h = counted (steps h.scale.value scale) bucket (side is_negative h)
+
+-- A histogram tells the buckets at this scale that are above this zero threshold, given as the bits of its float.
+abbrev pub Tells : ℤ → ℕ → Histogram → Type 0
+Tells scale threshold h = (h.count_total ≡ 0) ⊎ ((scale ≤ℤ h.scale.value) × (h.zero_threshold.value.field-0 ≤ threshold))
+
+-- The bucket starts where the zero bucket ends, or later: at the finest scale, all of its parts are above it.
+abbrev pub Starts : ℤ → ℕ → ℤ → Type 0
+Starts scale threshold bucket = (threshold < 0x7fefffffffffffff) × (boundary threshold (pos 20) ≤ℤ bucket *ℤ pos (2 ^ steps (pos 20) scale))
+
+-- The threshold is finite, and the bucket is above the one that it is in, or that one starts after it.
+abbrev pub Above : ℤ → ℕ → ℤ → Type 0
+Above scale threshold bucket = (threshold < 0x7ff0000000000000) × ((boundary threshold scale <ℤ bucket) ⊎ Starts scale threshold bucket)
+
+-- Every bucket that the result tells has the counts of both, which tell it as well.
+abbrev pub Sums : Histogram → Histogram → Histogram → Type 0
+Sums one two both = (scale : ℤ) (threshold : ℕ) → pos 0 -ℤ pos 4 ≤ℤ scale → Tells scale threshold both → Tells scale threshold one × Tells scale threshold two
+    × ((is_negative : Bool) (bucket : ℤ) → Above scale threshold bucket
+        → count_at scale is_negative bucket both ≡ count_at scale is_negative bucket one + count_at scale is_negative bucket two)
+
+-- The same counts, in what are maybe fewer buckets.
+abbrev pub Coarser : Histogram → Histogram → Type 0
+Coarser old new = (scale : ℤ) (threshold : ℕ) → pos 0 -ℤ pos 4 ≤ℤ scale → Tells scale threshold new → Tells scale threshold old
+    × ((is_negative : Bool) (bucket : ℤ) → Above scale threshold bucket → count_at scale is_negative bucket new ≡ count_at scale is_negative bucket old)
+
+-- The first bucket that isn't part of the zero bucket. It may have the threshold inside.
+abbrev pub first_kept : Histogram → ℤ
+first_kept h = boundary h.zero_threshold.value.field-0 h.scale.value
+
+-- At the scale of the result `by`, that bucket and all above it have every value of theirs. So what else there was is in its zero bucket.
+abbrev pub Retains : Histogram → Histogram → Histogram → Histogram → Type 0
+Retains by one two both = (is_negative : Bool) (bucket : ℤ) → first_kept by ≤ℤ bucket
+    → count_at by.scale.value is_negative bucket both ≡ count_at by.scale.value is_negative bucket one + count_at by.scale.value is_negative bucket two
+
+abbrev pub Remains : Histogram → Histogram → Type 0
+Remains old new = (is_negative : Bool) (bucket : ℤ) → first_kept new ≤ℤ bucket
+    → count_at new.scale.value is_negative bucket new ≡ count_at new.scale.value is_negative bucket old

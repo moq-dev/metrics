@@ -1,5 +1,6 @@
 //! What Rattle's interpreter and every translation answer to the same calls.
 
+use std::hash::{DefaultHasher, Hasher};
 use std::num::MaybeNan;
 use metrics_wire::batch::Batch;
 use metrics_wire::model::*;
@@ -8,6 +9,7 @@ use crate::identity::SeriesClass;
 use crate::key::CollectorTime;
 use crate::limits::{Limits, LimitsConfig};
 use crate::seed::HashSeed;
+use crate::sip::Sip;
 use crate::source::{IngestOutcome, Source};
 use crate::table::HotRing;
 
@@ -152,8 +154,34 @@ fn folds() -> Option<()> {
     if ring.stats().ended == 1 && ring.stats().folded == 1 && ring.delta_total(None, "bytes") == Some(15) && ring.delta_total(Some(&below), "bytes") == Some(15) { Some(()) } else { None }
 }
 
+/// `Sip` makes of the same words what the SipHash-1-3 of `std` does, whatever the keys and the length.
+fn is_std_sip(key: u64, data: &[u8]) -> bool {
+    let mut ours = Sip::new(key, !key);
+    let mut theirs = DefaultHasher::new_with_keys(key, !key);
+    ours.word(key);
+    theirs.write_u64(key);
+    ours.bytes(data);
+    theirs.write_u64(data.len() as u64);
+    let mut rest = data;
+    for _ in 0..data.len() / 8 {
+        let Some((word, after)) = rest.split_first_chunk::<8>() else { break; };
+        theirs.write_u64(u64::from_le_bytes(*word));
+        rest = after;
+    }
+    if !rest.is_empty() {
+        let mut last = 0u64;
+        for index in 0..rest.len() { last = (last << 8) | rest.get(index).copied().unwrap_or(0) as u64; }
+        theirs.write_u64(last);
+    }
+    ours.finish() == theirs.finish()
+}
+
 /// 0 says that something is wrong.
 pub fn ring_cases(data: &[u8]) -> u64 {
+    for cut in 0..9usize {
+        let Some(rest) = data.get(cut..) else { break; };
+        if !is_std_sip(mix(cut as u64, data.len() as u64), rest) { return 0; }
+    }
     if folds().is_none() || !crate::prefix::is_kept_sized() { return 0; }
     run(data).unwrap_or(0)
 }

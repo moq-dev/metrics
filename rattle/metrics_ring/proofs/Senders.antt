@@ -1,0 +1,362 @@
+-- The table of emitters: each is there once under its tag, and one batch changes what only its own sender knows.
+from Prim.Native.Nat use suc
+from Rattle.metrics_ring.crate.proofs.Ledger use took
+from Rattle.metrics_ring.crate.proofs.Lookup use hunt_none, index_of, under_there, hunt_end, hunt_first, hunt_next
+from Rattle.metrics_ring.crate.proofs.Cells use value_used
+from RattleGenerated.Prelude use ThisTarget, ◌≢◌, ◌%◌, ◌^◌
+mod Senders ⦃this_target : ThisTarget⦄ where
+from Rattle.metrics_ring.crate.needs use
+    place-impl-HotRing-add_prefix-invariant_of-self-2-goal, table-impl-HotRing-emitter-loop-at-init-goal, table-impl-HotRing-emitter-loop-at-preserved-goal, table-impl-HotRing-emitter-returns-goal, table-impl-HotRing-emitter-returns-in_err-at-goal, table-impl-HotRing-emitter-returns-in_err-get-goal, table-impl-HotRing-forget-invariant_of-self-goal, table-impl-HotRing-forget-returns-clause-gone-goal, table-impl-HotRing-knows-returns-goal, table-impl-HotRing-meet-invariant_of-self-goal, table-impl-HotRing-remember_batch-invariant_of-self-goal, table-impl-HotRing-remember_batch-returns-clause-adds-goal, table-impl-HotRing-welcome-invariant_of-self-2-goal
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, cond, false, inl, inr, refl, true, ℕ, ⊤, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, subst, sym, ◌∙◌
+use Rattle.metrics_ring.types as types
+from Rattle.metrics_ring.types use emitter-Emitter, emitter-Known, seed-SeededState, slab-Entry
+from Rattle.metrics_ring.crate.proofs.Emitters use follows_same, is_same, says_displaced
+from Rattle.metrics_ring.crate.proofs.Filed use filed_beside, some_same
+from Rattle.metrics_ring.specs.Emitters use Adds, Displaced, Follows, IsBatch, knows, Learns, Meets, Met, Newcomer, SameSender, SameSenders, Says, Senders, Sends
+from Rattle.metrics_ring.specs.Identity use emitter_tag
+from Rattle.metrics_ring.specs.Ledger use Aside, Filed, Homes, Ring, Tables
+from Rattle.metrics_ring.specs.Names use Backed
+from Rattle.metrics_ring.specs.Symbols use Pool
+from Rattle.metrics_ring.crate.proofs.Names use homes_scopes, kept_refl
+from Rattle.metrics_ring.specs.Slab use at, cells, Gives, Hunts, Put, tag_at, Takes, Under
+from Rattle.metrics_ring.specs.Links use pick
+from Rattle.metrics_ring.specs.Story use Applied, Fewer, Forgets, Judges, Passes, Recollects, SameEntries, Silent, Unknown, Welcomes
+
+abbrev New : emitter-Known
+New = types.emitter-Known.New
+abbrev Stale : emitter-Known
+Stale = types.emitter-Known.Stale
+abbrev Duplicate : emitter-Known
+Duplicate = types.emitter-Known.Duplicate
+
+clash : {T : Type 0} (got : Option T) (it : T) → got ≡ None → got ≡ Some it → ⊥
+clash got it none some = absurd (grind only (none, some))
+
+look : {T : Type 0} (got : Option T) → (got ≡ None) ⊎ ((it : T) × (got ≡ Some it))
+look None = inl refl
+look (Some it) = inr (it, refl)
+
+follows_trans : (one two three : emitter-Known) → Follows one two → Follows two three → Follows one three
+follows_trans types.emitter-Known.Duplicate two three (inl same) follows = subst (λ two. Follows two three) same follows
+follows_trans types.emitter-Known.Duplicate two three (inr same) follows = inr (subst (λ two. Follows two three) same follows)
+follows_trans types.emitter-Known.Stale two three same follows = subst (λ two. Follows two three) same follows
+follows_trans types.emitter-Known.New two three (inl same) follows = subst (λ two. Follows two three) same follows
+follows_trans types.emitter-Known.New two three (inr same) follows = inr (subst (λ two. Follows two three) same follows)
+
+pub learns_self : (id run batch : ℕ) (it : emitter-Emitter) → Learns id run batch it it
+learns_self id run batch it = (refl, λ r b. inl (follows_same (knows it r b) (knows it r b) refl))
+
+both : (r run b batch : ℕ) → ((r ≡ run) × (b ≡ batch)) ⊎ ((r ≡ run) × (b ≡ batch) → ⊥)
+both r run b batch = elim (is_same r run) [
+    | inr no_it ↦ inr (λ same. no_it same.0)
+    | inl one ↦ elim (is_same b batch) [ inl two ↦ inl (one, two) | inr no_it ↦ inr (λ same. no_it same.1) ] ]
+
+learns_batch : (id run batch : ℕ) (old new : emitter-Emitter) → old.id ≡ id → knows old run batch ≡ New → Adds old run batch new → Learns id run batch old new
+learns_batch id run batch old new named fresh (same_id, adds, others) =
+    (same_id, λ r b. elim (both r run b batch) [
+      | inr other ↦ elim (others r b other) [ inl follows ↦ inl follows | inr gone ↦ inr (inl gone) ]
+      | inl (here, there) ↦ inr (inr ((same_id ∙ named, here, there), rw (here, there) (adds (λ stale. absurd (grind only (fresh, stale)))))) ])
+
+newcomer_batch : (id run batch : ℕ) (old new : emitter-Emitter) → old.id ≡ id → ((r b : ℕ) → Follows New (knows old r b)) → Adds old run batch new → Newcomer id run batch new
+newcomer_batch id run batch old new named fresh (same_id, adds, others) =
+    (same_id ∙ named, λ r b. elim (both r run b batch) [
+      | inl (here, there) ↦ inr (same_id ∙ named, here, there)
+      | inr other ↦ inl (elim (others r b other) [
+        | inl follows ↦ follows_trans New (knows old r b) (knows new r b) (fresh r b) follows
+        | inr gone ↦ inl (says_displaced new r b gone) ]) ])
+
+-- ---- One batch
+
+-- The batch is applied by the emitter that took the slot, or that had it.
+pub applies : (id run batch time : ℕ) (slot : types.slab-Slot ⊤) (is_new : Bool) (old mid new : Senders) → Says old id run batch New → Welcomes id run batch (Some (slot, is_new)) old mid
+    → ((was : emitter-Emitter) → at mid.entries slot.index ≡ Some was → (now : emitter-Emitter) × Adds was run batch now × (now.seen_ms ≡ time) × Put slot.index (Some now) mid.entries new.entries)
+    → Applied id run batch time old new
+applies id run batch time slot false old mid new says (same, (sender, (here, named))) adds =
+    let fresh = says.0 slot.index sender (here, named) in
+    let (now, added, seen, put) = adds sender (ap (λ (table : Senders). at table.entries slot.index) same ∙ here) in
+    let rest : (j : ℕ) → j ≢ slot.index → at new.entries j ≡ at old.entries j = λ j other. put.1 j other ∙ ap (λ (table : Senders). at table.entries j) same in
+    let learns = learns_batch id run batch sender now named fresh added in
+    ( (slot.index, now, (put.0, added.0 ∙ named), added.1 (λ stale. absurd (grind only (fresh, stale))), seen)
+    , ( λ i was found. elim (is_same i slot.index) [
+        | inl at_it ↦ (now, ap (at new.entries) at_it ∙ put.0, subst (λ was. Learns id run batch was now) (some_same sender was (sym here ∙ ap (at old.entries) (sym at_it) ∙ found)) learns)
+        | inr other ↦ (was, rest i other ∙ found, learns_self id run batch was) ]
+    , λ i got found. inl (elim (is_same i slot.index) [
+        | inl at_it ↦ (sender, ap (at old.entries) at_it ∙ here, subst (Learns id run batch sender) (some_same now got (sym put.0 ∙ ap (at new.entries) (sym at_it) ∙ found)) learns)
+        | inr other ↦ (got, sym (rest i other) ∙ found, learns_self id run batch got) ]) ) )
+applies id run batch time slot true old mid new says (sender, free, first, named, fresh, others) adds =
+    let (now, added, seen, put) = adds sender first.0 in
+    let rest : (j : ℕ) → j ≢ slot.index → at new.entries j ≡ at old.entries j = λ j other. put.1 j other ∙ first.1 j other in
+    ( (slot.index, now, (put.0, added.0 ∙ named), added.1 (λ stale. absurd (grind only (fresh, stale))), seen)
+    , ( λ i was found. elim (is_same i slot.index) [
+        | inl at_it ↦ absurd (clash (at old.entries slot.index) was free (ap (at old.entries) (sym at_it) ∙ found))
+        | inr other ↦ (was, rest i other ∙ found, learns_self id run batch was) ]
+    , λ i got found. elim (is_same i slot.index) [
+        | inl at_it ↦ inr (subst (Newcomer id run batch) (some_same now got (sym put.0 ∙ ap (at new.entries) (sym at_it) ∙ found)) (newcomer_batch id run batch sender now named others added))
+        | inr other ↦ inl (got, sym (rest i other) ∙ found, learns_self id run batch got) ] ) )
+
+-- A slot that was taken for a new emitter is given back.
+pub takes_back : (id run batch : ℕ) (slot : types.slab-Slot ⊤) (old mid new : Senders) (gone : Option emitter-Emitter) → Welcomes id run batch (Some (slot, true)) old mid
+    → elim gone [ None ↦ (new ≡ mid) × (at mid.entries slot.index ≡ None) | Some value ↦ Gives slot.index value mid new ] → SameEntries old new
+takes_back id run batch slot old mid new None (sender, _, put, _, _, _) (_, none) = absurd (clash (at mid.entries slot.index) sender none put.0)
+takes_back id run batch slot old mid new (Some _) (sender, free, put, _, _, _) (_, gives, _, _) = λ i. elim (is_same i slot.index) [
+    | inl at_it ↦ ap (at new.entries) at_it ∙ gives.0 ∙ sym free ∙ ap (at old.entries) (sym at_it)
+    | inr other ↦ gives.1 i other ∙ put.1 i other ]
+
+pub keeps_slot : (id run batch : ℕ) (slot : types.slab-Slot ⊤) (old mid new : Senders) → Welcomes id run batch (Some (slot, false)) old mid → new ≡ mid → SameEntries old new
+keeps_slot id run batch slot old mid new (same, _) same_too i = ap (λ (table : Senders). at table.entries i) (same_too ∙ same)
+
+-- ---- What was forgotten before it
+
+pub unknown : (id run batch : ℕ) (limits : types.limits-Limits) (now : ℕ) (old kept : Senders) → Forgets limits now old kept → Says kept id run batch New
+    → (i : ℕ) (sender : emitter-Emitter) → Sends old id i sender → (knows sender run batch ≡ New) ⊎ Silent limits now sender
+unknown id run batch limits now old kept fewer (all, _) i sender (here, named) = elim (fewer i) [
+    | inl same ↦ inl (all i sender (same ∙ here, named))
+    | inr (_, gone, there, silent) ↦ inr (subst (Silent limits now) (some_same gone sender (sym there ∙ here)) silent) ]
+
+-- The same emitters are left at the same time.
+pub forgets_then : (limits : types.limits-Limits) (old mid new : Senders) (one two : ℕ) → two ≡ one → Forgets limits one old mid → SameEntries mid new → Forgets limits two old new
+forgets_then limits old mid new one two time fewer same i = elim (fewer i) [
+    | inl kept ↦ inl (same i ∙ kept)
+    | inr (none, gone, there, silent) ↦ inr (same i ∙ none, gone, there, subst (λ now. Silent limits now gone) (sym time) silent) ]
+
+-- ---- Each is there once
+
+-- Whoever is there was there before, in the same place and with the same ID.
+met_from : (seeds : seed-SeededState) (old new : Senders) → Met old seeds → ((i : ℕ) → tag_at new.entries i ≡ tag_at old.entries i)
+    → ((i : ℕ) (now : emitter-Emitter) → at new.entries i ≡ Some now → (was : emitter-Emitter) × (at old.entries i ≡ Some was) × (was.id ≡ now.id)) → Met new seeds
+met_from seeds old new met tags before i now here =
+    let (was, there, named) = before i now here in
+    let (tagged, once) = met i was there in
+    ( tags i ∙ tagged ∙ ap (emitter_tag seeds) named
+    , λ j other (at_j, same). let (was-2, there-2, named-2) = before j other at_j in once j was-2 (there-2, named-2 ∙ same ∙ sym named) )
+
+-- One slot has another value, if it has any, but of the same emitter.
+met_put : (seeds : seed-SeededState) (index : ℕ) (one two : Option emitter-Emitter) (old new : Senders) → Met old seeds → ((i : ℕ) → tag_at new.entries i ≡ tag_at old.entries i)
+    → at old.entries index ≡ one → Put index two old.entries new.entries → ((now : emitter-Emitter) → two ≡ Some now → (was : emitter-Emitter) × (one ≡ Some was) × (was.id ≡ now.id)) → Met new seeds
+met_put seeds index one two old new met tags before (after, rest) same = met_from seeds old new met tags λ i now here. elim (is_same i index) [
+    | inl at_it ↦ let (was, is, named) = same now (sym after ∙ ap (at new.entries) (sym at_it) ∙ here) in (was, ap (at old.entries) at_it ∙ before ∙ is, named)
+    | inr other ↦ (now, sym (rest i other) ∙ here, refl) ]
+
+tags_cells : (old new : List (slab-Entry emitter-Emitter)) → cells new ≡ cells old → (i : ℕ) → tag_at new i ≡ tag_at old i
+tags_cells old new same i = ap (λ cells. pick (λ cell. cell.tag) cells i) same
+
+put_kept : (index : ℕ) (value : Option emitter-Emitter) (old mid new : List (slab-Entry emitter-Emitter)) → Put index value old mid → ((i : ℕ) → at new i ≡ at mid i) → Put index value old new
+put_kept index value old mid new (here, rest) same = (same index ∙ here, λ i other. same i ∙ rest i other)
+
+met_taken : (seeds : seed-SeededState) (index : ℕ) (it : emitter-Emitter) (old new : Senders) → Met old seeds → ((i : ℕ) (sender : emitter-Emitter) → Sends old it.id i sender → ⊥)
+    → ((i : ℕ) → i ≢ index → tag_at new.entries i ≡ tag_at old.entries i) → tag_at new.entries index ≡ emitter_tag seeds it.id → Put index (Some it) old.entries new.entries → Met new seeds
+met_taken seeds index it old new met nobody tags tagged (put, rest) i now here = elim (is_same i index) [
+    | inl at_it ↦
+        let same : now ≡ it = some_same now it (sym here ∙ ap (at new.entries) at_it ∙ put) in
+        ( ap (tag_at new.entries) at_it ∙ tagged ∙ ap (λ (it : emitter-Emitter). emitter_tag seeds it.id) (sym same)
+        , λ j other (there, named). elim (is_same j index) [
+            | inl at_it-2 ↦ at_it-2 ∙ sym at_it
+            | inr away ↦ absurd (nobody j other (sym (rest j away) ∙ there, named ∙ ap (λ (it : emitter-Emitter). it.id) same)) ] )
+    | inr away ↦
+        let there : at old.entries i ≡ Some now = sym (rest i away) ∙ here in
+        let (tagged-2, once) = met i now there in
+        ( tags i away ∙ tagged-2
+        , λ j other (there-2, named). elim (is_same j index) [
+            | inl at_it ↦ absurd (nobody i now (there, sym named ∙ ap (λ (it : emitter-Emitter). it.id) (some_same other it (sym there-2 ∙ ap (at new.entries) at_it ∙ put))))
+            | inr away-2 ↦ once j other (sym (rest j away-2) ∙ there-2, named) ] ) ]
+
+removed : (index : ℕ) (old new : Senders) (gone : Option emitter-Emitter)
+    → elim gone [ None ↦ (new ≡ old) × (at old.entries index ≡ None) | Some value ↦ Gives index value old new ] → Put index None old.entries new.entries
+removed index old new None (same, none) = (ap (λ (table : Senders). at table.entries index) same ∙ none, λ i _. ap (λ (table : Senders). at table.entries i) same)
+removed index old new (Some _) (_, put, _, _) = put
+
+removed_capacity : (index : ℕ) (old new : Senders) (gone : Option emitter-Emitter)
+    → elim gone [ None ↦ (new ≡ old) × (at old.entries index ≡ None) | Some value ↦ Gives index value old new ] → new.capacity ≡ old.capacity
+removed_capacity index old new None (same, none) = ap (λ (table : Senders). table.capacity) same
+removed_capacity index old new (Some _) (_, _, same, _) = same
+
+-- ---- The table's own functions
+
+pub table-impl-HotRing-forget-returns-clause-gone {𝓁} : table-impl-HotRing-forget-returns-clause-gone-goal {𝓁}
+table-impl-HotRing-forget-returns-clause-gone known =
+    let old = known.fields_of-self.emitters in
+    subst (λ (ring : Ring). Put known.args.silent.index None known.args.self.old.emitters.entries ring.emitters.entries) (sym known.end-self) (subst (λ (ring : Ring). Put known.args.silent.index None ring.emitters.entries known.borrow-remove.new.entries) (sym known.fields_of-self.is)
+      (removed known.args.silent.index old known.borrow-remove.new known.remove.result known.remove.ensures.value))
+
+pub table-impl-HotRing-forget-invariant_of-self {𝓁} : table-impl-HotRing-forget-invariant_of-self-goal {𝓁}
+table-impl-HotRing-forget-invariant_of-self known =
+    let was = known.invariant_of-self in
+    let old = known.fields_of-self.emitters in
+    let put = removed known.args.silent.index old known.borrow-remove.new known.remove.result known.remove.ensures.value in
+    record { named = was.named; ordered = was.ordered; housed = (removed_capacity known.args.silent.index old known.borrow-remove.new known.remove.result known.remove.ensures.value ∙ was.housed.0, was.housed.1, was.housed.2, was.housed.3); backed = was.backed; filed = was.filed;
+      met = met_put known.fields_of-self.seeds known.args.silent.index (at old.entries known.args.silent.index) None old known.borrow-remove.new was.met (λ i. (known.remove.ensures.links i).0) refl put (λ now bad. absurd (grind only bad)) }
+
+pub table-impl-HotRing-meet-invariant_of-self {𝓁} : table-impl-HotRing-meet-invariant_of-self-goal {𝓁}
+table-impl-HotRing-meet-invariant_of-self known =
+    let was = known.invariant_of-self in
+    let old = known.fields_of-self.emitters in
+    let mid = known.borrow-get_mut.new in
+    let new = known.borrow-touch.new in
+    let index = known.in-Some.field-0.index in
+    let one : Option emitter-Emitter = elim known.get_mut.result [ Some value ↦ Some value.old | None ↦ None ] in
+    let two : Option emitter-Emitter = elim known.get_mut.result [ Some value ↦ Some value.new | None ↦ None ] in
+    record { named = was.named; ordered = was.ordered; housed = (known.touch.ensures.value.2 ∙ ap (λ (table : Senders). table.capacity) known.get_mut.ensures.rest ∙ was.housed.0, was.housed.1, was.housed.2, was.housed.3); backed = was.backed; filed = was.filed;
+      met = met_put known.fields_of-self.seeds index one two old new was.met
+        (λ i. (known.touch.ensures.links i).0 ∙ tags_cells old.entries mid.entries known.get_mut.ensures.links i) known.get_mut.ensures.found
+        (put_kept index two old.entries mid.entries new.entries known.get_mut.ensures.updates known.touch.ensures.value.0.0)
+        (λ now is. elim known.after-match-get_mut.branch [
+          | inl way ↦ (way.in-Some-get_mut.field-0.old, grind only (way.in-Some-get_mut.is), grind only (way.in-Some-get_mut.is, way.end-emitter, is))
+          | inr way ↦ absurd (grind only (way.in-None-get_mut.is, is)) ]) }
+
+pub table-impl-HotRing-remember_batch-invariant_of-self {𝓁} : table-impl-HotRing-remember_batch-invariant_of-self-goal {𝓁}
+table-impl-HotRing-remember_batch-invariant_of-self known =
+    let was = known.invariant_of-self in
+    let old = known.fields_of-self.emitters in
+    let mid = known.borrow-get_mut.new in
+    let new = known.borrow-touch.new in
+    let index = known.args.slot.index in
+    let one : Option emitter-Emitter = elim known.get_mut.result [ Some value ↦ Some value.old | None ↦ None ] in
+    let two : Option emitter-Emitter = elim known.get_mut.result [ Some value ↦ Some value.new | None ↦ None ] in
+    record { named = was.named; ordered = was.ordered; housed = (known.touch.ensures.value.2 ∙ ap (λ (table : Senders). table.capacity) known.get_mut.ensures.rest ∙ was.housed.0, was.housed.1, was.housed.2, was.housed.3); backed = was.backed; filed = was.filed;
+      met = met_put known.fields_of-self.seeds index one two old new was.met
+        (λ i. (known.touch.ensures.links i).0 ∙ tags_cells old.entries mid.entries known.get_mut.ensures.links i) known.get_mut.ensures.found
+        (put_kept index two old.entries mid.entries new.entries known.get_mut.ensures.updates known.touch.ensures.value.0.0)
+        (λ now is. elim known.after-match-get_mut.branch [
+          | inl way ↦ (way.in-Some.field-0.old, grind only (way.in-Some.is), grind only (way.in-Some.is, way.end-emitter, is, way.commit.ensures.value.0))
+          | inr way ↦ absurd (grind only (way.in-None.is, is)) ]) }
+
+pub table-impl-HotRing-remember_batch-returns-clause-adds {𝓁} : table-impl-HotRing-remember_batch-returns-clause-adds-goal {𝓁}
+table-impl-HotRing-remember_batch-returns-clause-adds known = λ was here.
+    let old = known.fields_of-self.emitters in
+    let mid = known.borrow-get_mut.new in
+    let new = known.borrow-touch.new in
+    let index = known.args.slot.index in
+    let two : Option emitter-Emitter = elim known.get_mut.result [ Some value ↦ Some value.new | None ↦ None ] in
+    let there : at old.entries index ≡ Some was = ap (λ (ring : Ring). at ring.emitters.entries index) (sym known.fields_of-self.is) ∙ here in
+    let put : Put index two old.entries new.entries = put_kept index two old.entries mid.entries new.entries known.get_mut.ensures.updates known.touch.ensures.value.0.0 in
+    elim known.after-match-get_mut.branch [
+      | inr way ↦ absurd (grind only (way.in-None.is, there, known.get_mut.ensures.found))
+      | inl way ↦
+        let same : way.in-Some.field-0.old ≡ was = grind only (way.in-Some.is, there, known.get_mut.ensures.found) in
+        ( way.in-Some.field-0.new
+        , subst (λ (now : emitter-Emitter). Adds was known.args.batch.now.run_id known.args.batch.now.batch_id now) (sym way.end-emitter)
+            (rw (sym same, sym way.run_id.ensures.value, sym way.batch_id.ensures.value) way.commit.ensures.value)
+        , ap (λ (it : emitter-Emitter). it.seen_ms) way.end-emitter ∙ ap (λ (ring : Ring). ring.now_ms) (sym known.fields_of-self.is)
+        , subst (λ (ring : Ring). Put index (Some way.in-Some.field-0.new) known.args.self.old.emitters.entries ring.emitters.entries) (sym known.end-self)
+            (subst (λ (ring : Ring). Put index (Some way.in-Some.field-0.new) ring.emitters.entries new.entries) (sym known.fields_of-self.is)
+              (subst (λ (two : Option emitter-Emitter). Put index two old.entries new.entries) (ap (λ got. elim got [ Some value ↦ Some value.new | None ↦ None ]) way.in-Some.is) put)) ) ]
+
+pub table-impl-HotRing-welcome-invariant_of-self-2 {𝓁} : table-impl-HotRing-welcome-invariant_of-self-2-goal {𝓁}
+table-impl-HotRing-welcome-invariant_of-self-2 known =
+    let was = known.invariant_of-self in
+    let old = known.fields_of-self.emitters in
+    let new = known.borrow-insert.new in
+    let slot = known.in_ok-slot.field-0 in
+    let made = known.new.result in
+    let takes : Takes slot.index made old new = took made old new known.insert.result slot (grind (known.ok-slot.ensures.value, known.in_ok-slot.is)) known.insert.ensures.value in
+    let tags = known.insert.ensures.links slot (grind (known.ok-slot.ensures.value, known.in_ok-slot.is)) in
+    let named : made.id ≡ known.args.emitter_id = known.new.ensures.value.0 in
+    let nobody : Meets old known.args.emitter_id None = subst (λ (ring : Ring). Meets ring.emitters known.args.emitter_id None) known.fields_of-self.is (subst (λ (got : Option (types.slab-Slot ⊤)). Meets known.args.self.old.emitters known.args.emitter_id (elim got [ Some slot ↦ Some slot.index | None ↦ None ])) known.in-None.is known.emitter.ensures.value) in
+    record { named = was.named; ordered = was.ordered; housed = (takes.2 ∙ was.housed.0, was.housed.1, was.housed.2, was.housed.3); backed = was.backed; filed = was.filed;
+      met = met_taken known.fields_of-self.seeds slot.index made old new was.met (subst (λ id. (i : ℕ) (sender : emitter-Emitter) → Sends old id i sender → ⊥) (sym named) nobody)
+        (λ i other. (tags.1 i other).0) (tags.0 ∙ known.emitter-2.ensures.value ∙ ap (emitter_tag known.fields_of-self.seeds) (sym named)) takes.1 }
+
+-- ---- The lookup
+
+abbrev Named : Ring → ℕ → ℕ → Type 0
+Named ring id i = (emitter : emitter-Emitter) × Sends ring.emitters id i emitter
+
+emitter_under : (ring : Ring) (id : ℕ) → Met ring.emitters ring.seeds → (i : ℕ) (emitter : emitter-Emitter) → Sends ring.emitters id i emitter → Under ring.emitters (emitter_tag ring.seeds id) i
+emitter_under ring id met i emitter (here, named) =
+    (value_used ring.emitters.entries i ∙ ap (λ found. elim found [ Some _ ↦ true | None ↦ false ]) here, (met i emitter here).0 ∙ ap (emitter_tag ring.seeds) named)
+
+nobody_meets : (ring : Ring) (id : ℕ) → Met ring.emitters ring.seeds → ((i : ℕ) → Under ring.emitters (emitter_tag ring.seeds id) i → Named ring id i → ⊥) → Meets ring.emitters id None
+nobody_meets ring id met none i emitter sends = none i (emitter_under ring id met i emitter sends) (emitter, sends)
+
+pub table-impl-HotRing-emitter-returns-in_err-at {𝓁} : table-impl-HotRing-emitter-returns-in_err-at-goal {𝓁}
+table-impl-HotRing-emitter-returns-in_err-at known =
+    let ring = known.args.self.now in
+    let tag : known.emitter-tag.result ≡ emitter_tag ring.seeds known.args.emitter_id = known.emitter-tag.ensures.value ∙ ap (λ (ring : Ring). emitter_tag ring.seeds known.args.emitter_id) (sym known.fields_of-self.is) in
+    nobody_meets ring known.args.emitter_id (rw (known.fields_of-self.is) known.invariant_of-self.met)
+      (subst (λ tag. (i : ℕ) → Under ring.emitters tag i → Named ring known.args.emitter_id i → ⊥) tag
+        (hunt_none ring.emitters known.emitter-tag.result (Named ring known.args.emitter_id) known.loop-at.for-counter
+          (subst (λ at. Hunts ring.emitters known.emitter-tag.result (Named ring known.args.emitter_id) (index_of at) known.loop-at.for-counter) known.in_err-at.is known.loop-at.invariant)))
+
+pub table-impl-HotRing-emitter-returns-in_err-get {𝓁} : table-impl-HotRing-emitter-returns-in_err-get-goal {𝓁}
+table-impl-HotRing-emitter-returns-in_err-get known =
+    let ring = known.args.self.now in
+    let seeks : Hunts ring.emitters known.emitter-tag.result (Named ring known.args.emitter_id) (Some known.in_ok-at.field-0.index) known.loop-at.for-counter =
+        subst (λ at. Hunts ring.emitters known.emitter-tag.result (Named ring known.args.emitter_id) (index_of at) known.loop-at.for-counter) known.in_ok-at.is known.loop-at.invariant in
+    absurd (under_there ring.emitters known.emitter-tag.result known.in_ok-at.field-0.index seeks.0.0 (rw (known.fields_of-self.is) (rw (known.in_err-get.is) at known.get.ensures.value)))
+
+pub table-impl-HotRing-emitter-returns {𝓁} : table-impl-HotRing-emitter-returns-goal {𝓁}
+table-impl-HotRing-emitter-returns known =
+    let ring = known.args.self.now in
+    let tag : known.emitter-tag.result ≡ emitter_tag ring.seeds known.args.emitter_id = known.emitter-tag.ensures.value ∙ ap (λ (ring : Ring). emitter_tag ring.seeds known.args.emitter_id) (sym known.fields_of-self.is) in
+    nobody_meets ring known.args.emitter_id (rw (known.fields_of-self.is) known.invariant_of-self.met)
+      (subst (λ tag. (i : ℕ) → Under ring.emitters tag i → Named ring known.args.emitter_id i → ⊥) tag
+        (hunt_end ring.emitters known.emitter-tag.result (Named ring known.args.emitter_id) (index_of known.loop-at.at) known.loop-at.for-counter known.loop-at.invariant
+          (rw (known.fields_of-self.is) (omega (known.loop-at-test.is, known.len.ensures.value))) (rw (known.fields_of-self.is) known.first-at.ensures.ends)))
+
+pub table-impl-HotRing-emitter-loop-at-init {𝓁} : table-impl-HotRing-emitter-loop-at-init-goal {𝓁}
+table-impl-HotRing-emitter-loop-at-init known =
+    hunt_first known.args.self.now.emitters known.emitter-tag.result (Named known.args.self.now known.args.emitter_id) known.first-at.result (rw (known.fields_of-self.is) known.first-at.ensures.all) (rw (known.fields_of-self.is) known.first-at.ensures.found)
+
+pub table-impl-HotRing-emitter-loop-at-preserved {𝓁} : table-impl-HotRing-emitter-loop-at-preserved-goal {𝓁}
+table-impl-HotRing-emitter-loop-at-preserved known =
+    let ring = known.args.self.now in
+    let tag = known.emitter-tag.result in
+    let slot = known.in_ok-at.field-0 in
+    let seeks : Hunts ring.emitters tag (Named ring known.args.emitter_id) (Some slot.index) known.loop-at.for-counter =
+        subst (λ at. Hunts ring.emitters tag (Named ring known.args.emitter_id) (index_of at) known.loop-at.for-counter) known.in_ok-at.is known.loop-at.invariant in
+    let here : at ring.emitters.entries slot.index ≡ Some known.in_ok-get.field-0.now = rw (known.fields_of-self.is) (rw (known.in_ok-get.is) at known.get.ensures.value) in
+    let counts : suc known.loop-at.for-counter ≡ (known.loop-at.for-counter + 1) % (2 ^ 32) =
+        let less : (known.loop-at.for-counter + 1) % (2 ^ 32) ≡ known.loop-at.for-counter + 1 = mod-eq_of_lt (omega (known.loop-at-test.is, known.len.range)) in omega less in
+    subst (Hunts ring.emitters tag (Named ring known.args.emitter_id) (index_of known.after-at.result)) counts
+      (hunt_next ring.emitters tag (Named ring known.args.emitter_id) slot known.after-at.result known.loop-at.for-counter seeks
+        (λ (emitter, (there, named)). known.if-id-emitter_id.is (ap (λ (it : emitter-Emitter). it.id) (some_same known.in_ok-get.field-0.now emitter (sym here ∙ there)) ∙ named))
+        (rw (known.fields_of-self.is) known.after-at.ensures.all) (rw (known.fields_of-self.is) known.after-at.ensures.found))
+
+pub table-impl-HotRing-knows-returns {𝓁} : table-impl-HotRing-knows-returns-goal {𝓁}
+table-impl-HotRing-knows-returns known =
+    let ring = known.args.self.now in
+    let id = known.args.emitter_id in
+    let index = known.in-Some.field-0.index in
+    let (emitter, (here, named)) : Meets ring.emitters id (Some index) = subst (λ (got : Option (types.slab-Slot ⊤)). Meets ring.emitters id (elim got [ Some slot ↦ Some slot.index | None ↦ None ])) known.in-Some.is known.emitter-index.ensures.value in
+    let there : at known.fields_of-self.emitters.entries index ≡ Some emitter = ap (λ (ring : Ring). at ring.emitters.entries index) (sym known.fields_of-self.is) ∙ here in
+    elim known.match-get.branch [
+      | inr way ↦ absurd (grind only (way.in-None-get.is, known.get.ensures.value, there))
+      | inl way ↦
+        let same : way.in-Some-get.field-0.now ≡ emitter = grind only (way.in-Some-get.is, known.get.ensures.value, there) in
+        let says : knows emitter known.args.batch.now.run_id known.args.batch.now.batch_id ≡ known.match-get.value =
+            sym (way.value-is ∙ way.knows.ensures.value ∙ rw (same, way.run_id.ensures.value, way.batch_id.ensures.value) refl) in
+        ( λ i other (there-2, named-2).
+            let met : Met ring.emitters ring.seeds = rw (known.fields_of-self.is) known.invariant_of-self.met in
+            let once = (met index emitter here).1 i other (there-2, named-2 ∙ sym named) in
+            subst (λ (it : emitter-Emitter). knows it known.args.batch.now.run_id known.args.batch.now.batch_id ≡ known.match-get.value) (some_same emitter other (sym here ∙ ap (at ring.emitters.entries) (sym once) ∙ there-2)) says
+        , inr (index, emitter, (here, named)) ) ]
+
+filed_aside : (old new : Tables) (pool : Pool) (seeds : seed-SeededState) → Aside old new → Homes old new → Backed old.exact old.overflow pool → Filed old pool seeds
+    → Backed new.exact new.overflow pool × Filed new pool seeds
+filed_aside old new pool seeds aside homes backed filed =
+    let backed-2 : Backed new.exact new.overflow pool = rw (aside.0, aside.1) backed in
+    (backed-2, filed_beside old new pool pool seeds homes (kept_refl pool) backed backed-2 aside.0 aside.1 filed)
+
+pub place-impl-HotRing-add_prefix-invariant_of-self-2 {𝓁} : place-impl-HotRing-add_prefix-invariant_of-self-2-goal {𝓁}
+place-impl-HotRing-add_prefix-invariant_of-self-2 known =
+    let new = known.borrow-add_prefix.new in
+    let made = known.add_prefix.ensures in
+    elim known.after-if-is_full.branch [
+      | inl way ↦
+          let was = way.invariant_of-self-2 in
+          let files = filed_aside way.fields_of-self-2.tables way.borrow-let_go.new way.fields_of-self-2.symbols way.fields_of-self-2.seeds way.let_go.ensures.value (homes_scopes way.fields_of-self-2.tables way.borrow-let_go.new way.let_go.ensures.scopes) was.backed was.filed in
+          let aside = subst (λ tables. Aside tables new) way.self-tables-is made.value in
+          let homes = subst (λ tables. Homes tables new) way.self-tables-is made.homes in
+          let files-2 = filed_aside way.borrow-let_go.new new way.fields_of-self-2.symbols way.fields_of-self-2.seeds aside homes files.0 files.1 in
+          rw (way.self-seeds-is, way.self-ring_epoch-is, way.self-symbols-is, way.self-deltas-is, way.self-emitters-is, way.self-tombstones-is, way.self-cursor-is, way.self-sealed-is, way.self-flushed-is)
+            (record { named = was.named; ordered = was.ordered; housed = rw (aside.2, way.let_go.ensures.value.2) was.housed; backed = files-2.0; filed = files-2.1; met = was.met })
+      | inr way ↦
+          let was = known.invariant_of-self in
+          let aside = subst (λ tables. Aside tables new) way.self-tables-is made.value in
+          let homes = subst (λ tables. Homes tables new) way.self-tables-is made.homes in
+          let files = filed_aside known.fields_of-self.tables new known.fields_of-self.symbols known.fields_of-self.seeds aside homes was.backed was.filed in
+          rw (way.self-seeds-is, way.self-ring_epoch-is, way.self-symbols-is, way.self-deltas-is, way.self-emitters-is, way.self-tombstones-is, way.self-cursor-is, way.self-sealed-is, way.self-flushed-is)
+            (record { named = was.named; ordered = was.ordered; housed = rw (aside.2) was.housed; backed = files.0; filed = files.1; met = was.met }) ]

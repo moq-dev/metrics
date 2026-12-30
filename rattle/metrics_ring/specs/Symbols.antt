@@ -1,0 +1,65 @@
+-- What the slots of the text pool hold, and how many references each has.
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, cond, length, true, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌
+pub from Rattle.core.specs.slice use between
+from Rattle.metrics_ring.specs.Parts use PoolParts
+from Rattle.metrics_ring.types use symbol-Entry
+from native.Bool use eqb
+from native.List use get_elem?
+
+abbrev pub Pool : Type 0
+Pool = PoolParts symbol-Entry
+
+-- How long a text can be in a slot of each class.
+abbrev pub width : ℕ → ℕ
+width zero = 8
+width (suc zero) = 16
+width (suc (suc zero)) = 32
+width (suc (suc (suc zero))) = 64
+width (suc (suc (suc (suc zero)))) = 128
+width _ = 256
+
+abbrev pub refs_at : Pool → ℕ → ℕ
+refs_at pool i = elim (get_elem? pool.entries i) [ Some entry ↦ entry.refs | None ↦ 0 ]
+
+-- A slot has a text as long as anything refers to it.
+abbrev pub text_at : Pool → ℕ → Option (List ℕ)
+text_at pool i = elim (get_elem? pool.entries i) [
+    | Some entry ↦ cond (eqb entry.refs 0) None (Some (between pool.text entry.at (entry.at + entry.len)))
+    | None ↦ None ]
+
+abbrev pub once : ℕ → ℕ → ℕ
+once at i = cond (eqb at i) 1 0
+
+-- A slot keeps its text while anything refers to it.
+abbrev pub Kept : Pool → Pool → Type 0
+Kept old new = (i : ℕ) → 0 < refs_at old i → 0 < refs_at new i → text_at new i ≡ text_at old i
+
+abbrev pub Interns : Option ℕ → List ℕ → Pool → Pool → Type 0
+Interns (Some at) text old new = (text_at new at ≡ Some text) × ((i : ℕ) → refs_at new i ≡ refs_at old i + once at i) × Kept old new
+Interns None text old new = ((i : ℕ) → refs_at new i ≡ refs_at old i) × Kept old new
+
+abbrev pub Releases : ℕ → Pool → Pool → Type 0
+Releases at old new = ((i : ℕ) → refs_at new i ≡ refs_at old i - once at i) × Kept old new
+
+-- What of a slot isn't about how it is found: its number of references, and where its text is.
+abbrev pub plain : symbol-Entry → symbol-Entry
+plain entry = record entry { tag = 0; chain = 0 }
+
+abbrev pub plain_at : List symbol-Entry → ℕ → Option symbol-Entry
+plain_at entries i = elim (get_elem? entries i) [ Some entry ↦ Some (plain entry) | None ↦ None ]
+
+abbrev pub Rechained : List symbol-Entry → List symbol-Entry → Type 0
+Rechained old new = (i : ℕ) → plain_at new i ≡ plain_at old i
+
+-- No text is in the place of another, and each is in the pool.
+abbrev pub Apart : List symbol-Entry → Type 0
+Apart entries = (i j : ℕ) (one two : symbol-Entry) → get_elem? entries i ≡ Some one → get_elem? entries j ≡ Some two → i < j → one.at + width one.class ≤ two.at
+
+abbrev pub Within : List symbol-Entry → List ℕ → Type 0
+Within entries text = (i : ℕ) (entry : symbol-Entry) → get_elem? entries i ≡ Some entry
+    → (entry.len ≤ width entry.class) × (0 < entry.refs → entry.at + entry.len ≤ length text)
+
+-- The slots as `new` makes them, each after the one before it, and up to this place.
+abbrev pub Rows : List symbol-Entry → ℕ → Type 0
+Rows entries end = Apart entries × ((i : ℕ) (entry : symbol-Entry) → get_elem? entries i ≡ Some entry → (entry.at + width entry.class ≤ end) × (entry.len ≡ 0) × (entry.refs ≡ 0))

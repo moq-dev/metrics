@@ -1,0 +1,231 @@
+-- The root, the tenants below it, and the label values that each prefix keeps.
+from RattleGenerated.Prelude use ThisTarget
+mod Roots ⦃this_target : ThisTarget⦄ where
+from Rattle.metrics_ring.crate.needs use prefix-impl-Prefix-forget-returns-goal, prefix-impl-Prefix-keeps-returns-goal
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, inl, inr, length, refl, true, ℕ, ⊤, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌
+from Prim.Native.Nat use suc, zero
+from native.Bool use eqb
+from native.List use take
+from Rattle.metrics_ring.crate.proofs.Swaps use look, tick
+from Rattle.metrics_ring.specs.Slab use at, Gives, Relinked, Swaps, Takes
+from Rattle.metrics_ring.specs.Tables use Few, Forgets, kept_of, ListsChild, ListsExact, ListsEvent, ListsOverflow, Near, Plans, Remembers, Rooted, Settled, Stays, Table,
+    UnlistsChild, UnlistsEvent, UnlistsExact, UnlistsOverflow, when
+from Rattle.metrics_ring.types use limits-Limits, prefix-Kept, prefix-Prefix
+from std.Logic use ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Values that are kept
+
+fewer_kept : (key n : ℕ) (kept : List prefix-Kept) → kept_of key (take n kept) ≤ kept_of key kept
+fewer_kept key zero kept = omega
+fewer_kept key (suc n) [] = omega
+fewer_kept key (suc n) (one ∷ kept) = omega (fewer_kept key n kept)
+
+shorter : (n : ℕ) (kept : List prefix-Kept) → length (take n kept) ≤ length kept
+shorter zero kept = omega
+shorter (suc n) [] = omega
+shorter (suc n) (one ∷ kept) = omega (shorter n kept)
+
+pub few_taken : (most n : ℕ) (kept : List prefix-Kept) → Few most (Some kept) → Few most (Some (take n kept))
+few_taken most n kept few = (omega (few.0, shorter n kept), λ key. omega (few.1 key, fewer_kept key n kept))
+
+one_more : (key : ℕ) (kept : List prefix-Kept) (last : prefix-Kept) → kept_of key (kept ++ (last ∷ [])) ≡ kept_of key kept + when (eqb last.key key)
+one_more key [] last = omega
+one_more key (one ∷ kept) last = omega (one_more key kept last)
+
+longer : (kept : List prefix-Kept) (last : prefix-Kept) → length (kept ++ (last ∷ [])) ≡ length kept + 1
+longer [] last = omega
+longer (one ∷ kept) last = omega (longer kept last)
+
+pub few_more : (most : ℕ) (kept : List prefix-Kept) (last : prefix-Kept) → length kept < 64 → kept_of last.key kept < most
+    → Few most (Some kept) → Few most (Some (kept ++ (last ∷ [])))
+few_more most kept last room left few = (omega (room, longer kept last), λ key. elim (tick last.key key) [
+    | inl same ↦ omega (one_more key kept last, same.1, subst (λ key. kept_of key kept < most) same.0 left)
+    | inr other ↦ omega (one_more key kept last, other.1, few.1 key) ])
+
+-- ---- One prefix changed
+
+abbrev pub Goods : limits-Limits → ℕ → prefix-Prefix → prefix-Prefix → Type 0
+Goods limits root old new = (i : ℕ) → Settled limits root i old → Settled limits root i new
+
+near : (old new : prefix-Prefix) → new.parent ≡ old.parent → (root : ℕ) → Near root old → Near root new
+near old new parent root is = subst (λ up. elim up [ None ↦ ⊤ | Some up ↦ up.index ≡ root ]) (sym parent) is
+
+-- A change that leaves the tree, and gives no floor.
+-- A change that leaves the tree, and gives no floor.
+pub settled : (limits : limits-Limits) (root : ℕ) (old new : prefix-Prefix) → new.parent ≡ old.parent → new.children ≤ old.children → new.floors ≤ old.floors
+    → (Few limits.of.max_label_values old.kept → Few limits.of.max_label_values new.kept) → Goods limits root old new
+settled limits root old new parent children floors few i was =
+    ( λ none. was.0 (sym parent ∙ none)
+    , λ here. (parent ∙ (was.1 here).0, omega ((was.1 here).1, children))
+    , λ some. near old new parent root (was.2 (omega (some, floors)))
+    , few was.3 )
+
+-- ---- The table with one prefix changed
+
+some_same : {A : Type 0} {x y : A} → Some x ≡ Some y → x ≡ y
+some_same is = grind only is
+
+pub rooted_swaps : (limits : limits-Limits) (root : ℕ) (R : prefix-Prefix → prefix-Prefix → Type 0) (n : ℕ) (old new : Table prefix-Prefix)
+    → Rooted limits root old → Swaps R n old new
+    → ((before after : prefix-Prefix) → at old.entries n ≡ Some before → R before after → Settled limits root n before → Settled limits root n after)
+    → Rooted limits root new
+rooted_swaps limits root R n old new rooted swaps keeps = (there, all)
+  where
+    there : at new.entries root ≢ None
+    there none = elim (look R n old new swaps root) [
+        | inl same ↦ rooted.0 (sym same ∙ none)
+        | inr (_, _, _, _, now, _) ↦ absurd (grind (now, none)) ]
+    all : (i : ℕ) (prefix : prefix-Prefix) → at new.entries i ≡ Some prefix → Settled limits root i prefix
+    all i prefix has = elim (look R n old new swaps i) [
+        | inl same ↦ rooted.1 i prefix (sym same ∙ has)
+        | inr (here, before, after, was, now, related) ↦
+            subst (Settled limits root i) (some_same (sym now ∙ has))
+              (subst (λ i. Settled limits root i after) here
+                (keeps before after (ap (at old.entries) here ∙ was) related (subst (λ i. Settled limits root i before) (sym here) (rooted.1 i before was)))) ]
+
+pub rooted_same : (limits : limits-Limits) (root : ℕ) (old new : Table prefix-Prefix) → Rooted limits root old → Relinked old new → Rooted limits root new
+rooted_same limits root old new rooted linked =
+    (λ none. rooted.0 (sym (linked.0.0 root) ∙ none), λ i prefix has. rooted.1 i prefix (sym (linked.0.0 i) ∙ has))
+
+pub rooted_takes : (limits : limits-Limits) (root n : ℕ) (made : prefix-Prefix) (old new : Table prefix-Prefix) → Rooted limits root old → Takes n made old new
+    → (n ≢ root → Settled limits root n made) → Rooted limits root new
+rooted_takes limits root n made old new rooted takes fresh = (λ none. rooted.0 (sym (takes.1.1 root (λ is. not (sym is))) ∙ none), all)
+  where
+    not : n ≢ root
+    not is = rooted.0 (subst (λ i. at old.entries i ≡ None) is takes.0)
+    all : (i : ℕ) (prefix : prefix-Prefix) → at new.entries i ≡ Some prefix → Settled limits root i prefix
+    all i prefix has = elim (tick n i) [
+        | inl here ↦ subst (λ i. Settled limits root i prefix) here.0
+            (subst (Settled limits root n) (some_same (sym takes.1.0 ∙ ap (at new.entries) here.0 ∙ has)) (fresh not))
+        | inr there ↦ rooted.1 i prefix (sym (takes.1.1 i there.0) ∙ has) ]
+
+pub rooted_gives : (limits : limits-Limits) (root n : ℕ) (gone : prefix-Prefix) (old new : Table prefix-Prefix) → Rooted limits root old → Gives n gone old new
+    → n ≢ root → Rooted limits root new
+rooted_gives limits root n gone old new rooted gives not = (λ none. rooted.0 (sym (gives.1.1 root (λ is. not (sym is))) ∙ none), all)
+  where
+    all : (i : ℕ) (prefix : prefix-Prefix) → at new.entries i ≡ Some prefix → Settled limits root i prefix
+    all i prefix has = elim (tick n i) [
+        | inl here ↦ absurd (grind (gives.1.0, ap (at new.entries) here.0, has))
+        | inr there ↦ rooted.1 i prefix (sym (gives.1.1 i there.0) ∙ has) ]
+
+-- The empty prefix by itself.
+pub rooted_new : (limits : limits-Limits) (n : ℕ) (made : prefix-Prefix) (old new : Table prefix-Prefix) → old.entries ≡ [] → Takes n made old new
+    → made.parent ≡ None → made.children ≡ 0 → made.floors ≡ 0 → made.kept ≡ None → Rooted limits n new
+rooted_new limits n made old new empty takes parent children floors kept = (λ none. absurd (grind (takes.1.0, none)), all)
+  where
+    all : (i : ℕ) (prefix : prefix-Prefix) → at new.entries i ≡ Some prefix → Settled limits n i prefix
+    all i prefix has = elim (tick n i) [
+        | inl here ↦ subst (Settled limits n i) (some_same (sym takes.1.0 ∙ ap (at new.entries) here.0 ∙ has))
+            ( λ _. sym here.0, λ _. (parent, omega children), λ some. absurd (omega (some, floors)), subst (Few limits.of.max_label_values) (sym kept) tt )
+        | inr there ↦ absurd (grind (sym (takes.1.1 i there.0) ∙ has, empty)) ]
+
+-- ---- What each kind of change does
+
+pub rooted_stays : (limits : limits-Limits) (root n : ℕ) (old new : Table prefix-Prefix) → Rooted limits root old → Swaps Stays n old new → Rooted limits root new
+rooted_stays limits root n old new rooted swaps = rooted_swaps limits root Stays n old new rooted swaps
+    (λ before after _ r. settled limits root before after r.0.0 (omega (r.1.4)) (omega (r.1.1)) (r.0.2 limits.of.max_label_values) n)
+
+pub rooted_plans : (limits : limits-Limits) (root n : ℕ) (old new : Table prefix-Prefix) → Rooted limits root old → Swaps (Plans limits.of.max_label_values) n old new
+    → Rooted limits root new
+rooted_plans limits root n old new rooted swaps = rooted_swaps limits root (Plans limits.of.max_label_values) n old new rooted swaps
+    (λ before after _ r. settled limits root before after r.0 (omega (r.3)) (omega (r.3)) r.2 n)
+
+pub rooted_exact : (limits : limits-Limits) (root n : ℕ) (old new : Table prefix-Prefix) → Rooted limits root old → Swaps ListsExact n old new → Rooted limits root new
+rooted_exact limits root n old new rooted swaps = rooted_swaps limits root ListsExact n old new rooted swaps
+    (λ before after _ r. settled limits root before after r.0.0 (omega (r.1.4)) (omega (r.1.1)) (r.0.2 limits.of.max_label_values) n)
+
+pub rooted_exact_gone : (limits : limits-Limits) (root n : ℕ) (old new : Table prefix-Prefix) → Rooted limits root old → Swaps UnlistsExact n old new → Rooted limits root new
+rooted_exact_gone limits root n old new rooted swaps = rooted_swaps limits root UnlistsExact n old new rooted swaps
+    (λ before after _ r. settled limits root before after r.0.0 (omega (r.1.4)) (omega (r.1.1)) (r.0.2 limits.of.max_label_values) n)
+
+pub rooted_event : (limits : limits-Limits) (root n : ℕ) (old new : Table prefix-Prefix) → Rooted limits root old → Swaps ListsEvent n old new → Rooted limits root new
+rooted_event limits root n old new rooted swaps = rooted_swaps limits root ListsEvent n old new rooted swaps
+    (λ before after _ r. settled limits root before after r.0.0 (omega (r.1.4)) (omega (r.1.1)) (r.0.2 limits.of.max_label_values) n)
+
+pub rooted_event_gone : (limits : limits-Limits) (root n : ℕ) (old new : Table prefix-Prefix) → Rooted limits root old → Swaps UnlistsEvent n old new → Rooted limits root new
+rooted_event_gone limits root n old new rooted swaps = rooted_swaps limits root UnlistsEvent n old new rooted swaps
+    (λ before after _ r. settled limits root before after r.0.0 (omega (r.1.4)) (omega (r.1.1)) (r.0.2 limits.of.max_label_values) n)
+
+pub rooted_child_gone : (limits : limits-Limits) (root n : ℕ) (old new : Table prefix-Prefix) → Rooted limits root old → Swaps UnlistsChild n old new → Rooted limits root new
+rooted_child_gone limits root n old new rooted swaps = rooted_swaps limits root UnlistsChild n old new rooted swaps
+    (λ before after _ r. settled limits root before after r.0.0 (omega (r.1.4)) (omega (r.1.1)) (r.0.2 limits.of.max_label_values) n)
+
+pub rooted_overflow_gone : (limits : limits-Limits) (root n : ℕ) (is_floor : Bool) (old new : Table prefix-Prefix) → Rooted limits root old
+    → Swaps (UnlistsOverflow is_floor) n old new → Rooted limits root new
+rooted_overflow_gone limits root n true old new rooted swaps = rooted_swaps limits root (UnlistsOverflow true) n old new rooted swaps
+    (λ before after _ r. settled limits root before after r.0.0 (omega (r.1.4)) (omega (r.1.1)) (r.0.2 limits.of.max_label_values) n)
+rooted_overflow_gone limits root n false old new rooted swaps = rooted_swaps limits root (UnlistsOverflow false) n old new rooted swaps
+    (λ before after _ r. settled limits root before after r.0.0 (omega (r.1.4)) (omega (r.1.1)) (r.0.2 limits.of.max_label_values) n)
+
+-- Room for label values comes empty, and goes with all of them.
+pub rooted_remembers : (limits : limits-Limits) (root n : ℕ) (is : Bool) (old new : Table prefix-Prefix) → Rooted limits root old
+    → Swaps (λ old new. cond is (Remembers old new) (Stays old new)) n old new → Rooted limits root new
+rooted_remembers limits root n true old new rooted swaps = rooted_swaps limits root Remembers n old new rooted swaps
+    (λ before after _ r. settled limits root before after r.0 (omega (r.2)) (omega (r.2)) (λ _. r.3 limits.of.max_label_values) n)
+rooted_remembers limits root n false old new rooted swaps = rooted_stays limits root n old new rooted swaps
+
+pub rooted_forgets : (limits : limits-Limits) (root n : ℕ) (is : Bool) (old new : Table prefix-Prefix) → Rooted limits root old
+    → Swaps (λ old new. cond is (Forgets old new) (Stays old new)) n old new → Rooted limits root new
+rooted_forgets limits root n true old new rooted swaps = rooted_swaps limits root Forgets n old new rooted swaps
+    (λ before after _ r. settled limits root before after r.0 (omega (r.2)) (omega (r.2)) (λ _. r.3 limits.of.max_label_values) n)
+rooted_forgets limits root n false old new rooted swaps = rooted_stays limits root n old new rooted swaps
+
+-- A floor comes only to the root and to tenants.
+pub rooted_overflow : (limits : limits-Limits) (root n : ℕ) (is_floor : Bool) (above : prefix-Prefix) (old new : Table prefix-Prefix) → Rooted limits root old
+    → at old.entries n ≡ Some above → (is_floor ≡ true → Near root above) → Swaps (ListsOverflow is_floor) n old new → Rooted limits root new
+rooted_overflow limits root n true above old new rooted has is_near swaps = rooted_swaps limits root (ListsOverflow true) n old new rooted swaps
+    (λ before after is r was.
+      ( λ none. was.0 (sym r.0.0 ∙ none)
+      , λ here. (r.0.0 ∙ (was.1 here).0, omega ((was.1 here).1, r.1.4))
+      , λ _. near before after r.0.0 root (subst (Near root) (some_same (sym has ∙ is)) (is_near refl))
+      , r.0.2 limits.of.max_label_values was.3 ))
+rooted_overflow limits root n false above old new rooted has is_near swaps = rooted_swaps limits root (ListsOverflow false) n old new rooted swaps
+    (λ before after _ r. settled limits root before after r.0.0 (omega (r.1.4)) (omega (r.1.1)) (r.0.2 limits.of.max_label_values) n)
+
+-- The root has one more below it only if it had fewer than it may.
+pub rooted_child : (limits : limits-Limits) (root n : ℕ) (above : prefix-Prefix) (old new : Table prefix-Prefix) → Rooted limits root old
+    → at old.entries n ≡ Some above → (n ≡ root → above.children < limits.of.max_tenants) → Swaps ListsChild n old new → Rooted limits root new
+rooted_child limits root n above old new rooted has left swaps = rooted_swaps limits root ListsChild n old new rooted swaps
+    (λ before after is r was.
+      ( λ none. was.0 (sym r.0.0 ∙ none)
+      , λ here. (r.0.0 ∙ (was.1 here).0, omega (left here, ap (λ x. x.children) (some_same (sym has ∙ is)), r.1.4))
+      , λ some. near before after r.0.0 root (was.2 (omega (some, r.1.1)))
+      , r.0.2 limits.of.max_label_values was.3 ))
+
+-- One more prefix, without anything at it.
+pub rooted_made : (limits : limits-Limits) (root n up : ℕ) (made above : prefix-Prefix) (old mid new : Table prefix-Prefix) → Rooted limits root old
+    → Takes n made old mid → made.parent ≢ None → made.floors ≡ 0 → made.kept ≡ None → at old.entries up ≡ Some above
+    → (up ≡ root → above.children < limits.of.max_tenants) → Swaps ListsChild up mid new → Rooted limits root new
+rooted_made limits root n up made above old mid new rooted takes parent floors kept has left swaps =
+    rooted_child limits root up above mid new
+      (rooted_takes limits root n made old mid rooted takes (λ not.
+        ( λ none. absurd (parent none), λ is. absurd (not is), λ some. absurd (omega (some, floors)), subst (Few limits.of.max_label_values) (sym kept) tt )))
+      (takes.1.1 up (λ is. grind (is, has, takes.0)) ∙ has) left swaps
+
+-- ---- What a prefix does to the values that it keeps
+
+pub prefix-impl-Prefix-forget-returns {𝓁} : prefix-impl-Prefix-forget-returns-goal {𝓁}
+prefix-impl-Prefix-forget-returns known = elim known.after-match-kept.branch [
+    | inl way ↦
+        let kept : known.args.self.new.kept ≡ Some (take known.args.len way.in-Some.field-0) = grind (way.truncate.ensures.keeps, way.end-value, known.end-self) in
+        ((grind (known.end-self), grind (known.end-self, kept, way.in-Some.is), λ most few. subst (Few most) (sym kept) (few_taken most known.args.len way.in-Some.field-0 (subst (Few most) way.in-Some.is few)), grind (known.end-self))
+        , grind (known.end-self))
+    | inr way ↦ grind (way.in-None.is, way.end-value, known.end-self) ]
+
+pub prefix-impl-Prefix-keeps-returns {𝓁} : prefix-impl-Prefix-keeps-returns-goal {𝓁}
+prefix-impl-Prefix-keeps-returns known =
+    let was = known.in-Some.field-0 in
+    let last : prefix-Kept = record { key = known.pair-key.result; pair = known.pair-pair.result } in
+    let none : kept_of last.key known.loop-kept.kept-iterator ≡ 0 = grind (known.next.ensures.value, known.in-None-next.is) in
+    let left : kept_of last.key was < known.args.max_values = omega (known.loop-kept.invariant, known.if-values-max_values.is, known.ranges.max_values, none) in
+    elim known.try_push.ensures.value [
+      | inl pushed ↦
+          let kept : known.args.self.new.kept ≡ Some (was ++ (last ∷ [])) = grind (pushed.1, known.end-value, known.end-self) in
+          ( grind (known.end-self), grind (known.end-self, kept, known.in-Some.is)
+          , λ few. subst (Few known.args.max_values) (sym kept) (few_more known.args.max_values was last (omega (known.if-len.is, known.len.ensures.value)) left (subst (Few known.args.max_values) known.in-Some.is few))
+          , grind (known.end-self), grind (known.end-self) )
+      | inr full ↦
+          let kept : known.args.self.new.kept ≡ known.args.self.old.kept = grind (full.1, known.end-value, known.end-self, known.in-Some.is) in
+          (grind (known.end-self), grind (known.end-self, kept), λ few. subst (Few known.args.max_values) (sym kept) few, grind (known.end-self), grind (known.end-self)) ]

@@ -1,0 +1,801 @@
+-- The text pool: a slot keeps its text while anything refers to it.
+from Rattle.core.specs.Traits.Cmp use list_eq, is_eq, nat_cmp
+from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_eq, list_eq_itself, nat_eq_is_eqb
+from Rattle.metrics_ring.crate.proofs.Lend use vec_one, set_same, lent_none, lent_one, vec_past, vec_got, vec_none
+from Rattle.core.specs.Sequences.Slice use GetsOr, LendsAt, IsKept, IsRange, LendsBetween
+from Rattle.core.specs use MutValue
+from Rattle.metrics_ring.specs.Symbols use Pool, refs_at, plain_at, plain, text_at, Apart, Within, width, Interns, Kept, Releases, once, Rows
+from Rattle.metrics_ring.types use symbol-Entry
+from native.Bool use eqb-eq-true_iff
+from RattleGenerated.Prelude use ThisTarget, eqb, ◌≢◌
+mod Symbols ⦃this_target : ThisTarget⦄ where
+from Rattle.metrics_ring.crate.needs use
+    symbol-impl-SymbolPool-fill-invariant_of-self-2-goal, symbol-impl-SymbolPool-fill-invariant_of-self-in_err-checked_add-goal, symbol-impl-SymbolPool-fill-invariant_of-self-in_err-place-goal, symbol-impl-SymbolPool-fill-invariant_of-self-then-len-width-goal, symbol-impl-SymbolPool-fill-returns-clause-texts-goal, symbol-impl-SymbolPool-fill-returns-in_err-checked_add-clause-texts-goal, symbol-impl-SymbolPool-fill-returns-in_err-place-clause-texts-goal, symbol-impl-SymbolPool-fill-returns-then-len-width-clause-texts-goal, symbol-impl-SymbolPool-intern-invariant_of-self-2-goal, symbol-impl-SymbolPool-intern-invariant_of-self-in-Some-goal, symbol-impl-SymbolPool-intern-invariant_of-self-in_err-refs-goal, symbol-impl-SymbolPool-intern-returns-clause-texts-goal, symbol-impl-SymbolPool-intern-returns-in-Some-clause-texts-goal, symbol-impl-SymbolPool-intern-returns-in_err-refs-clause-texts-goal, symbol-impl-SymbolPool-is-returns-clause-found-goal, symbol-impl-SymbolPool-is-returns-else-get-goal, symbol-impl-SymbolPool-is-returns-goal, symbol-impl-SymbolPool-new-loop-left-preserved-goal, symbol-impl-SymbolPool-release-invariant_of-self-2-goal, symbol-impl-SymbolPool-release-invariant_of-self-then-class-ne6-goal, symbol-impl-SymbolPool-release-invariant_of-self-then-refs-eq0-goal, symbol-impl-SymbolPool-release-invariant_of-self-then-refs-gt0-goal, symbol-impl-SymbolPool-release-returns-clause-texts-goal, symbol-impl-SymbolPool-release-returns-else-get_mut-clause-texts-goal, symbol-impl-SymbolPool-release-returns-then-refs-eq0-clause-texts-goal, symbol-impl-SymbolPool-release-returns-then-refs-gt0-clause-texts-goal, symbol-relink-loop-at-preserved-goal, symbol-relink-returns-else-get_mut-clause-kept-goal, symbol-relink-returns-then-chain-index-clause-kept-goal
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, cond, false, inl, inr, length, refl, true, [], ℕ, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
+from Rattle.core.specs.slice use between
+from native.List use drop, drop-append, drop-drop, drop-take, drop_left, drop_of_length-le, length-append, length-take, take, take-append_of_le, take-take, take_left, get_elem?, length-drop, set, length-set, get_elem?-eq-none
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- A part of the text that is written over
+
+abbrev splice : {A : Type 0} → ℕ → ℕ → List A → List A → List A
+splice start end new all = (take start (take end all) ++ new) ++ drop end all
+
+front_length : {A : Type 0} (start end : ℕ) (new all : List A) → start ≤ end → end ≤ length all → length new ≡ end - start → length (take start (take end all) ++ new) ≡ end
+front_length start end new all order fits is =
+    length-append (take start (take end all)) new ∙ omega (length-take start (take end all), length-take end all, order, fits, is)
+
+between_new : {A : Type 0} (start end : ℕ) (new all : List A) → start ≤ end → end ≤ length all → length new ≡ end - start → between (splice start end new all) start end ≡ new
+between_new start end new all order fits is =
+    let front = take start (take end all) in
+    let long : length front ≡ start = omega (length-take start (take end all), length-take end all, order, fits) in
+    let whole : take end (splice start end new all) ≡ front ++ new = subst (λ n. take n (splice start end new all) ≡ front ++ new) (front_length start end new all order fits is) (take_left (front ++ new) (drop end all)) in
+    ap (drop start) whole ∙ subst (λ n. drop n (front ++ new) ≡ new) long (drop_left front new)
+
+between_before : {A : Type 0} (start end : ℕ) (new all : List A) (a b : ℕ) → start ≤ end → end ≤ length all → length new ≡ end - start → b ≤ start → between (splice start end new all) a b ≡ between all a b
+between_before start end new all a b order fits is below =
+    let front = take start (take end all) in
+    let long : length front ≡ start = omega (length-take start (take end all), length-take end all, order, fits) in
+    ap (drop a)
+        ( take-append_of_le b (front ++ new) (drop end all) (omega (length-append front new, long, below))
+        ∙ take-append_of_le b front new (omega (long, below))
+        ∙ take-take b start (take end all) ∙ take-take _ end all ∙ ap (λ n. take n all) (omega (below, order)) )
+
+between_after : {A : Type 0} (start end : ℕ) (new all : List A) (a b : ℕ) → start ≤ end → end ≤ length all → length new ≡ end - start → end ≤ a → between (splice start end new all) a b ≡ between all a b
+between_after start end new all a b order fits is above =
+    let front = take start (take end all) ++ new in
+    let long = front_length start end new all order fits is in
+    let rest : drop a (splice start end new all) ≡ drop a all =
+        drop-append a front (drop end all) ∙ ap (λ gone. gone ++ drop (a - length front) (drop end all)) (drop_of_length-le front (omega (long, above)))
+        ∙ drop-drop (a - length front) end all ∙ ap (λ n. drop n all) (omega (long, above)) in
+    drop-take a b (splice start end new all) ∙ ap (take (b - a)) rest ∙ sym (drop-take a b all)
+
+-- ---- One slot at a time
+
+decide : (i j : ℕ) → ((eqb i j ≡ true) × (i ≡ j)) ⊎ ((eqb i j ≡ false) × (i ≢ j))
+decide i j = go (eqb i j) refl
+  where
+    go : (is : Bool) → eqb i j ≡ is → ((eqb i j ≡ true) × (i ≡ j)) ⊎ ((eqb i j ≡ false) × (i ≢ j))
+    go true is = inl (is, (eqb-eq-true_iff i j).0 is)
+    go false is = inr (is, λ same. absurd (grind (is, (eqb-eq-true_iff i j).1 same)))
+
+itself : (i : ℕ) → eqb i i ≡ true
+itself i = (eqb-eq-true_iff i i).1 refl
+
+abbrev refs_of : Option symbol-Entry → ℕ
+refs_of (Some entry) = entry.refs
+refs_of None = 0
+
+abbrev text_in : List ℕ → symbol-Entry → List ℕ
+text_in text entry = between text entry.at (entry.at + entry.len)
+
+abbrev text_of : List ℕ → Option symbol-Entry → Option (List ℕ)
+text_of text (Some entry) = cond (eqb entry.refs 0) None (Some (text_in text entry))
+text_of text None = None
+
+refs_plain : (pool : Pool) (i : ℕ) → refs_at pool i ≡ refs_of (plain_at pool.entries i)
+refs_plain pool i = go (get_elem? pool.entries i)
+  where
+    go : (found : Option symbol-Entry) → elim found [ Some entry ↦ entry.refs | None ↦ 0 ] ≡ refs_of (elim found [ Some entry ↦ Some (plain entry) | None ↦ None ])
+    go (Some _) = refl
+    go None = refl
+
+text_plain : (pool : Pool) (i : ℕ) → text_at pool i ≡ text_of pool.text (plain_at pool.entries i)
+text_plain pool i = go (get_elem? pool.entries i)
+  where
+    go : (found : Option symbol-Entry) → elim found [ Some entry ↦ cond (eqb entry.refs 0) None (Some (text_in pool.text entry)) | None ↦ None ]
+        ≡ text_of pool.text (elim found [ Some entry ↦ Some (plain entry) | None ↦ None ])
+    go (Some _) = refl
+    go None = refl
+
+plain_there : (entries : List symbol-Entry) (i : ℕ) (entry : symbol-Entry) → get_elem? entries i ≡ Some entry → plain_at entries i ≡ Some (plain entry)
+plain_there entries i entry is = ap (λ found. elim found [ Some entry ↦ Some (plain entry) | None ↦ None ]) is
+
+there_plain : (entries : List symbol-Entry) (i : ℕ) (entry : symbol-Entry) → plain_at entries i ≡ Some entry → (it : symbol-Entry) × (get_elem? entries i ≡ Some it) × (entry ≡ plain it)
+there_plain entries i entry is = go (get_elem? entries i) is
+  where
+    go : (found : Option symbol-Entry) → elim found [ Some entry ↦ Some (plain entry) | None ↦ None ] ≡ Some entry → (it : symbol-Entry) × (found ≡ Some it) × (entry ≡ plain it)
+    go (Some it) is = (it, refl, grind (is))
+    go None bad = absurd (grind (bad))
+
+-- All that has to hold of the slots, seen without how they are found.
+abbrev Sound : (ℕ → Option symbol-Entry) → List ℕ → Type 0
+Sound slots text = ((i j : ℕ) (one two : symbol-Entry) → slots i ≡ Some one → slots j ≡ Some two → i < j → one.at + width one.class ≤ two.at)
+    × ((i : ℕ) (entry : symbol-Entry) → slots i ≡ Some entry → (entry.len ≤ width entry.class) × (0 < entry.refs → entry.at + entry.len ≤ length text))
+
+sound : (entries : List symbol-Entry) (text : List ℕ) → Apart entries → Within entries text → Sound (plain_at entries) text
+sound entries text apart within = (one_by_one, each)
+  where
+    one_by_one : (i j : ℕ) (one two : symbol-Entry) → plain_at entries i ≡ Some one → plain_at entries j ≡ Some two → i < j → one.at + width one.class ≤ two.at
+    one_by_one i j one two at at-2 before =
+        let (a, there, is) = there_plain entries i one at in
+        let (b, there-2, is-2) = there_plain entries j two at-2 in
+        rw (is, is-2) (apart i j a b there there-2 before)
+    each : (i : ℕ) (entry : symbol-Entry) → plain_at entries i ≡ Some entry → (entry.len ≤ width entry.class) × (0 < entry.refs → entry.at + entry.len ≤ length text)
+    each i entry at = let (a, there, is) = there_plain entries i entry at in rw (is) (within i a there)
+
+apart_of : (entries : List symbol-Entry) (text : List ℕ) → Sound (plain_at entries) text → Apart entries
+apart_of entries text (apart, _) i j one two at at-2 before = apart i j (plain one) (plain two) (plain_there entries i one at) (plain_there entries j two at-2) before
+
+within_of : (entries : List symbol-Entry) (text : List ℕ) → Sound (plain_at entries) text → Within entries text
+within_of entries text (_, within) i entry at = within i (plain entry) (plain_there entries i entry at)
+
+-- Slot `i` was one entry and is another, and all others are as they were.
+abbrev Turns : ℕ → symbol-Entry → (ℕ → Option symbol-Entry) → (ℕ → Option symbol-Entry) → Type 0
+Turns i now old new = (j : ℕ) → new j ≡ cond (eqb i j) (Some now) (old j)
+
+turns_here : (i : ℕ) (now : symbol-Entry) (old new : ℕ → Option symbol-Entry) → Turns i now old new → new i ≡ Some now
+turns_here i now old new turns = turns i ∙ ap (λ is. cond is (Some now) (old i)) (itself i)
+
+turns_far : (i : ℕ) (now : symbol-Entry) (old new : ℕ → Option symbol-Entry) → Turns i now old new → (j : ℕ) → eqb i j ≡ false → new j ≡ old j
+turns_far i now old new turns j other = turns j ∙ ap (λ is. cond is (Some now) (old j)) other
+
+-- The texts of all others are where they were.
+abbrev Untouched : ℕ → (ℕ → Option symbol-Entry) → List ℕ → List ℕ → Type 0
+Untouched i old text text-2 = (length text-2 ≡ length text) × ((j : ℕ) (entry : symbol-Entry) → eqb i j ≡ false → old j ≡ Some entry → 0 < entry.refs → text_in text-2 entry ≡ text_in text entry)
+
+sound_turned : (i : ℕ) (was now : symbol-Entry) (old new : ℕ → Option symbol-Entry) (text text-2 : List ℕ) → old i ≡ Some was → Turns i now old new
+    → now.at ≡ was.at → now.class ≡ was.class → now.len ≤ width was.class → (0 < now.refs → now.at + now.len ≤ length text) → Untouched i old text text-2 → Sound old text → Sound new text-2
+sound_turned i was now old new text text-2 found turns place class short fits (same, _) (apart, within) = (apart-2, within-2)
+  where
+    -- What was in the slot that is now this one: its place didn't change.
+    before : (j : ℕ) (entry : symbol-Entry) → new j ≡ Some entry → (it : symbol-Entry) × (old j ≡ Some it) × (it.at ≡ entry.at) × (it.class ≡ entry.class)
+    before j entry is = elim (decide i j) [
+        | inl (yes_it, here) ↦
+            let is_now : Some now ≡ Some entry = sym (turns j ∙ ap (λ is. cond is (Some now) (old j)) yes_it) ∙ is in
+            (was, ap old (sym here) ∙ found, grind (is_now, place), grind (is_now, class))
+        | inr (other, _) ↦ (entry, sym (turns_far i now old new turns j other) ∙ is, refl, refl) ]
+    apart-2 : (a b : ℕ) (one two : symbol-Entry) → new a ≡ Some one → new b ≡ Some two → a < b → one.at + width one.class ≤ two.at
+    apart-2 a b one two at at-2 less =
+        let (x, there, place-x, class-x) = before a one at in
+        let (y, there-2, place-y, _) = before b two at-2 in
+        subst (λ n. n ≤ two.at) (ap (λ n. n + width x.class) place-x ∙ ap (λ n. one.at + width n) class-x) (subst (λ n. x.at + width x.class ≤ n) place-y (apart a b x y there there-2 less))
+    within-2 : (j : ℕ) (entry : symbol-Entry) → new j ≡ Some entry → (entry.len ≤ width entry.class) × (0 < entry.refs → entry.at + entry.len ≤ length text-2)
+    within-2 j entry is = elim (decide i j) [
+        | inl (yes_it, here) ↦
+            let is_now : now ≡ entry = grind (sym (turns j ∙ ap (λ is. cond is (Some now) (old j)) yes_it) ∙ is) in
+            rw (same) (subst (λ entry. (entry.len ≤ width entry.class) × (0 < entry.refs → entry.at + entry.len ≤ length text)) is_now (subst (λ n. now.len ≤ width n) (sym class) short, fits))
+        | inr (other, _) ↦ rw (same) (within j entry (sym (turns_far i now old new turns j other) ∙ is)) ]
+
+text_kept : (text text-2 : List ℕ) (entry : Option symbol-Entry) → ((it : symbol-Entry) → entry ≡ Some it → 0 < it.refs → text_in text-2 it ≡ text_in text it) → text_of text-2 entry ≡ text_of text entry
+text_kept text text-2 None _ = refl
+text_kept text text-2 (Some it) same = go it.refs refl
+  where
+    go : (n : ℕ) → it.refs ≡ n → text_of text-2 (Some it) ≡ text_of text (Some it)
+    go zero is = rw (is) refl
+    go (suc n) is = ap (λ found. cond (eqb it.refs 0) None (Some found)) (same it refl (omega (is)))
+
+-- The others have the references and texts that they had.
+others : (i : ℕ) (now : symbol-Entry) (old new : ℕ → Option symbol-Entry) (text text-2 : List ℕ) → Turns i now old new → Untouched i old text text-2 → (j : ℕ) → eqb i j ≡ false
+    → (refs_of (new j) ≡ refs_of (old j)) × (text_of text-2 (new j) ≡ text_of text (old j))
+others i now old new text text-2 turns (_, untouched) j other =
+    let is = turns_far i now old new turns j other in
+    (ap refs_of is, ap (text_of text-2) is ∙ text_kept text text-2 (old j) (λ it there. untouched j it other there))
+
+untouched_same : (i : ℕ) (old : ℕ → Option symbol-Entry) (text : List ℕ) → Untouched i old text text
+untouched_same i old text = (refl, λ _ _ _ _ _. refl)
+
+-- What is written in one slot is in no other.
+untouched_splice : (i : ℕ) (was : symbol-Entry) (old : ℕ → Option symbol-Entry) (text new : List ℕ) → old i ≡ Some was → was.at + length new ≤ length text → length new ≤ width was.class
+    → Sound old text → Untouched i old text (splice was.at (was.at + length new) new text)
+untouched_splice i was old text new found fits short (apart, within) =
+    ( length-append (take was.at (take (was.at + length new) text) ++ new) (drop (was.at + length new) text) ∙ omega (front_length was.at (was.at + length new) new text (omega) fits (omega), length-drop (was.at + length new) text, fits)
+    , λ j entry other there referred. elim (order i j) [
+        | inl before ↦ between_after was.at (was.at + length new) new text entry.at (entry.at + entry.len) (omega) fits (omega) (omega (apart i j was entry found there before, short))
+        | inr (inl after) ↦ between_before was.at (was.at + length new) new text entry.at (entry.at + entry.len) (omega) fits (omega) (omega (apart j i entry was there found after, (within j entry there).0))
+        | inr (inr same) ↦ absurd (grind (other, (eqb-eq-true_iff i j).1 same)) ] )
+  where
+    order : (a b : ℕ) → (a < b) ⊎ (b < a) ⊎ (a ≡ b)
+    order a b = omega
+
+-- ---- What the functions of the pool do
+
+set_here : {A : Type 0} (items : List A) (i : ℕ) (now was : A) → get_elem? items i ≡ Some was → get_elem? (set items i now) i ≡ Some now
+set_here [] i now was bad = absurd (grind only bad)
+set_here (x ∷ rest) zero now was found = refl
+set_here (x ∷ rest) (suc i) now was found = set_here rest i now was found
+
+set_far : {A : Type 0} (items : List A) (i j : ℕ) (now : A) → i ≢ j → get_elem? (set items i now) j ≡ get_elem? items j
+set_far [] i j now apart = refl
+set_far (x ∷ rest) zero zero now apart = absurd (apart refl)
+set_far (x ∷ rest) zero (suc j) now apart = refl
+set_far (x ∷ rest) (suc i) zero now apart = refl
+set_far (x ∷ rest) (suc i) (suc j) now apart = set_far rest i j now (λ same. apart (ap suc same))
+
+set_at : {A : Type 0} (items : List A) (i : ℕ) (now was : A) → get_elem? items i ≡ Some was → (j : ℕ) → get_elem? (set items i now) j ≡ cond (eqb i j) (Some now) (get_elem? items j)
+set_at items i now was found j = elim (decide i j) [
+    | inl (yes_it, here) ↦ subst (λ j. get_elem? (set items i now) j ≡ Some now) here (set_here items i now was found) ∙ ap (λ is. cond is (Some now) (get_elem? items j)) (sym yes_it)
+    | inr (other, apart) ↦ set_far items i j now apart ∙ ap (λ is. cond is (Some now) (get_elem? items j)) (sym other) ]
+
+turned : (entries : List symbol-Entry) (i : ℕ) (was now : symbol-Entry) → get_elem? entries i ≡ Some was → Turns i (plain now) (plain_at entries) (plain_at (set entries i now))
+turned entries i was now found j =
+    ap (λ got. elim got [ Some entry ↦ Some (plain entry) | None ↦ None ]) (set_at entries i now was found j) ∙ go (eqb i j)
+  where
+    go : (is : Bool) → elim (cond is (Some now) (get_elem? entries j)) [ Some entry ↦ Some (plain entry) | None ↦ None ] ≡ cond is (Some (plain now)) (plain_at entries j)
+    go true = refl
+    go false = refl
+
+-- What a slot that was lent for a change ends as.
+turn_of : (vec whole : MutValue (List symbol-Entry)) (got : Option (MutValue symbol-Entry)) (i : ℕ) (part : MutValue symbol-Entry) → whole.old ≡ vec.old → whole.new ≡ vec.new
+    → GetsOr (i < length whole.old) (LendsAt whole i) (IsKept whole) got → got ≡ Some part
+    → (plain_at vec.old i ≡ Some (plain part.old)) × Turns i (plain part.new) (plain_at vec.old) (plain_at vec.new) × (length vec.new ≡ length vec.old) × (part.new ≡ part.old → vec.new ≡ vec.old)
+turn_of vec whole got i part before after gets is =
+    let lent = vec_one vec whole got i part before after gets is in
+    ( plain_there vec.old i part.old lent.0, subst (λ all. Turns i (plain part.new) (plain_at vec.old) (plain_at all)) (sym lent.1) (turned vec.old i part.old part.new lent.0)
+    , ap length lent.1 ∙ length-set vec.old i part.new, λ same. lent.1 ∙ ap (set vec.old i) same ∙ set_same vec.old i part.old lent.0 )
+
+turns_trans : (i : ℕ) (mid now : symbol-Entry) (x y z : ℕ → Option symbol-Entry) → Turns i mid x y → Turns i now y z → Turns i now x z
+turns_trans i mid now x y z a b j = b j ∙ go (eqb i j) (a j)
+  where
+    go : (is : Bool) → y j ≡ cond is (Some mid) (x j) → cond is (Some now) (y j) ≡ cond is (Some now) (x j)
+    go true _ = refl
+    go false same = same
+
+turns_same : (i : ℕ) (now : symbol-Entry) (x y z : ℕ → Option symbol-Entry) → Turns i now x y → ((j : ℕ) → z j ≡ y j) → Turns i now x z
+turns_same i now x y z turns same j = same j ∙ turns j
+
+referred : (text : List ℕ) (entry : symbol-Entry) → 0 < entry.refs → text_of text (Some entry) ≡ Some (text_in text entry)
+referred text entry some_there = elim (decide entry.refs 0) [
+    | inl (_, none_there) ↦ absurd (omega (none_there, some_there))
+    | inr (is, _) ↦ ap (λ b. cond b None (Some (text_in text entry))) is ]
+
+kept_at : (i : ℕ) (old new : Pool) → refs_of (plain_at new.entries i) ≡ refs_of (plain_at old.entries i) → text_of new.text (plain_at new.entries i) ≡ text_of old.text (plain_at old.entries i)
+    → (refs_at new i ≡ refs_at old i) × (text_at new i ≡ text_at old i)
+kept_at i old new refs text = (refs_plain new i ∙ refs ∙ sym (refs_plain old i), text_plain new i ∙ text ∙ sym (text_plain old i))
+
+one_far : (i j : ℕ) → eqb i j ≡ false → once i j ≡ 0
+one_far i j other = ap (λ is. cond is 1 0) other
+
+one_here : (i j : ℕ) → eqb i j ≡ true → once i j ≡ 1
+one_here i j here = ap (λ is. cond is 1 0) here
+
+interned : (at : ℕ) (text : List ℕ) (old new : Pool) (was now : symbol-Entry) → plain_at old.entries at ≡ Some was → Turns at now (plain_at old.entries) (plain_at new.entries) → Untouched at (plain_at old.entries) old.text new.text
+    → now.refs ≡ was.refs + 1 → text_in new.text now ≡ text → (0 < was.refs → text_in old.text was ≡ text) → Interns (Some at) text old new
+interned at text old new was now found turns untouched more is_text had = (text_plain new at ∙ ap (text_of new.text) here ∙ is_now, refs, kept)
+  where
+    here : plain_at new.entries at ≡ Some now
+    here = turns_here at now (plain_at old.entries) (plain_at new.entries) turns
+    is_now : text_of new.text (Some now) ≡ Some text
+    is_now = referred new.text now (omega (more)) ∙ ap Some is_text
+    refs : (i : ℕ) → refs_at new i ≡ refs_at old i + once at i
+    refs i = elim (decide at i) [
+        | inl (yes_it, same) ↦ subst (λ i. refs_at new i ≡ refs_at old i + 1) same (refs_plain new at ∙ ap refs_of here ∙ more ∙ ap (λ n. n + 1) (sym (refs_plain old at ∙ ap refs_of found))) ∙ ap (λ n. refs_at old i + n) (sym (one_here at i yes_it))
+        | inr (other, _) ↦
+            let (one_refs, one_text) = others at now (plain_at old.entries) (plain_at new.entries) old.text new.text turns untouched i other in
+            omega ((kept_at i old new one_refs one_text).0, one_far at i other) ]
+    kept : Kept old new
+    kept i held _ = elim (decide at i) [
+        | inl (_, same) ↦ subst (λ i. text_at new i ≡ text_at old i) same
+            ( text_plain new at ∙ ap (text_of new.text) here ∙ is_now
+            ∙ sym (text_plain old at ∙ ap (text_of old.text) found ∙ referred old.text was (some_left i same held) ∙ ap Some (had (some_left i same held))) )
+        | inr (other, _) ↦
+            let (one_refs, one_text) = others at now (plain_at old.entries) (plain_at new.entries) old.text new.text turns untouched i other in
+            (kept_at i old new one_refs one_text).1 ]
+      where
+        some_left : (i : ℕ) → at ≡ i → 0 < refs_at old i → 0 < was.refs
+        some_left i same held = subst (λ n. 0 < n) (ap (refs_at old) (sym same) ∙ refs_plain old at ∙ ap refs_of found) held
+
+released : (at : ℕ) (old new : Pool) (was now : symbol-Entry) → plain_at old.entries at ≡ Some was → Turns at now (plain_at old.entries) (plain_at new.entries) → new.text ≡ old.text
+    → now.refs ≡ was.refs - 1 → (0 < now.refs → text_in old.text now ≡ text_in old.text was) → Releases at old new
+released at old new was now found turns same_text less had = (refs, kept)
+  where
+    here : plain_at new.entries at ≡ Some now
+    here = turns_here at now (plain_at old.entries) (plain_at new.entries) turns
+    untouched : Untouched at (plain_at old.entries) old.text new.text
+    untouched = rw (same_text) (untouched_same at (plain_at old.entries) old.text)
+    refs : (i : ℕ) → refs_at new i ≡ refs_at old i - once at i
+    refs i = elim (decide at i) [
+        | inl (yes_it, same) ↦ subst (λ i. refs_at new i ≡ refs_at old i - 1) same (refs_plain new at ∙ ap refs_of here ∙ less ∙ ap (λ n. n - 1) (sym (refs_plain old at ∙ ap refs_of found))) ∙ ap (λ n. refs_at old i - n) (sym (one_here at i yes_it))
+        | inr (other, _) ↦
+            let (one_refs, one_text) = others at now (plain_at old.entries) (plain_at new.entries) old.text new.text turns untouched i other in
+            omega ((kept_at i old new one_refs one_text).0, one_far at i other) ]
+    kept : Kept old new
+    kept i held left = elim (decide at i) [
+        | inl (_, same) ↦
+            let some_now = subst (λ n. 0 < n) (ap (refs_at new) (sym same) ∙ refs_plain new at ∙ ap refs_of here) left in
+            subst (λ i. text_at new i ≡ text_at old i) same
+            ( text_plain new at ∙ ap (text_of new.text) here ∙ referred new.text now some_now ∙ ap (λ text. Some (text_in text now)) same_text ∙ ap Some (had some_now)
+            ∙ sym (text_plain old at ∙ ap (text_of old.text) found ∙ referred old.text was (omega (less, some_now))) )
+        | inr (other, _) ↦
+            let (one_refs, one_text) = others at now (plain_at old.entries) (plain_at new.entries) old.text new.text turns untouched i other in
+            (kept_at i old new one_refs one_text).1 ]
+
+alike_slots : (old new : Pool) → ((i : ℕ) → plain_at new.entries i ≡ plain_at old.entries i) → new.text ≡ old.text → (i : ℕ) → (refs_at new i ≡ refs_at old i) × (text_at new i ≡ text_at old i)
+alike_slots old new same text i = kept_at i old new (ap refs_of (same i)) (ap (λ all. text_of all (plain_at new.entries i)) text ∙ ap (text_of old.text) (same i))
+
+none_interned : (text : List ℕ) (old new : Pool) → ((i : ℕ) → plain_at new.entries i ≡ plain_at old.entries i) → new.text ≡ old.text → Interns None text old new
+none_interned text old new same same_text = (λ i. (alike_slots old new same same_text i).0, λ i _ _. (alike_slots old new same same_text i).1)
+
+none_released : (at : ℕ) (old new : Pool) → ((i : ℕ) → plain_at new.entries i ≡ plain_at old.entries i) → new.text ≡ old.text → refs_of (plain_at old.entries at) ≡ 0 → Releases at old new
+none_released at old new same same_text none_there = (refs, λ i _ _. (alike_slots old new same same_text i).1)
+  where
+    refs : (i : ℕ) → refs_at new i ≡ refs_at old i - once at i
+    refs i = elim (decide at i) [
+        | inl (yes_it, here) ↦ omega ((alike_slots old new same same_text i).0, ap (refs_at old) (sym here) ∙ refs_plain old at ∙ none_there)
+        | inr (other, _) ↦ omega ((alike_slots old new same same_text i).0, one_far at i other) ]
+
+pub symbol-relink-returns-else-get_mut-clause-kept {𝓁} : symbol-relink-returns-else-get_mut-clause-kept-goal {𝓁}
+symbol-relink-returns-else-get_mut-clause-kept known =
+    let same = lent_none known.get_mut-entry.result (record { old = known.loop-at.entries; new = known.borrow-get_mut.new }) known.loop-at.at known.get_mut-entry.ensures.value known.in-None.is in
+    λ i. ap (λ all. plain_at all i) (known.end-entries ∙ same.1) ∙ known.loop-at.invariant i
+
+rechained_set : (entries new : List symbol-Entry) (i : ℕ) (was now : symbol-Entry) → get_elem? entries i ≡ Some was → plain now ≡ plain was → new ≡ set entries i now → (j : ℕ) → plain_at new j ≡ plain_at entries j
+rechained_set entries new i was now found same is j = ap (λ all. plain_at all j) is ∙ turned entries i was now found j ∙ elim (decide i j) [
+    | inl (yes_it, here) ↦ ap (λ is. cond is (Some (plain now)) (plain_at entries j)) yes_it ∙ ap Some same ∙ sym (plain_there entries i was found) ∙ ap (plain_at entries) here
+    | inr (other, _) ↦ ap (λ is. cond is (Some (plain now)) (plain_at entries j)) other ]
+
+pub symbol-relink-returns-then-chain-index-clause-kept {𝓁} : symbol-relink-returns-then-chain-index-clause-kept-goal {𝓁}
+symbol-relink-returns-then-chain-index-clause-kept known =
+    let lent = lent_one known.get_mut-entry.result (record { old = known.loop-at.entries; new = known.borrow-get_mut.new }) known.loop-at.at known.in-Some.field-0 known.get_mut-entry.ensures.value known.in-Some.is in
+    λ i. rechained_set known.loop-at.entries known.args.entries.new known.loop-at.at known.in-Some.field-0.old known.in-Some.field-0.new lent.0 (grind (known.end-entry)) (known.end-entries ∙ lent.1) i ∙ known.loop-at.invariant i
+
+pub symbol-relink-loop-at-preserved {𝓁} : symbol-relink-loop-at-preserved-goal {𝓁}
+symbol-relink-loop-at-preserved known =
+    let lent = lent_one known.get_mut-entry.result (record { old = known.loop-at.entries; new = known.borrow-get_mut.new }) known.loop-at.at known.in-Some.field-0 known.get_mut-entry.ensures.value known.in-Some.is in
+    λ i. rechained_set known.loop-at.entries known.borrow-get_mut.new known.loop-at.at known.in-Some.field-0.old known.in-Some.field-0.new lent.0 (ap plain known.end-entry) lent.1 i ∙ known.loop-at.invariant i
+
+abbrev Valid : List symbol-Entry → List ℕ → List ℕ → List ℕ → Type 0
+Valid entries text heads free = record { paired : length heads ≡ length entries; apart : Apart entries; within : Within entries text }
+
+stands : (entries : List symbol-Entry) (text : List ℕ) (heads : List ℕ) (free : List ℕ) → length heads ≡ length entries → Sound (plain_at entries) text → Valid entries text heads free
+stands entries text heads free paired sound = record { paired = paired; apart = apart_of entries text sound; within = within_of entries text sound }
+
+interns_alike : (at : Option ℕ) (text : List ℕ) (old mid new : Pool) → Interns at text old mid → ((i : ℕ) → plain_at new.entries i ≡ plain_at mid.entries i) → new.text ≡ mid.text → Interns at text old new
+interns_alike (Some at) text old mid new (here, refs, kept) same is =
+    ( (alike_slots mid new same is at).1 ∙ here, λ i. (alike_slots mid new same is i).0 ∙ refs i
+    , λ i had has. (alike_slots mid new same is i).1 ∙ kept i had (subst (λ n. 0 < n) (alike_slots mid new same is i).0 has) )
+interns_alike None text old mid new (refs, kept) same is =
+    ( λ i. (alike_slots mid new same is i).0 ∙ refs i
+    , λ i had has. (alike_slots mid new same is i).1 ∙ kept i had (subst (λ n. 0 < n) (alike_slots mid new same is i).0 has) )
+
+unmoved : (entries new : List symbol-Entry) (text text-2 heads free : List ℕ) → Valid entries text heads free → new ≡ entries → text-2 ≡ text → Valid new text-2 heads free
+unmoved entries new text text-2 heads free valid same same-2 = rw (same, same-2) valid
+
+after_none : (at : ℕ) (text : List ℕ) (old mid new : Pool) → Interns None text old mid → Interns (Some at) text mid new → Interns (Some at) text old new
+after_none at text old mid new (refs, kept) (here, more, kept-2) =
+    ( here, λ i. more i ∙ ap (λ n. n + once at i) (refs i)
+    , λ i had has. let mid_has = subst (λ n. 0 < n) (sym (refs i)) had in kept-2 i mid_has has ∙ kept i had mid_has )
+
+-- What a part of the text that was lent for a change ends as.
+part_of : (vec whole : MutValue (List ℕ)) (got : Option (MutValue (List ℕ))) (start end : ℕ) (part : MutValue (List ℕ)) → whole.old ≡ vec.old → whole.new ≡ vec.new
+    → GetsOr (IsRange whole.old start end) (LendsBetween whole start end) (IsKept whole) got → got ≡ Some part
+    → (start ≤ end) × (end ≤ length vec.old) × (vec.new ≡ splice start end part.new vec.old)
+part_of vec whole got start end part before after gets is =
+    let (fits, (_, new)) = subst (GetsOr (IsRange whole.old start end) (LendsBetween whole start end) (IsKept whole)) is gets in
+    (fits.0, subst (λ all. end ≤ length all) before fits.1, sym after ∙ new ∙ ap (splice start end part.new) before)
+
+part_none : (vec whole : MutValue (List ℕ)) (got : Option (MutValue (List ℕ))) (start end : ℕ) → whole.old ≡ vec.old → whole.new ≡ vec.new
+    → GetsOr (IsRange whole.old start end) (LendsBetween whole start end) (IsKept whole) got → got ≡ None → vec.new ≡ vec.old
+part_none vec whole got start end before after gets is =
+    sym after ∙ (subst (GetsOr (IsRange whole.old start end) (LendsBetween whole start end) (IsKept whole)) is gets).1 ∙ before
+
+bytes_same : (a b : List ℕ) → list_eq (λ x y. is_eq (nat_cmp x y)) a b ≡ true → a ≡ b
+bytes_same a b is = same_if_list_eq (λ x y. is_eq (nat_cmp x y)) a b is (λ x y same. (eqb-eq-true_iff x y).0 (subst (λ (eq : ℕ → ℕ → Bool). eq x y ≡ true) nat_eq_is_eqb same))
+
+bytes_equal : (a b : List ℕ) → a ≡ b → list_eq (λ x y. is_eq (nat_cmp x y)) a b ≡ true
+bytes_equal a b same = subst (λ b. list_eq (λ x y. is_eq (nat_cmp x y)) a b ≡ true) same
+    (list_eq_itself (λ x y. is_eq (nat_cmp x y)) a (λ x. subst (λ (eq : ℕ → ℕ → Bool). eq x x ≡ true) (sym nat_eq_is_eqb) (itself x)))
+
+pub symbol-impl-SymbolPool-is-returns-else-get {𝓁} : symbol-impl-SymbolPool-is-returns-else-get-goal {𝓁}
+symbol-impl-SymbolPool-is-returns-else-get known =
+    let past = vec_past known.fields_of-self.entries known.deref.result.now known.get-entry.result known.args.sym.field-0 known.deref.ensures.value known.get-entry.ensures.value known.in-None.is in
+    λ held. absurd (omega (held, ap (λ got. elim got [ Some entry ↦ entry.refs | None ↦ 0 ]) (ap (λ (pool : Pool). get_elem? pool.entries known.args.sym.field-0) known.fields_of-self.is ∙ get_elem?-eq-none known.fields_of-self.entries past)))
+
+pub symbol-impl-SymbolPool-is-returns-clause-found {𝓁} : symbol-impl-SymbolPool-is-returns-clause-found-goal {𝓁}
+symbol-impl-SymbolPool-is-returns-clause-found known = λ is. elim known.match-slice.branch [
+    | inl way ↦
+        let there = vec_got known.fields_of-self.entries known.deref.result.now known.get-entry.result known.args.sym.field-0 known.in-Some.field-0 known.deref.ensures.value known.get-entry.ensures.value known.in-Some.is in
+        let (part, fits) = subst (λ got. elim got [
+            | Some bytes ↦ (bytes.now ≡ between known.args.self.now.text known.in-Some.field-0.now.at (known.in-Some.field-0.now.at + known.in-Some.field-0.now.len)) × (known.in-Some.field-0.now.at + known.in-Some.field-0.now.len ≤ length known.args.self.now.text)
+            | None ↦ length known.args.self.now.text < known.in-Some.field-0.now.at + known.in-Some.field-0.now.len ]) way.in-Some-slice.is known.slice.ensures.value in
+        ( known.in-Some.field-0.now, ap (λ (pool : Pool). get_elem? pool.entries known.args.sym.field-0) known.fields_of-self.is ∙ there
+        , sym part ∙ bytes_same way.in-Some-slice.field-0.now way.as_bytes.result.now (sym way.eq.ensures.value ∙ sym way.value-is ∙ is) ∙ way.as_bytes.ensures.same, fits )
+    | inr way ↦ absurd (grind (way.value-is, is)) ]
+
+is_right : (pool : Pool) (i : ℕ) (entry : symbol-Entry) (text : List ℕ) (result : Bool) → get_elem? pool.entries i ≡ Some entry → 0 < refs_at pool i
+    → (result ≡ true → text_in pool.text entry ≡ text) → (text_in pool.text entry ≡ text → result ≡ true)
+    → (result ≡ true → text_at pool i ≡ Some text) × (text_at pool i ≡ Some text → result ≡ true)
+is_right pool i entry text result found held one_way other_way =
+    let has : 0 < entry.refs = subst (λ n. 0 < n) (ap (λ got. elim got [ Some entry ↦ entry.refs | None ↦ 0 ]) found) held in
+    let is : text_at pool i ≡ Some (text_in pool.text entry) = text_plain pool i ∙ ap (text_of pool.text) (plain_there pool.entries i entry found) ∙ referred pool.text (plain entry) has in
+    (λ yes_it. is ∙ ap Some (one_way yes_it), λ same. other_way (grind (sym is ∙ same)))
+
+pub symbol-impl-SymbolPool-is-returns {𝓁} : symbol-impl-SymbolPool-is-returns-goal {𝓁}
+symbol-impl-SymbolPool-is-returns known = λ held.
+    let there = ap (λ (pool : Pool). get_elem? pool.entries known.args.sym.field-0) known.fields_of-self.is
+        ∙ vec_got known.fields_of-self.entries known.deref.result.now known.get-entry.result known.args.sym.field-0 known.in-Some.field-0 known.deref.ensures.value known.get-entry.ensures.value known.in-Some.is in
+    is_right known.args.self.now known.args.sym.field-0 known.in-Some.field-0.now known.args.text.now known.match-slice.value there held
+        (λ is. elim known.match-slice.branch [
+            | inl way ↦
+                let (part, _) = subst (λ got. elim got [
+                    | Some bytes ↦ (bytes.now ≡ between known.args.self.now.text known.in-Some.field-0.now.at (known.in-Some.field-0.now.at + known.in-Some.field-0.now.len)) × (known.in-Some.field-0.now.at + known.in-Some.field-0.now.len ≤ length known.args.self.now.text)
+                    | None ↦ length known.args.self.now.text < known.in-Some.field-0.now.at + known.in-Some.field-0.now.len ]) way.in-Some-slice.is known.slice.ensures.value in
+                sym part ∙ bytes_same way.in-Some-slice.field-0.now way.as_bytes.result.now (sym way.eq.ensures.value ∙ sym way.value-is ∙ is) ∙ way.as_bytes.ensures.same
+            | inr way ↦ absurd (grind (way.value-is, is)) ])
+        (λ same. elim known.match-slice.branch [
+            | inl way ↦
+                let (part, _) = subst (λ got. elim got [
+                    | Some bytes ↦ (bytes.now ≡ between known.args.self.now.text known.in-Some.field-0.now.at (known.in-Some.field-0.now.at + known.in-Some.field-0.now.len)) × (known.in-Some.field-0.now.at + known.in-Some.field-0.now.len ≤ length known.args.self.now.text)
+                    | None ↦ length known.args.self.now.text < known.in-Some.field-0.now.at + known.in-Some.field-0.now.len ]) way.in-Some-slice.is known.slice.ensures.value in
+                way.value-is ∙ way.eq.ensures.value ∙ bytes_equal way.in-Some-slice.field-0.now way.as_bytes.result.now (part ∙ same ∙ sym way.as_bytes.ensures.same)
+            | inr way ↦
+                let short = subst (λ got. elim got [
+                    | Some bytes ↦ (bytes.now ≡ between known.args.self.now.text known.in-Some.field-0.now.at (known.in-Some.field-0.now.at + known.in-Some.field-0.now.len)) × (known.in-Some.field-0.now.at + known.in-Some.field-0.now.len ≤ length known.args.self.now.text)
+                    | None ↦ length known.args.self.now.text < known.in-Some.field-0.now.at + known.in-Some.field-0.now.len ]) way.in-None-slice.is known.slice.ensures.value in
+                absurd (omega (short, (known.invariant_of-self.within known.args.sym.field-0 known.in-Some.field-0.now
+                    (vec_got known.fields_of-self.entries known.deref.result.now known.get-entry.result known.args.sym.field-0 known.in-Some.field-0 known.deref.ensures.value known.get-entry.ensures.value known.in-Some.is)).1
+                    (subst (λ n. 0 < n) (ap (λ got. elim got [ Some entry ↦ entry.refs | None ↦ 0 ]) there) held), ap (λ (pool : Pool). length pool.text) known.fields_of-self.is)) ])
+
+pub symbol-impl-SymbolPool-fill-invariant_of-self-then-len-width {𝓁} : symbol-impl-SymbolPool-fill-invariant_of-self-then-len-width-goal {𝓁}
+symbol-impl-SymbolPool-fill-invariant_of-self-then-len-width known =
+    let self = known.fields_of-self in
+    let turn = turn_of (record { old = self.entries; new = known.borrow-deref_mut.new }) known.deref_mut.result known.get_mut-entry.result known.in_ok-index.field-0.now known.in_ok-entry.field-0
+        known.deref_mut.ensures.before known.deref_mut.ensures.after known.get_mut-entry.ensures.value known.in_ok-entry.is in
+    unmoved self.entries known.borrow-deref_mut.new self.text self.text self.heads self.free known.invariant_of-self
+        (turn.3 (elim known.after-if-refs-ne0-2.branch [ inl way ↦ way.end-entry | inr way ↦ way.end-entry ])) refl
+
+pub symbol-impl-SymbolPool-fill-returns-then-len-width-clause-texts {𝓁} : symbol-impl-SymbolPool-fill-returns-then-len-width-clause-texts-goal {𝓁}
+symbol-impl-SymbolPool-fill-returns-then-len-width-clause-texts known =
+    let self = known.fields_of-self in
+    let turn = turn_of (record { old = self.entries; new = known.borrow-deref_mut.new }) known.deref_mut.result known.get_mut-entry.result known.in_ok-index.field-0.now known.in_ok-entry.field-0
+        known.deref_mut.ensures.before known.deref_mut.ensures.after known.get_mut-entry.ensures.value known.in_ok-entry.is in
+    let same = turn.3 (elim known.after-if-refs-ne0-2.branch [ inl way ↦ way.end-entry | inr way ↦ way.end-entry ]) in
+    rw (known.end-self, self.is) (none_interned known.args.text.now (record { heads = self.heads; entries = self.entries; text = self.text; free = self.free })
+        (record { heads = self.heads; entries = known.borrow-deref_mut.new; text = self.text; free = self.free }) (λ i. ap (λ all. plain_at all i) same) refl)
+
+pub symbol-impl-SymbolPool-fill-invariant_of-self-in_err-checked_add {𝓁} : symbol-impl-SymbolPool-fill-invariant_of-self-in_err-checked_add-goal {𝓁}
+symbol-impl-SymbolPool-fill-invariant_of-self-in_err-checked_add known =
+    let self = known.fields_of-self in
+    let turn = turn_of (record { old = self.entries; new = known.borrow-deref_mut.new }) known.deref_mut.result known.get_mut-entry.result known.in_ok-index.field-0.now known.in_ok-entry.field-0
+        known.deref_mut.ensures.before known.deref_mut.ensures.after known.get_mut-entry.ensures.value known.in_ok-entry.is in
+    unmoved self.entries known.borrow-deref_mut.new self.text known.borrow-deref_mut-2.new self.heads self.free known.invariant_of-self (turn.3 known.end-entry)
+        (sym known.deref_mut-2.ensures.after ∙ known.end-value ∙ known.deref_mut-2.ensures.before)
+
+pub symbol-impl-SymbolPool-fill-returns-in_err-checked_add-clause-texts {𝓁} : symbol-impl-SymbolPool-fill-returns-in_err-checked_add-clause-texts-goal {𝓁}
+symbol-impl-SymbolPool-fill-returns-in_err-checked_add-clause-texts known =
+    let self = known.fields_of-self in
+    let turn = turn_of (record { old = self.entries; new = known.borrow-deref_mut.new }) known.deref_mut.result known.get_mut-entry.result known.in_ok-index.field-0.now known.in_ok-entry.field-0
+        known.deref_mut.ensures.before known.deref_mut.ensures.after known.get_mut-entry.ensures.value known.in_ok-entry.is in
+    rw (known.end-self, self.is) (none_interned known.args.text.now (record { heads = self.heads; entries = self.entries; text = self.text; free = self.free })
+        (record { heads = self.heads; entries = known.borrow-deref_mut.new; text = known.borrow-deref_mut-2.new; free = self.free }) (λ i. ap (λ all. plain_at all i) (turn.3 known.end-entry))
+        (sym known.deref_mut-2.ensures.after ∙ known.end-value ∙ known.deref_mut-2.ensures.before))
+
+pub symbol-impl-SymbolPool-fill-invariant_of-self-in_err-place {𝓁} : symbol-impl-SymbolPool-fill-invariant_of-self-in_err-place-goal {𝓁}
+symbol-impl-SymbolPool-fill-invariant_of-self-in_err-place known =
+    let self = known.fields_of-self in
+    let turn = turn_of (record { old = self.entries; new = known.borrow-deref_mut.new }) known.deref_mut.result known.get_mut-entry.result known.in_ok-index.field-0.now known.in_ok-entry.field-0
+        known.deref_mut.ensures.before known.deref_mut.ensures.after known.get_mut-entry.ensures.value known.in_ok-entry.is in
+    unmoved self.entries known.borrow-deref_mut.new self.text known.borrow-deref_mut-2.new self.heads self.free known.invariant_of-self (turn.3 known.end-entry)
+        (part_none (record { old = self.text; new = known.borrow-deref_mut-2.new }) known.deref_mut-2.result known.get_mut-place.result known.start.result known.in_ok-checked_add.field-0
+            known.deref_mut-2.ensures.before known.deref_mut-2.ensures.after known.get_mut-place.ensures.value known.in_err-place.is)
+
+pub symbol-impl-SymbolPool-fill-returns-in_err-place-clause-texts {𝓁} : symbol-impl-SymbolPool-fill-returns-in_err-place-clause-texts-goal {𝓁}
+symbol-impl-SymbolPool-fill-returns-in_err-place-clause-texts known =
+    let self = known.fields_of-self in
+    let turn = turn_of (record { old = self.entries; new = known.borrow-deref_mut.new }) known.deref_mut.result known.get_mut-entry.result known.in_ok-index.field-0.now known.in_ok-entry.field-0
+        known.deref_mut.ensures.before known.deref_mut.ensures.after known.get_mut-entry.ensures.value known.in_ok-entry.is in
+    rw (known.end-self, self.is) (none_interned known.args.text.now (record { heads = self.heads; entries = self.entries; text = self.text; free = self.free })
+        (record { heads = self.heads; entries = known.borrow-deref_mut.new; text = known.borrow-deref_mut-2.new; free = self.free }) (λ i. ap (λ all. plain_at all i) (turn.3 known.end-entry))
+        (part_none (record { old = self.text; new = known.borrow-deref_mut-2.new }) known.deref_mut-2.result known.get_mut-place.result known.start.result known.in_ok-checked_add.field-0
+            known.deref_mut-2.ensures.before known.deref_mut-2.ensures.after known.get_mut-place.ensures.value known.in_err-place.is))
+
+-- A free slot is filled with a text that isn't too long for it.
+filled : (at : ℕ) (text : List ℕ) (heads free free-2 : List ℕ) (entries new : List symbol-Entry) (all all-2 : List ℕ) (was now : symbol-Entry)
+    → Valid entries all heads free → plain_at entries at ≡ Some (plain was) → Turns at (plain now) (plain_at entries) (plain_at new) → length new ≡ length entries
+    → was.refs ≡ 0 → now.refs ≡ 1 → now.at ≡ was.at → now.class ≡ was.class → now.len ≡ length text → length text ≤ width was.class
+    → was.at + length text ≤ length all → all-2 ≡ splice was.at (was.at + length text) text all
+    → Valid new all-2 heads free-2 × Interns (Some at) text (record { heads = heads; entries = entries; text = all; free = free }) (record { heads = heads; entries = new; text = all-2; free = free-2 })
+filled at text heads free free-2 entries new all all-2 was now valid found turns same none_there is_one place class len short fits is =
+    let whole = sound entries all valid.apart valid.within in
+    let untouched : Untouched at (plain_at entries) all all-2 = rw (is) (untouched_splice at (plain was) (plain_at entries) all text found fits short whole) in
+    let ending : now.at + now.len ≡ was.at + length text = omega (place, len) in
+    ( stands new all-2 heads free-2 (valid.paired ∙ sym same) (sound_turned at (plain was) (plain now) (plain_at entries) (plain_at new) all all-2 found turns place class (omega (len, short)) (λ _. omega (ending, fits)) untouched whole)
+    , interned at text (record { heads = heads; entries = entries; text = all; free = free }) (record { heads = heads; entries = new; text = all-2; free = free-2 }) (plain was) (plain now) found turns untouched (omega (none_there, is_one))
+        (rw (is) (ap (λ end. between (splice was.at (was.at + length text) text all) now.at end) ending ∙ ap (λ start. between (splice was.at (was.at + length text) text all) start (was.at + length text)) place
+            ∙ between_new was.at (was.at + length text) text all (omega) fits (omega)))
+        (λ some_there. absurd (omega (none_there, some_there))) )
+
+pub symbol-impl-SymbolPool-fill-invariant_of-self-2 {𝓁} : symbol-impl-SymbolPool-fill-invariant_of-self-2-goal {𝓁}
+symbol-impl-SymbolPool-fill-invariant_of-self-2 known =
+    let self = known.fields_of-self in
+    let entry = known.in_ok-entry.field-0 in
+    let turn = turn_of (record { old = self.entries; new = known.borrow-deref_mut.new }) known.deref_mut.result known.get_mut-entry.result known.in_ok-index.field-0.now entry
+        known.deref_mut.ensures.before known.deref_mut.ensures.after known.get_mut-entry.ensures.value known.in_ok-entry.is in
+    let part = part_of (record { old = self.text; new = known.borrow-deref_mut-2.new }) known.deref_mut-2.result known.get_mut-place.result known.start.result known.in_ok-checked_add.field-0 known.in_ok-place.field-0
+        known.deref_mut-2.ensures.before known.deref_mut-2.ensures.after known.get_mut-place.ensures.value known.in_ok-place.is in
+    let start : known.start.result ≡ entry.old.at = known.start.is in
+    let end : known.in_ok-checked_add.field-0 ≡ entry.old.at + length known.args.text.now = grind (known.checked_add.ensures.value, known.in_ok-checked_add.is, start, known.len-2.ensures.value) in
+    let new : known.in_ok-place.field-0.new ≡ known.args.text.now = known.end-place ∙ known.copy_from_slice.ensures.value ∙ known.as_bytes.ensures.same in
+    (filled known.in_ok-index.field-0.now known.args.text.now self.heads self.free known.borrow-get_mut.new self.entries known.borrow-deref_mut.new self.text known.borrow-deref_mut-2.new entry.old entry.new
+        known.invariant_of-self turn.0 turn.1 turn.2 known.if-refs-ne0.is (grind (known.end-entry)) (grind (known.end-entry)) (grind (known.end-entry)) (grind (known.end-entry, known.len-3.ensures.value))
+        (omega (known.len.ensures.value, known.width.ensures.value, known.if-len-width.is)) (subst (λ n. n ≤ length self.text) end part.1) (part.2 ∙ ap (λ end. splice known.start.result end known.in_ok-place.field-0.new self.text) end
+            ∙ ap (λ start. splice start (entry.old.at + length known.args.text.now) known.in_ok-place.field-0.new self.text) start ∙ ap (λ text. splice entry.old.at (entry.old.at + length known.args.text.now) text self.text) new)).0
+
+pub symbol-impl-SymbolPool-fill-returns-clause-texts {𝓁} : symbol-impl-SymbolPool-fill-returns-clause-texts-goal {𝓁}
+symbol-impl-SymbolPool-fill-returns-clause-texts known =
+    let self = known.fields_of-self in
+    let entry = known.in_ok-entry.field-0 in
+    let turn = turn_of (record { old = self.entries; new = known.borrow-deref_mut.new }) known.deref_mut.result known.get_mut-entry.result known.in_ok-index.field-0.now entry
+        known.deref_mut.ensures.before known.deref_mut.ensures.after known.get_mut-entry.ensures.value known.in_ok-entry.is in
+    let part = part_of (record { old = self.text; new = known.borrow-deref_mut-2.new }) known.deref_mut-2.result known.get_mut-place.result known.start.result known.in_ok-checked_add.field-0 known.in_ok-place.field-0
+        known.deref_mut-2.ensures.before known.deref_mut-2.ensures.after known.get_mut-place.ensures.value known.in_ok-place.is in
+    let start : known.start.result ≡ entry.old.at = known.start.is in
+    let end : known.in_ok-checked_add.field-0 ≡ entry.old.at + length known.args.text.now = grind (known.checked_add.ensures.value, known.in_ok-checked_add.is, start, known.len-2.ensures.value) in
+    let new : known.in_ok-place.field-0.new ≡ known.args.text.now = known.end-place ∙ known.copy_from_slice.ensures.value ∙ known.as_bytes.ensures.same in
+    rw (known.end-self, self.is) (filled known.in_ok-index.field-0.now known.args.text.now self.heads self.free known.borrow-get_mut.new self.entries known.borrow-deref_mut.new self.text known.borrow-deref_mut-2.new entry.old entry.new
+        known.invariant_of-self turn.0 turn.1 turn.2 known.if-refs-ne0.is (grind (known.end-entry)) (grind (known.end-entry)) (grind (known.end-entry)) (grind (known.end-entry, known.len-3.ensures.value))
+        (omega (known.len.ensures.value, known.width.ensures.value, known.if-len-width.is)) (subst (λ n. n ≤ length self.text) end part.1) (part.2 ∙ ap (λ end. splice known.start.result end known.in_ok-place.field-0.new self.text) end
+            ∙ ap (λ start. splice start (entry.old.at + length known.args.text.now) known.in_ok-place.field-0.new self.text) start ∙ ap (λ text. splice entry.old.at (entry.old.at + length known.args.text.now) text self.text) new)).1
+
+pub symbol-impl-SymbolPool-intern-invariant_of-self-in_err-refs {𝓁} : symbol-impl-SymbolPool-intern-invariant_of-self-in_err-refs-goal {𝓁}
+symbol-impl-SymbolPool-intern-invariant_of-self-in_err-refs known =
+    let self = known.fields_of-self in
+    let turn = turn_of (record { old = self.entries; new = known.borrow-deref_mut.new }) known.deref_mut.result known.get_mut-entry.result known.in-Some.field-0 known.in_ok-entry.field-0
+        known.deref_mut.ensures.before known.deref_mut.ensures.after known.get_mut-entry.ensures.value known.in_ok-entry.is in
+    unmoved self.entries known.borrow-deref_mut.new self.text self.text self.heads self.free known.invariant_of-self (turn.3 known.end-entry) refl
+
+pub symbol-impl-SymbolPool-intern-returns-in_err-refs-clause-texts {𝓁} : symbol-impl-SymbolPool-intern-returns-in_err-refs-clause-texts-goal {𝓁}
+symbol-impl-SymbolPool-intern-returns-in_err-refs-clause-texts known =
+    let self = known.fields_of-self in
+    let turn = turn_of (record { old = self.entries; new = known.borrow-deref_mut.new }) known.deref_mut.result known.get_mut-entry.result known.in-Some.field-0 known.in_ok-entry.field-0
+        known.deref_mut.ensures.before known.deref_mut.ensures.after known.get_mut-entry.ensures.value known.in_ok-entry.is in
+    rw (known.end-self, self.is) (none_interned known.args.text.now (record { heads = self.heads; entries = self.entries; text = self.text; free = self.free })
+        (record { heads = self.heads; entries = known.borrow-deref_mut.new; text = self.text; free = self.free }) (λ i. ap (λ all. plain_at all i) (turn.3 known.end-entry)) refl)
+
+-- One more reference to a text that is here.
+referred_more : (at : ℕ) (text : List ℕ) (heads free : List ℕ) (entries new : List symbol-Entry) (all : List ℕ) (was now : symbol-Entry)
+    → Valid entries all heads free → plain_at entries at ≡ Some (plain was) → Turns at (plain now) (plain_at entries) (plain_at new) → length new ≡ length entries
+    → now.refs ≡ was.refs + 1 → now.at ≡ was.at → now.class ≡ was.class → now.len ≡ was.len → text_in all was ≡ text → was.at + was.len ≤ length all
+    → Valid new all heads free × Interns (Some at) text (record { heads = heads; entries = entries; text = all; free = free }) (record { heads = heads; entries = new; text = all; free = free })
+referred_more at text heads free entries new all was now valid found turns same more place class len is_text fits =
+    let whole = sound entries all valid.apart valid.within in
+    let untouched = untouched_same at (plain_at entries) all in
+    ( stands new all heads free (valid.paired ∙ sym same) (sound_turned at (plain was) (plain now) (plain_at entries) (plain_at new) all all found turns place class (subst (λ n. n ≤ width was.class) (sym len) (whole.1 at (plain was) found).0)
+        (λ _. omega (place, len, fits)) untouched whole)
+    , interned at text (record { heads = heads; entries = entries; text = all; free = free }) (record { heads = heads; entries = new; text = all; free = free }) (plain was) (plain now) found turns untouched more
+        (ap (λ start. between all start (start + now.len)) place ∙ ap (λ n. between all was.at (was.at + n)) len ∙ is_text) (λ _. is_text) )
+
+pub symbol-impl-SymbolPool-intern-invariant_of-self-in-Some {𝓁} : symbol-impl-SymbolPool-intern-invariant_of-self-in-Some-goal {𝓁}
+symbol-impl-SymbolPool-intern-invariant_of-self-in-Some known =
+    let self = known.fields_of-self in
+    let entry = known.in_ok-entry.field-0 in
+    let turn = turn_of (record { old = self.entries; new = known.borrow-deref_mut.new }) known.deref_mut.result known.get_mut-entry.result known.in-Some.field-0 entry
+        known.deref_mut.ensures.before known.deref_mut.ensures.after known.get_mut-entry.ensures.value known.in_ok-entry.is in
+    let (it, there, is_text, fits) = subst (λ (pool : Pool). (entry : symbol-Entry) × (get_elem? pool.entries known.in-Some.field-0 ≡ Some entry) × (between pool.text entry.at (entry.at + entry.len) ≡ known.args.text.now) × (entry.at + entry.len ≤ length pool.text)) self.is
+        (known.find.ensures.value known.in-Some.field-0 known.in-Some.is) in
+    let same : plain it ≡ plain entry.old = grind (sym (plain_there self.entries known.in-Some.field-0 it there) ∙ turn.0) in
+    let more : entry.new.refs ≡ entry.old.refs + 1 = grind (known.end-entry, known.checked_add-refs.ensures.value, known.in_ok-refs.is) in
+    (referred_more known.in-Some.field-0 known.args.text.now self.heads self.free self.entries known.borrow-deref_mut.new self.text entry.old entry.new known.invariant_of-self turn.0 turn.1 turn.2
+        more (grind (known.end-entry)) (grind (known.end-entry)) (grind (known.end-entry)) (ap (text_in self.text) (sym same) ∙ is_text) (subst (λ (it : symbol-Entry). it.at + it.len ≤ length self.text) same fits)).0
+
+pub symbol-impl-SymbolPool-intern-returns-in-Some-clause-texts {𝓁} : symbol-impl-SymbolPool-intern-returns-in-Some-clause-texts-goal {𝓁}
+symbol-impl-SymbolPool-intern-returns-in-Some-clause-texts known =
+    let self = known.fields_of-self in
+    let entry = known.in_ok-entry.field-0 in
+    let turn = turn_of (record { old = self.entries; new = known.borrow-deref_mut.new }) known.deref_mut.result known.get_mut-entry.result known.in-Some.field-0 entry
+        known.deref_mut.ensures.before known.deref_mut.ensures.after known.get_mut-entry.ensures.value known.in_ok-entry.is in
+    let (it, there, is_text, fits) = subst (λ (pool : Pool). (entry : symbol-Entry) × (get_elem? pool.entries known.in-Some.field-0 ≡ Some entry) × (between pool.text entry.at (entry.at + entry.len) ≡ known.args.text.now) × (entry.at + entry.len ≤ length pool.text)) self.is
+        (known.find.ensures.value known.in-Some.field-0 known.in-Some.is) in
+    let same : plain it ≡ plain entry.old = grind (sym (plain_there self.entries known.in-Some.field-0 it there) ∙ turn.0) in
+    let more : entry.new.refs ≡ entry.old.refs + 1 = grind (known.end-entry, known.checked_add-refs.ensures.value, known.in_ok-refs.is) in
+    rw (known.end-self, self.is) (referred_more known.in-Some.field-0 known.args.text.now self.heads self.free self.entries known.borrow-deref_mut.new self.text entry.old entry.new known.invariant_of-self turn.0 turn.1 turn.2
+        more (grind (known.end-entry)) (grind (known.end-entry)) (grind (known.end-entry)) (ap (text_in self.text) (sym same) ∙ is_text) (subst (λ (it : symbol-Entry). it.at + it.len ≤ length self.text) same fits)).1
+
+-- A slot that is only linked in another way has all that matters here.
+relinked : (vec whole : MutValue (List symbol-Entry)) (got : Option (MutValue symbol-Entry)) (i : ℕ) → whole.old ≡ vec.old → whole.new ≡ vec.new
+    → GetsOr (i < length whole.old) (LendsAt whole i) (IsKept whole) got → ((part : MutValue symbol-Entry) → got ≡ Some part → plain part.new ≡ plain part.old)
+    → ((j : ℕ) → plain_at vec.new j ≡ plain_at vec.old j) × (length vec.new ≡ length vec.old)
+relinked vec whole (Some part) i before after gets same =
+    let lent = vec_one vec whole (Some part) i part before after gets refl in
+    (rechained_set vec.old vec.new i part.old part.new lent.0 (same part refl) lent.1, ap length lent.1 ∙ length-set vec.old i part.new)
+relinked vec whole None i before after gets same =
+    let kept = vec_none vec whole None i before after gets refl in (λ j. ap (λ all. plain_at all j) kept.1, ap length kept.1)
+
+sound_same : (entries new : List symbol-Entry) (text : List ℕ) → ((j : ℕ) → plain_at new j ≡ plain_at entries j) → Sound (plain_at entries) text → Sound (plain_at new) text
+sound_same entries new text same (apart, within) =
+    (λ i j a b at at-2. apart i j a b (sym (same i) ∙ at) (sym (same j) ∙ at-2), λ i entry at. within i entry (sym (same i) ∙ at))
+
+lent_length : {A : Type 0} (vec whole : MutValue (List A)) (got : Option (MutValue A)) (i : ℕ) → whole.old ≡ vec.old → whole.new ≡ vec.new
+    → GetsOr (i < length whole.old) (LendsAt whole i) (IsKept whole) got → length vec.new ≡ length vec.old
+lent_length vec whole (Some part) i before after gets = ap length (vec_one vec whole (Some part) i part before after gets refl).1 ∙ length-set vec.old i part.new
+lent_length vec whole None i before after gets = ap length (vec_none vec whole None i before after gets refl).1
+
+same_part : (got : Option (MutValue symbol-Entry)) (part it : MutValue symbol-Entry) → got ≡ Some part → got ≡ Some it → plain it.new ≡ plain it.old → plain part.new ≡ plain part.old
+same_part got part it is is-2 same = let here : it ≡ part = grind (sym is-2 ∙ is) in subst (λ (part : MutValue symbol-Entry). plain part.new ≡ plain part.old) here same
+
+pub symbol-impl-SymbolPool-intern-invariant_of-self-2 {𝓁} : symbol-impl-SymbolPool-intern-invariant_of-self-2-goal {𝓁}
+symbol-impl-SymbolPool-intern-invariant_of-self-2 known =
+    let self = known.fields_of-self-2 in
+    let valid = known.invariant_of-self-2 in
+    let link = relinked (record { old = self.entries; new = known.borrow-deref_mut-2.new }) known.deref_mut-2.result known.get_mut.result known.in-Some-fill.field-0
+        known.deref_mut-2.ensures.before known.deref_mut-2.ensures.after known.get_mut.ensures.value
+        (λ part is. elim known.after-match-get_mut.branch [
+            | inl way ↦ same_part known.get_mut.result part way.in-Some-get_mut.field-0 is way.in-Some-get_mut.is (ap plain way.end-entry)
+            | inr way ↦ absurd (grind (sym is ∙ way.in-None-get_mut.is)) ]) in
+    stands known.borrow-deref_mut-2.new self.text known.borrow-deref_mut-3.new self.free
+        (lent_length (record { old = self.heads; new = known.borrow-deref_mut-3.new }) known.deref_mut-3.result known.get_mut-2.result known.head-head.result
+            known.deref_mut-3.ensures.before known.deref_mut-3.ensures.after known.get_mut-2.ensures.value ∙ valid.paired ∙ sym link.1)
+        (sound_same self.entries known.borrow-deref_mut-2.new self.text link.0 (sound self.entries self.text valid.apart valid.within))
+
+pub symbol-impl-SymbolPool-intern-returns-clause-texts {𝓁} : symbol-impl-SymbolPool-intern-returns-clause-texts-goal {𝓁}
+symbol-impl-SymbolPool-intern-returns-clause-texts known =
+    let self = known.fields_of-self-2 in
+    let link = relinked (record { old = self.entries; new = known.borrow-deref_mut-2.new }) known.deref_mut-2.result known.get_mut.result known.in-Some-fill.field-0
+        known.deref_mut-2.ensures.before known.deref_mut-2.ensures.after known.get_mut.ensures.value
+        (λ part is. elim known.after-match-get_mut.branch [
+            | inl way ↦ same_part known.get_mut.result part way.in-Some-get_mut.field-0 is way.in-Some-get_mut.is (ap plain way.end-entry)
+            | inr way ↦ absurd (grind (sym is ∙ way.in-None-get_mut.is)) ]) in
+    let at = known.in-Some-fill.field-0 in
+    let made : Interns (Some at) known.args.text.now known.loop-class.self known.borrow-fill.new = subst (λ got. Interns got known.args.text.now known.loop-class.self known.borrow-fill.new) known.in-Some-fill.is known.fill-index.ensures.texts in
+    interns_alike (Some at) known.args.text.now known.args.self.old known.borrow-fill.new known.args.self.new
+        (after_none at known.args.text.now known.args.self.old known.loop-class.self known.borrow-fill.new known.loop-class.invariant.1 made)
+        (rw (known.end-self, self.is) link.0) (rw (known.end-self, self.is) refl)
+
+-- ---- Giving up a reference
+
+-- One reference less. The text goes with the last one.
+referred_less : (at : ℕ) (heads heads-2 free free-2 : List ℕ) (entries new : List symbol-Entry) (all : List ℕ) (was now : symbol-Entry)
+    → Valid entries all heads free → plain_at entries at ≡ Some (plain was) → Turns at (plain now) (plain_at entries) (plain_at new) → length heads-2 ≡ length new
+    → now.refs ≡ was.refs - 1 → now.at ≡ was.at → now.class ≡ was.class → (now.len ≡ was.len) ⊎ ((now.len ≡ 0) × (was.refs ≤ 1))
+    → Valid new all heads-2 free-2 × Releases at (record { heads = heads; entries = entries; text = all; free = free }) (record { heads = heads-2; entries = new; text = all; free = free-2 })
+referred_less at heads heads-2 free free-2 entries new all was now valid found turns paired less place class len =
+    let whole = sound entries all valid.apart valid.within in
+    let short : now.len ≤ was.len = elim len [ inl same ↦ omega (same) | inr (none_there, _) ↦ omega (none_there) ] in
+    ( stands new all heads-2 free-2 paired (sound_turned at (plain was) (plain now) (plain_at entries) (plain_at new) all all found turns place class (omega (short, (whole.1 at (plain was) found).0))
+        (λ some_there. omega (place, short, (whole.1 at (plain was) found).1 (omega (less, some_there)))) (untouched_same at (plain_at entries) all) whole)
+    , released at (record { heads = heads; entries = entries; text = all; free = free }) (record { heads = heads-2; entries = new; text = all; free = free-2 }) (plain was) (plain now) found turns refl less
+        (λ some_there. elim len [
+            | inl same ↦ ap (λ start. between all start (start + now.len)) place ∙ ap (λ n. between all was.at (was.at + n)) same
+            | inr (_, last) ↦ absurd (omega (less, last, some_there)) ]) )
+
+pub symbol-impl-SymbolPool-release-returns-else-get_mut-clause-texts {𝓁} : symbol-impl-SymbolPool-release-returns-else-get_mut-clause-texts-goal {𝓁}
+symbol-impl-SymbolPool-release-returns-else-get_mut-clause-texts known =
+    let self = known.fields_of-self in
+    let at = known.args.sym.field-0 in
+    let kept = vec_none (record { old = self.entries; new = known.borrow-deref_mut.new }) known.deref_mut.result known.get_mut-entry.result at
+        known.deref_mut.ensures.before known.deref_mut.ensures.after known.get_mut-entry.ensures.value known.in-None.is in
+    rw (known.end-self, self.is) (none_released at (record { heads = self.heads; entries = self.entries; text = self.text; free = self.free })
+        (record { heads = self.heads; entries = known.borrow-deref_mut.new; text = self.text; free = self.free }) (λ i. ap (λ all. plain_at all i) kept.1) refl
+        (ap (λ got. refs_of (elim got [ Some entry ↦ Some (plain entry) | None ↦ None ])) (get_elem?-eq-none self.entries kept.0)))
+
+pub symbol-impl-SymbolPool-release-invariant_of-self-then-refs-eq0 {𝓁} : symbol-impl-SymbolPool-release-invariant_of-self-then-refs-eq0-goal {𝓁}
+symbol-impl-SymbolPool-release-invariant_of-self-then-refs-eq0 known =
+    let self = known.fields_of-self in
+    let turn = turn_of (record { old = self.entries; new = known.borrow-deref_mut.new }) known.deref_mut.result known.get_mut-entry.result known.args.sym.field-0 known.in-Some.field-0
+        known.deref_mut.ensures.before known.deref_mut.ensures.after known.get_mut-entry.ensures.value known.in-Some.is in
+    unmoved self.entries known.borrow-deref_mut.new self.text self.text self.heads self.free known.invariant_of-self (turn.3 known.end-entry) refl
+
+pub symbol-impl-SymbolPool-release-returns-then-refs-eq0-clause-texts {𝓁} : symbol-impl-SymbolPool-release-returns-then-refs-eq0-clause-texts-goal {𝓁}
+symbol-impl-SymbolPool-release-returns-then-refs-eq0-clause-texts known =
+    let self = known.fields_of-self in
+    let turn = turn_of (record { old = self.entries; new = known.borrow-deref_mut.new }) known.deref_mut.result known.get_mut-entry.result known.args.sym.field-0 known.in-Some.field-0
+        known.deref_mut.ensures.before known.deref_mut.ensures.after known.get_mut-entry.ensures.value known.in-Some.is in
+    rw (known.end-self, self.is) (none_released known.args.sym.field-0 (record { heads = self.heads; entries = self.entries; text = self.text; free = self.free })
+        (record { heads = self.heads; entries = known.borrow-deref_mut.new; text = self.text; free = self.free }) (λ i. ap (λ all. plain_at all i) (turn.3 known.end-entry)) refl (ap refs_of turn.0 ∙ known.if-refs-eq0.is))
+
+pub symbol-impl-SymbolPool-release-invariant_of-self-then-refs-gt0 {𝓁} : symbol-impl-SymbolPool-release-invariant_of-self-then-refs-gt0-goal {𝓁}
+symbol-impl-SymbolPool-release-invariant_of-self-then-refs-gt0 known =
+    let self = known.fields_of-self in
+    let entry = known.in-Some.field-0 in
+    let turn = turn_of (record { old = self.entries; new = known.borrow-deref_mut.new }) known.deref_mut.result known.get_mut-entry.result known.args.sym.field-0 entry
+        known.deref_mut.ensures.before known.deref_mut.ensures.after known.get_mut-entry.ensures.value known.in-Some.is in
+    (referred_less known.args.sym.field-0 self.heads self.heads self.free self.free self.entries known.borrow-deref_mut.new self.text entry.old entry.new known.invariant_of-self turn.0 turn.1
+        (known.invariant_of-self.paired ∙ sym turn.2) (grind (known.end-entry, known.saturating_sub-refs.ensures.value)) (grind (known.end-entry)) (grind (known.end-entry)) (inl (grind (known.end-entry)))).0
+
+pub symbol-impl-SymbolPool-release-returns-then-refs-gt0-clause-texts {𝓁} : symbol-impl-SymbolPool-release-returns-then-refs-gt0-clause-texts-goal {𝓁}
+symbol-impl-SymbolPool-release-returns-then-refs-gt0-clause-texts known =
+    let self = known.fields_of-self in
+    let entry = known.in-Some.field-0 in
+    let turn = turn_of (record { old = self.entries; new = known.borrow-deref_mut.new }) known.deref_mut.result known.get_mut-entry.result known.args.sym.field-0 entry
+        known.deref_mut.ensures.before known.deref_mut.ensures.after known.get_mut-entry.ensures.value known.in-Some.is in
+    rw (known.end-self, self.is) (referred_less known.args.sym.field-0 self.heads self.heads self.free self.free self.entries known.borrow-deref_mut.new self.text entry.old entry.new known.invariant_of-self turn.0 turn.1
+        (known.invariant_of-self.paired ∙ sym turn.2) (grind (known.end-entry, known.saturating_sub-refs.ensures.value)) (grind (known.end-entry)) (grind (known.end-entry)) (inl (grind (known.end-entry)))).1
+
+pub symbol-impl-SymbolPool-release-invariant_of-self-then-class-ne6 {𝓁} : symbol-impl-SymbolPool-release-invariant_of-self-then-class-ne6-goal {𝓁}
+symbol-impl-SymbolPool-release-invariant_of-self-then-class-ne6 known =
+    let self = known.fields_of-self in
+    let entry = known.in-Some.field-0 in
+    let turn = turn_of (record { old = self.entries; new = known.borrow-deref_mut.new }) known.deref_mut.result known.get_mut-entry.result known.args.sym.field-0 entry
+        known.deref_mut.ensures.before known.deref_mut.ensures.after known.get_mut-entry.ensures.value known.in-Some.is in
+    (referred_less known.args.sym.field-0 self.heads self.heads self.free self.free self.entries known.borrow-deref_mut.new self.text entry.old entry.new known.invariant_of-self turn.0 turn.1
+        (known.invariant_of-self.paired ∙ sym turn.2) (grind (known.end-entry, known.saturating_sub-refs.ensures.value)) (grind (known.end-entry)) (grind (known.end-entry)) (inl (grind (known.end-entry)))).0
+
+-- The last reference: what the slot is after it was taken out of its chain and put in the free list.
+emptied : (at : ℕ) (entries one_less : List symbol-Entry) (vec whole : MutValue (List symbol-Entry)) (got : Option (MutValue symbol-Entry)) (now : symbol-Entry)
+    → Turns at (plain now) (plain_at entries) (plain_at one_less) → ((i : ℕ) → plain_at vec.old i ≡ plain_at one_less i) → whole.old ≡ vec.old → whole.new ≡ vec.new
+    → GetsOr (at < length whole.old) (LendsAt whole at) (IsKept whole) got
+    → ((part : MutValue symbol-Entry) → got ≡ Some part → plain part.new ≡ record (plain part.old) { len = 0 })
+    → Turns at (record (plain now) { len = 0 }) (plain_at entries) (plain_at vec.new)
+emptied at entries one_less vec whole (Some part) now turns same before after gets ends j =
+    let turn = turn_of vec whole (Some part) at part before after gets refl in
+    let is_now : plain part.old ≡ plain now = grind (sym turn.0 ∙ same at ∙ turns_here at (plain now) (plain_at entries) (plain_at one_less) turns) in
+    turns_trans at (plain now) (record (plain now) { len = 0 }) (plain_at entries) (plain_at vec.old) (plain_at vec.new) (turns_same at (plain now) (plain_at entries) (plain_at one_less) (plain_at vec.old) turns same)
+        (subst (λ now. Turns at now (plain_at vec.old) (plain_at vec.new)) (ends part refl ∙ ap (λ (entry : symbol-Entry). record entry { len = 0 }) is_now) turn.1) j
+emptied at entries one_less vec whole None now turns same before after gets ends j =
+    let kept = vec_none vec whole None at before after gets refl in
+    absurd (grind (sym (ap (λ got. elim got [ Some entry ↦ Some (plain entry) | None ↦ None ]) (get_elem?-eq-none vec.old kept.0)) ∙ same at ∙ turns_here at (plain now) (plain_at entries) (plain_at one_less) turns))
+
+pub symbol-impl-SymbolPool-release-invariant_of-self-2 {𝓁} : symbol-impl-SymbolPool-release-invariant_of-self-2-goal {𝓁}
+symbol-impl-SymbolPool-release-invariant_of-self-2 known =
+    let self = known.fields_of-self in
+    let entry = known.in-Some.field-0 in
+    let mid = known.if-class-ne6 in
+    let turn = turn_of (record { old = self.entries; new = known.borrow-deref_mut.new }) known.deref_mut.result known.get_mut-entry.result known.args.sym.field-0 entry
+        known.deref_mut.ensures.before known.deref_mut.ensures.after known.get_mut-entry.ensures.value known.in-Some.is in
+    let (same, text, paired) : ((i : ℕ) → plain_at mid.self-entries i ≡ plain_at known.borrow-deref_mut.new i) × (mid.self-text ≡ self.text) × (length mid.self-heads ≡ length mid.self-entries) = elim mid.branch [
+        | inl way ↦ ( λ i. ap (λ all. plain_at all i) (way.self-entries-is ∙ ap (λ (pool : Pool). pool.entries) (sym way.fields_of-self-2.is)) ∙ way.unchain.ensures.kept.0 i
+            , way.self-text-is ∙ ap (λ (pool : Pool). pool.text) (sym way.fields_of-self-2.is) ∙ way.unchain.ensures.kept.1
+            , ap length way.self-heads-is ∙ way.invariant_of-self-2.paired ∙ sym (ap length way.self-entries-is) )
+        | inr way ↦ (λ i. ap (λ all. plain_at all i) way.self-entries-is, way.self-text-is, ap length way.self-heads-is ∙ known.invariant_of-self.paired ∙ sym turn.2 ∙ sym (ap length way.self-entries-is)) ] in
+    let ends : (part : MutValue symbol-Entry) → known.get_mut.result ≡ Some part → plain part.new ≡ record (plain part.old) { len = 0 } = λ part is. elim known.after-match-get_mut-2.branch [
+        | inl way ↦ let here : way.in-Some-get_mut.field-0 ≡ part = grind (sym way.in-Some-get_mut.is ∙ is) in
+            subst (λ (part : MutValue symbol-Entry). plain part.new ≡ record (plain part.old) { len = 0 }) here (ap plain way.end-entry-2)
+        | inr way ↦ absurd (grind (sym is ∙ way.in-None-get_mut.is)) ] in
+    let turns = emptied known.args.sym.field-0 self.entries known.borrow-deref_mut.new (record { old = mid.self-entries; new = known.borrow-deref_mut-2.new }) known.deref_mut-2.result known.get_mut.result entry.new turn.1 same
+        known.deref_mut-2.ensures.before known.deref_mut-2.ensures.after known.get_mut.ensures.value ends in
+    let long = lent_length (record { old = mid.self-entries; new = known.borrow-deref_mut-2.new }) known.deref_mut-2.result known.get_mut.result known.args.sym.field-0
+        known.deref_mut-2.ensures.before known.deref_mut-2.ensures.after known.get_mut.ensures.value in
+    let both = referred_less known.args.sym.field-0 self.heads mid.self-heads self.free known.borrow-get_mut.new self.entries known.borrow-deref_mut-2.new self.text entry.old (record entry.new { len = 0 }) known.invariant_of-self turn.0 turns
+        (paired ∙ sym long) (grind (known.end-entry, known.saturating_sub-refs.ensures.value)) (grind (known.end-entry)) (grind (known.end-entry)) (inr (refl, omega (known.saturating_sub-refs.ensures.value, known.if-refs-gt0.is))) in
+    rw (text) both.0
+
+pub symbol-impl-SymbolPool-release-returns-clause-texts {𝓁} : symbol-impl-SymbolPool-release-returns-clause-texts-goal {𝓁}
+symbol-impl-SymbolPool-release-returns-clause-texts known =
+    let self = known.fields_of-self in
+    let entry = known.in-Some.field-0 in
+    let mid = known.if-class-ne6 in
+    let turn = turn_of (record { old = self.entries; new = known.borrow-deref_mut.new }) known.deref_mut.result known.get_mut-entry.result known.args.sym.field-0 entry
+        known.deref_mut.ensures.before known.deref_mut.ensures.after known.get_mut-entry.ensures.value known.in-Some.is in
+    let (same, text, paired) : ((i : ℕ) → plain_at mid.self-entries i ≡ plain_at known.borrow-deref_mut.new i) × (mid.self-text ≡ self.text) × (length mid.self-heads ≡ length mid.self-entries) = elim mid.branch [
+        | inl way ↦ ( λ i. ap (λ all. plain_at all i) (way.self-entries-is ∙ ap (λ (pool : Pool). pool.entries) (sym way.fields_of-self-2.is)) ∙ way.unchain.ensures.kept.0 i
+            , way.self-text-is ∙ ap (λ (pool : Pool). pool.text) (sym way.fields_of-self-2.is) ∙ way.unchain.ensures.kept.1
+            , ap length way.self-heads-is ∙ way.invariant_of-self-2.paired ∙ sym (ap length way.self-entries-is) )
+        | inr way ↦ (λ i. ap (λ all. plain_at all i) way.self-entries-is, way.self-text-is, ap length way.self-heads-is ∙ known.invariant_of-self.paired ∙ sym turn.2 ∙ sym (ap length way.self-entries-is)) ] in
+    let ends : (part : MutValue symbol-Entry) → known.get_mut.result ≡ Some part → plain part.new ≡ record (plain part.old) { len = 0 } = λ part is. elim known.after-match-get_mut-2.branch [
+        | inl way ↦ let here : way.in-Some-get_mut.field-0 ≡ part = grind (sym way.in-Some-get_mut.is ∙ is) in
+            subst (λ (part : MutValue symbol-Entry). plain part.new ≡ record (plain part.old) { len = 0 }) here (ap plain way.end-entry-2)
+        | inr way ↦ absurd (grind (sym is ∙ way.in-None-get_mut.is)) ] in
+    let turns = emptied known.args.sym.field-0 self.entries known.borrow-deref_mut.new (record { old = mid.self-entries; new = known.borrow-deref_mut-2.new }) known.deref_mut-2.result known.get_mut.result entry.new turn.1 same
+        known.deref_mut-2.ensures.before known.deref_mut-2.ensures.after known.get_mut.ensures.value ends in
+    let long = lent_length (record { old = mid.self-entries; new = known.borrow-deref_mut-2.new }) known.deref_mut-2.result known.get_mut.result known.args.sym.field-0
+        known.deref_mut-2.ensures.before known.deref_mut-2.ensures.after known.get_mut.ensures.value in
+    let both = referred_less known.args.sym.field-0 self.heads mid.self-heads self.free known.borrow-get_mut.new self.entries known.borrow-deref_mut-2.new self.text entry.old (record entry.new { len = 0 }) known.invariant_of-self turn.0 turns
+        (paired ∙ sym long) (grind (known.end-entry, known.saturating_sub-refs.ensures.value)) (grind (known.end-entry)) (grind (known.end-entry)) (inr (refl, omega (known.saturating_sub-refs.ensures.value, known.if-refs-gt0.is))) in
+    rw (known.end-self, self.is, text) both.1
+
+pushed : (entries : List symbol-Entry) (now : symbol-Entry) (i : ℕ) (entry : symbol-Entry) → get_elem? (entries ++ (now ∷ [])) i ≡ Some entry → (get_elem? entries i ≡ Some entry) ⊎ ((i ≡ length entries) × (entry ≡ now))
+pushed [] now zero entry is = inr (refl, grind (is))
+pushed [] now (suc i) entry bad = absurd (grind only bad)
+pushed (x ∷ rest) now zero entry is = inl is
+pushed (x ∷ rest) now (suc i) entry is = elim (pushed rest now i entry is) [ inl before ↦ inl before | inr (last, same) ↦ inr (ap suc last, same) ]
+
+there_below : (entries : List symbol-Entry) (i : ℕ) (entry : symbol-Entry) → get_elem? entries i ≡ Some entry → i < length entries
+there_below [] i entry bad = absurd (grind only bad)
+there_below (x ∷ rest) zero entry is = omega
+there_below (x ∷ rest) (suc i) entry is = omega (there_below rest i entry is)
+
+rows_pushed : (entries : List symbol-Entry) (end : ℕ) (now : symbol-Entry) → Rows entries end → now.at ≡ end → now.len ≡ 0 → now.refs ≡ 0 → Rows (entries ++ (now ∷ [])) (end + width now.class)
+rows_pushed entries end now (apart, each) place len refs = (apart-2, each-2)
+  where
+    apart-2 : Apart (entries ++ (now ∷ []))
+    apart-2 i j a b at at-2 less = elim (pushed entries now j b at-2) [
+        | inl there-2 ↦ elim (pushed entries now i a at) [
+            | inl there ↦ apart i j a b there there-2 less
+            | inr (last, _) ↦ absurd (omega (last, less, there_below entries j b there-2)) ]
+        | inr (last-2, same) ↦ elim (pushed entries now i a at) [
+            | inl there ↦ subst (λ n. a.at + width a.class ≤ n) (sym (ap (λ (entry : symbol-Entry). entry.at) same ∙ place)) (each i a there).0
+            | inr (last, _) ↦ absurd (omega (last, last-2, less)) ] ]
+    each-2 : (i : ℕ) (entry : symbol-Entry) → get_elem? (entries ++ (now ∷ [])) i ≡ Some entry → (entry.at + width entry.class ≤ end + width now.class) × (entry.len ≡ 0) × (entry.refs ≡ 0)
+    each-2 i entry at = elim (pushed entries now i entry at) [
+        | inl there ↦ (omega ((each i entry there).0), (each i entry there).1, (each i entry there).2)
+        | inr (_, same) ↦ rw (same) (omega (place), len, refs) ]
+
+pub symbol-impl-SymbolPool-new-loop-left-preserved {𝓁} : symbol-impl-SymbolPool-new-loop-left-preserved-goal {𝓁}
+symbol-impl-SymbolPool-new-loop-left-preserved known =
+    let new : symbol-Entry = record { tag = 0; refs = 0; chain = known.if-is_last.chain; at = known.loop-left.at; len = 0; class = known.loop-class.class } in
+    let is_pushed : known.borrow-try_push-2.new ≡ known.loop-left.entries ++ (new ∷ []) = elim known.try_push-2.ensures.value [
+        | inl way ↦ way.1
+        | inr way ↦ absurd (grind (way.0, known.ok-4.ensures.value, known.in_ok-ok-4.is)) ] in
+    let end : known.in_ok-at.field-0 ≡ known.loop-left.at + width known.loop-class.class = grind (known.checked_add-at.ensures.value, known.in_ok-at.is, known.width.ensures.value) in
+    rw (is_pushed, end) (rows_pushed known.loop-left.entries known.loop-left.at new known.loop-left.invariant refl refl refl)

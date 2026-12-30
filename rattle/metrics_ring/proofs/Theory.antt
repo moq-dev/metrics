@@ -1,4 +1,6 @@
 -- How changes of the ring follow each other, and what they do to the sum of all totals.
+from RattleGenerated.Prelude use ThisTarget
+mod Theory ⦃this_target : ThisTarget⦄ where
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, false, inl, inr, refl, true, ℕ, ⊤, ◌+◌, ◌++◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
 from Prim.Native.Nat use suc, zero
@@ -6,15 +8,19 @@ from Rattle.metrics_ring.crate.proofs.Slab use same_total
 from Rattle.metrics_ring.crate.proofs.Swaps use tick
 from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
 from Rattle.metrics_ring.specs.Ledger use
-    Alike, AltersAt, Changes, found_at, is_ok, Balances, Blank, Calm, cell, Choice, is_id, Level, live, lost, mass, restored, rewind, side, Taken, taken, Tables, unstep, Unwinds
-from Rattle.metrics_ring.specs.Series use Extends, AllNeutral, Counts, cumulative, Neutral, Unseen, SameRow, Series, whole
+    Ages, Alike, AltersAt, Around, back_in, Changes, Dated, Evictable, Fades, found_at, is_ok, Balances, Blank, Calm, cell, Choice, is_id, Lapses, Level, live, mass, Older, Onward, Over, Part, rewind, Ring, SameNames, SameTold, side, Spent, subject, sum, Tables, taken_back, unstep, Unwinds
+from Rattle.metrics_ring.specs.Names use Prefixes, tell, tell_of, Told
+from Rattle.metrics_ring.specs.Symbols use Pool
+from Rattle.metrics_ring.specs.Series use Adds, AllMoving, bag, Buckets, buckets_point, counted_point, Counts, cumulative, Does, Extends, held, Moving, SameRow, SameStock, Series, Sheds, undo_all, undone, Unseen, whole
 from Rattle.metrics_ring.specs.Story use From
 from Rattle.metrics_ring.specs.Slab use at, Put, total, weigh
 from Rattle.metrics_ring.specs.Tables use Table
 use Rattle.metrics_ring.types as types
 from Rattle.metrics_ring.types use journal-Op, slab-Entry, tables-Change, series-SeriesId, slab-Slot
 from RattleOwnership.References use MutValue
-from Rattle.metrics_ring.crate.proofs.Moves use append_assoc, append_nil
+from Rattle.metrics_ring.crate.proofs.Moves use sheds_same, sheds_trans, append_assoc, append_nil, undone_stock
+from Rattle.metrics_wire.types use model-SamplePoint
+from Rattle.metrics_ring.specs.Parts use RingParts
 from std.Path use ap, subst, sym, ◌∙◌
 
 pub alike_refl : (one : Option Series) → Alike one one
@@ -33,17 +39,28 @@ pub alike_none : (one : Option Series) → Alike None one → one ≡ None
 alike_none None _ = refl
 alike_none (Some _) bad = absurd bad
 
+-- What is taken back in a series that is there, unless it was made then.
+taken_as : (op : journal-Op) → ((id : series-SeriesId) × (op ≡ types.journal-Op.Created id)) ⊎ ((one : Series) → taken_back op (Some one) ≡ Some (undone op one))
+taken_as (types.journal-Op.Created id) = inl (id, refl)
+taken_as (types.journal-Op.State _ _) = inr (λ _. refl)
+taken_as (types.journal-Op.Snapshot _ _) = inr (λ _. refl)
+taken_as (types.journal-Op.Pushed _ _) = inr (λ _. refl)
+taken_as (types.journal-Op.Popped _ _ _) = inr (λ _. refl)
+taken_as (types.journal-Op.Joined _ _ _ _ _) = inr (λ _. refl)
+taken_as (types.journal-Op.Grown _ _ _ _) = inr (λ _. refl)
+taken_as (types.journal-Op.Used _) = inr (λ _. refl)
+taken_as (types.journal-Op.Kept _ _) = inr (λ _. refl)
+taken_as (types.journal-Op.Marks _ _ _) = inr (λ _. refl)
+
+pub taken_none : (op : journal-Op) → taken_back op None ≡ None
+taken_none op = grind
+
 pub unstep_none : (op : journal-Op) (is_over : Bool) (i : ℕ) → unstep op is_over i None ≡ None
-unstep_none (types.journal-Op.State id state) is_over i = elim (is_id id is_over i) as (λ is. cond is (restored state None) None ≡ None) [ true ↦ refl | false ↦ refl ]
-unstep_none (types.journal-Op.Created id) is_over i = elim (is_id id is_over i) as (λ is. cond {A = Option Series} is None None ≡ None) [ true ↦ refl | false ↦ refl ]
-unstep_none (types.journal-Op.Snapshot _ _) _ _ = refl
-unstep_none (types.journal-Op.Pushed _ _) _ _ = refl
-unstep_none (types.journal-Op.Popped _ _ _) _ _ = refl
-unstep_none (types.journal-Op.Joined _ _ _ _ _) _ _ = refl
-unstep_none (types.journal-Op.Grown _ _ _ _) _ _ = refl
-unstep_none (types.journal-Op.Used _) _ _ = refl
-unstep_none (types.journal-Op.Kept _ _) _ _ = refl
-unstep_none (types.journal-Op.Marks _ _ _) _ _ = refl
+unstep_none op is_over i = go (subject op)
+  where
+    go : (of : Option series-SeriesId) → back_in of op is_over i None ≡ None
+    go None = refl
+    go (Some id) = elim (is_id id is_over i) as (λ is. cond is (taken_back op None) None ≡ None) [ true ↦ taken_none op | false ↦ refl ]
 
 pub rewind_none : (ops : List journal-Op) (is_over : Bool) (i : ℕ) → rewind ops is_over i None ≡ None
 rewind_none [] is_over i = refl
@@ -54,69 +71,221 @@ pub rewind_append : (one two : List journal-Op) (is_over : Bool) (i : ℕ) (foun
 rewind_append [] two is_over i found = refl
 rewind_append (op ∷ one) two is_over i found = ap (unstep op is_over i) (rewind_append one two is_over i found)
 
-pub unstep_neutral : (op : journal-Op) → Neutral op → (is_over : Bool) (i : ℕ) (found : Option Series) → unstep op is_over i found ≡ found
-unstep_neutral (types.journal-Op.State _ _) bad _ _ _ = absurd bad
-unstep_neutral (types.journal-Op.Created _) bad _ _ _ = absurd bad
-unstep_neutral (types.journal-Op.Snapshot _ _) _ _ _ _ = refl
-unstep_neutral (types.journal-Op.Pushed _ _) _ _ _ _ = refl
-unstep_neutral (types.journal-Op.Popped _ _ _) _ _ _ _ = refl
-unstep_neutral (types.journal-Op.Joined _ _ _ _ _) _ _ _ _ = refl
-unstep_neutral (types.journal-Op.Grown _ _ _ _) _ _ _ _ = refl
-unstep_neutral (types.journal-Op.Used _) _ _ _ _ = refl
-unstep_neutral (types.journal-Op.Kept _ _) _ _ _ _ = refl
-unstep_neutral (types.journal-Op.Marks _ _ _) _ _ _ _ = refl
+undone_alike : (op : journal-Op) (one two : Series) → Alike (Some one) (Some two) → Alike (Some (undone op one)) (Some (undone op two))
+undone_alike op one two (row, state, stock) = (grind (row), grind (state), undone_stock op one two (grind (row)) stock)
 
-pub rewind_neutral : (ops : List journal-Op) → AllNeutral ops → (is_over : Bool) (i : ℕ) (found : Option Series) → rewind ops is_over i found ≡ found
-rewind_neutral [] _ _ _ _ = refl
-rewind_neutral (op ∷ ops) all is_over i found =
-    ap (unstep op is_over i) (rewind_neutral ops all.1 is_over i found) ∙ unstep_neutral op all.0 is_over i found
-
-restored_alike : (state : _) (one two : Option Series) → Alike one two → Alike (restored state one) (restored state two)
-restored_alike state None None _ = tt
-restored_alike state (Some one) (Some two) a = grind (a)
-restored_alike state None (Some _) bad = absurd bad
-restored_alike state (Some _) None bad = absurd bad
+taken_alike : (op : journal-Op) (one two : Option Series) → Alike one two → Alike (taken_back op one) (taken_back op two)
+taken_alike op None None _ = subst (λ it. Alike it it) (sym (taken_none op)) tt
+taken_alike op (Some one) (Some two) a = elim (taken_as op) [
+    | inl (id, is) ↦ subst (λ op. Alike (taken_back op (Some one)) (taken_back op (Some two))) (sym is) tt
+    | inr is ↦ subst (Alike (taken_back op (Some one))) (sym (is two)) (subst (λ it. Alike it (Some (undone op two))) (sym (is one)) (undone_alike op one two a)) ]
+taken_alike op None (Some _) bad = absurd bad
+taken_alike op (Some _) None bad = absurd bad
 
 pub unstep_alike : (op : journal-Op) (is_over : Bool) (i : ℕ) (one two : Option Series) → Alike one two → Alike (unstep op is_over i one) (unstep op is_over i two)
-unstep_alike (types.journal-Op.State id state) is_over i one two a =
-    elim (is_id id is_over i) as (λ is. Alike (cond is (restored state one) one) (cond is (restored state two) two)) [ true ↦ restored_alike state one two a | false ↦ a ]
-unstep_alike (types.journal-Op.Created id) is_over i one two a =
-    elim (is_id id is_over i) as (λ is. Alike (cond is None one) (cond is None two)) [ true ↦ tt | false ↦ a ]
-unstep_alike (types.journal-Op.Snapshot _ _) _ _ _ _ a = a
-unstep_alike (types.journal-Op.Pushed _ _) _ _ _ _ a = a
-unstep_alike (types.journal-Op.Popped _ _ _) _ _ _ _ a = a
-unstep_alike (types.journal-Op.Joined _ _ _ _ _) _ _ _ _ a = a
-unstep_alike (types.journal-Op.Grown _ _ _ _) _ _ _ _ a = a
-unstep_alike (types.journal-Op.Used _) _ _ _ _ a = a
-unstep_alike (types.journal-Op.Kept _ _) _ _ _ _ a = a
-unstep_alike (types.journal-Op.Marks _ _ _) _ _ _ _ a = a
+unstep_alike op is_over i one two a = go (subject op)
+  where
+    go : (of : Option series-SeriesId) → Alike (back_in of op is_over i one) (back_in of op is_over i two)
+    go None = a
+    go (Some id) = elim (is_id id is_over i) as (λ is. Alike (cond is (taken_back op one) one) (cond is (taken_back op two) two)) [ true ↦ taken_alike op one two a | false ↦ a ]
 
 pub rewind_alike : (ops : List journal-Op) (is_over : Bool) (i : ℕ) (one two : Option Series) → Alike one two
     → Alike (rewind ops is_over i one) (rewind ops is_over i two)
 rewind_alike [] is_over i one two a = a
 rewind_alike (op ∷ ops) is_over i one two a = unstep_alike op is_over i (rewind ops is_over i one) (rewind ops is_over i two) (rewind_alike ops is_over i one two a)
 
+-- Changes of one series leave all others, and in that one they are taken back in turn.
+pub moving_subject : (id : series-SeriesId) (op : journal-Op) → Moving id op → (subject op ≡ Some id) × ((one : Series) → taken_back op (Some one) ≡ Some (undone op one))
+moving_subject id (types.journal-Op.State _ _) bad = absurd bad
+moving_subject id (types.journal-Op.Created _) bad = absurd bad
+moving_subject id (types.journal-Op.Snapshot _ _) is = (ap Some is, λ _. refl)
+moving_subject id (types.journal-Op.Pushed _ _) is = (ap Some is, λ _. refl)
+moving_subject id (types.journal-Op.Popped _ _ _) is = (ap Some is, λ _. refl)
+moving_subject id (types.journal-Op.Joined _ _ _ _ _) is = (ap Some is, λ _. refl)
+moving_subject id (types.journal-Op.Grown _ _ _ _) is = (ap Some is, λ _. refl)
+moving_subject id (types.journal-Op.Used _) bad = absurd bad
+moving_subject id (types.journal-Op.Kept _ _) bad = absurd bad
+moving_subject id (types.journal-Op.Marks _ _ _) bad = absurd bad
+
+pub rewind_moving : (id : series-SeriesId) (ops : List journal-Op) → AllMoving id ops → (is_over : Bool) (i : ℕ) → is_id id is_over i ≡ true → (one : Series)
+    → rewind ops is_over i (Some one) ≡ Some (undo_all ops one)
+rewind_moving id [] _ is_over i is one = refl
+rewind_moving id (op ∷ ops) all is_over i is one =
+    let (of, taken) = moving_subject id op all.0 in
+    ap (unstep op is_over i) (rewind_moving id ops all.1 is_over i is one)
+      ∙ ap (λ of. back_in of op is_over i (Some (undo_all ops one))) of
+      ∙ ap (λ is. cond is (taken_back op (Some (undo_all ops one))) (Some (undo_all ops one))) is ∙ taken (undo_all ops one)
+
+pub rewind_others : (id : series-SeriesId) (ops : List journal-Op) → AllMoving id ops → (is_over : Bool) (i : ℕ) → is_id id is_over i ≡ false → (one : Option Series)
+    → rewind ops is_over i one ≡ one
+rewind_others id [] _ is_over i other one = refl
+rewind_others id (op ∷ ops) all is_over i other one =
+    let (of, _) = moving_subject id op all.0 in
+    ap (unstep op is_over i) (rewind_others id ops all.1 is_over i other one)
+      ∙ ap (λ of. back_in of op is_over i one) of ∙ ap (λ is. cond is (taken_back op one) one) other
+
+pub undone_row : (op : journal-Op) (one : Series) → SameRow one (undone op one)
+undone_row op one = grind
+
+pub undo_row : (ops : List journal-Op) (one : Series) → SameRow one (undo_all ops one)
+undo_row [] one = (refl, refl, refl, refl, refl, refl)
+undo_row (op ∷ ops) one = grind (undo_row ops one, undone_row op (undo_all ops one))
+
+-- ---- What may go, and when
+
+-- What was there before is there still, if taking back changes of what is there gives it.
+pub follows_back : (ops : List journal-Op) (is_over : Bool) (i : ℕ) (one two : Option Series) → Alike one (rewind ops is_over i two) → (two ≡ None → one ≡ None)
+follows_back ops is_over i one two alike none =
+    alike_was one (subst (Alike one) (ap (rewind ops is_over i) none ∙ rewind_none ops is_over i) alike)
+  where
+    alike_was : (one : Option Series) → Alike one None → one ≡ None
+    alike_was None _ = refl
+    alike_was (Some _) bad = absurd bad
+
+pub dated_refl : (batch : ℕ) (one : Option Series) → Dated batch one one
+dated_refl batch None = tt
+dated_refl batch (Some one) = (omega, inr (refl, refl))
+
+pub dated_trans : (batch : ℕ) (one two three : Option Series) → (two ≡ None → one ≡ None) → Dated batch one two → Dated batch two three → Dated batch one three
+dated_trans batch None two three _ _ _ = tt
+dated_trans batch (Some one) None three there _ _ = absurd (grind (there refl))
+dated_trans batch (Some one) (Some two) None _ _ _ = tt
+dated_trans batch (Some one) (Some two) (Some three) _ (seen, _) (seen-2, inl now) = (omega (seen, seen-2), inl now)
+dated_trans batch (Some one) (Some two) (Some three) _ (seen, inl now) (seen-2, inr (_, same)) = (omega (seen, seen-2), inl (same ∙ now))
+dated_trans batch (Some one) (Some two) (Some three) _ (seen, inr (state, same)) (seen-2, inr (state-2, same-2)) =
+    (omega (seen, seen-2), inr (state-2 ∙ state, same-2 ∙ same))
+
+pub ages_refl : (one : Option Series) → Ages one one
+ages_refl None = tt
+ages_refl (Some one) = (refl, omega)
+
+pub ages_trans : (one two three : Option Series) → Ages one two → Ages two three → Ages one three
+ages_trans _ _ None _ _ = tt
+ages_trans None None (Some _) _ bad = absurd bad
+ages_trans None (Some _) (Some _) bad _ = absurd bad
+ages_trans (Some _) None (Some _) _ bad = absurd bad
+ages_trans (Some _) (Some _) (Some _) a b = (b.0 ∙ a.0, omega (a.1, b.1))
+
+-- Taking changes back dates no series to another batch.
+pub dated_ages : (batch : ℕ) (one two back three : Option Series) → (two ≡ None → one ≡ None) → Dated batch one two → Ages two three → Alike one back → Alike back three → Dated batch one three
+dated_ages batch None two back three _ _ _ _ _ = tt
+dated_ages batch (Some one) two back None _ _ _ _ _ = tt
+dated_ages batch (Some one) None back (Some three) _ _ bad _ _ = absurd bad
+dated_ages batch (Some one) (Some two) None (Some three) _ _ _ bad _ = absurd bad
+dated_ages batch (Some one) (Some two) (Some back) (Some three) _ (seen, inl now) (same, more) _ _ = (omega (seen, more), inl (same ∙ now))
+dated_ages batch (Some one) (Some two) (Some back) (Some three) _ (seen, inr (_, was)) (same, more) a b = (omega (seen, more), inr (b.1 ∙ a.1, same ∙ was))
+
+-- What may go now could have gone when the changes began, since no series goes that they changed.
+pub evictable_was : (two three : Ring) (one mid : Option Series) → (mid ≡ None → one ≡ None) → Dated two.batch one mid → three.batch ≡ two.batch → Evictable three mid → Evictable three one
+evictable_was two three None mid _ _ _ _ = tt
+evictable_was two three (Some one) None there _ _ _ = absurd (grind (there refl))
+evictable_was two three (Some one) (Some mid) _ (seen, _) same (inr idle) = inr (omega (seen, idle))
+evictable_was two three (Some one) (Some mid) _ (seen, inl now) same (inl (_, other)) = absurd (other (now ∙ sym same))
+evictable_was two three (Some one) (Some mid) _ (seen, inr (state, was)) same (inl (over, other)) = inl (subst Over state over, λ is. other (was ∙ is))
+
+pub evictable_on : (two three : Ring) (one : Option Series) → Onward two three → Evictable two one → Evictable three one
+evictable_on two three None _ _ = tt
+evictable_on two three (Some one) (batch, limits, clock) (inl (over, other)) = inl (over, λ is. other (is ∙ batch))
+evictable_on two three (Some one) (batch, limits, clock) (inr idle) = inr (omega (idle, clock, ap (λ (limits : types.limits-Limits). limits.of.idle_ttl_ms) limits))
+
 -- ---- One change after the other
 
-pub unwinds_refl : (tables : Tables) → Unwinds [] tables tables
-unwinds_refl tables is_over i = inl (alike_refl (cell is_over i tables))
+pub unwinds_refl : (ring : Ring) → Unwinds [] ring ring
+unwinds_refl ring is_over i = inl (alike_refl (cell is_over i ring.tables), refl, dated_refl ring.batch (cell is_over i ring.tables))
 
-pub unwinds_trans : (more last : List journal-Op) (one two three : Tables) → Unwinds more one two → Unwinds last two three → Unwinds (more ++ last) one three
-unwinds_trans more last one two three first then is_over i =
-    let there = rewind last is_over i (cell is_over i three) in
-    let whole_way = rewind_append more last is_over i (cell is_over i three) in
-    elim (then is_over i) [
-      | inr none ↦ inr (whole_way ∙ ap (rewind more is_over i) none ∙ rewind_none more is_over i)
-      | inl same ↦
-          let back = rewind_alike more is_over i (cell is_over i two) there same in
-          elim (first is_over i) [
-            | inl alike ↦ inl (subst (Alike (cell is_over i one)) (sym whole_way)
-                (alike_trans (cell is_over i one) (rewind more is_over i (cell is_over i two)) (rewind more is_over i there) alike back))
-            | inr gone ↦ inr (whole_way ∙ alike_none (rewind more is_over i there) (subst (λ it. Alike it (rewind more is_over i there)) gone back)) ] ]
+pub unwinds_trans : (more last : List journal-Op) (one two three : Ring) → Onward two three → Unwinds more one two → Unwinds last two three → Unwinds (more ++ last) one three
+unwinds_trans more last one two three onward first then is_over i =
+    let there = rewind last is_over i (cell is_over i three.tables) in
+    let whole_way = rewind_append more last is_over i (cell is_over i three.tables) in
+    elim (first is_over i) [
+      | inr (gone, spent) ↦ inr (whole_way ∙ elim (then is_over i) [
+          | inl (same, _, _) ↦ alike_none (rewind more is_over i there) (subst (λ it. Alike it (rewind more is_over i there)) gone (rewind_alike more is_over i (cell is_over i two.tables) there same))
+          | inr (none, _) ↦ ap (rewind more is_over i) none ∙ rewind_none more is_over i ], evictable_on two three (cell is_over i one.tables) onward spent)
+      | inl (alike, names, dated) ↦
+          let was = follows_back more is_over i (cell is_over i one.tables) (cell is_over i two.tables) alike in
+          elim (then is_over i) [
+            | inr (none, spent) ↦ inr (whole_way ∙ ap (rewind more is_over i) none ∙ rewind_none more is_over i
+                , evictable_was two three (cell is_over i one.tables) (cell is_over i two.tables) was dated onward.0 spent)
+            | inl (same, names-2, dated-2) ↦ inl (subst (Alike (cell is_over i one.tables)) (sym whole_way)
+                (alike_trans (cell is_over i one.tables) (rewind more is_over i (cell is_over i two.tables)) (rewind more is_over i there) alike
+                  (rewind_alike more is_over i (cell is_over i two.tables) there same)), names-2 ∙ names
+                , dated_trans three.batch (cell is_over i one.tables) (cell is_over i two.tables) (cell is_over i three.tables) was
+                    (subst (λ batch. Dated batch (cell is_over i one.tables) (cell is_over i two.tables)) (sym onward.0) dated) dated-2) ] ]
+
+-- ---- What a caller sees once all is taken back
+
+pub fades_cells : (one two : Ring) → ((is_over : Bool) (i : ℕ) → cell is_over i two.tables ≡ cell is_over i one.tables) → SameNames one two → Fades one two
+fades_cells one two same names is_over i = inl (rw (same is_over i) (alike_refl (cell is_over i one.tables)), names is_over i, rw (same is_over i) (older_refl (cell is_over i one.tables)))
+  where
+    older_refl : (one : Option Series) → Older one one
+    older_refl None = tt
+    older_refl (Some one) = omega
+
+pub fades_same : (one two : Ring) → two.tables ≡ one.tables → SameNames one two → Fades one two
+fades_same one two same = fades_cells one two (λ is_over i. ap (cell is_over i) same)
+
+pub fades_unwinds : (one two : Ring) → Unwinds [] one two → Fades one two
+fades_unwinds one two back is_over i = elim (back is_over i) [
+    | inl (alike, names, dated) ↦ inl (alike, names, older (cell is_over i one.tables) (cell is_over i two.tables) dated)
+    | inr (none, spent) ↦ inr (none, spent_of (cell is_over i one.tables) spent) ]
+  where
+    older : (was now : Option Series) → Dated two.batch was now → Older was now
+    older None _ _ = tt
+    older (Some _) None _ = tt
+    older (Some _) (Some _) dated = dated.0
+    spent_of : (was : Option Series) → Evictable two was → Spent two was
+    spent_of None _ = tt
+    spent_of (Some _) (inl (over, _)) = inl over
+    spent_of (Some _) (inr idle) = inr idle
+
+pub fades_trans : (one two three : Ring) → three.tables.limits ≡ two.tables.limits → two.now_ms ≤ three.now_ms → Fades one two → Fades two three → Fades one three
+fades_trans one two three limits clock first then is_over i = elim (first is_over i) [
+    | inr (none, spent) ↦ inr (gone none, on (cell is_over i one.tables) spent)
+    | inl (alike, names, older) ↦ elim (then is_over i) [
+        | inr (none, spent) ↦ inr (none, back (cell is_over i one.tables) (cell is_over i two.tables) alike older spent)
+        | inl (alike-2, names-2, older-2) ↦ inl (alike_trans (cell is_over i one.tables) (cell is_over i two.tables) (cell is_over i three.tables) alike alike-2, names-2 ∙ names
+            , later (cell is_over i one.tables) (cell is_over i two.tables) (cell is_over i three.tables) alike older older-2) ] ]
+  where
+    gone : cell is_over i two.tables ≡ None → cell is_over i three.tables ≡ None
+    gone none = elim (then is_over i) [
+      | inr (none-2, _) ↦ none-2
+      | inl (alike, _, _) ↦ alike_none (cell is_over i three.tables) (subst (λ it. Alike it (cell is_over i three.tables)) none alike) ]
+    ttl : three.tables.limits.of.idle_ttl_ms ≡ two.tables.limits.of.idle_ttl_ms
+    ttl = ap (λ (limits : types.limits-Limits). limits.of.idle_ttl_ms) limits
+    on : (was : Option Series) → Spent two was → Spent three was
+    on None _ = tt
+    on (Some _) (inl over) = inl over
+    on (Some _) (inr idle) = inr (omega (idle, clock, ttl))
+    back : (was now : Option Series) → Alike was now → Older was now → Spent three now → Spent three was
+    back None _ _ _ _ = tt
+    back (Some _) None bad _ _ = absurd bad
+    back (Some _) (Some _) a _ (inl over) = inl (subst Over a.1 over)
+    back (Some _) (Some _) _ older (inr idle) = inr (omega (older, idle))
+    later : (a b c : Option Series) → Alike a b → Older a b → Older b c → Older a c
+    later None _ _ _ _ _ = tt
+    later (Some _) None _ bad _ _ = absurd bad
+    later (Some _) (Some _) None _ _ _ = tt
+    later (Some _) (Some _) (Some _) _ x y = omega (x, y)
+
+-- Events that went were past the window, and they stay so.
+pub lapses_refl : (one : Ring) → Lapses one one
+lapses_refl one i = inl refl
+
+pub lapses_trans : (one two three : Ring) → three.tables.limits ≡ two.tables.limits → two.now_ms ≤ three.now_ms → Lapses one two → Lapses two three → Lapses one three
+lapses_trans one two three limits clock a b i = elim (b i) [
+    | inr (none, gone, there, past) ↦ elim (a i) [
+        | inl same ↦ inr (none, gone, sym same ∙ there, past)
+        | inr (none-2, _, _, _) ↦ absurd (grind (none-2, there)) ]
+    | inl same ↦ elim (a i) [
+        | inl same-2 ↦ inl (same ∙ same-2)
+        | inr (none, gone, there, past) ↦ inr (same ∙ none, gone, there, omega (past, clock, ap (λ (limits : types.limits-Limits). limits.of.window_ms) limits)) ] ]
+
+pub lapses_same : (one two : Ring) → two.tables.events ≡ one.tables.events → Lapses one two
+lapses_same one two same i = inl (ap (λ (table : Table types.table-StoredEvent). at table.entries i) same)
 
 level_of : (one two : Option Series) → Alike one two → Level one two
 level_of None None _ = tt
-level_of (Some one) (Some two) a = (a.0, ap (λ state. whole state.total) a.1)
+level_of (Some one) (Some two) a = (a.0, ap (λ state. whole state.total) a.1, λ _. sheds_same one two a.2.2)
 level_of None (Some _) bad = absurd bad
 level_of (Some _) None bad = absurd bad
 
@@ -125,129 +294,159 @@ level_refl one = level_of one one (alike_refl one)
 
 level_trans : (one two three : Option Series) → Level one two → Level two three → Level one three
 level_trans None None None _ _ = tt
-level_trans (Some one) (Some two) (Some three) a b = grind (a, b)
+level_trans (Some one) (Some two) (Some three) (row, total, sheds) (row-2, total-2, sheds-2) =
+    (grind (row, row-2), total-2 ∙ total, λ kind. sheds_trans one two three (sheds kind) (sheds-2 (grind (row, kind))))
 level_trans None (Some _) _ a _ = absurd a
 level_trans (Some _) None _ a _ = absurd a
 level_trans None None (Some _) _ b = absurd b
 level_trans (Some _) (Some _) None _ b = absurd b
 
+none_left : {A : Type 0} (one two : List A) → one ++ two ≡ [] → two ≡ []
+none_left [] two is = is
+none_left (_ ∷ _) two bad = absurd (grind (bad))
+
 level_blank : (one two : Option Series) → Level one two → Blank one → Blank two
 level_blank None None _ _ = tt
-level_blank (Some one) (Some two) a none = a.1 ∙ none
+level_blank (Some one) (Some two) (row, total, sheds) (none, empty) =
+    (total ∙ none, λ kind. let was : one.kind ≡ types.series-StreamKind.DeltaHistogram = grind (row, kind) in
+      let (gone, is) = sheds was in none_left gone (held two) (sym is ∙ empty was))
 level_blank None (Some _) bad _ = absurd bad
 level_blank (Some _) None bad _ = absurd bad
 
-pub calm_refl : (tables : Tables) → Calm tables tables
-calm_refl tables is_over i = inl (level_of (cell is_over i tables) (cell is_over i tables) (alike_refl (cell is_over i tables)))
+pub calm_refl : (ring : Ring) → Calm ring ring
+calm_refl ring is_over i = inl (level_refl (cell is_over i ring.tables), refl)
 
-pub calm_trans : (one two three : Tables) → Calm one two → Calm two three → Calm one three
+pub calm_trans : (one two three : Ring) → Calm one two → Calm two three → Calm one three
 calm_trans one two three first then is_over i = elim (then is_over i) [
     | inr blank ↦ inr blank
-    | inl level ↦ elim (first is_over i) [
-        | inl before ↦ inl (level_trans (cell is_over i one) (cell is_over i two) (cell is_over i three) before level)
-        | inr blank ↦ inr (level_blank (cell is_over i two) (cell is_over i three) level blank) ] ]
+    | inl (level, names) ↦ elim (first is_over i) [
+        | inl (before, names-2) ↦ inl (level_trans (cell is_over i one.tables) (cell is_over i two.tables) (cell is_over i three.tables) before level, names ∙ names-2)
+        | inr blank ↦ inr (level_blank (cell is_over i two.tables) (cell is_over i three.tables) level blank) ] ]
 
 -- What was undone counts nothing.
-pub calm_unwound : (one two : Tables) → Unwinds [] one two → Calm one two
-calm_unwound one two back is_over i = elim (back is_over i) [
-    | inl alike ↦ inl (level_of (cell is_over i one) (cell is_over i two) alike)
-    | inr none ↦ inr (subst Blank (sym none) tt) ]
+pub calm_fades : (one two : Ring) → Fades one two → Calm one two
+calm_fades one two back is_over i = elim (back is_over i) [
+    | inl (alike, names, _) ↦ inl (level_of (cell is_over i one.tables) (cell is_over i two.tables) alike, names)
+    | inr (none, _) ↦ inr (subst Blank (sym none) tt) ]
+
+pub calm_unwound : (one two : Ring) → Unwinds [] one two → Calm one two
+calm_unwound one two back = calm_fades one two (fades_unwinds one two back)
 
 -- ---- From slots to sums
 
-abbrev pub Calms : List (slab-Entry Series) → List (slab-Entry Series) → Type 0
-Calms old new = (i : ℕ) → Level (at old i) (at new i) ⊎ Blank (at new i)
+abbrev pub Entries : Type 0
+Entries = List (slab-Entry Series)
 
-abbrev one_of : Option Series → List Series
-one_of None = []
-one_of (Some series) = series ∷ []
+-- The slots of two slabs, whose series are told by what was in the prefixes and the pool then.
+abbrev pub Calms : Prefixes → Pool → Entries → Prefixes → Pool → Entries → Type 0
+Calms prefixes pool old prefixes-2 pool-2 new = (i : ℕ)
+    → (Level (at old i) (at new i) × (tell_of prefixes-2 pool-2 (at new i) ≡ tell_of prefixes pool (at old i))) ⊎ Blank (at new i)
+
+abbrev part_of : Told → ℕ → Part
+part_of of counts = record { of = of; counts = counts }
+
+abbrev one_of : Prefixes → Pool → Option Series → List Part
+one_of prefixes pool None = []
+one_of prefixes pool (Some series) = part_of (tell prefixes pool series) (whole series.state.total) ∷ []
 
 -- Each of these is in a slot.
-abbrev pub Among : List (slab-Entry Series) → List Series → Type 0
-Among entries [] = ⊤
-Among entries (series ∷ rest) = ((i : ℕ) × (at entries i ≡ Some series)) × Among entries rest
+abbrev pub Among : Prefixes → Pool → Entries → List Part → Type 0
+Among prefixes pool entries [] = ⊤
+Among prefixes pool entries (part ∷ rest) =
+    ((i : ℕ) × (series : Series) × (at entries i ≡ Some series) × (part.of ≡ tell prefixes pool series) × (part.counts ≡ whole series.state.total)) × Among prefixes pool entries rest
 
-among_after : (entry : slab-Entry Series) (entries : List (slab-Entry Series)) (gone : List Series) → Among entries gone → Among (entry ∷ entries) gone
-among_after entry entries [] _ = tt
-among_after entry entries (series ∷ gone) ((i, is), rest) = ((suc i, is), among_after entry entries gone rest)
+among_after : (prefixes : Prefixes) (pool : Pool) (entry : slab-Entry Series) (entries : Entries) (gone : List Part) → Among prefixes pool entries gone → Among prefixes pool (entry ∷ entries) gone
+among_after prefixes pool entry entries [] _ = tt
+among_after prefixes pool entry entries (part ∷ gone) ((i, series, is, of, counts), rest) = ((suc i, series, is, of, counts), among_after prefixes pool entry entries gone rest)
 
-among_first : (entry : slab-Entry Series) (entries : List (slab-Entry Series)) (gone : List Series) → Among entries gone → Among (entry ∷ entries) (one_of entry.value ++ gone)
-among_first entry entries gone among = go entry.value refl
+among_first : (prefixes : Prefixes) (pool : Pool) (entry : slab-Entry Series) (entries : Entries) (gone : List Part) → Among prefixes pool entries gone
+    → Among prefixes pool (entry ∷ entries) (one_of prefixes pool entry.value ++ gone)
+among_first prefixes pool entry entries gone among = go entry.value refl
   where
-    go : (value : Option Series) → entry.value ≡ value → Among (entry ∷ entries) (one_of value ++ gone)
-    go None _ = among_after entry entries gone among
-    go (Some series) is = ((zero, is), among_after entry entries gone among)
+    go : (value : Option Series) → entry.value ≡ value → Among prefixes pool (entry ∷ entries) (one_of prefixes pool value ++ gone)
+    go None _ = among_after prefixes pool entry entries gone among
+    go (Some series) is = ((zero, series, is, refl, refl), among_after prefixes pool entry entries gone among)
 
-abbrev pub Loses : List (slab-Entry Series) → List (slab-Entry Series) → Type 0
-Loses old new = (gone : List Series) × Among old gone × ((choice : Choice) → total (mass choice.0) new + lost choice.0 gone ≡ total (mass choice.0) old)
+abbrev adds : Prefixes → Pool → Choice → Entries → ℕ
+adds prefixes pool pick entries = total (mass (tell prefixes pool) pick) entries
 
-mass_blank : (pick : Series → Bool) (one : Option Series) → Blank one → weigh (mass pick) one ≡ 0
-mass_blank pick None _ = refl
-mass_blank pick (Some one) none = elim (pick one) as (λ is. cond is (whole one.state.total) 0 ≡ 0) [ true ↦ none | false ↦ refl ]
+abbrev weighs : Prefixes → Pool → Choice → Option Series → ℕ
+weighs prefixes pool pick one = weigh (mass (tell prefixes pool) pick) one
 
-mass_level : (choice : Choice) (one two : Option Series) → Level one two → weigh (mass choice.0) two ≡ weigh (mass choice.0) one
-mass_level choice None None _ = refl
-mass_level choice (Some one) (Some two) a = ap (λ is. cond is (whole two.state.total) 0) (choice.1 one two a.0) ∙ ap (λ n. cond (choice.0 one) n 0) a.1
-mass_level choice None (Some _) bad = absurd bad
-mass_level choice (Some _) None bad = absurd bad
+abbrev pub Loses : Prefixes → Pool → Entries → Prefixes → Pool → Entries → Type 0
+Loses prefixes pool old prefixes-2 pool-2 new = (gone : List Part) × Among prefixes pool old gone × ((pick : Choice) → adds prefixes-2 pool-2 pick new + sum pick gone ≡ adds prefixes pool pick old)
 
-lost_one : (pick : Series → Bool) (one : Option Series) → lost pick (one_of one) ≡ weigh (mass pick) one
-lost_one pick None = refl
-lost_one pick (Some one) = omega (refl {a = mass pick one})
+mass_blank : (say : Series → Told) (pick : Choice) (one : Option Series) → Blank one → weigh (mass say pick) one ≡ 0
+mass_blank say pick None _ = refl
+mass_blank say pick (Some one) none = elim (pick (say one)) as (λ is. cond is (whole one.state.total) 0 ≡ 0) [ true ↦ none.0 | false ↦ refl ]
 
-pub lost_append : (pick : Series → Bool) (one two : List Series) → lost pick (one ++ two) ≡ lost pick one + lost pick two
-lost_append pick [] two = omega (refl {a = lost pick two})
-lost_append pick (it ∷ one) two = omega (lost_append pick one two)
+some_same : {T : Type 0} (one two : T) → Some one ≡ Some two → one ≡ two
+some_same one two is = grind (is)
 
-pub taken_append : (pick : Series → Bool) (one two : List Taken) → taken pick (one ++ two) ≡ taken pick one + taken pick two
-taken_append pick [] two = omega (refl {a = taken pick two})
-taken_append pick (it ∷ one) two = omega (taken_append pick one two)
+mass_level : (prefixes : Prefixes) (pool : Pool) (prefixes-2 : Prefixes) (pool-2 : Pool) (pick : Choice) (one two : Option Series) → Level one two
+    → tell_of prefixes-2 pool-2 two ≡ tell_of prefixes pool one → weighs prefixes-2 pool-2 pick two ≡ weighs prefixes pool pick one
+mass_level prefixes pool prefixes-2 pool-2 pick None None _ _ = refl
+mass_level prefixes pool prefixes-2 pool-2 pick (Some one) (Some two) a names =
+    ap (λ is. cond is (whole two.state.total) 0) (ap pick (some_same (tell prefixes-2 pool-2 two) (tell prefixes pool one) names)) ∙ ap (λ n. cond (pick (tell prefixes pool one)) n 0) a.1
+mass_level prefixes pool prefixes-2 pool-2 pick None (Some _) bad _ = absurd bad
+mass_level prefixes pool prefixes-2 pool-2 pick (Some _) None bad _ = absurd bad
+
+sum_one : (prefixes : Prefixes) (pool : Pool) (pick : Choice) (one : Option Series) → sum pick (one_of prefixes pool one) ≡ weighs prefixes pool pick one
+sum_one prefixes pool pick None = refl
+sum_one prefixes pool pick (Some one) = omega (refl {a = mass (tell prefixes pool) pick one})
+
+pub sum_append : (pick : Choice) (one two : List Part) → sum pick (one ++ two) ≡ sum pick one + sum pick two
+sum_append pick [] two = omega (refl {a = sum pick two})
+sum_append pick (it ∷ one) two = omega (sum_append pick one two)
 
 -- One slot, and then the rest.
-loses_more : (was now : Option Series) (gone : List Series) (old new old-2 new-2 : (Series → Bool) → ℕ) → Level was now ⊎ Blank now
-    → ((pick : Series → Bool) → old-2 pick ≡ weigh (mass pick) was + old pick) → ((pick : Series → Bool) → new-2 pick ≡ weigh (mass pick) now + new pick)
-    → ((choice : Choice) → new choice.0 + lost choice.0 gone ≡ old choice.0)
-    → (some : List Series) × ((some ≡ gone) ⊎ (some ≡ one_of was ++ gone)) × ((choice : Choice) → new-2 choice.0 + lost choice.0 some ≡ old-2 choice.0)
-loses_more was now gone old new old-2 new-2 (inl level) sum sum-2 is =
-    (gone, inl refl, λ choice. omega (is choice, sum choice.0, sum-2 choice.0, mass_level choice was now level))
-loses_more was now gone old new old-2 new-2 (inr blank) sum sum-2 is =
-    (one_of was ++ gone, inr refl, λ choice. omega (is choice, sum choice.0, sum-2 choice.0, mass_blank choice.0 now blank, lost_append choice.0 (one_of was) gone, lost_one choice.0 was))
+loses_more : (prefixes : Prefixes) (pool : Pool) (prefixes-2 : Prefixes) (pool-2 : Pool) (was now : Option Series) (gone : List Part) (old new old-2 new-2 : Choice → ℕ)
+    → (Level was now × (tell_of prefixes-2 pool-2 now ≡ tell_of prefixes pool was)) ⊎ Blank now
+    → ((pick : Choice) → old-2 pick ≡ weighs prefixes pool pick was + old pick) → ((pick : Choice) → new-2 pick ≡ weighs prefixes-2 pool-2 pick now + new pick)
+    → ((pick : Choice) → new pick + sum pick gone ≡ old pick)
+    → (some : List Part) × ((some ≡ gone) ⊎ (some ≡ one_of prefixes pool was ++ gone)) × ((pick : Choice) → new-2 pick + sum pick some ≡ old-2 pick)
+loses_more prefixes pool prefixes-2 pool-2 was now gone old new old-2 new-2 (inl (level, names)) adds-1 adds-2 is =
+    (gone, inl refl, λ pick. omega (is pick, adds-1 pick, adds-2 pick, mass_level prefixes pool prefixes-2 pool-2 pick was now level names))
+loses_more prefixes pool prefixes-2 pool-2 was now gone old new old-2 new-2 (inr blank) adds-1 adds-2 is =
+    ( one_of prefixes pool was ++ gone, inr refl
+    , λ pick. omega (is pick, adds-1 pick, adds-2 pick, mass_blank (tell prefixes-2 pool-2) pick now blank, sum_append pick (one_of prefixes pool was) gone, sum_one prefixes pool pick was) )
 
-pub calms_lose : (old new : List (slab-Entry Series)) → Calms old new → Loses old new
-calms_lose [] [] _ = ([], tt, λ _. refl)
-calms_lose [] (entry ∷ new) calm =
-    let (gone, among, is) = calms_lose [] new (λ i. calm (suc i)) in
-    let (some, which, sums) = loses_more None entry.value gone (λ pick. total (mass pick) []) (λ pick. total (mass pick) new)
-        (λ pick. total (mass pick) []) (λ pick. total (mass pick) (entry ∷ new)) (calm zero) (λ _. refl) (λ _. refl) is in
-    (some, subst (Among []) (sym (elim which [ inl same ↦ same | inr same ↦ same ])) among, sums)
-calms_lose (entry ∷ old) [] calm =
-    let (gone, among, is) = calms_lose old [] (λ i. calm (suc i)) in
-    let (some, which, sums) = loses_more entry.value None gone (λ pick. total (mass pick) old) (λ pick. total (mass pick) [])
-        (λ pick. total (mass pick) (entry ∷ old)) (λ pick. total (mass pick) []) (calm zero) (λ _. refl) (λ _. refl) is in
-    (some, elim which [ inl same ↦ subst (Among (entry ∷ old)) (sym same) (among_after entry old gone among) | inr same ↦ subst (Among (entry ∷ old)) (sym same) (among_first entry old gone among) ], sums)
-calms_lose (one ∷ old) (two ∷ new) calm =
-    let (gone, among, is) = calms_lose old new (λ i. calm (suc i)) in
-    let (some, which, sums) = loses_more one.value two.value gone (λ pick. total (mass pick) old) (λ pick. total (mass pick) new)
-        (λ pick. total (mass pick) (one ∷ old)) (λ pick. total (mass pick) (two ∷ new)) (calm zero) (λ _. refl) (λ _. refl) is in
-    (some, elim which [ inl same ↦ subst (Among (one ∷ old)) (sym same) (among_after one old gone among) | inr same ↦ subst (Among (one ∷ old)) (sym same) (among_first one old gone among) ], sums)
+pub calms_lose : (prefixes : Prefixes) (pool : Pool) (prefixes-2 : Prefixes) (pool-2 : Pool) (old new : Entries)
+    → Calms prefixes pool old prefixes-2 pool-2 new → Loses prefixes pool old prefixes-2 pool-2 new
+calms_lose p q p-2 q-2 [] [] _ = ([], tt, λ _. refl)
+calms_lose p q p-2 q-2 [] (entry ∷ new) calm =
+    let (gone, among, is) = calms_lose p q p-2 q-2 [] new (λ i. calm (suc i)) in
+    let (some, which, sums) = loses_more p q p-2 q-2 None entry.value gone (λ pick. adds p q pick []) (λ pick. adds p-2 q-2 pick new)
+        (λ pick. adds p q pick []) (λ pick. adds p-2 q-2 pick (entry ∷ new)) (calm zero) (λ _. refl) (λ _. refl) is in
+    (some, subst (Among p q []) (sym (elim which [ inl same ↦ same | inr same ↦ same ])) among, sums)
+calms_lose p q p-2 q-2 (entry ∷ old) [] calm =
+    let (gone, among, is) = calms_lose p q p-2 q-2 old [] (λ i. calm (suc i)) in
+    let (some, which, sums) = loses_more p q p-2 q-2 entry.value None gone (λ pick. adds p q pick old) (λ pick. adds p-2 q-2 pick [])
+        (λ pick. adds p q pick (entry ∷ old)) (λ pick. adds p-2 q-2 pick []) (calm zero) (λ _. refl) (λ _. refl) is in
+    (some, elim which [ inl same ↦ subst (Among p q (entry ∷ old)) (sym same) (among_after p q entry old gone among) | inr same ↦ subst (Among p q (entry ∷ old)) (sym same) (among_first p q entry old gone among) ], sums)
+calms_lose p q p-2 q-2 (one ∷ old) (two ∷ new) calm =
+    let (gone, among, is) = calms_lose p q p-2 q-2 old new (λ i. calm (suc i)) in
+    let (some, which, sums) = loses_more p q p-2 q-2 one.value two.value gone (λ pick. adds p q pick old) (λ pick. adds p-2 q-2 pick new)
+        (λ pick. adds p q pick (one ∷ old)) (λ pick. adds p-2 q-2 pick (two ∷ new)) (calm zero) (λ _. refl) (λ _. refl) is in
+    (some, elim which [ inl same ↦ subst (Among p q (one ∷ old)) (sym same) (among_after p q one old gone among) | inr same ↦ subst (Among p q (one ∷ old)) (sym same) (among_first p q one old gone among) ], sums)
 
-from_among : (is_over : Bool) (tables : Tables) (gone rest : List Series) → Among (cond is_over tables.overflow tables.exact).entries gone → From tables rest → From tables (gone ++ rest)
-from_among is_over tables [] rest _ from = from
-from_among is_over tables (series ∷ gone) rest ((i, is), more) from = ((is_over, i, is), from_among is_over tables gone rest more from)
+from_among : (is_over : Bool) (ring : Ring) (gone rest : List Part) → Among ring.tables.prefixes ring.symbols (cond is_over ring.tables.overflow ring.tables.exact).entries gone → From ring rest → From ring (gone ++ rest)
+from_among is_over ring [] rest _ from = from
+from_among is_over ring (part ∷ gone) rest ((i, series, is, of, counts), more) from = ((is_over, i, series, is, of, counts), from_among is_over ring gone rest more from)
 
 -- What is gone was in a slot, and its total is all that is missing.
-pub balances_calm : (old new : Tables) → Calm old new → (gone : List Series) × From old gone × Balances old new gone []
+pub balances_calm : (old new : Ring) → Calm old new → (gone : List Part) × From old gone × Balances old new gone []
 balances_calm old new calm =
-    let exact = calms_lose old.exact.entries new.exact.entries (calm false) in
-    let overflow = calms_lose old.overflow.entries new.overflow.entries (calm true) in
+    let exact = calms_lose old.tables.prefixes old.symbols new.tables.prefixes new.symbols old.tables.exact.entries new.tables.exact.entries (calm false) in
+    let overflow = calms_lose old.tables.prefixes old.symbols new.tables.prefixes new.symbols old.tables.overflow.entries new.tables.overflow.entries (calm true) in
     ( exact.0 ++ overflow.0
     , from_among false old exact.0 overflow.0 exact.1 (subst (From old) (sym (append_nil overflow.0)) (from_among true old overflow.0 [] overflow.1 tt))
-    , λ choice. omega (exact.2 choice, overflow.2 choice, lost_append choice.0 exact.0 overflow.0))
+    , λ pick. omega (exact.2 pick, overflow.2 pick, sum_append pick exact.0 overflow.0))
 
-pub balances_trans : (one two three : Tables) (gone gone-2 : List Series) (came came-2 : List Taken)
+pub balances_trans : (one two three : Ring) (gone gone-2 came came-2 : List Part)
     → Balances one two gone came → Balances two three gone-2 came-2 → Balances one three (gone ++ gone-2) (came ++ came-2)
-balances_trans one two three gone gone-2 came came-2 first then choice =
-    omega (first choice, then choice, lost_append choice.0 gone gone-2, taken_append choice.0 came came-2)
+balances_trans one two three gone gone-2 came came-2 first then pick =
+    omega (first pick, then pick, sum_append pick gone gone-2, sum_append pick came came-2)
 
 -- ---- What `change` hands on
 
@@ -267,15 +466,26 @@ counts_moved (types.tables-Change.Sample kind is_new) n one two now state last s
     go true (most, seen, fresh, least) = (omega (most, level), λ un is. seen (unseen un) is ∙ sym level, λ un is. omega (fresh (unseen un) is, level), omega (least, level))
     go false exact = omega (exact, level)
 
-pub alters_at : (i : ℕ) (id : series-SeriesId) (change : tables-Change) (n : ℕ) (done : Bool) (old new : Table Series) (ops noted ops-2 : List journal-Op)
+pub does_moved : (change : tables-Change) (point : model-SamplePoint) (one two now : Series) → two.state ≡ one.state → two.last_histogram ≡ one.last_histogram → two.kind ≡ one.kind
+    → two.histograms ≡ one.histograms → Does change point one now → Does change point two now
+does_moved types.tables-Change.End point one two now state last same items (counts, fills) =
+    (counts_moved types.tables-Change.End (counted_point point) one two now state last same counts, sheds_trans two one now (sheds_same two one (sym items)) fills)
+does_moved (types.tables-Change.Sample kind is_new) point one two now state last same items (counts, fills) =
+    (counts_moved (types.tables-Change.Sample kind is_new) (counted_point point) one two now state last same counts, λ is. go (buckets_point point) (fills is))
+  where
+    go : (buckets : Option Buckets) → Adds buckets one now → Adds buckets two now
+    go None sheds = sheds_trans two one now (sheds_same two one (sym items)) sheds
+    go (Some more) (gone, kept, is, rest) = (gone, kept, ap (λ (histograms : _). bag histograms.items) items ∙ is, rest)
+
+pub alters_at : (i : ℕ) (id : series-SeriesId) (batch : ℕ) (change : tables-Change) (point : model-SamplePoint) (done : Bool) (old new : Table Series) (ops noted ops-2 : List journal-Op)
     (got : Option (MutValue Series)) (part : MutValue Series) → got ≡ Some part
     → at old.entries i ≡ elim got [ Some value ↦ Some value.old | None ↦ None ] → Put i (elim got [ Some value ↦ Some value.new | None ↦ None ]) old.entries new.entries
-    → SameRow part.old part.new → (done ≡ true → Counts change n part.old part.new)
-    → noted ≡ ops ++ (types.journal-Op.State id part.old.state ∷ []) → Extends noted ops-2 → AltersAt i id change n done old new ops ops-2
-alters_at i id change n done old new ops noted ops-2 got part is found put row counts note (more, last, neutral) =
+    → SameRow part.old part.new → (done ≡ true → Does change point part.old part.new) → (part.new.batch ≡ batch) × (part.new.seen_ms ≡ part.old.seen_ms)
+    → noted ≡ ops ++ (types.journal-Op.State id part.old.state ∷ []) → Extends id part.old part.new noted ops-2 → AltersAt i id batch change point done old new ops ops-2
+alters_at i id batch change point done old new ops noted ops-2 got part is found put row counts stamp note (more, last, moving, back) =
     inr (part.old, part.new, found ∙ ap (λ got. elim got [ Some value ↦ Some value.old | None ↦ None ]) is
       , subst (λ now. Put i now old.entries new.entries) (ap (λ got. elim got [ Some value ↦ Some value.new | None ↦ None ]) is) put
-      , (row, counts, more, last ∙ ap (λ ops. ops ++ more) note ∙ append_assoc ops (types.journal-Op.State id part.old.state ∷ []) more, neutral))
+      , (row, counts, (more, last ∙ ap (λ ops. ops ++ more) note ∙ append_assoc ops (types.journal-Op.State id part.old.state ∷ []) more, moving, back), stamp.0, stamp.1))
 
 pub put_cell : {T : Type 0} (n : ℕ) (value : Option T) (old new : List (slab-Entry T)) → Put n value old new → (i : ℕ) → at new i ≡ cond (eqb n i) value (at old i)
 put_cell {T} n value old new put i = go (eqb n i) refl
@@ -284,77 +494,88 @@ put_cell {T} n value old new put i = go (eqb n i) refl
     go true is = ap (at new) (sym ((eqb-eq-true_iff n i).0 is)) ∙ put.0
     go false is = put.1 i (λ same. (eqb-eq-false_iff n i).0 is (sym same))
 
-pub changes_exact : (slot : slab-Slot ⊤) (change : tables-Change) (n : ℕ) (done : Bool) (old new : Tables) (ops ops-2 : List journal-Op)
-    → new.limits ≡ old.limits → new.overflow ≡ old.overflow
-    → AltersAt slot.index (types.series-SeriesId.Exact slot) change n done old.exact new.exact ops ops-2 → Changes (types.series-SeriesId.Exact slot) change n done old new ops ops-2
-changes_exact slot change n done old new ops ops-2 limits aside (inl (none, same, log)) = (limits, inl (none, cells, log))
+pub changes_exact : (slot : slab-Slot ⊤) (batch : ℕ) (change : tables-Change) (point : model-SamplePoint) (done : Bool) (old new : Tables) (ops ops-2 : List journal-Op)
+    → Around old new → new.overflow ≡ old.overflow
+    → AltersAt slot.index (types.series-SeriesId.Exact slot) batch change point done old.exact new.exact ops ops-2 → Changes (types.series-SeriesId.Exact slot) batch change point done old new ops ops-2
+changes_exact slot batch change point done old new ops ops-2 limits aside (inl (none, same, log)) = (limits, inl (none, cells, log))
   where
     cells : (is_over : Bool) (i : ℕ) → cell is_over i new ≡ cell is_over i old
     cells true i = ap (λ table. at table.entries i) aside
     cells false i = same i
-changes_exact slot change n done old new ops ops-2 limits aside (inr (was, now, found, put, altered)) = (limits, inr (was, now, found, cells, altered))
+changes_exact slot batch change point done old new ops ops-2 limits aside (inr (was, now, found, put, altered)) = (limits, inr (was, now, found, cells, altered))
   where
     cells : (is_over : Bool) (i : ℕ) → cell is_over i new ≡ cond (is_id (types.series-SeriesId.Exact slot) is_over i) (Some now) (cell is_over i old)
     cells true i = ap (λ table. at table.entries i) aside
     cells false i = put_cell slot.index (Some now) old.exact.entries new.exact.entries put i
 
-pub changes_overflow : (slot : slab-Slot ⊤) (change : tables-Change) (n : ℕ) (done : Bool) (old new : Tables) (ops ops-2 : List journal-Op)
-    → new.limits ≡ old.limits → new.exact ≡ old.exact
-    → AltersAt slot.index (types.series-SeriesId.Overflow slot) change n done old.overflow new.overflow ops ops-2 → Changes (types.series-SeriesId.Overflow slot) change n done old new ops ops-2
-changes_overflow slot change n done old new ops ops-2 limits aside (inl (none, same, log)) = (limits, inl (none, cells, log))
+pub changes_overflow : (slot : slab-Slot ⊤) (batch : ℕ) (change : tables-Change) (point : model-SamplePoint) (done : Bool) (old new : Tables) (ops ops-2 : List journal-Op)
+    → Around old new → new.exact ≡ old.exact
+    → AltersAt slot.index (types.series-SeriesId.Overflow slot) batch change point done old.overflow new.overflow ops ops-2 → Changes (types.series-SeriesId.Overflow slot) batch change point done old new ops ops-2
+changes_overflow slot batch change point done old new ops ops-2 limits aside (inl (none, same, log)) = (limits, inl (none, cells, log))
   where
     cells : (is_over : Bool) (i : ℕ) → cell is_over i new ≡ cell is_over i old
     cells false i = ap (λ table. at table.entries i) aside
     cells true i = same i
-changes_overflow slot change n done old new ops ops-2 limits aside (inr (was, now, found, put, altered)) = (limits, inr (was, now, found, cells, altered))
+changes_overflow slot batch change point done old new ops ops-2 limits aside (inr (was, now, found, put, altered)) = (limits, inr (was, now, found, cells, altered))
   where
     cells : (is_over : Bool) (i : ℕ) → cell is_over i new ≡ cond (is_id (types.series-SeriesId.Overflow slot) is_over i) (Some now) (cell is_over i old)
     cells false i = ap (λ table. at table.entries i) aside
     cells true i = put_cell slot.index (Some now) old.overflow.entries new.overflow.entries put i
 
-pub changes_exact_as : (id : series-SeriesId) (slot : slab-Slot ⊤) (change : tables-Change) (n : ℕ) (done done-2 : Bool) (old new : Tables) (ops ops-2 : List journal-Op)
-    → id ≡ types.series-SeriesId.Exact slot → done ≡ done-2 → new.limits ≡ old.limits → new.overflow ≡ old.overflow
-    → AltersAt slot.index id change n done old.exact new.exact ops ops-2 → Changes id change n done-2 old new ops ops-2
-changes_exact_as id slot change n done done-2 old new ops ops-2 is same limits aside =
-    subst (λ done-2. AltersAt slot.index id change n done old.exact new.exact ops ops-2 → Changes id change n done-2 old new ops ops-2) same
-      (subst (λ id. AltersAt slot.index id change n done old.exact new.exact ops ops-2 → Changes id change n done old new ops ops-2) (sym is)
-        (changes_exact slot change n done old new ops ops-2 limits aside))
+pub changes_exact_as : (id : series-SeriesId) (slot : slab-Slot ⊤) (batch : ℕ) (change : tables-Change) (point : model-SamplePoint) (done done-2 : Bool) (old new : Tables) (ops ops-2 : List journal-Op)
+    → id ≡ types.series-SeriesId.Exact slot → done ≡ done-2 → Around old new → new.overflow ≡ old.overflow
+    → AltersAt slot.index id batch change point done old.exact new.exact ops ops-2 → Changes id batch change point done-2 old new ops ops-2
+changes_exact_as id slot batch change point done done-2 old new ops ops-2 is same limits aside =
+    subst (λ done-2. AltersAt slot.index id batch change point done old.exact new.exact ops ops-2 → Changes id batch change point done-2 old new ops ops-2) same
+      (subst (λ id. AltersAt slot.index id batch change point done old.exact new.exact ops ops-2 → Changes id batch change point done old new ops ops-2) (sym is)
+        (changes_exact slot batch change point done old new ops ops-2 limits aside))
 
-pub changes_overflow_as : (id : series-SeriesId) (slot : slab-Slot ⊤) (change : tables-Change) (n : ℕ) (done done-2 : Bool) (old new : Tables) (ops ops-2 : List journal-Op)
-    → id ≡ types.series-SeriesId.Overflow slot → done ≡ done-2 → new.limits ≡ old.limits → new.exact ≡ old.exact
-    → AltersAt slot.index id change n done old.overflow new.overflow ops ops-2 → Changes id change n done-2 old new ops ops-2
-changes_overflow_as id slot change n done done-2 old new ops ops-2 is same limits aside =
-    subst (λ done-2. AltersAt slot.index id change n done old.overflow new.overflow ops ops-2 → Changes id change n done-2 old new ops ops-2) same
-      (subst (λ id. AltersAt slot.index id change n done old.overflow new.overflow ops ops-2 → Changes id change n done old new ops ops-2) (sym is)
-        (changes_overflow slot change n done old new ops ops-2 limits aside))
+pub changes_overflow_as : (id : series-SeriesId) (slot : slab-Slot ⊤) (batch : ℕ) (change : tables-Change) (point : model-SamplePoint) (done done-2 : Bool) (old new : Tables) (ops ops-2 : List journal-Op)
+    → id ≡ types.series-SeriesId.Overflow slot → done ≡ done-2 → Around old new → new.exact ≡ old.exact
+    → AltersAt slot.index id batch change point done old.overflow new.overflow ops ops-2 → Changes id batch change point done-2 old new ops ops-2
+changes_overflow_as id slot batch change point done done-2 old new ops ops-2 is same limits aside =
+    subst (λ done-2. AltersAt slot.index id batch change point done old.overflow new.overflow ops ops-2 → Changes id batch change point done-2 old new ops ops-2) same
+      (subst (λ id. AltersAt slot.index id batch change point done old.overflow new.overflow ops ops-2 → Changes id batch change point done old new ops ops-2) (sym is)
+        (changes_overflow slot batch change point done old new ops ops-2 limits aside))
 
 -- What is left once the changes are taken back.
-found_here : (id : series-SeriesId) (is_over : Bool) (i : ℕ) (old : Tables) (was : Series) → is_id id is_over i ≡ true → found_at id old ≡ Some was → cell is_over i old ≡ Some was
+pub found_here : (id : series-SeriesId) (is_over : Bool) (i : ℕ) (old : Tables) (was : Series) → is_id id is_over i ≡ true → found_at id old ≡ Some was → cell is_over i old ≡ Some was
 found_here (types.series-SeriesId.Exact slot) false i old was is found = ap (at old.exact.entries) (sym ((eqb-eq-true_iff slot.index i).0 is)) ∙ found
 found_here (types.series-SeriesId.Exact slot) true i old was is found = absurd (grind (is))
 found_here (types.series-SeriesId.Overflow slot) true i old was is found = ap (at old.overflow.entries) (sym ((eqb-eq-true_iff slot.index i).0 is)) ∙ found
 found_here (types.series-SeriesId.Overflow slot) false i old was is found = absurd (grind (is))
 
-pub changes_unwind : (id : series-SeriesId) (change : tables-Change) (n : ℕ) (done : Bool) (old new : Tables) (ops ops-2 : List journal-Op)
-    → Changes id change n done old new ops ops-2 → (more : List journal-Op) × (ops-2 ≡ ops ++ more) × Unwinds more old new
-changes_unwind id change n done old new ops ops-2 (limits, inl (none, cells, log)) =
-    ([], log ∙ append_nil ops, λ is_over i. inl (subst (Alike (cell is_over i old)) (sym (cells is_over i)) (alike_refl (cell is_over i old))))
-changes_unwind id change n done old new ops ops-2 (limits, inr (was, now, found, cells, (row, counts, more, log, neutral))) =
+pub changes_unwind : (id : series-SeriesId) (batch : ℕ) (change : tables-Change) (point : model-SamplePoint) (done : Bool) (old new : Ring) (ops ops-2 : List journal-Op)
+    → Changes id batch change point done old.tables new.tables ops ops-2 → new.batch ≡ batch → SameNames old new → (more : List journal-Op) × (ops-2 ≡ ops ++ more) × Unwinds more old new
+changes_unwind id batch change point done old new ops ops-2 (_, inl (none, cells, log)) _ names =
+    ([], log ∙ append_nil ops, λ is_over i. inl (subst (λ it. Alike (cell is_over i old.tables) it × SameTold old new is_over i × Dated new.batch (cell is_over i old.tables) it) (sym (cells is_over i))
+      (alike_refl (cell is_over i old.tables), names is_over i, dated_refl new.batch (cell is_over i old.tables))))
+changes_unwind id batch change point done old new ops ops-2 (_, inr (was, now, found, cells, (row, _, (more, log, moving, stock), stamp, seen))) this names =
     (types.journal-Op.State id was.state ∷ more, log, back)
   where
-    abbrev_step : (is_over : Bool) (i : ℕ) (is : Bool) → is_id id is_over i ≡ is
-        → Alike (cell is_over i old) (cond is (restored was.state (cond is (Some now) (cell is_over i old))) (cond is (Some now) (cell is_over i old)))
-    abbrev_step is_over i true is = subst (λ one. Alike one (restored was.state (Some now))) (sym (found_here id is_over i old was is found)) (row, refl)
-    abbrev_step is_over i false is = alike_refl (cell is_over i old)
+    here : Alike (Some was) (Some (undone (types.journal-Op.State id was.state) (undo_all more now)))
+    here = (grind (row, undo_row more now), refl, stock)
+    back_at : (is_over : Bool) (i : ℕ) (is : Bool) → is_id id is_over i ≡ is
+        → Alike (cell is_over i old.tables) (cond is (taken_back (types.journal-Op.State id was.state) (rewind more is_over i (cond is (Some now) (cell is_over i old.tables)))) (rewind more is_over i (cond is (Some now) (cell is_over i old.tables))))
+          × Dated new.batch (cell is_over i old.tables) (cond is (Some now) (cell is_over i old.tables))
+    back_at is_over i true is =
+        ( subst (λ one. Alike one (taken_back (types.journal-Op.State id was.state) (rewind more is_over i (Some now)))) (sym (found_here id is_over i old.tables was is found))
+            (subst (λ it. Alike (Some was) (taken_back (types.journal-Op.State id was.state) it)) (sym (rewind_moving id more moving is_over i is now)) here)
+        , subst (λ one. Dated new.batch one (Some now)) (sym (found_here id is_over i old.tables was is found)) (omega (seen), inl (stamp ∙ sym this)) )
+    back_at is_over i false is =
+        (subst (Alike (cell is_over i old.tables)) (sym (rewind_others id more moving is_over i is (cell is_over i old.tables))) (alike_refl (cell is_over i old.tables)), dated_refl new.batch (cell is_over i old.tables))
     back : Unwinds (types.journal-Op.State id was.state ∷ more) old new
-    back is_over i = inl (rw (rewind_neutral more neutral is_over i (cell is_over i new), cells is_over i) (abbrev_step is_over i (is_id id is_over i) refl))
+    back is_over i =
+        let (alike, dated) = back_at is_over i (is_id id is_over i) refl in
+        inl (subst (λ it. Alike (cell is_over i old.tables) (unstep (types.journal-Op.State id was.state) is_over i (rewind more is_over i it)) × SameTold old new is_over i × Dated new.batch (cell is_over i old.tables) it) (sym (cells is_over i))
+          (alike, names is_over i, dated))
 
 -- An end marker leaves every total.
-pub ends_calm : (id : series-SeriesId) (n : ℕ) (old new : Tables) (ops ops-2 : List journal-Op) → Changes id types.tables-Change.End n true old new ops ops-2 → Calm old new
-ends_calm id n old new ops ops-2 (_, inl (bad, _, _)) is_over i = absurd (grind (bad))
-ends_calm id n old new ops ops-2 (_, inr (was, now, found, cells, (row, counts, _, _, _))) is_over i =
-    inl (rw (cells is_over i) (go (is_id id is_over i) refl))
+pub ends_calm : (id : series-SeriesId) (batch : ℕ) (point : model-SamplePoint) (old new : Ring) (ops ops-2 : List journal-Op) → Changes id batch types.tables-Change.End point true old.tables new.tables ops ops-2 → SameNames old new → Calm old new
+ends_calm id batch point old new ops ops-2 (_, inl (bad, _, _)) names is_over i = absurd (grind (bad))
+ends_calm id batch point old new ops ops-2 (_, inr (was, now, found, cells, (row, does, _, _, _))) names is_over i =
+    inl (rw (cells is_over i) (go (is_id id is_over i) refl), names is_over i)
   where
-    go : (is : Bool) → is_id id is_over i ≡ is → Level (cell is_over i old) (cond is (Some now) (cell is_over i old))
-    go true is = subst (λ one. Level one (Some now)) (sym (found_here id is_over i old was is found)) (row, counts refl)
-    go false _ = level_refl (cell is_over i old)
+    go : (is : Bool) → is_id id is_over i ≡ is → Level (cell is_over i old.tables) (cond is (Some now) (cell is_over i old.tables))
+    go true is = subst (λ one. Level one (Some now)) (sym (found_here id is_over i old.tables was is found)) (row, (does refl).0, λ _. (does refl).1)
+    go false _ = level_refl (cell is_over i old.tables)

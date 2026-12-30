@@ -4,7 +4,7 @@
 
 Close four verified contract and error-classification gaps in `rattle/metrics_core` and `rattle/metrics_query` (Issues `#56`, `#57`, `#58`, `#63`) ahead of `metrics_block`/`metrics_compact` hardening, `metrics_live`, `metrics_store`, and `metrics_prom`/`metrics_otlp` (and reused by `metrics_ring` v2 when landed first): distinguish `CoreError::Invalid` from `CoreError::Allocation` on allocating scope/selector/grant constructors (propagating `QueryError::Allocation` through `metrics_query`), add missing `ensures accepts` and `Finite` `ghost valid` invariants, prove shared `metrics_core::varint` round trips (removing `metrics_block`'s duplicate LEB128 codec), and promote validated `HashSeed`/`SeededState` (SipHash-1-3) into `metrics_core`.
 
-Non-goals: changing wire/track/block byte formats or proving `HotRing` conservation theorems (`/quest/m4/ring-conservation-and-bounds-proofs.md`).
+Non-goals: changing wire/track/block byte formats or the `HotRing` conservation theorems, which `rattle/metrics_ring` has.
 
 ## Plan
 

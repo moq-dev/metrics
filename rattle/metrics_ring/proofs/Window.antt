@@ -1,0 +1,184 @@
+-- What a change of a slot of a circular buffer does to the values in it.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌, refl, sym, ap, subst, ◌∙◌
+from std.Logic use ◌≢◌, ◌⊎◌, inl, inr
+from native.List use get_elem?, get_or, length, length-append, length-set, set, get_or-set_same, get_or-set-ne
+from Rattle.metrics_ring.specs.Ring use after, front, newest, newest_off, place, Round, window
+
+pub steps_on : (l at m : ℕ) → at < l → m < l → place l (after l at) m ≡ place l at (suc m)
+steps_on l at m a b = grind_qf
+
+pub stays_in : (l at : ℕ) → at < l → after l at < l
+stays_in l at a = grind_qf
+
+pub apart : (l at i j : ℕ) → at < l → i < l → j < l → place l at i ≡ place l at j → i ≡ j
+apart l at i j a b c same = grind_qf
+
+pub lands : (l at i : ℕ) → at < l → i ≤ l → place l at i < l
+lands l at i a b = grind_qf
+
+front_more : {T : Type 0} (value : Option T) (one two : List T) → front value one ++ two ≡ front value (one ++ two)
+front_more none one two = refl
+front_more (some value) one two = refl
+
+pub last : {T : Type 0} (slots : List (Option T)) (at n : ℕ) → at < length slots → n < length slots
+    → window slots at (suc n) ≡ window slots at n ++ front (get_or slots (place (length slots) at n) none) []
+last slots at zero a b =
+    let here : place (length slots) at 0 ≡ at = grind_qf in
+    rw here refl
+last slots at (suc n) a b =
+    let l = length slots in
+    let rest = last slots (after l at) n (stays_in l at a) omega in
+    let same = steps_on l at n a omega in
+    let deeper = ap (front (get_or slots at none)) (rest ∙ ap (λ p. window slots (after l at) n ++ front (get_or slots p none) []) same) in
+    deeper ∙ sym (front_more (get_or slots at none) (window slots (after l at) n) _)
+
+-- A slot that isn't in use changes nothing.
+pub outside : {T : Type 0} (slots : List (Option T)) (p : ℕ) (value : Option T) (at n : ℕ) → at < length slots → n ≤ length slots
+    → ((i : ℕ) → i < n → place (length slots) at i ≢ p) → window (set slots p value) at n ≡ window slots at n
+outside slots p value at zero a b other = refl
+outside slots p value at (suc n) a b other =
+    let l = length slots in
+    let long = length-set slots p value in
+    let here : place l at 0 ≡ at = grind_qf in
+    let first = get_or-set-ne slots p at value none (λ is. other 0 omega (here ∙ sym is)) in
+    let rest = outside slots p value (after l at) n (stays_in l at a) omega (λ i less is. other (suc i) omega (sym (steps_on l at i a omega) ∙ is)) in
+    rw (long, first) (ap (front (get_or slots at none)) rest)
+
+front_length : {T : Type 0} (value : Option T) (rest : List T) → length (front value rest) ≤ suc (length rest)
+front_length none rest = omega
+front_length (some _) rest = omega
+
+pub at_most : {T : Type 0} (slots : List (Option T)) (at n : ℕ) → length (window slots at n) ≤ n
+at_most slots at zero = omega
+at_most slots at (suc n) = omega (at_most slots (after (length slots) at) n, front_length (get_or slots at none) (window slots (after (length slots) at) n))
+
+-- If as many values are here as slots are in use, each of these has one.
+pub first_some : {T : Type 0} (value : Option T) (rest : List T) (n : ℕ) → length rest ≤ n → length (front value rest) ≡ suc n → (it : T) × (value ≡ some it) × (length rest ≡ n)
+first_some none rest n short full = absurd (omega only (short, full))
+first_some (some it) rest n short full = (it, refl, omega only full)
+
+pub nth : {T : Type 0} (slots : List (Option T)) (at n i : ℕ) → at < length slots → n ≤ length slots → length (window slots at n) ≡ n → i < n
+    → (value : T) × (get_or slots (place (length slots) at i) none ≡ some value) × (get_elem? (window slots at n) i ≡ some value)
+nth slots at zero i a b full less = absurd omega
+nth slots at (suc n) zero a b full less =
+    let l = length slots in
+    let rest = window slots (after l at) n in
+    let (it, is, whole) = first_some (get_or slots at none) rest n (at_most slots (after l at) n) full in
+    let here : place l at 0 ≡ at = grind_qf in
+    (it, ap (λ p. get_or slots p none) here ∙ is, ap (λ v. get_elem? (front v rest) 0) is)
+nth slots at (suc n) (suc i) a b full less =
+    let l = length slots in
+    let rest = window slots (after l at) n in
+    let (it, is, whole) = first_some (get_or slots at none) rest n (at_most slots (after l at) n) full in
+    let (value, one, two) = nth slots (after l at) n i (stays_in l at a) omega whole omega in
+    (value, ap (λ p. get_or slots p none) (sym (steps_on l at i a omega)) ∙ one, ap (λ v. get_elem? (front v rest) (suc i)) is ∙ two)
+
+-- Writing a slot in use writes that value.
+pub inside : {T : Type 0} (slots : List (Option T)) (value : T) (at n i : ℕ) → at < length slots → n ≤ length slots → length (window slots at n) ≡ n → i < n
+    → window (set slots (place (length slots) at i) (some value)) at n ≡ set (window slots at n) i value
+inside slots value at zero i a b full less = absurd omega
+inside slots value at (suc n) zero a b full less =
+    let l = length slots in
+    let rest = window slots (after l at) n in
+    let (it, is, whole) = first_some (get_or slots at none) rest n (at_most slots (after l at) n) full in
+    let here : place l at 0 ≡ at = grind_qf in
+    let first = get_or-set_same slots at (some value) none a in
+    let others = outside slots at (some value) (after l at) n (stays_in l at a) omega
+        (λ i less is. absurd (omega only (apart l at (suc i) 0 a omega omega (sym (steps_on l at i a omega) ∙ is ∙ sym here)))) in
+    rw (here, length-set slots at (some value), first, is) (ap (λ r. value ∷ r) others)
+inside slots value at (suc n) (suc i) a b full less =
+    let l = length slots in
+    let rest = window slots (after l at) n in
+    let (it, is, whole) = first_some (get_or slots at none) rest n (at_most slots (after l at) n) full in
+    let p = place l at (suc i) in
+    let here : place l at 0 ≡ at = grind_qf in
+    let first = get_or-set-ne slots p at (some value) none (λ same. absurd (omega only (apart l at (suc i) 0 a omega omega (same ∙ sym here)))) in
+    let deeper = inside slots value (after l at) n i (stays_in l at a) omega whole omega in
+    let there = ap (λ q. window (set slots q (some value)) (after l at) n) (sym (steps_on l at i a omega)) ∙ deeper in
+    rw (length-set slots p (some value), first, is) (ap (λ r. it ∷ r) there)
+
+pub newest_off_more : {T : Type 0} (items : List T) (one : T) → newest_off (items ++ (one ∷ [])) ≡ items
+newest_off_more [] one = refl
+newest_off_more (a ∷ []) one = refl
+newest_off_more (a ∷ (b ∷ rest)) one = ap (λ r. a ∷ r) (newest_off_more (b ∷ rest) one)
+
+pub newest_more : {T : Type 0} (items : List T) (one : T) → newest (items ++ (one ∷ [])) ≡ some one
+newest_more [] one = refl
+newest_more (a ∷ []) one = refl
+newest_more (a ∷ (b ∷ rest)) one = newest_more (b ∷ rest) one
+
+-- ---- What each change of a buffer makes of its values
+
+pub starts : (l head : ℕ) → 0 < l → (head < l) ⊎ (head ≡ 0) → head < l
+starts l head some_room (inl fine) = fine
+starts l head some_room (inr is) = omega only (some_room, is)
+
+pub push_shape : {T : Type 0} (slots : List (Option T)) (head len : ℕ) (value : T) → Round slots head len → len < length slots
+    → let after_it = set slots (place (length slots) head len) (some value) in
+      Round after_it head (suc len) × (window after_it head (suc len) ≡ window slots head len ++ (value ∷ []))
+push_shape slots head len value (fits, there, full) room =
+    let l = length slots in
+    let p = place l head len in
+    let start = starts l head omega there in
+    let long = length-set slots p (some value) in
+    let ends = last (set slots p (some value)) head len (rw long start) (rw long room) in
+    let others = outside slots p (some value) head len start fits (λ i less is. absurd (omega only (apart l head i len start omega room is, less))) in
+    let new = get_or-set_same slots p (some value) none (lands l head len start fits) in
+    let shape : window (set slots p (some value)) head (suc len) ≡ window slots head len ++ (value ∷ []) =
+        ends ∙ rw (long, others, new) refl in
+    ((rw long room, rw long there, ap length shape ∙ length-append (window slots head len) (value ∷ []) ∙ omega only full), shape)
+
+pub pop_shape : {T : Type 0} (slots : List (Option T)) (head n : ℕ) → Round slots head (suc n)
+    → (value : T) × (get_or slots head none ≡ some value) × Round (set slots head none) (after (length slots) head) n
+      × (window slots head (suc n) ≡ value ∷ window (set slots head none) (after (length slots) head) n)
+pop_shape slots head n (fits, there, full) =
+    let l = length slots in
+    let start = starts l head omega there in
+    let next = after l head in
+    let long = length-set slots head none in
+    let here : place l head 0 ≡ head = grind_qf in
+    let (value, is, whole) = first_some (get_or slots head none) (window slots next n) n (at_most slots next n) full in
+    let others = outside slots head none next n (stays_in l head start) omega
+        (λ i less is. absurd (omega only (apart l head (suc i) 0 start omega omega (sym (steps_on l head i start omega) ∙ is ∙ sym here)))) in
+    (value, is, (omega only (long, fits), inl (rw long (stays_in l head start)), ap length others ∙ whole), ap (λ v. front v (window slots next n)) is ∙ ap (λ r. value ∷ r) (sym others))
+
+pub first_shape : {T : Type 0} (slots : List (Option T)) (head len at : ℕ) (value : T) → Round slots head len → len < length slots → at < length slots → after (length slots) at ≡ head
+    → let after_it = set slots at (some value) in Round after_it at (suc len) × (window after_it at (suc len) ≡ value ∷ window slots head len)
+first_shape slots head len at value (fits, there, full) room start next =
+    let l = length slots in
+    let long = length-set slots at (some value) in
+    let here : place l at 0 ≡ at = grind_qf in
+    let new = get_or-set_same slots at (some value) none start in
+    let others = outside slots at (some value) (after l at) len (stays_in l at start) fits
+        (λ i less is. absurd (omega only (apart l at (suc i) 0 start omega omega (sym (steps_on l at i start omega) ∙ is ∙ sym here)))) in
+    let shape : window (set slots at (some value)) at (suc len) ≡ value ∷ window slots head len =
+        rw (long, new) (ap (λ r. value ∷ r) (others ∙ ap (λ h. window slots h len) next)) in
+    ((rw long room, inl (rw long start), ap length shape ∙ ap suc full), shape)
+
+pub last_shape : {T : Type 0} (slots : List (Option T)) (head n : ℕ) → Round slots head (suc n)
+    → let p = place (length slots) head n in
+      (value : T) × (get_or slots p none ≡ some value) × Round (set slots p none) head n × (window slots head (suc n) ≡ window (set slots p none) head n ++ (value ∷ []))
+last_shape slots head n (fits, there, full) =
+    let l = length slots in
+    let p = place l head n in
+    let start = starts l head omega there in
+    let long = length-set slots p none in
+    let (value, is, _) = nth slots head (suc n) n start fits full omega in
+    let others = outside slots p none head n start omega (λ i less is. absurd (omega only (apart l head i n start omega omega is, less))) in
+    let shape : window slots head (suc n) ≡ window (set slots p none) head n ++ (value ∷ []) = last slots head n start omega ∙ rw (is, others) refl in
+    let count = ap length shape ∙ length-append (window (set slots p none) head n) (value ∷ []) in
+    (value, is, (omega only (long, fits), rw long there, omega only (count, full)), shape)
+
+pub set_shape : {T : Type 0} (slots : List (Option T)) (head len i : ℕ) (value : T) → Round slots head len → i < len
+    → let after_it = set slots (place (length slots) head i) (some value) in
+      Round after_it head len × (window after_it head len ≡ set (window slots head len) i value)
+set_shape slots head len i value (fits, there, full) less =
+    let l = length slots in
+    let p = place l head i in
+    let start = starts l head omega there in
+    let long = length-set slots p (some value) in
+    let shape = inside slots value head len i start fits full less in
+    ((omega only (long, fits), rw long there, ap length shape ∙ length-set (window slots head len) i value ∙ full), shape)

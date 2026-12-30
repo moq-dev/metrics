@@ -1,18 +1,33 @@
 -- The sums that follow from the steps of a batch, and how steps follow each other.
+from Rattle.metrics_ring.crate.proofs.Lend use set_same, lent_one
+from native.List use get_elem?, set
+from RattleGenerated.Prelude use ThisTarget, Ok
+mod Story ⦃this_target : ThisTarget⦄ where
+from Rattle.metrics_ring.types use identity-Identity, series-StreamKind
+from Rattle.metrics_ring.specs.Identity use Serves, Suits
+from Rattle.metrics_ring.specs.Ledger use Places, told_at
+from Rattle.metrics_ring.specs.Names use tell_of, Text
+from Rattle.metrics_ring.crate.proofs.Filed use some_same
+from Rattle.metrics_ring.crate.needs use
+    table-take_point-returns-goal, table-take_point-returns-in_err-point-goal
+from Prim.Native.Nat use ◌<◌
 from RattleGenerated.Prelude use
     Bool, List, None, Option, Some, [], cond, false, inl, inr, min, refl, true, ℕ, ◌+◌, ◌-◌, ◌++◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌, ◌≢◌
 from Prim.Native.Nat use suc, zero
 from native.Bool use eqb, eqb-eq-true_iff
 from Rattle.metrics_ring.crate.proofs.Slab use put_total, same_total
-from Rattle.metrics_ring.crate.proofs.Theory use balances_calm, balances_trans, calm_refl, calm_trans
-from Rattle.metrics_ring.specs.Ledger use Balances, Calm, cell, Changes, Choice, found_at, is_id, live, mass, Ring, Taken, Tables
-from Rattle.metrics_ring.specs.Series use Counts, cumulative, SameRow, Series, whole
+from Rattle.metrics_ring.crate.proofs.Chain use recalls_trans
+from Rattle.metrics_ring.crate.proofs.Theory use balances_calm, balances_trans, calm_refl, calm_trans, found_here
+from Rattle.metrics_ring.specs.Ledger use Balances, Calm, cell, Changes, Choice, found_at, Framed, is_id, live, mass, Part, Ring, SameNames, tag_of, teller, told
+from Rattle.metrics_ring.specs.Names use Prefixes, tell, tell_of, Told
+from Rattle.metrics_ring.specs.Symbols use Pool
+from Rattle.metrics_ring.specs.Series use Counts, cumulative, SameRow, Series, stream_kind, whole
 from Rattle.metrics_ring.specs.Slab use at, Put, total, weigh
-from Rattle.metrics_ring.specs.Story use Applies, Starts, blank, bump, came, Commits, folds, From, Gone, is_over, most, Same, Step, stores, Story, Takes
+from Rattle.metrics_ring.specs.Story use Applies, Fitting, Starts, blank, bump, came, Commits, folds, From, Gone, is_over, most, Recalled, Same, Step, stores, Story, Takes, Unburied, Spot, Before, Apart, Once, Own, IsAt, Taking, Turns, next_of, stream_tag
 use Rattle.metrics_ring.types as types
 from Rattle.metrics_ring.types use series-SeriesId, series-StreamKind, slab-Entry, source-CommitSummary, journal-Op
-from Rattle.metrics_wire.types use model-SamplePoint
-from Rattle.metrics_wire.specs use counted_point, start_point
+from Rattle.metrics_wire.types use model-SamplePoint, model-SeriesGroup, model-Label
+from Rattle.metrics_wire.specs use counted_point, start_point, point_at
 from std.Path use ap, subst, sym, ◌∙◌
 
 counts_rise : (kind : series-StreamKind) (is_new : Bool) (n : ℕ) (old new : Series) → Counts (types.tables-Change.Sample kind is_new) n old new → whole old.state.total ≤ whole new.state.total
@@ -27,18 +42,11 @@ counts_rise kind is_new n old new counts = go (cumulative kind) counts.1
     go true (_, _, _, least) = least
     go false exact = omega (exact)
 
--- One slot has a series with a higher total, and no other slot changed.
-one_more : (pick : Series → Bool) (i : ℕ) (was now : Series) (old new : List (slab-Entry Series)) → at old i ≡ Some was
-    → ((j : ℕ) → at new j ≡ cond (eqb i j) (Some now) (at old j)) → pick now ≡ pick was → whole was.state.total ≤ whole now.state.total
-    → total (mass pick) new ≡ total (mass pick) old + cond (pick was) (whole now.state.total - whole was.state.total) 0
-one_more pick i was now old new here cells same rise =
-    let put : Put i (Some now) old new =
-        ( cells i ∙ ap (λ is. cond is (Some now) (at old i)) ((eqb-eq-true_iff i i).1 refl)
-        , λ j other. cells j ∙ ap (λ is. cond is (Some now) (at old j)) (apart j other) ) in
-    let sum = put_total (mass pick) i (Some now) old new put in
-    let before : weigh (mass pick) (at old i) ≡ mass pick was = ap (weigh (mass pick)) here in
-    let after : mass pick now ≡ cond (pick was) (whole now.state.total) 0 = ap (λ is. cond is (whole now.state.total) 0) same in
-    go (pick was) refl sum before after
+-- Only this slot has another series.
+pub put_of : (i : ℕ) (now : Series) (old new : List (slab-Entry Series)) → ((j : ℕ) → at new j ≡ cond (eqb i j) (Some now) (at old j)) → Put i (Some now) old new
+put_of i now old new cells =
+    ( cells i ∙ ap (λ is. cond is (Some now) (at old i)) ((eqb-eq-true_iff i i).1 refl)
+    , λ j other. cells j ∙ ap (λ is. cond is (Some now) (at old j)) (apart j other) )
   where
     apart : (j : ℕ) → j ≢ i → eqb i j ≡ false
     apart j other = go-2 (eqb i j) refl
@@ -46,39 +54,89 @@ one_more pick i was now old new here cells same rise =
         go-2 : (is : Bool) → eqb i j ≡ is → is ≡ false
         go-2 true is = absurd (other (sym ((eqb-eq-true_iff i j).0 is)))
         go-2 false _ = refl
-    go : (is : Bool) → pick was ≡ is → total (mass pick) new + weigh (mass pick) (at old i) ≡ total (mass pick) old + mass pick now
-        → weigh (mass pick) (at old i) ≡ mass pick was → mass pick now ≡ cond (pick was) (whole now.state.total) 0
-        → total (mass pick) new ≡ total (mass pick) old + cond (pick was) (whole now.state.total - whole was.state.total) 0
-    go true is sum before after =
-        rw (is) (omega (sum, before, after ∙ ap (λ is. cond is (whole now.state.total) 0) is, ap (λ is. cond is (whole was.state.total) 0) is, rise))
-    go false is sum before after =
-        rw (is) (omega (sum, before, after ∙ ap (λ is. cond is (whole now.state.total) 0) is, ap (λ is. cond is (whole was.state.total) 0) is))
+
+-- One slot has a series with a higher total, and no other slot changed.
+one_more : (say : Series → Told) (pick : Choice) (i : ℕ) (was now : Series) (old new : List (slab-Entry Series)) → at old i ≡ Some was
+    → ((j : ℕ) → at new j ≡ cond (eqb i j) (Some now) (at old j)) → say now ≡ say was → whole was.state.total ≤ whole now.state.total
+    → total (mass say pick) new ≡ total (mass say pick) old + cond (pick (say was)) (whole now.state.total - whole was.state.total) 0
+one_more say pick i was now old new here cells same rise =
+    let all = put_total (mass say pick) i (Some now) old new (put_of i now old new cells) in
+    let before : weigh (mass say pick) (at old i) ≡ mass say pick was = ap (weigh (mass say pick)) here in
+    let after : mass say pick now ≡ cond (pick (say was)) (whole now.state.total) 0 = ap (λ it. cond (pick it) (whole now.state.total) 0) same in
+    go (pick (say was)) refl all before after
+  where
+    go : (is : Bool) → pick (say was) ≡ is → total (mass say pick) new + weigh (mass say pick) (at old i) ≡ total (mass say pick) old + mass say pick now
+        → weigh (mass say pick) (at old i) ≡ mass say pick was → mass say pick now ≡ cond (pick (say was)) (whole now.state.total) 0
+        → total (mass say pick) new ≡ total (mass say pick) old + cond (pick (say was)) (whole now.state.total - whole was.state.total) 0
+    go true is all before after =
+        rw (is) (omega (all, before, after ∙ ap (λ is. cond is (whole now.state.total) 0) is, ap (λ is. cond is (whole was.state.total) 0) is, rise))
+    go false is all before after =
+        rw (is) (omega (all, before, after ∙ ap (λ is. cond is (whole now.state.total) 0) is, ap (λ is. cond is (whole was.state.total) 0) is))
+
+-- Measures that agree on all that is there have the same sum.
+pub total_agree : (f g : Series → ℕ) (list : List (slab-Entry Series)) → ((i : ℕ) (one : Series) → at list i ≡ Some one → g one ≡ f one) → total g list ≡ total f list
+total_agree f g [] _ = refl
+total_agree f g (entry ∷ list) same = omega (first entry.value (same zero), total_agree f g list (λ i. same (suc i)))
+  where
+    first : (one : Option Series) → ((it : Series) → one ≡ Some it → g it ≡ f it) → weigh g one ≡ weigh f one
+    first None _ = refl
+    first (Some one) same = same one refl
+
+-- Series that are told the same weigh the same.
+renamed : (say say-2 : Series → Told) (pick : Choice) (list : List (slab-Entry Series)) → ((i : ℕ) (one : Series) → at list i ≡ Some one → say-2 one ≡ say one)
+    → total (mass say-2 pick) list ≡ total (mass say pick) list
+renamed say say-2 pick list same = total_agree (mass say pick) (mass say-2 pick) list (λ i one is. ap (λ it. cond (pick it) (whole one.state.total) 0) (same i one is))
+
+pub row_told : (prefixes : Prefixes) (pool : Pool) (one two : Series) → SameRow one two → tell prefixes pool two ≡ tell prefixes pool one
+row_told prefixes pool one two row = grind (row)
+
+-- Every series that is here after a step is told as before it.
+pub told_after : (step : Step) → Takes step → (over : Bool) (i : ℕ) (one : Series) → cell over i step.after.tables ≡ Some one → teller step.after one ≡ teller step.before one
+told_after step (found, cells, row, _, _, _, names, _) over i one is =
+    let new : tell_of step.after.tables.prefixes step.after.symbols (Some one) ≡ told over i step.before = ap (tell_of step.after.tables.prefixes step.after.symbols) (sym is) ∙ names over i in
+    some_same (teller step.after one) (teller step.before one) (new ∙ which (is_id step.id over i) refl)
+  where
+    say : Series → Told
+    say = teller step.before
+    which : (here : Bool) → is_id step.id over i ≡ here → told over i step.before ≡ Some (say one)
+    which true here =
+        let now : one ≡ step.now = some_same one step.now (sym is ∙ cells over i ∙ ap (λ b. cond b (Some step.now) (cell over i step.before.tables)) here) in
+        ap (tell_of step.before.tables.prefixes step.before.symbols) (found_here step.id over i step.before.tables step.was here found)
+          ∙ ap Some (sym (row_told step.before.tables.prefixes step.before.symbols step.was step.now row) ∙ ap say (sym now))
+    which false other =
+        ap (tell_of step.before.tables.prefixes step.before.symbols) (sym (ap (λ b. cond b (Some step.now) (cell over i step.before.tables)) other) ∙ sym (cells over i) ∙ is)
 
 -- A step adds what its sample added, and nothing goes.
 takes_balances : (step : Step) → Takes step → Balances step.before step.after [] (came (step ∷ []))
-takes_balances step (found, cells, row, counts, starts) choice = go step.id found cells
+takes_balances step takes pick =
+    let (found, cells, row, counts, _, _, names, _) = takes in
+    let exact = renamed (teller step.before) (teller step.after) pick step.after.tables.exact.entries (told_after step takes false) in
+    let overflow = renamed (teller step.before) (teller step.after) pick step.after.tables.overflow.entries (told_after step takes true) in
+    go step.id found cells exact overflow
   where
-    pick : Series → Bool
-    pick = choice.0
+    say : Series → Told
+    say = teller step.before
     rise : whole step.was.state.total ≤ whole step.now.state.total
-    rise = counts_rise step.kind step.is_new _ step.was step.now counts
-    same : choice.0 step.now ≡ choice.0 step.was
-    same = choice.1 step.was step.now row
-    go : (id : series-SeriesId) → found_at id step.before ≡ Some step.was
-        → ((over : Bool) (i : ℕ) → cell over i step.after ≡ cond (is_id id over i) (Some step.now) (cell over i step.before))
-        → live choice.0 step.after + 0 ≡ live choice.0 step.before
-            + (cond (choice.0 step.was) (whole step.now.state.total - whole step.was.state.total) 0 + 0)
-    go (types.series-SeriesId.Exact slot) found cells =
-        omega ( one_more choice.0 slot.index step.was step.now step.before.exact.entries step.after.exact.entries found (cells false) same rise
-              , same_total (mass choice.0) step.before.overflow.entries step.after.overflow.entries (cells true))
-    go (types.series-SeriesId.Overflow slot) found cells =
-        omega ( one_more choice.0 slot.index step.was step.now step.before.overflow.entries step.after.overflow.entries found (cells true) same rise
-              , same_total (mass choice.0) step.before.exact.entries step.after.exact.entries (cells false))
+    rise = counts_rise step.kind step.is_new _ step.was step.now takes.3.0
+    same : say step.now ≡ say step.was
+    same = row_told step.before.tables.prefixes step.before.symbols step.was step.now takes.2
+    go : (id : series-SeriesId) → found_at id step.before.tables ≡ Some step.was
+        → ((over : Bool) (i : ℕ) → cell over i step.after.tables ≡ cond (is_id id over i) (Some step.now) (cell over i step.before.tables))
+        → total (mass (teller step.after) pick) step.after.tables.exact.entries ≡ total (mass say pick) step.after.tables.exact.entries
+        → total (mass (teller step.after) pick) step.after.tables.overflow.entries ≡ total (mass say pick) step.after.tables.overflow.entries
+        → live pick step.after + 0 ≡ live pick step.before
+            + (cond (pick (say step.was)) (whole step.now.state.total - whole step.was.state.total) 0 + 0)
+    go (types.series-SeriesId.Exact slot) found cells exact overflow =
+        omega ( one_more say pick slot.index step.was step.now step.before.tables.exact.entries step.after.tables.exact.entries found (cells false) same rise
+              , same_total (mass say pick) step.before.tables.overflow.entries step.after.tables.overflow.entries (cells true), exact, overflow)
+    go (types.series-SeriesId.Overflow slot) found cells exact overflow =
+        omega ( one_more say pick slot.index step.was step.now step.before.tables.overflow.entries step.after.tables.overflow.entries found (cells true) same rise
+              , same_total (mass say pick) step.before.tables.exact.entries step.after.tables.exact.entries (cells false), exact, overflow)
 
 -- What the series have after a batch, and what the evicted ones had, is what the series had before and what the accepted samples added.
-pub conserves : (old : Tables) (steps : List Step) (new : Tables) → Story old steps new → (gone : List Series) × Gone old steps gone × Balances old new gone (came steps)
-conserves old [] new calm = balances_calm old new calm
-conserves old (step ∷ rest) new (calm, takes, story) =
+pub conserves : (old : Ring) (steps : List Step) (new : Ring) → Story old steps new → (gone : List Part) × Gone old steps gone × Balances old new gone (came steps)
+conserves old [] new (calm, _) = balances_calm old new calm
+conserves old (step ∷ rest) new (calm, _, takes, story) =
     let (one, from, first) = balances_calm old step.before calm in
     let (two, gone, last) = conserves step.after rest new story in
     ( one ++ two, (one, two, refl, from, gone)
@@ -87,17 +145,21 @@ conserves old (step ∷ rest) new (calm, takes, story) =
 
 -- ---- One step after the other
 
-pub story_calm : (old : Tables) (steps : List Step) (two new : Tables) → Story old steps two → Calm two new → Story old steps new
-story_calm old [] two new story calm = calm_trans old two new story calm
-story_calm old (step ∷ rest) two new (first, takes, story) calm = (first, takes, story_calm step.after rest two new story calm)
+recalled_trans : (one two three : Ring) → Recalled one two → Recalled two three → Recalled one three
+recalled_trans one two three = recalls_trans one.forgotten_ms one.tombstones two.forgotten_ms two.tombstones three.forgotten_ms three.tombstones
 
-calm_story : (old two : Tables) (steps : List Step) (new : Tables) → Calm old two → Story two steps new → Story old steps new
-calm_story old two [] new calm story = calm_trans old two new calm story
-calm_story old two (step ∷ rest) new calm (first, takes, story) = (calm_trans old two step.before calm first, takes, story)
+pub story_calm : (old : Ring) (steps : List Step) (two new : Ring) → Story old steps two → Calm two new → Recalled two new → Story old steps new
+story_calm old [] two new (story, recall) calm recall-2 = (calm_trans old two new story calm, recalled_trans old two new recall recall-2)
+story_calm old (step ∷ rest) two new (first, recall, takes, story) calm recall-2 = (first, recall, takes, story_calm step.after rest two new story calm recall-2)
 
-pub story_append : (old : Tables) (steps : List Step) (two : Tables) (more : List Step) (new : Tables) → Story old steps two → Story two more new → Story old (steps ++ more) new
-story_append old [] two more new calm story = calm_story old two more new calm story
-story_append old (step ∷ rest) two more new (first, takes, story) last = (first, takes, story_append step.after rest two more new story last)
+calm_story : (old two : Ring) (steps : List Step) (new : Ring) → Calm old two → Recalled old two → Story two steps new → Story old steps new
+calm_story old two [] new calm recall (story, recall-2) = (calm_trans old two new calm story, recalled_trans old two new recall recall-2)
+calm_story old two (step ∷ rest) new calm recall (first, recall-2, takes, story) =
+    (calm_trans old two step.before calm first, recalled_trans old two step.before recall recall-2, takes, story)
+
+pub story_append : (old : Ring) (steps : List Step) (two : Ring) (more : List Step) (new : Ring) → Story old steps two → Story two more new → Story old (steps ++ more) new
+story_append old [] two more new (calm, recall) story = calm_story old two more new calm recall story
+story_append old (step ∷ rest) two more new (first, recall, takes, story) last = (first, recall, takes, story_append step.after rest two more new story last)
 
 folds_append : (one two : List Step) → folds (one ++ two) ≡ folds one + folds two
 folds_append [] two = omega (refl {a = folds two})
@@ -107,22 +169,69 @@ stores_append : (one two : List Step) → stores (one ++ two) ≡ stores one + s
 stores_append [] two = omega (refl {a = stores two})
 stores_append (step ∷ one) two = omega (stores_append one two)
 
-pub commits_start : (tables : Tables) (summary : source-CommitSummary) → summary.stored ≤ most → summary.folded ≤ most → Commits tables tables summary summary
-commits_start tables summary stored folded = ([], 0, calm_refl tables, omega (folded), omega (stored))
+-- ---- Which samples were taken
 
-pub commits_calm : (old two new : Tables) (start mid end : source-CommitSummary) → Commits old two start mid → Calm two new → Same mid end → Commits old new start end
-commits_calm old two new start mid end (steps, ends, story, folded, stored) calm same =
-    (steps, ends, story_calm old steps two new story calm, same.1 ∙ folded, same.0 ∙ stored)
+before_more : (next next-2 : ℕ → ℕ) (spots : List Spot) → ((i : ℕ) → next i ≤ next-2 i) → Before next spots → Before next-2 spots
+before_more next next-2 [] more before = tt
+before_more next next-2 ((g, p) ∷ rest) more (here, before) = (omega (here, more g), before_more next next-2 rest more before)
 
-pub commits_applies : (point : model-SamplePoint) (old two new : Tables) (start mid end : source-CommitSummary)
-    → Commits old two start mid → Applies point two new mid end → Commits old new start end
-commits_applies point old two new start mid end (steps, ends, story, folded, stored) (inl (calm, same, inl same-2)) =
-    (steps, ends, story_calm old steps two new story calm, same ∙ folded, same-2 ∙ stored)
-commits_applies point old two new start mid end (steps, ends, story, folded, stored) (inl (calm, same, inr (_, more))) =
-    (steps, suc ends, story_calm old steps two new story calm, same ∙ folded, omega (more, stored))
-commits_applies point old two new start mid end (steps, ends, story, folded, stored) (inr (step, _, last, stored-2, folded-2)) =
-    ( steps ++ (step ∷ []), ends, story_append old steps two (step ∷ []) new story last
-    , folded_is (is_over step.id) refl, stored_is (is_over step.id) refl)
+before_append : (next : ℕ → ℕ) (spots : List Spot) (g p : ℕ) → Before next spots → p < next g → Before next (spots ++ ((g, p) ∷ []))
+before_append next [] g p before here = (here, tt)
+before_append next (_ ∷ rest) g p (first, before) here = (first, before_append next rest g p before here)
+
+apart_append : (one : Spot) (spots : List Spot) (two : Spot) → Apart one spots → (one ≡ two → ⊥) → Apart one (spots ++ (two ∷ []))
+apart_append one [] two apart other = (other, tt)
+apart_append one (_ ∷ rest) two (first, apart) other = (first, apart_append one rest two apart other)
+
+once_append : (next : ℕ → ℕ) (spots : List Spot) (g p : ℕ) → Before next spots → next g ≤ p → Once spots → Once (spots ++ ((g, p) ∷ []))
+once_append next [] g p before fresh once = (tt, tt)
+once_append next ((h, q) ∷ rest) g p (first, before) fresh (apart, once) =
+    ( apart_append (h, q) rest (g, p) apart (λ same. omega (first, fresh, ap next (ap (λ (spot : Spot). spot.0) same), ap (λ (spot : Spot). spot.1) same))
+    , once_append next rest g p before fresh once )
+
+own_append : (groups : List model-SeriesGroup) (verified : List model-Label) (spots : List Spot) (steps : List Step) (spot : Spot) (step : Step)
+    → Own groups verified spots steps → IsAt groups verified spot step → Own groups verified (spots ++ (spot ∷ [])) (steps ++ (step ∷ []))
+own_append groups verified [] [] spot step own here = (here, tt)
+own_append groups verified (_ ∷ spots) (_ ∷ steps) spot step (first, own) here = (first, own_append groups verified spots steps spot step own here)
+own_append groups verified [] (_ ∷ _) spot step own here = absurd own
+own_append groups verified (_ ∷ _) [] spot step own here = absurd own
+
+pub taking_start : (groups : List model-SeriesGroup) (verified : List model-Label) (next : ℕ → ℕ) (ring : Ring) (summary : source-CommitSummary) → summary.stored ≤ most → summary.folded ≤ most
+    → Taking groups verified next ring ring summary summary
+taking_start groups verified next ring summary stored folded = ([], [], 0, tt, ((calm_refl ring, inl (refl, refl)), tt, tt, omega (folded), omega (stored)))
+
+pub taking_calm : (groups : List model-SeriesGroup) (verified : List model-Label) (next next-2 : ℕ → ℕ) (old two new : Ring) (start mid end : source-CommitSummary)
+    → Taking groups verified next old two start mid → Calm two new → Recalled two new → Same mid end → ((i : ℕ) → next i ≤ next-2 i) → Taking groups verified next-2 old new start end
+taking_calm groups verified next next-2 old two new start mid end (steps, spots, ends, before, (story, own, once, folded, stored)) calm recall same more =
+    (steps, spots, ends, before_more next next-2 spots more before, (story_calm old steps two new story calm recall, own, once, same.1 ∙ folded, same.0 ∙ stored))
+
+pub taking_done : (groups : List model-SeriesGroup) (verified : List model-Label) (next : ℕ → ℕ) (old new : Ring) (start end : source-CommitSummary)
+    → Taking groups verified next old new start end → Commits groups verified old new start end
+taking_done groups verified next old new start end (steps, spots, ends, _, did) = (steps, spots, ends, did)
+
+pub commits_calm : (groups : List model-SeriesGroup) (verified : List model-Label) (old two new : Ring) (start mid end : source-CommitSummary)
+    → Commits groups verified old two start mid → Calm two new → Recalled two new → Same mid end → Commits groups verified old new start end
+commits_calm groups verified old two new start mid end (steps, spots, ends, (story, own, once, folded, stored)) calm recall same =
+    (steps, spots, ends, (story_calm old steps two new story calm recall, own, once, same.1 ∙ folded, same.0 ∙ stored))
+
+pub commits_after : (groups : List model-SeriesGroup) (verified : List model-Label) (old two new : Ring) (start end : source-CommitSummary)
+    → Calm old two → Recalled old two → Commits groups verified two new start end → Commits groups verified old new start end
+commits_after groups verified old two new start end calm recall (steps, spots, ends, (story, own, once, folded, stored)) =
+    (steps, spots, ends, (calm_story old two steps new calm recall story, own, once, folded, stored))
+
+-- The next sample of a group was applied. Nothing took it before, since all that was taken of the group is before it.
+pub taking_applies : (groups : List model-SeriesGroup) (verified : List model-Label) (next next-2 : ℕ → ℕ) (g p : ℕ) (group : model-SeriesGroup) (point : model-SamplePoint) (old two new : Ring) (start mid end : source-CommitSummary)
+    → Taking groups verified next old two start mid → Framed two new → Applies group verified point two new mid end
+    → get_elem? groups g ≡ Some group → point_at group.points p ≡ Some point → next g ≤ p → p < next-2 g → ((i : ℕ) → next i ≤ next-2 i)
+    → Taking groups verified next-2 old new start end
+taking_applies groups verified next next-2 g p group point old two new start mid end (steps, spots, ends, before, (story, own, once, folded, stored)) framed (inl (calm, same, inl same-2)) is_group is_point fresh taken more =
+    (steps, spots, ends, before_more next next-2 spots more before, (story_calm old steps two new story calm framed.0.8, own, once, same ∙ folded, same-2 ∙ stored))
+taking_applies groups verified next next-2 g p group point old two new start mid end (steps, spots, ends, before, (story, own, once, folded, stored)) framed (inl (calm, same, inr (_, one_end))) is_group is_point fresh taken more =
+    (steps, spots, suc ends, before_more next next-2 spots more before, (story_calm old steps two new story calm framed.0.8, own, once, same ∙ folded, omega (one_end, stored)))
+taking_applies groups verified next next-2 g p group point old two new start mid end (steps, spots, ends, before, (story, own, once, folded, stored)) framed (inr (step, same, fits, last, stored-2, folded-2)) is_group is_point fresh taken more =
+    ( steps ++ (step ∷ []), spots ++ ((g, p) ∷ []), ends, before_append next-2 spots g p (before_more next next-2 spots more before) taken
+    , ( story_append old steps two (step ∷ []) new story last, own_append groups verified spots steps (g, p) step own (group, is_group, is_point ∙ ap Some (sym same), fits)
+      , once_append next spots g p before fresh once, folded_is (is_over step.id) refl, stored_is (is_over step.id) refl ) )
   where
     folded_is : (is : Bool) → is_over step.id ≡ is → end.folded ≡ min (start.folded + folds (steps ++ (step ∷ []))) most
     folded_is true is = omega (folded, folded-2 ∙ ap (λ is. cond is (bump mid.folded) mid.folded) is, folds_append steps (step ∷ []), ap {B = ℕ} (λ is. cond is 1 0) is)
@@ -132,23 +241,90 @@ commits_applies point old two new start mid end (steps, ends, story, folded, sto
     stored_is false is = omega (stored, stored-2 ∙ ap (λ is. cond is mid.stored (bump mid.stored)) is, stores_append steps (step ∷ []), ap {B = ℕ} (λ is. cond is 0 1) is)
 
 -- What `change` did is a step, if it went through.
-pub step_of : (id : series-SeriesId) (kind : series-StreamKind) (is_new : Bool) (point : model-SamplePoint) (forgotten : Option ℕ) (old new : Tables) (ops ops-2 : List journal-Op)
-    → Changes id (types.tables-Change.Sample kind is_new) (counted_point point) true old new ops ops-2 → (is_new ≡ true → Starts (start_point point) forgotten)
-    → (step : Step) × Takes step × (step.point ≡ point) × (step.forgotten ≡ forgotten) × (step.before ≡ old) × (step.after ≡ new) × (is_over step.id ≡ is_over id)
-step_of id kind is_new point forgotten old new ops ops-2 (_, inl (bad, _, _)) starts = absurd (grind (bad))
-step_of id kind is_new point forgotten old new ops ops-2 (_, inr (was, now, found, cells, (row, counts, _, _, _))) starts =
-    ( record { before = old; after = new; id = id; was = was; now = now; kind = kind; is_new = is_new; point = point; forgotten = forgotten }
-    , (found, cells, row, counts refl, starts), refl, refl, refl, refl, refl)
+pub step_of : (id : series-SeriesId) (kind : series-StreamKind) (is_new : Bool) (point : model-SamplePoint) (old new : Ring) (ops ops-2 : List journal-Op)
+    → Changes id old.batch (types.tables-Change.Sample kind is_new) point true old.tables new.tables ops ops-2 → SameNames old new → Framed old new
+    → ((was : Series) → found_at id old.tables ≡ Some was → (is_new ≡ true → Starts (start_point point) old.forgotten_ms × Unburied (stream_tag old was) old.tombstones)
+        × (Starts (start_point point) old.forgotten_ms → Unburied (stream_tag old was) old.tombstones → is_new ≡ true))
+    → (step : Step) × Takes step × (step.point ≡ point) × (step.before ≡ old) × (step.after ≡ new) × (step.id ≡ id) × (step.kind ≡ kind)
+step_of id kind is_new point old new ops ops-2 (_, inl (bad, _, _)) names frame starts = absurd (grind (bad))
+step_of id kind is_new point old new ops ops-2 (_, inr (was, now, found, cells, (row, counts, _, _, _))) names frame starts =
+    ( record { before = old; after = new; id = id; was = was; now = now; kind = kind; is_new = is_new; point = point }
+    , (found, cells, row, counts refl, (starts was found).0, (starts was found).1, names, frame.0.8), refl, refl, refl, refl, refl)
 
 -- A sample that was accepted, between what made room for it and what was noted about it.
-pub applied : (point : model-SamplePoint) (old before after new : Tables) (start end : source-CommitSummary) (is_folded : Bool)
-    → Calm old before → Calm after new
-    → ((step : Step) × Takes step × (step.point ≡ point) × (step.before ≡ before) × (step.after ≡ after) × (is_over step.id ≡ is_folded))
+pub applied : (group : model-SeriesGroup) (verified : List model-Label) (point : model-SamplePoint) (old before after new : Ring) (start end : source-CommitSummary) (is_folded : Bool)
+    → Calm old before → Framed old before → Calm after new → Framed after new
+    → ((step : Step) × Takes step × (step.point ≡ point) × (step.before ≡ before) × (step.after ≡ after) × (is_over step.id ≡ is_folded) × Fitting group verified step)
     → end.stored ≡ cond is_folded start.stored (bump start.stored) → end.folded ≡ cond is_folded (bump start.folded) start.folded
-    → Applies point old new start end
-applied point old before after new start end is_folded calm calm-2 (step, takes, is_point, is_before, is_after, is_over) stored folded =
-    inr ( step, is_point, (subst (Calm old) (sym is_before) calm, takes, subst (λ tables. Calm tables new) (sym is_after) calm-2)
+    → Applies group verified point old new start end
+applied group verified point old before after new start end is_folded calm frame calm-2 frame-2 (step, takes, is_point, is_before, is_after, is_over, fits) stored folded =
+    inr ( step, is_point, fits
+        , ( subst (Calm old) (sym is_before) calm, subst (Recalled old) (sym is_before) frame.0.8, takes
+          , subst (λ ring. Calm ring new × Recalled ring new) (sym is_after) (calm-2, frame-2.0.8) )
         , stored ∙ ap (λ is. cond is start.stored (bump start.stored)) (sym is_over), folded ∙ ap (λ is. cond is (bump start.folded) start.folded) (sym is_over))
 
-pub commits_after : (old two new : Tables) (start end : source-CommitSummary) → Calm old two → Commits two new start end → Commits old new start end
-commits_after old two new start end calm (steps, ends, story, folded, stored) = (steps, ends, calm_story old two steps new calm story, folded, stored)
+pub turns_more : (taken : Option Spot) (old new : ℕ → ℕ) → Turns taken old new → (i : ℕ) → old i ≤ new i
+turns_more None old new same i = omega (same i)
+turns_more (Some (g, p)) old new (here, turns) i = go (eqb g i) refl
+  where
+    go : (is : Bool) → eqb g i ≡ is → old i ≤ new i
+    go true is = omega (here, turns i, ap (λ b. cond b (p + 1) (old i)) is, ap old ((eqb-eq-true_iff g i).0 is))
+    go false is = omega (turns i, ap (λ b. cond b (p + 1) (old i)) is)
+
+pub turns_same : (old new : List types.table-Cursor) (i : ℕ) (was now : types.table-Cursor) → get_elem? old i ≡ Some was → new ≡ set old i now → now ≡ was → Turns None (next_of old) (next_of new)
+turns_same old new i was now here sets same k = ap (λ all. next_of all k) (sets ∙ ap (set old i) same ∙ set_same old i was here)
+
+next_here : (all : List types.table-Cursor) (i : ℕ) (was now : types.table-Cursor) → get_elem? all i ≡ Some was → next_of (set all i now) i ≡ now.point
+next_here [] i was now bad = absurd (grind (bad))
+next_here (first ∷ rest) zero was now here = refl
+next_here (first ∷ rest) (suc i) was now here = next_here rest i was now here
+
+next_other : (all : List types.table-Cursor) (i k : ℕ) (now : types.table-Cursor) → (i ≡ k → ⊥) → next_of (set all i now) k ≡ next_of all k
+next_other [] i k now other = refl
+next_other (first ∷ rest) zero zero now other = absurd (other refl)
+next_other (first ∷ rest) zero (suc k) now other = refl
+next_other (first ∷ rest) (suc i) zero now other = refl
+next_other (first ∷ rest) (suc i) (suc k) now other = next_other rest i k now (λ same. other (ap suc same))
+
+next_set : (all : List types.table-Cursor) (i k : ℕ) (was now : types.table-Cursor) → get_elem? all i ≡ Some was → next_of (set all i now) k ≡ cond (eqb i k) now.point (next_of all k)
+next_set all i k was now here = go (eqb i k) refl
+  where
+    go : (is : Bool) → eqb i k ≡ is → next_of (set all i now) k ≡ cond (eqb i k) now.point (next_of all k)
+    go true is = subst (λ k. next_of (set all i now) k ≡ now.point) ((eqb-eq-true_iff i k).0 is) (next_here all i was now here) ∙ ap (λ b. cond b now.point (next_of all k)) (sym is)
+    go false is = next_other all i k now (λ same. absurd (grind (is, (eqb-eq-true_iff i k).1 same))) ∙ ap (λ b. cond b now.point (next_of all k)) (sym is)
+
+pub turns_one : (old new : List types.table-Cursor) (i p : ℕ) (was now : types.table-Cursor) → get_elem? old i ≡ Some was → new ≡ set old i now → was.point ≡ p → now.point ≡ p + 1
+    → Turns (Some (i, p)) (next_of old) (next_of new)
+turns_one old new i p was now here sets point more =
+    ( grind only (here, point), λ k. ap (λ all. next_of all k) sets ∙ next_set old i k was now here ∙ ap (λ n. cond (eqb i k) n (next_of old k)) more )
+
+pub table-take_point-returns-in_err-point {𝓁} : table-take_point-returns-in_err-point-goal {𝓁}
+table-take_point-returns-in_err-point known =
+    let lent = lent_one known.get_mut-cursor.result (record { old = known.args.cursors.old; new = known.borrow-get_mut.new }) known.loop-index.best known.in_ok-cursor-2.field-0 known.get_mut-cursor.ensures.value known.in_ok-cursor-2.is in
+    turns_same known.args.cursors.old known.args.cursors.new known.loop-index.best known.in_ok-cursor-2.field-0.old known.in_ok-cursor-2.field-0.new lent.0 (known.end-cursors ∙ lent.1) known.end-cursor
+
+pub table-take_point-returns {𝓁} : table-take_point-returns-goal {𝓁}
+table-take_point-returns known =
+    let lent = lent_one known.get_mut-cursor.result (record { old = known.args.cursors.old; new = known.borrow-get_mut.new }) known.loop-index.best known.in_ok-cursor-2.field-0 known.get_mut-cursor.ensures.value known.in_ok-cursor-2.is in
+    turns_one known.args.cursors.old known.args.cursors.new known.loop-index.best known.in_ok-cursor-2.field-0.old.point known.in_ok-cursor-2.field-0.old known.in_ok-cursor-2.field-0.new lent.0 (known.end-cursors ∙ lent.1) refl
+        (grind (known.end-cursor, known.checked_add-point.ensures.value, known.in_ok-point.is))
+
+serves_suits : (scope name : Text) (kind : series-StreamKind) (peer verified : List model-Label) (identity : identity-Identity) (told : Told)
+    → identity.scope.now ≡ scope → identity.name.now ≡ name → identity.kind ≡ kind → identity.class ≡ types.identity-SeriesClass.Exact → identity.labels.peer.now ≡ peer
+    → identity.labels.verified.now ≡ verified → identity.plan.now ≡ [] → Serves identity told → Suits scope name kind peer verified told
+serves_suits scope name kind peer verified identity told is_scope is_name is_kind is_exact is_peer is_verified no_plan (inl own) =
+    inl (own ∙ grind only (is_scope, is_name, is_kind, is_exact, is_peer, is_verified, no_plan))
+serves_suits scope name kind peer verified identity told is_scope is_name is_kind is_exact is_peer is_verified no_plan (inr over) =
+    inr (rw (is_scope, is_name, is_kind, is_peer, is_verified) at over)
+
+-- The series that took a sample is the one that was placed for it.
+pub fitted : (group : model-SeriesGroup) (verified : List model-Label) (identity : identity-Identity) (id : series-SeriesId) (ring : Ring) (step : Step)
+    → stream_kind group.kind ≡ Some identity.kind → Places identity ring (Ok id) → Takes step → step.before ≡ ring → step.id ≡ id → identity.kind ≡ step.kind
+    → identity.scope.now ≡ group.scope.text → identity.name.now ≡ group.name → identity.class ≡ types.identity-SeriesClass.Exact → identity.labels.peer.now ≡ group.labels.pairs
+    → identity.labels.verified.now ≡ verified → identity.plan.now ≡ [] → Fitting group verified step
+fitted group verified identity id ring step wire (told, there, serves) takes is_before is_id is_kind is_scope is_name is_exact is_peer is_verified no_plan =
+    let same : told ≡ teller step.before step.was = some_same told (teller step.before step.was) (sym there ∙ ap (λ (ring : Ring). told_at id ring) (sym is_before) ∙ ap (λ id. told_at id step.before) (sym is_id)
+        ∙ ap (tell_of step.before.tables.prefixes step.before.symbols) takes.0) in
+    (wire ∙ ap Some is_kind, subst (Suits group.scope.text group.name step.kind group.labels.pairs verified) same
+        (serves_suits group.scope.text group.name step.kind group.labels.pairs verified identity told is_scope is_name is_kind is_exact is_peer is_verified no_plan serves))
+

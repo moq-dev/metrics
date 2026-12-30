@@ -1,0 +1,121 @@
+-- What an identity asks for, in the words of `Told`, and the tag that a series with these is filed under.
+from RattleGenerated.Prelude use ThisTarget
+mod Identity ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, length, true, ℕ, ◌+◌, ◌≡◌, ◌⊎◌, ◌∷◌
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Traits.Cmp use is_lt, text_cmp, text_eq
+use Rattle.metrics_ring.types as types
+from Rattle.metrics_ring.types use identity-Fold, identity-SeriesClass, seed-SeededState, series-StreamKind, sip-Sip, identity-Identity
+from Rattle.metrics_wire.types use model-Label
+from Rattle.metrics_core.specs use boundary_prefix
+from Rattle.metrics_ring.specs.Names use Named, Text, Told
+from Rattle.metrics_ring.specs.Sip use bytes, finish, start, word
+
+-- The next label of two lists in the order of their keys, and what is left of both. The verified one wins.
+abbrev pub step : List model-Label → List model-Label → Option (model-Label × List model-Label × List model-Label)
+step [] [] = None
+step (one ∷ peer) [] = Some (one, peer, [])
+step [] (two ∷ verified) = Some (two, [], verified)
+step (one ∷ peer) (two ∷ verified) =
+  cond (is_lt (Some (text_cmp one.key two.key))) (Some (one, peer, two ∷ verified))
+    (cond (text_eq one.key two.key) (Some (two, peer, verified)) (Some (two, one ∷ peer, verified)))
+
+abbrev pub walk : ℕ → List model-Label → List model-Label → List model-Label
+walk zero peer verified = []
+walk (suc more) peer verified = elim (step peer verified) [ None ↦ [] | Some (label, peer, verified) ↦ label ∷ walk more peer verified ]
+
+-- All labels of a sample, each key once.
+abbrev pub stamped : List model-Label → List model-Label → List model-Label
+stamped peer verified = walk (length peer + length verified) peer verified
+
+abbrev pub folds : List identity-Fold → Bool
+folds [] = false
+folds (fold ∷ _) = fold.is_folded
+
+abbrev pub later : List identity-Fold → List identity-Fold
+later [] = []
+later (_ ∷ plan) = plan
+
+-- The labels as a series has them, without the values that the plan folds.
+abbrev pub want : List identity-Fold → List model-Label → List Named
+want plan [] = []
+want plan (label ∷ labels) = record { key = Some label.key; value = cond (folds plan) None (Some (Some label.value)) } ∷ want (later plan) labels
+
+-- ---- Tags
+
+abbrev pub or_empty : Option Text → Text
+or_empty None = []
+or_empty (Some text) = text
+
+abbrev pub most : ℕ
+most = 18446744073709551615
+
+abbrev pub write_value : Option (Option Text) → sip-Sip → sip-Sip
+write_value None = word most
+write_value (Some value) = bytes (or_empty value)
+
+abbrev pub write_labels : List Named → sip-Sip → sip-Sip
+write_labels [] sip = sip
+write_labels (label ∷ labels) sip = write_labels labels (write_value label.value (bytes (or_empty label.key) sip))
+
+abbrev pub class_code : identity-SeriesClass → ℕ
+class_code types.identity-SeriesClass.Exact = 0
+class_code (types.identity-SeriesClass.Overflow types.identity-OverflowClass.Detail) = 1
+class_code (types.identity-SeriesClass.Overflow types.identity-OverflowClass.CatchAll) = 2
+
+abbrev pub kind_code : series-StreamKind → ℕ
+kind_code types.series-StreamKind.DeltaInteger = 0
+kind_code types.series-StreamKind.DeltaFloat = 1
+kind_code types.series-StreamKind.DeltaHistogram = 2
+kind_code types.series-StreamKind.CumulativeInteger = 3
+kind_code types.series-StreamKind.CumulativeFloat = 4
+kind_code types.series-StreamKind.CumulativeHistogram = 5
+kind_code types.series-StreamKind.GaugeInteger = 6
+kind_code types.series-StreamKind.GaugeFloat = 7
+
+abbrev pub domain : ℕ → seed-SeededState → sip-Sip
+domain it state = word it (start state.seed.key0 state.seed.key1)
+
+-- A series is always filed under this, and so is the tombstone of a stream.
+unfoldable pub series_tag : seed-SeededState → Told → ℕ
+series_tag state told = finish (write_labels told.labels (bytes (or_empty told.name) (bytes (or_empty told.scope)
+  (word (kind_code told.kind) (word (class_code told.class) (domain 1 state))))))
+
+unfoldable pub emitter_tag : seed-SeededState → ℕ → ℕ
+emitter_tag state id = finish (word id (domain 6 state))
+
+-- What a series of this identity tells.
+abbrev pub wanted : (scope name : Text) → series-StreamKind → identity-SeriesClass → List model-Label → List model-Label → List identity-Fold → Told
+wanted scope name kind class peer verified plan = record {
+  scope = Some scope; name = Some name; labels = want plan (stamped peer verified); kind = kind; class = class }
+
+-- An answer that is `true` exactly if the two are the same.
+abbrev pub Tells : {T : Type 0} → Bool → T → T → Type 0
+Tells result one two = (result ≡ true → one ≡ two) × (one ≡ two → result ≡ true)
+
+abbrev pub asked : identity-Identity → Told
+asked identity = wanted identity.scope.now identity.name.now identity.kind identity.class identity.labels.peer.now identity.labels.verified.now identity.plan.now
+
+-- ---- Where a sample may go
+
+-- A scope itself, or one above it.
+abbrev pub Within : Text → Text → Type 0
+Within part scope = (part ≡ []) ⊎ (boundary_prefix part scope ≡ true)
+
+-- An overflow series at the scope of a sample or above it, for its name and kind. It has the sample's labels, some
+-- without their values, or only the verified ones, or none.
+abbrev pub Overflows : (scope name : Text) → series-StreamKind → List model-Label → List model-Label → Told → Type 0
+Overflows scope name kind peer verified told = (part : Text) × Within part scope
+    × (((plan : List identity-Fold) × (told ≡ wanted part name kind (types.identity-SeriesClass.Overflow types.identity-OverflowClass.Detail) peer verified plan))
+      ⊎ (told ≡ wanted part name kind (types.identity-SeriesClass.Overflow types.identity-OverflowClass.CatchAll) [] verified [])
+      ⊎ (told ≡ wanted part name kind (types.identity-SeriesClass.Overflow types.identity-OverflowClass.CatchAll) [] [] []))
+
+-- A series that may take a sample: its own, or an overflow series.
+abbrev pub Suits : (scope name : Text) → series-StreamKind → List model-Label → List model-Label → Told → Type 0
+Suits scope name kind peer verified told =
+    (told ≡ wanted scope name kind types.identity-SeriesClass.Exact peer verified []) ⊎ Overflows scope name kind peer verified told
+
+-- The same for whatever an identity asks for.
+abbrev pub Serves : identity-Identity → Told → Type 0
+Serves identity told = (told ≡ asked identity)
+    ⊎ Overflows identity.scope.now identity.name.now identity.kind identity.labels.peer.now identity.labels.verified.now told

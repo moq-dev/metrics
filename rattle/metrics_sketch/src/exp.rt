@@ -118,6 +118,7 @@ impl ExpHistogram {
         ensures {
             (h : _) → result ≡ Ok h → (h.count_total ≡ count_total)
                 × (specs.mass positive.now + specs.mass negative.now + zero_count ≡ count_total)
+                × (h.scale ≡ scale) × (h.zero_threshold ≡ zero_threshold) × (h.zero_count ≡ zero_count) × (h.positive ≡ positive.now) × (h.negative ≡ negative.now)
         }
     {
         if positive.len() > max_buckets.get() as usize || negative.len() > max_buckets.get() as usize { return Err(SketchError::InvalidRuns); }
@@ -225,6 +226,8 @@ impl ExpHistogram {
     /// failures leave the receiver untouched.
     pub fn merge(&mut self, other: &ExpHistogram) -> Result<(), SketchError>
         ensures success { result ≡ Ok tt → self.new.count_total ≡ self.old.count_total + other.now.count_total }
+        ensures buckets { result ≡ Ok tt → specs.Sums self.old other.now self.new }
+        ensures retained { result ≡ Ok tt → specs.Retains self.new self.old other.now self.new }
         ensures failure { (e : _) → result ≡ Err e → self.new ≡ self.old }
     {
         let mut target = common_scale(self, other);
@@ -244,6 +247,13 @@ impl ExpHistogram {
 
     pub fn sub_delta(&self, previous: &ExpHistogram) -> Result<ExpHistogram, SketchError>
         ensures { (delta : _) → result ≡ Ok delta → delta.count_total + previous.now.count_total ≡ self.now.count_total }
+        ensures buckets {
+            (delta : _) → result ≡ Ok delta → (scale : ℤ) → (threshold : ℕ) → pos 0 -ℤ pos 4 ≤ℤ scale → scale ≤ℤ delta.scale.value → delta.zero_threshold.value.field-0 ≤ threshold
+              → specs.Tells scale threshold self.now × specs.Tells scale threshold previous.now
+                × ((is_negative : Bool) → (bucket : ℤ) → specs.Above scale threshold bucket
+                    → specs.count_at scale is_negative bucket delta + specs.count_at scale is_negative bucket previous.now ≡ specs.count_at scale is_negative bucket self.now)
+        }
+        ensures retained { (delta : _) → result ≡ Ok delta → specs.Retains delta delta previous.now self.now }
     {
         if previous.count_total > self.count_total || previous.zero_count > self.zero_count { return Err(SketchError::Reset); }
         combine(self, previous, common_scale(self, previous), wider(self, previous), true)
@@ -251,6 +261,8 @@ impl ExpHistogram {
 
     pub fn downscale(&mut self, target: Scale) -> Result<(), SketchError>
         ensures { self.new.count_total ≡ self.old.count_total }
+        ensures buckets { result ≡ Ok tt → specs.Coarser self.old self.new }
+        ensures retained { result ≡ Ok tt → specs.Remains self.old self.new }
         ensures failure { (e : _) → result ≡ Err e → self.new ≡ self.old }
         ensures success { result ≡ Ok tt → self.new.scale ≡ target }
     {
@@ -263,9 +275,11 @@ impl ExpHistogram {
 
     pub fn fold_zero(&mut self, threshold: NonNegativeFinite) -> Result<(), SketchError>
         ensures { self.new.count_total ≡ self.old.count_total }
+        ensures buckets { result ≡ Ok tt → specs.Coarser self.old self.new }
+        ensures retained { result ≡ Ok tt → specs.Remains self.old self.new }
         ensures failure { (e : _) → result ≡ Err e → self.new ≡ self.old }
     {
-        if threshold.get() < self.zero_threshold.get() { return Err(SketchError::InvalidThreshold); }
+        if threshold.bits() < self.zero_threshold.bits() { return Err(SketchError::InvalidThreshold); }
         if threshold == self.zero_threshold { return Ok(()); }
         let next = aligned(self, self.scale, threshold)?;
         *self = next;
@@ -392,8 +406,11 @@ fn common_scale(a: &ExpHistogram, b: &ExpHistogram) -> Scale {
     if b.count_total == 0 { a.scale } else if a.count_total == 0 { b.scale } else if a.scale.get() <= b.scale.get() { a.scale } else { b.scale }
 }
 
-fn wider(a: &ExpHistogram, b: &ExpHistogram) -> NonNegativeFinite {
-    if a.zero_threshold.get() < b.zero_threshold.get() { b.zero_threshold } else { a.zero_threshold }
+fn wider(a: &ExpHistogram, b: &ExpHistogram) -> NonNegativeFinite
+    ensures { (a.now.zero_threshold.value.field-0 ≤ result.value.field-0) × (b.now.zero_threshold.value.field-0 ≤ result.value.field-0) }
+{
+    // Neither is negative, so their bits are in the same order as they are.
+    if a.zero_threshold.bits() < b.zero_threshold.bits() { b.zero_threshold } else { a.zero_threshold }
 }
 
 fn read_run(xs: &[BucketRun], i: usize) -> BucketRun
@@ -516,6 +533,7 @@ fn validate(xs: &[BucketRun], scale: i8) -> Result<u64, SketchError>
 // The destination never grows beyond the limit, even during alignment.
 fn append(xs: &mut Vec<BucketRun>, cap: u16, run: BucketRun) -> Result<(), SketchError>
     ensures { result ≡ Ok tt → specs.mass xs.new ≡ specs.mass xs.old + run.count }
+    ensures buckets { result ≡ Ok tt → (down : ℕ) → (bucket : ℤ) → specs.counted down bucket xs.new ≡ specs.counted down bucket xs.old + specs.share down bucket run }
 {
     if run.count == 0 { return Ok(()); }
     if xs.len() >= cap as usize { return Err(SketchError::Full); }
@@ -527,6 +545,10 @@ fn append(xs: &mut Vec<BucketRun>, cap: u16, run: BucketRun) -> Result<(), Sketc
 fn project(xs: &[BucketRun], shift: u32, boundary: i32, zeros: &mut u64) -> Result<Vec<BucketRun>, SketchError>
     ensures {
         (out : _) → result ≡ Ok out → specs.mass out + zeros.new ≡ specs.mass xs.now + zeros.old
+    }
+    ensures buckets {
+        (out : _) → result ≡ Ok out → (down : ℕ) → (bucket : ℤ) → specs.Kept boundary down bucket
+          → specs.counted down bucket out ≡ specs.counted (min shift 31 + down) bucket xs.now
     }
 {
     let mut out = Vec::new();
@@ -551,6 +573,12 @@ fn project(xs: &[BucketRun], shift: u32, boundary: i32, zeros: &mut u64) -> Resu
 
 fn aligned(h: &ExpHistogram, scale: Scale, threshold: NonNegativeFinite) -> Result<ExpHistogram, SketchError>
     ensures { (out : _) → result ≡ Ok out → (out.count_total ≡ h.now.count_total) × (out.scale ≡ scale) }
+    ensures zero { (out : _) → result ≡ Ok out → out.zero_threshold ≡ threshold }
+    ensures from { (out : _) → result ≡ Ok out → (h.now.count_total ≡ 0) ⊎ (scale.value ≤ℤ h.now.scale.value) }
+    ensures buckets {
+        (out : _) → result ≡ Ok out → (is_negative : Bool) → (down : ℕ) → (bucket : ℤ) → specs.Kept (specs.boundary threshold.value.field-0 scale.value) down bucket
+          → specs.counted down bucket (specs.side is_negative out) ≡ specs.counted (specs.steps h.now.scale.value scale.value + down) bucket (specs.side is_negative h.now)
+    }
 {
     if scale.get() > h.scale.get() && h.count_total != 0 { return Err(SketchError::InvalidScale); }
     let shift = (h.scale.get() as i32 - scale.get() as i32).max(0) as u32;
@@ -572,6 +600,10 @@ fn aligned(h: &ExpHistogram, scale: Scale, threshold: NonNegativeFinite) -> Resu
 fn join(a: &[BucketRun], b: &[BucketRun], cap: u16, subtract: bool) -> Result<Vec<BucketRun>, SketchError>
     ensures {
         (out : _) → result ≡ Ok out → specs.Combined subtract (specs.mass a.now) (specs.mass b.now) (specs.mass out)
+    }
+    ensures buckets {
+        (out : _) → result ≡ Ok out → (down : ℕ) → (bucket : ℤ)
+          → specs.Combined subtract (specs.counted down bucket a.now) (specs.counted down bucket b.now) (specs.counted down bucket out)
     }
 {
     let mut out = Vec::new();
@@ -595,6 +627,15 @@ fn join(a: &[BucketRun], b: &[BucketRun], cap: u16, subtract: bool) -> Result<Ve
 fn combine(a: &ExpHistogram, b: &ExpHistogram, scale: Scale, threshold: NonNegativeFinite, subtract: bool) -> Result<ExpHistogram, SketchError>
     ensures {
         (out : _) → result ≡ Ok out → specs.Combined subtract a.now.count_total b.now.count_total out.count_total
+    }
+    ensures at { (out : _) → result ≡ Ok out → (out.scale ≡ scale) × (out.zero_threshold ≡ threshold) }
+    ensures from {
+        (out : _) → result ≡ Ok out → ((a.now.count_total ≡ 0) ⊎ (scale.value ≤ℤ a.now.scale.value)) × ((b.now.count_total ≡ 0) ⊎ (scale.value ≤ℤ b.now.scale.value))
+    }
+    ensures buckets {
+        (out : _) → result ≡ Ok out → (is_negative : Bool) → (down : ℕ) → (bucket : ℤ) → specs.Kept (specs.boundary threshold.value.field-0 scale.value) down bucket
+          → specs.Combined subtract (specs.counted (specs.steps a.now.scale.value scale.value + down) bucket (specs.side is_negative a.now))
+              (specs.counted (specs.steps b.now.scale.value scale.value + down) bucket (specs.side is_negative b.now)) (specs.counted down bucket (specs.side is_negative out))
     }
 {
     let first;

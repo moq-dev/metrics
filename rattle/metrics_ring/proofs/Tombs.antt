@@ -1,30 +1,25 @@
 -- What is remembered of evicted cumulative streams when the oldest tombstone makes room.
 from RattleGenerated.Prelude use ThisTarget
 mod Tombs ⦃this_target : ThisTarget⦄ where
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, false, true, refl, inl, inr, ℕ, ◌≡◌, ◌≢◌, ◌⊎◌
+from RattleGenerated.Prelude use Bool, Err, List, None, Ok, Option, Result, Some, false, true, refl, inl, inr, ℕ, ◌≡◌, ◌≢◌, ◌⊎◌
 from native.Bool use eqb, eqb-eq-true_iff
 from Rattle.metrics_ring.crate.needs use table-impl-HotRing-bury-returns-clause-remembered-goal
-from Rattle.metrics_ring.specs.Ledger use Ring
-from Rattle.metrics_ring.specs.Slab use at, Gives, Takes
-from Rattle.metrics_ring.specs.Story use Buries, Covers, Remembered
+from Rattle.metrics_ring.specs.Ledger use Covers, Recalls, Remembers, Ring, Tombs
+from Rattle.metrics_ring.specs.Slab use Alike, at, Gives, tag_at, Takes
+from Rattle.metrics_ring.specs.Story use Buries
 from Rattle.metrics_ring.specs.Tables use Table
 from Rattle.metrics_ring.types use table-Tombstone
+from Rattle.metrics_ring.crate.proofs.Chain use remembers_trans
 from std.Path use ap, subst, sym, ◌∙◌
 
-abbrev Tombs : Type 0
-Tombs = Table table-Tombstone
-
 abbrev Rem : Tombs → Option ℕ → Tombs → Option ℕ → Type 0
-Rem old was new now = ((time : ℕ) → Covers was time → Covers now time)
-    × ((i : ℕ) (value : table-Tombstone) → at old.entries i ≡ Some value → (at new.entries i ≡ Some value) ⊎ Covers now value.last_ms)
+Rem old was new now = Remembers was old now new
 
 rem_refl : (old : Tombs) (was : Option ℕ) → Rem old was old was
-rem_refl old was = (λ _ covers. covers, λ _ _ is. inl is)
+rem_refl old was = (λ _ covers. covers, λ _ _ is. inl (is, refl))
 
 rem_trans : (a : Tombs) (x : Option ℕ) (b : Tombs) (y : Option ℕ) (c : Tombs) (z : Option ℕ) → Rem a x b y → Rem b y c z → Rem a x c z
-rem_trans a x b y c z (more, kept) (more-2, kept-2) =
-    ( λ time covers. more-2 time (more time covers)
-    , λ i value is. elim (kept i value is) [ inl here ↦ kept-2 i value here | inr covers ↦ inr (more-2 value.last_ms covers) ])
+rem_trans a x b y c z = remembers_trans x a y b z c
 
 decide : (i j : ℕ) → (i ≡ j) ⊎ (j ≢ i)
 decide i j = go (eqb i j) refl
@@ -33,26 +28,30 @@ decide i j = go (eqb i j) refl
     go true is = inl ((eqb-eq-true_iff i j).0 is)
     go false is = inr (λ same. absurd (grind (is, (eqb-eq-true_iff i j).1 (sym same))))
 
-rem_gives : (slot : ℕ) (gone : table-Tombstone) (old new : Tombs) (was now : Option ℕ) → Gives slot gone old new
+rem_gives : (slot : ℕ) (gone : table-Tombstone) (old new : Tombs) (was now : Option ℕ) → Gives slot gone old new → ((i : ℕ) → Alike old new i)
     → Covers now gone.last_ms → ((time : ℕ) → Covers was time → Covers now time) → Rem old was new now
-rem_gives slot gone old new was now (here, put, _, _) covers more = (more, kept)
+rem_gives slot gone old new was now (here, put, _, _) tags covers more = (more, kept)
   where
-    kept : (i : ℕ) (value : table-Tombstone) → at old.entries i ≡ Some value → (at new.entries i ≡ Some value) ⊎ Covers now value.last_ms
+    kept : (i : ℕ) (value : table-Tombstone) → at old.entries i ≡ Some value → ((at new.entries i ≡ Some value) × (tag_at new.entries i ≡ tag_at old.entries i)) ⊎ Covers now value.last_ms
     kept i value is = elim (decide slot i) [
         | inl same ↦ inr (subst (λ (it : table-Tombstone). Covers now it.last_ms) (grind (same, here, is)) covers)
-        | inr other ↦ inl (put.1 i other ∙ is) ]
+        | inr other ↦ inl (put.1 i other ∙ is, (tags i).0) ]
 
-rem_takes : (slot : ℕ) (value : table-Tombstone) (old new : Tombs) (was : Option ℕ) → Takes slot value old new → Rem old was new was
-rem_takes slot more old new was (free, put, _, _) = (λ _ covers. covers, kept)
+rem_takes : (slot : ℕ) (value : table-Tombstone) (old new : Tombs) (was : Option ℕ) → Takes slot value old new → ((i : ℕ) → i ≢ slot → Alike old new i) → Rem old was new was
+rem_takes slot more old new was (free, put, _, _) tags = (λ _ covers. covers, kept)
   where
-    kept : (i : ℕ) (value : table-Tombstone) → at old.entries i ≡ Some value → (at new.entries i ≡ Some value) ⊎ Covers was value.last_ms
+    kept : (i : ℕ) (value : table-Tombstone) → at old.entries i ≡ Some value → ((at new.entries i ≡ Some value) × (tag_at new.entries i ≡ tag_at old.entries i)) ⊎ Covers was value.last_ms
     kept i value is = elim (decide slot i) [
         | inl same ↦ absurd (grind (same, free, is))
-        | inr other ↦ inl (put.1 i other ∙ is) ]
+        | inr other ↦ inl (put.1 i other ∙ is, (tags i other).0) ]
 
-some_of : {T : Type 0} (found : Option T) → elim found [ Some _ ↦ false | None ↦ true ] ≡ false → (it : T) × (found ≡ Some it)
-some_of (Some it) _ = (it, refl)
-some_of None bad = absurd (grind (bad))
+accepted : {T E : Type 0} (found : Result T E) → elim found [ Ok _ ↦ false | Err _ ↦ true ] ≡ false → (it : T) × (found ≡ Ok it)
+accepted (Ok it) _ = (it, refl)
+accepted (Err _) bad = absurd (grind (bad))
+
+refused : {T E : Type 0} (found : Result T E) → elim found [ Ok _ ↦ false | Err _ ↦ true ] ≡ true → (it : E) × (found ≡ Err it)
+refused (Err it) _ = (it, refl)
+refused (Ok _) bad = absurd (grind (bad))
 
 rem_same : (old new : Tombs) (was now : Option ℕ) → new ≡ old → now ≡ was → Rem old was new now
 rem_same old new was now same same-2 = rw (same, same-2) (rem_refl old was)
@@ -81,23 +80,24 @@ table-impl-HotRing-bury-returns-clause-remembered known =
                     let was : old.forgotten_ms ≡ known.fields_of-self.forgotten_ms = grind (known.fields_of-self.is) in
                     let table : old.tombstones ≡ known.fields_of-self.tombstones = grind (known.fields_of-self.is) in
                     rw (entries, time, was, table) (rem_gives some.in-Some.field-0.index gone.in-Some-oldest.field-0 known.fields_of-self.tombstones some.borrow-remove.new known.fields_of-self.forgotten_ms
-                        gone.borrow-set_forgotten_ms.new.forgotten_ms gives gone.set_forgotten_ms.ensures.covered.0 gone.set_forgotten_ms.ensures.covered.1) ] ] ] in
-    elim known.if-is_none.branch [
+                        gone.borrow-set_forgotten_ms.new.forgotten_ms gives (some.remove-oldest.ensures.links) gone.set_forgotten_ms.ensures.covered.0 gone.set_forgotten_ms.ensures.covered.1) ] ] ] in
+    elim known.if-is_err.branch [
         | inl way ↦
-            let empty : known.insert.result ≡ None = grind (known.is_none.ensures.value, way.if-is_none.is) in
-            let kept = rw (empty) at known.insert.ensures.value in
-            let entries : new.tombstones ≡ mid.tombstones = grind (kept, known.end-self, way.self-is, way.set_forgotten_ms-then-is_none.ensures.tombstones, known.if-is_full.self-is_built) in
-            let time : new.forgotten_ms ≡ way.borrow-set_forgotten_ms-then-is_none.new.forgotten_ms = grind (known.end-self, way.self-is) in
+            let (back, empty) = refused known.insert.result (sym known.is_err.ensures.value ∙ way.if-is_err.is) in
+            let kept = (rw (empty) at known.insert.ensures.value).0 in
+            let entries : new.tombstones ≡ mid.tombstones = grind (kept, known.end-self, way.self-is, way.set_forgotten_ms-then-is_err.ensures.tombstones, known.if-is_full.self-is_built) in
+            let time : new.forgotten_ms ≡ way.borrow-set_forgotten_ms-then-is_err.new.forgotten_ms = grind (known.end-self, way.self-is) in
             let was : mid.forgotten_ms ≡ known.if-is_full.self-forgotten_ms = grind (known.if-is_full.self-is_built) in
             let last : Rem mid.tombstones mid.forgotten_ms new.tombstones new.forgotten_ms =
-                rw (entries, time, was) (way.set_forgotten_ms-then-is_none.ensures.covered.1, λ _ _ is. inl is) in
-            (rem_trans old.tombstones old.forgotten_ms mid.tombstones mid.forgotten_ms new.tombstones new.forgotten_ms first last, inr (rw (time) way.set_forgotten_ms-then-is_none.ensures.covered.0))
+                rw (entries, time, was) (way.set_forgotten_ms-then-is_err.ensures.covered.1, λ _ _ is. inl (is, refl)) in
+            (rem_trans old.tombstones old.forgotten_ms mid.tombstones mid.forgotten_ms new.tombstones new.forgotten_ms first last, inr (rw (time) way.set_forgotten_ms-then-is_err.ensures.covered.0))
         | inr way ↦
-            let (slot, full) = some_of known.insert.result (sym known.is_none.ensures.value ∙ way.if-is_none.is) in
+            let (slot, full) = accepted known.insert.result (sym known.is_err.ensures.value ∙ way.if-is_err.is) in
             let takes = rw (full) at known.insert.ensures.value in
+            let tags = known.insert.ensures.links slot full in
             let entries : new.tombstones ≡ known.borrow-insert.new = grind (known.end-self, way.self-is) in
             let time : new.forgotten_ms ≡ mid.forgotten_ms = grind (known.end-self, way.self-is, known.if-is_full.self-is_built) in
             let table : mid.tombstones ≡ known.if-is_full.self-tombstones = grind (known.if-is_full.self-is_built) in
             let last : Rem mid.tombstones mid.forgotten_ms new.tombstones new.forgotten_ms =
-                rw (entries, time, table) (rem_takes slot.index (record { last_ms = known.args.last_ms }) known.if-is_full.self-tombstones known.borrow-insert.new mid.forgotten_ms takes) in
-            (rem_trans old.tombstones old.forgotten_ms mid.tombstones mid.forgotten_ms new.tombstones new.forgotten_ms first last, inl (slot.index, rw (entries) takes.1.0)) ]
+                rw (entries, time, table) (rem_takes slot.index (record { last_ms = known.args.last_ms }) known.if-is_full.self-tombstones known.borrow-insert.new mid.forgotten_ms takes tags.1) in
+            (rem_trans old.tombstones old.forgotten_ms mid.tombstones mid.forgotten_ms new.tombstones new.forgotten_ms first last, inl (slot.index, rw (entries) takes.1.0, rw (entries) tags.0)) ]

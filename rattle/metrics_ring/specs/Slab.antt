@@ -1,11 +1,15 @@
 -- What a slab holds in each slot. The links between slots are of no concern to who reads a value.
-from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
 from std.Logic use ◌≢◌, ◌⊎◌
 from native.List use get_elem?, length, set
+from std.Bool use cond, false, true
 from Rattle.metrics_ring.types use slab-Entry
+from Rattle.metrics_ring.specs.Links use Cell, depth, nowhere, pick, Tagged
+pub from Rattle.metrics_ring.specs.Links use edit
+from native.Bool use eqb
 from Rattle.metrics_ring.specs.Parts use SlabParts
 
 -- The model of a slab, whose kind of slot is of no concern.
@@ -33,10 +37,6 @@ abbrev pub total : {T : Type 0} → (T → ℕ) → List (slab-Entry T) → ℕ
 total f [] = 0
 total f (entry ∷ entries) = weigh f entry.value + total f entries
 
--- One slot changed, if it is there.
-abbrev pub edit : {A : Type 0} → (A → A) → ℕ → List A → List A
-edit f i items = elim (get_elem? items i) [ some item ↦ set items i (f item) | none ↦ items ]
-
 -- Links may differ, but no value and no slot does.
 abbrev pub Kept : {T : Type 0} → List (slab-Entry T) → List (slab-Entry T) → Type 0
 Kept old new = ((i : ℕ) → at new i ≡ at old i) × (length new ≡ length old)
@@ -58,3 +58,59 @@ Swaps {T} R i old new = (new.capacity ≡ old.capacity) × (new.len ≡ old.len)
     | none ↦ (j : ℕ) → at new.entries j ≡ at old.entries j
     | some before ↦ (after : T) × R before after × Put i (some after) old.entries new.entries
   ]
+
+-- ---- The links between slots
+
+abbrev pub cell_of : {T : Type 0} → slab-Entry T → Cell
+cell_of entry = record {
+  tag = entry.tag; used = elim entry.value [ some _ ↦ true | none ↦ false ]; chain = entry.chain;
+  older = entry.older; newer = entry.newer; next = entry.next; previous = entry.previous }
+
+abbrev pub cells : {T : Type 0} → List (slab-Entry T) → List Cell
+cells [] = []
+cells (entry ∷ entries) = cell_of entry ∷ cells entries
+
+-- The slot goes after the one that was used last.
+abbrev pub put_last : {T : Type 0} → ℕ → ℕ → List (slab-Entry T) → List (slab-Entry T)
+put_last index newest entries =
+    edit (λ entry. record entry { newer = index }) newest
+      (edit (λ entry. record entry { newer = nowhere }) index (edit (λ entry. record entry { older = newest }) index entries))
+
+-- The neighbors of a slot are linked to each other.
+abbrev pub passed_by : {T : Type 0} → slab-Entry T → List (slab-Entry T) → List (slab-Entry T)
+passed_by gone entries = edit (λ entry. record entry { older = gone.older }) gone.newer (edit (λ entry. record entry { newer = gone.newer }) gone.older entries)
+
+abbrev pub shift : ℕ → ℕ → ℕ → ℕ
+shift from to at = cond (eqb at from) to at
+
+abbrev pub tag_at : {T : Type 0} → List (slab-Entry T) → ℕ → ℕ
+tag_at entries i = pick (λ cell. cell.tag) (cells entries) i
+
+abbrev pub next_at : {T : Type 0} → List (slab-Entry T) → ℕ → ℕ
+next_at entries i = pick (λ cell. cell.next) (cells entries) i
+
+abbrev pub previous_at : {T : Type 0} → List (slab-Entry T) → ℕ → ℕ
+previous_at entries i = pick (λ cell. cell.previous) (cells entries) i
+
+-- A slot has its tag and its neighbors in the list of the caller.
+abbrev pub Alike : {T : Type 0} → SlabParts (slab-Entry T) → SlabParts (slab-Entry T) → ℕ → Type 0
+Alike old new i = (tag_at new.entries i ≡ tag_at old.entries i) × (next_at new.entries i ≡ next_at old.entries i) × (previous_at new.entries i ≡ previous_at old.entries i)
+
+-- A slot of a table that has a value with this tag.
+abbrev pub Under : {T : Type 0} → SlabParts (slab-Entry T) → ℕ → ℕ → Type 0
+Under slab tag i = Tagged (cells slab.entries) tag i
+
+-- The slots that a search has still to look at, once it is at this one: those further down the chain.
+abbrev pub Left : {T : Type 0} → SlabParts (slab-Entry T) → Option ℕ → ℕ → Type 0
+Left slab none i = ⊥
+Left slab (some at) i = (i ≡ at) ⊎ (depth (cells slab.entries) slab.capacity i < depth (cells slab.entries) slab.capacity at)
+
+abbrev pub to_go : {T : Type 0} → SlabParts (slab-Entry T) → Option ℕ → ℕ
+to_go slab none = 0
+to_go slab (some at) = depth (cells slab.entries) slab.capacity at
+
+-- While a search among those under a tag is at this slot or at the end, having taken some steps: what it left behind isn't what it is for.
+abbrev pub Hunts : {T : Type 0} → SlabParts (slab-Entry T) → ℕ → (ℕ → Type 0) → Option ℕ → ℕ → Type 0
+Hunts slab tag Is at steps =
+    elim at [ some i ↦ Under slab tag i × (to_go slab (some i) + steps ≤ slab.len) | none ↦ Unit {0} ]
+    × ((i : ℕ) → Under slab tag i → Left slab at i ⊎ (Is i → ⊥))

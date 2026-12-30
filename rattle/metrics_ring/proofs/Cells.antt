@@ -1,0 +1,235 @@
+-- What an edit does to the links of a slot, and what the walk of a chain finds.
+from Prim.Native.Nat use ℕ, zero, suc, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌, refl, sym, ap, subst, ◌∙◌
+from std.Logic use ◌≢◌, ◌⊎◌, inl, inr
+from RattleGenerated.Prelude use ⊤
+from std.Bool use Bool, cond, false, true
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from native.List use get_elem?, get_elem?-eq-none, length, length-set, set
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same, same_or_not
+from Rattle.metrics_ring.specs.Links use Cell, depth, Distinct, Has, is_used, Lists, nowhere, peek, pick, Runs, search, used, Used, walk
+from Rattle.metrics_ring.specs.Slab use at, cell_of, cells, edit, held
+from Rattle.metrics_ring.types use slab-Entry
+
+-- ---- Edits
+
+pub edit_length : {A : Type 0} (g : A → A) (i : ℕ) (items : List A) → length (edit g i items) ≡ length items
+edit_length g i items = go (get_elem? items i)
+  where
+    go : (found : Option _) → length (elim found [ some item ↦ set items i (g item) | none ↦ items ]) ≡ length items
+    go none = refl
+    go (some item) = length-set items i (g item)
+
+at_edit_other : {A : Type 0} (g : A → A) (i j : ℕ) (items : List A) → j ≢ i → get_elem? (edit g i items) j ≡ get_elem? items j
+at_edit_other g i j items other = go (get_elem? items i)
+  where
+    go : (found : Option _) → get_elem? (elim found [ some item ↦ set items i (g item) | none ↦ items ]) j ≡ get_elem? items j
+    go none = refl
+    go (some item) = at_set_other items i j (g item) other
+
+at_edit : {A : Type 0} (g : A → A) (i : ℕ) (items : List A) (item : A) → get_elem? items i ≡ some item → get_elem? (edit g i items) i ≡ some (g item)
+at_edit g i items item is =
+    ap (λ found. get_elem? (elim found [ some item ↦ set items i (g item) | none ↦ items ]) i) is ∙ at_set_same items i (g item) (at_bound items i is)
+
+-- The cell of a slot that is there.
+pub cell_at : (cells : List Cell) (i : ℕ) → i < length cells → (cell : Cell) × (get_elem? cells i ≡ some cell)
+cell_at [] i there = absurd (omega there)
+cell_at (cell ∷ cells) zero there = (cell, refl)
+cell_at (_ ∷ cells) (suc i) there = cell_at cells i (omega there)
+
+pub peek_far : {A : Type 0} (missing : A) (f : Cell → A) (g : Cell → Cell) (i j : ℕ) (cells : List Cell) → j ≢ i → peek missing f (edit g i cells) j ≡ peek missing f cells j
+peek_far missing f g i j cells other = ap (λ found. elim found [ some cell ↦ f cell | none ↦ missing ]) (at_edit_other g i j cells other)
+
+pub peek_kept : {A : Type 0} (missing : A) (f : Cell → A) (g : Cell → Cell) (i j : ℕ) (cells : List Cell) → ((cell : Cell) → f (g cell) ≡ f cell)
+    → peek missing f (edit g i cells) j ≡ peek missing f cells j
+peek_kept {A} missing f g i j cells kept = elim (same_or_not j i) [
+    | inr other ↦ peek_far missing f g i j cells other
+    | inl here ↦ subst (λ j. peek missing f (edit g i cells) j ≡ peek missing f cells j) (sym here) (go (get_elem? cells i) refl) ]
+  where
+    look : Option Cell → A
+    look found = elim found [ some cell ↦ f cell | none ↦ missing ]
+    go : (found : Option Cell) → get_elem? cells i ≡ found → peek missing f (edit g i cells) i ≡ peek missing f cells i
+    go none is = ap (λ found. peek missing f (elim found [ some item ↦ set cells i (g item) | none ↦ cells ]) i) is
+    go (some cell) is = ap look (at_edit g i cells cell is) ∙ kept cell ∙ sym (ap look is)
+
+pub peek_here : {A : Type 0} (missing : A) (f : Cell → A) (g : Cell → Cell) (i : ℕ) (cells : List Cell) (value : A) → ((cell : Cell) → f (g cell) ≡ value)
+    → i < length cells → peek missing f (edit g i cells) i ≡ value
+peek_here missing f g i cells value made there =
+    let found = cell_at cells i there in
+    ap (λ found. elim found [ some cell ↦ f cell | none ↦ missing ]) (at_edit g i cells found.0 found.1) ∙ made found.0
+
+pub edit_suc : {A : Type 0} (g : A → A) (i : ℕ) (item : A) (items : List A) → edit g (suc i) (item ∷ items) ≡ item ∷ edit g i items
+edit_suc g i item items = go (get_elem? items i)
+  where
+    go : (found : Option _) → elim found [ some one ↦ set (item ∷ items) (suc i) (g one) | none ↦ item ∷ items ] ≡ item ∷ elim found [ some one ↦ set items i (g one) | none ↦ items ]
+    go none = refl
+    go (some _) = refl
+
+-- An edit of a slot, seen without its value.
+pub cells_edit : {T : Type 0} (g : slab-Entry T → slab-Entry T) (g-2 : Cell → Cell) (i : ℕ) (entries : List (slab-Entry T)) → ((entry : slab-Entry T) → cell_of (g entry) ≡ g-2 (cell_of entry))
+    → cells (edit g i entries) ≡ edit g-2 i (cells entries)
+cells_edit g g-2 i [] same = refl
+cells_edit g g-2 zero (entry ∷ entries) same = ap (λ first. first ∷ cells entries) (same entry)
+cells_edit g g-2 (suc i) (entry ∷ entries) same =
+    ap cells (edit_suc g i entry entries) ∙ ap (λ rest. cell_of entry ∷ rest) (cells_edit g g-2 i entries same) ∙ sym (edit_suc g-2 i (cell_of entry) (cells entries))
+
+pub cells_append : {T : Type 0} (entries more : List (slab-Entry T)) → cells (entries ++ more) ≡ cells entries ++ cells more
+cells_append [] more = refl
+cells_append (entry ∷ entries) more = ap (λ rest. cell_of entry ∷ rest) (cells_append entries more)
+
+pub cells_length : {T : Type 0} (entries : List (slab-Entry T)) → length (cells entries) ≡ length entries
+cells_length [] = refl
+cells_length (_ ∷ entries) = ap suc (cells_length entries)
+
+pub cells_at : {T : Type 0} (entries : List (slab-Entry T)) (i : ℕ) → get_elem? (cells entries) i ≡ elim (get_elem? entries i) [ some entry ↦ some (cell_of entry) | none ↦ none ]
+cells_at [] i = refl
+cells_at (_ ∷ entries) zero = refl
+cells_at (_ ∷ entries) (suc i) = cells_at entries i
+
+-- ---- Chains and what is looked up in them
+
+abbrev chain_of : List Cell → ℕ → ℕ
+chain_of cells i = pick (λ cell. cell.chain) cells i
+
+abbrev tag_of : List Cell → ℕ → ℕ
+tag_of cells i = pick (λ cell. cell.tag) cells i
+
+pub used_there : (cells : List Cell) (i : ℕ) → Used cells i → i < length cells
+used_there [] i used = absurd (grind only used)
+used_there (cell ∷ cells) zero used = omega
+used_there (_ ∷ cells) (suc i) used = omega (used_there cells i used)
+
+walk_step : (cells : List Cell) (fuel at : ℕ) → at < length cells → walk cells (suc fuel) at ≡ at ∷ walk cells fuel (chain_of cells at)
+walk_step cells fuel at there =
+    let found = cell_at cells at there in
+    ap (λ got. elim got [ some cell ↦ at ∷ walk cells fuel cell.chain | none ↦ [] ]) found.1
+      ∙ sym (ap (λ got. at ∷ walk cells fuel (elim got [ some cell ↦ cell.chain | none ↦ nowhere ])) found.1)
+
+walk_end : (cells : List Cell) (fuel at : ℕ) → length cells ≤ at → walk cells fuel at ≡ []
+walk_end cells zero at past = refl
+walk_end cells (suc fuel) at past = ap (λ got. elim got [ some cell ↦ at ∷ walk cells fuel cell.chain | none ↦ [] ]) (get_elem?-eq-none cells past)
+
+pub walk_runs : (cells : List Cell) (fuel at : ℕ) (row : List ℕ) → Runs (pick (λ cell. cell.chain) cells) at row → ((i : ℕ) → Has i row → i < length cells)
+    → length cells ≤ nowhere → length row ≤ fuel → walk cells fuel at ≡ row
+walk_runs cells fuel at [] runs inside small enough = walk_end cells fuel at (omega (runs, small))
+walk_runs cells zero at (i ∷ row) runs inside small enough = absurd (omega enough)
+walk_runs cells (suc fuel) at (i ∷ row) runs inside small enough =
+    subst (λ k. walk cells (suc fuel) k ≡ i ∷ row) (sym runs.0)
+      (walk_step cells fuel i (inside i (inl refl))
+        ∙ ap (λ rest. i ∷ rest) (walk_runs cells fuel (chain_of cells i) row runs.1 (λ j has. inside j (inr has)) small (omega enough)))
+
+-- The rest of a chain after one of its slots.
+abbrev pub Rest : List Cell → ℕ → List ℕ → ℕ → Type 0
+Rest cells fuel row s = (rest : List ℕ) × Runs (pick (λ cell. cell.chain) cells) (chain_of cells s) rest × Distinct rest × (depth cells fuel s ≡ suc (length rest))
+    × (length rest < length row) × ((j : ℕ) → Has j rest → Has j row) × ((j : ℕ) → Has j row → Has j rest ⊎ ((j ≡ s) ⊎ (depth cells fuel s < depth cells fuel j)))
+
+pub rest_of : (cells : List Cell) (fuel at s : ℕ) (row : List ℕ) → Runs (pick (λ cell. cell.chain) cells) at row → Distinct row
+    → ((i : ℕ) → Has i row → i < length cells) → length cells ≤ nowhere → length row ≤ fuel → Has s row → Rest cells fuel row s
+rest_of cells fuel at s [] runs distinct inside small enough has = absurd has
+rest_of cells fuel at s (i ∷ row) runs distinct inside small enough has =
+    let whole : depth cells fuel i ≡ suc (length row) = ap length (walk_runs cells fuel i (i ∷ row) (refl, runs.1) inside small enough) in
+    elim has [
+      | inl here ↦
+          ( row, subst (λ k. Runs (pick (λ cell. cell.chain) cells) (chain_of cells k) row) (sym here) runs.1, distinct.1, ap (depth cells fuel) here ∙ whole, omega
+          , λ j there. inr there
+          , λ j either. elim either [ inl is ↦ inr (inl (is ∙ sym here)) | inr there ↦ inl there ] )
+      | inr there ↦
+          let rest = rest_of cells fuel (chain_of cells i) s row runs.1 distinct.1 (λ j has. inside j (inr has)) small (omega enough) there in
+          ( rest.0, rest.1, rest.2, rest.3, omega (rest.4), λ j has. inr (rest.5 j has)
+          , λ j either. elim either [ inl is ↦ inr (inr (omega (rest.3, rest.4, whole, ap (depth cells fuel) is))) | inr later ↦ rest.6 j later ] ) ]
+
+-- What a search of a chain says of all its slots.
+abbrev pub Searched : List Cell → ℕ → ℕ → List ℕ → Option ℕ → Type 0
+Searched cells capacity tag row none = (j : ℕ) → Has j row → tag_of cells j ≢ tag
+Searched cells capacity tag row (some s) = Has s row × (tag_of cells s ≡ tag)
+    × ((j : ℕ) → Has j row → tag_of cells j ≡ tag → (j ≡ s) ⊎ (depth cells capacity j < depth cells capacity s))
+
+pub searched : (cells : List Cell) (capacity fuel tag at : ℕ) (row : List ℕ) → Runs (pick (λ cell. cell.chain) cells) at row → Distinct row
+    → ((i : ℕ) → Has i row → i < length cells) → length cells ≤ nowhere → length row ≤ fuel → length row ≤ capacity
+    → Searched cells capacity tag row (search cells fuel tag at)
+searched cells capacity zero tag at [] runs distinct inside small enough fits = λ j has. absurd has
+searched cells capacity zero tag at (i ∷ row) runs distinct inside small enough fits = absurd (omega enough)
+searched cells capacity (suc fuel) tag at [] runs distinct inside small enough fits =
+    subst (Searched cells capacity tag [])
+      (sym (ap (λ got. elim got [ some cell ↦ cond (eqb cell.tag tag) (some at) (search cells fuel tag cell.chain) | none ↦ none ]) (get_elem?-eq-none cells (omega (runs, small)))))
+      (λ j has. absurd has)
+searched cells capacity (suc fuel) tag at (i ∷ row) runs distinct inside small enough fits =
+    let found = cell_at cells i (inside i (inl refl)) in
+    let step : search cells (suc fuel) tag at ≡ cond (eqb (tag_of cells i) tag) (some i) (search cells fuel tag (chain_of cells i)) =
+        ap (search cells (suc fuel) tag) runs.0
+          ∙ ap (λ got. elim got [ some cell ↦ cond (eqb cell.tag tag) (some i) (search cells fuel tag cell.chain) | none ↦ none ]) found.1
+          ∙ sym (ap (λ got. cond (eqb (elim got [ some cell ↦ cell.tag | none ↦ nowhere ]) tag) (some i) (search cells fuel tag (elim got [ some cell ↦ cell.chain | none ↦ nowhere ]))) found.1) in
+    subst (Searched cells capacity tag (i ∷ row)) (sym step) (go (eqb (tag_of cells i) tag) refl
+      (λ less. searched cells capacity fuel tag (chain_of cells i) row runs.1 distinct.1 (λ j has. inside j (inr has)) small (omega enough) (omega fits)))
+  where
+    go : (is : Bool) → eqb (tag_of cells i) tag ≡ is → (⊤ → Searched cells capacity tag row (search cells fuel tag (chain_of cells i)))
+        → Searched cells capacity tag (i ∷ row) (cond (eqb (tag_of cells i) tag) (some i) (search cells fuel tag (chain_of cells i)))
+    go true is _ = subst (λ is. Searched cells capacity tag (i ∷ row) (cond is (some i) (search cells fuel tag (chain_of cells i)))) (sym is)
+        ( inl refl, (eqb-eq-true_iff (tag_of cells i) tag).0 is
+        , λ j either _. elim either [
+          | inl here ↦ inl here
+          | inr there ↦
+              let rest = rest_of cells capacity (chain_of cells i) j row runs.1 distinct.1 (λ j has. inside j (inr has)) small (omega fits) there in
+              let whole : depth cells capacity i ≡ suc (length row) = ap length (walk_runs cells capacity i (i ∷ row) (refl, runs.1) inside small fits) in
+              inr (omega (rest.3, rest.4, whole)) ] )
+    go false is later = subst (λ is. Searched cells capacity tag (i ∷ row) (cond is (some i) (search cells fuel tag (chain_of cells i)))) (sym is)
+        (more (search cells fuel tag (chain_of cells i)) (later tt))
+      where
+        not : tag_of cells i ≢ tag
+        not = (eqb-eq-false_iff (tag_of cells i) tag).0 is
+        more : (result : Option ℕ) → Searched cells capacity tag row result → Searched cells capacity tag (i ∷ row) result
+        more none all = λ j either. elim either [ inl here ↦ λ same. not (ap (tag_of cells) (sym here) ∙ same) | inr there ↦ all j there ]
+        more (some s) found = (inr found.0, found.1, λ j either same. elim either [
+            | inl here ↦ absurd (not (ap (tag_of cells) (sym here) ∙ same))
+            | inr there ↦ found.2 j there same ])
+
+-- ---- How many slots a row can have
+
+abbrev pub unuse : Cell → Cell
+unuse cell = record cell { used = false }
+
+pub used_less : (cells : List Cell) (i : ℕ) → Used cells i → used (edit unuse i cells) + 1 ≡ used cells
+used_less [] i is = absurd (grind only is)
+used_less (cell ∷ cells) zero is = omega (ap {B = ℕ} (λ is. cond is 1 0) is)
+used_less (cell ∷ cells) (suc i) is = omega (used_less cells i is, ap used (edit_suc unuse i cell cells))
+
+pub no_more : (cells : List Cell) (row : List ℕ) → Distinct row → ((i : ℕ) → Has i row → Used cells i) → length row ≤ used cells
+no_more cells [] distinct all = omega
+no_more cells (i ∷ row) distinct all =
+    let fewer = no_more (edit unuse i cells) row distinct.1
+        (λ j has. peek_far false (λ cell. cell.used) unuse i j cells (λ is. distinct.0 (subst (λ k. Has k row) is has)) ∙ all j (inr has)) in
+    omega (fewer, used_less cells i (all i (inl refl)))
+
+-- ---- Slots with their values
+
+pub entry_part : {T A : Type 0} (missing : A) (f : Cell → A) (entries : List (slab-Entry T)) (i : ℕ) (entry : slab-Entry T) → get_elem? entries i ≡ some entry
+    → peek missing f (cells entries) i ≡ f (cell_of entry)
+entry_part missing f entries i entry is =
+    ap (λ got. elim got [ some cell ↦ f cell | none ↦ missing ]) (cells_at entries i ∙ ap (λ got. elim got [ some entry ↦ some (cell_of entry) | none ↦ none ]) is)
+
+abbrev is_there : Option Cell → Bool
+is_there none = false
+is_there (some cell) = cell.used
+
+pub value_used : {T : Type 0} (entries : List (slab-Entry T)) (i : ℕ) → is_used (cells entries) i ≡ elim (at entries i) [ some _ ↦ true | none ↦ false ]
+value_used entries i = ap (λ got. elim got [ some cell ↦ cell.used | none ↦ false ]) (cells_at entries i) ∙ go (get_elem? entries i)
+  where
+    go : {T : Type 0} (found : Option (slab-Entry T)) → is_there (elim found [ some entry ↦ some (cell_of entry) | none ↦ none ]) ≡ elim (held found) [ some _ ↦ true | none ↦ false ]
+    go none = refl
+    go (some _) = refl
+
+first_is : {T : Type 0} (x y : T) → some x ≡ some y → x ≡ y
+first_is x y is = grind only is
+
+pub cells_set : {T : Type 0} (entries : List (slab-Entry T)) (i : ℕ) (before after : slab-Entry T) → get_elem? entries i ≡ some before → (g : Cell → Cell) → cell_of after ≡ g (cell_of before)
+    → cells (set entries i after) ≡ edit g i (cells entries)
+cells_set [] i before after is g same = absurd (grind only is)
+cells_set (entry ∷ entries) zero before after is g same = ap (λ first. first ∷ cells entries) (same ∙ ap (λ e. g (cell_of e)) (sym (first_is entry before is)))
+cells_set (entry ∷ entries) (suc i) before after is g same = ap (λ rest. cell_of entry ∷ rest) (cells_set entries i before after is g same) ∙ sym (edit_suc g i (cell_of entry) (cells entries))
+
+pub edit_none : (g : Cell → Cell) (i : ℕ) (cells : List Cell) → ((cell : Cell) → g cell ≡ cell) → edit g i cells ≡ cells
+edit_none g i [] same = refl
+edit_none g zero (cell ∷ cells) same = ap (λ first. first ∷ cells) (same cell)
+edit_none g (suc i) (cell ∷ cells) same = edit_suc g i cell cells ∙ ap (λ rest. cell ∷ rest) (edit_none g i cells same)

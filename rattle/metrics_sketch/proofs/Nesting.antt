@@ -1,0 +1,134 @@
+-- Buckets of a coarser scale are made of whole buckets of a finer one, and one
+-- that is above a threshold has no part in the zero bucket of a smaller threshold.
+from RattleGenerated.Prelude use ThisTarget
+mod Nesting ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌^◌, ◌+◌ as ◌+ₙ◌, ◌-◌ as ◌-ₙ◌, ◌*◌ as ◌*ₙ◌, ◌/◌, ◌%◌, ◌≤◌ as ◌≤ₙ◌, ◌<◌ as ◌<ₙ◌
+from Rattle.metrics_sketch.crate.proofs.Bucket use InBucket, z, width, le, add, mul
+from Rattle.metrics_sketch.crate.proofs.Edges use mono, whole_mul, whole_add
+from Rattle.metrics_sketch.crate.proofs.Magnitude use nondecreasing, nonnegative, real, successor_bucket
+from Rattle.metrics_sketch.specs.Buckets use Above, Kept, parent, steps
+from Rattle.metrics_sketch.specs.Mapping use boundary, clamp
+from Rattle.core.specs.Lemmas.Numbers.Elementary.Moves use exp2_mono
+from Rattle.core.specs.Numbers.Elementary.Functions use exp2
+from RattleFloats.Solve.Real use atom, follows, lin, of_≡, multiple, to_≡, ◌&◌, ◌✕◌
+from RattleIntegers.Integer use ℤ, floor_div, negsuc, pos, positive_part, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌≤ℤ◌, ◌<ℤ◌
+from native.Bits use two-pow-pos
+from native.Nat use div-add-mod, div-div-eq-div-mul, div-le_self, mod-lt, pow-add
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_field
+from reals.Field.CompleteField use rat, whole, 𝟘, 𝟙, ◌*◌, ◌+◌, ◌≤◌, ◌<◌
+from reals.Field.FieldLaws use not-≤_of_<
+from reals.Rational.Rat use ◌//◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- The parent of a parent.
+pub twice : (a b : ℕ) (offset : ℤ) → parent b (parent a offset) ≡ parent (a +ₙ b) offset
+twice a b (pos n) = ap pos (div-div-eq-div-mul n (2 ^ a) (2 ^ b) ∙ ap (λ k. n / k) (sym (pow-add 2 a b)))
+twice a b (negsuc n) = ap negsuc (div-div-eq-div-mul n (2 ^ a) (2 ^ b) ∙ ap (λ k. n / k) (sym (pow-add 2 a b)))
+
+-- It starts at or before its part.
+below : (offset : ℤ) (n : ℕ) → 0 <ₙ n → floor_div offset n *ℤ pos n ≤ℤ offset
+below (pos m) n p = grind_qf only (div-add-mod m n)
+below (negsuc m) n p = grind_qf only (div-add-mod m n, mod-lt m {m = n} p)
+
+within : (offset : ℤ) (n : ℕ) → offset ≤ℤ pos 2147483647 → floor_div offset n ≤ℤ pos 2147483647
+within (pos m) n h =
+    let small = div-le_self m n in
+    grind_qf only (h, small)
+within (negsuc m) n h = grind_qf
+
+abbrev places : ℤ → ℕ
+places s = positive_part (pos 20 -ℤ s)
+
+wide : (s : ℤ) → s ≤ℤ pos 20 → width s ≡ whole (2 ^ places s) * rat (1 // 1048576)
+wide (pos n) h =
+    let same : places (pos n) ≡ 20 -ₙ n = grind_qf in
+    ap (λ k. whole {R = ℝ} (2 ^ k) * rat (1 // 1048576)) (sym same)
+wide (negsuc n) h =
+    let same : places (negsuc n) ≡ suc n +ₙ 20 = grind_qf in
+    let split : 2 ^ places (negsuc n) ≡ 2 ^ suc n *ₙ 1048576 = ap (λ k. 2 ^ k) same ∙ pow-add 2 (suc n) 20 in
+    let real_split = ap (whole {R = ℝ}) split ∙ whole_mul (2 ^ suc n) 1048576 in
+    to_≡ (lin (multiple (rat (1 // 1048576)) (of_≡ real_split)) (reify atom) unfold follows in tt)
+
+-- A coarse bucket is as wide as all its parts.
+nested : (s t : ℤ) → t ≤ℤ s → s ≤ℤ pos 20 → width t ≡ whole (2 ^ steps s t) * width s
+nested s t le_s high =
+    let sum : steps s t +ₙ places s ≡ places t = grind_qf in
+    let split : 2 ^ places t ≡ 2 ^ steps s t *ₙ 2 ^ places s = ap (λ k. 2 ^ k) (sym sum) ∙ pow-add 2 (steps s t) (places s) in
+    let real_split = ap (whole {R = ℝ}) split ∙ whole_mul (2 ^ steps s t) (2 ^ places s) in
+    let one = wide t grind_qf in
+    let two = wide s high in
+    to_≡ (lin (of_≡ one & multiple (whole (2 ^ steps s t)) (of_≡ two) & multiple (rat (1 // 1048576)) (of_≡ real_split))
+        (reify atom) unfold follows in tt)
+
+-- The finest buckets are the narrowest.
+narrow : (s : ℤ) → s ≤ℤ pos 20 → width (pos 20) ≤ width s
+narrow s high =
+    let one : 𝟙 ≤ whole {R = ℝ} (2 ^ steps (pos 20) s) = mono 1 (2 ^ steps (pos 20) s) (two-pow-pos (steps (pos 20) s)) in
+    lin (one ✕ nonnegative (pos 20) & of_≡ (nested (pos 20) s high grind_qf)) (reify atom) unfold follows in tt
+
+-- With these edges the part would be below the threshold and its bucket above it.
+apart : (s : ℤ) (small large : ℕ) (edge : ℝ) → negsuc 3 ≤ℤ s → s ≤ℤ pos 20 → 0 <ₙ small → small ≤ₙ large → large <ₙ 9218868437227405311
+    → real (large +ₙ 1) ≤ exp2 edge → edge ≤ z (boundary small s) * width s → ⊥
+apart s small large edge low high some order less over under =
+    let clamp_s : clamp s ≡ s = grind_qf only (low, high) in
+    let here : InBucket s (boundary small s) (real (small +ₙ 1)) =
+        subst (λ k. InBucket k (boundary small s) (real (small +ₙ 1))) clamp_s
+          (successor_bucket small s some (omega only (order, less)) low high) in
+    let rising = nondecreasing (small +ₙ 1) (large +ₙ 1) (omega only order) (omega only less) in
+    let edges = exp2_mono edge (z (boundary small s) * width s) under in
+    absurd (not-≤_of_< _ _ here.0 (lin (rising & over & edges) (reify atom) unfold follows in tt))
+
+pub kept : (s t : ℤ) (small large : ℕ) (bucket : ℤ) → negsuc 3 ≤ℤ t → t ≤ℤ s → s ≤ℤ pos 20 → small ≤ₙ large
+    → Above t large bucket → Kept (boundary small s) (steps s t) bucket
+kept s t small large bucket low finer high order (finite, above) offset from upto same =
+    let cases : (small ≡ 0) ⊎ ((large ≡ 9218868437227405311) ⊎ ((0 <ₙ small) × (large <ₙ 9218868437227405311))) = omega in
+    elim cases [
+      | inl none_left ↦ rw none_left from
+      | inr (inl most) ↦ elim above [
+          | inr (less, _) ↦ absurd (omega only (less, most))
+          | inl strict ↦
+            let top : pos 2147483647 <ℤ bucket = subst (λ k. boundary k t <ℤ bucket) most strict in
+            let fits = within offset (2 ^ steps s t) upto in
+            absurd (grind_qf only (top, fits, same)) ]
+      | inr (inr (some_left, less)) ↦
+        let choice : (boundary small s ≤ℤ offset) ⊎ (offset +ℤ pos 1 ≤ℤ boundary small s) = grind_qf in
+        elim choice [
+          | inl ok ↦ ok
+          | inr wrong ↦
+            let some_large : 0 <ₙ large = omega only (order, some_left) in
+            let d = 2 ^ steps s t in
+            let start : z bucket * whole d + 𝟙 ≤ z (boundary small s) =
+                subst (λ q. z q * whole d + 𝟙 ≤ z (boundary small s)) same
+                  (lin (le _ _ (below offset d (two-pow-pos (steps s t))) & of_≡ (mul (parent (steps s t) offset) d)
+                    & le _ _ wrong & of_≡ (add offset 1)) (reify atom) unfold follows in tt) in
+            let coarse = nested s t finer high in
+            elim above [
+              | inl strict ↦
+                let there : InBucket t (boundary large t) (real (large +ₙ 1)) =
+                    subst (λ k. InBucket k (boundary large t) (real (large +ₙ 1))) (grind_qf only (low, finer, high))
+                      (successor_bucket large t some_large less low (grind_qf only (finer, high))) in
+                let next : boundary large t +ℤ pos 1 ≤ℤ bucket = grind_qf only strict in
+                let second : z (boundary large t) + 𝟙 ≤ z bucket =
+                    lin (le _ _ next & of_≡ (add (boundary large t) 1)) (reify atom) unfold follows in tt in
+                let count : 𝟘 ≤ whole d = mono 0 d omega in
+                let third : (z (boundary large t) + 𝟙) * whole d ≤ z (boundary small s) =
+                    lin (second ✕ count & start) (reify atom) unfold follows in tt in
+                absurd (apart s small large ((z (boundary large t) + 𝟙) * width t) (grind_qf only (low, finer)) high some_left order less there.1
+                  (lin (third ✕ nonnegative s & multiple (z (boundary large t) + 𝟙) (of_≡ coarse)) (reify atom) unfold follows in tt))
+              | inr (_, starts) ↦
+                let there : InBucket (pos 20) (boundary large (pos 20)) (real (large +ₙ 1)) =
+                    successor_bucket large (pos 20) some_large less grind_qf grind_qf in
+                let e = 2 ^ steps (pos 20) t in
+                let second : z (boundary large (pos 20)) ≤ z bucket * whole e =
+                    lin (le _ _ starts & of_≡ (mul bucket e)) (reify atom) unfold follows in tt in
+                let fine = nested (pos 20) t (grind_qf only (finer, high)) grind_qf in
+                let third : z (boundary large (pos 20)) * width (pos 20) ≤ z bucket * width t =
+                    lin (second ✕ nonnegative (pos 20) & multiple (z bucket) (of_≡ fine)) (reify atom) unfold follows in tt in
+                absurd (apart s small large ((z (boundary large (pos 20)) + 𝟙) * width (pos 20)) (grind_qf only (low, finer)) high some_left order less there.1
+                  (lin (third & narrow s high & start ✕ nonnegative s & multiple (z bucket) (of_≡ coarse)) (reify atom) unfold follows in tt))
+            ]
+        ]
+    ]

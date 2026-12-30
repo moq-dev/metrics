@@ -1,0 +1,255 @@
+-- A lookup finds a series if there is one: a search goes through all under its tag, and each is filed under what it tells.
+from RattleGenerated.Prelude use ThisTarget
+mod Lookup ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, inl, inr, length, refl, true, ℕ, ⊤, ◌+◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
+from Prim.Native.Nat use suc, zero
+from native.List use get_elem?
+from native.Nat use mod-eq_of_lt
+from Prim.Native.Nat use ◌%◌, ◌^◌
+use Rattle.metrics_ring.types as types
+from Rattle.metrics_ring.types use series-SeriesId, slab-Entry
+from Rattle.metrics_ring.crate.needs use
+    slab-impl-Slab-K-T-first-returns-clause-ends-goal, slab-impl-Slab-K-T-first-returns-in_err-get-clause-ends-goal, place-impl-HotRing-is_at-returns-goal, place-impl-HotRing-is_series-returns-goal, place-impl-HotRing-find_exact-returns-in_err-at-goal, place-impl-HotRing-find_exact-returns-in_err-get-goal, place-impl-HotRing-find_exact-returns-then-is_series-goal, place-impl-HotRing-find_exact-returns-goal, place-impl-HotRing-find_exact-loop-at-init-goal, place-impl-HotRing-find_exact-loop-at-preserved-goal, place-impl-HotRing-find_overflow-returns-in_err-at-goal, place-impl-HotRing-find_overflow-returns-in_err-get-goal, place-impl-HotRing-find_overflow-returns-then-is_series-goal, place-impl-HotRing-find_overflow-returns-goal, place-impl-HotRing-find_overflow-loop-at-init-goal, place-impl-HotRing-find_overflow-loop-at-preserved-goal
+from Rattle.metrics_ring.crate.proofs.Cells use cell_at, used_there, value_used
+from Rattle.metrics_ring.crate.proofs.Names use cell_uses, once_self
+from Rattle.metrics_ring.crate.proofs.Filed use some_same
+from Rattle.core.specs.Lemmas.Traits.CmpLists use list_cmp_itself, nat_eq_is_eqb, same_if_list_cmp
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, is_eq, Less, nat_cmp, Ordering, text_cmp, text_eq
+from native.Bool use eqb, eqb-eq-true_iff
+from Rattle.metrics_ring.specs.Identity use series_tag, asked, stamped, Tells, want
+from Rattle.metrics_ring.specs.Ledger use cell, is_folded, Filed, Finds, Ring, Seeks, side, told
+from Rattle.metrics_ring.specs.Links use Cell, depth, Used, walk
+from Rattle.metrics_ring.specs.Names use label_uses, Prefixes, scope_at, series_uses, tell, tell_labels, Text, Told
+from Rattle.metrics_ring.specs.Parts use SlabParts
+from Rattle.metrics_ring.specs.Series use Series
+from Rattle.metrics_ring.specs.Slab use Hunts, tag_at, at, cells, Left, to_go, Under
+from Rattle.metrics_ring.specs.Symbols use Pool, refs_at, text_at
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Searches of one slab
+
+depth_some : (cells : List Cell) (capacity i : ℕ) → 0 < capacity → Used cells i → 0 < depth cells capacity i
+depth_some cells zero i bad _ = absurd (omega bad)
+depth_some cells (suc fuel) i _ used =
+    let (cell, there) = cell_at cells i (used_there cells i used) in
+    subst (λ (got : Option Cell). 0 < length (elim got [ Some cell ↦ i ∷ walk cells fuel cell.chain | None ↦ [] ])) (sym there) omega
+
+pub slab-impl-Slab-K-T-first-returns-clause-ends {𝓁} : slab-impl-Slab-K-T-first-returns-clause-ends-goal {𝓁}
+slab-impl-Slab-K-T-first-returns-clause-ends generics known =
+    let old = known.fields_of-self in
+    rw old.is (λ i under. depth_some (cells old.entries) old.capacity i known.invariant_of-self.linked.0 under.0)
+
+pub slab-impl-Slab-K-T-first-returns-in_err-get-clause-ends {𝓁} : slab-impl-Slab-K-T-first-returns-in_err-get-clause-ends-goal {𝓁}
+slab-impl-Slab-K-T-first-returns-in_err-get-clause-ends generics known =
+    let old = known.fields_of-self in
+    rw old.is (λ i under. depth_some (cells old.entries) old.capacity i known.invariant_of-self.linked.0 under.0)
+
+pub under_there : {T : Type 0} (slab : SlabParts (slab-Entry T)) (tag i : ℕ) → Under slab tag i → at slab.entries i ≡ None → ⊥
+under_there slab tag i under none = absurd (grind only (under.0, value_used slab.entries i, none))
+
+-- ---- Whether a series is what is asked for
+
+equal : (one : Ordering) → is_eq one ≡ true → one ≡ Equal
+equal Less bad = absurd (grind only bad)
+equal Equal _ = refl
+equal Greater bad = absurd (grind only bad)
+
+number_eq : (x y : ℕ) → nat_cmp x y ≡ Equal → x ≡ y
+number_eq x y is = (eqb-eq-true_iff x y).0 (subst (λ (eq : ℕ → ℕ → Bool). eq x y ≡ true) nat_eq_is_eqb (ap is_eq is))
+
+pub texts_same : (a b : Text) → text_eq a b ≡ true → a ≡ b
+texts_same a b is = same_if_list_cmp nat_cmp a b (equal (text_cmp a b) is) number_eq
+
+pub texts_equal : (a b : Text) → a ≡ b → text_eq a b ≡ true
+texts_equal a b same = subst (λ b. text_eq a b ≡ true) same
+    (ap is_eq (list_cmp_itself nat_cmp a (λ x. equal (nat_cmp x x) (subst (λ (eq : ℕ → ℕ → Bool). eq x x ≡ true) (sym nat_eq_is_eqb) ((eqb-eq-true_iff x x).1 refl)))))
+
+tells_series : (prefixes : Prefixes) (pool : Pool) (series : Series) (identity : types.identity-Identity) (scope : Text) (result : Bool) → series.kind ≡ identity.kind → series.class ≡ identity.class
+    → text_at pool series.name.field-0 ≡ Some identity.name.now → scope_at prefixes series.node.index ≡ Some scope
+    → (result ≡ true → (scope ≡ identity.scope.now) × (tell_labels pool series.labels ≡ want identity.plan.now (stamped identity.labels.peer.now identity.labels.verified.now)))
+    → (scope ≡ identity.scope.now → tell_labels pool series.labels ≡ want identity.plan.now (stamped identity.labels.peer.now identity.labels.verified.now) → result ≡ true)
+    → Tells result (tell prefixes pool series) (asked identity)
+tells_series prefixes pool series identity scope result kind class name at one other =
+    ( λ is. let (same, labels) = one is in
+        let scope-2 : scope_at prefixes series.node.index ≡ Some identity.scope.now = at ∙ ap Some same in
+        grind only (scope-2, name, labels, kind, class)
+    , λ same. other (some_same scope identity.scope.now (sym at ∙ ap (λ (told : Told). told.scope) same)) (ap (λ (told : Told). told.labels) same) )
+
+pub place-impl-HotRing-is_at-returns {𝓁} : place-impl-HotRing-is_at-returns-goal {𝓁}
+place-impl-HotRing-is_at-returns known = λ is.
+    elim known.match-get.branch [
+      | inl way ↦ rw (known.fields_of-self.is)
+          ( ap (λ (got : Option types.prefix-Prefix). elim got [ Some prefix ↦ Some prefix.scope | None ↦ None ]) (rw (way.in-Some.is) at known.get.ensures.value)
+          ∙ ap Some (sym way.as_str.ensures.value ∙ texts_same way.as_str.result.now known.args.scope.now (sym way.eq.ensures.value ∙ sym way.value-is ∙ is)) )
+      | inr way ↦ absurd (grind (way.value-is, is)) ]
+
+pub place-impl-HotRing-is_series-returns {𝓁} : place-impl-HotRing-is_series-returns-goal {𝓁}
+place-impl-HotRing-is_series-returns known = rw (known.fields_of-self.is) (λ is_over i here.
+    let one = known.args.series.now in
+    let self = known.fields_of-self in
+    let prefix = known.in-Some.field-0.now in
+    let identity = known.args.identity.now in
+    let held : (k : ℕ) → series_uses k one ≤ refs_at self.symbols k = λ k. omega (cell_uses is_over i self.tables one here k, known.invariant_of-self.backed k) in
+    let has : 0 < refs_at self.symbols one.name.field-0 = omega (held one.name.field-0, once_self one.name.field-0) in
+    let name = (known.is.ensures.value has).0 known.if-not-is.is in
+    let kind : one.kind ≡ identity.kind = grind (known.eq.ensures.value, known.if-not-eq.is) in
+    let class : one.class ≡ identity.class = grind (known.eq-else-not-eq.ensures.value, known.if-not-eq-else-not-eq.is) in
+    let at : scope_at self.tables.prefixes one.node.index ≡ Some prefix.scope =
+        ap (λ (got : Option types.prefix-Prefix). elim got [ Some prefix ↦ Some prefix.scope | None ↦ None ]) (rw (known.in-Some.is) at known.get-prefix.ensures.value) in
+    tells_series self.tables.prefixes self.symbols one identity prefix.scope known.after-if-eq.value kind class name at
+      (λ yes_it. elim known.after-if-eq.branch [
+        | inl way ↦
+          let list : way.deref.result.now ≡ one.labels = grind (way.deref.ensures.value) in
+          ( sym known.as_str.ensures.value ∙ texts_same known.as_str.result.now identity.scope.now (sym known.eq-2.ensures.value ∙ way.if-eq.is)
+          , subst (λ labels. tell_labels self.symbols labels ≡ want identity.plan.now (stamped identity.labels.peer.now identity.labels.verified.now)) list
+              ((way.matches.ensures.value (subst (λ labels. (k : ℕ) → label_uses labels k ≤ refs_at self.symbols k) (sym list) (λ k. omega (held k)))).0 way.if-matches.is) )
+        | inr way ↦ absurd (grind (way.value-is, yes_it)) ])
+      (λ scope labels. elim known.after-if-eq.branch [
+        | inl way ↦ way.value-is
+        | inr way ↦ elim way.not-then-eq.branch [
+          | inl way ↦ absurd (grind (way.if-eq.is, known.eq-2.ensures.value ∙ texts_equal known.as_str.result.now identity.scope.now (known.as_str.ensures.value ∙ scope)))
+          | inr way ↦ let list : way.deref.result.now ≡ one.labels = grind (way.deref.ensures.value) in absurd (grind (way.if-matches.is,
+              (way.matches.ensures.value (subst (λ labels. (k : ℕ) → label_uses labels k ≤ refs_at self.symbols k) (sym list) (λ k. omega (held k)))).1
+                (subst (λ those. tell_labels self.symbols those ≡ want identity.plan.now (stamped identity.labels.peer.now identity.labels.verified.now)) (sym list) labels))) ] ]))
+
+-- ---- The loops
+
+-- What a search among the series under a tag says.
+abbrev Answers : Bool → ℕ → Told → Ring → Option ℕ → Type 0
+Answers is_over tag want ring None = (i : ℕ) → Under (side is_over ring.tables) tag i → told is_over i ring ≡ Some want → ⊥
+Answers is_over tag want ring (Some i) = told is_over i ring ≡ Some want
+
+abbrev pub index_of : Option (types.slab-Slot ⊤) → Option ℕ
+index_of got = elim got [ Some slot ↦ Some slot.index | None ↦ None ]
+
+-- The same whatever the search is for.
+pub hunt_first : {T : Type 0} (slab : SlabParts (slab-Entry T)) (tag : ℕ) (Is : ℕ → Type 0) (first : Option (types.slab-Slot ⊤))
+    → ((i : ℕ) → Under slab tag i → Left slab (index_of first) i)
+    → ((slot : _) → first ≡ Some slot → Under slab tag slot.index × (to_go slab (Some slot.index) ≤ slab.len))
+    → Hunts slab tag Is (index_of first) 0
+hunt_first slab tag Is None all found = (tt, λ i under. absurd (all i under))
+hunt_first slab tag Is (Some slot) all found = let (under, short) = found slot refl in ((under, omega short), λ i under. inl (all i under))
+
+-- The one that the search is at isn't it, so it goes on.
+pub hunt_next : {T : Type 0} (slab : SlabParts (slab-Entry T)) (tag : ℕ) (Is : ℕ → Type 0) (slot : types.slab-Slot ⊤) (next : Option (types.slab-Slot ⊤)) (steps : ℕ) → Hunts slab tag Is (Some slot.index) steps
+    → (Is slot.index → ⊥)
+    → (Under slab tag slot.index → (i : ℕ) → Under slab tag i → Left slab (Some slot.index) i → (i ≡ slot.index) ⊎ Left slab (index_of next) i)
+    → (Under slab tag slot.index → (after : _) → next ≡ Some after → Under slab tag after.index × (to_go slab (Some after.index) < to_go slab (Some slot.index)))
+    → Hunts slab tag Is (index_of next) (suc steps)
+hunt_next {T} slab tag Is slot next steps ((under, short), rest) other all found =
+    (here next (λ after is. found under after is), λ i is. elim (rest i is) [
+      | inr no_it ↦ inr no_it
+      | inl left ↦ elim (all under i is left) [
+        | inl same ↦ inr (λ is. other (subst Is same is))
+        | inr left ↦ inl left ] ])
+  where
+    here : (next : Option (types.slab-Slot ⊤)) → ((after : _) → next ≡ Some after → Under slab tag after.index × (to_go slab (Some after.index) < to_go slab (Some slot.index)))
+        → elim (index_of next) [ Some i ↦ Under slab tag i × (to_go slab (Some i) + suc steps ≤ slab.len) | None ↦ ⊤ ]
+    here None _ = tt
+    here (Some after) found = let (under, less) = found after refl in (under, omega (less, short))
+
+-- Nothing is left to look at.
+pub hunt_none : {T : Type 0} (slab : SlabParts (slab-Entry T)) (tag : ℕ) (Is : ℕ → Type 0) (steps : ℕ) → Hunts slab tag Is None steps → (i : ℕ) → Under slab tag i → Is i → ⊥
+hunt_none slab tag Is steps (_, rest) i under is = elim (rest i under) [ inl bad ↦ absurd bad | inr no_it ↦ absurd (no_it is) ]
+
+pub hunt_end : {T : Type 0} (slab : SlabParts (slab-Entry T)) (tag : ℕ) (Is : ℕ → Type 0) (at : Option ℕ) (steps : ℕ) → Hunts slab tag Is at steps → slab.len ≤ steps
+    → ((i : ℕ) → Under slab tag i → 0 < to_go slab (Some i)) → (i : ℕ) → Under slab tag i → Is i → ⊥
+hunt_end slab tag Is None steps hunts _ _ = hunt_none slab tag Is steps hunts
+hunt_end slab tag Is (Some at) steps ((under, short), _) all ends = absurd (omega (short, all, ends at under))
+
+-- Whatever tells what was asked is filed there, so no other slot has to be looked at.
+finds_none : (is_over : Bool) (tag : ℕ) (identity : types.identity-Identity) (ring : Ring) → Filed ring.tables ring.symbols ring.seeds
+    → Answers is_over tag (asked identity) ring None → tag ≡ series_tag ring.seeds (asked identity) → is_folded identity.class ≡ is_over → Finds (asked identity) ring None
+finds_none is_over tag identity ring filed none tagged class is_over-2 i is = go (cell is_over-2 i ring.tables) refl
+  where
+    go : (found : Option Series) → cell is_over-2 i ring.tables ≡ found → ⊥
+    go None gone = absurd (grind only (is, gone))
+    go (Some series) here =
+        let tells : tell ring.tables.prefixes ring.symbols series ≡ asked identity = some_same _ _ (sym (ap (λ found. elim found [ Some series ↦ Some (tell ring.tables.prefixes ring.symbols series) | None ↦ None ]) here) ∙ is) in
+        let (at_tag, folded) = filed is_over-2 i series here in
+        let same : is_over-2 ≡ is_over = sym folded ∙ ap (λ (told : Told). is_folded told.class) tells ∙ class in
+        let used : Used (cells (side is_over-2 ring.tables).entries) i = value_used (side is_over-2 ring.tables).entries i ∙ ap (λ found. elim found [ Some _ ↦ true | None ↦ false ]) here in
+        let under : Under (side is_over-2 ring.tables) tag i = (used, at_tag ∙ ap (series_tag ring.seeds) tells ∙ sym tagged) in
+        subst (λ is_over. Under (side is_over ring.tables) tag i → told is_over i ring ≡ Some (asked identity) → ⊥) (sym same) (none i) under is
+
+pub place-impl-HotRing-find_exact-returns-in_err-at {𝓁} : place-impl-HotRing-find_exact-returns-in_err-at-goal {𝓁}
+place-impl-HotRing-find_exact-returns-in_err-at known =
+    finds_none false known.args.tag known.args.identity.now known.args.self.now (rw (known.fields_of-self.is) known.invariant_of-self.filed)
+      (hunt_none (side false known.args.self.now.tables) known.args.tag (λ i. told false i known.args.self.now ≡ Some (asked known.args.identity.now)) known.loop-at.for-counter
+        (subst (λ at. Seeks false known.args.tag (asked known.args.identity.now) known.args.self.now (index_of at) known.loop-at.for-counter) known.in_err-at.is known.loop-at.invariant))
+
+pub place-impl-HotRing-find_exact-returns-in_err-get {𝓁} : place-impl-HotRing-find_exact-returns-in_err-get-goal {𝓁}
+place-impl-HotRing-find_exact-returns-in_err-get known =
+    let seeks : Seeks false known.args.tag (asked known.args.identity.now) known.args.self.now (Some known.in_ok-at.field-0.index) known.loop-at.for-counter =
+        subst (λ at. Seeks false known.args.tag (asked known.args.identity.now) known.args.self.now (index_of at) known.loop-at.for-counter) known.in_ok-at.is known.loop-at.invariant in
+    absurd (under_there (side false known.args.self.now.tables) known.args.tag known.in_ok-at.field-0.index seeks.0.0
+      (rw (known.fields_of-self.is) (rw (known.in_err-get.is) at known.get.ensures.value)))
+
+pub place-impl-HotRing-find_exact-returns-then-is_series {𝓁} : place-impl-HotRing-find_exact-returns-then-is_series-goal {𝓁}
+place-impl-HotRing-find_exact-returns-then-is_series known = λ _ _.
+    let here : cell false known.in_ok-at.field-0.index known.args.self.now.tables ≡ Some known.in_ok-get.field-0.now = rw (known.fields_of-self.is) (rw (known.in_ok-get.is) at known.get.ensures.value) in
+    ap (λ found. elim found [ Some series ↦ Some (tell known.args.self.now.tables.prefixes known.args.self.now.symbols series) | None ↦ None ]) here
+      ∙ ap Some ((known.is_series.ensures.value false known.in_ok-at.field-0.index here).0 known.if-is_series.is)
+
+pub place-impl-HotRing-find_exact-returns {𝓁} : place-impl-HotRing-find_exact-returns-goal {𝓁}
+place-impl-HotRing-find_exact-returns known =
+    finds_none false known.args.tag known.args.identity.now known.args.self.now (rw (known.fields_of-self.is) known.invariant_of-self.filed)
+      (hunt_end (side false known.args.self.now.tables) known.args.tag (λ i. told false i known.args.self.now ≡ Some (asked known.args.identity.now)) (index_of known.loop-at.at) known.loop-at.for-counter known.loop-at.invariant
+        (rw (known.fields_of-self.is) (omega (known.loop-at-test.is, known.len.ensures.value))) (rw (known.fields_of-self.is) known.first-at.ensures.ends))
+
+pub place-impl-HotRing-find_exact-loop-at-init {𝓁} : place-impl-HotRing-find_exact-loop-at-init-goal {𝓁}
+place-impl-HotRing-find_exact-loop-at-init known =
+    hunt_first (side false known.args.self.now.tables) known.args.tag (λ i. told false i known.args.self.now ≡ Some (asked known.args.identity.now)) known.first-at.result (rw (known.fields_of-self.is) known.first-at.ensures.all) (rw (known.fields_of-self.is) known.first-at.ensures.found)
+
+pub place-impl-HotRing-find_exact-loop-at-preserved {𝓁} : place-impl-HotRing-find_exact-loop-at-preserved-goal {𝓁}
+place-impl-HotRing-find_exact-loop-at-preserved known =
+    let seeks : Seeks false known.args.tag (asked known.args.identity.now) known.args.self.now (Some known.in_ok-at.field-0.index) known.loop-at.for-counter =
+        subst (λ at. Seeks false known.args.tag (asked known.args.identity.now) known.args.self.now (index_of at) known.loop-at.for-counter) known.in_ok-at.is known.loop-at.invariant in
+    let here : cell false known.in_ok-at.field-0.index known.args.self.now.tables ≡ Some known.in_ok-get.field-0.now = rw (known.fields_of-self.is) (rw (known.in_ok-get.is) at known.get.ensures.value) in
+    let counts : suc known.loop-at.for-counter ≡ (known.loop-at.for-counter + 1) % (2 ^ 32) =
+        let less : (known.loop-at.for-counter + 1) % (2 ^ 32) ≡ known.loop-at.for-counter + 1 = mod-eq_of_lt (omega (known.loop-at-test.is, known.len.range)) in omega less in
+    subst (Seeks false known.args.tag (asked known.args.identity.now) known.args.self.now (index_of known.after-at.result)) counts (hunt_next (side false known.args.self.now.tables) known.args.tag (λ i. told false i known.args.self.now ≡ Some (asked known.args.identity.now)) known.in_ok-at.field-0 known.after-at.result known.loop-at.for-counter seeks
+      (λ is. absurd (grind (known.if-is_series.is, (known.is_series.ensures.value false known.in_ok-at.field-0.index here).1
+        (some_same _ _ (sym (ap (λ found. elim found [ Some series ↦ Some (tell known.args.self.now.tables.prefixes known.args.self.now.symbols series) | None ↦ None ]) here) ∙ is)))))
+      (rw (known.fields_of-self.is) known.after-at.ensures.all) (rw (known.fields_of-self.is) known.after-at.ensures.found))
+
+pub place-impl-HotRing-find_overflow-returns-in_err-at {𝓁} : place-impl-HotRing-find_overflow-returns-in_err-at-goal {𝓁}
+place-impl-HotRing-find_overflow-returns-in_err-at known =
+    finds_none true known.args.tag known.args.identity.now known.args.self.now (rw (known.fields_of-self.is) known.invariant_of-self.filed)
+      (hunt_none (side true known.args.self.now.tables) known.args.tag (λ i. told true i known.args.self.now ≡ Some (asked known.args.identity.now)) known.loop-at.for-counter
+        (subst (λ at. Seeks true known.args.tag (asked known.args.identity.now) known.args.self.now (index_of at) known.loop-at.for-counter) known.in_err-at.is known.loop-at.invariant))
+
+pub place-impl-HotRing-find_overflow-returns-in_err-get {𝓁} : place-impl-HotRing-find_overflow-returns-in_err-get-goal {𝓁}
+place-impl-HotRing-find_overflow-returns-in_err-get known =
+    let seeks : Seeks true known.args.tag (asked known.args.identity.now) known.args.self.now (Some known.in_ok-at.field-0.index) known.loop-at.for-counter =
+        subst (λ at. Seeks true known.args.tag (asked known.args.identity.now) known.args.self.now (index_of at) known.loop-at.for-counter) known.in_ok-at.is known.loop-at.invariant in
+    absurd (under_there (side true known.args.self.now.tables) known.args.tag known.in_ok-at.field-0.index seeks.0.0
+      (rw (known.fields_of-self.is) (rw (known.in_err-get.is) at known.get.ensures.value)))
+
+pub place-impl-HotRing-find_overflow-returns-then-is_series {𝓁} : place-impl-HotRing-find_overflow-returns-then-is_series-goal {𝓁}
+place-impl-HotRing-find_overflow-returns-then-is_series known = λ _ _.
+    let here : cell true known.in_ok-at.field-0.index known.args.self.now.tables ≡ Some known.in_ok-get.field-0.now = rw (known.fields_of-self.is) (rw (known.in_ok-get.is) at known.get.ensures.value) in
+    ap (λ found. elim found [ Some series ↦ Some (tell known.args.self.now.tables.prefixes known.args.self.now.symbols series) | None ↦ None ]) here
+      ∙ ap Some ((known.is_series.ensures.value true known.in_ok-at.field-0.index here).0 known.if-is_series.is)
+
+pub place-impl-HotRing-find_overflow-returns {𝓁} : place-impl-HotRing-find_overflow-returns-goal {𝓁}
+place-impl-HotRing-find_overflow-returns known =
+    finds_none true known.args.tag known.args.identity.now known.args.self.now (rw (known.fields_of-self.is) known.invariant_of-self.filed)
+      (hunt_end (side true known.args.self.now.tables) known.args.tag (λ i. told true i known.args.self.now ≡ Some (asked known.args.identity.now)) (index_of known.loop-at.at) known.loop-at.for-counter known.loop-at.invariant
+        (rw (known.fields_of-self.is) (omega (known.loop-at-test.is, known.len.ensures.value))) (rw (known.fields_of-self.is) known.first-at.ensures.ends))
+
+pub place-impl-HotRing-find_overflow-loop-at-init {𝓁} : place-impl-HotRing-find_overflow-loop-at-init-goal {𝓁}
+place-impl-HotRing-find_overflow-loop-at-init known =
+    hunt_first (side true known.args.self.now.tables) known.args.tag (λ i. told true i known.args.self.now ≡ Some (asked known.args.identity.now)) known.first-at.result (rw (known.fields_of-self.is) known.first-at.ensures.all) (rw (known.fields_of-self.is) known.first-at.ensures.found)
+
+pub place-impl-HotRing-find_overflow-loop-at-preserved {𝓁} : place-impl-HotRing-find_overflow-loop-at-preserved-goal {𝓁}
+place-impl-HotRing-find_overflow-loop-at-preserved known =
+    let seeks : Seeks true known.args.tag (asked known.args.identity.now) known.args.self.now (Some known.in_ok-at.field-0.index) known.loop-at.for-counter =
+        subst (λ at. Seeks true known.args.tag (asked known.args.identity.now) known.args.self.now (index_of at) known.loop-at.for-counter) known.in_ok-at.is known.loop-at.invariant in
+    let here : cell true known.in_ok-at.field-0.index known.args.self.now.tables ≡ Some known.in_ok-get.field-0.now = rw (known.fields_of-self.is) (rw (known.in_ok-get.is) at known.get.ensures.value) in
+    let counts : suc known.loop-at.for-counter ≡ (known.loop-at.for-counter + 1) % (2 ^ 32) =
+        let less : (known.loop-at.for-counter + 1) % (2 ^ 32) ≡ known.loop-at.for-counter + 1 = mod-eq_of_lt (omega (known.loop-at-test.is, known.len.range)) in omega less in
+    subst (Seeks true known.args.tag (asked known.args.identity.now) known.args.self.now (index_of known.after-at.result)) counts (hunt_next (side true known.args.self.now.tables) known.args.tag (λ i. told true i known.args.self.now ≡ Some (asked known.args.identity.now)) known.in_ok-at.field-0 known.after-at.result known.loop-at.for-counter seeks
+      (λ is. absurd (grind (known.if-is_series.is, (known.is_series.ensures.value true known.in_ok-at.field-0.index here).1
+        (some_same _ _ (sym (ap (λ found. elim found [ Some series ↦ Some (tell known.args.self.now.tables.prefixes known.args.self.now.symbols series) | None ↦ None ]) here) ∙ is)))))
+      (rw (known.fields_of-self.is) known.after-at.ensures.all) (rw (known.fields_of-self.is) known.after-at.ensures.found))

@@ -1,12 +1,14 @@
 -- What holds of the tables between any two calls: the bytes, the limits, and what the prefixes count.
-from RattleGenerated.Prelude use Bool, Err, List, None, Ok, Option, Result, Some, cond, false, length, max, min, true, ℕ, ⊤, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, Err, List, None, Ok, Option, Result, Some, cond, false, length, max, min, true, ℕ, ⊤, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌, []
+from std.Logic use ◌≢◌
 from Prim.Native.Nat use suc, zero
 from native.Bool use eqb
 use Rattle.metrics_ring.types as types
-from Rattle.metrics_ring.types use error-Refusal, limits-Limits, limits-Budget, prefix-Prefix, slab-Entry, slab-Slot, table-StoredEvent
+from Rattle.metrics_ring.types use error-Refusal, limits-Limits, limits-Budget, prefix-Kept, prefix-Prefix, slab-Entry, slab-Slot, table-StoredEvent
 from Rattle.metrics_ring.specs.Parts use RingParts, SlabParts
 from Rattle.metrics_ring.specs.Series use Series, SameRow, charged
-from Rattle.metrics_ring.specs.Slab use at, total, weigh
+from Rattle.metrics_ring.specs.Slab use at, next_at, previous_at, Swaps, total, weigh
+from Rattle.metrics_ring.specs.Links use Listing
 
 abbrev pub Table : Type 0 → Type 0
 Table T = SlabParts (slab-Entry T)
@@ -74,7 +76,7 @@ Allowed limits prefix = (prefix.series ≤ limits.of.max_series_per_scope) × (p
     × (prefix.children ≤ limits.of.max_children_per_prefix)
 
 abbrev pub Held : ℕ → Series → Type 0
-Held most series = (length series.points.slots ≤ most) × (length series.histograms.slots ≤ most)
+Held most series = (series.points.capacity ≤ most) × (series.histograms.capacity ≤ most)
 
 -- Slabs have the slots that the limits say, and count what they hold.
 abbrev pub Sized : {T : Type 0} → ℕ → Table T → Type 0
@@ -94,9 +96,32 @@ Reworks most before after old new =
     × ((f : Series → ℕ) → ((one other : Series) → SameRow one other → f other ≡ f one) → total f new.entries ≡ total f old.entries)
     × (Every (Held most) old.entries → Every (Held most) new.entries)
 
+-- How many values of one key a prefix keeps.
+abbrev pub kept_of : ℕ → List prefix-Kept → ℕ
+kept_of key [] = 0
+kept_of key (one ∷ kept) = when (eqb one.key key) + kept_of key kept
+
+-- No key has more values than this, and all fit the room that is charged.
+abbrev pub Few : ℕ → Option (List prefix-Kept) → Type 0
+Few most None = ⊤
+Few most (Some kept) = (length kept ≤ 64) × ((key : ℕ) → kept_of key kept ≤ most)
+
+-- The root itself, or a tenant, which is one segment below it.
+abbrev pub Near : ℕ → prefix-Prefix → Type 0
+Near root prefix = elim prefix.parent [ None ↦ ⊤ | Some up ↦ up.index ≡ root ]
+
+abbrev pub Settled : limits-Limits → ℕ → ℕ → prefix-Prefix → Type 0
+Settled limits root i prefix = (prefix.parent ≡ None → i ≡ root) × (i ≡ root → (prefix.parent ≡ None) × (prefix.children ≤ limits.of.max_tenants))
+    × (0 < prefix.floors → Near root prefix) × Few limits.of.max_label_values prefix.kept
+
+-- The empty prefix is always there, and is the only one without a shorter one. What it has below it are the tenants, of
+-- which there are only so many. Only it and they have reserved floors, and no prefix keeps too many values of a label.
+abbrev pub Rooted : limits-Limits → ℕ → Table prefix-Prefix → Type 0
+Rooted limits root prefixes = (at prefixes.entries root ≢ None) × ((i : ℕ) (prefix : prefix-Prefix) → at prefixes.entries i ≡ Some prefix → Settled limits root i prefix)
+
 -- How the counts of a prefix change.
 abbrev pub SameShape : prefix-Prefix → prefix-Prefix → Type 0
-SameShape old new = (new.parent ≡ old.parent) × (prefix_charged new ≡ prefix_charged old)
+SameShape old new = (new.parent ≡ old.parent) × (prefix_charged new ≡ prefix_charged old) × ((most : ℕ) → Few most old.kept → Few most new.kept) × (new.scope ≡ old.scope)
 
 abbrev pub is_ok : Result Bool error-Refusal → Bool
 is_ok (Ok made) = made
@@ -111,6 +136,10 @@ Quiet old new = (new.series ≡ old.series) × (new.floors ≡ old.floors) × (n
 
 abbrev pub Stays : prefix-Prefix → prefix-Prefix → Type 0
 Stays old new = SameShape old new × Quiet old new
+
+-- One more value of a label may be kept, if there are not that many yet.
+abbrev pub Plans : ℕ → prefix-Prefix → prefix-Prefix → Type 0
+Plans most old new = (new.parent ≡ old.parent) × (prefix_charged new ≡ prefix_charged old) × (Few most old.kept → Few most new.kept) × Quiet old new × (new.scope ≡ old.scope)
 
 abbrev pub ListsExact : prefix-Prefix → prefix-Prefix → Type 0
 ListsExact old new = SameShape old new × Quiet (record old { series = up old.series }) new
@@ -140,10 +169,81 @@ UnlistsEvent old new = SameShape old new × Quiet (record old { events = old.eve
 
 -- The room for label values comes or goes.
 abbrev pub Remembers : prefix-Prefix → prefix-Prefix → Type 0
-Remembers old new = (new.parent ≡ old.parent) × (prefix_charged new ≡ prefix_charged old + kept_bytes) × Quiet old new
+Remembers old new = (new.parent ≡ old.parent) × (prefix_charged new ≡ prefix_charged old + kept_bytes) × Quiet old new × ((most : ℕ) → Few most new.kept) × (new.scope ≡ old.scope)
 
 abbrev pub Forgets : prefix-Prefix → prefix-Prefix → Type 0
-Forgets old new = (new.parent ≡ old.parent) × (prefix_charged new + kept_bytes ≡ prefix_charged old) × Quiet old new
+Forgets old new = (new.parent ≡ old.parent) × (prefix_charged new + kept_bytes ≡ prefix_charged old) × Quiet old new × ((most : ℕ) → Few most new.kept) × (new.scope ≡ old.scope)
+
+-- ---- What each prefix lists
+
+abbrev pub place : Option (slab-Slot ⊤) → ℕ
+place None = 4294967295
+place (Some slot) = slot.index
+
+-- The first slot of a list of a prefix, and the last one if it knows that.
+abbrev pub exact_ends : prefix-Prefix → ℕ × Option ℕ
+exact_ends prefix = (place prefix.first_series, None)
+
+abbrev pub overflow_ends : prefix-Prefix → ℕ × Option ℕ
+overflow_ends prefix = (place prefix.first_overflow, None)
+
+abbrev pub child_ends : prefix-Prefix → ℕ × Option ℕ
+child_ends prefix = (place prefix.first_child, None)
+
+abbrev pub event_ends : prefix-Prefix → ℕ × Option ℕ
+event_ends prefix = (place prefix.first_event, Some (place prefix.last_event))
+
+abbrev pub parent_of : prefix-Prefix → Option ℕ
+parent_of prefix = elim prefix.parent [ Some up ↦ Some up.index | None ↦ None ]
+
+abbrev pub of_slot : {A B : Type 0} → (A → B) → Option A → Option B
+of_slot f None = None
+of_slot f (Some value) = Some (f value)
+
+-- The prefix that a slot is at, if anything is in it.
+abbrev pub own_at : {T : Type 0} → (T → Option ℕ) → Table T → ℕ → Option ℕ
+own_at of table i = elim (at table.entries i) [ Some value ↦ of value | None ↦ None ]
+
+abbrev pub Catalog : {T : Type 0} → (T → Option ℕ) → (prefix-Prefix → ℕ × Option ℕ) → Table T → Table prefix-Prefix → Type 0
+Catalog of ends table prefixes = Listing (own_at of table) (next_at table.entries) (previous_at table.entries) (λ p. of_slot ends (at prefixes.entries p))
+
+abbrev pub node_of : Series → Option ℕ
+node_of series = Some series.node.index
+
+abbrev pub event_node : table-StoredEvent → Option ℕ
+event_node event = Some event.node.index
+
+-- Whoever walks the lists of a prefix finds each series, event and longer prefix that is at it, once.
+abbrev pub Listed : Table Series → Table Series → Table prefix-Prefix → Table table-StoredEvent → Type 0
+Listed exact overflow prefixes events = Catalog node_of exact_ends exact prefixes × Catalog node_of overflow_ends overflow prefixes
+    × Catalog parent_of child_ends prefixes prefixes × Catalog event_node event_ends events prefixes
+
+-- No list changed.
+abbrev pub SameLists : {T : Type 0} → (T → Option ℕ) → Table T → Table T → Type 0
+SameLists of old new = (i : ℕ) → (own_at of new i ≡ own_at of old i) × (previous_at new.entries i ≡ previous_at old.entries i) × (next_at new.entries i ≡ next_at old.entries i)
+
+abbrev pub SameEnds : prefix-Prefix → prefix-Prefix → Type 0
+SameEnds old new = (new.parent ≡ old.parent) × (new.first_series ≡ old.first_series) × (new.first_overflow ≡ old.first_overflow) × (new.first_child ≡ old.first_child)
+    × (new.first_event ≡ old.first_event) × (new.last_event ≡ old.last_event)
+
+abbrev pub Slots : Type 0
+Slots = Option (slab-Slot ⊤)
+
+abbrev pub instead : Bool → Slots → Slots → Slots
+instead is then other = cond is then other
+
+abbrev pub is_slot : Slots → slab-Slot ⊤ → Bool
+is_slot None at = false
+is_slot (Some slot) at = eqb slot.index at.index
+
+-- Only the slots of one prefix changed, and no links.
+abbrev pub Points : ℕ → (prefix-Prefix → prefix-Prefix → Type 0) → Table prefix-Prefix → Table prefix-Prefix → Type 0
+Points node R old new = (length new.entries ≡ length old.entries)
+    × ((i : ℕ) → (previous_at new.entries i ≡ previous_at old.entries i) × (next_at new.entries i ≡ next_at old.entries i))
+    × Swaps R node old new
+
+abbrev pub first_of : (prefix-Prefix → Slots) → Table prefix-Prefix → ℕ → Slots
+first_of of prefixes node = elim (at prefixes.entries node) [ Some prefix ↦ of prefix | None ↦ None ]
 
 -- Sixteen times as many slots of the text pool as the sizes before this one may have.
 abbrev pub taken_by : ℕ → ℕ → ℕ → ℕ

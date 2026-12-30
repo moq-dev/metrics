@@ -1,0 +1,53 @@
+-- SipHash-1-3 over whole words, as a function. A tag is known to be the same again only because this is.
+from RattleGenerated.Prelude use List, [], length, ℕ, ◌+◌, ◌*◌, ◌%◌, ◌/◌, ◌^◌, ◌∷◌
+from Prim.Native.Nat use bit_xor, suc, zero
+from native.List use drop, take
+from Rattle.core.specs.Numbers.Bits use of_little_endian, rotate_left
+use Rattle.metrics_ring.types as types
+from Rattle.metrics_ring.types use sip-Sip
+
+abbrev pub add : ℕ → ℕ → ℕ
+add a b = (a + b) % 2 ^ 64
+
+abbrev pub start : ℕ → ℕ → sip-Sip
+start key0 key1 = record {
+  v0 = bit_xor key0 8317987319222330741; v1 = bit_xor key1 7237128888997146477;
+  v2 = bit_xor key0 7816392313619706465; v3 = bit_xor key1 8387220255154660723; words = 0 }
+
+abbrev pub stir : sip-Sip → sip-Sip
+stir old =
+  let v0 = add old.v0 old.v1 in
+  let v2 = add old.v2 old.v3 in
+  let v1 = bit_xor (rotate_left 64 old.v1 13) v0 in
+  let v3 = bit_xor (rotate_left 64 old.v3 16) v2 in
+  let v2' = add v2 v1 in
+  let v0' = add (rotate_left 64 v0 32) v3 in
+  record { v0 = v0'; v1 = bit_xor (rotate_left 64 v1 17) v2'; v2 = rotate_left 64 v2' 32; v3 = bit_xor (rotate_left 64 v3 21) v0'; words = old.words }
+
+unfoldable pub word : ℕ → sip-Sip → sip-Sip
+word it old =
+  let mixed = stir (record old { v3 = bit_xor old.v3 it }) in
+  record mixed { v0 = bit_xor mixed.v0 it; words = add old.words 1 }
+
+-- What is left of a text after its whole words.
+abbrev pub tail : List ℕ → ℕ → ℕ
+tail [] last = last
+tail (byte ∷ rest) last = tail rest (add (last * 256 % 2 ^ 64) byte)
+
+abbrev pub ends : List ℕ → sip-Sip → sip-Sip
+ends [] old = old
+ends (byte ∷ rest) old = word (tail (byte ∷ rest) 0) old
+
+-- That many words of eight bytes, and one of the others.
+abbrev pub chunks : ℕ → List ℕ → sip-Sip → sip-Sip
+chunks zero list old = ends list old
+chunks (suc count) list old = chunks count (drop 8 list) (word (of_little_endian (take 8 list)) old)
+
+abbrev pub bytes : List ℕ → sip-Sip → sip-Sip
+bytes list old = chunks (length list / 8) list (word (length list) old)
+
+unfoldable pub finish : sip-Sip → ℕ
+finish old =
+  let last = word (old.words * 576460752303423488 % 2 ^ 64) old in
+  let end = stir (stir (stir (record last { v2 = bit_xor last.v2 255 }))) in
+  bit_xor (bit_xor (bit_xor end.v0 end.v1) end.v2) end.v3

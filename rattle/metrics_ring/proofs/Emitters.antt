@@ -1,0 +1,231 @@
+-- The window of a run, bit by bit: a batch that is applied takes its own bit, and all others move with the newest one.
+from RattleGenerated.Prelude use ThisTarget, ◌≢◌
+mod Emitters ⦃this_target : ThisTarget⦄ where
+from Rattle.metrics_ring.crate.needs use
+    emitter-impl-Emitter-commit-returns-goal, emitter-impl-Emitter-new-returns-clause-knows-goal, emitter-impl-Emitter-new-returns-goal, emitter-impl-Run-commit-returns-goal, emitter-impl-Run-commit-returns-then-batch_id-newest-goal, emitter-impl-Run-knows-returns-goal
+from RattleGenerated.Prelude use Bool, None, Option, Some, cond, false, inl, inr, refl, true, ℕ, ⊤, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌^◌
+from Prim.Native.Nat use bit_and, bit_or
+from native.Bits use zero-test_bit, bit_and-two-pow, digit_laws, test_bit, test_bit-bit_or, test_bit-mod-two-pow, test_bit-mul-two-pow, test_bit-two-pow, one-test_bit, eq_of_test_bit-eq, two-pow-pos
+
+from native.Bool use eqb, eqb-eq-true_iff, leb, ltb, leb-eq-false_iff, leb-eq-true_iff, eqb-eq-false_iff
+from native.Nat use mod-eq_of_lt
+from std.Path use ap, subst, sym, ◌∙◌
+use Rattle.metrics_ring.types as types
+from Rattle.metrics_ring.types use emitter-Emitter, emitter-Known, emitter-Run
+from Rattle.metrics_ring.specs.Emitters use Adds, Displaced, Follows, knows, run_knows, RunAdds
+
+abbrev New : emitter-Known
+New = types.emitter-Known.New
+abbrev Stale : emitter-Known
+Stale = types.emitter-Known.Stale
+abbrev Duplicate : emitter-Known
+Duplicate = types.emitter-Known.Duplicate
+
+split : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+split a b = omega
+
+run_new : (run : emitter-Run) (b : ℕ) → run.newest < b → run_knows run b ≡ New
+run_new run b above = grind (above)
+
+run_stale : (run : emitter-Run) (b : ℕ) → b ≤ run.newest → 128 ≤ run.newest - b → run_knows run b ≡ Stale
+run_stale run b here behind = grind (here, behind)
+
+run_bit : (run : emitter-Run) (b : ℕ) → b ≤ run.newest → run.newest - b < 128 → run_knows run b ≡ cond (test_bit run.applied (run.newest - b)) Duplicate New
+run_bit run b here behind = grind (here, behind)
+
+pub follows_same : (one two : emitter-Known) → two ≡ one → Follows one two
+follows_same types.emitter-Known.Duplicate two same = inl same
+follows_same types.emitter-Known.Stale two same = same
+follows_same types.emitter-Known.New two same = inl same
+
+follows_stale : (one two : emitter-Known) → two ≡ Stale → Follows one two
+follows_stale types.emitter-Known.Duplicate two same = inr same
+follows_stale types.emitter-Known.Stale two same = same
+follows_stale types.emitter-Known.New two same = inr same
+
+one_bit : (n k : ℕ) → k < 128 → bit_and n ((1 * 2 ^ k) % 2 ^ 128) ≡ cond (test_bit n k) (2 ^ k) 0
+one_bit n k below = eq_of_test_bit-eq _ _ λ i. simp digit_laws (grind (below))
+
+-- The bits after a newer batch.
+moved : (a ahead j : ℕ) → 0 < j → j < 128 → test_bit (bit_or ((a * 2 ^ ahead) % 2 ^ 128) 1) j ≡ cond (leb ahead j) (test_bit a (j - ahead)) false
+moved a ahead j some below = simp digit_laws (grind (some, below))
+
+newest_bit : (a : ℕ) → test_bit (bit_or a 1) 0 ≡ true
+newest_bit a = simp digit_laws (grind)
+
+set_bit : (a k j : ℕ) → k < 128 → test_bit (bit_or a ((1 * 2 ^ k) % 2 ^ 128)) j ≡ cond (eqb j k) true (test_bit a j)
+set_bit a k j below = simp digit_laws (grind (below))
+
+some_apart : (a b : ℕ) → (b ≡ a → ⊥) → a ≢ b
+some_apart a b apart same = apart (sym same)
+
+is_set : {got : ℕ} (is : Bool) (power : ℕ) → got ≡ cond is power 0 → got ≢ 0 → is ≡ true
+is_set true power same some = refl
+is_set false power same some = absurd (some same)
+
+is_clear : {got : ℕ} (is : Bool) (power : ℕ) → 0 < power → got ≡ cond is power 0 → got ≡ 0 → is ≡ false
+is_clear true power some same none = absurd (omega (some, same, none))
+is_clear false power some same none = refl
+
+run_adds_ahead : (old new : emitter-Run) (batch : ℕ) → old.newest < batch → new.run_id ≡ old.run_id → new.newest ≡ batch → test_bit new.applied 0 ≡ true
+    → ((j : ℕ) → 0 < j → j < 128 → test_bit new.applied j ≡ cond (leb (batch - old.newest) j) (test_bit old.applied (j - (batch - old.newest))) false)
+    → RunAdds old batch new
+run_adds_ahead old new batch above same_run newest first bits =
+    ( same_run
+    , λ _. run_bit new batch (omega newest) (omega newest) ∙ ap (λ is. cond is Duplicate New) (ap (test_bit new.applied) (omega newest) ∙ first)
+    , λ other apart. elim (split new.newest other) [
+        | inl ahead ↦ subst (Follows (run_knows old other)) (run_new old other (omega (ahead, newest, above)) ∙ sym (run_new new other ahead)) (follows_same (run_knows old other) (run_knows old other) refl)
+        | inr here ↦ elim (split (new.newest - other) 128) [
+            | inr behind ↦ follows_stale (run_knows old other) (run_knows new other) (run_stale new other here behind)
+            | inl kept ↦
+                let some : 0 < new.newest - other = omega (here, newest, some_apart batch other apart) in
+                let now : run_knows new other ≡ cond (cond (leb (batch - old.newest) (new.newest - other)) (test_bit old.applied (new.newest - other - (batch - old.newest))) false) Duplicate New =
+                    run_bit new other here kept ∙ ap (λ is. cond is Duplicate New) (bits (new.newest - other) some kept) in
+                follows_same (run_knows old other) (run_knows new other) (elim (split old.newest other) [
+                    | inl between ↦ now ∙ ap (λ is. cond (cond is (test_bit old.applied (new.newest - other - (batch - old.newest))) false) Duplicate New)
+                        ((leb-eq-false_iff (batch - old.newest) (new.newest - other)).1 (omega (between, newest, here))) ∙ sym (run_new old other between)
+                    | inr before ↦ now ∙ ap (λ is. cond (cond is (test_bit old.applied (new.newest - other - (batch - old.newest))) false) Duplicate New)
+                        ((leb-eq-true_iff (batch - old.newest) (new.newest - other)).1 (omega (before, newest, above)))
+                        ∙ ap (λ k. cond (test_bit old.applied k) Duplicate New) (omega (before, newest, above)) ∙ sym (run_bit old other before (omega (before, newest, above, kept))) ]) ] ] )
+
+run_adds_behind : (old new : emitter-Run) (batch : ℕ) → batch ≤ old.newest → new.run_id ≡ old.run_id → new.newest ≡ old.newest
+    → (old.newest - batch < 128 → (j : ℕ) → test_bit new.applied j ≡ cond (eqb j (old.newest - batch)) true (test_bit old.applied j))
+    → (128 ≤ old.newest - batch → new.applied ≡ old.applied)
+    → RunAdds old batch new
+run_adds_behind old new batch here same_run newest bits kept =
+    ( same_run
+    , λ not_stale. elim (split (old.newest - batch) 128) [
+        | inr behind ↦ absurd (not_stale (run_stale old batch here behind))
+        | inl below ↦ run_bit new batch (omega (here, newest)) (omega (below, newest))
+            ∙ ap (λ is. cond is Duplicate New) (ap (test_bit new.applied) (omega newest) ∙ bits below (old.newest - batch) ∙ ap (λ is. cond is true (test_bit old.applied (old.newest - batch))) ((eqb-eq-true_iff _ _).1 refl)) ]
+    , λ other apart. follows_same (run_knows old other) (run_knows new other) (elim (split old.newest other) [
+        | inl ahead ↦ run_new new other (omega (ahead, newest)) ∙ sym (run_new old other ahead)
+        | inr back ↦ elim (split (old.newest - other) 128) [
+            | inr behind ↦ run_stale new other (omega (back, newest)) (omega (behind, newest)) ∙ sym (run_stale old other back behind)
+            | inl seen ↦ run_bit new other (omega (back, newest)) (omega (seen, newest)) ∙ ap (λ is. cond is Duplicate New)
+                ( ap (test_bit new.applied) (omega newest) ∙ elim (split (old.newest - batch) 128) [
+                    | inl below ↦ bits below (old.newest - other) ∙ ap (λ is. cond is true (test_bit old.applied (old.newest - other)))
+                        ((eqb-eq-false_iff (old.newest - other) (old.newest - batch)).1 (λ same. apart (omega (same, back, here))))
+                    | inr past ↦ ap (λ bits. test_bit bits (old.newest - other)) (kept past) ] )
+                ∙ sym (run_bit old other back seen) ] ]) )
+
+pub emitter-impl-Run-knows-returns {𝓁} : emitter-impl-Run-knows-returns-goal {𝓁}
+emitter-impl-Run-knows-returns known =
+    let here = known.if-batch_id-newest.is in
+    let below : known.args.self.now.newest - known.args.batch_id < 128 = omega (known.if-behind-ge128.is, known.behind.is) in
+    let bit = ap (λ k. bit_and known.args.self.now.applied ((1 * 2 ^ k) % 2 ^ 128)) known.behind.is ∙ one_bit known.args.self.now.applied (known.args.self.now.newest - known.args.batch_id) below in
+    let some = two-pow-pos (known.args.self.now.newest - known.args.batch_id) in
+    elim known.if-applied-ne0.branch [
+        | inl way ↦ way.value-is ∙ sym (run_bit known.args.self.now known.args.batch_id here below ∙ ap (λ is. cond is Duplicate New) (is_set _ _ bit way.if-applied-ne0.is))
+        | inr way ↦ way.value-is ∙ sym (run_bit known.args.self.now known.args.batch_id here below ∙ ap (λ is. cond is Duplicate New) (is_clear _ _ some bit way.if-applied-ne0.is)) ]
+
+pub emitter-impl-Run-commit-returns-then-batch_id-newest {𝓁} : emitter-impl-Run-commit-returns-then-batch_id-newest-goal {𝓁}
+emitter-impl-Run-commit-returns-then-batch_id-newest known =
+    let old = known.args.self.old in
+    let applied : known.args.self.new.applied ≡ known.if-ahead-lt128.value = ap (λ (run : emitter-Run). run.applied) known.end-self in
+    run_adds_ahead old known.args.self.new known.args.batch_id known.if-batch_id-newest.is (ap (λ (run : emitter-Run). run.run_id) known.end-self) (ap (λ (run : emitter-Run). run.newest) known.end-self)
+        (elim known.if-ahead-lt128.branch [
+            | inl way ↦ ap (λ bits. test_bit bits 0) (applied ∙ way.value-is) ∙ newest_bit _
+            | inr way ↦ ap (λ bits. test_bit bits 0) (applied ∙ way.value-is) ∙ one-test_bit 0 ])
+        (λ j some below. elim known.if-ahead-lt128.branch [
+            | inl way ↦ ap (λ bits. test_bit bits j) (applied ∙ way.value-is ∙ ap (λ k. bit_or ((old.applied * 2 ^ k) % 2 ^ 128) 1) known.ahead.is) ∙ moved old.applied (known.args.batch_id - old.newest) j some below
+            | inr way ↦ ap (λ bits. test_bit bits j) (applied ∙ way.value-is) ∙ one-test_bit j ∙ grind (some, below, way.if-ahead-lt128.is, known.ahead.is) ])
+
+pub emitter-impl-Run-commit-returns {𝓁} : emitter-impl-Run-commit-returns-goal {𝓁}
+emitter-impl-Run-commit-returns known =
+    let old = known.args.self.old in
+    let applied : known.args.self.new.applied ≡ known.if-behind-lt128.self-applied = ap (λ (run : emitter-Run). run.applied) known.end-self in
+    run_adds_behind old known.args.self.new known.args.batch_id known.if-batch_id-newest.is (ap (λ (run : emitter-Run). run.run_id) known.end-self) (ap (λ (run : emitter-Run). run.newest) known.end-self)
+        (λ below j. elim known.if-behind-lt128.branch [
+            | inl way ↦ ap (λ bits. test_bit bits j) (applied ∙ way.self-applied-is ∙ ap (λ k. bit_or old.applied ((1 * 2 ^ k) % 2 ^ 128)) known.behind.is) ∙ set_bit old.applied (old.newest - known.args.batch_id) j below
+            | inr way ↦ absurd (omega (way.if-behind-lt128.is, known.behind.is, below)) ])
+        (λ past. elim known.if-behind-lt128.branch [
+            | inl way ↦ absurd (omega (way.if-behind-lt128.is, known.behind.is, past))
+            | inr way ↦ applied ∙ way.self-applied-is ])
+
+first_run : (run batch : ℕ) → (run_knows (record { run_id = run; newest = batch; applied = 1 }) batch ≡ Duplicate)
+    × ((b : ℕ) → (b ≡ batch → ⊥) → Follows New (run_knows (record { run_id = run; newest = batch; applied = 1 }) b))
+first_run run batch =
+    let one : emitter-Run = record { run_id = run; newest = batch; applied = 1 } in
+    ( run_bit one batch (omega (refl {a = batch})) (omega (refl {a = batch})) ∙ ap (λ is. cond is Duplicate New) (ap (test_bit 1) (omega (refl {a = batch})) ∙ one-test_bit 0)
+    , λ b apart. elim (split batch b) [
+        | inl ahead ↦ inl (run_new one b ahead)
+        | inr here ↦ elim (split (batch - b) 128) [
+            | inr behind ↦ inr (run_stale one b here behind)
+            | inl kept ↦ inl (run_bit one b here kept ∙ ap (λ is. cond is Duplicate New) (one-test_bit (batch - b) ∙ (eqb-eq-false_iff (batch - b) 0).1 (λ none. apart (omega (none, here))))) ] ] )
+
+-- What each of the two runs says.
+says_current : (emitter : emitter-Emitter) (r b : ℕ) → emitter.current.run_id ≡ r → knows emitter r b ≡ run_knows emitter.current b
+says_current emitter r b same = ap (λ is. cond is (run_knows emitter.current b) (elim emitter.previous [ Some previous ↦ cond (eqb previous.run_id r) (run_knows previous b) New | None ↦ New ])) ((eqb-eq-true_iff emitter.current.run_id r).1 same)
+
+says_previous : (emitter : emitter-Emitter) (r b : ℕ) (previous : emitter-Run) → emitter.current.run_id ≢ r → emitter.previous ≡ Some previous → previous.run_id ≡ r → knows emitter r b ≡ run_knows previous b
+says_previous emitter r b previous other is same = grind (is, (eqb-eq-false_iff emitter.current.run_id r).1 other, (eqb-eq-true_iff previous.run_id r).1 same)
+
+says_other : (emitter : emitter-Emitter) (r b : ℕ) (previous : emitter-Run) → emitter.current.run_id ≢ r → emitter.previous ≡ Some previous → previous.run_id ≢ r → knows emitter r b ≡ New
+says_other emitter r b previous other is apart = grind (is, (eqb-eq-false_iff emitter.current.run_id r).1 other, (eqb-eq-false_iff previous.run_id r).1 apart)
+
+says_none : (emitter : emitter-Emitter) (r b : ℕ) → emitter.current.run_id ≢ r → emitter.previous ≡ None → knows emitter r b ≡ New
+says_none emitter r b other is = grind (is, (eqb-eq-false_iff emitter.current.run_id r).1 other)
+
+pub is_same : (a b : ℕ) → (a ≡ b) ⊎ (a ≢ b)
+is_same a b = go (eqb a b) refl
+  where
+    go : (is : Bool) → eqb a b ≡ is → (a ≡ b) ⊎ (a ≢ b)
+    go true is = inl ((eqb-eq-true_iff a b).0 is)
+    go false is = inr ((eqb-eq-false_iff a b).0 is)
+
+pub says_displaced : (emitter : emitter-Emitter) (r b : ℕ) → Displaced emitter r → knows emitter r b ≡ New
+says_displaced emitter r b (current, previous) = go emitter.previous refl previous
+  where
+    go : (found : Option emitter-Run) → emitter.previous ≡ found → elim found [ Some previous ↦ eqb previous.run_id r ≡ false | None ↦ ⊤ ] → knows emitter r b ≡ New
+    go None is _ = grind only (current, is)
+    go (Some run) is other = grind only (current, is, other)
+
+-- A new run takes the place of the current one, which takes that of the one before.
+adds_run : (old new : emitter-Emitter) (run batch : ℕ) → new.id ≡ old.id → new.current ≡ record { run_id = run; newest = batch; applied = 1 } → new.previous ≡ Some old.current
+    → ((b : ℕ) → knows old run b ≡ New) → old.current.run_id ≢ run → Adds old run batch new
+adds_run old new run batch same_id now before none other =
+    let named : new.current.run_id ≡ run = ap (λ (run : emitter-Run). run.run_id) now in
+    ( same_id
+    , λ _. says_current new run batch named ∙ ap (λ run. run_knows run batch) now ∙ (first_run run batch).0
+    , λ r b apart. elim (is_same run r) [
+        | inl here ↦ inl (follow (ap (λ r. knows old r b) (sym here) ∙ none b) (says_current new r b (named ∙ here) ∙ ap (λ run. run_knows run b) now) ((first_run run batch).1 b (λ is. apart (sym here, is))))
+        | inr apart-2 ↦ elim (is_same old.current.run_id r) [
+            | inl back ↦ inl (follows_same (knows old r b) (knows new r b) (says_previous new r b old.current (λ bad. apart-2 (sym named ∙ bad)) before back ∙ sym (says_current old r b back)))
+            | inr gone ↦ inr ((eqb-eq-false_iff new.current.run_id r).1 (λ bad. apart-2 (sym named ∙ bad)), rw (before) ((eqb-eq-false_iff old.current.run_id r).1 gone)) ] ] )
+  where
+    follow : {one one-2 two two-2 : emitter-Known} → one ≡ one-2 → two ≡ two-2 → Follows one-2 two-2 → Follows one two
+    follow is is-2 follows = rw (is, is-2) follows
+
+-- A run in which nothing was applied knows nothing.
+blank_run : (run : emitter-Run) (b : ℕ) → run.applied ≡ 0 → Follows New (run_knows run b)
+blank_run run b none = elim (split run.newest b) [
+    | inl ahead ↦ inl (run_new run b ahead)
+    | inr here ↦ elim (split (run.newest - b) 128) [
+        | inr behind ↦ inr (run_stale run b here behind)
+        | inl kept ↦ inl (run_bit run b here kept ∙ ap (λ is. cond is Duplicate New) (ap (λ bits. test_bit bits (run.newest - b)) none ∙ zero-test_bit (run.newest - b))) ] ]
+
+pub emitter-impl-Emitter-new-returns {𝓁} : emitter-impl-Emitter-new-returns-goal {𝓁}
+emitter-impl-Emitter-new-returns known =
+    let run : emitter-Run = record { run_id = known.args.run_id; newest = known.args.batch_id; applied = 0 } in
+    let made : emitter-Emitter = record { id = known.args.id; seen_ms = known.args.seen_ms; current = run; previous = None } in
+    ( refl, refl, says_current made run.run_id run.newest refl ∙ run_bit run run.newest (omega (refl {a = run.newest})) (omega (refl {a = run.newest})) ∙ ap (λ is. cond is Duplicate New) (zero-test_bit (run.newest - run.newest)) )
+
+pub emitter-impl-Emitter-new-returns-clause-knows {𝓁} : emitter-impl-Emitter-new-returns-clause-knows-goal {𝓁}
+emitter-impl-Emitter-new-returns-clause-knows known = λ r b.
+    let run : emitter-Run = record { run_id = known.args.run_id; newest = known.args.batch_id; applied = 0 } in
+    let made : emitter-Emitter = record { id = known.args.id; seen_ms = known.args.seen_ms; current = run; previous = None } in
+    elim (is_same run.run_id r) [
+        | inl here ↦ subst (Follows New) (sym (says_current made r b here)) (blank_run run b refl)
+        | inr other ↦ inl (says_none made r b other refl) ]
+
+pub emitter-impl-Emitter-commit-returns {𝓁} : emitter-impl-Emitter-commit-returns-goal {𝓁}
+emitter-impl-Emitter-commit-returns known =
+    let old = known.args.self.old in
+    let new = known.args.self.new in
+    adds_run old new known.args.run_id known.args.batch_id (ap (λ (e : emitter-Emitter). e.id) known.end-self)
+        (ap (λ (e : emitter-Emitter). e.current) known.end-self ) (ap (λ (e : emitter-Emitter). e.previous) known.end-self)
+        (λ b. elim known.after-match-previous.branch [
+            | inl way ↦ says_other old known.args.run_id b way.in-Some.field-0 known.if-run_id-run_id.is way.in-Some.is way.if-run_id-run_id-in-Some.is
+            | inr way ↦ says_none old known.args.run_id b known.if-run_id-run_id.is way.in-None.is ])
+        known.if-run_id-run_id.is

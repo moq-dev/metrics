@@ -1,0 +1,59 @@
+-- What of a circular buffer doesn't depend on how its values are read.
+from RattleGenerated.Prelude use ThisTarget, drop
+mod Readers ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.contracts use option-Option-read
+from Rattle.metrics_ring.specs.Ring use after, front, Round, window
+from RattleDescriptions.Reader use a_field, case_at, last_case, making, next_case, Reader
+from RattleGenerated.Prelude use length, ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌≡◌, ◌⊎◌
+from RattleLanguage.Types use Declarations
+from RattleOwnership.Ends use Ends
+from RattleOwnership.Model use left_of, Model, number_of, right_of
+from native.List use get_or, length-map
+from std.Bool use Bool, false, true
+from std.List use [], List, map, ◌∷◌
+from std.Option use none, Option, some
+from std.Path use ap, refl, subst, sym, ◌∙◌
+
+abbrev pub has_value : {T : Type 0} → Option T → Bool
+has_value value = elim value [ some _ ↦ true | none ↦ false ]
+
+pub still_there {𝓁} : (declarations others : Declarations) (T : Type 0) (ends ends-2 : Ends) (T-read : Reader T) (m : Model)
+    → has_value (option-Option-read {𝓁} declarations T ends T-read m) ≡ has_value (option-Option-read {𝓁} others Model ends-2 (λ m. m) m)
+still_there declarations others T ends ends-2 T-read m = go (number_of (left_of m))
+  where
+    go : (variant : ℕ) → has_value (case_at (next_case (making none) (last_case (a_field T-read (λ value. making (some value))))) variant (right_of m))
+        ≡ has_value (case_at (next_case (making none) (last_case (a_field (λ (m : Model). m) (λ value. making (some value))))) variant (right_of m))
+    go zero = refl
+    go (suc _) = refl
+
+pub rounded : {T S : Type 0} (one : List (Option T)) (two : List (Option S)) (head len : ℕ) → length one ≡ length two → length (window one head len) ≡ length (window two head len)
+    → Round one head len → Round two head len
+rounded one two head len long same (fits, there, full) = (omega only (fits, long), subst (λ l. (head < l) ⊎ (head ≡ 0)) long there, sym same ∙ full)
+
+alike_front : {T S : Type 0} (one : Option T) (two : Option S) (rest : List T) (more : List S) → has_value one ≡ has_value two → length rest ≡ length more
+    → length (front one rest) ≡ length (front two more)
+alike_front none none rest more same long = long
+alike_front none (some _) rest more same long = absurd (grind only same)
+alike_front (some _) none rest more same long = absurd (grind only same)
+alike_front (some _) (some _) rest more same long = ap suc long
+
+alike_at : {T S : Type 0} (f : Model → Option T) (g : Model → Option S) → ((m : Model) → has_value (f m) ≡ has_value (g m)) → (codes : List Model) (i : ℕ)
+    → has_value (get_or (map f codes) i none) ≡ has_value (get_or (map g codes) i none)
+alike_at f g same [] i = refl
+alike_at f g same (code ∷ codes) zero = same code
+alike_at f g same (code ∷ codes) (suc i) = alike_at f g same codes i
+
+-- How many slots in use have a value doesn't depend on what the values are read as.
+pub alike_window : {T S : Type 0} (f : Model → Option T) (g : Model → Option S) → ((m : Model) → has_value (f m) ≡ has_value (g m)) → (codes : List Model) (at n : ℕ)
+    → length (window (map f codes) at n) ≡ length (window (map g codes) at n)
+alike_window f g same codes at zero = refl
+alike_window f g same codes at (suc n) =
+    let long = length-map codes f ∙ sym (length-map codes g) in
+    let rest = alike_window f g same codes (after (length (map f codes)) at) n in
+    let there = ap (λ l. length (window (map g codes) (after l at) n)) long in
+    alike_front (get_or (map f codes) at none) (get_or (map g codes) at none) _ _ (alike_at f g same codes at) (rest ∙ there)
+
+pub shorter : (a b c d n : ℕ) → a ≡ b → b ≡ n → c ≡ d → n ≤ d → a ≤ c
+shorter a b c d n one full long fits = omega

@@ -1,0 +1,323 @@
+-- Every bucket keeps its count through the merge loops, up to scale reduction.
+from RattleGenerated.Prelude use ThisTarget
+mod Buckets ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.metrics_sketch.crate.needs use exp-append-returns-clause-buckets-goal, exp-project-loop-i-init-goal, exp-project-loop-i-preserved-goal,
+    exp-project-returns-clause-buckets-goal, exp-join-union-init-goal, exp-join-union-preserved-goal,
+    exp-combine-returns-clause-buckets-goal, exp-impl-ExpHistogram-merge-returns-in-Ok-clause-buckets-goal, exp-impl-ExpHistogram-sub_delta-returns-clause-buckets-goal,
+    exp-impl-ExpHistogram-downscale-returns-clause-buckets-goal, exp-impl-ExpHistogram-fold_zero-returns-clause-buckets-goal,
+    exp-impl-ExpHistogram-merge-returns-in-Ok-clause-retained-goal, exp-impl-ExpHistogram-sub_delta-returns-clause-retained-goal
+from Rattle.metrics_sketch.crate.proofs.Nesting use kept, twice
+from Rattle.metrics_sketch.specs use Above, at, boundary, Coarser, Combined, count_at, counted, first_kept, empty_run, Kept, mass, parent, prefix, share, side, steps, Tells
+from Rattle.metrics_sketch.specs.Buckets use tally
+from Rattle.metrics_sketch.types use exp-BucketRun as Run, exp-ExpHistogram as Histogram
+from Rattle.core.specs.Lemmas.Auto use auto
+from RattleIntegers.Integer use eqb_ℤ, negsuc
+from RattleGenerated.Prelude use Bool, cond, false, min, true, ◌-ℤ◌, ◌<ℤ◌, ◌≤ℤ◌, inl, inr, List, ℕ, ℤ, refl, length, pos, [], ◌∷◌, ◌++◌, ◌+◌, ◌<◌, ◌≤◌, ◌≡◌, ◌⊎◌
+from std.Path use subst, sym, ◌∙◌
+from native.Nat use div-one
+from native.List use get_or-append, get_or-append_right, length-append
+
+pub nothing : (down : ℕ) (bucket : ℤ) (xs : List Run) → tally down bucket xs 0 ≡ 0
+unfolding tally
+nothing down bucket xs = refl
+
+pub further : (down : ℕ) (bucket : ℤ) (xs : List Run) (i : ℕ) → tally down bucket xs (i + 1) ≡ tally down bucket xs i + share down bucket (at xs i)
+unfolding tally
+further down bucket xs i = grind
+
+-- A run without values counts for no bucket.
+pub idle : (down : ℕ) (bucket : ℤ) (run : Run) → run.count ≡ 0 → share down bucket run ≡ 0
+idle down bucket run h = grind
+
+keep : (down : ℕ) (bucket : ℤ) (xs : List Run) (x : Run) (n : ℕ) → n ≤ length xs → tally down bucket (xs ++ [ x ]) n ≡ tally down bucket xs n
+keep down bucket xs x zero h = grind nothing
+keep down bucket xs x (suc i) h =
+    let one = further down bucket (xs ++ [ x ]) i in
+    let two = further down bucket xs i in
+    let three = keep down bucket xs x i omega in
+    let four = get_or-append xs [ x ] empty_run i h in
+    grind (one, two, three, four)
+
+pub pushed : (down : ℕ) (bucket : ℤ) (xs : List Run) (x : Run) → counted down bucket (xs ++ [ x ]) ≡ counted down bucket xs + share down bucket x
+pushed down bucket xs x =
+    let end : at (xs ++ [ x ]) (length xs) ≡ x = grind (get_or-append_right xs [ x ] empty_run (length xs) omega) in
+    let one = further down bucket (xs ++ [ x ]) (length xs) in
+    let two = keep down bucket xs x (length xs) omega in
+    grind (length-append xs [ x ], one, two, end)
+
+pub exp-append-returns-clause-buckets {𝓁} : exp-append-returns-clause-buckets-goal {𝓁}
+exp-append-returns-clause-buckets known done down bucket =
+    let none_left = idle down bucket known.args.run in
+    let more = pushed down bucket known.args.xs.old known.args.run in
+    grind (auto, none_left, more)
+
+pub exp-project-loop-i-init {𝓁} : exp-project-loop-i-init-goal {𝓁}
+unfolding prefix
+exp-project-loop-i-init known =
+    let from = known.new-out.ensures.value in
+    (grind, grind (auto, from), λ down bucket kept.
+      let one = nothing down bucket [] in
+      let two = nothing (min known.args.shift 31 + down) bucket known.args.xs.now in
+      let three = idle down bucket empty_run refl in
+      rw from (grind only (one, two, three)))
+
+pub exp-project-loop-i-preserved {𝓁} : exp-project-loop-i-preserved-goal {𝓁}
+exp-project-loop-i-preserved known =
+    let run = known.read_run-run.result in
+    let was = known.loop-i.invariant in
+    (grind auto, grind (auto, was.1), λ down bucket kept.
+      let m = min known.args.shift 31 in
+      let i = known.loop-i.i in
+      let one = further (m + down) bucket known.args.xs.now i in
+      let two = was.2 down bucket kept in
+      let same : known.offset.result ≡ parent m run.offset = grind only (known.offset.is, known.min.ensures.value) in
+      let nest = twice m down run.offset in
+      let far : known.offset.result <ℤ known.args.boundary → share (m + down) bucket run ≡ 0 = λ less.
+        let apart : ¬ (parent down known.offset.result ≡ bucket) = λ eq.
+          let wrong = kept known.offset.result grind_qf grind_qf eq in
+          absurd (grind_qf only (wrong, less)) in
+        grind only (apart, same, nest) in
+      let near : share (m + down) bucket run ≡ cond (eqb_ℤ (parent down known.offset.result) bucket) run.count 0 = grind only (same, nest) in
+      grind (auto, one, two, far, near, known.read_run-run.ensures.value))
+
+pub exp-project-returns-clause-buckets {𝓁} : exp-project-returns-clause-buckets-goal {𝓁}
+exp-project-returns-clause-buckets known out is down bucket kept =
+    let was = known.loop-i.invariant.2 down bucket kept in
+    grind (auto, was)
+
+pub exp-join-union-init {𝓁} : exp-join-union-init-goal {𝓁}
+unfolding prefix
+exp-join-union-init known =
+    let from = known.new-out.ensures.value in
+    (grind, grind, grind (auto, from), λ down bucket.
+      let one = nothing down bucket [] in
+      let two = nothing down bucket known.args.a.now in
+      let three = nothing down bucket known.args.b.now in
+      rw from (grind only (one, two, three)))
+
+pub exp-join-union-preserved {𝓁} : exp-join-union-preserved-goal {𝓁}
+exp-join-union-preserved known =
+    let was = known.union.invariant in
+    let i = known.union.i in
+    let j = known.union.j in
+    let offset = known.min-offset.result in
+    let left = known.after-if-i-len-then-j-len.left in
+    let right = known.after-if-j-len.right in
+    (grind auto, grind auto, grind (auto, was.2), λ down bucket.
+      let two = was.3 down bucket in
+      let first = further down bucket known.args.a.now i in
+      let second = further down bucket known.args.b.now j in
+      let one : tally down bucket known.args.a.now known.after-if-i-len-then-j-len.i ≡ tally down bucket known.args.a.now i + share down bucket (record { offset = offset; count = left })
+          = grind (auto, first) in
+      let other : tally down bucket known.args.b.now known.after-if-j-len.j ≡ tally down bucket known.args.b.now j + share down bucket (record { offset = offset; count = right })
+          = grind (auto, second) in
+      let more = known.append.ensures.buckets in
+      grind (auto, one, other, two, more))
+
+pick : (subtract is_negative : Bool) (down : ℕ) (bucket : ℤ) (a b c : Histogram)
+    → Combined subtract (counted down bucket a.positive) (counted down bucket b.positive) (counted down bucket c.positive)
+    → Combined subtract (counted down bucket a.negative) (counted down bucket b.negative) (counted down bucket c.negative)
+    → Combined subtract (counted down bucket (side is_negative a)) (counted down bucket (side is_negative b)) (counted down bucket (side is_negative c))
+pick subtract false down bucket a b c p n = p
+pick subtract true down bucket a b c p n = n
+
+pub exp-combine-returns-clause-buckets {𝓁} : exp-combine-returns-clause-buckets-goal {𝓁}
+exp-combine-returns-clause-buckets known out is is_negative down bucket kept =
+    let from = known.args.scale.value in
+    let one : counted down bucket (side is_negative known.after-if-eq.left.now) ≡ counted (steps known.args.a.now.scale.value from + down) bucket (side is_negative known.args.a.now) =
+        elim known.after-if-eq.branch [
+          | inl way ↦
+            let same : known.args.a.now.scale.value ≡ from = grind (auto, way) in
+            let none_left : steps known.args.a.now.scale.value from ≡ 0 = grind_qf only same in
+            grind only (way.left-is, none_left)
+          | inr way ↦
+            let got = way.aligned-first.ensures.buckets way.in_ok-first.field-0 way.in_ok-first.is is_negative down bucket kept in
+            grind only (way.left-is, got)
+        ] in
+    let two : counted down bucket (side is_negative known.after-if-eq-2.right.now) ≡ counted (steps known.args.b.now.scale.value from + down) bucket (side is_negative known.args.b.now) =
+        elim known.after-if-eq-2.branch [
+          | inl way ↦
+            let same : known.args.b.now.scale.value ≡ from = grind (auto, way) in
+            let none_left : steps known.args.b.now.scale.value from ≡ 0 = grind_qf only same in
+            grind only (way.right-is, none_left)
+          | inr way ↦
+            let got = way.aligned-second.ensures.buckets way.in_ok-second.field-0 way.in_ok-second.is is_negative down bucket kept in
+            grind only (way.right-is, got)
+        ] in
+    let p = known.join-positive.ensures.buckets known.in_ok-positive.field-0 known.in_ok-positive.is down bucket in
+    let n = known.join-negative.ensures.buckets known.in_ok-negative.field-0 known.in_ok-negative.is down bucket in
+    let plus : out.positive ≡ known.in_ok-positive.field-0 = grind_qf only is in
+    let minus : out.negative ≡ known.in_ok-negative.field-0 = grind_qf only is in
+    let a = known.after-if-eq.left.now in
+    let b = known.after-if-eq-2.right.now in
+    let above : Combined known.args.subtract (counted down bucket a.positive) (counted down bucket b.positive) (counted down bucket out.positive) = grind (p, plus) in
+    let under : Combined known.args.subtract (counted down bucket a.negative) (counted down bucket b.negative) (counted down bucket out.negative) = grind (n, minus) in
+    let both = pick known.args.subtract is_negative down bucket a b out above under in
+    rw (sym one, sym two) both
+
+-- ---- For the public methods
+
+fewer : (down : ℕ) (bucket : ℤ) (xs : List Run) (n : ℕ) → tally down bucket xs n ≤ prefix xs n
+unfolding prefix
+fewer down bucket xs zero = grind (nothing down bucket xs)
+fewer down bucket xs (suc i) = grind (fewer down bucket xs i, further down bucket xs i)
+
+abbrev Whole : Histogram → Type 0
+Whole h = mass h.positive + mass h.negative + h.zero_count ≡ h.count_total
+
+abbrev Reaches : ℤ → Histogram → Type 0
+Reaches t h = (h.count_total ≡ 0) ⊎ (t ≤ℤ h.scale.value)
+
+vacant : (h : Histogram) → Whole h → h.count_total ≡ 0 → (down : ℕ) (is_negative : Bool) (bucket : ℤ) → counted down bucket (side is_negative h) ≡ 0
+vacant h all no_count down is_negative bucket =
+    let one = fewer down bucket h.positive (length h.positive) in
+    let two = fewer down bucket h.negative (length h.negative) in
+    grind only (one, two, all, no_count)
+
+moved : (h : Histogram) (t scale : ℤ) → Whole h → Reaches t h → scale ≤ℤ t → (is_negative : Bool) (bucket : ℤ)
+    → counted (steps h.scale.value t + steps t scale) bucket (side is_negative h) ≡ count_at scale is_negative bucket h
+moved h t scale all (inl no_count) le is_negative bucket =
+    grind only (vacant h all no_count (steps h.scale.value t + steps t scale) is_negative bucket, vacant h all no_count (steps h.scale.value scale) is_negative bucket)
+moved h t scale all (inr finer) le is_negative bucket =
+    let sum : steps h.scale.value t + steps t scale ≡ steps h.scale.value scale = grind_qf in
+    grind only sum
+
+tells : (h : Histogram) (t scale : ℤ) (threshold : ℕ) → Reaches t h → scale ≤ℤ t → h.zero_threshold.value.field-0 ≤ threshold → Tells scale threshold h
+tells h t scale threshold (inl no_count) le small = inl no_count
+tells h t scale threshold (inr finer) le small = inr (grind_qf only (finer, le), small)
+
+joined : (subtract : Bool) (one two both : Histogram) (scale : ℤ) (threshold : ℕ) → Whole one → Whole two
+    → Reaches both.scale.value one → Reaches both.scale.value two
+    → one.zero_threshold.value.field-0 ≤ both.zero_threshold.value.field-0 → two.zero_threshold.value.field-0 ≤ both.zero_threshold.value.field-0
+    → ((is_negative : Bool) (down : ℕ) (bucket : ℤ) → Kept (boundary both.zero_threshold.value.field-0 both.scale.value) down bucket
+        → Combined subtract (counted (steps one.scale.value both.scale.value + down) bucket (side is_negative one))
+            (counted (steps two.scale.value both.scale.value + down) bucket (side is_negative two)) (counted down bucket (side is_negative both)))
+    → pos 0 -ℤ pos 4 ≤ℤ scale → scale ≤ℤ both.scale.value → both.scale.value ≤ℤ pos 20 → both.zero_threshold.value.field-0 ≤ threshold
+    → Tells scale threshold one × Tells scale threshold two
+      × ((is_negative : Bool) (bucket : ℤ) → Above scale threshold bucket
+          → Combined subtract (count_at scale is_negative bucket one) (count_at scale is_negative bucket two) (count_at scale is_negative bucket both))
+joined subtract one two both scale threshold all_one all_two reach_one reach_two thin_one thin_two each low le high wide =
+    (tells one both.scale.value scale threshold reach_one le omega, tells two both.scale.value scale threshold reach_two le omega,
+     λ is_negative bucket above.
+       let kept = kept both.scale.value scale both.zero_threshold.value.field-0 threshold bucket low le high wide above in
+       let got = each is_negative (steps both.scale.value scale) bucket kept in
+       grind only (got, moved one both.scale.value scale all_one reach_one le is_negative bucket, moved two both.scale.value scale all_two reach_two le is_negative bucket))
+
+-- At its own scale, no part of a bucket is another one.
+alone : (edge bucket : ℤ) → edge ≤ℤ bucket → Kept edge 0 bucket
+alone edge bucket up (pos n) _ _ same = grind_qf only (up, same, div-one n)
+alone edge bucket up (negsuc n) _ _ same = grind_qf only (up, same, div-one n)
+
+itself : (s : ℤ) → steps s s ≡ 0
+itself s = grind_qf
+
+own : (subtract : Bool) (one two both : Histogram)
+    → ((is_negative : Bool) (down : ℕ) (bucket : ℤ) → Kept (boundary both.zero_threshold.value.field-0 both.scale.value) down bucket
+        → Combined subtract (counted (steps one.scale.value both.scale.value + down) bucket (side is_negative one))
+            (counted (steps two.scale.value both.scale.value + down) bucket (side is_negative two)) (counted down bucket (side is_negative both)))
+    → (is_negative : Bool) (bucket : ℤ) → first_kept both ≤ℤ bucket
+    → Combined subtract (count_at both.scale.value is_negative bucket one) (count_at both.scale.value is_negative bucket two) (count_at both.scale.value is_negative bucket both)
+own subtract one two both each is_negative bucket up =
+    let got = each is_negative 0 bucket (alone (first_kept both) bucket up) in
+    grind only (got, itself both.scale.value)
+
+turned : (old new : Histogram) → Whole old → Whole new → old.count_total ≡ new.count_total → Reaches new.scale.value old
+    → old.zero_threshold.value.field-0 ≤ new.zero_threshold.value.field-0 → new.scale.value ≤ℤ pos 20
+    → ((is_negative : Bool) (down : ℕ) (bucket : ℤ) → Kept (boundary new.zero_threshold.value.field-0 new.scale.value) down bucket
+        → counted down bucket (side is_negative new) ≡ counted (steps old.scale.value new.scale.value + down) bucket (side is_negative old))
+    → Coarser old new
+turned old new all_old all_new same reach thin high each scale threshold low (inl no_count) =
+    let before = same ∙ no_count in
+    (inl before, λ is_negative bucket above.
+      vacant new all_new no_count _ is_negative bucket ∙ sym (vacant old all_old before _ is_negative bucket))
+turned old new all_old all_new same reach thin high each scale threshold low (inr (le, wide)) =
+    (tells old new.scale.value scale threshold reach le omega, λ is_negative bucket above.
+      let kept = kept new.scale.value scale new.zero_threshold.value.field-0 threshold bucket low le high wide above in
+      each is_negative (steps new.scale.value scale) bucket kept ∙ moved old new.scale.value scale all_old reach le is_negative bucket)
+
+pub exp-impl-ExpHistogram-merge-returns-in-Ok-clause-buckets {𝓁} : exp-impl-ExpHistogram-merge-returns-in-Ok-clause-buckets-goal {𝓁}
+exp-impl-ExpHistogram-merge-returns-in-Ok-clause-buckets known _ scale threshold low told =
+    let one = known.args.self.old in
+    let two = known.args.other.now in
+    let both = known.in-Ok.field-0 in
+    let made = known.combine.ensures in
+    let at = made.at both known.in-Ok.is in
+    let from = made.from both known.in-Ok.is in
+    let total : both.count_total ≡ one.count_total + two.count_total = grind only (made.value both known.in-Ok.is) in
+    let all_one : Whole one = grind auto in
+    let all_two : Whole two = grind auto in
+    let all_both : Whole both = grind auto in
+    let high : both.scale.value ≤ℤ pos 20 = grind auto in
+    let known_told : Tells scale threshold both = subst (λ h. Tells scale threshold h) known.end-self told in
+    subst (λ h. Tells scale threshold one × Tells scale threshold two
+        × ((is_negative : Bool) (bucket : ℤ) → Above scale threshold bucket
+            → count_at scale is_negative bucket h ≡ count_at scale is_negative bucket one + count_at scale is_negative bucket two)) (sym known.end-self)
+      (elim known_told [
+        | inl no_count ↦
+          let none_one : one.count_total ≡ 0 = omega in
+          let none_two : two.count_total ≡ 0 = omega in
+          (inl none_one, inl none_two, λ is_negative bucket above.
+            grind only (vacant one all_one none_one (steps one.scale.value scale) is_negative bucket,
+              vacant two all_two none_two (steps two.scale.value scale) is_negative bucket,
+              vacant both all_both no_count (steps both.scale.value scale) is_negative bucket))
+        | inr (le, wide) ↦
+          let thin = known.wider-threshold.ensures.value in
+          let got = joined false one two both scale threshold all_one all_two (rw at.0 from.0) (rw at.0 from.1) (rw at.1 thin.0) (rw at.1 thin.1)
+              (rw (at.0, at.1) (made.buckets both known.in-Ok.is)) low le high wide in
+          (got.0, got.1, λ is_negative bucket above. (got.2 is_negative bucket above).1 refl)
+      ])
+
+pub exp-impl-ExpHistogram-sub_delta-returns-clause-buckets {𝓁} : exp-impl-ExpHistogram-sub_delta-returns-clause-buckets-goal {𝓁}
+exp-impl-ExpHistogram-sub_delta-returns-clause-buckets known delta is scale threshold low le wide =
+    let one = known.args.self.now in
+    let two = known.args.previous.now in
+    let made = known.combine.ensures in
+    let at = made.at delta is in
+    let from = made.from delta is in
+    let all_one : Whole one = grind auto in
+    let all_two : Whole two = grind auto in
+    let high : delta.scale.value ≤ℤ pos 20 = grind auto in
+    let thin = known.wider.ensures.value in
+    let got = joined true one two delta scale threshold all_one all_two (rw at.0 from.0) (rw at.0 from.1) (rw at.1 thin.0) (rw at.1 thin.1)
+        (rw (at.0, at.1) (made.buckets delta is)) low le high wide in
+    (got.0, got.1, λ is_negative bucket above. (got.2 is_negative bucket above).0 refl)
+
+pub exp-impl-ExpHistogram-downscale-returns-clause-buckets {𝓁} : exp-impl-ExpHistogram-downscale-returns-clause-buckets-goal {𝓁}
+exp-impl-ExpHistogram-downscale-returns-clause-buckets known _ =
+    let old = known.args.self.old in
+    let new = known.in_ok-next.field-0 in
+    let made = known.aligned-next.ensures in
+    let is = known.in_ok-next.is in
+    let at = made.value new is in
+    let zero = made.zero new is in
+    let all_old : Whole old = grind auto in
+    let all_new : Whole new = grind auto in
+    let high : new.scale.value ≤ℤ pos 20 = grind auto in
+    rw known.end-self (turned old new all_old all_new (sym at.0) (rw at.1 (made.from new is)) (rw zero omega) high
+      (rw (at.1, zero) (made.buckets new is)))
+
+pub exp-impl-ExpHistogram-fold_zero-returns-clause-buckets {𝓁} : exp-impl-ExpHistogram-fold_zero-returns-clause-buckets-goal {𝓁}
+exp-impl-ExpHistogram-fold_zero-returns-clause-buckets known _ =
+    let old = known.args.self.old in
+    let new = known.in_ok-next.field-0 in
+    let made = known.aligned-next.ensures in
+    let is = known.in_ok-next.is in
+    let at = made.value new is in
+    let zero = made.zero new is in
+    let all_old : Whole old = grind auto in
+    let all_new : Whole new = grind auto in
+    let high : new.scale.value ≤ℤ pos 20 = grind auto in
+    let thin : old.zero_threshold.value.field-0 ≤ new.zero_threshold.value.field-0 = grind only (known.if-bits-bits, known.bits.ensures.value, known.bits-2.ensures.value, zero) in
+    rw known.end-self (turned old new all_old all_new (sym at.0) (rw at.1 (made.from new is)) thin high
+      (rw (at.1, zero) (made.buckets new is)))
+
+pub exp-impl-ExpHistogram-merge-returns-in-Ok-clause-retained {𝓁} : exp-impl-ExpHistogram-merge-returns-in-Ok-clause-retained-goal {𝓁}
+exp-impl-ExpHistogram-merge-returns-in-Ok-clause-retained known _ = rw known.end-self
+    (λ is_negative bucket up. (own false known.args.self.old known.args.other.now known.in-Ok.field-0
+      (rw ((known.combine.ensures.at known.in-Ok.field-0 known.in-Ok.is).0, (known.combine.ensures.at known.in-Ok.field-0 known.in-Ok.is).1) (known.combine.ensures.buckets known.in-Ok.field-0 known.in-Ok.is)) is_negative bucket up).1 refl)
+
+pub exp-impl-ExpHistogram-sub_delta-returns-clause-retained {𝓁} : exp-impl-ExpHistogram-sub_delta-returns-clause-retained-goal {𝓁}
+exp-impl-ExpHistogram-sub_delta-returns-clause-retained known delta is is_negative bucket up =
+    sym ((own true known.args.self.now known.args.previous.now delta (rw ((known.combine.ensures.at delta is).0, (known.combine.ensures.at delta is).1) (known.combine.ensures.buckets delta is)) is_negative bucket up).0 refl)

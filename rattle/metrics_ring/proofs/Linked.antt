@@ -1,0 +1,632 @@
+-- A slab stays linked when a slot is taken, freed or used.
+from Prim.Native.Nat use ℕ, zero, suc, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌, refl, sym, ap, subst, ◌∙◌
+from std.Logic use ◌≢◌, ◌⊎◌, inl, inr
+from RattleGenerated.Prelude use ⊤
+from std.Bool use Bool, cond, false, true
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from native.List use get_elem?, length, length-set, set
+from native.Nat use mod-lt
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same, same_or_not
+from Rattle.metrics_ring.crate.proofs.Cells use rest_of, Searched, searched, cell_at, edit_length, edit_suc, no_more, peek_far, peek_here, peek_kept, used_less, used_there
+from Rattle.metrics_ring.crate.proofs.Links use both_append, both_end, both_same, both_without, drops, has_append, append_has, lists_back, lists_front, lists_same, lists_without, not_without,
+    has_without, runs_at, runs_same, Shift, skips, without
+from Rattle.metrics_ring.specs.Links use Both, Cell, depth, Distinct, edit, filled, Free, Has, head_at, is_used, Linked, Lists, nowhere, peek, pick, Runs, search, Tagged, unchained, Under, used, Used
+
+abbrev pub chain_of : List Cell → ℕ → ℕ
+chain_of cells i = pick (λ cell. cell.chain) cells i
+
+abbrev pub tag_of : List Cell → ℕ → ℕ
+tag_of cells i = pick (λ cell. cell.tag) cells i
+
+abbrev pub older_of : List Cell → ℕ → ℕ
+older_of cells i = pick (λ cell. cell.older) cells i
+
+abbrev pub newer_of : List Cell → ℕ → ℕ
+newer_of cells i = pick (λ cell. cell.newer) cells i
+
+-- ---- The order of use
+
+abbrev pub Order : List Cell → ℕ → ℕ → (ℕ → Type 0) → Type 0
+Order cells oldest newest P = (row : List ℕ) × Both (pick (λ cell. cell.older) cells) (pick (λ cell. cell.newer) cells) nowhere oldest newest row × Lists P row
+
+pub order_same : (one two : List Cell) (oldest newest : ℕ) (P Q : ℕ → Type 0) → Order one oldest newest P → ((i : ℕ) → P i → Q i) → ((i : ℕ) → Q i → P i)
+    → ((i : ℕ) → P i → (older_of two i ≡ older_of one i) × (newer_of two i ≡ newer_of one i)) → Order two oldest newest Q
+order_same one two oldest newest P Q order to from links =
+    ( order.0
+    , both_same (pick (λ cell. cell.older) one) (pick (λ cell. cell.newer) one) (pick (λ cell. cell.older) two) (pick (λ cell. cell.newer) two) nowhere oldest newest order.0
+        (λ i has. links i (order.2.1 i has)) order.1
+    , lists_same P Q order.0 to from order.2 )
+
+-- The slot that was used last is one of them, if there are any.
+pub order_end : (cells : List Cell) (oldest newest : ℕ) (P : ℕ → Type 0) → Order cells oldest newest P → (newest ≡ nowhere) ⊎ P newest
+order_end cells oldest newest P order =
+    elim (both_end (pick (λ cell. cell.older) cells) (pick (λ cell. cell.newer) cells) nowhere oldest newest order.0 order.1) [
+      | inl empty ↦ inl empty.1
+      | inr has ↦ inr (order.2.1 newest has) ]
+
+-- The neighbors of a slot linked to each other.
+abbrev pub passed : ℕ → ℕ → List Cell → List Cell
+passed older newer cells = edit (λ cell. record cell { older = older }) newer (edit (λ cell. record cell { newer = newer }) older cells)
+
+pub order_less : (cells : List Cell) (oldest newest oldest-2 newest-2 x : ℕ) (P : ℕ → Type 0) → Order cells oldest newest P → P x → ((i : ℕ) → P i → i < length cells)
+    → length cells ≤ nowhere → Shift (oldest ≡ x) (newer_of cells x) oldest oldest-2 → Shift (newest ≡ x) (older_of cells x) newest newest-2
+    → Order (passed (older_of cells x) (newer_of cells x) cells) oldest-2 newest-2 (λ i. P i × (i ≢ x))
+order_less cells oldest newest oldest-2 newest-2 x P order holds inside small start stop =
+    let older = older_of cells x in
+    let newer = newer_of cells x in
+    let mid = edit (λ cell. record cell { newer = newer }) older cells in
+    let long : length mid ≡ length cells = edit_length (λ cell. record cell { newer = newer }) older cells in
+    ( without x order.0
+    , both_without (pick (λ cell. cell.older) cells) (pick (λ cell. cell.newer) cells) (pick (λ cell. cell.older) (passed older newer cells)) (pick (λ cell. cell.newer) (passed older newer cells))
+        x nowhere oldest oldest-2 newest newest-2 order.0 order.1 order.2.0 (order.2.2 x holds)
+        (λ i has is. absurd (omega (inside i (order.2.1 i has), small, is))) (λ has. absurd (omega (inside nowhere (order.2.1 nowhere has), small)))
+        (λ i has _.
+          let there = inside i (order.2.1 i has) in
+          ( ( λ here. subst (λ k. older_of (passed older newer cells) k ≡ older) (sym here)
+                (peek_here nowhere (λ cell. cell.older) (λ cell. record cell { older = older }) newer mid older (λ _. refl) (omega (long, there, here)))
+            , λ other. peek_far nowhere (λ cell. cell.older) (λ cell. record cell { older = older }) newer i mid other
+                ∙ peek_kept nowhere (λ cell. cell.older) (λ cell. record cell { newer = newer }) older i cells (λ _. refl) )
+          , ( λ here. peek_kept nowhere (λ cell. cell.newer) (λ cell. record cell { older = older }) newer i mid (λ _. refl)
+                ∙ subst (λ k. newer_of mid k ≡ newer) (sym here)
+                    (peek_here nowhere (λ cell. cell.newer) (λ cell. record cell { newer = newer }) older cells newer (λ _. refl) (omega (there, here)))
+            , λ other. peek_kept nowhere (λ cell. cell.newer) (λ cell. record cell { older = older }) newer i mid (λ _. refl)
+                ∙ peek_far nowhere (λ cell. cell.newer) (λ cell. record cell { newer = newer }) older i cells other ) )) start stop
+    , lists_without P (λ i. P i × (i ≢ x)) x order.0 (λ i p not. (p, not)) (λ i both. both.0) (λ both. both.1 refl) order.2 )
+
+-- A slot linked in after the one that was used last.
+abbrev pub last_in : ℕ → ℕ → List Cell → List Cell
+last_in x newest cells =
+    edit (λ cell. record cell { newer = x }) newest (edit (λ cell. record cell { newer = nowhere }) x (edit (λ cell. record cell { older = newest }) x cells))
+
+pub order_more : (cells : List Cell) (oldest newest oldest-2 x : ℕ) (P Q : ℕ → Type 0) → Order cells oldest newest P → (P x → ⊥) → x < length cells
+    → ((i : ℕ) → P i → i < length cells) → length cells ≤ nowhere → Shift (oldest ≡ nowhere) x oldest oldest-2
+    → ((i : ℕ) → P i → Q i) → Q x → ((i : ℕ) → Q i → i ≢ x → P i) → Order (last_in x newest cells) oldest-2 x Q
+order_more cells oldest newest oldest-2 x P Q order not there inside small start to here from =
+    let one = edit (λ cell. record cell { older = newest }) x cells in
+    let two = edit (λ cell. record cell { newer = nowhere }) x one in
+    let one_long : length one ≡ length cells = edit_length (λ cell. record cell { older = newest }) x cells in
+    let two_long : length two ≡ length one = edit_length (λ cell. record cell { newer = nowhere }) x one in
+    let other : x ≢ newest = λ is. elim (order_end cells oldest newest P order) [
+        | inl nobody ↦ absurd (omega (is, nobody, there, small))
+        | inr last ↦ not (subst P (sym is) last) ] in
+    ( order.0 ++ (x ∷ [])
+    , both_append (pick (λ cell. cell.older) cells) (pick (λ cell. cell.newer) cells) (pick (λ cell. cell.older) (last_in x newest cells)) (pick (λ cell. cell.newer) (last_in x newest cells))
+        x nowhere oldest oldest-2 newest order.0 order.1 order.2.0
+        (λ i has.
+          let held = order.2.1 i has in
+          let far : i ≢ x = λ is. not (subst P is held) in
+          ( peek_kept nowhere (λ cell. cell.older) (λ cell. record cell { newer = x }) newest i two (λ _. refl)
+              ∙ peek_kept nowhere (λ cell. cell.older) (λ cell. record cell { newer = nowhere }) x i one (λ _. refl)
+              ∙ peek_far nowhere (λ cell. cell.older) (λ cell. record cell { older = newest }) x i cells far
+          , ( λ last. subst (λ k. newer_of (last_in x newest cells) k ≡ x) (sym last)
+                (peek_here nowhere (λ cell. cell.newer) (λ cell. record cell { newer = x }) newest two x (λ _. refl) (omega (inside i held, last, one_long, two_long)))
+            , λ more. peek_far nowhere (λ cell. cell.newer) (λ cell. record cell { newer = x }) newest i two more
+                ∙ peek_far nowhere (λ cell. cell.newer) (λ cell. record cell { newer = nowhere }) x i one far
+                ∙ peek_kept nowhere (λ cell. cell.newer) (λ cell. record cell { older = newest }) x i cells (λ _. refl) ) ))
+        ( peek_kept nowhere (λ cell. cell.older) (λ cell. record cell { newer = x }) newest x two (λ _. refl)
+            ∙ peek_kept nowhere (λ cell. cell.older) (λ cell. record cell { newer = nowhere }) x x one (λ _. refl)
+            ∙ peek_here nowhere (λ cell. cell.older) (λ cell. record cell { older = newest }) x cells newest (λ _. refl) there )
+        ( peek_far nowhere (λ cell. cell.newer) (λ cell. record cell { newer = x }) newest x two other
+            ∙ peek_here nowhere (λ cell. cell.newer) (λ cell. record cell { newer = nowhere }) x one nowhere (λ _. refl) (omega (there, one_long)) )
+        start (λ i has is. absurd (omega (inside i (order.2.1 i has), small, is)))
+    , lists_back P Q x order.0 to here from not order.2 )
+
+-- ---- The whole slab
+
+abbrev Chains : List ℕ → List Cell → ℕ → Type 0
+Chains heads cells capacity = (h : ℕ) → h < capacity → (row : List ℕ) × Runs (pick (λ cell. cell.chain) cells) (head_at heads h) row × Lists (Under cells capacity h) row
+
+abbrev Spare : List Cell → ℕ → Type 0
+Spare cells free = (row : List ℕ) × Runs (pick (λ cell. cell.chain) cells) free row × Lists (Free cells) row
+
+-- Two slabs whose slots have the same tags and hash links, and which of them are used.
+abbrev pub Alike : List Cell → List Cell → Type 0
+Alike one two = (length two ≡ length one) × ((i : ℕ) → (is_used two i ≡ is_used one i) × (tag_of two i ≡ tag_of one i) × (chain_of two i ≡ chain_of one i))
+
+under_same : (one two : List Cell) (capacity h i : ℕ) → is_used two i ≡ is_used one i → tag_of two i ≡ tag_of one i → Under one capacity h i → Under two capacity h i
+under_same one two capacity h i used tag under = (used ∙ under.0, ap (λ t. t % capacity) tag ∙ under.1)
+
+chains_same : (heads : List ℕ) (one two : List Cell) (capacity : ℕ) → Alike one two → Chains heads one capacity → Chains heads two capacity
+chains_same heads one two capacity same chains h small =
+    let chain = chains h small in
+    ( chain.0
+    , runs_same (pick (λ cell. cell.chain) one) (pick (λ cell. cell.chain) two) (head_at heads h) chain.0 (λ i _. (same.1 i).2) chain.1
+    , lists_same (Under one capacity h) (Under two capacity h) chain.0 (λ i. under_same one two capacity h i (same.1 i).0 (same.1 i).1)
+        (λ i. under_same two one capacity h i (sym (same.1 i).0) (sym (same.1 i).1)) chain.2 )
+
+spare_same : (one two : List Cell) (free : ℕ) → Alike one two → Spare one free → Spare two free
+spare_same one two free same spare =
+    ( spare.0
+    , runs_same (pick (λ cell. cell.chain) one) (pick (λ cell. cell.chain) two) free spare.0 (λ i _. (same.1 i).2) spare.1
+    , lists_same (Free one) (Free two) spare.0 (λ i is. (omega (is.0, same.0), (same.1 i).0 ∙ is.1)) (λ i is. (omega (is.0, same.0), sym (same.1 i).0 ∙ is.1)) spare.2 )
+
+pub linked_order : (heads : List ℕ) (one two : List Cell) (capacity len free oldest newest oldest-2 newest-2 : ℕ) → Linked heads one capacity len free oldest newest
+    → Alike one two → used two ≡ used one → Order two oldest-2 newest-2 (Used two) → Linked heads two capacity len free oldest-2 newest-2
+linked_order heads one two capacity len free oldest newest oldest-2 newest-2 linked same count order =
+    ( linked.0, linked.1, omega (linked.2, same.0), linked.3, linked.4 ∙ sym count
+    , chains_same heads one two capacity same linked.5, spare_same one two free same linked.6, order )
+
+-- Only links of other lists changed.
+pub linked_same : (heads : List ℕ) (one two : List Cell) (capacity len free oldest newest : ℕ) → Linked heads one capacity len free oldest newest
+    → Alike one two → used two ≡ used one → ((i : ℕ) → (older_of two i ≡ older_of one i) × (newer_of two i ≡ newer_of one i)) → Linked heads two capacity len free oldest newest
+linked_same heads one two capacity len free oldest newest linked same count links =
+    linked_order heads one two capacity len free oldest newest oldest newest linked same count
+      (order_same one two oldest newest (Used one) (Used two) linked.7 (λ i is. (same.1 i).0 ∙ is) (λ i is. sym (same.1 i).0 ∙ is) (λ i _. links i))
+
+pub used_kept : (g : Cell → Cell) (i : ℕ) (cells : List Cell) → ((cell : Cell) → (g cell).used ≡ cell.used) → used (edit g i cells) ≡ used cells
+used_kept g i [] kept = refl
+used_kept g zero (cell ∷ cells) kept = ap (λ is. cond is 1 0 + used cells) (kept cell)
+used_kept g (suc i) (cell ∷ cells) kept = ap used (edit_suc g i cell cells) ∙ ap (λ n. cond cell.used 1 0 + n) (used_kept g i cells kept)
+
+-- An edit of the order of use changes neither tags nor hash links.
+pub alike_edit : (g : Cell → Cell) (i : ℕ) (cells : List Cell) → ((cell : Cell) → ((g cell).used ≡ cell.used) × ((g cell).tag ≡ cell.tag) × ((g cell).chain ≡ cell.chain))
+    → Alike cells (edit g i cells)
+alike_edit g i cells kept =
+    ( edit_length g i cells
+    , λ j. (peek_kept false (λ cell. cell.used) g i j cells (λ cell. (kept cell).0), peek_kept nowhere (λ cell. cell.tag) g i j cells (λ cell. (kept cell).1)
+        , peek_kept nowhere (λ cell. cell.chain) g i j cells (λ cell. (kept cell).2)) )
+
+pub alike_trans : (one two three : List Cell) → Alike one two → Alike two three → Alike one three
+alike_trans one two three a b = (b.0 ∙ a.0, λ i. ((b.1 i).0 ∙ (a.1 i).0, (b.1 i).1 ∙ (a.1 i).1, (b.1 i).2 ∙ (a.1 i).2))
+
+pub alike_passed : (older newer : ℕ) (cells : List Cell) → Alike cells (passed older newer cells) × (used (passed older newer cells) ≡ used cells)
+alike_passed older newer cells =
+    let mid = edit (λ cell. record cell { newer = newer }) older cells in
+    ( alike_trans cells mid (passed older newer cells) (alike_edit (λ cell. record cell { newer = newer }) older cells (λ _. (refl, refl, refl)))
+        (alike_edit (λ cell. record cell { older = older }) newer mid (λ _. (refl, refl, refl)))
+    , used_kept (λ cell. record cell { older = older }) newer mid (λ _. refl) ∙ used_kept (λ cell. record cell { newer = newer }) older cells (λ _. refl) )
+
+pub alike_last : (x newest : ℕ) (cells : List Cell) → Alike cells (last_in x newest cells) × (used (last_in x newest cells) ≡ used cells)
+alike_last x newest cells =
+    let one = edit (λ cell. record cell { older = newest }) x cells in
+    let two = edit (λ cell. record cell { newer = nowhere }) x one in
+    ( alike_trans cells two (last_in x newest cells)
+        (alike_trans cells one two (alike_edit (λ cell. record cell { older = newest }) x cells (λ _. (refl, refl, refl))) (alike_edit (λ cell. record cell { newer = nowhere }) x one (λ _. (refl, refl, refl))))
+        (alike_edit (λ cell. record cell { newer = x }) newest two (λ _. (refl, refl, refl)))
+    , used_kept (λ cell. record cell { newer = x }) newest two (λ _. refl) ∙ used_kept (λ cell. record cell { newer = nowhere }) x one (λ _. refl)
+        ∙ used_kept (λ cell. record cell { older = newest }) x cells (λ _. refl) )
+
+pub shifted : (from to at : ℕ) → Shift (at ≡ from) to at (cond (eqb at from) to at)
+shifted from to at = (λ is. ap (λ is. cond is to at) ((eqb-eq-true_iff at from).1 is), λ other. ap (λ is. cond is to at) ((eqb-eq-false_iff at from).1 other))
+
+-- A slot that is used again goes to the end of the order.
+pub linked_touch : (heads : List ℕ) (cells : List Cell) (capacity len free oldest newest x : ℕ) → Linked heads cells capacity len free oldest newest → Used cells x
+    → let oldest-2 = cond (eqb oldest x) (newer_of cells x) oldest in
+      let newest-2 = cond (eqb newest x) (older_of cells x) newest in
+      Linked heads (last_in x newest-2 (passed (older_of cells x) (newer_of cells x) cells)) capacity len free (cond (eqb oldest-2 nowhere) x oldest-2) x
+linked_touch heads cells capacity len free oldest newest x linked held =
+    let oldest-2 = cond (eqb oldest x) (newer_of cells x) oldest in
+    let newest-2 = cond (eqb newest x) (older_of cells x) newest in
+    let mid = passed (older_of cells x) (newer_of cells x) cells in
+    let first = alike_passed (older_of cells x) (newer_of cells x) cells in
+    let then = alike_last x newest-2 mid in
+    let whole = alike_trans cells mid (last_in x newest-2 mid) first.0 then.0 in
+    let less = order_less cells oldest newest oldest-2 newest-2 x (Used cells) linked.7 held (used_there cells) (omega (linked.1, linked.2))
+        (shifted x (newer_of cells x) oldest) (shifted x (older_of cells x) newest) in
+    linked_order heads cells (last_in x newest-2 mid) capacity len free oldest newest (cond (eqb oldest-2 nowhere) x oldest-2) x linked whole (then.1 ∙ first.1)
+      (order_more mid oldest-2 newest-2 (cond (eqb oldest-2 nowhere) x oldest-2) x (λ i. Used cells i × (i ≢ x)) (Used (last_in x newest-2 mid)) less (λ both. both.1 refl)
+        (omega (used_there cells x held, first.0.0)) (λ i both. omega (used_there cells i both.0, first.0.0)) (omega (linked.1, linked.2, first.0.0)) (shifted nowhere x oldest-2)
+        (λ i both. (whole.1 i).0 ∙ both.0) ((whole.1 x).0 ∙ held) (λ i is other. (sym (whole.1 i).0 ∙ is, other)))
+
+-- ---- A slot is taken
+
+pub linked_insert : (heads heads-2 : List ℕ) (cells cells-2 : List Cell) (capacity len free free-2 oldest newest tag x : ℕ) → Linked heads cells capacity len free oldest newest
+    → is_used cells x ≡ false → x < length cells-2 → length cells ≤ length cells-2 → length cells-2 ≤ capacity → used cells-2 ≡ used cells + 1 → Used cells-2 x → tag_of cells-2 x ≡ tag
+    → chain_of cells-2 x ≡ head_at heads (tag % capacity)
+    → ((i : ℕ) → i ≢ x → (is_used cells-2 i ≡ is_used cells i) × (tag_of cells-2 i ≡ tag_of cells i) × (chain_of cells-2 i ≡ chain_of cells i)
+        × (older_of cells-2 i ≡ older_of cells i) × (newer_of cells-2 i ≡ newer_of cells i) × (i < length cells-2 → i < length cells))
+    → length heads-2 ≡ length heads → head_at heads-2 (tag % capacity) ≡ x → ((h : ℕ) → h ≢ tag % capacity → head_at heads-2 h ≡ head_at heads h)
+    → ((free ≡ x) × (x < length cells) × (free-2 ≡ chain_of cells x)) ⊎ ((free ≡ nowhere) × (free-2 ≡ nowhere) × (x ≡ length cells))
+    → Linked heads-2 (last_in x newest cells-2) capacity (len + 1) free-2 (cond (eqb oldest nowhere) x oldest) x
+linked_insert heads heads-2 cells cells-2 capacity len free free-2 oldest newest tag x linked unused there long short count held tagged leads same heads_long head other_heads spare =
+    let last = alike_last x newest cells-2 in
+    let new = last_in x newest cells-2 in
+    let small : length cells-2 ≤ nowhere = omega (short, linked.1) in
+    let far : (i : ℕ) → Used cells i → i ≢ x = λ i is here. absurd (grind (is, unused, here)) in
+    ( linked.0, linked.1, omega (last.0.0, short), heads_long ∙ linked.3, omega (linked.4, count, last.1)
+    , chains_same heads-2 cells-2 new capacity last.0 chains, spare_same cells-2 new free-2 last.0 (spares spare)
+    , order_more cells-2 oldest newest (cond (eqb oldest nowhere) x oldest) x (Used cells) (Used new)
+        (order_same cells cells-2 oldest newest (Used cells) (Used cells) linked.7 (λ _ is. is) (λ _ is. is) (λ i is. let kept = same i (far i is) in (kept.3, kept.4)))
+        (λ is. far x is refl) there (λ i is. omega (used_there cells i is, long)) small (shifted nowhere x oldest)
+        (λ i is. (last.0.1 i).0 ∙ (same i (far i is)).0 ∙ is) ((last.0.1 x).0 ∙ held) (λ i is other. sym (same i other).0 ∙ sym (last.0.1 i).0 ∙ is) )
+  where
+    from_free : (i : ℕ) → Free cells-2 i → i ≢ x → Free cells i
+    from_free i is other = ((same i other).5 is.0, sym (same i other).0 ∙ is.1)
+    not_x : (i : ℕ) → Free cells-2 i → i ≢ x
+    not_x i is here = absurd (grind (is.1, held, here))
+    chains : Chains heads-2 cells-2 capacity
+    chains h small = elim (same_or_not h (tag % capacity)) [
+        | inl here ↦
+            subst (λ h. (row : List ℕ) × Runs (pick (λ cell. cell.chain) cells-2) (head_at heads-2 h) row × Lists (Under cells-2 capacity h) row) (sym here)
+              (let chain = linked.5 (tag % capacity) (subst (λ h. h < capacity) here small) in
+               let others : (i : ℕ) → Has i chain.0 → i ≢ x = λ i has is. absurd (grind ((chain.2.1 i has).0, unused, is)) in
+               ( x ∷ chain.0
+               , (head, subst (λ k. Runs (pick (λ cell. cell.chain) cells-2) k chain.0) (sym leads)
+                   (runs_same (pick (λ cell. cell.chain) cells) (pick (λ cell. cell.chain) cells-2) (head_at heads (tag % capacity)) chain.0 (λ i has. (same i (others i has)).2) chain.1))
+               , lists_front (Under cells capacity (tag % capacity)) (Under cells-2 capacity (tag % capacity)) x chain.0
+                   (λ i is. let other : i ≢ x = λ here. absurd (grind (is.0, unused, here)) in under_same cells cells-2 capacity (tag % capacity) i (same i other).0 (same i other).1 is)
+                   (held, ap (λ t. t % capacity) tagged)
+                   (λ i is other. under_same cells-2 cells capacity (tag % capacity) i (sym (same i other).0) (sym (same i other).1) is)
+                   (λ is. absurd (grind (is.0, unused))) chain.2 ))
+        | inr away ↦
+            let chain = linked.5 h small in
+            let others : (i : ℕ) → Has i chain.0 → i ≢ x = λ i has is. absurd (grind ((chain.2.1 i has).0, unused, is)) in
+            ( chain.0
+            , subst (λ k. Runs (pick (λ cell. cell.chain) cells-2) k chain.0) (sym (other_heads h away))
+                (runs_same (pick (λ cell. cell.chain) cells) (pick (λ cell. cell.chain) cells-2) (head_at heads h) chain.0 (λ i has. (same i (others i has)).2) chain.1)
+            , lists_same (Under cells capacity h) (Under cells-2 capacity h) chain.0
+                (λ i is. let other : i ≢ x = λ here. absurd (grind (is.0, unused, here)) in under_same cells cells-2 capacity h i (same i other).0 (same i other).1 is)
+                (λ i is.
+                  let other : i ≢ x = λ here. away (sym is.1 ∙ ap (λ k. tag_of cells-2 k % capacity) here ∙ ap (λ t. t % capacity) tagged) in
+                  under_same cells-2 cells capacity h i (sym (same i other).0) (sym (same i other).1) is) chain.2 ) ]
+    spares : ((free ≡ x) × (x < length cells) × (free-2 ≡ chain_of cells x)) ⊎ ((free ≡ nowhere) × (free-2 ≡ nowhere) × (x ≡ length cells)) → Spare cells-2 free-2
+    spares (inl (is, before, next)) = go linked.6.0 linked.6.1 linked.6.2
+      where
+        go : (row : List ℕ) → Runs (pick (λ cell. cell.chain) cells) free row → Lists (Free cells) row → Spare cells-2 free-2
+        go [] runs lists = absurd (lists.2 x (before, unused))
+        go (i ∷ row) runs lists =
+            let here : x ≡ i = sym is ∙ runs.0 in
+            let kept = lists_without (Free cells) (Free cells-2) x (i ∷ row) (λ j free other. (omega (free.0, long), (same j other).0 ∙ free.1)) (λ j free. from_free j free (not_x j free))
+                (λ free. not_x x free refl) lists in
+            let rest = subst (Lists (Free cells-2)) (drops x i row here) kept in
+            ( row
+            , subst (λ k. Runs (pick (λ cell. cell.chain) cells-2) k row) (sym (next ∙ ap (chain_of cells) here))
+                (runs_same (pick (λ cell. cell.chain) cells) (pick (λ cell. cell.chain) cells-2) (chain_of cells i) row (λ j has. (same j (not_x j (rest.1 j has))).2) runs.1)
+            , rest )
+    spares (inr (is, now, new)) =
+        ( linked.6.0
+        , subst (λ k. Runs (pick (λ cell. cell.chain) cells-2) k linked.6.0) (is ∙ sym now)
+            (runs_same (pick (λ cell. cell.chain) cells) (pick (λ cell. cell.chain) cells-2) free linked.6.0
+              (λ i has. (same i (λ here. absurd (omega ((linked.6.2.1 i has).0, new, here)))).2) linked.6.1)
+        , lists_same (Free cells) (Free cells-2) linked.6.0
+            (λ i free. (omega (free.0, long), (same i (λ here. absurd (omega (free.0, new, here)))).0 ∙ free.1)) (λ i free. from_free i free (not_x i free)) linked.6.2 )
+
+-- ---- A slot is freed
+
+-- What one chain is without a slot, and what the links of all other slots are.
+abbrev pub Unchained : List Cell → List Cell → List ℕ → ℕ → ℕ → Type 0
+Unchained cells cells-2 row at x = Runs (pick (λ cell. cell.chain) cells-2) at (without x row) × ((i : ℕ) → (Has i row → ⊥) → chain_of cells-2 i ≡ chain_of cells i)
+
+abbrev pub empties : Cell → Cell
+empties cell = record cell { used = false }
+
+abbrev pub leads_to : ℕ → Cell → Cell
+leads_to chain cell = record cell { chain = chain }
+
+pub linked_remove : (heads heads-2 : List ℕ) (cells cells-2 cells-3 : List Cell) (capacity len free oldest newest x : ℕ) → Linked heads cells capacity len free oldest newest
+    → Used cells x → cells-2 ≡ passed (older_of cells x) (newer_of cells x) (edit (empties) x cells)
+    → length cells-3 ≡ length cells-2 → used cells-3 ≡ used cells-2
+    → ((i : ℕ) → (is_used cells-3 i ≡ is_used cells-2 i) × (tag_of cells-3 i ≡ tag_of cells-2 i) × (older_of cells-3 i ≡ older_of cells-2 i) × (newer_of cells-3 i ≡ newer_of cells-2 i))
+    → ((row : List ℕ) → Runs (pick (λ cell. cell.chain) cells-2) (head_at heads (tag_of cells x % capacity)) row → Distinct row → Has x row → ((i : ℕ) → Has i row → i < length cells)
+        → Unchained cells-2 cells-3 row (head_at heads-2 (tag_of cells x % capacity)) x)
+    → length heads-2 ≡ length heads → ((h : ℕ) → h ≢ tag_of cells x % capacity → head_at heads-2 h ≡ head_at heads h)
+    → Linked heads-2 (edit (leads_to free) x cells-3) capacity (len - 1) x (cond (eqb oldest x) (newer_of cells x) oldest) (cond (eqb newest x) (older_of cells x) newest)
+linked_remove heads heads-2 cells cells-2 cells-3 capacity len free oldest newest x linked held is long count kept unchains heads_long other_heads =
+    ( linked.0, linked.1, omega (new_long, linked.2), heads_long ∙ linked.3
+    , omega (linked.4, used_less cells x held, used_kept (leads_to free) x cells-3 (λ _. refl), count, ap used is, first.1), chains, spare, order )
+  where
+    there : x < length cells
+    there = used_there cells x held
+    gone : List Cell
+    gone = edit empties x cells
+    new : List Cell
+    new = edit (leads_to free) x cells-3
+    gone_long : length gone ≡ length cells
+    gone_long = edit_length empties x cells
+    first : Alike gone (passed (older_of cells x) (newer_of cells x) gone) × (used (passed (older_of cells x) (newer_of cells x) gone) ≡ used gone)
+    first = alike_passed (older_of cells x) (newer_of cells x) gone
+    mid_long : length cells-2 ≡ length cells
+    mid_long = ap length is ∙ first.0.0 ∙ gone_long
+    new_long : length new ≡ length cells
+    new_long = edit_length (leads_to free) x cells-3 ∙ long ∙ mid_long
+    mid_chain : (i : ℕ) → chain_of cells-2 i ≡ chain_of cells i
+    mid_chain i = ap (λ c. chain_of c i) is ∙ (first.0.1 i).2 ∙ peek_kept nowhere (λ cell. cell.chain) empties x i cells (λ _. refl)
+    new_chain : (i : ℕ) → i ≢ x → chain_of new i ≡ chain_of cells-3 i
+    new_chain i other = peek_far nowhere (λ cell. cell.chain) (leads_to free) x i cells-3 other
+    now_free : chain_of new x ≡ free
+    now_free = peek_here nowhere (λ cell. cell.chain) (leads_to free) x cells-3 free (λ _. refl) (omega (there, long, mid_long))
+    new_used : (i : ℕ) → is_used new i ≡ is_used gone i
+    new_used i = peek_kept false (λ cell. cell.used) (leads_to free) x i cells-3 (λ _. refl) ∙ (kept i).0 ∙ ap (λ c. is_used c i) is ∙ (first.0.1 i).0
+    still : (i : ℕ) → i ≢ x → is_used new i ≡ is_used cells i
+    still i other = new_used i ∙ peek_far false (λ cell. cell.used) empties x i cells other
+    freed : is_used new x ≡ false
+    freed = new_used x ∙ peek_here false (λ cell. cell.used) empties x cells false (λ _. refl) there
+    new_tag : (i : ℕ) → tag_of new i ≡ tag_of cells i
+    new_tag i = peek_kept nowhere (λ cell. cell.tag) (leads_to free) x i cells-3 (λ _. refl) ∙ (kept i).1 ∙ ap (λ c. tag_of c i) is ∙ (first.0.1 i).1
+        ∙ peek_kept nowhere (λ cell. cell.tag) empties x i cells (λ _. refl)
+    not_x : (i : ℕ) → Used new i → i ≢ x
+    not_x i now here = absurd (grind (now, freed, here))
+    head : ℕ
+    head = tag_of cells x % capacity
+    chain : (row : List ℕ) × Runs (pick (λ cell. cell.chain) cells) (head_at heads head) row × Lists (Under cells capacity head) row
+    chain = linked.5 head (small head refl)
+      where
+        small : (h : ℕ) → h ≡ tag_of cells x % capacity → h < capacity
+        small h is = subst (λ h. h < capacity) (sym is) (mod-lt (tag_of cells x) linked.0)
+    cut : Unchained cells-2 cells-3 chain.0 (head_at heads-2 head) x
+    cut = unchains chain.0 (runs_same (pick (λ cell. cell.chain) cells) (pick (λ cell. cell.chain) cells-2) (head_at heads head) chain.0 (λ i _. mid_chain i) chain.1)
+        chain.2.0 (chain.2.2 x (held, refl)) (λ i has. used_there cells i (chain.2.1 i has).0)
+    -- Slots of no concern to the chain of `x` have the link they had.
+    aside : (i : ℕ) → (Under cells capacity head i → ⊥) → chain_of new i ≡ chain_of cells i
+    aside i not = new_chain i (λ here. not (subst (Under cells capacity head) (sym here) (held, refl))) ∙ cut.1 i (λ has. not (chain.2.1 i has)) ∙ mid_chain i
+    chains : Chains heads-2 new capacity
+    chains h small = elim (same_or_not h head) [
+        | inl here ↦
+            subst (λ h. (row : List ℕ) × Runs (pick (λ cell. cell.chain) new) (head_at heads-2 h) row × Lists (Under new capacity h) row) (sym here)
+              ( without x chain.0
+              , runs_same (pick (λ cell. cell.chain) cells-3) (pick (λ cell. cell.chain) new) (head_at heads-2 head) (without x chain.0)
+                  (λ i has. new_chain i (not_without x i chain.0 chain.2.0 has)) cut.0
+              , lists_without (Under cells capacity head) (Under new capacity head) x chain.0 (λ i under other. under_same cells new capacity head i (still i other) (new_tag i) under)
+                  (λ i under. under_same new cells capacity head i (sym (still i (not_x i under.0))) (sym (new_tag i)) under) (λ under. not_x x under.0 refl) chain.2 )
+        | inr away ↦
+            let other = linked.5 h small in
+            ( other.0
+            , subst (λ k. Runs (pick (λ cell. cell.chain) new) k other.0) (sym (other_heads h away))
+                (runs_same (pick (λ cell. cell.chain) cells) (pick (λ cell. cell.chain) new) (head_at heads h) other.0
+                  (λ i has. aside i (λ under. away (sym (other.2.1 i has).1 ∙ under.1))) other.1)
+            , lists_same (Under cells capacity h) (Under new capacity h) other.0
+                (λ i under. under_same cells new capacity h i (still i (λ here. away (sym under.1 ∙ ap (λ k. tag_of cells k % capacity) here))) (new_tag i) under)
+                (λ i under. under_same new cells capacity h i (sym (still i (not_x i under.0))) (sym (new_tag i)) under) other.2 ) ]
+    not_free : (i : ℕ) → Free cells i → i ≢ x
+    not_free i is here = absurd (grind (is.1, held, here))
+    spare : Spare new x
+    spare =
+        ( x ∷ linked.6.0
+        , (refl, subst (λ k. Runs (pick (λ cell. cell.chain) new) k linked.6.0) (sym now_free)
+            (runs_same (pick (λ cell. cell.chain) cells) (pick (λ cell. cell.chain) new) free linked.6.0
+              (λ i has. aside i (λ under. absurd (grind ((linked.6.2.1 i has).1, under.0)))) linked.6.1))
+        , lists_front (Free cells) (Free new) x linked.6.0 (λ i is. (omega (is.0, new_long), still i (not_free i is) ∙ is.1)) (omega (there, new_long), freed)
+            (λ i is other. (omega (is.0, new_long), sym (still i other) ∙ is.1)) (λ is. not_free x is refl) linked.6.2 )
+    order : Order new (cond (eqb oldest x) (newer_of cells x) oldest) (cond (eqb newest x) (older_of cells x) newest) (Used new)
+    order =
+        let before = order_same cells gone oldest newest (Used cells) (Used cells) linked.7 (λ _ is. is) (λ _ is. is)
+              (λ i _. (peek_kept nowhere (λ cell. cell.older) empties x i cells (λ _. refl), peek_kept nowhere (λ cell. cell.newer) empties x i cells (λ _. refl))) in
+        let after = order_less gone oldest newest (cond (eqb oldest x) (newer_of cells x) oldest) (cond (eqb newest x) (older_of cells x) newest) x (Used cells) before held
+              (λ i is. omega (used_there cells i is, gone_long)) (omega (gone_long, linked.1, linked.2))
+              (subst (λ k. Shift (oldest ≡ x) k oldest (cond (eqb oldest x) (newer_of cells x) oldest)) (sym (peek_kept nowhere (λ cell. cell.newer) empties x x cells (λ _. refl))) (shifted x (newer_of cells x) oldest))
+              (subst (λ k. Shift (newest ≡ x) k newest (cond (eqb newest x) (older_of cells x) newest)) (sym (peek_kept nowhere (λ cell. cell.older) empties x x cells (λ _. refl))) (shifted x (older_of cells x) newest)) in
+        let same : passed (older_of gone x) (newer_of gone x) gone ≡ cells-2 =
+            ap (λ o. passed o (newer_of gone x) gone) (peek_kept nowhere (λ cell. cell.older) empties x x cells (λ _. refl))
+              ∙ ap (λ n. passed (older_of cells x) n gone) (peek_kept nowhere (λ cell. cell.newer) empties x x cells (λ _. refl)) ∙ sym is in
+        order_same (passed (older_of gone x) (newer_of gone x) gone) new (cond (eqb oldest x) (newer_of cells x) oldest) (cond (eqb newest x) (older_of cells x) newest)
+          (λ i. Used cells i × (i ≢ x)) (Used new) after (λ i both. still i both.1 ∙ both.0) (λ i now. (sym (still i (not_x i now)) ∙ now, not_x i now))
+          (λ i _.
+            ( peek_kept nowhere (λ cell. cell.older) (leads_to free) x i cells-3 (λ _. refl) ∙ (kept i).2 ∙ ap (λ c. older_of c i) (sym same)
+            , peek_kept nowhere (λ cell. cell.newer) (leads_to free) x i cells-3 (λ _. refl) ∙ (kept i).3 ∙ ap (λ c. newer_of c i) (sym same) ))
+
+-- ---- What it takes to leave a slot out of a chain
+
+-- The first one goes, and nothing has to change but the head.
+pub cut_first : (cells : List Cell) (at x : ℕ) (row : List ℕ) → Runs (pick (λ cell. cell.chain) cells) at row → at ≡ x → Has x row → Unchained cells cells row (chain_of cells x) x
+cut_first cells at x [] runs is has = absurd has
+cut_first cells at x (i ∷ row) runs is has =
+    let here : x ≡ i = sym is ∙ runs.0 in
+    ( subst (Runs (pick (λ cell. cell.chain) cells) (chain_of cells x)) (sym (drops x i row here)) (subst (λ k. Runs (pick (λ cell. cell.chain) cells) (chain_of cells k) row) (sym here) runs.1)
+    , λ i _. refl )
+
+unchained_step : (fuel at x next : ℕ) (cells : List Cell) → at < length cells
+    → unchained (suc fuel) at x next cells ≡ cond (eqb (chain_of cells at) x) (edit (leads_to next) at cells) (unchained fuel (chain_of cells at) x next cells)
+unchained_step fuel at x next cells there =
+    let found = cell_at cells at there in
+    ap (λ got. elim got [ some cell ↦ cond (eqb cell.chain x) (edit (leads_to next) at cells) (unchained fuel cell.chain x next cells) | none ↦ cells ]) found.1
+      ∙ sym (ap (λ got. cond (eqb (elim got [ some cell ↦ cell.chain | none ↦ nowhere ]) x) (edit (leads_to next) at cells) (unchained fuel (elim got [ some cell ↦ cell.chain | none ↦ nowhere ]) x next cells)) found.1)
+
+-- Any other one is left out by the one before it.
+pub cut_later : (fuel at x : ℕ) (cells : List Cell) (row : List ℕ) → Runs (pick (λ cell. cell.chain) cells) at row → Distinct row → Has x row → at ≢ x
+    → ((i : ℕ) → Has i row → i < length cells) → length row ≤ fuel → Unchained cells (unchained fuel at x (chain_of cells x) cells) row at x
+cut_later fuel at x cells [] runs distinct has away inside enough = absurd has
+cut_later zero at x cells (i ∷ row) runs distinct has away inside enough = absurd (omega enough)
+cut_later (suc fuel) at x cells (i ∷ row) runs distinct has away inside enough =
+    let after : Has x row = elim has [ inl here ↦ absurd (away (runs.0 ∙ sym here)) | inr later ↦ later ] in
+    let there : i < length cells = inside i (inl refl) in
+    subst (λ k. Unchained cells (unchained (suc fuel) k x (chain_of cells x) cells) (i ∷ row) k x) (sym runs.0)
+      (subst (λ c. Unchained cells c (i ∷ row) i x) (sym (unchained_step fuel i x (chain_of cells x) cells there))
+        (go after there (eqb (chain_of cells i) x) refl
+          (λ far. cut_later fuel (chain_of cells i) x cells row runs.1 distinct.1 after far (λ j has. inside j (inr has)) (omega enough))))
+  where
+    next : ℕ
+    next = chain_of cells x
+    skip : without x (i ∷ row) ≡ i ∷ without x row
+    skip = skips x i row (λ here. away (runs.0 ∙ sym here))
+    go : Has x row → i < length cells → (is : Bool) → eqb (chain_of cells i) x ≡ is → (chain_of cells i ≢ x → Unchained cells (unchained fuel (chain_of cells i) x next cells) row (chain_of cells i) x)
+        → Unchained cells (cond (eqb (chain_of cells i) x) (edit (leads_to next) i cells) (unchained fuel (chain_of cells i) x next cells)) (i ∷ row) i x
+    go after there true is _ = subst (λ is. Unchained cells (cond is (edit (leads_to next) i cells) (unchained fuel (chain_of cells i) x next cells)) (i ∷ row) i x) (sym is)
+        (let rest = cut_first cells (chain_of cells i) x row runs.1 ((eqb-eq-true_iff (chain_of cells i) x).0 is) after in
+         ( subst (Runs (pick (λ cell. cell.chain) (edit (leads_to next) i cells)) i) (sym skip)
+             ( refl
+             , subst (λ k. Runs (pick (λ cell. cell.chain) (edit (leads_to next) i cells)) k (without x row)) (sym (peek_here nowhere (λ cell. cell.chain) (leads_to next) i cells next (λ _. refl) there))
+                 (runs_same (pick (λ cell. cell.chain) cells) (pick (λ cell. cell.chain) (edit (leads_to next) i cells)) next (without x row)
+                   (λ j has. peek_far nowhere (λ cell. cell.chain) (leads_to next) i j cells (λ here. distinct.0 (subst (λ k. Has k row) here (has_without x j row has)))) rest.0) )
+         , λ j out. peek_far nowhere (λ cell. cell.chain) (leads_to next) i j cells (λ here. out (inl here)) ))
+    go after there false is later = subst (λ is. Unchained cells (cond is (edit (leads_to next) i cells) (unchained fuel (chain_of cells i) x next cells)) (i ∷ row) i x) (sym is)
+        (let rest = later ((eqb-eq-false_iff (chain_of cells i) x).0 is) in
+         let new = unchained fuel (chain_of cells i) x next cells in
+         ( subst (Runs (pick (λ cell. cell.chain) new) i) (sym skip) (refl, subst (λ k. Runs (pick (λ cell. cell.chain) new) k (without x row)) (sym (rest.1 i distinct.0)) rest.0)
+         , λ j out. rest.1 j (λ has. out (inr has)) ))
+
+-- Whatever else is known of a slot stays.
+pub unchained_kept : {A : Type 0} (missing : A) (f : Cell → A) (fuel at x next : ℕ) (cells : List Cell) → ((cell : Cell) → f (leads_to next cell) ≡ f cell)
+    → (i : ℕ) → peek missing f (unchained fuel at x next cells) i ≡ peek missing f cells i
+unchained_kept missing f zero at x next cells kept i = refl
+unchained_kept missing f (suc fuel) at x next cells kept i = go (get_elem? cells at) (λ chain. unchained_kept missing f fuel chain x next cells kept i)
+  where
+    go : (found : Option Cell) → ((chain : ℕ) → peek missing f (unchained fuel chain x next cells) i ≡ peek missing f cells i)
+        → peek missing f (elim found [ some cell ↦ cond (eqb cell.chain x) (edit (leads_to next) at cells) (unchained fuel cell.chain x next cells) | none ↦ cells ]) i ≡ peek missing f cells i
+    go none _ = refl
+    go (some cell) rest = each (eqb cell.chain x)
+      where
+        each : (is : Bool) → peek missing f (cond is (edit (leads_to next) at cells) (unchained fuel cell.chain x next cells)) i ≡ peek missing f cells i
+        each true = peek_kept missing f (leads_to next) at i cells kept
+        each false = rest cell.chain
+
+pub unchained_size : (fuel at x next : ℕ) (cells : List Cell) → (length (unchained fuel at x next cells) ≡ length cells) × (used (unchained fuel at x next cells) ≡ used cells)
+unchained_size zero at x next cells = (refl, refl)
+unchained_size (suc fuel) at x next cells = go (get_elem? cells at) (λ chain. unchained_size fuel chain x next cells)
+  where
+    Same : List Cell → Type 0
+    Same new = (length new ≡ length cells) × (used new ≡ used cells)
+    go : (found : Option Cell) → ((chain : ℕ) → Same (unchained fuel chain x next cells))
+        → Same (elim found [ some cell ↦ cond (eqb cell.chain x) (edit (leads_to next) at cells) (unchained fuel cell.chain x next cells) | none ↦ cells ])
+    go none _ = (refl, refl)
+    go (some cell) rest = each (eqb cell.chain x)
+      where
+        each : (is : Bool) → Same (cond is (edit (leads_to next) at cells) (unchained fuel cell.chain x next cells))
+        each true = (edit_length (leads_to next) at cells, used_kept (leads_to next) at cells (λ _. refl))
+        each false = rest cell.chain
+
+-- ---- The two ways to take a slot
+
+pub peek_append : {A : Type 0} (missing : A) (f : Cell → A) (cells : List Cell) (last : Cell) (i : ℕ) → i ≢ length cells
+    → peek missing f (cells ++ (last ∷ [])) i ≡ peek missing f cells i
+peek_append missing f [] last zero other = absurd (other refl)
+peek_append missing f [] last (suc i) other = refl
+peek_append missing f (cell ∷ cells) last zero other = refl
+peek_append missing f (cell ∷ cells) last (suc i) other = peek_append missing f cells last i (λ is. other (ap suc is))
+
+pub peek_last : {A : Type 0} (missing : A) (f : Cell → A) (cells : List Cell) (last : Cell) → peek missing f (cells ++ (last ∷ [])) (length cells) ≡ f last
+peek_last missing f [] last = refl
+peek_last missing f (_ ∷ cells) last = peek_last missing f cells last
+
+append_long : (cells : List Cell) (last : Cell) → length (cells ++ (last ∷ [])) ≡ length cells + 1
+append_long [] last = refl
+append_long (_ ∷ cells) last = omega (append_long cells last)
+
+append_used : (cells : List Cell) (last : Cell) → last.used ≡ true → used (cells ++ (last ∷ [])) ≡ used cells + 1
+append_used [] last is = omega (ap {B = ℕ} (λ is. cond is 1 0) is)
+append_used (cell ∷ cells) last is = omega (append_used cells last is)
+
+past_unused : (cells : List Cell) → is_used cells (length cells) ≡ false
+past_unused [] = refl
+past_unused (_ ∷ cells) = past_unused cells
+
+used_more : (g : Cell → Cell) (i : ℕ) (cells : List Cell) → ((cell : Cell) → (g cell).used ≡ true) → i < length cells → is_used cells i ≡ false → used (edit g i cells) ≡ used cells + 1
+used_more g i [] made there is = absurd (omega there)
+used_more g zero (cell ∷ cells) made there is = omega (ap {B = ℕ} (λ is. cond is 1 0) (made cell), ap {B = ℕ} (λ is. cond is 1 0) is)
+used_more g (suc i) (cell ∷ cells) made there is = omega (ap used (edit_suc g i cell cells), used_more g i cells made (omega there) is)
+
+pub head_set : (heads : List ℕ) (h at : ℕ) → h < length heads → (head_at (set heads h at) h ≡ at) × ((k : ℕ) → k ≢ h → head_at (set heads h at) k ≡ head_at heads k) × (length (set heads h at) ≡ length heads)
+head_set heads h at there =
+    ( ap (λ got. elim got [ some at ↦ at | none ↦ nowhere ]) (at_set_same heads h at there)
+    , λ k other. ap (λ got. elim got [ some at ↦ at | none ↦ nowhere ]) (at_set_other heads h k at other)
+    , length-set heads h at )
+
+pub free_first : (heads : List ℕ) (cells : List Cell) (capacity len free oldest newest : ℕ) → Linked heads cells capacity len free oldest newest → free ≢ nowhere → Free cells free
+free_first heads cells capacity len free oldest newest linked more =
+    elim (runs_at (pick (λ cell. cell.chain) cells) free linked.6.0 linked.6.1) [ inl ends ↦ absurd (more ends) | inr has ↦ linked.6.2.1 free has ]
+
+-- The slot that was freed last is used again.
+pub linked_reuse : (heads : List ℕ) (cells : List Cell) (capacity len free oldest newest tag : ℕ) → Linked heads cells capacity len free oldest newest → free ≢ nowhere
+    → Linked (set heads (tag % capacity) free) (last_in free newest (edit (filled tag (head_at heads (tag % capacity))) free cells)) capacity (len + 1) (chain_of cells free)
+        (cond (eqb oldest nowhere) free oldest) free
+linked_reuse heads cells capacity len free oldest newest tag linked more =
+    let is_free = free_first heads cells capacity len free oldest newest linked more in
+    let fill = filled tag (head_at heads (tag % capacity)) in
+    let new = edit fill free cells in
+    let long : length new ≡ length cells = edit_length fill free cells in
+    let head = head_set heads (tag % capacity) free (subst (λ n. tag % capacity < n) (sym linked.3) (mod-lt tag linked.0)) in
+    linked_insert heads (set heads (tag % capacity) free) cells new capacity len free (chain_of cells free) oldest newest tag free linked is_free.1
+      (omega (is_free.0, long)) (omega long) (omega (long, linked.2)) (used_more fill free cells (λ _. refl) is_free.0 is_free.1)
+      (peek_here false (λ cell. cell.used) fill free cells true (λ _. refl) is_free.0) (peek_here nowhere (λ cell. cell.tag) fill free cells tag (λ _. refl) is_free.0)
+      (peek_here nowhere (λ cell. cell.chain) fill free cells (head_at heads (tag % capacity)) (λ _. refl) is_free.0)
+      (λ i other. ( peek_far false (λ cell. cell.used) fill free i cells other, peek_far nowhere (λ cell. cell.tag) fill free i cells other
+        , peek_far nowhere (λ cell. cell.chain) fill free i cells other, peek_far nowhere (λ cell. cell.older) fill free i cells other
+        , peek_far nowhere (λ cell. cell.newer) fill free i cells other, λ there. omega (there, long) ))
+      head.2 head.0 head.1 (inl (refl, is_free.0, refl))
+
+-- A slot that no value ever had.
+pub linked_push : (heads : List ℕ) (cells : List Cell) (last : Cell) (capacity len free oldest newest tag : ℕ) → Linked heads cells capacity len free oldest newest → free ≡ nowhere
+    → length cells < capacity → last.used ≡ true → last.tag ≡ tag → last.chain ≡ head_at heads (tag % capacity)
+    → Linked (set heads (tag % capacity) (length cells)) (last_in (length cells) newest (cells ++ (last ∷ []))) capacity (len + 1) free
+        (cond (eqb oldest nowhere) (length cells) oldest) (length cells)
+linked_push heads cells last capacity len free oldest newest tag linked ends room is_used_now tagged leads =
+    let new = cells ++ (last ∷ []) in
+    let long : length new ≡ length cells + 1 = append_long cells last in
+    let head = head_set heads (tag % capacity) (length cells) (subst (λ n. tag % capacity < n) (sym linked.3) (mod-lt tag linked.0)) in
+    linked_insert heads (set heads (tag % capacity) (length cells)) cells new capacity len free free oldest newest tag (length cells) linked (past_unused cells)
+      (omega long) (omega long) (omega (long, room)) (append_used cells last is_used_now)
+      (peek_last false (λ cell. cell.used) cells last ∙ is_used_now) (peek_last nowhere (λ cell. cell.tag) cells last ∙ tagged) (peek_last nowhere (λ cell. cell.chain) cells last ∙ leads)
+      (λ i other. ( peek_append false (λ cell. cell.used) cells last i other, peek_append nowhere (λ cell. cell.tag) cells last i other
+        , peek_append nowhere (λ cell. cell.chain) cells last i other, peek_append nowhere (λ cell. cell.older) cells last i other
+        , peek_append nowhere (λ cell. cell.newer) cells last i other, λ there. omega (there, long, other) ))
+      head.2 head.0 head.1 (inr (ends, ends, refl))
+
+-- An empty slab.
+pub linked_empty : (heads : List ℕ) (capacity : ℕ) → 0 < capacity → capacity < nowhere → length heads ≡ capacity → ((h : ℕ) → head_at heads h ≡ nowhere)
+    → Linked heads [] capacity 0 nowhere nowhere nowhere
+linked_empty heads capacity room small long empty =
+    ( room, small, omega, long, refl
+    , λ h _. ([], empty h, (tt, λ i has. absurd has, λ i under. absurd (grind only (under.0))))
+    , ([], refl, (tt, λ i has. absurd has, λ i free. absurd (omega (free.0))))
+    , ([], (refl, refl), (tt, λ i has. absurd has, λ i used. absurd (grind only used))) )
+
+-- ---- What a search finds
+
+inside_chain : (heads : List ℕ) (cells : List Cell) (capacity len free oldest newest : ℕ) (linked : Linked heads cells capacity len free oldest newest) → (h : ℕ) (small : h < capacity)
+    → (length (linked.5 h small).0 ≤ capacity) × (length (linked.5 h small).0 ≤ len) × ((i : ℕ) → Has i (linked.5 h small).0 → i < length cells) × (length cells ≤ nowhere)
+inside_chain heads cells capacity len free oldest newest linked h small =
+    let chain = linked.5 h small in
+    let few = no_more cells chain.0 chain.2.0 (λ i has. (chain.2.1 i has).0) in
+    (omega (few, used_few cells, linked.2), omega (few, linked.4), λ i has. used_there cells i (chain.2.1 i has).0, omega (linked.1, linked.2))
+  where
+    used_few : (cells : List Cell) → used cells ≤ length cells
+    used_few [] = omega
+    used_few (cell ∷ cells) = go cell.used (used_few cells)
+      where
+        go : (is : Bool) → used cells ≤ length cells → cond is 1 0 + used cells ≤ suc (length cells)
+        go true few = omega few
+        go false few = omega few
+
+abbrev pub Ahead : List Cell → ℕ → Option ℕ → ℕ → Type 0
+Ahead cells capacity none i = ⊥
+Ahead cells capacity (some at) i = (i ≡ at) ⊎ (depth cells capacity i < depth cells capacity at)
+
+pub first_finds : (heads : List ℕ) (cells : List Cell) (capacity len free oldest newest tag : ℕ) → Linked heads cells capacity len free oldest newest
+    → let found = search cells capacity tag (head_at heads (tag % capacity)) in
+      ((i : ℕ) → Tagged cells tag i → Ahead cells capacity found i) × ((s : ℕ) → found ≡ some s → Tagged cells tag s × (depth cells capacity s ≤ len))
+first_finds heads cells capacity len free oldest newest tag linked =
+    let small = mod-lt tag linked.0 in
+    let chain = linked.5 (tag % capacity) small in
+    let few = inside_chain heads cells capacity len free oldest newest linked (tag % capacity) small in
+    go chain.0 (search cells capacity tag (head_at heads (tag % capacity)))
+      (searched cells capacity capacity tag (head_at heads (tag % capacity)) chain.0 chain.1 chain.2.0 few.2 few.3 few.0 few.0)
+      (λ i is. chain.2.2 i (is.0, ap (λ t. t % capacity) is.1)) (λ i has. (chain.2.1 i has).0)
+      (λ i has. omega (few.1, below chain.0 (head_at heads (tag % capacity)) chain.1 chain.2.0 few.2 few.3 few.0 i has))
+  where
+    below : (row : List ℕ) (at : ℕ) → Runs (pick (λ cell. cell.chain) cells) at row → Distinct row → ((i : ℕ) → Has i row → i < length cells) → length cells ≤ nowhere → length row ≤ capacity
+        → (i : ℕ) → Has i row → depth cells capacity i ≤ length row
+    below row at runs distinct inside small fits i has = let rest = rest_of cells capacity at i row runs distinct inside small fits has in omega (rest.3, rest.4)
+    go : (row : List ℕ) (found : Option ℕ) → Searched cells capacity tag row found → ((i : ℕ) → Tagged cells tag i → Has i row) → ((i : ℕ) → Has i row → Used cells i)
+        → ((i : ℕ) → Has i row → depth cells capacity i ≤ len)
+        → ((i : ℕ) → Tagged cells tag i → Ahead cells capacity found i) × ((s : ℕ) → found ≡ some s → Tagged cells tag s × (depth cells capacity s ≤ len))
+    go row none all has held few = (λ i is. absurd (all i (has i is) is.1), λ s is. absurd (grind only is))
+    go row (some at) all has held few = (λ i is. all.2 i (has i is) is.1
+        , λ s is. subst (λ s. Tagged cells tag s × (depth cells capacity s ≤ len)) (grind only is) ((held at all.0, all.1), few at all.0))
+
+pub after_finds : (heads : List ℕ) (cells : List Cell) (capacity len free oldest newest tag at : ℕ) → Linked heads cells capacity len free oldest newest → Tagged cells tag at
+    → let found = search cells capacity tag (chain_of cells at) in
+      ((i : ℕ) → Tagged cells tag i → Ahead cells capacity (some at) i → (i ≡ at) ⊎ Ahead cells capacity found i)
+        × ((s : ℕ) → found ≡ some s → Tagged cells tag s × (depth cells capacity s < depth cells capacity at))
+after_finds heads cells capacity len free oldest newest tag at linked under =
+    let small = mod-lt tag linked.0 in
+    let chain = linked.5 (tag % capacity) small in
+    let few = inside_chain heads cells capacity len free oldest newest linked (tag % capacity) small in
+    let into : (i : ℕ) → Tagged cells tag i → Has i chain.0 = λ i is. chain.2.2 i (is.0, ap (λ t. t % capacity) is.1) in
+    let rest = rest_of cells capacity (head_at heads (tag % capacity)) at chain.0 chain.1 chain.2.0 few.2 few.3 few.0 (into at under) in
+    go rest.0 (search cells capacity tag (chain_of cells at))
+      (searched cells capacity capacity tag (chain_of cells at) rest.0 rest.1 rest.2 (λ i has. few.2 i (rest.5 i has)) few.3 (omega (rest.4, few.0)) (omega (rest.4, few.0)))
+      (λ i is ahead. elim (rest.6 i (into i is)) [
+        | inl has ↦ inr has
+        | inr either ↦ elim either [ inl same ↦ inl same | inr before ↦ elim ahead [ inl same ↦ inl same | inr after ↦ absurd (omega (before, after)) ] ] ])
+      (λ i has. ((chain.2.1 i (rest.5 i has)).0
+        , let last = rest_of cells capacity (chain_of cells at) i rest.0 rest.1 rest.2 (λ i has. few.2 i (rest.5 i has)) few.3 (omega (rest.4, few.0)) has in omega (last.3, last.4, rest.3)))
+  where
+    go : (row : List ℕ) (found : Option ℕ) → Searched cells capacity tag row found
+        → ((i : ℕ) → Tagged cells tag i → Ahead cells capacity (some at) i → (i ≡ at) ⊎ Has i row) → ((i : ℕ) → Has i row → Used cells i × (depth cells capacity i < depth cells capacity at))
+        → ((i : ℕ) → Tagged cells tag i → Ahead cells capacity (some at) i → (i ≡ at) ⊎ Ahead cells capacity found i)
+          × ((s : ℕ) → found ≡ some s → Tagged cells tag s × (depth cells capacity s < depth cells capacity at))
+    go row none all has held = (λ i is ahead. elim (has i is ahead) [ inl same ↦ inl same | inr there ↦ absurd (all i there is.1) ], λ s is. absurd (grind only is))
+    go row (some next) all has held = (λ i is ahead. elim (has i is ahead) [ inl same ↦ inl same | inr there ↦ inr (all.2 i there is.1) ]
+        , λ s is. subst (λ s. Tagged cells tag s × (depth cells capacity s < depth cells capacity at)) (grind only is) (((held next all.0).0, all.1), (held next all.0).1))

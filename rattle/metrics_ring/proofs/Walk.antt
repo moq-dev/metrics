@@ -1,0 +1,139 @@
+-- The labels of a sample, one after the other, and the tag that they are written into.
+from RattleGenerated.Prelude use ThisTarget
+mod Walk ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, inl, inr, length, refl, true, ℕ, ⊤, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Traits.Cmp use is_lt, text_cmp, text_eq
+from Rattle.metrics_ring.crate.needs use sip-impl-Sip-word-returns-goal, sip-impl-Sip-finish-returns-goal, seed-impl-SeededState-series-returns-goal, seed-impl-SeededState-emitter-returns-goal, seed-write_labels-walk-preserved-goal, identity-impl-Identity-a-matches-loop-label-preserved-goal
+from Rattle.metrics_ring.specs.Sip use bytes, finish, word
+from Rattle.metrics_ring.specs.Names use label_uses, Named, tell_labels, tell_value
+from Rattle.metrics_ring.specs.Symbols use once, refs_at, text_at
+from Rattle.metrics_ring.crate.proofs.Names use once_self
+from Rattle.metrics_ring.types use identity-Fold, identity-StoredLabel
+from Rattle.metrics_ring.specs.Identity use class_code, emitter_tag, series_tag, folds, kind_code, later, stamped, step, walk, want, write_labels, write_value
+from Rattle.metrics_wire.types use model-Label
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub sip-impl-Sip-word-returns {𝓁} : sip-impl-Sip-word-returns-goal {𝓁}
+unfolding word
+sip-impl-Sip-word-returns known = rw (known.end-self, known.wrapping_add-words.ensures.value, known.stir.ensures.value) refl
+
+pub sip-impl-Sip-finish-returns {𝓁} : sip-impl-Sip-finish-returns-goal {𝓁}
+unfolding finish
+sip-impl-Sip-finish-returns known =
+    rw (known.stir-3.ensures.value, known.stir-2.ensures.value, known.stir.ensures.value, known.word.ensures.value, known.wrapping_mul.ensures.value) refl
+
+pub seed-impl-SeededState-emitter-returns {𝓁} : seed-impl-SeededState-emitter-returns-goal {𝓁}
+unfolding emitter_tag
+seed-impl-SeededState-emitter-returns known = rw (known.finish.ensures.value, known.word.ensures.value, known.sip-sip.ensures.value) refl
+
+pub seed-impl-SeededState-series-returns {𝓁} : seed-impl-SeededState-series-returns-goal {𝓁}
+unfolding series_tag
+seed-impl-SeededState-series-returns known =
+    let class : known.match-class.value ≡ class_code known.args.identity.now.class = grind (known.match-class) in
+    let kind : known.match-kind.value ≡ kind_code known.args.identity.now.kind = grind (known.match-kind) in
+    rw (known.finish.ensures.value, known.write_labels.ensures.value, known.text-2.ensures.value, known.text.ensures.value, known.word-2.ensures.value, kind, known.word.ensures.value, class, known.sip-sip.ensures.value) refl
+
+-- ---- The walk
+
+-- Each step leaves less.
+step_less : (peer verified : List model-Label) (label : model-Label) (peer-2 verified-2 : List model-Label) → step peer verified ≡ Some (label, peer-2, verified-2)
+    → length peer-2 + length verified-2 < length peer + length verified
+step_less [] [] label p v is = absurd (grind (is))
+step_less (one ∷ peer) [] label p v is = grind (is)
+step_less [] (two ∷ verified) label p v is = grind (is)
+step_less (one ∷ peer) (two ∷ verified) label p v is = go (is_lt (Some (text_cmp one.key two.key))) (text_eq one.key two.key) is
+  where
+    Left : Type 0
+    Left = Option (model-Label × List model-Label × List model-Label)
+    go : (less same : Bool) → cond {A = Left} less (Some (one, peer, two ∷ verified)) (cond {A = Left} same (Some (two, peer, verified)) (Some (two, one ∷ peer, verified))) ≡ Some (label, p, v)
+        → length p + length v < length (one ∷ peer) + length (two ∷ verified)
+    go true _ is = grind (is)
+    go false true is = grind (is)
+    go false false is = grind (is)
+
+walk_end : (n : ℕ) (peer verified : List model-Label) → step peer verified ≡ None → walk n peer verified ≡ []
+walk_end zero peer verified _ = refl
+walk_end (suc n) peer verified is = ap (λ found. elim found [ None ↦ [] | Some (label, peer, verified) ↦ label ∷ walk n peer verified ]) is
+
+walk_next : (n : ℕ) (peer verified : List model-Label) (label : model-Label) (peer-2 verified-2 : List model-Label) → step peer verified ≡ Some (label, peer-2, verified-2)
+    → walk (suc n) peer verified ≡ label ∷ walk n peer-2 verified-2
+walk_next n peer verified label p v is = ap (λ found. elim found [ None ↦ [] | Some (label, peer, verified) ↦ label ∷ walk n peer verified ]) is
+
+walk_none : (n : ℕ) (peer verified : List model-Label) → length peer + length verified ≡ 0 → walk n peer verified ≡ []
+walk_none n [] [] _ = walk_end n [] [] refl
+walk_none n (one ∷ peer) verified bad = absurd (omega (bad))
+walk_none n [] (one ∷ verified) bad = absurd (omega (bad))
+
+-- More steps than there are labels change nothing.
+walk_same : (n m : ℕ) (peer verified : List model-Label) → length peer + length verified ≤ n → length peer + length verified ≤ m → walk n peer verified ≡ walk m peer verified
+walk_same zero m peer verified a b = sym (walk_none m peer verified (omega (a)))
+walk_same (suc n) zero peer verified a b = walk_none (suc n) peer verified (omega (b))
+walk_same (suc n) (suc m) peer verified a b =
+    go (step peer verified) refl (λ label p v is. let less = step_less peer verified label p v is in walk_same n m p v (omega (a, less)) (omega (b, less)))
+  where
+    go : (found : Option (model-Label × List model-Label × List model-Label)) → step peer verified ≡ found
+        → ((label : model-Label) (p v : List model-Label) → step peer verified ≡ Some (label, p, v) → walk n p v ≡ walk m p v) → walk (suc n) peer verified ≡ walk (suc m) peer verified
+    go None is _ = walk_end (suc n) peer verified is ∙ sym (walk_end (suc m) peer verified is)
+    go (Some (label, p, v)) is rest = walk_next n peer verified label p v is ∙ ap (λ list. label ∷ list) (rest label p v is) ∙ sym (walk_next m peer verified label p v is)
+
+pub stamped_end : (peer verified : List model-Label) → step peer verified ≡ None → stamped peer verified ≡ []
+stamped_end peer verified is = walk_end (length peer + length verified) peer verified is
+
+pub stamped_next : (peer verified : List model-Label) (label : model-Label) (peer-2 verified-2 : List model-Label) → step peer verified ≡ Some (label, peer-2, verified-2)
+    → stamped peer verified ≡ label ∷ stamped peer-2 verified-2
+stamped_next peer verified label p v is = go (length peer + length verified) (step_less peer verified label p v is)
+  where
+    go : (n : ℕ) → length p + length v < n → walk n peer verified ≡ label ∷ stamped p v
+    go zero less = absurd (omega (less))
+    go (suc n) less = walk_next n peer verified label p v is ∙ ap (λ list. label ∷ list) (walk_same n (length p + length v) p v (omega (less)) (omega (refl {a = length p})))
+
+-- The next label is the first one that is wanted.
+pub want_next : (plan : List identity-Fold) (peer verified : List model-Label) (label : model-Label) (peer-2 verified-2 : List model-Label) → step peer verified ≡ Some (label, peer-2, verified-2)
+    → want plan (stamped peer verified) ≡ record { key = Some label.key; value = cond (folds plan) None (Some (Some label.value)) } ∷ want (later plan) (stamped peer-2 verified-2)
+want_next plan peer verified label p v is = ap (want plan) (stamped_next peer verified label p v is)
+
+pub seed-write_labels-walk-preserved {𝓁} : seed-write_labels-walk-preserved-goal {𝓁}
+seed-write_labels-walk-preserved known =
+    let label = known.in-Some.field-0.0.now in
+    let after = known.in-Some.field-0.1 in
+    let found : step known.walk.rest.peer.now known.walk.rest.verified.now ≡ Some (label, after.peer.now, after.verified.now) = rw (known.in-Some.is) at known.next.ensures.value in
+    let first = want_next known.walk.plan.now known.walk.rest.peer.now known.walk.rest.verified.now label after.peer.now after.verified.now found in
+    let written : known.if-is_folded.sip ≡ write_value (cond (folds known.walk.plan.now) None (Some (Some label.value))) (bytes label.key known.walk.sip) = elim known.if-is_folded.branch [
+        | inl way ↦ rw (way.sip-is, way.word.ensures.value, known.text.ensures.value, known.key.ensures.value, sym known.next_fold-is_folded.ensures.value.0, way.if-is_folded.is) refl
+        | inr way ↦ rw (way.sip-is, way.text-else-is_folded.ensures.value, known.text.ensures.value, known.key.ensures.value, way.value.ensures.value, sym known.next_fold-is_folded.ensures.value.0, way.if-is_folded.is) refl ] in
+    rw (written, known.next_fold-is_folded.ensures.value.1) (sym (ap (λ labels. write_labels labels known.walk.sip) first) ∙ known.walk.invariant)
+
+-- One more label of a series is as wanted, so the rest decides.
+one_more : (one two : Named) (rest wants : List Named) → one ≡ two → (rest ≡ wants → one ∷ rest ≡ two ∷ wants) × (one ∷ rest ≡ two ∷ wants → rest ≡ wants)
+one_more one two rest wants same = (λ is. grind (is, same), λ is. grind (is))
+
+pub identity-impl-Identity-a-matches-loop-label-preserved {𝓁} : identity-impl-Identity-a-matches-loop-label-preserved-goal {𝓁}
+identity-impl-Identity-a-matches-loop-label-preserved known =
+    let pool = known.args.symbols.now in
+    let label : identity-StoredLabel = known.in-Some.field-0.now in
+    let items : List identity-StoredLabel = known.borrow-next.new in
+    let mine = known.in-Some-next.field-0.0.now in
+    let after = known.in-Some-next.field-0.1 in
+    let now = known.loop-label in
+    let split : now.label-iterator ≡ label ∷ items = grind (known.next.ensures.value, known.in-Some.is) in
+    let found : step now.rest.peer.now now.rest.verified.now ≡ Some (mine, after.peer.now, after.verified.now) = rw (known.in-Some-next.is) at known.next-mine.ensures.value in
+    let first = want_next now.plan.now now.rest.peer.now now.rest.verified.now mine after.peer.now after.verified.now found in
+    let fold = known.next_fold-is_folded.ensures.value in
+    let uses : (i : ℕ) → label_uses (label ∷ items) i ≤ label_uses known.args.labels.now i = subst (λ list. (i : ℕ) → label_uses list i ≤ label_uses known.args.labels.now i) split now.invariant.0 in
+    ( λ i. omega (uses i)
+    , λ held.
+        let has_key : 0 < refs_at pool label.key.field-0 = omega (uses label.key.field-0, held label.key.field-0, once_self label.key.field-0) in
+        let key : text_at pool label.key.field-0 ≡ Some mine.key = (known.is.ensures.value has_key).0 known.if-not-is.is ∙ ap Some known.key.ensures.value in
+        let value : tell_value pool label.value ≡ cond (folds now.plan.now) None (Some (Some mine.value)) = elim known.match-value.branch [
+            | inl way ↦ rw (way.in-Folded.is, sym fold.0, way.if-not-is_folded.is) refl
+            | inr way ↦
+                let its : label_uses (label ∷ []) way.in-Exact.field-0.field-0 ≡ once label.key.field-0 way.in-Exact.field-0.field-0 + 1 + 0 = rw (way.in-Exact.is, once_self way.in-Exact.field-0.field-0) refl in
+                let has : 0 < refs_at pool way.in-Exact.field-0.field-0 = omega (uses way.in-Exact.field-0.field-0, held way.in-Exact.field-0.field-0, its) in
+                rw (way.in-Exact.is, sym fold.0, way.if-is_folded.is) (ap Some ((way.is-else-is_folded.ensures.value has).0 way.if-not-is-else-is_folded.is ∙ ap Some way.value.ensures.value)) ] in
+        let decides = one_more (record { key = text_at pool label.key.field-0; value = tell_value pool label.value }) (record { key = Some mine.key; value = cond (folds now.plan.now) None (Some (Some mine.value)) })
+            (tell_labels pool items) (want (later now.plan.now) (stamped after.peer.now after.verified.now)) (rw (key, value) refl) in
+        let (forth, back) = now.invariant.1 held in
+        rw (fold.1)
+          ( λ rest. forth (ap (tell_labels pool) split ∙ decides.0 rest ∙ sym first)
+          , λ all. decides.1 (sym (ap (tell_labels pool) split) ∙ back all ∙ first) ) )

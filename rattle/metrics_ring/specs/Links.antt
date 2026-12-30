@@ -1,0 +1,145 @@
+-- Rows of slots that are linked by number, seen without the values in them.
+from Prim.Native.Nat use ℕ, zero, suc, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from RattleGenerated.Prelude use ⊤
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from native.List use get_elem?, length, set
+
+-- One slot changed, if it is there.
+abbrev pub edit : {A : Type 0} → (A → A) → ℕ → List A → List A
+edit f i items = elim (get_elem? items i) [ some item ↦ set items i (f item) | none ↦ items ]
+
+-- The number of no slot.
+abbrev pub nowhere : ℕ
+nowhere = 4294967295
+
+-- What is known of a slot whatever kind of value it is for.
+pub record Cell : Type 0 where
+  pub tag : ℕ
+  pub used : Bool
+  pub chain : ℕ
+  pub older : ℕ
+  pub newer : ℕ
+  pub next : ℕ
+  pub previous : ℕ
+
+-- One part of a slot, with what to say of a slot that isn't there.
+abbrev pub peek : {A : Type 0} → A → (Cell → A) → List Cell → ℕ → A
+peek missing f cells i = elim (get_elem? cells i) [ some cell ↦ f cell | none ↦ missing ]
+
+abbrev pub pick : (Cell → ℕ) → List Cell → ℕ → ℕ
+pick f cells i = peek nowhere f cells i
+
+abbrev pub is_used : List Cell → ℕ → Bool
+is_used cells i = peek false (λ cell. cell.used) cells i
+
+abbrev pub Has : ℕ → List ℕ → Type 0
+Has i [] = ⊥
+Has i (j ∷ row) = (i ≡ j) ⊎ Has i row
+
+abbrev pub Distinct : List ℕ → Type 0
+Distinct [] = ⊤
+Distinct (i ∷ row) = (Has i row → ⊥) × Distinct row
+
+-- The links from here on go through these slots and end.
+abbrev pub Runs : (ℕ → ℕ) → ℕ → List ℕ → Type 0
+Runs after at [] = at ≡ nowhere
+Runs after at (i ∷ row) = (at ≡ i) × Runs after (after i) row
+
+-- The same with the links back, up to the last slot.
+abbrev pub Both : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → ℕ → List ℕ → Type 0
+Both back after before at end [] = (at ≡ nowhere) × (end ≡ before)
+Both back after before at end (i ∷ row) = (at ≡ i) × (back i ≡ before) × Both back after i (after i) end row
+
+-- A row without cycles that has exactly some slots.
+abbrev pub Lists : (ℕ → Type 0) → List ℕ → Type 0
+Lists P row = Distinct row × ((i : ℕ) → Has i row → P i) × ((i : ℕ) → P i → Has i row)
+
+-- What is left of a hash chain from this slot on.
+abbrev pub walk : List Cell → ℕ → ℕ → List ℕ
+walk cells zero at = []
+walk cells (suc fuel) at = elim (get_elem? cells at) [ some cell ↦ at ∷ walk cells fuel cell.chain | none ↦ [] ]
+
+-- The first slot of it with this tag.
+abbrev pub search : List Cell → ℕ → ℕ → ℕ → Option ℕ
+search cells zero tag at = none
+search cells (suc fuel) tag at = elim (get_elem? cells at) [ some cell ↦ cond (eqb cell.tag tag) (some at) (search cells fuel tag cell.chain) | none ↦ none ]
+
+-- How many slots a chain has from this one on. It gets smaller along the chain.
+abbrev pub depth : List Cell → ℕ → ℕ → ℕ
+depth cells capacity i = length (walk cells capacity i)
+
+abbrev pub used : List Cell → ℕ
+used [] = 0
+used (cell ∷ cells) = cond cell.used 1 0 + used cells
+
+abbrev pub Used : List Cell → ℕ → Type 0
+Used cells i = is_used cells i ≡ true
+
+abbrev pub Free : List Cell → ℕ → Type 0
+Free cells i = (i < length cells) × (is_used cells i ≡ false)
+
+abbrev pub Tagged : List Cell → ℕ → ℕ → Type 0
+Tagged cells tag i = Used cells i × (pick (λ cell. cell.tag) cells i ≡ tag)
+
+-- The used slots whose tags share a head.
+abbrev pub Under : List Cell → ℕ → ℕ → ℕ → Type 0
+Under cells capacity head i = Used cells i × (pick (λ cell. cell.tag) cells i % capacity ≡ head)
+
+abbrev pub head_at : List ℕ → ℕ → ℕ
+head_at heads h = elim (get_elem? heads h) [ some at ↦ at | none ↦ nowhere ]
+
+-- Each used slot is in the one chain of its tag and in the order of use, and each other one is in the list of free ones.
+-- No row has a slot twice, so each ends.
+abbrev pub Linked : List ℕ → List Cell → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Linked heads cells capacity len free oldest newest =
+    (0 < capacity) × (capacity < nowhere) × (length cells ≤ capacity) × (length heads ≡ capacity) × (len ≡ used cells)
+    × ((h : ℕ) → h < capacity → (row : List ℕ) × Runs (pick (λ cell. cell.chain) cells) (head_at heads h) row × Lists (Under cells capacity h) row)
+    × ((row : List ℕ) × Runs (pick (λ cell. cell.chain) cells) free row × Lists (Free cells) row)
+    × ((row : List ℕ) × Both (pick (λ cell. cell.older) cells) (pick (λ cell. cell.newer) cells) nowhere oldest newest row × Lists (Used cells) row)
+
+-- The slot of a chain that leads to this one leads to the one after it.
+abbrev pub unchained : ℕ → ℕ → ℕ → ℕ → List Cell → List Cell
+unchained zero at index next cells = cells
+unchained (suc fuel) at index next cells = elim (get_elem? cells at) [
+    | some cell ↦ cond (eqb cell.chain index) (edit (λ cell. record cell { chain = next }) at cells) (unchained fuel cell.chain index next cells)
+    | none ↦ cells ]
+
+abbrev pub filled : ℕ → ℕ → Cell → Cell
+filled tag chain cell = record cell { tag = tag; used = true; chain = chain; next = nowhere; previous = nowhere }
+
+-- ---- The lists of the caller
+
+-- The slot goes between two neighbors, of which either can be missing.
+abbrev pub joined : ℕ → ℕ → ℕ → List Cell → List Cell
+joined before at after cells =
+    edit (λ cell. record cell { previous = at }) after
+      (edit (λ cell. record cell { next = at }) before (edit (λ cell. record cell { next = after }) at (edit (λ cell. record cell { previous = before }) at cells)))
+
+-- The slot is in no list, and its neighbors are next to each other.
+abbrev pub parted : ℕ → List Cell → List Cell
+parted at cells = elim (get_elem? cells at) [
+    | some gone ↦ edit (λ cell. record cell { previous = gone.previous }) gone.next
+        (edit (λ cell. record cell { next = gone.next }) gone.previous (edit (λ cell. record cell { next = nowhere }) at (edit (λ cell. record cell { previous = nowhere }) at cells)))
+    | none ↦ cells ]
+
+-- ---- One list per owner
+
+-- What an owner knows of its list: the first slot, and the last one if it keeps that.
+abbrev pub Stop : Option ℕ → ℕ → Type 0
+Stop none last = ⊤
+Stop (some at) last = last ≡ at
+
+-- A list that has exactly some slots, linked both ways.
+abbrev pub Row : (next previous : ℕ → ℕ) → ℕ → Option ℕ → (ℕ → Type 0) → Type 0
+Row next previous first stop P = (row : List ℕ) × (last : ℕ) × Stop stop last × Both previous next nowhere first last row × Lists P row
+
+-- Whoever walks the list of an owner finds exactly the slots that are its own, each once. A slot without an owner has no links.
+abbrev pub Listing : (own : ℕ → Option ℕ) → (next previous : ℕ → ℕ) → (ends : ℕ → Option (ℕ × Option ℕ)) → Type 0
+Listing own next previous ends =
+    ((p first : ℕ) (stop : Option ℕ) → ends p ≡ some (first, stop) → Row next previous first stop (λ i. own i ≡ some p))
+    × ((i : ℕ) → own i ≡ none → (next i ≡ nowhere) × (previous i ≡ nowhere))

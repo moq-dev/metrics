@@ -1,0 +1,80 @@
+-- The buckets of the Delta histograms that are here, at every scale and above every zero threshold that all of them can be told at.
+from RattleGenerated.Prelude use ThisTarget
+mod Stock ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, pos, true, ℕ, ℤ, ⊤, ◌+◌, ◌-ℤ◌, ◌++◌, ◌≡◌, ◌≤ℤ◌, ◌∷◌
+from Rattle.metrics_sketch.specs.Buckets use Above, count_at, Tells
+use Rattle.metrics_ring.types as types
+from Rattle.metrics_ring.types use series-StreamKind
+from Rattle.metrics_wire.specs use buckets_point
+from Rattle.metrics_ring.specs.Ledger use cell, Choice, Ring, teller
+from Rattle.metrics_ring.specs.Names use Told
+from Rattle.metrics_ring.specs.Series use bag, Buckets, held, Series
+from Rattle.metrics_ring.specs.Slab use total
+from Rattle.metrics_ring.specs.Story use Step
+
+abbrev pub is_delta : series-StreamKind → Bool
+is_delta types.series-StreamKind.DeltaHistogram = true
+is_delta _ = false
+
+-- The buckets of all points of a series. A cumulative one counts the same observations in each point, so it has none here.
+abbrev pub stock : Series → List Buckets
+stock series = cond (is_delta series.kind) (held series) []
+
+abbrev pub Telling : ℤ → ℕ → List Buckets → Type 0
+Telling scale threshold [] = ⊤
+Telling scale threshold (one ∷ rest) = Tells scale threshold one × Telling scale threshold rest
+
+-- The sum of one bucket at this scale.
+abbrev pub bucket_sum : ℤ → Bool → ℤ → List Buckets → ℕ
+bucket_sum scale is_negative bucket [] = 0
+bucket_sum scale is_negative bucket (one ∷ rest) = count_at scale is_negative bucket one + bucket_sum scale is_negative bucket rest
+
+abbrev pub load : (Series → Told) → Choice → ℤ → Bool → ℤ → Series → ℕ
+load say pick scale is_negative bucket series = cond (pick (say series)) (bucket_sum scale is_negative bucket (stock series)) 0
+
+-- The same over all the chosen series that are here.
+abbrev pub bucket_live : Choice → ℤ → Bool → ℤ → Ring → ℕ
+bucket_live pick scale is_negative bucket ring =
+    total (load (teller ring) pick scale is_negative bucket) ring.tables.exact.entries + total (load (teller ring) pick scale is_negative bucket) ring.tables.overflow.entries
+
+abbrev pub AllTelling : Choice → ℤ → ℕ → Ring → Type 0
+AllTelling pick scale threshold ring = (is_over : Bool) (i : ℕ) (series : Series) → cell is_over i ring.tables ≡ Some series → pick (teller ring series) ≡ true → Telling scale threshold (stock series)
+
+-- Points that a series lost at once, or what a sample brought it.
+pub record Pile : Type 0 where
+  pub of : Told
+  pub buckets : List Buckets
+
+abbrev pub piled : Choice → ℤ → Bool → ℤ → List Pile → ℕ
+piled pick scale is_negative bucket [] = 0
+piled pick scale is_negative bucket (one ∷ rest) = cond (pick one.of) (bucket_sum scale is_negative bucket one.buckets) 0 + piled pick scale is_negative bucket rest
+
+abbrev pub PilesTelling : Choice → ℤ → ℕ → List Pile → Type 0
+PilesTelling pick scale threshold [] = ⊤
+PilesTelling pick scale threshold (one ∷ rest) = (pick one.of ≡ true → Telling scale threshold one.buckets) × PilesTelling pick scale threshold rest
+
+-- What is here and what went has in every bucket what was here and what came, for every choice of series. A scale and a
+-- threshold that tell the buckets of all that is left and of all that went tell those from before too.
+abbrev pub Even : Ring → Ring → List Pile → List Pile → Type 0
+Even old new gone came = (pick : Choice) (scale : ℤ) (threshold : ℕ) → pos 0 -ℤ pos 4 ≤ℤ scale → AllTelling pick scale threshold new → PilesTelling pick scale threshold gone
+    → AllTelling pick scale threshold old × PilesTelling pick scale threshold came
+    × ((is_negative : Bool) (bucket : ℤ) → Above scale threshold bucket
+        → bucket_live pick scale is_negative bucket new + piled pick scale is_negative bucket gone ≡ bucket_live pick scale is_negative bucket old + piled pick scale is_negative bucket came)
+
+-- Each of these were the oldest points of a series that was here.
+abbrev pub Lost : Ring → List Pile → Type 0
+Lost ring [] = ⊤
+Lost ring (pile ∷ rest) = ((is_over : Bool) × (i : ℕ) × (series : Series) × (kept : List Buckets) × (cell is_over i ring.tables ≡ Some series) × (pile.of ≡ teller ring series)
+    × (stock series ≡ pile.buckets ++ kept)) × Lost ring rest
+
+-- They went before some step, while it took its sample, or after the last one.
+abbrev pub Shed : Ring → List Step → List Pile → Type 0
+Shed old [] gone = Lost old gone
+Shed old (step ∷ rest) gone = (one two three : List Pile) × (gone ≡ one ++ (two ++ three)) × Lost old one × Lost step.before two × Shed step.after rest three
+
+abbrev pub brought_by : Step → Pile
+brought_by step = record { of = teller step.before step.was; buckets = cond (is_delta step.was.kind) (bag (buckets_point step.point ∷ [])) [] }
+
+abbrev pub brought : List Step → List Pile
+brought [] = []
+brought (step ∷ rest) = brought_by step ∷ brought rest

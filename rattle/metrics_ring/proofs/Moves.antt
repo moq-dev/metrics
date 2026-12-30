@@ -1,16 +1,18 @@
 -- How the changes of the points of a series follow each other.
 from RattleGenerated.Prelude use
-    Bool, List, None, Option, Result, Some, [], false, inl, inr, length, max, refl, true, ℕ, ⊤, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
+    Bool, List, None, Ok, Err, Option, Result, Some, [], cond, false, inl, inr, length, max, refl, true, ℕ, ⊤, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
 from Prim.Native.Nat use suc, zero
 from native.List use get_elem?, take
-from Rattle.metrics_ring.specs.Series use AllNeutral, Alters, Balanced, charged, Extends, Fits, Moves, Neutral, Paid, SameSeries, SameStore, Series
-from Rattle.metrics_ring.types use journal-Journal, journal-Op, limits-Budget, series-Store
+from Rattle.metrics_ring.specs.Series use
+    AllMoving, Alters, Balanced, Buckets, charged, Extends, Fits, held, Moves, Moving, Paid, Reverts, SameSeries, SameStock, SameStore, Series, bag, Sheds, undo_all, undone
+from Rattle.metrics_ring.types use error-Refusal, journal-Journal, journal-Op, limits-Budget, series-SeriesId, series-Store
+from Rattle.metrics_ring.specs.Parts use RingParts
+from Rattle.metrics_ring.specs.Ring use oldest_off, popped
 from std.Path use ap, subst, sym, ◌∙◌
 
--- What `Journal::note` and `Journal::pop` say.
-pub all_append : (one two : List journal-Op) → AllNeutral one → AllNeutral two → AllNeutral (one ++ two)
-all_append [] two _ all = all
-all_append (op ∷ ops) two all more = (all.0, all_append ops two all.1 more)
+pub all_append : (id : series-SeriesId) (one two : List journal-Op) → AllMoving id one → AllMoving id two → AllMoving id (one ++ two)
+all_append id [] two _ all = all
+all_append id (op ∷ ops) two all more = (all.0, all_append id ops two all.1 more)
 
 pub append_nil : {A : Type 0} (all : List A) → all ≡ all ++ []
 append_nil [] = refl
@@ -20,29 +22,55 @@ pub append_assoc : {A : Type 0} (one two three : List A) → (one ++ two) ++ thr
 append_assoc [] _ _ = refl
 append_assoc (it ∷ all) two three = ap (λ x. it ∷ x) (append_assoc all two three)
 
-pub extends_refl : (ops : List journal-Op) → Extends ops ops
-extends_refl ops = ([], append_nil ops, tt)
+-- ---- What it means to take changes back
 
-pub extends_trans : (one two three : List journal-Op) → Extends one two → Extends two three → Extends one three
-extends_trans one two three (more, is, neutral) (last, then, neutral-2) =
-    (more ++ last, then ∙ ap (λ x. x ++ last) is ∙ append_assoc one more last, all_append more last neutral neutral-2)
+pub stock_refl : (one : Series) → SameStock one one
+stock_refl one = (refl, refl, refl)
 
-pub extends_note : (old new : List journal-Op) (op : journal-Op) (noted : Bool) → Neutral op
-    → (noted ≡ true → new ≡ old ++ (op ∷ [])) → (noted ≡ false → new ≡ old) → Extends old new
-extends_note old new op true neutral is _ = (op ∷ [], is refl, (neutral, tt))
-extends_note old new op false neutral _ is = ([], is refl ∙ append_nil old, tt)
+pub stock_trans : (one two three : Series) → SameStock one two → SameStock two three → SameStock one three
+stock_trans one two three a b = (b.0 ∙ a.0, b.1 ∙ a.1, b.2 ∙ a.2)
 
-pub extends_same : (old new : List journal-Op) → new ≡ old → Extends old new
-extends_same old new same = ([], same ∙ append_nil old, tt)
+pub undone_kind : (op : journal-Op) (one : Series) → (undone op one).kind ≡ one.kind
+undone_kind op one = grind
+
+pub undone_stock : (op : journal-Op) (one two : Series) → two.kind ≡ one.kind → SameStock one two → SameStock (undone op one) (undone op two)
+undone_stock op one two kind same = grind (kind, same)
+
+pub undo_kind : (ops : List journal-Op) (one : Series) → (undo_all ops one).kind ≡ one.kind
+undo_kind [] one = refl
+undo_kind (op ∷ ops) one = undone_kind op (undo_all ops one) ∙ undo_kind ops one
+
+pub undo_stock : (ops : List journal-Op) (one two : Series) → two.kind ≡ one.kind → SameStock one two → SameStock (undo_all ops one) (undo_all ops two)
+undo_stock [] one two kind same = same
+undo_stock (op ∷ ops) one two kind same =
+    undone_stock op (undo_all ops one) (undo_all ops two) (undo_kind ops two ∙ kind ∙ sym (undo_kind ops one)) (undo_stock ops one two kind same)
+
+pub undo_append : (one two : List journal-Op) (series : Series) → undo_all (one ++ two) series ≡ undo_all one (undo_all two series)
+undo_append [] two series = refl
+undo_append (op ∷ one) two series = ap (undone op) (undo_append one two series)
+
+-- ---- One change after the other
+
+pub extends_same : (id : series-SeriesId) (one two : Series) (old new : List journal-Op) → SameStock one two → new ≡ old → Extends id one two old new
+extends_same id one two old new stock same = ([], same ∙ append_nil old, tt, stock)
+
+pub extends_trans : (id : series-SeriesId) (was between now : Series) (one two three : List journal-Op) → now.kind ≡ between.kind
+    → Extends id was between one two → Extends id between now two three → Extends id was now one three
+extends_trans id was between now one two three kind (more, is, all, back) (last, then, all-2, back-2) =
+    ( more ++ last, then ∙ ap (λ x. x ++ last) is ∙ append_assoc one more last, all_append id more last all all-2
+    , subst (SameStock was) (sym (undo_append more last now))
+        (stock_trans was (undo_all more between) (undo_all more (undo_all last now)) back
+          (undo_stock more between (undo_all last now) (undo_kind last now ∙ kind) back-2)))
 
 pub moves_refl : (series : Series) (store : series-Store) → Moves series series store store
-moves_refl series store = (grind, grind, (omega, omega), extends_refl store.log.old.ops, grind, refl)
+moves_refl series store = (grind, grind, (omega, omega), extends_same store.id series series _ _ (stock_refl series) refl, grind, refl)
 
 -- Without a change of its own.
 pub moves_still : (old new : Series) (before after : series-Store)
     → new ≡ old → after.budget.old ≡ before.budget.old → after.log.old ≡ before.log.old → SameStore before after → Moves old new before after
 moves_still old new before after same budget log store =
-    (grind (same), grind (same, budget), grind (same), extends_same _ _ (ap (λ x. x.ops) log), store, grind (same))
+    ( grind (same), grind (same, budget), grind (same)
+    , extends_same before.id old new _ _ (grind (same)) (ap (λ x. x.ops) log), store, grind (same))
 
 pub alters_still : (old new : Series) (before after : series-Store)
     → new ≡ old → after.budget.old ≡ before.budget.old → after.log.old ≡ before.log.old → SameStore before after → Alters old new before after
@@ -56,7 +84,8 @@ moves_trans one two three before between after (same, balanced, fits, extends, s
     ( grind (same, same-2)
     , (omega (balanced.0, balanced-2.0), balanced-2.1 ∙ balanced.1, balanced-2.2 ∙ balanced.2)
     , (grind (fits.0, fits-2.0, store.0), grind (fits.1, fits-2.1, store.0))
-    , extends_trans before.log.old.ops between.log.old.ops after.log.old.ops extends extends-2
+    , extends_trans before.id one two three before.log.old.ops between.log.old.ops after.log.old.ops (grind (same-2)) extends
+        (subst (λ id. Extends id two three between.log.old.ops after.log.old.ops) store.1 extends-2)
     , grind (store, store-2)
     , grind (state, state-2))
 
@@ -68,8 +97,55 @@ alters_by old between new before moved after (same, balanced, fits, extends, sto
     ( grind (same, is)
     , grind (balanced, is, budget)
     , grind (fits, is)
-    , subst (λ all. Extends before.log.old.ops all) (ap (λ x. x.ops) (sym log)) extends
+    , extends_trans before.id old between new before.log.old.ops moved.log.old.ops after.log.old.ops (grind (is)) extends
+        (extends_same before.id between new _ _ (grind (is)) (ap (λ x. x.ops) log))
     , grind (store, store-2))
+
+-- The same after a sample was taken.
+pub alters_then : (old between new : Series) (before after : series-Store) → Alters old between before after → new ≡ record between { state = new.state } → Alters old new before after
+alters_then old between new before after (same, balanced, fits, extends, store) is =
+    ( grind (same, is), grind (balanced, is), grind (fits, is)
+    , extends_trans before.id old between new before.log.old.ops after.log.old.ops after.log.old.ops (grind (is)) extends (extends_same before.id between new _ _ (grind (is)) refl)
+    , store )
+
+-- What `Series::note` says, after a change of the points that undoing it takes back. If it was not noted, it was undone.
+pub moves_note : (was done now : Series) (before made after : series-Store) (op : journal-Op) (got : Result ⊤ error-Refusal)
+    → SameSeries was done → Balanced was done before.budget.old made.budget.old → Fits before.limits.max_points_per_series was done
+    → done.state ≡ was.state → SameStock was (undone op done) → (undone op done).state ≡ done.state
+    → SameStore before made → made.log.old.ops ≡ before.log.old.ops → Moving before.id op
+    → (got ≡ Ok tt → (now ≡ done) × (after.budget.old ≡ made.budget.old) × (after.log.old.ops ≡ made.log.old.ops ++ (op ∷ [])))
+    → ((refusal : error-Refusal) → got ≡ Err refusal → Reverts done now made.budget.old after.budget.old × SameStock (undone op done) now
+        × (now.state ≡ (undone op done).state) × (after.log.old ≡ made.log.old))
+    → SameStore made after → Moves was now before after
+moves_note was done now before made after op (Ok ok) same balanced fits state back numbers store log moving noted _ store-2 =
+    let (is, budget, ops) = noted refl in
+    ( grind (same, is), grind (balanced, is, budget), grind (fits, is)
+    , (op ∷ [], ops ∙ ap (λ x. x ++ (op ∷ [])) log, (moving, tt), grind (back, is))
+    , grind (store, store-2), grind (state, is))
+moves_note was done now before made after op (Err refusal) same balanced fits state back numbers store log moving _ lost store-2 =
+    let (reverts, stock, numbers-2, ops) = lost refusal refl in
+    ( grind (same, reverts.0)
+    , (omega (balanced.0, reverts.1.0), reverts.1.1 ∙ balanced.1, reverts.1.2 ∙ balanced.2)
+    , (omega (fits.0, reverts.2), omega (fits.1, reverts.3))
+    , extends_same before.id was now _ _ (stock_trans was (undone op done) now back stock) (ap (λ x. x.ops) ops ∙ log)
+    , grind (store, store-2), grind (state, numbers, numbers-2))
+
+-- The change stands, or all that the series kept is as it was.
+pub note_ends : (was done now : Series) (made after : series-Store) (op : journal-Op) (got : Result ⊤ error-Refusal) → SameStock was (undone op done)
+    → (got ≡ Ok tt → (now ≡ done) × (after.budget.old ≡ made.budget.old) × (after.log.old.ops ≡ made.log.old.ops ++ (op ∷ [])))
+    → ((refusal : error-Refusal) → got ≡ Err refusal → Reverts done now made.budget.old after.budget.old × SameStock (undone op done) now
+        × (now.state ≡ (undone op done).state) × (after.log.old ≡ made.log.old))
+    → ((got ≡ Ok tt) × (now ≡ done)) ⊎ ((got ≡ Ok tt → ⊥) × SameStock was now)
+note_ends was done now made after op (Ok ok) back noted _ = inl (refl, (noted refl).0)
+note_ends was done now made after op (Err refusal) back _ lost = inr (λ bad. absurd (grind (bad)), stock_trans was (undone op done) now back (lost refusal refl).1)
+
+-- Afterwards only the time of what had to go early changed.
+pub moves_by : (old between new : Series) (before moved after : series-Store)
+    → Moves old between before moved → new ≡ record between { state = record between.state { evicted_ms = new.state.evicted_ms } } → after.budget.old ≡ moved.budget.old → after.log.old ≡ moved.log.old → SameStore moved after
+    → Moves old new before after
+moves_by old between new before moved after moves is budget log store =
+    let alters = alters_by old between new before moved after moves (grind (is)) budget log store in
+    (alters.0, alters.1, alters.2, alters.3, alters.4, grind (moves.5, is))
 
 pub paid_on : (old new : Series) (before after : limits-Budget) → Paid old before → Balanced old new before after → Paid new after
 paid_on old new before after paid balanced = omega (paid, balanced.0)
@@ -85,10 +161,26 @@ no_length : {A : Type 0} (all : List A) → length all ≡ 0 → all ≡ []
 no_length [] _ = refl
 no_length (_ ∷ _) is = absurd (omega is)
 
-pub popped : (old new : journal-Journal) (rest : List journal-Op) (got : Option journal-Op)
+pub log_popped : (old new : journal-Journal) (rest : List journal-Op) (got : Option journal-Op)
     → got ≡ get_elem? old.ops (length old.ops - 1) → rest ≡ take (length old.ops - 1) old.ops → (got ≡ None → length old.ops ≡ 0) → new ≡ record old { ops = rest }
     → elim got [ Some op ↦ old.ops ≡ new.ops ++ (op ∷ []) | None ↦ (old.ops ≡ []) × (new ≡ old) ]
-popped old new rest (Some op) at is _ same = last_off old.ops new.ops op at (ap (λ x. x.ops) same ∙ is)
-popped old new rest None _ is none same =
+log_popped old new rest (Some op) at is _ same = last_off old.ops new.ops op at (ap (λ x. x.ops) same ∙ is)
+log_popped old new rest None _ is none same =
     let nothing = no_length old.ops (none refl) in
     (nothing, grind (same, is, nothing))
+
+-- ---- Points that went
+
+pub sheds_same : (one two : Series) → two.histograms ≡ one.histograms → Sheds one two
+sheds_same one two same = ([], ap (λ (ring : RingParts (Option Buckets)). bag ring.items) (sym same))
+
+pub sheds_trans : (one two three : Series) → Sheds one two → Sheds two three → Sheds one three
+sheds_trans one two three (gone, is) (more, then) = (gone ++ more, is ∙ ap (λ rest. gone ++ rest) then ∙ sym (append_assoc gone more (held three)))
+
+pub sheds_popped : (one two : Series) → two.histograms ≡ popped one.histograms → Sheds one two
+sheds_popped one two is = go one.histograms.items (ap (λ (ring : RingParts (Option Buckets)). bag ring.items) is)
+  where
+    go : (items : List (Option Buckets)) → held two ≡ bag (oldest_off items) → (gone : List Buckets) × (bag items ≡ gone ++ held two)
+    go [] same = ([], sym same)
+    go (None ∷ rest) same = ([], sym same)
+    go (Some one ∷ rest) same = (one ∷ [], ap (λ list. one ∷ list) (sym same))

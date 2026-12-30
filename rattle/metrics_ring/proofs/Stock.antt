@@ -1,0 +1,369 @@
+-- No bucket of a Delta histogram is lost or counted twice.
+from RattleGenerated.Prelude use ThisTarget
+mod Stock ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, inl, inr, pos, refl, true, ℕ, ℤ, ⊤, ◌+◌, ◌-ℤ◌, ◌++◌, ◌≡◌, ◌≤◌, ◌≤ℤ◌, ◌⊎◌, ◌∷◌
+from Prim.Native.Nat use suc, zero
+from native.Bool use eqb, eqb-eq-true_iff
+from Rattle.metrics_ring.crate.proofs.Moves use append_nil
+from Rattle.metrics_ring.crate.proofs.Slab use put_total, same_total
+from Rattle.metrics_ring.crate.proofs.Story use put_of, row_told, told_after, total_agree
+from Rattle.metrics_ring.crate.proofs.Theory use found_here
+from Rattle.metrics_ring.specs.Ledger use Blank, Calm, cell, Choice, found_at, is_id, Level, Ring, SameNames, teller
+from Rattle.metrics_ring.specs.Names use tell_of, Told
+from Rattle.metrics_ring.specs.Series use Adds, bag, Buckets, buckets_point, held, SameBuckets, Series, Sheds
+from Rattle.metrics_ring.specs.Slab use at, total, weigh
+from Rattle.metrics_ring.specs.Stock use AllTelling, brought, brought_by, bucket_live, bucket_sum, Even, is_delta, load, Lost, Pile, piled, PilesTelling, Shed, stock, Telling
+from Rattle.metrics_ring.specs.Story use Step, Story, Takes
+use Rattle.metrics_ring.types as types
+from Rattle.metrics_ring.types use series-SeriesId, series-StreamKind, slab-Entry, tables-Change
+from Rattle.metrics_sketch.specs.Buckets use Above, count_at, Sums, Tells
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- ---- Lists of buckets
+
+telling_append : (scale : ℤ) (threshold : ℕ) (one two : List Buckets) → Telling scale threshold one → Telling scale threshold two → Telling scale threshold (one ++ two)
+telling_append scale threshold [] two _ b = b
+telling_append scale threshold (it ∷ one) two a b = (a.0, telling_append scale threshold one two a.1 b)
+
+telling_split : (scale : ℤ) (threshold : ℕ) (one two : List Buckets) → Telling scale threshold (one ++ two) → Telling scale threshold one × Telling scale threshold two
+telling_split scale threshold [] two all = (tt, all)
+telling_split scale threshold (it ∷ one) two all = let rest = telling_split scale threshold one two all.1 in ((all.0, rest.0), rest.1)
+
+bucket_append : (scale : ℤ) (side : Bool) (bucket : ℤ) (one two : List Buckets) → bucket_sum scale side bucket (one ++ two) ≡ bucket_sum scale side bucket one + bucket_sum scale side bucket two
+bucket_append scale side bucket [] two = omega (refl {a = bucket_sum scale side bucket two})
+bucket_append scale side bucket (it ∷ one) two = omega (bucket_append scale side bucket one two)
+
+abbrev pile_of : Told → List Buckets → Pile
+pile_of of buckets = record { of = of; buckets = buckets }
+
+piles_append : (pick : Choice) (scale : ℤ) (threshold : ℕ) (one two : List Pile) → PilesTelling pick scale threshold one → PilesTelling pick scale threshold two → PilesTelling pick scale threshold (one ++ two)
+piles_append pick scale threshold [] two _ b = b
+piles_append pick scale threshold (it ∷ one) two a b = (a.0, piles_append pick scale threshold one two a.1 b)
+
+piles_split : (pick : Choice) (scale : ℤ) (threshold : ℕ) (one two : List Pile) → PilesTelling pick scale threshold (one ++ two) → PilesTelling pick scale threshold one × PilesTelling pick scale threshold two
+piles_split pick scale threshold [] two all = (tt, all)
+piles_split pick scale threshold (it ∷ one) two all = let rest = piles_split pick scale threshold one two all.1 in ((all.0, rest.0), rest.1)
+
+piled_append : (pick : Choice) (scale : ℤ) (side : Bool) (bucket : ℤ) (one two : List Pile) → piled pick scale side bucket (one ++ two) ≡ piled pick scale side bucket one + piled pick scale side bucket two
+piled_append pick scale side bucket [] two = omega (refl {a = piled pick scale side bucket two})
+piled_append pick scale side bucket (it ∷ one) two = omega (piled_append pick scale side bucket one two)
+
+some_same : {T : Type 0} (one two : T) → Some one ≡ Some two → one ≡ two
+some_same one two is = grind (is)
+
+delta_kind : (kind : series-StreamKind) → is_delta kind ≡ true → kind ≡ types.series-StreamKind.DeltaHistogram
+delta_kind types.series-StreamKind.DeltaHistogram _ = refl
+delta_kind types.series-StreamKind.DeltaInteger bad = absurd (grind (bad))
+delta_kind types.series-StreamKind.DeltaFloat bad = absurd (grind (bad))
+delta_kind types.series-StreamKind.CumulativeInteger bad = absurd (grind (bad))
+delta_kind types.series-StreamKind.CumulativeFloat bad = absurd (grind (bad))
+delta_kind types.series-StreamKind.CumulativeHistogram bad = absurd (grind (bad))
+delta_kind types.series-StreamKind.GaugeInteger bad = absurd (grind (bad))
+delta_kind types.series-StreamKind.GaugeFloat bad = absurd (grind (bad))
+
+-- ---- One slot between two samples
+
+abbrev stocked : Option Series → List Buckets
+stocked None = []
+stocked (Some series) = stock series
+
+blank_stock : (one : Series) → Blank (Some one) → stock one ≡ []
+blank_stock one blank = go (is_delta one.kind) refl
+  where
+    go : (is : Bool) → is_delta one.kind ≡ is → cond is (held one) [] ≡ []
+    go false _ = refl
+    go true is = blank.1 (delta_kind one.kind is)
+
+level_stock : (one two : Series) → Level (Some one) (Some two) → (gone : List Buckets) × (stock one ≡ gone ++ stock two)
+level_stock one two (row, _, sheds) = subst (λ kind. (gone : List Buckets) × (stock one ≡ gone ++ cond (is_delta kind) (held two) [])) (sym (grind (row))) (go (is_delta one.kind) refl)
+  where
+    go : (is : Bool) → is_delta one.kind ≡ is → (gone : List Buckets) × (cond is (held one) [] ≡ gone ++ cond is (held two) [])
+    go false _ = ([], refl)
+    go true is = sheds (delta_kind one.kind is)
+
+abbrev Entries : Type 0
+Entries = List (slab-Entry Series)
+
+-- What the new value of a slot has, and what its points that went had, is what the old one had.
+abbrev Slot : (Series → Told) → (Series → Told) → Option Series → Option Series → List Pile → Type 0
+Slot say say-2 was now gone = (pick : Choice) (scale : ℤ) (threshold : ℕ) → ((series : Series) → now ≡ Some series → pick (say-2 series) ≡ true → Telling scale threshold (stock series)) → PilesTelling pick scale threshold gone
+    → ((series : Series) → was ≡ Some series → pick (say series) ≡ true → Telling scale threshold (stock series))
+      × ((side : Bool) (bucket : ℤ) → weigh (load say-2 pick scale side bucket) now + piled pick scale side bucket gone ≡ weigh (load say pick scale side bucket) was)
+
+abbrev LostSlot : (Series → Told) → Option Series → List Pile → Type 0
+LostSlot say was gone = (gone ≡ []) ⊎ ((series : Series) × (some kept : List Buckets) × (was ≡ Some series) × (gone ≡ pile_of (say series) some ∷ []) × (stock series ≡ some ++ kept))
+
+nothing : (is : Bool) → ◌≡◌ {A = ℕ} (cond is 0 0) 0
+nothing true = refl
+nothing false = refl
+
+load_blank : (say : Series → Told) (one : Option Series) → Blank one → (pick : Choice) (scale : ℤ) (side : Bool) (bucket : ℤ) → weigh (load say pick scale side bucket) one ≡ 0
+load_blank say None _ pick scale side bucket = refl
+load_blank say (Some one) blank pick scale side bucket =
+    ap (λ list. cond (pick (say one)) (bucket_sum scale side bucket list) 0) (blank_stock one blank) ∙ nothing (pick (say one))
+
+parted : (is : Bool) (a b c : ℕ) → c ≡ b + a → cond is a 0 + (cond is b 0 + 0) ≡ cond is c 0
+parted true a b c sum = omega (sum)
+parted false a b c sum = refl
+
+slot_calm : (say say-2 : Series → Told) (was now : Option Series)
+    → (Level was now × (elim now [ Some it ↦ Some (say-2 it) | None ↦ None ] ≡ elim was [ Some it ↦ Some (say it) | None ↦ None ])) ⊎ Blank now
+    → (gone : List Pile) × LostSlot say was gone × Slot say say-2 was now gone
+slot_calm say say-2 None None _ = ([], inl refl, λ pick scale threshold _ _. (λ series bad _. absurd (grind (bad)), λ side bucket. refl))
+slot_calm say say-2 None (Some now) (inl (bad, _)) = absurd bad
+slot_calm say say-2 None (Some now) (inr blank) =
+    ([], inl refl, λ pick scale threshold _ _. (λ series bad _. absurd (grind (bad)), λ side bucket. omega (load_blank say-2 (Some now) blank pick scale side bucket)))
+slot_calm say say-2 (Some was) None (inl (bad, _)) = absurd bad
+slot_calm say say-2 (Some was) None (inr _) =
+    ( pile_of (say was) (stock was) ∷ [], inr (was, stock was, [], refl, refl, append_nil (stock was))
+    , λ pick scale threshold _ piles.
+      ( λ series is chosen. let same : was ≡ series = some_same was series is in subst (λ it. Telling scale threshold (stock it)) same (piles.0 (subst (λ it. pick (say it) ≡ true) (sym same) chosen))
+      , λ side bucket. omega ) )
+slot_calm say say-2 (Some was) (Some now) (inr blank) =
+    ( pile_of (say was) (stock was) ∷ [], inr (was, stock was, [], refl, refl, append_nil (stock was))
+    , λ pick scale threshold _ piles.
+      ( λ series is chosen. let same : was ≡ series = some_same was series is in subst (λ it. Telling scale threshold (stock it)) same (piles.0 (subst (λ it. pick (say it) ≡ true) (sym same) chosen))
+      , λ side bucket. omega (load_blank say-2 (Some now) blank pick scale side bucket) ) )
+slot_calm say say-2 (Some was) (Some now) (inl (level, names)) =
+    let (gone, is) = level_stock was now level in
+    let told : say-2 now ≡ say was = some_same (say-2 now) (say was) names in
+    ( pile_of (say was) gone ∷ [], inr (was, gone, stock now, refl, refl, is)
+    , λ pick scale threshold all piles.
+      ( λ series here chosen. let same : was ≡ series = some_same was series here in
+          let mine : pick (say was) ≡ true = subst (λ it. pick (say it) ≡ true) (sym same) chosen in
+          subst (λ it. Telling scale threshold (stock it)) same (subst (Telling scale threshold) (sym is)
+            (telling_append scale threshold gone (stock now) (piles.0 mine) (all now refl (ap pick told ∙ mine))))
+      , λ side bucket. ap (λ of. cond (pick of) (bucket_sum scale side bucket (stock now)) 0 + (cond (pick (say was)) (bucket_sum scale side bucket gone) 0 + 0)) told
+          ∙ parted (pick (say was)) (bucket_sum scale side bucket (stock now)) (bucket_sum scale side bucket gone) (bucket_sum scale side bucket (stock was))
+              (ap (bucket_sum scale side bucket) is ∙ bucket_append scale side bucket gone (stock now)) ) )
+
+-- ---- All slots between two samples
+
+abbrev TellingIn : (Series → Told) → Choice → ℤ → ℕ → Entries → Type 0
+TellingIn say pick scale threshold entries = (i : ℕ) (series : Series) → at entries i ≡ Some series → pick (say series) ≡ true → Telling scale threshold (stock series)
+
+abbrev LostIn : (Series → Told) → Entries → List Pile → Type 0
+LostIn say entries [] = ⊤
+LostIn say entries (pile ∷ rest) =
+    ((i : ℕ) × (series : Series) × (kept : List Buckets) × (at entries i ≡ Some series) × (pile.of ≡ say series) × (stock series ≡ pile.buckets ++ kept)) × LostIn say entries rest
+
+abbrev EvenIn : (Series → Told) → (Series → Told) → Entries → Entries → List Pile → Type 0
+EvenIn say say-2 old new gone = (pick : Choice) (scale : ℤ) (threshold : ℕ) → TellingIn say-2 pick scale threshold new → PilesTelling pick scale threshold gone
+    → TellingIn say pick scale threshold old
+      × ((side : Bool) (bucket : ℤ) → total (load say-2 pick scale side bucket) new + piled pick scale side bucket gone ≡ total (load say pick scale side bucket) old)
+
+abbrev Loses : (Series → Told) → (Series → Told) → Entries → Entries → Type 0
+Loses say say-2 old new = (gone : List Pile) × LostIn say old gone × EvenIn say say-2 old new gone
+
+abbrev Tail : Entries → Entries → Type 0
+Tail all rest = ((i : ℕ) → at all (suc i) ≡ at rest i) × ((f : Series → ℕ) → total f all ≡ weigh f (at all zero) + total f rest)
+
+lost_after : (say : Series → Told) (all rest : Entries) (gone : List Pile) → Tail all rest → LostIn say rest gone → LostIn say all gone
+lost_after say all rest [] tail _ = tt
+lost_after say all rest (pile ∷ gone) tail ((i, series, kept, here, of, is), more) = ((suc i, series, kept, tail.0 i ∙ here, of, is), lost_after say all rest gone tail more)
+
+lost_first : (say : Series → Told) (all : Entries) (one two : List Pile) → LostSlot say (at all zero) one → LostIn say all two → LostIn say all (one ++ two)
+lost_first say all one two (inl none) rest = subst (λ list. LostIn say all (list ++ two)) (sym none) rest
+lost_first say all one two (inr (series, some, kept, here, is, stock)) rest = subst (λ list. LostIn say all (list ++ two)) (sym is) ((zero, series, kept, here, refl, stock), rest)
+
+loses_more : (say say-2 : Series → Told) (old new old-2 new-2 : Entries) → Tail old old-2 → Tail new new-2
+    → ((gone : List Pile) × LostSlot say (at old zero) gone × Slot say say-2 (at old zero) (at new zero) gone) → Loses say say-2 old-2 new-2 → Loses say say-2 old new
+loses_more say say-2 old new old-2 new-2 tail tail-2 (one, lost, first) (two, lost-2, rest) =
+    ( one ++ two, lost_first say old one two lost (lost_after say old old-2 two tail lost-2)
+    , λ pick scale threshold all piles.
+        let (piles-1, piles-2) = piles_split pick scale threshold one two piles in
+        let a = first pick scale threshold (all zero) piles-1 in
+        let b = rest pick scale threshold (λ i series here. all (suc i) series (tail-2.0 i ∙ here)) piles-2 in
+        ( λ i. elim i as (λ i. (series : Series) → at old i ≡ Some series → pick (say series) ≡ true → Telling scale threshold (stock series)) [
+            | zero ↦ a.0
+            | suc j ↦ λ series here. b.0 j series (sym (tail.0 j) ∙ here) ]
+        , λ side bucket. omega (a.1 side bucket, b.1 side bucket, tail.1 (load say pick scale side bucket), tail-2.1 (load say-2 pick scale side bucket), piled_append pick scale side bucket one two) ) )
+
+abbrev Calms : (Series → Told) → (Series → Told) → Entries → Entries → Type 0
+Calms say say-2 old new = (i : ℕ)
+    → (Level (at old i) (at new i) × (elim (at new i) [ Some it ↦ Some (say-2 it) | None ↦ None ] ≡ elim (at old i) [ Some it ↦ Some (say it) | None ↦ None ])) ⊎ Blank (at new i)
+
+calms_lose : (say say-2 : Series → Told) (old new : Entries) → Calms say say-2 old new → Loses say say-2 old new
+calms_lose say say-2 [] [] _ = ([], tt, λ pick scale threshold _ _. (λ i series bad _. absurd (grind (bad)), λ side bucket. refl))
+calms_lose say say-2 [] (two ∷ new) calm = loses_more say say-2 [] (two ∷ new) [] new (λ _. refl, λ _. refl) (λ _. refl, λ _. refl) (slot_calm say say-2 None two.value (calm zero)) (calms_lose say say-2 [] new (λ i. calm (suc i)))
+calms_lose say say-2 (one ∷ old) [] calm = loses_more say say-2 (one ∷ old) [] old [] (λ _. refl, λ _. refl) (λ _. refl, λ _. refl) (slot_calm say say-2 one.value None (calm zero)) (calms_lose say say-2 old [] (λ i. calm (suc i)))
+calms_lose say say-2 (one ∷ old) (two ∷ new) calm =
+    loses_more say say-2 (one ∷ old) (two ∷ new) old new (λ _. refl, λ _. refl) (λ _. refl, λ _. refl) (slot_calm say say-2 one.value two.value (calm zero)) (calms_lose say say-2 old new (λ i. calm (suc i)))
+
+lost_ring : (is_over : Bool) (ring : Ring) (gone rest : List Pile) → LostIn (teller ring) (cond is_over ring.tables.overflow ring.tables.exact).entries gone → Lost ring rest → Lost ring (gone ++ rest)
+lost_ring is_over ring [] rest _ lost = lost
+lost_ring is_over ring (pile ∷ gone) rest ((i, series, kept, here, of, is), more) lost = ((is_over, i, series, kept, here, of, is), lost_ring is_over ring gone rest more lost)
+
+-- Between two samples only points go, and those were the oldest ones of their series.
+pub even_calm : (old new : Ring) → Calm old new → (gone : List Pile) × Lost old gone × Even old new gone []
+even_calm old new calm =
+    let exact = calms_lose (teller old) (teller new) old.tables.exact.entries new.tables.exact.entries (told_calm false) in
+    let overflow = calms_lose (teller old) (teller new) old.tables.overflow.entries new.tables.overflow.entries (told_calm true) in
+    ( exact.0 ++ overflow.0
+    , lost_ring false old exact.0 overflow.0 exact.1 (subst (Lost old) (sym (append_nil overflow.0)) (lost_ring true old overflow.0 [] overflow.1 tt))
+    , λ pick scale threshold _ all piles.
+        let (piles-1, piles-2) = piles_split pick scale threshold exact.0 overflow.0 piles in
+        let a = exact.2 pick scale threshold (all false) piles-1 in
+        let b = overflow.2 pick scale threshold (all true) piles-2 in
+        ( λ is_over. elim is_over as (λ is_over. (i : ℕ) (series : Series) → cell is_over i old.tables ≡ Some series → pick (teller old series) ≡ true → Telling scale threshold (stock series)) [ false ↦ a.0 | true ↦ b.0 ]
+        , tt
+        , λ side bucket _. omega (a.1 side bucket, b.1 side bucket, piled_append pick scale side bucket exact.0 overflow.0) ) )
+  where
+    told_calm : (is_over : Bool) → Calms (teller old) (teller new) (cond is_over old.tables.overflow old.tables.exact).entries (cond is_over new.tables.overflow new.tables.exact).entries
+    told_calm false i = calm false i
+    told_calm true i = calm true i
+
+pub even_trans : (one two three : Ring) (gone gone-2 came came-2 : List Pile) → Even one two gone came → Even two three gone-2 came-2 → Even one three (gone ++ gone-2) (came ++ came-2)
+even_trans one two three gone gone-2 came came-2 first then pick scale threshold bound all piles =
+    let (piles-1, piles-2) = piles_split pick scale threshold gone gone-2 piles in
+    let b = then pick scale threshold bound all piles-2 in
+    let a = first pick scale threshold bound b.0 piles-1 in
+    ( a.0, piles_append pick scale threshold came came-2 a.1 b.1
+    , λ side bucket above. omega (a.2 side bucket above, b.2 side bucket above, piled_append pick scale side bucket gone gone-2, piled_append pick scale side bucket came came-2) )
+
+-- ---- A sample
+
+-- What a sample brings, and what is left of what was there.
+abbrev Gains : (was now came gone : List Buckets) → Type 0
+Gains was now came gone = (scale : ℤ) (threshold : ℕ) → pos 0 -ℤ pos 4 ≤ℤ scale → Telling scale threshold now → Telling scale threshold gone
+    → Telling scale threshold was × Telling scale threshold came
+      × ((side : Bool) (bucket : ℤ) → Above scale threshold bucket → bucket_sum scale side bucket now + bucket_sum scale side bucket gone ≡ bucket_sum scale side bucket was + bucket_sum scale side bucket came)
+
+abbrev Gained : (was now came : List Buckets) → Type 0
+Gained was now came = (gone kept : List Buckets) × (was ≡ gone ++ kept) × Gains was now came gone
+
+same_tells : (scale : ℤ) (threshold : ℕ) (one two : Buckets) → SameBuckets one two → Tells scale threshold two → Tells scale threshold one
+same_tells scale threshold one two (scales, zeros, _, counts, _, _) (inl none) = inl (sym counts ∙ none)
+same_tells scale threshold one two (scales, zeros, _, counts, _, _) (inr (fine, near)) =
+    inr (subst (λ x. scale ≤ℤ x.value) scales fine, subst (λ x. x.value.field-0 ≤ threshold) zeros near)
+
+same_count : (scale : ℤ) (side : Bool) (bucket : ℤ) (one two : Buckets) → SameBuckets one two → count_at scale side bucket two ≡ count_at scale side bucket one
+same_count scale side bucket one two (scales, _, _, _, positive, negative) = rw (scales, positive, negative) refl
+
+adds_gain : (more : Option Buckets) (was now : Series) → Adds more was now → Gained (held was) (held now) (bag (more ∷ []))
+adds_gain None was now (gone, is) =
+    (gone, held now, is, λ scale threshold _ left went.
+      ( subst (Telling scale threshold) (sym is) (telling_append scale threshold gone (held now) went left), tt
+      , λ side bucket _. omega (ap (bucket_sum scale side bucket) is, bucket_append scale side bucket gone (held now)) ))
+adds_gain (Some more) was now (gone, kept, is, inl (mine, same, after)) =
+    (gone, kept, is, λ scale threshold _ left went.
+      let (rest, last) = telling_split scale threshold kept (mine ∷ []) (subst (Telling scale threshold) after left) in
+      ( subst (Telling scale threshold) (sym is) (telling_append scale threshold gone kept went rest)
+      , (same_tells scale threshold more mine same last.0, tt)
+      , λ side bucket _. omega
+          ( ap (bucket_sum scale side bucket) is, bucket_append scale side bucket gone kept, ap (bucket_sum scale side bucket) after
+          , bucket_append scale side bucket kept (mine ∷ []), same_count scale side bucket more mine same ) ))
+adds_gain (Some more) was now (gone, kept, is, inr (before, rest, one, both, split, sums, after)) =
+    (gone, kept, is, λ scale threshold bound left went.
+      let (first, others) = telling_split scale threshold before (both ∷ rest) (subst (Telling scale threshold) after left) in
+      let (tells-one, tells-more, counts) = sums scale threshold bound others.0 in
+      ( subst (Telling scale threshold) (sym is) (telling_append scale threshold gone kept went
+          (subst (Telling scale threshold) (sym split) (telling_append scale threshold before (one ∷ rest) first (tells-one, others.1))))
+      , (tells-more, tt)
+      , λ side bucket above. omega
+          ( ap (bucket_sum scale side bucket) is, bucket_append scale side bucket gone kept, ap (bucket_sum scale side bucket) split, ap (bucket_sum scale side bucket) after
+          , bucket_append scale side bucket before (one ∷ rest), bucket_append scale side bucket before (both ∷ rest), counts side bucket above ) ))
+
+-- The same for a series of any kind. One that isn't a Delta histogram has no buckets that count.
+stock_gain : (more : Option Buckets) (was now : Series) → now.kind ≡ was.kind → (was.kind ≡ types.series-StreamKind.DeltaHistogram → Adds more was now)
+    → Gained (stock was) (stock now) (cond (is_delta was.kind) (bag (more ∷ [])) [])
+stock_gain more was now same fills =
+    subst (λ kind. Gained (stock was) (cond (is_delta kind) (held now) []) (cond (is_delta was.kind) (bag (more ∷ [])) [])) (sym same) (go (is_delta was.kind) refl)
+  where
+    go : (is : Bool) → is_delta was.kind ≡ is → Gained (cond is (held was) []) (cond is (held now) []) (cond is (bag (more ∷ [])) [])
+    go false _ = ([], [], refl, λ _ _ _ _ _. (tt, tt, λ _ _ _. refl))
+    go true is = adds_gain more was now (fills (delta_kind was.kind is))
+
+settled : (is : Bool) (a b c d : ℕ) → (is ≡ true → a + b ≡ c + d) → cond is a 0 + (cond is b 0 + 0) ≡ cond is c 0 + (cond is d 0 + 0)
+settled true a b c d sum = omega (sum refl)
+settled false a b c d _ = refl
+
+abbrev spot_of : series-SeriesId → ℕ
+spot_of (types.series-SeriesId.Exact slot) = slot.index
+spot_of (types.series-SeriesId.Overflow slot) = slot.index
+
+abbrev is_spot_over : series-SeriesId → Bool
+is_spot_over (types.series-SeriesId.Exact _) = false
+is_spot_over (types.series-SeriesId.Overflow _) = true
+
+spot_is : (id : series-SeriesId) → is_id id (is_spot_over id) (spot_of id) ≡ true
+spot_is (types.series-SeriesId.Exact slot) = (eqb-eq-true_iff slot.index slot.index).1 refl
+spot_is (types.series-SeriesId.Overflow slot) = (eqb-eq-true_iff slot.index slot.index).1 refl
+
+-- A step brings the buckets of its sample, and only the oldest points of its series go.
+even_takes : (step : Step) → Takes step → (gone : List Pile) × Lost step.before gone × Even step.before step.after gone (brought (step ∷ []))
+even_takes step takes =
+    let (gone, kept, is, gains) = gained in
+    ( pile_of (say step.was) gone ∷ []
+    , ((is_spot_over step.id, spot_of step.id, step.was, kept, found_here step.id (is_spot_over step.id) (spot_of step.id) step.before.tables step.was (spot_is step.id) takes.0, refl, is), tt)
+    , λ pick scale threshold bound all piles.
+        let gain : pick (say step.was) ≡ true → _ = λ mine. gains scale threshold bound (left pick scale threshold all mine) (piles.0 mine) in
+        ( λ is_over i series here chosen. others pick scale threshold all (λ mine. (gain mine).0) is_over i series here chosen (is_id step.id is_over i) refl
+        , (λ mine. (gain mine).1, tt)
+        , λ side bucket above. sums pick scale side bucket gone (λ mine. (gain mine).2 side bucket above) ) )
+  where
+    say : Series → Told
+    say = teller step.before
+    came : List Buckets
+    came = cond (is_delta step.was.kind) (bag (buckets_point step.point ∷ [])) []
+    gained : Gained (stock step.was) (stock step.now) (cond (is_delta step.was.kind) (bag (buckets_point step.point ∷ [])) [])
+    gained = stock_gain (buckets_point step.point) step.was step.now (grind (takes.2)) (λ is. takes.3.1 (sym takes.3.0.0 ∙ is))
+    same : say step.now ≡ say step.was
+    same = row_told step.before.tables.prefixes step.before.symbols step.was step.now takes.2
+    left : (pick : Choice) (scale : ℤ) (threshold : ℕ) → AllTelling pick scale threshold step.after → pick (say step.was) ≡ true → Telling scale threshold (stock step.now)
+    left pick scale threshold all mine =
+        let over = is_spot_over step.id in
+        let i = spot_of step.id in
+        let here : cell over i step.after.tables ≡ Some step.now = takes.1 over i ∙ ap (λ b. cond b (Some step.now) (cell over i step.before.tables)) (spot_is step.id) in
+        all over i step.now here (ap pick (told_after step takes over i step.now here ∙ same) ∙ mine)
+    others : (pick : Choice) (scale : ℤ) (threshold : ℕ) → AllTelling pick scale threshold step.after → (pick (say step.was) ≡ true → Telling scale threshold (stock step.was))
+        → (over : Bool) (i : ℕ) (series : Series) → cell over i step.before.tables ≡ Some series → pick (say series) ≡ true → (is : Bool) → is_id step.id over i ≡ is → Telling scale threshold (stock series)
+    others pick scale threshold all was over i series here chosen true is =
+        let it : step.was ≡ series = some_same step.was series (sym (found_here step.id over i step.before.tables step.was is takes.0) ∙ here) in
+        subst (λ it. Telling scale threshold (stock it)) it (was (subst (λ it. pick (say it) ≡ true) (sym it) chosen))
+    others pick scale threshold all was over i series here chosen false is =
+        let still : cell over i step.after.tables ≡ Some series = takes.1 over i ∙ ap (λ b. cond b (Some step.now) (cell over i step.before.tables)) is ∙ here in
+        all over i series still (ap pick (told_after step takes over i series still) ∙ chosen)
+    sums : (pick : Choice) (scale : ℤ) (side : Bool) (bucket : ℤ) (gone : List Buckets)
+        → (pick (say step.was) ≡ true → bucket_sum scale side bucket (stock step.now) + bucket_sum scale side bucket gone ≡ bucket_sum scale side bucket (stock step.was) + bucket_sum scale side bucket came)
+        → bucket_live pick scale side bucket step.after + (cond (pick (say step.was)) (bucket_sum scale side bucket gone) 0 + 0)
+          ≡ bucket_live pick scale side bucket step.before + (cond (pick (say step.was)) (bucket_sum scale side bucket came) 0 + 0)
+    sums pick scale side bucket gone gain = go step.id takes.0 takes.1
+      where
+        f : Series → ℕ
+        f = load say pick scale side bucket
+        g : Series → ℕ
+        g = load (teller step.after) pick scale side bucket
+        agree : (over : Bool) (i : ℕ) (one : Series) → cell over i step.after.tables ≡ Some one → g one ≡ f one
+        agree over i one here = ap (λ it. cond (pick it) (bucket_sum scale side bucket (stock one)) 0) (told_after step takes over i one here)
+        exact : total g step.after.tables.exact.entries ≡ total f step.after.tables.exact.entries
+        exact = total_agree f g step.after.tables.exact.entries (agree false)
+        overflow : total g step.after.tables.overflow.entries ≡ total f step.after.tables.overflow.entries
+        overflow = total_agree f g step.after.tables.overflow.entries (agree true)
+        after : f step.now ≡ cond (pick (say step.was)) (bucket_sum scale side bucket (stock step.now)) 0
+        after = ap (λ it. cond (pick it) (bucket_sum scale side bucket (stock step.now)) 0) same
+        gain-2 : f step.now + (cond (pick (say step.was)) (bucket_sum scale side bucket gone) 0 + 0) ≡ f step.was + (cond (pick (say step.was)) (bucket_sum scale side bucket came) 0 + 0)
+        gain-2 = ap (λ n. n + (cond (pick (say step.was)) (bucket_sum scale side bucket gone) 0 + 0)) after
+            ∙ settled (pick (say step.was)) (bucket_sum scale side bucket (stock step.now)) (bucket_sum scale side bucket gone) (bucket_sum scale side bucket (stock step.was)) (bucket_sum scale side bucket came) gain
+        go : (id : series-SeriesId) → found_at id step.before.tables ≡ Some step.was
+            → ((over : Bool) (i : ℕ) → cell over i step.after.tables ≡ cond (is_id id over i) (Some step.now) (cell over i step.before.tables))
+            → bucket_live pick scale side bucket step.after + (cond (pick (say step.was)) (bucket_sum scale side bucket gone) 0 + 0)
+              ≡ bucket_live pick scale side bucket step.before + (cond (pick (say step.was)) (bucket_sum scale side bucket came) 0 + 0)
+        go (types.series-SeriesId.Exact slot) found cells =
+            omega ( put_total f slot.index (Some step.now) step.before.tables.exact.entries step.after.tables.exact.entries (put_of slot.index step.now step.before.tables.exact.entries step.after.tables.exact.entries (cells false))
+                  , ap (weigh f) found, same_total f step.before.tables.overflow.entries step.after.tables.overflow.entries (cells true), exact, overflow, gain-2)
+        go (types.series-SeriesId.Overflow slot) found cells =
+            omega ( put_total f slot.index (Some step.now) step.before.tables.overflow.entries step.after.tables.overflow.entries (put_of slot.index step.now step.before.tables.overflow.entries step.after.tables.overflow.entries (cells true))
+                  , ap (weigh f) found, same_total f step.before.tables.exact.entries step.after.tables.exact.entries (cells false), exact, overflow, gain-2)
+
+-- After a batch, each bucket of the Delta histograms that are here and of the points that went is what it was before, and
+-- what the accepted samples brought.
+pub buckets_conserved : (old : Ring) (steps : List Step) (new : Ring) → Story old steps new → (gone : List Pile) × Shed old steps gone × Even old new gone (brought steps)
+buckets_conserved old [] new (calm, _) = even_calm old new calm
+buckets_conserved old (step ∷ rest) new (calm, _, takes, story) =
+    let (one, lost, first) = even_calm old step.before calm in
+    let (two, lost-2, mid) = even_takes step takes in
+    let (three, shed, last) = buckets_conserved step.after rest new story in
+    ( one ++ (two ++ three), (one, two, three, refl, lost, lost-2, shed)
+    , even_trans old step.before new one (two ++ three) [] (brought (step ∷ rest)) first
+        (even_trans step.before step.after new two three (brought (step ∷ [])) (brought rest) mid last) )

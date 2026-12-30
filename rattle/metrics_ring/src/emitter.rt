@@ -23,16 +23,18 @@ struct Run {
 }
 
 impl Run {
-    fn first(run_id: u128, batch_id: u64) -> Run { Run { run_id, newest: batch_id, applied: 1 } }
-
-    fn knows(&self, batch_id: u64) -> Known {
+    fn knows(&self, batch_id: u64) -> Known
+        ensures { result ≡ specs.emitters.run_knows self.now batch_id }
+    {
         if batch_id > self.newest { return Known::New; }
         let behind = self.newest - batch_id;
         if behind >= BATCH_WINDOW { return Known::Stale; }
         if self.applied & (1u128 << behind as u32) != 0 { Known::Duplicate } else { Known::New }
     }
 
-    fn commit(&mut self, batch_id: u64) {
+    fn commit(&mut self, batch_id: u64)
+        ensures { specs.emitters.RunAdds self.old batch_id self.new }
+    {
         if batch_id > self.newest {
             let ahead = batch_id - self.newest;
             self.applied = if ahead < BATCH_WINDOW { (self.applied << ahead as u32) | 1 } else { 1 };
@@ -54,12 +56,17 @@ pub struct Emitter {
 }
 
 impl Emitter {
-    /// An emitter whose first batch is applied.
-    pub fn new(id: u64, seen_ms: u64, run_id: u128, batch_id: u64) -> Emitter {
-        Emitter { id, seen_ms, current: Run::first(run_id, batch_id), previous: None }
+    /// An emitter that is about to have its first batch. That one is still new.
+    pub fn new(id: u64, seen_ms: u64, run_id: u128, batch_id: u64) -> Emitter
+        ensures { (result.id ≡ id) × (result.seen_ms ≡ seen_ms) × (specs.emitters.knows result run_id batch_id ≡ types.emitter-Known.New) }
+        ensures knows { (run batch : _) → specs.emitters.Follows types.emitter-Known.New (specs.emitters.knows result run batch) }
+    {
+        Emitter { id, seen_ms, current: Run { run_id, newest: batch_id, applied: 0 }, previous: None }
     }
 
-    pub fn knows(&self, run_id: u128, batch_id: u64) -> Known {
+    pub fn knows(&self, run_id: u128, batch_id: u64) -> Known
+        ensures { result ≡ specs.emitters.knows self.now run_id batch_id }
+    {
         if self.current.run_id == run_id { return self.current.knows(batch_id); }
         match &self.previous {
             Some(previous) if previous.run_id == run_id => previous.knows(batch_id),
@@ -68,12 +75,14 @@ impl Emitter {
     }
 
     /// Settles that the batch was applied. Until then a retry of it is new.
-    pub fn commit(&mut self, run_id: u128, batch_id: u64) {
+    pub fn commit(&mut self, run_id: u128, batch_id: u64)
+        ensures { specs.emitters.Adds self.old run_id batch_id self.new }
+    {
         if self.current.run_id == run_id { self.current.commit(batch_id); return; }
         if let Some(previous) = &mut self.previous {
             if previous.run_id == run_id { previous.commit(batch_id); return; }
         }
         self.previous = Some(self.current);
-        self.current = Run::first(run_id, batch_id);
+        self.current = Run { run_id, newest: batch_id, applied: 1 };
     }
 }

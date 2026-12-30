@@ -1,0 +1,200 @@
+-- Each series stays under the tag of what it tells, so a lookup finds it.
+from RattleGenerated.Prelude use ThisTarget
+mod Filed ⦃this_target : ThisTarget⦄ where
+from RattleGenerated.Prelude use ◌<◌, Bool, Ok, List, None, Option, Some, cond, false, inl, inr, refl, true, ℕ, ◌≡◌, ◌≤◌, ◌⊎◌
+use Rattle.metrics_ring.types as types
+from Rattle.metrics_ring.types use seed-SeededState, series-SeriesId, slab-Entry, slab-Slot
+from Rattle.metrics_ring.crate.proofs.Names use Rowed, Rows, homes_scopes, kept_refl, names_rows, rowed_refl
+from Rattle.metrics_ring.specs.Identity use series_tag
+from Rattle.metrics_ring.specs.Story use is_over as over
+from Rattle.metrics_ring.specs.Identity use asked, stamped, want
+from Rattle.metrics_ring.specs.Names use Prefixes, scope_at, tell_labels
+from Rattle.metrics_ring.specs.Symbols use refs_at, text_at
+from Rattle.metrics_ring.specs.Ledger use found_at, cell, tag_of, Filed, Homes, is_folded, is_id, SameTags, Scopes, Sets, side, Tables, Tags
+from Rattle.metrics_ring.specs.Names use Backed, tell, tell_of, Told
+from Rattle.metrics_ring.specs.Series use Series
+from Rattle.metrics_ring.specs.Slab use Alike as SlabAlike, cells, tag_at
+from Rattle.metrics_ring.specs.Links use Cell, edit, joined, nowhere, parted, pick
+from Rattle.metrics_ring.specs.Parts use SlabParts
+from Rattle.metrics_ring.crate.proofs.Linked use Alike, alike_edit, alike_trans
+from Rattle.metrics_ring.crate.needs use
+    tables-impl-Tables-link_exact-returns-clause-tags-goal, tables-impl-Tables-link_overflow-returns-clause-tags-goal, tables-impl-Tables-unlink_exact-returns-in_err-series-clause-tags-goal, tables-impl-Tables-unlink_exact-returns-clause-tags-goal, tables-impl-Tables-unlink_overflow-returns-in_err-series-clause-tags-goal, tables-impl-Tables-unlink_overflow-returns-clause-tags-goal
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use get_elem?
+from std.Logic use ◌≢◌
+from Rattle.metrics_ring.specs.Symbols use Kept, Pool
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- What is filed in one slot.
+abbrev pub Files : Tables → Pool → seed-SeededState → Bool → ℕ → Series → Type 0
+Files tables pool seeds is_over i series = (tag_at (side is_over tables).entries i ≡ series_tag seeds (tell tables.prefixes pool series)) × (is_folded series.class ≡ is_over)
+
+pub some_same : {A : Type 0} (one two : A) → Some one ≡ Some two → one ≡ two
+some_same one two same = grind (same)
+
+filed_row : (old new : Tables) (pool pool-2 : Pool) (seeds : seed-SeededState) (is_over : Bool) (i : ℕ) (was now : Option Series) → Rowed was now
+    → tell_of new.prefixes pool-2 now ≡ tell_of old.prefixes pool was → tag_at (side is_over new).entries i ≡ tag_at (side is_over old).entries i
+    → ((series : Series) → was ≡ Some series → Files old pool seeds is_over i series) → (series : Series) → now ≡ Some series → Files new pool-2 seeds is_over i series
+filed_row old new pool pool-2 seeds is_over i None None _ _ _ _ series bad = absurd (grind (bad))
+filed_row old new pool pool-2 seeds is_over i None (Some _) bad _ _ _ series _ = absurd bad
+filed_row old new pool pool-2 seeds is_over i (Some _) None bad _ _ _ series _ = absurd bad
+filed_row old new pool pool-2 seeds is_over i (Some was) (Some now) row told tag filed series is =
+    let here = filed was refl in
+    subst (Files new pool-2 seeds is_over i) (some_same now series is)
+      ( tag ∙ here.0 ∙ ap (series_tag seeds) (sym (some_same (tell new.prefixes pool-2 now) (tell old.prefixes pool was) told))
+      , ap is_folded row.1 ∙ here.1 )
+
+-- Each series that is here now was here under this tag, or is filed as new.
+pub filed_moves : (old new : Tables) (pool pool-2 : Pool) (seeds : seed-SeededState) → Homes old new → Kept pool pool-2 → Backed old.exact old.overflow pool → Backed new.exact new.overflow pool-2
+    → ((is_over : Bool) (i : ℕ) → (Rowed (cell is_over i old) (cell is_over i new) × (tag_at (side is_over new).entries i ≡ tag_at (side is_over old).entries i))
+        ⊎ ((series : Series) → cell is_over i new ≡ Some series → Files new pool-2 seeds is_over i series))
+    → Filed old pool seeds → Filed new pool-2 seeds
+filed_moves old new pool pool-2 seeds homes kept backed backed-2 moves filed is_over i = elim (moves is_over i) [
+    | inl (row, tag) ↦ filed_row old new pool pool-2 seeds is_over i (cell is_over i old) (cell is_over i new) row
+        (names_rows old new pool pool-2 homes kept backed backed-2 is_over i row) tag (filed is_over i)
+    | inr here ↦ here ]
+
+pub filed_rows : (old new : Tables) (pool : Pool) (seeds : seed-SeededState) → Scopes old new → Backed old.exact old.overflow pool → Backed new.exact new.overflow pool
+    → Rows old new → SameTags old new → Filed old pool seeds → Filed new pool seeds
+filed_rows old new pool seeds scopes backed backed-2 rows tags =
+    filed_moves old new pool pool seeds (homes_scopes old new scopes) (kept_refl pool) backed backed-2 (λ is_over i. inl (rows is_over i, tags is_over i))
+
+-- No series changed, though prefixes and texts may have.
+pub filed_beside : (old new : Tables) (pool pool-2 : Pool) (seeds : seed-SeededState) → Homes old new → Kept pool pool-2 → Backed old.exact old.overflow pool → Backed new.exact new.overflow pool-2
+    → new.exact ≡ old.exact → new.overflow ≡ old.overflow → Filed old pool seeds → Filed new pool-2 seeds
+filed_beside old new pool pool-2 seeds homes kept backed backed-2 exact overflow =
+    filed_moves old new pool pool-2 seeds homes kept backed backed-2 (λ is_over i. inl (go is_over i))
+  where
+    go : (is_over : Bool) (i : ℕ) → Rowed (cell is_over i old) (cell is_over i new) × (tag_at (side is_over new).entries i ≡ tag_at (side is_over old).entries i)
+    go false i = rw (exact) (rowed_refl (cell false i old), refl)
+    go true i = rw (overflow) (rowed_refl (cell true i old), refl)
+
+-- One slot has something else now.
+pub filed_sets : (id : series-SeriesId) (now : Option Series) (old new : Tables) (pool pool-2 : Pool) (seeds : seed-SeededState) → Sets id now old new → Homes old new → Kept pool pool-2
+    → Backed old.exact old.overflow pool → Backed new.exact new.overflow pool-2
+    → ((is_over : Bool) (i : ℕ) → is_id id is_over i ≡ false → tag_at (side is_over new).entries i ≡ tag_at (side is_over old).entries i)
+    → ((is_over : Bool) (i : ℕ) (series : Series) → is_id id is_over i ≡ true → now ≡ Some series → Files new pool-2 seeds is_over i series)
+    → Filed old pool seeds → Filed new pool-2 seeds
+filed_sets id now old new pool pool-2 seeds sets homes kept backed backed-2 tags fresh =
+    filed_moves old new pool pool-2 seeds homes kept backed backed-2 (λ is_over i. go is_over i (is_id id is_over i) refl)
+  where
+    go : (is_over : Bool) (i : ℕ) (is : Bool) → is_id id is_over i ≡ is
+        → (Rowed (cell is_over i old) (cell is_over i new) × (tag_at (side is_over new).entries i ≡ tag_at (side is_over old).entries i))
+          ⊎ ((series : Series) → cell is_over i new ≡ Some series → Files new pool-2 seeds is_over i series)
+    go is_over i true is = inr (λ series here. fresh is_over i series is (sym (sets.1 is_over i ∙ ap (λ b. cond b now (cell is_over i old)) is) ∙ here))
+    go is_over i false is = inl
+      ( subst (Rowed (cell is_over i old)) (sym (sets.1 is_over i ∙ ap (λ b. cond b now (cell is_over i old)) is)) (rowed_refl (cell is_over i old))
+      , tags is_over i is )
+
+pub filed_gone : (id : series-SeriesId) (old new : Tables) (pool pool-2 : Pool) (seeds : seed-SeededState) → Sets id None old new → Homes old new → Kept pool pool-2
+    → Backed old.exact old.overflow pool → Backed new.exact new.overflow pool-2 → SameTags old new → Filed old pool seeds → Filed new pool-2 seeds
+filed_gone id old new pool pool-2 seeds sets homes kept backed backed-2 tags =
+    filed_sets id None old new pool pool-2 seeds sets homes kept backed backed-2 (λ is_over i _. tags is_over i) (λ is_over i series _ bad. absurd (grind (bad)))
+
+-- ---- Tags
+
+pub joined_tags : (before x after : ℕ) (cells : List Cell) → Alike cells (joined before x after cells)
+joined_tags before x after cells =
+    let one = edit (λ cell. record cell { previous = before }) x cells in
+    let two = edit (λ cell. record cell { next = after }) x one in
+    let three = edit (λ cell. record cell { next = x }) before two in
+    alike_trans cells two (joined before x after cells)
+      (alike_trans cells one two (alike_edit (λ cell. record cell { previous = before }) x cells (λ _. (refl, refl, refl))) (alike_edit (λ cell. record cell { next = after }) x one (λ _. (refl, refl, refl))))
+      (alike_trans two three (joined before x after cells) (alike_edit (λ cell. record cell { next = x }) before two (λ _. (refl, refl, refl))) (alike_edit (λ cell. record cell { previous = x }) after three (λ _. (refl, refl, refl))))
+
+pub parted_tags : (x : ℕ) (cells : List Cell) → Alike cells (parted x cells)
+parted_tags x cells = go (get_elem? cells x) (parted x cells) refl
+  where
+    go : (found : Option Cell) (new : List Cell) → new ≡ elim found [
+        | Some gone ↦ edit (λ cell. record cell { previous = gone.previous }) gone.next
+            (edit (λ cell. record cell { next = gone.next }) gone.previous (edit (λ cell. record cell { next = nowhere }) x (edit (λ cell. record cell { previous = nowhere }) x cells)))
+        | None ↦ cells ] → Alike cells new
+    go None new is = subst (Alike cells) (sym is) (refl, λ _. (refl, refl, refl))
+    go (Some gone) new is =
+        let one = edit (λ cell. record cell { previous = nowhere }) x cells in
+        let two = edit (λ cell. record cell { next = nowhere }) x one in
+        let three = edit (λ cell. record cell { next = gone.next }) gone.previous two in
+        let four = edit (λ cell. record cell { previous = gone.previous }) gone.next three in
+        subst (Alike cells) (sym is) (alike_trans cells two four
+          (alike_trans cells one two (alike_edit (λ cell. record cell { previous = nowhere }) x cells (λ _. (refl, refl, refl))) (alike_edit (λ cell. record cell { next = nowhere }) x one (λ _. (refl, refl, refl))))
+          (alike_trans two three four (alike_edit (λ cell. record cell { next = gone.next }) gone.previous two (λ _. (refl, refl, refl))) (alike_edit (λ cell. record cell { previous = gone.previous }) gone.next three (λ _. (refl, refl, refl)))))
+
+-- What a call of `link` does to the tags of one slab.
+linked_tags : {T : Type 0} (tag x after : ℕ) (old mid new : SlabParts (slab-Entry T))
+    → (tag_at mid.entries x ≡ tag) × ((i : ℕ) → i ≢ x → SlabAlike old mid i) → cells new.entries ≡ joined nowhere x after (cells mid.entries)
+    → (tag_at new.entries x ≡ tag) × ((i : ℕ) → eqb x i ≡ false → tag_at new.entries i ≡ tag_at old.entries i)
+linked_tags {T} tag x after old mid new (here, others) links =
+    ( kept x ∙ here, λ i other. kept i ∙ (others i (λ is. absurd (grind ((eqb-eq-true_iff x i).1 (sym is), other)))).0 )
+  where
+    kept : (i : ℕ) → tag_at new.entries i ≡ tag_at mid.entries i
+    kept i = ap (λ cells. pick (λ cell. cell.tag) cells i) links ∙ ((joined_tags nowhere x after (cells mid.entries)).1 i).1
+
+unlinked_tags : {T : Type 0} (x : ℕ) (old mid new : SlabParts (slab-Entry T)) → cells mid.entries ≡ parted x (cells old.entries) → ((i : ℕ) → SlabAlike mid new i)
+    → (i : ℕ) → tag_at new.entries i ≡ tag_at old.entries i
+unlinked_tags x old mid new links kept i = (kept i).0 ∙ ap (λ cells. pick (λ cell. cell.tag) cells i) links ∙ ((parted_tags x (cells old.entries)).1 i).1
+
+each_side : (P : Bool → Type 0) → P false → P true → (is_over : Bool) → P is_over
+each_side P one two = λ is_over. elim is_over as P [ | false ↦ one | true ↦ two ]
+
+pub tables-impl-Tables-link_exact-returns-clause-tags {𝓁} : tables-impl-Tables-link_exact-returns-clause-tags-goal {𝓁}
+tables-impl-Tables-link_exact-returns-clause-tags known = λ at is.
+    let slot = known.in_ok-at.field-0 in
+    let self = known.args.self.old in
+    let tags = linked_tags known.args.tag slot.index _ self.exact known.borrow-insert.new known.borrow-join.new
+        (let links = known.insert-at.ensures.links slot known.in_ok-at.is in (links.0, links.1)) known.join.ensures.links in
+    let same : slot ≡ at = grind (is) in
+    subst (λ (at : slab-Slot _). Tags (types.series-SeriesId.Exact at) known.args.tag self known.args.self.new) same
+      (rw (known.end-self) (tags.0, λ is_over i. each_side (λ is_over. is_id (types.series-SeriesId.Exact slot) is_over i ≡ false → tag_at (cond is_over self.overflow known.borrow-join.new).entries i ≡ tag_at (side is_over self).entries i) (λ other. tags.1 i other) (λ _. refl) is_over))
+
+pub tables-impl-Tables-link_overflow-returns-clause-tags {𝓁} : tables-impl-Tables-link_overflow-returns-clause-tags-goal {𝓁}
+tables-impl-Tables-link_overflow-returns-clause-tags known = λ at is.
+    let slot = known.in_ok-at.field-0 in
+    let self = known.args.self.old in
+    let tags = linked_tags known.args.tag slot.index _ self.overflow known.borrow-insert.new known.borrow-join.new
+        (let links = known.insert-at.ensures.links slot known.in_ok-at.is in (links.0, links.1)) known.join.ensures.links in
+    let same : slot ≡ at = grind (is) in
+    subst (λ (at : slab-Slot _). Tags (types.series-SeriesId.Overflow at) known.args.tag self known.args.self.new) same
+      (rw (known.end-self) (tags.0, λ is_over i. each_side (λ is_over. is_id (types.series-SeriesId.Overflow slot) is_over i ≡ false → tag_at (cond is_over known.borrow-join.new self.exact).entries i ≡ tag_at (side is_over self).entries i) (λ _. refl) (λ other. tags.1 i other) is_over))
+
+pub tables-impl-Tables-unlink_exact-returns-in_err-series-clause-tags {𝓁} : tables-impl-Tables-unlink_exact-returns-in_err-series-clause-tags-goal {𝓁}
+tables-impl-Tables-unlink_exact-returns-in_err-series-clause-tags known = rw (known.end-self) (λ is_over i. each_side (λ is_over. tag_at (cond is_over known.args.self.old.overflow known.borrow-remove.new).entries i ≡ tag_at (side is_over known.args.self.old).entries i) (unlinked_tags known.args.at.index known.args.self.old.exact known.borrow-part.new known.borrow-remove.new known.part-next.ensures.links known.remove-series.ensures.links i) (refl) is_over)
+
+pub tables-impl-Tables-unlink_exact-returns-clause-tags {𝓁} : tables-impl-Tables-unlink_exact-returns-clause-tags-goal {𝓁}
+tables-impl-Tables-unlink_exact-returns-clause-tags known = rw (known.end-self) (λ is_over i. each_side (λ is_over. tag_at (cond is_over known.args.self.old.overflow known.borrow-remove.new).entries i ≡ tag_at (side is_over known.args.self.old).entries i) (unlinked_tags known.args.at.index known.args.self.old.exact known.borrow-part.new known.borrow-remove.new known.part-next.ensures.links known.remove-series.ensures.links i) (refl) is_over)
+
+pub tables-impl-Tables-unlink_overflow-returns-in_err-series-clause-tags {𝓁} : tables-impl-Tables-unlink_overflow-returns-in_err-series-clause-tags-goal {𝓁}
+tables-impl-Tables-unlink_overflow-returns-in_err-series-clause-tags known = rw (known.end-self) (λ is_over i. each_side (λ is_over. tag_at (cond is_over known.borrow-remove.new known.args.self.old.exact).entries i ≡ tag_at (side is_over known.args.self.old).entries i) (refl) (unlinked_tags known.args.at.index known.args.self.old.overflow known.borrow-part.new known.borrow-remove.new known.part-next.ensures.links known.remove-series.ensures.links i) is_over)
+
+pub tables-impl-Tables-unlink_overflow-returns-clause-tags {𝓁} : tables-impl-Tables-unlink_overflow-returns-clause-tags-goal {𝓁}
+tables-impl-Tables-unlink_overflow-returns-clause-tags known = rw (known.end-self) (λ is_over i. each_side (λ is_over. tag_at (cond is_over known.borrow-remove.new known.args.self.old.exact).entries i ≡ tag_at (side is_over known.args.self.old).entries i) (refl) (unlinked_tags known.args.at.index known.args.self.old.overflow known.borrow-part.new known.borrow-remove.new known.part-next.ensures.links known.remove-series.ensures.links i) is_over)
+
+-- ---- A new series
+
+-- All that the caller asked for is there, so this is what the series tells.
+pub told_made : (prefixes : Prefixes) (mid pool : Pool) (series : Series) (identity : types.identity-Identity) → scope_at prefixes series.node.index ≡ Some identity.scope.now
+    → text_at mid series.name.field-0 ≡ Some identity.name.now → Kept mid pool → 0 < refs_at mid series.name.field-0 → 0 < refs_at pool series.name.field-0
+    → tell_labels pool series.labels ≡ want identity.plan.now (stamped identity.labels.peer.now identity.labels.verified.now) → series.kind ≡ identity.kind → series.class ≡ identity.class
+    → tell prefixes pool series ≡ asked identity
+told_made prefixes mid pool series identity scope name kept some some-2 labels kind class =
+    let name-2 : text_at pool series.name.field-0 ≡ Some identity.name.now = kept series.name.field-0 some some-2 ∙ name in
+    grind only (scope, name-2, labels, kind, class)
+
+tag_here : (id : series-SeriesId) (is_over : Bool) (i : ℕ) (tables : Tables) → is_id id is_over i ≡ true → (tag_at (side is_over tables).entries i ≡ tag_of id tables) × (over id ≡ is_over)
+tag_here (types.series-SeriesId.Exact slot) false i tables is = (ap (tag_at tables.exact.entries) (sym ((eqb-eq-true_iff slot.index i).0 is)), refl)
+tag_here (types.series-SeriesId.Exact slot) true i tables is = absurd (grind (is))
+tag_here (types.series-SeriesId.Overflow slot) true i tables is = (ap (tag_at tables.overflow.entries) (sym ((eqb-eq-true_iff slot.index i).0 is)), refl)
+tag_here (types.series-SeriesId.Overflow slot) false i tables is = absurd (grind (is))
+
+-- It is filed where `link` put it.
+pub filed_made : (id : series-SeriesId) (series now : Series) (tag : ℕ) (old new : Tables) (pool pool-2 : Pool) (seeds : seed-SeededState) → now ≡ series → Sets id (Some now) old new → Tags id tag old new
+    → Homes old new → Kept pool pool-2 → Backed old.exact old.overflow pool → Backed new.exact new.overflow pool-2 → tag ≡ series_tag seeds (tell new.prefixes pool-2 series)
+    → over id ≡ is_folded series.class → Filed old pool seeds → Filed new pool-2 seeds
+filed_made id series now tag old new pool pool-2 seeds same sets tags homes kept backed backed-2 filed_as class =
+    filed_sets id (Some now) old new pool pool-2 seeds sets homes kept backed backed-2 tags.1 (λ is_over i other here is.
+      let one : series ≡ other = sym same ∙ some_same now other is in
+      let (at, class-2) = tag_here id is_over i new here in
+      subst (Files new pool-2 seeds is_over i) one (at ∙ tags.0 ∙ filed_as, sym class ∙ class-2))
+
+pub found_set : (id : series-SeriesId) (now : Option Series) (old new : Tables) → Sets id now old new → found_at id new ≡ now
+found_set (types.series-SeriesId.Exact slot) now old new sets = sets.1 false slot.index ∙ ap (λ b. cond b now (cell false slot.index old)) ((eqb-eq-true_iff slot.index slot.index).1 refl)
+found_set (types.series-SeriesId.Overflow slot) now old new sets = sets.1 true slot.index ∙ ap (λ b. cond b now (cell true slot.index old)) ((eqb-eq-true_iff slot.index slot.index).1 refl)

@@ -5,6 +5,7 @@
 //! ends the caller keeps, such as the series of a prefix.
 
 ghost { from native.Bool use leb };
+ghost { from native.List use get_elem? };
 
 use std::marker::{Model, PhantomData};
 
@@ -52,6 +53,7 @@ pub struct Slab<K, T> {
     of: PhantomData<K>,
     ghost fits: { length entries ≤ capacity },
     ghost counts: { len ≤ capacity },
+    ghost linked: { specs.links.Linked heads (specs.slab.cells entries) capacity len free oldest newest },
 }
 
 /// A contract sees every link and slot, and that the slab never has more than its capacity.
@@ -64,8 +66,12 @@ impl<K, T> Model for Slab<K, T> {
     ghost facts = { λ slab. (length slab.entries ≤ slab.capacity) × (slab.len ≤ slab.capacity) };
 }
 
-fn slot<K>(index: u32) -> Option<Slot<K>> { if index == NONE { None } else { Some(Slot::at(index)) } }
-fn place<K>(slot: Option<Slot<K>>) -> u32 { match slot { Some(slot) => slot.index, None => NONE } }
+fn slot<K>(index: u32) -> Option<Slot<K>>
+    ensures { elim result [ Some slot ↦ slot.index | None ↦ 4294967295 ] ≡ index }
+{ if index == NONE { None } else { Some(Slot::at(index)) } }
+fn place<K>(slot: Option<Slot<K>>) -> u32
+    ensures { result ≡ elim slot [ Some slot ↦ slot.index | None ↦ 4294967295 ] }
+{ match slot { Some(slot) => slot.index, None => NONE } }
 
 fn set_chain<T>(entries: &mut Vec<Entry<T>>, at: u32, chain: u32)
     ensures { entries.new ≡ specs.slab.edit (λ (entry : types.slab-Entry T). record entry { chain = chain }) at entries.old }
@@ -90,6 +96,7 @@ fn set_previous<T>(entries: &mut Vec<Entry<T>>, at: u32, previous: u32)
 /// Takes a slot out of the hash chain that starts here, by linking the one before it to the one after.
 fn unchain<T>(entries: &mut Vec<Entry<T>>, start: u32, index: u32, next: u32)
     ensures { specs.slab.Kept entries.old entries.new }
+    ensures links { specs.slab.cells entries.new ≡ specs.links.unchained (length entries.old) start index next (specs.slab.cells entries.old) }
 {
     let mut at = start;
     for _ in 0..entries.len() {
@@ -100,25 +107,29 @@ fn unchain<T>(entries: &mut Vec<Entry<T>>, start: u32, index: u32, next: u32)
     }
 }
 
-/// Puts a value in a free slot, and gives the next free one. A slot that has a value keeps it.
-fn fill<T: Drop>(entries: &mut Vec<Entry<T>>, index: u32, tag: u64, chain: u32, value: T) -> Option<u32>
+/// Puts a value in a free slot, and gives the next free one. A slot that has a value keeps it, and the caller has this one back.
+fn fill<T: Drop>(entries: &mut Vec<Entry<T>>, index: u32, tag: u64, chain: u32, value: T) -> Result<u32, Option<T>>
     ensures {
         elim result [
-          | None ↦ entries.new ≡ entries.old
-          | Some _ ↦ (specs.slab.at entries.old index ≡ None) × specs.slab.Put index (Some value) entries.old entries.new
+          | Err back ↦ (entries.new ≡ entries.old) × (back ≡ Some value)
+          | Ok _ ↦ (specs.slab.at entries.old index ≡ None) × specs.slab.Put index (Some value) entries.old entries.new
               × (length entries.new ≡ length entries.old)
         ]
     }
+    ensures links {
+        (next : _) → result ≡ Ok next → (next ≡ specs.links.pick (λ cell. cell.chain) (specs.slab.cells entries.old) index)
+          × (specs.slab.cells entries.new ≡ specs.slab.edit (specs.links.filled tag chain) index (specs.slab.cells entries.old))
+    }
 {
-    let entry = entries.get_mut(index as usize)?;
-    if entry.value.is_some() { return None; }
+    let Some(entry) = entries.get_mut(index as usize) else { return Err(Some(value)); };
+    if entry.value.is_some() { return Err(Some(value)); }
     let next = entry.chain;
     entry.tag = tag;
     entry.chain = chain;
     entry.next = NONE;
     entry.previous = NONE;
     entry.value = Some(value);
-    Some(next)
+    Ok(next)
 }
 
 /// Takes the value out of a slot, with its tag and the next slot of its hash chain. No key finds the slot from then on.
@@ -130,11 +141,52 @@ fn empty<T>(entries: &mut Vec<Entry<T>>, index: u32) -> Option<(T, u64, u32)>
               × (length entries.new ≡ length entries.old)
         ]
     }
+    ensures links {
+        (taken : _) → result ≡ Some taken → (taken.1 ≡ specs.links.pick (λ cell. cell.tag) (specs.slab.cells entries.old) index)
+          × (taken.2 ≡ specs.links.pick (λ cell. cell.chain) (specs.slab.cells entries.old) index)
+          × (specs.slab.cells entries.new ≡ specs.slab.edit (λ cell. record cell { used = false }) index (specs.slab.cells entries.old))
+    }
 {
     let entry = entries.get_mut(index as usize)?;
     let value = entry.value.take()?;
     entry.generation = entry.generation.wrapping_add(1);
     Some((value, entry.tag, entry.chain))
+}
+
+/// The hash head of a tag.
+fn head(heads: &Vec<u32>, tag: u64) -> usize
+    ensures { 0 < length heads.now → result ≡ tag % length heads.now }
+{ tag.checked_rem(heads.len() as u64).unwrap_or(0) as usize }
+
+/// Links the slot in as the newest.
+fn link<T>(entries: &mut Vec<Entry<T>>, oldest: &mut u32, newest: &mut u32, index: u32)
+    ensures { entries.new ≡ specs.slab.put_last index newest.old entries.old }
+    ensures ends { (newest.new ≡ index) × (oldest.new ≡ specs.slab.shift 4294967295 index oldest.old) }
+{
+    set_older(entries, index, *newest);
+    set_newer(entries, index, NONE);
+    set_newer(entries, *newest, index);
+    if *oldest == NONE { *oldest = index; }
+    *newest = index;
+}
+
+/// Takes the slot out of the order of use.
+fn unlink<T>(entries: &mut Vec<Entry<T>>, oldest: &mut u32, newest: &mut u32, index: u32)
+    ensures {
+        elim (get_elem? entries.old index) [
+          | None ↦ (entries.new ≡ entries.old) × (oldest.new ≡ oldest.old) × (newest.new ≡ newest.old)
+          | Some entry ↦ (entries.new ≡ specs.slab.passed_by entry entries.old) × (oldest.new ≡ specs.slab.shift index entry.newer oldest.old)
+              × (newest.new ≡ specs.slab.shift index entry.older newest.old)
+        ]
+    }
+{
+    let Some(entry) = entries.get(index as usize) else { return; };
+    let older = entry.older;
+    let newer = entry.newer;
+    set_newer(entries, older, newer);
+    set_older(entries, newer, older);
+    if *oldest == index { *oldest = newer; }
+    if *newest == index { *newest = older; }
 }
 
 impl<K, T> Slab<K, T> {
@@ -163,9 +215,9 @@ impl<K, T> Slab<K, T> {
         ensures { result ≡ leb self.now.capacity self.now.len }
     { self.len >= self.capacity }
 
-    fn head(&self, tag: u64) -> usize { tag.checked_rem(self.heads.len() as u64).unwrap_or(0) as usize }
-
-    fn matching(&self, from: u32, tag: u64) -> Option<Slot<K>> {
+    fn matching(&self, from: u32, tag: u64) -> Option<Slot<K>>
+        ensures { elim result [ Some slot ↦ Some slot.index | None ↦ None ] ≡ specs.links.search (specs.slab.cells self.now.entries) self.now.capacity tag from }
+    {
         let mut at = from;
         for _ in 0..self.capacity {
             let entry = self.entries.get(at as usize)?;
@@ -176,8 +228,23 @@ impl<K, T> Slab<K, T> {
     }
 
     /// The first slot with this tag. The caller compares the identity, and asks `after` for the next one.
-    pub fn first(&self, tag: u64) -> Option<Slot<K>> { self.matching(*self.heads.get(self.head(tag))?, tag) }
-    pub fn after(&self, slot: Slot<K>, tag: u64) -> Option<Slot<K>> { self.matching(self.entries.get(slot.index as usize)?.chain, tag) }
+    pub fn first(&self, tag: u64) -> Option<Slot<K>>
+        ensures all { (i : ℕ) → specs.slab.Under self.now tag i → specs.slab.Left self.now (elim result [ Some slot ↦ Some slot.index | None ↦ None ]) i }
+        ensures found { (slot : _) → result ≡ Some slot → specs.slab.Under self.now tag slot.index × (specs.slab.to_go self.now (Some slot.index) ≤ self.now.len) }
+        ensures ends { (i : ℕ) → specs.slab.Under self.now tag i → 0 < specs.slab.to_go self.now (Some i) }
+    { self.matching(*self.heads.get(head(&self.heads, tag))?, tag) }
+
+    /// The next slot with the tag after one that has it. Together with `first` it finds all of them, each once.
+    pub fn after(&self, slot: Slot<K>, tag: u64) -> Option<Slot<K>>
+        ensures all {
+            specs.slab.Under self.now tag slot.index → (i : ℕ) → specs.slab.Under self.now tag i → specs.slab.Left self.now (Some slot.index) i
+              → (i ≡ slot.index) ⊎ specs.slab.Left self.now (elim result [ Some slot ↦ Some slot.index | None ↦ None ]) i
+        }
+        ensures found {
+            specs.slab.Under self.now tag slot.index → (next : _) → result ≡ Some next → specs.slab.Under self.now tag next.index
+              × (specs.slab.to_go self.now (Some next.index) < specs.slab.to_go self.now (Some slot.index))
+        }
+    { self.matching(self.entries.get(slot.index as usize)?.chain, tag) }
 
     pub fn get(&self, slot: Slot<K>) -> Option<&T>
         ensures { specs.slab.at self.now.entries slot.index ≡ elim result [ Some value ↦ Some value.now | None ↦ None ] }
@@ -187,10 +254,15 @@ impl<K, T> Slab<K, T> {
         ensures updates { specs.slab.Put slot.index (elim result [ Some value ↦ Some value.new | None ↦ None ]) self.old.entries self.new.entries }
         ensures rest { self.new ≡ record self.old { entries = self.new.entries } }
         ensures slots { length self.new.entries ≡ length self.old.entries }
+        ensures links { specs.slab.cells self.new.entries ≡ specs.slab.cells self.old.entries }
     { self.entries.get_mut(slot.index as usize)?.value.as_mut() }
-    pub fn tag(&self, slot: Slot<K>) -> Option<u64> { Some(self.entries.get(slot.index as usize)?.tag) }
+    pub fn tag(&self, slot: Slot<K>) -> Option<u64>
+        ensures { elim result [ Some tag ↦ tag ≡ specs.slab.tag_at self.now.entries slot.index | None ↦ specs.slab.at self.now.entries slot.index ≡ None ] }
+    { Some(self.entries.get(slot.index as usize)?.tag) }
 
-    pub fn oldest(&self) -> Option<Slot<K>> { slot(self.oldest) }
+    pub fn oldest(&self) -> Option<Slot<K>>
+        ensures { elim result [ Some slot ↦ slot.index | None ↦ 4294967295 ] ≡ self.now.oldest }
+    { slot(self.oldest) }
     pub fn newer(&self, at: Slot<K>) -> Option<Slot<K>> { slot(self.entries.get(at.index as usize)?.newer) }
 
     /// A name for what is in the slot now. It finds nothing once the slot has another value.
@@ -217,11 +289,14 @@ impl<K, T> Slab<K, T> {
     }
 
     /// The next one in the caller's list.
-    pub fn next(&self, at: Slot<K>) -> Option<Slot<K>> { slot(self.entries.get(at.index as usize)?.next) }
+    pub fn next(&self, at: Slot<K>) -> Option<Slot<K>>
+        ensures { elim result [ Some slot ↦ slot.index | None ↦ 4294967295 ] ≡ specs.slab.next_at self.now.entries at.index }
+    { slot(self.entries.get(at.index as usize)?.next) }
 
     /// Puts the slot between two neighbors of the caller's list, or at an end of it.
     pub fn join(&mut self, previous: Option<Slot<K>>, at: Slot<K>, next: Option<Slot<K>>)
         ensures { specs.slab.Relinked self.old self.new }
+        ensures links { specs.slab.cells self.new.entries ≡ specs.links.joined (elim previous [ Some slot ↦ slot.index | None ↦ 4294967295 ]) at.index (elim next [ Some slot ↦ slot.index | None ↦ 4294967295 ]) (specs.slab.cells self.old.entries) }
     {
         let (previous, next) = (place(previous), place(next));
         set_previous(&mut self.entries, at.index, previous);
@@ -233,6 +308,11 @@ impl<K, T> Slab<K, T> {
     /// Takes the slot out of the caller's list, and gives its neighbors.
     pub fn part(&mut self, at: Slot<K>) -> (Option<Slot<K>>, Option<Slot<K>>)
         ensures { specs.slab.Relinked self.old self.new }
+        ensures links { specs.slab.cells self.new.entries ≡ specs.links.parted at.index (specs.slab.cells self.old.entries) }
+        ensures around {
+            (elim result.0 [ Some slot ↦ slot.index | None ↦ 4294967295 ] ≡ specs.slab.previous_at self.old.entries at.index)
+              × (elim result.1 [ Some slot ↦ slot.index | None ↦ 4294967295 ] ≡ specs.slab.next_at self.old.entries at.index)
+        }
     {
         let Some(entry) = self.entries.get(at.index as usize) else { return (None, None); };
         let (previous, next) = (entry.previous, entry.next);
@@ -243,70 +323,54 @@ impl<K, T> Slab<K, T> {
         (slot(previous), slot(next))
     }
 
-    /// Links the slot in as the newest.
-    fn link(&mut self, index: u32)
-        ensures { specs.slab.Relinked self.old self.new }
-    {
-        let newest = self.newest;
-        set_older(&mut self.entries, index, newest);
-        set_newer(&mut self.entries, index, NONE);
-        set_newer(&mut self.entries, newest, index);
-        if self.oldest == NONE { self.oldest = index; }
-        self.newest = index;
-    }
-
-    fn unlink(&mut self, index: u32)
-        ensures { specs.slab.Relinked self.old self.new }
-    {
-        let Some(entry) = self.entries.get(index as usize) else { return; };
-        let older = entry.older;
-        let newer = entry.newer;
-        set_newer(&mut self.entries, older, newer);
-        set_older(&mut self.entries, newer, older);
-        if self.oldest == index { self.oldest = newer; }
-        if self.newest == index { self.newest = older; }
-    }
-
     pub fn touch(&mut self, slot: Slot<K>)
         ensures { specs.slab.Relinked self.old self.new }
+        ensures links { (i : ℕ) → specs.slab.Alike self.old self.new i }
     {
         if self.newest == slot.index || self.get(slot).is_none() { return; }
-        self.unlink(slot.index);
-        self.link(slot.index);
+        unlink(&mut self.entries, &mut self.oldest, &mut self.newest, slot.index);
+        link(&mut self.entries, &mut self.oldest, &mut self.newest, slot.index);
     }
 
-    /// Takes a free slot as the newest. Without one the value is dropped. The last slot that was freed goes first, so
+    /// Takes a free slot as the newest. Without one the caller has the value back. The last slot that was freed goes first, so
     /// undoing insertions from the newest on leaves the next ones the same slots.
-    pub fn insert(&mut self, tag: u64, value: T) -> Option<Slot<K>> where T: Drop
-        ensures { elim result [ None ↦ self.new ≡ self.old | Some slot ↦ specs.slab.Takes slot.index value self.old self.new ] }
+    pub fn insert(&mut self, tag: u64, value: T) -> Result<Slot<K>, Option<T>> where T: Drop
+        ensures { elim result [ Err back ↦ (self.new ≡ self.old) × (back ≡ Some value) | Ok slot ↦ specs.slab.Takes slot.index value self.old self.new ] }
+        ensures links {
+            (slot : _) → result ≡ Ok slot → (specs.slab.tag_at self.new.entries slot.index ≡ tag) × ((i : ℕ) → i ≢ slot.index → specs.slab.Alike self.old self.new i)
+              × (specs.slab.next_at self.new.entries slot.index ≡ 4294967295) × (specs.slab.previous_at self.new.entries slot.index ≡ 4294967295)
+        }
+        ensures slots { length self.new.entries ≤ self.new.capacity }
     {
-        if self.is_full() { return None; }
-        let head = self.head(tag);
-        let chain = *self.heads.get(head)?;
+        if self.is_full() { return Err(Some(value)); }
+        let head = head(&self.heads, tag);
+        let Some(&chain) = self.heads.get(head) else { return Err(Some(value)); };
         let index = if self.free != NONE {
             let index = self.free;
             self.free = fill(&mut self.entries, index, tag, chain, value)?;
             index
         } else {
-            let index = u32::try_from(self.entries.len()).ok()?;
-            if index >= self.capacity { return None; }
+            let Ok(index) = u32::try_from(self.entries.len()) else { return Err(Some(value)); };
+            if index >= self.capacity { return Err(Some(value)); }
             let entry = Entry { tag, generation: 0, chain, older: NONE, newer: NONE, next: NONE, previous: NONE, value: Some(value) };
-            self.entries.try_push(entry).ok()?;
+            if let Err(entry) = self.entries.try_push(entry) { return Err(entry.value); }
             index
         };
         if let Some(first) = self.heads.get_mut(head) { *first = index; }
         self.len = self.len.saturating_add(1);
-        self.link(index);
-        Some(Slot::at(index))
+        link(&mut self.entries, &mut self.oldest, &mut self.newest, index);
+        Ok(Slot::at(index))
     }
 
     pub fn remove(&mut self, slot: Slot<K>) -> Option<T> where T: Drop
         ensures { elim result [ None ↦ (self.new ≡ self.old) × (specs.slab.at self.old.entries slot.index ≡ None) | Some value ↦ specs.slab.Gives slot.index value self.old self.new ] }
+        ensures links { (i : ℕ) → specs.slab.Alike self.old self.new i }
+        ensures slots { length self.new.entries ≤ self.new.capacity }
     {
         let index = slot.index;
         let (value, tag, chain) = empty(&mut self.entries, index)?;
-        self.unlink(index);
-        let head = self.head(tag);
+        unlink(&mut self.entries, &mut self.oldest, &mut self.newest, index);
+        let head = head(&self.heads, tag);
         let at = self.heads.get(head).copied().unwrap_or(NONE);
         if at == index {
             if let Some(first) = self.heads.get_mut(head) { *first = chain; }

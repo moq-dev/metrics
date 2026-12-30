@@ -42,7 +42,7 @@ function answer(decoded) {
 	const frames = range(Decoded.batch_count(decoded)).map((at) => {
 		const { tag, fields } = types.Result_Vec_u8_metrics_prom_auth_PromError.split(own.encode_batch(decoded, at));
 		assert.equal(tag, "Ok");
-		return hex(types.Vec.split(fields._0));
+		return hex(types.Vec_u8.split(fields._0));
 	});
 	const losses = `invalid=${drops.invalid_value} negative=${drops.negative_counter} time=${drops.timestamp} unsupported=${drops.unsupported}`;
 	return `${losses} labels=${drops.labels} starts=${Decoded.starts_discarded(decoded)}${scopes.join("")}|${frames.join(",")}`;

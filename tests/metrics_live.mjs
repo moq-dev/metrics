@@ -69,7 +69,7 @@ api.arena(() => {
 	for (let id = inner(own.Engine.next_due(engine, viewOf(null))); id !== null; id = inner(own.Engine.next_due(engine, viewOf(id)))) due.push(id);
 	assert.equal(due.length, 2);
 
-	const frameOf = (id) => ok(own.Frame.decode(api.copy(types.Vec.split(ok(own.Engine.frame(engine, api.duplicate(id)))))));
+	const frameOf = (id) => ok(own.Frame.decode(api.copy(types.Vec_u8.split(ok(own.Engine.frame(engine, api.duplicate(id)))))));
 	const metaOf = (frame) => own.Meta.split(own.Frame.meta(frame)).fields;
 	const rows = (frame) => Array.from({ length: own.Frame.row_count(frame) }, (_, row) =>
 		[text(own.Frame.row_key(frame, row, 0)), core.Finite.get(inner(own.Frame.row_value(frame, row)))]);

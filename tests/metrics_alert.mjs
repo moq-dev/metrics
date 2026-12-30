@@ -64,16 +64,16 @@ api.arena(() => {
   const value = option("metrics_core_number_Finite", core.Finite.from_bits(0x4028000000000000n));
   const series = alert.EvaluatedSeries.new(7n, types.Option_metrics_core_number_Finite.make("Some", {_0: value}), quality, false);
   const first = types.Result_Vec_metrics_alert_eval_AlertEvent_metrics_alert_eval_AlertError.split(
-    alert.Evaluator.tick(evaluator, 0n, types.Slice.make([series])));
+    alert.Evaluator.tick(evaluator, 0n, types.Slice_metrics_alert_eval_EvaluatedSeries.make([series])));
   assert.equal(first.tag, "Ok");
   first.fields._0[Symbol.dispose]();
   const quality2 = core.DataQuality.exact();
   const value2 = option("metrics_core_number_Finite", core.Finite.from_bits(0x4028000000000000n));
   const series2 = alert.EvaluatedSeries.new(7n, types.Option_metrics_core_number_Finite.make("Some", {_0: value2}), quality2, false);
   const events = types.Result_Vec_metrics_alert_eval_AlertEvent_metrics_alert_eval_AlertError.split(
-    alert.Evaluator.tick(evaluator, 1000n, types.Slice.make([series2])));
+    alert.Evaluator.tick(evaluator, 1000n, types.Slice_metrics_alert_eval_EvaluatedSeries.make([series2])));
   assert.equal(events.tag, "Ok");
-  assert.equal(types.Vec.split(events.fields._0).length, 1);
+  assert.equal(types.Vec_metrics_alert_eval_AlertEvent.split(events.fields._0).length, 1);
 });
 
 const { metrics_alert: own, metrics_core: core, types } = api;
@@ -128,7 +128,7 @@ replay(api, "metrics_alert", {
           return own.EvaluatedSeries.new(fingerprint, some("metrics_core_number_Finite", value === null ? null : finite(value)),
             quality, (flags & 4) !== 0);
         });
-        got = own.Evaluator.tick_owned(evaluator, now, types.Slice.make(series), isSet);
+        got = own.Evaluator.tick_owned(evaluator, now, types.Slice_metrics_alert_eval_EvaluatedSeries.make(series), isSet);
       } else if (code % 4 === 2) {
         got = own.Evaluator.replay_firing(evaluator, now, some("u64", isSet ? (now === 0n ? 0n : now - 1n) : null));
       } else {
@@ -146,7 +146,7 @@ replay(api, "metrics_alert", {
         continue;
       }
       const events = result("Vec_metrics_alert_eval_AlertEvent", alertError, got).ok;
-      for (const event of types.Vec.split(events)) answer += eventText(event);
+      for (const event of types.Vec_metrics_alert_eval_AlertEvent.split(events)) answer += eventText(event);
     }
     answer += `${own.Evaluator.active_count(evaluator)} ${own.Evaluator.shed_count(evaluator)}`;
     for (let fingerprint = 0n; fingerprint < 6n; fingerprint++) {

@@ -33,21 +33,21 @@ function query(api) {
 		scope,
 		encode: (text) => {
 			const vec = result("Vec_u8", own.encode_plan(parse(text)));
-			return Buffer.from(types.Vec.split(vec));
+			return Buffer.from(types.Vec_u8.split(vec));
 		},
 		decodeEncode: (track, g) => {
 			const plan = result("metrics_query_ast_AuthorizedPlan", own.decode_track_binding(lend(track), g));
 			const vec = result("Vec_u8", own.authorized_encode(plan));
-			return Buffer.from(types.Vec.split(vec));
+			return Buffer.from(types.Vec_u8.split(vec));
 		},
 		canonical: (bytes, g) => {
 			const vec = result("Vec_u8", own.canonical_round_trip_binding(api.copy(bytes), g));
-			return Buffer.from(types.Vec.split(vec));
+			return Buffer.from(types.Vec_u8.split(vec));
 		},
 		authorized,
 		authorizedEncode: (plan) => {
 			const vec = result("Vec_u8", own.authorized_encode(plan));
-			return Buffer.from(types.Vec.split(vec));
+			return Buffer.from(types.Vec_u8.split(vec));
 		},
 		authorizedName: (plan) => {
 			const value = result("String", own.authorized_name(plan));
@@ -125,7 +125,7 @@ const attempt = (type, value, then) => {
 	const { tag, fields } = types[`Result_${type}_metrics_query_ast_QueryError`].split(value);
 	return tag === "Ok" ? then(fields._0) : own.QueryError.split(fields._0).tag;
 };
-const bytes = (value) => attempt("Vec_u8", value, (it) => hex(types.Vec.split(it)));
+const bytes = (value) => attempt("Vec_u8", value, (it) => hex(types.Vec_u8.split(it)));
 const authorized = (value) => attempt("metrics_query_ast_AuthorizedPlan", value, (plan) => bytes(own.authorized_encode(plan)));
 const cdn = () => query(api).grant("cdn/p1");
 replay(api, "metrics_query", {

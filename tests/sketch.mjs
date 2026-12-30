@@ -134,7 +134,7 @@ api.arena(() => {
 	const imported = (offset, count = 1n, sum = 0, pair = null) => {
 		const optional = types.Option_metrics_sketch_exp_Bounds;
 		return H.from_runs(scaleOf(0), capacity(160), threshold(0), 0n,
-			types.Slice.make(count === 0n ? [] : [BucketRun.make({offset, count})]), types.Slice.make([]),
+			types.Slice_metrics_sketch_exp_BucketRun.make(count === 0n ? [] : [BucketRun.make({offset, count})]), types.Slice_metrics_sketch_exp_BucketRun.make([]),
 			count, finite(sum), pair === null ? optional.make("None", {}) : optional.make("Some", {_0: pair}));
 	};
 	bounds(2, 1, "InvalidBounds");

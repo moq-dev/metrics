@@ -38,9 +38,9 @@ function dump(result) {
 		for (let index = 0; index < Export.batch_count(it); index++) {
 			const { tag, fields } = types.Result_Vec_u8_metrics_wire_model_WireError.split(Export.encode_batch(it, index));
 			assert.equal(tag, "Ok");
-			lines.push(hex(types.Vec.split(fields._0)));
+			lines.push(hex(types.Vec_u8.split(fields._0)));
 		}
-		lines.push(attempt("Vec_u8", Export.protobuf_response(it), (bytes) => hex(types.Vec.split(bytes))));
+		lines.push(attempt("Vec_u8", Export.protobuf_response(it), (bytes) => hex(types.Vec_u8.split(bytes))));
 		lines.push(attempt("String", Export.json_response(it), (value) => types.String.split(value)));
 		return lines.join("\n");
 	});

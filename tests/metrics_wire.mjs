@@ -73,7 +73,7 @@ function wire(api) {
 				assert.equal(tag, "Ok");
 				return fields._0;
 			};
-			const slice = (runs) => types.Slice.make(runs.map(([offset, count]) => BucketRun.make({ offset, count })));
+			const slice = (runs) => types.Slice_metrics_sketch_exp_BucketRun.make(runs.map(([offset, count]) => BucketRun.make({ offset, count })));
 			const total = [...positive, ...negative].reduce((n, [, count]) => n + count, zeros);
 			const bounds = extrema === null ? null : ok("exp_Bounds", Bounds.new(...extrema.map(w.finite)));
 			const made = ExpHistogram.from_runs(ok("mapping_Scale", Scale.new(scale)), ok("mapping_BucketLimit", BucketLimit.new(cap)),
@@ -116,7 +116,7 @@ function wire(api) {
 		pushEvent: (batch, event) => result("unit", own.Batch.push_event(batch, event)),
 		encode: (batch) => {
 			const bytes = result("Vec_u8", own.Batch.encode(batch));
-			return "error" in bytes ? bytes : types.Vec.split(bytes);
+			return "error" in bytes ? bytes : types.Vec_u8.split(bytes);
 		},
 		decode: (bytes) => result("metrics_wire_batch_Batch", call(own.Batch.decode, bytes)),
 		recorded: (name, bytes) => call(own[name], bytes),

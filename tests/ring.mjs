@@ -164,7 +164,7 @@ test("series, overflow, histograms and changes", () => {
 	const histogram = sketched("exp_ExpHistogram", sketch.ExpHistogram.from_runs(
 		sketched("mapping_Scale", sketch.Scale.new(2)), sketched("mapping_BucketLimit", sketch.BucketLimit.new(160)),
 		option("metrics_core_number_NonNegativeFinite", core.NonNegativeFinite.new(0)), 1n,
-		types.Slice.make([sketch.BucketRun.make({ offset: -3, count: 5n })]), types.Slice.make([]),
+		types.Slice_metrics_sketch_exp_BucketRun.make([sketch.BucketRun.make({ offset: -3, count: 5n })]), types.Slice_metrics_sketch_exp_BucketRun.make([]),
 		6n, option("metrics_core_number_Finite", core.Finite.new(4)), some("metrics_sketch_exp_Bounds", null)));
 	assert.equal(send(1n, "cdn/a", "bytes", delta(), integer(3n)), "Committed 1 0 0 0 0");
 	assert.equal(send(1n, "cdn/a", "bytes", delta(), integer(3n)), "Duplicate");

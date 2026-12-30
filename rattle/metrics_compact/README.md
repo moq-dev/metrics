@@ -76,4 +76,4 @@ A merge holds one page of each input, the output, and all of its events. `Limits
 
 ## Checks
 
-`just prove` checks the committed MIR hashes on Linux. `just test-compact` runs the Rust and wasm32 contract tests.
+`just prove` checks the committed MIR hashes on Linux. `just test-crate metrics_compact metrics_compact --include-tests` runs the Rust and wasm32 contract tests.

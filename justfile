@@ -60,20 +60,6 @@ ci *args:
     quest check
     quest test --tier gate "$@"
 
-# Test the bounded alert evaluator through native Rust and wasm32.
-
-# Run the alert evaluator's native and wasm32 contract suites.
-test-alert:
-    just test-crate metrics_alert metrics_alert --include-tests
-
-# Run the immutable block codec contract suite on native Rust and wasm32.
-test-block:
-    just test-crate metrics_block metrics_block --include-tests
-
-# Run the compaction contract suite on native Rust and wasm32.
-test-compact:
-    just test-crate metrics_compact metrics_compact --include-tests
-
 # Measure bytes per sample and scan speed of blocks, compressed with zstd.
 bench-block:
     #!/usr/bin/env bash

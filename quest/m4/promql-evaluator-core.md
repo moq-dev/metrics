@@ -17,7 +17,7 @@ Non-goals: 100% obscure PromQL/MetricsQL parity beyond standard operational prim
   - Evaluate instant and range queries purely over supplied series slices (counters with `Option<start_ms>` reset handling, gauges, staleness gaps, and native sparse `metrics_sketch::ExpHistogram` for `histogram_quantile`).
   - Because `metrics_promql` runs on the native Linux server (not `wasm32`), use Rattle's proved 0.5-ULP **`f64::*_nearest` / `*_almost_nearest`** elementary functions (`ln_nearest`, `exp_nearest`, `log2_nearest`, `log10_nearest`, `powf_almost_nearest`) for PromQL math functions so results are bit-identical across x86-64/ARM64/Rust, and use `CallsEnd`/`CallsNeverPanic` on PromQL operator dispatch tables.
 - **Proofs & verification:**
-  - Prove `#![never_panics]`, `#![total]`, fail-closed `("", no_more)` default in `specs/Allows.antt` (naming only allocating/dropping paths under `fallible_allocations`, matching `/quest/m1/mechanical-proof-and-hygiene-gate.md`), and bounded AST/NFA resource ceilings in Rattle. Pin any differential-oracle CLI tools (such as `prometheus.cli`) in `flake.nix` rather than `justfile`.
+  - Prove `#![never_panics]`, `#![total]`, fail-closed `("", no_more)` default in `specs/Allows.antt` (naming only allocating/dropping paths under `fallible_allocations`, enforced by `tests/crates.mjs`), and bounded AST/NFA resource ceilings in Rattle. Pin any differential-oracle CLI tools (such as `prometheus.cli`) in `flake.nix` rather than `justfile`.
   - Differential-test `metrics_promql` evaluation outputs against VictoriaMetrics/Prometheus reference vectors across synthetic counters, resets, staleness gaps, exponential histograms, regex matchers, and `on() group_left()` joins.
 
 
@@ -25,11 +25,7 @@ Decided 2026-12-28 (afk, `/quest-afk` anti-misuse contract):
 - ✅ Require query v3 `AuthorizedPlan` and `Grant`-authorized `scan_raw_series`. Propagate `DataQuality`, mark mixed-kind skips as `TYPE_MISMATCH_SKIPPED`, and fail with `TypeMismatch` when no usable kind remains.
 
 Decided 2026-12-30 (maintainer, `/quest-plan`):
-- ✅ Keep `metrics_promql` ranked in `m4` (so `m0`–`m3` vertical-slice quests to a running `moq-metrics` binary run first) and gate it on `/quest/m1/mechanical-proof-and-hygiene-gate.md` so it lands with function-level fail-closed `("", no_more)` allowances and pinned `prometheus.cli` (not blanket `fallible_allocations` or unpinned `nix build nixpkgs#`).
-
-## Required
-
-- [Enforce proof-policy and repo-hygiene rules mechanically in CI](/quest/m1/mechanical-proof-and-hygiene-gate.md) - mechanically enforces function-level `("", no_more)` and pinned tooling before `metrics_promql` lands
+- ✅ Keep `metrics_promql` ranked in `m4` (so `m0`–`m3` vertical-slice quests to a running `moq-metrics` binary run first) and gate it on the mechanical CI checks in `tests/crates.mjs` so it lands with function-level fail-closed `("", no_more)` allowances and pinned `prometheus.cli` (not blanket `fallible_allocations` or unpinned `nix build nixpkgs#`).
 
 ## Related
 

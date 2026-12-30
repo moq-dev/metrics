@@ -30,7 +30,6 @@ Decided 2026-12-30 (maintainer, `/quest-plan`):
 ## Required
 
 - [Close metrics_core contract gaps, type CoreError, and share seeded SipHash-1-3](/quest/m1/core-contracts-and-seeded-hash.md) - supplies typed `CoreError`, `ScopeSelector::from_scope`, `Finite` `ghost valid`, and shared proven `metrics_core::varint`
-- [Enforce proof-policy and repo-hygiene rules mechanically in CI](/quest/m1/mechanical-proof-and-hygiene-gate.md) - enforces the module-wide `fallible_allocations` ban that this quest removes `metrics_block` and `metrics_compact` from
 
 ## Related
 

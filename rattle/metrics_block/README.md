@@ -122,4 +122,4 @@ The proof ends at MIR. Translation by `mir2rs` and `snek js`, `rustc`, WebAssemb
 
 ## Checks
 
-`just prove` checks the committed MIR hashes on Linux. `just test-block` runs the Rust and wasm32 contract tests, and `just bench-block` the measurements above.
+`just prove` checks the committed MIR hashes on Linux. `just test-crate metrics_block metrics_block --include-tests` runs the Rust and wasm32 contract tests, and `just bench-block` the measurements above.

@@ -35,10 +35,6 @@ Decided 2026-12-30 (maintainer, `/quest-plan`, superseding 2026-12-29 orchestrat
 - **Verification:**
   - Keep fail-closed `("", no_more)` defaults across all touched crates, update affected `README.md` `<!-- proven -->` tables, regenerate and publish MIR hashes (`quest gate snek prove --write --affected metrics_core`, `quest gate snek upload`), and pass `nix develop --command just ci --all`.
 
-## Required
-
-- [Polish metrics_core hot-path/layout gaps, tighten metrics_query Allows.antt, and drop stray test-alert recipe](/quest/m1/core-and-query-zero-alloc-polish.md) - lands `Scope` depth cache and `DataQuality` helpers on `metrics_core` before adding `CoreError`, `ghost valid`, and varint contracts
-
 ## Closes
 
 - [DataQuality::from_bits omits an accepts clause for bits < 32](https://github.com/moq-dev/metrics/issues/56)

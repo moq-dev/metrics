@@ -87,8 +87,8 @@ fn escaped_boundaries_and_overflow_are_distinct() {
         (r"a\/b/c\\/d", true, [false, false, true, false]),
         (r"a\/b/c\\/d/e", false, [false, false, true, false]),
         (r"a\/b/c\\x", false, [false; 4]),
-        (r"a\/b/c\\/*", false, [false; 4]),
     ] {
+        let child = Scope::parse(name).unwrap();
         for (kind, want) in [Exact, Direct, Recursive, Overflow]
             .into_iter()
             .zip(expected)
@@ -100,9 +100,10 @@ fn escaped_boundaries_and_overflow_are_distinct() {
                 want,
                 "{name} overflow={overflow}"
             );
+            assert_eq!(selector.matches_scope(&child, overflow), want);
+            assert!(!selector.matches(r"a\/b/c\\/*", overflow));
             if want {
                 let grant = Grant::parse(parent).unwrap();
-                let child = Scope::parse(name).unwrap();
                 assert!(grant.allows(&child));
             }
         }
@@ -279,8 +280,11 @@ fn quality_union_keeps_every_reason_and_rejects_unknown_bits() {
         let q = Q::from_bits(a);
         assert_eq!(q.is_some(), a < 32);
         if let Some(q) = q {
+            assert_eq!(q.is_exact(), a == 0);
             for b in 0..32 {
-                assert_eq!(q.union(Q::from_bits(b).unwrap()).bits(), a | b);
+                let mask = Q::from_bits(b).unwrap();
+                assert_eq!(q.union(mask).bits(), a | b);
+                assert_eq!(q.contains(mask), (a | b) == a);
             }
         }
     }

@@ -50,7 +50,8 @@ Unseeded FNV-1a plan hashes are removed. Downstream view tables should key canon
 <!-- proven -->
 | Claim | Evidence |
 | --- | --- |
-| The parser, AST, matcher, codecs, authorization wrapper and signal matrix are total, never panic, and use only fallible allocation. | **Proven** on Rattle MIR under [Allows.antt](specs/Allows.antt) and the contracts in [ast.rt](src/ast.rt). |
+| `matches_labels`, `glob`, `same_bytes`, `SignalOperatorMatrix::check`, `AuthorizedPlan::matches_scope` and getters perform no heap operations. | **Proven** on Rattle MIR by the `("", no_more)` default in [Allows.antt](specs/Allows.antt). |
+| Query operations terminate, never panic and permit only fallible allocation. | **Proven** on Rattle MIR. Explicit exceptions cover owned plan construction and authorization, parsing, codecs, their wrappers and destructors. Six derived equality methods also inherit [allocator effects from vector comparison](https://github.com/kixel-ai/rattle/issues/148). |
 | Successful authorization preserves the original plan and grant. A scope match lies under both the granted prefix (if any) and the selector prefix. | **Proven** by the `Plan::authorize` and `AuthorizedPlan::matches_scope` postconditions and shared `metrics_core` contracts. |
 | Successful `canonical_round_trip` returns bytes identical to its input. | **Proven** by the postcondition in [canonical.rt](src/canonical.rt). |
 | Predicate semantics, normalization, authorization, exact bytes and track round trips agree across generated Rust and wasm32. | **Tested** in [Rust](../../tests/metrics_query.rs) and [Node](../../tests/metrics_query.mjs) using [shared vectors](../../tests/metrics_query_vectors.txt). |

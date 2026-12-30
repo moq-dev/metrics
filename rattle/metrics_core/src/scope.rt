@@ -33,14 +33,15 @@ fn forbidden(segment: &[u8]) -> bool
 
 // Neither legal escape decodes to a byte in a reserved name. Compare the
 // original segment slices and count only unescaped separators.
-fn depth(text: &str) -> Option<usize>
+fn depth(text: &str) -> Option<u8>
     ensures checks { (n : ℕ) → result ≡ Some n → specs.ValidScope text.now }
+    ensures counted { (n : ℕ) → result ≡ Some n → n ≡ specs.scope_depth text.now }
     ensures accepts { specs.ValidScope text.now → (n : ℕ) × (result ≡ Some n) }
 {
     if !valid_text(text, MAX_SCOPE_BYTES) { return None; }
     let bytes = text.as_bytes();
     let mut start = 0usize;
-    let mut parts = 1usize;
+    let mut parts = 1u8;
     let mut escaped = false;
     let mut index = 0usize;
     for item in bytes {
@@ -51,7 +52,7 @@ fn depth(text: &str) -> Option<usize>
         } else if byte == b'\\' {
             escaped = true;
         } else if byte == b'/' {
-            if parts >= MAX_SCOPE_PARTS || forbidden(bytes.get(start..index)?) { return None; }
+            if (parts as usize) >= MAX_SCOPE_PARTS || forbidden(bytes.get(start..index)?) { return None; }
             parts += 1;
             start = index + 1;
         }
@@ -63,26 +64,32 @@ fn depth(text: &str) -> Option<usize>
 #[derive(Eq, PartialEq, Drop)]
 pub struct Scope {
     text: String,
+    depth: u8,
     ghost valid: { specs.ValidScope text },
+    ghost cached: { depth ≡ specs.scope_depth text },
 }
 
 impl Scope {
     pub fn parse(text: &str) -> Option<Scope>
         ensures { (scope : _) → result ≡ Some scope → scope.text ≡ text.now }
+        ensures counted { (scope : _) → result ≡ Some scope → scope.depth ≡ specs.scope_depth text.now }
     {
-        depth(text)?;
+        let parts = depth(text)?;
         let mut owned = String::new();
         owned.try_push_str(text).ok()?;
-        Some(Scope { text: owned })
+        Some(Scope { text: owned, depth: parts })
     }
 
     /// Validate a string that the caller has already allocated.
     pub fn from_string(text: String) -> Option<Scope>
         ensures { (scope : _) → result ≡ Some scope → scope.text ≡ text }
-        ensures restores { (scope : types.scope-Scope) → scope.text ≡ text → specs.ValidScope text → result ≡ Some scope }
+        ensures restores {
+            (scope : types.scope-Scope) → scope.text ≡ text → specs.ValidScope text →
+            scope.depth ≡ specs.scope_depth text → result ≡ Some scope
+        }
     {
-        depth(&text)?;
-        Some(Scope { text })
+        let parts = depth(&text)?;
+        Some(Scope { text, depth: parts })
     }
 
     pub fn is_system_scope(&self) -> bool
@@ -95,6 +102,7 @@ impl Scope {
     pub fn as_str(&self) -> &str
         ensures { result.now ≡ self.now.text }
         ensures valid { specs.ValidScope result.now }
+        ensures counted { self.now.depth ≡ specs.scope_depth result.now }
     { self.text.as_str() }
 }
 
@@ -121,9 +129,20 @@ impl ScopeSelector {
         ensures { result ≡ true → specs.boundary_prefix self.now.prefix.text scope.now ≡ true }
     {
         let prefix = self.prefix.text.as_str();
-        let Some(parent) = depth(prefix) else { return false; };
         let Some(child) = depth(scope) else { return false; };
         if !at_boundary(prefix, scope) { return false; }
+        self.matches_depth(child, overflow)
+    }
+
+    pub fn matches_scope(&self, scope: &Scope, overflow: bool) -> bool
+        ensures { result ≡ true → specs.boundary_prefix self.now.prefix.text scope.now.text ≡ true }
+    {
+        if !at_boundary(self.prefix.as_str(), scope.as_str()) { return false; }
+        self.matches_depth(scope.depth, overflow)
+    }
+
+    fn matches_depth(&self, child: u8, overflow: bool) -> bool {
+        let parent = self.prefix.depth;
         match self.kind {
             ScopeKind::Exact => !overflow && parent == child,
             ScopeKind::Direct => if overflow { parent == child } else { parent.checked_add(1) == Some(child) },
@@ -173,6 +192,7 @@ impl Grant {
     }
 }
 
+#[repr(u8)]
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub enum PrincipalRole { Tenant, Relay, System }
 

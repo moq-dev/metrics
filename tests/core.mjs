@@ -26,9 +26,6 @@ api.arena(() => {
 		assert.equal(option("metrics_core_number_Finite", core.Finite.new(value)), null);
 	}
 	const direct = option("metrics_core_scope_ScopeSelector", call(core.ScopeSelector.new, core.ScopeKind.make("Direct", {}), "a"));
-	assert.equal(call(core.ScopeSelector.matches, direct, "a/b\\/c", false), true);
-	assert.equal(call(core.ScopeSelector.matches, direct, "a/b/c", false), false);
-	assert.equal(call(core.ScopeSelector.matches, direct, "a", true), true);
 	const { NonNegativeFinite: magnitude, Grant, Scope, ScopeSelector, PrincipalRole, TimeRange, DataQuality } = core;
 	const fromNumber = x => option("metrics_core_number_NonNegativeFinite", magnitude.new(x));
 	const fromBits = x => option("metrics_core_number_NonNegativeFinite", magnitude.from_bits(x));
@@ -39,6 +36,12 @@ api.arena(() => {
 	assert.equal(magnitude.bits(fromNumber(-0)), 0n);
 
 	const scope = path => option("metrics_core_scope_Scope", call(Scope.parse, path));
+	for (const [path, overflow, expected] of [
+		["a/b\\/c", false, true], ["a/b/c", false, false], ["a", true, true], ["aa/b", false, false],
+	]) {
+		assert.equal(call(ScopeSelector.matches, direct, path, overflow), expected);
+		assert.equal(ScopeSelector.matches_scope(direct, scope(path), overflow), expected);
+	}
 	const grant = path => option("metrics_core_bindings_Grant", call(Grant.parse, path));
 	const selector = path => option("metrics_core_scope_ScopeSelector",
 		call(ScopeSelector.new, core.ScopeKind.make("Recursive", {}), path));
@@ -111,6 +114,11 @@ api.arena(() => {
 	}
 	assert.equal(DataQuality.bits(combined), 31);
 	assert.equal(DataQuality.bits(DataQuality.union(combined, quality(17))), 31);
+	assert.equal(DataQuality.is_exact(DataQuality.exact()), true);
+	assert.equal(DataQuality.is_exact(DataQuality.overflow_folded()), false);
+	assert.equal(DataQuality.contains(combined, quality(17)), true);
+	assert.equal(DataQuality.contains(DataQuality.overflow_folded(), quality(17)), false);
+	assert.equal(DataQuality.contains(combined, DataQuality.exact()), true);
 
 	for (const x of [0n, -1n, 1n, 64n, -65n, -(1n << 63n), (1n << 63n) - 1n]) {
 		const n = core.zigzag(x);

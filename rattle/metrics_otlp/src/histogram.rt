@@ -1,0 +1,134 @@
+//! Dense OTLP buckets as the sparse runs of a sketch.
+
+use metrics_core::{Finite, NonNegativeFinite};
+use metrics_sketch::{Bounds, BucketLimit, BucketRun, ExpHistogram, Scale, SketchError};
+use metrics_sketch::exp::MAX_BUCKETS;
+use crate::proto::{Cursor, Value, once};
+use crate::report::{OtlpError, Reason, Stop};
+
+/// The fields of an `ExponentialHistogramDataPoint` that make the value.
+#[derive(Copy, Clone, Drop)]
+pub(crate) struct Parts<'a> {
+    pub count: Option<u64>,
+    pub sum: Option<u64>,
+    pub scale: Option<u64>,
+    pub zero_count: Option<u64>,
+    pub positive: Option<&'a [u8]>,
+    pub negative: Option<&'a [u8]>,
+    pub min: Option<u64>,
+    pub max: Option<u64>,
+    pub zero_threshold: Option<u64>,
+}
+
+impl<'a> Parts<'a> {
+    pub(crate) fn new() -> Parts<'a> {
+        Parts { count: None, sum: None, scale: None, zero_count: None, positive: None, negative: None, min: None, max: None, zero_threshold: None }
+    }
+
+    pub(crate) fn take(&mut self, number: u64, value: Value<'a>) -> Result<(), OtlpError> {
+        match number {
+            4 => once(&mut self.count, value.fixed()?),
+            5 => once(&mut self.sum, value.fixed()?),
+            6 => once(&mut self.scale, value.varint()?),
+            7 => once(&mut self.zero_count, value.fixed()?),
+            8 => once(&mut self.positive, value.bytes()?),
+            9 => once(&mut self.negative, value.bytes()?),
+            12 => once(&mut self.min, value.fixed()?),
+            13 => once(&mut self.max, value.fixed()?),
+            14 => once(&mut self.zero_threshold, value.fixed()?),
+            _ => Ok(()),
+        }
+    }
+
+    /// The histogram, and whether it lost its bounds.
+    ///
+    /// An exporter that finds buckets by a logarithm can round a value near an edge into the next one. Its minimum or
+    /// maximum is then outside of the outermost bucket. The counts are still what it saw, so only the bounds go.
+    pub(crate) fn histogram(&self) -> Result<(ExpHistogram, bool), Stop> {
+        let count = self.count.unwrap_or(0);
+        let sum = match self.sum {
+            Some(bits) => Finite::from_bits(bits).ok_or(Stop::Point(Reason::InvalidValue))?,
+            None if count == 0 => Finite::zero(),
+            // A made-up sum would show up in every average.
+            None => return Err(Stop::Point(Reason::Histogram)),
+        };
+        let threshold = NonNegativeFinite::from_bits(self.zero_threshold.unwrap_or(0)).ok_or(Stop::Point(Reason::InvalidValue))?;
+        let scale = signed(self.scale)?;
+        let scale = i8::try_from(scale).map_err(|_| Stop::Point(Reason::Histogram))?;
+        let scale = Scale::new(scale).map_err(|_| Stop::Point(Reason::Histogram))?;
+        let limit = BucketLimit::new(metrics_sketch::mapping::MAX_BUCKETS).map_err(|_| Stop::Point(Reason::Histogram))?;
+        let positive = runs(self.positive.unwrap_or(&[]))?;
+        let negative = runs(self.negative.unwrap_or(&[]))?;
+        let zeros = self.zero_count.unwrap_or(0);
+        let bounds = self.bounds();
+        let has_bounds = self.min.is_some() || self.max.is_some();
+        match ExpHistogram::from_runs(scale, limit, threshold, zeros, &positive, &negative, count, sum, bounds) {
+            Ok(histogram) => return Ok((histogram, has_bounds && bounds.is_none())),
+            Err(SketchError::InvalidBounds) if bounds.is_some() => {}
+            Err(error) => return Err(stop(error)),
+        }
+        let histogram = ExpHistogram::from_runs(scale, limit, threshold, zeros, &positive, &negative, count, sum, None).map_err(stop)?;
+        Ok((histogram, true))
+    }
+
+    fn bounds(&self) -> Option<Bounds> {
+        Bounds::new(Finite::from_bits(self.min?)?, Finite::from_bits(self.max?)?).ok()
+    }
+}
+
+fn stop(error: SketchError) -> Stop {
+    match error {
+        SketchError::Allocation => Stop::Request(OtlpError::Allocation),
+        _ => Stop::Point(Reason::Histogram),
+    }
+}
+
+// A `sint32`.
+fn signed(value: Option<u64>) -> Result<i32, OtlpError> {
+    i32::try_from(metrics_core::unzigzag(value.unwrap_or(0))).map_err(|_| OtlpError::Malformed)
+}
+
+/// Bucket counts come packed, or each with its own tag from OpenTelemetry .NET.
+fn runs(data: &[u8]) -> Result<Vec<BucketRun>, Stop> {
+    let mut offset = None;
+    let mut cursor = Cursor::new(data);
+    for _ in 0..data.len() {
+        let Some(field) = cursor.next()? else { break; };
+        if field.number == 1 { once(&mut offset, field.value.varint()?)?; }
+    }
+    let mut out = Runs { next: signed(offset)? as i64, runs: Vec::new() };
+    let mut cursor = Cursor::new(data);
+    for _ in 0..data.len() {
+        let Some(field) = cursor.next()? else { break; };
+        if field.number != 2 { continue; }
+        match field.value {
+            Value::Varint(count) => out.push(count)?,
+            value => {
+                let packed = value.bytes()?;
+                let mut counts = Cursor::new(packed);
+                for _ in 0..packed.len() {
+                    if counts.is_done() { break; }
+                    out.push(counts.varint()?)?;
+                }
+            }
+        }
+    }
+    Ok(out.runs)
+}
+
+#[derive(Drop)]
+struct Runs {
+    next: i64,
+    runs: Vec<BucketRun>,
+}
+
+impl Runs {
+    fn push(&mut self, count: u64) -> Result<(), Stop> {
+        let offset = self.next;
+        self.next = self.next.saturating_add(1);
+        if count == 0 { return Ok(()); }
+        let offset = i32::try_from(offset).map_err(|_| Stop::Point(Reason::Histogram))?;
+        if self.runs.len() >= MAX_BUCKETS { return Err(Stop::Point(Reason::Histogram)); }
+        self.runs.try_push(BucketRun { offset, count }).map_err(|_| Stop::Request(OtlpError::Allocation))
+    }
+}

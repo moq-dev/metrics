@@ -1,0 +1,72 @@
+# OTLP metrics parser
+
+`metrics_otlp` reads the body of an OTLP/HTTP metrics request, in protobuf or JSON, into [wire batches](../metrics_wire/README.md). The caller has the sockets, authentication and decompression.
+
+```rust
+let principal = Principal::new(grant, PrincipalRole::Tenant, base)?;
+let export = decode_protobuf(body, &principal, run_id, first_batch_id)?;
+```
+
+`decode_json` turns JSON into protobuf first, in [one loop](src/json.rt) with a bounded stack. So both encodings mean the same by sharing one [decoder](src/export.rt). Integers in JSON are plain digits, as every exporter writes them, and not `1e3`. Unknown fields are skipped. A field that is there twice, or both sides of a `oneof`, is an error, because readers disagree on which one counts.
+
+## What becomes of a request
+
+| OTLP | Wire |
+| --- | --- |
+| Monotonic `Sum` with delta temporality | Delta counter. Its window is the difference of the two times, each rounded down to a millisecond, and at least 1 ms, also if they are equal |
+| Monotonic `Sum` with cumulative temporality | Cumulative counter with the start time, if there is one |
+| Other cumulative `Sum` | Gauge, since what goes up and down is a level |
+| `Gauge` | Integer or float gauge |
+| `ExponentialHistogram` | Sparse histogram with the same scale, zero threshold and buckets |
+| Point with `NO_RECORDED_VALUE` | Untyped end of series |
+| `Histogram`, `Summary`, delta `Sum` that isn't monotonic, unspecified temporality | Dropped as `kind` |
+
+**Scope.** The string attribute `metrics.scope` of a resource is the whole path. Without it, the path is the principal's base, then `service.namespace` and `service.name` as one escaped segment each. The scope has to be in the grant either way.
+
+**Labels.** Attributes of points, resources and instrumentation scopes become labels. Those of an instrumentation scope, its name and its version start with `otel.scope.`. If a point has a key of its resource too, the one of the resource starts with `resource.`. Booleans and numbers become text. An empty value is like no label. Other attributes that no label can have, such as lists, long command lines or those after the 64th, are left out of a resource and counted in `attributes_omitted()`, so give each resource a `service.instance.id`. On a point they drop the point.
+
+**Errors.** These refuse the whole request:
+
+| Error | Cause |
+| --- | --- |
+| `Unauthorized` | A scope outside of the grant, `.self` from any role but System, or a metric `moq` or `moq.*` from a tenant |
+| `InvalidScope` | Resource attributes that name no valid scope |
+| `Malformed` | Bytes that aren't the encoding, or are ambiguous |
+| `Limit` | A budget below |
+| `Allocation` | No memory |
+
+**Dropped points.** Anything wrong with a single point only drops that one. `drops()` counts them as `invalid_value` (NaN, infinite or missing), `negative_counter`, `timestamp`, `metadata`, `kind` and `histogram`. `scope_drops(i)` and `scope_quality(i)` say so for each scope. `rejected_data_points()` is the sum. `protobuf_response()` and `json_response()` give the body to answer with, which has the sum in `partial_success`. `invalid_value_dropped()` is for the counter `metrics.invalid_value_dropped`.
+
+A minimum or maximum outside of the outermost bucket, as from an exporter that rounds at a bucket's edge, only loses the histogram its bounds. `bounds_dropped()` counts those. The buckets stay exact.
+
+## Budgets
+
+| Budget | Limit | Reason |
+| --- | --- | --- |
+| Body, before JSON becomes protobuf | 4 MiB | gRPC's default receive limit, which OTLP exporters stay below |
+| Points, with dropped ones | 16,384 | Twice the default batch of the OpenTelemetry Collector |
+| Resources | 1,024 | Each is compared with the scopes before |
+| Labels of a point | 64 | The wire's limit |
+| Nesting of JSON | 64 | A request needs 14 |
+| All wire batches, decoded | 64 MiB | Points have copies of the labels that they share. The most points with 15 short labels each fit |
+
+A batch ends before its samples could exceed the wire's limits, by an upper bound that lets the points of one instrumentation scope share its strings.
+
+## Proven vs. tested
+
+<!-- proven -->
+| Claim | How we know |
+| --- | --- |
+| The parser never panics, always ends, and has no undefined behavior for any bytes, principal and batch ID. | **Proven** by Rattle for the MIR of [src](src) (`#![never_panics]`, `#![total]`). |
+| No allocation can abort, and reading allocates nothing: the protobuf cursor, the JSON scanner, number parsing, authorization and all counters. | **Proven** by the `no_more` default in [Allows.antt](specs/Allows.antt). Only the functions named there may allocate, and only fallibly. |
+| Bodies of the Python, JavaScript and .NET exporters are read in full, with delta and cumulative temporality. That includes the padded lengths and unpacked bucket counts of .NET. | **Tested** on [captured requests](../../tests/metrics_otlp_exports.txt) in [Rust](../../tests/metrics_otlp.rs) and [wasm32](../../tests/metrics_otlp.mjs). |
+| Both encodings of a request give the same batches and counts, whatever the order of fields, padding, escapes and number notation. | **Tested** on seeded requests by an independent writer. |
+| No foreign scope or reserved name gets in, and one refuses the whole request. | **Tested** for each role and grant. The checks themselves are proven in [`metrics_core`](../metrics_core/README.md). |
+| No request has more points or decoded bytes than its budgets, no batch is charged more than the wire's limits, and JSON grows to 8 MiB of protobuf at most. | **Proven** as invariants of `Spent` and `Room` in [export.rt](src/export.rt) and the contract of `transcode` in [json.rt](src/json.rt). |
+| What batches are charged is at least what the wire counts and allocators hand out. So every batch has a frame, and memory stays within the budget. | **Tested** with strings that share nothing, histograms of the largest size, and points that share the most. |
+| Floats in JSON are the nearest binary64, and float attributes are the shortest text that reads back. | **Tested** against Rust's own on seeded values. The parser of the standard library is proven. |
+| Each refused allocation gives `Allocation` and leaks nothing. | **Tested** by refusing each in turn. |
+| Truncated and mutated requests are answered alike in Rust and wasm32. | **Tested** on [seeded mutations](../../tests/metrics_otlp.rs) and [interpreter cases](mir/cases.txt). |
+<!-- /proven -->
+
+The proofs end at MIR. Translation, WebAssembly engines and host allocators are tested, not proven.

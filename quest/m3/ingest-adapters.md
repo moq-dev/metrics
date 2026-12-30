@@ -7,7 +7,7 @@ Mount the proven Rattle ingest decoders (`rattle/metrics_prom` and `rattle/metri
 - `POST /api/v1/import/prometheus` — timestamped Prometheus text import (`metrics_prom`, routing past-window samples to `metrics_store`'s direct-to-Tier-2 `ingest_historical`)
 - `POST /v1/metrics` — OTLP/HTTP metrics protobuf and JSON (`metrics_otlp`)
 
-Non-goals: writing the pure Rattle parsers (`/rattle/metrics_prom/README.md`, `/quest/m3/otlp-parser.md`), the companion `moq-metrics-agent` scraper/shipper (`/quest/m3/metrics-agent-scraper.md`), journald full-text log shipping, or scraping remote fleet hosts over inbound firewalls.
+Non-goals: writing the pure Rattle parsers (`/rattle/metrics_prom/README.md`, `/rattle/metrics_otlp/README.md`), the companion `moq-metrics-agent` scraper/shipper (`/quest/m3/metrics-agent-scraper.md`), journald full-text log shipping, or scraping remote fleet hosts over inbound firewalls.
 
 ## Plan
 
@@ -24,7 +24,6 @@ Non-goals: writing the pure Rattle parsers (`/rattle/metrics_prom/README.md`, `/
 ## Required
 
 - [Assemble native x86-64 Linux Rattle server binary and HTTP/JSON API](/quest/m3/native-server-and-http.md) - hosts the PRW2, text import, and OTLP/HTTP endpoints
-- [Proven OTLP/HTTP metrics protobuf and JSON parser (metrics_otlp)](/quest/m3/otlp-parser.md) - provides the proven OTLP/HTTP protobuf and JSON decoders
 
 ## Related
 

@@ -1,0 +1,1927 @@
+#[path = "common/alloc.rs"]
+mod alloc;
+#[path = "common/fuzz.rs"]
+mod fuzz;
+
+use alloc::{leaks_nothing, live, sweep};
+use fuzz::{Parity, Rng, varint};
+use metrics_otlp::{
+    Batch, BucketRun, CounterValue, Drops, Export, GaugeValue, OtlpError, Principal, PrincipalRole,
+    RunId, SeriesKind, decode_json, decode_protobuf, otlp_case, tenant_case,
+};
+use std::fmt::Write;
+
+const MAX_REQUEST_BYTES: usize = 4 << 20;
+const MAX_POINTS: usize = 16 << 10;
+const MAX_DECODED: i64 = 64 << 20;
+const TIME: u64 = 1_700_000_060_000_000_000;
+const START: u64 = 1_700_000_000_000_000_000;
+
+/// A message of OTLP by its schema, for the two encodings. This shares no code with the crate.
+#[derive(Clone, Debug)]
+struct Node(Vec<(u32, &'static str, Value)>);
+
+#[derive(Clone, Debug)]
+enum Value {
+    Message(Node),
+    List(Vec<Node>),
+    Text(String),
+    Fixed(u64),
+    Signed(i64),
+    Double(f64),
+    Bool(bool),
+    Unsigned(u32),
+    Zigzag(i32),
+    Int(i64),
+    Counts(Vec<u64>),
+}
+use Value::*;
+
+/// How an encoder uses what the formats leave open.
+struct Style<'a>(Option<&'a mut Rng>);
+
+impl Style<'_> {
+    fn one_in(&mut self, chances: u64) -> bool {
+        self.0.as_mut().is_some_and(|rng| rng.one_in(chances))
+    }
+
+    fn fields(&mut self, node: &Node) -> Vec<(u32, &'static str, Value)> {
+        let mut fields = node.0.clone();
+        if let Some(rng) = &mut self.0 {
+            rng.shuffle(&mut fields);
+        }
+        fields
+    }
+}
+
+fn tagged(number: u32, wire: u32) -> Vec<u8> {
+    varint(u64::from(number << 3 | wire))
+}
+
+fn delimited(number: u32, bytes: &[u8], style: &mut Style) -> Vec<u8> {
+    let mut length = varint(bytes.len() as u64);
+    if style.one_in(3) {
+        // Like OpenTelemetry .NET.
+        while length.len() < 4 {
+            *length.last_mut().unwrap() |= 0x80;
+            length.push(0);
+        }
+    }
+    [&tagged(number, 2)[..], &length, bytes].concat()
+}
+
+fn protobuf(node: &Node, style: &mut Style) -> Vec<u8> {
+    let mut out = vec![];
+    for (number, _, value) in style.fields(node) {
+        let mut scalar = |wire, bytes: Vec<u8>| out.extend([tagged(number, wire), bytes].concat());
+        match value {
+            Fixed(value) => scalar(1, value.to_le_bytes().to_vec()),
+            Signed(value) => scalar(1, value.to_le_bytes().to_vec()),
+            Double(value) => scalar(1, value.to_bits().to_le_bytes().to_vec()),
+            Bool(value) => scalar(0, vec![value.into()]),
+            Unsigned(value) => scalar(0, varint(value.into())),
+            Zigzag(value) => scalar(0, varint(((value << 1) ^ (value >> 31)) as u32 as u64)),
+            Int(value) => scalar(0, varint(value as u64)),
+            Text(text) => out.extend(delimited(number, text.as_bytes(), style)),
+            Message(node) => {
+                let body = protobuf(&node, style);
+                out.extend(delimited(number, &body, style));
+            }
+            List(nodes) => {
+                for node in nodes {
+                    let body = protobuf(&node, style);
+                    out.extend(delimited(number, &body, style));
+                }
+            }
+            Counts(counts) if style.one_in(3) => {
+                for count in counts {
+                    out.extend([tagged(number, 0), varint(count)].concat());
+                }
+            }
+            Counts(counts) => {
+                let body: Vec<u8> = counts.into_iter().flat_map(varint).collect();
+                out.extend(delimited(number, &body, style));
+            }
+        }
+        if style.one_in(8) {
+            // Fields of a later version, one of each wire type.
+            out.extend([tagged(99, 0), vec![0xff, 1], tagged(98, 1), vec![7; 8]].concat());
+            out.extend(
+                [
+                    tagged(97, 2),
+                    vec![2, 0xff, 0xff],
+                    tagged(96, 5),
+                    vec![1; 4],
+                ]
+                .concat(),
+            );
+        }
+    }
+    out
+}
+
+fn quote(text: &str, style: &mut Style) -> String {
+    let mut out = String::from("\"");
+    for letter in text.chars() {
+        if style.one_in(6) || letter == '"' || letter == '\\' || letter < ' ' {
+            let mut units = [0; 2];
+            for unit in letter.encode_utf16(&mut units) {
+                write!(out, "\\u{unit:04X}").unwrap();
+            }
+        } else {
+            out.push(letter);
+        }
+    }
+    out + "\""
+}
+
+fn json(node: &Node, style: &mut Style) -> String {
+    let mut parts = vec![];
+    for (_, name, value) in style.fields(node) {
+        let mut integer = |text: String, is_long: bool| {
+            if is_long != style.one_in(3) {
+                format!("\"{text}\"")
+            } else {
+                text
+            }
+        };
+        let value = match value {
+            Fixed(value) => integer(value.to_string(), true),
+            Signed(value) | Int(value) => integer(value.to_string(), true),
+            Unsigned(value) => integer(value.to_string(), false),
+            Zigzag(value) => integer(value.to_string(), false),
+            Double(value) if value.is_nan() => "\"NaN\"".into(),
+            Double(value) if value.is_infinite() && value > 0.0 => "\"Infinity\"".into(),
+            Double(value) if value.is_infinite() => "\"-Infinity\"".into(),
+            Double(value) if style.one_in(2) => format!("{value:e}"),
+            Double(value) => value.to_string(),
+            Bool(value) => value.to_string(),
+            Text(text) => quote(&text, style),
+            Message(node) => json(&node, style),
+            List(nodes) => {
+                let nodes: Vec<_> = nodes.iter().map(|node| json(node, style)).collect();
+                format!("[{}]", nodes.join(","))
+            }
+            Counts(counts) => {
+                let mut texts = vec![];
+                for count in counts {
+                    let quotes = if style.one_in(2) { "\"" } else { "" };
+                    texts.push(format!("{quotes}{count}{quotes}"));
+                }
+                format!("[ {} ]", texts.join(", "))
+            }
+        };
+        let space = if style.one_in(4) { " \n\t\r" } else { "" };
+        parts.push(format!(
+            "{space}{}{space}:{space}{value}",
+            quote(name, style)
+        ));
+        if style.one_in(8) {
+            parts.push(r#""later":[{"a":[1.5e-3,null,true]},"\ud83d\ude00\n",{}]"#.into());
+            parts.push(r#""later":null"#.into());
+        }
+    }
+    format!("{{{}}}", parts.join(","))
+}
+
+fn pb(node: &Node) -> Vec<u8> {
+    protobuf(node, &mut Style(None))
+}
+
+fn js(node: &Node) -> String {
+    json(node, &mut Style(None))
+}
+
+fn text(value: &str) -> Value {
+    Text(value.into())
+}
+
+fn any(value: Value) -> Node {
+    Node(vec![match value {
+        Text(_) => (1, "stringValue", value),
+        Bool(_) => (2, "boolValue", value),
+        Int(_) => (3, "intValue", value),
+        Double(_) => (4, "doubleValue", value),
+        _ => (5, "arrayValue", Message(Node(vec![]))),
+    }])
+}
+
+fn attributes(pairs: &[(&str, Value)]) -> Value {
+    let pair = |(key, value): &(&str, Value)| {
+        Node(vec![
+            (1, "key", text(key)),
+            (2, "value", Message(any(value.clone()))),
+        ])
+    };
+    List(pairs.iter().map(pair).collect())
+}
+
+fn number(value: Value, pairs: &[(&str, Value)]) -> Node {
+    let mut fields = vec![
+        (7, "attributes", attributes(pairs)),
+        (2, "startTimeUnixNano", Fixed(START)),
+        (3, "timeUnixNano", Fixed(TIME)),
+    ];
+    match value {
+        Double(_) => fields.push((4, "asDouble", value)),
+        Signed(_) => fields.push((6, "asInt", value)),
+        _ => {}
+    }
+    Node(fields)
+}
+
+/// Replaces a field, or adds it.
+fn with(mut node: Node, number: u32, name: &'static str, value: Value) -> Node {
+    node.0.retain(|(it, _, _)| *it != number);
+    node.0.push((number, name, value));
+    node
+}
+
+fn without(mut node: Node, number: u32) -> Node {
+    node.0.retain(|(it, _, _)| *it != number);
+    node
+}
+
+fn metric(name: &str, number: u32, kind: &'static str, body: Node) -> Node {
+    Node(vec![(1, "name", text(name)), (number, kind, Message(body))])
+}
+
+fn gauge(name: &str, points: Vec<Node>) -> Node {
+    metric(
+        name,
+        5,
+        "gauge",
+        Node(vec![(1, "dataPoints", List(points))]),
+    )
+}
+
+fn sum(name: &str, temporality: u32, is_monotonic: bool, points: Vec<Node>) -> Node {
+    let body = Node(vec![
+        (1, "dataPoints", List(points)),
+        (2, "aggregationTemporality", Unsigned(temporality)),
+        (3, "isMonotonic", Bool(is_monotonic)),
+    ]);
+    metric(name, 7, "sum", body)
+}
+
+fn exponential(name: &str, temporality: u32, points: Vec<Node>) -> Node {
+    let body = Node(vec![
+        (1, "dataPoints", List(points)),
+        (2, "aggregationTemporality", Unsigned(temporality)),
+    ]);
+    metric(name, 10, "exponentialHistogram", body)
+}
+
+fn buckets(offset: i32, counts: &[u64]) -> Value {
+    Message(Node(vec![
+        (1, "offset", Zigzag(offset)),
+        (2, "bucketCounts", Counts(counts.to_vec())),
+    ]))
+}
+
+/// Observations of -3, 0, 1.5, 3 and 6 at scale 0.
+fn histogram_point() -> Node {
+    Node(vec![
+        (1, "attributes", attributes(&[("route", text("/cart"))])),
+        (2, "startTimeUnixNano", Fixed(START)),
+        (3, "timeUnixNano", Fixed(TIME)),
+        (4, "count", Fixed(5)),
+        (5, "sum", Double(7.5)),
+        (6, "scale", Zigzag(0)),
+        (7, "zeroCount", Fixed(1)),
+        (8, "positive", buckets(-1, &[0, 1, 1, 1, 0])),
+        (9, "negative", buckets(1, &[1])),
+        (12, "min", Double(-3.0)),
+        (13, "max", Double(6.0)),
+        (14, "zeroThreshold", Double(0.25)),
+    ])
+}
+
+fn resource_metrics(resource: &[(&str, Value)], metrics: Vec<Node>) -> Node {
+    let scope = Node(vec![(1, "name", text("meter")), (2, "version", text("2"))]);
+    let scope_metrics = Node(vec![
+        (1, "scope", Message(scope)),
+        (2, "metrics", List(metrics)),
+    ]);
+    Node(vec![
+        (
+            1,
+            "resource",
+            Message(Node(vec![(1, "attributes", attributes(resource))])),
+        ),
+        (2, "scopeMetrics", List(vec![scope_metrics])),
+    ])
+}
+
+fn request(resources: Vec<Node>) -> Node {
+    Node(vec![(1, "resourceMetrics", List(resources))])
+}
+
+fn simple(metrics: Vec<Node>) -> Node {
+    request(vec![resource_metrics(&[], metrics)])
+}
+
+fn tenant() -> Principal {
+    Principal::scoped("tenant", PrincipalRole::Tenant, "tenant/app").unwrap()
+}
+
+fn run() -> RunId {
+    RunId::new(1).unwrap()
+}
+
+fn exports() -> Vec<(&'static str, Vec<u8>)> {
+    let lines = include_str!("metrics_otlp_exports.txt").lines();
+    let lines = lines.filter(|line| !line.starts_with('#'));
+    let parse = |line: &'static str| {
+        let (name, hex) = line.split_once(' ').unwrap();
+        let byte = |at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap();
+        (name, (0..hex.len()).step_by(2).map(byte).collect())
+    };
+    lines.map(parse).collect()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut out, byte| {
+        write!(out, "{byte:02x}").unwrap();
+        out
+    })
+}
+
+fn counts(drops: Drops) -> [u32; 6] {
+    [
+        drops.invalid_value,
+        drops.negative_counter,
+        drops.timestamp,
+        drops.metadata,
+        drops.kind,
+        drops.histogram,
+    ]
+}
+
+fn name(error: OtlpError) -> &'static str {
+    match error {
+        OtlpError::Malformed => "Malformed",
+        OtlpError::Limit => "Limit",
+        OtlpError::InvalidScope => "InvalidScope",
+        OtlpError::Unauthorized => "Unauthorized",
+        OtlpError::Allocation => "Allocation",
+    }
+}
+
+/// All that an export says, as the wasm32 suite writes it too. Each batch has to survive its own frame.
+fn dump(result: Result<Export, OtlpError>) -> String {
+    let export = match result {
+        Ok(export) => export,
+        Err(error) => return name(error).into(),
+    };
+    let list = |drops| counts(drops).map(|it| it.to_string()).join(",");
+    let mut out = format!(
+        "{} {} {} {}",
+        export.point_count(),
+        list(export.drops()),
+        export.bounds_dropped(),
+        export.attributes_omitted()
+    );
+    for index in 0..export.scope_count() {
+        let quality = export.scope_quality(index).unwrap().bits();
+        let drops = list(export.scope_drops(index).unwrap());
+        write!(out, "\n{} {quality} {drops}", export.scope(index).unwrap()).unwrap();
+    }
+    for index in 0..export.batch_count() {
+        let frame = export.encode_batch(index);
+        let frame = frame.unwrap_or_else(|_| panic!("no frame"));
+        assert!(read_frame(&frame).encode().is_ok_and(|it| it == frame));
+        write!(out, "\n{}", hex(&frame)).unwrap();
+    }
+    assert!(export.encode_batch(export.batch_count()).is_err());
+    let partial = export
+        .protobuf_response()
+        .unwrap_or_else(|_| panic!("response"));
+    write!(
+        out,
+        "\n{}\n{}",
+        hex(&partial),
+        export
+            .json_response()
+            .unwrap_or_else(|_| panic!("response"))
+    )
+    .unwrap();
+    out
+}
+
+fn read_frame(frame: &[u8]) -> Batch {
+    Batch::decode(frame).unwrap_or_else(|_| panic!("unreadable frame"))
+}
+
+/// The batches as whoever gets their frames sees them.
+fn batches(export: &Export) -> Vec<Batch> {
+    let read = |index| match export.encode_batch(index) {
+        Ok(frame) => read_frame(&frame),
+        Err(_) => panic!("batch {index} has no frame"),
+    };
+    (0..export.batch_count()).map(read).collect()
+}
+
+fn accepted(result: Result<Export, OtlpError>) -> Export {
+    result.unwrap_or_else(|error| panic!("{}", name(error)))
+}
+
+/// Decodes both encodings, which have to agree, and gives one.
+fn decode_as(node: &Node, principal: &Principal) -> Result<Export, OtlpError> {
+    let binary = decode_protobuf(&pb(node), principal, run(), 7);
+    let text = js(node);
+    let expected = dump(decode_protobuf(&pb(node), principal, run(), 7));
+    assert_eq!(
+        dump(decode_json(text.as_bytes(), principal, run(), 7)),
+        expected,
+        "{text}"
+    );
+    binary
+}
+
+fn decode(node: &Node) -> Export {
+    accepted(decode_as(node, &tenant()))
+}
+
+fn refusal(node: &Node, principal: &Principal) -> &'static str {
+    match decode_as(node, principal) {
+        Ok(_) => "accepted",
+        Err(error) => name(error),
+    }
+}
+
+#[derive(Debug, PartialEq, Clone)]
+enum Sample {
+    Integer(u64),
+    Float(f64),
+    Level(i64),
+    LevelFloat(f64),
+    Histogram(Shape),
+    End,
+}
+
+#[derive(Debug, PartialEq, Clone)]
+struct Shape {
+    scale: i8,
+    threshold: f64,
+    zeros: u64,
+    count: u64,
+    sum: f64,
+    bounds: Option<(f64, f64)>,
+    positive: Vec<(i32, u64)>,
+    negative: Vec<(i32, u64)>,
+}
+
+#[derive(Debug, PartialEq, Clone)]
+struct Row {
+    scope: String,
+    name: String,
+    labels: Vec<(String, String)>,
+    kind: String,
+    time_ms: u64,
+    start_ms: Option<u64>,
+    value: Sample,
+}
+
+impl Row {
+    fn label(&self, key: &str) -> Option<&str> {
+        let pair = self.labels.iter().find(|(it, _)| it == key);
+        pair.map(|(_, value)| value.as_str())
+    }
+}
+
+fn rows(export: &Export) -> Vec<Row> {
+    let mut rows = vec![];
+    for batch in &batches(export) {
+        for at in 0..batch.sample_count() {
+            let runs = |count: u32, run: &dyn Fn(u32) -> Option<BucketRun>| {
+                let run = |index| run(index).map(|it| (it.offset, it.count)).unwrap();
+                (0..count).map(run).collect::<Vec<_>>()
+            };
+            let kind = match batch.sample_series_kind(at).unwrap() {
+                SeriesKind::DeltaCounterInt { window_ms } => format!("delta int {window_ms}"),
+                SeriesKind::DeltaCounterFloat { window_ms } => format!("delta float {window_ms}"),
+                SeriesKind::DeltaHistogram { window_ms } => format!("delta histogram {window_ms}"),
+                SeriesKind::CumulativeCounterInt => "cumulative int".into(),
+                SeriesKind::CumulativeCounterFloat => "cumulative float".into(),
+                SeriesKind::CumulativeHistogram => "cumulative histogram".into(),
+                SeriesKind::GaugeInt => "gauge int".into(),
+                SeriesKind::GaugeFloat => "gauge float".into(),
+                SeriesKind::UntypedEndOfSeries => "end".into(),
+            };
+            let value = if let Some(it) = batch.sample_histogram(at) {
+                Sample::Histogram(Shape {
+                    scale: it.scale,
+                    threshold: it.zero_threshold.get(),
+                    zeros: it.zero_count,
+                    count: it.count,
+                    sum: it.sum.get(),
+                    bounds: it.min.map(|min| (min.get(), it.max.unwrap().get())),
+                    positive: runs(it.positive_runs, &|run| batch.sample_positive_run(at, run)),
+                    negative: runs(it.negative_runs, &|run| batch.sample_negative_run(at, run)),
+                })
+            } else {
+                match (batch.sample_counter(at), batch.sample_gauge(at)) {
+                    (Some(CounterValue::Integer(it)), _) => Sample::Integer(it),
+                    (Some(CounterValue::Float(it)), _) => Sample::Float(it.get()),
+                    (_, Some(GaugeValue::Integer(it))) => Sample::Level(it),
+                    (_, Some(GaugeValue::Float(it))) => Sample::LevelFloat(it.get()),
+                    _ => Sample::End,
+                }
+            };
+            let label = |index| {
+                let key = batch.sample_label_key(at, index).unwrap();
+                (
+                    key.into(),
+                    batch.sample_label_value(at, index).unwrap().into(),
+                )
+            };
+            rows.push(Row {
+                scope: batch.sample_scope(at).unwrap().into(),
+                name: batch.sample_name(at).unwrap().into(),
+                labels: (0..batch.sample_label_count(at).unwrap())
+                    .map(label)
+                    .collect(),
+                kind,
+                time_ms: batch.sample_timestamp_ms(at).unwrap(),
+                start_ms: batch.sample_start_ms(at),
+                value,
+            });
+        }
+    }
+    rows
+}
+
+fn only(node: Node) -> Row {
+    let export = decode(&simple(vec![node]));
+    assert_eq!(export.rejected_data_points(), 0);
+    let mut rows = rows(&export);
+    assert_eq!(rows.len(), 1);
+    rows.remove(0)
+}
+
+/// What becomes of one metric that has nothing but bad points.
+fn dropped(node: Node) -> [u32; 6] {
+    let export = decode(&simple(vec![node]));
+    assert_eq!(export.batch_count(), 0);
+    assert_eq!(
+        export.rejected_data_points(),
+        u64::from(export.point_count())
+    );
+    counts(export.drops())
+}
+
+const INVALID_VALUE: [u32; 6] = [1, 0, 0, 0, 0, 0];
+const NEGATIVE_COUNTER: [u32; 6] = [0, 1, 0, 0, 0, 0];
+const TIMESTAMP: [u32; 6] = [0, 0, 1, 0, 0, 0];
+const METADATA: [u32; 6] = [0, 0, 0, 1, 0, 0];
+const KIND: [u32; 6] = [0, 0, 0, 0, 1, 0];
+const HISTOGRAM: [u32; 6] = [0, 0, 0, 0, 0, 1];
+
+#[test]
+fn exporters_of_opentelemetry_are_understood() {
+    let exports = exports();
+    assert_eq!(exports.len(), 8);
+    for (exporter, body) in exports {
+        let decoder = if exporter.ends_with("json") {
+            decode_json
+        } else {
+            decode_protobuf
+        };
+        let export = accepted(decoder(&body, &tenant(), run(), 7));
+        let is_js = exporter.starts_with("js");
+        let is_delta = exporter.contains("delta");
+        // Only JavaScript was asked for a histogram with explicit bounds, and only Python for a list in its resource.
+        assert_eq!(
+            counts(export.drops()),
+            [0, 0, 0, 0, is_js.into(), 0],
+            "{exporter}"
+        );
+        assert_eq!(
+            export.attributes_omitted(),
+            exporter.starts_with("python").into()
+        );
+        assert_eq!(export.bounds_dropped(), 0, "{exporter}");
+
+        let rows = rows(&export);
+        assert_eq!(rows.len(), 6, "{exporter}");
+        for row in &rows {
+            assert_eq!(row.scope, "tenant/app/shop/checkout", "{exporter}");
+            assert_eq!(row.label("service.instance.id"), Some("one"));
+            assert_eq!(row.label("otel.scope.name"), Some("shop.meter"));
+            assert_eq!(row.label("otel.scope.version"), Some("1.2.0"));
+        }
+        let find = |name: &str, key: &str, value: &str| {
+            let is_it = |row: &&Row| row.name == name && row.label(key) == Some(value);
+            rows.iter()
+                .find(is_it)
+                .unwrap_or_else(|| panic!("{exporter} has no {name}"))
+        };
+        let get = find("orders", "method", "GET");
+        assert_eq!(get.label("status"), Some("200"));
+        let number = |value: u64| {
+            if is_js {
+                Sample::Float(value as f64)
+            } else {
+                Sample::Integer(value)
+            }
+        };
+        assert_eq!(get.value, number(3), "{exporter}");
+        assert_eq!(find("orders", "method", "PUT").value, number(2));
+        if is_js {
+            assert_eq!(
+                (get.label("cached"), get.label("ratio")),
+                (Some("true"), Some("0.5"))
+            );
+        }
+        assert_eq!(
+            get.kind.starts_with("delta"),
+            is_delta,
+            "{exporter}: {}",
+            get.kind
+        );
+        assert_eq!(get.start_ms.is_none(), is_delta);
+        assert_eq!(
+            find("revenue", "currency", "eur").value,
+            Sample::Float(12.5)
+        );
+        assert_eq!(find("load", "cpu", "0").value, Sample::LevelFloat(0.75));
+        let queue = rows.iter().find(|row| row.name == "queue").unwrap();
+        assert!(matches!(
+            queue.value,
+            Sample::Level(-2) | Sample::LevelFloat(-2.0)
+        ));
+
+        let latency = find("latency", "route", "/cart");
+        assert_eq!(latency.kind.starts_with("delta histogram"), is_delta);
+        let Sample::Histogram(it) = &latency.value else {
+            panic!("{exporter}: {latency:?}")
+        };
+        assert_eq!(
+            (it.count, it.zeros, it.sum, it.bounds.unwrap_or((0.0, 8.0))),
+            (6, 1, 20.75, (0.0, 8.0))
+        );
+        let weights: Vec<u64> = it.positive.iter().map(|run| run.1).collect();
+        assert_eq!(
+            (weights, it.negative.len()),
+            (vec![1, 1, 1, 2], 0),
+            "{exporter}"
+        );
+    }
+}
+
+#[test]
+fn numbers_keep_their_type_and_temporality() {
+    let point = |value| number(value, &[("a", text("b"))]);
+    let row = only(sum("hits", 1, true, vec![point(Signed(7))]));
+    assert_eq!(
+        (row.kind.as_str(), row.start_ms, row.value),
+        ("delta int 60000", None, Sample::Integer(7))
+    );
+    assert_eq!(
+        (row.scope.as_str(), row.name.as_str(), row.time_ms),
+        ("tenant/app", "hits", TIME / 1_000_000)
+    );
+    let labels = [
+        ("a", "b"),
+        ("otel.scope.name", "meter"),
+        ("otel.scope.version", "2"),
+    ];
+    assert_eq!(
+        row.labels,
+        labels.map(|(key, value)| (key.to_string(), value.to_string()))
+    );
+
+    let row = only(sum("hits", 2, true, vec![point(Double(0.1))]));
+    let start = Some(START / 1_000_000);
+    assert_eq!(
+        (row.kind.as_str(), row.start_ms, row.value),
+        ("cumulative float", start, Sample::Float(0.1))
+    );
+    let unknown = without(point(Signed(i64::MAX)), 2);
+    let row = only(sum("hits", 2, true, vec![unknown.clone()]));
+    assert_eq!(
+        (row.start_ms, row.value),
+        (None, Sample::Integer(i64::MAX as u64))
+    );
+    let zero = with(unknown, 2, "startTimeUnixNano", Fixed(0));
+    assert_eq!(only(sum("hits", 2, true, vec![zero])).start_ms, None);
+
+    // Negative zero is no negative counter.
+    let Sample::Float(zero) = only(sum("hits", 1, true, vec![point(Double(-0.0))])).value else {
+        panic!()
+    };
+    assert_eq!(zero.to_bits(), 0);
+
+    // An up-down counter is a level, also when it is negative.
+    let row = only(sum("queue", 2, false, vec![point(Signed(-7))]));
+    assert_eq!(
+        (row.kind.as_str(), row.start_ms, row.value),
+        ("gauge int", None, Sample::Level(-7))
+    );
+    let row = only(gauge("load", vec![without(point(Double(-2.5)), 2)]));
+    assert_eq!(
+        (row.kind.as_str(), row.start_ms, row.value),
+        ("gauge float", None, Sample::LevelFloat(-2.5))
+    );
+    assert_eq!(
+        only(gauge("load", vec![point(Signed(i64::MIN))])).value,
+        Sample::Level(i64::MIN)
+    );
+
+    // Below a millisecond the wire still needs a window.
+    let short = with(point(Signed(1)), 2, "startTimeUnixNano", Fixed(TIME - 1));
+    assert_eq!(only(sum("hits", 1, true, vec![short])).kind, "delta int 1");
+    // Windows that meet in time meet in the wire too, wherever in a millisecond they do.
+    let middle = START + 30_000_999_999;
+    let first = with(point(Signed(1)), 3, "timeUnixNano", Fixed(middle));
+    let second = with(point(Signed(1)), 2, "startTimeUnixNano", Fixed(middle));
+    assert_eq!(
+        only(sum("hits", 1, true, vec![first])).kind,
+        "delta int 30000"
+    );
+    assert_eq!(
+        only(sum("hits", 1, true, vec![second])).kind,
+        "delta int 30000"
+    );
+
+    let ended = with(without(point(Signed(1)), 6), 8, "flags", Unsigned(1));
+    for node in [
+        gauge("load", vec![ended.clone()]),
+        sum("hits", 1, true, vec![ended]),
+    ] {
+        let row = only(node);
+        assert_eq!((row.kind.as_str(), row.value), ("end", Sample::End));
+    }
+}
+
+#[test]
+fn exponential_histograms_keep_their_buckets() {
+    let expected = Shape {
+        scale: 0,
+        threshold: 0.25,
+        zeros: 1,
+        count: 5,
+        sum: 7.5,
+        bounds: Some((-3.0, 6.0)),
+        positive: vec![(0, 1), (1, 1), (2, 1)],
+        negative: vec![(1, 1)],
+    };
+    let read = |point: Node| {
+        let export = decode(&simple(vec![exponential("latency", 1, vec![point])]));
+        assert_eq!(export.rejected_data_points(), 0);
+        let row = rows(&export).remove(0);
+        assert_eq!(row.kind, "delta histogram 60000");
+        let Sample::Histogram(shape) = row.value else {
+            panic!()
+        };
+        (shape, export.bounds_dropped())
+    };
+    let point = histogram_point();
+    assert_eq!(read(point.clone()), (expected.clone(), 0));
+    let row = only(exponential("latency", 2, vec![point.clone()]));
+    assert_eq!(
+        (row.kind.as_str(), row.start_ms),
+        ("cumulative histogram", Some(START / 1_000_000))
+    );
+    assert_eq!(row.value, Sample::Histogram(expected.clone()));
+
+    // A value just above 4 that a logarithm put into the bucket up to 4, and other bounds that can't be.
+    let unbounded = Shape {
+        bounds: None,
+        ..expected
+    };
+    let rounded = f64::from_bits(4f64.to_bits() - 1);
+    for (min, max) in [
+        (-3.0, rounded),
+        (-2.0, 6.0),
+        (6.0, -3.0),
+        (-3.0, f64::INFINITY),
+        (f64::NAN, 6.0),
+    ] {
+        let point = with(
+            with(point.clone(), 12, "min", Double(min)),
+            13,
+            "max",
+            Double(max),
+        );
+        assert_eq!(read(point), (unbounded.clone(), 1), "{min} {max}");
+    }
+    assert_eq!(read(without(point.clone(), 12)), (unbounded.clone(), 1));
+    assert_eq!(read(without(point.clone(), 13)), (unbounded.clone(), 1));
+    assert_eq!(
+        read(without(without(point.clone(), 12), 13)),
+        (unbounded, 0)
+    );
+
+    // The extremes of what a sketch has.
+    let wide = |count: usize, scale| {
+        let node = with(point.clone(), 4, "count", Fixed(count as u64 + 2));
+        let node = with(node, 8, "positive", buckets(-80, &vec![1; count]));
+        with(without(without(node, 12), 13), 6, "scale", Zigzag(scale))
+    };
+    let node = without(wide(160, 20), 14);
+    let node = with(node, 9, "negative", buckets(1, &[1]));
+    let (shape, _) = read(node);
+    assert_eq!(
+        (shape.positive.len(), shape.positive[159], shape.scale),
+        (160, (79, 1), 20)
+    );
+    let empty = Node(point.0[..3].to_vec());
+    let (shape, corrected) = read(empty.clone());
+    assert_eq!(
+        (shape.count, shape.sum, shape.bounds, corrected),
+        (0, 0.0, None, 0)
+    );
+    // Python starts with these before it sees a value.
+    let empty = with(empty, 12, "min", Double(f64::INFINITY));
+    assert_eq!(read(with(empty, 13, "max", Double(f64::NEG_INFINITY))).1, 1);
+
+    let gone = |point| dropped(exponential("latency", 1, vec![point]));
+    assert_eq!(gone(wide(161, 0)), HISTOGRAM);
+    assert_eq!(gone(wide(3, 21)), HISTOGRAM);
+    assert_eq!(gone(wide(3, -5)), HISTOGRAM);
+    assert_eq!(gone(without(point.clone(), 5)), HISTOGRAM);
+    assert_eq!(gone(with(point.clone(), 4, "count", Fixed(6))), HISTOGRAM);
+    assert_eq!(
+        gone(with(point.clone(), 7, "zeroCount", Fixed(u64::MAX))),
+        HISTOGRAM
+    );
+    assert_eq!(
+        gone(with(point.clone(), 14, "zeroThreshold", Double(3.0))),
+        HISTOGRAM
+    );
+    assert_eq!(
+        gone(with(
+            point.clone(),
+            8,
+            "positive",
+            buckets(i32::MAX, &[1, 1, 1])
+        )),
+        HISTOGRAM
+    );
+    for sum in [f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            gone(with(point.clone(), 5, "sum", Double(sum))),
+            INVALID_VALUE
+        );
+    }
+    for threshold in [-1.0, f64::NAN] {
+        assert_eq!(
+            gone(with(point.clone(), 14, "zeroThreshold", Double(threshold))),
+            INVALID_VALUE
+        );
+    }
+}
+
+#[test]
+fn bad_points_are_dropped_and_counted_one_by_one() {
+    let point = |value| number(value, &[]);
+    let hits = |temporality, point| sum("hits", temporality, true, vec![point]);
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(dropped(hits(1, point(Double(value)))), INVALID_VALUE);
+        assert_eq!(
+            dropped(gauge("load", vec![point(Double(value))])),
+            INVALID_VALUE
+        );
+    }
+    assert_eq!(
+        dropped(gauge("load", vec![without(point(Signed(1)), 6)])),
+        INVALID_VALUE
+    );
+    assert_eq!(dropped(hits(2, point(Signed(-1)))), NEGATIVE_COUNTER);
+    assert_eq!(dropped(hits(1, point(Double(-0.5)))), NEGATIVE_COUNTER);
+
+    let one = point(Signed(1));
+    assert_eq!(
+        dropped(gauge("load", vec![without(one.clone(), 3)])),
+        TIMESTAMP
+    );
+    assert_eq!(dropped(hits(1, without(one.clone(), 2))), TIMESTAMP);
+    for temporality in [1, 2] {
+        let from = |start| {
+            let point = with(one.clone(), 2, "startTimeUnixNano", Fixed(start));
+            hits(temporality, point)
+        };
+        assert_eq!(dropped(from(TIME + 1)), TIMESTAMP);
+        // As the JavaScript SDK has it for the first value of an observable counter.
+        assert_eq!(
+            only(from(TIME)).value,
+            only(hits(temporality, one.clone())).value
+        );
+    }
+
+    for temporality in [0, 3] {
+        assert_eq!(dropped(hits(temporality, one.clone())), KIND);
+        assert_eq!(
+            dropped(exponential("latency", temporality, vec![histogram_point()])),
+            KIND
+        );
+    }
+    assert_eq!(dropped(sum("queue", 1, false, vec![one.clone()])), KIND);
+    let body = Node(vec![(1, "dataPoints", List(vec![Node(vec![])]))]);
+    assert_eq!(
+        dropped(metric("classic", 9, "histogram", body.clone())),
+        KIND
+    );
+    assert_eq!(dropped(metric("quantiles", 11, "summary", body)), KIND);
+
+    let long = "x".repeat(257);
+    for name in ["", "line\nfeed", &long] {
+        assert_eq!(dropped(gauge(name, vec![one.clone()])), METADATA);
+    }
+    let labeled = |pairs: &[(&str, Value)]| dropped(gauge("load", vec![number(Signed(1), pairs)]));
+    assert_eq!(labeled(&[("a", text(&long))]), METADATA);
+    assert_eq!(labeled(&[(&long, text("a"))]), METADATA);
+    assert_eq!(labeled(&[("", text("a"))]), METADATA);
+    assert_eq!(labeled(&[("__name__", text("a"))]), METADATA);
+    assert_eq!(labeled(&[("a", text("1")), ("a", text("2"))]), METADATA);
+    assert_eq!(labeled(&[("a", Counts(vec![]))]), METADATA);
+    let keys: Vec<_> = (0..63).map(|index| format!("k{index}")).collect();
+    let many: Vec<_> = keys.iter().map(|key| (key.as_str(), text("v"))).collect();
+    // The library has two more.
+    assert_eq!(labeled(&many), METADATA);
+    assert_eq!(
+        only(gauge("load", vec![number(Signed(1), &many[1..])]))
+            .labels
+            .len(),
+        64
+    );
+
+    // Good points next to bad ones stay.
+    let export = decode(&request(vec![
+        resource_metrics(
+            &[("service.name", text("a"))],
+            vec![
+                gauge(
+                    "load",
+                    vec![
+                        point(Double(f64::NAN)),
+                        point(Double(1.0)),
+                        point(Double(f64::INFINITY)),
+                    ],
+                ),
+                sum("hits", 1, true, vec![point(Signed(-1)), point(Signed(2))]),
+            ],
+        ),
+        resource_metrics(
+            &[("service.name", text("b"))],
+            vec![gauge("load", vec![point(Double(3.0))])],
+        ),
+        resource_metrics(
+            &[("service.name", text("a"))],
+            vec![sum("hits", 0, true, vec![point(Signed(1))])],
+        ),
+    ]));
+    assert_eq!(rows(&export).len(), 3);
+    assert_eq!(
+        (export.point_count(), export.rejected_data_points()),
+        (7, 4)
+    );
+    assert_eq!(export.invalid_value_dropped(), 3);
+    assert_eq!(counts(export.drops()), [2, 1, 0, 0, 1, 0]);
+    // What was lost belongs to the scope that lost it.
+    assert_eq!(export.scope_count(), 2);
+    let scope = |index| {
+        let drops = counts(export.scope_drops(index).unwrap());
+        (
+            export.scope(index).unwrap(),
+            export.scope_quality(index).unwrap().bits(),
+            drops,
+        )
+    };
+    assert_eq!(scope(0), ("tenant/app/a", 16, [2, 1, 0, 0, 1, 0]));
+    assert_eq!(scope(1), ("tenant/app/b", 0, [0; 6]));
+    assert!(export.scope(2).is_none());
+
+    let message = "invalid_value=2, negative_counter=1, kind=1";
+    let json =
+        format!(r#"{{"partialSuccess":{{"rejectedDataPoints":"4","errorMessage":"{message}"}}}}"#);
+    assert!(export.json_response().is_ok_and(|it| it == json));
+    let inner = [&[8, 4, 0x12, message.len() as u8], message.as_bytes()].concat();
+    let binary = [&[0x0a, inner.len() as u8], &inner[..]].concat();
+    assert!(export.protobuf_response().is_ok_and(|it| it == binary));
+    let export = decode(&simple(vec![gauge("load", vec![one])]));
+    assert!(export.json_response().is_ok_and(|it| it == "{}"));
+    assert!(export.protobuf_response().is_ok_and(|it| it.is_empty()));
+}
+
+#[test]
+fn a_foreign_scope_or_reserved_name_refuses_the_whole_request() {
+    let good = || gauge("load", vec![number(Signed(1), &[])]);
+    let at = |scope: &str| {
+        let first = resource_metrics(&[], vec![good()]);
+        request(vec![
+            first,
+            resource_metrics(&[("metrics.scope", text(scope))], vec![good()]),
+        ])
+    };
+    let role = |role| Principal::scoped("tenant", role, "tenant/app").unwrap();
+    let root = |role| Principal::root(role, "tenant/app").unwrap();
+
+    let export = decode(&at("tenant/other"));
+    assert_eq!(
+        rows(&export)
+            .iter()
+            .map(|row| row.scope.as_str())
+            .collect::<Vec<_>>(),
+        ["tenant/app", "tenant/other"]
+    );
+    for scope in ["other", "tenant2", "tenan", ".self", ".self/disk"] {
+        assert_eq!(refusal(&at(scope), &tenant()), "Unauthorized", "{scope}");
+        assert_eq!(
+            refusal(&at(scope), &role(PrincipalRole::System)),
+            "Unauthorized",
+            "{scope}"
+        );
+    }
+    let long = "x".repeat(4097);
+    for scope in [
+        "",
+        "/",
+        "tenant/",
+        "tenant/../other",
+        "tenant/.metrics",
+        "tenant/a\nb",
+        "tenant/*",
+        &long,
+    ] {
+        assert_eq!(
+            refusal(&at(scope), &root(PrincipalRole::System)),
+            "InvalidScope",
+            "{scope}"
+        );
+    }
+    let list = request(vec![resource_metrics(
+        &[("metrics.scope", Counts(vec![]))],
+        vec![],
+    )]);
+    assert_eq!(refusal(&list, &tenant()), "InvalidScope");
+    for role in [PrincipalRole::Tenant, PrincipalRole::Relay] {
+        assert_eq!(refusal(&at(".self/disk"), &root(role)), "Unauthorized");
+        assert_eq!(refusal(&at("other"), &root(role)), "accepted");
+    }
+    assert_eq!(
+        refusal(&at(".self/disk"), &root(PrincipalRole::System)),
+        "accepted"
+    );
+
+    for name in ["moq", "moq.relay.bytes"] {
+        // Even one without points is an attempt.
+        for points in [vec![], vec![number(Signed(1), &[])]] {
+            let node = simple(vec![good(), gauge(name, points)]);
+            assert_eq!(refusal(&node, &tenant()), "Unauthorized", "{name}");
+            assert_eq!(refusal(&node, &role(PrincipalRole::Relay)), "accepted");
+            assert_eq!(refusal(&node, &role(PrincipalRole::System)), "accepted");
+        }
+    }
+    assert_eq!(
+        refusal(&simple(vec![gauge("moqtail", vec![])]), &tenant()),
+        "accepted"
+    );
+
+    // The base is part of the grant, too.
+    assert!(Principal::scoped("tenant", PrincipalRole::Tenant, "other").is_none());
+    assert!(Principal::scoped("tenant/app", PrincipalRole::System, "tenant").is_none());
+    assert!(Principal::root(PrincipalRole::Relay, ".self").is_none());
+    assert!(Principal::root(PrincipalRole::System, ".self").is_some());
+    assert!(Principal::root(PrincipalRole::System, "a//b").is_none());
+}
+
+#[test]
+fn resources_become_a_scope_and_labels() {
+    let point = |pairs: &[(&str, Value)]| gauge("load", vec![number(Signed(1), pairs)]);
+    let read = |resource: &[(&str, Value)], pairs: &[(&str, Value)]| {
+        let export = decode(&request(vec![resource_metrics(
+            resource,
+            vec![point(pairs)],
+        )]));
+        (rows(&export).remove(0), export.attributes_omitted())
+    };
+    let (row, omitted) = read(
+        &[
+            ("service.namespace", text("a/b")),
+            ("service.name", text("back\\slash")),
+            ("host", text("one")),
+            ("empty", text("")),
+            ("args", Counts(vec![])),
+            ("command", text(&"x".repeat(300))),
+            ("__internal", text("x")),
+            ("control", text("a\u{7}")),
+        ],
+        &[("host", text("two")), ("none", text(""))],
+    );
+    assert_eq!(
+        (row.scope.as_str(), omitted),
+        (r"tenant/app/a\/b/back\\slash", 4)
+    );
+    // The key that both have doesn't hide which resource it is.
+    assert_eq!(
+        (row.label("host"), row.label("resource.host")),
+        (Some("two"), Some("one"))
+    );
+    assert_eq!(row.labels.len(), 4);
+
+    // A scope of its own leaves the service as labels.
+    let service = [
+        ("service.name", text("api")),
+        ("metrics.scope", text("tenant/x")),
+        ("service.namespace", text("shop")),
+    ];
+    let (row, _) = read(&service, &[]);
+    assert_eq!(row.scope, "tenant/x");
+    assert_eq!(
+        (row.label("service.name"), row.label("service.namespace")),
+        (Some("api"), Some("shop"))
+    );
+    assert_eq!(row.label("metrics.scope"), None);
+
+    let refused = |resource: &[(&str, Value)]| {
+        let node = request(vec![resource_metrics(resource, vec![point(&[])])]);
+        refusal(&node, &tenant())
+    };
+    for name in [
+        "..",
+        "*",
+        ".metrics",
+        "a\nb",
+        &"x".repeat(4000),
+        &"x".repeat(5000),
+    ] {
+        assert_eq!(refused(&[("service.name", text(name))]), "InvalidScope");
+    }
+    assert_eq!(refused(&[("service.name", Counts(vec![]))]), "InvalidScope");
+    for key in ["service.name", "metrics.scope", "host"] {
+        assert_eq!(
+            refused(&[(key, text("tenant/a")), (key, text("tenant/b"))]),
+            "Malformed",
+            "{key}"
+        );
+    }
+    let keys: Vec<_> = (0..65).map(|index| format!("k{index}")).collect();
+    let many: Vec<_> = keys.iter().map(|key| (key.as_str(), text("v"))).collect();
+    // The surplus is left out, which costs the next resource nothing.
+    let crowd = resource_metrics(&many, vec![point(&[])]);
+    let next = resource_metrics(&[("host", text("one"))], vec![point(&[])]);
+    let export = decode(&request(vec![crowd, next]));
+    assert_eq!(export.attributes_omitted(), 1);
+    assert!(
+        rows(&export)
+            .iter()
+            .any(|row| row.label("host") == Some("one"))
+    );
+
+    // Instrumentation scopes can have attributes, too.
+    let library = Node(vec![(
+        3,
+        "attributes",
+        attributes(&[("team", text("core")), ("name", Int(-5))]),
+    )]);
+    let scope_metrics = Node(vec![
+        (1, "scope", Message(library)),
+        (2, "metrics", List(vec![point(&[])])),
+    ]);
+    let export = decode(&request(vec![Node(vec![(
+        2,
+        "scopeMetrics",
+        List(vec![scope_metrics]),
+    )])]));
+    let row = rows(&export).remove(0);
+    let labels: Vec<_> = row
+        .labels
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    assert_eq!(
+        labels,
+        [("otel.scope.name", "-5"), ("otel.scope.team", "core")]
+    );
+}
+
+#[test]
+fn attribute_values_are_the_shortest_text_that_reads_back() {
+    let shown = |value| {
+        let row = only(gauge("load", vec![number(Signed(1), &[("v", value)])]));
+        row.label("v").unwrap().to_string()
+    };
+    for (value, expected) in [
+        (Bool(true), "true"),
+        (Bool(false), "false"),
+        (Int(0), "0"),
+        (Int(i64::MIN), "-9223372036854775808"),
+        (Int(i64::MAX), "9223372036854775807"),
+        (Double(0.0), "0"),
+        (Double(-0.0), "0"),
+        (Double(100.0), "100"),
+        (Double(-0.5), "-0.5"),
+        (Double(0.00002), "0.00002"),
+        (Double(1.005), "1.005"),
+        (Double(9_007_199_254_740_992.0), "9007199254740992"),
+        (Double(1e16), "1e16"),
+        (Double(1e-30), "1e-30"),
+        (Double(f64::NAN), "NaN"),
+        (Double(f64::NEG_INFINITY), "-Infinity"),
+        (Text("héllo 😀".into()), "héllo 😀"),
+    ] {
+        assert_eq!(shown(value.clone()), expected, "{value:?}");
+    }
+    fuzz::cases("attribute floats", 300, |rng| {
+        let near = (rng.wide() as f64) / 10f64.powi(rng.below(25) as i32);
+        for value in [near, -near, f64::from_bits(rng.next())] {
+            if value.is_finite() {
+                let shown = shown(Double(value));
+                assert_eq!(shown.parse::<f64>().unwrap(), value, "{shown}");
+                let digits = shown.split('e').next().unwrap().replace(['.', '-'], "");
+                let digits = digits.trim_matches('0');
+                let fewest = format!("{value:e}");
+                let fewest = fewest.split('e').next().unwrap().replace(['.', '-'], "");
+                assert_eq!(digits, fewest.trim_matches('0'), "{value:?}");
+            }
+        }
+    });
+}
+
+/// A request with all kinds of points, good and bad.
+fn arbitrary(rng: &mut Rng) -> Node {
+    let resources = (0..1 + rng.below(3)).map(|_| {
+        let mut pairs = vec![];
+        for (key, chances) in [
+            ("service.name", 2),
+            ("host", 2),
+            ("metrics.scope", 8),
+            ("list", 5),
+        ] {
+            if rng.one_in(chances) {
+                let value = match key {
+                    "metrics.scope" => text(*rng.pick(&["tenant/x", "tenant", "tenant/a\\/b"])),
+                    "list" => Counts(vec![]),
+                    _ => text(*rng.pick(&["a", "b/c", "ü\"\\", ""])),
+                };
+                pairs.push((key, value));
+            }
+        }
+        let metrics = (0..rng.below(5)).map(|_| arbitrary_metric(rng)).collect();
+        resource_metrics(&pairs, metrics)
+    });
+    request(resources.collect())
+}
+
+fn arbitrary_metric(rng: &mut Rng) -> Node {
+    let name = *rng.pick(&["a", "b.c", "long name", "bad\n", "é"]);
+    let temporality = rng.below(4) as u32;
+    let kind = rng.below(5);
+    let points = (0..rng.below(4)).map(|_| {
+        if kind == 4 {
+            return arbitrary_histogram(rng);
+        }
+        let value = match rng.below(4) {
+            0 => Signed(rng.wide() as i64),
+            1 => Signed(-(rng.below(9) as i64)),
+            2 => Double(rng.below(1000) as f64 / 8.0),
+            _ => Double(f64::from_bits(rng.next())),
+        };
+        let mut pairs = vec![];
+        for key in ["host", "x", "y"] {
+            if rng.one_in(2) {
+                let value = match rng.below(5) {
+                    0 => Int(rng.next() as i64),
+                    1 => Bool(rng.one_in(2)),
+                    2 => Double(rng.below(100) as f64 / 7.0),
+                    3 => text(""),
+                    _ => text("v"),
+                };
+                pairs.push((key, value));
+            }
+        }
+        let mut point = number(value, &pairs);
+        if rng.one_in(4) {
+            let time = START + rng.below(3) * 500_000;
+            point = with(point, 3, "timeUnixNano", Fixed(time));
+        }
+        if rng.one_in(6) {
+            point = without(point, 2);
+        }
+        if rng.one_in(10) {
+            point = with(point, 8, "flags", Unsigned(rng.below(4) as u32));
+        }
+        point
+    });
+    let points = points.collect();
+    match kind {
+        0 => gauge(name, points),
+        4 => exponential(name, temporality, points),
+        _ => sum(name, temporality, kind != 1, points),
+    }
+}
+
+fn arbitrary_histogram(rng: &mut Rng) -> Node {
+    let mut side = || (0..rng.below(6)).map(|_| rng.below(3)).collect::<Vec<_>>();
+    let (positive, negative) = (side(), side());
+    let zeros = rng.below(3);
+    let count = zeros + positive.iter().chain(&negative).sum::<u64>() + u64::from(rng.one_in(8));
+    let mut point = Node(vec![
+        (1, "attributes", attributes(&[])),
+        (2, "startTimeUnixNano", Fixed(START)),
+        (3, "timeUnixNano", Fixed(TIME)),
+        (4, "count", Fixed(count)),
+        (6, "scale", Zigzag(rng.below(28) as i32 - 6)),
+        (7, "zeroCount", Fixed(zeros)),
+        (8, "positive", buckets(rng.below(9) as i32 - 4, &positive)),
+        (9, "negative", buckets(rng.below(9) as i32 - 4, &negative)),
+    ]);
+    for (number, name, chances) in [
+        (5, "sum", 6),
+        (12, "min", 2),
+        (13, "max", 2),
+        (14, "zeroThreshold", 2),
+    ] {
+        if !rng.one_in(chances) {
+            let value = if count == 0 {
+                0.0
+            } else {
+                rng.below(64) as f64 / 8.0 - 2.0
+            };
+            point = with(point, number, name, Double(value));
+        }
+    }
+    point
+}
+
+#[test]
+fn both_encodings_mean_the_same_however_they_are_written() {
+    let mut seen = [0u64; 4];
+    fuzz::cases("encodings", 1500, |rng| {
+        let node = arbitrary(rng);
+        let expected = decode_as(&node, &tenant());
+        if let Ok(export) = &expected {
+            seen[0] += export.point_count() as u64;
+            seen[1] += export.rejected_data_points();
+            seen[2] += export.bounds_dropped() as u64;
+            seen[3] += rows(export)
+                .iter()
+                .filter(|row| matches!(row.value, Sample::Histogram(_)))
+                .count() as u64;
+        }
+        // The two passes over each message make the order of its fields irrelevant.
+        let shuffled = protobuf(&node, &mut Style(Some(rng)));
+        let expected = dump(expected);
+        assert_eq!(
+            dump(decode_protobuf(&shuffled, &tenant(), run(), 7)),
+            expected
+        );
+        let written = json(&node, &mut Style(Some(rng)));
+        assert_eq!(
+            dump(decode_json(written.as_bytes(), &tenant(), run(), 7)),
+            expected,
+            "{written}"
+        );
+    });
+    if std::env::var("METRICS_FUZZ_SEED").is_err() {
+        assert!(seen.iter().all(|count| *count > 0), "{seen:?}");
+    }
+}
+
+#[test]
+fn ambiguous_protobuf_is_refused() {
+    let read = |bytes: &[u8]| {
+        decode_protobuf(bytes, &tenant(), run(), 7)
+            .map(|_| ())
+            .map_err(name)
+    };
+    let point = pb(&number(Signed(1), &[]));
+    let plain = &mut Style(None);
+    let mut wrap = |metric: &[u8]| {
+        let scope = delimited(2, metric, plain);
+        delimited(1, &delimited(2, &scope, plain), plain)
+    };
+    let body = delimited(5, &delimited(1, &point, &mut Style(None)), &mut Style(None));
+    let title = delimited(1, b"load", &mut Style(None));
+    assert!(read(&wrap(&[&title[..], &body].concat())) == Ok(()));
+    for metric in [
+        [&title[..], &title, &body].concat(),
+        [&title[..], &body, &body].concat(),
+        // A gauge and a sum, a name as a number, and a name that isn't text.
+        [&title[..], &body, &[0x3a, 0]].concat(),
+        [&[8, 1], &body[..]].concat(),
+        [&[0x0a, 1, 0xff], &body[..]].concat(),
+    ] {
+        assert!(read(&wrap(&metric)) == Err("Malformed"), "{}", hex(&metric));
+    }
+    // An integer and a float at once.
+    let both = delimited(
+        1,
+        &[&point[..], &[0x21, 0, 0, 0, 0, 0, 0, 0, 0]].concat(),
+        &mut Style(None),
+    );
+    let metric = [&title[..], &delimited(5, &both, &mut Style(None))].concat();
+    assert!(read(&wrap(&metric)) == Err("Malformed"));
+    // A group, field 0, a field number that is too large, varints that are, and lengths past the end.
+    let cases: [&[u8]; 9] = [
+        &[0x0b, 0x0c],
+        &[0x00, 0x00],
+        &[0x80, 0x80, 0x80, 0x80, 0x10, 0x00],
+        &[
+            0x10, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02,
+        ],
+        &[
+            0x10, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00,
+        ],
+        &[0x0a, 0x01],
+        &[
+            0x0a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
+        ],
+        &[0x11, 0, 0, 0],
+        &[0x15, 0, 0],
+    ];
+    for bytes in cases {
+        assert!(read(bytes) == Err("Malformed"), "{}", hex(bytes));
+    }
+    assert!(read(&[]) == Ok(()));
+    // Redundant groups are fine up to the ten bytes that a varint may have.
+    let padded = [
+        0x10, 0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00,
+    ];
+    assert!(read(&padded) == Ok(()));
+
+    for (exporter, body) in exports()
+        .into_iter()
+        .filter(|(name, _)| !name.ends_with("json"))
+    {
+        for cut in 1..body.len() {
+            assert!(
+                read(&body[..cut]) == Err("Malformed"),
+                "{exporter} cut at {cut}"
+            );
+        }
+    }
+}
+
+#[test]
+fn json_is_read_strictly() {
+    let read = |text: &str| match decode_json(text.as_bytes(), &tenant(), run(), 7) {
+        Ok(export) => format!("{}", export.point_count()),
+        Err(error) => name(error).into(),
+    };
+    for text in [
+        "{}",
+        " \t\r\n{ } \n",
+        r#"{"resourceMetrics":[]}"#,
+        r#"{"resourceMetrics":null}"#,
+        r#"{"resource_metrics":7}"#,
+        r#"{"x":[],"x":{},"y":[[[]],{"":""}],"z":"\"\\\/\b\f\n\r\t\u0000"}"#,
+        r#"{"x":[0,-0,1.5,-1e9,1E+2,0.1e-2]}"#,
+        r#"{"resourceMetrics":[{"resource":null,"scopeMetrics":[{"metrics":[{}]}]}]}"#,
+    ] {
+        assert_eq!(read(text), "0", "{text}");
+    }
+    for text in [
+        "",
+        " ",
+        "[]",
+        "null",
+        "7",
+        "\"\"",
+        "{",
+        "}",
+        "{]",
+        "{}}",
+        "{}{}",
+        "{} x",
+        "{,}",
+        r#"{"x"}"#,
+        r#"{"x":}"#,
+        r#"{"x":1,}"#,
+        r#"{"x":1 "y":2}"#,
+        r#"{"x":[1,]}"#,
+        r#"{"x":[,1]}"#,
+        r#"{"x":[1}"#,
+        r#"{"x":{"y":1]}"#,
+        r#"{x:1}"#,
+        r#"{"x":01}"#,
+        r#"{"x":+1}"#,
+        r#"{"x":.5}"#,
+        r#"{"x":5.}"#,
+        r#"{"x":-}"#,
+        r#"{"x":1e}"#,
+        r#"{"x":NaN}"#,
+        r#"{"x":nul}"#,
+        r#"{"x":True}"#,
+        r#"{"x":'a'}"#,
+        r#"{"x":"a}"#,
+        r#"{"x":"\x"}"#,
+        r#"{"x":"\u12g4"}"#,
+        r#"{"x":"\u12"}"#,
+        r#"{"x":"\ud800"}"#,
+        r#"{"x":"\ud800\u0041"}"#,
+        r#"{"x":"\udc00"}"#,
+        "{\"x\":\"\n\"}",
+        r#"{"resourceMetrics":{}}"#,
+        r#"{"resourceMetrics":[[]]}"#,
+        r#"{"resourceMetrics":[null]}"#,
+        r#"{"resourceMetrics":[1]}"#,
+        r#"{"resourceMetrics":"a"}"#,
+        // The same key twice, once in disguise.
+        r#"{"resourceMetrics":[],"resourceMetrics":[]}"#,
+        r#"{"resourceMetrics":[],"\u0072esourceMetrics":[]}"#,
+        r#"{"resourceMetrics":[{"resource":[]}]}"#,
+    ] {
+        assert_eq!(read(text), "Malformed", "{text}");
+    }
+    assert!(decode_json(b"{\"x\":\"\xff\"}", &tenant(), run(), 7).is_err());
+
+    let point = |fields: &str| {
+        read(&format!(
+            r#"{{"resourceMetrics":[{{"scopeMetrics":[{{"metrics":[{{"name":"a","gauge":{{"dataPoints":[{{{fields}}}]}}}}]}}]}}]}}"#
+        ))
+    };
+    for fields in [
+        r#""timeUnixNano":"18446744073709551615","asInt":"-9223372036854775808""#,
+        r#""timeUnixNano":1,"asDouble":"1.5e3""#,
+        r#""timeUnixNano":1,"asDouble":1e400"#,
+        r#""timeUnixNano":1,"asInt":null"#,
+    ] {
+        assert_eq!(point(fields), "1", "{fields}");
+    }
+    for fields in [
+        r#""timeUnixNano":"18446744073709551616""#,
+        r#""timeUnixNano":-1"#,
+        r#""timeUnixNano":"+1""#,
+        r#""timeUnixNano":" 1""#,
+        r#""timeUnixNano":"""#,
+        r#""timeUnixNano":1.5"#,
+        r#""timeUnixNano":true"#,
+        r#""asInt":"9223372036854775808""#,
+        r#""asDouble":"inf""#,
+        r#""asDouble":"nan""#,
+        r#""asDouble":"1 ""#,
+        r#""asDouble":".5""#,
+        r#""asDouble":"""#,
+        r#""flags":4294967296"#,
+        r#""asInt":1,"asDouble":1"#,
+        r#""attributes":[{"key":7}]"#,
+        r#""attributes":[{"key":"a","value":{"boolValue":"true"}}]"#,
+        r#""attributes":[{"key":"a","value":{"stringValue":7}}]"#,
+        r#""attributes":[{"key":"a","value":{"bytesValue":7}}]"#,
+    ] {
+        assert_eq!(point(fields), "Malformed", "{fields}");
+    }
+
+    for (exporter, body) in exports()
+        .into_iter()
+        .filter(|(name, _)| name.ends_with("json"))
+    {
+        for cut in 0..body.len() {
+            let result = decode_json(&body[..cut], &tenant(), run(), 7);
+            assert!(
+                matches!(result, Err(OtlpError::Malformed)),
+                "{exporter} cut at {cut}"
+            );
+        }
+    }
+}
+
+#[test]
+fn numbers_in_json_are_the_nearest_floats() {
+    fuzz::cases("json floats", 2000, |rng| {
+        let value = f64::from_bits(rng.next());
+        if !value.is_finite() {
+            return;
+        }
+        let texts = [
+            format!("{value}"),
+            format!("{value:e}"),
+            format!("{value:.25e}"),
+        ];
+        let text = rng.pick(&texts).clone();
+        let body = format!(
+            r#"{{"resourceMetrics":[{{"scopeMetrics":[{{"metrics":[{{"name":"a","gauge":{{"dataPoints":[{{"timeUnixNano":1,"asDouble":{text}}}]}}}}]}}]}}]}}"#
+        );
+        let export = accepted(decode_json(body.as_bytes(), &tenant(), run(), 7));
+        let Sample::LevelFloat(read) = rows(&export)[0].value else {
+            panic!()
+        };
+        assert_eq!(
+            read.to_bits(),
+            text.parse::<f64>().unwrap().to_bits(),
+            "{text}"
+        );
+    });
+}
+
+#[test]
+fn requests_have_budgets() {
+    let read = |bytes: &[u8]| decode_protobuf(bytes, &tenant(), run(), 7).map_err(name);
+    let is_limit = |bytes: &[u8]| matches!(read(bytes), Err("Limit"));
+
+    // The payload, of a field that is skipped.
+    let filler = |size: usize| [&[0x12][..], &varint(size as u64), &vec![0; size]].concat();
+    assert!(read(&filler(MAX_REQUEST_BYTES - 5)).is_ok());
+    assert_eq!(filler(MAX_REQUEST_BYTES - 5).len(), MAX_REQUEST_BYTES);
+    assert!(is_limit(&filler(MAX_REQUEST_BYTES - 4)));
+    let spaces = |size: usize| [&b"{}"[..], &vec![b' '; size - 2]].concat();
+    assert!(decode_json(&spaces(MAX_REQUEST_BYTES), &tenant(), run(), 7).is_ok());
+    assert!(matches!(
+        decode_json(&spaces(MAX_REQUEST_BYTES + 1), &tenant(), run(), 7),
+        Err(OtlpError::Limit)
+    ));
+
+    // Nesting, where no schema bounds it.
+    let nested = |depth: usize| format!("{{\"x\":{}{}}}", "[".repeat(depth), "]".repeat(depth));
+    let deep = |depth| {
+        decode_json(nested(depth).as_bytes(), &tenant(), run(), 7)
+            .map(|_| ())
+            .map_err(name)
+    };
+    assert!(deep(63) == Ok(()));
+    assert!(deep(64) == Err("Limit"));
+    assert!(deep(1_000_000) == Err("Limit"));
+
+    // Points, also if all of them are dropped.
+    let point = pb(&without(number(Signed(1), &[]), 2));
+    for (point, dropped) in [(&point[..], 0), (&[][..], MAX_POINTS)] {
+        let body = |count: usize| {
+            let style = &mut Style(None);
+            let points = delimited(1, point, style).repeat(count);
+            let metric = [delimited(1, b"load", style), delimited(5, &points, style)].concat();
+            let scope = delimited(2, &metric, style);
+            delimited(1, &delimited(2, &scope, style), style)
+        };
+        let export = read(&body(MAX_POINTS)).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(
+            (export.rejected_data_points(), export.batch_count()),
+            (dropped as u64, if dropped == 0 { 16 } else { 0 })
+        );
+        for (index, batch) in (0..).zip(batches(&export)) {
+            assert_eq!((batch.run_id(), batch.batch_id()), (1, 7 + index));
+            assert_eq!((batch.sample_count(), batch.group_count()), (1024, 1));
+        }
+        assert!(is_limit(&body(MAX_POINTS + 1)));
+    }
+    assert!(read(&[0x0a, 0].repeat(1024)).is_ok());
+    assert!(is_limit(&[0x0a, 0].repeat(1025)));
+
+    // Batch IDs don't wrap into those of the past.
+    let one = pb(&simple(vec![gauge("a", vec![number(Signed(1), &[])])]));
+    assert!(matches!(
+        decode_protobuf(&one, &tenant(), run(), u64::MAX),
+        Err(OtlpError::Limit)
+    ));
+    assert!(decode_protobuf(&one, &tenant(), run(), u64::MAX - 1).is_ok());
+}
+
+/// Every string is new, so the dictionary shares nothing and the estimate of a sample's size is as tight as it gets.
+#[test]
+fn batches_are_split_where_a_frame_is_full() {
+    let mut unique = 0u64;
+    let mut fresh = |length: usize| {
+        unique += 1;
+        format!("{unique:0length$}")
+    };
+    for (labels, length, runs) in [
+        (0, 8, 0),
+        (0, 8, 160),
+        (1, 120, 0),
+        (20, 8, 0),
+        (60, 120, 0),
+        (60, 120, 160),
+    ] {
+        let mut metrics = vec![];
+        for _ in 0..5000 / (labels + 1) {
+            let pairs: Vec<_> = (0..labels)
+                .map(|_| (fresh(length), text(&fresh(length * 2))))
+                .collect();
+            let pairs: Vec<_> = pairs
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.clone()))
+                .collect();
+            let name = fresh(length);
+            metrics.push(if runs == 0 {
+                gauge(&name, vec![number(Signed(i64::MIN), &pairs)])
+            } else {
+                // Counts and gaps that take the most bytes.
+                let mut counts = vec![0; 160 * 70];
+                counts.iter_mut().step_by(70).for_each(|it| *it = 1 << 55);
+                let node = with(histogram_point(), 8, "positive", buckets(-5600, &counts));
+                let node = with(node, 9, "negative", buckets(-5600, &counts));
+                let node = with(
+                    with(node, 4, "count", Fixed(320 << 55)),
+                    7,
+                    "zeroCount",
+                    Fixed(0),
+                );
+                let node = with(
+                    without(without(without(node, 12), 13), 14),
+                    6,
+                    "scale",
+                    Zigzag(8),
+                );
+                exponential(
+                    &name,
+                    1,
+                    vec![with(node, 1, "attributes", attributes(&pairs))],
+                )
+            });
+        }
+        // A histogram is 25 kB in protobuf, so only some of them fit into a request.
+        let metrics = &metrics[..metrics.len().min(if runs == 0 { 2000 } else { 150 })];
+        let node = simple(metrics.to_vec());
+        let export = accepted(decode_protobuf(&pb(&node), &tenant(), run(), 7));
+        assert_eq!(export.rejected_data_points(), 0);
+        let batches = batches(&export);
+        assert!(
+            batches.len() > 1 || labels == 0 && runs != 0,
+            "{labels} {length} {runs}"
+        );
+        assert_eq!(
+            batches
+                .iter()
+                .map(|it| it.sample_count() as usize)
+                .sum::<usize>(),
+            metrics.len()
+        );
+    }
+}
+
+/// The labels of a resource cost a request nothing, but every point has a copy.
+#[test]
+fn memory_is_bounded_however_much_points_share() {
+    let keys: Vec<_> = (0..60).map(|index| format!("{index:0128}")).collect();
+    let value = "v".repeat(256);
+    let pairs: Vec<_> = keys
+        .iter()
+        .map(|key| (key.as_str(), text(&value)))
+        .collect();
+    let request = |points: usize| {
+        let point = without(number(Signed(1), &[]), 2);
+        pb(&request(vec![resource_metrics(
+            &pairs,
+            vec![gauge("load", vec![point; points])],
+        )]))
+    };
+    let body = request(MAX_POINTS);
+    assert!(body.len() < 512 << 10);
+    leaks_nothing(|| {
+        assert!(matches!(
+            decode_protobuf(&body, &tenant(), run(), 7),
+            Err(OtlpError::Limit)
+        ))
+    });
+
+    let mut accepted = 0;
+    for points in [500, 1000, 1500, 2000] {
+        let body = request(points);
+        let before = live();
+        if let Ok(_export) = decode_protobuf(&body, &tenant(), run(), 7) {
+            let held = live() - before;
+            // Twice as much allows for the slack of growing strings.
+            assert!(held < 2 * MAX_DECODED, "{held}");
+            accepted = points;
+        }
+    }
+    assert!(accepted >= 1500);
+}
+
+#[test]
+fn a_full_batch_of_the_collector_fits() {
+    // The larger one has short keys, or its body would be over the limit.
+    for (points, key, value) in [
+        (MAX_POINTS / 2, "attribute.", "value-"),
+        (MAX_POINTS, "k", "v"),
+    ] {
+        let keys: Vec<_> = (0..10).map(|index| format!("{key}{index}")).collect();
+        let pairs: Vec<_> = keys.iter().map(|key| (key.as_str(), text(value))).collect();
+        let hits = sum("hits", 1, true, vec![number(Signed(1), &pairs); points]);
+        let body = pb(&request(vec![resource_metrics(&pairs[..5], vec![hits])]));
+        let export = accepted(decode_protobuf(&body, &tenant(), run(), 7));
+        assert_eq!(export.rejected_data_points(), 0);
+        let samples: u32 = batches(&export).iter().map(Batch::sample_count).sum();
+        assert_eq!(samples as usize, points);
+    }
+}
+
+fn golden() -> Node {
+    let point = |value, pairs: &[(&str, Value)]| number(value, pairs);
+    let resource = [
+        ("service.name", text("a/b")),
+        ("host", text("one")),
+        ("args", Counts(vec![])),
+    ];
+    let metrics = vec![
+        sum(
+            "hits",
+            1,
+            true,
+            vec![
+                point(Signed(5), &[("host", text("x")), ("n", Int(-3))]),
+                point(Double(-1.0), &[]),
+            ],
+        ),
+        sum(
+            "bytes",
+            2,
+            true,
+            vec![point(
+                Double(2.5),
+                &[("ok", Bool(true)), ("r", Double(0.125))],
+            )],
+        ),
+        gauge(
+            "load",
+            vec![point(Double(f64::NAN), &[]), point(Double(0.5), &[])],
+        ),
+        exponential(
+            "latency",
+            1,
+            vec![
+                histogram_point(),
+                with(histogram_point(), 13, "max", Double(9.0)),
+            ],
+        ),
+    ];
+    let own = resource_metrics(
+        &[("metrics.scope", text("tenant/x"))],
+        vec![gauge("up", vec![point(Signed(1), &[])])],
+    );
+    request(vec![resource_metrics(&resource, metrics), own])
+}
+
+#[test]
+fn refused_allocations_refuse_the_request() {
+    let is_refusal = |error: &&str| *error == "Allocation";
+    let node = golden();
+    let (binary, text) = (pb(&node), js(&node));
+    // Text is made after the refusals, since Rust's own strings abort.
+    let view = |_: &mut (), export: Option<Export>| export.map(|it| dump(Ok(it)));
+    let call = |_: &mut (), principal: Principal| {
+        decode_protobuf(&binary, &principal, run(), 7).map_err(name)
+    };
+    assert!(sweep("decode_protobuf", || (), tenant, call, is_refusal, view) > 100);
+    let call = |_: &mut (), principal: Principal| {
+        decode_json(text.as_bytes(), &principal, run(), 7).map_err(name)
+    };
+    assert!(sweep("decode_json", || (), tenant, call, is_refusal, view) > 100);
+
+    let export = || accepted(decode_protobuf(&binary, &tenant(), run(), 7));
+    let view = |_: &mut Export, bytes: Option<Vec<u8>>| bytes;
+    sweep(
+        "protobuf_response",
+        export,
+        || (),
+        |it, ()| it.protobuf_response().map_err(name),
+        is_refusal,
+        view,
+    );
+    let view = |_: &mut Export, text: Option<String>| text.map(|it| it.as_str().to_owned());
+    sweep(
+        "json_response",
+        export,
+        || (),
+        |it, ()| it.json_response().map_err(name),
+        is_refusal,
+        view,
+    );
+
+    let made = |_: &mut (), it: Option<Principal>| it.is_some();
+    let scoped = |_: &mut (), ()| {
+        Principal::scoped("tenant", PrincipalRole::Tenant, "tenant/app").ok_or("Allocation")
+    };
+    sweep("Principal::scoped", || (), || (), scoped, is_refusal, made);
+    let root =
+        |_: &mut (), ()| Principal::root(PrincipalRole::System, "tenant").ok_or("Allocation");
+    sweep("Principal::root", || (), || (), root, is_refusal, made);
+}
+
+#[test]
+fn hostile_requests_are_bounded_and_answered_alike() {
+    let node = golden();
+    let mut golden: Vec<Vec<u8>> = exports().into_iter().map(|(_, body)| body).collect();
+    golden.extend([pb(&node), js(&node).into_bytes()]);
+    let mut parity = Parity::new();
+    for body in &golden {
+        parity.add("export", body, &dump(tenant_case(body)));
+        assert!(otlp_case(body) > 1 << 32);
+    }
+    let (mut refused, mut taken) = (0, 0);
+    fuzz::cases("hostile requests", 3000, |rng| {
+        let body = rng.pick(&golden).clone();
+        let body = fuzz::mutate(rng, &body);
+        let answer = dump(tenant_case(&body));
+        if answer.contains('\n') {
+            taken += 1
+        } else {
+            refused += 1
+        }
+        assert_eq!(otlp_case(&body) >= 1 << 32, answer.contains('\n'));
+    });
+    // The corpus is written outside of the cases, which may not leave anything on the heap.
+    for seed in 0..fuzz::iterations(400) {
+        let mut rng = Rng::new(seed);
+        let body = rng.pick(&golden).clone();
+        let body = fuzz::mutate(&mut rng, &body);
+        parity.add("export", &body, &dump(tenant_case(&body)));
+    }
+    parity.write();
+    if std::env::var("METRICS_FUZZ_SEED").is_err() {
+        assert!(refused > 0 && taken > 0, "{refused} {taken}");
+    }
+}

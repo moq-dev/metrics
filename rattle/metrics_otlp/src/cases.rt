@@ -1,0 +1,29 @@
+//! What Rattle's interpreter and every translation answer to the same bytes.
+
+use metrics_core::PrincipalRole;
+use metrics_wire::RunId;
+use crate::export::{Export, decode_json, decode_protobuf};
+use crate::principal::Principal;
+use crate::report::OtlpError;
+
+/// A tenant's request, in JSON if it starts like that.
+pub fn tenant_case(data: &[u8]) -> Result<Export, OtlpError> {
+    let principal = Principal::scoped("tenant", PrincipalRole::Tenant, "tenant/app").ok_or(OtlpError::Allocation)?;
+    let run_id = RunId::new(1).map_err(|_| OtlpError::Malformed)?;
+    if data.first() == Some(&b'{') { decode_json(data, &principal, run_id, 7) } else { decode_protobuf(data, &principal, run_id, 7) }
+}
+
+/// The error, or the points and rejected points of a request whose batches all have a frame.
+pub fn otlp_case(data: &[u8]) -> u64 {
+    match tenant_case(data) {
+        Ok(export) => {
+            for batch in export.batches() { if batch.encode().is_err() { return 0; } }
+            1 << 32 | (export.point_count() as u64) << 16 | export.rejected_data_points()
+        }
+        Err(OtlpError::Malformed) => 1,
+        Err(OtlpError::Limit) => 2,
+        Err(OtlpError::InvalidScope) => 3,
+        Err(OtlpError::Unauthorized) => 4,
+        Err(OtlpError::Allocation) => 5,
+    }
+}

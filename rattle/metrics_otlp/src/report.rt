@@ -1,0 +1,90 @@
+//! Why a request fails, and what is lost from one that doesn't.
+
+use metrics_core::{DataQuality, Scope};
+use metrics_wire::WireError;
+
+/// These refuse the whole request. No batch of it is given.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum OtlpError {
+    /// Not the encoding, or a message that says two things at once.
+    Malformed,
+    /// Over a budget of the request.
+    Limit,
+    /// The attributes of a resource name no valid scope.
+    InvalidScope,
+    /// A scope outside of the grant, or a name or scope that is reserved for other roles.
+    Unauthorized,
+    Allocation,
+}
+
+pub(crate) fn wire_error(error: WireError) -> OtlpError {
+    match error {
+        WireError::Allocation => OtlpError::Allocation,
+        WireError::Limit => OtlpError::Limit,
+        _ => OtlpError::Malformed,
+    }
+}
+
+/// Why one data point is dropped while the others go on.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub(crate) enum Reason { InvalidValue, NegativeCounter, Timestamp, Metadata, Kind, Histogram }
+
+/// What ends the work on one data point.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub(crate) enum Stop {
+    Point(Reason),
+    Request(OtlpError),
+}
+
+impl From<OtlpError> for Stop {
+    fn from(error: OtlpError) -> Stop { Stop::Request(error) }
+}
+
+/// Points that were dropped, by reason. A request has fewer points than a `u32` can count.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct Drops {
+    /// A NaN, an infinity, or no value at all.
+    pub invalid_value: u32,
+    pub negative_counter: u32,
+    /// No time, a start after the time, or a delta without a window.
+    pub timestamp: u32,
+    /// A name or label that the wire can't have.
+    pub metadata: u32,
+    /// A type or temporality without a counterpart, like a histogram with explicit bounds.
+    pub kind: u32,
+    /// An exponential histogram that is inconsistent, or finer or wider than a sketch can be.
+    pub histogram: u32,
+}
+
+impl Drops {
+    pub(crate) fn none() -> Drops {
+        Drops { invalid_value: 0, negative_counter: 0, timestamp: 0, metadata: 0, kind: 0, histogram: 0 }
+    }
+
+    pub(crate) fn add(&mut self, reason: Reason, count: u32) {
+        match reason {
+            Reason::InvalidValue => self.invalid_value = self.invalid_value.saturating_add(count),
+            Reason::NegativeCounter => self.negative_counter = self.negative_counter.saturating_add(count),
+            Reason::Timestamp => self.timestamp = self.timestamp.saturating_add(count),
+            Reason::Metadata => self.metadata = self.metadata.saturating_add(count),
+            Reason::Kind => self.kind = self.kind.saturating_add(count),
+            Reason::Histogram => self.histogram = self.histogram.saturating_add(count),
+        }
+    }
+
+    pub fn total(&self) -> u64 {
+        let mut total = 0u64;
+        for count in [self.invalid_value, self.negative_counter, self.timestamp, self.metadata, self.kind, self.histogram] {
+            total = total.saturating_add(count as u64);
+        }
+        total
+    }
+}
+
+/// What the resources of one scope lost.
+#[derive(Drop)]
+pub(crate) struct ScopeReport {
+    pub scope: Scope,
+    pub quality: DataQuality,
+    pub drops: Drops,
+}

@@ -1,0 +1,152 @@
+//! Attributes as labels. A label is text, so only scalars have one.
+
+use metrics_wire::{Labels, WireError};
+use metrics_wire::model::MAX_LABEL_VALUE_BYTES;
+use crate::proto::{Cursor, Value, once};
+use crate::report::OtlpError;
+
+/// Every whole number up to this is a float.
+const MAX_WHOLE: u64 = 1 << 53;
+
+#[derive(Drop)]
+pub(crate) enum Text {
+    Some(String),
+    /// Missing or empty, which is the same for a label.
+    Empty,
+    /// A list, a map, bytes, or longer than any label.
+    Unsupported,
+}
+
+pub(crate) fn push(out: &mut String, text: &str) -> Result<(), OtlpError> {
+    out.try_push_str(text).map_err(|_| OtlpError::Allocation)
+}
+
+pub(crate) fn push_digits(out: &mut String, value: u64) -> Result<(), OtlpError> {
+    let mut place = 10_000_000_000_000_000_000u64;
+    let mut is_leading = true;
+    for _ in 0..20 {
+        let digit = (value / place.max(1) % 10) as u8;
+        if digit != 0 || !is_leading || place <= 1 {
+            is_leading = false;
+            out.try_push((b'0' + digit) as char).map_err(|_| OtlpError::Allocation)?;
+        }
+        place /= 10;
+    }
+    Ok(())
+}
+
+fn push_signed(out: &mut String, value: i64) -> Result<(), OtlpError> {
+    if value < 0 { push(out, "-")?; }
+    push_digits(out, value.unsigned_abs())
+}
+
+// The fewest digits that give the same float, with an exponent where plain digits would take many zeros.
+fn push_float(out: &mut String, bits: u64) -> Result<(), OtlpError> {
+    let size = bits % 0x8000_0000_0000_0000;
+    if size > 0x7ff0_0000_0000_0000 { return push(out, "NaN"); }
+    if size == 0 { return push(out, "0"); }
+    if size != bits { push(out, "-")?; }
+    let Some((digits, place)) = core::str::print_float::f64_digits(f64::from_bits(size)) else { return push(out, "Infinity"); };
+    let exponent = (core::str::print_float::ONES as i64).saturating_sub(place as i64);
+    // Eighteen zeros are the most that fit a `u64` with a digit before them.
+    let mut unit = 1u64;
+    for _ in 0..exponent.unsigned_abs().min(18) { unit = unit.saturating_mul(10); }
+    let unit = unit.max(1);
+    if exponent >= 0 {
+        if let Some(whole) = digits.checked_mul(unit) {
+            if exponent <= 18 && whole <= MAX_WHOLE { return push_digits(out, whole); }
+        }
+    } else if exponent >= -18 {
+        push_digits(out, digits / unit)?;
+        push(out, ".")?;
+        let rest = digits % unit;
+        let mut place = unit / 10;
+        for _ in 0..18 {
+            if place <= 1 || place <= rest { break; }
+            push(out, "0")?;
+            place /= 10;
+        }
+        return push_digits(out, rest);
+    }
+    push_digits(out, digits)?;
+    push(out, "e")?;
+    push_signed(out, exponent)
+}
+
+/// The text of an `AnyValue`.
+pub(crate) fn text(data: &[u8]) -> Result<Text, OtlpError> {
+    let mut value = None;
+    let mut cursor = Cursor::new(data);
+    for _ in 0..data.len() {
+        let Some(field) = cursor.next()? else { break; };
+        if field.number <= 8 { once(&mut value, field)?; }
+    }
+    let Some(field) = value else { return Ok(Text::Empty); };
+    let mut out = String::new();
+    match (field.number, field.value) {
+        (1, value) => {
+            let text = value.text()?;
+            if text.is_empty() { return Ok(Text::Empty); }
+            if text.len() > MAX_LABEL_VALUE_BYTES { return Ok(Text::Unsupported); }
+            push(&mut out, text)?;
+        }
+        (2, value) => push(&mut out, if value.varint()? != 0 { "true" } else { "false" })?,
+        (3, value) => push_signed(&mut out, value.varint()?.cast_signed())?,
+        (4, value) => push_float(&mut out, value.fixed()?)?,
+        _ => return Ok(Text::Unsupported),
+    }
+    Ok(Text::Some(out))
+}
+
+/// The key and value of a `KeyValue`.
+pub(crate) fn attribute(data: &[u8]) -> Result<(&str, &[u8]), OtlpError> {
+    let mut key = None;
+    let mut value = None;
+    let mut cursor = Cursor::new(data);
+    for _ in 0..data.len() {
+        let Some(field) = cursor.next()? else { break; };
+        match field.number {
+            1 => once(&mut key, field.value.text()?)?,
+            2 => once(&mut value, field.value.bytes()?)?,
+            _ => {}
+        }
+    }
+    Ok((key.unwrap_or(""), value.unwrap_or(&[])))
+}
+
+/// Whether the wire can have this label. Only a lack of memory is an error.
+pub(crate) fn insert(labels: &mut Labels, key: &str, value: &str) -> Result<bool, OtlpError> {
+    match labels.insert(key, value) {
+        Ok(()) => Ok(true),
+        Err(WireError::Allocation) => Err(OtlpError::Allocation),
+        Err(_) => Ok(false),
+    }
+}
+
+/// Labels that every point below a resource or an instrumentation scope has.
+///
+/// One that the wire can't have is left out and counted, since a detected resource is full of command lines and lists.
+#[derive(Drop)]
+pub(crate) struct Shared {
+    pub labels: Labels,
+    pub omitted: u32,
+}
+
+impl Shared {
+    pub(crate) fn new() -> Shared { Shared { labels: Labels::empty(), omitted: 0 } }
+
+    pub(crate) fn add(&mut self, key: &str, text: Text) -> Result<(), OtlpError> {
+        match text {
+            Text::Empty => {}
+            Text::Unsupported => self.omitted = self.omitted.saturating_add(1),
+            Text::Some(value) => match self.labels.insert(key, value.as_str()) {
+                Ok(()) => {}
+                // More labels than a point can have don't cost the other resources of the request theirs.
+                Err(WireError::Invalid | WireError::Limit) => self.omitted = self.omitted.saturating_add(1),
+                // Which of two values counts is anyone's guess.
+                Err(error) => return Err(crate::report::wire_error(error)),
+            },
+        }
+        Ok(())
+    }
+}

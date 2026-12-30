@@ -1,0 +1,581 @@
+//! OTLP/JSON as OTLP/protobuf, so that both encodings mean the same by going through one decoder.
+//!
+//! One loop goes over the tokens with a stack of what is open. It writes the fields that the decoder reads and only
+//! checks the syntax of the others.
+
+use crate::report::OtlpError;
+
+/// The nesting of a request is 14. The rest is for fields that we don't know.
+pub(crate) const MAX_DEPTH: usize = 64;
+/// The longest decimal of a binary64 has 1,077 characters, as in `-0.` and 1,074 digits.
+const MAX_NUMBER_BYTES: usize = 1100;
+/// What a message of up to 256 MiB needs for its length. It is written once the message is.
+const LENGTH_BYTES: usize = 4;
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+enum Message {
+    Request,
+    ResourceMetrics,
+    Resource,
+    ScopeMetrics,
+    Scope,
+    KeyValue,
+    AnyValue,
+    Metric,
+    Gauge,
+    Sum,
+    Histogram,
+    Number,
+    Exponential,
+    ExponentialPoint,
+    Buckets,
+    /// Only its presence matters.
+    Opaque,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+enum Kind {
+    /// Unknown, or not used by the decoder.
+    Skip,
+    Message(Message),
+    Messages(Message),
+    Text,
+    /// Base64, which no label can have. Only its presence matters.
+    Blob,
+    Fixed64,
+    Signed64,
+    Double,
+    Bool,
+    Uint32,
+    Sint32,
+    Int64,
+    Counts,
+}
+
+#[derive(Copy, Clone, Drop)]
+struct Slot {
+    number: u8,
+    kind: Kind,
+}
+
+fn slot(message: Message, key: &[u8]) -> Slot {
+    let (number, kind) = match message {
+        Message::Request => match key {
+            b"resourceMetrics" => (1, Kind::Messages(Message::ResourceMetrics)),
+            _ => (0, Kind::Skip),
+        },
+        Message::ResourceMetrics => match key {
+            b"resource" => (1, Kind::Message(Message::Resource)),
+            b"scopeMetrics" => (2, Kind::Messages(Message::ScopeMetrics)),
+            _ => (0, Kind::Skip),
+        },
+        Message::Resource => match key {
+            b"attributes" => (1, Kind::Messages(Message::KeyValue)),
+            _ => (0, Kind::Skip),
+        },
+        Message::ScopeMetrics => match key {
+            b"scope" => (1, Kind::Message(Message::Scope)),
+            b"metrics" => (2, Kind::Messages(Message::Metric)),
+            _ => (0, Kind::Skip),
+        },
+        Message::Scope => match key {
+            b"name" => (1, Kind::Text),
+            b"version" => (2, Kind::Text),
+            b"attributes" => (3, Kind::Messages(Message::KeyValue)),
+            _ => (0, Kind::Skip),
+        },
+        Message::KeyValue => match key {
+            b"key" => (1, Kind::Text),
+            b"value" => (2, Kind::Message(Message::AnyValue)),
+            _ => (0, Kind::Skip),
+        },
+        Message::AnyValue => match key {
+            b"stringValue" => (1, Kind::Text),
+            b"boolValue" => (2, Kind::Bool),
+            b"intValue" => (3, Kind::Int64),
+            b"doubleValue" => (4, Kind::Double),
+            b"arrayValue" => (5, Kind::Message(Message::Opaque)),
+            b"kvlistValue" => (6, Kind::Message(Message::Opaque)),
+            b"bytesValue" => (7, Kind::Blob),
+            _ => (0, Kind::Skip),
+        },
+        Message::Metric => match key {
+            b"name" => (1, Kind::Text),
+            b"gauge" => (5, Kind::Message(Message::Gauge)),
+            b"sum" => (7, Kind::Message(Message::Sum)),
+            b"histogram" => (9, Kind::Message(Message::Histogram)),
+            b"exponentialHistogram" => (10, Kind::Message(Message::Exponential)),
+            b"summary" => (11, Kind::Message(Message::Histogram)),
+            _ => (0, Kind::Skip),
+        },
+        Message::Gauge => match key {
+            b"dataPoints" => (1, Kind::Messages(Message::Number)),
+            _ => (0, Kind::Skip),
+        },
+        Message::Sum => match key {
+            b"dataPoints" => (1, Kind::Messages(Message::Number)),
+            b"aggregationTemporality" => (2, Kind::Uint32),
+            b"isMonotonic" => (3, Kind::Bool),
+            _ => (0, Kind::Skip),
+        },
+        Message::Histogram => match key {
+            b"dataPoints" => (1, Kind::Messages(Message::Opaque)),
+            _ => (0, Kind::Skip),
+        },
+        Message::Number => match key {
+            b"startTimeUnixNano" => (2, Kind::Fixed64),
+            b"timeUnixNano" => (3, Kind::Fixed64),
+            b"asDouble" => (4, Kind::Double),
+            b"asInt" => (6, Kind::Signed64),
+            b"attributes" => (7, Kind::Messages(Message::KeyValue)),
+            b"flags" => (8, Kind::Uint32),
+            _ => (0, Kind::Skip),
+        },
+        Message::Exponential => match key {
+            b"dataPoints" => (1, Kind::Messages(Message::ExponentialPoint)),
+            b"aggregationTemporality" => (2, Kind::Uint32),
+            _ => (0, Kind::Skip),
+        },
+        Message::ExponentialPoint => match key {
+            b"attributes" => (1, Kind::Messages(Message::KeyValue)),
+            b"startTimeUnixNano" => (2, Kind::Fixed64),
+            b"timeUnixNano" => (3, Kind::Fixed64),
+            b"count" => (4, Kind::Fixed64),
+            b"sum" => (5, Kind::Double),
+            b"scale" => (6, Kind::Sint32),
+            b"zeroCount" => (7, Kind::Fixed64),
+            b"positive" => (8, Kind::Message(Message::Buckets)),
+            b"negative" => (9, Kind::Message(Message::Buckets)),
+            b"flags" => (10, Kind::Uint32),
+            b"min" => (12, Kind::Double),
+            b"max" => (13, Kind::Double),
+            b"zeroThreshold" => (14, Kind::Double),
+            _ => (0, Kind::Skip),
+        },
+        Message::Buckets => match key {
+            b"offset" => (1, Kind::Sint32),
+            b"bucketCounts" => (2, Kind::Counts),
+            _ => (0, Kind::Skip),
+        },
+        Message::Opaque => (0, Kind::Skip),
+    };
+    Slot { number, kind }
+}
+
+/// What is open. An array has the slot of its field, and an object the message that it is.
+#[derive(Copy, Clone, Drop)]
+struct Frame {
+    is_array: bool,
+    message: Message,
+    slot: Slot,
+    /// Where the length goes, if this writes any.
+    length_at: Option<usize>,
+    /// A bit for each known field so far.
+    seen: u32,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+enum Expect { Value, FirstValue, Key, FirstKey, Next }
+
+#[derive(Drop)]
+struct Scanner<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+#[derive(Drop)]
+struct Transcoder<'a> {
+    text: Scanner<'a>,
+    out: Vec<u8>,
+    /// A key or number without its escapes.
+    scratch: Vec<u8>,
+}
+
+/// `limit` is for the output.
+pub(crate) fn transcode(data: &[u8], limit: usize) -> Result<Vec<u8>, OtlpError>
+    ensures { (out : _) → result ≡ Ok out → length out ≤ limit }
+{
+    std::str::from_utf8(data).map_err(|_| OtlpError::Malformed)?;
+    let mut json = Transcoder { text: Scanner { data, at: 0 }, out: Vec::new(), scratch: Vec::new() };
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut expect = Expect::Value;
+    let mut slot = Slot { number: 0, kind: Kind::Message(Message::Request) };
+    let mut is_element = false;
+    // Every round takes at least one byte.
+    for _ in 0..data.len() {
+        json.text.space();
+        let byte = json.text.byte()?;
+        if json.out.len() > limit { return Err(OtlpError::Limit); }
+        match expect {
+            Expect::Key | Expect::FirstKey => {
+                if byte == b'}' && expect == Expect::FirstKey {
+                    json.close(&mut stack, false)?;
+                    expect = Expect::Next;
+                } else {
+                    if byte != b'"' { return Err(OtlpError::Malformed); }
+                    let frame = stack.last_mut().ok_or(OtlpError::Malformed)?;
+                    slot = json.key(frame)?;
+                    is_element = false;
+                    expect = Expect::Value;
+                }
+            }
+            Expect::Next => {
+                let is_array = stack.last().ok_or(OtlpError::Malformed)?.is_array;
+                match byte {
+                    b',' => expect = if is_array { Expect::Value } else { Expect::Key },
+                    b']' if is_array => json.close(&mut stack, true)?,
+                    b'}' if !is_array => json.close(&mut stack, false)?,
+                    _ => return Err(OtlpError::Malformed),
+                }
+            }
+            Expect::Value | Expect::FirstValue => {
+                if let Some(frame) = stack.last() {
+                    is_element = frame.is_array;
+                    if is_element { slot = frame.slot; }
+                }
+                if byte == b']' && expect == Expect::FirstValue {
+                    json.close(&mut stack, true)?;
+                    expect = Expect::Next;
+                } else if byte == b'{' || byte == b'[' {
+                    if stack.len() >= MAX_DEPTH { return Err(OtlpError::Limit); }
+                    let frame = json.open(slot, byte == b'[', is_element)?;
+                    stack.try_push(frame).map_err(|_| OtlpError::Allocation)?;
+                    expect = if byte == b'[' { Expect::FirstValue } else { Expect::FirstKey };
+                } else {
+                    if stack.is_empty() { return Err(OtlpError::Malformed); }
+                    json.scalar(slot, byte, is_element)?;
+                    expect = Expect::Next;
+                }
+            }
+        }
+        if stack.is_empty() { break; }
+    }
+    json.text.space();
+    if !stack.is_empty() || expect != Expect::Next || json.text.at != data.len() { return Err(OtlpError::Malformed); }
+    if json.out.len() > limit { return Err(OtlpError::Limit); }
+    let Transcoder { out, .. } = json;
+    Ok(out)
+}
+
+fn is_digit(byte: Option<&u8>) -> bool { matches!(byte, Some(b'0'..=b'9')) }
+
+impl<'a> Scanner<'a> {
+    fn space(&mut self) {
+        for _ in self.at..self.data.len() {
+            if !matches!(self.data.get(self.at), Some(b' ' | b'\t' | b'\n' | b'\r')) { return; }
+            self.at = self.at.saturating_add(1);
+        }
+    }
+
+    fn byte(&mut self) -> Result<u8, OtlpError> {
+        let byte = *self.data.get(self.at).ok_or(OtlpError::Malformed)?;
+        self.at = self.at.saturating_add(1);
+        Ok(byte)
+    }
+
+    /// What is between the quotes, of which the first is behind us.
+    fn string(&mut self) -> Result<&'a [u8], OtlpError> {
+        let start = self.at;
+        let mut is_escaped = false;
+        for index in start..self.data.len() {
+            let byte = *self.data.get(index).ok_or(OtlpError::Malformed)?;
+            if byte < 32 { return Err(OtlpError::Malformed); }
+            if is_escaped {
+                is_escaped = false;
+            } else if byte == b'\\' {
+                is_escaped = true;
+            } else if byte == b'"' {
+                self.at = index.saturating_add(1);
+                return self.data.get(start..index).ok_or(OtlpError::Malformed);
+            }
+        }
+        Err(OtlpError::Malformed)
+    }
+
+    fn digits(&mut self) -> Result<(), OtlpError> {
+        if !is_digit(self.data.get(self.at)) { return Err(OtlpError::Malformed); }
+        for _ in self.at..self.data.len() {
+            if !is_digit(self.data.get(self.at)) { return Ok(()); }
+            self.at = self.at.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        if self.data.get(self.at) != Some(&byte) { return false; }
+        self.at = self.at.saturating_add(1);
+        true
+    }
+
+    /// The rest of a number whose first byte is behind us.
+    fn number(&mut self, first: u8) -> Result<&'a [u8], OtlpError> {
+        let start = self.at.saturating_sub(1);
+        if first != b'-' { self.at = start; }
+        if !self.eat(b'0') { self.digits()?; }
+        if self.eat(b'.') { self.digits()?; }
+        if self.eat(b'e') || self.eat(b'E') {
+            if !self.eat(b'+') { self.eat(b'-'); }
+            self.digits()?;
+        }
+        let raw = self.data.get(start..self.at).ok_or(OtlpError::Malformed)?;
+        if raw.len() > MAX_NUMBER_BYTES { return Err(OtlpError::Limit); }
+        Ok(raw)
+    }
+
+    fn word(&mut self, rest: &[u8]) -> Result<(), OtlpError> {
+        let end = self.at.saturating_add(rest.len());
+        if self.data.get(self.at..end) != Some(rest) { return Err(OtlpError::Malformed); }
+        self.at = end;
+        Ok(())
+    }
+}
+
+impl<'a> Transcoder<'a> {
+    fn put(&mut self, byte: u8) -> Result<(), OtlpError> { self.out.try_push(byte).map_err(|_| OtlpError::Allocation) }
+
+    fn varint(&mut self, value: u64) -> Result<(), OtlpError> {
+        metrics_core::put_varint(&mut self.out, value).ok_or(OtlpError::Allocation)
+    }
+
+    fn tag(&mut self, number: u8, wire: u8) -> Result<(), OtlpError> {
+        self.varint(((number as u64) << 3) | wire as u64)
+    }
+
+    fn fixed(&mut self, number: u8, bits: u64) -> Result<(), OtlpError> {
+        self.tag(number, 1)?;
+        self.out.try_extend_from_copies(&bits.to_le_bytes()).map_err(|_| OtlpError::Allocation)
+    }
+
+    fn begin(&mut self, number: u8) -> Result<usize, OtlpError> {
+        self.tag(number, 2)?;
+        let at = self.out.len();
+        self.out.try_extend_from_copies(&[0u8; LENGTH_BYTES]).map_err(|_| OtlpError::Allocation)?;
+        Ok(at)
+    }
+
+    /// A length of four bytes, padded with redundant groups like those of OpenTelemetry .NET.
+    fn end(&mut self, at: usize) -> Result<(), OtlpError> {
+        let length = self.out.len().saturating_sub(at).saturating_sub(LENGTH_BYTES);
+        if length >= 1 << 28 { return Err(OtlpError::Limit); }
+        for index in 0..LENGTH_BYTES {
+            let group = ((length >> (index * 7)) % 128) as u8;
+            let byte = self.out.get_mut(at.saturating_add(index)).ok_or(OtlpError::Malformed)?;
+            *byte = if index + 1 < LENGTH_BYTES { group | 128 } else { group };
+        }
+        Ok(())
+    }
+
+    fn open(&mut self, slot: Slot, is_array: bool, is_element: bool) -> Result<Frame, OtlpError> {
+        let mut frame = Frame { is_array, message: Message::Opaque, slot, length_at: None, seen: 0 };
+        match slot.kind {
+            Kind::Skip => {}
+            Kind::Messages(_) if is_array && !is_element => {}
+            Kind::Counts if is_array && !is_element => frame.length_at = Some(self.begin(slot.number)?),
+            Kind::Message(message) if !is_array => {
+                frame.message = message;
+                // The request itself has no field, so no length either.
+                if slot.number != 0 { frame.length_at = Some(self.begin(slot.number)?); }
+            }
+            Kind::Messages(message) if !is_array && is_element => {
+                frame.message = message;
+                frame.length_at = Some(self.begin(slot.number)?);
+            }
+            _ => return Err(OtlpError::Malformed),
+        }
+        Ok(frame)
+    }
+
+    fn close(&mut self, stack: &mut Vec<Frame>, is_array: bool) -> Result<(), OtlpError> {
+        let frame = stack.pop().ok_or(OtlpError::Malformed)?;
+        if frame.is_array != is_array { return Err(OtlpError::Malformed); }
+        match frame.length_at { Some(at) => self.end(at), None => Ok(()) }
+    }
+
+    fn key(&mut self, frame: &mut Frame) -> Result<Slot, OtlpError> {
+        let raw = self.text.string()?;
+        self.scratch.clear();
+        unescape(raw, &mut self.scratch)?;
+        self.text.space();
+        if self.text.byte()? != b':' { return Err(OtlpError::Malformed); }
+        let slot = slot(frame.message, &self.scratch);
+        if slot.kind != Kind::Skip {
+            // Readers disagree on which of two equal keys counts.
+            let bit = 1u32 << (slot.number % 32);
+            if frame.seen & bit != 0 { return Err(OtlpError::Malformed); }
+            frame.seen |= bit;
+        }
+        Ok(slot)
+    }
+
+    fn scalar(&mut self, slot: Slot, first: u8, is_element: bool) -> Result<(), OtlpError> {
+        match first {
+            b'n' => {
+                self.text.word(b"ull")?;
+                // As if the field weren't there, which an element can't be.
+                if is_element && slot.kind != Kind::Skip { Err(OtlpError::Malformed) } else { Ok(()) }
+            }
+            b't' => { self.text.word(b"rue")?; self.truth(slot, true) }
+            b'f' => { self.text.word(b"alse")?; self.truth(slot, false) }
+            b'"' => {
+                let raw = self.text.string()?;
+                match slot.kind {
+                    // Even what nobody reads has to be a string.
+                    Kind::Skip | Kind::Blob => {
+                        self.scratch.clear();
+                        unescape(raw, &mut self.scratch)?;
+                        if slot.kind == Kind::Skip { return Ok(()); }
+                        let at = self.begin(slot.number)?;
+                        self.end(at)
+                    }
+                    Kind::Text => {
+                        let at = self.begin(slot.number)?;
+                        unescape(raw, &mut self.out)?;
+                        self.end(at)
+                    }
+                    Kind::Bool => Err(OtlpError::Malformed),
+                    kind => {
+                        if raw.len() > MAX_NUMBER_BYTES { return Err(OtlpError::Limit); }
+                        self.numeric(slot.number, kind, raw, is_element)
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let raw = self.text.number(first)?;
+                if slot.kind == Kind::Skip { return Ok(()); }
+                self.numeric(slot.number, slot.kind, raw, is_element)
+            }
+            _ => Err(OtlpError::Malformed),
+        }
+    }
+
+    fn truth(&mut self, slot: Slot, value: bool) -> Result<(), OtlpError> {
+        match slot.kind {
+            Kind::Skip => Ok(()),
+            Kind::Bool => { self.tag(slot.number, 0)?; self.varint(value as u64) }
+            _ => Err(OtlpError::Malformed),
+        }
+    }
+
+    // Proto3 JSON has 64-bit integers as strings, and lets every number be one.
+    fn numeric(&mut self, number: u8, kind: Kind, raw: &[u8], is_element: bool) -> Result<(), OtlpError> {
+        let text = std::str::from_utf8(raw).map_err(|_| OtlpError::Malformed)?;
+        match kind {
+            Kind::Fixed64 => self.fixed(number, natural(text)?),
+            Kind::Signed64 => self.fixed(number, integer(text)?.cast_unsigned()),
+            Kind::Double => self.fixed(number, double(text)?),
+            Kind::Uint32 => {
+                let value = natural(text)?;
+                if value > u32::MAX as u64 { return Err(OtlpError::Malformed); }
+                self.tag(number, 0)?;
+                self.varint(value)
+            }
+            Kind::Sint32 => {
+                let value = i32::try_from(integer(text)?).map_err(|_| OtlpError::Malformed)?;
+                self.tag(number, 0)?;
+                self.varint(metrics_core::zigzag(value as i64))
+            }
+            Kind::Int64 => {
+                let value = integer(text)?.cast_unsigned();
+                self.tag(number, 0)?;
+                self.varint(value)
+            }
+            Kind::Counts if is_element => self.varint(natural(text)?),
+            _ => Err(OtlpError::Malformed),
+        }
+    }
+}
+
+fn natural(text: &str) -> Result<u64, OtlpError> {
+    if text.starts_with("+") { return Err(OtlpError::Malformed); }
+    text.parse::<u64>().map_err(|_| OtlpError::Malformed)
+}
+
+fn integer(text: &str) -> Result<i64, OtlpError> {
+    if text.starts_with("+") { return Err(OtlpError::Malformed); }
+    text.parse::<i64>().map_err(|_| OtlpError::Malformed)
+}
+
+/// The bits. The decoder drops what isn't finite, with one too large for a float.
+fn double(text: &str) -> Result<u64, OtlpError> {
+    match text {
+        "NaN" => return Ok(0x7ff8_0000_0000_0000),
+        "Infinity" => return Ok(0x7ff0_0000_0000_0000),
+        "-Infinity" => return Ok(0xfff0_0000_0000_0000),
+        _ => {}
+    }
+    // In a string this may not be a number at all.
+    let bytes = text.as_bytes();
+    let mut check = Scanner { data: bytes, at: 0 };
+    let first = check.byte()?;
+    check.number(first)?;
+    if check.at != bytes.len() { return Err(OtlpError::Malformed); }
+    Ok(text.parse::<f64>().map_err(|_| OtlpError::Malformed)?.to_bits())
+}
+
+fn hex(raw: &[u8], at: usize) -> Result<u32, OtlpError> {
+    let mut code = 0u32;
+    for index in 0..4usize {
+        let digit = match raw.get(at.saturating_add(index)) {
+            Some(byte @ b'0'..=b'9') => *byte - b'0',
+            Some(byte @ b'a'..=b'f') => *byte - b'a' + 10,
+            Some(byte @ b'A'..=b'F') => *byte - b'A' + 10,
+            _ => return Err(OtlpError::Malformed),
+        };
+        code = (code << 4) | digit as u32;
+    }
+    Ok(code)
+}
+
+fn push(out: &mut Vec<u8>, byte: u8) -> Result<(), OtlpError> { out.try_push(byte).map_err(|_| OtlpError::Allocation) }
+
+fn push_code(out: &mut Vec<u8>, code: u32) -> Result<(), OtlpError> {
+    if code < 0x80 { return push(out, code as u8); }
+    if code < 0x800 {
+        push(out, 0xc0 | (code >> 6) as u8)?;
+    } else {
+        if code < 0x1_0000 {
+            push(out, 0xe0 | (code >> 12) as u8)?;
+        } else {
+            push(out, 0xf0 | (code >> 18 & 7) as u8)?;
+            push(out, 0x80 | (code >> 12 & 63) as u8)?;
+        }
+        push(out, 0x80 | (code >> 6 & 63) as u8)?;
+    }
+    push(out, 0x80 | (code & 63) as u8)
+}
+
+fn unescape(raw: &[u8], out: &mut Vec<u8>) -> Result<(), OtlpError> {
+    out.try_reserve(raw.len()).map_err(|_| OtlpError::Allocation)?;
+    let mut next = 0usize;
+    for index in 0..raw.len() {
+        if index < next { continue; }
+        let byte = *raw.get(index).ok_or(OtlpError::Malformed)?;
+        if byte != b'\\' { push(out, byte)?; continue; }
+        next = index.saturating_add(2);
+        let plain = match raw.get(index.saturating_add(1)) {
+            Some(byte @ (b'"' | b'\\' | b'/')) => *byte,
+            Some(b'b') => 8,
+            Some(b'f') => 12,
+            Some(b'n') => b'\n',
+            Some(b'r') => b'\r',
+            Some(b't') => b'\t',
+            Some(b'u') => {
+                let mut code = hex(raw, next)?;
+                next = next.saturating_add(4);
+                if code >= 0xdc00 && code < 0xe000 { return Err(OtlpError::Malformed); }
+                if code >= 0xd800 && code < 0xdc00 {
+                    if raw.get(next) != Some(&b'\\') || raw.get(next.saturating_add(1)) != Some(&b'u') { return Err(OtlpError::Malformed); }
+                    let low = hex(raw, next.saturating_add(2))?;
+                    if low < 0xdc00 || low >= 0xe000 { return Err(OtlpError::Malformed); }
+                    next = next.saturating_add(6);
+                    code = 0x1_0000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+                }
+                push_code(out, code)?;
+                continue;
+            }
+            _ => return Err(OtlpError::Malformed),
+        };
+        push(out, plain)?;
+    }
+    Ok(())
+}

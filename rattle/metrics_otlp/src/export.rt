@@ -1,0 +1,718 @@
+//! The metrics of one request as wire batches.
+
+use metrics_core::{DataQuality, Finite, NonNegativeFinite, Scope, valid_text};
+use metrics_wire::{Batch, CounterValue, GaugeValue, Labels, MetricSample, RunId, SampleValue, SeriesKind, WireError};
+use metrics_wire::model::{MAX_BATCH_SAMPLES, MAX_DECODED_BYTES, MAX_DICTIONARY_ENTRIES, MAX_FRAME_BYTES, MAX_NAME_BYTES, MAX_SCOPE_BYTES};
+use crate::histogram::Parts;
+use crate::label::{self, Shared, Text};
+use crate::principal::Principal;
+use crate::proto::{Cursor, once};
+use crate::report::{Drops, OtlpError, Reason, ScopeReport, Stop, wire_error};
+
+/// The default receive limit of gRPC, which OTLP exporters and the OpenTelemetry Collector stay below.
+pub const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+/// Twice the default batch of the OpenTelemetry Collector. Dropped points count too, so they can't cost more than others.
+pub const MAX_REQUEST_POINTS: u32 = 16 * 1024;
+/// Merging the reports of equal scopes compares each resource with those before.
+pub const MAX_REQUEST_RESOURCES: u32 = 1024;
+/// What all batches decode to, by the wire's own count. A short request can have many points that share long labels.
+pub const MAX_REQUEST_DECODED_BYTES: usize = 64 * 1024 * 1024;
+
+/// The whole path of a resource's metrics, in place of the base scope with the service below it.
+pub const SCOPE_ATTRIBUTE: &str = "metrics.scope";
+
+const NANOS_PER_MS: u64 = 1_000_000;
+/// The lowest bit of a point's flags. Its series has ended, or has a gap.
+const NO_RECORDED_VALUE: u64 = 1;
+
+/// What an accepted request holds. Its batches count up from the first batch ID of the call.
+#[derive(Drop)]
+pub struct Export {
+    batches: Vec<Batch>,
+    scopes: Vec<ScopeReport>,
+    drops: Drops,
+    spent: Spent,
+    bounds_dropped: u32,
+    attributes_omitted: u32,
+}
+
+/// What a request took of its budgets. No request can have more.
+#[derive(Copy, Clone, Drop)]
+struct Spent {
+    points: u32,
+    decoded: usize,
+    ghost valid: { (points ≤ 16384) × (decoded ≤ 67108864) },
+}
+
+impl Spent {
+    fn new() -> Spent { Spent { points: 0, decoded: 0 } }
+
+    fn point(self) -> Result<Spent, OtlpError> {
+        if self.points >= MAX_REQUEST_POINTS { return Err(OtlpError::Limit); }
+        Ok(Spent { points: self.points + 1, decoded: self.decoded })
+    }
+
+    fn decoded(self, bytes: usize) -> Result<Spent, OtlpError> {
+        let decoded = self.decoded.saturating_add(bytes);
+        if decoded > MAX_REQUEST_DECODED_BYTES { return Err(OtlpError::Limit); }
+        Ok(Spent { points: self.points, decoded })
+    }
+}
+
+impl Export {
+    /// The batches, for other crates of Rattle.
+    pub fn into_batches(self) -> Vec<Batch> { let Export { batches, .. } = self; batches }
+    pub fn batches(&self) -> &[Batch] { &self.batches }
+    pub fn batch_count(&self) -> u32 { u32::try_from(self.batches.len()).unwrap_or(u32::MAX) }
+    /// A batch as the bytes that `Batch::decode` reads, for bindings. An index past the last one is `Invalid`.
+    pub fn encode_batch(&self, index: u32) -> Result<Vec<u8>, WireError> {
+        self.batches.get(index as usize).ok_or(WireError::Invalid)?.encode()
+    }
+
+    pub fn drops(&self) -> Drops { self.drops }
+    /// All points of the request, with the dropped ones.
+    pub fn point_count(&self) -> u32 { self.spent.points }
+    /// For `partial_success.rejected_data_points`.
+    pub fn rejected_data_points(&self) -> u64 { self.drops.total() }
+    /// For the counter `metrics.invalid_value_dropped`.
+    pub fn invalid_value_dropped(&self) -> u64 { self.drops.invalid_value as u64 + self.drops.negative_counter as u64 }
+    /// Histograms that were kept without a minimum and maximum, which didn't fit their buckets.
+    pub fn bounds_dropped(&self) -> u32 { self.bounds_dropped }
+    /// Attributes of resources and instrumentation scopes that no label can have.
+    pub fn attributes_omitted(&self) -> u32 { self.attributes_omitted }
+
+    /// Each scope that a resource named, once and in that order.
+    pub fn scope_count(&self) -> u32 { u32::try_from(self.scopes.len()).unwrap_or(u32::MAX) }
+    pub fn scope(&self, index: u32) -> Option<&str> { Some(self.scopes.get(index as usize)?.scope.as_str()) }
+    pub fn scope_quality(&self, index: u32) -> Option<DataQuality> { Some(self.scopes.get(index as usize)?.quality) }
+    pub fn scope_drops(&self, index: u32) -> Option<Drops> { Some(self.scopes.get(index as usize)?.drops) }
+
+    fn message(&self) -> Result<String, OtlpError> {
+        let drops = self.drops;
+        let mut out = String::new();
+        for (name, count) in [
+            ("invalid_value", drops.invalid_value), ("negative_counter", drops.negative_counter), ("timestamp", drops.timestamp),
+            ("metadata", drops.metadata), ("kind", drops.kind), ("histogram", drops.histogram),
+        ] {
+            if count == 0 { continue; }
+            if !out.is_empty() { label::push(&mut out, ", ")?; }
+            label::push(&mut out, name)?;
+            label::push(&mut out, "=")?;
+            label::push_digits(&mut out, count as u64)?;
+        }
+        Ok(out)
+    }
+
+    /// The `ExportMetricsServiceResponse` for a request in protobuf. It is empty if no point was dropped.
+    pub fn protobuf_response(&self) -> Result<Vec<u8>, OtlpError> {
+        let mut out = Vec::new();
+        let rejected = self.rejected_data_points();
+        if rejected == 0 { return Ok(out); }
+        let message = self.message()?;
+        let mut partial = Vec::new();
+        put_varint(&mut partial, 1 << 3)?;
+        put_varint(&mut partial, rejected)?;
+        put_bytes(&mut partial, 2, message.as_bytes())?;
+        put_bytes(&mut out, 1, &partial)?;
+        Ok(out)
+    }
+
+    /// The same for a request in JSON.
+    pub fn json_response(&self) -> Result<String, OtlpError> {
+        let mut out = String::new();
+        let rejected = self.rejected_data_points();
+        if rejected == 0 { label::push(&mut out, "{}")?; return Ok(out); }
+        let message = self.message()?;
+        label::push(&mut out, "{\"partialSuccess\":{\"rejectedDataPoints\":\"")?;
+        label::push_digits(&mut out, rejected)?;
+        label::push(&mut out, "\",\"errorMessage\":\"")?;
+        label::push(&mut out, message.as_str())?;
+        label::push(&mut out, "\"}}")?;
+        Ok(out)
+    }
+}
+
+fn put_varint(out: &mut Vec<u8>, value: u64) -> Result<(), OtlpError> {
+    metrics_core::put_varint(out, value).ok_or(OtlpError::Allocation)
+}
+
+fn put_bytes(out: &mut Vec<u8>, number: u64, bytes: &[u8]) -> Result<(), OtlpError> {
+    put_varint(out, (number << 3) | 2)?;
+    put_varint(out, bytes.len() as u64)?;
+    out.try_extend_from_copies(bytes).map_err(|_| OtlpError::Allocation)
+}
+
+/// Reads an `ExportMetricsServiceRequest` of `application/x-protobuf`, after any decompression.
+pub fn decode_protobuf(data: &[u8], principal: &Principal, run_id: RunId, first_batch_id: u64) -> Result<Export, OtlpError> {
+    if data.len() > MAX_REQUEST_BYTES { return Err(OtlpError::Limit); }
+    decode(data, principal, run_id, first_batch_id)
+}
+
+/// Reads the same of `application/json`.
+pub fn decode_json(data: &[u8], principal: &Principal, run_id: RunId, first_batch_id: u64) -> Result<Export, OtlpError> {
+    if data.len() > MAX_REQUEST_BYTES { return Err(OtlpError::Limit); }
+    // The most growth is from `{},` to a tag with a length of four bytes.
+    let data = crate::json::transcode(data, MAX_REQUEST_BYTES * 2)?;
+    decode(&data, principal, run_id, first_batch_id)
+}
+
+fn decode(data: &[u8], principal: &Principal, run_id: RunId, first_batch_id: u64) -> Result<Export, OtlpError> {
+    let mut builder = Builder {
+        run_id,
+        next_batch: first_batch_id,
+        room: Room::new(),
+        export: Export { batches: Vec::new(), scopes: Vec::new(), drops: Drops::none(), spent: Spent::new(), bounds_dropped: 0, attributes_omitted: 0 },
+    };
+    let mut context = 0usize;
+    let mut resources = 0u32;
+    let mut cursor = Cursor::new(data);
+    for _ in 0..data.len() {
+        let Some(field) = cursor.next()? else { break; };
+        if field.number != 1 { continue; }
+        resources = resources.saturating_add(1);
+        if resources > MAX_REQUEST_RESOURCES { return Err(OtlpError::Limit); }
+        builder.resource(field.value.bytes()?, principal, &mut context)?;
+    }
+    let Builder { export, .. } = builder;
+    Ok(export)
+}
+
+/// An upper bound of what samples take of the budgets of a frame, before a dictionary shares any of it.
+///
+/// The wire accounts 40 bytes and the text for an entry of the dictionary, and 16 and the text for each use of it.
+#[derive(Copy, Clone, Drop)]
+struct Cost {
+    entries: usize,
+    frame: usize,
+    decoded: usize,
+}
+
+impl Cost {
+    fn new() -> Cost { Cost { entries: 0, frame: 0, decoded: 0 } }
+
+    /// A string that may be new to the dictionary. Its length has up to two bytes.
+    fn entry(&mut self, length: usize) {
+        self.entries = self.entries.saturating_add(1);
+        self.frame = self.frame.saturating_add(length).saturating_add(2);
+        self.decoded = self.decoded.saturating_add(length).saturating_add(40);
+    }
+
+    /// An index into the dictionary, and the copy that a reader makes.
+    fn reference(&mut self, length: usize) {
+        self.frame = self.frame.saturating_add(2);
+        self.decoded = self.decoded.saturating_add(length).saturating_add(16);
+    }
+
+    fn labels(&mut self, labels: &Labels) {
+        for pair in labels.pairs() {
+            self.entry(pair.key().len());
+            self.entry(pair.value().len());
+        }
+    }
+
+    /// A sample as the only one of its group.
+    fn sample(&mut self, scope: &Scope, name: &str, labels: &Labels, value: &SampleValue) {
+        self.reference(scope.as_str().len());
+        self.reference(name.len());
+        for pair in labels.pairs() {
+            self.reference(pair.key().len());
+            self.reference(pair.value().len());
+        }
+        // The group of 128 with its two vectors, a point of 160 with its two, and a pair of 48 for each label.
+        let labels = labels.pairs().len().saturating_mul(48);
+        self.decoded = self.decoded.saturating_add(128 + 24 + 24 + 160).saturating_add(labels);
+        self.frame = self.frame.saturating_add(64);
+        if let SampleValue::Histogram(histogram) = value {
+            let runs = histogram.positive_len().saturating_add(histogram.negative_len());
+            self.decoded = self.decoded.saturating_add(48).saturating_add(runs.saturating_mul(16));
+            self.frame = self.frame.saturating_add(64).saturating_add(runs.saturating_mul(15));
+        }
+    }
+
+    fn add(&mut self, other: Cost) {
+        self.entries = self.entries.saturating_add(other.entries);
+        self.frame = self.frame.saturating_add(other.frame);
+        self.decoded = self.decoded.saturating_add(other.decoded);
+    }
+}
+
+/// How full the last batch is, which is never more than the wire allows.
+/// The strings that a context shares are charged once while that context goes on.
+#[derive(Copy, Clone, Drop)]
+struct Room {
+    samples: usize,
+    entries: usize,
+    frame: usize,
+    decoded: usize,
+    context: Option<usize>,
+    ghost valid: {
+        (samples ≤ 1024) × (entries ≤ 4096) × (frame ≤ 1048576) × (decoded ≤ 2097152)
+    },
+}
+
+impl Room {
+    // The header with three counts, and the vectors of the dictionary, groups and events.
+    fn new() -> Room { Room { samples: 0, entries: 0, frame: 64, decoded: 128, context: None } }
+
+    /// With one more sample, if there is room for it.
+    fn with(&self, context: &Context, own: Cost) -> Option<Room> {
+        let mut cost = Cost { entries: self.entries, frame: self.frame, decoded: self.decoded };
+        cost.add(own);
+        if self.context != Some(context.number) { cost.add(context.cost); }
+        let samples = self.samples.saturating_add(1);
+        let Cost { entries, frame, decoded } = cost;
+        if samples > MAX_BATCH_SAMPLES || entries > MAX_DICTIONARY_ENTRIES || frame > MAX_FRAME_BYTES || decoded > MAX_DECODED_BYTES {
+            return None;
+        }
+        Some(Room { samples, entries, frame, decoded, context: Some(context.number) })
+    }
+}
+
+#[derive(Drop)]
+struct Resource {
+    scope: Scope,
+    shared: Shared,
+}
+
+/// All that the points of one instrumentation scope share.
+#[derive(Drop)]
+struct Context<'a> {
+    number: usize,
+    scope: &'a Scope,
+    resource: &'a Labels,
+    library: Labels,
+    cost: Cost,
+    report: usize,
+}
+
+fn push_segment(path: &mut String, segment: &str) -> Result<(), OtlpError> {
+    if segment.is_empty() { return Ok(()); }
+    if segment.len() > MAX_SCOPE_BYTES { return Err(OtlpError::InvalidScope); }
+    label::push(path, "/")?;
+    for letter in segment.chars() {
+        if letter == '/' || letter == '\\' { label::push(path, "\\")?; }
+        path.try_push(letter).map_err(|_| OtlpError::Allocation)?;
+    }
+    Ok(())
+}
+
+// Neither a list nor an overlong name can be a part of a path, so the request has no scope.
+fn scope_text(text: &Text) -> Result<&str, OtlpError> {
+    match text {
+        Text::Some(text) => Ok(text.as_str()),
+        Text::Empty => Ok(""),
+        Text::Unsupported => Err(OtlpError::InvalidScope),
+    }
+}
+
+fn resource(data: &[u8], principal: &Principal) -> Result<Resource, OtlpError> {
+    let mut shared = Shared::new();
+    let mut path = None;
+    let mut namespace = Text::Empty;
+    let mut service = Text::Empty;
+    let mut seen = 0u8;
+    let mut cursor = Cursor::new(data);
+    for _ in 0..data.len() {
+        let Some(field) = cursor.next()? else { break; };
+        if field.number != 1 { continue; }
+        let (key, value) = label::attribute(field.value.bytes()?)?;
+        let bit = match key { SCOPE_ATTRIBUTE => 1u8, "service.namespace" => 2, "service.name" => 4, _ => 0 };
+        if seen & bit != 0 { return Err(OtlpError::Malformed); }
+        seen |= bit;
+        match bit {
+            1 => path = Some(explicit_scope(value)?),
+            2 => namespace = label::text(value)?,
+            4 => service = label::text(value)?,
+            _ => shared.add(key, label::text(value)?)?,
+        }
+    }
+    let scope = match path {
+        Some(scope) => {
+            shared.add("service.namespace", namespace)?;
+            shared.add("service.name", service)?;
+            scope
+        }
+        None => {
+            let mut path = String::new();
+            label::push(&mut path, principal.base().as_str())?;
+            push_segment(&mut path, scope_text(&namespace)?)?;
+            push_segment(&mut path, scope_text(&service)?)?;
+            Scope::from_string(path).ok_or(OtlpError::InvalidScope)?
+        }
+    };
+    if !principal.allows_scope(&scope) { return Err(OtlpError::Unauthorized); }
+    Ok(Resource { scope, shared })
+}
+
+// A path can be longer than a label.
+fn explicit_scope(data: &[u8]) -> Result<Scope, OtlpError> {
+    let mut text = None;
+    let mut cursor = Cursor::new(data);
+    for _ in 0..data.len() {
+        let Some(field) = cursor.next()? else { break; };
+        match field.number {
+            1 => once(&mut text, field.value.text()?)?,
+            // Any other value that there is. Later fields are for later readers.
+            2..=8 => return Err(OtlpError::InvalidScope),
+            _ => {}
+        }
+    }
+    let text = text.ok_or(OtlpError::InvalidScope)?;
+    if text.len() > MAX_SCOPE_BYTES { return Err(OtlpError::InvalidScope); }
+    let mut path = String::new();
+    label::push(&mut path, text)?;
+    Scope::from_string(path).ok_or(OtlpError::InvalidScope)
+}
+
+/// The labels of an `InstrumentationScope`, named like Prometheus does but with dots.
+fn library(data: &[u8]) -> Result<Shared, OtlpError> {
+    let mut shared = Shared::new();
+    let mut name = None;
+    let mut version = None;
+    let mut cursor = Cursor::new(data);
+    for _ in 0..data.len() {
+        let Some(field) = cursor.next()? else { break; };
+        match field.number {
+            1 => once(&mut name, field.value.text()?)?,
+            2 => once(&mut version, field.value.text()?)?,
+            3 => {
+                let (key, value) = label::attribute(field.value.bytes()?)?;
+                let key = prefixed("otel.scope.", key)?;
+                shared.add(key.as_str(), label::text(value)?)?;
+            }
+            _ => {}
+        }
+    }
+    shared.add("otel.scope.name", owned(name.unwrap_or(""))?)?;
+    shared.add("otel.scope.version", owned(version.unwrap_or(""))?)?;
+    Ok(shared)
+}
+
+fn owned(text: &str) -> Result<Text, OtlpError> {
+    if text.is_empty() { return Ok(Text::Empty); }
+    if text.len() > metrics_wire::model::MAX_LABEL_VALUE_BYTES { return Ok(Text::Unsupported); }
+    let mut out = String::new();
+    label::push(&mut out, text)?;
+    Ok(Text::Some(out))
+}
+
+fn prefixed(prefix: &str, key: &str) -> Result<String, OtlpError> {
+    let mut out = String::new();
+    label::push(&mut out, prefix)?;
+    label::push(&mut out, key)?;
+    Ok(out)
+}
+
+/// Where the points of a metric go. All of them have this in common.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+enum Shape {
+    Gauge,
+    Delta,
+    Cumulative,
+    /// Nothing in the wire is like this.
+    Dropped(Reason),
+}
+
+fn temporality(value: Option<u64>, is_monotonic: bool) -> Shape {
+    match (value, is_monotonic) {
+        (Some(1), true) => Shape::Delta,
+        (Some(2), true) => Shape::Cumulative,
+        // What goes up and down is a level. Its changes alone don't say which.
+        (Some(2), false) => Shape::Gauge,
+        _ => Shape::Dropped(Reason::Kind),
+    }
+}
+
+/// The value of a `NumberDataPoint`, still in its bits.
+#[derive(Copy, Clone, Drop)]
+enum Number { Integer(i64), Float(u64) }
+
+#[derive(Copy, Clone, Drop)]
+struct Point<'a> {
+    start: Option<u64>,
+    time: Option<u64>,
+    flags: Option<u64>,
+    number: Option<Number>,
+    histogram: Option<Parts<'a>>,
+}
+
+/// When a point is, in milliseconds, and how its series says so.
+#[derive(Copy, Clone, Drop)]
+struct Clock {
+    time_ms: u64,
+    start_ms: Option<u64>,
+    window_ms: u64,
+}
+
+impl<'a> Point<'a> {
+    fn read(data: &'a [u8], is_histogram: bool) -> Result<Point<'a>, OtlpError> {
+        let mut point = Point { start: None, time: None, flags: None, number: None, histogram: None };
+        let mut parts = Parts::new();
+        let flags = if is_histogram { 10 } else { 8 };
+        let mut cursor = Cursor::new(data);
+        for _ in 0..data.len() {
+            let Some(field) = cursor.next()? else { break; };
+            let value = field.value;
+            match field.number {
+                2 => once(&mut point.start, value.fixed()?)?,
+                3 => once(&mut point.time, value.fixed()?)?,
+                4 if !is_histogram => once(&mut point.number, Number::Float(value.fixed()?))?,
+                6 if !is_histogram => once(&mut point.number, Number::Integer(value.fixed()?.cast_signed()))?,
+                number if number == flags => once(&mut point.flags, value.varint()?)?,
+                number if is_histogram => parts.take(number, value)?,
+                _ => {}
+            }
+        }
+        if is_histogram { point.histogram = Some(parts); }
+        Ok(point)
+    }
+
+    fn time_ms(&self) -> Result<u64, Stop> {
+        match self.time {
+            None | Some(0) => Err(Stop::Point(Reason::Timestamp)),
+            Some(time) => Ok(time / NANOS_PER_MS),
+        }
+    }
+
+    fn clock(&self, shape: Shape) -> Result<Clock, Stop> {
+        let time_ms = self.time_ms()?;
+        let (start, time) = (self.start.unwrap_or(0), self.time.unwrap_or(0));
+        let start_ms = start / NANOS_PER_MS;
+        let mut clock = Clock { time_ms, start_ms: None, window_ms: 0 };
+        match shape {
+            Shape::Delta => {
+                if start == 0 || start > time { return Err(Stop::Point(Reason::Timestamp)); }
+                // The difference of the rounded times, so that the windows of a series add up. The wire has none of 0,
+                // which the JavaScript SDK gives the first value of an observable counter.
+                clock.window_ms = time_ms.saturating_sub(start_ms).max(1);
+            }
+            Shape::Cumulative if start > time => return Err(Stop::Point(Reason::Timestamp)),
+            Shape::Cumulative if start != 0 => clock.start_ms = Some(start_ms),
+            _ => {}
+        }
+        Ok(clock)
+    }
+
+    fn value(&self, shape: Shape, clock: Clock) -> Result<(SeriesKind, SampleValue, bool), Stop> {
+        let window_ms = clock.window_ms;
+        let is_delta = shape == Shape::Delta;
+        if let Some(parts) = self.histogram {
+            let (histogram, is_corrected) = parts.histogram()?;
+            let kind = if is_delta { SeriesKind::DeltaHistogram { window_ms } } else { SeriesKind::CumulativeHistogram };
+            return Ok((kind, SampleValue::Histogram(histogram), is_corrected));
+        }
+        let number = self.number.ok_or(Stop::Point(Reason::InvalidValue))?;
+        let (kind, value) = match number {
+            Number::Integer(value) if shape == Shape::Gauge => (SeriesKind::GaugeInt, SampleValue::Gauge(GaugeValue::Integer(value))),
+            Number::Integer(value) => {
+                let value = u64::try_from(value).map_err(|_| Stop::Point(Reason::NegativeCounter))?;
+                let kind = if is_delta { SeriesKind::DeltaCounterInt { window_ms } } else { SeriesKind::CumulativeCounterInt };
+                (kind, SampleValue::Counter(CounterValue::Integer(value)))
+            }
+            Number::Float(bits) => {
+                let value = Finite::from_bits(bits).ok_or(Stop::Point(Reason::InvalidValue))?;
+                if shape == Shape::Gauge {
+                    (SeriesKind::GaugeFloat, SampleValue::Gauge(GaugeValue::Float(value)))
+                } else {
+                    let value = NonNegativeFinite::from_bits(bits).ok_or(Stop::Point(Reason::NegativeCounter))?;
+                    let kind = if is_delta { SeriesKind::DeltaCounterFloat { window_ms } } else { SeriesKind::CumulativeCounterFloat };
+                    (kind, SampleValue::Counter(CounterValue::Float(value)))
+                }
+            }
+        };
+        Ok((kind, value, false))
+    }
+}
+
+/// The labels of a point with those that it shares. A key of the resource that the point has too gets a prefix.
+fn point_labels(data: &[u8], number: u64, context: &Context, cost: &mut Cost) -> Result<Labels, Stop> {
+    let refused = Stop::Point(Reason::Metadata);
+    let mut labels = Labels::empty();
+    let mut cursor = Cursor::new(data);
+    for _ in 0..data.len() {
+        let Some(field) = cursor.next()? else { break; };
+        if field.number != number { continue; }
+        let (key, value) = label::attribute(field.value.bytes()?)?;
+        match label::text(value)? {
+            Text::Empty => {}
+            Text::Unsupported => return Err(refused),
+            Text::Some(text) => if !label::insert(&mut labels, key, text.as_str())? { return Err(refused); },
+        }
+    }
+    cost.labels(&labels);
+    for pair in context.library.pairs() {
+        if !label::insert(&mut labels, pair.key(), pair.value())? { return Err(refused); }
+    }
+    for pair in context.resource.pairs() {
+        if label::insert(&mut labels, pair.key(), pair.value())? { continue; }
+        let key = prefixed("resource.", pair.key())?;
+        cost.entry(key.len());
+        if !label::insert(&mut labels, key.as_str(), pair.value())? { return Err(refused); }
+    }
+    Ok(labels)
+}
+
+#[derive(Drop)]
+struct Builder {
+    run_id: RunId,
+    next_batch: u64,
+    room: Room,
+    export: Export,
+}
+
+impl Builder {
+    fn resource(&mut self, data: &[u8], principal: &Principal, context: &mut usize) -> Result<(), OtlpError> {
+        let mut described = None;
+        let mut cursor = Cursor::new(data);
+        for _ in 0..data.len() {
+            let Some(field) = cursor.next()? else { break; };
+            if field.number == 1 { once(&mut described, field.value.bytes()?)?; }
+        }
+        let resource = resource(described.unwrap_or(&[]), principal)?;
+        self.omit(resource.shared.omitted);
+        let report = self.report(&resource.scope)?;
+        let mut cursor = Cursor::new(data);
+        for _ in 0..data.len() {
+            let Some(field) = cursor.next()? else { break; };
+            if field.number != 2 { continue; }
+            *context = context.saturating_add(1);
+            self.library(field.value.bytes()?, principal, &resource, *context, report)?;
+        }
+        Ok(())
+    }
+
+    fn omit(&mut self, count: u32) { self.export.attributes_omitted = self.export.attributes_omitted.saturating_add(count); }
+
+    fn report(&mut self, scope: &Scope) -> Result<usize, OtlpError> {
+        for (index, report) in self.export.scopes.iter().enumerate() {
+            if report.scope.as_str() == scope.as_str() { return Ok(index); }
+        }
+        let mut path = String::new();
+        label::push(&mut path, scope.as_str())?;
+        let scope = Scope::from_string(path).ok_or(OtlpError::InvalidScope)?;
+        let index = self.export.scopes.len();
+        let report = ScopeReport { scope, quality: DataQuality::EXACT, drops: Drops::none() };
+        self.export.scopes.try_push(report).map_err(|_| OtlpError::Allocation)?;
+        Ok(index)
+    }
+
+    fn library(&mut self, data: &[u8], principal: &Principal, resource: &Resource, number: usize, report: usize) -> Result<(), OtlpError> {
+        let mut described = None;
+        let mut cursor = Cursor::new(data);
+        for _ in 0..data.len() {
+            let Some(field) = cursor.next()? else { break; };
+            if field.number == 1 { once(&mut described, field.value.bytes()?)?; }
+        }
+        let Shared { labels: library, omitted } = library(described.unwrap_or(&[]))?;
+        self.omit(omitted);
+        let mut cost = Cost::new();
+        cost.entry(resource.scope.as_str().len());
+        cost.labels(&library);
+        cost.labels(&resource.shared.labels);
+        let context = Context { number, scope: &resource.scope, resource: &resource.shared.labels, library, cost, report };
+        let mut cursor = Cursor::new(data);
+        for _ in 0..data.len() {
+            let Some(field) = cursor.next()? else { break; };
+            if field.number == 2 { self.metric(field.value.bytes()?, principal, &context)?; }
+        }
+        Ok(())
+    }
+
+    fn metric(&mut self, data: &[u8], principal: &Principal, context: &Context) -> Result<(), OtlpError> {
+        let mut name = None;
+        let mut body = None;
+        let mut cursor = Cursor::new(data);
+        for _ in 0..data.len() {
+            let Some(field) = cursor.next()? else { break; };
+            match field.number {
+                1 => once(&mut name, field.value.text()?)?,
+                5 | 7 | 9 | 10 | 11 => once(&mut body, (field.number, field.value.bytes()?))?,
+                _ => {}
+            }
+        }
+        let name = name.unwrap_or("");
+        if !principal.allows_name(context.scope, name) { return Err(OtlpError::Unauthorized); }
+        let Some((number, body)) = body else { return Ok(()); };
+        let is_histogram = number == 10;
+        let mut order = None;
+        let mut is_monotonic = None;
+        // The points come first in the encoding, and what they mean after.
+        let mut cursor = Cursor::new(body);
+        for _ in 0..body.len() {
+            let Some(field) = cursor.next()? else { break; };
+            match field.number {
+                2 if number == 7 || is_histogram => once(&mut order, field.value.varint()?)?,
+                3 if number == 7 => once(&mut is_monotonic, field.value.varint()?)?,
+                _ => {}
+            }
+        }
+        let shape = match number {
+            _ if !valid_text(name, MAX_NAME_BYTES) => Shape::Dropped(Reason::Metadata),
+            5 => Shape::Gauge,
+            7 => temporality(order, is_monotonic.unwrap_or(0) != 0),
+            10 => temporality(order, true),
+            _ => Shape::Dropped(Reason::Kind),
+        };
+        let mut cursor = Cursor::new(body);
+        for _ in 0..body.len() {
+            let Some(field) = cursor.next()? else { break; };
+            if field.number != 1 { continue; }
+            let point = field.value.bytes()?;
+            self.export.spent = self.export.spent.point()?;
+            let result = match shape {
+                Shape::Dropped(reason) => Err(Stop::Point(reason)),
+                _ => self.point(point, is_histogram, name, shape, context),
+            };
+            match result {
+                Ok(()) => {}
+                Err(Stop::Request(error)) => return Err(error),
+                Err(Stop::Point(reason)) => {
+                    self.export.drops.add(reason, 1);
+                    let report = self.export.scopes.get_mut(context.report).ok_or(OtlpError::Malformed)?;
+                    report.drops.add(reason, 1);
+                    report.quality = report.quality.union(DataQuality::TYPE_MISMATCH_SKIPPED);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn point(&mut self, data: &[u8], is_histogram: bool, name: &str, shape: Shape, context: &Context) -> Result<(), Stop> {
+        let point = Point::read(data, is_histogram)?;
+        let mut is_corrected = false;
+        let (time_ms, start_ms, kind, value) = if point.flags.unwrap_or(0) & NO_RECORDED_VALUE != 0 {
+            (point.time_ms()?, None, SeriesKind::UntypedEndOfSeries, SampleValue::EndOfSeries)
+        } else {
+            let clock = point.clock(shape)?;
+            let (kind, value, corrected) = point.value(shape, clock)?;
+            is_corrected = corrected;
+            (clock.time_ms, clock.start_ms, kind, value)
+        };
+        let mut cost = Cost::new();
+        cost.entry(name.len());
+        let labels = point_labels(data, if is_histogram { 1 } else { 7 }, context, &mut cost)?;
+        cost.sample(context.scope, name, &labels, &value);
+        let sample = MetricSample::new_typed(time_ms, context.scope.as_str(), name, labels, kind, start_ms, value).map_err(wire_error)?;
+        self.push(sample, context, cost)?;
+        if is_corrected { self.export.bounds_dropped = self.export.bounds_dropped.saturating_add(1); }
+        Ok(())
+    }
+
+    fn push(&mut self, sample: MetricSample, context: &Context, cost: Cost) -> Result<(), OtlpError> {
+        let more = if self.export.batches.is_empty() { None } else { self.room.with(context, cost) };
+        let (room, before) = match more {
+            Some(room) => (room, self.room.decoded),
+            // The limits of a sample keep each one far below those of a batch.
+            None => (Room::new().with(context, cost).ok_or(OtlpError::Limit)?, 0),
+        };
+        self.export.spent = self.export.spent.decoded(room.decoded.saturating_sub(before))?;
+        if more.is_none() {
+            let batch = Batch::new(self.run_id, self.next_batch);
+            // Two batches with one ID would be one to whoever deduplicates them.
+            self.next_batch = self.next_batch.checked_add(1).ok_or(OtlpError::Limit)?;
+            self.export.batches.try_push(batch).map_err(|_| OtlpError::Allocation)?;
+        }
+        self.room = room;
+        self.export.batches.last_mut().ok_or(OtlpError::Limit)?.push_sample(sample).map_err(wire_error)
+    }
+}

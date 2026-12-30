@@ -1,0 +1,97 @@
+//! A borrowing cursor over the fields of one protobuf message.
+
+use crate::report::OtlpError;
+
+#[derive(Copy, Clone, Drop)]
+pub(crate) enum Value<'a> {
+    Varint(u64),
+    Fixed64(u64),
+    Bytes(&'a [u8]),
+    Fixed32,
+}
+
+impl<'a> Value<'a> {
+    // A known field in another wire type is an error, so that no other reader can see other metrics here.
+    pub(crate) fn bytes(&self) -> Result<&'a [u8], OtlpError> {
+        match self { Value::Bytes(bytes) => Ok(*bytes), _ => Err(OtlpError::Malformed) }
+    }
+    pub(crate) fn text(&self) -> Result<&'a str, OtlpError> {
+        std::str::from_utf8(self.bytes()?).map_err(|_| OtlpError::Malformed)
+    }
+    pub(crate) fn fixed(&self) -> Result<u64, OtlpError> {
+        match self { Value::Fixed64(bits) => Ok(*bits), _ => Err(OtlpError::Malformed) }
+    }
+    pub(crate) fn varint(&self) -> Result<u64, OtlpError> {
+        match self { Value::Varint(value) => Ok(*value), _ => Err(OtlpError::Malformed) }
+    }
+}
+
+#[derive(Copy, Clone, Drop)]
+pub(crate) struct Field<'a> {
+    pub number: u64,
+    pub value: Value<'a>,
+}
+
+#[derive(Drop)]
+pub(crate) struct Cursor<'a> {
+    data: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Cursor<'a> {
+    pub(crate) fn new(data: &'a [u8]) -> Cursor<'a> { Cursor { data, at: 0 } }
+
+    pub(crate) fn is_done(&self) -> bool { self.at >= self.data.len() }
+
+    /// Protobuf allows redundant leading groups, unlike our own formats. OpenTelemetry .NET pads each length with them.
+    pub(crate) fn varint(&mut self) -> Result<u64, OtlpError> {
+        if let Some(value) = metrics_core::get_varint(self.data, &mut self.at) { return Ok(value); }
+        let mut value = 0u64;
+        for index in 0..metrics_core::varint::MAX_VARINT_BYTES {
+            let byte = *self.data.get(self.at).ok_or(OtlpError::Malformed)?;
+            self.at = self.at.checked_add(1).ok_or(OtlpError::Malformed)?;
+            if index == 9 && byte > 1 { return Err(OtlpError::Malformed); }
+            value |= ((byte & 127) as u64) << (index * 7);
+            if byte < 128 { return Ok(value); }
+        }
+        Err(OtlpError::Malformed)
+    }
+
+    fn take(&mut self, count: usize) -> Result<&'a [u8], OtlpError> {
+        let end = self.at.checked_add(count).ok_or(OtlpError::Malformed)?;
+        let bytes = self.data.get(self.at..end).ok_or(OtlpError::Malformed)?;
+        self.at = end;
+        Ok(bytes)
+    }
+
+    /// The next field, or none at the end. Each one takes at least a byte, so a message of `n` bytes has at most `n`.
+    pub(crate) fn next(&mut self) -> Result<Option<Field<'a>>, OtlpError> {
+        if self.is_done() { return Ok(None); }
+        let tag = self.varint()?;
+        let number = tag >> 3;
+        if number == 0 || tag > u32::MAX as u64 { return Err(OtlpError::Malformed); }
+        let value = match tag & 7 {
+            0 => Value::Varint(self.varint()?),
+            1 => {
+                let mut bits = 0u64;
+                for (index, byte) in self.take(8)?.iter().enumerate() { bits |= (*byte as u64) << ((index % 8) * 8); }
+                Value::Fixed64(bits)
+            }
+            2 => {
+                let length = usize::try_from(self.varint()?).map_err(|_| OtlpError::Malformed)?;
+                Value::Bytes(self.take(length)?)
+            }
+            5 => { self.take(4)?; Value::Fixed32 }
+            // Groups are long deprecated, and OTLP never had one.
+            _ => return Err(OtlpError::Malformed),
+        };
+        Ok(Some(Field { number, value }))
+    }
+}
+
+/// Keeps a value that may only be there once.
+pub(crate) fn once<T: Copy + Drop>(slot: &mut Option<T>, value: T) -> Result<(), OtlpError> {
+    if slot.is_some() { return Err(OtlpError::Malformed); }
+    *slot = Some(value);
+    Ok(())
+}

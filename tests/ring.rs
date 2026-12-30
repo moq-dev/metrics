@@ -2345,6 +2345,83 @@ fn an_event_without_a_prefix_of_its_own_evicts_nobody() {
         (vec![11], vec![1], vec![2])
     );
     assert_eq!(f.ring.stats().events_dropped, 46);
+
+    let noisy = f.ring.find_prefix("noisy").unwrap();
+    let quiet = f.ring.find_prefix("quiet").unwrap();
+    assert_eq!(f.ring.last_event_drop_ms(noisy), Some(NOW));
+    assert_eq!(f.ring.last_event_drop_seq(noisy), 46);
+    assert_eq!(f.ring.last_event_drop_ms(quiet), None);
+    assert_eq!(f.ring.last_event_drop_seq(quiet), 0);
+
+    // Once the noisy subtree expires, its watermark follows the parent rather than disappearing.
+    f.ring.advance_clock(clock(NOW + 900_001));
+    f.ring.sweep(clock(NOW + 900_001)).unwrap();
+    let root = f.ring.root_prefix().unwrap();
+    assert_eq!(f.ring.last_event_drop_ms(root), Some(NOW));
+    assert_eq!(f.ring.last_event_drop_seq(root), 46);
+}
+
+#[test]
+fn late_events_increment_the_counter_without_stamping_a_prefix() {
+    let mut config = narrow(8, 8, 1);
+    config.window_ms = 1_000;
+    config.max_future_ms = 10;
+    let mut f = Fixture::new(config);
+    f.event(event(1, "kept"));
+    let kept = f.ring.find_prefix("kept").unwrap();
+    for (seq, at) in [(2, NOW - 1_001), (3, NOW + 11)] {
+        let mut batch = f.batch();
+        batch
+            .push_event(Event::new(seq, at, "kept", "late", Labels::empty()).unwrap())
+            .unwrap();
+        let summary = committed(f.ingest(NOW, &batch));
+        assert_eq!(summary.dropped_events_limit, 1);
+    }
+    assert_eq!(f.ring.stats().events_dropped, 2);
+    assert_eq!(f.ring.last_event_drop_ms(kept), None);
+    assert_eq!(f.ring.last_event_drop_seq(kept), 0);
+}
+
+#[test]
+fn a_refused_event_batch_rolls_back_its_drop_watermark() {
+    let mut config = narrow(8, 8, 1);
+    config.max_events = 8;
+    config.max_events_per_scope = 8;
+    let source = root(1, Labels::empty());
+    let mut batch = Batch::new(RunId::new(1).unwrap(), 1);
+    batch.push_event(event(1, "a/x")).unwrap();
+    batch.push_event(event(2, "b/y")).unwrap();
+    let count = {
+        let mut ring = HotRing::new(Limits::new(config).unwrap(), seed(), clock(NOW)).unwrap();
+        let before = alloc::allocations();
+        let _ = ring.ingest(clock(NOW), &source, &batch);
+        alloc::allocations() - before
+    };
+    assert!(count > 0);
+    for refusal in [alloc::Refusal::Once, alloc::Refusal::Onward] {
+        for after in 0..count {
+            let _step = alloc::Step::new("HotRing::ingest", "event drop rollback", after);
+            let mut ring = HotRing::new(Limits::new(config).unwrap(), seed(), clock(NOW)).unwrap();
+            let (outcome, refused) =
+                alloc::refuse(after, refusal, || ring.ingest(clock(NOW), &source, &batch));
+            if refused == 0 {
+                continue;
+            }
+            assert_eq!(
+                outcome,
+                IngestOutcome::Backpressure(BackpressureReason::AllocationFailed)
+            );
+            let root = ring.root_prefix().unwrap();
+            assert_eq!(
+                (
+                    ring.last_event_drop_ms(root),
+                    ring.last_event_drop_seq(root)
+                ),
+                (None, 0)
+            );
+            assert_eq!(ring.stats().events_dropped, 0);
+        }
+    }
 }
 
 #[test]

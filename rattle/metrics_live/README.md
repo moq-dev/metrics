@@ -44,11 +44,10 @@ Every frame has the `DataQuality` of its values.
 | --- | --- |
 | `OVERFLOW_FOLDED` | An active overflow series is among those that count, or the view had no room for a group. |
 | `OVERFLOW_EXCLUDED` | Active overflow may have samples of the plan, but doesn't say: a label of `where` is folded, or it is of a prefix above an exact scope. It isn't counted. |
-| `CARDINALITY_SHED` | The ring lately refused samples at a prefix of the plan, or the view lacks a point that would count now, an event that no frame had, or, for a keyframe, one that the ring still has. |
+| `CARDINALITY_SHED` | The ring lately refused samples or events at a prefix of the plan, or the view lacks a point that would count now, an event that no frame had, or, for a keyframe, one that the ring still has. Event watermarks are a coarse quality signal, not an exact per-tenant drop count. |
 | `LATE_OR_LAGGED` | The view was built from the ring again since the last frame, because changes were lost or memory failed. |
 | `TYPE_MISMATCH_SKIPPED` | Series were skipped for their kind. |
 
-The ring doesn't tell at which prefix it dropped an event, so views of events can't say that it did.
 
 ## Frames
 

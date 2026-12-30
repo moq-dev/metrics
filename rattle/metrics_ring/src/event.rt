@@ -7,7 +7,7 @@ use crate::error::{BackpressureReason, Refusal};
 use crate::identity::Stamped;
 use crate::key::EventKey;
 use crate::limits::count;
-use crate::prefix::{text_bytes, EventSlot};
+use crate::prefix::{text_bytes, EventSlot, PrefixSlot};
 use crate::source::{CommitSummary, Source};
 use crate::table::{HotRing, StoredEvent};
 
@@ -56,46 +56,43 @@ fn copy_event(event: &Event, labels: &Stamped<'_>) -> Result<Event, WireError> {
 }
 
 #[derive(Drop)]
-pub enum StagedEvent {
+pub(crate) enum StagedEvent {
     Store(StoredEvent),
-    Dropped(crate::prefix::PrefixSlot),
+    Dropped(PrefixSlot),
 }
 
 impl StagedEvent {
-    fn node(&self) -> crate::prefix::PrefixSlot {
+    fn node(&self) -> PrefixSlot {
         match self { StagedEvent::Store(event) => event.node, StagedEvent::Dropped(node) => *node }
     }
 }
 
 impl HotRing {
-    /// Copies the events of a batch that can be stored, and holds their prefixes, so that nothing is left that can fail.
-    pub(crate) fn stage_events(&mut self, source: &Source, batch: &Batch, summary: &mut CommitSummary) -> Result<(Vec<StoredEvent>, Vec<crate::prefix::PrefixSlot>), BackpressureReason>
+    /// Hold each prefix until commit, including those where a limit prevented storing the event.
+    /// On an allocation failure no drop has been marked and all the holds can be released together.
+    pub(crate) fn stage_events(&mut self, source: &Source, batch: &Batch, summary: &mut CommitSummary) -> Result<Vec<StagedEvent>, BackpressureReason>
         requires { specs.PermittedEvents source.now.grant source.now.role batch.now.events }
         ensures { specs.ledger.Thins self.old self.new }
         ensures same { specs.story.Same summary.old summary.new }
     {
         let mut staged = Vec::new();
-        let mut dropped = Vec::new();
         if staged.try_reserve_exact(batch.events().len()).is_err() { return Err(BackpressureReason::AllocationFailed); }
-        if dropped.try_reserve_exact(batch.events().len()).is_err() { return Err(BackpressureReason::AllocationFailed); }
         for event in batch.events() {
             match self.stage_event(source, batch.run_id(), event) {
-                Ok(Some(StagedEvent::Store(event))) => {
-                    let node = event.node;
+                Ok(Some(item)) => {
+                    let node = item.node();
                     // The room is reserved, so this can't fail.
-                    if staged.try_push(event).is_err() { self.release(node); }
+                    if staged.try_push(item).is_err() { self.release(node); }
                 }
-                Ok(Some(StagedEvent::Dropped(node))) => { if dropped.try_push(node).is_err() { self.release(node); } }
                 Ok(None) => self.refuse_duplicate(summary),
                 Err(Refusal::Allocation) => {
-                    for event in staged { self.release(event.node); }
-                    for node in dropped { self.release(node); }
+                    for item in staged { self.release(item.node()); }
                     return Err(BackpressureReason::AllocationFailed);
                 }
                 Err(_) => self.refuse_event(summary),
             }
         }
-        Ok((staged, dropped))
+        Ok(staged)
     }
 
     fn refuse_event(&mut self, summary: &mut CommitSummary)
@@ -104,6 +101,15 @@ impl HotRing {
     {
         count(&mut self.stats.events_dropped);
         summary.dropped_events_limit = summary.dropped_events_limit.saturating_add(1);
+    }
+
+    /// Stamp the held prefix before release can prune it and pass its marks to its parent.
+    fn refuse_event_at(&mut self, node: PrefixSlot, summary: &mut CommitSummary)
+        ensures { specs.ledger.Beside self.old self.new }
+        ensures same { specs.story.Same summary.old summary.new }
+    {
+        self.refuse_event(summary);
+        self.tables.mark_event_drop(node, self.now_ms, self.stats.events_dropped);
     }
 
     fn refuse_duplicate(&mut self, summary: &mut CommitSummary)
@@ -157,21 +163,21 @@ impl HotRing {
         false
     }
 
-    pub(crate) fn store_events(&mut self, staged: (Vec<StoredEvent>, Vec<crate::prefix::PrefixSlot>), summary: &mut CommitSummary)
+    pub(crate) fn store_events(&mut self, staged: Vec<StagedEvent>, summary: &mut CommitSummary)
         ensures { specs.ledger.Tidies self.old self.new }
         ensures same { specs.story.Same summary.old summary.new }
     {
-        for event in staged.0 {
-            let node = event.node;
+        for item in staged {
+            let node = item.node();
+            match item {
+                StagedEvent::Store(event) => {
                     // One batch can have the same event twice.
                     if self.has_event(event.emitter_id, event.run_id, &event.event) { self.refuse_duplicate(summary); }
                     else if self.append_event(event) { summary.events_stored = summary.events_stored.saturating_add(1); }
-                    else { self.refuse_event(summary); self.tables.mark_event_drop(node, self.now_ms, self.stats.events_dropped); }
-            self.release(node);
-        }
-        for node in staged.1 {
-            self.refuse_event(summary);
-            self.tables.mark_event_drop(node, self.now_ms, self.stats.events_dropped);
+                    else { self.refuse_event_at(node, summary); }
+                }
+                StagedEvent::Dropped(_) => self.refuse_event_at(node, summary),
+            }
             self.release(node);
         }
     }

@@ -6,9 +6,9 @@
 
 `Engine::new(ring, config, seed)` is the one reader of the ring's queue of changes. The caller draws the seed at random, as for the ring.
 
-- `advance(ring, now)` takes in all changes and lets go of what is over by now. Call it often enough that the ring's queue doesn't overflow. A time that the ring would refuse as a jump of the clock is `Invalid` and changes nothing.
+- `advance(ring, now)` takes in all changes and lets go of what is over by now. It also refreshes scoped sample and event-drop watermarks for views whose frame is due. Call it often enough that the ring's queue doesn't overflow. A time that the ring would refuse as a jump of the clock is `Invalid` and changes nothing.
 - `subscribe(ring, now, plan)` takes only an `AuthorizedPlan`. Plans with the same canonical bytes share a view, which is found by a SipHash-1-3 tag under the seed and then by comparing the bytes. `unsubscribe` gives up one place. A view without subscribers goes after `idle_grace_ms`.
-- `next_due(last)` goes through the views whose step is over, and `frame(id)` writes the next frame of one. If that fails, the same frame can be asked for again. Only `advance` looks for samples that the ring refused, and only for views that are due, so ask for no others.
+- `next_due(last)` goes through the views whose step is over, and `frame(id)` writes the next frame of one. If that fails, the same frame can be asked for again. Only `advance` looks for samples or events that the ring refused, and only for views that are due, so ask for no others.
 
 `LiveConfig` bounds views, groups, points, events and windows. A subscription beyond them fails with `Limit`.
 
@@ -16,7 +16,7 @@ Generated Rust and JavaScript use `subscribe_query`, which takes the text of a q
 
 ## What a view says
 
-A view depends only on what the ring got, and not on when the view saw it. One that followed every change says the same, bit for bit, as one that is made now. There are two exceptions, and flags for both. If the ring had no room for all points of a window, a view that saw them still counts them, and one that is made now has `CARDINALITY_SHED`. If a view has no room for all groups, those that came first have one, and the rest are in the folded one with `OVERFLOW_FOLDED`. All series of a name are in the same group, and a view that is built again keeps the names that it had.
+A view depends only on what the ring got, and not on when the view saw it. One that followed every change says the same, bit for bit, as one that is made now. Cardinality loss is the exception. If the ring had no room for points or events in a window, a view that saw them still counts what it has, and a view that is made now reports `CARDINALITY_SHED` when the scoped watermark is recent. Count rollups and raw-event delta frames report new drop sequences once. Raw-event keyframes also report a recent watermark. A plan whose scope is not present resolves against its nearest existing ancestor, so an uncreated or pruned scope can inherit that ancestor's coarse watermark at the scan. A scope created before the next due scan has only the watermark visible on its new prefix. If a view has no room for all groups, those that came first have one, and the rest are in the folded one with `OVERFLOW_FOLDED`. All series of a name are in the same group, and a view that is built again keeps the names that it had.
 
 | | Meaning at a time `T` |
 | --- | --- |

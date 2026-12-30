@@ -1,0 +1,293 @@
+//! Turns authorized samples into batches that `metrics_wire` can always encode.
+
+use metrics_core::{DataQuality, Finite, Grant, NonNegativeFinite, PrincipalRole, Scope};
+use metrics_wire::batch::Batch;
+use metrics_wire::model::{
+    CounterValue, GaugeValue, Labels, MetricSample, RunId, SampleValue, SeriesGroup, SeriesKind, WireError,
+    MAX_BATCH_SAMPLES, MAX_DECODED_BYTES, MAX_DICTIONARY_ENTRIES,
+};
+use crate::auth::{quality_of, DropCounts, PromError, Reason, Series};
+
+/// The largest uncompressed block that vmagent makes, by its default `-remoteWrite.maxBlockSize`.
+pub const MAX_REQUEST_BYTES: usize = 8 * 1024 * 1024;
+/// How many scopes of one request may have samples left out.
+pub const MAX_QUALITY_SCOPES: usize = 1024;
+/// How Prometheus says that a series has ended.
+pub const STALE_NAN: u64 = 0x7ff0_0000_0000_0002;
+
+/// All that the caller knows of a request. Nothing here comes from its body.
+#[derive(Drop)]
+pub struct Context<'a> {
+    pub grant: &'a Grant,
+    pub role: PrincipalRole,
+    /// The scope of each series without a `moq_scope` label.
+    pub scope: &'a str,
+    pub run_id: RunId,
+    /// The ID of the first batch. Each further one has the next.
+    pub batch_id: u64,
+    /// The time of text samples that have none.
+    pub now_ms: u64,
+    /// A request that needs more is refused. A batch decodes to at most 2 MiB.
+    pub max_batches: u32,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum MetricType { Unknown, Counter, Gauge, Histogram, GaugeHistogram, Summary, Info, StateSet }
+
+fn ends(name: &str, suffix: &[u8]) -> bool { name.as_bytes().ends_with(suffix) }
+
+impl MetricType {
+    /// The quantiles of a summary are gauges, even if its name ends like that of a counter.
+    pub(crate) fn of_series(self, series: &Series<'_>) -> MetricType {
+        if self == MetricType::Summary && series.has_label("quantile") { MetricType::Gauge } else { self }
+    }
+
+    /// The kind of a float sample. Whatever may fall is a gauge, and so is what has no type.
+    fn float_kind(&self, name: &str) -> SeriesKind {
+        let counts = match self {
+            MetricType::Counter => true,
+            MetricType::Histogram => ends(name, b"_bucket") || ends(name, b"_count") || ends(name, b"_sum"),
+            MetricType::Summary => ends(name, b"_count") || ends(name, b"_sum"),
+            _ => false,
+        };
+        if counts { SeriesKind::CumulativeCounterFloat } else { SeriesKind::GaugeFloat }
+    }
+
+    /// The kind of the series that a stale marker ends. A native histogram has no suffix and may end by a float.
+    fn ended_kind(&self, name: &str) -> SeriesKind {
+        match (self, self.float_kind(name)) {
+            (MetricType::Unknown, _) => SeriesKind::UntypedEndOfSeries,
+            (MetricType::Histogram, SeriesKind::GaugeFloat) => {
+                if ends(name, b"_created") { SeriesKind::GaugeFloat } else { SeriesKind::CumulativeHistogram }
+            }
+            (_, kind) => kind,
+        }
+    }
+
+    /// What the bits of a float are to this type, or why they can't be stored.
+    pub(crate) fn float(&self, name: &str, bits: u64) -> Result<(SeriesKind, SampleValue), Reason> {
+        if bits == STALE_NAN { return Ok((self.ended_kind(name), SampleValue::EndOfSeries)); }
+        let kind = self.float_kind(name);
+        let Some(value) = Finite::from_bits(bits) else {
+            let is_nan = bits << 1 > 0xffe0_0000_0000_0000;
+            return Err(if is_nan && kind == SeriesKind::GaugeFloat { Reason::NoValue } else { Reason::InvalidValue });
+        };
+        if kind == SeriesKind::GaugeFloat { return Ok((kind, SampleValue::Gauge(GaugeValue::Float(value)))); }
+        match NonNegativeFinite::from_bits(bits) {
+            Some(value) => Ok((kind, SampleValue::Counter(CounterValue::Float(value)))),
+            None => Err(Reason::NegativeCounter),
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct ScopeQuality { scope: String, quality: DataQuality }
+
+/// What a request came to.
+#[derive(Drop)]
+pub struct Decoded {
+    batches: Vec<Batch>,
+    quality: Vec<ScopeQuality>,
+    drops: DropCounts,
+    starts_discarded: u64,
+}
+
+impl Decoded {
+    pub fn batches(&self) -> &[Batch] { &self.batches }
+    pub fn into_batches(self) -> Vec<Batch> { self.batches }
+    pub fn batch_count(&self) -> u32 { count(self.batches.len()) }
+    pub fn batch(&self, index: u32) -> Option<&Batch> { self.batches.get(index as usize) }
+    pub fn drops(&self) -> DropCounts { self.drops }
+    /// Samples that were kept as of an unknown start, since the one that was sent is later than the sample or no time.
+    pub fn starts_discarded(&self) -> u64 { self.starts_discarded }
+    /// The scopes that are incomplete, in order.
+    pub fn quality_count(&self) -> u32 { count(self.quality.len()) }
+    pub fn quality_scope(&self, index: u32) -> Option<&str> { Some(self.quality.get(index as usize)?.scope.as_str()) }
+    pub fn quality(&self, index: u32) -> Option<DataQuality> { Some(self.quality.get(index as usize)?.quality) }
+}
+
+fn count(length: usize) -> u32 { u32::try_from(length).unwrap_or(u32::MAX) }
+
+/// The time of a sample, and when its series began to count.
+#[derive(Copy, Clone, Drop)]
+pub(crate) struct Times { pub(crate) at_ms: u64, pub(crate) start_ms: Option<u64> }
+
+#[derive(Drop)]
+pub(crate) struct Collector<'a> {
+    context: &'a Context<'a>,
+    out: Decoded,
+    /// An upper bound of what the last batch decodes to, and of its samples and dictionary.
+    bytes: usize,
+    samples: usize,
+    strings: usize,
+    /// Bytes of the texts that the series refer to, which may be many times what the request has.
+    referred: usize,
+    /// Where the last incomplete scope is.
+    incomplete: usize,
+}
+
+impl<'a> Collector<'a> {
+    pub(crate) fn new(context: &'a Context<'a>) -> Collector<'a> {
+        let out = Decoded { batches: Vec::new(), quality: Vec::new(), drops: DropCounts::none(), starts_discarded: 0 };
+        Collector { context, out, bytes: 0, samples: 0, strings: 0, referred: 0, incomplete: 0 }
+    }
+
+    pub(crate) fn finish(self) -> Decoded { self.out }
+
+    pub(crate) fn now_ms(&self) -> u64 { self.context.now_ms }
+
+    /// Whether the starts of `count` series that take `bytes` still are within what the batches may have.
+    pub(crate) fn has_room(&self, count: usize, bytes: usize) -> bool {
+        let batches = self.context.max_batches as u64;
+        (count as u64) < batches.saturating_mul(MAX_BATCH_SAMPLES as u64)
+            && bytes as u64 <= batches.saturating_mul(MAX_DECODED_BYTES as u64)
+    }
+
+    /// Counts text that a series refers to. Series that are stored can't have more of it than the batches may.
+    pub(crate) fn refer(&mut self, text: &str) -> Result<(), PromError> {
+        self.referred = self.referred.saturating_add(text.len());
+        if self.has_room(0, self.referred) { Ok(()) } else { Err(PromError::Limit) }
+    }
+
+    pub(crate) fn authorize(&self, series: &Series<'_>) -> Result<Scope, PromError> {
+        series.authorized(self.context.grant, self.context.role, self.context.scope)
+    }
+
+    pub(crate) fn discard_start(&mut self) { self.out.starts_discarded = self.out.starts_discarded.saturating_add(1); }
+
+    pub(crate) fn drop_sample(&mut self, scope: &Scope, reason: Reason) -> Result<(), PromError> {
+        self.out.drops.add(reason);
+        if reason == Reason::NoValue { return Ok(()); }
+        // Most follow another of the same series, and scopes may be long.
+        if let Some(entry) = self.out.quality.get_mut(self.incomplete) {
+            if entry.scope.as_str() == scope.as_str() {
+                entry.quality = entry.quality.union(quality_of(reason));
+                return Ok(());
+            }
+        }
+        let found = self.out.quality.binary_search_by(|entry| entry.scope.as_str().cmp(scope.as_str()));
+        match found {
+            Ok(at) => {
+                self.incomplete = at;
+                let entry = self.out.quality.get_mut(at).ok_or(PromError::Invalid)?;
+                entry.quality = entry.quality.union(quality_of(reason));
+                Ok(())
+            }
+            Err(at) => {
+                if self.out.quality.len() >= MAX_QUALITY_SCOPES { return Err(PromError::Limit); }
+                let mut own = String::new();
+                own.try_push_str(scope.as_str()).map_err(|_| PromError::Allocation)?;
+                self.out.quality.try_push(ScopeQuality { scope: own, quality: quality_of(reason) }).map_err(|_| PromError::Allocation)?;
+                self.out.quality[at..].rotate_right(1);
+                self.incomplete = at;
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn push(&mut self, scope: &Scope, name: &str, labels: Labels, kind: SeriesKind, times: Times, value: SampleValue) -> Result<(), PromError> {
+        let start_ms = match times.start_ms {
+            _ if matches!(kind, SeriesKind::GaugeFloat) || matches!(value, SampleValue::EndOfSeries) => None,
+            Some(start) if start > times.at_ms => {
+                self.discard_start();
+                None
+            }
+            start => start,
+        };
+        let sample = MetricSample::new_typed(times.at_ms, scope.as_str(), name, labels, kind, start_ms, value).map_err(of_wire)?;
+        self.place(sample)
+    }
+
+    fn place(&mut self, sample: MetricSample) -> Result<(), PromError> {
+        let bytes = decoded_bytes(&sample);
+        let strings = match self.out.batches.last() {
+            Some(batch) => fresh_strings(batch.groups().last(), &sample),
+            None => fresh_strings(None, &sample),
+        };
+        let has_room = !self.out.batches.is_empty() && self.samples < MAX_BATCH_SAMPLES
+            && self.bytes.saturating_add(bytes) <= MAX_DECODED_BYTES
+            && self.strings.saturating_add(strings) <= MAX_DICTIONARY_ENTRIES;
+        if has_room {
+            self.bytes = self.bytes.saturating_add(bytes);
+            self.samples = self.samples.saturating_add(1);
+            self.strings = self.strings.saturating_add(strings);
+        } else {
+            let index = self.out.batches.len();
+            if index as u64 >= self.context.max_batches as u64 { return Err(PromError::Limit); }
+            let id = self.context.batch_id.checked_add(index as u64).ok_or(PromError::Limit)?;
+            self.out.batches.try_push(Batch::new(self.context.run_id, id)).map_err(|_| PromError::Allocation)?;
+            self.bytes = BATCH_BYTES.saturating_add(bytes);
+            self.samples = 1;
+            self.strings = fresh_strings(None, &sample);
+        }
+        self.out.batches.last_mut().ok_or(PromError::Invalid)?.push_sample(sample).map_err(of_wire)
+    }
+}
+
+pub(crate) fn of_wire(error: WireError) -> PromError {
+    match error {
+        WireError::Allocation => PromError::Allocation,
+        WireError::Limit => PromError::Limit,
+        _ => PromError::Invalid,
+    }
+}
+
+// Upper bounds of what the codec's `DecodeBudget` charges, as if no sample shared anything with another. An encoded
+// frame takes less than half of that, and it may have half as many bytes, so one limit covers both.
+const BATCH_BYTES: usize = 256;
+const SAMPLE_BYTES: usize = 512;
+const HISTOGRAM_BYTES: usize = 256;
+const RUN_BYTES: usize = 32;
+const PAIR_BYTES: usize = 48;
+/// A string costs 40 bytes in the dictionary and 16 in a record, beside its text in each.
+const STRING_BYTES: usize = 56;
+
+fn string_bytes(text: &str) -> usize { text.len().saturating_mul(2).saturating_add(STRING_BYTES) }
+
+fn decoded_bytes(sample: &MetricSample) -> usize {
+    let mut total = SAMPLE_BYTES
+        .saturating_add(string_bytes(sample.scope().as_str()))
+        .saturating_add(string_bytes(sample.name()))
+        .saturating_add(labels_bytes(sample.labels()));
+    if let SampleValue::Histogram(histogram) = sample.value() {
+        let runs = histogram.positive_len().saturating_add(histogram.negative_len());
+        total = total.saturating_add(HISTOGRAM_BYTES).saturating_add(runs.saturating_mul(RUN_BYTES));
+    }
+    total
+}
+
+pub(crate) fn labels_bytes(labels: &Labels) -> usize {
+    let mut total = 0usize;
+    for pair in labels.pairs() {
+        total = total.saturating_add(PAIR_BYTES).saturating_add(string_bytes(pair.key())).saturating_add(string_bytes(pair.value()));
+    }
+    total
+}
+
+/// How many strings may be new to the dictionary, which has all of `group`. Both sides have their labels in order.
+fn fresh_strings(group: Option<&SeriesGroup>, sample: &MetricSample) -> usize {
+    let Some(group) = group else {
+        return sample.labels().pairs().len().saturating_mul(2).saturating_add(2);
+    };
+    let mut fresh = 0usize;
+    if group.scope() != sample.scope() { fresh = 1; }
+    if group.name() != sample.name() { fresh = fresh.saturating_add(1); }
+    let mut known = group.labels().pairs().iter();
+    let mut next = known.next();
+    for pair in sample.labels().pairs() {
+        // Each step takes one of the known labels, so this is linear in both.
+        for _ in 0..metrics_wire::model::MAX_LABELS {
+            match next {
+                Some(other) if other.key() < pair.key() => next = known.next(),
+                _ => break,
+            }
+        }
+        match next {
+            Some(other) if other.key() == pair.key() => {
+                if other.value() != pair.value() { fresh = fresh.saturating_add(1); }
+            }
+            _ => fresh = fresh.saturating_add(2),
+        }
+    }
+    fresh
+}

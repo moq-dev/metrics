@@ -1,0 +1,117 @@
+//! Prometheus's native histograms as sparse exponential ones.
+//!
+//! Bucket `i` of a schema holds what is above `2^((i-1)/2^schema)` and at most `2^(i/2^schema)`. Ours of the same scale
+//! are named by their lower edge instead, so the same bucket has offset `i - 1`.
+
+use metrics_core::{Finite, NonNegativeFinite};
+use metrics_wire::model::{BucketLimit, BucketRun, ExpHistogram, SampleValue, Scale, SketchError, MAX_HISTOGRAM_RUNS};
+use crate::auth::{PromError, Reason};
+use crate::collect::STALE_NAN;
+
+const MIN_SCHEMA: i64 = -4;
+const MAX_SCHEMA: i64 = 8;
+
+#[derive(Copy, Clone, Drop)]
+pub(crate) struct Span { pub(crate) offset: i32, pub(crate) length: u32 }
+
+/// The buckets of one sign: runs of neighbors, and how much each count differs from that of the bucket before.
+#[derive(Drop)]
+pub(crate) struct Side { pub(crate) spans: Vec<Span>, pub(crate) deltas: Vec<i64> }
+
+/// The fields of the message, with floats as their bits.
+#[derive(Drop)]
+pub(crate) struct Native {
+    pub(crate) count: u64,
+    pub(crate) sum: u64,
+    pub(crate) schema: i64,
+    pub(crate) zero_threshold: u64,
+    pub(crate) zero_count: u64,
+    pub(crate) negative: Side,
+    pub(crate) positive: Side,
+    /// It has float counts, custom buckets, or is a gauge.
+    pub(crate) unsupported: bool,
+    pub(crate) timestamp: i64,
+    pub(crate) start: i64,
+}
+
+impl Native {
+    pub(crate) fn new() -> Native {
+        Native {
+            count: 0, sum: 0, schema: 0, zero_threshold: 0, zero_count: 0,
+            negative: Side { spans: Vec::new(), deltas: Vec::new() },
+            positive: Side { spans: Vec::new(), deltas: Vec::new() },
+            unsupported: false, timestamp: 0, start: 0,
+        }
+    }
+
+    /// What is to be stored, or why it can't be.
+    pub(crate) fn read(&self) -> Result<Result<SampleValue, Reason>, PromError> {
+        if self.sum == STALE_NAN { return Ok(Ok(SampleValue::EndOfSeries)); }
+        if self.unsupported || self.schema < MIN_SCHEMA || self.schema > MAX_SCHEMA { return Ok(Err(Reason::Unsupported)); }
+        match self.sketch() {
+            Ok(histogram) => Ok(Ok(SampleValue::Histogram(histogram))),
+            Err(SketchError::Allocation) => Err(PromError::Allocation),
+            Err(_) => Ok(Err(Reason::InvalidValue)),
+        }
+    }
+
+    fn sketch(&self) -> Result<ExpHistogram, SketchError> {
+        let mut scale = i8::try_from(self.schema).map_err(|_| SketchError::InvalidScale)?;
+        let threshold = NonNegativeFinite::from_bits(self.zero_threshold).ok_or(SketchError::InvalidThreshold)?;
+        let sum = Finite::from_bits(self.sum).ok_or(SketchError::Overflow)?;
+        let mut positive = self.positive.runs()?;
+        let mut negative = self.negative.runs()?;
+        // Prometheus has no limit of its own. Halving the scale joins two buckets into one that covers just both, and
+        // at the smallest one all finite floats fit in 132.
+        for _ in MIN_SCHEMA..MAX_SCHEMA {
+            if positive.len() <= MAX_HISTOGRAM_RUNS && negative.len() <= MAX_HISTOGRAM_RUNS { break; }
+            scale = scale.checked_sub(1).ok_or(SketchError::InvalidScale)?;
+            halve(&mut positive)?;
+            halve(&mut negative)?;
+        }
+        let limit = BucketLimit::new(MAX_HISTOGRAM_RUNS as u16)?;
+        ExpHistogram::from_owned_runs(Scale::new(scale)?, limit, threshold, self.zero_count, positive, negative, self.count, sum, None)
+    }
+}
+
+impl Side {
+    /// The buckets that aren't empty. There is at most one for each delta, however long the spans say they are.
+    fn runs(&self) -> Result<Vec<BucketRun>, SketchError> {
+        let mut runs = Vec::new();
+        let mut deltas = self.deltas.iter();
+        let mut index = 0i64;
+        let mut count = 0i64;
+        for span in &self.spans {
+            index = index.checked_add(span.offset as i64).ok_or(SketchError::InvalidRuns)?;
+            for _ in 0..span.length {
+                let Some(delta) = deltas.next() else { return Err(SketchError::InvalidRuns); };
+                count = count.checked_add(*delta).ok_or(SketchError::Overflow)?;
+                let Ok(size) = u64::try_from(count) else { return Err(SketchError::InvalidRuns); };
+                let offset = index.checked_sub(1).ok_or(SketchError::InvalidRuns)?;
+                let Ok(offset) = i32::try_from(offset) else { return Err(SketchError::InvalidRuns); };
+                if size > 0 { runs.try_push(BucketRun { offset, count: size }).map_err(|_| SketchError::Allocation)?; }
+                index = index.checked_add(1).ok_or(SketchError::InvalidRuns)?;
+            }
+        }
+        if deltas.next().is_some() { return Err(SketchError::InvalidRuns); }
+        Ok(runs)
+    }
+}
+
+fn halve(runs: &mut Vec<BucketRun>) -> Result<(), SketchError> {
+    let mut kept = 0usize;
+    for at in 0..runs.len() {
+        let run = *runs.get(at).ok_or(SketchError::InvalidRuns)?;
+        let offset = run.offset >> 1;
+        let before = match kept.checked_sub(1) { Some(before) => runs.get_mut(before), None => None };
+        match before {
+            Some(last) if last.offset == offset => last.count = last.count.checked_add(run.count).ok_or(SketchError::Overflow)?,
+            _ => {
+                *runs.get_mut(kept).ok_or(SketchError::InvalidRuns)? = BucketRun { offset, count: run.count };
+                kept = kept.saturating_add(1);
+            }
+        }
+    }
+    runs.truncate(kept);
+    Ok(())
+}

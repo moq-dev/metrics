@@ -4,7 +4,7 @@
 
 Ship `rattle/metrics_otlp`: a pure, zero-I/O proven Rattle crate decoding OpenTelemetry Protocol (OTLP/HTTP) metrics payloads (protobuf and JSON) directly into canonical `metrics_wire` v4 batches while enforcing caller scope grants and reserved `moq.*` metric namespace rules, running in parallel with `metrics_prom`, `m1`, and `m2` without waiting on `metrics_server`.
 
-Non-goals: Prometheus/OpenMetrics parsing (`/quest/m3/prom-and-openmetrics-parsers.md`), HTTP server routing or transport decompression (`/quest/m3/ingest-adapters.md`), or OTLP logs/traces decoding.
+Non-goals: Prometheus/OpenMetrics parsing (`/rattle/metrics_prom/README.md`), HTTP server routing or transport decompression (`/quest/m3/ingest-adapters.md`), or OTLP logs/traces decoding.
 
 ## Plan
 
@@ -25,7 +25,6 @@ Non-goals: Prometheus/OpenMetrics parsing (`/quest/m3/prom-and-openmetrics-parse
 ## Related
 
 - [Mount PRW 2.0, text import, and OTLP/HTTP ingest routes on moq-metrics](/quest/m3/ingest-adapters.md) - exposes this decoder on `/v1/metrics`
-- [Proven OpenMetrics text and Prometheus Remote Write 2.0 parsers (metrics_prom)](/quest/m3/prom-and-openmetrics-parsers.md) - sibling pure ingest parser crate
 
 ## Hosts
 

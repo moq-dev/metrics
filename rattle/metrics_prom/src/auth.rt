@@ -1,0 +1,184 @@
+//! What a peer may write, and the one form that both decoders bring a series into before anything is stored.
+
+use metrics_core::{DataQuality, Grant, PrincipalRole, Scope};
+use metrics_wire::model::{Labels, WireError, valid_text, MAX_LABELS, MAX_NAME_BYTES, MAX_SCOPE_BYTES};
+
+ghost { use Rattle.metrics_core.types as core_types };
+ghost { from Rattle.metrics_core.specs use boundary_prefix, relay_name, system_scope };
+ghost { from std.Bool use ◌||◌ };
+
+/// The label that names the scope of a series. It is never stored as a label.
+pub const SCOPE_LABEL: &str = "moq_scope";
+const NAME_LABEL: &str = "__name__";
+
+/// Any of these refuses the whole request.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum PromError {
+    Invalid,
+    InvalidUtf8,
+    Truncated,
+    /// Another message, such as Remote Write 1.0.
+    Unsupported,
+    Limit,
+    Allocation,
+    /// A scope outside the grant, or a reserved scope or metric name.
+    Unauthorized,
+}
+
+/// Why a sample was left out while the rest of the request was kept.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum Reason {
+    /// A gauge that says it has no value, as the quantiles of an idle summary do. Its scope lacks nothing.
+    NoValue,
+    InvalidValue, NegativeCounter, Timestamp, Unsupported, Labels,
+}
+
+/// Samples that were left out. This is about counting. `DataQuality` says which scopes it left incomplete.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct DropCounts {
+    /// A `NaN` that ends no series, an infinity, or a histogram that contradicts itself.
+    pub invalid_value: u64,
+    pub negative_counter: u64,
+    /// Before 1970, or beyond what milliseconds can say.
+    pub timestamp: u64,
+    /// A histogram with float counts, custom buckets or gauge semantics.
+    pub unsupported: u64,
+    /// A name or label that the wire can't carry.
+    pub labels: u64,
+}
+
+impl DropCounts {
+    pub fn none() -> DropCounts {
+        DropCounts { invalid_value: 0, negative_counter: 0, timestamp: 0, unsupported: 0, labels: 0 }
+    }
+
+    /// What `metrics.invalid_value_dropped` counts.
+    pub fn invalid_value_dropped(&self) -> u64 { self.invalid_value.saturating_add(self.negative_counter) }
+
+    pub fn total(&self) -> u64 {
+        self.invalid_value_dropped().saturating_add(self.timestamp).saturating_add(self.unsupported).saturating_add(self.labels)
+    }
+
+    pub(crate) fn add(&mut self, reason: Reason) {
+        match reason {
+            Reason::NoValue | Reason::InvalidValue => self.invalid_value = self.invalid_value.saturating_add(1),
+            Reason::NegativeCounter => self.negative_counter = self.negative_counter.saturating_add(1),
+            Reason::Timestamp => self.timestamp = self.timestamp.saturating_add(1),
+            Reason::Unsupported => self.unsupported = self.unsupported.saturating_add(1),
+            Reason::Labels => self.labels = self.labels.saturating_add(1),
+        }
+    }
+}
+
+pub(crate) fn quality_of(reason: Reason) -> DataQuality {
+    match reason {
+        Reason::NoValue => DataQuality::exact(),
+        Reason::InvalidValue | Reason::NegativeCounter | Reason::Unsupported => DataQuality::type_mismatch_skipped(),
+        Reason::Timestamp => DataQuality::late_or_lagged(),
+        Reason::Labels => DataQuality::cardinality_shed(),
+    }
+}
+
+/// The only way to a scope that samples are stored under.
+pub fn authorize(grant: &Grant, role: PrincipalRole, scope: &Scope, name: &str) -> Result<(), PromError>
+    ensures confined {
+        (p : _) → result ≡ Ok tt → grant.now ≡ core_types.scope-Grant.Prefix p
+        → boundary_prefix p.text scope.now.text ≡ true
+    }
+    ensures tenant {
+        result ≡ Ok tt → role ≡ core_types.scope-PrincipalRole.Tenant
+        → (system_scope scope.now.text || relay_name name.now) ≡ false
+    }
+    ensures relay {
+        result ≡ Ok tt → role ≡ core_types.scope-PrincipalRole.Relay → system_scope scope.now.text ≡ false
+    }
+{
+    if !grant.allows(scope) { return Err(PromError::Unauthorized); }
+    if !role.allows_write(scope, name) { return Err(PromError::Unauthorized); }
+    Ok(())
+}
+
+/// Text that is borrowed from the request unless it had escapes.
+#[derive(Drop)]
+pub(crate) enum Text<'a> { Raw(&'a str), Owned(String) }
+
+impl<'a> Text<'a> {
+    pub(crate) fn as_str(&self) -> &str {
+        match self { Text::Raw(text) => text, Text::Owned(text) => text.as_str() }
+    }
+}
+
+#[derive(Drop)]
+struct Pair<'a> { key: Text<'a>, value: Text<'a> }
+
+/// The labels of a series as they were sent, but for its name and scope.
+#[derive(Drop)]
+pub(crate) struct Series<'a> {
+    name: Option<Text<'a>>,
+    scope: Option<Text<'a>>,
+    pairs: Vec<Pair<'a>>,
+    /// There were more labels than the wire carries. The rest weren't kept.
+    oversized: bool,
+}
+
+impl<'a> Series<'a> {
+    pub(crate) fn new() -> Series<'a> { Series { name: None, scope: None, pairs: Vec::new(), oversized: false } }
+
+    pub(crate) fn add(&mut self, key: Text<'a>, value: Text<'a>) -> Result<(), PromError> {
+        if key.as_str() == NAME_LABEL { return self.set_name(value); }
+        if key.as_str() == SCOPE_LABEL {
+            if self.scope.is_some() { return Err(PromError::Invalid); }
+            self.scope = Some(value);
+            return Ok(());
+        }
+        if key.as_str().is_empty() { return Err(PromError::Invalid); }
+        // To Prometheus an empty label is an absent one.
+        if value.as_str().is_empty() { return Ok(()); }
+        if self.pairs.len() >= MAX_LABELS {
+            self.oversized = true;
+            return Ok(());
+        }
+        self.pairs.try_push(Pair { key, value }).map_err(|_| PromError::Allocation)
+    }
+
+    pub(crate) fn set_name(&mut self, name: Text<'a>) -> Result<(), PromError> {
+        if self.name.is_some() || name.as_str().is_empty() { return Err(PromError::Invalid); }
+        self.name = Some(name);
+        Ok(())
+    }
+
+    pub(crate) fn has_label(&self, key: &str) -> bool { self.pairs.iter().any(|pair| pair.key.as_str() == key) }
+
+    pub(crate) fn name(&self) -> Result<&str, PromError> {
+        match &self.name { Some(name) => Ok(name.as_str()), None => Err(PromError::Invalid) }
+    }
+
+    /// The scope that the series names, or else that of the request, if the peer may write this metric there.
+    pub(crate) fn authorized(&self, grant: &Grant, role: PrincipalRole, default_scope: &str) -> Result<Scope, PromError> {
+        let text = match &self.scope {
+            Some(text) => if text.as_str().is_empty() { default_scope } else { text.as_str() },
+            None => default_scope,
+        };
+        if text.len() > MAX_SCOPE_BYTES { return Err(PromError::Invalid); }
+        let mut own = String::new();
+        own.try_push_str(text).map_err(|_| PromError::Allocation)?;
+        let Some(scope) = Scope::from_string(own) else { return Err(PromError::Invalid); };
+        authorize(grant, role, &scope, self.name()?)?;
+        Ok(scope)
+    }
+
+    /// The canonical labels, or none if the wire can't carry this series. A repeated label is an error.
+    pub(crate) fn labels(&self) -> Result<Option<Labels>, PromError> {
+        if self.oversized || !valid_text(self.name()?, MAX_NAME_BYTES) { return Ok(None); }
+        let mut labels = Labels::empty();
+        for pair in &self.pairs {
+            match labels.insert(pair.key.as_str(), pair.value.as_str()) {
+                Ok(()) => {}
+                Err(WireError::Allocation) => return Err(PromError::Allocation),
+                Err(WireError::NonCanonical) => return Err(PromError::Invalid),
+                Err(_) => return Ok(None),
+            }
+        }
+        Ok(Some(labels))
+    }
+}

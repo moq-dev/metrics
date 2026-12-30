@@ -1,0 +1,37 @@
+//! What Rattle's interpreter and every translation answer to the same bytes.
+
+use metrics_core::{Grant, PrincipalRole};
+use metrics_wire::model::RunId;
+use crate::auth::PromError;
+use crate::collect::{Context, Decoded};
+use crate::prw2::decode_prw2;
+use crate::text::{decode_text, TextFormat};
+
+fn answer(result: Result<Decoded, PromError>) -> u64 {
+    match result {
+        Ok(decoded) => {
+            let samples = match decoded.batch(0) { Some(batch) => batch.sample_count(), None => 0 };
+            0x100 | ((samples as u64) << 16) | (decoded.drops().total().min(255) << 32) | (decoded.starts_discarded().min(255) << 40)
+        }
+        Err(error) => match error {
+            PromError::Invalid => 1,
+            PromError::InvalidUtf8 => 2,
+            PromError::Truncated => 3,
+            PromError::Unsupported => 4,
+            PromError::Limit => 5,
+            PromError::Allocation => 6,
+            PromError::Unauthorized => 7,
+        },
+    }
+}
+
+fn decode(data: &[u8], format: Option<TextFormat>) -> u64 {
+    let Some(grant) = Grant::parse("tenant") else { return 0; };
+    let Ok(run_id) = RunId::new(1) else { return 0; };
+    let context = Context { grant: &grant, role: PrincipalRole::Tenant, scope: "tenant/service", run_id, batch_id: 1, now_ms: 1_700_000_000_000, max_batches: 4 };
+    answer(match format { Some(format) => decode_text(data, format, &context), None => decode_prw2(data, &context) })
+}
+
+pub fn prometheus_case(data: &[u8]) -> u64 { decode(data, Some(TextFormat::Prometheus)) }
+pub fn openmetrics_case(data: &[u8]) -> u64 { decode(data, Some(TextFormat::OpenMetrics)) }
+pub fn prw2_case(data: &[u8]) -> u64 { decode(data, None) }

@@ -21,7 +21,6 @@ Non-goals: server-side HTTP ingest routes (`/quest/m3/ingest-adapters.md`), jour
 ## Required
 
 - [kixel-net PUBLISH ingest listener and emitter in native Rattle](/quest/m3/kixel-push-ingest.md) - transport used by `moq-metrics-agent`
-- [Proven OpenMetrics text and Prometheus Remote Write 2.0 parsers (metrics_prom)](/quest/m3/prom-and-openmetrics-parsers.md) - provides the shared proven OpenMetrics/Prometheus text parser in `rattle/metrics_prom`
 
 ## Related
 

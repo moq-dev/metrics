@@ -1,0 +1,405 @@
+//! The text that `/metrics` and `/api/v1/import/prometheus` have: Prometheus 0.0.4 and OpenMetrics 1.0.
+//!
+//! `_created` lines may come after the samples that they date, so they are read first. Everything else is stored as it
+//! is read, and borrows from the request until then.
+
+use core::slice::words::find_byte;
+use std::cmp::Ordering;
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+use metrics_core::{NonNegativeFinite, Scope};
+use metrics_wire::model::{Label, Labels, SeriesKind};
+use crate::auth::{PromError, Reason, Series, Text};
+use crate::collect::{labels_bytes, Collector, Context, Decoded, MetricType, Times, MAX_REQUEST_BYTES};
+
+/// The caller knows which one it is from the content type.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum TextFormat {
+    /// Times are in milliseconds.
+    Prometheus,
+    /// Times are in seconds, and the text ends with `# EOF`.
+    OpenMetrics,
+}
+
+/// Decodes a whole request or refuses it. Samples that can't be stored are counted and left out.
+pub fn decode_text(data: &[u8], format: TextFormat, context: &Context<'_>) -> Result<Decoded, PromError> {
+    if data.len() > MAX_REQUEST_BYTES { return Err(PromError::Limit); }
+    let text = std::str::from_utf8(data).map_err(|_| PromError::InvalidUtf8)?;
+    let mut collector = Collector::new(context);
+    let mut created = read_created(text, format, &mut collector)?;
+    created.sort_unstable_by(|a, b| a.order(b));
+    let mut lines = Lines { rest: text, family: None, ended: false };
+    for _ in 0..text.len() {
+        let Some(line) = lines.next_sample(format)? else { break; };
+        read_sample(line, format, lines.family.as_ref(), &created, &mut collector)?;
+    }
+    if format == TextFormat::OpenMetrics && !lines.ended { return Err(PromError::Truncated); }
+    Ok(collector.finish())
+}
+
+/// What the last `# TYPE` said. It is about the samples below it that have the name with a suffix of their type.
+#[derive(Drop)]
+struct Family<'a> { name: Text<'a>, metric: MetricType }
+
+impl<'a> Family<'a> {
+    fn metric_of(&self, name: &str) -> MetricType {
+        let Some(suffix) = name.strip_prefix(self.name.as_str()) else { return MetricType::Unknown; };
+        let belongs = suffix.is_empty() || match self.metric {
+            MetricType::Counter => suffix == "_total" || suffix == "_created",
+            MetricType::Histogram => suffix == "_bucket" || suffix == "_count" || suffix == "_sum" || suffix == "_created",
+            MetricType::GaugeHistogram => suffix == "_bucket" || suffix == "_gcount" || suffix == "_gsum",
+            MetricType::Summary => suffix == "_count" || suffix == "_sum" || suffix == "_created",
+            MetricType::Info => suffix == "_info",
+            _ => false,
+        };
+        if belongs { self.metric } else { MetricType::Unknown }
+    }
+
+    /// Whether this name only says when the samples of the family began.
+    fn is_created(&self, name: &str) -> bool {
+        matches!(self.metric, MetricType::Counter | MetricType::Histogram | MetricType::Summary)
+            && name.strip_prefix(self.name.as_str()) == Some("_created")
+    }
+}
+
+#[derive(Drop)]
+struct Lines<'a> { rest: &'a str, family: Option<Family<'a>>, ended: bool }
+
+impl<'a> Lines<'a> {
+    fn next_line(&mut self) -> Result<Option<&'a str>, PromError> {
+        if self.rest.is_empty() { return Ok(None); }
+        let Some(end) = find_byte(b'\n', self.rest.as_bytes()) else {
+            let line = self.rest;
+            self.rest = "";
+            return Ok(Some(line));
+        };
+        let line = self.rest.get(..end).ok_or(PromError::Invalid)?;
+        self.rest = self.rest.get(end.saturating_add(1)..).ok_or(PromError::Invalid)?;
+        Ok(Some(line))
+    }
+
+    /// The next line with a sample, after the types and comments before it.
+    fn next_sample(&mut self, format: TextFormat) -> Result<Option<Line<'a>>, PromError> {
+        for _ in 0..self.rest.len() {
+            let Some(text) = self.next_line()? else { return Ok(None); };
+            if self.ended { return Err(PromError::Invalid); }
+            let mut line = Line { text, at: 0 };
+            line.skip_blanks();
+            match line.peek() {
+                None => {}
+                Some(b'#') => self.comment(line, format)?,
+                Some(_) => return Ok(Some(line)),
+            }
+        }
+        Ok(None)
+    }
+
+    fn comment(&mut self, mut line: Line<'a>, format: TextFormat) -> Result<(), PromError> {
+        line.eat(b'#');
+        line.skip_blanks();
+        match line.token() {
+            "EOF" if format == TextFormat::OpenMetrics => self.ended = true,
+            "TYPE" => {
+                line.skip_blanks();
+                let name = if line.peek() == Some(b'"') { line.quoted()? } else { Text::Raw(line.name(true)?) };
+                line.skip_blanks();
+                let metric = match line.token() {
+                    "counter" => MetricType::Counter,
+                    "gauge" => MetricType::Gauge,
+                    "histogram" => MetricType::Histogram,
+                    "gaugehistogram" => MetricType::GaugeHistogram,
+                    "summary" => MetricType::Summary,
+                    "info" => MetricType::Info,
+                    "stateset" => MetricType::StateSet,
+                    "unknown" | "untyped" => MetricType::Unknown,
+                    _ => return Err(PromError::Invalid),
+                };
+                line.finish()?;
+                self.family = Some(Family { name, metric });
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn is_blank(byte: u8) -> bool { byte == b' ' || byte == b'\t' }
+
+#[derive(Drop)]
+struct Line<'a> { text: &'a str, at: usize }
+
+impl<'a> Line<'a> {
+    fn peek(&self) -> Option<u8> { self.text.as_bytes().get(self.at).copied() }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        if self.peek() != Some(byte) { return false; }
+        self.at = self.at.saturating_add(1);
+        true
+    }
+
+    fn left(&self) -> &'a [u8] { self.text.as_bytes().get(self.at..).unwrap_or(&[]) }
+
+    fn skip_blanks(&mut self) {
+        for byte in self.left() {
+            if !is_blank(*byte) { break; }
+            self.at = self.at.saturating_add(1);
+        }
+    }
+
+    /// Up to the next blank, or empty at the end.
+    fn token(&mut self) -> &'a str {
+        let start = self.at;
+        for byte in self.left() {
+            if is_blank(*byte) { break; }
+            self.at = self.at.saturating_add(1);
+        }
+        self.text.get(start..self.at).unwrap_or("")
+    }
+
+    fn finish(&mut self) -> Result<(), PromError> {
+        self.skip_blanks();
+        if self.peek().is_none() { Ok(()) } else { Err(PromError::Invalid) }
+    }
+
+    /// The name of a metric, which may have colons, or of a label.
+    fn name(&mut self, colons: bool) -> Result<&'a str, PromError> {
+        let start = self.at;
+        for byte in self.left() {
+            let is_part = byte.is_ascii_alphabetic() || *byte == b'_' || (colons && *byte == b':')
+                || (byte.is_ascii_digit() && self.at > start);
+            if !is_part { break; }
+            self.at = self.at.saturating_add(1);
+        }
+        if self.at == start { return Err(PromError::Invalid); }
+        self.text.get(start..self.at).ok_or(PromError::Invalid)
+    }
+
+    fn quoted(&mut self) -> Result<Text<'a>, PromError> {
+        if !self.eat(b'"') { return Err(PromError::Invalid); }
+        let start = self.at;
+        let mut escaped = false;
+        let mut has_escapes = false;
+        for byte in self.left() {
+            if escaped {
+                escaped = false;
+            } else if *byte == b'\\' {
+                escaped = true;
+                has_escapes = true;
+            } else if *byte == b'"' {
+                let text = self.text.get(start..self.at).ok_or(PromError::Invalid)?;
+                self.at = self.at.saturating_add(1);
+                return if has_escapes { Ok(Text::Owned(unescape(text)?)) } else { Ok(Text::Raw(text)) };
+            }
+            self.at = self.at.saturating_add(1);
+        }
+        Err(PromError::Invalid)
+    }
+
+    /// A name, labels in braces, or both. A name that needs quotes is in the braces.
+    fn series(&mut self) -> Result<Series<'a>, PromError> {
+        let mut series = Series::new();
+        if self.peek() != Some(b'{') { series.set_name(Text::Raw(self.name(true)?))?; }
+        self.skip_blanks();
+        if !self.eat(b'{') { return Ok(series); }
+        for _ in 0..self.text.len() {
+            self.skip_blanks();
+            if self.eat(b'}') { return Ok(series); }
+            self.label(&mut series)?;
+            self.skip_blanks();
+            if !self.eat(b',') && self.peek() != Some(b'}') { return Err(PromError::Invalid); }
+        }
+        Err(PromError::Invalid)
+    }
+
+    fn label(&mut self, series: &mut Series<'a>) -> Result<(), PromError> {
+        let is_quoted = self.peek() == Some(b'"');
+        let key = if is_quoted { self.quoted()? } else { Text::Raw(self.name(false)?) };
+        self.skip_blanks();
+        if self.eat(b'=') {
+            self.skip_blanks();
+            let value = self.quoted()?;
+            return series.add(key, value);
+        }
+        if is_quoted { series.set_name(key) } else { Err(PromError::Invalid) }
+    }
+}
+
+/// Undoes the three escapes. A backslash before anything else stands for itself, as it does to Prometheus.
+fn unescape(text: &str) -> Result<String, PromError> {
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in text.chars() {
+        if !escaped && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        let plain = if escaped {
+            escaped = false;
+            match ch {
+                'n' => '\n',
+                '\\' | '"' => ch,
+                _ => {
+                    out.try_push('\\').map_err(|_| PromError::Allocation)?;
+                    ch
+                }
+            }
+        } else {
+            ch
+        };
+        out.try_push(plain).map_err(|_| PromError::Allocation)?;
+    }
+    Ok(out)
+}
+
+/// The bits of the nearest float. A text has no way to write the `NaN` that ends a series.
+fn number(token: &str) -> Result<u64, PromError> {
+    if token.as_bytes().eq_ignore_ascii_case(b"nan") { return Ok(0x7ff8_0000_0000_0000); }
+    match token.parse::<f64>() { Ok(value) => Ok(value.to_bits()), Err(_) => Err(PromError::Invalid) }
+}
+
+/// Seconds to the nearest millisecond. Up to 2^50 of those, a float of seconds is off by less than a quarter of one.
+fn millis_of(seconds: u64) -> Option<u64> {
+    let millis = NonNegativeFinite::from_bits(seconds)?.get() * MaybeNan::new(1000.0);
+    if millis >= MaybeNan::new(1125899906842624.0) { return None; }
+    Some((millis + MaybeNan::new(0.5)).floor().cast())
+}
+
+/// When the series of one family with these labels began.
+#[derive(Drop)]
+struct Created { scope: Scope, family: String, labels: Labels, start_ms: u64 }
+
+impl Created {
+    fn order(&self, other: &Created) -> Ordering {
+        match self.compare(&other.scope, other.family.as_str(), &other.labels, "") {
+            Ordering::Equal => self.start_ms.cmp(&other.start_ms),
+            order => order,
+        }
+    }
+
+    /// The label `without` of the other side is passed over, since `_created` has no bucket.
+    fn compare(&self, scope: &Scope, family: &str, labels: &Labels, without: &str) -> Ordering {
+        match self.scope.as_str().cmp(scope.as_str()) { Ordering::Equal => {}, order => return order }
+        match self.family.as_str().cmp(family) { Ordering::Equal => {}, order => return order }
+        compare_labels(self.labels.pairs(), labels.pairs(), without)
+    }
+}
+
+fn compare_labels(ours: &[Label], theirs: &[Label], without: &str) -> Ordering {
+    let mut ours = ours.iter();
+    for other in theirs {
+        if other.key() == without { continue; }
+        let Some(label) = ours.next() else { return Ordering::Less; };
+        match label.key().cmp(other.key()) { Ordering::Equal => {}, order => return order }
+        match label.value().cmp(other.value()) { Ordering::Equal => {}, order => return order }
+    }
+    if ours.next().is_some() { Ordering::Greater } else { Ordering::Equal }
+}
+
+/// Bounds what these take beside the batches, as labels take more room here than in the text.
+const CREATED_BYTES: usize = 256;
+
+fn read_created(text: &str, format: TextFormat, collector: &mut Collector<'_>) -> Result<Vec<Created>, PromError> {
+    let mut created = Vec::new();
+    let mut bytes = 0usize;
+    let mut lines = Lines { rest: text, family: None, ended: false };
+    for _ in 0..text.len() {
+        let Some(mut line) = lines.next_sample(format)? else { break; };
+        let Some(family) = &lines.family else { continue; };
+        let series = line.series()?;
+        if !family.is_created(series.name()?) { continue; }
+        let scope = collector.authorize(&series)?;
+        line.skip_blanks();
+        let start = millis_of(number(line.token())?);
+        read_time(&mut line, format)?;
+        let Some(labels) = series.labels()? else {
+            collector.discard_start();
+            continue;
+        };
+        // An exporter that doesn't know the start may say 0, which would count everything since 1970.
+        let start_ms = match start {
+            None | Some(0) => {
+                collector.discard_start();
+                continue;
+            }
+            Some(start) => start,
+        };
+        bytes = bytes.saturating_add(CREATED_BYTES).saturating_add(scope.as_str().len()).saturating_add(labels_bytes(&labels));
+        if !collector.has_room(created.len(), bytes) { return Err(PromError::Limit); }
+        let mut name = String::new();
+        name.try_push_str(family.name.as_str()).map_err(|_| PromError::Allocation)?;
+        created.try_push(Created { scope, family: name, labels, start_ms }).map_err(|_| PromError::Allocation)?;
+    }
+    Ok(created)
+}
+
+/// A time that was written, which may be none that we can store.
+#[derive(Copy, Clone, Drop)]
+enum Time { Unwritten, At(u64), Outside }
+
+/// What follows the value of a sample. Exemplars are passed over.
+fn read_time(line: &mut Line<'_>, format: TextFormat) -> Result<Time, PromError> {
+    line.skip_blanks();
+    let mut time = Time::Unwritten;
+    if line.peek().is_some() && line.peek() != Some(b'#') {
+        let token = line.token();
+        let at_ms = match format {
+            TextFormat::OpenMetrics => millis_of(number(token)?),
+            TextFormat::Prometheus => match token.parse::<i64>() {
+                Ok(millis) => u64::try_from(millis).ok(),
+                Err(_) => return Err(PromError::Invalid),
+            },
+        };
+        time = match at_ms { Some(at_ms) => Time::At(at_ms), None => Time::Outside };
+        line.skip_blanks();
+    }
+    if format == TextFormat::OpenMetrics && line.peek() == Some(b'#') { return Ok(time); }
+    line.finish()?;
+    Ok(time)
+}
+
+fn read_sample(mut line: Line<'_>, format: TextFormat, family: Option<&Family<'_>>, created: &[Created], collector: &mut Collector<'_>) -> Result<(), PromError> {
+    let series = line.series()?;
+    let name = series.name()?;
+    // The first pass has read it.
+    if let Some(family) = family { if family.is_created(name) { return Ok(()); } }
+    // Even a sample that isn't stored has to be one that the peer may write.
+    let scope = collector.authorize(&series)?;
+    line.skip_blanks();
+    let value = number(line.token())?;
+    let at_ms = match read_time(&mut line, format)? {
+        Time::Unwritten => collector.now_ms(),
+        Time::At(at_ms) => at_ms,
+        Time::Outside => return collector.drop_sample(&scope, Reason::Timestamp),
+    };
+    let Some(labels) = series.labels()? else { return collector.drop_sample(&scope, Reason::Labels); };
+    let metric = match family { Some(family) => family.metric_of(name), None => MetricType::Unknown }.of_series(&series);
+    let (kind, value) = match metric.float(name, value) {
+        Ok(stored) => stored,
+        Err(reason) => return collector.drop_sample(&scope, reason),
+    };
+    let start_ms = match family {
+        Some(family) if kind == SeriesKind::CumulativeCounterFloat => {
+            let without = if metric == MetricType::Histogram { "le" } else { "" };
+            find_start(created, &scope, family.name.as_str(), &labels, without, at_ms, collector)
+        }
+        _ => None,
+    };
+    collector.push(&scope, name, labels, kind, Times { at_ms, start_ms }, value)
+}
+
+/// The last start that isn't after the sample. A text with history may have one from before and after each restart.
+fn find_start(created: &[Created], scope: &Scope, family: &str, labels: &Labels, without: &str, at_ms: u64, collector: &mut Collector<'_>) -> Option<u64> {
+    let after = created.partition_point(|entry| match entry.compare(scope, family, labels, without) {
+        Ordering::Less => true,
+        Ordering::Equal => entry.start_ms <= at_ms,
+        Ordering::Greater => false,
+    });
+    if let Some(entry) = created.get(after.saturating_sub(1)) {
+        if after > 0 && entry.compare(scope, family, labels, without) == Ordering::Equal { return Some(entry.start_ms); }
+    }
+    // All that there are come later, so none of them is of this sample.
+    if let Some(entry) = created.get(after) {
+        if entry.compare(scope, family, labels, without) == Ordering::Equal { collector.discard_start(); }
+    }
+    None
+}

@@ -1,0 +1,30 @@
+//! The decoders for callers in Rust and JavaScript, which can't fill in a struct that borrows.
+
+use metrics_core::{Grant as NativeGrant, PrincipalRole};
+use metrics_wire::model::RunId;
+use crate::auth::PromError;
+use crate::collect::{of_wire, Context, Decoded};
+use crate::text::TextFormat;
+
+// mir2rs requires an opaque owner to borrow a grant containing a Scope (snek#674).
+#[derive(Drop)]
+pub struct Grant(NativeGrant);
+
+impl Grant {
+    pub fn parse(text: &str) -> Option<Grant> { Some(Grant(NativeGrant::parse(text)?)) }
+    pub fn root() -> Grant { Grant(NativeGrant::root()) }
+}
+
+pub fn decode_text(data: &[u8], format: TextFormat, grant: &Grant, role: PrincipalRole, scope: &str, run_id: RunId, batch_id: u64, now_ms: u64, max_batches: u32) -> Result<Decoded, PromError> {
+    crate::text::decode_text(data, format, &Context { grant: &grant.0, role, scope, run_id, batch_id, now_ms, max_batches })
+}
+
+/// Each sample has its own time, so there is no `now_ms`.
+pub fn decode_prw2(data: &[u8], grant: &Grant, role: PrincipalRole, scope: &str, run_id: RunId, batch_id: u64, max_batches: u32) -> Result<Decoded, PromError> {
+    crate::prw2::decode_prw2(data, &Context { grant: &grant.0, role, scope, run_id, batch_id, now_ms: 0, max_batches })
+}
+
+/// The frame of one batch, since a web binding can't return a reference. An index beyond the last is invalid.
+pub fn encode_batch(decoded: &Decoded, index: u32) -> Result<Vec<u8>, PromError> {
+    decoded.batch(index).ok_or(PromError::Invalid)?.encode().map_err(of_wire)
+}

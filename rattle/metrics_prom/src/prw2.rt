@@ -1,0 +1,301 @@
+//! `io.prometheus.write.v2.Request`, uncompressed.
+
+use metrics_core::{get_varint, unzigzag};
+use metrics_wire::model::SeriesKind;
+use crate::auth::{PromError, Reason, Series, Text};
+use crate::collect::{Collector, Context, Decoded, MetricType, Times, MAX_REQUEST_BYTES};
+use crate::native::{Native, Side, Span};
+
+/// The value of one field. A cursor never looks past the message that it was made for.
+#[derive(Copy, Clone, Drop)]
+enum Value<'a> { Varint(u64), Fixed64(u64), Fixed32, Bytes(&'a [u8]) }
+
+#[derive(Copy, Clone, Drop)]
+struct Field<'a> { number: u64, value: Value<'a> }
+
+#[derive(Drop)]
+struct Cursor<'a> { data: &'a [u8], at: usize }
+
+impl<'a> Cursor<'a> {
+    fn new(data: &'a [u8]) -> Cursor<'a> { Cursor { data, at: 0 } }
+
+    fn varint(&mut self) -> Result<u64, PromError> { get_varint(self.data, &mut self.at).ok_or(PromError::Invalid) }
+
+    fn take(&mut self, length: u64) -> Result<&'a [u8], PromError> {
+        let length = usize::try_from(length).map_err(|_| PromError::Truncated)?;
+        let end = self.at.checked_add(length).ok_or(PromError::Truncated)?;
+        let bytes = self.data.get(self.at..end).ok_or(PromError::Truncated)?;
+        self.at = end;
+        Ok(bytes)
+    }
+
+    fn fixed64(&mut self) -> Result<u64, PromError> {
+        let mut word = 0u64;
+        for byte in self.take(8)?.iter().rev() { word = (word << 8) | (*byte as u64); }
+        Ok(word)
+    }
+
+    /// The next field, or none at the end.
+    fn field(&mut self) -> Result<Option<Field<'a>>, PromError> {
+        if self.at >= self.data.len() { return Ok(None); }
+        let key = self.varint()?;
+        let number = key >> 3;
+        if number == 0 || number >= 1 << 29 { return Err(PromError::Invalid); }
+        let value = match key & 7 {
+            0 => Value::Varint(self.varint()?),
+            1 => Value::Fixed64(self.fixed64()?),
+            2 => {
+                let length = self.varint()?;
+                Value::Bytes(self.take(length)?)
+            }
+            5 => {
+                self.take(4)?;
+                Value::Fixed32
+            }
+            _ => return Err(PromError::Invalid),
+        };
+        Ok(Some(Field { number, value }))
+    }
+}
+
+impl<'a> Value<'a> {
+    fn varint(&self) -> Result<u64, PromError> {
+        match self { Value::Varint(value) => Ok(*value), _ => Err(PromError::Invalid) }
+    }
+    fn fixed64(&self) -> Result<u64, PromError> {
+        match self { Value::Fixed64(value) => Ok(*value), _ => Err(PromError::Invalid) }
+    }
+    fn bytes(&self) -> Result<&'a [u8], PromError> {
+        match self { Value::Bytes(value) => Ok(*value), _ => Err(PromError::Invalid) }
+    }
+    fn signed(&self) -> Result<i64, PromError> { Ok(self.varint()?.cast_signed()) }
+}
+
+/// The integers of a repeated field, which is either packed or has one at a time.
+#[derive(Drop)]
+struct Integers<'a> { one: Option<u64>, packed: Cursor<'a> }
+
+impl<'a> Integers<'a> {
+    fn new(value: Value<'a>) -> Result<Integers<'a>, PromError> {
+        match value {
+            Value::Varint(value) => Ok(Integers { one: Some(value), packed: Cursor::new(&[]) }),
+            Value::Bytes(data) => Ok(Integers { one: None, packed: Cursor::new(data) }),
+            _ => Err(PromError::Invalid),
+        }
+    }
+
+    /// No more than this are left.
+    fn limit(&self) -> usize { self.packed.data.len().saturating_add(1) }
+
+    fn next(&mut self) -> Result<Option<u64>, PromError> {
+        if let Some(value) = self.one {
+            self.one = None;
+            return Ok(Some(value));
+        }
+        if self.packed.at >= self.packed.data.len() { return Ok(None); }
+        Ok(Some(self.packed.varint()?))
+    }
+}
+
+/// Decodes a whole request or refuses it. Samples that can't be stored are counted and left out.
+pub fn decode_prw2(data: &[u8], context: &Context<'_>) -> Result<Decoded, PromError> {
+    if data.len() > MAX_REQUEST_BYTES { return Err(PromError::Limit); }
+    // The fields of a message may come in any order, so the symbols are read first.
+    let mut symbols: Vec<&str> = Vec::new();
+    let mut fields = Cursor::new(data);
+    for _ in 0..data.len() {
+        let Some(field) = fields.field()? else { break; };
+        match field.number {
+            // Remote Write 1.0 has its series and metadata here, and 2.0 reserves the numbers to tell the two apart.
+            1 | 2 | 3 => return Err(PromError::Unsupported),
+            4 => {
+                let text = std::str::from_utf8(field.value.bytes()?).map_err(|_| PromError::InvalidUtf8)?;
+                if symbols.is_empty() && !text.is_empty() { return Err(PromError::Invalid); }
+                symbols.try_push(text).map_err(|_| PromError::Allocation)?;
+            }
+            _ => {}
+        }
+    }
+    let mut collector = Collector::new(context);
+    let mut fields = Cursor::new(data);
+    for _ in 0..data.len() {
+        let Some(field) = fields.field()? else { break; };
+        if field.number == 5 { read_series(field.value.bytes()?, &symbols, &mut collector)?; }
+    }
+    Ok(collector.finish())
+}
+
+fn symbol<'a>(symbols: &[&'a str], index: u64) -> Result<&'a str, PromError> {
+    let index = usize::try_from(index).map_err(|_| PromError::Invalid)?;
+    Ok(*symbols.get(index).ok_or(PromError::Invalid)?)
+}
+
+fn read_series(data: &[u8], symbols: &[&str], collector: &mut Collector<'_>) -> Result<(), PromError> {
+    let mut series = Series::new();
+    let mut key: Option<&str> = None;
+    let mut metric = MetricType::Unknown;
+    let mut fields = Cursor::new(data);
+    for _ in 0..data.len() {
+        let Some(field) = fields.field()? else { break; };
+        match field.number {
+            1 => {
+                let mut references = Integers::new(field.value)?;
+                for _ in 0..references.limit() {
+                    let Some(reference) = references.next()? else { break; };
+                    let text = symbol(symbols, reference)?;
+                    collector.refer(text)?;
+                    match key {
+                        None => key = Some(text),
+                        Some(name) => {
+                            key = None;
+                            series.add(Text::Raw(name), Text::Raw(text))?;
+                        }
+                    }
+                }
+            }
+            5 => metric = read_type(field.value.bytes()?, metric)?,
+            _ => {}
+        }
+    }
+    if key.is_some() { return Err(PromError::Invalid); }
+    // Even a series of which nothing is stored has to be one that the peer may write.
+    let scope = collector.authorize(&series)?;
+
+    let metric = metric.of_series(&series);
+    // Labels are only made for what is stored, since a sample may take far fewer bytes than they do.
+    let has_labels = series.labels()?.is_some();
+
+    let mut floats = false;
+    let mut histograms = false;
+    let mut fields = Cursor::new(data);
+    for _ in 0..data.len() {
+        let Some(field) = fields.field()? else { break; };
+        let (times, reading) = match field.number {
+            2 => {
+                floats = true;
+                let sample = read_sample(field.value.bytes()?)?;
+                (times_of(sample.timestamp, sample.start), metric.float(series.name()?, sample.value))
+            }
+            3 => {
+                histograms = true;
+                let mut native = read_histogram(field.value.bytes()?)?;
+                if metric == MetricType::GaugeHistogram { native.unsupported = true; }
+                let value = match native.read()? { Ok(value) => Ok((SeriesKind::CumulativeHistogram, value)), Err(reason) => Err(reason) };
+                (times_of(native.timestamp, native.start), value)
+            }
+            _ => continue,
+        };
+        let Some(times) = times else {
+            collector.drop_sample(&scope, Reason::Timestamp)?;
+            continue;
+        };
+        if !has_labels {
+            collector.drop_sample(&scope, Reason::Labels)?;
+            continue;
+        }
+        match reading {
+            Ok((kind, value)) => {
+                let labels = series.labels()?.ok_or(PromError::Invalid)?;
+                collector.push(&scope, series.name()?, labels, kind, times, value)?;
+            }
+            Err(reason) => collector.drop_sample(&scope, reason)?,
+        }
+    }
+    if floats && histograms { Err(PromError::Invalid) } else { Ok(()) }
+}
+
+/// A start of 0 means that there is none. One before 1970 is later than no sample, so it stands for the same.
+fn times_of(timestamp: i64, start: i64) -> Option<Times> {
+    let at_ms = u64::try_from(timestamp).ok()?;
+    let start_ms = match u64::try_from(start) { Ok(0) | Err(_) => None, Ok(start) => Some(start) };
+    Some(Times { at_ms, start_ms })
+}
+
+fn read_type(data: &[u8], known: MetricType) -> Result<MetricType, PromError> {
+    let mut metric = known;
+    let mut fields = Cursor::new(data);
+    for _ in 0..data.len() {
+        let Some(field) = fields.field()? else { break; };
+        if field.number == 1 {
+            metric = match field.value.varint()? {
+                1 => MetricType::Counter,
+                2 => MetricType::Gauge,
+                3 => MetricType::Histogram,
+                4 => MetricType::GaugeHistogram,
+                5 => MetricType::Summary,
+                6 => MetricType::Info,
+                7 => MetricType::StateSet,
+                _ => MetricType::Unknown,
+            };
+        }
+    }
+    Ok(metric)
+}
+
+#[derive(Copy, Clone, Drop)]
+struct Sample { value: u64, timestamp: i64, start: i64 }
+
+fn read_sample(data: &[u8]) -> Result<Sample, PromError> {
+    let mut sample = Sample { value: 0, timestamp: 0, start: 0 };
+    let mut fields = Cursor::new(data);
+    for _ in 0..data.len() {
+        let Some(field) = fields.field()? else { break; };
+        match field.number {
+            1 => sample.value = field.value.fixed64()?,
+            2 => sample.timestamp = field.value.signed()?,
+            3 => sample.start = field.value.signed()?,
+            _ => {}
+        }
+    }
+    Ok(sample)
+}
+
+fn read_histogram(data: &[u8]) -> Result<Native, PromError> {
+    let mut native = Native::new();
+    let mut fields = Cursor::new(data);
+    for _ in 0..data.len() {
+        let Some(field) = fields.field()? else { break; };
+        match field.number {
+            1 => native.count = field.value.varint()?,
+            3 => native.sum = field.value.fixed64()?,
+            4 => native.schema = unzigzag(field.value.varint()?),
+            5 => native.zero_threshold = field.value.fixed64()?,
+            6 => native.zero_count = field.value.varint()?,
+            8 => read_span(field.value.bytes()?, &mut native.negative)?,
+            9 => read_deltas(field.value, &mut native.negative)?,
+            11 => read_span(field.value.bytes()?, &mut native.positive)?,
+            12 => read_deltas(field.value, &mut native.positive)?,
+            // Float counts, in the total, the zero bucket and the others, and the edges of custom buckets.
+            2 | 7 | 10 | 13 | 16 => native.unsupported = true,
+            // A gauge.
+            14 => if field.value.varint()? == 3 { native.unsupported = true; },
+            15 => native.timestamp = field.value.signed()?,
+            17 => native.start = field.value.signed()?,
+            _ => {}
+        }
+    }
+    Ok(native)
+}
+
+fn read_span(data: &[u8], side: &mut Side) -> Result<(), PromError> {
+    let mut span = Span { offset: 0, length: 0 };
+    let mut fields = Cursor::new(data);
+    for _ in 0..data.len() {
+        let Some(field) = fields.field()? else { break; };
+        match field.number {
+            1 => span.offset = i32::try_from(unzigzag(field.value.varint()?)).map_err(|_| PromError::Invalid)?,
+            2 => span.length = u32::try_from(field.value.varint()?).map_err(|_| PromError::Invalid)?,
+            _ => {}
+        }
+    }
+    side.spans.try_push(span).map_err(|_| PromError::Allocation)
+}
+
+fn read_deltas(value: Value<'_>, side: &mut Side) -> Result<(), PromError> {
+    let mut deltas = Integers::new(value)?;
+    for _ in 0..deltas.limit() {
+        let Some(delta) = deltas.next()? else { break; };
+        side.deltas.try_push(unzigzag(delta)).map_err(|_| PromError::Allocation)?;
+    }
+    Ok(())
+}

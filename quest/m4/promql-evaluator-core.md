@@ -2,7 +2,7 @@
 
 ## Goal
 
-Ship `rattle/metrics_promql`: a pure, zero-I/O proven Rattle PromQL read-subset parser, bounded linear-time NFA regex matcher (`=~`, `!~`), AST-to-`metrics_query` v3 leaf-selector lowerer, and instant/range vector evaluator sitting cleanly above `metrics_query` v3 so PromQL semantics prove and differential-test against Prometheus/VictoriaMetrics vectors in parallel with `m1`/`m2`/`m3`.
+Ship `rattle/metrics_promql`: a pure, zero-I/O proven Rattle PromQL read-subset parser, bounded linear-time NFA regex matcher (`=~`, `!~`), AST-to-`metrics_query` v3 leaf-selector lowerer, and instant/range vector evaluator sitting cleanly above `metrics_query` v3 — differential-tested against Prometheus/VictoriaMetrics vectors and ranked in `m4` behind the `m0`–`m3` server vertical slice.
 
 Non-goals: 100% obscure PromQL/MetricsQL parity beyond standard operational primitives, mounting `/api/v1/*` HTTP endpoints on `moq-metrics` (`/quest/m4/promql-compat-and-alerts.md`), or adding regex matchers to Tier-1 `metrics_query` canonical tracks.
 
@@ -23,6 +23,13 @@ Non-goals: 100% obscure PromQL/MetricsQL parity beyond standard operational prim
 
 Decided 2026-12-28 (afk, `/quest-afk` anti-misuse contract):
 - ✅ Require query v3 `AuthorizedPlan` and `Grant`-authorized `scan_raw_series`. Propagate `DataQuality`, mark mixed-kind skips as `TYPE_MISMATCH_SKIPPED`, and fail with `TypeMismatch` when no usable kind remains.
+
+Decided 2026-12-30 (maintainer, `/quest-plan`):
+- ✅ Keep `metrics_promql` ranked in `m4` (so `m0`–`m3` vertical-slice quests to a running `moq-metrics` binary run first) and gate it on `/quest/m1/mechanical-proof-and-hygiene-gate.md` so it lands with function-level fail-closed `("", no_more)` allowances and pinned `prometheus.cli` (not blanket `fallible_allocations` or unpinned `nix build nixpkgs#`).
+
+## Required
+
+- [Enforce proof-policy and repo-hygiene rules mechanically in CI](/quest/m1/mechanical-proof-and-hygiene-gate.md) - mechanically enforces function-level `("", no_more)` and pinned tooling before `metrics_promql` lands
 
 ## Related
 

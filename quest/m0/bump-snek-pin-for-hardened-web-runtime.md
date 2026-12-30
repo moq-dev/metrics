@@ -9,10 +9,10 @@ Non-goals: adding native `snek-ffi` (`borrowBytes`) tests (no native JS consumer
 ## Plan
 
 Decided 2026-12-30 (maintainer, `/quest-plan`, superseding 2026-12-29 orchestrator batching in PR `#68`):
-- ✅ **Split `#64` (`snek#717`), `#65` (`snek#705`), and `#66` (`snek#702`) out into required prerequisite `/quest/m0/bump-snek-pin-for-schema-v2-and-kebab-manifest.md`:** Those three breaking `snek` updates are already merged on `kixel-ai/snek` `main`, so landing them now cuts `mir/sources.sha256` churn and avoids accumulating drift across 5+ upcoming `m1`–`m3` crates while this quest waits strictly on `kixel-ai/snek#676` (`#36`) (rejected: bundling `#64`–`#66` behind still-open `snek#676`).
+- ✅ **Split `#64` (`snek#717`), `#65` (`snek#705`), and `#66` (`snek#702`) out into [#70](https://github.com/moq-dev/metrics/pull/70):** Those three breaking `snek` updates are already merged on `kixel-ai/snek` `main`, so landing them now cuts `mir/sources.sha256` churn and avoids accumulating drift across 5+ upcoming `m1`–`m3` crates while this quest waits strictly on `kixel-ai/snek#676` (`#36`) (rejected: bundling `#64`–`#66` behind still-open `snek#676`).
 
 - **Pin bump & upstream API verification (`flake.lock`):**
-  - Update `flake.lock`'s `rattle2` (`github:kixel-ai/snek`) to a `main` commit containing merged [kixel-ai/snek#676](https://github.com/kixel-ai/snek/pull/676) (`nix flake update rattle2` or pinning the exact merged revision). Because `/quest/m0/bump-snek-pin-for-schema-v2-and-kebab-manifest.md` is required first, `snek.toml` kebab-case keys, `.rpkg.zst` schema v2, and host-independent `mir/sources.sha256` are already in place when this quest runs.
+  - Update `flake.lock`'s `rattle2` (`github:kixel-ai/snek`) to a `main` commit containing merged [kixel-ai/snek#676](https://github.com/kixel-ai/snek/pull/676) (`nix flake update rattle2` or pinning the exact merged revision). Since [#70](https://github.com/moq-dev/metrics/pull/70), `snek.toml` kebab-case keys, `.rpkg.zst` schema v2, and host-independent `mir/sources.sha256` are already in place.
   - Re-verify the final merged `kixel-ai/snek#676` web runtime and `snek-ts` naming rules before editing callers, in case conflict resolution or review changed any exported names prior to merge. Under `kixel-ai/snek#676`, `snek-ts/src/lib.rs` stops emitting short `types.Slice`/`types.Vec` aliases for single-use generic/tuple/slice types (`<`, `(`, `[`) and hardens `web.mjs` (`api.withView`, `region.{write,readBytes,fill}`, `api.copyText`, authenticated `snek.index` custom section, and removing untyped `call`/`make`/`copyIn` from `.d.ts`).
   - Today `js/metrics/` does not exist, zero `api.view`, `region.bytes`, or `borrowBytes` call sites exist in the repo, and no struct/enum base-name collisions exist across `rattle/*/snek.toml`. Audit the repo at execution time for any new web/wasm32 callers added before this quest runs.
 - **Migrate `tests/*.mjs` wasm32 contract suites (`#36` / `kixel-ai/snek#676`):**
@@ -31,10 +31,6 @@ Decided 2026-12-30 (maintainer, `/quest-plan`, superseding 2026-12-29 orchestrat
 ## Waiting
 
 - kixel-ai/snek: https://github.com/kixel-ai/snek/pull/676 merges to main (check with `gh pr view 676 --repo kixel-ai/snek --json state,mergedAt`)
-
-## Required
-
-- [Bump snek pin for rpkg schema v2, host-independent MIR hashes, and kebab-case manifests](/quest/m0/bump-snek-pin-for-schema-v2-and-kebab-manifest.md) - lands the `#717`/`#705`/`#702` manifest and schema-v2 MIR cutover first so this quest only migrates `#676`'s hardened web runtime and qualified `snek-ts` names
 
 ## Closes
 

@@ -1,0 +1,60 @@
+-- What a slab holds in each slot. The links between slots are of no concern to who reads a value.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from native.List use get_elem?, length, set
+from Rattle.metrics_ring.types use slab-Entry
+from Rattle.metrics_ring.specs.Parts use SlabParts
+
+-- The model of a slab, whose kind of slot is of no concern.
+abbrev pub Of : Type 0 → Type 0 → Type 0
+Of _ T = SlabParts (slab-Entry T)
+
+abbrev pub held : {T : Type 0} → Option (slab-Entry T) → Option T
+held none = none
+held (some entry) = entry.value
+
+-- The value in a slot, or nothing for one that is free or isn't there.
+abbrev pub at : {T : Type 0} → List (slab-Entry T) → ℕ → Option T
+at entries i = held (get_elem? entries i)
+
+-- Only this slot has another value.
+abbrev pub Put : {T : Type 0} → ℕ → Option T → List (slab-Entry T) → List (slab-Entry T) → Type 0
+Put i value old new = (at new i ≡ value) × ((j : ℕ) → j ≢ i → at new j ≡ at old j)
+
+-- The sum of a measure over the values of all slots.
+abbrev pub weigh : {T : Type 0} → (T → ℕ) → Option T → ℕ
+weigh f none = 0
+weigh f (some value) = f value
+
+abbrev pub total : {T : Type 0} → (T → ℕ) → List (slab-Entry T) → ℕ
+total f [] = 0
+total f (entry ∷ entries) = weigh f entry.value + total f entries
+
+-- One slot changed, if it is there.
+abbrev pub edit : {A : Type 0} → (A → A) → ℕ → List A → List A
+edit f i items = elim (get_elem? items i) [ some item ↦ set items i (f item) | none ↦ items ]
+
+-- Links may differ, but no value and no slot does.
+abbrev pub Kept : {T : Type 0} → List (slab-Entry T) → List (slab-Entry T) → Type 0
+Kept old new = ((i : ℕ) → at new i ≡ at old i) × (length new ≡ length old)
+
+abbrev pub Relinked : {T : Type 0} → SlabParts (slab-Entry T) → SlabParts (slab-Entry T) → Type 0
+Relinked old new = Kept old.entries new.entries × (new.heads ≡ old.heads) × (new.capacity ≡ old.capacity) × (new.len ≡ old.len) × (new.free ≡ old.free)
+
+-- A free slot has a new value.
+abbrev pub Takes : {T : Type 0} → ℕ → T → SlabParts (slab-Entry T) → SlabParts (slab-Entry T) → Type 0
+Takes i value old new = (at old.entries i ≡ none) × Put i (some value) old.entries new.entries × (new.capacity ≡ old.capacity) × (new.len ≡ old.len + 1)
+
+-- A slot is free, and its value is with the caller.
+abbrev pub Gives : {T : Type 0} → ℕ → T → SlabParts (slab-Entry T) → SlabParts (slab-Entry T) → Type 0
+Gives i value old new = (at old.entries i ≡ some value) × Put i none old.entries new.entries × (new.capacity ≡ old.capacity) × (new.len ≡ old.len - 1)
+
+-- The value in one slot is another one, if there is any, and the two are related.
+abbrev pub Swaps : {T : Type 0} → (T → T → Type 0) → ℕ → SlabParts (slab-Entry T) → SlabParts (slab-Entry T) → Type 0
+Swaps {T} R i old new = (new.capacity ≡ old.capacity) × (new.len ≡ old.len) × elim (at old.entries i) [
+    | none ↦ (j : ℕ) → at new.entries j ≡ at old.entries j
+    | some before ↦ (after : T) × R before after × Put i (some after) old.entries new.entries
+  ]

@@ -19,9 +19,13 @@ pub type PrefixSlot = Slot<Scopes>;
 pub type EventSlot = Slot<StoredEvents>;
 
 /// The heap of a string that was made at once.
-pub fn text_bytes(text: &str) -> u64 { if text.is_empty() { 0 } else { text.len().max(8) as u64 } }
+pub fn text_bytes(text: &str) -> u64
+    ensures { result ≡ specs.tables.text_bytes (length text.now) }
+{ if text.is_empty() { 0 } else { text.len().max(8) as u64 } }
 
-pub fn own(text: &str) -> Option<String> {
+pub fn own(text: &str) -> Option<String>
+    ensures { (out : _) → result ≡ Some out → out ≡ text.now }
+{
     let mut out = String::new();
     out.try_push_str(text).ok()?;
     Some(out)
@@ -34,8 +38,15 @@ struct Kept {
     pair: u64,
 }
 
+/// What one `Kept` takes. A constant, since no contract knows the size of a type. `is_kept_sized` compares them.
+const KEPT_BYTES: u64 = 16;
+
+pub fn is_kept_sized() -> bool { std::mem::size_of::<Kept>() as u64 == KEPT_BYTES }
+
 /// What `Prefix::remember` allocates, which only a prefix that overflows does.
-pub fn kept_bytes() -> u64 { (MAX_PREFIX_VALUES as u64).saturating_mul(std::mem::size_of::<Kept>() as u64) }
+pub fn kept_bytes() -> u64
+    ensures { result ≡ specs.tables.kept_bytes }
+{ (MAX_PREFIX_VALUES as u64).saturating_mul(KEPT_BYTES) }
 
 #[derive(Drop)]
 pub struct Prefix {
@@ -47,7 +58,6 @@ pub struct Prefix {
     /// Series of this very scope, without the overflow ones.
     pub series: u32,
     pub first_series: Option<Slot<ExactSeries>>,
-    pub overflow: u32,
     pub first_overflow: Option<Slot<OverflowSeries>>,
     /// Reserved catch-alls in use, of which only a tenant and the root have any.
     pub floors: u32,
@@ -63,7 +73,8 @@ pub struct Prefix {
     pub last_overflow_ms: Option<u64>,
     /// When a sample was last refused for a limit here, or at a longer prefix that is gone.
     pub last_cardinality_drop_ms: Option<u64>,
-    kept: Vec<Kept>,
+    /// Nothing until `remember`, whose room is charged.
+    kept: Option<Vec<Kept>>,
 }
 
 pub fn later(one: Option<u64>, two: Option<u64>) -> Option<u64> {
@@ -72,59 +83,88 @@ pub fn later(one: Option<u64>, two: Option<u64>) -> Option<u64> {
 
 impl Prefix {
     /// The text is a valid scope up to the end of a segment, or empty for the root.
-    pub fn new(parent: Option<PrefixSlot>, text: &str) -> Option<Prefix> {
+    pub fn new(parent: Option<PrefixSlot>, text: &str) -> Option<Prefix>
+        ensures {
+            (made : _) → result ≡ Some made → (made.parent ≡ parent) × (made.scope ≡ text.now) × (made.kept ≡ None)
+              × (made.series ≡ 0) × (made.floors ≡ 0) × (made.detail ≡ 0) × (made.events ≡ 0) × (made.children ≡ 0)
+        }
+    {
         Some(Prefix {
-            parent, scope: own(text)?, children: 0, first_child: None, series: 0, first_series: None, overflow: 0, first_overflow: None,
+            parent, scope: own(text)?, children: 0, first_child: None, series: 0, first_series: None, first_overflow: None,
             floors: 0, detail: 0, events: 0, event_bytes: 0, first_event: None, last_event: None, held: 0,
-            last_overflow_ms: None, last_cardinality_drop_ms: None, kept: Vec::new(),
+            last_overflow_ms: None, last_cardinality_drop_ms: None, kept: None,
         })
     }
 
     /// All that the budget was charged for this prefix.
-    pub fn charged(&self) -> u64 { text_bytes(&self.scope).saturating_add(if self.kept.capacity() == 0 { 0 } else { kept_bytes() }) }
+    pub fn charged(&self) -> u64
+        ensures { result ≡ min (specs.tables.prefix_charged self.now) 18446744073709551615 }
+    { text_bytes(&self.scope).saturating_add(if self.kept.is_some() { kept_bytes() } else { 0 }) }
 
-    pub fn is_unused(&self) -> bool {
-        self.held == 0 && self.children == 0 && self.series == 0 && self.overflow == 0 && self.events == 0
+    pub fn is_unused(&self) -> bool
+        ensures { result ≡ true → (self.now.children ≡ 0) × (self.now.series ≡ 0) × (self.now.floors ≡ 0) × (self.now.detail ≡ 0) × (self.now.events ≡ 0) }
+    {
+        self.held == 0 && self.children == 0 && self.series == 0 && !self.has_overflow() && self.events == 0
     }
 
-    pub fn has_kept(&self) -> bool { self.kept.capacity() != 0 }
-    pub fn kept_len(&self) -> usize { self.kept.len() }
+    pub fn has_overflow(&self) -> bool
+        ensures { result ≡ false → (self.now.floors ≡ 0) × (self.now.detail ≡ 0) }
+    { self.floors != 0 || self.detail != 0 }
+
+    pub fn has_kept(&self) -> bool
+        ensures { result ≡ false → self.now.kept ≡ None }
+    { self.kept.is_some() }
+    pub fn kept_len(&self) -> usize { match &self.kept { Some(kept) => kept.len(), None => 0 } }
 
     /// Makes room for the label values of the overflow, whose bytes the caller has charged.
-    pub fn remember(&mut self) -> Result<(), Refusal> {
-        self.kept.try_reserve_exact(MAX_PREFIX_VALUES as usize).map_err(|_| Refusal::Allocation)
+    pub fn remember(&mut self) -> Result<(), Refusal>
+        requires { self.old.kept ≡ None }
+        ensures { elim result [ Ok _ ↦ specs.tables.Remembers self.old self.new | Err _ ↦ self.new ≡ self.old ] }
+    {
+        let mut kept = Vec::new();
+        if kept.try_reserve_exact(MAX_PREFIX_VALUES as usize).is_err() { return Err(Refusal::Allocation); }
+        self.kept = Some(kept);
+        Ok(())
     }
 
     /// Goes back to the first values. Without any, their room is freed, and this says so.
-    pub fn forget(&mut self, len: usize) -> bool {
-        if len == 0 && self.has_kept() { self.kept = Vec::new(); return true; }
-        self.kept.truncate(len);
+    pub fn forget(&mut self, len: usize) -> bool
+        ensures { cond result (specs.tables.Forgets self.old self.new) (specs.tables.Stays self.old self.new) }
+    {
+        if len == 0 && self.kept.is_some() { self.kept = None; return true; }
+        if let Some(kept) = &mut self.kept { kept.truncate(len); }
         false
     }
 
     /// Whether the overflow keeps this value of the label. The first values of a key are kept, up to its budget.
-    fn keeps(&mut self, seeds: &SeededState, label: &Label, max_values: u32) -> bool {
+    fn keeps(&mut self, seeds: &SeededState, label: &Label, max_values: u32) -> bool
+        ensures { specs.tables.Stays self.old self.new }
+    {
         let pair = seeds.pair(label.key(), label.value());
         let key = seeds.pair(label.key(), "");
+        let Some(all) = &mut self.kept else { return false; };
         let mut values = 0u32;
-        for kept in &self.kept {
+        for kept in all.iter() {
             if kept.pair == pair { return true; }
             if kept.key == key { values = values.saturating_add(1); }
         }
-        if values >= max_values || self.kept.len() >= MAX_PREFIX_VALUES as usize { return false; }
-        self.kept.try_push(Kept { key, pair }).is_ok()
+        if values >= max_values || all.len() >= MAX_PREFIX_VALUES as usize { return false; }
+        all.try_push(Kept { key, pair }).is_ok()
     }
 
     /// How many values this prefix keeps of a key.
     fn values(&self, seeds: &SeededState, label: &Label) -> u32 {
         let key = seeds.pair(label.key(), "");
+        let Some(all) = &self.kept else { return 0; };
         let mut values = 0u32;
-        for kept in &self.kept { if kept.key == key { values = values.saturating_add(1); } }
+        for kept in all { if kept.key == key { values = values.saturating_add(1); } }
         values
     }
 
     /// Decides for each label whether its value goes. Those over the budget of their key do. Verified labels have none.
-    pub fn plan(&mut self, seeds: &SeededState, labels: &Stamped<'_>, max_values: u32) -> Result<Vec<Fold>, Refusal> {
+    pub fn plan(&mut self, seeds: &SeededState, labels: &Stamped<'_>, max_values: u32) -> Result<Vec<Fold>, Refusal>
+        ensures { specs.tables.Stays self.old self.new }
+    {
         let mut plan = Vec::new();
         plan.try_reserve_exact(labels.bound()).map_err(|_| Refusal::Allocation)?;
         let mut at = Position::start();

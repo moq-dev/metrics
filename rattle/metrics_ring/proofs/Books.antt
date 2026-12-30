@@ -1,0 +1,72 @@
+-- What a change of one series does to the sums over its slab.
+from RattleGenerated.Prelude use
+    List, None, Option, Some, [], inl, inr, length, refl, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
+from Prim.Native.Nat use suc, zero
+from RattleOwnership.References use MutValue
+from Rattle.metrics_ring.crate.proofs.Slab use put_total, same_total
+from Rattle.metrics_ring.crate.proofs.Swaps use same_every, tick
+from Rattle.metrics_ring.specs.Series use Balanced, charged, SameRow, Series
+from Rattle.metrics_ring.specs.Slab use at, Put, Relinked, total, weigh
+from Rattle.metrics_ring.specs.Tables use Every, Held, Reworks, Table
+from Rattle.metrics_ring.types use limits-Budget, slab-Entry
+from std.Logic use ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub one_within : {T : Type 0} (f : T → ℕ) (entries : List (slab-Entry T)) (i : ℕ) (value : T) → at entries i ≡ Some value → f value ≤ total f entries
+one_within f [] i value is = absurd (grind only is)
+one_within f (entry ∷ entries) zero value is = omega (ap (weigh f) is)
+one_within f (entry ∷ entries) (suc i) value is = omega (one_within f entries i value is)
+
+pub reworked : (most : ℕ) (before after : limits-Budget) (old new : Table Series) (i : ℕ) (was now : Series)
+    → at old.entries i ≡ Some was → Put i (Some now) old.entries new.entries → new.capacity ≡ old.capacity → new.len ≡ old.len
+    → SameRow was now → Balanced was now before after → (Held most was → Held most now) → Reworks most before after old new
+reworked most before after old new i was now is put capacity len row balanced held =
+    ( capacity, len
+    , omega (put_total charged i (Some now) old.entries new.entries put, ap (weigh charged) is, balanced.0)
+    , balanced.1, balanced.2
+    , λ f same. omega (put_total f i (Some now) old.entries new.entries put, ap (weigh f) is, same was now row)
+    , λ all j value has. elim (tick i j) [
+        | inl here ↦ subst (Held most) {x = now} {y = value} (grind (put.0, has, here.0)) (held (all i was is))
+        | inr other ↦ all j value (sym (put.1 j other.0) ∙ has) ])
+
+pub reworks_kept : (most : ℕ) (budget : limits-Budget) (old new : Table Series)
+    → ((i : ℕ) → at new.entries i ≡ at old.entries i) → new.capacity ≡ old.capacity → new.len ≡ old.len → Reworks most budget budget old new
+reworks_kept most budget old new same capacity len =
+    ( capacity, len, omega (same_total charged old.entries new.entries same), refl, refl
+    , λ f _. same_total f old.entries new.entries same
+    , same_every (Held most) old.entries new.entries same)
+
+pub reworks_trans : (most : ℕ) (one two three : limits-Budget) (a b c : Table Series)
+    → Reworks most one two a b → Reworks most two three b c → Reworks most one three a c
+reworks_trans most one two three a b c (cap, len, used, max, room, sums, held) (cap-2, len-2, used-2, max-2, room-2, sums-2, held-2) =
+    ( cap-2 ∙ cap, len-2 ∙ len, omega (used, used-2), max-2 ∙ max, room-2 ∙ room
+    , λ f same. sums-2 f same ∙ sums f same
+    , λ all. held-2 (held all))
+
+abbrev Was : Option (MutValue Series) → Option Series
+Was got = elim got [ Some value ↦ Some value.old | None ↦ None ]
+
+abbrev Now : Option (MutValue Series) → Option Series
+Now got = elim got [ Some value ↦ Some value.new | None ↦ None ]
+
+-- The same from what `get_mut` says.
+pub lent_series : (most : ℕ) (before after : limits-Budget) (old new : Table Series) (i : ℕ) (got : Option (MutValue Series)) (part : MutValue Series)
+    → at old.entries i ≡ Was got → Put i (Now got) old.entries new.entries → new ≡ record old { entries = new.entries } → got ≡ Some part
+    → SameRow part.old part.new → Balanced part.old part.new before after → (Held most part.old → Held most part.new) → Reworks most before after old new
+lent_series most before after old new i got part found put rest is =
+    reworked most before after old new i part.old part.new (found ∙ ap Was is)
+        (subst (λ now. Put i now old.entries new.entries) (ap Now is) put) (ap (λ x. x.capacity) rest) (ap (λ x. x.len) rest)
+
+pub missed_series : (most : ℕ) (budget : limits-Budget) (old new : Table Series) (i : ℕ) (got : Option (MutValue Series))
+    → at old.entries i ≡ Was got → Put i (Now got) old.entries new.entries → new ≡ record old { entries = new.entries } → got ≡ None
+    → Reworks most budget budget old new
+missed_series most budget old new i got found put rest is =
+    reworks_kept most budget old new
+        (λ j. elim (tick i j) [
+          | inl here ↦ ap (at new.entries) (sym here.0) ∙ put.0 ∙ ap Now is ∙ sym (ap Was is) ∙ sym found ∙ ap (at old.entries) here.0
+          | inr other ↦ put.1 j other.0 ])
+        (ap (λ x. x.capacity) rest) (ap (λ x. x.len) rest)
+
+pub paid_for : (budget : limits-Budget) (old : Table Series) (i : ℕ) (got : Option (MutValue Series)) (part : MutValue Series)
+    → at old.entries i ≡ Was got → got ≡ Some part → total charged old.entries ≤ budget.used → charged part.old ≤ budget.used
+paid_for budget old i got part found is paid = omega (one_within charged old.entries i part.old (found ∙ ap Was is), paid)

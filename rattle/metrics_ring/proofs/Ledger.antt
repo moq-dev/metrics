@@ -1,0 +1,464 @@
+-- Each change of the tables keeps the bytes, the counts and the limits.
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, inl, inr, length, min, refl, true, ℕ, ⊤, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
+from native.Bool use eqb, eqb-eq-true_iff
+from Rattle.metrics_ring.crate.proofs.Slab use same_total
+from Rattle.metrics_ring.crate.proofs.Books use one_within
+from Rattle.metrics_ring.crate.proofs.Swaps use
+    gives_every, gives_total, look, swapped, swaps_every, swaps_less, swaps_more, swaps_same, swaps_total, swaps_total_by, takes_every, takes_total, tick
+from Rattle.metrics_ring.specs.Series use charged, SameRow, Series
+from Rattle.metrics_ring.specs.Slab use at, Gives, Put, Relinked, Swaps, Takes, total, weigh
+from Rattle.metrics_ring.specs.Tables use
+    Allowed, Booked, Counted, Every, Forgets, Held, is_at, is_child_of, is_detail, is_detail_at, is_event_at, is_floor_at, kept_bytes, Limited, ListsChild, ListsEvent, ListsExact, ListsOverflow, one, prefix_charged, Quiet, Remembers, Reworks, SameShape, Sized, Stays, Table, UnlistsChild, UnlistsEvent, UnlistsExact, UnlistsOverflow, when
+from Rattle.metrics_ring.types use limits-Budget, limits-Limits, prefix-Prefix, slab-Entry, slab-Slot, slab-Slot, slab-Slot, table-StoredEvent
+from std.Logic use ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+abbrev pub Prefixes : Type 0
+Prefixes = Table prefix-Prefix
+abbrev pub Events : Type 0
+Events = Table table-StoredEvent
+
+pub record Fine (limits : limits-Limits) (budget : limits-Budget) (exact overflow : Table Series) (detail : ℕ) (prefixes : Prefixes) (events : Events) : Type 0 where
+  pub booked : Booked budget exact overflow prefixes events
+  pub counted : Counted exact overflow prefixes events
+  pub capped : budget.max ≡ limits.of.max_bytes
+  pub limited : Limited limits exact overflow detail prefixes events
+
+at_row : (i : ℕ) (one other : Series) → SameRow one other → is_at i other ≡ is_at i one
+at_row i one other row = ap (λ node. when (eqb node.index i)) row.0
+
+floor_row : (i : ℕ) (one other : Series) → SameRow one other → is_floor_at i other ≡ is_floor_at i one
+floor_row i one other row = ap (λ is. cond is (when (eqb other.node.index i)) 0) row.2 ∙ ap (λ node. cond one.is_floor (when (eqb node.index i)) 0) row.0
+
+detail_row : (i : ℕ) (one other : Series) → SameRow one other → is_detail_at i other ≡ is_detail_at i one
+detail_row i one other row = ap (λ is. cond is 0 (when (eqb other.node.index i))) row.2 ∙ ap (λ node. cond one.is_floor 0 (when (eqb node.index i))) row.0
+
+-- ---- One series that stays where it is
+
+pub fine_exact : (limits : limits-Limits) (budget after : limits-Budget) (exact exact-2 overflow : Table Series) (detail : ℕ) (prefixes : Prefixes) (events : Events)
+    → Fine limits budget exact overflow detail prefixes events → Reworks limits.of.max_points_per_series budget after exact exact-2
+    → Fine limits after exact-2 overflow detail prefixes events
+fine_exact limits budget after exact exact-2 overflow detail prefixes events fine (cap, len, used, max, room, sums, held) = record {
+  booked = omega (fine.booked, used, max, room);
+  capped = max ∙ fine.capped;
+  counted = λ i. let all = fine.counted i in (sums (is_at i) (at_row i) ∙ all.0, all.1, all.2, all.3, all.4);
+  limited = let l = fine.limited in
+    ((cap ∙ l.0.0, omega (len, l.0.1, sums one (λ _ _ _. refl))), l.1, l.2, l.3, l.4, l.5, held l.6, l.7, l.8);
+}
+
+pub fine_overflow : (limits : limits-Limits) (budget after : limits-Budget) (exact overflow overflow-2 : Table Series) (detail : ℕ) (prefixes : Prefixes) (events : Events)
+    → Fine limits budget exact overflow detail prefixes events → Reworks limits.of.max_points_per_series budget after overflow overflow-2
+    → Fine limits after exact overflow-2 detail prefixes events
+fine_overflow limits budget after exact overflow overflow-2 detail prefixes events fine (cap, len, used, max, room, sums, held) = record {
+  booked = omega (fine.booked, used, max, room);
+  capped = max ∙ fine.capped;
+  counted = λ i. let all = fine.counted i in (all.0, sums (is_floor_at i) (floor_row i) ∙ all.1, sums (is_detail_at i) (detail_row i) ∙ all.2, all.3, all.4);
+  limited = let l = fine.limited in
+    (l.0, (cap ∙ l.1.0, omega (len, l.1.1, sums one (λ _ _ _. refl))), l.2, l.3
+    , l.4 ∙ sym (sums is_detail (λ a b row. ap (λ is. cond is 0 1) row.2)), l.5, l.6, held l.7, l.8);
+}
+
+-- ---- A prefix whose counts stay
+
+pub fine_quiet : (limits : limits-Limits) (budget after : limits-Budget) (exact overflow : Table Series) (detail : ℕ) (prefixes prefixes-2 : Prefixes) (events : Events)
+    (R : prefix-Prefix → prefix-Prefix → Type 0) (n : ℕ)
+    → Fine limits budget exact overflow detail prefixes events → Swaps R n prefixes prefixes-2
+    → ((before after : prefix-Prefix) → R before after → (after.parent ≡ before.parent) × Quiet before after)
+    → after.used + total prefix_charged prefixes.entries ≡ budget.used + total prefix_charged prefixes-2.entries → after.max ≡ budget.max → after.room ≡ budget.room
+    → Fine limits after exact overflow detail prefixes-2 events
+fine_quiet limits budget after exact overflow detail prefixes prefixes-2 events R n fine swaps quiet used max room = record {
+  booked = omega (fine.booked, used, max, room);
+  capped = max ∙ fine.capped;
+  counted = λ i. let all = fine.counted i in
+    ( all.0 ∙ sym (swaps_same R (λ prefix. prefix.series) n prefixes prefixes-2 swaps (λ a b r. (quiet a b r).1.0) i)
+    , all.1 ∙ sym (swaps_same R (λ prefix. prefix.floors) n prefixes prefixes-2 swaps (λ a b r. (quiet a b r).1.1) i)
+    , all.2 ∙ sym (swaps_same R (λ prefix. prefix.detail) n prefixes prefixes-2 swaps (λ a b r. (quiet a b r).1.2) i)
+    , all.3 ∙ sym (swaps_same R (λ prefix. prefix.events) n prefixes prefixes-2 swaps (λ a b r. (quiet a b r).1.3) i)
+    , swaps_total R (is_child_of i) n prefixes prefixes-2 swaps (λ a b r. ap (λ parent. elim parent [ Some up ↦ when (eqb up.index i) | None ↦ 0 ]) (quiet a b r).0)
+        ∙ all.4 ∙ sym (swaps_same R (λ prefix. prefix.children) n prefixes prefixes-2 swaps (λ a b r. (quiet a b r).1.4) i));
+  limited = let l = fine.limited in
+    ( l.0, l.1, (swaps.0 ∙ l.2.0, omega (swaps.1, l.2.1, swaps_total R one n prefixes prefixes-2 swaps (λ _ _ _. refl))), l.3, l.4, l.5, l.6, l.7
+    , swaps_every R (Allowed limits) n prefixes prefixes-2 swaps (λ a b _ r ok. let q = (quiet a b r).1 in
+        (omega (q.0, ok.0), omega (q.1, ok.1), omega (q.2, ok.2), omega (q.3, ok.3), omega (q.4, ok.4))) l.8);
+}
+
+-- ---- A series that comes or goes
+
+pub fine_link_exact : (limits : limits-Limits) (budget after : limits-Budget) (exact exact-2 overflow : Table Series) (detail : ℕ) (prefixes prefixes-2 : Prefixes) (events : Events)
+    (slot : ℕ) (series : Series) (prefix : prefix-Prefix)
+    → Fine limits budget exact overflow detail prefixes events → Takes slot series exact exact-2
+    → Swaps ListsExact series.node.index prefixes prefixes-2 → at prefixes.entries series.node.index ≡ Some prefix
+    → prefix.series < limits.of.max_series_per_scope → limits.of.max_series_per_scope ≤ 4294967295 → Held limits.of.max_points_per_series series
+    → after ≡ record budget { used = budget.used + charged series }
+    → Fine limits after exact-2 overflow detail prefixes-2 events
+fine_link_exact limits budget after exact exact-2 overflow detail prefixes prefixes-2 events slot series prefix fine takes swaps there below bound held paid = record {
+  booked = omega (fine.booked, ap (λ x. x.used) paid, ap (λ x. x.max) paid, ap (λ x. x.room) paid, takes_total charged slot series exact exact-2 takes
+    , swaps_total ListsExact prefix_charged (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.0.1));
+  capped = ap (λ x. x.max) paid ∙ fine.capped;
+  counted = λ i. let all = fine.counted i in
+    ( omega (takes_total (is_at i) slot series exact exact-2 takes, all.0
+        , swaps_more ListsExact (λ prefix. prefix.series) (series.node.index) prefixes prefixes-2 prefix swaps there (λ _ r. omega (r.1.0, below, bound)) i)
+    , all.1 ∙ sym (swaps_same ListsExact (λ prefix. prefix.floors) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.1) i)
+    , all.2 ∙ sym (swaps_same ListsExact (λ prefix. prefix.detail) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.2) i)
+    , all.3 ∙ sym (swaps_same ListsExact (λ prefix. prefix.events) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.3) i)
+    , swaps_total ListsExact (is_child_of i) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. ap (λ parent. elim parent [ Some up ↦ when (eqb up.index i) | None ↦ 0 ]) r.0.0)
+        ∙ all.4 ∙ sym (swaps_same ListsExact (λ prefix. prefix.children) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.4) i));
+  limited = let l = fine.limited in
+    ( (takes.2 ∙ l.0.0, omega (takes.3, l.0.1, takes_total one slot series exact exact-2 takes)), l.1
+    , (swaps.0 ∙ l.2.0, omega (swaps.1, l.2.1, swaps_total ListsExact one (series.node.index) prefixes prefixes-2 swaps (λ _ _ _. refl))), l.3, l.4, l.5
+    , takes_every (Held limits.of.max_points_per_series) slot series exact exact-2 takes held l.6, l.7
+    , swaps_every ListsExact (Allowed limits) (series.node.index) prefixes prefixes-2 swaps (λ a b is r ok.
+        let same = ap (weigh (λ prefix. prefix.series)) (sym is ∙ there) in
+        (omega (r.1.0, same, below), omega (r.1.1, ok.1), omega (r.1.2, ok.2), omega (r.1.3, ok.3), omega (r.1.4, ok.4))) l.8);
+}
+
+pub fine_unlink_exact : (limits : limits-Limits) (budget after : limits-Budget) (exact exact-2 overflow : Table Series) (detail : ℕ) (prefixes prefixes-2 : Prefixes) (events : Events)
+    (slot : ℕ) (series : Series)
+    → Fine limits budget exact overflow detail prefixes events → Gives slot series exact exact-2
+    → Swaps UnlistsExact series.node.index prefixes prefixes-2
+    → after ≡ record budget { used = budget.used - charged series }
+    → Fine limits after exact-2 overflow detail prefixes-2 events
+fine_unlink_exact limits budget after exact exact-2 overflow detail prefixes prefixes-2 events slot series fine gives swaps paid = record {
+  booked = omega (fine.booked, ap (λ x. x.used) paid, ap (λ x. x.max) paid, ap (λ x. x.room) paid, gives_total charged slot series exact exact-2 gives
+    , swaps_total UnlistsExact prefix_charged (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.0.1));
+  capped = ap (λ x. x.max) paid ∙ fine.capped;
+  counted = λ i. let all = fine.counted i in let gone = gives_total (is_at i) slot series exact exact-2 gives in
+    ( omega (gone, all.0, swaps_less UnlistsExact (λ prefix. prefix.series) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.0) i (omega (gone, all.0)))
+    , all.1 ∙ sym (swaps_same UnlistsExact (λ prefix. prefix.floors) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.1) i)
+    , all.2 ∙ sym (swaps_same UnlistsExact (λ prefix. prefix.detail) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.2) i)
+    , all.3 ∙ sym (swaps_same UnlistsExact (λ prefix. prefix.events) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.3) i)
+    , swaps_total UnlistsExact (is_child_of i) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. ap (λ parent. elim parent [ Some up ↦ when (eqb up.index i) | None ↦ 0 ]) r.0.0)
+        ∙ all.4 ∙ sym (swaps_same UnlistsExact (λ prefix. prefix.children) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.4) i));
+  limited = let l = fine.limited in
+    ( (gives.2 ∙ l.0.0, omega (gives.3, l.0.1, gives_total one slot series exact exact-2 gives)), l.1
+    , (swaps.0 ∙ l.2.0, omega (swaps.1, l.2.1, swaps_total UnlistsExact one (series.node.index) prefixes prefixes-2 swaps (λ _ _ _. refl))), l.3, l.4, l.5
+    , gives_every (Held limits.of.max_points_per_series) slot series exact exact-2 gives l.6, l.7
+    , swaps_every UnlistsExact (Allowed limits) (series.node.index) prefixes prefixes-2 swaps (λ a b _ r ok.
+        (omega (r.1.0, ok.0), omega (r.1.1, ok.1), omega (r.1.2, ok.2), omega (r.1.3, ok.3), omega (r.1.4, ok.4))) l.8);
+}
+
+-- ---- Links between slots, which say nothing of what is in them
+
+pub takes_linked : {T : Type 0} (i : ℕ) (value : T) (old mid new : Table T) → Takes i value old mid → Relinked mid new → Takes i value old new
+takes_linked i value old mid new takes linked =
+    (takes.0, (linked.0.0 i ∙ takes.1.0, λ j other. linked.0.0 j ∙ takes.1.1 j other), linked.2 ∙ takes.2, linked.3 ∙ takes.3)
+
+pub linked_gives : {T : Type 0} (i : ℕ) (value : T) (old mid new : Table T) → Relinked old mid → Gives i value mid new → Gives i value old new
+linked_gives i value old mid new linked gives =
+    (sym (linked.0.0 i) ∙ gives.0, (gives.1.0, λ j other. gives.1.1 j other ∙ linked.0.0 j), gives.2 ∙ linked.2, gives.3 ∙ ap (λ n. n - 1) linked.3)
+
+pub linked_swaps : {T : Type 0} (R : T → T → Type 0) (refl_ : (x : T) → R x x) (n : ℕ) (old new : Table T) → Relinked old new → Swaps R n old new
+linked_swaps {T} R refl_ n old new linked = (linked.2, linked.3, go (at old.entries n) refl)
+  where
+    go : (found : Option T) → at old.entries n ≡ found
+        → elim found [ None ↦ (j : ℕ) → at new.entries j ≡ at old.entries j | Some before ↦ (after : T) × R before after × Put n (Some after) old.entries new.entries ]
+    go None is = linked.0.0
+    go (Some before) is = (before, refl_ before, (linked.0.0 n ∙ is, λ j _. linked.0.0 j))
+
+pub swaps_linked : {T : Type 0} (R : T → T → Type 0) (n : ℕ) (old mid new : Table T) → Swaps R n old mid → Relinked mid new → Swaps R n old new
+swaps_linked {T} R n old mid new swaps linked = (linked.2 ∙ swaps.0, linked.3 ∙ swaps.1, go (at old.entries n) swaps.2)
+  where
+    go : (found : Option T)
+        → elim found [ None ↦ (j : ℕ) → at mid.entries j ≡ at old.entries j | Some before ↦ (after : T) × R before after × Put n (Some after) old.entries mid.entries ]
+        → elim found [ None ↦ (j : ℕ) → at new.entries j ≡ at old.entries j | Some before ↦ (after : T) × R before after × Put n (Some after) old.entries new.entries ]
+    go None same = λ j. linked.0.0 j ∙ same j
+    go (Some before) (after, related, put) = (after, related, (linked.0.0 n ∙ put.0, λ j other. linked.0.0 j ∙ put.1 j other))
+
+takes_quiet : {T : Type 0} (g : T → ℕ) (n : ℕ) (value : T) (old new : Table T) → Takes n value old new → g value ≡ 0
+    → (i : ℕ) → weigh g (at new.entries i) ≡ weigh g (at old.entries i)
+takes_quiet g n value old new takes none i = elim (tick n i) [
+    | inl here ↦ omega (ap (weigh g) (ap (at new.entries) (sym here.0) ∙ takes.1.0), ap (weigh g) (ap (at old.entries) (sym here.0) ∙ takes.0), none)
+    | inr there ↦ ap (weigh g) (takes.1.1 i there.0) ]
+
+gives_quiet : {T : Type 0} (g : T → ℕ) (n : ℕ) (value : T) (old new : Table T) → Gives n value old new → g value ≡ 0
+    → (i : ℕ) → weigh g (at new.entries i) ≡ weigh g (at old.entries i)
+gives_quiet g n value old new gives none i = elim (tick n i) [
+    | inl here ↦ omega (ap (weigh g) (ap (at new.entries) (sym here.0) ∙ gives.1.0), ap (weigh g) (ap (at old.entries) (sym here.0) ∙ gives.0), none)
+    | inr there ↦ ap (weigh g) (gives.1.1 i there.0) ]
+
+pub fine_link_floor : (limits : limits-Limits) (budget after : limits-Budget) (exact overflow overflow-2 : Table Series) (detail : ℕ) (prefixes prefixes-2 : Prefixes) (events : Events)
+    (slot : ℕ) (series : Series) (prefix : prefix-Prefix)
+    → Fine limits budget exact overflow detail prefixes events → Takes slot series overflow overflow-2 → series.is_floor ≡ true
+    → Swaps (ListsOverflow true) series.node.index prefixes prefixes-2 → at prefixes.entries series.node.index ≡ Some prefix
+    → prefix.floors < limits.of.max_overflow_names → limits.of.max_overflow_names ≤ 4294967295 → Held limits.of.max_points_per_series series
+    → after ≡ record budget { used = budget.used + charged series }
+    → Fine limits after exact overflow-2 (detail) prefixes-2 events
+fine_link_floor limits budget after exact overflow overflow-2 detail prefixes prefixes-2 events slot series prefix fine takes kind swaps there below bound held paid = record {
+  booked = omega (fine.booked, ap (λ x. x.used) paid, ap (λ x. x.max) paid, ap (λ x. x.room) paid, takes_total (charged) slot series overflow overflow-2 takes, swaps_total (ListsOverflow true) prefix_charged (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.0.1));
+  capped = ap (λ x. x.max) paid ∙ fine.capped;
+  counted = λ i. let all = fine.counted i in
+    ( all.0 ∙ sym (swaps_same (ListsOverflow true) (λ prefix. prefix.series) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.0) i)
+    , omega (takes_total (is_floor_at i) slot series overflow overflow-2 takes, ap (λ is. cond is (when (eqb series.node.index i)) 0) kind, all.1, swaps_more (ListsOverflow true) (λ prefix. prefix.floors) (series.node.index) prefixes prefixes-2 prefix swaps there (λ _ r. omega (r.1.1, below, bound)) i)
+    , omega (takes_total (is_detail_at i) slot series overflow overflow-2 takes, ap (λ is. cond is 0 (when (eqb series.node.index i))) kind, all.2, sym (swaps_same (ListsOverflow true) (λ prefix. prefix.detail) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.2) i))
+    , all.3 ∙ sym (swaps_same (ListsOverflow true) (λ prefix. prefix.events) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.3) i)
+    , swaps_total (ListsOverflow true) (is_child_of i) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. ap (λ parent. elim parent [ Some up ↦ when (eqb up.index i) | None ↦ 0 ]) r.0.0) ∙ all.4 ∙ sym (swaps_same (ListsOverflow true) (λ prefix. prefix.children) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.4) i));
+  limited = let l = fine.limited in
+    ( l.0, (takes.2 ∙ l.1.0, omega (takes.3, l.1.1, takes_total (one) slot series overflow overflow-2 takes)), (swaps.0 ∙ l.2.0, omega (swaps.1, l.2.1, swaps_total (ListsOverflow true) one (series.node.index) prefixes prefixes-2 swaps (λ _ _ _. refl))), l.3
+    , omega (l.4, takes_total (is_detail) slot series overflow overflow-2 takes, ap {B = ℕ} (λ is. cond is 0 1) kind), l.5
+    , l.6, takes_every (Held limits.of.max_points_per_series) slot series overflow overflow-2 takes held l.7
+    , swaps_every (ListsOverflow true) (Allowed limits) (series.node.index) prefixes prefixes-2 swaps (λ a b is r ok. let same = ap (weigh (λ prefix. prefix.floors)) (sym is ∙ there) in (omega (r.1.0, ok.0), omega (r.1.1, same, below), omega (r.1.2, ok.2), omega (r.1.3, ok.3), omega (r.1.4, ok.4))) l.8);
+}
+
+pub fine_unlink_floor : (limits : limits-Limits) (budget after : limits-Budget) (exact overflow overflow-2 : Table Series) (detail : ℕ) (prefixes prefixes-2 : Prefixes) (events : Events)
+    (slot : ℕ) (series : Series)
+    → Fine limits budget exact overflow detail prefixes events → Gives slot series overflow overflow-2 → series.is_floor ≡ true
+    → Swaps (UnlistsOverflow true) series.node.index prefixes prefixes-2
+    → after ≡ record budget { used = budget.used - charged series }
+    → Fine limits after exact overflow-2 (detail) prefixes-2 events
+fine_unlink_floor limits budget after exact overflow overflow-2 detail prefixes prefixes-2 events slot series fine gives kind swaps paid = record {
+  booked = omega (fine.booked, ap (λ x. x.used) paid, ap (λ x. x.max) paid, ap (λ x. x.room) paid, gives_total (charged) slot series overflow overflow-2 gives, swaps_total (UnlistsOverflow true) prefix_charged (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.0.1));
+  capped = ap (λ x. x.max) paid ∙ fine.capped;
+  counted = λ i. let all = fine.counted i in
+    ( all.0 ∙ sym (swaps_same (UnlistsOverflow true) (λ prefix. prefix.series) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.0) i)
+    , omega (gives_total (is_floor_at i) slot series overflow overflow-2 gives, ap (λ is. cond is (when (eqb series.node.index i)) 0) kind, all.1, swaps_less (UnlistsOverflow true) (λ prefix. prefix.floors) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.1) i (omega (gives_total (is_floor_at i) slot series overflow overflow-2 gives, ap (λ is. cond is (when (eqb series.node.index i)) 0) kind, all.1)))
+    , omega (gives_total (is_detail_at i) slot series overflow overflow-2 gives, ap (λ is. cond is 0 (when (eqb series.node.index i))) kind, all.2, sym (swaps_same (UnlistsOverflow true) (λ prefix. prefix.detail) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.2) i))
+    , all.3 ∙ sym (swaps_same (UnlistsOverflow true) (λ prefix. prefix.events) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.3) i)
+    , swaps_total (UnlistsOverflow true) (is_child_of i) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. ap (λ parent. elim parent [ Some up ↦ when (eqb up.index i) | None ↦ 0 ]) r.0.0) ∙ all.4 ∙ sym (swaps_same (UnlistsOverflow true) (λ prefix. prefix.children) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.4) i));
+  limited = let l = fine.limited in
+    ( l.0, (gives.2 ∙ l.1.0, omega (gives.3, l.1.1, gives_total (one) slot series overflow overflow-2 gives)), (swaps.0 ∙ l.2.0, omega (swaps.1, l.2.1, swaps_total (UnlistsOverflow true) one (series.node.index) prefixes prefixes-2 swaps (λ _ _ _. refl))), l.3
+    , omega (l.4, gives_total (is_detail) slot series overflow overflow-2 gives, ap {B = ℕ} (λ is. cond is 0 1) kind), omega (l.5)
+    , l.6, gives_every (Held limits.of.max_points_per_series) slot series overflow overflow-2 gives l.7
+    , swaps_every (UnlistsOverflow true) (Allowed limits) (series.node.index) prefixes prefixes-2 swaps (λ a b is r ok.
+        (omega (r.1.0, ok.0), omega (r.1.1, ok.1), omega (r.1.2, ok.2), omega (r.1.3, ok.3), omega (r.1.4, ok.4))) l.8);
+}
+
+pub fine_link_detail : (limits : limits-Limits) (budget after : limits-Budget) (exact overflow overflow-2 : Table Series) (detail : ℕ) (prefixes prefixes-2 : Prefixes) (events : Events)
+    (slot : ℕ) (series : Series) (prefix : prefix-Prefix)
+    → Fine limits budget exact overflow detail prefixes events → Takes slot series overflow overflow-2 → series.is_floor ≡ false
+    → Swaps (ListsOverflow false) series.node.index prefixes prefixes-2 → at prefixes.entries series.node.index ≡ Some prefix
+    → prefix.detail < limits.of.max_prefix_detail → detail < limits.of.max_detail_series → limits.of.max_prefix_detail ≤ 4294967295 → Held limits.of.max_points_per_series series
+    → after ≡ record budget { used = budget.used + charged series }
+    → Fine limits after exact overflow-2 (detail + 1) prefixes-2 events
+fine_link_detail limits budget after exact overflow overflow-2 detail prefixes prefixes-2 events slot series prefix fine takes kind swaps there below room bound held paid = record {
+  booked = omega (fine.booked, ap (λ x. x.used) paid, ap (λ x. x.max) paid, ap (λ x. x.room) paid, takes_total (charged) slot series overflow overflow-2 takes, swaps_total (ListsOverflow false) prefix_charged (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.0.1));
+  capped = ap (λ x. x.max) paid ∙ fine.capped;
+  counted = λ i. let all = fine.counted i in
+    ( all.0 ∙ sym (swaps_same (ListsOverflow false) (λ prefix. prefix.series) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.0) i)
+    , omega (takes_total (is_floor_at i) slot series overflow overflow-2 takes, ap (λ is. cond is (when (eqb series.node.index i)) 0) kind, all.1, sym (swaps_same (ListsOverflow false) (λ prefix. prefix.floors) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.1) i))
+    , omega (takes_total (is_detail_at i) slot series overflow overflow-2 takes, ap (λ is. cond is 0 (when (eqb series.node.index i))) kind, all.2, swaps_more (ListsOverflow false) (λ prefix. prefix.detail) (series.node.index) prefixes prefixes-2 prefix swaps there (λ _ r. omega (r.1.2, below, bound)) i)
+    , all.3 ∙ sym (swaps_same (ListsOverflow false) (λ prefix. prefix.events) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.3) i)
+    , swaps_total (ListsOverflow false) (is_child_of i) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. ap (λ parent. elim parent [ Some up ↦ when (eqb up.index i) | None ↦ 0 ]) r.0.0) ∙ all.4 ∙ sym (swaps_same (ListsOverflow false) (λ prefix. prefix.children) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.4) i));
+  limited = let l = fine.limited in
+    ( l.0, (takes.2 ∙ l.1.0, omega (takes.3, l.1.1, takes_total (one) slot series overflow overflow-2 takes)), (swaps.0 ∙ l.2.0, omega (swaps.1, l.2.1, swaps_total (ListsOverflow false) one (series.node.index) prefixes prefixes-2 swaps (λ _ _ _. refl))), l.3
+    , omega (l.4, takes_total (is_detail) slot series overflow overflow-2 takes, ap {B = ℕ} (λ is. cond is 0 1) kind), omega (l.5, room)
+    , l.6, takes_every (Held limits.of.max_points_per_series) slot series overflow overflow-2 takes held l.7
+    , swaps_every (ListsOverflow false) (Allowed limits) (series.node.index) prefixes prefixes-2 swaps (λ a b is r ok. let same = ap (weigh (λ prefix. prefix.detail)) (sym is ∙ there) in (omega (r.1.0, ok.0), omega (r.1.1, ok.1), omega (r.1.2, same, below), omega (r.1.3, ok.3), omega (r.1.4, ok.4))) l.8);
+}
+
+pub fine_unlink_detail : (limits : limits-Limits) (budget after : limits-Budget) (exact overflow overflow-2 : Table Series) (detail : ℕ) (prefixes prefixes-2 : Prefixes) (events : Events)
+    (slot : ℕ) (series : Series)
+    → Fine limits budget exact overflow detail prefixes events → Gives slot series overflow overflow-2 → series.is_floor ≡ false
+    → Swaps (UnlistsOverflow false) series.node.index prefixes prefixes-2
+    → after ≡ record budget { used = budget.used - charged series }
+    → Fine limits after exact overflow-2 (detail - 1) prefixes-2 events
+fine_unlink_detail limits budget after exact overflow overflow-2 detail prefixes prefixes-2 events slot series fine gives kind swaps paid = record {
+  booked = omega (fine.booked, ap (λ x. x.used) paid, ap (λ x. x.max) paid, ap (λ x. x.room) paid, gives_total (charged) slot series overflow overflow-2 gives, swaps_total (UnlistsOverflow false) prefix_charged (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.0.1));
+  capped = ap (λ x. x.max) paid ∙ fine.capped;
+  counted = λ i. let all = fine.counted i in
+    ( all.0 ∙ sym (swaps_same (UnlistsOverflow false) (λ prefix. prefix.series) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.0) i)
+    , omega (gives_total (is_floor_at i) slot series overflow overflow-2 gives, ap (λ is. cond is (when (eqb series.node.index i)) 0) kind, all.1, sym (swaps_same (UnlistsOverflow false) (λ prefix. prefix.floors) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.1) i))
+    , omega (gives_total (is_detail_at i) slot series overflow overflow-2 gives, ap (λ is. cond is 0 (when (eqb series.node.index i))) kind, all.2, swaps_less (UnlistsOverflow false) (λ prefix. prefix.detail) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.2) i (omega (gives_total (is_detail_at i) slot series overflow overflow-2 gives, ap (λ is. cond is 0 (when (eqb series.node.index i))) kind, all.2)))
+    , all.3 ∙ sym (swaps_same (UnlistsOverflow false) (λ prefix. prefix.events) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.3) i)
+    , swaps_total (UnlistsOverflow false) (is_child_of i) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. ap (λ parent. elim parent [ Some up ↦ when (eqb up.index i) | None ↦ 0 ]) r.0.0) ∙ all.4 ∙ sym (swaps_same (UnlistsOverflow false) (λ prefix. prefix.children) (series.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.4) i));
+  limited = let l = fine.limited in
+    ( l.0, (gives.2 ∙ l.1.0, omega (gives.3, l.1.1, gives_total (one) slot series overflow overflow-2 gives)), (swaps.0 ∙ l.2.0, omega (swaps.1, l.2.1, swaps_total (UnlistsOverflow false) one (series.node.index) prefixes prefixes-2 swaps (λ _ _ _. refl))), l.3
+    , omega (l.4, gives_total (is_detail) slot series overflow overflow-2 gives, ap {B = ℕ} (λ is. cond is 0 1) kind), omega (l.5)
+    , l.6, gives_every (Held limits.of.max_points_per_series) slot series overflow overflow-2 gives l.7
+    , swaps_every (UnlistsOverflow false) (Allowed limits) (series.node.index) prefixes prefixes-2 swaps (λ a b is r ok.
+        (omega (r.1.0, ok.0), omega (r.1.1, ok.1), omega (r.1.2, ok.2), omega (r.1.3, ok.3), omega (r.1.4, ok.4))) l.8);
+}
+
+pub fine_add_event : (limits : limits-Limits) (budget after : limits-Budget) (exact overflow : Table Series) (detail : ℕ) (prefixes prefixes-2 : Prefixes) (events events-2 : Events)
+    (slot : ℕ) (event : table-StoredEvent) (prefix : prefix-Prefix)
+    → Fine limits budget exact overflow detail prefixes events → Takes slot event events events-2
+    → Swaps ListsEvent event.node.index prefixes prefixes-2
+    → at prefixes.entries event.node.index ≡ Some prefix → prefix.events < limits.of.max_events_per_scope → limits.of.max_events_per_scope ≤ 4294967295
+    → after ≡ record budget { used = budget.used + event.bytes }
+    → Fine limits after exact overflow detail prefixes-2 events-2
+fine_add_event limits budget after exact overflow detail prefixes prefixes-2 events events-2 slot event prefix fine takes swaps there below bound paid = record {
+  booked = omega (fine.booked, ap (λ x. x.used) paid, ap (λ x. x.max) paid, ap (λ x. x.room) paid, takes_total (λ event. event.bytes) slot event events events-2 takes, swaps_total (ListsEvent) prefix_charged (event.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.0.1));
+  capped = ap (λ x. x.max) paid ∙ fine.capped;
+  counted = λ i. let all = fine.counted i in
+    ( all.0 ∙ sym (swaps_same (ListsEvent) (λ prefix. prefix.series) (event.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.0) i)
+    , all.1 ∙ sym (swaps_same (ListsEvent) (λ prefix. prefix.floors) (event.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.1) i)
+    , all.2 ∙ sym (swaps_same (ListsEvent) (λ prefix. prefix.detail) (event.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.2) i)
+    , omega (takes_total (is_event_at i) slot event events events-2 takes, all.3, swaps_more (ListsEvent) (λ prefix. prefix.events) (event.node.index) prefixes prefixes-2 prefix swaps there (λ _ r. omega (r.1.3, below, bound)) i)
+    , swaps_total (ListsEvent) (is_child_of i) (event.node.index) prefixes prefixes-2 swaps (λ _ _ r. ap (λ parent. elim parent [ Some up ↦ when (eqb up.index i) | None ↦ 0 ]) r.0.0) ∙ all.4 ∙ sym (swaps_same (ListsEvent) (λ prefix. prefix.children) (event.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.4) i));
+  limited = let l = fine.limited in
+    ( l.0, l.1, (swaps.0 ∙ l.2.0, omega (swaps.1, l.2.1, swaps_total (ListsEvent) one (event.node.index) prefixes prefixes-2 swaps (λ _ _ _. refl))), (takes.2 ∙ l.3.0, omega (takes.3, l.3.1, takes_total (one) slot event events events-2 takes)), l.4, l.5, l.6, l.7
+    , swaps_every (ListsEvent) (Allowed limits) (event.node.index) prefixes prefixes-2 swaps (λ a b is r ok. let same = ap (weigh (λ prefix. prefix.events)) (sym is ∙ there) in (omega (r.1.0, ok.0), omega (r.1.1, ok.1), omega (r.1.2, ok.2), omega (r.1.3, same, below), omega (r.1.4, ok.4))) l.8);
+}
+
+pub fine_remove_event : (limits : limits-Limits) (budget after : limits-Budget) (exact overflow : Table Series) (detail : ℕ) (prefixes prefixes-2 : Prefixes) (events events-2 : Events)
+    (slot : ℕ) (event : table-StoredEvent)
+    → Fine limits budget exact overflow detail prefixes events → Gives slot event events events-2
+    → Swaps UnlistsEvent event.node.index prefixes prefixes-2
+    → after ≡ record budget { used = budget.used - event.bytes }
+    → Fine limits after exact overflow detail prefixes-2 events-2
+fine_remove_event limits budget after exact overflow detail prefixes prefixes-2 events events-2 slot event fine gives swaps paid = record {
+  booked = omega (fine.booked, ap (λ x. x.used) paid, ap (λ x. x.max) paid, ap (λ x. x.room) paid, gives_total (λ event. event.bytes) slot event events events-2 gives, swaps_total (UnlistsEvent) prefix_charged (event.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.0.1));
+  capped = ap (λ x. x.max) paid ∙ fine.capped;
+  counted = λ i. let all = fine.counted i in
+    ( all.0 ∙ sym (swaps_same (UnlistsEvent) (λ prefix. prefix.series) (event.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.0) i)
+    , all.1 ∙ sym (swaps_same (UnlistsEvent) (λ prefix. prefix.floors) (event.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.1) i)
+    , all.2 ∙ sym (swaps_same (UnlistsEvent) (λ prefix. prefix.detail) (event.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.2) i)
+    , omega (gives_total (is_event_at i) slot event events events-2 gives, all.3, swaps_less (UnlistsEvent) (λ prefix. prefix.events) (event.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.3) i (omega (gives_total (is_event_at i) slot event events events-2 gives, all.3)))
+    , swaps_total (UnlistsEvent) (is_child_of i) (event.node.index) prefixes prefixes-2 swaps (λ _ _ r. ap (λ parent. elim parent [ Some up ↦ when (eqb up.index i) | None ↦ 0 ]) r.0.0) ∙ all.4 ∙ sym (swaps_same (UnlistsEvent) (λ prefix. prefix.children) (event.node.index) prefixes prefixes-2 swaps (λ _ _ r. r.1.4) i));
+  limited = let l = fine.limited in
+    ( l.0, l.1, (swaps.0 ∙ l.2.0, omega (swaps.1, l.2.1, swaps_total (UnlistsEvent) one (event.node.index) prefixes prefixes-2 swaps (λ _ _ _. refl))), (gives.2 ∙ l.3.0, omega (gives.3, l.3.1, gives_total (one) slot event events events-2 gives)), l.4, l.5, l.6, l.7
+    , swaps_every (UnlistsEvent) (Allowed limits) (event.node.index) prefixes prefixes-2 swaps (λ a b is r ok. (omega (r.1.0, ok.0), omega (r.1.1, ok.1), omega (r.1.2, ok.2), omega (r.1.3, ok.3), omega (r.1.4, ok.4))) l.8);
+}
+
+pub fine_add_prefix : (limits : limits-Limits) (budget after : limits-Budget) (exact overflow : Table Series) (detail : ℕ) (prefixes mid prefixes-2 : Prefixes) (events : Events)
+    (slot : ℕ) (prefix above : prefix-Prefix) (up : slab-Slot ⊤)
+    → Fine limits budget exact overflow detail prefixes events → Takes slot prefix prefixes mid → (prefix.series ≡ 0) × (prefix.floors ≡ 0) × (prefix.detail ≡ 0) × (prefix.events ≡ 0) × (prefix.children ≡ 0)
+    → prefix.parent ≡ Some up → Swaps ListsChild up.index mid prefixes-2
+    → at prefixes.entries up.index ≡ Some above → above.children < limits.of.max_children_per_prefix → limits.of.max_children_per_prefix ≤ 4294967295
+    → after ≡ record budget { used = budget.used + prefix_charged prefix }
+    → Fine limits after exact overflow detail prefixes-2 events
+fine_add_prefix limits budget after exact overflow detail prefixes mid prefixes-2 events slot prefix above up fine takes zero parent swaps there below bound paid = record {
+  booked = omega (fine.booked, ap (λ x. x.used) paid, ap (λ x. x.max) paid, ap (λ x. x.room) paid, takes_total (prefix_charged) slot prefix prefixes mid takes, swaps_total (ListsChild) prefix_charged (up.index) mid prefixes-2 swaps (λ _ _ r. r.0.1));
+  capped = ap (λ x. x.max) paid ∙ fine.capped;
+  counted = λ i. let all = fine.counted i in
+    ( omega (all.0, takes_quiet (λ prefix. prefix.series) slot prefix prefixes mid takes zero.0 i, sym (swaps_same (ListsChild) (λ prefix. prefix.series) (up.index) mid prefixes-2 swaps (λ _ _ r. r.1.0) i))
+    , omega (all.1, takes_quiet (λ prefix. prefix.floors) slot prefix prefixes mid takes zero.1 i, sym (swaps_same (ListsChild) (λ prefix. prefix.floors) (up.index) mid prefixes-2 swaps (λ _ _ r. r.1.1) i))
+    , omega (all.2, takes_quiet (λ prefix. prefix.detail) slot prefix prefixes mid takes zero.2 i, sym (swaps_same (ListsChild) (λ prefix. prefix.detail) (up.index) mid prefixes-2 swaps (λ _ _ r. r.1.2) i))
+    , omega (all.3, takes_quiet (λ prefix. prefix.events) slot prefix prefixes mid takes zero.3 i, sym (swaps_same (ListsChild) (λ prefix. prefix.events) (up.index) mid prefixes-2 swaps (λ _ _ r. r.1.3) i))
+    , omega (all.4, swaps_total (ListsChild) (is_child_of i) (up.index) mid prefixes-2 swaps (λ _ _ r. ap (λ parent. elim parent [ Some up ↦ when (eqb up.index i) | None ↦ 0 ]) r.0.0), takes_total (is_child_of i) slot prefix prefixes mid takes, ap (λ parent. elim parent [ Some up ↦ when (eqb up.index i) | None ↦ 0 ]) parent, takes_quiet (λ prefix. prefix.children) slot prefix prefixes mid takes zero.4 i, swaps_more (ListsChild) (λ prefix. prefix.children) (up.index) mid prefixes-2 above swaps in_mid (λ _ r. omega (r.1.4, below, bound)) i));
+  limited = let l = fine.limited in
+    ( l.0, l.1, (swaps.0 ∙ takes.2 ∙ l.2.0, omega (swaps.1, takes.3, l.2.1, takes_total (one) slot prefix prefixes mid takes, swaps_total (ListsChild) one (up.index) mid prefixes-2 swaps (λ _ _ _. refl))), l.3, l.4, l.5, l.6, l.7
+    , swaps_every (ListsChild) (Allowed limits) (up.index) mid prefixes-2 swaps (λ a b is r ok. let same = ap (weigh (λ prefix. prefix.children)) (sym is ∙ in_mid) in (omega (r.1.0, ok.0), omega (r.1.1, ok.1), omega (r.1.2, ok.2), omega (r.1.3, ok.3), omega (r.1.4, same, below))) 
+        (takes_every (Allowed limits) slot prefix prefixes mid takes
+          (omega (zero.0), omega (zero.1), omega (zero.2), omega (zero.3), omega (zero.4)) l.8));
+}
+  where
+    in_mid : at mid.entries up.index ≡ Some above
+    in_mid = elim (tick slot up.index) [
+      | inl here ↦ absurd (grind (here.0, takes.0, there))
+      | inr other ↦ takes.1.1 up.index other.0 ∙ there ]
+
+pub fine_drop_prefix : (limits : limits-Limits) (budget after : limits-Budget) (exact overflow : Table Series) (detail : ℕ) (prefixes mid prefixes-2 : Prefixes) (events : Events)
+    (slot : ℕ) (prefix : prefix-Prefix) (up : slab-Slot ⊤)
+    → Fine limits budget exact overflow detail prefixes events → Gives slot prefix prefixes mid → (prefix.series ≡ 0) × (prefix.floors ≡ 0) × (prefix.detail ≡ 0) × (prefix.events ≡ 0) × (prefix.children ≡ 0)
+    → prefix.parent ≡ Some up → Swaps UnlistsChild up.index mid prefixes-2
+    → after ≡ record budget { used = budget.used - prefix_charged prefix }
+    → Fine limits after exact overflow detail prefixes-2 events
+fine_drop_prefix limits budget after exact overflow detail prefixes mid prefixes-2 events slot prefix up fine gives zero parent swaps paid = record {
+  booked = omega (fine.booked, ap (λ x. x.used) paid, ap (λ x. x.max) paid, ap (λ x. x.room) paid, gives_total (prefix_charged) slot prefix prefixes mid gives, swaps_total (UnlistsChild) prefix_charged (up.index) mid prefixes-2 swaps (λ _ _ r. r.0.1));
+  capped = ap (λ x. x.max) paid ∙ fine.capped;
+  counted = λ i. let all = fine.counted i in
+    ( omega (all.0, gives_quiet (λ prefix. prefix.series) slot prefix prefixes mid gives zero.0 i, sym (swaps_same (UnlistsChild) (λ prefix. prefix.series) (up.index) mid prefixes-2 swaps (λ _ _ r. r.1.0) i))
+    , omega (all.1, gives_quiet (λ prefix. prefix.floors) slot prefix prefixes mid gives zero.1 i, sym (swaps_same (UnlistsChild) (λ prefix. prefix.floors) (up.index) mid prefixes-2 swaps (λ _ _ r. r.1.1) i))
+    , omega (all.2, gives_quiet (λ prefix. prefix.detail) slot prefix prefixes mid gives zero.2 i, sym (swaps_same (UnlistsChild) (λ prefix. prefix.detail) (up.index) mid prefixes-2 swaps (λ _ _ r. r.1.2) i))
+    , omega (all.3, gives_quiet (λ prefix. prefix.events) slot prefix prefixes mid gives zero.3 i, sym (swaps_same (UnlistsChild) (λ prefix. prefix.events) (up.index) mid prefixes-2 swaps (λ _ _ r. r.1.3) i))
+    , omega (all.4, gives_total (is_child_of i) slot prefix prefixes mid gives, ap (λ parent. elim parent [ Some up ↦ when (eqb up.index i) | None ↦ 0 ]) parent, gives_quiet (λ prefix. prefix.children) slot prefix prefixes mid gives zero.4 i, swaps_total (UnlistsChild) (is_child_of i) (up.index) mid prefixes-2 swaps (λ _ _ r. ap (λ parent. elim parent [ Some up ↦ when (eqb up.index i) | None ↦ 0 ]) r.0.0), swaps_less (UnlistsChild) (λ prefix. prefix.children) (up.index) mid prefixes-2 swaps (λ _ _ r. r.1.4) i (omega (all.4, gives_total (is_child_of i) slot prefix prefixes mid gives, ap (λ parent. elim parent [ Some up ↦ when (eqb up.index i) | None ↦ 0 ]) parent, gives_quiet (λ prefix. prefix.children) slot prefix prefixes mid gives zero.4 i))));
+  limited = let l = fine.limited in
+    ( l.0, l.1, (swaps.0 ∙ gives.2 ∙ l.2.0, omega (swaps.1, gives.3, l.2.1, gives_total (one) slot prefix prefixes mid gives, swaps_total (UnlistsChild) one (up.index) mid prefixes-2 swaps (λ _ _ _. refl))), l.3, l.4, l.5, l.6, l.7
+    , swaps_every (UnlistsChild) (Allowed limits) (up.index) mid prefixes-2 swaps (λ a b is r ok. (omega (r.1.0, ok.0), omega (r.1.1, ok.1), omega (r.1.2, ok.2), omega (r.1.3, ok.3), omega (r.1.4, ok.4))) (gives_every (Allowed limits) slot prefix prefixes mid gives l.8));
+}
+
+pub fine_drop_alone : (limits : limits-Limits) (budget after : limits-Budget) (exact overflow : Table Series) (detail : ℕ) (prefixes mid : Prefixes) (events : Events)
+    (slot : ℕ) (prefix : prefix-Prefix)
+    → Fine limits budget exact overflow detail prefixes events → Gives slot prefix prefixes mid → (prefix.series ≡ 0) × (prefix.floors ≡ 0) × (prefix.detail ≡ 0) × (prefix.events ≡ 0) × (prefix.children ≡ 0)
+    → prefix.parent ≡ None
+    → after ≡ record budget { used = budget.used - prefix_charged prefix }
+    → Fine limits after exact overflow detail mid events
+fine_drop_alone limits budget after exact overflow detail prefixes mid events slot prefix fine gives zero parent paid = record {
+  booked = omega (fine.booked, ap (λ x. x.used) paid, ap (λ x. x.max) paid, ap (λ x. x.room) paid, gives_total (prefix_charged) slot prefix prefixes mid gives);
+  capped = ap (λ x. x.max) paid ∙ fine.capped;
+  counted = λ i. let all = fine.counted i in
+    ( omega (all.0, gives_quiet (λ prefix. prefix.series) slot prefix prefixes mid gives zero.0 i)
+    , omega (all.1, gives_quiet (λ prefix. prefix.floors) slot prefix prefixes mid gives zero.1 i)
+    , omega (all.2, gives_quiet (λ prefix. prefix.detail) slot prefix prefixes mid gives zero.2 i)
+    , omega (all.3, gives_quiet (λ prefix. prefix.events) slot prefix prefixes mid gives zero.3 i)
+    , omega (all.4, gives_total (is_child_of i) slot prefix prefixes mid gives, ap (λ parent. elim parent [ Some up ↦ when (eqb up.index i) | None ↦ 0 ]) parent, gives_quiet (λ prefix. prefix.children) slot prefix prefixes mid gives zero.4 i));
+  limited = let l = fine.limited in
+    ( l.0, l.1, (gives.2 ∙ l.2.0, omega (gives.3, l.2.1, gives_total (one) slot prefix prefixes mid gives)), l.3, l.4, l.5, l.6, l.7
+    , gives_every (Allowed limits) slot prefix prefixes mid gives l.8);
+}
+
+-- ---- Links that changed, and nothing else
+
+pub fine_linked_prefixes : (limits : limits-Limits) (budget : limits-Budget) (exact overflow : Table Series) (detail : ℕ) (prefixes prefixes-2 : Prefixes) (events : Events)
+    → Fine limits budget exact overflow detail prefixes events → Relinked prefixes prefixes-2 → Fine limits budget exact overflow detail prefixes-2 events
+fine_linked_prefixes limits budget exact overflow detail prefixes prefixes-2 events fine linked =
+    let swaps = linked_swaps Stays (λ _. ((refl, refl), (refl, refl, refl, refl, refl))) 0 prefixes prefixes-2 linked in
+    fine_quiet limits budget budget exact overflow detail prefixes prefixes-2 events Stays 0 fine swaps (λ _ _ r. (r.0.0, r.1))
+      (ap (λ n. budget.used + n) (sym (swaps_total Stays prefix_charged 0 prefixes prefixes-2 swaps (λ _ _ r. r.0.1)))) refl refl
+
+pub fine_linked_events : (limits : limits-Limits) (budget : limits-Budget) (exact overflow : Table Series) (detail : ℕ) (prefixes : Prefixes) (events events-2 : Events)
+    → Fine limits budget exact overflow detail prefixes events → Relinked events events-2 → Fine limits budget exact overflow detail prefixes events-2
+fine_linked_events limits budget exact overflow detail prefixes events events-2 fine linked = record {
+  booked = omega (fine.booked, same (λ event. event.bytes));
+  capped = fine.capped;
+  counted = λ i. let all = fine.counted i in (all.0, all.1, all.2, same (is_event_at i) ∙ all.3, all.4);
+  limited = let l = fine.limited in (l.0, l.1, l.2, (linked.2 ∙ l.3.0, omega (linked.3, l.3.1, same one)), l.4, l.5, l.6, l.7, l.8);
+}
+  where
+    same : (f : table-StoredEvent → ℕ) → total f events-2.entries ≡ total f events.entries
+    same f = same_total f events.entries events-2.entries linked.0.0
+
+-- ---- What the answers of the slabs say, once they are known
+
+pub took : {T : Type 0} (value : T) (old new : Table T) (found : Option (slab-Slot ⊤)) (slot : slab-Slot ⊤) → found ≡ Some slot
+    → elim found [ None ↦ new ≡ old | Some slot ↦ Takes slot.index value old new ] → Takes slot.index value old new
+took value old new found slot is given = subst (λ (found : Option (slab-Slot ⊤)). elim found [ None ↦ new ≡ old | Some slot ↦ Takes slot.index value old new ]) is given
+
+pub gave : {T : Type 0} (i : ℕ) (old new : Table T) (found : Option T) (value : T) → found ≡ Some value
+    → elim found [ None ↦ (new ≡ old) × (at old.entries i ≡ None) | Some value ↦ Gives i value old new ] → Gives i value old new
+gave {T} i old new found value is given = subst (λ (found : Option T). elim found [ None ↦ (new ≡ old) × (at old.entries i ≡ None) | Some value ↦ Gives i value old new ]) is given
+
+pub missed : {T : Type 0} (i : ℕ) (old new : Table T) (found : Option T) → found ≡ None
+    → elim found [ None ↦ (new ≡ old) × (at old.entries i ≡ None) | Some value ↦ Gives i value old new ] → new ≡ old
+missed {T} i old new found is given =
+    (subst (λ (found : Option T). elim found [ None ↦ (new ≡ old) × (at old.entries i ≡ None) | Some value ↦ Gives i value old new ]) is given).0
+
+pub paid_less : (budget after : limits-Budget) (n m : ℕ) → after ≡ record budget { used = budget.used - n } → n ≡ m → after ≡ record budget { used = budget.used - m }
+paid_less budget after n m paid same = subst (λ m. after ≡ record budget { used = budget.used - m }) same paid
+
+pub paid_more : (budget after : limits-Budget) (n m : ℕ) → after ≡ record budget { used = budget.used + n } → n ≡ m → after ≡ record budget { used = budget.used + m }
+paid_more budget after n m paid same = subst (λ m. after ≡ record budget { used = budget.used + m }) same paid
+
+-- ---- Without anything but the empty prefix
+
+abbrev Empty : {T : Type 0} → ℕ → Table T → Type 0
+Empty slots slab = (slab.entries ≡ []) × (slab.capacity ≡ slots) × (slab.len ≡ 0)
+
+nothing : {T : Type 0} (f : T → ℕ) (entries : List (slab-Entry T)) → entries ≡ [] → total f entries ≡ 0
+nothing f entries is = ap (total f) is
+
+no_value : {T : Type 0} (P : T → Type 0) (entries : List (slab-Entry T)) → entries ≡ [] → Every P entries
+no_value P entries is i value has = absurd (grind (has, is))
+
+pub fine_new : (limits : limits-Limits) (budget : limits-Budget) (exact overflow : Table Series) (prefixes prefixes-2 : Prefixes) (events : Events) (slot : ℕ) (root : prefix-Prefix)
+    → budget.max ≡ limits.of.max_bytes → budget.used ≡ budget.max - budget.room → Empty limits.of.max_series exact → Empty (min (limits.floors + limits.of.max_detail_series) 4294967295) overflow
+    → Empty limits.of.max_prefixes prefixes → Empty limits.of.max_events events → Takes slot root prefixes prefixes-2
+    → (root.series ≡ 0) × (root.floors ≡ 0) × (root.detail ≡ 0) × (root.events ≡ 0) × (root.children ≡ 0) → root.parent ≡ None → prefix_charged root ≡ 0
+    → Fine limits budget exact overflow 0 prefixes-2 events
+fine_new limits budget exact overflow prefixes prefixes-2 events slot root capped used no_exact no_overflow no_prefix no_event takes zero parent free = record {
+  booked = omega (used, nothing charged exact.entries no_exact.0, nothing charged overflow.entries no_overflow.0, nothing prefix_charged prefixes.entries no_prefix.0
+    , nothing (λ event. event.bytes) events.entries no_event.0, takes_total prefix_charged slot root prefixes prefixes-2 takes, free);
+  capped = capped;
+  counted = λ i.
+    ( omega (nothing (is_at i) exact.entries no_exact.0, none (λ prefix. prefix.series) zero.0 i)
+    , omega (nothing (is_floor_at i) overflow.entries no_overflow.0, none (λ prefix. prefix.floors) zero.1 i)
+    , omega (nothing (is_detail_at i) overflow.entries no_overflow.0, none (λ prefix. prefix.detail) zero.2 i)
+    , omega (nothing (is_event_at i) events.entries no_event.0, none (λ prefix. prefix.events) zero.3 i)
+    , omega (nothing (is_child_of i) prefixes.entries no_prefix.0, takes_total (is_child_of i) slot root prefixes prefixes-2 takes
+        , ap (λ parent. elim parent [ Some up ↦ when (eqb up.index i) | None ↦ 0 ]) parent, none (λ prefix. prefix.children) zero.4 i));
+  limited =
+    ( (no_exact.1, omega (no_exact.2, nothing one exact.entries no_exact.0)), (no_overflow.1, omega (no_overflow.2, nothing one overflow.entries no_overflow.0))
+    , (takes.2 ∙ no_prefix.1, omega (takes.3, no_prefix.2, takes_total one slot root prefixes prefixes-2 takes, nothing one prefixes.entries no_prefix.0))
+    , (no_event.1, omega (no_event.2, nothing one events.entries no_event.0)), sym (nothing is_detail overflow.entries no_overflow.0), omega (zero.0)
+    , no_value (Held limits.of.max_points_per_series) exact.entries no_exact.0, no_value (Held limits.of.max_points_per_series) overflow.entries no_overflow.0
+    , takes_every (Allowed limits) slot root prefixes prefixes-2 takes (omega (zero.0), omega (zero.1), omega (zero.2), omega (zero.3), omega (zero.4)) (no_value (Allowed limits) prefixes.entries no_prefix.0));
+}
+  where
+    none : (g : prefix-Prefix → ℕ) → g root ≡ 0 → (i : ℕ) → weigh g (at prefixes-2.entries i) ≡ 0
+    none g is i = takes_quiet g slot root prefixes prefixes-2 takes is i ∙ grind (no_prefix.0)
+
+pub fine_same : (limits : limits-Limits) (detail : ℕ) (prefixes : Prefixes) (events : Events) (exact overflow : Table Series) (budget : limits-Budget)
+    {exact-2 overflow-2 : Table Series} {budget-2 : limits-Budget} → exact ≡ exact-2 → overflow ≡ overflow-2 → budget ≡ budget-2
+    → Fine limits budget-2 exact-2 overflow-2 detail prefixes events → Fine limits budget exact overflow detail prefixes events
+fine_same limits detail prefixes events exact overflow budget one two three fine = rw (one, two, three) fine

@@ -1,0 +1,152 @@
+-- What an edit of a slot does to the values of a slab, and to sums over them.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌, refl, sym, ap, subst, ◌∙◌
+from std.Logic use ◌≢◌, ◌⊎◌, inl, inr
+from native.List use get_elem?, get_elem?-eq-none, length, length-set, set
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_other, at_set_same, same_or_not
+from Rattle.metrics_ring.types use slab-Entry
+from Rattle.metrics_ring.specs.Slab use at, edit, held, total, weigh, Gives, Kept, Put, Relinked, Takes
+from Rattle.metrics_ring.specs.Parts use SlabParts
+
+pub edit_length : {A : Type 0} (f : A → A) (i : ℕ) (items : List A) → length (edit f i items) ≡ length items
+edit_length f i items = go (get_elem? items i)
+  where
+    go : (found : Option _) → length (elim found [ some item ↦ set items i (f item) | none ↦ items ]) ≡ length items
+    go none = refl
+    go (some item) = length-set items i (f item)
+
+-- An edit that keeps the value of a slot keeps all of them.
+pub edit_kept : {T : Type 0} (f : slab-Entry T → slab-Entry T) (i : ℕ) (entries : List (slab-Entry T))
+    → ((entry : slab-Entry T) → (f entry).value ≡ entry.value) → Kept entries (edit f i entries)
+edit_kept f i entries same = (λ j. go (get_elem? entries i) refl j, edit_length f i entries)
+  where
+    go : (found : Option _) → get_elem? entries i ≡ found → (j : ℕ)
+        → at (elim found [ some entry ↦ set entries i (f entry) | none ↦ entries ]) j ≡ at entries j
+    go none _ j = refl
+    go (some entry) is j = elim (same_or_not j i) [
+      | inl here ↦ rw here (ap held (at_set_same entries i (f entry) (at_bound entries i is)) ∙ same entry ∙ sym (ap held is))
+      | inr other ↦ ap held (at_set_other entries i j (f entry) other)
+    ]
+
+pub kept_trans : {T : Type 0} (one two three : List (slab-Entry T)) → Kept one two → Kept two three → Kept one three
+kept_trans one two three a b = (λ i. b.0 i ∙ a.0 i, b.1 ∙ a.1)
+
+pub kept_refl : {T : Type 0} (one : List (slab-Entry T)) → Kept one one
+kept_refl one = (λ _. refl, refl)
+
+-- Writing a slot that is there puts its value.
+pub set_put : {T : Type 0} (entries : List (slab-Entry T)) (i : ℕ) (before after : slab-Entry T)
+    → get_elem? entries i ≡ some before → Put i after.value entries (set entries i after)
+set_put entries i before after is =
+    (ap held (at_set_same entries i after (at_bound entries i is)), λ j other. ap held (at_set_other entries i j after other))
+
+pub at_none : {T : Type 0} (entries : List (slab-Entry T)) (i : ℕ) → length entries ≤ i → at entries i ≡ none
+at_none entries i past = ap held (get_elem?-eq-none entries past)
+
+pub edit_there : {A : Type 0} (f : A → A) (i : ℕ) (items : List A) (item : A)
+    → get_elem? items i ≡ some item → edit f i items ≡ set items i (f item)
+edit_there f i items item is = ap (λ found. elim found [ some item ↦ set items i (f item) | none ↦ items ]) is
+
+pub edit_missing : {A : Type 0} (f : A → A) (i : ℕ) (items : List A) → length items ≤ i → edit f i items ≡ items
+edit_missing f i items past = ap (λ found. elim found [ some item ↦ set items i (f item) | none ↦ items ]) (get_elem?-eq-none items past)
+
+-- ---- Sums
+
+-- Lists that have the same values have the same sum, whatever their lengths.
+pub same_total : {T : Type 0} (f : T → ℕ) (one two : List (slab-Entry T)) → ((i : ℕ) → at two i ≡ at one i) → total f two ≡ total f one
+same_total f [] [] same = refl
+same_total f [] (entry ∷ two) same =
+    let first = ap (weigh f) (same 0) in
+    let rest = same_total f [] two (λ i. same (suc i)) in
+    omega (first, rest)
+same_total f (entry ∷ one) [] same =
+    let first = ap (weigh f) (same 0) in
+    let rest = same_total f one [] (λ i. same (suc i)) in
+    omega (first, rest)
+same_total f (_ ∷ one) (_ ∷ two) same =
+    let first = ap (weigh f) (same 0) in
+    let rest = same_total f one two (λ i. same (suc i)) in
+    omega (first, rest)
+
+-- A put changes the sum by what the slot had and has.
+pub put_total : {T : Type 0} (f : T → ℕ) (i : ℕ) (value : Option T) (old new : List (slab-Entry T))
+    → Put i value old new → total f new + weigh f (at old i) ≡ total f old + weigh f value
+put_total f i value [] [] put = omega (ap (weigh f) put.0)
+put_total f zero value [] (entry ∷ new) put =
+    let first = ap (weigh f) put.0 in
+    let rest = same_total f [] new (λ j. put.1 (suc j) (λ is. absurd (grind is))) in
+    omega (first, rest)
+put_total f (suc i) value [] (entry ∷ new) put =
+    let first = ap (weigh f) (put.1 0 (λ is. absurd (grind is))) in
+    let rest = put_total f i value [] new (put.0, λ j other. put.1 (suc j) (λ is. other (grind is))) in
+    omega (first, rest)
+put_total f zero value (entry ∷ old) [] put =
+    let first = ap (weigh f) put.0 in
+    let rest = same_total f old [] (λ j. put.1 (suc j) (λ is. absurd (grind is))) in
+    omega (first, rest)
+put_total f (suc i) value (entry ∷ old) [] put =
+    let first = ap (weigh f) (put.1 0 (λ is. absurd (grind is))) in
+    let rest = put_total f i value old [] (put.0, λ j other. put.1 (suc j) (λ is. other (grind is))) in
+    omega (first, rest)
+put_total f zero value (_ ∷ old) (_ ∷ new) put =
+    let first = ap (weigh f) put.0 in
+    let rest = same_total f old new (λ j. put.1 (suc j) (λ is. absurd (grind is))) in
+    omega (first, rest)
+put_total f (suc i) value (_ ∷ old) (_ ∷ new) put =
+    let first = ap (weigh f) (put.1 0 (λ is. absurd (grind is))) in
+    let rest = put_total f i value old new (put.0, λ j other. put.1 (suc j) (λ is. other (grind is))) in
+    omega (first, rest)
+
+pub total_append : {T : Type 0} (f : T → ℕ) (one two : List (slab-Entry T)) → total f (one ++ two) ≡ total f one + total f two
+total_append f [] two = omega
+total_append f (_ ∷ one) two = omega (total_append f one two)
+
+-- ---- One slot that `get_mut` lent
+
+pub lent_put : {T : Type 0} (old new : List (slab-Entry T)) (i : ℕ) (before after : slab-Entry T) (value : Option T)
+    → get_elem? old i ≡ some before → new ≡ set old i after → after.value ≡ value
+    → Put i value old new × (length new ≡ length old)
+lent_put old new i before after value is changed has =
+    let put = set_put old i before after is in
+    (rw changed (put.0 ∙ has, put.1), ap length changed ∙ length-set old i after)
+
+pub kept_put : {T : Type 0} (i : ℕ) (value : Option T) (one two three : List (slab-Entry T))
+    → Put i value one two → Kept two three → Put i value one three
+kept_put i value one two three put kept = (kept.0 i ∙ put.0, λ j other. kept.0 j ∙ put.1 j other)
+
+pub append_put : {T : Type 0} (entries : List (slab-Entry T)) (entry : slab-Entry T) → Put (length entries) entry.value entries (entries ++ (entry ∷ []))
+append_put [] entry = (refl, other)
+  where
+    other : (j : ℕ) → j ≢ 0 → at (entry ∷ []) j ≡ at [] j
+    other zero not = absurd (not refl)
+    other (suc j) _ = refl
+append_put (first ∷ entries) entry = go (append_put entries entry)
+  where
+    go : Put (length entries) entry.value entries (entries ++ (entry ∷ [])) → Put (suc (length entries)) entry.value (first ∷ entries) (first ∷ (entries ++ (entry ∷ [])))
+    go step = (step.0, other)
+      where
+        other : (j : ℕ) → j ≢ suc (length entries) → at (first ∷ (entries ++ (entry ∷ []))) j ≡ at (first ∷ entries) j
+        other zero _ = refl
+        other (suc j) not = step.1 j (λ is. not (ap suc is))
+
+-- ---- Whole slabs
+
+pub by_edit : {T : Type 0} (f : slab-Entry T → slab-Entry T) (i : ℕ) (old new : List (slab-Entry T))
+    → new ≡ edit f i old → ((entry : slab-Entry T) → (f entry).value ≡ entry.value) → Kept old new
+by_edit f i old new is same = subst (Kept old) (sym is) (edit_kept f i old same)
+
+pub kept_four : {T : Type 0} (a b c d e : List (slab-Entry T)) → Kept a b → Kept b c → Kept c d → Kept d e → Kept a e
+kept_four a b c d e one two three four = kept_trans a c e (kept_trans a b c one two) (kept_trans c d e three four)
+
+pub takes : {T : Type 0} (old mid new : SlabParts (slab-Entry T)) (i : ℕ) (value : T)
+    → at old.entries i ≡ none → Put i (some value) old.entries mid.entries → mid.capacity ≡ old.capacity → mid.len ≡ old.len + 1
+    → Relinked mid new → Takes i value old new
+takes old mid new i value free put capacity len links =
+    (free, kept_put i (some value) old.entries mid.entries new.entries put links.0, links.2 ∙ capacity, links.3 ∙ len)
+
+pub gives : {T : Type 0} (old new : SlabParts (slab-Entry T)) (i : ℕ) (value : T) (mid : List (slab-Entry T))
+    → at old.entries i ≡ some value → Put i none old.entries mid → Kept mid new.entries → new.capacity ≡ old.capacity → new.len ≡ old.len - 1
+    → Gives i value old new
+gives old new i value mid has put links capacity len = (has, kept_put i none old.entries mid new.entries put links, capacity, len)

@@ -1,0 +1,121 @@
+-- What a batch did, sample by sample. All sums follow from this, so no contract can choose what was evicted or accepted.
+from RattleGenerated.Prelude use Bool, Err, List, None, Ok, Option, Result, Some, [], cond, false, min, true, ℕ, ⊤, ◌+◌, ◌-◌, ◌++◌, ◌≡◌, ◌<◌, ◌≤◌, ◌⊎◌, ◌∷◌
+from Prim.Native.Nat use suc
+use Rattle.metrics_ring.types as types
+from Rattle.metrics_ring.types use emitter-Emitter, error-BackpressureReason, series-SeriesId, series-StreamKind, slab-Entry, source-CommitSummary, source-IngestOutcome
+from Rattle.metrics_wire.types use model-SamplePoint
+from Rattle.metrics_wire.specs use counted_point, start_point
+from Rattle.metrics_ring.specs.Ledger use Balances, Calm, cell, found_at, is_id, Ring, Tables, Taken, Unwinds
+from Rattle.metrics_ring.specs.Series use Counts, SameRow, Series, whole
+from Rattle.metrics_ring.specs.Slab use at
+
+-- One accepted sample: the series that took it, before and after, and what is in all slots around that.
+pub record Step : Type 0 where
+  pub before : Tables
+  pub after : Tables
+  pub id : series-SeriesId
+  pub was : Series
+  pub now : Series
+  pub kind : series-StreamKind
+  pub is_new : Bool
+  pub point : model-SamplePoint
+  pub forgotten : Option ℕ
+
+abbrev pub is_over : series-SeriesId → Bool
+is_over (types.series-SeriesId.Exact _) = false
+is_over (types.series-SeriesId.Overflow _) = true
+
+-- Only a stream that says that it started, and after all that was forgotten, is one that nobody counted before.
+abbrev pub After : Option ℕ → ℕ → Type 0
+After None start = ⊤
+After (Some forgotten) start = forgotten < start
+
+abbrev pub Starts : Option ℕ → Option ℕ → Type 0
+Starts None forgotten = ⊥
+Starts (Some start) forgotten = After forgotten start
+
+-- The sample changes this one series, by exactly what it counts if it is a delta. See `Counts` for cumulative ones.
+abbrev pub Takes : Step → Type 0
+Takes step = (found_at step.id step.before ≡ Some step.was)
+    × ((is_over : Bool) (i : ℕ) → cell is_over i step.after ≡ cond (is_id step.id is_over i) (Some step.now) (cell is_over i step.before))
+    × SameRow step.was step.now × Counts (types.tables-Change.Sample step.kind step.is_new) (counted_point step.point) step.was step.now
+    × (step.is_new ≡ true → Starts (start_point step.point) step.forgotten)
+
+-- Between two accepted samples series can go or be made, but no total changes.
+abbrev pub Story : Tables → List Step → Tables → Type 0
+Story old [] new = Calm old new
+Story old (step ∷ rest) new = Calm old step.before × Takes step × Story step.after rest new
+
+-- What the samples added.
+abbrev pub came : List Step → List Taken
+came [] = []
+came (step ∷ rest) = record { series = step.was; added = whole step.now.state.total - whole step.was.state.total } ∷ came rest
+
+-- Each of these was in a slot, with this total.
+abbrev pub From : Tables → List Series → Type 0
+From tables [] = ⊤
+From tables (series ∷ rest) = ((is_over : Bool) × (i : ℕ) × (cell is_over i tables ≡ Some series)) × From tables rest
+
+-- These series were there before some step, and not after it.
+abbrev pub Gone : Tables → List Step → List Series → Type 0
+Gone old [] gone = From old gone
+Gone old (step ∷ rest) gone = (one two : List Series) × (gone ≡ one ++ two) × From old one × Gone step.after rest two
+
+-- ---- What the summary says of it
+
+abbrev pub most : ℕ
+most = 4294967295
+
+abbrev pub bump : ℕ → ℕ
+bump n = min (n + 1) most
+
+abbrev pub Same : source-CommitSummary → source-CommitSummary → Type 0
+Same old new = (new.stored ≡ old.stored) × (new.folded ≡ old.folded)
+
+-- One sample is accepted by one series or by none. Only a sample that has nothing to count can be stored without one.
+abbrev pub Applies : model-SamplePoint → Tables → Tables → source-CommitSummary → source-CommitSummary → Type 0
+Applies point old new before after =
+    (Calm old new × (after.folded ≡ before.folded) × ((after.stored ≡ before.stored) ⊎ ((counted_point point ≡ 0) × (after.stored ≡ bump before.stored))))
+    ⊎ ((step : Step) × (step.point ≡ point) × Story old (step ∷ []) new
+        × (after.stored ≡ cond (is_over step.id) before.stored (bump before.stored)) × (after.folded ≡ cond (is_over step.id) (bump before.folded) before.folded))
+
+abbrev pub folds : List Step → ℕ
+folds [] = 0
+folds (step ∷ rest) = cond (is_over step.id) 1 0 + folds rest
+
+abbrev pub stores : List Step → ℕ
+stores [] = 0
+stores (step ∷ rest) = cond (is_over step.id) 0 1 + stores rest
+
+-- All of a batch. Besides the samples, `stored` counts the end markers.
+abbrev pub Commits : Tables → Tables → source-CommitSummary → source-CommitSummary → Type 0
+Commits old new before after = (steps : List Step) × (ends : ℕ) × Story old steps new
+    × (after.folded ≡ min (before.folded + folds steps) most) × (after.stored ≡ min (before.stored + (stores steps + ends)) most)
+
+-- Nothing of a batch is here, and nobody remembers it. Emitters may only have been forgotten.
+abbrev pub Fewer : List (slab-Entry emitter-Emitter) → List (slab-Entry emitter-Emitter) → Type 0
+Fewer old new = (i : ℕ) → (at new i ≡ at old i) ⊎ (at new i ≡ None)
+
+abbrev pub blank : source-CommitSummary → Type 0
+blank summary = (summary.stored ≡ 0) × (summary.folded ≡ 0)
+
+abbrev pub Ingests : source-IngestOutcome → Ring → Ring → Type 0
+Ingests (types.source-IngestOutcome.Committed summary) old new = (start : source-CommitSummary) × blank start × Commits old.tables new.tables start summary
+Ingests (types.source-IngestOutcome.Backpressure _) old new = Unwinds [] old.tables new.tables × Fewer old.emitters.entries new.emitters.entries
+Ingests _ old new = Unwinds [] old.tables new.tables
+
+-- ---- What is remembered of an evicted cumulative stream
+
+-- Every stream that started up to this time counts as seen.
+abbrev pub Covers : Option ℕ → ℕ → Type 0
+Covers None time = ⊥
+Covers (Some forgotten) time = time ≤ forgotten
+
+abbrev pub Remembered : Ring → Ring → Type 0
+Remembered old new = ((time : ℕ) → Covers old.forgotten_ms time → Covers new.forgotten_ms time)
+    × ((i : ℕ) (value : types.table-Tombstone) → at old.tombstones.entries i ≡ Some value → (at new.tombstones.entries i ≡ Some value) ⊎ Covers new.forgotten_ms value.last_ms)
+
+-- A tombstone stays, or its time is covered. That is also so for the new one.
+abbrev pub Buries : ℕ → Ring → Ring → Type 0
+Buries last_ms old new = Remembered old new
+    × (((i : ℕ) × (at new.tombstones.entries i ≡ Some (record { last_ms = last_ms }))) ⊎ Covers new.forgotten_ms last_ms)

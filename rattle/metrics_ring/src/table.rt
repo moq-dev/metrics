@@ -12,8 +12,9 @@ use crate::key::{CollectorTime, SeriesKey};
 use crate::limits::{count, Budget, Limits, Stats};
 use crate::prefix::{Prefix, PrefixSlot, Scopes, StoredEvents};
 use crate::seed::{HashSeed, SeededState};
-use crate::series::{ExactSeries, OverflowSeries, Series, SeriesId, Store, StreamKind};
+use crate::series::{ExactSeries, OverflowSeries, Series, SeriesId, StreamKind};
 use crate::slab::{Slab, Slot};
+use crate::tables::{Change, Moment, Tables};
 use crate::source::{CommitSummary, IngestOutcome, Source};
 use crate::symbol::SymbolPool;
 
@@ -49,23 +50,12 @@ pub struct Evicted {
 
 #[derive(Drop)]
 pub struct HotRing {
-    pub(crate) limits: Limits,
+    pub(crate) tables: Tables,
     pub(crate) seeds: SeededState,
     pub(crate) ring_epoch: u128,
-    pub(crate) budget: Budget,
     pub(crate) stats: Stats,
     pub(crate) evicted: Evicted,
     pub(crate) symbols: SymbolPool,
-    pub(crate) exact: Slab<ExactSeries, Series>,
-    /// Reserved catch-alls and the pool for label detail. Each part is counted, so neither takes the other's slots.
-    pub(crate) overflow: Slab<OverflowSeries, Series>,
-    /// Overflow series that take slots of the pool.
-    pub(crate) detail: u32,
-    /// Series that never had a sample. Readers don't see them.
-    pub(crate) unused: u32,
-    pub(crate) prefixes: Slab<Scopes, Prefix>,
-    pub(crate) root: PrefixSlot,
-    pub(crate) events: Slab<StoredEvents, StoredEvent>,
     pub(crate) deltas: Deltas,
     emitters: Slab<Emitters, Emitter>,
     tombstones: Slab<Tombstones, Tombstone>,
@@ -79,29 +69,21 @@ pub struct HotRing {
     pub(crate) flushed: u64,
     ghost named: { 0 < ring_epoch },
     ghost ordered: { (flushed ≤ sealed) × (sealed < cursor) },
+    ghost housed: { specs.ledger.Housed tables.limits emitters tombstones symbols },
 }
 
 /// A contract sees every table, and that what is flushed is sealed, and what is sealed was stored.
 impl Model for HotRing {
     ghost Value = {
-        specs.parts.State types.limits-Limits types.seed-SeededState types.limits-Budget types.limits-Stats types.table-Evicted
-            (specs.parts.PoolParts types.symbol-Entry) (specs.parts.SlabParts (types.slab-Entry (types.series-Series specs.parts.RingParts))) (specs.parts.SlabParts (types.slab-Entry (types.series-Series specs.parts.RingParts))) (specs.parts.SlabParts (types.slab-Entry types.prefix-Prefix))
-            (types.slab-Slot Unit) (specs.parts.SlabParts (types.slab-Entry types.table-StoredEvent)) (types.delta-Deltas specs.parts.RingParts)
-            (specs.parts.SlabParts (types.slab-Entry types.emitter-Emitter)) (specs.parts.SlabParts (types.slab-Entry types.table-Tombstone))
+        specs.parts.State (types.tables-Tables specs.parts.RingParts specs.slab.Of) types.seed-SeededState types.limits-Stats types.table-Evicted (specs.parts.PoolParts types.symbol-Entry)
+            (types.delta-Deltas specs.parts.RingParts) (specs.parts.SlabParts (types.slab-Entry types.emitter-Emitter))
+            (specs.parts.SlabParts (types.slab-Entry types.table-Tombstone))
     };
     ghost HotRing = {
-        λ limits seeds ring_epoch budget stats evicted symbols exact overflow detail unused prefixes root events deltas emitters tombstones forgotten_ms batch now_ms cursor sealed flushed.
-        record { limits = limits; seeds = seeds; ring_epoch = ring_epoch; budget = budget; stats = stats; evicted = evicted; symbols = symbols; exact = exact; overflow = overflow; detail = detail; unused = unused; prefixes = prefixes; root = root; events = events; deltas = deltas; emitters = emitters; tombstones = tombstones; forgotten_ms = forgotten_ms; batch = batch; now_ms = now_ms; cursor = cursor; sealed = sealed; flushed = flushed }
+        λ tables seeds ring_epoch stats evicted symbols deltas emitters tombstones forgotten_ms batch now_ms cursor sealed flushed.
+        record { tables = tables; seeds = seeds; ring_epoch = ring_epoch; stats = stats; evicted = evicted; symbols = symbols; deltas = deltas; emitters = emitters; tombstones = tombstones; forgotten_ms = forgotten_ms; batch = batch; now_ms = now_ms; cursor = cursor; sealed = sealed; flushed = flushed }
     };
-    ghost facts = { λ ring. (0 < ring.ring_epoch) × (ring.flushed ≤ ring.sealed) × (ring.sealed < ring.cursor) };
-}
-
-/// What a point does to its series.
-#[derive(Copy, Clone, Drop)]
-enum Change {
-    /// `is_new` says that no earlier part of a cumulative stream was ever counted here.
-    Sample { kind: StreamKind, is_new: bool },
-    End,
+    ghost facts = { λ ring. (0 < ring.ring_epoch) × (ring.flushed ≤ ring.sealed) × (ring.sealed < ring.cursor) × specs.ledger.Housed ring.tables.limits ring.emitters ring.tombstones ring.symbols };
 }
 
 /// Where a sample began, to go back to if it is refused.
@@ -197,30 +179,21 @@ impl HotRing {
             .saturating_add(Deltas::bytes(of.max_deltas));
         let mut budget = Budget::new(of.max_bytes);
         if !budget.charge(required_bytes) { return Err(RingInitError::InsufficientMemoryBudget { required_bytes, max_bytes: of.max_bytes }); }
-        budget.settle();
         HotRing::allocate(limits, seed, initial_time, budget).ok_or(RingInitError::AllocationFailed)
     }
 
-    fn allocate(limits: Limits, seed: HashSeed, initial_time: CollectorTime, budget: Budget) -> Option<HotRing> {
+    fn allocate(limits: Limits, seed: HashSeed, initial_time: CollectorTime, budget: Budget) -> Option<HotRing>
+        requires { budget.max ≡ limits.of.max_bytes }
+    {
         let of = limits.of;
         let seeds = SeededState::new(seed);
-        let mut prefixes = Slab::new(of.max_prefixes)?;
-        let root = prefixes.insert(0, Prefix::new(None, "")?)?;
         Some(HotRing {
-            limits,
+            tables: Tables::new(limits, budget)?,
             seeds,
             ring_epoch: seeds.epoch(initial_time.unix_ms()),
-            budget,
             stats: Stats::new(),
             evicted: Evicted { series: 0, points: 0, unflushed_points: 0 },
             symbols: SymbolPool::new(of.max_symbols, limits.floors)?,
-            exact: Slab::new(of.max_series)?,
-            overflow: Slab::new(limits.overflow_slots())?,
-            detail: 0,
-            unused: 0,
-            prefixes,
-            root,
-            events: Slab::new(of.max_events)?,
             deltas: Deltas::new(of.max_deltas)?,
             emitters: Slab::new(of.max_emitters)?,
             tombstones: Slab::new(of.max_series)?,
@@ -246,6 +219,7 @@ impl HotRing {
             result ≡ types.source-IngestOutcome.Unauthorized
             → self.new ≡ record self.old { stats = self.new.stats }
         }
+        ensures conserved { specs.story.Ingests result self.old self.new }
     {
         if !source.allows_batch(batch) {
             count(&mut self.stats.unauthorized_batches);
@@ -315,16 +289,18 @@ impl HotRing {
         if self.emitters.is_full() && self.emitter(source.emitter_id).is_none() && !self.can_forget_emitter() {
             return Err(IngestOutcome::Backpressure(BackpressureReason::EmitterTableFull));
         }
-        if self.budget.left() < bytes { return Err(IngestOutcome::Backpressure(BackpressureReason::MemoryBudget)); }
+        if self.tables.budget.left() < bytes { return Err(IngestOutcome::Backpressure(BackpressureReason::MemoryBudget)); }
         Ok(())
     }
 
     /// Whether `ingest` and `sweep` would refuse this time. Readers with a clock of their own have to refuse it too.
-    pub fn has_jumped(&self, now: CollectorTime) -> bool { now.unix_ms() > self.now_ms.saturating_add(self.limits.of.max_clock_jump_ms) }
+    pub fn has_jumped(&self, now: CollectorTime) -> bool { now.unix_ms() > self.now_ms.saturating_add(self.tables.limits.of.max_clock_jump_ms) }
 
     /// Accepts a time that `ingest` and `sweep` refuse as a jump. Call it only once the host's clock is known to be
     /// right: the next sweep evicts all that is too old by then. Time never goes back.
-    pub fn advance_clock(&mut self, now: CollectorTime) { self.now_ms = self.now_ms.max(now.unix_ms()); }
+    pub fn advance_clock(&mut self, now: CollectorTime)
+        ensures { self.new ≡ record self.old { now_ms = self.new.now_ms } }
+    { self.now_ms = self.now_ms.max(now.unix_ms()); }
 
     /// Evicts the series, emitters and events that are past their time. Each call takes time only for what goes. A jump
     /// of the clock evicts nothing.
@@ -337,17 +313,19 @@ impl HotRing {
         Ok(())
     }
 
-    fn expire(&mut self, now: CollectorTime) {
+    fn expire(&mut self, now: CollectorTime)
+        ensures { specs.ledger.Unwinds [] self.old.tables self.new.tables × specs.story.Fewer self.old.emitters.entries self.new.emitters.entries }
+    {
         self.advance_clock(now);
-        for _ in 0..self.exact.len() {
-            let Some(oldest) = self.exact.oldest() else { break; };
-            let Some(series) = self.exact.get(oldest) else { break; };
+        for _ in 0..self.tables.exact.len() {
+            let Some(oldest) = self.tables.exact.oldest() else { break; };
+            let Some(series) = self.tables.exact.get(oldest) else { break; };
             if !self.is_idle(series.seen_ms) { break; }
             self.evict(SeriesId::Exact(oldest));
         }
-        for _ in 0..self.overflow.len() {
-            let Some(oldest) = self.overflow.oldest() else { break; };
-            let Some(series) = self.overflow.get(oldest) else { break; };
+        for _ in 0..self.tables.overflow.len() {
+            let Some(oldest) = self.tables.overflow.oldest() else { break; };
+            let Some(series) = self.tables.overflow.get(oldest) else { break; };
             if !self.is_idle(series.seen_ms) { break; }
             self.evict(SeriesId::Overflow(oldest));
         }
@@ -355,26 +333,28 @@ impl HotRing {
             if !self.can_forget_emitter() { break; }
             self.forget_emitter();
         }
-        for _ in 0..self.events.len() {
-            let Some(oldest) = self.events.oldest() else { break; };
-            let Some(event) = self.events.get(oldest) else { break; };
-            if event.seen_ms.saturating_add(self.limits.of.window_ms) >= self.now_ms { break; }
+        for _ in 0..self.tables.events.len() {
+            let Some(oldest) = self.tables.events.oldest() else { break; };
+            let Some(event) = self.tables.events.get(oldest) else { break; };
+            if event.seen_ms.saturating_add(self.tables.limits.of.window_ms) >= self.now_ms { break; }
             self.evict_event(oldest);
         }
     }
 
-    fn is_idle(&self, seen_ms: u64) -> bool { seen_ms.saturating_add(self.limits.of.idle_ttl_ms) < self.now_ms }
+    fn is_idle(&self, seen_ms: u64) -> bool { seen_ms.saturating_add(self.tables.limits.of.idle_ttl_ms) < self.now_ms }
 
     /// Whether the emitter that was silent for the longest can go. A retry is refused for its time only after the
     /// window, so its batches have to be known until then.
     fn can_forget_emitter(&self) -> bool {
         let Some(oldest) = self.emitters.oldest() else { return false; };
         let Some(emitter) = self.emitters.get(oldest) else { return false; };
-        let retry_ms = self.limits.of.window_ms.saturating_add(self.limits.of.max_future_ms);
+        let retry_ms = self.tables.limits.of.window_ms.saturating_add(self.tables.limits.of.max_future_ms);
         self.is_idle(emitter.seen_ms) && emitter.seen_ms.saturating_add(retry_ms) < self.now_ms
     }
 
-    fn forget_emitter(&mut self) { if let Some(oldest) = self.emitters.oldest() { self.emitters.remove(oldest); } }
+    fn forget_emitter(&mut self)
+        ensures { (self.new.tables ≡ self.old.tables) × specs.story.Fewer self.old.emitters.entries self.new.emitters.entries }
+    { if let Some(oldest) = self.emitters.oldest() { self.emitters.remove(oldest); } }
 
     fn emitter(&self, emitter_id: u64) -> Option<Slot<Emitters>> {
         let tag = self.seeds.emitter(emitter_id);
@@ -393,14 +373,18 @@ impl HotRing {
     }
 
     /// Notes that an emitter is active.
-    fn meet(&mut self, emitter_id: u64) {
+    fn meet(&mut self, emitter_id: u64)
+        ensures { self.new.tables ≡ self.old.tables }
+    {
         let Some(index) = self.emitter(emitter_id) else { return; };
         if let Some(emitter) = self.emitters.get_mut(index) { emitter.seen_ms = self.now_ms; }
         self.emitters.touch(index);
     }
 
     /// Settles that a batch was applied. There is a slot, since `apply_batch` looked before it began.
-    fn remember_batch(&mut self, emitter_id: u64, batch: &Batch) {
+    fn remember_batch(&mut self, emitter_id: u64, batch: &Batch)
+        ensures { self.new.tables ≡ self.old.tables }
+    {
         self.meet(emitter_id);
         match self.emitter(emitter_id) {
             Some(index) => if let Some(emitter) = self.emitters.get_mut(index) { emitter.commit(batch.run_id(), batch.batch_id()); },
@@ -410,6 +394,8 @@ impl HotRing {
 
     fn apply_batch(&mut self, source: &Source, batch: &Batch) -> Result<CommitSummary, BackpressureReason>
         requires { specs.PermittedBatch source.now.grant source.now.role batch.now.groups batch.now.events }
+        ensures committed { (summary : _) → result ≡ Ok summary → specs.story.Ingests (types.source-IngestOutcome.Committed summary) self.old self.new }
+        ensures refused { (reason : _) → result ≡ Err reason → specs.ledger.Unwinds [] self.old.tables self.new.tables × (self.new.emitters ≡ self.old.emitters) }
     {
         if self.emitters.is_full() && self.emitter(source.emitter_id).is_none() { return Err(BackpressureReason::EmitterTableFull); }
         self.batch = self.batch.saturating_add(1);
@@ -435,6 +421,8 @@ impl HotRing {
 
     fn apply_samples(&mut self, log: &mut Journal, source: &Source, batch: &Batch, summary: &mut CommitSummary) -> Result<(), BackpressureReason>
         requires { specs.PermittedGroups source.now.grant source.now.role batch.now.groups }
+        ensures { specs.ledger.Works self.old log.old.ops self.new log.new.ops }
+        ensures counted { result ≡ Ok tt → specs.story.Commits self.old.tables self.new.tables summary.old summary.new }
     {
         let groups = batch.groups();
         // The common batch has one series, or is only events.
@@ -461,10 +449,14 @@ impl HotRing {
         Ok(())
     }
 
-    fn mark(&self, log: &Journal) -> Mark { Mark { ops: log.len(), stats: self.stats, cursor: self.cursor } }
+    fn mark(&self, log: &Journal) -> Mark
+        ensures { result.ops ≡ length log.now.ops }
+    { Mark { ops: log.len(), stats: self.stats, cursor: self.cursor } }
 
     /// Takes back all since the mark, from the newest change on.
-    fn undo(&mut self, log: &mut Journal, mark: Mark) {
+    fn undo(&mut self, log: &mut Journal, mark: Mark)
+        ensures { specs.ledger.Undoes mark.ops self.old log.old.ops self.new log.new.ops }
+    {
         for _ in mark.ops..log.len() {
             let Some(op) = log.pop() else { break; };
             self.undo_one(op);
@@ -474,49 +466,33 @@ impl HotRing {
         self.cursor = mark.cursor.max(self.sealed.saturating_add(1));
     }
 
-    fn undo_one(&mut self, op: Op) {
+    fn undo_one(&mut self, op: Op)
+        ensures { specs.ledger.Framed self.old self.new × specs.ledger.Reverses op self.old.tables self.new.tables }
+    {
         match op {
             Op::Created(id) => { self.remove(id); }
             Op::Used(_) => (),
-            Op::Kept(node, len) => {
-                if let Some(prefix) = self.prefixes.get_mut(node) {
-                    if prefix.forget(len) { self.budget.refund(crate::prefix::kept_bytes()); }
-                }
-            }
-            Op::Marks(node, overflow, drop) => {
-                if let Some(prefix) = self.prefixes.get_mut(node) {
-                    prefix.last_overflow_ms = overflow;
-                    prefix.last_cardinality_drop_ms = drop;
-                }
-            }
-            Op::State(id, state) => {
-                if let Some(series) = self.series_mut(id) {
-                    let was_used = series.state.is_used;
-                    series.state = state;
-                    if was_used && !state.is_used { self.unused = self.unused.saturating_add(1); }
-                }
-            }
-            Op::Snapshot(id, before) => self.undo_series(id, Op::Snapshot(id, before)),
-            Op::Pushed(id, delta) => self.undo_series(id, Op::Pushed(id, delta)),
-            Op::Popped(id, point, histogram) => self.undo_series(id, Op::Popped(id, point, histogram)),
-            Op::Joined(id, index, value, buckets, delta) => self.undo_series(id, Op::Joined(id, index, value, buckets, delta)),
-            Op::Grown(id, points, histograms, bytes) => self.undo_series(id, Op::Grown(id, points, histograms, bytes)),
+            Op::Kept(node, len) => self.tables.forget(node, len),
+            Op::Marks(node, overflow, drop) => self.tables.set_marks(node, overflow, drop),
+            Op::State(id, state) => self.tables.set_state(id, state),
+            Op::Snapshot(id, before) => self.tables.revert(id, Op::Snapshot(id, before)),
+            Op::Pushed(id, delta) => self.tables.revert(id, Op::Pushed(id, delta)),
+            Op::Popped(id, point, histogram) => self.tables.revert(id, Op::Popped(id, point, histogram)),
+            Op::Joined(id, index, value, buckets, delta) => self.tables.revert(id, Op::Joined(id, index, value, buckets, delta)),
+            Op::Grown(id, points, histograms, bytes) => self.tables.revert(id, Op::Grown(id, points, histograms, bytes)),
         }
     }
 
-    fn undo_series(&mut self, id: SeriesId, op: Op) {
-        let series = match id { SeriesId::Exact(at) => self.exact.get_mut(at), SeriesId::Overflow(at) => self.overflow.get_mut(at) };
-        if let Some(series) = series { series.undo(&mut self.budget, op); }
-    }
-
     /// Lets the changes of a batch stand, tells the readers, and frees what it displaced.
-    fn commit(&mut self, log: Journal) {
+    fn commit(&mut self, log: Journal)
+        ensures { specs.ledger.Thins self.old self.new }
+    {
         for index in 0..log.len() {
             let Some(op) = log.get(index) else { break; };
             match op {
                 Op::Created(id) => {
                     self.touch(*id);
-                    if self.series_of(*id).map_or(false, |series| series.kind.is_cumulative()) { self.unearth(self.tag(*id)); }
+                    if self.tables.series_of(*id).map_or(false, |series| series.kind.is_cumulative()) { self.unearth(self.tables.tag(*id)); }
                 }
                 Op::State(id, _) | Op::Used(id) => self.touch(*id),
                 Op::Pushed(_, delta) | Op::Joined(_, _, _, _, delta) => self.publish(*delta),
@@ -525,16 +501,19 @@ impl HotRing {
         }
     }
 
-    fn publish(&mut self, delta: IngestDelta) { self.deltas.publish(delta); }
+    fn publish(&mut self, delta: IngestDelta)
+        ensures { specs.ledger.Still self.old self.new }
+    { self.deltas.publish(delta); }
 
-    fn touch(&mut self, id: SeriesId) {
-        let now_ms = self.now_ms;
-        if let Some(series) = self.series_mut(id) { series.seen_ms = now_ms; }
-        match id { SeriesId::Exact(at) => self.exact.touch(at), SeriesId::Overflow(at) => self.overflow.touch(at) }
-    }
+    fn touch(&mut self, id: SeriesId)
+        ensures { specs.ledger.Framed self.old self.new × specs.ledger.Alikes self.old.tables self.new.tables }
+    { self.tables.touch(id, self.now_ms); }
 
     /// Counts a sample that changed nothing.
-    fn refuse(&mut self, refusal: Refusal, summary: &mut CommitSummary) {
+    fn refuse(&mut self, refusal: Refusal, summary: &mut CommitSummary)
+        ensures { specs.ledger.Still self.old self.new }
+        ensures same { specs.story.Same summary.old summary.new }
+    {
         let (total, dropped) = match refusal {
             Refusal::Late => (&mut self.stats.late_dropped, &mut summary.dropped_late),
             Refusal::Range => (&mut self.stats.range_dropped, &mut summary.dropped_range),
@@ -549,17 +528,21 @@ impl HotRing {
     /// Applies one sample, or counts why not. An error refuses the whole batch.
     fn apply(&mut self, log: &mut Journal, source: &Source, sample: &SeriesGroup, point: SamplePoint<'_>, summary: &mut CommitSummary) -> Result<(), BackpressureReason>
         requires { specs.Permitted source.now.grant source.now.role sample.now.scope.text sample.now.name }
+        ensures { specs.ledger.Works self.old log.old.ops self.new log.new.ops }
+        ensures counted { result ≡ Ok tt → specs.story.Applies point self.old.tables self.new.tables summary.old summary.new }
     {
         let at = point.timestamp_ms();
-        if at > self.now_ms.saturating_add(self.limits.of.max_future_ms) {
+        if at > self.now_ms.saturating_add(self.tables.limits.of.max_future_ms) {
             count(&mut self.stats.future_dropped);
             summary.dropped_future = summary.dropped_future.saturating_add(1);
             return Ok(());
         }
-        if at.saturating_add(self.limits.of.window_ms) < self.now_ms { self.refuse(Refusal::Late, summary); return Ok(()); }
+        if at.saturating_add(self.tables.limits.of.window_ms) < self.now_ms { self.refuse(Refusal::Late, summary); return Ok(()); }
         let labels = Stamped { peer: sample.labels().pairs(), verified: source.metadata.pairs() };
         let mark = self.mark(log);
         let Some(kind) = StreamKind::of(point.value(), sample.kind()) else {
+            // An untyped group has nothing but end markers.
+            if !matches!(point.value(), SamplePointValue::EndOfSeries) { self.refuse(Refusal::Kind, summary); return Ok(()); }
             return match self.end(log, sample, point, &labels) {
                 Ok(true) => { summary.stored = summary.stored.saturating_add(1); Ok(()) }
                 Ok(false) => {
@@ -586,7 +569,10 @@ impl HotRing {
 
     /// Takes back a refused sample. Without memory the whole batch goes, and so it does if a Delta sample has no bytes
     /// now but could have them later.
-    fn give_up(&mut self, log: &mut Journal, mark: Mark, refusal: Refusal, is_delta: bool, summary: &mut CommitSummary) -> Result<(), BackpressureReason> {
+    fn give_up(&mut self, log: &mut Journal, mark: Mark, refusal: Refusal, is_delta: bool, summary: &mut CommitSummary) -> Result<(), BackpressureReason>
+        ensures { specs.ledger.Undoes mark.ops self.old log.old.ops self.new log.new.ops }
+        ensures same { specs.story.Same summary.old summary.new }
+    {
         self.undo(log, mark);
         match refusal {
             Refusal::Allocation => Err(BackpressureReason::AllocationFailed),
@@ -596,54 +582,46 @@ impl HotRing {
     }
 
     pub(crate) fn series_key(&self, id: SeriesId) -> Option<SeriesKey> {
-        let (slot, is_overflow) = match id { SeriesId::Exact(at) => (self.exact.key(at)?, false), SeriesId::Overflow(at) => (self.overflow.key(at)?, true) };
+        let (slot, is_overflow) = match id { SeriesId::Exact(at) => (self.tables.exact.key(at)?, false), SeriesId::Overflow(at) => (self.tables.overflow.key(at)?, true) };
         Some(SeriesKey { slot, ring: self.ring_tag(), is_overflow })
     }
 
     /// Gives `true` if an overflow series took the sample.
-    fn record(&mut self, log: &mut Journal, id: SeriesId, point: SamplePoint<'_>, kind: StreamKind) -> Result<bool, Refusal> {
+    fn record(&mut self, log: &mut Journal, id: SeriesId, point: SamplePoint<'_>, kind: StreamKind) -> Result<bool, Refusal>
+        ensures { specs.ledger.Works self.old log.old.ops self.new log.new.ops }
+        ensures counted {
+            (is_folded : _) → result ≡ Ok is_folded → (step : specs.story.Step) × specs.story.Takes step × (step.point ≡ point) × (step.forgotten ≡ self.old.forgotten_ms)
+            × (step.before ≡ self.old.tables) × (step.after ≡ self.new.tables) × (specs.story.is_over step.id ≡ is_folded)
+        }
+    {
         let start_ms = point.start_ms();
         let is_known = match (start_ms, self.forgotten_ms) {
             (None, _) => false,
             (Some(_), None) => true,
             (Some(start), Some(forgotten)) => start > forgotten,
         };
-        let is_new = is_known && self.tombstones.first(self.tag(id)).is_none();
+        let is_new = is_known && self.tombstones.first(self.tables.tag(id)).is_none();
         self.change(log, id, point, Change::Sample { kind, is_new })?;
         Ok(matches!(id, SeriesId::Overflow(_)))
     }
 
     /// Runs one change of a series with all that it needs, and moves the cursor on.
-    fn change(&mut self, log: &mut Journal, id: SeriesId, point: SamplePoint<'_>, change: Change) -> Result<(), Refusal> {
+    fn change(&mut self, log: &mut Journal, id: SeriesId, point: SamplePoint<'_>, change: Change) -> Result<(), Refusal>
+        ensures { specs.ledger.Framed self.old self.new × specs.ledger.Changes id change (specs.series.counted_point point) (specs.ledger.is_done result) self.old.tables self.new.tables log.old.ops log.new.ops }
+    {
         let key = self.series_key(id).ok_or(Refusal::Kind)?;
-        log.reserve(1)?;
-        let series = match id { SeriesId::Exact(at) => self.exact.get_mut(at), SeriesId::Overflow(at) => self.overflow.get_mut(at) };
-        let series = series.ok_or(Refusal::Kind)?;
-        log.note(Op::State(id, series.state));
-        series.batch = self.batch;
-        let mut store = Store {
-            limits: self.limits.of, budget: &mut self.budget, stats: &mut self.stats, log, id, key,
-            now_ms: self.now_ms, cursor: self.cursor, flushed: self.flushed, sealed: self.sealed,
-        };
-        let (at, start_ms) = (point.timestamp_ms(), point.start_ms());
-        match change {
-            Change::End => series.end(&mut store, at, start_ms)?,
-            Change::Sample { kind, .. } if series.kind != kind => return Err(Refusal::Kind),
-            Change::Sample { kind, is_new } if kind.is_cumulative() => series.observe(&mut store, at, start_ms, is_new, point.value())?,
-            Change::Sample { .. } => match point.value() {
-                SamplePointValue::Gauge(value) => series.set_gauge(&mut store, at, value)?,
-                value => series.add_delta(&mut store, at, value)?,
-            },
-        }
-        if !series.state.is_used { self.unused = self.unused.saturating_sub(1); }
-        series.state.is_used = true;
+        let moment = Moment { batch: self.batch, now_ms: self.now_ms, cursor: self.cursor, flushed: self.flushed, sealed: self.sealed };
+        self.tables.change(&mut self.stats, log, id, key, moment, point, change)?;
         self.cursor = self.cursor.saturating_add(1);
         Ok(())
     }
 
     /// Ends the series at once, and says whether there is one. One that was folded shares its series with others, which
     /// go on.
-    fn end(&mut self, log: &mut Journal, sample: &SeriesGroup, point: SamplePoint<'_>, labels: &Stamped<'_>) -> Result<bool, Refusal> {
+    fn end(&mut self, log: &mut Journal, sample: &SeriesGroup, point: SamplePoint<'_>, labels: &Stamped<'_>) -> Result<bool, Refusal>
+        ensures { specs.ledger.Works self.old log.old.ops self.new log.new.ops }
+        ensures calm { (is_ended : _) → result ≡ Ok is_ended → specs.ledger.Calm self.old.tables self.new.tables }
+    {
         let expected = StreamKind::from_series_kind(sample.kind());
         let mut is_ended = false;
         let mut refused = None;
@@ -666,7 +644,7 @@ impl HotRing {
             let Some(id) = self.find(&identity) else { continue; };
             // Keep ended identities addressable. Repeated markers therefore
             // count as a handled marker and cannot inflate unmatched_ends.
-            if self.series_of(id).map_or(false, |series| series.over_ms().is_some()) { is_ended = true; continue; }
+            if self.tables.series_of(id).map_or(false, |series| series.over_ms().is_some()) { is_ended = true; continue; }
             let mark = self.mark(log);
             match self.change(log, id, point, Change::End) {
                 Ok(()) => is_ended = true,
@@ -678,7 +656,9 @@ impl HotRing {
     }
 
     /// Forgets that a series was evicted, since it is here again.
-    fn unearth(&mut self, tag: u64) {
+    fn unearth(&mut self, tag: u64)
+        ensures { specs.ledger.Still self.old self.new }
+    {
         for _ in 0..self.tombstones.len() {
             let Some(tombstone) = self.tombstones.first(tag) else { return; };
             self.tombstones.remove(tombstone);
@@ -686,8 +666,10 @@ impl HotRing {
     }
 
     #[cold]
-    pub(crate) fn evict(&mut self, id: SeriesId) {
-        let tag = self.tag(id);
+    pub(crate) fn evict(&mut self, id: SeriesId)
+        ensures { specs.ledger.Thins self.old self.new }
+    {
+        let tag = self.tables.tag(id);
         let key = self.series_key(id);
         let Some(series) = self.remove(id) else { return; };
         if !series.state.is_used && series.state.last.is_none() { return; }
@@ -701,7 +683,10 @@ impl HotRing {
     }
 
     /// If the oldest tombstone has to make room, streams from before it count as seen, so none is ever counted twice.
-    fn bury(&mut self, tag: u64, last_ms: u64) {
+    fn bury(&mut self, tag: u64, last_ms: u64)
+        ensures { specs.ledger.Still self.old self.new }
+        ensures remembered { specs.story.Buries last_ms self.old self.new }
+    {
         if self.tombstones.is_full() {
             let oldest = match self.tombstones.oldest() { Some(oldest) => self.tombstones.remove(oldest), None => None };
             if let Some(oldest) = oldest { self.set_forgotten_ms(oldest.last_ms); }
@@ -711,7 +696,11 @@ impl HotRing {
 
     /// Says that streams which started up to this time may have been counted already, as after a restart. Without a
     /// baseline of their own, their first sample then adds nothing. It never goes back.
-    pub fn set_forgotten_ms(&mut self, unix_ms: u64) { self.forgotten_ms = Some(self.forgotten_ms.unwrap_or(0).max(unix_ms)); }
+    pub fn set_forgotten_ms(&mut self, unix_ms: u64)
+        ensures { specs.ledger.Still self.old self.new }
+        ensures covered { specs.story.Covers self.new.forgotten_ms unix_ms × ((time : _) → specs.story.Covers self.old.forgotten_ms time → specs.story.Covers self.new.forgotten_ms time) }
+        ensures tombstones { self.new.tombstones ≡ self.old.tombstones }
+    { self.forgotten_ms = Some(self.forgotten_ms.unwrap_or(0).max(unix_ms)); }
 
     /// Restores what a cumulative counter last was before a restart, so that its next sample adds only the difference.
     /// `last_ms` is the time of that value. A sample from before it, such as of a batch that comes again, is refused as late.
@@ -728,7 +717,7 @@ impl HotRing {
         let mark = self.mark(&log);
         match self.place(&mut log, &identity) {
             Ok(id) => {
-                if let Some(series) = self.series_mut(id) { series.state.start_ms = start_ms; series.state.last_ms = Some(last_ms); series.state.last = Some(last_val); }
+                self.tables.set_baseline(id, start_ms, last_ms, last_val);
                 self.commit(log);
                 Ok(())
             }

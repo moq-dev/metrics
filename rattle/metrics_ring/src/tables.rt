@@ -1,0 +1,460 @@
+//! The tables that share the byte budget: series, prefixes and events, with all that their limits count.
+//!
+//! Only the functions here change them, so what the ring says of its bytes and limits holds between any two of their
+//! calls. Each one checks its limit itself and refuses what is over it, whatever its caller looked at before.
+
+use std::marker::Model;
+use metrics_wire::model::{CounterValue, SamplePoint, SamplePointValue};
+use crate::error::Refusal;
+use crate::identity::{Fold, SeriesClass, Stamped};
+use crate::journal::{Journal, Op};
+use crate::key::SeriesKey;
+use crate::limits::{Budget, Limits, Stats};
+use crate::prefix::{kept_bytes, later, text_bytes, EventSlot, Prefix, PrefixSlot, Scopes, StoredEvents};
+use crate::seed::SeededState;
+use crate::series::{ExactSeries, OverflowSeries, Series, SeriesId, State, Store, StreamKind};
+use crate::slab::{Slab, Slot};
+use crate::table::StoredEvent;
+
+#[derive(Drop)]
+pub struct Tables {
+    pub(crate) limits: Limits,
+    pub(crate) budget: Budget,
+    pub(crate) exact: Slab<ExactSeries, Series>,
+    /// Reserved catch-alls and the pool for label detail. Each part is counted, so neither takes the other's slots.
+    pub(crate) overflow: Slab<OverflowSeries, Series>,
+    /// Overflow series that take slots of the pool.
+    pub(crate) detail: u32,
+    /// Series that never had a sample. Readers don't see them.
+    pub(crate) unused: u32,
+    pub(crate) prefixes: Slab<Scopes, Prefix>,
+    pub(crate) root: PrefixSlot,
+    pub(crate) events: Slab<StoredEvents, StoredEvent>,
+    ghost booked: { specs.tables.Booked budget exact overflow prefixes events },
+    ghost counted: { specs.tables.Counted exact overflow prefixes events },
+    ghost capped: { budget.max ≡ limits.of.max_bytes },
+    ghost limited: { specs.tables.Limited limits exact overflow detail prefixes events },
+}
+
+/// What a point does to its series.
+#[derive(Copy, Clone, Drop)]
+pub enum Change {
+    /// `is_new` says that no earlier part of a cumulative stream was ever counted here.
+    Sample { kind: StreamKind, is_new: bool },
+    End,
+}
+
+/// The time and the cursors that a change of a series goes by.
+#[derive(Copy, Clone, Drop)]
+pub struct Moment {
+    pub batch: u64,
+    pub now_ms: u64,
+    pub cursor: u64,
+    pub flushed: u64,
+    pub sealed: u64,
+}
+
+// What a prefix lists and counts. Each gives the neighbor in its list.
+
+fn list_exact(prefixes: &mut Slab<Scopes, Prefix>, node: PrefixSlot, at: Slot<ExactSeries>) -> Option<Slot<ExactSeries>>
+    ensures { specs.slab.Swaps specs.tables.ListsExact node.index prefixes.old prefixes.new }
+{
+    let prefix = prefixes.get_mut(node)?;
+    prefix.series = prefix.series.saturating_add(1);
+    prefix.first_series.replace(at)
+}
+
+fn unlist_exact(prefixes: &mut Slab<Scopes, Prefix>, node: PrefixSlot, at: Slot<ExactSeries>, next: Option<Slot<ExactSeries>>)
+    ensures { specs.slab.Swaps specs.tables.UnlistsExact node.index prefixes.old prefixes.new }
+{
+    let Some(prefix) = prefixes.get_mut(node) else { return; };
+    prefix.series = prefix.series.saturating_sub(1);
+    if prefix.first_series == Some(at) { prefix.first_series = next; }
+}
+
+fn list_overflow(prefixes: &mut Slab<Scopes, Prefix>, node: PrefixSlot, at: Slot<OverflowSeries>, is_floor: bool) -> Option<Slot<OverflowSeries>>
+    ensures { specs.slab.Swaps (specs.tables.ListsOverflow is_floor) node.index prefixes.old prefixes.new }
+{
+    let prefix = prefixes.get_mut(node)?;
+    if is_floor { prefix.floors = prefix.floors.saturating_add(1); } else { prefix.detail = prefix.detail.saturating_add(1); }
+    prefix.first_overflow.replace(at)
+}
+
+fn unlist_overflow(prefixes: &mut Slab<Scopes, Prefix>, node: PrefixSlot, at: Slot<OverflowSeries>, next: Option<Slot<OverflowSeries>>, is_floor: bool)
+    ensures { specs.slab.Swaps (specs.tables.UnlistsOverflow is_floor) node.index prefixes.old prefixes.new }
+{
+    let Some(prefix) = prefixes.get_mut(node) else { return; };
+    if is_floor { prefix.floors = prefix.floors.saturating_sub(1); } else { prefix.detail = prefix.detail.saturating_sub(1); }
+    if prefix.first_overflow == Some(at) { prefix.first_overflow = next; }
+}
+
+fn list_child(prefixes: &mut Slab<Scopes, Prefix>, node: PrefixSlot, at: PrefixSlot) -> Option<PrefixSlot>
+    ensures { specs.slab.Swaps specs.tables.ListsChild node.index prefixes.old prefixes.new }
+{
+    let prefix = prefixes.get_mut(node)?;
+    prefix.children = prefix.children.saturating_add(1);
+    prefix.first_child.replace(at)
+}
+
+fn unlist_child(prefixes: &mut Slab<Scopes, Prefix>, node: PrefixSlot, at: PrefixSlot, next: Option<PrefixSlot>, overflow_ms: Option<u64>, drop_ms: Option<u64>)
+    ensures { specs.slab.Swaps specs.tables.UnlistsChild node.index prefixes.old prefixes.new }
+{
+    let Some(prefix) = prefixes.get_mut(node) else { return; };
+    prefix.children = prefix.children.saturating_sub(1);
+    if prefix.first_child == Some(at) { prefix.first_child = next; }
+    prefix.last_overflow_ms = later(prefix.last_overflow_ms, overflow_ms);
+    prefix.last_cardinality_drop_ms = later(prefix.last_cardinality_drop_ms, drop_ms);
+}
+
+fn list_event(prefixes: &mut Slab<Scopes, Prefix>, node: PrefixSlot, at: EventSlot, bytes: u64) -> Option<EventSlot>
+    ensures { specs.slab.Swaps specs.tables.ListsEvent node.index prefixes.old prefixes.new }
+{
+    let prefix = prefixes.get_mut(node)?;
+    prefix.events = prefix.events.saturating_add(1);
+    prefix.event_bytes = prefix.event_bytes.saturating_add(bytes);
+    if prefix.first_event.is_none() { prefix.first_event = Some(at); }
+    prefix.last_event.replace(at)
+}
+
+fn unlist_event(prefixes: &mut Slab<Scopes, Prefix>, node: PrefixSlot, at: EventSlot, previous: Option<EventSlot>, next: Option<EventSlot>, bytes: u64)
+    ensures { specs.slab.Swaps specs.tables.UnlistsEvent node.index prefixes.old prefixes.new }
+{
+    let Some(prefix) = prefixes.get_mut(node) else { return; };
+    if prefix.first_event == Some(at) { prefix.first_event = next; }
+    if prefix.last_event == Some(at) { prefix.last_event = previous; }
+    prefix.events = prefix.events.saturating_sub(1);
+    prefix.event_bytes = prefix.event_bytes.saturating_sub(bytes);
+}
+
+fn set_held(prefixes: &mut Slab<Scopes, Prefix>, node: PrefixSlot, held: u32)
+    ensures { specs.slab.Swaps specs.tables.Stays node.index prefixes.old prefixes.new }
+{ if let Some(prefix) = prefixes.get_mut(node) { prefix.held = held; } }
+
+fn set_marks(prefixes: &mut Slab<Scopes, Prefix>, node: PrefixSlot, overflow_ms: Option<u64>, drop_ms: Option<u64>)
+    ensures { specs.slab.Swaps specs.tables.Stays node.index prefixes.old prefixes.new }
+{ if let Some(prefix) = prefixes.get_mut(node) { prefix.last_overflow_ms = overflow_ms; prefix.last_cardinality_drop_ms = drop_ms; } }
+
+/// `true` if the prefix has room for label values that it hadn't.
+fn start_values(prefixes: &mut Slab<Scopes, Prefix>, node: PrefixSlot) -> Result<bool, Refusal>
+    ensures { specs.slab.Swaps (λ old new. cond (specs.tables.is_ok result) (specs.tables.Remembers old new) (specs.tables.Stays old new)) node.index prefixes.old prefixes.new }
+{
+    let Some(prefix) = prefixes.get_mut(node) else { return Ok(false); };
+    if prefix.has_kept() { return Ok(false); }
+    prefix.remember()?;
+    Ok(true)
+}
+
+/// `true` if the room for label values went.
+fn forget_values(prefixes: &mut Slab<Scopes, Prefix>, node: PrefixSlot, len: usize) -> bool
+    ensures { specs.slab.Swaps (λ old new. cond result (specs.tables.Forgets old new) (specs.tables.Stays old new)) node.index prefixes.old prefixes.new }
+    ensures there { result ≡ true → specs.slab.at prefixes.old.entries node.index ≢ None }
+{ match prefixes.get_mut(node) { Some(prefix) => prefix.forget(len), None => false } }
+
+fn plan_at(prefixes: &mut Slab<Scopes, Prefix>, node: PrefixSlot, seeds: &SeededState, labels: &Stamped<'_>, max_values: u32) -> Result<Vec<Fold>, Refusal>
+    ensures { specs.slab.Swaps specs.tables.Stays node.index prefixes.old prefixes.new }
+{ match prefixes.get_mut(node) { Some(prefix) => prefix.plan(seeds, labels, max_values), None => Err(Refusal::Cardinality) } }
+
+// One series, in either slab. The budget pays for what it gets.
+
+/// `true` if it had no sample yet.
+fn change_at<K>(slab: &mut Slab<K, Series>, at: Slot<K>, store: &mut Store<'_>, batch: u64, point: SamplePoint<'_>, change: Change) -> Result<bool, Refusal>
+    requires { specs.slab.total specs.series.charged slab.old.entries ≤ store.old.budget.old.used }
+    ensures { specs.tables.Reworks store.old.limits.max_points_per_series store.old.budget.old store.new.budget.old slab.old slab.new }
+    ensures store { specs.series.SameStore store.old store.new }
+    ensures alters { specs.ledger.AltersAt at.index store.old.id change (specs.series.counted_point point) (specs.ledger.is_ok result) slab.old slab.new store.old.log.old.ops store.new.log.old.ops }
+{
+    store.log.reserve(1)?;
+    let series = slab.get_mut(at).ok_or(Refusal::Kind)?;
+    let was_used = series.state.is_used;
+    if !store.log.note(Op::State(store.id, series.state)) { return Err(Refusal::Allocation); }
+    series.batch = batch;
+    series.take(store, point, change)?;
+    Ok(!was_used)
+}
+
+/// `true` if it had a sample, and now it has none.
+fn set_state_at<K>(slab: &mut Slab<K, Series>, at: Slot<K>, state: State) -> bool
+    ensures slots { specs.ledger.Restores at.index state slab.old slab.new }
+    ensures { (most : _) → (budget : _) → specs.tables.Reworks most budget budget slab.old slab.new }
+{
+    let Some(series) = slab.get_mut(at) else { return false; };
+    let was_used = series.state.is_used;
+    series.state = state;
+    was_used && !state.is_used
+}
+
+fn revert_at<K>(slab: &mut Slab<K, Series>, at: Slot<K>, budget: &mut Budget, op: Op)
+    ensures slots { specs.series.Neutral op → (i : ℕ) → specs.ledger.Alike (specs.slab.at slab.old.entries i) (specs.slab.at slab.new.entries i) }
+    requires { specs.slab.total specs.series.charged slab.old.entries ≤ budget.old.used }
+    ensures { (most : _) → specs.tables.Reworks most budget.old budget.new slab.old slab.new }
+{ if let Some(series) = slab.get_mut(at) { series.undo(budget, op); } }
+
+fn touch_at<K>(slab: &mut Slab<K, Series>, at: Slot<K>, now_ms: u64)
+    ensures slots { (i : ℕ) → specs.ledger.Alike (specs.slab.at slab.old.entries i) (specs.slab.at slab.new.entries i) }
+    ensures { (most : _) → (budget : _) → specs.tables.Reworks most budget budget slab.old slab.new }
+{
+    if let Some(series) = slab.get_mut(at) { series.seen_ms = now_ms; }
+    slab.touch(at);
+}
+
+fn set_baseline_at<K>(slab: &mut Slab<K, Series>, at: Slot<K>, start_ms: Option<u64>, last_ms: u64, last: CounterValue)
+    ensures slots { (i : ℕ) → specs.ledger.Level (specs.slab.at slab.old.entries i) (specs.slab.at slab.new.entries i) }
+    ensures { (most : _) → (budget : _) → specs.tables.Reworks most budget budget slab.old slab.new }
+{ if let Some(series) = slab.get_mut(at) { series.state.start_ms = start_ms; series.state.last_ms = Some(last_ms); series.state.last = Some(last); } }
+
+impl Tables {
+    /// All tables without a series, and the empty prefix. What the budget has by now was charged for them for good.
+    pub fn new(limits: Limits, budget: Budget) -> Option<Tables>
+        requires { budget.max ≡ limits.of.max_bytes }
+        ensures { (tables : _) → result ≡ Some tables → (tables.limits ≡ limits) × (tables.exact.entries ≡ []) × (tables.overflow.entries ≡ []) }
+    {
+        let of = limits.of;
+        let mut budget = budget;
+        budget.settle();
+        let mut prefixes = Slab::new(of.max_prefixes)?;
+        let root = prefixes.insert(0, Prefix::new(None, "")?)?;
+        Some(Tables {
+            limits, budget, exact: Slab::new(of.max_series)?, overflow: Slab::new(limits.overflow_slots())?, detail: 0, unused: 0,
+            prefixes, root, events: Slab::new(of.max_events)?,
+        })
+    }
+
+    pub fn series_of(&self, id: SeriesId) -> Option<&Series> {
+        match id { SeriesId::Exact(at) => self.exact.get(at), SeriesId::Overflow(at) => self.overflow.get(at) }
+    }
+
+    pub fn tag(&self, id: SeriesId) -> u64 {
+        match id { SeriesId::Exact(at) => self.exact.tag(at), SeriesId::Overflow(at) => self.overflow.tag(at) }.unwrap_or(0)
+    }
+
+    /// Puts a series in its slab and in the list of its prefix, and charges its bytes. If a limit has no room for it, the
+    /// caller has it back.
+    pub fn link(&mut self, tag: u64, series: Series) -> Result<SeriesId, Option<Series>>
+        ensures { elim result [ Ok id ↦ (now : _) × (now ≡ series) × specs.ledger.Sets id (Some now) self.old self.new | Err _ ↦ specs.ledger.Aside self.old self.new ] }
+    {
+        let most = self.limits.of.max_points_per_series as usize;
+        if series.points.capacity() > most || series.histograms.capacity() > most { return Err(Some(series)); }
+        if series.class == SeriesClass::Exact { Ok(SeriesId::Exact(self.link_exact(tag, series)?)) }
+        else { Ok(SeriesId::Overflow(self.link_overflow(tag, series)?)) }
+    }
+
+    fn link_exact(&mut self, tag: u64, series: Series) -> Result<Slot<ExactSeries>, Option<Series>>
+        requires { specs.tables.Held self.old.limits.of.max_points_per_series series }
+        ensures sets { elim result [ Ok at ↦ specs.ledger.Sets (types.series-SeriesId.Exact at) (Some series) self.old self.new | Err _ ↦ specs.ledger.Aside self.old self.new ] }
+    {
+        let node = series.node;
+        let bytes = series.charged();
+        let has_room = match self.prefixes.get(node) { Some(prefix) => prefix.series < self.limits.of.max_series_per_scope, None => false };
+        if !has_room || bytes == u64::MAX || self.budget.left() < bytes || self.exact.is_full() { return Err(Some(series)); }
+        let at = self.exact.insert(tag, series).ok_or(None)?;
+        self.budget.charge(bytes);
+        let next = list_exact(&mut self.prefixes, node, at);
+        self.exact.join(None, at, next);
+        self.unused = self.unused.saturating_add(1);
+        Ok(at)
+    }
+
+    fn link_overflow(&mut self, tag: u64, series: Series) -> Result<Slot<OverflowSeries>, Option<Series>>
+        requires { specs.tables.Held self.old.limits.of.max_points_per_series series }
+        ensures sets { elim result [ Ok at ↦ specs.ledger.Sets (types.series-SeriesId.Overflow at) (Some series) self.old self.new | Err _ ↦ specs.ledger.Aside self.old self.new ] }
+    {
+        let node = series.node;
+        let bytes = series.charged();
+        let is_floor = series.is_floor;
+        let of = self.limits.of;
+        let has_room = match self.prefixes.get(node) {
+            Some(prefix) => if is_floor { prefix.floors < of.max_overflow_names } else { prefix.detail < of.max_prefix_detail && self.detail < of.max_detail_series },
+            None => false,
+        };
+        if !has_room || bytes == u64::MAX || self.budget.left() < bytes || self.overflow.is_full() { return Err(Some(series)); }
+        let at = self.overflow.insert(tag, series).ok_or(None)?;
+        self.budget.charge(bytes);
+        let next = list_overflow(&mut self.prefixes, node, at, is_floor);
+        if !is_floor { self.detail = self.detail.saturating_add(1); }
+        self.overflow.join(None, at, next);
+        self.unused = self.unused.saturating_add(1);
+        Ok(at)
+    }
+
+    /// Takes a series out of its slab and its prefix, and refunds its bytes. Its symbols are the caller's.
+    pub fn unlink(&mut self, id: SeriesId) -> Option<Series>
+        ensures { specs.ledger.Sets id None self.old self.new }
+    {
+        let series = match id { SeriesId::Exact(at) => self.unlink_exact(at)?, SeriesId::Overflow(at) => self.unlink_overflow(at)? };
+        if !series.state.is_used { self.unused = self.unused.saturating_sub(1); }
+        // The empty prefix always stays, so nothing else would free what it remembers.
+        if self.prefixes.get(series.node).map_or(false, |prefix| !prefix.has_overflow()) { self.forget(series.node, 0); }
+        Some(series)
+    }
+
+    fn unlink_exact(&mut self, at: Slot<ExactSeries>) -> Option<Series>
+        ensures { specs.ledger.Sets (types.series-SeriesId.Exact at) None self.old self.new }
+    {
+        let (_, next) = self.exact.part(at);
+        let series = self.exact.remove(at)?;
+        self.budget.refund(series.charged());
+        unlist_exact(&mut self.prefixes, series.node, at, next);
+        Some(series)
+    }
+
+    fn unlink_overflow(&mut self, at: Slot<OverflowSeries>) -> Option<Series>
+        ensures { specs.ledger.Sets (types.series-SeriesId.Overflow at) None self.old self.new }
+    {
+        let (_, next) = self.overflow.part(at);
+        let series = self.overflow.remove(at)?;
+        self.budget.refund(series.charged());
+        if !series.is_floor { self.detail = self.detail.saturating_sub(1); }
+        unlist_overflow(&mut self.prefixes, series.node, at, next, series.is_floor);
+        Some(series)
+    }
+
+    /// Whether the prefix can have one more below it.
+    pub fn has_child_left(&self, parent: PrefixSlot) -> bool
+        ensures {
+            result ≡ true → (above : types.prefix-Prefix) × (specs.slab.at self.now.prefixes.entries parent.index ≡ Some above)
+              × (above.children < self.now.limits.of.max_children_per_prefix)
+        }
+    {
+        let of = self.limits.of;
+        let Some(prefix) = self.prefixes.get(parent) else { return false; };
+        prefix.children < of.max_children_per_prefix && (parent != self.root || prefix.children < of.max_tenants)
+    }
+
+    pub fn add_prefix(&mut self, tag: u64, parent: PrefixSlot, text: &str) -> Result<PrefixSlot, Refusal>
+        ensures { specs.ledger.Aside self.old self.new }
+    {
+        if !self.has_child_left(parent) || self.prefixes.is_full() { return Err(Refusal::Cardinality); }
+        let bytes = text_bytes(text);
+        if self.budget.left() < bytes { return Err(self.full(bytes)); }
+        let made = Prefix::new(Some(parent), text).ok_or(Refusal::Allocation)?;
+        let made = self.prefixes.insert(tag, made).ok_or(Refusal::Allocation)?;
+        self.budget.charge(bytes);
+        let next = list_child(&mut self.prefixes, parent, made);
+        self.prefixes.join(None, made, next);
+        Ok(made)
+    }
+
+    /// Why the budget has no room for these bytes.
+    pub fn full(&self, bytes: u64) -> Refusal { if self.budget.could_hold(bytes) { Refusal::Memory } else { Refusal::TooLarge } }
+
+    /// Frees a prefix that nothing uses, and gives the shorter one, which takes over its watermarks.
+    pub fn drop_prefix(&mut self, at: PrefixSlot) -> Option<PrefixSlot>
+        ensures { specs.ledger.Aside self.old self.new }
+    {
+        if at == self.root || !self.prefixes.get(at)?.is_unused() { return None; }
+        let (_, next) = self.prefixes.part(at);
+        let prefix = self.prefixes.remove(at)?;
+        self.budget.refund(prefix.charged());
+        let up = prefix.parent?;
+        unlist_child(&mut self.prefixes, up, at, next, prefix.last_overflow_ms, prefix.last_cardinality_drop_ms);
+        Some(up)
+    }
+
+    fn held(&self, node: PrefixSlot) -> u32 { self.prefixes.get(node).map_or(0, |prefix| prefix.held) }
+    pub fn hold(&mut self, node: PrefixSlot)
+        ensures { specs.ledger.Aside self.old self.new }
+    { let held = self.held(node); set_held(&mut self.prefixes, node, held.saturating_add(1)); }
+    pub fn let_go(&mut self, node: PrefixSlot)
+        ensures { specs.ledger.Aside self.old self.new }
+    { let held = self.held(node); set_held(&mut self.prefixes, node, held.saturating_sub(1)); }
+
+    /// Sets when a sample was last folded and dropped at a prefix.
+    pub fn set_marks(&mut self, node: PrefixSlot, overflow_ms: Option<u64>, drop_ms: Option<u64>)
+        ensures { specs.ledger.Aside self.old self.new }
+    { set_marks(&mut self.prefixes, node, overflow_ms, drop_ms); }
+
+    /// Makes sure that a prefix can remember label values, and gives how many it does. Nothing if there are no bytes.
+    pub fn remember(&mut self, node: PrefixSlot) -> Result<Option<usize>, Refusal>
+        ensures { specs.ledger.Aside self.old self.new }
+    {
+        let Some(prefix) = self.prefixes.get(node) else { return Ok(None); };
+        if prefix.has_kept() { return Ok(Some(prefix.kept_len())); }
+        if self.budget.left() < kept_bytes() { return Ok(None); }
+        if start_values(&mut self.prefixes, node)? { self.budget.charge(kept_bytes()); }
+        Ok(Some(0))
+    }
+
+    /// Goes back to the first label values of a prefix.
+    pub fn forget(&mut self, node: PrefixSlot, len: usize)
+        ensures { specs.ledger.Aside self.old self.new }
+    { if forget_values(&mut self.prefixes, node, len) { self.budget.refund(kept_bytes()); } }
+
+    pub fn plan(&mut self, node: PrefixSlot, seeds: &SeededState, labels: &Stamped<'_>) -> Result<Vec<Fold>, Refusal>
+        ensures { specs.ledger.Aside self.old self.new }
+    {
+        let max_values = self.limits.of.max_label_values;
+        plan_at(&mut self.prefixes, node, seeds, labels, max_values)
+    }
+
+    /// Runs one change of a series with all that it needs.
+    pub fn change(&mut self, stats: &mut Stats, log: &mut Journal, id: SeriesId, key: SeriesKey, moment: Moment, point: SamplePoint<'_>, change: Change) -> Result<(), Refusal>
+        ensures { specs.ledger.Changes id change (specs.series.counted_point point) (specs.ledger.is_done result) self.old self.new log.old.ops log.new.ops }
+    {
+        let mut store = Store {
+            limits: self.limits.of, budget: &mut self.budget, stats, log, id, key,
+            now_ms: moment.now_ms, cursor: moment.cursor, flushed: moment.flushed, sealed: moment.sealed,
+        };
+        let is_first = match id {
+            SeriesId::Exact(at) => change_at(&mut self.exact, at, &mut store, moment.batch, point, change),
+            SeriesId::Overflow(at) => change_at(&mut self.overflow, at, &mut store, moment.batch, point, change),
+        };
+        if is_first? { self.unused = self.unused.saturating_sub(1); }
+        Ok(())
+    }
+
+    /// Puts back the numbers that a series had.
+    pub fn set_state(&mut self, id: SeriesId, state: State)
+        ensures { specs.ledger.Reverses (types.journal-Op.State id state) self.old self.new }
+    {
+        let is_unused = match id { SeriesId::Exact(at) => set_state_at(&mut self.exact, at, state), SeriesId::Overflow(at) => set_state_at(&mut self.overflow, at, state) };
+        if is_unused { self.unused = self.unused.saturating_add(1); }
+    }
+
+    /// Takes back one change of the points of a series.
+    pub fn revert(&mut self, id: SeriesId, op: Op)
+        ensures { specs.series.Neutral op → specs.ledger.Alikes self.old self.new }
+    {
+        match id { SeriesId::Exact(at) => revert_at(&mut self.exact, at, &mut self.budget, op), SeriesId::Overflow(at) => revert_at(&mut self.overflow, at, &mut self.budget, op) }
+    }
+
+    /// Notes that a series is in use.
+    pub fn touch(&mut self, id: SeriesId, now_ms: u64)
+        ensures { specs.ledger.Alikes self.old self.new }
+    {
+        match id { SeriesId::Exact(at) => touch_at(&mut self.exact, at, now_ms), SeriesId::Overflow(at) => touch_at(&mut self.overflow, at, now_ms) }
+    }
+
+    /// Restores what a cumulative counter last was. Its total stays.
+    pub fn set_baseline(&mut self, id: SeriesId, start_ms: Option<u64>, last_ms: u64, last: CounterValue)
+        ensures { specs.ledger.Levels self.old self.new }
+    {
+        match id {
+            SeriesId::Exact(at) => set_baseline_at(&mut self.exact, at, start_ms, last_ms, last),
+            SeriesId::Overflow(at) => set_baseline_at(&mut self.overflow, at, start_ms, last_ms, last),
+        }
+    }
+
+    /// Stores an event as the newest of its prefix, if there is room.
+    pub fn add_event(&mut self, tag: u64, stored: StoredEvent) -> Option<EventSlot>
+        ensures { specs.ledger.Aside self.old self.new }
+    {
+        let node = stored.node;
+        let bytes = stored.bytes;
+        if self.prefixes.get(node)?.events >= self.limits.of.max_events_per_scope || self.budget.left() < bytes { return None; }
+        let index = self.events.insert(tag, stored)?;
+        self.budget.charge(bytes);
+        let last = list_event(&mut self.prefixes, node, index, bytes);
+        self.events.join(last, index, None);
+        Some(index)
+    }
+
+    pub fn remove_event(&mut self, index: EventSlot) -> Option<StoredEvent>
+        ensures { specs.ledger.Aside self.old self.new }
+    {
+        let (previous, next) = self.events.part(index);
+        let stored = self.events.remove(index)?;
+        self.budget.refund(stored.bytes);
+        unlist_event(&mut self.prefixes, stored.node, index, previous, next, stored.bytes);
+        Some(stored)
+    }
+}

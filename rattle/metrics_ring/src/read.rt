@@ -47,11 +47,13 @@ impl HotRing {
     }
 
     /// What is charged against `max_bytes`: every table, and an upper bound of the heap of what is in them.
-    pub fn memory_bytes(&self) -> u64 { self.budget.used() }
+    pub fn memory_bytes(&self) -> u64
+        ensures { (result ≡ self.now.tables.budget.used) × (result ≤ self.now.tables.limits.of.max_bytes) }
+    { self.tables.budget.used() }
     /// The series that had a sample.
-    pub fn series_count(&self) -> u32 { self.exact.len().saturating_add(self.overflow.len()).saturating_sub(self.unused) }
+    pub fn series_count(&self) -> u32 { self.tables.exact.len().saturating_add(self.tables.overflow.len()).saturating_sub(self.tables.unused) }
     /// The prefixes of all scopes, with the empty one.
-    pub fn prefix_count(&self) -> u32 { self.prefixes.len() }
+    pub fn prefix_count(&self) -> u32 { self.tables.prefixes.len() }
     /// Tells this ring from any other, such as the one before a restart, whose cursors were others. It is never 0.
     pub fn ring_epoch(&self) -> u128 { self.ring_epoch }
 
@@ -72,20 +74,20 @@ impl HotRing {
             None => 0,
         };
         let is_overflow = key.map_or(false, |key| key.is_overflow);
-        if !is_overflow { if let Some(at) = next_used(&self.exact, start) { return self.exact_key(at); } }
-        self.overflow_key(next_used(&self.overflow, if is_overflow { start } else { 0 })?)
+        if !is_overflow { if let Some(at) = next_used(&self.tables.exact, start) { return self.exact_key(at); } }
+        self.overflow_key(next_used(&self.tables.overflow, if is_overflow { start } else { 0 })?)
     }
 
     fn resolve(&self, key: SeriesKey) -> Option<SeriesId> {
         if key.ring != self.ring_tag() { return None; }
-        Some(if key.is_overflow { SeriesId::Overflow(self.overflow.resolve(key.slot)?) } else { SeriesId::Exact(self.exact.resolve(key.slot)?) })
+        Some(if key.is_overflow { SeriesId::Overflow(self.tables.overflow.resolve(key.slot)?) } else { SeriesId::Exact(self.tables.exact.resolve(key.slot)?) })
     }
 
     /// The series, for other crates of Rattle.
-    pub fn series(&self, key: SeriesKey) -> Option<&Series> { self.series_of(self.resolve(key)?) }
+    pub fn series(&self, key: SeriesKey) -> Option<&Series> { self.tables.series_of(self.resolve(key)?) }
 
     /// The scope, which for an overflow series is the prefix that it is for, and empty for that of all scopes.
-    pub fn series_scope(&self, key: SeriesKey) -> Option<&str> { Some(self.prefixes.get(self.series(key)?.node)?.scope.as_str()) }
+    pub fn series_scope(&self, key: SeriesKey) -> Option<&str> { Some(self.tables.prefixes.get(self.series(key)?.node)?.scope.as_str()) }
     pub fn series_prefix(&self, key: SeriesKey) -> Option<PrefixKey> { self.prefix_key(self.series(key)?.node) }
     /// Whether the series has samples of one stream or adds up many, and what of their labels is left.
     pub fn series_class(&self, key: SeriesKey) -> Option<SeriesClass> { Some(self.series(key)?.class) }
@@ -111,24 +113,24 @@ impl HotRing {
     pub fn series_label_folded(&self, key: SeriesKey, label: u32) -> Option<bool> { Some(self.series_label(key, label)?.value == LabelValue::Folded) }
     pub fn series_point_count(&self, key: SeriesKey) -> Option<u32> { Some(length(self.series(key)?.points.len())) }
 
-    fn prefix_key(&self, at: PrefixSlot) -> Option<PrefixKey> { Some(PrefixKey { slot: self.prefixes.key(at)?, ring: self.ring_tag() }) }
+    fn prefix_key(&self, at: PrefixSlot) -> Option<PrefixKey> { Some(PrefixKey { slot: self.tables.prefixes.key(at)?, ring: self.ring_tag() }) }
 
     fn prefix_slot(&self, key: PrefixKey) -> Option<PrefixSlot> {
         if key.ring != self.ring_tag() { return None; }
-        self.prefixes.resolve(key.slot)
+        self.tables.prefixes.resolve(key.slot)
     }
 
-    fn prefix_of(&self, key: PrefixKey) -> Option<&Prefix> { self.prefixes.get(self.prefix_slot(key)?) }
+    fn prefix_of(&self, key: PrefixKey) -> Option<&Prefix> { self.tables.prefixes.get(self.prefix_slot(key)?) }
 
     /// The prefix that every scope is below. It has the overflow of those that no other prefix has room for.
-    pub fn root_prefix(&self) -> Option<PrefixKey> { self.prefix_key(self.root) }
+    pub fn root_prefix(&self) -> Option<PrefixKey> { self.prefix_key(self.tables.root) }
 
     /// The prefix of this very scope, if anything is at or below it.
     pub fn find_prefix(&self, scope: &str) -> Option<PrefixKey> { self.prefix_key(self.find_scope(scope)?) }
 
     fn find_scope(&self, scope: &str) -> Option<PrefixSlot> {
         let node = self.nearest(scope);
-        if self.prefixes.get(node)?.scope.as_str() == scope { Some(node) } else { None }
+        if self.tables.prefixes.get(node)?.scope.as_str() == scope { Some(node) } else { None }
     }
 
     pub fn prefix_scope(&self, key: PrefixKey) -> Option<&str> { Some(self.prefix_of(key)?.scope.as_str()) }
@@ -136,16 +138,16 @@ impl HotRing {
     /// The first of the prefixes that are one segment longer.
     pub fn first_child(&self, key: PrefixKey) -> Option<PrefixKey> { self.prefix_key(self.prefix_of(key)?.first_child?) }
     /// The next one of the same parent.
-    pub fn next_sibling(&self, key: PrefixKey) -> Option<PrefixKey> { self.prefix_key(self.prefixes.next(self.prefix_slot(key)?)?) }
+    pub fn next_sibling(&self, key: PrefixKey) -> Option<PrefixKey> { self.prefix_key(self.tables.prefixes.next(self.prefix_slot(key)?)?) }
     /// The first series of this very scope that keeps all its labels.
-    pub fn first_series(&self, key: PrefixKey) -> Option<SeriesKey> { self.exact_key(first_listed(&self.exact, self.prefix_of(key)?.first_series)?) }
+    pub fn first_series(&self, key: PrefixKey) -> Option<SeriesKey> { self.exact_key(first_listed(&self.tables.exact, self.prefix_of(key)?.first_series)?) }
     /// The first series that takes what is over a limit at this prefix.
-    pub fn first_overflow(&self, key: PrefixKey) -> Option<SeriesKey> { self.overflow_key(first_listed(&self.overflow, self.prefix_of(key)?.first_overflow)?) }
+    pub fn first_overflow(&self, key: PrefixKey) -> Option<SeriesKey> { self.overflow_key(first_listed(&self.tables.overflow, self.prefix_of(key)?.first_overflow)?) }
     /// The next one after `first_series` or `first_overflow`.
     pub fn next_in_prefix(&self, key: SeriesKey) -> Option<SeriesKey> {
         match self.resolve(key)? {
-            SeriesId::Exact(at) => self.exact_key(first_listed(&self.exact, self.exact.next(at))?),
-            SeriesId::Overflow(at) => self.overflow_key(first_listed(&self.overflow, self.overflow.next(at))?),
+            SeriesId::Exact(at) => self.exact_key(first_listed(&self.tables.exact, self.tables.exact.next(at))?),
+            SeriesId::Overflow(at) => self.overflow_key(first_listed(&self.tables.overflow, self.tables.overflow.next(at))?),
         }
     }
     /// When a sample was last folded here, or at a longer prefix that is gone. Exact series aren't all from then on.
@@ -155,14 +157,14 @@ impl HotRing {
 
     /// The prefix after this one in the tree below `top`, whose children are only visited if `is_deep`.
     fn next_below(&self, top: PrefixSlot, from: PrefixSlot, is_deep: bool) -> Option<PrefixSlot> {
-        let first = self.prefixes.get(from)?.first_child;
+        let first = self.tables.prefixes.get(from)?.first_child;
         if is_deep && first.is_some() { return first; }
         let mut at = from;
         for _ in 0..=metrics_core::scope::MAX_SCOPE_PARTS {
             if at == top { return None; }
-            let next = self.prefixes.next(at);
+            let next = self.tables.prefixes.next(at);
             if next.is_some() { return next; }
-            at = self.prefixes.get(at)?.parent?;
+            at = self.tables.prefixes.get(at)?.parent?;
         }
         None
     }
@@ -172,13 +174,13 @@ impl HotRing {
     /// for the operator of the collector. A series that is evicted takes its total with it. `None` if the sum has no value
     /// in a `u64`. This looks only at the series of those prefixes.
     pub fn delta_total(&self, selector: Option<&ScopeSelector>, name: &str) -> Option<u64> {
-        let top = match selector { Some(selector) => self.find_scope(selector.prefix()), None => Some(self.root) };
+        let top = match selector { Some(selector) => self.find_scope(selector.prefix()), None => Some(self.tables.root) };
         let Some(top) = top else { return Some(0); };
         let mut total = 0u64;
         let mut at = Some(top);
-        for _ in 0..self.prefixes.len() {
+        for _ in 0..self.tables.prefixes.len() {
             let Some(node) = at else { break; };
-            let prefix = self.prefixes.get(node)?;
+            let prefix = self.tables.prefixes.get(node)?;
             let (has_exact, has_overflow, is_deep) = match selector {
                 Some(selector) => (
                     selector.matches(&prefix.scope, false),
@@ -187,8 +189,8 @@ impl HotRing {
                 ),
                 None => (true, true, true),
             };
-            if has_exact { total = total.checked_add(self.listed_total(&self.exact, prefix.first_series, name)?)?; }
-            if has_overflow { total = total.checked_add(self.listed_total(&self.overflow, prefix.first_overflow, name)?)?; }
+            if has_exact { total = total.checked_add(self.listed_total(&self.tables.exact, prefix.first_series, name)?)?; }
+            if has_overflow { total = total.checked_add(self.listed_total(&self.tables.overflow, prefix.first_overflow, name)?)?; }
             at = self.next_below(top, node, is_deep);
         }
         Some(total)
@@ -291,19 +293,19 @@ impl HotRing {
 
     fn event_slot(&self, key: EventKey) -> Option<EventSlot> {
         if key.ring != self.ring_tag() { return None; }
-        self.events.resolve(key.slot)
+        self.tables.events.resolve(key.slot)
     }
-    fn stored_event(&self, key: EventKey) -> Option<&StoredEvent> { self.events.get(self.event_slot(key)?) }
+    fn stored_event(&self, key: EventKey) -> Option<&StoredEvent> { self.tables.events.get(self.event_slot(key)?) }
 
-    pub fn event_count(&self) -> u32 { self.events.len() }
+    pub fn event_count(&self) -> u32 { self.tables.events.len() }
     /// The oldest event of all prefixes.
-    pub fn oldest_event(&self) -> Option<EventKey> { self.event_key(self.events.oldest()?) }
+    pub fn oldest_event(&self) -> Option<EventKey> { self.event_key(self.tables.events.oldest()?) }
     /// The one that came next, at any prefix.
-    pub fn newer_event(&self, key: EventKey) -> Option<EventKey> { self.event_key(self.events.newer(self.event_slot(key)?)?) }
+    pub fn newer_event(&self, key: EventKey) -> Option<EventKey> { self.event_key(self.tables.events.newer(self.event_slot(key)?)?) }
     /// The oldest event of this very scope.
     pub fn first_event(&self, key: PrefixKey) -> Option<EventKey> { self.event_key(self.prefix_of(key)?.first_event?) }
     /// The one that came next at the same scope.
-    pub fn next_event(&self, key: EventKey) -> Option<EventKey> { self.event_key(self.events.next(self.event_slot(key)?)?) }
+    pub fn next_event(&self, key: EventKey) -> Option<EventKey> { self.event_key(self.tables.events.next(self.event_slot(key)?)?) }
 
     /// The event, for other crates of Rattle.
     pub fn event(&self, key: EventKey) -> Option<&Event> { Some(&self.stored_event(key)?.event) }

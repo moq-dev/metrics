@@ -1,0 +1,157 @@
+-- What holds of the tables between any two calls: the bytes, the limits, and what the prefixes count.
+from RattleGenerated.Prelude use Bool, Err, List, None, Ok, Option, Result, Some, cond, false, length, max, min, true, ℕ, ⊤, ◌*◌, ◌+◌, ◌-◌, ◌≡◌, ◌≤◌
+from Prim.Native.Nat use suc, zero
+from native.Bool use eqb
+use Rattle.metrics_ring.types as types
+from Rattle.metrics_ring.types use error-Refusal, limits-Limits, limits-Budget, prefix-Prefix, slab-Entry, slab-Slot, table-StoredEvent
+from Rattle.metrics_ring.specs.Parts use RingParts, SlabParts
+from Rattle.metrics_ring.specs.Series use Series, SameRow, charged
+from Rattle.metrics_ring.specs.Slab use at, total, weigh
+
+abbrev pub Table : Type 0 → Type 0
+Table T = SlabParts (slab-Entry T)
+
+-- The heap of a string that was made at once.
+abbrev pub text_bytes : ℕ → ℕ
+text_bytes zero = 0
+text_bytes (suc n) = max (suc n) 8
+
+-- Room for 64 label values of 16 bytes.
+abbrev pub kept_bytes : ℕ
+kept_bytes = 1024
+
+abbrev pub prefix_charged : prefix-Prefix → ℕ
+prefix_charged prefix = text_bytes (length prefix.scope) + elim prefix.kept [ Some _ ↦ kept_bytes | None ↦ 0 ]
+
+-- Everything the budget has is the tables, which it had when it was settled, and what is in them.
+abbrev pub Booked : limits-Budget → Table Series → Table Series → Table prefix-Prefix → Table table-StoredEvent → Type 0
+Booked budget exact overflow prefixes events =
+    budget.used ≡ (budget.max - budget.room) + total charged exact.entries + total charged overflow.entries
+      + total prefix_charged prefixes.entries + total (λ event. event.bytes) events.entries
+
+-- One for what is at this slot.
+abbrev pub when : Bool → ℕ
+when true = 1
+when false = 0
+
+abbrev pub is_at : ℕ → Series → ℕ
+is_at i series = when (eqb series.node.index i)
+
+abbrev pub is_floor_at : ℕ → Series → ℕ
+is_floor_at i series = cond series.is_floor (when (eqb series.node.index i)) 0
+
+abbrev pub is_detail_at : ℕ → Series → ℕ
+is_detail_at i series = cond series.is_floor 0 (when (eqb series.node.index i))
+
+abbrev pub is_child_of : ℕ → prefix-Prefix → ℕ
+is_child_of i prefix = elim prefix.parent [ Some up ↦ when (eqb up.index i) | None ↦ 0 ]
+
+abbrev pub is_event_at : ℕ → table-StoredEvent → ℕ
+is_event_at i event = when (eqb event.node.index i)
+
+abbrev pub one : {T : Type 0} → T → ℕ
+one _ = 1
+
+abbrev pub is_detail : Series → ℕ
+is_detail series = cond series.is_floor 0 1
+
+-- Each prefix counts exactly what is at it. A slot without a prefix has nothing.
+abbrev pub Counted : Table Series → Table Series → Table prefix-Prefix → Table table-StoredEvent → Type 0
+Counted exact overflow prefixes events = (i : ℕ)
+    → (total (is_at i) exact.entries ≡ weigh (λ prefix. prefix.series) (at prefixes.entries i))
+    × (total (is_floor_at i) overflow.entries ≡ weigh (λ prefix. prefix.floors) (at prefixes.entries i))
+    × (total (is_detail_at i) overflow.entries ≡ weigh (λ prefix. prefix.detail) (at prefixes.entries i))
+    × (total (is_event_at i) events.entries ≡ weigh (λ prefix. prefix.events) (at prefixes.entries i))
+    × (total (is_child_of i) prefixes.entries ≡ weigh (λ prefix. prefix.children) (at prefixes.entries i))
+
+-- What every value of a slab is like.
+abbrev pub Every : {T : Type 0} → (T → Type 0) → List (slab-Entry T) → Type 0
+Every {T} P entries = (i : ℕ) (value : T) → at entries i ≡ Some value → P value
+
+abbrev pub Allowed : limits-Limits → prefix-Prefix → Type 0
+Allowed limits prefix = (prefix.series ≤ limits.of.max_series_per_scope) × (prefix.floors ≤ limits.of.max_overflow_names)
+    × (prefix.detail ≤ limits.of.max_prefix_detail) × (prefix.events ≤ limits.of.max_events_per_scope)
+    × (prefix.children ≤ limits.of.max_children_per_prefix)
+
+abbrev pub Held : ℕ → Series → Type 0
+Held most series = (length series.points.slots ≤ most) × (length series.histograms.slots ≤ most)
+
+-- Slabs have the slots that the limits say, and count what they hold.
+abbrev pub Sized : {T : Type 0} → ℕ → Table T → Type 0
+Sized slots slab = (slab.capacity ≡ slots) × (slab.len ≡ total one slab.entries)
+
+abbrev pub Limited : limits-Limits → Table Series → Table Series → ℕ → Table prefix-Prefix → Table table-StoredEvent → Type 0
+Limited limits exact overflow detail prefixes events =
+    Sized limits.of.max_series exact × Sized (min (limits.floors + limits.of.max_detail_series) 4294967295) overflow × Sized limits.of.max_prefixes prefixes × Sized limits.of.max_events events
+    × (detail ≡ total is_detail overflow.entries) × (detail ≤ limits.of.max_detail_series)
+    × Every (Held limits.of.max_points_per_series) exact.entries × Every (Held limits.of.max_points_per_series) overflow.entries × Every (Allowed limits) prefixes.entries
+
+-- What changes one series without moving it. All sums over what stays the same stay, and the budget pays for the rest.
+abbrev pub Reworks : ℕ → limits-Budget → limits-Budget → Table Series → Table Series → Type 0
+Reworks most before after old new =
+    (new.capacity ≡ old.capacity) × (new.len ≡ old.len)
+    × (after.used + total charged old.entries ≡ before.used + total charged new.entries) × (after.max ≡ before.max) × (after.room ≡ before.room)
+    × ((f : Series → ℕ) → ((one other : Series) → SameRow one other → f other ≡ f one) → total f new.entries ≡ total f old.entries)
+    × (Every (Held most) old.entries → Every (Held most) new.entries)
+
+-- How the counts of a prefix change.
+abbrev pub SameShape : prefix-Prefix → prefix-Prefix → Type 0
+SameShape old new = (new.parent ≡ old.parent) × (prefix_charged new ≡ prefix_charged old)
+
+abbrev pub is_ok : Result Bool error-Refusal → Bool
+is_ok (Ok made) = made
+is_ok (Err _) = false
+
+abbrev pub up : ℕ → ℕ
+up n = min (n + 1) 4294967295
+
+abbrev pub Quiet : prefix-Prefix → prefix-Prefix → Type 0
+Quiet old new = (new.series ≡ old.series) × (new.floors ≡ old.floors) × (new.detail ≡ old.detail) × (new.events ≡ old.events)
+    × (new.children ≡ old.children)
+
+abbrev pub Stays : prefix-Prefix → prefix-Prefix → Type 0
+Stays old new = SameShape old new × Quiet old new
+
+abbrev pub ListsExact : prefix-Prefix → prefix-Prefix → Type 0
+ListsExact old new = SameShape old new × Quiet (record old { series = up old.series }) new
+
+abbrev pub UnlistsExact : prefix-Prefix → prefix-Prefix → Type 0
+UnlistsExact old new = SameShape old new × Quiet (record old { series = old.series - 1 }) new
+
+abbrev pub ListsOverflow : Bool → prefix-Prefix → prefix-Prefix → Type 0
+ListsOverflow true old new = SameShape old new × Quiet (record old { floors = up old.floors }) new
+ListsOverflow false old new = SameShape old new × Quiet (record old { detail = up old.detail }) new
+
+abbrev pub UnlistsOverflow : Bool → prefix-Prefix → prefix-Prefix → Type 0
+UnlistsOverflow true old new = SameShape old new × Quiet (record old { floors = old.floors - 1 }) new
+UnlistsOverflow false old new = SameShape old new × Quiet (record old { detail = old.detail - 1 }) new
+
+abbrev pub ListsChild : prefix-Prefix → prefix-Prefix → Type 0
+ListsChild old new = SameShape old new × Quiet (record old { children = up old.children }) new
+
+abbrev pub UnlistsChild : prefix-Prefix → prefix-Prefix → Type 0
+UnlistsChild old new = SameShape old new × Quiet (record old { children = old.children - 1 }) new
+
+abbrev pub ListsEvent : prefix-Prefix → prefix-Prefix → Type 0
+ListsEvent old new = SameShape old new × Quiet (record old { events = up old.events }) new
+
+abbrev pub UnlistsEvent : prefix-Prefix → prefix-Prefix → Type 0
+UnlistsEvent old new = SameShape old new × Quiet (record old { events = old.events - 1 }) new
+
+-- The room for label values comes or goes.
+abbrev pub Remembers : prefix-Prefix → prefix-Prefix → Type 0
+Remembers old new = (new.parent ≡ old.parent) × (prefix_charged new ≡ prefix_charged old + kept_bytes) × Quiet old new
+
+abbrev pub Forgets : prefix-Prefix → prefix-Prefix → Type 0
+Forgets old new = (new.parent ≡ old.parent) × (prefix_charged new + kept_bytes ≡ prefix_charged old) × Quiet old new
+
+-- Sixteen times as many slots of the text pool as the sizes before this one may have.
+abbrev pub taken_by : ℕ → ℕ → ℕ → ℕ
+taken_by zero shared floor = 0
+taken_by (suc zero) shared floor = shared * 4
+taken_by (suc (suc zero)) shared floor = shared * 8
+taken_by (suc (suc (suc zero))) shared floor = shared * 12
+taken_by (suc (suc (suc (suc zero)))) shared floor = shared * 14
+taken_by (suc (suc (suc (suc (suc zero))))) shared floor = shared * 15
+taken_by (suc (suc (suc (suc (suc (suc zero)))))) shared floor = shared * 16
+taken_by _ shared floor = shared * 16 + floor * 16

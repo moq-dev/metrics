@@ -1,0 +1,66 @@
+-- What `get` and `get_mut` gave, by the arm that the code took.
+from Rattle.core.specs.Sequences.Slice use Gets, GetsOr, HasAt, IsKept, LendsAt
+from RattleOwnership.References use MutValue, RefValue
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], true, false, inl, inr, length, refl, ℕ, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
+from Prim.Native.Nat use suc, zero
+from native.List use get_elem?, set
+from std.Path use ap, subst, sym, ◌∙◌
+
+split : (a b : ℕ) → (a < b) ⊎ (b ≤ a)
+split a b = omega
+
+pub lent_one : {A : Type 0} (got : Option (MutValue A)) (whole : MutValue (List A)) (i : ℕ) (part : MutValue A)
+    → GetsOr (i < length whole.old) (LendsAt whole i) (IsKept whole) got → got ≡ Some part
+    → (get_elem? whole.old i ≡ Some part.old) × (whole.new ≡ set whole.old i part.new)
+lent_one got whole i part gets is = (subst (GetsOr (i < length whole.old) (LendsAt whole i) (IsKept whole)) is gets).1
+
+pub lent_none : {A : Type 0} (got : Option (MutValue A)) (whole : MutValue (List A)) (i : ℕ)
+    → GetsOr (i < length whole.old) (LendsAt whole i) (IsKept whole) got → got ≡ None
+    → (length whole.old ≤ i) × (whole.new ≡ whole.old)
+lent_none got whole i gets is =
+    let none = subst (GetsOr (i < length whole.old) (LendsAt whole i) (IsKept whole)) is gets in
+    (elim (split i (length whole.old)) [ inl below ↦ absurd (none.0 below) | inr above ↦ above ], none.1)
+
+pub got_one : {A : Type 0} (got : Option (RefValue A)) (all : List A) (i : ℕ) (it : RefValue A)
+    → Gets (i < length all) (λ (it : RefValue A). HasAt all i it.now) got → got ≡ Some it → get_elem? all i ≡ Some it.now
+got_one got all i it gets is = (subst (Gets (i < length all) (λ (it : RefValue _). HasAt all i it.now)) is gets).1
+
+pub got_none : {A : Type 0} (got : Option (RefValue A)) (all : List A) (i : ℕ)
+    → Gets (i < length all) (λ (it : RefValue A). HasAt all i it.now) got → got ≡ None → length all ≤ i
+got_none got all i gets is =
+    let none = subst (Gets (i < length all) (λ (it : RefValue _). HasAt all i it.now)) is gets in
+    elim (split i (length all)) [ inl below ↦ absurd (none below) | inr above ↦ above ]
+
+-- The same through the slice of a vector.
+pub vec_one : {A : Type 0} (vec : MutValue (List A)) (whole : MutValue (List A)) (got : Option (MutValue A)) (i : ℕ) (part : MutValue A)
+    → whole.old ≡ vec.old → whole.new ≡ vec.new
+    → GetsOr (i < length whole.old) (LendsAt whole i) (IsKept whole) got → got ≡ Some part
+    → (get_elem? vec.old i ≡ Some part.old) × (vec.new ≡ set vec.old i part.new)
+vec_one vec whole got i part before after gets is =
+    let lent = lent_one got whole i part gets is in
+    (ap (λ all. get_elem? all i) (sym before) ∙ lent.0, sym after ∙ lent.1 ∙ ap (λ all. set all i part.new) before)
+
+pub vec_none : {A : Type 0} (vec : MutValue (List A)) (whole : MutValue (List A)) (got : Option (MutValue A)) (i : ℕ)
+    → whole.old ≡ vec.old → whole.new ≡ vec.new
+    → GetsOr (i < length whole.old) (LendsAt whole i) (IsKept whole) got → got ≡ None
+    → (length vec.old ≤ i) × (vec.new ≡ vec.old)
+vec_none vec whole got i before after gets is =
+    let kept = lent_none got whole i gets is in
+    (subst (λ all. length all ≤ i) before kept.0, sym after ∙ kept.1 ∙ before)
+
+pub vec_got : {A : Type 0} (vec whole : List A) (got : Option (RefValue A)) (i : ℕ) (it : RefValue A)
+    → whole ≡ vec → Gets (i < length whole) (λ (it : RefValue A). HasAt whole i it.now) got → got ≡ Some it → get_elem? vec i ≡ Some it.now
+vec_got vec whole got i it same gets is = ap (λ all. get_elem? all i) (sym same) ∙ got_one got whole i it gets is
+
+pub vec_past : {A : Type 0} (vec whole : List A) (got : Option (RefValue A)) (i : ℕ)
+    → whole ≡ vec → Gets (i < length whole) (λ (it : RefValue A). HasAt whole i it.now) got → got ≡ None → length vec ≤ i
+vec_past vec whole got i same gets is = subst (λ all. length all ≤ i) same (got_none got whole i gets is)
+
+pub set_same : {A : Type 0} (all : List A) (i : ℕ) (it : A) → get_elem? all i ≡ Some it → set all i it ≡ all
+set_same [] _ _ _ = refl
+set_same (first ∷ rest) zero it at = ap (λ x. x ∷ rest) (grind only at)
+set_same (first ∷ rest) (suc i) it at = ap (λ more. first ∷ more) (set_same rest i it at)
+
+pub is_none : {A : Type 0} (value : Option A) → elim value [ Some _ ↦ true | None ↦ false ] ≡ false → value ≡ None
+is_none None _ = refl
+is_none (Some _) is = absurd (grind only is)

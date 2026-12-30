@@ -129,7 +129,9 @@ impl Limits {
     pub fn config(&self) -> LimitsConfig { self.of }
 
     /// Slots for the pool of label detail and for every catch-all that is reserved.
-    pub fn overflow_slots(&self) -> u32 { self.floors.saturating_add(self.of.max_detail_series) }
+    pub fn overflow_slots(&self) -> u32
+        ensures { result ≡ min (self.now.floors + self.now.of.max_detail_series) 4294967295 }
+    { self.floors.saturating_add(self.of.max_detail_series) }
 
     /// The first point of every catch-all, which no other series can take the bytes of.
     pub fn floor_bytes(&self) -> u64 { ring_bytes(first_capacity(self, true), true).saturating_mul(self.floors as u64) }
@@ -148,27 +150,54 @@ pub struct Budget {
 }
 
 impl Budget {
-    pub fn new(max: u64) -> Budget { Budget { used: 0, max, headroom: 0, room: 0 } }
+    pub fn new(max: u64) -> Budget
+        ensures { result ≡ record { used = 0; max = max; headroom = 0; room = 0 } }
+    { Budget { used: 0, max, headroom: 0, room: 0 } }
+
     /// Says that all tables are charged. An eighth of what they leave is kept from the rings.
-    pub fn settle(&mut self) { self.room = self.left(); self.headroom = self.left() / 8; }
+    pub fn settle(&mut self)
+        ensures { (self.new.used ≡ self.old.used) × (self.new.max ≡ self.old.max) × (self.new.room ≡ self.old.max - self.old.used) }
+    { self.room = self.left(); self.headroom = self.left() / 8; }
+
     /// Whether these bytes would fit if nothing else were here.
     pub fn could_hold(&self, bytes: u64) -> bool { bytes <= self.room }
     /// Whether points may take these bytes too.
     pub fn is_ample(&self, bytes: u64) -> bool { self.left() >= bytes.saturating_add(self.headroom) }
-    pub fn used(&self) -> u64 { self.used }
-    pub fn left(&self) -> u64 { self.max.saturating_sub(self.used) }
 
-    pub fn charge(&mut self, bytes: u64) -> bool {
+    pub fn used(&self) -> u64
+        ensures { result ≡ self.now.used }
+    { self.used }
+
+    pub fn left(&self) -> u64
+        ensures { result ≡ self.now.max - self.now.used }
+    { self.max.saturating_sub(self.used) }
+
+    pub fn charge(&mut self, bytes: u64) -> bool
+        ensures charged { result ≡ true → self.new ≡ record self.old { used = self.old.used + bytes } }
+        ensures refused { result ≡ false → self.new ≡ self.old }
+        ensures fits { self.old.used + bytes ≤ self.old.max → result ≡ true }
+    {
         let Some(used) = self.used.checked_add(bytes) else { return false; };
         if used > self.max { return false; }
         self.used = used;
         true
     }
 
-    pub fn refund(&mut self, bytes: u64) { self.used = self.used.saturating_sub(bytes); }
+    pub fn refund(&mut self, bytes: u64)
+        ensures { self.new ≡ record self.old { used = self.old.used - bytes } }
+    { self.used = self.used.saturating_sub(bytes); }
 
-    /// Takes back a refund of this batch. What was charged since is refunded by then, so it fits.
-    pub fn restore(&mut self, bytes: u64) { self.used = self.used.saturating_add(bytes).min(self.max); }
+    /// Takes back a refund of this batch, and gives the bytes that are charged again. What was charged since is refunded
+    /// by then, so that is all of them.
+    pub fn restore(&mut self, bytes: u64) -> u64
+        ensures { self.new ≡ record self.old { used = self.old.used + result } }
+        ensures most { result ≤ bytes }
+        ensures bounded { self.old.used + result < 2 ^ 64 }
+    {
+        let fits = bytes.min(self.left());
+        self.used = self.used.saturating_add(fits);
+        fits
+    }
 }
 
 /// Counts since the ring was made. Nothing is refused or evicted without one of these.

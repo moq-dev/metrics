@@ -20,13 +20,17 @@ fn run_bytes(runs: usize) -> u64 {
 fn capacity() -> Result<BucketLimit, SketchError> { BucketLimit::new(MAX_BUCKETS as u16) }
 
 /// A copy with the ring's own capacity, whatever the emitter's was.
-pub fn copy(source: &ExpHistogram) -> Result<ExpHistogram, SketchError> {
+pub fn copy(source: &ExpHistogram) -> Result<ExpHistogram, SketchError>
+    ensures { (out : _) → result ≡ Ok out → out.count_total ≡ source.now.count_total }
+{
     ExpHistogram::from_runs(source.scale(), capacity()?, source.zero_threshold(), source.zero_count(),
         source.positive(), source.negative(), source.count(), source.sum(), source.bounds())
 }
 
 /// No observations, in the buckets of the source.
-pub fn empty(source: &ExpHistogram) -> Result<ExpHistogram, SketchError> {
+pub fn empty(source: &ExpHistogram) -> Result<ExpHistogram, SketchError>
+    ensures { (out : _) → result ≡ Ok out → out.count_total ≡ 0 }
+{
     ExpHistogram::from_runs(source.scale(), capacity()?, source.zero_threshold(), 0, &[], &[], 0, Finite::zero(), None)
 }
 
@@ -49,7 +53,9 @@ fn retained<'a>(runs: &'a [BucketRun], boundary: i32, zeros: &mut u64) -> Result
     Ok(&[])
 }
 
-fn aligned(source: &ExpHistogram, scale: Scale, threshold: NonNegativeFinite) -> Result<ExpHistogram, SketchError> {
+fn aligned(source: &ExpHistogram, scale: Scale, threshold: NonNegativeFinite) -> Result<ExpHistogram, SketchError>
+    ensures { (out : _) → result ≡ Ok out → out.count_total ≡ source.now.count_total }
+{
     let mut h = copy(source)?;
     h.downscale(scale)?;
     if threshold.get() <= h.zero_threshold().get() { return Ok(h); }
@@ -70,7 +76,9 @@ fn aligned(source: &ExpHistogram, scale: Scale, threshold: NonNegativeFinite) ->
 }
 
 /// What a later snapshot has beyond an earlier one. Only `SketchError::Reset` says that some count went back.
-pub fn subtract(current: &ExpHistogram, previous: &ExpHistogram) -> Result<ExpHistogram, SketchError> {
+pub fn subtract(current: &ExpHistogram, previous: &ExpHistogram) -> Result<ExpHistogram, SketchError>
+    ensures { (out : _) → result ≡ Ok out → out.count_total + previous.now.count_total ≡ current.now.count_total }
+{
     let scale = Scale::new(current.scale().get().min(previous.scale().get()))?;
     let threshold = if current.zero_threshold().get() < previous.zero_threshold().get() {
         previous.zero_threshold()

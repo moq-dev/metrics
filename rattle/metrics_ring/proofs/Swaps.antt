@@ -1,0 +1,141 @@
+-- What a change of one slot does to the sums over a slab and to what holds of all its values.
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, inl, inr, length, refl, true, ℕ, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
+from native.Bool use eqb, eqb-eq-true_iff, eqb-eq-false_iff
+from Rattle.metrics_ring.crate.proofs.Slab use put_total, same_total
+from Rattle.metrics_ring.specs.Parts use SlabParts
+from Rattle.metrics_ring.specs.Slab use at, Gives, Kept, Put, Relinked, Swaps, Takes, total, weigh
+from Rattle.metrics_ring.specs.Tables use Every, one, Table, when
+from Rattle.metrics_ring.types use slab-Entry
+from std.Logic use ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- Whether a value is at this slot.
+pub tick : (x i : ℕ) → ((x ≡ i) × (when (eqb x i) ≡ 1)) ⊎ ((i ≢ x) × (when (eqb x i) ≡ 0))
+tick x i = go (eqb x i) refl
+  where
+    go : (is : Bool) → eqb x i ≡ is → ((x ≡ i) × (when (eqb x i) ≡ 1)) ⊎ ((i ≢ x) × (when (eqb x i) ≡ 0))
+    go true is = inl ((eqb-eq-true_iff x i).0 is, ap when is)
+    go false is = inr (λ same. (eqb-eq-false_iff x i).0 is (sym same), ap when is)
+
+abbrev Case : {T : Type 0} → (T → T → Type 0) → ℕ → Table T → Table T → Option T → Type 0
+Case {T} R n old new found = elim found [
+    | None ↦ (j : ℕ) → at new.entries j ≡ at old.entries j
+    | Some before ↦ (after : T) × R before after × Put n (Some after) old.entries new.entries ]
+
+pub kept : {T : Type 0} (R : T → T → Type 0) (n : ℕ) (old new : Table T) → Swaps R n old new → at old.entries n ≡ None
+    → (j : ℕ) → at new.entries j ≡ at old.entries j
+kept R n old new swaps is = subst (Case R n old new) is swaps.2
+
+pub swapped : {T : Type 0} (R : T → T → Type 0) (n : ℕ) (old new : Table T) → Swaps R n old new → (before : T) → at old.entries n ≡ Some before
+    → (after : T) × R before after × Put n (Some after) old.entries new.entries
+swapped R n old new swaps before is = subst (Case R n old new) is swaps.2
+
+-- What `Swaps` says of any slot.
+pub look : {T : Type 0} (R : T → T → Type 0) (n : ℕ) (old new : Table T) → Swaps R n old new → (i : ℕ)
+    → (at new.entries i ≡ at old.entries i)
+    ⊎ ((n ≡ i) × (before : T) × (after : T) × (at old.entries i ≡ Some before) × (at new.entries i ≡ Some after) × R before after)
+look {T} R n old new swaps i = go (at old.entries n) refl
+  where
+    go : (found : Option T) → at old.entries n ≡ found
+        → (at new.entries i ≡ at old.entries i)
+        ⊎ ((n ≡ i) × (before : T) × (after : T) × (at old.entries i ≡ Some before) × (at new.entries i ≡ Some after) × R before after)
+    go None is = inl (kept R n old new swaps is i)
+    go (Some before) is =
+        let swap = swapped R n old new swaps before is in
+        elim (tick n i) [
+          | inl same ↦ inr (same.0, before, swap.0, ap (at old.entries) (sym same.0) ∙ is, ap (at new.entries) (sym same.0) ∙ swap.2.0, swap.1)
+          | inr other ↦ inl (swap.2.1 i other.0) ]
+
+-- A measure that changes by the same for all values does so in the sum, if there is a value.
+pub swaps_total_by : {T : Type 0} (R : T → T → Type 0) (f : T → ℕ) (less more : ℕ) (n : ℕ) (old new : Table T) → Swaps R n old new
+    → ((before after : T) → R before after → f after + less ≡ f before + more) → at old.entries n ≢ None
+    → total f new.entries + less ≡ total f old.entries + more
+swaps_total_by {T} R f less more n old new swaps by there = go (at old.entries n) refl
+  where
+    go : (found : Option T) → at old.entries n ≡ found → total f new.entries + less ≡ total f old.entries + more
+    go None is = absurd (there is)
+    go (Some before) is =
+        let swap = swapped R n old new swaps before is in
+        omega (put_total f n (Some swap.0) old.entries new.entries swap.2, by before swap.0 swap.1, ap (weigh f) is)
+
+pub swaps_total : {T : Type 0} (R : T → T → Type 0) (f : T → ℕ) (n : ℕ) (old new : Table T) → Swaps R n old new
+    → ((before after : T) → R before after → f after ≡ f before) → total f new.entries ≡ total f old.entries
+swaps_total {T} R f n old new swaps same = go (at old.entries n) refl
+  where
+    go : (found : Option T) → at old.entries n ≡ found → total f new.entries ≡ total f old.entries
+    go None is = same_total f old.entries new.entries
+        (kept R n old new swaps is)
+    go (Some before) is =
+        let swap = swapped R n old new swaps before is in
+        omega (put_total f n (Some swap.0) old.entries new.entries swap.2, same before swap.0 swap.1, ap (weigh f) is)
+
+-- A count of the slot itself.
+pub swaps_same : {T : Type 0} (R : T → T → Type 0) (g : T → ℕ) (n : ℕ) (old new : Table T) → Swaps R n old new
+    → ((before after : T) → R before after → g after ≡ g before) → (i : ℕ) → weigh g (at new.entries i) ≡ weigh g (at old.entries i)
+swaps_same R g n old new swaps same i = elim (look R n old new swaps i) [
+    | inl is ↦ ap (weigh g) is
+    | inr (is, before, after, was, now, related) ↦ ap (weigh g) now ∙ same before after related ∙ sym (ap (weigh g) was) ]
+
+pub swaps_less : {T : Type 0} (R : T → T → Type 0) (g : T → ℕ) (n : ℕ) (old new : Table T) → Swaps R n old new
+    → ((before after : T) → R before after → g after ≡ g before - 1) → (i : ℕ)
+    → when (eqb n i) ≤ weigh g (at old.entries i) → weigh g (at new.entries i) + when (eqb n i) ≡ weigh g (at old.entries i)
+swaps_less {T} R g n old new swaps less i enough = go (at old.entries n) refl
+  where
+    go : (found : Option T) → at old.entries n ≡ found → weigh g (at new.entries i) + when (eqb n i) ≡ weigh g (at old.entries i)
+    go None is = elim (look R n old new swaps i) [
+        | inl same ↦ elim (tick n i) [
+            | inl here ↦ omega (enough, ap (weigh g) (ap (at old.entries) (sym here.0) ∙ is), here.1)
+            | inr other ↦ omega (ap (weigh g) same, other.1) ]
+        | inr (here, before, after, was, now, related) ↦ absurd (grind (here, was, is)) ]
+    go (Some before) is =
+        let swap = swapped R n old new swaps before is in
+        elim (tick n i) [
+          | inl here ↦
+              let was = ap (weigh g) (ap (at old.entries) (sym here.0) ∙ is) in
+              let now = ap (weigh g) (ap (at new.entries) (sym here.0) ∙ swap.2.0) in
+              omega (enough, was, now, less before swap.0 swap.1, here.1)
+          | inr other ↦ omega (ap (weigh g) (swap.2.1 i other.0), other.1) ]
+
+pub swaps_more : {T : Type 0} (R : T → T → Type 0) (g : T → ℕ) (n : ℕ) (old new : Table T) (value : T) → Swaps R n old new
+    → at old.entries n ≡ Some value → ((after : T) → R value after → g after ≡ g value + 1) → (i : ℕ)
+    → weigh g (at new.entries i) ≡ weigh g (at old.entries i) + when (eqb n i)
+swaps_more {T} R g n old new value swaps is more i =
+    let swap = swapped R n old new swaps value is in
+    elim (tick n i) [
+      | inl here ↦
+          let was = ap (weigh g) (ap (at old.entries) (sym here.0) ∙ is) in
+          let now = ap (weigh g) (ap (at new.entries) (sym here.0) ∙ swap.2.0) in
+          omega (was, now, more swap.0 swap.1, here.1)
+      | inr other ↦ omega (ap (weigh g) (swap.2.1 i other.0), other.1) ]
+
+pub swaps_every : {T : Type 0} (R : T → T → Type 0) (P : T → Type 0) (n : ℕ) (old new : Table T) → Swaps R n old new
+    → ((before after : T) → at old.entries n ≡ Some before → R before after → P before → P after) → Every P old.entries → Every P new.entries
+swaps_every R P n old new swaps kept all i value has = elim (look R n old new swaps i) [
+    | inl is ↦ all i value (sym is ∙ has)
+    | inr (here, before, after, was, now, related) ↦
+        subst P (some_same (sym now ∙ has)) (kept before after (ap (at old.entries) here ∙ was) related (all i before was)) ]
+  where
+    some_same : {A : Type 0} → {x y : A} → Some x ≡ Some y → x ≡ y
+    some_same is = grind only is
+
+pub same_every : {T : Type 0} (P : T → Type 0) (old new : List (slab-Entry T)) → ((i : ℕ) → at new i ≡ at old i) → Every P old → Every P new
+same_every P old new same all i value has = all i value (sym (same i) ∙ has)
+
+pub takes_total : {T : Type 0} (f : T → ℕ) (i : ℕ) (value : T) (old new : Table T) → Takes i value old new
+    → total f new.entries ≡ total f old.entries + f value
+takes_total f i value old new takes = omega (put_total f i (Some value) old.entries new.entries takes.1, ap (weigh f) takes.0)
+
+pub gives_total : {T : Type 0} (f : T → ℕ) (i : ℕ) (value : T) (old new : Table T) → Gives i value old new
+    → total f new.entries + f value ≡ total f old.entries
+gives_total f i value old new gives = omega (put_total f i None old.entries new.entries gives.1, ap (weigh f) gives.0)
+
+pub takes_every : {T : Type 0} (P : T → Type 0) (n : ℕ) (value : T) (old new : Table T) → Takes n value old new → P value → Every P old.entries → Every P new.entries
+takes_every P n value old new takes holds all i other has = elim (tick n i) [
+    | inl here ↦ subst P (grind (takes.1.0, has, here.0)) holds
+    | inr there ↦ all i other (sym (takes.1.1 i there.0) ∙ has) ]
+
+pub gives_every : {T : Type 0} (P : T → Type 0) (n : ℕ) (value : T) (old new : Table T) → Gives n value old new → Every P old.entries → Every P new.entries
+gives_every P n value old new gives all i other has = elim (tick n i) [
+    | inl here ↦ absurd (grind (gives.1.0, has, here.0))
+    | inr there ↦ all i other (sym (gives.1.1 i there.0) ∙ has) ]

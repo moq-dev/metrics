@@ -1,0 +1,180 @@
+-- How what the functions of the ring do follows each other.
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, inl, inr, refl, true, length, ℕ, ⊤, ◌+◌, ◌<◌, ◌++◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌
+from Prim.Native.Nat use suc, zero
+from native.Bool use eqb
+from native.List use length-append
+from Rattle.metrics_ring.crate.proofs.Moves use append_assoc, append_nil
+from Rattle.metrics_ring.crate.proofs.Theory use
+    alike_none, alike_refl, alike_trans, level_refl, calm_refl, calm_trans, calm_unwound, rewind_append, rewind_alike, unstep_alike, rewind_neutral, unwinds_refl, unwinds_trans, changes_unwind
+from Rattle.metrics_ring.specs.Ledger use
+    Alike, Alikes, Beside, Blank, Calm, cell, Changes, Framed, Goes, is_id, Level, rewind, Ring, Sets, Still, Tables, Thins, Reverses, Undoes, Undoing, unstep, Unwinds, Works
+from Rattle.metrics_ring.specs.Series use AllNeutral, Neutral, Series, whole
+from Rattle.metrics_ring.specs.Slab use at
+use Rattle.metrics_ring.types as types
+from Rattle.metrics_ring.types use journal-Op, series-SeriesId, tables-Change
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub framed_refl : (one : Ring) → Framed one one
+framed_refl one = (refl, refl, refl, refl, refl, refl, refl, refl)
+
+pub framed_trans : (one two three : Ring) → Framed one two → Framed two three → Framed one three
+framed_trans one two three a b = (b.0 ∙ a.0, b.1 ∙ a.1, b.2 ∙ a.2, b.3 ∙ a.3, b.4 ∙ a.4, b.5 ∙ a.5, b.6 ∙ a.6, b.7 ∙ a.7)
+
+pub beside_refl : (one : Ring) → Beside one one
+beside_refl one = (framed_refl one, refl, refl)
+
+pub beside_trans : (one two three : Ring) → Beside one two → Beside two three → Beside one three
+beside_trans one two three a b = (framed_trans one two three a.0 b.0, b.1 ∙ a.1, b.2 ∙ a.2)
+
+cells_beside : (old new : Tables) → new.exact ≡ old.exact → new.overflow ≡ old.overflow → (is_over : Bool) (i : ℕ) → cell is_over i new ≡ cell is_over i old
+cells_beside old new exact overflow true i = ap (λ table. at table.entries i) overflow
+cells_beside old new exact overflow false i = ap (λ table. at table.entries i) exact
+
+pub thins_beside : (one two : Ring) → Beside one two → Thins one two
+thins_beside one two a =
+    (a.0, λ is_over i. inl (subst (Alike (cell is_over i one.tables)) (sym (cells_beside one.tables two.tables a.1 a.2 is_over i)) (alike_refl (cell is_over i one.tables))))
+
+pub thins_trans : (one two three : Ring) → Thins one two → Thins two three → Thins one three
+thins_trans one two three a b = (framed_trans one two three a.0 b.0, unwinds_trans [] [] one.tables two.tables three.tables a.1 b.1)
+
+pub goes_thins : (one : Ring) (ops : List journal-Op) (two : Ring) (ops-2 : List journal-Op) → Thins one two → ops-2 ≡ ops → Goes one ops two ops-2
+goes_thins one ops two ops-2 a same = (a.0, [], same ∙ append_nil ops, a.1, calm_unwound one.tables two.tables a.1)
+
+pub goes_beside : (one : Ring) (ops : List journal-Op) (two : Ring) (ops-2 : List journal-Op) → Beside one two → ops-2 ≡ ops → Goes one ops two ops-2
+goes_beside one ops two ops-2 a same = goes_thins one ops two ops-2 (thins_beside one two a) same
+
+pub goes_note : (one : Ring) (ops : List journal-Op) (two : Ring) (ops-2 : List journal-Op) (op : journal-Op) → Neutral op → Beside one two → ops-2 ≡ ops ++ (op ∷ []) → Goes one ops two ops-2
+goes_note one ops two ops-2 op neutral a noted =
+    let thin = thins_beside one two a in
+    (a.0, op ∷ [], noted
+      , λ is_over i. subst (λ it. Alike (cell is_over i one.tables) it ⊎ (it ≡ None)) (sym (rewind_neutral (op ∷ []) (neutral, tt) is_over i (cell is_over i two.tables))) (thin.1 is_over i)
+      , calm_unwound one.tables two.tables thin.1)
+
+pub goes_trans : (one : Ring) (ops : List journal-Op) (two : Ring) (ops-2 : List journal-Op) (three : Ring) (ops-3 : List journal-Op)
+    → Goes one ops two ops-2 → Goes two ops-2 three ops-3 → Goes one ops three ops-3
+goes_trans one ops two ops-2 three ops-3 (frame, more, log, back, calm) (frame-2, last, log-2, back-2, calm-2) =
+    ( framed_trans one two three frame frame-2, more ++ last, log-2 ∙ ap (λ x. x ++ last) log ∙ append_assoc ops more last
+    , unwinds_trans more last one.tables two.tables three.tables back back-2, calm_trans one.tables two.tables three.tables calm calm-2)
+
+pub works_goes : (one : Ring) (ops : List journal-Op) (two : Ring) (ops-2 : List journal-Op) → Goes one ops two ops-2 → Works one ops two ops-2
+works_goes one ops two ops-2 (frame, more, log, back, calm) = (frame, more, log, back)
+
+pub works_beside : (one : Ring) (ops : List journal-Op) (two : Ring) (ops-2 : List journal-Op) → Beside one two → ops-2 ≡ ops → Works one ops two ops-2
+works_beside one ops two ops-2 a same = works_goes one ops two ops-2 (goes_beside one ops two ops-2 a same)
+
+pub works_changes : (one : Ring) (ops : List journal-Op) (two : Ring) (ops-2 : List journal-Op) (id : series-SeriesId) (change : tables-Change) (n : ℕ) (done : Bool)
+    → Framed one two → Changes id change n done one.tables two.tables ops ops-2 → Works one ops two ops-2
+works_changes one ops two ops-2 id change n done frame changes =
+    let (more, log, back) = changes_unwind id change n done one.tables two.tables ops ops-2 changes in
+    (frame, more, log, back)
+
+pub works_trans : (one : Ring) (ops : List journal-Op) (two : Ring) (ops-2 : List journal-Op) (three : Ring) (ops-3 : List journal-Op)
+    → Works one ops two ops-2 → Works two ops-2 three ops-3 → Works one ops three ops-3
+works_trans one ops two ops-2 three ops-3 (frame, more, log, back) (frame-2, last, log-2, back-2) =
+    ( framed_trans one two three frame frame-2, more ++ last, log-2 ∙ ap (λ x. x ++ last) log ∙ append_assoc ops more last
+    , unwinds_trans more last one.tables two.tables three.tables back back-2)
+
+-- A new series counts nothing yet, and goes again.
+pub goes_created : (one : Ring) (ops : List journal-Op) (two : Ring) (ops-2 : List journal-Op) (id : series-SeriesId) (series : Series)
+    → Framed one two → Sets id (Some series) one.tables two.tables → whole series.state.total ≡ 0 → ops-2 ≡ ops ++ (types.journal-Op.Created id ∷ []) → Goes one ops two ops-2
+goes_created one ops two ops-2 id series frame sets none noted = (frame, types.journal-Op.Created id ∷ [], noted, back, calm)
+  where
+    back_at : (is : Bool) (was : Option Series) → Alike was (cond is None (cond is (Some series) was)) ⊎ (cond is None (cond is (Some series) was) ≡ None)
+    back_at true was = inr refl
+    back_at false was = inl (alike_refl was)
+    back : Unwinds (types.journal-Op.Created id ∷ []) one.tables two.tables
+    back is_over i = rw (sets.1 is_over i) (back_at (is_id id is_over i) (cell is_over i one.tables))
+    calm_at : (is : Bool) (was : Option Series) → Level was was → Level was (cond is (Some series) was) ⊎ Blank (cond is (Some series) was)
+    calm_at true was _ = inr none
+    calm_at false was level = inl level
+    calm : Calm one.tables two.tables
+    calm is_over i = rw (sets.1 is_over i) (calm_at (is_id id is_over i) (cell is_over i one.tables) (level_refl (cell is_over i one.tables)))
+
+-- What one change did is taken back.
+pub thins_undone : (count : ℕ) (one : Ring) (ops : List journal-Op) (two : Ring) (ops-2 : List journal-Op) (three : Ring) (ops-3 : List journal-Op)
+    → Works one ops two ops-2 → Undoes count two ops-2 three ops-3 → count ≡ length ops → (ops-3 ≡ ops) × Thins one three
+thins_undone count one ops two ops-2 three ops-3 (frame, more, log, back) (frame-2, undone) is =
+    let done = undone ops more log (sym is) in
+    ( done.0, (framed_trans one two three frame frame-2
+    , λ is_over i. elim (back is_over i) [
+        | inl alike ↦ inl (alike_trans (cell is_over i one.tables) (rewind more is_over i (cell is_over i two.tables)) (cell is_over i three.tables) alike (done.1 is_over i))
+        | inr none ↦ inr (alike_none (cell is_over i three.tables) (subst (λ it. Alike it (cell is_over i three.tables)) none (done.1 is_over i))) ]))
+
+pub thins_unmade : (one two three : Ring) (id : series-SeriesId) (now : Option Series) → Framed two three → Sets id None two.tables three.tables
+    → Framed one two → Sets id now one.tables two.tables → Thins one three
+thins_unmade one two three id now frame-2 sets-2 frame sets = (framed_trans one two three frame frame-2, back)
+  where
+    back_at : (is : Bool) (was : Option Series) → Alike was (cond is None (cond is now was)) ⊎ (cond is None (cond is now was) ≡ None)
+    back_at true was = inr refl
+    back_at false was = inl (alike_refl was)
+    back : Unwinds [] one.tables three.tables
+    back is_over i = rw (sets-2.1 is_over i, sets.1 is_over i) (back_at (is_id id is_over i) (cell is_over i one.tables))
+
+-- ---- Undoing one change after the other
+
+-- What ends in this change, and has more than the first ones, has it after them.
+last_of : (first left log : List journal-Op) (op : journal-Op) → first ++ left ≡ log ++ (op ∷ []) → length first < length (first ++ left)
+    → (rest : List journal-Op) × (left ≡ rest ++ (op ∷ [])) × (log ≡ first ++ rest)
+last_of [] left log op is _ = (log, is, refl)
+last_of (one ∷ first) left [] op is more =
+    let none : first ++ left ≡ [] = grind (is) in
+    absurd (omega (more, ap length none))
+last_of (one ∷ first) left (two ∷ log) op is more =
+    let same : one ≡ two = grind (is) in
+    let (rest, tail, front) = last_of first left log op (grind (is)) (omega (more)) in
+    (rest, tail, rw (same) (ap (λ list. two ∷ list) front))
+
+pub undoing_starts : (count : ℕ) (one : Ring) (ops : List journal-Op) → Undoing count one ops one ops count
+undoing_starts count one ops =
+    (framed_refl one, refl, λ first back is _. (back, [], is, append_nil back, λ is_over i. alike_refl (cell is_over i one.tables)))
+
+pub undoing_goes_on : (count : ℕ) (one : Ring) (ops : List journal-Op) (two : Ring) (log : List journal-Op) (three : Ring) (log-2 : List journal-Op) (counter : ℕ) (op : journal-Op)
+    → Undoing count one ops two log counter → counter < length ops → log ≡ log-2 ++ (op ∷ []) → Framed two three → Reverses op two.tables three.tables
+    → Undoing count one ops three log-2 (suc counter)
+undoing_goes_on count one ops two log three log-2 counter op (frame, long, undone) below popped frame-2 (_, reversed) =
+    ( framed_trans one two three frame frame-2
+    , omega (long, ap length popped, length-append log-2 (op ∷ []))
+    , λ first back is is_first.
+        let (left, gone, log_is, back_is, alike) = undone first back is is_first in
+        let more : length first < length (first ++ left) = omega (long, below, ap length log_is, is_first) in
+        let (rest, tail, front) = last_of first left log-2 op (sym log_is ∙ popped) more in
+        ( rest, op ∷ gone, front, back_is ∙ ap (λ list. list ++ gone) tail ∙ append_assoc rest (op ∷ []) gone
+        , λ is_over i. alike_trans (unstep op is_over i (rewind gone is_over i (cell is_over i one.tables))) (unstep op is_over i (cell is_over i two.tables)) (cell is_over i three.tables)
+            (unstep_alike op is_over i (rewind gone is_over i (cell is_over i one.tables)) (cell is_over i two.tables) (alike is_over i)) (reversed is_over i)))
+
+-- Nothing after the first changes is left.
+pub undoing_ends : (count : ℕ) (one : Ring) (ops : List journal-Op) (two : Ring) (log : List journal-Op) (three : Ring) (counter : ℕ)
+    → Undoing count one ops two log counter → (length ops ≤ counter) ⊎ (log ≡ []) → Beside two three → Undoes count one ops three log
+undoing_ends count one ops two log three counter (frame, long, undone) over beside =
+    ( framed_trans one two three frame beside.0
+    , λ first back is is_first.
+        let (left, gone, log_is, back_is, alike) = undone first back is is_first in
+        let short : length left ≡ 0 = elim over [
+            | inl past ↦ omega (long, past, ap length log_is, length-append first left, is_first)
+            | inr none ↦ omega (ap length none, ap length log_is, length-append first left) ] in
+        let none = nothing left short in
+        ( log_is ∙ ap (λ list. first ++ list) none ∙ sym (append_nil first)
+        , λ is_over i. subst (λ list. Alike (rewind list is_over i (cell is_over i one.tables)) (cell is_over i three.tables)) (sym (back_is ∙ ap (λ list. list ++ gone) none))
+            (subst (Alike (rewind gone is_over i (cell is_over i one.tables))) (sym (cells_beside two.tables three.tables beside.1 beside.2 is_over i)) (alike is_over i))))
+  where
+    nothing : (list : List journal-Op) → length list ≡ 0 → list ≡ []
+    nothing [] _ = refl
+    nothing (it ∷ list) bad = absurd (omega (bad))
+
+pub works_undone : (count : ℕ) (one : Ring) (ops : List journal-Op) (two : Ring) (ops-2 : List journal-Op) (three : Ring) (ops-3 : List journal-Op)
+    → Works one ops two ops-2 → Undoes count two ops-2 three ops-3 → count ≡ length ops → Goes one ops three ops-3
+works_undone count one ops two ops-2 three ops-3 works undoes is =
+    let (same, thin) = thins_undone count one ops two ops-2 three ops-3 works undoes is in goes_thins one ops three ops-3 thin same
+
+pub goes_calm : (one : Ring) (ops : List journal-Op) (two : Ring) (ops-2 : List journal-Op) → Goes one ops two ops-2 → Calm one.tables two.tables
+goes_calm one ops two ops-2 (_, _, _, _, calm) = calm
+
+pub thins_calm : (one two : Ring) → Thins one two → Calm one.tables two.tables
+thins_calm one two thin = calm_unwound one.tables two.tables thin.1
+
+pub works_calm : (one : Ring) (ops : List journal-Op) (two : Ring) (ops-2 : List journal-Op) → Works one ops two ops-2 → Calm one.tables two.tables → Goes one ops two ops-2
+works_calm one ops two ops-2 (frame, more, log, back) calm = (frame, more, log, back, calm)
+
+pub works_refl : (one : Ring) (ops : List journal-Op) → Works one ops one ops
+works_refl one ops = works_beside one ops one ops (beside_refl one) refl

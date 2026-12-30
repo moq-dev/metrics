@@ -1,0 +1,100 @@
+-- What the functions of a series keep, count and charge.
+from RattleGenerated.Prelude use
+    Bool, List, None, Ok, Err, Option, Result, Some, [], cond, false, length, max, true, ℕ, ⊤, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌, ◌⊎◌
+from Rattle.metrics_ring.specs.Parts use RingParts
+use Rattle.metrics_ring.types as types
+from Rattle.metrics_ring.types use series-Series, series-State, series-Store, series-StreamKind, tables-Change, limits-Budget, journal-Op, journal-Journal
+use Rattle.metrics_wire.types as wire
+pub from Rattle.metrics_wire.specs use counted, counted_point, whole
+
+abbrev pub Series : Type 0
+Series = series-Series RingParts
+
+abbrev pub charged : Series → ℕ
+charged series = series.identity_bytes + series.ring_bytes + series.heap_bytes
+
+-- What tells a series from others, and never changes.
+abbrev pub SameRow : Series → Series → Type 0
+SameRow old new = (new.node ≡ old.node) × (new.class ≡ old.class) × (new.is_floor ≡ old.is_floor) × (new.name ≡ old.name)
+    × (new.labels ≡ old.labels) × (new.kind ≡ old.kind)
+
+-- The same within one batch.
+abbrev pub SameSeries : Series → Series → Type 0
+SameSeries old new = (new.node ≡ old.node) × (new.class ≡ old.class) × (new.is_floor ≡ old.is_floor) × (new.name ≡ old.name)
+    × (new.labels ≡ old.labels) × (new.kind ≡ old.kind) × (new.batch ≡ old.batch)
+
+-- The budget and the series have the same bytes more or less.
+abbrev pub Balanced : Series → Series → limits-Budget → limits-Budget → Type 0
+Balanced old new before after = (after.used + charged old ≡ before.used + charged new) × (after.max ≡ before.max) × (after.room ≡ before.room)
+
+-- The budget has what the series was charged.
+abbrev pub Paid : Series → limits-Budget → Type 0
+Paid series budget = charged series ≤ budget.used
+
+-- No buffer gets larger than the limit, or than it was.
+abbrev pub Fits : ℕ → Series → Series → Type 0
+Fits limit old new = (length new.points.slots ≤ max limit (length old.points.slots)) × (length new.histograms.slots ≤ max limit (length old.histograms.slots))
+
+-- Changes of the points and buckets only, which say nothing of the numbers of a series.
+abbrev pub Neutral : journal-Op → Type 0
+Neutral (types.journal-Op.Created _) = ⊥
+Neutral (types.journal-Op.State _ _) = ⊥
+Neutral _ = ⊤
+
+abbrev pub AllNeutral : List journal-Op → Type 0
+AllNeutral [] = ⊤
+AllNeutral (op ∷ ops) = Neutral op × AllNeutral ops
+
+abbrev pub Extends : List journal-Op → List journal-Op → Type 0
+Extends old new = (more : List journal-Op) × (new ≡ old ++ more) × AllNeutral more
+
+-- What a change of a series borrows stays the same thing, and nothing of its surroundings changes.
+abbrev pub SameStore : series-Store → series-Store → Type 0
+SameStore old new = (new.limits ≡ old.limits) × (new.id ≡ old.id) × (new.key ≡ old.key) × (new.now_ms ≡ old.now_ms) × (new.cursor ≡ old.cursor)
+    × (new.flushed ≡ old.flushed) × (new.sealed ≡ old.sealed) × (new.budget.new ≡ old.budget.new) × (new.stats.new ≡ old.stats.new) × (new.log.new ≡ old.log.new)
+
+-- The same numbers. Only the time of the latest sample that had to go early may differ, which moving points out changes.
+abbrev pub SameNumbers : series-State → series-State → Type 0
+SameNumbers old new = new ≡ record old { evicted_ms = new.evicted_ms }
+
+-- What a function that moves points does. The numbers of the series don't change.
+abbrev pub Moves : Series → Series → series-Store → series-Store → Type 0
+Moves old new before after =
+    SameSeries old new × Balanced old new before.budget.old after.budget.old × Fits before.limits.max_points_per_series old new
+    × Extends before.log.old.ops after.log.old.ops × SameStore before after × SameNumbers old.state new.state
+
+-- What a sample does to a series: what a move does, and new numbers.
+abbrev pub Alters : Series → Series → series-Store → series-Store → Type 0
+Alters old new before after =
+    SameSeries old new × Balanced old new before.budget.old after.budget.old × Fits before.limits.max_points_per_series old new
+    × Extends before.log.old.ops after.log.old.ops × SameStore before after
+
+-- What a sample adds if all of it counts: an integer, or the observations of a histogram.
+abbrev pub amount : wire.model-SamplePointValue → ℕ
+amount = counted
+
+abbrev pub cumulative : series-StreamKind → Bool
+cumulative types.series-StreamKind.CumulativeInteger = true
+cumulative types.series-StreamKind.CumulativeFloat = true
+cumulative types.series-StreamKind.CumulativeHistogram = true
+cumulative _ = false
+
+-- Without a snapshot, nothing says how much of a cumulative stream was counted before.
+abbrev pub Unseen : Series → Type 0
+Unseen series = (series.state.last ≡ None) × (series.last_histogram ≡ None)
+
+-- What a sample of this amount does to the total of its series. A delta counts whole. A snapshot never adds more than
+-- it says, and never takes away. The first one adds all if the stream is new, and nothing if it may have been counted already.
+abbrev pub Counts : tables-Change → ℕ → Series → Series → Type 0
+Counts types.tables-Change.End n old new = whole new.state.total ≡ whole old.state.total
+Counts (types.tables-Change.Sample kind is_new) n old new = (old.kind ≡ kind) × cond (cumulative kind)
+    ( (whole new.state.total ≤ whole old.state.total + n)
+    × (Unseen old → is_new ≡ false → whole new.state.total ≡ whole old.state.total)
+    × (Unseen old → is_new ≡ true → whole new.state.total ≡ whole old.state.total + n)
+    × (whole old.state.total ≤ whole new.state.total))
+    (whole new.state.total ≡ whole old.state.total + n)
+
+-- What `undo` does besides the numbers: no more bytes than are paid, and no larger buffers.
+abbrev pub Reverts : Series → Series → limits-Budget → limits-Budget → Type 0
+Reverts old new before after = SameSeries old new × Balanced old new before after
+    × (length new.points.slots ≤ length old.points.slots) × (length new.histograms.slots ≤ length old.histograms.slots)

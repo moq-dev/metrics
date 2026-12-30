@@ -1,0 +1,154 @@
+-- The sums that follow from the steps of a batch, and how steps follow each other.
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, inl, inr, min, refl, true, ℕ, ◌+◌, ◌-◌, ◌++◌, ◌≡◌, ◌≤◌, ◌⊎◌, ◌∷◌, ◌≢◌
+from Prim.Native.Nat use suc, zero
+from native.Bool use eqb, eqb-eq-true_iff
+from Rattle.metrics_ring.crate.proofs.Slab use put_total, same_total
+from Rattle.metrics_ring.crate.proofs.Theory use balances_calm, balances_trans, calm_refl, calm_trans
+from Rattle.metrics_ring.specs.Ledger use Balances, Calm, cell, Changes, Choice, found_at, is_id, live, mass, Ring, Taken, Tables
+from Rattle.metrics_ring.specs.Series use Counts, cumulative, SameRow, Series, whole
+from Rattle.metrics_ring.specs.Slab use at, Put, total, weigh
+from Rattle.metrics_ring.specs.Story use Applies, Starts, blank, bump, came, Commits, folds, From, Gone, is_over, most, Same, Step, stores, Story, Takes
+use Rattle.metrics_ring.types as types
+from Rattle.metrics_ring.types use series-SeriesId, series-StreamKind, slab-Entry, source-CommitSummary, journal-Op
+from Rattle.metrics_wire.types use model-SamplePoint
+from Rattle.metrics_wire.specs use counted_point, start_point
+from std.Path use ap, subst, sym, ◌∙◌
+
+counts_rise : (kind : series-StreamKind) (is_new : Bool) (n : ℕ) (old new : Series) → Counts (types.tables-Change.Sample kind is_new) n old new → whole old.state.total ≤ whole new.state.total
+counts_rise kind is_new n old new counts = go (cumulative kind) counts.1
+  where
+    go : (is : Bool) → cond is
+        ( (whole new.state.total ≤ whole old.state.total + n)
+        × (((old.state.last ≡ None) × (old.last_histogram ≡ None)) → is_new ≡ false → whole new.state.total ≡ whole old.state.total)
+        × (((old.state.last ≡ None) × (old.last_histogram ≡ None)) → is_new ≡ true → whole new.state.total ≡ whole old.state.total + n)
+        × (whole old.state.total ≤ whole new.state.total))
+        (whole new.state.total ≡ whole old.state.total + n) → whole old.state.total ≤ whole new.state.total
+    go true (_, _, _, least) = least
+    go false exact = omega (exact)
+
+-- One slot has a series with a higher total, and no other slot changed.
+one_more : (pick : Series → Bool) (i : ℕ) (was now : Series) (old new : List (slab-Entry Series)) → at old i ≡ Some was
+    → ((j : ℕ) → at new j ≡ cond (eqb i j) (Some now) (at old j)) → pick now ≡ pick was → whole was.state.total ≤ whole now.state.total
+    → total (mass pick) new ≡ total (mass pick) old + cond (pick was) (whole now.state.total - whole was.state.total) 0
+one_more pick i was now old new here cells same rise =
+    let put : Put i (Some now) old new =
+        ( cells i ∙ ap (λ is. cond is (Some now) (at old i)) ((eqb-eq-true_iff i i).1 refl)
+        , λ j other. cells j ∙ ap (λ is. cond is (Some now) (at old j)) (apart j other) ) in
+    let sum = put_total (mass pick) i (Some now) old new put in
+    let before : weigh (mass pick) (at old i) ≡ mass pick was = ap (weigh (mass pick)) here in
+    let after : mass pick now ≡ cond (pick was) (whole now.state.total) 0 = ap (λ is. cond is (whole now.state.total) 0) same in
+    go (pick was) refl sum before after
+  where
+    apart : (j : ℕ) → j ≢ i → eqb i j ≡ false
+    apart j other = go-2 (eqb i j) refl
+      where
+        go-2 : (is : Bool) → eqb i j ≡ is → is ≡ false
+        go-2 true is = absurd (other (sym ((eqb-eq-true_iff i j).0 is)))
+        go-2 false _ = refl
+    go : (is : Bool) → pick was ≡ is → total (mass pick) new + weigh (mass pick) (at old i) ≡ total (mass pick) old + mass pick now
+        → weigh (mass pick) (at old i) ≡ mass pick was → mass pick now ≡ cond (pick was) (whole now.state.total) 0
+        → total (mass pick) new ≡ total (mass pick) old + cond (pick was) (whole now.state.total - whole was.state.total) 0
+    go true is sum before after =
+        rw (is) (omega (sum, before, after ∙ ap (λ is. cond is (whole now.state.total) 0) is, ap (λ is. cond is (whole was.state.total) 0) is, rise))
+    go false is sum before after =
+        rw (is) (omega (sum, before, after ∙ ap (λ is. cond is (whole now.state.total) 0) is, ap (λ is. cond is (whole was.state.total) 0) is))
+
+-- A step adds what its sample added, and nothing goes.
+takes_balances : (step : Step) → Takes step → Balances step.before step.after [] (came (step ∷ []))
+takes_balances step (found, cells, row, counts, starts) choice = go step.id found cells
+  where
+    pick : Series → Bool
+    pick = choice.0
+    rise : whole step.was.state.total ≤ whole step.now.state.total
+    rise = counts_rise step.kind step.is_new _ step.was step.now counts
+    same : choice.0 step.now ≡ choice.0 step.was
+    same = choice.1 step.was step.now row
+    go : (id : series-SeriesId) → found_at id step.before ≡ Some step.was
+        → ((over : Bool) (i : ℕ) → cell over i step.after ≡ cond (is_id id over i) (Some step.now) (cell over i step.before))
+        → live choice.0 step.after + 0 ≡ live choice.0 step.before
+            + (cond (choice.0 step.was) (whole step.now.state.total - whole step.was.state.total) 0 + 0)
+    go (types.series-SeriesId.Exact slot) found cells =
+        omega ( one_more choice.0 slot.index step.was step.now step.before.exact.entries step.after.exact.entries found (cells false) same rise
+              , same_total (mass choice.0) step.before.overflow.entries step.after.overflow.entries (cells true))
+    go (types.series-SeriesId.Overflow slot) found cells =
+        omega ( one_more choice.0 slot.index step.was step.now step.before.overflow.entries step.after.overflow.entries found (cells true) same rise
+              , same_total (mass choice.0) step.before.exact.entries step.after.exact.entries (cells false))
+
+-- What the series have after a batch, and what the evicted ones had, is what the series had before and what the accepted samples added.
+pub conserves : (old : Tables) (steps : List Step) (new : Tables) → Story old steps new → (gone : List Series) × Gone old steps gone × Balances old new gone (came steps)
+conserves old [] new calm = balances_calm old new calm
+conserves old (step ∷ rest) new (calm, takes, story) =
+    let (one, from, first) = balances_calm old step.before calm in
+    let (two, gone, last) = conserves step.after rest new story in
+    ( one ++ two, (one, two, refl, from, gone)
+    , balances_trans old step.before new one two [] (came (step ∷ rest)) first
+        (balances_trans step.before step.after new [] two (came (step ∷ [])) (came rest) (takes_balances step takes) last))
+
+-- ---- One step after the other
+
+pub story_calm : (old : Tables) (steps : List Step) (two new : Tables) → Story old steps two → Calm two new → Story old steps new
+story_calm old [] two new story calm = calm_trans old two new story calm
+story_calm old (step ∷ rest) two new (first, takes, story) calm = (first, takes, story_calm step.after rest two new story calm)
+
+calm_story : (old two : Tables) (steps : List Step) (new : Tables) → Calm old two → Story two steps new → Story old steps new
+calm_story old two [] new calm story = calm_trans old two new calm story
+calm_story old two (step ∷ rest) new calm (first, takes, story) = (calm_trans old two step.before calm first, takes, story)
+
+pub story_append : (old : Tables) (steps : List Step) (two : Tables) (more : List Step) (new : Tables) → Story old steps two → Story two more new → Story old (steps ++ more) new
+story_append old [] two more new calm story = calm_story old two more new calm story
+story_append old (step ∷ rest) two more new (first, takes, story) last = (first, takes, story_append step.after rest two more new story last)
+
+folds_append : (one two : List Step) → folds (one ++ two) ≡ folds one + folds two
+folds_append [] two = omega (refl {a = folds two})
+folds_append (step ∷ one) two = omega (folds_append one two)
+
+stores_append : (one two : List Step) → stores (one ++ two) ≡ stores one + stores two
+stores_append [] two = omega (refl {a = stores two})
+stores_append (step ∷ one) two = omega (stores_append one two)
+
+pub commits_start : (tables : Tables) (summary : source-CommitSummary) → summary.stored ≤ most → summary.folded ≤ most → Commits tables tables summary summary
+commits_start tables summary stored folded = ([], 0, calm_refl tables, omega (folded), omega (stored))
+
+pub commits_calm : (old two new : Tables) (start mid end : source-CommitSummary) → Commits old two start mid → Calm two new → Same mid end → Commits old new start end
+commits_calm old two new start mid end (steps, ends, story, folded, stored) calm same =
+    (steps, ends, story_calm old steps two new story calm, same.1 ∙ folded, same.0 ∙ stored)
+
+pub commits_applies : (point : model-SamplePoint) (old two new : Tables) (start mid end : source-CommitSummary)
+    → Commits old two start mid → Applies point two new mid end → Commits old new start end
+commits_applies point old two new start mid end (steps, ends, story, folded, stored) (inl (calm, same, inl same-2)) =
+    (steps, ends, story_calm old steps two new story calm, same ∙ folded, same-2 ∙ stored)
+commits_applies point old two new start mid end (steps, ends, story, folded, stored) (inl (calm, same, inr (_, more))) =
+    (steps, suc ends, story_calm old steps two new story calm, same ∙ folded, omega (more, stored))
+commits_applies point old two new start mid end (steps, ends, story, folded, stored) (inr (step, _, last, stored-2, folded-2)) =
+    ( steps ++ (step ∷ []), ends, story_append old steps two (step ∷ []) new story last
+    , folded_is (is_over step.id) refl, stored_is (is_over step.id) refl)
+  where
+    folded_is : (is : Bool) → is_over step.id ≡ is → end.folded ≡ min (start.folded + folds (steps ++ (step ∷ []))) most
+    folded_is true is = omega (folded, folded-2 ∙ ap (λ is. cond is (bump mid.folded) mid.folded) is, folds_append steps (step ∷ []), ap {B = ℕ} (λ is. cond is 1 0) is)
+    folded_is false is = omega (folded, folded-2 ∙ ap (λ is. cond is (bump mid.folded) mid.folded) is, folds_append steps (step ∷ []), ap {B = ℕ} (λ is. cond is 1 0) is)
+    stored_is : (is : Bool) → is_over step.id ≡ is → end.stored ≡ min (start.stored + (stores (steps ++ (step ∷ [])) + ends)) most
+    stored_is true is = omega (stored, stored-2 ∙ ap (λ is. cond is mid.stored (bump mid.stored)) is, stores_append steps (step ∷ []), ap {B = ℕ} (λ is. cond is 0 1) is)
+    stored_is false is = omega (stored, stored-2 ∙ ap (λ is. cond is mid.stored (bump mid.stored)) is, stores_append steps (step ∷ []), ap {B = ℕ} (λ is. cond is 0 1) is)
+
+-- What `change` did is a step, if it went through.
+pub step_of : (id : series-SeriesId) (kind : series-StreamKind) (is_new : Bool) (point : model-SamplePoint) (forgotten : Option ℕ) (old new : Tables) (ops ops-2 : List journal-Op)
+    → Changes id (types.tables-Change.Sample kind is_new) (counted_point point) true old new ops ops-2 → (is_new ≡ true → Starts (start_point point) forgotten)
+    → (step : Step) × Takes step × (step.point ≡ point) × (step.forgotten ≡ forgotten) × (step.before ≡ old) × (step.after ≡ new) × (is_over step.id ≡ is_over id)
+step_of id kind is_new point forgotten old new ops ops-2 (_, inl (bad, _, _)) starts = absurd (grind (bad))
+step_of id kind is_new point forgotten old new ops ops-2 (_, inr (was, now, found, cells, (row, counts, _, _, _))) starts =
+    ( record { before = old; after = new; id = id; was = was; now = now; kind = kind; is_new = is_new; point = point; forgotten = forgotten }
+    , (found, cells, row, counts refl, starts), refl, refl, refl, refl, refl)
+
+-- A sample that was accepted, between what made room for it and what was noted about it.
+pub applied : (point : model-SamplePoint) (old before after new : Tables) (start end : source-CommitSummary) (is_folded : Bool)
+    → Calm old before → Calm after new
+    → ((step : Step) × Takes step × (step.point ≡ point) × (step.before ≡ before) × (step.after ≡ after) × (is_over step.id ≡ is_folded))
+    → end.stored ≡ cond is_folded start.stored (bump start.stored) → end.folded ≡ cond is_folded (bump start.folded) start.folded
+    → Applies point old new start end
+applied point old before after new start end is_folded calm calm-2 (step, takes, is_point, is_before, is_after, is_over) stored folded =
+    inr ( step, is_point, (subst (Calm old) (sym is_before) calm, takes, subst (λ tables. Calm tables new) (sym is_after) calm-2)
+        , stored ∙ ap (λ is. cond is start.stored (bump start.stored)) (sym is_over), folded ∙ ap (λ is. cond is (bump start.folded) start.folded) (sym is_over))
+
+pub commits_after : (old two new : Tables) (start end : source-CommitSummary) → Calm old two → Commits two new start end → Commits old new start end
+commits_after old two new start end calm (steps, ends, story, folded, stored) = (steps, ends, calm_story old two steps new calm story, folded, stored)

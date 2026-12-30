@@ -1,23 +1,28 @@
-# [M] Prove Delta conservation, no-fake-increase, and memory bounds for metrics_ring
+# [L] Prove lookups, batch identity, buckets and the rest of rollback for metrics_ring
 
 ## Goal
 
-Formally prove in Rattle (`.antt` specs and proofs) the core correctness and resource-bound invariants of the reshaped `rattle/metrics_ring::HotRing` across arbitrary call sequences — Delta conservation, zero fake cumulative increases, `Limits` enforcement, and `memory_bytes <= max_bytes` — and update `rattle/metrics_ring/README.md`'s `<!-- proven -->` table.
+`rattle/metrics_ring` proves that its totals are conserved over the steps of a batch, that its tables stay within their limits and `max_bytes`, and that a refused batch leaves the totals that are there. Prove what its `<!-- proven -->` table still lists as tested:
 
-Non-goals: modifying `HotRing`'s public API or runtime layout beyond minor proof-structuring refactors.
+- **Lookups:** a lookup finds a series, tombstone or emitter if it is in its slab, and walking the lists of a prefix finds all that it counts. So a cumulative snapshot of a stream with a tombstone adds nothing, a fresh stream counts in full exactly if it started after `forgotten_ms` and has no tombstone, and a batch ID that was applied and is still in the 128-ID window of a run that is kept gives `Duplicate`. An ID behind that window gives `Stale`, and one of a displaced run is not covered.
+- **Batch identity:** the steps of `Commits` are the batch's own samples, each at most once, and a series that takes a sample has its name, scope and labels, or is the overflow series of a prefix of its scope.
+- **Names:** a symbol and a prefix slot keep their text while anything refers to them, so conservation is about names and scopes, not slots.
+- **Buckets:** the count of each bucket of Delta histograms is conserved up to scale reduction, over the points that are held and those that went.
+- **Rollback:** `Backpressure` also restores `last_histogram`, the points and the events that were not too old, and takes nothing but series that ended or were idle, emitters that were idle, and events past the window.
+- **Limits:** `max_tenants` bounds the children of the root, only the root and tenants have reserved floors, and `max_label_values` and `max_deltas` hold.
+
+Non-goals: changing `HotRing`'s public API or runtime layout beyond minor refactors for the proofs, and the order in which sums of floats are rounded.
 
 ## Plan
 
-- **Compositional PCM ghost state & proof architecture (`rattle/metrics_ring/specs/`, `proofs/`):**
-  - Model `Budget` byte shares (`used + left == max_bytes`), Delta mass accounting (`live + evicted == accepted`), and string-pool reference counts with zero-cost **`std::algebra` (`core::algebra::{Algebra, Element}`)** resource algebras so every `charge`/`refund`/`insert`/`evict` verifies locally instead of re-summing all five slabs globally.
-  - State and prove partition invariants for the disjoint `exact_series` and `overflow_series` slabs (hash chains, LRU order, and free list partition the slots), list-model invariants for per-series circular `Ring` buffers, reference-count invariants for the size-classed string/symbol pool, and per-prefix `first_child`/`next_sibling`, `first_series`, `first_overflow`, and `first_event` links and counters via **`impl Model` (`ghost facts` / `by_decoding`, `NAME-fields`)**.
-  - Keep proving fast and maintainable with built-in stdlib rulesets (`joining`, `growing`, `removing`, `deduplicating`, `zeroing`, `with_maps`, `with_elements`), cache-isolated **`proofs/Facts.antt`** (which has the facts of the models that are there, since `proofs/Impls.antt` could not see `crate.goals`), hybrid starred clauses (`f-CALL*-rest` / `RestAfterCall`) + `prove!` hints on multi-slab mutations (`ingest`/`evict`), and `{! grind ... !}` → `grind_qf` distillation.
-- **Theorem-level safety & conservation properties:**
-  - **Delta conservation:** for any metric name, the sum of totals across live integer Delta series (exact + overflow) plus evicted series totals equals the sum of all integer Delta samples that `ingest` reported as stored or folded; for Delta exponential histograms, total observation counts conserve identically across live + evicted series, and per-bucket counts conserve across currently held points plus ghost-tracked evicted/wrapped points up to scale reduction (composing with `metrics_sketch`'s proven mass conservation).
-  - **No fake increase:** a cumulative snapshot adds `0` when its `start_ms` is `None` and the series has no prior snapshot, when the series still has an active tombstone, or when its `start_ms` is `Some(t)` with `t <= forgotten_ms` after tombstone displacement (while genuinely new post-`forgotten_ms` streams with `start_ms > forgotten_ms` count in full).
-  - **Strict `Limits`, auth containment, transactional dedup, & byte bounds:** series, prefixes, overflow floors/caps, points, events, emitters, and symbol-pool entries remain within `Limits`, `memory_bytes` equals the charged total and never exceeds `max_bytes`, `HotRing::ingest` never stores a sample or event outside `source.grant` / `source.role`, and `IngestOutcome::Unauthorized` / `Backpressure` leave the emitter dedup bitmap unchanged.
-- **Verification:**
-  - Regenerate MIR hashes on Linux with `quest gate snek prove --write --affected metrics_ring`, verify with `just prove`, pass `just test` (Rust and wasm32), and update `rattle/metrics_ring/README.md` to promote these claims from tested to proven.
+Decided 2026-12-30 (orchestrator, `/quest-run`): split in two. [#79](https://github.com/moq-dev/metrics/pull/79) proved that integer and histogram observation totals are conserved over the steps of a batch, that the tables stay within their limits and `memory_bytes` within `max_bytes`, and that `Backpressure` leaves totals and batch IDs as they were. This quest is part 2, everything below, and closes #16.
+
+- **Lookups:** give `Slab` the invariant that the entries of a bucket are exactly its hash chain, without a cycle, and that the free list and the order of use have the rest, kept by `insert`, `remove`, `touch`, `join` and `part`. Then `find_tagged`, `Slab::first` and `emitter` get an "if nothing is found, nothing is there" clause, and `Takes` in `specs/Story.antt` gets the ring's own watermark and tombstones.
+- **Batch identity:** let `link_groups` and `take_point` say which sample of the batch each cursor is at, and carry the list of the taken ones in the `counted` clauses, so that `Step.point` is tied to the batch. `Applies` says it already for one sample.
+- **Names:** prove that the references of a symbol are the series and labels that use it, by a sum over all slots as `Counted` has for prefixes.
+- **Buckets:** `metrics_sketch` proves only the sum over all buckets. Prove first in that crate that `merge` and `reduce` conserve each bucket of the coarser scale, then model the points of a series as a list and add those counts to `whole` as a second measure of the same `Story`.
+- **Rollback:** add `last_histogram` to `restored` and `Alike` through `Op::Snapshot`, then the points through `Op::Popped`.
+- Promote each claim in `rattle/metrics_ring/README.md` as it is proven, and keep the Rust tests as the independent check.
 
 ## Closes
 

@@ -59,6 +59,8 @@ impl HotRing {
     /// Copies the events of a batch that can be stored, and holds their prefixes, so that nothing is left that can fail.
     pub(crate) fn stage_events(&mut self, source: &Source, batch: &Batch, summary: &mut CommitSummary) -> Result<Vec<StoredEvent>, BackpressureReason>
         requires { specs.PermittedEvents source.now.grant source.now.role batch.now.events }
+        ensures { specs.ledger.Thins self.old self.new }
+        ensures same { specs.story.Same summary.old summary.new }
     {
         let mut staged = Vec::new();
         if staged.try_reserve_exact(batch.events().len()).is_err() { return Err(BackpressureReason::AllocationFailed); }
@@ -80,12 +82,18 @@ impl HotRing {
         Ok(staged)
     }
 
-    fn refuse_event(&mut self, summary: &mut CommitSummary) {
+    fn refuse_event(&mut self, summary: &mut CommitSummary)
+        ensures { specs.ledger.Still self.old self.new }
+        ensures same { specs.story.Same summary.old summary.new }
+    {
         count(&mut self.stats.events_dropped);
         summary.dropped_events_limit = summary.dropped_events_limit.saturating_add(1);
     }
 
-    fn refuse_duplicate(&mut self, summary: &mut CommitSummary) {
+    fn refuse_duplicate(&mut self, summary: &mut CommitSummary)
+        ensures { specs.ledger.Still self.old self.new }
+        ensures same { specs.story.Same summary.old summary.new }
+    {
         count(&mut self.stats.duplicate_events);
         summary.dropped_events_duplicate = summary.dropped_events_duplicate.saturating_add(1);
     }
@@ -94,10 +102,11 @@ impl HotRing {
     /// shorter one, where others would lose theirs to it.
     fn stage_event(&mut self, source: &Source, run_id: u128, event: &Event) -> Result<Option<StoredEvent>, Refusal>
         requires { specs.Permitted source.now.grant source.now.role event.now.scope.text event.now.kind }
+        ensures { specs.ledger.Thins self.old self.new }
     {
         let at = event.timestamp_ms();
-        let is_future = at > self.now_ms.saturating_add(self.limits.of.max_future_ms);
-        if is_future || at.saturating_add(self.limits.of.window_ms) < self.now_ms { return Err(Refusal::Late); }
+        let is_future = at > self.now_ms.saturating_add(self.tables.limits.of.max_future_ms);
+        if is_future || at.saturating_add(self.tables.limits.of.window_ms) < self.now_ms { return Err(Refusal::Late); }
         if self.has_event(source.emitter_id, run_id, event) { return Ok(None); }
         let labels = Stamped { peer: event.labels().pairs(), verified: source.metadata.pairs() };
         let reached = self.reach(event.scope().as_str());
@@ -120,18 +129,21 @@ impl HotRing {
     /// An emitter may number the events of each scope on their own, so the scope is part of what makes two the same.
     fn has_event(&self, emitter_id: u64, run_id: u128, event: &Event) -> bool {
         let tag = self.seeds.event(emitter_id, run_id, event.seq(), event.scope().as_str());
-        let mut at = self.events.first(tag);
-        for _ in 0..self.events.len() {
+        let mut at = self.tables.events.first(tag);
+        for _ in 0..self.tables.events.len() {
             let Some(index) = at else { return false; };
-            let Some(stored) = self.events.get(index) else { return false; };
+            let Some(stored) = self.tables.events.get(index) else { return false; };
             let is_same = stored.event.seq() == event.seq() && stored.event.scope().as_str() == event.scope().as_str();
             if is_same && stored.emitter_id == emitter_id && stored.run_id == run_id { return true; }
-            at = self.events.after(index, tag);
+            at = self.tables.events.after(index, tag);
         }
         false
     }
 
-    pub(crate) fn store_events(&mut self, staged: Vec<StoredEvent>, summary: &mut CommitSummary) {
+    pub(crate) fn store_events(&mut self, staged: Vec<StoredEvent>, summary: &mut CommitSummary)
+        ensures { specs.ledger.Beside self.old self.new }
+        ensures same { specs.story.Same summary.old summary.new }
+    {
         for event in staged {
             let node = event.node;
             // One batch can have the same event twice.
@@ -143,60 +155,45 @@ impl HotRing {
     }
 
     /// The prefix's own oldest events make room for a new one, and then the oldest of all if every slot is taken.
-    fn append_event(&mut self, mut stored: StoredEvent) -> bool {
+    fn append_event(&mut self, mut stored: StoredEvent) -> bool
+        ensures { specs.ledger.Beside self.old self.new }
+    {
         let node = stored.node;
         let bytes = stored.bytes;
-        let Some(prefix) = self.prefixes.get(node) else { return false; };
-        if self.budget.left().saturating_add(prefix.event_bytes) < bytes { return false; }
+        let Some(prefix) = self.tables.prefixes.get(node) else { return false; };
+        if self.tables.budget.left().saturating_add(prefix.event_bytes) < bytes { return false; }
         for _ in 0..prefix.events {
-            let Some(prefix) = self.prefixes.get(node) else { return false; };
-            let has_room = prefix.events < self.limits.of.max_events_per_scope && !self.events.is_full() && self.budget.left() >= bytes;
+            let Some(prefix) = self.tables.prefixes.get(node) else { return false; };
+            let has_room = prefix.events < self.tables.limits.of.max_events_per_scope && !self.tables.events.is_full() && self.tables.budget.left() >= bytes;
             if has_room { break; }
             let Some(oldest) = prefix.first_event else { break; };
             self.evict_event(oldest);
         }
-        if self.budget.left() < bytes { return false; }
-        if self.events.is_full() {
-            let Some(oldest) = self.events.oldest() else { return false; };
+        if self.tables.budget.left() < bytes { return false; }
+        if self.tables.events.is_full() {
+            let Some(oldest) = self.tables.events.oldest() else { return false; };
             self.evict_event(oldest);
         }
-        if !self.budget.charge(bytes) { return false; }
         let cursor = self.cursor;
         stored.cursor = cursor;
         let tag = self.seeds.event(stored.emitter_id, stored.run_id, stored.event.seq(), stored.event.scope().as_str());
-        let Some(index) = self.events.insert(tag, stored) else { self.budget.refund(bytes); return false; };
+        let Some(index) = self.tables.add_event(tag, stored) else { return false; };
         self.cursor = self.cursor.saturating_add(1);
-        let last = match self.prefixes.get_mut(node) {
-            Some(prefix) => {
-                prefix.events = prefix.events.saturating_add(1);
-                prefix.event_bytes = prefix.event_bytes.saturating_add(bytes);
-                if prefix.first_event.is_none() { prefix.first_event = Some(index); }
-                prefix.last_event.replace(index)
-            }
-            None => None,
-        };
-        self.events.join(last, index, None);
         if let Some(event) = self.event_key(index) { self.deltas.publish(IngestDelta::EventStored { event, cursor }); }
         true
     }
 
-    pub(crate) fn event_key(&self, at: EventSlot) -> Option<EventKey> { Some(EventKey { slot: self.events.key(at)?, ring: self.ring_tag() }) }
+    pub(crate) fn event_key(&self, at: EventSlot) -> Option<EventKey> { Some(EventKey { slot: self.tables.events.key(at)?, ring: self.ring_tag() }) }
 
     #[cold]
-    pub(crate) fn evict_event(&mut self, index: EventSlot) {
+    pub(crate) fn evict_event(&mut self, index: EventSlot)
+        ensures { specs.ledger.Beside self.old self.new }
+    {
         let event = self.event_key(index);
-        let (previous, next) = self.events.part(index);
-        let Some(stored) = self.events.remove(index) else { return; };
+        let Some(stored) = self.tables.remove_event(index) else { return; };
         if let Some(event) = event { self.deltas.publish(IngestDelta::EventEvicted { event, cursor: stored.cursor }); }
-        self.budget.refund(stored.bytes);
         count(&mut self.stats.evicted_events);
         if stored.cursor > self.flushed { count(&mut self.stats.unflushed_events); }
-        if let Some(prefix) = self.prefixes.get_mut(stored.node) {
-            if prefix.first_event == Some(index) { prefix.first_event = next; }
-            if prefix.last_event == Some(index) { prefix.last_event = previous; }
-            prefix.events = prefix.events.saturating_sub(1);
-            prefix.event_bytes = prefix.event_bytes.saturating_sub(stored.bytes);
-        }
         self.prune(stored.node);
     }
 }

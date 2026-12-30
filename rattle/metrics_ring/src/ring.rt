@@ -20,18 +20,26 @@ impl<T> Model for Ring<T> {
 }
 
 impl<T> Ring<T> {
-    pub fn new() -> Ring<T> { Ring { slots: Vec::new(), head: 0, len: 0 } }
+    pub fn new() -> Ring<T>
+        ensures { (result.len ≡ 0) × (length result.slots ≡ 0) }
+    { Ring { slots: Vec::new(), head: 0, len: 0 } }
 
     /// An empty ring with a buffer, or nothing without memory.
-    pub fn housed(capacity: usize) -> Option<Ring<T>> where T: Drop { Some(Ring { slots: Ring::<T>::buffer(capacity)?, head: 0, len: 0 }) }
+    pub fn housed(capacity: usize) -> Option<Ring<T>> where T: Drop
+        ensures { (ring : _) → result ≡ Some ring → (ring.len ≡ 0) × (length ring.slots ≡ capacity) }
+    { Some(Ring { slots: Ring::<T>::buffer(capacity)?, head: 0, len: 0 }) }
 
     /// What a buffer with this capacity allocates.
     pub fn bytes(capacity: usize) -> u64 {
         (capacity as u64).saturating_mul(std::mem::size_of::<Option<T>>() as u64)
     }
 
-    pub fn len(&self) -> usize { self.len }
-    pub fn capacity(&self) -> usize { self.slots.len() }
+    pub fn len(&self) -> usize
+        ensures { result ≡ self.now.len }
+    { self.len }
+    pub fn capacity(&self) -> usize
+        ensures { result ≡ length self.now.slots }
+    { self.slots.len() }
     pub fn is_full(&self) -> bool
         ensures { result ≡ leb (length self.now.slots) self.now.len }
     { self.len >= self.slots.len() }
@@ -45,13 +53,17 @@ impl<T> Ring<T> {
     /// The oldest value has index 0.
     pub fn get(&self, index: usize) -> Option<&T> { self.slots.get(self.position(index)?)?.as_ref() }
 
-    pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut T>
+        ensures { (self.new.len ≡ self.old.len) × (length self.new.slots ≡ length self.old.slots) }
+    {
         let at = self.position(index)?;
         self.slots.get_mut(at)?.as_mut()
     }
 
     /// An empty buffer for `rehouse`, or nothing without memory.
-    pub fn buffer(capacity: usize) -> Option<Vec<Option<T>>> where T: Drop {
+    pub fn buffer(capacity: usize) -> Option<Vec<Option<T>>> where T: Drop
+        ensures { (slots : _) → result ≡ Some slots → length slots ≡ capacity }
+    {
         let mut slots = Vec::new();
         slots.try_reserve_exact(capacity).ok()?;
         // The room is reserved, so this can't fail.
@@ -59,13 +71,17 @@ impl<T> Ring<T> {
         Some(slots)
     }
 
-    fn take(&mut self, index: usize) -> Option<T> {
+    fn take(&mut self, index: usize) -> Option<T>
+        ensures { (self.new.len ≡ self.old.len) × (length self.new.slots ≡ length self.old.slots) }
+    {
         let at = self.position(index)?;
         self.slots.get_mut(at)?.take()
     }
 
     /// Moves everything to a buffer of `buffer`, and gives the empty old one. The new one has to have room for all.
-    pub fn rehouse(&mut self, mut slots: Vec<Option<T>>) -> Vec<Option<T>> where T: Drop {
+    pub fn rehouse(&mut self, mut slots: Vec<Option<T>>) -> Vec<Option<T>> where T: Drop
+        ensures { (length self.new.slots ≡ length slots) × (length result ≡ length self.old.slots) }
+    {
         for index in 0..self.len { if let Some(place) = slots.get_mut(index) { *place = self.take(index); } }
         self.head = 0;
         self.len = self.len.min(slots.len());
@@ -73,7 +89,9 @@ impl<T> Ring<T> {
     }
 
     /// Puts a value after the newest one, and refuses it if the buffer is full.
-    pub fn push(&mut self, value: T) -> bool where T: Drop {
+    pub fn push(&mut self, value: T) -> bool where T: Drop
+        ensures { length self.new.slots ≡ length self.old.slots }
+    {
         if self.is_full() { return false; }
         let Some(end) = self.head.checked_add(self.len) else { return false; };
         let at = if end >= self.slots.len() { end - self.slots.len() } else { end };
@@ -83,7 +101,9 @@ impl<T> Ring<T> {
         true
     }
 
-    pub fn pop(&mut self) -> Option<T> {
+    pub fn pop(&mut self) -> Option<T>
+        ensures { length self.new.slots ≡ length self.old.slots }
+    {
         let at = self.position(0)?;
         let value = self.slots.get_mut(at)?.take();
         let next = at.saturating_add(1);
@@ -93,7 +113,9 @@ impl<T> Ring<T> {
     }
 
     /// Puts a value before the oldest one, to undo `pop`.
-    pub fn push_first(&mut self, value: T) -> bool where T: Drop {
+    pub fn push_first(&mut self, value: T) -> bool where T: Drop
+        ensures { length self.new.slots ≡ length self.old.slots }
+    {
         if self.is_full() { return false; }
         let at = match self.head.checked_sub(1) { Some(at) => at, None => self.slots.len().saturating_sub(1) };
         let Some(place) = self.slots.get_mut(at) else { return false; };
@@ -104,7 +126,9 @@ impl<T> Ring<T> {
     }
 
     /// Takes the newest one out, to undo `push`.
-    pub fn pop_last(&mut self) -> Option<T> {
+    pub fn pop_last(&mut self) -> Option<T>
+        ensures { length self.new.slots ≡ length self.old.slots }
+    {
         let at = self.position(self.len.checked_sub(1)?)?;
         let value = self.slots.get_mut(at)?.take();
         self.len = self.len.saturating_sub(1);

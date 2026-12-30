@@ -1,0 +1,161 @@
+//! What a canonical plan asks of each series, group and frame, so that nothing on the way of a sample reads the plan.
+
+use metrics_core::Finite;
+use metrics_query::{AggregateOp, QueryError, RateOp, SignalKind, SignalOperatorMatrix};
+use metrics_ring::StreamKind;
+use metrics_sketch::ExpHistogram;
+use metrics_ring::series::PointValue;
+use crate::exact::{ExactSum, HUGE};
+use metrics_wire::model::{CounterValue, GaugeValue};
+
+/// How the values of a series become the one that counts for its group.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum Measure {
+    /// The newest gauge.
+    Newest,
+    /// The newest gauge in the window minus the oldest one.
+    Change,
+    /// All increases in the window.
+    Increase,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum Combine {
+    Sum,
+    Average,
+    Least,
+    Most,
+    /// Series of counters and gauges, and observations of histograms.
+    Count,
+    Distinct,
+    /// In parts of a million.
+    Quantile(u32),
+}
+
+/// A number that a point adds, as it is needed for the plan.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum Amount {
+    Count(u64),
+    Whole(i64),
+    Float(Finite),
+    /// Buckets in the arena of the view.
+    Buckets(u32),
+    /// The series ended.
+    End,
+}
+
+impl Amount {
+    pub fn whole(&self) -> Option<i128> {
+        match self { Amount::Count(value) => Some(*value as i128), Amount::Whole(value) => Some(*value as i128), _ => None }
+    }
+}
+
+#[derive(Copy, Clone, Drop)]
+pub struct Spec {
+    pub measure: Measure,
+    pub combine: Combine,
+    /// Points older than this don't count. The newest gauge has no window.
+    pub window_ms: Option<u64>,
+    /// A series that is silent for this long isn't there.
+    pub stale_ms: u64,
+    /// The window to divide by, for a rate.
+    pub per_ms: Option<u64>,
+    pub rate: RateOp,
+}
+
+pub fn signal_of(kind: StreamKind) -> SignalKind {
+    match kind {
+        StreamKind::DeltaHistogram | StreamKind::CumulativeHistogram => SignalKind::ExpHistogram,
+        StreamKind::GaugeInteger | StreamKind::GaugeFloat => SignalKind::Gauge,
+        _ => SignalKind::Counter,
+    }
+}
+
+impl Spec {
+    pub fn new(rate: RateOp, aggregate: &AggregateOp, stale_ms: u64) -> Spec {
+        let (measure, window_ms, per_ms) = match rate {
+            RateOp::Raw => (Measure::Newest, None, None),
+            RateOp::Rate { window_ms } => (Measure::Increase, Some(window_ms), Some(window_ms)),
+            RateOp::Increase { window_ms } => (Measure::Increase, Some(window_ms), None),
+            RateOp::Delta { window_ms } => (Measure::Change, Some(window_ms), None),
+        };
+        let combine = match aggregate {
+            AggregateOp::Sum => Combine::Sum,
+            AggregateOp::Avg => Combine::Average,
+            AggregateOp::Min => Combine::Least,
+            AggregateOp::Max => Combine::Most,
+            AggregateOp::Count => Combine::Count,
+            AggregateOp::CountDistinct { .. } => Combine::Distinct,
+            AggregateOp::HistogramQuantile { milli } => Combine::Quantile(*milli),
+        };
+        Spec { measure, combine, window_ms, stale_ms, per_ms, rate }
+    }
+
+    /// Whether series of this kind have a meaning for the plan.
+    pub fn takes(&self, kind: StreamKind, aggregate: &AggregateOp) -> Result<(), QueryError> {
+        SignalOperatorMatrix::check(signal_of(kind), self.rate, aggregate)
+    }
+
+    /// How long a point can change what the view says.
+    pub fn horizon_ms(&self) -> u64 { self.window_ms.unwrap_or(0).max(self.stale_ms) }
+
+    /// How long a point can count for the value of its series.
+    pub fn span_ms(&self) -> u64 { self.window_ms.unwrap_or(self.stale_ms) }
+
+    pub fn has_extrema(&self) -> bool { matches!(self.combine, Combine::Least | Combine::Most) }
+
+    /// Whether the numbers of points matter, and not just that they are there.
+    fn has_amounts(&self) -> bool { !matches!(self.combine, Combine::Count | Combine::Distinct) }
+
+    /// What a counter or gauge adds. Nothing for a histogram, whose buckets the caller reads.
+    pub fn amount(&self, value: PointValue) -> Option<Amount> {
+        match value {
+            PointValue::EndOfSeries => Some(Amount::End),
+            PointValue::Histogram => None,
+            _ if !self.has_amounts() => Some(Amount::Count(0)),
+            PointValue::Counter(CounterValue::Integer(value)) => Some(Amount::Count(value)),
+            PointValue::Counter(CounterValue::Float(value)) => Some(Amount::Float(value.finite())),
+            PointValue::Gauge(GaugeValue::Integer(value)) => Some(Amount::Whole(value)),
+            PointValue::Gauge(GaugeValue::Float(value)) => Some(Amount::Float(value)),
+        }
+    }
+
+    /// What a histogram adds, unless it is its buckets.
+    pub fn histogram_amount(&self, histogram: &ExpHistogram) -> Option<Amount> {
+        match self.combine {
+            Combine::Quantile(_) => None,
+            Combine::Count => Some(Amount::Count(histogram.count())),
+            _ => Some(Amount::Float(histogram.sum())),
+        }
+    }
+
+    /// A sum of increases as the plan asks for it, and of those of `series` the average. A sum beyond the finite numbers
+    /// can have a rate or an average among them, so such a one is made smaller first.
+    pub fn scaled(&self, sum: &ExactSum, series: u64) -> Option<Finite> {
+        if let Some(value) = sum.value().and_then(|value| self.scale(value, series)) { return Some(value); }
+        if self.per_ms.is_none() && self.combine != Combine::Average { return None; }
+        Finite::new(self.scale(sum.huge_part()?, series)?.get() * HUGE)
+    }
+
+    fn scale(&self, sum: Finite, series: u64) -> Option<Finite> {
+        let mut value = sum.get();
+        if let Some(per_ms) = self.per_ms {
+            value = value * number(1000) / number(per_ms);
+        }
+        if self.combine == Combine::Average { value = value / number(series); }
+        Finite::new(value)
+    }
+}
+
+pub fn number(value: u64) -> std::num::MaybeNan<f64> { std::num::casts::FloatCast::cast(value) }
+
+/// Orders floats by their values, with both zeros the same. Nothing finite is `u64::MAX`.
+pub fn order_of(value: Finite) -> u64 {
+    let bits = value.bits();
+    if bits == 0x8000_0000_0000_0000 { return bits; }
+    if bits >> 63 == 1 { !bits } else { bits | 0x8000_0000_0000_0000 }
+}
+
+pub fn of_order(order: u64) -> Option<Finite> {
+    Finite::from_bits(if order >> 63 == 1 { order & 0x7fff_ffff_ffff_ffff } else { !order })
+}

@@ -98,7 +98,7 @@ impl HotRing {
         let at = event.timestamp_ms();
         let is_future = at > self.now_ms.saturating_add(self.limits.of.max_future_ms);
         if is_future || at.saturating_add(self.limits.of.window_ms) < self.now_ms { return Err(Refusal::Late); }
-        if self.has_event(source.emitter_id, run_id, event.seq()) { return Ok(None); }
+        if self.has_event(source.emitter_id, run_id, event) { return Ok(None); }
         let labels = Stamped { peer: event.labels().pairs(), verified: source.metadata.pairs() };
         let reached = self.reach(event.scope().as_str());
         let mut copied = match reached.refusal { Some(refusal) => Err(refusal), None => Err(Refusal::Cardinality) };
@@ -117,13 +117,15 @@ impl HotRing {
         }
     }
 
-    fn has_event(&self, emitter_id: u64, run_id: u128, seq: u64) -> bool {
-        let tag = self.seeds.event(emitter_id, run_id, seq);
+    /// An emitter may number the events of each scope on their own, so the scope is part of what makes two the same.
+    fn has_event(&self, emitter_id: u64, run_id: u128, event: &Event) -> bool {
+        let tag = self.seeds.event(emitter_id, run_id, event.seq(), event.scope().as_str());
         let mut at = self.events.first(tag);
         for _ in 0..self.events.len() {
             let Some(index) = at else { return false; };
             let Some(stored) = self.events.get(index) else { return false; };
-            if stored.emitter_id == emitter_id && stored.run_id == run_id && stored.event.seq() == seq { return true; }
+            let is_same = stored.event.seq() == event.seq() && stored.event.scope().as_str() == event.scope().as_str();
+            if is_same && stored.emitter_id == emitter_id && stored.run_id == run_id { return true; }
             at = self.events.after(index, tag);
         }
         false
@@ -132,8 +134,8 @@ impl HotRing {
     pub(crate) fn store_events(&mut self, staged: Vec<StoredEvent>, summary: &mut CommitSummary) {
         for event in staged {
             let node = event.node;
-            // One batch can have two events of the same number.
-            if self.has_event(event.emitter_id, event.run_id, event.event.seq()) { self.refuse_duplicate(summary); }
+            // One batch can have the same event twice.
+            if self.has_event(event.emitter_id, event.run_id, &event.event) { self.refuse_duplicate(summary); }
             else if self.append_event(event) { summary.events_stored = summary.events_stored.saturating_add(1); }
             else { self.refuse_event(summary); }
             self.release(node);
@@ -161,7 +163,7 @@ impl HotRing {
         if !self.budget.charge(bytes) { return false; }
         let cursor = self.cursor;
         stored.cursor = cursor;
-        let tag = self.seeds.event(stored.emitter_id, stored.run_id, stored.event.seq());
+        let tag = self.seeds.event(stored.emitter_id, stored.run_id, stored.event.seq(), stored.event.scope().as_str());
         let Some(index) = self.events.insert(tag, stored) else { self.budget.refund(bytes); return false; };
         self.cursor = self.cursor.saturating_add(1);
         let last = match self.prefixes.get_mut(node) {
@@ -182,9 +184,10 @@ impl HotRing {
 
     #[cold]
     pub(crate) fn evict_event(&mut self, index: EventSlot) {
-        if let Some(event) = self.event_key(index) { self.deltas.publish(IngestDelta::EventEvicted { event }); }
+        let event = self.event_key(index);
         let (previous, next) = self.events.part(index);
         let Some(stored) = self.events.remove(index) else { return; };
+        if let Some(event) = event { self.deltas.publish(IngestDelta::EventEvicted { event, cursor: stored.cursor }); }
         self.budget.refund(stored.bytes);
         count(&mut self.stats.evicted_events);
         if stored.cursor > self.flushed { count(&mut self.stats.unflushed_events); }

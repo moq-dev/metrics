@@ -1,0 +1,139 @@
+//! Sums of integers and binary64 numbers without any rounding, so that taking a number out again leaves what the sum of
+//! the others is, whatever came and went. Only `value` rounds, once.
+
+use std::num::MaybeNan;
+use metrics_core::Finite;
+
+/// Bit 0 stands for 2^-1074. The largest finite number ends below bit 2,098, so 2^200 of them fit below the sign.
+const WORDS: usize = 36;
+/// The bit that stands for 1.
+const ONE: usize = 1074;
+/// The significant bits of a number.
+const DIGITS: usize = 53;
+/// The highest bit of the largest finite number.
+const TOP: usize = 2097;
+
+const HUGE_BITS: usize = 512;
+/// 2^512.
+pub const HUGE: MaybeNan<f64> = MaybeNan::new(1.3407807929942597e154);
+
+/// A sum of `i128` in one part, and of floats in two's complement in the other, which has no words before the first float.
+#[derive(Drop)]
+pub struct ExactSum {
+    whole: i128,
+    words: Vec<u64>,
+}
+
+/// Adds `digits << shift`, or takes it away. The carry goes as far as it has to.
+fn shift_in(words: &mut [u64], digits: u64, shift: usize, is_minus: bool) {
+    let wide = (digits as u128) << (shift % 64) as u32;
+    let low = (wide & 0xffff_ffff_ffff_ffff) as u64;
+    let high = (wide >> 64) as u64;
+    let first = shift / 64;
+    let mut carry = false;
+    for at in first..words.len() {
+        let part = if at == first { low } else if at - first == 1 { high } else { 0 };
+        if at - first > 1 && !carry { return; }
+        let Some(word) = words.get_mut(at) else { return; };
+        if is_minus {
+            let is_short = (*word as u128) < part as u128 + carry as u128;
+            *word = word.wrapping_sub(part).wrapping_sub(carry as u64);
+            carry = is_short;
+        } else {
+            let sum = *word as u128 + part as u128 + carry as u128;
+            *word = (sum & 0xffff_ffff_ffff_ffff) as u64;
+            carry = sum > 0xffff_ffff_ffff_ffff;
+        }
+    }
+}
+
+fn float_in(words: &mut [u64], value: Finite, is_minus: bool) {
+    let bits = value.bits();
+    let exponent = ((bits >> 52) & 2047) as usize;
+    let fraction = bits & 0xf_ffff_ffff_ffff;
+    let digits = if exponent == 0 { fraction } else { fraction | 0x10_0000_0000_0000 };
+    if digits == 0 { return; }
+    shift_in(words, digits, exponent.saturating_sub(1), (bits >> 63 == 1) != is_minus);
+}
+
+/// The nearest binary64 number, and of two the even one. Nothing beyond the finite ones. The number is divided by
+/// 2^`down`, which only numbers far above that may be.
+fn round(words: &mut [u64; WORDS], down: usize) -> Option<Finite> {
+    let is_minus = words.get(WORDS - 1).copied().unwrap_or(0) >> 63 == 1;
+    if is_minus {
+        let mut carry = true;
+        for word in words.iter_mut() {
+            let (next, more) = (!*word).overflowing_add(carry as u64);
+            *word = next;
+            carry = more;
+        }
+    }
+    let mut first = WORDS;
+    for at in 0..WORDS { if words.get(at).copied().unwrap_or(0) != 0 { first = at; } }
+    let word = words.get(first).copied().unwrap_or(0);
+    if word == 0 { return Some(Finite::zero()); }
+    let sign = if is_minus { 0x8000_0000_0000_0000u64 } else { 0 };
+    let top = first.saturating_mul(64).saturating_add(63usize.saturating_sub(word.leading_zeros() as usize));
+    if top > TOP.saturating_add(down) { return None; }
+    // Numbers below 2^53 units are exact, and the bits of their encoding are the digits.
+    if top < DIGITS { return Finite::from_bits(word | sign); }
+    let empty = word.leading_zeros();
+    let below = if first == 0 { 0 } else { words.get(first - 1).copied().unwrap_or(0) };
+    let pair = ((word as u128) << 64 | below as u128) << empty.min(63);
+    let digits = (pair >> 64) as u64;
+    let mut has_rest = pair & 0xffff_ffff_ffff_ffff != 0;
+    for at in 0..first.saturating_sub(1) { if words.get(at).copied().unwrap_or(0) != 0 { has_rest = true; } }
+    let kept = digits >> 11;
+    let rest = digits & 2047;
+    let is_up = rest > 1024 || (rest == 1024 && (has_rest || kept & 1 == 1));
+    let exponent = (top - (DIGITS - 1)).saturating_sub(down) as u64;
+    // The highest digit isn't stored, and adds the 1 that `exponent` lacks. So does a carry out of the digits.
+    let bits = (exponent << 52).wrapping_add(kept).wrapping_add(is_up as u64);
+    Finite::from_bits(bits | sign)
+}
+
+impl ExactSum {
+    pub fn new() -> ExactSum { ExactSum { whole: 0, words: Vec::new() } }
+
+    pub fn is_zero(&self) -> bool { self.whole == 0 && self.words.is_empty() }
+
+    pub fn add_whole(&mut self, value: i128) { self.whole = self.whole.wrapping_add(value); }
+    pub fn take_whole(&mut self, value: i128) { self.whole = self.whole.wrapping_sub(value); }
+
+    /// Makes the words for floats. `false` without memory.
+    pub fn widen(&mut self) -> bool {
+        if !self.words.is_empty() { return true; }
+        if self.words.try_reserve_exact(WORDS).is_err() { return false; }
+        self.words.try_resize(WORDS, 0u64).is_ok()
+    }
+
+    /// Nothing before `widen`.
+    pub fn add_float(&mut self, value: Finite) { float_in(&mut self.words, value, false); }
+    pub fn take_float(&mut self, value: Finite) { float_in(&mut self.words, value, true); }
+
+    /// The nearest finite number. Nothing if the sum is beyond all of them.
+    pub fn value(&self) -> Option<Finite> {
+        if self.words.is_empty() && self.whole >= 0 && self.whole < 0x20_0000_0000_0000 {
+            return small(self.whole as u64);
+        }
+        self.rounded(0)
+    }
+
+    /// The sum divided by `HUGE`, for one that is too large to be a number or to be scaled.
+    pub fn huge_part(&self) -> Option<Finite> { self.rounded(HUGE_BITS) }
+
+    fn rounded(&self, down: usize) -> Option<Finite> {
+        let mut words = [0u64; WORDS];
+        for (to, from) in words.iter_mut().zip(self.words.iter()) { *to = *from; }
+        let size = self.whole.unsigned_abs();
+        shift_in(&mut words, (size & 0xffff_ffff_ffff_ffff) as u64, ONE, self.whole < 0);
+        shift_in(&mut words, (size >> 64) as u64, ONE + 64, self.whole < 0);
+        round(&mut words, down)
+    }
+}
+
+/// Every integer up to 2^53 is a binary64 number.
+fn small(value: u64) -> Option<Finite> {
+    let value: MaybeNan<f64> = std::num::casts::FloatCast::cast(value);
+    Finite::new(value)
+}

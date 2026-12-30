@@ -1,0 +1,142 @@
+//! Which series of the ring a plan is about, and which group each belongs to.
+
+ghost { from Rattle.metrics_query.specs use boundary_prefix };
+ghost { use Rattle.metrics_core.types as core_types };
+
+use metrics_core::Scope;
+use metrics_query::{AuthorizedPlan, GroupKey, QueryError, ScopeKind};
+use metrics_ring::{HotRing, OverflowClass, SeriesClass, SeriesKey};
+use crate::group::{own, GroupName, GroupValue};
+
+/// Where a series is, seen from the scopes that the plan selects.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum Place {
+    Selected,
+    /// Overflow of another prefix, which may have samples of the scopes that the plan selects.
+    Beside,
+    Elsewhere,
+}
+
+/// Whether the labels of a series match, as far as they are known.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum Match { Yes, No, Unknown }
+
+/// Whether the scope is the prefix or is above it. No scope is above the empty one, which stands for all.
+fn is_above(scope: &str, prefix: &str) -> bool {
+    if scope.is_empty() || scope == prefix { return true; }
+    prefix.as_bytes().starts_with(scope.as_bytes()) && prefix.as_bytes().get(scope.len()).copied() == Some(b'/')
+}
+
+/// Only a scope below the prefix of both the grant and the selector is ever `Selected`.
+pub fn place_of(plan: &AuthorizedPlan, scope: &Scope, is_overflow: bool) -> Place
+    ensures granted {
+        (p : _) → plan.now.grant ≡ core_types.scope-Grant.Prefix p → result ≡ types.route-Place.Selected → boundary_prefix p.text scope.now.text ≡ true
+    }
+    ensures selected { result ≡ types.route-Place.Selected → boundary_prefix plan.now.plan.scope.prefix.text scope.now.text ≡ true }
+{
+    if plan.matches_scope(scope, is_overflow) { return Place::Selected; }
+    if !is_overflow { return Place::Elsewhere; }
+    let selector = plan.scope();
+    let is_child = selector.kind == ScopeKind::Direct && selector.matches(scope.as_str(), false);
+    if is_child || is_above(scope.as_str(), selector.prefix()) { Place::Beside } else { Place::Elsewhere }
+}
+
+/// The scope of all is no scope of a selector, but its overflow has what no other prefix had room for.
+pub fn place_in(ring: &HotRing, key: SeriesKey, plan: &AuthorizedPlan) -> Result<Place, QueryError> {
+    let Some(text) = ring.series_scope(key) else { return Ok(Place::Elsewhere); };
+    if text.is_empty() { return Ok(if key.is_overflow() { Place::Beside } else { Place::Elsewhere }); }
+    let scope = Scope::parse(text).ok_or(QueryError::Allocation)?;
+    Ok(place_of(plan, &scope, key.is_overflow()))
+}
+
+#[derive(Copy, Clone, Drop)]
+enum Label<'a> { Known(&'a str), Missing, Unknown }
+
+/// A label of the series. Overflow without the labels of its samples may have had any.
+fn label<'a>(ring: &'a HotRing, key: SeriesKey, name: &str) -> Label<'a> {
+    for index in 0..ring.series_label_count(key).unwrap_or(0) {
+        if ring.series_label_key(key, index) != Some(name) { continue; }
+        return match ring.series_label_value(key, index) { Some(value) => Label::Known(value), None => Label::Unknown };
+    }
+    if ring.series_class(key) == Some(SeriesClass::Overflow(OverflowClass::CatchAll)) { Label::Unknown } else { Label::Missing }
+}
+
+/// Whether a predicate of the plan is about this label.
+fn is_named(plan: &AuthorizedPlan, label: &str) -> bool {
+    for predicate in plan.predicates() { if predicate.key.as_str() == label { return true; } }
+    false
+}
+
+pub fn matches(ring: &HotRing, key: SeriesKey, plan: &AuthorizedPlan) -> Result<Match, QueryError> {
+    for predicate in plan.predicates() {
+        if matches!(label(ring, key, predicate.key.as_str()), Label::Unknown) { return Ok(Match::Unknown); }
+    }
+    // The plan takes no more labels than a peer can send, and verified ones come on top, so it only gets those it names.
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    for index in 0..ring.series_label_count(key).unwrap_or(0) {
+        if let (Some(name), Some(value)) = (ring.series_label_key(key, index), ring.series_label_value(key, index)) {
+            if is_named(plan, name) { pairs.try_push((name, value)).map_err(|_| QueryError::Allocation)?; }
+        }
+    }
+    Ok(if plan.matches_labels(&pairs) { Match::Yes } else { Match::No })
+}
+
+/// Where the first segments of a scope end. Nothing if it has fewer.
+fn segments(scope: &str, count: usize) -> Option<&str> {
+    let mut left = count;
+    let mut is_escaped = false;
+    for (index, byte) in scope.as_bytes().iter().enumerate() {
+        if is_escaped { is_escaped = false; }
+        else if *byte == b'\\' { is_escaped = true; }
+        else if *byte == b'/' {
+            left = left.saturating_sub(1);
+            if left == 0 { return scope.get(0..index); }
+        }
+    }
+    if left <= 1 { Some(scope) } else { None }
+}
+
+fn depth(scope: &str) -> usize {
+    let mut depth = 1usize;
+    let mut is_escaped = false;
+    for byte in scope.as_bytes() {
+        if is_escaped { is_escaped = false; }
+        else if *byte == b'\\' { is_escaped = true; }
+        else if *byte == b'/' { depth = depth.saturating_add(1); }
+    }
+    depth
+}
+
+/// The scope down to a depth below the prefix. Overflow of a shorter one doesn't tell which of those its samples had.
+pub fn prefix_value(prefix: &str, scope: &str, relative_depth: u8, is_overflow: bool) -> Result<GroupValue, QueryError> {
+    let count = depth(prefix).saturating_add(relative_depth as usize);
+    match segments(scope, count) {
+        Some(text) => Ok(GroupValue::Exact(own(text)?)),
+        None => if is_overflow { Ok(GroupValue::Folded) } else { Ok(GroupValue::Exact(own(scope)?)) },
+    }
+}
+
+pub fn name_of(ring: &HotRing, key: SeriesKey, plan: &AuthorizedPlan, keys: &[GroupKey]) -> Result<GroupName, QueryError> {
+    let mut name = GroupName::new();
+    for group_key in keys {
+        name.push(match group_key {
+            GroupKey::Label { name } => match label(ring, key, name.as_str()) {
+                Label::Known(value) => GroupValue::Exact(own(value)?),
+                Label::Missing => GroupValue::Exact(String::new()),
+                Label::Unknown => GroupValue::Folded,
+            },
+            GroupKey::Prefix { relative_depth } =>
+                prefix_value(plan.scope().prefix(), ring.series_scope(key).unwrap_or(""), *relative_depth, key.is_overflow())?,
+        })?;
+    }
+    Ok(name)
+}
+
+/// The value that a series counts for among distinct ones: nothing without the label, and one for all folded ones.
+pub fn distinct_of(ring: &HotRing, key: SeriesKey, name: &str) -> Result<Option<String>, QueryError> {
+    match label(ring, key, name) {
+        Label::Known(value) => Ok(Some(own(value)?)),
+        Label::Missing => Ok(None),
+        Label::Unknown => Ok(Some(String::new())),
+    }
+}

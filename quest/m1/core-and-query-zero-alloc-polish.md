@@ -20,9 +20,6 @@ Non-goals: changing wire/track byte formats, inventing artificial lookup tables 
 - **Verification:**
   - Regenerate and publish MIR hashes (`quest gate snek prove --write --affected metrics_core metrics_query`, `snek upload`) and pass `just ci --all`.
 
-## Related
-
-- [Incremental materialized views for 1-second live tracks (metrics_live)](/quest/m1/incremental-views.md) - benefits from `ScopeSelector::matches_scope`, `DataQuality`, and `no_more` on `metrics_query` matchers
 
 ## Hosts
 

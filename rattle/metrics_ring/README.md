@@ -46,7 +46,7 @@ Untyped end markers join same-metadata groups in that timestamp merge. They clos
 
   Evicted cumulative series leave a tombstone, one for each slot of `max_series`. When one has to make room for another, any stream that started before its time counts as seen. So a stream is never counted twice, and in the worst case a new one starts as a baseline.
 - **Batches** count once for each emitter, run and batch ID. The ID is used up only once all of the batch is applied. A retry is known within 128 IDs of the newest of its run, for the two newest runs of an emitter, until that is idle for the TTL and too old for its samples to be accepted. Older IDs are refused. A new emitter is refused while the table is full of active ones.
-- **Events** are whole and bounded by scope and in total. One is a duplicate if the same emitter, run and sequence number is still here. An event whose whole scope has no prefix is dropped, and never takes the place of those of a shorter one.
+- **Events** are whole and bounded by scope and in total. One is a duplicate if the same scope, emitter, run and sequence number is still here. An event whose whole scope has no prefix is dropped, and never takes the place of those of a shorter one.
 
 ## Overflow
 
@@ -82,7 +82,9 @@ An integer total is exact or the sample is refused whole. A histogram's counts a
 - **Completeness:** `last_overflow_ms` and `last_cardinality_drop_ms` say when a prefix last folded or refused a sample. A prefix that goes leaves them to its parent.
 - **Blocks:** `seal` fixes all points that are here and gives a `SealToken`. `mark_flushed` takes it once they are stored. It refuses a token of another ring, or one that is older than what is flushed.
 
-A key finds nothing once what it names is gone, nor in another ring.
+If a series or the budget is full, its oldest points go though they are still in the window. `series_evicted_ms` is the latest time of those, so what is asked of the series up to then may lack samples.
+
+A key finds nothing once what it names is gone, nor in another ring. Until then `SeriesKey::index` is the slot of its series, so a reader such as [`metrics_live`](../metrics_live/README.md) can keep a table beside the ring without hashing.
 
 ## Memory
 

@@ -23,7 +23,6 @@ Non-goals: Tier 2 micro-block durability, crash recovery, or Tier 3 cold object-
 ## Required
 
 - [Tier 2 micro-block durability and Tier 3 cold object-store (metrics_store)](/quest/m2/object-store-cold-tier.md) - provides Tier 2 micro-blocks, Tier 3 cold store, and local LRU block cache
-- [Incremental materialized views for 1-second live tracks (metrics_live)](/quest/m1/incremental-views.md) - live tail handoff target and `metrics_query` v3 execution
 
 ## Related
 

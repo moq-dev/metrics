@@ -125,7 +125,10 @@ pub struct State {
     /// The last snapshot of a cumulative counter, as the emitter sent it.
     pub last: Option<CounterValue>,
     pub last_ms: Option<u64>,
+    /// The last end of the series, which may have gone on since.
     pub ended_ms: Option<u64>,
+    /// The latest time of a sample that had to go while it was still in the window, so readers can tell what is missing.
+    pub evicted_ms: Option<u64>,
     /// Whether it ever had a sample. A catch-all is made ahead of its first one, and so is a series with a baseline.
     pub is_used: bool,
 }
@@ -219,7 +222,7 @@ impl Series {
         };
         Series {
             node, class, is_floor: false, name, labels, kind,
-            state: State { total, start_ms: None, last: None, last_ms: None, ended_ms: None, is_used: false },
+            state: State { total, start_ms: None, last: None, last_ms: None, ended_ms: None, evicted_ms: None, is_used: false },
             last_histogram: None, batch: 0, seen_ms: now_ms, points, histograms, identity_bytes: 0, ring_bytes: 0, heap_bytes: 0,
         }
     }
@@ -243,6 +246,8 @@ impl Series {
         let histogram = self.histograms.pop();
         if let Some(histogram) = &histogram { self.free(store.budget, adapter::heap_of(histogram)); }
         count(&mut store.stats.evicted_points);
+        let is_missed = point.kind != PointKind::EndOfSeries && point.timestamp_ms.saturating_add(store.limits.window_ms) >= store.now_ms;
+        if is_missed && self.state.evicted_ms.map_or(true, |last| point.timestamp_ms > last) { self.state.evicted_ms = Some(point.timestamp_ms); }
         if point.cursor > store.flushed { count(&mut store.stats.unflushed_points); }
         store.log.note(Op::Popped(store.id, point, histogram));
         Ok(())
@@ -355,8 +360,10 @@ impl Series {
     fn seen(&mut self, timestamp_ms: u64) {
         let state = &mut self.state;
         if state.last_ms.map_or(true, |last| timestamp_ms > last) { state.last_ms = Some(timestamp_ms); }
-        if state.ended_ms.map_or(false, |ended| timestamp_ms > ended) { state.ended_ms = None; }
     }
+
+    /// When it ended, unless it went on since.
+    pub fn over_ms(&self) -> Option<u64> { self.state.ended_ms.filter(|ended| self.state.last_ms.map_or(true, |last| last <= *ended)) }
 
     /// Whether a series whose order matters is already past this time.
     fn is_past(&self, timestamp_ms: u64) -> bool {
@@ -413,7 +420,7 @@ impl Series {
                 Some(if is_after { (PointKind::Reset, Counted::Whole) } else { goes_on })
             }
             // After an end, a stream without a start may be another one.
-            (_, None) => Some(if self.state.ended_ms.is_some() { (PointKind::Baseline, Counted::Nothing) } else { goes_on }),
+            (_, None) => Some(if self.over_ms().is_some() { (PointKind::Baseline, Counted::Nothing) } else { goes_on }),
         }
     }
 

@@ -1302,6 +1302,28 @@ fn a_wider_zero_bucket_takes_the_buckets_below_it() {
     assert_eq!(runs(&f.ring, key, 1), [(3, 1)]);
 }
 
+#[test]
+fn a_series_tells_until_when_it_lacks_samples() {
+    let mut f = Fixture::new(LimitsConfig {
+        max_points_per_series: 2,
+        idle_ttl_ms: 2_000_000,
+        ..wide()
+    });
+    let send = |f: &mut Fixture, at| f.send(at, "a", "n", &[], DELTA, integer(1)).stored;
+    assert_eq!(send(&mut f, NOW + 5) + send(&mut f, NOW + 2), 2);
+    let key = f.only("a", false, "n");
+    assert_eq!(f.ring.series_evicted_ms(key), None);
+    // The latest time stays, whatever goes after it.
+    for _ in 0..2 {
+        send(&mut f, NOW + 9);
+        assert_eq!(f.ring.series_evicted_ms(key), Some(NOW + 5));
+    }
+    // A point that is too old for the window isn't missing.
+    f.ring.advance_clock(clock(NOW + 900_010));
+    send(&mut f, NOW + 900_010);
+    assert_eq!(f.ring.series_evicted_ms(key), Some(NOW + 5));
+}
+
 fn event(seq: u64, scope: &str) -> Event {
     let mut event = Event::new(seq, NOW, scope, "joined", labels(&[("region", "us")])).unwrap();
     event.push_field("viewer", "7").unwrap();
@@ -1340,6 +1362,9 @@ fn events_are_whole_deduplicated_and_bounded_by_scope() {
     }
     assert_eq!(f.ring.event_count(), 4);
     assert_eq!(f.ring.event_seq(keys[0]), None);
+    // The number of an event only counts for its own scope.
+    assert_eq!(f.event(event(6, "c")).events_stored, 1);
+    assert_eq!(f.event(event(6, "c")).events_stored, 0);
     f.ring.advance_clock(clock(NOW + 900_001));
     f.ring.sweep(clock(NOW + 900_001)).unwrap();
     assert_eq!((f.ring.event_count(), f.ring.prefix_count()), (0, 1));
@@ -2500,7 +2525,7 @@ impl View {
                     self.totals.swap_remove(at.expect("it was here"));
                 }
                 IngestDelta::EventStored { event, .. } => self.events.push(event),
-                IngestDelta::EventEvicted { event } => {
+                IngestDelta::EventEvicted { event, .. } => {
                     let at = self.events.iter().position(|it| *it == event);
                     self.events.swap_remove(at.expect("it was here"));
                 }

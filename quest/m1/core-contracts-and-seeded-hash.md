@@ -49,7 +49,6 @@ Decided 2026-12-30 (maintainer, `/quest-plan`, superseding 2026-12-29 orchestrat
 ## Related
 
 - [Harden metrics_block and metrics_compact with typed core boundaries and function-level Allows.antt](/quest/m2/block-and-compact-boundary-hardening.md) - builds on typed `CoreError`, `ScopeSelector::from_scope`, and shared `varint`
-- [Incremental materialized views for 1-second live tracks (metrics_live)](/quest/m1/incremental-views.md) - keys shared canonical views with `metrics_core::SeededState`
 - [Sans-IO MoQ query track router and timed group framing (metrics_serve)](/quest/m3/moq-query-tracks-core.md) - keys preset/ad-hoc tracks with `metrics_core::SeededState`
 
 ## Hosts

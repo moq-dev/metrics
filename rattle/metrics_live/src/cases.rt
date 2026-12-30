@@ -1,0 +1,172 @@
+//! What Rattle's interpreter and every translation answer to the same calls.
+
+use metrics_core::{Grant, PrincipalRole};
+use metrics_query::{parse, QueryError};
+use metrics_ring::{CollectorTime, HashSeed, HotRing, IngestOutcome, Limits, LimitsConfig, Source};
+use metrics_sketch::{BucketLimit, BucketRun, Scale};
+use metrics_wire::batch::Batch;
+use metrics_wire::model::*;
+use std::num::MaybeNan;
+use crate::engine::{Engine, ViewId};
+use crate::frame::Frame;
+use crate::limits::LiveConfig;
+
+const START: u64 = 1_000_000;
+const SCOPES: [&str; 5] = ["cdn/a/one", "cdn/a/two", "cdn/b/one", "cdn/c", "edge"];
+const REGIONS: [&str; 4] = ["eu", "us", "ap", "sa"];
+const QUERIES: [&str; 9] = [
+    "metrics('cdn/**', 'bytes') | rate(2s) | sum by (region)",
+    "metrics('cdn/**', 'bytes') | increase(2s) | avg by (prefix(1)) | topk(2, value)",
+    "metrics('cdn/**', 'load') | raw | max by (region) | topk(1, key)",
+    "metrics('cdn/**', 'load') | delta(3s) | min",
+    "metrics('cdn/**', 'latency') | increase(2s) | histogram_quantile(0.5) by (region)",
+    "metrics('cdn/**', 'latency') | increase(2s) | count",
+    "metrics('cdn/a/*', 'bytes') | increase(5s) | count_distinct(region) | where region != 'us'",
+    "events('cdn/**', 'seen')",
+    "events('cdn/**') | count by (region) | every 1s",
+];
+
+fn mix(digest: u64, value: u64) -> u64 { (digest ^ value).wrapping_mul(0x100_0000_01b3).rotate_left(23) }
+
+fn mix_bytes(digest: u64, bytes: &[u8]) -> u64 {
+    let mut digest = mix(digest, bytes.len() as u64);
+    for byte in bytes { digest = mix(digest, *byte as u64); }
+    digest
+}
+
+fn finite(value: f64) -> Option<Finite> { Finite::new(MaybeNan::new(value)) }
+
+fn histogram(offset: u8, count: u8) -> Option<ExpHistogram> {
+    let runs = [BucketRun { offset: offset as i32, count: count as u64 | 1 }];
+    let scale = Scale::new(if offset & 64 == 0 { 3 } else { 2 }).ok()?;
+    ExpHistogram::from_runs(scale, BucketLimit::new(160).ok()?, NonNegativeFinite::zero(), 1, &runs, &[], (count as u64 | 1) + 1, finite(1.5)?, None).ok()
+}
+
+fn sample(op: u8, pick: u8, at: u64, amount: u8) -> Option<MetricSample> {
+    let scope = SCOPES.get((pick % 5) as usize).copied()?;
+    let mut labels = Labels::empty();
+    labels.insert("region", REGIONS.get((pick / 5 % 4) as usize).copied()?).ok()?;
+    let window_ms = 1000u64;
+    let made = match op % 8 {
+        0 | 1 => MetricSample::new_typed(at, scope, "bytes", labels, SeriesKind::DeltaCounterInt { window_ms }, None, SampleValue::Counter(CounterValue::Integer(amount as u64))),
+        2 => {
+            let value = NonNegativeFinite::new(finite(amount as f64)?.get() * MaybeNan::new(0.1))?;
+            MetricSample::new_typed(at, scope, "bytes", labels, SeriesKind::DeltaCounterFloat { window_ms }, None, SampleValue::Counter(CounterValue::Float(value)))
+        }
+        3 => MetricSample::new_typed(at, scope, "bytes", labels, SeriesKind::CumulativeCounterInt, Some(1), SampleValue::Counter(CounterValue::Integer(amount as u64))),
+        4 | 5 => MetricSample::new_typed(at, scope, "load", labels, SeriesKind::GaugeInt, None, SampleValue::Gauge(GaugeValue::Integer(amount as i64 - 128))),
+        6 => MetricSample::new_typed(at, scope, "latency", labels, SeriesKind::DeltaHistogram { window_ms }, None, SampleValue::Histogram(histogram(amount, pick)?)),
+        _ => MetricSample::new_typed(at, scope, if amount & 1 == 0 { "load" } else { "bytes" }, labels, SeriesKind::UntypedEndOfSeries, None, SampleValue::EndOfSeries),
+    };
+    made.ok()
+}
+
+fn small_ring() -> Option<HotRing> {
+    let mut config = LimitsConfig::new(8_000_000, 12, 4, 4);
+    config.max_prefixes = 16;
+    config.max_tenants = 2;
+    config.max_points_per_series = 16;
+    config.max_overflow_names = 3;
+    config.max_detail_series = 16;
+    config.max_prefix_detail = 8;
+    config.max_symbols = 128;
+    config.max_events = 8;
+    config.max_events_per_scope = 4;
+    config.max_emitters = 4;
+    config.max_deltas = 24;
+    config.window_ms = 20_000;
+    config.idle_ttl_ms = 10_000;
+    config.max_future_ms = 5_000;
+    HotRing::new(Limits::new(config).ok()?, HashSeed::new(3, 4).ok()?, CollectorTime::new(START)).ok()
+}
+
+fn config() -> LiveConfig {
+    let mut config = LiveConfig::new();
+    config.max_views = 9;
+    config.max_groups = 3;
+    config.max_points_per_series = 8;
+    config.max_events = 6;
+    config.max_window_ms = 30_000;
+    config.keyframe_every = 3;
+    config
+}
+
+/// Every frame has to be one that a reader takes.
+fn frames(engine: &mut Engine, digest: u64) -> Option<u64> {
+    let mut out = digest;
+    let mut last: Option<ViewId> = None;
+    for _ in 0..QUERIES.len() {
+        let Some(id) = engine.next_due(last) else { break; };
+        match engine.frame(id) {
+            Ok(bytes) => { Frame::decode(&bytes).ok()?; out = mix_bytes(out, &bytes); }
+            Err(QueryError::TypeMismatch) => out = mix(out, 1),
+            Err(_) => return None,
+        }
+        last = Some(id);
+    }
+    Some(out)
+}
+
+/// Runs a script of four bytes a call: what, which series, how much later, and how much. Nothing says that something is wrong.
+fn run(script: &[u8]) -> Option<u64> {
+    let mut ring = small_ring()?;
+    let mut engine = Engine::new(&ring, config(), HashSeed::new(5, 6).ok()?).ok()?;
+    let grant = Grant::parse("cdn")?;
+    for query in QUERIES { engine.subscribe(&mut ring, CollectorTime::new(START), parse::parse_authorized(query, &grant).ok()?).ok()?; }
+    let source = Source::new(1, Grant::root(), PrincipalRole::Tenant, Labels::empty());
+    let mut out = 0xcbf2_9ce4_8422_2325u64;
+    let mut now = START;
+    let mut sent = 0u64;
+    for call in script.chunks_exact(4) {
+        let (Some(op), Some(pick), Some(later), Some(amount)) = (call.first(), call.get(1), call.get(2), call.get(3)) else { return None; };
+        now = now.saturating_add(*later as u64 * 16);
+        sent = sent.saturating_add(1);
+        let mut batch = Batch::new(RunId::new(7).ok()?, sent);
+        let at = now.saturating_sub((*op >> 5) as u64 * 250);
+        batch.push_sample(sample(*op, *pick, at, *amount)?).ok()?;
+        if *amount & 3 == 0 {
+            let scope = SCOPES.get((*pick % 5) as usize).copied()?;
+            let mut labels = Labels::empty();
+            labels.insert("region", "eu").ok()?;
+            batch.push_event(Event::new((*amount >> 2) as u64, at, scope, "seen", labels).ok()?).ok()?;
+        }
+        if !matches!(ring.ingest(CollectorTime::new(now), &source, &batch), IngestOutcome::Committed(_)) { return None; }
+        // Without this the queue of changes overflows, and the views are built again.
+        if *op & 16 == 0 { engine.advance(&mut ring, CollectorTime::new(now)).ok()?; out = frames(&mut engine, out)?; }
+    }
+    engine.advance(&mut ring, CollectorTime::new(now.saturating_add(1000))).ok()?;
+    Some(frames(&mut engine, out)? | 1)
+}
+
+/// 0 says that something is wrong.
+pub fn live_cases(data: &[u8]) -> u64 { run(data).unwrap_or(0) }
+
+/// What a reader makes of any bytes: 0 if it refuses them.
+pub fn frame_case(data: &[u8]) -> u64 {
+    let Ok(frame) = Frame::decode(data) else { return 0; };
+    let meta = frame.meta();
+    let mut out = mix(mix(1, meta.sequence), meta.timestamp_ms);
+    for row in 0..frame.row_count() {
+        out = mix(out, frame.row_id(row).unwrap_or(0) as u64);
+        out = mix(out, frame.row_value(row).map_or(1, |value| value.bits()));
+        for column in 0..frame.column_count() {
+            out = mix_bytes(out, frame.row_key(row, column).unwrap_or("-").as_bytes());
+            out = mix(out, frame.row_key_folded(row, column).unwrap_or(false) as u64);
+        }
+        out = mix(out, frame.event_cursor(row).unwrap_or(0));
+        out = mix(out, frame.event_timestamp_ms(row).unwrap_or(0));
+        out = mix(out, frame.event_seq(row).unwrap_or(0));
+        out = mix_bytes(out, frame.event_scope(row).unwrap_or("-").as_bytes());
+        out = mix_bytes(out, frame.event_kind(row).unwrap_or("-").as_bytes());
+        for label in 0..frame.event_label_count(row).unwrap_or(0) {
+            out = mix_bytes(out, frame.event_label_key(row, label).unwrap_or("-").as_bytes());
+            out = mix_bytes(out, frame.event_label_value(row, label).unwrap_or("-").as_bytes());
+        }
+        for field in 0..frame.event_field_count(row).unwrap_or(0) {
+            out = mix_bytes(out, frame.event_field_key(row, field).unwrap_or("-").as_bytes());
+            out = mix_bytes(out, frame.event_field_value(row, field).unwrap_or("-").as_bytes());
+        }
+    }
+    for index in 0..frame.removed_count() { out = mix(out, frame.removed_id(index).unwrap_or(0) as u64); }
+    out | 1
+}

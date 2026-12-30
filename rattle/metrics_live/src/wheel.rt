@@ -1,0 +1,94 @@
+//! When each member of a view is next due. Setting a time relinks a constant number of members, and asking who is due
+//! looks at those in the slots of the time that went by, so a tick costs nothing for members that aren't due.
+
+const NONE: u32 = u32::MAX;
+const SLOTS: u64 = 512;
+
+#[derive(Copy, Clone, Drop)]
+struct Node {
+    due_ms: u64,
+    /// The slot that has it in its list, or `NONE`.
+    slot: u32,
+    next: u32,
+    previous: u32,
+}
+
+#[derive(Drop)]
+pub struct Wheel {
+    heads: Vec<u32>,
+    nodes: Vec<Node>,
+    /// How much time one slot stands for.
+    width_ms: u64,
+    /// The turn whose slot is looked at. All that was due in earlier ones is done.
+    turn: u64,
+    resume: u32,
+}
+
+impl Wheel {
+    /// Members are mostly due within `span_ms`. Later ones are looked at once each time the wheel goes around.
+    pub fn new(now_ms: u64, span_ms: u64) -> Option<Wheel> {
+        let mut heads = Vec::new();
+        heads.try_reserve_exact(SLOTS as usize).ok()?;
+        heads.try_resize(SLOTS as usize, NONE).ok()?;
+        let width_ms = (span_ms / SLOTS).saturating_add(1);
+        Some(Wheel { heads, nodes: Vec::new(), width_ms, turn: now_ms.checked_div(width_ms).unwrap_or(0), resume: NONE })
+    }
+
+    /// Makes room for members with numbers below this. `false` without memory.
+    pub fn cover(&mut self, bound: u32) -> bool {
+        if bound as usize <= self.nodes.len() { return true; }
+        self.nodes.try_resize(bound as usize, Node { due_ms: 0, slot: NONE, next: NONE, previous: NONE }).is_ok()
+    }
+
+    fn head(&self, turn: u64) -> u32 { self.heads.get((turn % SLOTS) as usize).copied().unwrap_or(NONE) }
+
+    pub fn clear(&mut self, id: u32) {
+        let Some(node) = self.nodes.get_mut(id as usize) else { return; };
+        let Node { slot, next, previous, .. } = *node;
+        if slot == NONE { return; }
+        node.slot = NONE;
+        if self.resume == id { self.resume = next; }
+        if let Some(node) = self.nodes.get_mut(next as usize) { node.previous = previous; }
+        if let Some(node) = self.nodes.get_mut(previous as usize) { node.next = next; }
+        else if let Some(head) = self.heads.get_mut(slot as usize) { *head = next; }
+    }
+
+    pub fn set(&mut self, id: u32, due_ms: u64) {
+        let turn = due_ms.checked_div(self.width_ms).unwrap_or(0).max(self.turn);
+        let slot = (turn % SLOTS) as u32;
+        if let Some(node) = self.nodes.get_mut(id as usize) {
+            if node.slot == slot { node.due_ms = due_ms; return; }
+        }
+        self.clear(id);
+        let next = self.head(turn);
+        let Some(node) = self.nodes.get_mut(id as usize) else { return; };
+        *node = Node { due_ms, slot, next, previous: NONE };
+        if let Some(node) = self.nodes.get_mut(next as usize) { node.previous = id; }
+        if let Some(head) = self.heads.get_mut(slot as usize) { *head = id; }
+    }
+
+    /// Goes back to the first member that may be due by now. After a long pause each slot is looked at once.
+    pub fn start(&mut self, now_ms: u64) {
+        let now = now_ms.checked_div(self.width_ms).unwrap_or(0);
+        self.turn = self.turn.max(now.saturating_sub(SLOTS));
+        self.resume = self.head(self.turn);
+    }
+
+    /// Takes out the next member that is due by now. The caller sets it again for a later time, or not at all.
+    pub fn next_due(&mut self, now_ms: u64) -> Option<u32> {
+        let now = now_ms.checked_div(self.width_ms).unwrap_or(0);
+        for _ in 0..=SLOTS + 1 {
+            for _ in 0..self.nodes.len() {
+                let id = self.resume;
+                let Some(node) = self.nodes.get(id as usize) else { break; };
+                let is_due = node.due_ms <= now_ms;
+                self.resume = node.next;
+                if is_due { self.clear(id); return Some(id); }
+            }
+            if self.turn >= now { return None; }
+            self.turn = self.turn.saturating_add(1);
+            self.resume = self.head(self.turn);
+        }
+        None
+    }
+}

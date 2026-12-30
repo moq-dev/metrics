@@ -1,0 +1,323 @@
+//! The rows of a view: a bounded table of groups by name, those that changed since the last frame, and their order.
+
+use metrics_core::Finite;
+use metrics_query::{OrderBy, QueryError, TopKSpec};
+use metrics_ring::seed::SeededState;
+use crate::arena::Arena;
+use crate::fold::Fold;
+use crate::order::Order;
+use crate::spec::{order_of, Spec};
+
+/// The value of one group key. A folded one isn't a text, so no value that a peer can send is taken for it. A label that
+/// the series doesn't have is the empty text, which no label can be.
+#[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
+pub enum GroupValue { Exact(String), Folded }
+
+#[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
+pub struct GroupName { pub values: Vec<GroupValue> }
+
+pub fn own(text: &str) -> Result<String, QueryError> {
+    let mut out = String::new();
+    out.try_push_str(text).map_err(|_| QueryError::Allocation)?;
+    Ok(out)
+}
+
+impl GroupValue {
+    fn copy(&self) -> Result<GroupValue, QueryError> {
+        match self { GroupValue::Exact(text) => Ok(GroupValue::Exact(own(text)?)), GroupValue::Folded => Ok(GroupValue::Folded) }
+    }
+}
+
+impl GroupName {
+    pub fn new() -> GroupName { GroupName { values: Vec::new() } }
+
+    pub fn push(&mut self, value: GroupValue) -> Result<(), QueryError> { self.values.try_push(value).map_err(|_| QueryError::Allocation) }
+
+    /// The name of all groups that the table has no room for.
+    fn folded(keys: usize) -> Result<GroupName, QueryError> {
+        let mut name = GroupName::new();
+        for _ in 0..keys { name.push(GroupValue::Folded)?; }
+        Ok(name)
+    }
+
+    fn copy(&self) -> Result<GroupName, QueryError> {
+        let mut name = GroupName::new();
+        for value in &self.values { name.push(value.copy()?)?; }
+        Ok(name)
+    }
+
+    /// A tag that only the owner of the seed knows, so equal values have an order that no peer can choose.
+    fn tag(&self, seeds: &SeededState) -> u64 {
+        let mut tag = seeds.prefix(5, "");
+        for value in &self.values {
+            tag = match value { GroupValue::Exact(text) => seeds.prefix(tag, text), GroupValue::Folded => seeds.prefix(!tag, "") };
+        }
+        tag
+    }
+}
+
+/// Where a group is by its value, the largest first. Derived in the order of the fields, so equal values go by their tags.
+#[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Ord, Drop)]
+struct Rank {
+    descending: u64,
+    tag: u64,
+    id: u32,
+}
+
+/// What a row says. A group without a number has one that says so.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct Value(pub Option<Finite>);
+
+#[derive(Drop)]
+pub struct Group {
+    pub name: GroupName,
+    pub fold: Fold,
+    /// The series that belong here, with the silent ones.
+    pub members: u32,
+    tag: u64,
+    is_dirty: bool,
+    /// The row that it has now, if any.
+    pub now: Option<Value>,
+    /// The row that whoever reads the frames has.
+    sent: Option<Value>,
+    ranked: Option<Rank>,
+    /// The last frame that had the group in its order.
+    shown: u64,
+}
+
+/// What the next frame says.
+#[derive(Drop)]
+pub struct Changes {
+    /// Rows whose names are new to the reader.
+    pub named: Vec<u32>,
+    pub changed: Vec<u32>,
+    pub removed: Vec<u32>,
+    pub is_keyframe: bool,
+}
+
+#[derive(Drop)]
+pub struct Table {
+    names: Order<GroupName, u32>,
+    /// How many series each name without a group has, by its tag. While it has any, the others of the name go with them,
+    /// so no name is in two places.
+    folded: Order<u64, u32>,
+    groups: Arena<Group>,
+    /// Has room for every group, so marking one never fails.
+    dirty: Vec<u32>,
+    ranks: Order<Rank, ()>,
+    topk: Option<TopKSpec>,
+    /// The groups that the reader has, if the plan has an order.
+    shown: Vec<u32>,
+    turn: u64,
+    max_groups: u32,
+}
+
+fn push(list: &mut Vec<u32>, id: u32) -> Result<(), QueryError> { list.try_push(id).map_err(|_| QueryError::Allocation) }
+
+impl Table {
+    pub fn new(seeds: &SeededState, topk: Option<TopKSpec>, max_groups: u32) -> Table {
+        Table {
+            names: Order::new(seeds.prefix(1, "")), folded: Order::new(seeds.prefix(6, "")), groups: Arena::new(), dirty: Vec::new(), ranks: Order::new(seeds.prefix(2, "")), topk, shown: Vec::new(),
+            turn: 0, max_groups,
+        }
+    }
+
+    pub fn get(&self, id: u32) -> Option<&Group> { self.groups.get(id) }
+    pub fn fold_mut(&mut self, id: u32) -> Option<&mut Fold> { Some(&mut self.groups.get_mut(id)?.fold) }
+    pub fn len(&self) -> u32 { self.groups.len() }
+    pub fn bound(&self) -> u32 { self.groups.bound() }
+
+    /// The group of this name, which is made if there is room. Beyond the limit all go to one whose keys are all folded,
+    /// and the second value is the tag of the name that was given up, for `part`.
+    pub fn join(&mut self, seeds: &SeededState, name: GroupName) -> Result<(u32, Option<u64>), QueryError> {
+        if let Some(id) = self.names.get(&name) { return Ok((self.enter(*id), None)); }
+        let tag = name.tag(seeds);
+        let is_full = self.groups.len() >= self.max_groups && !name.values.is_empty();
+        if !is_full && self.folded.get(&tag).is_none() { return Ok((self.make(seeds, name)?, None)); }
+        let folded = GroupName::folded(name.values.len())?;
+        let given_up = if name == folded { None } else { Some(tag) };
+        if let Some(tag) = given_up {
+            match self.folded.get_mut(&tag) {
+                Some(count) => *count = count.saturating_add(1),
+                None => if !self.folded.insert(tag, 1) { return Err(QueryError::Allocation); },
+            }
+        }
+        if let Some(id) = self.names.get(&folded) { return Ok((self.enter(*id), given_up)); }
+        Ok((self.make(seeds, folded)?, given_up))
+    }
+
+    /// Makes a group of a table that this one takes the place of, so that its name has one again. If no series joins it, it
+    /// goes with the next frame.
+    pub fn keep(&mut self, seeds: &SeededState, old: &Table, id: u32) -> Result<(), QueryError> {
+        let Some(group) = old.groups.get(id) else { return Ok(()); };
+        if self.names.get(&group.name).is_some() || group.name == GroupName::folded(group.name.values.len())? { return Ok(()); }
+        let (id, given_up) = self.join(seeds, group.name.copy()?)?;
+        self.part(id, given_up);
+        Ok(())
+    }
+
+    fn enter(&mut self, id: u32) -> u32 {
+        if let Some(group) = self.groups.get_mut(id) { group.members = group.members.saturating_add(1); }
+        id
+    }
+
+    fn make(&mut self, seeds: &SeededState, name: GroupName) -> Result<u32, QueryError> {
+        let wanted = (self.groups.bound() as usize).saturating_add(1).saturating_sub(self.dirty.len());
+        self.dirty.try_reserve(wanted).map_err(|_| QueryError::Allocation)?;
+        let tag = name.tag(seeds);
+        let group = Group {
+            name: name.copy()?, fold: Fold::new(tag), members: 1, tag, is_dirty: false, now: None, sent: None, ranked: None, shown: 0,
+        };
+        let id = self.groups.insert(group).ok_or(QueryError::Allocation)?;
+        if !self.names.insert(name, id) { self.groups.remove(id); return Err(QueryError::Allocation); }
+        self.mark(id);
+        Ok(id)
+    }
+
+    /// Gives up the place of one series. The group goes with the next frame if it was the last.
+    pub fn part(&mut self, id: u32, given_up: Option<u64>) {
+        if let Some(tag) = given_up {
+            let left = match self.folded.get_mut(&tag) { Some(count) => { *count = count.saturating_sub(1); *count } None => 0 };
+            if left == 0 { self.folded.remove(&tag); }
+        }
+        if let Some(group) = self.groups.get_mut(id) { group.members = group.members.saturating_sub(1); }
+        self.mark(id);
+    }
+
+    /// Says that the row may have changed.
+    pub fn mark(&mut self, id: u32) {
+        let Some(group) = self.groups.get_mut(id) else { return; };
+        if group.is_dirty { return; }
+        // `make` reserved the room for every group.
+        if self.dirty.try_push(id).is_ok() { group.is_dirty = true; }
+    }
+
+    /// Empties the buckets of the groups that have to be merged again, and says whether there are any. `is_thorough` is for
+    /// those too that may be no finer after it.
+    pub fn forget_buckets(&mut self, is_thorough: bool) -> bool {
+        let mut has_any = false;
+        for id in &self.dirty {
+            let Some(group) = self.groups.get_mut(*id) else { continue; };
+            if !group.fold.needs_merge(is_thorough) { continue; }
+            group.fold.forget_buckets();
+            has_any = true;
+        }
+        has_any
+    }
+
+    /// The sums of a group whose buckets are gone.
+    pub fn merging_fold(&mut self, id: u32) -> Option<&mut Fold> {
+        let fold = &mut self.groups.get_mut(id)?.fold;
+        if fold.is_merging { Some(fold) } else { None }
+    }
+
+    /// Ends what `forget_buckets` began.
+    pub fn settle_buckets(&mut self) {
+        for id in &self.dirty {
+            let Some(group) = self.groups.get_mut(*id) else { continue; };
+            if group.fold.is_merging { group.fold.settle_buckets(); }
+        }
+    }
+
+    /// Works out the rows of the groups that changed, and where they are in the order.
+    fn refresh(&mut self, spec: &Spec) -> Result<(), QueryError> {
+        let is_ordered = matches!(self.topk, Some(TopKSpec { order_by: OrderBy::Value, .. }));
+        for id in &self.dirty {
+            let Some(group) = self.groups.get_mut(*id) else { continue; };
+            group.now = if group.fold.series == 0 { None } else { Some(Value(group.fold.value(spec))) };
+            if !is_ordered { continue; }
+            let rank = match group.now {
+                None => None,
+                Some(Value(value)) => Some(Rank { descending: value.map_or(u64::MAX, |value| !order_of(value)), tag: group.tag, id: *id }),
+            };
+            if rank == group.ranked { continue; }
+            if let Some(old) = group.ranked.take() { self.ranks.remove(&old); }
+            if let Some(rank) = rank {
+                if !self.ranks.insert(rank, ()) { return Err(QueryError::Allocation); }
+                group.ranked = Some(rank);
+            }
+        }
+        Ok(())
+    }
+
+    /// The first groups in the order that the plan asks for.
+    fn first(&self, spec: TopKSpec) -> Result<Vec<u32>, QueryError> {
+        let mut first = Vec::new();
+        let mut at = None;
+        match spec.order_by {
+            OrderBy::Value => for _ in 0..spec.k {
+                at = self.ranks.after(at);
+                let Some((rank, _)) = at.and_then(|at| self.ranks.at(at)) else { break; };
+                push(&mut first, rank.id)?;
+            },
+            OrderBy::Key => for _ in 0..self.names.len() {
+                if first.len() >= spec.k as usize { break; }
+                at = self.names.after(at);
+                let Some((_, id)) = at.and_then(|at| self.names.at(at)) else { break; };
+                if self.groups.get(*id).map_or(false, |group| group.now.is_some()) { push(&mut first, *id)?; }
+            },
+        }
+        Ok(first)
+    }
+
+    fn compare(&self, id: u32, changes: &mut Changes) -> Result<(), QueryError> {
+        let Some(group) = self.groups.get(id) else { return Ok(()); };
+        let sent = if changes.is_keyframe { None } else { group.sent };
+        match (group.now, sent) {
+            (Some(_), None) => push(&mut changes.named, id),
+            (Some(now), Some(sent)) => if now == sent { Ok(()) } else { push(&mut changes.changed, id) },
+            (None, Some(_)) => push(&mut changes.removed, id),
+            (None, None) => Ok(()),
+        }
+    }
+
+    /// What the reader has to be told. Nothing that they have changes before `commit`, so a frame can be tried again.
+    pub fn changes(&mut self, spec: &Spec, is_keyframe: bool) -> Result<(Changes, Vec<u32>), QueryError> {
+        self.refresh(spec)?;
+        let mut changes = Changes { named: Vec::new(), changed: Vec::new(), removed: Vec::new(), is_keyframe };
+        let Some(topk) = self.topk else {
+            if is_keyframe { for id in 0..self.groups.bound() { self.compare(id, &mut changes)?; } }
+            else { for id in &self.dirty { self.compare(*id, &mut changes)?; } }
+            return Ok((changes, Vec::new()));
+        };
+        let first = self.first(topk)?;
+        self.turn = self.turn.saturating_add(1);
+        for id in &first {
+            if let Some(group) = self.groups.get_mut(*id) { group.shown = self.turn; }
+            self.compare(*id, &mut changes)?;
+        }
+        if !is_keyframe {
+            for id in &self.shown {
+                if self.groups.get(*id).map_or(true, |group| group.shown != self.turn) { push(&mut changes.removed, *id)?; }
+            }
+        }
+        Ok((changes, first))
+    }
+
+    /// Takes note of what the reader has now, and lets go of groups without series. It never fails.
+    pub fn commit(&mut self, changes: &Changes, first: Vec<u32>) {
+        for id in &changes.removed { if let Some(group) = self.groups.get_mut(*id) { group.sent = None; } }
+        if changes.is_keyframe && self.topk.is_some() {
+            for id in &self.shown { if let Some(group) = self.groups.get_mut(*id) { group.sent = None; } }
+        }
+        for list in [&changes.named, &changes.changed] {
+            for id in list { if let Some(group) = self.groups.get_mut(*id) { group.sent = group.now; } }
+        }
+        self.shown = first;
+        let mut kept = 0usize;
+        for index in 0..self.dirty.len() {
+            let Some(id) = self.dirty.get(index).copied() else { break; };
+            let Some(group) = self.groups.get_mut(id) else { continue; };
+            if group.now.is_none() { group.sent = None; }
+            if group.members == 0 && group.now.is_none() {
+                if let Some(group) = self.groups.remove(id) { self.names.remove(&group.name); }
+            } else if group.fold.needs_merge(true) {
+                // The buckets are merged again for the next keyframe, which has to look at the group then.
+                if let Some(place) = self.dirty.get_mut(kept) { *place = id; kept = kept.saturating_add(1); }
+            } else {
+                group.is_dirty = false;
+            }
+        }
+        self.dirty.truncate(kept);
+    }
+}

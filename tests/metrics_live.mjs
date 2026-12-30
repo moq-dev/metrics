@@ -1,0 +1,96 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { load } from "../.tmp/crates/metrics_live/wasm32/index.mjs";
+import { replay } from "./common/parity.mjs";
+
+const api = await load();
+const { metrics_live: own, metrics_ring: ring, metrics_wire: wire, metrics_core: core, types } = api;
+const encoder = new TextEncoder();
+const NOW = 1_000_000n;
+
+/** Calls with every string copied in. */
+const call = (run, ...args) => run(...args.map((value) => (typeof value === "string" ? api.copy(encoder.encode(value)) : value)));
+/** What an `Option` or `Result` has, or what `fail` makes of the error. */
+const inner = (value, fail = () => null) => {
+	const { tag, fields } = api.split(value);
+	if (tag === "Some" || tag === "Ok") return fields[0];
+	return fail(fields[0]);
+};
+const ok = (value) => inner(value, (error) => assert.fail(api.split(error).tag));
+const text = (value) => {
+	const got = inner(value);
+	return got === null ? null : types.str.split(got);
+};
+const failure = (value) => {
+	const { tag, fields } = api.split(value);
+	return tag === "Err" ? own.QueryError?.split(fields[0]).tag ?? api.split(fields[0]).tag : null;
+};
+const clock = (ms) => ring.CollectorTime.new(ms);
+const viewOf = (id) => types.Option_metrics_live_engine_ViewId.make(...(id === null ? ["None", {}] : ["Some", { _0: api.duplicate(id) }]));
+const labels = (pairs) => {
+	const made = wire.Labels.empty();
+	for (const [key, value] of pairs) ok(call(wire.Labels.insert, made, key, value));
+	return made;
+};
+const newRing = () => ok(ring.HotRing.new(ok(ring.Limits.new(ring.LimitsConfig.new(16_000_000n, 32, 16, 16))), ok(ring.HashSeed.new(1n, 2n)), clock(NOW)));
+
+api.arena(() => {
+	const cases = readFileSync(new URL("../rattle/metrics_live/mir/cases.txt", import.meta.url), "utf8").trim().split("\n");
+	for (const line of cases) {
+		const [name, input, answer] = line.split(" ");
+		assert.equal(BigInt.asUintN(64, own[name](api.copy(new Uint8Array(Buffer.from(input, "hex"))))), BigInt(answer), line);
+	}
+});
+
+// A dashboard in a browser reads the same frames as one that is native.
+api.arena(() => {
+	const hot = newRing();
+	const engine = ok(own.Engine.new(hot, own.LiveConfig.new(), ok(ring.HashSeed.new(3n, 4n))));
+	const source = ring.Source.new(1n, core.Grant.root(), core.PrincipalRole.make("System", {}), labels([]));
+	const subscribe = (query) => call(own.subscribe_query, engine, hot, clock(NOW), query, core.Grant.root());
+	const rate = ok(subscribe("metrics('cdn/**', 'bytes') | rate(2s) | sum by (region)"));
+	const seen = ok(subscribe("events('cdn/**')"));
+	assert.equal(failure(subscribe("metrics('cdn/**' | sum")), "Invalid");
+
+	const batch = wire.Batch.new(ok(wire.RunId.new(7n)), 1n);
+	for (const [region, value] of [["eu", 100n], ["us", 50n]]) {
+		const amount = wire.SampleValue.make("Counter", { _0: wire.CounterValue.make("Integer", { _0: value }) });
+		const kind = wire.SeriesKind.make("DeltaCounterInt", { window_ms: 1000n });
+		const start = types.Option_u64.make("None", {});
+		ok(wire.Batch.push_sample(batch, ok(call(wire.MetricSample.new_typed, NOW, "cdn/a", "bytes", labels([["region", region]]), kind, start, amount))));
+	}
+	const event = ok(call(wire.Event.new, 1n, NOW, "cdn/a", "joined", labels([["region", "eu"]])));
+	ok(call(wire.Event.push_field, event, "who", "someone"));
+	ok(wire.Batch.push_event(batch, event));
+	assert.equal(ring.IngestOutcome.split(ring.HotRing.ingest(hot, clock(NOW), source, batch)).tag, "Committed");
+
+	const due = [];
+	ok(own.Engine.advance(engine, hot, clock(NOW + 1000n)));
+	for (let id = inner(own.Engine.next_due(engine, viewOf(null))); id !== null; id = inner(own.Engine.next_due(engine, viewOf(id)))) due.push(id);
+	assert.equal(due.length, 2);
+
+	const frameOf = (id) => ok(own.Frame.decode(api.copy(types.Vec.split(ok(own.Engine.frame(engine, api.duplicate(id)))))));
+	const metaOf = (frame) => own.Meta.split(own.Frame.meta(frame)).fields;
+	const rows = (frame) => Array.from({ length: own.Frame.row_count(frame) }, (_, row) =>
+		[text(own.Frame.row_key(frame, row, 0)), core.Finite.get(inner(own.Frame.row_value(frame, row)))]);
+	const first = frameOf(rate);
+	assert.deepEqual(rows(first).sort(), [["eu", 50], ["us", 25]]);
+	const meta = metaOf(first);
+	assert.deepEqual([meta.is_keyframe, meta.sequence, meta.timestamp_ms, core.DataQuality.bits(meta.quality)], [true, 0n, NOW + 1000n, 0]);
+
+	const events = frameOf(seen);
+	assert.deepEqual([own.Frame.row_count(events), inner(own.Frame.event_run_id(events, 0)), text(own.Frame.event_kind(events, 0)),
+		text(own.Frame.event_label_value(events, 0, 0)), text(own.Frame.event_field_value(events, 0, 0))], [1, 7n, "joined", "eu", "someone"]);
+
+	// Both leave the window, so the next frame only has their numbers.
+	ok(own.Engine.advance(engine, hot, clock(NOW + 2000n)));
+	const second = frameOf(rate);
+	assert.deepEqual([metaOf(second).is_keyframe, own.Frame.named_count(second), own.Frame.row_count(second)], [false, 0, 2]);
+	assert.equal(core.Finite.get(inner(own.Frame.row_value(second, 0))), 0);
+	assert.equal(own.Engine.unsubscribe(engine, api.duplicate(rate)), true);
+	assert.equal(own.Engine.view_count(engine), 2);
+});
+
+const answer = (run) => (input) => `${BigInt.asUintN(64, run(api.copy(input)))}`;
+replay(api, "metrics_live", { frame: answer(own.frame_case), script: answer(own.live_cases) });
+console.log("metrics_live wasm32 contract passed");

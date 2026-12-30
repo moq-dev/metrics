@@ -1,0 +1,344 @@
+//! One series of a view: the points that count for it now, those that will, and when that changes next.
+//!
+//! What a series counts for at a time depends only on the points that the ring got for it, and not on when the view saw
+//! them. So a view that follows each change says the same as one that is built from the ring at that time.
+
+use metrics_core::Finite;
+use metrics_query::QueryError;
+use metrics_ring::SeriesKey;
+use metrics_ring::ring::Ring;
+use metrics_sketch::ExpHistogram;
+use crate::arena::Arena;
+use crate::exact::ExactSum;
+use crate::fold::Fold;
+use crate::spec::{order_of, Amount, Measure, Spec};
+
+/// How many points a new series has room for.
+const FIRST_POINTS: usize = 4;
+
+#[derive(Copy, Clone, Drop)]
+pub struct Entry {
+    pub timestamp_ms: u64,
+    pub cursor: u64,
+    pub amount: Amount,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum Role {
+    /// The series counts for the group with this number.
+    Counted(u32),
+    /// Overflow that may have samples the plan asks for, or others. It counts for nothing, but the view says so.
+    Excluded,
+    /// The plan has no meaning for the kind of the series.
+    Mismatched,
+}
+
+#[derive(Drop)]
+pub struct Member {
+    pub key: SeriesKey,
+    pub role: Role,
+    /// Whether the series adds up samples of others.
+    pub is_overflow: bool,
+    /// The tag of its group's name, if the table had no room for that.
+    pub given_up: Option<u64>,
+    /// Whether `count` counts the series and not what its points say.
+    is_single: bool,
+    /// By time, and those of one time in the order that they came.
+    entries: Ring<Entry>,
+    /// How many of the oldest entries aren't in the future. All of them are in the window.
+    current: usize,
+    last_ms: Option<u64>,
+    ended_ms: Option<u64>,
+    /// Whether the series is neither silent nor ended, so that the group has its entries.
+    pub is_active: bool,
+    /// The sum of the increases in the window, if the plan needs that of each series.
+    sum: ExactSum,
+    /// What the group has among its extrema for this.
+    ranked: Option<u64>,
+    distinct: Option<String>,
+}
+
+#[derive(Drop)]
+pub struct Context<'a> {
+    pub spec: &'a Spec,
+    pub histograms: &'a mut Arena<ExpHistogram>,
+    pub now_ms: u64,
+}
+
+fn later(one: Option<u64>, two: u64) -> Option<u64> { Some(one.map_or(two, |one| one.max(two))) }
+
+impl Member {
+    pub fn new(key: SeriesKey, role: Role, is_single: bool, distinct: Option<String>, given_up: Option<u64>) -> Member {
+        Member {
+            key, role, is_overflow: key.is_overflow(), given_up, is_single, entries: Ring::new(), current: 0, last_ms: None, ended_ms: None,
+            is_active: false, sum: ExactSum::new(), ranked: None, distinct,
+        }
+    }
+
+    pub fn len(&self) -> usize { self.entries.len() }
+
+    fn front(&self) -> Option<Entry> { if self.current == 0 { None } else { self.entries.get(0).copied() } }
+    fn newest(&self) -> Option<Entry> { self.entries.get(self.current.checked_sub(1)?).copied() }
+
+    /// The two gauges whose difference the series counts for.
+    fn gauges(&self, spec: &Spec) -> (Option<Amount>, Option<Amount>) {
+        let newest = self.newest().map(|entry| entry.amount);
+        (newest, if spec.measure == Measure::Change { self.front().map(|entry| entry.amount) } else { None })
+    }
+
+    fn put_gauges(&self, context: &Context<'_>, fold: &mut Fold, is_minus: bool) -> Result<(), QueryError> {
+        if context.spec.measure == Measure::Increase || !self.is_active { return Ok(()); }
+        let (newest, oldest) = self.gauges(context.spec);
+        let (plus, minus) = if is_minus { (oldest, newest) } else { (newest, oldest) };
+        if let Some(amount) = plus { fold.add(amount, context.histograms)?; }
+        if let Some(amount) = minus {
+            // Taking out a float that never came in needs its words too.
+            if matches!(amount, Amount::Float(_)) { fold.add(Amount::Float(Finite::zero()), context.histograms)?; }
+            fold.take(amount, context.histograms)?;
+        }
+        Ok(())
+    }
+
+    fn put_entry(&mut self, context: &Context<'_>, fold: &mut Fold, entry: Entry, is_minus: bool) -> Result<(), QueryError> {
+        if context.spec.measure != Measure::Increase { return Ok(()); }
+        if context.spec.has_extrema() {
+            if let Amount::Float(value) = entry.amount {
+                if !self.sum.widen() { return Err(QueryError::Allocation); }
+                if is_minus { self.sum.take_float(value); } else { self.sum.add_float(value); }
+            } else {
+                let value = entry.amount.whole().unwrap_or(0);
+                if is_minus { self.sum.take_whole(value); } else { self.sum.add_whole(value); }
+            }
+        }
+        if !self.is_active { return Ok(()); }
+        if is_minus { fold.take(entry.amount, context.histograms) } else { fold.add(entry.amount, context.histograms) }
+    }
+
+    /// Takes the oldest entry out of the window, or the oldest of the future if there is none in it.
+    fn pop(&mut self, context: &mut Context<'_>, fold: &mut Fold) -> Result<(), QueryError> {
+        let Some(entry) = self.entries.pop() else { return Ok(()); };
+        if self.current > 0 {
+            self.current = self.current - 1;
+            self.put_entry(context, fold, entry, true)?;
+        }
+        if let Amount::Buckets(id) = entry.amount { context.histograms.remove(id); }
+        Ok(())
+    }
+
+    /// Makes room for one more entry, and gives the time of the oldest if it had to go for it while it still counted.
+    fn grow(&mut self, context: &mut Context<'_>, fold: &mut Fold, newer: Entry, max_points: usize) -> Result<Option<u64>, QueryError> {
+        if !self.entries.is_full() { return Ok(None); }
+        let capacity = self.entries.capacity().saturating_mul(2).max(FIRST_POINTS).min(max_points);
+        if capacity > self.entries.capacity() {
+            let slots = Ring::<Entry>::buffer(capacity).ok_or(QueryError::Allocation)?;
+            self.entries.rehouse(slots);
+            return Ok(None);
+        }
+        // What is over by now may make room, and what goes has to be seen first.
+        self.advance(context, fold)?;
+        if !self.entries.is_full() { return Ok(None); }
+        let Some(oldest) = self.entries.get(0).copied() else { return Ok(None); };
+        self.pop(context, fold)?;
+        let is_replaced = context.spec.window_ms.is_none() && newer.timestamp_ms <= context.now_ms && newer.timestamp_ms >= oldest.timestamp_ms;
+        Ok(if is_replaced { None } else { Some(oldest.timestamp_ms) })
+    }
+
+    /// Puts a point where its time belongs. Those after it are taken out of the window until `settle` looks at them again.
+    /// Gives the time of a point that had to go for it.
+    pub fn insert(&mut self, context: &mut Context<'_>, fold: &mut Fold, entry: Entry, max_points: usize) -> Result<Option<u64>, QueryError> {
+        self.unrank(fold);
+        self.put_gauges(context, fold, true)?;
+        let missed = self.insert_at(context, fold, entry, max_points);
+        self.put_gauges(context, fold, false)?;
+        missed
+    }
+
+    fn insert_at(&mut self, context: &mut Context<'_>, fold: &mut Fold, entry: Entry, max_points: usize) -> Result<Option<u64>, QueryError> {
+        let missed = self.grow(context, fold, entry, max_points)?;
+        let mut at = self.entries.len();
+        for _ in 0..self.entries.len() {
+            let Some(before) = at.checked_sub(1) else { break; };
+            let Some(other) = self.entries.get(before).copied() else { break; };
+            if other.timestamp_ms <= entry.timestamp_ms { break; }
+            if self.current == at {
+                self.current = before;
+                self.put_entry(context, fold, other, true)?;
+            }
+            at = before;
+        }
+        let mut carried = entry;
+        for index in at..self.entries.len() { if let Some(place) = self.entries.get_mut(index) { std::mem::swap(place, &mut carried); } }
+        self.entries.push(carried);
+        Ok(missed)
+    }
+
+    /// Adds to a point that is here, or replaces what it has. Nothing if it left the window.
+    pub fn join(&mut self, context: &mut Context<'_>, fold: &mut Fold, cursor: u64, more: Amount, is_whole: bool) -> Result<(), QueryError> {
+        for back in 0..self.entries.len() {
+            let index = self.entries.len().saturating_sub(back).saturating_sub(1);
+            let Some(entry) = self.entries.get(index).copied() else { return Ok(()); };
+            if entry.cursor != cursor { continue; }
+            let amount = match (entry.amount, more) {
+                (_, more) if is_whole => more,
+                (Amount::Count(one), Amount::Count(two)) => Amount::Count(one.wrapping_add(two)),
+                (Amount::Float(one), Amount::Float(two)) => Amount::Float(Finite::new(one.get() + two.get()).ok_or(QueryError::Overflow)?),
+                (_, more) => more,
+            };
+            self.unrank(fold);
+            let is_current = index < self.current;
+            if is_current { self.put_entry(context, fold, entry, true)?; }
+            if let (Amount::Buckets(old), Amount::Buckets(new)) = (entry.amount, amount) { if old != new { context.histograms.remove(old); } }
+            let entry = Entry { timestamp_ms: entry.timestamp_ms, cursor, amount };
+            if let Some(place) = self.entries.get_mut(index) { *place = entry; }
+            if is_current { self.put_entry(context, fold, entry, false)?; }
+            return Ok(());
+        }
+        if let Amount::Buckets(id) = more { context.histograms.remove(id); }
+        Ok(())
+    }
+
+    /// Brings the window to the current time.
+    pub fn settle(&mut self, context: &mut Context<'_>, fold: &mut Fold) -> Result<(), QueryError> {
+        self.unrank(fold);
+        self.put_gauges(context, fold, true)?;
+        self.advance(context, fold)?;
+        self.put_gauges(context, fold, false)?;
+        self.set_active(context, fold)?;
+        self.rank(context.spec, fold)
+    }
+
+    fn is_expired(&self, spec: &Spec, entry: Entry, now_ms: u64) -> bool {
+        spec.window_ms.map_or(false, |window_ms| entry.timestamp_ms.saturating_add(window_ms) <= now_ms)
+    }
+
+    fn advance(&mut self, context: &mut Context<'_>, fold: &mut Fold) -> Result<(), QueryError> {
+        // Each turn takes in one entry, or throws at least one out.
+        for _ in 0..self.entries.len() {
+            let Some(entry) = self.entries.get(self.current).copied() else { break; };
+            if entry.timestamp_ms > context.now_ms { break; }
+            if entry.amount == Amount::End {
+                self.ended_ms = later(self.ended_ms, entry.timestamp_ms);
+                for _ in 0..=self.current { self.pop(context, fold)?; }
+                continue;
+            }
+            let is_over = self.ended_ms.map_or(false, |ended| entry.timestamp_ms <= ended);
+            // Only the newest gauge counts.
+            let is_replaced = context.spec.window_ms.is_none() && self.current > 0;
+            self.current = self.current.saturating_add(1);
+            self.last_ms = later(self.last_ms, entry.timestamp_ms);
+            self.put_entry(context, fold, entry, false)?;
+            // Entries are by time, so all before this one are over too.
+            if is_over { for _ in 0..self.current { self.pop(context, fold)?; } }
+            else if is_replaced { self.pop(context, fold)?; }
+        }
+        for _ in 0..self.current {
+            let Some(entry) = self.front() else { break; };
+            if !self.is_expired(context.spec, entry, context.now_ms) { break; }
+            self.pop(context, fold)?;
+        }
+        Ok(())
+    }
+
+    fn lives_until(&self, spec: &Spec) -> Option<u64> {
+        let last = self.last_ms?;
+        if self.ended_ms.map_or(false, |ended| last <= ended) { return None; }
+        Some(last.saturating_add(spec.stale_ms))
+    }
+
+    fn set_active(&mut self, context: &mut Context<'_>, fold: &mut Fold) -> Result<(), QueryError> {
+        let is_active = self.lives_until(context.spec).map_or(false, |until| until > context.now_ms);
+        if is_active == self.is_active { return Ok(()); }
+        if is_active {
+            self.is_active = true;
+            fold.arrive(self.is_single);
+            if let Some(value) = &self.distinct { fold.add_distinct(value)?; }
+        }
+        self.put_gauges(context, fold, !is_active)?;
+        if context.spec.measure == Measure::Increase {
+            for index in 0..self.current {
+                let Some(entry) = self.entries.get(index).copied() else { break; };
+                if is_active { fold.add(entry.amount, context.histograms)?; } else { fold.take(entry.amount, context.histograms)?; }
+            }
+        }
+        if !is_active {
+            self.is_active = false;
+            fold.leave(self.is_single);
+            if let Some(value) = &self.distinct { fold.take_distinct(value); }
+        }
+        Ok(())
+    }
+
+    /// The least and the most need the value of each series, and nothing else does.
+    fn value(&self, spec: &Spec) -> Result<Option<Finite>, QueryError> {
+        if spec.measure == Measure::Increase { return Ok(spec.scaled(&self.sum, 1)); }
+        let mut sum = ExactSum::new();
+        let (newest, oldest) = self.gauges(spec);
+        match newest {
+            Some(Amount::Float(value)) => {
+                if oldest.is_none() { return Ok(Some(value)); }
+                if !sum.widen() { return Err(QueryError::Allocation); }
+                sum.add_float(value);
+            }
+            Some(amount) => sum.add_whole(amount.whole().unwrap_or(0)),
+            None => return Ok(None),
+        }
+        match oldest {
+            Some(Amount::Float(value)) => sum.take_float(value),
+            Some(amount) => sum.take_whole(amount.whole().unwrap_or(0)),
+            None => (),
+        }
+        Ok(sum.value())
+    }
+
+    fn unrank(&mut self, fold: &mut Fold) { if let Some(order) = self.ranked.take() { fold.take_extreme(order); } }
+
+    fn rank(&mut self, spec: &Spec, fold: &mut Fold) -> Result<(), QueryError> {
+        if !spec.has_extrema() || !self.is_active { return Ok(()); }
+        if let Some(value) = self.value(spec)? {
+            let order = order_of(value);
+            fold.add_extreme(order)?;
+            self.ranked = Some(order);
+        }
+        Ok(())
+    }
+
+    /// When `settle` has something to do again.
+    pub fn due_ms(&self, spec: &Spec) -> Option<u64> {
+        let mut due = u64::MAX;
+        if let (Some(entry), Some(window_ms)) = (self.front(), spec.window_ms) { due = entry.timestamp_ms.saturating_add(window_ms); }
+        if let Some(entry) = self.entries.get(self.current) { due = due.min(entry.timestamp_ms); }
+        if self.is_active { if let Some(until) = self.lives_until(spec) { due = due.min(until); } }
+        if due == u64::MAX { None } else { Some(due) }
+    }
+
+    /// Takes all that the series counts for out of its group.
+    pub fn clear(&mut self, context: &mut Context<'_>, fold: &mut Fold) -> Result<(), QueryError> {
+        self.unrank(fold);
+        self.last_ms = None;
+        self.set_active(context, fold)?;
+        for _ in 0..self.entries.len() { self.pop(context, fold)?; }
+        Ok(())
+    }
+
+    /// Merges the buckets of the window into a group that lost its own.
+    pub fn merge_again(&self, histograms: &Arena<ExpHistogram>, fold: &mut Fold) -> Result<(), QueryError> {
+        if !self.is_active { return Ok(()); }
+        for index in 0..self.current {
+            let Some(entry) = self.entries.get(index) else { break; };
+            if matches!(entry.amount, Amount::Buckets(_)) { fold.add(entry.amount, histograms)?; }
+        }
+        Ok(())
+    }
+
+    /// Whether a sample that the ring had to push out, and that no view of now can know, would have counted.
+    pub fn misses(&self, spec: &Spec, evicted_ms: u64, now_ms: u64) -> bool {
+        if self.ended_ms.map_or(false, |ended| evicted_ms <= ended) { return false; }
+        // One newer gauge is enough.
+        if spec.window_ms.is_none() && self.current > 0 { return false; }
+        evicted_ms.saturating_add(spec.span_ms()) > now_ms
+    }
+
+    /// There was a sample at this time, whatever it said. Excluded overflow has no window, and only needs this.
+    pub fn see(&mut self, timestamp_ms: u64) { self.last_ms = later(self.last_ms, timestamp_ms); }
+    pub fn seen_until(&self, horizon_ms: u64) -> Option<u64> { Some(self.last_ms?.saturating_add(horizon_ms)) }
+}

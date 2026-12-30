@@ -70,3 +70,14 @@ bench-block:
     rustc --edition=2024 -C opt-level=3 -C codegen-units=1 --crate-type=lib --crate-name metrics_block "$out/lib.rs" --out-dir "$out"
     rustc --edition=2024 -C opt-level=3 rattle/metrics_block/bench/block.rs --extern "metrics_block=$out/libmetrics_block.rlib" -o "$out/bench"
     "$out/bench"
+
+# Measure what a sample and a tick cost with 10,000 series and 20 live views.
+bench-live:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out=.tmp/crates/metrics_live/bench
+    snek fetch metrics_live
+    snek rs emit metrics_live --out "$out"
+    rustc --edition=2024 -C opt-level=3 -C codegen-units=1 --crate-type=lib --crate-name metrics_live "$out/lib.rs" --out-dir "$out"
+    rustc --edition=2024 -C opt-level=3 rattle/metrics_live/bench/live.rs --extern "metrics_live=$out/libmetrics_live.rlib" -o "$out/bench"
+    "$out/bench"

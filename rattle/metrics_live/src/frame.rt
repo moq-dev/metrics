@@ -1,0 +1,338 @@
+//! The frames of a view in one flat layout: a header with the place of each column, numbers on 8 bytes, one table of
+//! text, and bits for rows without a number and for values that were folded. See the README for each field.
+
+use metrics_core::{DataQuality, Finite};
+use metrics_query::QueryError;
+
+const MAGIC: [u8; 4] = [b'M', b'L', b'0', b'1'];
+pub const HEADER_BYTES: usize = 88;
+const MAX_COLUMNS: usize = metrics_query::ast::MAX_GROUP_KEYS;
+/// The numbers of an event: its cursor, time, emitter, both halves of its run and its sequence number.
+const EVENT_NUMBERS: usize = 6;
+/// Its first string, its labels and its fields.
+const EVENT_COUNTS: usize = 3;
+
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum FrameKind { Groups, Events }
+
+/// What the header says of a frame beside its columns.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct Meta {
+    pub kind: FrameKind,
+    pub is_keyframe: bool,
+    pub quality: DataQuality,
+    /// Grows by 1 with each frame of a view. A frame that isn't a keyframe only makes sense after the one before.
+    pub sequence: u64,
+    pub timestamp_ms: u64,
+    /// Series whose kind the plan has no meaning for.
+    pub mismatched: u32,
+    /// Series that went to the folded group, because the view had no room for theirs.
+    pub folded: u32,
+    /// Overflow series that may have samples the plan asks for.
+    pub excluded: u32,
+}
+
+/// How many of everything a frame has, and where that is.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct Layout {
+    pub rows: usize,
+    pub named: usize,
+    pub columns: usize,
+    pub removed: usize,
+    pub strings: usize,
+    pub text: usize,
+    numbers_at: usize,
+    ids_at: usize,
+    removed_at: usize,
+    ends_at: usize,
+    masks_at: usize,
+    text_at: usize,
+    end: usize,
+}
+
+fn after(at: usize, count: usize, size: usize) -> Option<usize> { at.checked_add(count.checked_mul(size)?) }
+fn aligned(at: usize) -> Option<usize> { Some(at.checked_add(7)? / 8 * 8) }
+fn words(bits: usize) -> usize { bits.div_ceil(64) }
+
+impl Layout {
+    /// Nothing if a frame of that size can't be. The columns follow each other without gaps, but to 8 bytes.
+    pub fn new(kind: FrameKind, rows: usize, named: usize, columns: usize, removed: usize, strings: usize, text: usize) -> Option<Layout> {
+        let (numbers, ids, masks) = match kind {
+            FrameKind::Groups => (1, 1, words(rows).checked_add(words(named.checked_mul(columns)?))?),
+            FrameKind::Events => (EVENT_NUMBERS, EVENT_COUNTS, 0),
+        };
+        let numbers_at = HEADER_BYTES;
+        let ids_at = after(numbers_at, rows.checked_mul(numbers)?, 8)?;
+        let removed_at = after(ids_at, rows.checked_mul(ids)?, 4)?;
+        let ends_at = after(removed_at, removed, 4)?;
+        let masks_at = aligned(after(ends_at, strings, 4)?)?;
+        let text_at = after(masks_at, masks, 8)?;
+        let end = after(text_at, text, 1)?;
+        if end > u32::MAX as usize { return None; }
+        Some(Layout { rows, named, columns, removed, strings, text, numbers_at, ids_at, removed_at, ends_at, masks_at, text_at, end })
+    }
+}
+
+/// Writes a frame from its start to its end, into room that was reserved for all of it.
+#[derive(Drop)]
+pub struct Writer { bytes: Vec<u8> }
+
+impl Writer {
+    pub fn new(meta: &Meta, layout: &Layout) -> Result<Writer, QueryError> {
+        let mut writer = Writer { bytes: Vec::new() };
+        writer.bytes.try_reserve_exact(layout.end).map_err(|_| QueryError::Allocation)?;
+        writer.put(&MAGIC)?;
+        let kind = match meta.kind { FrameKind::Groups => 0u8, FrameKind::Events => 1 };
+        writer.put(&[kind, meta.is_keyframe as u8, meta.quality.bits(), 0])?;
+        writer.number(meta.sequence)?;
+        writer.number(meta.timestamp_ms)?;
+        for count in [layout.rows, layout.named, layout.columns, layout.removed, layout.strings, layout.text] { writer.size(count)?; }
+        for count in [meta.mismatched, meta.folded, meta.excluded] { writer.count(count)?; }
+        for at in [layout.numbers_at, layout.ids_at, layout.removed_at, layout.ends_at, layout.masks_at, layout.text_at, layout.end] { writer.size(at)?; }
+        Ok(writer)
+    }
+
+    fn put(&mut self, bytes: &[u8]) -> Result<(), QueryError> { self.bytes.try_extend_from_slice(bytes).map_err(|_| QueryError::Allocation) }
+    pub fn number(&mut self, value: u64) -> Result<(), QueryError> { self.put(&value.to_le_bytes()) }
+    pub fn count(&mut self, value: u32) -> Result<(), QueryError> { self.put(&value.to_le_bytes()) }
+    pub fn size(&mut self, value: usize) -> Result<(), QueryError> { self.count(u32::try_from(value).map_err(|_| QueryError::Limit)?) }
+    pub fn text(&mut self, text: &str) -> Result<(), QueryError> { self.put(text.as_bytes()) }
+
+    /// Zeros up to a multiple of 8 bytes.
+    pub fn align(&mut self) -> Result<(), QueryError> {
+        for _ in 0..8 { if self.bytes.len() % 8 == 0 { break; } self.put(&[0])?; }
+        Ok(())
+    }
+
+    pub fn finish(self, layout: &Layout) -> Result<Vec<u8>, QueryError> {
+        if self.bytes.len() != layout.end { return Err(QueryError::Invalid); }
+        Ok(self.bytes)
+    }
+}
+
+/// Collects bits into words, the lowest first.
+#[derive(Drop)]
+pub struct Mask { word: u64, filled: u32 }
+
+impl Mask {
+    pub fn new() -> Mask { Mask { word: 0, filled: 0 } }
+
+    pub fn push(&mut self, writer: &mut Writer, bit: bool) -> Result<(), QueryError> {
+        if bit { self.word |= 1u64 << (self.filled % 64); }
+        self.filled = self.filled.saturating_add(1);
+        if self.filled >= 64 { return self.finish(writer); }
+        Ok(())
+    }
+
+    pub fn finish(&mut self, writer: &mut Writer) -> Result<(), QueryError> {
+        if self.filled == 0 { return Ok(()); }
+        let word = self.word;
+        self.word = 0;
+        self.filled = 0;
+        writer.number(word)
+    }
+}
+
+/// A frame whose layout, text and numbers were all checked, so that reading it can't fail on what a peer sent.
+#[derive(Drop)]
+pub struct Frame {
+    bytes: Vec<u8>,
+    meta: Meta,
+    layout: Layout,
+}
+
+fn number_at(bytes: &[u8], at: usize) -> Option<u64> {
+    let mut value = 0u64;
+    for index in 0..8u32 { value |= (*bytes.get(at.checked_add(index as usize)?)? as u64) << (index * 8); }
+    Some(value)
+}
+
+fn count_at(bytes: &[u8], at: usize) -> Option<u32> {
+    let mut value = 0u32;
+    for index in 0..4u32 { value |= (*bytes.get(at.checked_add(index as usize)?)? as u32) << (index * 8); }
+    Some(value)
+}
+
+fn size_at(bytes: &[u8], at: usize) -> Option<usize> { Some(count_at(bytes, at)? as usize) }
+
+fn meta_of(bytes: &[u8]) -> Option<Meta> {
+    if bytes.get(0..4)? != &MAGIC || *bytes.get(7)? != 0 { return None; }
+    Some(Meta {
+        kind: match *bytes.get(4)? { 0 => FrameKind::Groups, 1 => FrameKind::Events, _ => return None },
+        is_keyframe: match *bytes.get(5)? { 0 => false, 1 => true, _ => return None },
+        quality: DataQuality::from_bits(*bytes.get(6)?)?,
+        sequence: number_at(bytes, 8)?,
+        timestamp_ms: number_at(bytes, 16)?,
+        mismatched: count_at(bytes, 48)?,
+        folded: count_at(bytes, 52)?,
+        excluded: count_at(bytes, 56)?,
+    })
+}
+
+fn layout_of(bytes: &[u8], meta: &Meta) -> Option<Layout> {
+    let layout = Layout::new(meta.kind, size_at(bytes, 24)?, size_at(bytes, 28)?, size_at(bytes, 32)?, size_at(bytes, 36)?, size_at(bytes, 40)?, size_at(bytes, 44)?)?;
+    let places = [layout.numbers_at, layout.ids_at, layout.removed_at, layout.ends_at, layout.masks_at, layout.text_at, layout.end];
+    for (index, place) in places.iter().enumerate() {
+        if size_at(bytes, index.saturating_mul(4).saturating_add(60))? != *place { return None; }
+    }
+    if bytes.len() != layout.end || layout.named > layout.rows { return None; }
+    if meta.is_keyframe && layout.removed != 0 { return None; }
+    match meta.kind {
+        FrameKind::Groups => {
+            if layout.columns > MAX_COLUMNS || layout.strings != layout.named.checked_mul(layout.columns)? { return None; }
+            if meta.is_keyframe && layout.named != layout.rows { return None; }
+        }
+        FrameKind::Events => if layout.named != 0 || layout.columns != 0 || layout.removed != 0 { return None; },
+    }
+    Some(layout)
+}
+
+fn has_bit(bytes: &[u8], masks_at: usize, word: usize, bit: usize) -> bool {
+    let Some(at) = after(masks_at, word.saturating_add(bit / 64), 8) else { return false; };
+    number_at(bytes, at).map_or(false, |word| word >> (bit % 64) as u32 & 1 == 1)
+}
+
+impl Frame {
+    /// Nothing for bytes that no view writes, in time that grows with their number.
+    pub fn decode(bytes: &[u8]) -> Result<Frame, QueryError> {
+        let Some(meta) = meta_of(bytes) else { return Err(QueryError::Invalid); };
+        let Some(layout) = layout_of(bytes, &meta) else { return Err(QueryError::Invalid); };
+        let mut owned = Vec::new();
+        owned.try_reserve_exact(bytes.len()).map_err(|_| QueryError::Allocation)?;
+        owned.try_extend_from_slice(bytes).map_err(|_| QueryError::Allocation)?;
+        let frame = Frame { bytes: owned, meta, layout };
+        let is_valid = frame.has_text().is_some() && match meta.kind {
+            FrameKind::Groups => frame.has_groups().is_some(),
+            FrameKind::Events => frame.has_events().is_some(),
+        };
+        if is_valid { Ok(frame) } else { Err(QueryError::Invalid) }
+    }
+
+    fn end_of(&self, string: usize) -> Option<usize> { size_at(&self.bytes, after(self.layout.ends_at, string, 4)?) }
+
+    fn string(&self, index: usize) -> Option<&str> {
+        if index >= self.layout.strings { return None; }
+        let start = match index.checked_sub(1) { Some(before) => self.end_of(before)?, None => 0 };
+        let text = self.bytes.get(self.layout.text_at.checked_add(start)?..self.layout.text_at.checked_add(self.end_of(index)?)?)?;
+        std::str::from_utf8(text).ok()
+    }
+
+    /// Every string is text, and all of the table is some string's. The padding is zero.
+    fn has_text(&self) -> Option<()> {
+        for index in 0..self.layout.strings { self.string(index)?; }
+        let end = match self.layout.strings.checked_sub(1) { Some(last) => self.end_of(last)?, None => 0 };
+        if end != self.layout.text { return None; }
+        for at in after(self.layout.ends_at, self.layout.strings, 4)?..self.layout.masks_at { if *self.bytes.get(at)? != 0 { return None; } }
+        Some(())
+    }
+
+    /// Bits past the last one of a mask are zero.
+    fn has_mask(&self, word: usize, bits: usize) -> Option<()> {
+        for bit in bits..words(bits).saturating_mul(64) { if has_bit(&self.bytes, self.layout.masks_at, word, bit) { return None; } }
+        Some(())
+    }
+
+    fn has_groups(&self) -> Option<()> {
+        self.has_mask(0, self.layout.rows)?;
+        self.has_mask(words(self.layout.rows), self.layout.strings)?;
+        for row in 0..self.layout.rows {
+            let bits = number_at(&self.bytes, after(self.layout.numbers_at, row, 8)?)?;
+            if has_bit(&self.bytes, self.layout.masks_at, 0, row) { Finite::from_bits(bits)?; } else if bits != 0 { return None; }
+        }
+        for index in 0..self.layout.strings {
+            if self.is_folded_at(index) && !self.string(index)?.is_empty() { return None; }
+        }
+        Some(())
+    }
+
+    fn has_events(&self) -> Option<()> {
+        let mut strings = 0usize;
+        for row in 0..self.layout.rows {
+            if self.event_count_at(row, 0)? as usize != strings { return None; }
+            let pairs = (self.event_count_at(row, 1)? as usize).checked_add(self.event_count_at(row, 2)? as usize)?;
+            strings = strings.checked_add(2)?.checked_add(pairs.checked_mul(2)?)?;
+        }
+        if strings == self.layout.strings { Some(()) } else { None }
+    }
+
+    fn is_folded_at(&self, index: usize) -> bool { has_bit(&self.bytes, self.layout.masks_at, words(self.layout.rows), index) }
+
+    pub fn meta(&self) -> Meta { self.meta }
+    pub fn row_count(&self) -> u32 { count_at(&self.bytes, 24).unwrap_or(0) }
+    /// The first rows, whose names are new to the reader. Those after them have only their number and what it is now.
+    pub fn named_count(&self) -> u32 { count_at(&self.bytes, 28).unwrap_or(0) }
+    pub fn column_count(&self) -> u32 { count_at(&self.bytes, 32).unwrap_or(0) }
+    pub fn removed_count(&self) -> u32 { count_at(&self.bytes, 36).unwrap_or(0) }
+
+    /// A number that names the group until a frame removes it, and then maybe another one.
+    pub fn row_id(&self, row: u32) -> Option<u32> {
+        if self.meta.kind != FrameKind::Groups || row as usize >= self.layout.rows { return None; }
+        count_at(&self.bytes, after(self.layout.ids_at, row as usize, 4)?)
+    }
+
+    /// Nothing for a row without a number, such as a quantile of no observations.
+    pub fn row_value(&self, row: u32) -> Option<Finite> {
+        let row = row as usize;
+        if self.meta.kind != FrameKind::Groups || row >= self.layout.rows || !has_bit(&self.bytes, self.layout.masks_at, 0, row) { return None; }
+        Finite::from_bits(number_at(&self.bytes, after(self.layout.numbers_at, row, 8)?)?)
+    }
+
+    fn place(&self, row: u32, column: u32) -> Option<usize> {
+        if row as usize >= self.layout.named || column as usize >= self.layout.columns { return None; }
+        (row as usize).checked_mul(self.layout.columns)?.checked_add(column as usize)
+    }
+
+    /// The value of a group key, which is empty for a label that the group doesn't have. Nothing for a folded one.
+    pub fn row_key(&self, row: u32, column: u32) -> Option<&str> {
+        let place = self.place(row, column)?;
+        if self.is_folded_at(place) { None } else { self.string(place) }
+    }
+
+    pub fn row_key_folded(&self, row: u32, column: u32) -> Option<bool> { Some(self.is_folded_at(self.place(row, column)?)) }
+
+    /// Groups to forget, before the rows are read.
+    pub fn removed_id(&self, index: u32) -> Option<u32> {
+        if index as usize >= self.layout.removed { return None; }
+        count_at(&self.bytes, after(self.layout.removed_at, index as usize, 4)?)
+    }
+
+    fn event_number(&self, row: u32, column: usize) -> Option<u64> {
+        if self.meta.kind != FrameKind::Events || row as usize >= self.layout.rows { return None; }
+        number_at(&self.bytes, after(self.layout.numbers_at, (row as usize).checked_mul(EVENT_NUMBERS)?.checked_add(column)?, 8)?)
+    }
+
+    fn event_count_at(&self, row: usize, column: usize) -> Option<u32> {
+        if self.meta.kind != FrameKind::Events || row >= self.layout.rows { return None; }
+        count_at(&self.bytes, after(self.layout.ids_at, row.checked_mul(EVENT_COUNTS)?.checked_add(column)?, 4)?)
+    }
+
+    fn event_string(&self, row: u32, offset: usize) -> Option<&str> {
+        self.string((self.event_count_at(row as usize, 0)? as usize).checked_add(offset)?)
+    }
+
+    /// Grows with each event of a ring, so a reader who gets one again knows it.
+    pub fn event_cursor(&self, row: u32) -> Option<u64> { self.event_number(row, 0) }
+    pub fn event_timestamp_ms(&self, row: u32) -> Option<u64> { self.event_number(row, 1) }
+    pub fn event_emitter_id(&self, row: u32) -> Option<u64> { self.event_number(row, 2) }
+    pub fn event_run_id(&self, row: u32) -> Option<u128> { Some((self.event_number(row, 3)? as u128) << 64 | self.event_number(row, 4)? as u128) }
+    pub fn event_seq(&self, row: u32) -> Option<u64> { self.event_number(row, 5) }
+    pub fn event_scope(&self, row: u32) -> Option<&str> { self.event_string(row, 0) }
+    pub fn event_kind(&self, row: u32) -> Option<&str> { self.event_string(row, 1) }
+    pub fn event_label_count(&self, row: u32) -> Option<u32> { self.event_count_at(row as usize, 1) }
+    pub fn event_field_count(&self, row: u32) -> Option<u32> { self.event_count_at(row as usize, 2) }
+
+    fn pair(&self, row: u32, pair: u32, value: usize) -> Option<&str> {
+        self.event_string(row, (pair as usize).checked_mul(2)?.checked_add(2)?.checked_add(value)?)
+    }
+
+    fn field(&self, row: u32, field: u32, value: usize) -> Option<&str> {
+        if field >= self.event_field_count(row)? { return None; }
+        self.pair(row, self.event_label_count(row)?.checked_add(field)?, value)
+    }
+
+    pub fn event_label_key(&self, row: u32, label: u32) -> Option<&str> { if label >= self.event_label_count(row)? { None } else { self.pair(row, label, 0) } }
+    pub fn event_label_value(&self, row: u32, label: u32) -> Option<&str> { if label >= self.event_label_count(row)? { None } else { self.pair(row, label, 1) } }
+    pub fn event_field_key(&self, row: u32, field: u32) -> Option<&str> { self.field(row, field, 0) }
+    pub fn event_field_value(&self, row: u32, field: u32) -> Option<&str> { self.field(row, field, 1) }
+}

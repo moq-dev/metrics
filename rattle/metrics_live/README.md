@@ -1,0 +1,112 @@
+# Live views of the hot ring
+
+`metrics_live` answers Tier 1 queries. Each view follows the changes of a [`metrics_ring`](../metrics_ring/README.md) for one [canonical plan](../metrics_query/README.md), and gives a small binary frame every step. A sample costs the views its own series and group. A tick costs what is due and what changed. No step scans the series again.
+
+## The engine
+
+`Engine::new(ring, config, seed)` is the one reader of the ring's queue of changes. The caller draws the seed at random, as for the ring.
+
+- `advance(ring, now)` takes in all changes and lets go of what is over by now. Call it often enough that the ring's queue doesn't overflow. A time that the ring would refuse as a jump of the clock is `Invalid` and changes nothing.
+- `subscribe(ring, now, plan)` takes only an `AuthorizedPlan`. Plans with the same canonical bytes share a view, which is found by a SipHash-1-3 tag under the seed and then by comparing the bytes. `unsubscribe` gives up one place. A view without subscribers goes after `idle_grace_ms`.
+- `next_due(last)` goes through the views whose step is over, and `frame(id)` writes the next frame of one. If that fails, the same frame can be asked for again. Only `advance` looks for samples that the ring refused, and only for views that are due, so ask for no others.
+
+`LiveConfig` bounds views, groups, points, events and windows. A subscription beyond them fails with `Limit`.
+
+Generated Rust and JavaScript use `subscribe_query`, which takes the text of a query and a grant.
+
+## What a view says
+
+A view depends only on what the ring got, and not on when the view saw it. One that followed every change says the same, bit for bit, as one that is made now. There are two exceptions, and flags for both. If the ring had no room for all points of a window, a view that saw them still counts them, and one that is made now has `CARDINALITY_SHED`. If a view has no room for all groups, those that came first have one, and the rest are in the folded one with `OVERFLOW_FOLDED`. All series of a name are in the same group, and a view that is built again keeps the names that it had.
+
+| | Meaning at a time `T` |
+| --- | --- |
+| Window `w` | Points in `(T - w, T]`. Those of a peer whose clock is ahead wait until their time comes. |
+| Active | The last point is newer than the last `EndOfSeries` and less than `stale` old. Only active series count. A group without any has no row. |
+| `rate`, `increase` | The sum of all increases in the window. The ring has taken out resets already. A rate is that sum times 1,000 divided by `w` in milliseconds. |
+| `raw`, `delta` | The newest gauge, and for `delta` minus the oldest one in the window. |
+| `sum`, `avg` | Exact over any mix of integers and floats, and rounded once before it is divided. A result beyond the finite numbers is a row without a value. |
+| `min`, `max` | Over the value of each active series. |
+| `count` | Counters and gauges count as series, and histograms as their observations. A name with both adds both. |
+| `count_distinct(label)` | Values of the label. All folded ones are one, and a series without the label adds none. |
+| `histogram_quantile` | Of the merged buckets. A row without observations has no value. |
+| `events(...)` | Each matching event once by `(scope, emitter_id, run_id, seq)`. The ring's events from before the view are in its first frame, and later keyframes have those that the ring still has. |
+| `events(...)` with `count` | Events since the last frame. Each is in one step, and those from before the view in none. |
+
+A series whose kind the plan has no meaning for is skipped and counted. If there are no others, `subscribe` and `frame` fail with `TypeMismatch`. So a tenant that sends a gauge under the name of a shared counter can't take the view away from the rest.
+
+Taking a histogram of a coarser scale out again leaves the buckets of the others too coarse. If a finer scale is sure to fit, the next frame merges the group again from its series. With more than 80 buckets of one sign it may not fit, and only merging tells, so the next keyframe does that. Until then the quantiles have the error of the coarser scale.
+
+### Quality
+
+Every frame has the `DataQuality` of its values.
+
+| Flag | When |
+| --- | --- |
+| `OVERFLOW_FOLDED` | An active overflow series is among those that count, or the view had no room for a group. |
+| `OVERFLOW_EXCLUDED` | Active overflow may have samples of the plan, but doesn't say: a label of `where` is folded, or it is of a prefix above an exact scope. It isn't counted. |
+| `CARDINALITY_SHED` | The ring lately refused samples at a prefix of the plan, or the view lacks a point that would count now, an event that no frame had, or, for a keyframe, one that the ring still has. |
+| `LATE_OR_LAGGED` | The view was built from the ring again since the last frame, because changes were lost or memory failed. |
+| `TYPE_MISMATCH_SKIPPED` | Series were skipped for their kind. |
+
+The ring doesn't tell at which prefix it dropped an event, so views of events can't say that it did.
+
+## Frames
+
+A frame is one buffer that a reader checks once, with `Frame::decode`, and then reads in place. All numbers are little-endian. Offsets are from the start of the frame, and columns follow each other in this order without gaps.
+
+| Bytes | Field |
+| --- | --- |
+| 0 | `ML01` |
+| 4 | Kind: 0 for groups, 1 for events |
+| 5 | 1 for a keyframe |
+| 6 | `DataQuality` bits, and a zero byte |
+| 8, 16 | Sequence number and time in Unix milliseconds, `u64` |
+| 24 | Rows, named rows, columns, removed rows, strings and bytes of text, `u32` each |
+| 48 | Mismatched, folded and excluded series, `u32` each |
+| 60 | Offsets of the numbers, IDs, removed IDs, string ends, masks and text, and the size of the frame, `u32` each |
+| 88 | Columns |
+
+| Column | Groups | Events |
+| --- | --- | --- |
+| Numbers, 8 bytes each | A binary64 value for each row | Cursor, time, emitter, both halves of the run and sequence number of each row |
+| IDs, `u32` | The number of each row | First string, labels and fields of each row |
+| Removed IDs, `u32` | Rows to forget | |
+| String ends, `u32`, padded to 8 bytes | The keys of each named row | Scope, kind, and the key and value of each label and field |
+| Masks, `u64` words | A bit for each row that has a value, and then one for each key that is folded | |
+| Text, UTF-8 | | |
+
+A keyframe has all rows, and the first frame after a view is built is one. So is every `keyframe_every`th. Other frames have what changed since the one before, which has the sequence number below. A reader forgets the removed rows, then takes the named ones, which come first with their keys, and then the new values of rows that it knows. A folded key has an empty string and its bit, so no text that a peer sends looks like it. A label that a series doesn't have is an empty string without the bit.
+
+## Cost
+
+`just bench-live` has 10,000 series that each send a sample a second, two thirds of them into windows of ten seconds, on one core of a busy Neoverse-V3 host:
+
+| | 20 views |
+| --- | --- |
+| Views, for each sample | 1.8 µs, so 0.09 µs a view. The ring itself takes 0.6 µs. |
+| Tick: expiry since the last batch, and the frames of all views | 0.44 ms, at worst 0.53 ms |
+| Frames | 6.5 kB a tick in all |
+
+A sum costs a sample 0.07 µs, an extremum 0.2 to 0.3 µs, and a quantile 0.25 µs. If all 10,000 series send in the same millisecond, all of their points leave the windows together too, and that one tick takes 11 ms.
+
+Sums, counts and merged buckets take values out again in constant time. Extrema, distinct values, names and the ranks of `topk` are in [skip lists](src/order.rt) whose shape depends on the seed. `std`'s `BTreeMap` isn't used, since in the pinned Rattle nothing says that taking out of it ([kixel-ai/rattle#109](https://github.com/kixel-ai/rattle/issues/109)) and walking it ([#142](https://github.com/kixel-ai/rattle/issues/142)) can't abort without memory. A [timing wheel](src/wheel.rt) finds the series that are due.
+
+## Proven and tested
+
+<!-- proven -->
+| Claim | How we know |
+| --- | --- |
+| No call panics, overflows, indexes out of bounds or has undefined behavior, for any ring, plan or bytes, and each one ends. | **Proven** by Rattle for the MIR of [the `.rt` sources](src), with `#![never_panics]` and `#![total]` on the whole crate and no `#[partial]`. |
+| Lack of memory never aborts, and only the listed functions can allocate or free. | **Proven**. [Allows.antt](specs/Allows.antt) has `no_more` for everything, and `fallible_allocations` for each function by its name. |
+| A series that a view counts is of a scope under both the grant's prefix and the plan's. | **Proven** as the postconditions `granted` and `selected` of [`route::place_of`](src/route.rt), which decides it for each series. |
+| Views only run plans that were authorized. | By type: `Engine::subscribe` takes an `AuthorizedPlan`, which only `metrics_query` makes. |
+| A view says what a scan of the whole ring says: rows, values, order, quality flags and counts. | **Tested** in [Rust](../../tests/metrics_live.rs) with an evaluator of its own over random queries and traffic: resets, late and early samples, `EndOfSeries`, silence, evicted series, overflow, mixed kinds and a queue that overflows. No theorem says it. |
+| Its values have the same bits as those of a view that is made now. | **Tested** in Rust over the same traffic, and for sums near the limits of binary64. No theorem says it. |
+| Leaders and holders of an extremum that fall, end or go silent are replaced at once. | **Tested** in Rust. |
+| Each event comes once, also after lost changes and for an emitter that starts over, and is in one step of a count. | **Tested** in Rust. No theorem says it. |
+| A refused allocation leaves `subscribe` and `frame` without effect. In `advance` it costs a view one rebuild, after which it says what it would have said. | **Tested** in Rust by refusing each allocation in turn, once and from then on. No theorem says it. |
+| `Frame::decode` takes every frame of the engine and no part of one, and reading what it takes never fails. | **Tested** in Rust with every prefix of frames of each shape, and seeded mutations. That it never panics is proven. |
+| Rust and wasm32 answer as Rattle's interpreter does, and make the same of hostile frames and random scripts. | **Tested** on [recorded cases](mir/cases.txt) in Rust and [Node.js](../../tests/metrics_live.mjs), which repeats Rust's answers. |
+<!-- /proven -->
+
+The proof ends at the MIR: translations, allocators and JavaScript engines are tested. That the caller's seed is random and secret is an assumption. The crate has no foreign functions, clock, network or storage.

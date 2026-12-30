@@ -1,0 +1,485 @@
+//! One metric plan, kept up to date with each change of the ring.
+//!
+//! A sample costs its series and its group, a tick what is due and what changed. Nothing scans the series again, but a
+//! view whose changes were lost, which is built from the ring anew, and buckets that no longer come apart.
+
+use metrics_core::DataQuality;
+use metrics_query::{AggregateOp, AuthorizedPlan, QueryError, QueryKind, ScopeKind};
+use metrics_ring::{HotRing, IngestDelta, PrefixKey, SeriesKey};
+use metrics_ring::seed::SeededState;
+use metrics_ring::series::PointValue;
+use metrics_sketch::ExpHistogram;
+use crate::arena::Arena;
+use crate::fold::bare;
+use crate::frame::{FrameKind, Layout, Mask, Meta, Writer};
+use crate::group::{Changes, GroupValue, Table, Value};
+use crate::limits::LiveConfig;
+use crate::member::{Context, Entry, Member, Role};
+use crate::route::{self, Match, Place};
+use crate::spec::{Amount, Combine, Spec};
+use crate::wheel::Wheel;
+
+/// What the table beside the ring says of a slot. Members are the numbers from 2 on.
+const NEW: u32 = 0;
+const IGNORED: u32 = 1;
+
+/// The member of each series by its slot in the ring, so finding one hashes nothing.
+#[derive(Drop)]
+struct Index { exact: Vec<u32>, overflow: Vec<u32> }
+
+impl Index {
+    fn get(&self, key: SeriesKey) -> u32 {
+        let slots = if key.is_overflow() { &self.overflow } else { &self.exact };
+        slots.get(key.index() as usize).copied().unwrap_or(NEW)
+    }
+
+    /// Makes room for the slot, so that `set` can't fail.
+    fn cover(&mut self, key: SeriesKey) -> Result<(), QueryError> {
+        let slots = if key.is_overflow() { &mut self.overflow } else { &mut self.exact };
+        let len = (key.index() as usize).saturating_add(1);
+        if len <= slots.len() { return Ok(()); }
+        slots.try_resize(len, NEW).map_err(|_| QueryError::Allocation)
+    }
+
+    fn set(&mut self, key: SeriesKey, value: u32) {
+        let slots = if key.is_overflow() { &mut self.overflow } else { &mut self.exact };
+        if let Some(place) = slots.get_mut(key.index() as usize) { *place = value; }
+    }
+}
+
+#[derive(Drop)]
+pub struct MetricView {
+    spec: Spec,
+    table: Table,
+    index: Index,
+    members: Arena<Member>,
+    histograms: Arena<ExpHistogram>,
+    wheel: Wheel,
+    now_ms: u64,
+    max_points: usize,
+    /// Series whose kind fits the plan, and those whose kind doesn't.
+    usable: u32,
+    mismatched: u32,
+    /// Overflow series that count, or that may have what the plan asks for, and had a sample lately.
+    overflowing: u32,
+    excluded: u32,
+    /// Series in the group of all that had no room for their own.
+    folded: u32,
+    /// The view lacks a point that would still matter until then.
+    missed_until_ms: u64,
+    /// When a sample below the plan's prefix was last refused, and how many the ring had refused then.
+    dropped_ms: Option<u64>,
+    drops_seen: Option<u64>,
+}
+
+/// A plan's parts for metrics. Only plans of events have others, and those have views of their own.
+#[derive(Copy, Clone, Drop)]
+struct Parts<'a> {
+    name: &'a str,
+    aggregate: &'a AggregateOp,
+    keys: &'a [metrics_query::GroupKey],
+}
+
+fn parts(plan: &AuthorizedPlan) -> Option<Parts<'_>> {
+    match plan.kind() {
+        QueryKind::Metrics { name, aggregate, group_by, .. } => Some(Parts { name: name.as_str(), aggregate, keys: group_by }),
+        QueryKind::Events { .. } => None,
+    }
+}
+
+impl MetricView {
+    /// A view of all that the ring has, and has no changes left of. If it takes the place of another, the names that had
+    /// a group there have one here.
+    pub fn new(ring: &HotRing, plan: &AuthorizedPlan, seeds: &SeededState, config: &LiveConfig, now_ms: u64, old: Option<&MetricView>) -> Result<MetricView, QueryError> {
+        let QueryKind::Metrics { rate, aggregate, topk, .. } = plan.kind() else { return Err(QueryError::Unsupported); };
+        let spec = Spec::new(*rate, aggregate, plan.window().staleness_ms);
+        if spec.horizon_ms() > config.max_window_ms { return Err(QueryError::Limit); }
+        let mut view = MetricView {
+            spec, table: Table::new(seeds, *topk, config.max_groups), index: Index { exact: Vec::new(), overflow: Vec::new() }, members: Arena::new(),
+            histograms: Arena::new(), wheel: Wheel::new(now_ms, spec.horizon_ms()).ok_or(QueryError::Allocation)?, now_ms,
+            max_points: config.max_points_per_series as usize, usable: 0, mismatched: 0, overflowing: 0, excluded: 0, folded: 0,
+            missed_until_ms: 0, dropped_ms: None, drops_seen: None,
+        };
+        if let Some(old) = old {
+            for id in 0..old.members.bound() {
+                let Some(member) = old.members.get(id) else { continue; };
+                let Role::Counted(group) = member.role else { continue; };
+                if ring.series_kind(member.key).is_some() { view.table.keep(seeds, &old.table, group)?; }
+            }
+        }
+        view.backfill(ring, plan, seeds)?;
+        view.note_drops(ring, plan);
+        Ok(view)
+    }
+
+    fn backfill(&mut self, ring: &HotRing, plan: &AuthorizedPlan, seeds: &SeededState) -> Result<(), QueryError> {
+        let Some(top) = nearest(ring, plan.scope().prefix()) else { return Ok(()); };
+        // Overflow above the prefix may have samples of it.
+        let mut above = Some(top);
+        for _ in 0..=metrics_core::scope::MAX_SCOPE_PARTS {
+            let Some(prefix) = above else { break; };
+            self.load(ring, plan, seeds, ring.first_overflow(prefix))?;
+            above = ring.prefix_parent(prefix);
+        }
+        if ring.prefix_scope(top) != Some(plan.scope().prefix()) { return Ok(()); }
+        self.load(ring, plan, seeds, ring.first_series(top))?;
+        let mut at = next_below(ring, top, top, plan.scope().kind);
+        for _ in 0..ring.prefix_count() {
+            let Some(prefix) = at else { break; };
+            self.load(ring, plan, seeds, ring.first_series(prefix))?;
+            self.load(ring, plan, seeds, ring.first_overflow(prefix))?;
+            at = next_below(ring, top, prefix, plan.scope().kind);
+        }
+        Ok(())
+    }
+
+    /// Takes in every series of one list of a prefix, with the points that still matter.
+    fn load(&mut self, ring: &HotRing, plan: &AuthorizedPlan, seeds: &SeededState, first: Option<SeriesKey>) -> Result<(), QueryError> {
+        let mut at = first;
+        for _ in 0..ring.series_count() {
+            let Some(key) = at else { break; };
+            if let Some(id) = self.find(ring, plan, seeds, key)? {
+                // The series can go on after an end that has no point anymore.
+                if let Some(ended_ms) = ring.series(key).and_then(|series| series.state.ended_ms) {
+                    if ended_ms.saturating_add(self.spec.horizon_ms()) > self.now_ms { self.take(id, ended_ms, 0, PointValue::EndOfSeries, None)?; }
+                }
+                for index in 0..ring.series_point_count(key).unwrap_or(0) {
+                    let Some(point) = ring.point(key, index) else { break; };
+                    if point.timestamp_ms.saturating_add(self.spec.horizon_ms()) <= self.now_ms { continue; }
+                    self.take(id, point.timestamp_ms, point.cursor, point.value, ring.histogram(key, index))?;
+                }
+                if let Some(evicted_ms) = ring.series_evicted_ms(key) { self.take_evicted(id, evicted_ms)?; }
+            }
+            at = ring.next_in_prefix(key);
+        }
+        Ok(())
+    }
+
+    /// The ring pushed out a sample of this time and maybe others before it. A view that saw them still has them.
+    fn take_evicted(&mut self, id: u32, evicted_ms: u64) -> Result<(), QueryError> {
+        let Some(member) = self.members.get_mut(id) else { return Ok(()); };
+        if evicted_ms <= self.now_ms || member.role == Role::Excluded { member.see(evicted_ms); }
+        if matches!(member.role, Role::Counted(_)) && member.misses(&self.spec, evicted_ms, self.now_ms) { self.miss(evicted_ms); }
+        self.settle(id)
+    }
+
+    /// The view knows that there was a sample at a time that is over, so that only lacks in its value. Without a later
+    /// one, the view can't tell until when the series is there.
+    fn miss(&mut self, timestamp_ms: u64) {
+        let span_ms = if timestamp_ms > self.now_ms { self.spec.horizon_ms() } else { self.spec.span_ms() };
+        self.missed_until_ms = self.missed_until_ms.max(timestamp_ms.saturating_add(span_ms));
+    }
+
+    fn miss_all(&mut self, timestamp_ms: u64) { self.missed_until_ms = self.missed_until_ms.max(timestamp_ms.saturating_add(self.spec.horizon_ms())); }
+
+    /// The member of a series, which is made for one that is new here. Nothing for a series that the plan isn't about.
+    fn find(&mut self, ring: &HotRing, plan: &AuthorizedPlan, seeds: &SeededState, key: SeriesKey) -> Result<Option<u32>, QueryError> {
+        match self.index.get(key) {
+            NEW => self.admit(ring, plan, seeds, key),
+            IGNORED => Ok(None),
+            place => Ok(Some(place - 2)),
+        }
+    }
+
+    fn admit(&mut self, ring: &HotRing, plan: &AuthorizedPlan, seeds: &SeededState, key: SeriesKey) -> Result<Option<u32>, QueryError> {
+        let (Some(parts), Some(kind)) = (parts(plan), ring.series_kind(key)) else { return Ok(None); };
+        self.index.cover(key)?;
+        self.index.set(key, IGNORED);
+        if ring.series_name(key) != Some(parts.name) { return Ok(None); }
+        let place = route::place_in(ring, key, plan)?;
+        if place == Place::Elsewhere { return Ok(None); }
+        let matches = route::matches(ring, key, plan)?;
+        if matches == Match::No { return Ok(None); }
+        let is_counted = place == Place::Selected && matches == Match::Yes;
+        let mut given_up = None;
+        let role = if self.spec.takes(kind, parts.aggregate).is_err() {
+            // Overflow that might not be of the plan at all says nothing of what its kind should be.
+            if !is_counted { return Ok(None); }
+            Role::Mismatched
+        } else if !is_counted {
+            Role::Excluded
+        } else {
+            let name = route::name_of(ring, key, plan, parts.keys)?;
+            let (group, tag) = self.table.join(seeds, name)?;
+            given_up = tag;
+            if tag.is_some() { self.folded = self.folded.saturating_add(1); }
+            Role::Counted(group)
+        };
+        let distinct = match parts.aggregate { AggregateOp::CountDistinct { label } => route::distinct_of(ring, key, label.as_str())?, _ => None };
+        let id = self.members.insert(Member::new(key, role, !kind.is_histogram(), distinct, given_up)).ok_or(QueryError::Allocation)?;
+        if !self.wheel.cover(self.members.bound()) { return Err(QueryError::Allocation); }
+        match role {
+            Role::Counted(_) => self.usable = self.usable.saturating_add(1),
+            Role::Mismatched => self.mismatched = self.mismatched.saturating_add(1),
+            Role::Excluded => (),
+        }
+        self.index.set(key, id.saturating_add(2));
+        Ok(Some(id))
+    }
+
+    /// One change of the ring. An error leaves the view wrong, so it has to be built again.
+    pub fn apply(&mut self, ring: &HotRing, plan: &AuthorizedPlan, seeds: &SeededState, delta: &IngestDelta) -> Result<(), QueryError> {
+        match delta {
+            IngestDelta::Point { series, cursor, timestamp_ms, value, .. } => {
+                let Some(id) = self.find(ring, plan, seeds, *series)? else { return Ok(()); };
+                self.take(id, *timestamp_ms, *cursor, *value, buckets(ring, *series, *cursor, *value))
+            }
+            IngestDelta::Joined { series, cursor, timestamp_ms, value } => {
+                let Some(id) = self.find(ring, plan, seeds, *series)? else { return Ok(()); };
+                self.join(id, *timestamp_ms, *cursor, *value, buckets(ring, *series, *cursor, *value))
+            }
+            IngestDelta::SeriesEvicted { series } => self.evict(*series),
+            _ => Ok(()),
+        }
+    }
+
+    /// What a point adds. Nothing for a histogram that the ring no longer has.
+    fn amount(&mut self, timestamp_ms: u64, value: PointValue, histogram: Option<&ExpHistogram>) -> Result<Option<Amount>, QueryError> {
+        if let Some(amount) = self.spec.amount(value) { return Ok(Some(amount)); }
+        let Some(histogram) = histogram else { self.miss_all(timestamp_ms); return Ok(None); };
+        if let Some(amount) = self.spec.histogram_amount(histogram) { return Ok(Some(amount)); }
+        let Some(copy) = bare(histogram)? else { self.miss_all(timestamp_ms); return Ok(None); };
+        Ok(Some(Amount::Buckets(self.histograms.insert(copy).ok_or(QueryError::Allocation)?)))
+    }
+
+    fn take(&mut self, id: u32, timestamp_ms: u64, cursor: u64, value: PointValue, histogram: Option<&ExpHistogram>) -> Result<(), QueryError> {
+        let group = match self.members.get(id) { Some(member) => member.role, None => return Ok(()) };
+        let Role::Counted(group) = group else {
+            if let Some(member) = self.members.get_mut(id) { member.see(timestamp_ms); }
+            return self.settle(id);
+        };
+        let Some(amount) = self.amount(timestamp_ms, value, histogram)? else { return Ok(()); };
+        let entry = Entry { timestamp_ms, cursor, amount };
+        let (Some(member), Some(fold)) = (self.members.get_mut(id), self.table.fold_mut(group)) else { return Ok(()); };
+        let mut context = Context { spec: &self.spec, histograms: &mut self.histograms, now_ms: self.now_ms };
+        let missed = member.insert(&mut context, fold, entry, self.max_points)?;
+        if let Some(missed_ms) = missed { self.miss(missed_ms); }
+        self.settle(id)
+    }
+
+    fn join(&mut self, id: u32, timestamp_ms: u64, cursor: u64, value: PointValue, histogram: Option<&ExpHistogram>) -> Result<(), QueryError> {
+        let group = match self.members.get(id) { Some(member) => member.role, None => return Ok(()) };
+        // The point keeps the time that it came with, whatever the time of the sample that joins it.
+        let Role::Counted(group) = group else { return Ok(()); };
+        // The ring gives what was added to a counter, but the buckets of the whole point.
+        let Some(amount) = self.amount(timestamp_ms, value, histogram)? else { return Ok(()); };
+        let (Some(member), Some(fold)) = (self.members.get_mut(id), self.table.fold_mut(group)) else { return Ok(()); };
+        let mut context = Context { spec: &self.spec, histograms: &mut self.histograms, now_ms: self.now_ms };
+        member.join(&mut context, fold, cursor, amount, matches!(value, PointValue::Histogram))?;
+        self.settle(id)
+    }
+
+    /// Brings one series to the current time, and says when it is due next.
+    fn settle(&mut self, id: u32) -> Result<(), QueryError> {
+        let Some(member) = self.members.get_mut(id) else { return Ok(()); };
+        let was_active = member.is_active;
+        let due = match member.role {
+            Role::Counted(group) => {
+                let Some(fold) = self.table.fold_mut(group) else { return Ok(()); };
+                let mut context = Context { spec: &self.spec, histograms: &mut self.histograms, now_ms: self.now_ms };
+                member.settle(&mut context, fold)?;
+                self.table.mark(group);
+                member.due_ms(&self.spec)
+            }
+            Role::Excluded => {
+                let until = member.seen_until(self.spec.horizon_ms()).filter(|until| *until > self.now_ms);
+                member.is_active = until.is_some();
+                until
+            }
+            Role::Mismatched => None,
+        };
+        if member.is_active != was_active {
+            let count = if member.role == Role::Excluded { &mut self.excluded } else if member.is_overflow { &mut self.overflowing } else { return self.plan_due(id, due); };
+            *count = if was_active { count.saturating_sub(1) } else { count.saturating_add(1) };
+        }
+        self.plan_due(id, due)
+    }
+
+    fn plan_due(&mut self, id: u32, due: Option<u64>) -> Result<(), QueryError> {
+        match due { Some(due) => self.wheel.set(id, due), None => self.wheel.clear(id) }
+        Ok(())
+    }
+
+    fn evict(&mut self, key: SeriesKey) -> Result<(), QueryError> {
+        let place = self.index.get(key);
+        self.index.set(key, NEW);
+        let Some(id) = place.checked_sub(2) else { return Ok(()); };
+        self.wheel.clear(id);
+        let Some(mut member) = self.members.remove(id) else { return Ok(()); };
+        let was_active = member.is_active;
+        match member.role {
+            Role::Counted(group) => {
+                self.usable = self.usable.saturating_sub(1);
+                if was_active && member.is_overflow { self.overflowing = self.overflowing.saturating_sub(1); }
+                let Some(fold) = self.table.fold_mut(group) else { return Ok(()); };
+                let mut context = Context { spec: &self.spec, histograms: &mut self.histograms, now_ms: self.now_ms };
+                member.clear(&mut context, fold)?;
+                self.table.part(group, member.given_up);
+                if member.given_up.is_some() { self.folded = self.folded.saturating_sub(1); }
+            }
+            Role::Excluded => if was_active { self.excluded = self.excluded.saturating_sub(1); },
+            Role::Mismatched => self.mismatched = self.mismatched.saturating_sub(1),
+        }
+        Ok(())
+    }
+
+    /// Sets the time for the changes that come next. `advance` has to follow them.
+    pub fn start(&mut self, now_ms: u64) { self.now_ms = self.now_ms.max(now_ms); }
+
+    /// Looks at the series that are due, and no others. Refused samples are only looked for if a frame is due, since that
+    /// goes through the prefixes of the plan, and any peer can have samples refused.
+    pub fn advance(&mut self, ring: &HotRing, plan: &AuthorizedPlan, is_frame_due: bool) -> Result<(), QueryError> {
+        self.wheel.start(self.now_ms);
+        for _ in 0..=self.members.len() {
+            let Some(id) = self.wheel.next_due(self.now_ms) else { break; };
+            self.settle(id)?;
+        }
+        if is_frame_due { self.note_drops(ring, plan); }
+        Ok(())
+    }
+
+    /// Merges the histograms of groups again whose buckets are lost or coarser than theirs, before a frame has them. If
+    /// it takes a try to know whether they are, only keyframes do it. After an error the view has to be built again.
+    pub fn merge_again(&mut self, is_keyframe: bool) -> Result<(), QueryError> {
+        if !matches!(self.spec.combine, Combine::Quantile(_)) || !self.table.forget_buckets(is_keyframe) { return Ok(()); }
+        for id in 0..self.members.bound() {
+            let Some(member) = self.members.get(id) else { continue; };
+            let Role::Counted(group) = member.role else { continue; };
+            let Some(fold) = self.table.merging_fold(group) else { continue; };
+            member.merge_again(&self.histograms, fold)?;
+        }
+        self.table.settle_buckets();
+        Ok(())
+    }
+
+    /// Looks for refused samples at the prefixes that the plan is about, if the ring refused any since.
+    fn note_drops(&mut self, ring: &HotRing, plan: &AuthorizedPlan) {
+        let drops = ring.stats().cardinality_dropped;
+        if self.drops_seen == Some(drops) { return; }
+        self.drops_seen = Some(drops);
+        let Some(top) = nearest(ring, plan.scope().prefix()) else { return; };
+        let mut at = Some(top);
+        for _ in 0..ring.prefix_count() {
+            let Some(prefix) = at else { break; };
+            if let Some(dropped) = ring.last_cardinality_drop_ms(prefix) { self.dropped_ms = Some(self.dropped_ms.map_or(dropped, |last| last.max(dropped))); }
+            if ring.prefix_scope(top) != Some(plan.scope().prefix()) { break; }
+            at = next_below(ring, top, prefix, plan.scope().kind);
+        }
+    }
+
+    pub fn quality(&self) -> DataQuality {
+        let mut quality = DataQuality::EXACT;
+        if self.overflowing > 0 || self.folded > 0 { quality = quality.union(DataQuality::OVERFLOW_FOLDED); }
+        if self.excluded > 0 { quality = quality.union(DataQuality::OVERFLOW_EXCLUDED); }
+        let has_dropped = self.dropped_ms.map_or(false, |at| at.saturating_add(self.spec.horizon_ms()) > self.now_ms);
+        if self.missed_until_ms > self.now_ms || has_dropped { quality = quality.union(DataQuality::CARDINALITY_SHED); }
+        if self.mismatched > 0 { quality = quality.union(DataQuality::TYPE_MISMATCH_SKIPPED); }
+        quality
+    }
+
+    /// Whether there are series, but the plan has no meaning for any of them.
+    pub fn is_mismatched(&self) -> bool { self.usable == 0 && self.mismatched > 0 }
+
+    /// Groups, series and points that the view keeps.
+    pub fn sizes(&self) -> (u32, u32) { (self.table.len(), self.members.len()) }
+
+    /// An error leaves all as it was, so the same frame can be asked for again.
+    pub fn frame(&mut self, columns: usize, is_keyframe: bool, sequence: u64, more: DataQuality) -> Result<Vec<u8>, QueryError> {
+        let (changes, first) = self.table.changes(&self.spec, is_keyframe)?;
+        let meta = Meta {
+            kind: FrameKind::Groups, is_keyframe, quality: self.quality().union(more), sequence, timestamp_ms: self.now_ms,
+            mismatched: self.mismatched, folded: self.folded, excluded: self.excluded,
+        };
+        let bytes = write_groups(&self.table, &changes, columns, &meta)?;
+        self.table.commit(&changes, first);
+        Ok(bytes)
+    }
+}
+
+/// The rows that changed, with the names of those that are new to the reader.
+pub fn write_groups(table: &Table, changes: &Changes, columns: usize, meta: &Meta) -> Result<Vec<u8>, QueryError> {
+    let mut text = 0usize;
+    for id in &changes.named {
+        let Some(group) = table.get(*id) else { return Err(QueryError::Invalid); };
+        for value in &group.name.values { if let GroupValue::Exact(value) = value { text = text.saturating_add(value.len()); } }
+    }
+    let rows = changes.named.len().saturating_add(changes.changed.len());
+    let strings = changes.named.len().saturating_mul(columns);
+    let layout = Layout::new(FrameKind::Groups, rows, changes.named.len(), columns, changes.removed.len(), strings, text).ok_or(QueryError::Limit)?;
+    let mut writer = Writer::new(meta, &layout)?;
+    let lists = [&changes.named, &changes.changed];
+    for list in lists {
+        for id in list { writer.number(match row(table, *id)? { Value(Some(value)) => value.bits(), Value(None) => 0 })?; }
+    }
+    for list in lists { for id in list { writer.count(*id)?; } }
+    for id in &changes.removed { writer.count(*id)?; }
+    let mut end = 0usize;
+    for id in &changes.named {
+        let Some(group) = table.get(*id) else { return Err(QueryError::Invalid); };
+        for value in &group.name.values {
+            if let GroupValue::Exact(value) = value { end = end.saturating_add(value.len()); }
+            writer.size(end)?;
+        }
+    }
+    writer.align()?;
+    let mut mask = Mask::new();
+    for list in lists { for id in list { mask.push(&mut writer, row(table, *id)?.0.is_some())?; } }
+    mask.finish(&mut writer)?;
+    for id in &changes.named {
+        let Some(group) = table.get(*id) else { return Err(QueryError::Invalid); };
+        for value in &group.name.values { mask.push(&mut writer, matches!(value, GroupValue::Folded))?; }
+    }
+    mask.finish(&mut writer)?;
+    for id in &changes.named {
+        let Some(group) = table.get(*id) else { return Err(QueryError::Invalid); };
+        for value in &group.name.values { if let GroupValue::Exact(value) = value { writer.text(value)?; } }
+    }
+    writer.finish(&layout)
+}
+
+fn row(table: &Table, id: u32) -> Result<Value, QueryError> { table.get(id).and_then(|group| group.now).ok_or(QueryError::Invalid) }
+
+/// The buckets of a point that the ring just told of.
+fn buckets<'a>(ring: &'a HotRing, key: SeriesKey, cursor: u64, value: PointValue) -> Option<&'a ExpHistogram> {
+    if !matches!(value, PointValue::Histogram) { return None; }
+    let index = ring.first_after(key, cursor.checked_sub(1)?)?;
+    if ring.point_cursor(key, index)? != cursor { return None; }
+    ring.histogram(key, index)
+}
+
+/// The longest prefix of the scope that is in the ring, and the empty one if no other is.
+pub fn nearest(ring: &HotRing, scope: &str) -> Option<PrefixKey> {
+    let mut end = scope.len();
+    for _ in 0..=metrics_core::scope::MAX_SCOPE_PARTS {
+        if let Some(prefix) = ring.find_prefix(scope.get(0..end)?) { return Some(prefix); }
+        end = last_slash(scope, end);
+        if end == 0 { break; }
+    }
+    ring.root_prefix()
+}
+
+/// Where the last segment before this place starts, without its slash. An escaped slash is part of its segment.
+fn last_slash(scope: &str, end: usize) -> usize {
+    let mut last = 0usize;
+    let mut is_escaped = false;
+    for (index, byte) in scope.as_bytes().iter().enumerate() {
+        if index >= end { break; }
+        if is_escaped { is_escaped = false; }
+        else if *byte == b'\\' { is_escaped = true; }
+        else if *byte == b'/' { last = index; }
+    }
+    last
+}
+
+/// The prefix after this one among those that the selector is about, each before those below it.
+pub fn next_below(ring: &HotRing, top: PrefixKey, from: PrefixKey, kind: ScopeKind) -> Option<PrefixKey> {
+    let is_deep = match kind { ScopeKind::Exact | ScopeKind::Overflow => return None, ScopeKind::Direct => from == top, ScopeKind::Recursive => true };
+    if is_deep { if let Some(child) = ring.first_child(from) { return Some(child); } }
+    let mut at = from;
+    for _ in 0..=metrics_core::scope::MAX_SCOPE_PARTS {
+        if at == top { return None; }
+        if let Some(next) = ring.next_sibling(at) { return Some(next); }
+        at = ring.prefix_parent(at)?;
+    }
+    None
+}

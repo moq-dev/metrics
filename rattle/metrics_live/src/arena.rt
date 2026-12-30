@@ -1,0 +1,52 @@
+//! Values with a small number each, which stays theirs until they go. Only a table that grows allocates.
+
+const NONE: u32 = u32::MAX;
+
+#[derive(Drop)]
+struct Slot<T> {
+    value: Option<T>,
+    /// The next free slot, if this one is free.
+    next: u32,
+}
+
+#[derive(Drop)]
+pub struct Arena<T> {
+    slots: Vec<Slot<T>>,
+    free: u32,
+    len: u32,
+}
+
+impl<T> Arena<T> {
+    pub fn new() -> Arena<T> { Arena { slots: Vec::new(), free: NONE, len: 0 } }
+    pub fn len(&self) -> u32 { self.len }
+    /// Every number is below this.
+    pub fn bound(&self) -> u32 { u32::try_from(self.slots.len()).unwrap_or(NONE) }
+
+    pub fn get(&self, id: u32) -> Option<&T> { self.slots.get(id as usize)?.value.as_ref() }
+    pub fn get_mut(&mut self, id: u32) -> Option<&mut T> { self.slots.get_mut(id as usize)?.value.as_mut() }
+
+    /// The number of the value. Without memory the value is dropped.
+    pub fn insert(&mut self, value: T) -> Option<u32> where T: Drop {
+        let id = self.free;
+        if let Some(slot) = self.slots.get_mut(id as usize) {
+            self.free = slot.next;
+            slot.value = Some(value);
+            self.len = self.len.saturating_add(1);
+            return Some(id);
+        }
+        let id = self.bound();
+        if id == NONE { return None; }
+        self.slots.try_push(Slot { value: Some(value), next: NONE }).ok()?;
+        self.len = self.len.saturating_add(1);
+        Some(id)
+    }
+
+    pub fn remove(&mut self, id: u32) -> Option<T> where T: Drop {
+        let slot = self.slots.get_mut(id as usize)?;
+        let value = slot.value.take()?;
+        slot.next = self.free;
+        self.free = id;
+        self.len = self.len.saturating_sub(1);
+        Some(value)
+    }
+}

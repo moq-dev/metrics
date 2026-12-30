@@ -2,7 +2,7 @@
 
 ## Goal
 
-Ship the durable storage half of `rattle/metrics_store` (`src/durable.rt`, `src/cold.rt`, and native Linux disk I/O and a small audited S3/B2 adapter): pair frequent sealed Tier 2 micro-blocks (replacing a custom WAL format, with an optional checksummed `(Source, wire_v4_frame)` append log in `DurabilityMode::DurableFrameLog`) with startup cumulative baseline seeding, direct-to-Tier-2 `ingest_historical` backfill, and Tier 3 per-scope immutable object-store blocks (`<tenant_scope>/<res>/<start_ms>-<end_ms>-<block_hash>.blk` on S3/B2/R2) with a bounded local LRU disk/RAM cache — running in parallel with `metrics_live` (`/quest/m1/incremental-views.md`).
+Ship the durable storage half of `rattle/metrics_store` (`src/durable.rt`, `src/cold.rt`, and native Linux disk I/O and a small audited S3/B2 adapter): pair frequent sealed Tier 2 micro-blocks (replacing a custom WAL format, with an optional checksummed `(Source, wire_v4_frame)` append log in `DurabilityMode::DurableFrameLog`) with startup cumulative baseline seeding, direct-to-Tier-2 `ingest_historical` backfill, and Tier 3 per-scope immutable object-store blocks (`<tenant_scope>/<res>/<start_ms>-<end_ms>-<block_hash>.blk` on S3/B2/R2) with a bounded local LRU disk/RAM cache — independent of the live views in `rattle/metrics_live`.
 
 Non-goals: unified 3-tier range query evaluation and live tail handoff (`/quest/m2/three-tier-range-reader.md`), MoQ track serving (`/quest/m3/moq-query-tracks-core.md`), HTTP API routing (`/quest/m3/native-server-and-http.md`), or a bespoke WAL binary format separate from `metrics_block` / `metrics_wire`.
 

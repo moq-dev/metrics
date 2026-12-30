@@ -1,14 +1,29 @@
 //! A circular buffer whose owner decides when it grows, so that its bytes can be charged before they are allocated.
 
+ghost { from native.Bool use leb };
+
+use std::marker::Model;
+
 #[derive(Drop)]
 pub struct Ring<T> {
     slots: Vec<Option<T>>,
     head: usize,
     len: usize,
+    ghost fits: { len ≤ length slots },
+}
+
+/// A contract sees the buffer, and that no ring has more than it holds.
+impl<T> Model for Ring<T> {
+    ghost Value = { specs.parts.RingParts T };
+    ghost Ring = { λ slots head len. record { slots = slots; head = head; len = len } };
+    ghost facts = { λ ring. ring.len ≤ length ring.slots };
 }
 
 impl<T> Ring<T> {
     pub fn new() -> Ring<T> { Ring { slots: Vec::new(), head: 0, len: 0 } }
+
+    /// An empty ring with a buffer, or nothing without memory.
+    pub fn housed(capacity: usize) -> Option<Ring<T>> where T: Drop { Some(Ring { slots: Ring::<T>::buffer(capacity)?, head: 0, len: 0 }) }
 
     /// What a buffer with this capacity allocates.
     pub fn bytes(capacity: usize) -> u64 {
@@ -17,7 +32,9 @@ impl<T> Ring<T> {
 
     pub fn len(&self) -> usize { self.len }
     pub fn capacity(&self) -> usize { self.slots.len() }
-    pub fn is_full(&self) -> bool { self.len >= self.slots.len() }
+    pub fn is_full(&self) -> bool
+        ensures { result ≡ leb (length self.now.slots) self.now.len }
+    { self.len >= self.slots.len() }
 
     fn position(&self, index: usize) -> Option<usize> {
         if index >= self.len { return None; }
@@ -33,22 +50,26 @@ impl<T> Ring<T> {
         self.slots.get_mut(at)?.as_mut()
     }
 
-    /// Moves everything to a buffer of this capacity. Without memory, or if it would be no larger, nothing changes.
-    pub fn grow(&mut self, capacity: usize) -> bool where T: Drop {
-        if capacity <= self.slots.len() { return false; }
+    /// An empty buffer for `rehouse`, or nothing without memory.
+    pub fn buffer(capacity: usize) -> Option<Vec<Option<T>>> where T: Drop {
         let mut slots = Vec::new();
-        if slots.try_reserve_exact(capacity).is_err() { return false; }
-        for index in 0..capacity {
-            let value = match self.position(index) {
-                Some(at) => match self.slots.get_mut(at) { Some(value) => value.take(), None => None },
-                None => None,
-            };
-            // The room is reserved, so this can't fail.
-            if slots.try_push(value).is_err() { break; }
-        }
-        self.slots = slots;
+        slots.try_reserve_exact(capacity).ok()?;
+        // The room is reserved, so this can't fail.
+        for _ in 0..capacity { if slots.try_push(None).is_err() { return None; } }
+        Some(slots)
+    }
+
+    fn take(&mut self, index: usize) -> Option<T> {
+        let at = self.position(index)?;
+        self.slots.get_mut(at)?.take()
+    }
+
+    /// Moves everything to a buffer of `buffer`, and gives the empty old one. The new one has to have room for all.
+    pub fn rehouse(&mut self, mut slots: Vec<Option<T>>) -> Vec<Option<T>> where T: Drop {
+        for index in 0..self.len { if let Some(place) = slots.get_mut(index) { *place = self.take(index); } }
         self.head = 0;
-        true
+        self.len = self.len.min(slots.len());
+        std::mem::replace(&mut self.slots, slots)
     }
 
     /// Puts a value after the newest one, and refuses it if the buffer is full.
@@ -67,6 +88,25 @@ impl<T> Ring<T> {
         let value = self.slots.get_mut(at)?.take();
         let next = at.saturating_add(1);
         self.head = if next >= self.slots.len() { 0 } else { next };
+        self.len = self.len.saturating_sub(1);
+        value
+    }
+
+    /// Puts a value before the oldest one, to undo `pop`.
+    pub fn push_first(&mut self, value: T) -> bool where T: Drop {
+        if self.is_full() { return false; }
+        let at = match self.head.checked_sub(1) { Some(at) => at, None => self.slots.len().saturating_sub(1) };
+        let Some(place) = self.slots.get_mut(at) else { return false; };
+        *place = Some(value);
+        self.head = at;
+        self.len = self.len.saturating_add(1);
+        true
+    }
+
+    /// Takes the newest one out, to undo `push`.
+    pub fn pop_last(&mut self) -> Option<T> {
+        let at = self.position(self.len.checked_sub(1)?)?;
+        let value = self.slots.get_mut(at)?.take();
         self.len = self.len.saturating_sub(1);
         value
     }

@@ -1,0 +1,73 @@
+//! Why the ring refuses to be made, a batch, a call, or one sample.
+
+/// Why there is no ring.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum RingInitError {
+    /// Both keys of the seed are 0, so nobody drew them at random.
+    DegenerateSeed,
+    /// `max_bytes` has no room for the tables that the other limits ask for.
+    InsufficientMemoryBudget { required_bytes: u64, max_bytes: u64 },
+    /// The host has no memory.
+    AllocationFailed,
+}
+
+/// Which limits contradict each other or themselves.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum LimitsError {
+    /// A limit that has to be positive is 0. `max_prefixes` has to be at least 2.
+    Zero,
+    SeriesPerScopeExceedsSeries,
+    EventsPerScopeExceedsEvents,
+    PrefixDetailExceedsDetailSeries,
+    TenantsExceedPrefixes,
+    /// More slots or bytes of text than 32 bits count.
+    TooManySlots,
+}
+
+/// Why a call on the ring changed nothing.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum RingError {
+    /// The time is further ahead than `max_clock_jump_ms`. If the host's clock is right, call `advance_clock`.
+    ClockJump { current_ms: u64, received_ms: u64 },
+    /// The token is of another ring, or older than what is flushed.
+    StaleSeal,
+    /// A name that no sample can have.
+    InvalidName,
+    /// The series is already here.
+    Exists,
+    /// No limit has room for it.
+    Limit,
+    AllocationFailed,
+}
+
+/// Why nothing of a batch was applied, although a retry may be.
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum BackpressureReason {
+    /// Every slot has an emitter that is still active.
+    EmitterTableFull,
+    /// `max_bytes` has no room for a Delta sample right now.
+    MemoryBudget,
+    /// The host has no memory.
+    AllocationFailed,
+}
+
+/// Why one sample changed nothing.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum Refusal {
+    Late,
+    Range,
+    Kind,
+    /// A limit on series, prefixes, names or text.
+    Cardinality,
+    /// The budget has no room now.
+    Memory,
+    /// The budget could never have room.
+    TooLarge,
+    Allocation,
+}
+
+/// Which of the errors of a sketch are a matter of memory.
+pub fn refusal_of(error: metrics_sketch::SketchError) -> Refusal {
+    match error { metrics_sketch::SketchError::Allocation => Refusal::Allocation, _ => Refusal::Range }
+}

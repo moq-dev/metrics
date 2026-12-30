@@ -3,8 +3,13 @@
 use std::num::MaybeNan;
 use metrics_wire::batch::Batch;
 use metrics_wire::model::*;
-use crate::limits::Limits;
-use crate::table::{HotRing, Source};
+use metrics_core::{Grant, PrincipalRole, ScopeKind, ScopeSelector};
+use crate::identity::SeriesClass;
+use crate::key::CollectorTime;
+use crate::limits::{Limits, LimitsConfig};
+use crate::seed::HashSeed;
+use crate::source::{IngestOutcome, Source};
+use crate::table::HotRing;
 
 const SCOPES: [&str; 6] = ["cdn/a/one", "cdn/a/two", "cdn/a/three", "cdn/b", "edge", "cdn/a"];
 const REGIONS: [&str; 5] = ["r0", "r1", "r2", "r3", "r4"];
@@ -49,9 +54,8 @@ fn digest(ring: &HotRing) -> u64 {
     let mut at = ring.next_series(None);
     for _ in 0..ring.series_count() {
         let Some(key) = at else { break; };
-        out = mix(out, key);
         out = mix(out, ring.series_scope(key).map(|scope| scope.len() as u64).unwrap_or(0));
-        out = mix(out, (ring.series_overflow(key) == Some(true)) as u64);
+        out = mix(out, (ring.series_class(key) != Some(SeriesClass::Exact)) as u64);
         out = mix(out, ring.series_total(key).map(|total| number(total)).unwrap_or(0));
         for index in 0..ring.series_point_count(key).unwrap_or(0) {
             out = mix(out, ring.point_timestamp_ms(key, index).unwrap_or(0));
@@ -72,22 +76,33 @@ fn digest(ring: &HotRing) -> u64 {
 }
 
 fn small_ring() -> Option<HotRing> {
-    let limits = Limits::new(4_000_000, 6, 3, 2)?
-        .with_storage(8, 6)?
-        .with_overflow(2, 2, 1000)?
-        .with_detail(16, 8)?
-        .with_events(6, 3)?
-        .with_emitters(4)?
-        .with_times(20_000, 10_000, 5_000)?;
-    HotRing::new(limits, 0x1020_3040_5060_7080, 0x90a0_b0c0_d0e0_f000)
+    let mut config = LimitsConfig::new(4_000_000, 6, 3, 2);
+    config.max_prefixes = 8;
+    config.max_tenants = 2;
+    config.max_points_per_series = 6;
+    config.max_overflow_names = 2;
+    config.max_detail_series = 16;
+    config.max_prefix_detail = 8;
+    config.max_symbols = 64;
+    config.max_events = 6;
+    config.max_events_per_scope = 3;
+    config.max_emitters = 4;
+    config.max_deltas = 32;
+    config.window_ms = 20_000;
+    config.idle_ttl_ms = 10_000;
+    config.max_future_ms = 5_000;
+    let seed = HashSeed::new(0x1020_3040_5060_7080, 0x90a0_b0c0_d0e0_f000).ok()?;
+    HotRing::new(Limits::new(config).ok()?, seed, CollectorTime::new(100_000)).ok()
 }
 
-/// Runs a script of four bytes a call: what, which series, how much later, and how much. 0 says that something is wrong.
+fn source(metadata: Labels) -> Source { Source::new(1, Grant::root(), PrincipalRole::Tenant, metadata) }
+
+/// Runs a script of four bytes a call: what, which series, how much later, and how much. Nothing says that something is wrong.
 fn run(script: &[u8]) -> Option<u64> {
     let mut ring = small_ring()?;
     let mut metadata = Labels::empty();
     metadata.insert("node", "n1").ok()?;
-    let source = Source::new(1, metadata);
+    let source = source(metadata);
     let mut now = 100_000u64;
     let mut sent = 0u64;
     for call in script.chunks_exact(4) {
@@ -103,41 +118,42 @@ fn run(script: &[u8]) -> Option<u64> {
             let scope = SCOPES.get((*pick % 6) as usize).copied()?;
             batch.push_event(Event::new((*amount >> 3) as u64, at, scope, "seen", Labels::empty()).ok()?).ok()?;
         }
-        ring.ingest(now, &source, &batch);
+        if !matches!(ring.ingest(CollectorTime::new(now), &source, &batch), IngestOutcome::Committed(_)) { return None; }
         // A retry of a whole batch never changes a thing.
         let before = digest(&ring);
-        ring.ingest(now, &source, &batch);
-        if digest(&ring) != before { return None; }
-        if *op == 0 { let sealed = ring.seal(); ring.mark_flushed(sealed); }
+        if ring.ingest(CollectorTime::new(now), &source, &batch) != IngestOutcome::Duplicate || digest(&ring) != before { return None; }
+        if *op == 0 { let sealed = ring.seal(); ring.mark_flushed(sealed).ok()?; }
     }
     Some(digest(&ring) | 1)
 }
 
-pub fn ring_cases(data: &[u8]) -> u64 {
-    // Three children where two have room: the third folds, and nothing of the total is lost.
-    let Some(mut ring) = small_ring() else { return 0; };
-    let source = Source::new(1, Labels::empty());
+fn gauge(value: SampleValue, at: u64) -> Result<MetricSample, WireError> {
+    MetricSample::new_typed(at, "edge", "typed", Labels::empty(), SeriesKind::GaugeInt, None, value)
+}
+
+/// Three children where two have room: the third folds, and nothing of the total is lost.
+fn folds() -> Option<()> {
+    let mut ring = small_ring()?;
+    let source = source(Labels::empty());
+    let now = CollectorTime::new(100_000);
+    let run_id = RunId::new(1).ok()?;
     for index in 0..3u8 {
-        let Ok(run_id) = RunId::new(1) else { return 0; };
         let mut batch = Batch::new(run_id, index as u64);
-        let Ok(sample) = sample(0, index, 100_000, 5) else { return 0; };
-        if batch.push_sample(sample).is_err() { return 0; }
-        if index == 0 {
-            let Ok(marker) = MetricSample::new_typed(100_000, "cdn/a", "ended", Labels::empty(), SeriesKind::GaugeInt, None, SampleValue::EndOfSeries) else { return 0; };
-            if batch.push_sample(marker).is_err() { return 0; }
-        }
-        ring.ingest(100_000, &source, &batch);
+        batch.push_sample(sample(0, index, 100_000, 5).ok()?).ok()?;
+        ring.ingest(now, &source, &batch);
     }
-    let Ok(run_id) = RunId::new(2) else { return 0 };
     let mut live = Batch::new(run_id, 9);
-    let Ok(gauge) = MetricSample::new_typed(100_000, "edge", "typed", Labels::empty(), SeriesKind::GaugeInt, None, SampleValue::Gauge(GaugeValue::Integer(1))) else { return 0; };
-    if live.push_sample(gauge).is_err() { return 0; }
-    ring.ingest(100_000, &source, &live);
-    let Ok(marker) = MetricSample::new_typed(100_001, "edge", "typed", Labels::empty(), SeriesKind::GaugeInt, None, SampleValue::EndOfSeries) else { return 0; };
+    live.push_sample(gauge(SampleValue::Gauge(GaugeValue::Integer(1)), 100_000).ok()?).ok()?;
+    ring.ingest(now, &source, &live);
     let mut ended = Batch::new(run_id, 10);
-    if ended.push_sample(marker).is_err() { return 0; }
-    ring.ingest(100_001, &source, &ended);
-    if ring.stats().ended == 0 { return 0; }
-    if ring.delta_total("cdn/a", "bytes") != Some(15) || ring.stats().folded != 1 { return 0; }
+    ended.push_sample(gauge(SampleValue::EndOfSeries, 100_001).ok()?).ok()?;
+    ring.ingest(CollectorTime::new(100_001), &source, &ended);
+    let below = ScopeSelector::new(ScopeKind::Recursive, "cdn/a")?;
+    if ring.stats().ended == 1 && ring.stats().folded == 1 && ring.delta_total(None, "bytes") == Some(15) && ring.delta_total(Some(&below), "bytes") == Some(15) { Some(()) } else { None }
+}
+
+/// 0 says that something is wrong.
+pub fn ring_cases(data: &[u8]) -> u64 {
+    if folds().is_none() { return 0; }
     run(data).unwrap_or(0)
 }

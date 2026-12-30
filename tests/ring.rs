@@ -3,14 +3,12 @@ mod alloc;
 #[path = "common/fuzz.rs"]
 mod fuzz;
 
-use metrics_ring::{
-    Batch, BatchStatus, BucketLimit, BucketRun, CounterValue, Event, ExpHistogram, Finite,
-    GaugeValue, HotRing, IngestReport, Labels, Limits, MetricSample, NonNegativeFinite, PointKind,
-    RunId, SampleValue, Scale, SeriesKind, Source, StreamKind, Temporality, WireError, ring_cases,
-};
+use metrics_ring::*;
 use std::collections::HashMap;
 
 const NOW: u64 = 1_000_000;
+/// How `label_pairs` says that a value was folded. No label can have it, since it is a control character.
+const FOLDED: &str = "\u{1}";
 const DELTA: Temporality = Temporality::Delta { window_ms: 1000 };
 const UNKNOWN: Temporality = Temporality::Cumulative { start_ms: None };
 
@@ -69,6 +67,30 @@ fn with_threshold(
     .expect("histogram")
 }
 
+fn seed() -> HashSeed {
+    HashSeed::new(0x1020_3040, 0x5060_7080).unwrap()
+}
+
+fn clock(unix_ms: u64) -> CollectorTime {
+    CollectorTime::new(unix_ms)
+}
+
+/// Someone who may write everywhere, with this verified metadata.
+fn root(id: u64, metadata: Labels) -> Source {
+    Source::new(id, Grant::root(), PrincipalRole::System, metadata)
+}
+
+fn committed(outcome: IngestOutcome) -> CommitSummary {
+    match outcome {
+        IngestOutcome::Committed(summary) => summary,
+        other => panic!("not committed: {other:?}"),
+    }
+}
+
+fn is_committed(outcome: IngestOutcome) -> bool {
+    matches!(outcome, IngestOutcome::Committed(_))
+}
+
 /// A ring and an emitter that numbers its batches.
 struct Fixture {
     ring: HotRing,
@@ -78,13 +100,39 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(limits: Limits) -> Fixture {
+    fn new(config: LimitsConfig) -> Fixture {
+        let limits = Limits::new(config).expect("limits that agree");
         Fixture {
-            ring: HotRing::new(limits, 0x1020_3040, 0x5060_7080).expect("room for the tables"),
-            source: Source::new(1, Labels::empty()),
+            ring: HotRing::new(limits, seed(), clock(NOW)).expect("room for the tables"),
+            source: root(1, Labels::empty()),
             sent: 0,
             now: NOW,
         }
+    }
+
+    fn ingest(&mut self, now: u64, batch: &Batch) -> IngestOutcome {
+        self.ring.ingest(clock(now), &self.source, batch)
+    }
+
+    /// Sends one event in a batch of its own.
+    fn event(&mut self, event: Event) -> CommitSummary {
+        let mut batch = self.batch();
+        batch.push_event(event).unwrap();
+        committed(self.ingest(self.now, &batch))
+    }
+
+    /// What Delta counters add up to at and below a prefix, or in all scopes.
+    fn below(&self, prefix: &str, name: &str) -> Option<u64> {
+        if prefix.is_empty() {
+            return delta_total_of_all(&self.ring, name);
+        }
+        let selector = ScopeSelector::new(ScopeKind::Recursive, prefix).expect("selector");
+        delta_total_of(&self.ring, &selector, name)
+    }
+
+    fn event_keys(&self) -> Vec<EventKey> {
+        let next = |key: &EventKey| self.ring.newer_event(*key);
+        std::iter::successors(self.ring.oldest_event(), next).collect()
     }
 
     fn batch(&mut self) -> Batch {
@@ -100,7 +148,7 @@ impl Fixture {
         pairs: &[(&str, &str)],
         temporality: Temporality,
         value: SampleValue,
-    ) -> IngestReport {
+    ) -> CommitSummary {
         let mut batch = self.batch();
         let kind = match (&temporality, &value) {
             (Temporality::Delta { window_ms }, SampleValue::Counter(CounterValue::Integer(_))) => {
@@ -144,39 +192,44 @@ impl Fixture {
                     .expect("sample"),
             )
             .expect("room");
-        self.ring.ingest(self.now, &self.source, &batch)
+        committed(self.ingest(self.now, &batch))
     }
 
-    fn delta(&mut self, scope: &str, name: &str, value: u64) -> IngestReport {
+    fn delta(&mut self, scope: &str, name: &str, value: u64) -> CommitSummary {
         self.send(self.now, scope, name, &[], DELTA, integer(value))
     }
 
-    fn keys(&self) -> Vec<u64> {
+    fn keys(&self) -> Vec<SeriesKey> {
         std::iter::successors(self.ring.next_series(None), |key| {
             self.ring.next_series(Some(*key))
         })
         .collect()
     }
 
-    fn find(&self, scope: &str, overflow: bool, name: &str) -> Vec<u64> {
+    fn find(&self, scope: &str, overflow: bool, name: &str) -> Vec<SeriesKey> {
         self.keys()
             .into_iter()
             .filter(|key| {
                 self.ring.series_scope(*key) == Some(scope)
-                    && self.ring.series_overflow(*key) == Some(overflow)
+                    && self
+                        .ring
+                        .series_class(*key)
+                        .unwrap()
+                        .ne(&SeriesClass::Exact)
+                        == overflow
                     && self.ring.series_name(*key) == Some(name)
             })
             .collect()
     }
 
-    fn only(&self, scope: &str, overflow: bool, name: &str) -> u64 {
+    fn only(&self, scope: &str, overflow: bool, name: &str) -> SeriesKey {
         let found = self.find(scope, overflow, name);
         assert_eq!(found.len(), 1, "{scope} {name}");
         found[0]
     }
 
     /// Each point's kind and increase.
-    fn counted(&self, key: u64) -> Vec<(PointKind, u64)> {
+    fn counted(&self, key: SeriesKey) -> Vec<(PointKind, u64)> {
         (0..self.ring.series_point_count(key).unwrap())
             .map(|index| {
                 let value = match self.ring.point_counter(key, index) {
@@ -188,31 +241,34 @@ impl Fixture {
             .collect()
     }
 
-    fn total(&self, key: u64) -> u64 {
+    fn total(&self, key: SeriesKey) -> u64 {
         match self.ring.series_total(key) {
             Some(CounterValue::Integer(total)) => total,
             _ => panic!("no integer total"),
         }
     }
 
-    fn label_pairs(&self, key: u64) -> Vec<(String, String)> {
+    fn label_pairs(&self, key: SeriesKey) -> Vec<(String, String)> {
         (0..self.ring.series_label_count(key).unwrap())
             .map(|at| {
                 (
                     self.ring.series_label_key(key, at).unwrap().to_owned(),
-                    self.ring.series_label_value(key, at).unwrap().to_owned(),
+                    match self.ring.series_label_folded(key, at).unwrap() {
+                        true => FOLDED.to_owned(),
+                        false => self.ring.series_label_value(key, at).unwrap().to_owned(),
+                    },
                 )
             })
             .collect()
     }
 }
 
-fn wide() -> Limits {
-    Limits::new(64_000_000, 64, 16, 16).expect("valid limits")
+fn wide() -> LimitsConfig {
+    LimitsConfig::new(64_000_000, 64, 16, 16)
 }
 
-fn narrow(max_series: u32, per_scope: u32, children: u32) -> Limits {
-    Limits::new(16_000_000, max_series, per_scope, children).expect("valid limits")
+fn narrow(max_series: u32, per_scope: u32, children: u32) -> LimitsConfig {
+    LimitsConfig::new(16_000_000, max_series, per_scope.min(max_series), children)
 }
 
 #[test]
@@ -224,6 +280,7 @@ fn answers_the_recorded_cases_like_the_interpreter() {
             .step_by(2)
             .map(|at| u8::from_str_radix(&parts[1][at..at + 2], 16).unwrap())
             .collect();
+        assert_ne!(parts[2], "0", "{line}");
         assert_eq!(ring_cases(&input).to_string(), parts[2], "{line}");
         count += 1;
     }
@@ -244,89 +301,75 @@ fn a_batch_counts_once() {
     };
     // Any order within the window counts, and any retry doesn't.
     for id in [5, 3, 4, 100] {
-        assert_eq!(
-            f.ring.ingest(NOW, &f.source, &make(id)).status,
-            BatchStatus::Applied
-        );
+        assert!(is_committed(f.ingest(NOW, &make(id))));
     }
     for id in [5, 3, 4, 100] {
-        assert_eq!(
-            f.ring.ingest(NOW, &f.source, &make(id)).status,
-            BatchStatus::Duplicate
-        );
+        assert_eq!(f.ingest(NOW, &make(id)), IngestOutcome::Duplicate);
     }
-    assert_eq!(
-        f.ring.ingest(NOW, &f.source, &make(228)).status,
-        BatchStatus::Applied
-    );
-    assert_eq!(
-        f.ring.ingest(NOW, &f.source, &make(100)).status,
-        BatchStatus::Stale
-    );
-    assert_eq!(f.ring.delta_total("", "bytes"), Some(15));
+    assert!(is_committed(f.ingest(NOW, &make(228))));
+    assert_eq!(f.ingest(NOW, &make(100)), IngestOutcome::Stale);
+    assert_eq!(f.below("", "bytes"), Some(15));
     // Another authenticated emitter has batches of its own.
-    let other = Source::new(2, Labels::empty());
-    assert_eq!(
-        f.ring.ingest(NOW, &other, &make(5)).status,
-        BatchStatus::Applied
-    );
+    let other = root(2, Labels::empty());
+    assert!(is_committed(f.ring.ingest(clock(NOW), &other, &make(5))));
 }
 
 #[test]
 fn a_retry_from_before_a_restart_is_known() {
     let mut f = Fixture::new(wide());
-    for (run, id, status) in [
-        (1, 7, BatchStatus::Applied),
-        (2, 1, BatchStatus::Applied),
-        (1, 7, BatchStatus::Duplicate),
-        (1, 8, BatchStatus::Applied),
-        (2, 1, BatchStatus::Duplicate),
+    for (run, id, is_new) in [
+        (1, 7, true),
+        (2, 1, true),
+        (1, 7, false),
+        (1, 8, true),
+        (2, 1, false),
     ] {
-        assert_eq!(
-            f.ring
-                .ingest(NOW, &f.source, &Batch::new(RunId::new(run).unwrap(), id))
-                .status,
-            status
-        );
+        let outcome = f.ingest(NOW, &Batch::new(RunId::new(run).unwrap(), id));
+        assert_eq!(is_committed(outcome), is_new);
+        assert!(is_new || outcome == IngestOutcome::Duplicate);
     }
 }
 
 #[test]
 fn active_emitters_are_never_forgotten() {
-    let limits = wide()
-        .with_emitters(2)
-        .unwrap()
-        .with_times(1000, 1000, 0)
-        .unwrap();
+    let limits = LimitsConfig {
+        max_emitters: 2,
+        window_ms: 1000,
+        idle_ttl_ms: 1000,
+        max_future_ms: 0,
+        ..wide()
+    };
     let mut f = Fixture::new(limits);
     let ingest = |f: &mut Fixture, now, id| {
+        let batch = Batch::new(RunId::new(1).unwrap(), 1);
         f.ring
-            .ingest(
-                now,
-                &Source::new(id, Labels::empty()),
-                &Batch::new(RunId::new(1).unwrap(), 1),
-            )
-            .status
+            .ingest(clock(now), &root(id, Labels::empty()), &batch)
     };
-    assert_eq!(ingest(&mut f, NOW, 1), BatchStatus::Applied);
-    assert_eq!(ingest(&mut f, NOW, 2), BatchStatus::Applied);
-    assert_eq!(ingest(&mut f, NOW, 3), BatchStatus::Refused);
-    assert_eq!(ingest(&mut f, NOW, 1), BatchStatus::Duplicate);
-    assert_eq!(f.ring.stats().refused_batches, 1);
-    assert_eq!(ingest(&mut f, NOW + 1001, 3), BatchStatus::Applied);
+    assert!(is_committed(ingest(&mut f, NOW, 1)));
+    assert!(is_committed(ingest(&mut f, NOW, 2)));
+    let full = IngestOutcome::Backpressure(BackpressureReason::EmitterTableFull);
+    assert_eq!(ingest(&mut f, NOW, 3), full);
+    assert_eq!(ingest(&mut f, NOW, 1), IngestOutcome::Duplicate);
+    assert_eq!(f.ring.stats().backpressure_batches, 1);
+    assert!(is_committed(ingest(&mut f, NOW + 1001, 3)));
 }
 
 #[test]
 fn a_retry_is_known_for_as_long_as_its_samples_are_accepted() {
-    let limits = wide().with_times(60_000, 1000, 5000).unwrap();
+    let limits = LimitsConfig {
+        window_ms: 60_000,
+        idle_ttl_ms: 1000,
+        max_future_ms: 5000,
+        ..wide()
+    };
     let mut f = Fixture::new(limits);
     let mut batch = f.batch();
     let sample = MetricSample::new(NOW + 5000, "a", "n", Labels::empty(), DELTA, integer(1));
     batch.push_sample(sample.unwrap()).unwrap();
-    assert_eq!(f.ring.ingest(NOW, &f.source, &batch).stored, 1);
+    assert_eq!(committed(f.ingest(NOW, &batch)).stored, 1);
     // The series is long gone by then, but the sample is still within the window.
-    let retry = f.ring.ingest(NOW + 65_000, &f.source, &batch);
-    assert_eq!((retry.status, retry.stored), (BatchStatus::Duplicate, 0));
+    let retry = f.ingest(NOW + 65_000, &batch);
+    assert_eq!(retry, IngestOutcome::Duplicate);
 }
 
 #[test]
@@ -392,7 +435,7 @@ fn cumulative_resets_are_merged_across_wire_groups() {
     for verified in [false, true] {
         let mut f = Fixture::new(wide());
         if verified {
-            f.source = Source::new(1, labels(&[("node", "verified")]));
+            f.source = root(1, labels(&[("node", "verified")]));
         }
         let mut batch = f.batch();
         for (time, temporality, value) in [
@@ -408,9 +451,9 @@ fn cumulative_resets_are_merged_across_wire_groups() {
             let sample = MetricSample::new(NOW + time, "a", "n", peer, temporality, integer(value));
             batch.push_sample(sample.unwrap()).unwrap();
         }
-        let report = f.ring.ingest(NOW + 30, &f.source, &batch);
+        let report = committed(f.ingest(NOW + 30, &batch));
         let key = f.only("a", false, "n");
-        assert_eq!((report.stored, report.dropped), (3, 0));
+        assert_eq!((report.stored, report.dropped()), (3, 0));
         assert_eq!(f.counted(key), [(Baseline, 0), (Reset, 5), (Increase, 105)]);
         assert_eq!(f.total(key), 110);
     }
@@ -437,8 +480,8 @@ fn merging_groups_respects_first_use_ties_and_chronological_order() {
         );
         batch.push_sample(sample.unwrap()).unwrap();
     }
-    let report = f.ring.ingest(NOW + 30, &f.source, &batch);
-    assert_eq!((report.stored, report.dropped), (3, 1));
+    let report = committed(f.ingest(NOW + 30, &batch));
+    assert_eq!((report.stored, report.dropped()), (3, 1));
     assert_eq!(f.ring.stats().late_dropped, 0);
     assert_eq!(f.ring.stats().cardinality_dropped, 1);
     assert_eq!(
@@ -449,14 +492,19 @@ fn merging_groups_respects_first_use_ties_and_chronological_order() {
 
 #[test]
 fn a_full_batch_of_restarts_counts_each_lifetime_once() {
-    let mut f = Fixture::new(wide().with_storage(8, 1024).unwrap());
+    let mut f = Fixture::new(LimitsConfig {
+        max_prefixes: 8,
+        max_tenants: 4,
+        max_points_per_series: 1024,
+        ..wide()
+    });
     let mut batch = f.batch();
     for at in (NOW..NOW + 1024).rev() {
         let sample = MetricSample::new(at, "a", "n", Labels::empty(), since(at), integer(1));
         batch.push_sample(sample.unwrap()).unwrap();
     }
-    let report = f.ring.ingest(NOW + 1024, &f.source, &batch);
-    assert_eq!((report.stored, report.dropped), (1024, 0));
+    let report = committed(f.ingest(NOW + 1024, &batch));
+    assert_eq!((report.stored, report.dropped()), (1024, 0));
     assert_eq!(f.ring.stats().resets, 1023);
     assert_eq!(f.total(f.only("a", false, "n")), 1024);
 }
@@ -487,11 +535,16 @@ fn points_say_their_start_and_the_last_value_is_kept() {
 
 #[test]
 fn a_series_that_was_evicted_comes_back_as_a_baseline() {
-    let limits = wide().with_times(1000, 1000, 0).unwrap();
+    let limits = LimitsConfig {
+        window_ms: 1000,
+        idle_ttl_ms: 1000,
+        max_future_ms: 0,
+        ..wide()
+    };
     let mut f = Fixture::new(limits);
     f.send(NOW, "a", "n", &[], since(5), integer(100));
     f.now += 2000;
-    f.ring.sweep(f.now);
+    f.ring.sweep(clock(f.now)).unwrap();
     assert_eq!(
         (f.ring.series_count(), f.ring.stats().evicted_series),
         (0, 1)
@@ -512,7 +565,12 @@ fn a_series_that_was_evicted_comes_back_as_a_baseline() {
 #[test]
 fn evictions_beyond_what_is_remembered_never_count_twice() {
     // Two tombstones, but three evicted series.
-    let limits = narrow(2, 2, 2).with_times(1000, 1000, 0).unwrap();
+    let limits = LimitsConfig {
+        window_ms: 1000,
+        idle_ttl_ms: 1000,
+        max_future_ms: 0,
+        ..narrow(2, 2, 2)
+    };
     let mut f = Fixture::new(limits);
     let mut last = 0;
     for name in ["one", "two", "three"] {
@@ -520,7 +578,7 @@ fn evictions_beyond_what_is_remembered_never_count_twice() {
         f.send(f.now, "a", name, &[], since(5), integer(100));
         f.now += 2000;
     }
-    f.ring.sweep(f.now);
+    f.ring.sweep(clock(f.now)).unwrap();
     // The first one was forgotten, so a start from before it went is a baseline.
     f.send(f.now, "a", "one", &[], since(5), integer(200));
     let key = f.only("a", false, "one");
@@ -533,7 +591,12 @@ fn evictions_beyond_what_is_remembered_never_count_twice() {
 
 #[test]
 fn a_refused_first_sample_doesnt_forget_the_eviction() {
-    let limits = wide().with_times(1000, 1000, 0).unwrap();
+    let limits = LimitsConfig {
+        window_ms: 1000,
+        idle_ttl_ms: 1000,
+        max_future_ms: 0,
+        ..wide()
+    };
     let mut f = Fixture::new(limits);
     f.send(
         NOW,
@@ -571,7 +634,7 @@ fn an_end_marker_is_immediate_and_a_known_stream_goes_on() {
     // Not later than the end.
     assert_eq!(
         f.send(NOW + 1, "a", "n", &[], since(5), integer(11))
-            .dropped,
+            .dropped(),
         1
     );
     f.send(NOW + 3, "a", "n", &[], since(5), integer(14));
@@ -609,7 +672,7 @@ fn a_typed_end_marker_ends_a_live_series() {
             .unwrap(),
         )
         .unwrap();
-    f.ring.ingest(NOW, &f.source, &batch);
+    f.ingest(NOW, &batch);
     let key = f.only("a", false, "typed");
 
     let mut marker = f.batch();
@@ -627,7 +690,7 @@ fn a_typed_end_marker_ends_a_live_series() {
             .unwrap(),
         )
         .unwrap();
-    f.ring.ingest(NOW + 1, &f.source, &marker);
+    f.ingest(NOW + 1, &marker);
     assert_eq!(f.ring.series_ended_ms(key), Some(NOW + 1));
     assert_eq!(f.ring.stats().ended, 1);
 }
@@ -665,7 +728,7 @@ fn an_untyped_marker_stays_between_cumulative_points() {
             .unwrap(),
         )
         .unwrap();
-    f.ring.ingest(NOW + 2, &f.source, &batch);
+    f.ingest(NOW + 2, &batch);
     let key = f.only("a", false, "counter");
     assert_eq!(f.total(key), 0);
     assert_eq!(f.ring.series_ended_ms(key), None);
@@ -717,7 +780,7 @@ fn an_untyped_marker_ends_every_live_typed_series() {
             .unwrap(),
         )
         .unwrap();
-    f.ring.ingest(NOW + 1, &f.source, &batch);
+    f.ingest(NOW + 1, &batch);
     assert_eq!(f.ring.stats().ended, 2);
 }
 
@@ -751,7 +814,7 @@ fn overflow_is_exact_at_each_depth_and_never_a_scope() {
     // The scope's own cap folds other names into its own overflow.
     f.delta("cdn/pid/a", "one", 1);
     let report = f.delta("cdn/pid/a", "two", 5);
-    assert_eq!((report.stored, report.folded, report.dropped), (0, 1, 0));
+    assert_eq!((report.stored, report.folded, report.dropped()), (0, 1, 0));
     assert_eq!(f.total(f.only("cdn/pid", true, "bytes")), 12);
     assert_eq!(f.total(f.only("", true, "bytes")), 64);
     assert_eq!(f.total(f.only("cdn/pid/a", true, "two")), 5);
@@ -762,7 +825,7 @@ fn overflow_is_exact_at_each_depth_and_never_a_scope() {
         ("", 127),
         ("cd", 0),
     ] {
-        assert_eq!(f.ring.delta_total(prefix, "bytes"), Some(total), "{prefix}");
+        assert_eq!(f.below(prefix, "bytes"), Some(total), "{prefix}");
     }
     let refused = MetricSample::new(
         NOW,
@@ -785,9 +848,14 @@ fn an_escaped_slash_doesnt_split_a_scope() {
 
 #[test]
 fn overflow_keeps_verified_and_low_cardinality_labels() {
-    let limits = narrow(8, 8, 1).with_overflow(1, 2, 1000).unwrap();
+    let limits = LimitsConfig {
+        max_overflow_names: 1,
+        max_label_values: 2,
+        overflow_step_ms: 1000,
+        ..narrow(8, 8, 1)
+    };
     let mut f = Fixture::new(limits);
-    f.source = Source::new(1, labels(&[("node", "n1")]));
+    f.source = root(1, labels(&[("node", "n1")]));
     f.delta("a/first", "n", 1);
     for user in 0..20u64 {
         let user = user.to_string();
@@ -813,8 +881,8 @@ fn overflow_keeps_verified_and_low_cardinality_labels() {
     let expected = [
         ("us", "0", 1),
         ("us", "1", 1),
-        ("us", "__other__", 8),
-        ("eu", "__other__", 10),
+        ("us", FOLDED, 8),
+        ("eu", FOLDED, 10),
     ];
     assert_eq!(seen.len(), expected.len(), "{seen:?}");
     for (region, user, total) in expected {
@@ -824,10 +892,12 @@ fn overflow_keeps_verified_and_low_cardinality_labels() {
 
 #[test]
 fn overflow_gives_up_peer_labels_before_verified_ones() {
-    let limits = narrow(8, 8, 1)
-        .with_overflow(1, 16, 1000)
-        .and_then(|limits| limits.with_detail(4, 4))
-        .unwrap();
+    let limits = LimitsConfig {
+        max_overflow_names: 1,
+        max_detail_series: 4,
+        max_prefix_detail: 4,
+        ..narrow(8, 8, 1)
+    };
     let mut f = Fixture::new(limits);
     f.delta("a/first", "n", 1);
     for (node, value) in [
@@ -838,7 +908,7 @@ fn overflow_gives_up_peer_labels_before_verified_ones() {
         ("n4", 16),
         ("n5", 32),
     ] {
-        f.source = Source::new(value, labels(&[("node", node)]));
+        f.source = root(value, labels(&[("node", node)]));
         let region = value.to_string();
         f.send(
             NOW,
@@ -856,10 +926,10 @@ fn overflow_gives_up_peer_labels_before_verified_ones() {
         .collect();
     seen.sort();
     // All of n1's first region, n1 without its region, n2 and n3 without the peer's labels, and then only the total.
-    assert_eq!(seen, [(1, 2), (2, 2), (4, 2), (8, 2), (48, 1)]);
-    assert_eq!(f.ring.delta_total("a", "n"), Some(64));
+    assert_eq!(seen, [(1, 2), (2, 2), (4, 1), (8, 1), (48, 0)]);
+    assert_eq!(f.below("a", "n"), Some(64));
     // A second name has no room, and says so.
-    assert_eq!(f.delta("a/second", "m", 1).dropped, 1);
+    assert_eq!(f.delta("a/second", "m", 1).dropped(), 1);
     assert_eq!(f.ring.stats().cardinality_dropped, 1);
 }
 
@@ -871,12 +941,12 @@ fn reserved_overflow_survives_a_full_table() {
     for scope in ["a/y", "b/y", "c/y"] {
         assert_eq!(f.delta(scope, "n", 10).folded, 1, "{scope}");
         let cumulative = f.send(NOW, scope, "c", &[], since(1), integer(9));
-        assert_eq!(cumulative.dropped, 1);
+        assert_eq!(cumulative.dropped(), 1);
         let gauge = SampleValue::Gauge(GaugeValue::Integer(1));
-        assert_eq!(f.send(NOW, scope, "g", &[], UNKNOWN, gauge).dropped, 1);
+        assert_eq!(f.send(NOW, scope, "g", &[], UNKNOWN, gauge).dropped(), 1);
     }
     assert_eq!(f.ring.stats().cardinality_dropped, 6);
-    assert_eq!(f.ring.delta_total("", "n"), Some(32));
+    assert_eq!(f.below("", "n"), Some(32));
 }
 
 #[test]
@@ -884,7 +954,7 @@ fn an_ended_series_makes_room_only_when_there_is_none() {
     let mut f = Fixture::new(narrow(1, 8, 8));
     f.send(NOW, "a", "old", &[], since(1), integer(1));
     assert_eq!(
-        f.send(NOW, "b", "new", &[], since(1), integer(2)).dropped,
+        f.send(NOW, "b", "new", &[], since(1), integer(2)).dropped(),
         1
     );
     f.send(NOW, "a", "old", &[], since(1), SampleValue::EndOfSeries);
@@ -915,13 +985,13 @@ fn a_name_keeps_distinct_typed_kinds() {
 fn values_that_fit_no_total_are_refused_whole() {
     let mut f = Fixture::new(wide());
     f.delta("a", "n", u64::MAX);
-    assert_eq!(f.delta("a", "n", 1).dropped, 1);
+    assert_eq!(f.delta("a", "n", 1).dropped(), 1);
     assert!(NonNegativeFinite::new(-1.0).is_none());
     let float =
         |value| SampleValue::Counter(CounterValue::Float(NonNegativeFinite::new(value).unwrap()));
     assert_eq!(f.send(NOW, "a", "f", &[], DELTA, float(f64::MAX)).stored, 1);
     assert_eq!(
-        f.send(NOW, "a", "f", &[], DELTA, float(f64::MAX)).dropped,
+        f.send(NOW, "a", "f", &[], DELTA, float(f64::MAX)).dropped(),
         1
     );
     assert_eq!(f.ring.stats().range_dropped, 2);
@@ -930,7 +1000,12 @@ fn values_that_fit_no_total_are_refused_whole() {
 
 #[test]
 fn late_samples_count_within_the_window() {
-    let limits = wide().with_times(5000, 5000, 100).unwrap();
+    let limits = LimitsConfig {
+        window_ms: 5000,
+        idle_ttl_ms: 5000,
+        max_future_ms: 100,
+        ..wide()
+    };
     let mut f = Fixture::new(limits);
     f.delta("a", "n", 1);
     assert_eq!(
@@ -938,7 +1013,8 @@ fn late_samples_count_within_the_window() {
         1
     );
     assert_eq!(
-        f.send(NOW - 5001, "a", "n", &[], DELTA, integer(4)).dropped,
+        f.send(NOW - 5001, "a", "n", &[], DELTA, integer(4))
+            .dropped(),
         1
     );
     assert_eq!(
@@ -946,48 +1022,85 @@ fn late_samples_count_within_the_window() {
         1
     );
     assert_eq!(
-        f.send(NOW + 101, "a", "n", &[], DELTA, integer(16)).dropped,
+        f.send(NOW + 101, "a", "n", &[], DELTA, integer(16))
+            .dropped(),
         1
     );
-    assert_eq!(f.ring.delta_total("", "n"), Some(11));
+    assert_eq!(f.below("", "n"), Some(11));
     let key = f.only("a", false, "n");
-    assert_eq!(f.ring.next_in_range(key, 0, NOW - 9000, NOW - 1), Some(1));
-    assert_eq!(f.ring.next_in_range(key, 1, NOW, NOW), None);
+    // A range has its start but not its end. The point at NOW is the first, and that of NOW - 5000 the second.
+    let range = |start, end| TimeRange::closed(start, end).unwrap();
+    let next = |from, range| f.ring.next_in_range(key, from, range);
+    assert_eq!(next(0, range(NOW - 9000, NOW)), Some(1));
+    assert_eq!(next(0, range(NOW - 9000, NOW - 5000)), None);
+    assert_eq!(next(0, range(NOW - 5000, NOW - 4999)), Some(1));
+    assert_eq!(next(1, range(NOW, NOW + 1)), None);
+    assert_eq!(next(1, range(NOW, NOW + 101)), Some(2));
     // An ordered series has no place for an older value.
     let gauge = |value| SampleValue::Gauge(GaugeValue::Integer(value));
     f.send(NOW, "a", "g", &[], UNKNOWN, gauge(1));
-    assert_eq!(f.send(NOW - 1, "a", "g", &[], UNKNOWN, gauge(2)).dropped, 1);
+    assert_eq!(
+        f.send(NOW - 1, "a", "g", &[], UNKNOWN, gauge(2)).dropped(),
+        1
+    );
     let stats = f.ring.stats();
     assert_eq!((stats.late_dropped, stats.future_dropped), (2, 1));
 }
 
 #[test]
 fn the_ring_wraps_and_counts_what_was_not_flushed() {
-    let mut f = Fixture::new(wide().with_storage(8, 5).unwrap());
+    let mut f = Fixture::new(LimitsConfig {
+        max_points_per_series: 5,
+        ..wide()
+    });
+    let mut old = None;
     for value in 1..=12u64 {
         f.delta("a", "n", value);
+        if value == 4 {
+            old = Some(f.ring.seal());
+        }
         if value == 9 {
-            assert_eq!(f.ring.seal(), 9);
-            f.ring.mark_flushed(4);
+            let token = f.ring.seal();
+            assert_eq!(token.cursor(), 9);
+            assert_eq!(f.ring.mark_flushed(token), Ok(()));
+            // An older seal can't take that back.
+            assert_eq!(f.ring.mark_flushed(old.unwrap()), Err(RingError::StaleSeal));
         }
     }
+    assert_eq!(f.ring.flushed_cursor(), 9);
     let key = f.only("a", false, "n");
     let values: Vec<u64> = f.counted(key).iter().map(|point| point.1).collect();
     assert_eq!(values, [8, 9, 10, 11, 12]);
     let stats = f.ring.stats();
-    // Points 1 to 4 went before the flush, and 5 to 7 after the cursor that it had.
-    assert_eq!((stats.evicted_points, stats.unflushed_points), (7, 7));
+    // Points 1 to 4 went before the flush, and 5 to 7 after it.
+    assert_eq!((stats.evicted_points, stats.unflushed_points), (7, 4));
     assert_eq!(f.ring.first_after(key, 0), Some(0));
     assert_eq!(f.ring.first_after(key, 9), Some(2));
     assert_eq!(f.ring.first_after(key, 12), None);
-    // Nobody can have flushed what isn't sealed.
-    f.ring.mark_flushed(u64::MAX);
-    assert_eq!(f.ring.flushed_cursor(), 9);
-    f.delta("a", "n", 13);
-    f.delta("a", "n", 14);
-    assert_eq!(f.ring.stats().unflushed_points, 7);
-    f.delta("a", "n", 15);
-    assert_eq!(f.ring.stats().unflushed_points, 8);
+    // What another ring sealed says nothing of this one.
+    let mut other = Fixture::new(wide());
+    other.ring = HotRing::new(
+        Limits::new(wide()).unwrap(),
+        HashSeed::new(3, 4).unwrap(),
+        clock(NOW),
+    )
+    .unwrap();
+    for _ in 0..12 {
+        other.delta("a", "n", 1);
+    }
+    let token = f.ring.seal();
+    assert_eq!(token.cursor(), 12);
+    let foreign = other.ring.seal();
+    assert_eq!(foreign.cursor(), 12);
+    assert_eq!(f.ring.mark_flushed(foreign), Err(RingError::StaleSeal));
+    assert_eq!(f.ring.mark_flushed(token), Ok(()));
+    assert_eq!(f.ring.flushed_cursor(), 12);
+    for value in 13..=17 {
+        f.delta("a", "n", value);
+    }
+    assert_eq!(f.ring.stats().unflushed_points, 4);
+    f.delta("a", "n", 18);
+    assert_eq!(f.ring.stats().unflushed_points, 5);
 }
 
 #[test]
@@ -1006,7 +1119,7 @@ fn an_overflow_point_joins_a_step_until_it_is_sealed() {
     assert_eq!(values, [7, 40, 16]);
 }
 
-fn runs(ring: &HotRing, key: u64, index: u32) -> Vec<(i32, u64)> {
+fn runs(ring: &HotRing, key: SeriesKey, index: u32) -> Vec<(i32, u64)> {
     let summary = ring.point_histogram(key, index).expect("a histogram");
     (0..summary.positive_runs)
         .map(|run| {
@@ -1153,7 +1266,12 @@ fn a_new_histogram_start_is_counted_before_subtracting_equal_counts() {
 
 #[test]
 fn a_wider_zero_bucket_takes_the_buckets_below_it() {
-    let mut f = Fixture::new(narrow(8, 8, 1).with_overflow(4, 4, 1000).unwrap());
+    let mut f = Fixture::new(LimitsConfig {
+        max_overflow_names: 4,
+        max_label_values: 4,
+        overflow_step_ms: 1000,
+        ..narrow(8, 8, 1)
+    });
     f.delta("a/first", "n", 1);
     let fine = histogram(0, 1, 1.0, &[(-4, 2), (-1, 3), (3, 4)]);
     // A threshold of 1 lies at the top of bucket -1, which holds up to 1.
@@ -1192,17 +1310,18 @@ fn event(seq: u64, scope: &str) -> Event {
 
 #[test]
 fn events_are_whole_deduplicated_and_bounded_by_scope() {
-    let mut f = Fixture::new(wide().with_events(4, 2).unwrap());
-    f.source = Source::new(1, labels(&[("node", "n1")]));
+    let mut f = Fixture::new(LimitsConfig {
+        max_events: 4,
+        max_events_per_scope: 2,
+        ..wide()
+    });
+    f.source = root(1, labels(&[("node", "n1")]));
     for (seq, scope) in [(1, "a"), (1, "a"), (2, "a"), (3, "b"), (4, "a")] {
-        let mut batch = f.batch();
-        batch.push_event(event(seq, scope)).unwrap();
-        f.ring.ingest(NOW, &f.source, &batch);
+        f.event(event(seq, scope));
     }
     let stats = f.ring.stats();
     assert_eq!((stats.duplicate_events, stats.evicted_events), (1, 1));
-    let keys: Vec<u64> =
-        std::iter::successors(f.ring.first_event(), |key| f.ring.next_event(*key)).collect();
+    let keys = f.event_keys();
     let seqs: Vec<_> = keys
         .iter()
         .map(|key| f.ring.event_seq(*key).unwrap())
@@ -1217,23 +1336,24 @@ fn events_are_whole_deduplicated_and_bounded_by_scope() {
     assert_eq!(f.ring.event_run_id(keys[1]), Some(1));
     // A full table takes the oldest of all for a scope that has none.
     for (seq, scope) in [(5, "c"), (6, "d")] {
-        let mut batch = f.batch();
-        batch.push_event(event(seq, scope)).unwrap();
-        assert_eq!(f.ring.ingest(NOW, &f.source, &batch).events_stored, 1);
+        assert_eq!(f.event(event(seq, scope)).events_stored, 1);
     }
     assert_eq!(f.ring.event_count(), 4);
     assert_eq!(f.ring.event_seq(keys[0]), None);
-    f.ring.sweep(NOW + 900_001);
+    f.ring.advance_clock(clock(NOW + 900_001));
+    f.ring.sweep(clock(NOW + 900_001)).unwrap();
     assert_eq!((f.ring.event_count(), f.ring.prefix_count()), (0, 1));
 }
 
 #[test]
 fn an_event_that_evicts_its_own_child_keeps_its_prefix() {
-    let mut f = Fixture::new(wide().with_events(1, 1).unwrap());
+    let mut f = Fixture::new(LimitsConfig {
+        max_events: 1,
+        max_events_per_scope: 1,
+        ..wide()
+    });
     for (seq, scope) in [(1, "a/b"), (2, "a"), (3, "a/b/c"), (4, "a/b")] {
-        let mut batch = f.batch();
-        batch.push_event(event(seq, scope)).unwrap();
-        assert_eq!(f.ring.ingest(NOW, &f.source, &batch).events_stored, 1);
+        assert_eq!(f.event(event(seq, scope)).events_stored, 1);
         assert_eq!(
             f.ring.prefix_count() as usize,
             2 + scope.matches('/').count()
@@ -1246,24 +1366,29 @@ fn an_event_that_evicts_its_own_child_keeps_its_prefix() {
 fn no_traffic_breaks_a_bound_or_loses_a_delta() {
     for seed in 1..=24u64 {
         let mut random = fuzz::Rng::new(seed);
-        let limits = Limits::new(1_200_000, 24, 4, 3)
-            .unwrap()
-            .with_storage(24, 1 + random.below(40) as u32)
-            .unwrap()
-            .with_overflow(3, 3, 1000)
-            .unwrap()
-            .with_detail(20, 8)
-            .unwrap()
-            .with_events(16, 5)
-            .unwrap()
-            .with_emitters(4)
-            .unwrap()
-            .with_times(30_000, 60_000, 1000)
-            .unwrap();
+        let limits = LimitsConfig {
+            max_prefixes: 24,
+            max_points_per_series: 1 + random.below(40) as u32,
+            max_overflow_names: 5,
+            max_label_values: 3,
+            max_detail_series: 20,
+            max_prefix_detail: 8,
+            max_symbols: 128,
+            max_events: 16,
+            max_events_per_scope: 5,
+            max_emitters: 4,
+            window_ms: 30_000,
+            idle_ttl_ms: 60_000,
+            max_future_ms: 1000,
+            max_deltas: 64,
+            ..LimitsConfig::new(1_200_000, 24, 4, 3)
+        };
         let before = alloc::live();
         let mut f = Fixture::new(limits);
         let empty = f.ring.memory_bytes();
         let mut accepted: HashMap<(String, String), u64> = HashMap::new();
+        // What the model itself takes of the heap that is counted here.
+        let mut own = 0;
         let mut dropped = 0;
         for _ in 0..1500 {
             let depth = 1 + random.below(4);
@@ -1281,15 +1406,17 @@ fn no_traffic_breaks_a_bound_or_loses_a_delta() {
             match random.below(8) {
                 0..=3 => {
                     let report = f.send(at, &scope, &name, pairs, DELTA, integer(value));
-                    dropped += report.dropped as u64;
+                    dropped += report.dropped() as u64;
                     if report.stored + report.folded == 1 {
-                        *accepted.entry((scope, name)).or_default() += value;
+                        let unmodeled = alloc::live();
+                        *accepted.entry((scope.clone(), name.clone())).or_default() += value;
+                        own += alloc::live() - unmodeled;
                     }
                 }
                 4 => {
                     dropped += f
                         .send(at, &scope, "c", pairs, since(1), integer(value))
-                        .dropped as u64
+                        .dropped() as u64
                 }
                 5 => {
                     let mut offsets: Vec<i32> = (0..random.below(60))
@@ -1305,23 +1432,22 @@ fn no_traffic_breaks_a_bound_or_loses_a_delta() {
                         since(1)
                     };
                     let name = if temporality == DELTA { "h" } else { "hc" };
-                    dropped += f.send(at, &scope, name, pairs, temporality, value).dropped as u64;
+                    dropped += f
+                        .send(at, &scope, name, pairs, temporality, value)
+                        .dropped() as u64;
                 }
                 6 => {
                     let end = SampleValue::EndOfSeries;
-                    dropped += f.send(at, &scope, "c", pairs, since(1), end).dropped as u64;
+                    dropped += f.send(at, &scope, "c", pairs, since(1), end).dropped() as u64;
                 }
                 _ => {
                     let seq = random.below(4000);
-                    let mut batch = f.batch();
-                    batch
-                        .push_event(Event::new(seq, at, &scope, "e", labels(pairs)).unwrap())
-                        .unwrap();
-                    f.ring.ingest(f.now, &f.source, &batch);
+                    f.event(Event::new(seq, at, &scope, "e", labels(pairs)).unwrap());
                 }
             }
             assert!(f.ring.memory_bytes() <= limits.max_bytes);
-            assert!(alloc::live() - before <= f.ring.memory_bytes() as i64 + 4096);
+            // The budget has at least what the heap does.
+            assert!(alloc::live() - before - own <= f.ring.memory_bytes() as i64);
             assert!(f.ring.series_count() <= 24 + 24 * 3 + 20);
             assert!(f.ring.prefix_count() <= 24);
         }
@@ -1349,7 +1475,7 @@ fn no_traffic_breaks_a_bound_or_loses_a_delta() {
                     .map(|(_, value)| value)
                     .sum();
                 // What a shorter prefix folded isn't below a longer one, which can only miss some of it.
-                let total = f.ring.delta_total(prefix, name).unwrap();
+                let total = f.below(prefix, name).unwrap();
                 if prefix.is_empty() {
                     assert_eq!(total, sum, "seed {seed} {name}");
                 } else {
@@ -1358,22 +1484,26 @@ fn no_traffic_breaks_a_bound_or_loses_a_delta() {
             }
         }
         // Nothing stays charged once everything went.
-        f.ring.sweep(f.now + 100_000);
+        f.ring.sweep(clock(f.now + 100_000)).unwrap();
         assert_eq!((f.ring.series_count(), f.ring.prefix_count()), (0, 1));
         assert_eq!(f.ring.memory_bytes(), empty);
     }
 }
 
 /// Limits that leave this many bytes beside the tables.
-fn tight(spare: u64, max_series: u32) -> Limits {
-    let with = |max_bytes| {
-        Limits::new(max_bytes, max_series, 8, 8)
-            .and_then(|limits| limits.with_storage(4, 900))
-            .and_then(|limits| limits.with_overflow(1, 1, 1000))
-            .and_then(|limits| limits.with_detail(0, 0))
-            .and_then(|limits| limits.with_events(64, 64))
-            .and_then(|limits| limits.with_emitters(1))
-            .unwrap()
+fn tight(spare: u64, max_series: u32) -> LimitsConfig {
+    let with = |max_bytes| LimitsConfig {
+        max_prefixes: 4,
+        max_tenants: 3,
+        max_overflow_names: 1,
+        max_label_values: 1,
+        max_detail_series: 0,
+        max_prefix_detail: 0,
+        max_symbols: 64,
+        max_events: 64,
+        max_events_per_scope: 64,
+        max_emitters: 1,
+        ..LimitsConfig::new(max_bytes, max_series, max_series.min(8), 8)
     };
     let tables = Fixture::new(with(64_000_000)).ring.memory_bytes();
     with(tables + spare)
@@ -1405,27 +1535,21 @@ fn a_busy_series_leaves_room_for_new_ones() {
     }
     assert!(f.ring.stats().evicted_points > 0);
     assert_eq!(f.delta("b", "new", 1).stored, 1);
-    let mut batch = f.batch();
-    batch.push_event(event(1, "b")).unwrap();
-    assert_eq!(f.ring.ingest(f.now, &f.source, &batch).events_stored, 1);
+    assert_eq!(f.event(event(1, "b")).events_stored, 1);
 }
 
 #[test]
 fn an_event_that_cant_fit_evicts_nothing() {
     let mut f = Fixture::new(tight(12_000, 1));
     for seq in 1..=3 {
-        let mut batch = f.batch();
-        batch.push_event(event(seq, "a")).unwrap();
-        assert_eq!(f.ring.ingest(NOW, &f.source, &batch).events_stored, 1);
+        assert_eq!(f.event(event(seq, "a")).events_stored, 1);
     }
     let mut huge = event(4, "a");
     for at in 0..60 {
         huge.push_field(&format!("field{at}"), &"x".repeat(250))
             .unwrap();
     }
-    let mut batch = f.batch();
-    batch.push_event(huge).unwrap();
-    assert_eq!(f.ring.ingest(NOW, &f.source, &batch).events_dropped, 1);
+    assert_eq!(f.event(huge).dropped_events_limit, 1);
     assert_eq!(
         (f.ring.event_count(), f.ring.stats().evicted_events),
         (3, 0)
@@ -1446,7 +1570,7 @@ fn an_ended_series_stays_if_its_slot_is_no_help() {
 #[test]
 fn overflow_gives_up_the_widest_label_first() {
     let mut f = Fixture::new(narrow(8, 8, 1));
-    f.source = Source::new(1, labels(&[("node", "n1")]));
+    f.source = root(1, labels(&[("node", "n1")]));
     f.delta("a/first", "n", 1);
     let mut expected: HashMap<(String, String), u64> = HashMap::new();
     for user in 0..600u64 {
@@ -1489,11 +1613,11 @@ fn many_label_sets_leave_room_for_other_names() {
             let report = f.send(NOW, "a/second", &name, &pairs, DELTA, integer(1));
             assert_eq!(report.folded, 1, "{name}");
         }
-        assert_eq!(f.ring.delta_total("a", &name), Some(2));
+        assert_eq!(f.below("a", &name), Some(2));
     }
-    assert_eq!(f.ring.delta_total("a", "n0"), Some(400));
+    assert_eq!(f.below("a", "n0"), Some(400));
     // The names are used up, which is counted.
-    assert_eq!(f.delta("a/second", "n16", 1).dropped, 1);
+    assert_eq!(f.delta("a/second", "n16", 1).dropped(), 1);
     assert_eq!(f.ring.stats().cardinality_dropped, 1);
 }
 
@@ -1523,7 +1647,7 @@ fn send_nodes(f: &mut Fixture, scope: &str, expected: &mut HashMap<(String, Stri
         for node in 0..10u64 {
             let region = format!("r{}", node % 3);
             let name = format!("n{node}");
-            f.source = Source::new(node, labels(&[("node", &name), ("region", &region)]));
+            f.source = root(node, labels(&[("node", &name), ("region", &region)]));
             for metric in 0..9u64 {
                 let status = format!("{}", 200 + round % 5);
                 let user = format!("u{}", round * 90 + node * 9 + metric);
@@ -1574,16 +1698,18 @@ fn many_metrics_and_nodes_keep_their_verified_labels() {
             .filter(|((name, _, _), _)| *name == metric)
             .map(|(_, value)| value)
             .sum();
-        assert_eq!(f.ring.delta_total("a", &metric), Some(sum), "{metric}");
+        assert_eq!(f.below("a", &metric), Some(sum), "{metric}");
     }
 }
 
 #[test]
 fn a_used_up_pool_costs_only_labels_until_it_is_free() {
-    let limits = Limits::new(16_000_000, 8, 8, 1)
-        .and_then(|limits| limits.with_detail(100, 60))
-        .and_then(|limits| limits.with_times(900_000, 10_000, 60_000))
-        .unwrap();
+    let limits = LimitsConfig {
+        max_detail_series: 100,
+        max_prefix_detail: 60,
+        idle_ttl_ms: 10_000,
+        ..narrow(8, 8, 1)
+    };
     let mut f = Fixture::new(limits);
     f.delta("a/b/first", "n", 1);
     let detail = |f: &Fixture, prefix: &str| {
@@ -1598,15 +1724,15 @@ fn a_used_up_pool_costs_only_labels_until_it_is_free() {
     let kept = [detail(&f, "a/b"), detail(&f, "a")];
     assert!(kept[0] > 0 && kept[0] <= 60, "{kept:?}");
     assert!(kept[1] > 0 && kept[1] <= 40, "{kept:?}");
-    for (prefix, sent) in [("a/b", &first), ("a", &second)] {
-        for metric in 0..9 {
-            let metric = format!("m{metric}");
-            let of = |totals: &HashMap<(String, String, String), u64>| -> u64 {
-                let named = totals.iter().filter(|((name, _, _), _)| *name == metric);
-                named.map(|(_, value)| value).sum()
-            };
-            assert_eq!(of(&by_node(&f, prefix)), of(sent), "{prefix} {metric}");
-        }
+    // What has no slot at its prefix goes to the reserved catch-all of the tenant, so its total has all of both.
+    for metric in 0..9 {
+        let metric = format!("m{metric}");
+        let of = |totals: &HashMap<(String, String, String), u64>| -> u64 {
+            let named = totals.iter().filter(|((name, _, _), _)| *name == metric);
+            named.map(|(_, value)| value).sum()
+        };
+        assert!(of(&by_node(&f, "a/b")) <= of(&first));
+        assert_eq!(f.below("a", &metric), Some(of(&first) + of(&second)));
     }
     // Once the first prefix is idle, its slots are for the others.
     f.now += 6_000;
@@ -1622,20 +1748,22 @@ fn a_used_up_pool_costs_only_labels_until_it_is_free() {
 
 #[test]
 fn without_free_bytes_only_the_labels_go() {
-    let detailed = |max_bytes| {
-        let limits = Limits::new(max_bytes, 8, 8, 8).unwrap();
-        limits.with_detail(8, 8).unwrap()
+    let detailed = |max_bytes| LimitsConfig {
+        max_detail_series: 8,
+        max_prefix_detail: 8,
+        ..LimitsConfig::new(max_bytes, 8, 8, 8)
     };
     let tables = Fixture::new(detailed(64_000_000)).ring.memory_bytes();
     let mut f = Fixture::new(detailed(tables));
-    f.source = Source::new(1, labels(&[("node", "n1")]));
+    f.source = root(1, labels(&[("node", "n1")]));
     // There is no room for a prefix or for label detail, but the catch-all of all scopes is reserved.
     for value in [1, 2] {
         assert_eq!(f.delta("a/b", "n", value).folded, 1);
     }
     let key = f.only("", true, "n");
-    let other = "__other__".to_owned();
-    assert_eq!(f.label_pairs(key), [(other.clone(), other)]);
+    let catch_all = SeriesClass::Overflow(OverflowClass::CatchAll);
+    assert_eq!(f.ring.series_class(key), Some(catch_all));
+    assert_eq!(f.label_pairs(key), []);
     assert_eq!((f.total(key), f.ring.memory_bytes()), (3, tables));
 }
 
@@ -1649,12 +1777,51 @@ fn limits_say_what_they_default_to() {
     );
     assert_eq!(narrow(8, 8, 8).max_detail_series, 1024);
     // One prefix can't have more than there is.
-    assert!(limits.with_detail(10, 11).is_none());
+    let refusal = |config| Limits::new(config).err();
+    let none = LimitsConfig {
+        max_series: 0,
+        ..limits
+    };
+    assert_eq!(refusal(none), Some(LimitsError::Zero));
+    let detail = LimitsConfig {
+        max_detail_series: 10,
+        max_prefix_detail: 11,
+        ..limits
+    };
+    assert_eq!(
+        refusal(detail),
+        Some(LimitsError::PrefixDetailExceedsDetailSeries)
+    );
+    let scope = LimitsConfig {
+        max_series_per_scope: 16_385,
+        ..limits
+    };
+    assert_eq!(
+        refusal(scope),
+        Some(LimitsError::SeriesPerScopeExceedsSeries)
+    );
+    let events = LimitsConfig {
+        max_events: 3,
+        max_events_per_scope: 4,
+        ..limits
+    };
+    assert_eq!(
+        refusal(events),
+        Some(LimitsError::EventsPerScopeExceedsEvents)
+    );
+    let tenants = LimitsConfig {
+        max_tenants: 8,
+        max_prefixes: 8,
+        ..limits
+    };
+    assert_eq!(refusal(tenants), Some(LimitsError::TenantsExceedPrefixes));
+    let slots = LimitsConfig {
+        max_series: u32::MAX,
+        ..limits
+    };
+    assert_eq!(refusal(slots), Some(LimitsError::TooManySlots));
+    assert_eq!(refusal(limits), None);
 }
-
-/// Turn this on with `IngestOutcome::Backpressure` (`/quest/m1/ring-reshape-and-live-hooks.md`). Until then `ingest`
-/// remembers a batch before it applies any of it, so what the heap refuses is dropped, and a retry is a duplicate.
-const INGEST_IS_TRANSACTIONAL: bool = false;
 
 /// All series, points and events of a ring.
 fn dump(ring: &HotRing) -> String {
@@ -1670,12 +1837,15 @@ fn dump(ring: &HotRing) -> String {
             "{} {} {} {}",
             ring.series_scope(key).unwrap(),
             ring.series_name(key).unwrap(),
-            ring.series_overflow(key).unwrap(),
+            ring.series_class(key).unwrap() != SeriesClass::Exact,
             counter(ring.series_total(key)),
         );
         for at in 0..ring.series_label_count(key).unwrap() {
             let key_text = ring.series_label_key(key, at).unwrap();
-            text += &format!(" {key_text}={}", ring.series_label_value(key, at).unwrap());
+            text += &match ring.series_label_folded(key, at).unwrap() {
+                true => format!(" {key_text}*"),
+                false => format!(" {key_text}={}", ring.series_label_value(key, at).unwrap()),
+            };
         }
         for at in 0..ring.series_point_count(key).unwrap() {
             text += &format!(
@@ -1687,7 +1857,7 @@ fn dump(ring: &HotRing) -> String {
         }
         text += ";";
     }
-    let events = std::iter::successors(ring.first_event(), |key| ring.next_event(*key));
+    let events = std::iter::successors(ring.oldest_event(), |key| ring.newer_event(*key));
     for key in events {
         text += &format!(
             "{} {} {} {};",
@@ -1700,16 +1870,18 @@ fn dump(ring: &HotRing) -> String {
     text
 }
 
-fn report_text(report: &IngestReport) -> String {
-    let IngestReport {
-        status,
-        stored,
-        folded,
-        dropped,
-        events_stored,
-        events_dropped,
-    } = report;
-    format!("{status:?} {stored} {folded} {dropped} {events_stored} {events_dropped};")
+fn outcome_text(outcome: &IngestOutcome) -> String {
+    match outcome {
+        IngestOutcome::Committed(it) => format!(
+            "Committed {} {} {} {} {};",
+            it.stored,
+            it.folded,
+            it.dropped(),
+            it.events_stored,
+            it.dropped_events(),
+        ),
+        other => format!("{other:?};"),
+    }
 }
 
 /// The frame that `metrics_wire` writes for one of each kind of sample and an event.
@@ -1725,17 +1897,26 @@ const GOLDEN_NOW: u64 = 110;
 const GOLDEN_SAMPLES: u32 = 7;
 
 fn small_ring() -> Option<HotRing> {
-    let limits = Limits::new(16_000_000, 8, 4, 2)?
-        .with_storage(16, 8)?
-        .with_overflow(2, 2, 1000)?
-        .with_detail(4, 2)?
-        .with_events(4, 2)?
-        .with_emitters(2)?;
-    HotRing::new(limits, 1, 2)
+    let config = LimitsConfig {
+        max_prefixes: 16,
+        max_points_per_series: 8,
+        max_overflow_names: 8,
+        max_label_values: 2,
+        max_detail_series: 4,
+        max_prefix_detail: 2,
+        max_symbols: 128,
+        max_events: 4,
+        max_events_per_scope: 2,
+        max_emitters: 2,
+        max_deltas: 64,
+        ..LimitsConfig::new(16_000_000, 8, 4, 2)
+    };
+    let seed = HashSeed::new(1, 2).unwrap();
+    HotRing::new(Limits::new(config).unwrap(), seed, clock(GOLDEN_NOW)).ok()
 }
 
 #[test]
-fn refused_allocations_drop_samples_but_break_and_leak_nothing() {
+fn a_batch_that_the_heap_refuses_changes_nothing_and_can_come_again() {
     alloc::sweep(
         "HotRing::new",
         || (),
@@ -1756,52 +1937,63 @@ fn refused_allocations_drop_samples_but_break_and_leak_nothing() {
         batch
     };
     let samples = GOLDEN_SAMPLES + 3;
-    let source = Source::new(1, labels(&[("node", "n1")]));
+    let source = root(1, labels(&[("node", "n1")]));
     let empty = small_ring().unwrap().memory_bytes();
     let clean = {
         let (mut ring, batch) = (small_ring().unwrap(), batch(1));
         let before = alloc::allocations();
-        let report = ring.ingest(GOLDEN_NOW, &source, &batch);
+        let summary = committed(ring.ingest(clock(GOLDEN_NOW), &source, &batch));
         let count = alloc::allocations() - before;
         // The golden frame ends a series that the ring has never seen.
-        assert_eq!((report.dropped, report.events_dropped), (1, 0));
-        (count, dump(&ring))
+        assert_eq!((summary.dropped(), summary.unmatched_ends), (1, 1));
+        assert_eq!(summary.stored + summary.folded + 1, samples);
+        assert_eq!((summary.events_stored, summary.dropped_events()), (1, 0));
+        (count, dump(&ring), summary, ring.memory_bytes())
     };
     assert!(clean.0 > 10);
     for refusal in [alloc::Refusal::Once, alloc::Refusal::Onward] {
         for after in 0..clean.0 {
             let _step = alloc::Step::new("HotRing::ingest", "refused allocation", after);
             alloc::leaks_nothing(|| {
-                let (mut ring, batch) = (small_ring().unwrap(), batch(1));
+                let batch = batch(1);
+                let start = alloc::live();
+                let mut ring = small_ring().unwrap();
                 let before = alloc::live();
-                let (report, refused) =
-                    alloc::refuse(after, refusal, || ring.ingest(GOLDEN_NOW, &source, &batch));
+                let stats = ring.stats();
+                let (outcome, refused) = alloc::refuse(after, refusal, || {
+                    ring.ingest(clock(GOLDEN_NOW), &source, &batch)
+                });
                 assert!(refused > 0);
-                if INGEST_IS_TRANSACTIONAL {
-                    assert!(report.status != BatchStatus::Applied);
-                    assert_eq!((dump(&ring), ring.memory_bytes()), (String::new(), empty));
-                    ring.ingest(GOLDEN_NOW, &source, &batch);
-                    assert_eq!(dump(&ring), clean.1);
-                } else {
-                    // Everything is accounted for, and the budget has at least what the heap does.
-                    assert_eq!(report.status, BatchStatus::Applied);
-                    assert_eq!(report.stored + report.folded + report.dropped, samples);
-                    assert_eq!(report.events_stored + report.events_dropped, 1);
-                    let after = dump(&ring);
-                    let retry = ring.ingest(GOLDEN_NOW, &source, &batch);
-                    assert_eq!((retry.status, retry.stored), (BatchStatus::Duplicate, 0));
-                    assert_eq!(dump(&ring), after);
-                }
-                let grown = alloc::live() - before;
-                assert!(grown <= (ring.memory_bytes() - empty) as i64 + 4096);
+                let failed = IngestOutcome::Backpressure(BackpressureReason::AllocationFailed);
+                assert_eq!(outcome, failed);
+                assert_eq!((dump(&ring), ring.memory_bytes()), (String::new(), empty));
+                assert_eq!((ring.prefix_count(), ring.event_count()), (1, 0));
+                assert!(ring.next_delta().is_none() && !ring.is_lagged());
+                assert_eq!(
+                    ring.stats(),
+                    Stats {
+                        backpressure_batches: 1,
+                        ..stats
+                    }
+                );
+                assert_eq!(alloc::live(), before);
+                // The batch was never remembered, so it can come again, and does the same as if nothing had happened.
+                let retry = ring.ingest(clock(GOLDEN_NOW), &source, &batch);
+                assert_eq!(retry, IngestOutcome::Committed(clean.2));
+                assert_eq!(
+                    (dump(&ring), ring.memory_bytes()),
+                    (clean.1.clone(), clean.3)
+                );
+                assert!(alloc::live() - start <= ring.memory_bytes() as i64);
                 // The ring goes on, and nothing stays charged once everything went.
                 let mut next = Batch::new(RunId::new(1).unwrap(), 1000);
                 let sample =
                     MetricSample::new(120, "next", "n", Labels::empty(), DELTA, integer(1));
                 next.push_sample(sample.unwrap()).unwrap();
-                let report = ring.ingest(120, &source, &next);
-                assert_eq!(report.stored + report.folded, 1);
-                ring.sweep(10_000_000);
+                let summary = committed(ring.ingest(clock(120), &source, &next));
+                assert_eq!(summary.stored + summary.folded, 1);
+                ring.advance_clock(clock(10_000_000));
+                ring.sweep(clock(10_000_000)).unwrap();
                 assert_eq!((ring.series_count(), ring.event_count()), (0, 0));
                 assert_eq!((ring.prefix_count(), ring.memory_bytes()), (1, empty));
             });
@@ -1810,9 +2002,880 @@ fn refused_allocations_drop_samples_but_break_and_leak_nothing() {
 
     // A sweep has nothing to allocate, so it can't fail either.
     let mut ring = small_ring().unwrap();
-    ring.ingest(GOLDEN_NOW, &source, &batch(1));
-    let ((), refused) = alloc::refuse(0, alloc::Refusal::Onward, || ring.sweep(10_000_000));
-    assert_eq!((refused, ring.memory_bytes()), (0, empty));
+    committed(ring.ingest(clock(GOLDEN_NOW), &source, &batch(1)));
+    ring.advance_clock(clock(10_000_000));
+    let (swept, refused) =
+        alloc::refuse(0, alloc::Refusal::Onward, || ring.sweep(clock(10_000_000)));
+    assert_eq!((swept, refused, ring.memory_bytes()), (Ok(()), 0, empty));
+}
+
+fn prefix_grant(scope: &str) -> Grant {
+    Grant::parse(scope).expect("grant")
+}
+
+fn one(id: u64, at: u64, scope: &str, name: &str, value: u64) -> Batch {
+    let mut batch = Batch::new(RunId::new(1).unwrap(), id);
+    let sample = MetricSample::new(at, scope, name, Labels::empty(), DELTA, integer(value));
+    batch.push_sample(sample.unwrap()).unwrap();
+    batch
+}
+
+#[test]
+fn one_sample_out_of_the_grant_refuses_the_whole_batch() {
+    let mut f = Fixture::new(wide());
+    let tenant = Source::new(
+        7,
+        prefix_grant("acme"),
+        PrincipalRole::Tenant,
+        Labels::empty(),
+    );
+    // The first of them is fine, and would be stored if each was looked at only when its turn comes.
+    let foreign_sample = |scope| {
+        let mut batch = one(1, NOW, "acme/a", "n", 5);
+        let sample = MetricSample::new(NOW, scope, "n", Labels::empty(), DELTA, integer(9));
+        batch.push_sample(sample.unwrap()).unwrap();
+        batch
+    };
+    let foreign_event = {
+        let mut batch = one(1, NOW, "acme/a", "n", 5);
+        batch.push_event(event(1, "acme/a")).unwrap();
+        batch.push_event(event(2, "other")).unwrap();
+        batch
+    };
+    let bytes = f.ring.memory_bytes();
+    for batch in [
+        foreign_sample("other"),
+        // A prefix of the text, but not of the scope.
+        foreign_sample("acmes"),
+        foreign_event,
+    ] {
+        // A jump of the clock is no way to learn whether a batch would be allowed.
+        for now in [NOW, u64::MAX] {
+            let refused = IngestOutcome::Unauthorized;
+            assert_eq!(f.ring.can_admit(clock(now), &tenant, &batch), Err(refused));
+            assert_eq!(f.ring.ingest(clock(now), &tenant, &batch), refused);
+        }
+        assert_eq!(
+            (dump(&f.ring), f.ring.memory_bytes()),
+            (String::new(), bytes)
+        );
+    }
+    assert_eq!(f.ring.stats().unauthorized_batches, 6);
+    assert_eq!((f.ring.prefix_count(), f.ring.is_lagged()), (1, false));
+    assert!(f.ring.next_delta().is_none());
+    // The number of the batch wasn't used up.
+    let allowed = one(1, NOW, "acme/a", "n", 5);
+    let summary = committed(f.ring.ingest(clock(NOW), &tenant, &allowed));
+    assert_eq!(summary.stored, 1);
+    let again = f.ring.ingest(clock(NOW), &tenant, &foreign_sample("other"));
+    assert_eq!(again, IngestOutcome::Unauthorized);
+    assert_eq!(f.below("", "n"), Some(5));
+}
+
+#[test]
+fn each_role_writes_only_its_own_names() {
+    use PrincipalRole::*;
+    let allowed = |role, scope: &str, name: &str, is_event: bool| {
+        let mut f = Fixture::new(wide());
+        let source = Source::new(1, Grant::root(), role, Labels::empty());
+        let mut batch = Batch::new(RunId::new(1).unwrap(), 1);
+        if is_event {
+            let event = Event::new(1, NOW, scope, name, Labels::empty()).unwrap();
+            batch.push_event(event).unwrap();
+        } else {
+            batch = one(1, NOW, scope, name, 1);
+        }
+        match f.ring.ingest(clock(NOW), &source, &batch) {
+            IngestOutcome::Committed(it) => it.stored + it.events_stored == 1,
+            IngestOutcome::Unauthorized => false,
+            other => panic!("{other:?}"),
+        }
+    };
+    for is_event in [false, true] {
+        for (role, scope, name, expected) in [
+            (Tenant, "acme/live", "bytes", true),
+            (Tenant, "acme/live", "moq.bytes", false),
+            (Tenant, "acme/live", "moq", false),
+            (Tenant, "acme/live", "moqs", true),
+            (Tenant, ".self/node", "bytes", false),
+            (Relay, "acme/live", "moq.bytes", true),
+            (Relay, "acme/.hidden", "moq.bytes", true),
+            (Relay, ".self/node", "moq.bytes", false),
+            (System, ".self/node", "moq.bytes", true),
+        ] {
+            let got = allowed(role, scope, name, is_event);
+            assert_eq!(got, expected, "{role:?} {scope} {name} {is_event}");
+        }
+    }
+}
+
+#[test]
+fn a_jump_of_the_clock_changes_nothing_until_it_is_confirmed() {
+    let mut f = Fixture::new(LimitsConfig {
+        max_clock_jump_ms: 1000,
+        ..wide()
+    });
+    f.delta("a", "n", 1);
+    f.event(event(1, "a"));
+    let before = (dump(&f.ring), f.ring.memory_bytes());
+    let far = NOW + 10_000_000;
+    let batch = one(9, far, "a", "n", 2);
+    let jump = IngestOutcome::ClockJump {
+        current_ms: NOW,
+        received_ms: far,
+    };
+    assert_eq!(f.ring.can_admit(clock(far), &f.source, &batch), Err(jump));
+    assert_eq!(f.ingest(far, &batch), jump);
+    let refused = f.ring.sweep(clock(far));
+    assert!(
+        matches!(refused, Err(RingError::ClockJump { current_ms: NOW, received_ms }) if received_ms == far)
+    );
+    assert_eq!((dump(&f.ring), f.ring.memory_bytes()), before);
+    assert_eq!(f.ring.stats().clock_jumps, 2);
+    // A step that is allowed works, and doesn't bring the far one any closer than it is.
+    f.ring.sweep(clock(NOW + 1000)).unwrap();
+    assert_eq!((f.ring.series_count(), f.ring.event_count()), (1, 1));
+    assert!(f.ring.sweep(clock(NOW + 2001)).is_err());
+    // A time in the past is not a jump, and never turns the clock back.
+    f.ring.sweep(clock(0)).unwrap();
+    f.ring.advance_clock(clock(far));
+    f.ring.advance_clock(clock(5));
+    assert!(is_committed(f.ingest(far, &batch)));
+    assert_eq!((f.ring.series_count(), f.ring.event_count()), (1, 0));
+    assert_eq!(f.below("", "n"), Some(2));
+}
+
+#[test]
+fn a_ring_says_why_it_cant_be_made() {
+    assert_eq!(
+        HashSeed::new(0, 0).err(),
+        Some(RingInitError::DegenerateSeed)
+    );
+    for (key0, key1) in [(0, 1), (1, 0)] {
+        assert!(HashSeed::new(key0, key1).is_ok());
+    }
+    let make = |max_bytes| {
+        let limits = Limits::new(LimitsConfig {
+            max_bytes,
+            ..wide()
+        })
+        .unwrap();
+        HotRing::new(limits, seed(), clock(NOW))
+    };
+    let Err(RingInitError::InsufficientMemoryBudget {
+        required_bytes,
+        max_bytes: 1000,
+    }) = make(1000)
+    else {
+        panic!("a ring in 1000 bytes");
+    };
+    assert!(make(required_bytes - 1).is_err());
+    let exact = make(required_bytes).unwrap();
+    assert_eq!(exact.memory_bytes(), required_bytes);
+    assert_ne!(exact.ring_epoch(), 0);
+    // Cursors of the process before are of another epoch, as long as the seed or the start is.
+    let limits = || Limits::new(wide()).unwrap();
+    let epoch = |seed, now| {
+        HotRing::new(limits(), seed, clock(now))
+            .unwrap()
+            .ring_epoch()
+    };
+    let fresh = || HashSeed::new(5, 6).unwrap();
+    assert_ne!(epoch(seed(), NOW), epoch(fresh(), NOW));
+    assert_ne!(epoch(seed(), NOW), epoch(seed(), NOW + 1));
+    assert_eq!(epoch(seed(), NOW), epoch(seed(), NOW));
+}
+
+#[test]
+fn a_key_of_another_ring_finds_nothing() {
+    let mut f = Fixture::new(wide());
+    f.delta("a", "n", 1);
+    f.event(event(1, "a"));
+    let mut other = Fixture::new(wide());
+    other.ring = {
+        let limits = Limits::new(wide()).unwrap();
+        HotRing::new(limits, HashSeed::new(8, 9).unwrap(), clock(NOW)).unwrap()
+    };
+    other.delta("a", "n", 1);
+    other.event(event(1, "a"));
+    let (series, prefix, event) = (
+        f.keys()[0],
+        f.ring.find_prefix("a").unwrap(),
+        f.event_keys()[0],
+    );
+    assert_eq!(f.ring.series_scope(series), Some("a"));
+    assert_eq!(other.ring.series_scope(series), None);
+    assert!(other.ring.next_series(Some(series)).is_none());
+    assert_eq!(other.ring.prefix_scope(prefix), None);
+    assert_eq!(other.ring.event_seq(event), None);
+}
+
+/// Two tenants with a ring that one of them would fill alone.
+fn shared() -> Fixture {
+    Fixture::new(LimitsConfig {
+        max_prefixes: 16,
+        max_tenants: 2,
+        max_overflow_names: 4,
+        max_detail_series: 16,
+        max_prefix_detail: 12,
+        max_symbols: 64,
+        max_events: 32,
+        max_events_per_scope: 8,
+        ..LimitsConfig::new(16_000_000, 8, 8, 4)
+    })
+}
+
+fn tenant(scope: &str, id: u64) -> Source {
+    Source::new(
+        id,
+        prefix_grant(scope),
+        PrincipalRole::Tenant,
+        Labels::empty(),
+    )
+}
+
+#[test]
+fn a_noisy_tenant_takes_no_total_of_a_quiet_one() {
+    let mut f = shared();
+    let mut random = fuzz::Rng::new(11);
+    f.source = tenant("quiet", 2);
+    f.delta("quiet/a", "bytes", 1);
+    // It takes every exact series, prefix, symbol and overflow slot that isn't reserved, and tries for more.
+    f.source = tenant("noisy", 1);
+    let mut accepted: HashMap<String, u64> = HashMap::new();
+    let mut refused = 0;
+    for round in 0..2000u64 {
+        let scope = format!("noisy/{}/{}", random.below(9), random.below(9));
+        let name = format!("n{}", random.below(40));
+        let (user, long) = (
+            round.to_string(),
+            "x".repeat(1 + random.below(255) as usize),
+        );
+        let pairs = [("long", long.as_str()), ("user", user.as_str())];
+        let summary = f.send(NOW, &scope, &name, &pairs, DELTA, integer(1));
+        match summary.dropped() {
+            0 => *accepted.entry(name).or_default() += 1,
+            _ => refused += 1,
+        }
+    }
+    assert!(refused > 0 && !accepted.is_empty());
+    for (name, sum) in &accepted {
+        assert_eq!(f.below("noisy", name), Some(*sum), "{name}");
+    }
+    // The names that the quiet one has reserved are all still there for it.
+    f.source = tenant("quiet", 2);
+    let mut folded = 0;
+    for round in 1..=50u64 {
+        for name in ["bytes", "late", "later", "latest"] {
+            let scope = format!("quiet/{round}/deep");
+            let summary = f.delta(&scope, name, round);
+            assert_eq!(summary.dropped(), 0);
+            folded += summary.folded;
+        }
+    }
+    assert!(folded > 0);
+    let sum = (1..=50).sum::<u64>();
+    assert_eq!(f.below("quiet", "bytes"), Some(sum + 1));
+    for name in ["late", "later", "latest"] {
+        assert_eq!(f.below("quiet", name), Some(sum));
+    }
+    // What was folded or dropped is known of the one who did it.
+    let mark = |scope| {
+        f.ring
+            .last_cardinality_drop_ms(f.ring.find_prefix(scope).unwrap())
+    };
+    assert_eq!((mark("noisy"), mark("quiet")), (Some(NOW), None));
+}
+
+#[test]
+fn an_event_without_a_prefix_of_its_own_evicts_nobody() {
+    let mut f = shared();
+    for (seq, scope) in [(1, "quiet"), (2, "quiet/a")] {
+        assert_eq!(f.event(event(seq, scope)).events_stored, 1);
+    }
+    // Only four children fit below a prefix, so the events of the others have no place.
+    let mut refused = 0;
+    for seq in 10..60 {
+        let summary = f.event(event(seq, &format!("noisy/{seq}")));
+        refused += summary.dropped_events_limit;
+    }
+    assert_eq!(refused, 46);
+    for scope in ["", "noisy"] {
+        let prefix = f.ring.find_prefix(scope).unwrap();
+        assert!(f.ring.first_event(prefix).is_none(), "{scope}");
+    }
+    // One scope that has many loses only its own.
+    for seq in 100..200 {
+        assert_eq!(f.event(event(seq, "noisy/10")).events_stored, 1);
+    }
+    let of = |scope: &str| -> Vec<u64> {
+        let first = f.ring.first_event(f.ring.find_prefix(scope).unwrap());
+        std::iter::successors(first, |key| f.ring.next_event(*key))
+            .map(|key| f.ring.event_seq(key).unwrap())
+            .collect()
+    };
+    assert_eq!(of("noisy/10"), (192..200).collect::<Vec<_>>());
+    assert_eq!(
+        (of("noisy/11"), of("quiet"), of("quiet/a")),
+        (vec![11], vec![1], vec![2])
+    );
+    assert_eq!(f.ring.stats().events_dropped, 46);
+}
+
+#[test]
+fn a_peers_own_other_label_is_no_folded_one() {
+    let mut f = Fixture::new(LimitsConfig {
+        max_label_values: 2,
+        ..narrow(8, 8, 1)
+    });
+    f.delta("a/first", "n", 1);
+    for (user, value) in [("__other__", 1), ("u1", 2), ("u2", 4), ("u3", 8)] {
+        let pairs = [("user", user)];
+        f.send(NOW, "a/second", "n", &pairs, DELTA, integer(value));
+    }
+    let mut seen: Vec<_> = f
+        .find("a", true, "n")
+        .into_iter()
+        .filter(|key| f.ring.series_label_count(*key) == Some(1))
+        .map(|key| (f.total(key), f.label_pairs(key)[0].1.clone()))
+        .collect();
+    seen.sort();
+    let text = |text: &str| text.to_owned();
+    assert_eq!(
+        seen,
+        [(1, text("__other__")), (2, text("u1")), (12, text(FOLDED))]
+    );
+}
+
+#[test]
+fn an_escaped_backslash_ends_before_its_slash() {
+    let mut f = Fixture::new(wide());
+    // The segments are `a\` and `b`, then `a/b` and `c`, and then `a\/b`.
+    for (scope, value) in [("a\\\\/b", 1), ("a\\/b/c", 2), ("a\\\\\\/b", 4), ("a", 8)] {
+        f.delta(scope, "n", value);
+    }
+    for (prefix, total) in [
+        ("a\\\\", 1),
+        ("a\\/b", 2),
+        ("a\\\\\\/b", 4),
+        ("a", 8),
+        ("", 15),
+    ] {
+        assert_eq!(f.below(prefix, "n"), Some(total), "{prefix}");
+    }
+}
+
+#[test]
+fn selectors_say_how_deep_a_total_goes() {
+    let mut f = Fixture::new(narrow(64, 2, 2));
+    for (scope, value) in [("a", 1), ("a/b", 2), ("a/b/c", 4), ("a/d", 8), ("a/e", 16)] {
+        f.delta(scope, "n", value);
+    }
+    for (kind, total) in [
+        (ScopeKind::Exact, 1),
+        (ScopeKind::Overflow, 16),
+        // The third child has no prefix, so it is in the overflow of its parent.
+        (ScopeKind::Direct, 26),
+        (ScopeKind::Recursive, 31),
+    ] {
+        let selector = ScopeSelector::new(kind, "a").unwrap();
+        let got = delta_total_of(&f.ring, &selector, "n");
+        assert_eq!(got, Some(total), "{kind:?}");
+    }
+}
+
+/// Every prefix at and below this one, by the links of the tree.
+fn subtree(ring: &HotRing, top: PrefixKey) -> Vec<PrefixKey> {
+    let mut found = vec![top];
+    let mut at = 0;
+    while at < found.len() {
+        let first = ring.first_child(found[at]);
+        for child in std::iter::successors(first, |key| ring.next_sibling(*key)) {
+            assert!(ring.prefix_parent(child) == Some(found[at]));
+            found.push(child);
+        }
+        at += 1;
+    }
+    found
+}
+
+#[test]
+fn the_tree_links_all_that_is_here_while_it_changes() {
+    let mut random = fuzz::Rng::new(5);
+    let mut f = Fixture::new(LimitsConfig {
+        max_prefixes: 24,
+        idle_ttl_ms: 3000,
+        window_ms: 3000,
+        max_events: 16,
+        max_events_per_scope: 4,
+        ..LimitsConfig::new(4_000_000, 24, 4, 3)
+    });
+    for seq in 0..1500 {
+        f.now += random.below(60);
+        let depth = 1 + random.below(3);
+        let scope: Vec<_> = (0..depth)
+            .map(|_| format!("s{}", random.below(5)))
+            .collect();
+        let scope = scope.join("/");
+        if random.below(4) == 0 {
+            f.event(Event::new(seq, f.now, &scope, "e", Labels::empty()).unwrap());
+        } else {
+            f.delta(&scope, &format!("n{}", random.below(3)), 1);
+        }
+        if seq % 10 != 0 {
+            continue;
+        }
+        let ring = &f.ring;
+        let prefixes = subtree(ring, ring.root_prefix().unwrap());
+        assert_eq!(prefixes.len() as u32, ring.prefix_count());
+        let (mut series, mut events) = (0, 0);
+        for prefix in prefixes {
+            let scope = ring.prefix_scope(prefix).unwrap();
+            assert!(ring.find_prefix(scope) == Some(prefix));
+            for (first, is_exact) in [
+                (ring.first_series(prefix), true),
+                (ring.first_overflow(prefix), false),
+            ] {
+                for key in std::iter::successors(first, |key| ring.next_in_prefix(*key)) {
+                    assert!(ring.series_prefix(key) == Some(prefix));
+                    assert_eq!(ring.series_scope(key), Some(scope));
+                    let class = ring.series_class(key).unwrap();
+                    assert_eq!(class == SeriesClass::Exact, is_exact);
+                    series += 1;
+                }
+            }
+            let mut last = 0;
+            let first = ring.first_event(prefix);
+            for key in std::iter::successors(first, |key| ring.next_event(*key)) {
+                assert_eq!(ring.event_scope(key), Some(scope));
+                let cursor = ring.event_cursor(key).unwrap();
+                assert!(cursor > last);
+                last = cursor;
+                events += 1;
+            }
+        }
+        assert_eq!((series, events), (ring.series_count(), ring.event_count()));
+        assert_eq!(f.event_keys().len() as u32, events);
+    }
+    assert!(f.ring.stats().evicted_series > 0 && f.ring.stats().folded > 0);
+}
+
+fn number(value: PointValue) -> u64 {
+    match value {
+        PointValue::Counter(CounterValue::Integer(value)) => value,
+        _ => 0,
+    }
+}
+
+/// A live view that never scans: its totals come only from what each batch changed.
+struct View {
+    totals: Vec<(SeriesKey, u64)>,
+    events: Vec<EventKey>,
+}
+
+impl View {
+    fn scan(f: &Fixture) -> View {
+        View {
+            totals: f
+                .keys()
+                .into_iter()
+                .map(|key| (key, f.total(key)))
+                .collect(),
+            events: f.event_keys(),
+        }
+    }
+
+    fn follow(&mut self, ring: &mut HotRing) {
+        while let Some(delta) = ring.next_delta() {
+            match delta {
+                IngestDelta::Point { series, value, .. }
+                | IngestDelta::Joined { series, value, .. } => {
+                    match self.totals.iter_mut().find(|it| it.0 == series) {
+                        Some(it) => it.1 += number(value),
+                        None => self.totals.push((series, number(value))),
+                    }
+                }
+                IngestDelta::SeriesEvicted { series } => {
+                    let at = self.totals.iter().position(|it| it.0 == series);
+                    self.totals.swap_remove(at.expect("it was here"));
+                }
+                IngestDelta::EventStored { event, .. } => self.events.push(event),
+                IngestDelta::EventEvicted { event } => {
+                    let at = self.events.iter().position(|it| *it == event);
+                    self.events.swap_remove(at.expect("it was here"));
+                }
+            }
+        }
+    }
+
+    fn check(&self, f: &Fixture) {
+        let now = View::scan(f);
+        assert_eq!(self.totals.len(), now.totals.len());
+        assert!(now.totals.iter().all(|it| self.totals.contains(it)));
+        assert_eq!(self.events.len(), now.events.len());
+        assert!(now.events.iter().all(|it| self.events.contains(it)));
+    }
+}
+
+#[test]
+fn a_view_that_follows_the_changes_is_never_behind_the_ring() {
+    let mut random = fuzz::Rng::new(9);
+    let mut f = Fixture::new(LimitsConfig {
+        max_prefixes: 24,
+        max_overflow_names: 5,
+        max_detail_series: 16,
+        max_prefix_detail: 8,
+        idle_ttl_ms: 3000,
+        window_ms: 3000,
+        max_points_per_series: 4,
+        max_events: 8,
+        max_events_per_scope: 3,
+        max_deltas: 64,
+        ..LimitsConfig::new(4_000_000, 12, 4, 3)
+    });
+    let mut view = View::scan(&f);
+    let mut lags = 0;
+    for step in 0..3000u64 {
+        f.now += random.below(60);
+        let scope = format!("s{}/t{}", random.below(5), random.below(5));
+        let user = random.below(9).to_string();
+        let pairs = [("user", user.as_str())];
+        match random.below(5) {
+            0 => {
+                f.event(Event::new(step, f.now, &scope, "e", Labels::empty()).unwrap());
+            }
+            1 => {
+                let value = integer(random.below(100));
+                f.send(f.now, &scope, "c", &pairs, since(1), value);
+            }
+            _ => {
+                let value = integer(random.below(100));
+                f.send(f.now, &scope, "n", &pairs, DELTA, value);
+            }
+        }
+        // Now and then the reader is away for longer than the queue lasts.
+        if step % 500 > 350 {
+            continue;
+        }
+        if f.ring.is_lagged() {
+            lags += 1;
+            assert!(f.ring.next_delta().is_none());
+            f.ring.resync();
+            assert!(!f.ring.is_lagged());
+            view = View::scan(&f);
+        }
+        view.follow(&mut f.ring);
+        view.check(&f);
+    }
+    assert!(lags > 3 && f.ring.stats().folded > 0);
+}
+
+#[test]
+fn a_change_says_where_its_point_is() {
+    let mut f = Fixture::new(narrow(8, 8, 1));
+    f.send(NOW, "a/x", "c", &[], since(5), integer(10));
+    f.send(NOW + 1, "a/x", "c", &[], since(5), integer(14));
+    f.delta("a/y", "n", 3);
+    f.delta("a/y", "n", 4);
+    let mut seen = Vec::new();
+    while let Some(delta) = f.ring.next_delta() {
+        seen.push(match delta {
+            IngestDelta::Point {
+                series,
+                cursor,
+                timestamp_ms,
+                start_ms,
+                kind,
+                value,
+            } => {
+                let index = f.ring.first_after(series, cursor - 1).unwrap();
+                assert_eq!(f.ring.point_cursor(series, index), Some(cursor));
+                (kind, timestamp_ms, start_ms, number(value))
+            }
+            IngestDelta::Joined {
+                timestamp_ms,
+                value,
+                ..
+            } => (PointKind::Delta, timestamp_ms, None, 100 + number(value)),
+            _ => panic!("nothing went"),
+        });
+    }
+    assert_eq!(
+        seen,
+        [
+            (PointKind::Start, NOW, Some(5), 10),
+            (PointKind::Increase, NOW + 1, Some(5), 4),
+            (PointKind::Delta, NOW, None, 3),
+            (PointKind::Delta, NOW, None, 104),
+        ]
+    );
+}
+
+fn big(value: u64) -> SampleValue {
+    let runs: Vec<_> = (0..150).map(|at| (at * 2, value)).collect();
+    SampleValue::Histogram(histogram(3, 0, 1.0, &runs))
+}
+
+#[test]
+fn a_batch_without_bytes_can_come_again_when_there_are_some() {
+    let mut f = Fixture::new(tight(24_000, 4));
+    // Events take all the bytes that are left. They are gone after the window, and the series of the batch aren't.
+    let mut seq = 0;
+    loop {
+        seq += 1;
+        let mut event = event(seq, "a");
+        for key in ["one", "two", "three", "four"] {
+            event.push_field(key, &"x".repeat(200)).unwrap();
+        }
+        f.event(event);
+        if f.ring.stats().evicted_events > 0 {
+            break;
+        }
+    }
+    let ahead = NOW + 60_000;
+    let mut batch = one(1000, ahead, "a", "n", 7);
+    for name in ["h1", "h2", "h3"] {
+        let sample = MetricSample::new(ahead, "a", name, Labels::empty(), DELTA, big(1));
+        batch.push_sample(sample.unwrap()).unwrap();
+    }
+    let before = (dump(&f.ring), f.ring.memory_bytes(), f.ring.stats());
+    let full = IngestOutcome::Backpressure(BackpressureReason::MemoryBudget);
+    assert_eq!(f.ring.can_admit(clock(NOW), &f.source, &batch), Err(full));
+    for refusals in 1..4 {
+        assert_eq!(f.ingest(NOW, &batch), full);
+        // The first sample had room, but it went back with the others.
+        let stats = Stats {
+            backpressure_batches: refusals,
+            ..before.2
+        };
+        assert_eq!(
+            (dump(&f.ring), f.ring.memory_bytes()),
+            (before.0.clone(), before.1)
+        );
+        assert_eq!(f.ring.stats(), stats);
+    }
+    let later = NOW + 900_001;
+    f.ring.advance_clock(clock(later));
+    f.ring.sweep(clock(later)).unwrap();
+    let admitted = f.ring.can_admit(clock(later), &f.source, &batch);
+    assert_eq!(admitted, Ok(()));
+    assert_eq!(committed(f.ingest(later, &batch)).stored, 4);
+    assert_eq!(f.below("a", "n"), Some(7));
+}
+
+#[test]
+fn only_a_real_decrease_of_a_histogram_is_a_reset() {
+    let mut f = Fixture::new(wide());
+    let send = |f: &mut Fixture, at, sum, runs: &[(i32, u64)]| {
+        let value = SampleValue::Histogram(histogram(0, 0, sum, runs));
+        f.send(at, "a", "h", &[], since(1), value)
+    };
+    assert_eq!(send(&mut f, NOW, -f64::MAX, &[(0, 1)]).stored, 1);
+    // The counts go up, but the difference of the sums is no number. That isn't a new lifetime.
+    let refused = send(&mut f, NOW + 1, f64::MAX, &[(0, 5)]);
+    assert_eq!((refused.stored, refused.dropped_range), (0, 1));
+    assert_eq!(f.ring.stats().resets, 0);
+    let key = f.only("a", false, "h");
+    assert_eq!(f.total(key), 1);
+    // The snapshot before is still what the next one is compared with.
+    assert_eq!(send(&mut f, NOW + 2, 0.0, &[(0, 3)]).stored, 1);
+    assert_eq!(f.counted(key)[1].0, PointKind::Increase);
+    assert_eq!(f.total(key), 3);
+    assert_eq!(send(&mut f, NOW + 3, 0.0, &[(0, 1), (1, 9)]).stored, 1);
+    assert_eq!(f.counted(key)[2].0, PointKind::Reset);
+    assert_eq!(f.ring.stats().resets, 1);
+}
+
+#[test]
+fn a_heap_that_refuses_is_no_reset_either() {
+    let batch = |id, round: u64| {
+        let mut batch = Batch::new(RunId::new(1).unwrap(), id);
+        let runs = [(-3, round), (5, 2 * round)];
+        let value = SampleValue::Histogram(histogram(2, round, round as f64, &runs));
+        let sample = MetricSample::new(NOW + round, "a", "h", Labels::empty(), since(1), value);
+        batch.push_sample(sample.unwrap()).unwrap();
+        batch
+    };
+    let mut failures = 0;
+    for after in 0.. {
+        let mut f = Fixture::new(narrow(8, 8, 8));
+        committed(f.ingest(NOW, &batch(1, 1)));
+        let before = (dump(&f.ring), f.ring.memory_bytes());
+        let second = batch(2, 2);
+        let (outcome, refused) =
+            alloc::refuse(after, alloc::Refusal::Once, || f.ingest(NOW, &second));
+        if refused == 0 {
+            committed(outcome);
+            break;
+        }
+        failures += 1;
+        let failed = IngestOutcome::Backpressure(BackpressureReason::AllocationFailed);
+        assert_eq!(outcome, failed);
+        assert_eq!((dump(&f.ring), f.ring.memory_bytes()), before);
+        assert_eq!(
+            (f.ring.stats().resets, f.ring.stats().bytes_dropped),
+            (0, 0)
+        );
+        committed(f.ingest(NOW, &second));
+        let key = f.only("a", false, "h");
+        assert_eq!(f.counted(key)[1].0, PointKind::Increase);
+        assert_eq!(f.total(key), 8);
+    }
+    assert!(failures > 3);
+}
+
+#[test]
+fn a_restart_counts_no_lifetime_again() {
+    let mut f = Fixture::new(wide());
+    f.source = root(1, labels(&[("node", "n1")]));
+    let scope = Scope::parse("a").unwrap();
+    let node = labels(&[("node", "n1")]);
+    let seed = |f: &mut Fixture, name: &str, start, value| {
+        let value = CounterValue::Integer(value);
+        f.ring
+            .seed_cumulative_baseline(&scope, name, &node, start, NOW - 20, value)
+    };
+    assert_eq!(seed(&mut f, "known", Some(5), 100), Ok(()));
+    assert_eq!(seed(&mut f, "known", Some(5), 100), Err(RingError::Exists));
+    assert_eq!(seed(&mut f, "restarted", Some(5), 100), Ok(()));
+    assert_eq!(seed(&mut f, "", Some(5), 100), Err(RingError::InvalidName));
+    // Nothing is to be seen until there is a sample.
+    assert_eq!((f.ring.series_count(), f.keys().len()), (0, 0));
+    assert!(f.ring.next_delta().is_none());
+    f.ring.set_forgotten_ms(NOW - 10);
+    f.ring.set_forgotten_ms(3);
+    f.send(NOW, "a", "known", &[], since(5), integer(130));
+    f.send(NOW, "a", "restarted", &[], since(NOW - 5), integer(7));
+    f.send(NOW, "a", "unknown", &[], since(5), integer(900));
+    f.send(NOW, "a", "young", &[], since(NOW - 5), integer(9));
+    use PointKind::*;
+    for (name, expected) in [
+        ("known", (Increase, 30)),
+        ("restarted", (Reset, 7)),
+        ("unknown", (Baseline, 0)),
+        ("young", (Start, 9)),
+    ] {
+        assert_eq!(f.counted(f.only("a", false, name)), [expected], "{name}");
+    }
+    // A batch that comes again from before the baseline is late, and no decrease.
+    for start in [None, Some(5)] {
+        let name = if start.is_some() {
+            "resent"
+        } else {
+            "unstarted"
+        };
+        assert_eq!(seed(&mut f, name, start, 100), Ok(()));
+        let temporality = || Temporality::Cumulative { start_ms: start };
+        let late = f.send(NOW - 21, "a", name, &[], temporality(), integer(90));
+        assert_eq!((late.stored, late.dropped_late), (0, 1));
+        f.send(NOW, "a", name, &[], temporality(), integer(130));
+        assert_eq!(f.counted(f.only("a", false, name)), [(Increase, 30)]);
+    }
+    // A baseline that no sample follows goes like any other idle series.
+    assert_eq!(seed(&mut f, "gone", Some(5), 1), Ok(()));
+    f.ring.advance_clock(clock(NOW + 10_000_000));
+    f.ring.sweep(clock(NOW + 10_000_000)).unwrap();
+    assert_eq!((f.ring.series_count(), f.ring.prefix_count()), (0, 1));
+}
+
+#[test]
+fn ended_series_give_up_their_texts_for_a_new_one() {
+    // The pool has few slots for texts this long, and far more series fit. With some counts of labels a few slots are
+    // left over, which one more series can't do with.
+    let gauge = || SampleValue::Gauge(GaugeValue::Integer(1));
+    for (symbols, width) in [(32, 1), (32, 2), (48, 2), (64, 3), (80, 3), (80, 4)] {
+        let mut f = Fixture::new(LimitsConfig {
+            max_symbols: symbols,
+            ..narrow(64, 64, 8)
+        });
+        let send = |f: &mut Fixture, id: u32, width: u32, value| {
+            let values: Vec<_> = (0..width)
+                .map(|at| format!("{id}-{at}-{:0>200}", 0))
+                .collect();
+            let keys = ["one", "two", "three", "four"];
+            let pairs: Vec<_> = keys
+                .into_iter()
+                .zip(values.iter().map(|it| it.as_str()))
+                .collect();
+            f.now += 1;
+            f.send(f.now, "a", "g", &pairs, UNKNOWN, value)
+        };
+        let mut live = 0;
+        while send(&mut f, live, width, gauge()).stored == 1 {
+            live += 1;
+        }
+        assert!((1..64).contains(&live), "{live}");
+        assert_eq!(f.ring.stats().evicted_series, 0);
+        // Each session that ends makes room for just one more.
+        for id in live..live + 100 {
+            let end = SampleValue::EndOfSeries;
+            assert_eq!(send(&mut f, id - live, width, end).stored, 1);
+            assert_eq!(send(&mut f, id, width, gauge()).stored, 1);
+            assert_eq!(send(&mut f, 9999, width, gauge()).dropped_cardinality, 1);
+        }
+        assert_eq!(
+            (f.ring.series_count(), f.ring.stats().evicted_series),
+            (live, 100)
+        );
+        // One that needs the texts of several gets them, and all go back to the pool in the end.
+        for id in 100..live + 100 {
+            send(&mut f, id, width, SampleValue::EndOfSeries);
+        }
+        assert_eq!(send(&mut f, 5000, live.min(4), gauge()).stored, 1);
+        f.now += 1_000_000;
+        f.ring.advance_clock(clock(f.now));
+        f.ring.sweep(clock(f.now)).unwrap();
+        for id in 6000..6000 + live {
+            assert_eq!(send(&mut f, id, width, gauge()).stored, 1);
+        }
+        assert_eq!(send(&mut f, 9999, width, gauge()).stored, 0);
+    }
+}
+
+/// The bytes of this process that are in memory now.
+fn resident() -> i64 {
+    let statm = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
+    let pages = statm.split(' ').nth(1).and_then(|it| it.parse().ok());
+    pages.unwrap_or(0i64) * 4096
+}
+
+/// Ten thousand broadcasts, each of its own scope, with four counters, and an allowance for a busy tenant's overflow.
+#[test]
+fn ten_thousand_leaves_reserve_no_overflow_of_their_own() {
+    const LEAVES: u32 = 10_000;
+    let config = LimitsConfig {
+        max_prefixes: LEAVES + 200,
+        max_points_per_series: 16,
+        ..LimitsConfig::new(256_000_000, LEAVES * 4, 16, LEAVES)
+    };
+    let before = (alloc::live(), resident());
+    let mut f = Fixture::new(config);
+    let empty = f.ring.memory_bytes();
+    for leaf in 0..LEAVES {
+        let mut batch = f.batch();
+        for name in ["bytes", "frames", "groups", "sessions"] {
+            let scope = format!("t{}/live/{leaf}", leaf % 16);
+            let labels = labels(&[("codec", "av1")]);
+            let sample = MetricSample::new(NOW, &scope, name, labels, DELTA, integer(1));
+            batch.push_sample(sample.unwrap()).unwrap();
+        }
+        assert_eq!(committed(f.ingest(NOW, &batch)).stored, 4);
+    }
+    assert_eq!(f.ring.series_count(), LEAVES * 4);
+    assert_eq!(f.ring.prefix_count(), 1 + 16 + 16 + LEAVES);
+    let used = f.ring.memory_bytes();
+    let heap = alloc::live() - before.0;
+    let resident = resident() - before.1;
+    println!(
+        "{LEAVES} leaves: {empty} table bytes, {used} charged, {heap} heap, {resident} resident"
+    );
+    assert!(heap <= used as i64);
+    // Sixteen reserved slots for each leaf would alone take four times the series that are here.
+    let reserved = Limits::new(config).unwrap().config();
+    let floors = (reserved.max_tenants + 1) * reserved.max_overflow_names;
+    assert!(floors + reserved.max_detail_series < LEAVES * 4 / 3);
+    assert!(used < 60_000_000, "{used}");
+    assert_eq!(f.below("", "bytes"), Some(LEAVES as u64));
 }
 
 /// What a ring makes of a hostile frame, or why it isn't one. `ring.mjs` asks wasm32 the same.
@@ -1826,28 +2889,25 @@ fn frame_answer(frame: &[u8]) -> String {
     };
     let mut ring = small_ring().unwrap();
     let empty = ring.memory_bytes();
-    let source = Source::new(1, Labels::empty());
-    let first = ring.ingest(GOLDEN_NOW, &source, &batch);
-    let text = report_text(&first) + &dump(&ring);
-    let retry = ring.ingest(GOLDEN_NOW, &source, &batch);
-    assert_eq!(first.status, BatchStatus::Applied);
-    assert_eq!(retry.status, BatchStatus::Duplicate);
-    assert_eq!(
-        report_text(&first) + &dump(&ring),
-        text,
-        "a retry changed it"
-    );
-    assert!(ring.memory_bytes() <= 16_000_000);
-    ring.sweep(u64::MAX);
-    assert!(ring.memory_bytes() >= empty);
-    text
+    let source = root(1, Labels::empty());
+    let first = ring.ingest(clock(GOLDEN_NOW), &source, &batch);
+    assert!(is_committed(first), "{first:?}");
+    let text = dump(&ring);
+    let retry = ring.ingest(clock(GOLDEN_NOW), &source, &batch);
+    assert_eq!(retry, IngestOutcome::Duplicate);
+    assert_eq!(dump(&ring), text, "a retry changed it");
+    ring.advance_clock(clock(u64::MAX));
+    ring.sweep(clock(u64::MAX)).unwrap();
+    assert_eq!((ring.series_count(), ring.event_count()), (0, 0));
+    assert_eq!(ring.memory_bytes(), empty);
+    outcome_text(&first) + &text
 }
 
 #[test]
 fn mutated_frames_never_break_the_ring() {
     let golden = golden();
     let text = frame_answer(&golden);
-    assert!(text.starts_with("Applied"), "{text}");
+    assert!(text.starts_with("Committed"), "{text}");
     fuzz::cases("ring frames", 1000, |rng| {
         frame_answer(&fuzz::mutate(rng, &golden));
     });

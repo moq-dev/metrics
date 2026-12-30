@@ -31,7 +31,7 @@ Decided 2026-12-30 (maintainer, `/quest-plan`, superseding 2026-12-29 orchestrat
   - Replace `rattle/metrics_block`'s duplicated LEB128 varint encoder/decoder with `metrics_core::varint`, deleting the duplicate code and lemmas.
 - **Shared `HashSeed` & `SeededState` (`rattle/metrics_core/src/hash.rt`):**
   - Add `HashSeed::new(key0: u64, key1: u64) -> Option<HashSeed>` rejecting `(0, 0)` (with `ghost valid` and no default) plus `SeededState` (SipHash-1-3 with domain-separated length-prefixed parts, proven `no_more` in `specs/Allows.antt`) so `metrics_ring`, `metrics_live`, and `metrics_serve` key hash tables and canonical query bytes with one shared proven hasher.
-  - If `/quest/m1/ring-reshape-and-live-hooks.md` (ring v2) has already landed with a local `HashSeed`/`SeededState`, migrate `rattle/metrics_ring` onto `metrics_core::{HashSeed, SeededState}` (mapping `None` to `RingInitError`) and delete the ring's duplicate copy in the same PR.
+  - `metrics_ring` v2 has a local `HashSeed`/`SeededState` in `rattle/metrics_ring/src/seed.rt`: migrate `rattle/metrics_ring` onto `metrics_core::{HashSeed, SeededState}` (mapping `None` to `RingInitError`) and delete the ring's duplicate copy in the same PR.
 - **Verification:**
   - Keep fail-closed `("", no_more)` defaults across all touched crates, update affected `README.md` `<!-- proven -->` tables, regenerate and publish MIR hashes (`quest gate snek prove --write --affected metrics_core`, `quest gate snek upload`), and pass `nix develop --command just ci --all`.
 
@@ -49,7 +49,6 @@ Decided 2026-12-30 (maintainer, `/quest-plan`, superseding 2026-12-29 orchestrat
 ## Related
 
 - [Harden metrics_block and metrics_compact with typed core boundaries and function-level Allows.antt](/quest/m2/block-and-compact-boundary-hardening.md) - builds on typed `CoreError`, `ScopeSelector::from_scope`, and shared `varint`
-- [Rewrite metrics_ring v2: pooled overflow, string interning, fail-closed auth/dedup, and O(1) live hooks](/quest/m1/ring-reshape-and-live-hooks.md) - reuses shared `HashSeed`/`SeededState` and `CoreError`
 - [Incremental materialized views for 1-second live tracks (metrics_live)](/quest/m1/incremental-views.md) - keys shared canonical views with `metrics_core::SeededState`
 - [Sans-IO MoQ query track router and timed group framing (metrics_serve)](/quest/m3/moq-query-tracks-core.md) - keys preset/ad-hoc tracks with `metrics_core::SeededState`
 

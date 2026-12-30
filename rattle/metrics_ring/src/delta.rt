@@ -1,0 +1,47 @@
+//! What each committed batch changed, for live views that keep their own state up to date without a scan.
+
+use crate::key::{EventKey, SeriesKey};
+use crate::ring::Ring;
+use crate::series::{PointKind, PointValue};
+
+/// One change. A key finds nothing if what it names went since.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum IngestDelta {
+    /// A series has a new point. The buckets of a histogram are at its cursor in the series.
+    Point { series: SeriesKey, cursor: u64, timestamp_ms: u64, start_ms: Option<u64>, kind: PointKind, value: PointValue },
+    /// A point of an overflow series took another sample in. The value is what was added, but for a histogram, whose
+    /// buckets have to be read again.
+    Joined { series: SeriesKey, cursor: u64, timestamp_ms: u64, value: PointValue },
+    SeriesEvicted { series: SeriesKey },
+    EventStored { event: EventKey, cursor: u64 },
+    EventEvicted { event: EventKey },
+}
+
+/// The changes that nobody has read yet. If they don't fit, all go, and the reader has to start over from the ring.
+#[derive(Drop)]
+pub struct Deltas {
+    queue: Ring<IngestDelta>,
+    is_lagged: bool,
+}
+
+impl Deltas {
+    pub fn new(capacity: u32) -> Option<Deltas> {
+        Some(Deltas { queue: Ring::housed(capacity as usize)?, is_lagged: false })
+    }
+
+    pub fn bytes(capacity: u32) -> u64 { Ring::<IngestDelta>::bytes(capacity as usize) }
+
+    pub fn publish(&mut self, delta: IngestDelta) {
+        if self.is_lagged { return; }
+        if !self.queue.push(delta) {
+            self.clear();
+            self.is_lagged = true;
+        }
+    }
+
+    fn clear(&mut self) { for _ in 0..self.queue.len() { self.queue.pop(); } }
+
+    pub fn next(&mut self) -> Option<IngestDelta> { self.queue.pop() }
+    pub fn is_lagged(&self) -> bool { self.is_lagged }
+    pub fn resync(&mut self) { self.clear(); self.is_lagged = false; }
+}

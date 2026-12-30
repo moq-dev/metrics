@@ -1,0 +1,79 @@
+//! What the ring asks of the shared sketch beyond `merge` and `sub_delta`: its own capacity, its heap, and a tolerance.
+
+use std::num::MaybeNan;
+use metrics_core::{Finite, NonNegativeFinite};
+use metrics_sketch::{BucketLimit, BucketRun, ExpHistogram, Scale, SketchError, bucket_index, zero_boundary};
+use metrics_sketch::exp::MAX_BUCKETS;
+
+/// The heap that the bucket runs may take. A vector that is pushed to has up to twice the room it needs.
+pub fn heap_bytes(histogram: &ExpHistogram) -> u64 {
+    run_bytes(histogram.positive().len()).saturating_add(run_bytes(histogram.negative().len()))
+}
+
+pub fn heap_of(histogram: &Option<ExpHistogram>) -> u64 { match histogram { Some(histogram) => heap_bytes(histogram), None => 0 } }
+
+fn run_bytes(runs: usize) -> u64 {
+    if runs == 0 { return 0; }
+    (runs as u64).saturating_mul(2).max(4).saturating_mul(std::mem::size_of::<BucketRun>() as u64)
+}
+
+fn capacity() -> Result<BucketLimit, SketchError> { BucketLimit::new(MAX_BUCKETS as u16) }
+
+/// A copy with the ring's own capacity, whatever the emitter's was.
+pub fn copy(source: &ExpHistogram) -> Result<ExpHistogram, SketchError> {
+    ExpHistogram::from_runs(source.scale(), capacity()?, source.zero_threshold(), source.zero_count(),
+        source.positive(), source.negative(), source.count(), source.sum(), source.bounds())
+}
+
+/// No observations, in the buckets of the source.
+pub fn empty(source: &ExpHistogram) -> Result<ExpHistogram, SketchError> {
+    ExpHistogram::from_runs(source.scale(), capacity()?, source.zero_threshold(), 0, &[], &[], 0, Finite::zero(), None)
+}
+
+// Cumulative senders can round a folded edge down. Preserve the ring's
+// one-part-per-billion allowance (the finest bucket spans over 600 ppb).
+// At the smallest subnormals the product rounds back to the input.
+fn boundary_of(threshold: NonNegativeFinite, scale: Scale) -> i32 {
+    let exact = zero_boundary(threshold, scale);
+    match Finite::new(threshold.get() * MaybeNan::new(1.000000001)) {
+        Some(above) => exact.max(bucket_index(above, scale)),
+        None => exact,
+    }
+}
+
+fn retained<'a>(runs: &'a [BucketRun], boundary: i32, zeros: &mut u64) -> Result<&'a [BucketRun], SketchError> {
+    for (i, run) in runs.iter().enumerate() {
+        if run.offset >= boundary { return runs.get(i..).ok_or(SketchError::InvalidRuns); }
+        *zeros = zeros.checked_add(run.count).ok_or(SketchError::Overflow)?;
+    }
+    Ok(&[])
+}
+
+fn aligned(source: &ExpHistogram, scale: Scale, threshold: NonNegativeFinite) -> Result<ExpHistogram, SketchError> {
+    let mut h = copy(source)?;
+    h.downscale(scale)?;
+    if threshold.get() <= h.zero_threshold().get() { return Ok(h); }
+    let boundary = boundary_of(threshold, scale);
+    let mut zeros = h.zero_count();
+    let positive = retained(h.positive(), boundary, &mut zeros)?;
+    let negative = retained(h.negative(), boundary, &mut zeros)?;
+    // A tolerated fold may move an extremum just outside the zero interval.
+    // Only a side with no retained runs draws its extremum from that interval.
+    let bounds = match h.bounds() {
+        Some(b) if zeros > 0 && (
+            (positive.is_empty() && (b.max().get() > threshold.get() || b.max().get() < -threshold.get()))
+            || (negative.is_empty() && (b.min().get() > threshold.get() || b.min().get() < -threshold.get()))
+        ) => None,
+        other => other,
+    };
+    ExpHistogram::from_runs(scale, capacity()?, threshold, zeros, positive, negative, h.count(), h.sum(), bounds)
+}
+
+/// What a later snapshot has beyond an earlier one. Only `SketchError::Reset` says that some count went back.
+pub fn subtract(current: &ExpHistogram, previous: &ExpHistogram) -> Result<ExpHistogram, SketchError> {
+    let scale = Scale::new(current.scale().get().min(previous.scale().get()))?;
+    let threshold = if current.zero_threshold().get() < previous.zero_threshold().get() {
+        previous.zero_threshold()
+    } else { current.zero_threshold() };
+    aligned(current, scale, threshold)?.sub_delta(&aligned(previous, scale, threshold)?)
+}

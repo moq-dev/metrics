@@ -28,7 +28,6 @@ Non-goals: unified 3-tier range query evaluation and live tail handoff (`/quest/
 
 ## Required
 
-- [Rewrite metrics_ring v2: pooled overflow, string interning, fail-closed auth/dedup, and O(1) live hooks](/quest/m1/ring-reshape-and-live-hooks.md) - supplies authenticated `Source`, admission checks, `SealToken`, and baseline recovery
 - [Harden metrics_block and metrics_compact with typed core boundaries and function-level Allows.antt](/quest/m2/block-and-compact-boundary-hardening.md) - locks in validated `Scope`/`ScopeSelector`/`TimeRange` block and retention APIs and strict `Allows.antt` before `metrics_store` integrates them
 
 ## Related

@@ -3,16 +3,15 @@
 /// How far behind the newest batch of a run a retry is still told from a new one.
 pub const BATCH_WINDOW: u64 = 128;
 
+/// What an emitter's runs say of a batch.
 #[repr(u8)]
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
-pub enum BatchStatus {
-    Applied,
+pub enum Known {
+    New,
     /// The batch was applied before.
     Duplicate,
     /// The batch is too far behind the newest one of its run to know.
     Stale,
-    /// The table has no room for another active emitter.
-    Refused,
 }
 
 /// Bit `n` says that batch `newest - n` was applied.
@@ -24,19 +23,24 @@ struct Run {
 }
 
 impl Run {
-    fn accept(&mut self, batch_id: u64) -> BatchStatus {
+    fn first(run_id: u128, batch_id: u64) -> Run { Run { run_id, newest: batch_id, applied: 1 } }
+
+    fn knows(&self, batch_id: u64) -> Known {
+        if batch_id > self.newest { return Known::New; }
+        let behind = self.newest - batch_id;
+        if behind >= BATCH_WINDOW { return Known::Stale; }
+        if self.applied & (1u128 << behind as u32) != 0 { Known::Duplicate } else { Known::New }
+    }
+
+    fn commit(&mut self, batch_id: u64) {
         if batch_id > self.newest {
             let ahead = batch_id - self.newest;
             self.applied = if ahead < BATCH_WINDOW { (self.applied << ahead as u32) | 1 } else { 1 };
             self.newest = batch_id;
-            return BatchStatus::Applied;
+            return;
         }
         let behind = self.newest - batch_id;
-        if behind >= BATCH_WINDOW { return BatchStatus::Stale; }
-        let bit = 1u128 << behind as u32;
-        if self.applied & bit != 0 { return BatchStatus::Duplicate; }
-        self.applied |= bit;
-        BatchStatus::Applied
+        if behind < BATCH_WINDOW { self.applied |= 1u128 << behind as u32; }
     }
 }
 
@@ -52,16 +56,24 @@ pub struct Emitter {
 impl Emitter {
     /// An emitter whose first batch is applied.
     pub fn new(id: u64, seen_ms: u64, run_id: u128, batch_id: u64) -> Emitter {
-        Emitter { id, seen_ms, current: Run { run_id, newest: batch_id, applied: 1 }, previous: None }
+        Emitter { id, seen_ms, current: Run::first(run_id, batch_id), previous: None }
     }
 
-    pub fn accept(&mut self, run_id: u128, batch_id: u64) -> BatchStatus {
-        if self.current.run_id == run_id { return self.current.accept(batch_id); }
+    pub fn knows(&self, run_id: u128, batch_id: u64) -> Known {
+        if self.current.run_id == run_id { return self.current.knows(batch_id); }
+        match &self.previous {
+            Some(previous) if previous.run_id == run_id => previous.knows(batch_id),
+            _ => Known::New,
+        }
+    }
+
+    /// Settles that the batch was applied. Until then a retry of it is new.
+    pub fn commit(&mut self, run_id: u128, batch_id: u64) {
+        if self.current.run_id == run_id { self.current.commit(batch_id); return; }
         if let Some(previous) = &mut self.previous {
-            if previous.run_id == run_id { return previous.accept(batch_id); }
+            if previous.run_id == run_id { previous.commit(batch_id); return; }
         }
         self.previous = Some(self.current);
-        self.current = Run { run_id, newest: batch_id, applied: 1 };
-        BatchStatus::Applied
+        self.current = Run::first(run_id, batch_id);
     }
 }

@@ -1,15 +1,29 @@
 //! Tags that a peer can't predict, from SipHash-1-3 with keys that only the owner of the ring has.
 
 use std::hash::{DefaultHasher, Hasher};
-use metrics_wire::model::Label;
+use crate::error::RingInitError;
+use crate::identity::{Identity, OverflowClass, Position, SeriesClass, Stamped};
 use crate::series::StreamKind;
 
-/// The caller draws both keys at random and keeps them in the process. There is no default.
+/// Two keys that the caller drew at random for this start of the process. There is no default, and none is all zeros.
 #[derive(Copy, Clone, Drop)]
-pub struct SeededState {
+pub struct HashSeed {
     key0: u64,
     key1: u64,
+    ghost drawn: { (key0 ≡ 0) × (key1 ≡ 0) → ⊥ },
 }
+
+impl HashSeed {
+    pub fn new(key0: u64, key1: u64) -> Result<HashSeed, RingInitError>
+        ensures degenerate { key0 ≡ 0 → key1 ≡ 0 → result ≡ Err types.error-RingInitError.DegenerateSeed }
+    {
+        if key0 == 0 && key1 == 0 { return Err(RingInitError::DegenerateSeed); }
+        Ok(HashSeed { key0, key1 })
+    }
+}
+
+#[derive(Copy, Clone, Drop)]
+pub struct SeededState { seed: HashSeed }
 
 /// Each part is preceded by its length, so no two lists of parts write the same bytes.
 fn write_part(hasher: &mut DefaultHasher, text: &str) {
@@ -17,26 +31,55 @@ fn write_part(hasher: &mut DefaultHasher, text: &str) {
     hasher.write(text.as_bytes());
 }
 
-impl SeededState {
-    pub fn new(key0: u64, key1: u64) -> SeededState { SeededState { key0, key1 } }
+fn write_labels(hasher: &mut DefaultHasher, identity: &Identity<'_>) {
+    let mut at = Position::start();
+    for index in 0..identity.labels.bound() {
+        let Some((label, next)) = identity.labels.next(at) else { break; };
+        write_part(hasher, label.key());
+        // No text has this length, so a folded value is none that a peer can send.
+        if identity.is_folded(index) { hasher.write_u64(u64::MAX); } else { write_part(hasher, label.value()); }
+        at = next;
+    }
+}
 
-    /// `overflow` is the kind of an overflow series, and nothing for any other.
-    pub fn series(&self, scope: &str, overflow: Option<StreamKind>, name: &str, labels: &Stamped<'_>) -> u64 {
-        let mut hasher = DefaultHasher::new_with_keys(self.key0, self.key1);
-        hasher.write_u64(match overflow {
-            None => 1,
-            Some(StreamKind::DeltaInteger) => 7,
-            Some(StreamKind::DeltaFloat) => 8,
-            Some(StreamKind::DeltaHistogram) => 9,
-            Some(StreamKind::CumulativeInteger) => 10,
-            Some(StreamKind::CumulativeFloat) => 11,
-            Some(StreamKind::CumulativeHistogram) => 12,
-            Some(StreamKind::GaugeInteger) => 13,
-            Some(StreamKind::GaugeFloat) => 14,
+impl SeededState {
+    pub fn new(seed: HashSeed) -> SeededState { SeededState { seed } }
+
+    fn hasher(&self, domain: u64) -> DefaultHasher {
+        let mut hasher = DefaultHasher::new_with_keys(self.seed.key0, self.seed.key1);
+        hasher.write_u64(domain);
+        hasher
+    }
+
+    pub fn series(&self, identity: &Identity<'_>) -> u64 {
+        let mut hasher = self.hasher(1);
+        hasher.write_u64(match identity.class {
+            SeriesClass::Exact => 0,
+            SeriesClass::Overflow(OverflowClass::Detail) => 1,
+            SeriesClass::Overflow(OverflowClass::CatchAll) => 2,
         });
+        hasher.write_u64(match identity.kind {
+            StreamKind::DeltaInteger => 0,
+            StreamKind::DeltaFloat => 1,
+            StreamKind::DeltaHistogram => 2,
+            StreamKind::CumulativeInteger => 3,
+            StreamKind::CumulativeFloat => 4,
+            StreamKind::CumulativeHistogram => 5,
+            StreamKind::GaugeInteger => 6,
+            StreamKind::GaugeFloat => 7,
+        });
+        write_part(&mut hasher, identity.scope);
+        write_part(&mut hasher, identity.name);
+        write_labels(&mut hasher, identity);
+        hasher.finish()
+    }
+
+    /// All kinds of series with one scope, name and labels.
+    pub fn group(&self, scope: &str, name: &str, labels: &Stamped<'_>) -> u64 {
+        let mut hasher = self.hasher(2);
         write_part(&mut hasher, scope);
         write_part(&mut hasher, name);
-        let mut at = Position { peer: 0, verified: 0 };
+        let mut at = Position::start();
         for _ in 0..labels.bound() {
             let Some((label, next)) = labels.next(at) else { break; };
             write_part(&mut hasher, label.key());
@@ -48,24 +91,21 @@ impl SeededState {
 
     /// A child's tag takes its parent's, so a whole path costs one pass over the scope.
     pub fn prefix(&self, parent: u64, segment: &str) -> u64 {
-        let mut hasher = DefaultHasher::new_with_keys(self.key0, self.key1);
-        hasher.write_u64(3);
+        let mut hasher = self.hasher(3);
         hasher.write_u64(parent);
         write_part(&mut hasher, segment);
         hasher.finish()
     }
 
     pub fn pair(&self, key: &str, value: &str) -> u64 {
-        let mut hasher = DefaultHasher::new_with_keys(self.key0, self.key1);
-        hasher.write_u64(4);
+        let mut hasher = self.hasher(4);
         write_part(&mut hasher, key);
         write_part(&mut hasher, value);
         hasher.finish()
     }
 
     pub fn event(&self, emitter_id: u64, run_id: u128, seq: u64) -> u64 {
-        let mut hasher = DefaultHasher::new_with_keys(self.key0, self.key1);
-        hasher.write_u64(5);
+        let mut hasher = self.hasher(5);
         hasher.write_u64(emitter_id);
         hasher.write_u64((run_id >> 64) as u64);
         hasher.write_u64((run_id & 0xffff_ffff_ffff_ffff) as u64);
@@ -74,74 +114,25 @@ impl SeededState {
     }
 
     pub fn emitter(&self, emitter_id: u64) -> u64 {
-        let mut hasher = DefaultHasher::new_with_keys(self.key0, self.key1);
-        hasher.write_u64(6);
+        let mut hasher = self.hasher(6);
         hasher.write_u64(emitter_id);
         hasher.finish()
     }
-}
 
-/// The labels of a peer under those that the collector verified, which win where both have a key.
-/// It reads both lists in the order of their keys, and copies nothing.
-#[derive(Copy, Clone, Drop)]
-pub struct Stamped<'a> {
-    pub peer: &'a [Label],
-    pub verified: &'a [Label],
-}
-
-#[derive(Copy, Clone, Drop)]
-pub struct Position {
-    pub peer: usize,
-    pub verified: usize,
-}
-
-impl<'a> Stamped<'a> {
-    /// No walk takes more steps than this.
-    pub fn bound(&self) -> usize { self.peer.len().saturating_add(self.verified.len()) }
-
-    pub fn next(&self, at: Position) -> Option<(&'a Label, Position)> {
-        let peer = self.peer.get(at.peer);
-        let verified = self.verified.get(at.verified);
-        let after_peer = Position { peer: at.peer.saturating_add(1), verified: at.verified };
-        let after_verified = Position { peer: at.peer, verified: at.verified.saturating_add(1) };
-        match (peer, verified) {
-            (Some(one), Some(two)) => {
-                if one.key() < two.key() {
-                    Some((one, after_peer))
-                } else if one.key() == two.key() {
-                    Some((two, Position { peer: after_peer.peer, verified: after_verified.verified }))
-                } else {
-                    Some((two, after_verified))
-                }
-            }
-            (Some(one), None) => Some((one, after_peer)),
-            (None, Some(two)) => Some((two, after_verified)),
-            (None, None) => None,
-        }
+    pub fn symbol(&self, text: &str) -> u64 {
+        let mut hasher = self.hasher(7);
+        write_part(&mut hasher, text);
+        hasher.finish()
     }
 
-    /// Compare two sets of peer labels under the same verified metadata.
-    pub fn same_peer(&self, peer: &[Label]) -> bool {
-        let other = Stamped { peer, verified: self.verified };
-        let mut left = Position { peer: 0, verified: 0 };
-        let mut right = left;
-        for _ in 0..self.bound() {
-            let Some((a, next_left)) = self.next(left) else { break; };
-            let Some((b, next_right)) = other.next(right) else { return false; };
-            if a.key() != b.key() || a.value() != b.value() { return false; }
-            left = next_left;
-            right = next_right;
-        }
-        other.next(right).is_none()
-    }
-
-    pub fn matches(&self, labels: &[Label]) -> bool {
-        let mut at = Position { peer: 0, verified: 0 };
-        for label in labels {
-            let Some((mine, next)) = self.next(at) else { return false; };
-            if mine.key() != label.key() || mine.value() != label.value() { return false; }
-            at = next;
-        }
-        self.next(at).is_none()
+    /// A name for the ring of this seed and first time. It is never 0.
+    pub fn epoch(&self, initial_ms: u64) -> u128
+        ensures { 0 < result }
+    {
+        let mut high = self.hasher(8);
+        high.write_u64(initial_ms);
+        let mut low = self.hasher(9);
+        low.write_u64(initial_ms);
+        (((high.finish() as u128) << 64) | (low.finish() as u128)).max(1)
     }
 }

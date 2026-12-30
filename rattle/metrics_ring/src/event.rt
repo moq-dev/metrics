@@ -1,0 +1,199 @@
+//! Structured events. Each prefix has a list of its own, whose oldest make room for its newest.
+
+use metrics_wire::batch::Batch;
+use metrics_wire::model::{Event, Field, Label, Labels, WireError};
+use crate::delta::IngestDelta;
+use crate::error::{BackpressureReason, Refusal};
+use crate::identity::{Position, Stamped};
+use crate::key::EventKey;
+use crate::limits::count;
+use crate::prefix::{text_bytes, EventSlot};
+use crate::source::{CommitSummary, Source};
+use crate::table::{HotRing, StoredEvent};
+
+/// What `stamp` allocates for these labels.
+fn stamped_bytes(labels: &Stamped<'_>) -> u64 {
+    let mut total = (labels.bound() as u64).saturating_mul(std::mem::size_of::<Label>() as u64);
+    let mut at = Position::start();
+    for _ in 0..labels.bound() {
+        let Some((label, next)) = labels.next(at) else { break; };
+        total = total.saturating_add(text_bytes(label.key())).saturating_add(text_bytes(label.value()));
+        at = next;
+    }
+    total
+}
+
+/// The heap of an event, whose fields are pushed one by one.
+fn event_bytes(event: &Event, labels: &Stamped<'_>) -> u64 {
+    let slots = if event.fields().is_empty() { 0 } else { (event.fields().len() as u64).saturating_mul(2).max(4) };
+    let mut total = stamped_bytes(labels)
+        .saturating_add(text_bytes(event.scope().as_str()))
+        .saturating_add(text_bytes(event.kind()))
+        .saturating_add(slots.saturating_mul(std::mem::size_of::<Field>() as u64));
+    for field in event.fields() {
+        total = total.saturating_add(text_bytes(field.key())).saturating_add(text_bytes(field.value()));
+    }
+    total
+}
+
+/// The verified keys may be ones that no peer can send.
+fn stamp(labels: &Stamped<'_>) -> Result<Labels, WireError> {
+    let mut pairs = Vec::new();
+    pairs.try_reserve_exact(labels.bound()).map_err(|_| WireError::Allocation)?;
+    let mut at = Position::start();
+    for _ in 0..labels.bound() {
+        let Some((label, next)) = labels.next(at) else { break; };
+        pairs.try_push(Label::new_internal(label.key(), label.value())?).map_err(|_| WireError::Allocation)?;
+        at = next;
+    }
+    Labels::new_internal(pairs)
+}
+
+fn copy_event(event: &Event, labels: &Stamped<'_>) -> Result<Event, WireError> {
+    let mut out = Event::new_internal(event.seq(), event.timestamp_ms(), event.scope().as_str(), event.kind(), stamp(labels)?)?;
+    for field in event.fields() { out.push_field(field.key(), field.value())?; }
+    Ok(out)
+}
+
+impl HotRing {
+    /// Copies the events of a batch that can be stored, and holds their prefixes, so that nothing is left that can fail.
+    pub(crate) fn stage_events(&mut self, source: &Source, batch: &Batch, summary: &mut CommitSummary) -> Result<Vec<StoredEvent>, BackpressureReason>
+        requires { specs.PermittedEvents source.now.grant source.now.role batch.now.events }
+    {
+        let mut staged = Vec::new();
+        if staged.try_reserve_exact(batch.events().len()).is_err() { return Err(BackpressureReason::AllocationFailed); }
+        for event in batch.events() {
+            match self.stage_event(source, batch.run_id(), event) {
+                Ok(Some(event)) => {
+                    let node = event.node;
+                    // The room is reserved, so this can't fail.
+                    if staged.try_push(event).is_err() { self.release(node); }
+                }
+                Ok(None) => self.refuse_duplicate(summary),
+                Err(Refusal::Allocation) => {
+                    for event in staged { self.release(event.node); }
+                    return Err(BackpressureReason::AllocationFailed);
+                }
+                Err(_) => self.refuse_event(summary),
+            }
+        }
+        Ok(staged)
+    }
+
+    fn refuse_event(&mut self, summary: &mut CommitSummary) {
+        count(&mut self.stats.events_dropped);
+        summary.dropped_events_limit = summary.dropped_events_limit.saturating_add(1);
+    }
+
+    fn refuse_duplicate(&mut self, summary: &mut CommitSummary) {
+        count(&mut self.stats.duplicate_events);
+        summary.dropped_events_duplicate = summary.dropped_events_duplicate.saturating_add(1);
+    }
+
+    /// Nothing for an event that is here already. An event whose whole scope has no prefix is refused, and never goes to a
+    /// shorter one, where others would lose theirs to it.
+    fn stage_event(&mut self, source: &Source, run_id: u128, event: &Event) -> Result<Option<StoredEvent>, Refusal>
+        requires { specs.Permitted source.now.grant source.now.role event.now.scope.text event.now.kind }
+    {
+        let at = event.timestamp_ms();
+        let is_future = at > self.now_ms.saturating_add(self.limits.of.max_future_ms);
+        if is_future || at.saturating_add(self.limits.of.window_ms) < self.now_ms { return Err(Refusal::Late); }
+        if self.has_event(source.emitter_id, run_id, event.seq()) { return Ok(None); }
+        let labels = Stamped { peer: event.labels().pairs(), verified: source.metadata.pairs() };
+        let reached = self.reach(event.scope().as_str());
+        let mut copied = match reached.refusal { Some(refusal) => Err(refusal), None => Err(Refusal::Cardinality) };
+        if reached.refusal.is_none() {
+            copied = match copy_event(event, &labels) {
+                Ok(event) => Ok(event),
+                Err(WireError::Allocation) => Err(Refusal::Allocation),
+                Err(_) => Err(Refusal::Cardinality),
+            };
+        }
+        match copied {
+            Ok(copied) => Ok(Some(StoredEvent {
+                node: reached.node, emitter_id: source.emitter_id, run_id, cursor: 0, seen_ms: self.now_ms, bytes: event_bytes(event, &labels), event: copied,
+            })),
+            Err(refusal) => { self.release(reached.node); Err(refusal) }
+        }
+    }
+
+    fn has_event(&self, emitter_id: u64, run_id: u128, seq: u64) -> bool {
+        let tag = self.seeds.event(emitter_id, run_id, seq);
+        let mut at = self.events.first(tag);
+        for _ in 0..self.events.len() {
+            let Some(index) = at else { return false; };
+            let Some(stored) = self.events.get(index) else { return false; };
+            if stored.emitter_id == emitter_id && stored.run_id == run_id && stored.event.seq() == seq { return true; }
+            at = self.events.after(index, tag);
+        }
+        false
+    }
+
+    pub(crate) fn store_events(&mut self, staged: Vec<StoredEvent>, summary: &mut CommitSummary) {
+        for event in staged {
+            let node = event.node;
+            // One batch can have two events of the same number.
+            if self.has_event(event.emitter_id, event.run_id, event.event.seq()) { self.refuse_duplicate(summary); }
+            else if self.append_event(event) { summary.events_stored = summary.events_stored.saturating_add(1); }
+            else { self.refuse_event(summary); }
+            self.release(node);
+        }
+    }
+
+    /// The prefix's own oldest events make room for a new one, and then the oldest of all if every slot is taken.
+    fn append_event(&mut self, mut stored: StoredEvent) -> bool {
+        let node = stored.node;
+        let bytes = stored.bytes;
+        let Some(prefix) = self.prefixes.get(node) else { return false; };
+        if self.budget.left().saturating_add(prefix.event_bytes) < bytes { return false; }
+        for _ in 0..prefix.events {
+            let Some(prefix) = self.prefixes.get(node) else { return false; };
+            let has_room = prefix.events < self.limits.of.max_events_per_scope && !self.events.is_full() && self.budget.left() >= bytes;
+            if has_room { break; }
+            let Some(oldest) = prefix.first_event else { break; };
+            self.evict_event(oldest);
+        }
+        if self.budget.left() < bytes { return false; }
+        if self.events.is_full() {
+            let Some(oldest) = self.events.oldest() else { return false; };
+            self.evict_event(oldest);
+        }
+        if !self.budget.charge(bytes) { return false; }
+        let cursor = self.cursor;
+        stored.cursor = cursor;
+        let tag = self.seeds.event(stored.emitter_id, stored.run_id, stored.event.seq());
+        let Some(index) = self.events.insert(tag, stored) else { self.budget.refund(bytes); return false; };
+        self.cursor = self.cursor.saturating_add(1);
+        let last = match self.prefixes.get_mut(node) {
+            Some(prefix) => {
+                prefix.events = prefix.events.saturating_add(1);
+                prefix.event_bytes = prefix.event_bytes.saturating_add(bytes);
+                if prefix.first_event.is_none() { prefix.first_event = Some(index); }
+                prefix.last_event.replace(index)
+            }
+            None => None,
+        };
+        self.events.join(last, index, None);
+        if let Some(event) = self.event_key(index) { self.deltas.publish(IngestDelta::EventStored { event, cursor }); }
+        true
+    }
+
+    pub(crate) fn event_key(&self, at: EventSlot) -> Option<EventKey> { Some(EventKey { slot: self.events.key(at)?, ring: self.ring_tag() }) }
+
+    #[cold]
+    pub(crate) fn evict_event(&mut self, index: EventSlot) {
+        if let Some(event) = self.event_key(index) { self.deltas.publish(IngestDelta::EventEvicted { event }); }
+        let (previous, next) = self.events.part(index);
+        let Some(stored) = self.events.remove(index) else { return; };
+        self.budget.refund(stored.bytes);
+        count(&mut self.stats.evicted_events);
+        if stored.cursor > self.flushed { count(&mut self.stats.unflushed_events); }
+        if let Some(prefix) = self.prefixes.get_mut(stored.node) {
+            if prefix.first_event == Some(index) { prefix.first_event = next; }
+            if prefix.last_event == Some(index) { prefix.last_event = previous; }
+            prefix.events = prefix.events.saturating_sub(1);
+            prefix.event_bytes = prefix.event_bytes.saturating_sub(stored.bytes);
+        }
+        self.prune(stored.node);
+    }
+}

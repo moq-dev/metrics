@@ -1,0 +1,166 @@
+//! What tells one series from another: its scope, name, kind, class and labels, before any of it is stored.
+
+use metrics_wire::model::Label;
+use crate::series::StreamKind;
+use crate::symbol::{Sym, SymbolPool};
+
+/// How much of its samples' labels an overflow series still tells.
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum OverflowClass {
+    /// Every label key is here, though some values are folded.
+    Detail,
+    /// The peer's labels are gone, keys and all, and the verified ones may be too.
+    CatchAll,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum SeriesClass { Exact, Overflow(OverflowClass) }
+
+/// The value of a label in the ring. A folded one isn't a text, so no value that a peer can send is taken for it.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum LabelValue { Exact(Sym), Folded }
+
+#[derive(Copy, Clone, Drop)]
+pub struct StoredLabel {
+    pub key: Sym,
+    pub value: LabelValue,
+}
+
+/// Whether an overflow series gives up the value of one label.
+#[derive(Copy, Clone, Drop)]
+pub struct Fold {
+    pub is_folded: bool,
+    /// How many values the key has at this prefix, and 0 if this one can't go.
+    pub values: u32,
+}
+
+/// Folds the value of the key with the most values that is left. `false` if none is.
+pub fn fold_widest(plan: &mut [Fold]) -> bool {
+    let mut widest = None;
+    let mut most = 0u32;
+    for (index, fold) in plan.iter().enumerate() {
+        if !fold.is_folded && fold.values > most { most = fold.values; widest = Some(index); }
+    }
+    let Some(widest) = widest else { return false; };
+    if let Some(fold) = plan.get_mut(widest) { fold.is_folded = true; }
+    true
+}
+
+pub fn has_folded(plan: &[Fold]) -> bool {
+    for fold in plan { if fold.is_folded { return true; } }
+    false
+}
+
+#[derive(Copy, Clone, Drop)]
+pub struct Identity<'a> {
+    pub scope: &'a str,
+    pub name: &'a str,
+    pub kind: StreamKind,
+    pub class: SeriesClass,
+    pub labels: Stamped<'a>,
+    /// Which labels are folded, in their order. The ones beyond its end aren't.
+    pub plan: &'a [Fold],
+}
+
+impl<'a> Identity<'a> {
+    pub fn is_folded(&self, index: usize) -> bool { match self.plan.get(index) { Some(fold) => fold.is_folded, None => false } }
+
+    /// The bytes of text in the name and labels that aren't folded.
+    pub fn text_len(&self) -> usize {
+        let mut total = self.name.len();
+        let mut at = Position::start();
+        for index in 0..self.labels.bound() {
+            let Some((label, next)) = self.labels.next(at) else { break; };
+            total = total.saturating_add(label.key().len());
+            if !self.is_folded(index) { total = total.saturating_add(label.value().len()); }
+            at = next;
+        }
+        total
+    }
+
+    pub fn matches(&self, symbols: &SymbolPool, labels: &[StoredLabel]) -> bool {
+        let mut at = Position::start();
+        for (index, label) in labels.iter().enumerate() {
+            let Some((mine, next)) = self.labels.next(at) else { return false; };
+            if !symbols.is(label.key, mine.key()) { return false; }
+            match label.value {
+                LabelValue::Folded => if !self.is_folded(index) { return false; },
+                LabelValue::Exact(value) => if self.is_folded(index) || !symbols.is(value, mine.value()) { return false; },
+            }
+            at = next;
+        }
+        self.labels.next(at).is_none()
+    }
+}
+
+/// The labels of a peer under those that the collector verified, which win where both have a key.
+/// It reads both lists in the order of their keys, and copies nothing.
+#[derive(Copy, Clone, Drop)]
+pub struct Stamped<'a> {
+    pub peer: &'a [Label],
+    pub verified: &'a [Label],
+}
+
+#[derive(Copy, Clone, Drop)]
+pub struct Position {
+    pub peer: usize,
+    pub verified: usize,
+}
+
+impl Position {
+    pub fn start() -> Position { Position { peer: 0, verified: 0 } }
+}
+
+impl<'a> Stamped<'a> {
+    /// No walk takes more steps than this.
+    pub fn bound(&self) -> usize { self.peer.len().saturating_add(self.verified.len()) }
+
+    /// How many labels there are.
+    pub fn len(&self) -> usize {
+        let mut len = 0usize;
+        let mut at = Position::start();
+        for _ in 0..self.bound() {
+            let Some((_, next)) = self.next(at) else { break; };
+            len = len.saturating_add(1);
+            at = next;
+        }
+        len
+    }
+
+    pub fn next(&self, at: Position) -> Option<(&'a Label, Position)> {
+        let peer = self.peer.get(at.peer);
+        let verified = self.verified.get(at.verified);
+        let after_peer = Position { peer: at.peer.saturating_add(1), verified: at.verified };
+        let after_verified = Position { peer: at.peer, verified: at.verified.saturating_add(1) };
+        match (peer, verified) {
+            (Some(one), Some(two)) => {
+                if one.key() < two.key() {
+                    Some((one, after_peer))
+                } else if one.key() == two.key() {
+                    Some((two, Position { peer: after_peer.peer, verified: after_verified.verified }))
+                } else {
+                    Some((two, after_verified))
+                }
+            }
+            (Some(one), None) => Some((one, after_peer)),
+            (None, Some(two)) => Some((two, after_verified)),
+            (None, None) => None,
+        }
+    }
+
+    /// Compare two sets of peer labels under the same verified metadata.
+    pub fn same_peer(&self, peer: &[Label]) -> bool {
+        let other = Stamped { peer, verified: self.verified };
+        let mut left = Position::start();
+        let mut right = left;
+        for _ in 0..self.bound() {
+            let Some((a, next_left)) = self.next(left) else { break; };
+            let Some((b, next_right)) = other.next(right) else { return false; };
+            if a.key() != b.key() || a.value() != b.value() { return false; }
+            left = next_left;
+            right = next_right;
+        }
+        other.next(right).is_none()
+    }
+}

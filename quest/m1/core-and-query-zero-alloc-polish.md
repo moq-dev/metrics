@@ -22,7 +22,6 @@ Non-goals: changing wire/track byte formats, inventing artificial lookup tables 
 
 ## Related
 
-- [Reshape metrics_ring with pooled overflow, string interning, unified histograms, and O(1) live hooks](/quest/m1/ring-reshape-and-live-hooks.md) - benefits from `ScopeSelector::matches_scope` and `DataQuality` helpers
 - [Incremental materialized views for 1-second live tracks (metrics_live)](/quest/m1/incremental-views.md) - benefits from `ScopeSelector::matches_scope`, `DataQuality`, and `no_more` on `metrics_query` matchers
 
 ## Hosts

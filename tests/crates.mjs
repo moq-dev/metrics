@@ -5,7 +5,7 @@ import { globSync, readFileSync } from "node:fs";
 // Crates that touch the OS declare syscalls with calls_named instead of defaulting to no_more.
 const OS_FACING = [];
 // Shrink-only: drop a crate in the change that makes it pass. Never add one.
-const WITHOUT_NO_MORE_DEFAULT = ["metrics_query", "metrics_ring"];
+const WITHOUT_NO_MORE_DEFAULT = ["metrics_query"];
 const WITH_MODULE_ALLOWANCES = ["metrics_block", "metrics_compact"];
 
 const INPUTS = [

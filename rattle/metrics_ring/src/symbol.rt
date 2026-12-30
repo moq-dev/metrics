@@ -1,0 +1,214 @@
+//! The text of every series name, label key and label value, once each, in slots that are all allocated by `new`.
+//!
+//! A slot holds up to a power of two bytes, and each size has a free list, so nothing here allocates or fragments after
+//! that. The last class is the floor: one slot for the name of each reserved catch-all, which nothing else can take.
+
+use std::marker::Model;
+use crate::seed::SeededState;
+
+const NONE: u32 = u32::MAX;
+/// The sizes of the shared slots, from 8 bytes to the longest name or label value of the wire.
+const SHARED: usize = 6;
+const CLASSES: usize = SHARED + 1;
+const FLOOR: usize = SHARED;
+/// `metrics_wire`'s `MAX_NAME_BYTES` and `MAX_LABEL_VALUE_BYTES`.
+const FLOOR_BYTES: u32 = 256;
+
+/// A text in the pool. It is counted, so each copy that is kept has to be released.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct Sym(u32);
+
+#[derive(Copy, Clone, Drop)]
+struct Entry {
+    tag: u64,
+    refs: u32,
+    /// The next slot with the same hash head, or the next free one.
+    chain: u32,
+    at: u32,
+    len: u32,
+    class: u32,
+}
+
+#[derive(Drop)]
+pub struct SymbolPool {
+    heads: Vec<u32>,
+    entries: Vec<Entry>,
+    text: Vec<u8>,
+    free: [u32; CLASSES],
+    ghost paired: { length heads ≡ length entries },
+}
+
+/// A contract sees every slot, and that each has a hash head.
+impl Model for SymbolPool {
+    ghost Value = { specs.parts.PoolParts types.symbol-Entry };
+    ghost SymbolPool = { λ heads entries text free. record { heads = heads; entries = entries; text = text; free = free } };
+    ghost facts = { λ pool. length pool.heads ≡ length pool.entries };
+}
+
+fn width(class: usize) -> u32 { match class { 0 => 8, 1 => 16, 2 => 32, 3 => 64, 4 => 128, _ => FLOOR_BYTES } }
+
+/// Most names and values are short: three quarters of the slots have up to 32 bytes, and each larger size half as many.
+fn slots(class: usize, shared: u32, floor: u32) -> u32 {
+    match class { 0 | 1 | 2 => shared / 4, 3 => shared / 8, 4 | 5 => shared / 16, _ => floor }
+}
+
+fn totals(shared: u32, floor: u32) -> Option<(u32, u32)> {
+    let mut count = 0u32;
+    let mut bytes = 0u32;
+    for class in 0..CLASSES {
+        let of = slots(class, shared, floor);
+        count = count.checked_add(of)?;
+        bytes = bytes.checked_add(of.checked_mul(width(class))?)?;
+    }
+    if count == 0 || count == NONE { None } else { Some((count, bytes)) }
+}
+
+/// Links the slot before this one in the hash chain that starts here to the one after it.
+fn relink(entries: &mut [Entry], start: u32, index: u32, next: u32) {
+    let mut at = start;
+    for _ in 0..entries.len() {
+        let Some(entry) = entries.get_mut(at as usize) else { return; };
+        if entry.chain == index { entry.chain = next; return; }
+        at = entry.chain;
+    }
+}
+
+impl SymbolPool {
+    /// What `new` allocates, or nothing if the slots can't be counted.
+    pub fn bytes(shared: u32, floor: u32) -> Option<u64> {
+        let (count, bytes) = totals(shared, floor)?;
+        let entry = (std::mem::size_of::<Entry>() as u64).saturating_add(4);
+        Some((count as u64).saturating_mul(entry).saturating_add(bytes as u64))
+    }
+
+    pub fn new(shared: u32, floor: u32) -> Option<SymbolPool> {
+        let (count, bytes) = totals(shared, floor)?;
+        let mut heads = Vec::new();
+        heads.try_reserve_exact(count as usize).ok()?;
+        for _ in 0..count { heads.try_push(NONE).ok()?; }
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(count as usize).ok()?;
+        let mut free = [NONE; CLASSES];
+        let mut at = 0u32;
+        let mut index = 0u32;
+        for class in 0..CLASSES {
+            let of = slots(class, shared, floor);
+            if of > 0 { if let Some(first) = free.get_mut(class) { *first = index; } }
+            for left in 0..of {
+                let is_last = left.saturating_add(1) == of;
+                index = index.saturating_add(1);
+                let chain = if is_last { NONE } else { index };
+                entries.try_push(Entry { tag: 0, refs: 0, chain, at, len: 0, class: class as u32 }).ok()?;
+                at = at.saturating_add(width(class));
+            }
+        }
+        let mut text = Vec::new();
+        text.try_reserve_exact(bytes as usize).ok()?;
+        text.try_resize(bytes as usize, 0u8).ok()?;
+        if heads.len() != entries.len() { return None; }
+        Some(SymbolPool { heads, entries, text, free })
+    }
+
+    fn slice(&self, entry: &Entry) -> Option<&[u8]> {
+        let start = entry.at as usize;
+        self.text.get(start..start.checked_add(entry.len as usize)?)
+    }
+
+    pub fn text(&self, sym: Sym) -> Option<&str> { std::str::from_utf8(self.slice(self.entries.get(sym.0 as usize)?)?).ok() }
+
+    pub fn is(&self, sym: Sym, text: &str) -> bool {
+        let Some(entry) = self.entries.get(sym.0 as usize) else { return false; };
+        match self.slice(entry) { Some(bytes) => bytes == text.as_bytes(), None => false }
+    }
+
+    fn head(&self, tag: u64) -> usize { tag.checked_rem(self.heads.len() as u64).unwrap_or(0) as usize }
+
+    fn find(&self, tag: u64, text: &str) -> Option<u32> {
+        let mut at = *self.heads.get(self.head(tag))?;
+        for _ in 0..self.entries.len() {
+            let entry = self.entries.get(at as usize)?;
+            if entry.tag == tag && self.is(Sym(at), text) { return Some(at); }
+            at = entry.chain;
+        }
+        None
+    }
+
+    /// Takes a free slot of this class and copies the text to it. The slot has one reference and no hash chain.
+    fn fill(&mut self, class: usize, text: &str) -> Option<u32> {
+        let index = *self.free.get(class)?;
+        let len = u32::try_from(text.len()).ok()?;
+        let entry = self.entries.get_mut(index as usize)?;
+        let start = entry.at as usize;
+        let place = self.text.get_mut(start..start.checked_add(text.len())?)?;
+        for (to, from) in place.iter_mut().zip(text.as_bytes().iter()) { *to = *from; }
+        entry.len = len;
+        entry.refs = 1;
+        let next = entry.chain;
+        entry.chain = NONE;
+        if let Some(first) = self.free.get_mut(class) { *first = next; }
+        Some(index)
+    }
+
+    /// The symbol of a text, with one more reference. `None` if no slot that is large enough is free.
+    pub fn intern(&mut self, seeds: &SeededState, text: &str) -> Option<Sym> {
+        let tag = seeds.symbol(text);
+        if let Some(index) = self.find(tag, text) {
+            let entry = self.entries.get_mut(index as usize)?;
+            entry.refs = entry.refs.checked_add(1)?;
+            return Some(Sym(index));
+        }
+        for class in 0..SHARED {
+            if text.len() > width(class) as usize { continue; }
+            let Some(index) = self.fill(class, text) else { continue; };
+            let head = self.head(tag);
+            let chain = self.heads.get(head).copied().unwrap_or(NONE);
+            if let Some(entry) = self.entries.get_mut(index as usize) { entry.tag = tag; entry.chain = chain; }
+            if let Some(first) = self.heads.get_mut(head) { *first = index; }
+            return Some(Sym(index));
+        }
+        None
+    }
+
+    /// Gives up a reference to a text that has one.
+    pub fn release_text(&mut self, seeds: &SeededState, text: &str) {
+        if let Some(index) = self.find(seeds.symbol(text), text) { self.release(Sym(index)); }
+    }
+
+    /// Whether giving up this reference frees a slot for a text of this length.
+    pub fn would_free(&self, sym: Sym, len: usize) -> bool {
+        match self.entries.get(sym.0 as usize) {
+            Some(entry) => entry.refs == 1 && (entry.class as usize) < SHARED && len <= width(entry.class as usize) as usize,
+            None => false,
+        }
+    }
+
+    /// A name in a slot of the floor. It is never shared, so whoever has the slot is the one that reserved it.
+    pub fn intern_floor(&mut self, text: &str) -> Option<Sym> {
+        if text.len() > FLOOR_BYTES as usize { return None; }
+        Some(Sym(self.fill(FLOOR, text)?))
+    }
+
+    /// Gives up one reference. The slot is free after the last.
+    pub fn release(&mut self, sym: Sym) {
+        let Some(entry) = self.entries.get_mut(sym.0 as usize) else { return; };
+        if entry.refs == 0 { return; }
+        entry.refs = entry.refs.saturating_sub(1);
+        if entry.refs > 0 { return; }
+        let Entry { tag, chain, class, .. } = *entry;
+        let class = class as usize;
+        if class != FLOOR { self.unchain(tag, sym.0, chain); }
+        let next = self.free.get(class).copied().unwrap_or(NONE);
+        if let Some(entry) = self.entries.get_mut(sym.0 as usize) { entry.chain = next; entry.len = 0; }
+        if let Some(first) = self.free.get_mut(class) { *first = sym.0; }
+    }
+
+    fn unchain(&mut self, tag: u64, index: u32, chain: u32) {
+        let head = self.head(tag);
+        let at = self.heads.get(head).copied().unwrap_or(NONE);
+        if at == index {
+            if let Some(first) = self.heads.get_mut(head) { *first = chain; }
+            return;
+        }
+        relink(&mut self.entries, at, index, chain);
+    }
+}

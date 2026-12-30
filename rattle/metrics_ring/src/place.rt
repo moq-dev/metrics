@@ -1,0 +1,532 @@
+//! Where a sample goes: its own series, or if a limit has no room, an overflow series that adds it up with others.
+
+use metrics_core::scope::MAX_SCOPE_PARTS;
+use metrics_sketch::ExpHistogram;
+use crate::error::Refusal;
+use crate::identity::{fold_widest, has_folded, Identity, LabelValue, OverflowClass, Position, SeriesClass, Stamped, StoredLabel};
+use crate::journal::{Journal, Op};
+use crate::limits::{Budget, DETAIL_TEXT_BYTES};
+use crate::prefix::{kept_bytes, later, segment_end, text_bytes, Prefix, PrefixSlot};
+use crate::ring::Ring;
+use crate::series::{first_capacity, ring_bytes, ExactSeries, OverflowSeries, Point, Series, SeriesId};
+use crate::slab::Slot;
+use crate::table::HotRing;
+
+/// How many of the longest unused series a new one looks at for one that has ended, if there is no free slot.
+const RECLAIM_SCAN: u32 = 64;
+
+/// Where the search for an ended series goes on, and how many more it looks at.
+#[derive(Copy, Clone, Drop)]
+struct Scan {
+    at: Option<Slot<ExactSeries>>,
+    left: u32,
+}
+
+/// How many eighths of the pool, and of what one prefix may have of it, the overflow series of each step may fill.
+/// Half is left for verified labels, whose values a peer can't make up.
+const WHOLE_SHARE: u32 = 2;
+/// Whole label sets can't take the slots of those that are without their widest key.
+const BUDGETED_SHARE: u32 = 3;
+const WIDEST_SHARE: u32 = 4;
+const VERIFIED_SHARE: u32 = 8;
+
+fn eighths(limit: u32, share: u32) -> u64 { (limit as u64).saturating_mul(share as u64) / 8 }
+
+/// Why the budget has no room for these bytes.
+fn full(budget: &Budget, bytes: u64) -> Refusal { if budget.could_hold(bytes) { Refusal::Memory } else { Refusal::TooLarge } }
+
+/// Why a sample can't have a series of its own, or whether that is a matter of memory, for which the whole batch waits.
+fn unless_allocation<T: Drop>(made: Result<T, Refusal>) -> Result<Option<T>, Refusal> {
+    match made { Ok(made) => Ok(Some(made)), Err(Refusal::Allocation) => Err(Refusal::Allocation), Err(_) => Ok(None) }
+}
+
+/// The longest prefix of a scope that is here. It stays held until `release`.
+#[derive(Copy, Clone, Drop)]
+pub struct Reached {
+    pub node: PrefixSlot,
+    /// Why that isn't the whole scope.
+    pub refusal: Option<Refusal>,
+}
+
+impl HotRing {
+    pub(crate) fn ring_tag(&self) -> u32 { (self.ring_epoch & 0xffff_ffff) as u32 }
+
+    pub(crate) fn series_of(&self, id: SeriesId) -> Option<&Series> {
+        match id { SeriesId::Exact(at) => self.exact.get(at), SeriesId::Overflow(at) => self.overflow.get(at) }
+    }
+
+    pub(crate) fn series_mut(&mut self, id: SeriesId) -> Option<&mut Series> {
+        match id { SeriesId::Exact(at) => self.exact.get_mut(at), SeriesId::Overflow(at) => self.overflow.get_mut(at) }
+    }
+
+    pub(crate) fn tag(&self, id: SeriesId) -> u64 {
+        match id { SeriesId::Exact(at) => self.exact.tag(at), SeriesId::Overflow(at) => self.overflow.tag(at) }.unwrap_or(0)
+    }
+
+    fn is_series(&self, series: &Series, identity: &Identity<'_>) -> bool {
+        if series.kind != identity.kind || series.class != identity.class || !self.symbols.is(series.name, identity.name) { return false; }
+        let Some(prefix) = self.prefixes.get(series.node) else { return false; };
+        prefix.scope.as_str() == identity.scope && identity.matches(&self.symbols, &series.labels)
+    }
+
+    fn find_exact(&self, tag: u64, identity: &Identity<'_>) -> Option<Slot<ExactSeries>> {
+        let mut at = self.exact.first(tag);
+        for _ in 0..self.exact.len() {
+            let index = at?;
+            if self.is_series(self.exact.get(index)?, identity) { return Some(index); }
+            at = self.exact.after(index, tag);
+        }
+        None
+    }
+
+    fn find_overflow(&self, tag: u64, identity: &Identity<'_>) -> Option<Slot<OverflowSeries>> {
+        let mut at = self.overflow.first(tag);
+        for _ in 0..self.overflow.len() {
+            let index = at?;
+            if self.is_series(self.overflow.get(index)?, identity) { return Some(index); }
+            at = self.overflow.after(index, tag);
+        }
+        None
+    }
+
+    fn find_tagged(&self, tag: u64, identity: &Identity<'_>) -> Option<SeriesId> {
+        if identity.class == SeriesClass::Exact { Some(SeriesId::Exact(self.find_exact(tag, identity)?)) }
+        else { Some(SeriesId::Overflow(self.find_overflow(tag, identity)?)) }
+    }
+
+    pub(crate) fn find(&self, identity: &Identity<'_>) -> Option<SeriesId> { self.find_tagged(self.seeds.series(identity), identity) }
+
+    /// The series of a sample, which is made if it isn't here. A new one that is over a limit goes to the overflow of the
+    /// longest prefix that is here, if its samples add up without the state of each stream.
+    pub(crate) fn place(&mut self, log: &mut Journal, identity: &Identity<'_>) -> Result<SeriesId, Refusal> {
+        let tag = self.seeds.series(identity);
+        if let Some(id) = self.find_tagged(tag, identity) { return Ok(id); }
+        let reached = self.reach(identity.scope);
+        let placed = self.place_at(log, reached, tag, identity);
+        self.release(reached.node);
+        placed
+    }
+
+    fn place_at(&mut self, log: &mut Journal, reached: Reached, tag: u64, identity: &Identity<'_>) -> Result<SeriesId, Refusal> {
+        let refusal = match reached.refusal {
+            Some(refusal) => refusal,
+            None => match self.admit(log, reached.node, tag, identity) { Ok(id) => return Ok(id), Err(refusal) => refusal },
+        };
+        if refusal == Refusal::Allocation || !identity.kind.is_delta() { return Err(refusal); }
+        match self.fold(log, reached.node, identity) {
+            // Bytes can become free, so the sample isn't lost for good. Its batch comes again.
+            Err(Refusal::Cardinality) if refusal == Refusal::Memory => Err(Refusal::Memory),
+            folded => folded,
+        }
+    }
+
+    pub(crate) fn reach(&mut self, scope: &str) -> Reached {
+        let mut node = self.root;
+        let mut tag = 0u64;
+        let mut start = 0usize;
+        let mut refusal = Some(Refusal::Cardinality);
+        for _ in 0..MAX_SCOPE_PARTS {
+            let end = segment_end(scope, start);
+            let (Some(segment), Some(text)) = (scope.get(start..end), scope.get(..end)) else { break; };
+            tag = self.seeds.prefix(tag, segment);
+            node = match self.child(tag, node, text) {
+                Some(found) => found,
+                None => match self.add_prefix(tag, node, text) { Ok(made) => made, Err(error) => { refusal = Some(error); break; } },
+            };
+            if end >= scope.len() { refusal = None; break; }
+            start = end.saturating_add(1);
+        }
+        self.hold(node);
+        Reached { node, refusal }
+    }
+
+    /// The longest prefix of the scope that is here already.
+    pub(crate) fn nearest(&self, scope: &str) -> PrefixSlot {
+        let mut node = self.root;
+        let mut tag = 0u64;
+        let mut start = 0usize;
+        for _ in 0..MAX_SCOPE_PARTS {
+            let end = segment_end(scope, start);
+            let (Some(segment), Some(text)) = (scope.get(start..end), scope.get(..end)) else { break; };
+            tag = self.seeds.prefix(tag, segment);
+            let Some(found) = self.child(tag, node, text) else { break; };
+            node = found;
+            if end >= scope.len() { break; }
+            start = end.saturating_add(1);
+        }
+        node
+    }
+
+    fn child(&self, tag: u64, parent: PrefixSlot, text: &str) -> Option<PrefixSlot> {
+        let mut at = self.prefixes.first(tag);
+        for _ in 0..self.prefixes.len() {
+            let index = at?;
+            let prefix = self.prefixes.get(index)?;
+            if prefix.parent == Some(parent) && prefix.scope.as_str() == text { return Some(index); }
+            at = self.prefixes.after(index, tag);
+        }
+        None
+    }
+
+    fn add_prefix(&mut self, tag: u64, parent: PrefixSlot, text: &str) -> Result<PrefixSlot, Refusal> {
+        let limit = if parent == self.root { self.limits.of.max_children_per_prefix.min(self.limits.of.max_tenants) } else { self.limits.of.max_children_per_prefix };
+        if self.prefixes.get(parent).map_or(0, |prefix| prefix.children) >= limit { return Err(Refusal::Cardinality); }
+        let bytes = text_bytes(text);
+        if self.prefixes.is_full() || self.budget.left() < bytes {
+            // The parent may be in use by nothing else yet.
+            self.hold(parent);
+            self.reclaim(self.prefixes.is_full(), bytes);
+            self.let_go(parent);
+        }
+        if self.prefixes.is_full() { return Err(Refusal::Cardinality); }
+        if !self.budget.charge(bytes) { return Err(full(&self.budget, bytes)); }
+        let made = match Prefix::new(Some(parent), text) { Some(prefix) => self.prefixes.insert(tag, prefix), None => None };
+        let Some(made) = made else { self.budget.refund(bytes); return Err(Refusal::Allocation); };
+        let next = match self.prefixes.get_mut(parent) {
+            Some(prefix) => { prefix.children = prefix.children.saturating_add(1); prefix.first_child.replace(made) }
+            None => None,
+        };
+        self.prefixes.join(None, made, next);
+        Ok(made)
+    }
+
+    fn hold(&mut self, node: PrefixSlot) { if let Some(prefix) = self.prefixes.get_mut(node) { prefix.held = prefix.held.saturating_add(1); } }
+    fn let_go(&mut self, node: PrefixSlot) { if let Some(prefix) = self.prefixes.get_mut(node) { prefix.held = prefix.held.saturating_sub(1); } }
+
+    pub(crate) fn release(&mut self, node: PrefixSlot) { self.let_go(node); self.prune(node); }
+
+    /// Frees the prefix, and then each shorter one, as long as nothing uses it. The parent takes over its watermarks.
+    pub(crate) fn prune(&mut self, node: PrefixSlot) {
+        let mut at = node;
+        for _ in 0..MAX_SCOPE_PARTS {
+            if at == self.root { return; }
+            let Some(prefix) = self.prefixes.get(at) else { return; };
+            if !prefix.is_unused() { return; }
+            let (_, next) = self.prefixes.part(at);
+            let Some(prefix) = self.prefixes.remove(at) else { return; };
+            self.budget.refund(prefix.charged());
+            let Some(up) = prefix.parent else { return; };
+            if let Some(parent) = self.prefixes.get_mut(up) {
+                parent.children = parent.children.saturating_sub(1);
+                if parent.first_child == Some(at) { parent.first_child = next; }
+                parent.last_overflow_ms = later(parent.last_overflow_ms, prefix.last_overflow_ms);
+                parent.last_cardinality_drop_ms = later(parent.last_cardinality_drop_ms, prefix.last_cardinality_drop_ms);
+            }
+            at = up;
+        }
+    }
+
+    /// Notes on the nearest prefix that its series aren't complete, because a sample was folded or dropped just now.
+    pub(crate) fn mark_prefix(&mut self, log: &mut Journal, scope: &str, is_folded: bool) -> Result<(), Refusal> {
+        log.reserve(1)?;
+        let node = self.nearest(scope);
+        let now = Some(self.now_ms);
+        let Some(prefix) = self.prefixes.get_mut(node) else { return Ok(()); };
+        log.note(Op::Marks(node, prefix.last_overflow_ms, prefix.last_cardinality_drop_ms));
+        if is_folded { prefix.last_overflow_ms = now; } else { prefix.last_cardinality_drop_ms = now; }
+        Ok(())
+    }
+
+    fn admit(&mut self, log: &mut Journal, node: PrefixSlot, tag: u64, identity: &Identity<'_>) -> Result<SeriesId, Refusal> {
+        let count = self.prefixes.get(node).map_or(0, |prefix| prefix.series);
+        if count >= self.limits.of.max_series_per_scope { return Err(Refusal::Cardinality); }
+        let bytes = self.first_bytes(identity);
+        if self.exact.is_full() || self.budget.left() < bytes { self.reclaim(false, bytes); }
+        if self.exact.is_full() { return Err(Refusal::Cardinality); }
+        match self.make(log, node, tag, identity, false) {
+            // There is a slot for the series, so it is the texts that have none.
+            Err(Refusal::Cardinality) if self.find_room(identity) => self.make(log, node, tag, identity, false),
+            made => made,
+        }
+    }
+
+    /// Makes series that have ended give up their texts until the pool has a slot for each text of the identity at once.
+    /// All texts share one scan, so a refused sample costs no more than one.
+    #[cold]
+    fn find_room(&mut self, identity: &Identity<'_>) -> bool {
+        let mut scan = Scan { at: self.exact.oldest(), left: RECLAIM_SCAN };
+        if !self.secure(identity.name, &mut scan) { return false; }
+        let mut has_all = true;
+        let mut end = Position::start();
+        let mut held = 0usize;
+        for _ in 0..identity.labels.bound() {
+            let Some((label, next)) = identity.labels.next(end) else { break; };
+            if !self.secure(label.key(), &mut scan) { has_all = false; break; }
+            if !self.secure(label.value(), &mut scan) { self.symbols.release_text(&self.seeds, label.key()); has_all = false; break; }
+            end = next;
+            held = held.saturating_add(1);
+        }
+        // Each reference only kept the slot from the later texts. The series takes its own.
+        self.symbols.release_text(&self.seeds, identity.name);
+        let mut at = Position::start();
+        for _ in 0..held {
+            let Some((label, next)) = identity.labels.next(at) else { break; };
+            self.symbols.release_text(&self.seeds, label.key());
+            self.symbols.release_text(&self.seeds, label.value());
+            at = next;
+        }
+        has_all
+    }
+
+    /// Holds a text in the pool, for which the next series of the scan may have to go.
+    fn secure(&mut self, text: &str, scan: &mut Scan) -> bool {
+        for _ in 0..=RECLAIM_SCAN {
+            if self.symbols.intern(&self.seeds, text).is_some() { return true; }
+            let Some(index) = scan.at else { return false; };
+            if scan.left == 0 { return false; }
+            scan.left = scan.left.saturating_sub(1);
+            scan.at = self.exact.newer(index);
+            let is_over = self.exact.get(index).map_or(false, |series| series.state.ended_ms.is_some() && series.batch != self.batch && self.houses(series, text.len()));
+            if is_over { self.evict(SeriesId::Exact(index)); }
+        }
+        false
+    }
+
+    /// Whether a series is the only user of a slot that a text of this length fits in.
+    fn houses(&self, series: &Series, len: usize) -> bool {
+        if self.symbols.would_free(series.name, len) { return true; }
+        for label in &series.labels {
+            if self.symbols.would_free(label.key, len) { return true; }
+            if let LabelValue::Exact(value) = label.value { if self.symbols.would_free(value, len) { return true; } }
+        }
+        false
+    }
+
+    /// What a new series is charged besides its symbols, which are paid for.
+    fn first_bytes(&self, identity: &Identity<'_>) -> u64 {
+        let capacity = first_capacity(&self.limits, identity.class != SeriesClass::Exact);
+        let labels = (identity.labels.len() as u64).saturating_mul(std::mem::size_of::<StoredLabel>() as u64);
+        labels.saturating_add(ring_bytes(capacity, identity.kind.is_histogram()))
+    }
+
+    /// Makes the series of an identity that isn't here. A slot is free, as the caller saw. For the catch-all of a tenant
+    /// the slot, the bytes and the place of the name are reserved.
+    fn make(&mut self, log: &mut Journal, node: PrefixSlot, tag: u64, identity: &Identity<'_>, is_floor: bool) -> Result<SeriesId, Refusal> {
+        log.reserve(1)?;
+        let is_overflow = identity.class != SeriesClass::Exact;
+        let capacity = first_capacity(&self.limits, is_overflow);
+        let has_histograms = identity.kind.is_histogram();
+        let points = Ring::<Point>::housed(capacity).ok_or(Refusal::Allocation)?;
+        let histograms = Ring::<Option<ExpHistogram>>::housed(if has_histograms { capacity } else { 0 }).ok_or(Refusal::Allocation)?;
+        let mut labels = Vec::new();
+        labels.try_reserve_exact(identity.labels.len()).map_err(|_| Refusal::Allocation)?;
+        let bytes = if is_floor { 0 } else { self.first_bytes(identity) };
+        if !self.budget.charge(bytes) { return Err(full(&self.budget, bytes)); }
+        let name = if is_floor { self.symbols.intern_floor(identity.name) } else { self.symbols.intern(&self.seeds, identity.name) };
+        let Some(name) = name else { self.budget.refund(bytes); return Err(Refusal::Cardinality); };
+        let mut series = Series::new(node, identity.class, name, labels, identity.kind, self.now_ms, points, histograms);
+        series.is_floor = is_floor;
+        series.batch = self.batch;
+        series.ring_bytes = if is_floor { 0 } else { ring_bytes(capacity, has_histograms) };
+        series.identity_bytes = bytes.saturating_sub(series.ring_bytes);
+        let made = if self.intern_labels(identity, &mut series.labels) { self.link(node, tag, series) } else { self.forget_symbols(&series); None };
+        let Some(id) = made else { self.budget.refund(bytes); return Err(Refusal::Cardinality); };
+        self.unused = self.unused.saturating_add(1);
+        log.note(Op::Created(id));
+        Ok(id)
+    }
+
+    /// `false` if some text has no slot. What was interned until then is in the labels.
+    fn intern_labels(&mut self, identity: &Identity<'_>, labels: &mut Vec<StoredLabel>) -> bool {
+        let mut at = Position::start();
+        for index in 0..identity.labels.bound() {
+            let Some((label, next)) = identity.labels.next(at) else { break; };
+            let Some(key) = self.symbols.intern(&self.seeds, label.key()) else { return false; };
+            let value = if identity.is_folded(index) { Some(LabelValue::Folded) } else {
+                match self.symbols.intern(&self.seeds, label.value()) { Some(value) => Some(LabelValue::Exact(value)), None => None }
+            };
+            let Some(value) = value else { self.symbols.release(key); return false; };
+            // The room is reserved, so this can't fail.
+            if labels.try_push(StoredLabel { key, value }).is_err() { return false; }
+            at = next;
+        }
+        true
+    }
+
+    fn forget_symbols(&mut self, series: &Series) {
+        self.symbols.release(series.name);
+        for label in &series.labels {
+            self.symbols.release(label.key);
+            if let LabelValue::Exact(value) = label.value { self.symbols.release(value); }
+        }
+    }
+
+    /// Puts a series in its slab and in the list of its prefix. Its symbols are released if no slot is free.
+    fn link(&mut self, node: PrefixSlot, tag: u64, series: Series) -> Option<SeriesId> {
+        if if series.class == SeriesClass::Exact { self.exact.is_full() } else { self.overflow.is_full() } { self.forget_symbols(&series); return None; }
+        let is_floor = series.is_floor;
+        if series.class == SeriesClass::Exact {
+            let at = self.exact.insert(tag, series)?;
+            let next = match self.prefixes.get_mut(node) {
+                Some(prefix) => { prefix.series = prefix.series.saturating_add(1); prefix.first_series.replace(at) }
+                None => None,
+            };
+            self.exact.join(None, at, next);
+            return Some(SeriesId::Exact(at));
+        }
+        let at = self.overflow.insert(tag, series)?;
+        let next = match self.prefixes.get_mut(node) {
+            Some(prefix) => {
+                prefix.overflow = prefix.overflow.saturating_add(1);
+                if is_floor { prefix.floors = prefix.floors.saturating_add(1); } else { prefix.detail = prefix.detail.saturating_add(1); }
+                prefix.first_overflow.replace(at)
+            }
+            None => None,
+        };
+        if !is_floor { self.detail = self.detail.saturating_add(1); }
+        self.overflow.join(None, at, next);
+        Some(SeriesId::Overflow(at))
+    }
+
+    /// The prefix of one segment that this one is at or below. The empty one is its own.
+    fn tenant(&self, node: PrefixSlot) -> PrefixSlot {
+        let mut at = node;
+        for _ in 0..MAX_SCOPE_PARTS {
+            match self.prefixes.get(at) {
+                Some(prefix) => match prefix.parent { Some(parent) if parent != self.root => at = parent, _ => return at },
+                None => return at,
+            }
+        }
+        at
+    }
+
+    /// The overflow series of a Delta sample. Its metric first gets the reserved catch-all of its tenant, so whatever other
+    /// tenants or prefixes take of the pool, a metric that got in once is always counted.
+    ///
+    /// Labels go only as far as they have to: first the values that are over the budget of their key, then those of the
+    /// keys with the most values, then all of the peer's labels, and at last the verified ones too. Each step may use more
+    /// of the pool than the one before, so many label sets can't take the slots of the coarser ones.
+    #[cold]
+    fn fold(&mut self, log: &mut Journal, node: PrefixSlot, identity: &Identity<'_>) -> Result<SeriesId, Refusal> {
+        let tenant = self.tenant(node);
+        let floor = self.floor(log, tenant, identity)?;
+        let detail = SeriesClass::Overflow(OverflowClass::Detail);
+        let catch_all = SeriesClass::Overflow(OverflowClass::CatchAll);
+        if self.remember(log, node, identity)? {
+            let made = match self.prefixes.get_mut(node) {
+                Some(prefix) => prefix.plan(&self.seeds, &identity.labels, self.limits.of.max_label_values),
+                None => Err(Refusal::Cardinality),
+            };
+            let mut plan = made?;
+            let first = if has_folded(&plan) { BUDGETED_SHARE } else { WHOLE_SHARE };
+            if let Some(id) = self.fold_as(log, node, &Identity { class: detail, plan: &plan, ..*identity }, first)? { return Ok(id); }
+            // 1, 2, 4 and so on more keys at a time, since a peer can send 64.
+            let mut step = 1u32;
+            for _ in 0..7 {
+                let mut has_changed = false;
+                for _ in 0..step { if fold_widest(&mut plan) { has_changed = true; } else { break; } }
+                if !has_changed { break; }
+                if let Some(id) = self.fold_as(log, node, &Identity { class: detail, plan: &plan, ..*identity }, WIDEST_SHARE)? { return Ok(id); }
+                step = step.saturating_mul(2);
+            }
+        }
+        let verified = Stamped { peer: &[], verified: identity.labels.verified };
+        if !verified.verified.is_empty() {
+            if let Some(id) = self.fold_as(log, node, &Identity { class: catch_all, labels: verified, plan: &[], ..*identity }, VERIFIED_SHARE)? { return Ok(id); }
+        }
+        if node != tenant {
+            let none = Stamped { peer: &[], verified: &[] };
+            if let Some(id) = self.fold_as(log, node, &Identity { class: catch_all, labels: none, plan: &[], ..*identity }, VERIFIED_SHARE)? { return Ok(id); }
+        }
+        Ok(SeriesId::Overflow(floor))
+    }
+
+    /// Makes sure that the prefix can remember label values. `false` if there are none or no bytes for them.
+    fn remember(&mut self, log: &mut Journal, node: PrefixSlot, identity: &Identity<'_>) -> Result<bool, Refusal> {
+        if identity.labels.peer.is_empty() { return Ok(false); }
+        log.reserve(1)?;
+        let Some(prefix) = self.prefixes.get_mut(node) else { return Ok(false); };
+        let before = prefix.kept_len();
+        if !prefix.has_kept() {
+            if !self.budget.charge(kept_bytes()) { return Ok(false); }
+            if let Err(refusal) = prefix.remember() { self.budget.refund(kept_bytes()); return Err(refusal); }
+        }
+        log.note(Op::Kept(node, before));
+        Ok(true)
+    }
+
+    /// The scope of a sample up to where this prefix of it ends.
+    fn scope_at<'a>(&self, node: PrefixSlot, scope: &'a str) -> &'a str {
+        let len = self.prefixes.get(node).map_or(0, |prefix| prefix.scope.len());
+        scope.get(..len).unwrap_or("")
+    }
+
+    /// The reserved catch-all of a metric, whose tenant has a number of them.
+    fn floor(&mut self, log: &mut Journal, tenant: PrefixSlot, sample: &Identity<'_>) -> Result<Slot<OverflowSeries>, Refusal> {
+        let labels = Stamped { peer: &[], verified: &[] };
+        let class = SeriesClass::Overflow(OverflowClass::CatchAll);
+        let identity = Identity { scope: self.scope_at(tenant, sample.scope), name: sample.name, kind: sample.kind, class, labels, plan: &[] };
+        let tag = self.seeds.series(&identity);
+        if let Some(at) = self.find_overflow(tag, &identity) {
+            log.reserve(1)?;
+            log.note(Op::Used(SeriesId::Overflow(at)));
+            return Ok(at);
+        }
+        let count = self.prefixes.get(tenant).map_or(0, |prefix| prefix.floors);
+        if count >= self.limits.of.max_overflow_names { return Err(Refusal::Cardinality); }
+        match self.make(log, tenant, tag, &identity, true)? { SeriesId::Overflow(at) => Ok(at), SeriesId::Exact(_) => Err(Refusal::Cardinality) }
+    }
+
+    /// Finds the overflow series or makes it, if the prefix and the pool have filled less than this share.
+    fn fold_as(&mut self, log: &mut Journal, node: PrefixSlot, sample: &Identity<'_>, share: u32) -> Result<Option<SeriesId>, Refusal> {
+        let identity = Identity { scope: self.scope_at(node, sample.scope), ..*sample };
+        let tag = self.seeds.series(&identity);
+        if let Some(at) = self.find_overflow(tag, &identity) { return Ok(Some(SeriesId::Overflow(at))); }
+        let count = self.prefixes.get(node).map_or(0, |prefix| prefix.detail);
+        if count as u64 >= eighths(self.limits.of.max_prefix_detail, share) { return Ok(None); }
+        if self.detail as u64 >= eighths(self.limits.of.max_detail_series, share) { return Ok(None); }
+        if identity.text_len() > DETAIL_TEXT_BYTES { return Ok(None); }
+        unless_allocation(self.make(log, node, tag, &identity, false))
+    }
+
+    /// Evicts one of the longest unused series that has ended, if that is enough for the bytes, and for a prefix if one
+    /// is needed. Never one that the current batch changed.
+    fn reclaim(&mut self, needs_prefix: bool, bytes: u64) {
+        let mut at = self.exact.oldest();
+        for _ in 0..RECLAIM_SCAN {
+            let Some(index) = at else { return; };
+            let Some(series) = self.exact.get(index) else { return; };
+            let frees_prefix = match self.prefixes.get(series.node) {
+                Some(prefix) => prefix.held == 0 && prefix.children == 0 && prefix.series == 1 && prefix.overflow == 0 && prefix.events == 0,
+                None => false,
+            };
+            let is_enough = self.budget.left().saturating_add(series.charged()) >= bytes || frees_prefix;
+            let is_over = series.state.ended_ms.is_some() && series.batch != self.batch;
+            if is_over && is_enough && (frees_prefix || !needs_prefix) { self.evict(SeriesId::Exact(index)); return; }
+            at = self.exact.newer(index);
+        }
+    }
+
+    /// Frees a series and its place in the prefix. The caller decides what to remember of it.
+    pub(crate) fn remove(&mut self, id: SeriesId) -> Option<Series> {
+        let series = match id {
+            SeriesId::Exact(at) => {
+                let (_, next) = self.exact.part(at);
+                let series = self.exact.remove(at)?;
+                if let Some(prefix) = self.prefixes.get_mut(series.node) {
+                    prefix.series = prefix.series.saturating_sub(1);
+                    if prefix.first_series == Some(at) { prefix.first_series = next; }
+                }
+                series
+            }
+            SeriesId::Overflow(at) => {
+                let (_, next) = self.overflow.part(at);
+                let series = self.overflow.remove(at)?;
+                if !series.is_floor { self.detail = self.detail.saturating_sub(1); }
+                if let Some(prefix) = self.prefixes.get_mut(series.node) {
+                    prefix.overflow = prefix.overflow.saturating_sub(1);
+                    if series.is_floor { prefix.floors = prefix.floors.saturating_sub(1); } else { prefix.detail = prefix.detail.saturating_sub(1); }
+                    if prefix.first_overflow == Some(at) { prefix.first_overflow = next; }
+                    // The empty prefix always stays, so nothing else would free what it remembers.
+                    if prefix.overflow == 0 && prefix.forget(0) { self.budget.refund(kept_bytes()); }
+                }
+                series
+            }
+        };
+        if !series.state.is_used { self.unused = self.unused.saturating_sub(1); }
+        self.budget.refund(series.charged());
+        self.forget_symbols(&series);
+        self.prune(series.node);
+        Some(series)
+    }
+}

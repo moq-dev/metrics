@@ -1,51 +1,26 @@
 //! The owner of every series, prefix, emitter and event, and the one way in: a whole batch of an authenticated emitter.
 
+use std::marker::Model;
 use metrics_wire::batch::Batch;
-use metrics_wire::model::{Event, Label, Labels, SeriesGroup, SamplePoint, SamplePointValue, MAX_BATCH_SAMPLES, MAX_SCOPE_PARTS};
-use crate::emitter::{BatchStatus, Emitter};
-use crate::limits::{count, Budget, Limits, Stats, DETAIL_IDENTITY_BYTES};
-use crate::prefix::{build, build_folded, build_verified, fold_widest, has_folded, own, segment_end, stamped_bytes, text_bytes, Prefix};
-use crate::seed::{SeededState, Stamped};
-use crate::series::{first_capacity, ring_bytes, Refusal, Series, Store, StreamKind};
-use crate::slab::Slab;
+use metrics_wire::model::{CounterValue, Event, Label, SamplePoint, SamplePointValue, SeriesGroup, MAX_BATCH_SAMPLES};
+use crate::delta::{Deltas, IngestDelta};
+use crate::emitter::{Emitter, Known};
+use crate::error::{BackpressureReason, Refusal, RingError, RingInitError};
+use crate::identity::{Identity, SeriesClass, Stamped};
+use crate::journal::{Journal, Op};
+use crate::key::{CollectorTime, SeriesKey};
+use crate::limits::{count, Budget, Limits, Stats};
+use crate::prefix::{Prefix, PrefixSlot, Scopes, StoredEvents};
+use crate::seed::{HashSeed, SeededState};
+use crate::series::{ExactSeries, OverflowSeries, Series, SeriesId, Store, StreamKind};
+use crate::slab::{Slab, Slot};
+use crate::source::{CommitSummary, IngestOutcome, Source};
+use crate::symbol::SymbolPool;
 
-/// How many of the longest unused series a new one looks at for one that has ended, if there is no free slot.
-const RECLAIM_SCAN: u32 = 64;
-
-/// How many eighths of the pool, and of what one prefix may have of it, the overflow series of each step may fill.
-/// Half is left for verified labels, whose values a peer can't make up.
-const WHOLE_SHARE: u32 = 2;
-/// Whole label sets can't take the slots of those that are without their widest key.
-const BUDGETED_SHARE: u32 = 3;
-const WIDEST_SHARE: u32 = 4;
-const VERIFIED_SHARE: u32 = 8;
-
-fn eighths(limit: u32, share: u32) -> u64 { (limit as u64).saturating_mul(share as u64) / 8 }
-
-/// Who sent a batch, as the collector or relay authenticated it. Nothing here comes from the frame.
-#[derive(Drop)]
-pub struct Source {
-    pub(crate) emitter_id: u64,
-    pub(crate) metadata: Labels,
-}
-
-impl Source {
-    /// The metadata, such as the node and region, replaces the peer's labels of the same keys.
-    pub fn new(emitter_id: u64, metadata: Labels) -> Source { Source { emitter_id, metadata } }
-}
-
-/// What became of the samples and events of one batch.
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
-pub struct IngestReport {
-    pub status: BatchStatus,
-    pub stored: u32,
-    /// Delta samples that an overflow series counted.
-    pub folded: u32,
-    pub dropped: u32,
-    pub events_stored: u32,
-    /// Duplicates, and those that no limit had room for.
-    pub events_dropped: u32,
-}
+pub struct Emitters;
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct Tombstones;
 
 /// A series that went after a cumulative stream was counted. If the stream comes back, its lifetime isn't new.
 #[derive(Copy, Clone, Drop)]
@@ -55,71 +30,86 @@ struct Tombstone {
 
 #[derive(Drop)]
 pub struct StoredEvent {
-    pub node: u32,
+    pub node: PrefixSlot,
     pub emitter_id: u64,
     pub run_id: u128,
     pub cursor: u64,
     pub seen_ms: u64,
-    /// The next event of the same prefix.
-    pub next: Option<u32>,
     pub bytes: u64,
     pub event: Event,
 }
 
-#[derive(Copy, Clone, Eq, PartialEq, Drop)]
-enum Outcome { Stored, Folded, Dropped }
-
-impl IngestReport {
-    fn record(&mut self, outcome: Outcome) {
-        match outcome {
-            Outcome::Stored => self.stored = self.stored.saturating_add(1),
-            Outcome::Folded => self.folded = self.folded.saturating_add(1),
-            Outcome::Dropped => self.dropped = self.dropped.saturating_add(1),
-        }
-    }
+/// What evictions took. They stand even if the batch that needed the room is refused.
+#[derive(Copy, Clone, Drop)]
+pub struct Evicted {
+    pub series: u64,
+    pub points: u64,
+    pub unflushed_points: u64,
 }
 
 #[derive(Drop)]
 pub struct HotRing {
     pub(crate) limits: Limits,
     pub(crate) seeds: SeededState,
+    pub(crate) ring_epoch: u128,
     pub(crate) budget: Budget,
     pub(crate) stats: Stats,
-    pub(crate) series: Slab<Series>,
-    /// Series that don't overflow.
-    pub(crate) exact: u32,
-    /// Overflow series that aren't catch-alls. The slots beyond both limits are reserved for the catch-alls.
-    detail: u32,
-    pub(crate) prefixes: Slab<Prefix>,
-    pub(crate) root: u32,
-    pub(crate) events: Slab<StoredEvent>,
-    emitters: Slab<Emitter>,
-    tombstones: Slab<Tombstone>,
+    pub(crate) evicted: Evicted,
+    pub(crate) symbols: SymbolPool,
+    pub(crate) exact: Slab<ExactSeries, Series>,
+    /// Reserved catch-alls and the pool for label detail. Each part is counted, so neither takes the other's slots.
+    pub(crate) overflow: Slab<OverflowSeries, Series>,
+    /// Overflow series that take slots of the pool.
+    pub(crate) detail: u32,
+    /// Series that never had a sample. Readers don't see them.
+    pub(crate) unused: u32,
+    pub(crate) prefixes: Slab<Scopes, Prefix>,
+    pub(crate) root: PrefixSlot,
+    pub(crate) events: Slab<StoredEvents, StoredEvent>,
+    pub(crate) deltas: Deltas,
+    emitters: Slab<Emitters, Emitter>,
+    tombstones: Slab<Tombstones, Tombstone>,
     /// The latest time in a tombstone that had to go. A stream that started before may be one that was counted.
     forgotten_ms: Option<u64>,
+    /// Grows with each batch, so that a series says whether the current one changed it.
+    pub(crate) batch: u64,
     pub(crate) now_ms: u64,
     pub(crate) cursor: u64,
     pub(crate) sealed: u64,
     pub(crate) flushed: u64,
+    ghost named: { 0 < ring_epoch },
+    ghost ordered: { (flushed ≤ sealed) × (sealed < cursor) },
 }
 
-/// The heap of an event, whose fields are pushed one by one.
-fn event_bytes(event: &Event, labels: &Stamped<'_>) -> u64 {
-    let slots = if event.fields().is_empty() { 0 } else { (event.fields().len() as u64).saturating_mul(2).max(4) };
-    let mut total = stamped_bytes(labels)
-        .saturating_add(text_bytes(event.scope().as_str()))
-        .saturating_add(text_bytes(event.kind()))
-        .saturating_add(slots.saturating_mul(std::mem::size_of::<metrics_wire::model::Field>() as u64));
-    for field in event.fields() {
-        total = total.saturating_add(text_bytes(field.key())).saturating_add(text_bytes(field.value()));
-    }
-    total
+/// A contract sees every table, and that what is flushed is sealed, and what is sealed was stored.
+impl Model for HotRing {
+    ghost Value = {
+        specs.parts.State types.limits-Limits types.seed-SeededState types.limits-Budget types.limits-Stats types.table-Evicted
+            (specs.parts.PoolParts types.symbol-Entry) (specs.parts.SlabParts (types.slab-Entry (types.series-Series specs.parts.RingParts))) (specs.parts.SlabParts (types.slab-Entry (types.series-Series specs.parts.RingParts))) (specs.parts.SlabParts (types.slab-Entry types.prefix-Prefix))
+            (types.slab-Slot Unit) (specs.parts.SlabParts (types.slab-Entry types.table-StoredEvent)) (types.delta-Deltas specs.parts.RingParts)
+            (specs.parts.SlabParts (types.slab-Entry types.emitter-Emitter)) (specs.parts.SlabParts (types.slab-Entry types.table-Tombstone))
+    };
+    ghost HotRing = {
+        λ limits seeds ring_epoch budget stats evicted symbols exact overflow detail unused prefixes root events deltas emitters tombstones forgotten_ms batch now_ms cursor sealed flushed.
+        record { limits = limits; seeds = seeds; ring_epoch = ring_epoch; budget = budget; stats = stats; evicted = evicted; symbols = symbols; exact = exact; overflow = overflow; detail = detail; unused = unused; prefixes = prefixes; root = root; events = events; deltas = deltas; emitters = emitters; tombstones = tombstones; forgotten_ms = forgotten_ms; batch = batch; now_ms = now_ms; cursor = cursor; sealed = sealed; flushed = flushed }
+    };
+    ghost facts = { λ ring. (0 < ring.ring_epoch) × (ring.flushed ≤ ring.sealed) × (ring.sealed < ring.cursor) };
 }
 
-fn copy_event(event: &Event, labels: &Stamped<'_>) -> Option<Event> {
-    let mut out = Event::new_internal(event.seq(), event.timestamp_ms(), event.scope().as_str(), event.kind(), build(labels)?).ok()?;
-    for field in event.fields() { out.push_field(field.key(), field.value()).ok()?; }
-    Some(out)
+/// What a point does to its series.
+#[derive(Copy, Clone, Drop)]
+enum Change {
+    /// `is_new` says that no earlier part of a cumulative stream was ever counted here.
+    Sample { kind: StreamKind, is_new: bool },
+    End,
+}
+
+/// Where a sample began, to go back to if it is refused.
+#[derive(Copy, Clone, Drop)]
+struct Mark {
+    ops: usize,
+    stats: Stats,
+    cursor: u64,
 }
 
 /// The same ring series can span several wire groups, for example when a start
@@ -140,7 +130,7 @@ fn link_groups(seeds: &SeededState, verified: &[Label], groups: &[SeriesGroup], 
         // Merge all groups with the same metadata in timestamp order. The
         // apply path still keeps distinct typed ring series, while an untyped
         // end marker must sit between a stream's earlier and later points.
-        let tag = seeds.series(group.scope().as_str(), None, group.name(), &labels);
+        let tag = seeds.group(group.scope().as_str(), group.name(), &labels);
         let mut bucket = (tag % BUCKETS as u64) as usize;
         // At most one occupied slot per preceding group.
         for _ in 0..i {
@@ -157,7 +147,7 @@ fn link_groups(seeds: &SeededState, verified: &[Label], groups: &[SeriesGroup], 
 
 /// Fill each wire slot from the earliest pending head of that series only.
 /// Chains run newest group first, so an earlier group wins a timestamp tie.
-fn take_point<'a>(groups: &'a [SeriesGroup], heads: &[u16], cursors: &mut [Cursor], slot: usize) -> Option<(&'a SeriesGroup, SamplePoint<'a>)> {
+fn take_point(groups: &[SeriesGroup], heads: &[u16], cursors: &mut [Cursor], slot: usize) -> Option<(usize, usize)> {
     let mut index = *heads.get(cursors.get(slot)?.bucket as usize)?;
     let mut best = EMPTY;
     let mut time = u64::MAX;
@@ -170,215 +160,494 @@ fn take_point<'a>(groups: &'a [SeriesGroup], heads: &[u16], cursors: &mut [Curso
         }
         index = cursor.previous;
     }
-    let group = groups.get(best as usize)?;
     let cursor = cursors.get_mut(best as usize)?;
-    let point = group.points().get(cursor.point as usize)?;
+    let point = cursor.point as usize;
     cursor.point = cursor.point.saturating_add(1);
-    Some((group, point))
+    Some((best as usize, point))
+}
+
+/// The bytes that the Delta histograms of a batch need at most. All else that a Delta sample needs is reserved.
+fn delta_heap(batch: &Batch) -> u64 {
+    let mut total = 0u64;
+    for group in batch.groups() {
+        if !group.kind().is_delta() { continue; }
+        for index in 0..group.points().len() {
+            if let Some(point) = group.points().get(index) {
+                if let Some(histogram) = point.histogram() { total = total.saturating_add(crate::adapter::heap_bytes(histogram)); }
+            }
+        }
+    }
+    total
 }
 
 impl HotRing {
-    /// Allocates every table at once. Both keys have to be random and stay in this process. `None` says that there is no
-    /// memory, or that `max_bytes` has no room for the tables that the other limits ask for.
-    pub fn new(limits: Limits, key0: u64, key1: u64) -> Option<HotRing> {
-        let slots = limits.series_slots()?;
-        let mut budget = Budget::new(limits.max_bytes);
-        let tables = Slab::<Series>::bytes(slots)
-            .saturating_add(Slab::<Prefix>::bytes(limits.max_prefixes))
-            .saturating_add(Slab::<StoredEvent>::bytes(limits.max_events))
-            .saturating_add(Slab::<Emitter>::bytes(limits.max_emitters))
-            .saturating_add(Slab::<Tombstone>::bytes(limits.max_series))
-            .saturating_add(Prefix::bytes("", &limits));
-        if !budget.charge(tables) { return None; }
-        let mut prefixes = Slab::new(limits.max_prefixes)?;
-        budget.keep_headroom();
+    /// Allocates every table at once. The seed has to be fresh for each start of the process, since `ring_epoch` and
+    /// every hash come from it. `initial_time` is the first time that the collector's clock is trusted at.
+    pub fn new(limits: Limits, seed: HashSeed, initial_time: CollectorTime) -> Result<HotRing, RingInitError> {
+        let of = limits.of;
+        let symbols = SymbolPool::bytes(of.max_symbols, limits.floors).ok_or(RingInitError::AllocationFailed)?;
+        let required_bytes = Slab::<ExactSeries, Series>::bytes(of.max_series)
+            .saturating_add(Slab::<OverflowSeries, Series>::bytes(limits.overflow_slots()))
+            .saturating_add(limits.floor_bytes())
+            .saturating_add(symbols)
+            .saturating_add(Slab::<Scopes, Prefix>::bytes(of.max_prefixes))
+            .saturating_add(Slab::<StoredEvents, StoredEvent>::bytes(of.max_events))
+            .saturating_add(Slab::<Emitters, Emitter>::bytes(of.max_emitters))
+            .saturating_add(Slab::<Tombstones, Tombstone>::bytes(of.max_series))
+            .saturating_add(Deltas::bytes(of.max_deltas));
+        let mut budget = Budget::new(of.max_bytes);
+        if !budget.charge(required_bytes) { return Err(RingInitError::InsufficientMemoryBudget { required_bytes, max_bytes: of.max_bytes }); }
+        budget.settle();
+        HotRing::allocate(limits, seed, initial_time, budget).ok_or(RingInitError::AllocationFailed)
+    }
+
+    fn allocate(limits: Limits, seed: HashSeed, initial_time: CollectorTime, budget: Budget) -> Option<HotRing> {
+        let of = limits.of;
+        let seeds = SeededState::new(seed);
+        let mut prefixes = Slab::new(of.max_prefixes)?;
         let root = prefixes.insert(0, Prefix::new(None, "")?)?;
         Some(HotRing {
             limits,
-            seeds: SeededState::new(key0, key1),
+            seeds,
+            ring_epoch: seeds.epoch(initial_time.unix_ms()),
             budget,
             stats: Stats::new(),
-            series: Slab::new(slots)?,
-            exact: 0,
+            evicted: Evicted { series: 0, points: 0, unflushed_points: 0 },
+            symbols: SymbolPool::new(of.max_symbols, limits.floors)?,
+            exact: Slab::new(of.max_series)?,
+            overflow: Slab::new(limits.overflow_slots())?,
             detail: 0,
+            unused: 0,
             prefixes,
             root,
-            events: Slab::new(limits.max_events)?,
-            emitters: Slab::new(limits.max_emitters)?,
-            tombstones: Slab::new(limits.max_series)?,
+            events: Slab::new(of.max_events)?,
+            deltas: Deltas::new(of.max_deltas)?,
+            emitters: Slab::new(of.max_emitters)?,
+            tombstones: Slab::new(of.max_series)?,
             forgotten_ms: None,
-            now_ms: 0,
+            batch: 0,
+            now_ms: initial_time.unix_ms(),
             cursor: 1,
             sealed: 0,
             flushed: 0,
         })
     }
 
-    /// Applies a batch once. `now_ms` is the time of the collector, which never goes back.
+    /// Applies all of a batch once, or nothing of it. An earlier time than the last one counts as that.
     ///
-    /// The batch is known before any of its values counts, so a retry of any part of it changes nothing.
-    pub fn ingest(&mut self, now_ms: u64, source: &Source, batch: &Batch) -> IngestReport {
-        self.sweep(now_ms);
-        let status = self.accept(source.emitter_id, batch.run_id(), batch.batch_id());
-        let mut report = IngestReport { status, stored: 0, folded: 0, dropped: 0, events_stored: 0, events_dropped: 0 };
-        match status {
-            BatchStatus::Applied => (),
-            BatchStatus::Duplicate => { count(&mut self.stats.duplicate_batches); return report; }
-            BatchStatus::Stale => { count(&mut self.stats.stale_batches); return report; }
-            BatchStatus::Refused => { count(&mut self.stats.refused_batches); return report; }
+    /// Only `Committed` remembers the batch, so what is refused can come again. A batch that writes anywhere outside of
+    /// the source's grant or role is refused before anything else is looked at.
+    pub fn ingest(&mut self, now: CollectorTime, source: &Source, batch: &Batch) -> IngestOutcome
+        ensures contained {
+            (summary : types.source-CommitSummary) → result ≡ types.source-IngestOutcome.Committed summary
+            → specs.PermittedBatch source.now.grant source.now.role batch.now.groups batch.now.events
         }
-        let groups = batch.groups();
-        let verified = source.metadata.pairs();
-        if let [group] = groups {
-            for index in 0..group.points().len() {
-                if let Some(point) = group.points().get(index) { report.record(self.apply(verified, group, point)); }
-            }
-        } else if !groups.is_empty() {
-            self.merge(verified, groups, &mut report);
+        ensures unauthorized {
+            result ≡ types.source-IngestOutcome.Unauthorized
+            → self.new ≡ record self.old { stats = self.new.stats }
         }
-        for event in batch.events() {
-            if self.store_event(source, batch.run_id(), event) {
-                report.events_stored = report.events_stored.saturating_add(1);
-            } else {
-                report.events_dropped = report.events_dropped.saturating_add(1);
-            }
+    {
+        if !source.allows_batch(batch) {
+            count(&mut self.stats.unauthorized_batches);
+            return IngestOutcome::Unauthorized;
         }
-        report
-    }
-
-    fn merge(&mut self, verified: &[Label], groups: &[SeriesGroup], report: &mut IngestReport) {
-        let mut heads = [EMPTY; BUCKETS];
-        let mut cursors = [Cursor { bucket: 0, previous: EMPTY, point: 0 }; MAX_BATCH_SAMPLES];
-        let linked = link_groups(&self.seeds, verified, groups, &mut heads, &mut cursors).is_some();
-        for (slot, group) in groups.iter().enumerate() {
-            for _ in 0..group.points().len() {
-                let next = if linked { take_point(groups, &heads, &mut cursors, slot) } else { None };
-                match next {
-                    Some((group, point)) => report.record(self.apply(verified, group, point)),
-                    None => { count(&mut self.stats.range_dropped); report.record(Outcome::Dropped); }
-                }
+        if self.has_jumped(now) {
+            count(&mut self.stats.clock_jumps);
+            return IngestOutcome::ClockJump { current_ms: self.now_ms, received_ms: now.unix_ms() };
+        }
+        self.expire(now);
+        match self.knows(source.emitter_id, batch) {
+            Known::Duplicate => {
+                count(&mut self.stats.duplicate_batches);
+                self.meet(source.emitter_id);
+                return IngestOutcome::Duplicate;
             }
+            Known::Stale => {
+                count(&mut self.stats.stale_batches);
+                self.meet(source.emitter_id);
+                return IngestOutcome::Stale;
+            }
+            Known::New => (),
+        }
+        match self.apply_batch(source, batch) {
+            Ok(summary) => IngestOutcome::Committed(summary),
+            Err(reason) => { count(&mut self.stats.backpressure_batches); IngestOutcome::Backpressure(reason) }
         }
     }
 
-    /// Evicts the series, emitters and events that are past their time. Each call takes time only for what goes.
-    pub fn sweep(&mut self, now_ms: u64) {
-        self.now_ms = self.now_ms.max(now_ms);
-        for _ in 0..self.series.len() {
-            let Some(oldest) = self.series.oldest() else { break; };
-            let Some(series) = self.series.get(oldest) else { break; };
+    /// What is already known to keep a batch from being applied, for a caller that has to log it first. Nothing changes.
+    ///
+    /// `Ok` is no promise. Without memory `ingest` can still refuse, as it can if other samples of the batch take the
+    /// bytes. A refusal for bytes is on the safe side: a series could still make room by giving up its own points.
+    pub fn can_admit(&self, now: CollectorTime, source: &Source, batch: &Batch) -> Result<(), IngestOutcome> {
+        self.check(now, source, batch)?;
+        match self.knows(source.emitter_id, batch) {
+            Known::Duplicate => return Err(IngestOutcome::Duplicate),
+            Known::Stale => return Err(IngestOutcome::Stale),
+            Known::New => (),
+        }
+        self.check_room(source, delta_heap(batch))
+    }
+
+    /// The same for several batches of one source that have to be applied together. Batches that already counted are
+    /// skipped, since ingesting them again changes nothing.
+    pub fn can_admit_all(&self, now: CollectorTime, source: &Source, batches: &[Batch]) -> Result<(), IngestOutcome> {
+        let mut bytes = 0u64;
+        for batch in batches {
+            self.check(now, source, batch)?;
+            match self.knows(source.emitter_id, batch) {
+                Known::Duplicate => continue,
+                Known::Stale => return Err(IngestOutcome::Stale),
+                Known::New => (),
+            }
+            bytes = bytes.saturating_add(delta_heap(batch));
+        }
+        self.check_room(source, bytes)
+    }
+
+    fn check(&self, now: CollectorTime, source: &Source, batch: &Batch) -> Result<(), IngestOutcome> {
+        if !source.allows_batch(batch) { return Err(IngestOutcome::Unauthorized); }
+        if self.has_jumped(now) { return Err(IngestOutcome::ClockJump { current_ms: self.now_ms, received_ms: now.unix_ms() }); }
+        Ok(())
+    }
+
+    fn check_room(&self, source: &Source, bytes: u64) -> Result<(), IngestOutcome> {
+        if self.emitters.is_full() && self.emitter(source.emitter_id).is_none() && !self.can_forget_emitter() {
+            return Err(IngestOutcome::Backpressure(BackpressureReason::EmitterTableFull));
+        }
+        if self.budget.left() < bytes { return Err(IngestOutcome::Backpressure(BackpressureReason::MemoryBudget)); }
+        Ok(())
+    }
+
+    fn has_jumped(&self, now: CollectorTime) -> bool { now.unix_ms() > self.now_ms.saturating_add(self.limits.of.max_clock_jump_ms) }
+
+    /// Accepts a time that `ingest` and `sweep` refuse as a jump. Call it only once the host's clock is known to be
+    /// right: the next sweep evicts all that is too old by then. Time never goes back.
+    pub fn advance_clock(&mut self, now: CollectorTime) { self.now_ms = self.now_ms.max(now.unix_ms()); }
+
+    /// Evicts the series, emitters and events that are past their time. Each call takes time only for what goes. A jump
+    /// of the clock evicts nothing.
+    pub fn sweep(&mut self, now: CollectorTime) -> Result<(), RingError> {
+        if self.has_jumped(now) {
+            count(&mut self.stats.clock_jumps);
+            return Err(RingError::ClockJump { current_ms: self.now_ms, received_ms: now.unix_ms() });
+        }
+        self.expire(now);
+        Ok(())
+    }
+
+    fn expire(&mut self, now: CollectorTime) {
+        self.advance_clock(now);
+        for _ in 0..self.exact.len() {
+            let Some(oldest) = self.exact.oldest() else { break; };
+            let Some(series) = self.exact.get(oldest) else { break; };
             if !self.is_idle(series.seen_ms) { break; }
-            self.evict(oldest);
+            self.evict(SeriesId::Exact(oldest));
+        }
+        for _ in 0..self.overflow.len() {
+            let Some(oldest) = self.overflow.oldest() else { break; };
+            let Some(series) = self.overflow.get(oldest) else { break; };
+            if !self.is_idle(series.seen_ms) { break; }
+            self.evict(SeriesId::Overflow(oldest));
         }
         for _ in 0..self.emitters.len() {
-            let Some(oldest) = self.emitters.oldest() else { break; };
-            let Some(emitter) = self.emitters.get(oldest) else { break; };
-            // A retry is refused for its time only after the window, so the batch has to be known until then.
-            let retry_ms = self.limits.window_ms.saturating_add(self.limits.max_future_ms);
-            if !self.is_idle(emitter.seen_ms) || emitter.seen_ms.saturating_add(retry_ms) >= self.now_ms { break; }
-            self.emitters.remove(oldest);
+            if !self.can_forget_emitter() { break; }
+            self.forget_emitter();
         }
         for _ in 0..self.events.len() {
             let Some(oldest) = self.events.oldest() else { break; };
             let Some(event) = self.events.get(oldest) else { break; };
-            if event.seen_ms.saturating_add(self.limits.window_ms) >= self.now_ms { break; }
+            if event.seen_ms.saturating_add(self.limits.of.window_ms) >= self.now_ms { break; }
             self.evict_event(oldest);
         }
     }
 
-    fn is_idle(&self, seen_ms: u64) -> bool { seen_ms.saturating_add(self.limits.idle_ttl_ms) < self.now_ms }
+    fn is_idle(&self, seen_ms: u64) -> bool { seen_ms.saturating_add(self.limits.of.idle_ttl_ms) < self.now_ms }
 
-    fn accept(&mut self, emitter_id: u64, run_id: u128, batch_id: u64) -> BatchStatus {
-        let now_ms = self.now_ms;
+    /// Whether the emitter that was silent for the longest can go. A retry is refused for its time only after the
+    /// window, so its batches have to be known until then.
+    fn can_forget_emitter(&self) -> bool {
+        let Some(oldest) = self.emitters.oldest() else { return false; };
+        let Some(emitter) = self.emitters.get(oldest) else { return false; };
+        let retry_ms = self.limits.of.window_ms.saturating_add(self.limits.of.max_future_ms);
+        self.is_idle(emitter.seen_ms) && emitter.seen_ms.saturating_add(retry_ms) < self.now_ms
+    }
+
+    fn forget_emitter(&mut self) { if let Some(oldest) = self.emitters.oldest() { self.emitters.remove(oldest); } }
+
+    fn emitter(&self, emitter_id: u64) -> Option<Slot<Emitters>> {
         let tag = self.seeds.emitter(emitter_id);
         let mut at = self.emitters.first(tag);
         for _ in 0..self.emitters.len() {
-            let Some(index) = at else { break; };
-            if let Some(emitter) = self.emitters.get_mut(index) {
-                if emitter.id == emitter_id {
-                    let status = emitter.accept(run_id, batch_id);
-                    emitter.seen_ms = now_ms;
-                    self.emitters.touch(index);
-                    return status;
-                }
-            }
+            let index = at?;
+            if self.emitters.get(index)?.id == emitter_id { return Some(index); }
             at = self.emitters.after(index, tag);
         }
-        match self.emitters.insert(tag, Emitter::new(emitter_id, now_ms, run_id, batch_id)) {
-            Some(_) => BatchStatus::Applied,
-            None => BatchStatus::Refused,
+        None
+    }
+
+    fn knows(&self, emitter_id: u64, batch: &Batch) -> Known {
+        let Some(index) = self.emitter(emitter_id) else { return Known::New; };
+        match self.emitters.get(index) { Some(emitter) => emitter.knows(batch.run_id(), batch.batch_id()), None => Known::New }
+    }
+
+    /// Notes that an emitter is active.
+    fn meet(&mut self, emitter_id: u64) {
+        let Some(index) = self.emitter(emitter_id) else { return; };
+        if let Some(emitter) = self.emitters.get_mut(index) { emitter.seen_ms = self.now_ms; }
+        self.emitters.touch(index);
+    }
+
+    /// Settles that a batch was applied. There is a slot, since `apply_batch` looked before it began.
+    fn remember_batch(&mut self, emitter_id: u64, batch: &Batch) {
+        self.meet(emitter_id);
+        match self.emitter(emitter_id) {
+            Some(index) => if let Some(emitter) = self.emitters.get_mut(index) { emitter.commit(batch.run_id(), batch.batch_id()); },
+            None => { self.emitters.insert(self.seeds.emitter(emitter_id), Emitter::new(emitter_id, self.now_ms, batch.run_id(), batch.batch_id())); }
         }
     }
 
-    fn apply(&mut self, verified: &[Label], sample: &SeriesGroup, point: SamplePoint<'_>) -> Outcome {
-        let at = point.timestamp_ms();
-        if at > self.now_ms.saturating_add(self.limits.max_future_ms) { count(&mut self.stats.future_dropped); return Outcome::Dropped; }
-        if at.saturating_add(self.limits.window_ms) < self.now_ms { count(&mut self.stats.late_dropped); return Outcome::Dropped; }
-        let labels = Stamped { peer: sample.labels().pairs(), verified };
-        let Some(kind) = StreamKind::of(point.value(), sample.kind()) else { return self.end(sample, point, &labels); };
-        let Some((index, is_new)) = self.place(sample, &labels, kind) else {
-            count(&mut self.stats.cardinality_dropped);
-            return Outcome::Dropped;
-        };
-        match self.record(index, sample, point, kind) {
-            Ok(outcome) => outcome,
-            Err(()) => {
-                // A series whose first sample was refused would take a slot for nothing.
-                if is_new { self.remove(index); }
-                Outcome::Dropped
+    fn apply_batch(&mut self, source: &Source, batch: &Batch) -> Result<CommitSummary, BackpressureReason>
+        requires { specs.PermittedBatch source.now.grant source.now.role batch.now.groups batch.now.events }
+    {
+        if self.emitters.is_full() && self.emitter(source.emitter_id).is_none() { return Err(BackpressureReason::EmitterTableFull); }
+        self.batch = self.batch.saturating_add(1);
+        let mut log = Journal::new();
+        let mut summary = CommitSummary::new();
+        let start = self.mark(&log);
+        let mut applied = self.apply_samples(&mut log, source, batch, &mut summary);
+        if applied.is_ok() {
+            match self.stage_events(source, batch, &mut summary) {
+                // Nothing is refused from here on.
+                Ok(events) => {
+                    self.commit(log);
+                    self.store_events(events, &mut summary);
+                    self.remember_batch(source.emitter_id, batch);
+                    return Ok(summary);
+                }
+                Err(reason) => applied = Err(reason),
+            }
+        }
+        self.undo(&mut log, start);
+        match applied { Ok(()) => Ok(summary), Err(reason) => Err(reason) }
+    }
+
+    fn apply_samples(&mut self, log: &mut Journal, source: &Source, batch: &Batch, summary: &mut CommitSummary) -> Result<(), BackpressureReason>
+        requires { specs.PermittedGroups source.now.grant source.now.role batch.now.groups }
+    {
+        let groups = batch.groups();
+        // The common batch has one series, or is only events.
+        if groups.len() <= 1 {
+            for group in groups {
+                for index in 0..group.points().len() {
+                    if let Some(point) = group.points().get(index) { self.apply(log, source, group, point, summary)?; }
+                }
+            }
+            return Ok(());
+        }
+        let mut heads = [EMPTY; BUCKETS];
+        let mut cursors = [Cursor { bucket: 0, previous: EMPTY, point: 0 }; MAX_BATCH_SAMPLES];
+        let linked = link_groups(&self.seeds, source.metadata.pairs(), groups, &mut heads, &mut cursors).is_some();
+        for (slot, wire) in groups.iter().enumerate() {
+            for _ in 0..wire.points().len() {
+                let taken = if linked { take_point(groups, &heads, &mut cursors, slot) } else { None };
+                let Some((index, at)) = taken else { self.refuse(Refusal::Range, summary); continue; };
+                let Some(group) = groups.get(index) else { self.refuse(Refusal::Range, summary); continue; };
+                let Some(point) = group.points().get(at) else { self.refuse(Refusal::Range, summary); continue; };
+                self.apply(log, source, group, point, summary)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn mark(&self, log: &Journal) -> Mark { Mark { ops: log.len(), stats: self.stats, cursor: self.cursor } }
+
+    /// Takes back all since the mark, from the newest change on.
+    fn undo(&mut self, log: &mut Journal, mark: Mark) {
+        for _ in mark.ops..log.len() {
+            let Some(op) = log.pop() else { break; };
+            self.undo_one(op);
+        }
+        self.stats = mark.stats;
+        // Nothing is sealed during a batch, so no cursor of a block writer is given out twice.
+        self.cursor = mark.cursor.max(self.sealed.saturating_add(1));
+    }
+
+    fn undo_one(&mut self, op: Op) {
+        match op {
+            Op::Created(id) => { self.remove(id); }
+            Op::Used(_) => (),
+            Op::Kept(node, len) => {
+                if let Some(prefix) = self.prefixes.get_mut(node) {
+                    if prefix.forget(len) { self.budget.refund(crate::prefix::kept_bytes()); }
+                }
+            }
+            Op::Marks(node, overflow, drop) => {
+                if let Some(prefix) = self.prefixes.get_mut(node) {
+                    prefix.last_overflow_ms = overflow;
+                    prefix.last_cardinality_drop_ms = drop;
+                }
+            }
+            Op::State(id, state) => {
+                if let Some(series) = self.series_mut(id) {
+                    let was_used = series.state.is_used;
+                    series.state = state;
+                    if was_used && !state.is_used { self.unused = self.unused.saturating_add(1); }
+                }
+            }
+            Op::Snapshot(id, before) => self.undo_series(id, Op::Snapshot(id, before)),
+            Op::Pushed(id, delta) => self.undo_series(id, Op::Pushed(id, delta)),
+            Op::Popped(id, point, histogram) => self.undo_series(id, Op::Popped(id, point, histogram)),
+            Op::Joined(id, index, value, buckets, delta) => self.undo_series(id, Op::Joined(id, index, value, buckets, delta)),
+            Op::Grown(id, points, histograms, bytes) => self.undo_series(id, Op::Grown(id, points, histograms, bytes)),
+        }
+    }
+
+    fn undo_series(&mut self, id: SeriesId, op: Op) {
+        let series = match id { SeriesId::Exact(at) => self.exact.get_mut(at), SeriesId::Overflow(at) => self.overflow.get_mut(at) };
+        if let Some(series) = series { series.undo(&mut self.budget, op); }
+    }
+
+    /// Lets the changes of a batch stand, tells the readers, and frees what it displaced.
+    fn commit(&mut self, log: Journal) {
+        for index in 0..log.len() {
+            let Some(op) = log.get(index) else { break; };
+            match op {
+                Op::Created(id) => {
+                    self.touch(*id);
+                    if self.series_of(*id).map_or(false, |series| series.kind.is_cumulative()) { self.unearth(self.tag(*id)); }
+                }
+                Op::State(id, _) | Op::Used(id) => self.touch(*id),
+                Op::Pushed(_, delta) | Op::Joined(_, _, _, _, delta) => self.publish(*delta),
+                _ => (),
             }
         }
     }
 
-    fn record(&mut self, index: u32, sample: &SeriesGroup, point: SamplePoint<'_>, kind: StreamKind) -> Result<Outcome, ()> {
-        let tag = self.series.tag(index).ok_or(())?;
+    fn publish(&mut self, delta: IngestDelta) { self.deltas.publish(delta); }
+
+    fn touch(&mut self, id: SeriesId) {
+        let now_ms = self.now_ms;
+        if let Some(series) = self.series_mut(id) { series.seen_ms = now_ms; }
+        match id { SeriesId::Exact(at) => self.exact.touch(at), SeriesId::Overflow(at) => self.overflow.touch(at) }
+    }
+
+    /// Counts a sample that changed nothing.
+    fn refuse(&mut self, refusal: Refusal, summary: &mut CommitSummary) {
+        let (total, dropped) = match refusal {
+            Refusal::Late => (&mut self.stats.late_dropped, &mut summary.dropped_late),
+            Refusal::Range => (&mut self.stats.range_dropped, &mut summary.dropped_range),
+            Refusal::Kind => (&mut self.stats.kind_dropped, &mut summary.dropped_kind),
+            Refusal::Cardinality => (&mut self.stats.cardinality_dropped, &mut summary.dropped_cardinality),
+            Refusal::Memory | Refusal::TooLarge | Refusal::Allocation => (&mut self.stats.bytes_dropped, &mut summary.dropped_bytes),
+        };
+        count(total);
+        *dropped = dropped.saturating_add(1);
+    }
+
+    /// Applies one sample, or counts why not. An error refuses the whole batch.
+    fn apply(&mut self, log: &mut Journal, source: &Source, sample: &SeriesGroup, point: SamplePoint<'_>, summary: &mut CommitSummary) -> Result<(), BackpressureReason>
+        requires { specs.Permitted source.now.grant source.now.role sample.now.scope.text sample.now.name }
+    {
+        let at = point.timestamp_ms();
+        if at > self.now_ms.saturating_add(self.limits.of.max_future_ms) {
+            count(&mut self.stats.future_dropped);
+            summary.dropped_future = summary.dropped_future.saturating_add(1);
+            return Ok(());
+        }
+        if at.saturating_add(self.limits.of.window_ms) < self.now_ms { self.refuse(Refusal::Late, summary); return Ok(()); }
+        let labels = Stamped { peer: sample.labels().pairs(), verified: source.metadata.pairs() };
+        let mark = self.mark(log);
+        let Some(kind) = StreamKind::of(point.value(), sample.kind()) else {
+            return match self.end(log, sample, point, &labels) {
+                Ok(true) => { summary.stored = summary.stored.saturating_add(1); Ok(()) }
+                Ok(false) => {
+                    count(&mut self.stats.unmatched_ends);
+                    summary.unmatched_ends = summary.unmatched_ends.saturating_add(1);
+                    Ok(())
+                }
+                Err(refusal) => self.give_up(log, mark, refusal, false, summary),
+            };
+        };
+        let identity = Identity { scope: sample.scope().as_str(), name: sample.name(), kind, class: SeriesClass::Exact, labels, plan: &[] };
+        let result = match self.place(log, &identity) { Ok(id) => self.record(log, id, point, kind), Err(refusal) => Err(refusal) };
+        let (is_folded, refusal) = match result { Ok(is_folded) => (is_folded, None), Err(refusal) => (false, Some(refusal)) };
+        if let Some(refusal) = refusal { self.give_up(log, mark, refusal, kind.is_delta(), summary)?; }
+        else if is_folded {
+            count(&mut self.stats.folded);
+            summary.folded = summary.folded.saturating_add(1);
+        } else { summary.stored = summary.stored.saturating_add(1); }
+        if is_folded || refusal == Some(Refusal::Cardinality) {
+            self.mark_prefix(log, identity.scope, is_folded).map_err(|_| BackpressureReason::AllocationFailed)?;
+        }
+        Ok(())
+    }
+
+    /// Takes back a refused sample. Without memory the whole batch goes, and so it does if a Delta sample has no bytes
+    /// now but could have them later.
+    fn give_up(&mut self, log: &mut Journal, mark: Mark, refusal: Refusal, is_delta: bool, summary: &mut CommitSummary) -> Result<(), BackpressureReason> {
+        self.undo(log, mark);
+        match refusal {
+            Refusal::Allocation => Err(BackpressureReason::AllocationFailed),
+            Refusal::Memory if is_delta => Err(BackpressureReason::MemoryBudget),
+            _ => { self.refuse(refusal, summary); Ok(()) }
+        }
+    }
+
+    pub(crate) fn series_key(&self, id: SeriesId) -> Option<SeriesKey> {
+        let (slot, is_overflow) = match id { SeriesId::Exact(at) => (self.exact.key(at)?, false), SeriesId::Overflow(at) => (self.overflow.key(at)?, true) };
+        Some(SeriesKey { slot, ring: self.ring_tag(), is_overflow })
+    }
+
+    /// Gives `true` if an overflow series took the sample.
+    fn record(&mut self, log: &mut Journal, id: SeriesId, point: SamplePoint<'_>, kind: StreamKind) -> Result<bool, Refusal> {
         let start_ms = point.start_ms();
-        let tombstone = self.tombstones.first(tag);
         let is_known = match (start_ms, self.forgotten_ms) {
             (None, _) => false,
             (Some(_), None) => true,
             (Some(start), Some(forgotten)) => start > forgotten,
         };
-        let is_new = is_known && tombstone.is_none();
-        let mut store = Store {
-            limits: self.limits, budget: &mut self.budget, stats: &mut self.stats,
-            now_ms: self.now_ms, cursor: self.cursor, flushed: self.flushed, sealed: self.sealed,
-        };
-        let series = self.series.get_mut(index).ok_or(())?;
-        if series.kind != kind { count(&mut store.stats.kind_dropped); return Err(()); }
-        let result = if kind.is_cumulative() {
-            series.observe(&mut store, point.timestamp_ms(), start_ms, is_new, point.value())
-        } else {
-            match point.value() {
-                SamplePointValue::Gauge(value) => series.set_gauge(&mut store, point.timestamp_ms(), value),
-                value => series.add_delta(&mut store, point.timestamp_ms(), value),
-            }
-        };
-        let overflow = series.overflow;
-        match result {
-            Ok(()) => (),
-            Err(Refusal::Late) => { count(&mut store.stats.late_dropped); return Err(()); }
-            Err(Refusal::Range) => { count(&mut store.stats.range_dropped); return Err(()); }
-            Err(Refusal::Bytes) => { count(&mut store.stats.bytes_dropped); return Err(()); }
-        }
-        if overflow { count(&mut store.stats.folded); }
-        self.cursor = self.cursor.saturating_add(1);
-        self.series.touch(index);
-        if kind.is_cumulative() {
-            if let Some(tombstone) = tombstone { self.tombstones.remove(tombstone); }
-        }
-        Ok(if overflow { Outcome::Folded } else { Outcome::Stored })
+        let is_new = is_known && self.tombstones.first(self.tag(id)).is_none();
+        self.change(log, id, point, Change::Sample { kind, is_new })?;
+        Ok(matches!(id, SeriesId::Overflow(_)))
     }
 
-    /// Ends the series at once. One that was folded shares its series with others, which go on.
-    fn end(&mut self, sample: &SeriesGroup, point: SamplePoint<'_>, labels: &Stamped<'_>) -> Outcome {
+    /// Runs one change of a series with all that it needs, and moves the cursor on.
+    fn change(&mut self, log: &mut Journal, id: SeriesId, point: SamplePoint<'_>, change: Change) -> Result<(), Refusal> {
+        let key = self.series_key(id).ok_or(Refusal::Kind)?;
+        log.reserve(1)?;
+        let series = match id { SeriesId::Exact(at) => self.exact.get_mut(at), SeriesId::Overflow(at) => self.overflow.get_mut(at) };
+        let series = series.ok_or(Refusal::Kind)?;
+        log.note(Op::State(id, series.state));
+        series.batch = self.batch;
+        let mut store = Store {
+            limits: self.limits.of, budget: &mut self.budget, stats: &mut self.stats, log, id, key,
+            now_ms: self.now_ms, cursor: self.cursor, flushed: self.flushed, sealed: self.sealed,
+        };
+        let (at, start_ms) = (point.timestamp_ms(), point.start_ms());
+        match change {
+            Change::End => series.end(&mut store, at, start_ms)?,
+            Change::Sample { kind, .. } if series.kind != kind => return Err(Refusal::Kind),
+            Change::Sample { kind, is_new } if kind.is_cumulative() => series.observe(&mut store, at, start_ms, is_new, point.value())?,
+            Change::Sample { .. } => match point.value() {
+                SamplePointValue::Gauge(value) => series.set_gauge(&mut store, at, value)?,
+                value => series.add_delta(&mut store, at, value)?,
+            },
+        }
+        if !series.state.is_used { self.unused = self.unused.saturating_sub(1); }
+        series.state.is_used = true;
+        self.cursor = self.cursor.saturating_add(1);
+        Ok(())
+    }
+
+    /// Ends the series at once, and says whether there is one. One that was folded shares its series with others, which
+    /// go on.
+    fn end(&mut self, log: &mut Journal, sample: &SeriesGroup, point: SamplePoint<'_>, labels: &Stamped<'_>) -> Result<bool, Refusal> {
         let expected = StreamKind::from_series_kind(sample.kind());
-        let mut found = false;
-        let mut stored = false;
-        let mut dropped = false;
-        let mut late = false;
+        let mut is_ended = false;
+        let mut refused = None;
         // A typed marker has one seeded lookup. An untyped marker checks each
-        // of the seven stream kinds, so this remains bounded by the identity
+        // of the eight stream kinds, so this remains bounded by the identity
         // space instead of scanning every peer-controlled series slot.
         let kinds = [
             StreamKind::DeltaInteger,
@@ -392,396 +661,80 @@ impl HotRing {
         ];
         for kind in kinds {
             if expected.map_or(false, |wanted| wanted != kind) { continue; }
-            let tag = self.seeds.series(sample.scope().as_str(), Some(kind), sample.name(), labels);
-            let Some(index) = self.find(tag, sample.scope().as_str(), None, Some(kind), sample.name(), labels) else { continue; };
+            let identity = Identity { scope: sample.scope().as_str(), name: sample.name(), kind, class: SeriesClass::Exact, labels: *labels, plan: &[] };
+            let Some(id) = self.find(&identity) else { continue; };
             // Keep ended identities addressable. Repeated markers therefore
             // count as a handled marker and cannot inflate unmatched_ends.
-            found = true;
-            if self.series.get(index).and_then(|series| series.ended_ms).is_some() {
-                stored = true;
-            } else {
-                match self.end_one(index, point.timestamp_ms(), point.start_ms()) {
-                    Ok(()) => stored = true,
-                    Err(Refusal::Late) => { dropped = true; late = true; }
-                    Err(_) => dropped = true,
-                }
+            if self.series_of(id).map_or(false, |series| series.state.ended_ms.is_some()) { is_ended = true; continue; }
+            let mark = self.mark(log);
+            match self.change(log, id, point, Change::End) {
+                Ok(()) => is_ended = true,
+                Err(Refusal::Allocation) => return Err(Refusal::Allocation),
+                Err(refusal) => { self.undo(log, mark); refused = Some(refusal); }
             }
         }
-        if !found {
-            count(&mut self.stats.unmatched_ends);
-            Outcome::Dropped
-        } else if stored {
-            Outcome::Stored
-        } else if dropped {
-            if late { count(&mut self.stats.late_dropped); } else { count(&mut self.stats.bytes_dropped); }
-            Outcome::Dropped
-        } else {
-            Outcome::Stored
-        }
+        match refused { Some(refusal) if !is_ended => Err(refusal), _ => Ok(is_ended) }
     }
 
-    fn end_one(&mut self, index: u32, timestamp_ms: u64, start_ms: Option<u64>) -> Result<(), Refusal> {
-        let mut store = Store {
-            limits: self.limits, budget: &mut self.budget, stats: &mut self.stats,
-            now_ms: self.now_ms, cursor: self.cursor, flushed: self.flushed, sealed: self.sealed,
-        };
-        let Some(series) = self.series.get_mut(index) else { return Err(Refusal::Bytes); };
-        match series.end(&mut store, timestamp_ms, start_ms) {
-            Ok(()) => {
-                count(&mut store.stats.ended);
-                self.cursor = self.cursor.saturating_add(1);
-                self.series.touch(index);
-                Ok(())
-            }
-            Err(error) => Err(error),
-        }
-    }
-
-    fn find(&self, tag: u64, scope: &str, overflow: Option<StreamKind>, kind: Option<StreamKind>, name: &str, labels: &Stamped<'_>) -> Option<u32> {
-        let mut at = self.series.first(tag);
-        for _ in 0..self.series.len() {
-            let index = at?;
-            let series = self.series.get(index)?;
-            let overflow_matches = match overflow {
-                Some(expected) => series.overflow && series.kind == expected,
-                None => !series.overflow,
-            };
-            let kind_matches = kind.map_or(true, |expected| series.kind == expected);
-            if overflow_matches && kind_matches && series.name.as_str() == name && labels.matches(series.labels.pairs()) {
-                if self.prefixes.get(series.node)?.scope.as_str() == scope { return Some(index); }
-            }
-            at = self.series.after(index, tag);
-        }
-        None
-    }
-
-    /// The series of a sample, and whether it was made for it. A new one that is over a limit goes to the overflow of the
-    /// longest prefix that is here, if its samples add up without the state of each stream.
-    fn place(&mut self, sample: &SeriesGroup, labels: &Stamped<'_>, kind: StreamKind) -> Option<(u32, bool)> {
-        let scope = sample.scope().as_str();
-        let tag = self.seeds.series(scope, Some(kind), sample.name(), labels);
-        if let Some(index) = self.find(tag, scope, None, Some(kind), sample.name(), labels) { return Some((index, false)); }
-        let bytes = text_bytes(sample.name())
-            .saturating_add(stamped_bytes(labels))
-            .saturating_add(ring_bytes(first_capacity(&self.limits, false), kind.is_histogram()));
-        let (node, is_whole) = self.reach(scope);
-        let mut placed = None;
-        if is_whole { placed = self.admit(tag, node, sample.name(), labels, kind, bytes); }
-        if placed.is_none() && kind.is_delta() { placed = self.fold(node, sample.name(), labels, kind); }
-        self.release(node);
-        placed
-    }
-
-    /// The longest prefix of the scope that is here or that the limits let in, and whether that is all of it.
-    /// It stays held until `release`.
-    fn reach(&mut self, scope: &str) -> (u32, bool) {
-        let mut node = self.root;
-        let mut tag = 0u64;
-        let mut start = 0usize;
-        let mut is_whole = false;
-        for _ in 0..MAX_SCOPE_PARTS {
-            let end = segment_end(scope, start);
-            let (Some(segment), Some(text)) = (scope.get(start..end), scope.get(..end)) else { break; };
-            tag = self.seeds.prefix(tag, segment);
-            let found = match self.child(tag, node, text) { Some(found) => Some(found), None => self.add_prefix(tag, node, text) };
-            let Some(found) = found else { break; };
-            node = found;
-            if end >= scope.len() { is_whole = true; break; }
-            start = end.saturating_add(1);
-        }
-        if let Some(prefix) = self.prefixes.get_mut(node) { prefix.held = true; }
-        (node, is_whole)
-    }
-
-    fn child(&self, tag: u64, parent: u32, text: &str) -> Option<u32> {
-        let mut at = self.prefixes.first(tag);
-        for _ in 0..self.prefixes.len() {
-            let index = at?;
-            let prefix = self.prefixes.get(index)?;
-            if prefix.parent == Some(parent) && prefix.scope.as_str() == text { return Some(index); }
-            at = self.prefixes.after(index, tag);
-        }
-        None
-    }
-
-    fn add_prefix(&mut self, tag: u64, parent: u32, text: &str) -> Option<u32> {
-        if self.prefixes.get(parent)?.children >= self.limits.max_children_per_prefix { return None; }
-        let bytes = Prefix::bytes(text, &self.limits);
-        if self.prefixes.is_full() || self.budget.left() < bytes {
-            // The parent may be in use by nothing else yet.
-            if let Some(prefix) = self.prefixes.get_mut(parent) { prefix.held = true; }
-            self.reclaim(self.prefixes.is_full(), bytes);
-            if let Some(prefix) = self.prefixes.get_mut(parent) { prefix.held = false; }
-        }
-        if !self.budget.charge(bytes) { return None; }
-        let made = match Prefix::new(Some(parent), text) { Some(prefix) => self.prefixes.insert(tag, prefix), None => None };
-        if made.is_none() { self.budget.refund(bytes); return None; }
-        if let Some(parent) = self.prefixes.get_mut(parent) { parent.children = parent.children.saturating_add(1); }
-        made
-    }
-
-    fn release(&mut self, node: u32) {
-        if let Some(prefix) = self.prefixes.get_mut(node) { prefix.held = false; }
-        self.prune(node);
-    }
-
-    /// Frees the prefix, and then each shorter one, as long as nothing uses it.
-    fn prune(&mut self, node: u32) {
-        let mut at = node;
-        for _ in 0..MAX_SCOPE_PARTS {
-            if at == self.root { return; }
-            let Some(prefix) = self.prefixes.get(at) else { return; };
-            if !prefix.is_unused() { return; }
-            let Some(prefix) = self.prefixes.remove(at) else { return; };
-            self.budget.refund(Prefix::bytes(&prefix.scope, &self.limits));
-            let Some(parent) = prefix.parent else { return; };
-            if let Some(parent) = self.prefixes.get_mut(parent) { parent.children = parent.children.saturating_sub(1); }
-            at = parent;
-        }
-    }
-
-    fn admit(&mut self, tag: u64, node: u32, name: &str, labels: &Stamped<'_>, kind: StreamKind, bytes: u64) -> Option<(u32, bool)> {
-        if self.prefixes.get(node)?.series >= self.limits.max_series_per_scope { return None; }
-        if self.exact >= self.limits.max_series || self.budget.left() < bytes { self.reclaim(false, bytes); }
-        if self.exact >= self.limits.max_series { return None; }
-        if !self.budget.charge(bytes) { return None; }
-        let made = self.make(tag, node, false, name, build(labels), kind, bytes);
-        let Some(index) = made else { self.budget.refund(bytes); return None; };
-        self.exact = self.exact.saturating_add(1);
-        if let Some(prefix) = self.prefixes.get_mut(node) { prefix.series = prefix.series.saturating_add(1); }
-        Some((index, true))
-    }
-
-    fn make(&mut self, tag: u64, node: u32, overflow: bool, name: &str, labels: Option<Labels>, kind: StreamKind, bytes: u64) -> Option<u32> {
-        let mut series = Series::new(node, overflow, own(name)?, labels?, kind, self.now_ms, &self.limits)?;
-        // The prefix has paid for its catch-alls, so they come with 0 bytes.
-        series.ring_bytes = ring_bytes(first_capacity(&self.limits, overflow), kind.is_histogram()).min(bytes);
-        series.identity_bytes = bytes.saturating_sub(series.ring_bytes);
-        self.series.insert(tag, series)
-    }
-
-    /// The overflow series of a Delta sample at this prefix. The slot and first bytes of a catch-all are the prefix's
-    /// own, so other prefixes can't take them. Those that keep labels share a pool.
-    ///
-    /// Labels go only as far as they have to: first the values that are over the budget of their key, then those of the
-    /// keys with the most values, then all of the peer's labels, and at last the verified ones too. Each step may use more
-    /// of the pool than the one before, so many label sets can't take the slots of the coarser ones.
-    #[cold]
-    fn fold(&mut self, node: u32, name: &str, labels: &Stamped<'_>, kind: StreamKind) -> Option<(u32, bool)> {
-        let mut plan = self.prefixes.get_mut(node)?.plan(&self.seeds, labels, self.limits.max_label_values)?;
-        let first = if has_folded(&plan) { BUDGETED_SHARE } else { WHOLE_SHARE };
-        if let Some(placed) = self.fold_as(node, name, build_folded(labels, &plan)?, kind, Some(first)) { return Some(placed); }
-        // 1, 2, 4 and so on more keys at a time, since a peer can send 64.
-        let mut step = 1u32;
-        for _ in 0..7 {
-            let mut has_changed = false;
-            for _ in 0..step { if fold_widest(&mut plan) { has_changed = true; } else { break; } }
-            if !has_changed { break; }
-            if let Some(placed) = self.fold_as(node, name, build_folded(labels, &plan)?, kind, Some(WIDEST_SHARE)) { return Some(placed); }
-            step = step.saturating_mul(2);
-        }
-        if !labels.verified.is_empty() {
-            if let Some(placed) = self.fold_as(node, name, build_verified(labels.verified)?, kind, Some(VERIFIED_SHARE)) { return Some(placed); }
-        }
-        self.fold_as(node, name, build_verified(&[])?, kind, None)
-    }
-
-    /// Finds the overflow series or makes it, if the prefix and the pool have filled less than this share for detail.
-    /// Without a share it is the catch-all of its metric, for which each metric that gets in has a slot and bytes.
-    fn fold_as(&mut self, node: u32, name: &str, labels: Labels, kind: StreamKind, share: Option<u32>) -> Option<(u32, bool)> {
-        let same = Stamped { peer: labels.pairs(), verified: &[] };
-        let prefix = self.prefixes.get(node)?;
-        let tag = self.seeds.series(&prefix.scope, Some(kind), name, &same);
-        if let Some(index) = self.find(tag, &prefix.scope, Some(kind), Some(kind), name, &same) { return Some((index, false)); }
-        if let Some(share) = share {
-            if prefix.detail as u64 >= eighths(self.limits.max_prefix_detail, share) { return None; }
-            if self.detail as u64 >= eighths(self.limits.max_detail_series, share) { return None; }
-        }
-        let is_known = self.has_metric(node, name, kind);
-        if !is_known && prefix.metrics >= self.limits.max_overflow_names { return None; }
-        let next = prefix.first_overflow;
-        let mut bytes = 0u64;
-        if share.is_some() {
-            let identity = text_bytes(name).saturating_add(stamped_bytes(&same));
-            if identity > DETAIL_IDENTITY_BYTES { return None; }
-            bytes = identity.saturating_add(ring_bytes(first_capacity(&self.limits, true), kind.is_histogram()));
-        }
-        if !self.budget.charge(bytes) { return None; }
-        let made = self.make(tag, node, true, name, Some(labels), kind, bytes);
-        let Some(index) = made else { self.budget.refund(bytes); return None; };
-        if let Some(series) = self.series.get_mut(index) {
-            series.next_overflow = next;
-            series.is_catch_all = share.is_none();
-        }
-        if let Some(prefix) = self.prefixes.get_mut(node) {
-            prefix.first_overflow = Some(index);
-            prefix.overflow = prefix.overflow.saturating_add(1);
-            if !is_known { prefix.metrics = prefix.metrics.saturating_add(1); }
-            if share.is_some() { prefix.detail = prefix.detail.saturating_add(1); }
-        }
-        if share.is_some() { self.detail = self.detail.saturating_add(1); }
-        Some((index, true))
-    }
-
-    /// Whether the prefix has an overflow series of this name and kind.
-    fn has_metric(&self, node: u32, name: &str, kind: StreamKind) -> bool {
-        let Some(prefix) = self.prefixes.get(node) else { return false; };
-        let mut at = prefix.first_overflow;
-        for _ in 0..prefix.overflow {
-            let Some(index) = at else { return false; };
-            let Some(series) = self.series.get(index) else { return false; };
-            if series.kind == kind && series.name.as_str() == name { return true; }
-            at = series.next_overflow;
-        }
-        false
-    }
-
-    /// Evicts one of the longest unused series that has ended, if that is enough for the bytes, and for a prefix if one
-    /// is needed.
-    fn reclaim(&mut self, needs_prefix: bool, bytes: u64) {
-        let mut at = self.series.oldest();
-        for _ in 0..RECLAIM_SCAN {
-            let Some(index) = at else { return; };
-            let Some(series) = self.series.get(index) else { return; };
-            let frees_prefix = match self.prefixes.get(series.node) {
-                Some(prefix) => !prefix.held && prefix.children == 0 && prefix.series == 1 && prefix.overflow == 0 && prefix.events == 0,
-                None => false,
-            };
-            let is_enough = self.budget.left().saturating_add(series.charged()) >= bytes || frees_prefix;
-            if series.ended_ms.is_some() && is_enough && (frees_prefix || !needs_prefix) { self.evict(index); return; }
-            at = self.series.newer(index);
-        }
-    }
-
-    /// Frees a series and its place in the prefix. The caller decides what to remember of it.
-    fn remove(&mut self, index: u32) -> Option<Series> {
-        let series = self.series.remove(index)?;
-        self.budget.refund(series.charged());
-        if series.overflow {
-            self.unlink_overflow(series.node, index, series.next_overflow);
-            if !series.is_catch_all { self.detail = self.detail.saturating_sub(1); }
-            let is_known = self.has_metric(series.node, &series.name, series.kind);
-            if let Some(prefix) = self.prefixes.get_mut(series.node) {
-                if !is_known { prefix.metrics = prefix.metrics.saturating_sub(1); }
-                if !series.is_catch_all { prefix.detail = prefix.detail.saturating_sub(1); }
-            }
-        } else {
-            self.exact = self.exact.saturating_sub(1);
-            if let Some(prefix) = self.prefixes.get_mut(series.node) { prefix.series = prefix.series.saturating_sub(1); }
-        }
-        self.prune(series.node);
-        Some(series)
-    }
-
-    fn unlink_overflow(&mut self, node: u32, index: u32, next: Option<u32>) {
-        let Some(prefix) = self.prefixes.get_mut(node) else { return; };
-        let length = prefix.overflow;
-        prefix.overflow = prefix.overflow.saturating_sub(1);
-        if prefix.first_overflow == Some(index) { prefix.first_overflow = next; return; }
-        let mut at = prefix.first_overflow;
-        for _ in 0..length {
-            let Some(current) = at else { return; };
-            let Some(series) = self.series.get_mut(current) else { return; };
-            if series.next_overflow == Some(index) { series.next_overflow = next; return; }
-            at = series.next_overflow;
+    /// Forgets that a series was evicted, since it is here again.
+    fn unearth(&mut self, tag: u64) {
+        for _ in 0..self.tombstones.len() {
+            let Some(tombstone) = self.tombstones.first(tag) else { return; };
+            self.tombstones.remove(tombstone);
         }
     }
 
     #[cold]
-    fn evict(&mut self, index: u32) {
-        let Some(tag) = self.series.tag(index) else { return; };
-        let Some(series) = self.remove(index) else { return; };
-        count(&mut self.stats.evicted_series);
+    pub(crate) fn evict(&mut self, id: SeriesId) {
+        let tag = self.tag(id);
+        let key = self.series_key(id);
+        let Some(series) = self.remove(id) else { return; };
+        if !series.state.is_used && series.state.last.is_none() { return; }
+        if let (Some(series), true) = (key, series.state.is_used) { self.deltas.publish(IngestDelta::SeriesEvicted { series }); }
+        count(&mut self.evicted.series);
         for at in 0..series.points.len() {
-            count(&mut self.stats.evicted_points);
-            if series.points.get(at).map(|point| point.cursor > self.flushed).unwrap_or(false) { count(&mut self.stats.unflushed_points); }
+            count(&mut self.evicted.points);
+            if series.points.get(at).map_or(false, |point| point.cursor > self.flushed) { count(&mut self.evicted.unflushed_points); }
         }
-        if series.kind.is_cumulative() { self.remember(tag, series.last_ms.unwrap_or(self.now_ms)); }
+        if series.kind.is_cumulative() { self.bury(tag, series.state.last_ms.unwrap_or(self.now_ms)); }
     }
 
     /// If the oldest tombstone has to make room, streams from before it count as seen, so none is ever counted twice.
-    fn remember(&mut self, tag: u64, last_ms: u64) {
+    fn bury(&mut self, tag: u64, last_ms: u64) {
         if self.tombstones.is_full() {
             let oldest = match self.tombstones.oldest() { Some(oldest) => self.tombstones.remove(oldest), None => None };
-            if let Some(oldest) = oldest { self.forget(oldest.last_ms); }
+            if let Some(oldest) = oldest { self.set_forgotten_ms(oldest.last_ms); }
         }
-        if self.tombstones.insert(tag, Tombstone { last_ms }).is_none() { self.forget(last_ms); }
+        if self.tombstones.insert(tag, Tombstone { last_ms }).is_none() { self.set_forgotten_ms(last_ms); }
     }
 
-    fn forget(&mut self, last_ms: u64) { self.forgotten_ms = Some(self.forgotten_ms.unwrap_or(0).max(last_ms)); }
+    /// Says that streams which started up to this time may have been counted already, as after a restart. Without a
+    /// baseline of their own, their first sample then adds nothing. It never goes back.
+    pub fn set_forgotten_ms(&mut self, unix_ms: u64) { self.forgotten_ms = Some(self.forgotten_ms.unwrap_or(0).max(unix_ms)); }
 
-    fn store_event(&mut self, source: &Source, run_id: u128, event: &Event) -> bool {
-        let at = event.timestamp_ms();
-        let is_future = at > self.now_ms.saturating_add(self.limits.max_future_ms);
-        if is_future || at.saturating_add(self.limits.window_ms) < self.now_ms { count(&mut self.stats.events_dropped); return false; }
-        let tag = self.seeds.event(source.emitter_id, run_id, event.seq());
-        if self.has_event(tag, source.emitter_id, run_id, event.seq()) { count(&mut self.stats.duplicate_events); return false; }
-        let labels = Stamped { peer: event.labels().pairs(), verified: source.metadata.pairs() };
-        let (node, _) = self.reach(event.scope().as_str());
-        let is_stored = self.append_event(tag, node, source.emitter_id, run_id, event, &labels);
-        self.release(node);
-        if !is_stored { count(&mut self.stats.events_dropped); }
-        is_stored
-    }
-
-    fn has_event(&self, tag: u64, emitter_id: u64, run_id: u128, seq: u64) -> bool {
-        let mut at = self.events.first(tag);
-        for _ in 0..self.events.len() {
-            let Some(index) = at else { return false; };
-            let Some(stored) = self.events.get(index) else { return false; };
-            if stored.emitter_id == emitter_id && stored.run_id == run_id && stored.event.seq() == seq { return true; }
-            at = self.events.after(index, tag);
+    /// Restores what a cumulative counter last was before a restart, so that its next sample adds only the difference.
+    /// `last_ms` is the time of that value. A sample from before it, such as of a batch that comes again, is refused as late.
+    ///
+    /// The labels are those that the series had, with the verified ones. Readers see the series once it has a sample.
+    /// This is for the collector's own recovery, and checks no grant.
+    pub fn seed_cumulative_baseline(&mut self, scope: &metrics_core::Scope, name: &str, labels: &metrics_wire::model::Labels, start_ms: Option<u64>, last_ms: u64, last_val: CounterValue) -> Result<(), RingError> {
+        if !metrics_core::valid_text(name, metrics_wire::model::MAX_NAME_BYTES) { return Err(RingError::InvalidName); }
+        let kind = match last_val { CounterValue::Integer(_) => StreamKind::CumulativeInteger, CounterValue::Float(_) => StreamKind::CumulativeFloat };
+        let labels = Stamped { peer: labels.pairs(), verified: &[] };
+        let identity = Identity { scope: scope.as_str(), name, kind, class: SeriesClass::Exact, labels, plan: &[] };
+        if self.find(&identity).is_some() { return Err(RingError::Exists); }
+        let mut log = Journal::new();
+        let mark = self.mark(&log);
+        match self.place(&mut log, &identity) {
+            Ok(id) => {
+                if let Some(series) = self.series_mut(id) { series.state.start_ms = start_ms; series.state.last_ms = Some(last_ms); series.state.last = Some(last_val); }
+                self.commit(log);
+                Ok(())
+            }
+            Err(refusal) => {
+                self.undo(&mut log, mark);
+                Err(if refusal == Refusal::Allocation { RingError::AllocationFailed } else { RingError::Limit })
+            }
         }
-        false
-    }
-
-    /// The prefix's own oldest events make room for a new one, and then the oldest of all if every slot is taken.
-    fn append_event(&mut self, tag: u64, node: u32, emitter_id: u64, run_id: u128, event: &Event, labels: &Stamped<'_>) -> bool {
-        let bytes = event_bytes(event, labels);
-        let Some(prefix) = self.prefixes.get(node) else { return false; };
-        if self.budget.left().saturating_add(prefix.event_bytes) < bytes { return false; }
-        for _ in 0..prefix.events {
-            let Some(prefix) = self.prefixes.get(node) else { return false; };
-            let has_room = prefix.events < self.limits.max_events_per_scope && !self.events.is_full() && self.budget.left() >= bytes;
-            if has_room { break; }
-            let Some(oldest) = prefix.first_event else { break; };
-            self.evict_event(oldest);
-        }
-        if self.budget.left() < bytes { return false; }
-        if self.events.is_full() {
-            let Some(oldest) = self.events.oldest() else { return false; };
-            self.evict_event(oldest);
-        }
-        let Some(event) = copy_event(event, labels) else { return false; };
-        if !self.budget.charge(bytes) { return false; }
-        let stored = StoredEvent { node, emitter_id, run_id, cursor: self.cursor, seen_ms: self.now_ms, next: None, bytes, event };
-        let Some(index) = self.events.insert(tag, stored) else { self.budget.refund(bytes); return false; };
-        self.cursor = self.cursor.saturating_add(1);
-        let Some(prefix) = self.prefixes.get_mut(node) else { return false; };
-        let last = prefix.last_event;
-        prefix.last_event = Some(index);
-        prefix.events = prefix.events.saturating_add(1);
-        prefix.event_bytes = prefix.event_bytes.saturating_add(bytes);
-        if last.is_none() { prefix.first_event = Some(index); }
-        if let Some(last) = last {
-            if let Some(stored) = self.events.get_mut(last) { stored.next = Some(index); }
-        }
-        true
-    }
-
-    /// The event is the oldest of its prefix: events are evicted in the order in which they came.
-    #[cold]
-    fn evict_event(&mut self, index: u32) {
-        let Some(stored) = self.events.remove(index) else { return; };
-        self.budget.refund(stored.bytes);
-        count(&mut self.stats.evicted_events);
-        if stored.cursor > self.flushed { count(&mut self.stats.unflushed_events); }
-        if let Some(prefix) = self.prefixes.get_mut(stored.node) {
-            prefix.first_event = stored.next;
-            if stored.next.is_none() { prefix.last_event = None; }
-            prefix.events = prefix.events.saturating_sub(1);
-            prefix.event_bytes = prefix.event_bytes.saturating_sub(stored.bytes);
-        }
-        self.prune(stored.node);
     }
 }

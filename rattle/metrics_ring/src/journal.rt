@@ -1,0 +1,46 @@
+//! What one batch did to the ring so far, so that all of it can be undone from the newest change on.
+//!
+//! Nothing that a batch displaces is freed before the batch is committed, and room for each entry is reserved before
+//! the change that it is for. So undoing never allocates, and can't fail.
+
+use metrics_sketch::ExpHistogram;
+use crate::delta::IngestDelta;
+use crate::error::Refusal;
+use crate::series::{Point, PointValue, SeriesId, State};
+use crate::prefix::PrefixSlot;
+
+#[derive(Drop)]
+pub enum Op {
+    Created(SeriesId),
+    /// The numbers of the series before a sample.
+    State(SeriesId, State),
+    /// The snapshot that a newer one replaced.
+    Snapshot(SeriesId, Option<ExpHistogram>),
+    Pushed(SeriesId, IngestDelta),
+    Popped(SeriesId, Point, Option<Option<ExpHistogram>>),
+    Joined(SeriesId, usize, PointValue, Option<ExpHistogram>, IngestDelta),
+    /// The empty rings that larger ones replaced, and what they were charged.
+    Grown(SeriesId, Vec<Option<Point>>, Vec<Option<Option<ExpHistogram>>>, u64),
+    /// A reserved catch-all whose metric is in use, though this sample kept labels.
+    Used(SeriesId),
+    /// How many label values the prefix kept.
+    Kept(PrefixSlot, usize),
+    /// The watermarks of the prefix.
+    Marks(PrefixSlot, Option<u64>, Option<u64>),
+}
+
+#[derive(Drop)]
+pub struct Journal { ops: Vec<Op> }
+
+impl Journal {
+    pub fn new() -> Journal { Journal { ops: Vec::new() } }
+    pub fn len(&self) -> usize { self.ops.len() }
+    pub fn get(&self, index: usize) -> Option<&Op> { self.ops.get(index) }
+
+    pub fn reserve(&mut self, count: usize) -> Result<(), Refusal> { self.ops.try_reserve(count).map_err(|_| Refusal::Allocation) }
+
+    /// Notes a change whose room was reserved.
+    pub fn note(&mut self, op: Op) { let _ = self.ops.try_push(op); }
+
+    pub fn pop(&mut self) -> Option<Op> { self.ops.pop() }
+}

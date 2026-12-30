@@ -27,10 +27,6 @@ Decided 2026-12-28 (afk, /quest-afk):
   - Prove `#![never_panics]`, OOM-abort freedom under `specs/Allows.antt` (`("", no_more)` default with `fallible_allocations` on view admission/growth/frame allocation), `CallsNeverPanic`/`CallsEnd` on `IngestDelta` observer hooks, and exact equivalence between incremental view output and brute-force batch evaluation over the underlying `metrics_ring` state using `with_maps`/`Ordered`/`BTree`/`bytes` stdlib rulesets (differential oracle test across random streams with resets, `EndOfSeries`, staleness expiration, falling top-K leaders, expiring `min`/`max` holders, pure `TypeMismatch` rejection vs mixed-tenant `TYPE_MISMATCH_SKIPPED` isolation, `GroupValue::Folded` round-trip, `DataQuality::OVERFLOW_EXCLUDED` signaling on filtered overflowed scopes, post-restart `run_id` event survival, and series churn).
   - Benchmark per-sample update cost and 1s tick latency at 10,000 active series × 20 concurrent live views (targeting sub-millisecond ticks).
 
-## Required
-
-- [Rewrite metrics_ring v2: pooled overflow, string interning, fail-closed auth/dedup, and O(1) live hooks](/quest/m1/ring-reshape-and-live-hooks.md) - supplies hardened `HotRing` v2, `first_series`/`IngestDelta` hooks, and prefix `DataQuality` watermarks
-
 ## Related
 
 - [Unified 3-tier range query reader and live handoff (metrics_store)](/quest/m2/three-tier-range-reader.md) - hands historical queries off cleanly into this live tail

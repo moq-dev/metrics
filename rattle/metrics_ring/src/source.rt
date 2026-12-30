@@ -1,0 +1,95 @@
+//! Who sent a batch and what may come of it. The ring writes only where the source's grant and role reach.
+
+use metrics_core::{Grant, PrincipalRole, Scope};
+use metrics_wire::batch::Batch;
+use metrics_wire::model::Labels;
+use crate::error::BackpressureReason;
+
+/// Who sent a batch, as the collector or relay authenticated it. Nothing here comes from the frame.
+#[derive(Drop)]
+pub struct Source {
+    pub(crate) emitter_id: u64,
+    pub(crate) grant: Grant,
+    pub(crate) role: PrincipalRole,
+    pub(crate) metadata: Labels,
+}
+
+impl Source {
+    /// The verified metadata, such as the node and region, replaces the peer's labels of the same keys.
+    pub fn new(emitter_id: u64, grant: Grant, role: PrincipalRole, verified_metadata: Labels) -> Source
+        ensures { (result.grant ≡ grant) × (result.role ≡ role) }
+    { Source { emitter_id, grant, role, metadata: verified_metadata } }
+
+    /// Whether the source may write this metric or kind of event at this scope.
+    fn allows(&self, scope: &Scope, name: &str) -> bool
+        ensures { result ≡ true → specs.Permitted self.now.grant self.now.role scope.now.text name.now }
+    { self.grant.allows(scope) && self.role.allows_write(scope, name) }
+
+    /// Whether the source may write all of a batch.
+    pub(crate) fn allows_batch(&self, batch: &Batch) -> bool
+        ensures { result ≡ true → specs.PermittedBatch self.now.grant self.now.role batch.now.groups batch.now.events }
+    {
+        for group in batch.groups() { if !self.allows(group.scope(), group.name()) { return false; } }
+        for event in batch.events() { if !self.allows(event.scope(), event.kind()) { return false; } }
+        true
+    }
+}
+
+/// What became of each sample and event of a batch that was applied. Every one is in exactly one of these.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct CommitSummary {
+    pub stored: u32,
+    /// Delta samples that an overflow series counted.
+    pub folded: u32,
+    pub events_stored: u32,
+    /// Samples of a new series that no limit had room for.
+    pub dropped_cardinality: u32,
+    /// Samples older than the window, or than what an ordered series already has.
+    pub dropped_late: u32,
+    pub dropped_future: u32,
+    pub dropped_kind: u32,
+    /// Samples that would carry a total beyond what its type holds.
+    pub dropped_range: u32,
+    /// Samples for which no bytes were left, and Delta samples that `max_bytes` could never hold.
+    pub dropped_bytes: u32,
+    /// End markers of a series that isn't here, such as one that was folded.
+    pub unmatched_ends: u32,
+    pub dropped_events_duplicate: u32,
+    /// Events outside the window, and those that no limit had room for.
+    pub dropped_events_limit: u32,
+}
+
+impl CommitSummary {
+    pub(crate) fn new() -> CommitSummary {
+        CommitSummary {
+            stored: 0, folded: 0, events_stored: 0, dropped_cardinality: 0, dropped_late: 0, dropped_future: 0, dropped_kind: 0,
+            dropped_range: 0, dropped_bytes: 0, unmatched_ends: 0, dropped_events_duplicate: 0, dropped_events_limit: 0,
+        }
+    }
+
+    /// The samples that changed nothing.
+    pub fn dropped(&self) -> u32 {
+        self.dropped_cardinality.saturating_add(self.dropped_late).saturating_add(self.dropped_future).saturating_add(self.dropped_kind)
+            .saturating_add(self.dropped_range).saturating_add(self.dropped_bytes).saturating_add(self.unmatched_ends)
+    }
+
+    pub fn dropped_events(&self) -> u32 { self.dropped_events_duplicate.saturating_add(self.dropped_events_limit) }
+}
+
+/// Whether to acknowledge a batch, drop it, or send it again.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum IngestOutcome {
+    /// The batch counts, and a retry won't. Acknowledge it.
+    Committed(CommitSummary),
+    /// The batch counted before. Acknowledge it again.
+    Duplicate,
+    /// Nothing of the batch was applied. Don't acknowledge it, and let it come again later.
+    Backpressure(BackpressureReason),
+    /// The batch is too far behind the newest of its run to tell whether it counted. No retry can help.
+    Stale,
+    /// The source may not write some of the batch, so nothing of it was applied.
+    Unauthorized,
+    /// The collector's time went further ahead than `max_clock_jump_ms`, so nothing was applied. If the clock of the
+    /// host is right, call `HotRing::advance_clock` and ingest again.
+    ClockJump { current_ms: u64, received_ms: u64 },
+}

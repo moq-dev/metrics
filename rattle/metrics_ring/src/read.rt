@@ -1,90 +1,229 @@
-//! Reads for live views and block writers. A key names one series or event until it is evicted, and finds nothing after.
+//! Reads for live views and block writers. A key names one series, prefix or event until it is evicted, and finds nothing after.
 
+use metrics_core::{ScopeKind, ScopeSelector, TimeRange};
 use metrics_wire::batch::HistogramSummary;
 use metrics_wire::model::{BucketRun, CounterValue, Event, ExpHistogram, GaugeValue, Labels};
+use crate::delta::IngestDelta;
+use crate::error::RingError;
+use crate::identity::{LabelValue, SeriesClass, StoredLabel};
+use crate::key::{EventKey, PrefixKey, SealToken, SeriesKey};
 use crate::limits::Stats;
-use crate::series::{Point, PointKind, PointValue, Series, StreamKind};
+use crate::prefix::{EventSlot, Prefix, PrefixSlot};
+use crate::series::{ExactSeries, OverflowSeries, Point, PointKind, PointValue, Series, SeriesId, StreamKind};
+use crate::slab::{Slab, Slot};
 use crate::table::{HotRing, StoredEvent};
 
 fn length(count: usize) -> u32 { u32::try_from(count).unwrap_or(u32::MAX) }
 
-/// Whether a prefix covers a scope: it is empty, or the same, or ends where a segment of the scope does.
-fn covers(prefix: &str, scope: &str) -> bool {
-    if prefix.is_empty() || prefix == scope { return true; }
-    scope.starts_with(prefix) && scope.as_bytes().get(prefix.len()) == Some(&b'/')
+fn next_used<K>(slab: &Slab<K, Series>, start: u32) -> Option<Slot<K>> {
+    let mut at = start;
+    for _ in 0..=slab.len() {
+        // At most `unused` slots are passed over, and each is one of these.
+        let slot = slab.used_from(at)?;
+        if slab.get(slot)?.state.is_used { return Some(slot); }
+        at = slot.index().saturating_add(1);
+    }
+    None
+}
+
+/// The first one from here on in the list of a prefix that readers may see.
+fn first_listed<K>(slab: &Slab<K, Series>, from: Option<Slot<K>>) -> Option<Slot<K>> {
+    let mut at = from;
+    for _ in 0..slab.len() {
+        let slot = at?;
+        if slab.get(slot)?.state.is_used { return Some(slot); }
+        at = slab.next(slot);
+    }
+    None
 }
 
 impl HotRing {
-    pub fn stats(&self) -> Stats { self.stats }
+    pub fn stats(&self) -> Stats {
+        let mut stats = self.stats;
+        stats.evicted_series = self.evicted.series;
+        stats.evicted_points = stats.evicted_points.saturating_add(self.evicted.points);
+        stats.unflushed_points = stats.unflushed_points.saturating_add(self.evicted.unflushed_points);
+        stats
+    }
+
     /// What is charged against `max_bytes`: every table, and an upper bound of the heap of what is in them.
     pub fn memory_bytes(&self) -> u64 { self.budget.used() }
-    pub fn series_count(&self) -> u32 { self.series.len() }
+    /// The series that had a sample.
+    pub fn series_count(&self) -> u32 { self.exact.len().saturating_add(self.overflow.len()).saturating_sub(self.unused) }
     /// The prefixes of all scopes, with the empty one.
     pub fn prefix_count(&self) -> u32 { self.prefixes.len() }
+    /// Tells this ring from any other, such as the one before a restart, whose cursors were others. It is never 0.
+    pub fn ring_epoch(&self) -> u128 { self.ring_epoch }
 
-    /// The first series, or the first one in a slot after that of `key`, which may be gone.
-    pub fn next_series(&self, key: Option<u64>) -> Option<u64> {
-        let start = match key { Some(key) => ((key & 0xffff_ffff) as u32).checked_add(1)?, None => 0 };
-        self.series.key(self.series.used_from(start)?)
+    /// The oldest change that wasn't taken yet.
+    pub fn next_delta(&mut self) -> Option<IngestDelta> { self.deltas.next() }
+    /// Whether changes were lost, because more than `max_deltas` waited. None come until `resync`.
+    pub fn is_lagged(&self) -> bool { self.deltas.is_lagged() }
+    /// Drops all changes that wait, and publishes the later ones again. The reader then builds its views from the ring.
+    pub fn resync(&mut self) { self.deltas.resync(); }
+
+    fn exact_key(&self, at: Slot<ExactSeries>) -> Option<SeriesKey> { self.series_key(SeriesId::Exact(at)) }
+    fn overflow_key(&self, at: Slot<OverflowSeries>) -> Option<SeriesKey> { self.series_key(SeriesId::Overflow(at)) }
+
+    /// The first series, or the first one in a slot after that of `key`, which may be gone. The overflow ones come last.
+    pub fn next_series(&self, key: Option<SeriesKey>) -> Option<SeriesKey> {
+        let start = match key {
+            Some(key) => { if key.ring != self.ring_tag() { return None; } ((key.slot & 0xffff_ffff) as u32).saturating_add(1) }
+            None => 0,
+        };
+        let is_overflow = key.map_or(false, |key| key.is_overflow);
+        if !is_overflow { if let Some(at) = next_used(&self.exact, start) { return self.exact_key(at); } }
+        self.overflow_key(next_used(&self.overflow, if is_overflow { start } else { 0 })?)
+    }
+
+    fn resolve(&self, key: SeriesKey) -> Option<SeriesId> {
+        if key.ring != self.ring_tag() { return None; }
+        Some(if key.is_overflow { SeriesId::Overflow(self.overflow.resolve(key.slot)?) } else { SeriesId::Exact(self.exact.resolve(key.slot)?) })
     }
 
     /// The series, for other crates of Rattle.
-    pub fn series(&self, key: u64) -> Option<&Series> { self.series.get(self.series.resolve(key)?) }
+    pub fn series(&self, key: SeriesKey) -> Option<&Series> { self.series_of(self.resolve(key)?) }
 
     /// The scope, which for an overflow series is the prefix that it is for, and empty for that of all scopes.
-    pub fn series_scope(&self, key: u64) -> Option<&str> { Some(self.prefixes.get(self.series(key)?.node)?.scope.as_str()) }
-    pub fn series_overflow(&self, key: u64) -> Option<bool> { Some(self.series(key)?.overflow) }
-    pub fn series_name(&self, key: u64) -> Option<&str> { Some(self.series(key)?.name.as_str()) }
-    pub fn series_kind(&self, key: u64) -> Option<StreamKind> { Some(self.series(key)?.kind) }
-    pub fn series_start_ms(&self, key: u64) -> Option<u64> { self.series(key)?.start_ms }
+    pub fn series_scope(&self, key: SeriesKey) -> Option<&str> { Some(self.prefixes.get(self.series(key)?.node)?.scope.as_str()) }
+    pub fn series_prefix(&self, key: SeriesKey) -> Option<PrefixKey> { self.prefix_key(self.series(key)?.node) }
+    /// Whether the series has samples of one stream or adds up many, and what of their labels is left.
+    pub fn series_class(&self, key: SeriesKey) -> Option<SeriesClass> { Some(self.series(key)?.class) }
+    pub fn series_name(&self, key: SeriesKey) -> Option<&str> { self.symbols.text(self.series(key)?.name) }
+    pub fn series_kind(&self, key: SeriesKey) -> Option<StreamKind> { Some(self.series(key)?.kind) }
+    pub fn series_start_ms(&self, key: SeriesKey) -> Option<u64> { self.series(key)?.state.start_ms }
     /// The last value of a cumulative counter as it was sent. The increases of its points give those since its last reset.
-    pub fn series_last_counter(&self, key: u64) -> Option<CounterValue> { self.series(key)?.last }
+    pub fn series_last_counter(&self, key: SeriesKey) -> Option<CounterValue> { self.series(key)?.state.last }
     /// When the series ended, unless it went on since.
-    pub fn series_ended_ms(&self, key: u64) -> Option<u64> { self.series(key)?.ended_ms }
+    pub fn series_ended_ms(&self, key: SeriesKey) -> Option<u64> { self.series(key)?.state.ended_ms }
     /// All increases since the series is here. For a histogram, the number of its observations.
-    pub fn series_total(&self, key: u64) -> Option<CounterValue> { Some(self.series(key)?.total) }
-    pub fn series_label_count(&self, key: u64) -> Option<u32> { Some(length(self.series(key)?.labels.pairs().len())) }
-    pub fn series_label_key(&self, key: u64, label: u32) -> Option<&str> { label_key(&self.series(key)?.labels, label) }
-    pub fn series_label_value(&self, key: u64, label: u32) -> Option<&str> { label_value(&self.series(key)?.labels, label) }
-    pub fn series_point_count(&self, key: u64) -> Option<u32> { Some(length(self.series(key)?.points.len())) }
+    pub fn series_total(&self, key: SeriesKey) -> Option<CounterValue> { Some(self.series(key)?.state.total) }
+    pub fn series_label_count(&self, key: SeriesKey) -> Option<u32> { Some(length(self.series(key)?.labels.len())) }
+    fn series_label(&self, key: SeriesKey, label: u32) -> Option<StoredLabel> { self.series(key)?.labels.get(label as usize).copied() }
+    pub fn series_label_key(&self, key: SeriesKey, label: u32) -> Option<&str> { self.symbols.text(self.series_label(key, label)?.key) }
+    /// Nothing for a value that was folded, which `series_label_folded` tells.
+    pub fn series_label_value(&self, key: SeriesKey, label: u32) -> Option<&str> {
+        match self.series_label(key, label)?.value { LabelValue::Exact(value) => self.symbols.text(value), LabelValue::Folded => None }
+    }
+    pub fn series_label_folded(&self, key: SeriesKey, label: u32) -> Option<bool> { Some(self.series_label(key, label)?.value == LabelValue::Folded) }
+    pub fn series_point_count(&self, key: SeriesKey) -> Option<u32> { Some(length(self.series(key)?.points.len())) }
 
-    /// The total of all integer Delta counters of this name at or below the prefix, with every folded one. An empty prefix
-    /// has all scopes. A series that is evicted takes its total with it. `None` if the sum has no value in a `u64`. This looks at every series.
-    pub fn delta_total(&self, prefix: &str, name: &str) -> Option<u64> {
+    fn prefix_key(&self, at: PrefixSlot) -> Option<PrefixKey> { Some(PrefixKey { slot: self.prefixes.key(at)?, ring: self.ring_tag() }) }
+
+    fn prefix_slot(&self, key: PrefixKey) -> Option<PrefixSlot> {
+        if key.ring != self.ring_tag() { return None; }
+        self.prefixes.resolve(key.slot)
+    }
+
+    fn prefix_of(&self, key: PrefixKey) -> Option<&Prefix> { self.prefixes.get(self.prefix_slot(key)?) }
+
+    /// The prefix that every scope is below. It has the overflow of those that no other prefix has room for.
+    pub fn root_prefix(&self) -> Option<PrefixKey> { self.prefix_key(self.root) }
+
+    /// The prefix of this very scope, if anything is at or below it.
+    pub fn find_prefix(&self, scope: &str) -> Option<PrefixKey> { self.prefix_key(self.find_scope(scope)?) }
+
+    fn find_scope(&self, scope: &str) -> Option<PrefixSlot> {
+        let node = self.nearest(scope);
+        if self.prefixes.get(node)?.scope.as_str() == scope { Some(node) } else { None }
+    }
+
+    pub fn prefix_scope(&self, key: PrefixKey) -> Option<&str> { Some(self.prefix_of(key)?.scope.as_str()) }
+    pub fn prefix_parent(&self, key: PrefixKey) -> Option<PrefixKey> { self.prefix_key(self.prefix_of(key)?.parent?) }
+    /// The first of the prefixes that are one segment longer.
+    pub fn first_child(&self, key: PrefixKey) -> Option<PrefixKey> { self.prefix_key(self.prefix_of(key)?.first_child?) }
+    /// The next one of the same parent.
+    pub fn next_sibling(&self, key: PrefixKey) -> Option<PrefixKey> { self.prefix_key(self.prefixes.next(self.prefix_slot(key)?)?) }
+    /// The first series of this very scope that keeps all its labels.
+    pub fn first_series(&self, key: PrefixKey) -> Option<SeriesKey> { self.exact_key(first_listed(&self.exact, self.prefix_of(key)?.first_series)?) }
+    /// The first series that takes what is over a limit at this prefix.
+    pub fn first_overflow(&self, key: PrefixKey) -> Option<SeriesKey> { self.overflow_key(first_listed(&self.overflow, self.prefix_of(key)?.first_overflow)?) }
+    /// The next one after `first_series` or `first_overflow`.
+    pub fn next_in_prefix(&self, key: SeriesKey) -> Option<SeriesKey> {
+        match self.resolve(key)? {
+            SeriesId::Exact(at) => self.exact_key(first_listed(&self.exact, self.exact.next(at))?),
+            SeriesId::Overflow(at) => self.overflow_key(first_listed(&self.overflow, self.overflow.next(at))?),
+        }
+    }
+    /// When a sample was last folded here, or at a longer prefix that is gone. Exact series aren't all from then on.
+    pub fn last_overflow_ms(&self, key: PrefixKey) -> Option<u64> { self.prefix_of(key)?.last_overflow_ms }
+    /// When a sample was last refused for a limit here, or at a longer prefix that is gone.
+    pub fn last_cardinality_drop_ms(&self, key: PrefixKey) -> Option<u64> { self.prefix_of(key)?.last_cardinality_drop_ms }
+
+    /// The prefix after this one in the tree below `top`, whose children are only visited if `is_deep`.
+    fn next_below(&self, top: PrefixSlot, from: PrefixSlot, is_deep: bool) -> Option<PrefixSlot> {
+        let first = self.prefixes.get(from)?.first_child;
+        if is_deep && first.is_some() { return first; }
+        let mut at = from;
+        for _ in 0..=metrics_core::scope::MAX_SCOPE_PARTS {
+            if at == top { return None; }
+            let next = self.prefixes.next(at);
+            if next.is_some() { return next; }
+            at = self.prefixes.get(at)?.parent?;
+        }
+        None
+    }
+
+    /// The total of all integer Delta counters of this name that the selector has, with what was folded at its prefixes.
+    /// Without a selector it has every scope and the overflow of all, so nothing that was counted is missing. That is only
+    /// for the operator of the collector. A series that is evicted takes its total with it. `None` if the sum has no value
+    /// in a `u64`. This looks only at the series of those prefixes.
+    pub fn delta_total(&self, selector: Option<&ScopeSelector>, name: &str) -> Option<u64> {
+        let top = match selector { Some(selector) => self.find_scope(selector.prefix()), None => Some(self.root) };
+        let Some(top) = top else { return Some(0); };
         let mut total = 0u64;
-        let mut at = self.series.used_from(0);
-        for _ in 0..self.series.len() {
-            let Some(index) = at else { break; };
-            let series = self.series.get(index)?;
-            if series.kind == StreamKind::DeltaInteger && series.name.as_str() == name {
-                if covers(prefix, &self.prefixes.get(series.node)?.scope) {
-                    if let CounterValue::Integer(value) = series.total { total = total.checked_add(value)?; }
-                }
+        let mut at = Some(top);
+        for _ in 0..self.prefixes.len() {
+            let Some(node) = at else { break; };
+            let prefix = self.prefixes.get(node)?;
+            let (has_exact, has_overflow, is_deep) = match selector {
+                Some(selector) => (
+                    selector.matches(&prefix.scope, false),
+                    selector.matches(&prefix.scope, true),
+                    match selector.kind { ScopeKind::Exact | ScopeKind::Overflow => false, ScopeKind::Direct => node == top, ScopeKind::Recursive => true },
+                ),
+                None => (true, true, true),
+            };
+            if has_exact { total = total.checked_add(self.listed_total(&self.exact, prefix.first_series, name)?)?; }
+            if has_overflow { total = total.checked_add(self.listed_total(&self.overflow, prefix.first_overflow, name)?)?; }
+            at = self.next_below(top, node, is_deep);
+        }
+        Some(total)
+    }
+
+    fn listed_total<K>(&self, slab: &Slab<K, Series>, first: Option<Slot<K>>, name: &str) -> Option<u64> {
+        let mut total = 0u64;
+        let mut at = first;
+        for _ in 0..slab.len() {
+            let Some(slot) = at else { break; };
+            let series = slab.get(slot)?;
+            if series.kind == StreamKind::DeltaInteger && self.symbols.is(series.name, name) {
+                if let CounterValue::Integer(value) = series.state.total { total = total.checked_add(value)?; }
             }
-            at = self.series.used_from(index.saturating_add(1));
+            at = slab.next(slot);
         }
         Some(total)
     }
 
     /// The points of a series are in the order of their cursors, the oldest at index 0.
-    pub fn point(&self, key: u64, index: u32) -> Option<&Point> { self.series(key)?.points.get(index as usize) }
-    pub fn point_timestamp_ms(&self, key: u64, index: u32) -> Option<u64> { Some(self.point(key, index)?.timestamp_ms) }
-    pub fn point_start_ms(&self, key: u64, index: u32) -> Option<u64> { self.point(key, index)?.start_ms }
-    pub fn point_cursor(&self, key: u64, index: u32) -> Option<u64> { Some(self.point(key, index)?.cursor) }
-    pub fn point_kind(&self, key: u64, index: u32) -> Option<PointKind> { Some(self.point(key, index)?.kind) }
+    pub fn point(&self, key: SeriesKey, index: u32) -> Option<&Point> { self.series(key)?.points.get(index as usize) }
+    pub fn point_timestamp_ms(&self, key: SeriesKey, index: u32) -> Option<u64> { Some(self.point(key, index)?.timestamp_ms) }
+    pub fn point_start_ms(&self, key: SeriesKey, index: u32) -> Option<u64> { self.point(key, index)?.start_ms }
+    pub fn point_cursor(&self, key: SeriesKey, index: u32) -> Option<u64> { Some(self.point(key, index)?.cursor) }
+    pub fn point_kind(&self, key: SeriesKey, index: u32) -> Option<PointKind> { Some(self.point(key, index)?.kind) }
 
-    pub fn point_counter(&self, key: u64, index: u32) -> Option<CounterValue> {
+    pub fn point_counter(&self, key: SeriesKey, index: u32) -> Option<CounterValue> {
         match self.point(key, index)?.value { PointValue::Counter(value) => Some(value), _ => None }
     }
 
-    pub fn point_gauge(&self, key: u64, index: u32) -> Option<GaugeValue> {
+    pub fn point_gauge(&self, key: SeriesKey, index: u32) -> Option<GaugeValue> {
         match self.point(key, index)?.value { PointValue::Gauge(value) => Some(value), _ => None }
     }
 
     /// The whole histogram of a point, for other crates of Rattle.
-    pub fn histogram(&self, key: u64, index: u32) -> Option<&ExpHistogram> { self.series(key)?.histograms.get(index as usize)?.as_ref() }
+    pub fn histogram(&self, key: SeriesKey, index: u32) -> Option<&ExpHistogram> { self.series(key)?.histograms.get(index as usize)?.as_ref() }
 
-    pub fn point_histogram(&self, key: u64, index: u32) -> Option<HistogramSummary> {
+    pub fn point_histogram(&self, key: SeriesKey, index: u32) -> Option<HistogramSummary> {
         let histogram = self.histogram(key, index)?;
         Some(HistogramSummary {
             scale: histogram.scale().get(),
@@ -99,26 +238,25 @@ impl HotRing {
             negative_runs: length(histogram.negative().len()),
         })
     }
-    pub fn point_positive_run(&self, key: u64, index: u32, run: u32) -> Option<BucketRun> {
+    pub fn point_positive_run(&self, key: SeriesKey, index: u32, run: u32) -> Option<BucketRun> {
         self.histogram(key, index)?.positive().get(run as usize).copied()
     }
-    pub fn point_negative_run(&self, key: u64, index: u32, run: u32) -> Option<BucketRun> {
+    pub fn point_negative_run(&self, key: SeriesKey, index: u32, run: u32) -> Option<BucketRun> {
         self.histogram(key, index)?.negative().get(run as usize).copied()
     }
 
     /// The first point at or after `from` whose time is in the range. Late Delta samples come after newer ones, so a
     /// range can have gaps.
-    pub fn next_in_range(&self, key: u64, from: u32, start_ms: u64, end_ms: u64) -> Option<u32> {
+    pub fn next_in_range(&self, key: SeriesKey, from: u32, range: TimeRange) -> Option<u32> {
         let series = self.series(key)?;
         for index in from as usize..series.points.len() {
-            let point = series.points.get(index)?;
-            if point.timestamp_ms >= start_ms && point.timestamp_ms <= end_ms { return u32::try_from(index).ok(); }
+            if range.contains(series.points.get(index)?.timestamp_ms) { return u32::try_from(index).ok(); }
         }
         None
     }
 
     /// The first point that was stored after this cursor, by halving.
-    pub fn first_after(&self, key: u64, cursor: u64) -> Option<u32> {
+    pub fn first_after(&self, key: SeriesKey, cursor: u64) -> Option<u32> {
         let series = self.series(key)?;
         let mut low = 0usize;
         let mut high = series.points.len();
@@ -130,40 +268,55 @@ impl HotRing {
         if low < series.points.len() { u32::try_from(low).ok() } else { None }
     }
 
-    /// Fixes every point and event that is here, and gives the cursor of the newest. Later folded samples get points of
-    /// their own, so a block writer can read up to this cursor while samples come in.
-    pub fn seal(&mut self) -> u64 {
+    /// Fixes every point and event that is here. Later folded samples get points of their own, so a block writer can read
+    /// up to the cursor of the token while samples come in.
+    pub fn seal(&mut self) -> SealToken {
         self.sealed = self.cursor.saturating_sub(1);
-        self.sealed
+        SealToken { ring_epoch: self.ring_epoch, cursor: self.sealed }
     }
 
-    /// Says that everything up to this cursor is stored elsewhere. No cursor beyond the last seal counts.
-    pub fn mark_flushed(&mut self, cursor: u64) { self.flushed = self.flushed.max(cursor.min(self.sealed)); }
+    /// Says that everything up to a seal is stored elsewhere. A token of another ring, or from before what is flushed
+    /// already, is refused.
+    pub fn mark_flushed(&mut self, token: SealToken) -> Result<(), RingError>
+        ensures { result ≡ Ok tt → (token.ring_epoch ≡ self.old.ring_epoch) × (self.new.flushed ≡ token.cursor) }
+    {
+        if token.ring_epoch != self.ring_epoch || token.cursor > self.sealed || token.cursor < self.flushed { return Err(RingError::StaleSeal); }
+        self.flushed = token.cursor;
+        Ok(())
+    }
     pub fn flushed_cursor(&self) -> u64 { self.flushed }
 
-    fn stored_event(&self, key: u64) -> Option<&StoredEvent> { self.events.get(self.events.resolve(key)?) }
+    fn event_slot(&self, key: EventKey) -> Option<EventSlot> {
+        if key.ring != self.ring_tag() { return None; }
+        self.events.resolve(key.slot)
+    }
+    fn stored_event(&self, key: EventKey) -> Option<&StoredEvent> { self.events.get(self.event_slot(key)?) }
 
     pub fn event_count(&self) -> u32 { self.events.len() }
-    /// The oldest event.
-    pub fn first_event(&self) -> Option<u64> { self.events.key(self.events.oldest()?) }
-    /// The one that came next.
-    pub fn next_event(&self, key: u64) -> Option<u64> { self.events.key(self.events.newer(self.events.resolve(key)?)?) }
+    /// The oldest event of all prefixes.
+    pub fn oldest_event(&self) -> Option<EventKey> { self.event_key(self.events.oldest()?) }
+    /// The one that came next, at any prefix.
+    pub fn newer_event(&self, key: EventKey) -> Option<EventKey> { self.event_key(self.events.newer(self.event_slot(key)?)?) }
+    /// The oldest event of this very scope.
+    pub fn first_event(&self, key: PrefixKey) -> Option<EventKey> { self.event_key(self.prefix_of(key)?.first_event?) }
+    /// The one that came next at the same scope.
+    pub fn next_event(&self, key: EventKey) -> Option<EventKey> { self.event_key(self.events.next(self.event_slot(key)?)?) }
 
     /// The event, for other crates of Rattle.
-    pub fn event(&self, key: u64) -> Option<&Event> { Some(&self.stored_event(key)?.event) }
-    pub fn event_cursor(&self, key: u64) -> Option<u64> { Some(self.stored_event(key)?.cursor) }
-    pub fn event_emitter_id(&self, key: u64) -> Option<u64> { Some(self.stored_event(key)?.emitter_id) }
-    pub fn event_run_id(&self, key: u64) -> Option<u128> { Some(self.stored_event(key)?.run_id) }
-    pub fn event_seq(&self, key: u64) -> Option<u64> { Some(self.event(key)?.seq()) }
-    pub fn event_timestamp_ms(&self, key: u64) -> Option<u64> { Some(self.event(key)?.timestamp_ms()) }
-    pub fn event_scope(&self, key: u64) -> Option<&str> { Some(self.event(key)?.scope().as_str()) }
-    pub fn event_kind(&self, key: u64) -> Option<&str> { Some(self.event(key)?.kind()) }
-    pub fn event_label_count(&self, key: u64) -> Option<u32> { Some(length(self.event(key)?.labels().pairs().len())) }
-    pub fn event_label_key(&self, key: u64, label: u32) -> Option<&str> { label_key(self.event(key)?.labels(), label) }
-    pub fn event_label_value(&self, key: u64, label: u32) -> Option<&str> { label_value(self.event(key)?.labels(), label) }
-    pub fn event_field_count(&self, key: u64) -> Option<u32> { Some(length(self.event(key)?.fields().len())) }
-    pub fn event_field_key(&self, key: u64, field: u32) -> Option<&str> { Some(self.event(key)?.fields().get(field as usize)?.key()) }
-    pub fn event_field_value(&self, key: u64, field: u32) -> Option<&str> { Some(self.event(key)?.fields().get(field as usize)?.value()) }
+    pub fn event(&self, key: EventKey) -> Option<&Event> { Some(&self.stored_event(key)?.event) }
+    pub fn event_cursor(&self, key: EventKey) -> Option<u64> { Some(self.stored_event(key)?.cursor) }
+    pub fn event_emitter_id(&self, key: EventKey) -> Option<u64> { Some(self.stored_event(key)?.emitter_id) }
+    pub fn event_run_id(&self, key: EventKey) -> Option<u128> { Some(self.stored_event(key)?.run_id) }
+    pub fn event_seq(&self, key: EventKey) -> Option<u64> { Some(self.event(key)?.seq()) }
+    pub fn event_timestamp_ms(&self, key: EventKey) -> Option<u64> { Some(self.event(key)?.timestamp_ms()) }
+    pub fn event_scope(&self, key: EventKey) -> Option<&str> { Some(self.event(key)?.scope().as_str()) }
+    pub fn event_kind(&self, key: EventKey) -> Option<&str> { Some(self.event(key)?.kind()) }
+    pub fn event_label_count(&self, key: EventKey) -> Option<u32> { Some(length(self.event(key)?.labels().pairs().len())) }
+    pub fn event_label_key(&self, key: EventKey, label: u32) -> Option<&str> { label_key(self.event(key)?.labels(), label) }
+    pub fn event_label_value(&self, key: EventKey, label: u32) -> Option<&str> { label_value(self.event(key)?.labels(), label) }
+    pub fn event_field_count(&self, key: EventKey) -> Option<u32> { Some(length(self.event(key)?.fields().len())) }
+    pub fn event_field_key(&self, key: EventKey, field: u32) -> Option<&str> { Some(self.event(key)?.fields().get(field as usize)?.key()) }
+    pub fn event_field_value(&self, key: EventKey, field: u32) -> Option<&str> { Some(self.event(key)?.fields().get(field as usize)?.value()) }
 }
 
 fn label_key(labels: &Labels, index: u32) -> Option<&str> { Some(labels.pairs().get(index as usize)?.key()) }

@@ -36,15 +36,15 @@ function wire(api) {
 		const lent = option("str", value);
 		return lent === null ? null : types.str.split(lent);
 	};
-	const number = (value) => {
-		const got = api.metrics_core.Finite.get(value);
+	const number = (value, nonNegative = false) => {
+		const got = (nonNegative ? api.metrics_core.NonNegativeFinite : api.metrics_core.Finite).get(value);
 		value[Symbol.dispose]();
 		return got;
 	};
 	const tagged = (type, value) => {
 		if (value === null) return null;
 		const { tag, fields } = own[type].split(value);
-		return [tag, tag === "Float" ? number(fields._0) : fields._0];
+		return [tag, tag === "Float" ? number(fields._0, type === "CounterValue") : fields._0];
 	};
 	const range = (count) => Array.from({ length: count }, (_, index) => index);
 	const run = (value) => {
@@ -56,10 +56,10 @@ function wire(api) {
 		finite: (value) => option("metrics_core_number_Finite", api.metrics_core.Finite.new(value)),
 		start: (value) => own.Temporality.make("Cumulative", { start_ms: some("u64", value) }),
 		delta: (window_ms) => own.Temporality.make("Delta", { window_ms }),
-		counter: (tag, value) => own.SampleValue.make("Counter", { _0: own.CounterValue.make(tag, { _0: value }) }),
-		gauge: (tag, value) => own.SampleValue.make("Gauge", { _0: own.GaugeValue.make(tag, { _0: value }) }),
-		histogramValue: (value) => own.SampleValue.make("Histogram", { _0: value }),
-		ended: () => own.SampleValue.make("EndOfSeries", {}),
+		counter: (tag, value) => ({ tag: "Counter", counterTag: tag, value: own.SampleValue.make("Counter", { _0: own.CounterValue.make(tag, { _0: tag === "Float" ? option("metrics_core_number_NonNegativeFinite", api.metrics_core.NonNegativeFinite.new(Math.abs(value))) : value }) }) }),
+		gauge: (tag, value) => ({ tag: "Gauge", gaugeTag: tag, value: own.SampleValue.make("Gauge", { _0: own.GaugeValue.make(tag, { _0: value }) }) }),
+		histogramValue: (value) => ({ tag: "Histogram", value: own.SampleValue.make("Histogram", { _0: value }) }),
+		ended: () => ({ tag: "EndOfSeries", value: own.SampleValue.make("EndOfSeries", {}) }),
 		insert: (labels, key, value) => result("unit", call(own.Labels.insert, labels, key, value)),
 		labels: (pairs) => {
 			const labels = own.Labels.empty();
@@ -81,10 +81,37 @@ function wire(api) {
 				slice(positive), slice(negative), total, w.finite(sum), some("metrics_sketch_exp_Bounds", bounds));
 			return ok("exp_ExpHistogram", made);
 		},
-		sample: (...args) => result("metrics_wire_model_MetricSample", call(own.MetricSample.new, ...args)),
+		sample: (at, scope, name, labels, temporality, descriptor) => {
+			const { tag: valueTag, counterTag, gaugeTag, value } = descriptor;
+			const { tag: timeTag, fields: timeFields } = own.Temporality.split(temporality);
+			let kind;
+			let start = some("u64", null);
+			if (valueTag === "Counter") {
+				if (timeTag === "Delta") {
+					kind = own.SeriesKind.make(counterTag === "Integer" ? "DeltaCounterInt" : "DeltaCounterFloat", { window_ms: timeFields.window_ms });
+				} else {
+					kind = own.SeriesKind.make(counterTag === "Integer" ? "CumulativeCounterInt" : "CumulativeCounterFloat", {});
+					start = some("u64", option("u64", timeFields.start_ms));
+				}
+			} else if (valueTag === "Histogram") {
+				if (timeTag === "Delta") kind = own.SeriesKind.make("DeltaHistogram", { window_ms: timeFields.window_ms });
+				else {
+					kind = own.SeriesKind.make("CumulativeHistogram", {});
+					start = some("u64", option("u64", timeFields.start_ms));
+				}
+			} else if (valueTag === "Gauge") {
+				kind = own.SeriesKind.make(gaugeTag === "Integer" ? "GaugeInt" : "GaugeFloat", {});
+			} else {
+				kind = own.SeriesKind.make("UntypedEndOfSeries", {});
+			}
+			return result("metrics_wire_model_MetricSample", call(own.MetricSample.new_typed, at, scope, name, labels, kind, start, value));
+		},
 		event: (...args) => result("metrics_wire_model_Event", call(own.Event.new, ...args)),
 		field: (event, key, value) => result("unit", call(own.Event.push_field, event, key, value)),
-		batch: own.Batch.new,
+		batch: (runId, batchId) => {
+			const made = result("metrics_wire_model_RunId", call(own.RunId.new, runId));
+			return call(own.Batch.new, made, batchId);
+		},
 		pushSample: (batch, sample) => result("unit", own.Batch.push_sample(batch, sample)),
 		pushEvent: (batch, event) => result("unit", own.Batch.push_event(batch, event)),
 		encode: (batch) => {
@@ -98,6 +125,7 @@ function wire(api) {
 			const b = own.Batch;
 			const temporality = (index) => {
 				const got = option("metrics_wire_model_Temporality", b.sample_temporality(batch, index));
+				if (got === null) return null;
 				const { tag, fields } = own.Temporality.split(got);
 				return [tag, tag === "Delta" ? fields.window_ms : option("u64", fields.start_ms)];
 			};
@@ -177,15 +205,17 @@ function build(w) {
 	};
 	push(100n, "requests", w.start(50n), w.counter("Integer", 9007199254740993n));
 	push(101n, "requests", w.start(50n), w.counter("Integer", 9007199254740994n));
-	push(103n, "ratio", w.delta(5n), w.counter("Float", w.finite(1.5)));
+	push(103n, "ratio", w.delta(5n), w.counter("Float", 1.5));
 	push(102n, "temperature", w.start(null), w.gauge("Integer", -(2n ** 63n)));
 	push(104n, "load", w.start(null), w.gauge("Float", w.finite(-0)));
 	const histogram = w.histogram(2, 37, 0.25, 3n, 12.5, [-0.3125, Number.MAX_VALUE], [[-8, 1n], [4095, 2n]], [[-7, 4n]]);
 	push(105n, "latency", w.delta(5n), w.histogramValue(histogram));
 	push(106n, "ended", w.start(null), w.ended());
 	const event = w.event(42n, 107n, scope, "ready", w.labels([["region", "eu"]]));
-	assert.equal(w.field(event, "outcome", "ok\n"), null);
+	assert.equal(w.field(event, "outcome", "ok"), null);
 	assert.equal(w.field(event, "detail", ""), null);
+	assert.deepEqual(w.field(event, "detail", "duplicate"), { error: "NonCanonical" });
+	assert.deepEqual(w.field(event, "bad", "line\nfeed"), { error: "Invalid" });
 	assert.equal(w.pushEvent(batch, event), null);
 	return batch;
 }
@@ -201,8 +231,8 @@ const expected = {
 		sample(100n, "requests", ["Cumulative", 50n], "Counter", { counter: ["Integer", 9007199254740993n] }),
 		sample(101n, "requests", ["Cumulative", 50n], "Counter", { counter: ["Integer", 9007199254740994n] }),
 		sample(103n, "ratio", ["Delta", 5n], "Counter", { counter: ["Float", 1.5] }),
-		sample(102n, "temperature", ["Cumulative", null], "Gauge", { gauge: ["Integer", -(2n ** 63n)] }),
-		sample(104n, "load", ["Cumulative", null], "Gauge", { gauge: ["Float", -0] }),
+		sample(102n, "temperature", null, "Gauge", { gauge: ["Integer", -(2n ** 63n)] }),
+		sample(104n, "load", null, "Gauge", { gauge: ["Float", -0] }),
 		sample(105n, "latency", ["Delta", 5n], "Histogram", {
 			histogram: {
 				scale: 2, max_buckets: 37, zero_threshold: 0.25, zero_count: 3n, count: 10n, sum: 12.5, min: -0.3125, max: Number.MAX_VALUE,
@@ -210,15 +240,15 @@ const expected = {
 				negative: [{ offset: -7, count: 4n }],
 			},
 		}),
-		sample(106n, "ended", ["Cumulative", null], "EndOfSeries", {}),
+		sample(106n, "ended", null, "EndOfSeries", {}),
 	],
 	events: [{
-		seq: 42n, at: 107n, scope, kind: "ready", labels: [["region", "eu"]], fields: [["outcome", "ok\n"], ["detail", ""]],
+		seq: 42n, at: 107n, scope, kind: "ready", labels: [["region", "eu"]], fields: [["detail", ""], ["outcome", "ok"]],
 	}],
 };
 
 /** The digest of `seeded` frames that `metrics_wire.rs` also has to write. */
-const CORPUS_DIGEST = 0x1e9e704103e9dd94n;
+const CORPUS_DIGEST = 0x6a987b8bc3722535n;
 const SHARED_BATCHES = 64;
 const MAX = 2n ** 64n - 1n;
 const u64 = (value) => BigInt.asUintN(64, value);
@@ -316,7 +346,7 @@ function* seeded(w) {
 		const value = () => {
 			switch (kind) {
 				case 0n: return w.counter("Integer", integer());
-				case 1n: return w.counter("Float", w.finite(float()));
+				case 1n: return w.counter("Float", Math.abs(float()));
 				case 2n: return w.gauge("Integer", signed());
 				case 3n: return w.gauge("Float", w.finite(float()));
 				case 4n: return histogram();
@@ -342,7 +372,7 @@ function* seeded(w) {
 			const [scope, kind] = [`tenant/s${pick(3)}`, `k${pick(3)}`];
 			const event = w.event(seq, when, scope, kind, drawLabels());
 			for (let fields = pick(4); fields > 0n; fields--) {
-				const [key, value] = [`f${pick(5)}`, "\u00e9".repeat(Number(pick(10)))];
+				const [key, value] = [`f${next()}_${pick(5)}`, "\u00e9".repeat(Number(pick(10)))];
 				assert.equal(w.field(event, key, value), null);
 			}
 			assert.equal(w.pushEvent(batch, event), null);
@@ -386,17 +416,29 @@ api.arena(() => {
 	const batch = build(w);
 	assert.deepEqual(w.dump(batch), expected);
 	assert.deepEqual(w.missing(batch), [null, null, null, null, null]);
-	assert.deepEqual(w.encode(batch), golden);
-	const decoded = w.decode(golden);
+	const frame = w.encode(batch);
+	assert.deepEqual(frame, golden, "the checked-in golden frame is stale");
+	const decoded = w.decode(frame);
 	assert.deepEqual(w.dump(decoded), expected);
 	for (const it of [batch, decoded]) it[Symbol.dispose]();
 
 	assert.equal(w.finite(Number.NaN), null);
 	const own = w.labels([["a", "1"]]);
 	assert.deepEqual(w.insert(own, "a", "2"), { error: "NonCanonical" });
+	assert.deepEqual(w.insert(own, "__peer", "spoof"), { error: "Invalid" });
 	own[Symbol.dispose]();
+	assert.equal(api.types.Option_metrics_core_number_NonNegativeFinite.split(api.metrics_core.NonNegativeFinite.new(-1)).tag, "None");
+	const frameHeader = () => {
+		const header = new Uint8Array(22);
+		header.set(encoder.encode("MW01"));
+		header[4] = 4;
+		header[20] = 1;
+		return header;
+	};
+	assert.deepEqual(w.decode(new Uint8Array([...frameHeader(), 0x80, 0x00])), { error: "NonCanonical" });
+	assert.deepEqual(w.decode(new Uint8Array([...frameHeader(), 2, 1, 0x61, 1, 0x61, 0, 0])), { error: "NonCanonical" });
 	assert.deepEqual(w.sample(5n, "a/../b", "name", w.labels([]), w.start(null), w.ended()), { error: "Invalid" });
-	assert.deepEqual(w.sample(5n, "a", "name", w.labels([]), w.delta(0n), w.ended()), { error: "Invalid" });
+	assert.deepEqual(w.sample(5n, "a", "name", w.labels([]), w.delta(0n), w.counter("Integer", 1n)), { error: "Invalid" });
 	const reversed = api.metrics_sketch.Bounds.new(w.finite(2), w.finite(1));
 	const result = api.types.Result_metrics_sketch_exp_Bounds_metrics_sketch_mapping_SketchError.split(reversed);
 	assert.equal(result.tag, "Err");
@@ -412,6 +454,16 @@ api.arena(() => {
 		for (const byte of roundTrip(w, batches.next().value)) digest = u64((digest ^ BigInt(byte)) * 0x100000001b3n);
 	}
 	assert.equal(digest, CORPUS_DIGEST);
+
+	const groups = w.batch(runId, 2n);
+	for (let index = 0; index < 1024; index++) {
+		const sample = w.sample(BigInt(index), "s", `m${index}`, w.labels([]), w.start(null), w.ended());
+		assert.equal(w.pushSample(groups, sample), null);
+	}
+	const decodedGroups = w.decode(w.encode(groups));
+	assert.equal(api.metrics_wire.Batch.group_count(decodedGroups), 1024);
+	assert.equal(api.metrics_wire.Batch.sample_count(decodedGroups), 1024);
+	for (const it of [groups, decodedGroups]) it[Symbol.dispose]();
 });
 
 for (let cut = 0; cut < golden.length; cut++) {

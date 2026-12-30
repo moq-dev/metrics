@@ -49,10 +49,6 @@ Decided 2026-12-29 (maintainer, `/quest-plan`):
 - **Verification:**
   - Verify against PR #9's 24-seed hostile traffic and counting-allocator harness plus multi-tenant noisy-neighbor overflow/event isolation, RSS benchmark at 10,000 active leaf broadcasts, rounded zero edges with bounds, `SketchError::Reset` vs `Overflow`/`Allocation`, peer `"__other__"` non-collision, escaped-scope `delta_total`, half-open `TimeRange`, `IngestDelta` delivery + `lagged` overflow handling, `first_child`/`first_series`/`first_overflow` traversal, cross-tenant whole-batch `Unauthorized` refusal without dedup mutation, `Tenant` refusal on `moq.*`/`.self` vs `Relay` permission on `acme/.hidden`, `Backpressure` leaving `batch_id` uncommitted, `ClockJump` refusal on both `ingest` and `sweep` + `advance_clock` recovery, `SealToken` mismatch refusal, `(0, 0)` seed rejection, `RingInitError::InsufficientMemoryBudget`, and enabling the strict unchanged-on-failure OOM-injection assertion on `HotRing::ingest` (`INGEST_IS_TRANSACTIONAL` in `tests/ring.rs`), across Rust and wasm32 (`snek js`).
 
-## Required
-
-- [Enforce typed series groups, non-negative counters, and strict schema in metrics_wire](/quest/m0/wire-typed-series-and-strict-schema.md) - supplies typed v4 `SeriesGroup`s and hardened `ExpHistogram`
-
 ## Related
 
 - [Prove Delta conservation, no-fake-increase, and memory bounds for metrics_ring](/quest/m4/ring-conservation-and-bounds-proofs.md) - proves conservation, bounds, and grant-containment theorems over this v2 `HotRing`

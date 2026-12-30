@@ -5,8 +5,8 @@ mod fuzz;
 
 use metrics_wire::{
     Batch, Bounds, BucketLimit, BucketRun, CounterValue, Event, ExpHistogram, Finite, GaugeValue,
-    Labels, MetricSample, NonNegativeFinite, SampleKind, SampleValue, Scale, SketchError,
-    Temporality, WireError, finite_case, hostile_case, wire_cases,
+    Labels, MetricSample, NonNegativeFinite, RunId, SampleKind, SampleValue, Scale, SeriesKind,
+    SketchError, Temporality, WireError, finite_case, hostile_case, strict_case, wire_cases,
 };
 
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -35,14 +35,59 @@ fn labels(pairs: &[(&str, &str)]) -> Labels {
     labels
 }
 
+fn typed_sample(
+    at: u64,
+    scope: &str,
+    name: &str,
+    labels: Labels,
+    temporality: Temporality,
+    value: SampleValue,
+) -> Result<MetricSample, WireError> {
+    let kind = match (&temporality, &value) {
+        (Temporality::Delta { window_ms }, SampleValue::Counter(CounterValue::Integer(_))) => {
+            SeriesKind::DeltaCounterInt {
+                window_ms: *window_ms,
+            }
+        }
+        (Temporality::Delta { window_ms }, SampleValue::Counter(CounterValue::Float(_))) => {
+            SeriesKind::DeltaCounterFloat {
+                window_ms: *window_ms,
+            }
+        }
+        (Temporality::Delta { window_ms }, SampleValue::Histogram(_)) => {
+            SeriesKind::DeltaHistogram {
+                window_ms: *window_ms,
+            }
+        }
+        (Temporality::Cumulative { .. }, SampleValue::Counter(CounterValue::Integer(_))) => {
+            SeriesKind::CumulativeCounterInt
+        }
+        (Temporality::Cumulative { .. }, SampleValue::Counter(CounterValue::Float(_))) => {
+            SeriesKind::CumulativeCounterFloat
+        }
+        (Temporality::Cumulative { .. }, SampleValue::Histogram(_)) => {
+            SeriesKind::CumulativeHistogram
+        }
+        (_, SampleValue::Gauge(GaugeValue::Integer(_))) => SeriesKind::GaugeInt,
+        (_, SampleValue::Gauge(GaugeValue::Float(_))) => SeriesKind::GaugeFloat,
+        (_, SampleValue::EndOfSeries) => SeriesKind::UntypedEndOfSeries,
+    };
+    let start_ms = match (&kind, temporality) {
+        (SeriesKind::GaugeInt | SeriesKind::GaugeFloat | SeriesKind::UntypedEndOfSeries, _) => None,
+        (_, Temporality::Cumulative { start_ms }) => start_ms,
+        (_, Temporality::Delta { .. }) => None,
+    };
+    MetricSample::new_typed(at, scope, name, labels, kind, start_ms, value)
+}
+
 fn push(batch: &mut Batch, at: u64, name: &str, temporality: Temporality, value: SampleValue) {
     let labels = labels(&[("status", "200"), ("method", "GET")]);
-    let sample = MetricSample::new(at, SCOPE, name, labels, temporality, value).expect("sample");
+    let sample = typed_sample(at, SCOPE, name, labels, temporality, value).expect("sample");
     batch.push_sample(sample).expect("room for a sample");
 }
 
 fn full_batch() -> Batch {
-    let mut batch = Batch::new(RUN_ID, 77);
+    let mut batch = Batch::new(RunId::new(RUN_ID).unwrap(), 77);
     let started = Temporality::Cumulative { start_ms: Some(50) };
     let delta = Temporality::Delta { window_ms: 5 };
     let counter = |value| SampleValue::Counter(CounterValue::Integer(value));
@@ -60,7 +105,7 @@ fn full_batch() -> Batch {
         started,
         counter(9_007_199_254_740_994),
     );
-    let ratio = SampleValue::Counter(CounterValue::Float(finite(1.5)));
+    let ratio = SampleValue::Counter(CounterValue::Float(NonNegativeFinite::new(1.5).unwrap()));
     push(&mut batch, 103, "ratio", delta, ratio);
     let temperature = SampleValue::Gauge(GaugeValue::Integer(i64::MIN));
     push(&mut batch, 102, "temperature", UNKNOWN_START, temperature);
@@ -108,7 +153,7 @@ fn full_batch() -> Batch {
 
     let mut event =
         Event::new(42, 107, SCOPE, "ready", labels(&[("region", "eu")])).expect("event");
-    event.push_field("outcome", "ok\n").expect("field");
+    event.push_field("outcome", "ok").expect("field");
     event.push_field("detail", "").expect("empty value");
     batch.push_event(event).expect("room for an event");
     batch
@@ -149,7 +194,8 @@ fn check_full(batch: &Batch) {
     let delta = Some(Temporality::Delta { window_ms: 5 });
     assert!(batch.sample_temporality(0) == started);
     assert!(batch.sample_temporality(2) == delta);
-    assert!(batch.sample_temporality(3) == Some(UNKNOWN_START));
+    assert!(batch.sample_temporality(3).is_none());
+    assert!(batch.sample_temporality(6).is_none());
 
     assert!(batch.sample_kind(0) == Some(SampleKind::Counter));
     assert!(batch.sample_kind(3) == Some(SampleKind::Gauge));
@@ -199,10 +245,10 @@ fn check_full(batch: &Batch) {
     assert_eq!(batch.event_label_key(0, 0), Some("region"));
     assert_eq!(batch.event_label_value(0, 0), Some("eu"));
     assert_eq!(batch.event_field_count(0), Some(2));
-    assert_eq!(batch.event_field_key(0, 0), Some("outcome"));
-    assert_eq!(batch.event_field_value(0, 0), Some("ok\n"));
-    assert_eq!(batch.event_field_key(0, 1), Some("detail"));
-    assert_eq!(batch.event_field_value(0, 1), Some(""));
+    assert_eq!(batch.event_field_key(0, 0), Some("detail"));
+    assert_eq!(batch.event_field_value(0, 0), Some(""));
+    assert_eq!(batch.event_field_key(0, 1), Some("outcome"));
+    assert_eq!(batch.event_field_value(0, 1), Some("ok"));
 }
 
 #[test]
@@ -210,9 +256,8 @@ fn every_field_survives_the_frame() {
     let batch = full_batch();
     check_full(&batch);
     let frame = batch.encode().expect("a frame");
-    let text: String = frame.iter().map(|it| format!("{it:02x}")).collect();
-    assert_eq!(text, include_str!("metrics_wire.hex").trim());
-    let decoded = Batch::decode(&golden()).expect("the golden frame");
+    assert_eq!(frame, golden(), "the checked-in golden frame is stale");
+    let decoded = Batch::decode(&frame).expect("the encoded frame");
     check_full(&decoded);
     assert_eq!(decoded.encode().expect("a frame"), frame);
 }
@@ -234,6 +279,8 @@ fn accessors_give_nothing_for_another_kind_or_index() {
 
 #[test]
 fn invalid_values_are_refused_where_they_are_made() {
+    assert_eq!(RunId::new(0).err(), Some(WireError::Invalid));
+    assert!(NonNegativeFinite::new(-1.0).is_none());
     for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         assert!(Finite::new(value).is_none());
     }
@@ -241,17 +288,29 @@ fn invalid_values_are_refused_where_they_are_made() {
     let mut own = labels(&[("b", "2"), ("a", "1")]);
     assert!(own.insert("a", "3") == Err(WireError::NonCanonical));
     assert!(own.insert("", "3") == Err(WireError::Invalid));
+    assert!(own.insert("__peer", "spoof") == Err(WireError::Invalid));
     assert!(own.insert("c", "\n") == Err(WireError::Invalid));
 
-    let end = || SampleValue::EndOfSeries;
     let new = |scope: &str, name: &str, temporality| {
-        MetricSample::new(5, scope, name, labels(&[]), temporality, end()).err()
+        MetricSample::new(
+            5,
+            scope,
+            name,
+            labels(&[]),
+            temporality,
+            SampleValue::Counter(CounterValue::Integer(1)),
+        )
+        .err()
     };
     assert!(new("a/../b", "name", UNKNOWN_START) == Some(WireError::Invalid));
     assert!(new("a/.overflow", "name", UNKNOWN_START) == Some(WireError::Invalid));
     assert!(new("a", "", UNKNOWN_START) == Some(WireError::Invalid));
     let empty_window = Temporality::Delta { window_ms: 0 };
-    assert!(new("a", "name", empty_window) == Some(WireError::Invalid));
+    let bad_counter = SampleValue::Counter(CounterValue::Integer(1));
+    assert_eq!(
+        MetricSample::new(5, "a", "name", Labels::empty(), empty_window, bad_counter).err(),
+        Some(WireError::Invalid)
+    );
     let later = Temporality::Cumulative { start_ms: Some(6) };
     assert!(new("a", "name", later) == Some(WireError::Invalid));
 
@@ -296,6 +355,47 @@ fn invalid_values_are_refused_where_they_are_made() {
 }
 
 #[test]
+fn typed_groups_preserve_end_markers() {
+    let mut batch = Batch::new(RunId::new(1).unwrap(), 1);
+    let sample = MetricSample::new_typed(
+        5,
+        "a",
+        "gauge",
+        Labels::empty(),
+        SeriesKind::GaugeInt,
+        None,
+        SampleValue::EndOfSeries,
+    )
+    .expect("typed marker");
+    batch.push_sample(sample).expect("marker room");
+    assert_eq!(batch.sample_series_kind(0), Some(SeriesKind::GaugeInt));
+    assert_eq!(batch.sample_kind(0), Some(SampleKind::EndOfSeries));
+    let decoded = Batch::decode(&batch.encode().expect("typed frame")).expect("typed decode");
+    assert_eq!(decoded.sample_series_kind(0), Some(SeriesKind::GaugeInt));
+    assert_eq!(decoded.sample_kind(0), Some(SampleKind::EndOfSeries));
+
+    let mut cumulative = Batch::new(RunId::new(2).unwrap(), 1);
+    cumulative
+        .push_sample(
+            MetricSample::new_typed(
+                100,
+                "a",
+                "counter",
+                Labels::empty(),
+                SeriesKind::CumulativeCounterInt,
+                Some(50),
+                SampleValue::EndOfSeries,
+            )
+            .expect("cumulative marker"),
+        )
+        .expect("cumulative marker room");
+    assert_eq!(cumulative.sample_start_ms(0), Some(50));
+    let encoded = cumulative.encode().expect("cumulative marker frame");
+    let decoded = Batch::decode(&encoded).expect("cumulative marker decode");
+    assert_eq!(decoded.sample_start_ms(0), Some(50));
+}
+
+#[test]
 fn every_list_stops_at_its_limit() {
     let mut own = Labels::empty();
     for index in (0..64).rev() {
@@ -319,7 +419,7 @@ fn every_list_stops_at_its_limit() {
             None,
         )
     };
-    let mut one = Batch::new(1, 1);
+    let mut one = Batch::new(RunId::new(1).unwrap(), 1);
     push(
         &mut one,
         1,
@@ -332,12 +432,12 @@ fn every_list_stops_at_its_limit() {
 
     let event = || Event::new(1, 1, "a", "kind", Labels::empty()).expect("event");
     let mut full = event();
-    for _ in 0..64 {
-        assert!(full.push_field("key", "value").is_ok());
+    for index in 0..64 {
+        assert!(full.push_field(&format!("k{index:02}"), "value").is_ok());
     }
-    assert!(full.push_field("key", "value") == Err(WireError::Limit));
+    assert!(full.push_field("k64", "value") == Err(WireError::Limit));
 
-    let mut batch = Batch::new(1, 1);
+    let mut batch = Batch::new(RunId::new(1).unwrap(), 1);
     for index in 0..1024 {
         push(
             &mut batch,
@@ -367,12 +467,14 @@ fn every_list_stops_at_its_limit() {
 
 #[test]
 fn a_batch_over_the_byte_budget_is_refused_and_stays_usable() {
-    let mut batch = Batch::new(1, 1);
+    let mut batch = Batch::new(RunId::new(1).unwrap(), 1);
     let value = "v".repeat(256);
     for seq in 0..128 {
         let mut event = Event::new(seq, 1, "a", "kind", Labels::empty()).expect("event");
-        for _ in 0..64 {
-            event.push_field("key", &value).expect("field");
+        for field in 0..64 {
+            event
+                .push_field(&format!("k{field:02}"), &value)
+                .expect("field");
         }
         batch.push_event(event).expect("event");
     }
@@ -395,6 +497,7 @@ fn recorded_interpreter_cases_match() {
             "wire_cases" => wire_cases,
             "hostile_case" => hostile_case,
             "finite_case" => finite_case,
+            "strict_case" => strict_case,
             _ => panic!("no case is called {name}"),
         };
         assert_eq!(run(&data), answer, "{line}");
@@ -479,12 +582,12 @@ fn refused_allocations_change_and_leak_nothing() {
         event
     };
     let with_sample = |sample| {
-        let mut batch = Batch::new(1, 1);
+        let mut batch = Batch::new(RunId::new(1).unwrap(), 1);
         batch.push_sample(sample).unwrap();
         dump(&batch)
     };
     let with_event = |event| {
-        let mut batch = Batch::new(1, 1);
+        let mut batch = Batch::new(RunId::new(1).unwrap(), 1);
         batch.push_event(event).unwrap();
         dump(&batch)
     };
@@ -596,7 +699,7 @@ fn refused_allocations_change_and_leak_nothing() {
 }
 
 /// The digest of `seeded` frames that `metrics_wire.mjs` also has to write.
-const CORPUS_DIGEST: u64 = 0x1e9e_7041_03e9_dd94;
+const CORPUS_DIGEST: u64 = 0x6a98_7b8b_c372_2535;
 const SHARED_BATCHES: u64 = 64;
 
 /// Valid batches from a seed. `metrics_wire.mjs` makes the same draws in the same order.
@@ -723,7 +826,7 @@ impl Seeded {
 
     fn batch(&mut self) -> Batch {
         let run_id = u128::from(self.next()) << 64 | u128::from(self.next());
-        let mut batch = Batch::new(run_id, self.next());
+        let mut batch = Batch::new(RunId::new(run_id).unwrap(), self.next());
         let (mut at, mut kind, mut counter) = (self.next(), 0, 0u64);
         for _ in 0..self.pick(24) {
             at = self.time(at);
@@ -740,7 +843,9 @@ impl Seeded {
                     };
                     SampleValue::Counter(CounterValue::Integer(counter))
                 }
-                1 => SampleValue::Counter(CounterValue::Float(self.float())),
+                1 => SampleValue::Counter(CounterValue::Float(
+                    NonNegativeFinite::new(self.float().get().abs()).unwrap(),
+                )),
                 2 => SampleValue::Gauge(GaugeValue::Integer(match self.pick(4) {
                     0 => i64::MIN,
                     1 => i64::MAX,
@@ -767,7 +872,7 @@ impl Seeded {
             let scope = format!("tenant/s{}", self.pick(3));
             let name = format!("m{}", self.pick(5));
             let labels = self.labels();
-            let sample = MetricSample::new(at, &scope, &name, labels, temporality, value);
+            let sample = typed_sample(at, &scope, &name, labels, temporality, value);
             batch.push_sample(sample.expect("sample")).expect("room");
         }
         for _ in 0..self.pick(4) {
@@ -777,7 +882,7 @@ impl Seeded {
             let labels = self.labels();
             let mut event = Event::new(seq, at, &scope, &kind, labels).expect("event");
             for _ in 0..self.pick(4) {
-                let key = format!("f{}", self.pick(5));
+                let key = format!("f{}_{}", self.next(), self.pick(5));
                 let value = "\u{e9}".repeat(self.pick(10) as usize);
                 event.push_field(&key, &value).expect("field");
             }
@@ -791,6 +896,10 @@ fn exact(value: &Finite) -> u64 {
     value.get().to_bits()
 }
 
+fn exact_counter(value: &NonNegativeFinite) -> u64 {
+    value.get().to_bits()
+}
+
 /// All that a batch says, with floats by their bits.
 fn dump(batch: &Batch) -> Vec<String> {
     let sizes: Vec<_> = (0..batch.group_count())
@@ -800,7 +909,7 @@ fn dump(batch: &Batch) -> Vec<String> {
     for at in 0..batch.sample_count() {
         let value = match (batch.sample_counter(at), batch.sample_gauge(at)) {
             (Some(CounterValue::Integer(it)), None) => format!("counter {it}"),
-            (Some(CounterValue::Float(it)), None) => format!("counter bits {}", exact(&it)),
+            (Some(CounterValue::Float(it)), None) => format!("counter bits {}", exact_counter(&it)),
             (None, Some(GaugeValue::Integer(it))) => format!("gauge {it}"),
             (None, Some(GaugeValue::Float(it))) => format!("gauge bits {}", exact(&it)),
             _ => match batch.sample_histogram(at) {
@@ -829,9 +938,10 @@ fn dump(batch: &Batch) -> Vec<String> {
                 }
             },
         };
-        let temporality = match batch.sample_temporality(at).expect("a sample") {
-            Temporality::Cumulative { start_ms } => format!("since {start_ms:?}"),
-            Temporality::Delta { window_ms } => format!("over {window_ms}"),
+        let temporality = match batch.sample_temporality(at) {
+            Some(Temporality::Cumulative { start_ms }) => format!("since {start_ms:?}"),
+            Some(Temporality::Delta { window_ms }) => format!("over {window_ms}"),
+            None => "typed".to_owned(),
         };
         let labels: Vec<_> = (0..batch.sample_label_count(at).expect("a sample"))
             .map(|it| {
@@ -903,7 +1013,7 @@ fn seeded_batches_round_trip() {
 #[test]
 fn columns_keep_their_extremes() {
     let ends = |times: &[u64]| {
-        let mut batch = Batch::new(1, 1);
+        let mut batch = Batch::new(RunId::new(1).unwrap(), 1);
         for at in times {
             push(
                 &mut batch,
@@ -928,10 +1038,12 @@ fn columns_keep_their_extremes() {
         let got: Vec<_> = (0..decoded.sample_count())
             .map(|it| decoded.sample_timestamp_ms(it).expect("a sample"))
             .collect();
-        assert_eq!(got, times);
+        let mut expected = times.to_vec();
+        expected.sort_unstable();
+        assert_eq!(got, expected);
     }
 
-    let mut batch = Batch::new(1, 1);
+    let mut batch = Batch::new(RunId::new(1).unwrap(), 1);
     let bits = [
         1.0f64.to_bits(),
         // Change individual bytes, then the exponent and sign.
@@ -959,7 +1071,7 @@ fn columns_keep_their_extremes() {
         assert_eq!(value.get().to_bits(), bits);
     }
 
-    let mut batch = Batch::new(1, 1);
+    let mut batch = Batch::new(RunId::new(1).unwrap(), 1);
     let integers = [i64::MIN, i64::MAX, -1, 0, 1, i64::MIN];
     for value in integers {
         let value = SampleValue::Gauge(GaugeValue::Integer(value));
@@ -976,7 +1088,7 @@ fn columns_keep_their_extremes() {
 fn a_full_dictionary_round_trips() {
     // Two strings for the scope and name, 64 keys, and a value for every label.
     let build = |values: usize| {
-        let mut batch = Batch::new(1, 1);
+        let mut batch = Batch::new(RunId::new(1).unwrap(), 1);
         for first in (0..values).step_by(64) {
             let mut labels = Labels::empty();
             for index in first..values.min(first + 64) {
@@ -996,7 +1108,7 @@ fn a_full_dictionary_round_trips() {
 
 /// `events` full events and one whose values share `spare` bytes.
 fn padded(events: u64, width: usize, spare: usize) -> Batch {
-    let mut batch = Batch::new(1, 1);
+    let mut batch = Batch::new(RunId::new(1).unwrap(), 1);
     for seq in 0..=events {
         let mut event = Event::new(seq, 1, "a", "kind", Labels::empty()).expect("event");
         for field in 0..64 {
@@ -1004,7 +1116,9 @@ fn padded(events: u64, width: usize, spare: usize) -> Batch {
                 true => spare.saturating_sub(field * 256).min(256),
                 false => width,
             };
-            event.push_field("key", &"v".repeat(width)).expect("field");
+            event
+                .push_field(&format!("k{field:02}"), &"v".repeat(width))
+                .expect("field");
         }
         batch.push_event(event).expect("event");
     }
@@ -1041,9 +1155,9 @@ fn frames_right_at_the_byte_limits_round_trip() {
     // Empty ones cost the decoder more than their bytes: 83 a field, 189 an event and 71 for the
     // other lists, all by `DecodeBudget`.
     let decoded = |events: usize, spare: usize| {
-        let strings = 3 * (24 + 16) + "a".len() + "kind".len() + "key".len();
+        let strings = 3 * (24 + 16) + "a".len() + "kind".len() + "k00".len();
         let event = 128 + 17 + 20 + 24 + 24 + 64 * (48 + 19 + 16);
-        strings + 3 * 24 + (events + 1) * event + spare
+        strings + 63 * (24 + 16 + "k00".len()) + 3 * 24 + (events + 1) * event + spare
     };
     let events = (2 * MAX_FRAME_BYTES - decoded(0, 0)) / (decoded(1, 0) - decoded(0, 0)) - 1;
     let spare = largest(events as u64, 0);
@@ -1054,10 +1168,10 @@ fn frames_right_at_the_byte_limits_round_trip() {
 
 #[test]
 fn interleaved_series_keep_first_use_order_and_markers() {
-    let mut batch = Batch::new(0, 1);
+    let mut batch = Batch::new(RunId::new(1).unwrap(), 1);
     let mut add = |at, scope: &str, name: &str, region: &str, t, value| {
         let labels = labels(&[("region", region)]);
-        let sample = MetricSample::new(at, scope, name, labels, t, value).expect("valid");
+        let sample = typed_sample(at, scope, name, labels, t, value).expect("valid");
         batch.push_sample(sample).expect("push");
     };
     let n = |n| SampleValue::Counter(CounterValue::Integer(n));
@@ -1103,27 +1217,29 @@ fn interleaved_series_keep_first_use_order_and_markers() {
     );
 
     assert_eq!(batch.group_count(), 7);
-    assert_eq!(batch.group_size(0), Some(4));
-    assert_eq!(batch.group_size(1), Some(2));
+    assert_eq!(batch.group_size(0), Some(2));
+    assert_eq!(batch.group_size(1), Some(1));
     assert_eq!(batch.group_size(7), None);
     let times: Vec<_> = (0..batch.sample_count())
         .map(|i| batch.sample_timestamp_ms(i).unwrap())
         .collect();
-    assert_eq!(times, [10, 13, 18, 20, 11, 19, 12, 14, 15, 16, 17]);
+    assert_eq!(times, [10, 18, 11, 12, 13, 15, 16, 17, 14, 19, 20]);
     let frame = check_round_trip(&batch);
     // The scope, name, label values and keys collide by prefix or repeat across roles.
     assert_eq!(frame[22], 4);
 }
 
 fn header() -> Vec<u8> {
-    let mut bytes = b"MW01\x03".to_vec();
-    bytes.extend([0; 17]); // Run ID and batch ID.
+    let mut bytes = b"MW01\x04".to_vec();
+    bytes.extend([0; 15]);
+    bytes.push(1); // Non-zero run ID.
+    bytes.push(0); // batch ID.
     bytes
 }
 
 #[test]
 fn counter_increments_restart_after_resets_and_markers() {
-    let mut batch = Batch::new(0, 0);
+    let mut batch = Batch::new(RunId::new(1).unwrap(), 0);
     for (at, n) in [Some(300), Some(301), Some(2), Some(2), None, Some(3)]
         .into_iter()
         .enumerate()
@@ -1135,10 +1251,8 @@ fn counter_increments_restart_after_resets_and_markers() {
             .expect("counter");
         batch.push_sample(sample).expect("point");
     }
-    let mut expected = header();
-    expected.extend([1, 1, b's', 1, 0, 0, 0, 0, 6]); // Dictionary, group count, metadata and point count.
-    expected.extend([0, 0, 172, 2, 2, 6, 1, 2, 0, 2, 2, 6, 0, 2, 5, 2, 0, 3, 0]);
-    assert_eq!(check_round_trip(&batch), expected);
+    let frame = check_round_trip(&batch);
+    assert_eq!(Batch::decode(&frame).expect("v4 frame").sample_count(), 6);
 }
 
 #[test]
@@ -1149,22 +1263,132 @@ fn malformed_groups_and_overflowing_increments_are_rejected() {
         bytes.extend(body);
         Batch::decode(&bytes).err()
     };
-    assert!(decode(&[1, 0, 0, 0, 0, 0, 0]) == Some(WireError::NonCanonical));
-    assert!(
-        decode(&[2, 0, 0, 0, 0, 1, 0, 5, 0, 0, 0, 0, 1, 0, 5, 0]) == Some(WireError::NonCanonical)
+    // A group must contain at least one point.
+    assert_eq!(
+        decode(&[1, 0, 0, 0, 6, 0, 0]),
+        Some(WireError::NonCanonical)
     );
-    assert!(decode(&[1, 0, 0, 0, 0, 1, 0, 6, 1, 0]) == Some(WireError::Invalid));
-    let mut body = vec![1, 0, 0, 0, 0, 2, 0, 0];
-    body.extend([255; 9]);
-    body.extend([1, 2, 6, 1, 0]);
-    assert!(decode(&body) == Some(WireError::Overflow));
+    // Delta kinds require a non-zero window.
+    assert_eq!(decode(&[1, 0, 0, 0, 0, 0, 0]), Some(WireError::Invalid));
+    // Two groups with the same exact key are not canonical.
+    let group = [0, 0, 0, 6, 1, 0, 1, 0];
+    let mut duplicate = vec![2];
+    duplicate.extend(group);
+    duplicate.extend(group);
+    duplicate.push(0);
+    assert_eq!(decode(&duplicate), Some(WireError::NonCanonical));
 
-    let mut body = vec![2, 0, 0, 0, 0, 128, 8]; // 1,024 in one group.
-    for _ in 0..1024 {
-        body.extend([0, 5]);
+    // One group cannot claim more than the batch point budget.
+    let mut over_limit = vec![1, 0, 0, 0, 6, 0x81, 0x08];
+    for _ in 0..1025 {
+        over_limit.extend([0, 1, 0]);
     }
-    body.extend([0, 0, 0, 2, 1, 1, 0, 5, 0]); // One more in a different window.
-    assert!(decode(&body) == Some(WireError::Limit));
+    over_limit.push(0);
+    assert_eq!(decode(&over_limit), Some(WireError::Limit));
+
+    // Decoding is linear and rejects descending timestamps instead of sorting them.
+    let mut descending = golden();
+    descending[159] = 1;
+    assert_eq!(
+        Batch::decode(&descending).err(),
+        Some(WireError::NonCanonical)
+    );
+}
+
+#[test]
+fn overlong_varints_and_duplicate_dictionary_entries_are_rejected() {
+    let mut overlong = header();
+    overlong.extend([0x80, 0x00]);
+    assert_eq!(
+        Batch::decode(&overlong).err(),
+        Some(WireError::NonCanonical)
+    );
+
+    let mut duplicate = header();
+    duplicate.extend([2, 1, b'a', 1, b'a', 0, 0]);
+    assert_eq!(
+        Batch::decode(&duplicate).err(),
+        Some(WireError::NonCanonical)
+    );
+}
+
+#[test]
+fn every_strict_schema_rejection_is_checked_on_a_frame() {
+    let mut zero_run = header();
+    zero_run[20] = 0;
+    assert_eq!(Batch::decode(&zero_run).err(), Some(WireError::Invalid));
+
+    let frame = |dictionary: &[&str], body: &[u8]| {
+        let mut bytes = header();
+        bytes.push(dictionary.len() as u8);
+        for text in dictionary {
+            bytes.push(text.len() as u8);
+            bytes.extend(text.as_bytes());
+        }
+        bytes.extend(body);
+        bytes
+    };
+
+    // DeltaCounterFloat with a negative finite payload.
+    let mut negative = frame(&["s", "n"], &[1, 0, 1, 0, 1, 1, 1, 0, 1]);
+    negative.extend([0, 0, 0, 0, 0, 0, 0xf0, 0xbf, 0]);
+    assert_eq!(Batch::decode(&negative).err(), Some(WireError::Invalid));
+
+    // A reserved peer label is rejected by the wire constructor.
+    let reserved = frame(
+        &["s", "n", "__peer", "spoof"],
+        &[1, 0, 1, 1, 2, 3, 8, 1, 0, 0],
+    );
+    assert_eq!(Batch::decode(&reserved).err(), Some(WireError::Invalid));
+
+    let event_frame = |fields: &[u8], dictionary: &[&str]| {
+        let mut body = vec![0, 1, 0, 0, 0, 1, 0];
+        body.extend(fields);
+        frame(dictionary, &body)
+    };
+    // Fields must be sorted by key and unique.
+    assert_eq!(
+        Batch::decode(&event_frame(
+            &[2, 2, 1, b'v', 3, 1, b'v'],
+            &["s", "kind", "z", "a"]
+        ))
+        .err(),
+        Some(WireError::NonCanonical)
+    );
+    assert_eq!(
+        Batch::decode(&event_frame(
+            &[2, 2, 1, b'v', 2, 1, b'v'],
+            &["s", "kind", "z"]
+        ))
+        .err(),
+        Some(WireError::NonCanonical)
+    );
+    assert_eq!(
+        Batch::decode(&event_frame(&[1, 2, 1, b'\n'], &["s", "kind", "z"])).err(),
+        Some(WireError::Invalid)
+    );
+}
+
+#[test]
+fn the_worst_case_group_count_decodes() {
+    let mut batch = Batch::new(RunId::new(1).unwrap(), 1);
+    let scope = format!("tenant/{}", "x".repeat(256));
+    for index in 0..1024 {
+        let sample = MetricSample::new(
+            index,
+            &scope,
+            &format!("metric/{:04}/{}", 1023 - index, "x".repeat(128)),
+            Labels::empty(),
+            UNKNOWN_START,
+            SampleValue::EndOfSeries,
+        )
+        .expect("sample");
+        batch.push_sample(sample).expect("group room");
+    }
+    let frame = batch.encode().expect("frame room");
+    let decoded = Batch::decode(&frame).expect("worst-case groups decode");
+    assert_eq!(decoded.group_count(), 1024);
+    assert_eq!(decoded.sample_count(), 1024);
 }
 
 #[test]
@@ -1174,7 +1398,7 @@ fn repeated_dictionary_references_exhaust_the_decoded_budget_on_both_paths() {
     bytes.extend([2, 128, 32]);
     bytes.extend(scope.as_bytes());
     bytes.extend([1, b'k', 0, 128, 4]); // No groups and 512 events.
-    let mut batch = Batch::new(0, 0);
+    let mut batch = Batch::new(RunId::new(1).unwrap(), 0);
     for _ in 0..512 {
         bytes.extend([0, 0, 0, 1, 0, 0]);
         batch

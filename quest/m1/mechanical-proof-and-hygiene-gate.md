@@ -4,7 +4,7 @@
 
 Promote `AGENTS.md`'s proof-policy and repository-hygiene rules from prose into the fast mechanical `[tests.crate-coverage]` gate (`tests/crates.mjs`, `phase = "fast"`) so `unrestricted` allowances, fail-open blanket `fallible_allocations`, missing `#![never_panics]`/`#![total]`, missing `<!-- proven -->` README tables, stray root `Cargo.toml` files, and bespoke/unpinned `justfile` recipes fail CI immediately before merge.
 
-Non-goals: refactoring `metrics_wire` (`/quest/m0/wire-typed-series-and-strict-schema.md`), `metrics_ring` (`/quest/m1/ring-reshape-and-live-hooks.md`), or `metrics_promql` (`/quest/m4/promql-evaluator-core.md`) inside this PR, or running the Rattle prover inside `tests/crates.mjs`.
+Non-goals: refactoring the already strict `metrics_wire` v4 model, `metrics_ring` (`/quest/m1/ring-reshape-and-live-hooks.md`), or `metrics_promql` (`/quest/m4/promql-evaluator-core.md`) inside this PR, or running the Rattle prover inside `tests/crates.mjs`.
 
 ## Plan
 
@@ -20,7 +20,7 @@ Decided 2026-12-30 (maintainer, `/quest-plan`):
   - **Zero `unrestricted` allowances:** inspect every `rattle/*/specs/Allows.antt` (stripping `--` line comments) and fail if `unrestricted` appears anywhere.
   - **Fail-closed `("", no_more)` default on pure/sans-IO crates:** require every crate in `rattle/*` to have `specs/Allows.antt` with `("", no_more)` in `allowances`, except:
     - An explicit OS-facing crate allowlist (initially empty; future OS I/O libraries and binaries such as `metrics_store`, `metrics_server`, and `metrics_agent`) whose `Allows.antt` must declare `calls_named` and zero `unrestricted`.
-    - An explicit shrink-only grandfather list strictly limited to `["metrics_query", "metrics_wire", "metrics_ring"]` (omitting any crate already flipped to `("", no_more)` when this runs, and failing if a grandfathered crate already satisfies `("", no_more)` or no longer exists so PR `#47`, PR `#53`, and `ring-reshape` each drop their entry in the same PR that flips the crate).
+    - An explicit shrink-only grandfather list strictly limited to `["metrics_query", "metrics_ring"]` (omitting any crate already flipped to `("", no_more)` when this runs, and failing if a grandfathered crate already satisfies `("", no_more)` or no longer exists so PR `#47` and `ring-reshape` each drop their entry in the same PR that flips the crate).
   - **No module-wide `fallible_allocations` overrides on pure crates:** inspect every `("prefix", fallible_allocations)` entry in every pure crate's `specs/Allows.antt` and fail if `prefix` lacks a `::` separator (i.e. exempts an entire module or crate rather than naming specific allocating/dropping items), except an explicit shrink-only grandfather list strictly limited to `["metrics_block", "metrics_compact"]` (plus crates already in the `no_more` grandfather list). Fail if any grandfathered crate no longer has module-wide `fallible_allocations` entries so `/quest/m2/block-and-compact-boundary-hardening.md` removes them cleanly.
   - **Mandatory crate attributes:** verify every pure/sans-IO crate's `src/lib.rt` and `src/main.rt` declare both `#![never_panics]` and `#![total]` (OS-facing crates in the allowlist still require `#![never_panics]`).
   - **`<!-- proven -->` README documentation:** verify every `rattle/*/README.md` contains a non-empty `<!-- proven -->` ... `<!-- /proven -->` block with at least one Markdown table row (`|`).
@@ -35,7 +35,6 @@ Decided 2026-12-30 (maintainer, `/quest-plan`):
 ## Related
 
 - [Polish metrics_core hot-path/layout gaps, tighten metrics_query Allows.antt, and drop stray test-alert recipe](/quest/m1/core-and-query-zero-alloc-polish.md) - flips `metrics_query` to `("", no_more)` and removes it from the grandfather list
-- [Enforce typed series groups, non-negative counters, and strict schema in metrics_wire](/quest/m0/wire-typed-series-and-strict-schema.md) - flips `metrics_wire` to `("", no_more)` and removes it from the grandfather list
 - [Rewrite metrics_ring v2: pooled overflow, string interning, fail-closed auth/dedup, and O(1) live hooks](/quest/m1/ring-reshape-and-live-hooks.md) - flips `metrics_ring` to `("", no_more)` and removes it from the grandfather list
 - [Harden metrics_block and metrics_compact with typed core boundaries and function-level Allows.antt](/quest/m2/block-and-compact-boundary-hardening.md) - removes module-wide `fallible_allocations` overrides from `metrics_block` and `metrics_compact` and removes them from the grandfather list
 - [Proven PromQL parser, bounded NFA regex matcher, and vector evaluator (metrics_promql)](/quest/m4/promql-evaluator-core.md) - requires this gate before landing so `metrics_promql` ships with function-level `("", no_more)` and pinned `prometheus.cli`

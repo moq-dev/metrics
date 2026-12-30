@@ -12,8 +12,8 @@ from Rattle.metrics_wire.types use model-Label as Label, model-Labels as Labels
 from Prim.Native.Nat use ◌≤◌, zero, suc, bit_and, ℕ, ◌/◌, ◌%◌, ◌^◌, ◌+◌, ◌*◌, ◌<◌
 from Rattle.metrics_wire.types use dictionary-Node as Node, dictionary-Dictionary as Dictionary
 from Rattle.metrics_wire.specs.Wire use varint, framed
-from Rattle.metrics_wire.specs.Values use temporality, FitsTime, ValidStream, points_cost, points
-from Rattle.metrics_wire.types use model-Field as Field, model-Event as Event, model-SeriesGroup as Group, model-Temporality as Temporality
+from Rattle.metrics_wire.specs.Values use kind_wire, FitsKind, ValidTypedStream, points_cost, points, point_list
+from Rattle.metrics_wire.types use model-Field as Field, model-Event as Event, model-SeriesGroup as Group, model-SeriesKind as SeriesKind, model-SeriesPoints as SeriesPoints
 from Rattle.core.specs.Text.Utf8 use IsUtf8
 from RattleOwnership.References use RefValue
 from native.Bool use eqb, ltb
@@ -125,20 +125,20 @@ ValidEvent d e = (e.seq < 2 ^ 64) × (e.timestamp_ms < 2 ^ 64) × ValidMeta d e.
     × (length e.fields ≤ 64) × ValidFields d e.fields
 
 abbrev pub group : Dictionary → Group → Bytes
-group d g = metadata d g.scope g.name g.labels ++ (temporality g.temporality ++ points g.points)
+group d g = metadata d g.scope g.name g.labels ++ (kind_wire g.kind ++ points g.kind (point_list g.points))
 
 abbrev pub group_cost : Group → ℕ
-group_cost g = meta_cost g.scope g.name g.labels + points_cost g.points
+group_cost g = meta_cost g.scope g.name g.labels + points_cost (point_list g.points)
 
 abbrev pub ValidGroup : Dictionary → Group → Type 0
-ValidGroup d g = ValidMeta d g.scope g.name g.labels × FitsTime g.temporality × (0 < length g.points)
-    × ValidStream g.temporality g.points
+ValidGroup d g = ValidMeta d g.scope g.name g.labels × FitsKind g.kind × (0 < length (point_list g.points))
+    × ValidTypedStream g.kind (point_list g.points)
 
 abbrev pub Key : Type 0
-Key = Scope × Bytes × Labels × Temporality
+Key = Scope × Bytes × Labels × SeriesKind
 
 abbrev pub key : Group → Key
-key g = (g.scope, g.name, g.labels, g.temporality)
+key g = (g.scope, g.name, g.labels, g.kind)
 
 abbrev pub keys : List Group → List Key
 keys = map key
@@ -153,7 +153,7 @@ Unique (k ∷ tail) = Fresh k tail × Unique tail
 
 abbrev pub samples : List Group → ℕ
 samples [] = 0
-samples (g ∷ tail) = length g.points + samples tail
+samples (g ∷ tail) = length (point_list g.points) + samples tail
 
 abbrev pub groups_body : Dictionary → List Group → Bytes
 groups_body d [] = []
@@ -213,7 +213,7 @@ dictionary_cost xs = length xs * 24 + 24 + dictionary_payload xs
 -- about a particular interning order or a canonical representation of hostile
 -- input appears in the decoder's postcondition.
 abbrev pub frame : Dictionary → Batch → Bytes
-frame d b = [ 77, 87, 48, 49, 3 ] ++ (big_endian 16 b.run_id ++ (varint b.batch_id ++
+frame d b = [ 77, 87, 48, 49, 4 ] ++ (big_endian 16 b.run_id ++ (varint b.batch_id ++
     (dictionary (texts d.values) ++ (groups d b.groups ++ events d b.events))))
 
 abbrev pub Frame : Dictionary → Batch → Bytes → Type 0

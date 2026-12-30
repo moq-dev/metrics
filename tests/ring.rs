@@ -6,7 +6,7 @@ mod fuzz;
 use metrics_ring::{
     Batch, BatchStatus, BucketLimit, BucketRun, CounterValue, Event, ExpHistogram, Finite,
     GaugeValue, HotRing, IngestReport, Labels, Limits, MetricSample, NonNegativeFinite, PointKind,
-    SampleValue, Scale, Source, StreamKind, Temporality, WireError, ring_cases,
+    RunId, SampleValue, Scale, SeriesKind, Source, StreamKind, Temporality, WireError, ring_cases,
 };
 use std::collections::HashMap;
 
@@ -89,7 +89,7 @@ impl Fixture {
 
     fn batch(&mut self) -> Batch {
         self.sent += 1;
-        Batch::new(1, self.sent)
+        Batch::new(RunId::new(1).unwrap(), self.sent)
     }
 
     fn send(
@@ -102,9 +102,45 @@ impl Fixture {
         value: SampleValue,
     ) -> IngestReport {
         let mut batch = self.batch();
+        let kind = match (&temporality, &value) {
+            (Temporality::Delta { window_ms }, SampleValue::Counter(CounterValue::Integer(_))) => {
+                SeriesKind::DeltaCounterInt {
+                    window_ms: *window_ms,
+                }
+            }
+            (Temporality::Delta { window_ms }, SampleValue::Counter(CounterValue::Float(_))) => {
+                SeriesKind::DeltaCounterFloat {
+                    window_ms: *window_ms,
+                }
+            }
+            (Temporality::Delta { window_ms }, SampleValue::Histogram(_)) => {
+                SeriesKind::DeltaHistogram {
+                    window_ms: *window_ms,
+                }
+            }
+            (Temporality::Cumulative { .. }, SampleValue::Counter(CounterValue::Integer(_))) => {
+                SeriesKind::CumulativeCounterInt
+            }
+            (Temporality::Cumulative { .. }, SampleValue::Counter(CounterValue::Float(_))) => {
+                SeriesKind::CumulativeCounterFloat
+            }
+            (Temporality::Cumulative { .. }, SampleValue::Histogram(_)) => {
+                SeriesKind::CumulativeHistogram
+            }
+            (_, SampleValue::Gauge(GaugeValue::Integer(_))) => SeriesKind::GaugeInt,
+            (_, SampleValue::Gauge(GaugeValue::Float(_))) => SeriesKind::GaugeFloat,
+            (_, SampleValue::EndOfSeries) => SeriesKind::UntypedEndOfSeries,
+        };
+        let start_ms = match (&kind, temporality) {
+            (SeriesKind::GaugeInt | SeriesKind::GaugeFloat | SeriesKind::UntypedEndOfSeries, _) => {
+                None
+            }
+            (_, Temporality::Cumulative { start_ms }) => start_ms,
+            (_, Temporality::Delta { .. }) => None,
+        };
         batch
             .push_sample(
-                MetricSample::new(at, scope, name, labels(pairs), temporality, value)
+                MetricSample::new_typed(at, scope, name, labels(pairs), kind, start_ms, value)
                     .expect("sample"),
             )
             .expect("room");
@@ -198,7 +234,7 @@ fn answers_the_recorded_cases_like_the_interpreter() {
 fn a_batch_counts_once() {
     let mut f = Fixture::new(wide());
     let make = |id| {
-        let mut batch = Batch::new(9, id);
+        let mut batch = Batch::new(RunId::new(9).unwrap(), id);
         for name in ["bytes", "requests"] {
             let sample =
                 MetricSample::new(NOW, "cdn/a", name, Labels::empty(), DELTA, integer(3)).unwrap();
@@ -247,7 +283,9 @@ fn a_retry_from_before_a_restart_is_known() {
         (2, 1, BatchStatus::Duplicate),
     ] {
         assert_eq!(
-            f.ring.ingest(NOW, &f.source, &Batch::new(run, id)).status,
+            f.ring
+                .ingest(NOW, &f.source, &Batch::new(RunId::new(run).unwrap(), id))
+                .status,
             status
         );
     }
@@ -263,7 +301,11 @@ fn active_emitters_are_never_forgotten() {
     let mut f = Fixture::new(limits);
     let ingest = |f: &mut Fixture, now, id| {
         f.ring
-            .ingest(now, &Source::new(id, Labels::empty()), &Batch::new(1, 1))
+            .ingest(
+                now,
+                &Source::new(id, Labels::empty()),
+                &Batch::new(RunId::new(1).unwrap(), 1),
+            )
             .status
     };
     assert_eq!(ingest(&mut f, NOW, 1), BatchStatus::Applied);
@@ -375,7 +417,7 @@ fn cumulative_resets_are_merged_across_wire_groups() {
 }
 
 #[test]
-fn merging_groups_respects_first_use_ties_and_order_within_a_group() {
+fn merging_groups_respects_first_use_ties_and_chronological_order() {
     use PointKind::*;
     let mut f = Fixture::new(narrow(1, 1, 1));
     let mut batch = f.batch();
@@ -396,12 +438,12 @@ fn merging_groups_respects_first_use_ties_and_order_within_a_group() {
         batch.push_sample(sample.unwrap()).unwrap();
     }
     let report = f.ring.ingest(NOW + 30, &f.source, &batch);
-    assert_eq!((report.stored, report.dropped), (2, 2));
-    assert_eq!(f.ring.stats().late_dropped, 1);
+    assert_eq!((report.stored, report.dropped), (3, 1));
+    assert_eq!(f.ring.stats().late_dropped, 0);
     assert_eq!(f.ring.stats().cardinality_dropped, 1);
     assert_eq!(
         f.counted(f.only("a", false, "first")),
-        [(Baseline, 0), (Increase, 10)]
+        [(Baseline, 0), (Increase, 10), (Increase, 10)]
     );
 }
 
@@ -525,6 +567,7 @@ fn an_end_marker_is_immediate_and_a_known_stream_goes_on() {
     assert_eq!(f.ring.series_ended_ms(key), Some(NOW + 1));
     f.send(NOW + 2, "a", "n", &[], since(5), SampleValue::EndOfSeries);
     assert_eq!(f.ring.stats().ended, 1);
+    assert_eq!(f.ring.stats().unmatched_ends, 0);
     // Not later than the end.
     assert_eq!(
         f.send(NOW + 1, "a", "n", &[], since(5), integer(11))
@@ -546,6 +589,136 @@ fn an_end_marker_is_immediate_and_a_known_stream_goes_on() {
     f.send(NOW + 1, "a", "m", &[], UNKNOWN, SampleValue::EndOfSeries);
     f.send(NOW + 2, "a", "m", &[], UNKNOWN, integer(90));
     assert_eq!(f.total(f.only("a", false, "m")), 0);
+}
+
+#[test]
+fn a_typed_end_marker_ends_a_live_series() {
+    let mut f = Fixture::new(wide());
+    let mut batch = f.batch();
+    batch
+        .push_sample(
+            MetricSample::new_typed(
+                NOW,
+                "a",
+                "typed",
+                Labels::empty(),
+                SeriesKind::GaugeInt,
+                None,
+                SampleValue::Gauge(GaugeValue::Integer(1)),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    f.ring.ingest(NOW, &f.source, &batch);
+    let key = f.only("a", false, "typed");
+
+    let mut marker = f.batch();
+    marker
+        .push_sample(
+            MetricSample::new_typed(
+                NOW + 1,
+                "a",
+                "typed",
+                Labels::empty(),
+                SeriesKind::GaugeInt,
+                None,
+                SampleValue::EndOfSeries,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    f.ring.ingest(NOW + 1, &f.source, &marker);
+    assert_eq!(f.ring.series_ended_ms(key), Some(NOW + 1));
+    assert_eq!(f.ring.stats().ended, 1);
+}
+
+#[test]
+fn an_untyped_marker_stays_between_cumulative_points() {
+    let mut f = Fixture::new(wide());
+    let mut batch = f.batch();
+    for (at, value) in [(NOW, 100), (NOW + 2, 150)] {
+        batch
+            .push_sample(
+                MetricSample::new_typed(
+                    at,
+                    "a",
+                    "counter",
+                    Labels::empty(),
+                    SeriesKind::CumulativeCounterInt,
+                    None,
+                    integer(value),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+    }
+    batch
+        .push_sample(
+            MetricSample::new(
+                NOW + 1,
+                "a",
+                "counter",
+                Labels::empty(),
+                UNKNOWN,
+                SampleValue::EndOfSeries,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    f.ring.ingest(NOW + 2, &f.source, &batch);
+    let key = f.only("a", false, "counter");
+    assert_eq!(f.total(key), 0);
+    assert_eq!(f.ring.series_ended_ms(key), None);
+    assert_eq!(f.ring.stats().ended, 1);
+}
+
+#[test]
+fn an_untyped_marker_ends_every_live_typed_series() {
+    let mut f = Fixture::new(wide());
+    let mut batch = f.batch();
+    batch
+        .push_sample(
+            MetricSample::new_typed(
+                NOW,
+                "a",
+                "shared",
+                Labels::empty(),
+                SeriesKind::CumulativeCounterInt,
+                None,
+                integer(1),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    batch
+        .push_sample(
+            MetricSample::new_typed(
+                NOW,
+                "a",
+                "shared",
+                Labels::empty(),
+                SeriesKind::GaugeInt,
+                None,
+                SampleValue::Gauge(GaugeValue::Integer(1)),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    batch
+        .push_sample(
+            MetricSample::new(
+                NOW + 1,
+                "a",
+                "shared",
+                Labels::empty(),
+                UNKNOWN,
+                SampleValue::EndOfSeries,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    f.ring.ingest(NOW + 1, &f.source, &batch);
+    assert_eq!(f.ring.stats().ended, 2);
 }
 
 #[test]
@@ -721,17 +894,21 @@ fn an_ended_series_makes_room_only_when_there_is_none() {
 }
 
 #[test]
-fn a_name_has_one_kind() {
+fn a_name_keeps_distinct_typed_kinds() {
     let mut f = Fixture::new(wide());
     f.delta("a", "n", 1);
     let gauge = SampleValue::Gauge(GaugeValue::Integer(1));
-    assert_eq!(f.send(NOW, "a", "n", &[], UNKNOWN, gauge).dropped, 1);
-    assert_eq!(f.send(NOW, "a", "n", &[], since(1), integer(1)).dropped, 1);
-    assert_eq!(f.ring.stats().kind_dropped, 2);
-    assert_eq!(
-        f.ring.series_kind(f.only("a", false, "n")),
-        Some(StreamKind::DeltaInteger)
-    );
+    assert_eq!(f.send(NOW, "a", "n", &[], UNKNOWN, gauge).stored, 1);
+    assert_eq!(f.send(NOW, "a", "n", &[], since(1), integer(1)).stored, 1);
+    assert_eq!(f.ring.stats().kind_dropped, 0);
+    let kinds: Vec<_> = f
+        .keys()
+        .into_iter()
+        .filter_map(|key| f.ring.series_kind(key))
+        .collect();
+    assert!(kinds.contains(&StreamKind::DeltaInteger));
+    assert!(kinds.contains(&StreamKind::GaugeInteger));
+    assert!(kinds.contains(&StreamKind::CumulativeInteger));
 }
 
 #[test]
@@ -739,14 +916,15 @@ fn values_that_fit_no_total_are_refused_whole() {
     let mut f = Fixture::new(wide());
     f.delta("a", "n", u64::MAX);
     assert_eq!(f.delta("a", "n", 1).dropped, 1);
-    let float = |value| SampleValue::Counter(CounterValue::Float(finite(value)));
-    assert_eq!(f.send(NOW, "a", "f", &[], DELTA, float(-1.0)).dropped, 1);
+    assert!(NonNegativeFinite::new(-1.0).is_none());
+    let float =
+        |value| SampleValue::Counter(CounterValue::Float(NonNegativeFinite::new(value).unwrap()));
     assert_eq!(f.send(NOW, "a", "f", &[], DELTA, float(f64::MAX)).stored, 1);
     assert_eq!(
         f.send(NOW, "a", "f", &[], DELTA, float(f64::MAX)).dropped,
         1
     );
-    assert_eq!(f.ring.stats().range_dropped, 3);
+    assert_eq!(f.ring.stats().range_dropped, 2);
     assert_eq!(f.total(f.only("a", false, "n")), u64::MAX);
 }
 
@@ -1324,7 +1502,7 @@ fn folded_children_may_differ_in_kind() {
     let mut f = Fixture::new(narrow(8, 8, 1));
     f.delta("a/first", "x", 1);
     f.delta("a/second", "n", 3);
-    let float = SampleValue::Counter(CounterValue::Float(finite(0.5)));
+    let float = SampleValue::Counter(CounterValue::Float(NonNegativeFinite::new(0.5).unwrap()));
     assert_eq!(f.send(NOW, "a/third", "n", &[], DELTA, float).folded, 1);
     assert_eq!(f.delta("a/second", "n", 4).folded, 1);
     let mut totals: Vec<_> = f
@@ -1617,7 +1795,7 @@ fn refused_allocations_drop_samples_but_break_and_leak_nothing() {
                 let grown = alloc::live() - before;
                 assert!(grown <= (ring.memory_bytes() - empty) as i64 + 4096);
                 // The ring goes on, and nothing stays charged once everything went.
-                let mut next = Batch::new(1, 1000);
+                let mut next = Batch::new(RunId::new(1).unwrap(), 1000);
                 let sample =
                     MetricSample::new(120, "next", "n", Labels::empty(), DELTA, integer(1));
                 next.push_sample(sample.unwrap()).unwrap();
@@ -1681,6 +1859,7 @@ fn mutated_frames_never_break_the_ring() {
     for _ in 0..fuzz::iterations(500) {
         add(&fuzz::mutate(rng, &golden));
     }
+
     let scripts: Vec<Vec<u8>> = include_str!("../rattle/metrics_ring/mir/cases.txt")
         .lines()
         .map(|line| line.split(' ').nth(1).unwrap())

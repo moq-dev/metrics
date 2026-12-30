@@ -19,10 +19,6 @@ Non-goals: OTLP/HTTP protobuf/JSON decoding (`/quest/m3/otlp-parser.md`), HTTP s
   - Prove `#![never_panics]`, `#![total]`, OOM-abort freedom under `specs/Allows.antt` (`fallible_allocations` for output buffers and `no_more` for cursor reads), and bounded decode memory on hostile text and protobuf payloads in Rattle.
   - Test against real `vmagent` PRW 2.0 captures and Prometheus / OpenMetrics text fixtures, explicitly verifying cross-tenant scope rejection, reserved `moq.*` refusal from non-relay principals, unknown-start counters emitting `start_ms: None`, `_created` folding, `STALE_NAN` → `EndOfSeries`, per-sample non-stale `NaN`/`±Inf` and negative-counter drop counting, and past-timestamped sample preservation.
 
-## Required
-
-- [Typed series and strict schema](/quest/m0/wire-typed-series-and-strict-schema.md) - supplies wire v4 groups, validated labels and non-zero `RunId`
-
 ## Related
 
 - [Mount PRW 2.0, text import, and OTLP/HTTP ingest routes on moq-metrics](/quest/m3/ingest-adapters.md) - exposes these decoders on `/api/v1/write` and `/api/v1/import/prometheus`

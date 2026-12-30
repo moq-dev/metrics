@@ -22,10 +22,6 @@ Non-goals: Prometheus/OpenMetrics parsing (`/quest/m3/prom-and-openmetrics-parse
   - Test against fixtures emitted by OpenTelemetry SDK OTLP/HTTP exporters (both protobuf and JSON), explicitly verifying Delta/Cumulative sums, exponential histograms with `zero_threshold` and `min`/`max`, cross-tenant scope rejection, reserved `moq.*` refusal, and per-sample `NaN`/`±Inf` drop accounting.
   - Verify rounded bounds preserve bucket counts and rejected points contribute to OTLP `partial_success`.
 
-## Required
-
-- [Typed series and strict schema](/quest/m0/wire-typed-series-and-strict-schema.md) - supplies wire v4 groups, validated labels and non-zero `RunId`
-
 ## Related
 
 - [Mount PRW 2.0, text import, and OTLP/HTTP ingest routes on moq-metrics](/quest/m3/ingest-adapters.md) - exposes this decoder on `/v1/metrics`

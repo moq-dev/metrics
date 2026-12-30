@@ -22,7 +22,7 @@ fn sample(op: u8, pick: u8, at: u64, amount: u8) -> Result<MetricSample, WireErr
         0 | 1 => MetricSample::new(at, scope, "bytes", labels, delta, integer),
         2 => MetricSample::new(at, scope, "requests", labels, started, integer),
         3 => MetricSample::new(at, scope, "legacy", labels, unknown, integer),
-        4 => MetricSample::new(at, scope, "load", labels, unknown, SampleValue::Gauge(GaugeValue::Integer(amount as i64))),
+        4 => MetricSample::new_typed(at, scope, "load", labels, SeriesKind::GaugeInt, None, SampleValue::Gauge(GaugeValue::Integer(amount as i64))),
         5 | 6 => {
             let runs = [BucketRun { offset: amount as i32, count: 1 },
                 BucketRun { offset: amount as i32 + 5, count: pick as u64 | 1 }];
@@ -33,7 +33,7 @@ fn sample(op: u8, pick: u8, at: u64, amount: u8) -> Result<MetricSample, WireErr
                 .map_err(|_| WireError::Invalid)?;
             MetricSample::new(at, scope, if op % 8 == 5 { "latency" } else { "lifetime" }, labels, if op % 8 == 5 { delta } else { started }, SampleValue::Histogram(histogram))
         }
-        _ => MetricSample::new(at, scope, "requests", labels, started, SampleValue::EndOfSeries),
+        _ => MetricSample::new_typed(at, scope, "requests", labels, SeriesKind::UntypedEndOfSeries, None, SampleValue::EndOfSeries),
     }
 }
 
@@ -94,7 +94,8 @@ fn run(script: &[u8]) -> Option<u64> {
         let (Some(op), Some(pick), Some(later), Some(amount)) = (call.first(), call.get(1), call.get(2), call.get(3)) else { return None; };
         now = now.saturating_add(*later as u64 * 16);
         sent = sent.saturating_add(1);
-        let mut batch = Batch::new(7, sent);
+        let run_id = RunId::new(7).ok()?;
+        let mut batch = Batch::new(run_id, sent);
         // Some samples are up to 1.75 seconds late.
         let at = now.saturating_sub((*op >> 5) as u64 * 250);
         batch.push_sample(sample(*op, *pick, at, *amount).ok()?).ok()?;
@@ -117,11 +118,26 @@ pub fn ring_cases(data: &[u8]) -> u64 {
     let Some(mut ring) = small_ring() else { return 0; };
     let source = Source::new(1, Labels::empty());
     for index in 0..3u8 {
-        let mut batch = Batch::new(1, index as u64);
+        let Ok(run_id) = RunId::new(1) else { return 0; };
+        let mut batch = Batch::new(run_id, index as u64);
         let Ok(sample) = sample(0, index, 100_000, 5) else { return 0; };
         if batch.push_sample(sample).is_err() { return 0; }
+        if index == 0 {
+            let Ok(marker) = MetricSample::new_typed(100_000, "cdn/a", "ended", Labels::empty(), SeriesKind::GaugeInt, None, SampleValue::EndOfSeries) else { return 0; };
+            if batch.push_sample(marker).is_err() { return 0; }
+        }
         ring.ingest(100_000, &source, &batch);
     }
+    let Ok(run_id) = RunId::new(2) else { return 0 };
+    let mut live = Batch::new(run_id, 9);
+    let Ok(gauge) = MetricSample::new_typed(100_000, "edge", "typed", Labels::empty(), SeriesKind::GaugeInt, None, SampleValue::Gauge(GaugeValue::Integer(1))) else { return 0; };
+    if live.push_sample(gauge).is_err() { return 0; }
+    ring.ingest(100_000, &source, &live);
+    let Ok(marker) = MetricSample::new_typed(100_001, "edge", "typed", Labels::empty(), SeriesKind::GaugeInt, None, SampleValue::EndOfSeries) else { return 0; };
+    let mut ended = Batch::new(run_id, 10);
+    if ended.push_sample(marker).is_err() { return 0; }
+    ring.ingest(100_001, &source, &ended);
+    if ring.stats().ended == 0 { return 0; }
     if ring.delta_total("cdn/a", "bytes") != Some(15) || ring.stats().folded != 1 { return 0; }
     run(data).unwrap_or(0)
 }

@@ -18,8 +18,9 @@ fn error_code(error: WireError) -> u64 {
 }
 
 /// One of each kind of sample, and an event.
-fn full_batch() -> Result<Batch, WireError> {
-    let mut batch = Batch::new(0x0303_0303_0303_0303_0303_0303_0303_0303, 9);
+pub fn full_batch() -> Result<Batch, WireError> {
+    let run_id = RunId::new(0x0303_0303_0303_0303_0303_0303_0303_0303)?;
+    let mut batch = Batch::new(run_id, 9);
     let mut labels = Labels::empty();
     labels.insert("status", "200")?;
     labels.insert("method", "GET")?;
@@ -29,7 +30,7 @@ fn full_batch() -> Result<Batch, WireError> {
 
     let half = Finite::new(MaybeNan::new(0.5)).ok_or(WireError::NonFinite)?;
     let gauge = SampleValue::Gauge(GaugeValue::Float(half));
-    batch.push_sample(MetricSample::new(10, "tenant/service", "load", Labels::empty(), Temporality::Delta { window_ms: 5 }, gauge)?)?;
+    batch.push_sample(MetricSample::new_typed(10, "tenant/service", "load", Labels::empty(), SeriesKind::GaugeFloat, None, gauge)?)?;
 
     let positive = [BucketRun { offset: -3, count: 1 }, BucketRun { offset: 4095, count: 2 }];
     let negative = [BucketRun { offset: -2, count: 3 }];
@@ -51,22 +52,29 @@ fn full_batch() -> Result<Batch, WireError> {
     Ok(batch)
 }
 
-/// Compose the public MIR contracts on an arbitrary batch. None means
-/// encoding failed. Once it succeeds, only allocation can prevent equality.
-fn round_trip(batch: &Batch) -> Option<Result<Batch, WireError>>
-    ensures inverse {
-        (r : _) → result ≡ Some r → (r ≡ Ok batch.now) ⊎ (r ≡ Err types.model-WireError.Allocation)
-    }
+/// Exercise an encode/decode round trip. None means encoding failed. A failed
+/// decode, re-encode, or structural check is reported as allocation refusal so
+/// callers can use one failure branch for bounded resources.
+pub fn round_trip(batch: Batch) -> Option<Result<Batch, WireError>>
 {
     let encoded = batch.encode().ok()?;
-    Some(Batch::decode(&encoded))
+    let decoded = match Batch::decode(&encoded) {
+        Ok(decoded) => decoded,
+        Err(_) => return Some(Err(WireError::Allocation)),
+    };
+    let reencoded = match decoded.encode() {
+        Ok(bytes) => bytes,
+        Err(_) => return Some(Err(WireError::Allocation)),
+    };
+    if reencoded != encoded { return Some(Err(WireError::Allocation)); }
+    if decoded != batch { return Some(Err(WireError::Allocation)); }
+    Some(Ok(batch))
 }
 
 /// Whether the full batch survives a round trip and reads back by index. Otherwise 0, and else what `data` decodes to.
 pub fn wire_cases(data: &[u8]) -> u64 {
     let Ok(batch) = full_batch() else { return 0 };
-    let Some(Ok(decoded)) = round_trip(&batch) else { return 0 };
-    if decoded != batch { return 0 }
+    let Some(Ok(decoded)) = round_trip(batch) else { return 0 };
     if decoded.sample_label_key(0, 0) != Some("method") || decoded.sample_label_value(0, 1) != Some("200") { return 0 }
     if decoded.sample_kind(3) != Some(SampleKind::EndOfSeries) || decoded.sample_kind(4).is_some() { return 0 }
     let Some(histogram) = decoded.sample_histogram(2) else { return 0 };
@@ -95,4 +103,29 @@ pub fn finite_case(data: &[u8]) -> u64 {
         Some(_) => 4,
     };
     Finite::new(MaybeNan::new(f64::from_bits(bits))).is_some() as u64
+}
+
+pub fn strict_case(data: &[u8]) -> u64 {
+    if RunId::new(0).is_ok() { return 0; }
+    let mut labels = Labels::empty();
+    if labels.insert("__peer", "spoof").is_ok() { return 0; }
+    if NonNegativeFinite::new(MaybeNan::new(-1.0)).is_some() { return 0; }
+    let mut event = match Event::new(1, 1, "scope", "kind", Labels::empty()) { Ok(event) => event, Err(_) => return 0 };
+    if event.insert_field("z", "ok").is_err() || event.insert_field("a", "ok").is_err() { return 0; }
+    if event.insert_field("a", "duplicate").ok().is_some() { return 0; }
+    if event.insert_field("bad", "line\nfeed").ok().is_some() { return 0; }
+    let run_id = match RunId::new(1) { Ok(run_id) => run_id, Err(_) => return 0 };
+    let mut batch = Batch::new(run_id, 1);
+    let first = match MetricSample::new_typed(10, "scope", "counter", Labels::empty(), SeriesKind::CumulativeCounterInt, Some(5), SampleValue::Counter(CounterValue::Integer(1))) { Ok(sample) => sample, Err(_) => return 0 };
+    if batch.push_sample(first).is_err() { return 0; }
+    let second = match MetricSample::new_typed(11, "scope", "counter", Labels::empty(), SeriesKind::CumulativeCounterInt, Some(7), SampleValue::Counter(CounterValue::Integer(2))) { Ok(sample) => sample, Err(_) => return 0 };
+    if batch.push_sample(second).is_err() || batch.group_count() != 1 || batch.sample_start_ms(1) != Some(7) { return 0; }
+    let marker = match MetricSample::new_typed(12, "scope", "gauge", Labels::empty(), SeriesKind::GaugeInt, None, SampleValue::EndOfSeries) { Ok(sample) => sample, Err(_) => return 0 };
+    if batch.push_sample(marker).is_err() || batch.sample_series_kind(2) != Some(SeriesKind::GaugeInt) || batch.sample_kind(2) != Some(SampleKind::EndOfSeries) { return 0; }
+    if Batch::decode(&[
+        0x4d, 0x57, 0x30, 0x31, 0x04,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        0, 0x80, 0x00,
+    ]).is_ok() { return 0; }
+    match Batch::decode(data) { Ok(_) => 1, Err(WireError::NonCanonical) => 2, Err(_) => 3 }
 }

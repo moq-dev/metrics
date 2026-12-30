@@ -1,12 +1,12 @@
 //! The owner of every series, prefix, emitter and event, and the one way in: a whole batch of an authenticated emitter.
 
 use metrics_wire::batch::Batch;
-use metrics_wire::model::{Event, Label, Labels, SeriesGroup, SamplePoint, SampleValue, Temporality, MAX_BATCH_SAMPLES, MAX_SCOPE_PARTS};
+use metrics_wire::model::{Event, Label, Labels, SeriesGroup, SamplePoint, SamplePointValue, MAX_BATCH_SAMPLES, MAX_SCOPE_PARTS};
 use crate::emitter::{BatchStatus, Emitter};
 use crate::limits::{count, Budget, Limits, Stats, DETAIL_IDENTITY_BYTES};
 use crate::prefix::{build, build_folded, build_verified, fold_widest, has_folded, own, segment_end, stamped_bytes, text_bytes, Prefix};
 use crate::seed::{SeededState, Stamped};
-use crate::series::{first_capacity, is_negative, ring_bytes, Refusal, Series, Store, StreamKind};
+use crate::series::{first_capacity, ring_bytes, Refusal, Series, Store, StreamKind};
 use crate::slab::Slab;
 
 /// How many of the longest unused series a new one looks at for one that has ended, if there is no free slot.
@@ -107,18 +107,18 @@ pub struct HotRing {
 fn event_bytes(event: &Event, labels: &Stamped<'_>) -> u64 {
     let slots = if event.fields().is_empty() { 0 } else { (event.fields().len() as u64).saturating_mul(2).max(4) };
     let mut total = stamped_bytes(labels)
-        .saturating_add(text_bytes(event.scope.as_str()))
-        .saturating_add(text_bytes(&event.kind))
+        .saturating_add(text_bytes(event.scope().as_str()))
+        .saturating_add(text_bytes(event.kind()))
         .saturating_add(slots.saturating_mul(std::mem::size_of::<metrics_wire::model::Field>() as u64));
     for field in event.fields() {
-        total = total.saturating_add(text_bytes(&field.key)).saturating_add(text_bytes(&field.value));
+        total = total.saturating_add(text_bytes(field.key())).saturating_add(text_bytes(field.value()));
     }
     total
 }
 
 fn copy_event(event: &Event, labels: &Stamped<'_>) -> Option<Event> {
-    let mut out = Event::new(event.seq, event.timestamp_ms, event.scope.as_str(), &event.kind, build(labels)?).ok()?;
-    for field in event.fields() { out.push_field(&field.key, &field.value).ok()?; }
+    let mut out = Event::new_internal(event.seq(), event.timestamp_ms(), event.scope().as_str(), event.kind(), build(labels)?).ok()?;
+    for field in event.fields() { out.push_field(field.key(), field.value()).ok()?; }
     Some(out)
 }
 
@@ -136,13 +136,16 @@ const BUCKETS: usize = MAX_BATCH_SAMPLES * 2;
 
 fn link_groups(seeds: &SeededState, verified: &[Label], groups: &[SeriesGroup], heads: &mut [u16], cursors: &mut [Cursor]) -> Option<()> {
     for (i, group) in groups.iter().enumerate() {
-        let labels = Stamped { peer: group.labels.pairs(), verified };
-        let tag = seeds.series(group.scope.as_str(), None, &group.name, &labels);
+        let labels = Stamped { peer: group.labels().pairs(), verified };
+        // Merge all groups with the same metadata in timestamp order. The
+        // apply path still keeps distinct typed ring series, while an untyped
+        // end marker must sit between a stream's earlier and later points.
+        let tag = seeds.series(group.scope().as_str(), None, group.name(), &labels);
         let mut bucket = (tag % BUCKETS as u64) as usize;
         // At most one occupied slot per preceding group.
         for _ in 0..i {
             let Some(other) = groups.get(*heads.get(bucket)? as usize) else { break; };
-            if group.name == other.name && group.scope == other.scope && labels.same_peer(other.labels.pairs()) { break; }
+            if group.name() == other.name() && group.scope() == other.scope() && labels.same_peer(other.labels().pairs()) { break; }
             bucket = bucket.saturating_add(1) % BUCKETS;
         }
         let head = heads.get_mut(bucket)?;
@@ -154,7 +157,7 @@ fn link_groups(seeds: &SeededState, verified: &[Label], groups: &[SeriesGroup], 
 
 /// Fill each wire slot from the earliest pending head of that series only.
 /// Chains run newest group first, so an earlier group wins a timestamp tie.
-fn take_point<'a>(groups: &'a [SeriesGroup], heads: &[u16], cursors: &mut [Cursor], slot: usize) -> Option<(&'a SeriesGroup, &'a SamplePoint)> {
+fn take_point<'a>(groups: &'a [SeriesGroup], heads: &[u16], cursors: &mut [Cursor], slot: usize) -> Option<(&'a SeriesGroup, SamplePoint<'a>)> {
     let mut index = *heads.get(cursors.get(slot)?.bucket as usize)?;
     let mut best = EMPTY;
     let mut time = u64::MAX;
@@ -162,14 +165,14 @@ fn take_point<'a>(groups: &'a [SeriesGroup], heads: &[u16], cursors: &mut [Curso
         if index == EMPTY { break; }
         let cursor = cursors.get(index as usize)?;
         let group = groups.get(index as usize)?;
-        if let Some(point) = group.points.get(cursor.point as usize) {
-            if point.timestamp_ms <= time { time = point.timestamp_ms; best = index; }
+        if let Some(point) = group.points().get(cursor.point as usize) {
+            if point.timestamp_ms() <= time { time = point.timestamp_ms(); best = index; }
         }
         index = cursor.previous;
     }
     let group = groups.get(best as usize)?;
     let cursor = cursors.get_mut(best as usize)?;
-    let point = group.points.get(cursor.point as usize)?;
+    let point = group.points().get(cursor.point as usize)?;
     cursor.point = cursor.point.saturating_add(1);
     Some((group, point))
 }
@@ -227,7 +230,9 @@ impl HotRing {
         let groups = batch.groups();
         let verified = source.metadata.pairs();
         if let [group] = groups {
-            for point in &group.points { report.record(self.apply(verified, group, point)); }
+            for index in 0..group.points().len() {
+                if let Some(point) = group.points().get(index) { report.record(self.apply(verified, group, point)); }
+            }
         } else if !groups.is_empty() {
             self.merge(verified, groups, &mut report);
         }
@@ -246,7 +251,7 @@ impl HotRing {
         let mut cursors = [Cursor { bucket: 0, previous: EMPTY, point: 0 }; MAX_BATCH_SAMPLES];
         let linked = link_groups(&self.seeds, verified, groups, &mut heads, &mut cursors).is_some();
         for (slot, group) in groups.iter().enumerate() {
-            for _ in &group.points {
+            for _ in 0..group.points().len() {
                 let next = if linked { take_point(groups, &heads, &mut cursors, slot) } else { None };
                 match next {
                     Some((group, point)) => report.record(self.apply(verified, group, point)),
@@ -305,13 +310,12 @@ impl HotRing {
         }
     }
 
-    fn apply(&mut self, verified: &[Label], sample: &SeriesGroup, point: &SamplePoint) -> Outcome {
-        let at = point.timestamp_ms;
+    fn apply(&mut self, verified: &[Label], sample: &SeriesGroup, point: SamplePoint<'_>) -> Outcome {
+        let at = point.timestamp_ms();
         if at > self.now_ms.saturating_add(self.limits.max_future_ms) { count(&mut self.stats.future_dropped); return Outcome::Dropped; }
         if at.saturating_add(self.limits.window_ms) < self.now_ms { count(&mut self.stats.late_dropped); return Outcome::Dropped; }
-        if is_negative(&point.value) { count(&mut self.stats.range_dropped); return Outcome::Dropped; }
-        let labels = Stamped { peer: sample.labels.pairs(), verified };
-        let Some(kind) = StreamKind::of(&point.value, sample.temporality) else { return self.end(sample, point, &labels); };
+        let labels = Stamped { peer: sample.labels().pairs(), verified };
+        let Some(kind) = StreamKind::of(point.value(), sample.kind()) else { return self.end(sample, point, &labels); };
         let Some((index, is_new)) = self.place(sample, &labels, kind) else {
             count(&mut self.stats.cardinality_dropped);
             return Outcome::Dropped;
@@ -326,9 +330,9 @@ impl HotRing {
         }
     }
 
-    fn record(&mut self, index: u32, sample: &SeriesGroup, point: &SamplePoint, kind: StreamKind) -> Result<Outcome, ()> {
+    fn record(&mut self, index: u32, sample: &SeriesGroup, point: SamplePoint<'_>, kind: StreamKind) -> Result<Outcome, ()> {
         let tag = self.series.tag(index).ok_or(())?;
-        let start_ms = match sample.temporality { Temporality::Cumulative { start_ms } => start_ms, Temporality::Delta { .. } => None };
+        let start_ms = point.start_ms();
         let tombstone = self.tombstones.first(tag);
         let is_known = match (start_ms, self.forgotten_ms) {
             (None, _) => false,
@@ -343,11 +347,11 @@ impl HotRing {
         let series = self.series.get_mut(index).ok_or(())?;
         if series.kind != kind { count(&mut store.stats.kind_dropped); return Err(()); }
         let result = if kind.is_cumulative() {
-            series.observe(&mut store, point.timestamp_ms, start_ms, is_new, &point.value)
+            series.observe(&mut store, point.timestamp_ms(), start_ms, is_new, point.value())
         } else {
-            match &point.value {
-                SampleValue::Gauge(value) => series.set_gauge(&mut store, point.timestamp_ms, *value),
-                value => series.add_delta(&mut store, point.timestamp_ms, value),
+            match point.value() {
+                SamplePointValue::Gauge(value) => series.set_gauge(&mut store, point.timestamp_ms(), value),
+                value => series.add_delta(&mut store, point.timestamp_ms(), value),
             }
         };
         let overflow = series.overflow;
@@ -367,38 +371,83 @@ impl HotRing {
     }
 
     /// Ends the series at once. One that was folded shares its series with others, which go on.
-    fn end(&mut self, sample: &SeriesGroup, point: &SamplePoint, labels: &Stamped<'_>) -> Outcome {
-        let tag = self.seeds.series(sample.scope.as_str(), None, &sample.name, labels);
-        let Some(index) = self.find(tag, sample.scope.as_str(), None, &sample.name, labels) else {
+    fn end(&mut self, sample: &SeriesGroup, point: SamplePoint<'_>, labels: &Stamped<'_>) -> Outcome {
+        let expected = StreamKind::from_series_kind(sample.kind());
+        let mut found = false;
+        let mut stored = false;
+        let mut dropped = false;
+        let mut late = false;
+        // A typed marker has one seeded lookup. An untyped marker checks each
+        // of the seven stream kinds, so this remains bounded by the identity
+        // space instead of scanning every peer-controlled series slot.
+        let kinds = [
+            StreamKind::DeltaInteger,
+            StreamKind::DeltaFloat,
+            StreamKind::DeltaHistogram,
+            StreamKind::CumulativeInteger,
+            StreamKind::CumulativeFloat,
+            StreamKind::CumulativeHistogram,
+            StreamKind::GaugeInteger,
+            StreamKind::GaugeFloat,
+        ];
+        for kind in kinds {
+            if expected.map_or(false, |wanted| wanted != kind) { continue; }
+            let tag = self.seeds.series(sample.scope().as_str(), Some(kind), sample.name(), labels);
+            let Some(index) = self.find(tag, sample.scope().as_str(), None, Some(kind), sample.name(), labels) else { continue; };
+            // Keep ended identities addressable. Repeated markers therefore
+            // count as a handled marker and cannot inflate unmatched_ends.
+            found = true;
+            if self.series.get(index).and_then(|series| series.ended_ms).is_some() {
+                stored = true;
+            } else {
+                match self.end_one(index, point.timestamp_ms(), point.start_ms()) {
+                    Ok(()) => stored = true,
+                    Err(Refusal::Late) => { dropped = true; late = true; }
+                    Err(_) => dropped = true,
+                }
+            }
+        }
+        if !found {
             count(&mut self.stats.unmatched_ends);
-            return Outcome::Dropped;
-        };
+            Outcome::Dropped
+        } else if stored {
+            Outcome::Stored
+        } else if dropped {
+            if late { count(&mut self.stats.late_dropped); } else { count(&mut self.stats.bytes_dropped); }
+            Outcome::Dropped
+        } else {
+            Outcome::Stored
+        }
+    }
+
+    fn end_one(&mut self, index: u32, timestamp_ms: u64, start_ms: Option<u64>) -> Result<(), Refusal> {
         let mut store = Store {
             limits: self.limits, budget: &mut self.budget, stats: &mut self.stats,
             now_ms: self.now_ms, cursor: self.cursor, flushed: self.flushed, sealed: self.sealed,
         };
-        let Some(series) = self.series.get_mut(index) else { return Outcome::Dropped; };
-        // A repeated marker says nothing new.
-        if series.ended_ms.is_some() { return Outcome::Stored; }
-        match series.end(&mut store, point.timestamp_ms) {
+        let Some(series) = self.series.get_mut(index) else { return Err(Refusal::Bytes); };
+        match series.end(&mut store, timestamp_ms, start_ms) {
             Ok(()) => {
                 count(&mut store.stats.ended);
                 self.cursor = self.cursor.saturating_add(1);
                 self.series.touch(index);
-                Outcome::Stored
+                Ok(())
             }
-            Err(Refusal::Late) => { count(&mut store.stats.late_dropped); Outcome::Dropped }
-            Err(_) => { count(&mut store.stats.bytes_dropped); Outcome::Dropped }
+            Err(error) => Err(error),
         }
     }
 
-    fn find(&self, tag: u64, scope: &str, overflow: Option<StreamKind>, name: &str, labels: &Stamped<'_>) -> Option<u32> {
+    fn find(&self, tag: u64, scope: &str, overflow: Option<StreamKind>, kind: Option<StreamKind>, name: &str, labels: &Stamped<'_>) -> Option<u32> {
         let mut at = self.series.first(tag);
         for _ in 0..self.series.len() {
             let index = at?;
             let series = self.series.get(index)?;
-            let kind = if series.overflow { Some(series.kind) } else { None };
-            if kind == overflow && series.name.as_str() == name && labels.matches(series.labels.pairs()) {
+            let overflow_matches = match overflow {
+                Some(expected) => series.overflow && series.kind == expected,
+                None => !series.overflow,
+            };
+            let kind_matches = kind.map_or(true, |expected| series.kind == expected);
+            if overflow_matches && kind_matches && series.name.as_str() == name && labels.matches(series.labels.pairs()) {
                 if self.prefixes.get(series.node)?.scope.as_str() == scope { return Some(index); }
             }
             at = self.series.after(index, tag);
@@ -409,16 +458,16 @@ impl HotRing {
     /// The series of a sample, and whether it was made for it. A new one that is over a limit goes to the overflow of the
     /// longest prefix that is here, if its samples add up without the state of each stream.
     fn place(&mut self, sample: &SeriesGroup, labels: &Stamped<'_>, kind: StreamKind) -> Option<(u32, bool)> {
-        let scope = sample.scope.as_str();
-        let tag = self.seeds.series(scope, None, &sample.name, labels);
-        if let Some(index) = self.find(tag, scope, None, &sample.name, labels) { return Some((index, false)); }
-        let bytes = text_bytes(&sample.name)
+        let scope = sample.scope().as_str();
+        let tag = self.seeds.series(scope, Some(kind), sample.name(), labels);
+        if let Some(index) = self.find(tag, scope, None, Some(kind), sample.name(), labels) { return Some((index, false)); }
+        let bytes = text_bytes(sample.name())
             .saturating_add(stamped_bytes(labels))
             .saturating_add(ring_bytes(first_capacity(&self.limits, false), kind.is_histogram()));
         let (node, is_whole) = self.reach(scope);
         let mut placed = None;
-        if is_whole { placed = self.admit(tag, node, &sample.name, labels, kind, bytes); }
-        if placed.is_none() && kind.is_delta() { placed = self.fold(node, &sample.name, labels, kind); }
+        if is_whole { placed = self.admit(tag, node, sample.name(), labels, kind, bytes); }
+        if placed.is_none() && kind.is_delta() { placed = self.fold(node, sample.name(), labels, kind); }
         self.release(node);
         placed
     }
@@ -543,7 +592,7 @@ impl HotRing {
         let same = Stamped { peer: labels.pairs(), verified: &[] };
         let prefix = self.prefixes.get(node)?;
         let tag = self.seeds.series(&prefix.scope, Some(kind), name, &same);
-        if let Some(index) = self.find(tag, &prefix.scope, Some(kind), name, &same) { return Some((index, false)); }
+        if let Some(index) = self.find(tag, &prefix.scope, Some(kind), Some(kind), name, &same) { return Some((index, false)); }
         if let Some(share) = share {
             if prefix.detail as u64 >= eighths(self.limits.max_prefix_detail, share) { return None; }
             if self.detail as u64 >= eighths(self.limits.max_detail_series, share) { return None; }
@@ -662,13 +711,13 @@ impl HotRing {
     fn forget(&mut self, last_ms: u64) { self.forgotten_ms = Some(self.forgotten_ms.unwrap_or(0).max(last_ms)); }
 
     fn store_event(&mut self, source: &Source, run_id: u128, event: &Event) -> bool {
-        let at = event.timestamp_ms;
+        let at = event.timestamp_ms();
         let is_future = at > self.now_ms.saturating_add(self.limits.max_future_ms);
         if is_future || at.saturating_add(self.limits.window_ms) < self.now_ms { count(&mut self.stats.events_dropped); return false; }
-        let tag = self.seeds.event(source.emitter_id, run_id, event.seq);
-        if self.has_event(tag, source.emitter_id, run_id, event.seq) { count(&mut self.stats.duplicate_events); return false; }
-        let labels = Stamped { peer: event.labels.pairs(), verified: source.metadata.pairs() };
-        let (node, _) = self.reach(event.scope.as_str());
+        let tag = self.seeds.event(source.emitter_id, run_id, event.seq());
+        if self.has_event(tag, source.emitter_id, run_id, event.seq()) { count(&mut self.stats.duplicate_events); return false; }
+        let labels = Stamped { peer: event.labels().pairs(), verified: source.metadata.pairs() };
+        let (node, _) = self.reach(event.scope().as_str());
         let is_stored = self.append_event(tag, node, source.emitter_id, run_id, event, &labels);
         self.release(node);
         if !is_stored { count(&mut self.stats.events_dropped); }
@@ -680,7 +729,7 @@ impl HotRing {
         for _ in 0..self.events.len() {
             let Some(index) = at else { return false; };
             let Some(stored) = self.events.get(index) else { return false; };
-            if stored.emitter_id == emitter_id && stored.run_id == run_id && stored.event.seq == seq { return true; }
+            if stored.emitter_id == emitter_id && stored.run_id == run_id && stored.event.seq() == seq { return true; }
             at = self.events.after(index, tag);
         }
         false

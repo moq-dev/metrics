@@ -32,7 +32,6 @@ function contract(api) {
 	const finite = (value) => option("metrics_core_number_Finite", api.metrics_core.Finite.new(value));
 	const integer = (value) => wire.SampleValue.make("Counter", { _0: wire.CounterValue.make("Integer", { _0: value }) });
 	const delta = () => wire.Temporality.make("Delta", { window_ms: 1000n });
-
 	for (const line of cases) {
 		const [name, input, answer] = line.split(" ");
 		const bytes = api.copy(new Uint8Array(Buffer.from(input, "hex")));
@@ -45,7 +44,8 @@ function contract(api) {
 	ok("unit", call(wire.Labels.insert, metadata, "node", "n1"));
 	const source = own.Source.new(1n, metadata);
 	const send = (id, scope, name, temporality, value) => {
-		const batch = wire.Batch.new(1n, id);
+		const runId = ok("metrics_wire_model_RunId", call(wire.RunId.new, 1n));
+		const batch = call(wire.Batch.new, runId, id);
 		const sample = call(wire.MetricSample.new, NOW, scope, name, wire.Labels.empty(), temporality, value);
 		ok("unit", wire.Batch.push_sample(batch, ok("metrics_wire_model_MetricSample", sample)));
 		const { fields } = own.IngestReport.split(own.HotRing.ingest(ring, NOW, source, batch));
@@ -71,7 +71,8 @@ function contract(api) {
 		send(3n, "cdn/a", "latency", started, wire.SampleValue.make("Histogram", { _0: histogram })),
 	];
 	// Unknown, known, unknown start times split one counter across two wire groups.
-	const batch = wire.Batch.new(1n, 4n);
+	const runId = ok("metrics_wire_model_RunId", call(wire.RunId.new, 1n));
+	const batch = call(wire.Batch.new, runId, 4n);
 	for (const [time, start, value] of [[10n, null, 100n], [20n, NOW + 15n, 5n], [30n, null, 110n]]) {
 		const temporality = wire.Temporality.make("Cumulative", { start_ms: start === null ? none("u64") : some("u64", start) });
 		const sample = call(wire.MetricSample.new, NOW + time, "cdn/a", "resets", wire.Labels.empty(), temporality, integer(value));
@@ -136,7 +137,7 @@ const counter = (value) => {
 	const got = option("metrics_wire_model_CounterValue", value);
 	if (got === null) return "none";
 	const { tag, fields } = wire.CounterValue.split(got);
-	return tag === "Integer" ? `${fields._0}` : `f${bits(api.metrics_core.Finite.get(fields._0))}`;
+	return tag === "Integer" ? `${fields._0}` : `f${bits(api.metrics_core.NonNegativeFinite.get(fields._0))}`;
 };
 const dump = (ring) => {
 	let all = "";

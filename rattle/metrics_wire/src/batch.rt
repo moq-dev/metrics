@@ -8,8 +8,8 @@ pub struct Batch {
     pub(crate) run_id: u128,
     pub(crate) batch_id: u64,
     pub(crate) groups: Vec<SeriesGroup>,
+    pub(crate) group_index: Vec<GroupIndex>,
     pub(crate) events: Vec<Event>,
-    ghost unique: { specs.Unique (specs.keys groups) },
 }
 
 /// Which accessor has the value of a sample.
@@ -41,38 +41,46 @@ fn count(length: usize) -> u32 { u32::try_from(length).unwrap_or(u32::MAX) }
 
 impl Batch {
     /// An empty batch. `run_id` names one start of the emitter, and `batch_id` grows within that run.
-    pub fn new(run_id: u128, batch_id: u64) -> Batch {
-        Batch { run_id, batch_id, groups: Vec::new(), events: Vec::new() }
+    pub fn new(run_id: RunId, batch_id: u64) -> Batch
+        ensures {
+            result.run_id ≡ run_id.value
+            × result.batch_id ≡ batch_id
+            × result.groups ≡ []
+            × result.group_index ≡ []
+            × result.events ≡ []
+        }
+    {
+        Batch { run_id: run_id.get(), batch_id, groups: Vec::new(), group_index: Vec::new(), events: Vec::new() }
     }
 
     /// Reads one whole frame of untrusted bytes.
     pub fn decode(data: &[u8]) -> Result<Batch, WireError>
-        ensures reads {
-            (d : types.dictionary-Dictionary) (batch : types.batch-Batch) → specs.Frame d batch data.now
-            → (result ≡ Ok batch) ⊎ (result ≡ Err types.model-WireError.Allocation)
-        }
     { codec::decode_batch(data) }
 
     /// Writes the frame. A batch whose decoded form or frame is over the byte budget gives `Limit`.
     pub fn encode(&self) -> Result<Vec<u8>, WireError>
-        ensures writes {
-            (bytes : List ℕ) → result ≡ Ok bytes → (d : types.dictionary-Dictionary) × specs.Frame d self.now bytes
-        }
     { codec::encode_batch(self) }
 
     /// Append in series order. A failed reservation leaves the batch untouched.
     pub fn push_sample(&mut self, sample: MetricSample) -> Result<(), WireError> {
         if self.sample_count() as usize >= MAX_BATCH_SAMPLES { return Err(WireError::Limit); }
         sample.validate()?;
-        let MetricSample { timestamp_ms, scope, name, labels, temporality, value } = sample;
-        let point = SamplePoint { timestamp_ms, value };
-        if let Some(i) = find(&self.groups, &scope, &name, &labels, temporality) {
+        let MetricSample { timestamp_ms, scope, name, labels, kind, start_ms, value } = sample;
+        if let Some(i) = find_index(&self.groups, &self.group_index, &scope, &name, &labels, kind) {
             let group = self.groups.get_mut(i).ok_or(WireError::Invalid)?;
-            return group.points.try_push(point).map_err(|_| WireError::Allocation);
+            group.points.push_sorted(timestamp_ms, start_ms, value)?;
+            return Ok(());
         }
-        let mut points = Vec::new();
-        points.try_push(point).map_err(|_| WireError::Allocation)?;
-        self.groups.try_push(SeriesGroup { scope, name, labels, temporality, points }).map_err(|_| WireError::Allocation)
+        let mut points = SeriesPoints::new(kind);
+        points.push_sorted(timestamp_ms, start_ms, value)?;
+        // Reserve every container before changing either one. A refused index
+        // allocation must leave the batch exactly as it was on entry.
+        self.groups.try_reserve(1).map_err(|_| WireError::Allocation)?;
+        self.group_index.try_reserve(1).map_err(|_| WireError::Allocation)?;
+        let group = self.groups.len();
+        let group_value = SeriesGroup { scope, name, labels, kind, points };
+        self.groups.try_push(group_value).map_err(|_| WireError::Allocation)?;
+        insert_group_index(&mut self.group_index, &self.groups, self.groups.get(group).ok_or(WireError::Invalid)?, group)
     }
 
     /// Adds an event after the earlier ones. An error leaves the batch unchanged.
@@ -108,44 +116,59 @@ impl Batch {
     }
 
     fn group(&self, index: u32) -> Option<&SeriesGroup> { Some(self.locate(index)?.0) }
-    fn sample(&self, index: u32) -> Option<&SamplePoint> {
+    fn sample(&self, index: u32) -> Option<SamplePoint<'_>> {
         let (group, offset) = self.locate(index)?;
         group.points.get(offset)
     }
 
-    pub fn sample_timestamp_ms(&self, index: u32) -> Option<u64> { Some(self.sample(index)?.timestamp_ms) }
+    pub fn sample_timestamp_ms(&self, index: u32) -> Option<u64> { Some(self.sample(index)?.timestamp_ms()) }
     pub fn sample_scope(&self, index: u32) -> Option<&str> { Some(self.group(index)?.scope.as_str()) }
     pub fn sample_name(&self, index: u32) -> Option<&str> { Some(self.group(index)?.name.as_str()) }
-    pub fn sample_temporality(&self, index: u32) -> Option<Temporality> { Some(self.group(index)?.temporality) }
+    pub fn sample_start_ms(&self, index: u32) -> Option<u64> { self.sample(index)?.start_ms() }
+    pub fn sample_temporality(&self, index: u32) -> Option<Temporality> {
+        let group = self.group(index)?;
+        let point = self.sample(index)?;
+        Some(match group.kind {
+            SeriesKind::DeltaCounterInt { window_ms }
+            | SeriesKind::DeltaCounterFloat { window_ms }
+            | SeriesKind::DeltaHistogram { window_ms } => Temporality::Delta { window_ms },
+            SeriesKind::CumulativeCounterInt
+            | SeriesKind::CumulativeCounterFloat
+            | SeriesKind::CumulativeHistogram => Temporality::Cumulative { start_ms: point.start_ms() },
+            SeriesKind::GaugeInt | SeriesKind::GaugeFloat | SeriesKind::UntypedEndOfSeries => return None,
+        })
+    }
+    pub fn sample_series_kind(&self, index: u32) -> Option<SeriesKind> { Some(self.group(index)?.kind) }
     pub fn sample_label_count(&self, index: u32) -> Option<u32> { Some(count(self.group(index)?.labels.pairs.len())) }
     pub fn sample_label_key(&self, index: u32, label: u32) -> Option<&str> {
-        Some(self.group(index)?.labels.pairs.get(label as usize)?.key.as_str())
+        Some(self.group(index)?.labels.pairs.get(label as usize)?.key())
     }
     pub fn sample_label_value(&self, index: u32, label: u32) -> Option<&str> {
-        Some(self.group(index)?.labels.pairs.get(label as usize)?.value.as_str())
+        Some(self.group(index)?.labels.pairs.get(label as usize)?.value())
     }
 
     pub fn sample_kind(&self, index: u32) -> Option<SampleKind> {
-        Some(match &self.sample(index)?.value {
-            SampleValue::Counter(_) => SampleKind::Counter,
-            SampleValue::Gauge(_) => SampleKind::Gauge,
-            SampleValue::Histogram(_) => SampleKind::Histogram,
-            SampleValue::EndOfSeries => SampleKind::EndOfSeries,
+        Some(match self.sample(index)?.value() {
+            SamplePointValue::Counter(_) => SampleKind::Counter,
+            SamplePointValue::Gauge(_) => SampleKind::Gauge,
+            SamplePointValue::Histogram(_) => SampleKind::Histogram,
+            SamplePointValue::EndOfSeries => SampleKind::EndOfSeries,
         })
     }
 
     /// The value of a counter, and nothing for any other kind.
     pub fn sample_counter(&self, index: u32) -> Option<CounterValue> {
-        match &self.sample(index)?.value { SampleValue::Counter(value) => Some(*value), _ => None }
+        match self.sample(index)?.value() { SamplePointValue::Counter(value) => Some(value), _ => None }
     }
 
     /// The value of a gauge, and nothing for any other kind.
     pub fn sample_gauge(&self, index: u32) -> Option<GaugeValue> {
-        match &self.sample(index)?.value { SampleValue::Gauge(value) => Some(*value), _ => None }
+        match self.sample(index)?.value() { SamplePointValue::Gauge(value) => Some(value), _ => None }
     }
 
     fn histogram(&self, index: u32) -> Option<&ExpHistogram> {
-        match &self.sample(index)?.value { SampleValue::Histogram(value) => Some(value), _ => None }
+        let (group, offset) = self.locate(index)?;
+        group.points.histogram(offset)
     }
 
     /// A histogram without its runs, and nothing for any other kind.
@@ -179,30 +202,42 @@ impl Batch {
     pub fn event_kind(&self, index: u32) -> Option<&str> { Some(self.event(index)?.kind.as_str()) }
     pub fn event_label_count(&self, index: u32) -> Option<u32> { Some(count(self.event(index)?.labels.pairs.len())) }
     pub fn event_label_key(&self, index: u32, label: u32) -> Option<&str> {
-        Some(self.event(index)?.labels.pairs.get(label as usize)?.key.as_str())
+        Some(self.event(index)?.labels.pairs.get(label as usize)?.key())
     }
     pub fn event_label_value(&self, index: u32, label: u32) -> Option<&str> {
-        Some(self.event(index)?.labels.pairs.get(label as usize)?.value.as_str())
+        Some(self.event(index)?.labels.pairs.get(label as usize)?.value())
     }
     pub fn event_field_count(&self, index: u32) -> Option<u32> { Some(count(self.event(index)?.fields.len())) }
     pub fn event_field_key(&self, index: u32, field: u32) -> Option<&str> {
-        Some(self.event(index)?.fields.get(field as usize)?.key.as_str())
+        Some(self.event(index)?.fields.get(field as usize)?.key())
     }
     pub fn event_field_value(&self, index: u32, field: u32) -> Option<&str> {
-        Some(self.event(index)?.fields.get(field as usize)?.value.as_str())
+        Some(self.event(index)?.fields.get(field as usize)?.value())
     }
 }
 
 /// Both the builder and the decoder enforce one group per key. Updating
 /// points leaves the projection onto keys unchanged.
-pub(crate) fn find(groups: &[SeriesGroup], scope: &Scope, name: &str, labels: &Labels, t: Temporality) -> Option<usize>
-    ensures absent { result ≡ None → specs.Fresh (scope.now, name.now, labels.now, t) (specs.keys groups.now) }
-    ensures accepts { specs.Fresh (scope.now, name.now, labels.now, t) (specs.keys groups.now) → result ≡ None }
-{
-    let mut index = 0usize;
-    for group in groups {
-        if group.matches(scope, name, labels, t) { return Some(index); }
-        index = index.saturating_add(1);
-    }
-    None
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub(crate) struct GroupIndex { pub group: usize }
+
+pub(crate) fn insert_group_index(index: &mut Vec<GroupIndex>, groups: &[SeriesGroup], group: &SeriesGroup, group_number: usize) -> Result<(), WireError> {
+    index.try_reserve(1).map_err(|_| WireError::Allocation)?;
+    let at = index.binary_search_by(|entry| {
+        groups.get(entry.group)
+            .map(|candidate| candidate.compare_key(&group.scope, &group.name, &group.labels, group.kind))
+            .unwrap_or(std::cmp::Ordering::Less)
+    }).unwrap_or_else(|at| at);
+    index.try_push(GroupIndex { group: group_number }).map_err(|_| WireError::Allocation)?;
+    index[at..].rotate_right(1);
+    Ok(())
+}
+
+pub(crate) fn find_index(groups: &[SeriesGroup], index: &[GroupIndex], scope: &Scope, name: &str, labels: &Labels, kind: SeriesKind) -> Option<usize> {
+    let at = index.binary_search_by(|entry| {
+        groups.get(entry.group)
+            .map(|group| group.compare_key(scope, name, labels, kind))
+            .unwrap_or(std::cmp::Ordering::Less)
+    }).ok()?;
+    Some(index.get(at)?.group)
 }

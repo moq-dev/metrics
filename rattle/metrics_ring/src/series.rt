@@ -1,7 +1,6 @@
 //! One series: its identity, its total, what its last snapshot was, and the ring of its recent points.
 
-use std::num::MaybeNan;
-use metrics_wire::model::{CounterValue, ExpHistogram, Finite, GaugeValue, Labels, SampleValue, Temporality};
+use metrics_wire::model::{CounterValue, ExpHistogram, Finite, GaugeValue, Labels, NonNegativeFinite, SamplePointValue, SeriesKind};
 use crate::histogram::{self, Combined};
 use crate::limits::{count, Budget, Limits, Stats, FIRST_POINTS};
 use crate::ring::Ring;
@@ -16,20 +15,30 @@ pub enum StreamKind {
     CumulativeInteger,
     CumulativeFloat,
     CumulativeHistogram,
-    Gauge,
+    GaugeInteger,
+    GaugeFloat,
 }
 
 impl StreamKind {
-    /// Nothing for an end marker, which fits every kind.
-    pub fn of(value: &SampleValue, temporality: Temporality) -> Option<StreamKind> {
-        let is_delta = match temporality { Temporality::Delta { .. } => true, Temporality::Cumulative { .. } => false };
-        match value {
-            SampleValue::Counter(CounterValue::Integer(_)) => Some(if is_delta { StreamKind::DeltaInteger } else { StreamKind::CumulativeInteger }),
-            SampleValue::Counter(CounterValue::Float(_)) => Some(if is_delta { StreamKind::DeltaFloat } else { StreamKind::CumulativeFloat }),
-            SampleValue::Histogram(_) => Some(if is_delta { StreamKind::DeltaHistogram } else { StreamKind::CumulativeHistogram }),
-            SampleValue::Gauge(_) => Some(StreamKind::Gauge),
-            SampleValue::EndOfSeries => None,
+    /// The ring identity component for a typed wire kind.
+    pub fn from_series_kind(kind: SeriesKind) -> Option<StreamKind> {
+        match kind {
+            SeriesKind::DeltaCounterInt { .. } => Some(StreamKind::DeltaInteger),
+            SeriesKind::DeltaCounterFloat { .. } => Some(StreamKind::DeltaFloat),
+            SeriesKind::DeltaHistogram { .. } => Some(StreamKind::DeltaHistogram),
+            SeriesKind::CumulativeCounterInt => Some(StreamKind::CumulativeInteger),
+            SeriesKind::CumulativeCounterFloat => Some(StreamKind::CumulativeFloat),
+            SeriesKind::CumulativeHistogram => Some(StreamKind::CumulativeHistogram),
+            SeriesKind::GaugeInt => Some(StreamKind::GaugeInteger),
+            SeriesKind::GaugeFloat => Some(StreamKind::GaugeFloat),
+            SeriesKind::UntypedEndOfSeries => None,
         }
+    }
+
+    /// Nothing for an end marker, which fits every kind.
+    pub fn of(value: SamplePointValue<'_>, kind: SeriesKind) -> Option<StreamKind> {
+        if matches!(value, SamplePointValue::EndOfSeries) { return None; }
+        Self::from_series_kind(kind)
     }
 
     /// Whether samples of several series can be added up without the state of each.
@@ -126,7 +135,7 @@ pub fn ring_bytes(capacity: usize, has_histograms: bool) -> u64 {
     Ring::<Point>::bytes(capacity).saturating_add(histograms)
 }
 
-fn sum(one: Finite, two: Finite) -> Option<Finite> { Finite::new(one.get() + two.get()) }
+fn sum(one: NonNegativeFinite, two: NonNegativeFinite) -> Option<NonNegativeFinite> { NonNegativeFinite::new(one.get() + two.get()) }
 
 fn add(one: CounterValue, two: CounterValue) -> Option<CounterValue> {
     match (one, two) {
@@ -142,14 +151,10 @@ fn difference(now: CounterValue, before: CounterValue) -> Option<CounterValue> {
         (CounterValue::Integer(now), CounterValue::Integer(before)) => Some(CounterValue::Integer(now.checked_sub(before)?)),
         (CounterValue::Float(now), CounterValue::Float(before)) => {
             if now.get() < before.get() { return None; }
-            Some(CounterValue::Float(Finite::new(now.get() - before.get())?))
+            Some(CounterValue::Float(NonNegativeFinite::new(now.get() - before.get())?))
         }
         _ => None,
     }
-}
-
-pub fn is_negative(value: &SampleValue) -> bool {
-    match value { SampleValue::Counter(CounterValue::Float(value)) => value.get() < MaybeNan::new(0.0), _ => false }
 }
 
 /// How much of a cumulative snapshot is new.
@@ -178,7 +183,7 @@ impl Series {
         let mut histograms = Ring::new();
         if !points.grow(capacity) || (kind.is_histogram() && !histograms.grow(capacity)) { return None; }
         let total = match kind {
-            StreamKind::DeltaFloat | StreamKind::CumulativeFloat => CounterValue::Float(Finite::zero()),
+            StreamKind::DeltaFloat | StreamKind::CumulativeFloat => CounterValue::Float(NonNegativeFinite::zero()),
             _ => CounterValue::Integer(0),
         };
         Some(Series {
@@ -293,10 +298,10 @@ impl Series {
     }
 
     /// Adds an increment. One that comes late, but within the window, counts like any other.
-    pub fn add_delta(&mut self, store: &mut Store<'_>, timestamp_ms: u64, sample: &SampleValue) -> Result<(), Refusal> {
+    pub fn add_delta(&mut self, store: &mut Store<'_>, timestamp_ms: u64, sample: SamplePointValue<'_>) -> Result<(), Refusal> {
         let (value, increase, buckets) = match sample {
-            SampleValue::Counter(value) => (PointValue::Counter(*value), *value, None),
-            SampleValue::Histogram(value) => (PointValue::Histogram, CounterValue::Integer(value.count()), Some(value)),
+            SamplePointValue::Counter(value) => (PointValue::Counter(value), value, None),
+            SamplePointValue::Histogram(value) => (PointValue::Histogram, CounterValue::Integer(value.count()), Some(value)),
             _ => return Err(Refusal::Range),
         };
         let total = add(self.total, increase).ok_or(Refusal::Range)?;
@@ -316,9 +321,10 @@ impl Series {
         Ok(())
     }
 
-    pub fn end(&mut self, store: &mut Store<'_>, timestamp_ms: u64) -> Result<(), Refusal> {
+    pub fn end(&mut self, store: &mut Store<'_>, timestamp_ms: u64, start_ms: Option<u64>) -> Result<(), Refusal> {
         if self.is_past(timestamp_ms) { return Err(Refusal::Late); }
-        if !self.append(store, timestamp_ms, None, PointKind::EndOfSeries, PointValue::EndOfSeries, None) { return Err(Refusal::Bytes); }
+        if start_ms.map_or(false, |start| start > timestamp_ms) { return Err(Refusal::Range); }
+        if !self.append(store, timestamp_ms, start_ms, PointKind::EndOfSeries, PointValue::EndOfSeries, None) { return Err(Refusal::Bytes); }
         self.seen(timestamp_ms, store.now_ms);
         self.ended_ms = Some(timestamp_ms);
         Ok(())
@@ -344,11 +350,11 @@ impl Series {
     }
 
     /// Takes a snapshot of a cumulative stream. `is_new` says that no earlier part of it was ever counted here.
-    pub fn observe(&mut self, store: &mut Store<'_>, timestamp_ms: u64, start_ms: Option<u64>, is_new: bool, sample: &SampleValue) -> Result<(), Refusal> {
+    pub fn observe(&mut self, store: &mut Store<'_>, timestamp_ms: u64, start_ms: Option<u64>, is_new: bool, sample: SamplePointValue<'_>) -> Result<(), Refusal> {
         if self.is_past(timestamp_ms) { return Err(Refusal::Late); }
         match sample {
-            SampleValue::Counter(value) => self.observe_counter(store, timestamp_ms, start_ms, is_new, *value)?,
-            SampleValue::Histogram(value) => self.observe_histogram(store, timestamp_ms, start_ms, is_new, value)?,
+            SamplePointValue::Counter(value) => self.observe_counter(store, timestamp_ms, start_ms, is_new, value)?,
+            SamplePointValue::Histogram(value) => self.observe_histogram(store, timestamp_ms, start_ms, is_new, value)?,
             _ => return Err(Refusal::Range),
         }
         Ok(())
@@ -373,7 +379,7 @@ impl Series {
     fn observe_counter(&mut self, store: &mut Store<'_>, timestamp_ms: u64, start_ms: Option<u64>, is_new: bool, value: CounterValue) -> Result<(), Refusal> {
         let nothing = match value {
             CounterValue::Integer(_) => CounterValue::Integer(0),
-            CounterValue::Float(_) => CounterValue::Float(Finite::zero()),
+            CounterValue::Float(_) => CounterValue::Float(NonNegativeFinite::zero()),
         };
         let (kind, counted, change) = match self.last {
             None => if is_new { (PointKind::Start, Counted::Whole, None) } else { (PointKind::Baseline, Counted::Nothing, None) },

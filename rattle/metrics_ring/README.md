@@ -4,11 +4,13 @@
 
 `HotRing::new(limits, key0, key1)` allocates every table at once. The caller draws both keys at random and keeps them in the process. The one way in is `ingest(now_ms, source, batch)`, where `Source` has what the collector authenticated: the emitter and its metadata labels, which replace the peer's labels of the same keys.
 
-Wire v3 groups by the full temporality. A change in start time or a verified label override can leave several groups for one ring series. Ingestion merges their pending points by timestamp, preserving insertion order within each group and breaking ties by first group use. Other series keep their original positions for admission. The merge uses fixed scratch space bounded by the wire limit of 1,024 samples.
+Wire v4 groups by typed `SeriesKind`. A change in cumulative start time or a verified label override can leave several groups for one ring series. Ingestion merges their pending points by timestamp, preserving push order for equal timestamps and breaking ties by first group use. Other series keep their original positions for admission. The merge uses fixed scratch space bounded by the wire limit of 1,024 samples.
+
+Untyped end markers join same-metadata groups in that timestamp merge. They close every matching live typed series, while a typed marker closes only its exact stream kind. A cumulative marker retains its optional start timestamp.
 
 ## What it keeps
 
-- **Series** are keyed by scope, whether it is an overflow, name and canonical labels. A lookup hashes them once with SipHash-1-3 under the caller's keys and walks one chain of a [slab](src/slab.rt) with a fixed number of slots. The series that was unused for the longest goes first, once it is idle for the TTL. If the table or the bytes are used up, a new series takes the place of one that has ended, but only if that is enough for it.
+- **Series** are keyed by scope, typed stream kind, whether it is an overflow, name and canonical labels. A lookup hashes them once with SipHash-1-3 under the caller's keys and walks one chain of a [slab](src/slab.rt) with a fixed number of slots. The series that was unused for the longest goes first, once it is idle for the TTL. If the table or the bytes are used up, a new series takes the place of one that has ended, but only if that is enough for it.
 - **Points** are in a [circular buffer](src/ring.rt) for each series, which doubles up to its limit. If the limit or the byte budget is reached, a series only loses its own oldest points, so a busy one can't take the window of another. Points leave an eighth of the bytes free for new series and events.
 - **Counters and histograms** are stored as increases, so the sum or merge of the points in a range is what happened in it. Each point also has the start of its stream, and a series its last counter as it was sent. `PointKind` says how each came to be:
 

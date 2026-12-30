@@ -2,9 +2,13 @@
 from Prim.Native.Nat use ℕ, ◌-◌, ◌*◌, ◌≤◌, ◌%◌, ◌/◌, ◌+◌, ◌<◌, ◌^◌
 from Rattle.core.specs.Numbers.Int use Fits
 from Rattle.core.specs.Numbers.Bits use little_endian
-from Rattle.metrics_core.types use number-Finite as Finite
-from Rattle.metrics_wire.types use Cumulative, Delta, model-Temporality as Temporality
-from Rattle.metrics_wire.types use Counter, EndOfSeries, Gauge, Histogram, model-SampleValue as SampleValue, model-SamplePoint as Point
+from Rattle.metrics_core.types use number-Finite as Finite, number-NonNegativeFinite as NonNegativeFinite
+from Rattle.metrics_wire.types use Cumulative, Delta, model-Temporality as Temporality, model-SeriesKind as SeriesKind
+from Rattle.metrics_wire.types use Counter, EndOfSeries, Gauge, Histogram, model-SampleValue as SampleValue
+from Rattle.metrics_wire.types use model-CounterIntPoint as CounterIntPoint, model-CounterFloatPoint as CounterFloatPoint,
+    model-HistogramPoint as HistogramPoint, model-GaugeIntPoint as GaugeIntPoint,
+    model-GaugeFloatPoint as GaugeFloatPoint, model-EndOfSeriesPoint as EndOfSeriesPoint,
+    model-SeriesPoints as SeriesPoints
 use Rattle.metrics_wire.types as types
 from native.Bool use leb
 from std.Bool use cond
@@ -52,15 +56,22 @@ abbrev pub IsBounds : Option (Rattle.metrics_sketch.types.exp-Bounds) → Type 0
 IsBounds none = Unit {0}
 IsBounds (some value) = IsFinite value.min × IsFinite value.max
 
-abbrev pub temporality : Temporality → List ℕ
-temporality (Cumulative none) = [ 0 ]
-temporality (Cumulative (some start)) = 1 ∷ varint start
-temporality (Delta window) = 2 ∷ varint window
+abbrev pub kind_wire : SeriesKind → List ℕ
+kind_wire (types.model-SeriesKind.DeltaCounterInt window) = [ 0 ] ++ varint window
+kind_wire (types.model-SeriesKind.DeltaCounterFloat window) = [ 1 ] ++ varint window
+kind_wire (types.model-SeriesKind.DeltaHistogram window) = [ 2 ] ++ varint window
+kind_wire types.model-SeriesKind.CumulativeCounterInt = [ 3 ]
+kind_wire types.model-SeriesKind.CumulativeCounterFloat = [ 4 ]
+kind_wire types.model-SeriesKind.CumulativeHistogram = [ 5 ]
+kind_wire types.model-SeriesKind.GaugeInt = [ 6 ]
+kind_wire types.model-SeriesKind.GaugeFloat = [ 7 ]
+kind_wire types.model-SeriesKind.UntypedEndOfSeries = [ 8 ]
 
-abbrev pub FitsTime : Temporality → Type 0
-FitsTime (Cumulative none) = Unit {0}
-FitsTime (Cumulative (some start)) = start < 2 ^ 64
-FitsTime (Delta window) = window < 2 ^ 64
+abbrev pub FitsKind : SeriesKind → Type 0
+FitsKind (types.model-SeriesKind.DeltaCounterInt window) = 0 < window
+FitsKind (types.model-SeriesKind.DeltaCounterFloat window) = 0 < window
+FitsKind (types.model-SeriesKind.DeltaHistogram window) = 0 < window
+FitsKind _ = Unit {0}
 
 abbrev pub IsHistogram : ExpHistogram → Type 0
 IsHistogram h =
@@ -78,25 +89,22 @@ histogram h =
     (varint h.zero_count ++ (varint h.count_total ++ (little_endian 8 h.sum.field-0 ++
     (bounds h.bounds ++ (runs h.positive ++ runs h.negative)))))))
 
-abbrev pub counter : SampleValue → Option ℕ
-counter (Counter (types.model-CounterValue.Integer n)) = some n
-counter _ = none
-
-abbrev pub counted : Option ℕ → ℕ → List ℕ
-counted none n = 0 ∷ varint n
-counted (some last) n = cond (leb last n) (6 ∷ varint (n - last)) (0 ∷ varint n)
-
-abbrev pub value : Option ℕ → SampleValue → List ℕ
-value previous (Counter (types.model-CounterValue.Integer n)) = counted previous n
-value _ (Counter (types.model-CounterValue.Float n)) = 1 ∷ little_endian 8 n.field-0
-value _ (Gauge (types.model-GaugeValue.Integer n)) = 2 ∷ varint (zigzag n)
-value _ (Gauge (types.model-GaugeValue.Float n)) = 3 ∷ little_endian 8 n.field-0
-value _ (Histogram h) = 4 ∷ histogram h
-value _ EndOfSeries = [ 5 ]
+abbrev pub typed_value : SeriesKind → SampleValue → List ℕ
+typed_value (types.model-SeriesKind.DeltaCounterInt _) (Counter (types.model-CounterValue.Integer n)) = 1 ∷ varint n
+typed_value types.model-SeriesKind.CumulativeCounterInt (Counter (types.model-CounterValue.Integer n)) = 1 ∷ varint n
+typed_value (types.model-SeriesKind.DeltaCounterFloat _) (Counter (types.model-CounterValue.Float n)) = 1 ∷ little_endian 8 n.value.field-0
+typed_value types.model-SeriesKind.CumulativeCounterFloat (Counter (types.model-CounterValue.Float n)) = 1 ∷ little_endian 8 n.value.field-0
+typed_value types.model-SeriesKind.GaugeInt (Gauge (types.model-GaugeValue.Integer n)) = 1 ∷ varint (zigzag n)
+typed_value types.model-SeriesKind.GaugeFloat (Gauge (types.model-GaugeValue.Float n)) = 1 ∷ little_endian 8 n.field-0
+typed_value (types.model-SeriesKind.DeltaHistogram _) (Histogram h) = 1 ∷ histogram h
+typed_value types.model-SeriesKind.CumulativeHistogram (Histogram h) = 1 ∷ histogram h
+typed_value types.model-SeriesKind.UntypedEndOfSeries EndOfSeries = []
+typed_value _ EndOfSeries = [ 0 ]
+typed_value _ _ = []
 
 abbrev pub IsValue : SampleValue → Type 0
 IsValue (Counter (types.model-CounterValue.Integer n)) = n < 2 ^ 64
-IsValue (Counter (types.model-CounterValue.Float n)) = IsFinite n
+IsValue (Counter (types.model-CounterValue.Float n)) = IsFinite n.value
 IsValue (Gauge (types.model-GaugeValue.Integer n)) = Fits 64 n
 IsValue (Gauge (types.model-GaugeValue.Float n)) = IsFinite n
 IsValue (Histogram h) = IsHistogram h
@@ -106,26 +114,122 @@ abbrev pub value_cost : SampleValue → ℕ
 value_cost (Histogram h) = histogram_cost h
 value_cost _ = 0
 
-abbrev pub AtTime : Temporality → ℕ → Type 0
-AtTime (Cumulative none) _ = Unit {0}
-AtTime (Cumulative (some start)) now = start ≤ now
-AtTime (Delta window) _ = 0 < window
+abbrev pub start_wire : SeriesKind → Option ℕ → List ℕ
+start_wire (types.model-SeriesKind.CumulativeCounterInt) none = [ 0 ]
+start_wire (types.model-SeriesKind.CumulativeCounterInt) (some start) = 1 ∷ varint start
+start_wire (types.model-SeriesKind.CumulativeCounterFloat) none = [ 0 ]
+start_wire (types.model-SeriesKind.CumulativeCounterFloat) (some start) = 1 ∷ varint start
+start_wire (types.model-SeriesKind.CumulativeHistogram) none = [ 0 ]
+start_wire (types.model-SeriesKind.CumulativeHistogram) (some start) = 1 ∷ varint start
+start_wire _ _ = []
 
-abbrev pub stream : Option ℕ → Option ℕ → List Point → List ℕ
+-- The specification point is an owned wire tuple. Every SeriesPoints variant
+-- is converted to it below, preserving its timestamp, cumulative start and
+-- typed payload. This keeps the proof model faithful to the private runtime
+-- point structs without exposing mutable fields.
+abbrev pub Point : Type 0
+Point = ℕ × (Option ℕ × SampleValue)
+
+abbrev pub point_timestamp : Point → ℕ
+point_timestamp (timestamp, _) = timestamp
+
+abbrev pub point_start : Point → Option ℕ
+point_start (_, (start, _)) = start
+
+abbrev pub point_value : Point → SampleValue
+point_value (_, (_, value)) = value
+
+abbrev pub counter_int_point : CounterIntPoint → Point
+counter_int_point point = (point.timestamp_ms, (point.start_ms,
+    elim point.value [ none ↦ EndOfSeries | some value ↦ Counter (types.model-CounterValue.Integer value) ]))
+
+abbrev pub counter_float_point : CounterFloatPoint → Point
+counter_float_point point = (point.timestamp_ms, (point.start_ms,
+    elim point.value [ none ↦ EndOfSeries | some value ↦ Counter (types.model-CounterValue.Float value) ]))
+
+abbrev pub histogram_point : HistogramPoint → Point
+histogram_point point = (point.timestamp_ms, (point.start_ms,
+    elim point.value [ none ↦ EndOfSeries | some value ↦ Histogram value ]))
+
+abbrev pub gauge_int_point : GaugeIntPoint → Point
+gauge_int_point point = (point.timestamp_ms, (none,
+    elim point.value [ none ↦ EndOfSeries | some value ↦ Gauge (types.model-GaugeValue.Integer value) ]))
+
+abbrev pub gauge_float_point : GaugeFloatPoint → Point
+gauge_float_point point = (point.timestamp_ms, (none,
+    elim point.value [ none ↦ EndOfSeries | some value ↦ Gauge (types.model-GaugeValue.Float value) ]))
+
+abbrev pub end_of_series_point : EndOfSeriesPoint → Point
+end_of_series_point point = (point.timestamp_ms, (point.start_ms, EndOfSeries))
+
+unfoldable pub counter_int_points : List CounterIntPoint → List Point
+counter_int_points [] = []
+counter_int_points (point ∷ rest) = counter_int_point point ∷ counter_int_points rest
+
+unfoldable pub counter_float_points : List CounterFloatPoint → List Point
+counter_float_points [] = []
+counter_float_points (point ∷ rest) = counter_float_point point ∷ counter_float_points rest
+
+unfoldable pub histogram_points : List HistogramPoint → List Point
+histogram_points [] = []
+histogram_points (point ∷ rest) = histogram_point point ∷ histogram_points rest
+
+unfoldable pub gauge_int_points : List GaugeIntPoint → List Point
+gauge_int_points [] = []
+gauge_int_points (point ∷ rest) = gauge_int_point point ∷ gauge_int_points rest
+
+unfoldable pub gauge_float_points : List GaugeFloatPoint → List Point
+gauge_float_points [] = []
+gauge_float_points (point ∷ rest) = gauge_float_point point ∷ gauge_float_points rest
+
+unfoldable pub end_of_series_points : List EndOfSeriesPoint → List Point
+end_of_series_points [] = []
+end_of_series_points (point ∷ rest) = end_of_series_point point ∷ end_of_series_points rest
+
+abbrev pub stream : SeriesKind → Option ℕ → List Point → List ℕ
 stream _ _ [] = []
-stream last previous (p ∷ tail) =
-    time last p.timestamp_ms ++ (value previous p.value ++ stream (some p.timestamp_ms) (counter p.value) tail)
+stream kind last (p ∷ tail) =
+    time last (point_timestamp p) ++ (start_wire kind (point_start p) ++ (typed_value kind (point_value p) ++ stream kind (some (point_timestamp p)) tail))
 
 abbrev pub payload : List Point → ℕ
 payload [] = 0
-payload (p ∷ tail) = value_cost p.value + payload tail
+payload (p ∷ tail) = value_cost (point_value p) + payload tail
 
-abbrev pub ValidStream : Temporality → List Point → Type 0
-ValidStream _ [] = Unit {0}
-ValidStream t (p ∷ tail) = (p.timestamp_ms < 2 ^ 64) × AtTime t p.timestamp_ms × IsValue p.value × ValidStream t tail
+abbrev pub ValidPointStart : SeriesKind → Point → Type 0
+ValidPointStart types.model-SeriesKind.CumulativeCounterInt p = elim (point_start p) [ none ↦ Unit {0} | some start ↦ start ≤ point_timestamp p ]
+ValidPointStart types.model-SeriesKind.CumulativeCounterFloat p = elim (point_start p) [ none ↦ Unit {0} | some start ↦ start ≤ point_timestamp p ]
+ValidPointStart types.model-SeriesKind.CumulativeHistogram p = elim (point_start p) [ none ↦ Unit {0} | some start ↦ start ≤ point_timestamp p ]
+ValidPointStart _ p = point_start p ≡ none
 
-abbrev pub points : List Point → List ℕ
-points xs = varint (length xs) ++ stream none none xs
+abbrev pub IsTypedValue : SeriesKind → SampleValue → Type 0
+IsTypedValue (types.model-SeriesKind.DeltaCounterInt _) (Counter (types.model-CounterValue.Integer n)) = n < 2 ^ 64
+IsTypedValue types.model-SeriesKind.CumulativeCounterInt (Counter (types.model-CounterValue.Integer n)) = n < 2 ^ 64
+IsTypedValue (types.model-SeriesKind.DeltaCounterFloat _) (Counter (types.model-CounterValue.Float n)) = IsFinite n.value
+IsTypedValue types.model-SeriesKind.CumulativeCounterFloat (Counter (types.model-CounterValue.Float n)) = IsFinite n.value
+IsTypedValue types.model-SeriesKind.GaugeInt (Gauge (types.model-GaugeValue.Integer n)) = Fits 64 n
+IsTypedValue types.model-SeriesKind.GaugeFloat (Gauge (types.model-GaugeValue.Float n)) = IsFinite n
+IsTypedValue (types.model-SeriesKind.DeltaHistogram _) (Histogram h) = IsHistogram h
+IsTypedValue types.model-SeriesKind.CumulativeHistogram (Histogram h) = IsHistogram h
+IsTypedValue types.model-SeriesKind.UntypedEndOfSeries EndOfSeries = Unit {0}
+IsTypedValue _ _ = Unit {0}
+
+abbrev pub ValidTypedStream : SeriesKind → List Point → Type 0
+ValidTypedStream _ [] = Unit {0}
+ValidTypedStream kind (p ∷ tail) = (point_timestamp p < 2 ^ 64) × ValidPointStart kind p × IsTypedValue kind (point_value p) × ValidTypedStream kind tail
+
+abbrev pub points : SeriesKind → List Point → List ℕ
+points kind xs = varint (length xs) ++ stream kind none xs
+
+unfoldable pub point_list : SeriesPoints → List Point
+point_list (types.model-SeriesPoints.DeltaCounterInt points) = counter_int_points points
+point_list (types.model-SeriesPoints.DeltaCounterFloat points) = counter_float_points points
+point_list (types.model-SeriesPoints.DeltaHistogram points) = histogram_points points
+point_list (types.model-SeriesPoints.CumulativeCounterInt points) = counter_int_points points
+point_list (types.model-SeriesPoints.CumulativeCounterFloat points) = counter_float_points points
+point_list (types.model-SeriesPoints.CumulativeHistogram points) = histogram_points points
+point_list (types.model-SeriesPoints.GaugeInt points) = gauge_int_points points
+point_list (types.model-SeriesPoints.GaugeFloat points) = gauge_float_points points
+point_list (types.model-SeriesPoints.UntypedEndOfSeries points) = end_of_series_points points
 
 abbrev pub points_cost : List Point → ℕ
 points_cost xs = length xs * 160 + 24 + payload xs

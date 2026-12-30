@@ -1,0 +1,31 @@
+//! Native histogram quantiles use the sparse exponential sketch's bounded rank estimator.
+use metrics_sketch::{ExpHistogram, SketchError};
+use metrics_core::Finite;
+use metrics_query::QueryError;
+use crate::eval::charge;
+
+pub(crate) fn quantile(h: &ExpHistogram, q: Finite) -> Result<Finite, QueryError> {
+    h.quantile(q).map_err(failed)?.ok_or(QueryError::Invalid)
+}
+
+pub(crate) fn failed(error: SketchError) -> QueryError {
+    match error {
+        SketchError::Allocation => QueryError::Allocation,
+        SketchError::Overflow | SketchError::Full => QueryError::Overflow,
+        _ => QueryError::Invalid,
+    }
+}
+
+/// What it costs to read every bucket once.
+pub(crate) fn cost(h: &ExpHistogram) -> usize {
+    (h.positive_len().saturating_add(h.negative_len()) / 4).saturating_add(2)
+}
+
+/// Adds `other`. If the buckets don't fit, the sketch tries each coarser scale in turn, and every try is charged.
+pub(crate) fn merge(h: &mut ExpHistogram, other: &ExpHistogram, work: &mut usize) -> Result<(), QueryError> {
+    let once = cost(h).saturating_add(cost(other));
+    charge(work, once)?;
+    let scale = h.scale().get().min(other.scale().get());
+    h.merge(other).map_err(failed)?;
+    charge(work, once.saturating_mul(scale.saturating_sub(h.scale().get()).max(0) as usize))
+}

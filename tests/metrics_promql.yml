@@ -1,0 +1,256 @@
+# Reference vectors shared by two engines. `promtool test rules` checks that they
+# are Prometheus's own answers, and tests/metrics_promql.rs evaluates the same
+# queries over the same samples with metrics_promql.
+evaluation_interval: 10s
+tests:
+  - interval: 10s
+    input_series:
+      - series: 'requests{job="a"}'
+        values: '100 110 3 13'
+      - series: 'up{job="a",pod="x"}'
+        values: '2 4 6 8 stale'
+      - series: 'up{job="a",pod="y"}'
+        values: '1 1 1 2'
+      - series: 'limit{job="a",zone="west"}'
+        values: '2 2 2 2'
+      - series: 'latency'
+        values: '{{schema:0 count:4 sum:6 buckets:[4] offset:1}} {{schema:0 count:8 sum:12 buckets:[8] offset:1}} {{schema:0 count:12 sum:18 buckets:[12] offset:1}} {{schema:0 count:16 sum:24 buckets:[16] offset:1}}'
+      - series: 'spread'
+        values: '{{schema:3 count:1000 sum:1400 buckets:[100 200 400 200 100] offset:1}} {{schema:3 count:2000 sum:2800 buckets:[200 400 800 400 200] offset:1}} {{schema:3 count:3000 sum:4200 buckets:[300 600 1200 600 300] offset:1}} {{schema:3 count:4000 sum:5600 buckets:[400 800 1600 800 400] offset:1}}'
+    promql_expr_test:
+      - expr: 'rate(requests[30s])'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{job="a"}'
+            value: 0.65
+      - expr: 'increase(requests[30s])'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{job="a"}'
+            value: 19.5
+      - expr: 'irate(requests[30s])'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{job="a"}'
+            value: 1
+      - expr: 'irate(requests[20s])'
+        eval_time: 20s
+        exp_samples:
+          - labels: '{job="a"}'
+            value: 0.3
+      - expr: 'rate(requests[25s])'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{job="a"}'
+            value: 0.65
+      - expr: 'avg_over_time(up{pod=~"x|z"}[30s])'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{job="a",pod="x"}'
+            value: 6
+      - expr: 'avg_over_time(up{pod="x"}[30s])'
+        eval_time: 40s
+        exp_samples:
+          - labels: '{job="a",pod="x"}'
+            value: 7
+      - expr: 'max_over_time(up[30s])'
+        eval_time: 20s
+        exp_samples:
+          - labels: '{job="a",pod="x"}'
+            value: 6
+          - labels: '{job="a",pod="y"}'
+            value: 1
+      - expr: 'min_over_time(up[30s])'
+        eval_time: 20s
+        exp_samples:
+          - labels: '{job="a",pod="x"}'
+            value: 2
+          - labels: '{job="a",pod="y"}'
+            value: 1
+      - expr: 'sum by(job)(up{pod!~"z.*"})'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{job="a"}'
+            value: 10
+      - expr: 'avg by(job)(up)'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{job="a"}'
+            value: 5
+      - expr: 'min(up)'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{}'
+            value: 2
+      - expr: 'max(up)'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{}'
+            value: 8
+      - expr: 'count(up)'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{}'
+            value: 2
+      - expr: 'topk(1, up)'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{__name__="up",job="a",pod="x"}'
+            value: 8
+      - expr: 'up'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{__name__="up",job="a",pod="x"}'
+            value: 8
+          - labels: '{__name__="up",job="a",pod="y"}'
+            value: 2
+      - expr: 'up{pod=~"[x-z]"}'
+        eval_time: 40s
+        exp_samples:
+          - labels: '{__name__="up",job="a",pod="y"}'
+            value: 2
+      - expr: 'up / on(job) group_left(zone) limit'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{job="a",pod="x",zone="west"}'
+            value: 4
+          - labels: '{job="a",pod="y",zone="west"}'
+            value: 1
+      - expr: 'up - on(job) group_left() limit'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{job="a",pod="x"}'
+            value: 6
+          - labels: '{job="a",pod="y"}'
+            value: 0
+      - expr: 'up unless up{pod="x"}'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{__name__="up",job="a",pod="y"}'
+            value: 2
+      - expr: 'up{pod="x"} or up{pod="y"}'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{__name__="up",job="a",pod="x"}'
+            value: 8
+          - labels: '{__name__="up",job="a",pod="y"}'
+            value: 2
+      - expr: 'up and ignoring(pod, zone) limit'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{__name__="up",job="a",pod="x"}'
+            value: 8
+          - labels: '{__name__="up",job="a",pod="y"}'
+            value: 2
+      - expr: '2 ^ 10 % 1000 / 7'
+        eval_time: 0s
+        exp_samples:
+          - labels: '{}'
+            value: 3.4285714285714284
+      - expr: 'ln(up)'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{job="a",pod="x"}'
+            value: 2.0794415416798357
+          - labels: '{job="a",pod="y"}'
+            value: 0.6931471805599453
+      - expr: 'exp(up)'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{job="a",pod="x"}'
+            value: 2980.9579870417283
+          - labels: '{job="a",pod="y"}'
+            value: 7.38905609893065
+      - expr: 'log2(up + 1)'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{job="a",pod="x"}'
+            value: 3.1699250014423126
+          - labels: '{job="a",pod="y"}'
+            value: 1.5849625007211563
+      - expr: 'log10(up)'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{job="a",pod="x"}'
+            value: 0.9030899869919435
+          - labels: '{job="a",pod="y"}'
+            value: 0.3010299956639812
+      - expr: 'up ^ 0.5'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{job="a",pod="x"}'
+            value: 2.8284271247461903
+          - labels: '{job="a",pod="y"}'
+            value: 1.4142135623730951
+      - expr: 'histogram_quantile(0.5, latency)'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{}'
+            value: 1.414213562373095
+      - expr: 'histogram_quantile(0.1, spread)'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{}'
+            value: 1.0905077326652577
+      - expr: 'histogram_quantile(0.5, spread)'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{}'
+            value: 1.241857812073484
+      - expr: 'histogram_quantile(0.99, spread)'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{}'
+            value: 1.5289063075030107
+      - expr: 'histogram_quantile(0.9, rate(spread[30s]))'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{}'
+            value: 1.414213562373095
+      - expr: 'histogram_count(rate(latency[30s]))'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{}'
+            value: 0.4
+      - expr: 'histogram_sum(rate(latency[30s]))'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{}'
+            value: 0.6000000000000001
+      - expr: 'histogram_count(increase(latency[30s]))'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{}'
+            value: 12
+      - expr: 'histogram_sum(increase(latency[30s]))'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{}'
+            value: 18
+      - expr: 'histogram_count(sum(rate(spread[30s])))'
+        eval_time: 30s
+        exp_samples:
+          - labels: '{}'
+            value: 100
+      - expr: 'absent(up{pod="x"})'
+        eval_time: 40s
+        exp_samples:
+          - labels: '{pod="x"}'
+            value: 1
+      - expr: 'absent(up{pod="x"})'
+        eval_time: 30s
+      - expr: '5.3 % 0.1'
+        eval_time: 0s
+        exp_samples:
+          - labels: '{}'
+            value: 0.09999999999999953
+      - expr: '-7 % 3'
+        eval_time: 0s
+        exp_samples:
+          - labels: '{}'
+            value: -1
+      - expr: '1e300 % 7'
+        eval_time: 0s
+        exp_samples:
+          - labels: '{}'
+            value: 1.0

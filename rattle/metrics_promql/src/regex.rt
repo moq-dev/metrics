@@ -1,0 +1,247 @@
+//! Fully anchored Thompson machine. Each position enters the frontier once per
+//! Unicode scalar, even when epsilon transitions form cycles, e.g. (a?)*.
+use metrics_query::QueryError;
+use metrics_query::ast::MAX_TEXT_BYTES;
+
+pub const MAX_NFA_STATES: usize = MAX_TEXT_BYTES;
+pub const MAX_MATCH_STEPS: usize = MAX_NFA_STATES * 32;
+
+#[derive(Drop)]
+enum State {
+    Accept,
+    Jump(usize),
+    Split(usize, usize),
+    Char(char, usize),
+    Any(usize),
+    Class(Vec<(char, char)>, bool, usize),
+}
+
+#[derive(Drop)]
+pub struct Regex {
+    states: Vec<State>,
+    ghost bounded: { length states ≤ 512 },
+}
+
+// Entry to the current alternation, exit shared by its arms, and the
+// replaceable Accept state at the end of the current arm.
+#[derive(Drop)]
+struct Frame { entry: usize, exit: usize, tail: usize, repeat: Option<usize> }
+
+fn emit(states: &mut Vec<State>, state: State) -> Result<usize, QueryError>
+    ensures { (id : _) → result ≡ Ok id → length states.new ≤ 512 }
+{
+    let at = states.len();
+    if at >= MAX_NFA_STATES { return Err(QueryError::Limit); }
+    states.try_push(state).map_err(|_| QueryError::Allocation)?;
+    Ok(at)
+}
+
+fn frame(states: &mut Vec<State>) -> Result<Frame, QueryError> {
+    let tail = emit(states, State::Accept)?;
+    let exit = emit(states, State::Accept)?;
+    Ok(Frame { entry: tail, exit, tail, repeat: None })
+}
+
+fn patch(states: &mut [State], at: usize, state: State) -> Result<(), QueryError> {
+    *states.get_mut(at).ok_or(QueryError::Invalid)? = state;
+    Ok(())
+}
+
+fn repeat(states: &mut Vec<State>, current: &mut Frame, op: char) -> Result<(), QueryError> {
+    let start = current.repeat.take().ok_or(QueryError::Invalid)?;
+    let end = emit(states, State::Accept)?;
+    if op == '+' {
+        patch(states, current.tail, State::Split(start, end))?;
+    } else {
+        let saved = emit(states, State::Accept)?;
+        let first = std::mem::replace(states.get_mut(start).ok_or(QueryError::Invalid)?, State::Split(saved, end));
+        patch(states, saved, first)?;
+        patch(states, current.tail, State::Jump(if op == '*' { start } else { end }))?;
+    }
+    current.tail = end;
+    Ok(())
+}
+
+fn escaped(ch: char) -> Result<char, QueryError> {
+    match ch {
+        '.' | '*' | '+' | '?' | '|' | '(' | ')' | '[' | ']' | '\\' | '^' | '$' | '{' | '}' | '-' => Ok(ch),
+        _ => Err(QueryError::Unsupported),
+    }
+}
+
+fn read(chars: &[char], offset: &mut usize) -> Result<char, QueryError> {
+    let ch = *chars.get(*offset).ok_or(QueryError::Invalid)?;
+    *offset = offset.checked_add(1).ok_or(QueryError::Limit)?;
+    Ok(ch)
+}
+
+fn literal(chars: &[char], offset: &mut usize) -> Result<char, QueryError> {
+    let ch = read(chars, offset)?;
+    if ch == '\\' { escaped(read(chars, offset)?) } else { Ok(ch) }
+}
+
+fn class(chars: &[char], offset: &mut usize, next: usize) -> Result<State, QueryError> {
+    let mut ranges = Vec::new();
+    let negate = chars.get(*offset) == Some(&'^');
+    if negate { read(chars, offset)?; }
+    for _ in 0..MAX_TEXT_BYTES {
+        if chars.get(*offset) == Some(&'[') && chars.get(offset.saturating_add(1)) == Some(&':') {
+            return Err(QueryError::Unsupported);
+        }
+        if chars.get(*offset) == Some(&']') {
+            read(chars, offset)?;
+            if ranges.is_empty() { return Err(QueryError::Invalid); }
+            return Ok(State::Class(ranges, negate, next));
+        }
+        let lo = literal(chars, offset)?;
+        let mut hi = lo;
+        if chars.get(*offset) == Some(&'-') && chars.get(offset.saturating_add(1)) != Some(&']') {
+            read(chars, offset)?;
+            hi = literal(chars, offset)?;
+            if hi < lo { return Err(QueryError::Invalid); }
+        }
+        ranges.try_push((lo, hi)).map_err(|_| QueryError::Allocation)?;
+    }
+    Err(QueryError::Limit)
+}
+
+pub fn compile(pattern: &str) -> Result<Regex, QueryError>
+    ensures { (r : _) → result ≡ Ok r → length r.states ≤ 512 }
+{
+    if pattern.len() > MAX_TEXT_BYTES { return Err(QueryError::Limit); }
+    let mut chars = Vec::new();
+    for ch in pattern.chars() { chars.try_push(ch).map_err(|_| QueryError::Allocation)?; }
+    let mut states = Vec::new();
+    let mut stack = Vec::new();
+    let mut current = frame(&mut states)?;
+    let mut at = 0usize;
+    for _ in 0..chars.len() {
+        if at == chars.len() { break; }
+        let ch = read(&chars, &mut at)?;
+        match ch {
+            '^' if at == 1 => {},
+            '$' if at == chars.len() => {},
+            '^' | '$' | '{' | '}' => return Err(QueryError::Unsupported),
+            '(' => {
+                stack.try_push(current).map_err(|_| QueryError::Allocation)?;
+                current = frame(&mut states)?;
+            },
+            ')' => {
+                patch(&mut states, current.tail, State::Jump(current.exit))?;
+                let mut parent = stack.pop().ok_or(QueryError::Invalid)?;
+                patch(&mut states, parent.tail, State::Jump(current.entry))?;
+                parent.repeat = Some(parent.tail);
+                parent.tail = current.exit;
+                current = parent;
+            },
+            '|' => {
+                patch(&mut states, current.tail, State::Jump(current.exit))?;
+                current.tail = emit(&mut states, State::Accept)?;
+                current.entry = emit(&mut states, State::Split(current.entry, current.tail))?;
+                current.repeat = None;
+            },
+            '*' | '?' | '+' => repeat(&mut states, &mut current, ch)?,
+            _ => {
+                let next = emit(&mut states, State::Accept)?;
+                let state = match ch {
+                    '.' => State::Any(next),
+                    '[' => class(&chars, &mut at, next)?,
+                    '\\' => State::Char(escaped(read(&chars, &mut at)?)?, next),
+                    _ => State::Char(ch, next),
+                };
+                patch(&mut states, current.tail, state)?;
+                current.repeat = Some(current.tail);
+                current.tail = next;
+            },
+        }
+    }
+    if !stack.is_empty() { return Err(QueryError::Invalid); }
+    patch(&mut states, current.tail, State::Jump(current.exit))?;
+    // The last instruction is always the entry point.
+    emit(&mut states, State::Jump(current.entry))?;
+    Ok(Regex { states })
+}
+
+// A state is in the frontier if its slot points back at it, so emptying one takes no clearing.
+#[derive(Drop)]
+struct Frontier {
+    slot: [usize; MAX_NFA_STATES],
+    pending: [usize; MAX_NFA_STATES],
+    count: usize,
+}
+
+impl Frontier {
+    fn new() -> Frontier {
+        Frontier { slot: [0; MAX_NFA_STATES], pending: [0; MAX_NFA_STATES], count: 0 }
+    }
+    fn add(&mut self, id: usize) -> Result<(), QueryError> {
+        let slot = *self.slot.get(id).ok_or(QueryError::Limit)?;
+        if slot < self.count && self.pending.get(slot) == Some(&id) { return Ok(()); }
+        *self.pending.get_mut(self.count).ok_or(QueryError::Limit)? = id;
+        *self.slot.get_mut(id).ok_or(QueryError::Limit)? = self.count;
+        self.count = self.count.checked_add(1).ok_or(QueryError::Limit)?;
+        Ok(())
+    }
+}
+
+fn step(left: &mut usize) -> Result<(), QueryError>
+    ensures { result ≡ Ok tt → left.new + 1 ≡ left.old }
+{
+    *left = left.checked_sub(1).ok_or(QueryError::Limit)?;
+    Ok(())
+}
+
+fn advance(machine: &Regex, active: &mut Frontier, next: &mut Frontier, ch: Option<char>,
+           left: &mut usize) -> Result<bool, QueryError> {
+    for i in 0..MAX_NFA_STATES {
+        if i >= active.count { break; }
+        step(left)?;
+        match machine.states.get(active.pending[i]).ok_or(QueryError::Invalid)? {
+            State::Accept => if ch.is_none() { return Ok(true); },
+            State::Jump(a) => active.add(*a)?,
+            State::Split(a, b) => { active.add(*a)?; active.add(*b)?; },
+            State::Char(c, to) => if ch == Some(*c) { next.add(*to)?; },
+            State::Any(to) => if ch.is_some() { next.add(*to)?; },
+            State::Class(ranges, negate, to) => if let Some(c) = ch {
+                let mut inside = false;
+                for (lo, hi) in ranges {
+                    step(left)?;
+                    if c >= *lo && c <= *hi { inside = true; break; }
+                }
+                if inside != *negate { next.add(*to)?; }
+            },
+        }
+    }
+    Ok(false)
+}
+
+/// Matches the whole value under a budget of its own.
+pub fn is_match(machine: &Regex, value: &str) -> Result<bool, QueryError> {
+    let mut left = MAX_MATCH_STEPS;
+    search(machine, value, &mut left)
+}
+
+/// Matches the whole value and takes every step from `left`. One match never takes more than MAX_MATCH_STEPS.
+pub(crate) fn search(machine: &Regex, value: &str, left: &mut usize) -> Result<bool, QueryError> {
+    if value.len() > MAX_TEXT_BYTES { return Err(QueryError::Limit); }
+    let budget = (*left).min(MAX_MATCH_STEPS);
+    let mut rest = budget;
+    let result = run(machine, value, &mut rest);
+    *left = left.saturating_sub(budget.saturating_sub(rest));
+    result
+}
+
+fn run(machine: &Regex, value: &str, left: &mut usize) -> Result<bool, QueryError> {
+    let mut first = Frontier::new();
+    let mut second = Frontier::new();
+    let mut active = &mut first;
+    let mut next = &mut second;
+    active.add(machine.states.len().checked_sub(1).ok_or(QueryError::Invalid)?)?;
+    for ch in value.chars() {
+        advance(machine, active, next, Some(ch), left)?;
+        if next.count == 0 { return Ok(false); }
+        std::mem::swap(&mut active, &mut next);
+        next.count = 0;
+    }
+    advance(machine, active, next, None, left)
+}

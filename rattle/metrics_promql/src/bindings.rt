@@ -1,0 +1,93 @@
+//! mir2rs cannot lend slices of owners containing Vec or String. Keep the
+//! series list opaque and borrow its native slice only inside Rattle.
+use crate::eval::{self, Point, Series, MAX_POINTS, MAX_SERIES};
+use crate::parse::{Expression, own};
+use crate::vector::{self, Value, Vector};
+use metrics_core::{DataQuality, Finite, Grant, NonNegativeFinite, Scope, ScopeKind, ScopeSelector};
+use metrics_query::{AuthorizedPlan, QueryError};
+use metrics_sketch::ExpHistogram;
+use std::num::casts::FloatCast;
+
+#[derive(Drop)]
+pub struct Input { series: Vec<Series>, points: usize }
+
+impl Input {
+    pub fn new() -> Input { Input { series: Vec::new(), points: 0 } }
+    pub fn add(&mut self, item: Series) -> Result<(), QueryError> {
+        let size = self.points.checked_add(item.len()).ok_or(QueryError::Limit)?;
+        if self.series.len() >= MAX_SERIES || size > MAX_POINTS { return Err(QueryError::Limit); }
+        self.series.try_push(item).map_err(|_| QueryError::Allocation)?;
+        self.points = size;
+        Ok(())
+    }
+}
+
+impl Series {
+    pub fn gauge(&mut self, at: u64, bits: u64) -> Result<(), QueryError> {
+        self.push(at, Point::Gauge(Finite::from_bits(bits).ok_or(QueryError::Invalid)?))
+    }
+    pub fn counter(&mut self, at: u64, bits: u64, start: Option<u64>) -> Result<(), QueryError> {
+        self.push(at, Point::Counter(NonNegativeFinite::from_bits(bits).ok_or(QueryError::Invalid)?, start))
+    }
+    pub fn histogram(&mut self, at: u64, h: ExpHistogram) -> Result<(), QueryError> {
+        self.push(at, Point::Histogram(h))
+    }
+    pub fn end(&mut self, at: u64) -> Result<(), QueryError> { self.push(at, Point::End) }
+}
+
+#[derive(Drop)]
+pub struct Access { grant: Grant, scope: Option<ScopeSelector> }
+
+impl Access {
+    pub fn prefix(grant: &str, kind: ScopeKind, path: &str) -> Result<Access, QueryError> {
+        let grant = Grant::Prefix(Scope::from_string(own(grant)?).ok_or(QueryError::Invalid)?);
+        // The selector's constructor can't say whether the path or the heap failed, so check the path first.
+        Scope::from_string(own(path)?).ok_or(QueryError::Invalid)?;
+        let scope = ScopeSelector::new(kind, path).ok_or(QueryError::Allocation)?;
+        if !grant.allows_selector(&scope) { return Err(QueryError::Unauthorized); }
+        Ok(Access { grant, scope: Some(scope) })
+    }
+    pub fn root() -> Access { Access { grant: Grant::root(), scope: None } }
+    pub fn lower(&self, expr: &Expression, at: usize) -> Result<AuthorizedPlan, QueryError> {
+        eval::lower_selector(expr.selector(at).ok_or(QueryError::Invalid)?, &self.grant,
+            self.scope.as_ref().ok_or(QueryError::Unsupported)?)
+    }
+    pub fn instant(&self, expr: &Expression, input: &Input, at: u64, stale: u64) -> Result<Vector, QueryError> {
+        eval::evaluate_instant(expr, &self.grant, self.scope.as_ref(), &input.series, at, stale)
+    }
+    pub fn range(&self, expr: &Expression, input: &Input, start: u64, end: u64, step: u64,
+                 stale: u64) -> Result<Vector, QueryError> {
+        eval::evaluate_range(expr, &self.grant, self.scope.as_ref(), &input.series, start, end, step, stale)
+    }
+}
+
+pub fn series(scope: &str, overflow: bool, name: &str, quality: u8) -> Result<Series, QueryError> {
+    Series::new(scope, overflow, name, DataQuality::from_bits(quality).ok_or(QueryError::Invalid)?)
+}
+
+pub fn encode(plan: &AuthorizedPlan) -> Result<Vec<u8>, QueryError> { plan.plan().canonical_bytes() }
+
+impl Vector {
+    pub fn len(&self) -> usize { self.samples.len() }
+    pub fn flags(&self) -> u8 { self.quality.bits() }
+    pub fn timestamp(&self, index: usize) -> Option<u64> { Some(self.samples.get(index)?.timestamp_ms()) }
+    pub fn number(&self, index: usize) -> Option<u64> {
+        let Value::Number(v) = self.samples.get(index)?.value() else { return None; };
+        Some(v.bits())
+    }
+    /// PromQL histogram_count and histogram_sum as f64 bits, per second after rate().
+    pub fn histogram_count(&self, index: usize) -> Option<u64> {
+        let Value::Histogram(h, ms) = self.samples.get(index)?.value() else { return None; };
+        Some(vector::per_second(h.count().cast(), *ms)?.bits())
+    }
+    pub fn histogram_sum(&self, index: usize) -> Option<u64> {
+        let Value::Histogram(h, ms) = self.samples.get(index)?.value() else { return None; };
+        Some(vector::per_second(h.sum().get(), *ms)?.bits())
+    }
+    /// The scope of a sample, which is empty for the overflow of all scopes and for a value made of several series.
+    pub fn scope_at(&self, index: usize) -> Option<&str> { Some(self.samples.get(index)?.scope()) }
+    pub fn overflow_at(&self, index: usize) -> Option<bool> { Some(self.samples.get(index)?.is_overflow()) }
+    pub fn label_at<'a>(&'a self, index: usize, key: &str) -> Option<&'a str> {
+        Some(self.samples.get(index)?.label(key))
+    }
+}

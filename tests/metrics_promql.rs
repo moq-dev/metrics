@@ -1,0 +1,1227 @@
+#[path = "common/alloc.rs"]
+mod alloc;
+#[path = "common/fuzz.rs"]
+mod fuzz;
+
+use metrics_promql::*;
+
+// `DataQuality::TYPE_MISMATCH_SKIPPED` in `metrics_core`.
+const TYPE_MISMATCH_SKIPPED: u8 = 16;
+
+#[test]
+fn arithmetic_and_interpreter() {
+    assert_eq!(parse_case(&[]), 0);
+    assert_eq!(regex_case(&[]), 0);
+    let out = Access::root()
+        .instant(&parse("2+3*4").unwrap(), &Input::new(), 0, 1)
+        .unwrap();
+    assert_eq!(out.number(0), Some(14f64.to_bits()));
+}
+
+#[test]
+fn elementary_math_and_power_are_real_operations() {
+    let input = Input::new();
+    let access = Access::root();
+    for (query, expected) in [
+        ("2^3", 8.0),
+        ("ln(2)", 2.0_f64.ln()),
+        ("exp(0)", 1.0),
+        ("log2(8)", 3.0),
+        ("log10(100)", 2.0),
+    ] {
+        let vector = access
+            .instant(&parse(query).unwrap(), &input, 0, 1_000)
+            .unwrap();
+        assert_eq!(vector.number(0), Some(expected.to_bits()), "{query}");
+    }
+}
+
+#[test]
+fn regex_bounds_and_parser_forms_fail_loudly() {
+    let re = compile("^(west|east)-[0-9]+$").unwrap();
+    assert!(is_match(&re, "west-42").unwrap());
+    assert!(!is_match(&re, "north-42").unwrap());
+    assert!(compile(&"a".repeat(513)).is_err());
+    assert!(compile("[[:alpha:]]+").is_err());
+    for query in [
+        "up{pod=~\"x|z\"}",
+        "rate(requests[30s])",
+        "sum by (job)(up)",
+        "up / on(job) group_left(zone) limit",
+        "{job=\"api\"}",
+    ] {
+        let expression = parse(query).unwrap_or_else(|error| panic!("{query}: {error:?}"));
+        assert!(expression.node_count() <= 64);
+        assert!(expression.depth() <= 32);
+    }
+}
+
+fn counter_input() -> Input {
+    let mut input = Input::new();
+    let mut requests = series("tenant/a", false, "requests", 0).unwrap();
+    requests.label("job", "api").unwrap();
+    for (at, value, start) in [
+        (0, 100.0_f64, Some(0)),
+        (10_000, 110.0, Some(0)),
+        (20_000, 3.0, Some(20_000)),
+        (30_000, 13.0, Some(20_000)),
+    ] {
+        requests.counter(at, value.to_bits(), start).unwrap();
+    }
+    input.add(requests).unwrap();
+    input
+}
+
+#[test]
+fn counters_resets_staleness_and_histogram_kinds_are_explicit() {
+    let access = Access::root();
+    let input = counter_input();
+    let rate = access
+        .instant(
+            &parse("rate(requests[30s])").unwrap(),
+            &input,
+            30_000,
+            30_000,
+        )
+        .unwrap();
+    assert_eq!(rate.number(0), Some(0.65_f64.to_bits()));
+    let increase = access
+        .instant(
+            &parse("increase(requests[30s])").unwrap(),
+            &input,
+            30_000,
+            30_000,
+        )
+        .unwrap();
+    assert_eq!(increase.number(0), Some(19.5_f64.to_bits()));
+
+    let mut mixed = Input::new();
+    let mut wrong = series("tenant/b", false, "requests", 0).unwrap();
+    wrong.gauge(30_000, 1.0_f64.to_bits()).unwrap();
+    mixed.add(wrong).unwrap();
+    assert!(matches!(
+        access.instant(
+            &parse("rate(requests[30s])").unwrap(),
+            &mixed,
+            30_000,
+            30_000
+        ),
+        Err(QueryError::TypeMismatch)
+    ));
+
+    let mut stale = Input::new();
+    let mut up = series("tenant/c", false, "up", 0).unwrap();
+    up.gauge(0, 1.0_f64.to_bits()).unwrap();
+    up.gauge(10_000, 3.0_f64.to_bits()).unwrap();
+    up.end(20_000).unwrap();
+    stale.add(up).unwrap();
+    let vector = access
+        .instant(
+            &parse("avg_over_time(up[30s])").unwrap(),
+            &stale,
+            20_000,
+            30_000,
+        )
+        .unwrap();
+    assert_eq!(vector.number(0), Some(2.0_f64.to_bits()));
+
+    // An end marker ends an instant series but not the samples before it in a range.
+    let instant = access
+        .instant(&parse("up").unwrap(), &stale, 20_000, 30_000)
+        .unwrap();
+    assert_eq!(instant.len(), 0);
+    let mut ended = Input::new();
+    let mut requests = series("tenant/d", false, "requests", 0).unwrap();
+    requests
+        .counter(10_000, 1.0_f64.to_bits(), Some(0))
+        .unwrap();
+    requests
+        .counter(20_000, 3.0_f64.to_bits(), Some(0))
+        .unwrap();
+    requests.end(30_000).unwrap();
+    ended.add(requests).unwrap();
+    let irate = access
+        .instant(
+            &parse("irate(requests[30s])").unwrap(),
+            &ended,
+            30_000,
+            30_000,
+        )
+        .unwrap();
+    assert_eq!(irate.number(0), Some(0.2_f64.to_bits()));
+}
+
+#[test]
+fn joins_grants_and_quality_flags_are_contained() {
+    let mut input = Input::new();
+    let mut up_a = series("tenant/a", false, "up", 0).unwrap();
+    up_a.label("job", "api").unwrap();
+    up_a.label("pod", "a").unwrap();
+    up_a.gauge(30_000, 2.0_f64.to_bits()).unwrap();
+    let mut up_b = series("tenant/a", false, "up", 0).unwrap();
+    up_b.label("job", "api").unwrap();
+    up_b.label("pod", "b").unwrap();
+    up_b.gauge(30_000, 1.0_f64.to_bits()).unwrap();
+    let mut limit = series("tenant/a", false, "limit", 0).unwrap();
+    limit.label("job", "api").unwrap();
+    limit.label("zone", "west").unwrap();
+    limit.gauge(30_000, 2.0_f64.to_bits()).unwrap();
+    input.add(up_a).unwrap();
+    input.add(up_b).unwrap();
+    input.add(limit).unwrap();
+    let access = Access::root();
+    let joined = access
+        .instant(
+            &parse("up / on(job) group_left(zone) limit").unwrap(),
+            &input,
+            30_000,
+            30_000,
+        )
+        .unwrap();
+    assert_eq!(joined.len(), 2);
+    assert_eq!(joined.label_at(0, "zone"), Some("west"));
+
+    let scoped = Access::prefix("tenant/a", ScopeKind::Exact, "tenant/a").unwrap();
+    assert!(scoped.lower(&parse("up").unwrap(), 0).is_ok());
+    assert!(Access::prefix("tenant/a", ScopeKind::Exact, "tenant/b").is_err());
+
+    let mut typed = Input::new();
+    let mut counter = series("tenant/a", false, "mixed", 0).unwrap();
+    counter.counter(30_000, 3.0_f64.to_bits(), Some(0)).unwrap();
+    counter.counter(40_000, 4.0_f64.to_bits(), Some(0)).unwrap();
+    let mut gauge = series("tenant/a", false, "mixed", TYPE_MISMATCH_SKIPPED).unwrap();
+    gauge.gauge(40_000, 5.0_f64.to_bits()).unwrap();
+    typed.add(counter).unwrap();
+    typed.add(gauge).unwrap();
+    let out = access
+        .instant(&parse("rate(mixed[10s])").unwrap(), &typed, 40_000, 30_000)
+        .unwrap();
+    assert_eq!(out.flags() & TYPE_MISMATCH_SKIPPED, TYPE_MISMATCH_SKIPPED);
+}
+
+fn observed(histogram: &mut ExpHistogram, value: f64, weight: u64) {
+    histogram
+        .observe(Finite::from_bits(value.to_bits()).unwrap(), weight)
+        .unwrap();
+}
+
+fn histogram(scale: i8) -> ExpHistogram {
+    ExpHistogram::new(Scale::new(scale).unwrap(), BucketLimit::new(160).unwrap())
+}
+
+/// Counts of `{{schema:S count:N sum:X buckets:[..] offset:O}}`, a cumulative Prometheus histogram.
+struct Native {
+    schema: i8,
+    count: u64,
+    sum: f64,
+    offset: i32,
+    buckets: Vec<u64>,
+}
+
+impl Native {
+    fn parse(text: &str) -> Native {
+        let mut native = Native {
+            schema: 0,
+            count: 0,
+            sum: 0.0,
+            offset: 0,
+            buckets: Vec::new(),
+        };
+        let (head, tail) = text.split_once("buckets:[").expect("buckets");
+        let (buckets, tail) = tail.split_once(']').expect("closed buckets");
+        native.buckets = buckets.split(' ').map(|n| n.parse().unwrap()).collect();
+        for field in head.split_whitespace().chain(tail.split_whitespace()) {
+            match field.split_once(':').expect("field") {
+                ("schema", v) => native.schema = v.parse().unwrap(),
+                ("count", v) => native.count = v.parse().unwrap(),
+                ("sum", v) => native.sum = v.parse().unwrap(),
+                ("offset", v) => native.offset = v.parse().unwrap(),
+                _ => panic!("unknown histogram field {field}"),
+            }
+        }
+        assert_eq!(native.buckets.iter().sum::<u64>(), native.count);
+        native
+    }
+
+    /// The increase since `previous`, which is what a stored histogram point holds.
+    fn since(&self, previous: Option<&Native>) -> ExpHistogram {
+        let mut out = histogram(self.schema);
+        let growth = 2f64.powi(-i32::from(self.schema)).exp2();
+        for (at, count) in self.buckets.iter().enumerate() {
+            let value = if self.buckets.len() == 1 {
+                self.sum / self.count as f64
+            } else {
+                growth.powf(f64::from(self.offset) + at as f64 - 0.5)
+            };
+            let bucket = value.log(growth).ceil() as i32;
+            assert_eq!(
+                bucket,
+                self.offset + at as i32,
+                "observation is outside its bucket"
+            );
+            observed(
+                &mut out,
+                value,
+                count - previous.map_or(0, |p| p.buckets[at]),
+            );
+        }
+        out
+    }
+}
+
+fn labels(text: &str) -> (&str, Vec<(&str, &str)>) {
+    let (name, rest) = text.split_once('{').unwrap_or((text, "}"));
+    let body = rest.strip_suffix('}').expect("closed labels");
+    let pairs = body.split(',').filter(|p| !p.is_empty()).map(|pair| {
+        let (key, value) = pair.split_once('=').expect("label");
+        (key, value.trim_matches('"'))
+    });
+    (name, pairs.collect())
+}
+
+fn load(selector: &str, values: &str) -> Series {
+    let (name, pairs) = labels(selector);
+    let mut out = series("tenant/a", false, name, 0).unwrap();
+    for (key, value) in pairs {
+        out.label(key, value).unwrap();
+    }
+    let mut at = 0;
+    let mut previous = None;
+    if values.starts_with("{{") {
+        for text in values
+            .trim_start_matches("{{")
+            .trim_end_matches("}}")
+            .split("}} {{")
+        {
+            let next = Native::parse(text);
+            out.histogram(at, next.since(previous.as_ref())).unwrap();
+            previous = Some(next);
+            at += 10_000;
+        }
+        return out;
+    }
+    for text in values.split(' ') {
+        if text == "stale" {
+            out.end(at).unwrap();
+        } else {
+            let bits = text.parse::<f64>().unwrap().to_bits();
+            if name == "requests" {
+                out.counter(at, bits, None).unwrap()
+            } else {
+                out.gauge(at, bits).unwrap()
+            }
+        }
+        at += 10_000;
+    }
+    out
+}
+
+/// The answers in the fixture are Prometheus's, because `promtool test rules` replays the same file.
+/// Any line this does not understand panics, so a case cannot be skipped silently.
+#[test]
+fn matches_prometheus_reference_vectors() {
+    let quoted = |text: &str| {
+        text.strip_prefix('\'')
+            .unwrap()
+            .strip_suffix('\'')
+            .unwrap()
+            .to_owned()
+    };
+    let mut input = Input::new();
+    let mut pending = String::new();
+    let mut cases: Vec<(String, u64, Vec<(String, f64)>)> = Vec::new();
+    for line in include_str!("metrics_promql.yml").lines() {
+        let line = line.trim_start().trim_start_matches("- ");
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (key, value) = line.split_once(':').expect("key");
+        let value = value.trim();
+        match key {
+            "evaluation_interval" | "interval" => assert_eq!(value, "10s"),
+            "tests" | "input_series" | "promql_expr_test" | "exp_samples" => assert_eq!(value, ""),
+            "series" | "labels" => pending = quoted(value),
+            "values" => input.add(load(&pending, &quoted(value))).unwrap(),
+            "expr" => cases.push((quoted(value), 0, Vec::new())),
+            "eval_time" => {
+                cases.last_mut().unwrap().1 =
+                    value.strip_suffix('s').unwrap().parse::<u64>().unwrap() * 1000
+            }
+            "value" => cases
+                .last_mut()
+                .unwrap()
+                .2
+                .push((pending.clone(), value.parse().unwrap())),
+            _ => panic!("unknown fixture line {line}"),
+        }
+    }
+    assert_eq!(cases.len(), 43);
+    for (query, at, expected) in &cases {
+        // Reading a histogram's count or sum is this crate's binding, not a query function.
+        let call = |name: &str| query.strip_prefix(name).and_then(|q| q.strip_suffix(')'));
+        let (inner, read): (&str, fn(&Vector, usize) -> Option<u64>) =
+            if let Some(q) = call("histogram_count(") {
+                (q, Vector::histogram_count)
+            } else if let Some(q) = call("histogram_sum(") {
+                (q, Vector::histogram_sum)
+            } else {
+                (query, Vector::number)
+            };
+        let got = Access::root()
+            .instant(&parse(inner).unwrap(), &input, *at, 300_000)
+            .unwrap_or_else(|e| panic!("{query}: {e:?}"));
+        assert_eq!(got.len(), expected.len(), "{query}");
+        // Interpolation inside a bucket differs, so quantiles agree within the bucket's width.
+        let slack = match (
+            query.starts_with("histogram_quantile("),
+            query.contains("latency"),
+        ) {
+            (false, _) => 1.0 + 1e-15,
+            (true, true) => 2.0,
+            (true, false) => 2f64.powf(0.125),
+        };
+        for (text, want) in expected {
+            let (name, pairs) = labels(text);
+            let mut full = pairs;
+            full.push(("__name__", name));
+            let row = (0..got.len())
+                .find(|row| {
+                    ["__name__", "job", "pod", "zone"].iter().all(|key| {
+                        let want = full.iter().find(|(k, _)| k == key).map_or("", |(_, v)| v);
+                        got.label_at(*row, key) == Some(want)
+                    })
+                })
+                .unwrap_or_else(|| panic!("{query}: no sample {text}"));
+            let value = f64::from_bits(read(&got, row).unwrap());
+            let near = value == *want || (value / want <= slack && want / value <= slack);
+            assert!(
+                near,
+                "{query}: {text} is {value}, but Prometheus says {want}"
+            );
+        }
+    }
+}
+
+#[test]
+fn histogram_rate_is_per_second() {
+    let mut input = Input::new();
+    for (name, job) in [("latency", "a"), ("other", "b")] {
+        let mut item = series("tenant/a", false, name, 0).unwrap();
+        item.label("job", job).unwrap();
+        for at in [10_000, 20_000, 30_000] {
+            let mut h = histogram(3);
+            observed(&mut h, 1.5, 4);
+            item.histogram(at, h).unwrap();
+        }
+        input.add(item).unwrap();
+    }
+    let at = |query: &str| Access::root().instant(&parse(query).unwrap(), &input, 30_000, 30_000);
+    let read = |query: &str| {
+        let out = at(query).unwrap();
+        (
+            out.histogram_count(0).map(f64::from_bits),
+            out.histogram_sum(0).map(f64::from_bits),
+        )
+    };
+    assert_eq!(read("increase(latency[30s])"), (Some(12.0), Some(18.0)));
+    assert_eq!(read("rate(latency[30s])"), (Some(0.4), Some(0.6)));
+    assert_eq!(read("rate(latency[60s])"), (Some(0.2), Some(0.3)));
+    assert_eq!(read("sum(rate(latency[30s]))"), (Some(0.4), Some(0.6)));
+    assert_eq!(
+        read("sum(rate(latency[30s]) or rate(other[30s]))"),
+        (Some(0.8), Some(1.2))
+    );
+    // Counts over different windows have no exact integer sum, so it is refused.
+    assert!(matches!(
+        at("sum(rate(latency[30s]) or rate(other[60s]))"),
+        Err(QueryError::Unsupported)
+    ));
+}
+
+#[test]
+fn overflow_outside_the_grant_is_never_reported() {
+    const OVERFLOW_EXCLUDED: u8 = 2;
+    let folded_name = |overflow_scope: &str, name: &str, access: &Access, query: &str| {
+        let mut input = Input::new();
+        let mut up = series("tenant/a", false, "up", 0).unwrap();
+        up.label("job", "api").unwrap();
+        up.gauge(30_000, 1.0_f64.to_bits()).unwrap();
+        input.add(up).unwrap();
+        let mut folded = series(overflow_scope, true, name, 0).unwrap();
+        folded.gauge(30_000, 5.0_f64.to_bits()).unwrap();
+        input.add(folded).unwrap();
+        let out = access
+            .instant(&parse(query).unwrap(), &input, 30_000, 30_000)
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out.number(0), Some(1.0_f64.to_bits()));
+        out.flags()
+    };
+    let flags = |scope: &str, access: &Access, query: &str| folded_name(scope, "up", access, query);
+    let tenant = Access::prefix("tenant/a", ScopeKind::Exact, "tenant/a").unwrap();
+    let query = "up{job=\"api\"}";
+    // Another tenant, the parent, a sibling with a shared text prefix, and the root.
+    for scope in ["tenant/b", "tenant", "tenant/ab", ""] {
+        assert_eq!(
+            flags(scope, &tenant, query),
+            0,
+            "leaked overflow of {scope:?}"
+        );
+    }
+    assert_eq!(flags("tenant/a", &tenant, query), OVERFLOW_EXCLUDED);
+
+    // A wider grant sees overflow in the queried scope or above it, but not beside it.
+    let wide = Access::prefix("tenant", ScopeKind::Exact, "tenant/a").unwrap();
+    assert_eq!(flags("tenant/a", &wide, query), OVERFLOW_EXCLUDED);
+    assert_eq!(flags("tenant", &wide, query), OVERFLOW_EXCLUDED);
+    assert_eq!(flags("tenant/b", &wide, query), 0);
+    assert_eq!(flags("", &wide, query), 0);
+    assert_eq!(flags("", &Access::root(), query), OVERFLOW_EXCLUDED);
+
+    // Overflow of a metric that was not queried says nothing about this one.
+    assert_eq!(folded_name("tenant/a", "down", &tenant, query), 0);
+    assert_eq!(
+        folded_name(
+            "tenant/a",
+            "down",
+            &tenant,
+            "{__name__=~\"u.\",job=\"api\"}"
+        ),
+        0
+    );
+}
+
+/// One of each kind of series, for queries that only have to end well.
+fn varied_input() -> Input {
+    let mut input = counter_input();
+    for (name, job, pod, value) in [
+        ("up", "api", "a", 2.0_f64),
+        ("up", "api", "b", 1.0),
+        ("limit", "api", "", 4.0),
+    ] {
+        let mut item = series("tenant/a", false, name, 0).unwrap();
+        item.label("job", job).unwrap();
+        if pod.is_empty() {
+            item.label("zone", "west").unwrap();
+        } else {
+            item.label("pod", pod).unwrap();
+        }
+        for at in [10_000, 20_000, 30_000] {
+            item.gauge(at, value.to_bits()).unwrap();
+        }
+        input.add(item).unwrap();
+    }
+    let mut latency = series("tenant/a", false, "latency", 0).unwrap();
+    for at in [10_000, 20_000, 30_000] {
+        let mut points = histogram(3);
+        observed(&mut points, 1.5, 4);
+        observed(&mut points, 9.0, 2);
+        latency.histogram(at, points).unwrap();
+    }
+    input.add(latency).unwrap();
+    input
+}
+
+const QUERIES: &[&str] = &[
+    "sum by (job) (rate(requests{job=\"api\"}[30s]))",
+    "increase(requests{job!=\"x\"}[1m]) * 2 ^ 3 % 5",
+    "irate(requests[30s]) or absent(up{pod=\"z\"})",
+    "up{pod=~\"(a|b)+[0-9]*\", job=~\"ap.\"} / on(job) group_left(zone) limit",
+    "topk by (job) (1, max_over_time(up{pod=~\"a|b\"}[30s]))",
+    "avg(min_over_time(up[20s])) - count(avg_over_time(up[20s]))",
+    "histogram_quantile(0.9, sum(rate(latency[30s])))",
+    "sum(latency) unless up{pod!~\"a.*\"}",
+    "-ln(up) + on() group_left() (exp(limit) * on() abs(log2(limit) - log10(limit)))",
+    "{__name__=~\"up|limit\", job=\"api\"} and ignoring(pod, zone) limit",
+];
+
+/// Everything a caller can read from an answer.
+fn rows(out: &Vector) -> Vec<String> {
+    let mut rows = vec![format!("{} {}", out.flags(), out.is_scalar())];
+    rows.extend((0..out.len()).map(|row| {
+        let labels = ["__name__", "job", "pod", "zone"].map(|key| out.label_at(row, key));
+        format!(
+            "{:?} {labels:?} {:?} {:?} {:?}",
+            out.timestamp(row),
+            out.number(row),
+            out.histogram_count(row),
+            out.histogram_sum(row)
+        )
+    }));
+    rows
+}
+
+#[test]
+fn refused_allocations_fail_whole_and_leak_nothing() {
+    let refused = |error: &QueryError| *error == QueryError::Allocation;
+    let input = varied_input();
+    let tenant = Access::prefix("tenant", ScopeKind::Recursive, "tenant/a").unwrap();
+    alloc::sweep(
+        "access",
+        || (),
+        || (),
+        |_, _| Access::prefix("tenant", ScopeKind::Recursive, "tenant/a"),
+        refused,
+        |_, access| access.map(|it| it.lower(&parse("up").unwrap(), 0).is_ok()),
+    );
+    for pattern in ["(west|east)-[0-9]+x?", "a*b\\.[^c-e]"] {
+        alloc::sweep(
+            "compile",
+            || (),
+            || (),
+            |_, _| compile(pattern),
+            refused,
+            |_, machine| machine.map(|it| is_match(&it, "west-42").unwrap()),
+        );
+    }
+    alloc::sweep(
+        "series",
+        || (),
+        || (),
+        |_, _| {
+            let mut item = series("tenant/a", false, "up", 0)?;
+            item.label("job", "api")?;
+            item.gauge(1, 0)?;
+            let mut input = Input::new();
+            input.add(item)?;
+            Ok(input)
+        },
+        refused,
+        |_, input: Option<Input>| input.is_some(),
+    );
+    for query in QUERIES {
+        alloc::sweep(
+            "parse",
+            || (),
+            || (),
+            |_, _| parse(query),
+            refused,
+            |_, it| it.map(|it| (it.node_count(), it.depth())),
+        );
+        let expression = parse(query).unwrap();
+        for access in [&tenant, &Access::root()] {
+            alloc::sweep(
+                "instant",
+                || (),
+                || (),
+                |_, _| access.instant(&expression, &input, 30_000, 30_000),
+                refused,
+                |_, out| out.map(|it| rows(&it)),
+            );
+        }
+        alloc::sweep(
+            "range",
+            || (),
+            || (),
+            |_, _| tenant.range(&expression, &input, 20_000, 30_000, 10_000, 30_000),
+            refused,
+            |_, out| out.map(|it| rows(&it)),
+        );
+    }
+    let up = parse(QUERIES[3]).unwrap();
+    alloc::sweep(
+        "lower",
+        || (),
+        || (),
+        |_, _| encode(&tenant.lower(&up, 0)?),
+        refused,
+        |_, bytes| bytes,
+    );
+}
+
+#[test]
+fn mutated_queries_stay_bounded() {
+    let input = varied_input();
+    let tenant = Access::prefix("tenant", ScopeKind::Recursive, "tenant/a").unwrap();
+    let mut accepted = 0;
+    fuzz::cases("promql queries", 3000, |rng| {
+        let golden = *rng.pick(QUERIES);
+        let text = fuzz::mutate_text(rng, golden);
+        let Ok(expression) = parse(&text) else {
+            return;
+        };
+        assert!(expression.node_count() <= 64 && expression.depth() <= 32);
+        let out = tenant.instant(&expression, &input, 30_000, 30_000);
+        let again = tenant.instant(&expression, &input, 30_000, 30_000);
+        match (out, again) {
+            (Ok(a), Ok(b)) => {
+                accepted += 1;
+                assert_eq!(rows(&a), rows(&b), "{text}");
+            }
+            (Err(a), Err(b)) => assert!(a == b && a != QueryError::Allocation, "{text}: {a:?}"),
+            _ => panic!("{text}: two different answers"),
+        }
+    });
+    if std::env::var_os("METRICS_FUZZ_SEED").is_none() {
+        assert!(accepted > 0, "no mutated query was evaluated");
+    }
+}
+
+/// A backtracking matcher over sets of end positions, written apart from the crate's machine.
+enum Pattern {
+    One(char),
+    Any,
+    Class(bool, char, char),
+    Sequence(Vec<Pattern>),
+    Either(Box<Pattern>, Box<Pattern>),
+    Repeat(Box<Pattern>, char),
+}
+
+impl Pattern {
+    fn random(rng: &mut fuzz::Rng, depth: u64) -> Pattern {
+        let kind = rng.below(if depth == 0 { 4 } else { 8 });
+        let inner = |rng: &mut fuzz::Rng| Box::new(Pattern::random(rng, depth.saturating_sub(1)));
+        match kind {
+            0 | 1 => Pattern::One(*rng.pick(&['a', 'b', '\u{e9}'])),
+            2 => Pattern::Any,
+            3 => Pattern::Class(rng.one_in(2), 'a', *rng.pick(&['a', 'b'])),
+            4 => Pattern::Either(inner(rng), inner(rng)),
+            5 => Pattern::Repeat(inner(rng), *rng.pick(&['*', '+', '?'])),
+            _ => Pattern::Sequence((0..rng.below(4)).map(|_| *inner(rng)).collect()),
+        }
+    }
+
+    fn text(&self) -> String {
+        match self {
+            Pattern::One(c) => c.to_string(),
+            Pattern::Any => ".".into(),
+            Pattern::Class(negate, lo, hi) => {
+                format!("[{}{lo}-{hi}]", if *negate { "^" } else { "" })
+            }
+            Pattern::Sequence(parts) => parts.iter().map(Pattern::text).collect(),
+            Pattern::Either(a, b) => format!("({}|{})", a.text(), b.text()),
+            Pattern::Repeat(it, op) => format!("({}){op}", it.text()),
+        }
+    }
+
+    /// Where a match that starts at any of `starts` can end.
+    fn ends(&self, text: &[char], starts: u64) -> u64 {
+        let step = |accepts: &dyn Fn(char) -> bool| {
+            let hit = |at: &usize| starts >> at & 1 == 1 && accepts(text[*at]);
+            (0..text.len())
+                .filter(hit)
+                .fold(0, |ends, at| ends | 2 << at)
+        };
+        match self {
+            Pattern::One(c) => step(&|it| it == *c),
+            Pattern::Any => step(&|_| true),
+            Pattern::Class(negate, lo, hi) => step(&|it| (*lo..=*hi).contains(&it) != *negate),
+            Pattern::Sequence(parts) => parts.iter().fold(starts, |at, it| it.ends(text, at)),
+            Pattern::Either(a, b) => a.ends(text, starts) | b.ends(text, starts),
+            Pattern::Repeat(it, '?') => starts | it.ends(text, starts),
+            Pattern::Repeat(it, op) => {
+                let mut all = if *op == '*' {
+                    starts
+                } else {
+                    it.ends(text, starts)
+                };
+                for _ in 0..=text.len() {
+                    all |= it.ends(text, all);
+                }
+                all
+            }
+        }
+    }
+}
+
+#[test]
+fn regexes_match_like_an_independent_matcher() {
+    let mut matched = [0u64; 2];
+    fuzz::cases("promql regexes", 3000, |rng| {
+        let pattern = Pattern::random(rng, 3);
+        let machine =
+            compile(&pattern.text()).unwrap_or_else(|e| panic!("{}: {e:?}", pattern.text()));
+        for _ in 0..8 {
+            let letters = (0..rng.below(7)).map(|_| *rng.pick(&['a', 'b', 'c', '\u{e9}']));
+            let text: Vec<char> = letters.collect();
+            let expected = pattern.ends(&text, 1) >> text.len() & 1 == 1;
+            let value: String = text.iter().collect();
+            assert_eq!(
+                is_match(&machine, &value),
+                Ok(expected),
+                "{} on {value:?}",
+                pattern.text()
+            );
+            matched[usize::from(expected)] += 1;
+        }
+    });
+    if std::env::var_os("METRICS_FUZZ_SEED").is_none() {
+        assert!(
+            matched.iter().all(|it| *it > 0),
+            "only one kind of answer: {matched:?}"
+        );
+    }
+}
+
+#[test]
+fn remainders_are_exact() {
+    let evaluate = |x: f64, y: f64| {
+        let mut input = Input::new();
+        for (name, value) in [("x", x), ("y", y)] {
+            let mut item = series("tenant/a", false, name, 0).unwrap();
+            item.gauge(0, value.to_bits()).unwrap();
+            input.add(item).unwrap();
+        }
+        Access::root()
+            .instant(&parse("x % y").unwrap(), &input, 0, 1)
+            .unwrap()
+    };
+    fuzz::cases("promql remainders", 3000, |rng| {
+        let draw = |rng: &mut fuzz::Rng| loop {
+            let value = match rng.below(3) {
+                0 => f64::from_bits(rng.next()),
+                1 => rng.below(1000) as f64 / 10.0,
+                _ => f64::from_bits(rng.wide()),
+            };
+            if value.is_finite() {
+                return value;
+            }
+        };
+        let (x, y) = (draw(rng), draw(rng));
+        let out = evaluate(x, y);
+        if y == 0.0 {
+            assert_eq!(out.len(), 0, "{x:e} % {y:e}");
+        } else {
+            let got = f64::from_bits(out.number(0).unwrap());
+            assert_eq!(got, x % y, "{x:e} % {y:e}");
+            assert_eq!(got.is_sign_negative() && got != 0.0, x % y < 0.0);
+        }
+    });
+    for (x, y) in [
+        (f64::MAX, f64::from_bits(1)),
+        (f64::MAX, f64::from_bits(3)),
+        (5.3, 0.1),
+    ] {
+        assert_eq!(evaluate(x, y).number(0), Some((x % y).to_bits()));
+    }
+}
+
+/// Adds a gauge with one sample at 0, or a counter with the samples given.
+fn gauge(input: &mut Input, scope: &str, overflow: bool, name: &str, pod: &str, value: f64) {
+    let mut item = series(scope, overflow, name, 0).unwrap();
+    item.label("pod", pod).unwrap();
+    item.gauge(0, value.to_bits()).unwrap();
+    input.add(item).unwrap();
+}
+
+#[test]
+fn scopes_with_equal_labels_stay_apart() {
+    let mut input = Input::new();
+    for (scope, overflow, value) in [
+        ("tenant/a", false, 1.0),
+        ("tenant/a", true, 2.0),
+        ("tenant/b", false, 4.0),
+        ("", true, 8.0),
+    ] {
+        gauge(&mut input, scope, overflow, "up", "x", value);
+        gauge(&mut input, scope, overflow, "limit", "x", 2.0);
+    }
+    let at = |query: &str| {
+        Access::root()
+            .instant(&parse(query).unwrap(), &input, 0, 1)
+            .unwrap()
+    };
+    for (query, factor) in [
+        ("up", 1.0),
+        ("up / limit", 0.5),
+        ("-(-up)", 1.0),
+        ("2 * up", 2.0),
+    ] {
+        let out = at(query);
+        let rows: Vec<_> = (0..out.len())
+            .map(|row| {
+                let value = f64::from_bits(out.number(row).unwrap()) / factor;
+                (
+                    out.scope_at(row).unwrap(),
+                    out.overflow_at(row).unwrap(),
+                    value,
+                )
+            })
+            .collect();
+        let expected = [
+            ("tenant/a", false, 1.0),
+            ("tenant/a", true, 2.0),
+            ("tenant/b", false, 4.0),
+            ("", true, 8.0),
+        ];
+        assert_eq!(rows, expected, "{query}");
+    }
+    assert_eq!(at("sum(up)").number(0), Some(15.0_f64.to_bits()));
+    assert_eq!(at("sum(up)").scope_at(0), Some(""));
+
+    // The same series twice has no answer.
+    gauge(&mut input, "tenant/b", false, "up", "x", 9.0);
+    let twice = Access::root().instant(&parse("up").unwrap(), &input, 0, 1);
+    assert!(matches!(twice, Err(QueryError::Invalid)));
+}
+
+#[test]
+fn counter_starts_follow_the_ring() {
+    let increase = |points: &[(u64, f64, Option<u64>)]| {
+        let mut input = Input::new();
+        let mut item = series("tenant/a", false, "requests", 0).unwrap();
+        for (at, value, start) in points {
+            item.counter(*at, value.to_bits(), *start).unwrap();
+        }
+        input.add(item).unwrap();
+        let query = parse("irate(requests[1m])").unwrap();
+        let out = Access::root().instant(&query, &input, 20_000, 1).unwrap();
+        f64::from_bits(out.number(0).unwrap()) * 10.0
+    };
+    // A start that is first sent later, for a stream that was already running.
+    assert_eq!(
+        increase(&[(10_000, 1e9, None), (20_000, 1e9 + 10.0, Some(5))]),
+        10.0
+    );
+    // One after the last sample is a restart, even if the value went up.
+    assert_eq!(
+        increase(&[(10_000, 5.0, None), (20_000, 30.0, Some(15_000))]),
+        30.0
+    );
+    // A point without a start doesn't forget the known one.
+    let gap = [
+        (0, 1.0, Some(0)),
+        (10_000, 5.0, None),
+        (20_000, 25.0, Some(0)),
+    ];
+    assert_eq!(increase(&gap), 20.0);
+    // A late point from before a restart is skipped.
+    let late = [
+        (0, 1.0, Some(0)),
+        (10_000, 3.0, Some(5_000)),
+        (15_000, 90.0, Some(0)),
+        (20_000, 8.0, Some(5_000)),
+    ];
+    assert_eq!(increase(&late), 5.0);
+}
+
+#[test]
+fn ranges_are_their_instants() {
+    let input = varied_input();
+    let access = Access::root();
+    for text in QUERIES {
+        let query = parse(text).unwrap();
+        let range = access
+            .range(&query, &input, 0, 60_000, 5_000, 15_000)
+            .unwrap();
+        let mut steps = vec![];
+        for at in (0..=60_000).step_by(5_000) {
+            let step = access.instant(&query, &input, at, 15_000).unwrap();
+            steps.extend(rows(&step).split_off(1));
+        }
+        assert!(!steps.is_empty(), "{text}");
+        assert_eq!(rows(&range).split_off(1), steps);
+    }
+}
+
+#[test]
+fn a_wrong_kind_never_hides_the_right_one() {
+    let mut input = counter_input();
+    let mut wrong = series("tenant/b", false, "requests", 0).unwrap();
+    wrong.gauge(60_000, 1.0_f64.to_bits()).unwrap();
+    input.add(wrong).unwrap();
+    let query = parse("rate(requests[30s])").unwrap();
+    let access = Access::root();
+    // The counter has no points left here, but it is still a usable series.
+    let late = access.instant(&query, &input, 65_000, 30_000).unwrap();
+    assert_eq!((late.len(), late.flags()), (0, TYPE_MISMATCH_SKIPPED));
+    let range = access
+        .range(&query, &input, 0, 65_000, 5_000, 30_000)
+        .unwrap();
+    assert!(range.len() > 2);
+    assert_eq!(range.flags(), TYPE_MISMATCH_SKIPPED);
+    // An operator that finds only the wrong kind at some steps doesn't fail the others.
+    let mut mixed = Input::new();
+    let mut item = series("tenant/a", false, "size", 0).unwrap();
+    let mut points = histogram(3);
+    observed(&mut points, 1.5, 4);
+    item.histogram(0, points).unwrap();
+    mixed.add(item).unwrap();
+    let mut item = series("tenant/b", false, "size", 0).unwrap();
+    item.gauge(50_000, 1.0_f64.to_bits()).unwrap();
+    mixed.add(item).unwrap();
+    let query = parse("histogram_quantile(0.5, size)").unwrap();
+    let out = access
+        .range(&query, &mixed, 0, 50_000, 10_000, 10_000)
+        .unwrap();
+    assert_eq!((out.len(), out.flags()), (2, TYPE_MISMATCH_SKIPPED));
+    assert!(matches!(
+        access.range(&query, &mixed, 50_000, 60_000, 10_000, 10_000),
+        Err(QueryError::TypeMismatch)
+    ));
+}
+
+#[test]
+fn ordinary_panels_fit_the_work_budget() {
+    // An hour of 120 pods every 15 s is an ordinary panel, joined and grouped too. The input nearly fills MAX_POINTS.
+    let mut input = Input::new();
+    for (name, scale) in [("requests", 2.0), ("errors", 1.0)] {
+        for pod in 0..120 {
+            let mut item = series("tenant/a", false, name, 0).unwrap();
+            item.label("job", "api").unwrap();
+            item.label("pod", &pod.to_string()).unwrap();
+            for step in 0..240u64 {
+                let total = step as f64 * scale;
+                item.counter(step * 15_000, total.to_bits(), Some(0))
+                    .unwrap();
+            }
+            input.add(item).unwrap();
+        }
+    }
+    let access = Access::root();
+    for (query, rows) in [
+        ("sum(rate(requests[5m]))", 1),
+        ("rate(requests[5m])", 120),
+        ("sum by(pod)(rate(requests[5m]))", 120),
+        ("topk by(pod)(1, rate(requests[5m]))", 120),
+        ("rate(errors[5m]) / rate(requests[5m])", 120),
+        (
+            "rate(errors[5m]) unless rate(requests[5m]) or rate(errors[5m])",
+            120,
+        ),
+        (
+            "rate(errors[5m]) / on(job) group_left() sum by(job)(rate(requests[5m]))",
+            120,
+        ),
+    ] {
+        let parsed = parse(query).unwrap();
+        let out = access
+            .range(&parsed, &input, 0, 3_600_000, 15_000, 300_000)
+            .unwrap_or_else(|error| panic!("{query}: {error:?}"));
+        // Every step but the first has two points in its window.
+        assert_eq!(out.len(), rows * 240, "{query}");
+    }
+}
+
+#[test]
+fn wide_labels_run_out_of_work() {
+    let access = Access::root();
+    // The widest series that the wire takes, alike in all but the last label, run out of work soon.
+    let mut input = Input::new();
+    for pod in 0..1024 {
+        let mut item = series("tenant/a", false, "up", 0).unwrap();
+        for label in 0..63 {
+            item.label(&format!("label_{label:02}"), &"v".repeat(500))
+                .unwrap();
+        }
+        item.label("pod", &pod.to_string()).unwrap();
+        item.gauge(0, 0).unwrap();
+        input.add(item).unwrap();
+    }
+    let query = parse(&vec!["up"; 32].join(" or ")).unwrap();
+    let out = access.instant(&query, &input, 0, 1);
+    assert!(matches!(out, Err(QueryError::Limit)));
+}
+
+#[test]
+fn costly_regexes_run_out_of_work() {
+    let access = Access::root();
+    // Costly regexes over many series run out of work instead of holding the evaluator.
+    let mut input = Input::new();
+    for pod in 0..1024 {
+        let long = format!("{}{pod}", "a".repeat(500));
+        gauge(&mut input, "tenant/a", false, "up", &long, 1.0);
+    }
+    let matcher = format!("pod=~\"{}.*\"", "(a?)".repeat(60));
+    let query = parse(&format!("up{{{}}}", vec![matcher; 8].join(","))).unwrap();
+    assert!(matches!(
+        access.instant(&query, &input, 0, 1),
+        Err(QueryError::Limit)
+    ));
+}
+
+#[test]
+fn histogram_merges_run_out_of_work() {
+    let access = Access::root();
+    // Full histograms whose merges have to try coarser scales.
+    let mut input = Input::new();
+    for pod in 0..64 {
+        let mut item = series("tenant/a", false, "h", 0).unwrap();
+        item.label("pod", &pod.to_string()).unwrap();
+        for at in 0..64 {
+            let mut points = histogram(3);
+            for bucket in 0..150 {
+                let value = 2f64.powf(f64::from(bucket) / 8.0 + f64::from(at as u32 % 2) * 300.0);
+                observed(&mut points, value, 1);
+                observed(&mut points, -value, 1);
+            }
+            item.histogram(at as u64, points).unwrap();
+        }
+        input.add(item).unwrap();
+    }
+    let query = parse("sum(increase(h[1w]))").unwrap();
+    assert!(access.instant(&query, &input, 100, 1).is_ok());
+    // At one unit for each point, 100 steps would take less than a twentieth of the budget.
+    let out = access.range(&query, &input, 100, 199, 1, 1);
+    assert!(matches!(out, Err(QueryError::Limit)));
+}
+
+#[test]
+fn names_are_whatever_the_wire_accepts() {
+    let mut input = Input::new();
+    for name in ["moq.bytes", "moq-sessions active"] {
+        gauge(&mut input, "tenant/a", false, name, "x", 3.0);
+    }
+    for query in [
+        "moq.bytes",
+        "{__name__=\"moq.bytes\"}",
+        "{__name__=\"moq-sessions active\"}",
+    ] {
+        let out = Access::root()
+            .instant(&parse(query).unwrap(), &input, 0, 1)
+            .unwrap();
+        assert_eq!(out.number(0), Some(3.0_f64.to_bits()), "{query}");
+    }
+    assert!(parse("moq-").is_err());
+
+    // Rows that only their names told apart are refused once an operator drops the names.
+    let query = parse("{__name__=~\"moq.*\"} + on(__name__) {__name__=~\"moq.*\"}").unwrap();
+    let out = Access::root().instant(&query, &input, 0, 1);
+    assert!(matches!(out, Err(QueryError::Invalid)));
+}
+
+#[test]
+fn one_zero_denominator_drops_one_sample() {
+    let mut input = Input::new();
+    for (pod, errors, total) in [("busy", 1.0, 2.0), ("idle", 0.0, 0.0)] {
+        gauge(&mut input, "tenant/a", false, "errors", pod, errors);
+        gauge(&mut input, "tenant/a", false, "total", pod, total);
+    }
+    let out = Access::root()
+        .instant(&parse("errors / total").unwrap(), &input, 0, 1)
+        .unwrap();
+    assert_eq!((out.len(), out.label_at(0, "pod")), (1, Some("busy")));
+    assert_eq!(out.number(0), Some(0.5_f64.to_bits()));
+    assert_ne!(out.flags(), 0);
+
+    // Functions drop just the sample without a finite answer too.
+    let out = Access::root()
+        .instant(&parse("ln(errors)").unwrap(), &input, 0, 1)
+        .unwrap();
+    assert_eq!((out.len(), out.label_at(0, "pod")), (1, Some("busy")));
+    assert_ne!(out.flags(), 0);
+}
+
+#[test]
+fn joins_and_sets_match_like_every_pair_would() {
+    fuzz::cases("promql joins", 1500, |rng| {
+        let mut input = Input::new();
+        let mut sides = [vec![], vec![]];
+        for (name, side) in ["left", "right"].iter().zip(&mut sides) {
+            for _ in 0..rng.below(5) {
+                let scope = *rng.pick(&["tenant/a", "tenant/b"]);
+                let labels = [rng.below(3), rng.below(3)];
+                if side.iter().any(|(s, l, _)| (*s, *l) == (scope, labels)) {
+                    continue;
+                }
+                let mut item = series(scope, false, name, 0).unwrap();
+                for (key, value) in ["job", "pod"].iter().zip(labels) {
+                    if value > 0 {
+                        item.label(key, &value.to_string()).unwrap();
+                    }
+                }
+                let value = 1.0 + rng.below(9) as f64;
+                item.gauge(0, value.to_bits()).unwrap();
+                input.add(item).unwrap();
+                side.push((scope, labels, value));
+            }
+        }
+        let clause = rng.below(3);
+        let matching = ["", "on(job)", "ignoring(pod)"][clause as usize];
+        type Row = (&'static str, [u64; 2], f64);
+        let pairs = |a: &Row, b: &Row| match clause {
+            0 => (a.0, a.1) == (b.0, b.1),
+            1 => a.1[0] == b.1[0],
+            _ => (a.0, a.1[0]) == (b.0, b.1[0]),
+        };
+        let [left, right] = &sides;
+        let answer = |op: &str| {
+            let query = format!("left {op} right").replace("MATCH", matching);
+            let out = Access::root().instant(&parse(&query).unwrap(), &input, 0, 1);
+            out.map(|out| {
+                (0..out.len())
+                    .map(|at| f64::from_bits(out.number(at).unwrap()))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let values = |rows: &[Row], keep: &dyn Fn(&Row) -> bool| -> Vec<f64> {
+            rows.iter()
+                .filter(|row| keep(row))
+                .map(|row| row.2)
+                .collect()
+        };
+        let in_right = |a: &Row| right.iter().any(|b| pairs(a, b));
+        let in_left = |b: &Row| left.iter().any(|a| pairs(a, b));
+        assert_eq!(answer("and MATCH"), Ok(values(left, &in_right)));
+        assert_eq!(answer("unless MATCH"), Ok(values(left, &|a| !in_right(a))));
+        let mut either = values(left, &|_| true);
+        either.extend(values(right, &|b| !in_left(b)));
+        assert_eq!(answer("or MATCH"), Ok(either));
+        let partners = |a: &Row| right.iter().filter(|b| pairs(a, b)).count();
+        let sums: Vec<f64> = left
+            .iter()
+            .flat_map(|a| right.iter().filter(|b| pairs(a, b)).map(|b| a.2 + b.2))
+            .collect();
+        let many_right = left.iter().any(|a| partners(a) > 1);
+        let many_left = right
+            .iter()
+            .any(|b| left.iter().filter(|a| pairs(a, b)).count() > 1);
+        let refused = Err(QueryError::Invalid);
+        assert_eq!(
+            answer("+ MATCH"),
+            if many_right || many_left {
+                refused
+            } else {
+                Ok(sums.clone())
+            }
+        );
+        if clause > 0 {
+            let refused = Err(QueryError::Invalid);
+            assert_eq!(
+                answer("+ MATCH group_left()"),
+                if many_right { refused } else { Ok(sums) }
+            );
+        }
+    });
+}
+
+/// The store only sees the plan, so a plan may never refuse a label that the query accepts.
+#[test]
+fn lowered_plans_refuse_nothing_that_matches() {
+    let access = Access::prefix("tenant", ScopeKind::Recursive, "tenant").unwrap();
+    let mut narrowed = 0;
+    fuzz::cases("promql pushdown", 3000, |rng| {
+        let word = |rng: &mut fuzz::Rng| -> String {
+            (0..1 + rng.below(4))
+                .map(|_| *rng.pick(&['a', 'b', '-']))
+                .collect()
+        };
+        let mut pattern = String::new();
+        for _ in 0..1 + rng.below(3) {
+            pattern += &word(rng);
+            pattern += *rng.pick(&["", ".", ".*", "|", ".+", "?"]);
+        }
+        let op = *rng.pick(&["=~", "!~", "=", "!="]);
+        let Ok(query) = parse(&format!("up{{pod{op}\"{pattern}\"}}")) else {
+            return;
+        };
+        let plan = access.lower(&query, 0).unwrap();
+        let value = if rng.one_in(3) {
+            pattern.replace(".*", "ab").replace('.', "b")
+        } else {
+            word(rng)
+        };
+        let mut input = Input::new();
+        let mut item = series("tenant/a", false, "up", 0).unwrap();
+        item.label("pod", &value).unwrap();
+        item.gauge(0, 0).unwrap();
+        input.add(item).unwrap();
+        let is_match = access.instant(&query, &input, 0, 1).unwrap().len() == 1;
+        let is_sent = authorized_label_match(&plan, "pod", &value);
+        assert!(is_sent || !is_match, "pod{op}{pattern:?} on {value:?}");
+        narrowed += u64::from(!is_sent);
+    });
+    if std::env::var_os("METRICS_FUZZ_SEED").is_none() {
+        assert!(narrowed > 0, "no plan ever refused a label");
+    }
+}

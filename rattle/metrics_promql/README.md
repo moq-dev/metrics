@@ -1,0 +1,48 @@
+# metrics_promql
+
+`metrics_promql` is the bounded, pure PromQL read core. It has no network, storage, clock, or allocator-specific behavior. A server supplies bounded raw-series pages after enforcing its caller grant.
+
+## API
+
+`parse` builds a bounded postfix AST with an iterative shunting-yard parser. It supports instant and range selectors, scalar arithmetic, binary set and vector matching operators, aggregators, `topk`, `histogram_quantile`, rate and over-time functions, `absent`, and label matchers.
+
+`regex::compile` and `regex::is_match` use a bounded Thompson frontier. Literal and escaped atoms, `.`, classes, anchors, alternation, and `*`, `+`, and `?` repetition are handled without backtracking. NFA states and match steps have hard limits and return errors when exhausted.
+
+`eval` runs on the native server only, because its correctly rounded math has no browser translation. It lowers a selector to a query-v3 `AuthorizedPlan`, performs `Grant`-contained `scan_raw_series`, evaluates pure vectors and ranges, handles cumulative `start_ms` resets, staleness gaps, sparse exponential histograms, scalar arithmetic, vector joins, and aggregation. Counter points are cumulative totals, so whoever reads the ring or a block has to add up its increases first. Counter starts follow the same reset rule as `metrics_ring`. Stored histogram points hold interval increases, so `rate` adds the points in the window and divides by its seconds without extrapolating. Adding histogram rates over different windows returns `Unsupported`. `DataQuality` is unioned through operators. Of the series that overflowed, `OVERFLOW_EXCLUDED` is set only for those inside the caller's grant that cover the queried scope and metric but fail its selector. A number operation or function without a finite result, such as division by zero or `ln(0)`, also drops its sample and sets that flag. Mixed-kind rows are marked `TYPE_MISMATCH_SKIPPED`, and an empty usable set returns `TypeMismatch`. A range query fails that way only if no step has a usable kind.
+
+The scope of a series works like a label that queries can't name. Equal labels in two scopes stay two rows, `a / b` pairs rows of one scope, and aggregation or `on()` ignores it. Matching several left rows with one right row needs `group_left`. `scope_at` and `overflow_at` read it.
+
+The quality of a scope as a whole, such as `CARDINALITY_SHED`, has to be passed on its series, or added by the caller if there are none.
+
+## Bounds
+
+The parser caps input at 16 KiB, tokens at 2,048, AST nodes at 64, and nesting at 32. Label matcher text is bounded by query-v3 text limits. Regex compilation caps NFA states at 512 and matching work at 16,384 steps. A query caps at 1,024 series and 65,536 points in total. One budget of 16,777,216 units covers a whole query, whatever its steps. It pays for each regex step, matcher, point and label, for each 64 bytes of text compared, and for every 4 bucket runs of a histogram that is read or merged. Joins, groups and duplicate checks look samples up in an ordered index, so none of them compares every pair. Allocations use `try_push` and return an error on exhaustion.
+
+## Proven and tested
+
+<!-- proven -->
+| Claim | Evidence |
+| --- | --- |
+| Every function ends, never panics, and never aborts on a failed allocation. | **Proven** by `snek prove` under `#![total]`, `#![never_panics]`, and `specs/Allows.antt`. |
+| Regex and single label matching, `charge`, arithmetic, counter rates, over-time functions, and getters perform no heap operations. | **Proven** by the `("", no_more)` default in [Allows.antt](specs/Allows.antt), which names each function that may allocate or free. |
+| A parsed query has at most 2,048 tokens, 64 nodes, and depth 32. A compiled regex has at most 512 states. | **Proven** by postconditions in `parse.rt` and `regex.rt`. |
+| Each successful charge lowers the work budget, or the regex step budget, by exactly its cost. | **Proven** by postconditions on `charge` and the regex step counter. |
+<!-- /proven -->
+
+These are **tested**, not proven:
+
+- **PromQL answers.** `tests/metrics_promql.yml` holds the queries, samples, and answers. `promtool test rules` checks that the answers are Prometheus's, and `tests/metrics_promql.rs` evaluates the same file with this crate. It covers counter resets, staleness, regexes, joins, aggregation, math, histograms, and `absent`. The `prometheus.cli` in `flake.nix` pins `promtool`.
+- **Regexes and `%`.** Random patterns agree with a separate matcher, and random remainders equal Rust's `%`.
+- **Refused allocations.** Refusing each allocation of a call in turn always gives `Allocation` and leaks nothing.
+- **Hostile queries.** Mutated queries fail or stay within the limits, and give the same answer twice. Costly regexes and the widest labels over 1,024 series fail with `Limit`.
+- **Joins.** Random joins and set operators agree with a comparison of every pair.
+- **Lowered plans.** Random matchers never lower to a plan that refuses a label the query accepts.
+- **Ranges.** A range query equals its instant queries.
+- **Grant isolation.** Rust tests check that overflow outside the grant never sets a flag.
+- **Series, point, and output limits.** The code checks them at run time, with no postcondition.
+- **Committed hashes.** `snek prove --check` compares them with the sources and MIR.
+- **Everything below the MIR.** This means generated Rust, host allocation, store integration, foreign I/O, and durability.
+
+`histogram_quantile` differs from Prometheus in two ways. It reads the observation at index `floor(q * (n - 1))` rather than rank `q * n`, so with few observations it can pick the neighboring one, even in another bucket. It also interpolates differently inside a bucket. The shared vectors therefore only require quantiles to agree within one bucket's width.
+
+The crate adds internal Rust APIs and no wire or persisted block format.

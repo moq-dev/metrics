@@ -1,0 +1,433 @@
+//! Shunting-yard parser. Nodes are in evaluation order. Neither construction
+//! nor evaluation needs a recursive call or a peer-sized native stack.
+use crate::regex::{self, Regex};
+use metrics_core::{Finite, valid_peer_label_key, valid_text};
+use metrics_query::ast::*;
+use std::num::MaybeNan;
+
+pub const MAX_TOKENS: usize = MAX_PIPELINE_FIELDS * MAX_PREDICATES;
+pub const MAX_AST_NODES: usize = MAX_PIPELINE_FIELDS;
+pub const MAX_AST_DEPTH: usize = MAX_SCOPE_PARTS;
+
+#[derive(Drop)]
+pub struct Matcher {
+    pub(crate) key: String,
+    pub(crate) value: String,
+    pub(crate) negative: bool,
+    pub(crate) regex: Option<Regex>,
+    // Whether a series without the label passes.
+    pub(crate) accepts_missing: bool,
+}
+
+impl Matcher {
+    /// Takes the steps of the match from `work`.
+    pub(crate) fn accepts(&self, text: &str, work: &mut usize) -> Result<bool, QueryError> {
+        *work = work.checked_sub(1).ok_or(QueryError::Limit)?;
+        let yes = match &self.regex {
+            Some(machine) => regex::search(machine, text, work)?,
+            None => text == self.value.as_str(),
+        };
+        Ok(yes != self.negative)
+    }
+}
+
+#[derive(Drop)]
+pub struct Selector {
+    pub(crate) name: String,
+    pub(crate) matchers: Vec<Matcher>,
+    pub(crate) window: Option<u64>,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum Function {
+    Rate, Increase, Irate, MaxOverTime, AvgOverTime, MinOverTime,
+    Sum, Avg, Min, Max, Count, TopK(u32), Quantile(Finite), Absent,
+    Negate, Ln, Log2, Log10, Exp, Abs,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum Op { Add, Sub, Mul, Div, Mod, Pow, Or, Unless, And }
+
+impl Op {
+    pub(crate) fn set(self) -> bool { matches!(self, Op::Or | Op::Unless | Op::And) }
+    fn precedence(self) -> u8 {
+        match self {
+            Op::Or => 1, Op::Unless | Op::And => 2,
+            Op::Add | Op::Sub => 3, Op::Mul | Op::Div | Op::Mod => 4, Op::Pow => 6,
+        }
+    }
+}
+
+#[derive(Drop)]
+pub(crate) struct Matching {
+    pub on: bool, pub keys: Vec<String>, pub group_left: bool, pub include: Vec<String>, pub explicit: bool,
+}
+
+#[derive(Drop)]
+pub(crate) enum Node {
+    Number(Finite), Leaf(Selector), Call(Function, Vec<String>), Binary(Op, Matching),
+}
+
+#[derive(Drop)]
+pub struct Expression {
+    nodes: Vec<Node>,
+    depth: usize,
+    ghost bounded: { (length nodes ≤ 64) × (depth ≤ 32) },
+}
+
+impl Expression {
+    pub(crate) fn nodes(&self) -> &[Node] { &self.nodes }
+    pub fn depth(&self) -> usize
+        ensures { result ≤ 32 }
+    { self.depth }
+    pub fn node_count(&self) -> usize
+        ensures { result ≤ 64 }
+    { self.nodes.len() }
+    pub fn selector(&self, at: usize) -> Option<&Selector> {
+        if let Node::Leaf(leaf) = self.nodes.get(at)? { Some(leaf) } else { None }
+    }
+}
+
+pub(crate) fn own(text: &str) -> Result<String, QueryError> {
+    let mut value = String::new();
+    value.try_push_str(text).map_err(|_| QueryError::Allocation)?;
+    Ok(value)
+}
+
+fn identifier(word: &str, metric: bool) -> bool {
+    if word.is_empty() || word.len() > MAX_NAME_BYTES { return false; }
+    for (at, b) in word.as_bytes().iter().enumerate() {
+        if !b.is_ascii_alphabetic() && *b != b'_' && !(metric && matches!(*b, b':' | b'.'))
+            && !(at > 0 && b.is_ascii_digit()) { return false; }
+    }
+    true
+}
+
+fn quoted_size(text: &str) -> Result<usize, QueryError> {
+    let mut escape = false;
+    for (i, b) in text.as_bytes().iter().enumerate().skip(1) {
+        if escape { escape = false; }
+        else if *b == b'\\' { escape = true; }
+        else if *b == b'"' { return i.checked_add(1).ok_or(QueryError::Limit); }
+    }
+    Err(QueryError::Invalid)
+}
+
+fn unquote(text: &str) -> Result<String, QueryError> {
+    let body = text.strip_prefix("\"").and_then(|s| s.strip_suffix("\"")).ok_or(QueryError::Invalid)?;
+    let mut raw = String::new();
+    let mut escape = false;
+    for ch in body.chars() {
+        if !escape && ch == '\\' { escape = true; continue; }
+        if escape && ch != '\\' && ch != '"' { return Err(QueryError::Unsupported); }
+        escape = false;
+        raw.try_push(ch).map_err(|_| QueryError::Allocation)?;
+        if raw.len() > MAX_TEXT_BYTES { return Err(QueryError::Limit); }
+    }
+    if escape || (!raw.is_empty() && !valid_text(&raw, MAX_TEXT_BYTES)) { return Err(QueryError::Invalid); }
+    Ok(raw)
+}
+
+fn token_size(text: &str) -> Result<usize, QueryError> {
+    if text.starts_with("\"") { return quoted_size(text); }
+    if text.starts_with("!=") || text.starts_with("=~") || text.starts_with("!~") { return Ok(2); }
+    let mut number = false;
+    let mut previous = 0u8;
+    for (at, byte) in text.as_bytes().iter().enumerate() {
+        if at == 0 { number = byte.is_ascii_digit() || *byte == b'.'; }
+        if !byte.is_ascii_alphanumeric() && !matches!(*byte, b'_' | b':' | b'.')
+            && !(number && matches!(previous, b'e' | b'E') && matches!(*byte, b'+' | b'-')) {
+            return Ok(at.max(1));
+        }
+        previous = *byte;
+    }
+    Ok(text.len())
+}
+
+fn tokenize(text: &str) -> Result<Vec<&str>, QueryError>
+    ensures { (tokens : _) → result ≡ Ok tokens → length tokens ≤ 2048 }
+{
+    let mut tokens = Vec::new();
+    let mut rest = text.trim();
+    for _ in 0..MAX_TOKENS {
+        if rest.is_empty() { break; }
+        let end = token_size(rest)?;
+        tokens.try_push(rest.get(..end).ok_or(QueryError::Invalid)?).map_err(|_| QueryError::Allocation)?;
+        rest = rest.get(end..).ok_or(QueryError::Invalid)?.trim();
+    }
+    if !rest.is_empty() || tokens.len() > MAX_TOKENS { return Err(QueryError::Limit); }
+    Ok(tokens)
+}
+
+#[derive(Drop)]
+struct Tokens<'a> { rest: &'a [&'a str] }
+
+impl<'a> Tokens<'a> {
+    fn peek(&self) -> &'a str { self.rest.first().copied().unwrap_or("") }
+    fn take(&mut self) -> Result<&'a str, QueryError> {
+        let (first, tail) = self.rest.split_first().ok_or(QueryError::Invalid)?;
+        self.rest = tail;
+        Ok(*first)
+    }
+    fn eat(&mut self, token: &str) -> bool {
+        if let Some((first, tail)) = self.rest.split_first() {
+            if *first == token { self.rest = tail; return true; }
+        }
+        false
+    }
+    fn expect(&mut self, token: &str) -> Result<(), QueryError> {
+        if self.eat(token) { Ok(()) } else { Err(QueryError::Invalid) }
+    }
+    fn labels(&mut self) -> Result<Vec<String>, QueryError> {
+        self.expect("(")?;
+        let mut out: Vec<String> = Vec::new();
+        if self.eat(")") { return Ok(out); }
+        for _ in 0..MAX_GROUP_KEYS {
+            let key = self.take()?;
+            if !identifier(key, false) || out.iter().any(|x| x.as_str() == key) { return Err(QueryError::Invalid); }
+            out.try_push(own(key)?).map_err(|_| QueryError::Allocation)?;
+            if self.eat(")") { return Ok(out); }
+            self.expect(",")?;
+        }
+        Err(QueryError::Limit)
+    }
+    fn matching(&mut self, op: Op) -> Result<Matching, QueryError> {
+        let on = self.eat("on");
+        let explicit = on || self.eat("ignoring");
+        let keys = if explicit { self.labels()? } else { Vec::new() };
+        let group_left = self.eat("group_left");
+        if group_left && op.set() { return Err(QueryError::Invalid); }
+        let include = if group_left && self.peek() == "(" { self.labels()? } else { Vec::new() };
+        for key in &include { if on && keys.contains(key) { return Err(QueryError::Invalid); } }
+        Ok(Matching { on, keys, group_left, include, explicit })
+    }
+    fn selector(&mut self, first: &str) -> Result<Selector, QueryError> {
+        let mut name = if first == "{" { String::new() } else {
+            if !identifier(first, true) { return Err(QueryError::Invalid); }
+            own(first)?
+        };
+        let mut matchers = Vec::new();
+        let mut restrictive = false;
+        if first == "{" || self.eat("{") {
+            for _ in 0..MAX_PREDICATES {
+                if self.peek() == "}" { break; }
+                let key = self.take()?;
+                if !identifier(key, false) || (key != "__name__" && !valid_peer_label_key(key, MAX_NAME_BYTES)) {
+                    return Err(QueryError::Invalid);
+                }
+                let op = self.take()?;
+                let negative = matches!(op, "!=" | "!~");
+                let value = unquote(self.take()?)?;
+                let regex = match op {
+                    "=~" | "!~" => Some(regex::compile(&value)?),
+                    "=" | "!=" => None,
+                    _ => return Err(QueryError::Invalid),
+                };
+                if key == "__name__" && op == "=" {
+                    if !name.is_empty() || !valid_text(&value, MAX_NAME_BYTES) { return Err(QueryError::Invalid); }
+                    name = value;
+                } else {
+                    let mut matcher = Matcher { key: own(key)?, value, negative, regex, accepts_missing: false };
+                    let mut steps = regex::MAX_MATCH_STEPS;
+                    matcher.accepts_missing = matcher.accepts("", &mut steps)?;
+                    if !matcher.accepts_missing { restrictive = true; }
+                    matchers.try_push(matcher).map_err(|_| QueryError::Allocation)?;
+                }
+                if !self.eat(",") { break; }
+            }
+            if matchers.len() >= MAX_PREDICATES && self.peek() != "}" { return Err(QueryError::Limit); }
+            self.expect("}")?;
+        }
+        if name.is_empty() && !restrictive { return Err(QueryError::Invalid); }
+        let window = if self.eat("[") {
+            let ms = duration(self.take()?)?;
+            self.expect("]")?;
+            Some(ms)
+        } else { None };
+        Ok(Selector { name, matchers, window })
+    }
+}
+
+fn duration(text: &str) -> Result<u64, QueryError> {
+    let (n, scale) = if let Some(v) = text.strip_suffix("ms") { (v, 1) }
+        else if let Some(v) = text.strip_suffix("s") { (v, 1000) }
+        else if let Some(v) = text.strip_suffix("m") { (v, 60000) }
+        else if let Some(v) = text.strip_suffix("h") { (v, 3600000) }
+        else if let Some(v) = text.strip_suffix("d") { (v, 86400000) }
+        else if let Some(v) = text.strip_suffix("w") { (v, MAX_WINDOW_MS) }
+        else { return Err(QueryError::Invalid); };
+    let ms = n.parse::<u64>().map_err(|_| QueryError::Invalid)?.checked_mul(scale).ok_or(QueryError::Limit)?;
+    if ms == 0 || ms > MAX_WINDOW_MS { return Err(QueryError::Limit); }
+    Ok(ms)
+}
+
+fn number(text: &str) -> Result<Finite, QueryError> {
+    let value: f64 = text.parse().map_err(|_| QueryError::Invalid)?;
+    Finite::new(MaybeNan::new(value)).ok_or(QueryError::Invalid)
+}
+
+fn operator(token: &str) -> Result<Op, QueryError> {
+    match token {
+        "+" => Ok(Op::Add), "-" => Ok(Op::Sub), "*" => Ok(Op::Mul), "/" => Ok(Op::Div),
+        "%" => Ok(Op::Mod), "^" => Ok(Op::Pow), "or" => Ok(Op::Or), "unless" => Ok(Op::Unless),
+        "and" => Ok(Op::And), _ => Err(QueryError::Invalid),
+    }
+}
+
+fn aggregate(f: Function) -> bool {
+    matches!(f, Function::Sum | Function::Avg | Function::Min | Function::Max | Function::Count | Function::TopK(_))
+}
+
+#[derive(Drop)]
+enum Pending {
+    Open(Option<Function>, Option<Vec<String>>),
+    Negate,
+    Binary(Op, Matching),
+}
+
+fn call(name: &str, tokens: &mut Tokens<'_>) -> Result<Pending, QueryError> {
+    let by = if tokens.eat("by") { Some(tokens.labels()?) } else { None };
+    tokens.expect("(")?;
+    let func = match name {
+        "absent" => Function::Absent,
+        "rate" => Function::Rate, "increase" => Function::Increase, "irate" => Function::Irate,
+        "max_over_time" => Function::MaxOverTime, "min_over_time" => Function::MinOverTime,
+        "avg_over_time" => Function::AvgOverTime, "sum" => Function::Sum, "avg" => Function::Avg,
+        "min" => Function::Min, "max" => Function::Max, "count" => Function::Count,
+        "ln" => Function::Ln, "log2" => Function::Log2, "log10" => Function::Log10,
+        "exp" => Function::Exp, "abs" => Function::Abs,
+        "topk" => {
+            let k = tokens.take()?.parse::<u32>().map_err(|_| QueryError::Invalid)?;
+            if k > MAX_TOPK { return Err(QueryError::Limit); }
+            tokens.expect(",")?;
+            Function::TopK(k)
+        },
+        "histogram_quantile" => {
+            let q = number(tokens.take()?)?;
+            if q.get() < MaybeNan::new(0.0) || q.get() > MaybeNan::new(1.0) { return Err(QueryError::Invalid); }
+            tokens.expect(",")?;
+            Function::Quantile(q)
+        },
+        _ => return Err(QueryError::Unsupported),
+    };
+    if by.is_some() && !aggregate(func) { return Err(QueryError::Invalid); }
+    Ok(Pending::Open(Some(func), by))
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+enum Shape { Scalar, Instant, Range }
+
+#[derive(Drop)]
+struct Parser {
+    nodes: Vec<Node>,
+    pending: Vec<Pending>,
+    shapes: Vec<(Shape, usize)>,
+}
+
+impl Parser {
+    fn defer(&mut self, item: Pending) -> Result<(), QueryError> {
+        if self.pending.len() >= MAX_AST_DEPTH { return Err(QueryError::Limit); }
+        self.pending.try_push(item).map_err(|_| QueryError::Allocation)
+    }
+    fn pop(&mut self) -> Result<(Shape, usize), QueryError> { self.shapes.pop().ok_or(QueryError::Invalid) }
+    fn emit(&mut self, node: Node) -> Result<(), QueryError>
+        ensures { result ≡ Ok tt → length self.new.nodes ≤ 64 }
+    {
+        if self.nodes.len() >= MAX_AST_NODES { return Err(QueryError::Limit); }
+        let (shape, depth) = match &node {
+            Node::Number(_) => (Shape::Scalar, 1),
+            Node::Leaf(leaf) => (if leaf.window.is_some() { Shape::Range } else { Shape::Instant }, 1),
+            Node::Call(f, _) => {
+                let (arg, d) = self.pop()?;
+                let range = matches!(f, Function::Rate | Function::Irate | Function::Increase |
+                    Function::MaxOverTime | Function::MinOverTime | Function::AvgOverTime);
+                if range != (arg == Shape::Range) || (arg == Shape::Scalar &&
+                    (aggregate(*f) || matches!(f, Function::Absent | Function::Quantile(_)))) {
+                    return Err(QueryError::TypeMismatch);
+                }
+                (if arg == Shape::Scalar { arg } else { Shape::Instant }, d.saturating_add(1))
+            },
+            Node::Binary(op, matching) => {
+                let (b, bd) = self.pop()?;
+                let (a, ad) = self.pop()?;
+                if a == Shape::Range || b == Shape::Range || ((a == Shape::Scalar || b == Shape::Scalar)
+                    && (op.set() || matching.explicit || matching.group_left)) { return Err(QueryError::TypeMismatch); }
+                (if a == b { a } else { Shape::Instant }, ad.max(bd).saturating_add(1))
+            },
+        };
+        if depth > MAX_AST_DEPTH || self.nodes.len() >= MAX_AST_NODES { return Err(QueryError::Limit); }
+        self.shapes.try_push((shape, depth)).map_err(|_| QueryError::Allocation)?;
+        self.nodes.try_push(node).map_err(|_| QueryError::Allocation)?;
+        Ok(())
+    }
+    fn flush(&mut self, incoming: Option<Op>) -> Result<(), QueryError> {
+        for _ in 0..MAX_AST_DEPTH {
+            let precedence = match self.pending.last() {
+                Some(Pending::Binary(op, _)) => op.precedence(),
+                Some(Pending::Negate) => 5,
+                _ => break,
+            };
+            if let Some(op) = incoming {
+                if precedence < op.precedence() || (op == Op::Pow && precedence == op.precedence()) { break; }
+            }
+            match self.pending.pop() {
+                Some(Pending::Binary(op, m)) => self.emit(Node::Binary(op, m))?,
+                Some(Pending::Negate) => self.emit(Node::Call(Function::Negate, Vec::new()))?,
+                _ => return Err(QueryError::Invalid),
+            }
+        }
+        Ok(())
+    }
+    fn close(&mut self, tokens: &mut Tokens<'_>) -> Result<(), QueryError> {
+        self.flush(None)?;
+        let Some(Pending::Open(func, by)) = self.pending.pop() else { return Err(QueryError::Invalid); };
+        if let Some(f) = func {
+            let labels = if by.is_none() && aggregate(f) && tokens.eat("by") { tokens.labels()? }
+                else { by.unwrap_or(Vec::new()) };
+            self.emit(Node::Call(f, labels))?;
+        }
+        Ok(())
+    }
+}
+
+pub fn parse(input: &str) -> Result<Expression, QueryError>
+    ensures { (e : _) → result ≡ Ok e → (length e.nodes ≤ 64) × (e.depth ≤ 32) }
+{
+    if input.len() > MAX_QUERY_BYTES { return Err(QueryError::Limit); }
+    let words = tokenize(input)?;
+    let mut tokens = Tokens { rest: &words };
+    let mut parser = Parser { nodes: Vec::new(), pending: Vec::new(), shapes: Vec::new() };
+    let mut operand = true;
+    for _ in 0..words.len() {
+        if tokens.rest.is_empty() { break; }
+        let token = tokens.take()?;
+        if operand {
+            if token == "(" { parser.defer(Pending::Open(None, None))?; continue; }
+            if token == "-" { parser.defer(Pending::Negate)?; continue; }
+            if token == "+" { continue; }
+            if tokens.peek() == "(" || tokens.peek() == "by" {
+                parser.defer(call(token, &mut tokens)?)?;
+                continue;
+            }
+            if token.starts_with(".") || token.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+                parser.emit(Node::Number(number(token)?))?;
+            } else {
+                parser.emit(Node::Leaf(tokens.selector(token)?))?;
+            }
+            operand = false;
+        } else if token == ")" {
+            parser.close(&mut tokens)?;
+        } else {
+            let op = operator(token)?;
+            parser.flush(Some(op))?;
+            parser.defer(Pending::Binary(op, tokens.matching(op)?))?;
+            operand = true;
+        }
+    }
+    if operand || !tokens.rest.is_empty() { return Err(QueryError::Invalid); }
+    parser.flush(None)?;
+    if !parser.pending.is_empty() || parser.shapes.len() != 1 { return Err(QueryError::Invalid); }
+    let (_, depth) = parser.pop()?;
+    if parser.nodes.len() > MAX_AST_NODES || depth > MAX_AST_DEPTH { return Err(QueryError::Limit); }
+    Ok(Expression { nodes: parser.nodes, depth })
+}

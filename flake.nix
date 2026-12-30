@@ -55,6 +55,8 @@
               pkgs.nodejs_24
               # rattle/metrics_block/ffi/zstd.rs links it.
               pkgs.zstd
+              # tests/metrics_promql.mjs compares PromQL answers with Prometheus through promtool.
+              pkgs.prometheus.cli
             ];
           };
         };

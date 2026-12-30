@@ -4,7 +4,7 @@
 
 Mount `rattle/metrics_promql` and `rattle/metrics_alert` onto `moq-metrics`: expose authenticated Prometheus-compatible HTTP read/metadata endpoints (`/api/v1/query`, `/api/v1/query_range`, `/api/v1/series`, `/api/v1/labels`, `/api/v1/label/<name>/values`) for Grafana shadow validation and migrations, drive the continuous alert evaluation loop with active/standby HA failover and audited HTTP/SMTP webhook delivery, and ship the deterministic `moq-metrics alert-test` CLI replay subcommand.
 
-Non-goals: writing the pure PromQL parser/NFA/evaluator (`/quest/m4/promql-evaluator-core.md`) or the pure alert evaluator/notification state machine (`rattle/metrics_alert`).
+Non-goals: writing the pure PromQL parser/NFA/evaluator (`rattle/metrics_promql`) or the pure alert evaluator/notification state machine (`rattle/metrics_alert`).
 
 ## Plan
 
@@ -19,7 +19,6 @@ Non-goals: writing the pure PromQL parser/NFA/evaluator (`/quest/m4/promql-evalu
 ## Required
 
 - [Assemble native x86-64 Linux Rattle server binary and HTTP/JSON API](/quest/m3/native-server-and-http.md) - hosts the PromQL HTTP endpoints and alert evaluator loop
-- [Proven PromQL parser, bounded NFA regex matcher, and vector evaluator (metrics_promql)](/quest/m4/promql-evaluator-core.md) - supplies the proven PromQL parser, NFA regex matcher, and evaluator
 
 ## Related
 

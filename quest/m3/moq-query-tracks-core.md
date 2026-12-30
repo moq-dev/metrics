@@ -4,7 +4,7 @@
 
 Ship `rattle/metrics_serve`: the pure, sans-IO proven Rattle query track router and `Timescale::MILLI` timed group framer that maps stateless `<scope>/.metrics/q/<canonical-b64url>` and `<scope>/.metrics/view/<name>` tracks onto `metrics_store`'s stitched history-to-live streams, enforces MoQ `Subscribe` grant containment, and manages demand-driven live view lifecycles — running in parallel with `moq-metrics` server assembly (`/quest/m3/native-server-and-http.md`).
 
-Non-goals: mounting onto the native `moq-metrics` server loop or running live `moq-relay` soak tests (`/quest/m3/moq-query-tracks.md`), PromQL syntax parsing (`/quest/m4/promql-evaluator-core.md`), or browser SDK bindings (`/quest/m4/wasm-sdk.md`).
+Non-goals: mounting onto the native `moq-metrics` server loop or running live `moq-relay` soak tests (`/quest/m3/moq-query-tracks.md`), or browser SDK bindings (`/quest/m4/wasm-sdk.md`).
 
 ## Plan
 

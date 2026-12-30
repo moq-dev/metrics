@@ -1,0 +1,112 @@
+//! Finds samples by their labels, so that joins, groups and duplicate checks never compare every pair.
+use crate::eval::charge;
+use crate::vector::{Labels, Sample};
+use crate::parse::Matching;
+use metrics_query::QueryError;
+
+// No label, name or scope has a control character, so no text can imitate these.
+const SEPARATOR: char = '\n';
+const END: char = '\u{1}';
+
+#[derive(Drop)]
+struct Entry { key: String, row: usize, twice: bool }
+
+/// Rows in the order of their keys.
+#[derive(Drop)]
+pub(crate) struct Index { entries: Vec<Entry> }
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub(crate) enum Found { Nothing, One(usize), Many }
+
+// Bytes are cheap to compare and copy, but not free.
+fn bulk(bytes: usize) -> usize { bytes / 64 }
+
+fn put(out: &mut String, text: &str, end: char) -> Result<(), QueryError> {
+    out.try_push_str(text).map_err(|_| QueryError::Allocation)?;
+    out.try_push(end).map_err(|_| QueryError::Allocation)
+}
+
+/// The labels in or out of `keys`, then the name, then END and the scope with its overflow flag. Labels are sorted.
+pub(crate) fn key(labels: &Labels, keys: &[String], include: bool, name: &str, origin: Option<(&str, bool)>,
+                  work: &mut usize) -> Result<String, QueryError> {
+    let mut out = String::new();
+    for (label, value) in &labels.pairs {
+        if keys.contains(label) != include { continue; }
+        put(&mut out, label, SEPARATOR)?;
+        put(&mut out, value, SEPARATOR)?;
+    }
+    put(&mut out, name, END)?;
+    match origin {
+        Some((scope, true)) => { put(&mut out, "!", SEPARATOR)?; put(&mut out, scope, SEPARATOR)?; },
+        Some((scope, false)) if !scope.is_empty() => put(&mut out, scope, SEPARATOR)?,
+        _ => {},
+    }
+    charge(work, labels.pairs.len().saturating_add(bulk(out.len())).saturating_add(1))?;
+    Ok(out)
+}
+
+/// Two samples match if these are equal. Only `on` can compare names, and it never compares scopes.
+fn match_key(s: &Sample, m: &Matching, scoped: bool, work: &mut usize) -> Result<String, QueryError> {
+    let name = if m.on && m.keys.iter().any(|k| k.as_str() == "__name__") { s.label("__name__") } else { "" };
+    let origin = if scoped && !m.on { Some((s.scope(), s.is_overflow())) } else { None };
+    key(s.labels(), &m.keys, m.on, name, origin, work)
+}
+
+impl Index {
+    pub fn new() -> Index { Index { entries: Vec::new() } }
+
+    pub fn of(samples: &[Sample], m: &Matching, work: &mut usize) -> Result<Index, QueryError> {
+        let mut out = Index::new();
+        for (row, s) in samples.iter().enumerate() {
+            let key = match_key(s, m, true, work)?;
+            out.insert(key, row, work)?;
+        }
+        Ok(out)
+    }
+
+    // The place of the first key that isn't less.
+    fn place(&self, key: &str, work: &mut usize) -> Result<usize, QueryError>
+        ensures { (at : _) → result ≡ Ok at → at ≤ length self.now.entries }
+    {
+        charge(work, bulk(key.len()).saturating_add(usize::BITS.saturating_sub(self.entries.len().leading_zeros()) as usize))?;
+        Ok(self.entries.partition_point(|it| it.key.as_str() < key))
+    }
+
+    /// Adds the row, or gives the one that already has this key.
+    pub fn insert(&mut self, key: String, row: usize, work: &mut usize) -> Result<Option<usize>, QueryError> {
+        let at = self.place(&key, work)?;
+        if let Some(entry) = self.entries.get_mut(at) {
+            if entry.key == key { entry.twice = true; return Ok(Some(entry.row)); }
+        }
+        // Everything behind it moves.
+        charge(work, self.entries.len().saturating_sub(at) / 16)?;
+        self.entries.try_insert(at, Entry { key, row, twice: false }).map_err(|_| QueryError::Allocation)?;
+        Ok(None)
+    }
+
+    fn exact(&self, key: &str, work: &mut usize) -> Result<Found, QueryError> {
+        let at = self.place(key, work)?;
+        Ok(match self.entries.get(at) {
+            Some(entry) if entry.key.as_str() == key => if entry.twice { Found::Many } else { Found::One(entry.row) },
+            _ => Found::Nothing,
+        })
+    }
+
+    /// The rows that match a sample. One made of several series has no scope, and matches rows of any.
+    pub fn find(&self, s: &Sample, m: &Matching, work: &mut usize) -> Result<Found, QueryError> {
+        let bare = match_key(s, m, false, work)?;
+        if m.on || !s.has_scope() {
+            let at = self.place(&bare, work)?;
+            let Some(entry) = self.entries.get(at) else { return Ok(Found::Nothing); };
+            if !entry.key.starts_with(bare.as_str()) { return Ok(Found::Nothing); }
+            let next = self.entries.get(at.saturating_add(1));
+            if entry.twice || next.is_some_and(|it| it.key.starts_with(bare.as_str())) { return Ok(Found::Many); }
+            return Ok(Found::One(entry.row));
+        }
+        let scoped = match_key(s, m, true, work)?;
+        match (self.exact(&scoped, work)?, self.exact(&bare, work)?) {
+            (Found::Nothing, other) | (other, Found::Nothing) => Ok(other),
+            _ => Ok(Found::Many),
+        }
+    }
+}

@@ -1,0 +1,424 @@
+//! Vector operators compare label projections, never caller-supplied hashes.
+use crate::eval::{MAX_OUTPUT, charge};
+use crate::index::{Found, Index, key};
+use crate::parse::{Function, Matching, Op, Selector, own};
+use metrics_query::ast::{MAX_LABELS, MAX_NAME_BYTES, MAX_TEXT_BYTES, QueryError};
+use metrics_core::{DataQuality, Finite, valid_text, valid_peer_label_key};
+use metrics_sketch::ExpHistogram;
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+
+#[derive(Drop)]
+// Sorted by key, so that equal labels read the same.
+pub(crate) struct Labels { pub pairs: Vec<(String, String)> }
+
+impl Labels {
+    pub fn new() -> Labels { Labels { pairs: Vec::new() } }
+    pub fn insert(&mut self, key: &str, value: &str) -> Result<(), QueryError> {
+        if !valid_peer_label_key(key, MAX_NAME_BYTES) || !valid_text(value, MAX_TEXT_BYTES)
+            || !self.get(key).is_empty() { return Err(QueryError::Invalid); }
+        if self.pairs.len() >= MAX_LABELS { return Err(QueryError::Limit); }
+        let at = self.pairs.partition_point(|(k, _)| k.as_str() < key);
+        self.pairs.try_insert(at, (own(key)?, own(value)?)).map_err(|_| QueryError::Allocation)
+    }
+    pub fn get(&self, key: &str) -> &str {
+        for (k, v) in &self.pairs { if k.as_str() == key { return v.as_str(); } }
+        ""
+    }
+    fn project(&self, keys: &[String], include: bool) -> Result<Labels, QueryError> {
+        let mut out = Labels::new();
+        for (key, value) in &self.pairs {
+            if keys.contains(key) == include {
+                out.pairs.try_push((own(key)?, own(value)?)).map_err(|_| QueryError::Allocation)?;
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// A histogram's counts and sum cover its `u64` milliseconds. `rate` keeps the
+/// integer counts exact and sets this to the window. Otherwise it is PLAIN_MS.
+#[derive(Drop)]
+pub enum Value { Number(Finite), Histogram(ExpHistogram, u64) }
+
+pub(crate) const PLAIN_MS: u64 = 1000;
+
+// Exponents span 2,045 bits, and each reduction covers 11.
+const MAX_REDUCTIONS: usize = 2046 / 11;
+
+/// Scales a histogram count or sum to one second.
+pub(crate) fn per_second(total: MaybeNan<f64>, ms: u64) -> Option<Finite> {
+    if ms == PLAIN_MS { return Finite::new(total); }
+    let ms: MaybeNan<f64> = ms.cast();
+    Finite::new(total / (ms / MaybeNan::new(1000.0)))
+}
+
+pub(crate) fn numeric(x: MaybeNan<f64>) -> Result<Value, QueryError> {
+    Ok(Value::Number(Finite::new(x).ok_or(QueryError::Overflow)?))
+}
+
+#[derive(Drop)]
+pub struct Sample {
+    labels: Labels,
+    name: String,
+    value: Value,
+    at: u64,
+    origin: Origin,
+}
+
+/// The scope of the series behind a sample. It works like a label that queries can't name, so grouping drops it.
+#[derive(Drop)]
+pub(crate) struct Origin { pub scope: String, pub overflow: bool }
+
+impl Origin {
+    fn none() -> Origin { Origin { scope: String::new(), overflow: false } }
+    pub fn new(scope: &str, overflow: bool) -> Result<Origin, QueryError> { Ok(Origin { scope: own(scope)?, overflow }) }
+    fn copy(&self) -> Result<Origin, QueryError> { Origin::new(&self.scope, self.overflow) }
+}
+
+impl Sample {
+    pub(crate) fn new(labels: &Labels, name: &str, value: Value, at: u64, origin: Origin) -> Result<Sample, QueryError> {
+        Ok(Sample { labels: labels.project(&[], false)?, name: own(name)?, value, at, origin })
+    }
+    pub fn timestamp_ms(&self) -> u64 { self.at }
+    pub fn label(&self, key: &str) -> &str {
+        if key == "__name__" { self.name.as_str() } else { self.labels.get(key) }
+    }
+    pub fn value(&self) -> &Value { &self.value }
+    /// The scope, or nothing for the overflow of all scopes or a value made of several series.
+    pub fn scope(&self) -> &str { &self.origin.scope }
+    pub fn is_overflow(&self) -> bool { self.origin.overflow }
+    pub(crate) fn has_scope(&self) -> bool { self.origin.overflow || !self.origin.scope.is_empty() }
+    pub(crate) fn labels(&self) -> &Labels { &self.labels }
+}
+
+#[derive(Drop)]
+pub struct Vector {
+    pub(crate) samples: Vec<Sample>,
+    pub(crate) quality: DataQuality,
+    scalar: bool,
+}
+
+impl Vector {
+    pub fn samples(&self) -> &[Sample] { &self.samples }
+    pub fn quality(&self) -> DataQuality { self.quality }
+    pub fn is_scalar(&self) -> bool { self.scalar }
+    pub(crate) fn new(scalar: bool) -> Vector {
+        Vector { samples: Vec::new(), quality: DataQuality::EXACT, scalar }
+    }
+    pub(crate) fn scalar(n: Finite, at: u64, work: &mut usize) -> Result<Vector, QueryError> {
+        let mut v = Vector::new(true);
+        charge(work, 1)?;
+        v.append(Sample::new(&Labels::new(), "", Value::Number(n), at, Origin::none())?)?;
+        Ok(v)
+    }
+    pub(crate) fn append(&mut self, s: Sample) -> Result<(), QueryError> {
+        if self.samples.len() >= MAX_OUTPUT { return Err(QueryError::Limit); }
+        self.samples.try_push(s).map_err(|_| QueryError::Allocation)
+    }
+    /// Refuses two samples that only a dropped name or label told apart.
+    fn distinct(&self, work: &mut usize) -> Result<(), QueryError> {
+        let mut seen = Index::new();
+        for (row, s) in self.samples.iter().enumerate() {
+            let key = key(&s.labels, &[], false, &s.name, Some((s.scope(), s.is_overflow())), work)?;
+            if seen.insert(key, row, work)?.is_some() { return Err(QueryError::Invalid); }
+        }
+        Ok(())
+    }
+    fn has_one_name(&self) -> bool {
+        self.samples.iter().all(|s| self.samples.first().is_some_and(|first| s.name == first.name))
+    }
+    pub(crate) fn finish_kinds(&mut self, skipped: bool, usable: bool) -> Result<(), QueryError> {
+        if skipped {
+            if !usable { return Err(QueryError::TypeMismatch); }
+            self.quality = self.quality.union(DataQuality::TYPE_MISMATCH_SKIPPED);
+        }
+        Ok(())
+    }
+}
+
+fn one() -> Result<Finite, QueryError> { Finite::new(MaybeNan::new(1.0)).ok_or(QueryError::Invalid) }
+
+fn absent(leaf: Option<&Selector>, at: u64) -> Result<Sample, QueryError> {
+    let mut labels = Labels::new();
+    if let Some(s) = leaf {
+        for m in &s.matchers {
+            if m.key.as_str() == "__name__" || m.negative || m.regex.is_some() || m.value.is_empty() { continue; }
+            let mut count = 0usize;
+            for other in &s.matchers { if m.key == other.key { count = count.saturating_add(1); } }
+            if count == 1 { labels.insert(&m.key, &m.value)?; }
+        }
+    }
+    Ok(Sample { labels, name: String::new(), value: Value::Number(one()?), at, origin: Origin::none() })
+}
+
+fn unary(f: Function, n: Finite) -> Result<Value, QueryError> {
+    let x = f64::from_bits(n.bits());
+    numeric(match f {
+        Function::Ln => MaybeNan::new(f64::ln_nearest(x)),
+        Function::Exp => MaybeNan::new(f64::exp_nearest(x)),
+        Function::Log2 => MaybeNan::new(f64::log2_nearest(x)),
+        Function::Log10 => MaybeNan::new(f64::log10_nearest(x)),
+        Function::Abs => n.get().abs(),
+        Function::Negate => -n.get(),
+        _ => return Err(QueryError::TypeMismatch),
+    })
+}
+
+// |x| = mantissa * 2^(exponent - 1075).
+fn parts(x: Finite) -> (u64, u64) {
+    let bits = x.bits() & 0x7fff_ffff_ffff_ffff;
+    let fraction = bits & 0x000f_ffff_ffff_ffff;
+    let exponent = bits >> 52;
+    if exponent == 0 { (fraction, 1) } else { (fraction | 0x0010_0000_0000_0000, exponent) }
+}
+
+// Exact, like Go's math.Mod. x - (x / y).trunc() * y rounds the quotient, so 5.3 % 0.1 would be 0.
+fn remainder(a: Finite, b: Finite, work: &mut usize) -> Result<MaybeNan<f64>, QueryError> {
+    let (mut m, high) = parts(a);
+    let (n, low) = parts(b);
+    if n == 0 { return Err(QueryError::Overflow); }
+    if high < low { return Ok(a.get()); }
+    let mut shift = high.saturating_sub(low);
+    m = m % n;
+    // Mantissas have 53 bits, so 11 more always fit.
+    for _ in 0..MAX_REDUCTIONS {
+        if shift == 0 { break; }
+        charge(work, 1)?;
+        let by = shift.min(11);
+        m = m.wrapping_mul(1u64.wrapping_shl(by as u32)) % n;
+        shift = shift.saturating_sub(by);
+    }
+    // |b| / n is the power of two that both mantissas count, and neither step rounds.
+    let units: MaybeNan<f64> = m.cast();
+    let scale: MaybeNan<f64> = n.cast();
+    let size = units * (b.get().abs() / scale);
+    Ok(if a.bits() >> 63 == 1 { -size } else { size })
+}
+
+fn arithmetic(op: Op, a: Finite, b: Finite, work: &mut usize) -> Result<Value, QueryError> {
+    let x = a.get();
+    let y = b.get();
+    let xf = f64::from_bits(a.bits());
+    let yf = f64::from_bits(b.bits());
+    numeric(match op {
+        Op::Add => x + y, Op::Sub => x - y, Op::Mul => x * y,
+        Op::Div => x / y, Op::Mod => remainder(a, b, work)?,
+        Op::Pow => MaybeNan::new(f64::powf_almost_nearest(xf, yf)),
+        _ => return Err(QueryError::Invalid),
+    })
+}
+
+fn group_name<'a>(s: &'a Sample, keys: &[String]) -> &'a str {
+    if keys.iter().any(|k| k.as_str() == "__name__") { &s.name } else { "" }
+}
+
+#[derive(Drop)]
+struct Group { sample: Sample, count: u32 }
+
+fn aggregate(f: Function, keys: &[String], input: Vector, work: &mut usize) -> Result<Vector, QueryError> {
+    let mut groups: Vec<Group> = Vec::new();
+    let mut index = Index::new();
+    let mut out = Vector::new(false);
+    out.quality = input.quality;
+    let mut skipped = false;
+    for s in input.samples {
+        if matches!(s.value, Value::Histogram(_, _)) && f != Function::Count && f != Function::Sum {
+            skipped = true;
+            continue;
+        }
+        let name = group_name(&s, keys);
+        let known = index.insert(key(&s.labels, keys, true, name, None, work)?, groups.len(), work)?;
+        if let Some(row) = known {
+            let g = groups.get_mut(row).ok_or(QueryError::Invalid)?;
+            match (&mut g.sample.value, &s.value) {
+                _ if f == Function::Count => {},
+                (Value::Number(a), Value::Number(b)) => {
+                    let x = match f {
+                        Function::Min => a.get().min(b.get()),
+                        Function::Max => a.get().max(b.get()),
+                        _ => a.get() + b.get(),
+                    };
+                    *a = Finite::new(x).ok_or(QueryError::Overflow)?;
+                },
+                (Value::Histogram(a, x), Value::Histogram(b, y)) => {
+                    // Integer counts over different windows have no exact sum.
+                    if *x != *y { return Err(QueryError::Unsupported); }
+                    crate::histogram::merge(a, b, work)?;
+                },
+                _ => { skipped = true; continue; },
+            }
+            g.count = g.count.checked_add(1).ok_or(QueryError::Limit)?;
+        } else {
+            let labels = s.labels.project(keys, true)?;
+            let name = own(name)?;
+            let value = if f == Function::Count { Value::Number(one()?) } else { s.value };
+            let sample = Sample { labels, name, value, at: s.at, origin: Origin::none() };
+            groups.try_push(Group { sample, count: 1 }).map_err(|_| QueryError::Allocation)?;
+        }
+    }
+    out.finish_kinds(skipped, !groups.is_empty())?;
+    for mut group in groups {
+        let n: MaybeNan<f64> = group.count.cast();
+        if f == Function::Count { group.sample.value = numeric(n)?; }
+        if f == Function::Avg {
+            let Value::Number(total) = group.sample.value else { return Err(QueryError::TypeMismatch); };
+            group.sample.value = numeric(total.get() / n)?;
+        }
+        out.append(group.sample)?;
+    }
+    Ok(out)
+}
+
+fn topk(k: u32, keys: &[String], input: Vector, work: &mut usize) -> Result<Vector, QueryError> {
+    let mut out = Vector::new(false);
+    out.quality = input.quality;
+    let mut skipped = false;
+    let mut usable = false;
+    let mut index = Index::new();
+    let mut groups: Vec<Vec<Sample>> = Vec::new();
+    // Stable insertion into the best k per group. Ties keep input order.
+    for mut s in input.samples {
+        if !matches!(s.value, Value::Number(_)) { skipped = true; continue; }
+        usable = true;
+        if k == 0 { continue; }
+        let known = index.insert(key(&s.labels, keys, true, group_name(&s, keys), None, work)?, groups.len(), work)?;
+        if known.is_none() { groups.try_push(Vec::new()).map_err(|_| QueryError::Allocation)?; }
+        let group = match known {
+            Some(row) => groups.get_mut(row),
+            None => groups.last_mut(),
+        }.ok_or(QueryError::Invalid)?;
+        charge(work, group.len())?;
+        for row in group.iter_mut() {
+            if let (Value::Number(a), Value::Number(b)) = (&row.value, &s.value) {
+                if a.get() < b.get() { std::mem::swap(row, &mut s); }
+            }
+        }
+        if group.len() < k as usize { group.try_push(s).map_err(|_| QueryError::Allocation)?; }
+    }
+    for group in groups { for s in group { out.append(s)?; } }
+    out.finish_kinds(skipped, usable)?;
+    Ok(out)
+}
+
+pub(crate) fn apply(f: Function, keys: &[String], input: Vector, leaf: Option<&Selector>,
+                    at: u64, work: &mut usize) -> Result<Vector, QueryError> {
+    let mut out = Vector::new(input.scalar);
+    out.quality = input.quality;
+    match f {
+        Function::Absent => {
+            if input.samples.is_empty() { out.append(absent(leaf, at)?)?; }
+            return Ok(out);
+        },
+        Function::Sum | Function::Count | Function::Min | Function::Max | Function::Avg =>
+            return aggregate(f, keys, input, work),
+        Function::TopK(k) => return topk(k, keys, input, work),
+        _ => {},
+    }
+    let mut skipped = false;
+    let mut usable = false;
+    let one_name = input.has_one_name();
+    for mut s in input.samples {
+        s.value = match (f, &s.value) {
+            (Function::Quantile(q), Value::Histogram(h, _)) => {
+                usable = true;
+                charge(work, crate::histogram::cost(h))?;
+                if h.count() == 0 { continue; }
+                Value::Number(crate::histogram::quantile(h, q)?)
+            },
+            (Function::Quantile(_), _) | (_, Value::Histogram(_, _)) => { skipped = true; continue; },
+            (_, Value::Number(n)) => match unary(f, *n) {
+                Ok(value) => value,
+                Err(QueryError::Overflow) => {
+                    usable = true;
+                    out.quality = out.quality.union(DataQuality::OVERFLOW_EXCLUDED);
+                    continue;
+                },
+                Err(error) => return Err(error),
+            },
+        };
+        usable = true;
+        s.name = String::new();
+        charge(work, 1)?;
+        out.append(s)?;
+    }
+    if !one_name { out.distinct(work)?; }
+    out.finish_kinds(skipped, usable)?;
+    Ok(out)
+}
+
+fn set_op(op: Op, m: &Matching, a: Vector, b: Vector, work: &mut usize) -> Result<Vector, QueryError> {
+    let mut out = Vector::new(false);
+    out.quality = a.quality.union(b.quality);
+    let rights = Index::of(&b.samples, m, work)?;
+    let lefts = if op == Op::Or { Index::of(&a.samples, m, work)? } else { Index::new() };
+    for left in a.samples {
+        if op == Op::Or || (op == Op::And) == (rights.find(&left, m, work)? != Found::Nothing) { out.append(left)?; }
+    }
+    if op == Op::Or {
+        for right in b.samples {
+            if lefts.find(&right, m, work)? == Found::Nothing { out.append(right)?; }
+        }
+    }
+    Ok(out)
+}
+
+fn join_labels(left: &Sample, right: &Sample, m: &Matching) -> Result<Labels, QueryError> {
+    if !m.group_left { return left.labels.project(&m.keys, m.on); }
+    let mut labels = left.labels.project(&m.include, false)?;
+    for key in &m.include {
+        let v = right.label(key);
+        if !v.is_empty() { labels.insert(key, v)?; }
+    }
+    Ok(labels)
+}
+
+pub(crate) fn binary(op: Op, m: &Matching, a: Vector, b: Vector, work: &mut usize) -> Result<Vector, QueryError> {
+    if op.set() { return set_op(op, m, a, b, work); }
+    let mut out = Vector::new(a.scalar && b.scalar);
+    out.quality = a.quality.union(b.quality);
+    let mut skipped = false;
+    let joins = !a.scalar && !b.scalar;
+    let rights = if joins { Index::of(&b.samples, m, work)? } else { Index::new() };
+    let mut used = Vec::new();
+    if joins { for _ in &b.samples { used.try_push(false).map_err(|_| QueryError::Allocation)?; } }
+    let rows = if a.scalar { &b.samples } else { &a.samples };
+    for row in rows {
+        let (left, right) = if a.scalar {
+            (a.samples.first(), Some(row))
+        } else if b.scalar {
+            (Some(row), b.samples.first())
+        } else {
+            match rights.find(row, m, work)? {
+                Found::Nothing => continue,
+                Found::Many => return Err(QueryError::Invalid),
+                Found::One(at) => {
+                    let again = std::mem::replace(used.get_mut(at).ok_or(QueryError::Invalid)?, true);
+                    // Several left rows need group_left.
+                    if again && !m.group_left { return Err(QueryError::Invalid); }
+                    (Some(row), b.samples.get(at))
+                },
+            }
+        };
+        let (Some(left), Some(right)) = (left, right) else { continue; };
+        let (Value::Number(x), Value::Number(y)) = (&left.value, &right.value) else { skipped = true; continue; };
+        let value = match arithmetic(op, *x, *y, work) {
+            Ok(value) => value,
+            Err(QueryError::Overflow) => {
+                out.quality = out.quality.union(DataQuality::OVERFLOW_EXCLUDED);
+                continue;
+            },
+            Err(error) => return Err(error),
+        };
+        charge(work, row.labels.pairs.len().saturating_add(1))?;
+        let labels = if joins { join_labels(left, right, m)? } else { row.labels.project(&[], false)? };
+        // Matching on some labels keeps only those, so the scope goes too.
+        let origin = if joins && m.on && !m.group_left { Origin::none() } else { row.origin.copy()? };
+        out.append(Sample { labels, name: String::new(), value, at: left.at, origin })?;
+    }
+    // The result has no names, and `on` drops the scope, so rows can become alike.
+    let named = m.keys.iter().any(|k| k.as_str() == "__name__");
+    if m.group_left || named || (!joins && !Vector::has_one_name(if a.scalar { &b } else { &a })) { out.distinct(work)?; }
+    out.finish_kinds(skipped, !out.samples.is_empty())?;
+    Ok(out)
+}

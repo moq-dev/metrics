@@ -355,7 +355,7 @@ fn matches_prometheus_reference_vectors() {
             _ => panic!("unknown fixture line {line}"),
         }
     }
-    assert_eq!(cases.len(), 43);
+    assert_eq!(cases.len(), 45);
     for (query, at, expected) in &cases {
         // Reading a histogram's count or sum is this crate's binding, not a query function.
         let call = |name: &str| query.strip_prefix(name).and_then(|q| q.strip_suffix(')'));
@@ -613,7 +613,7 @@ fn refused_allocations_fail_whole_and_leak_nothing() {
             "range",
             || (),
             || (),
-            |_, _| tenant.range(&expression, &input, 20_000, 30_000, 10_000, 30_000),
+            |_, _| tenant.range(&expression, &input, 0, 60_000, 10_000, 30_000),
             refused,
             |_, out| out.map(|it| rows(&it)),
         );
@@ -915,6 +915,96 @@ fn ranges_are_their_instants() {
 }
 
 #[test]
+fn histogram_range_cache_is_bit_exact_for_varying_windows() {
+    let mut input = Input::new();
+    let mut item = series("tenant/a", false, "varying", 0).unwrap();
+    for (step, scale) in [
+        (0u64, 3i8),
+        (10_000, 2),
+        (20_000, 4),
+        (30_000, 3),
+        (40_000, 1),
+    ] {
+        let limit = BucketLimit::new(if step == 20_000 { 159 } else { 160 }).unwrap();
+        let mut point = ExpHistogram::new(Scale::new(scale).unwrap(), limit);
+        observed(&mut point, 1.5, 2);
+        observed(&mut point, 3.0, 1);
+        item.histogram(step, point).unwrap();
+    }
+    item.end(50_000).unwrap();
+    input.add(item).unwrap();
+
+    for text in [
+        "rate(varying[30s])",
+        "increase(varying[30s])",
+        "histogram_quantile(0.9, rate(varying[30s]))",
+        "sum(rate(varying[30s]))",
+    ] {
+        let query = parse(text).unwrap();
+        let range = Access::root()
+            .range(&query, &input, 0, 60_000, 10_000, 30_000)
+            .unwrap_or_else(|error| panic!("{text}: {error:?}"));
+        let mut expected = Vec::new();
+        for at in (0..=60_000).step_by(10_000) {
+            let instant = Access::root()
+                .instant(&query, &input, at, 30_000)
+                .unwrap_or_else(|error| panic!("{text} at {at}: {error:?}"));
+            expected.extend(rows(&instant).split_off(1));
+        }
+        assert_eq!(rows(&range).split_off(1), expected, "{text}");
+    }
+}
+
+#[test]
+fn histogram_range_cache_combines_front_and_back_values() {
+    let mut input = Input::new();
+    let mut item = series("tenant/a", false, "shifting", 0).unwrap();
+    for step in 0..24u64 {
+        let mut point = histogram(3);
+        let value = 1.5 + step as f64 * 0.25;
+        observed(&mut point, value, 2);
+        observed(&mut point, value * 2.0, 1);
+        item.histogram(step * 10_000, point).unwrap();
+    }
+    input.add(item).unwrap();
+    let query = parse("histogram_quantile(0.9, rate(shifting[50s]))").unwrap();
+    let range = Access::root()
+        .range(&query, &input, 0, 230_000, 10_000, 60_000)
+        .unwrap();
+    let mut expected = Vec::new();
+    for at in (0..=230_000).step_by(10_000) {
+        let instant = Access::root().instant(&query, &input, at, 60_000).unwrap();
+        expected.extend(rows(&instant).split_off(1));
+    }
+    assert_eq!(rows(&range).split_off(1), expected);
+}
+
+#[test]
+fn histogram_range_cache_falls_back_once_on_capacity_downscale() {
+    let mut input = Input::new();
+    let mut item = series("tenant/a", false, "drift", 0).unwrap();
+    for step in 0..24u64 {
+        let mut point = histogram(3);
+        for bucket in 0..20 {
+            let value = 2f64.powf((bucket as f64 + step as f64 * 16.0) / 8.0);
+            observed(&mut point, value, 1);
+        }
+        item.histogram(step * 10_000, point).unwrap();
+    }
+    input.add(item).unwrap();
+    let query = parse("histogram_quantile(0.9, rate(drift[100s]))").unwrap();
+    let range = Access::root()
+        .range(&query, &input, 0, 230_000, 10_000, 120_000)
+        .unwrap();
+    let mut expected = Vec::new();
+    for at in (0..=230_000).step_by(10_000) {
+        let instant = Access::root().instant(&query, &input, at, 120_000).unwrap();
+        expected.extend(rows(&instant).split_off(1));
+    }
+    assert_eq!(rows(&range).split_off(1), expected);
+}
+
+#[test]
 fn a_wrong_kind_never_hides_the_right_one() {
     let mut input = counter_input();
     let mut wrong = series("tenant/b", false, "requests", 0).unwrap();
@@ -991,6 +1081,29 @@ fn ordinary_panels_fit_the_work_budget() {
         // Every step but the first has two points in its window.
         assert_eq!(out.len(), rows * 240, "{query}");
     }
+
+    // Native histograms use the same one-hour, 15-second panel shape. The
+    // range evaluator reuses the five-minute windows instead of rebuilding
+    // every histogram from all twenty points at every step.
+    let mut histograms = Input::new();
+    for pod in 0..120 {
+        let mut item = series("tenant/a", false, "h", 0).unwrap();
+        item.label("job", "api").unwrap();
+        item.label("pod", &pod.to_string()).unwrap();
+        for step in 0..240u64 {
+            let mut points = histogram(3);
+            for bucket in 0..60 {
+                observed(&mut points, 2f64.powf(f64::from(bucket) / 8.0), 1);
+            }
+            item.histogram(step * 15_000, points).unwrap();
+        }
+        histograms.add(item).unwrap();
+    }
+    let query = parse("histogram_quantile(0.99, sum(rate(h[5m])))").unwrap();
+    let out = access
+        .range(&query, &histograms, 0, 3_600_000, 15_000, 300_000)
+        .unwrap();
+    assert_eq!(out.len(), 241);
 }
 
 #[test]
@@ -1039,7 +1152,10 @@ fn histogram_merges_run_out_of_work() {
         let mut item = series("tenant/a", false, "h", 0).unwrap();
         item.label("pod", &pod.to_string()).unwrap();
         for at in 0..64 {
-            let mut points = histogram(3);
+            // Alternating capacities make the cache refuse this hostile
+            // stream, so every shifting window pays the full merge cost.
+            let limit = BucketLimit::new(if at % 2 == 0 { 160 } else { 159 }).unwrap();
+            let mut points = ExpHistogram::new(Scale::new(3).unwrap(), limit);
             for bucket in 0..150 {
                 let value = 2f64.powf(f64::from(bucket) / 8.0 + f64::from(at as u32 % 2) * 300.0);
                 observed(&mut points, value, 1);
@@ -1050,9 +1166,10 @@ fn histogram_merges_run_out_of_work() {
         input.add(item).unwrap();
     }
     let query = parse("sum(increase(h[1w]))").unwrap();
-    assert!(access.instant(&query, &input, 100, 1).is_ok());
-    // At one unit for each point, 100 steps would take less than a twentieth of the budget.
-    let out = access.range(&query, &input, 100, 199, 1, 1);
+    assert!(access.instant(&query, &input, 60, 1).is_ok());
+    // The window advances on every step, and the varying capacities disable
+    // reuse. The bounded work budget must reject the hostile query.
+    let out = access.range(&query, &input, 0, 63, 1, 1);
     assert!(matches!(out, Err(QueryError::Limit)));
 }
 

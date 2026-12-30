@@ -10,13 +10,15 @@
 
 `eval` runs on the native server only, because its correctly rounded math has no browser translation. It lowers a selector to a query-v3 `AuthorizedPlan`, performs `Grant`-contained `scan_raw_series`, evaluates pure vectors and ranges, handles cumulative `start_ms` resets, staleness gaps, sparse exponential histograms, scalar arithmetic, vector joins, and aggregation. Counter points are cumulative totals, so whoever reads the ring or a block has to add up its increases first. Counter starts follow the same reset rule as `metrics_ring`. Stored histogram points hold interval increases, so `rate` adds the points in the window and divides by its seconds without extrapolating. Adding histogram rates over different windows returns `Unsupported`. `DataQuality` is unioned through operators. Of the series that overflowed, `OVERFLOW_EXCLUDED` is set only for those inside the caller's grant that cover the queried scope and metric but fail its selector. A number operation or function without a finite result, such as division by zero or `ln(0)`, also drops its sample and sets that flag. Mixed-kind rows are marked `TYPE_MISMATCH_SKIPPED`, and an empty usable set returns `TypeMismatch`. A range query fails that way only if no step has a usable kind.
 
+Monotonic range evaluation reuses histogram `rate` and `increase` windows with a bounded two-stack queue. It is built only for histogram leaves and falls back to the direct left-to-right merge when metadata changes, a merge would downscale capacity, or the queue reaches its total front cap. Each emitted histogram keeps the exact left-to-right finite sum, including its overflow behavior, so range results remain bit-exact with repeated instant evaluation.
+
 The scope of a series works like a label that queries can't name. Equal labels in two scopes stay two rows, `a / b` pairs rows of one scope, and aggregation or `on()` ignores it. Matching several left rows with one right row needs `group_left`. `scope_at` and `overflow_at` read it.
 
 The quality of a scope as a whole, such as `CARDINALITY_SHED`, has to be passed on its series, or added by the caller if there are none.
 
 ## Bounds
 
-The parser caps input at 16 KiB, tokens at 2,048, AST nodes at 64, and nesting at 32. Label matcher text is bounded by query-v3 text limits. Regex compilation caps NFA states at 512 and matching work at 16,384 steps. A query caps at 1,024 series and 65,536 points in total. One budget of 16,777,216 units covers a whole query, whatever its steps. It pays for each regex step, matcher, point and label, for each 64 bytes of text compared, and for every 4 bucket runs of a histogram that is read or merged. Joins, groups and duplicate checks look samples up in an ordered index, so none of them compares every pair. Allocations use `try_push` and return an error on exhaustion.
+The parser caps input at 16 KiB, tokens at 2,048, AST nodes at 64, and nesting at 32. Label matcher text is bounded by query-v3 text limits. Regex compilation caps NFA states at 512 and matching work at 16,384 steps. A query caps at 1,024 series and 65,536 points in total. The range cache caps its total front stack at 65,536 histograms. One budget of 16,777,216 units covers a whole query, whatever its steps. It pays for each regex step, matcher, point and label, for each 64 bytes of text compared, and for every 4 bucket runs of a histogram that is read or merged. Joins, groups and duplicate checks look samples up in an ordered index, so none of them compares every pair. Allocations use `try_push` and return an error on exhaustion.
 
 ## Proven and tested
 
@@ -38,6 +40,7 @@ These are **tested**, not proven:
 - **Joins.** Random joins and set operators agree with a comparison of every pair.
 - **Lowered plans.** Random matchers never lower to a plan that refuses a label the query accepts.
 - **Ranges.** A range query equals its instant queries.
+- **Histogram range reuse.** Differential tests cover shifting bucket values, end markers, empty windows, varying scales and capacities, histogram quantiles, and direct fallbacks. The native-histogram panel fixture covers 120 series over one hour at a 15-second step.
 - **Grant isolation.** Rust tests check that overflow outside the grant never sets a flag.
 - **Series, point, and output limits.** The code checks them at run time, with no postcondition.
 - **Committed hashes.** `snek prove --check` compares them with the sources and MIR.

@@ -20,6 +20,28 @@ pub enum Point {
     Counter(NonNegativeFinite, Option<u64>), Gauge(Finite), Histogram(ExpHistogram), End,
 }
 
+#[derive(Drop)]
+struct HistogramWindow {
+    start: usize,
+    end: usize,
+    back_from: usize,
+    front: Vec<ExpHistogram>,
+    back_fold: Option<ExpHistogram>,
+    max_buckets: u16,
+    zero_threshold: u64,
+    fallback_until: usize,
+    initialized: bool,
+    valid: bool,
+}
+
+#[derive(Drop)]
+struct RangeCache {
+    leaves: Vec<Option<Vec<Option<HistogramWindow>>>>,
+    front_count: usize,
+}
+
+const MAX_FRONT_HISTOGRAMS: usize = MAX_POINTS;
+
 const COUNTER: u8 = 1;
 const GAUGE: u8 = 2;
 const HISTOGRAM: u8 = 4;
@@ -309,6 +331,52 @@ fn point_value(point: &Point, work: &mut usize) -> Result<Value, QueryError> {
     }
 }
 
+fn copy_histogram(h: &ExpHistogram, work: &mut usize) -> Result<ExpHistogram, QueryError> {
+    charge(work, histogram::cost(h))?;
+    ExpHistogram::from_runs(h.scale(), h.max_buckets(), h.zero_threshold(), h.zero_count(),
+        h.positive(), h.negative(), h.count(), h.sum(), h.bounds()).map_err(failed)
+}
+
+fn common_scale(left: &ExpHistogram, right: &ExpHistogram) -> i8 {
+    if right.count() == 0 { return left.scale().get(); }
+    if left.count() == 0 { return right.scale().get(); }
+    left.scale().get().min(right.scale().get())
+}
+
+fn merge_cached(left: &mut ExpHistogram, right: &ExpHistogram, work: &mut usize) -> Result<bool, QueryError> {
+    let scale = common_scale(left, right);
+    match histogram::merge(left, right, work) {
+        Ok(()) => Ok(left.scale().get() >= scale),
+        Err(QueryError::Allocation) => Err(QueryError::Allocation),
+        Err(_) => Ok(false),
+    }
+}
+
+fn clear_window(cache: &mut HistogramWindow, front_count: &mut usize, at: usize) {
+    *front_count = front_count.saturating_sub(cache.front.len());
+    cache.front.clear();
+    cache.back_fold = None;
+    cache.start = at;
+    cache.end = at;
+    cache.back_from = at;
+    cache.fallback_until = 0;
+    cache.initialized = false;
+    cache.valid = true;
+}
+
+fn exact_histogram_sum(points: &[(u64, Point)]) -> Result<(Finite, u64), QueryError> {
+    let mut sum = Finite::zero();
+    let mut count = 0u64;
+    for (_, point) in points {
+        if matches!(point, Point::End) { continue; }
+        let Point::Histogram(histogram) = point else { return Err(QueryError::TypeMismatch); };
+        sum = Finite::new(sum.get() + histogram.sum().get()).ok_or(QueryError::Overflow)?;
+        count = count.checked_add(histogram.count()).ok_or(QueryError::Overflow)?;
+    }
+    if count == 0 { sum = Finite::zero(); }
+    Ok((sum, count))
+}
+
 fn window_value(points: &[(u64, Point)], f: Function, now: u64, window: u64,
                 work: &mut usize) -> Result<Option<Value>, QueryError> {
     if matches!(f, Function::MaxOverTime | Function::MinOverTime | Function::AvgOverTime) {
@@ -329,8 +397,138 @@ fn window_value(points: &[(u64, Point)], f: Function, now: u64, window: u64,
     counter(points, f, now, window)
 }
 
-// The points of the window, or the point that a plain selector reads at `now`.
-fn recent(item: &Series, now: u64, stale: u64, window: Option<u64>) -> Result<&[(u64, Point)], QueryError> {
+fn cached_window(cache: &mut HistogramWindow, front_count: &mut usize, item: &Series,
+                 from: usize, to: usize, f: Function, now: u64, window: u64,
+                 work: &mut usize) -> Result<Option<Value>, QueryError> {
+    if !cache.valid || from < cache.fallback_until { return Ok(None); }
+    if from >= to || from < cache.start || from >= cache.end {
+        clear_window(cache, front_count, from);
+        if from >= to { return Ok(None); }
+    }
+    let points = item.points.get(from..to).ok_or(QueryError::Invalid)?;
+    let mut first: Option<&ExpHistogram> = None;
+    for (_, point) in points {
+        if let Point::Histogram(histogram) = point {
+            first = Some(histogram);
+            break;
+        }
+        if !matches!(point, Point::End) { return Ok(None); }
+    }
+    let Some(first) = first else { return Ok(None); };
+    if !cache.initialized {
+        cache.max_buckets = first.max_buckets().get();
+        cache.zero_threshold = first.zero_threshold().bits();
+        cache.initialized = true;
+        cache.start = from;
+        cache.end = from;
+        cache.back_from = from;
+    } else if first.max_buckets().get() != cache.max_buckets
+        || first.zero_threshold().bits() != cache.zero_threshold {
+        clear_window(cache, front_count, from);
+        cache.fallback_until = to;
+        return Ok(None);
+    }
+    for i in cache.end..to {
+        let Some((_, point)) = item.points.get(i) else { return Err(QueryError::Invalid); };
+        let Point::Histogram(next) = point else {
+            if matches!(point, Point::End) { continue; }
+            clear_window(cache, front_count, from);
+            cache.fallback_until = to;
+            return Ok(None);
+        };
+        if next.max_buckets().get() != cache.max_buckets
+            || next.zero_threshold().bits() != cache.zero_threshold {
+            clear_window(cache, front_count, from);
+            cache.fallback_until = to;
+            return Ok(None);
+        }
+        let copy = copy_histogram(next, work)?;
+        if let Some(back) = &mut cache.back_fold {
+            if !merge_cached(back, &copy, work)? {
+                clear_window(cache, front_count, from);
+                cache.fallback_until = to;
+                return Ok(None);
+            }
+        } else {
+            cache.back_fold = Some(copy);
+        }
+    }
+    cache.end = to;
+    let remove = from.checked_sub(cache.start).ok_or(QueryError::Invalid)?;
+    for _ in 0..remove {
+        let Some((_, point)) = item.points.get(cache.start) else { return Err(QueryError::Invalid); };
+        if matches!(point, Point::Histogram(_)) {
+            if cache.front.is_empty() {
+                let count = cache.end.checked_sub(cache.back_from).ok_or(QueryError::Invalid)?;
+                let mut suffix: Option<ExpHistogram> = None;
+                for k in 0..count {
+                    let i = cache.end - 1 - k;
+                    let Some((_, next_point)) = item.points.get(i) else { return Err(QueryError::Invalid); };
+                    let Point::Histogram(next) = next_point else { continue; };
+                    let copy = copy_histogram(next, work)?;
+                    let joined = match suffix {
+                        None => copy,
+                        Some(old) => {
+                            let mut joined = copy;
+                            if !merge_cached(&mut joined, &old, work)? {
+                                clear_window(cache, front_count, from);
+                                cache.fallback_until = to;
+                                return Ok(None);
+                            }
+                            joined
+                        },
+                    };
+                    if *front_count >= MAX_FRONT_HISTOGRAMS {
+                        clear_window(cache, front_count, from);
+                        cache.fallback_until = to;
+                        return Ok(None);
+                    }
+                    let stored = copy_histogram(&joined, work)?;
+                    cache.front.try_push(stored).map_err(|_| QueryError::Allocation)?;
+                    *front_count = front_count.checked_add(1).ok_or(QueryError::Overflow)?;
+                    suffix = Some(joined);
+                }
+                cache.back_from = cache.end;
+                cache.back_fold = None;
+            }
+            if cache.front.pop().is_some() {
+                *front_count = front_count.checked_sub(1).ok_or(QueryError::Invalid)?;
+            }
+        }
+        cache.start = cache.start.checked_add(1).ok_or(QueryError::Overflow)?;
+    }
+    let mut value = match (cache.front.last(), &cache.back_fold) {
+        (Some(front), Some(back)) => {
+            let mut joined = copy_histogram(front, work)?;
+            if !merge_cached(&mut joined, back, work)? {
+                clear_window(cache, front_count, from);
+                cache.fallback_until = to;
+                return Ok(None);
+            }
+            joined
+        },
+        (Some(front), None) => copy_histogram(front, work)?,
+        (None, Some(back)) => copy_histogram(back, work)?,
+        (None, None) => return Ok(None),
+    };
+    let (exact, count) = exact_histogram_sum(points)?;
+    charge(work, histogram::cost(&value))?;
+    value = match ExpHistogram::from_runs(value.scale(), value.max_buckets(), value.zero_threshold(),
+        value.zero_count(), value.positive(), value.negative(), count, exact, value.bounds()) {
+        Ok(histogram) => histogram,
+        Err(metrics_sketch::SketchError::Allocation) => return Err(QueryError::Allocation),
+        Err(_) => {
+            clear_window(cache, front_count, from);
+            cache.fallback_until = to;
+            return window_value(points, f, now, window, work);
+        },
+    };
+    let per = if f == Function::Rate { window } else { vector::PLAIN_MS };
+    Ok(Some(Value::Histogram(value, per)))
+}
+
+// The bounds of the window, or the point that a plain selector reads at `now`.
+fn recent_bounds(item: &Series, now: u64, stale: u64, window: Option<u64>) -> Result<(usize, usize), QueryError> {
     let end = item.points.partition_point(|(at, _)| *at <= now);
     let start = match window {
         Some(width) => item.points.partition_point(|(at, _)| *at <= now && now.saturating_sub(*at) >= width),
@@ -339,7 +537,8 @@ fn recent(item: &Series, now: u64, stale: u64, window: Option<u64>) -> Result<&[
             _ => end,
         },
     };
-    item.points.get(start..end).ok_or(QueryError::Invalid)
+    if item.points.get(start..end).is_none() { return Err(QueryError::Invalid); }
+    Ok((start, end))
 }
 
 fn sample(item: &Series, name: &str, value: Value, at: u64, work: &mut usize) -> Result<Sample, QueryError> {
@@ -347,26 +546,61 @@ fn sample(item: &Series, name: &str, value: Value, at: u64, work: &mut usize) ->
     Sample::new(&item.labels, name, value, at, Origin::new(item.scope(), item.overflow)?)
 }
 
-fn read(leaf: &Selector, call: Option<Function>, scan: &Scan, series: &[Series],
-        now: u64, stale: u64, work: &mut usize) -> Result<Vector, QueryError> {
+fn read(leaf: &Selector, call: Option<Function>, scan: &Scan, series: &[Series], leaf_index: usize,
+        now: u64, stale: u64, work: &mut usize, mut cache: Option<&mut RangeCache>) -> Result<Vector, QueryError> {
     let mut out = Vector::new(false);
     let mut skipped = false;
     let mut usable = false;
     out.quality = scan.quality;
     let mut seen = Index::new();
-    for index in &scan.indices {
+    for series_pos in 0..scan.indices.len() {
+        let index = scan.indices.get(series_pos).ok_or(QueryError::Invalid)?;
         let item = series.get(*index).ok_or(QueryError::Invalid)?;
         out.quality = out.quality.union(item.quality);
         // A series of the right kind counts even while it has no points here.
         if item.kinds & readable(call) != 0 { usable = true; }
-        let points = recent(item, now, stale, leaf.window)?;
+        let (from, to) = recent_bounds(item, now, stale, leaf.window)?;
+        let points = item.points.get(from..to).ok_or(QueryError::Invalid)?;
         charge(work, points.len().saturating_add(1))?;
         let mut kinds = 0u8;
         for (_, point) in points { kinds |= point.kind(); }
-        if kinds == 0 { continue; }
+        if kinds == 0 {
+            if let Some(range_cache) = cache.as_mut() {
+                if let Some(caches) = range_cache.leaves.get_mut(leaf_index).and_then(|entry| entry.as_mut()) {
+                    if let Some(entry) = caches.get_mut(series_pos) {
+                        if let Some(window_cache) = entry.as_mut() { clear_window(window_cache, &mut range_cache.front_count, from); }
+                    }
+                }
+            }
+            continue;
+        }
+        if kinds != HISTOGRAM {
+            if let Some(range_cache) = cache.as_mut() {
+                if let Some(caches) = range_cache.leaves.get_mut(leaf_index).and_then(|entry| entry.as_mut()) {
+                    if let Some(entry) = caches.get_mut(series_pos) {
+                        if let Some(window_cache) = entry.as_mut() { clear_window(window_cache, &mut range_cache.front_count, from); }
+                    }
+                }
+            }
+        }
         if kinds & readable(call) != kinds || !matches!(kinds, COUNTER | GAUGE | HISTOGRAM) { skipped = true; continue; }
         if let (Some(window), Some(f)) = (leaf.window, call) {
-            let Some(value) = window_value(points, f, now, window, work)? else { continue; };
+            let mut cached = None;
+            if matches!(f, Function::Rate | Function::Increase) && item.kinds & HISTOGRAM != 0 {
+                if let Some(range_cache) = cache.as_mut() {
+                    if let Some(caches) = range_cache.leaves.get_mut(leaf_index).and_then(|entry| entry.as_mut()) {
+                        if let Some(entry) = caches.get_mut(series_pos) {
+                            if let Some(window_cache) = entry.as_mut() {
+                            cached = cached_window(window_cache, &mut range_cache.front_count, item, from, to, f, now, window, work)?;
+                            }
+                        }
+                    }
+                }
+            }
+            let Some(value) = match cached {
+                Some(value) => Some(value),
+                None => window_value(points, f, now, window, work)?,
+            } else { continue; };
             let row = sample(item, "", value, now, work)?;
             // Dropping different names can make duplicates that the scan didn't see.
             if (leaf.name.is_empty() || scan.ambiguous) && seen.insert(item.key("", work)?, *index, work)?.is_some() {
@@ -403,7 +637,7 @@ fn scans(expr: &Expression, grant: &Grant, scope: Option<&ScopeSelector>, series
 }
 
 fn instant(expr: &Expression, selected: &[Option<Scan>], series: &[Series],
-           at: u64, stale: u64, work: &mut usize) -> Result<Vector, QueryError> {
+           at: u64, stale: u64, work: &mut usize, mut cache: Option<&mut RangeCache>) -> Result<Vector, QueryError> {
     let mut stack: Vec<Vector> = Vec::new();
     let mut consumed = false;
     for (index, node) in expr.nodes().iter().enumerate() {
@@ -418,7 +652,15 @@ fn instant(expr: &Expression, selected: &[Option<Scan>], series: &[Series],
                         consumed = true;
                     }
                 }
-                read(leaf, function, selected.get(index).and_then(|s| s.as_ref()).ok_or(QueryError::Invalid)?, series, at, stale, work)?
+                let result = if let Some(range_cache) = cache.as_mut() {
+                    let range_cache = &mut **range_cache;
+                    read(leaf, function, selected.get(index).and_then(|s| s.as_ref()).ok_or(QueryError::Invalid)?,
+                        series, index, at, stale, work, Some(range_cache))?
+                } else {
+                    read(leaf, function, selected.get(index).and_then(|s| s.as_ref()).ok_or(QueryError::Invalid)?,
+                        series, index, at, stale, work, None)?
+                };
+                result
             },
             Node::Call(f, keys) => {
                 let input = stack.pop().ok_or(QueryError::Invalid)?;
@@ -440,7 +682,61 @@ pub fn evaluate_instant(expr: &Expression, grant: &Grant, scope: Option<&ScopeSe
     if stale_ms == 0 || stale_ms > MAX_WINDOW_MS { return Err(QueryError::Invalid); }
     let mut work = MAX_WORK;
     let selected = scans(expr, grant, scope, series, &mut work)?;
-    instant(expr, &selected, series, at, stale_ms, &mut work)
+    instant(expr, &selected, series, at, stale_ms, &mut work, None)
+}
+
+fn build_range_cache(expr: &Expression, selected: &[Option<Scan>], series: &[Series]) -> Result<Option<RangeCache>, QueryError> {
+    let mut needed = false;
+    for (index, node) in expr.nodes().iter().enumerate() {
+        let Node::Leaf(leaf) = node else { continue; };
+        let Some(Node::Call(call, _)) = expr.nodes().get(index.saturating_add(1)) else { continue; };
+        if leaf.window.is_none() || !matches!(call, Function::Rate | Function::Increase) { continue; }
+        let Some(scan) = selected.get(index).and_then(|entry| entry.as_ref()) else { continue; };
+        for selected_index in &scan.indices {
+            let item = series.get(*selected_index).ok_or(QueryError::Invalid)?;
+            if item.kinds & HISTOGRAM != 0 { needed = true; }
+        }
+    }
+    if !needed { return Ok(None); }
+    let mut leaves = Vec::new();
+    for (index, node) in expr.nodes().iter().enumerate() {
+        let mut leaf_cache = None;
+        if let Node::Leaf(leaf) = node {
+            let mut function = None;
+            if leaf.window.is_some() {
+                if let Some(Node::Call(call, _)) = expr.nodes().get(index.saturating_add(1)) {
+                    function = Some(*call);
+                }
+            }
+            if leaf.window.is_some() && matches!(function, Some(Function::Rate | Function::Increase)) {
+                if let Some(scan) = selected.get(index).and_then(|entry| entry.as_ref()) {
+                    let mut series_cache = Vec::new();
+                    for selected_index in &scan.indices {
+                        let item = series.get(*selected_index).ok_or(QueryError::Invalid)?;
+                        if item.kinds & HISTOGRAM != 0 {
+                            series_cache.try_push(Some(HistogramWindow {
+                                start: 0,
+                                end: 0,
+                                back_from: 0,
+                                front: Vec::new(),
+                                back_fold: None,
+                                max_buckets: 0,
+                                zero_threshold: 0,
+                                fallback_until: 0,
+                                initialized: false,
+                                valid: true,
+                            })).map_err(|_| QueryError::Allocation)?;
+                        } else {
+                            series_cache.try_push(None).map_err(|_| QueryError::Allocation)?;
+                        }
+                    }
+                    leaf_cache = Some(series_cache);
+                }
+            }
+        }
+        leaves.try_push(leaf_cache).map_err(|_| QueryError::Allocation)?;
+    }
+    Ok(Some(RangeCache { leaves, front_count: 0 }))
 }
 
 /// Prometheus query_range includes the last step when aligned.
@@ -452,13 +748,18 @@ pub fn evaluate_range(expr: &Expression, grant: &Grant, scope: Option<&ScopeSele
     }
     let mut work = MAX_WORK;
     let selected = scans(expr, grant, scope, series, &mut work)?;
+    let mut cache = build_range_cache(expr, &selected, series)?;
     let mut out = Vector::new(false);
     let mut skipped = false;
     let mut usable = false;
     let mut at = start;
     for _ in 0..MAX_OUTPUT {
         // A step without a usable kind fails the query only if every step is like that.
-        match instant(expr, &selected, series, at, stale_ms, &mut work) {
+        let row = match cache.as_mut() {
+            Some(range_cache) => instant(expr, &selected, series, at, stale_ms, &mut work, Some(range_cache)),
+            None => instant(expr, &selected, series, at, stale_ms, &mut work, None),
+        };
+        match row {
             Ok(row) => {
                 usable = usable || !row.samples.is_empty();
                 out.quality = out.quality.union(row.quality);

@@ -59,6 +59,11 @@ pub struct EventView {
     is_shed: bool,
     /// The last of the ring's events that had no room here, so keyframes lack it until the ring lets go of it too.
     cut: Option<u64>,
+    dropped_ms: Option<u64>,
+    drop_seq: u64,
+    seen_drop_seq: u64,
+    drops_seen: Option<u64>,
+    window_ms: u64,
     turn: u64,
     folded: u32,
 }
@@ -117,9 +122,11 @@ impl EventView {
         };
         let mut view = EventView {
             kept: Order::new(seeds.prefix(3, "")), known: Order::new(seeds.prefix(4, "")), counts: None, looked: 0, sent: 0, max_events: config.max_events, now_ms, is_shed: false,
-            cut: None, turn: 0, folded: 0,
+            cut: None, dropped_ms: None, drop_seq: 0, seen_drop_seq: 0, drops_seen: None, window_ms: ring.window_ms(), turn: 0, folded: 0,
         };
         view.recover(ring, plan, seeds)?;
+        view.note_drops(ring, plan);
+        view.seen_drop_seq = view.drop_seq;
         if counts.is_some() { view.sent = view.looked; view.is_shed = false; view.cut = None; }
         view.counts = counts;
         Ok(view)
@@ -233,9 +240,25 @@ impl EventView {
     /// Sets the time for the changes that come next. `advance` has to follow them.
     pub fn start(&mut self, now_ms: u64) { self.now_ms = self.now_ms.max(now_ms); }
 
-    pub fn advance(&mut self, ring: &HotRing) {
+    fn note_drops(&mut self, ring: &HotRing, plan: &AuthorizedPlan) {
+        let drops = ring.stats().events_dropped;
+        if self.drops_seen == Some(drops) { return; }
+        self.drops_seen = Some(drops);
+        let Some(top) = nearest(ring, plan.scope().prefix()) else { return; };
+        let mut at = Some(top);
+        for _ in 0..ring.prefix_count() {
+            let Some(prefix) = at else { break; };
+            if let Some(dropped) = ring.last_event_drop_ms(prefix) { self.dropped_ms = Some(self.dropped_ms.map_or(dropped, |last| last.max(dropped))); }
+            self.drop_seq = self.drop_seq.max(ring.last_event_drop_seq(prefix));
+            if ring.prefix_scope(top) != Some(plan.scope().prefix()) { break; }
+            at = next_below(ring, top, prefix, plan.scope().kind);
+        }
+    }
+
+    pub fn advance(&mut self, ring: &HotRing, plan: &AuthorizedPlan, is_frame_due: bool) {
         let oldest = ring.oldest_event().and_then(|oldest| ring.event_cursor(oldest));
         if oldest.map_or(true, |oldest| self.cut.map_or(true, |cut| oldest > cut)) { self.cut = None; }
+        if is_frame_due { self.note_drops(ring, plan); }
         let Some(counts) = &mut self.counts else { return; };
         for id in 0..counts.table.bound() {
             let seen_ms = counts.seen_ms.get(id as usize).copied().unwrap_or(0);
@@ -263,7 +286,8 @@ impl EventView {
 
     pub fn quality(&self, is_keyframe: bool) -> DataQuality {
         let quality = if self.folded > 0 { DataQuality::OVERFLOW_FOLDED } else { DataQuality::EXACT };
-        if self.is_shed || (is_keyframe && self.cut.is_some()) { quality.union(DataQuality::CARDINALITY_SHED) } else { quality }
+        let event_drop = self.drop_seq > self.seen_drop_seq || (self.counts.is_none() && is_keyframe && self.dropped_ms.map_or(false, |at| at.saturating_add(self.window_ms) > self.now_ms));
+        if self.is_shed || (is_keyframe && self.cut.is_some()) || event_drop { quality.union(DataQuality::CARDINALITY_SHED) } else { quality }
     }
 
     pub fn sizes(&self) -> (u32, u32) {
@@ -299,6 +323,7 @@ impl EventView {
         };
         self.sent = self.looked;
         self.is_shed = false;
+        self.seen_drop_seq = self.drop_seq;
         Ok(bytes)
     }
 }

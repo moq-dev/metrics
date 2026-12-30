@@ -55,31 +55,47 @@ fn copy_event(event: &Event, labels: &Stamped<'_>) -> Result<Event, WireError> {
     Ok(out)
 }
 
+#[derive(Drop)]
+pub enum StagedEvent {
+    Store(StoredEvent),
+    Dropped(crate::prefix::PrefixSlot),
+}
+
+impl StagedEvent {
+    fn node(&self) -> crate::prefix::PrefixSlot {
+        match self { StagedEvent::Store(event) => event.node, StagedEvent::Dropped(node) => *node }
+    }
+}
+
 impl HotRing {
     /// Copies the events of a batch that can be stored, and holds their prefixes, so that nothing is left that can fail.
-    pub(crate) fn stage_events(&mut self, source: &Source, batch: &Batch, summary: &mut CommitSummary) -> Result<Vec<StoredEvent>, BackpressureReason>
+    pub(crate) fn stage_events(&mut self, source: &Source, batch: &Batch, summary: &mut CommitSummary) -> Result<(Vec<StoredEvent>, Vec<crate::prefix::PrefixSlot>), BackpressureReason>
         requires { specs.PermittedEvents source.now.grant source.now.role batch.now.events }
         ensures { specs.ledger.Thins self.old self.new }
         ensures same { specs.story.Same summary.old summary.new }
     {
         let mut staged = Vec::new();
+        let mut dropped = Vec::new();
         if staged.try_reserve_exact(batch.events().len()).is_err() { return Err(BackpressureReason::AllocationFailed); }
+        if dropped.try_reserve_exact(batch.events().len()).is_err() { return Err(BackpressureReason::AllocationFailed); }
         for event in batch.events() {
             match self.stage_event(source, batch.run_id(), event) {
-                Ok(Some(event)) => {
+                Ok(Some(StagedEvent::Store(event))) => {
                     let node = event.node;
                     // The room is reserved, so this can't fail.
                     if staged.try_push(event).is_err() { self.release(node); }
                 }
+                Ok(Some(StagedEvent::Dropped(node))) => { if dropped.try_push(node).is_err() { self.release(node); } }
                 Ok(None) => self.refuse_duplicate(summary),
                 Err(Refusal::Allocation) => {
                     for event in staged { self.release(event.node); }
+                    for node in dropped { self.release(node); }
                     return Err(BackpressureReason::AllocationFailed);
                 }
                 Err(_) => self.refuse_event(summary),
             }
         }
-        Ok(staged)
+        Ok((staged, dropped))
     }
 
     fn refuse_event(&mut self, summary: &mut CommitSummary)
@@ -100,7 +116,7 @@ impl HotRing {
 
     /// Nothing for an event that is here already. An event whose whole scope has no prefix is refused, and never goes to a
     /// shorter one, where others would lose theirs to it.
-    fn stage_event(&mut self, source: &Source, run_id: u128, event: &Event) -> Result<Option<StoredEvent>, Refusal>
+    fn stage_event(&mut self, source: &Source, run_id: u128, event: &Event) -> Result<Option<StagedEvent>, Refusal>
         requires { specs.Permitted source.now.grant source.now.role event.now.scope.text event.now.kind }
         ensures { specs.ledger.Thins self.old self.new }
     {
@@ -119,10 +135,11 @@ impl HotRing {
             };
         }
         match copied {
-            Ok(copied) => Ok(Some(StoredEvent {
+            Ok(copied) => Ok(Some(StagedEvent::Store(StoredEvent {
                 node: reached.node, emitter_id: source.emitter_id, run_id, cursor: 0, seen_ms: self.now_ms, bytes: event_bytes(event, &labels), event: copied,
-            })),
-            Err(refusal) => { self.release(reached.node); Err(refusal) }
+            }))),
+            Err(Refusal::Allocation) => { self.release(reached.node); Err(Refusal::Allocation) }
+            Err(_) => Ok(Some(StagedEvent::Dropped(reached.node))),
         }
     }
 
@@ -140,16 +157,21 @@ impl HotRing {
         false
     }
 
-    pub(crate) fn store_events(&mut self, staged: Vec<StoredEvent>, summary: &mut CommitSummary)
+    pub(crate) fn store_events(&mut self, staged: (Vec<StoredEvent>, Vec<crate::prefix::PrefixSlot>), summary: &mut CommitSummary)
         ensures { specs.ledger.Tidies self.old self.new }
         ensures same { specs.story.Same summary.old summary.new }
     {
-        for event in staged {
+        for event in staged.0 {
             let node = event.node;
-            // One batch can have the same event twice.
-            if self.has_event(event.emitter_id, event.run_id, &event.event) { self.refuse_duplicate(summary); }
-            else if self.append_event(event) { summary.events_stored = summary.events_stored.saturating_add(1); }
-            else { self.refuse_event(summary); }
+                    // One batch can have the same event twice.
+                    if self.has_event(event.emitter_id, event.run_id, &event.event) { self.refuse_duplicate(summary); }
+                    else if self.append_event(event) { summary.events_stored = summary.events_stored.saturating_add(1); }
+                    else { self.refuse_event(summary); self.tables.mark_event_drop(node, self.now_ms, self.stats.events_dropped); }
+            self.release(node);
+        }
+        for node in staged.1 {
+            self.refuse_event(summary);
+            self.tables.mark_event_drop(node, self.now_ms, self.stats.events_dropped);
             self.release(node);
         }
     }

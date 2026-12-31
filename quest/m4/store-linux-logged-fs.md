@@ -4,7 +4,7 @@
 
 Port Linux local segment-log (`NativeLogStore`) and `LocalFs` object-store file operations from `rattle/metrics_store/native_ffi/{disk.rs,object_store.rs}` into `rattle/metrics_store_linux` using confined Rattle `std::fs::logged` and `std::os::linux` syscalls (`calls_named [...]` + `do ... finally` error-preserving cleanup), verified by differential durability and fault-injection equivalence tests against the existing Rust implementation before retiring the Linux Rust file path.
 
-Non-goals: changing `metrics_store`'s pure sans-IO `Engine`, log/flush/checkpoint/block formats, or `DurabilityMode` semantics (`rattle/metrics_store`); porting `HttpObjectStore<T>` / `ObjectTransport` or `zstd` out of `rattle/metrics_store/native_ffi`; removing the cross-platform `LogStore` / `ObjectStore` traits used by `World` (`tests/metrics_store/world.rs`) and `/quest/m2/deterministic-crash-and-ha-simulator.md`; keeping a macOS-only Rust local-filesystem compatibility shim after retiring the Linux Rust file path; or closing Tier-B `std::algebra` PCM reader-lease proofs (`/quest/m4/store-pcm-reader-lease-proofs.md`).
+Non-goals: changing `metrics_store`'s pure sans-IO `Engine`, log/flush/checkpoint/block formats, or `DurabilityMode` semantics (`rattle/metrics_store`); porting `HttpObjectStore<T>` / `ObjectTransport` or `zstd` out of `rattle/metrics_store/native_ffi`; removing the cross-platform `LogStore` / `ObjectStore` traits used by `World` (`tests/metrics_store/world.rs`) and the seeded simulator (`tests/sim`); keeping a macOS-only Rust local-filesystem compatibility shim after retiring the Linux Rust file path; or closing Tier-B `std::algebra` PCM reader-lease proofs (`/quest/m4/store-pcm-reader-lease-proofs.md`).
 
 ## Plan
 
@@ -55,7 +55,6 @@ Decided 2026-12-31 (orchestrator, `/quest-import`):
 
 ## Related
 
-- [Deterministic crash, clock-jump, and HA simulation harness (tests/sim)](/quest/m2/deterministic-crash-and-ha-simulator.md) - continues using the retained `LogStore` and `ObjectStore` traits in `rattle/metrics_store/native_ffi`
 - [Prove metrics_store reader-lease safety with std::algebra PCM tokens](/quest/m4/store-pcm-reader-lease-proofs.md) - sibling `m4` post-integration hardening quest for `metrics_store`
 
 ## Closes

@@ -177,6 +177,21 @@ impl StoreDriver {
         now_ms: u64,
     ) -> Result<Self, DriverError> {
         let (key0, key1) = fresh_seed_words()?;
+        Self::open_with_backend_seed(objects, log, config, cache_budget, now_ms, key0, key1)
+    }
+
+    /// Opens a backend with caller-supplied hash keys. Production callers use
+    /// [`Self::open_with_backend`], while deterministic simulations and replay
+    /// tools can keep the ring and reader hash layout stable across restarts.
+    pub fn open_with_backend_seed(
+        objects: Box<dyn ObjectStore>,
+        log: Box<dyn LogStore>,
+        config: StoreConfig,
+        cache_budget: u64,
+        now_ms: u64,
+        key0: u64,
+        key1: u64,
+    ) -> Result<Self, DriverError> {
         let engine = Engine::new(config, key0, key1, now_ms)?;
         let mut driver = Self {
             engine,

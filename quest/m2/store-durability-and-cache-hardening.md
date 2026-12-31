@@ -28,7 +28,6 @@ Non-goals: porting `NativeLogStore`/`LocalFs` to `std::fs::logged` (tracked by [
 
 ## Related
 
-- [Deterministic crash, clock-jump, and HA simulation harness (tests/sim)](/quest/m2/deterministic-crash-and-ha-simulator.md) - exercises crash recovery, clock jumps, and durability under seeded fault injection
 - [Assemble native x86-64 Linux Rattle server binary and HTTP/JSON API](/quest/m3/native-server-and-http.md) - runs `metrics_store` under real multi-tenant HTTP/MoQ load
 - [Port metrics_store local disk and LocalFs I/O to Rattle std::fs::logged](https://github.com/moq-dev/metrics/issues/94) - inherits the hardened `NativeLogStore`/`LocalFs` durability contract
 

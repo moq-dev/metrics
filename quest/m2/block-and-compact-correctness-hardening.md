@@ -32,7 +32,6 @@ Non-goals: changing the on-disk block magic/version unnecessarily beyond canonic
 ## Related
 
 - [Fix metrics_store clock/admit bugs, O(N) dedup DoS, BlockCache eviction, and native_ffi edges](/quest/m2/store-durability-and-cache-hardening.md) - shares `zstd` FFI guard and consumes `metrics_block`/`metrics_compact`
-- [Deterministic crash, clock-jump, and HA simulation harness (tests/sim)](/quest/m2/deterministic-crash-and-ha-simulator.md) - validates compaction and retention invariants under seeded histories
 
 ## Hosts
 

@@ -13,7 +13,8 @@ use std::fmt::Write;
 
 const MAX_REQUEST_BYTES: usize = 4 << 20;
 const MAX_POINTS: usize = 16 << 10;
-const MAX_DECODED: i64 = 64 << 20;
+const MAX_DECODED: i64 = 640 << 20;
+const MAX_EXPANDED_SAMPLES: usize = 262_144;
 const TIME: u64 = 1_700_000_060_000_000_000;
 const START: u64 = 1_700_000_000_000_000_000;
 
@@ -34,6 +35,8 @@ enum Value {
     Zigzag(i32),
     Int(i64),
     Counts(Vec<u64>),
+    FixedCounts(Vec<u64>),
+    Doubles(Vec<f64>),
 }
 use Value::*;
 
@@ -102,6 +105,23 @@ fn protobuf(node: &Node, style: &mut Style) -> Vec<u8> {
                 let body: Vec<u8> = counts.into_iter().flat_map(varint).collect();
                 out.extend(delimited(number, &body, style));
             }
+            FixedCounts(counts) if style.one_in(3) => {
+                for count in counts {
+                    out.extend([tagged(number, 1), count.to_le_bytes().to_vec()].concat());
+                }
+            }
+            FixedCounts(counts) => {
+                let body: Vec<u8> = counts
+                    .into_iter()
+                    .flat_map(|count| count.to_le_bytes())
+                    .collect();
+                out.extend(delimited(number, &body, style));
+            }
+            Doubles(values) => {
+                for value in values {
+                    scalar(1, value.to_bits().to_le_bytes().to_vec());
+                }
+            }
         }
         if style.one_in(8) {
             // Fields of a later version, one of each wire type.
@@ -169,6 +189,31 @@ fn json(node: &Node, style: &mut Style) -> String {
                     texts.push(format!("{quotes}{count}{quotes}"));
                 }
                 format!("[ {} ]", texts.join(", "))
+            }
+            FixedCounts(counts) => {
+                let mut texts = vec![];
+                for count in counts {
+                    let quotes = if style.one_in(2) { "\"" } else { "" };
+                    texts.push(format!("{quotes}{count}{quotes}"));
+                }
+                format!("[ {} ]", texts.join(", "))
+            }
+            Doubles(values) => {
+                let values: Vec<_> = values
+                    .into_iter()
+                    .map(|value| {
+                        if value.is_nan() {
+                            "\"NaN\"".into()
+                        } else if value.is_infinite() && value.is_sign_positive() {
+                            "\"Infinity\"".into()
+                        } else if value.is_infinite() {
+                            "\"-Infinity\"".into()
+                        } else {
+                            value.to_string()
+                        }
+                    })
+                    .collect();
+                format!("[ {} ]", values.join(", "))
             }
         };
         let space = if style.one_in(4) { " \n\t\r" } else { "" };
@@ -270,6 +315,35 @@ fn exponential(name: &str, temporality: u32, points: Vec<Node>) -> Node {
         (2, "aggregationTemporality", Unsigned(temporality)),
     ]);
     metric(name, 10, "exponentialHistogram", body)
+}
+
+fn explicit(name: &str, temporality: u32, points: Vec<Node>) -> Node {
+    let body = Node(vec![
+        (1, "dataPoints", List(points)),
+        (2, "aggregationTemporality", Unsigned(temporality)),
+    ]);
+    metric(name, 9, "histogram", body)
+}
+
+fn explicit_point(
+    bounds: &[f64],
+    bucket_counts: &[u64],
+    count: u64,
+    sum: Option<f64>,
+    pairs: &[(&str, Value)],
+) -> Node {
+    let mut fields = vec![
+        (9, "attributes", attributes(pairs)),
+        (2, "startTimeUnixNano", Fixed(START)),
+        (3, "timeUnixNano", Fixed(TIME)),
+        (4, "count", Fixed(count)),
+        (6, "bucketCounts", FixedCounts(bucket_counts.to_vec())),
+        (7, "explicitBounds", Doubles(bounds.to_vec())),
+    ];
+    if let Some(sum) = sum {
+        fields.push((5, "sum", Double(sum)));
+    }
+    Node(fields)
 }
 
 fn buckets(offset: i32, counts: &[u64]) -> Value {
@@ -376,11 +450,12 @@ fn dump(result: Result<Export, OtlpError>) -> String {
     };
     let list = |drops| counts(drops).map(|it| it.to_string()).join(",");
     let mut out = format!(
-        "{} {} {} {}",
+        "{} {} {} {} {}",
         export.point_count(),
         list(export.drops()),
         export.bounds_dropped(),
-        export.attributes_omitted()
+        export.attributes_omitted(),
+        export.sums_omitted()
     );
     for index in 0..export.scope_count() {
         let quality = export.scope_quality(index).unwrap().bits();
@@ -591,12 +666,7 @@ fn exporters_of_opentelemetry_are_understood() {
         let export = accepted(decoder(&body, &tenant(), run(), 7));
         let is_js = exporter.starts_with("js");
         let is_delta = exporter.contains("delta");
-        // Only JavaScript was asked for a histogram with explicit bounds, and only Python for a list in its resource.
-        assert_eq!(
-            counts(export.drops()),
-            [0, 0, 0, 0, is_js.into(), 0],
-            "{exporter}"
-        );
+        assert_eq!(counts(export.drops()), [0, 0, 0, 0, 0, 0], "{exporter}");
         assert_eq!(
             export.attributes_omitted(),
             exporter.starts_with("python").into()
@@ -604,7 +674,7 @@ fn exporters_of_opentelemetry_are_understood() {
         assert_eq!(export.bounds_dropped(), 0, "{exporter}");
 
         let rows = rows(&export);
-        assert_eq!(rows.len(), 6, "{exporter}");
+        assert_eq!(rows.len(), if is_js { 24 } else { 6 }, "{exporter}");
         for row in &rows {
             assert_eq!(row.scope, "tenant/app/shop/checkout", "{exporter}");
             assert_eq!(row.label("service.instance.id"), Some("one"));
@@ -900,6 +970,309 @@ fn exponential_histograms_keep_their_buckets() {
             INVALID_VALUE
         );
     }
+}
+
+#[test]
+fn explicit_histograms_expand_to_classic_counters() {
+    let bounds = [-2.0, 0.0, 5.0];
+    let point = explicit_point(
+        &bounds,
+        &[1, 2, 1, 1],
+        5,
+        Some(6.0),
+        &[("route", text("/cart"))],
+    );
+    for (temporality, expected_kind, expected_start) in [
+        (1, "delta float 60000", None),
+        (2, "cumulative float", Some(START / 1_000_000)),
+    ] {
+        let export = decode(&simple(vec![explicit(
+            "latency",
+            temporality,
+            vec![point.clone()],
+        )]));
+        assert_eq!(export.rejected_data_points(), 0);
+        assert_eq!(export.sums_omitted(), 0);
+        let rows = rows(&export);
+        assert_eq!(rows.len(), 6);
+        let bucket = |le: &str| {
+            rows.iter()
+                .find(|row| row.name == "latency_bucket" && row.label("le") == Some(le))
+                .unwrap_or_else(|| panic!("missing bucket {le}"))
+        };
+        for (le, value) in [("-2", 1.0), ("0", 3.0), ("5", 4.0), ("+Inf", 5.0)] {
+            let row = bucket(le);
+            assert_eq!(
+                (row.kind.as_str(), row.start_ms, row.value.clone()),
+                (expected_kind, expected_start, Sample::Float(value))
+            );
+            assert_eq!(row.label("route"), Some("/cart"));
+        }
+        let count = rows.iter().find(|row| row.name == "latency_count").unwrap();
+        let sum = rows.iter().find(|row| row.name == "latency_sum").unwrap();
+        assert_eq!(
+            (count.value.clone(), sum.value.clone()),
+            (Sample::Float(5.0), Sample::Float(6.0))
+        );
+    }
+}
+
+#[test]
+fn explicit_histogram_edges_drop_only_bad_points() {
+    let valid_bounds = [-2.0, 0.0];
+    let valid_counts = [1, 1, 0];
+    let valid = || explicit_point(&valid_bounds, &valid_counts, 2, Some(1.0), &[]);
+
+    let negative = decode(&simple(vec![explicit(
+        "negative",
+        1,
+        vec![explicit_point(
+            &valid_bounds,
+            &valid_counts,
+            2,
+            Some(-1.0),
+            &[],
+        )],
+    )]));
+    assert_eq!(negative.rejected_data_points(), 0);
+    assert_eq!(negative.sums_omitted(), 1);
+    assert_eq!(negative.scope_quality(0).unwrap().bits(), 16);
+    assert_eq!(
+        rows(&negative)
+            .iter()
+            .filter(|row| row.name == "negative_sum")
+            .count(),
+        0
+    );
+    assert_eq!(
+        rows(&negative)
+            .iter()
+            .filter(|row| row.name == "negative_bucket")
+            .count(),
+        3
+    );
+
+    let ended = with(valid(), 10, "flags", Unsigned(1));
+    let export = decode(&simple(vec![explicit("ended", 1, vec![ended.clone()])]));
+    assert_eq!(export.rejected_data_points(), 0);
+    assert_eq!(rows(&export).len(), 5);
+    assert!(rows(&export).iter().all(|row| row.value == Sample::End));
+    let empty_ended = with(
+        with(
+            explicit_point(&[], &[], 0, None, &[]),
+            10,
+            "flags",
+            Unsigned(1),
+        ),
+        2,
+        "startTimeUnixNano",
+        Fixed(START),
+    );
+    let export = decode(&simple(vec![explicit("empty", 1, vec![empty_ended])]));
+    assert_eq!(export.rejected_data_points(), 0);
+    assert_eq!(
+        rows(&export)
+            .iter()
+            .map(|row| row.name.as_str())
+            .collect::<Vec<_>>(),
+        ["empty_count", "empty_sum"]
+    );
+
+    let one_infinity = decode(&simple(vec![explicit(
+        "zero",
+        1,
+        vec![explicit_point(&[], &[0], 0, Some(0.0), &[])],
+    )]));
+    assert_eq!(one_infinity.rejected_data_points(), 0);
+    assert!(
+        rows(&one_infinity)
+            .iter()
+            .any(|row| row.name == "zero_bucket" && row.label("le") == Some("+Inf"))
+    );
+
+    for point in [
+        without(ended.clone(), 2),
+        without(ended.clone(), 6),
+        with(ended.clone(), 5, "sum", Double(f64::NAN)),
+        with(ended.clone(), 4, "count", Fixed(u64::MAX)),
+    ] {
+        let export = decode(&simple(vec![explicit("inconsistent_end", 1, vec![point])]));
+        assert_eq!(export.rejected_data_points(), 0);
+        assert!(rows(&export).iter().all(|row| row.value == Sample::End));
+    }
+
+    let bad = |point| dropped(explicit("bad", 1, vec![point]));
+    assert_eq!(
+        bad(explicit_point(&[1.0], &[1], 1, Some(1.0), &[])),
+        HISTOGRAM
+    );
+    let empty = decode(&simple(vec![explicit(
+        "empty_histogram",
+        1,
+        vec![explicit_point(&[], &[], 0, Some(0.0), &[])],
+    )]));
+    assert_eq!(empty.rejected_data_points(), 0);
+    assert_eq!(
+        bad(explicit_point(&[1.0, 1.0], &[0, 0, 0], 0, Some(0.0), &[])),
+        HISTOGRAM
+    );
+    assert_eq!(
+        bad(explicit_point(&[f64::NAN], &[0, 0], 0, Some(0.0), &[])),
+        HISTOGRAM
+    );
+    assert_eq!(
+        bad(explicit_point(
+            &[1.0],
+            &[u64::MAX, u64::MAX],
+            u64::MAX,
+            Some(0.0),
+            &[]
+        )),
+        HISTOGRAM
+    );
+    assert_eq!(
+        bad(explicit_point(&[1.0], &[1, 0], 1, Some(f64::NAN), &[])),
+        INVALID_VALUE
+    );
+    assert_eq!(
+        bad(explicit_point(
+            &[1.0],
+            &[0, 1],
+            1,
+            Some(1.0),
+            &[("le", text("existing"))]
+        )),
+        METADATA
+    );
+
+    let wide: Vec<_> = (0..161).map(|index| index as f64).collect();
+    let counts = vec![0; 162];
+    assert_eq!(
+        bad(explicit_point(&wide, &counts, 0, Some(0.0), &[])),
+        HISTOGRAM
+    );
+    let name = "x".repeat(250);
+    assert_eq!(dropped(explicit(&name, 1, vec![valid()])), METADATA);
+
+    let keys: Vec<_> = (0..62).map(|index| format!("k{index}")).collect();
+    let labels: Vec<_> = keys.iter().map(|key| (key.as_str(), text("v"))).collect();
+    assert_eq!(
+        bad(explicit_point(&[1.0], &[0, 1], 1, Some(1.0), &labels)),
+        METADATA
+    );
+}
+
+#[test]
+fn explicit_histogram_budgets_are_cumulative_and_keep_siblings() {
+    let bounds: Vec<_> = (0..15).map(|index| index as f64).collect();
+    let counts = vec![0; 16];
+    let point = explicit_point(&bounds, &counts, 0, Some(0.0), &[]);
+    let points = vec![point; (MAX_EXPANDED_SAMPLES as usize / 18) + 2];
+    let export = accepted(decode_json(
+        js(&request(vec![resource_metrics(
+            &[],
+            vec![
+                explicit("wide", 1, points),
+                gauge("sibling", vec![number(Signed(1), &[])]),
+            ],
+        )]))
+        .as_bytes(),
+        &tenant(),
+        run(),
+        7,
+    ));
+    assert!(export.drops().histogram > 0);
+    assert!(rows(&export).iter().any(|row| row.name == "sibling"));
+}
+
+#[test]
+fn explicit_histogram_decoded_budget_drops_points_and_keeps_siblings() {
+    let bounds: Vec<_> = (0..160).map(|index| index as f64).collect();
+    let counts = vec![0; 161];
+    let keys: Vec<_> = (0..3)
+        .map(|index| format!("point-label-{index:02}"))
+        .collect();
+    let resource_keys: Vec<_> = (0..10)
+        .map(|index| format!("resource-label-{index:02}"))
+        .collect();
+    let value = "v".repeat(256);
+    let labels: Vec<_> = keys
+        .iter()
+        .map(|key| (key.as_str(), text(&value)))
+        .collect();
+    let point = explicit_point(&bounds, &counts, 0, Some(0.0), &labels);
+    let resources: Vec<_> = resource_keys
+        .iter()
+        .map(|key| (key.as_str(), text(&value)))
+        .collect();
+    let points = vec![point; 1_000];
+    let trailing = vec![number(Signed(1), &[]); 4_000];
+    let export = accepted(decode_protobuf(
+        &pb(&request(vec![resource_metrics(
+            &resources,
+            vec![explicit("decoded", 1, points), gauge("sibling", trailing)],
+        )])),
+        &tenant(),
+        run(),
+        7,
+    ));
+    assert!(export.drops().histogram > 0);
+    assert_eq!(
+        rows(&export)
+            .iter()
+            .filter(|row| row.name == "sibling")
+            .count(),
+        4_000
+    );
+}
+
+#[test]
+fn explicit_histogram_collector_batch_splits_into_wire_rooms() {
+    let bounds: Vec<_> = (0..15).map(|index| index as f64).collect();
+    let resource = [
+        ("service.name", text("collector")),
+        ("service.instance.id", text("collector-1")),
+        ("telemetry.sdk.name", text("opentelemetry")),
+        ("telemetry.sdk.language", text("rust")),
+        ("telemetry.sdk.version", text("1.0")),
+        ("k8s.namespace.name", text("default")),
+        ("k8s.pod.name", text("collector-1")),
+        ("k8s.container.name", text("collector")),
+        ("k8s.node.name", text("node-1")),
+        ("host.name", text("node-1")),
+        ("cloud.provider", text("azure")),
+        ("cloud.region", text("westus")),
+        ("cloud.platform", text("azure_vm")),
+        ("deployment.environment.name", text("production")),
+    ];
+    let point = explicit_point(
+        &bounds,
+        &[0; 16],
+        0,
+        Some(0.0),
+        &[
+            ("http.request.method", text("GET")),
+            ("http.route", text("/api")),
+            ("http.response.status_code", Int(200)),
+        ],
+    );
+    let points = vec![point; 8_192];
+    let export = accepted(decode_protobuf(
+        &pb(&request(vec![resource_metrics(
+            &resource,
+            vec![explicit("latency", 1, points)],
+        )])),
+        &tenant(),
+        run(),
+        7,
+    ));
+    assert_eq!(export.rejected_data_points(), 0);
+    let samples: usize = batches(&export)
+        .iter()
+        .map(|batch| batch.sample_count() as usize)
+        .sum();
+    assert_eq!(samples, 8_192 * 18);
+    assert!(export.batch_count() >= 144);
 }
 
 #[test]
@@ -1804,12 +2177,7 @@ fn memory_is_bounded_however_much_points_share() {
     };
     let body = request(MAX_POINTS);
     assert!(body.len() < 512 << 10);
-    leaks_nothing(|| {
-        assert!(matches!(
-            decode_protobuf(&body, &tenant(), run(), 7),
-            Err(OtlpError::Limit)
-        ))
-    });
+    leaks_nothing(|| assert!(matches!(decode_protobuf(&body, &tenant(), run(), 7), Ok(_))));
 
     let mut accepted = 0;
     for points in [500, 1000, 1500, 2000] {
@@ -1880,6 +2248,11 @@ fn golden() -> Node {
                 histogram_point(),
                 with(histogram_point(), 13, "max", Double(9.0)),
             ],
+        ),
+        explicit(
+            "classic",
+            1,
+            vec![explicit_point(&[1.0, 2.0], &[0, 1, 0], 1, Some(1.5), &[])],
         ),
     ];
     let own = resource_metrics(

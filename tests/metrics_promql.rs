@@ -3,7 +3,12 @@ mod alloc;
 #[path = "common/fuzz.rs"]
 mod fuzz;
 
+use metrics_otlp::{Principal as OtlpPrincipal, PrincipalRole as OtlpRole, RunId as OtlpRunId};
 use metrics_promql::*;
+use metrics_ring::{
+    Batch, CollectorTime, CounterValue, Grant, HotRing, IngestOutcome, Labels, Limits,
+    LimitsConfig, PrincipalRole, Source, new_seed,
+};
 
 // `DataQuality::TYPE_MISMATCH_SKIPPED` in `metrics_core`.
 const TYPE_MISMATCH_SKIPPED: u8 = 16;
@@ -70,6 +75,71 @@ fn counter_input() -> Input {
     }
     input.add(requests).unwrap();
     input
+}
+
+#[test]
+fn otlp_explicit_histogram_flows_through_ring_into_promql() {
+    let request = br#"{"resourceMetrics":[{"scopeMetrics":[{"scope":{"name":"meter","version":"1"},"metrics":[{"name":"latency","histogram":{"aggregationTemporality":1,"dataPoints":[{"startTimeUnixNano":"1000000000000000","timeUnixNano":"1000000000000000","count":"3","sum":4,"bucketCounts":[1,1,1],"explicitBounds":[1,2]},{"startTimeUnixNano":"1000000000000000","timeUnixNano":"1000005000000000","count":"5","sum":8,"bucketCounts":[2,2,1],"explicitBounds":[1,2]}]}}]}]}]}"#;
+    let principal = OtlpPrincipal::scoped("tenant", OtlpRole::Tenant, "tenant/app").unwrap();
+    let export =
+        metrics_otlp::decode_json(request, &principal, OtlpRunId::new(1).unwrap(), 1).unwrap();
+    assert_eq!(export.rejected_data_points(), 0);
+
+    let limits = Limits::new(LimitsConfig::new(16_000_000, 128, 128, 16)).unwrap();
+    let now = 1_000_000_000u64;
+    let mut ring = HotRing::new(
+        limits,
+        new_seed(0x1020_3040, 0x5060_7080).unwrap(),
+        CollectorTime::new(now + 10_000),
+    )
+    .unwrap();
+    let source = Source::new(1, Grant::root(), PrincipalRole::System, Labels::empty());
+    for index in 0..export.batch_count() {
+        let batch = Batch::decode(&export.encode_batch(index).unwrap()).unwrap();
+        let outcome = ring.ingest(CollectorTime::new(now + 10_000), &source, &batch);
+        assert!(
+            matches!(outcome, IngestOutcome::Committed(_)),
+            "ingest outcome {outcome:?}"
+        );
+    }
+
+    let mut input = Input::new();
+    let mut key = ring.next_series(None);
+    while let Some(series_key) = key {
+        let name = ring.series_name(series_key).unwrap();
+        if name.ends_with("_bucket") {
+            let mut item = series(ring.series_scope(series_key).unwrap(), false, name, 0).unwrap();
+            for label in 0..ring.series_label_count(series_key).unwrap() {
+                item.label(
+                    ring.series_label_key(series_key, label).unwrap(),
+                    ring.series_label_value(series_key, label).unwrap(),
+                )
+                .unwrap();
+            }
+            let mut cumulative = 0.0;
+            for point in 0..ring.series_point_count(series_key).unwrap() {
+                let Some(CounterValue::Float(value)) = ring.point_counter(series_key, point) else {
+                    panic!("bucket is not a float counter");
+                };
+                cumulative += value.get();
+                item.counter(
+                    ring.point_timestamp_ms(series_key, point).unwrap(),
+                    cumulative.to_bits(),
+                    ring.point_start_ms(series_key, point),
+                )
+                .unwrap();
+            }
+            input.add(item).unwrap();
+        }
+        key = ring.next_series(Some(series_key));
+    }
+
+    let query = parse("histogram_quantile(0.99, sum by (le) (rate(latency_bucket[5m])))").unwrap();
+    let result = Access::root()
+        .instant(&query, &input, 1_000_005_000, 300_000)
+        .unwrap();
+    assert_eq!(result.len(), 1);
+    assert_eq!(result.number(0), Some(2.0_f64.to_bits()));
 }
 
 fn classic_input(rows: &[(&str, &str, &str, f64)]) -> Input {

@@ -25,6 +25,8 @@ enum Message {
     Gauge,
     Sum,
     Histogram,
+    Summary,
+    HistogramPoint,
     Number,
     Exponential,
     ExponentialPoint,
@@ -50,6 +52,8 @@ enum Kind {
     Sint32,
     Int64,
     Counts,
+    FixedCounts,
+    Doubles,
 }
 
 #[derive(Copy, Clone, Drop)]
@@ -105,7 +109,7 @@ fn slot(message: Message, key: &[u8]) -> Slot {
             b"sum" => (7, Kind::Message(Message::Sum)),
             b"histogram" => (9, Kind::Message(Message::Histogram)),
             b"exponentialHistogram" => (10, Kind::Message(Message::Exponential)),
-            b"summary" => (11, Kind::Message(Message::Histogram)),
+            b"summary" => (11, Kind::Message(Message::Summary)),
             _ => (0, Kind::Skip),
         },
         Message::Gauge => match key {
@@ -119,7 +123,19 @@ fn slot(message: Message, key: &[u8]) -> Slot {
             _ => (0, Kind::Skip),
         },
         Message::Histogram => match key {
-            b"dataPoints" => (1, Kind::Messages(Message::Opaque)),
+            b"dataPoints" => (1, Kind::Messages(Message::HistogramPoint)),
+            b"aggregationTemporality" => (2, Kind::Uint32),
+            _ => (0, Kind::Skip),
+        },
+        Message::HistogramPoint => match key {
+            b"attributes" => (9, Kind::Messages(Message::KeyValue)),
+            b"startTimeUnixNano" => (2, Kind::Fixed64),
+            b"timeUnixNano" => (3, Kind::Fixed64),
+            b"count" => (4, Kind::Fixed64),
+            b"sum" => (5, Kind::Double),
+            b"bucketCounts" => (6, Kind::FixedCounts),
+            b"explicitBounds" => (7, Kind::Doubles),
+            b"flags" => (10, Kind::Uint32),
             _ => (0, Kind::Skip),
         },
         Message::Number => match key {
@@ -155,6 +171,10 @@ fn slot(message: Message, key: &[u8]) -> Slot {
         Message::Buckets => match key {
             b"offset" => (1, Kind::Sint32),
             b"bucketCounts" => (2, Kind::Counts),
+            _ => (0, Kind::Skip),
+        },
+        Message::Summary => match key {
+            b"dataPoints" => (1, Kind::Messages(Message::Opaque)),
             _ => (0, Kind::Skip),
         },
         Message::Opaque => (0, Kind::Skip),
@@ -371,6 +391,8 @@ impl<'a> Transcoder<'a> {
             Kind::Skip => {}
             Kind::Messages(_) if is_array && !is_element => {}
             Kind::Counts if is_array && !is_element => frame.length_at = Some(self.begin(slot.number)?),
+            Kind::FixedCounts if is_array && !is_element => frame.length_at = Some(self.begin(slot.number)?),
+            Kind::Doubles if is_array && !is_element => {}
             Kind::Message(message) if !is_array => {
                 frame.message = message;
                 // The request itself has no field, so no length either.
@@ -480,6 +502,10 @@ impl<'a> Transcoder<'a> {
                 self.varint(value)
             }
             Kind::Counts if is_element => self.varint(natural(text)?),
+            Kind::FixedCounts if is_element => {
+                self.out.try_extend_from_copies(&natural(text)?.to_le_bytes()).map_err(|_| OtlpError::Allocation)
+            }
+            Kind::Doubles if is_element => self.fixed(number, double(text)?),
             _ => Err(OtlpError::Malformed),
         }
     }

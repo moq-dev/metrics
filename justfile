@@ -40,6 +40,15 @@ test-crate crate test_base mode="":
         rustc --edition=2024 --crate-type=lib --crate-name metrics_otlp "$dep_out/rs/lib.rs" --out-dir "$dep_out/rs"
         extra_externs+=(--extern "metrics_otlp=$dep_out/rs/libmetrics_otlp.rlib")
     fi
+    if [[ "$crate" == metrics_promql ]]; then
+        for dependency in metrics_otlp metrics_ring; do
+            dep_out="$out/deps/$dependency"
+            snek fetch "$dependency"
+            snek rs emit "$dependency" --out "$dep_out/rs"
+            rustc --edition=2024 --crate-type=lib --crate-name "$dependency" "$dep_out/rs/lib.rs" --out-dir "$dep_out/rs"
+            extra_externs+=(--extern "$dependency=$dep_out/rs/lib$dependency.rlib")
+        done
+    fi
     rustc --edition=2024 --test "tests/$base.rs" --extern "$crate=$out/rs/lib$crate.rlib" "${extra_externs[@]}" -o "$out/rs/test"
     rm -f "$out/parity.bin"
     "$out/rs/test"

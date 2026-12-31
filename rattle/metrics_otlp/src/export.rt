@@ -4,11 +4,11 @@ use metrics_core::{DataQuality, Finite, NonNegativeFinite, Scope, valid_text};
 use std::num::MaybeNan;
 use std::num::casts::FloatCast;
 use metrics_wire::{Batch, CounterValue, GaugeValue, Labels, MetricSample, RunId, SampleValue, SeriesKind, WireError};
-use metrics_wire::model::{MAX_BATCH_SAMPLES, MAX_DECODED_BYTES, MAX_DICTIONARY_ENTRIES, MAX_FRAME_BYTES, MAX_NAME_BYTES, MAX_SCOPE_BYTES};
+use metrics_wire::model::{MAX_BATCH_SAMPLES, MAX_DECODED_BYTES, MAX_DICTIONARY_ENTRIES, MAX_FRAME_BYTES, MAX_NAME_BYTES, MAX_SCOPE_BYTES, MAX_LABELS};
 use crate::histogram::Parts;
 use crate::label::{self, Shared, Text};
 use crate::principal::Principal;
-use crate::proto::{Cursor, once};
+use crate::proto::{Cursor, Value, once};
 use crate::report::{Drops, OtlpError, Reason, ScopeReport, Stop, wire_error};
 
 /// The default receive limit of gRPC, which OTLP exporters and the OpenTelemetry Collector stay below.
@@ -18,7 +18,14 @@ pub const MAX_REQUEST_POINTS: u32 = 16 * 1024;
 /// Merging the reports of equal scopes compares each resource with those before.
 pub const MAX_REQUEST_RESOURCES: u32 = 1024;
 /// What all batches decode to, by the wire's own count. A short request can have many points that share long labels.
-pub const MAX_REQUEST_DECODED_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_REQUEST_DECODED_BYTES: usize = 640 * 1024 * 1024;
+/// Explicit histogram expansion leaves room for ordinary points that follow it in the request.
+const MAX_HISTOGRAM_DECODED_BYTES: usize = 512 * 1024 * 1024;
+/// Maximum expanded wire samples from one request. An 8,192-point batch with 15 bounds uses 147,456.
+pub const MAX_EXPANDED_SAMPLES: u32 = 262_144;
+/// Maximum explicit bounds in one OTLP histogram point.
+pub const MAX_EXPLICIT_BOUNDS: usize = 160;
+const MAX_EXPLICIT_BUCKETS: usize = 161;
 
 /// The whole path of a resource's metrics, in place of the base scope with the service below it.
 pub const SCOPE_ATTRIBUTE: &str = "metrics.scope";
@@ -36,6 +43,7 @@ pub struct Export {
     spent: Spent,
     bounds_dropped: u32,
     attributes_omitted: u32,
+    sums_omitted: u32,
 }
 
 /// What a request took of its budgets. No request can have more.
@@ -43,21 +51,28 @@ pub struct Export {
 struct Spent {
     points: u32,
     decoded: usize,
-    ghost valid: { (points ≤ 16384) × (decoded ≤ 67108864) },
+    expanded: u32,
+    ghost valid: { (points ≤ 16384) × (expanded ≤ 262144) × (decoded ≤ 671088640) },
 }
 
 impl Spent {
-    fn new() -> Spent { Spent { points: 0, decoded: 0 } }
+    fn new() -> Spent { Spent { points: 0, expanded: 0, decoded: 0 } }
 
     fn point(self) -> Result<Spent, OtlpError> {
         if self.points >= MAX_REQUEST_POINTS { return Err(OtlpError::Limit); }
-        Ok(Spent { points: self.points + 1, decoded: self.decoded })
+        Ok(Spent { points: self.points + 1, expanded: self.expanded, decoded: self.decoded })
     }
 
     fn decoded(self, bytes: usize) -> Result<Spent, OtlpError> {
         let decoded = self.decoded.saturating_add(bytes);
         if decoded > MAX_REQUEST_DECODED_BYTES { return Err(OtlpError::Limit); }
-        Ok(Spent { points: self.points, decoded })
+        Ok(Spent { points: self.points, expanded: self.expanded, decoded })
+    }
+
+    fn with_expanded(self, count: u32) -> Result<Spent, OtlpError> {
+        let expanded = self.expanded.saturating_add(count);
+        if expanded > MAX_EXPANDED_SAMPLES { return Err(OtlpError::Limit); }
+        Ok(Spent { points: self.points, expanded, decoded: self.decoded })
     }
 }
 
@@ -82,6 +97,8 @@ impl Export {
     pub fn bounds_dropped(&self) -> u32 { self.bounds_dropped }
     /// Attributes of resources and instrumentation scopes that no label can have.
     pub fn attributes_omitted(&self) -> u32 { self.attributes_omitted }
+    /// Histogram sums below zero are omitted because classic counters are non-negative.
+    pub fn sums_omitted(&self) -> u32 { self.sums_omitted }
 
     /// Each scope that a resource named, once and in that order.
     pub fn scope_count(&self) -> u32 { u32::try_from(self.scopes.len()).unwrap_or(u32::MAX) }
@@ -153,7 +170,7 @@ pub fn decode_protobuf(data: &[u8], principal: &Principal, run_id: RunId, first_
 /// Reads the same of `application/json`.
 pub fn decode_json(data: &[u8], principal: &Principal, run_id: RunId, first_batch_id: u64) -> Result<Export, OtlpError> {
     if data.len() > MAX_REQUEST_BYTES { return Err(OtlpError::Limit); }
-    // The most growth is from `{},` to a tag with a length of four bytes.
+    // JSON strings and punctuation can at most double the protobuf-sized request.
     let data = crate::json::transcode(data, MAX_REQUEST_BYTES * 2)?;
     decode(&data, principal, run_id, first_batch_id)
 }
@@ -163,7 +180,7 @@ fn decode(data: &[u8], principal: &Principal, run_id: RunId, first_batch_id: u64
         run_id,
         next_batch: first_batch_id,
         room: Room::new(),
-        export: Export { batches: Vec::new(), scopes: Vec::new(), drops: Drops::none(), spent: Spent::new(), bounds_dropped: 0, attributes_omitted: 0 },
+        export: Export { batches: Vec::new(), scopes: Vec::new(), drops: Drops::none(), spent: Spent::new(), bounds_dropped: 0, attributes_omitted: 0, sums_omitted: 0 },
     };
     let mut context = 0usize;
     let mut resources = 0u32;
@@ -187,6 +204,12 @@ struct Cost {
     entries: usize,
     frame: usize,
     decoded: usize,
+}
+
+#[derive(Drop)]
+struct ExpandedSample {
+    sample: MetricSample,
+    cost: Cost,
 }
 
 impl Cost {
@@ -229,6 +252,25 @@ impl Cost {
             self.decoded = self.decoded.saturating_add(48).saturating_add(runs.saturating_mul(16));
             self.frame = self.frame.saturating_add(64).saturating_add(runs.saturating_mul(15));
         }
+    }
+
+    /// A classic sample with the base labels and an optional generated `le` pair.
+    fn explicit_sample(&mut self, scope: &Scope, name: &str, labels: &Labels, le: Option<&str>) {
+        self.reference(scope.as_str().len());
+        self.reference(name.len());
+        for pair in labels.pairs() {
+            self.reference(pair.key().len());
+            self.reference(pair.value().len());
+        }
+        if let Some(value) = le {
+            self.entry(2);
+            self.entry(value.len());
+            self.reference(2);
+            self.reference(value.len());
+        }
+        let labels = labels.pairs().len().saturating_add(if le.is_some() { 1 } else { 0 });
+        self.decoded = self.decoded.saturating_add(128 + 24 + 24 + 160).saturating_add(labels.saturating_mul(48));
+        self.frame = self.frame.saturating_add(64);
     }
 
     fn add(&mut self, other: Cost) {
@@ -429,6 +471,114 @@ fn temporality(value: Option<u64>, is_monotonic: bool) -> Shape {
 #[derive(Copy, Clone, Drop)]
 enum Number { Integer(i64), Float(u64) }
 
+#[derive(Drop)]
+struct ExplicitData {
+    count: u64,
+    sum: Option<Finite>,
+    bounds: Vec<Finite>,
+    buckets: Vec<u64>,
+}
+
+fn explicit_counts(value: Value, out: &mut Vec<u64>) -> Result<(), Stop> {
+    match value {
+        Value::Fixed64(count) => {
+            if out.len() >= MAX_EXPLICIT_BUCKETS { return Err(Stop::Point(Reason::Histogram)); }
+            out.try_push(count).map_err(|_| Stop::Request(OtlpError::Allocation))?;
+        }
+        value => {
+            let packed = value.bytes().map_err(Stop::Request)?;
+            let mut offset = 0usize;
+            for _ in 0..packed.len() {
+                if offset == packed.len() { break; }
+                if out.len() >= MAX_EXPLICIT_BUCKETS { return Err(Stop::Point(Reason::Histogram)); }
+                let end = offset.checked_add(8).ok_or(Stop::Point(Reason::Histogram))?;
+                let bytes = packed.get(offset..end).ok_or(Stop::Point(Reason::Histogram))?;
+                let mut count = 0u64;
+                for (index, byte) in bytes.iter().enumerate() { count |= (*byte as u64) << ((index % 8) * 8); }
+                out.try_push(count).map_err(|_| Stop::Request(OtlpError::Allocation))?;
+                offset = end;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn explicit_bound(out: &mut Vec<Finite>, bits: u64) -> Result<(), Stop> {
+    if out.len() >= MAX_EXPLICIT_BOUNDS { return Err(Stop::Point(Reason::Histogram)); }
+    let value = Finite::from_bits(bits).ok_or(Stop::Point(Reason::Histogram))?;
+    if let Some(previous) = out.last() {
+        if previous.get() >= value.get() { return Err(Stop::Point(Reason::Histogram)); }
+    }
+    out.try_push(value).map_err(|_| Stop::Request(OtlpError::Allocation))
+}
+
+fn explicit_bounds(value: Value, out: &mut Vec<Finite>) -> Result<(), Stop> {
+    match value {
+        Value::Fixed64(bits) => explicit_bound(out, bits),
+        value => {
+            let packed = value.bytes().map_err(Stop::Request)?;
+            let mut offset = 0usize;
+            for _ in 0..packed.len() {
+                if offset == packed.len() { break; }
+                let end = offset.checked_add(8).ok_or(Stop::Point(Reason::Histogram))?;
+                let bytes = packed.get(offset..end).ok_or(Stop::Point(Reason::Histogram))?;
+                let mut bits = 0u64;
+                for (index, byte) in bytes.iter().enumerate() { bits |= (*byte as u64) << ((index % 8) * 8); }
+                explicit_bound(out, bits)?;
+                offset = end;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn explicit_bounds_only(data: &[u8]) -> Result<Vec<Finite>, Stop> {
+    let mut bounds = Vec::new();
+    let mut cursor = Cursor::new(data);
+    for _ in 0..data.len() {
+        let Some(field) = cursor.next().map_err(Stop::Request)? else { break; };
+        if field.number == 7 { explicit_bounds(field.value, &mut bounds)?; }
+    }
+    Ok(bounds)
+}
+
+fn explicit_data(data: &[u8]) -> Result<ExplicitData, Stop> {
+    let mut count: Option<u64> = None;
+    let mut sum: Option<Finite> = None;
+    let mut bounds: Vec<Finite> = Vec::new();
+    let mut buckets: Vec<u64> = Vec::new();
+    let mut cursor = Cursor::new(data);
+    for _ in 0..data.len() {
+        let Some(field) = cursor.next().map_err(Stop::Request)? else { break; };
+        match field.number {
+            4 => once(&mut count, field.value.fixed().map_err(Stop::Request)?).map_err(Stop::Request)?,
+            5 => {
+                let bits = field.value.fixed().map_err(Stop::Request)?;
+                let value = Finite::from_bits(bits).ok_or(Stop::Point(Reason::InvalidValue))?;
+                once(&mut sum, value).map_err(Stop::Request)?;
+            }
+            6 => explicit_counts(field.value, &mut buckets)?,
+            7 => explicit_bounds(field.value, &mut bounds)?,
+            _ => {}
+        }
+    }
+    let count = count.unwrap_or(0);
+    if bounds.is_empty() {
+        if buckets.len() > 1 { return Err(Stop::Point(Reason::Histogram)); }
+    } else {
+        let expected = bounds.len().checked_add(1).ok_or(Stop::Point(Reason::Histogram))?;
+        if buckets.len() != expected { return Err(Stop::Point(Reason::Histogram)); }
+    }
+    if !buckets.is_empty() {
+        let mut total = 0u64;
+        for bucket in &buckets {
+            total = total.checked_add(*bucket).ok_or(Stop::Point(Reason::Histogram))?;
+        }
+        if total != count { return Err(Stop::Point(Reason::Histogram)); }
+    }
+    Ok(ExplicitData { count, sum, bounds, buckets })
+}
+
 #[derive(Copy, Clone, Drop)]
 struct Point<'a> {
     start: Option<u64>,
@@ -447,7 +597,7 @@ struct Clock {
 }
 
 impl<'a> Point<'a> {
-    fn read(data: &'a [u8], is_histogram: bool) -> Result<Point<'a>, OtlpError> {
+    fn read(data: &'a [u8], is_histogram: bool, is_explicit: bool) -> Result<Point<'a>, OtlpError> {
         let mut point = Point { start: None, time: None, flags: None, number: None, histogram: None };
         let mut parts = Parts::new();
         let flags = if is_histogram { 10 } else { 8 };
@@ -461,11 +611,11 @@ impl<'a> Point<'a> {
                 4 if !is_histogram => once(&mut point.number, Number::Float(value.fixed()?))?,
                 6 if !is_histogram => once(&mut point.number, Number::Integer(value.fixed()?.cast_signed()))?,
                 number if number == flags => once(&mut point.flags, value.varint()?)?,
-                number if is_histogram => parts.take(number, value)?,
+                number if is_histogram && !is_explicit => parts.take(number, value)?,
                 _ => {}
             }
         }
-        if is_histogram { point.histogram = Some(parts); }
+        if is_histogram && !is_explicit { point.histogram = Some(parts); }
         Ok(point)
     }
 
@@ -643,7 +793,8 @@ impl Builder {
         let name = name.unwrap_or("");
         if !principal.allows_name(context.scope, name) { return Err(OtlpError::Unauthorized); }
         let Some((number, body)) = body else { return Ok(()); };
-        let is_histogram = number == 10;
+        let is_explicit = number == 9;
+        let is_histogram = number == 10 || is_explicit;
         let mut order = None;
         let mut is_monotonic = None;
         // The points come first in the encoding, and what they mean after.
@@ -651,7 +802,7 @@ impl Builder {
         for _ in 0..body.len() {
             let Some(field) = cursor.next()? else { break; };
             match field.number {
-                2 if number == 7 || is_histogram => once(&mut order, field.value.varint()?)?,
+                2 if number == 7 || is_histogram || is_explicit => once(&mut order, field.value.varint()?)?,
                 3 if number == 7 => once(&mut is_monotonic, field.value.varint()?)?,
                 _ => {}
             }
@@ -660,7 +811,7 @@ impl Builder {
             _ if !valid_text(name, MAX_NAME_BYTES) => Shape::Dropped(Reason::Metadata),
             5 => Shape::Gauge,
             7 => temporality(order, is_monotonic.unwrap_or(0) != 0),
-            10 => temporality(order, true),
+            9 | 10 => temporality(order, true),
             _ => Shape::Dropped(Reason::Kind),
         };
         let mut cursor = Cursor::new(body);
@@ -671,7 +822,7 @@ impl Builder {
             self.export.spent = self.export.spent.point()?;
             let result = match shape {
                 Shape::Dropped(reason) => Err(Stop::Point(reason)),
-                _ => self.point(point, is_histogram, name, shape, context),
+                _ => self.point(point, is_histogram, is_explicit, name, shape, context),
             };
             match result {
                 Ok(()) => {}
@@ -687,8 +838,194 @@ impl Builder {
         Ok(())
     }
 
-    fn point(&mut self, data: &[u8], is_histogram: bool, name: &str, shape: Shape, context: &Context) -> Result<(), Stop> {
-        let point = Point::read(data, is_histogram)?;
+    fn explicit_labels(&self, data: &[u8], context: &Context, cost: &mut Cost) -> Result<Labels, Stop> {
+        let mut labels = point_labels(data, 9, context, cost)?;
+        if labels.pairs().len() >= MAX_LABELS { return Err(Stop::Point(Reason::Metadata)); }
+        Ok(labels)
+    }
+
+    fn copied_labels(base: &Labels, le: Option<&str>) -> Result<Labels, Stop> {
+        if le.is_some() && base.pairs().iter().any(|pair| pair.key() == "le") { return Err(Stop::Point(Reason::Metadata)); }
+        let mut labels = Labels::empty();
+        for pair in base.pairs() {
+            if !label::insert(&mut labels, pair.key(), pair.value())? { return Err(Stop::Point(Reason::Metadata)); }
+        }
+        if let Some(value) = le {
+            if !label::insert(&mut labels, "le", value)? { return Err(Stop::Point(Reason::Metadata)); }
+        }
+        Ok(labels)
+    }
+
+    fn explicit_name(name: &str, suffix: &str) -> Result<String, Stop> {
+        let mut out = String::new();
+        label::push(&mut out, name).map_err(Stop::Request)?;
+        label::push(&mut out, suffix).map_err(Stop::Request)?;
+        if !valid_text(out.as_str(), MAX_NAME_BYTES) { return Err(Stop::Point(Reason::Metadata)); }
+        Ok(out)
+    }
+
+    fn explicit_sample(&self, context: &Context, base: &Labels, base_cost: Cost, name: &str, kind: SeriesKind, start_ms: Option<u64>, time_ms: u64, value: SampleValue, le: Option<&str>) -> Result<ExpandedSample, Stop> {
+        let mut cost = base_cost;
+        cost.entry(name.len());
+        let labels = Self::copied_labels(base, le)?;
+        cost.explicit_sample(context.scope, name, base, le);
+        let sample = MetricSample::new_typed(time_ms, context.scope.as_str(), name, labels, kind, start_ms, value).map_err(wire_error).map_err(Stop::Request)?;
+        Ok(ExpandedSample { sample, cost })
+    }
+
+    fn explicit_cost(context: &Context, base: &Labels, base_cost: Cost, name: &str, le: Option<&str>) -> Cost {
+        let mut cost = base_cost;
+        cost.entry(name.len());
+        cost.explicit_sample(context.scope, name, base, le);
+        cost
+    }
+
+    fn ensure_expanded(&self, count: usize) -> Result<(), Stop> {
+        let count = u32::try_from(count).map_err(|_| Stop::Point(Reason::Histogram))?;
+        if self.export.spent.expanded.saturating_add(count) > MAX_EXPANDED_SAMPLES { return Err(Stop::Point(Reason::Histogram)); }
+        Ok(())
+    }
+
+    fn explicit_point(&mut self, data: &[u8], point: Point, name: &str, shape: Shape, context: &Context) -> Result<(), Stop> {
+        let end = point.flags.unwrap_or(0) & NO_RECORDED_VALUE != 0;
+        if end {
+            let bounds = explicit_bounds_only(data)?;
+            let count = bounds.len().saturating_add(if bounds.is_empty() { 0 } else { 1 }).saturating_add(2);
+            self.ensure_expanded(count)?;
+            let mut base_cost = Cost::new();
+            let base = self.explicit_labels(data, context, &mut base_cost)?;
+            let bucket_name = Self::explicit_name(name, "_bucket")?;
+            let count_name = Self::explicit_name(name, "_count")?;
+            let sum_name = Self::explicit_name(name, "_sum")?;
+            let time_ms = point.time_ms()?;
+            let mut les: Vec<String> = Vec::new();
+            for bound in &bounds {
+                let mut text = String::new();
+                label::push_float(&mut text, bound.bits()).map_err(Stop::Request)?;
+                les.try_push(text).map_err(|_| Stop::Request(OtlpError::Allocation))?;
+            }
+            let mut costs: Vec<Cost> = Vec::new();
+            for text in &les { costs.try_push(Self::explicit_cost(context, &base, base_cost, bucket_name.as_str(), Some(text.as_str()))).map_err(|_| Stop::Request(OtlpError::Allocation))?; }
+            if !bounds.is_empty() { costs.try_push(Self::explicit_cost(context, &base, base_cost, bucket_name.as_str(), Some("+Inf"))).map_err(|_| Stop::Request(OtlpError::Allocation))?; }
+            costs.try_push(Self::explicit_cost(context, &base, base_cost, count_name.as_str(), None)).map_err(|_| Stop::Request(OtlpError::Allocation))?;
+            costs.try_push(Self::explicit_cost(context, &base, base_cost, sum_name.as_str(), None)).map_err(|_| Stop::Request(OtlpError::Allocation))?;
+            self.ensure_costs(&costs, context)?;
+            let mut samples: Vec<ExpandedSample> = Vec::new();
+            for text in &les {
+                samples.try_push(self.explicit_sample(context, &base, base_cost, bucket_name.as_str(), SeriesKind::UntypedEndOfSeries, None, time_ms, SampleValue::EndOfSeries, Some(text.as_str()))?).map_err(|_| Stop::Request(OtlpError::Allocation))?;
+            }
+            if !bounds.is_empty() {
+                samples.try_push(self.explicit_sample(context, &base, base_cost, bucket_name.as_str(), SeriesKind::UntypedEndOfSeries, None, time_ms, SampleValue::EndOfSeries, Some("+Inf"))?).map_err(|_| Stop::Request(OtlpError::Allocation))?;
+            }
+            samples.try_push(self.explicit_sample(context, &base, base_cost, count_name.as_str(), SeriesKind::UntypedEndOfSeries, None, time_ms, SampleValue::EndOfSeries, None)?).map_err(|_| Stop::Request(OtlpError::Allocation))?;
+            samples.try_push(self.explicit_sample(context, &base, base_cost, sum_name.as_str(), SeriesKind::UntypedEndOfSeries, None, time_ms, SampleValue::EndOfSeries, None)?).map_err(|_| Stop::Request(OtlpError::Allocation))?;
+            return self.push_many(samples, context);
+        }
+        let explicit = explicit_data(data)?;
+        let clock = point.clock(shape)?;
+        let is_delta = shape == Shape::Delta;
+        let kind = if is_delta { SeriesKind::DeltaCounterFloat { window_ms: clock.window_ms } } else { SeriesKind::CumulativeCounterFloat };
+        let bucket_name = Self::explicit_name(name, "_bucket")?;
+        let count_name = Self::explicit_name(name, "_count")?;
+        let sum_name = Self::explicit_name(name, "_sum")?;
+        let mut omit_sum = false;
+        if let Some(sum) = explicit.sum {
+            if sum.get() < MaybeNan::new(0.0) { omit_sum = true; }
+        }
+        let sample_count = explicit.bounds.len().saturating_add(if explicit.bounds.is_empty() { if explicit.buckets.is_empty() { 0 } else { 1 } } else { 1 }).saturating_add(1).saturating_add(if omit_sum { 0 } else if explicit.sum.is_some() { 1 } else { 0 });
+        self.ensure_expanded(sample_count)?;
+        let mut base_cost = Cost::new();
+        let base = self.explicit_labels(data, context, &mut base_cost)?;
+        let mut les: Vec<String> = Vec::new();
+        for bound in &explicit.bounds {
+            let mut text = String::new();
+            label::push_float(&mut text, bound.bits()).map_err(Stop::Request)?;
+            les.try_push(text).map_err(|_| Stop::Request(OtlpError::Allocation))?;
+        }
+        let mut costs: Vec<Cost> = Vec::new();
+        for text in &les { costs.try_push(Self::explicit_cost(context, &base, base_cost, bucket_name.as_str(), Some(text.as_str()))).map_err(|_| Stop::Request(OtlpError::Allocation))?; }
+        if !explicit.bounds.is_empty() || !explicit.buckets.is_empty() { costs.try_push(Self::explicit_cost(context, &base, base_cost, bucket_name.as_str(), Some("+Inf"))).map_err(|_| Stop::Request(OtlpError::Allocation))?; }
+        costs.try_push(Self::explicit_cost(context, &base, base_cost, count_name.as_str(), None)).map_err(|_| Stop::Request(OtlpError::Allocation))?;
+        if explicit.sum.is_some() && !omit_sum { costs.try_push(Self::explicit_cost(context, &base, base_cost, sum_name.as_str(), None)).map_err(|_| Stop::Request(OtlpError::Allocation))?; }
+        self.ensure_costs(&costs, context)?;
+        let mut samples: Vec<ExpandedSample> = Vec::new();
+        let count_value: MaybeNan<f64> = explicit.count.cast();
+        let count_value = NonNegativeFinite::new(count_value).ok_or(Stop::Point(Reason::InvalidValue))?;
+        let mut cumulative = 0u64;
+        for (index, bound) in explicit.bounds.iter().enumerate() {
+            cumulative = cumulative.checked_add(*explicit.buckets.get(index).ok_or(Stop::Point(Reason::Histogram))?).ok_or(Stop::Point(Reason::Histogram))?;
+            let value: MaybeNan<f64> = cumulative.cast();
+            let value = NonNegativeFinite::new(value).ok_or(Stop::Point(Reason::InvalidValue))?;
+            let text = les.get(index).ok_or(Stop::Point(Reason::Histogram))?;
+            samples.try_push(self.explicit_sample(context, &base, base_cost, bucket_name.as_str(), kind, clock.start_ms, clock.time_ms, SampleValue::Counter(CounterValue::Float(value)), Some(text.as_str()))?).map_err(|_| Stop::Request(OtlpError::Allocation))?;
+        }
+        if !explicit.bounds.is_empty() || !explicit.buckets.is_empty() {
+            samples.try_push(self.explicit_sample(context, &base, base_cost, bucket_name.as_str(), kind, clock.start_ms, clock.time_ms, SampleValue::Counter(CounterValue::Float(count_value)), Some("+Inf"))?).map_err(|_| Stop::Request(OtlpError::Allocation))?;
+        }
+        samples.try_push(self.explicit_sample(context, &base, base_cost, count_name.as_str(), kind, clock.start_ms, clock.time_ms, SampleValue::Counter(CounterValue::Float(count_value)), None)?).map_err(|_| Stop::Request(OtlpError::Allocation))?;
+        if let Some(sum) = explicit.sum {
+            if sum.get() >= MaybeNan::new(0.0) {
+                let value = NonNegativeFinite::from_bits(sum.bits()).ok_or(Stop::Point(Reason::InvalidValue))?;
+                samples.try_push(self.explicit_sample(context, &base, base_cost, sum_name.as_str(), kind, clock.start_ms, clock.time_ms, SampleValue::Counter(CounterValue::Float(value)), None)?).map_err(|_| Stop::Request(OtlpError::Allocation))?;
+            } else {
+                omit_sum = true;
+            }
+        }
+        self.push_many(samples, context)?;
+        if omit_sum {
+            self.export.sums_omitted = self.export.sums_omitted.saturating_add(1);
+            let report = self.export.scopes.get_mut(context.report).ok_or(Stop::Point(Reason::Metadata))?;
+            report.quality = report.quality.union(DataQuality::TYPE_MISMATCH_SKIPPED);
+        }
+        Ok(())
+    }
+
+    fn ensure_costs(&self, costs: &[Cost], context: &Context) -> Result<(), Stop> {
+        let mut room = self.room;
+        let mut decoded = self.export.spent.decoded;
+        let mut has_batch = !self.export.batches.is_empty();
+        for cost in costs {
+            let more = if has_batch { room.with(context, *cost) } else { None };
+            let (next, before) = match more {
+                Some(next) => (next, room.decoded),
+                None => (Room::new().with(context, *cost).ok_or(Stop::Point(Reason::Histogram))?, 0),
+            };
+            decoded = decoded.saturating_add(next.decoded.saturating_sub(before));
+            if decoded > MAX_HISTOGRAM_DECODED_BYTES { return Err(Stop::Point(Reason::Histogram)); }
+            room = next;
+            has_batch = true;
+        }
+        Ok(())
+    }
+
+    fn push_many(&mut self, samples: Vec<ExpandedSample>, context: &Context) -> Result<(), Stop> {
+        let count = u32::try_from(samples.len()).map_err(|_| Stop::Point(Reason::Histogram))?;
+        let expanded = self.export.spent.expanded.saturating_add(count);
+        if expanded > MAX_EXPANDED_SAMPLES { return Err(Stop::Point(Reason::Histogram)); }
+        let mut room = self.room;
+        let mut decoded = self.export.spent.decoded;
+        let mut has_batch = !self.export.batches.is_empty();
+        for expanded_sample in &samples {
+            let more = if has_batch { room.with(context, expanded_sample.cost) } else { None };
+            let (next, before) = match more {
+                Some(next) => (next, room.decoded),
+                None => (Room::new().with(context, expanded_sample.cost).ok_or(Stop::Point(Reason::Histogram))?, 0),
+            };
+            decoded = decoded.saturating_add(next.decoded.saturating_sub(before));
+            if decoded > MAX_HISTOGRAM_DECODED_BYTES { return Err(Stop::Point(Reason::Histogram)); }
+            room = next;
+            has_batch = true;
+        }
+        for expanded_sample in samples {
+            self.push(expanded_sample.sample, context, expanded_sample.cost).map_err(Stop::Request)?;
+        }
+        self.export.spent = self.export.spent.with_expanded(count).map_err(Stop::Request)?;
+        Ok(())
+    }
+
+    fn point(&mut self, data: &[u8], is_histogram: bool, is_explicit: bool, name: &str, shape: Shape, context: &Context) -> Result<(), Stop> {
+        let point = Point::read(data, is_histogram, is_explicit)?;
+        if is_explicit { return self.explicit_point(data, point, name, shape, context); }
         let mut is_corrected = false;
         let (time_ms, start_ms, kind, value) = if point.flags.unwrap_or(0) & NO_RECORDED_VALUE != 0 {
             (point.time_ms()?, None, SeriesKind::UntypedEndOfSeries, SampleValue::EndOfSeries)

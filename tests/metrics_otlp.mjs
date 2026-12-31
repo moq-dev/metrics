@@ -29,7 +29,7 @@ function dump(result) {
 	return attempt("metrics_otlp_export_Export", result, (it) => {
 		const { Export } = own;
 		const drops = counts(Export.drops(it));
-		const lines = [`${Export.point_count(it)} ${drops} ${Export.bounds_dropped(it)} ${Export.attributes_omitted(it)}`];
+		const lines = [`${Export.point_count(it)} ${drops} ${Export.bounds_dropped(it)} ${Export.attributes_omitted(it)} ${Export.sums_omitted(it)}`];
 		for (let index = 0; index < Export.scope_count(it); index++) {
 			const quality = core.DataQuality.bits(option("metrics_core_quality_DataQuality", Export.scope_quality(it, index)));
 			const lost = counts(option("metrics_otlp_report_Drops", Export.scope_drops(it, index)));
@@ -68,7 +68,7 @@ const gauge = (name, scope) => ({
 
 api.arena(() => {
 	const tenant = principal("tenant", "Tenant", "tenant/app");
-	assert.match(json(gauge("load"), tenant), /^1 0,0,0,0,0,0 0 0\ntenant\/app 0 0,0,0,0,0,0\n4d573031/);
+	assert.match(json(gauge("load"), tenant), /^1 0,0,0,0,0,0 0 0 0\ntenant\/app 0 0,0,0,0,0,0\n4d573031/);
 	assert.match(json(gauge("load", "tenant/other"), tenant), /\ntenant\/other 0 /);
 	assert.equal(json(gauge("load", "other"), tenant), "Unauthorized");
 	assert.equal(json(gauge("load", "tenant/../other"), tenant), "InvalidScope");
@@ -78,6 +78,21 @@ api.arena(() => {
 	assert.equal(principal("tenant", "Tenant", "other"), "Unauthorized");
 	assert.equal(json([], tenant), "Malformed");
 	assert.equal(dump(own.decode_protobuf(api.copy(new Uint8Array(4 * 1024 * 1024 + 1)), tenant, runId(), 7n)), "Limit");
+	const explicit = {
+		resourceMetrics: [{
+			scopeMetrics: [{
+				scope: { name: "meter", version: "1" },
+				metrics: [{ name: "latency", histogram: { aggregationTemporality: 1, dataPoints: [{
+					startTimeUnixNano: "1000000000000000", timeUnixNano: "1000005000000000", count: "3",
+					bucketCounts: [1, 1, 1], explicitBounds: [1, 2], sum: -1,
+				}] } }],
+			}],
+		}],
+	};
+	const decoded = attempt("metrics_otlp_export_Export", own.decode_json(lend(JSON.stringify(explicit)), tenant, runId(), 7n), (it) => it);
+	assert.equal(own.Export.rejected_data_points(decoded), 0n);
+	assert.equal(own.Export.sums_omitted(decoded), 1);
+	assert.equal(own.Export.batch_count(decoded), 1);
 });
 
 for (const line of readFileSync(new URL("../rattle/metrics_otlp/mir/cases.txt", import.meta.url), "utf8").trim().split("\n")) {

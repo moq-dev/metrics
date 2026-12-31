@@ -1,0 +1,90 @@
+//! What a reader gets: the points and events of a span of cursors, and how far it is by now.
+
+use metrics_block::{Event, OverflowClass, Resolution, Series, SeriesKind};
+use metrics_core::{DataQuality, Finite};
+use metrics_query::QueryError;
+use metrics_sketch::ExpHistogram;
+use crate::ask::of_block;
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct RangeMeta {
+    /// 0 for history, and one more for each frame after it.
+    pub sequence: u64,
+    /// The coarsest tier that something in the frame is from.
+    pub resolution: Resolution,
+    /// One past the last time that the stream has had so far. It never falls, though later frames may have earlier times.
+    pub handoff_ms: u64,
+    /// The frame has the cursors of the ring after this one and up to `until`. History has all from before too.
+    pub after: u64,
+    pub until: u64,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct RangePoint { pub ts_ms: u64, pub start_ms: Option<u64>, pub reset_count: u64 }
+
+/// One answer. Its series aren't aggregated: a counter or histogram has its increases, and a gauge its samples, or the
+/// last one of each bucket that was rolled up. Bindings read its lists in place, since taking them apart would allocate
+/// and couldn't fail.
+#[derive(Drop)]
+pub struct RangeFrame { meta: RangeMeta, series: Vec<Series>, events: Vec<Event>, quality: Vec<(String, DataQuality)> }
+
+fn length(count: usize) -> u32 { u32::try_from(count).unwrap_or(u32::MAX) }
+
+impl RangeFrame {
+    pub(crate) fn new(meta: RangeMeta, series: Vec<Series>, events: Vec<Event>, quality: Vec<(String, DataQuality)>) -> RangeFrame { RangeFrame { meta, series, events, quality } }
+
+    pub fn meta(&self) -> RangeMeta { self.meta }
+    pub fn series(&self) -> &[Series] { &self.series }
+    pub fn events(&self) -> &[Event] { &self.events }
+    /// What may be wrong or missing, each at its own scope. The empty one is the root.
+    pub fn quality(&self) -> &[(String, DataQuality)] { &self.quality }
+
+    fn one(&self, series: u32) -> Option<&Series> { self.series.get(series as usize) }
+    pub fn series_count(&self) -> u32 { length(self.series.len()) }
+    /// Empty for the root, which only overflow is of.
+    pub fn series_scope(&self, series: u32) -> Option<&str> { Some(self.one(series)?.scope.as_ref().map_or("", |scope| scope.as_str())) }
+    pub fn series_class(&self, series: u32) -> Option<OverflowClass> { Some(self.one(series)?.class) }
+    pub fn series_metric(&self, series: u32) -> Option<&str> { Some(self.one(series)?.metric.as_str()) }
+    pub fn series_kind(&self, series: u32) -> Option<SeriesKind> { Some(self.one(series)?.chunk.kind()) }
+    pub fn series_label_count(&self, series: u32) -> Option<u32> { Some(length(self.one(series)?.labels.len())) }
+    pub fn series_label_key(&self, series: u32, label: u32) -> Option<&str> { Some(self.one(series)?.labels.get(label as usize)?.key.as_str()) }
+    /// Only a placeholder if the value was folded.
+    pub fn series_label_value(&self, series: u32, label: u32) -> Option<&str> { Some(self.one(series)?.labels.get(label as usize)?.value.as_str()) }
+    pub fn series_label_folded(&self, series: u32, label: u32) -> Option<bool> { Some(self.one(series)?.labels.get(label as usize)?.is_folded) }
+
+    pub fn point_count(&self, series: u32) -> Option<u32> { Some(length(self.one(series)?.chunk.timestamps().len())) }
+    pub fn point(&self, series: u32, point: u32) -> Option<RangePoint> {
+        let chunk = &self.one(series)?.chunk;
+        let at = point as usize;
+        Some(RangePoint { ts_ms: *chunk.timestamps().get(at)?, start_ms: chunk.start_ms(at), reset_count: chunk.reset_count(at)? })
+    }
+    /// The increase of an integer counter, or a count of events.
+    pub fn point_integer(&self, series: u32, point: u32) -> Option<u64> { self.one(series)?.chunk.integer(point as usize) }
+    pub fn point_signed(&self, series: u32, point: u32) -> Option<i64> { self.one(series)?.chunk.signed(point as usize) }
+    pub fn point_real(&self, series: u32, point: u32) -> Option<Finite> { self.one(series)?.chunk.real(point as usize) }
+    pub fn point_histogram(&self, series: u32, point: u32) -> Result<Option<ExpHistogram>, QueryError> {
+        match self.one(series) { Some(series) => series.chunk.histogram(point as usize).map_err(of_block), None => Ok(None) }
+    }
+    pub fn end_count(&self, series: u32) -> Option<u32> { Some(length(self.one(series)?.chunk.ends().len())) }
+    /// When the series ended.
+    pub fn end_ms(&self, series: u32, end: u32) -> Option<u64> { self.one(series)?.chunk.ends().get(end as usize).copied() }
+
+    fn event(&self, event: u32) -> Option<&Event> { self.events.get(event as usize) }
+    pub fn event_count(&self) -> u32 { length(self.events.len()) }
+    pub fn event_scope(&self, event: u32) -> Option<&str> { Some(self.event(event)?.scope.as_str()) }
+    pub fn event_kind(&self, event: u32) -> Option<&str> { Some(self.event(event)?.kind.as_str()) }
+    pub fn event_ts_ms(&self, event: u32) -> Option<u64> { Some(self.event(event)?.ts_ms) }
+    pub fn event_emitter_id(&self, event: u32) -> Option<u64> { Some(self.event(event)?.emitter) }
+    pub fn event_run_id(&self, event: u32) -> Option<u128> { Some(self.event(event)?.run) }
+    pub fn event_seq(&self, event: u32) -> Option<u64> { Some(self.event(event)?.seq) }
+    pub fn event_label_count(&self, event: u32) -> Option<u32> { Some(length(self.event(event)?.labels.len())) }
+    pub fn event_label_key(&self, event: u32, label: u32) -> Option<&str> { Some(self.event(event)?.labels.get(label as usize)?.key.as_str()) }
+    pub fn event_label_value(&self, event: u32, label: u32) -> Option<&str> { Some(self.event(event)?.labels.get(label as usize)?.value.as_str()) }
+    pub fn event_field_count(&self, event: u32) -> Option<u32> { Some(length(self.event(event)?.fields.len())) }
+    pub fn event_field_key(&self, event: u32, field: u32) -> Option<&str> { Some(self.event(event)?.fields.get(field as usize)?.0.as_str()) }
+    pub fn event_field_value(&self, event: u32, field: u32) -> Option<&str> { Some(self.event(event)?.fields.get(field as usize)?.1.as_str()) }
+
+    pub fn quality_count(&self) -> u32 { length(self.quality.len()) }
+    pub fn quality_scope(&self, at: u32) -> Option<&str> { Some(self.quality.get(at as usize)?.0.as_str()) }
+    pub fn quality_at(&self, at: u32) -> Option<DataQuality> { Some(self.quality.get(at as usize)?.1) }
+}

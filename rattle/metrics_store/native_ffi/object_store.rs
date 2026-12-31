@@ -96,6 +96,14 @@ fn canonical_prefix(prefix: &str) -> Result<String, ObjectStoreError> {
     Ok(format!("{trimmed}/"))
 }
 
+fn canonical_list_prefix(prefix: &str) -> Result<String, ObjectStoreError> {
+    let trimmed = prefix.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    canonical_prefix(trimmed)
+}
+
 /// The directory of files that aren't whole yet. No key can name it.
 const STAGING: &str = ".staging";
 
@@ -176,7 +184,12 @@ impl ObjectStore for LocalFs {
         prefix: &str,
         start_after: Option<&str>,
     ) -> Result<Vec<String>, ObjectStoreError> {
-        let prefix_path = relative(&self.root, prefix.trim_end_matches('/'))?;
+        let trimmed = prefix.trim_end_matches('/');
+        let prefix_path = if trimmed.is_empty() {
+            self.root.clone()
+        } else {
+            relative(&self.root, trimmed)?
+        };
         if !prefix_path.exists() {
             return Ok(Vec::new());
         }
@@ -258,7 +271,7 @@ impl<T: ObjectTransport> ObjectStore for HttpObjectStore<T> {
         start_after: Option<&str>,
     ) -> Result<Vec<String>, ObjectStoreError> {
         let cursor = start_after.unwrap_or("").as_bytes();
-        let canonical = canonical_prefix(prefix)?;
+        let canonical = canonical_list_prefix(prefix)?;
         let (status, bytes) = self.transport.request("LIST", &canonical, cursor, false)?;
         if !(200..=299).contains(&status) {
             return if status == 404 {

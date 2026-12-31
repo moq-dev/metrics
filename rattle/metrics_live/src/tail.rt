@@ -1,0 +1,511 @@
+//! One plan's points and events after a cursor of the ring, each once and as the ring has it.
+//!
+//! A reader that has all up to a seal goes on from there. Only the cursor says what is new, so a sample that comes late
+//! is here whatever its time is, and nothing from before the seal is.
+
+use metrics_core::DataQuality;
+use metrics_query::{AuthorizedPlan, QueryError, QueryKind};
+use metrics_ring::{EventKey, HotRing, IngestDelta, PointKind, PrefixKey, SeriesClass, SeriesKey, StreamKind};
+use metrics_ring::seed::SeededState;
+use metrics_ring::series::PointValue;
+use metrics_sketch::{ExpHistogram, SketchError};
+use metrics_wire::batch::HistogramSummary;
+use metrics_wire::model::{BucketRun, CounterValue, Event, GaugeValue};
+use crate::arena::Arena;
+use crate::events;
+use crate::group::own;
+use crate::order::Order;
+use crate::spec::Spec;
+use crate::view::{IGNORED, Index, NEW, Standing, nearest, next_below, parts, standing};
+
+#[derive(Drop)]
+pub enum TailValue {
+    Counter(CounterValue),
+    Gauge(GaugeValue),
+    Histogram(ExpHistogram),
+    /// The series ended.
+    End,
+}
+
+#[derive(Drop)]
+pub struct TailPoint {
+    pub cursor: u64,
+    pub timestamp_ms: u64,
+    pub start_ms: Option<u64>,
+    pub kind: PointKind,
+    pub value: TailValue,
+}
+
+#[derive(Drop)]
+pub struct TailLabel { pub key: String, pub value: String, pub is_folded: bool }
+
+/// New points of one series, in the order of their cursors.
+#[derive(Drop)]
+pub struct TailSeries {
+    pub scope: String,
+    pub class: SeriesClass,
+    pub name: String,
+    pub labels: Vec<TailLabel>,
+    pub kind: StreamKind,
+    pub points: Vec<TailPoint>,
+}
+
+#[derive(Drop)]
+pub struct TailEvent { pub cursor: u64, pub emitter_id: u64, pub run_id: u128, pub event: Event }
+
+/// Which cursors a frame is of: all after `after` and up to `until`.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct TailMeta { pub sequence: u64, pub timestamp_ms: u64, pub after: u64, pub until: u64 }
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct TailPointMeta { pub cursor: u64, pub timestamp_ms: u64, pub start_ms: Option<u64>, pub kind: PointKind }
+
+/// All that the plan selects of a span of cursors. Bindings that took its lists apart would allocate for that and could
+/// not fail, so they read it in place.
+#[derive(Drop)]
+pub struct TailFrame {
+    meta: TailMeta,
+    series: Vec<TailSeries>,
+    events: Vec<TailEvent>,
+    quality: Vec<(String, DataQuality)>,
+}
+
+impl TailFrame {
+    pub fn meta(&self) -> TailMeta { self.meta }
+    pub fn series(&self) -> &[TailSeries] { &self.series }
+    pub fn events(&self) -> &[TailEvent] { &self.events }
+    /// What may be wrong or missing, each at its own scope. The empty one is that of all.
+    pub fn quality(&self) -> &[(String, DataQuality)] { &self.quality }
+    pub fn into_parts(self) -> (Vec<TailSeries>, Vec<TailEvent>, Vec<(String, DataQuality)>) {
+        let TailFrame { series, events, quality, .. } = self;
+        (series, events, quality)
+    }
+
+    pub fn series_count(&self) -> u32 { length(self.series.len()) }
+    pub fn series_scope(&self, series: u32) -> Option<&str> { Some(self.series.get(series as usize)?.scope.as_str()) }
+    pub fn series_class(&self, series: u32) -> Option<SeriesClass> { Some(self.series.get(series as usize)?.class) }
+    pub fn series_name(&self, series: u32) -> Option<&str> { Some(self.series.get(series as usize)?.name.as_str()) }
+    pub fn series_kind(&self, series: u32) -> Option<StreamKind> { Some(self.series.get(series as usize)?.kind) }
+    pub fn series_label_count(&self, series: u32) -> Option<u32> { Some(length(self.series.get(series as usize)?.labels.len())) }
+    pub fn series_label_key(&self, series: u32, label: u32) -> Option<&str> { Some(self.series.get(series as usize)?.labels.get(label as usize)?.key.as_str()) }
+    /// Empty for a folded value.
+    pub fn series_label_value(&self, series: u32, label: u32) -> Option<&str> { Some(self.series.get(series as usize)?.labels.get(label as usize)?.value.as_str()) }
+    pub fn series_label_folded(&self, series: u32, label: u32) -> Option<bool> { Some(self.series.get(series as usize)?.labels.get(label as usize)?.is_folded) }
+
+    fn point(&self, series: u32, point: u32) -> Option<&TailPoint> { self.series.get(series as usize)?.points.get(point as usize) }
+    pub fn point_count(&self, series: u32) -> Option<u32> { Some(length(self.series.get(series as usize)?.points.len())) }
+    pub fn point_meta(&self, series: u32, point: u32) -> Option<TailPointMeta> {
+        let point = self.point(series, point)?;
+        Some(TailPointMeta { cursor: point.cursor, timestamp_ms: point.timestamp_ms, start_ms: point.start_ms, kind: point.kind })
+    }
+    pub fn point_counter(&self, series: u32, point: u32) -> Option<CounterValue> {
+        match &self.point(series, point)?.value { TailValue::Counter(value) => Some(*value), _ => None }
+    }
+    pub fn point_gauge(&self, series: u32, point: u32) -> Option<GaugeValue> {
+        match &self.point(series, point)?.value { TailValue::Gauge(value) => Some(*value), _ => None }
+    }
+    fn histogram(&self, series: u32, point: u32) -> Option<&ExpHistogram> {
+        match &self.point(series, point)?.value { TailValue::Histogram(value) => Some(value), _ => None }
+    }
+    pub fn point_histogram(&self, series: u32, point: u32) -> Option<HistogramSummary> { Some(summary(self.histogram(series, point)?)) }
+    pub fn point_positive_run(&self, series: u32, point: u32, run: u32) -> Option<BucketRun> { self.histogram(series, point)?.positive().get(run as usize).copied() }
+    pub fn point_negative_run(&self, series: u32, point: u32, run: u32) -> Option<BucketRun> { self.histogram(series, point)?.negative().get(run as usize).copied() }
+
+    pub fn event_count(&self) -> u32 { length(self.events.len()) }
+    pub fn event_cursor(&self, event: u32) -> Option<u64> { Some(self.events.get(event as usize)?.cursor) }
+    pub fn event_emitter_id(&self, event: u32) -> Option<u64> { Some(self.events.get(event as usize)?.emitter_id) }
+    pub fn event_run_id(&self, event: u32) -> Option<u128> { Some(self.events.get(event as usize)?.run_id) }
+    fn event(&self, event: u32) -> Option<&Event> { Some(&self.events.get(event as usize)?.event) }
+    pub fn event_seq(&self, event: u32) -> Option<u64> { Some(self.event(event)?.seq()) }
+    pub fn event_timestamp_ms(&self, event: u32) -> Option<u64> { Some(self.event(event)?.timestamp_ms()) }
+    pub fn event_scope(&self, event: u32) -> Option<&str> { Some(self.event(event)?.scope().as_str()) }
+    pub fn event_kind(&self, event: u32) -> Option<&str> { Some(self.event(event)?.kind()) }
+    pub fn event_label_count(&self, event: u32) -> Option<u32> { Some(length(self.event(event)?.labels().pairs().len())) }
+    pub fn event_label_key(&self, event: u32, label: u32) -> Option<&str> { Some(self.event(event)?.labels().pairs().get(label as usize)?.key()) }
+    pub fn event_label_value(&self, event: u32, label: u32) -> Option<&str> { Some(self.event(event)?.labels().pairs().get(label as usize)?.value()) }
+    pub fn event_field_count(&self, event: u32) -> Option<u32> { Some(length(self.event(event)?.fields().len())) }
+    pub fn event_field_key(&self, event: u32, field: u32) -> Option<&str> { Some(self.event(event)?.fields().get(field as usize)?.key()) }
+    pub fn event_field_value(&self, event: u32, field: u32) -> Option<&str> { Some(self.event(event)?.fields().get(field as usize)?.value()) }
+
+    pub fn quality_count(&self) -> u32 { length(self.quality.len()) }
+    pub fn quality_scope(&self, at: u32) -> Option<&str> { Some(self.quality.get(at as usize)?.0.as_str()) }
+    pub fn quality_at(&self, at: u32) -> Option<DataQuality> { Some(self.quality.get(at as usize)?.1) }
+}
+
+fn length(count: usize) -> u32 { u32::try_from(count).unwrap_or(u32::MAX) }
+
+/// A histogram without its buckets, for bindings.
+pub fn summary(histogram: &ExpHistogram) -> HistogramSummary {
+    HistogramSummary {
+        scale: histogram.scale().get(),
+        max_buckets: histogram.max_buckets().get(),
+        zero_threshold: histogram.zero_threshold().finite(),
+        zero_count: histogram.zero_count(),
+        count: histogram.count(),
+        sum: histogram.sum(),
+        min: histogram.min(),
+        max: histogram.max(),
+        positive_runs: length(histogram.positive().len()),
+        negative_runs: length(histogram.negative().len()),
+    }
+}
+
+/// A series that the plan is about. It stays until its last point was in a frame, even if the ring let go of it.
+#[derive(Drop)]
+struct Member {
+    key: SeriesKey,
+    standing: Standing,
+    scope: String,
+    class: SeriesClass,
+    name: String,
+    labels: Vec<TailLabel>,
+    kind: StreamKind,
+    waiting: u32,
+    is_gone: bool,
+}
+
+#[derive(Drop)]
+enum What { Point(u32, TailPoint), Event(TailEvent) }
+
+#[derive(Drop)]
+struct Pending { cursor: u64, what: What }
+
+/// What the ring has at a cursor.
+#[derive(Copy, Clone, Drop)]
+enum Found { Point(SeriesKey), Event(EventKey) }
+
+#[derive(Drop)]
+pub struct TailView {
+    /// Nothing for a plan of events.
+    spec: Option<Spec>,
+    index: Index,
+    members: Arena<Member>,
+    /// What no frame had yet, in the order of the cursors.
+    pending: Vec<Pending>,
+    marks: Order<String, DataQuality>,
+    mark_seed: u64,
+    /// All up to here was looked at. What is up to `fixed` never changes again, and what is up to `sent` was in a frame.
+    looked: u64,
+    fixed: u64,
+    sent: u64,
+    max_pending: usize,
+    now_ms: u64,
+    /// Refused samples from before this are in an earlier frame, or are for the reader of what came before the tail.
+    noted_ms: u64,
+}
+
+fn copy_labels(labels: &[TailLabel]) -> Result<Vec<TailLabel>, QueryError> {
+    let mut out = Vec::new();
+    for label in labels {
+        out.try_push(TailLabel { key: own(&label.key)?, value: own(&label.value)?, is_folded: label.is_folded }).map_err(|_| QueryError::Allocation)?;
+    }
+    Ok(out)
+}
+
+/// The point of a series at a cursor. Nothing if the ring has let go of it.
+fn read(ring: &HotRing, key: SeriesKey, cursor: u64) -> Result<Option<TailPoint>, QueryError> {
+    let Some(at) = cursor.checked_sub(1).and_then(|before| ring.first_after(key, before)) else { return Ok(None); };
+    let Some(point) = ring.point(key, at) else { return Ok(None); };
+    if point.cursor != cursor { return Ok(None); }
+    let value = match point.value {
+        PointValue::Counter(value) => TailValue::Counter(value),
+        PointValue::Gauge(value) => TailValue::Gauge(value),
+        PointValue::EndOfSeries => TailValue::End,
+        PointValue::Histogram => match ring.histogram(key, at) {
+            Some(histogram) => match metrics_ring::adapter::copy(histogram) {
+                Ok(copy) => TailValue::Histogram(copy),
+                Err(SketchError::Allocation) => return Err(QueryError::Allocation),
+                Err(_) => return Err(QueryError::Invalid),
+            },
+            None => return Ok(None),
+        },
+    };
+    Ok(Some(TailPoint { cursor, timestamp_ms: point.timestamp_ms, start_ms: point.start_ms, kind: point.kind, value }))
+}
+
+/// The prefixes that may have something of the plan, and whether each is one that the plan is about. The others are above
+/// it, where overflow and marks may be of its scopes.
+fn places(ring: &HotRing, plan: &AuthorizedPlan) -> Result<Vec<(PrefixKey, bool)>, QueryError> {
+    let mut out = Vec::new();
+    let Some(top) = nearest(ring, plan.scope().prefix()) else { return Ok(out); };
+    let is_here = ring.prefix_scope(top) == Some(plan.scope().prefix());
+    let mut above = if is_here { ring.prefix_parent(top) } else { Some(top) };
+    for _ in 0..=metrics_core::scope::MAX_SCOPE_PARTS {
+        let Some(prefix) = above else { break; };
+        out.try_push((prefix, false)).map_err(|_| QueryError::Allocation)?;
+        above = ring.prefix_parent(prefix);
+    }
+    if !is_here { return Ok(out); }
+    let mut at = Some(top);
+    for _ in 0..ring.prefix_count() {
+        let Some(prefix) = at else { break; };
+        out.try_push((prefix, true)).map_err(|_| QueryError::Allocation)?;
+        at = next_below(ring, top, prefix, plan.scope().kind);
+    }
+    Ok(out)
+}
+
+impl TailView {
+    /// Goes on after a cursor that was sealed, so that whoever read up to there has all of it.
+    pub fn new(ring: &HotRing, plan: &AuthorizedPlan, seeds: &SeededState, max_pending: u32, now_ms: u64, after: u64) -> Result<TailView, QueryError> {
+        let spec = match plan.kind() {
+            QueryKind::Metrics { rate, aggregate, .. } => Some(Spec::new(*rate, aggregate, plan.window().staleness_ms)),
+            QueryKind::Events { .. } => None,
+        };
+        let mark_seed = seeds.prefix(5, "");
+        let mut view = TailView {
+            spec, index: Index::new(), members: Arena::new(), pending: Vec::new(), marks: Order::new(mark_seed), mark_seed,
+            looked: after, fixed: after, sent: after, max_pending: max_pending as usize, now_ms, noted_ms: now_ms,
+        };
+        view.recover(ring, plan)?;
+        Ok(view)
+    }
+
+    /// Finds what the ring has after the last cursor that was looked at, once changes were lost. An error keeps what was
+    /// found by then.
+    pub fn recover(&mut self, ring: &HotRing, plan: &AuthorizedPlan) -> Result<(), QueryError> {
+        self.index = Index::new();
+        for id in 0..self.members.bound() {
+            let Some(member) = self.members.get_mut(id) else { continue; };
+            if ring.series_kind(member.key).is_none() { member.is_gone = true; }
+            let (key, is_gone, is_over) = (member.key, member.is_gone, member.is_gone && member.waiting == 0);
+            if is_over { self.members.remove(id); }
+            if is_gone { continue; }
+            self.index.cover(key)?;
+            self.index.set(key, id.saturating_add(2));
+        }
+        // A point that isn't fixed may have taken in others.
+        for item in &mut self.pending {
+            if item.cursor <= self.fixed { continue; }
+            let What::Point(id, point) = &mut item.what else { continue; };
+            let Some(member) = self.members.get(*id) else { continue; };
+            if let Some(now) = read(ring, member.key, item.cursor)? { *point = now; }
+        }
+        let found = self.find_new(ring, plan)?;
+        let mut at = None;
+        for _ in 0..found.len() {
+            at = found.after(at);
+            let Some((cursor, one)) = at.and_then(|at| found.at(at)) else { break; };
+            self.take(ring, plan, *cursor, *one)?;
+        }
+        Ok(())
+    }
+
+    fn find_new(&mut self, ring: &HotRing, plan: &AuthorizedPlan) -> Result<Order<u64, Found>, QueryError> {
+        let mut found = Order::new(self.mark_seed);
+        for (prefix, is_below) in places(ring, plan)? {
+            let first = if is_below { ring.first_series(prefix) } else { None };
+            for first in [first, ring.first_overflow(prefix)] {
+                let mut at = first;
+                for _ in 0..ring.series_count() {
+                    let Some(key) = at else { break; };
+                    at = ring.next_in_prefix(key);
+                    let Some(from) = ring.first_after(key, self.looked) else { continue; };
+                    if self.find(ring, plan, key)?.is_none() { continue; }
+                    for index in from..ring.series_point_count(key).unwrap_or(0) {
+                        let Some(cursor) = ring.point_cursor(key, index) else { break; };
+                        if !found.insert(cursor, Found::Point(key)) { return Err(QueryError::Allocation); }
+                    }
+                }
+            }
+            if !is_below || self.spec.is_some() { continue; }
+            let mut at = ring.first_event(prefix);
+            for _ in 0..ring.event_count() {
+                let Some(key) = at else { break; };
+                at = ring.next_event(key);
+                let Some(cursor) = ring.event_cursor(key) else { continue; };
+                if cursor > self.looked && !found.insert(cursor, Found::Event(key)) { return Err(QueryError::Allocation); }
+            }
+        }
+        Ok(found)
+    }
+
+    pub fn apply(&mut self, ring: &HotRing, plan: &AuthorizedPlan, delta: &IngestDelta) -> Result<(), QueryError> {
+        match delta {
+            IngestDelta::Point { series, cursor, .. } => self.take(ring, plan, *cursor, Found::Point(*series)),
+            IngestDelta::EventStored { event, cursor } => self.take(ring, plan, *cursor, Found::Event(*event)),
+            IngestDelta::Joined { series, cursor, .. } => self.join(ring, *series, *cursor),
+            IngestDelta::SeriesEvicted { series } => { self.let_go(*series); Ok(()) }
+            // A copy is here already.
+            IngestDelta::EventEvicted { .. } => Ok(()),
+        }
+    }
+
+    /// Takes what is at a cursor, unless it was looked at before. An error leaves it for the next time.
+    fn take(&mut self, ring: &HotRing, plan: &AuthorizedPlan, cursor: u64, found: Found) -> Result<(), QueryError> {
+        if cursor <= self.looked { return Ok(()); }
+        match found {
+            Found::Point(key) => self.take_point(ring, plan, key, cursor)?,
+            Found::Event(key) => if self.spec.is_none() { self.take_event(ring, plan, key, cursor)?; },
+        }
+        self.looked = cursor;
+        Ok(())
+    }
+
+    fn take_point(&mut self, ring: &HotRing, plan: &AuthorizedPlan, key: SeriesKey, cursor: u64) -> Result<(), QueryError> {
+        if self.spec.is_none() { return Ok(()); }
+        let Some(id) = self.find(ring, plan, key)? else {
+            // It went before anyone could look at it, and it may have been one of the plan.
+            return if ring.series_kind(key).is_none() { self.shed(plan) } else { Ok(()) };
+        };
+        let Some(member) = self.members.get(id) else { return Ok(()); };
+        let Some(point) = read(ring, key, cursor)? else { return self.shed(plan); };
+        let mark = match member.standing {
+            Standing::Excluded => DataQuality::OVERFLOW_EXCLUDED,
+            Standing::Mismatched => DataQuality::TYPE_MISMATCH_SKIPPED,
+            Standing::Counted => if key.is_overflow() { DataQuality::OVERFLOW_FOLDED } else { DataQuality::EXACT },
+        };
+        let is_counted = matches!(member.standing, Standing::Counted);
+        if !mark.is_exact() && !matches!(point.value, TailValue::End) {
+            let scope = own(&member.scope)?;
+            self.mark(plan, scope, mark)?;
+        }
+        if !is_counted { return Ok(()); }
+        if self.pending.len() >= self.max_pending { return self.shed(plan); }
+        self.pending.try_push(Pending { cursor, what: What::Point(id, point) }).map_err(|_| QueryError::Allocation)?;
+        if let Some(member) = self.members.get_mut(id) { member.waiting = member.waiting.saturating_add(1); }
+        Ok(())
+    }
+
+    fn take_event(&mut self, ring: &HotRing, plan: &AuthorizedPlan, key: EventKey, cursor: u64) -> Result<(), QueryError> {
+        let (Some(event), Some(emitter_id), Some(run_id)) = (ring.event(key), ring.event_emitter_id(key), ring.event_run_id(key)) else { return self.shed(plan); };
+        if !events::matches(plan, event)? { return Ok(()); }
+        if self.pending.len() >= self.max_pending { return self.shed(plan); }
+        let event = TailEvent { cursor, emitter_id, run_id, event: events::copy(event)? };
+        self.pending.try_push(Pending { cursor, what: What::Event(event) }).map_err(|_| QueryError::Allocation)
+    }
+
+    /// Reads a point again that took another sample in, which only one can that no seal has fixed.
+    fn join(&mut self, ring: &HotRing, key: SeriesKey, cursor: u64) -> Result<(), QueryError> {
+        let Some(at) = self.pending.partition_point(|item| item.cursor <= cursor).checked_sub(1) else { return Ok(()); };
+        let Some(item) = self.pending.get_mut(at) else { return Ok(()); };
+        if item.cursor != cursor { return Ok(()); }
+        let What::Point(_, point) = &mut item.what else { return Ok(()); };
+        if let Some(now) = read(ring, key, cursor)? { *point = now; }
+        Ok(())
+    }
+
+    fn let_go(&mut self, key: SeriesKey) {
+        let place = self.index.get(key);
+        self.index.set(key, NEW);
+        let Some(id) = place.checked_sub(2) else { return; };
+        let Some(member) = self.members.get_mut(id) else { return; };
+        member.is_gone = true;
+        if member.waiting == 0 { self.members.remove(id); }
+    }
+
+    /// The member of a series, which is made for one that is new here. Nothing for a series that the plan isn't about.
+    fn find(&mut self, ring: &HotRing, plan: &AuthorizedPlan, key: SeriesKey) -> Result<Option<u32>, QueryError> {
+        match self.index.get(key) { NEW => self.admit(ring, plan, key), IGNORED => Ok(None), place => Ok(Some(place - 2)) }
+    }
+
+    fn admit(&mut self, ring: &HotRing, plan: &AuthorizedPlan, key: SeriesKey) -> Result<Option<u32>, QueryError> {
+        let (Some(parts), Some(spec), Some(kind), Some(class)) = (parts(plan), &self.spec, ring.series_kind(key), ring.series_class(key)) else { return Ok(None); };
+        self.index.cover(key)?;
+        let Some(standing) = standing(ring, key, plan, &parts, spec)? else { self.index.set(key, IGNORED); return Ok(None); };
+        let mut labels = Vec::new();
+        for at in 0..ring.series_label_count(key).unwrap_or(0) {
+            let is_folded = ring.series_label_folded(key, at).unwrap_or(false);
+            let label = TailLabel { key: own(ring.series_label_key(key, at).unwrap_or(""))?, value: own(ring.series_label_value(key, at).unwrap_or(""))?, is_folded };
+            labels.try_push(label).map_err(|_| QueryError::Allocation)?;
+        }
+        let scope = own(ring.series_scope(key).unwrap_or(""))?;
+        let member = Member { key, standing, scope, class, name: own(parts.name)?, labels, kind, waiting: 0, is_gone: false };
+        let id = self.members.insert(member).ok_or(QueryError::Allocation)?;
+        self.index.set(key, id.saturating_add(2));
+        Ok(Some(id))
+    }
+
+    /// Something of the plan may be missing, and nobody knows of which scope.
+    fn shed(&mut self, plan: &AuthorizedPlan) -> Result<(), QueryError> { self.mark(plan, own(plan.scope().prefix())?, DataQuality::CARDINALITY_SHED) }
+
+    /// Notes a quality for the next frame. If too many scopes have one, the plan's own takes the rest.
+    pub fn mark(&mut self, plan: &AuthorizedPlan, scope: String, quality: DataQuality) -> Result<(), QueryError> {
+        if quality.is_exact() { return Ok(()); }
+        if let Some(known) = self.marks.get_mut(&scope) { *known = known.union(quality); return Ok(()); }
+        let is_full = self.marks.len() as usize >= self.max_pending;
+        let scope = if is_full { own(plan.scope().prefix())? } else { scope };
+        if is_full { if let Some(known) = self.marks.get_mut(&scope) { *known = known.union(quality); return Ok(()); } }
+        if self.marks.insert(scope, quality) { Ok(()) } else { Err(QueryError::Allocation) }
+    }
+
+    pub fn start(&mut self, now_ms: u64) { self.now_ms = self.now_ms.max(now_ms); }
+
+    /// Says that all up to a cursor is fixed and was applied, and looks for what the ring refused since the last time.
+    pub fn advance(&mut self, ring: &HotRing, plan: &AuthorizedPlan, fixed: u64) -> Result<(), QueryError> {
+        for (prefix, _) in places(ring, plan)? {
+            let dropped = if self.spec.is_some() { ring.last_cardinality_drop_ms(prefix) } else { ring.last_event_drop_ms(prefix) };
+            if dropped.map_or(true, |dropped| dropped < self.noted_ms) { continue; }
+            self.mark(plan, own(ring.prefix_scope(prefix).unwrap_or(""))?, DataQuality::CARDINALITY_SHED)?;
+        }
+        self.noted_ms = self.now_ms;
+        self.fixed = self.fixed.max(fixed);
+        self.looked = self.looked.max(fixed);
+        Ok(())
+    }
+
+    pub fn sizes(&self) -> (u32, u32) { (self.members.len(), length(self.pending.len())) }
+
+    fn empty_series(&self, id: u32) -> Result<TailSeries, QueryError> {
+        let member = self.members.get(id).ok_or(QueryError::Invalid)?;
+        Ok(TailSeries { scope: own(&member.scope)?, class: member.class, name: own(&member.name)?, labels: copy_labels(&member.labels)?, kind: member.kind, points: Vec::new() })
+    }
+
+    /// Everything that is fixed and that no frame had. An error leaves all as it was, so the same frame can be asked for
+    /// again.
+    pub fn frame(&mut self, sequence: u64) -> Result<TailFrame, QueryError> {
+        let fixed = self.fixed;
+        let meta = TailMeta { sequence, timestamp_ms: self.now_ms, after: self.sent, until: fixed };
+        let mut frame = TailFrame { meta, series: Vec::new(), events: Vec::new(), quality: Vec::new() };
+        // Each member's series in the frame, and one more than its place, so that 0 is none.
+        let mut series_of: Vec<usize> = Vec::new();
+        series_of.try_resize(self.members.bound() as usize, 0usize).map_err(|_| QueryError::Allocation)?;
+        let mut counts: Vec<usize> = Vec::new();
+        let mut events = 0usize;
+        let mut later = 0usize;
+        for item in &self.pending {
+            if item.cursor > fixed { later = later.saturating_add(1); continue; }
+            let What::Point(id, _) = &item.what else { events = events.saturating_add(1); continue; };
+            let Some(place) = series_of.get_mut(*id as usize) else { return Err(QueryError::Invalid); };
+            if *place == 0 {
+                frame.series.try_push(self.empty_series(*id)?).map_err(|_| QueryError::Allocation)?;
+                counts.try_push(0usize).map_err(|_| QueryError::Allocation)?;
+                *place = frame.series.len();
+            }
+            if let Some(count) = counts.get_mut(place.saturating_sub(1)) { *count = count.saturating_add(1); }
+        }
+        for (series, count) in frame.series.iter_mut().zip(&counts) { series.points.try_reserve_exact(*count).map_err(|_| QueryError::Allocation)?; }
+        frame.events.try_reserve_exact(events).map_err(|_| QueryError::Allocation)?;
+        let mut at = None;
+        for _ in 0..self.marks.len() {
+            at = self.marks.after(at);
+            let Some((scope, quality)) = at.and_then(|at| self.marks.at(at)) else { break; };
+            frame.quality.try_push((own(scope)?, *quality)).map_err(|_| QueryError::Allocation)?;
+        }
+        let mut kept = Vec::new();
+        kept.try_reserve_exact(later).map_err(|_| QueryError::Allocation)?;
+        // There is room for everything that moves from here on.
+        for item in std::mem::replace(&mut self.pending, Vec::new()) {
+            if item.cursor > fixed { let _ = kept.try_push(item); continue; }
+            match item.what {
+                What::Event(event) => { let _ = frame.events.try_push(event); }
+                What::Point(id, point) => {
+                    let place = series_of.get(id as usize).copied().unwrap_or(0);
+                    if let Some(series) = place.checked_sub(1).and_then(|place| frame.series.get_mut(place)) { let _ = series.points.try_push(point); }
+                    self.drop_point(id);
+                }
+            }
+        }
+        self.pending = kept;
+        self.marks = Order::new(self.mark_seed);
+        self.sent = fixed;
+        Ok(frame)
+    }
+
+    fn drop_point(&mut self, id: u32) {
+        let Some(member) = self.members.get_mut(id) else { return; };
+        member.waiting = member.waiting.saturating_sub(1);
+        if member.is_gone && member.waiting == 0 { self.members.remove(id); }
+    }
+}
+

@@ -8,11 +8,22 @@
 
 - `advance(ring, now)` takes in all changes and lets go of what is over by now. Call it often enough that the ring's queue doesn't overflow. A time that the ring would refuse as a jump of the clock is `Invalid` and changes nothing.
 - `subscribe(ring, now, plan)` takes only an `AuthorizedPlan`. Plans with the same canonical bytes share a view, which is found by a SipHash-1-3 tag under the seed and then by comparing the bytes. `unsubscribe` gives up one place. A view without subscribers goes after `idle_grace_ms`.
+- `absorb(ring, now)` only takes in the changes. A host that calls it after each batch loses none, however rarely it calls `advance`.
 - `next_due(last)` goes through the views whose step is over, and `frame(id)` writes the next frame of one. If that fails, the same frame can be asked for again. Only `advance` looks for samples that the ring refused, and only for views that are due, so ask for no others.
 
-`LiveConfig` bounds views, groups, points, events and windows. A subscription beyond them fails with `Limit`.
+`LiveConfig` bounds views, groups, points, events, windows and what waits in a tail. A subscription beyond them fails with `Limit`.
 
 Generated Rust and JavaScript use `subscribe_query`, which takes the text of a query and a grant.
+
+## Tails
+
+A reader that has everything up to a cursor goes on with a tail. [`metrics_store`](../metrics_store/README.md) uses one after it read the history of a range.
+
+`subscribe_after(ring, now, plan, ring_epoch, after_cursor)` takes a cursor that `HotRing::seal` gave. One of another ring, or that no seal reached, is `Invalid`. `tail_frame(id)` gives a `TailFrame` once `is_due(id)`, which is every second, or every step of the plan if that is shorter. It has the points of each series and the events of the plan as the ring has them, and nothing is aggregated. Its `TailMeta` says which cursors it is of: all after `after` and up to `until`, where the next frame goes on.
+
+Only the cursor says what is new. A sample that comes late is in the next frame whatever its time is, and nothing from before `after_cursor` is. `HotRing::seal` fixes what a frame has, so samples that are folded later get points of their own.
+
+A tail belongs to one reader and is gone after `unsubscribe`. It keeps at most `max_pending` points and events between two frames. What is beyond that is left out, and the frame says `CARDINALITY_SHED`. Each mark of a frame is at its own scope. If changes were lost or memory failed, the tail is read from the ring again, and says `LATE_OR_LAGGED` once at the scope of the plan. An error of `tail_frame` loses nothing, as the next one goes on from the last.
 
 ## What a view says
 
@@ -105,6 +116,7 @@ Sums, counts and merged buckets take values out again in constant time. Extrema,
 | Each event comes once, also after lost changes and for an emitter that starts over, and is in one step of a count. | **Tested** in Rust. No theorem says it. |
 | A refused allocation leaves `subscribe` and `frame` without effect. In `advance` it costs a view one rebuild, after which it says what it would have said. | **Tested** in Rust by refusing each allocation in turn, once and from then on. No theorem says it. |
 | `Frame::decode` takes every frame of the engine and no part of one, and reading what it takes never fails. | **Tested** in Rust with every prefix of frames of each shape, and seeded mutations. That it never panics is proven. |
+| A tail has each point and event of its plan after the cursor once, or says at the scope what it may lack, also after a refused allocation. | **Tested** in Rust with random traffic against a scan of the ring, and by refusing each allocation in turn. No theorem says it. |
 | Rust and wasm32 answer as Rattle's interpreter does, and make the same of hostile frames and random scripts. | **Tested** on [recorded cases](mir/cases.txt) in Rust and [Node.js](../../tests/metrics_live.mjs), which repeats Rust's answers. |
 <!-- /proven -->
 

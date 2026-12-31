@@ -1,0 +1,326 @@
+//! Puts together what a reader finds: points by their series, and each event once.
+
+use metrics_block::{BlockHash, Chunk, Event, Events, Index, Label, OverflowClass, Series, SeriesKind};
+use metrics_compact::{RawSample, Samples};
+use metrics_core::{DataQuality, NonNegativeFinite, Scope, TimeRange};
+use metrics_live::route::Place;
+use metrics_live::tail::{TailEvent, TailFrame, TailSeries, TailValue};
+use metrics_query::QueryError;
+use metrics_ring::{PointKind, SeriesClass};
+use metrics_wire::{CounterValue, GaugeValue};
+use crate::ask::{Ask, Judge, Wants, of_block, of_compact, of_store};
+use crate::codec::{copy_text, put_bytes, put_u64, put_u8, put_u128};
+use crate::order::sort;
+use crate::staged::{block_kind, is_storable};
+use crate::table::Table;
+
+/// What one answer may take of memory, so that no question can take all of it.
+pub(crate) const MAX_ANSWER_BYTES: u64 = 256 << 20;
+/// What a point, a series or an event takes at least, with what finds it.
+const ITEM_BYTES: u64 = 64;
+
+/// Who a series is. The empty scope is the root.
+#[derive(Copy, Clone, Drop)]
+pub(crate) struct Name<'a> { pub(crate) scope: &'a str, pub(crate) class: OverflowClass, pub(crate) metric: &'a str, pub(crate) labels: &'a [(&'a str, &'a str, bool)] }
+
+impl Name<'_> {
+    /// Tells it from every other series, whatever order its labels are in.
+    fn id(&self, kind: SeriesKind) -> Result<BlockHash, QueryError> {
+        let mut labels: Vec<(&str, &str, bool)> = Vec::new();
+        labels.try_extend_from_copies(self.labels).map_err(|_| QueryError::Allocation)?;
+        sort(&mut labels).map_err(of_store)?;
+        let mut out = Vec::new();
+        put_bytes(&mut out, self.scope.as_bytes()).map_err(of_store)?;
+        put_u8(&mut out, self.class as u8).map_err(of_store)?;
+        put_u8(&mut out, kind as u8).map_err(of_store)?;
+        put_bytes(&mut out, self.metric.as_bytes()).map_err(of_store)?;
+        for (key, value, is_folded) in &labels {
+            put_bytes(&mut out, key.as_bytes()).map_err(of_store)?;
+            put_bytes(&mut out, value.as_bytes()).map_err(of_store)?;
+            put_u8(&mut out, *is_folded as u8).map_err(of_store)?;
+        }
+        BlockHash::of(&out).map_err(of_block)
+    }
+
+    fn bytes(&self) -> u64 {
+        let mut bytes = ITEM_BYTES.saturating_add(self.scope.len() as u64).saturating_add(self.metric.len() as u64);
+        for (key, value, _) in self.labels { bytes = bytes.saturating_add(ITEM_BYTES).saturating_add(key.len() as u64).saturating_add(value.len() as u64); }
+        bytes
+    }
+}
+
+/// What makes an event itself. Its time and text don't, and a restarted emitter has another run.
+fn event_id(scope: &str, emitter: u64, run: u128, seq: u64) -> Result<BlockHash, QueryError> {
+    let mut out = Vec::new();
+    put_bytes(&mut out, scope.as_bytes()).map_err(of_store)?;
+    put_u64(&mut out, emitter).map_err(of_store)?;
+    put_u128(&mut out, run).map_err(of_store)?;
+    put_u64(&mut out, seq).map_err(of_store)?;
+    BlockHash::of(&out).map_err(of_block)
+}
+
+fn copy_labels(labels: &[(&str, &str, bool)]) -> Result<Vec<Label>, QueryError> {
+    let mut out = Vec::new();
+    for (key, value, is_folded) in labels {
+        let label = Label { key: copy_text(key).map_err(of_store)?, value: copy_text(value).map_err(of_store)?, is_folded: *is_folded };
+        out.try_push(label).map_err(|_| QueryError::Allocation)?;
+    }
+    Ok(out)
+}
+
+fn scope_of(text: &str) -> Result<Option<Scope>, QueryError> { if text.is_empty() { Ok(None) } else { Ok(Some(Scope::parse(text).map_err(QueryError::from_core)?)) } }
+
+/// Takes some of what is left for an answer.
+fn charge(bytes: &mut u64, more: u64) -> Result<(), QueryError> {
+    *bytes = bytes.saturating_add(more);
+    if *bytes > MAX_ANSWER_BYTES { Err(QueryError::Limit) } else { Ok(()) }
+}
+
+#[derive(Drop)]
+struct Gathered { scope: Option<Scope>, class: OverflowClass, metric: String, labels: Vec<Label>, samples: Samples }
+
+#[derive(Drop)]
+pub(crate) struct Gather {
+    series: Table<Gathered>,
+    events: Vec<Event>,
+    /// The events that were counted or taken, or that a rollup has, and when each was.
+    seen: Table<u64>,
+    marks: Table<(String, DataQuality)>,
+    bytes: u64,
+    /// The time of the last point or event, and whether there is any.
+    last_ms: Option<u64>,
+}
+
+/// An answer, but for what tells it from the others of its stream.
+#[derive(Drop)]
+pub(crate) struct Gathering {
+    pub(crate) series: Vec<Series>,
+    pub(crate) events: Vec<Event>,
+    pub(crate) quality: Vec<(String, DataQuality)>,
+    pub(crate) seen: Vec<(BlockHash, u64)>,
+    pub(crate) last_ms: Option<u64>,
+}
+
+impl Gather {
+    pub(crate) fn new() -> Gather { Gather { series: Table::new(), events: Vec::new(), seen: Table::new(), marks: Table::new(), bytes: 0, last_ms: None } }
+
+    pub(crate) fn charge(&mut self, more: u64) -> Result<(), QueryError> { charge(&mut self.bytes, more) }
+
+    /// Notes what is wrong at a scope. The empty one is the root.
+    pub(crate) fn mark(&mut self, scope: &str, quality: DataQuality) -> Result<(), QueryError> {
+        if quality.is_exact() { return Ok(()); }
+        let id = BlockHash::of(scope.as_bytes()).map_err(of_block)?;
+        if let Some(known) = self.marks.get_mut(id) { known.1 = known.1.union(quality); return Ok(()); }
+        self.charge(ITEM_BYTES.saturating_add(scope.len() as u64))?;
+        self.marks.insert(id, (copy_text(scope).map_err(of_store)?, quality)).map_err(of_store)
+    }
+
+    fn see(&mut self, ts_ms: u64) { self.last_ms = Some(self.last_ms.map_or(ts_ms, |last_ms| last_ms.max(ts_ms))); }
+
+    fn add_series(&mut self, name: &Name<'_>, kind: SeriesKind) -> Result<BlockHash, QueryError> {
+        let id = name.id(kind)?;
+        if self.series.has(id) { return Ok(id); }
+        self.charge(name.bytes())?;
+        let fresh = Gathered {
+            scope: scope_of(name.scope)?, class: name.class, metric: copy_text(name.metric).map_err(of_store)?, labels: copy_labels(name.labels)?, samples: Samples::new(kind),
+        };
+        self.series.insert(id, fresh).map_err(of_store)?;
+        Ok(id)
+    }
+
+    fn push(&mut self, id: BlockHash, ts_ms: u64, start_ms: Option<u64>, resets: u64, sample: RawSample) -> Result<(), QueryError> {
+        let more = match &sample { RawSample::Histogram(value) => metrics_ring::adapter::heap_bytes(value), _ => 0 };
+        self.charge(ITEM_BYTES.saturating_add(more))?;
+        self.see(ts_ms);
+        self.series.get_mut(id).ok_or(QueryError::Invalid)?.samples.push(ts_ms, start_ms, resets, sample).map_err(of_compact)
+    }
+
+    fn end(&mut self, id: BlockHash, ts_ms: u64) -> Result<(), QueryError> {
+        self.charge(ITEM_BYTES)?;
+        self.see(ts_ms);
+        self.series.get_mut(id).ok_or(QueryError::Invalid)?.samples.end(ts_ms).map_err(of_compact)
+    }
+
+    /// Takes the samples of a chunk that are in the range. A gauge that was rolled up counts as its last sample, at the
+    /// time of that. A series that was only rolled up in part is one series.
+    pub(crate) fn take_chunk(&mut self, name: &Name<'_>, chunk: &Chunk, range: &TimeRange) -> Result<(), QueryError> {
+        let kind = match chunk.kind() { SeriesKind::GaugeIntRollup => SeriesKind::GaugeInt, SeriesKind::GaugeFloatRollup => SeriesKind::GaugeFloat, kind => kind };
+        let mut id = None;
+        for (at, ts_ms) in chunk.timestamps().iter().enumerate() {
+            if !range.contains(*ts_ms) { continue; }
+            let (ts_ms, sample) = sample_of(chunk, at, *ts_ms)?.ok_or(QueryError::Invalid)?;
+            let id = match id { Some(id) => id, None => { let fresh = self.add_series(name, kind)?; id = Some(fresh); fresh } };
+            self.push(id, ts_ms, chunk.start_ms(at), chunk.reset_count(at).unwrap_or(0), sample)?;
+        }
+        for ts_ms in chunk.ends() {
+            if !range.contains(*ts_ms) { continue; }
+            let id = match id { Some(id) => id, None => { let fresh = self.add_series(name, kind)?; id = Some(fresh); fresh } };
+            self.end(id, *ts_ms)?;
+        }
+        Ok(())
+    }
+
+    /// Whether an event is new here, and from then on it isn't.
+    fn is_new(&mut self, id: BlockHash, ts_ms: u64) -> Result<bool, QueryError> {
+        if self.seen.has(id) { return Ok(false); }
+        self.charge(ITEM_BYTES)?;
+        self.seen.insert(id, ts_ms).map_err(of_store)?;
+        Ok(true)
+    }
+
+    fn take_event(&mut self, ask: Ask<'_>, event: Found<'_>) -> Result<(), QueryError> {
+        if ask.wants() == Wants::Counts {
+            let name = Name { scope: event.scope, class: OverflowClass::Exact, metric: event.kind, labels: event.labels };
+            let id = self.add_series(&name, SeriesKind::EventCount)?;
+            return self.push(id, event.ts_ms, None, 0, RawSample::Integer(1));
+        }
+        let name = Name { scope: event.scope, class: OverflowClass::Exact, metric: event.kind, labels: event.labels };
+        let mut bytes = name.bytes();
+        for (key, value) in event.fields { bytes = bytes.saturating_add(ITEM_BYTES).saturating_add(key.len() as u64).saturating_add(value.len() as u64); }
+        self.charge(bytes)?;
+        let mut fields = Vec::new();
+        for (key, value) in event.fields { fields.try_push((copy_text(key).map_err(of_store)?, copy_text(value).map_err(of_store)?)).map_err(|_| QueryError::Allocation)?; }
+        let taken = Event {
+            scope: Scope::parse(event.scope).map_err(QueryError::from_core)?, kind: copy_text(event.kind).map_err(of_store)?, ts_ms: event.ts_ms,
+            emitter: event.emitter, run: event.run, seq: event.seq, labels: copy_labels(event.labels)?, fields,
+        };
+        self.see(event.ts_ms);
+        self.events.try_push(taken).map_err(|_| QueryError::Allocation)
+    }
+
+    /// Takes the events of a page that are asked for and in the range. Of one that a rollup counted, only which they are.
+    pub(crate) fn take_events(&mut self, ask: Ask<'_>, index: &Index, page: &Events, range: &TimeRange, is_known: bool) -> Result<(), QueryError> {
+        let mut judge = Judge::new(ask, index);
+        for at in 0..page.len() {
+            let (Some(key), Some(ids), Some(payload)) = (page.key(at), page.labels(at), page.fields(at)) else { return Err(QueryError::Invalid); };
+            if !is_known && !range.contains(key.ts_ms) { continue; }
+            if judge.place(key.scope, false)? != Place::Selected { continue; }
+            let scope = judge.text(key.scope)?;
+            let id = event_id(scope, key.emitter, key.run, key.seq)?;
+            if is_known { self.is_new(id, key.ts_ms)?; continue; }
+            let kind = judge.text(key.kind)?;
+            let mut labels = Vec::new();
+            for label in ids { labels.try_push((judge.text(label.key)?, judge.text(label.value)?, label.is_folded)).map_err(|_| QueryError::Allocation)?; }
+            if !ask.takes_event(kind, &labels)? || !self.is_new(id, key.ts_ms)? { continue; }
+            let mut fields = Vec::new();
+            for field in payload { fields.try_push((judge.text(field.key)?, field.value.as_str())).map_err(|_| QueryError::Allocation)?; }
+            self.take_event(ask, Found { scope, kind, ts_ms: key.ts_ms, emitter: key.emitter, run: key.run, seq: key.seq, labels: &labels, fields: &fields })?;
+        }
+        Ok(())
+    }
+
+    fn take_tail_series(&mut self, series: &TailSeries, from_ms: u64) -> Result<(), QueryError> {
+        let mut labels = Vec::new();
+        for label in &series.labels { labels.try_push((label.key.as_str(), label.value.as_str(), label.is_folded)).map_err(|_| QueryError::Allocation)?; }
+        let class = match series.class {
+            SeriesClass::Exact => OverflowClass::Exact,
+            SeriesClass::Overflow(metrics_ring::OverflowClass::Detail) => OverflowClass::OverflowDetail,
+            SeriesClass::Overflow(metrics_ring::OverflowClass::CatchAll) => OverflowClass::OverflowCatchAll,
+        };
+        let name = Name { scope: series.scope.as_str(), class, metric: series.name.as_str(), labels: &labels };
+        let mut id = None;
+        for point in &series.points {
+            if point.timestamp_ms < from_ms { continue; }
+            let id = match id { Some(id) => id, None => { let fresh = self.add_series(&name, block_kind(series.kind))?; id = Some(fresh); fresh } };
+            let sample = match &point.value {
+                TailValue::End => { self.end(id, point.timestamp_ms)?; continue; }
+                TailValue::Counter(CounterValue::Integer(value)) => RawSample::Integer(*value),
+                TailValue::Counter(CounterValue::Float(value)) => RawSample::Float(*value),
+                TailValue::Gauge(GaugeValue::Integer(value)) => RawSample::Signed(*value),
+                TailValue::Gauge(GaugeValue::Float(value)) => RawSample::Real(*value),
+                TailValue::Histogram(value) => RawSample::Histogram(metrics_ring::adapter::copy(value).map_err(|error| of_store(crate::flush::of_sketch(error)))?),
+            };
+            // A flush leaves it out as well.
+            if !is_storable(&sample) { self.mark(series.scope.as_str(), DataQuality::LATE_OR_LAGGED)?; continue; }
+            let resets = if point.kind == PointKind::Reset { 1 } else { 0 };
+            self.push(id, point.timestamp_ms, point.start_ms, resets, sample)?;
+        }
+        Ok(())
+    }
+
+    fn take_tail_event(&mut self, ask: Ask<'_>, tail: &TailEvent, delivered: &Table<u64>) -> Result<(), QueryError> {
+        let event = &tail.event;
+        let id = event_id(event.scope().as_str(), tail.emitter_id, tail.run_id, event.seq())?;
+        if delivered.has(id) || !self.is_new(id, event.timestamp_ms())? { return Ok(()); }
+        let mut labels = Vec::new();
+        for label in event.labels().pairs() { labels.try_push((label.key(), label.value(), false)).map_err(|_| QueryError::Allocation)?; }
+        let mut fields = Vec::new();
+        for field in event.fields() { fields.try_push((field.key(), field.value())).map_err(|_| QueryError::Allocation)?; }
+        self.take_event(ask, Found {
+            scope: event.scope().as_str(), kind: event.kind(), ts_ms: event.timestamp_ms(), emitter: tail.emitter_id, run: tail.run_id, seq: event.seq(), labels: &labels, fields: &fields,
+        })
+    }
+
+    /// Takes a frame of the live tail, which has what is asked for already. Events that were `delivered` aren't again, and
+    /// what is from before the range isn't at all.
+    pub(crate) fn take_tail(&mut self, ask: Ask<'_>, tail: &TailFrame, from_ms: u64, delivered: &Table<u64>) -> Result<(), QueryError> {
+        for series in tail.series() { self.take_tail_series(series, from_ms)?; }
+        for event in tail.events() { if event.event.timestamp_ms() >= from_ms { self.take_tail_event(ask, event, delivered)?; } }
+        for (scope, quality) in tail.quality() { self.mark(scope.as_str(), *quality)?; }
+        Ok(())
+    }
+
+    /// Puts it in order. What shares an instant is put together as a merge would.
+    pub(crate) fn finish(self) -> Result<Gathering, QueryError> {
+        let Gather { series: all, events, seen, mut marks, last_ms, .. } = self;
+        let mut series = Vec::new();
+        for (_, one) in all.into_items() {
+            let Gathered { scope, class, metric, labels, samples } = one;
+            let (chunk, fits) = samples.chunk(None).map_err(of_compact)?;
+            if !fits {
+                let text = scope.as_ref().map_or("", |scope| scope.as_str());
+                let id = BlockHash::of(text.as_bytes()).map_err(of_block)?;
+                if let Some(known) = marks.get_mut(id) { known.1 = known.1.union(DataQuality::CARDINALITY_SHED); }
+                else { marks.insert(id, (copy_text(text).map_err(of_store)?, DataQuality::CARDINALITY_SHED)).map_err(of_store)?; }
+            }
+            let Some(chunk) = chunk else { continue; };
+            series.try_push(Series { scope, class, metric, labels, chunk }).map_err(|_| QueryError::Allocation)?;
+        }
+        let mut quality = Vec::new();
+        for (_, mark) in marks.into_items() { quality.try_push(mark).map_err(|_| QueryError::Allocation)?; }
+        Ok(Gathering { series, events: in_time_order(events)?, quality, seen: seen.into_items(), last_ms })
+    }
+}
+
+/// An event while it is only read.
+#[derive(Copy, Clone, Drop)]
+struct Found<'a> {
+    scope: &'a str,
+    kind: &'a str,
+    ts_ms: u64,
+    emitter: u64,
+    run: u128,
+    seq: u64,
+    labels: &'a [(&'a str, &'a str, bool)],
+    fields: &'a [(&'a str, &'a str)],
+}
+
+fn sample_of(chunk: &Chunk, at: usize, ts_ms: u64) -> Result<Option<(u64, RawSample)>, QueryError> {
+    let sample = match chunk.kind() {
+        SeriesKind::CounterInt | SeriesKind::CumulativeInt | SeriesKind::EventCount => chunk.integer(at).map(RawSample::Integer),
+        SeriesKind::CounterFloat | SeriesKind::CumulativeFloat => match chunk.real(at) { Some(value) => NonNegativeFinite::new(value.get()).map(RawSample::Float), None => None },
+        SeriesKind::GaugeInt => chunk.signed(at).map(RawSample::Signed),
+        SeriesKind::GaugeFloat => chunk.real(at).map(RawSample::Real),
+        SeriesKind::Histogram | SeriesKind::CumulativeHistogram => chunk.histogram(at).map_err(of_block)?.map(RawSample::Histogram),
+        SeriesKind::GaugeIntRollup => return Ok(chunk.int_rollup(at).map(|rollup| (rollup.last_ts_ms, RawSample::Signed(rollup.last)))),
+        SeriesKind::GaugeFloatRollup => return Ok(chunk.real_rollup(at).map(|rollup| (rollup.last_ts_ms, RawSample::Real(rollup.last)))),
+    };
+    Ok(sample.map(|sample| (ts_ms, sample)))
+}
+
+/// Those of one time stay in the order that they were found in.
+fn in_time_order(events: Vec<Event>) -> Result<Vec<Event>, QueryError> {
+    let mut order: Vec<(u64, usize)> = Vec::new();
+    let mut waiting = Vec::new();
+    for event in events {
+        order.try_push((event.ts_ms, waiting.len())).map_err(|_| QueryError::Allocation)?;
+        waiting.try_push(Some(event)).map_err(|_| QueryError::Allocation)?;
+    }
+    sort(&mut order).map_err(of_store)?;
+    let mut out = Vec::new();
+    for (_, at) in &order {
+        let Some(event) = waiting.get_mut(*at).and_then(|slot| slot.take()) else { return Err(QueryError::Invalid); };
+        out.try_push(event).map_err(|_| QueryError::Allocation)?;
+    }
+    Ok(out)
+}

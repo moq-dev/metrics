@@ -1,0 +1,278 @@
+//! Everyone who reads the store: first what is stored and what the ring has beyond it, and then, for those who follow,
+//! what comes into the ring from there on.
+//!
+//! One seal of the ring cuts between the two. History has every cursor up to it and the live tail each one after it, so a
+//! sample that comes late is delivered whatever its time is, and nothing is delivered twice.
+
+use metrics_block::{BlockHash, Resolution};
+use metrics_compact::set::BlockSet;
+use metrics_core::TimeRange;
+use metrics_live::{Engine as LiveEngine, LiveConfig, TailFrame, ViewId};
+use metrics_query::{AuthorizedPlan, QueryError};
+use metrics_ring::{CollectorTime, HashSeed, HotRing};
+use crate::ask::{Ask, RawScan, of_store};
+use crate::frame::{RangeFrame, RangeMeta};
+use crate::gather::{Gather, Gathering};
+use crate::leases::ReaderLeases;
+use crate::reader::Reader;
+use crate::table::Table;
+
+/// Readers at a time, and the blocks that they may hold.
+const MAX_STREAMS: usize = 256;
+const MAX_LEASES: usize = 1 << 20;
+/// The events of the ring's window that one stream remembers, so that none of them is delivered again.
+const MAX_REMEMBERED: usize = 1 << 18;
+
+/// One reader. It finds nothing once that reader is gone.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct StreamId { index: u32, generation: u32 }
+
+#[derive(Drop)]
+enum Asked {
+    Plan(AuthorizedPlan),
+    Scan(RawScan),
+    /// The live tail has the plan.
+    Followed(ViewId),
+}
+
+#[derive(Drop)]
+struct Stream {
+    generation: u32,
+    asked: Asked,
+    from_ms: u64,
+    /// Until history is taken.
+    reader: Option<Reader>,
+    leased: Vec<BlockHash>,
+    /// What the tail gave and nobody got yet.
+    waiting: Option<TailFrame>,
+    /// Events that were delivered, and when each was.
+    delivered: Table<u64>,
+    /// How many of them were left when they were last looked through.
+    kept: usize,
+    sequence: u64,
+    handoff_ms: u64,
+    until: u64,
+}
+
+#[derive(Drop)]
+pub(crate) struct Readers { leases: ReaderLeases, live: LiveEngine, streams: Vec<Option<Stream>>, generation: u32 }
+
+fn ask_of<'a>(asked: &'a Asked, live: &'a LiveEngine) -> Result<Ask<'a>, QueryError> {
+    Ok(match asked { Asked::Plan(plan) => Ask::Plan(plan), Asked::Scan(scan) => Ask::Scan(scan), Asked::Followed(view) => Ask::Plan(live.plan(*view).ok_or(QueryError::Invalid)?) })
+}
+
+/// The events since a time, or the later half of them if those are too many.
+fn remembered(all: &[(BlockHash, u64)], since_ms: u64) -> Result<Table<u64>, QueryError> {
+    let mut times = Vec::new();
+    for (_, ts_ms) in all { if *ts_ms >= since_ms { times.try_push(*ts_ms).map_err(|_| QueryError::Allocation)?; } }
+    let mut since_ms = since_ms;
+    if times.len() > MAX_REMEMBERED {
+        crate::order::sort(&mut times).map_err(of_store)?;
+        since_ms = times.get(times.len().saturating_sub(MAX_REMEMBERED / 2)).copied().unwrap_or(since_ms);
+    }
+    let mut out = Table::new();
+    for (id, ts_ms) in all { if *ts_ms >= since_ms { out.insert(*id, *ts_ms).map_err(of_store)?; } }
+    Ok(out)
+}
+
+impl Readers {
+    pub(crate) fn new(ring: &HotRing, seed: HashSeed) -> Result<Readers, QueryError> {
+        Ok(Readers { leases: ReaderLeases::new(MAX_LEASES)?, live: LiveEngine::new(ring, LiveConfig::new(), seed)?, streams: Vec::new(), generation: 0 })
+    }
+
+    pub(crate) fn leases(&self) -> &ReaderLeases { &self.leases }
+    pub(crate) fn leased(&self) -> Result<BlockSet, QueryError> { self.leases.leased() }
+
+    fn free(&mut self) -> Result<usize, QueryError> {
+        for (at, stream) in self.streams.iter().enumerate() { if stream.is_none() { return Ok(at); } }
+        if self.streams.len() >= MAX_STREAMS { return Err(QueryError::Limit); }
+        self.streams.try_push(None).map_err(|_| QueryError::Allocation)?;
+        Ok(self.streams.len() - 1)
+    }
+
+    fn place(&mut self, at: usize, asked: Asked, reader: Reader, range: TimeRange, sealed: u64) -> Result<StreamId, QueryError> {
+        let index = u32::try_from(at).map_err(|_| QueryError::Limit)?;
+        let generation = self.generation.wrapping_add(1);
+        let Some(place) = self.streams.get_mut(at) else { return Err(QueryError::Invalid); };
+        *place = Some(Stream {
+            generation, asked, from_ms: range.start_ms(), reader: Some(reader), leased: Vec::new(), waiting: None, delivered: Table::new(), kept: 0,
+            sequence: 0, handoff_ms: range.start_ms(), until: sealed,
+        });
+        self.generation = generation;
+        Ok(StreamId { index, generation })
+    }
+
+    /// Starts a reader of history up to a cursor that was sealed. `reader` has what the ring has up to there.
+    pub(crate) fn open_plan(&mut self, plan: AuthorizedPlan, reader: Reader, range: TimeRange, sealed: u64) -> Result<StreamId, QueryError> {
+        let at = self.free()?;
+        self.place(at, Asked::Plan(plan), reader, range, sealed)
+    }
+
+    pub(crate) fn open_scan(&mut self, scan: RawScan, reader: Reader, range: TimeRange, sealed: u64) -> Result<StreamId, QueryError> {
+        let at = self.free()?;
+        self.place(at, Asked::Scan(scan), reader, range, sealed)
+    }
+
+    /// Starts one that goes on live after that cursor.
+    pub(crate) fn follow(&mut self, ring: &mut HotRing, now: CollectorTime, plan: AuthorizedPlan, reader: Reader, range: TimeRange, sealed: u64) -> Result<StreamId, QueryError> {
+        let at = self.free()?;
+        let epoch = ring.ring_epoch();
+        let view = self.live.subscribe_after(ring, now, plan, epoch, sealed)?;
+        let placed = self.place(at, Asked::Followed(view), reader, range, sealed);
+        if placed.is_err() { self.live.unsubscribe(view); }
+        placed
+    }
+
+    /// Takes in what a batch changed in the ring, so that no tail misses any of it.
+    pub(crate) fn absorb(&mut self, ring: &mut HotRing, now: CollectorTime) {
+        // It only refuses another ring, or a time that the ring refused before this.
+        if self.live.view_count() > 0 { let _ = self.live.absorb(ring, now); }
+    }
+
+    fn stream(&self, id: StreamId) -> Option<&Stream> {
+        let stream = self.streams.get(id.index as usize)?.as_ref()?;
+        if stream.generation == id.generation { Some(stream) } else { None }
+    }
+
+    pub(crate) fn has_history(&self, id: StreamId) -> bool { self.stream(id).map_or(false, |stream| stream.reader.is_some()) }
+    pub(crate) fn reader(&self, id: StreamId) -> Option<&Reader> { self.stream(id)?.reader.as_ref() }
+
+    pub(crate) fn count(&self) -> usize {
+        let mut count = 0usize;
+        for stream in &self.streams { if stream.is_some() { count = count.saturating_add(1); } }
+        count
+    }
+
+    /// Ends a reader, wherever it is, and lets go of all that it holds.
+    pub(crate) fn cancel(&mut self, id: StreamId) -> bool {
+        let Readers { leases, live, streams, .. } = self;
+        let Some(place) = streams.get_mut(id.index as usize) else { return false; };
+        let Some(stream) = place else { return false; };
+        if stream.generation != id.generation { return false; }
+        for hash in &stream.leased { leases.release(*hash); }
+        if let Asked::Followed(view) = &stream.asked { live.unsubscribe(*view); }
+        *place = None;
+        true
+    }
+
+    /// Gives what a step of a reader needs. The step ends the reader if it fails, as `ended` says.
+    fn parts(&mut self, id: StreamId) -> Result<(&mut Reader, Ask<'_>, &mut Vec<BlockHash>, &mut ReaderLeases), QueryError> {
+        let Readers { leases, live, streams, .. } = self;
+        let Some(Some(stream)) = streams.get_mut(id.index as usize) else { return Err(QueryError::Invalid); };
+        if stream.generation != id.generation { return Err(QueryError::Invalid); }
+        let Stream { asked, reader, leased, .. } = stream;
+        let Some(reader) = reader else { return Err(QueryError::Invalid); };
+        Ok((reader, ask_of(asked, live)?, leased, leases))
+    }
+
+    fn ended<T: Drop>(&mut self, id: StreamId, result: Result<T, QueryError>) -> Result<T, QueryError> {
+        if result.is_err() { self.cancel(id); }
+        result
+    }
+
+    pub(crate) fn offer(&mut self, id: StreamId, key: &str) -> Result<(), QueryError> {
+        let result = self.do_offer(id, key);
+        self.ended(id, result)
+    }
+    fn do_offer(&mut self, id: StreamId, key: &str) -> Result<(), QueryError> { self.parts(id)?.0.offer(key) }
+
+    pub(crate) fn offered(&mut self, id: StreamId) -> Result<(), QueryError> {
+        let result = self.do_offered(id);
+        self.ended(id, result)
+    }
+    fn do_offered(&mut self, id: StreamId) -> Result<(), QueryError> { let (reader, ask, ..) = self.parts(id)?; reader.offered(ask) }
+
+    pub(crate) fn add_block(&mut self, id: StreamId, bytes: &[u8]) -> Result<(), QueryError> {
+        let result = self.do_add_block(id, bytes);
+        self.ended(id, result)
+    }
+    fn do_add_block(&mut self, id: StreamId, bytes: &[u8]) -> Result<(), QueryError> { self.parts(id)?.0.add_block(bytes) }
+
+    /// Makes the plan, and from then on holds each block that is still to be read.
+    pub(crate) fn plan(&mut self, id: StreamId) -> Result<bool, QueryError> {
+        let result = self.do_plan(id);
+        self.ended(id, result)
+    }
+    fn do_plan(&mut self, id: StreamId) -> Result<bool, QueryError> {
+        let (reader, ask, leased, leases) = self.parts(id)?;
+        if !reader.plan(ask)? { return Ok(false); }
+        for hash in reader.holds()? {
+            // What is in `leased` is let go again, so it may only have what is held.
+            leased.try_reserve(1).map_err(|_| QueryError::Allocation)?;
+            leases.acquire(hash)?;
+            leased.try_push(hash).map_err(|_| QueryError::Allocation)?;
+        }
+        reader.read_ring(ask)?;
+        Ok(true)
+    }
+
+    pub(crate) fn supply(&mut self, id: StreamId, raw: &[u8]) -> Result<(), QueryError> {
+        let result = self.do_supply(id, raw);
+        self.ended(id, result)
+    }
+    fn do_supply(&mut self, id: StreamId, raw: &[u8]) -> Result<(), QueryError> { let (reader, ask, ..) = self.parts(id)?; reader.supply(ask, raw) }
+
+    /// Gives history once all of it was read, and lets go of its blocks. Only a reader that follows goes on after it.
+    pub(crate) fn take_history(&mut self, id: StreamId, now_ms: u64, window_ms: u64) -> Result<RangeFrame, QueryError> {
+        let result = self.do_take_history(id, now_ms, window_ms);
+        let is_live = self.stream(id).map_or(false, |stream| matches!(stream.asked, Asked::Followed(_)));
+        if !is_live { self.cancel(id); }
+        self.ended(id, result)
+    }
+
+    fn do_take_history(&mut self, id: StreamId, now_ms: u64, window_ms: u64) -> Result<RangeFrame, QueryError> {
+        let Readers { leases, streams, .. } = self;
+        let Some(Some(stream)) = streams.get_mut(id.index as usize) else { return Err(QueryError::Invalid); };
+        if stream.generation != id.generation { return Err(QueryError::Invalid); }
+        let Some(reader) = stream.reader.take() else { return Err(QueryError::Invalid); };
+        let (Gathering { series, events, quality, seen, last_ms }, resolution) = reader.finish()?;
+        for hash in std::mem::replace(&mut stream.leased, Vec::new()) { leases.release(hash); }
+        stream.delivered = remembered(&seen, now_ms.saturating_sub(window_ms))?;
+        stream.kept = stream.delivered.len();
+        if let Some(last_ms) = last_ms { stream.handoff_ms = stream.handoff_ms.max(last_ms.saturating_add(1)); }
+        let meta = RangeMeta { sequence: 0, resolution, handoff_ms: stream.handoff_ms, after: 0, until: stream.until };
+        Ok(RangeFrame::new(meta, series, events, quality))
+    }
+
+    /// The next frame of a reader that follows, or nothing if its step isn't over or nothing came. An error loses nothing:
+    /// the next frame that comes out has it.
+    pub(crate) fn poll(&mut self, ring: &mut HotRing, id: StreamId, now: CollectorTime, window_ms: u64) -> Result<Option<RangeFrame>, QueryError> {
+        let Readers { live, streams, .. } = self;
+        let Some(Some(stream)) = streams.get_mut(id.index as usize) else { return Err(QueryError::Invalid); };
+        let Asked::Followed(view) = &stream.asked else { return Err(QueryError::Invalid); };
+        let view = *view;
+        if stream.generation != id.generation || stream.reader.is_some() { return Err(QueryError::Invalid); }
+        if stream.waiting.is_none() {
+            live.advance(ring, now)?;
+            if !live.is_due(view) { return Ok(None); }
+            stream.waiting = Some(live.tail_frame(view)?);
+        }
+        let frame = stream.build(Ask::Plan(live.plan(view).ok_or(QueryError::Invalid)?), now.unix_ms().saturating_sub(window_ms))?;
+        stream.waiting = None;
+        Ok(frame)
+    }
+}
+
+impl Stream {
+    /// Makes a frame of what waits. Nothing is noted before nothing can fail any more.
+    fn build(&mut self, ask: Ask<'_>, since_ms: u64) -> Result<Option<RangeFrame>, QueryError> {
+        let Some(tail) = &self.waiting else { return Err(QueryError::Invalid); };
+        let mut gather = Gather::new();
+        gather.take_tail(ask, tail, self.from_ms, &self.delivered)?;
+        let Gathering { series, events, quality, seen, last_ms } = gather.finish()?;
+        if series.is_empty() && events.is_empty() && quality.is_empty() { return Ok(None); }
+        if self.delivered.len() > self.kept.saturating_mul(2).saturating_add(1024) {
+            self.delivered = remembered(self.delivered.items(), since_ms)?;
+            self.kept = self.delivered.len();
+        }
+        self.delivered.make_ready(&seen).map_err(of_store)?;
+        let sequence = self.sequence.checked_add(1).ok_or(QueryError::Limit)?;
+        // There is room for all of them.
+        for (id, ts_ms) in seen { let _ = self.delivered.insert(id, ts_ms); }
+        self.sequence = sequence;
+        if let Some(last_ms) = last_ms { self.handoff_ms = self.handoff_ms.max(last_ms.saturating_add(1)); }
+        let meta = RangeMeta { sequence, resolution: Resolution::Raw, handoff_ms: self.handoff_ms, after: self.until, until: tail.meta().until };
+        self.until = meta.until;
+        Ok(Some(RangeFrame::new(meta, series, events, quality)))
+    }
+}

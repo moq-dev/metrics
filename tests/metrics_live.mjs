@@ -111,6 +111,31 @@ api.arena(() => {
 	assert.equal(core.DataQuality.bits(own.Meta.split(own.Frame.meta(frameOf())).fields.quality), 0);
 });
 
+// A tail goes on from a seal: a late sample is in it, and what the seal had isn't. Nothing of the frame is copied.
+api.arena(() => {
+	const hot = ok(ring.HotRing.new(ok(ring.Limits.new(ring.LimitsConfig.new(32_000_000n, 256, 64, 32))), ok(ring.new_seed(31n, 32n)), clock(NOW)));
+	const engine = ok(own.Engine.new(hot, own.LiveConfig.new(), ok(ring.new_seed(33n, 34n))));
+	const source = ring.Source.new(1n, core.Grant.root(), core.PrincipalRole.make("System", {}), labels([]));
+	const send = (batch_id, at, value) => {
+		const batch = wire.Batch.new(ok(wire.RunId.new(1n)), batch_id);
+		const amount = wire.SampleValue.make("Counter", { _0: wire.CounterValue.make("Integer", { _0: value }) });
+		const start = types.Option_u64.make("None", {});
+		ok(wire.Batch.push_sample(batch, ok(call(wire.MetricSample.new_typed, at, "cdn/a", "bytes", labels([["region", "eu"]]), wire.SeriesKind.make("DeltaCounterInt", { window_ms: 1000n }), start, amount))));
+		assert.equal(ring.IngestOutcome.split(ring.HotRing.ingest(hot, clock(NOW), source, batch)).tag, "Committed");
+	};
+	send(1n, NOW, 5n);
+	const after = ring.SealToken.cursor(ring.HotRing.seal(hot));
+	const query = "metrics('cdn/**', 'bytes') | rate(1s) | sum";
+	const id = ok(call(own.subscribe_query_after, engine, hot, clock(NOW), query, core.Grant.root(), ring.HotRing.ring_epoch(hot), after));
+	send(2n, NOW - 500n, 7n);
+	ok(own.Engine.advance(engine, hot, clock(NOW + 1000n)));
+	const frame = ok(own.Engine.tail_frame(engine, api.duplicate(id)));
+	assert.deepEqual([own.TailFrame.series_count(frame), inner(own.TailFrame.point_count(frame, 0)), own.TailFrame.quality_count(frame)], [1, 1, 0]);
+	const point = own.TailPointMeta.split(inner(own.TailFrame.point_meta(frame, 0, 0))).fields;
+	assert.deepEqual([point.timestamp_ms, point.cursor > after], [NOW - 500n, true]);
+	assert.equal(text(own.TailFrame.series_label_value(frame, 0, 0)), "eu");
+});
+
 const answer = (run) => (input) => `${BigInt.asUintN(64, run(api.copy(input)))}`;
-replay(api, "metrics_live", { frame: answer(own.frame_case), script: answer(own.live_cases) });
+replay(api, "metrics_live", { frame: answer(own.frame_case), script: answer(own.live_cases), tail: answer(own.tail_cases) });
 console.log("metrics_live wasm32 contract passed");

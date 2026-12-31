@@ -59,7 +59,7 @@ pub struct NativeLogStore {
     /// only once.
     open: Option<(String, File)>,
     /// Holds the lock on the directory.
-    _lock: File,
+    lock: File,
 }
 
 impl NativeLogStore {
@@ -81,7 +81,7 @@ impl NativeLogStore {
         Ok(Self {
             directory,
             open: None,
-            _lock: lock,
+            lock,
         })
     }
 
@@ -98,6 +98,13 @@ impl NativeLogStore {
         let (_, file) = self.open.as_mut().expect("the file was just opened");
         file.write_all(bytes)?;
         file.sync_data()
+    }
+}
+
+impl Drop for NativeLogStore {
+    fn drop(&mut self) {
+        // A process that is being started has a copy of the file until it runs, which would keep the lock.
+        let _ = self.lock.unlock();
     }
 }
 

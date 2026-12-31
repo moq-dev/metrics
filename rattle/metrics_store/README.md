@@ -61,9 +61,60 @@ Blocks are `<tenant>/<resolution>/<start>-<end>-<hash>.blk`, with 19 digits for 
 
 `delete_tenant` removes the objects of a tenant and empties the cache. It doesn't touch the window, the log or the flush files, which have copies of recent blocks for about two windows. Stop the tenant's ingest first, and delete again after that time.
 
-`compact` merges and rolls up the blocks of one tenant and deletes what was replaced or is too old. It takes no leases of readers into account yet, so don't run it while others read the same tenant. `stranded` blocks are worth an alarm.
+`compact` merges and rolls up the blocks of one tenant and deletes what was replaced or is too old. A block that a [reader](#range-reads) holds stays until the last one is through. `stranded` blocks are worth an alarm.
 
 `BlockCache` is charged for a block and for the index that is decoded from it.
+
+## Range reads
+
+A reader gets every sample and event of a range once, whichever tier has it, and a live range goes on into the window without a gap. `StoreDriver` does the I/O and the `Engine` decides everything else.
+
+| Call | What it gives |
+| --- | --- |
+| `query(plan, range, config, now)` | One `RangeFrame` with all up to now. The plan is an `AuthorizedPlan` |
+| `scan_raw_series(scan, range, config, now)` | The same for a `RawScan`, which PromQL and root operators use |
+| `subscribe(plan, range, config, now)` | A `StreamId` for a live range |
+| `next_frame(id, now)` | History first, and then what came since, about once a second. Nothing if none is due |
+| `unsubscribe(id)` | Ends it |
+
+`config` is the `CompactConfig` that `compact` has. A `RangeFrame` has points and not results: the increases of counters and histograms, gauges, events and event counts, each by its series. The caller evaluates `rate`, `sum` and the like, so for a full first window it has to ask from one window earlier.
+
+### Which tier answers
+
+The coarsest tier that fits is read, and what it doesn't have yet comes from finer blocks and the window. A tier fits if its width divides the step, the window and both ends of the range, and if it still keeps the start of the range. `RetentionHorizons` says so from the clock and the retention windows alone. Hours without samples, a range that is wider than the data and a live range are all fine.
+
+- Some questions need each sample: events as they are, `delta`, and scans for `Raw`, `Delta` or `Irate`. Only raw blocks and the window answer those.
+- A gauge that was rolled up counts as the last sample of its bucket, at the time of that.
+- If no tier fits, the answer is `ResolutionUnavailable`. It is never a coarser one than was asked for.
+
+### Each sample once
+
+Only provenance says what is in a block, and its times don't. A raw block may be a merge of many flushes, each of which has a rollup of its own. So the reader also takes in the rollups over the whole span of each raw block, even where they are outside of the range, and skips a block if what it has is replaced or covered. This holds while blocks and all that they were merged from are there together, as after a compaction that was cut off.
+
+Events are told apart by `(scope, emitter_id, run_id, seq)`. A count adds the numbers of rollups to the events of raw blocks and the window. It reads the raw events that a rollup counted as well, so one of those that comes again isn't counted again. There are two limits:
+
+- A rollup only has a number. If a sender repeats an event in another batch after the window let go of the first one, and both were rolled up apart, a count has both. Events as they are have it once.
+- A block that shares only some of its sources with others can't be taken apart. It is left out, and the frame has `LATE_OR_LAGGED`. Compaction reports such a block as `stranded`, and a store never makes one.
+
+### From history to live
+
+One seal of the window cuts between the two. History has every cursor up to it, and the frames after it have each later one, whatever its time is. So a sample that comes late is in the next frame. `RangeMeta` has the span of cursors of each frame, and `handoff_ms`, which is one past the latest time so far and never falls.
+
+A live frame may have events that history had already, if a sender repeats them after a restart. The reader remembers those of the last window and leaves them out. Samples that are too old for the window go straight to blocks, so no live frame has them. Ask again to see them.
+
+### Quality
+
+Each mark of a frame is at its own scope, and what is wrong at a scope that has nothing to do with the selected ones isn't in it. What was folded above the selected scopes is `OVERFLOW_EXCLUDED` if it may have samples of the plan. A series whose kind the plan has no meaning for is skipped with `TYPE_MISMATCH_SKIPPED`, and `TypeMismatch` is the answer if there are no others.
+
+A `RawScan` has every series by itself, with its folded labels and its overflow class. Its `Grant` is checked when it is made. Without a selector it is of all scopes and of the overflow of the root, which only the root grant may see.
+
+### What a reader holds
+
+Once its plan is made, a reader holds each block that it still has to read, and `compact` deletes none of those. It lets go when history is taken, when any step fails, and when it is cancelled. There are at most 256 readers. An answer takes at most 256 MiB, and a larger one is refused with `Limit`.
+
+A flush that failed has samples that no reader could find, so a reader ends that flush first, or fails.
+
+The driver reads a whole block even if only its footer is wanted ([issue 98](https://github.com/moq-dev/metrics/issues/98)). The cache keeps it for the pages.
 
 ## Proofs
 
@@ -81,10 +132,17 @@ Blocks are `<tenant>/<resolution>/<start>-<end>-<hash>.blk`, with 19 digits for 
 | Nothing outside of a source's grant and role is written, also after a replay. | **Tested.** The checks themselves are proven in [metrics_core](../metrics_core/README.md). |
 | A block and its marks have the scopes of one tenant only. | **Tested**. |
 | The cache stays within its budget. | **Tested**. |
+| A reader gets what a plain list of all that was sent has, or `ResolutionUnavailable` exactly if no tier that fits keeps the range. | **Tested** in Rust with random traffic, late samples, history, flushes, compactions, restarts, compactions that were cut off, and deleted blocks that came back. No theorem says it. |
+| A live range has each sample and event once, from hour rollups through minutes, raw blocks and the window to live frames, also if it comes late, at the same millisecond, or from a run after a restart. | **Tested** in Rust against the same list. No theorem says it. |
+| No scan passes its grant, and only the root grant scans without a selector. | **Tested**. The grant checks themselves are proven in [metrics_core](../metrics_core/README.md), and what a plan selects in [metrics_live](../metrics_live/README.md). |
+| What is wrong at one scope is said there and at no other, by the window, raw blocks, rollups and live frames alike. | **Tested** in Rust. |
+| Compaction deletes no block that a reader holds, and a reader that ended holds none. | That compaction leaves held blocks alone is **proven** in [metrics_compact](../metrics_compact/README.md). That a reader holds what it reads, and lets go after success, cancellation and a failure at each read, is **tested** in Rust. |
+| A reader without memory ends and holds nothing, and a live frame that couldn't be made comes with the next try. | **Tested** in Rust by refusing each allocation of each step in turn. |
+| Rust and wasm32 give the same frames. | **Tested** in [Node.js](../../tests/metrics_store.mjs), which repeats Rust's answers over blocks, the window and live frames. |
 <!-- /proven -->
 
 The proof ends at MIR. `mir2rs`, `snek js` and `rustc` are tested, not proven. The files in [native_ffi](native_ffi) are plain Rust that no proof covers: the order of the steps in [driver.rs](native_ffi/driver.rs), POSIX files in [disk.rs](native_ffi/disk.rs), the local and HTTP object stores in [object_store.rs](native_ffi/object_store.rs), and [zstd.rs](native_ffi/zstd.rs). The HTTP store is given a transport by its caller, and is tested with one in memory, not with S3, B2 or R2. [Issue 94](https://github.com/moq-dev/metrics/issues/94) moves the files to Rattle's `std::fs::logged`.
 
 ## Checks
 
-`just prove` checks the committed MIR hashes on Linux. `just test-crate metrics_store metrics_store --include-tests` runs the tests above, and the deterministic cases as wasm32.
+`just prove` checks the committed MIR hashes on Linux. `just test-crate metrics_store metrics_store --include-tests` runs the tests above in Rust, and the deterministic cases and recorded readers as wasm32. `METRICS_FUZZ_ITERS=300` runs more of the random ones.

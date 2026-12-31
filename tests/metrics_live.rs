@@ -1183,10 +1183,11 @@ fn the_ring_and_the_engine_answer_the_recorded_cases_like_the_interpreter() {
             .collect();
         let answer = match parts[0] {
             "live_cases" => live_cases(&input),
+            "tail_cases" => tail_cases(&input),
             _ => frame_case(&input),
         };
         assert_eq!(answer.to_string(), parts[2], "{line}");
-        assert!(parts[0] != "live_cases" || answer != 0, "{line}");
+        assert!(parts[0] == "frame_case" || answer != 0, "{line}");
         count += 1;
     }
     assert!(count > 9);
@@ -2257,9 +2258,496 @@ fn hostile_frames_and_scripts_are_the_same_everywhere() {
     }
     for _ in 0..fuzz::iterations(60) {
         let script: Vec<u8> = (0..4 * rng.below(60)).map(|_| rng.next() as u8).collect();
+        let answer = tail_cases(&script);
+        assert!(answer != 0, "a script failed: {script:?}");
+        parity.add("tail", &script, &answer.to_string());
         let answer = live_cases(&script);
         assert_ne!(answer, 0, "{script:?}");
         parity.add("script", &script, &answer.to_string());
     }
     parity.write();
+}
+
+/// A point or event as a reader of the ring sees it: its cursor, scope, class, time and value.
+type Held = BTreeMap<u64, (String, u8, u64, String)>;
+
+fn class_of(class: SeriesClass) -> u8 {
+    match class {
+        SeriesClass::Exact => 0,
+        SeriesClass::Overflow(OverflowClass::Detail) => 1,
+        SeriesClass::Overflow(OverflowClass::CatchAll) => 2,
+    }
+}
+
+fn counter_text(value: CounterValue) -> String {
+    match value {
+        CounterValue::Integer(value) => value.to_string(),
+        CounterValue::Float(value) => format!("{:?}", value.get()),
+    }
+}
+
+fn gauge_text(value: GaugeValue) -> String {
+    match value {
+        GaugeValue::Integer(value) => value.to_string(),
+        GaugeValue::Float(value) => format!("{:?}", value.get()),
+    }
+}
+
+/// Notes everything of a name below `cdn` that the ring has now. Later calls replace what other samples joined.
+fn hold(ring: &HotRing, name: &str, held: &mut Held) {
+    let mut at = ring.next_series(None);
+    while let Some(key) = at {
+        at = ring.next_series(Some(key));
+        let scope = ring.series_scope(key).unwrap();
+        if ring.series_name(key) != Some(name) || !is_below("cdn", scope) {
+            continue;
+        }
+        for index in 0..ring.series_point_count(key).unwrap() {
+            let value = match (
+                ring.point_counter(key, index),
+                ring.point_gauge(key, index),
+                ring.point_histogram(key, index),
+            ) {
+                (Some(value), _, _) => counter_text(value),
+                (_, Some(value), _) => gauge_text(value),
+                (_, _, Some(value)) => format!("{} {}", value.count, value.sum.get()),
+                _ => "end".to_owned(),
+            };
+            let class = class_of(ring.series_class(key).unwrap());
+            let time = ring.point_timestamp_ms(key, index).unwrap();
+            held.insert(
+                ring.point_cursor(key, index).unwrap(),
+                (scope.to_owned(), class, time, value),
+            );
+        }
+    }
+}
+
+fn hold_events(ring: &HotRing, held: &mut Held) {
+    for key in std::iter::successors(ring.oldest_event(), |key| ring.newer_event(*key)) {
+        let scope = ring.event_scope(key).unwrap();
+        if is_below("cdn", scope) {
+            let time = ring.event_timestamp_ms(key).unwrap();
+            let seq = ring.event_seq(key).unwrap().to_string();
+            held.insert(
+                ring.event_cursor(key).unwrap(),
+                (scope.to_owned(), 0, time, seq),
+            );
+        }
+    }
+}
+
+/// What a frame of a tail has, and the quality of each scope.
+fn read_tail(frame: &TailFrame) -> (Held, BTreeMap<String, u8>) {
+    let mut held = Held::new();
+    for series in 0..frame.series_count() {
+        let mut last = 0;
+        for at in 0..frame.point_count(series).unwrap() {
+            let point = frame.point_meta(series, at).unwrap();
+            assert!(point.cursor > last, "out of order");
+            last = point.cursor;
+            let value = match (
+                frame.point_counter(series, at),
+                frame.point_gauge(series, at),
+                frame.point_histogram(series, at),
+            ) {
+                (Some(value), _, _) => counter_text(value),
+                (_, Some(value), _) => gauge_text(value),
+                (_, _, Some(value)) => format!("{} {}", value.count, value.sum.get()),
+                _ => "end".to_owned(),
+            };
+            let row = (
+                frame.series_scope(series).unwrap().to_owned(),
+                class_of(frame.series_class(series).unwrap()),
+                point.timestamp_ms,
+                value,
+            );
+            assert!(held.insert(point.cursor, row).is_none(), "came twice");
+        }
+    }
+    for at in 0..frame.event_count() {
+        let row = (
+            frame.event_scope(at).unwrap().to_owned(),
+            0,
+            frame.event_timestamp_ms(at).unwrap(),
+            frame.event_seq(at).unwrap().to_string(),
+        );
+        let cursor = frame.event_cursor(at).unwrap();
+        assert!(held.insert(cursor, row).is_none(), "came twice");
+    }
+    let quality = (0..frame.quality_count())
+        .map(|at| {
+            let scope = frame.quality_scope(at).unwrap().to_owned();
+            (scope, frame.quality_at(at).unwrap().bits())
+        })
+        .collect();
+    (held, quality)
+}
+
+impl Fixture {
+    /// Seals the ring, and follows it from there.
+    fn tail(&mut self, query: &str) -> ViewId {
+        let after = self.ring.seal().cursor();
+        self.tail_after(query, after)
+            .unwrap_or_else(|error| panic!("{query}: {error:?}"))
+    }
+
+    fn tail_after(&mut self, query: &str, after: u64) -> Result<ViewId, QueryError> {
+        let epoch = self.ring.ring_epoch();
+        subscribe_query_after(
+            &mut self.engine,
+            &mut self.ring,
+            clock(self.now),
+            query,
+            Grant::root(),
+            epoch,
+            after,
+        )
+    }
+
+    fn follow(&mut self, later: u64, id: ViewId) -> TailFrame {
+        self.now += later;
+        self.advance();
+        self.engine.tail_frame(id).expect("a frame")
+    }
+}
+
+const TAILS: [(&str, &str); 4] = [
+    ("metrics('cdn/**', 'bytes') | increase(5s) | sum", "bytes"),
+    ("metrics('cdn/**', 'load') | raw | max", "load"),
+    (
+        "metrics('cdn/**', 'latency') | increase(5s) | count",
+        "latency",
+    ),
+    ("events('cdn/**')", ""),
+];
+
+/// Each frame has exactly what the ring got between its two cursors, and each begins where the one before ended.
+#[test]
+fn a_tail_has_every_cursor_after_the_seal_once() {
+    let mut seen = [0u32; 6];
+    fuzz::cases("a_tail", 60, |rng| {
+        let mut limits = if rng.one_in(2) { narrow() } else { roomy() };
+        limits.idle_ttl_ms = 9_000;
+        limits.window_ms = 60_000;
+        limits.max_deltas = *rng.pick(&[8, 4096, 4096]);
+        let mut f = Fixture::new(limits, LiveConfig::new());
+        // Whoever looks after each batch misses nothing, however little room the ring has.
+        let is_prompt = rng.one_in(2);
+        let mut totals = BTreeMap::new();
+        for _ in 0..rng.below(10) {
+            let mut batch = f.batch();
+            random_sample(rng, &mut batch, f.now, &mut totals, false);
+            f.ingest(&batch);
+        }
+        let ids = TAILS.map(|(query, _)| f.tail(query));
+        let mut until = [f.ring.seal().cursor(); 4];
+        let mut held: [Held; 4] = Default::default();
+        let mut seq = 0;
+        for _ in 0..40 {
+            let mut was_lagged = false;
+            for _ in 0..rng.below(5) {
+                let mut batch = f.batch();
+                for _ in 0..1 + rng.below(6) {
+                    let is_crowded = rng.one_in(3);
+                    random_sample(rng, &mut batch, f.now, &mut totals, is_crowded);
+                }
+                f.ingest(&batch);
+                if is_prompt {
+                    was_lagged |= f.ring.is_lagged();
+                    for ((_, name), held) in TAILS.iter().zip(&mut held).take(3) {
+                        hold(&f.ring, name, held);
+                    }
+                    f.advance();
+                }
+                if rng.one_in(2) {
+                    seq += 1;
+                    f.event(seq, rng.pick(&SCOPES), "seen", &[]);
+                }
+                for ((_, name), held) in TAILS.iter().zip(&mut held).take(3) {
+                    hold(&f.ring, name, held);
+                }
+                hold_events(&f.ring, &mut held[3]);
+                if rng.one_in(3) {
+                    f.now += rng.below(300);
+                    was_lagged |= f.ring.is_lagged();
+                    f.advance();
+                }
+            }
+            f.now += 1000 + rng.below(1500);
+            if rng.one_in(4) {
+                f.sweep();
+            }
+            was_lagged |= f.ring.is_lagged();
+            f.advance();
+            for (at, id) in ids.into_iter().enumerate() {
+                let frame = f.engine.tail_frame(id).unwrap();
+                let meta = frame.meta();
+                assert_eq!(meta.after, until[at], "a gap");
+                assert!(meta.until >= meta.after);
+                until[at] = meta.until;
+                let (got, quality) = read_tail(&frame);
+                let want: Held = held[at]
+                    .iter()
+                    .filter(|(cursor, _)| **cursor > meta.after && **cursor <= meta.until)
+                    .map(|(cursor, row)| (*cursor, row.clone()))
+                    .collect();
+                assert!(held[at].range(meta.until + 1..).next().is_none());
+                if was_lagged {
+                    assert!(quality["cdn"] & LAGGED != 0);
+                    seen[0] += 1;
+                }
+                // What the ring let go of before the tail could read it is gone, and it says so.
+                let is_told = quality
+                    .get("cdn")
+                    .is_some_and(|it| it & (LAGGED | SHED) != 0);
+                if (was_lagged || (!is_prompt && is_told)) && got != want {
+                    assert!(got.iter().all(|row| want.get(row.0) == Some(row.1)));
+                    seen[1] += 1;
+                    continue;
+                }
+                assert_eq!(got, want, "{}", TAILS[at].0);
+                seen[2] += u32::from(!got.is_empty());
+                seen[3] += u32::from(got.values().any(|row| row.1 != 0));
+                let is_folded = quality.values().any(|quality| quality & FOLDED != 0);
+                assert!(is_folded || got.values().all(|row| row.1 == 0 || row.3 == "end"));
+                let newest = got.values().map(|row| row.2).max().unwrap_or(0);
+                seen[4] += u32::from(got.values().next_back().is_some_and(|row| row.2 < newest));
+                seen[5] += u32::from(quality.is_empty());
+            }
+        }
+    });
+    let [lagged, _, whole, folded, late, exact] = seen;
+    assert!(
+        [lagged, whole, folded, late, exact]
+            .iter()
+            .all(|it| *it > 20),
+        "{seen:?}"
+    );
+}
+
+#[test]
+fn a_tail_takes_a_late_sample_and_none_from_before_its_cursor() {
+    let mut f = Fixture::roomy();
+    let kind = SeriesKind::DeltaCounterInt { window_ms: 1000 };
+    f.count("cdn/a", "bytes", &[("region", "eu")], 7);
+    let after = f.ring.seal().cursor();
+    f.count("cdn/a", "bytes", &[("region", "eu")], 8);
+    // The reader sealed before the last sample came, so that one is new.
+    let id = f.tail_after(TAILS[0].0, after).unwrap();
+    f.send(
+        NOW - 2000,
+        "cdn/a",
+        "bytes",
+        &[("region", "eu")],
+        kind,
+        integer(9),
+    );
+    let frame = f.follow(0, id);
+    assert_eq!((frame.meta().sequence, frame.meta().after), (0, after));
+    assert_eq!((frame.series_count(), frame.quality_count()), (1, 0));
+    assert_eq!(frame.series_scope(0), Some("cdn/a"));
+    assert_eq!(frame.series_name(0), Some("bytes"));
+    assert!(frame.series_kind(0) == Some(StreamKind::DeltaInteger));
+    let label = (
+        frame.series_label_key(0, 0),
+        frame.series_label_value(0, 0),
+        frame.series_label_folded(0, 0),
+    );
+    assert_eq!(label, (Some("region"), Some("eu"), Some(false)));
+    let point = |at| {
+        let time = frame.point_meta(0, at).unwrap().timestamp_ms;
+        (time, counter_text(frame.point_counter(0, at).unwrap()))
+    };
+    let late = (NOW - 2000, "9".to_owned());
+    assert_eq!([point(0), point(1)], [(NOW, "8".to_owned()), late]);
+    let empty = f.follow(1000, id);
+    assert_eq!(
+        (empty.meta().sequence, empty.meta().after),
+        (1, frame.meta().until)
+    );
+    assert_eq!((empty.series_count(), empty.event_count()), (0, 0));
+}
+
+#[test]
+fn a_tail_keeps_what_the_ring_let_go_of() {
+    let mut f = Fixture::roomy();
+    let id = f.tail(TAILS[0].0);
+    f.count("cdn/a", "bytes", &[("region", "eu")], 7);
+    f.advance();
+    f.sleep(2_000_000);
+    assert_eq!(f.ring.series_count(), 0);
+    let frame = f.follow(0, id);
+    assert_eq!(read_tail(&frame).0.len(), 1);
+    assert_eq!(f.engine.view_sizes(id).unwrap().groups, 0);
+}
+
+#[test]
+fn a_tail_only_goes_on_from_a_seal_of_its_ring_and_is_its_own() {
+    let mut f = Fixture::roomy();
+    f.count("cdn/a", "bytes", &[], 1);
+    let after = f.ring.seal().cursor();
+    let invalid = Some(QueryError::Invalid);
+    assert_eq!(f.tail_after(TAILS[0].0, after + 1).err(), invalid);
+    let other = subscribe_query_after(
+        &mut f.engine,
+        &mut f.ring,
+        clock(NOW),
+        TAILS[0].0,
+        Grant::root(),
+        after as u128,
+        after,
+    );
+    assert_eq!(other.err(), invalid);
+    let foreign = subscribe_query_after(
+        &mut f.engine,
+        &mut f.ring,
+        clock(NOW),
+        TAILS[0].0,
+        Grant::parse("edge").unwrap(),
+        0,
+        after,
+    );
+    assert_eq!(foreign.err(), Some(QueryError::Unauthorized));
+    let one = f.tail(TAILS[0].0);
+    let two = f.tail(TAILS[0].0);
+    let shared = f.subscribe(TAILS[0].0).unwrap();
+    assert!(one != two && f.engine.view_count() == 3);
+    f.advance();
+    assert_eq!(f.engine.frame(one).err(), Some(QueryError::Unsupported));
+    assert_eq!(
+        f.engine.tail_frame(shared).err(),
+        Some(QueryError::Unsupported)
+    );
+    assert!(f.engine.unsubscribe(one) && !f.engine.unsubscribe(one));
+    assert_eq!(f.engine.view_count(), 2);
+    assert_eq!(f.engine.tail_frame(one).err(), invalid);
+}
+
+#[test]
+fn a_tail_says_what_is_wrong_at_its_own_scope_once() {
+    let mut config = roomy();
+    config.max_series_per_scope = 2;
+    config.max_detail_series = 1;
+    config.max_prefix_detail = 1;
+    let mut f = Fixture::new(config, LiveConfig::new());
+    let id = f.tail("metrics('cdn/**', 'bytes') | increase(5s) | sum");
+    let filtered = "metrics('cdn/**', 'bytes') | increase(5s) | sum | where region == 'eu'";
+    let filtered = f.tail(filtered);
+    f.count("cdn/fine", "bytes", &[("region", "eu")], 1);
+    f.gauge("cdn/odd", "bytes", &[("region", "eu")], 1.0);
+    for at in 0..40 {
+        let user = format!("u{at}");
+        f.count(
+            "cdn/a/deep",
+            "bytes",
+            &[("region", "eu"), ("user", &user)],
+            1,
+        );
+    }
+    let quality = read_tail(&f.follow(0, id)).1;
+    assert_eq!(quality["cdn/odd"], MISMATCH);
+    assert_eq!(quality["cdn/a/deep"], FOLDED);
+    assert!(!quality.contains_key("cdn/fine") && !quality.contains_key("cdn"));
+    let quality = read_tail(&f.engine.tail_frame(filtered).unwrap()).1;
+    assert!(quality["cdn/a/deep"] & EXCLUDED != 0);
+    assert!(read_tail(&f.follow(1000, id)).1.is_empty());
+    // A scope that has no room for a gauge refuses it.
+    let load = f.tail(TAILS[1].0);
+    for region in ["eu", "us", "ap"] {
+        f.gauge("cdn/odd", "load", &[("region", region)], 1.0);
+    }
+    assert_eq!(read_tail(&f.follow(1000, load)).1["cdn/odd"], SHED);
+    f.now += 1;
+    assert!(read_tail(&f.follow(1000, load)).1.is_empty());
+}
+
+#[test]
+fn a_tail_that_nobody_reads_is_bounded_and_says_what_it_lacks() {
+    let mut live = LiveConfig::new();
+    live.max_pending = 4;
+    let mut f = Fixture::new(roomy(), live);
+    let id = f.tail(TAILS[0].0);
+    for _ in 0..10 {
+        f.now += 1;
+        f.count("cdn/a", "bytes", &[], 1);
+        f.advance();
+    }
+    assert_eq!(f.engine.view_sizes(id).unwrap().members, 4);
+    let (held, quality) = read_tail(&f.follow(0, id));
+    assert_eq!((held.len(), quality["cdn"]), (4, SHED));
+    f.now += 1000;
+    f.count("cdn/a", "bytes", &[], 1);
+    let (held, quality) = read_tail(&f.follow(0, id));
+    assert_eq!((held.len(), quality.len()), (1, 0));
+}
+
+#[test]
+fn a_tail_loses_nothing_to_a_refused_allocation() {
+    for (query, _) in TAILS {
+        let busied = || {
+            let mut f = Fixture::roomy();
+            busy(&mut f, 0);
+            let after = f.ring.seal().cursor();
+            busy(&mut f, 1);
+            f.advance();
+            (f, after)
+        };
+        alloc::sweep(
+            "subscribe_after",
+            busied,
+            || (),
+            |(f, after), ()| f.tail_after(query, *after),
+            |error| *error == QueryError::Allocation || *error == QueryError::Invalid,
+            |(f, _), id| {
+                let held = id.map(|id| read_tail(&f.follow(0, id)));
+                (f.engine.view_count(), held)
+            },
+        );
+        alloc::sweep(
+            "tail_frame",
+            || {
+                let (mut f, after) = busied();
+                let id = f.tail_after(query, after).unwrap();
+                f.advance();
+                (f, id)
+            },
+            || (),
+            |(f, id), ()| f.engine.tail_frame(*id),
+            |error| *error == QueryError::Allocation,
+            |_, frame| frame.map(|frame| (frame.meta().sequence, read_tail(&frame))),
+        );
+        for refusal in [alloc::Refusal::Once, alloc::Refusal::Onward] {
+            for after in 0.. {
+                let _step = alloc::Step::new("advance a tail", "refused allocation", after);
+                let mut f = Fixture::roomy();
+                let id = f.tail(query);
+                busy(&mut f, 0);
+                f.follow(0, id);
+                f.now += 1000;
+                busy(&mut f, 1);
+                let mut want = Held::new();
+                match TAILS.iter().find(|tail| tail.0 == query).unwrap().1 {
+                    "" => hold_events(&f.ring, &mut want),
+                    name => hold(&f.ring, name, &mut want),
+                }
+                let now = clock(f.now);
+                let (result, refused) =
+                    alloc::refuse(after, refusal, || f.engine.advance(&mut f.ring, now));
+                assert_eq!(result, Ok(()));
+                if refused == 0 {
+                    assert!(after > 3, "{query}: {after}");
+                    break;
+                }
+                let frame = f.engine.tail_frame(id).unwrap_or_else(|error| {
+                    assert_eq!(error, QueryError::Allocation);
+                    let frame = f.follow(0, id);
+                    assert_eq!(read_tail(&frame).1["cdn"], LAGGED);
+                    frame
+                });
+                want.retain(|cursor, _| *cursor > frame.meta().after);
+                assert_eq!(read_tail(&frame).0, want, "{query} {after}");
+            }
+        }
+    }
 }

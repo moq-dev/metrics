@@ -1,17 +1,23 @@
 //! Small contract cases, which the interpreter, Rust and wasm run alike.
 
-use metrics_block::{BlockHash, Resolution};
-use metrics_core::{Grant, PrincipalRole, Scope};
+use metrics_block::{BlockHash, Index, Resolution};
+use metrics_core::{Grant, PrincipalRole, Scope, ScopeKind, ScopeSelector, TimeRange};
+use metrics_query::{AggregateOp, AuthorizedPlan, Plan, QueryError, QueryKind, RateOp, WindowSpec};
 use metrics_wire::{Batch, CounterValue, MetricSample, RunId, SampleValue, SeriesKind, WireError};
 use metrics_wire::model::Labels;
+use crate::ask::{RawOperator, RawScan, of_store};
 use crate::codec::copy_bytes;
 use crate::cold::{BlockCache, ColdKey, MockStore};
+use crate::compact::CompactConfig;
 use crate::durable::{DurabilityMode, record_at, scan_segment};
 use crate::engine::{Engine, StoreConfig};
 use crate::error::StoreError;
 use crate::flush::FlushFile;
+use crate::frame::RangeFrame;
 use crate::historical::{Snapshot, SnapshotTable};
+use crate::leases::ReaderLeases;
 use crate::source::{Envelope, FrameSource, of_wire};
+use crate::streams::StreamId;
 
 const NOW_MS: u64 = 1_700_000_000_000;
 
@@ -102,4 +108,116 @@ pub fn cache_case(_data: &[u8]) -> bool {
     if cache.used_bytes() != 7 || cache.get("a").is_err() { return false; }
     if cache.insert("b", b"5678", 4) != Ok(true) { return false; }
     cache.len() == 1 && cache.get("b").is_ok() && cache.get("a").is_err()
+}
+
+fn text(text: &str) -> Result<String, StoreError> { crate::codec::copy_text(text) }
+
+/// The increase of the requests in each second.
+fn increases(window_ms: u64) -> Result<AuthorizedPlan, QueryError> {
+    let selector = ScopeSelector::new(ScopeKind::Recursive, "tenant").map_err(QueryError::from_core)?;
+    let kind = QueryKind::Metrics { name: text("requests").map_err(of_store)?, rate: RateOp::Increase { window_ms }, aggregate: AggregateOp::Sum, group_by: Vec::new(), topk: None };
+    Plan::new(selector, kind, Vec::new(), WindowSpec { every_ms: window_ms, staleness_ms: 90_000 })?.authorize(&Grant::root())
+}
+
+/// Stores a flush as it is, for a host that doesn't compress.
+fn flush(engine: &mut Engine, objects: &mut MockStore, now_ms: u64) -> Result<(), StoreError> {
+    if !engine.seal(now_ms)? { return Ok(()); }
+    for _ in 0..8 {
+        let Some(page) = engine.page() else { break; };
+        let stored = copy_bytes(page)?;
+        engine.supply(stored)?;
+    }
+    engine.close()?;
+    for at in 0..engine.flush_block_count() {
+        if let (Some(key), Some(block)) = (engine.flush_key(at), engine.flush_bytes(at)) { objects.put_if_absent(key, block)?; }
+    }
+    engine.commit()?;
+    Ok(())
+}
+
+/// Lets a reader have all that it wants, and says how much it held while it read.
+fn history(engine: &mut Engine, objects: &mut MockStore, id: StreamId) -> Result<(RangeFrame, u64), QueryError> {
+    for at in 0..2 {
+        let Some(prefix) = engine.list_prefix(id, at) else { break; };
+        let keys = objects.list(prefix, None).map_err(of_store)?;
+        for key in &keys { engine.offer(id, key.as_str())?; }
+    }
+    engine.offered(id)?;
+    for _ in 0..3 {
+        for _ in 0..8 {
+            let Some(key) = engine.wants_block(id) else { break; };
+            let block = objects.get(key).map_err(of_store)?;
+            engine.add_block(id, &block)?;
+        }
+        if engine.plan_reads(id)? { break; }
+    }
+    let held = engine.lease_count();
+    for _ in 0..8 {
+        let (Some(key), Some(page)) = (engine.wants_page_of(id), engine.wants_page(id)) else { break; };
+        let block = objects.get(key).map_err(of_store)?;
+        let index = Index::open(&block, block.len() as u64).map_err(crate::ask::of_block)?;
+        let raw = index.stored(page, &block).map_err(crate::ask::of_block)?;
+        engine.supply_page(id, raw)?;
+    }
+    Ok((engine.take_history(id)?, held))
+}
+
+fn take(engine: &mut Engine, batch_id: u64, ts_ms: u64, total: u64) -> Result<(), QueryError> {
+    let envelope = envelope(batch_id, ts_ms, total).map_err(of_store)?;
+    engine.admit(ts_ms, &envelope).map_err(of_store)?;
+    engine.apply(ts_ms, &envelope).map_err(of_store)
+}
+
+fn increase_of(frame: &RangeFrame) -> u64 {
+    let mut sum = 0u64;
+    for point in 0..frame.point_count(0).unwrap_or(0) { sum = sum.saturating_add(frame.point_integer(0, point).unwrap_or(0)); }
+    if frame.series_count() > 1 { 0 } else { sum }
+}
+
+/// A block, the ring beyond it and then the live tail are one stream. What a reader asks for in vain leaves nothing held.
+fn stitched() -> Result<bool, QueryError> {
+    let mut engine = small_engine().map_err(of_store)?;
+    let mut objects = MockStore::new().map_err(of_store)?;
+    let config = CompactConfig::new();
+    take(&mut engine, 1, NOW_MS, 5)?;
+    flush(&mut engine, &mut objects, NOW_MS).map_err(of_store)?;
+    take(&mut engine, 2, NOW_MS + 5, 8)?;
+    let range = TimeRange::closed(NOW_MS, NOW_MS + 6).ok_or(QueryError::Invalid)?;
+    let id = engine.open_query(increases(1000)?, range, config, NOW_MS + 5)?;
+    let (frame, held) = history(&mut engine, &mut objects, id)?;
+    if increase_of(&frame) != 8 || frame.point_count(0) != Some(2) || frame.meta().handoff_ms != NOW_MS + 6 { return Ok(false); }
+    if held != 1 || engine.lease_count() != 0 || engine.reader_count() != 0 { return Ok(false); }
+
+    let id = engine.follow(increases(1000)?, TimeRange::live(NOW_MS), config, NOW_MS + 5)?;
+    let (frame, _) = history(&mut engine, &mut objects, id)?;
+    if increase_of(&frame) != 8 { return Ok(false); }
+    take(&mut engine, 3, NOW_MS + 7, 10)?;
+    flush(&mut engine, &mut objects, NOW_MS + 8).map_err(of_store)?;
+    let Some(next) = engine.poll(id, NOW_MS + 1005)? else { return Ok(false); };
+    let (old, new) = (frame.meta(), next.meta());
+    if increase_of(&next) != 2 || new.sequence != 1 || new.after != old.until || new.until <= new.after || new.handoff_ms != NOW_MS + 8 { return Ok(false); }
+    if engine.poll(id, NOW_MS + 2005)?.is_some() || !engine.cancel(id) || engine.cancel(id) { return Ok(false); }
+
+    // A minute doesn't go into 90 seconds, and by then only rollups are kept.
+    let later = NOW_MS + 8 * 86_400_000;
+    let id = engine.open_query(increases(90_000)?, range, config, later)?;
+    let refused = match history(&mut engine, &mut objects, id) { Ok(_) => None, Err(error) => Some(error) };
+    if refused != Some(QueryError::ResolutionUnavailable) || engine.reader_count() != 0 { return Ok(false); }
+    let grant = Grant::parse("tenant").map_err(QueryError::from_core)?;
+    let denied = match RawScan::new(grant, None, None, Vec::new(), 1000, 1000, RawOperator::Raw) { Ok(_) => None, Err(error) => Some(error) };
+    Ok(denied == Some(QueryError::Unauthorized))
+}
+
+pub fn query_case(_data: &[u8]) -> bool { stitched() == Ok(true) }
+
+/// Two readers can hold a block, and it is free once both are done.
+pub fn lease_case(_data: &[u8]) -> bool {
+    let (one, other, third) = (BlockHash { high: 0, low: 1 }, BlockHash { high: 0, low: 2 }, BlockHash { high: 0, low: 3 });
+    let Ok(mut leases) = ReaderLeases::new(2) else { return false; };
+    for hash in [one, one, other] { if leases.acquire(hash).is_err() { return false; } }
+    if leases.active(one) != 2 || leases.held() != 3 || leases.acquire(third) != Err(QueryError::Limit) { return false; }
+    if !leases.release(other) || leases.release(other) || leases.acquire(third).is_err() || !leases.release(one) { return false; }
+    let Ok(held) = leases.leased() else { return false; };
+    if !held.has(one) || held.has(other) || !held.has(third) { return false; }
+    leases.release(one) && leases.release(third) && leases.held() == 0 && !leases.release(one) && leases.active(third) == 0
 }

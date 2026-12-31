@@ -21,7 +21,6 @@ Decided 2026-12-30 (maintainer, `/quest-plan`):
 
 ## Required
 
-- [Unified 3-tier range query reader and live handoff (metrics_store)](/quest/m2/three-tier-range-reader.md) - introduces the runtime reader-lease table and reader handles proven here
 - [Assemble native x86-64 Linux Rattle server binary and HTTP/JSON API](/quest/m3/native-server-and-http.md) - stabilizes `metrics_store`'s reader API under real concurrent server integration before locking down Tier-B proofs
 
 ## Hosts

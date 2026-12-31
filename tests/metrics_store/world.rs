@@ -41,6 +41,10 @@ pub struct Fault {
 pub struct State {
     pub files: BTreeMap<String, Vec<u8>>,
     pub objects: BTreeMap<String, Vec<u8>>,
+    /// Every block that was deleted. An object store may show one again after a crash.
+    pub deleted: BTreeMap<String, Vec<u8>>,
+    /// How many more reads work, if they stop doing so.
+    pub reads_left: Option<u64>,
     /// The names that were written, in order.
     pub writes: Vec<String>,
     fault: Option<Fault>,
@@ -88,6 +92,13 @@ impl World {
         let mut state = self.state();
         state.is_down = false;
         state.fault = fault;
+    }
+
+    /// Lets every block that was deleted be there again.
+    pub fn show_deleted(&self) {
+        let mut state = self.state();
+        let deleted = std::mem::take(&mut state.deleted);
+        state.objects.extend(deleted);
     }
 
     pub fn is_down(&self) -> bool {
@@ -198,7 +209,13 @@ impl ObjectStore for World {
         Ok(is_new)
     }
     fn get(&self, key: &str) -> Result<Vec<u8>, ObjectStoreError> {
-        self.state()
+        let mut state = self.state();
+        if let Some(left) = &mut state.reads_left {
+            *left = left
+                .checked_sub(1)
+                .ok_or_else(|| ObjectStoreError::Io(io::Error::other("injected")))?;
+        }
+        state
             .objects
             .get(key)
             .cloned()
@@ -221,7 +238,17 @@ impl ObjectStore for World {
             .collect())
     }
     fn delete(&self, key: &str) -> Result<bool, ObjectStoreError> {
-        Ok(self.state().objects.remove(key).is_some())
+        let mut state = self.state();
+        let loss = state.write(key).map_err(ObjectStoreError::Io)?;
+        let was_there = match loss {
+            Some(Loss::Nothing | Loss::Part) => false,
+            _ => match state.objects.remove(key) {
+                Some(bytes) => state.deleted.insert(key.to_owned(), bytes).is_none(),
+                None => false,
+            },
+        };
+        answer(loss).map_err(ObjectStoreError::Io)?;
+        Ok(was_there)
     }
     fn delete_prefix(&self, prefix: &str) -> Result<u32, ObjectStoreError> {
         let mut state = self.state();
@@ -306,6 +333,26 @@ impl Frame {
             wire::SeriesKind::GaugeInt,
             None,
             wire::SampleValue::Gauge(wire::GaugeValue::Integer(value)),
+        )
+    }
+
+    /// The increase of a histogram by some observations.
+    pub fn shape(self, ts_ms: u64, scope: &str, name: &str, count: u64) -> Self {
+        let mut shape = wire::ExpHistogram::new(
+            wire::Scale::new(3).unwrap(),
+            wire::BucketLimit::new(160).unwrap(),
+        );
+        shape
+            .observe(wire::Finite::new(1.5).unwrap(), count)
+            .unwrap();
+        self.sample(
+            ts_ms,
+            scope,
+            name,
+            &[],
+            wire::SeriesKind::DeltaHistogram { window_ms: 1000 },
+            None,
+            wire::SampleValue::Histogram(shape),
         )
     }
 

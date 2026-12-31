@@ -5,22 +5,31 @@
 //! `seed_page`, `settle` and `replay`, in this order.
 
 use metrics_block::{Codec, Index, SeriesKind as BlockKind};
-use metrics_core::Scope;
-use metrics_ring::{CollectorTime, HashSeed, HotRing, IngestOutcome, Limits, LimitsConfig, PointKind, RingError, SeriesKey, StreamKind};
+use metrics_compact::set::BlockSet;
+use metrics_core::{Scope, ScopeSelector, TimeRange};
+use metrics_query::{AuthorizedPlan, QueryError};
+use metrics_ring::{CollectorTime, HashSeed, HotRing, IngestOutcome, Limits, LimitsConfig, PointKind, RingError, SealToken, SeriesKey, StreamKind};
 use metrics_ring::identity::Stamped;
 use metrics_wire::SamplePointValue;
 use metrics_wire::model::{Label, SeriesGroup};
+use crate::ask::{RawScan, of_store};
 use crate::codec::{Fields, frame, of_block, put_u64, put_u8, unframe_whole};
+use crate::cold::{ROOT_PARTITION, partition};
+use crate::compact::CompactConfig;
 use crate::coverage::{Anchor, Coverage};
 use crate::dedup::{DedupCheckpoint, Known};
 use crate::durable::DurabilityMode;
 use crate::error::StoreError;
 use crate::flush::{Flush, Sealing};
+use crate::frame::RangeFrame;
 use crate::historical::SnapshotValue;
 use crate::history::{Import, live_anchor, stage};
 use crate::press::SealedBlock;
-use crate::source::{Envelope, of_wire};
+use crate::reader::Reader;
+use crate::source::{Envelope, of_wire, tenant_of};
 use crate::staged::{Layout, Staged};
+use crate::streams::{Readers, StreamId};
+use crate::tiers::RetentionHorizons;
 
 /// The most samples, and the most events, that a batch has.
 const MAX_BATCH_ITEMS: u32 = 1024;
@@ -111,6 +120,7 @@ pub struct Engine {
     covered: u64,
     /// Whether something went wrong in the middle of a change, so that only the log has all of it.
     is_halted: bool,
+    readers: Readers,
 }
 
 pub(crate) fn of_outcome(outcome: IngestOutcome) -> StoreError {
@@ -130,10 +140,13 @@ impl Engine {
         config.mode.validate()?;
         let limits = config.limits()?;
         let seed = HashSeed::new(key0, key1).ok_or(StoreError::Invalid)?;
+        let ring = HotRing::new(limits, seed, CollectorTime::new(now_ms)).map_err(|_| StoreError::Allocation)?;
+        let seed = HashSeed::new(key1, key0).ok_or(StoreError::Invalid)?;
+        let readers = Readers::new(&ring, seed).map_err(|error| if error == QueryError::Allocation { StoreError::Allocation } else { StoreError::Invalid })?;
         Ok(Engine {
             config,
             window_ms: limits.config().window_ms,
-            ring: HotRing::new(limits, seed, CollectorTime::new(now_ms)).map_err(|_| StoreError::Allocation)?,
+            ring,
             dedup: DedupCheckpoint::new(config.max_emitters as usize, config.max_requests as usize, 0)?,
             coverage: Coverage::new(config.max_coverage_bytes),
             staged: Staged::new(),
@@ -146,6 +159,7 @@ impl Engine {
             flushed: 0,
             covered: 0,
             is_halted: false,
+            readers,
         })
     }
 
@@ -218,6 +232,7 @@ impl Engine {
     fn take(&mut self, now_ms: u64, envelope: &Envelope) -> Result<(), StoreError> {
         self.ring.sweep(CollectorTime::new(now_ms)).map_err(|_| StoreError::ClockJump)?;
         self.now_ms = self.now_ms.max(now_ms);
+        self.readers.absorb(&mut self.ring, CollectorTime::new(self.now_ms));
         for (batch, bytes) in envelope.batches.iter().zip(&envelope.frames) {
             if self.knows(envelope, batch.run_id(), batch.batch_id()) != Known::New { continue; }
             let import = Import { source: &envelope.source, batch, now_ms: self.now_ms, window_ms: self.window_ms };
@@ -230,6 +245,7 @@ impl Engine {
                 IngestOutcome::Committed(_) => (),
                 outcome => return Err(of_outcome(outcome)),
             }
+            self.readers.absorb(&mut self.ring, CollectorTime::new(self.now_ms));
             self.cover(import)?;
             self.dedup.commit(envelope.source.emitter_id(), batch.run_id(), batch.batch_id(), self.now_ms)?;
             self.taken.samples = self.taken.samples.saturating_add(batch.sample_count() as u64);
@@ -330,6 +346,16 @@ impl Engine {
         Ok(true)
     }
 
+    /// The points and events that the ring has given up before they were stored.
+    fn lost_now(&self) -> u64 {
+        let stats = self.ring.stats();
+        stats.unflushed_points.saturating_add(stats.unflushed_events)
+    }
+
+    fn sealing(&self, token: SealToken, layout: Layout) -> Sealing<'_> {
+        Sealing { ring: &self.ring, token, since_ms: self.marked_ms, has_lost: self.lost_now() > self.lost, now_ms: self.now_ms, layout }
+    }
+
     fn make_flush(&mut self, now_ms: u64) -> Result<Flush, StoreError> {
         let layout = Layout { codec: Codec::Zstd, page_items: self.config.page_items };
         let token = self.ring.seal();
@@ -337,19 +363,10 @@ impl Engine {
         let mut flush = Flush::new(sequence, token, self.logged, now_ms);
         // Without a new cursor there is nothing that could tell the block from one that came before.
         if token.cursor() > self.ring.flushed_cursor() {
-            let stats = self.ring.stats();
-            let lost = stats.unflushed_points.saturating_add(stats.unflushed_events);
-            let sealing = Sealing { ring: &self.ring, token, since_ms: self.marked_ms, has_lost: lost > self.lost, now_ms: self.now_ms, layout };
-            if let Some(root) = self.ring.root_prefix() {
-                if let Some(draft) = sealing.draft(root, false)? { flush.press.add(None, draft)?; }
-                let mut child = self.ring.first_child(root);
-                for _ in 0..self.ring.prefix_count() {
-                    let Some(prefix) = child else { break; };
-                    if let Some(draft) = sealing.draft(prefix, true)? { flush.press.add(sealing.scope(prefix)?, draft)?; }
-                    child = self.ring.next_sibling(prefix);
-                }
-            }
-            self.lost = lost;
+            let sealing = self.sealing(token, layout);
+            if let Some(root) = self.ring.root_prefix() { if let Some(draft) = sealing.draft(root, false)? { flush.press.add(None, draft)?; } }
+            for prefix in sealing.tenants()? { if let Some(draft) = sealing.draft(prefix, true)? { flush.press.add(sealing.scope(prefix)?, draft)?; } }
+            self.lost = self.lost_now();
             self.marked_ms = self.now_ms;
         }
         self.staged.take(layout, &mut flush.press)?;
@@ -488,6 +505,98 @@ impl Engine {
         self.logged = sequence;
         Ok(true)
     }
+
+    /// Whether something isn't in the ring and may not be stored either: history that waits for a flush, or a flush that
+    /// isn't done. No reader can start before `commit` is through with it.
+    pub fn has_unread(&self) -> bool { self.pending.is_some() || !self.staged.is_empty() }
+
+    /// Cuts the ring here, and gives what it has up to the cut and no block has yet to a new reader.
+    fn read(&mut self, selector: Option<&ScopeSelector>, range: TimeRange, config: CompactConfig, now_ms: u64) -> Result<(Reader, u64), QueryError> {
+        if self.is_halted || self.has_unread() { return Err(QueryError::Invalid); }
+        let mut reader = Reader::new(selector, range, RetentionHorizons::new(config, now_ms)?)?;
+        let token = self.ring.seal();
+        if token.cursor() <= self.ring.flushed_cursor() { return Ok((reader, token.cursor())); }
+        let sealing = self.sealing(token, Layout { codec: Codec::Raw, page_items: self.config.page_items });
+        if let Some(root) = self.ring.root_prefix() {
+            if let Some(draft) = sealing.draft(root, false).map_err(of_store)? { let (index, pages) = draft.into_parts(); reader.add_ring(ROOT_PARTITION, index, pages)?; }
+        }
+        let tenants = match selector {
+            None => sealing.tenants().map_err(of_store)?,
+            Some(selector) => {
+                let mut one = Vec::new();
+                if let Some(prefix) = self.ring.find_prefix(tenant_of(selector.prefix())) { one.try_push(prefix).map_err(|_| QueryError::Allocation)?; }
+                one
+            }
+        };
+        for prefix in tenants {
+            let Some(draft) = sealing.draft(prefix, true).map_err(of_store)? else { continue; };
+            let (index, pages) = draft.into_parts();
+            reader.add_ring(partition(self.ring.prefix_scope(prefix)).map_err(of_store)?.as_str(), index, pages)?;
+        }
+        Ok((reader, token.cursor()))
+    }
+
+    /// Starts to read a plan over a range, up to now. `config` is the one that `Compactor` has, as it says what each tier
+    /// still keeps. The host then lists, adds and supplies what the reader wants, and ends it with `take_history`, or with
+    /// `cancel`. An error on the way ends it too.
+    pub fn open_query(&mut self, plan: AuthorizedPlan, range: TimeRange, config: CompactConfig, now_ms: u64) -> Result<StreamId, QueryError> {
+        let (reader, sealed) = self.read(Some(plan.scope()), range, config, now_ms)?;
+        self.readers.open_plan(plan, reader, range, sealed)
+    }
+
+    /// The same for a scan of series as they are.
+    pub fn open_scan(&mut self, scan: RawScan, range: TimeRange, config: CompactConfig, now_ms: u64) -> Result<StreamId, QueryError> {
+        let (reader, sealed) = self.read(scan.selector(), range, config, now_ms)?;
+        self.readers.open_scan(scan, reader, range, sealed)
+    }
+
+    /// The same for a live range, whose reader goes on after its history: `poll` then gives whatever comes into the ring
+    /// from here on, once and however late it is. What is too old for the ring is only in later history.
+    pub fn follow(&mut self, plan: AuthorizedPlan, range: TimeRange, config: CompactConfig, now_ms: u64) -> Result<StreamId, QueryError> {
+        let now = CollectorTime::new(now_ms);
+        if range.end_ms().is_some() || self.ring.has_jumped(now) { return Err(QueryError::Invalid); }
+        self.keep_clock(now_ms);
+        let (reader, sealed) = self.read(Some(plan.scope()), range, config, now_ms)?;
+        self.readers.follow(&mut self.ring, now, plan, reader, range, sealed)
+    }
+
+    /// Whether a reader's history wasn't taken yet.
+    pub fn has_history(&self, id: StreamId) -> bool { self.readers.has_history(id) }
+    /// Below which names the reader needs to know all blocks. The empty one is of all.
+    pub fn list_prefix(&self, id: StreamId, at: usize) -> Option<&str> { self.readers.reader(id)?.prefix(at) }
+    /// Takes the name of a block that is below them.
+    pub fn offer(&mut self, id: StreamId, key: &str) -> Result<(), QueryError> { self.readers.offer(id, key) }
+    /// Ends the listing. `ResolutionUnavailable` says that no tier keeps the range in steps that are fine enough.
+    pub fn offered(&mut self, id: StreamId) -> Result<(), QueryError> { self.readers.offered(id) }
+    /// The name of a block that the reader needs the footer of.
+    pub fn wants_block(&self, id: StreamId) -> Option<&str> { self.readers.reader(id)?.wants_block() }
+    /// Takes that block, whose hash the host has checked.
+    pub fn add_block(&mut self, id: StreamId, block: &[u8]) -> Result<(), QueryError> { self.readers.add_block(id, block) }
+    /// Chooses what to read once no block is wanted, and holds that until it is read. `false` if more blocks are wanted.
+    pub fn plan_reads(&mut self, id: StreamId) -> Result<bool, QueryError> { self.readers.plan(id) }
+    /// The name of the block that the next page is in.
+    pub fn wants_page_of(&self, id: StreamId) -> Option<&str> { Some(self.readers.reader(id)?.wants_page()?.0) }
+    pub fn wants_page(&self, id: StreamId) -> Option<usize> { Some(self.readers.reader(id)?.wants_page()?.1) }
+    /// Takes that page decompressed.
+    pub fn supply_page(&mut self, id: StreamId, raw: &[u8]) -> Result<(), QueryError> { self.readers.supply(id, raw) }
+    /// All of history in one frame, once no page is wanted. Only a reader that follows is still there after it.
+    pub fn take_history(&mut self, id: StreamId) -> Result<RangeFrame, QueryError> { self.readers.take_history(id, self.now_ms, self.window_ms) }
+
+    /// What came for a reader that follows, about once a second. Nothing if that is too soon, or nothing came. After an
+    /// error it can be tried again, and nothing is lost. A time that is far ahead is refused until `advance_clock`.
+    pub fn poll(&mut self, id: StreamId, now_ms: u64) -> Result<Option<RangeFrame>, QueryError> {
+        if self.is_halted || self.ring.has_jumped(CollectorTime::new(now_ms)) { return Err(QueryError::Invalid); }
+        self.keep_clock(now_ms);
+        self.readers.poll(&mut self.ring, id, CollectorTime::new(self.now_ms), self.window_ms)
+    }
+
+    /// Ends a reader, and says whether there was one.
+    pub fn cancel(&mut self, id: StreamId) -> bool { self.readers.cancel(id) }
+    pub fn reader_count(&self) -> usize { self.readers.count() }
+    /// The blocks that readers hold, which `Compactor::expired` leaves alone.
+    pub fn leased(&self) -> Result<BlockSet, QueryError> { self.readers.leased() }
+    /// How many leases readers have.
+    pub fn lease_count(&self) -> u64 { self.readers.leases().held() }
 
     /// Whether a batch counts, or can't be told from one that does.
     pub fn knows_batch(&self, emitter_id: u64, run_id: u128, batch_id: u64) -> Known { self.dedup.knows(emitter_id, run_id, batch_id) }

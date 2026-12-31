@@ -1,0 +1,141 @@
+//! Which blocks answer a range, so that each sample is read once and none that is stored is missed.
+//!
+//! Only provenance says what is in a block. Its times don't: a merge may span many rollups, and late data any of them.
+
+use metrics_block::{BlockHash, Index, Resolution};
+use metrics_compact::Provenance;
+use metrics_compact::retain::Retention;
+use metrics_compact::set::BlockSet;
+use metrics_core::TimeRange;
+use metrics_query::QueryError;
+use crate::ask::{of_compact, of_store};
+use crate::compact::CompactConfig;
+use crate::order::sort;
+
+/// Since when each tier keeps all that came in. What is older may be gone from it.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct RetentionHorizons { pub raw_from_ms: u64, pub one_minute_from_ms: u64, pub one_hour_from_ms: u64 }
+
+impl RetentionHorizons {
+    /// Takes the configuration that `Compactor` prunes by. Windows that aren't in order are refused, as they are there.
+    pub fn new(config: CompactConfig, now_ms: u64) -> Result<RetentionHorizons, QueryError> {
+        let retention = Retention::new(config.hot_ms, config.raw_ms, config.minute_ms, config.hour_ms).map_err(of_compact)?;
+        Ok(RetentionHorizons {
+            raw_from_ms: now_ms.saturating_sub(retention.window_ms(Resolution::Raw)),
+            one_minute_from_ms: now_ms.saturating_sub(retention.window_ms(Resolution::OneMinute)),
+            one_hour_from_ms: now_ms.saturating_sub(retention.window_ms(Resolution::OneHour)),
+        })
+    }
+
+    pub fn from_ms(&self, tier: Resolution) -> u64 {
+        match tier { Resolution::Raw => self.raw_from_ms, Resolution::OneMinute => self.one_minute_from_ms, Resolution::OneHour => self.one_hour_from_ms }
+    }
+}
+
+pub(crate) fn overlaps(start_ms: u64, end_ms: u64, range: &TimeRange) -> bool { end_ms > range.start_ms() && range.end_ms().map_or(true, |limit| start_ms < limit) }
+
+/// A block whose footer is here.
+#[derive(Drop)]
+pub(crate) struct Block {
+    /// Its place in the listing and its hash. What is only in the ring has neither.
+    pub(crate) stored: Option<(usize, BlockHash)>,
+    pub(crate) index: Index,
+    /// All pages of what is only in the ring.
+    pub(crate) pages: Vec<Vec<u8>>,
+    pub(crate) provenance: Provenance,
+}
+
+impl Block {
+    pub(crate) fn new(stored: Option<(usize, BlockHash)>, index: Index, pages: Vec<Vec<u8>>) -> Result<Block, QueryError> {
+        let provenance = Provenance::of(index.meta()).map_err(of_compact)?;
+        Ok(Block { stored, index, pages, provenance })
+    }
+
+    pub(crate) fn resolution(&self) -> Resolution { self.index.resolution() }
+    pub(crate) fn overlaps(&self, range: &TimeRange) -> bool { overlaps(self.index.meta().start_ms(), self.index.meta().end_ms(), range) }
+}
+
+fn block(blocks: &[Block], at: usize) -> Result<&Block, QueryError> { blocks.get(at).ok_or(QueryError::Invalid) }
+
+/// The blocks of a partition that no other one here replaced.
+fn visible(blocks: &[Block], members: &[usize]) -> Result<Vec<usize>, QueryError> {
+    let mut replaced = BlockSet::new();
+    for at in members { replaced.insert_all(&block(blocks, *at)?.index.meta().replaces).map_err(of_compact)?; }
+    let mut out = Vec::new();
+    for at in members {
+        if block(blocks, *at)?.stored.map_or(false, |stored| replaced.has(stored.1)) { continue; }
+        out.try_push(*at).map_err(|_| QueryError::Allocation)?;
+    }
+    Ok(out)
+}
+
+#[derive(Drop)]
+pub(crate) struct Choice {
+    /// These have everything once, except for what `left` says.
+    pub(crate) taken: Vec<usize>,
+    /// Raw blocks that rollups have all of.
+    pub(crate) rolled: Vec<usize>,
+    /// Blocks that share only some of their sources with those that are taken. Only a flush that came again with other
+    /// cursors makes one, and compaction calls it `stranded`. Its samples can't be told apart.
+    pub(crate) left: Vec<usize>,
+}
+
+/// Takes the blocks of one partition from a tier down to raw, and in each those that have the most sources first.
+///
+/// With `is_told_apart`, whatever comes twice is told apart later, so nothing has to be left out.
+pub(crate) fn choose(blocks: &[Block], members: &[usize], wanted: Resolution, is_told_apart: bool) -> Result<Choice, QueryError> {
+    let members = visible(blocks, members)?;
+    let mut choice = Choice { taken: Vec::new(), rolled: Vec::new(), left: Vec::new() };
+    let mut done = Provenance::empty();
+    for tier in [Resolution::OneHour, Resolution::OneMinute, Resolution::Raw] {
+        if tier > wanted { continue; }
+        let mut fresh: Vec<(u128, usize)> = Vec::new();
+        let mut all = Provenance::empty();
+        let mut size = 0u128;
+        for at in &members {
+            let block = block(blocks, *at)?;
+            if block.resolution() != tier { continue; }
+            if done.covers(&block.provenance) {
+                if tier == Resolution::Raw { choice.rolled.try_push(*at).map_err(|_| QueryError::Allocation)?; }
+                continue;
+            }
+            all.add(&block.provenance).map_err(of_compact)?;
+            size = size.saturating_add(block.provenance.size());
+            fresh.try_push((u128::MAX - block.provenance.size(), *at)).map_err(|_| QueryError::Allocation)?;
+        }
+        let all = all.joined().map_err(of_compact)?;
+        if all.size() == size && !done.shares_with(&all) {
+            // Nothing is in two of them, which is all there ever is but for a crash or a flush that came again.
+            for (_, at) in &fresh { choice.taken.try_push(*at).map_err(|_| QueryError::Allocation)?; }
+            done = done.union(&all).map_err(of_compact)?;
+            continue;
+        }
+        sort(&mut fresh).map_err(of_store)?;
+        for (_, at) in &fresh {
+            let block = block(blocks, *at)?;
+            if done.covers(&block.provenance) { continue; }
+            if !is_told_apart && done.shares_with(&block.provenance) { choice.left.try_push(*at).map_err(|_| QueryError::Allocation)?; continue; }
+            choice.taken.try_push(*at).map_err(|_| QueryError::Allocation)?;
+            done = done.union(&block.provenance).map_err(of_compact)?;
+        }
+    }
+    Ok(choice)
+}
+
+/// Whether a coarser block of the range has sources that a tier and the finer ones lack by now, though the tier still
+/// keeps that time. Then they can't answer for it.
+pub(crate) fn is_lacking(blocks: &[Block], members: &[usize], wanted: Resolution, range: &TimeRange, from_ms: u64) -> Result<bool, QueryError> {
+    let members = visible(blocks, members)?;
+    let mut all = Provenance::empty();
+    for at in &members {
+        let block = block(blocks, *at)?;
+        if block.resolution() <= wanted { all.add(&block.provenance).map_err(of_compact)?; }
+    }
+    let all = all.joined().map_err(of_compact)?;
+    for at in &members {
+        let block = block(blocks, *at)?;
+        let is_kept = block.resolution() > wanted && block.overlaps(range) && block.index.meta().start_ms() >= from_ms;
+        if is_kept && !all.covers(&block.provenance) { return Ok(true); }
+    }
+    Ok(false)
+}

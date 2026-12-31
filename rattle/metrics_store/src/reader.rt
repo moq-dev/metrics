@@ -1,0 +1,356 @@
+//! Reads a range from the stored tiers and what the ring has beyond them, without any I/O.
+//!
+//! A host offers the names of all blocks below each of `prefixes`, adds the blocks that are wanted, and calls `plan` until
+//! it says that the plan is made. Then it supplies the pages that are wanted, and gets the answer.
+
+use metrics_block::{BlockHash, Index, Resolution};
+use metrics_compact::provenance::in_write_order;
+use metrics_compact::rollup::width_ms;
+use metrics_core::{DataQuality, ScopeSelector, TimeRange};
+use metrics_query::QueryError;
+use crate::ask::{Ask, Judge, Verdict, Wants, of_block, of_compact, of_store};
+use crate::codec::copy_text;
+use crate::cold::{ROOT_PARTITION, partition, read_key};
+use crate::gather::{Gather, Gathering, MAX_ANSWER_BYTES, Name};
+use crate::source::tenant_of;
+use crate::table::Table;
+use crate::tiers::{Block, RetentionHorizons, choose, is_lacking, overlaps};
+
+/// Names of one listing. A tenant has far fewer blocks, as compaction merges them.
+const MAX_LISTED: usize = 1 << 20;
+const HOUR_MS: u64 = 3_600_000;
+
+/// A block that a store has by this name.
+#[derive(Drop)]
+struct Listed { key: String, partition: usize, resolution: Resolution, start_ms: u64, end_ms: u64, hash: BlockHash, is_wanted: bool, is_here: bool }
+
+/// The blocks of one tenant, or of the root.
+#[derive(Drop)]
+struct Partition {
+    /// Whether it only says what the selected scopes may lack. That is the root, whose overflow may be of any tenant.
+    is_aside: bool,
+    blocks: Vec<usize>,
+}
+
+#[derive(Copy, Clone, Drop)]
+struct Work { block: usize, page: usize, is_known: bool }
+
+#[derive(Drop)]
+pub(crate) struct Reader {
+    range: TimeRange,
+    horizons: RetentionHorizons,
+    prefixes: Vec<String>,
+    /// Partitions by the digest of their name.
+    places: Table<usize>,
+    partitions: Vec<Partition>,
+    listed: Vec<Listed>,
+    next_listed: usize,
+    /// The tiers that may answer, from the finest to the coarsest. The last one is tried first.
+    tiers: Vec<Resolution>,
+    blocks: Vec<Block>,
+    footer_bytes: u64,
+    work: Vec<Work>,
+    next: usize,
+    is_planned: bool,
+    /// The coarsest tier of what is read.
+    resolution: Resolution,
+    gather: Gather,
+    has_counted: bool,
+    has_mismatched: bool,
+}
+
+/// A span that covers whatever is added, in whole hours. A rollup stands for all of its bucket.
+#[derive(Copy, Clone, Drop)]
+struct Hull { start_ms: u64, end_ms: u64 }
+
+impl Hull {
+    fn new() -> Hull { Hull { start_ms: u64::MAX, end_ms: 0 } }
+
+    fn add(&mut self, start_ms: u64, end_ms: u64) {
+        self.start_ms = self.start_ms.min(start_ms - start_ms % HOUR_MS);
+        self.end_ms = self.end_ms.max(end_ms.div_ceil(HOUR_MS).saturating_mul(HOUR_MS));
+    }
+
+    fn meets(&self, listed: &Listed) -> bool { listed.start_ms < self.end_ms && self.start_ms < listed.end_ms }
+}
+
+impl Reader {
+    pub(crate) fn new(selector: Option<&ScopeSelector>, range: TimeRange, horizons: RetentionHorizons) -> Result<Reader, QueryError> {
+        let mut prefixes = Vec::new();
+        let first = match selector { Some(selector) => partition(Some(tenant_of(selector.prefix()))).map_err(of_store)?, None => String::new() };
+        prefixes.try_push(first).map_err(|_| QueryError::Allocation)?;
+        if selector.is_some() { prefixes.try_push(partition(None).map_err(of_store)?).map_err(|_| QueryError::Allocation)?; }
+        Ok(Reader {
+            range, horizons, prefixes, places: Table::new(), partitions: Vec::new(), listed: Vec::new(), next_listed: 0, tiers: Vec::new(),
+            blocks: Vec::new(), footer_bytes: 0, work: Vec::new(), next: 0, is_planned: false, resolution: Resolution::Raw, gather: Gather::new(),
+            has_counted: false, has_mismatched: false,
+        })
+    }
+
+    /// Below which names the blocks are that have to be offered. The empty one is of all.
+    pub(crate) fn prefix(&self, at: usize) -> Option<&str> { Some(self.prefixes.get(at)?.as_str()) }
+
+    fn partition(&mut self, name: &str) -> Result<usize, QueryError> {
+        let id = BlockHash::of(name.as_bytes()).map_err(of_block)?;
+        if let Some(at) = self.places.get(id) { return Ok(*at); }
+        let at = self.partitions.len();
+        // A reader of all scopes has the root among them.
+        let is_aside = name == ROOT_PARTITION && self.prefixes.len() > 1;
+        self.partitions.try_push(Partition { is_aside, blocks: Vec::new() }).map_err(|_| QueryError::Allocation)?;
+        self.places.insert(id, at).map_err(of_store)?;
+        Ok(at)
+    }
+
+    /// Takes the name of a block. One that isn't below any of the prefixes, or isn't a name of this store, is refused.
+    pub(crate) fn offer(&mut self, key: &str) -> Result<(), QueryError> {
+        if !self.tiers.is_empty() || self.is_planned || !self.prefixes.iter().any(|prefix| key.starts_with(prefix.as_str())) { return Err(QueryError::Invalid); }
+        let parts = read_key(key).ok_or(QueryError::Invalid)?;
+        if self.listed.len() >= MAX_LISTED { return Err(QueryError::Limit); }
+        let partition = self.partition(parts.partition)?;
+        self.listed.try_push(Listed {
+            key: copy_text(key).map_err(of_store)?, partition, resolution: parts.resolution, start_ms: parts.start_ms, end_ms: parts.end_ms, hash: parts.hash, is_wanted: false, is_here: false,
+        }).map_err(|_| QueryError::Allocation)
+    }
+
+    /// Adds what the ring has of a partition and no block has yet.
+    pub(crate) fn add_ring(&mut self, partition: &str, index: Index, pages: Vec<Vec<u8>>) -> Result<(), QueryError> {
+        let partition = self.partition(partition)?;
+        self.add(partition, Block::new(None, index, pages)?)
+    }
+
+    fn add(&mut self, partition: usize, block: Block) -> Result<(), QueryError> {
+        self.footer_bytes = self.footer_bytes.saturating_add(block.index.decoded_heap_bytes());
+        if self.footer_bytes > MAX_ANSWER_BYTES { return Err(QueryError::Limit); }
+        let at = self.blocks.len();
+        self.blocks.try_push(block).map_err(|_| QueryError::Allocation)?;
+        self.partitions.get_mut(partition).ok_or(QueryError::Invalid)?.blocks.try_push(at).map_err(|_| QueryError::Allocation)
+    }
+
+    /// Ends the listing. It is refused at once if no tier can have what is asked for.
+    pub(crate) fn offered(&mut self, ask: Ask<'_>) -> Result<(), QueryError> {
+        if !self.tiers.is_empty() || self.is_planned { return Err(QueryError::Invalid); }
+        for tier in [Resolution::Raw, Resolution::OneMinute, Resolution::OneHour] {
+            let width = width_ms(tier);
+            let is_aligned = self.range.start_ms() % width == 0 && self.range.end_ms().map_or(true, |end_ms| end_ms % width == 0);
+            if !is_aligned || !ask.allows_width(width) || self.range.start_ms() < self.horizons.from_ms(tier) { continue; }
+            self.tiers.try_push(tier).map_err(|_| QueryError::Allocation)?;
+        }
+        self.want()
+    }
+
+    /// Wants all that the next tier needs to answer: the blocks of the range, the rollups that may have a finer one of
+    /// them, and what may have been rolled up into a coarser one of them.
+    ///
+    /// A merge can be longer than the range, so a rollup that lies outside of the range may have a part of it.
+    fn want(&mut self) -> Result<(), QueryError> {
+        let Some(tier) = self.tiers.last().copied() else { return Err(QueryError::ResolutionUnavailable); };
+        let from_ms = self.horizons.from_ms(tier);
+        let (mut finer, mut coarser) = (Hull::new(), Hull::new());
+        for listed in &mut self.listed {
+            if !overlaps(listed.start_ms, listed.end_ms, &self.range) { continue; }
+            listed.is_wanted = true;
+            if listed.resolution <= tier { finer.add(listed.start_ms, listed.end_ms); }
+            else if listed.start_ms >= from_ms { coarser.add(listed.start_ms, listed.end_ms); }
+        }
+        for listed in &mut self.listed {
+            if listed.resolution > tier { continue; }
+            if (listed.resolution != Resolution::Raw && finer.meets(listed)) || coarser.meets(listed) { listed.is_wanted = true; }
+        }
+        self.next_listed = 0;
+        self.pass();
+        Ok(())
+    }
+
+    /// Goes on to the next name whose block is wanted.
+    fn pass(&mut self) {
+        for at in self.next_listed..self.listed.len() {
+            self.next_listed = at;
+            if self.listed.get(at).map_or(false, |listed| listed.is_wanted && !listed.is_here) { return; }
+        }
+        self.next_listed = self.listed.len();
+    }
+
+    /// The name of the next block to add.
+    pub(crate) fn wants_block(&self) -> Option<&str> { Some(self.listed.get(self.next_listed)?.key.as_str()) }
+
+    /// Takes that block, whose hash the host has checked. Only the footer is kept.
+    pub(crate) fn add_block(&mut self, bytes: &[u8]) -> Result<(), QueryError> {
+        let Some(listed) = self.listed.get_mut(self.next_listed) else { return Err(QueryError::Invalid); };
+        let index = Index::open(bytes, bytes.len() as u64).map_err(of_block)?;
+        if index.resolution() != listed.resolution || index.time_range() != (listed.start_ms, listed.end_ms) { return Err(QueryError::Invalid); }
+        listed.is_here = true;
+        let (partition, hash) = (listed.partition, listed.hash);
+        self.add(partition, Block::new(Some((self.next_listed, hash)), index, Vec::new())?)?;
+        self.pass();
+        Ok(())
+    }
+
+    /// Chooses the blocks to read, once all wanted ones are here. `false` if a tier lacks something that a coarser one
+    /// has, so that a finer one is tried and more blocks are wanted.
+    pub(crate) fn plan(&mut self, ask: Ask<'_>) -> Result<bool, QueryError> {
+        if self.is_planned || self.next_listed < self.listed.len() { return Err(QueryError::Invalid); }
+        let Some(tier) = self.tiers.last().copied() else { return Err(QueryError::Invalid); };
+        for partition in &self.partitions {
+            if partition.is_aside || !is_lacking(&self.blocks, &partition.blocks, tier, &self.range, self.horizons.from_ms(tier))? { continue; }
+            let _ = self.tiers.pop();
+            self.want()?;
+            return Ok(false);
+        }
+        self.choose(ask, tier)?;
+        self.is_planned = true;
+        Ok(true)
+    }
+
+    fn choose(&mut self, ask: Ask<'_>, tier: Resolution) -> Result<(), QueryError> {
+        let mut chosen = Vec::new();
+        let mut known = Vec::new();
+        for at in 0..self.partitions.len() {
+            let Some(partition) = self.partitions.get(at) else { break; };
+            let is_aside = partition.is_aside;
+            let choice = choose(&self.blocks, &partition.blocks, tier, ask.wants() == Wants::Events)?;
+            for block in &choice.taken {
+                if !self.is_in_range(*block) { continue; }
+                if is_aside { self.judge(ask, *block)?; } else { chosen.try_push(*block).map_err(|_| QueryError::Allocation)?; }
+            }
+            if is_aside { continue; }
+            for block in &choice.left { if self.is_in_range(*block) { self.gather.mark(ask.selector().map_or("", |selector| selector.prefix()), DataQuality::LATE_OR_LAGGED)?; } }
+            if ask.wants() == Wants::Counts { for block in &choice.rolled { if self.is_in_range(*block) { known.try_push(*block).map_err(|_| QueryError::Allocation)?; } } }
+        }
+        // An event that comes again after a rollup counted it is no other one.
+        for block in &known { self.add_event_pages(ask, *block, true)?; }
+        for block in &self.written(&chosen)? {
+            self.add_event_pages(ask, *block, false)?;
+            self.judge(ask, *block)?;
+            if let Some(block) = self.blocks.get(*block) { self.resolution = self.resolution.max(block.resolution()); }
+        }
+        if self.has_mismatched && !self.has_counted { return Err(QueryError::TypeMismatch); }
+        Ok(())
+    }
+
+    fn is_in_range(&self, block: usize) -> bool { self.blocks.get(block).map_or(false, |block| block.overlaps(&self.range)) }
+
+    /// From the first that was written to the last, as in a merge. The later of two samples of a gauge counts.
+    fn written(&self, chosen: &[usize]) -> Result<Vec<usize>, QueryError> {
+        let mut blocks = Vec::new();
+        for at in chosen {
+            let block = self.blocks.get(*at).ok_or(QueryError::Invalid)?;
+            blocks.try_push((&block.provenance, block.index.meta().end_ms())).map_err(|_| QueryError::Allocation)?;
+        }
+        let mut out = Vec::new();
+        for place in in_write_order(&blocks).map_err(of_compact)? { out.try_push(*chosen.get(place).ok_or(QueryError::Invalid)?).map_err(|_| QueryError::Allocation)?; }
+        Ok(out)
+    }
+
+    fn add_event_pages(&mut self, ask: Ask<'_>, at: usize, is_known: bool) -> Result<(), QueryError> {
+        if ask.wants() == Wants::Points { return Ok(()); }
+        let Some(block) = self.blocks.get(at) else { return Err(QueryError::Invalid); };
+        let selector = match ask.selector() { Some(selector) => Some(ScopeSelector::new(selector.kind, selector.prefix()).map_err(QueryError::from_core)?), None => None };
+        let pages = block.index.select_events(selector, self.range).map_err(of_block)?;
+        for page in 0..block.index.event_page_count() {
+            if pages.has(page) { self.work.try_push(Work { block: at, page, is_known }).map_err(|_| QueryError::Allocation)?; }
+        }
+        Ok(())
+    }
+
+    /// Notes what the footer of a block says of the scopes that are asked for, and which pages have something of them.
+    fn judge(&mut self, ask: Ask<'_>, at: usize) -> Result<(), QueryError> {
+        let Some(block) = self.blocks.get(at) else { return Err(QueryError::Invalid); };
+        let index = &block.index;
+        for mark in index.qualities() {
+            let scope = index.text(mark.scope()).ok_or(QueryError::Invalid)?;
+            self.gather.mark(scope, ask.part_of(scope, mark.quality().ok_or(QueryError::Invalid)?))?;
+        }
+        let mut judge = Judge::new(ask, index);
+        for page in index.event_page_count()..index.page_count() {
+            let mut is_wanted = false;
+            for header in index.page_headers(page).ok_or(QueryError::Invalid)? {
+                if !is_header_in(header, &self.range) { continue; }
+                let quality = match judge.judge(header)? {
+                    Verdict::Unrelated => continue,
+                    Verdict::Counted => {
+                        is_wanted = true;
+                        if header.key.class == metrics_block::OverflowClass::Exact { continue; }
+                        DataQuality::OVERFLOW_FOLDED
+                    }
+                    Verdict::Excluded => DataQuality::OVERFLOW_EXCLUDED,
+                    Verdict::Mismatched => { self.has_mismatched = true; DataQuality::TYPE_MISMATCH_SKIPPED }
+                };
+                self.gather.mark(judge.text(header.key.scope)?, quality)?;
+            }
+            if !is_wanted { continue; }
+            self.has_counted = true;
+            self.work.try_push(Work { block: at, page, is_known: false }).map_err(|_| QueryError::Allocation)?;
+        }
+        Ok(())
+    }
+
+    /// The stored blocks that pages are still wanted of, each once.
+    pub(crate) fn holds(&self) -> Result<Vec<BlockHash>, QueryError> {
+        let mut out: Vec<BlockHash> = Vec::new();
+        let mut last = None;
+        for work in &self.work {
+            if last == Some((work.block, work.is_known)) { continue; }
+            last = Some((work.block, work.is_known));
+            let Some(stored) = self.blocks.get(work.block).and_then(|block| block.stored) else { continue; };
+            out.try_push(stored.1).map_err(|_| QueryError::Allocation)?;
+        }
+        Ok(out)
+    }
+
+    /// The name of the block that the next wanted page is in, and which page. The ring's own pages are here.
+    pub(crate) fn wants_page(&self) -> Option<(&str, usize)> {
+        let work = self.work.get(self.next)?;
+        let stored = self.blocks.get(work.block)?.stored?;
+        Some((self.listed.get(stored.0)?.key.as_str(), work.page))
+    }
+
+    /// Takes that page decompressed.
+    pub(crate) fn supply(&mut self, ask: Ask<'_>, raw: &[u8]) -> Result<(), QueryError> {
+        if self.wants_page().is_none() { return Err(QueryError::Invalid); }
+        self.read(ask, Some(raw))?;
+        self.next = self.next.saturating_add(1);
+        self.read_ring(ask)
+    }
+
+    /// Reads the pages that are here already, up to the next one that isn't.
+    pub(crate) fn read_ring(&mut self, ask: Ask<'_>) -> Result<(), QueryError> {
+        for _ in self.next..self.work.len() {
+            if self.wants_page().is_some() { break; }
+            self.read(ask, None)?;
+            self.next = self.next.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, ask: Ask<'_>, raw: Option<&[u8]>) -> Result<(), QueryError> {
+        let Reader { blocks, work, next, gather, range, .. } = self;
+        let work = *work.get(*next).ok_or(QueryError::Invalid)?;
+        let block = blocks.get(work.block).ok_or(QueryError::Invalid)?;
+        let raw = match raw { Some(raw) => raw, None => block.pages.get(work.page).ok_or(QueryError::Invalid)?.as_slice() };
+        let index = &block.index;
+        if work.page < index.event_page_count() {
+            let events = index.events(work.page, raw).map_err(of_block)?;
+            return gather.take_events(ask, index, &events, range, work.is_known);
+        }
+        let headers = index.page_headers(work.page).ok_or(QueryError::Invalid)?;
+        let chunks = index.chunks(work.page, raw).map_err(of_block)?;
+        let mut judge = Judge::new(ask, index);
+        for (header, chunk) in headers.iter().zip(&chunks) {
+            if !is_header_in(header, range) || judge.judge(header)? != Verdict::Counted { continue; }
+            let mut labels = Vec::new();
+            for label in &header.key.labels { labels.try_push((judge.text(label.key)?, judge.text(label.value)?, label.is_folded)).map_err(|_| QueryError::Allocation)?; }
+            let name = Name { scope: judge.text(header.key.scope)?, class: header.key.class, metric: judge.text(header.key.metric)?, labels: &labels };
+            gather.take_chunk(&name, chunk, range)?;
+        }
+        Ok(())
+    }
+
+    /// The answer, once every page was read, and the coarsest tier that is in it.
+    pub(crate) fn finish(self) -> Result<(Gathering, Resolution), QueryError> {
+        if !self.is_planned || self.next < self.work.len() { return Err(QueryError::Invalid); }
+        let resolution = self.resolution;
+        Ok((self.gather.finish()?, resolution))
+    }
+}
+
+fn is_header_in(header: &metrics_block::Header, range: &TimeRange) -> bool { header.last_ms >= range.start_ms() && range.end_ms().map_or(true, |end_ms| header.key.first_ms < end_ms) }

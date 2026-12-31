@@ -61,6 +61,18 @@ impl<'a> Sealing<'a> {
         Ok(Some(builder.build().map_err(of_block)?))
     }
 
+    /// Every prefix whose block has all below it, which is each tenant's. The root gets one of its own beside them.
+    pub(crate) fn tenants(&self) -> Result<Vec<PrefixKey>, StoreError> {
+        let mut out = Vec::new();
+        let mut child = self.ring.root_prefix().and_then(|root| self.ring.first_child(root));
+        for _ in 0..self.ring.prefix_count() {
+            let Some(prefix) = child else { break; };
+            out.try_push(prefix).map_err(|_| StoreError::Allocation)?;
+            child = self.ring.next_sibling(prefix);
+        }
+        Ok(out)
+    }
+
     /// The scope of a prefix. The root has none.
     pub(crate) fn scope(&self, prefix: PrefixKey) -> Result<Option<Scope>, StoreError> {
         let text = self.ring.prefix_scope(prefix).unwrap_or("");
@@ -167,7 +179,7 @@ impl<'a> Sealing<'a> {
     }
 }
 
-fn of_sketch(error: metrics_sketch::SketchError) -> StoreError { if error == metrics_sketch::SketchError::Allocation { StoreError::Allocation } else { StoreError::Corrupt } }
+pub(crate) fn of_sketch(error: metrics_sketch::SketchError) -> StoreError { if error == metrics_sketch::SketchError::Allocation { StoreError::Allocation } else { StoreError::Corrupt } }
 
 /// One seal on its way to storage. It has one token, and once its blocks are sealed their bytes never change, however
 /// often the rest is tried.

@@ -3,7 +3,7 @@
 ghost { from Rattle.metrics_query.specs use boundary_prefix };
 ghost { use Rattle.metrics_core.types as core_types };
 
-use metrics_core::Scope;
+use metrics_core::{Scope, ScopeSelector};
 use metrics_query::{AuthorizedPlan, GroupKey, QueryError, ScopeKind};
 use metrics_ring::{HotRing, OverflowClass, SeriesClass, SeriesKey};
 use crate::group::{own, GroupName, GroupValue};
@@ -27,6 +27,11 @@ fn is_above(scope: &str, prefix: &str) -> bool {
     prefix.as_bytes().starts_with(scope.as_bytes()) && prefix.as_bytes().get(scope.len()).copied() == Some(b'/')
 }
 
+/// Whether overflow of a scope may have samples that a selector wants, though it doesn't select that scope.
+pub fn is_beside(selector: &ScopeSelector, scope: &str) -> bool {
+    (selector.kind == ScopeKind::Direct && selector.matches(scope, false)) || is_above(scope, selector.prefix())
+}
+
 /// Only a scope below the prefix of both the grant and the selector is ever `Selected`.
 pub fn place_of(plan: &AuthorizedPlan, scope: &Scope, is_overflow: bool) -> Place
     ensures granted {
@@ -36,9 +41,7 @@ pub fn place_of(plan: &AuthorizedPlan, scope: &Scope, is_overflow: bool) -> Plac
 {
     if plan.matches_scope(scope, is_overflow) { return Place::Selected; }
     if !is_overflow { return Place::Elsewhere; }
-    let selector = plan.scope();
-    let is_child = selector.kind == ScopeKind::Direct && selector.matches(scope.as_str(), false);
-    if is_child || is_above(scope.as_str(), selector.prefix()) { Place::Beside } else { Place::Elsewhere }
+    if is_beside(plan.scope(), scope.as_str()) { Place::Beside } else { Place::Elsewhere }
 }
 
 /// The scope of all is no scope of a selector, but its overflow has what no other prefix had room for.

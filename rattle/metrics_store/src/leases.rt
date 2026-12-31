@@ -1,0 +1,69 @@
+//! Which blocks readers hold, so that no compaction deletes one that is still to be read.
+
+use metrics_block::BlockHash;
+use metrics_compact::set::BlockSet;
+use metrics_query::QueryError;
+use crate::ask::of_store;
+use crate::table::Table;
+
+/// How many readers hold each block. Several can share one.
+#[derive(Drop)]
+pub struct ReaderLeases {
+    /// A block whose count fell to 0 stays until the table is full or nobody holds anything.
+    counts: Table<u64>,
+    /// The sum of the counts.
+    held: u64,
+    max: usize,
+}
+
+impl ReaderLeases {
+    pub fn new(max: usize) -> Result<ReaderLeases, QueryError> {
+        if max == 0 { return Err(QueryError::Invalid); }
+        Ok(ReaderLeases { counts: Table::new(), held: 0, max })
+    }
+
+    fn drop_released(&mut self) -> Result<(), QueryError> {
+        let mut counts = Table::new();
+        for (hash, count) in self.counts.items() { if *count > 0 { counts.insert(*hash, *count).map_err(of_store)?; } }
+        self.counts = counts;
+        Ok(())
+    }
+
+    /// Holds a block once more. An error holds nothing.
+    pub fn acquire(&mut self, hash: BlockHash) -> Result<(), QueryError> {
+        let held = self.held.checked_add(1).ok_or(QueryError::Limit)?;
+        if let Some(count) = self.counts.get_mut(hash) {
+            *count = count.checked_add(1).ok_or(QueryError::Limit)?;
+            self.held = held;
+            return Ok(());
+        }
+        if self.counts.len() >= self.max { self.drop_released()?; }
+        if self.counts.len() >= self.max { return Err(QueryError::Limit); }
+        self.counts.insert(hash, 1).map_err(of_store)?;
+        self.held = held;
+        Ok(())
+    }
+
+    /// Lets go of a block once, and says whether anyone held it.
+    pub fn release(&mut self, hash: BlockHash) -> bool {
+        let Some(count) = self.counts.get_mut(hash) else { return false; };
+        if *count == 0 { return false; }
+        *count = *count - 1;
+        self.held = self.held.saturating_sub(1);
+        if self.held == 0 { self.counts = Table::new(); }
+        true
+    }
+
+    /// How many hold a block.
+    pub fn active(&self, hash: BlockHash) -> u64 { self.counts.get(hash).copied().unwrap_or(0) }
+
+    /// How many leases there are, whichever blocks they are of.
+    pub fn held(&self) -> u64 { self.held }
+
+    /// All blocks that are held, as `metrics_compact::retain::prune` takes them.
+    pub fn leased(&self) -> Result<BlockSet, QueryError> {
+        let mut out = BlockSet::new();
+        for (hash, count) in self.counts.items() { if *count > 0 { out.insert(*hash).map_err(crate::ask::of_compact)?; } }
+        Ok(out)
+    }
+}

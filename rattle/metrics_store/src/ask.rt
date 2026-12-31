@@ -1,0 +1,248 @@
+//! What a reader asks for, and what each series and event is to it. The live tail answers a plan by the same rules.
+
+use metrics_block::{BlockError, Header, Index, OverflowClass, SeriesKind};
+use metrics_compact::CompactError;
+use metrics_core::{DataQuality, Grant, Scope, ScopeSelector};
+use metrics_live::route::{Match, Place, is_beside, place_of};
+use metrics_query::{AuthorizedPlan, LabelPredicate, Plan, QueryError, QueryKind, RateOp, SignalKind, SignalOperatorMatrix, matches_labels};
+use metrics_query::ast::MAX_PREDICATES;
+use crate::error::StoreError;
+
+pub(crate) fn of_store(error: StoreError) -> QueryError {
+    match error {
+        StoreError::Allocation => QueryError::Allocation,
+        StoreError::Limit => QueryError::Limit,
+        StoreError::Unauthorized => QueryError::Unauthorized,
+        StoreError::Unsupported => QueryError::Unsupported,
+        _ => QueryError::Invalid,
+    }
+}
+
+pub(crate) fn of_block(error: BlockError) -> QueryError {
+    match error {
+        BlockError::Allocation => QueryError::Allocation,
+        BlockError::Limit | BlockError::Overflow => QueryError::Limit,
+        BlockError::Unsupported => QueryError::Unsupported,
+        _ => QueryError::Invalid,
+    }
+}
+
+pub(crate) fn of_compact(error: CompactError) -> QueryError {
+    match error { CompactError::Allocation => QueryError::Allocation, CompactError::Limit => QueryError::Limit, _ => QueryError::Invalid }
+}
+
+/// The same as `Plan::authorize`, for bindings, which can't lend a grant.
+pub fn authorize_plan(plan: Plan, grant: Grant) -> Result<AuthorizedPlan, QueryError> { plan.authorize(&grant) }
+
+/// What a scan is for, which decides whether a rollup will do.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum RawOperator { Raw, Rate, Increase, Delta, Irate }
+
+impl RawOperator {
+    pub fn raw() -> RawOperator { RawOperator::Raw }
+    pub fn rate() -> RawOperator { RawOperator::Rate }
+    pub fn increase() -> RawOperator { RawOperator::Increase }
+    pub fn delta() -> RawOperator { RawOperator::Delta }
+    pub fn irate() -> RawOperator { RawOperator::Irate }
+}
+
+/// A scan of series as they are, for PromQL and operators of the store. Nothing is aggregated.
+#[derive(Drop)]
+pub struct RawScan {
+    grant: Grant,
+    selector: Option<ScopeSelector>,
+    name: Option<String>,
+    predicates: Vec<LabelPredicate>,
+    step_ms: u64,
+    window_ms: u64,
+    operator: RawOperator,
+}
+
+impl RawScan {
+    /// Without a selector this is of every scope and of what overflowed at the root, which only the root grant may see.
+    pub fn new(grant: Grant, selector: Option<ScopeSelector>, name: Option<String>, predicates: Vec<LabelPredicate>, step_ms: u64, window_ms: u64, operator: RawOperator) -> Result<RawScan, QueryError> {
+        let is_allowed = match &selector { Some(selector) => grant.allows_selector(selector), None => matches!(grant, Grant::Root) };
+        if !is_allowed { return Err(QueryError::Unauthorized); }
+        if step_ms == 0 || window_ms == 0 { return Err(QueryError::Invalid); }
+        if predicates.len() > MAX_PREDICATES { return Err(QueryError::Limit); }
+        Ok(RawScan { grant, selector, name, predicates, step_ms, window_ms, operator })
+    }
+
+    pub fn selector(&self) -> Option<&ScopeSelector> { self.selector.as_ref() }
+
+    fn takes(&self, signal: SignalKind) -> bool {
+        match self.operator {
+            RawOperator::Raw => true,
+            RawOperator::Delta => signal == SignalKind::Gauge,
+            RawOperator::Rate | RawOperator::Increase | RawOperator::Irate => signal != SignalKind::Gauge,
+        }
+    }
+
+    fn place(&self, scope: &Scope, is_overflow: bool) -> Place {
+        let Some(selector) = &self.selector else { return Place::Selected; };
+        if self.grant.allows(scope) && selector.matches_scope(scope, is_overflow) { return Place::Selected; }
+        if is_overflow && is_beside(selector, scope.as_str()) { Place::Beside } else { Place::Elsewhere }
+    }
+}
+
+/// What a reader wants: points of series, events as they are, or how many events there were.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub(crate) enum Wants { Points, Events, Counts }
+
+#[derive(Copy, Clone, Drop)]
+pub(crate) enum Ask<'a> { Plan(&'a AuthorizedPlan), Scan(&'a RawScan) }
+
+fn signal_of(kind: SeriesKind) -> SignalKind {
+    match kind {
+        SeriesKind::Histogram | SeriesKind::CumulativeHistogram => SignalKind::ExpHistogram,
+        SeriesKind::GaugeInt | SeriesKind::GaugeFloat | SeriesKind::GaugeIntRollup | SeriesKind::GaugeFloatRollup => SignalKind::Gauge,
+        _ => SignalKind::Counter,
+    }
+}
+
+fn is_multiple(value: u64, width_ms: u64) -> bool { value.checked_rem(width_ms) == Some(0) }
+
+impl<'a> Ask<'a> {
+    pub(crate) fn wants(&self) -> Wants {
+        let Ask::Plan(plan) = self else { return Wants::Points; };
+        match plan.kind() {
+            QueryKind::Metrics { .. } => Wants::Points,
+            QueryKind::Events { rollup: None, .. } => Wants::Events,
+            QueryKind::Events { rollup: Some(_), .. } => Wants::Counts,
+        }
+    }
+
+    pub(crate) fn selector(&self) -> Option<&'a ScopeSelector> {
+        match self { Ask::Plan(plan) => Some(plan.scope()), Ask::Scan(scan) => scan.selector.as_ref() }
+    }
+
+    fn predicates(&self) -> &'a [LabelPredicate] { match self { Ask::Plan(plan) => plan.predicates(), Ask::Scan(scan) => &scan.predicates } }
+
+    /// The metric, or the kind of the events.
+    fn name(&self) -> Option<&'a str> {
+        match self {
+            Ask::Scan(scan) => scan.name.as_deref(),
+            Ask::Plan(plan) => match plan.kind() { QueryKind::Metrics { name, .. } => Some(name.as_str()), QueryKind::Events { kind, .. } => kind.as_deref() },
+        }
+    }
+
+    /// Whether buckets of a width say all that is needed. A rollup has the increase of a bucket, and the last sample of a
+    /// gauge in it. So its buckets have to divide the step and the window, and what needs each sample has no use for it.
+    pub(crate) fn allows_width(&self, width_ms: u64) -> bool {
+        if width_ms <= 1 { return true; }
+        match self {
+            Ask::Plan(plan) => is_multiple(plan.window().every_ms, width_ms) && match plan.kind() {
+                QueryKind::Metrics { rate: RateOp::Rate { window_ms } | RateOp::Increase { window_ms }, .. } => is_multiple(*window_ms, width_ms),
+                QueryKind::Metrics { rate: RateOp::Delta { .. }, .. } => false,
+                QueryKind::Metrics { rate: RateOp::Raw, .. } => true,
+                QueryKind::Events { rollup, .. } => rollup.is_some(),
+            },
+            Ask::Scan(scan) => matches!(scan.operator, RawOperator::Rate | RawOperator::Increase) && is_multiple(scan.step_ms, width_ms) && is_multiple(scan.window_ms, width_ms),
+        }
+    }
+
+    fn takes(&self, kind: SeriesKind) -> bool {
+        match self {
+            Ask::Scan(scan) => scan.takes(signal_of(kind)),
+            Ask::Plan(plan) => match plan.kind() {
+                QueryKind::Metrics { rate, aggregate, .. } => SignalOperatorMatrix::check(signal_of(kind), *rate, aggregate).is_ok(),
+                QueryKind::Events { .. } => true,
+            },
+        }
+    }
+
+    /// Where a scope is, seen from those that are selected. The empty one is the root, where only overflow is.
+    fn place(&self, scope: &str, is_overflow: bool) -> Result<Place, QueryError> {
+        if scope.is_empty() {
+            if self.selector().is_none() { return Ok(Place::Selected); }
+            return Ok(if is_overflow { Place::Beside } else { Place::Elsewhere });
+        }
+        let scope = Scope::parse(scope).map_err(QueryError::from_core)?;
+        Ok(match self { Ask::Plan(plan) => place_of(plan, &scope, is_overflow), Ask::Scan(scan) => scan.place(&scope, is_overflow) })
+    }
+
+    /// Whether what a block or the ring says of a scope is about the reader too, and in which part. What was folded above
+    /// the selected scopes says nothing of them by itself: the series there do, by their names and labels.
+    pub(crate) fn part_of(&self, scope: &str, quality: DataQuality) -> DataQuality {
+        let Some(selector) = self.selector() else { return quality; };
+        if !scope.is_empty() && (selector.matches(scope, false) || selector.matches(scope, true)) { return quality; }
+        if !scope.is_empty() && !is_beside(selector, scope) { return DataQuality::EXACT; }
+        DataQuality::from_bits(quality.bits() & 0b11110).unwrap_or(quality)
+    }
+
+    pub(crate) fn takes_event(&self, kind: &str, labels: &[(&str, &str, bool)]) -> Result<bool, QueryError> {
+        if self.name().map_or(false, |name| name != kind) { return Ok(false); }
+        let predicates = self.predicates();
+        if predicates.is_empty() { return Ok(true); }
+        let mut pairs: Vec<(&str, &str)> = Vec::new();
+        for label in labels { if is_named(predicates, label.0) { pairs.try_push((label.0, label.1)).map_err(|_| QueryError::Allocation)?; } }
+        Ok(matches_labels(predicates, &pairs))
+    }
+}
+
+/// Whether a predicate is about this label. More labels than a peer can send may be there, so only those are looked at.
+fn is_named(predicates: &[LabelPredicate], label: &str) -> bool {
+    for predicate in predicates { if predicate.key.as_str() == label { return true; } }
+    false
+}
+
+/// What a chunk is to the reader.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub(crate) enum Verdict {
+    Unrelated,
+    Counted,
+    /// Overflow that may have samples of what is asked, but doesn't say.
+    Excluded,
+    /// The reader has no meaning for its kind.
+    Mismatched,
+}
+
+/// Judges the chunks and events of one block by its footer. Those of one scope follow each other, so each scope is read
+/// once.
+#[derive(Drop)]
+pub(crate) struct Judge<'a> { ask: Ask<'a>, index: &'a Index, last: Option<(u32, bool, Place)> }
+
+impl<'a> Judge<'a> {
+    pub(crate) fn new(ask: Ask<'a>, index: &'a Index) -> Judge<'a> { Judge { ask, index, last: None } }
+
+    pub(crate) fn text(&self, id: u32) -> Result<&'a str, QueryError> { self.index.text(id).ok_or(QueryError::Invalid) }
+
+    pub(crate) fn place(&mut self, scope: u32, is_overflow: bool) -> Result<Place, QueryError> {
+        if let Some((known, was_overflow, place)) = self.last { if known == scope && was_overflow == is_overflow { return Ok(place); } }
+        let place = self.ask.place(self.text(scope)?, is_overflow)?;
+        self.last = Some((scope, is_overflow, place));
+        Ok(place)
+    }
+
+    fn matches(&self, header: &Header) -> Result<Match, QueryError> {
+        let predicates = self.ask.predicates();
+        if predicates.is_empty() { return Ok(Match::Yes); }
+        let mut pairs: Vec<(&str, &str)> = Vec::new();
+        for label in &header.key.labels {
+            let key = self.text(label.key)?;
+            if !is_named(predicates, key) { continue; }
+            if label.is_folded { return Ok(Match::Unknown); }
+            pairs.try_push((key, self.text(label.value)?)).map_err(|_| QueryError::Allocation)?;
+        }
+        if header.key.class == OverflowClass::OverflowCatchAll {
+            // It has none of its samples' labels, which may have been any.
+            for predicate in predicates { if !pairs.iter().any(|pair| pair.0 == predicate.key.as_str()) { return Ok(Match::Unknown); } }
+        }
+        Ok(if matches_labels(predicates, &pairs) { Match::Yes } else { Match::No })
+    }
+
+    pub(crate) fn judge(&mut self, header: &Header) -> Result<Verdict, QueryError> {
+        let kind = header.key.kind;
+        let is_wanted = match self.ask.wants() { Wants::Points => kind != SeriesKind::EventCount, Wants::Counts => kind == SeriesKind::EventCount, Wants::Events => false };
+        if !is_wanted { return Ok(Verdict::Unrelated); }
+        if let Some(name) = self.ask.name() { if self.text(header.key.metric)? != name { return Ok(Verdict::Unrelated); } }
+        let place = self.place(header.key.scope, header.key.class != OverflowClass::Exact)?;
+        if place == Place::Elsewhere { return Ok(Verdict::Unrelated); }
+        let matches = self.matches(header)?;
+        if matches == Match::No { return Ok(Verdict::Unrelated); }
+        let is_counted = place == Place::Selected && matches == Match::Yes;
+        // Overflow that might not be of the plan at all says nothing of what its kind should be.
+        if !self.ask.takes(kind) { return Ok(if is_counted { Verdict::Mismatched } else { Verdict::Unrelated }); }
+        Ok(if is_counted { Verdict::Counted } else { Verdict::Excluded })
+    }
+}

@@ -20,28 +20,30 @@ use crate::spec::{Amount, Combine, Spec};
 use crate::wheel::Wheel;
 
 /// What the table beside the ring says of a slot. Members are the numbers from 2 on.
-const NEW: u32 = 0;
-const IGNORED: u32 = 1;
+pub(crate) const NEW: u32 = 0;
+pub(crate) const IGNORED: u32 = 1;
 
 /// The member of each series by its slot in the ring, so finding one hashes nothing.
 #[derive(Drop)]
-struct Index { exact: Vec<u32>, overflow: Vec<u32> }
+pub(crate) struct Index { exact: Vec<u32>, overflow: Vec<u32> }
 
 impl Index {
-    fn get(&self, key: SeriesKey) -> u32 {
+    pub(crate) fn new() -> Index { Index { exact: Vec::new(), overflow: Vec::new() } }
+
+    pub(crate) fn get(&self, key: SeriesKey) -> u32 {
         let slots = if key.is_overflow() { &self.overflow } else { &self.exact };
         slots.get(key.index() as usize).copied().unwrap_or(NEW)
     }
 
     /// Makes room for the slot, so that `set` can't fail.
-    fn cover(&mut self, key: SeriesKey) -> Result<(), QueryError> {
+    pub(crate) fn cover(&mut self, key: SeriesKey) -> Result<(), QueryError> {
         let slots = if key.is_overflow() { &mut self.overflow } else { &mut self.exact };
         let len = (key.index() as usize).saturating_add(1);
         if len <= slots.len() { return Ok(()); }
         slots.try_resize(len, NEW).map_err(|_| QueryError::Allocation)
     }
 
-    fn set(&mut self, key: SeriesKey, value: u32) {
+    pub(crate) fn set(&mut self, key: SeriesKey, value: u32) {
         let slots = if key.is_overflow() { &mut self.overflow } else { &mut self.exact };
         if let Some(place) = slots.get_mut(key.index() as usize) { *place = value; }
     }
@@ -74,17 +76,41 @@ pub struct MetricView {
 
 /// A plan's parts for metrics. Only plans of events have others, and those have views of their own.
 #[derive(Copy, Clone, Drop)]
-struct Parts<'a> {
-    name: &'a str,
+pub(crate) struct Parts<'a> {
+    pub(crate) name: &'a str,
     aggregate: &'a AggregateOp,
     keys: &'a [metrics_query::GroupKey],
 }
 
-fn parts(plan: &AuthorizedPlan) -> Option<Parts<'_>> {
+pub(crate) fn parts(plan: &AuthorizedPlan) -> Option<Parts<'_>> {
     match plan.kind() {
         QueryKind::Metrics { name, aggregate, group_by, .. } => Some(Parts { name: name.as_str(), aggregate, keys: group_by }),
         QueryKind::Events { .. } => None,
     }
+}
+
+/// What a series that the plan names is to it.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub(crate) enum Standing {
+    Counted,
+    /// Overflow that may have samples of the plan, but doesn't say.
+    Excluded,
+    /// The plan has no meaning for its kind.
+    Mismatched,
+}
+
+/// Nothing for a series that the plan isn't about.
+pub(crate) fn standing(ring: &HotRing, key: SeriesKey, plan: &AuthorizedPlan, parts: &Parts<'_>, spec: &Spec) -> Result<Option<Standing>, QueryError> {
+    let Some(kind) = ring.series_kind(key) else { return Ok(None); };
+    if ring.series_name(key) != Some(parts.name) { return Ok(None); }
+    let place = route::place_in(ring, key, plan)?;
+    if place == Place::Elsewhere { return Ok(None); }
+    let matches = route::matches(ring, key, plan)?;
+    if matches == Match::No { return Ok(None); }
+    let is_counted = place == Place::Selected && matches == Match::Yes;
+    // Overflow that might not be of the plan at all says nothing of what its kind should be.
+    if spec.takes(kind, parts.aggregate).is_err() { return Ok(if is_counted { Some(Standing::Mismatched) } else { None }); }
+    Ok(Some(if is_counted { Standing::Counted } else { Standing::Excluded }))
 }
 
 impl MetricView {
@@ -95,7 +121,7 @@ impl MetricView {
         let spec = Spec::new(*rate, aggregate, plan.window().staleness_ms);
         if spec.horizon_ms() > config.max_window_ms { return Err(QueryError::Limit); }
         let mut view = MetricView {
-            spec, table: Table::new(seeds, *topk, config.max_groups), index: Index { exact: Vec::new(), overflow: Vec::new() }, members: Arena::new(),
+            spec, table: Table::new(seeds, *topk, config.max_groups), index: Index::new(), members: Arena::new(),
             histograms: Arena::new(), wheel: Wheel::new(now_ms, spec.horizon_ms()).ok_or(QueryError::Allocation)?, now_ms,
             max_points: config.max_points_per_series as usize, usable: 0, mismatched: 0, overflowing: 0, excluded: 0, folded: 0,
             missed_until_ms: 0, dropped_ms: None, drops_seen: None,
@@ -185,25 +211,18 @@ impl MetricView {
         let (Some(parts), Some(kind)) = (parts(plan), ring.series_kind(key)) else { return Ok(None); };
         self.index.cover(key)?;
         self.index.set(key, IGNORED);
-        if ring.series_name(key) != Some(parts.name) { return Ok(None); }
-        let place = route::place_in(ring, key, plan)?;
-        if place == Place::Elsewhere { return Ok(None); }
-        let matches = route::matches(ring, key, plan)?;
-        if matches == Match::No { return Ok(None); }
-        let is_counted = place == Place::Selected && matches == Match::Yes;
+        let Some(standing) = standing(ring, key, plan, &parts, &self.spec)? else { return Ok(None); };
         let mut given_up = None;
-        let role = if self.spec.takes(kind, parts.aggregate).is_err() {
-            // Overflow that might not be of the plan at all says nothing of what its kind should be.
-            if !is_counted { return Ok(None); }
-            Role::Mismatched
-        } else if !is_counted {
-            Role::Excluded
-        } else {
-            let name = route::name_of(ring, key, plan, parts.keys)?;
-            let (group, tag) = self.table.join(seeds, name)?;
-            given_up = tag;
-            if tag.is_some() { self.folded = self.folded.saturating_add(1); }
-            Role::Counted(group)
+        let role = match standing {
+            Standing::Mismatched => Role::Mismatched,
+            Standing::Excluded => Role::Excluded,
+            Standing::Counted => {
+                let name = route::name_of(ring, key, plan, parts.keys)?;
+                let (group, tag) = self.table.join(seeds, name)?;
+                given_up = tag;
+                if tag.is_some() { self.folded = self.folded.saturating_add(1); }
+                Role::Counted(group)
+            }
         };
         let distinct = match parts.aggregate { AggregateOp::CountDistinct { label } => route::distinct_of(ring, key, label.as_str())?, _ => None };
         let id = self.members.insert(Member::new(key, role, !kind.is_histogram(), distinct, given_up)).ok_or(QueryError::Allocation)?;

@@ -4,7 +4,7 @@
 
 Fix the verified clock-jump, partial-duplicate admission, dedup-DoS, cache-budget/performance, and `native_ffi` durability/decompression bugs in `rattle/metrics_store` on `main` before assembling `moq-metrics` (`m3/native-server-and-http.md`) or running `tests/sim`: keep `Engine::advance_clock` / `admit` / `restore` coherent, replace per-request `O(65,536)` linear scans in `DedupCheckpoint` and `O(N^2)` eviction / uncached footers in `BlockCache` using `fallible_allocations`-safe data structures, and harden `native_ffi/{disk,object_store,zstd}.rs`.
 
-Non-goals: porting `NativeLogStore`/`LocalFs` to `std::fs::logged` (tracked by [issue #94](https://github.com/moq-dev/metrics/issues/94)), modifying `query.rt` from open PR `#95`, changing `unframe` to truncate nonzero CRC mismatches (which must stay fail-closed as `StoreError::Corrupt`), or adding Tier-B PCM reader-lease proofs (`/quest/m4/store-pcm-reader-lease-proofs.md`).
+Non-goals: porting `NativeLogStore`/`LocalFs` to `std::fs::logged` (tracked by [issue #94](https://github.com/moq-dev/metrics/issues/94)), changing the range reader, changing `unframe` to truncate nonzero CRC mismatches (which must stay fail-closed as `StoreError::Corrupt`), or adding Tier-B PCM reader-lease proofs (`/quest/m4/store-pcm-reader-lease-proofs.md`).
 
 ## Plan
 

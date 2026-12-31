@@ -4,6 +4,8 @@ mod alloc;
 mod fuzz;
 #[path = "../rattle/metrics_store/native_ffi/mod.rs"]
 mod native_ffi;
+#[path = "metrics_store/range.rs"]
+mod range;
 #[path = "metrics_store/world.rs"]
 mod world;
 
@@ -20,6 +22,8 @@ fn deterministic_cases() {
     assert!(metrics_store::historical_case(b""));
     assert!(metrics_store::cold_case(b""));
     assert!(metrics_store::cache_case(b""));
+    assert!(metrics_store::query_case(b""));
+    assert!(metrics_store::lease_case(b""));
 }
 
 /// One batch of a sender, and when it sends it.
@@ -1657,6 +1661,20 @@ fn writers_of_one_object_never_mix() {
     assert_eq!(objects.list("tenant", None).unwrap().len(), 20);
     assert!(objects.put_if_absent(".staging/a", b"").is_err());
     assert_eq!(std::fs::read_dir(root.join(".staging")).unwrap().count(), 0);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn object_store_can_list_all_tenant_partitions_for_range_reads() {
+    use native_ffi::object_store::{LocalFs, ObjectStore};
+    let root = std::env::temp_dir().join(format!("metrics-store-root-list-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let objects = LocalFs::open(&root).unwrap();
+    assert!(objects.put_if_absent("tenant-a/raw/a.blk", b"a").unwrap());
+    assert!(objects.put_if_absent("%root/raw/b.blk", b"b").unwrap());
+    let mut keys = objects.list("", None).unwrap();
+    keys.sort();
+    assert_eq!(keys, ["%root/raw/b.blk", "tenant-a/raw/a.blk"]);
     std::fs::remove_dir_all(root).unwrap();
 }
 

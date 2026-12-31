@@ -68,6 +68,49 @@ fn push_segment(out: &mut String, segment: &str) -> Result<(), StoreError> {
     push_hash(out, BlockHash::of(segment.as_bytes()).map_err(of_block)?)
 }
 
+/// The directory of what no tenant has.
+pub(crate) const ROOT_PARTITION: &str = "%root/";
+
+/// What the name of a block says of it.
+#[derive(Copy, Clone, Drop)]
+pub(crate) struct KeyParts<'a> {
+    /// The directory of its tenant, with the slash.
+    pub(crate) partition: &'a str,
+    pub(crate) resolution: Resolution,
+    pub(crate) start_ms: u64,
+    pub(crate) end_ms: u64,
+    pub(crate) hash: BlockHash,
+}
+
+/// A number of so many digits, in decimal or in small hex digits.
+fn read_digits(text: &str, count: usize, base: u128) -> Option<u128> {
+    if text.len() != count { return None; }
+    let mut value = 0u128;
+    for byte in text.as_bytes() {
+        let digit = match *byte { b'0'..=b'9' => *byte - b'0', b'a'..=b'f' => (*byte - b'a').saturating_add(10), _ => return None };
+        if digit as u128 >= base { return None; }
+        value = value.checked_mul(base)?.checked_add(digit as u128)?;
+    }
+    Some(value)
+}
+
+/// Takes a name apart, if `ColdKey::new` makes such a one.
+pub(crate) fn read_key<'a>(key: &'a str) -> Option<KeyParts<'a>> {
+    let slash = key.find('/')?;
+    let partition = key.get(..slash.checked_add(1)?)?;
+    let rest = key.get(slash.checked_add(1)?..)?;
+    let (tier, name) = rest.split_once('/')?;
+    let mut resolution = None;
+    for one in [Resolution::Raw, Resolution::OneMinute, Resolution::OneHour] { if resolution_text(one) == tier { resolution = Some(one); } }
+    let mut fields = name.strip_suffix(".blk")?.split('-');
+    let start_ms = u64::try_from(read_digits(fields.next()?, 19, 10)?).ok()?;
+    let end_ms = u64::try_from(read_digits(fields.next()?, 19, 10)?).ok()?;
+    let hash = fields.next()?;
+    if fields.next().is_some() || start_ms >= end_ms || partition.len() < 2 || hash.len() != 64 { return None; }
+    let hash = BlockHash { high: read_digits(hash.get(..32)?, 32, 16)?, low: read_digits(hash.get(32..)?, 32, 16)? };
+    Some(KeyParts { partition, resolution: resolution?, start_ms, end_ms, hash })
+}
+
 /// Checks the name of a tenant, which is the first segment of a scope, as nothing below it is stored apart.
 pub(crate) fn tenant_scope(tenant: Option<&str>) -> Result<Option<Scope>, StoreError> {
     let Some(tenant) = tenant else { return Ok(None); };
@@ -79,7 +122,7 @@ pub(crate) fn tenant_scope(tenant: Option<&str>) -> Result<Option<Scope>, StoreE
 /// The directory of the tenant that a scope is of, with a slash at its end. What no tenant has is in one of its own.
 fn directory(scope: &Option<Scope>) -> Result<String, StoreError> {
     let mut out = String::new();
-    let Some(scope) = scope else { push_text(&mut out, "%root/")?; return Ok(out); };
+    let Some(scope) = scope else { push_text(&mut out, ROOT_PARTITION)?; return Ok(out); };
     push_segment(&mut out, tenant_of(scope.as_str()))?;
     push(&mut out, '/')?;
     Ok(out)

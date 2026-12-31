@@ -26,10 +26,6 @@ Decided 2026-12-29 (maintainer, `/quest-plan`):
 - **CI integration & verification:**
   - Add a fast gate task in `quest.toml` (e.g. 64 seeds by default, scalable via `METRICS_SIM_SEEDS` for deep overnight runs, printing the failing seed and event trace on any mismatch) and run a 1,000-seed sweep before landing.
 
-## Required
-
-- [Unified 3-tier range query reader and live handoff (metrics_store)](/quest/m2/three-tier-range-reader.md) - completes the sans-IO 3-tier storage, compaction, and live-handoff stack driven by the simulator
-
 ## Related
 
 - [Assemble native x86-64 Linux Rattle server binary and HTTP/JSON API](/quest/m3/native-server-and-http.md) - inherits verified crash-recovery and `ClockJump` behavior

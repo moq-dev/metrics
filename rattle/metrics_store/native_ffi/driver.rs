@@ -14,8 +14,8 @@ use super::disk::{LogStore, NativeLogStore, STAGING};
 use super::object_store::{LocalFs, ObjectStore, ObjectStoreError};
 use super::zstd;
 use metrics_store::{
-    BlockCache, CompactConfig, Compactor, Engine, Envelope, FlushFile, Index, StoreConfig,
-    StoreError, partition,
+    AuthorizedPlan, BlockCache, CompactConfig, Compactor, Engine, Envelope, FlushFile, Index,
+    QueryError, RangeFrame, RawScan, StoreConfig, StoreError, StreamId, TimeRange, partition,
 };
 use std::io::Read;
 use std::path::PathBuf;
@@ -28,6 +28,7 @@ pub enum DriverError {
     Io(std::io::Error),
     /// A file that no store makes. It may have the wrong directory.
     UnknownFile(String),
+    Query(QueryError),
 }
 
 impl std::fmt::Display for DriverError {
@@ -38,6 +39,7 @@ impl std::fmt::Display for DriverError {
             Self::Compression => f.write_str("zstd failed"),
             Self::Io(error) => write!(f, "the log failed: {error}"),
             Self::UnknownFile(name) => write!(f, "the log has a file that isn't its own: {name}"),
+            Self::Query(error) => write!(f, "the query was refused: {error:?}"),
         }
     }
 }
@@ -52,6 +54,11 @@ impl From<StoreError> for DriverError {
 impl From<ObjectStoreError> for DriverError {
     fn from(value: ObjectStoreError) -> Self {
         Self::Object(value)
+    }
+}
+impl From<QueryError> for DriverError {
+    fn from(value: QueryError) -> Self {
+        Self::Query(value)
     }
 }
 impl From<std::io::Error> for DriverError {
@@ -170,8 +177,9 @@ impl StoreDriver {
         now_ms: u64,
     ) -> Result<Self, DriverError> {
         let (key0, key1) = fresh_seed_words()?;
+        let engine = Engine::new(config, key0, key1, now_ms)?;
         let mut driver = Self {
-            engine: Engine::new(config, key0, key1, now_ms)?,
+            engine,
             log,
             objects,
             cache: BlockCache::new(cache_budget)?,
@@ -590,7 +598,8 @@ impl StoreDriver {
         }
         let stranded = compactor.stranded()?;
         let mut deleted = 0;
-        for at in compactor.expired(now_ms)? {
+        let leased = self.engine.leased()?;
+        for at in compactor.expired(now_ms, &leased)? {
             deleted += u32::from(
                 self.objects
                     .delete(compactor.key(at).ok_or(StoreError::Invalid)?)?,
@@ -626,6 +635,153 @@ impl StoreDriver {
 
     pub fn cache_used_bytes(&self) -> u64 {
         self.cache.used_bytes()
+    }
+
+    /// Answers a plan over a range up to now, from the stored tiers and what the ring has beyond them.
+    ///
+    /// `config` is the one that `compact` has, as it says since when each tier keeps everything.
+    pub fn query(
+        &mut self,
+        plan: AuthorizedPlan,
+        range: TimeRange,
+        config: CompactConfig,
+        now_ms: u64,
+    ) -> Result<RangeFrame, DriverError> {
+        self.make_readable(now_ms)?;
+        let id = self.engine.open_query(plan, range, config, now_ms)?;
+        self.or_cancel(id, |driver| {
+            driver.find_history(id)?;
+            driver.read_history(id)
+        })
+    }
+
+    /// The same for a scan of series as they are, for PromQL and operators of the store.
+    pub fn scan_raw_series(
+        &mut self,
+        scan: RawScan,
+        range: TimeRange,
+        config: CompactConfig,
+        now_ms: u64,
+    ) -> Result<RangeFrame, DriverError> {
+        self.make_readable(now_ms)?;
+        let id = self.engine.open_scan(scan, range, config, now_ms)?;
+        self.or_cancel(id, |driver| {
+            driver.find_history(id)?;
+            driver.read_history(id)
+        })
+    }
+
+    /// Follows a live range. The first `next_frame` has its history, whose blocks no compaction deletes until then, and
+    /// each one after it what came into the ring since. The two meet at a cursor and not at a time, so a sample that is
+    /// late is in the next frame.
+    pub fn subscribe(
+        &mut self,
+        plan: AuthorizedPlan,
+        range: TimeRange,
+        config: CompactConfig,
+        now_ms: u64,
+    ) -> Result<StreamId, DriverError> {
+        self.make_readable(now_ms)?;
+        let id = self.engine.follow(plan, range, config, now_ms)?;
+        self.or_cancel(id, |driver| driver.find_history(id))?;
+        Ok(id)
+    }
+
+    /// The next frame of a subscription, or nothing if none is due. If its history can't be read, the subscription ends.
+    /// A later frame that fails can be tried again.
+    pub fn next_frame(
+        &mut self,
+        id: StreamId,
+        now_ms: u64,
+    ) -> Result<Option<RangeFrame>, DriverError> {
+        if self.engine.is_halted() {
+            return Err(StoreError::Ambiguous.into());
+        }
+        if self.engine.has_history(id) {
+            return self
+                .or_cancel(id, |driver| driver.read_history(id))
+                .map(Some);
+        }
+        Ok(self.engine.poll(id, now_ms)?)
+    }
+
+    /// Ends a subscription, and says whether there was one.
+    pub fn unsubscribe(&mut self, id: StreamId) -> bool {
+        self.engine.cancel(id)
+    }
+
+    /// Stores what is neither in the ring nor in a block that is stored, as a reader would miss it.
+    fn make_readable(&mut self, now_ms: u64) -> Result<(), DriverError> {
+        if self.engine.is_halted() {
+            return Err(StoreError::Ambiguous.into());
+        }
+        // The first one may only end a flush that is from before some of it.
+        for _ in 0..2 {
+            if self.engine.has_unread() {
+                self.flush(now_ms)?;
+            }
+        }
+        if self.engine.has_unread() {
+            return Err(StoreError::Backpressure.into());
+        }
+        Ok(())
+    }
+
+    /// Lets go of all that a reader holds if a step of it fails.
+    fn or_cancel<T>(
+        &mut self,
+        id: StreamId,
+        step: impl FnOnce(&mut Self) -> Result<T, DriverError>,
+    ) -> Result<T, DriverError> {
+        let result = step(self);
+        if result.is_err() {
+            self.engine.cancel(id);
+        }
+        result
+    }
+
+    /// Lists the blocks that may have some of a reader's history and reads their footers, until it is clear which pages
+    /// it needs. From then on it holds the blocks of those.
+    fn find_history(&mut self, id: StreamId) -> Result<(), DriverError> {
+        let mut at = 0;
+        while let Some(prefix) = self.engine.list_prefix(id, at).map(str::to_owned) {
+            for key in self.objects.list(&prefix, None)? {
+                // A local store may have a file that is still being written.
+                if key.ends_with(".blk") {
+                    self.engine.offer(id, &key)?;
+                }
+            }
+            at += 1;
+        }
+        self.engine.offered(id)?;
+        loop {
+            while let Some(key) = self.engine.wants_block(id).map(str::to_owned) {
+                let block = self.read_block(&key)?;
+                self.engine.add_block(id, &block)?;
+            }
+            if self.engine.plan_reads(id)? {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Reads those pages. All pages of a block follow each other, so each block is opened once.
+    fn read_history(&mut self, id: StreamId) -> Result<RangeFrame, DriverError> {
+        let mut open: Option<(String, Vec<u8>, Index)> = None;
+        while let (Some(key), Some(page)) =
+            (self.engine.wants_page_of(id), self.engine.wants_page(id))
+        {
+            if open.as_ref().is_none_or(|(opened, ..)| opened != key) {
+                let key = key.to_owned();
+                let block = self.read_block(&key)?;
+                let index = open_index(&block)?;
+                open = Some((key, block, index));
+            }
+            let (_, block, index) = open.as_ref().expect("a block is open");
+            let raw = raw_page(index, page, block)?;
+            self.engine.supply_page(id, &raw)?;
+        }
+        Ok(self.engine.take_history(id)?)
     }
 }
 

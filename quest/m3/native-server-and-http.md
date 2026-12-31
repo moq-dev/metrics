@@ -30,10 +30,6 @@ Decided 2026-12-28 (afk, /quest-afk):
   - Integration-test HTTP auth enforcement (unauthenticated 401, cross-tenant scope 403, read-only ingest and write-only query 403, revoked cert rejection) and dual-push HA failover (killing node A while node B serves identical totals with stateless track paths).
   - Soak-test the compiled binary on x86-64 Linux under sustained 100k samples/sec direct-`Engine` ingest + concurrent live queries + background compaction + `SIGKILL` crash/recovery, recording memory RSS, bytes/sample, and p99 tick latency (live MoQ transport soak runs when `/quest/m3/kixel-push-ingest.md` and `/quest/m3/moq-query-tracks.md` mount onto this binary).
 
-## Required
-
-- [Unified 3-tier range query reader and live handoff (metrics_store)](/quest/m2/three-tier-range-reader.md) - 3-tier storage and stitched query backend
-
 ## Related
 
 - [kixel-net PUBLISH ingest listener and emitter in native Rattle](/quest/m3/kixel-push-ingest.md) - plugs native `PUBLISH` ingest onto this server once upstream `moq-dev/moq#14679` lands

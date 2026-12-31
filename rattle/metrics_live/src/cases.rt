@@ -10,6 +10,7 @@ use std::num::MaybeNan;
 use crate::engine::{Engine, ViewId};
 use crate::frame::Frame;
 use crate::limits::LiveConfig;
+use crate::tail::{TailFrame, TailValue};
 
 const START: u64 = 1_000_000;
 const SCOPES: [&str; 5] = ["cdn/a/one", "cdn/a/two", "cdn/b/one", "cdn/c", "edge"];
@@ -137,6 +138,82 @@ fn run(script: &[u8]) -> Option<u64> {
     engine.advance(&mut ring, CollectorTime::new(now.saturating_add(1000))).ok()?;
     Some(frames(&mut engine, out)? | 1)
 }
+
+fn mix_tail(digest: u64, frame: &TailFrame) -> Option<u64> {
+    let meta = frame.meta();
+    let mut out = mix(mix(digest, meta.sequence), meta.until);
+    let mut last = meta.after;
+    for series in frame.series() {
+        out = mix_bytes(out, series.scope.as_bytes());
+        out = mix_bytes(out, series.name.as_bytes());
+        for label in &series.labels { out = mix_bytes(mix(out, label.is_folded as u64), label.value.as_bytes()); }
+        let mut previous = meta.after;
+        for point in &series.points {
+            if point.cursor <= previous || point.cursor > meta.until { return None; }
+            previous = point.cursor;
+            out = mix(mix(out, point.cursor), point.timestamp_ms);
+            out = mix(out, match &point.value {
+                TailValue::Counter(CounterValue::Integer(value)) => *value,
+                TailValue::Counter(CounterValue::Float(value)) => value.finite().bits(),
+                TailValue::Gauge(GaugeValue::Integer(value)) => value.unsigned_abs(),
+                TailValue::Gauge(GaugeValue::Float(value)) => value.bits(),
+                TailValue::Histogram(value) => value.count(),
+                TailValue::End => 1,
+            });
+        }
+    }
+    for event in frame.events() {
+        if event.cursor <= last || event.cursor > meta.until { return None; }
+        last = event.cursor;
+        out = mix_bytes(mix(out, event.cursor), event.event.scope().as_str().as_bytes());
+    }
+    for (scope, quality) in frame.quality() { out = mix_bytes(mix(out, quality.bits() as u64), scope.as_bytes()); }
+    Some(out)
+}
+
+/// The same scripts as `run`, for tails. Each has to go on where its last frame ended.
+fn run_tails(script: &[u8]) -> Option<u64> {
+    let mut ring = small_ring()?;
+    let mut engine = Engine::new(&ring, config(), HashSeed::new(5, 6)?).ok()?;
+    let grant = Grant::parse("cdn").ok()?;
+    let source = Source::new(1, Grant::root(), PrincipalRole::Tenant, Labels::empty());
+    let mut ids: Vec<(ViewId, u64)> = Vec::new();
+    let mut out = 0xcbf2_9ce4_8422_2325u64;
+    let mut now = START;
+    let mut sent = 0u64;
+    for call in script.chunks_exact(4) {
+        let (Some(op), Some(pick), Some(later), Some(amount)) = (call.first(), call.get(1), call.get(2), call.get(3)) else { return None; };
+        now = now.saturating_add(*later as u64 * 16);
+        sent = sent.saturating_add(1);
+        let mut batch = Batch::new(RunId::new(7).ok()?, sent);
+        let at = now.saturating_sub((*op >> 5) as u64 * 250);
+        batch.push_sample(sample(*op, *pick, at, *amount)?).ok()?;
+        if *amount & 3 == 0 {
+            let scope = SCOPES.get((*pick % 5) as usize).copied()?;
+            batch.push_event(Event::new((*amount >> 2) as u64, at, scope, "seen", Labels::empty()).ok()?).ok()?;
+        }
+        if !matches!(ring.ingest(CollectorTime::new(now), &source, &batch), IngestOutcome::Committed(_)) { return None; }
+        if ids.len() < 4 {
+            let query = [QUERIES[0], QUERIES[2], QUERIES[5], QUERIES[7]].get(ids.len()).copied()?;
+            let after = ring.seal().cursor();
+            let epoch = ring.ring_epoch();
+            let id = engine.subscribe_after(&mut ring, CollectorTime::new(now), parse::parse_authorized(query, &grant).ok()?, epoch, after).ok()?;
+            ids.try_push((id, after)).ok()?;
+        }
+        if *op & 16 != 0 { continue; }
+        engine.advance(&mut ring, CollectorTime::new(now)).ok()?;
+        for (id, until) in &mut ids {
+            let frame = engine.tail_frame(*id).ok()?;
+            if frame.meta().after != *until { return None; }
+            *until = frame.meta().until;
+            out = mix_tail(out, &frame)?;
+        }
+    }
+    Some(out | 1)
+}
+
+/// 0 says that something is wrong.
+pub fn tail_cases(data: &[u8]) -> u64 { run_tails(data).unwrap_or(0) }
 
 /// 0 says that something is wrong.
 pub fn live_cases(data: &[u8]) -> u64 { run(data).unwrap_or(0) }

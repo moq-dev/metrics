@@ -5,7 +5,9 @@ use metrics_query::{AuthorizedPlan, EventRollup, QueryError, QueryKind};
 use metrics_ring::{CollectorTime, HashSeed, HotRing, IngestDelta};
 use metrics_ring::seed::SeededState;
 use crate::events::EventView;
+use crate::group::own;
 use crate::limits::LiveConfig;
+use crate::tail::{TailFrame, TailView};
 use crate::view::MetricView;
 
 /// A subscription's view, until the last one is gone for a while. It finds nothing after that.
@@ -16,7 +18,10 @@ pub struct ViewId {
 }
 
 #[derive(Drop)]
-enum Kind { Metrics(MetricView), Events(EventView) }
+enum Kind { Metrics(MetricView), Events(EventView), Tail(TailView) }
+
+/// The longest step of a tail, so that a reader of one is never far behind.
+const TAIL_STEP_MS: u64 = 1000;
 
 #[derive(Drop)]
 struct Shared {
@@ -72,16 +77,30 @@ impl Shared {
         let applied = match &mut self.kind {
             Kind::Metrics(view) => view.apply(ring, &self.plan, seeds, delta),
             Kind::Events(view) => view.apply(ring, &self.plan, seeds, delta),
+            Kind::Tail(view) => view.apply(ring, &self.plan, delta),
         };
         if applied.is_err() { self.is_broken = true; }
     }
 
     /// Sets the time for the changes that come next.
-    fn start(&mut self, now_ms: u64) { match &mut self.kind { Kind::Metrics(view) => view.start(now_ms), Kind::Events(view) => view.start(now_ms) } }
+    fn start(&mut self, now_ms: u64) {
+        match &mut self.kind { Kind::Metrics(view) => view.start(now_ms), Kind::Events(view) => view.start(now_ms), Kind::Tail(view) => view.start(now_ms) }
+    }
+
+    fn step_ms(&self) -> u64 {
+        let every_ms = self.plan.window().every_ms;
+        if matches!(self.kind, Kind::Tail(_)) { every_ms.min(TAIL_STEP_MS) } else { every_ms }
+    }
+
+    fn step(&mut self, now_ms: u64) {
+        let step_ms = self.step_ms();
+        self.next_ms = now_ms.checked_div(step_ms).unwrap_or(0).saturating_add(1).saturating_mul(step_ms);
+    }
 
     fn is_due(&self, now_ms: u64) -> bool { self.subscribers > 0 && self.next_ms <= now_ms }
 
-    fn advance(&mut self, ring: &HotRing, seeds: &SeededState, config: &LiveConfig, now_ms: u64) {
+    /// `fixed` is the cursor of a seal that all changes up to it were taken in for. Only a tail that is due needs one.
+    fn advance(&mut self, ring: &HotRing, seeds: &SeededState, config: &LiveConfig, now_ms: u64, fixed: Option<u64>) {
         if self.is_broken && self.rebuild(ring, seeds, config, now_ms).is_ok() {
             self.is_broken = false;
             self.is_rebuilt = true;
@@ -92,15 +111,17 @@ impl Shared {
         let advanced = match &mut self.kind {
             Kind::Metrics(view) => view.advance(ring, &self.plan, is_due),
             Kind::Events(view) => { view.advance(ring, &self.plan, is_due); Ok(()) }
+            Kind::Tail(view) => match fixed { Some(fixed) if is_due => view.advance(ring, &self.plan, fixed), _ => Ok(()) },
         };
         if advanced.is_err() { self.is_broken = true; }
     }
 
-    /// A view of metrics is what the ring has. One of events goes on, so that none comes twice.
+    /// A view of metrics is what the ring has. The others go on, so that nothing comes twice.
     fn rebuild(&mut self, ring: &HotRing, seeds: &SeededState, config: &LiveConfig, now_ms: u64) -> Result<(), QueryError> {
         match &mut self.kind {
             Kind::Metrics(view) => { *view = MetricView::new(ring, &self.plan, seeds, config, now_ms, Some(view))?; Ok(()) }
             Kind::Events(view) => view.recover(ring, &self.plan, seeds),
+            Kind::Tail(view) => view.recover(ring, &self.plan),
         }
     }
 
@@ -115,11 +136,22 @@ impl Shared {
         let bytes = match &mut self.kind {
             Kind::Metrics(view) => view.frame(self.columns, is_keyframe, self.sequence, more)?,
             Kind::Events(view) => view.frame(self.columns, is_keyframe, self.sequence, more)?,
+            Kind::Tail(_) => return Err(QueryError::Unsupported),
         };
         self.until_keyframe = if is_keyframe { config.keyframe_every.saturating_sub(1) } else { self.until_keyframe.saturating_sub(1) };
         self.sequence = self.sequence.saturating_add(1);
         self.is_rebuilt = false;
         Ok(bytes)
+    }
+
+    fn tail_frame(&mut self) -> Result<TailFrame, QueryError> {
+        let Kind::Tail(view) = &mut self.kind else { return Err(QueryError::Unsupported); };
+        if self.is_broken { return Err(QueryError::Allocation); }
+        if self.is_rebuilt { view.mark(&self.plan, own(self.plan.scope().prefix())?, DataQuality::LATE_OR_LAGGED)?; }
+        let frame = view.frame(self.sequence)?;
+        self.sequence = self.sequence.saturating_add(1);
+        self.is_rebuilt = false;
+        Ok(frame)
     }
 }
 
@@ -136,11 +168,10 @@ impl Engine {
         count
     }
 
-    /// Takes in all changes of the ring, and lets go of what is over by now. The time never goes back, so one that the
-    /// ring refuses as a jump of the clock is `Invalid` here too, and changes nothing.
-    pub fn advance(&mut self, ring: &mut HotRing, now: CollectorTime) -> Result<(), QueryError> {
-        if ring.ring_epoch() != self.ring_epoch { return Err(QueryError::Invalid); }
-        if ring.has_jumped(now) { return Err(QueryError::Invalid); }
+    /// Takes in the changes of the ring and nothing else. A host that does so after each batch loses none of them, however
+    /// long the next `advance` takes to come. It refuses what `advance` does.
+    pub fn absorb(&mut self, ring: &mut HotRing, now: CollectorTime) -> Result<(), QueryError> {
+        if ring.ring_epoch() != self.ring_epoch || ring.has_jumped(now) { return Err(QueryError::Invalid); }
         self.now_ms = self.now_ms.max(now.unix_ms());
         for view in &mut self.views { if let Some(view) = view { view.start(self.now_ms); } }
         if ring.is_lagged() {
@@ -151,17 +182,32 @@ impl Engine {
             let Some(delta) = ring.next_delta() else { break; };
             for view in &mut self.views { if let Some(view) = view { view.apply(ring, &self.seeds, &delta); } }
         }
+        Ok(())
+    }
+
+    /// Takes in all changes of the ring, and lets go of what is over by now. The time never goes back, so one that the
+    /// ring refuses as a jump of the clock is `Invalid` here too, and changes nothing.
+    pub fn advance(&mut self, ring: &mut HotRing, now: CollectorTime) -> Result<(), QueryError> {
+        self.absorb(ring, now)?;
+        let mut has_due_tail = false;
+        for view in &self.views {
+            let Some(view) = view else { continue; };
+            if matches!(view.kind, Kind::Tail(_)) && view.is_due(self.now_ms) { has_due_tail = true; }
+        }
+        // What a tail gives must not change after. Folded samples that come later get points of their own.
+        let fixed = if has_due_tail { Some(ring.seal().cursor()) } else { None };
         for place in &mut self.views {
             let Some(view) = place else { continue; };
             if view.idle_ms.map_or(false, |idle| idle.saturating_add(self.config.idle_grace_ms) <= self.now_ms) { *place = None; continue; }
-            view.advance(ring, &self.seeds, &self.config, self.now_ms);
+            view.advance(ring, &self.seeds, &self.config, self.now_ms, fixed);
         }
         Ok(())
     }
 
     fn find(&self, tag: u64, canonical: &[u8]) -> Option<usize> {
         for (index, view) in self.views.iter().enumerate() {
-            if let Some(view) = view { if view.tag == tag && view.canonical.as_slice() == canonical { return Some(index); } }
+            // Each tail goes on from a cursor of its own, so nobody can join one.
+            if let Some(view) = view { if !matches!(view.kind, Kind::Tail(_)) && view.tag == tag && view.canonical.as_slice() == canonical { return Some(index); } }
         }
         None
     }
@@ -178,12 +224,27 @@ impl Engine {
             if let Kind::Metrics(view) = &view.kind { if view.is_mismatched() { return Err(QueryError::TypeMismatch); } }
             view.subscribers = view.subscribers.checked_add(1).ok_or(QueryError::Limit)?;
             // Nobody looked for refused samples while it was idle.
-            if view.idle_ms.take().is_some() { view.advance(ring, &self.seeds, &self.config, self.now_ms); }
+            if view.idle_ms.take().is_some() { view.advance(ring, &self.seeds, &self.config, self.now_ms, None); }
             return Ok(ViewId { index: u32::try_from(index).map_err(|_| QueryError::Limit)?, generation: view.generation });
         }
-        let free = self.free()?;
         let kind = build(ring, &plan, &self.seeds, &self.config, self.now_ms)?;
         if let Kind::Metrics(view) = &kind { if view.is_mismatched() { return Err(QueryError::TypeMismatch); } }
+        self.place(plan, kind, tag, canonical)
+    }
+
+    /// Goes on for a reader that has everything up to a cursor, which `HotRing::seal` gave. The tail has each point and
+    /// event of the plan with a later cursor once, whatever its time is, and `tail_frame` gives them. A cursor of another
+    /// ring, or one that no seal reached, is `Invalid`.
+    pub fn subscribe_after(&mut self, ring: &mut HotRing, now: CollectorTime, plan: AuthorizedPlan, ring_epoch: u128, after_cursor: u64) -> Result<ViewId, QueryError> {
+        if ring_epoch != self.ring_epoch { return Err(QueryError::Invalid); }
+        self.advance(ring, now)?;
+        if after_cursor > ring.seal().cursor() { return Err(QueryError::Invalid); }
+        let kind = Kind::Tail(TailView::new(ring, &plan, &self.seeds, self.config.max_pending, self.now_ms, after_cursor)?);
+        self.place(plan, kind, 0, Vec::new())
+    }
+
+    fn place(&mut self, plan: AuthorizedPlan, kind: Kind, tag: u64, canonical: Vec<u8>) -> Result<ViewId, QueryError> {
+        let free = self.free()?;
         let generation = self.generation.wrapping_add(1);
         let shared = Shared {
             generation, tag, canonical, columns: columns_of(&plan), plan, kind, subscribers: 1, idle_ms: None, next_ms: self.now_ms, sequence: 0,
@@ -212,15 +273,24 @@ impl Engine {
         if view.generation == id.generation { Some(view) } else { None }
     }
 
-    /// Gives up one subscription. Without any, the view stays for the grace time, so that whoever comes back finds it.
+    /// Gives up one subscription. Without any, the view stays for the grace time, so that whoever comes back finds it. A
+    /// tail goes at once, as nobody else can.
     pub fn unsubscribe(&mut self, id: ViewId) -> bool {
         let now_ms = self.now_ms;
         let Some(view) = self.view_mut(id) else { return false; };
         if view.subscribers == 0 { return false; }
         view.subscribers = view.subscribers - 1;
+        let is_over = view.subscribers == 0 && matches!(view.kind, Kind::Tail(_));
         if view.subscribers == 0 { view.idle_ms = Some(now_ms); }
+        if is_over { if let Some(place) = self.views.get_mut(id.index as usize) { *place = None; } }
         true
     }
+
+    /// Whether the step of a view is over, as of the last `advance`.
+    pub fn is_due(&self, id: ViewId) -> bool { self.view(id).map_or(false, |view| view.is_due(self.now_ms)) }
+
+    /// What a subscription asked for.
+    pub fn plan(&self, id: ViewId) -> Option<&AuthorizedPlan> { Some(&self.view(id)?.plan) }
 
     /// The first view after this one whose step is over. Those that nobody asks for are never due.
     pub fn next_due(&self, last: Option<ViewId>) -> Option<ViewId> {
@@ -234,19 +304,29 @@ impl Engine {
 
     /// The view's next frame, as of the last `advance`, and the step after that. If this fails, no frame is missing: the
     /// next one that comes out goes on from the last. `Allocation` can be tried again at once, unless the view waits for
-    /// `advance` to build it again. `TypeMismatch` lasts while only series of other kinds match.
+    /// `advance` to build it again. `TypeMismatch` lasts while only series of other kinds match. A tail has no frames of
+    /// bytes, and is `Unsupported`.
     pub fn frame(&mut self, id: ViewId) -> Result<Vec<u8>, QueryError> {
         let now_ms = self.now_ms;
         let config = self.config;
         let Some(view) = self.view_mut(id) else { return Err(QueryError::Invalid); };
-        let every_ms = view.plan.window().every_ms;
-        view.next_ms = now_ms.checked_div(every_ms).unwrap_or(0).saturating_add(1).saturating_mul(every_ms);
+        view.step(now_ms);
         view.frame(&config)
     }
 
-    /// Groups, and series or events, that a view keeps.
+    /// The next frame of a tail, which has all since the one before, as of the last `advance` that found it due. An error
+    /// loses nothing: the next one that comes out goes on from the last.
+    pub fn tail_frame(&mut self, id: ViewId) -> Result<TailFrame, QueryError> {
+        let now_ms = self.now_ms;
+        let Some(view) = self.view_mut(id) else { return Err(QueryError::Invalid); };
+        let frame = view.tail_frame()?;
+        view.step(now_ms);
+        Ok(frame)
+    }
+
+    /// Groups, and series or events, that a view keeps. For a tail, its series and all that waits for a frame.
     pub fn view_sizes(&self, id: ViewId) -> Option<ViewSizes> {
-        let (groups, members) = match &self.view(id)?.kind { Kind::Metrics(view) => view.sizes(), Kind::Events(view) => view.sizes() };
+        let (groups, members) = match &self.view(id)?.kind { Kind::Metrics(view) => view.sizes(), Kind::Events(view) => view.sizes(), Kind::Tail(view) => view.sizes() };
         Some(ViewSizes { groups, members })
     }
 }

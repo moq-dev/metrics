@@ -16,16 +16,12 @@ Non-goals: mounting onto the native `moq-metrics` server loop or running live `m
   - Keep the timed-group codec portable across `mir2rs` and `snek js`. Frame the `metrics_live` payload intact, preserving its relative header offsets, 8-byte-aligned little-endian columns and single UTF-8 table. Keep Linux I/O and the `calls_named` policy in the server mount.
   - Every track uses `Timescale::MILLI` with group start = bucket/tick Unix milliseconds (matching `moq-control`'s `Feed` pattern) and carries `metrics_core::DataQuality` flags in every keyframe/delta group header:
     - Historical `TimeRange::Closed` requests stream compacted Tier 3/2 buckets at full transport speed (faster-than-real-time backfill) with keyframe groups at clean boundaries.
-    - Open-ended `TimeRange::Live` requests transition at `handoff_ms` into Tier 1 `metrics_live` frames (keyframe every N ticks + compact delta frames in between) and drop gaps cleanly so late joiners never stall waiting on empty ticks.
+    - Open-ended `TimeRange::Live` requests come from `metrics_store`'s readers, which go from history to live at a cursor of the ring and not at a time, so late samples are in later frames. A `RangeFrame` has points by series and no binary form, so this crate evaluates the plan over them and frames the result as `metrics_live` does (keyframe every N ticks + compact delta frames in between) and drop gaps cleanly so late joiners never stall waiting on empty ticks.
     - Demand-driven lifecycle: spin up a `metrics_live` view only when a track has active demand and tear it down after a bounded idle grace when the last subscriber leaves (zero cost when unwatched).
 - **Proofs & verification:**
   - Prove `#![never_panics]`, `no_more` for header reads under `specs/Allows.antt`, strict grant-scope containment (a subscriber granted `G` never observes a sample or event outside `G`), and monotonic group-key progression across history-to-live handoff.
   - Unit- and differential-test track decoding, preset alias sharing, demand/idle-grace teardown, and recorded timed-group fixtures usable directly by `@moq/metrics` and `moq-metrics-client`.
   - Check scoped `DataQuality` and `folded_mask` across the handoff and refuse unauthorized preset and ad-hoc subscriptions.
-
-## Required
-
-- [Unified 3-tier range query reader and live handoff (metrics_store)](/quest/m2/three-tier-range-reader.md) - supplies the stitched history-to-live stream
 
 ## Related
 

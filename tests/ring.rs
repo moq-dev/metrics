@@ -3,6 +3,7 @@ mod alloc;
 #[path = "common/fuzz.rs"]
 mod fuzz;
 
+use metrics_otlp::{Principal as OtlpPrincipal, PrincipalRole as OtlpRole, RunId as OtlpRunId};
 use metrics_ring::*;
 use std::collections::HashMap;
 
@@ -11,6 +12,35 @@ const NOW: u64 = 1_000_000;
 const FOLDED: &str = "\u{1}";
 const DELTA: Temporality = Temporality::Delta { window_ms: 1000 };
 const UNKNOWN: Temporality = Temporality::Cumulative { start_ms: None };
+
+fn otlp_request() -> Vec<u8> {
+    br#"{"resourceMetrics":[{"scopeMetrics":[{"scope":{"name":"meter","version":"1"},"metrics":[{"name":"requests","sum":{"dataPoints":[{"startTimeUnixNano":"1000000000000","timeUnixNano":"1000000000000","asInt":"10"},{"startTimeUnixNano":"1000000000000","timeUnixNano":"1000001000000","asDouble":12.5}],"aggregationTemporality":2,"isMonotonic":true}},{"name":"load","gauge":{"dataPoints":[{"timeUnixNano":"1000000000000","asInt":"0"},{"timeUnixNano":"1000001000000","asDouble":0.5}]}}]}]}]}"#.to_vec()
+}
+
+#[test]
+fn otlp_mixed_integer_float_counter_ingests_as_one_ring_series() {
+    let principal = OtlpPrincipal::scoped("tenant", OtlpRole::Tenant, "tenant/app").unwrap();
+    let export =
+        metrics_otlp::decode_json(&otlp_request(), &principal, OtlpRunId::new(1).unwrap(), 1)
+            .unwrap();
+    let mut f = Fixture::new(wide());
+    for index in 0..export.batch_count() {
+        let bytes = export.encode_batch(index).unwrap();
+        let batch = Batch::decode(&bytes).unwrap();
+        f.ingest(NOW, &batch);
+    }
+    let key = f.only("tenant/app", false, "requests");
+    assert_eq!(f.ring.series_count(), 2);
+    let gauge = f.only("tenant/app", false, "load");
+    let Some(GaugeValue::Float(last)) = f.ring.point_gauge(gauge, 1) else {
+        panic!("float gauge");
+    };
+    assert_eq!(last.get(), 0.5);
+    let Some(CounterValue::Float(total)) = f.ring.series_total(key) else {
+        panic!("float total");
+    };
+    assert_eq!(total.get(), 12.5);
+}
 
 fn since(start_ms: u64) -> Temporality {
     Temporality::Cumulative {

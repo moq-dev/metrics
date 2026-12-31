@@ -39,7 +39,6 @@ Decided 2026-12-30 (maintainer, `/quest-plan`):
 
 ## Required
 
-- [Normalize OTLP numbers to float, preserve CoreError in Principal, and prune dead wire lemmas](/quest/m4/otlp-float-normalization-and-wire-hygiene.md) - establishes float-normalized OTLP counters and typed `Principal` errors in `metrics_otlp`
 - [Support classic bucket vectors in metrics_promql histogram_quantile](/quest/m4/promql-classic-histogram-quantile.md) - enables `metrics_promql` `histogram_quantile` to evaluate the classic `_bucket{le}` series produced here end to end
 
 ## Related

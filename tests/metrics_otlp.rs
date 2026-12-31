@@ -619,13 +619,7 @@ fn exporters_of_opentelemetry_are_understood() {
         };
         let get = find("orders", "method", "GET");
         assert_eq!(get.label("status"), Some("200"));
-        let number = |value: u64| {
-            if is_js {
-                Sample::Float(value as f64)
-            } else {
-                Sample::Integer(value)
-            }
-        };
+        let number = |value: u64| Sample::Float(value as f64);
         assert_eq!(get.value, number(3), "{exporter}");
         assert_eq!(find("orders", "method", "PUT").value, number(2));
         if is_js {
@@ -647,10 +641,7 @@ fn exporters_of_opentelemetry_are_understood() {
         );
         assert_eq!(find("load", "cpu", "0").value, Sample::LevelFloat(0.75));
         let queue = rows.iter().find(|row| row.name == "queue").unwrap();
-        assert!(matches!(
-            queue.value,
-            Sample::Level(-2) | Sample::LevelFloat(-2.0)
-        ));
+        assert!(matches!(queue.value, Sample::LevelFloat(-2.0)));
 
         let latency = find("latency", "route", "/cart");
         assert_eq!(latency.kind.starts_with("delta histogram"), is_delta);
@@ -671,12 +662,46 @@ fn exporters_of_opentelemetry_are_understood() {
 }
 
 #[test]
-fn numbers_keep_their_type_and_temporality() {
+fn mixed_integer_and_float_counters_share_one_normalized_series() {
+    let point = |value| number(value, &[("source", text("mixed"))]);
+    let export = decode(&simple(vec![
+        sum(
+            "requests",
+            2,
+            true,
+            vec![point(Signed(10)), point(Double(12.5))],
+        ),
+        gauge("load", vec![point(Signed(0)), point(Double(0.5))]),
+    ]));
+    let rows = rows(&export);
+    assert_eq!(rows.len(), 4);
+    let counters: Vec<_> = rows.iter().filter(|row| row.name == "requests").collect();
+    assert!(counters.iter().all(|row| row.kind == "cumulative float"));
+    assert_eq!(
+        counters
+            .iter()
+            .map(|row| row.value.clone())
+            .collect::<Vec<_>>(),
+        vec![Sample::Float(10.0), Sample::Float(12.5)]
+    );
+    let gauges: Vec<_> = rows.iter().filter(|row| row.name == "load").collect();
+    assert!(gauges.iter().all(|row| row.kind == "gauge float"));
+    assert_eq!(
+        gauges
+            .iter()
+            .map(|row| row.value.clone())
+            .collect::<Vec<_>>(),
+        vec![Sample::LevelFloat(0.0), Sample::LevelFloat(0.5)]
+    );
+}
+
+#[test]
+fn numbers_normalize_to_float_and_preserve_temporality() {
     let point = |value| number(value, &[("a", text("b"))]);
     let row = only(sum("hits", 1, true, vec![point(Signed(7))]));
     assert_eq!(
         (row.kind.as_str(), row.start_ms, row.value),
-        ("delta int 60000", None, Sample::Integer(7))
+        ("delta float 60000", None, Sample::Float(7.0))
     );
     assert_eq!(
         (row.scope.as_str(), row.name.as_str(), row.time_ms),
@@ -702,7 +727,7 @@ fn numbers_keep_their_type_and_temporality() {
     let row = only(sum("hits", 2, true, vec![unknown.clone()]));
     assert_eq!(
         (row.start_ms, row.value),
-        (None, Sample::Integer(i64::MAX as u64))
+        (None, Sample::Float(i64::MAX as f64))
     );
     let zero = with(unknown, 2, "startTimeUnixNano", Fixed(0));
     assert_eq!(only(sum("hits", 2, true, vec![zero])).start_ms, None);
@@ -717,7 +742,7 @@ fn numbers_keep_their_type_and_temporality() {
     let row = only(sum("queue", 2, false, vec![point(Signed(-7))]));
     assert_eq!(
         (row.kind.as_str(), row.start_ms, row.value),
-        ("gauge int", None, Sample::Level(-7))
+        ("gauge float", None, Sample::LevelFloat(-7.0))
     );
     let row = only(gauge("load", vec![without(point(Double(-2.5)), 2)]));
     assert_eq!(
@@ -726,23 +751,26 @@ fn numbers_keep_their_type_and_temporality() {
     );
     assert_eq!(
         only(gauge("load", vec![point(Signed(i64::MIN))])).value,
-        Sample::Level(i64::MIN)
+        Sample::LevelFloat(i64::MIN as f64)
     );
 
     // Below a millisecond the wire still needs a window.
     let short = with(point(Signed(1)), 2, "startTimeUnixNano", Fixed(TIME - 1));
-    assert_eq!(only(sum("hits", 1, true, vec![short])).kind, "delta int 1");
+    assert_eq!(
+        only(sum("hits", 1, true, vec![short])).kind,
+        "delta float 1"
+    );
     // Windows that meet in time meet in the wire too, wherever in a millisecond they do.
     let middle = START + 30_000_999_999;
     let first = with(point(Signed(1)), 3, "timeUnixNano", Fixed(middle));
     let second = with(point(Signed(1)), 2, "startTimeUnixNano", Fixed(middle));
     assert_eq!(
         only(sum("hits", 1, true, vec![first])).kind,
-        "delta int 30000"
+        "delta float 30000"
     );
     assert_eq!(
         only(sum("hits", 1, true, vec![second])).kind,
-        "delta int 30000"
+        "delta float 30000"
     );
 
     let ended = with(without(point(Signed(1)), 6), 8, "flags", Unsigned(1));
@@ -1081,11 +1109,27 @@ fn a_foreign_scope_or_reserved_name_refuses_the_whole_request() {
     );
 
     // The base is part of the grant, too.
-    assert!(Principal::scoped("tenant", PrincipalRole::Tenant, "other").is_none());
-    assert!(Principal::scoped("tenant/app", PrincipalRole::System, "tenant").is_none());
-    assert!(Principal::root(PrincipalRole::Relay, ".self").is_none());
-    assert!(Principal::root(PrincipalRole::System, ".self").is_some());
-    assert!(Principal::root(PrincipalRole::System, "a//b").is_none());
+    assert!(matches!(
+        Principal::scoped("tenant", PrincipalRole::Tenant, "other"),
+        Err(OtlpError::Unauthorized)
+    ));
+    assert!(matches!(
+        Principal::scoped("tenant/app", PrincipalRole::System, "tenant"),
+        Err(OtlpError::Unauthorized)
+    ));
+    assert!(matches!(
+        Principal::root(PrincipalRole::Relay, ".self"),
+        Err(OtlpError::Unauthorized)
+    ));
+    assert!(Principal::root(PrincipalRole::System, ".self").is_ok());
+    assert!(matches!(
+        Principal::root(PrincipalRole::System, "a//b"),
+        Err(OtlpError::InvalidScope)
+    ));
+    assert!(matches!(
+        Principal::scoped("a//b", PrincipalRole::Tenant, "tenant"),
+        Err(OtlpError::InvalidScope)
+    ));
 }
 
 #[test]
@@ -1883,11 +1927,10 @@ fn refused_allocations_refuse_the_request() {
 
     let made = |_: &mut (), it: Option<Principal>| it.is_some();
     let scoped = |_: &mut (), ()| {
-        Principal::scoped("tenant", PrincipalRole::Tenant, "tenant/app").ok_or("Allocation")
+        Principal::scoped("tenant", PrincipalRole::Tenant, "tenant/app").map_err(name)
     };
     sweep("Principal::scoped", || (), || (), scoped, is_refusal, made);
-    let root =
-        |_: &mut (), ()| Principal::root(PrincipalRole::System, "tenant").ok_or("Allocation");
+    let root = |_: &mut (), ()| Principal::root(PrincipalRole::System, "tenant").map_err(name);
     sweep("Principal::root", || (), || (), root, is_refusal, made);
 }
 

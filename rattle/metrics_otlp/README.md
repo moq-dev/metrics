@@ -9,6 +9,8 @@ let export = decode_protobuf(body, &principal, run_id, first_batch_id)?;
 
 `decode_json` turns JSON into protobuf first, in [one loop](src/json.rt) with a bounded stack. So both encodings mean the same by sharing one [decoder](src/export.rt). Integers in JSON are plain digits, as every exporter writes them, and not `1e3`. Unknown fields are skipped. A field that is there twice, or both sides of a `oneof`, is an error, because readers disagree on which one counts.
 
+OTLP integer and double data points normalize to binary64 floats at this edge adapter, matching Prometheus and PromQL. Integer values are exact through `2^53`. Native MoQ emitters using `metrics_wire` retain exact 64-bit integer counters.
+
 ## What becomes of a request
 
 | OTLP | Wire |
@@ -16,7 +18,7 @@ let export = decode_protobuf(body, &principal, run_id, first_batch_id)?;
 | Monotonic `Sum` with delta temporality | Delta counter. Its window is the difference of the two times, each rounded down to a millisecond, and at least 1 ms, also if they are equal |
 | Monotonic `Sum` with cumulative temporality | Cumulative counter with the start time, if there is one |
 | Other cumulative `Sum` | Gauge, since what goes up and down is a level |
-| `Gauge` | Integer or float gauge |
+| `Gauge` | Binary64 float gauge |
 | `ExponentialHistogram` | Sparse histogram with the same scale, zero threshold and buckets |
 | Point with `NO_RECORDED_VALUE` | Untyped end of series |
 | `Histogram`, `Summary`, delta `Sum` that isn't monotonic, unspecified temporality | Dropped as `kind` |
@@ -30,7 +32,7 @@ let export = decode_protobuf(body, &principal, run_id, first_batch_id)?;
 | Error | Cause |
 | --- | --- |
 | `Unauthorized` | A scope outside of the grant, `.self` from any role but System, or a metric `moq` or `moq.*` from a tenant |
-| `InvalidScope` | Resource attributes that name no valid scope |
+| `InvalidScope` | Resource attributes, principal grants or principal bases that name no valid scope |
 | `Malformed` | Bytes that aren't the encoding, or are ambiguous |
 | `Limit` | A budget below |
 | `Allocation` | No memory |

@@ -1,6 +1,8 @@
 //! The metrics of one request as wire batches.
 
 use metrics_core::{DataQuality, Finite, NonNegativeFinite, Scope, valid_text};
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
 use metrics_wire::{Batch, CounterValue, GaugeValue, Labels, MetricSample, RunId, SampleValue, SeriesKind, WireError};
 use metrics_wire::model::{MAX_BATCH_SAMPLES, MAX_DECODED_BYTES, MAX_DICTIONARY_ENTRIES, MAX_FRAME_BYTES, MAX_NAME_BYTES, MAX_SCOPE_BYTES};
 use crate::histogram::Parts;
@@ -503,11 +505,19 @@ impl<'a> Point<'a> {
         }
         let number = self.number.ok_or(Stop::Point(Reason::InvalidValue))?;
         let (kind, value) = match number {
-            Number::Integer(value) if shape == Shape::Gauge => (SeriesKind::GaugeInt, SampleValue::Gauge(GaugeValue::Integer(value))),
             Number::Integer(value) => {
-                let value = u64::try_from(value).map_err(|_| Stop::Point(Reason::NegativeCounter))?;
-                let kind = if is_delta { SeriesKind::DeltaCounterInt { window_ms } } else { SeriesKind::CumulativeCounterInt };
-                (kind, SampleValue::Counter(CounterValue::Integer(value)))
+                if shape == Shape::Gauge {
+                    let value: MaybeNan<f64> = value.cast();
+                    let value = Finite::new(value).ok_or(Stop::Point(Reason::InvalidValue))?;
+                    (SeriesKind::GaugeFloat, SampleValue::Gauge(GaugeValue::Float(value)))
+                } else {
+                    if value < 0 { return Err(Stop::Point(Reason::NegativeCounter)); }
+                    let value = value as u64;
+                    let value: MaybeNan<f64> = value.cast();
+                    let value = NonNegativeFinite::new(value).ok_or(Stop::Point(Reason::NegativeCounter))?;
+                    let kind = if is_delta { SeriesKind::DeltaCounterFloat { window_ms } } else { SeriesKind::CumulativeCounterFloat };
+                    (kind, SampleValue::Counter(CounterValue::Float(value)))
+                }
             }
             Number::Float(bits) => {
                 let value = Finite::from_bits(bits).ok_or(Stop::Point(Reason::InvalidValue))?;

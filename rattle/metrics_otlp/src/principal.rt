@@ -1,6 +1,7 @@
 //! Whom a request is from, and where its metrics go unless a resource names another scope.
 
-use metrics_core::{Grant, PrincipalRole, Scope};
+use metrics_core::{CoreError, Grant, PrincipalRole, Scope};
+use crate::report::{core_error, OtlpError};
 
 /// The base lies within the grant, or there is no principal.
 #[derive(Drop)]
@@ -11,19 +12,22 @@ pub struct Principal {
 }
 
 impl Principal {
-    pub fn new(grant: Grant, role: PrincipalRole, base: Scope) -> Option<Principal> {
-        if !grant.allows(&base) || (base.is_system_scope() && role != PrincipalRole::System) { return None; }
-        Some(Principal { grant, role, base })
+    pub fn new(grant: Grant, role: PrincipalRole, base: Scope) -> Result<Principal, OtlpError> {
+        if !grant.allows(&base) || (base.is_system_scope() && role != PrincipalRole::System) { return Err(OtlpError::Unauthorized); }
+        Ok(Principal { grant, role, base })
     }
 
     /// For bindings, which can't pass a native grant.
-    pub fn scoped(grant: &str, role: PrincipalRole, base: &str) -> Option<Principal> {
-        Principal::new(Grant::parse(grant).ok()?, role, Scope::parse(base).ok()?)
+    pub fn scoped(grant: &str, role: PrincipalRole, base: &str) -> Result<Principal, OtlpError> {
+        let grant = Grant::parse(grant).map_err(core_error)?;
+        let base = Scope::parse(base).map_err(core_error)?;
+        Principal::new(grant, role, base)
     }
 
     /// For explicit root configuration only.
-    pub fn root(role: PrincipalRole, base: &str) -> Option<Principal> {
-        Principal::new(Grant::root(), role, Scope::parse(base).ok()?)
+    pub fn root(role: PrincipalRole, base: &str) -> Result<Principal, OtlpError> {
+        let base = Scope::parse(base).map_err(core_error)?;
+        Principal::new(Grant::root(), role, base)
     }
 
     pub(crate) fn base(&self) -> &Scope { &self.base }

@@ -32,7 +32,15 @@ test-crate crate test_base mode="":
     snek fetch "$crate"
     snek rs emit "$crate" --out "$out/rs"
     rustc --edition=2024 --crate-type=lib --crate-name "$crate" "$out/rs/lib.rs" --out-dir "$out/rs"
-    rustc --edition=2024 --test "tests/$base.rs" --extern "$crate=$out/rs/lib$crate.rlib" -o "$out/rs/test"
+    extra_externs=()
+    if [[ "$crate" == metrics_ring ]]; then
+        dep_out="$out/deps/metrics_otlp"
+        snek fetch metrics_otlp
+        snek rs emit metrics_otlp --out "$dep_out/rs"
+        rustc --edition=2024 --crate-type=lib --crate-name metrics_otlp "$dep_out/rs/lib.rs" --out-dir "$dep_out/rs"
+        extra_externs+=(--extern "metrics_otlp=$dep_out/rs/libmetrics_otlp.rlib")
+    fi
+    rustc --edition=2024 --test "tests/$base.rs" --extern "$crate=$out/rs/lib$crate.rlib" "${extra_externs[@]}" -o "$out/rs/test"
     rm -f "$out/parity.bin"
     "$out/rs/test"
     if [[ ${3:-} == --native-only ]]; then exit 0; fi

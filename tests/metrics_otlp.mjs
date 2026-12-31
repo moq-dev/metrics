@@ -55,7 +55,8 @@ const runId = () => {
 const principal = (grant, role, base) => {
 	const made = core.PrincipalRole.make(role, {});
 	const value = grant === null ? own.Principal.root(made, lend(base)) : own.Principal.scoped(lend(grant), made, lend(base));
-	return option("metrics_otlp_principal_Principal", value);
+	const { tag, fields } = types.Result_metrics_otlp_principal_Principal_metrics_otlp_report_OtlpError.split(value);
+	return tag === "Ok" ? fields._0 : own.OtlpError.split(fields._0).tag;
 };
 const json = (body, who) => dump(own.decode_json(lend(JSON.stringify(body)), who, runId(), 7n));
 const gauge = (name, scope) => ({
@@ -74,7 +75,7 @@ api.arena(() => {
 	assert.equal(json(gauge("moq.bytes"), tenant), "Unauthorized");
 	assert.match(json(gauge("moq.bytes"), principal("tenant", "Relay", "tenant/app")), /^1 /);
 	assert.match(json(gauge("load", ".self/disk"), principal(null, "System", "tenant")), /\n\.self\/disk 0 /);
-	assert.equal(principal("tenant", "Tenant", "other"), null);
+	assert.equal(principal("tenant", "Tenant", "other"), "Unauthorized");
 	assert.equal(json([], tenant), "Malformed");
 	assert.equal(dump(own.decode_protobuf(api.copy(new Uint8Array(4 * 1024 * 1024 + 1)), tenant, runId(), 7n)), "Limit");
 });

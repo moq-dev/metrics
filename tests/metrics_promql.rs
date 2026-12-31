@@ -72,6 +72,97 @@ fn counter_input() -> Input {
     input
 }
 
+fn classic_input(rows: &[(&str, &str, &str, f64)]) -> Input {
+    let mut input = Input::new();
+    for (name, group, le, value) in rows {
+        let mut item = series("tenant/a", false, name, 0).unwrap();
+        if !group.is_empty() {
+            item.label("job", group).unwrap();
+        }
+        item.label("le", le).unwrap();
+        item.gauge(0, value.to_bits()).unwrap();
+        input.add(item).unwrap();
+    }
+    input
+}
+
+#[test]
+fn classic_quantile_drops_idle_groups_and_missing_inf_without_quality() {
+    let input = classic_input(&[
+        ("idle_bucket", "idle", "1", 0.0),
+        ("idle_bucket", "idle", "2", 0.0),
+        ("idle_bucket", "idle", "+Inf", 0.0),
+        ("idle_bucket", "busy", "1", 2.0),
+        ("idle_bucket", "busy", "2", 4.0),
+        ("idle_bucket", "busy", "+Inf", 6.0),
+        ("missing_bucket", "", "1", 1.0),
+        ("missing_bucket", "", "2", 2.0),
+    ]);
+    let out = Access::root()
+        .instant(
+            &parse("histogram_quantile(0.5, idle_bucket)").unwrap(),
+            &input,
+            0,
+            1,
+        )
+        .unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out.number(0), Some(1.5_f64.to_bits()));
+    assert_eq!(out.flags(), 0);
+    let missing = Access::root()
+        .instant(
+            &parse("histogram_quantile(0.5, missing_bucket)").unwrap(),
+            &input,
+            0,
+            1,
+        )
+        .unwrap();
+    assert_eq!((missing.len(), missing.flags()), (0, 0));
+}
+
+#[test]
+fn classic_quantile_mixed_native_and_invalid_bounds_preserves_quality() {
+    let mut input = classic_input(&[
+        ("mixed_bucket", "", "1", 1.0),
+        ("mixed_bucket", "", "2", 2.0),
+        ("mixed_bucket", "", "+Inf", 3.0),
+        ("mixed_bucket", "", "invalid", 1.0),
+    ]);
+    let mut native = series("tenant/a", false, "mixed_bucket", 0).unwrap();
+    let mut h = histogram(3);
+    observed(&mut h, 1.0, 2);
+    native.histogram(0, h).unwrap();
+    input.add(native).unwrap();
+    let out = Access::root()
+        .instant(
+            &parse("histogram_quantile(0.5, mixed_bucket)").unwrap(),
+            &input,
+            0,
+            1,
+        )
+        .unwrap();
+    assert_eq!(out.len(), 0);
+    assert_eq!(out.flags(), TYPE_MISMATCH_SKIPPED);
+}
+
+#[test]
+fn classic_quantile_count_overflow_is_excluded() {
+    let input = classic_input(&[
+        ("overflow_bucket", "", "1", f64::MAX),
+        ("overflow_bucket", "", "1.0", f64::MAX),
+        ("overflow_bucket", "", "+Inf", f64::MAX),
+    ]);
+    let out = Access::root()
+        .instant(
+            &parse("histogram_quantile(0.5, overflow_bucket)").unwrap(),
+            &input,
+            0,
+            1,
+        )
+        .unwrap();
+    assert_eq!((out.len(), out.flags()), (0, 2));
+}
+
 #[test]
 fn counters_resets_staleness_and_histogram_kinds_are_explicit() {
     let access = Access::root();
@@ -305,7 +396,7 @@ fn load(selector: &str, values: &str) -> Series {
             out.end(at).unwrap();
         } else {
             let bits = text.parse::<f64>().unwrap().to_bits();
-            if name == "requests" {
+            if name == "requests" || name.ends_with("_bucket") {
                 out.counter(at, bits, None).unwrap()
             } else {
                 out.gauge(at, bits).unwrap()
@@ -355,7 +446,7 @@ fn matches_prometheus_reference_vectors() {
             _ => panic!("unknown fixture line {line}"),
         }
     }
-    assert_eq!(cases.len(), 45);
+    assert_eq!(cases.len(), 55);
     for (query, at, expected) in &cases {
         // Reading a histogram's count or sum is this crate's binding, not a query function.
         let call = |name: &str| query.strip_prefix(name).and_then(|q| q.strip_suffix(')'));
@@ -370,15 +461,23 @@ fn matches_prometheus_reference_vectors() {
         let got = Access::root()
             .instant(&parse(inner).unwrap(), &input, *at, 300_000)
             .unwrap_or_else(|e| panic!("{query}: {e:?}"));
+        let expected = expected
+            .iter()
+            .filter(|(_, value)| !value.is_nan())
+            .collect::<Vec<_>>();
         assert_eq!(got.len(), expected.len(), "{query}");
         // Interpolation inside a bucket differs, so quantiles agree within the bucket's width.
-        let slack = match (
-            query.starts_with("histogram_quantile("),
-            query.contains("latency"),
-        ) {
-            (false, _) => 1.0 + 1e-15,
-            (true, true) => 2.0,
-            (true, false) => 2f64.powf(0.125),
+        let slack = if query.contains("classic_") {
+            1.0 + 1e-15
+        } else {
+            match (
+                query.starts_with("histogram_quantile("),
+                query.contains("latency"),
+            ) {
+                (false, _) => 1.0 + 1e-15,
+                (true, true) => 2.0,
+                (true, false) => 2f64.powf(0.125),
+            }
         };
         for (text, want) in expected {
             let (name, pairs) = labels(text);
@@ -519,6 +618,12 @@ fn varied_input() -> Input {
         latency.histogram(at, points).unwrap();
     }
     input.add(latency).unwrap();
+    for (le, count) in [("1", 1.0_f64), ("2", 2.0), ("+Inf", 3.0)] {
+        let mut bucket = series("tenant/a", false, "classic_budget_bucket", 0).unwrap();
+        bucket.label("le", le).unwrap();
+        bucket.counter(30_000, count.to_bits(), Some(0)).unwrap();
+        input.add(bucket).unwrap();
+    }
     input
 }
 
@@ -530,6 +635,7 @@ const QUERIES: &[&str] = &[
     "topk by (job) (1, max_over_time(up{pod=~\"a|b\"}[30s]))",
     "avg(min_over_time(up[20s])) - count(avg_over_time(up[20s]))",
     "histogram_quantile(0.9, sum(rate(latency[30s])))",
+    "histogram_quantile(0.5, classic_budget_bucket)",
     "sum(latency) unless up{pod!~\"a.*\"}",
     "-ln(up) + on() group_left() (exp(limit) * on() abs(log2(limit) - log10(limit)))",
     "{__name__=~\"up|limit\", job=\"api\"} and ignoring(pod, zone) limit",
@@ -618,6 +724,15 @@ fn refused_allocations_fail_whole_and_leak_nothing() {
             |_, out| out.map(|it| rows(&it)),
         );
     }
+    let expression = parse("histogram_quantile(0.5, classic_budget_bucket)").unwrap();
+    alloc::sweep(
+        "classic_quantile",
+        || (),
+        || (),
+        |_, _| Access::root().instant(&expression, &input, 30_000, 30_000),
+        refused,
+        |_, out| out.map(|it| rows(&it)),
+    );
     let up = parse(QUERIES[3]).unwrap();
     alloc::sweep(
         "lower",
@@ -655,6 +770,33 @@ fn mutated_queries_stay_bounded() {
     if std::env::var_os("METRICS_FUZZ_SEED").is_none() {
         assert!(accepted > 0, "no mutated query was evaluated");
     }
+}
+
+#[test]
+fn classic_quantile_work_budget_is_bounded() {
+    let mut input = Input::new();
+    for group in 0..341 {
+        let value = format!("{group:03}");
+        for (le, count) in [("1", 1.0_f64), ("2", 2.0), ("+Inf", 3.0)] {
+            let mut item = series("tenant/a", false, "budget_bucket", 0).unwrap();
+            for label in 0..61 {
+                item.label(&format!("label_{label:02}"), &"v".repeat(500))
+                    .unwrap();
+            }
+            item.label("group", &value).unwrap();
+            item.label("le", le).unwrap();
+            item.gauge(0, count.to_bits()).unwrap();
+            input.add(item).unwrap();
+        }
+    }
+    let control = Access::root().instant(&parse("budget_bucket").unwrap(), &input, 0, 1);
+    assert!(
+        control.is_ok(),
+        "the input scan should fit without classic quantile work"
+    );
+    let query = vec!["histogram_quantile(0.5, budget_bucket)"; 8].join(" + ");
+    let result = Access::root().instant(&parse(&query).unwrap(), &input, 0, 1);
+    assert!(matches!(result, Err(QueryError::Limit)));
 }
 
 /// A backtracking matcher over sets of end positions, written apart from the crate's machine.
@@ -1194,6 +1336,33 @@ fn names_are_whatever_the_wire_accepts() {
     // Rows that only their names told apart are refused once an operator drops the names.
     let query = parse("{__name__=~\"moq.*\"} + on(__name__) {__name__=~\"moq.*\"}").unwrap();
     let out = Access::root().instant(&query, &input, 0, 1);
+    assert!(matches!(out, Err(QueryError::Invalid)));
+
+    let mut unary_input = Input::new();
+    gauge(&mut unary_input, "tenant/a", false, "up", "api", 2.0);
+    gauge(&mut unary_input, "tenant/a", false, "limit", "api", 4.0);
+    let out = Access::root().instant(
+        &parse("abs({__name__=~\"up|limit\"})").unwrap(),
+        &unary_input,
+        0,
+        1,
+    );
+    assert!(matches!(out, Err(QueryError::Invalid)));
+
+    for name in ["read_bucket", "write_bucket"] {
+        for (le, value) in [("1", 1.0_f64), ("+Inf", 2.0)] {
+            let mut item = series("tenant/a", false, name, 0).unwrap();
+            item.label("le", le).unwrap();
+            item.gauge(0, value.to_bits()).unwrap();
+            unary_input.add(item).unwrap();
+        }
+    }
+    let out = Access::root().instant(
+        &parse("histogram_quantile(0.5, {__name__=~\"read_bucket|write_bucket\"})").unwrap(),
+        &unary_input,
+        0,
+        1,
+    );
     assert!(matches!(out, Err(QueryError::Invalid)));
 }
 

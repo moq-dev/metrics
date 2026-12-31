@@ -4,7 +4,7 @@
 
 ## API
 
-`parse` builds a bounded postfix AST with an iterative shunting-yard parser. It supports instant and range selectors, scalar arithmetic, binary set and vector matching operators, aggregators, `topk`, `histogram_quantile`, rate and over-time functions, `absent`, and label matchers.
+`parse` builds a bounded postfix AST with an iterative shunting-yard parser. It supports instant and range selectors, scalar arithmetic, binary set and vector matching operators, aggregators, `topk`, `histogram_quantile` over native exponential and classic `le` bucket vectors, rate and over-time functions, `absent`, and label matchers.
 
 `regex::compile` and `regex::is_match` use a bounded Thompson frontier. Literal and escaped atoms, `.`, classes, anchors, alternation, and `*`, `+`, and `?` repetition are handled without backtracking. NFA states and match steps have hard limits and return errors when exhausted.
 
@@ -41,11 +41,12 @@ These are **tested**, not proven:
 - **Lowered plans.** Random matchers never lower to a plan that refuses a label the query accepts.
 - **Ranges.** A range query equals its instant queries.
 - **Histogram range reuse.** Differential tests cover shifting bucket values, end markers, empty windows, varying scales and capacities, histogram quantiles, and direct fallbacks. The native-histogram panel fixture covers 120 series over one hour at a 15-second step.
+- **Classic histogram quantiles.** Prometheus vectors cover `sum by (le) (rate(..._bucket[window]))`, equivalent numeric bounds, negative bounds, endpoint ranks, zero-width buckets, monotonic clamping, idle groups, and incomplete bucket sets. Rust tests cover mixed native and classic rows, invalid bounds, allocation refusal, and work exhaustion.
 - **Grant isolation.** Rust tests check that overflow outside the grant never sets a flag.
 - **Series, point, and output limits.** The code checks them at run time, with no postcondition.
 - **Committed hashes.** `snek prove --check` compares them with the sources and MIR.
 - **Everything below the MIR.** This means generated Rust, host allocation, store integration, foreign I/O, and durability.
 
-`histogram_quantile` differs from Prometheus in two ways. It reads the observation at index `floor(q * (n - 1))` rather than rank `q * n`, so with few observations it can pick the neighboring one, even in another bucket. It also interpolates differently inside a bucket. The shared vectors therefore only require quantiles to agree within one bucket's width.
+Native `histogram_quantile` uses the sparse exponential sketch estimator. It reads the observation at index `floor(q * (n - 1))` rather than rank `q * n`, so with few observations it can pick a neighboring observation, even in another bucket. It also interpolates differently inside a bucket. Classic bucket vectors follow Prometheus's rank and linear interpolation rules, including monotonic forward clamping and the `+Inf` top bucket.
 
 The crate adds internal Rust APIs and no wire or persisted block format.

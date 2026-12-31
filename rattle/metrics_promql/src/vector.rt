@@ -5,6 +5,7 @@ use crate::parse::{Function, Matching, Op, Selector, own};
 use metrics_query::ast::{MAX_LABELS, MAX_NAME_BYTES, MAX_TEXT_BYTES, QueryError};
 use metrics_core::{DataQuality, Finite, valid_text, valid_peer_label_key};
 use metrics_sketch::ExpHistogram;
+use std::cmp::Ordering;
 use std::num::MaybeNan;
 use std::num::casts::FloatCast;
 
@@ -216,6 +217,200 @@ fn group_name<'a>(s: &'a Sample, keys: &[String]) -> &'a str {
 #[derive(Drop)]
 struct Group { sample: Sample, count: u32 }
 
+#[derive(Drop)]
+struct ClassicBucket { upper: MaybeNan<f64>, infinite: bool, count: Finite }
+
+#[derive(Drop)]
+struct ClassicGroup { labels: Labels, origin: Origin, buckets: Vec<ClassicBucket>, overflow: bool, at: u64 }
+
+fn classic_bound(text: &str) -> Option<(MaybeNan<f64>, bool)> {
+    if text == "+Inf" { return Some((MaybeNan::new(f64::from_bits(0x7ff0000000000000)), true)); }
+    let value = text.parse::<f64>().ok()?;
+    let finite = Finite::new(MaybeNan::new(value))?;
+    Some((finite.get(), false))
+}
+
+fn classic_labels(labels: &Labels, work: &mut usize) -> Result<Labels, QueryError> {
+    let mut out = Labels::new();
+    for (name, value) in &labels.pairs {
+        charge(work, 1)?;
+        if name.as_str() != "le" && name.as_str() != "__name__" { out.insert(name, value)?; }
+    }
+    Ok(out)
+}
+
+fn classic_interpolate(rank: Finite, at: usize, buckets: &[ClassicBucket], work: &mut usize) -> Result<Option<Finite>, QueryError> {
+    charge(work, 1)?;
+    let Some(upper) = buckets.get(at) else { return Ok(None); };
+    if at == 0 {
+        charge(work, 1)?;
+        if upper.upper <= MaybeNan::new(0.0) {
+            return Ok(Finite::new(upper.upper));
+        }
+        return Ok(Finite::new(rank.get() / upper.count.get() * upper.upper));
+    }
+    let Some(lower) = buckets.get(at.saturating_sub(1)) else { return Ok(None); };
+    charge(work, 1)?;
+    if upper.upper <= lower.upper { return Ok(Finite::new(upper.upper)); }
+    let denominator = upper.count.get() - lower.count.get();
+    charge(work, 1)?;
+    if denominator == 0.0 { return Ok(Finite::new(upper.upper)); }
+    let Some(fraction) = Finite::new((rank.get() - lower.count.get()) / denominator) else { return Ok(None); };
+    Ok(Finite::new(lower.upper + (upper.upper - lower.upper) * fraction.get()))
+}
+
+fn classic_quantile(q: Finite, input: Vector, work: &mut usize) -> Result<Vector, QueryError> {
+    if q.get() < 0.0 || q.get() > 1.0 { return Err(QueryError::Invalid); }
+    let mut out = Vector::new(false);
+    out.quality = input.quality;
+    let mut excluded = Vec::new();
+    excluded.try_push(own("le")?).map_err(|_| QueryError::Allocation)?;
+    let mut groups: Vec<ClassicGroup> = Vec::new();
+    let mut index = Index::new();
+    let mut native_samples: Vec<Sample> = Vec::new();
+    let mut native_skipped: Vec<bool> = Vec::new();
+    let mut skipped = false;
+    let mut usable = false;
+    let mut native_keys = Index::new();
+    let one_name = input.has_one_name();
+    for s in input.samples {
+        match s.value {
+            Value::Histogram(h, _) => {
+                usable = true;
+                charge(work, crate::histogram::cost(&h))?;
+                if h.count() == 0 { continue; }
+                let value = crate::histogram::quantile(&h, q)?;
+                let labels = s.labels;
+                charge(work, 1)?;
+                let native_key = key(&labels, &[], false, "", Some((&s.origin.scope, s.origin.overflow)), work)?;
+                let row = native_samples.len();
+                if native_keys.insert(native_key, row, work)?.is_some() { return Err(QueryError::Invalid); }
+                native_samples.try_push(Sample { labels, name: String::new(), value: Value::Number(value), at: s.at, origin: s.origin })
+                    .map_err(|_| QueryError::Allocation)?;
+                native_skipped.try_push(false).map_err(|_| QueryError::Allocation)?;
+            },
+            Value::Number(count) => {
+                charge(work, s.labels.pairs.len().saturating_add(1))?;
+                let Some((upper, infinite)) = classic_bound(s.labels.get("le")) else { skipped = true; continue; };
+                usable = true;
+                let group_key = key(&s.labels, &excluded, false, &s.name, Some((s.scope(), s.is_overflow())), work)?;
+                let known = index.insert(group_key, groups.len(), work)?;
+                let row = match known {
+                    Some(row) => row,
+                    None => {
+                        let labels = classic_labels(&s.labels, work)?;
+                        groups.try_push(ClassicGroup { labels, origin: s.origin.copy()?, buckets: Vec::new(), overflow: false, at: s.at })
+                            .map_err(|_| QueryError::Allocation)?;
+                        groups.len().saturating_sub(1)
+                    },
+                };
+                let group = groups.get_mut(row).ok_or(QueryError::Invalid)?;
+                group.buckets.try_push(ClassicBucket { upper, infinite, count })
+                    .map_err(|_| QueryError::Allocation)?;
+            },
+        }
+    }
+    for group in &mut groups {
+        let length = group.buckets.len();
+        charge(work, length.saturating_mul(usize::BITS as usize))?;
+        group.buckets.as_mut_slice().sort_unstable_by(|left, right| {
+            if left.infinite && !right.infinite { Ordering::Greater }
+            else if !left.infinite && right.infinite { Ordering::Less }
+            else if left.upper < right.upper { Ordering::Less }
+            else if left.upper > right.upper { Ordering::Greater }
+            else { Ordering::Equal }
+        });
+        let mut write = 0usize;
+        for read in 0..length {
+            charge(work, 1)?;
+            let equal = if write == 0 { false } else {
+                let previous = group.buckets.get(write.saturating_sub(1)).ok_or(QueryError::Invalid)?;
+                let current = group.buckets.get(read).ok_or(QueryError::Invalid)?;
+                previous.infinite == current.infinite && (current.infinite || previous.upper == current.upper)
+            };
+            if equal {
+                let current = group.buckets.get(read).ok_or(QueryError::Invalid)?.count;
+                let previous = group.buckets.get_mut(write.saturating_sub(1)).ok_or(QueryError::Invalid)?;
+                previous.count = match Finite::new(previous.count.get() + current.get()) {
+                    Some(value) => value,
+                    None => { group.overflow = true; previous.count },
+                };
+            } else {
+                if write != read {
+                    if write >= group.buckets.len() || read >= group.buckets.len() { return Err(QueryError::Invalid); }
+                    let (before, after) = group.buckets.split_at_mut(read);
+                    std::mem::swap(before.get_mut(write).ok_or(QueryError::Invalid)?, after.first_mut().ok_or(QueryError::Invalid)?);
+                }
+                write = write.saturating_add(1);
+            }
+        }
+        group.buckets.truncate(write);
+    }
+    for mut group in groups {
+        if group.overflow { out.quality = out.quality.union(DataQuality::OVERFLOW_EXCLUDED); continue; }
+        if group.buckets.len() < 2 || !group.buckets.last().is_some_and(|bucket| bucket.infinite) { continue; }
+        let mut previous = group.buckets.first().ok_or(QueryError::Invalid)?.count;
+        for bucket in group.buckets.iter_mut().skip(1) {
+            charge(work, 1)?;
+            let current = bucket.count.get();
+            let previous_value = previous.get();
+            let difference = (current - previous_value).abs();
+            let largest = current.abs().max(previous_value.abs());
+            if largest != 0.0 && difference / largest < 1e-12 {
+                bucket.count = previous;
+                continue;
+            }
+            if current < previous_value { bucket.count = previous; }
+            previous = bucket.count;
+        }
+        if previous.get() == 0.0 { continue; }
+        let Some(rank) = Finite::new(q.get() * previous.get()) else {
+            out.quality = out.quality.union(DataQuality::OVERFLOW_EXCLUDED);
+            continue;
+        };
+        let mut at = group.buckets.len().saturating_sub(1);
+        for index in 0..group.buckets.len().saturating_sub(1) {
+            charge(work, 1)?;
+            if group.buckets.get(index).ok_or(QueryError::Invalid)?.count.get() >= rank.get() {
+                at = index;
+                break;
+            }
+        }
+        let output_key = key(&group.labels, &[], false, "", Some((&group.origin.scope, group.origin.overflow)), work)?;
+        match native_keys.find_key(&output_key, work)? {
+            Found::One(row) => {
+                if let Some(skip) = native_skipped.get_mut(row) { *skip = true; }
+                skipped = true;
+                continue;
+            },
+            Found::Many => return Err(QueryError::Invalid),
+            Found::Nothing => {},
+        }
+        if at >= group.buckets.len().saturating_sub(1) {
+            let value = group.buckets.get(at.saturating_sub(1)).ok_or(QueryError::Invalid)?.upper;
+            let Some(value) = Finite::new(value) else {
+                out.quality = out.quality.union(DataQuality::OVERFLOW_EXCLUDED);
+                continue;
+            };
+            out.append(Sample { labels: group.labels, name: String::new(), value: Value::Number(value), at: group.at, origin: group.origin })?;
+            continue;
+        }
+        if at == 0 && group.buckets.first().ok_or(QueryError::Invalid)?.count.get() == 0.0
+            && group.buckets.first().ok_or(QueryError::Invalid)?.upper > 0.0 { continue; }
+        let Some(value) = classic_interpolate(rank, at, &group.buckets, work)? else {
+            out.quality = out.quality.union(DataQuality::OVERFLOW_EXCLUDED);
+            continue;
+        };
+        out.append(Sample { labels: group.labels, name: String::new(), value: Value::Number(value), at: group.at, origin: group.origin })?;
+    }
+    for (row, sample) in native_samples.into_iter().enumerate() {
+        if !native_skipped.get(row).copied().unwrap_or(false) { out.append(sample)?; }
+    }
+    if !one_name { out.distinct(work)?; }
+    out.finish_kinds(skipped, usable)?;
+    Ok(out)
+}
+
 fn aggregate(f: Function, keys: &[String], input: Vector, work: &mut usize) -> Result<Vector, QueryError> {
     let mut groups: Vec<Group> = Vec::new();
     let mut index = Index::new();
@@ -313,6 +508,7 @@ pub(crate) fn apply(f: Function, keys: &[String], input: Vector, leaf: Option<&S
         Function::Sum | Function::Count | Function::Min | Function::Max | Function::Avg =>
             return aggregate(f, keys, input, work),
         Function::TopK(k) => return topk(k, keys, input, work),
+        Function::Quantile(q) => return classic_quantile(q, input, work),
         _ => {},
     }
     let mut skipped = false;
@@ -320,13 +516,7 @@ pub(crate) fn apply(f: Function, keys: &[String], input: Vector, leaf: Option<&S
     let one_name = input.has_one_name();
     for mut s in input.samples {
         s.value = match (f, &s.value) {
-            (Function::Quantile(q), Value::Histogram(h, _)) => {
-                usable = true;
-                charge(work, crate::histogram::cost(h))?;
-                if h.count() == 0 { continue; }
-                Value::Number(crate::histogram::quantile(h, q)?)
-            },
-            (Function::Quantile(_), _) | (_, Value::Histogram(_, _)) => { skipped = true; continue; },
+            (_, Value::Histogram(_, _)) => { skipped = true; continue; },
             (_, Value::Number(n)) => match unary(f, *n) {
                 Ok(value) => value,
                 Err(QueryError::Overflow) => {

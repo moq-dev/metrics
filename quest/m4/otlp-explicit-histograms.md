@@ -37,10 +37,6 @@ Decided 2026-12-30 (maintainer, `/quest-plan`):
 
 - [metrics_otlp drops explicit-bucket histograms, the OpenTelemetry SDK default](https://github.com/moq-dev/metrics/issues/76)
 
-## Required
-
-- [Support classic bucket vectors in metrics_promql histogram_quantile](/quest/m4/promql-classic-histogram-quantile.md) - enables `metrics_promql` `histogram_quantile` to evaluate the classic `_bucket{le}` series produced here end to end
-
 ## Related
 
 - [Mount PRW 2.0, text import, and OTLP/HTTP ingest routes on moq-metrics](/quest/m3/ingest-adapters.md) - exposes `metrics_otlp` over HTTP

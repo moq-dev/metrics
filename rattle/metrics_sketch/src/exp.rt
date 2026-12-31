@@ -103,9 +103,11 @@ impl ExpHistogram {
     { self.bounds }
     pub fn min(&self) -> Option<Finite>
         ensures { result ≡ specs.lower self.now.bounds }
+        ensures finite { (b : _) → self.now.bounds ≡ Some b → ¬ (b.min.bits / 2 ^ 52 % 2048 ≡ 2047) }
     { Some(self.bounds?.min) }
     pub fn max(&self) -> Option<Finite>
         ensures { result ≡ specs.upper self.now.bounds }
+        ensures finite { (b : _) → self.now.bounds ≡ Some b → ¬ (b.max.bits / 2 ^ 52 % 2048 ≡ 2047) }
     { Some(self.bounds?.max) }
     pub fn positive_count(&self) -> u64 { sum_runs(&self.positive) }
     pub fn negative_count(&self) -> u64 { sum_runs(&self.negative) }
@@ -248,7 +250,7 @@ impl ExpHistogram {
     pub fn sub_delta(&self, previous: &ExpHistogram) -> Result<ExpHistogram, SketchError>
         ensures { (delta : _) → result ≡ Ok delta → delta.count_total + previous.now.count_total ≡ self.now.count_total }
         ensures buckets {
-            (delta : _) → result ≡ Ok delta → (scale : ℤ) → (threshold : ℕ) → pos 0 -ℤ pos 4 ≤ℤ scale → scale ≤ℤ delta.scale.value → delta.zero_threshold.value.field-0 ≤ threshold
+            (delta : _) → result ≡ Ok delta → (scale : ℤ) → (threshold : ℕ) → pos 0 -ℤ pos 4 ≤ℤ scale → scale ≤ℤ delta.scale.value → delta.zero_threshold.value.bits ≤ threshold
               → specs.Tells scale threshold self.now × specs.Tells scale threshold previous.now
                 × ((is_negative : Bool) → (bucket : ℤ) → specs.Above scale threshold bucket
                     → specs.count_at scale is_negative bucket delta + specs.count_at scale is_negative bucket previous.now ≡ specs.count_at scale is_negative bucket self.now)
@@ -288,8 +290,7 @@ impl ExpHistogram {
 
     pub fn quantile(&self, quantile: Finite) -> Result<Option<Finite>, SketchError>
         ensures {
-            (out : _) → result ≡ Ok (Some out) → specs.FiniteBounds self.now.bounds
-            → specs.Answers self.now (specs.queried quantile self.now.count_total) out
+            (out : _) → result ≡ Ok (Some out) → specs.Answers self.now (specs.queried quantile self.now.count_total) out
         }
         ensures answers {
             specs.InUnit quantile → 0 < self.now.count_total → (out : _) × (result ≡ Ok (Some out))
@@ -301,7 +302,7 @@ impl ExpHistogram {
         let last = self.count_total - 1;
         let rank = rank_of(q, last);
         let estimate = selected_estimate(self, lookup(self, rank.min(last)));
-        let value = finite(estimate).ok_or(SketchError::Overflow)?;
+        let value = Finite::new(estimate).ok_or(SketchError::Overflow)?;
         Ok(Some(clamp_extrema(value, self.min(), self.max())))
     }
 }
@@ -366,15 +367,6 @@ fn clamp_extrema(value: Finite, minimum: Option<Finite>, maximum: Option<Finite>
     value
 }
 
-// `Finite::new` has no postcondition. Go through the bits, which do.
-fn finite(value: MaybeNan<f64>) -> Option<Finite>
-    ensures { (out : _) → result ≡ Some out → specs.real out ≡ value }
-    ensures accepts { specs.IsFinite value → (out : _) × (result ≡ Some out) }
-{
-    if value.is_nan() { return None; }
-    Finite::from_bits(value.to_bits())
-}
-
 fn rank_of(q: MaybeNan<f64>, last: u64) -> u64
     ensures { result ≡ specs.rank q last }
 {
@@ -407,7 +399,7 @@ fn common_scale(a: &ExpHistogram, b: &ExpHistogram) -> Scale {
 }
 
 fn wider(a: &ExpHistogram, b: &ExpHistogram) -> NonNegativeFinite
-    ensures { (a.now.zero_threshold.value.field-0 ≤ result.value.field-0) × (b.now.zero_threshold.value.field-0 ≤ result.value.field-0) }
+    ensures { (a.now.zero_threshold.value.bits ≤ result.value.bits) × (b.now.zero_threshold.value.bits ≤ result.value.bits) }
 {
     // Neither is negative, so their bits are in the same order as they are.
     if a.zero_threshold.bits() < b.zero_threshold.bits() { b.zero_threshold } else { a.zero_threshold }
@@ -470,8 +462,8 @@ fn retained(xs: &[BucketRun], scale: i8, edge: i32) -> bool
 }
 
 fn signed(value: Finite, negative: bool) -> bool
-    ensures checks { result ≡ true → specs.Signed negative value.field-0 }
-    ensures accepts { specs.Signed negative value.field-0 → result ≡ true }
+    ensures checks { result ≡ true → specs.Signed negative value.bits }
+    ensures accepts { specs.Signed negative value.bits → result ≡ true }
 {
     let bits = value.bits();
     if negative { bits > 0x8000000000000000 } else { bits > 0 && bits < 0x8000000000000000 }
@@ -480,8 +472,8 @@ fn signed(value: Finite, negative: bool) -> bool
 // The outermost run wins, then zero, then the opposite sign's nearest run.
 fn extreme(scale: Scale, threshold: NonNegativeFinite, zeros: u64, outer: &[BucketRun],
     inner: &[BucketRun], negative: bool, value: Finite) -> bool
-    ensures checks { result ≡ true → specs.Extreme scale.value threshold.value.field-0 zeros outer.now inner.now negative (not negative) value }
-    ensures accepts { specs.Extreme scale.value threshold.value.field-0 zeros outer.now inner.now negative (not negative) value → result ≡ true }
+    ensures checks { result ≡ true → specs.Extreme scale.value threshold.value.bits zeros outer.now inner.now negative (not negative) value }
+    ensures accepts { specs.Extreme scale.value threshold.value.bits zeros outer.now inner.now negative (not negative) value → result ≡ true }
 {
     if outer.len() > 0 {
         return signed(value, negative) && bucket_index(value, scale) == read_run(outer, outer.len() - 1).offset;
@@ -496,10 +488,10 @@ fn valid_extrema(
     sum: Finite, bounds: Option<Bounds>,
 ) -> bool
     ensures checks {
-        result ≡ true → (count_total ≡ 0 → sum.field-0 ≡ 0) × specs.OrderedBounds bounds × specs.Extrema scale.value threshold.value.field-0 zero_count positive.now negative.now count_total sum bounds
+        result ≡ true → (count_total ≡ 0 → sum.bits ≡ 0) × specs.OrderedBounds bounds × specs.Extrema scale.value threshold.value.bits zero_count positive.now negative.now count_total sum bounds
     }
     ensures accepts {
-        specs.Extrema scale.value threshold.value.field-0 zero_count positive.now negative.now count_total sum bounds → result ≡ true
+        specs.Extrema scale.value threshold.value.bits zero_count positive.now negative.now count_total sum bounds → result ≡ true
     }
 {
     let Some(b) = bounds else { return count_total != 0 || sum.bits() == 0; };
@@ -576,7 +568,7 @@ fn aligned(h: &ExpHistogram, scale: Scale, threshold: NonNegativeFinite) -> Resu
     ensures zero { (out : _) → result ≡ Ok out → out.zero_threshold ≡ threshold }
     ensures from { (out : _) → result ≡ Ok out → (h.now.count_total ≡ 0) ⊎ (scale.value ≤ℤ h.now.scale.value) }
     ensures buckets {
-        (out : _) → result ≡ Ok out → (is_negative : Bool) → (down : ℕ) → (bucket : ℤ) → specs.Kept (specs.boundary threshold.value.field-0 scale.value) down bucket
+        (out : _) → result ≡ Ok out → (is_negative : Bool) → (down : ℕ) → (bucket : ℤ) → specs.Kept (specs.boundary threshold.value.bits scale.value) down bucket
           → specs.counted down bucket (specs.side is_negative out) ≡ specs.counted (specs.steps h.now.scale.value scale.value + down) bucket (specs.side is_negative h.now)
     }
 {
@@ -633,7 +625,7 @@ fn combine(a: &ExpHistogram, b: &ExpHistogram, scale: Scale, threshold: NonNegat
         (out : _) → result ≡ Ok out → ((a.now.count_total ≡ 0) ⊎ (scale.value ≤ℤ a.now.scale.value)) × ((b.now.count_total ≡ 0) ⊎ (scale.value ≤ℤ b.now.scale.value))
     }
     ensures buckets {
-        (out : _) → result ≡ Ok out → (is_negative : Bool) → (down : ℕ) → (bucket : ℤ) → specs.Kept (specs.boundary threshold.value.field-0 scale.value) down bucket
+        (out : _) → result ≡ Ok out → (is_negative : Bool) → (down : ℕ) → (bucket : ℤ) → specs.Kept (specs.boundary threshold.value.bits scale.value) down bucket
           → specs.Combined subtract (specs.counted (specs.steps a.now.scale.value scale.value + down) bucket (specs.side is_negative a.now))
               (specs.counted (specs.steps b.now.scale.value scale.value + down) bucket (specs.side is_negative b.now)) (specs.counted down bucket (specs.side is_negative out))
     }

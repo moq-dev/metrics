@@ -1,31 +1,19 @@
-//! Tags that a peer can't predict, from SipHash-1-3 with keys that only the owner of the ring has.
+//! Ring-specific tags built over the shared metrics_core SipHash state.
 
 use crate::error::RingInitError;
 use crate::identity::{next_fold, Identity, OverflowClass, SeriesClass, Stamped};
 use crate::series::StreamKind;
-use crate::sip::Sip;
+pub use metrics_core::{HashSeed, SeededHasher, SeededState};
 
-/// Two keys that the caller drew at random for this start of the process. There is no default, and none is all zeros.
-#[derive(Copy, Clone, Drop)]
-pub struct HashSeed {
-    key0: u64,
-    key1: u64,
-    ghost drawn: { (key0 ≡ 0) × (key1 ≡ 0) → ⊥ },
+/// Convert the shared seed's fail-closed constructor into the ring's public error taxonomy.
+pub fn new_seed(key0: u64, key1: u64) -> Result<HashSeed, RingInitError>
+    ensures degenerate { key0 ≡ 0 → key1 ≡ 0 → result ≡ Err types.error-RingInitError.DegenerateSeed }
+{
+    let Some(seed) = HashSeed::new(key0, key1) else { return Err(RingInitError::DegenerateSeed); };
+    Ok(seed)
 }
 
-impl HashSeed {
-    pub fn new(key0: u64, key1: u64) -> Result<HashSeed, RingInitError>
-        ensures degenerate { key0 ≡ 0 → key1 ≡ 0 → result ≡ Err types.error-RingInitError.DegenerateSeed }
-    {
-        if key0 == 0 && key1 == 0 { return Err(RingInitError::DegenerateSeed); }
-        Ok(HashSeed { key0, key1 })
-    }
-}
-
-#[derive(Copy, Clone, Drop)]
-pub struct SeededState { seed: HashSeed }
-
-fn write_labels(sip: &mut Sip, identity: &Identity<'_>)
+fn write_labels(sip: &mut SeededHasher, identity: &Identity<'_>)
     ensures { sip.new ≡ specs.identity.write_labels (specs.identity.want identity.now.plan.now (specs.identity.stamped identity.now.labels.peer.now identity.now.labels.verified.now)) sip.old }
 {
     let mut rest = identity.labels;
@@ -40,111 +28,57 @@ fn write_labels(sip: &mut Sip, identity: &Identity<'_>)
     }
 }
 
-impl SeededState {
-    pub fn new(seed: HashSeed) -> SeededState { SeededState { seed } }
+/// The ring's identity-specific series tag, over the shared seed state.
+pub fn series(seeds: &SeededState, identity: &Identity<'_>) -> u64
+    ensures { result ≡ specs.identity.series_tag seeds.now (specs.identity.asked identity.now) }
+{
+    let mut sip = seeds.hasher();
+    sip.word(1);
+    sip.word(match identity.class {
+        SeriesClass::Exact => 0,
+        SeriesClass::Overflow(OverflowClass::Detail) => 1,
+        SeriesClass::Overflow(OverflowClass::CatchAll) => 2,
+    });
+    sip.word(match identity.kind {
+        StreamKind::DeltaInteger => 0,
+        StreamKind::DeltaFloat => 1,
+        StreamKind::DeltaHistogram => 2,
+        StreamKind::CumulativeInteger => 3,
+        StreamKind::CumulativeFloat => 4,
+        StreamKind::CumulativeHistogram => 5,
+        StreamKind::GaugeInteger => 6,
+        StreamKind::GaugeFloat => 7,
+    });
+    sip.text(identity.scope);
+    sip.text(identity.name);
+    write_labels(&mut sip, identity);
+    sip.finish()
+}
 
-    fn sip(&self, domain: u64) -> Sip
-        ensures { result ≡ specs.identity.domain domain self.now }
-    {
-        let mut sip = Sip::new(self.seed.key0, self.seed.key1);
-        sip.word(domain);
-        sip
+/// All kinds of series with one scope, name and labels.
+pub fn group(seeds: &SeededState, scope: &str, name: &str, labels: &Stamped<'_>) -> u64 {
+    let mut sip = seeds.hasher();
+    sip.word(2);
+    sip.text(scope);
+    sip.text(name);
+    let mut rest = *labels;
+    for _ in 0..labels.bound() {
+        let Some((label, after)) = rest.next() else { break; };
+        sip.text(label.key());
+        sip.text(label.value());
+        rest = after;
     }
+    sip.finish()
+}
 
-    pub fn series(&self, identity: &Identity<'_>) -> u64
-        ensures { result ≡ specs.identity.series_tag self.now (specs.identity.asked identity.now) }
-    {
-        let mut sip = self.sip(1);
-        sip.word(match identity.class {
-            SeriesClass::Exact => 0,
-            SeriesClass::Overflow(OverflowClass::Detail) => 1,
-            SeriesClass::Overflow(OverflowClass::CatchAll) => 2,
-        });
-        sip.word(match identity.kind {
-            StreamKind::DeltaInteger => 0,
-            StreamKind::DeltaFloat => 1,
-            StreamKind::DeltaHistogram => 2,
-            StreamKind::CumulativeInteger => 3,
-            StreamKind::CumulativeFloat => 4,
-            StreamKind::CumulativeHistogram => 5,
-            StreamKind::GaugeInteger => 6,
-            StreamKind::GaugeFloat => 7,
-        });
-        sip.text(identity.scope);
-        sip.text(identity.name);
-        write_labels(&mut sip, identity);
-        sip.finish()
-    }
-
-    /// All kinds of series with one scope, name and labels.
-    pub fn group(&self, scope: &str, name: &str, labels: &Stamped<'_>) -> u64 {
-        let mut sip = self.sip(2);
-        sip.text(scope);
-        sip.text(name);
-        let mut rest = *labels;
-        for _ in 0..labels.bound() {
-            let Some((label, after)) = rest.next() else { break; };
-            sip.text(label.key());
-            sip.text(label.value());
-            rest = after;
-        }
-        sip.finish()
-    }
-
-    /// A child's tag takes its parent's, so a whole path costs one pass over the scope.
-    pub fn prefix(&self, parent: u64, segment: &str) -> u64 {
-        let mut sip = self.sip(3);
-        sip.word(parent);
-        sip.text(segment);
-        sip.finish()
-    }
-
-    pub fn pair(&self, key: &str, value: &str) -> u64 {
-        let mut sip = self.sip(4);
-        sip.text(key);
-        sip.text(value);
-        sip.finish()
-    }
-
-    pub fn event(&self, emitter_id: u64, run_id: u128, seq: u64, scope: &str) -> u64 {
-        let mut sip = self.sip(5);
-        sip.word(emitter_id);
-        sip.word((run_id >> 64) as u64);
-        sip.word((run_id & 0xffff_ffff_ffff_ffff) as u64);
-        sip.word(seq);
-        sip.text(scope);
-        sip.finish()
-    }
-
-    pub fn emitter(&self, emitter_id: u64) -> u64
-        ensures { result ≡ specs.identity.emitter_tag self.now emitter_id }
-    {
-        let mut sip = self.sip(6);
-        sip.word(emitter_id);
-        sip.finish()
-    }
-
-    pub fn symbol(&self, text: &str) -> u64 {
-        let mut sip = self.sip(7);
-        sip.text(text);
-        sip.finish()
-    }
-
-    /// Any bytes that a table beside the ring is keyed by, such as a canonical query.
-    pub fn bytes(&self, bytes: &[u8]) -> u64 {
-        let mut sip = self.sip(10);
-        sip.bytes(bytes);
-        sip.finish()
-    }
-
-    /// A name for the ring of this seed and first time. It is never 0.
-    pub fn epoch(&self, initial_ms: u64) -> u128
-        ensures { 0 < result }
-    {
-        let mut high = self.sip(8);
-        high.word(initial_ms);
-        let mut low = self.sip(9);
-        low.word(initial_ms);
-        (((high.finish() as u128) << 64) | (low.finish() as u128)).max(1)
-    }
+/// A tag for a stored structured event.
+pub fn event(seeds: &SeededState, emitter_id: u64, run_id: u128, seq: u64, scope: &str) -> u64 {
+    let mut sip = seeds.hasher();
+    sip.word(5);
+    sip.word(emitter_id);
+    sip.word((run_id >> 64) as u64);
+    sip.word((run_id & 0xffff_ffff_ffff_ffff) as u64);
+    sip.word(seq);
+    sip.text(scope);
+    sip.finish()
 }

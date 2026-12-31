@@ -11,6 +11,7 @@
 - `TimeRange::closed(start_ms, end_ms)` requires `start_ms < end_ms` and excludes the end. Adjacent ranges do not overlap. `TimeRange::live(start_ms)` includes every timestamp from the start through `u64::MAX`. Its `end_ms()` returns `None`.
 - `DataQuality::EXACT` is zero. `union` accumulates `OVERFLOW_FOLDED` (1), `OVERFLOW_EXCLUDED` (2), `CARDINALITY_SHED` (4), `LATE_OR_LAGGED` (8) and `TYPE_MISMATCH_SKIPPED` (16). `from_bits` rejects unknown flags. Bindings expose the constants as functions such as `DataQuality::exact()` and `DataQuality::overflow_folded()`, plus `is_exact` to test for zero and `contains` to check that every requested bit is present. The empty mask matches every value.
 - `put_varint` and `get_varint` write and read canonical unsigned LEB128. A malformed, overflowing or truncated read leaves the cursor unchanged. `encode_varint` and `decode_varint` expose the same operations to bindings, returning the consumed length on decode. `zigzag` and `unzigzag` map signed integers, including both endpoints, onto unsigned ones.
+- `HashSeed` rejects an all-zero key. `SeededState` provides domain-separated SipHash-1-3 over length-prefixed text and byte parts, plus stable pair, prefix, emitter, symbol, byte-key and epoch helpers.
 
 | Selector | Ordinary scope | Overflow scope |
 | --- | --- | --- |
@@ -35,8 +36,10 @@ Native Rattle exposes `Grant::Prefix(Scope)` and `Grant::Root`. Rust and JavaScr
 | `Finite::from_bits` accepts exactly the patterns without an all-ones exponent and preserves the bits. | **Proven** by the [constructor contract](src/number.rt). |
 | `NonNegativeFinite::from_bits` accepts words below the +infinity encoding plus negative zero, canonicalizing the latter to 0. | **Proven** by the [constructor and invariant](src/number.rt). |
 | Bounded ranges have strictly ordered endpoints. Membership and overlap use exclusive ends. Quality union is bitwise OR, exactness tests for zero, and containment tests all mask bits. | **Proven** by [range](src/time.rt) and [quality](src/quality.rt) contracts. |
-| Escape and control handling, grant direction, role combinations, selector semantics, float conversions, interval endpoints, quality flags, varint canonicality and signed round trips. | **Tested** using [Rust](../../tests/core.rs) and [wasm32](../../tests/core.mjs). |
-| Without memory, `Scope::parse`, `Grant::parse`, `ScopeSelector::new` and `encode_varint` give `None` and leak nothing. Hostile scopes and varints read as independent oracles say, in Rust and wasm32. | **Tested** by refusing each allocation in turn and by seeded mutations in [Rust](../../tests/core.rs), whose answers [wasm32](../../tests/core.mjs) repeats. |
+| `put_varint` and `get_varint` are exact canonical unsigned LEB128 counterparts, and `zigzag` and `unzigzag` are signed round trips including both endpoints. | **Proven** by the [varint contracts](src/varint.rt) and [round-trip lemmas](proofs/Lib.antt). |
+| `HashSeed` rejects only the all-zero key, and `SeededState` applies the shared SipHash-1-3 state after its domain word and length-prefixes every byte part. | **Proven** by [hash](src/hash.rt) and its `no_more` allowances in [Allows.antt](specs/Allows.antt). |
+| Escape and control handling, grant direction, role combinations, selector semantics, float conversions, interval endpoints, and quality flags. | **Tested** using [Rust](../../tests/core.rs) and [wasm32](../../tests/core.mjs). |
+| Without memory, valid allocating constructors return `Err(CoreError::Allocation)`, malformed inputs return `Err(CoreError::Invalid)`, and `encode_varint` gives `None` without leaking. Hostile scopes and varints read as independent oracles say, in Rust and wasm32. | **Tested** by refusing each allocation in turn and by seeded mutations in [Rust](../../tests/core.rs), whose answers [wasm32](../../tests/core.mjs) repeats. |
 <!-- /proven -->
 
 The proofs cover Rattle MIR. Generated Rust, WebAssembly, JavaScript glue and host allocators are tested separately. This crate uses no foreign axioms, network or storage. Run `just prove` on Linux and `just test` in the development shell.

@@ -375,20 +375,10 @@ fn queries() -> impl Iterator<Item = &'static str> {
 
 #[test]
 fn refused_allocations_are_errors_that_leak_nothing() {
-    // The copy of the scope is the one allocation whose refusal is called invalid, in either way to refuse it.
-    // https://github.com/moq-dev/metrics/issues/63
-    let invalid = std::cell::Cell::new(0);
-    let is_refusal = |error: &QueryError| match error {
-        QueryError::Invalid => {
-            invalid.set(invalid.get() + 1);
-            invalid.get() <= 2
-        }
-        _ => *error == QueryError::Allocation,
-    };
+    let is_refusal = |error: &QueryError| *error == QueryError::Allocation;
     let g = grant();
     for query in queries() {
         let plan = parse(query).unwrap();
-        invalid.set(0);
         let (bytes, track) = (encode_plan(&plan).unwrap(), name_plan(&plan).unwrap());
         alloc::sweep(
             "parse",
@@ -404,7 +394,6 @@ fn refused_allocations_are_errors_that_leak_nothing() {
             ("decode_track", &|| decode_track_binding(&track, &g)),
         ];
         for (name, call) in authorized {
-            assert_eq!(invalid.replace(0), 2, "fixed? Then expect `Allocation`");
             alloc::sweep(
                 name,
                 || (),
@@ -414,7 +403,6 @@ fn refused_allocations_are_errors_that_leak_nothing() {
                 |_, plan| plan.map(|it| authorized_encode(&it).unwrap()),
             );
         }
-        let is_refusal = |error: &QueryError| *error == QueryError::Allocation;
         alloc::sweep(
             "encode_plan",
             || (),

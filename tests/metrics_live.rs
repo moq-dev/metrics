@@ -91,8 +91,8 @@ struct Fixture {
 impl Fixture {
     fn new(limits: LimitsConfig, live: LiveConfig) -> Fixture {
         let limits = Limits::new(limits).expect("limits that agree");
-        let ring = HotRing::new(limits, HashSeed::new(11, 12).unwrap(), clock(NOW)).unwrap();
-        let engine = Engine::new(&ring, live, HashSeed::new(13, 14).unwrap()).unwrap();
+        let ring = HotRing::new(limits, new_seed(11, 12).unwrap(), clock(NOW)).unwrap();
+        let engine = Engine::new(&ring, live, new_seed(13, 14).unwrap()).unwrap();
         Fixture {
             ring,
             truth: None,
@@ -225,7 +225,7 @@ impl Fixture {
 
     /// What a view that is made now from the ring alone says.
     fn fresh(&mut self, query: &str, live: LiveConfig) -> Result<Reader, QueryError> {
-        let mut engine = Engine::new(&self.ring, live, HashSeed::new(77, 78).unwrap()).unwrap();
+        let mut engine = Engine::new(&self.ring, live, new_seed(77, 78).unwrap()).unwrap();
         let grant = Grant::root();
         let id = subscribe_query(&mut engine, &mut self.ring, clock(self.now), query, grant)?;
         let mut reader = Reader::default();
@@ -1038,7 +1038,7 @@ fn follow_random_traffic(
     }
     let mut f = Fixture::new(limits, live);
     if can_miss {
-        let seed = HashSeed::new(11, 12).unwrap();
+        let seed = new_seed(11, 12).unwrap();
         f.truth = Some(HotRing::new(truth, seed, clock(NOW)).unwrap());
     }
     let mut totals = BTreeMap::new();
@@ -2074,7 +2074,7 @@ fn an_engine_follows_only_the_ring_it_was_made_for() {
     let mut f = Fixture::roomy();
     f.ring = HotRing::new(
         Limits::new(roomy()).unwrap(),
-        HashSeed::new(1, 2).unwrap(),
+        new_seed(1, 2).unwrap(),
         clock(NOW),
     )
     .unwrap();

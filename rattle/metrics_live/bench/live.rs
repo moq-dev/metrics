@@ -119,7 +119,7 @@ fn run(queries: &[&str], is_spread: bool) -> Times {
     let mut limits = LimitsConfig::new(1_000_000_000, 20_000, 64, 4096);
     limits.max_prefixes = 8192;
     let limits = Limits::new(limits).unwrap();
-    let seed = |key| HashSeed::new(key, 2).unwrap();
+    let seed = |key| new_seed(key, 2).unwrap();
     let mut ring = HotRing::new(limits, seed(1), CollectorTime::new(START)).unwrap();
     let mut engine = Engine::new(&ring, LiveConfig::new(), seed(3)).unwrap();
     let source = Source::new(1, Grant::root(), PrincipalRole::System, Labels::empty());

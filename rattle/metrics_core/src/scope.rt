@@ -61,6 +61,12 @@ fn depth(text: &str) -> Option<u8>
     if escaped || forbidden(bytes.get(start..)?) { None } else { Some(parts) }
 }
 
+/// Why a constructor refused its input. Allocation is distinct from malformed
+/// input so callers can retry or surface host memory pressure accurately.
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum CoreError { Invalid, Allocation }
+
 #[derive(Eq, PartialEq, Drop)]
 pub struct Scope {
     text: String,
@@ -70,19 +76,23 @@ pub struct Scope {
 }
 
 impl Scope {
-    pub fn parse(text: &str) -> Option<Scope>
-        ensures { (scope : _) → result ≡ Some scope → scope.text ≡ text.now }
-        ensures counted { (scope : _) → result ≡ Some scope → scope.depth ≡ specs.scope_depth text.now }
+    pub fn parse(text: &str) -> Result<Scope, CoreError>
+        ensures { (scope : _) → result ≡ Ok scope → scope.text ≡ text.now }
+        ensures counted { (scope : _) → result ≡ Ok scope → scope.depth ≡ specs.scope_depth text.now }
+        ensures accepts { specs.ValidScope text.now → ((v : _) × (result ≡ Ok v)) ⊎ (result ≡ Err types.scope-CoreError.Allocation) }
+        ensures rejects { result ≡ Err types.scope-CoreError.Invalid → ¬ (specs.ValidScope text.now) }
+        ensures allocation { result ≡ Err types.scope-CoreError.Allocation → specs.ValidScope text.now }
     {
-        let parts = depth(text)?;
+        let Some(parts) = depth(text) else { return Err(CoreError::Invalid); };
         let mut owned = String::new();
-        owned.try_push_str(text).ok()?;
-        Some(Scope { text: owned, depth: parts })
+        if owned.try_push_str(text).is_err() { return Err(CoreError::Allocation); }
+        Ok(Scope { text: owned, depth: parts })
     }
 
     /// Validate a string that the caller has already allocated.
     pub fn from_string(text: String) -> Option<Scope>
         ensures { (scope : _) → result ≡ Some scope → scope.text ≡ text }
+        ensures accepts { specs.ValidScope text → (s : _) × (result ≡ Some s) }
         ensures restores {
             (scope : types.scope-Scope) → scope.text ≡ text → specs.ValidScope text →
             scope.depth ≡ specs.scope_depth text → result ≡ Some scope
@@ -117,8 +127,19 @@ pub struct ScopeSelector {
 }
 
 impl ScopeSelector {
-    pub fn new(kind: ScopeKind, prefix: &str) -> Option<ScopeSelector> {
-        Some(ScopeSelector { kind, prefix: Scope::parse(prefix)? })
+    pub fn new(kind: ScopeKind, prefix: &str) -> Result<ScopeSelector, CoreError>
+        ensures { (s : _) → result ≡ Ok s → (s.kind ≡ kind) × (s.prefix.text ≡ prefix.now) × (s.prefix.depth ≡ specs.scope_depth prefix.now) }
+        ensures accepts { specs.ValidScope prefix.now → ((v : _) × (result ≡ Ok v)) ⊎ (result ≡ Err types.scope-CoreError.Allocation) }
+        ensures rejects { result ≡ Err types.scope-CoreError.Invalid → ¬ (specs.ValidScope prefix.now) }
+        ensures allocation { result ≡ Err types.scope-CoreError.Allocation → specs.ValidScope prefix.now }
+    {
+        Ok(Self::from_scope(kind, Scope::parse(prefix)?))
+    }
+
+    pub fn from_scope(kind: ScopeKind, prefix: Scope) -> ScopeSelector
+        ensures { (result.kind ≡ kind) × (result.prefix ≡ prefix) }
+    {
+        ScopeSelector { kind, prefix }
     }
 
     pub fn prefix(&self) -> &str
@@ -156,10 +177,13 @@ impl ScopeSelector {
 pub enum Grant { Prefix(Scope), Root }
 
 impl Grant {
-    pub fn parse(text: &str) -> Option<Grant>
-        ensures { (g : _) → result ≡ Some g → (p : _) × (g ≡ types.scope-Grant.Prefix p) × (p.text ≡ text.now) }
+    pub fn parse(text: &str) -> Result<Grant, CoreError>
+        ensures { (g : _) → result ≡ Ok g → (p : _) × (g ≡ types.scope-Grant.Prefix p) × (p.text ≡ text.now) × (p.depth ≡ specs.scope_depth text.now) }
+        ensures accepts { specs.ValidScope text.now → ((v : _) × (result ≡ Ok v)) ⊎ (result ≡ Err types.scope-CoreError.Allocation) }
+        ensures rejects { result ≡ Err types.scope-CoreError.Invalid → ¬ (specs.ValidScope text.now) }
+        ensures allocation { result ≡ Err types.scope-CoreError.Allocation → specs.ValidScope text.now }
     {
-        Some(Grant::Prefix(Scope::parse(text)?))
+        Ok(Grant::Prefix(Scope::parse(text)?))
     }
 
     /// For explicit root configuration only. No path denotes root.

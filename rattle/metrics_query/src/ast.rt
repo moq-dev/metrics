@@ -1,7 +1,7 @@
 //! Bounded canonical query values.
 ghost { use Rattle.metrics_core.types as core_types };
 pub use metrics_core::scope::{ScopeKind, ScopeSelector, MAX_SCOPE_BYTES, MAX_SCOPE_PARTS};
-use metrics_core::{Grant, Scope, valid_peer_label_key, valid_text};
+use metrics_core::{CoreError, Grant, Scope, valid_peer_label_key, valid_text};
 
 pub const MAX_QUERY_BYTES: usize = 16 * 1024;
 pub const MAX_NAME_BYTES: usize = 256;
@@ -19,6 +19,15 @@ pub const MAX_TRACK_BYTES: usize = 1024;
 
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub enum QueryError { Invalid, InvalidUtf8, Limit, Allocation, Unauthorized, NonCanonical, Truncated, Unsupported, Overflow, TypeMismatch }
+
+impl QueryError {
+    pub fn from_core(error: CoreError) -> QueryError {
+        match error {
+            CoreError::Invalid => QueryError::Invalid,
+            CoreError::Allocation => QueryError::Allocation,
+        }
+    }
+}
 
 // One membership test can list as many alternatives as a plan has predicates.
 pub const MAX_IN_VALUES: usize = MAX_PREDICATES;
@@ -209,7 +218,7 @@ impl Plan {
         if !grant.allows_selector(&self.scope) { return Err(QueryError::Unauthorized); }
         let owned = match grant {
             Grant::Root => Grant::Root,
-            Grant::Prefix(prefix) => Grant::Prefix(Scope::parse(prefix.as_str()).ok_or(QueryError::Allocation)?),
+            Grant::Prefix(prefix) => Grant::Prefix(Scope::parse(prefix.as_str()).map_err(QueryError::from_core)?),
         };
         Ok(AuthorizedPlan { plan: self, grant: owned })
     }

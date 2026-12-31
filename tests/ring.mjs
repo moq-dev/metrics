@@ -76,8 +76,8 @@ const limits = (first, more) => {
 	const { fields } = own.LimitsConfig.split(own.LimitsConfig.new(...first));
 	return ok("metrics_ring_limits_Limits", "metrics_ring_error_LimitsError", own.Limits.new(own.LimitsConfig.make({ ...fields, ...more })));
 };
-const seed = (key0, key1) => own.HashSeed.new(key0, key1);
-const goodSeed = () => ok("metrics_ring_seed_HashSeed", "metrics_ring_error_RingInitError", seed(1n, 2n));
+const seed = (key0, key1) => own.new_seed(key0, key1);
+const goodSeed = () => ok("metrics_core_hash_HashSeed", "metrics_ring_error_RingInitError", seed(1n, 2n));
 const newRing = (now, first, more = {}) =>
 	ok("metrics_ring_table_HotRing", "metrics_ring_error_RingInitError", HotRing.new(limits(first, more), goodSeed(), clock(now)));
 
@@ -134,7 +134,8 @@ const dump = (ring) => {
 	return all;
 };
 const total = (ring, kind, prefix, name) => {
-	const selector = option("metrics_core_scope_ScopeSelector", call(core.ScopeSelector.new, core.ScopeKind.make(kind, {}), prefix));
+	const selector = ok("metrics_core_scope_ScopeSelector", "metrics_core_scope_CoreError",
+		call(core.ScopeSelector.new, core.ScopeKind.make(kind, {}), prefix));
 	return option("u64", call(own.delta_total_of, ring, selector, name));
 };
 const totalOfAll = (ring, name) => option("u64", call(own.delta_total_of_all, ring, name));
@@ -272,7 +273,9 @@ test("event drop watermarks are scoped and late events do not stamp them", () =>
 
 test("what is refused changes nothing, and can come again", () => {
 	const ring = newRing(NOW, [16_000_000n, 8, 8, 8], { max_emitters: 1, max_clock_jump_ms: 1000n });
-	const tenant = (role, scope) => own.Source.new(7n, option("metrics_core_scope_Grant", call(core.Grant.parse, scope)), core.PrincipalRole.make(role, {}), labels([]));
+	const tenant = (role, scope) => own.Source.new(7n,
+		ok("metrics_core_scope_Grant", "metrics_core_scope_CoreError", call(core.Grant.parse, scope)),
+		core.PrincipalRole.make(role, {}), labels([]));
 	const send = (source, now, ...scopes) => {
 		const batch = newBatch(1n);
 		for (const [scope, name] of scopes) push(batch, NOW, scope, name, delta(), integer(1n));
@@ -297,7 +300,7 @@ test("what is refused changes nothing, and can come again", () => {
 });
 
 test("a ring says why it can't be made", () => {
-	assert.equal(initError("metrics_ring_seed_HashSeed", seed(0n, 0n)).tag, "DegenerateSeed");
+	assert.equal(initError("metrics_core_hash_HashSeed", seed(0n, 0n)).tag, "DegenerateSeed");
 	const small = initError("metrics_ring_table_HotRing", HotRing.new(limits([1000n, 8, 8, 8]), goodSeed(), clock(NOW)));
 	assert.equal(small.tag, "InsufficientMemoryBudget");
 	assert.equal(small.fields.max_bytes, 1000n);
@@ -310,7 +313,7 @@ test("a ring says why it can't be made", () => {
 
 test("a restart counts no lifetime again", () => {
 	const ring = newRing(NOW, [16_000_000n, 8, 8, 8]);
-	const scope = option("metrics_core_scope_Scope", call(core.Scope.parse, "a"));
+	const scope = ok("metrics_core_scope_Scope", "metrics_core_scope_CoreError", call(core.Scope.parse, "a"));
 	const last = wire.CounterValue.make("Integer", { _0: 100n });
 	const seeded = call(HotRing.seed_cumulative_baseline, ring, scope, "known", labels([]), some("u64", 5n), NOW - 20n, last);
 	assert.equal(ringError(seeded), null);

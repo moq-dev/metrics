@@ -4,8 +4,9 @@ mod alloc;
 mod fuzz;
 
 use metrics_core::{
-    DataQuality, Finite, Grant, NonNegativeFinite, PrincipalRole, Scope, ScopeKind, ScopeSelector,
-    TimeRange, decode_varint, encode_varint, unzigzag, valid_peer_label_key, valid_text, zigzag,
+    CoreError, DataQuality, Finite, Grant, HashSeed, NonNegativeFinite, PrincipalRole, Scope,
+    ScopeKind, ScopeSelector, SeededState, TimeRange, decode_varint, encode_varint, unzigzag,
+    valid_peer_label_key, valid_text, zigzag,
 };
 
 #[test]
@@ -39,6 +40,18 @@ fn finite_is_bit_exact() {
 }
 
 #[test]
+fn seeded_hash_is_domain_separated_and_length_prefixed() {
+    assert!(HashSeed::new(0, 0).is_none());
+    let seed = HashSeed::new(0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210).unwrap();
+    let state = SeededState::new(seed);
+    assert_eq!(state.pair("a", "bc"), state.pair("a", "bc"));
+    assert_ne!(state.pair("a", "bc"), state.pair("ab", "c"));
+    assert_ne!(state.pair("a", "bc"), state.symbol("abc"));
+    assert_ne!(state.bytes(b"abc"), state.bytes(b"abcd"));
+    assert_ne!(state.epoch(0), 0);
+}
+
+#[test]
 fn validation_counts_segments_and_bytes_not_escaped_slashes() {
     for text in [
         "",
@@ -60,9 +73,15 @@ fn validation_counts_segments_and_bytes_not_escaped_slashes() {
         "a\x7f",
         "a\u{85}",
     ] {
-        assert!(Scope::parse(text).is_none(), "{text:?}");
-        assert!(ScopeSelector::new(ScopeKind::Exact, text).is_none());
-        assert!(Grant::parse(text).is_none());
+        assert!(
+            matches!(Scope::parse(text), Err(CoreError::Invalid)),
+            "{text:?}"
+        );
+        assert!(matches!(
+            ScopeSelector::new(ScopeKind::Exact, text),
+            Err(CoreError::Invalid)
+        ));
+        assert!(matches!(Grant::parse(text), Err(CoreError::Invalid)));
     }
     for text in [r"a\/b", r"a\\/b", r"a\/**", "中/.overflow1", "a/b"] {
         assert_eq!(Scope::parse(text).unwrap().as_str(), text);
@@ -70,10 +89,16 @@ fn validation_counts_segments_and_bytes_not_escaped_slashes() {
     assert!(!valid_text("\u{9f}", 2));
     assert!(!valid_text("é", 1));
     assert!(valid_text("é", 2));
-    assert!(Scope::parse(&"a".repeat(4096)).is_some());
-    assert!(Scope::parse(&"a".repeat(4097)).is_none());
-    assert!(Scope::parse(&["a"; 32].join("/")).is_some());
-    assert!(Scope::parse(&["a"; 33].join("/")).is_none());
+    assert!(Scope::parse(&"a".repeat(4096)).is_ok());
+    assert!(matches!(
+        Scope::parse(&"a".repeat(4097)),
+        Err(CoreError::Invalid)
+    ));
+    assert!(Scope::parse(&["a"; 32].join("/")).is_ok());
+    assert!(matches!(
+        Scope::parse(&["a"; 33].join("/")),
+        Err(CoreError::Invalid)
+    ));
 }
 
 #[test]
@@ -292,13 +317,13 @@ fn quality_union_keeps_every_reason_and_rejects_unknown_bits() {
 
 #[test]
 fn refused_allocations_are_errors_that_leak_nothing() {
-    let refused = |_: &()| true;
+    let refused = |error: &CoreError| *error == CoreError::Allocation;
     let text = r"tenant\/a/room";
     alloc::sweep(
         "Scope::parse",
         || (),
         || (),
-        |_, _| Scope::parse(text).ok_or(()),
+        |_, _| Scope::parse(text),
         refused,
         |_, scope| scope.map(|it| it.as_str().to_owned()),
     );
@@ -306,7 +331,7 @@ fn refused_allocations_are_errors_that_leak_nothing() {
         "Grant::parse",
         || (),
         || (),
-        |_, _| Grant::parse(text).ok_or(()),
+        |_, _| Grant::parse(text),
         refused,
         |_, grant| grant.map(|it| it.allows(&Scope::parse(text).unwrap())),
     );
@@ -314,7 +339,7 @@ fn refused_allocations_are_errors_that_leak_nothing() {
         "ScopeSelector::new",
         || (),
         || (),
-        |_, _| ScopeSelector::new(ScopeKind::Direct, text).ok_or(()),
+        |_, _| ScopeSelector::new(ScopeKind::Direct, text),
         refused,
         |_, selector| selector.map(|it| it.prefix().to_owned()),
     );
@@ -323,7 +348,7 @@ fn refused_allocations_are_errors_that_leak_nothing() {
         || (),
         || (),
         |_, _| encode_varint(u64::MAX).ok_or(()),
-        refused,
+        |_: &()| true,
         |_, bytes| bytes,
     );
 }
@@ -352,9 +377,9 @@ fn is_scope(text: &str) -> bool {
 
 fn scope_answer(text: &str) -> String {
     let scope = Scope::parse(text);
-    assert_eq!(scope.is_some(), is_scope(text), "{text:?}");
-    let Some(scope) = scope else {
-        assert!(Grant::parse(text).is_none());
+    assert_eq!(scope.is_ok(), is_scope(text), "{text:?}");
+    let Ok(scope) = scope else {
+        assert!(Grant::parse(text).is_err());
         return "none".into();
     };
     assert_eq!(scope.as_str(), text);

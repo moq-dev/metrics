@@ -1,36 +1,44 @@
+ghost { from RattleFloats.Value use IsFinite };
 ghost { from native.Bool use eqb };
 ghost { from std.Bool use cond };
 use std::num::MaybeNan;
 ghost { from Rattle.core.specs.Numbers.F64 use from_bits, forget_nan_bits };
+ghost { from RattleIeee.Bits use to_bits };
 
 /// A binary64 value with a finite exponent. Keep both encodings of zero.
 #[repr(transparent)]
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
-pub struct Finite(u64);
+pub struct Finite {
+    bits: u64,
+    ghost valid: { ¬ (bits / 2 ^ 52 % 2048 ≡ 2047) },
+}
 
 impl Finite {
     pub fn zero() -> Finite
-        ensures { result.field-0 ≡ 0 }
-    { Finite(0) }
+        ensures { result.bits ≡ 0 }
+    { Finite { bits: 0 } }
 
-    pub fn new(value: MaybeNan<f64>) -> Option<Finite> {
+    pub fn new(value: MaybeNan<f64>) -> Option<Finite>
+        ensures { (out : _) → result ≡ Some out → forget_nan_bits (from_bits out.bits) ≡ value }
+        ensures accepts { IsFinite value → (out : _) × (result ≡ Some out) }
+    {
         if value.is_nan() { return None; }
         Finite::from_bits(value.to_bits())
     }
 
     pub fn from_bits(bits: u64) -> Option<Finite>
-        ensures { (v : _) → result ≡ Some v → (v.field-0 ≡ bits) × ¬ (bits / 2 ^ 52 % 2048 ≡ 2047) }
-        ensures accepts { (v : _) → v.field-0 ≡ bits → ¬ (bits / 2 ^ 52 % 2048 ≡ 2047) → result ≡ Some v }
+        ensures { (v : _) → result ≡ Some v → (v.bits ≡ bits) × ¬ (bits / 2 ^ 52 % 2048 ≡ 2047) }
+        ensures accepts { (v : _) → v.bits ≡ bits → ¬ (bits / 2 ^ 52 % 2048 ≡ 2047) → result ≡ Some v }
     {
-        if (bits >> 52) % 2048 == 2047 { None } else { Some(Finite(bits)) }
+        if (bits >> 52) % 2048 == 2047 { None } else { Some(Finite { bits }) }
     }
 
     pub fn bits(&self) -> u64
-        ensures { result ≡ self.now.field-0 }
-    { self.0 }
+        ensures { result ≡ self.now.bits }
+    { self.bits }
     pub fn get(&self) -> MaybeNan<f64>
-        ensures { result ≡ forget_nan_bits (from_bits self.now.field-0) }
-    { MaybeNan::new(f64::from_bits(self.0)) }
+        ensures { result ≡ forget_nan_bits (from_bits self.now.bits) }
+    { MaybeNan::new(f64::from_bits(self.bits)) }
 }
 
 /// The non-negative finite encodings are exactly the unsigned words below
@@ -39,42 +47,44 @@ impl Finite {
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub struct NonNegativeFinite {
     value: Finite,
-    ghost valid: { value.field-0 < 0x7ff0000000000000 },
+    ghost valid: { value.bits < 0x7ff0000000000000 },
 }
 
 impl NonNegativeFinite {
     pub fn zero() -> NonNegativeFinite
-        ensures { result.value.field-0 ≡ 0 }
+        ensures { result.value.bits ≡ 0 }
     {
         NonNegativeFinite { value: Finite::zero() }
     }
 
     pub fn new(value: MaybeNan<f64>) -> Option<NonNegativeFinite>
-        ensures { (v : _) → result ≡ Some v → v.value.field-0 < 0x7ff0000000000000 }
+        ensures { (v : _) → result ≡ Some v → v.value.bits < 0x7ff0000000000000 }
     {
         if value.is_nan() { return None; }
-        NonNegativeFinite::from_bits(value.to_bits())
+        let bits = value.to_bits();
+        if bits > 0x8000_0000_0000_0000 { return None; }
+        NonNegativeFinite::from_bits(bits)
     }
 
     pub fn from_bits(bits: u64) -> Option<NonNegativeFinite>
         ensures {
-            (v : _) → result ≡ Some v → (v.value.field-0 < 0x7ff0000000000000)
-            × (v.value.field-0 ≡ cond (eqb bits 0x8000000000000000) 0 bits)
+            (v : _) → result ≡ Some v → (v.value.bits < 0x7ff0000000000000)
+            × (v.value.bits ≡ cond (eqb bits 0x8000000000000000) 0 bits)
         }
         ensures accepts { bits < 0x7ff0000000000000 → (v : _) × (result ≡ Some v) }
-        ensures zero { bits ≡ 0x8000000000000000 → (v : _) × (result ≡ Some v) × (v.value.field-0 ≡ 0) }
+        ensures zero { bits ≡ 0x8000000000000000 → (v : _) × (result ≡ Some v) × (v.value.bits ≡ 0) }
     {
         let word = if bits == 0x8000000000000000 { 0 } else { bits };
         if word >= 0x7ff0000000000000 { return None; }
-        Some(NonNegativeFinite { value: Finite(word) })
+        Some(NonNegativeFinite { value: Finite { bits: word } })
     }
 
     pub fn bits(&self) -> u64
-        ensures { (result ≡ self.now.value.field-0) × (result < 0x7ff0000000000000) }
+        ensures { (result ≡ self.now.value.bits) × (result < 0x7ff0000000000000) }
     { self.value.bits() }
 
     pub fn get(&self) -> MaybeNan<f64>
-        ensures { result ≡ forget_nan_bits (from_bits self.now.value.field-0) }
+        ensures { result ≡ forget_nan_bits (from_bits self.now.value.bits) }
     { self.value.get() }
 
     pub fn finite(&self) -> Finite

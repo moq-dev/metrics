@@ -3,6 +3,7 @@
 use std::cmp::Ordering;
 use std::marker::Model;
 use crate::error::BlockError;
+use metrics_core::{get_varint as core_get_varint, put_varint as core_put_varint, unzigzag as core_unzigzag, zigzag as core_zigzag};
 
 ghost { from Rattle.metrics_block.specs.Format use Format, Reads, Writes };
 
@@ -160,16 +161,38 @@ pub(crate) fn get_listed<C: Column>(column: C, input: &mut Reader<'_>) -> Result
     get_all(column, count, input)
 }
 
-const MAX_VARINT_BYTES: u32 = 10;
-
-// These are the shortest bytes of `metrics_core::varint`, whose functions have no contract to prove a round trip from.
-pub(crate) fn put_varint(out: &mut Vec<u8>, mut value: u64) -> Result<(), BlockError>
+pub(crate) fn put_varint(out: &mut Vec<u8>, value: u64) -> Result<(), BlockError>
     ensures { Writes specs.varint value result out.old out.new }
 {
-    for _ in 0..MAX_VARINT_BYTES {
-        if value < 128 { return put_byte(out, value as u8); }
-        put_byte(out, ((value % 128) as u8) | 0x80)?;
-        value >>= 7;
+    core_put_varint(out, value).ok_or(BlockError::Allocation)
+}
+
+pub(crate) fn read_varint(input: &mut Reader<'_>) -> Result<u64, BlockError>
+    ensures { Reads specs.varint result input.old input.new }
+{
+    let bytes = input.bytes;
+    let mut cursor = 0usize;
+    if let Some(value) = core_get_varint(bytes, &mut cursor) {
+        let Some((_, rest)) = bytes.split_at_checked(cursor) else { return refused(BlockError::Invalid); };
+        input.bytes = rest;
+        return Ok(value);
+    }
+    // The shared helper deliberately returns one failure value. Preserve the
+    // block error taxonomy by inspecting only the bounded ten-byte prefix.
+    // This pass never advances the reader and has no successful decode path.
+    let mut probe = Reader::new(bytes);
+    let mut value = 0u64;
+    for index in 0..metrics_core::varint::MAX_VARINT_BYTES {
+        let shift = index * 7;
+        let byte = u8::get(&mut probe)?;
+        if shift == 63 && byte > 1 {
+            return refused(BlockError::Overflow);
+        }
+        if byte == 0 && shift != 0 {
+            return refused(BlockError::NonCanonical);
+        }
+        value |= ((byte & 0x7f) as u64) << shift;
+        if byte & 0x80 == 0 { return refused(BlockError::Invalid); }
     }
     refused(BlockError::Overflow)
 }
@@ -188,18 +211,7 @@ impl Wire for u64 {
 
     fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> { put_varint(out, *self) }
 
-    fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
-        let mut value = 0u64;
-        for index in 0..MAX_VARINT_BYTES {
-            let shift = index * 7;
-            let byte = u8::get(input)?;
-            if shift == 63 && byte > 1 { return refused(BlockError::Overflow); }
-            if byte == 0 && shift != 0 { return refused(BlockError::NonCanonical); }
-            value |= ((byte & 0x7f) as u64) << shift;
-            if byte & 0x80 == 0 { return Ok(value); }
-        }
-        refused(BlockError::Overflow)
-    }
+    fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> { read_varint(input) }
 }
 
 /// Flags and small enums use the low values of a byte.
@@ -259,15 +271,12 @@ impl Wire for i64 {
     ghost format = { specs.integer };
 
     fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> {
-        let value = *self;
-        let encoded = if value >= 0 { (value as u64) << 1 } else { (value.wrapping_neg().wrapping_sub(1) as u64) << 1 | 1 };
-        encoded.put(out)
+        core_zigzag(*self).put(out)
     }
 
     fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
         let encoded = u64::get(input)?;
-        let magnitude = (encoded >> 1) as i64;
-        if encoded & 1 == 0 { Ok(magnitude) } else { Ok(magnitude.wrapping_neg().wrapping_sub(1)) }
+        Ok(core_unzigzag(encoded))
     }
 }
 

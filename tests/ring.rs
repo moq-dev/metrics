@@ -68,7 +68,7 @@ fn with_threshold(
 }
 
 fn seed() -> HashSeed {
-    HashSeed::new(0x1020_3040, 0x5060_7080).unwrap()
+    new_seed(0x1020_3040, 0x5060_7080).unwrap()
 }
 
 fn clock(unix_ms: u64) -> CollectorTime {
@@ -1081,7 +1081,7 @@ fn the_ring_wraps_and_counts_what_was_not_flushed() {
     let mut other = Fixture::new(wide());
     other.ring = HotRing::new(
         Limits::new(wide()).unwrap(),
-        HashSeed::new(3, 4).unwrap(),
+        new_seed(3, 4).unwrap(),
         clock(NOW),
     )
     .unwrap();
@@ -1936,7 +1936,7 @@ fn small_ring() -> Option<HotRing> {
         max_deltas: 64,
         ..LimitsConfig::new(16_000_000, 8, 4, 2)
     };
-    let seed = HashSeed::new(1, 2).unwrap();
+    let seed = new_seed(1, 2).unwrap();
     HotRing::new(Limits::new(config).unwrap(), seed, clock(GOLDEN_NOW)).ok()
 }
 
@@ -2173,11 +2173,11 @@ fn a_jump_of_the_clock_changes_nothing_until_it_is_confirmed() {
 #[test]
 fn a_ring_says_why_it_cant_be_made() {
     assert_eq!(
-        HashSeed::new(0, 0).err(),
+        metrics_ring::new_seed(0, 0).err(),
         Some(RingInitError::DegenerateSeed)
     );
     for (key0, key1) in [(0, 1), (1, 0)] {
-        assert!(HashSeed::new(key0, key1).is_ok());
+        assert!(new_seed(key0, key1).is_ok());
     }
     let make = |max_bytes| {
         let limits = Limits::new(LimitsConfig {
@@ -2205,7 +2205,7 @@ fn a_ring_says_why_it_cant_be_made() {
             .unwrap()
             .ring_epoch()
     };
-    let fresh = || HashSeed::new(5, 6).unwrap();
+    let fresh = || new_seed(5, 6).unwrap();
     assert_ne!(epoch(seed(), NOW), epoch(fresh(), NOW));
     assert_ne!(epoch(seed(), NOW), epoch(seed(), NOW + 1));
     assert_eq!(epoch(seed(), NOW), epoch(seed(), NOW));
@@ -2219,7 +2219,7 @@ fn a_key_of_another_ring_finds_nothing() {
     let mut other = Fixture::new(wide());
     other.ring = {
         let limits = Limits::new(wide()).unwrap();
-        HotRing::new(limits, HashSeed::new(8, 9).unwrap(), clock(NOW)).unwrap()
+        HotRing::new(limits, new_seed(8, 9).unwrap(), clock(NOW)).unwrap()
     };
     other.delta("a", "n", 1);
     other.event(event(1, "a"));

@@ -1,16 +1,26 @@
-/// Seven payload bits per byte, with just one bit left in the tenth.
-pub const MAX_VARINT_BYTES: usize = 10;
+ghost { from Rattle.metrics_core.specs.Varint use leb as canonical_leb, zigzag as canonical_zigzag, unzigzag as canonical_unzigzag };
+ghost { from native.List use drop, length };
 
-pub fn zigzag(value: i64) -> u64 {
+/// Seven payload bits per byte, with just one bit left in the tenth.
+pub const MAX_VARINT_BYTES: u32 = 10;
+
+pub fn zigzag(value: i64) -> u64
+    ensures { result ≡ canonical_zigzag value }
+{
     if value >= 0 { (value as u64) << 1 } else { ((value.wrapping_neg().wrapping_sub(1) as u64) << 1) | 1 }
 }
 
-pub fn unzigzag(value: u64) -> i64 {
-    ((value >> 1) as i64) ^ 0i64.wrapping_sub((value & 1) as i64)
+pub fn unzigzag(value: u64) -> i64
+    ensures { result ≡ canonical_unzigzag value }
+{
+    let half = (value >> 1) as i64;
+    if value & 1 == 0 { half } else { half.wrapping_neg().wrapping_sub(1) }
 }
 
-pub fn put_varint(out: &mut Vec<u8>, mut value: u64) -> Option<()> {
-    out.try_reserve(MAX_VARINT_BYTES).ok()?;
+pub fn put_varint(out: &mut Vec<u8>, mut value: u64) -> Option<()>
+    ensures { result ≡ Some tt → out.new ≡ out.old ++ canonical_leb 10 value }
+{
+    out.try_reserve(MAX_VARINT_BYTES as usize).ok()?;
     for _ in 0..MAX_VARINT_BYTES {
         if value < 128 { return out.try_push(value as u8).ok(); }
         out.try_push(((value % 128) as u8) | 0x80).ok()?;
@@ -20,10 +30,40 @@ pub fn put_varint(out: &mut Vec<u8>, mut value: u64) -> Option<()> {
 }
 
 /// Reject truncation, overflow and redundant leading groups. Advance only on success.
-pub fn get_varint(data: &[u8], at: &mut usize) -> Option<u64> {
+pub fn get_varint(data: &[u8], at: &mut usize) -> Option<u64>
+    ensures { result ≡ None → at.new ≡ at.old }
+    ensures {
+        (value rest : _) →
+        value < 2 ^ 64 →
+        drop at.old data.now ≡ canonical_leb 10 value ++ rest →
+        result ≡ Some value
+    }
+    ensures {
+        (value : _) →
+        result ≡ Some value →
+        value < 2 ^ 64 →
+        drop at.old data.now ≡ canonical_leb 10 value ++ drop at.new data.now
+    }
+    ensures {
+        (value : _) →
+        result ≡ Some value →
+        at.new ≡ at.old + length (canonical_leb 10 value)
+    }
+    ensures {
+        (value : _) →
+        result ≡ Some value →
+        at.new ≤ length data.now
+    }
+    ensures rejects {
+        (value rest : _) →
+        result ≡ None →
+        value < 2 ^ 64 →
+        ¬ (drop at.old data.now ≡ canonical_leb 10 value ++ rest)
+    }
+{
     let mut value = 0u64;
     for index in 0..MAX_VARINT_BYTES {
-        let pos = at.checked_add(index)?;
+        let pos = at.checked_add(index as usize)?;
         let byte = *data.get(pos)?;
         if index == 9 && byte > 1 { return None; }
         value |= ((byte & 127) as u64) << (index * 7);

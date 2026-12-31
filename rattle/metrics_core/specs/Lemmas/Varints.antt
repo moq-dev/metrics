@@ -1,0 +1,304 @@
+-- One byte of LEB128 at a time, as the loops of a writer and a reader take it.
+from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.metrics_core.specs.Varint use leb
+from native.Bits use
+    bit_and-two-pow, bit_and-two-pow-sub-one, bit_and_comm, bit_or-add-bit_and, bit_or_assoc, bit_or_comm, bit_or_self, mul-two-pow-bit_and, test_bit, test_bit_def,
+    mul-two-pow-bit_or, two-pow-pos, two-pow-le-two-pow
+from native.Nat use add_comm, div-add-mod', mul-le-mul_right, mod-eq_of_lt, pow-add
+from native.Bool use ltb
+from native.List use drop, get_elem?, length
+from RattleGenerated.Prelude use Some
+from std.Bool use cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub leb-last : (room value : ℕ) → 0 < room → value < 128 → leb room value ≡ [ value ]
+unfolding leb
+leb-last zero value some _ = absurd omega
+leb-last (suc room) value _ low = grind_qf only low
+
+pub leb-more : (room value : ℕ) → 0 < room → 128 ≤ value
+    → leb room value ≡ (value % 128 + 128) ∷ leb (room - 1) (value / 128)
+unfolding leb
+leb-more zero value some _ = absurd omega
+leb-more (suc room) value _ high =
+    let less : suc room - 1 ≡ room = omega in
+    rw less (grind_qf only high)
+
+-- The mark is the byte's top bit.
+pub marked : (low : ℕ) → low < 128 → bit_or low 128 ≡ low + 128
+marked low small = bit_or_comm low 128 ∙ mul-two-pow-bit_or 7 1 low small ∙ omega
+
+-- What a reader knows after `count` bytes: `high` is still to come, and the bytes so far say `low`.
+abbrev pub Reading : (count low value : ℕ) (left rest : List ℕ) → Type 0
+Reading count low value left rest =
+    (high : ℕ) × (value ≡ low + high * 2 ^ (7 * count)) × (low < 2 ^ (7 * count))
+    × (left ≡ leb (10 - count) high ++ rest) × (0 < count → 0 < high)
+
+pub unmarked : (byte : ℕ) → byte < 128 → bit_and byte 128 ≡ 0
+unmarked byte small = sym (bit_and_comm 128 byte) ∙ mul-two-pow-bit_and 7 1 byte small
+
+pub mark : (low : ℕ) → low < 128 → bit_and (low + 128) 128 ≡ 128
+mark low small =
+    let both = bit_or-add-bit_and (low + 128) 128 in
+    let or : bit_or (low + 128) 128 ≡ low + 128 =
+      ap (λ it. bit_or it 128) (sym (marked low small)) ∙ bit_or_assoc low 128 128
+        ∙ ap (bit_or low) (bit_or_self 128) ∙ marked low small in
+    omega only (both, or)
+
+-- Seven more bits go above the bits so far.
+above : (count low digit : ℕ) → low < 2 ^ (7 * count) → digit * 2 ^ (7 * count) < 2 ^ 64
+    → bit_or low (digit * 2 ^ (count * 7) % 2 ^ 64) ≡ low + digit * 2 ^ (7 * count)
+above count low digit small fits =
+    let same : count * 7 ≡ 7 * count = omega in
+    let whole : digit * 2 ^ (count * 7) % 2 ^ 64 ≡ digit * 2 ^ (7 * count) =
+      ap (λ it. digit * 2 ^ it % 2 ^ 64) same ∙ mod-eq_of_lt fits in
+    ap (bit_or low) whole ∙ bit_or_comm low (digit * 2 ^ (7 * count))
+      ∙ mul-two-pow-bit_or (7 * count) digit low small ∙ add_comm (digit * 2 ^ (7 * count)) low
+
+last-byte : (count high : ℕ) → high * 2 ^ (7 * count) < 2 ^ 64 → count * 7 ≡ 63 → high ≤ 1
+last-byte count high fits top =
+    let same : 7 * count ≡ 63 = omega in
+    let there : high * 2 ^ 63 < 2 ^ 64 = subst (λ it. high * 2 ^ it < 2 ^ 64) same fits in
+    omega only there
+
+seven-more : (count : ℕ) → 2 ^ (7 * (count + 1)) ≡ 128 * 2 ^ (7 * count)
+seven-more count =
+    let same : 7 * (count + 1) ≡ 7 + 7 * count = omega in
+    ap (λ it. 2 ^ it) same ∙ pow-add 2 7 (7 * count)
+
+pub parts : (high unit : ℕ) → high * unit ≡ high % 128 * unit + high / 128 * (128 * unit)
+parts high unit =
+    let whole : high ≡ high % 128 + 128 * (high / 128) = omega in
+    ap (λ it. it * unit) whole ∙ spread (high % 128) (high / 128) unit
+  where
+    spread : (digit next unit : ℕ) → (digit + 128 * next) * unit ≡ digit * unit + next * (128 * unit)
+    spread digit next unit = omega
+
+pub marked-split : (byte : ℕ) → byte < 2 ^ 8 → ¬ (bit_and byte 128 ≡ 0)
+    → byte ≡ byte % 128 + 128
+marked-split byte range marked-byte =
+    let cases : (test_bit byte 7 ≡ true) ⊎ ¬ (test_bit byte 7 ≡ true) = grind in
+    elim cases [
+      | inl set ↦
+          let bits = bit_and-two-pow 7 byte in
+          let def = test_bit_def byte 7 in
+          grind (parts byte 1, range, marked-byte, bits, set, def)
+      | inr clear ↦
+          let bits = bit_and-two-pow 7 byte in
+          let zero : bit_and byte 128 ≡ 0 = grind (bits, clear) in
+          absurd (marked-byte zero)
+    ]
+
+abbrev pub prefix : (count value : ℕ) → List ℕ
+prefix zero _ = []
+prefix (suc count) value = (value % 128 + 128) ∷ prefix count (value / 128)
+
+pub prefix-length : (count value : ℕ) → length (prefix count value) ≡ count
+prefix-length zero _ = refl
+prefix-length (suc count) value = ap suc (prefix-length count (value / 128))
+
+abbrev pub ForwardInvariant : (count low : ℕ) → (bytes : List ℕ) → (at : ℕ) → Type 0
+ForwardInvariant count low bytes at =
+    (value : ℕ) → (rest : List ℕ) → value < 2 ^ 64 → drop at bytes ≡ leb 10 value ++ rest
+      → Reading count low value (drop (at + count) bytes) rest
+
+abbrev pub ReverseInvariant : (count low : ℕ) → (bytes : List ℕ) → (at : ℕ) → Type 0
+ReverseInvariant count low bytes at =
+    (drop at bytes ≡ prefix count low ++ drop (at + count) bytes)
+      × (low < 2 ^ (7 * count))
+
+abbrev pub GetInvariant : (count low : ℕ) → (bytes : List ℕ) → (at : ℕ) → Type 0
+GetInvariant count low bytes at = ForwardInvariant count low bytes at × ReverseInvariant count low bytes at
+
+pub prefix-split : (count low digit : ℕ) → count < 10 → low < 2 ^ (7 * count) → digit < 128
+    → prefix (count + 1) (low + digit * 2 ^ (7 * count)) ≡ prefix count low ++ [ digit + 128 ]
+prefix-split zero low digit room low-small digit-small =
+    let low-zero : low ≡ 0 = omega in
+    grind
+prefix-split (suc count) low digit room low-small digit-small =
+    let low-byte : low % 128 < 128 = omega in
+    let exponent : 7 * suc count ≡ 7 * (count + 1) = omega in
+    let power : 2 ^ (7 * suc count) ≡ 128 * 2 ^ (7 * count) =
+      ap (λ it. 2 ^ it) exponent ∙ seven-more count in
+    let low-parts = parts low 128 in
+    let value-parts = div-add-mod' (low + digit * 2 ^ (7 * suc count)) 128 in
+    let candidate : (low / 128 + digit * 2 ^ (7 * count)) * 128 + low % 128 ≡
+        low + digit * 2 ^ (7 * suc count) = grind (power, low-parts) in
+    let same : (low + digit * 2 ^ (7 * suc count)) % 128 ≡ low % 128 =
+      omega only (value-parts, candidate, low-byte) in
+    let next : (low + digit * 2 ^ (7 * suc count)) / 128 ≡ low / 128 + digit * 2 ^ (7 * count) =
+      omega only (value-parts, candidate, low-byte) in
+    let next-room : count < 10 = omega in
+    let next-low : low / 128 < 2 ^ (7 * count) = omega in
+    grind (same, next, prefix-split count (low / 128) digit next-room next-low digit-small)
+
+pub prefix-step : (count low byte : ℕ) → count < 9 → low < 2 ^ (7 * count)
+    → ¬ (bit_and byte 128 ≡ 0) → byte < 2 ^ 8
+    → prefix (count + 1) (bit_or low (bit_and byte 127 * 2 ^ (count * 7) % 2 ^ 64))
+      ≡ prefix count low ++ [ byte ]
+prefix-step count low byte room low-small marked-byte byte-range =
+    let digit : bit_and byte 127 ≡ byte % 128 = bit_and-two-pow-sub-one 7 byte in
+    let digit-small : byte % 128 < 128 = omega in
+    let exponent : 7 * count ≤ 56 = omega in
+    let power : 2 ^ (7 * count) ≤ 2 ^ 56 = two-pow-le-two-pow (7 * count) 56 exponent in
+    let fits : (byte % 128) * 2 ^ (7 * count) < 2 ^ 64 = grind (byte-range, digit-small, power) in
+    let sum = above count low (byte % 128) low-small fits in
+    let split = marked-split byte byte-range marked-byte in
+    let same : bit_or low (bit_and byte 127 * 2 ^ (count * 7) % 2 ^ 64) ≡
+        low + byte % 128 * 2 ^ (7 * count) = grind (sum, digit) in
+    rw same (prefix-split count low (byte % 128) (omega) low-small digit-small
+      ∙ ap (λ it. prefix count low ++ [ it ]) (sym split))
+
+pub prefix-last : (count low byte : ℕ) → count < 10 → low < 2 ^ (7 * count) → byte < 128
+    → (count ≡ 0 ⊎ 0 < byte) → leb 10 (low + byte * 2 ^ (7 * count)) ≡ prefix count low ++ [ byte ]
+unfolding leb
+prefix-last zero low byte room low-small digit-small _ =
+    let low-zero : low ≡ 0 = omega in
+    grind
+prefix-last (suc count) low byte room low-small digit-small positive =
+    let low-byte : low % 128 < 128 = omega in
+    let exponent : 7 * suc count ≡ 7 * (count + 1) = omega in
+    let power : 2 ^ (7 * suc count) ≡ 128 * 2 ^ (7 * count) =
+      ap (λ it. 2 ^ it) exponent ∙ seven-more count in
+    let low-parts = parts low 128 in
+    let value-parts = div-add-mod' (low + byte * 2 ^ (7 * suc count)) 128 in
+    let candidate : (low / 128 + byte * 2 ^ (7 * count)) * 128 + low % 128 ≡
+        low + byte * 2 ^ (7 * suc count) = grind (power, low-parts) in
+    let same : (low + byte * 2 ^ (7 * suc count)) % 128 ≡ low % 128 =
+      omega only (value-parts, candidate, low-byte) in
+    let next : (low + byte * 2 ^ (7 * suc count)) / 128 ≡ low / 128 + byte * 2 ^ (7 * count) =
+      omega only (value-parts, candidate, low-byte) in
+    let power-positive : 0 < 2 ^ (7 * count) = two-pow-pos (7 * count) in
+    let nonzero : 0 < byte = omega only positive in
+    let term : byte * 2 ^ (7 * suc count) ≡ byte * (128 * 2 ^ (7 * count)) = ap (λ it. byte * it) power in
+    let term2 : byte * (128 * 2 ^ (7 * count)) ≡ 128 * (byte * 2 ^ (7 * count)) = omega in
+    let one : 1 ≤ byte = omega in
+    let product-low0 = mul-le-mul_right (2 ^ (7 * count)) one in
+    let product-low : 2 ^ (7 * count) ≤ byte * 2 ^ (7 * count) = omega only product-low0 in
+    let product-mid0 = mul-le-mul_right 128 product-low in
+    let product-mid : 128 * 2 ^ (7 * count) ≤ 128 * (byte * 2 ^ (7 * count)) =
+      grind only product-mid0 in
+    let product : 128 ≤ byte * 2 ^ (7 * suc count) = omega (power, term, term2, product-mid) in
+    let high : 128 ≤ low + byte * 2 ^ (7 * suc count) = omega (product) in
+    let next-room : count < 10 = omega in
+    let next-low : low / 128 < 2 ^ (7 * count) = omega in
+    let next-positive : count ≡ 0 ⊎ 0 < byte = inr (omega only positive) in
+    grind (high, same, next, prefix-last count (low / 128) byte next-room next-low digit-small next-positive)
+
+grow : (low digit unit : ℕ) → low < unit → digit < 128 → low + digit * unit < 128 * unit
+grow low digit unit small digit-small =
+    let most : digit * unit ≤ 127 * unit = mul-le-mul_right unit (omega only digit-small) in
+    omega only (small, most)
+
+pub value-step : (count low byte : ℕ) → count < 9 → low < 2 ^ (7 * count)
+    → ¬ (bit_and byte 128 ≡ 0) → byte < 2 ^ 8
+    → bit_or low (bit_and byte 127 * 2 ^ (count * 7) % 2 ^ 64) < 2 ^ (7 * (count + 1))
+value-step count low byte room low-small marked-byte byte-range =
+    let digit : bit_and byte 127 ≡ byte % 128 = bit_and-two-pow-sub-one 7 byte in
+    let digit-small : byte % 128 < 128 = omega in
+    let exponent : 7 * count ≤ 56 = omega in
+    let power : 2 ^ (7 * count) ≤ 2 ^ 56 = two-pow-le-two-pow (7 * count) 56 exponent in
+    let fits : (byte % 128) * 2 ^ (7 * count) < 2 ^ 64 = grind (byte-range, digit-small, power) in
+    let sum = above count low (byte % 128) low-small fits in
+    let growth = grow low (byte % 128) (2 ^ (7 * count)) low-small digit-small in
+    let same : bit_or low (bit_and byte 127 * 2 ^ (count * 7) % 2 ^ 64) ≡
+        low + byte % 128 * 2 ^ (7 * count) = grind (sum, digit) in
+    rw same (rw (seven-more count) growth)
+
+pub value-last : (count low byte : ℕ) → count < 10 → low < 2 ^ (7 * count) → byte < 128
+    → (count * 7 ≡ 63 → byte ≤ 1)
+    → bit_or low (bit_and byte 127 * 2 ^ (count * 7) % 2 ^ 64) ≡ low + byte * 2 ^ (7 * count)
+value-last count low byte room low-small digit-small top =
+    let digit : bit_and byte 127 ≡ byte = bit_and-two-pow-sub-one 7 byte ∙ mod-eq_of_lt digit-small in
+    let cases : count * 7 ≡ 63 ⊎ ¬ (count * 7 ≡ 63) = grind in
+    elim cases [
+      | inl last ↦
+          let one = top last in
+          let fits : byte * 2 ^ (7 * count) < 2 ^ 64 =
+            let same : 7 * count ≡ 63 = omega in
+            let power : 2 ^ (7 * count) ≡ 2 ^ 63 = ap (λ it. 2 ^ it) same in
+            grind (power, one) in
+          let fits' : (bit_and byte 127) * 2 ^ (7 * count) < 2 ^ 64 = rw digit fits in
+          let sum = above count low (bit_and byte 127) low-small fits' in
+          sum ∙ ap (λ x. low + x * 2 ^ (7 * count)) digit
+      | inr before ↦
+          let below : count < 9 = omega only (room, before) in
+          let exponent : 7 * count ≤ 56 = omega in
+          let power : 2 ^ (7 * count) ≤ 2 ^ 56 = two-pow-le-two-pow (7 * count) 56 exponent in
+          let fits : byte * 2 ^ (7 * count) < 2 ^ 64 = grind (digit-small, power) in
+          let fits' : (bit_and byte 127) * 2 ^ (7 * count) < 2 ^ 64 = rw digit fits in
+          let sum = above count low (bit_and byte 127) low-small fits' in
+          sum ∙ ap (λ x. low + x * 2 ^ (7 * count)) digit
+    ]
+
+-- What a reader does with the next byte.
+abbrev pub Step : (count low value : ℕ) (left rest : List ℕ) → Type 0
+Step count low value left rest =
+    (byte : ℕ) × (more : List ℕ) × (left ≡ byte ∷ more) × (count * 7 ≡ 63 → byte ≤ 1) × (0 < count → 0 < byte)
+    × (bit_and byte 128 ≡ 0 → (bit_or low (bit_and byte 127 * 2 ^ (count * 7) % 2 ^ 64) ≡ value) × (more ≡ rest))
+    × (¬ (bit_and byte 128 ≡ 0)
+      → Reading (count + 1) (bit_or low (bit_and byte 127 * 2 ^ (count * 7) % 2 ^ 64)) value more rest)
+
+pub step : (count low value : ℕ) (left rest : List ℕ) → count < 10 → value < 2 ^ 64 → Reading count low value left rest
+    → Step count low value left rest
+step count low value left rest room fits (high, is, small, here, some) =
+    let cases : (high < 128) ⊎ (128 ≤ high) = omega in
+    elim cases [
+      | inl last ↦
+        let bytes = leb-last (10 - count) high omega last in
+        let digit : bit_and high 127 ≡ high = bit_and-two-pow-sub-one 7 high ∙ mod-eq_of_lt last in
+        let sum = above count low high small (omega only (is, fits)) in
+        (high, rest, rw here (rw bytes refl), last-byte count high (omega only (is, fits)), some, λ _. (rw digit (sum ∙ sym is), refl), λ marked. absurd (marked (unmarked high last)))
+      | inr more ↦
+        let digit = high % 128 in
+        let next = high / 128 in
+        let small-digit : digit < 128 = omega in
+        let bytes = leb-more (10 - count) high omega more in
+        let split : high * 2 ^ (7 * count) ≡ digit * 2 ^ (7 * count) + next * 2 ^ (7 * (count + 1)) =
+          rw (seven-more count) (parts high (2 ^ (7 * count))) in
+        let bits : bit_and (digit + 128) 127 ≡ digit = bit_and-two-pow-sub-one 7 (digit + 128) ∙ omega in
+        let sum = above count low digit small (omega only (is, fits, split)) in
+        let low-now : bit_or low (bit_and (digit + 128) 127 * 2 ^ (count * 7) % 2 ^ 64) ≡ low + digit * 2 ^ (7 * count) =
+          rw bits sum in
+        let below : low + digit * 2 ^ (7 * count) < 2 ^ (7 * (count + 1)) =
+          rw (seven-more count) (grow low digit (2 ^ (7 * count)) small small-digit) in
+        (digit + 128, leb (10 - count - 1) next ++ rest, rw here (rw bytes refl), λ top. absurd (omega only (more, last-byte count high (omega only (is, fits)) top)), λ _. omega,
+          λ zero. absurd (omega (mark digit small-digit, zero)),
+          λ _. (next, rw low-now (omega only (is, split)), rw low-now below,
+            ap (λ it. leb it next ++ rest) omega, λ _. omega))
+    ]
+
+pub start : (value : ℕ) (rest : List ℕ) → Reading 0 0 value (leb 10 value ++ rest) rest
+start value rest = (value, omega, omega, refl, λ none. absurd (omega none))
+
+pub drop-head : {A : Type 0} (xs : List A) (i : ℕ) (x : A) (rest : List A)
+    → drop i xs ≡ x ∷ rest → get_elem? xs i ≡ Some x
+drop-head [] i x rest left = absurd (grind only left)
+drop-head (x ∷ xs) zero _ _ left = grind only left
+drop-head (x ∷ xs) (suc i) y rest left = drop-head xs i y rest (grind only left)
+
+pub drop-tail : {A : Type 0} (xs : List A) (i : ℕ) (x : A) (rest : List A)
+    → drop i xs ≡ x ∷ rest → drop (i + 1) xs ≡ rest
+drop-tail [] i x rest left = absurd (grind only left)
+drop-tail (x ∷ xs) zero _ _ left = grind only left
+drop-tail (x ∷ xs) (suc i) y rest left =
+    let next = drop-tail xs i y rest (grind only left) in
+    let same : suc i + 1 ≡ suc (i + 1) = omega in
+    rw same next
+
+pub drop-cons : {A : Type 0} (xs : List A) (i : ℕ) (x : A)
+    → get_elem? xs i ≡ Some x → drop i xs ≡ x ∷ drop (i + 1) xs
+drop-cons [] i x got = absurd (grind only got)
+drop-cons (x ∷ xs) zero _ got = grind only got
+drop-cons (x ∷ xs) (suc i) y got =
+    let next = drop-cons xs i y (grind only got) in
+    let same : suc i + 1 ≡ suc (i + 1) = omega in
+    grind (next, same)
+
+-- Ten bytes hold any 64 bits, so no eleventh is asked for.
+pub never-full : (low value : ℕ) (left rest : List ℕ) → value < 2 ^ 64 → ¬ (Reading 10 low value left rest)
+never-full low value left rest fits (high, is, small, here, some) =
+    let one : 0 < high = some omega in
+    omega only (one, is, fits)

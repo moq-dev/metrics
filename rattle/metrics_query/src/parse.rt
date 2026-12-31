@@ -118,16 +118,19 @@ pub fn parse_bytes(input: &[u8]) -> Result<Plan, QueryError> {
 
 fn parse_scope(text: &str) -> Result<ScopeSelector, QueryError> {
     if let Some(inner) = text.strip_prefix("overflow(") {
-        return ScopeSelector::new(ScopeKind::Overflow, inner.strip_suffix(")").ok_or(QueryError::Invalid)?).ok_or(QueryError::Invalid);
+        let prefix = inner.strip_suffix(")").ok_or(QueryError::Invalid)?;
+        return ScopeSelector::new(ScopeKind::Overflow, prefix).map_err(QueryError::from_core);
     }
-    if let Some(exact) = ScopeSelector::new(ScopeKind::Exact, text) {
-        return Ok(exact);
+    match ScopeSelector::new(ScopeKind::Exact, text) {
+        Ok(exact) => return Ok(exact),
+        Err(metrics_core::CoreError::Allocation) => return Err(QueryError::Allocation),
+        Err(metrics_core::CoreError::Invalid) => (),
     }
     if let Some(prefix) = text.strip_suffix("/**") {
-        if let Some(selector) = ScopeSelector::new(ScopeKind::Recursive, prefix) { return Ok(selector); }
+        return ScopeSelector::new(ScopeKind::Recursive, prefix).map_err(QueryError::from_core);
     }
     if let Some(prefix) = text.strip_suffix("/*") {
-        if let Some(selector) = ScopeSelector::new(ScopeKind::Direct, prefix) { return Ok(selector); }
+        return ScopeSelector::new(ScopeKind::Direct, prefix).map_err(QueryError::from_core);
     }
     Err(QueryError::Invalid)
 }

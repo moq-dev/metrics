@@ -1,0 +1,146 @@
+//! Process-local keyed hashing for bounded tables and canonical query keys.
+//!
+//! The seed is validated at construction and the state carries a domain word
+//! before every key. Text and byte parts are length-prefixed, so concatenated
+//! inputs cannot alias one another.
+
+ghost { use Rattle.metrics_core.specs.Sip as hash_specs };
+
+#[derive(Copy, Clone, Drop)]
+pub struct SeededHasher {
+    pub v0: u64,
+    pub v1: u64,
+    pub v2: u64,
+    pub v3: u64,
+    pub words: u64,
+}
+
+impl SeededHasher {
+    pub fn from_keys(key0: u64, key1: u64) -> SeededHasher
+        ensures { result ≡ hash_specs.start key0 key1 }
+    {
+        SeededHasher { v0: key0 ^ 0x736f_6d65_7073_6575, v1: key1 ^ 0x646f_7261_6e64_6f6d, v2: key0 ^ 0x6c79_6765_6e65_7261, v3: key1 ^ 0x7465_6462_7974_6573, words: 0 }
+    }
+
+    fn stir(&mut self)
+        ensures { self.new ≡ hash_specs.stir self.old }
+    {
+        let v0 = self.v0.wrapping_add(self.v1);
+        let v2 = self.v2.wrapping_add(self.v3);
+        let v1 = self.v1.rotate_left(13) ^ v0;
+        let v3 = self.v3.rotate_left(16) ^ v2;
+        let v2 = v2.wrapping_add(v1);
+        let v0 = v0.rotate_left(32).wrapping_add(v3);
+        self.v0 = v0;
+        self.v1 = v1.rotate_left(17) ^ v2;
+        self.v2 = v2.rotate_left(32);
+        self.v3 = v3.rotate_left(21) ^ v0;
+    }
+
+    pub fn word(&mut self, word: u64)
+        ensures { self.new ≡ hash_specs.word word self.old }
+    {
+        self.v3 ^= word;
+        self.stir();
+        self.v0 ^= word;
+        self.words = self.words.wrapping_add(1);
+    }
+
+    pub fn bytes(&mut self, bytes: &[u8])
+        ensures { self.new ≡ hash_specs.bytes bytes.now self.old }
+    {
+        self.word(bytes.len() as u64);
+        let mut rest = bytes;
+        for _ in 0..bytes.len() / 8 {
+            let Some((word, after)) = rest.split_first_chunk::<8>() else { break; };
+            self.word(u64::from_le_bytes(*word));
+            rest = after;
+        }
+        if rest.is_empty() { return; }
+        let mut last = 0u64;
+        for byte in rest { last = last.wrapping_mul(256).wrapping_add(*byte as u64); }
+        self.word(last);
+    }
+
+    pub fn text(&mut self, text: &str)
+        ensures { self.new ≡ hash_specs.bytes text.now self.old }
+    { self.bytes(text.as_bytes()); }
+
+    pub fn finish(&self) -> u64
+        ensures { result ≡ hash_specs.finish self.now }
+    {
+        let mut last = *self;
+        last.word(self.words.wrapping_mul(0x0800_0000_0000_0000));
+        last.v2 ^= 0xff;
+        last.stir();
+        last.stir();
+        last.stir();
+        last.v0 ^ last.v1 ^ last.v2 ^ last.v3
+    }
+}
+
+#[derive(Copy, Clone, Drop)]
+pub struct HashSeed {
+    key0: u64,
+    key1: u64,
+    ghost valid: { (key0 ≡ 0) × (key1 ≡ 0) → ⊥ },
+}
+
+impl HashSeed {
+    pub fn new(key0: u64, key1: u64) -> Option<HashSeed>
+        ensures { (seed : _) → result ≡ Some seed → (seed.key0 ≡ key0) × (seed.key1 ≡ key1) × ((key0 ≡ 0) → (¬ (key1 ≡ 0))) }
+        ensures accepts { (¬ (key0 ≡ 0)) ⊎ (¬ (key1 ≡ 0)) → (seed : _) × (result ≡ Some seed) }
+    {
+        if key0 == 0 && key1 == 0 { return None; }
+        Some(HashSeed { key0, key1 })
+    }
+}
+
+#[derive(Copy, Clone, Drop)]
+pub struct SeededState { seed: HashSeed }
+
+impl SeededState {
+    pub fn new(seed: HashSeed) -> SeededState
+        ensures { result ≡ record { seed = seed } }
+    { SeededState { seed } }
+
+    pub fn hasher(&self) -> SeededHasher
+        ensures { result ≡ hash_specs.start self.now.seed.key0 self.now.seed.key1 }
+    { SeededHasher::from_keys(self.seed.key0, self.seed.key1) }
+
+    fn domain(&self, domain: u64) -> SeededHasher
+        ensures { result ≡ hash_specs.domain domain self.now }
+    {
+        let mut sip = self.hasher();
+        sip.word(domain);
+        sip
+    }
+
+    pub fn pair(&self, key: &str, value: &str) -> u64
+        ensures { result ≡ hash_specs.pair self.now key.now value.now }
+    { let mut sip = self.domain(4); sip.bytes(key.as_bytes()); sip.bytes(value.as_bytes()); sip.finish() }
+
+    pub fn prefix(&self, parent: u64, segment: &str) -> u64
+        ensures { result ≡ hash_specs.prefix self.now parent segment.now }
+    { let mut sip = self.domain(3); sip.word(parent); sip.bytes(segment.as_bytes()); sip.finish() }
+
+    pub fn emitter(&self, id: u64) -> u64
+        ensures { result ≡ hash_specs.emitter self.now id }
+    { let mut sip = self.domain(6); sip.word(id); sip.finish() }
+
+    pub fn symbol(&self, text: &str) -> u64
+        ensures { result ≡ hash_specs.symbol self.now text.now }
+    { let mut sip = self.domain(7); sip.bytes(text.as_bytes()); sip.finish() }
+
+    pub fn bytes(&self, bytes: &[u8]) -> u64
+        ensures { result ≡ hash_specs.keyed_bytes self.now bytes.now }
+    { let mut sip = self.domain(10); sip.bytes(bytes); sip.finish() }
+
+    pub fn epoch(&self, initial_ms: u64) -> u128
+        ensures { 0 < result }
+    {
+        let mut high = self.domain(8); high.word(initial_ms);
+        let mut low = self.domain(9); low.word(initial_ms);
+        (((high.finish() as u128) << 64) | (low.finish() as u128)).max(1)
+    }
+}

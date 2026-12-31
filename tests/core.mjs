@@ -17,6 +17,17 @@ api.arena(() => {
 		const result = types[`Option_${type}`].split(value);
 		return result.tag === "Some" ? result.fields._0 : null;
 	};
+	const coreResult = (type, value) => {
+		const result = types[`Result_${type}_metrics_core_scope_CoreError`].split(value);
+		return result.tag === "Ok"
+			? { ok: true, value: result.fields._0 }
+			: { ok: false, error: core.CoreError.split(result.fields._0).tag };
+	};
+	const required = (type, value) => {
+		const result = coreResult(type, value);
+		assert.equal(result.ok, true);
+		return result.value;
+	};
 	for (const bits of [0n, 1n, 2n, 3n, 4n, 1n << 63n, (1n << 63n) + 1n, 0x7fefffffffffffffn]) {
 		const finite = option("metrics_core_number_Finite", core.Finite.from_bits(bits));
 		const value = core.Finite.get(finite);
@@ -25,8 +36,14 @@ api.arena(() => {
 	for (const value of [NaN, Infinity, -Infinity]) {
 		assert.equal(option("metrics_core_number_Finite", core.Finite.new(value)), null);
 	}
-	const direct = option("metrics_core_scope_ScopeSelector", call(core.ScopeSelector.new, core.ScopeKind.make("Direct", {}), "a"));
+	assert.equal(option("metrics_core_hash_HashSeed", core.HashSeed.new(0n, 0n)), null);
+	const hashPair = () => {
+		const seed = option("metrics_core_hash_HashSeed", core.HashSeed.new(0x0123456789abcdefn, 0xfedcba9876543210n));
+		return call(core.SeededState.pair, core.SeededState.new(seed), "a", "bc");
+	};
+	assert.equal(hashPair(), hashPair());
 	const { NonNegativeFinite: magnitude, Grant, Scope, ScopeSelector, PrincipalRole, TimeRange, DataQuality } = core;
+	const direct = required("metrics_core_scope_ScopeSelector", call(ScopeSelector.new, core.ScopeKind.make("Direct", {}), "a"));
 	const fromNumber = x => option("metrics_core_number_NonNegativeFinite", magnitude.new(x));
 	const fromBits = x => option("metrics_core_number_NonNegativeFinite", magnitude.from_bits(x));
 	for (const x of [NaN, Infinity, -Infinity, -1, -Number.MIN_VALUE]) assert.equal(fromNumber(x), null);
@@ -35,20 +52,30 @@ api.arena(() => {
 	assert.equal(magnitude.bits(fromBits(1n << 63n)), 0n);
 	assert.equal(magnitude.bits(fromNumber(-0)), 0n);
 
-	const scope = path => option("metrics_core_scope_Scope", call(Scope.parse, path));
+	const scope = path => {
+		const result = coreResult("metrics_core_scope_Scope", call(Scope.parse, path));
+		return result.ok ? result.value : null;
+	};
 	for (const [path, overflow, expected] of [
 		["a/b\\/c", false, true], ["a/b/c", false, false], ["a", true, true], ["aa/b", false, false],
 	]) {
 		assert.equal(call(ScopeSelector.matches, direct, path, overflow), expected);
 		assert.equal(ScopeSelector.matches_scope(direct, scope(path), overflow), expected);
 	}
-	const grant = path => option("metrics_core_bindings_Grant", call(Grant.parse, path));
-	const selector = path => option("metrics_core_scope_ScopeSelector",
-		call(ScopeSelector.new, core.ScopeKind.make("Recursive", {}), path));
+	const grant = path => {
+		const result = coreResult("metrics_core_bindings_Grant", call(Grant.parse, path));
+		return result.ok ? result.value : null;
+	};
+	const selector = path => {
+		const result = coreResult("metrics_core_scope_ScopeSelector",
+			call(ScopeSelector.new, core.ScopeKind.make("Recursive", {}), path));
+		return result.ok ? result.value : null;
+	};
 	for (const path of ["", "*", ".metrics", ".metrics/a", "a/.metrics", "tenant/.metrics/q/evil"]) {
-		assert.equal(scope(path), null);
-		assert.equal(grant(path), null);
-		assert.equal(selector(path), null);
+		assert.equal(coreResult("metrics_core_scope_Scope", call(Scope.parse, path)).error, "Invalid");
+		assert.equal(coreResult("metrics_core_bindings_Grant", call(Grant.parse, path)).error, "Invalid");
+		assert.equal(coreResult("metrics_core_scope_ScopeSelector",
+			call(ScopeSelector.new, core.ScopeKind.make("Recursive", {}), path)).error, "Invalid");
 	}
 	const root = Grant.root();
 	assert.equal(Grant.allows_root_overflow(root), true);
@@ -135,8 +162,12 @@ api.arena(() => {
 
 const { metrics_core: core, types } = api;
 const present = (type, value) => {
-	const { tag, fields } = types[`Option_${type}`].split(value);
-	return tag === "Some" ? fields._0 : null;
+	if (type === "metrics_core_scope_Scope") {
+		const result = types[`Result_${type}_metrics_core_scope_CoreError`].split(value);
+		return result.tag === "Ok" ? result.fields._0 : null;
+	}
+	const result = types[`Option_${type}`].split(value);
+	return result.tag === "Some" ? result.fields._0 : null;
 };
 replay(api, "metrics_core", {
 	scope: (input) => {

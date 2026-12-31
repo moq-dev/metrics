@@ -5,7 +5,7 @@ mod Quantile ⦃this_target : ThisTarget⦄ where
 
 from native.Bits use two-pow-le-two-pow, two-pow-pos
 from native.Bool use eqb
-from Prim.Native.Nat use ℕ, suc, ◌%◌, ◌/◌, ◌^◌, ◌≤◌ as ◌≤ₙ◌, ◌<◌ as ◌<ₙ◌
+from Prim.Native.Nat use ℕ, zero, suc, ◌%◌, ◌/◌, ◌^◌, ◌≤◌ as ◌≤ₙ◌, ◌<◌ as ◌<ₙ◌
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Lemmas.Numbers.Elementary.Moves use exp2_mono, exp_moves, ln_2_bounds
 from Rattle.core.specs.Numbers.Elementary.Functions use exp2, ln_2
@@ -14,7 +14,7 @@ from Rattle.core.specs.Numbers.F64 use forget_nan_bits, from_bits
 from Rattle.core.specs.Numbers.Int use div_euclid, saturated
 from Rattle.metrics_core.types use number-Finite as Finite
 from Rattle.metrics_sketch.crate.needs use
-    exp-finite-returns-clause-accepts-goal, exp-impl-ExpHistogram-quantile-returns-goal,
+    exp-impl-ExpHistogram-quantile-returns-goal,
     exp-impl-ExpHistogram-quantile-returns-in_err-value-clause-answers-goal,
     mapping-bucket_value_at-returns-clause-accurate-goal
 from Rattle.metrics_sketch.crate.proofs.Accuracy use unit, ε
@@ -29,7 +29,7 @@ from Rattle.metrics_sketch.specs use at, clamp_extrema, estimate, Located, lower
 from Rattle.metrics_sketch.specs.Interpolation use clamped, interpolate, midpoint, two
 from Rattle.metrics_sketch.specs.Mapping use factor
 from Rattle.metrics_sketch.specs.Quantile use
-    Approximates, bounded, error, FiniteBounds, geometric, interpolated, largest_finite, real, smallest,
+    Approximates, bounded, error, geometric, interpolated, largest_finite, real, smallest,
     tolerance
 from Rattle.metrics_sketch.types use exp-Bounds as Bounds, exp-ExpHistogram, exp-Position, Negative, Positive, Zero
 from RattleFloats.Ieee use fin, Float, inf, lt, nan, neg as opposite
@@ -37,7 +37,9 @@ from RattleFloats.Proofs.FloatOps use lt_iff, neg_val
 use RattleFloats.Proofs.Real as Real
 from RattleFloats.Solve.Real use atom, follows, lin, multiple, of_≡, ◌&◌, ◌✕◌
 from RattleFloats.Value use IsFinite, val
-from RattleIeee.Float use canonicalize
+from RattleIeee.Round use odd
+from RattleIeee.Bits use of_fields
+from RattleIeee.Float use canonicalize, binary64
 from RattleIntegers.Integer use difference, ltb_ℤ, modulo, negsuc, pos, positive_part, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌≤ℤ◌
 from reals.Analysis.Exp use exp_nonneg
 from reals.Dedekind use ℝ
@@ -48,7 +50,7 @@ from reals.Field.RatField use rat-neg, ℚ_field
 use reals.Rational.Rat as Q
 from reals.Rational.Rat use ℚ, ◌//◌, ◌*◌ as ◌*ℚ◌, ◌≤◌ as ◌≤ℚ◌
 use reals.Rational.RatLaws as L
-from std.Bool use cond, false, true
+from std.Bool use Bool, cond, false, true
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use none, Option, some
 from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
@@ -402,10 +404,28 @@ lowered v b m t room B (V, near) =
         rw low (V, (lin (below.0 & near.0) (reify atom) unfold follows in tt, lin least (reify atom) unfold follows in tt))
     ]
 
-pub extrema : (v : Finite) (b : Option Bounds) (m t : ℝ) → 𝟘 ≤ m → FiniteBounds b → Approximates (real v) m t →
+finite_odd : (s : Bool) (q k : ℕ) → IsFinite (forget_nan_bits (odd 53 s q k 1074))
+finite_odd s zero k = tt
+finite_odd s (suc q) k = tt
+
+finite_fields : (sign : Bool) (exponent fraction : ℕ) → ¬ (exponent ≡ 2047) →
+    IsFinite (forget_nan_bits (of_fields binary64 sign exponent fraction))
+finite_fields sign zero zero _ = tt
+finite_fields sign zero (suc n) _ = tt
+finite_fields sign (suc x) n valid =
+    let ordinary : eqb (suc x) 2047 ≡ false = grind only valid in
+    rw ordinary (finite_odd sign _ x)
+
+finite_real : (v : Finite) → ¬ (v.bits / 2 ^ 52 % 2048 ≡ 2047) → IsFinite (real v)
+finite_real v valid = finite_fields _ (v.bits % 2 ^ 63 / 2 ^ 52) (v.bits % 2 ^ 52) (omega only valid)
+
+pub extrema : (v : Finite) (b : Option Bounds) (m t : ℝ) → 𝟘 ≤ m → ((x : Bounds) → b ≡ some x → ¬ (x.min.bits / 2 ^ 52 % 2048 ≡ 2047)) →
+    ((x : Bounds) → b ≡ some x → ¬ (x.max.bits / 2 ^ 52 % 2048 ≡ 2047)) → Approximates (real v) m t →
     Approximates (real (clamp_extrema v (lower b) (upper b))) m (bounded b t)
-extrema v none m t room B near = near
-extrema v (some b) m t room (L, H) near =
+extrema v none m t room _ _ near = near
+extrema v (some b) m t room low high near =
+    let L = finite_real b.min (low b refl) in
+    let H = finite_real b.max (high b refl) in
     lowered (cond (lt (real v) (real b.min)) b.min v) b.max m _ room H (raised v b.min m t room L near)
 
 error_nonneg : (t : ℝ) → 𝟘 ≤ t → 𝟘 ≤ error t
@@ -439,25 +459,8 @@ mapping-bucket_value_at-returns-clause-accurate known lo hi =
     let same : known.if-scale-ge0.value ≡ interpolate known.args.index known.args.scale known.args.fraction = grind auto in
     rw same (accurate known.args.index known.args.scale known.args.fraction (grind_qf only lo) hi)
 
--- A finite value has a finite pattern.
-finite_pattern : (bits : ℕ) → IsFinite (forget_nan_bits (from_bits bits)) → ¬ (bits / 2 ^ 52 % 2048 ≡ 2047)
-finite_pattern bits good special =
-    let field : bits % 2 ^ 63 / 2 ^ 52 ≡ 2047 = omega only special in
-    let digits : (eqb (bits % 2 ^ 52) 0 ≡ true) ⊎ (eqb (bits % 2 ^ 52) 0 ≡ false) = grind_qf in
-    elim digits [
-      | inl zero ↦ rw (field, zero) at good
-      | inr payload ↦ rw (field, payload) at good
-    ]
-
-pub exp-finite-returns-clause-accepts {𝓁} : exp-finite-returns-clause-accepts-goal {𝓁}
-exp-finite-returns-clause-accepts known good =
-    let bits = known.to_bits.result in
-    let v : Finite = record { field-0 = bits } in
-    let same : forget_nan_bits (from_bits bits) ≡ known.args.value = known.to_bits.ensures.value in
-    (v, known.from_bits.ensures.accepts v refl (finite_pattern bits (rw same good)))
-
 pub exp-impl-ExpHistogram-quantile-returns {𝓁} : exp-impl-ExpHistogram-quantile-returns-goal {𝓁}
-exp-impl-ExpHistogram-quantile-returns known out is finite_bounds =
+exp-impl-ExpHistogram-quantile-returns known out is =
     let h = known.args.self.now in
     let p = known.lookup.result in
     let place : Located h (queried known.args.quantile h.count_total) p = grind auto in
@@ -465,7 +468,7 @@ exp-impl-ExpHistogram-quantile-returns known out is finite_bounds =
     let same : real v ≡ selected_estimate h p = grind auto in
     let result : out ≡ clamp_extrema v (lower h.bounds) (upper h.bounds) = grind auto in
     let near = selected h p (grind auto) (grind auto) in
-    (p, place, rw result (extrema v h.bounds (margin h p) (estimate h p) (margin_nonneg h p) finite_bounds (rw same near)))
+    (p, place, rw result (extrema v h.bounds (margin h p) (estimate h p) (margin_nonneg h p) known.min-2.ensures.finite known.max.ensures.finite (rw same near)))
 
 pub exp-impl-ExpHistogram-quantile-returns-in_err-value-clause-answers {𝓁} : exp-impl-ExpHistogram-quantile-returns-in_err-value-clause-answers-goal {𝓁}
 exp-impl-ExpHistogram-quantile-returns-in_err-value-clause-answers known _ _ =
@@ -473,5 +476,5 @@ exp-impl-ExpHistogram-quantile-returns-in_err-value-clause-answers known _ _ =
     let p = known.lookup.result in
     let (good, _) = selected h p (grind auto) (grind auto) in
     let same : known.selected_estimate-estimate.result ≡ selected_estimate h p = grind auto in
-    let (value, some_value) = known.finite.ensures.accepts (rw same good) in
+    let (value, some_value) = known.new-2.ensures.accepts (rw same good) in
     absurd (grind only (some_value, known.ok_or-value.ensures.value, known.in_err-value.is))

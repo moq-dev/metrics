@@ -32,7 +32,7 @@ const labels = (pairs) => {
 	for (const [key, value] of pairs) ok(call(wire.Labels.insert, made, key, value));
 	return made;
 };
-const newRing = () => ok(ring.HotRing.new(ok(ring.Limits.new(ring.LimitsConfig.new(16_000_000n, 32, 16, 16))), ok(ring.HashSeed.new(1n, 2n)), clock(NOW)));
+const newRing = () => ok(ring.HotRing.new(ok(ring.Limits.new(ring.LimitsConfig.new(16_000_000n, 32, 16, 16))), ok(ring.new_seed(1n, 2n)), clock(NOW)));
 
 api.arena(() => {
 	const cases = readFileSync(new URL("../rattle/metrics_live/mir/cases.txt", import.meta.url), "utf8").trim().split("\n");
@@ -45,7 +45,7 @@ api.arena(() => {
 // A dashboard in a browser reads the same frames as one that is native.
 api.arena(() => {
 	const hot = newRing();
-	const engine = ok(own.Engine.new(hot, own.LiveConfig.new(), ok(ring.HashSeed.new(3n, 4n))));
+	const engine = ok(own.Engine.new(hot, own.LiveConfig.new(), ok(ring.new_seed(3n, 4n))));
 	const source = ring.Source.new(1n, core.Grant.root(), core.PrincipalRole.make("System", {}), labels([]));
 	const subscribe = (query) => call(own.subscribe_query, engine, hot, clock(NOW), query, core.Grant.root());
 	const rate = ok(subscribe("metrics('cdn/**', 'bytes') | rate(2s) | sum by (region)"));
@@ -94,9 +94,9 @@ api.arena(() => {
 // Prefix-scoped event drops make raw keyframes shed until the ring's event window ends.
 api.arena(() => {
 	const { fields } = ring.LimitsConfig.split(ring.LimitsConfig.new(16_000_000n, 8, 8, 1));
-	const hot = ok(ring.HotRing.new(ok(ring.Limits.new(ring.LimitsConfig.make({ ...fields, max_events: 8, max_events_per_scope: 8, window_ms: 1000n }))), ok(ring.HashSeed.new(21n, 22n)), clock(NOW)));
+	const hot = ok(ring.HotRing.new(ok(ring.Limits.new(ring.LimitsConfig.make({ ...fields, max_events: 8, max_events_per_scope: 8, window_ms: 1000n }))), ok(ring.new_seed(21n, 22n)), clock(NOW)));
 	const { fields: liveFields } = own.LiveConfig.split(own.LiveConfig.new());
-	const engine = ok(own.Engine.new(hot, own.LiveConfig.make({ ...liveFields, keyframe_every: 1 } ), ok(ring.HashSeed.new(23n, 24n))));
+	const engine = ok(own.Engine.new(hot, own.LiveConfig.make({ ...liveFields, keyframe_every: 1 } ), ok(ring.new_seed(23n, 24n))));
 	const source = ring.Source.new(1n, core.Grant.root(), core.PrincipalRole.make("System", {}), labels([]));
 	const batch = wire.Batch.new(ok(wire.RunId.new(1n)), 1n);
 	ok(wire.Batch.push_event(batch, ok(call(wire.Event.new, 1n, NOW, "a/x", "seen", labels([])))));

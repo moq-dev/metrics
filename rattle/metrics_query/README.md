@@ -55,7 +55,7 @@ Unseeded FNV-1a plan hashes are removed. Downstream view tables should key canon
 | Successful authorization preserves the original plan and grant. A scope match lies under both the granted prefix (if any) and the selector prefix. | **Proven** by the `Plan::authorize` and `AuthorizedPlan::matches_scope` postconditions and shared `metrics_core` contracts. |
 | Successful `canonical_round_trip` returns bytes identical to its input. | **Proven** by the postcondition in [canonical.rt](src/canonical.rt). |
 | Predicate semantics, normalization, authorization, exact bytes and track round trips agree across generated Rust and wasm32. | **Tested** in [Rust](../../tests/metrics_query.rs) and [Node](../../tests/metrics_query.mjs) using [shared vectors](../../tests/metrics_query_vectors.txt). |
-| Without memory, every parser, decoder and encoder gives an error and leaks nothing. That error is `Allocation`, but for the copy of the scope, which gives `Invalid` ([#63](https://github.com/moq-dev/metrics/issues/63)). | **Tested** by refusing each allocation in turn in [Rust](../../tests/metrics_query.rs). |
+| Without memory, every parser, decoder and encoder gives `QueryError::Allocation` and leaks nothing. Malformed input remains `QueryError::Invalid`, while refused allocations remain `QueryError::Allocation`. | **Tested** by refusing each allocation in turn in [Rust](../../tests/metrics_query.rs). |
 | Mutated plans, tracks and queries fail or round-trip, with the same bytes or error in Rust and wasm32. | **Tested** by seeded mutations in [Rust](../../tests/metrics_query.rs), whose answers [Node](../../tests/metrics_query.mjs) repeats. |
 <!-- /proven -->
 

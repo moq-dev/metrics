@@ -15,15 +15,13 @@ function query(api) {
 		throw new Error(own.QueryError.split(fields._0).tag);
 	};
 	const grant = (text) => {
-		const option = own.Grant.parse(lend(text));
-		const { tag, fields } = types.Option_metrics_query_cases_Grant.split(option);
-		assert.equal(tag, "Some");
+		const { tag, fields } = types.Result_metrics_query_cases_Grant_metrics_core_scope_CoreError.split(own.Grant.parse(lend(text)));
+		assert.equal(tag, "Ok");
 		return fields._0;
 	};
 	const scope = (text) => {
-		const option = api.metrics_core.Scope.parse(lend(text));
-		const { tag, fields } = types.Option_metrics_core_scope_Scope.split(option);
-		assert.equal(tag, "Some");
+		const { tag, fields } = types.Result_metrics_core_scope_Scope_metrics_core_scope_CoreError.split(api.metrics_core.Scope.parse(lend(text)));
+		assert.equal(tag, "Ok");
 		return fields._0;
 	};
 	const parse = (text) => result("metrics_query_ast_Plan", own.parse(lend(text)));

@@ -3,18 +3,17 @@ from RattleGenerated.Prelude use List, [], length, ℕ, ◌+◌, ◌*◌, ◌%�
 from Prim.Native.Nat use bit_xor, suc, zero
 from native.List use drop, take
 from Rattle.core.specs.Numbers.Bits use of_little_endian, rotate_left
-use Rattle.metrics_ring.types as types
-from Rattle.metrics_ring.types use sip-Sip
+from Rattle.metrics_core.types use hash-SeededHasher as Sip, hash-SeededState as State
 
 abbrev pub add : ℕ → ℕ → ℕ
 add a b = (a + b) % 2 ^ 64
 
-abbrev pub start : ℕ → ℕ → sip-Sip
+abbrev pub start : ℕ → ℕ → Sip
 start key0 key1 = record {
   v0 = bit_xor key0 8317987319222330741; v1 = bit_xor key1 7237128888997146477;
   v2 = bit_xor key0 7816392313619706465; v3 = bit_xor key1 8387220255154660723; words = 0 }
 
-abbrev pub stir : sip-Sip → sip-Sip
+abbrev pub stir : Sip → Sip
 stir old =
   let v0 = add old.v0 old.v1 in
   let v2 = add old.v2 old.v3 in
@@ -24,7 +23,7 @@ stir old =
   let v0' = add (rotate_left 64 v0 32) v3 in
   record { v0 = v0'; v1 = bit_xor (rotate_left 64 v1 17) v2'; v2 = rotate_left 64 v2' 32; v3 = bit_xor (rotate_left 64 v3 21) v0'; words = old.words }
 
-unfoldable pub word : ℕ → sip-Sip → sip-Sip
+unfoldable pub word : ℕ → Sip → Sip
 word it old =
   let mixed = stir (record old { v3 = bit_xor old.v3 it }) in
   record mixed { v0 = bit_xor mixed.v0 it; words = add old.words 1 }
@@ -34,20 +33,41 @@ abbrev pub tail : List ℕ → ℕ → ℕ
 tail [] last = last
 tail (byte ∷ rest) last = tail rest (add (last * 256 % 2 ^ 64) byte)
 
-abbrev pub ends : List ℕ → sip-Sip → sip-Sip
+abbrev pub ends : List ℕ → Sip → Sip
 ends [] old = old
 ends (byte ∷ rest) old = word (tail (byte ∷ rest) 0) old
 
 -- That many words of eight bytes, and one of the others.
-abbrev pub chunks : ℕ → List ℕ → sip-Sip → sip-Sip
+abbrev pub chunks : ℕ → List ℕ → Sip → Sip
 chunks zero list old = ends list old
 chunks (suc count) list old = chunks count (drop 8 list) (word (of_little_endian (take 8 list)) old)
 
-abbrev pub bytes : List ℕ → sip-Sip → sip-Sip
+abbrev pub bytes : List ℕ → Sip → Sip
 bytes list old = chunks (length list / 8) list (word (length list) old)
 
-unfoldable pub finish : sip-Sip → ℕ
+unfoldable pub finish : Sip → ℕ
 finish old =
   let last = word (old.words * 576460752303423488 % 2 ^ 64) old in
   let end = stir (stir (stir (record last { v2 = bit_xor last.v2 255 }))) in
   bit_xor (bit_xor (bit_xor end.v0 end.v1) end.v2) end.v3
+
+abbrev pub domain : ℕ → State → Sip
+domain it state = word it (start state.seed.key0 state.seed.key1)
+
+abbrev pub pair : State → List ℕ → List ℕ → ℕ
+pair state key value = finish (bytes value (bytes key (domain 4 state)))
+
+abbrev pub prefix : State → ℕ → List ℕ → ℕ
+prefix state parent segment = finish (bytes segment (word parent (domain 3 state)))
+
+abbrev pub emitter : State → ℕ → ℕ
+emitter state id = finish (word id (domain 6 state))
+
+abbrev pub symbol : State → List ℕ → ℕ
+symbol state text = finish (bytes text (domain 7 state))
+
+abbrev pub keyed_bytes : State → List ℕ → ℕ
+keyed_bytes state value = finish (bytes value (domain 10 state))
+
+abbrev pub epoch : State → ℕ → ℕ × ℕ
+epoch state initial = (finish (word initial (domain 8 state)), finish (word initial (domain 9 state)))

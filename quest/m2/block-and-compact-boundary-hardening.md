@@ -4,7 +4,7 @@
 
 Close the boundary-type and proof-policy gaps left by `metrics_block` (PR `#54`) and `metrics_compact` (PR `#60`) before `rattle/metrics_store` locks onto their APIs and on-disk format: enforce `metrics_core::{Scope, ScopeSelector, TimeRange, valid_text}` (with explicit root overflow support) and non-zero `run` IDs across builders, footers, selectors, and retention policies, support `ScopeSelector::Direct` and `ScopeSelector::Overflow` in both `Index::select` and `Index::select_events`, delete duplicated text validation (`wire.rt::is_clean`), and replace all 14 module-wide `fallible_allocations` overrides in each crate (28 total) with function-level fail-closed `("", no_more)` policies.
 
-Non-goals: changing columnar compression algorithms or CRC-32C/SHA-256 digests, duplicating the `metrics_core::varint` migration already owned by `/quest/m1/core-contracts-and-seeded-hash.md`, or implementing disk/S3 I/O (`/quest/m2/object-store-cold-tier.md`).
+Non-goals: changing columnar compression algorithms or CRC-32C/SHA-256 digests, duplicating the completed `metrics_core::varint` migration, or implementing disk/S3 I/O (`/quest/m2/object-store-cold-tier.md`).
 
 ## Plan
 
@@ -26,10 +26,6 @@ Decided 2026-12-30 (maintainer, `/quest-plan`):
 - **Verification:**
   - Update `rattle/metrics_block/README.md` and `rattle/metrics_compact/README.md` (`<!-- proven -->` tables and format docs), add Rust + wasm32 contract tests covering root overflow round-trips and `selector == None` scans, empty-scope rejection on `Exact` series and events, invalid scopes (`"a/.metrics"`, `"a/"`, `"a\\"`), `run == 0`, `ScopeSelector::{Exact, Direct, Recursive, Overflow}` (including escaped slashes `a\/b`) on both `select` and `select_events`, `TimeRange`, redundant empty-merge `Ok(None)`, and allocation-refusal sweeps via `tests/common/`.
   - Regenerate and publish MIR (`quest gate snek prove --write --affected metrics_block metrics_compact`, `quest gate snek upload`) and pass `nix develop --command just ci --all`.
-
-## Required
-
-- [Close metrics_core contract gaps, type CoreError, and share seeded SipHash-1-3](/quest/m1/core-contracts-and-seeded-hash.md) - supplies typed `CoreError`, `ScopeSelector::from_scope`, `Finite` `ghost valid`, and shared proven `metrics_core::varint`
 
 ## Related
 

@@ -2,4 +2,4 @@
 
 ## Goal
 
-Deliver the end-user and operator surfaces that let applications, browsers, `moq-relay`, and infrastructure deployments adopt `moq-dev/metrics` directly — retiring `moq-stats`, custom dashboard aggregators, and VictoriaMetrics/Grafana stacks — alongside deep non-blocking theorem closures (the completed `metrics_sketch` real-analysis bounds and `metrics_ring` conservation proofs).
+Deliver the end-user and operator surfaces that let applications, browsers, `moq-relay`, and infrastructure deployments adopt `moq-dev/metrics` directly — retiring `moq-stats`, custom dashboard aggregators, and VictoriaMetrics/Grafana stacks — alongside OTLP edge polish and non-blocking Tier-B theorem closures (completed `metrics_sketch` real-analysis bounds, `metrics_ring` conservation proofs, and post-integration `metrics_store` PCM reader-lease proofs).

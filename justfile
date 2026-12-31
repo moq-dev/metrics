@@ -32,23 +32,21 @@ test-crate crate test_base mode="":
     snek fetch "$crate"
     snek rs emit "$crate" --out "$out/rs"
     rustc --edition=2024 --crate-type=lib --crate-name "$crate" "$out/rs/lib.rs" --out-dir "$out/rs"
+    # Crates whose own encoders or decoders the suite holds this one against.
+    case "$crate" in
+        metrics_ring) others=(metrics_otlp) ;;
+        metrics_promql) others=(metrics_otlp metrics_ring) ;;
+        metrics_store) others=(metrics_wire metrics_block) ;;
+        *) others=() ;;
+    esac
     extra_externs=()
-    if [[ "$crate" == metrics_ring ]]; then
-        dep_out="$out/deps/metrics_otlp"
-        snek fetch metrics_otlp
-        snek rs emit metrics_otlp --out "$dep_out/rs"
-        rustc --edition=2024 --crate-type=lib --crate-name metrics_otlp "$dep_out/rs/lib.rs" --out-dir "$dep_out/rs"
-        extra_externs+=(--extern "metrics_otlp=$dep_out/rs/libmetrics_otlp.rlib")
-    fi
-    if [[ "$crate" == metrics_promql ]]; then
-        for dependency in metrics_otlp metrics_ring; do
-            dep_out="$out/deps/$dependency"
-            snek fetch "$dependency"
-            snek rs emit "$dependency" --out "$dep_out/rs"
-            rustc --edition=2024 --crate-type=lib --crate-name "$dependency" "$dep_out/rs/lib.rs" --out-dir "$dep_out/rs"
-            extra_externs+=(--extern "$dependency=$dep_out/rs/lib$dependency.rlib")
-        done
-    fi
+    for dependency in "${others[@]}"; do
+        dep_out="$out/deps/$dependency"
+        snek fetch "$dependency"
+        snek rs emit "$dependency" --out "$dep_out/rs"
+        rustc --edition=2024 --crate-type=lib --crate-name "$dependency" "$dep_out/rs/lib.rs" --out-dir "$dep_out/rs"
+        extra_externs+=(--extern "$dependency=$dep_out/rs/lib$dependency.rlib")
+    done
     rustc --edition=2024 --test "tests/$base.rs" --extern "$crate=$out/rs/lib$crate.rlib" "${extra_externs[@]}" -o "$out/rs/test"
     rm -f "$out/parity.bin"
     "$out/rs/test"

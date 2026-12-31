@@ -1,0 +1,236 @@
+//! What one seal of the ring stores, from drafts of blocks up to the one file that makes all of it count at once.
+
+use metrics_block::{BlockBuilder, CursorSpan, Draft, Event, Label, Latest, OverflowClass, Series};
+use metrics_compact::{RawSample, Samples};
+use metrics_core::{DataQuality, Scope};
+use metrics_ring::{HotRing, PointKind, PointValue, PrefixKey, SealToken, SeriesClass, SeriesKey};
+use metrics_wire::{CounterValue, GaugeValue};
+use crate::codec::{Fields, copy_bytes, copy_text, frame, of_block, put_bytes, put_len, put_u64, unframe_whole};
+use crate::error::StoreError;
+use crate::history::live_anchor;
+use crate::press::Press;
+use crate::staged::{Layout, Times, block_kind, copy_scope, is_storable, of_compact};
+
+/// What the ring has that isn't stored yet, which has to be something.
+#[derive(Copy, Clone, Drop)]
+pub(crate) struct Sealing<'a> {
+    pub(crate) ring: &'a HotRing,
+    pub(crate) token: SealToken,
+    /// When the ring was last sealed. Marks from before that are stored.
+    pub(crate) since_ms: u64,
+    /// Whether the ring gave up samples before they were stored.
+    pub(crate) has_lost: bool,
+    pub(crate) now_ms: u64,
+    pub(crate) layout: Layout,
+}
+
+/// The contents of a block while they are collected.
+#[derive(Drop)]
+struct Parts { series: Vec<Series>, events: Vec<Event>, marks: Vec<(Option<Scope>, DataQuality)>, times: Times }
+
+impl<'a> Sealing<'a> {
+    /// The block of a prefix and all below it, or of just the root. Nothing if nothing new is there.
+    pub(crate) fn draft(&self, prefix: PrefixKey, is_whole: bool) -> Result<Option<Draft>, StoreError> {
+        let mut parts = Parts { series: Vec::new(), events: Vec::new(), marks: Vec::new(), times: Times::new() };
+        let mut waiting = Vec::new();
+        waiting.try_push(prefix).map_err(|_| StoreError::Allocation)?;
+        for _ in 0..self.ring.prefix_count() {
+            let Some(at) = waiting.pop() else { break; };
+            self.collect(at, &mut parts)?;
+            if !is_whole { break; }
+            let mut child = self.ring.first_child(at);
+            for _ in 0..self.ring.prefix_count() {
+                let Some(key) = child else { break; };
+                waiting.try_push(key).map_err(|_| StoreError::Allocation)?;
+                child = self.ring.next_sibling(key);
+            }
+        }
+        if self.has_lost {
+            parts.times.add(self.now_ms);
+            parts.marks.try_push((self.scope(prefix)?, DataQuality::LATE_OR_LAGGED)).map_err(|_| StoreError::Allocation)?;
+        }
+        if !parts.times.has_any() { return Ok(None); }
+        let mut meta = self.layout.meta(&parts.times)?;
+        let span = CursorSpan { ring_epoch: self.ring.ring_epoch(), min_cursor: self.ring.flushed_cursor().saturating_add(1), max_cursor: self.token.cursor() };
+        meta.cursor_spans.try_push(span).map_err(|_| StoreError::Allocation)?;
+        let Parts { series, events, marks, .. } = parts;
+        let mut builder = BlockBuilder::new(meta, self.layout.page_items);
+        for item in series { builder.push_series(item).map_err(of_block)?; }
+        for item in events { builder.push_event(item).map_err(of_block)?; }
+        for (scope, quality) in marks { builder.push_quality(scope, quality).map_err(of_block)?; }
+        Ok(Some(builder.build().map_err(of_block)?))
+    }
+
+    /// The scope of a prefix. The root has none.
+    pub(crate) fn scope(&self, prefix: PrefixKey) -> Result<Option<Scope>, StoreError> {
+        let text = self.ring.prefix_scope(prefix).unwrap_or("");
+        if text.is_empty() { return Ok(None); }
+        Ok(Some(Scope::from_string(copy_text(text)?).ok_or(StoreError::Corrupt)?))
+    }
+
+    /// Takes what is at one prefix, and not below it.
+    fn collect(&self, prefix: PrefixKey, parts: &mut Parts) -> Result<(), StoreError> {
+        self.collect_marks(prefix, parts)?;
+        for first in [self.ring.first_series(prefix), self.ring.first_overflow(prefix)] {
+            let mut at = first;
+            for _ in 0..self.ring.series_count() {
+                let Some(key) = at else { break; };
+                self.collect_series(prefix, key, parts)?;
+                at = self.ring.next_in_prefix(key);
+            }
+        }
+        let mut at = self.ring.first_event(prefix);
+        for _ in 0..self.ring.event_count() {
+            let Some(key) = at else { break; };
+            if self.is_fresh(self.ring.event_cursor(key).unwrap_or(0)) { self.collect_event(key, parts)?; }
+            at = self.ring.next_event(key);
+        }
+        Ok(())
+    }
+
+    fn is_fresh(&self, cursor: u64) -> bool { cursor > self.ring.flushed_cursor() && cursor <= self.token.cursor() }
+
+    fn collect_marks(&self, prefix: PrefixKey, parts: &mut Parts) -> Result<(), StoreError> {
+        let kinds = [
+            (self.ring.last_overflow_ms(prefix), DataQuality::OVERFLOW_FOLDED),
+            (self.ring.last_cardinality_drop_ms(prefix), DataQuality::CARDINALITY_SHED),
+            (self.ring.last_event_drop_ms(prefix), DataQuality::LATE_OR_LAGGED),
+        ];
+        for (at, quality) in kinds {
+            let Some(at) = at else { continue; };
+            if at < self.since_ms { continue; }
+            parts.times.add(at);
+            parts.marks.try_push((self.scope(prefix)?, quality)).map_err(|_| StoreError::Allocation)?;
+        }
+        Ok(())
+    }
+
+    fn collect_series(&self, prefix: PrefixKey, key: SeriesKey, parts: &mut Parts) -> Result<(), StoreError> {
+        let Some(first) = self.ring.first_after(key, self.ring.flushed_cursor()) else { return Ok(()); };
+        let Some(series) = self.ring.series(key) else { return Ok(()); };
+        let mut samples = Samples::new(block_kind(series.kind));
+        let mut is_exact = true;
+        for at in first as usize..series.points.len() {
+            let Some(point) = series.points.get(at) else { break; };
+            if point.cursor > self.token.cursor() { break; }
+            parts.times.add(point.timestamp_ms);
+            let sample = match point.value {
+                PointValue::EndOfSeries => { samples.end(point.timestamp_ms).map_err(of_compact)?; continue; }
+                PointValue::Counter(CounterValue::Integer(value)) => RawSample::Integer(value),
+                PointValue::Counter(CounterValue::Float(value)) => RawSample::Float(value),
+                PointValue::Gauge(GaugeValue::Integer(value)) => RawSample::Signed(value),
+                PointValue::Gauge(GaugeValue::Float(value)) => RawSample::Real(value),
+                PointValue::Histogram => match series.histograms.get(at) {
+                    Some(Some(value)) => RawSample::Histogram(metrics_ring::adapter::copy(value).map_err(of_sketch)?),
+                    _ => { is_exact = false; continue; }
+                },
+            };
+            if !is_storable(&sample) { is_exact = false; continue; }
+            let resets = if point.kind == PointKind::Reset { 1 } else { 0 };
+            samples.push(point.timestamp_ms, point.start_ms, resets, sample).map_err(of_compact)?;
+        }
+        let latest: Option<Latest> = if series.kind.is_cumulative() {
+            match live_anchor(self.ring, key)? { Some(anchor) => Some(anchor.latest()?), None => None }
+        } else { None };
+        let (chunk, fits) = samples.chunk(latest).map_err(of_compact)?;
+        if !is_exact || !fits { parts.marks.try_push((self.scope(prefix)?, DataQuality::LATE_OR_LAGGED)).map_err(|_| StoreError::Allocation)?; }
+        let Some(chunk) = chunk else { return Ok(()); };
+        let class = match series.class {
+            SeriesClass::Exact => OverflowClass::Exact,
+            SeriesClass::Overflow(metrics_ring::OverflowClass::Detail) => OverflowClass::OverflowDetail,
+            SeriesClass::Overflow(metrics_ring::OverflowClass::CatchAll) => OverflowClass::OverflowCatchAll,
+        };
+        let mut labels = Vec::new();
+        for at in 0..self.ring.series_label_count(key).unwrap_or(0) {
+            let is_folded = self.ring.series_label_folded(key, at).unwrap_or(false);
+            let name = copy_text(self.ring.series_label_key(key, at).ok_or(StoreError::Corrupt)?)?;
+            let value = copy_text(self.ring.series_label_value(key, at).unwrap_or(""))?;
+            labels.try_push(Label { key: name, value, is_folded }).map_err(|_| StoreError::Allocation)?;
+        }
+        let metric = copy_text(self.ring.series_name(key).ok_or(StoreError::Corrupt)?)?;
+        parts.series.try_push(Series { scope: self.scope(prefix)?, class, metric, labels, chunk }).map_err(|_| StoreError::Allocation)
+    }
+
+    fn collect_event(&self, key: metrics_ring::EventKey, parts: &mut Parts) -> Result<(), StoreError> {
+        let Some(event) = self.ring.event(key) else { return Ok(()); };
+        let (Some(emitter), Some(run)) = (self.ring.event_emitter_id(key), self.ring.event_run_id(key)) else { return Ok(()); };
+        let mut labels = Vec::new();
+        for label in event.labels().pairs() {
+            labels.try_push(Label { key: copy_text(label.key())?, value: copy_text(label.value())?, is_folded: false }).map_err(|_| StoreError::Allocation)?;
+        }
+        let mut fields = Vec::new();
+        for field in event.fields() { fields.try_push((copy_text(field.key())?, copy_text(field.value())?)).map_err(|_| StoreError::Allocation)?; }
+        parts.times.add(event.timestamp_ms());
+        parts.events.try_push(Event {
+            scope: copy_scope(event.scope())?, kind: copy_text(event.kind())?, ts_ms: event.timestamp_ms(), emitter, run, seq: event.seq(), labels, fields,
+        }).map_err(|_| StoreError::Allocation)
+    }
+}
+
+fn of_sketch(error: metrics_sketch::SketchError) -> StoreError { if error == metrics_sketch::SketchError::Allocation { StoreError::Allocation } else { StoreError::Corrupt } }
+
+/// One seal on its way to storage. It has one token, and once its blocks are sealed their bytes never change, however
+/// often the rest is tried.
+#[derive(Drop)]
+pub(crate) struct Flush {
+    pub(crate) sequence: u64,
+    pub(crate) token: SealToken,
+    /// The last record of the log that is in it.
+    pub(crate) covers: u64,
+    pub(crate) checkpoint: Vec<u8>,
+    pub(crate) sealed_ms: u64,
+    pub(crate) press: Press,
+    file: Vec<u8>,
+}
+
+impl Flush {
+    pub(crate) fn new(sequence: u64, token: SealToken, covers: u64, sealed_ms: u64) -> Flush {
+        Flush { sequence, token, covers, checkpoint: Vec::new(), sealed_ms, press: Press::new(), file: Vec::new() }
+    }
+
+    /// Makes the file that has all of the seal, once every page is compressed. It is made once.
+    pub(crate) fn close(&mut self) -> Result<(), StoreError> {
+        if !self.press.is_done() { return Err(StoreError::Invalid); }
+        if !self.file.is_empty() { return Ok(()); }
+        let mut out = Vec::new();
+        put_u64(&mut out, self.sequence)?;
+        put_u64(&mut out, self.sealed_ms)?;
+        put_bytes(&mut out, &self.checkpoint)?;
+        put_len(&mut out, self.press.blocks().len())?;
+        for block in self.press.blocks() { put_bytes(&mut out, block.key().as_bytes())?; put_bytes(&mut out, block.bytes())?; }
+        self.file = frame(&out)?;
+        Ok(())
+    }
+
+    /// Nothing before `close`.
+    pub(crate) fn file(&self) -> &[u8] { &self.file }
+}
+
+/// A flush as it was read back from its file.
+#[derive(Drop)]
+pub struct FlushFile { sequence: u64, sealed_ms: u64, checkpoint: Vec<u8>, blocks: Vec<(String, Vec<u8>)> }
+
+impl FlushFile {
+    pub fn decode(bytes: &[u8]) -> Result<FlushFile, StoreError> {
+        let mut fields = Fields::new(unframe_whole(bytes)?);
+        let sequence = fields.u64()?;
+        let sealed_ms = fields.u64()?;
+        let checkpoint = copy_bytes(fields.bytes()?)?;
+        let mut blocks = Vec::new();
+        for _ in 0..fields.u32()? {
+            let key = copy_text(fields.text()?)?;
+            let block = fields.bytes()?;
+            if !key.as_str().ends_with(".blk") { return Err(StoreError::Corrupt); }
+            blocks.try_push((key, copy_bytes(block)?)).map_err(|_| StoreError::Allocation)?;
+        }
+        fields.finish()?;
+        Ok(FlushFile { sequence, sealed_ms, checkpoint, blocks })
+    }
+
+    pub fn sequence(&self) -> u64 { self.sequence }
+    pub fn sealed_ms(&self) -> u64 { self.sealed_ms }
+    pub fn checkpoint(&self) -> &[u8] { &self.checkpoint }
+    pub fn block_count(&self) -> usize { self.blocks.len() }
+    pub fn key(&self, block: usize) -> Option<&str> { Some(self.blocks.get(block)?.0.as_str()) }
+    pub fn block(&self, block: usize) -> Option<&[u8]> { Some(self.blocks.get(block)?.1.as_slice()) }
+}

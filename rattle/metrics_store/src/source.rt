@@ -1,0 +1,204 @@
+//! Who sent a frame, and what tells the series and tenants of its samples from others.
+
+use metrics_block::BlockHash;
+use metrics_core::{Grant, PrincipalRole, Scope};
+use metrics_ring::{Source, StreamKind};
+use metrics_ring::identity::Stamped;
+use metrics_wire::{Batch, WireError};
+use metrics_wire::model::{Label, Labels};
+use crate::codec::{Fields, copy_bytes, copy_text, of_block, put_bytes, put_len, put_u128, put_u64, put_u8};
+use crate::error::StoreError;
+
+pub(crate) fn of_wire(error: WireError) -> StoreError {
+    match error { WireError::Allocation => StoreError::Allocation, WireError::Limit => StoreError::Limit, _ => StoreError::Corrupt }
+}
+
+/// The authenticated identity that a durable envelope carries. Its metadata comes from the transport, never from the
+/// peer's batch.
+#[derive(Drop)]
+pub struct FrameSource { emitter_id: u64, grant: Grant, role: PrincipalRole, metadata: Labels }
+
+impl FrameSource {
+    pub fn new(emitter_id: u64, grant: Grant, role: PrincipalRole, metadata: Labels) -> FrameSource { FrameSource { emitter_id, grant, role, metadata } }
+
+    pub fn emitter_id(&self) -> u64 { self.emitter_id }
+
+    /// Whether it may write all of a batch.
+    pub fn allows(&self, batch: &Batch) -> bool {
+        for group in batch.groups() { if !self.may_write(group.scope(), group.name()) { return false; } }
+        for event in batch.events() { if !self.may_write(event.scope(), event.kind()) { return false; } }
+        true
+    }
+
+    fn may_write(&self, scope: &Scope, name: &str) -> bool { self.grant.allows(scope) && self.role.allows_write(scope, name) }
+
+    /// A peer's labels under those that were verified for it.
+    pub(crate) fn stamp<'a>(&'a self, labels: &'a Labels) -> Stamped<'a> { Stamped { peer: labels.pairs(), verified: self.metadata.pairs() } }
+
+    pub(crate) fn into_ring_source(self) -> Source { Source::new(self.emitter_id, self.grant, self.role, self.metadata) }
+
+    pub fn encode(&self) -> Result<Vec<u8>, StoreError> {
+        let mut out = Vec::new();
+        put_u64(&mut out, self.emitter_id)?;
+        match &self.grant {
+            Grant::Root => put_u8(&mut out, 0)?,
+            Grant::Prefix(scope) => { put_u8(&mut out, 1)?; put_bytes(&mut out, scope.as_str().as_bytes())?; }
+        }
+        put_u8(&mut out, match self.role { PrincipalRole::Tenant => 0, PrincipalRole::Relay => 1, PrincipalRole::System => 2 })?;
+        put_len(&mut out, self.metadata.pairs().len())?;
+        for pair in self.metadata.pairs() {
+            put_bytes(&mut out, pair.key().as_bytes())?;
+            put_bytes(&mut out, pair.value().as_bytes())?;
+        }
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<FrameSource, StoreError> {
+        let mut fields = Fields::new(bytes);
+        let emitter_id = fields.u64()?;
+        let grant = if fields.flag()? { Grant::parse(fields.text()?).map_err(|_| StoreError::Invalid)? } else { Grant::root() };
+        let role = match fields.u8()? { 0 => PrincipalRole::Tenant, 1 => PrincipalRole::Relay, 2 => PrincipalRole::System, _ => return Err(StoreError::Corrupt) };
+        let mut labels = Vec::new();
+        for _ in 0..fields.u32()? {
+            let key = fields.text()?;
+            let value = fields.text()?;
+            labels.try_push(Label::new_internal(key, value).map_err(of_wire)?).map_err(|_| StoreError::Allocation)?;
+        }
+        fields.finish()?;
+        Ok(FrameSource { emitter_id, grant, role, metadata: Labels::new_internal(labels).map_err(of_wire)? })
+    }
+}
+
+fn kind_tag(kind: StreamKind) -> u8 {
+    match kind {
+        StreamKind::DeltaInteger => 0,
+        StreamKind::DeltaFloat => 1,
+        StreamKind::DeltaHistogram => 2,
+        StreamKind::CumulativeInteger => 3,
+        StreamKind::CumulativeFloat => 4,
+        StreamKind::CumulativeHistogram => 5,
+        StreamKind::GaugeInteger => 6,
+        StreamKind::GaugeFloat => 7,
+    }
+}
+
+/// Names one stream by a digest of its kind, scope, name and labels, whether or not the ring still has it.
+pub(crate) fn series_id(kind: StreamKind, scope: &str, name: &str, labels: Stamped<'_>) -> Result<BlockHash, StoreError> {
+    let mut text = Vec::new();
+    put_u8(&mut text, kind_tag(kind))?;
+    put_bytes(&mut text, scope.as_bytes())?;
+    put_bytes(&mut text, name.as_bytes())?;
+    let mut rest = labels;
+    for _ in 0..labels.bound() {
+        let Some((label, after)) = rest.next() else { break; };
+        put_bytes(&mut text, label.key().as_bytes())?;
+        put_bytes(&mut text, label.value().as_bytes())?;
+        rest = after;
+    }
+    BlockHash::of(&text).map_err(of_block)
+}
+
+/// The digest of a whole batch's identity, which is the same however the batch is split.
+pub(crate) fn import_digest(emitter_id: u64, run_id: u128, batch_id: u64) -> Result<BlockHash, StoreError> {
+    let mut text = Vec::new();
+    put_u64(&mut text, emitter_id)?;
+    put_u128(&mut text, run_id)?;
+    put_u64(&mut text, batch_id)?;
+    BlockHash::of(&text).map_err(of_block)
+}
+
+/// The first segment of a scope, which owns everything below it.
+pub(crate) fn tenant_of(scope: &str) -> &str {
+    let mut is_escaped = false;
+    for (at, byte) in scope.as_bytes().iter().enumerate() {
+        if is_escaped { is_escaped = false; }
+        else if *byte == b'\\' { is_escaped = true; }
+        else if *byte == b'/' { return scope.get(..at).unwrap_or(scope); }
+    }
+    scope
+}
+
+/// Frames that one source sent together, as one record of the log. All of them count, or none. An error while it is put
+/// together leaves it unfit for use.
+#[derive(Drop)]
+pub struct Envelope {
+    source_bytes: Vec<u8>,
+    pub(crate) source: FrameSource,
+    pub(crate) ring_source: Source,
+    pub(crate) frames: Vec<Vec<u8>>,
+    /// What each of the frames has.
+    pub(crate) batches: Vec<Batch>,
+    /// The digest of an HTTP request, and until when a repeat of it is told apart.
+    pub(crate) request: Option<(u128, u64)>,
+}
+
+const MAX_FRAMES: usize = 1024;
+
+impl Envelope {
+    pub fn new(source: &[u8]) -> Result<Envelope, StoreError> {
+        Ok(Envelope {
+            source_bytes: copy_bytes(source)?,
+            source: FrameSource::decode(source)?,
+            ring_source: FrameSource::decode(source)?.into_ring_source(),
+            frames: Vec::new(),
+            batches: Vec::new(),
+            request: None,
+        })
+    }
+
+    /// Decodes a frame, and refuses one that names a batch twice.
+    pub fn push_frame(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
+        if self.frames.len() >= MAX_FRAMES { return Err(StoreError::Limit); }
+        let batch = Batch::decode(bytes).map_err(of_wire)?;
+        for known in &self.batches {
+            if known.run_id() == batch.run_id() && known.batch_id() == batch.batch_id() { return Err(StoreError::Invalid); }
+        }
+        let bytes = copy_bytes(bytes)?;
+        self.batches.try_reserve(1).map_err(|_| StoreError::Allocation)?;
+        self.frames.try_push(bytes).map_err(|_| StoreError::Allocation)?;
+        self.batches.try_push(batch).map_err(|_| StoreError::Allocation)
+    }
+
+    pub fn set_request(&mut self, digest: u128, expires_ms: u64) { self.request = Some((digest, expires_ms)); }
+
+    pub(crate) fn encode(&self, sequence: u64, taken_ms: u64) -> Result<Vec<u8>, StoreError> {
+        let mut out = Vec::new();
+        put_u64(&mut out, sequence)?;
+        put_u64(&mut out, taken_ms)?;
+        put_bytes(&mut out, &self.source_bytes)?;
+        match self.request {
+            None => put_u8(&mut out, 0)?,
+            Some((digest, expires_ms)) => { put_u8(&mut out, 1)?; put_u128(&mut out, digest)?; put_u64(&mut out, expires_ms)?; }
+        }
+        put_len(&mut out, self.frames.len())?;
+        for frame in &self.frames { put_bytes(&mut out, frame)?; }
+        Ok(out)
+    }
+
+    /// The sequence number of a record, when it was taken, and what it carries.
+    pub(crate) fn decode(payload: &[u8]) -> Result<(u64, u64, Envelope), StoreError> {
+        let mut fields = Fields::new(payload);
+        let sequence = fields.u64()?;
+        let taken_ms = fields.u64()?;
+        let mut envelope = Envelope::new(fields.bytes()?)?;
+        if fields.flag()? {
+            let digest = fields.u128()?;
+            envelope.set_request(digest, fields.u64()?);
+        }
+        for _ in 0..fields.u32()? { envelope.push_frame(fields.bytes()?)?; }
+        fields.finish()?;
+        Ok((sequence, taken_ms, envelope))
+    }
+}
+
+/// The labels of a series as a block has them.
+pub(crate) fn block_labels(labels: Stamped<'_>) -> Result<Vec<metrics_block::Label>, StoreError> {
+    let mut out = Vec::new();
+    let mut rest = labels;
+    for _ in 0..labels.bound() {
+        let Some((label, after)) = rest.next() else { break; };
+        out.try_push(metrics_block::Label { key: copy_text(label.key())?, value: copy_text(label.value())?, is_folded: false }).map_err(|_| StoreError::Allocation)?;
+        rest = after;
+    }
+    Ok(out)
+}

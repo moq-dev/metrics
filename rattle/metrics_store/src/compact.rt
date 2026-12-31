@@ -1,0 +1,157 @@
+//! Compaction of the blocks of one tenant. The host lists, reads and stores them, and this says which and what.
+
+use metrics_block::{BlockHash, Codec, Index, Resolution};
+use metrics_block::block::{TRAILER_BYTES, Trailer};
+use metrics_compact::{BlockInfo, Catalog, Limits, Merger, Shape, Task};
+use metrics_compact::retain::{Policy, Retention, prune};
+use metrics_compact::set::BlockSet;
+use metrics_core::Scope;
+use crate::codec::{copy_bytes, copy_text, of_block};
+use crate::error::StoreError;
+use crate::press::{Press, SealedBlock};
+use crate::staged::of_compact;
+
+/// How much one step of a compaction takes, and how long each tier keeps its blocks.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct CompactConfig {
+    pub fanout: u32,
+    pub max_inputs: u32,
+    pub max_bytes: u64,
+    pub page_items: u32,
+    pub chunk_samples: u32,
+    pub hot_ms: u64,
+    pub raw_ms: u64,
+    pub minute_ms: u64,
+    pub hour_ms: u64,
+}
+
+const DAY_MS: u64 = 86_400_000;
+
+impl CompactConfig {
+    pub fn new() -> CompactConfig {
+        CompactConfig {
+            fanout: 8, max_inputs: 16, max_bytes: 256 << 20, page_items: 64, chunk_samples: 1024,
+            hot_ms: 900_000, raw_ms: 7 * DAY_MS, minute_ms: 30 * DAY_MS, hour_ms: 400 * DAY_MS,
+        }
+    }
+}
+
+/// A stored block. The footer is all that a plan needs, and it is kept as it is stored.
+#[derive(Drop)]
+struct Listed { key: String, hash: BlockHash, bytes: u64, footer: Vec<u8> }
+
+impl Listed { fn index(&self) -> Result<Index, StoreError> { Index::open(&self.footer, self.bytes).map_err(of_block) } }
+
+/// Blocks that become one.
+#[derive(Drop)]
+struct Work { inputs: Vec<usize>, merger: Merger }
+
+#[derive(Drop)]
+pub struct Compactor { tenant: Option<Scope>, limits: Limits, shape: Shape, policy: Policy, listed: Vec<Listed>, work: Option<Work>, press: Press }
+
+impl Compactor {
+    /// Without a tenant this is of the blocks that no tenant has.
+    pub fn new(tenant: Option<&str>, config: CompactConfig) -> Result<Compactor, StoreError> {
+        let retention = Retention::new(config.hot_ms, config.raw_ms, config.minute_ms, config.hour_ms).map_err(|_| StoreError::Invalid)?;
+        Ok(Compactor {
+            tenant: crate::cold::tenant_scope(tenant)?,
+            limits: Limits::new(config.fanout, config.max_inputs, config.max_bytes).map_err(|_| StoreError::Invalid)?,
+            shape: Shape::new(Codec::Zstd, config.page_items, config.chunk_samples).map_err(|_| StoreError::Invalid)?,
+            policy: Policy::new(retention),
+            listed: Vec::new(),
+            work: None,
+            press: Press::new(),
+        })
+    }
+
+    /// Adds a stored block. All blocks of the tenant have to be here before anything is planned.
+    pub fn add(&mut self, key: &str, block: &[u8]) -> Result<(), StoreError> {
+        let hash = metrics_block::block::verify(block).map_err(of_block)?;
+        let footer = (Trailer::read(block).map_err(of_block)?.footer_len as usize).saturating_add(TRAILER_BYTES);
+        let footer = copy_bytes(block.get(block.len().saturating_sub(footer)..).ok_or(StoreError::Corrupt)?)?;
+        let listed = Listed { key: copy_text(key)?, hash, bytes: block.len() as u64, footer };
+        listed.index()?;
+        self.listed.try_push(listed).map_err(|_| StoreError::Allocation)
+    }
+
+    fn infos(&self) -> Result<Vec<BlockInfo>, StoreError> {
+        let mut infos = Vec::new();
+        for block in &self.listed { infos.try_push(BlockInfo::of(&block.index()?, block.hash, block.bytes).map_err(of_compact)?).map_err(|_| StoreError::Allocation)?; }
+        Ok(infos)
+    }
+
+    fn task(&self, catalog: &Catalog, now_ms: u64) -> Result<Option<Task>, StoreError> {
+        for output in [Resolution::OneMinute, Resolution::OneHour] {
+            if let Some(task) = catalog.plan_rollup(&self.limits, output, now_ms).map_err(of_compact)? { return Ok(Some(task)); }
+        }
+        Ok(catalog.plan_merges(&self.limits).map_err(of_compact)?.pop())
+    }
+
+    fn position(&self, hash: BlockHash) -> Option<usize> {
+        for (at, block) in self.listed.iter().enumerate() { if block.hash == hash { return Some(at); } }
+        None
+    }
+
+    /// Takes the next step up, and says whether there is one: a rollup that a tier lacks, or else a merge.
+    pub fn plan(&mut self, now_ms: u64) -> Result<bool, StoreError> {
+        self.work = None;
+        self.press = Press::new();
+        let catalog = Catalog::new(self.infos()?).map_err(of_compact)?;
+        let Some(task) = self.task(&catalog, now_ms)? else { return Ok(false); };
+        let job = catalog.job(&task).map_err(of_compact)?;
+        let mut inputs = Vec::new();
+        let mut indexes = Vec::new();
+        for block in job.blocks() {
+            let at = catalog.hash(*block).and_then(|hash| self.position(hash)).ok_or(StoreError::Invalid)?;
+            let listed = self.listed.get(at).ok_or(StoreError::Invalid)?;
+            inputs.try_push(at).map_err(|_| StoreError::Allocation)?;
+            indexes.try_push(listed.index()?).map_err(|_| StoreError::Allocation)?;
+        }
+        self.work = Some(Work { inputs, merger: Merger::new(job, indexes, self.shape).map_err(of_compact)? });
+        Ok(true)
+    }
+
+    /// The page that the step needs next, as the place of its block in the listing and of the page in the block.
+    pub fn wants(&self) -> Option<(usize, usize)> {
+        let work = self.work.as_ref()?;
+        let (block, page) = work.merger.wants()?;
+        Some((*work.inputs.get(block)?, page))
+    }
+
+    /// Takes that page decompressed.
+    pub fn read(&mut self, raw: &[u8]) -> Result<(), StoreError> {
+        match &mut self.work { Some(work) => work.merger.supply(raw).map_err(of_compact), None => Err(StoreError::Invalid) }
+    }
+
+    /// Ends the step once it needs no page. Says whether there is a block, whose pages are to be compressed.
+    pub fn finish(&mut self) -> Result<bool, StoreError> {
+        let Some(work) = self.work.take() else { return Err(StoreError::Invalid); };
+        let Some(draft) = work.merger.finish().map_err(of_compact)? else { return Ok(false); };
+        let tenant = match &self.tenant { Some(tenant) => Some(crate::staged::copy_scope(tenant)?), None => None };
+        self.press.add(tenant, draft)?;
+        Ok(true)
+    }
+
+    /// The next page to compress.
+    pub fn page(&self) -> Option<&[u8]> { self.press.page() }
+    /// Takes that page back compressed.
+    pub fn supply(&mut self, stored: Vec<u8>) -> Result<(), StoreError> { self.press.supply(stored) }
+
+    fn output(&self) -> Option<&SealedBlock> { self.press.blocks().first() }
+    pub fn output_key(&self) -> Option<&str> { Some(self.output()?.key()) }
+    pub fn output_bytes(&self) -> Option<&[u8]> { Some(self.output()?.bytes()) }
+
+    /// How many blocks no rollup can take any more, which is worth an alarm. A store never makes one.
+    pub fn stranded(&self) -> Result<usize, StoreError> {
+        let catalog = Catalog::new(self.infos()?).map_err(of_compact)?;
+        let mut count = 0usize;
+        for output in [Resolution::OneMinute, Resolution::OneHour] { count = count.saturating_add(catalog.stranded(output).map_err(of_compact)?.len()); }
+        Ok(count)
+    }
+
+    /// The blocks that may be deleted, by their places in the listing: those that were merged, and those past their time.
+    pub fn expired(&self, now_ms: u64) -> Result<Vec<usize>, StoreError> { prune(&self.infos()?, &self.policy, now_ms, &BlockSet::new()).map_err(of_compact) }
+
+    pub fn len(&self) -> usize { self.listed.len() }
+    pub fn key(&self, block: usize) -> Option<&str> { Some(self.listed.get(block)?.key.as_str()) }
+}

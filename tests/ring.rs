@@ -2872,12 +2872,12 @@ fn a_restart_counts_no_lifetime_again() {
     let node = labels(&[("node", "n1")]);
     let seed = |f: &mut Fixture, name: &str, start, value| {
         let value = CounterValue::Integer(value);
-        f.ring
-            .seed_cumulative_baseline(&scope, name, &node, start, NOW - 20, value)
+        seed_counter_baseline(&mut f.ring, &scope, name, &node, start, NOW - 20, value)
     };
-    assert_eq!(seed(&mut f, "known", Some(5), 100), Ok(()));
-    assert_eq!(seed(&mut f, "known", Some(5), 100), Err(RingError::Exists));
-    assert_eq!(seed(&mut f, "restarted", Some(5), 100), Ok(()));
+    assert_eq!(seed(&mut f, "known", Some(5), 100), Ok(true));
+    // The stream is that far already.
+    assert_eq!(seed(&mut f, "known", Some(5), 90), Ok(false));
+    assert_eq!(seed(&mut f, "restarted", Some(5), 100), Ok(true));
     assert_eq!(seed(&mut f, "", Some(5), 100), Err(RingError::InvalidName));
     // Nothing is to be seen until there is a sample.
     assert_eq!((f.ring.series_count(), f.keys().len()), (0, 0));
@@ -2904,7 +2904,7 @@ fn a_restart_counts_no_lifetime_again() {
         } else {
             "unstarted"
         };
-        assert_eq!(seed(&mut f, name, start, 100), Ok(()));
+        assert_eq!(seed(&mut f, name, start, 100), Ok(true));
         let temporality = || Temporality::Cumulative { start_ms: start };
         let late = f.send(NOW - 21, "a", name, &[], temporality(), integer(90));
         assert_eq!((late.stored, late.dropped_late), (0, 1));
@@ -2912,10 +2912,52 @@ fn a_restart_counts_no_lifetime_again() {
         assert_eq!(f.counted(f.only("a", false, name)), [(Increase, 30)]);
     }
     // A baseline that no sample follows goes like any other idle series.
-    assert_eq!(seed(&mut f, "gone", Some(5), 1), Ok(()));
+    assert_eq!(seed(&mut f, "gone", Some(5), 1), Ok(true));
     f.ring.advance_clock(clock(NOW + 10_000_000));
     f.ring.sweep(clock(NOW + 10_000_000)).unwrap();
     assert_eq!((f.ring.series_count(), f.ring.prefix_count()), (0, 1));
+}
+
+#[test]
+fn a_later_snapshot_from_storage_moves_a_live_stream_on() {
+    let mut f = Fixture::new(wide());
+    let scope = Scope::parse("a").unwrap();
+    f.send(NOW - 50, "a", "n", &[], since(5), integer(100));
+    let last = CounterValue::Integer(160);
+    let seeded = seed_counter_baseline(
+        &mut f.ring,
+        &scope,
+        "n",
+        &labels(&[]),
+        Some(5),
+        NOW - 20,
+        last,
+    );
+    assert_eq!(seeded, Ok(true));
+    f.send(NOW, "a", "n", &[], since(5), integer(200));
+    let points = f.counted(f.only("a", false, "n"));
+    assert_eq!(points, [(PointKind::Start, 100), (PointKind::Increase, 40)]);
+
+    let shot = |count| SampleValue::Histogram(histogram(2, 0, count as f64, &[(0, count)]));
+    f.send(NOW - 50, "a", "h", &[], since(5), shot(3));
+    let last = histogram(2, 0, 7.0, &[(0, 7)]);
+    let before = f.ring.memory_bytes();
+    let seeded = seed_histogram_baseline(
+        &mut f.ring,
+        &scope,
+        "h",
+        &labels(&[]),
+        Some(5),
+        NOW - 20,
+        &last,
+    );
+    assert_eq!((seeded, f.ring.memory_bytes()), (Ok(true), before));
+    f.send(NOW, "a", "h", &[], since(5), shot(9));
+    let key = f.only("a", false, "h");
+    assert_eq!(f.total(key), 5);
+    let again =
+        seed_histogram_baseline(&mut f.ring, &scope, "h", &labels(&[]), Some(5), NOW, &last);
+    assert_eq!(again, Ok(false));
 }
 
 #[test]

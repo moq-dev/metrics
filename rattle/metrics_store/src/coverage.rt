@@ -1,0 +1,130 @@
+//! What of each cumulative stream is counted already, whether it came live or as history.
+//!
+//! The blocks have increases, which can't be taken back. So a snapshot from inside of what is counted adds nothing, one
+//! from before it reaches up to its first, and one from after it goes on from its last.
+
+use metrics_block::{BlockHash, Latest};
+use crate::codec::{Fields, of_block, put_hash, put_len, put_u64};
+use crate::error::StoreError;
+use crate::historical::SnapshotValue;
+use crate::order::sort;
+use crate::table::Table;
+
+/// A time up to which, or from which, a stream is counted, and its total then.
+#[derive(Drop)]
+pub(crate) struct Anchor { pub(crate) ts_ms: u64, pub(crate) start_ms: Option<u64>, pub(crate) value: SnapshotValue }
+
+impl Anchor {
+    pub(crate) fn copy(&self) -> Result<Anchor, StoreError> { Ok(Anchor { ts_ms: self.ts_ms, start_ms: self.start_ms, value: self.value.copy()? }) }
+
+    pub(crate) fn of(latest: &Latest) -> Result<Anchor, StoreError> {
+        Ok(Anchor { ts_ms: latest.ts_ms, start_ms: latest.start_ms, value: SnapshotValue::of_total(&latest.total)? })
+    }
+
+    pub(crate) fn latest(&self) -> Result<Latest, StoreError> { Ok(Latest { total: self.value.total()?, start_ms: self.start_ms, ts_ms: self.ts_ms }) }
+
+    /// About what it takes from the heap.
+    fn bytes(&self) -> u64 { match &self.value { SnapshotValue::Counter(_) => 0, SnapshotValue::Histogram(value) => metrics_ring::adapter::heap_bytes(value) } }
+}
+
+#[derive(Drop)]
+pub(crate) struct Span { pub(crate) first: Anchor, pub(crate) last: Anchor }
+
+impl Span {
+    /// The table has its digest twice, and room that it grew by.
+    fn bytes(&self) -> u64 { 512u64.saturating_add(self.first.bytes()).saturating_add(self.last.bytes()) }
+}
+
+/// The spans of the streams that were seen last. The bound is in bytes, since histograms differ.
+#[derive(Drop)]
+pub(crate) struct Coverage { spans: Table<Span>, bytes: u64, max_bytes: u64, forgotten_ms: u64 }
+
+impl Coverage {
+    pub(crate) fn new(max_bytes: u64) -> Coverage { Coverage { spans: Table::new(), bytes: 0, max_bytes, forgotten_ms: 0 } }
+
+    pub(crate) fn get(&self, series: BlockHash) -> Option<&Span> { self.spans.get(series) }
+
+    /// A stream that isn't here may have been counted up to this time.
+    pub(crate) fn forgotten_ms(&self) -> u64 { self.forgotten_ms }
+
+    pub(crate) fn len(&self) -> usize { self.spans.len() }
+
+    /// Adds a stream that isn't here yet.
+    fn put(&mut self, series: BlockHash, span: Span) -> Result<(), StoreError> {
+        let bytes = span.bytes();
+        self.spans.insert(series, span)?;
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.bytes > self.max_bytes { self.forget_oldest()?; }
+        Ok(())
+    }
+
+    /// Widens what is counted of a stream. Neither end ever moves inward.
+    pub(crate) fn cover(&mut self, series: BlockHash, first: Anchor, last: Anchor) -> Result<(), StoreError> {
+        let Some(known) = self.spans.get_mut(series) else { return self.put(series, Span { first, last }); };
+        let before = known.bytes();
+        if first.ts_ms < known.first.ts_ms { known.first = first; }
+        if last.ts_ms > known.last.ts_ms { known.last = last; }
+        self.bytes = self.bytes.saturating_sub(before).saturating_add(known.bytes());
+        if self.bytes > self.max_bytes { self.forget_oldest()?; }
+        Ok(())
+    }
+
+    /// Moves the last of a stream on to what the ring has. A stream that was let go may be counted all along since.
+    pub(crate) fn advance(&mut self, series: BlockHash, last: Anchor) -> Result<(), StoreError> {
+        let mut first = last.copy()?;
+        first.ts_ms = first.ts_ms.min(self.forgotten_ms);
+        if self.spans.has(series) { first.ts_ms = u64::MAX; }
+        self.cover(series, first, last)
+    }
+
+    /// Lets the quarter go that was seen the longest ago, so that this is rare. What they had counted can't be told any
+    /// more, and neither can what came before the latest of them. Without memory it is unfit for use.
+    fn forget_oldest(&mut self) -> Result<(), StoreError> {
+        let mut times = Vec::new();
+        times.try_reserve_exact(self.spans.len()).map_err(|_| StoreError::Allocation)?;
+        for (_, span) in self.spans.items() { times.try_push(span.last.ts_ms).map_err(|_| StoreError::Allocation)?; }
+        sort(&mut times)?;
+        let Some(until) = times.get(times.len() / 4) else { return Ok(()); };
+        let until = *until;
+        let spans = std::mem::replace(&mut self.spans, Table::new());
+        self.bytes = 0;
+        for (series, span) in spans.into_items() {
+            if span.last.ts_ms <= until { continue; }
+            self.bytes = self.bytes.saturating_add(span.bytes());
+            self.spans.insert(series, span)?;
+        }
+        self.forgotten_ms = self.forgotten_ms.max(until);
+        Ok(())
+    }
+
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), StoreError> {
+        put_u64(out, self.forgotten_ms)?;
+        put_len(out, self.spans.len())?;
+        for (series, span) in self.spans.items() {
+            put_hash(out, *series)?;
+            span.first.latest()?.write(out).map_err(of_block)?;
+            span.last.latest()?.write(out).map_err(of_block)?;
+        }
+        Ok(())
+    }
+
+    /// Reads what `encode` wrote. A smaller bound than it had lets the oldest go.
+    pub(crate) fn decode(fields: &mut Fields<'_>, max_bytes: u64) -> Result<Coverage, StoreError> {
+        let mut coverage = Coverage::new(max_bytes);
+        coverage.forgotten_ms = fields.u64()?;
+        for _ in 0..fields.u32()? {
+            let series = fields.hash()?;
+            let first = read_anchor(fields)?;
+            let last = read_anchor(fields)?;
+            if coverage.get(series).is_some() || first.ts_ms > last.ts_ms { return Err(StoreError::Corrupt); }
+            coverage.put(series, Span { first, last })?;
+        }
+        Ok(coverage)
+    }
+}
+
+fn read_anchor(fields: &mut Fields<'_>) -> Result<Anchor, StoreError> {
+    let (latest, len) = Latest::read(fields.rest()).map_err(of_block)?;
+    fields.raw(len)?;
+    Anchor::of(&latest)
+}

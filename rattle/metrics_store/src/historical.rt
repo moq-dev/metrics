@@ -1,0 +1,314 @@
+//! Increases of cumulative streams from snapshots in any order, by the rules that the ring has for live ones.
+//!
+//! A table keeps each snapshot, and reckons the increases of a series from its neighbors in time. So what they add up to
+//! doesn't depend on how an import was cut, and a snapshot that comes again changes nothing.
+
+use metrics_block::{BlockHash, StoredHistogram, Total};
+use metrics_compact::RawSample;
+use metrics_ring::adapter;
+use metrics_sketch::{ExpHistogram, SketchError};
+use metrics_wire::CounterValue;
+use metrics_wire::model::{NonNegativeFinite, SamplePointValue};
+use crate::codec::of_block;
+use crate::error::StoreError;
+use crate::order::sort;
+use crate::table::Table;
+
+fn of_sketch(error: SketchError) -> StoreError { if error == SketchError::Allocation { StoreError::Allocation } else { StoreError::Invalid } }
+
+/// A running total, or what it grew by.
+#[derive(Eq, PartialEq, Drop)]
+pub enum SnapshotValue { Counter(CounterValue), Histogram(ExpHistogram) }
+
+/// How a running total went on.
+#[derive(Drop)]
+enum Change {
+    Grew(SnapshotValue),
+    WentBack,
+    /// The two have no difference that can be told, such as an integer and a float.
+    Unfit,
+}
+
+impl SnapshotValue {
+    /// Nothing if the point is no snapshot.
+    pub(crate) fn of_point(value: SamplePointValue<'_>) -> Result<Option<SnapshotValue>, StoreError> {
+        match value {
+            SamplePointValue::Counter(value) => Ok(Some(SnapshotValue::Counter(value))),
+            SamplePointValue::Histogram(value) => Ok(Some(SnapshotValue::Histogram(adapter::copy(value).map_err(of_sketch)?))),
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn as_point(&self) -> SamplePointValue<'_> {
+        match self { SnapshotValue::Counter(value) => SamplePointValue::Counter(*value), SnapshotValue::Histogram(value) => SamplePointValue::Histogram(value) }
+    }
+
+    pub(crate) fn of_total(total: &Total) -> Result<SnapshotValue, StoreError> {
+        Ok(match total {
+            Total::Integer(value) => SnapshotValue::Counter(CounterValue::Integer(*value)),
+            Total::Float(value) => SnapshotValue::Counter(CounterValue::Float(*value)),
+            Total::Histogram(stored) => SnapshotValue::Histogram(stored.restore().map_err(of_block)?),
+        })
+    }
+
+    pub(crate) fn total(&self) -> Result<Total, StoreError> {
+        Ok(match self {
+            SnapshotValue::Counter(CounterValue::Integer(value)) => Total::Integer(*value),
+            SnapshotValue::Counter(CounterValue::Float(value)) => Total::Float(*value),
+            SnapshotValue::Histogram(value) => Total::Histogram(StoredHistogram::of(value).map_err(of_block)?),
+        })
+    }
+
+    pub(crate) fn into_sample(self) -> RawSample {
+        match self {
+            SnapshotValue::Counter(CounterValue::Integer(value)) => RawSample::Integer(value),
+            SnapshotValue::Counter(CounterValue::Float(value)) => RawSample::Float(value),
+            SnapshotValue::Histogram(value) => RawSample::Histogram(value),
+        }
+    }
+
+    pub(crate) fn copy(&self) -> Result<SnapshotValue, StoreError> {
+        Ok(match self {
+            SnapshotValue::Counter(value) => SnapshotValue::Counter(*value),
+            SnapshotValue::Histogram(value) => SnapshotValue::Histogram(adapter::copy(value).map_err(of_sketch)?),
+        })
+    }
+
+    /// The total that such a stream starts at.
+    pub(crate) fn zero(&self) -> Result<SnapshotValue, StoreError> {
+        Ok(match self {
+            SnapshotValue::Counter(CounterValue::Integer(_)) => SnapshotValue::Counter(CounterValue::Integer(0)),
+            SnapshotValue::Counter(CounterValue::Float(_)) => SnapshotValue::Counter(CounterValue::Float(NonNegativeFinite::zero())),
+            SnapshotValue::Histogram(value) => SnapshotValue::Histogram(adapter::empty(value).map_err(of_sketch)?),
+        })
+    }
+
+    fn since(&self, before: &SnapshotValue) -> Result<Change, StoreError> {
+        match (self, before) {
+            (SnapshotValue::Counter(CounterValue::Integer(now)), SnapshotValue::Counter(CounterValue::Integer(before))) => Ok(match now.checked_sub(*before) {
+                Some(change) => Change::Grew(SnapshotValue::Counter(CounterValue::Integer(change))),
+                None => Change::WentBack,
+            }),
+            (SnapshotValue::Counter(CounterValue::Float(now)), SnapshotValue::Counter(CounterValue::Float(before))) => {
+                if now.get() < before.get() { return Ok(Change::WentBack); }
+                Ok(match NonNegativeFinite::new(now.get() - before.get()) {
+                    Some(change) => Change::Grew(SnapshotValue::Counter(CounterValue::Float(change))),
+                    None => Change::Unfit,
+                })
+            }
+            (SnapshotValue::Histogram(now), SnapshotValue::Histogram(before)) => match adapter::subtract(now, before) {
+                Ok(change) => Ok(Change::Grew(SnapshotValue::Histogram(change))),
+                Err(SketchError::Allocation) => Err(StoreError::Allocation),
+                Err(SketchError::Reset) => Ok(Change::WentBack),
+                Err(_) => Ok(Change::Unfit),
+            },
+            _ => Ok(Change::Unfit),
+        }
+    }
+}
+
+/// What a cumulative stream had counted at some time.
+#[derive(Drop)]
+pub struct Snapshot {
+    pub series: BlockHash,
+    pub ts_ms: u64,
+    pub start_ms: Option<u64>,
+    pub value: SnapshotValue,
+    /// Whether nothing before it was ever counted, so that all of it is new if it is the first one.
+    pub is_opening: bool,
+}
+
+impl Snapshot {
+    pub fn counter(series: BlockHash, ts_ms: u64, value: CounterValue, start_ms: Option<u64>) -> Snapshot {
+        Snapshot { series, ts_ms, start_ms, value: SnapshotValue::Counter(value), is_opening: false }
+    }
+
+    fn copy(&self) -> Result<Snapshot, StoreError> {
+        Ok(Snapshot { series: self.series, ts_ms: self.ts_ms, start_ms: self.start_ms, value: self.value.copy()?, is_opening: self.is_opening })
+    }
+
+    fn says_the_same(&self, other: &Snapshot) -> bool { self.start_ms == other.start_ms && self.value == other.value }
+}
+
+/// What a stream counted from the snapshot before up to this time.
+#[derive(Drop)]
+pub struct Increase {
+    pub ts_ms: u64,
+    pub start_ms: Option<u64>,
+    /// 1 if the stream started over.
+    pub resets: u64,
+    pub value: SnapshotValue,
+}
+
+/// The snapshots of one series in the order of their times, and the increases between them.
+#[derive(Drop)]
+pub struct SnapshotSeries {
+    snapshots: Vec<Snapshot>,
+    increases: Vec<Increase>,
+    /// The place of the latest snapshot that counts, and the start of its lifetime.
+    reached: usize,
+    start_ms: Option<u64>,
+}
+
+/// What an import changed.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct Ingested {
+    /// Snapshots that weren't there yet.
+    pub added: u32,
+    /// Snapshots that gave another value for a time that has one. The first stays.
+    pub conflicts: u32,
+}
+
+fn count(counter: &mut u32) { *counter = counter.saturating_add(1); }
+
+/// The increase from one snapshot to a later one, and whether the stream started over between them. Nothing if the later
+/// one is of an older lifetime, or can't follow.
+fn step(before: &Snapshot, start_ms: Option<u64>, now: &Snapshot) -> Result<Option<(SnapshotValue, u64)>, StoreError> {
+    let (is_same, is_fresh) = match (start_ms, now.start_ms) {
+        (Some(old), Some(new)) => {
+            if new < old { return Ok(None); }
+            (new == old, new > old)
+        }
+        (None, Some(new)) => (false, new > before.ts_ms),
+        (_, None) => (false, false),
+    };
+    if is_fresh { return Ok(Some((now.value.copy()?, 1))); }
+    match now.value.since(&before.value)? {
+        Change::Grew(change) => Ok(Some((change, 0))),
+        // The lifetime since this start was counted already, so what is left of it isn't new.
+        Change::WentBack => Ok(Some((if is_same { now.value.zero()? } else { now.value.copy()? }, 1))),
+        Change::Unfit => Ok(None),
+    }
+}
+
+impl SnapshotSeries {
+    fn new() -> SnapshotSeries { SnapshotSeries { snapshots: Vec::new(), increases: Vec::new(), reached: 0, start_ms: None } }
+
+    /// Reckons every increase from the snapshots alone, in one pass.
+    fn rebuild_increases(snapshots: Vec<Snapshot>) -> Result<SnapshotSeries, StoreError> {
+        let mut increases = Vec::new();
+        increases.try_reserve(snapshots.len()).map_err(|_| StoreError::Allocation)?;
+        let mut last: Option<&Snapshot> = None;
+        let mut reached = 0usize;
+        let mut start_ms = None;
+        for (at, now) in snapshots.iter().enumerate() {
+            let found = match last {
+                None if now.is_opening => Some((now.value.copy()?, 0)),
+                None => None,
+                Some(before) => {
+                    let found = step(before, start_ms, now)?;
+                    if found.is_none() { continue; }
+                    found
+                }
+            };
+            let goes_on = last.is_some() && found.as_ref().map_or(false, |found| found.1 == 0);
+            if !goes_on || now.start_ms.is_some() { start_ms = now.start_ms; }
+            if let Some((value, resets)) = found {
+                increases.try_push(Increase { ts_ms: now.ts_ms, start_ms, resets, value }).map_err(|_| StoreError::Allocation)?;
+            }
+            last = Some(now);
+            reached = at;
+        }
+        Ok(SnapshotSeries { snapshots, increases, reached, start_ms })
+    }
+
+    /// The snapshots that are here together with later ones that are in order. Nothing of either is lost if this fails.
+    fn joined(&self, fresh: Vec<Snapshot>, outcome: &mut Ingested) -> Result<Vec<Snapshot>, StoreError> {
+        let mut snapshots = Vec::new();
+        snapshots.try_reserve(self.snapshots.len().saturating_add(fresh.len())).map_err(|_| StoreError::Allocation)?;
+        let mut kept = self.snapshots.iter().peekable();
+        for snapshot in fresh {
+            for _ in 0..self.snapshots.len() {
+                match kept.peek() { Some(old) if old.ts_ms < snapshot.ts_ms => (), _ => break }
+                let Some(old) = kept.next() else { break; };
+                snapshots.try_push(old.copy()?).map_err(|_| StoreError::Allocation)?;
+            }
+            if let Some(old) = kept.peek() {
+                if old.ts_ms == snapshot.ts_ms {
+                    if !old.says_the_same(&snapshot) { count(&mut outcome.conflicts); }
+                    continue;
+                }
+            }
+            count(&mut outcome.added);
+            snapshots.try_push(snapshot).map_err(|_| StoreError::Allocation)?;
+        }
+        for _ in 0..self.snapshots.len() {
+            let Some(old) = kept.next() else { break; };
+            snapshots.try_push(old.copy()?).map_err(|_| StoreError::Allocation)?;
+        }
+        Ok(snapshots)
+    }
+
+    pub(crate) fn first(&self) -> Option<&Snapshot> { self.snapshots.first() }
+
+    /// The snapshot that the next increase is reckoned from, and the start of its lifetime.
+    pub(crate) fn last(&self) -> Option<(&Snapshot, Option<u64>)> { Some((self.snapshots.get(self.reached)?, self.start_ms)) }
+
+    pub(crate) fn into_increases(self) -> Vec<Increase> { self.increases }
+}
+
+/// Where a snapshot goes. The first of two for one time comes first.
+#[derive(Copy, Clone, Eq, PartialEq, Ord, PartialOrd, Drop)]
+struct Place { series: BlockHash, ts_ms: u64, at: usize }
+
+/// The snapshots of many series.
+#[derive(Drop)]
+pub struct SnapshotTable { series: Table<SnapshotSeries> }
+
+impl SnapshotTable {
+    pub fn new() -> SnapshotTable { SnapshotTable { series: Table::new() } }
+
+    /// Takes snapshots in any order, or none of them if there is no memory.
+    ///
+    /// This sorts them, and goes once through the snapshots of each series that they are of. Other series cost nothing.
+    pub fn ingest_batch(&mut self, incoming: Vec<Snapshot>) -> Result<Ingested, StoreError> {
+        let mut outcome = Ingested { added: 0, conflicts: 0 };
+        let merged = self.merged(incoming, &mut outcome)?;
+        // From here on nothing takes memory, so either all series change or none.
+        self.series.make_ready(&merged)?;
+        for (series, changed) in merged { self.series.insert(series, changed)?; }
+        Ok(outcome)
+    }
+
+    /// The series that the snapshots are of as they will be. The table stays as it is.
+    fn merged(&self, incoming: Vec<Snapshot>, outcome: &mut Ingested) -> Result<Vec<(BlockHash, SnapshotSeries)>, StoreError> {
+        let mut order = Vec::new();
+        let mut waiting = Vec::new();
+        for (at, snapshot) in incoming.into_iter().enumerate() {
+            order.try_push(Place { series: snapshot.series, ts_ms: snapshot.ts_ms, at }).map_err(|_| StoreError::Allocation)?;
+            waiting.try_push(Some(snapshot)).map_err(|_| StoreError::Allocation)?;
+        }
+        sort(&mut order)?;
+        let mut merged = Vec::new();
+        let mut run: Vec<Snapshot> = Vec::new();
+        let mut places = order.iter().peekable();
+        for _ in 0..order.len() {
+            let Some(place) = places.next() else { break; };
+            let Some(snapshot) = waiting.get_mut(place.at).and_then(|slot| slot.take()) else { return Err(StoreError::Invalid); };
+            match run.last() {
+                Some(last) if last.ts_ms == snapshot.ts_ms => if !last.says_the_same(&snapshot) { count(&mut outcome.conflicts); },
+                _ => run.try_push(snapshot).map_err(|_| StoreError::Allocation)?,
+            }
+            if places.peek().map_or(false, |next| next.series == place.series) { continue; }
+            let fresh = std::mem::replace(&mut run, Vec::new());
+            let snapshots = match self.series.get(place.series) {
+                Some(known) => known.joined(fresh, outcome)?,
+                None => SnapshotSeries::new().joined(fresh, outcome)?,
+            };
+            merged.try_push((place.series, SnapshotSeries::rebuild_increases(snapshots)?)).map_err(|_| StoreError::Allocation)?;
+        }
+        Ok(merged)
+    }
+
+    pub(crate) fn into_series(self) -> Vec<(BlockHash, SnapshotSeries)> { self.series.into_items() }
+
+    pub fn series_count(&self) -> usize { self.series.len() }
+    pub fn snapshot_count(&self, series: BlockHash) -> usize { self.series.get(series).map_or(0, |known| known.snapshots.len()) }
+    pub fn increase_count(&self, series: BlockHash) -> usize { self.series.get(series).map_or(0, |known| known.increases.len()) }
+
+    /// When an increase of an integer counter ended, and how much it is.
+    pub fn integer_increase(&self, series: BlockHash, at: usize) -> Option<(u64, u64)> {
+        let increase = self.series.get(series)?.increases.get(at)?;
+        match &increase.value { SnapshotValue::Counter(CounterValue::Integer(value)) => Some((increase.ts_ms, *value)), _ => None }
+    }
+}

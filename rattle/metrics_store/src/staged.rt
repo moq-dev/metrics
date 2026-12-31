@@ -1,0 +1,200 @@
+//! History that waits for the next flush, apart for each tenant.
+
+use metrics_block::{BlockBuilder, BlockHash, Codec, Draft, Event, Label, Latest, Meta, OverflowClass, Resolution, Series, SeriesKind};
+use metrics_compact::{CompactError, RawSample, Samples};
+use metrics_core::{DataQuality, Scope, TimeRange};
+use metrics_ring::StreamKind;
+use metrics_ring::identity::Stamped;
+use crate::codec::{copy_text, of_block};
+use crate::coverage::Anchor;
+use crate::error::StoreError;
+use crate::press::Press;
+use crate::source::{block_labels, tenant_of};
+use crate::table::Table;
+
+pub(crate) fn of_compact(error: CompactError) -> StoreError {
+    match error { CompactError::Allocation => StoreError::Allocation, CompactError::Limit => StoreError::Limit, _ => StoreError::Corrupt }
+}
+
+pub(crate) fn copy_scope(scope: &Scope) -> Result<Scope, StoreError> { Scope::from_string(copy_text(scope.as_str())?).ok_or(StoreError::Invalid) }
+
+/// What a block says of samples that came as these.
+pub(crate) fn block_kind(kind: StreamKind) -> SeriesKind {
+    match kind {
+        StreamKind::DeltaInteger => SeriesKind::CounterInt,
+        StreamKind::DeltaFloat => SeriesKind::CounterFloat,
+        StreamKind::DeltaHistogram => SeriesKind::Histogram,
+        StreamKind::CumulativeInteger => SeriesKind::CumulativeInt,
+        StreamKind::CumulativeFloat => SeriesKind::CumulativeFloat,
+        StreamKind::CumulativeHistogram => SeriesKind::CumulativeHistogram,
+        StreamKind::GaugeInteger => SeriesKind::GaugeInt,
+        StreamKind::GaugeFloat => SeriesKind::GaugeFloat,
+    }
+}
+
+/// The times that the contents of a block are from.
+#[derive(Copy, Clone, Drop)]
+pub(crate) struct Times { first_ms: u64, last_ms: u64 }
+
+impl Times {
+    pub(crate) fn new() -> Times { Times { first_ms: u64::MAX, last_ms: 0 } }
+
+    pub(crate) fn add(&mut self, ts_ms: u64) {
+        self.first_ms = self.first_ms.min(ts_ms);
+        self.last_ms = self.last_ms.max(ts_ms);
+    }
+
+    pub(crate) fn has_any(&self) -> bool { self.first_ms <= self.last_ms }
+
+    /// A block's range ends right after its last sample.
+    pub(crate) fn range(&self) -> Result<TimeRange, StoreError> {
+        TimeRange::closed(self.first_ms, self.last_ms.checked_add(1).ok_or(StoreError::Limit)?).ok_or(StoreError::Invalid)
+    }
+}
+
+/// How the blocks of a flush are written.
+#[derive(Copy, Clone, Drop)]
+pub(crate) struct Layout { pub(crate) codec: Codec, pub(crate) page_items: u32 }
+
+impl Layout {
+    pub(crate) fn meta(&self, times: &Times) -> Result<Meta, StoreError> {
+        Ok(Meta { resolution: Resolution::Raw, codec: self.codec, range: times.range()?, cursor_spans: Vec::new(), import_batch_hashes: Vec::new(), replaces: Vec::new() })
+    }
+}
+
+/// The names of a stream in a batch.
+#[derive(Copy, Clone, Drop)]
+pub(crate) struct Stream<'a> { pub(crate) id: BlockHash, pub(crate) kind: StreamKind, pub(crate) scope: &'a Scope, pub(crate) name: &'a str, pub(crate) labels: Stamped<'a> }
+
+#[derive(Drop)]
+pub(crate) struct StagedSeries { scope: Scope, metric: String, labels: Vec<Label>, samples: Samples, latest: Option<Anchor> }
+
+impl StagedSeries {
+    /// Keeps the later total of two.
+    pub(crate) fn note_latest(&mut self, latest: Anchor) {
+        if self.latest.as_ref().map_or(true, |known| known.ts_ms < latest.ts_ms) { self.latest = Some(latest); }
+    }
+}
+
+#[derive(Drop)]
+struct StagedTenant {
+    scope: Option<Scope>,
+    series: Table<StagedSeries>,
+    events: Table<Event>,
+    marks: Table<(Scope, DataQuality)>,
+    imports: Vec<BlockHash>,
+    times: Times,
+}
+
+impl StagedTenant {
+    fn draft(self, layout: Layout) -> Result<Draft, StoreError> {
+        let StagedTenant { series, events, marks, imports, times, .. } = self;
+        let mut meta = layout.meta(&times)?;
+        meta.import_batch_hashes = imports;
+        let mut builder = BlockBuilder::new(meta, layout.page_items);
+        for (_, (scope, quality)) in marks.into_items() { builder.push_quality(Some(scope), quality).map_err(of_block)?; }
+        for (_, staged) in series.into_items() {
+            let StagedSeries { scope, metric, labels, samples, latest } = staged;
+            let latest: Option<Latest> = match latest { Some(latest) => Some(latest.latest()?), None => None };
+            let (chunk, is_exact) = samples.chunk(latest).map_err(of_compact)?;
+            if !is_exact { builder.push_quality(Some(copy_scope(&scope)?), DataQuality::LATE_OR_LAGGED).map_err(of_block)?; }
+            let Some(chunk) = chunk else { continue; };
+            builder.push_series(Series { scope: Some(scope), class: OverflowClass::Exact, metric, labels, chunk }).map_err(of_block)?;
+        }
+        for (_, event) in events.into_items() { builder.push_event(event).map_err(of_block)?; }
+        builder.build().map_err(of_block)
+    }
+}
+
+/// All history since the last seal. Its size is what the frames had that it is from.
+#[derive(Drop)]
+pub(crate) struct Staged { tenants: Table<StagedTenant>, bytes: u64 }
+
+impl Staged {
+    pub(crate) fn new() -> Staged { Staged { tenants: Table::new(), bytes: 0 } }
+
+    pub(crate) fn bytes(&self) -> u64 { self.bytes }
+    pub(crate) fn is_empty(&self) -> bool { self.tenants.is_empty() }
+    pub(crate) fn charge(&mut self, bytes: usize) { self.bytes = self.bytes.saturating_add(bytes as u64); }
+
+    fn tenant(&mut self, scope: &str, batch: BlockHash) -> Result<&mut StagedTenant, StoreError> {
+        let name = tenant_of(scope);
+        let id = name_id(name)?;
+        if !self.tenants.has(id) {
+            let fresh = StagedTenant {
+                scope: Scope::from_string(copy_text(name)?), series: Table::new(), events: Table::new(), marks: Table::new(), imports: Vec::new(), times: Times::new(),
+            };
+            self.tenants.insert(id, fresh)?;
+        }
+        let tenant = self.tenants.get_mut(id).ok_or(StoreError::Invalid)?;
+        if tenant.imports.last() != Some(&batch) { tenant.imports.try_push(batch).map_err(|_| StoreError::Allocation)?; }
+        Ok(tenant)
+    }
+
+    pub(crate) fn has(&self, stream: &Stream<'_>) -> Result<bool, StoreError> {
+        let tenant = name_id(tenant_of(stream.scope.as_str()))?;
+        match self.tenants.get(tenant) { Some(tenant) => Ok(tenant.series.has(stream.id)), None => Ok(false) }
+    }
+
+    /// The staged part of a stream, which gets something from this time.
+    fn series(&mut self, stream: &Stream<'_>, batch: BlockHash, ts_ms: u64) -> Result<&mut StagedSeries, StoreError> {
+        let tenant = self.tenant(stream.scope.as_str(), batch)?;
+        tenant.times.add(ts_ms);
+        if !tenant.series.has(stream.id) {
+            let fresh = StagedSeries {
+                scope: copy_scope(stream.scope)?, metric: copy_text(stream.name)?, labels: block_labels(stream.labels)?,
+                samples: Samples::new(block_kind(stream.kind)), latest: None,
+            };
+            tenant.series.insert(stream.id, fresh)?;
+        }
+        tenant.series.get_mut(stream.id).ok_or(StoreError::Invalid)
+    }
+
+    /// Adds a sample. One that no block can hold is left out, and marked.
+    pub(crate) fn push(&mut self, stream: &Stream<'_>, batch: BlockHash, ts_ms: u64, start_ms: Option<u64>, resets: u64, sample: RawSample) -> Result<(), StoreError> {
+        if !is_storable(&sample) { return self.mark(stream.scope.as_str(), batch, ts_ms, DataQuality::LATE_OR_LAGGED); }
+        self.series(stream, batch, ts_ms)?.samples.push(ts_ms, start_ms, resets, sample).map_err(of_compact)
+    }
+
+    pub(crate) fn end(&mut self, stream: &Stream<'_>, batch: BlockHash, ts_ms: u64) -> Result<(), StoreError> {
+        self.series(stream, batch, ts_ms)?.samples.end(ts_ms).map_err(of_compact)
+    }
+
+    pub(crate) fn note_latest(&mut self, stream: &Stream<'_>, latest: Anchor) -> Result<(), StoreError> {
+        let Some(tenant) = self.tenants.get_mut(name_id(tenant_of(stream.scope.as_str()))?) else { return Ok(()); };
+        if let Some(series) = tenant.series.get_mut(stream.id) { series.note_latest(latest); }
+        Ok(())
+    }
+
+    /// Adds an event, unless the very same is here.
+    pub(crate) fn event(&mut self, batch: BlockHash, id: BlockHash, event: Event) -> Result<(), StoreError> {
+        let tenant = self.tenant(event.scope.as_str(), batch)?;
+        if tenant.events.has(id) { return Ok(()); }
+        tenant.times.add(event.ts_ms);
+        tenant.events.insert(id, event)
+    }
+
+    /// Says that a scope misses something from about this time.
+    pub(crate) fn mark(&mut self, scope: &str, batch: BlockHash, ts_ms: u64, quality: DataQuality) -> Result<(), StoreError> {
+        let tenant = self.tenant(scope, batch)?;
+        tenant.times.add(ts_ms);
+        let id = name_id(scope)?;
+        if let Some(known) = tenant.marks.get_mut(id) { known.1 = known.1.union(quality); return Ok(()); }
+        tenant.marks.insert(id, (Scope::from_string(copy_text(scope)?).ok_or(StoreError::Invalid)?, quality))
+    }
+
+    /// Takes everything out as one block for each tenant, whose pages are yet to be compressed.
+    pub(crate) fn take(&mut self, layout: Layout, press: &mut Press) -> Result<(), StoreError> {
+        let staged = std::mem::replace(self, Staged::new());
+        for (_, mut tenant) in staged.tenants.into_items() {
+            // A tenant has no times if nothing of its history was new.
+            if !tenant.times.has_any() { continue; }
+            press.add(tenant.scope.take(), tenant.draft(layout)?)?;
+        }
+        Ok(())
+    }
+}
+
+fn name_id(name: &str) -> Result<BlockHash, StoreError> { BlockHash::of(name.as_bytes()).map_err(of_block) }
+
+pub(crate) fn is_storable(sample: &RawSample) -> bool { match sample { RawSample::Histogram(value) => value.is_importable(), _ => true } }

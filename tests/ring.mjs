@@ -315,8 +315,8 @@ test("a restart counts no lifetime again", () => {
 	const ring = newRing(NOW, [16_000_000n, 8, 8, 8]);
 	const scope = ok("metrics_core_scope_Scope", "metrics_core_scope_CoreError", call(core.Scope.parse, "a"));
 	const last = wire.CounterValue.make("Integer", { _0: 100n });
-	const seeded = call(HotRing.seed_cumulative_baseline, ring, scope, "known", labels([]), some("u64", 5n), NOW - 20n, last);
-	assert.equal(ringError(seeded), null);
+	const seeded = call(api.metrics_ring.seed_counter_baseline, ring, scope, "known", labels([]), some("u64", 5n), NOW - 20n, last);
+	assert.equal(ok("bool", "metrics_ring_error_RingError", seeded), true);
 	assert.equal(HotRing.series_count(ring), 0);
 	HotRing.set_forgotten_ms(ring, NOW - 10n);
 	const batch = newBatch(1n);

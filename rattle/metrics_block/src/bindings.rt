@@ -8,7 +8,7 @@ use crate::columns::{IntRollup, RealRollup};
 use crate::error::BlockError;
 use crate::event::Events;
 use crate::index::Index;
-use crate::model::{BlockHash, Codec, CursorSpan, EventSpan, LabelId, OverflowClass, Page, Resolution, SeriesKind};
+use crate::model::{BlockHash, Codec, CursorSpan, EventSpan, Header, LabelId, OverflowClass, Page, Posting, Resolution, Run, ScopeQuality, SeriesKind};
 
 /// What the footer says of a chunk, without its labels.
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
@@ -29,6 +29,30 @@ impl Draft {
 }
 
 impl Index {
+    /// Approximate the decoded heap occupied by the footer. This is computed
+    /// from every decoded slice, rather than charging the serialized footer.
+    pub fn decoded_heap_bytes(&self) -> u64 {
+        // Charge the decoded payload and fixed-width fields explicitly.  The
+        // formula is independent of the host pointer layout so MIR has the
+        // same admission decision on x86-64, ARM64, and wasm32.
+        let mut total = 0u64;
+        for text in &self.strings { total = total.saturating_add(text.len() as u64); }
+        for header in &self.headers {
+            total = total.saturating_add(30);
+            total = total.saturating_add((header.key.labels.len() as u64).saturating_mul(9));
+        }
+        for posting in &self.postings {
+            total = total.saturating_add(9);
+            total = total.saturating_add((posting.runs.len() as u64).saturating_mul(8));
+        }
+        total = total.saturating_add((self.qualities.len() as u64).saturating_mul(5));
+        total = total.saturating_add((self.spans.len() as u64).saturating_mul(24));
+        total = total.saturating_add((self.pages.len() as u64).saturating_mul(16));
+        total = total.saturating_add((self.meta.cursor_spans.len() as u64).saturating_mul(32));
+        total = total.saturating_add((self.meta.import_batch_hashes.len() as u64).saturating_mul(32));
+        total = total.saturating_add((self.meta.replaces.len() as u64).saturating_mul(32));
+        total
+    }
     pub fn resolution(&self) -> Resolution { self.meta.resolution }
     pub fn codec(&self) -> Codec { self.meta.codec }
 

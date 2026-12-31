@@ -1,0 +1,114 @@
+//! Fixed-width little-endian fields, and framed records that tell a write that was cut off from one that was damaged.
+
+use metrics_block::{BlockError, BlockHash};
+use metrics_block::digest::crc32c;
+use crate::error::StoreError;
+
+pub(crate) fn of_block(error: BlockError) -> StoreError {
+    match error { BlockError::Allocation => StoreError::Allocation, BlockError::Limit => StoreError::Limit, _ => StoreError::Corrupt }
+}
+
+pub(crate) fn copy_text(text: &str) -> Result<String, StoreError> {
+    let mut out = String::new();
+    out.try_push_str(text).map_err(|_| StoreError::Allocation)?;
+    Ok(out)
+}
+
+pub(crate) fn copy_bytes(bytes: &[u8]) -> Result<Vec<u8>, StoreError> {
+    let mut out = Vec::new();
+    put_raw(&mut out, bytes)?;
+    Ok(out)
+}
+
+pub(crate) fn put_raw(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), StoreError> { out.try_extend_from_copies(bytes).map_err(|_| StoreError::Allocation) }
+pub(crate) fn put_u8(out: &mut Vec<u8>, value: u8) -> Result<(), StoreError> { out.try_push(value).map_err(|_| StoreError::Allocation) }
+pub(crate) fn put_u32(out: &mut Vec<u8>, value: u32) -> Result<(), StoreError> { put_raw(out, &value.to_le_bytes()) }
+pub(crate) fn put_u64(out: &mut Vec<u8>, value: u64) -> Result<(), StoreError> { put_raw(out, &value.to_le_bytes()) }
+pub(crate) fn put_u128(out: &mut Vec<u8>, value: u128) -> Result<(), StoreError> { put_raw(out, &value.to_le_bytes()) }
+pub(crate) fn put_len(out: &mut Vec<u8>, len: usize) -> Result<(), StoreError> { put_u32(out, u32::try_from(len).map_err(|_| StoreError::Limit)?) }
+
+pub(crate) fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), StoreError> {
+    put_len(out, bytes.len())?;
+    put_raw(out, bytes)
+}
+
+pub(crate) fn put_hash(out: &mut Vec<u8>, hash: BlockHash) -> Result<(), StoreError> {
+    put_u128(out, hash.high)?;
+    put_u128(out, hash.low)
+}
+
+/// The fields that are left to read.
+#[derive(Drop)]
+pub(crate) struct Fields<'a> { bytes: &'a [u8] }
+
+impl<'a> Fields<'a> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Fields<'a> { Fields { bytes } }
+
+    pub(crate) fn rest(&self) -> &'a [u8] { self.bytes }
+
+    pub(crate) fn raw(&mut self, len: usize) -> Result<&'a [u8], StoreError> {
+        let Some((bytes, rest)) = self.bytes.split_at_checked(len) else { return Err(StoreError::Corrupt); };
+        self.bytes = rest;
+        Ok(bytes)
+    }
+
+    pub(crate) fn u8(&mut self) -> Result<u8, StoreError> { Ok(*self.raw(1)?.first().ok_or(StoreError::Corrupt)?) }
+    pub(crate) fn u32(&mut self) -> Result<u32, StoreError> { Ok(u32::from_le_bytes(self.raw(4)?.try_into().map_err(|_| StoreError::Corrupt)?)) }
+    pub(crate) fn u64(&mut self) -> Result<u64, StoreError> { Ok(u64::from_le_bytes(self.raw(8)?.try_into().map_err(|_| StoreError::Corrupt)?)) }
+    pub(crate) fn u128(&mut self) -> Result<u128, StoreError> { Ok(u128::from_le_bytes(self.raw(16)?.try_into().map_err(|_| StoreError::Corrupt)?)) }
+
+    pub(crate) fn flag(&mut self) -> Result<bool, StoreError> {
+        match self.u8()? { 0 => Ok(false), 1 => Ok(true), _ => Err(StoreError::Corrupt) }
+    }
+
+    pub(crate) fn bytes(&mut self) -> Result<&'a [u8], StoreError> {
+        let len = self.u32()? as usize;
+        self.raw(len)
+    }
+
+    pub(crate) fn text(&mut self) -> Result<&'a str, StoreError> { core::str::from_utf8(self.bytes()?).map_err(|_| StoreError::Corrupt) }
+
+    pub(crate) fn hash(&mut self) -> Result<BlockHash, StoreError> {
+        let high = self.u128()?;
+        Ok(BlockHash { high, low: self.u128()? })
+    }
+
+    /// Refuses bytes that nothing reads.
+    pub(crate) fn finish(self) -> Result<(), StoreError> { if self.bytes.is_empty() { Ok(()) } else { Err(StoreError::Corrupt) } }
+}
+
+/// The length, its complement, and the checksum.
+const FRAME_BYTES: usize = 12;
+
+/// Frames a payload. The complement tells a damaged length from one that a crash cut short.
+pub(crate) fn frame(payload: &[u8]) -> Result<Vec<u8>, StoreError> {
+    let len = u32::try_from(payload.len()).map_err(|_| StoreError::Limit)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(payload.len().saturating_add(FRAME_BYTES)).map_err(|_| StoreError::Allocation)?;
+    put_u32(&mut out, len)?;
+    put_u32(&mut out, !len)?;
+    put_raw(&mut out, payload)?;
+    put_u32(&mut out, crc32c(payload))?;
+    Ok(out)
+}
+
+fn is_blank(bytes: &[u8]) -> bool {
+    for byte in bytes { if *byte != 0 { return false; } }
+    true
+}
+
+/// The first record, and the bytes after it. Nothing if a crash cut it off, which leaves less than the record, or room
+/// that nothing was written to. Anything else that isn't whole was damaged, and is refused.
+pub(crate) fn unframe<'a>(bytes: &'a [u8]) -> Result<Option<(&'a [u8], &'a [u8])>, StoreError> {
+    let mut fields = Fields::new(bytes);
+    let (Ok(len), Ok(check)) = (fields.u32(), fields.u32()) else { return Ok(None); };
+    if check != !len { return if is_blank(bytes) { Ok(None) } else { Err(StoreError::Corrupt) }; }
+    let (Ok(payload), Ok(crc)) = (fields.raw(len as usize), fields.u32()) else { return Ok(None); };
+    if crc32c(payload) != crc { return Err(StoreError::Corrupt); }
+    Ok(Some((payload, fields.rest())))
+}
+
+/// The payload of a file that is one record. Such a file is renamed into its place, so a cut is damage as well.
+pub(crate) fn unframe_whole(bytes: &[u8]) -> Result<&[u8], StoreError> {
+    match unframe(bytes)? { Some((payload, [])) => Ok(payload), _ => Err(StoreError::Corrupt) }
+}

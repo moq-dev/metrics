@@ -21,7 +21,7 @@
 
 A limit on cardinality is no reason to send a batch again, so what is over it is dropped, counted and committed. So is a histogram that is larger than the whole budget. A Delta sample that only lacks bytes refuses its batch.
 
-After a restart, `seed_cumulative_baseline` restores the last value of a counter and its time, so an older sample that comes again is late, and `set_forgotten_ms` says that older streams may have been counted already. No lifetime is then counted again.
+`seed_cumulative_baseline` moves a counter or a histogram on to a snapshot that was counted elsewhere: its last one after a restart, or a later one that went straight to storage. An older sample that comes again is then late, and the next one adds only the difference. It does nothing for a stream that is already that far. `set_forgotten_ms` says that older streams may have been counted already, and so does a baseline that no limit has room for. No lifetime is then counted again.
 
 Wire v4 groups by typed `SeriesKind`. A change in cumulative start time or a verified label override can leave several groups for one ring series. Ingestion merges their pending points by timestamp, preserving push order for equal timestamps and breaking ties by first group use. Other series keep their original positions for admission. The merge uses fixed scratch space bounded by the wire limit of 1,024 samples.
 

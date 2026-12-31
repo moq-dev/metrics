@@ -1,0 +1,63 @@
+//! A chunk from samples in any order, for whoever writes the first block of a series. What shares an instant is put
+//! together as a merge would, so a flush and a merge can't disagree.
+
+use metrics_block::{Chunk, Latest, SeriesKind};
+use metrics_core::{Finite, NonNegativeFinite};
+use metrics_sketch::ExpHistogram;
+use crate::error::{CompactError, of_block, refused};
+use crate::order::sort;
+use crate::points::{Columns, Points};
+use crate::rollup::{Amount, Count, Level, Point, Sample};
+
+/// One sample of a raw series. Those of counters and histograms are increases.
+#[derive(Drop)]
+pub enum RawSample {
+    Integer(u64),
+    Float(NonNegativeFinite),
+    Signed(i64),
+    Real(Finite),
+    Histogram(ExpHistogram),
+}
+
+/// The samples and the ends of one series.
+#[derive(Drop)]
+pub struct Samples { kind: SeriesKind, points: Points, ends: Vec<u64> }
+
+fn add<S: Sample>(out: &mut Vec<Point<S>>, ts_ms: u64, start_ms: Option<u64>, resets: u64, sample: S) -> Result<(), CompactError> {
+    out.try_push(Point { ts_ms, start_ms, resets, is_known: false, sample }).map_err(|_| CompactError::Allocation)
+}
+
+impl Samples {
+    pub fn new(kind: SeriesKind) -> Samples { Samples { kind, points: Points::new(kind), ends: Vec::new() } }
+
+    pub fn kind(&self) -> SeriesKind { self.kind }
+    pub fn is_empty(&self) -> bool { self.points.len() == 0 && self.ends.is_empty() }
+
+    /// Refuses a sample that isn't of the kind. `resets` says how often a cumulative source started over in it.
+    pub fn push(&mut self, ts_ms: u64, start_ms: Option<u64>, resets: u64, sample: RawSample) -> Result<(), CompactError> {
+        match (&mut self.points, sample) {
+            (Points::Counts(out), RawSample::Integer(value)) => add(out, ts_ms, start_ms, resets, Count(value)),
+            (Points::Amounts(out), RawSample::Float(value)) => add(out, ts_ms, start_ms, resets, Amount(value)),
+            (Points::Ints(out), RawSample::Signed(value)) => add(out, ts_ms, start_ms, resets, Level(value)),
+            (Points::Reals(out), RawSample::Real(value)) => add(out, ts_ms, start_ms, resets, Level(value)),
+            (Points::Histograms(out), RawSample::Histogram(value)) => add(out, ts_ms, start_ms, resets, value),
+            _ => refused(CompactError::Invalid),
+        }
+    }
+
+    pub fn end(&mut self, ts_ms: u64) -> Result<(), CompactError> { self.ends.try_push(ts_ms).map_err(|_| CompactError::Allocation) }
+
+    /// The chunk, and whether every sum fit. `None` if there is nothing.
+    pub fn chunk(self, latest: Option<Latest>) -> Result<(Option<Chunk>, bool), CompactError> {
+        if self.is_empty() { return Ok((None, true)); }
+        let Samples { kind, points, mut ends } = self;
+        sort(&mut ends)?;
+        let mut once: Vec<u64> = Vec::new();
+        for end in ends { if once.last() != Some(&end) { once.try_push(end).map_err(|_| CompactError::Allocation)?; } }
+        let (points, is_exact) = points.settle(1)?;
+        let (Columns { timestamps, starts, resets, has_resets }, values) = points.columns()?;
+        let starts = if kind.is_gauge() { Vec::new() } else { starts };
+        let resets = if has_resets { resets } else { Vec::new() };
+        Ok((Some(Chunk::new(kind, timestamps, starts, resets, values, once, latest).map_err(of_block)?), is_exact))
+    }
+}

@@ -37,6 +37,10 @@ A sum that passes its type stays at the greatest value, and marks its scope as `
 
 **A block is merged once the next tier has it.** Otherwise it might be merged with one that is rolled up, and could be neither rolled up nor left out. A flush that came twice is in no merge, and goes with the retention of its tier.
 
+## The first block of a series
+
+`Samples` takes the raw samples of one series in any order and gives a `Chunk`. What shares an instant is put together by the rules above, so whoever writes the first block can't disagree with a later merge.
+
 ## Retention
 
 `Retention::new` takes how long memory and each tier keep data, and refuses windows that get shorter from a finer to a coarser tier. `Policy::set` takes a validated `metrics_core::Scope` and gives that scope and all below it their own retention. A block that scopes share stays for whichever keeps it longest.

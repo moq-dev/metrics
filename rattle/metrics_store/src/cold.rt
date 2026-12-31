@@ -1,0 +1,271 @@
+//! Tier 3 immutable object names, a mock object backend, and bounded local cache.
+
+use metrics_block::{BlockHash, Index, Resolution};
+use metrics_core::Scope;
+use metrics_core::scope::CoreError;
+use crate::codec::of_block;
+use crate::error::StoreError;
+use crate::source::tenant_of;
+
+fn resolution_text(resolution: Resolution) -> &'static str {
+    match resolution {
+        Resolution::Raw => "raw",
+        Resolution::OneMinute => "1m",
+        Resolution::OneHour => "1h",
+    }
+}
+
+fn push_decimal_19(out: &mut String, value: u64) -> Result<(), StoreError> {
+    let mut digits = [0u8; 19];
+    let mut left = value;
+    for offset in 0..19 {
+        let at = 18usize.saturating_sub(offset);
+        digits[at] = b'0' + (left % 10) as u8;
+        left /= 10;
+    }
+    if left != 0 { return Err(StoreError::Limit); }
+    for digit in digits { out.try_push(digit as char).map_err(|_| StoreError::Allocation)?; }
+    Ok(())
+}
+
+fn hex_digit(value: u8) -> char {
+    match value { 0..=9 => (b'0' + value) as char, 10..=15 => (b'a' + value.saturating_sub(10)) as char, _ => '\0' }
+}
+
+fn push_hex_u128(out: &mut String, value: u128) -> Result<(), StoreError> {
+    for offset in 0..32 {
+        let shift = 31usize.saturating_sub(offset);
+        let bits = (shift as u32).saturating_mul(4);
+        let nibble = ((value >> bits) & 0xf) as u8;
+        out.try_push(hex_digit(nibble)).map_err(|_| StoreError::Allocation)?;
+    }
+    Ok(())
+}
+
+fn push_hash(out: &mut String, hash: BlockHash) -> Result<(), StoreError> {
+    push_hex_u128(out, hash.high)?;
+    push_hex_u128(out, hash.low)
+}
+
+fn push(out: &mut String, letter: char) -> Result<(), StoreError> { out.try_push(letter).map_err(|_| StoreError::Allocation) }
+fn push_text(out: &mut String, text: &str) -> Result<(), StoreError> { out.try_push_str(text).map_err(|_| StoreError::Allocation) }
+
+/// File systems take names of up to 255 bytes, and some room is left for what a backend adds to them.
+const MAX_SEGMENT_BYTES: usize = 200;
+
+/// Writes one segment of a scope so that every backend can have it as the name of a directory. Two segments never get the
+/// same name. An escape is `%` and two capital hex digits, so the names that start with `%root` and `%sha256` are no text's.
+fn push_segment(out: &mut String, segment: &str) -> Result<(), StoreError> {
+    let mut name = String::new();
+    for byte in segment.as_bytes() {
+        let is_plain = byte.is_ascii_alphanumeric() || *byte == b'-' || *byte == b'_' || (*byte == b'.' && !name.is_empty());
+        if is_plain { push(&mut name, *byte as char)?; continue; }
+        push(&mut name, '%')?;
+        for digit in [*byte >> 4, *byte & 0xf] { push(&mut name, hex_digit(digit).to_ascii_uppercase())?; }
+    }
+    if name.len() <= MAX_SEGMENT_BYTES { return push_text(out, name.as_str()); }
+    push_text(out, "%sha256-")?;
+    push_hash(out, BlockHash::of(segment.as_bytes()).map_err(of_block)?)
+}
+
+/// Checks the name of a tenant, which is the first segment of a scope, as nothing below it is stored apart.
+pub(crate) fn tenant_scope(tenant: Option<&str>) -> Result<Option<Scope>, StoreError> {
+    let Some(tenant) = tenant else { return Ok(None); };
+    let scope = Scope::parse(tenant).map_err(|error| match error { CoreError::Allocation => StoreError::Allocation, CoreError::Invalid => StoreError::Invalid })?;
+    if tenant_of(tenant).len() != tenant.len() { return Err(StoreError::Unsupported); }
+    Ok(Some(scope))
+}
+
+/// The directory of the tenant that a scope is of, with a slash at its end. What no tenant has is in one of its own.
+fn directory(scope: &Option<Scope>) -> Result<String, StoreError> {
+    let mut out = String::new();
+    let Some(scope) = scope else { push_text(&mut out, "%root/")?; return Ok(out); };
+    push_segment(&mut out, tenant_of(scope.as_str()))?;
+    push(&mut out, '/')?;
+    Ok(out)
+}
+
+/// The directory that has all blocks of a tenant and no others, or that of what no tenant has.
+pub fn partition(tenant: Option<&str>) -> Result<String, StoreError> { directory(&tenant_scope(tenant)?) }
+
+/// The name of an immutable block, which has its tenant, resolution, times and hash.
+#[derive(Eq, PartialEq, Drop)]
+pub struct ColdKey { key: String }
+
+impl ColdKey {
+    /// The range is half-open and must be nonempty.
+    pub fn new(scope: &Option<Scope>, resolution: Resolution, start_ms: u64, end_ms: u64, hash: BlockHash) -> Result<ColdKey, StoreError> {
+        if start_ms >= end_ms { return Err(StoreError::Invalid); }
+        let mut key = directory(scope)?;
+        push_text(&mut key, resolution_text(resolution))?;
+        push(&mut key, '/')?;
+        push_decimal_19(&mut key, start_ms)?;
+        push(&mut key, '-')?;
+        push_decimal_19(&mut key, end_ms)?;
+        push(&mut key, '-')?;
+        push_hash(&mut key, hash)?;
+        push_text(&mut key, ".blk")?;
+        Ok(ColdKey { key })
+    }
+
+    pub fn as_str(&self) -> &str { &self.key }
+}
+
+#[derive(Drop)]
+struct Object {
+    key: String,
+    bytes: Vec<u8>,
+}
+
+/// An object store in memory, with the conditional create and the prefix delete that the native backends have. It is for
+/// tests and simulations.
+#[derive(Drop)]
+pub struct MockStore { objects: Vec<Object> }
+
+impl MockStore {
+    pub fn new() -> Result<MockStore, StoreError> { Ok(MockStore { objects: Vec::new() }) }
+
+    pub fn put_if_absent(&mut self, key: &str, bytes: &[u8]) -> Result<bool, StoreError> {
+        for object in &self.objects { if object.key == key { return Ok(false); } }
+        let mut owned_key = String::new();
+        owned_key.try_push_str(key).map_err(|_| StoreError::Allocation)?;
+        let mut owned_bytes = Vec::new();
+        owned_bytes.try_extend_from_copies(bytes).map_err(|_| StoreError::Allocation)?;
+        self.objects.try_push(Object { key: owned_key, bytes: owned_bytes }).map_err(|_| StoreError::Allocation)?;
+        Ok(true)
+    }
+
+    pub fn get(&mut self, key: &str) -> Result<Vec<u8>, StoreError> {
+        for object in &self.objects {
+            if object.key == key {
+                let mut bytes = Vec::new();
+                bytes.try_extend_from_copies(&object.bytes).map_err(|_| StoreError::Allocation)?;
+                return Ok(bytes);
+            }
+        }
+        Err(StoreError::NotFound)
+    }
+
+    pub fn delete_prefix(&mut self, prefix: &str) -> Result<u32, StoreError> {
+        if prefix.is_empty() { return Err(StoreError::Invalid); }
+        let mut scoped = String::new();
+        scoped.try_push_str(prefix).map_err(|_| StoreError::Allocation)?;
+        if !scoped.as_str().ends_with('/') { scoped.try_push('/').map_err(|_| StoreError::Allocation)?; }
+        let before = self.objects.len();
+        self.objects.retain(|object| !object.key.starts_with(scoped.as_str()));
+        u32::try_from(before.saturating_sub(self.objects.len())).map_err(|_| StoreError::Limit)
+    }
+
+    pub fn len(&self) -> usize { self.objects.len() }
+
+    pub fn list(&self, prefix: &str, start_after: Option<&str>) -> Result<Vec<String>, StoreError> {
+        let mut scoped = String::new();
+        scoped.try_push_str(prefix).map_err(|_| StoreError::Allocation)?;
+        if !scoped.is_empty() && !scoped.as_str().ends_with('/') { scoped.try_push('/').map_err(|_| StoreError::Allocation)?; }
+        let mut keys: Vec<String> = Vec::new();
+        for object in &self.objects {
+            if object.key.starts_with(scoped.as_str()) && start_after.map_or(true, |after| object.key.as_str() > after) {
+                let mut key = String::new();
+                key.try_push_str(object.key.as_str()).map_err(|_| StoreError::Allocation)?;
+                keys.try_reserve(1).map_err(|_| StoreError::Allocation)?;
+                let mut carried = key;
+                for item in &mut keys {
+                    if carried.as_str() < item.as_str() { std::mem::swap(item, &mut carried); }
+                }
+                keys.try_push(carried).map_err(|_| StoreError::Allocation)?;
+            }
+        }
+        Ok(keys)
+    }
+
+    pub fn delete(&mut self, key: &str) -> bool {
+        let before = self.objects.len();
+        self.objects.retain(|object| object.key != key);
+        self.objects.len() < before
+    }
+}
+
+#[derive(Drop)]
+struct CacheEntry {
+    key: String,
+    bytes: Vec<u8>,
+    charged: u64,
+    age: u64,
+}
+
+/// Bounded LRU cache. Admission charges raw bytes and the decoded footer/index
+/// before the entry becomes visible.
+#[derive(Drop)]
+pub struct BlockCache {
+    budget: u64,
+    used: u64,
+    clock: u64,
+    entries: Vec<CacheEntry>,
+}
+
+impl BlockCache {
+    pub fn new(budget: u64) -> Result<BlockCache, StoreError> {
+        if budget == 0 { return Err(StoreError::Invalid); }
+        Ok(BlockCache { budget, used: 0, clock: 0, entries: Vec::new() })
+    }
+
+    fn evict(&mut self) {
+        for _ in 0..self.entries.len() {
+            if self.used <= self.budget || self.entries.is_empty() { break; }
+            let mut oldest = 0usize;
+            let mut age = self.entries[0].age;
+            for (at, entry) in self.entries.iter().enumerate() {
+                if entry.age < age { oldest = at; age = entry.age; }
+            }
+            if oldest >= self.entries.len() { break; }
+            let entry = self.entries.remove(oldest);
+            self.used = self.used.saturating_sub(entry.charged);
+        }
+    }
+
+    pub fn insert(&mut self, key: &str, bytes: &[u8], decoded_index_bytes: u64) -> Result<bool, StoreError> {
+        let charged = (bytes.len() as u64).checked_add(decoded_index_bytes).ok_or(StoreError::Limit)?;
+        if charged > self.budget { return Ok(false); }
+        let mut owned_key = String::new();
+        owned_key.try_push_str(key).map_err(|_| StoreError::Allocation)?;
+        let mut owned_bytes = Vec::new();
+        owned_bytes.try_extend_from_copies(bytes).map_err(|_| StoreError::Allocation)?;
+        let mut at = 0usize;
+        for index in 0..self.entries.len() {
+            at = index;
+            if self.entries.get(at).map(|entry| entry.key.as_str()) == Some(key) {
+                let old = self.entries.remove(at);
+                self.used = self.used.saturating_sub(old.charged);
+                break;
+            }
+        }
+        self.clock = self.clock.saturating_add(1);
+        self.entries.try_push(CacheEntry { key: owned_key, bytes: owned_bytes, charged, age: self.clock }).map_err(|_| StoreError::Allocation)?;
+        self.used = self.used.saturating_add(charged);
+        self.evict();
+        Ok(self.entries.iter().any(|entry| entry.key == key))
+    }
+
+    /// Admits a whole block. Its footer is decoded first, so a malformed block never takes room, and the entry is charged
+    /// for the index that a reader decodes from it.
+    pub fn insert_block(&mut self, key: &str, block: &[u8]) -> Result<bool, StoreError> {
+        let index = Index::open(block, block.len() as u64).map_err(of_block)?;
+        self.insert(key, block, index.decoded_heap_bytes())
+    }
+
+    pub fn get(&mut self, key: &str) -> Result<Vec<u8>, StoreError> {
+        let mut found = None;
+        for (at, entry) in self.entries.iter().enumerate() { if entry.key == key { found = Some(at); break; } }
+        let Some(at) = found else { return Err(StoreError::NotFound); };
+        self.clock = self.clock.saturating_add(1);
+        let entry = self.entries.get_mut(at).ok_or(StoreError::NotFound)?;
+        entry.age = self.clock;
+        let mut bytes = Vec::new();
+        bytes.try_extend_from_copies(&entry.bytes).map_err(|_| StoreError::Allocation)?;
+        Ok(bytes)
+    }
+
+    pub fn used_bytes(&self) -> u64 { self.used }
+    pub fn len(&self) -> usize { self.entries.len() }
+}
+

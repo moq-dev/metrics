@@ -1,0 +1,253 @@
+//! Bounded durable deduplication.
+
+use crate::codec::{Fields, frame, put_len, put_u128, put_u64, put_u8, unframe_whole};
+use crate::error::StoreError;
+
+pub const BATCH_WINDOW: u64 = 128;
+
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum Known { New, Duplicate, Stale }
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct RunWatermark { pub run_id: u128, pub newest: u64, pub applied: u128 }
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct EmitterWatermark {
+    pub emitter_id: u64,
+    pub seen_ms: u64,
+    pub current: RunWatermark,
+    pub previous: Option<RunWatermark>,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+struct RequestDedup { digest: u128, expires_ms: u64 }
+
+#[derive(Drop)]
+pub struct DedupCheckpoint {
+    emitters: Vec<EmitterWatermark>,
+    /// Emitters that weren't seen for longer than the others. A retry of theirs is still told apart.
+    evicted: Vec<EmitterWatermark>,
+    requests: Vec<RequestDedup>,
+    forgotten_watermark_ms: u64,
+    max_emitters: usize,
+    max_requests: usize,
+}
+
+impl RunWatermark {
+    pub fn new(run_id: u128, newest: u64) -> Result<RunWatermark, StoreError> {
+        if run_id == 0 { return Err(StoreError::Invalid); }
+        Ok(RunWatermark { run_id, newest, applied: 0 })
+    }
+
+    pub fn knows(&self, batch_id: u64) -> Known {
+        if batch_id > self.newest { return Known::New; }
+        let behind = self.newest - batch_id;
+        if behind >= BATCH_WINDOW { return Known::Stale; }
+        if self.applied & (1u128 << behind as u32) != 0 { Known::Duplicate } else { Known::New }
+    }
+
+    pub fn commit(&mut self, batch_id: u64) {
+        if batch_id > self.newest {
+            let ahead = batch_id - self.newest;
+            self.applied = if ahead < BATCH_WINDOW { (self.applied << ahead as u32) | 1 } else { 1 };
+            self.newest = batch_id;
+        } else {
+            let behind = self.newest - batch_id;
+            if behind < BATCH_WINDOW { self.applied |= 1u128 << behind as u32; }
+        }
+    }
+}
+
+impl EmitterWatermark {
+    fn commit(&mut self, run_id: u128, batch_id: u64, seen_ms: u64) -> Result<(), StoreError> {
+        if self.current.run_id != run_id {
+            if let Some(previous) = &mut self.previous {
+                if previous.run_id == run_id { previous.commit(batch_id); self.seen_ms = seen_ms; return Ok(()); }
+            }
+            let run = RunWatermark::new(run_id, batch_id)?;
+            self.previous = Some(self.current);
+            self.current = run;
+        }
+        self.current.commit(batch_id);
+        self.seen_ms = seen_ms;
+        Ok(())
+    }
+
+    fn knows(&self, run_id: u128, batch_id: u64) -> Option<Known> {
+        if self.current.run_id == run_id { return Some(self.current.knows(batch_id)); }
+        match &self.previous { Some(previous) if previous.run_id == run_id => Some(previous.knows(batch_id)), _ => None }
+    }
+}
+
+fn oldest_of(emitters: &[EmitterWatermark]) -> Option<usize> {
+    let mut oldest = None;
+    let mut seen_ms = u64::MAX;
+    for (at, emitter) in emitters.iter().enumerate() {
+        if oldest.is_none() || emitter.seen_ms < seen_ms { oldest = Some(at); seen_ms = emitter.seen_ms; }
+    }
+    oldest
+}
+
+impl DedupCheckpoint {
+    pub fn new(max_emitters: usize, max_requests: usize, forgotten_watermark_ms: u64) -> Result<DedupCheckpoint, StoreError> {
+        if max_emitters == 0 { return Err(StoreError::Invalid); }
+        Ok(DedupCheckpoint { emitters: Vec::new(), evicted: Vec::new(), requests: Vec::new(), forgotten_watermark_ms, max_emitters, max_requests })
+    }
+
+    fn emitter(&self, id: u64) -> Option<usize> {
+        for (at, item) in self.emitters.iter().enumerate() { if item.emitter_id == id { return Some(at); } }
+        None
+    }
+
+    pub fn knows(&self, emitter_id: u64, run_id: u128, batch_id: u64) -> Known {
+        for list in [&self.emitters, &self.evicted] {
+            for emitter in list {
+                if emitter.emitter_id != emitter_id { continue; }
+                if let Some(known) = emitter.knows(run_id, batch_id) { return known; }
+            }
+        }
+        Known::New
+    }
+
+    /// Moves the emitter that was seen the longest ago to the evicted ones, which are as many again.
+    fn evict_oldest(&mut self) -> Result<(), StoreError> {
+        let Some(oldest) = oldest_of(&self.emitters) else { return Ok(()); };
+        self.evicted.try_reserve(1).map_err(|_| StoreError::Allocation)?;
+        let Some(emitter) = self.emitters.get(oldest) else { return Ok(()); };
+        let emitter = *emitter;
+        self.evicted.retain(|old| old.emitter_id != emitter.emitter_id);
+        if self.evicted.len() >= self.max_emitters {
+            if let Some(gone) = oldest_of(&self.evicted) { if gone < self.evicted.len() { self.evicted.remove(gone); } }
+        }
+        self.evicted.try_push(emitter).map_err(|_| StoreError::Allocation)?;
+        if oldest < self.emitters.len() { self.emitters.remove(oldest); }
+        Ok(())
+    }
+
+    /// Notes that a batch counts. Without memory nothing changes for it.
+    pub fn commit(&mut self, emitter_id: u64, run_id: u128, batch_id: u64, seen_ms: u64) -> Result<(), StoreError> {
+        if let Some(at) = self.emitter(emitter_id) {
+            let emitter = self.emitters.get_mut(at).ok_or(StoreError::Invalid)?;
+            return emitter.commit(run_id, batch_id, seen_ms);
+        }
+        let mut emitter = match self.evicted.iter().find(|old| old.emitter_id == emitter_id) {
+            Some(known) => *known,
+            None => EmitterWatermark { emitter_id, seen_ms, current: RunWatermark::new(run_id, batch_id)?, previous: None },
+        };
+        emitter.commit(run_id, batch_id, seen_ms)?;
+        if self.emitters.len() >= self.max_emitters { self.evict_oldest()?; }
+        self.emitters.try_push(emitter).map_err(|_| StoreError::Allocation)?;
+        self.evicted.retain(|old| old.emitter_id != emitter_id);
+        Ok(())
+    }
+
+    /// Whether a new request can be remembered, once those that are over by now are gone.
+    pub fn has_request_room(&self, now_ms: u64) -> bool {
+        let mut live = 0usize;
+        for item in &self.requests { if item.expires_ms > now_ms { live = live.saturating_add(1); } }
+        live < self.max_requests
+    }
+
+    /// Remembers a request until it expires. If there is no room this refuses it, since letting another go would let that
+    /// one count twice.
+    pub fn remember_request(&mut self, digest: u128, expires_ms: u64) -> Result<(), StoreError> {
+        for item in &mut self.requests { if item.digest == digest { item.expires_ms = item.expires_ms.max(expires_ms); return Ok(()); } }
+        if self.requests.len() >= self.max_requests { return Err(StoreError::Backpressure); }
+        self.requests.try_push(RequestDedup { digest, expires_ms }).map_err(|_| StoreError::Allocation)
+    }
+
+    pub fn request_known(&self, digest: u128, now_ms: u64) -> bool {
+        for item in &self.requests { if item.digest == digest && item.expires_ms > now_ms { return true; } }
+        false
+    }
+
+    pub fn tick(&mut self, now_ms: u64) {
+        self.requests.retain(|item| item.expires_ms > now_ms);
+    }
+
+    /// Streams that nothing is known of may have been counted up to this time, so the ring counts none of their lifetimes
+    /// from before it.
+    pub fn forgotten_watermark_ms(&self) -> u64 { self.forgotten_watermark_ms }
+    pub(crate) fn set_forgotten_ms(&mut self, unix_ms: u64) { self.forgotten_watermark_ms = self.forgotten_watermark_ms.max(unix_ms); }
+    pub fn emitter_count(&self) -> usize { self.emitters.len() }
+
+    /// The checkpoint as one framed record.
+    pub fn encode(&self) -> Result<Vec<u8>, StoreError> {
+        let mut out = Vec::new();
+        self.write(&mut out)?;
+        frame(&out)
+    }
+
+    /// Refuses more than the limits, so a checkpoint can't make a store hold more than it was set up for.
+    pub fn decode(bytes: &[u8], max_emitters: usize, max_requests: usize) -> Result<DedupCheckpoint, StoreError> {
+        let mut fields = Fields::new(unframe_whole(bytes)?);
+        let checkpoint = DedupCheckpoint::read(&mut fields, max_emitters, max_requests)?;
+        fields.finish()?;
+        Ok(checkpoint)
+    }
+
+    pub(crate) fn write(&self, out: &mut Vec<u8>) -> Result<(), StoreError> {
+        put_u64(out, self.forgotten_watermark_ms)?;
+        for list in [&self.emitters, &self.evicted] {
+            put_len(out, list.len())?;
+            for emitter in list { emitter.write(out)?; }
+        }
+        put_len(out, self.requests.len())?;
+        for request in &self.requests { put_u128(out, request.digest)?; put_u64(out, request.expires_ms)?; }
+        Ok(())
+    }
+
+    pub(crate) fn read(fields: &mut Fields<'_>, max_emitters: usize, max_requests: usize) -> Result<DedupCheckpoint, StoreError> {
+        let mut checkpoint = DedupCheckpoint::new(max_emitters, max_requests, fields.u64()?)?;
+        checkpoint.emitters = read_emitters(fields, max_emitters)?;
+        checkpoint.evicted = read_emitters(fields, max_emitters)?;
+        let requests = fields.u32()? as usize;
+        if requests > max_requests { return Err(StoreError::Limit); }
+        for _ in 0..requests {
+            let digest = fields.u128()?;
+            checkpoint.requests.try_push(RequestDedup { digest, expires_ms: fields.u64()? }).map_err(|_| StoreError::Allocation)?;
+        }
+        Ok(checkpoint)
+    }
+}
+
+impl RunWatermark {
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), StoreError> {
+        put_u128(out, self.run_id)?;
+        put_u64(out, self.newest)?;
+        put_u128(out, self.applied)
+    }
+
+    fn read(fields: &mut Fields<'_>) -> Result<RunWatermark, StoreError> {
+        let run_id = fields.u128()?;
+        if run_id == 0 { return Err(StoreError::Corrupt); }
+        let newest = fields.u64()?;
+        Ok(RunWatermark { run_id, newest, applied: fields.u128()? })
+    }
+}
+
+impl EmitterWatermark {
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), StoreError> {
+        put_u64(out, self.emitter_id)?;
+        put_u64(out, self.seen_ms)?;
+        self.current.write(out)?;
+        match &self.previous { None => put_u8(out, 0), Some(previous) => { put_u8(out, 1)?; previous.write(out) } }
+    }
+
+    fn read(fields: &mut Fields<'_>) -> Result<EmitterWatermark, StoreError> {
+        let emitter_id = fields.u64()?;
+        let seen_ms = fields.u64()?;
+        let current = RunWatermark::read(fields)?;
+        let previous = if fields.flag()? { Some(RunWatermark::read(fields)?) } else { None };
+        Ok(EmitterWatermark { emitter_id, seen_ms, current, previous })
+    }
+}
+
+fn read_emitters(fields: &mut Fields<'_>, most: usize) -> Result<Vec<EmitterWatermark>, StoreError> {
+    let count = fields.u32()? as usize;
+    if count > most { return Err(StoreError::Limit); }
+    let mut emitters = Vec::new();
+    for _ in 0..count { emitters.try_push(EmitterWatermark::read(fields)?).map_err(|_| StoreError::Allocation)?; }
+    Ok(emitters)
+}

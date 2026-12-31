@@ -36,7 +36,6 @@ Decided 2026-12-28 (afk, /quest-afk):
 
 ## Required
 
-- [Tier 2 micro-block durability and Tier 3 cold object-store (metrics_store)](/quest/m2/object-store-cold-tier.md) - durable ingest destination
 - [Assemble native x86-64 Linux Rattle server binary and HTTP/JSON API](/quest/m3/native-server-and-http.md) - hosts the `PUBLISH` listener on its transport-agnostic `Engine`
 
 ## Related

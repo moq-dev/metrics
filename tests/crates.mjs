@@ -4,6 +4,9 @@ import { globSync, readFileSync } from "node:fs";
 
 // Crates that touch the OS declare syscalls with calls_named instead of defaulting to no_more.
 const OS_FACING = [];
+// Crates whose functions hold a std::sync lock, which the standard library promises nothing tighter of than allocations.
+// They pass every other rule. Shrink-only as well: drop a crate once the pinned Rattle bounds its locks.
+const HOLDS_LOCKS = ["metrics_store_linux"];
 // Shrink-only: drop a crate in the change that makes it pass. Never add one.
 const WITHOUT_NO_MORE_DEFAULT = [];
 const WITH_MODULE_ALLOWANCES = [];
@@ -26,11 +29,11 @@ function toml(text) {
 }
 
 // Returns every problem in a repository given as a map from path to text.
-function problems(files, { osFacing, withoutNoMoreDefault, withModuleAllowances }) {
+function problems(files, { osFacing, holdsLocks, withoutNoMoreDefault, withModuleAllowances }) {
 	const found = [];
 	const crates = [...files.keys()].flatMap((path) => /^rattle\/([^/]+)\/snek\.toml$/.exec(path)?.[1] ?? []);
 
-	for (const [list, names] of Object.entries({ osFacing, withoutNoMoreDefault, withModuleAllowances })) {
+	for (const [list, names] of Object.entries({ osFacing, holdsLocks, withoutNoMoreDefault, withModuleAllowances })) {
 		for (const name of names) {
 			if (!crates.includes(name)) found.push(`${name} no longer exists. Remove it from ${list} in tests/crates.mjs`);
 		}
@@ -55,6 +58,7 @@ function problems(files, { osFacing, withoutNoMoreDefault, withModuleAllowances 
 		} else {
 			found.push(
 				...allowanceProblems(path, text, {
+					holdsLocks: holdsLocks.includes(name),
 					lacksDefault: withoutNoMoreDefault.includes(name),
 					hasModules: withModuleAllowances.includes(name),
 				}),
@@ -75,7 +79,7 @@ function closure(files, crate) {
 }
 
 function gateProblems(files, name) {
-	const key = `test-${name.replace(/^metrics_/, "")}`;
+	const key = `test-${name.replace(/^metrics_/, "").replaceAll("_", "-")}`;
 	const task = toml(files.get("quest.toml")).tests[key];
 	if (task?.tier !== "gate" || !task.tags?.includes("crate") || !task.run.startsWith(`just test-crate ${name} `)) {
 		return [`Missing gate task [tests.${key}] for ${name}`];
@@ -121,14 +125,19 @@ function allowanceList(text) {
 	return /^allowances\s*=\s*\[([\s\S]*)\]\s*$/m.exec(withoutComments(text))?.[1];
 }
 
-function allowanceProblems(path, text, { lacksDefault, hasModules }) {
+function allowanceProblems(path, text, { holdsLocks, lacksDefault, hasModules }) {
 	const list = allowanceList(text);
 	// Reject anything unexpected, so no other spelling can slip past the checks below.
-	const entry = /\(\s*"([^"]*)"\s*,\s*(no_more|fallible_allocations)\s*\)/g;
+	const entry = holdsLocks
+		? /\(\s*"([^"]*)"\s*,\s*(no_more|fallible_allocations|allocations)\s*\)/g
+		: /\(\s*"([^"]*)"\s*,\s*(no_more|fallible_allocations)\s*\)/g;
 	if (list === undefined || !/^(\s*E\s*(,|$))*\s*$/.test(list.replace(entry, "E"))) {
 		return [`${path} must list only ("name", no_more) and ("name", fallible_allocations)`];
 	}
 	const entries = [...list.matchAll(entry)].map(([, prefix, allowance]) => ({ prefix, allowance }));
+	if (holdsLocks && !entries.some(({ allowance }) => allowance === "allocations")) {
+		return [`${path} needs no allocations. Remove its crate from holdsLocks in tests/crates.mjs`];
+	}
 	const defaults = entries.filter(({ prefix }) => prefix === "").map(({ allowance }) => allowance);
 	const isClosed = defaults.length === 1 && defaults[0] === "no_more";
 	if (lacksDefault) {
@@ -136,12 +145,12 @@ function allowanceProblems(path, text, { lacksDefault, hasModules }) {
 	}
 	const found = isClosed ? [] : [`${path} must have ("", no_more) as its only default`];
 	const modules = entries
-		.filter(({ prefix, allowance }) => prefix !== "" && allowance === "fallible_allocations" && !/::./.test(prefix))
+		.filter(({ prefix, allowance }) => prefix !== "" && allowance !== "no_more" && !/::./.test(prefix))
 		.map(({ prefix }) => prefix);
 	if (hasModules && modules.length === 0) {
 		found.push(`${path} names every function. Remove its crate from withModuleAllowances in tests/crates.mjs`);
 	} else if (!hasModules) {
-		found.push(...modules.map((prefix) => `${path} must name functions, not all of "${prefix}", as fallible_allocations`));
+		found.push(...modules.map((prefix) => `${path} must name functions, not all of "${prefix}", as able to allocate`));
 	}
 	return found;
 }
@@ -161,12 +170,13 @@ function repositoryProblems(files) {
 }
 
 function selfTest() {
-	const lists = { osFacing: ["metrics_os"], withoutNoMoreDefault: ["metrics_open"], withModuleAllowances: ["metrics_mods"] };
+	const lists = { osFacing: ["metrics_os"], holdsLocks: ["metrics_locks"], withoutNoMoreDefault: ["metrics_open"], withModuleAllowances: ["metrics_mods"] };
 	const allows = (entries) => `mod Allows where\nallowances = [\n${entries}\n]\n`;
 	const allowances = {
 		metrics_pure: allows('  ("", no_more), -- unrestricted\n  ("a::f", fallible_allocations),\n  ("b", no_more),'),
 		metrics_open: 'allowances = [("", fallible_allocations)]\n',
 		metrics_mods: allows('("", no_more),\n("a", fallible_allocations)'),
+		metrics_locks: allows('("", no_more),\n("a::f", allocations)'),
 		metrics_os: allows('("", calls_named ["read"])'),
 	};
 	const valid = new Map([["justfile", "# nix build nixpkgs#x\ntest:\n    just test-crate a a\n\ntest-crate crate:\n    nix develop --command just build\n"]]);
@@ -216,6 +226,11 @@ function selfTest() {
 		[edit("rattle/metrics_mods/specs/Allows.antt", '("a"', '(""'), 'must have ("", no_more)', "names every function"],
 		[edit(`${pure}/specs/Allows.antt`, '("b", no_more)', '("b", may_allocate)'), "must list only"],
 		[edit(`${pure}/specs/Allows.antt`, '("b", no_more)', '{- ("b", no_more) -}'), "must list only"],
+		[edit(`${pure}/specs/Allows.antt`, '"a::f", fallible_allocations', '"a::f", allocations'), "must list only"],
+		[edit("rattle/metrics_locks/specs/Allows.antt", '("", no_more)', '("", allocations)'), 'must have ("", no_more)'],
+		[edit("rattle/metrics_locks/specs/Allows.antt", '"a::f"', '"a"'), 'not all of "a"'],
+		[edit("rattle/metrics_locks/specs/Allows.antt", '("a::f", allocations)', '("a::f", no_more)'), "from holdsLocks"],
+		[edit("rattle/metrics_locks/src/lib.rt", "#![total]", ""), "lib.rt must declare #![total]"],
 		[edit("rattle/metrics_open/specs/Allows.antt", "fallible_allocations", "no_more"), "from withoutNoMoreDefault"],
 		[edit(`${pure}/specs/Allows.antt`, '"a::f"', '"a"'), 'not all of "a"'],
 		[edit(`${pure}/specs/Allows.antt`, '"a::f"', '"a::"'), 'not all of "a::"'],
@@ -263,6 +278,7 @@ if (process.argv[2] === "--self-test") {
 	const files = new Map(globSync(INPUTS).map((path) => [path, readFileSync(path, "utf8")]));
 	const found = problems(files, {
 		osFacing: OS_FACING,
+		holdsLocks: HOLDS_LOCKS,
 		withoutNoMoreDefault: WITHOUT_NO_MORE_DEFAULT,
 		withModuleAllowances: WITH_MODULE_ALLOWANCES,
 	});

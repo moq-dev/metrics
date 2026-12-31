@@ -2,7 +2,9 @@
 
 use std::marker::Model;
 use metrics_wire::batch::Batch;
+use metrics_sketch::ExpHistogram;
 use metrics_wire::model::{CounterValue, Event, Label, SamplePoint, SamplePointValue, SeriesGroup, MAX_BATCH_SAMPLES};
+use crate::adapter;
 use crate::delta::{Deltas, IngestDelta};
 use crate::emitter::{Emitter, Known};
 use crate::error::{BackpressureReason, Refusal, RingError, RingInitError};
@@ -154,13 +156,18 @@ fn take_point(groups: &[SeriesGroup], heads: &[u16], cursors: &mut [Cursor], slo
     Some((best as usize, point as usize))
 }
 
-/// The bytes that the Delta histograms of a batch need at most. All else that a Delta sample needs is reserved.
-fn delta_heap(batch: &Batch) -> u64 {
+/// Whether a sample is from before the live window, which has no room for it.
+fn is_late(timestamp_ms: u64, window_ms: u64, now_ms: u64) -> bool { timestamp_ms.saturating_add(window_ms) < now_ms }
+
+/// The bytes that the Delta histograms of a batch need at most. All else that a Delta sample needs is reserved. Those that
+/// are late by now need none, as they are dropped.
+fn delta_heap(batch: &Batch, window_ms: u64, now_ms: u64) -> u64 {
     let mut total = 0u64;
     for group in batch.groups() {
         if !group.kind().is_delta() { continue; }
         for index in 0..group.points().len() {
             if let Some(point) = group.points().get(index) {
+                if is_late(point.timestamp_ms(), window_ms, now_ms) { continue; }
                 if let Some(histogram) = point.histogram() { total = total.saturating_add(crate::adapter::heap_bytes(histogram)); }
             }
         }
@@ -272,7 +279,7 @@ impl HotRing {
             Known::Stale => return Err(IngestOutcome::Stale),
             Known::New => (),
         }
-        self.check_room(source, delta_heap(batch))
+        self.check_room(source, self.delta_heap(now, batch))
     }
 
     /// The same for several batches of one source that have to be applied together. Batches that already counted are
@@ -286,10 +293,12 @@ impl HotRing {
                 Known::Stale => return Err(IngestOutcome::Stale),
                 Known::New => (),
             }
-            bytes = bytes.saturating_add(delta_heap(batch));
+            bytes = bytes.saturating_add(self.delta_heap(now, batch));
         }
         self.check_room(source, bytes)
     }
+
+    fn delta_heap(&self, now: CollectorTime, batch: &Batch) -> u64 { delta_heap(batch, self.tables.limits.of.window_ms, self.now_ms.max(now.unix_ms())) }
 
     fn check(&self, now: CollectorTime, source: &Source, batch: &Batch) -> Result<(), IngestOutcome> {
         if !source.allows_batch(batch) { return Err(IngestOutcome::Unauthorized); }
@@ -768,31 +777,77 @@ impl HotRing {
         ensures repaid { specs.ledger.Repays self.old self.new }
     { self.forgotten_ms = Some(self.forgotten_ms.unwrap_or(0).max(unix_ms)); }
 
-    /// Restores what a cumulative counter last was before a restart, so that its next sample adds only the difference.
-    /// `last_ms` is the time of that value. A sample from before it, such as of a batch that comes again, is refused as late.
+    /// The series that keeps the state of this very stream, whether or not it had a sample yet. The labels are what a
+    /// source sent, under those that were verified for it.
+    pub fn find_series(&self, scope: &metrics_core::Scope, name: &str, labels: Stamped<'_>, kind: StreamKind) -> Option<SeriesKey> {
+        self.series_key(self.find(&Identity { scope: scope.as_str(), name, kind, class: SeriesClass::Exact, labels, plan: &[] })?)
+    }
+
+    /// Moves a cumulative stream on to a snapshot that was counted elsewhere, so that its next sample adds only the
+    /// difference. That is what it last was before a restart, or a later snapshot that went straight to storage.
+    /// `last_ms` is the time of the snapshot. A sample from before it, such as of a batch that comes again, is refused as
+    /// late. Gives `false` and changes nothing if the stream is already that far.
     ///
-    /// The labels are those that the series had, with the verified ones. Readers see the series once it has a sample.
-    /// This is for the collector's own recovery, and checks no grant.
-    pub fn seed_cumulative_baseline(&mut self, scope: &metrics_core::Scope, name: &str, labels: &metrics_wire::model::Labels, start_ms: Option<u64>, last_ms: u64, last_val: CounterValue) -> Result<(), RingError>
+    /// The labels are as for `find_series`. Readers see the series once it has a sample.
+    /// Without room for it, streams from before the snapshot count as seen, so its next sample adds nothing.
+    /// This is for the collector's own storage, and checks no grant.
+    pub fn seed_cumulative_baseline(&mut self, scope: &metrics_core::Scope, name: &str, labels: Stamped<'_>, start_ms: Option<u64>, last_ms: u64, last: SamplePointValue<'_>) -> Result<bool, RingError>
         ensures repaid { specs.ledger.Repays self.old self.new }
     {
         if !metrics_core::valid_text(name, metrics_wire::model::MAX_NAME_BYTES) { return Err(RingError::InvalidName); }
-        let kind = match last_val { CounterValue::Integer(_) => StreamKind::CumulativeInteger, CounterValue::Float(_) => StreamKind::CumulativeFloat };
-        let labels = Stamped { peer: labels.pairs(), verified: &[] };
+        let (kind, value, buckets) = match last {
+            SamplePointValue::Counter(value) => (match value { CounterValue::Integer(_) => StreamKind::CumulativeInteger, CounterValue::Float(_) => StreamKind::CumulativeFloat }, Some(value), None),
+            SamplePointValue::Histogram(value) => (StreamKind::CumulativeHistogram, None, Some(value)),
+            _ => return Err(RingError::InvalidKind),
+        };
         let identity = Identity { scope: scope.as_str(), name, kind, class: SeriesClass::Exact, labels, plan: &[] };
-        if self.find(&identity).is_some() { return Err(RingError::Exists); }
+        let found = self.find(&identity);
+        if let Some(id) = found {
+            if self.tables.series_of(id).map_or(false, |series| series.state.last_ms.map_or(false, |seen| seen >= last_ms)) { return Ok(false); }
+        }
+        let seated = match found { Some(id) => Ok(id), None => self.seat(&identity) };
+        match seated {
+            Ok(id) => self.rebase(id, start_ms, last_ms, value, buckets),
+            Err(error) => { self.set_forgotten_ms(last_ms); Err(error) }
+        }
+    }
+
+    /// Makes a series that has no sample yet.
+    fn seat(&mut self, identity: &Identity<'_>) -> Result<SeriesId, RingError>
+        ensures repaid { specs.ledger.Repays self.old self.new }
+    {
         let mut log = Journal::new();
         let mark = self.mark(&log);
-        match self.place(&mut log, &identity) {
+        match self.place(&mut log, identity) {
             Ok(id) => {
-                self.tables.set_baseline(id, start_ms, last_ms, last_val);
                 self.commit(log);
-                Ok(())
+                Ok(id)
             }
             Err(refusal) => {
                 self.undo(&mut log, mark);
                 Err(if refusal == Refusal::Allocation { RingError::AllocationFailed } else { RingError::Limit })
             }
         }
+    }
+
+    /// Puts a snapshot in the place of the last one of a series. The buckets of a histogram have to fit beside the old ones.
+    fn rebase(&mut self, id: SeriesId, start_ms: Option<u64>, last_ms: u64, value: Option<CounterValue>, buckets: Option<&ExpHistogram>) -> Result<bool, RingError>
+        ensures repaid { specs.ledger.Repays self.old self.new }
+    {
+        if let Some(buckets) = buckets {
+            if let Err(error) = self.replace_buckets(id, buckets) { self.set_forgotten_ms(last_ms); return Err(error); }
+        }
+        self.tables.set_baseline(id, start_ms, last_ms, value);
+        Ok(true)
+    }
+
+    fn replace_buckets(&mut self, id: SeriesId, buckets: &ExpHistogram) -> Result<(), RingError>
+        ensures repaid { specs.ledger.Repays self.old self.new }
+    {
+        if self.tables.budget.left() < adapter::heap_bytes(buckets) { return Err(RingError::Limit); }
+        let Ok(copy) = adapter::copy(buckets) else { return Err(RingError::AllocationFailed); };
+        // The same step takes back a snapshot, and pays for the one that it puts there.
+        self.undo_one(Op::Snapshot(id, Some(copy)));
+        Ok(())
     }
 }

@@ -1,0 +1,64 @@
+//! Items by the digest of their name, in the order that they came.
+//!
+//! The standard map finds and adds without ever failing for memory unseen, but doesn't promise that for a walk or a
+//! removal. So the items are in a list, and the map only says where.
+
+use std::collections::BTreeMap;
+use metrics_block::BlockHash;
+use crate::error::StoreError;
+
+#[derive(Drop)]
+pub struct Table<V> {
+    /// A place counts only if the item there has the same digest. What was made ready and never came has no such place.
+    places: BTreeMap<BlockHash, usize>,
+    items: Vec<(BlockHash, V)>,
+}
+
+impl<V> Table<V> {
+    pub(crate) fn new() -> Table<V> { Table { places: BTreeMap::new(), items: Vec::new() } }
+
+    pub(crate) fn len(&self) -> usize { self.items.len() }
+    pub(crate) fn is_empty(&self) -> bool { self.items.is_empty() }
+    pub(crate) fn items(&self) -> &[(BlockHash, V)] { &self.items }
+
+    fn place(&self, id: BlockHash) -> Option<usize> {
+        let at = *self.places.get(&id)?;
+        if self.items.get(at)?.0 == id { Some(at) } else { None }
+    }
+
+    pub(crate) fn has(&self, id: BlockHash) -> bool { self.place(id).is_some() }
+    pub(crate) fn get(&self, id: BlockHash) -> Option<&V> { Some(&self.items.get(self.place(id)?)?.1) }
+
+    pub(crate) fn get_mut(&mut self, id: BlockHash) -> Option<&mut V> {
+        let at = self.place(id)?;
+        Some(&mut self.items.get_mut(at)?.1)
+    }
+}
+
+impl<V: Drop> Table<V> {
+    pub(crate) fn into_items(self) -> Vec<(BlockHash, V)> { self.items }
+
+    fn put_place(&mut self, id: BlockHash, at: usize) -> Result<(), StoreError> {
+        if let Some(place) = self.places.get_mut(&id) { *place = at; return Ok(()); }
+        if self.places.try_put(id, at).is_err() { return Err(StoreError::Allocation); }
+        Ok(())
+    }
+
+    /// Takes all memory that `insert` needs for these, so that it can't fail for any of them. No item changes.
+    pub(crate) fn make_ready<T: Drop>(&mut self, fresh: &[(BlockHash, T)]) -> Result<(), StoreError> {
+        self.items.try_reserve(fresh.len()).map_err(|_| StoreError::Allocation)?;
+        for (id, _) in fresh { if !self.has(*id) { self.put_place(*id, self.items.len())?; } }
+        Ok(())
+    }
+
+    /// Adds an item, or puts it where the one with this digest is. Without memory nothing changes.
+    pub(crate) fn insert(&mut self, id: BlockHash, value: V) -> Result<(), StoreError> {
+        if let Some(at) = self.place(id) {
+            if let Some(slot) = self.items.get_mut(at) { slot.1 = value; }
+            return Ok(());
+        }
+        self.items.try_reserve(1).map_err(|_| StoreError::Allocation)?;
+        self.put_place(id, self.items.len())?;
+        self.items.try_push((id, value)).map_err(|_| StoreError::Allocation)
+    }
+}

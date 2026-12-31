@@ -1,0 +1,48 @@
+//! What a store promises when it takes a batch, and the segments of the log that keep the promise.
+
+use crate::codec::unframe;
+use crate::error::StoreError;
+
+/// When a batch counts as stored.
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum DurabilityMode {
+    /// Once the log has it.
+    DurableFrameLog,
+    /// At the next flush. A crash loses what came since the last one, so another collector has to take the same batches.
+    HaMicroBlockOnly { ha_confirmed: bool },
+}
+
+impl DurabilityMode {
+    pub fn has_log(&self) -> bool { matches!(self, DurabilityMode::DurableFrameLog) }
+
+    pub(crate) fn validate(&self) -> Result<(), StoreError> {
+        match self { DurabilityMode::HaMicroBlockOnly { ha_confirmed: false } => Err(StoreError::UnconfirmedHa), _ => Ok(()) }
+    }
+}
+
+/// Where a record of a segment is, and where the next one starts.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct Record { pub start: usize, pub end: usize, pub next: usize }
+
+/// The record that starts at a place in a segment. Nothing if the segment ends there, or a crash cut the rest off.
+pub fn record_at(segment: &[u8], at: usize) -> Result<Option<Record>, StoreError> {
+    let Some(rest) = segment.get(at..) else { return Err(StoreError::Invalid); };
+    let Some((payload, after)) = unframe(rest)? else { return Ok(None); };
+    let next = segment.len().saturating_sub(after.len());
+    // The checksum comes between a payload and the next record.
+    let end = next.saturating_sub(4);
+    Ok(Some(Record { start: end.saturating_sub(payload.len()), end, next }))
+}
+
+/// Checks every record of a segment, and says how many of its bytes are whole records. Only a segment that nothing was
+/// written after may end in a torn one, since the log goes on in a new segment once a write failed.
+pub fn scan_segment(segment: &[u8], is_last: bool) -> Result<usize, StoreError> {
+    let mut at = 0usize;
+    for _ in 0..segment.len() {
+        let Some(record) = record_at(segment, at)? else { break; };
+        at = record.next;
+    }
+    if at != segment.len() && !is_last { return Err(StoreError::Corrupt); }
+    Ok(at)
+}

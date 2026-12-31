@@ -1,0 +1,1961 @@
+#[path = "common/alloc.rs"]
+mod alloc;
+#[path = "common/fuzz.rs"]
+mod fuzz;
+#[path = "../rattle/metrics_store/native_ffi/mod.rs"]
+mod native_ffi;
+#[path = "metrics_store/world.rs"]
+mod world;
+
+use metrics_block::{Resolution, SeriesKind as StoredKind};
+use metrics_store::*;
+use metrics_wire as wire;
+use native_ffi::driver::{AppendOutcome, DriverError, StoreDriver};
+use std::collections::BTreeMap;
+use world::*;
+
+#[test]
+fn deterministic_cases() {
+    assert!(metrics_store::durability_case(b""));
+    assert!(metrics_store::historical_case(b""));
+    assert!(metrics_store::cold_case(b""));
+    assert!(metrics_store::cache_case(b""));
+}
+
+/// One batch of a sender, and when it sends it.
+struct Sent {
+    now_ms: u64,
+    frame: Vec<u8>,
+}
+
+const START: u64 = NOW - 10;
+const LONG_AGO: u64 = NOW - HOUR;
+
+/// Live samples, history, and batches that have both, over more than one flush.
+fn script() -> Vec<Sent> {
+    let frames = [
+        (
+            0,
+            Frame::new(1, 1)
+                .total(NOW, "a/web", "requests", 5, Some(START))
+                .delta(NOW, "b", "hits", 3)
+                .event(1, NOW, "a", "deploy")
+                .gauge(NOW, "a", "load", -4),
+        ),
+        (
+            SECOND,
+            Frame::new(1, 2)
+                .total(NOW + SECOND, "a/web", "requests", 9, Some(START))
+                .delta(NOW + SECOND, "b", "hits", 4),
+        ),
+        (
+            2 * SECOND,
+            Frame::new(1, 3)
+                .total(LONG_AGO + 1000, "a", "spooled", 10, Some(LONG_AGO))
+                .total(LONG_AGO + 2000, "a", "spooled", 30, Some(LONG_AGO))
+                .total(NOW + 2 * SECOND, "a", "spooled", 50, Some(LONG_AGO))
+                .delta(LONG_AGO, "b", "hits", 7)
+                .event(2, LONG_AGO, "a", "deploy"),
+        ),
+        (
+            70 * SECOND,
+            Frame::new(1, 4)
+                .total(NOW + 70 * SECOND, "a/web", "requests", 20, Some(START))
+                .delta(NOW + 70 * SECOND, "b", "hits", 5),
+        ),
+        (
+            71 * SECOND,
+            Frame::new(1, 5).total(NOW + 71 * SECOND, "a", "spooled", 60, Some(LONG_AGO)),
+        ),
+        // Between what is counted already, so only the Delta sample is new.
+        (
+            72 * SECOND,
+            Frame::new(1, 6)
+                .total(LONG_AGO + 1500, "a", "spooled", 18, Some(LONG_AGO))
+                .delta(LONG_AGO + 1, "b", "hits", 2),
+        ),
+    ];
+    frames
+        .into_iter()
+        .map(|(after, frame)| Sent {
+            now_ms: NOW + after,
+            frame: frame.encode(),
+        })
+        .collect()
+}
+
+fn check_script(stored: &Stored, what: &str) {
+    let expected = [
+        (("a/web", "requests"), 20),
+        (("a", "spooled"), 60),
+        (("b", "hits"), 21),
+    ];
+    let expected: BTreeMap<_, _> = expected
+        .map(|((scope, metric), total)| ((scope.to_owned(), metric.to_owned()), total))
+        .into();
+    assert_eq!(stored.totals(Resolution::Raw), expected, "{what}");
+    assert_eq!(stored.events.len(), 2, "{what}");
+    assert!(
+        stored.events.values().all(|times| *times == 1),
+        "{what}: an event is there twice"
+    );
+    assert_eq!(
+        stored
+            .of("load")
+            .flat_map(|chunk| &chunk.signed)
+            .collect::<Vec<_>>(),
+        [&-4],
+        "{what}"
+    );
+}
+
+/// Sends the script to a store that fails once, and gives how many writes there were. A store that is gone is opened
+/// again after `outage_ms`, which fails at its first write, then at its second, and so on until it gets through.
+fn run_script(mode: DurabilityMode, fault: Option<Fault>, outage_ms: u64) -> u64 {
+    let what = format!("{mode:?} {fault:?} outage={outage_ms}");
+    let world = World::default();
+    let config = small(mode);
+    let mut late_ms = 0;
+    let mut driver = Some(world.open(config, NOW).unwrap());
+    let from = world.state().writes.len();
+    world.arm(fault);
+    let script = script();
+    let mut at = 0;
+    let mut tries = 0;
+    let mut has_failed = false;
+    while at <= script.len() {
+        tries += 1;
+        assert!(tries < 100, "{what}: stuck at {at}");
+        let now_ms = script.get(at).map_or(NOW + 80 * SECOND, |sent| sent.now_ms) + late_ms;
+        let is_done = match &mut driver {
+            None => false,
+            Some(driver) => match script.get(at) {
+                Some(sent) => match driver.append(now_ms, &system(7), &sent.frame) {
+                    AppendOutcome::Committed | AppendOutcome::Duplicate => true,
+                    // The driver tells a refusal from what may still be there, and either way the batch may come again.
+                    AppendOutcome::Refused(StoreError::Backpressure) | AppendOutcome::Ambiguous => {
+                        false
+                    }
+                    AppendOutcome::Refused(error) => panic!("{what}: {error:?}"),
+                },
+                None => driver.flush(now_ms).is_ok(),
+            },
+        };
+        // After a failure the store goes on, and is gone only once it wrote something else.
+        let is_down = world.is_down() || (is_done && std::mem::take(&mut has_failed));
+        if is_done {
+            at += 1;
+        } else {
+            has_failed = true;
+        }
+        if !is_down {
+            continue;
+        }
+        has_failed = false;
+        drop(driver.take());
+        late_ms = outage_ms;
+        for step in 1.. {
+            let loss = LOSSES[step as usize % 3];
+            world.arm(Some(Fault {
+                at: step,
+                loss,
+                is_crash: true,
+            }));
+            if let Ok(opened) = world.open(config, now_ms + late_ms) {
+                driver = Some(opened);
+                break;
+            }
+            assert!(step < 50, "{what}: never opens");
+        }
+        world.arm(None);
+        // Only a flush keeps what a store without a log took, so its senders start over.
+        if !mode.has_log() {
+            at = 0;
+        }
+    }
+    check_script(&world.stored(), &what);
+    let writes = world.state().writes.len() - from;
+    writes as u64
+}
+
+/// The sender only ever sends a batch again if it got no acknowledgment. Nothing may be lost or counted twice.
+#[test]
+fn a_failure_at_any_write_loses_nothing_and_counts_nothing_twice() {
+    for mode in [LOGGED, DOUBLED] {
+        let writes = run_script(mode, None, 0);
+        assert!(writes > 10, "{writes}");
+        std::thread::scope(|scope| {
+            for loss in LOSSES {
+                for is_crash in [false, true] {
+                    scope.spawn(move || {
+                        for at in 1..=writes {
+                            run_script(mode, Some(Fault { at, loss, is_crash }), 0);
+                            // By then everything in the log is history, and the live window has to start over.
+                            if is_crash {
+                                run_script(mode, Some(Fault { at, loss, is_crash }), 2 * HOUR);
+                            }
+                        }
+                    });
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn a_refused_batch_leaves_nothing_on_disk() {
+    let world = World::default();
+    let mut driver = world.open(small(LOGGED), NOW).unwrap();
+    let tenant = source(3, Some("a"), PrincipalRole::Tenant, &[]);
+    commit(
+        &mut driver,
+        NOW,
+        &tenant,
+        &Frame::new(1, 200).delta(NOW, "a", "hits", 1).encode(),
+    );
+    let writes = world.state().writes.len();
+    let refused = [
+        (
+            NOW,
+            Frame::new(1, 201)
+                .delta(NOW, "a", "hits", 1)
+                .delta(NOW, "b", "hits", 1),
+            StoreError::Unauthorized,
+        ),
+        (
+            NOW,
+            Frame::new(1, 202).delta(NOW, "a", "moq.sessions", 1),
+            StoreError::Unauthorized,
+        ),
+        (
+            NOW,
+            Frame::new(1, 204).total(LONG_AGO, "b", "requests", 9, Some(LONG_AGO)),
+            StoreError::Unauthorized,
+        ),
+        (
+            NOW,
+            Frame::new(1, 1).delta(NOW, "a", "hits", 1),
+            StoreError::Stale,
+        ),
+        (
+            NOW + HOUR,
+            Frame::new(1, 205).delta(NOW, "a", "hits", 1),
+            StoreError::ClockJump,
+        ),
+    ];
+    for (now_ms, frame, error) in refused {
+        let frame = frame.encode();
+        assert_eq!(
+            driver.append(now_ms, &tenant, &frame),
+            AppendOutcome::Refused(error)
+        );
+        assert_eq!(
+            driver.ingest_historical(now_ms, &tenant, &frame),
+            AppendOutcome::Refused(error)
+        );
+    }
+    let anywhere = source(4, None, PrincipalRole::Tenant, &[]);
+    let internal = Frame::new(1, 1)
+        .total(LONG_AGO, ".self/store", "requests", 9, Some(LONG_AGO))
+        .encode();
+    assert_eq!(
+        driver.ingest_historical(NOW, &anywhere, &internal),
+        AppendOutcome::Refused(StoreError::Unauthorized)
+    );
+    assert!(matches!(
+        driver.append(NOW, &tenant, b"no frame"),
+        AppendOutcome::Refused(StoreError::Corrupt)
+    ));
+    assert_eq!(world.state().writes.len(), writes);
+    // Once the clock is known to be right, the time counts.
+    driver.advance_clock(NOW + HOUR);
+    commit(
+        &mut driver,
+        NOW + HOUR,
+        &tenant,
+        &Frame::new(1, 206)
+            .delta(NOW + HOUR, "a", "hits", 1)
+            .encode(),
+    );
+}
+
+#[test]
+fn an_ambiguous_batch_counts_once_whether_or_not_its_record_is_there() {
+    for loss in LOSSES {
+        for is_crash in [false, true] {
+            let world = World::default();
+            let mut driver = world.open(small(LOGGED), NOW).unwrap();
+            commit(
+                &mut driver,
+                NOW,
+                &system(1),
+                &Frame::new(1, 1).delta(NOW, "a", "hits", 1).encode(),
+            );
+            world.arm(Some(Fault {
+                at: 1,
+                loss,
+                is_crash,
+            }));
+            let frame = Frame::new(1, 2).delta(NOW, "a", "hits", 10).encode();
+            assert_eq!(
+                driver.append(NOW, &system(1), &frame),
+                AppendOutcome::Ambiguous
+            );
+            if is_crash {
+                world.arm(None);
+                drop(driver);
+                driver = world.open(small(LOGGED), NOW).unwrap();
+            }
+            let expected = if is_crash && loss == Loss::Answer {
+                AppendOutcome::Duplicate
+            } else {
+                AppendOutcome::Committed
+            };
+            assert_eq!(
+                driver.append(NOW, &system(1), &frame),
+                expected,
+                "{loss:?} {is_crash}"
+            );
+            assert_eq!(
+                driver.append(NOW, &system(1), &frame),
+                AppendOutcome::Duplicate
+            );
+            driver.flush(NOW).unwrap();
+            assert_eq!(world.stored().total("hits"), 11);
+        }
+    }
+}
+
+#[test]
+fn a_flush_survives_a_restart_and_frees_the_log() {
+    for mode in [LOGGED, DOUBLED] {
+        let world = World::default();
+        let mut driver = world.open(small(mode), NOW).unwrap();
+        commit(
+            &mut driver,
+            NOW,
+            &system(1),
+            &Frame::new(1, 1)
+                .total(NOW, "a", "requests", 100, Some(START))
+                .encode(),
+        );
+        assert_eq!(
+            world.files_ending(".log").len(),
+            usize::from(mode.has_log())
+        );
+        assert!(driver.flush(NOW).unwrap());
+        assert!(!driver.flush(NOW).unwrap(), "nothing is new");
+        assert!(world.files_ending(".log").is_empty());
+        assert_eq!(world.files_ending(".flush").len(), 1);
+        assert!(world.state().files.contains_key("checkpoint"));
+        let stored = world.stored();
+        let chunk = stored.of("requests").next().unwrap();
+        assert_eq!(
+            (chunk.kind, chunk.latest),
+            (
+                StoredKind::CumulativeInt,
+                Some((Some(START), NOW, Some(100)))
+            )
+        );
+        assert_eq!(stored.cursors[&chunk.key].len(), 1);
+        assert!(stored.imports[&chunk.key].is_empty());
+        drop(driver);
+
+        let mut driver = world.open(small(mode), NOW + SECOND).unwrap();
+        assert_eq!(
+            driver.append(
+                NOW + SECOND,
+                &system(1),
+                &Frame::new(1, 1).delta(NOW, "a", "other", 1).encode()
+            ),
+            AppendOutcome::Duplicate
+        );
+        // The stream goes on from its baseline, so there is no spike of all 107.
+        commit(
+            &mut driver,
+            NOW + SECOND,
+            &system(1),
+            &Frame::new(1, 2)
+                .total(NOW + SECOND, "a", "requests", 107, Some(START))
+                .encode(),
+        );
+        driver.flush(NOW + SECOND).unwrap();
+        let stored = world.stored();
+        assert_eq!(
+            stored
+                .of("requests")
+                .map(|chunk| chunk.counts.clone())
+                .collect::<Vec<_>>(),
+            [[100], [7]]
+        );
+        assert_eq!(
+            stored.of("requests").map(|chunk| chunk.resets).sum::<u64>(),
+            0
+        );
+    }
+}
+
+/// The flush file and the checkpoint are both written after the seal, and the blocks between them.
+#[test]
+fn a_flush_that_fails_goes_on_with_the_same_blocks() {
+    let clean = {
+        let world = World::default();
+        let mut driver = world.open(small(LOGGED), NOW).unwrap();
+        commit(
+            &mut driver,
+            NOW,
+            &system(1),
+            &Frame::new(1, 1)
+                .delta(NOW, "a", "hits", 1)
+                .delta(NOW, "b", "hits", 2)
+                .encode(),
+        );
+        let from = world.state().writes.len();
+        driver.flush(NOW).unwrap();
+        let state = world.state();
+        state.writes[from..].to_vec()
+    };
+    assert_eq!(clean.len(), 5, "{clean:?}");
+    for at in 1..=4 {
+        for loss in LOSSES {
+            let world = World::default();
+            let mut driver = world.open(small(LOGGED), NOW).unwrap();
+            commit(
+                &mut driver,
+                NOW,
+                &system(1),
+                &Frame::new(1, 1)
+                    .delta(NOW, "a", "hits", 1)
+                    .delta(NOW, "b", "hits", 2)
+                    .encode(),
+            );
+            world.arm(Some(Fault {
+                at,
+                loss,
+                is_crash: false,
+            }));
+            assert!(driver.flush(NOW).is_err());
+            assert_eq!(
+                world.files_ending(".log").len(),
+                1,
+                "the log goes only once the checkpoint is there"
+            );
+            let sealed: Vec<_> = (0..2)
+                .map(|block| driver.engine().flush_key(block).unwrap().to_owned())
+                .collect();
+            // A batch that came now could be in no flush, so this has to be over first.
+            commit(
+                &mut driver,
+                NOW + 1,
+                &system(1),
+                &Frame::new(1, 2).delta(NOW + 1, "a", "later", 1).encode(),
+            );
+            assert_eq!(driver.engine().flushed(), 1);
+            let objects: Vec<_> = world.state().objects.keys().cloned().collect();
+            let mut expected = sealed.clone();
+            expected.sort();
+            assert_eq!(objects, expected);
+            driver.flush(NOW + 2).unwrap();
+            let stored = world.stored();
+            assert_eq!((stored.total("hits"), stored.total("later")), (3, 1));
+            // The second flush starts right after the first.
+            let mut spans: Vec<_> = stored
+                .cursors
+                .values()
+                .map(|spans| (spans[0].1, spans[0].2))
+                .collect();
+            spans.sort();
+            assert_eq!(spans, [(1, 2), (1, 2), (3, 3)]);
+        }
+    }
+}
+
+#[test]
+fn an_outage_longer_than_the_window_splits_a_batch() {
+    let world = World::default();
+    let edge = source(5, Some("a"), PrincipalRole::Tenant, &[("node", "eu-1")]);
+    let mut driver = world.open(small(LOGGED), NOW).unwrap();
+    let frame = Frame::new(77, 1)
+        .total(NOW, "a", "requests", 40, Some(START))
+        .total(NOW + 50 * SECOND, "a", "requests", 45, Some(START))
+        .delta(NOW, "a", "hits", 1)
+        .delta(NOW + 50 * SECOND, "a", "hits", 2)
+        .event(1, NOW, "a", "deploy")
+        .event(2, NOW + 50 * SECOND, "a", "deploy");
+    commit(&mut driver, NOW + 50 * SECOND, &edge, &frame.encode());
+    drop(driver);
+    // The first half is older than the window by now, and the second is not.
+    let now_ms = NOW + 15 * MINUTE + 20 * SECOND;
+    let mut driver = world.open(small(LOGGED), now_ms).unwrap();
+    driver.flush(now_ms).unwrap();
+    let stored = world.stored();
+    assert_eq!(stored.total("requests"), 45);
+    assert_eq!(stored.total("hits"), 3);
+    assert_eq!(stored.events.len(), 2);
+    let mut identity = 5u64.to_le_bytes().to_vec();
+    identity.extend(77u128.to_le_bytes());
+    identity.extend(1u64.to_le_bytes());
+    let digest = metrics_block::BlockHash::of(&identity).unwrap();
+    for chunk in &stored.chunks {
+        // What the transport verified is still there, although the batch never said it.
+        assert_eq!(chunk.labels, [("node".to_owned(), "eu-1".to_owned())]);
+        let is_history = chunk.times == [NOW];
+        assert_eq!(
+            stored.imports[&chunk.key],
+            if is_history {
+                vec![(digest.high, digest.low)]
+            } else {
+                vec![]
+            }
+        );
+        assert_eq!(stored.cursors[&chunk.key].is_empty(), is_history);
+    }
+    assert_eq!(stored.chunks.len(), 4);
+    assert_eq!(
+        driver.append(
+            now_ms,
+            &edge,
+            &Frame::new(77, 1).delta(now_ms, "a", "hits", 9).encode()
+        ),
+        AppendOutcome::Duplicate
+    );
+    // The grant came back with the frames, and wasn't widened.
+    assert_eq!(
+        driver.append(
+            now_ms,
+            &edge,
+            &Frame::new(77, 2).delta(now_ms, "b", "hits", 9).encode()
+        ),
+        AppendOutcome::Refused(StoreError::Unauthorized)
+    );
+}
+
+fn kinds(at_ms: u64, batch_id: u64, factor: u64) -> Vec<u8> {
+    let real = |value: f64| wire::NonNegativeFinite::new(value).unwrap();
+    let histogram = |count: u64| {
+        let mut histogram = wire::ExpHistogram::new(
+            wire::Scale::new(3).unwrap(),
+            wire::BucketLimit::new(160).unwrap(),
+        );
+        for value in 0..count {
+            histogram
+                .observe(wire::Finite::new(1.0 + value as f64).unwrap(), 1)
+                .unwrap();
+        }
+        wire::SampleValue::Histogram(histogram)
+    };
+    let float = |value: f64| wire::SampleValue::Counter(wire::CounterValue::Float(real(value)));
+    let start = Some(NOW - 2 * HOUR);
+    let window_ms = 1000;
+    let labels: &[(&str, &str)] = &[("zone", "x")];
+    use wire::SeriesKind::*;
+    Frame::new(9, batch_id)
+        .sample(
+            at_ms,
+            "a",
+            "delta_int",
+            labels,
+            DeltaCounterInt { window_ms },
+            None,
+            integer(3 * factor),
+        )
+        .sample(
+            at_ms,
+            "a",
+            "delta_float",
+            labels,
+            DeltaCounterFloat { window_ms },
+            None,
+            float(1.5 * factor as f64),
+        )
+        .sample(
+            at_ms,
+            "a",
+            "delta_histogram",
+            labels,
+            DeltaHistogram { window_ms },
+            None,
+            histogram(2 * factor),
+        )
+        .sample(
+            at_ms,
+            "a",
+            "total_int",
+            labels,
+            CumulativeCounterInt,
+            start,
+            integer(10 * factor),
+        )
+        .sample(
+            at_ms,
+            "a",
+            "total_float",
+            labels,
+            CumulativeCounterFloat,
+            start,
+            float(2.5 * factor as f64),
+        )
+        .sample(
+            at_ms,
+            "a",
+            "total_histogram",
+            labels,
+            CumulativeHistogram,
+            start,
+            histogram(4 * factor),
+        )
+        .sample(
+            at_ms,
+            "a",
+            "gauge_int",
+            labels,
+            GaugeInt,
+            None,
+            wire::SampleValue::Gauge(wire::GaugeValue::Integer(-7)),
+        )
+        .sample(
+            at_ms,
+            "a",
+            "gauge_float",
+            labels,
+            GaugeFloat,
+            None,
+            wire::SampleValue::Gauge(wire::GaugeValue::Float(wire::Finite::new(0.5).unwrap())),
+        )
+        .encode()
+}
+
+/// Both ways into storage write each kind the same way, so that compaction never adds a total to increases.
+#[test]
+fn every_kind_is_stored_live_and_as_history() {
+    for history in [false, true] {
+        let world = World::default();
+        let mut driver = world.open(small(LOGGED), NOW).unwrap();
+        let (first, second) = if history {
+            (NOW - HOUR, NOW - HOUR + SECOND)
+        } else {
+            (NOW, NOW + SECOND)
+        };
+        commit(&mut driver, NOW, &system(1), &kinds(first, 1, 1));
+        commit(&mut driver, NOW + SECOND, &system(1), &kinds(second, 2, 2));
+        driver.flush(NOW + SECOND).unwrap();
+        let stored = world.stored();
+        let kinds: BTreeMap<_, _> = stored
+            .chunks
+            .iter()
+            .map(|chunk| (chunk.metric.as_str(), chunk))
+            .collect();
+        assert_eq!(kinds.len(), 8);
+        assert_eq!(stored.chunks.len(), 8, "{history}");
+        for (metric, kind, counts, reals) in [
+            ("delta_int", StoredKind::CounterInt, vec![3, 6], vec![]),
+            (
+                "delta_float",
+                StoredKind::CounterFloat,
+                vec![],
+                vec![1.5, 3.0],
+            ),
+            ("delta_histogram", StoredKind::Histogram, vec![2, 4], vec![]),
+            ("total_int", StoredKind::CumulativeInt, vec![10, 10], vec![]),
+            (
+                "total_float",
+                StoredKind::CumulativeFloat,
+                vec![],
+                vec![2.5, 2.5],
+            ),
+            (
+                "total_histogram",
+                StoredKind::CumulativeHistogram,
+                vec![4, 4],
+                vec![],
+            ),
+            ("gauge_int", StoredKind::GaugeInt, vec![], vec![]),
+            (
+                "gauge_float",
+                StoredKind::GaugeFloat,
+                vec![],
+                vec![0.5, 0.5],
+            ),
+        ] {
+            let chunk = kinds[metric];
+            assert_eq!(
+                (chunk.kind, &chunk.counts, &chunk.reals),
+                (kind, &counts, &reals),
+                "{metric} {history}"
+            );
+            assert_eq!(chunk.times, [first, second]);
+            assert_eq!(chunk.labels, [("zone".to_owned(), "x".to_owned())]);
+            assert_eq!(
+                chunk.latest.map(|latest| latest.1),
+                metric.starts_with("total").then_some(second),
+                "{metric}"
+            );
+        }
+        assert_eq!(kinds["gauge_int"].signed, [-7, -7]);
+        drop(driver);
+        // Every kind of baseline comes back.
+        let mut driver = world.open(small(LOGGED), NOW + 2 * SECOND).unwrap();
+        commit(
+            &mut driver,
+            NOW + 2 * SECOND,
+            &system(1),
+            &self::kinds(NOW + 2 * SECOND, 3, 3),
+        );
+        driver.flush(NOW + 2 * SECOND).unwrap();
+        let stored = world.stored();
+        assert_eq!(stored.total("total_int"), 30);
+        assert_eq!(stored.total("total_histogram"), 12);
+        assert_eq!(
+            stored
+                .of("total_float")
+                .flat_map(|chunk| &chunk.reals)
+                .sum::<f64>(),
+            7.5
+        );
+        assert_eq!(
+            stored.chunks.iter().map(|chunk| chunk.resets).sum::<u64>(),
+            0
+        );
+    }
+}
+
+#[test]
+fn overflow_and_marks_stay_with_their_tenant() {
+    let world = World::default();
+    let mut config = small(LOGGED);
+    config.max_series_per_scope = 2;
+    let mut driver = world.open(config, NOW).unwrap();
+    let mut frame = Frame::new(1, 1).delta(NOW, "quiet", "hits", 1);
+    for series in 0..10u64 {
+        let id = series.to_string();
+        frame = frame.sample(
+            NOW,
+            "noisy",
+            "hits",
+            &[("id", &id)],
+            wire::SeriesKind::DeltaCounterInt { window_ms: 1000 },
+            None,
+            integer(1),
+        );
+    }
+    commit(&mut driver, NOW, &system(1), &frame.encode());
+    driver.flush(NOW).unwrap();
+    let stored = world.stored();
+    let noisy: u64 = stored
+        .of("hits")
+        .filter(|chunk| chunk.scope == "noisy")
+        .flat_map(|chunk| &chunk.counts)
+        .sum();
+    assert_eq!(noisy, 10, "what is over the limit is folded, not dropped");
+    assert!(
+        stored
+            .of("hits")
+            .any(|chunk| chunk.class != metrics_block::OverflowClass::Exact)
+    );
+    assert!(!stored.quality.is_empty());
+    for (key, scope, bits) in &stored.quality {
+        assert_ne!(*bits, 0);
+        assert!(
+            key.starts_with("noisy/") && scope == "noisy",
+            "{key} {scope}"
+        );
+    }
+    let quiet = stored
+        .of("hits")
+        .find(|chunk| chunk.scope == "quiet")
+        .unwrap();
+    assert!(quiet.key.starts_with("quiet/raw/"));
+    assert_eq!(quiet.class, metrics_block::OverflowClass::Exact);
+
+    assert_eq!(driver.delete_tenant("noisy", 1 << 20).unwrap(), 1);
+    assert!(
+        driver.delete_tenant("quiet/deeper", 1 << 20).is_err(),
+        "a block has all scopes of its tenant"
+    );
+    let stored = world.stored();
+    assert_eq!(stored.chunks.len(), 1);
+    assert_eq!(
+        driver.read_block(&stored.chunks[0].key).unwrap(),
+        world.state().objects[&stored.chunks[0].key]
+    );
+}
+
+/// Two samples of a stream are in one import, and the one between them in another.
+#[test]
+fn a_backfill_between_two_snapshots_changes_no_total() {
+    let world = World::default();
+    let mut driver = world.open(small(LOGGED), NOW).unwrap();
+    let t0 = NOW - NOW % HOUR - 5 * HOUR;
+    let ends = Frame::new(1, 1)
+        .total(t0, "a", "requests", 0, Some(t0))
+        .total(t0 + 10, "a", "requests", 100, Some(t0));
+    let middle = Frame::new(1, 2)
+        .total(t0 + 5, "a", "requests", 50, Some(t0))
+        .delta(t0 + 5, "a", "hits", 1);
+    for frame in [ends.encode(), middle.encode()] {
+        assert_eq!(
+            driver.ingest_historical(NOW, &system(1), &frame),
+            AppendOutcome::Committed
+        );
+        assert_eq!(
+            driver.ingest_historical(NOW, &system(1), &frame),
+            AppendOutcome::Duplicate
+        );
+    }
+    // The very same snapshots in another batch are no news either.
+    let again = Frame::new(2, 1)
+        .total(t0 + 5, "a", "requests", 50, Some(t0))
+        .total(t0 + 10, "a", "requests", 100, Some(t0));
+    assert_eq!(
+        driver.ingest_historical(NOW, &system(2), &again.encode()),
+        AppendOutcome::Committed
+    );
+    let stored = world.stored();
+    assert_eq!(stored.total("requests"), 100);
+    assert_eq!(stored.all_imports().len(), 2);
+    driver
+        .compact(Some("a"), CompactConfig::new(), NOW)
+        .unwrap();
+    let stored = world.stored();
+    for tier in [Resolution::Raw, Resolution::OneMinute, Resolution::OneHour] {
+        assert_eq!(
+            stored.totals(tier)[&("a".to_owned(), "requests".to_owned())],
+            100,
+            "{tier:?}"
+        );
+        assert_eq!(
+            stored.totals(tier)[&("a".to_owned(), "hits".to_owned())],
+            1,
+            "{tier:?}"
+        );
+    }
+}
+
+/// An agent was cut off for an hour, sends what it kept, and then goes on live. A flush comes at any point.
+#[test]
+fn a_spool_goes_on_into_the_live_window() {
+    for flush_every in [1, 7, 1000] {
+        let world = World::default();
+        let mut driver = world.open(small(LOGGED), NOW).unwrap();
+        let first = NOW - HOUR;
+        let mut now_ms = NOW;
+        let total = |minute: u64| 1000 + minute * minute;
+        for (batch, minute) in (0..=70u64).enumerate() {
+            let at_ms = first + minute * MINUTE;
+            now_ms = now_ms.max(at_ms);
+            let frame = Frame::new(1, batch as u64 + 1)
+                .total(at_ms, "a", "requests", total(minute), Some(first - HOUR))
+                .encode();
+            commit(&mut driver, now_ms, &system(1), &frame);
+            if batch % flush_every == flush_every - 1 {
+                driver.flush(now_ms).unwrap();
+            }
+            if minute == 30 {
+                drop(driver);
+                driver = world.open(small(LOGGED), now_ms).unwrap();
+            }
+        }
+        driver.flush(now_ms).unwrap();
+        let stored = world.stored();
+        assert_eq!(
+            stored.total("requests"),
+            total(70),
+            "flush every {flush_every}"
+        );
+        assert_eq!(
+            stored.of("requests").map(|chunk| chunk.resets).sum::<u64>(),
+            0
+        );
+        // The spool alone, and with it what came live, are told apart by where they came from.
+        assert!(stored.imports.values().any(|imports| !imports.is_empty()));
+        assert!(stored.cursors.values().any(|spans| !spans.is_empty()));
+        // Compaction puts both together.
+        driver
+            .compact(Some("a"), CompactConfig::new(), now_ms + 3 * HOUR)
+            .unwrap();
+        let after = world.stored();
+        for tier in [Resolution::Raw, Resolution::OneMinute, Resolution::OneHour] {
+            assert_eq!(
+                after.totals(tier).into_values().sum::<u64>(),
+                total(70),
+                "{tier:?}"
+            );
+        }
+        assert_eq!(
+            after.all_imports(),
+            stored.all_imports(),
+            "a merge keeps what its inputs came from"
+        );
+        if flush_every == 1 {
+            let raw = |stored: &Stored| {
+                stored
+                    .of("requests")
+                    .filter(|chunk| chunk.resolution == Resolution::Raw)
+                    .map(|chunk| chunk.key.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert!(
+                raw(&after).len() < raw(&stored).len(),
+                "raw blocks were merged"
+            );
+            let mixed =
+                |key: &String| !after.imports[key].is_empty() && !after.cursors[key].is_empty();
+            assert!(
+                raw(&after).iter().any(mixed),
+                "history and a flush are in one block"
+            );
+        }
+        let again = driver
+            .compact(Some("a"), CompactConfig::new(), now_ms + 3 * HOUR)
+            .unwrap();
+        assert_eq!((again.written, again.stranded), (0, 0));
+    }
+}
+
+/// Snapshots of streams that start over come in any order and any cut. The sum of all increases has to be the same.
+#[test]
+fn increases_do_not_depend_on_how_an_import_is_cut() {
+    fuzz::cases("cut", 200, |rng| {
+        let series = |id: u64| BlockHash {
+            high: 0,
+            low: id as u128,
+        };
+        let mut all = Vec::new();
+        let mut expected = BTreeMap::new();
+        for id in 0..3 {
+            let (mut total, mut start_ms, mut sum) = (rng.below(50), 0, 0);
+            for step in 1..=1 + rng.below(12) {
+                let ts_ms = step * 100;
+                if step > 1 {
+                    let grown = rng.below(20);
+                    if rng.one_in(4) {
+                        (total, start_ms) = (grown, ts_ms - 50);
+                    } else {
+                        total += grown;
+                    }
+                    sum += grown;
+                }
+                all.push((id, ts_ms, total, start_ms));
+            }
+            expected.insert(id, sum);
+        }
+        rng.shuffle(&mut all);
+        let mut table = SnapshotTable::new();
+        let mut added = 0;
+        while !all.is_empty() {
+            let rest = all.split_off((1 + rng.below(6) as usize).min(all.len()));
+            let batch = |all: &[(u64, u64, u64, u64)]| {
+                all.iter()
+                    .map(|&(id, ts_ms, total, start_ms)| {
+                        Snapshot::counter(
+                            series(id),
+                            ts_ms,
+                            CounterValue::Integer(total),
+                            Some(start_ms),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            added += table.ingest_batch(batch(&all)).unwrap().added;
+            let again = table.ingest_batch(batch(&all)).unwrap();
+            assert_eq!((again.added, again.conflicts), (0, 0));
+            all = rest;
+        }
+        let mut count = 0;
+        for (id, sum) in expected {
+            count += table.snapshot_count(series(id));
+            let increases = (0..table.increase_count(series(id)))
+                .map(|at| table.integer_increase(series(id), at).unwrap().1);
+            assert_eq!(increases.sum::<u64>(), sum);
+        }
+        assert_eq!(count, added as usize);
+    });
+}
+
+fn snapshots(series: u128, times: std::ops::Range<u64>) -> Vec<Snapshot> {
+    times
+        .map(|ts| {
+            Snapshot::counter(
+                BlockHash {
+                    high: 0,
+                    low: series,
+                },
+                ts,
+                CounterValue::Integer(ts * 10),
+                Some(0),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn snapshot_backfill_is_idempotent() {
+    let series = BlockHash { high: 0, low: 1 };
+    let mut table = SnapshotTable::new();
+    let at = |ts, total| {
+        vec![Snapshot::counter(
+            series,
+            ts,
+            CounterValue::Integer(total),
+            Some(0),
+        )]
+    };
+    for (ts, total) in [(0, 0), (10, 100), (5, 50), (5, 50)] {
+        table.ingest_batch(at(ts, total)).unwrap();
+    }
+    assert_eq!(
+        (0..2)
+            .map(|increase| table.integer_increase(series, increase).unwrap())
+            .collect::<Vec<_>>(),
+        [(5, 50), (10, 50)]
+    );
+    assert_eq!(table.increase_count(series), 2);
+    // Another value for a time that has one is counted as a conflict, and the first stays.
+    let outcome = table.ingest_batch(at(10, 99)).unwrap();
+    assert_eq!((outcome.added, outcome.conflicts), (0, 1));
+    assert_eq!(table.integer_increase(series, 1), Some((10, 50)));
+}
+
+#[test]
+fn an_import_costs_nothing_for_other_series_and_changes_all_or_nothing() {
+    let filled = |others: u128| {
+        let mut table = SnapshotTable::new();
+        for series in 0..others {
+            table.ingest_batch(snapshots(series + 10, 0..50)).unwrap();
+        }
+        table.ingest_batch(snapshots(1, 0..5)).unwrap();
+        table
+    };
+    let cost = |others| {
+        let mut table = filled(others);
+        let batch = snapshots(1, 5..10);
+        let before = (alloc::allocations(), alloc::live());
+        table.ingest_batch(batch).unwrap();
+        (alloc::allocations() - before.0, alloc::live() - before.1)
+    };
+    assert_eq!(cost(1), cost(500));
+    let view = |table: &SnapshotTable| {
+        [1, 2, 10, 11, 12].map(|id| {
+            let series = BlockHash { high: 0, low: id };
+            (
+                table.snapshot_count(series),
+                (0..table.increase_count(series))
+                    .map(|at| table.integer_increase(series, at))
+                    .collect::<Vec<_>>(),
+            )
+        })
+    };
+    let batch = || {
+        [
+            snapshots(1, 3..8),
+            snapshots(2, 0..4),
+            snapshots(11, 60..64),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+    };
+    for refusal in [alloc::Refusal::Once, alloc::Refusal::Onward] {
+        // The generated Rust copies the argument for the first one, which isn't the table's and can't fail.
+        for after in 1.. {
+            let _step =
+                alloc::Step::new("SnapshotTable::ingest_batch", "refused allocation", after);
+            let mut table = filled(3);
+            let (before, incoming) = (view(&table), batch());
+            let (result, refused) = alloc::refuse(after, refusal, || table.ingest_batch(incoming));
+            if refused == 0 {
+                assert!(after > 10, "{after}");
+                break;
+            }
+            assert_eq!(result, Err(StoreError::Allocation));
+            assert_eq!(view(&table), before);
+            table.ingest_batch(batch()).unwrap();
+            assert_eq!(
+                [1, 2, 11].map(|low| table.snapshot_count(BlockHash { high: 0, low })),
+                [8, 4, 54]
+            );
+        }
+    }
+}
+
+/// Without memory in the middle of a change the engine halts, so nobody trusts what it has. The log then has it all.
+#[test]
+fn an_engine_without_memory_refuses_or_halts() {
+    let batch = Frame::new(1, 2)
+        .total(NOW - HOUR, "a", "spooled", 5, Some(NOW - 2 * HOUR))
+        .total(NOW, "a", "requests", 9, Some(START))
+        .event(1, NOW, "b", "deploy")
+        .encode();
+    let envelope = || {
+        let mut envelope = Envelope::new(&system(1)).unwrap();
+        envelope.push_frame(&batch).unwrap();
+        envelope
+    };
+    for refusal in [alloc::Refusal::Once, alloc::Refusal::Onward] {
+        let mut done = false;
+        for after in 0..10_000 {
+            let mut engine = Engine::new(small(LOGGED), 1, 2, NOW).unwrap();
+            let envelope = envelope();
+            let (result, refused) = alloc::refuse(after, refusal, || {
+                engine.admit(NOW, &envelope)?;
+                let record = engine.record(NOW, &envelope)?;
+                engine.apply(NOW, &envelope)?;
+                engine.seal(NOW)?;
+                Ok::<_, StoreError>(record)
+            });
+            if refused == 0 {
+                result.unwrap();
+                done = true;
+                break;
+            }
+            match result {
+                // It could do without, as the ring can let one sample go. It says so where that matters.
+                Ok(_) => assert!(!engine.is_halted()),
+                Err(_) if engine.is_halted() => {
+                    assert_eq!(engine.admit(NOW, &envelope), Err(StoreError::Ambiguous));
+                    assert_eq!(engine.apply(NOW, &envelope), Err(StoreError::Ambiguous));
+                    assert!(engine.seal(NOW).is_err() && engine.commit().is_err());
+                }
+                Err(_) => {
+                    assert_eq!(
+                        (engine.logged(), engine.flushed()),
+                        (0, 0),
+                        "a refusal changes nothing"
+                    );
+                    engine.admit(NOW, &envelope).unwrap();
+                    engine.apply(NOW, &envelope).unwrap();
+                }
+            }
+        }
+        assert!(done);
+    }
+}
+
+#[test]
+fn a_repeated_request_is_told_apart_over_a_restart() {
+    let world = World::default();
+    let mut driver = world.open(small(LOGGED), NOW).unwrap();
+    let request = |driver: &mut StoreDriver, now_ms, digest: u128, batch: u64| {
+        let frames = [
+            Frame::new(1, batch).delta(now_ms, "a", "hits", 1).encode(),
+            Frame::new(1, batch + 1)
+                .delta(now_ms, "a", "hits", 1)
+                .encode(),
+        ];
+        driver.append_all(
+            now_ms,
+            &system(1),
+            &frames.each_ref().map(Vec::as_slice),
+            Some((digest, NOW + 10 * MINUTE)),
+        )
+    };
+    assert_eq!(request(&mut driver, NOW, 5, 1), AppendOutcome::Committed);
+    // A retry through HTTP gets new batch ids, and only the digest tells it.
+    assert_eq!(request(&mut driver, NOW, 5, 3), AppendOutcome::Duplicate);
+    drop(driver);
+    let mut driver = world.open(small(LOGGED), NOW + 1).unwrap();
+    assert_eq!(
+        request(&mut driver, NOW + 1, 5, 3),
+        AppendOutcome::Duplicate
+    );
+    driver.flush(NOW + 1).unwrap();
+    drop(driver);
+    let mut driver = world.open(small(LOGGED), NOW + 2).unwrap();
+    assert_eq!(
+        request(&mut driver, NOW + 2, 5, 3),
+        AppendOutcome::Duplicate
+    );
+    for digest in 6..9 {
+        assert_eq!(
+            request(&mut driver, NOW + 2, digest, digest as u64 * 2),
+            AppendOutcome::Committed
+        );
+    }
+    // Forgetting one to make room would let its repeat count.
+    assert_eq!(
+        request(&mut driver, NOW + 2, 9, 30),
+        AppendOutcome::Refused(StoreError::Backpressure)
+    );
+    assert_eq!(
+        request(&mut driver, NOW + 11 * MINUTE, 9, 30),
+        AppendOutcome::Committed
+    );
+    driver.flush(NOW + 11 * MINUTE).unwrap();
+    assert_eq!(world.stored().total("hits"), 10);
+}
+
+/// So many points of one series would push each other out of the ring before they are stored.
+#[test]
+fn a_busy_series_is_flushed_before_it_is_full() {
+    let world = World::default();
+    let mut driver = world.open(small(LOGGED), NOW).unwrap();
+    let mut sent = 0;
+    for batch in 0..20u64 {
+        let mut frame = Frame::new(1, batch + 1);
+        for point in 0..200 {
+            frame = frame.delta(NOW + batch * 200 + point, "a", "hits", 1);
+            sent += 1;
+        }
+        commit(
+            &mut driver,
+            NOW + (batch + 1) * 200,
+            &system(1),
+            &frame.encode(),
+        );
+    }
+    driver.flush(NOW + SECOND).unwrap();
+    let stored = world.stored();
+    assert_eq!(stored.total("hits"), sent);
+    assert!(stored.quality.is_empty(), "{:?}", stored.quality);
+}
+
+#[test]
+fn damage_is_refused_and_never_cut_off() {
+    let world = World::default();
+    let mut driver = world.open(small(LOGGED), NOW).unwrap();
+    commit(
+        &mut driver,
+        NOW,
+        &system(1),
+        &Frame::new(1, 1).delta(NOW, "a", "hits", 1).encode(),
+    );
+    driver.flush(NOW).unwrap();
+    for batch in 2..5 {
+        commit(
+            &mut driver,
+            NOW,
+            &system(1),
+            &Frame::new(1, batch).delta(NOW, "a", "hits", 1).encode(),
+        );
+    }
+    drop(driver);
+    let whole = world.state().files.clone();
+    let mut names: Vec<_> = whole.keys().cloned().collect();
+    names.retain(|name| !name.ends_with(".tmp"));
+    assert_eq!(names.len(), 3, "{names:?}");
+    std::thread::scope(|scope| {
+        for bit in 0..8 {
+            let (names, whole) = (&names, &whole);
+            scope.spawn(move || {
+                for (name, at) in names
+                    .iter()
+                    .flat_map(|name| (0..whole[name].len()).map(move |at| (name, at)))
+                {
+                    let world = World::default();
+                    let mut files = whole.clone();
+                    files.get_mut(name).unwrap()[at] ^= 1 << bit;
+                    world.state().files = files.clone();
+                    assert!(
+                        world.open(small(LOGGED), NOW).is_err(),
+                        "{name}: bit {bit} of {at}"
+                    );
+                    assert_eq!(world.state().files, files);
+                }
+            });
+        }
+    });
+    // A log that ends anywhere in its last record was cut off by a crash.
+    let log = names.iter().find(|name| name.ends_with(".log")).unwrap();
+    let mut at = 0;
+    let mut last = 0;
+    while let Some(record) = record_at(&whole[log], at).unwrap() {
+        (last, at) = (at, record.next);
+    }
+    for len in last..whole[log].len() {
+        let mut files = whole.clone();
+        files.get_mut(log).unwrap().truncate(len);
+        world.state().files = files;
+        let driver = world.open(small(LOGGED), NOW).unwrap();
+        assert_eq!(
+            (driver.engine().logged(), world.state().files[log].len()),
+            (3, last)
+        );
+    }
+    // Nothing but a store's own files may be there, and a missing one is no fresh start.
+    world.state().files = whole.clone();
+    world.state().files.insert("notes".to_owned(), Vec::new());
+    assert!(
+        matches!(world.open(small(LOGGED), NOW), Err(DriverError::UnknownFile(name)) if name == "notes")
+    );
+    for name in names.iter().filter(|name| *name != "checkpoint") {
+        world.state().files = whole.clone();
+        world.state().files.remove(name);
+        let lost_log = name.ends_with(".log");
+        assert_eq!(world.open(small(LOGGED), NOW).is_ok(), lost_log, "{name}");
+    }
+}
+
+#[test]
+fn a_block_that_is_not_the_same_is_never_taken_for_it() {
+    let world = World::default();
+    let mut driver = world.open(small(LOGGED), NOW).unwrap();
+    commit(
+        &mut driver,
+        NOW,
+        &system(1),
+        &Frame::new(1, 1).delta(NOW, "a", "hits", 1).encode(),
+    );
+    world.arm(Some(Fault {
+        at: 2,
+        loss: Loss::Nothing,
+        is_crash: false,
+    }));
+    assert!(driver.flush(NOW).is_err());
+    let key = driver.engine().flush_key(0).unwrap().to_owned();
+    world
+        .state()
+        .objects
+        .insert(key.clone(), b"another".to_vec());
+    assert!(matches!(
+        driver.flush(NOW),
+        Err(DriverError::Store(StoreError::Conflict))
+    ));
+    assert_eq!(world.files_ending(".log").len(), 1);
+    assert!(driver.read_block(&key).is_err());
+    world.state().objects.remove(&key);
+    driver.flush(NOW).unwrap();
+    // The cache is charged for the block and for the index that a reader decodes from it.
+    let block = driver.read_block(&key).unwrap();
+    let index = Index::open(&block, block.len() as u64).unwrap();
+    assert_eq!(
+        driver.cache_used_bytes(),
+        block.len() as u64 + index.decoded_heap_bytes()
+    );
+    assert!(index.decoded_heap_bytes() > 0);
+}
+
+/// The clock of a host that starts can be behind until it's set. What was taken before isn't from the future then.
+#[test]
+fn a_clock_that_goes_back_loses_nothing() {
+    for back_ms in [2 * MINUTE, 2 * HOUR] {
+        for has_flushed in [false, true] {
+            let world = World::default();
+            let mut driver = world.open(small(LOGGED), NOW).unwrap();
+            commit(
+                &mut driver,
+                NOW,
+                &system(1),
+                &Frame::new(1, 1)
+                    .delta(NOW, "a", "hits", 1)
+                    .total(NOW, "a", "requests", 5, Some(START))
+                    .encode(),
+            );
+            if has_flushed {
+                driver.flush(NOW).unwrap();
+            }
+            commit(
+                &mut driver,
+                NOW + SECOND,
+                &system(1),
+                &Frame::new(1, 2)
+                    .delta(NOW + SECOND, "a", "hits", 2)
+                    .encode(),
+            );
+            drop(driver);
+            let early = NOW - back_ms;
+            let mut driver = world.open(small(LOGGED), early).unwrap();
+            commit(
+                &mut driver,
+                early,
+                &system(1),
+                &Frame::new(1, 3)
+                    .delta(NOW + 2 * SECOND, "a", "hits", 4)
+                    .total(NOW + 2 * SECOND, "a", "requests", 9, Some(START))
+                    .encode(),
+            );
+            // It still flushes in time, by how long it was on this clock.
+            assert!(!driver.tick(early + 20 * SECOND).unwrap());
+            assert!(driver.tick(early + MINUTE).unwrap());
+            let stored = world.stored();
+            assert_eq!(
+                (stored.total("hits"), stored.total("requests")),
+                (7, 9),
+                "{back_ms} {has_flushed}"
+            );
+        }
+    }
+}
+
+/// A checkpoint knows only so many streams, and the last totals of all that were live are in the blocks.
+#[test]
+fn streams_beyond_what_is_remembered_have_no_spike() {
+    let few = StoreConfig {
+        max_coverage_bytes: 5000,
+        ..small(LOGGED)
+    };
+    let name = |stream: u64| format!("requests_{stream}");
+    let totals = |at_ms: u64, batch: u64, total: u64| {
+        (0..30)
+            .fold(Frame::new(1, batch), |frame, stream| {
+                frame.total(at_ms + stream, "a", &name(stream), total, Some(START))
+            })
+            .encode()
+    };
+    for first in [few, small(LOGGED)] {
+        for after_ms in [SECOND, 2 * HOUR] {
+            let world = World::default();
+            let mut driver = world.open(first, NOW).unwrap();
+            commit(&mut driver, NOW, &system(1), &totals(NOW, 1, 100));
+            driver.flush(NOW).unwrap();
+            drop(driver);
+            let later = NOW + after_ms;
+            let mut driver = world.open(few, later).unwrap();
+            assert!(driver.engine().stream_count() < 10);
+            commit(&mut driver, later, &system(1), &totals(later, 2, 103));
+            commit(
+                &mut driver,
+                later + SECOND,
+                &system(1),
+                &totals(later + SECOND, 3, 105),
+            );
+            driver.flush(later + SECOND).unwrap();
+            let stored = world.stored();
+            for stream in 0..30 {
+                let total = stored.total(&name(stream));
+                // After such a time, what grew since can't be told from what had counted before, and never counts twice.
+                assert!(
+                    if after_ms == SECOND {
+                        total == 105
+                    } else {
+                        (102..=105).contains(&total)
+                    },
+                    "{stream}: {total}"
+                );
+            }
+        }
+    }
+}
+
+/// The log of a store with room for more is replayed in as many flushes as it takes.
+#[test]
+fn a_log_that_is_too_long_for_the_window_is_flushed_on_the_way() {
+    let world = World::default();
+    let mut driver = world
+        .open(
+            StoreConfig {
+                max_points_per_series: 20_000,
+                ..small(LOGGED)
+            },
+            NOW,
+        )
+        .unwrap();
+    for batch in 0..10 {
+        let frame = (0..1000).fold(Frame::new(1, batch + 1), |frame, point| {
+            frame.delta(NOW + batch * 1000 + point, "a", "hits", 1)
+        });
+        commit(&mut driver, NOW + batch * 1000, &system(1), &frame.encode());
+    }
+    assert_eq!(driver.engine().flushed(), 0);
+    drop(driver);
+    let mut driver = world.open(small(LOGGED), NOW + 10 * SECOND).unwrap();
+    assert!(driver.engine().flushed() > 2);
+    driver.flush(NOW + 10 * SECOND).unwrap();
+    assert_eq!(world.stored().total("hits"), 10_000);
+}
+
+#[test]
+fn a_store_without_a_log_needs_a_second_collector() {
+    let world = World::default();
+    let config = small(DurabilityMode::HaMicroBlockOnly {
+        ha_confirmed: false,
+    });
+    assert!(matches!(
+        world.open(config, NOW),
+        Err(DriverError::Store(StoreError::UnconfirmedHa))
+    ));
+}
+
+/// Real files, a real process, and a kill that nothing in it can handle.
+#[test]
+fn a_killed_process_loses_no_acknowledged_batch() {
+    use std::io::{BufRead, BufReader, Write};
+    const CHILD: &str = "METRICS_STORE_TEST_CHILD";
+    let config = small(LOGGED);
+    let total = |batch: u64| batch * 3;
+    if let Ok(root) = std::env::var(CHILD) {
+        let root = std::path::PathBuf::from(root);
+        let mut driver =
+            StoreDriver::open(root.join("objects"), root.join("log"), config, 1 << 20, NOW)
+                .unwrap();
+        let mut out = std::io::stdout();
+        for batch in driver.engine().logged() + 1.. {
+            let now_ms = NOW + batch * 5 * SECOND;
+            let frame = Frame::new(1, batch)
+                .total(now_ms, "a", "requests", total(batch), Some(START))
+                .delta(now_ms, "a", "hits", 1)
+                .encode();
+            commit(&mut driver, now_ms, &system(1), &frame);
+            writeln!(out, "\nacknowledged {batch}").unwrap();
+            out.flush().unwrap();
+        }
+    }
+    let root = std::env::temp_dir().join(format!("metrics-store-kill-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let mut acknowledged = 0;
+    for run in 1..=4 {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_killed_process_loses_no_acknowledged_batch",
+                "--nocapture",
+            ])
+            .env(CHILD, &root)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut number = |line: std::io::Result<String>| {
+            line.unwrap()
+                .strip_prefix("acknowledged ")
+                .map(|batch| batch.parse::<u64>().unwrap())
+        };
+        while acknowledged < run * 20 {
+            acknowledged = lines
+                .by_ref()
+                .find_map(&mut number)
+                .expect("the child stopped");
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        if let Some(last) = lines.filter_map(number).last() {
+            acknowledged = last;
+        }
+    }
+    let now_ms = NOW + (acknowledged + 1) * 5 * SECOND;
+    let mut driver = StoreDriver::open(
+        root.join("objects"),
+        root.join("log"),
+        config,
+        1 << 20,
+        now_ms,
+    )
+    .unwrap();
+    let logged = driver.engine().logged();
+    // At most the last batch was logged without anybody hearing of it.
+    assert!(
+        logged == acknowledged || logged == acknowledged + 1,
+        "{logged} {acknowledged}"
+    );
+    assert!(
+        matches!(
+            StoreDriver::open(
+                root.join("objects"),
+                root.join("log"),
+                config,
+                1 << 20,
+                now_ms
+            ),
+            Err(DriverError::Io(_))
+        ),
+        "one store at a time"
+    );
+    driver.flush(now_ms).unwrap();
+    let objects = native_ffi::object_store::LocalFs::open(root.join("objects")).unwrap();
+    use native_ffi::object_store::ObjectStore;
+    let blocks = objects
+        .list("a", None)
+        .unwrap()
+        .into_iter()
+        .map(|key| (key.clone(), objects.get(&key).unwrap()))
+        .collect();
+    let stored = Stored::read(&blocks);
+    assert_eq!(
+        (stored.total("requests"), stored.total("hits")),
+        (total(logged), logged)
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The window charges a Delta histogram for its buckets. History has to come through even if no more of them fit.
+#[test]
+fn history_needs_no_room_in_the_window() {
+    let real = |value: f64| wire::Finite::new(value).unwrap();
+    let wide = || {
+        let mut histogram = wire::ExpHistogram::new(
+            wire::Scale::new(3).unwrap(),
+            wire::BucketLimit::new(160).unwrap(),
+        );
+        for bucket in 0..150 {
+            histogram
+                .observe(real(1.0 + bucket as f64 / 10.0), 1)
+                .unwrap();
+        }
+        wire::SampleValue::Histogram(histogram)
+    };
+    let kind = wire::SeriesKind::DeltaHistogram { window_ms: 1000 };
+    let batch = |batch: u64, from_ms: u64, samples: u64| {
+        let mut frame = Frame::new(1, batch);
+        for at in 0..samples {
+            frame = frame.sample(from_ms + at, "a", "latency", &[], kind, None, wide());
+        }
+        frame.encode()
+    };
+    let world = World::default();
+    let mut config = small(LOGGED);
+    // The least that a window of this shape takes, and a few histograms.
+    config.max_ring_bytes = (0..64)
+        .map(|step| step << 18)
+        .find(|bytes| {
+            let config = StoreConfig {
+                max_ring_bytes: *bytes,
+                ..config
+            };
+            Engine::new(config, 1, 2, NOW).is_ok()
+        })
+        .unwrap();
+    let mut driver = world.open(config, NOW).unwrap();
+    let source = system(1);
+    let mut last = 0;
+    while driver.append(NOW, &source, &batch(last + 1, NOW, 50)) == AppendOutcome::Committed {
+        last += 1;
+        assert!(last < 100, "the window never fills up");
+    }
+    let live = last * 50;
+    let old = batch(1000, LONG_AGO, 500);
+    commit(&mut driver, NOW, &source, &old);
+    driver.flush(NOW).unwrap();
+    let stored = world.stored();
+    let counted = |is_old: bool| {
+        let chunks = stored.of("latency");
+        let counts = chunks.flat_map(|chunk| chunk.times.iter().zip(&chunk.counts));
+        counts
+            .filter(|(at, _)| (**at < NOW - HOUR / 2) == is_old)
+            .map(|(_, count)| count)
+            .sum::<u64>()
+    };
+    assert_eq!((counted(true), counted(false)), (500 * 150, live * 150));
+}
+
+/// Many writers of one name, some with other bytes. Exactly one wins, and what is there is whole.
+#[test]
+fn writers_of_one_object_never_mix() {
+    use native_ffi::object_store::{LocalFs, ObjectStore};
+    let root = std::env::temp_dir().join(format!("metrics-store-writers-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join(".staging")).unwrap();
+    std::fs::write(root.join(".staging/1-1"), b"left by a crash").unwrap();
+    let objects = LocalFs::open(&root).unwrap();
+    for round in 0..20 {
+        let key = format!("tenant/raw/{round}.blk");
+        let wins = std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..8u8)
+                .map(|writer| {
+                    let (key, objects) = (&key, &objects);
+                    scope.spawn(move || {
+                        let bytes = vec![writer; 20_000 + usize::from(writer) * 1000];
+                        objects.put_if_absent(key, &bytes).unwrap()
+                    })
+                })
+                .collect();
+            let wins = writers.into_iter().map(|writer| writer.join().unwrap());
+            wins.filter(|has_won| *has_won).count()
+        });
+        assert_eq!(wins, 1);
+        let bytes = objects.get(&key).unwrap();
+        assert_eq!(bytes, vec![bytes[0]; 20_000 + usize::from(bytes[0]) * 1000]);
+    }
+    assert_eq!(objects.list("tenant", None).unwrap().len(), 20);
+    assert!(objects.put_if_absent(".staging/a", b"").is_err());
+    assert_eq!(std::fs::read_dir(root.join(".staging")).unwrap().count(), 0);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A bucket that is reached by HTTP, as far as conditions, listings and prefixes go.
+#[test]
+fn blocks_go_through_an_http_store() {
+    use native_ffi::object_store::{HttpObjectStore, ObjectStoreError, ObjectTransport};
+    struct Bucket(World);
+    impl ObjectTransport for Bucket {
+        fn request(
+            &self,
+            method: &str,
+            key: &str,
+            body: &[u8],
+            if_none_match: bool,
+        ) -> Result<(u16, Vec<u8>), ObjectStoreError> {
+            let mut state = self.0.state();
+            Ok(match method {
+                "PUT" if if_none_match && state.objects.contains_key(key) => (412, Vec::new()),
+                "PUT" => {
+                    assert!(if_none_match, "a block is never written over");
+                    state.objects.insert(key.to_owned(), body.to_vec());
+                    (200, Vec::new())
+                }
+                "GET" => state
+                    .objects
+                    .get(key)
+                    .map_or((404, Vec::new()), |bytes| (200, bytes.clone())),
+                "LIST" => {
+                    let keys: Vec<_> = state
+                        .objects
+                        .keys()
+                        .filter(|name| name.starts_with(key))
+                        .cloned()
+                        .collect();
+                    (200, keys.join("\n").into_bytes())
+                }
+                "DELETE" => (
+                    if state.objects.remove(key).is_some() {
+                        204
+                    } else {
+                        404
+                    },
+                    Vec::new(),
+                ),
+                "DELETE_PREFIX" => {
+                    let before = state.objects.len();
+                    state.objects.retain(|name, _| !name.starts_with(key));
+                    (
+                        200,
+                        ((before - state.objects.len()) as u32)
+                            .to_le_bytes()
+                            .to_vec(),
+                    )
+                }
+                _ => (405, Vec::new()),
+            })
+        }
+    }
+    let world = World::default();
+    let objects = HttpObjectStore {
+        transport: Bucket(world.clone()),
+    };
+    let mut driver = StoreDriver::open_with_backend(
+        Box::new(objects),
+        Box::new(world.clone()),
+        small(LOGGED),
+        1,
+        NOW,
+    )
+    .unwrap();
+    for minute in 0..5 {
+        let now_ms = NOW + minute * MINUTE;
+        commit(
+            &mut driver,
+            now_ms,
+            &system(1),
+            &Frame::new(1, minute + 1)
+                .delta(now_ms, "a", "hits", 1)
+                .delta(now_ms, "b", "hits", 2)
+                .encode(),
+        );
+        driver.flush(now_ms).unwrap();
+    }
+    // A restart that finds a flush without its checkpoint puts the same blocks again, and the bucket has them.
+    world.state().files.remove("checkpoint");
+    drop(driver);
+    let objects = HttpObjectStore {
+        transport: Bucket(world.clone()),
+    };
+    assert!(
+        StoreDriver::open_with_backend(
+            Box::new(objects),
+            Box::new(world.clone()),
+            small(LOGGED),
+            1,
+            NOW + HOUR
+        )
+        .is_err()
+    );
+    let stored = world.stored();
+    assert_eq!(stored.total("hits"), 15);
+    for chunk in &stored.chunks {
+        assert!(chunk.key.starts_with(&format!("{}/raw/", chunk.scope)));
+    }
+}
+
+#[test]
+fn names_of_tenants_never_meet() {
+    let long = "x".repeat(210);
+    let names = [
+        "a",
+        "A",
+        "a.b",
+        "a%2Fb",
+        "%root",
+        "ü",
+        "a\\/b",
+        "raw",
+        long.as_str(),
+    ];
+    let mut partitions: Vec<_> = names
+        .iter()
+        .map(|name| partition(Some(name)).unwrap())
+        .collect();
+    partitions.push(partition(None).unwrap());
+    for name in &partitions {
+        assert!(
+            name.ends_with('/') && name.len() <= 201 && name.matches('/').count() == 1,
+            "{name}"
+        );
+    }
+    for name in ["", ".", "..", "/", "a/"] {
+        assert!(
+            partition(Some(name)).is_err_and(|error| error == StoreError::Invalid)
+                || partition(Some(name)).unwrap().starts_with('%'),
+            "{name}"
+        );
+    }
+    assert_eq!(partition(Some("a/b")), Err(StoreError::Unsupported));
+    let count = partitions.len();
+    partitions.sort();
+    partitions.dedup();
+    assert_eq!(partitions.len(), count);
+}
+
+#[test]
+fn a_directory_keeps_what_it_acknowledged() {
+    use native_ffi::disk::{LogStore, NativeLogStore};
+    let root = std::env::temp_dir().join(format!("metrics-store-disk-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let mut disk = NativeLogStore::open(root.join("deep/log")).unwrap();
+    disk.append("1.log", b"one").unwrap();
+    disk.append("1.log", b"two").unwrap();
+    disk.truncate("1.log", 3).unwrap();
+    disk.append("1.log", b"three").unwrap();
+    assert_eq!(disk.read("1.log").unwrap(), b"onethree");
+    disk.truncate("none.log", 0).unwrap();
+    assert!(disk.truncate("none.log", 1).is_err());
+    std::fs::write(root.join("deep/log/checkpoint.tmp"), b"left by a crash").unwrap();
+    disk.replace("checkpoint", b"first").unwrap();
+    disk.replace("checkpoint", b"second").unwrap();
+    assert_eq!(disk.read("checkpoint").unwrap(), b"second");
+    assert!(NativeLogStore::open(root.join("deep/log")).is_err());
+    disk.remove("1.log").unwrap();
+    disk.remove("1.log").unwrap();
+    let mut names = disk.list().unwrap();
+    names.sort();
+    assert_eq!(names, ["checkpoint", "lock"]);
+    drop(disk);
+    NativeLogStore::open(root.join("deep/log")).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn native_http_conditional_create_distinguishes_conflict_missing_and_outage() {
+    use native_ffi::object_store::{
+        HttpObjectStore, ObjectStore, ObjectStoreError, ObjectTransport,
+    };
+    struct Transport(u16);
+    impl ObjectTransport for Transport {
+        fn request(
+            &self,
+            _method: &str,
+            _key: &str,
+            _body: &[u8],
+            _if_none_match: bool,
+        ) -> Result<(u16, Vec<u8>), ObjectStoreError> {
+            Ok((self.0, Vec::new()))
+        }
+    }
+    assert!(
+        !HttpObjectStore {
+            transport: Transport(412)
+        }
+        .put_if_absent("k", b"")
+        .unwrap()
+    );
+    assert!(matches!(
+        HttpObjectStore {
+            transport: Transport(409)
+        }
+        .put_if_absent("k", b""),
+        Err(ObjectStoreError::HttpStatus(409))
+    ));
+    assert!(matches!(
+        HttpObjectStore {
+            transport: Transport(404)
+        }
+        .get("k"),
+        Err(ObjectStoreError::NotFound)
+    ));
+    assert!(matches!(
+        HttpObjectStore {
+            transport: Transport(503)
+        }
+        .get("k"),
+        Err(ObjectStoreError::HttpStatus(503))
+    ));
+}
+
+#[test]
+fn native_zstd_round_trip_preserves_exact_raw_length() {
+    let raw = b"metrics-store-zstd-page";
+    let stored = native_ffi::zstd::compress(raw, 1).expect("zstd compression");
+    let decoded =
+        native_ffi::zstd::decompress(&stored, raw.len() as u32).expect("zstd decompression");
+    assert_eq!(decoded, raw);
+    assert!(native_ffi::zstd::decompress(&stored, (raw.len() as u32).saturating_add(1)).is_none());
+}
+
+#[test]
+fn bounded_run_watermarks_evict_to_stale_and_checkpoint_crc_fails_closed() {
+    let mut checkpoint = DedupCheckpoint::new(2, 2, 0).unwrap();
+    checkpoint.commit(1, 1, 200, 10).unwrap();
+    assert_eq!(checkpoint.knows(1, 1, 200), Known::Duplicate);
+    checkpoint.commit(2, 1, 4, 20).unwrap();
+    checkpoint.commit(3, 1, 4, 30).unwrap();
+    assert_eq!(checkpoint.emitter_count(), 2);
+    assert_eq!(checkpoint.knows(1, 1, 1), Known::Stale);
+    assert_eq!(checkpoint.knows(99, 1, 1), Known::New);
+    checkpoint.commit(1, 1, 200, 40).unwrap();
+    assert_eq!(checkpoint.knows(1, 1, 200), Known::Duplicate);
+    let mut full = DedupCheckpoint::new(2, 2, 0).unwrap();
+    full.commit(4, 1, 5, 50).unwrap();
+    full.commit(5, 1, 1, 60).unwrap();
+    full.commit(6, 1, 1, 70).unwrap();
+    full.commit(7, 1, 1, 80).unwrap();
+    assert_eq!(full.knows(4, 1, 5), Known::Duplicate);
+    full.commit(4, 1, 6, 90).unwrap();
+    assert_eq!(full.knows(4, 1, 5), Known::Duplicate);
+    let encoded_full = full.encode().unwrap();
+    let decoded_full = DedupCheckpoint::decode(&encoded_full, 2, 2).unwrap();
+    assert_eq!(decoded_full.knows(4, 1, 5), Known::Duplicate);
+    checkpoint.remember_request(77, 100).unwrap();
+    assert!(checkpoint.request_known(77, 99));
+    checkpoint.tick(100);
+    assert!(!checkpoint.request_known(77, 99));
+    let encoded = checkpoint.encode().unwrap();
+    let restored = DedupCheckpoint::decode(&encoded, 2, 2).unwrap();
+    assert_eq!(restored.knows(3, 1, 4), Known::Duplicate);
+    let mut corrupt = encoded.clone();
+    let last = corrupt.len() - 1;
+    corrupt[last] ^= 1;
+    assert!(matches!(
+        DedupCheckpoint::decode(&corrupt, 2, 2),
+        Err(StoreError::Corrupt)
+    ));
+}
+
+#[test]
+fn oom_injection_refuses_without_publishing_a_partial_object() {
+    let mut store = MockStore::new().unwrap();
+    for refusal in [alloc::Refusal::Once, alloc::Refusal::Onward] {
+        let (result, refused) = alloc::refuse(0, refusal, || {
+            store.put_if_absent("tenant/a/raw/oom", b"bytes")
+        });
+        assert!(refused > 0);
+        assert!(matches!(result, Err(StoreError::Allocation)));
+        assert_eq!(store.len(), 0);
+    }
+}
+
+#[test]
+fn native_local_object_store_publishes_atomically_and_deletes_only_its_prefix() {
+    use native_ffi::object_store::{LocalFs, ObjectStore};
+    let root = std::env::temp_dir().join(format!("metrics-store-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let store = LocalFs::open(&root).unwrap();
+    assert!(store.put_if_absent("tenant/a/raw/block", b"a").unwrap());
+    assert!(store.put_if_absent("tenant/ab/raw/block", b"ab").unwrap());
+    assert!(!store.put_if_absent("tenant/a/raw/block", b"new").unwrap());
+    assert_eq!(store.get("tenant/a/raw/block").unwrap(), b"a");
+    assert_eq!(
+        store.list("tenant/a", None).unwrap(),
+        vec!["tenant/a/raw/block"]
+    );
+    assert_eq!(store.delete("tenant/ab/raw/block").unwrap(), true);
+    assert_eq!(store.delete_prefix("tenant/a").unwrap(), 1);
+    assert!(store.get("tenant/a/raw/block").is_err());
+    let _ = std::fs::remove_dir_all(root);
+}

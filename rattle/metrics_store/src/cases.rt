@@ -1,0 +1,105 @@
+//! Small contract cases, which the interpreter, Rust and wasm run alike.
+
+use metrics_block::{BlockHash, Resolution};
+use metrics_core::{Grant, PrincipalRole, Scope};
+use metrics_wire::{Batch, CounterValue, MetricSample, RunId, SampleValue, SeriesKind, WireError};
+use metrics_wire::model::Labels;
+use crate::codec::copy_bytes;
+use crate::cold::{BlockCache, ColdKey, MockStore};
+use crate::durable::{DurabilityMode, record_at, scan_segment};
+use crate::engine::{Engine, StoreConfig};
+use crate::error::StoreError;
+use crate::flush::FlushFile;
+use crate::historical::{Snapshot, SnapshotTable};
+use crate::source::{Envelope, FrameSource, of_wire};
+
+const NOW_MS: u64 = 1_700_000_000_000;
+
+fn total_frame(batch_id: u64, ts_ms: u64, total: u64) -> Result<Vec<u8>, WireError> {
+    let mut batch = Batch::new(RunId::new(9)?, batch_id);
+    batch.push_sample(MetricSample::new_typed(ts_ms, "tenant/a", "requests", Labels::empty(), SeriesKind::CumulativeCounterInt, Some(NOW_MS - 10), SampleValue::Counter(CounterValue::Integer(total)))?)?;
+    batch.encode()
+}
+
+fn envelope(batch_id: u64, ts_ms: u64, total: u64) -> Result<Envelope, StoreError> {
+    let source = FrameSource::new(7, Grant::root(), PrincipalRole::System, Labels::empty()).encode()?;
+    let mut envelope = Envelope::new(&source)?;
+    envelope.push_frame(&total_frame(batch_id, ts_ms, total).map_err(of_wire)?)?;
+    Ok(envelope)
+}
+
+fn small_engine() -> Result<Engine, StoreError> {
+    let mut config = StoreConfig::new(DurabilityMode::DurableFrameLog);
+    config.max_ring_bytes = 8 << 20;
+    config.max_series = 64;
+    config.max_series_per_scope = 64;
+    config.max_children_per_prefix = 4;
+    config.max_points_per_series = 1100;
+    config.max_events_per_scope = 1100;
+    config.max_emitters = 4;
+    Engine::new(config, 1, 2, NOW_MS)
+}
+
+/// Takes one batch, flushes it, and goes on in another store from the checkpoint and the log.
+fn restarted() -> Result<bool, StoreError> {
+    let first = envelope(1, NOW_MS, 5)?;
+    let second = envelope(2, NOW_MS + 5, 8)?;
+    let mut engine = small_engine()?;
+    engine.admit(NOW_MS, &first)?;
+    engine.apply(NOW_MS, &first)?;
+    if engine.admit(NOW_MS, &first) != Err(StoreError::Duplicate) || !engine.seal(NOW_MS)? { return Ok(false); }
+    for _ in 0..8 {
+        let Some(page) = engine.page() else { break; };
+        let stored = copy_bytes(page)?;
+        engine.supply(stored)?;
+    }
+    engine.close()?;
+    let file = FlushFile::decode(engine.flush_file().unwrap_or(b""))?;
+    if file.block_count() != 1 || engine.flush_key(0).map_or(true, |key| !key.starts_with("tenant/raw/")) || engine.commit()? != 1 { return Ok(false); }
+    let log = engine.record(NOW_MS + 5, &second)?;
+    engine.apply(NOW_MS + 5, &second)?;
+    if scan_segment(&log, false)? != log.len() { return Ok(false); }
+    let Some(record) = record_at(&log, 0)? else { return Ok(false); };
+    let mut later = small_engine()?;
+    later.restore(file.checkpoint())?;
+    later.settle();
+    if !later.replay(NOW_MS + 10, log.get(record.start..record.end).unwrap_or(b""))? { return Ok(false); }
+    let ring = later.ring();
+    let total = ring.next_series(None).and_then(|series| ring.series_total(series));
+    // The first 5 are in the block, and the ring goes on from there.
+    Ok(later.logged() == 2 && total == Some(CounterValue::Integer(3)) && later.admit(NOW_MS + 10, &first) == Err(StoreError::Duplicate))
+}
+
+pub fn durability_case(_data: &[u8]) -> bool { restarted() == Ok(true) }
+
+fn backfilled() -> Result<bool, StoreError> {
+    let series = BlockHash { high: 1, low: 2 };
+    let mut table = SnapshotTable::new();
+    for (ts_ms, total) in [(0, 0), (10, 100), (5, 50), (5, 50)] {
+        let mut batch = Vec::new();
+        batch.try_push(Snapshot::counter(series, ts_ms, CounterValue::Integer(total), Some(0))).map_err(|_| StoreError::Allocation)?;
+        table.ingest_batch(batch)?;
+    }
+    Ok(table.snapshot_count(series) == 3 && table.increase_count(series) == 2
+        && table.integer_increase(series, 0) == Some((5, 50)) && table.integer_increase(series, 1) == Some((10, 50)))
+}
+
+pub fn historical_case(_data: &[u8]) -> bool { backfilled() == Ok(true) }
+
+pub fn cold_case(_data: &[u8]) -> bool {
+    let Ok(scope) = Scope::parse("tenant/a") else { return false; };
+    let Ok(hash) = BlockHash::of(b"cold") else { return false; };
+    let Ok(key) = ColdKey::new(&Some(scope), Resolution::Raw, 7, 9, hash) else { return false; };
+    if !key.as_str().starts_with("tenant/raw/0000000000000000007-0000000000000000009-") { return false; }
+    let Ok(mut store) = MockStore::new() else { return false; };
+    if store.put_if_absent(key.as_str(), b"block") != Ok(true) || store.put_if_absent(key.as_str(), b"other") != Ok(false) { return false; }
+    store.get(key.as_str()).is_ok() && store.delete_prefix("tenant/") == Ok(1) && store.len() == 0
+}
+
+pub fn cache_case(_data: &[u8]) -> bool {
+    let Ok(mut cache) = BlockCache::new(10) else { return false; };
+    if cache.insert("a", b"1234", 3) != Ok(true) { return false; }
+    if cache.used_bytes() != 7 || cache.get("a").is_err() { return false; }
+    if cache.insert("b", b"5678", 4) != Ok(true) { return false; }
+    cache.len() == 1 && cache.get("b").is_ok() && cache.get("a").is_err()
+}

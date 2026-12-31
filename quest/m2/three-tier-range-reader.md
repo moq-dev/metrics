@@ -4,7 +4,7 @@
 
 Extend `rattle/metrics_store` (`src/query.rt`) with the unified 3-tier range query executor that selects optimal rollup resolution, filters crash-superseded compacted rollup blocks via `replaces` hashes, merges monoid rollup blocks across Tier 3 → Tier 2 → Tier 1 (`metrics_ring`), and transitions open-ended queries cleanly onto `metrics_live` incremental views with zero gaps or double-counted boundary points.
 
-Non-goals: Tier 2 micro-block durability, crash recovery, or Tier 3 cold object-store writes/caching (`/quest/m2/object-store-cold-tier.md`), MoQ track serving (`/quest/m3/moq-query-tracks-core.md`), or HTTP API routing (`/quest/m3/native-server-and-http.md`).
+Non-goals: Tier 2 micro-block durability, crash recovery, or Tier 3 cold object-store writes/caching (`rattle/metrics_store`), MoQ track serving (`/quest/m3/moq-query-tracks-core.md`), or HTTP API routing (`/quest/m3/native-server-and-http.md`).
 
 ## Plan
 
@@ -19,10 +19,6 @@ Non-goals: Tier 2 micro-block durability, crash recovery, or Tier 3 cold object-
   - Prove `#![never_panics]` on the superseded-block `replaces` filter, resolution selector (`R | step && R | window`), and boundary watermark state machine (no duplicate or skipped boundary timestamps across Tier 3 → Tier 2 → Tier 1 handoff, and no dropped same-ms or post-restart events).
   - Integration-test crash-interrupted Tier 3 rollup compaction (`A`, `B`, and `C` replacing `{A, B}` all visible simultaneously), `rate(10s) | every 1m` resolution fallback/error behavior, and seamless history-to-live range stitching against an in-memory reference oracle.
   - Test per-prefix quality isolation, mixed-kind skips vs pure type errors, folded labels, raw counters and root-only reads. Check aligned `increase` across retention tiers and `ResolutionUnavailable` for `irate` after raw expiry.
-
-## Required
-
-- [Tier 2 micro-block durability and Tier 3 cold object-store (metrics_store)](/quest/m2/object-store-cold-tier.md) - provides Tier 2 micro-blocks, Tier 3 cold store, and local LRU block cache
 
 ## Related
 

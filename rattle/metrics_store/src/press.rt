@@ -1,0 +1,59 @@
+//! Blocks on their way from drafts to storage. Compression is the host's, one page at a time.
+
+use metrics_block::Draft;
+use metrics_core::Scope;
+use crate::codec::of_block;
+use crate::cold::ColdKey;
+use crate::error::StoreError;
+
+/// A block whose pages are compressed one by one. The tenant is `None` for what no tenant has.
+#[derive(Drop)]
+struct Pressing { tenant: Option<Scope>, draft: Draft, stored: Vec<Vec<u8>> }
+
+/// A block as it is stored, and its name there.
+#[derive(Drop)]
+pub struct SealedBlock { key: ColdKey, bytes: Vec<u8> }
+
+impl SealedBlock {
+    pub fn key(&self) -> &str { self.key.as_str() }
+    pub fn bytes(&self) -> &[u8] { &self.bytes }
+}
+
+/// Blocks that are sealed one after another. Once one is, its bytes never change.
+#[derive(Drop)]
+pub(crate) struct Press { waiting: Vec<Pressing>, blocks: Vec<SealedBlock> }
+
+impl Press {
+    pub(crate) fn new() -> Press { Press { waiting: Vec::new(), blocks: Vec::new() } }
+
+    pub(crate) fn add(&mut self, tenant: Option<Scope>, draft: Draft) -> Result<(), StoreError> {
+        // A block of only marks has no pages.
+        if draft.pages().is_empty() { return self.seal(tenant, draft, Vec::new()); }
+        self.waiting.try_push(Pressing { tenant, draft, stored: Vec::new() }).map_err(|_| StoreError::Allocation)
+    }
+
+    /// The next page to compress.
+    pub(crate) fn page(&self) -> Option<&[u8]> {
+        let pressing = self.waiting.last()?;
+        Some(pressing.draft.pages().get(pressing.stored.len())?.as_slice())
+    }
+
+    /// Takes that page back compressed. The last page of a block seals it.
+    pub(crate) fn supply(&mut self, stored: Vec<u8>) -> Result<(), StoreError> {
+        let Some(mut pressing) = self.waiting.pop() else { return Err(StoreError::Invalid); };
+        pressing.stored.try_push(stored).map_err(|_| StoreError::Allocation)?;
+        if pressing.stored.len() < pressing.draft.pages().len() { return self.waiting.try_push(pressing).map_err(|_| StoreError::Allocation); }
+        let Pressing { tenant, draft, stored } = pressing;
+        self.seal(tenant, draft, stored)
+    }
+
+    fn seal(&mut self, tenant: Option<Scope>, draft: Draft, stored: Vec<Vec<u8>>) -> Result<(), StoreError> {
+        let (resolution, (start_ms, end_ms)) = (draft.index().resolution(), draft.index().time_range());
+        let block = draft.seal_stored(stored).map_err(of_block)?;
+        let key = ColdKey::new(&tenant, resolution, start_ms, end_ms, block.hash)?;
+        self.blocks.try_push(SealedBlock { key, bytes: block.bytes }).map_err(|_| StoreError::Allocation)
+    }
+
+    pub(crate) fn is_done(&self) -> bool { self.waiting.is_empty() }
+    pub(crate) fn blocks(&self) -> &[SealedBlock] { &self.blocks }
+}

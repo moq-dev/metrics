@@ -31,7 +31,9 @@ impl DedupKey {
     pub fn fingerprint(&self) -> u64 { self.fingerprint }
     pub fn starts_at(&self) -> u64 { self.starts_at }
     /// Canonical incident identity, independent of provider limits.
-    pub fn token(&self) -> Option<String> {
+    pub fn token(&self) -> Option<String>
+        ensures { (out : _) → result ≡ Some out → length out ≡ types.ha-DEDUP_TOKEN_PREFIX_BYTES + length self.now.rule_id }
+    {
         let mut out = String::new();
         out.try_push_str("v1:").ok()?;
         for byte in self.fingerprint.to_be_bytes() {
@@ -45,6 +47,8 @@ impl DedupKey {
         }
         out.try_push(':').ok()?;
         out.try_push_str(self.rule_id.as_str()).ok()?;
+        let expected = DEDUP_TOKEN_PREFIX_BYTES + self.rule_id.len();
+        if out.len() != expected { return None; }
         Some(out)
     }
 }
@@ -68,6 +72,7 @@ pub struct HaState {
     mode: AlertHaMode,
     heartbeat_timeout_ms: u64,
     last_primary_heartbeat: Option<u64>,
+    last_tick_ms: Option<u64>,
     started_at: Option<u64>,
     active: bool,
 }
@@ -98,7 +103,8 @@ impl HaState {
             }
         }
         Ok(HaState { active: matches!(mode, AlertHaMode::Standalone | AlertHaMode::Primary { .. }),
-            mode, heartbeat_timeout_ms, last_primary_heartbeat: None, started_at: None })
+            mode, heartbeat_timeout_ms, last_primary_heartbeat: None, last_tick_ms: None,
+            started_at: None })
     }
 
     pub fn active(&self) -> bool { self.active }
@@ -115,6 +121,7 @@ impl HaState {
 
     /// A primary emits every tick. A standby emits only after a timed-out heartbeat.
     pub fn tick(&mut self, now_ms: u64) -> HaAction {
+        self.last_tick_ms = Some(now_ms);
         match self.mode {
             AlertHaMode::Standalone | AlertHaMode::Primary { .. } => { self.active = true; HaAction::Emit }
             AlertHaMode::Standby { .. } => {
@@ -138,15 +145,23 @@ impl HaState {
 
     /// A standby receiving a valid primary heartbeat immediately yields ownership.
     pub fn receive_primary_heartbeat(&mut self, at_ms: u64) -> HaAction {
+        if matches!(self.mode, AlertHaMode::Standalone | AlertHaMode::Primary { .. }) {
+            return HaAction::Emit;
+        }
         if let Some(last) = self.last_primary_heartbeat {
-            if at_ms < last { return HaAction::Suppress; }
+            if at_ms < last { return if self.active { HaAction::Emit } else { HaAction::Suppress }; }
+        }
+        if let Some(now_ms) = self.last_tick_ms {
+            if now_ms.saturating_sub(at_ms) >= self.heartbeat_timeout_ms {
+                return if self.active { HaAction::Emit } else { HaAction::Suppress };
+            }
         }
         self.last_primary_heartbeat = Some(at_ms);
         if matches!(self.mode, AlertHaMode::Standby { .. }) {
             let was_active = self.active;
             self.active = false;
             if was_active { HaAction::Yielded } else { HaAction::Suppress }
-        } else { HaAction::Suppress }
+        } else { HaAction::Emit }
     }
 }
 

@@ -9,6 +9,7 @@ pub const MAX_TITLE_BYTES: usize = 512;
 pub const MAX_DISCORD_BYTES: usize = 2000;
 pub const MAX_EMAIL_LINE_BYTES: usize = 998;
 pub const MAX_PROVIDER_DEDUP_KEY_BYTES: usize = 255;
+pub const MAX_DISPATCH_QUEUE: usize = 4096;
 
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub enum NotifyError { Invalid, Limit, Allocation, Capacity, Duplicate, Overflow }
@@ -32,7 +33,9 @@ impl NotificationPayload {
     pub fn len(&self) -> u64 { self.body.len() as u64 }
 }
 
-fn put(out: &mut String, text: &str, max: usize) -> Result<(), NotifyError> {
+fn put(out: &mut String, text: &str, max: usize) -> Result<(), NotifyError>
+    ensures { result ≡ Ok tt → length out.new ≤ max }
+{
     if out.len().checked_add(text.len()).ok_or(NotifyError::Overflow)? > max { return Err(NotifyError::Limit); }
     out.try_push_str(text).map_err(|_| NotifyError::Allocation)
 }
@@ -45,8 +48,11 @@ fn put_char(out: &mut String, byte: u8, max: usize) -> Result<(), NotifyError> {
 fn valid_body(text: &str, max: usize) -> bool {
     if text.is_empty() || text.len() > max { return false; }
     let mut c2 = false;
-    for byte in text.as_bytes() {
+    for (index, byte) in text.as_bytes().iter().enumerate() {
         let value = *byte;
+        if value == b'\r' && text.as_bytes().get(index.checked_add(1).unwrap_or(index)) != Some(&b'\n') {
+            return false;
+        }
         if (value < 32 && value != b'\t' && value != b'\n' && value != b'\r')
             || value == 127 || (c2 && value < 160) { return false; }
         c2 = value == 194;
@@ -96,22 +102,57 @@ fn put_email_body(out: &mut String, text: &str, max: usize) -> Result<(), Notify
 fn put_email_subject(out: &mut String, text: &str, max: usize) -> Result<(), NotifyError> {
     let ascii = text.as_bytes().iter().all(|byte| *byte < 128);
     if ascii { return put(out, text, max); }
-    put(out, "=?UTF-8?B?", max)?;
     let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    for chunk in text.as_bytes().chunks(3) {
-        let a = *chunk.first().unwrap_or(&0) as usize;
-        let b = *chunk.get(1).unwrap_or(&0) as usize;
-        let c = *chunk.get(2).unwrap_or(&0) as usize;
-        put_char(out, *alphabet.get(a >> 2).ok_or(NotifyError::Invalid)?, max)?;
-        put_char(out, *alphabet.get(((a & 3) << 4) | (b >> 4)).ok_or(NotifyError::Invalid)?, max)?;
-        if chunk.len() > 1 {
-            put_char(out, *alphabet.get(((b & 15) << 2) | (c >> 6)).ok_or(NotifyError::Invalid)?, max)?;
-        } else { put(out, "=", max)?; }
-        if chunk.len() > 2 {
-            put_char(out, *alphabet.get(c & 63).ok_or(NotifyError::Invalid)?, max)?;
-        } else { put(out, "=", max)?; }
+    // RFC 2047 limits each encoded-word to 75 characters. The UTF-8/B
+    // framing is 12 characters. Keep the first Subject line within 76 bytes
+    // as well as keeping each encoded-word below RFC 2047's 75-byte limit.
+    let mut start = 0usize;
+    let mut end = 0usize;
+    let mut word = 0usize;
+    for (index, _) in text.char_indices() {
+        if index.saturating_sub(start) <= 37 {
+            end = index;
+            continue;
+        }
+        let chunk = text.get(start..end).ok_or(NotifyError::Invalid)?.as_bytes();
+        if word != 0 { put(out, "\r\n ", max)?; }
+        put(out, "=?UTF-8?B?", max)?;
+        for encoded in chunk.chunks(3) {
+            let a = *encoded.first().unwrap_or(&0) as usize;
+            let b = *encoded.get(1).unwrap_or(&0) as usize;
+            let c = *encoded.get(2).unwrap_or(&0) as usize;
+            put_char(out, *alphabet.get(a >> 2).ok_or(NotifyError::Invalid)?, max)?;
+            put_char(out, *alphabet.get(((a & 3) << 4) | (b >> 4)).ok_or(NotifyError::Invalid)?, max)?;
+            if encoded.len() > 1 {
+                put_char(out, *alphabet.get(((b & 15) << 2) | (c >> 6)).ok_or(NotifyError::Invalid)?, max)?;
+            } else { put(out, "=", max)?; }
+            if encoded.len() > 2 {
+                put_char(out, *alphabet.get(c & 63).ok_or(NotifyError::Invalid)?, max)?;
+            } else { put(out, "=", max)?; }
+        }
+        put(out, "?=", max)?;
+        word = word.saturating_add(1);
+        start = end;
+        end = index;
     }
-    put(out, "?=", max)
+    if start < text.len() {
+        let chunk = text.get(start..).ok_or(NotifyError::Invalid)?.as_bytes();
+        if word != 0 { put(out, "\r\n ", max)?; }
+        put(out, "=?UTF-8?B?", max)?;
+        for encoded in chunk.chunks(3) {
+            let a = *encoded.first().unwrap_or(&0) as usize;
+            let b = *encoded.get(1).unwrap_or(&0) as usize;
+            let c = *encoded.get(2).unwrap_or(&0) as usize;
+            put_char(out, *alphabet.get(a >> 2).ok_or(NotifyError::Invalid)?, max)?;
+            put_char(out, *alphabet.get(((a & 3) << 4) | (b >> 4)).ok_or(NotifyError::Invalid)?, max)?;
+            if encoded.len() > 1 { put_char(out, *alphabet.get(((b & 15) << 2) | (c >> 6)).ok_or(NotifyError::Invalid)?, max)?; }
+            else { put(out, "=", max)?; }
+            if encoded.len() > 2 { put_char(out, *alphabet.get(c & 63).ok_or(NotifyError::Invalid)?, max)?; }
+            else { put(out, "=", max)?; }
+        }
+        put(out, "?=", max)?;
+    }
+    Ok(())
 }
 
 /// Build a transport-ready firing payload without ever growing past the caller's bound.
@@ -136,7 +177,10 @@ pub fn build_payload_with_key(kind: NotificationKind, destination: &str, title: 
 
 fn build_payload_inner(kind: NotificationKind, destination: &str, title: &str, body: &str,
     sender: &str, date: &str, firing: bool, dedup_key: Option<&DedupKey>, max_bytes: u32)
-    -> Result<NotificationPayload, NotifyError> {
+    -> Result<NotificationPayload, NotifyError>
+    ensures { (payload : _) → result ≡ Ok payload → length payload.body ≤ max_bytes }
+    ensures { (payload : _) → result ≡ Ok payload → (kind ≡ types.notify-NotificationKind.Discord) → length payload.body ≤ types.notify-MAX_DISCORD_BYTES }
+{
     let max = max_bytes as usize;
     if max == 0 || max > MAX_PAYLOAD_BYTES || !valid_text(destination, MAX_DESTINATION_BYTES)
         || !valid_text(title, MAX_TITLE_BYTES) || !valid_body(body, MAX_PAYLOAD_BYTES)
@@ -167,6 +211,10 @@ fn build_payload_inner(kind: NotificationKind, destination: &str, title: &str, b
             put(&mut out, "\"}", output_limit)?;
         }
         NotificationKind::EmailSmtp => {
+            if sender.len().checked_add(6).ok_or(NotifyError::Overflow)? > MAX_EMAIL_LINE_BYTES
+                || destination.len().checked_add(4).ok_or(NotifyError::Overflow)? > MAX_EMAIL_LINE_BYTES {
+                return Err(NotifyError::Limit);
+            }
             put(&mut content_type, "message/rfc822", 64)?;
             put(&mut out, "From: ", output_limit)?;
             put(&mut out, sender, output_limit)?;
@@ -226,6 +274,7 @@ fn build_payload_inner(kind: NotificationKind, destination: &str, title: &str, b
             put(&mut out, "\"}", output_limit)?;
         }
     }
+    if out.len() > max { return Err(NotifyError::Limit); }
     Ok(NotificationPayload { kind, destination: target, content_type, body: out })
 }
 
@@ -248,6 +297,7 @@ pub struct DispatchQueue {
 impl DispatchQueue {
     pub fn new(capacity: u32, base_backoff_ms: u64, max_backoff_ms: u64) -> Result<DispatchQueue, NotifyError> {
         if capacity == 0 || base_backoff_ms == 0 || max_backoff_ms < base_backoff_ms { return Err(NotifyError::Invalid); }
+        if capacity as usize > MAX_DISPATCH_QUEUE { return Err(NotifyError::Capacity); }
         Ok(DispatchQueue { entries: Table::new(capacity as usize),
             base_backoff_ms, max_backoff_ms })
     }
@@ -303,7 +353,9 @@ impl DispatchQueue {
             entry.state = RetryState::Delivered;
             return DispatchAction::Delivered;
         }
-        if entry.attempts >= 31 { entry.state = RetryState::Exhausted; return DispatchAction::Exhausted; }
+        // attempts counts already scheduled retries. The 31st failed send is
+        // terminal, so an entry can never schedule retry number 32.
+        if entry.attempts >= 30 { entry.attempts = 31; entry.state = RetryState::Exhausted; return DispatchAction::Exhausted; }
         entry.attempts += 1;
         let factor = 1u64 << entry.attempts.min(31);
         let delay = self.base_backoff_ms.saturating_mul(factor).min(self.max_backoff_ms);

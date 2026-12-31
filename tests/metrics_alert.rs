@@ -686,6 +686,308 @@ fn sorted_tables_cover_empty_duplicate_capacity_expiration_and_replay_order() {
 }
 
 #[test]
+fn regression_group_order_replay_and_held_recovery() {
+    let first = sample(Some(12.0), exact(), false);
+    let late = EvaluatedSeries::new(8, Some(finite(12.0)), exact(), false);
+    for repeat in [0, 100] {
+        let mut evaluator = Evaluator::new(
+            rule(0, true, false, OnIncompleteData::EvaluateAnyway, repeat),
+            8,
+        )
+        .unwrap();
+        assert_eq!(
+            evaluator.tick(0, &[first]).unwrap()[0].action(),
+            AlertAction::Started
+        );
+        let joined = evaluator.tick(10, &[late]).unwrap();
+        assert_eq!(joined.len(), 1);
+        assert_eq!(joined[0].action(), AlertAction::Started);
+        assert!(!joined[0].notification());
+        assert!(evaluator.tick(11, &[late]).unwrap().is_empty());
+        if repeat != 0 {
+            let repeated = evaluator.tick(100, &[first, late]).unwrap();
+            assert_eq!(
+                repeated
+                    .iter()
+                    .filter(|event| event.action() == AlertAction::Repeated)
+                    .count(),
+                1
+            );
+            assert!(repeated.iter().any(|event| event.notification()));
+        }
+    }
+
+    let mut suppressed_repeat = Evaluator::new(
+        rule(0, true, false, OnIncompleteData::EvaluateAnyway, 100),
+        4,
+    )
+    .unwrap();
+    suppressed_repeat.tick(0, &[first]).unwrap();
+    let suppressed = suppressed_repeat.tick_owned(100, &[first], false).unwrap();
+    assert_eq!(suppressed[0].action(), AlertAction::Repeated);
+    assert!(!suppressed[0].notification());
+    let replayed_repeat = suppressed_repeat.replay_firing(101, None).unwrap();
+    assert_eq!(replayed_repeat.len(), 1);
+    assert_eq!(replayed_repeat[0].action(), AlertAction::Repeated);
+    assert!(replayed_repeat[0].notification());
+
+    let mut duplicate_end =
+        Evaluator::new(rule(0, true, false, OnIncompleteData::EvaluateAnyway, 0), 4).unwrap();
+    let duplicate_end_events = duplicate_end
+        .tick(0, &[first, EvaluatedSeries::end_of_series(7, exact())])
+        .unwrap();
+    assert_eq!(duplicate_end_events.len(), 2);
+    assert_eq!(duplicate_end_events[1].action(), AlertAction::Resolved);
+    assert_eq!(duplicate_end.active_count(), 0);
+
+    let mut duplicate_healthy =
+        Evaluator::new(rule(0, true, false, OnIncompleteData::EvaluateAnyway, 0), 4).unwrap();
+    let duplicate_healthy_events = duplicate_healthy
+        .tick(0, &[first, sample(Some(1.0), exact(), false)])
+        .unwrap();
+    assert_eq!(duplicate_healthy_events.len(), 2);
+    assert_eq!(duplicate_healthy_events[1].action(), AlertAction::Resolved);
+    assert_eq!(duplicate_healthy.active_count(), 0);
+
+    let mut replay = Evaluator::new(
+        rule(0, true, false, OnIncompleteData::EvaluateAnyway, 100),
+        8,
+    )
+    .unwrap();
+    replay.tick_owned(11, &[first], false).unwrap();
+    assert!(replay.replay_firing(10, Some(10)).unwrap().is_empty());
+    assert_eq!(replay.replay_firing(11, Some(10)).unwrap().len(), 1);
+
+    let mut mixed =
+        Evaluator::new(rule(0, true, false, OnIncompleteData::EvaluateAnyway, 0), 8).unwrap();
+    mixed.tick_owned(0, &[first], false).unwrap();
+    mixed.tick_owned(20, &[late], false).unwrap();
+    let mixed_replay = mixed.replay_firing(20, Some(10)).unwrap();
+    assert_eq!(mixed_replay.len(), 1);
+    assert_eq!(mixed_replay[0].fingerprint(), 8);
+
+    let mut held = Evaluator::new(rule(0, false, false, OnIncompleteData::Hold, 0), 4).unwrap();
+    held.tick(0, &[first]).unwrap();
+    assert_eq!(
+        held.tick(
+            1,
+            &[sample(
+                Some(12.0),
+                DataQuality::type_mismatch_skipped(),
+                false
+            )]
+        )
+        .unwrap()[0]
+            .state(),
+        AlertState::Held
+    );
+    let restored = held.tick(2, &[sample(Some(1.0), exact(), false)]).unwrap();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].state(), AlertState::Firing);
+    assert_eq!(restored[0].action(), AlertAction::Resumed);
+    assert_eq!(held.state(7), Some(AlertState::Firing));
+
+    let held_again = held
+        .tick(
+            3,
+            &[sample(
+                Some(12.0),
+                DataQuality::type_mismatch_skipped(),
+                false,
+            )],
+        )
+        .unwrap();
+    assert_eq!(held_again[0].state(), AlertState::Held);
+    let resumed_breach = held.tick(4, &[sample(Some(12.0), exact(), false)]).unwrap();
+    assert_eq!(resumed_breach[0].state(), AlertState::Firing);
+    assert_eq!(resumed_breach[0].action(), AlertAction::Resumed);
+
+    let mut held_pending =
+        Evaluator::new(rule(1000, true, false, OnIncompleteData::Hold, 0), 4).unwrap();
+    held_pending.tick(0, &[first]).unwrap();
+    held_pending
+        .tick(
+            100,
+            &[sample(
+                Some(12.0),
+                DataQuality::type_mismatch_skipped(),
+                false,
+            )],
+        )
+        .unwrap();
+    let pending_clear = held_pending
+        .tick(200, &[sample(Some(1.0), exact(), false)])
+        .unwrap();
+    assert_eq!(pending_clear.len(), 1);
+    assert_eq!(pending_clear[0].state(), AlertState::Resolved);
+    assert_eq!(pending_clear[0].action(), AlertAction::Resolved);
+    assert!(!pending_clear[0].notification());
+    assert_eq!(held_pending.active_count(), 0);
+    held_pending.tick(1000, &[first]).unwrap();
+    let pending_started = held_pending.tick(2000, &[first]).unwrap();
+    assert_eq!(pending_started[0].action(), AlertAction::Started);
+    assert!(pending_started[0].notification());
+
+    let mut pending_resume =
+        Evaluator::new(rule(1000, true, false, OnIncompleteData::Hold, 0), 4).unwrap();
+    pending_resume.tick(0, &[first]).unwrap();
+    pending_resume
+        .tick(
+            100,
+            &[sample(
+                Some(12.0),
+                DataQuality::type_mismatch_skipped(),
+                false,
+            )],
+        )
+        .unwrap();
+    let pending_breach = pending_resume.tick(200, &[first]).unwrap();
+    assert_eq!(pending_breach[0].state(), AlertState::Pending);
+    assert_eq!(pending_breach[0].action(), AlertAction::Resumed);
+    assert!(!pending_breach[0].notification());
+    let pending_started_after_resume = pending_resume.tick(1000, &[first]).unwrap();
+    assert_eq!(
+        pending_started_after_resume[0].action(),
+        AlertAction::Started
+    );
+    assert!(pending_started_after_resume[0].notification());
+
+    let mut pending_end =
+        Evaluator::new(rule(1000, true, false, OnIncompleteData::Hold, 0), 4).unwrap();
+    pending_end.tick(0, &[first]).unwrap();
+    pending_end
+        .tick(
+            100,
+            &[sample(
+                Some(12.0),
+                DataQuality::type_mismatch_skipped(),
+                false,
+            )],
+        )
+        .unwrap();
+    let pending_expired = pending_end
+        .tick(200, &[EvaluatedSeries::end_of_series(7, exact())])
+        .unwrap();
+    assert_eq!(pending_expired[0].state(), AlertState::Resolved);
+    assert_eq!(pending_expired[0].action(), AlertAction::Resolved);
+    assert!(!pending_expired[0].notification());
+
+    let mut held_standby =
+        Evaluator::new(rule(0, true, false, OnIncompleteData::Hold, 0), 4).unwrap();
+    held_standby.tick_owned(1, &[first], false).unwrap();
+    held_standby
+        .tick_owned(
+            1,
+            &[sample(
+                Some(12.0),
+                DataQuality::type_mismatch_skipped(),
+                false,
+            )],
+            false,
+        )
+        .unwrap();
+    let held_page = held_standby.replay_firing(100, Some(0)).unwrap();
+    assert_eq!(held_page.len(), 1);
+    assert!(held_page[0].notification());
+}
+
+#[test]
+fn regression_ha_email_and_dispatch_limits() {
+    let mode = AlertHaMode::standby("peer").unwrap();
+    let mut ha = HaState::new(mode, 100).unwrap();
+    ha.tick(0);
+    ha.receive_primary_heartbeat(10);
+    assert_eq!(ha.tick(110), HaAction::Promoted);
+    assert_eq!(ha.receive_primary_heartbeat(10), HaAction::Emit);
+    assert!(ha.active());
+    let primary = HaState::new(AlertHaMode::primary("peer").unwrap(), 100).unwrap();
+    let mut primary = primary;
+    assert_eq!(primary.receive_primary_heartbeat(0), HaAction::Emit);
+
+    assert!(
+        build_payload_state(
+            NotificationKind::EmailSmtp,
+            "to@example.invalid",
+            "title",
+            "bare\rreturn",
+            "from@example.invalid",
+            "date",
+            true,
+            4096,
+        )
+        .is_err()
+    );
+    let email = build_payload_state(
+        NotificationKind::EmailSmtp,
+        "to@example.invalid",
+        &"é".repeat(256),
+        "body",
+        "from@example.invalid",
+        "date",
+        true,
+        4096,
+    )
+    .unwrap();
+    for line in email.body().split("\r\n") {
+        assert!(line.len() <= 998);
+        if line.contains("=?UTF-8?B?") {
+            for word in line
+                .split_whitespace()
+                .filter(|word| word.starts_with("=?UTF-8?B?"))
+            {
+                assert!(word.len() <= 75);
+            }
+        }
+    }
+    assert!(
+        build_payload_state(
+            NotificationKind::EmailSmtp,
+            "to@example.invalid",
+            "title",
+            "body",
+            &"f".repeat(1000),
+            "date",
+            true,
+            4096,
+        )
+        .is_err()
+    );
+    assert!(
+        build_payload_state(
+            NotificationKind::EmailSmtp,
+            &"t".repeat(1000),
+            "title",
+            "body",
+            "from@example.invalid",
+            "date",
+            true,
+            4096,
+        )
+        .is_err()
+    );
+
+    assert!(matches!(
+        DispatchQueue::new(4097, 1, 1),
+        Err(NotifyError::Capacity)
+    ));
+    let payload = || build_payload(NotificationKind::JsonWebhook, "d", "t", "b", 128).unwrap();
+    let mut queue = DispatchQueue::new(1, 1, 1_000).unwrap();
+    queue.enqueue(1, payload(), 0).unwrap();
+    let mut now = 0;
+    for _ in 0..30 {
+        assert_eq!(queue.due(now), Some(1));
+        assert_eq!(
+            queue.complete(1, now, false),
+            DispatchAction::RetryScheduled
+        );
+        now = queue.next_at(1).unwrap();
+    }
+    assert_eq!(queue.due(now), Some(1));
+    assert_eq!(queue.complete(1, now, false), DispatchAction::Exhausted);
+    assert_eq!(queue.state(1), Some(RetryState::Exhausted));
+}
+
+#[test]
 fn interpreter_replay_is_stable() {
     assert_eq!(metrics_alert::replay_cases(&[]), 0);
 }

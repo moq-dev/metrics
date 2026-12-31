@@ -74,6 +74,123 @@ api.arena(() => {
     alert.Evaluator.tick(evaluator, 1000n, types.Slice_metrics_alert_eval_EvaluatedSeries.make([series2])));
   assert.equal(events.tag, "Ok");
   assert.equal(types.Vec_metrics_alert_eval_AlertEvent.split(events.fields._0).length, 1);
+
+  // Duplicate rows are ordered state transitions, including an end marker or
+  // healthy sample after a firing sample in the same batch.
+  const thresholdDuplicate = option("metrics_core_number_Finite", core.Finite.from_bits(0x4024000000000000n));
+  const zeroRule = result("Result_metrics_alert_eval_AlertRule_metrics_alert_eval_AlertError",
+    alert.AlertRule.new(text("cpu"), text("query/cpu"), alert.Comparator.make("Greater", {}), thresholdDuplicate, 0n, true, false,
+      alert.OnIncompleteData.make("EvaluateAnyway", {}), text("ops"), 0n));
+  const duplicate = result("Result_metrics_alert_eval_Evaluator_metrics_alert_eval_AlertError", alert.Evaluator.new(zeroRule, 4));
+  const highValue = option("metrics_core_number_Finite", core.Finite.from_bits(0x4028000000000000n));
+  const high = alert.EvaluatedSeries.new(7n, types.Option_metrics_core_number_Finite.make("Some", {_0: highValue}), core.DataQuality.exact(), false);
+  const ended = alert.EvaluatedSeries.end_of_series(7n, core.DataQuality.exact());
+  const duplicateEvents = types.Result_Vec_metrics_alert_eval_AlertEvent_metrics_alert_eval_AlertError.split(
+    alert.Evaluator.tick(duplicate, 0n, types.Slice_metrics_alert_eval_EvaluatedSeries.make([high, ended])));
+  assert.equal(duplicateEvents.tag, "Ok");
+  assert.equal(types.Vec_metrics_alert_eval_AlertEvent.split(duplicateEvents.fields._0).length, 2);
+
+  const haMode = types.Result_metrics_alert_ha_AlertHaMode_metrics_alert_ha_HaError.split(
+    alert.AlertHaMode.standby(text("peer")));
+  assert.equal(haMode.tag, "Ok");
+  const ha = types.Result_metrics_alert_ha_HaState_metrics_alert_ha_HaError.split(
+    alert.HaState.new(haMode.fields._0, 100n));
+  assert.equal(ha.tag, "Ok");
+  const haState = ha.fields._0;
+  assert.equal(alert.HaAction.split(alert.HaState.tick(haState, 0n)).tag, "Suppress");
+  assert.equal(alert.HaAction.split(alert.HaState.receive_primary_heartbeat(haState, 10n)).tag, "Suppress");
+  assert.equal(alert.HaAction.split(alert.HaState.tick(haState, 110n)).tag, "Promoted");
+  assert.equal(alert.HaAction.split(alert.HaState.receive_primary_heartbeat(haState, 10n)).tag, "Emit");
+
+  const bareCr = types.Result_metrics_alert_notify_NotificationPayload_metrics_alert_notify_NotifyError.split(
+    alert.build_payload_state(alert.NotificationKind.make("EmailSmtp", {}), text("to@example.invalid"), text("title"), text("bad\rbody"),
+      text("from@example.invalid"), text("date"), true, 4096));
+  assert.equal(bareCr.tag, "Err");
+  const longSubject = types.Result_metrics_alert_notify_NotificationPayload_metrics_alert_notify_NotifyError.split(
+    alert.build_payload_state(alert.NotificationKind.make("EmailSmtp", {}), text("to@example.invalid"), text("é".repeat(256)), text("body"),
+      text("from@example.invalid"), text("date"), true, 4096));
+  assert.equal(longSubject.tag, "Ok");
+  const emailBody = types.str.split(alert.NotificationPayload.body(longSubject.fields._0));
+  for (const line of emailBody.split("\r\n")) assert.ok(new TextEncoder().encode(line).length <= 998);
+  const longFrom = types.Result_metrics_alert_notify_NotificationPayload_metrics_alert_notify_NotifyError.split(
+    alert.build_payload_state(alert.NotificationKind.make("EmailSmtp", {}), text("to@example.invalid"), text("title"), text("body"),
+      text("f".repeat(1000)), text("date"), true, 4096));
+  assert.equal(longFrom.tag, "Err");
+
+  const tooWide = types.Result_metrics_alert_notify_DispatchQueue_metrics_alert_notify_NotifyError.split(
+    alert.DispatchQueue.new(4097, 1n, 1n));
+  assert.equal(tooWide.tag, "Err");
+  assert.equal(alert.NotifyError.split(tooWide.fields._0).tag, "Capacity");
+
+  const makeHigh = fingerprint => alert.EvaluatedSeries.new(
+    BigInt(fingerprint),
+    types.Option_metrics_core_number_Finite.make("Some", {
+      _0: option("metrics_core_number_Finite", core.Finite.from_bits(0x4028000000000000n)),
+    }),
+    core.DataQuality.exact(), false);
+  const joinedRule = result("Result_metrics_alert_eval_AlertRule_metrics_alert_eval_AlertError",
+    alert.AlertRule.new(text("cpu"), text("query/cpu"), alert.Comparator.make("Greater", {}),
+      option("metrics_core_number_Finite", core.Finite.from_bits(0x4024000000000000n)), 0n, true, false,
+      alert.OnIncompleteData.make("EvaluateAnyway", {}), text("ops"), 100n));
+  const joinedEvaluator = result("Result_metrics_alert_eval_Evaluator_metrics_alert_eval_AlertError",
+    alert.Evaluator.new(joinedRule, 4));
+  const joinedFirst = types.Result_Vec_metrics_alert_eval_AlertEvent_metrics_alert_eval_AlertError.split(
+    alert.Evaluator.tick(joinedEvaluator, 0n, types.Slice_metrics_alert_eval_EvaluatedSeries.make([makeHigh(7)])));
+  assert.equal(joinedFirst.tag, "Ok");
+  const joinedLater = types.Result_Vec_metrics_alert_eval_AlertEvent_metrics_alert_eval_AlertError.split(
+    alert.Evaluator.tick(joinedEvaluator, 10n, types.Slice_metrics_alert_eval_EvaluatedSeries.make([makeHigh(8)])));
+  assert.equal(joinedLater.tag, "Ok");
+  const lateEvent = types.Vec_metrics_alert_eval_AlertEvent.split(joinedLater.fields._0)[0];
+  assert.equal(alert.AlertAction.split(alert.AlertEvent.action(lateEvent)).tag, "Started");
+  assert.equal(alert.AlertEvent.notification(lateEvent), false);
+
+  const replayRule = result("Result_metrics_alert_eval_AlertRule_metrics_alert_eval_AlertError",
+    alert.AlertRule.new(text("cpu"), text("query/cpu"), alert.Comparator.make("Greater", {}),
+      option("metrics_core_number_Finite", core.Finite.from_bits(0x4024000000000000n)), 0n, true, false,
+      alert.OnIncompleteData.make("EvaluateAnyway", {}), text("ops"), 0n));
+  const replayEvaluator = result("Result_metrics_alert_eval_Evaluator_metrics_alert_eval_AlertError",
+    alert.Evaluator.new(replayRule, 4));
+  const replayFirst = types.Result_Vec_metrics_alert_eval_AlertEvent_metrics_alert_eval_AlertError.split(
+    alert.Evaluator.tick_owned(replayEvaluator, 11n, types.Slice_metrics_alert_eval_EvaluatedSeries.make([makeHigh(7)]), false));
+  assert.equal(replayFirst.tag, "Ok");
+  const replayAtHeartbeat = types.Result_Vec_metrics_alert_eval_AlertEvent_metrics_alert_eval_AlertError.split(
+    alert.Evaluator.replay_firing(replayEvaluator, 10n, types.Option_u64.make("Some", {_0: 10n})));
+  assert.equal(replayAtHeartbeat.tag, "Ok");
+  assert.equal(types.Vec_metrics_alert_eval_AlertEvent.split(replayAtHeartbeat.fields._0).length, 0);
+  const replayAfterHeartbeat = types.Result_Vec_metrics_alert_eval_AlertEvent_metrics_alert_eval_AlertError.split(
+    alert.Evaluator.replay_firing(replayEvaluator, 11n, types.Option_u64.make("Some", {_0: 10n})));
+  assert.equal(types.Vec_metrics_alert_eval_AlertEvent.split(replayAfterHeartbeat.fields._0).length, 1);
+
+  const heldRule = result("Result_metrics_alert_eval_AlertRule_metrics_alert_eval_AlertError",
+    alert.AlertRule.new(text("cpu"), text("query/cpu"), alert.Comparator.make("Greater", {}),
+      option("metrics_core_number_Finite", core.Finite.from_bits(0x4024000000000000n)), 0n, false, false,
+      alert.OnIncompleteData.make("Hold", {}), text("ops"), 0n));
+  const heldEvaluator = result("Result_metrics_alert_eval_Evaluator_metrics_alert_eval_AlertError",
+    alert.Evaluator.new(heldRule, 4));
+  alert.Evaluator.tick(heldEvaluator, 0n, types.Slice_metrics_alert_eval_EvaluatedSeries.make([makeHigh(7)]));
+  const heldQuality = core.DataQuality.type_mismatch_skipped();
+  alert.Evaluator.tick(heldEvaluator, 1n, types.Slice_metrics_alert_eval_EvaluatedSeries.make([
+    alert.EvaluatedSeries.new(7n, types.Option_metrics_core_number_Finite.make("Some", {
+      _0: option("metrics_core_number_Finite", core.Finite.from_bits(0x4028000000000000n)),
+    }), heldQuality, false)]));
+  const recoveredHeld = types.Result_Vec_metrics_alert_eval_AlertEvent_metrics_alert_eval_AlertError.split(
+    alert.Evaluator.tick(heldEvaluator, 2n, types.Slice_metrics_alert_eval_EvaluatedSeries.make([
+      alert.EvaluatedSeries.new(7n, types.Option_metrics_core_number_Finite.make("Some", {
+        _0: option("metrics_core_number_Finite", core.Finite.from_bits(0x3ff0000000000000n)),
+      }), core.DataQuality.exact(), false)])));
+  const heldEvent = types.Vec_metrics_alert_eval_AlertEvent.split(recoveredHeld.fields._0)[0];
+  assert.equal(alert.AlertState.split(alert.AlertEvent.state(heldEvent)).tag, "Firing");
+
+  const dispatchOutcome = types.Result_metrics_alert_notify_DispatchQueue_metrics_alert_notify_NotifyError.split(
+    alert.DispatchQueue.new(1, 1n, 1000n));
+  assert.equal(dispatchOutcome.tag, "Ok");
+  const dispatch = dispatchOutcome.fields._0;
+  const dispatchPayloadOutcome = types.Result_metrics_alert_notify_NotificationPayload_metrics_alert_notify_NotifyError.split(
+    alert.build_payload(alert.NotificationKind.make("JsonWebhook", {}), text("d"), text("t"), text("body"), 128));
+  assert.equal(dispatchPayloadOutcome.tag, "Ok");
+  const dispatchPayload = dispatchPayloadOutcome.fields._0;
+  alert.DispatchQueue.enqueue(dispatch, 1n, dispatchPayload, 0n);
+  assert.equal(option("u64", alert.DispatchQueue.due(dispatch, 0n)), 1n);
 });
 
 const { metrics_alert: own, metrics_core: core, types } = api;

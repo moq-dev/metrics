@@ -31,6 +31,14 @@ const option = (value) => {
 const some = (type, value) => types[`Option_${type}`].make(...(value === null ? ["None", {}] : ["Some", { _0: value }]));
 const lend = (bytes) => api.copy(bytes);
 const string = (text) => types.String.make(text);
+const callCore = (fn, ...args) => {
+	return fn(...args.map(arg => typeof arg === "string" ? api.copy(new TextEncoder().encode(arg)) : arg));
+};
+const selector = (prefix, kind) => prefix === null ? null : result(callCore(api.metrics_core.ScopeSelector.new,
+	api.metrics_core.ScopeKind.make(kind, {}), prefix));
+const parse = (text) => result(callCore(api.metrics_core.Scope.parse, text));
+/** A scope of a series or a quality. The root is `null`. */
+const scope = (text) => some("metrics_core_scope_Scope", text === null ? null : parse(text));
 const number = (value) => (value === null ? null : api.metrics_core.Finite.get(value));
 const labels = (all) => types.Vec_metrics_block_build_Label.make(
 	all.map(([key, value, is_folded]) => own.Label.make({ key: string(key), value: string(value), is_folded })));
@@ -97,11 +105,11 @@ const read = (index, block) => {
 	});
 };
 
-const select = (index, scope, is_recursive, wanted, end_ms = 2n ** 64n - 1n) => {
+const select = (index, prefix, kind, wanted, end_ms = 2n ** 64n - 1n) => {
 	const chosen = result(own.Index.select(index, own.Query.make({
-		scope: some("String", scope === null ? null : string(scope)), is_recursive,
+		scope: some("metrics_core_scope_ScopeSelector", selector(prefix, kind)),
 		class: some("metrics_block_model_OverflowClass", null), metric: some("String", null),
-		labels: labels(wanted), start_ms: 0n, end_ms,
+		labels: labels(wanted), range: option(api.metrics_core.TimeRange.closed(0n, end_ms)),
 	})));
 	const found = [];
 	for (let at = option(own.Selection.next(chosen, 0n)); at !== null; at = option(own.Selection.next(chosen, at + 1n))) found.push(Number(at));
@@ -138,14 +146,21 @@ api.arena(() => {
 		{ ...counter, scope: "tenant/b", class: "OverflowDetail", metric: "ratio", kind: "CounterFloat", labels: [moq, ["region", "__other__", true]], values: [0.1, 1e300, 0] },
 	]);
 	// A folded value isn't the literal text that it looks like.
-	assert.deepEqual(select(index, "tenant", true, [["region", "__other__", true]]), [8]);
-	assert.deepEqual(select(index, "tenant", true, [["region", "__other__", false]]), [0]);
-	assert.deepEqual(select(index, "tenant", true, [["region", "us-iad", false], ["protocol", "moq", false]]), [2, 4, 5, 6]);
-	assert.deepEqual(select(index, null, false, []), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
-	assert.deepEqual(select(index, null, false, [], START), []);
+	assert.deepEqual(select(index, "tenant", "Recursive", [["region", "__other__", true]]), [8]);
+	assert.deepEqual(select(index, "tenant", "Recursive", [["region", "__other__", false]]), [0]);
+	assert.deepEqual(select(index, "tenant", "Recursive", [["region", "us-iad", false], ["protocol", "moq", false]]), [2, 4, 5, 6]);
+	assert.deepEqual(select(index, null, "Exact", []), [0, 1, 2, 3, 4, 5, 6, 7, 8]);
+	assert.deepEqual(select(index, null, "Exact", [], START), []);
 
 	assert.equal(own.Index.event_page_count(index), 1n);
-	const near = (scope, end_ms) => own.Selection.count(result(own.Index.select_events(index, some("String", string(scope)), true, START, end_ms)));
+	const near = (prefix, end_ms, kind = "Recursive") => {
+		const chosen = own.Index.select_events(
+			index,
+			some("metrics_core_scope_ScopeSelector", selector(prefix, kind)),
+			option(api.metrics_core.TimeRange.closed(START, end_ms)),
+		);
+		return own.Selection.count(result(chosen));
+	};
 	assert.deepEqual([near("tenant", START + 6n), near("tenant", START + 5n), near("tenant-c", START + 6n)], [1n, 0n, 0n]);
 	const events = result(own.Index.events(index, 0n, lend(raw(index, 0, golden))));
 	assert.equal(own.Events.len(events), 2n);
@@ -159,7 +174,7 @@ api.arena(() => {
 api.arena(() => {
 	const none = (type) => types[`Vec_metrics_block_model_${type}`].make([]);
 	const meta = own.Meta.make({
-		resolution: own.Resolution.make("OneMinute", {}), codec: own.Codec.make("Zstd", {}), start_ms: START, end_ms: START + 10n ** 9n,
+		resolution: own.Resolution.make("OneMinute", {}), codec: own.Codec.make("Zstd", {}), range: option(api.metrics_core.TimeRange.closed(START, START + 10n ** 9n)),
 		cursor_spans: none("CursorSpan"), import_batch_hashes: none("BlockHash"), replaces: none("BlockHash"),
 	});
 	const builder = own.BlockBuilder.new(meta, 100);
@@ -169,7 +184,7 @@ api.arena(() => {
 		const chunk = result(own.Chunk.new(own.SeriesKind.make("GaugeInt", {}), types.Vec_u64.make(timestamps), types.Vec_Option_u64.make([]), types.Vec_u64.make([]),
 			own.Values.make("Signed", { _0: types.Vec_i64.make(gauge(at)) }), types.Vec_u64.make([]), some("metrics_block_chunk_Latest", null)));
 		const series = own.Series.make({
-			scope: string(`fleet/${at}`), class: own.OverflowClass.make("Exact", {}), metric: string("depth"), labels: labels([["host", `é${at}`, false]]), chunk,
+			scope: scope(`fleet/${at}`), class: own.OverflowClass.make("Exact", {}), metric: string("depth"), labels: labels([["host", `é${at}`, false]]), chunk,
 		});
 		assert.equal(result(own.BlockBuilder.push_series(builder, series)), null);
 	}
@@ -186,6 +201,63 @@ api.arena(() => {
 		assert.deepEqual(it.values, gauge(at + 1));
 	});
 	assert.ok(block.length < 1500, `${block.length} bytes for 1,800 samples`);
+});
+
+// The root has only what overflowed, and each selector finds its own.
+api.arena(() => {
+	const none = (type) => types[`Vec_metrics_block_model_${type}`].make([]);
+	const start = () => own.BlockBuilder.new(own.Meta.make({
+		resolution: own.Resolution.make("Raw", {}), codec: own.Codec.make("Raw", {}), range: option(api.metrics_core.TimeRange.closed(START, START + 10n)),
+		cursor_spans: none("CursorSpan"), import_batch_hashes: none("BlockHash"), replaces: none("BlockHash"),
+	}), 1);
+	const push = (builder, text, folding) => {
+		const chunk = result(own.Chunk.new(own.SeriesKind.make("GaugeInt", {}), types.Vec_u64.make([START]), types.Vec_Option_u64.make([]), types.Vec_u64.make([]),
+			own.Values.make("Signed", { _0: types.Vec_i64.make([1n]) }), types.Vec_u64.make([]), some("metrics_block_chunk_Latest", null)));
+		const series = own.Series.make({ scope: scope(text), class: own.OverflowClass.make(folding, {}), metric: string("load"), labels: labels([]), chunk });
+		assert.equal(result(own.BlockBuilder.push_series(builder, series)), null);
+	};
+	const happen = (builder, text, run) => assert.equal(result(own.BlockBuilder.push_event(builder, own.Event.make({
+		scope: parse(text), kind: string("log"), ts_ms: START, emitter: 1n, run, seq: 1n, labels: labels([]),
+		fields: types.Vec_Tuple_String_String.make([]),
+	}))), null);
+	const builder = start();
+	push(builder, null, "OverflowDetail");
+	push(builder, null, "OverflowCatchAll");
+	const scopes = ["a", "a/b", "a/b/c", "a\\/b"];
+	for (const text of scopes) {
+		push(builder, text, "Exact");
+		push(builder, text, "OverflowDetail");
+		happen(builder, text, 1n);
+	}
+	assert.equal(result(own.BlockBuilder.push_quality(builder, scope(null), option(api.metrics_core.DataQuality.from_bits(1)))), null);
+	const { bytes } = fields("Block", result(own.Draft.seal(result(own.BlockBuilder.build(builder)))));
+	const block = new Uint8Array(types.Vec_u8.split(bytes));
+	const index = open(block, block.length);
+	const found = (prefix, kind) => select(index, prefix, kind, []).map((at) => {
+		const info = fields("ChunkInfo", option(own.Index.chunk_info(index, BigInt(at))));
+		return `${text(index, info.scope)} ${own.OverflowClass.split(info.class).tag}`;
+	});
+	const pages = (prefix, kind) => own.Selection.count(result(own.Index.select_events(index,
+		some("metrics_core_scope_ScopeSelector", selector(prefix, kind)), api.metrics_core.TimeRange.live(0n))));
+	assert.deepEqual(found(null, "Exact").slice(0, 2), [" OverflowDetail", " OverflowCatchAll"]);
+	assert.equal(found(null, "Exact").length, 10);
+	assert.deepEqual(found("a", "Exact"), ["a Exact"]);
+	assert.deepEqual(found("a", "Direct"), ["a OverflowDetail", "a/b Exact"]);
+	assert.deepEqual(found("a/b", "Recursive"), ["a/b Exact", "a/b OverflowDetail", "a/b/c Exact", "a/b/c OverflowDetail"]);
+	assert.deepEqual(found("a/b", "Overflow"), ["a/b OverflowDetail"]);
+	assert.deepEqual(found("a\\/b", "Exact"), ["a\\/b Exact"]);
+	assert.deepEqual(["Exact", "Direct", "Recursive", "Overflow"].map((kind) => pages("a", kind)), [1n, 1n, 3n, 0n]);
+	assert.equal(pages("a\\/b", "Recursive"), 1n);
+	assert.equal(pages(null, "Exact"), 4n);
+
+	const rootless = start();
+	push(rootless, null, "Exact");
+	assert.deepEqual(result(own.BlockBuilder.build(rootless)), { error: "Invalid" }, "the root has no exact series");
+	const runless = start();
+	happen(runless, "a", 0n);
+	assert.deepEqual(result(own.BlockBuilder.build(runless)), { error: "Invalid" }, "an event has a run");
+	for (const bad of ["", "a/.metrics", "a/", "a\\"]) assert.ok("error" in Object(parse(bad)), bad);
+	assert.equal(option(api.metrics_core.TimeRange.closed(START, START)), null);
 });
 
 for (let at = 0; at < golden.length; at++) {

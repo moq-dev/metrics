@@ -195,8 +195,11 @@ fn block(workload: &Workload, only: Option<usize>) -> (Block, u64) {
     let meta = Meta {
         resolution: Resolution::Raw,
         codec: Codec::Zstd,
-        start_ms: START,
-        end_ms: START + (workload.samples as u64 + 1) * workload.step_ms,
+        range: TimeRange::closed(
+            START,
+            START + (workload.samples as u64 + 1) * workload.step_ms,
+        )
+        .unwrap(),
         cursor_spans: vec![],
         import_batch_hashes: vec![],
         replaces: vec![],
@@ -241,7 +244,7 @@ fn block(workload: &Workload, only: Option<usize>) -> (Block, u64) {
         let metric = metric.split(':').next().unwrap().to_string();
         builder
             .push_series(Series {
-                scope,
+                scope: Some(Scope::parse(&scope).unwrap()),
                 class: OverflowClass::Exact,
                 metric,
                 labels,
@@ -360,7 +363,6 @@ fn main() {
         assert_eq!(scan(&index, &block.bytes, |_| true).1, samples);
         let query = || Query {
             scope: None,
-            is_recursive: false,
             class: None,
             metric: Some("load".into()),
             labels: vec![Label {
@@ -368,8 +370,7 @@ fn main() {
                 value: "region-1".into(),
                 is_folded: false,
             }],
-            start_ms: 0,
-            end_ms: u64::MAX,
+            range: TimeRange::live(0),
         };
         let select = best(|| index.select(query()).unwrap());
         println!(
@@ -440,8 +441,7 @@ fn value_bytes(chunk: Chunk) -> Vec<u8> {
     let meta = Meta {
         resolution: Resolution::Raw,
         codec: Codec::Raw,
-        start_ms: START,
-        end_ms: START + 1000 * chunk.timestamps().len() as u64,
+        range: TimeRange::closed(START, START + 1000 * chunk.timestamps().len() as u64).unwrap(),
         cursor_spans: vec![],
         import_batch_hashes: vec![],
         replaces: vec![],
@@ -449,7 +449,7 @@ fn value_bytes(chunk: Chunk) -> Vec<u8> {
     let mut builder = BlockBuilder::new(meta, 1);
     builder
         .push_series(Series {
-            scope: "a".into(),
+            scope: Some(Scope::parse("a").unwrap()),
             class: OverflowClass::Exact,
             metric: "m".into(),
             labels: vec![],

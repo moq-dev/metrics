@@ -1,0 +1,43 @@
+-- Which text is valid, and which is a scope. This doesn't depend on the target, so other crates' formats can use it.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌, ◌<◌
+from Rattle.core.specs.Sequences.Slice use between
+from Rattle.core.specs.Traits.Cmp use list_eq
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- On well-formed UTF-8 the control characters are C0, DEL and C2 80..9F.
+abbrev pub clean : Bool → List ℕ → Bool
+clean _ [] = true
+clean c2 (x ∷ xs) =
+    cond (ltb x 32 || eqb x 127 || (c2 && ltb x 160)) false (clean (eqb x 194) xs)
+
+abbrev pub Text : List ℕ → ℕ → Type 0
+Text xs max = (0 < length xs) × (length xs ≤ max) × (clean false xs ≡ true)
+
+abbrev pub reserved : List ℕ → Bool
+reserved xs =
+    let same = list_eq eqb xs in
+    eqb (length xs) 0 || same [ 46 ] || same [ 46, 46 ] || same [ 46, 111, 118, 101, 114, 102, 108, 111, 119 ]
+      || same [ 46, 109, 101, 116, 114, 105, 99, 115 ] || same [ 42 ] || same [ 42, 42 ]
+
+abbrev pub scan : (xs left : List ℕ) (index start parts : ℕ) → Bool → Bool × ℕ
+scan xs [] _ start parts escaped = (not (escaped || reserved (drop start xs)), parts)
+scan xs (x ∷ tail) i start parts escaped =
+    cond escaped
+      (cond (eqb x 47 || eqb x 92) (scan xs tail (i + 1) start parts false) (false, 0))
+      (cond (eqb x 47)
+         (cond (ltb parts 32 && not (reserved (between xs start i))) (scan xs tail (i + 1) (i + 1) (parts + 1) false) (false, 0))
+         (scan xs tail (i + 1) start parts (eqb x 92)))
+
+abbrev pub ValidScope : List ℕ → Type 0
+ValidScope xs = Text xs 4096 × ((scan xs xs 0 0 1 false).0 ≡ true)
+
+-- The same as an answer.
+abbrev pub valid_scope : List ℕ → Bool
+valid_scope xs = ltb 0 (length xs) && leb (length xs) 4096 && clean false xs && (scan xs xs 0 0 1 false).0
+
+abbrev pub scope_depth : List ℕ → ℕ
+scope_depth xs = (scan xs xs 0 0 1 false).1

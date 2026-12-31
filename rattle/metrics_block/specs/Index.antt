@@ -5,13 +5,15 @@ from Rattle.metrics_block.specs.Columns use plain_list
 from Rattle.metrics_block.specs.Format use Format, fail, return, ◌>>=◌
 from Rattle.metrics_block.specs.Model use after_run, codec, event_span, header, kind_rank, page, posting, quality, resolution, span
 from Rattle.metrics_block.specs.Primitives use ascending, both, hash, listed, text, varint
+from Rattle.metrics_core.specs.Scopes use valid_scope
+from Rattle.metrics_core.types use time-TimeRange as TimeRange
 from Rattle.metrics_block.types use
     index-Index as Index, index-Meta as Meta, model-CursorSpan as CursorSpan, model-Header as Header, model-Page as Page,
     model-Posting as Posting, model-EventSpan as EventSpan, model-ScopeQuality as ScopeQuality, model-BlockHash as BlockHash, model-LabelId as LabelId, model-ChunkKey as ChunkKey,
     model-OverflowClass as OverflowClass, model-OverflowClass.Exact as Exact, model-OverflowClass.OverflowDetail as OverflowDetail, model-OverflowClass.OverflowCatchAll as OverflowCatchAll,
     model-SeriesKind as SeriesKind, model-SeriesKind.CounterInt as CounterInt, model-SeriesKind.CounterFloat as CounterFloat, model-SeriesKind.CumulativeInt as CumulativeInt, model-SeriesKind.CumulativeFloat as CumulativeFloat, model-SeriesKind.GaugeInt as GaugeInt, model-SeriesKind.GaugeFloat as GaugeFloat, model-SeriesKind.Histogram as Histogram, model-SeriesKind.CumulativeHistogram as CumulativeHistogram
 from native.Bool use eqb, leb, ltb
-from native.List use drop, length
+from native.List use drop, get_elem?, length
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
@@ -19,10 +21,15 @@ from std.Option use Option, none, some
 unfoldable pub span_list : Format (List CursorSpan)
 span_list = listed span (λ _ now. record { last = some now }) (record { last = none })
 
+-- Where a range ends. Only a live one, which no footer has, ends where it starts.
+abbrev pub end_of : TimeRange → ℕ
+end_of range = elim range.end_ms [ some end ↦ end | none ↦ range.start_ms ]
+
 unfoldable pub meta : Format Meta
 meta = resolution >>= λ resolution. codec >>= λ codec. varint >>= λ start_ms. varint >>= λ end_ms.
+    cond (ltb start_ms end_ms) (return (record { start_ms = start_ms; end_ms = some end_ms })) fail >>= λ range.
     span_list >>= λ spans. plain_list hash >>= λ imports. plain_list hash >>= λ replaces.
-    return (record { resolution = resolution; codec = codec; start_ms = start_ms; end_ms = end_ms; cursor_spans = spans;
+    return (record { resolution = resolution; codec = codec; range = range; cursor_spans = spans;
       import_batch_hashes = imports; replaces = replaces })
 
 unfoldable pub quality_list : (strings : ℕ) → Format (List ScopeQuality)
@@ -62,15 +69,47 @@ hashes_rise = ascending (λ (a : BlockHash) b. and_then (nat_cmp a.high b.high) 
 unfoldable pub headers_rise : List Header → Bool
 headers_rise = ascending chunk_cmp (λ it. it.key)
 
+-- What an id stands for. An empty text stands for the root.
+abbrev pub is_scope : (strings : List (List ℕ)) (id : ℕ) → Bool
+is_scope strings id = elim (get_elem? strings id) [ some text ↦ valid_scope text | none ↦ false ]
+
+abbrev pub is_scope_or_root : (strings : List (List ℕ)) (id : ℕ) → Bool
+is_scope_or_root strings id = elim (get_elem? strings id) [ some text ↦ cond (eqb (length text) 0) true (valid_scope text) | none ↦ false ]
+
+abbrev pub is_exact : OverflowClass → Bool
+is_exact Exact = true
+is_exact OverflowDetail = false
+is_exact OverflowCatchAll = false
+
+unfoldable pub scopes_named : (strings : List (List ℕ)) → List ℕ → Bool
+scopes_named strings [] = true
+scopes_named strings (id ∷ ids) = both (is_scope strings id) (scopes_named strings ids)
+
+-- Only what overflowed may be of the root.
+unfoldable pub headers_scoped : (strings : List (List ℕ)) → List Header → Bool
+headers_scoped strings [] = true
+headers_scoped strings (header ∷ headers) =
+    both (cond (is_exact header.key.class) (is_scope strings header.key.scope) (is_scope_or_root strings header.key.scope)) (headers_scoped strings headers)
+
+unfoldable pub qualities_scoped : (strings : List (List ℕ)) → List ScopeQuality → Bool
+qualities_scoped strings [] = true
+qualities_scoped strings (quality ∷ qualities) = both (is_scope_or_root strings quality.scope) (qualities_scoped strings qualities)
+
+unfoldable pub spans_scoped : (strings : List (List ℕ)) → List EventSpan → Bool
+spans_scoped strings [] = true
+spans_scoped strings (span ∷ spans) =
+    both (both (is_scope strings span.first_scope) (is_scope strings span.last_scope)) (spans_scoped strings spans)
+
 unfoldable pub valid_index : Index → Bool
-valid_index i = both (ltb i.meta.start_ms i.meta.end_ms) (both (hashes_rise i.meta.import_batch_hashes)
+valid_index i = both (hashes_rise i.meta.import_batch_hashes)
     (both (hashes_rise i.meta.replaces) (both (ascending {K = List ℕ} (list_cmp nat_cmp) (λ it. it) i.strings)
     (both (headers_rise i.headers) (both (ascending label_cmp (λ it. it.label) i.postings)
-    (both (leb (length i.spans) (length i.pages)) (adds_up (drop (length i.spans) i.pages) (length i.headers))))))))
+    (both (leb (length i.spans) (length i.pages)) (both (adds_up (drop (length i.spans) i.pages) (length i.headers))
+    (both (headers_scoped i.strings i.headers) (both (qualities_scoped i.strings i.qualities) (spans_scoped i.strings i.spans)))))))))
 
 unfoldable pub index : Format Index
 index = meta >>= λ meta. plain_list text >>= λ strings. quality_list (length strings) >>= λ qualities.
-    header_list (length strings) meta.start_ms meta.end_ms >>= λ headers. posting_list (length strings) (length headers) >>= λ postings.
-    event_span_list (length strings) meta.start_ms meta.end_ms >>= λ spans. plain_list page >>= λ pages.
+    header_list (length strings) meta.range.start_ms (end_of meta.range) >>= λ headers. posting_list (length strings) (length headers) >>= λ postings.
+    event_span_list (length strings) meta.range.start_ms (end_of meta.range) >>= λ spans. plain_list page >>= λ pages.
     cond (valid_index (record { meta = meta; strings = strings; qualities = qualities; headers = headers; postings = postings; spans = spans; pages = pages }))
       (return (record { meta = meta; strings = strings; qualities = qualities; headers = headers; postings = postings; spans = spans; pages = pages })) fail

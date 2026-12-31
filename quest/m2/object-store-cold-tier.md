@@ -26,10 +26,6 @@ Non-goals: unified 3-tier range query evaluation and live tail handoff (`/quest/
   - Integration-test kill-9 crash recovery (both `DurableFrameLog` ACK mode — verifying pre-append checks, no definite shed after an append without truncation/tombstone, stalled-fsync ambiguous retry dedup without double-counting, replay preserving `Source` auth/metadata/dedup verbatim, an outage longer than the hot window and a second crash during mixed-window replay with zero lost/double-counted Delta batches, and zero fake cumulative spikes on restart — and `HaMicroBlockOnly` mode), `ingest_historical` out-of-window backfill (including unauthorized scope refusal, merging two historical import blocks while preserving both `import_batch_hashes`, merging historical counter blocks with ring-flushed counter blocks without mixing snapshots and increases, and a 1-hour cumulative agent spool replay transitioning back into live `metrics_ring` samples with zero double-counting), per-tenant `DataQuality` isolation across shared micro-blocks, S3/B2 mock object-store round-trips and per-scope prefix deletion.
   - Backfill a cumulative snapshot of 50 at t5 between stored values 0 at t0 and 100 at t10. Re-import with different chunk boundaries and verify the raw and rolled-up increase stays 100.
 
-## Required
-
-- [Harden metrics_block and metrics_compact with typed core boundaries and function-level Allows.antt](/quest/m2/block-and-compact-boundary-hardening.md) - locks in validated `Scope`/`ScopeSelector`/`TimeRange` block and retention APIs and strict `Allows.antt` before `metrics_store` integrates them
-
 ## Related
 
 - [Unified 3-tier range query reader and live handoff (metrics_store)](/quest/m2/three-tier-range-reader.md) - adds range query reading, `replaces` filtering, and live handoff onto `metrics_store`

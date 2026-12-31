@@ -4,9 +4,9 @@ use metrics_block::{
     Block, BlockBuilder, BlockHash, Chunk, Codec, CursorSpan, Event, Index, Label, Latest, Meta, OverflowClass, Resolution, Series, SeriesKind, Total,
     Values, verify,
 };
-use metrics_core::DataQuality;
+use metrics_core::{DataQuality, Scope, TimeRange};
 use crate::catalog::{BlockInfo, copy_text};
-use crate::error::{CompactError, of_block, refused};
+use crate::error::{CompactError, of_block, of_core, refused};
 use crate::merge::{Merger, Shape};
 use crate::plan::{Catalog, Limits, Task};
 
@@ -36,15 +36,17 @@ fn label(key: &str, value: &str) -> Result<Vec<Label>, CompactError> {
     Ok(labels)
 }
 
+fn scope(text: &str) -> Result<Scope, CompactError> { Scope::parse(text).map_err(of_core) }
+
 fn series(metric: &str, chunk: Chunk) -> Result<Series, CompactError> {
-    Ok(Series { scope: copy_text("tenant/a")?, class: OverflowClass::Exact, metric: copy_text(metric)?, labels: label("region", "eu")?, chunk })
+    Ok(Series { scope: Some(scope("tenant/a")?), class: OverflowClass::Exact, metric: copy_text(metric)?, labels: label("region", "eu")?, chunk })
 }
 
 /// A flush of the cursors `first..=last`: a counter that rises by `rise` twice, a gauge at the start of the minute, whose
 /// value is always 5, and the event `seq`.
 fn flushed(first: u64, last: u64, from: u64, rise: u64, seq: u64) -> Result<Block, CompactError> {
     let meta = Meta {
-        resolution: Resolution::Raw, codec: Codec::Raw, start_ms: START, end_ms: START + 120_000,
+        resolution: Resolution::Raw, codec: Codec::Raw, range: TimeRange::closed(START, START + 120_000).ok_or(CompactError::Invalid)?,
         cursor_spans: vec_of(&[CursorSpan { ring_epoch: 7, min_cursor: first, max_cursor: last }])?, import_batch_hashes: Vec::new(), replaces: Vec::new(),
     };
     let mut builder = BlockBuilder::new(meta, 4);
@@ -55,9 +57,9 @@ fn flushed(first: u64, last: u64, from: u64, rise: u64, seq: u64) -> Result<Bloc
     builder.push_series(series("requests", counter.map_err(of_block)?)?).map_err(of_block)?;
     let gauge = Chunk::new(SeriesKind::GaugeInt, vec_of(&[START])?, Vec::new(), Vec::new(), Values::Signed(vec_of(&[5])?), vec_of(&[from])?, None);
     builder.push_series(series("depth", gauge.map_err(of_block)?)?).map_err(of_block)?;
-    let event = Event { scope: copy_text("tenant/b")?, kind: copy_text("session.end")?, ts_ms: START, emitter: 1, run: 9, seq, labels: label("region", "us")?, fields: Vec::new() };
+    let event = Event { scope: scope("tenant/b")?, kind: copy_text("session.end")?, ts_ms: START, emitter: 1, run: 9, seq, labels: label("region", "us")?, fields: Vec::new() };
     builder.push_event(event).map_err(of_block)?;
-    builder.push_quality(copy_text("tenant/a")?, DataQuality::late_or_lagged()).map_err(of_block)?;
+    builder.push_quality(Some(scope("tenant/a")?), DataQuality::late_or_lagged()).map_err(of_block)?;
     builder.build().map_err(of_block)?.seal().map_err(of_block)
 }
 

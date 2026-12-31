@@ -1,7 +1,7 @@
 //! Puts a block together from series and events that name things by their text.
 
 use std::marker::Brand;
-use metrics_core::DataQuality;
+use metrics_core::{DataQuality, Scope};
 use crate::block::Block;
 use crate::chunk::Chunk;
 use crate::dictionary::{DictId, Dictionary, Strings, sorted_strings};
@@ -25,7 +25,8 @@ pub struct Label {
 /// A chunk, and the series that it is of.
 #[derive(Eq, PartialEq, Drop)]
 pub struct Series {
-    pub scope: String,
+    /// `None` is the root, which only series that overflowed may be of.
+    pub scope: Option<Scope>,
     pub class: OverflowClass,
     pub metric: String,
     /// In any order. A key can't repeat.
@@ -36,11 +37,12 @@ pub struct Series {
 /// Something that happened once.
 #[derive(Eq, PartialEq, Drop)]
 pub struct Event {
-    pub scope: String,
+    pub scope: Scope,
     pub kind: String,
     pub ts_ms: u64,
     /// The id that `metrics_ring` knows the emitter by.
     pub emitter: u64,
+    /// Which start of the emitter it is from. Never zero.
     pub run: u128,
     pub seq: u64,
     pub labels: Vec<Label>,
@@ -55,7 +57,7 @@ pub struct BlockBuilder {
     page_items: u32,
     series: Vec<Series>,
     events: Vec<Event>,
-    qualities: Vec<(String, u8)>,
+    qualities: Vec<(Option<Scope>, u8)>,
 }
 
 /// A block whose pages are yet to be compressed.
@@ -80,8 +82,8 @@ impl BlockBuilder {
         self.events.try_push(event).map_err(|_| BlockError::Allocation)
     }
 
-    /// Marks what a scope went through. Marks on one scope add up.
-    pub fn push_quality(&mut self, scope: String, quality: DataQuality) -> Result<(), BlockError> {
+    /// Marks what a scope went through, or the root if there is none. Marks on one scope add up.
+    pub fn push_quality(&mut self, scope: Option<Scope>, quality: DataQuality) -> Result<(), BlockError> {
         self.qualities.try_push((scope, quality.bits())).map_err(|_| BlockError::Allocation)
     }
 
@@ -171,20 +173,23 @@ fn add<'a>(texts: &mut Vec<&'a str>, text: &'a str) -> Result<(), BlockError> {
     texts.try_push(text).map_err(|_| BlockError::Allocation)
 }
 
-fn strings_of(series: &[Series], events: &[Event], qualities: &[(String, u8)]) -> Result<Vec<String>, BlockError> {
+/// How the dictionary has a scope. The root is an empty text, which no scope is.
+fn scope_text(scope: &Option<Scope>) -> &str { match scope { Some(scope) => scope.as_str(), None => "" } }
+
+fn strings_of(series: &[Series], events: &[Event], qualities: &[(Option<Scope>, u8)]) -> Result<Vec<String>, BlockError> {
     let mut texts: Vec<&str> = Vec::new();
     for it in series {
-        add(&mut texts, &it.scope)?;
+        add(&mut texts, scope_text(&it.scope))?;
         add(&mut texts, &it.metric)?;
         for label in &it.labels { add(&mut texts, &label.key)?; add(&mut texts, &label.value)?; }
     }
     for it in events {
-        add(&mut texts, &it.scope)?;
+        add(&mut texts, it.scope.as_str())?;
         add(&mut texts, &it.kind)?;
         for label in &it.labels { add(&mut texts, &label.key)?; add(&mut texts, &label.value)?; }
         for field in &it.fields { add(&mut texts, &field.0)?; }
     }
-    for it in qualities { add(&mut texts, &it.0)?; }
+    for it in qualities { add(&mut texts, scope_text(&it.0))?; }
     sorted_strings(&mut texts)
 }
 
@@ -208,11 +213,11 @@ fn labels_in<K: Strings>(dictionary: Dictionary<'_, K>, labels: &[Label]) -> Res
 type Ids = (Vec<Placed>, Vec<Mark>, Vec<Happened>);
 
 /// Names the dictionary of this one call, by how many strings it has.
-fn ids_counted(strings: &[String], series: &[Series], events: &[Event], qualities: &[(String, u8)], count: usize) -> Result<Ids, BlockError>
+fn ids_counted(strings: &[String], series: &[Series], events: &[Event], qualities: &[(Option<Scope>, u8)], count: usize) -> Result<Ids, BlockError>
     requires { count ≡ length strings.now }
 { ids_of::<Brand>(strings, series, events, qualities) }
 
-fn ids_of<K: Strings>(strings: &[String], series: &[Series], events: &[Event], qualities: &[(String, u8)]) -> Result<Ids, BlockError>
+fn ids_of<K: Strings>(strings: &[String], series: &[Series], events: &[Event], qualities: &[(Option<Scope>, u8)]) -> Result<Ids, BlockError>
     requires { length strings.now ≡ K-Strings.count }
 {
     let dictionary = Dictionary::<K>::new(strings);
@@ -221,7 +226,7 @@ fn ids_of<K: Strings>(strings: &[String], series: &[Series], events: &[Event], q
     for it in series {
         let Some((first_ms, _)) = it.chunk.span() else { return refused(BlockError::Invalid); };
         let key = ChunkKey {
-            scope: found(dictionary, &it.scope)?, class: it.class, metric: found(dictionary, &it.metric)?,
+            scope: found(dictionary, scope_text(&it.scope))?, class: it.class, metric: found(dictionary, &it.metric)?,
             labels: labels_in(dictionary, &it.labels)?, kind: it.chunk.kind, first_ms,
         };
         keys.try_push(Placed { key, at }).map_err(|_| BlockError::Allocation)?;
@@ -229,12 +234,12 @@ fn ids_of<K: Strings>(strings: &[String], series: &[Series], events: &[Event], q
     }
     let mut marks = Vec::new();
     for it in qualities {
-        marks.try_push(Mark { scope: found(dictionary, &it.0)?, bits: it.1 }).map_err(|_| BlockError::Allocation)?;
+        marks.try_push(Mark { scope: found(dictionary, scope_text(&it.0))?, bits: it.1 }).map_err(|_| BlockError::Allocation)?;
     }
     let mut happened = Vec::new();
     for it in events {
         let key = EventKey {
-            scope: found(dictionary, &it.scope)?, kind: found(dictionary, &it.kind)?, ts_ms: it.ts_ms,
+            scope: found(dictionary, it.scope.as_str())?, kind: found(dictionary, &it.kind)?, ts_ms: it.ts_ms,
             emitter: it.emitter, run: it.run, seq: it.seq,
         };
         let mut fields = Vec::new();
@@ -281,7 +286,7 @@ fn in_order(keys: Vec<Placed>, series: Vec<Series>) -> Result<(Vec<Header>, Vec<
 }
 
 fn same_series(a: &ChunkKey, b: &ChunkKey) -> bool {
-    a.scope == b.scope && a.class == b.class && a.metric == b.metric && a.labels == b.labels && a.kind == b.kind
+    a.scope == b.scope && a.class == b.class && a.metric == b.metric && a.labels[..] == b.labels[..] && a.kind == b.kind
 }
 
 fn postings_of(headers: &[Header]) -> Result<Vec<Posting>, BlockError> {

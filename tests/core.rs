@@ -6,7 +6,7 @@ mod fuzz;
 use metrics_core::{
     CoreError, DataQuality, Finite, Grant, HashSeed, NonNegativeFinite, PrincipalRole, Scope,
     ScopeKind, ScopeSelector, SeededState, TimeRange, decode_varint, encode_varint, unzigzag,
-    valid_peer_label_key, valid_text, zigzag,
+    valid_peer_label_key, valid_scope, valid_text, zigzag,
 };
 
 #[test]
@@ -378,6 +378,7 @@ fn is_scope(text: &str) -> bool {
 fn scope_answer(text: &str) -> String {
     let scope = Scope::parse(text);
     assert_eq!(scope.is_ok(), is_scope(text), "{text:?}");
+    assert_eq!(valid_scope(text), is_scope(text), "{text:?}");
     let Ok(scope) = scope else {
         assert!(Grant::parse(text).is_err());
         return "none".into();

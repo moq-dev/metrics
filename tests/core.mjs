@@ -73,6 +73,7 @@ api.arena(() => {
 	};
 	for (const path of ["", "*", ".metrics", ".metrics/a", "a/.metrics", "tenant/.metrics/q/evil"]) {
 		assert.equal(coreResult("metrics_core_scope_Scope", call(Scope.parse, path)).error, "Invalid");
+		assert.equal(call(core.valid_scope, path), false);
 		assert.equal(coreResult("metrics_core_bindings_Grant", call(Grant.parse, path)).error, "Invalid");
 		assert.equal(coreResult("metrics_core_scope_ScopeSelector",
 			call(ScopeSelector.new, core.ScopeKind.make("Recursive", {}), path)).error, "Invalid");
@@ -99,6 +100,7 @@ api.arena(() => {
 	]) {
 		const s = scope(path);
 		assert.equal(Scope.is_system_scope(s), system);
+		assert.equal(call(core.valid_scope, path), true);
 		for (const [name, reserved] of [["moq", true], ["moq.", true], ["moq.session", true], ["moqs", false]]) {
 			const allows = role => call(PrincipalRole.allows_write, PrincipalRole.make(role, {}), s, name);
 			assert.equal(allows("Tenant"), !system && !reserved);

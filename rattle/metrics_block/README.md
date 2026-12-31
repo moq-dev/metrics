@@ -2,14 +2,14 @@
 
 `metrics_block` writes and reads the immutable blocks that metrics and events rest in once they leave memory. A block is one byte string for a local disk or an object store. Its footer says where everything is, so a query reads the footer, picks chunks without decoding any, and fetches only their pages.
 
-It uses the [shared finite values and `DataQuality`](../metrics_core/README.md) and the [sparse exponential histogram](../metrics_sketch/README.md). It does no I/O and doesn't compress: [a small zstd binding](ffi/zstd.rs) sits outside the proven core.
+It uses the [shared scopes, time ranges, finite values and `DataQuality`](../metrics_core/README.md) and the [sparse exponential histogram](../metrics_sketch/README.md). It does no I/O and doesn't compress: [a small zstd binding](ffi/zstd.rs) sits outside the proven core.
 
 ## Writing and reading
 
-1. Give `BlockBuilder` every `Series`, `Event` and quality mark, in any order. `build` sorts them, names their text by a dictionary and refuses what no reader would take.
+1. Give `BlockBuilder` every `Series`, `Event` and quality mark, in any order. Scopes are a parsed `metrics_core::Scope`, or `None` for the root. `build` sorts them, names their text by a dictionary and refuses what no reader would take.
 2. For `Codec::Raw`, `Draft::seal` makes the block. For `Codec::Zstd`, compress each `Draft::page` and give them all to `Draft::seal_stored`.
 3. To read, fetch the last bytes of a block. `Trailer::read` takes 44 of them and says how long the footer is, and `Index::open` takes any tail that holds both.
-4. `Index::select` answers a scope, class, metric, labels and time range from the footer, and `Index::place` says which page has a chunk. `Index::select_events` picks the pages that may have events of a scope and a time range. `Index::extent` says which bytes a page is.
+4. `Index::select` answers a `ScopeSelector`, class, metric, labels and half-open `TimeRange` from the footer, and `Index::place` says which page has a chunk. `Index::select_events` uses the same typed scope and range boundary to pick pages that may have events. `None` selects every scope, including root overflow. `Index::extent` says which bytes a page is.
 5. Check the bytes with `Page::holds`, or let `Index::stored` cut them out of a whole block and check them. Decompress them to exactly `Page::raw_len` bytes, then call `Index::chunks` or `Index::events`.
 
 `verify` checks a whole block against its SHA-256, which is also the block's name. Opening a footer doesn't, as it only sees the tail: each part has a CRC-32C of its own.
@@ -18,17 +18,17 @@ It uses the [shared finite values and `DataQuality`](../metrics_core/README.md) 
 
 | Part | Bytes |
 | --- | --- |
-| Magic | `MB02` |
+| Magic | `MB03` |
 | Pages | Those of events, then those of chunks (granules), one after another, each compressed apart from the rest |
 | Footer | Described below, never compressed |
-| Trailer | Footer length and footer CRC-32C (`u32`, little-endian), SHA-256 of all that comes before it, `MB02` |
+| Trailer | Footer length and footer CRC-32C (`u32`, little-endian), SHA-256 of all that comes before it, `MB03` |
 
-Unsigned integers are LEB128 varints, as in `metrics_core::varint`, and signed ones are zigzag varints. A `u128` is its high and its low half. Tags and `bool`s take a byte. A number that takes more bytes than it needs is refused. Each list starts with its length. Text is UTF-8 without control characters.
+Unsigned integers are LEB128 varints, as in `metrics_core::varint`, and signed ones are zigzag varints. A `u128` is its high and its low half. Tags and `bool`s take a byte. A number that takes more bytes than it needs is refused. Each list starts with its length. Text is UTF-8 without control characters, by `metrics_core::valid_text`.
 
 **The footer** has these in order:
 
 1. Resolution (`Raw`, `OneMinute`, `OneHour`), codec (`Raw`, `Zstd`), the half-open time range, cursor spans `(ring_epoch, min_cursor, max_cursor)`, and the sorted hashes of imported batches and of replaced blocks (32 bytes each).
-2. The dictionary: every scope, metric, label key, label value, event kind and field key, strictly ascending. So ids compare as their text does, and all scopes below a scope are one range of ids.
+2. The dictionary: every scope, metric, label key, label value, event kind and field key, strictly ascending. So ids compare as their text does, and all scopes below a scope are one range of ids, which `Index::select` and `Index::select_events` look up instead of comparing the text of each chunk.
 3. The `DataQuality` of each scope that has more than exact data.
 4. A header for each chunk: scope, overflow class, metric, sorted labels, kind, first and last timestamp, and number of samples. They are in the order of these fields.
 5. A posting for each label: which chunks have it, as runs of `(start, length)`.
@@ -36,6 +36,17 @@ Unsigned integers are LEB128 varints, as in `metrics_core::varint`, and signed o
 7. For each page: number of items, stored length, raw length, and CRC-32C of the stored bytes. The lengths add up to where each page starts.
 
 A label is a key, a value and whether overflow folded the value. So a folded value differs from a literal `__other__`.
+
+**Every scope is one that `metrics_core::Scope` takes**, in headers, quality marks and pages of events alike. The one other text is the empty one, which is the root. Only chunks that overflow folded (`OverflowDetail`, `OverflowCatchAll`) and quality marks may be of the root. Exact chunks and events never are.
+
+**Selectors** find these of a prefix. No selector finds the root, which only a query without one reads:
+
+| Kind | Exact chunks and events | Chunks that overflowed |
+| --- | --- | --- |
+| `Exact` | Of the prefix itself | None |
+| `Direct` | One segment below the prefix | Of the prefix itself |
+| `Recursive` | Of the prefix and all below it | Of the prefix and all below it |
+| `Overflow` | None | Of the prefix itself |
 
 **What a block came from** is all or nothing. Its cursor spans and import hashes say that everything from those sources is in it, at its resolution. Its replaced blocks are those whose content it took over, so a reader that sees both skips them.
 
@@ -57,7 +68,7 @@ A label is a key, a value and whether overflow folded the value. So a folded val
 
 **A rollup** has one sample for each bucket of a minute or an hour, stamped with the bucket's last millisecond. A counter or histogram has the same kind as the raw series, a gauge is a `GaugeIntRollup` or `GaugeFloatRollup`, and events are counted by an `EventCount` series named after their kind. A rollup of no samples, or whose last value isn't between the least and the greatest, is refused.
 
-**A page of events** has columns of scope, kind, timestamp, emitter id, run, sequence number, labels, and sorted fields. Emitter ids are `u64`s, coded like sequence numbers by the difference from the last.
+**A page of events** has columns of scope, kind, timestamp, emitter id, run (never zero), sequence number, labels, and sorted fields. Emitter ids are `u64`s, coded like sequence numbers by the difference from the last.
 
 ## Limits
 
@@ -71,7 +82,7 @@ A block has no secrets from whoever can write one, so take only blocks from your
 
 The builder ends a page before what it holds could pass 64 MiB, so only a single chunk or event over that is refused.
 
-`BlockBuilder::build` refuses all that a reader would: two chunks of one series that overlap in time, repeated label or field keys, timestamps that don't rise, control characters, and samples or events outside the block's time range.
+`BlockBuilder::build` refuses all that a reader would: a block whose `TimeRange` is live, an exact series of the root, an event whose run is zero, two chunks of one series that overlap in time, repeated label or field keys, timestamps that don't rise, control characters, and samples or events outside the block's time range.
 
 ## Size and speed
 
@@ -105,11 +116,12 @@ The builder ends a page before what it holds could pass 64 MiB, so only a single
 | If `Index::seal` gives a block, `Index::open` gives back the same footer from the whole block, `verify` gives its hash, and each page's extent holds the bytes that went in. | **Proven**: [`Sealed`](specs/Block.antt) and the contract of [`seal`](src/block.rt). `open` may instead run out of memory. |
 | If `encode_chunks` gives a page, `decode_chunks` gives back the same chunks or runs out of memory. The same goes for events. | **Proven** by the contracts in [page.rt](src/page.rt), and as one statement by `reread` and `reopened` in [cases.rt](src/cases.rt). Equality includes every bit of every float. |
 | `Index::open`, `Index::chunks`, `Index::events` and `verify` accept exactly the bytes that the format describes, and otherwise fail. | **Proven** against [the format as a parser](specs/Format.antt), which the writer and the reader share. That the format is the one described above is **tested** by an [independent decoder](../../tests/metrics_block.rs) of a counter's page. |
-| An accepted footer has its lists in order, its ids inside the dictionary, its chunks and event pages inside the time range, and as many chunks as its granules say. | **Proven** by [`valid_index`](specs/Index.antt) and the formats of its columns. |
+| An accepted footer has its lists in order, its ids inside the dictionary, its chunks and event pages inside the time range, and as many chunks as its granules say. Its scopes are valid, and only what overflowed and quality marks may be of the root. | **Proven** by [`valid_index`](specs/Index.antt) and the formats of its columns. |
+| An accepted page of events has only valid scopes, and no run that is zero. | **Proven** by the [format of its columns](specs/Event.antt) and the contracts in [page.rt](src/page.rt). That invalid ones are refused is also **tested** in Rust, and at the builder in wasm32. |
 | `crc32c` and `sha256` compute their mathematical definitions. | **Proven** against [Digest.antt](specs/Digest.antt), without foreign code. That these are the published functions is **tested** by the vectors of RFC 3720 and FIPS 180-4. |
 | `StoredHistogram` gives back the histogram it was made of. | **Proven** for any histogram that `metrics_sketch` can import, unless memory runs out. |
 | `BlockBuilder` puts everything into the block that it was given, in order. | That it sorts is **proven**. The rest is **tested** with 400 random blocks, half of them compressed. |
-| `Index::select` finds the chunks that a scan of the headers would, and `Index::select_events` misses no page that has a wanted event. | **Tested** with 10,000 random queries each. |
+| `Index::select` finds the chunks that a scan of the headers would, and `Index::select_events` misses no page that has a wanted event. | **Tested** with random queries of all four kinds of selector and of none, on blocks with escaped slashes and a root that overflowed, against a scan that shares no code with the crate. |
 | Decimal floats come back bit for bit. | **Tested** with 80,000 values. The code compares the bits of each before it picks this form. |
 | Every cut and every flipped bit of a block is refused, and a hostile footer or page behind valid checksums does no harm. | The harm is **proven** absent. The refusals are **tested** on [one block](src/cases.rt), as is reading on after 30,000 changed footers and changed pages. |
 | Rust and wasm32 write the same block and read the same values from it, and the interpreter agrees. | **Tested** by the [recorded cases](mir/cases.txt) and both contract suites, in [Rust](../../tests/metrics_block.rs) and [Node.js](../../tests/metrics_block.mjs). |

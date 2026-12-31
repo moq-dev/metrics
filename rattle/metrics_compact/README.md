@@ -7,7 +7,7 @@
 1. Read the footer of every visible block of the store or of one partition with `BlockInfo::of`, and give them all to `Catalog::new`. It leaves out what another block replaced.
 2. `Catalog::plan_rollup` picks the oldest blocks that the `1m` or `1h` tier still lacks, as soon as the first of their buckets has closed. Call it for `1m`, then for `1h`, until there is nothing left. `Catalog::stranded` names blocks that it passes over for good, which is worth an alarm.
 3. `Catalog::plan_merges` picks blocks of one tier, one time partition (an hour of raw blocks, a day of minutes, 30 days of hours) and about one size.
-4. `Catalog::job` checks a task, whoever made it. `Merger::new` takes the job and the footers of `Job::blocks`, in that order, `wants` names the next page, `supply` takes it decompressed, and `finish` gives a `Draft` to compress and seal. It gives none if the tier has everything already.
+4. `Catalog::job` checks a task, whoever made it. `Merger::new` takes the job and the footers of `Job::blocks`, in that order, `wants` names the next page, `supply` takes it decompressed, and `finish` gives a `Draft` to compress and seal. It gives `Ok(None)` when the tier has everything already. Such a merge asks for no page.
 5. Write the block. Readers skip what it `replaces` from then on, and the next merge carries on the hashes of those that are still there.
 6. `prune` names the blocks that may be deleted, given a `Policy`, the time and the blocks that readers hold. Delete no others, not even replaced ones, as a reader may still hold them.
 
@@ -39,7 +39,7 @@ A sum that passes its type stays at the greatest value, and marks its scope as `
 
 ## Retention
 
-`Retention::new` takes how long memory and each tier keep data, and refuses windows that get shorter from a finer to a coarser tier. `Policy::set` gives a scope and all below it their own. A block that scopes share stays for whichever keeps it longest.
+`Retention::new` takes how long memory and each tier keep data, and refuses windows that get shorter from a finer to a coarser tier. `Policy::set` takes a validated `metrics_core::Scope` and gives that scope and all below it their own retention. A block that scopes share stays for whichever keeps it longest.
 
 A block may go once a visible one replaced it, or once it ended a window ago and the next tier has all of it. It stays while it is leased, while it is the newest of its tier, and while a block that it replaces is still visible.
 
@@ -66,6 +66,8 @@ A block may go once a visible one replaced it, or once it ended a window ago and
 | Without memory, every call gives `Allocation` and leaks nothing. | **Tested** by refusing each allocation of a plan, a merge, a rollup and a pruning in turn in [Rust](../../tests/metrics_compact.rs). |
 | A mutated page ends the merge, or gives a block that reads. Rust and wasm32 agree on each. | **Tested** by seeded mutations in [Rust](../../tests/metrics_compact.rs), whose answers [Node.js](../../tests/metrics_compact.mjs) repeats. |
 | Rust and wasm32 write the same blocks, and the interpreter agrees. | **Tested** by the [recorded cases](mir/cases.txt) and both contract suites, in [Rust](../../tests/metrics_compact.rs) and [Node.js](../../tests/metrics_compact.mjs). |
+| A merge with nothing new asks for no page and gives `Ok(None)`. | **Tested** by the Rust and wasm32 contract suites. |
+| What the root overflowed into is merged and rolled up like any other series, and keeps its quality. | **Tested** in [Rust](../../tests/metrics_compact.rs), also by the random histories above. |
 <!-- /proven -->
 
 The proof ends at MIR. Translation by `mir2rs` and `snek js`, `rustc`, WebAssembly engines and the allocator are tested, not proven.

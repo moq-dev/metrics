@@ -1,25 +1,25 @@
 //! Which chunks and which pages of events a query has to read. It is answered from the footer alone.
 
 use std::marker::Brand;
+use metrics_core::{ScopeKind, ScopeSelector, TimeRange};
 use crate::build::Label;
 use crate::dictionary::{Dictionary, Strings};
 use crate::error::BlockError;
 use crate::index::Index;
 use crate::model::{Header, LabelId, OverflowClass, Posting, Run};
+use crate::wire::refused;
 
 /// What a query asks of a chunk. Each part narrows it.
 #[derive(Drop)]
 pub struct Query {
-    pub scope: Option<String>,
-    /// Whether scopes below `scope` count too. All are below the empty scope.
-    pub is_recursive: bool,
+    /// The scope boundary. `None` selects every scope, including root overflow.
+    pub scope: Option<ScopeSelector>,
     pub class: Option<OverflowClass>,
     pub metric: Option<String>,
     /// The labels that a series must have. A folded value is apart from any literal text.
     pub labels: Vec<Label>,
-    /// The time range, whose end is outside it.
-    pub start_ms: u64,
-    pub end_ms: u64,
+    /// The half-open time range.
+    pub range: TimeRange,
 }
 
 /// A set of a block's chunks, or of its pages, one bit for each.
@@ -92,12 +92,13 @@ impl Index {
     }
 
     /// The pages that may have events of a scope and a time range, whose end is outside it. It reads no page.
-    pub fn select_events(&self, scope: Option<String>, is_recursive: bool, start_ms: u64, end_ms: u64) -> Result<Selection, BlockError> {
-        events_counted(self, &scope, is_recursive, start_ms, end_ms, self.strings.len())
+    pub fn select_events(&self, scope: Option<ScopeSelector>, range: TimeRange) -> Result<Selection, BlockError> {
+        events_counted(self, &scope, &range, self.strings.len())
     }
 
-    /// The run of chunks whose scopes have ids from `start` to before `end`.
-    fn scoped(&self, start: usize, end: usize) -> (usize, usize) {
+    /// The run of chunks whose scopes have ids from the first of a pair to before the second.
+    fn scoped(&self, ids: (usize, usize)) -> (usize, usize) {
+        let (start, end) = ids;
         let from = self.headers.partition_point(|it| (it.key.scope as usize) < start);
         let to = self.headers.partition_point(|it| (it.key.scope as usize) < end);
         (from, to)
@@ -110,35 +111,67 @@ fn select_counted(index: &Index, query: &Query, count: usize) -> Result<Selectio
 { select_in::<Brand>(index, query) }
 
 /// Names the dictionary of this one call, by how many strings it has.
-fn events_counted(index: &Index, scope: &Option<String>, is_recursive: bool, start_ms: u64, end_ms: u64, count: usize) -> Result<Selection, BlockError>
+fn events_counted(index: &Index, scope: &Option<ScopeSelector>, range: &TimeRange, count: usize) -> Result<Selection, BlockError>
     requires { count ≡ length index.now.strings }
-{ events_in::<Brand>(index, scope, is_recursive, start_ms, end_ms) }
+{ events_in::<Brand>(index, scope, range) }
 
-fn events_in<K: Strings>(index: &Index, scope: &Option<String>, is_recursive: bool, start_ms: u64, end_ms: u64) -> Result<Selection, BlockError>
+fn events_in<K: Strings>(index: &Index, scope: &Option<ScopeSelector>, range: &TimeRange) -> Result<Selection, BlockError>
     requires { length index.now.strings ≡ K-Strings.count }
 {
-    let (own, below) = scopes_of(Dictionary::<K>::new(&index.strings), scope, is_recursive);
+    let near = Near::of(Dictionary::<K>::new(&index.strings), scope)?;
     let mut chosen = Selection::none(index.spans.len())?;
-    if start_ms >= end_ms { return Ok(chosen); }
     let mut at = 0usize;
     for span in &index.spans {
-        let (first, last) = (span.first_scope as usize, span.last_scope as usize);
-        let is_near = (first < own.1 && own.0 <= last) || (below.0 < below.1 && first < below.1 && below.0 <= last);
-        if is_near && span.start_ms < end_ms && start_ms < span.end_ms { chosen.add(at); }
+        let is_in_time = span.end_ms > range.start_ms() && range.end_ms().map_or(true, |end| span.start_ms < end);
+        if is_in_time && near.touches(span.first_scope, span.last_scope) { chosen.add(at); }
         at = at.wrapping_add(1);
     }
     Ok(chosen)
 }
 
-/// The ids that a query's scope stands for, as two ranges: that of the scope itself, and that of the scopes below it.
-fn scopes_of<K: Strings>(dictionary: Dictionary<'_, K>, scope: &Option<String>, is_recursive: bool) -> ((usize, usize), (usize, usize)) {
-    let Some(scope) = scope else { return ((0, dictionary.len()), (0, 0)); };
-    if is_recursive && scope.is_empty() { return ((0, dictionary.len()), (0, 0)); }
-    let own = match dictionary.find(scope) {
-        None => (0, 0),
-        Some(id) => (id.raw() as usize, (id.raw() as usize).saturating_add(1)),
-    };
-    (own, if is_recursive { dictionary.below(scope) } else { (0, 0) })
+/// Ids of the scopes that a selector wants events of. Events never overflow.
+#[derive(Drop)]
+struct Near {
+    /// A run of ids, up to one before the end.
+    ids: (usize, usize),
+    /// Those below it, for a selector that wants them all.
+    below: (usize, usize),
+    /// Those of the scopes right below the prefix, in order, for a selector that wants no others.
+    children: Vec<u32>,
+}
+
+impl Near {
+    fn of<K: Strings>(dictionary: Dictionary<'_, K>, scope: &Option<ScopeSelector>) -> Result<Near, BlockError> {
+        let mut near = Near { ids: (0, 0), below: (0, 0), children: Vec::new() };
+        let Some(selector) = scope else { near.ids = (0, dictionary.len()); return Ok(near); };
+        match selector.kind {
+            ScopeKind::Exact => near.ids = dictionary.own(selector.prefix()),
+            ScopeKind::Recursive => {
+                near.ids = dictionary.own(selector.prefix());
+                near.below = dictionary.below(selector.prefix());
+            }
+            ScopeKind::Direct => {
+                let (start, end) = dictionary.below(selector.prefix());
+                for at in start..end {
+                    let Ok(raw) = u32::try_from(at) else { return refused(BlockError::Limit); };
+                    let Some(id) = dictionary.id(raw) else { return refused(BlockError::Invalid); };
+                    if selector.matches(dictionary.text(&id), false) { near.children.try_push(raw).map_err(|_| BlockError::Allocation)?; }
+                }
+            }
+            ScopeKind::Overflow => {}
+        }
+        Ok(near)
+    }
+
+    /// Whether any of them is from `first` through `last`.
+    fn touches(&self, first: u32, last: u32) -> bool {
+        let next = self.children.partition_point(|id| *id < first);
+        meets(self.ids, first, last) || meets(self.below, first, last) || self.children.get(next).map_or(false, |id| *id <= last)
+    }
+}
+
+fn meets(ids: (usize, usize), first: u32, last: u32) -> bool {
+    ids.0 < ids.1 && (first as usize) < ids.1 && ids.0 <= last as usize
 }
 
 fn select_in<K: Strings>(index: &Index, query: &Query) -> Result<Selection, BlockError>
@@ -147,7 +180,6 @@ fn select_in<K: Strings>(index: &Index, query: &Query) -> Result<Selection, Bloc
     let dictionary = Dictionary::<K>::new(&index.strings);
     let count = index.headers.len();
     let mut chosen = Selection::none(count)?;
-    if query.start_ms >= query.end_ms { return Ok(chosen); }
     let metric = match &query.metric {
         None => None,
         Some(metric) => match dictionary.find(metric) {
@@ -155,10 +187,16 @@ fn select_in<K: Strings>(index: &Index, query: &Query) -> Result<Selection, Bloc
             Some(id) => Some(id.raw()),
         },
     };
-    let (own, below) = scopes_of(dictionary, &query.scope, query.is_recursive);
-    for (start, end) in [own, below] {
-        let (from, to) = index.scoped(start, end);
-        choose(index, from, to, query, metric, &mut chosen);
+    match &query.scope {
+        None => choose(index, (0, count), query, metric, None, &mut chosen),
+        Some(selector) => {
+            // A recursive selector wants all that is there, so nothing has to be read.
+            let among = if selector.kind == ScopeKind::Recursive { None } else { Some(selector) };
+            choose(index, index.scoped(dictionary.own(selector.prefix())), query, metric, among, &mut chosen);
+            if selector.kind == ScopeKind::Recursive || selector.kind == ScopeKind::Direct {
+                choose(index, index.scoped(dictionary.below(selector.prefix())), query, metric, among, &mut chosen);
+            }
+        }
     }
     for label in &query.labels {
         let mut having = Selection::none(count)?;
@@ -175,15 +213,34 @@ fn select_in<K: Strings>(index: &Index, query: &Query) -> Result<Selection, Bloc
     Ok(chosen)
 }
 
-fn choose(index: &Index, from: usize, to: usize, query: &Query, metric: Option<u32>, chosen: &mut Selection) {
-    for at in from..to {
+/// Chooses those of a run of chunks that fit, and whose scopes the selector wants if there is one.
+fn choose(index: &Index, run: (usize, usize), query: &Query, metric: Option<u32>, among: Option<&ScopeSelector>, chosen: &mut Selection) {
+    // Chunks of one scope follow each other, so each scope is read once: is it wanted as itself, and for what overflowed?
+    let mut last: Option<(u32, bool, bool)> = None;
+    for at in run.0..run.1 {
         let Some(header) = index.headers.get(at) else { return; };
-        if fits(header, query, metric) { chosen.add(at); }
+        if !fits(header, query, metric) { continue; }
+        if let Some(selector) = among {
+            let scope = header.key.scope;
+            let (exact, folded) = match last {
+                Some((id, exact, folded)) if id == scope => (exact, folded),
+                _ => match index.text(scope) {
+                    Some(text) => (selector.matches(text, false), selector.matches(text, true)),
+                    None => (false, false),
+                },
+            };
+            last = Some((scope, exact, folded));
+            if !(if header.key.class == OverflowClass::Exact { exact } else { folded }) { continue; }
+        }
+        chosen.add(at);
     }
 }
 
 fn fits(header: &Header, query: &Query, metric: Option<u32>) -> bool {
-    if header.key.first_ms >= query.end_ms || header.last_ms < query.start_ms { return false; }
+    if header.last_ms < query.range.start_ms() { return false; }
+    if let Some(end) = query.range.end_ms() {
+        if header.key.first_ms >= end { return false; }
+    }
     if let Some(metric) = metric {
         if header.key.metric != metric { return false; }
     }

@@ -5,12 +5,12 @@
 
 use core::cmp::Ordering;
 use metrics_block::{BlockBuilder, Chunk, Codec, Draft, Index, Latest, Meta, Resolution, SeriesKind, Total};
-use metrics_core::DataQuality;
+use metrics_core::{DataQuality, TimeRange};
 use crate::catalog::copy_text;
 use crate::choose::{checked, choose};
 use crate::error::{CompactError, of_block, refused};
-use crate::happen::{Happenings, Name, tally};
-use crate::head::{Head, compare, labels, text};
+use crate::happen::{Happenings, Name, copy_scope, tally};
+use crate::head::{Head, compare, labels, scope_or_root, text};
 use crate::order::sort;
 use crate::plan::Job;
 use crate::points::{Columns, Points};
@@ -48,7 +48,8 @@ pub struct Merger {
     /// The time range of the inputs that are kept.
     start_ms: u64,
     end_ms: u64,
-    builder: BlockBuilder,
+    /// `None` if no input is kept, so that there is nothing to write.
+    builder: Option<BlockBuilder>,
     /// `None` once all events are in.
     happenings: Option<Happenings>,
     open: Option<Open>,
@@ -82,20 +83,25 @@ impl Merger {
             if !fits_job(&index, input, expected)? { return refused(CompactError::Invalid); }
             if is_kept {
                 if !is_known {
-                    start_ms = start_ms.min(index.meta().start_ms);
-                    end_ms = end_ms.max(index.meta().end_ms);
+                    start_ms = start_ms.min(index.meta().start_ms());
+                    end_ms = end_ms.max(index.meta().end_ms());
                 }
                 heads.try_push(Head::new(index, at, is_known)).map_err(|_| CompactError::Allocation)?;
             }
             at = at.wrapping_add(1);
         }
         let width = if input == output { 1 } else { width_ms(output) };
-        let (start_ms, end_ms) = if start_ms < end_ms { aligned(start_ms, end_ms, width)? } else { (start_ms, end_ms) };
+        if start_ms >= end_ms {
+            // Nothing is kept, so there is nothing to read and no range to write.
+            return Ok(Merger { heads, width, shape, start_ms, end_ms, builder: None, happenings: None, open: None, waits: None, is_done: true });
+        }
+        let (start_ms, end_ms) = aligned(start_ms, end_ms, width)?;
+        let Some(range) = TimeRange::closed(start_ms, end_ms) else { return refused(CompactError::Limit); };
         let meta = Meta {
-            resolution: output, codec: shape.codec, start_ms, end_ms, cursor_spans: kept.spans()?, import_batch_hashes: kept.imports()?, replaces,
+            resolution: output, codec: shape.codec, range, cursor_spans: kept.spans()?, import_batch_hashes: kept.imports()?, replaces,
         };
         let mut merger = Merger {
-            heads, width, shape, start_ms, end_ms, builder: BlockBuilder::new(meta, shape.page_items), happenings: Some(Happenings::new()),
+            heads, width, shape, start_ms, end_ms, builder: Some(BlockBuilder::new(meta, shape.page_items)), happenings: Some(Happenings::new()),
             open: None, waits: None, is_done: false,
         };
         merger.run()?;
@@ -126,15 +132,14 @@ impl Merger {
     /// The merged block, whose pages are yet to be compressed. `None` if another block has all of it already, so that
     /// there is nothing to write.
     pub fn finish(self) -> Result<Option<Draft>, CompactError> {
-        let Merger { heads, builder, start_ms, end_ms, is_done, .. } = self;
+        let Merger { heads, builder, is_done, .. } = self;
         if !is_done { return refused(CompactError::Invalid); }
-        if start_ms >= end_ms { return Ok(None); }
-        let mut builder = builder;
+        let Some(mut builder) = builder else { return Ok(None); };
         for head in &heads {
             if head.is_known { continue; }
             for it in head.index.qualities() {
                 let Some(quality) = it.quality() else { return refused(CompactError::Invalid); };
-                builder.push_quality(copy_text(text(&head.index, it.scope())?)?, quality).map_err(of_block)?;
+                builder.push_quality(scope_or_root(&head.index, it.scope())?, quality).map_err(of_block)?;
             }
         }
         Ok(Some(builder.build().map_err(of_block)?))
@@ -142,8 +147,6 @@ impl Merger {
 
     /// Goes on until it needs a page or is done.
     fn run(&mut self) -> Result<(), CompactError> {
-        // Nothing is kept, so there is nothing to read.
-        if self.start_ms >= self.end_ms { self.is_done = true; return Ok(()); }
         if self.happenings.is_some() {
             if let Some(waits) = self.next_events() { self.waits = Some(waits); return Ok(()); }
             self.close_events()?;
@@ -191,7 +194,10 @@ impl Merger {
         let Some(happenings) = self.happenings.take() else { return Ok(()); };
         let events = happenings.once()?;
         if self.width == 1 {
-            for event in events { self.builder.push_event(event).map_err(of_block)?; }
+            for event in events {
+                let Some(builder) = self.builder.as_mut() else { return refused(CompactError::Invalid); };
+                builder.push_event(event).map_err(of_block)?;
+            }
             return Ok(());
         }
         for it in tally(events)? {
@@ -247,7 +253,8 @@ impl Merger {
         open.points.read(&chunk, is_known)?;
         if is_known { return Ok(true); }
         open.ends.try_extend_from_copies(chunk.ends()).map_err(|_| CompactError::Allocation)?;
-        open.latest = newest(open.latest.take(), chunk.into_latest());
+        let latest = chunk.into_latest();
+        if is_newest(&open.latest, &latest) { open.latest = latest; }
         Ok(true)
     }
 
@@ -259,7 +266,7 @@ impl Merger {
             let Some(head) = self.heads.get(head) else { return refused(CompactError::Invalid); };
             let Some(header) = head.index.headers().get(header) else { return refused(CompactError::Invalid); };
             let (index, key) = (&head.index, &header.key);
-            Name { scope: copy_text(text(index, key.scope)?)?, class: key.class, metric: copy_text(text(index, key.metric)?)?, labels: labels(index, &key.labels)? }
+            Name { scope: scope_or_root(index, key.scope)?, class: key.class, metric: copy_text(text(index, key.metric)?)?, labels: labels(index, &key.labels)? }
         };
         self.write(&name, kind, points, ends, latest)
     }
@@ -268,7 +275,10 @@ impl Merger {
     fn write(&mut self, name: &Name, kind: SeriesKind, points: Points, mut ends: Vec<u64>, latest: Option<Latest>) -> Result<(), CompactError> {
         sort(&mut ends)?;
         let (points, is_exact) = points.settle(self.width)?;
-        if !is_exact { self.builder.push_quality(copy_text(&name.scope)?, DataQuality::CARDINALITY_SHED).map_err(of_block)?; }
+        if !is_exact {
+            let Some(builder) = self.builder.as_mut() else { return refused(CompactError::Invalid); };
+            builder.push_quality(copy_scope(&name.scope)?, DataQuality::CARDINALITY_SHED).map_err(of_block)?;
+        }
         if points.len() == 0 && ends.is_empty() && latest.is_none() { return Ok(()); }
         let kind = if self.width == 1 { kind } else { rolled(kind) };
         let mut written: Option<(Columns, metrics_block::Values)> = None;
@@ -299,7 +309,8 @@ impl Merger {
             if some.last() != Some(end) { some.try_push(*end).map_err(|_| CompactError::Allocation)?; }
         }
         let chunk = Chunk::new(kind, timestamps, starts, resets, values, some, latest).map_err(of_block)?;
-        self.builder.push_series(name.of(chunk)?).map_err(of_block)
+        let Some(builder) = self.builder.as_mut() else { return refused(CompactError::Invalid); };
+        builder.push_series(name.of(chunk)?).map_err(of_block)
     }
 }
 
@@ -335,12 +346,12 @@ fn rolled(kind: SeriesKind) -> SeriesKind {
     match kind { SeriesKind::GaugeInt => SeriesKind::GaugeIntRollup, SeriesKind::GaugeFloat => SeriesKind::GaugeFloatRollup, _ => kind }
 }
 
-/// The newer of two totals: the one that was sampled last, then the one that started last, then the greater.
-fn newest(a: Option<Latest>, b: Option<Latest>) -> Option<Latest> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(if is_newer(&a, &b) { a } else { b }),
-        (None, b) => b,
-        (a, None) => a,
+/// Whether the next total takes the place of the last: it was sampled later, then started later, then is as great.
+fn is_newest(last: &Option<Latest>, next: &Option<Latest>) -> bool {
+    match (last, next) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(last), Some(next)) => !is_newer(last, next),
     }
 }
 

@@ -1,15 +1,16 @@
 //! The events of a merge: each is kept once, and a rollup counts them.
 
+use metrics_core::Scope;
 use metrics_block::{Event, Events, Index, Label, OverflowClass, Series, SeriesKind};
 use crate::catalog::copy_text;
-use crate::error::{CompactError, refused};
-use crate::head::{labels, text};
+use crate::error::{CompactError, of_core, refused};
+use crate::head::{labels, scope, text};
 use crate::order::sort;
 use crate::points::Points;
 
 /// What makes an event itself. Its time and text don't, and a restarted emitter has another `run`.
 #[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
-struct Identity { scope: String, emitter: u64, run: u128, seq: u64 }
+struct Identity { scope: Scope, emitter: u64, run: u128, seq: u64 }
 
 /// An event of the inputs, or one that a rollup has already. Known ones come first of those with one identity.
 #[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
@@ -20,7 +21,7 @@ pub(crate) struct Happenings { placed: Vec<Placed>, events: Vec<Option<Event>> }
 
 /// What events are counted by. Labels go by their parts, as `Label` has no order.
 #[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
-struct Counted { scope: String, kind: String, labels: Vec<(String, String, bool)>, ts_ms: u64 }
+struct Counted { scope: Scope, kind: String, labels: Vec<(String, String, bool)>, ts_ms: u64 }
 
 impl Happenings {
     pub(crate) fn new() -> Happenings { Happenings { placed: Vec::new(), events: Vec::new() } }
@@ -29,8 +30,7 @@ impl Happenings {
     pub(crate) fn read(&mut self, index: &Index, page: &Events, is_known: bool) -> Result<(), CompactError> {
         for at in 0..page.len() {
             let (Some(key), Some(ids), Some(payload)) = (page.key(at), page.labels(at), page.fields(at)) else { return refused(CompactError::Invalid); };
-            let scope = text(index, key.scope)?;
-            let identity = Identity { scope: copy_text(scope)?, emitter: key.emitter, run: key.run, seq: key.seq };
+            let identity = Identity { scope: scope(index, key.scope)?, emitter: key.emitter, run: key.run, seq: key.seq };
             self.placed.try_push(Placed { identity, is_new: !is_known, at: self.events.len() }).map_err(|_| CompactError::Allocation)?;
             if is_known { continue; }
             let mut fields = Vec::new();
@@ -38,7 +38,7 @@ impl Happenings {
                 fields.try_push((copy_text(text(index, field.key)?)?, copy_text(&field.value)?)).map_err(|_| CompactError::Allocation)?;
             }
             let event = Event {
-                scope: copy_text(scope)?, kind: copy_text(text(index, key.kind)?)?, ts_ms: key.ts_ms,
+                scope: scope(index, key.scope)?, kind: copy_text(text(index, key.kind)?)?, ts_ms: key.ts_ms,
                 emitter: key.emitter, run: key.run, seq: key.seq, labels: labels(index, ids)?, fields,
             };
             self.events.try_push(Some(event)).map_err(|_| CompactError::Allocation)?;
@@ -117,20 +117,24 @@ pub(crate) fn tally(events: Vec<Event>) -> Result<Vec<Tally>, CompactError> {
 
 /// The events of one kind and set of labels.
 #[derive(Drop)]
-pub(crate) struct Tally { scope: String, kind: String, labels: Vec<(String, String, bool)>, points: Points }
+pub(crate) struct Tally { scope: Scope, kind: String, labels: Vec<(String, String, bool)>, points: Points }
 
 impl Tally {
     pub(crate) fn parts(self) -> Result<(Name, Points), CompactError> {
         let Tally { scope, kind, labels: names, points } = self;
         let mut labels = Vec::new();
         for (key, value, is_folded) in names { labels.try_push(Label { key, value, is_folded }).map_err(|_| CompactError::Allocation)?; }
-        Ok((Name { scope, class: OverflowClass::Exact, metric: kind, labels }, points))
+        Ok((Name { scope: Some(scope), class: OverflowClass::Exact, metric: kind, labels }, points))
     }
 }
 
-/// Who a series is, by its text.
+pub(crate) fn copy_scope(scope: &Option<Scope>) -> Result<Option<Scope>, CompactError> {
+    match scope { None => Ok(None), Some(scope) => Ok(Some(Scope::parse(scope.as_str()).map_err(of_core)?)) }
+}
+
+/// Who a series is, by its text. No scope means the root, which only what overflowed is of.
 #[derive(Drop)]
-pub(crate) struct Name { pub(crate) scope: String, pub(crate) class: OverflowClass, pub(crate) metric: String, pub(crate) labels: Vec<Label> }
+pub(crate) struct Name { pub(crate) scope: Option<Scope>, pub(crate) class: OverflowClass, pub(crate) metric: String, pub(crate) labels: Vec<Label> }
 
 impl Name {
     /// Names one of the chunks of a series.
@@ -140,6 +144,6 @@ impl Name {
             let label = Label { key: copy_text(&it.key)?, value: copy_text(&it.value)?, is_folded: it.is_folded };
             labels.try_push(label).map_err(|_| CompactError::Allocation)?;
         }
-        Ok(Series { scope: copy_text(&self.scope)?, class: self.class, metric: copy_text(&self.metric)?, labels, chunk })
+        Ok(Series { scope: copy_scope(&self.scope)?, class: self.class, metric: copy_text(&self.metric)?, labels, chunk })
     }
 }

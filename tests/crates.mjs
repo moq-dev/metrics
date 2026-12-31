@@ -6,7 +6,7 @@ import { globSync, readFileSync } from "node:fs";
 const OS_FACING = [];
 // Shrink-only: drop a crate in the change that makes it pass. Never add one.
 const WITHOUT_NO_MORE_DEFAULT = [];
-const WITH_MODULE_ALLOWANCES = ["metrics_block", "metrics_compact"];
+const WITH_MODULE_ALLOWANCES = [];
 
 const INPUTS = [
 	"quest.toml",

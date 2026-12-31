@@ -3,9 +3,10 @@
 use crate::columns::{get_list, put_list};
 use crate::error::BlockError;
 use crate::model::{
-    BlockHash, Codec, CursorSpan, EventSpan, EventSpans, Header, Headers, Page, Posting, Postings, Qualities, Resolution, ScopeQuality, Spans,
+    BlockHash, Codec, CursorSpan, EventSpan, EventSpans, Header, Headers, OverflowClass, Page, Posting, Postings, Qualities, Resolution, ScopeQuality, Spans,
 };
 use crate::wire::{Reader, Wire, ascending, get_listed, put_listed, refused};
+use metrics_core::{TimeRange, valid_scope};
 
 ghost { from Rattle.metrics_block.specs.Format use Reads, Writes };
 
@@ -14,9 +15,8 @@ ghost { from Rattle.metrics_block.specs.Format use Reads, Writes };
 pub struct Meta {
     pub resolution: Resolution,
     pub codec: Codec,
-    /// The time range, whose end is outside it.
-    pub start_ms: u64,
-    pub end_ms: u64,
+    /// The time range, which has to be closed. No block has a live one.
+    pub range: TimeRange,
     /// The cursors that were flushed into this block. Empty for a historical import.
     pub cursor_spans: Vec<CursorSpan>,
     /// The digests of the batches that were imported into it, in order.
@@ -25,14 +25,26 @@ pub struct Meta {
     pub replaces: Vec<BlockHash>,
 }
 
+impl Meta {
+    pub fn start_ms(&self) -> u64
+        ensures { result ≡ self.now.range.start_ms }
+    { self.range.start_ms() }
+
+    /// The end, which is outside the range. For a live range, which holds nothing here, it is the start.
+    pub fn end_ms(&self) -> u64
+        ensures { result ≡ specs.end_of self.now.range }
+    { match self.range.end_ms() { Some(end_ms) => end_ms, None => self.range.start_ms() } }
+}
+
 impl Wire for Meta {
     ghost format = { specs.meta };
 
     fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> {
         self.resolution.put(out)?;
         self.codec.put(out)?;
-        self.start_ms.put(out)?;
-        self.end_ms.put(out)?;
+        let Some(end_ms) = self.range.end_ms() else { return refused(BlockError::Invalid); };
+        self.range.start_ms().put(out)?;
+        end_ms.put(out)?;
         put_listed(Spans::new(), &self.cursor_spans, out)?;
         put_list(&self.import_batch_hashes, out)?;
         put_list(&self.replaces, out)
@@ -43,10 +55,11 @@ impl Wire for Meta {
         let codec = Codec::get(input)?;
         let start_ms = u64::get(input)?;
         let end_ms = u64::get(input)?;
+        let Some(range) = TimeRange::closed(start_ms, end_ms) else { return refused(BlockError::Invalid); };
         let cursor_spans = get_listed(Spans::new(), input)?;
         let import_batch_hashes = get_list(input)?;
         let replaces = get_list(input)?;
-        Ok(Meta { resolution, codec, start_ms, end_ms, cursor_spans, import_batch_hashes, replaces })
+        Ok(Meta { resolution, codec, range, cursor_spans, import_batch_hashes, replaces })
     }
 }
 
@@ -82,6 +95,63 @@ fn adds_up(granules: &[Page], count: u64) -> bool
 fn headers_rise(headers: &[Header]) -> bool
     ensures { result ≡ specs.headers_rise headers.now }
 { ascending(headers) }
+
+/// Whether an id stands for a scope.
+fn is_scope(strings: &[String], id: u32) -> bool
+    ensures { result ≡ specs.is_scope strings.now id }
+{ match strings.get(id as usize) { Some(text) => valid_scope(text), None => false } }
+
+/// Whether an id stands for a scope or, by an empty text, for the root.
+fn is_scope_or_root(strings: &[String], id: u32) -> bool
+    ensures { result ≡ specs.is_scope_or_root strings.now id }
+{ match strings.get(id as usize) { Some(text) => text.is_empty() || valid_scope(text), None => false } }
+
+/// Whether each event is of a scope. Events of one scope follow each other, so each scope is read once.
+pub(crate) fn scopes_named(strings: &[String], ids: &[u32]) -> bool
+    ensures { result ≡ specs.scopes_named strings.now ids.now }
+{
+    let mut last: Option<u32> = None;
+    for id in ids {
+        if last != Some(*id) {
+            if !is_scope(strings, *id) { return false; }
+            last = Some(*id);
+        }
+    }
+    true
+}
+
+/// Whether each chunk is of a scope. Only what overflowed may be of the root.
+fn headers_scoped(strings: &[String], headers: &[Header]) -> bool
+    ensures { result ≡ specs.headers_scoped strings.now headers.now }
+{
+    let mut last: Option<u32> = None;
+    for header in headers {
+        let scope = header.key.scope;
+        if header.key.class != OverflowClass::Exact {
+            if !is_scope_or_root(strings, scope) { return false; }
+        } else if last != Some(scope) {
+            if !is_scope(strings, scope) { return false; }
+            last = Some(scope);
+        }
+    }
+    true
+}
+
+/// Whether each mark is on a scope or on the root.
+fn qualities_scoped(strings: &[String], qualities: &[ScopeQuality]) -> bool
+    ensures { result ≡ specs.qualities_scoped strings.now qualities.now }
+{
+    for quality in qualities { if !is_scope_or_root(strings, quality.scope) { return false; } }
+    true
+}
+
+/// Whether each page of events starts and ends with a scope.
+fn spans_scoped(strings: &[String], spans: &[EventSpan]) -> bool
+    ensures { result ≡ specs.spans_scoped strings.now spans.now }
+{
+    for span in spans { if !is_scope(strings, span.first_scope) || !is_scope(strings, span.last_scope) { return false; } }
+    true
+}
 
 impl Index {
     pub fn meta(&self) -> &Meta { &self.meta }
@@ -122,10 +192,11 @@ impl Index {
     pub(crate) fn is_valid(&self) -> bool
         ensures { result ≡ specs.valid_index self.now }
     {
-        self.meta.start_ms < self.meta.end_ms
-            && ascending(&self.meta.import_batch_hashes) && ascending(&self.meta.replaces)
+        ascending(&self.meta.import_batch_hashes) && ascending(&self.meta.replaces)
             && ascending(&self.strings) && headers_rise(&self.headers) && ascending(&self.postings)
             && self.spans.len() <= self.pages.len() && adds_up(self.granules(), self.headers.len() as u64)
+            && headers_scoped(&self.strings, &self.headers) && qualities_scoped(&self.strings, &self.qualities)
+            && spans_scoped(&self.strings, &self.spans)
     }
 }
 
@@ -137,9 +208,9 @@ impl Wire for Index {
         self.meta.put(out)?;
         put_list(&self.strings, out)?;
         put_listed(Qualities::new(self.strings.len()), &self.qualities, out)?;
-        put_listed(Headers::new(self.strings.len(), self.meta.start_ms, self.meta.end_ms), &self.headers, out)?;
+        put_listed(Headers::new(self.strings.len(), self.meta.start_ms(), self.meta.end_ms()), &self.headers, out)?;
         put_listed(Postings::new(self.strings.len(), self.headers.len()), &self.postings, out)?;
-        put_listed(EventSpans::new(self.strings.len(), self.meta.start_ms, self.meta.end_ms), &self.spans, out)?;
+        put_listed(EventSpans::new(self.strings.len(), self.meta.start_ms(), self.meta.end_ms()), &self.spans, out)?;
         put_list(&self.pages, out)
     }
 
@@ -147,9 +218,9 @@ impl Wire for Index {
         let meta = Meta::get(input)?;
         let strings: Vec<String> = get_list(input)?;
         let qualities = get_listed(Qualities::new(strings.len()), input)?;
-        let headers = get_listed(Headers::new(strings.len(), meta.start_ms, meta.end_ms), input)?;
+        let headers = get_listed(Headers::new(strings.len(), meta.start_ms(), meta.end_ms()), input)?;
         let postings = get_listed(Postings::new(strings.len(), headers.len()), input)?;
-        let spans = get_listed(EventSpans::new(strings.len(), meta.start_ms, meta.end_ms), input)?;
+        let spans = get_listed(EventSpans::new(strings.len(), meta.start_ms(), meta.end_ms()), input)?;
         let pages = get_list(input)?;
         let index = Index { meta, strings, qualities, headers, postings, spans, pages };
         if !index.is_valid() { return refused(BlockError::Invalid); }

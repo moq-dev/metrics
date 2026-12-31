@@ -13,6 +13,63 @@ const START: u64 = 1_700_000_000_000;
 const END: u64 = START + 3_600_000;
 const CASES: &str = include_str!("../rattle/metrics_block/mir/cases.txt");
 
+const SELECTORS: [ScopeKind; 4] = [
+    ScopeKind::Exact,
+    ScopeKind::Direct,
+    ScopeKind::Recursive,
+    ScopeKind::Overflow,
+];
+
+fn scope(text: &str) -> Scope {
+    Scope::parse(text).unwrap()
+}
+
+/// A scope, or the root for the empty text that a footer has for it.
+fn scope_or_root(text: &str) -> Option<Scope> {
+    (!text.is_empty()).then(|| scope(text))
+}
+
+fn selector(kind: ScopeKind, prefix: &str) -> ScopeSelector {
+    ScopeSelector::new(kind, prefix).unwrap()
+}
+
+/// What a selector wants, written apart from the crate: by segments, where an escaped slash separates nothing.
+fn is_wanted(kind: ScopeKind, prefix: &str, own: &str, class: OverflowClass) -> bool {
+    let segments = |text: &str| -> Vec<String> {
+        let mut all = vec![String::new()];
+        let mut is_escaped = false;
+        for it in text.chars() {
+            if it == '/' && !is_escaped {
+                all.push(String::new());
+                continue;
+            }
+            is_escaped = it == '\\' && !is_escaped;
+            all.last_mut().unwrap().push(it);
+        }
+        all
+    };
+    let (above, below) = (segments(prefix), segments(own));
+    if own.is_empty() || !below.starts_with(&above) {
+        return false;
+    }
+    let (deeper, folded) = (below.len() - above.len(), class != OverflowClass::Exact);
+    match kind {
+        ScopeKind::Exact => deeper == 0 && !folded,
+        ScopeKind::Direct => deeper == usize::from(!folded),
+        ScopeKind::Recursive => true,
+        ScopeKind::Overflow => deeper == 0 && folded,
+    }
+}
+
+/// The places that a selection has, in order.
+fn listed(chosen: &Selection) -> Vec<usize> {
+    let mut places = vec![];
+    while let Some(at) = chosen.next(places.last().map_or(0, |it| it + 1)) {
+        places.push(at);
+    }
+    places
+}
+
 type Buckets = Vec<(i32, u64)>;
 
 /// A histogram's parts, by the bits of its floats.
@@ -442,7 +499,8 @@ fn random_samples(rng: &mut Rng, kind: SeriesKind, from: u64) -> Samples {
 
 /// By sequence number. They have the ends of the range, and one that no `f64` holds.
 const EMITTERS: [u64; 4] = [u64::MAX, 0, 1 << 63, (1 << 53) + 1];
-const SCOPES: [&str; 6] = ["a", "a-b", "a/b", "a/b/c", "a/bc", "b"];
+const SCOPES: [&str; 8] = ["a", "a-b", "a/b", "a/b/c", "a/bc", "a/b\\/c", "a\\/b", "b"];
+const PREFIXES: [&str; 7] = ["a", "a/b", "a/b\\/c", "a\\/b", "b", "none", "a/b/c/d"];
 const METRICS: [&str; 3] = ["load", "requests", "é"];
 const REGIONS: [&str; 4] = ["eu", "us", "__other__", ""];
 
@@ -469,9 +527,13 @@ fn random(seed: u64) -> Wanted {
         if rng.one_in(3) {
             labels.insert(("host".into(), format!("h{}", rng.below(4)), false));
         }
-        let scope = rng.pick(&SCOPES).to_string();
-        let metric = rng.pick(&METRICS).to_string();
         let class = rng.below(3) as u8;
+        // The root has only what overflowed.
+        let scope = match class != 0 && rng.one_in(4) {
+            true => String::new(),
+            false => rng.pick(&SCOPES).to_string(),
+        };
+        let metric = rng.pick(&METRICS).to_string();
         // Each part of a series starts where its last could not reach.
         let from = START + 200_000 * rng.below(10);
         series.insert(
@@ -490,7 +552,13 @@ fn random(seed: u64) -> Wanted {
         })
         .collect();
     let qualities = (0..rng.below(4))
-        .map(|_| (rng.pick(&SCOPES).to_string(), 1 + rng.below(31) as u8))
+        .map(|_| {
+            let scope = match rng.one_in(4) {
+                true => "",
+                false => *rng.pick(&SCOPES),
+            };
+            (scope.to_string(), 1 + rng.below(31) as u8)
+        })
         .collect();
     Wanted {
         series,
@@ -516,8 +584,7 @@ fn meta(codec: Codec) -> Meta {
     Meta {
         resolution: Resolution::Raw,
         codec,
-        start_ms: START,
-        end_ms: END,
+        range: TimeRange::closed(START, END).unwrap(),
         cursor_spans: vec![],
         import_batch_hashes: vec![],
         replaces: vec![],
@@ -552,7 +619,7 @@ fn builder(wanted: &Wanted, seed: u64) -> BlockBuilder {
         rng.shuffle(&mut labels);
         builder
             .push_series(Series {
-                scope: scope.clone(),
+                scope: scope_or_root(scope),
                 class: [
                     OverflowClass::Exact,
                     OverflowClass::OverflowDetail,
@@ -569,7 +636,7 @@ fn builder(wanted: &Wanted, seed: u64) -> BlockBuilder {
     for (scope, ts_ms, seq, value) in events {
         builder
             .push_event(Event {
-                scope: scope.clone(),
+                scope: self::scope(scope),
                 kind: "session.end".into(),
                 ts_ms: *ts_ms,
                 emitter: EMITTERS[*seq as usize % 4],
@@ -581,13 +648,18 @@ fn builder(wanted: &Wanted, seed: u64) -> BlockBuilder {
             .unwrap();
     }
     let nothing = DataQuality::from_bits(0).unwrap();
-    builder.push_quality("a/exact".into(), nothing).unwrap();
+    builder
+        .push_quality(scope_or_root("a/exact"), nothing)
+        .unwrap();
     for (scope, bits) in &wanted.qualities {
         builder
-            .push_quality(scope.clone(), DataQuality::from_bits(*bits).unwrap())
+            .push_quality(scope_or_root(scope), DataQuality::from_bits(*bits).unwrap())
             .unwrap();
         builder
-            .push_quality(scope.clone(), DataQuality::from_bits(*bits & 1).unwrap())
+            .push_quality(
+                scope_or_root(scope),
+                DataQuality::from_bits(*bits & 1).unwrap(),
+            )
             .unwrap();
     }
     builder
@@ -746,8 +818,7 @@ fn postings_select_what_a_scan_does() {
         for _ in 0..50 {
             let scope = rng
                 .one_in(2)
-                .then(|| rng.pick(&["a", "a/b", "a/", "b", "none", ""]).to_string());
-            let is_recursive = rng.one_in(2);
+                .then(|| (*rng.pick(&SELECTORS), *rng.pick(&PREFIXES)));
             let class = rng
                 .one_in(3)
                 .then(|| *rng.pick(&[OverflowClass::Exact, OverflowClass::OverflowDetail]));
@@ -766,42 +837,31 @@ fn postings_select_what_a_scan_does() {
                 labels.push(("host".to_string(), "h1".to_string(), false));
             }
             let start_ms = START + rng.below(2_000_000);
-            let end_ms = start_ms + rng.below(2_000_000);
+            let end_ms = start_ms + 1 + rng.below(2_000_000);
             let query = Query {
-                scope: scope.clone(),
-                is_recursive,
+                scope: scope.map(|(kind, prefix)| selector(kind, prefix)),
                 class,
                 metric: metric.clone(),
                 labels: labels
                     .iter()
                     .map(|(k, v, folded)| label(k, v, *folded))
                     .collect(),
-                start_ms,
-                end_ms,
+                range: TimeRange::closed(start_ms, end_ms).unwrap(),
             };
             let expected: Vec<usize> = (0..index.chunk_count())
                 .filter(|&at| {
                     let (own, own_class, own_metric, own_labels, _, first_ms) = key(&index, at);
                     let last_ms = index.chunk_info(at).unwrap().last_ms;
-                    scope.as_ref().is_none_or(|it| {
-                        own == *it
-                            || is_recursive && (it.is_empty() || own.starts_with(&format!("{it}/")))
-                    }) && class.is_none_or(|it| it == own_class)
+                    scope.is_none_or(|(kind, prefix)| is_wanted(kind, prefix, &own, own_class))
+                        && class.is_none_or(|it| it == own_class)
                         && metric.as_ref().is_none_or(|it| *it == own_metric)
                         && labels.iter().all(|it| own_labels.contains(it))
-                        && start_ms < end_ms
                         && first_ms < end_ms
                         && last_ms >= start_ms
                 })
                 .collect();
             let chosen = index.select(query).unwrap();
-            let mut listed = vec![];
-            let mut from = 0;
-            while let Some(at) = chosen.next(from) {
-                listed.push(at);
-                from = at + 1;
-            }
-            assert_eq!(listed, expected, "seed {seed}");
+            assert_eq!(listed(&chosen), expected, "seed {seed}");
             assert_eq!(chosen.count(), expected.len() as u64);
             assert!(expected.iter().all(|at| chosen.has(*at)));
             assert!(!chosen.has(usize::MAX) && chosen.next(usize::MAX).is_none());
@@ -835,21 +895,21 @@ fn event_pages_are_picked_by_scope_and_time() {
         let rng = &mut Rng::new(seed + 2000);
         for _ in 0..50 {
             let scope = rng
-                .one_in(4)
-                .then(|| rng.pick(&["a", "a/b", "b", "none", ""]).to_string());
-            let is_recursive = rng.one_in(2);
+                .one_in(2)
+                .then(|| (*rng.pick(&SELECTORS), *rng.pick(&PREFIXES)));
             let start_ms = START + rng.below(1000);
-            let end_ms = start_ms + rng.below(500);
+            let end_ms = start_ms + 1 + rng.below(500);
             let chosen = index
-                .select_events(scope.clone(), is_recursive, start_ms, end_ms)
+                .select_events(
+                    scope.map(|(kind, prefix)| selector(kind, prefix)),
+                    TimeRange::closed(start_ms, end_ms).unwrap(),
+                )
                 .unwrap();
             for (at, page) in pages.iter().enumerate() {
                 let is_wanted = page.iter().any(|(own, ts_ms)| {
                     (start_ms..end_ms).contains(ts_ms)
-                        && scope.as_ref().is_none_or(|it| {
-                            own == it
-                                || is_recursive
-                                    && (it.is_empty() || own.starts_with(&format!("{it}/")))
+                        && scope.is_none_or(|(kind, prefix)| {
+                            is_wanted(kind, prefix, own, OverflowClass::Exact)
                         })
                 });
                 assert!(chosen.has(at) || !is_wanted, "seed {seed}, page {at}");
@@ -872,7 +932,7 @@ fn pages_end_before_they_get_too_big() {
     for seq in 0..70 {
         builder
             .push_event(Event {
-                scope: "a".into(),
+                scope: scope("a"),
                 kind: "log".into(),
                 ts_ms: START,
                 emitter: 1,
@@ -887,7 +947,7 @@ fn pages_end_before_they_get_too_big() {
     for at in 0..3 {
         builder
             .push_series(Series {
-                scope: "a".into(),
+                scope: scope_or_root("a"),
                 class: OverflowClass::Exact,
                 metric: format!("m{at}"),
                 labels: vec![],
@@ -971,7 +1031,7 @@ fn resealed(block: &[u8], footer: &[u8]) -> Vec<u8> {
     let hash = BlockHash::of(&bytes).unwrap();
     bytes.extend_from_slice(&hash.high.to_be_bytes());
     bytes.extend_from_slice(&hash.low.to_be_bytes());
-    bytes.extend_from_slice(b"MB02");
+    bytes.extend_from_slice(b"MB03");
     bytes
 }
 
@@ -1080,12 +1140,36 @@ fn readable(chunk: &Chunk) -> Option<Samples> {
     Some(samples(chunk))
 }
 
+/// What a footer says of its block, without the types that only the crate can compare.
+#[derive(Debug, PartialEq)]
+struct Stated {
+    resolution: Resolution,
+    codec: Codec,
+    range: (u64, u64),
+    cursor_spans: Vec<CursorSpan>,
+    import_batch_hashes: Vec<BlockHash>,
+    replaces: Vec<BlockHash>,
+}
+
+/// An event with its scope as text.
+#[derive(Debug, PartialEq)]
+struct Told {
+    scope: String,
+    kind: String,
+    ts_ms: u64,
+    emitter: u64,
+    run: u128,
+    seq: u64,
+    labels: Vec<Label>,
+    fields: Vec<(String, String)>,
+}
+
 /// Everything that a reader finds in a block. It fails as a whole if a page doesn't read.
 #[derive(Debug, PartialEq)]
 struct Contents {
-    meta: Meta,
+    meta: Stated,
     series: Vec<(Key, Samples)>,
-    events: Vec<Event>,
+    events: Vec<Told>,
     qualities: Vec<(String, u8)>,
 }
 
@@ -1110,7 +1194,7 @@ fn contents(index: &Index, block: &[u8]) -> Option<Contents> {
             let read = index.events(page, bytes).ok()?;
             for at in 0..read.len() {
                 let key = read.key(at)?;
-                events.push(Event {
+                events.push(Told {
                     scope: text(key.scope)?,
                     kind: text(key.kind)?,
                     ts_ms: key.ts_ms,
@@ -1130,13 +1214,11 @@ fn contents(index: &Index, block: &[u8]) -> Option<Contents> {
             series.push((key(index, series.len()), readable(&chunk)?));
         }
     }
-    let (start_ms, end_ms) = index.time_range();
     Some(Contents {
-        meta: Meta {
+        meta: Stated {
             resolution: index.resolution(),
             codec: index.codec(),
-            start_ms,
-            end_ms,
+            range: index.time_range(),
             cursor_spans: (0..).map_while(|at| index.cursor_span(at)).collect(),
             import_batch_hashes: (0..).map_while(|at| index.import_batch_hash(at)).collect(),
             replaces: (0..).map_while(|at| index.replaced(at)).collect(),
@@ -1153,11 +1235,21 @@ fn contents(index: &Index, block: &[u8]) -> Option<Contents> {
 /// Whether a block built from all that this one says reads the same. `None` if it doesn't read, or isn't of raw pages.
 fn survives(index: &Index, block: &[u8]) -> Option<bool> {
     let first = contents(index, block).filter(|it| it.meta.codec == Codec::Raw)?;
-    let mut builder = BlockBuilder::new(first.meta.clone(), 6);
+    let own = &first.meta;
+    let (start_ms, end_ms) = own.range;
+    let meta = Meta {
+        resolution: own.resolution,
+        codec: own.codec,
+        range: TimeRange::closed(start_ms, end_ms).expect("a block has a closed range"),
+        cursor_spans: own.cursor_spans.clone(),
+        import_batch_hashes: own.import_batch_hashes.clone(),
+        replaces: own.replaces.clone(),
+    };
+    let mut builder = BlockBuilder::new(meta, 6);
     for ((scope, class, metric, labels, _, _), samples) in &first.series {
         builder
             .push_series(Series {
-                scope: scope.clone(),
+                scope: scope_or_root(scope),
                 class: *class,
                 metric: metric.clone(),
                 labels: labels
@@ -1169,11 +1261,22 @@ fn survives(index: &Index, block: &[u8]) -> Option<bool> {
             .unwrap();
     }
     for event in &first.events {
-        builder.push_event(event.clone()).unwrap();
+        builder
+            .push_event(Event {
+                scope: scope(&event.scope),
+                kind: event.kind.clone(),
+                ts_ms: event.ts_ms,
+                emitter: event.emitter,
+                run: event.run,
+                seq: event.seq,
+                labels: event.labels.clone(),
+                fields: event.fields.clone(),
+            })
+            .unwrap();
     }
     for (scope, bits) in &first.qualities {
         let quality = DataQuality::from_bits(*bits).unwrap();
-        builder.push_quality(scope.clone(), quality).unwrap();
+        builder.push_quality(scope_or_root(scope), quality).unwrap();
     }
     let again = builder.build().expect("what a reader took").seal().unwrap();
     assert_eq!(verify(&again.bytes), Ok(again.hash));
@@ -1224,33 +1327,33 @@ fn refused_allocations_change_and_leak_nothing() {
             );
         }
     }
-    alloc::sweep(
-        "Index::select",
-        || (),
-        || Query {
-            scope: Some("tenant".into()),
-            is_recursive: true,
-            class: None,
-            metric: Some("requests".into()),
-            labels: vec![
-                label("region", "us-iad", false),
-                label("protocol", "moq", false),
-            ],
-            start_ms: 0,
-            end_ms: u64::MAX,
-        },
-        |_, query| index.select(query),
-        is_refusal,
-        |_, chosen| chosen.map(|it| (it.count(), it.next(0))),
-    );
-    alloc::sweep(
-        "Index::select_events",
-        || (),
-        || Some("tenant".to_string()),
-        |_, scope| index.select_events(scope, true, 0, u64::MAX),
-        is_refusal,
-        |_, chosen| chosen.map(|it| (it.count(), it.next(0))),
-    );
+    for kind in SELECTORS {
+        alloc::sweep(
+            "Index::select",
+            || (),
+            || Query {
+                scope: Some(selector(kind, "tenant")),
+                class: None,
+                metric: Some("requests".into()),
+                labels: vec![
+                    label("region", "us-iad", false),
+                    label("protocol", "moq", false),
+                ],
+                range: TimeRange::live(0),
+            },
+            |_, query| index.select(query),
+            is_refusal,
+            |_, chosen| chosen.map(|it| (it.count(), it.next(0))),
+        );
+        alloc::sweep(
+            "Index::select_events",
+            || (),
+            || Some(selector(kind, "tenant")),
+            |_, scope| index.select_events(scope, TimeRange::live(0)),
+            is_refusal,
+            |_, chosen| chosen.map(|it| listed(&it)),
+        );
+    }
     alloc::sweep(
         "read_all",
         || (),
@@ -1329,7 +1432,7 @@ fn refused_allocations_change_and_leak_nothing() {
     // The lists double, so one of a few pushes in a row has to grow them.
     let pushes = 0..64u64;
     let event = |seq| Event {
-        scope: "a".into(),
+        scope: scope("a"),
         kind: "more".into(),
         ts_ms: START,
         emitter: 1,
@@ -1354,7 +1457,7 @@ fn refused_allocations_change_and_leak_nothing() {
         finish,
     );
     let series = |at: u64| Series {
-        scope: format!("s{at:02}"),
+        scope: scope_or_root(&format!("s{at:02}")),
         class: OverflowClass::Exact,
         metric: "load".into(),
         labels: vec![],
@@ -1388,12 +1491,14 @@ fn refused_allocations_change_and_leak_nothing() {
         "BlockBuilder::push_quality",
         || {
             let mut builder = BlockBuilder::new(meta(Codec::Raw), 10);
-            pushes
-                .clone()
-                .for_each(|at| builder.push_quality(format!("s{at:02}"), late).unwrap());
+            pushes.clone().for_each(|at| {
+                builder
+                    .push_quality(scope_or_root(&format!("s{at:02}")), late)
+                    .unwrap()
+            });
             Some(builder)
         },
-        || "s64".to_string(),
+        || scope_or_root("s64"),
         |builder, scope| builder.as_mut().unwrap().push_quality(scope, late),
         is_refusal,
         finish,
@@ -1509,7 +1614,7 @@ fn the_builder_refuses_what_no_reader_would_take() {
         )
     };
     let series = |labels: Vec<Label>, chunk: Chunk| Series {
-        scope: "a".into(),
+        scope: scope_or_root("a"),
         class: OverflowClass::Exact,
         metric: "load".into(),
         labels,
@@ -1664,6 +1769,329 @@ fn the_builder_refuses_what_no_reader_would_take() {
     assert!(!rollup(-1, 3, 4, 2) && !rollup(-1, 3, -2, 2) && !rollup(2, 2, 2, 0));
 }
 
+fn gauge_at(scope: Option<Scope>, class: OverflowClass, metric: &str) -> Series {
+    let chunk = Chunk::new(
+        SeriesKind::GaugeInt,
+        vec![START],
+        vec![],
+        vec![],
+        Values::Signed(vec![1]),
+        vec![],
+        None,
+    );
+    Series {
+        scope,
+        class,
+        metric: metric.into(),
+        labels: vec![],
+        chunk: chunk.unwrap(),
+    }
+}
+
+fn event_at(scope: Scope, run: u128, seq: u64) -> Event {
+    Event {
+        scope,
+        kind: "log".into(),
+        ts_ms: START + seq,
+        emitter: 1,
+        run,
+        seq,
+        labels: vec![],
+        fields: vec![],
+    }
+}
+
+/// What the root overflowed into comes back, and only a scan of everything finds it.
+#[test]
+fn the_root_has_only_what_overflowed() {
+    use OverflowClass::{Exact, OverflowCatchAll, OverflowDetail};
+    let mut builder = BlockBuilder::new(meta(Codec::Raw), 100);
+    for (scope, class) in [
+        (None, OverflowDetail),
+        (None, OverflowCatchAll),
+        (scope_or_root("a"), Exact),
+        (scope_or_root("a"), OverflowDetail),
+    ] {
+        builder.push_series(gauge_at(scope, class, "load")).unwrap();
+    }
+    let folded = DataQuality::from_bits(1).unwrap();
+    builder.push_quality(None, folded).unwrap();
+    let block = builder.build().unwrap().seal().unwrap();
+    let index = Index::open(&block.bytes, block.bytes.len() as u64).unwrap();
+    let found: Vec<_> = (0..index.chunk_count())
+        .map(|at| key(&index, at))
+        .map(|it| (it.0, it.1))
+        .collect();
+    let wanted = [
+        ("", OverflowDetail),
+        ("", OverflowCatchAll),
+        ("a", Exact),
+        ("a", OverflowDetail),
+    ];
+    assert_eq!(found, wanted.map(|(scope, class)| (scope.into(), class)));
+    let (id, quality) = index.quality(0).unwrap();
+    assert_eq!((index.text(id), quality.bits()), (Some(""), 1));
+    assert_eq!(index.scope_range(), Some(("", "a")));
+    let select = |scope, class| {
+        let query = Query {
+            scope,
+            class,
+            metric: None,
+            labels: vec![],
+            range: TimeRange::live(0),
+        };
+        listed(&index.select(query).unwrap())
+    };
+    assert_eq!(select(None, None), [0, 1, 2, 3]);
+    assert_eq!(select(None, Some(OverflowCatchAll)), [1]);
+    assert_eq!(select(None, Some(Exact)), [2]);
+    for (kind, wanted) in SELECTORS
+        .into_iter()
+        .zip([vec![2], vec![3], vec![2, 3], vec![3]])
+    {
+        assert_eq!(select(Some(selector(kind, "a")), None), wanted, "{kind:?}");
+    }
+
+    // An exact series needs a scope, and there is no other way to say that it has none.
+    let mut builder = BlockBuilder::new(meta(Codec::Raw), 100);
+    builder.push_series(gauge_at(None, Exact, "load")).unwrap();
+    assert_eq!(builder.build().err(), Some(BlockError::Invalid));
+    for bad in ["", "a/.metrics", "a/..", "a/", "a\\", "a//b", "a/*"] {
+        assert!(Scope::parse(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn direct_selectors_take_an_escaped_slash_for_text() {
+    let scopes = ["a", "a/b", "a/b/c", "a/b\\/c", "a\\/b", "ab"];
+    let mut builder = BlockBuilder::new(meta(Codec::Raw), 1);
+    for (seq, text) in scopes.iter().enumerate() {
+        for class in [OverflowClass::Exact, OverflowClass::OverflowCatchAll] {
+            builder
+                .push_series(gauge_at(scope_or_root(text), class, "load"))
+                .unwrap();
+        }
+        builder
+            .push_event(event_at(scope(text), 1, seq as u64))
+            .unwrap();
+    }
+    let block = builder.build().unwrap().seal().unwrap();
+    let index = Index::open(&block.bytes, block.bytes.len() as u64).unwrap();
+    use OverflowClass::{Exact, OverflowCatchAll as Folded};
+    let all = |of: &[&str]| -> BTreeSet<String> { of.iter().map(|it| it.to_string()).collect() };
+    let cases: [(_, _, &[(&str, OverflowClass)], &[&str]); 8] = [
+        (ScopeKind::Exact, "a", &[("a", Exact)], &["a"]),
+        (
+            ScopeKind::Direct,
+            "a",
+            &[("a", Folded), ("a/b", Exact), ("a/b\\/c", Exact)],
+            &["a/b", "a/b\\/c"],
+        ),
+        (
+            ScopeKind::Direct,
+            "a/b",
+            &[("a/b", Folded), ("a/b/c", Exact)],
+            &["a/b/c"],
+        ),
+        (
+            ScopeKind::Recursive,
+            "a/b",
+            &[
+                ("a/b", Exact),
+                ("a/b", Folded),
+                ("a/b/c", Exact),
+                ("a/b/c", Folded),
+            ],
+            &["a/b", "a/b/c"],
+        ),
+        (ScopeKind::Overflow, "a", &[("a", Folded)], &[]),
+        (ScopeKind::Exact, "a\\/b", &[("a\\/b", Exact)], &["a\\/b"]),
+        (ScopeKind::Direct, "a\\/b", &[("a\\/b", Folded)], &[]),
+        (ScopeKind::Recursive, "a/none", &[], &[]),
+    ];
+    for (kind, prefix, chunks, events) in cases {
+        let query = Query {
+            scope: Some(selector(kind, prefix)),
+            class: None,
+            metric: None,
+            labels: vec![],
+            range: TimeRange::live(START),
+        };
+        let found: Vec<_> = listed(&index.select(query).unwrap())
+            .into_iter()
+            .map(|at| key(&index, at))
+            .map(|it| (it.0, it.1))
+            .collect();
+        let chunks: Vec<_> = chunks.iter().map(|it| (it.0.to_string(), it.1)).collect();
+        assert_eq!(found, chunks, "{kind:?} {prefix}");
+        // Each page has one event, so nothing has to come along with another.
+        let pages = index
+            .select_events(Some(selector(kind, prefix)), TimeRange::live(START))
+            .unwrap();
+        let found: BTreeSet<String> = listed(&pages)
+            .into_iter()
+            .flat_map(|at| event_places(&index, at, &block.bytes))
+            .map(|it| it.0)
+            .collect();
+        assert_eq!(found, all(events), "{kind:?} {prefix}");
+    }
+    let near = |range| listed(&index.select_events(None, range).unwrap()).len();
+    assert_eq!(near(TimeRange::live(0)), 6);
+    assert_eq!(near(TimeRange::live(START + 5)), 1);
+    assert_eq!(near(TimeRange::closed(START, START + 2).unwrap()), 2);
+    assert_eq!(near(TimeRange::closed(0, START).unwrap()), 0);
+}
+
+/// Cuts a block into its footer's bytes, to change them behind right checksums.
+fn footer_of(block: &[u8]) -> Vec<u8> {
+    let len = Trailer::read(block).unwrap().footer_len as usize;
+    block[block.len() - TRAILER - len..block.len() - TRAILER].to_vec()
+}
+
+fn replaced(bytes: &[u8], old: &[u8], new: &[u8]) -> Vec<u8> {
+    assert_eq!(old.len(), new.len());
+    let places: Vec<usize> = (0..bytes.len())
+        .filter(|at| bytes[*at..].starts_with(old))
+        .collect();
+    assert_eq!(places.len(), 1, "one place to change");
+    let mut bytes = bytes.to_vec();
+    bytes[places[0]..places[0] + new.len()].copy_from_slice(new);
+    bytes
+}
+
+/// A footer whose scopes `metrics_core` wouldn't take doesn't open, whichever list names them.
+#[test]
+fn readers_refuse_what_is_no_scope() {
+    type Push = fn(&mut BlockBuilder);
+    let pushes: [Push; 3] = [
+        |it| {
+            let class = OverflowClass::Exact;
+            it.push_series(gauge_at(scope_or_root("a/12345678"), class, "load"))
+                .unwrap()
+        },
+        |it| {
+            let quality = DataQuality::from_bits(2).unwrap();
+            it.push_quality(scope_or_root("a/12345678"), quality)
+                .unwrap()
+        },
+        |it| it.push_event(event_at(scope("a/12345678"), 1, 1)).unwrap(),
+    ];
+    for (at, push) in pushes.into_iter().enumerate() {
+        let mut builder = BlockBuilder::new(meta(Codec::Raw), 100);
+        push(&mut builder);
+        let block = builder.build().unwrap().seal().unwrap().bytes;
+        let opened = |text: &str| {
+            let footer = replaced(&footer_of(&block), b"a/12345678", text.as_bytes());
+            let block = resealed(&block, &footer);
+            Index::open(&block, block.len() as u64).err()
+        };
+        assert_eq!(opened("a/87654321"), None, "list {at}");
+        for bad in [
+            "x/.metrics",
+            "a/1234567/",
+            "a/1234567\\",
+            "a//2345678",
+            "aaaaaaa/..",
+            "/123456789",
+        ] {
+            assert!(Scope::parse(bad).is_err(), "{bad}");
+            let found = opened(bad);
+            assert_eq!(found, Some(BlockError::Invalid), "{bad} in list {at}");
+        }
+    }
+}
+
+/// An empty text is the root to what overflowed, and nothing to an exact series.
+#[test]
+fn readers_refuse_an_exact_series_of_the_root() {
+    let mut builder = BlockBuilder::new(meta(Codec::Raw), 100);
+    let class = OverflowClass::OverflowDetail;
+    builder.push_series(gauge_at(None, class, "load")).unwrap();
+    let block = builder.build().unwrap().seal().unwrap().bytes;
+    // One header: the scope and the metric have ids 0 and 1, and the class is between them.
+    let header = |class| [1, 0, class, 1, 0, SeriesKind::GaugeInt as u8];
+    let opened = |class| {
+        let footer = replaced(&footer_of(&block), &header(1), &header(class));
+        let block = resealed(&block, &footer);
+        Index::open(&block, block.len() as u64).err()
+    };
+    assert_eq!([opened(1), opened(2)], [None, None]);
+    assert_eq!(opened(0), Some(BlockError::Invalid));
+}
+
+#[test]
+fn no_event_is_without_a_run_or_a_scope() {
+    let built = |run| {
+        let mut builder = BlockBuilder::new(meta(Codec::Raw), 100);
+        builder.push_event(event_at(scope("s"), run, 1)).unwrap();
+        builder.build()
+    };
+    assert_eq!(built(0).err(), Some(BlockError::Invalid));
+    let block = built(1).unwrap().seal().unwrap().bytes;
+    let index = Index::open(&block, block.len() as u64).unwrap();
+    let page = index.stored(0, &block).unwrap();
+    assert!(index.events(0, page).is_ok());
+    // Another run changes one byte, so that is where the run is.
+    let other = built(2).unwrap().seal().unwrap().bytes;
+    let other = Index::open(&other, other.len() as u64)
+        .unwrap()
+        .stored(0, &other)
+        .unwrap()
+        .to_vec();
+    let places: Vec<usize> = (0..page.len())
+        .filter(|at| page[*at] != other[*at])
+        .collect();
+    let [run] = places[..] else {
+        panic!("one byte is the run: {places:?}")
+    };
+    assert_eq!((page[run], other[run]), (1, 2));
+    let mut hostile = page.to_vec();
+    hostile[run] = 0;
+    assert_eq!(index.events(0, &hostile).err(), Some(BlockError::Invalid));
+}
+
+/// A page may name any text between its first and its last scope, but only a scope is taken.
+#[test]
+fn pages_of_events_name_only_scopes() {
+    let mut builder = BlockBuilder::new(meta(Codec::Raw), 100);
+    for (seq, text) in ["a", "c", "d"].into_iter().enumerate() {
+        let mut event = event_at(scope(text), 1, seq as u64);
+        event.kind = "b/".into();
+        builder.push_event(event).unwrap();
+    }
+    let block = builder.build().unwrap().seal().unwrap().bytes;
+    let index = Index::open(&block, block.len() as u64).unwrap();
+    assert_eq!(index.text(1), Some("b/"));
+    let page = index.stored(0, &block).unwrap();
+    assert_eq!(page[..4], [3, 0, 2, 3]);
+    assert!(index.events(0, page).is_ok());
+    let mut hostile = page.to_vec();
+    hostile[2] = 1;
+    assert_eq!(index.events(0, &hostile).err(), Some(BlockError::Invalid));
+}
+
+#[test]
+fn a_block_has_a_closed_range() {
+    assert!(TimeRange::closed(5, 5).is_none());
+    assert!(TimeRange::closed(6, 5).is_none());
+    let live = Meta {
+        range: TimeRange::live(START),
+        ..meta(Codec::Raw)
+    };
+    let mut builder = BlockBuilder::new(live, 100);
+    assert_eq!(builder.build().err(), Some(BlockError::Invalid));
+    builder = BlockBuilder::new(meta(Codec::Raw), 100);
+    let block = builder.build().unwrap().seal().unwrap().bytes;
+    let mut old = block.clone();
+    let len = old.len();
+    old[len - 1] = b'2';
+    assert_eq!(
+        Index::open(&old, len as u64).err(),
+        Some(BlockError::Unsupported),
+        "MB02 had looser scopes and runs"
+    );
+}
+
 /// An hour of cursors with a gap, a rollup's hashes and its resolution.
 #[test]
 fn footers_keep_where_a_block_came_from() {
@@ -1727,7 +2155,7 @@ fn a_page_has_the_bytes_that_the_readme_says() {
     let mut builder = BlockBuilder::new(meta(Codec::Raw), 1);
     builder
         .push_series(Series {
-            scope: "a".into(),
+            scope: scope_or_root("a"),
             class: OverflowClass::Exact,
             metric: "m".into(),
             labels: vec![],

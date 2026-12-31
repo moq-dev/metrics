@@ -295,7 +295,7 @@ struct Flush {
     facts: Facts,
 }
 
-const SCOPES: [&str; 4] = ["a", "a/b", "b", "b-c"];
+const SCOPES: [&str; 5] = ["", "a", "a/b", "b", "b-c"];
 const REGIONS: [&str; 3] = ["eu", "us", "__other__"];
 
 fn label_set(rng: &mut Rng) -> Labels {
@@ -539,6 +539,11 @@ impl History {
     }
 }
 
+/// A scope, or the root for the empty text that a footer has for it.
+fn scope_or_root(text: &str) -> Option<Scope> {
+    (!text.is_empty()).then(|| Scope::parse(text).unwrap())
+}
+
 fn labels(set: &Labels) -> Vec<Label> {
     set.iter()
         .map(|(key, value, is_folded)| Label {
@@ -638,8 +643,7 @@ fn seal(flush: &Flush, page_items: u32) -> Block {
     let mut meta = Meta {
         resolution: Resolution::Raw,
         codec: Codec::Raw,
-        start_ms: flush.start_ms,
-        end_ms: flush.end_ms,
+        range: TimeRange::closed(flush.start_ms, flush.end_ms).unwrap(),
         cursor_spans: vec![],
         import_batch_hashes: vec![],
         replaces: vec![],
@@ -661,8 +665,12 @@ fn seal(flush: &Flush, page_items: u32) -> Block {
         .collect();
     for name in names {
         let series = Series {
-            scope: name.0.clone(),
-            class: OverflowClass::Exact,
+            scope: scope_or_root(&name.0),
+            // The root has only what overflowed.
+            class: match name.0.is_empty() {
+                true => OverflowClass::OverflowDetail,
+                false => OverflowClass::Exact,
+            },
             metric: name.1.clone(),
             labels: labels(&name.2),
             chunk: chunk(facts, name),
@@ -671,7 +679,7 @@ fn seal(flush: &Flush, page_items: u32) -> Block {
     }
     for ((scope, emitter, run, seq), (kind, ts_ms, names, fields)) in &facts.events {
         let event = Event {
-            scope: scope.clone(),
+            scope: Scope::parse(scope).unwrap(),
             kind: kind.clone(),
             ts_ms: *ts_ms,
             emitter: *emitter,
@@ -684,7 +692,7 @@ fn seal(flush: &Flush, page_items: u32) -> Block {
     }
     for (scope, bits) in &facts.qualities {
         builder
-            .push_quality(scope.clone(), DataQuality::from_bits(*bits).unwrap())
+            .push_quality(scope_or_root(scope), DataQuality::from_bits(*bits).unwrap())
             .unwrap();
     }
     builder.build().unwrap().seal().unwrap()
@@ -707,6 +715,8 @@ fn read(block: &[u8], most_samples: usize) -> Facts {
     for number in index.event_page_count()..index.page_count() {
         for chunk in index.chunks(number, &page(&index, number, block)).unwrap() {
             let info = index.chunk_info(at).unwrap();
+            let is_root = index.text(info.scope) == Some("");
+            assert_eq!(info.class != OverflowClass::Exact, is_root);
             let names = (0..info.labels)
                 .map(|it| index.chunk_label(at, it).unwrap())
                 .map(|it| (text(it.key), text(it.value), it.is_folded))
@@ -1320,6 +1330,60 @@ fn the_last_writer_of_a_gauge_wins_until_it_is_rolled_up() {
     );
 }
 
+/// What the root overflowed into is merged and rolled up like any other series, and keeps its quality.
+#[test]
+fn the_root_keeps_what_overflowed() {
+    let mut flushes = [
+        ring(1, 1, 1)
+            .cell("", REQUESTS, 5, count(3))
+            .cell("a", REQUESTS, 5, count(1)),
+        ring(1, 2, 2).cell("", REQUESTS, 9, count(4)),
+    ];
+    flushes[0].facts.qualities.insert(String::new(), 1);
+    flushes[1].facts.qualities.insert(String::new(), 2);
+    let raw = merged(Resolution::Raw, &flushes);
+    assert_eq!(raw.cells[&(name("", REQUESTS), START + 5)], count(3));
+    assert_eq!(raw.cells[&(name("", REQUESTS), START + 9)], count(4));
+    assert_eq!(raw.qualities, BTreeMap::from([(String::new(), 3)]));
+    let minutes = merged(Resolution::OneMinute, &flushes);
+    let last = START + MINUTE - 1;
+    assert_eq!(minutes.cells[&(name("", REQUESTS), last)], count(7));
+    assert_eq!(minutes.cells[&(name("a", REQUESTS), last)], count(1));
+    assert_eq!(minutes.qualities, raw.qualities);
+}
+
+/// A merge of what another block has already reads nothing and writes nothing.
+#[test]
+fn a_merge_with_nothing_new_writes_no_block() {
+    let first = ring(1, 1, 2).cell("a", REQUESTS, 5, count(3));
+    let mut store = Store::default();
+    store.put(seal(&first, 20));
+    let catalog = store.catalog();
+    let minutes = Task {
+        output: Resolution::OneMinute,
+        inputs: vec![0],
+    };
+    let rolled = store.run(&catalog, &minutes).unwrap().unwrap();
+    store.put(rolled);
+    let catalog = store.catalog();
+    let raw = (0..catalog.len())
+        .find(|at| open(store.get(catalog.hash(*at).unwrap())).resolution() == Resolution::Raw)
+        .unwrap();
+    let again = Task {
+        output: Resolution::OneMinute,
+        inputs: vec![raw],
+    };
+    let job = catalog.job(&again).unwrap();
+    let indexes = store
+        .read_by(&catalog, &job)
+        .into_iter()
+        .map(|it| open(it))
+        .collect();
+    let merger = Merger::new(job, indexes, Shape::new(Codec::Raw, 20, 7).unwrap()).unwrap();
+    assert_eq!(merger.wants(), None);
+    assert!(matches!(merger.finish(), Ok(None)));
+}
+
 #[test]
 fn a_sum_that_does_not_fit_marks_its_scope_alone() {
     let flush = |at| {
@@ -1747,15 +1811,15 @@ fn retention_never_lets_a_coarser_tier_go_first() {
         }
     }
     let mut policy = Policy::new(retention(1, 2, 3));
-    assert_eq!(policy.set("a".into(), retention(4, 5, 6)), Ok(()));
     assert_eq!(
-        policy.set("a".into(), retention(4, 5, 6)),
-        Err(CompactError::Invalid)
+        policy.set(Scope::parse("a").unwrap(), retention(4, 5, 6)),
+        Ok(())
     );
     assert_eq!(
-        policy.set("".into(), retention(4, 5, 6)),
+        policy.set(Scope::parse("a").unwrap(), retention(4, 5, 6)),
         Err(CompactError::Invalid)
     );
+    assert!(Scope::parse("").is_err());
 }
 
 const TIERS: [Resolution; 3] = [Resolution::Raw, Resolution::OneMinute, Resolution::OneHour];
@@ -1774,7 +1838,10 @@ fn pruning_follows_the_rules_and_loses_nothing_early() {
         let mut policy = Policy::new(retention(windows[0], windows[1], windows[2]));
         if has_own {
             policy
-                .set("a".into(), retention(own[0], own[1], own[2]))
+                .set(
+                    Scope::parse("a").unwrap(),
+                    retention(own[0], own[1], own[2]),
+                )
                 .unwrap();
         }
         let now = history.now + rng.below(4 * HOUR);
@@ -1901,7 +1968,7 @@ fn the_hours_get_everything_while_finer_tiers_are_pruned() {
             retention(a.min(b), a.max(b), u64::MAX)
         };
         let mut policy = Policy::new(windows());
-        policy.set("a".into(), windows()).unwrap();
+        policy.set(Scope::parse("a").unwrap(), windows()).unwrap();
         let mut sweep = |store: &mut Store, now| {
             let listing = store.listing();
             for at in prune_listed(store.listing(), &policy, now, &BlockSet::new()).unwrap() {

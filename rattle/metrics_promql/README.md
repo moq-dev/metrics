@@ -29,6 +29,11 @@ The parser caps input at 16 KiB, tokens at 2,048, AST nodes at 64, and nesting a
 | Regex and single label matching, `charge`, arithmetic, counter rates, over-time functions, and getters perform no heap operations. | **Proven** by the `("", no_more)` default in [Allows.antt](specs/Allows.antt), which names each function that may allocate or free. |
 | A parsed query has at most 2,048 tokens, 64 nodes, and depth 32. A compiled regex has at most 512 states. | **Proven** by postconditions in `parse.rt` and `regex.rt`. |
 | Each successful charge lowers the work budget, or the regex step budget, by exactly its cost. | **Proven** by postconditions on `charge` and the regex step counter. |
+| A lowered selector retains the caller `Grant` and its authorized scope stays below a prefix grant. | **Proven** by the `contained` postcondition on `lower_selector`, which carries `AuthorizedPlan::authorize`'s `boundary_prefix` contract. |
+| With a prefix grant, `scan_raw_series`, `evaluate_instant`, and `evaluate_range` succeed only if a selector is given and its scope is the prefix or below it. No selector, which means all scopes, needs the root grant. | **Proven** by their `granted` postconditions. |
+| With a prefix grant, every index that `scan_raw_series` returns names a series that has a scope, which is the prefix or below it. It never returns root overflow, which has no scope. | **Proven** by its `confined` postcondition (`specs.Within` for all of `indices`), from the check of each series in `is_visible`. |
+| The scans that instant and range evaluation read their series by are confined in the same way. | **Proven** by the `confined` postcondition on `scans`. That evaluation reads no series but by these indices, and that quality flags tell nothing of others, is by construction and tested, with no postcondition. |
+| `Access::prefix` succeeds only if the path is the grant's prefix or below it, and keeps exactly that grant and that path. | **Proven** by its `granted` postcondition. |
 <!-- /proven -->
 
 These are **tested**, not proven:

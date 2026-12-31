@@ -61,6 +61,30 @@ fn regex_bounds_and_parser_forms_fail_loudly() {
     }
 }
 
+#[test]
+fn parser_rejects_unary_plus_ranges_and_invalid_group_left() {
+    for query in [
+        "+requests[5m]",
+        "rate(+requests[5m])",
+        "up group_left",
+        "up + group_left(zone)",
+        "up / on(job) group_left(__name__) down",
+    ] {
+        assert!(parse(query).is_err(), "accepted invalid query {query}");
+    }
+    assert!(parse("up / ignoring(instance) group_left(zone) down").is_ok());
+}
+
+#[test]
+fn selector_predicate_limit_counts_name_matcher() {
+    let mut query = String::from("{__name__=\"up\"");
+    for index in 0..32 {
+        query.push_str(&format!(",label{index}=\"v\""));
+    }
+    query.push('}');
+    assert!(matches!(parse(&query), Err(QueryError::Limit)));
+}
+
 fn counter_input() -> Input {
     let mut input = Input::new();
     let mut requests = series("tenant/a", false, "requests", 0).unwrap();
@@ -188,6 +212,180 @@ fn classic_quantile_drops_idle_groups_and_missing_inf_without_quality() {
         )
         .unwrap();
     assert_eq!((missing.len(), missing.flags()), (0, 0));
+}
+
+#[test]
+fn classic_quantile_accepts_inf_spellings_and_marks_zero_rank_empty_bucket() {
+    let input = classic_input(&[
+        ("spelled_bucket", "", "1", 0.0),
+        ("spelled_bucket", "", "2", 1.0),
+        ("spelled_bucket", "", "Inf", 1.0),
+    ]);
+    let out = Access::root()
+        .instant(
+            &parse("histogram_quantile(0, spelled_bucket)").unwrap(),
+            &input,
+            0,
+            1,
+        )
+        .unwrap();
+    assert_eq!(out.len(), 0);
+    assert_ne!(out.flags() & 2, 0);
+
+    let input = classic_input(&[
+        ("spelled_bucket", "", "1", 0.0),
+        ("spelled_bucket", "", "2", 1.0),
+        ("spelled_bucket", "", "+inf", 1.0),
+    ]);
+    let out = Access::root()
+        .instant(
+            &parse("histogram_quantile(0.5, spelled_bucket)").unwrap(),
+            &input,
+            0,
+            1,
+        )
+        .unwrap();
+    assert_eq!(out.len(), 1);
+}
+
+#[test]
+fn mixed_sum_is_input_order_independent() {
+    fn run(histogram_first: bool) -> (usize, u8) {
+        let mut input = Input::new();
+        let mut number = series("tenant/a", false, "mixed_number", 0).unwrap();
+        number.gauge(0, 1.0_f64.to_bits()).unwrap();
+        let mut native = series("tenant/a", false, "mixed_histogram", 0).unwrap();
+        native.histogram(0, histogram(1)).unwrap();
+        if histogram_first {
+            input.add(native).unwrap();
+            input.add(number).unwrap();
+        } else {
+            input.add(number).unwrap();
+            input.add(native).unwrap();
+        }
+        let out = Access::root()
+            .instant(
+                &parse("sum({__name__=~\"mixed_.*\"})").unwrap(),
+                &input,
+                0,
+                1,
+            )
+            .unwrap();
+        (out.len(), out.flags())
+    }
+    assert_eq!(run(false), run(true));
+}
+
+#[test]
+fn unary_plus_preserves_names_and_histograms() {
+    let mut input = Input::new();
+    let mut gauge = series("tenant/a", false, "up", 0).unwrap();
+    gauge.gauge(0, 1.0_f64.to_bits()).unwrap();
+    input.add(gauge).unwrap();
+    let out = Access::root()
+        .instant(&parse("+up").unwrap(), &input, 0, 1)
+        .unwrap();
+    assert_eq!(out.label_at(0, "__name__"), Some("up"));
+    assert_eq!(out.number(0), Some(1.0_f64.to_bits()));
+}
+
+#[test]
+fn negative_classic_buckets_are_excluded() {
+    let input = classic_input(&[
+        ("negative_bucket", "", "1", -1.0),
+        ("negative_bucket", "", "2", 5.0),
+        ("negative_bucket", "", "+Inf", 10.0),
+    ]);
+    let out = Access::root()
+        .instant(
+            &parse("histogram_quantile(0.5, negative_bucket)").unwrap(),
+            &input,
+            0,
+            1,
+        )
+        .unwrap();
+    assert_eq!(out.len(), 0);
+    assert_ne!(out.flags() & 2, 0);
+}
+
+#[test]
+fn overflow_and_skipped_histogram_remain_a_usable_empty_result() {
+    let mut input = Input::new();
+    let mut zero = series("tenant/a", false, "zero", 0).unwrap();
+    zero.gauge(0, 0.0_f64.to_bits()).unwrap();
+    input.add(zero).unwrap();
+    let mut histogram_series = series("tenant/a", false, "zero_histogram", 0).unwrap();
+    histogram_series.histogram(0, histogram(1)).unwrap();
+    input.add(histogram_series).unwrap();
+    let out = Access::root()
+        .instant(&parse("1 / {__name__=~\"zero.*\"}").unwrap(), &input, 0, 1)
+        .unwrap();
+    assert_eq!(out.len(), 0);
+    assert_ne!(out.flags() & 2, 0);
+    assert_ne!(out.flags() & TYPE_MISMATCH_SKIPPED, 0);
+}
+
+#[test]
+fn duplicate_kind_mask_rejects_repeated_kinds_per_key() {
+    let mut input = Input::new();
+    for (scope, kind) in [
+        ("tenant/a", 1u8),
+        ("tenant/a", 2),
+        ("tenant/b", 1),
+        ("tenant/b", 2),
+        ("tenant/b", 2),
+    ] {
+        let mut item = series(scope, false, "same", 0).unwrap();
+        if kind == 1 {
+            item.counter(0, 1.0_f64.to_bits(), Some(0)).unwrap();
+        } else {
+            item.gauge(0, 1.0_f64.to_bits()).unwrap();
+        }
+        input.add(item).unwrap();
+    }
+    assert!(matches!(
+        Access::root().instant(&parse("same").unwrap(), &input, 0, 1),
+        Err(QueryError::Invalid)
+    ));
+}
+
+#[test]
+fn count_mixed_kinds_and_sum_overflow_report_quality() {
+    let mut input = Input::new();
+    let mut gauge = series("tenant/a", false, "mixed_count", 0).unwrap();
+    gauge.gauge(0, 1.0_f64.to_bits()).unwrap();
+    input.add(gauge).unwrap();
+    let mut hist = series("tenant/a", false, "mixed_count_hist", 0).unwrap();
+    hist.histogram(0, histogram(1)).unwrap();
+    input.add(hist).unwrap();
+    assert_eq!(
+        Access::root()
+            .instant(
+                &parse("count({__name__=~\"mixed_count.*\"})").unwrap(),
+                &input,
+                0,
+                1,
+            )
+            .unwrap()
+            .number(0),
+        Some(2.0_f64.to_bits())
+    );
+    let mut overflow = Input::new();
+    for name in ["overflow_a", "overflow_b"] {
+        let mut item = series("tenant/a", false, name, 0).unwrap();
+        item.gauge(0, 1e308_f64.to_bits()).unwrap();
+        overflow.add(item).unwrap();
+    }
+    let out = Access::root()
+        .instant(
+            &parse("sum({__name__=~\"overflow_.*\"})").unwrap(),
+            &overflow,
+            0,
+            1,
+        )
+        .unwrap();
+    assert_eq!(out.len(), 0);
+    assert_ne!(out.flags() & 2, 0);
 }
 
 #[test]

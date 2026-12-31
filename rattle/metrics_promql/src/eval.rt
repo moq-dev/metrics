@@ -1,5 +1,7 @@
 //! Authorize and cache the raw leaf scans once. Evaluate the postfix program
 //! over these indices at each step, charging one shared work budget.
+ghost { use Rattle.metrics_core.types as core_types };
+ghost { from Rattle.metrics_query.specs use boundary_prefix };
 use crate::parse::{Expression, Function, Matcher, Node, Selector, own};
 use crate::histogram::{self, failed};
 use crate::index::{self, Index};
@@ -143,7 +145,12 @@ fn pushdown(m: &Matcher) -> Result<Option<PredicateOp>, QueryError> {
     Ok(Some(PredicateOp::Glob(glob)))
 }
 
-pub fn lower_selector(leaf: &Selector, grant: &Grant, scope: &ScopeSelector) -> Result<AuthorizedPlan, QueryError> {
+pub fn lower_selector(leaf: &Selector, grant: &Grant, scope: &ScopeSelector) -> Result<AuthorizedPlan, QueryError>
+    ensures contained {
+        (value : _) (p : _) → result ≡ Ok value → grant.now ≡ core_types.scope-Grant.Prefix p →
+        value.grant ≡ grant.now × boundary_prefix p.text value.plan.scope.prefix.text ≡ true
+    }
+{
     if !grant.allows_selector(scope) { return Err(QueryError::Unauthorized); }
     if leaf.name.is_empty() { return Err(QueryError::Unsupported); }
     let mut predicates: Vec<LabelPredicate> = Vec::new();
@@ -184,9 +191,29 @@ fn labeled(leaf: &Selector, item: &Series, work: &mut usize) -> Result<bool, Que
     Ok(true)
 }
 
-fn authorize(grant: &Grant, scope: Option<&ScopeSelector>) -> Result<(), QueryError> {
+fn authorize(grant: &Grant, scope: Option<&ScopeSelector>) -> Result<(), QueryError>
+    ensures granted {
+        (p : _) → result ≡ Ok tt → grant.now ≡ core_types.scope-Grant.Prefix p →
+        (s : _) × (scope ≡ Some s) × (boundary_prefix p.text s.now.prefix.text ≡ true)
+    }
+{
     let allowed = match scope { Some(s) => grant.allows_selector(s), None => grant.allows_root_overflow() };
     if allowed { Ok(()) } else { Err(QueryError::Unauthorized) }
+}
+
+/// Whether a series, by its scope, is one that the grant covers. Only root covers one without a scope.
+fn is_visible(grant: &Grant, path: &Option<Scope>) -> bool
+    ensures confined {
+        (p : _) → grant.now ≡ core_types.scope-Grant.Prefix p → result ≡ true →
+        (it : _) × (path.now ≡ Some it) × (boundary_prefix p.text it.text ≡ true)
+    }
+    ensures accepts {
+        (p : _) (it : _) → grant.now ≡ core_types.scope-Grant.Prefix p → path.now ≡ Some it →
+        boundary_prefix p.text it.text ≡ true → result ≡ true
+    }
+    ensures root { grant.now ≡ core_types.scope-Grant.Root → result ≡ true }
+{
+    match path { Some(path) => grant.allows(path), None => grant.allows_root_overflow() }
 }
 
 // Overflow may hide series of the queried scopes when it was folded there or in an ancestor.
@@ -209,35 +236,42 @@ pub struct Scan {
 
 /// None means all scopes, including root overflow. Only Grant::Root allows it.
 pub fn scan_raw_series(grant: &Grant, scope: Option<&ScopeSelector>, leaf: &Selector,
-                       series: &[Series], work: &mut usize) -> Result<Scan, QueryError> {
+                       series: &[Series], work: &mut usize) -> Result<Scan, QueryError>
+    ensures granted {
+        (value : _) (p : _) → result ≡ Ok value → grant.now ≡ core_types.scope-Grant.Prefix p →
+        (s : _) × (scope ≡ Some s) × (boundary_prefix p.text s.now.prefix.text ≡ true)
+    }
+    ensures confined {
+        (value : _) (p : _) → result ≡ Ok value → grant.now ≡ core_types.scope-Grant.Prefix p →
+        specs.All (specs.Within p.text series.now) value.indices
+    }
+{
     authorize(grant, scope)?;
-    let plan = match scope {
-        Some(s) if !leaf.name.is_empty() => Some(lower_selector(leaf, grant, s)?),
-        _ => None,
-    };
     if series.len() > MAX_SERIES { return Err(QueryError::Limit); }
     let mut out = Scan { indices: Vec::new(), quality: DataQuality::EXACT, ambiguous: false };
     let mut seen = Index::new();
+    let mut kinds_mask: Vec<u8> = Vec::new();
     for (index, item) in series.iter().enumerate() {
         // Nothing about a series outside the grant may reach the result.
-        let granted = match &item.scope { Some(path) => grant.allows(path), None => grant.allows_root_overflow() };
-        if !granted { continue; }
+        if !is_visible(grant, &item.scope) { continue; }
         charge(work, 1)?;
         let inside = match (scope, &item.scope) {
             (None, _) => true,
-            (Some(s), Some(path)) => match &plan {
-                Some(p) => p.matches_scope(path, item.overflow),
-                None => s.matches_scope(path, item.overflow),
-            },
+            (Some(s), Some(path)) => s.matches_scope(path, item.overflow),
             (Some(_), None) => false,
         };
         if !inside && !item.overflow { continue; }
         if !named(leaf, item, work)? { continue; }
         if inside && labeled(leaf, item, work)? {
             // Once here, so that no step of a range has to look for duplicates.
-            if let Some(same) = seen.insert(item.key(&item.name, work)?, index, work)? {
-                if series.get(same).is_some_and(|it| it.kinds & item.kinds != 0) { return Err(QueryError::Invalid); }
+            let key_row = kinds_mask.len();
+            if let Some(same) = seen.insert(item.key(&item.name, work)?, key_row, work)? {
+                let old = kinds_mask.get_mut(same).ok_or(QueryError::Invalid)?;
+                if *old & item.kinds != 0 { return Err(QueryError::Invalid); }
+                *old |= item.kinds;
                 out.ambiguous = true;
+            } else {
+                kinds_mask.try_push(item.kinds).map_err(|_| QueryError::Allocation)?;
             }
             out.indices.try_push(index).map_err(|_| QueryError::Allocation)?;
         } else if item.overflow && overflow_covers(scope, item.scope.as_ref())? {
@@ -348,6 +382,7 @@ fn merge_cached(left: &mut ExpHistogram, right: &ExpHistogram, work: &mut usize)
     match histogram::merge(left, right, work) {
         Ok(()) => Ok(left.scale().get() >= scale),
         Err(QueryError::Allocation) => Err(QueryError::Allocation),
+        Err(QueryError::Limit) => Err(QueryError::Limit),
         Err(_) => Ok(false),
     }
 }
@@ -623,7 +658,12 @@ fn read(leaf: &Selector, call: Option<Function>, scan: &Scan, series: &[Series],
 }
 
 fn scans(expr: &Expression, grant: &Grant, scope: Option<&ScopeSelector>, series: &[Series],
-         work: &mut usize) -> Result<Vec<Option<Scan>>, QueryError> {
+         work: &mut usize) -> Result<Vec<Option<Scan>>, QueryError>
+    ensures confined {
+        (value : _) (p : _) → result ≡ Ok value → grant.now ≡ core_types.scope-Grant.Prefix p →
+        specs.AllWithin p.text series.now value
+    }
+{
     authorize(grant, scope)?;
     if series.len() > MAX_SERIES { return Err(QueryError::Limit); }
     let mut selected = Vec::new();
@@ -678,7 +718,13 @@ fn instant(expr: &Expression, selected: &[Option<Scan>], series: &[Series],
 }
 
 pub fn evaluate_instant(expr: &Expression, grant: &Grant, scope: Option<&ScopeSelector>, series: &[Series],
-                        at: u64, stale_ms: u64) -> Result<Vector, QueryError> {
+                        at: u64, stale_ms: u64) -> Result<Vector, QueryError>
+    ensures granted {
+        (value : _) (p : _) → result ≡ Ok value → grant.now ≡ core_types.scope-Grant.Prefix p →
+        (s : _) × (scope ≡ Some s) × (boundary_prefix p.text s.now.prefix.text ≡ true)
+    }
+{
+    authorize(grant, scope)?;
     if stale_ms == 0 || stale_ms > MAX_WINDOW_MS { return Err(QueryError::Invalid); }
     let mut work = MAX_WORK;
     let selected = scans(expr, grant, scope, series, &mut work)?;
@@ -741,7 +787,13 @@ fn build_range_cache(expr: &Expression, selected: &[Option<Scan>], series: &[Ser
 
 /// Prometheus query_range includes the last step when aligned.
 pub fn evaluate_range(expr: &Expression, grant: &Grant, scope: Option<&ScopeSelector>, series: &[Series],
-                      start: u64, end: u64, step: u64, stale_ms: u64) -> Result<Vector, QueryError> {
+                      start: u64, end: u64, step: u64, stale_ms: u64) -> Result<Vector, QueryError>
+    ensures granted {
+        (value : _) (p : _) → result ≡ Ok value → grant.now ≡ core_types.scope-Grant.Prefix p →
+        (s : _) × (scope ≡ Some s) × (boundary_prefix p.text s.now.prefix.text ≡ true)
+    }
+{
+    authorize(grant, scope)?;
     if step == 0 || end < start || stale_ms == 0 || stale_ms > MAX_WINDOW_MS { return Err(QueryError::Invalid); }
     if let Some(Node::Leaf(s)) = expr.nodes().last() {
         if s.window.is_some() { return Err(QueryError::TypeMismatch); }
@@ -761,7 +813,7 @@ pub fn evaluate_range(expr: &Expression, grant: &Grant, scope: Option<&ScopeSele
         };
         match row {
             Ok(row) => {
-                usable = usable || !row.samples.is_empty();
+                usable = usable || row.usable || !row.samples.is_empty();
                 out.quality = out.quality.union(row.quality);
                 for sample in row.samples { out.append(sample)?; }
             },

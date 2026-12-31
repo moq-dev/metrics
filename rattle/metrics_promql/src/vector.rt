@@ -97,6 +97,7 @@ impl Sample {
 pub struct Vector {
     pub(crate) samples: Vec<Sample>,
     pub(crate) quality: DataQuality,
+    pub(crate) usable: bool,
     scalar: bool,
 }
 
@@ -105,7 +106,7 @@ impl Vector {
     pub fn quality(&self) -> DataQuality { self.quality }
     pub fn is_scalar(&self) -> bool { self.scalar }
     pub(crate) fn new(scalar: bool) -> Vector {
-        Vector { samples: Vec::new(), quality: DataQuality::EXACT, scalar }
+        Vector { samples: Vec::new(), quality: DataQuality::EXACT, usable: false, scalar }
     }
     pub(crate) fn scalar(n: Finite, at: u64, work: &mut usize) -> Result<Vector, QueryError> {
         let mut v = Vector::new(true);
@@ -130,6 +131,7 @@ impl Vector {
         self.samples.iter().all(|s| self.samples.first().is_some_and(|first| s.name == first.name))
     }
     pub(crate) fn finish_kinds(&mut self, skipped: bool, usable: bool) -> Result<(), QueryError> {
+        self.usable = self.usable || usable;
         if skipped {
             if !usable { return Err(QueryError::TypeMismatch); }
             self.quality = self.quality.union(DataQuality::TYPE_MISMATCH_SKIPPED);
@@ -162,6 +164,7 @@ fn unary(f: Function, n: Finite) -> Result<Value, QueryError> {
         Function::Log10 => MaybeNan::new(f64::log10_nearest(x)),
         Function::Abs => n.get().abs(),
         Function::Negate => -n.get(),
+        Function::Positive => n.get(),
         _ => return Err(QueryError::TypeMismatch),
     })
 }
@@ -215,7 +218,7 @@ fn group_name<'a>(s: &'a Sample, keys: &[String]) -> &'a str {
 }
 
 #[derive(Drop)]
-struct Group { sample: Sample, count: u32 }
+struct Group { sample: Sample, count: u32, invalid: bool, overflow: bool, number: bool, histogram: bool }
 
 #[derive(Drop)]
 struct ClassicBucket { upper: MaybeNan<f64>, infinite: bool, count: Finite }
@@ -224,7 +227,9 @@ struct ClassicBucket { upper: MaybeNan<f64>, infinite: bool, count: Finite }
 struct ClassicGroup { labels: Labels, origin: Origin, buckets: Vec<ClassicBucket>, overflow: bool, at: u64 }
 
 fn classic_bound(text: &str) -> Option<(MaybeNan<f64>, bool)> {
-    if text == "+Inf" { return Some((MaybeNan::new(f64::from_bits(0x7ff0000000000000)), true)); }
+    if matches!(text, "+Inf" | "Inf" | "+inf") {
+        return Some((MaybeNan::new(f64::from_bits(0x7ff0000000000000)), true));
+    }
     let value = text.parse::<f64>().ok()?;
     let finite = Finite::new(MaybeNan::new(value))?;
     Some((finite.get(), false))
@@ -354,6 +359,10 @@ fn classic_quantile(q: Finite, input: Vector, work: &mut usize) -> Result<Vector
             charge(work, 1)?;
             let current = bucket.count.get();
             let previous_value = previous.get();
+            if current < 0.0 || previous_value < 0.0 {
+                group.overflow = true;
+                continue;
+            }
             let difference = (current - previous_value).abs();
             let largest = current.abs().max(previous_value.abs());
             if largest != 0.0 && difference / largest < 1e-12 {
@@ -362,6 +371,10 @@ fn classic_quantile(q: Finite, input: Vector, work: &mut usize) -> Result<Vector
             }
             if current < previous_value { bucket.count = previous; }
             previous = bucket.count;
+        }
+        if group.overflow {
+            out.quality = out.quality.union(DataQuality::OVERFLOW_EXCLUDED);
+            continue;
         }
         if previous.get() == 0.0 { continue; }
         let Some(rank) = Finite::new(q.get() * previous.get()) else {
@@ -396,7 +409,10 @@ fn classic_quantile(q: Finite, input: Vector, work: &mut usize) -> Result<Vector
             continue;
         }
         if at == 0 && group.buckets.first().ok_or(QueryError::Invalid)?.count.get() == 0.0
-            && group.buckets.first().ok_or(QueryError::Invalid)?.upper > 0.0 { continue; }
+            && group.buckets.first().ok_or(QueryError::Invalid)?.upper > 0.0 {
+            if q.get() == 0.0 { out.quality = out.quality.union(DataQuality::OVERFLOW_EXCLUDED); }
+            continue;
+        }
         let Some(value) = classic_interpolate(rank, at, &group.buckets, work)? else {
             out.quality = out.quality.union(DataQuality::OVERFLOW_EXCLUDED);
             continue;
@@ -426,34 +442,53 @@ fn aggregate(f: Function, keys: &[String], input: Vector, work: &mut usize) -> R
         let known = index.insert(key(&s.labels, keys, true, name, None, work)?, groups.len(), work)?;
         if let Some(row) = known {
             let g = groups.get_mut(row).ok_or(QueryError::Invalid)?;
+            let incoming_number = matches!(s.value, Value::Number(_));
+            let incoming_histogram = matches!(s.value, Value::Histogram(_, _));
+            g.number = g.number || incoming_number;
+            g.histogram = g.histogram || incoming_histogram;
+            if f != Function::Count && g.number && g.histogram { g.invalid = true; skipped = true; continue; }
             match (&mut g.sample.value, &s.value) {
                 _ if f == Function::Count => {},
+                _ if g.invalid => {},
                 (Value::Number(a), Value::Number(b)) => {
                     let x = match f {
                         Function::Min => a.get().min(b.get()),
                         Function::Max => a.get().max(b.get()),
                         _ => a.get() + b.get(),
                     };
-                    *a = Finite::new(x).ok_or(QueryError::Overflow)?;
+                    if let Some(value) = Finite::new(x) { *a = value; } else { g.invalid = true; g.overflow = true; }
                 },
                 (Value::Histogram(a, x), Value::Histogram(b, y)) => {
                     // Integer counts over different windows have no exact sum.
                     if *x != *y { return Err(QueryError::Unsupported); }
                     crate::histogram::merge(a, b, work)?;
                 },
-                _ => { skipped = true; continue; },
+                _ => { g.invalid = true; skipped = true; continue; },
             }
             g.count = g.count.checked_add(1).ok_or(QueryError::Limit)?;
         } else {
             let labels = s.labels.project(keys, true)?;
             let name = own(name)?;
+            let number = matches!(s.value, Value::Number(_));
+            let histogram = matches!(s.value, Value::Histogram(_, _));
             let value = if f == Function::Count { Value::Number(one()?) } else { s.value };
             let sample = Sample { labels, name, value, at: s.at, origin: Origin::none() };
-            groups.try_push(Group { sample, count: 1 }).map_err(|_| QueryError::Allocation)?;
+            groups.try_push(Group {
+                sample, count: 1, invalid: false, overflow: false,
+                number, histogram,
+            }).map_err(|_| QueryError::Allocation)?;
         }
     }
-    out.finish_kinds(skipped, !groups.is_empty())?;
+    let mut usable = false;
     for mut group in groups {
+        if group.invalid {
+            usable = true;
+            if group.overflow && !(group.number && group.histogram) {
+                out.quality = out.quality.union(DataQuality::OVERFLOW_EXCLUDED);
+            }
+            continue;
+        }
+        usable = true;
         let n: MaybeNan<f64> = group.count.cast();
         if f == Function::Count { group.sample.value = numeric(n)?; }
         if f == Function::Avg {
@@ -462,6 +497,7 @@ fn aggregate(f: Function, keys: &[String], input: Vector, work: &mut usize) -> R
         }
         out.append(group.sample)?;
     }
+    out.finish_kinds(skipped, usable)?;
     Ok(out)
 }
 
@@ -498,6 +534,7 @@ fn topk(k: u32, keys: &[String], input: Vector, work: &mut usize) -> Result<Vect
 
 pub(crate) fn apply(f: Function, keys: &[String], input: Vector, leaf: Option<&Selector>,
                     at: u64, work: &mut usize) -> Result<Vector, QueryError> {
+    if f == Function::Positive { return Ok(input); }
     let mut out = Vector::new(input.scalar);
     out.quality = input.quality;
     match f {
@@ -540,6 +577,7 @@ pub(crate) fn apply(f: Function, keys: &[String], input: Vector, leaf: Option<&S
 fn set_op(op: Op, m: &Matching, a: Vector, b: Vector, work: &mut usize) -> Result<Vector, QueryError> {
     let mut out = Vector::new(false);
     out.quality = a.quality.union(b.quality);
+    out.usable = a.usable || b.usable;
     let rights = Index::of(&b.samples, m, work)?;
     let lefts = if op == Op::Or { Index::of(&a.samples, m, work)? } else { Index::new() };
     for left in a.samples {
@@ -568,6 +606,7 @@ pub(crate) fn binary(op: Op, m: &Matching, a: Vector, b: Vector, work: &mut usiz
     let mut out = Vector::new(a.scalar && b.scalar);
     out.quality = a.quality.union(b.quality);
     let mut skipped = false;
+    let mut usable = false;
     let joins = !a.scalar && !b.scalar;
     let rights = if joins { Index::of(&b.samples, m, work)? } else { Index::new() };
     let mut used = Vec::new();
@@ -595,6 +634,7 @@ pub(crate) fn binary(op: Op, m: &Matching, a: Vector, b: Vector, work: &mut usiz
         let value = match arithmetic(op, *x, *y, work) {
             Ok(value) => value,
             Err(QueryError::Overflow) => {
+                usable = true;
                 out.quality = out.quality.union(DataQuality::OVERFLOW_EXCLUDED);
                 continue;
             },
@@ -609,6 +649,6 @@ pub(crate) fn binary(op: Op, m: &Matching, a: Vector, b: Vector, work: &mut usiz
     // The result has no names, and `on` drops the scope, so rows can become alike.
     let named = m.keys.iter().any(|k| k.as_str() == "__name__");
     if m.group_left || named || (!joins && !Vector::has_one_name(if a.scalar { &b } else { &a })) { out.distinct(work)?; }
-    out.finish_kinds(skipped, !out.samples.is_empty())?;
+    out.finish_kinds(skipped, usable || !out.samples.is_empty())?;
     Ok(out)
 }

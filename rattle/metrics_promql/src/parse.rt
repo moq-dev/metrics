@@ -42,7 +42,7 @@ pub struct Selector {
 pub enum Function {
     Rate, Increase, Irate, MaxOverTime, AvgOverTime, MinOverTime,
     Sum, Avg, Min, Max, Count, TopK(u32), Quantile(Finite), Absent,
-    Negate, Ln, Log2, Log10, Exp, Abs,
+    Negate, Positive, Ln, Log2, Log10, Exp, Abs,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
@@ -196,9 +196,13 @@ impl<'a> Tokens<'a> {
         let explicit = on || self.eat("ignoring");
         let keys = if explicit { self.labels()? } else { Vec::new() };
         let group_left = self.eat("group_left");
-        if group_left && op.set() { return Err(QueryError::Invalid); }
+        if group_left && (!explicit || op.set()) { return Err(QueryError::Invalid); }
         let include = if group_left && self.peek() == "(" { self.labels()? } else { Vec::new() };
-        for key in &include { if on && keys.contains(key) { return Err(QueryError::Invalid); } }
+        for key in &include {
+            if key == "__name__" || !valid_peer_label_key(key, MAX_NAME_BYTES) || (on && keys.contains(key)) {
+                return Err(QueryError::Invalid);
+            }
+        }
         Ok(Matching { on, keys, group_left, include, explicit })
     }
     fn selector(&mut self, first: &str) -> Result<Selector, QueryError> {
@@ -209,8 +213,10 @@ impl<'a> Tokens<'a> {
         let mut matchers = Vec::new();
         let mut restrictive = false;
         if first == "{" || self.eat("{") {
+            let mut predicate_count = 0usize;
             for _ in 0..MAX_PREDICATES {
                 if self.peek() == "}" { break; }
+                predicate_count = predicate_count.saturating_add(1);
                 let key = self.take()?;
                 if !identifier(key, false) || (key != "__name__" && !valid_peer_label_key(key, MAX_NAME_BYTES)) {
                     return Err(QueryError::Invalid);
@@ -235,7 +241,7 @@ impl<'a> Tokens<'a> {
                 }
                 if !self.eat(",") { break; }
             }
-            if matchers.len() >= MAX_PREDICATES && self.peek() != "}" { return Err(QueryError::Limit); }
+            if predicate_count >= MAX_PREDICATES && self.peek() != "}" { return Err(QueryError::Limit); }
             self.expect("}")?;
         }
         if name.is_empty() && !restrictive { return Err(QueryError::Invalid); }
@@ -282,6 +288,7 @@ fn aggregate(f: Function) -> bool {
 enum Pending {
     Open(Option<Function>, Option<Vec<String>>),
     Negate,
+    Positive,
     Binary(Op, Matching),
 }
 
@@ -364,7 +371,7 @@ impl Parser {
         for _ in 0..MAX_AST_DEPTH {
             let precedence = match self.pending.last() {
                 Some(Pending::Binary(op, _)) => op.precedence(),
-                Some(Pending::Negate) => 5,
+                Some(Pending::Negate | Pending::Positive) => 5,
                 _ => break,
             };
             if let Some(op) = incoming {
@@ -373,6 +380,7 @@ impl Parser {
             match self.pending.pop() {
                 Some(Pending::Binary(op, m)) => self.emit(Node::Binary(op, m))?,
                 Some(Pending::Negate) => self.emit(Node::Call(Function::Negate, Vec::new()))?,
+                Some(Pending::Positive) => self.emit(Node::Call(Function::Positive, Vec::new()))?,
                 _ => return Err(QueryError::Invalid),
             }
         }
@@ -404,7 +412,7 @@ pub fn parse(input: &str) -> Result<Expression, QueryError>
         if operand {
             if token == "(" { parser.defer(Pending::Open(None, None))?; continue; }
             if token == "-" { parser.defer(Pending::Negate)?; continue; }
-            if token == "+" { continue; }
+            if token == "+" { parser.defer(Pending::Positive)?; continue; }
             if tokens.peek() == "(" || tokens.peek() == "by" {
                 parser.defer(call(token, &mut tokens)?)?;
                 continue;

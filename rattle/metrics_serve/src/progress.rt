@@ -1,0 +1,62 @@
+//! How far a stream is: which frame of the store comes next, and what the last group that went out was.
+//!
+//! Every group goes through `note`, and that never lets one through whose time or number isn't above those before it,
+//! whether history, the live tail or a wrong clock asks for it.
+
+ghost { from native.Bool use leb };
+
+use metrics_store::RangeMeta;
+
+/// The place of one group in its track.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct Stamp { pub at_ms: u64, pub sequence: u64 }
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct Progress {
+    /// Every group so far was before this time, in Unix milliseconds.
+    free_ms: u64,
+    /// The number of the next group.
+    sequence: u64,
+    /// The number of the next frame of the store, and the cursor that it has to go on from.
+    next_frame: u64,
+    until: u64,
+}
+
+impl Progress {
+    pub fn new() -> Progress { Progress { free_ms: 0, sequence: 0, next_frame: 0, until: 0 } }
+
+    pub fn sequence(&self) -> u64 { self.sequence }
+
+    /// Whether a frame of the store is the next one: history first, and then each from the cursor that the last went to.
+    /// The cursor never goes back, and no group changes by this.
+    pub fn accept(&mut self, meta: RangeMeta) -> bool
+        ensures cursors { self.old.until ≤ self.new.until }
+        ensures groups { (self.new.free_ms ≡ self.old.free_ms) × (self.new.sequence ≡ self.old.sequence) }
+        ensures stitched { result ≡ true → (self.old.next_frame ≡ 0 → ⊥) → meta.after ≡ self.old.until }
+    {
+        if meta.sequence != self.next_frame || meta.until < self.until { return false; }
+        if self.next_frame > 0 && meta.after != self.until { return false; }
+        let Some(next) = self.next_frame.checked_add(1) else { return false; };
+        self.next_frame = next;
+        self.until = meta.until;
+        true
+    }
+
+    /// The place of a group at a time, or at the first one that is free after it.
+    pub fn stamp(&self, at_ms: u64) -> Stamp
+        ensures { (self.now.free_ms ≤ result.at_ms) × (result.sequence ≡ self.now.sequence) }
+    { Stamp { at_ms: if at_ms < self.free_ms { self.free_ms } else { at_ms }, sequence: self.sequence } }
+
+    /// Takes note that a group goes out. `false` changes nothing: its time or its number isn't the next.
+    pub fn note(&mut self, stamp: Stamp) -> bool
+        ensures grows { result ≡ true → (self.old.free_ms ≤ stamp.at_ms) × (stamp.at_ms < self.new.free_ms) × (stamp.sequence ≡ self.old.sequence) × (self.new.sequence ≡ self.old.sequence + 1) }
+        ensures refuses { result ≡ false → self.new ≡ self.old }
+        ensures cursors { self.new.until ≡ self.old.until }
+    {
+        if stamp.at_ms < self.free_ms || stamp.sequence != self.sequence { return false; }
+        let (Some(free_ms), Some(sequence)) = (stamp.at_ms.checked_add(1), self.sequence.checked_add(1)) else { return false; };
+        self.free_ms = free_ms;
+        self.sequence = sequence;
+        true
+    }
+}

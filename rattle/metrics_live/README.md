@@ -11,9 +11,11 @@
 - `absorb(ring, now)` only takes in the changes. A host that calls it after each batch loses none, however rarely it calls `advance`.
 - `next_due(last)` goes through the views whose step is over, and `frame(id)` writes the next frame of one. If that fails, the same frame can be asked for again. Only `advance` looks for samples that the ring refused, and only for views that are due, so ask for no others.
 
-`LiveConfig` bounds views, groups, points, events, windows and what waits in a tail. A subscription beyond them fails with `Limit`.
+`LiveConfig` bounds views, groups, points of a series and of a view, events, windows and what waits in a tail. A subscription beyond them fails with `Limit`.
 
 Generated Rust and JavaScript use `subscribe_query`, which takes the text of a query and a grant.
+
+The [evaluator](src/evaluator.rt), the [event log](src/log.rt) and the [tally of event counts](src/tally.rt) know nothing of a ring. [`metrics_serve`](../metrics_serve/README.md) feeds them from stored history, so its groups say what a view says.
 
 ## Tails
 
@@ -108,7 +110,7 @@ Sums, counts and merged buckets take values out again in constant time. Extrema,
 | --- | --- |
 | No call panics, overflows, indexes out of bounds or has undefined behavior, for any ring, plan or bytes, and each one ends. | **Proven** by Rattle for the MIR of [the `.rt` sources](src), with `#![never_panics]` and `#![total]` on the whole crate and no `#[partial]`. |
 | Lack of memory never aborts, and only the listed functions can allocate or free. | **Proven**. [Allows.antt](specs/Allows.antt) has `no_more` for everything, and `fallible_allocations` for each function by its name. |
-| A series that a view counts is of a scope under both the grant's prefix and the plan's. | **Proven** as the postconditions `granted` and `selected` of [`route::place_of`](src/route.rt), which decides it for each series. |
+| A series that a view counts is of a scope under both the grant's prefix and the plan's. | **Proven**. [`Evaluator::admit`](src/evaluator.rt) and [`Tally::add`](src/tally.rt), which are the only ways in, require it of each caller, and `standing` and `place_in` in [route.rt](src/route.rt) ensure it. |
 | Views only run plans that were authorized. | By type: `Engine::subscribe` takes an `AuthorizedPlan`, which only `metrics_query` makes. |
 | A view says what a scan of the whole ring says: rows, values, order, quality flags and counts. | **Tested** in [Rust](../../tests/metrics_live.rs) with an evaluator of its own over random queries and traffic: resets, late and early samples, `EndOfSeries`, silence, evicted series, overflow, mixed kinds and a queue that overflows. No theorem says it. |
 | Its values have the same bits as those of a view that is made now. | **Tested** in Rust over the same traffic, and for sums near the limits of binary64. No theorem says it. |

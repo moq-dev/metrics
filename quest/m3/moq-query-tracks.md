@@ -4,7 +4,8 @@
 
 Mount `rattle/metrics_serve` onto `moq-metrics`'s transport-agnostic `Engine` and native event loop so any subscriber holding a MoQ `Subscribe` grant on `<scope>` can subscribe to `<scope>/.metrics/q/<canonical-b64url>` or `<scope>/.metrics/view/<name>` over `Service::Moq`, receiving faster-than-real-time historical backfill transitioning seamlessly onto Tier 1's 1-second live tail — cached and fanned out by `moq-relay` at O(1) server evaluation cost.
 
-Non-goals: sans-IO track addressing, grant containment, or timed group framing (`/quest/m3/moq-query-tracks-core.md`), or browser SDK bindings (`/quest/m4/wasm-sdk.md`).
+Non-goals: browser SDK bindings (`/quest/m4/wasm-sdk.md`) and the Rust client SDK (`/quest/m4/rust-client-sdk.md`), which consume these tracks downstream.
+
 
 ## Plan
 
@@ -15,7 +16,6 @@ Non-goals: sans-IO track addressing, grant containment, or timed group framing (
 
 ## Required
 
-- [Sans-IO MoQ query track router and timed group framing (metrics_serve)](/quest/m3/moq-query-tracks-core.md) - supplies the proven sans-IO track router, grant checks, and timed group framing
 - [Assemble native x86-64 Linux Rattle server binary and HTTP/JSON API](/quest/m3/native-server-and-http.md) - hosts `Service::Moq` query tracks on its transport-agnostic `Engine`
 
 ## Related

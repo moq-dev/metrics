@@ -16,7 +16,8 @@ use crate::events;
 use crate::group::own;
 use crate::order::Order;
 use crate::spec::Spec;
-use crate::view::{IGNORED, Index, NEW, Standing, nearest, next_below, parts, standing};
+use crate::route::{Standing, parts};
+use crate::view::{IGNORED, Index, NEW, nearest, next_below, standing};
 
 #[derive(Drop)]
 pub enum TailValue {
@@ -402,14 +403,13 @@ impl TailView {
     fn admit(&mut self, ring: &HotRing, plan: &AuthorizedPlan, key: SeriesKey) -> Result<Option<u32>, QueryError> {
         let (Some(parts), Some(spec), Some(kind), Some(class)) = (parts(plan), &self.spec, ring.series_kind(key), ring.series_class(key)) else { return Ok(None); };
         self.index.cover(key)?;
-        let Some(standing) = standing(ring, key, plan, &parts, spec)? else { self.index.set(key, IGNORED); return Ok(None); };
+        let Some((series, standing)) = standing(ring, key, plan, &parts, spec)? else { self.index.set(key, IGNORED); return Ok(None); };
         let mut labels = Vec::new();
-        for at in 0..ring.series_label_count(key).unwrap_or(0) {
-            let is_folded = ring.series_label_folded(key, at).unwrap_or(false);
-            let label = TailLabel { key: own(ring.series_label_key(key, at).unwrap_or(""))?, value: own(ring.series_label_value(key, at).unwrap_or(""))?, is_folded };
+        for (name, value) in &series.labels {
+            let label = TailLabel { key: own(name)?, value: own(value.unwrap_or(""))?, is_folded: value.is_none() };
             labels.try_push(label).map_err(|_| QueryError::Allocation)?;
         }
-        let scope = own(ring.series_scope(key).unwrap_or(""))?;
+        let scope = own(series.scope)?;
         let member = Member { key, standing, scope, class, name: own(parts.name)?, labels, kind, waiting: 0, is_gone: false };
         let id = self.members.insert(member).ok_or(QueryError::Allocation)?;
         self.index.set(key, id.saturating_add(2));

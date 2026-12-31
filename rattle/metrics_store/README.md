@@ -77,7 +77,7 @@ A reader gets every sample and event of a range once, whichever tier has it, and
 | `next_frame(id, now)` | History first, and then what came since, about once a second. Nothing if none is due |
 | `unsubscribe(id)` | Ends it |
 
-`config` is the `CompactConfig` that `compact` has. A `RangeFrame` has points and not results: the increases of counters and histograms, gauges, events and event counts, each by its series. The caller evaluates `rate`, `sum` and the like, so for a full first window it has to ask from one window earlier.
+`config` is the `CompactConfig` that `compact` has. A `RangeFrame` has points and not results: the increases of counters and histograms, gauges, events and event counts, each by its series. `series_id` is the same for a series in every frame of a stream. The caller evaluates `rate`, `sum` and the like, so for a full first window it has to ask from one window earlier.
 
 ### Which tier answers
 

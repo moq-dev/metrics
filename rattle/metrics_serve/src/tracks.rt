@@ -1,0 +1,96 @@
+//! The names of query tracks, and what each one asks for.
+//!
+//! A track either says its whole query, or is an alias of the configuration for one that does. Both come to the same plan
+//! by the same way, and nothing is kept of who asked.
+
+ghost { from Rattle.metrics_query.specs use boundary_prefix };
+ghost { use Rattle.metrics_core.types as core_types };
+
+use metrics_core::{Grant, Scope, valid_text};
+use metrics_query::{AuthorizedPlan, QueryError};
+use metrics_query::ast::MAX_TRACK_BYTES;
+use metrics_query::decode::{decode_plan, decode_track};
+use metrics_query::parse::parse;
+
+pub const MAX_PRESETS: usize = 64;
+const MAX_NAME_BYTES: usize = 256;
+pub const QUERY_PATH: &str = "/.metrics/q/";
+pub const VIEW_PATH: &str = "/.metrics/view/";
+
+#[derive(Drop)]
+struct Preset { name: String, canonical: Vec<u8> }
+
+/// What a track asks for, by the grant of the one who subscribed to it.
+#[derive(Drop)]
+pub struct ResolvedTrack { plan: AuthorizedPlan, canonical: Vec<u8> }
+
+impl ResolvedTrack {
+    pub fn plan(&self) -> &AuthorizedPlan { &self.plan }
+    /// The bytes that are the same for each name of a query, and for no other query.
+    pub fn canonical(&self) -> &[u8] { &self.canonical }
+    pub fn into_parts(self) -> (AuthorizedPlan, Vec<u8>)
+        ensures { result.0 ≡ self.plan }
+    { (self.plan, self.canonical) }
+}
+
+/// The tracks of one scope. It only has the aliases of the configuration, so that a query has the same track on every
+/// host and after a restart.
+#[derive(Drop)]
+pub struct TrackRouter { scope: Scope, presets: Vec<Preset> }
+
+fn own(text: &str) -> Result<String, QueryError> {
+    let mut value = String::new();
+    value.try_push_str(text).map_err(|_| QueryError::Allocation)?;
+    Ok(value)
+}
+
+fn is_name(name: &str) -> bool { valid_text(name, MAX_NAME_BYTES) && !name.as_bytes().contains(&b'/') && name != "." && name != ".." }
+
+pub(crate) fn same_bytes(one: &[u8], other: &[u8]) -> bool { one == other }
+
+impl TrackRouter {
+    pub fn new(scope: &str) -> Result<TrackRouter, QueryError> { Ok(TrackRouter { scope: Scope::parse(scope).map_err(QueryError::from_core)?, presets: Vec::new() }) }
+
+    pub fn scope(&self) -> &str { self.scope.as_str() }
+    pub fn preset_count(&self) -> u32 { u32::try_from(self.presets.len()).unwrap_or(u32::MAX) }
+
+    /// Gives a query of this scope a name. The query is `Unauthorized` if it is of any other scope.
+    pub fn add_preset(&mut self, name: &str, query: &str) -> Result<(), QueryError> {
+        if !is_name(name) { return Err(QueryError::Invalid); }
+        if self.presets.len() >= MAX_PRESETS { return Err(QueryError::Limit); }
+        for preset in &self.presets { if preset.name.as_str() == name { return Err(QueryError::NonCanonical); } }
+        let plan = parse(query)?;
+        if plan.scope().prefix() != self.scope.as_str() { return Err(QueryError::Unauthorized); }
+        let preset = Preset { name: own(name)?, canonical: plan.canonical_bytes()? };
+        self.presets.try_push(preset).map_err(|_| QueryError::Allocation)
+    }
+
+    /// Finds what a path asks for, by the grant of this one subscriber. An alias is no way around that. What isn't of this
+    /// scope, has no such name, or is beyond the grant is `Unauthorized`, so that none of them tells which it was.
+    pub fn resolve_for(&self, path: &str, grant: Grant) -> Result<ResolvedTrack, QueryError>
+        ensures granted { (track : _) → result ≡ Ok track → track.plan.grant ≡ grant }
+        ensures contained {
+            (track : _) (p : _) → result ≡ Ok track → grant ≡ core_types.scope-Grant.Prefix p →
+            boundary_prefix p.text track.plan.plan.scope.prefix.text ≡ true
+        }
+    {
+        if path.len() > MAX_TRACK_BYTES { return Err(QueryError::Limit); }
+        let Some(rest) = path.strip_prefix(self.scope.as_str()) else { return Err(QueryError::Unauthorized); };
+        if !grant.allows(&self.scope) { return Err(QueryError::Unauthorized); }
+        let plan = if rest.starts_with(QUERY_PATH) {
+            decode_track(path, &grant)?
+        } else {
+            let Some(name) = rest.strip_prefix(VIEW_PATH) else { return Err(QueryError::Unauthorized); };
+            let Some(preset) = self.preset(name) else { return Err(QueryError::Unauthorized); };
+            decode_plan(&preset.canonical, &grant)?
+        };
+        if plan.scope().prefix() != self.scope.as_str() { return Err(QueryError::Unauthorized); }
+        let canonical = plan.plan().canonical_bytes()?;
+        Ok(ResolvedTrack { plan, canonical })
+    }
+
+    fn preset(&self, name: &str) -> Option<&Preset> {
+        for preset in &self.presets { if preset.name.as_str() == name { return Some(preset); } }
+        None
+    }
+}

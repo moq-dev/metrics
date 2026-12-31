@@ -1,0 +1,39 @@
+//! What the store said is wrong or missing, for as long as that can still show in what a view says.
+
+use metrics_core::DataQuality;
+
+const FLAGS: usize = 5;
+
+#[derive(Copy, Clone, Drop)]
+pub struct Marks {
+    /// The first time that each flag no longer counts, by its bit.
+    until_ms: [u64; FLAGS],
+}
+
+fn flag(index: usize) -> DataQuality {
+    match index {
+        0 => DataQuality::OVERFLOW_FOLDED,
+        1 => DataQuality::OVERFLOW_EXCLUDED,
+        2 => DataQuality::CARDINALITY_SHED,
+        3 => DataQuality::LATE_OR_LAGGED,
+        _ => DataQuality::TYPE_MISMATCH_SKIPPED,
+    }
+}
+
+impl Marks {
+    pub fn new() -> Marks { Marks { until_ms: [0; FLAGS] } }
+
+    /// Holds all that a quality says until a time.
+    pub fn hold(&mut self, quality: DataQuality, until_ms: u64) {
+        for index in 0..FLAGS {
+            if !quality.contains(flag(index)) { continue; }
+            if let Some(until) = self.until_ms.get_mut(index) { *until = (*until).max(until_ms); }
+        }
+    }
+
+    pub fn at(&self, now_ms: u64) -> DataQuality {
+        let mut quality = DataQuality::EXACT;
+        for index in 0..FLAGS { if self.until_ms.get(index).map_or(false, |until| *until > now_ms) { quality = quality.union(flag(index)); } }
+        quality
+    }
+}

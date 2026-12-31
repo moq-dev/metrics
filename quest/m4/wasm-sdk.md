@@ -21,9 +21,6 @@ Non-goals: hand-maintained TypeScript reimplementations of codecs, histograms, o
 Decided 2026-12-28 (afk, `/quest-afk` anti-misuse contract):
 - ✅ Preserve scoped `DataQuality` in decoded frames and use typed bounded client APIs. Emitter handles carry per-destination typestate so invalid publish destinations fail before transport.
 
-## Required
-
-- [Sans-IO MoQ query track router and timed group framing (metrics_serve)](/quest/m3/moq-query-tracks-core.md) - supplies the canonical timed-group wire framing and track-name contract
 
 ## Related
 

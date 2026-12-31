@@ -225,13 +225,13 @@ impl Readers {
         let Some(Some(stream)) = streams.get_mut(id.index as usize) else { return Err(QueryError::Invalid); };
         if stream.generation != id.generation { return Err(QueryError::Invalid); }
         let Some(reader) = stream.reader.take() else { return Err(QueryError::Invalid); };
-        let (Gathering { series, events, quality, seen, last_ms }, resolution) = reader.finish()?;
+        let (Gathering { series, ids, events, quality, seen, last_ms }, resolution) = reader.finish()?;
         for hash in std::mem::replace(&mut stream.leased, Vec::new()) { leases.release(hash); }
         stream.delivered = remembered(&seen, now_ms.saturating_sub(window_ms))?;
         stream.kept = stream.delivered.len();
         if let Some(last_ms) = last_ms { stream.handoff_ms = stream.handoff_ms.max(last_ms.saturating_add(1)); }
         let meta = RangeMeta { sequence: 0, resolution, handoff_ms: stream.handoff_ms, after: 0, until: stream.until };
-        Ok(RangeFrame::new(meta, series, events, quality))
+        Ok(RangeFrame::new(meta, series, ids, events, quality))
     }
 
     /// The next frame of a reader that follows, or nothing if its step isn't over or nothing came. An error loses nothing:
@@ -259,7 +259,7 @@ impl Stream {
         let Some(tail) = &self.waiting else { return Err(QueryError::Invalid); };
         let mut gather = Gather::new();
         gather.take_tail(ask, tail, self.from_ms, &self.delivered)?;
-        let Gathering { series, events, quality, seen, last_ms } = gather.finish()?;
+        let Gathering { series, ids, events, quality, seen, last_ms } = gather.finish()?;
         if series.is_empty() && events.is_empty() && quality.is_empty() { return Ok(None); }
         if self.delivered.len() > self.kept.saturating_mul(2).saturating_add(1024) {
             self.delivered = remembered(self.delivered.items(), since_ms)?;
@@ -273,6 +273,6 @@ impl Stream {
         if let Some(last_ms) = last_ms { self.handoff_ms = self.handoff_ms.max(last_ms.saturating_add(1)); }
         let meta = RangeMeta { sequence, resolution: Resolution::Raw, handoff_ms: self.handoff_ms, after: self.until, until: tail.meta().until };
         self.until = meta.until;
-        Ok(Some(RangeFrame::new(meta, series, events, quality)))
+        Ok(Some(RangeFrame::new(meta, series, ids, events, quality)))
     }
 }

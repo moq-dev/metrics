@@ -29,7 +29,6 @@ Non-goals: altering the `metrics_ring` slab architecture or adding new `metrics_
 
 ## Related
 
-- [Sans-IO MoQ query track router and timed group framing (metrics_serve)](/quest/m3/moq-query-tracks-core.md) - wraps `metrics_live` frames onto timed MoQ tracks
 - [Assemble native x86-64 Linux Rattle server binary and HTTP/JSON API](/quest/m3/native-server-and-http.md) - hosts `metrics_ring` and `metrics_live`
 - [Deterministic crash, clock-jump, and HA simulation harness (tests/sim)](/quest/m2/deterministic-crash-and-ha-simulator.md) - exercises ring seeding, eviction, and live handoff under faults
 

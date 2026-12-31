@@ -5,6 +5,7 @@ use metrics_query::{OrderBy, QueryError, TopKSpec};
 use metrics_ring::seed::SeededState;
 use crate::arena::Arena;
 use crate::fold::Fold;
+use crate::frame::{FrameKind, Layout, Mask, Meta, Writer};
 use crate::order::Order;
 use crate::spec::{order_of, Spec};
 
@@ -93,6 +94,11 @@ pub struct Changes {
     pub changed: Vec<u32>,
     pub removed: Vec<u32>,
     pub is_keyframe: bool,
+}
+
+impl Changes {
+    /// Whether the reader has all of it already.
+    pub fn is_empty(&self) -> bool { self.named.is_empty() && self.changed.is_empty() && self.removed.is_empty() }
 }
 
 #[derive(Drop)]
@@ -321,3 +327,46 @@ impl Table {
         self.dirty.truncate(kept);
     }
 }
+
+/// The rows that changed, with the names of those that are new to the reader.
+pub fn write_groups(table: &Table, changes: &Changes, columns: usize, meta: &Meta) -> Result<Vec<u8>, QueryError> {
+    let mut text = 0usize;
+    for id in &changes.named {
+        let Some(group) = table.get(*id) else { return Err(QueryError::Invalid); };
+        for value in &group.name.values { if let GroupValue::Exact(value) = value { text = text.saturating_add(value.len()); } }
+    }
+    let rows = changes.named.len().saturating_add(changes.changed.len());
+    let strings = changes.named.len().saturating_mul(columns);
+    let layout = Layout::new(FrameKind::Groups, rows, changes.named.len(), columns, changes.removed.len(), strings, text).ok_or(QueryError::Limit)?;
+    let mut writer = Writer::new(meta, &layout)?;
+    let lists = [&changes.named, &changes.changed];
+    for list in lists {
+        for id in list { writer.number(match row(table, *id)? { Value(Some(value)) => value.bits(), Value(None) => 0 })?; }
+    }
+    for list in lists { for id in list { writer.count(*id)?; } }
+    for id in &changes.removed { writer.count(*id)?; }
+    let mut end = 0usize;
+    for id in &changes.named {
+        let Some(group) = table.get(*id) else { return Err(QueryError::Invalid); };
+        for value in &group.name.values {
+            if let GroupValue::Exact(value) = value { end = end.saturating_add(value.len()); }
+            writer.size(end)?;
+        }
+    }
+    writer.align()?;
+    let mut mask = Mask::new();
+    for list in lists { for id in list { mask.push(&mut writer, row(table, *id)?.0.is_some())?; } }
+    mask.finish(&mut writer)?;
+    for id in &changes.named {
+        let Some(group) = table.get(*id) else { return Err(QueryError::Invalid); };
+        for value in &group.name.values { mask.push(&mut writer, matches!(value, GroupValue::Folded))?; }
+    }
+    mask.finish(&mut writer)?;
+    for id in &changes.named {
+        let Some(group) = table.get(*id) else { return Err(QueryError::Invalid); };
+        for value in &group.name.values { if let GroupValue::Exact(value) = value { writer.text(value)?; } }
+    }
+    writer.finish(&layout)
+}
+
+fn row(table: &Table, id: u32) -> Result<Value, QueryError> { table.get(id).and_then(|group| group.now).ok_or(QueryError::Invalid) }

@@ -1,0 +1,279 @@
+//! What a metric plan says of its series: their points in, and the rows of its groups out.
+//!
+//! It knows neither a ring nor a store. `MetricView` feeds it from the changes of a ring, and `metrics_serve` from the
+//! frames of a store, so both say the same of the same points.
+
+ghost { from Rattle.metrics_query.specs use boundary_prefix };
+ghost { use Rattle.metrics_core.types as core_types };
+
+use metrics_core::DataQuality;
+use metrics_query::{AggregateOp, AuthorizedPlan, QueryError, QueryKind};
+use metrics_ring::StreamKind;
+use metrics_ring::seed::SeededState;
+use metrics_ring::series::PointValue;
+use metrics_sketch::ExpHistogram;
+use crate::arena::Arena;
+use crate::fold::bare;
+use crate::frame::{FrameKind, Meta};
+use crate::group::{Changes, Table, write_groups};
+use crate::limits::LiveConfig;
+use crate::member::{Context, Entry, Member, Role};
+use crate::route::{self, Named, Parts, Standing};
+use crate::spec::{Amount, Combine, Spec};
+use crate::wheel::Wheel;
+
+#[derive(Drop)]
+pub struct Evaluator {
+    spec: Spec,
+    table: Table,
+    members: Arena<Member>,
+    histograms: Arena<ExpHistogram>,
+    wheel: Wheel,
+    now_ms: u64,
+    max_points_per_series: usize,
+    /// Points of all series, and how many there may be.
+    points: u64,
+    max_points: u64,
+    /// Series whose kind fits the plan, and those whose kind doesn't.
+    usable: u32,
+    mismatched: u32,
+    /// Overflow series that count, or that may have what the plan asks for, and had a sample lately.
+    overflowing: u32,
+    excluded: u32,
+    /// Series in the group of all that had no room for their own.
+    folded: u32,
+    /// A point that would still matter until then isn't here.
+    missed_until_ms: u64,
+}
+
+impl Evaluator {
+    pub fn new(plan: &AuthorizedPlan, seeds: &SeededState, config: &LiveConfig, now_ms: u64) -> Result<Evaluator, QueryError> {
+        let QueryKind::Metrics { rate, aggregate, topk, .. } = plan.kind() else { return Err(QueryError::Unsupported); };
+        let spec = Spec::new(*rate, aggregate, plan.window().staleness_ms);
+        if spec.horizon_ms() > config.max_window_ms { return Err(QueryError::Limit); }
+        Ok(Evaluator {
+            spec, table: Table::new(seeds, *topk, config.max_groups), members: Arena::new(), histograms: Arena::new(),
+            wheel: Wheel::new(now_ms, spec.horizon_ms()).ok_or(QueryError::Allocation)?, now_ms, max_points_per_series: config.max_points_per_series as usize,
+            points: 0, max_points: config.max_points_per_view as u64, usable: 0, mismatched: 0, overflowing: 0, excluded: 0, folded: 0, missed_until_ms: 0,
+        })
+    }
+
+    pub fn spec(&self) -> &Spec { &self.spec }
+    pub fn now_ms(&self) -> u64 { self.now_ms }
+    /// Every series has a number below this.
+    pub fn bound(&self) -> u32 { self.members.bound() }
+    pub fn series_count(&self) -> u32 { self.members.len() }
+    pub fn group_count(&self) -> u32 { self.table.len() }
+
+    /// Makes a group for the name of one that a series has in an evaluator that this one takes the place of.
+    pub fn keep(&mut self, seeds: &SeededState, old: &Evaluator, id: u32) -> Result<(), QueryError> {
+        let Some(member) = old.members.get(id) else { return Ok(()); };
+        let Role::Counted(group) = member.role else { return Ok(()); };
+        self.table.keep(seeds, &old.table, group)
+    }
+
+    /// Takes in a series that the plan is about, and gives the number that its points come with. Only one that the grant and
+    /// the selector cover may be counted, and the caller has to show that.
+    pub fn admit(&mut self, seeds: &SeededState, plan: &AuthorizedPlan, parts: &Parts<'_>, series: &Named<'_>, kind: StreamKind, standing: Standing) -> Result<u32, QueryError>
+    requires {
+        (standing ≡ types.route-Standing.Counted → boundary_prefix plan.now.plan.scope.prefix.text series.now.scope.now ≡ true)
+        × ((p : _) → plan.now.grant ≡ core_types.scope-Grant.Prefix p → standing ≡ types.route-Standing.Counted → boundary_prefix p.text series.now.scope.now ≡ true)
+    }
+    {
+        let mut given_up = None;
+        let role = match standing {
+            Standing::Mismatched => Role::Mismatched,
+            Standing::Excluded => Role::Excluded,
+            Standing::Counted => {
+                let (group, tag) = self.table.join(seeds, route::name_of(series, plan, parts.keys)?)?;
+                given_up = tag;
+                if tag.is_some() { self.folded = self.folded.saturating_add(1); }
+                Role::Counted(group)
+            }
+        };
+        let distinct = match parts.aggregate { AggregateOp::CountDistinct { label } => route::distinct_of(series, label.as_str())?, _ => None };
+        let id = self.members.insert(Member::new(role, series.is_overflow(), !kind.is_histogram(), distinct, given_up)).ok_or(QueryError::Allocation)?;
+        if !self.wheel.cover(self.members.bound()) { return Err(QueryError::Allocation); }
+        match role {
+            Role::Counted(_) => self.usable = self.usable.saturating_add(1),
+            Role::Mismatched => self.mismatched = self.mismatched.saturating_add(1),
+            Role::Excluded => (),
+        }
+        Ok(id)
+    }
+
+    /// Lets go of a series and of all that it counts for.
+    pub fn evict(&mut self, id: u32) -> Result<(), QueryError> {
+        self.wheel.clear(id);
+        let Some(mut member) = self.members.remove(id) else { return Ok(()); };
+        self.points = self.points.saturating_sub(member.len() as u64);
+        let was_active = member.is_active;
+        match member.role {
+            Role::Counted(group) => {
+                self.usable = self.usable.saturating_sub(1);
+                if was_active && member.is_overflow { self.overflowing = self.overflowing.saturating_sub(1); }
+                let Some(fold) = self.table.fold_mut(group) else { return Ok(()); };
+                let mut context = Context { spec: &self.spec, histograms: &mut self.histograms, now_ms: self.now_ms };
+                member.clear(&mut context, fold)?;
+                self.table.part(group, member.given_up);
+                if member.given_up.is_some() { self.folded = self.folded.saturating_sub(1); }
+            }
+            Role::Excluded => if was_active { self.excluded = self.excluded.saturating_sub(1); },
+            Role::Mismatched => self.mismatched = self.mismatched.saturating_sub(1),
+        }
+        Ok(())
+    }
+
+    /// Whether a series can be let go of without any effect on what comes.
+    pub fn is_spent(&self, id: u32) -> bool { self.members.get(id).map_or(false, |member| member.is_spent(self.spec.horizon_ms(), self.now_ms)) }
+
+    /// A sample of this time and maybe others before it are lost. An evaluator that had them still has them.
+    pub fn take_evicted(&mut self, id: u32, evicted_ms: u64) -> Result<(), QueryError> {
+        let Some(member) = self.members.get_mut(id) else { return Ok(()); };
+        if evicted_ms <= self.now_ms || member.role == Role::Excluded { member.see(evicted_ms); }
+        if matches!(member.role, Role::Counted(_)) && member.misses(&self.spec, evicted_ms, self.now_ms) { self.miss(evicted_ms); }
+        self.settle(id)
+    }
+
+    /// It is known that there was a sample at a time that is over, so that only lacks in its value. Without a later one,
+    /// nothing tells until when the series is there.
+    fn miss(&mut self, timestamp_ms: u64) {
+        let span_ms = if timestamp_ms > self.now_ms { self.spec.horizon_ms() } else { self.spec.span_ms() };
+        self.missed_until_ms = self.missed_until_ms.max(timestamp_ms.saturating_add(span_ms));
+    }
+
+    /// A sample of this time isn't here, and nothing of it is known.
+    pub fn miss_all(&mut self, timestamp_ms: u64) { self.missed_until_ms = self.missed_until_ms.max(timestamp_ms.saturating_add(self.spec.horizon_ms())); }
+
+    /// What a point adds. Nothing for a histogram that is no longer there.
+    fn amount(&mut self, timestamp_ms: u64, value: PointValue, histogram: Option<&ExpHistogram>) -> Result<Option<Amount>, QueryError> {
+        if let Some(amount) = self.spec.amount(value) { return Ok(Some(amount)); }
+        let Some(histogram) = histogram else { self.miss_all(timestamp_ms); return Ok(None); };
+        if let Some(amount) = self.spec.histogram_amount(histogram) { return Ok(Some(amount)); }
+        let Some(copy) = bare(histogram)? else { self.miss_all(timestamp_ms); return Ok(None); };
+        Ok(Some(Amount::Buckets(self.histograms.insert(copy).ok_or(QueryError::Allocation)?)))
+    }
+
+    /// Takes a point of a series. `cursor` is what `join` finds it by. After an error the evaluator has to be made anew.
+    pub fn take(&mut self, id: u32, timestamp_ms: u64, cursor: u64, value: PointValue, histogram: Option<&ExpHistogram>) -> Result<(), QueryError> {
+        let group = match self.members.get(id) { Some(member) => member.role, None => return Ok(()) };
+        let Role::Counted(group) = group else {
+            if let Some(member) = self.members.get_mut(id) { member.see(timestamp_ms); }
+            return self.settle(id);
+        };
+        if self.points >= self.max_points && value != PointValue::EndOfSeries { self.miss_all(timestamp_ms); return Ok(()); }
+        let Some(amount) = self.amount(timestamp_ms, value, histogram)? else { return Ok(()); };
+        let entry = Entry { timestamp_ms, cursor, amount };
+        let (Some(member), Some(fold)) = (self.members.get_mut(id), self.table.fold_mut(group)) else { return Ok(()); };
+        let mut context = Context { spec: &self.spec, histograms: &mut self.histograms, now_ms: self.now_ms };
+        let before = member.len() as u64;
+        let missed = member.insert(&mut context, fold, entry, self.max_points_per_series)?;
+        self.points = self.points.saturating_sub(before).saturating_add(member.len() as u64);
+        if let Some(missed_ms) = missed { self.miss(missed_ms); }
+        self.settle(id)
+    }
+
+    /// Adds to a point that is here. The buckets of a histogram are those of the whole point.
+    pub fn join(&mut self, id: u32, timestamp_ms: u64, cursor: u64, value: PointValue, histogram: Option<&ExpHistogram>) -> Result<(), QueryError> {
+        let group = match self.members.get(id) { Some(member) => member.role, None => return Ok(()) };
+        // The point keeps the time that it came with, whatever the time of the sample that joins it.
+        let Role::Counted(group) = group else { return Ok(()); };
+        // The ring gives what was added to a counter, but the buckets of the whole point.
+        let Some(amount) = self.amount(timestamp_ms, value, histogram)? else { return Ok(()); };
+        let (Some(member), Some(fold)) = (self.members.get_mut(id), self.table.fold_mut(group)) else { return Ok(()); };
+        let mut context = Context { spec: &self.spec, histograms: &mut self.histograms, now_ms: self.now_ms };
+        member.join(&mut context, fold, cursor, amount, matches!(value, PointValue::Histogram))?;
+        self.settle(id)
+    }
+
+    /// Brings one series to the current time, and says when it is due next.
+    fn settle(&mut self, id: u32) -> Result<(), QueryError> {
+        let Some(member) = self.members.get_mut(id) else { return Ok(()); };
+        let was_active = member.is_active;
+        let due = match member.role {
+            Role::Counted(group) => {
+                let Some(fold) = self.table.fold_mut(group) else { return Ok(()); };
+                let mut context = Context { spec: &self.spec, histograms: &mut self.histograms, now_ms: self.now_ms };
+                let before = member.len() as u64;
+                member.settle(&mut context, fold)?;
+                self.points = self.points.saturating_sub(before).saturating_add(member.len() as u64);
+                self.table.mark(group);
+                member.due_ms(&self.spec)
+            }
+            Role::Excluded => {
+                let until = member.seen_until(self.spec.horizon_ms()).filter(|until| *until > self.now_ms);
+                member.is_active = until.is_some();
+                until
+            }
+            Role::Mismatched => None,
+        };
+        if member.is_active != was_active {
+            let count = if member.role == Role::Excluded { &mut self.excluded } else if member.is_overflow { &mut self.overflowing } else { return self.plan_due(id, due); };
+            *count = if was_active { count.saturating_sub(1) } else { count.saturating_add(1) };
+        }
+        self.plan_due(id, due)
+    }
+
+    fn plan_due(&mut self, id: u32, due: Option<u64>) -> Result<(), QueryError> {
+        match due { Some(due) => self.wheel.set(id, due), None => self.wheel.clear(id) }
+        Ok(())
+    }
+
+    /// Sets the time for the points that come next. `advance` has to follow them.
+    pub fn start(&mut self, now_ms: u64) { self.now_ms = self.now_ms.max(now_ms); }
+
+    /// Looks at the series that are due, and no others.
+    pub fn advance(&mut self) -> Result<(), QueryError> {
+        self.wheel.start(self.now_ms);
+        for _ in 0..=self.members.len() {
+            let Some(id) = self.wheel.next_due(self.now_ms) else { break; };
+            self.settle(id)?;
+        }
+        Ok(())
+    }
+
+    /// Without another point, nothing changes before this time.
+    pub fn idle_until(&self) -> u64 {
+        let due = self.wheel.idle_until();
+        if self.missed_until_ms > self.now_ms { due.min(self.missed_until_ms) } else { due }
+    }
+
+    /// Merges the histograms of groups again whose buckets are lost or coarser than theirs, before a frame has them. If
+    /// it takes a try to know whether they are, only keyframes do it. After an error the evaluator has to be made anew.
+    pub fn merge_again(&mut self, is_keyframe: bool) -> Result<(), QueryError> {
+        if !matches!(self.spec.combine, Combine::Quantile(_)) || !self.table.forget_buckets(is_keyframe) { return Ok(()); }
+        for id in 0..self.members.bound() {
+            let Some(member) = self.members.get(id) else { continue; };
+            let Role::Counted(group) = member.role else { continue; };
+            let Some(fold) = self.table.merging_fold(group) else { continue; };
+            member.merge_again(&self.histograms, fold)?;
+        }
+        self.table.settle_buckets();
+        Ok(())
+    }
+
+    pub fn quality(&self) -> DataQuality {
+        let mut quality = DataQuality::EXACT;
+        if self.overflowing > 0 || self.folded > 0 { quality = quality.union(DataQuality::OVERFLOW_FOLDED); }
+        if self.excluded > 0 { quality = quality.union(DataQuality::OVERFLOW_EXCLUDED); }
+        if self.missed_until_ms > self.now_ms { quality = quality.union(DataQuality::CARDINALITY_SHED); }
+        if self.mismatched > 0 { quality = quality.union(DataQuality::TYPE_MISMATCH_SKIPPED); }
+        quality
+    }
+
+    /// Whether there are series, but the plan has no meaning for any of them.
+    pub fn is_mismatched(&self) -> bool { self.usable == 0 && self.mismatched > 0 }
+
+    /// What the reader has to be told. `commit` takes note that they were, so until then the same can be asked for again.
+    pub fn changes(&mut self, is_keyframe: bool) -> Result<(Changes, Vec<u32>), QueryError> { self.table.changes(&self.spec, is_keyframe) }
+
+    pub fn write(&self, changes: &Changes, columns: usize, sequence: u64, timestamp_ms: u64, quality: DataQuality) -> Result<Vec<u8>, QueryError> {
+        let meta = Meta {
+            kind: FrameKind::Groups, is_keyframe: changes.is_keyframe, quality, sequence, timestamp_ms,
+            mismatched: self.mismatched, folded: self.folded, excluded: self.excluded,
+        };
+        write_groups(&self.table, changes, columns, &meta)
+    }
+
+    pub fn commit(&mut self, changes: &Changes, first: Vec<u32>) { self.table.commit(changes, first); }
+}

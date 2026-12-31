@@ -37,6 +37,7 @@ test-crate crate test_base mode="":
         metrics_ring) others=(metrics_otlp) ;;
         metrics_promql) others=(metrics_otlp metrics_ring) ;;
         metrics_store) others=(metrics_wire metrics_block) ;;
+        metrics_serve) others=(metrics_live) ;;
         *) others=() ;;
     esac
     extra_externs=()

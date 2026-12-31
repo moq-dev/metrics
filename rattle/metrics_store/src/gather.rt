@@ -95,6 +95,8 @@ pub(crate) struct Gather {
 #[derive(Drop)]
 pub(crate) struct Gathering {
     pub(crate) series: Vec<Series>,
+    /// The digest of each series' name and kind.
+    pub(crate) ids: Vec<BlockHash>,
     pub(crate) events: Vec<Event>,
     pub(crate) quality: Vec<(String, DataQuality)>,
     pub(crate) seen: Vec<(BlockHash, u64)>,
@@ -264,7 +266,8 @@ impl Gather {
     pub(crate) fn finish(self) -> Result<Gathering, QueryError> {
         let Gather { series: all, events, seen, mut marks, last_ms, .. } = self;
         let mut series = Vec::new();
-        for (_, one) in all.into_items() {
+        let mut ids = Vec::new();
+        for (series_id, one) in all.into_items() {
             let Gathered { scope, class, metric, labels, samples } = one;
             let (chunk, fits) = samples.chunk(None).map_err(of_compact)?;
             if !fits {
@@ -275,10 +278,11 @@ impl Gather {
             }
             let Some(chunk) = chunk else { continue; };
             series.try_push(Series { scope, class, metric, labels, chunk }).map_err(|_| QueryError::Allocation)?;
+            ids.try_push(series_id).map_err(|_| QueryError::Allocation)?;
         }
         let mut quality = Vec::new();
         for (_, mark) in marks.into_items() { quality.try_push(mark).map_err(|_| QueryError::Allocation)?; }
-        Ok(Gathering { series, events: in_time_order(events)?, quality, seen: seen.into_items(), last_ms })
+        Ok(Gathering { series, ids, events: in_time_order(events)?, quality, seen: seen.into_items(), last_ms })
     }
 }
 

@@ -1,0 +1,145 @@
+//! The streams that someone watches. All who watch the same live plan share one, whatever name they found it by, and one
+//! that nobody watches any more goes after a while.
+
+use metrics_core::{HashSeed, SeededState, TimeRange};
+use metrics_query::QueryError;
+use metrics_store::RangeFrame;
+use crate::config::ServeConfig;
+use crate::stream::QueryStream;
+use crate::tracks::{ResolvedTrack, same_bytes};
+
+/// It finds nothing once its view is gone.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct ViewId { index: u32, generation: u32 }
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct Subscription {
+    pub view: ViewId,
+    /// Whether the host has to open a reader of the store for it.
+    pub is_new: bool,
+}
+
+#[derive(Drop)]
+struct Shared {
+    generation: u32,
+    key: u64,
+    canonical: Vec<u8>,
+    subscribers: u32,
+    /// Since when nobody watches.
+    idle_ms: u64,
+    stream: QueryStream,
+}
+
+#[derive(Drop)]
+pub struct Views { config: ServeConfig, seed: HashSeed, seeds: SeededState, views: Vec<Option<Shared>>, generation: u32 }
+
+impl Views {
+    /// The caller draws the seed at random.
+    pub fn new(config: ServeConfig, seed: HashSeed) -> Result<Views, QueryError> {
+        config.check()?;
+        Ok(Views { config, seed, seeds: SeededState::new(seed), views: Vec::new(), generation: 0 })
+    }
+
+    pub fn view_count(&self) -> u32 {
+        let mut count = 0u32;
+        for view in &self.views { if view.is_some() { count = count.saturating_add(1); } }
+        count
+    }
+
+    /// The key of a query among the views: SipHash-1-3 by the seed. All names of a query have the same one.
+    pub fn key_of(&self, canonical: &[u8]) -> u64 { self.seeds.bytes(canonical) }
+
+    fn free(&mut self) -> Result<usize, QueryError> {
+        for (at, view) in self.views.iter().enumerate() { if view.is_none() { return Ok(at); } }
+        if self.views.len() >= self.config.live.max_views as usize { return Err(QueryError::Limit); }
+        self.views.try_push(None).map_err(|_| QueryError::Allocation)?;
+        Ok(self.views.len().saturating_sub(1))
+    }
+
+    /// Adds one who watches a track that was resolved by their own grant. A live range goes on where the shared view is,
+    /// whatever its start, so whoever needs more history asks for that as a closed range. Equal ones share a view until it
+    /// has its first group.
+    pub fn subscribe(&mut self, track: ResolvedTrack, range: TimeRange) -> Result<Subscription, QueryError> {
+        let (plan, canonical) = track.into_parts();
+        let key = self.key_of(&canonical);
+        for (at, place) in self.views.iter_mut().enumerate() {
+            let Some(view) = place else { continue; };
+            // Whoever comes late to a closed range would miss its first groups.
+            let is_same = if range.end_ms().is_none() { view.stream.range().end_ms().is_none() } else { view.stream.range() == range && view.stream.sequence() == 0 };
+            if view.key != key || !is_same || view.stream.is_broken() || !same_bytes(&view.canonical, &canonical) { continue; }
+            let index = u32::try_from(at).map_err(|_| QueryError::Limit)?;
+            let subscribers = view.subscribers.checked_add(1).ok_or(QueryError::Limit)?;
+            // Whoever comes after a pause may find none of its groups any more.
+            if view.subscribers == 0 { view.stream.restart(); }
+            view.subscribers = subscribers;
+            return Ok(Subscription { view: ViewId { index, generation: view.generation }, is_new: false });
+        }
+        let stream = QueryStream::new(plan, range, &self.config, self.seed)?;
+        let at = self.free()?;
+        let index = u32::try_from(at).map_err(|_| QueryError::Limit)?;
+        let generation = self.generation.wrapping_add(1);
+        let Some(place) = self.views.get_mut(at) else { return Err(QueryError::Invalid); };
+        *place = Some(Shared { generation, key, canonical, subscribers: 1, idle_ms: 0, stream });
+        self.generation = generation;
+        Ok(Subscription { view: ViewId { index, generation }, is_new: true })
+    }
+
+    fn get(&self, id: ViewId) -> Option<&Shared> {
+        let view = self.views.get(id.index as usize)?.as_ref()?;
+        if view.generation == id.generation { Some(view) } else { None }
+    }
+
+    fn get_mut(&mut self, id: ViewId) -> Option<&mut Shared> {
+        let view = self.views.get_mut(id.index as usize)?.as_mut()?;
+        if view.generation == id.generation { Some(view) } else { None }
+    }
+
+    pub fn subscribers(&self, id: ViewId) -> Option<u32> { Some(self.get(id)?.subscribers) }
+    pub fn stream(&self, id: ViewId) -> Option<&QueryStream> { Some(&self.get(id)?.stream) }
+    /// Whether `push` takes a frame now.
+    pub fn wants_frame(&self, id: ViewId) -> bool { self.get(id).map_or(false, |view| view.stream.wants_frame()) }
+    /// See `QueryStream::push`.
+    pub fn push(&mut self, id: ViewId, frame: RangeFrame, now_ms: u64) -> Result<(), QueryError> { self.get_mut(id).ok_or(QueryError::Invalid)?.stream.push(frame, now_ms) }
+
+    /// The next group of a view, as `QueryStream::poll` gives it. A view that nobody watches has none, and works none out.
+    pub fn poll(&mut self, id: ViewId, now_ms: u64) -> Result<Option<Vec<u8>>, QueryError> {
+        let view = self.get_mut(id).ok_or(QueryError::Invalid)?;
+        if view.subscribers == 0 { return Ok(None); }
+        view.stream.poll(now_ms)
+    }
+
+    /// Takes away one who watched. `false` if nobody did.
+    pub fn unsubscribe(&mut self, id: ViewId, now_ms: u64) -> bool {
+        let Some(view) = self.get_mut(id) else { return false; };
+        let Some(subscribers) = view.subscribers.checked_sub(1) else { return false; };
+        view.subscribers = subscribers;
+        if subscribers == 0 { view.idle_ms = now_ms; }
+        true
+    }
+
+    /// Ends a view that nobody watched for the idle grace, or that is broken and unwatched. The host closes the reader of
+    /// the store that it opened for it, and asks again until there is none.
+    pub fn expire(&mut self, now_ms: u64) -> Option<ViewId> {
+        let grace_ms = self.config.live.idle_grace_ms;
+        for (at, place) in self.views.iter_mut().enumerate() {
+            let Some(view) = place else { continue; };
+            if view.subscribers > 0 || (!view.stream.is_broken() && view.idle_ms.saturating_add(grace_ms) > now_ms) { continue; }
+            let id = ViewId { index: u32::try_from(at).ok()?, generation: view.generation };
+            *place = None;
+            return Some(id);
+        }
+        None
+    }
+
+    /// When `expire` has something to do, if nobody comes back.
+    pub fn next_expiry_ms(&self) -> Option<u64> {
+        let mut next = None;
+        for view in &self.views {
+            let Some(view) = view else { continue; };
+            if view.subscribers > 0 { continue; }
+            let over_ms = if view.stream.is_broken() { 0 } else { view.idle_ms.saturating_add(self.config.live.idle_grace_ms) };
+            next = Some(match next { Some(first) => over_ms.min(first), None => over_ms });
+        }
+        next
+    }
+}

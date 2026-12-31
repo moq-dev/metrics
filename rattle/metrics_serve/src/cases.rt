@@ -1,0 +1,125 @@
+//! Small contract cases, which the interpreter, Rust and wasm run alike.
+
+use metrics_block::Resolution;
+use metrics_core::{Finite, Grant, HashSeed, PrincipalRole, TimeRange};
+use metrics_live::Frame;
+use metrics_query::QueryError;
+use metrics_store::{CompactConfig, DurabilityMode, Engine, Envelope, FrameSource, RangeFrame, RangeMeta, StoreConfig, StoreError, StreamId};
+use metrics_wire::{Batch, CounterValue, MetricSample, RunId, SampleValue, SeriesKind, WireError};
+use metrics_wire::model::Labels;
+use crate::config::ServeConfig;
+use crate::progress::{Progress, Stamp};
+use crate::source::open_source;
+use crate::stream::QueryStream;
+use crate::tracks::TrackRouter;
+use crate::views::Views;
+use crate::wire::read_header;
+
+fn grant(scope: &str) -> Result<Grant, QueryError> { Grant::parse(scope).map_err(QueryError::from_core) }
+
+fn is_refused(router: &TrackRouter, path: &str, scope: &str) -> bool {
+    let Ok(grant) = grant(scope) else { return false; };
+    match router.resolve_for(path, grant) { Ok(_) => false, Err(error) => error == QueryError::Unauthorized }
+}
+
+/// An alias is the same query and the same view as the track that says it, and no way around a grant.
+fn aliased() -> Result<bool, QueryError> {
+    let query = "metrics('a/b/**','bytes') | increase(1s) | sum";
+    let mut router = TrackRouter::new("a/b")?;
+    router.add_preset("totals", query)?;
+    if router.add_preset("other", "metrics('a/**','bytes') | increase(1s) | sum") != Err(QueryError::Unauthorized) { return Ok(false); }
+    let track = metrics_query::parse::parse(query)?.track_name()?;
+    for path in [track.as_str(), "a/b/.metrics/view/totals"] { if !is_refused(&router, path, "a/c") { return Ok(false); } }
+    if !is_refused(&router, "a/b/.metrics/view/none", "a/b") || !is_refused(&router, "a/c/.metrics/view/totals", "a") { return Ok(false); }
+    let Some(seed) = HashSeed::new(1, 2) else { return Ok(false); };
+    let mut views = Views::new(ServeConfig::new(), seed)?;
+    let first = views.subscribe(router.resolve_for(track.as_str(), grant("a")?)?, TimeRange::live(5))?;
+    let second = views.subscribe(router.resolve_for("a/b/.metrics/view/totals", grant("a/b")?)?, TimeRange::live(9))?;
+    if !first.is_new || second.is_new || first.view != second.view || views.subscribers(first.view) != Some(2) { return Ok(false); }
+    if !views.unsubscribe(first.view, 10) || !views.unsubscribe(first.view, 20) || views.unsubscribe(first.view, 30) { return Ok(false); }
+    Ok(views.next_expiry_ms() == Some(10_020) && views.expire(10_019).is_none() && views.expire(10_020) == Some(first.view) && views.view_count() == 0)
+}
+
+pub fn track_case(_data: &[u8]) -> bool { aliased() == Ok(true) }
+
+fn meta(sequence: u64, after: u64, until: u64) -> RangeMeta { RangeMeta { sequence, resolution: Resolution::Raw, handoff_ms: 0, after, until } }
+
+/// Frames have to follow each other, and so do groups, whatever the clock says.
+pub fn progress_case(_data: &[u8]) -> bool {
+    let mut progress = Progress::new();
+    if progress.accept(meta(1, 0, 9)) || !progress.accept(meta(0, 0, 9)) || progress.accept(meta(1, 8, 12)) || progress.accept(meta(1, 9, 8)) { return false; }
+    if !progress.accept(meta(1, 9, 12)) { return false; }
+    let first = progress.stamp(1000);
+    if !progress.note(first) || progress.note(first) || progress.note(Stamp { at_ms: 999, sequence: 1 }) { return false; }
+    let second = progress.stamp(500);
+    second == (Stamp { at_ms: 1001, sequence: 1 }) && progress.note(second) && progress.sequence() == 2
+}
+
+const NOW_MS: u64 = 1_700_000_000_000;
+
+fn bytes_frame(batch_id: u64, ts_ms: u64, value: u64) -> Result<Vec<u8>, WireError> {
+    let mut batch = Batch::new(RunId::new(9)?, batch_id);
+    batch.push_sample(MetricSample::new_typed(ts_ms, "a/b", "bytes", Labels::empty(), SeriesKind::DeltaCounterInt { window_ms: 1000 }, None, SampleValue::Counter(CounterValue::Integer(value)))?)?;
+    batch.encode()
+}
+
+fn of_store(_error: StoreError) -> QueryError { QueryError::Invalid }
+
+fn small_store() -> Result<Engine, StoreError> {
+    let mut config = StoreConfig::new(DurabilityMode::HaMicroBlockOnly { ha_confirmed: true });
+    config.max_ring_bytes = 8 << 20;
+    config.max_series = 64;
+    config.max_series_per_scope = 64;
+    config.max_children_per_prefix = 4;
+    config.max_points_per_series = 1100;
+    config.max_events_per_scope = 1100;
+    config.max_emitters = 4;
+    Engine::new(config, 1, 2, NOW_MS)
+}
+
+fn send(store: &mut Engine, batch_id: u64, ts_ms: u64, value: u64) -> Result<(), StoreError> {
+    let source = FrameSource::new(7, Grant::root(), PrincipalRole::System, Labels::empty()).encode()?;
+    let mut envelope = Envelope::new(&source)?;
+    let Ok(frame) = bytes_frame(batch_id, ts_ms, value) else { return Err(StoreError::Invalid); };
+    envelope.push_frame(&frame)?;
+    store.admit(ts_ms, &envelope)?;
+    store.apply(ts_ms, &envelope)?;
+    Ok(())
+}
+
+/// The history of a store that has no blocks.
+fn history(store: &mut Engine, id: StreamId) -> Result<RangeFrame, QueryError> {
+    store.offered(id)?;
+    for _ in 0..3 { if store.plan_reads(id)? { break; } }
+    store.take_history(id)
+}
+
+/// Whether the next group is a keyframe, or not, with one row of this value, at this time.
+fn says(stream: &mut QueryStream, now_ms: u64, at_ms: u64, is_keyframe: bool, value: Finite) -> Result<bool, QueryError> {
+    let Some(group) = stream.poll(now_ms)? else { return Ok(false); };
+    let Some(header) = read_header(&group) else { return Ok(false); };
+    let frame = Frame::decode(&group)?;
+    let Some(row) = frame.row_value(0) else { return Ok(false); };
+    Ok(header.group_start_ms == at_ms && header.is_keyframe == is_keyframe && header.quality.is_exact() && frame.row_count() == 1 && row == value)
+}
+
+/// A sample of history and a later one of the live tail, each in the group of its second.
+fn streamed() -> Result<bool, QueryError> {
+    let mut store = small_store().map_err(of_store)?;
+    send(&mut store, 1, NOW_MS, 5).map_err(of_store)?;
+    let plan = metrics_query::parse::parse("metrics('a/**','bytes') | increase(1s) | sum")?.authorize(&Grant::root())?;
+    let Some(seed) = HashSeed::new(3, 4) else { return Ok(false); };
+    let (Some(five), Some(seven)) = (Finite::new(5.0), Finite::new(7.0)) else { return Ok(false); };
+    let mut stream = QueryStream::new(plan, TimeRange::live(NOW_MS), &ServeConfig::new(), seed)?;
+    let id = open_source(&mut store, &stream, CompactConfig::new(), NOW_MS)?;
+    let frame = history(&mut store, id)?;
+    stream.push(frame, NOW_MS)?;
+    if stream.wants_frame() || !says(&mut stream, NOW_MS, NOW_MS, true, five)? || stream.poll(NOW_MS)?.is_some() { return Ok(false); }
+    let later_ms = NOW_MS + 1000;
+    send(&mut store, 2, later_ms, 7).map_err(of_store)?;
+    let Some(frame) = store.poll(id, later_ms)? else { return Ok(false); };
+    stream.push(frame, later_ms)?;
+    Ok(says(&mut stream, later_ms, later_ms, false, seven)? && stream.poll(later_ms)?.is_none())
+}
+
+pub fn stream_case(_data: &[u8]) -> bool { read_header(b"ML01").is_none() && streamed() == Ok(true) }

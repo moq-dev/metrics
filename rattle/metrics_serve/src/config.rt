@@ -1,0 +1,33 @@
+//! What one host may hold for its tracks, whatever anyone subscribes to.
+
+use metrics_live::LiveConfig;
+use metrics_query::QueryError;
+use metrics_query::ast::MAX_WINDOW_MS;
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct ServeConfig {
+    /// The bounds that a view of live queries has too, and how often a keyframe comes. `max_pending` has no use here.
+    pub live: LiveConfig,
+    /// Series that one view may follow at a time. The others are left out, and the view says so.
+    pub max_series: u32,
+    /// How long an event stays in keyframes. That of a ring is the same.
+    pub event_window_ms: u64,
+}
+
+impl ServeConfig {
+    /// Windows can be as long as a plan allows, since the store has more than a ring. Points are bounded for a whole view
+    /// and not for each series, so that a week of seconds fits.
+    pub fn new() -> ServeConfig {
+        let mut live = LiveConfig::new();
+        live.max_views = 64;
+        live.max_window_ms = MAX_WINDOW_MS;
+        live.max_points_per_series = 1 << 20;
+        live.max_points_per_view = 1 << 20;
+        ServeConfig { live, max_series: 100_000, event_window_ms: 900_000 }
+    }
+
+    pub fn check(&self) -> Result<(), QueryError> {
+        if self.max_series == 0 || self.event_window_ms == 0 { return Err(QueryError::Invalid); }
+        self.live.check()
+    }
+}

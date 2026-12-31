@@ -1,71 +1,33 @@
-//! One plan of events: each matching event once, or how many there were for each group since the frame before.
+//! One plan of events, kept up to date with each change of the ring: each matching event once, or how many there were for
+//! each group since the frame before.
+
+ghost { from Rattle.metrics_query.specs use boundary_prefix };
+ghost { use Rattle.metrics_core.types as core_types };
 
 use metrics_core::DataQuality;
-use metrics_query::{AggregateOp, AuthorizedPlan, EventRollup, GroupKey, QueryError, QueryKind, RateOp};
+use metrics_query::{AuthorizedPlan, QueryError, QueryKind};
 use metrics_ring::{EventKey, HotRing, IngestDelta};
 use metrics_ring::seed::SeededState;
 use metrics_wire::model::{Event, Label, Labels, WireError};
-use crate::frame::{FrameKind, Layout, Meta, Writer};
-use crate::group::{own, GroupName, GroupValue, Table};
+use crate::group::own;
 use crate::limits::LiveConfig;
-use crate::order::Order;
-use crate::route::prefix_value;
-use crate::spec::{Amount, Spec};
-use crate::arena::Arena;
-use crate::view::{nearest, next_below, write_groups};
-
-/// What makes an event the same one if it comes again. An emitter that starts over numbers its events from 1 again, so
-/// its run is part of it.
-#[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
-struct Identity {
-    emitter_id: u64,
-    run_id: u128,
-    seq: u64,
-    scope: String,
-}
-
-#[derive(Drop)]
-struct Kept {
-    identity: Identity,
-    /// Nothing for a count, or once the ring let go of an event that was in a frame. Only its identity matters then.
-    event: Option<Event>,
-    /// The last time that `recover` found it in the ring.
-    turn: u64,
-    /// Whether the ring let go of it, so that it is in one more frame, and in no later keyframe.
-    is_gone: bool,
-}
-
-/// The counts of a rollup.
-#[derive(Drop)]
-struct Counts {
-    spec: Spec,
-    table: Table,
-    /// When each group had an event last, by its number.
-    seen_ms: Vec<u64>,
-}
+use crate::log::{EventLog, Identity};
+use crate::route::Named;
+use crate::tally::Tally;
+use crate::view::{nearest, next_below};
 
 #[derive(Drop)]
 pub struct EventView {
-    /// By the ring's cursor, so the oldest goes first.
-    kept: Order<u64, Kept>,
-    known: Order<Identity, ()>,
-    counts: Option<Counts>,
-    /// All events up to here were looked at, and those up to `sent` were in a frame.
+    log: EventLog,
+    counts: Option<Tally>,
+    /// All events up to here were looked at.
     looked: u64,
-    sent: u64,
-    max_events: u32,
     now_ms: u64,
-    /// Events that went before a frame had them, until the next one says so.
-    is_shed: bool,
-    /// The last of the ring's events that had no room here, so keyframes lack it until the ring lets go of it too.
-    cut: Option<u64>,
     dropped_ms: Option<u64>,
     drop_seq: u64,
     seen_drop_seq: u64,
     drops_seen: Option<u64>,
     window_ms: u64,
-    turn: u64,
-    folded: u32,
 }
 
 fn refused(error: WireError) -> QueryError { if error == WireError::Allocation { QueryError::Allocation } else { QueryError::Invalid } }
@@ -82,7 +44,12 @@ pub(crate) fn copy(event: &Event) -> Result<Event, QueryError> {
     Ok(out)
 }
 
-pub(crate) fn matches(plan: &AuthorizedPlan, event: &Event) -> Result<bool, QueryError> {
+pub fn matches(plan: &AuthorizedPlan, event: &Event) -> Result<bool, QueryError>
+    ensures granted {
+        (p : _) → plan.now.grant ≡ core_types.scope-Grant.Prefix p → result ≡ Ok true → boundary_prefix p.text event.now.scope.text ≡ true
+    }
+    ensures selected { result ≡ Ok true → boundary_prefix plan.now.plan.scope.prefix.text event.now.scope.text ≡ true }
+{
     let QueryKind::Events { kind, .. } = plan.kind() else { return Ok(false); };
     if let Some(kind) = kind { if kind.as_str() != event.kind() { return Ok(false); } }
     if !plan.matches_scope(event.scope(), false) { return Ok(false); }
@@ -91,70 +58,39 @@ pub(crate) fn matches(plan: &AuthorizedPlan, event: &Event) -> Result<bool, Quer
     Ok(plan.matches_labels(&pairs))
 }
 
-fn name_of(plan: &AuthorizedPlan, event: &Event, keys: &[GroupKey]) -> Result<GroupName, QueryError> {
-    let mut name = GroupName::new();
-    for key in keys {
-        name.push(match key {
-            GroupKey::Label { name } => {
-                let mut value = "";
-                for label in event.labels().pairs() { if label.key() == name.as_str() { value = label.value(); } }
-                GroupValue::Exact(own(value)?)
-            }
-            GroupKey::Prefix { relative_depth } => prefix_value(plan.scope().prefix(), event.scope().as_str(), *relative_depth, false)?,
-        })?;
-    }
-    Ok(name)
-}
-
-fn keys(plan: &AuthorizedPlan) -> &[GroupKey] {
-    match plan.kind() { QueryKind::Events { rollup: Some(EventRollup::Count { group_by }), .. } => group_by, _ => &[] }
-}
-
 impl EventView {
     /// Events that are here already are in the first keyframe, but no count of a later step has them.
     pub fn new(ring: &HotRing, plan: &AuthorizedPlan, seeds: &SeededState, config: &LiveConfig, now_ms: u64) -> Result<EventView, QueryError> {
         let QueryKind::Events { rollup, .. } = plan.kind() else { return Err(QueryError::Unsupported); };
-        let counts = match rollup {
-            Some(_) => Some(Counts {
-                spec: Spec::new(RateOp::Raw, &AggregateOp::Sum, plan.window().staleness_ms), table: Table::new(seeds, None, config.max_groups), seen_ms: Vec::new(),
-            }),
-            None => None,
-        };
         let mut view = EventView {
-            kept: Order::new(seeds.prefix(3, "")), known: Order::new(seeds.prefix(4, "")), counts: None, looked: 0, sent: 0, max_events: config.max_events, now_ms, is_shed: false,
-            cut: None, dropped_ms: None, drop_seq: 0, seen_drop_seq: 0, drops_seen: None, window_ms: ring.window_ms(), turn: 0, folded: 0,
+            log: EventLog::new(seeds, config.max_events), counts: None, looked: 0, now_ms, dropped_ms: None, drop_seq: 0, seen_drop_seq: 0, drops_seen: None,
+            window_ms: ring.window_ms(),
         };
-        view.recover(ring, plan, seeds)?;
+        // Until there is a count, nothing is added to it.
+        view.recover_as(ring, plan, seeds, rollup.is_some())?;
         view.note_drops(ring, plan);
         view.seen_drop_seq = view.drop_seq;
-        if counts.is_some() { view.sent = view.looked; view.is_shed = false; view.cut = None; }
-        view.counts = counts;
+        if rollup.is_some() {
+            view.log.count_only(view.looked);
+            view.counts = Some(Tally::new(plan, seeds, config.max_groups, now_ms));
+        }
         Ok(view)
     }
 
     /// Looks for events in the ring that no change told of, and for those that it let go of.
     pub fn recover(&mut self, ring: &HotRing, plan: &AuthorizedPlan, seeds: &SeededState) -> Result<(), QueryError> {
-        self.turn = self.turn.saturating_add(1);
-        self.look(ring, plan, seeds)?;
-        let mut at = None;
-        for _ in 0..self.kept.len() {
-            at = self.kept.after(at);
-            let Some((cursor, kept)) = at.and_then(|at| self.kept.at(at)) else { break; };
-            let (cursor, is_gone) = (*cursor, kept.turn != self.turn);
-            if is_gone { self.let_go(cursor); }
-        }
+        let is_count = self.counts.is_some();
+        self.recover_as(ring, plan, seeds, is_count)
+    }
+
+    fn recover_as(&mut self, ring: &HotRing, plan: &AuthorizedPlan, seeds: &SeededState, is_count: bool) -> Result<(), QueryError> {
+        self.log.start_turn();
+        self.look(ring, plan, seeds, is_count)?;
+        self.log.end_turn();
         Ok(())
     }
 
-    /// The ring let go of an event. If a frame had it, no later one has to, but it is still known if it comes again.
-    fn let_go(&mut self, cursor: u64) {
-        let is_sent = cursor <= self.sent;
-        let Some(kept) = self.kept.get_mut(&cursor) else { return; };
-        kept.is_gone = true;
-        if is_sent { kept.event = None; }
-    }
-
-    fn look(&mut self, ring: &HotRing, plan: &AuthorizedPlan, seeds: &SeededState) -> Result<(), QueryError> {
+    fn look(&mut self, ring: &HotRing, plan: &AuthorizedPlan, seeds: &SeededState, is_count: bool) -> Result<(), QueryError> {
         let looked = self.looked;
         let prefix = plan.scope().prefix();
         let Some(top) = nearest(ring, prefix) else { return Ok(()); };
@@ -167,8 +103,8 @@ impl EventView {
             for _ in 0..ring.event_count() {
                 let Some(key) = event else { break; };
                 let cursor = ring.event_cursor(key).unwrap_or(0);
-                if cursor > looked { self.take(ring, plan, seeds, key, cursor)?; newest = newest.max(cursor); }
-                if let Some(kept) = self.kept.get_mut(&cursor) { kept.turn = self.turn; }
+                if cursor > looked { self.take(ring, plan, seeds, key, cursor, is_count)?; newest = newest.max(cursor); }
+                self.log.is_here(cursor);
                 event = ring.next_event(key);
             }
             at = next_below(ring, top, prefix, plan.scope().kind);
@@ -180,65 +116,39 @@ impl EventView {
     pub fn apply(&mut self, ring: &HotRing, plan: &AuthorizedPlan, seeds: &SeededState, delta: &IngestDelta) -> Result<(), QueryError> {
         match delta {
             IngestDelta::EventStored { event, cursor } => {
-                self.take(ring, plan, seeds, *event, *cursor)?;
+                let is_count = self.counts.is_some();
+                self.take(ring, plan, seeds, *event, *cursor, is_count)?;
                 self.looked = self.looked.max(*cursor);
             }
-            IngestDelta::EventEvicted { cursor, .. } => self.let_go(*cursor),
+            IngestDelta::EventEvicted { cursor, .. } => self.log.let_go(*cursor),
             _ => (),
         }
         Ok(())
     }
 
     /// Either all of this happens or nothing, so an event that memory failed for can be looked at again.
-    fn take(&mut self, ring: &HotRing, plan: &AuthorizedPlan, seeds: &SeededState, key: EventKey, cursor: u64) -> Result<(), QueryError> {
+    fn take(&mut self, ring: &HotRing, plan: &AuthorizedPlan, seeds: &SeededState, key: EventKey, cursor: u64, is_count: bool) -> Result<(), QueryError> {
         // The event went before anyone could look at it, and it may have been one of the plan.
         let (Some(event), Some(emitter_id), Some(run_id)) = (ring.event(key), ring.event_emitter_id(key), ring.event_run_id(key)) else {
-            self.is_shed = true;
+            self.log.shed();
             return Ok(());
         };
         if !matches(plan, event)? { return Ok(()); }
         let identity = Identity { emitter_id, run_id, seq: event.seq(), scope: own(event.scope().as_str())? };
-        if self.known.get(&identity).is_some() { return Ok(()); }
-        let same = Identity { emitter_id, run_id, seq: event.seq(), scope: own(event.scope().as_str())? };
-        let kept = Kept { identity: same, event: if self.counts.is_some() { None } else { Some(copy(event)?) }, turn: self.turn, is_gone: false };
-        if !self.kept.insert(cursor, kept) { return Err(QueryError::Allocation); }
-        if !self.known.insert(identity, ()) { self.kept.remove(&cursor); return Err(QueryError::Allocation); }
-        if let Err(error) = self.count(plan, seeds, event) { self.forget(cursor); return Err(error); }
-        if self.kept.len() > self.max_events {
-            let Some((cursor, kept)) = self.kept.after(None).and_then(|oldest| self.kept.at(oldest)) else { return Ok(()); };
-            let cursor = *cursor;
-            // A count only had the event while the view was made.
-            if self.counts.is_none() && kept.event.is_some() {
-                if cursor > self.sent { self.is_shed = true; }
-                if !kept.is_gone { self.cut = Some(self.cut.map_or(cursor, |last| last.max(cursor))); }
-            }
-            self.forget(cursor);
+        if !self.log.insert(cursor, identity, if is_count { None } else { Some(copy(event)?) })? { return Ok(()); }
+        if let Some(counts) = &mut self.counts {
+            let counted = match Named::of_event(event) { Ok(named) => counts.add(plan, seeds, &named, 1), Err(error) => Err(error) };
+            if counted.is_err() { self.log.forget(cursor); return counted; }
         }
-        Ok(())
-    }
-
-    fn forget(&mut self, cursor: u64) { if let Some((_, kept)) = self.kept.remove(&cursor) { self.known.remove(&kept.identity); } }
-
-    fn count(&mut self, plan: &AuthorizedPlan, seeds: &SeededState, event: &Event) -> Result<(), QueryError> {
-        let Some(counts) = &mut self.counts else { return Ok(()); };
-        let name = name_of(plan, event, keys(plan))?;
-        let bound = (counts.table.bound() as usize).saturating_add(1);
-        if counts.seen_ms.len() < bound { counts.seen_ms.try_resize(bound, 0u64).map_err(|_| QueryError::Allocation)?; }
-        let (id, given_up) = counts.table.join(seeds, name)?;
-        // The group is one member of itself, until it is silent for too long.
-        counts.table.part(id, given_up);
-        if given_up.is_some() { self.folded = self.folded.saturating_add(1); }
-        if let Some(seen_ms) = counts.seen_ms.get_mut(id as usize) { *seen_ms = self.now_ms; }
-        if let Some(fold) = counts.table.fold_mut(id) {
-            if fold.series == 0 { fold.arrive(true); }
-            // A whole number needs no memory.
-            fold.add(Amount::Count(1), &Arena::new())?;
-        }
+        self.log.trim();
         Ok(())
     }
 
     /// Sets the time for the changes that come next. `advance` has to follow them.
-    pub fn start(&mut self, now_ms: u64) { self.now_ms = self.now_ms.max(now_ms); }
+    pub fn start(&mut self, now_ms: u64) {
+        self.now_ms = self.now_ms.max(now_ms);
+        if let Some(counts) = &mut self.counts { counts.start(now_ms); }
+    }
 
     fn note_drops(&mut self, ring: &HotRing, plan: &AuthorizedPlan) {
         let drops = ring.stats().events_dropped;
@@ -256,136 +166,33 @@ impl EventView {
     }
 
     pub fn advance(&mut self, ring: &HotRing, plan: &AuthorizedPlan, is_frame_due: bool) {
-        let oldest = ring.oldest_event().and_then(|oldest| ring.event_cursor(oldest));
-        if oldest.map_or(true, |oldest| self.cut.map_or(true, |cut| oldest > cut)) { self.cut = None; }
+        self.log.starts_at(ring.oldest_event().and_then(|oldest| ring.event_cursor(oldest)));
         if is_frame_due { self.note_drops(ring, plan); }
-        let Some(counts) = &mut self.counts else { return; };
-        for id in 0..counts.table.bound() {
-            let seen_ms = counts.seen_ms.get(id as usize).copied().unwrap_or(0);
-            if seen_ms.saturating_add(counts.spec.stale_ms) > self.now_ms { continue; }
-            let Some(fold) = counts.table.fold_mut(id) else { continue; };
-            // What came since the last frame has to be in one first.
-            if fold.series == 0 || !fold.is_zero() { continue; }
-            fold.leave(true);
-            counts.table.mark(id);
-        }
-    }
-
-    /// Lets go of what the ring no longer has and this frame had for the first time.
-    fn forget_gone(&mut self) {
-        let mut at = None;
-        for _ in 0..self.kept.len() {
-            at = self.kept.before(at);
-            let Some((cursor, kept)) = at.and_then(|at| self.kept.at(at)) else { break; };
-            if *cursor <= self.sent { break; }
-            if !kept.is_gone { continue; }
-            let cursor = *cursor;
-            if let Some(kept) = self.kept.get_mut(&cursor) { kept.event = None; }
-        }
+        if let Some(counts) = &mut self.counts { counts.advance(); }
     }
 
     pub fn quality(&self, is_keyframe: bool) -> DataQuality {
-        let quality = if self.folded > 0 { DataQuality::OVERFLOW_FOLDED } else { DataQuality::EXACT };
+        let quality = match &self.counts { Some(counts) => counts.quality(), None => DataQuality::EXACT };
         let event_drop = self.drop_seq > self.seen_drop_seq || (self.counts.is_none() && is_keyframe && self.dropped_ms.map_or(false, |at| at.saturating_add(self.window_ms) > self.now_ms));
-        if self.is_shed || (is_keyframe && self.cut.is_some()) || event_drop { quality.union(DataQuality::CARDINALITY_SHED) } else { quality }
+        if self.log.lacks(is_keyframe) || event_drop { quality.union(DataQuality::CARDINALITY_SHED) } else { quality }
     }
 
-    pub fn sizes(&self) -> (u32, u32) {
-        (match &self.counts { Some(counts) => counts.table.len(), None => 0 }, self.kept.len())
-    }
+    pub fn sizes(&self) -> (u32, u32) { (match &self.counts { Some(counts) => counts.group_count(), None => 0 }, self.log.len()) }
 
     /// An error leaves all as it was, so the same frame can be asked for again.
     pub fn frame(&mut self, columns: usize, is_keyframe: bool, sequence: u64, more: DataQuality) -> Result<Vec<u8>, QueryError> {
-        let mut meta = Meta {
-            kind: FrameKind::Events, is_keyframe, quality: self.quality(is_keyframe).union(more), sequence, timestamp_ms: self.now_ms,
-            mismatched: 0, folded: self.folded, excluded: 0,
-        };
+        let quality = self.quality(is_keyframe).union(more);
         let bytes = match &mut self.counts {
             Some(counts) => {
-                meta.kind = FrameKind::Groups;
-                let (changes, first) = counts.table.changes(&counts.spec, is_keyframe)?;
-                let bytes = write_groups(&counts.table, &changes, columns, &meta)?;
-                counts.table.commit(&changes, first);
-                for id in 0..counts.table.bound() {
-                    let Some(fold) = counts.table.fold_mut(id) else { continue; };
-                    if fold.is_zero() { continue; }
-                    fold.restart();
-                    counts.table.mark(id);
-                }
-                self.folded = 0;
+                let (changes, first) = counts.changes(is_keyframe)?;
+                let bytes = counts.write(&changes, columns, sequence, self.now_ms, quality)?;
+                counts.commit(&changes, first);
                 bytes
             }
-            None => {
-                let bytes = write_events(&self.kept, if is_keyframe { 0 } else { self.sent }, is_keyframe, &meta)?;
-                self.forget_gone();
-                bytes
-            }
+            None => self.log.write(is_keyframe, sequence, self.now_ms, quality)?,
         };
-        self.sent = self.looked;
-        self.is_shed = false;
+        self.log.commit(self.looked);
         self.seen_drop_seq = self.drop_seq;
         Ok(bytes)
     }
-}
-
-fn write_events(kept: &Order<u64, Kept>, sent: u64, is_keyframe: bool, meta: &Meta) -> Result<Vec<u8>, QueryError> {
-    let mut rows: Vec<(u64, &Kept, &Event)> = Vec::new();
-    let mut strings = 0usize;
-    let mut text = 0usize;
-    // The newest come first here, so a frame costs what it has.
-    let mut at = None;
-    for _ in 0..kept.len() {
-        at = kept.before(at);
-        let Some((cursor, one)) = at.and_then(|at| kept.at(at)) else { break; };
-        if !is_keyframe && *cursor <= sent { break; }
-        let Some(event) = &one.event else { continue; };
-        strings = strings.saturating_add(2).saturating_add(event.labels().pairs().len().saturating_add(event.fields().len()).saturating_mul(2));
-        text = text.saturating_add(event.scope().as_str().len()).saturating_add(event.kind().len());
-        for label in event.labels().pairs() { text = text.saturating_add(label.key().len()).saturating_add(label.value().len()); }
-        for field in event.fields() { text = text.saturating_add(field.key().len()).saturating_add(field.value().len()); }
-        rows.try_push((*cursor, one, event)).map_err(|_| QueryError::Allocation)?;
-    }
-    rows.reverse();
-    let layout = Layout::new(FrameKind::Events, rows.len(), 0, 0, 0, strings, text).ok_or(QueryError::Limit)?;
-    let mut writer = Writer::new(meta, &layout)?;
-    for (cursor, one, event) in &rows {
-        writer.number(*cursor)?;
-        writer.number(event.timestamp_ms())?;
-        writer.number(one.identity.emitter_id)?;
-        writer.number((one.identity.run_id >> 64) as u64)?;
-        writer.number((one.identity.run_id & 0xffff_ffff_ffff_ffff) as u64)?;
-        writer.number(event.seq())?;
-    }
-    let mut first = 0usize;
-    for (_, _, event) in &rows {
-        let labels = event.labels().pairs().len();
-        writer.size(first)?;
-        writer.size(labels)?;
-        writer.size(event.fields().len())?;
-        first = first.saturating_add(2).saturating_add(labels.saturating_add(event.fields().len()).saturating_mul(2));
-    }
-    let mut end = 0usize;
-    for is_text in [false, true] {
-        for (_, _, event) in &rows {
-            write_string(&mut writer, &mut end, event.scope().as_str(), is_text)?;
-            write_string(&mut writer, &mut end, event.kind(), is_text)?;
-            for label in event.labels().pairs() {
-                write_string(&mut writer, &mut end, label.key(), is_text)?;
-                write_string(&mut writer, &mut end, label.value(), is_text)?;
-            }
-            for field in event.fields() {
-                write_string(&mut writer, &mut end, field.key(), is_text)?;
-                write_string(&mut writer, &mut end, field.value(), is_text)?;
-            }
-        }
-        if !is_text { writer.align()?; }
-    }
-    writer.finish(&layout)
-}
-
-/// All ends come before all texts, so the strings are gone through twice.
-fn write_string(writer: &mut Writer, end: &mut usize, text: &str, is_text: bool) -> Result<(), QueryError> {
-    if is_text { return writer.text(text); }
-    *end = end.saturating_add(text.len());
-    writer.size(*end)
 }

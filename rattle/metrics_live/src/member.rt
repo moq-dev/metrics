@@ -5,7 +5,6 @@
 
 use metrics_core::Finite;
 use metrics_query::QueryError;
-use metrics_ring::SeriesKey;
 use metrics_ring::ring::Ring;
 use metrics_sketch::ExpHistogram;
 use crate::arena::Arena;
@@ -35,7 +34,6 @@ pub enum Role {
 
 #[derive(Drop)]
 pub struct Member {
-    pub key: SeriesKey,
     pub role: Role,
     /// Whether the series adds up samples of others.
     pub is_overflow: bool,
@@ -68,9 +66,9 @@ pub struct Context<'a> {
 fn later(one: Option<u64>, two: u64) -> Option<u64> { Some(one.map_or(two, |one| one.max(two))) }
 
 impl Member {
-    pub fn new(key: SeriesKey, role: Role, is_single: bool, distinct: Option<String>, given_up: Option<u64>) -> Member {
+    pub fn new(role: Role, is_overflow: bool, is_single: bool, distinct: Option<String>, given_up: Option<u64>) -> Member {
         Member {
-            key, role, is_overflow: key.is_overflow(), given_up, is_single, entries: Ring::new(), current: 0, last_ms: None, ended_ms: None,
+            role, is_overflow, given_up, is_single, entries: Ring::new(), current: 0, last_ms: None, ended_ms: None,
             is_active: false, sum: ExactSum::new(), ranked: None, distinct,
         }
     }
@@ -340,5 +338,10 @@ impl Member {
 
     /// There was a sample at this time, whatever it said. Excluded overflow has no window, and only needs this.
     pub fn see(&mut self, timestamp_ms: u64) { self.last_ms = later(self.last_ms, timestamp_ms); }
+    /// Whether nothing of the series is left that could still change what the plan says, not even its end.
+    pub fn is_spent(&self, horizon_ms: u64, now_ms: u64) -> bool {
+        let last_ms = self.last_ms.unwrap_or(0).max(self.ended_ms.unwrap_or(0));
+        !self.is_active && self.entries.len() == 0 && last_ms.saturating_add(horizon_ms) <= now_ms
+    }
     pub fn seen_until(&self, horizon_ms: u64) -> Option<u64> { Some(self.last_ms?.saturating_add(horizon_ms)) }
 }

@@ -1,0 +1,273 @@
+//! The state of one plan while frames of the store come in: the same evaluator, event log and tally that a live view has.
+
+use metrics_block::BlockHash;
+use metrics_core::{DataQuality, SeededState};
+use metrics_live::evaluator::Evaluator;
+use metrics_live::group::Changes;
+use metrics_live::log::{EventLog, Identity};
+use metrics_live::order::Order;
+use metrics_live::route;
+use metrics_live::tally::Tally;
+use metrics_query::{AuthorizedPlan, EventRollup, QueryError, QueryKind};
+use metrics_store::RangeFrame;
+use crate::config::ServeConfig;
+use crate::feed::{Backlog, Next, event_of, is_counted, kind_of, named, point_of, standing_of};
+
+/// How many series may come before those that are over are looked for, beyond twice what was left the last time.
+const SPARE_SERIES: u32 = 1024;
+
+#[derive(Drop)]
+struct Metrics {
+    evaluator: Evaluator,
+    /// The number of each series, and which series each number is of.
+    numbers: Order<BlockHash, u32>,
+    names: Vec<Option<BlockHash>>,
+    /// How many series were left when those that are over last went.
+    kept: u32,
+    /// Grows with each point, as the cursor of a ring does.
+    cursor: u64,
+}
+
+#[derive(Drop)]
+struct Events {
+    log: EventLog,
+    /// Grows with each event.
+    cursor: u64,
+    now_ms: u64,
+    window_ms: u64,
+}
+
+#[derive(Drop)]
+enum Kind { Metrics(Metrics), Events(Events), Counts(Tally) }
+
+#[derive(Drop)]
+pub struct View {
+    plan: AuthorizedPlan,
+    seeds: SeededState,
+    kind: Kind,
+    columns: usize,
+    max_series: u32,
+    max_events: u32,
+    /// Rows or events that readers have, so that they are told when the last one goes.
+    shown: u64,
+}
+
+/// What the next group has to say, until it is written and `commit` takes note of it.
+#[derive(Drop)]
+pub struct Draft {
+    changes: Option<(Changes, Vec<u32>)>,
+    pub is_keyframe: bool,
+    /// Whether to send it: a keyframe if there is any state, and a delta if a reader who has all groups so far lacks it.
+    pub is_news: bool,
+    /// Rows or events that readers have after it.
+    shown: u64,
+}
+
+fn columns_of(plan: &AuthorizedPlan) -> usize {
+    match plan.kind() {
+        QueryKind::Metrics { group_by, .. } => group_by.len(),
+        QueryKind::Events { rollup: Some(EventRollup::Count { group_by }), .. } => group_by.len(),
+        QueryKind::Events { .. } => 0,
+    }
+}
+
+impl Metrics {
+    /// The number of a series, which comes in if it is new. Nothing for one that the plan isn't about, or without room.
+    fn number_of(&mut self, seeds: &SeededState, plan: &AuthorizedPlan, frame: &RangeFrame, at: u32, max_series: u32) -> Result<Option<u32>, QueryError> {
+        let Some(name) = frame.series_id(at) else { return Err(QueryError::Invalid); };
+        if let Some(number) = self.numbers.get(&name) { return Ok(Some(*number)); }
+        let (Some(series), Some(parts)) = (frame.series().get(at as usize), route::parts(plan)) else { return Err(QueryError::Invalid); };
+        if series.metric.as_str() != parts.name { return Ok(None); }
+        let Some(kind) = kind_of(series.chunk.kind()) else { return Ok(None); };
+        let who = named(series)?;
+        let Some(standing) = standing_of(&who, kind, plan, &parts, self.evaluator.spec())? else { return Ok(None); };
+        if self.evaluator.series_count() >= self.kept.saturating_mul(2).saturating_add(SPARE_SERIES).min(max_series) { self.sweep()?; }
+        if self.evaluator.series_count() >= max_series {
+            let now_ms = self.evaluator.now_ms();
+            self.evaluator.miss_all(now_ms);
+            return Ok(None);
+        }
+        let number = self.evaluator.admit(seeds, plan, &parts, &who, kind, standing)?;
+        let bound = (number as usize).saturating_add(1);
+        if self.names.len() < bound { self.names.try_resize(bound, None).map_err(|_| QueryError::Allocation)?; }
+        if !self.numbers.insert(name, number) { return Err(QueryError::Allocation); }
+        if let Some(place) = self.names.get_mut(number as usize) { *place = Some(name); }
+        Ok(Some(number))
+    }
+
+    /// Lets go of the series that are over, whose names may never come again.
+    fn sweep(&mut self) -> Result<(), QueryError> {
+        for number in 0..self.evaluator.bound() {
+            if !self.evaluator.is_spent(number) { continue; }
+            self.evaluator.evict(number)?;
+            if let Some(name) = self.names.get_mut(number as usize).and_then(|place| place.take()) { self.numbers.remove(&name); }
+        }
+        self.kept = self.evaluator.series_count();
+        Ok(())
+    }
+}
+
+/// Takes all points up to a time.
+fn feed_points(metrics: &mut Metrics, seeds: &SeededState, plan: &AuthorizedPlan, max_series: u32, backlog: &mut Backlog, until_ms: u64) -> Result<(), QueryError> {
+    for _ in 0..u32::MAX {
+        let Some(series) = backlog.next_series(until_ms) else { break; };
+        let number = metrics.number_of(seeds, plan, backlog.frame(), series, max_series)?;
+        for _ in 0..u32::MAX {
+            let Some((at_ms, next)) = backlog.next_of(series, until_ms) else { break; };
+            let Some(number) = number else { continue; };
+            metrics.cursor = metrics.cursor.saturating_add(1);
+            let (value, histogram) = match next { Next::Point(at) => point_of(backlog.frame(), series, at)?, Next::End => (metrics_ring::series::PointValue::EndOfSeries, None) };
+            metrics.evaluator.take(number, at_ms, metrics.cursor, value, histogram.as_ref())?;
+        }
+        backlog.wait(series)?;
+    }
+    Ok(())
+}
+
+/// Adds what each series counts up to a time.
+fn feed_counts(tally: &mut Tally, seeds: &SeededState, plan: &AuthorizedPlan, backlog: &mut Backlog, until_ms: u64) -> Result<(), QueryError> {
+    for _ in 0..u32::MAX {
+        let Some(at) = backlog.next_series(until_ms) else { break; };
+        let mut count = 0u64;
+        for _ in 0..u32::MAX {
+            let Some((_, next)) = backlog.next_of(at, until_ms) else { break; };
+            let Next::Point(point) = next else { continue; };
+            let Ok(point) = u32::try_from(point) else { return Err(QueryError::Limit); };
+            count = count.saturating_add(backlog.frame().point_integer(at, point).ok_or(QueryError::Invalid)?);
+        }
+        if let Some(series) = backlog.frame().series().get(at as usize) {
+            let who = named(series)?;
+            let is_kind = match plan.kind() { QueryKind::Events { kind: Some(kind), .. } => kind.as_str() == series.metric.as_str(), _ => true };
+            if count > 0 && is_kind && is_counted(&who, plan)? { tally.add(plan, seeds, &who, count)?; }
+        }
+        backlog.wait(at)?;
+    }
+    Ok(())
+}
+
+/// Takes events up to a time, but no more than the log has room for, so that each is in some group.
+fn feed_events(events: &mut Events, plan: &AuthorizedPlan, max_events: u32, backlog: &mut Backlog, until_ms: u64) -> Result<(), QueryError> {
+    for _ in 0..max_events {
+        let Some(at) = backlog.next_event(until_ms) else { break; };
+        let Some(stored) = backlog.frame().events().get(at) else { return Err(QueryError::Invalid); };
+        let Some(event) = event_of(stored, plan)? else { continue; };
+        let identity = Identity { emitter_id: stored.emitter, run_id: stored.run, seq: stored.seq, scope: metrics_live::group::own(stored.scope.as_str())? };
+        events.cursor = events.cursor.saturating_add(1);
+        if events.log.insert(events.cursor, identity, Some(event))? { events.log.trim(); }
+    }
+    Ok(())
+}
+
+impl View {
+    pub fn new(plan: AuthorizedPlan, seeds: SeededState, config: &ServeConfig, now_ms: u64) -> Result<View, QueryError> {
+        config.check()?;
+        let kind = match plan.kind() {
+            QueryKind::Metrics { .. } => Kind::Metrics(Metrics {
+                evaluator: Evaluator::new(&plan, &seeds, &config.live, now_ms)?, numbers: Order::new(seeds.prefix(7, "")), names: Vec::new(), kept: 0, cursor: 0,
+            }),
+            QueryKind::Events { rollup: None, .. } => Kind::Events(Events { log: EventLog::new(&seeds, config.live.max_events), cursor: 0, now_ms, window_ms: config.event_window_ms }),
+            QueryKind::Events { rollup: Some(_), .. } => Kind::Counts(Tally::new(&plan, &seeds, config.live.max_groups, now_ms)),
+        };
+        let columns = columns_of(&plan);
+        Ok(View { plan, seeds, kind, columns, max_series: config.max_series, max_events: config.live.max_events, shown: 0 })
+    }
+
+    pub fn plan(&self) -> &AuthorizedPlan { &self.plan }
+
+    /// How long something can still change what the view says.
+    pub fn horizon_ms(&self) -> u64 {
+        match &self.kind { Kind::Metrics(metrics) => metrics.evaluator.spec().horizon_ms(), Kind::Events(events) => events.window_ms, Kind::Counts(_) => self.plan.window().staleness_ms }
+    }
+
+    /// How much earlier than its range a view has to read, so that its first window is full. A count is only of its range.
+    pub fn lead_ms(&self) -> u64 { match &self.kind { Kind::Metrics(metrics) => metrics.evaluator.spec().horizon_ms(), _ => 0 } }
+
+    /// Groups, series and events that the view holds.
+    pub fn sizes(&self) -> (u32, u32, u32) {
+        match &self.kind {
+            Kind::Metrics(metrics) => (metrics.evaluator.group_count(), metrics.evaluator.series_count(), 0),
+            Kind::Events(events) => (0, 0, events.log.len()),
+            Kind::Counts(tally) => (tally.group_count(), 0, 0),
+        }
+    }
+
+    /// Goes to a time with all that is up to `until_ms`. After an error the view says nothing true any more.
+    pub fn feed(&mut self, backlog: &mut Backlog, until_ms: u64, now_ms: u64) -> Result<(), QueryError> {
+        let View { plan, seeds, kind, max_series, max_events, .. } = self;
+        match kind {
+            Kind::Metrics(metrics) => { metrics.evaluator.start(now_ms); feed_points(metrics, seeds, plan, *max_series, backlog, until_ms) }
+            Kind::Events(events) => { events.now_ms = events.now_ms.max(now_ms); feed_events(events, plan, *max_events, backlog, until_ms) }
+            Kind::Counts(tally) => { tally.start(now_ms); feed_counts(tally, seeds, plan, backlog, until_ms) }
+        }
+    }
+
+    /// Lets go of what is over by a time.
+    pub fn advance(&mut self, now_ms: u64) -> Result<(), QueryError> {
+        match &mut self.kind {
+            Kind::Metrics(metrics) => { metrics.evaluator.start(now_ms); metrics.evaluator.advance() }
+            Kind::Events(events) => { events.now_ms = events.now_ms.max(now_ms); events.log.expire(events.now_ms.saturating_sub(events.window_ms)); Ok(()) }
+            Kind::Counts(tally) => { tally.start(now_ms); tally.advance(); Ok(()) }
+        }
+    }
+
+    /// If nothing comes, the view says the same up to this time.
+    pub fn idle_until(&mut self) -> u64 {
+        match &mut self.kind { Kind::Metrics(metrics) => metrics.evaluator.idle_until(), Kind::Events(_) => u64::MAX, Kind::Counts(tally) => tally.idle_until() }
+    }
+
+    /// Whether readers have nothing now.
+    pub fn is_empty(&self) -> bool { self.shown == 0 }
+
+    /// Merges the histograms again that a frame needs. After an error the view says nothing true any more.
+    pub fn settle(&mut self, is_keyframe: bool) -> Result<(), QueryError> {
+        match &mut self.kind { Kind::Metrics(metrics) => metrics.evaluator.merge_again(is_keyframe), _ => Ok(()) }
+    }
+
+    /// What changed since the last `commit`. Without memory the same can be asked for again.
+    pub fn draft(&mut self, is_keyframe: bool) -> Result<Draft, QueryError> {
+        let had = self.shown;
+        let (changes, has_count) = match &mut self.kind {
+            Kind::Metrics(metrics) => (metrics.evaluator.changes(is_keyframe)?, false),
+            // The same count as before is one of its own.
+            Kind::Counts(tally) => (tally.changes(is_keyframe)?, tally.has_news()),
+            Kind::Events(events) => {
+                let shown = if events.log.has_events() { 1 } else { 0 };
+                return Ok(Draft { changes: None, is_keyframe, is_news: events.log.has_news() || (is_keyframe && had.max(shown) > 0), shown });
+            }
+        };
+        let named = changes.0.named.len() as u64;
+        let shown = if is_keyframe { named } else { had.saturating_add(named).saturating_sub(changes.0.removed.len() as u64) };
+        let is_news = has_count || if is_keyframe { had.max(named) > 0 } else { !changes.0.is_empty() };
+        Ok(Draft { changes: Some(changes), is_keyframe, is_news, shown })
+    }
+
+    pub fn quality(&self, is_keyframe: bool) -> DataQuality {
+        match &self.kind {
+            Kind::Metrics(metrics) => metrics.evaluator.quality(),
+            Kind::Events(events) => if events.log.lacks(is_keyframe) { DataQuality::CARDINALITY_SHED } else { DataQuality::EXACT },
+            Kind::Counts(tally) => tally.quality(),
+        }
+    }
+
+    /// Changes nothing, so it can be done again without memory.
+    pub fn write(&self, draft: &Draft, sequence: u64, at_ms: u64, quality: DataQuality) -> Result<Vec<u8>, QueryError> {
+        match (&self.kind, &draft.changes) {
+            (Kind::Metrics(metrics), Some((changes, _))) => metrics.evaluator.write(changes, self.columns, sequence, at_ms, quality),
+            (Kind::Counts(tally), Some((changes, _))) => tally.write(changes, self.columns, sequence, at_ms, quality),
+            (Kind::Events(events), None) => events.log.write(draft.is_keyframe, sequence, at_ms, quality),
+            _ => Err(QueryError::Invalid),
+        }
+    }
+
+    /// Takes note that readers have a draft, or that it said nothing.
+    pub fn commit(&mut self, draft: Draft) {
+        let Draft { changes, shown, .. } = draft;
+        self.shown = shown;
+        match (&mut self.kind, changes) {
+            (Kind::Metrics(metrics), Some((changes, first))) => metrics.evaluator.commit(&changes, first),
+            (Kind::Counts(tally), Some((changes, first))) => tally.commit(&changes, first),
+            (Kind::Events(events), _) => events.log.commit(events.cursor),
+            _ => (),
+        }
+    }
+}

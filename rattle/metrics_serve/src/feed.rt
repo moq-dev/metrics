@@ -1,0 +1,196 @@
+//! What a series, a point or an event of the store is to a plan, and the points of a frame in the order of their times.
+//!
+//! The store gives what a plan asks for, but a view doesn't take its word for it: `standing_of` and `event_of` judge each
+//! one again, by the code that a live view has.
+
+ghost { from Rattle.metrics_query.specs use boundary_prefix };
+ghost { use Rattle.metrics_core.types as core_types };
+ghost { use Rattle.metrics_live.types as live_types };
+
+use metrics_block::{OverflowClass, Series, SeriesKind};
+use metrics_core::NonNegativeFinite;
+use metrics_live::order::Order;
+use metrics_live::route::{self, Named, Parts, Standing};
+use metrics_live::spec::Spec;
+use metrics_query::{AuthorizedPlan, QueryError};
+use metrics_ring::{SeriesClass, StreamKind};
+use metrics_ring::series::PointValue;
+use metrics_sketch::ExpHistogram;
+use metrics_store::RangeFrame;
+use metrics_wire::{CounterValue, GaugeValue};
+use metrics_wire::model::{Event, Label, Labels, WireError};
+
+fn of_wire(error: WireError) -> QueryError { if error == WireError::Allocation { QueryError::Allocation } else { QueryError::Invalid } }
+
+/// The kind that the ring had, whose meaning for a plan is the same. Nothing for a count of events.
+pub fn kind_of(kind: SeriesKind) -> Option<StreamKind> {
+    match kind {
+        SeriesKind::CounterInt => Some(StreamKind::DeltaInteger),
+        SeriesKind::CounterFloat => Some(StreamKind::DeltaFloat),
+        SeriesKind::CumulativeInt => Some(StreamKind::CumulativeInteger),
+        SeriesKind::CumulativeFloat => Some(StreamKind::CumulativeFloat),
+        SeriesKind::Histogram => Some(StreamKind::DeltaHistogram),
+        SeriesKind::CumulativeHistogram => Some(StreamKind::CumulativeHistogram),
+        SeriesKind::GaugeInt | SeriesKind::GaugeIntRollup => Some(StreamKind::GaugeInteger),
+        SeriesKind::GaugeFloat | SeriesKind::GaugeFloatRollup => Some(StreamKind::GaugeFloat),
+        SeriesKind::EventCount => None,
+    }
+}
+
+pub fn named(series: &Series) -> Result<Named<'_>, QueryError>
+    ensures { (scope : _) (name : _) → series.now.scope ≡ Some scope → result ≡ Ok name → name.scope.now ≡ scope.text }
+{
+    let class = match series.class {
+        OverflowClass::Exact => SeriesClass::Exact,
+        OverflowClass::OverflowDetail => SeriesClass::Overflow(metrics_ring::OverflowClass::Detail),
+        OverflowClass::OverflowCatchAll => SeriesClass::Overflow(metrics_ring::OverflowClass::CatchAll),
+    };
+    let scope = match &series.scope { Some(scope) => scope.as_str(), None => "" };
+    Ok(Named { scope, class, labels: labels_of(series)? })
+}
+
+fn labels_of(series: &Series) -> Result<Vec<(&str, Option<&str>)>, QueryError> {
+    let mut labels = Vec::new();
+    for label in &series.labels {
+        labels.try_push((label.key.as_str(), if label.is_folded { None } else { Some(label.value.as_str()) })).map_err(|_| QueryError::Allocation)?;
+    }
+    Ok(labels)
+}
+
+/// The only judge of what a view of metrics may count.
+pub fn standing_of(name: &Named<'_>, kind: StreamKind, plan: &AuthorizedPlan, parts: &Parts<'_>, spec: &Spec) -> Result<Option<Standing>, QueryError>
+    ensures granted {
+        (p : _) → plan.now.grant ≡ core_types.scope-Grant.Prefix p → result ≡ Ok (Some live_types.route-Standing.Counted) →
+        boundary_prefix p.text name.now.scope.now ≡ true
+    }
+    ensures selected { result ≡ Ok (Some live_types.route-Standing.Counted) → boundary_prefix plan.now.plan.scope.prefix.text name.now.scope.now ≡ true }
+{ route::standing(name, kind, plan, parts, spec) }
+
+/// Whether a view of event counts may count a series.
+pub fn is_counted(name: &Named<'_>, plan: &AuthorizedPlan) -> Result<bool, QueryError>
+    ensures granted {
+        (p : _) → plan.now.grant ≡ core_types.scope-Grant.Prefix p → result ≡ Ok true → boundary_prefix p.text name.now.scope.now ≡ true
+    }
+    ensures selected { result ≡ Ok true → boundary_prefix plan.now.plan.scope.prefix.text name.now.scope.now ≡ true }
+{
+    if route::place_in(name, plan)? != route::Place::Selected { return Ok(false); }
+    Ok(route::matches(name, plan)? == route::Match::Yes)
+}
+
+/// An event as the ring had it, if the plan is about it. A label whose value was folded is left out, since it has none.
+pub fn event_of(event: &metrics_block::Event, plan: &AuthorizedPlan) -> Result<Option<Event>, QueryError>
+    ensures granted {
+        (p : _) (taken : _) → plan.now.grant ≡ core_types.scope-Grant.Prefix p → result ≡ Ok (Some taken) → boundary_prefix p.text taken.scope.text ≡ true
+    }
+    ensures selected { (taken : _) → result ≡ Ok (Some taken) → boundary_prefix plan.now.plan.scope.prefix.text taken.scope.text ≡ true }
+{
+    let taken = copy(event)?;
+    if metrics_live::events::matches(plan, &taken)? { Ok(Some(taken)) } else { Ok(None) }
+}
+
+fn copy(event: &metrics_block::Event) -> Result<Event, QueryError> {
+    let mut pairs = Vec::new();
+    for label in &event.labels {
+        if label.is_folded { continue; }
+        pairs.try_push(Label::new_internal(label.key.as_str(), label.value.as_str()).map_err(of_wire)?).map_err(|_| QueryError::Allocation)?;
+    }
+    let labels = Labels::new_internal(pairs).map_err(of_wire)?;
+    let mut out = Event::new_internal(event.seq, event.ts_ms, event.scope.as_str(), event.kind.as_str(), labels).map_err(of_wire)?;
+    for (key, value) in &event.fields { out.push_field(key.as_str(), value.as_str()).map_err(of_wire)?; }
+    Ok(out)
+}
+
+/// One point as a view takes it. A histogram comes beside its value.
+pub fn point_of(frame: &RangeFrame, series: u32, at: usize) -> Result<(PointValue, Option<ExpHistogram>), QueryError> {
+    let at = u32::try_from(at).map_err(|_| QueryError::Limit)?;
+    let value = match frame.series_kind(series) {
+        Some(SeriesKind::CounterInt | SeriesKind::CumulativeInt | SeriesKind::EventCount) => frame.point_integer(series, at).map(|value| PointValue::Counter(CounterValue::Integer(value))),
+        Some(SeriesKind::CounterFloat | SeriesKind::CumulativeFloat) => match frame.point_real(series, at) {
+            Some(value) => NonNegativeFinite::new(value.get()).map(|value| PointValue::Counter(CounterValue::Float(value))),
+            None => None,
+        },
+        Some(SeriesKind::GaugeInt) => frame.point_signed(series, at).map(|value| PointValue::Gauge(GaugeValue::Integer(value))),
+        Some(SeriesKind::GaugeFloat) => frame.point_real(series, at).map(|value| PointValue::Gauge(GaugeValue::Float(value))),
+        Some(SeriesKind::Histogram | SeriesKind::CumulativeHistogram) => return Ok((PointValue::Histogram, Some(frame.point_histogram(series, at)?.ok_or(QueryError::Invalid)?))),
+        // A frame only has the last sample of a gauge that was rolled up, as a gauge.
+        Some(SeriesKind::GaugeIntRollup | SeriesKind::GaugeFloatRollup) | None => None,
+    };
+    Ok((value.ok_or(QueryError::Invalid)?, None))
+}
+
+#[derive(Copy, Clone, Drop)]
+struct Place { point: usize, end: usize }
+
+/// What comes next of a series.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum Next { Point(usize), End }
+
+/// A frame that is taken in bit by bit, by time and not by series.
+#[derive(Drop)]
+pub struct Backlog {
+    frame: RangeFrame,
+    places: Vec<Place>,
+    /// Each series that has something left, by the time of that.
+    order: Order<(u64, u32), ()>,
+    event: usize,
+}
+
+impl Backlog {
+    pub fn new(frame: RangeFrame, seed: u64) -> Result<Backlog, QueryError> {
+        let mut backlog = Backlog { frame, places: Vec::new(), order: Order::new(seed), event: 0 };
+        backlog.places.try_resize(backlog.frame.series().len(), Place { point: 0, end: 0 }).map_err(|_| QueryError::Allocation)?;
+        for series in 0..backlog.frame.series_count() { backlog.wait(series)?; }
+        Ok(backlog)
+    }
+
+    pub fn frame(&self) -> &RangeFrame { &self.frame }
+
+    fn peek(&self, series: u32) -> Option<(u64, Next)> {
+        let chunk = &self.frame.series().get(series as usize)?.chunk;
+        let place = self.places.get(series as usize)?;
+        let end = chunk.ends().get(place.end).copied();
+        match chunk.timestamps().get(place.point).copied() {
+            // A sample at the very time of an end was there before it.
+            Some(at_ms) => match end { Some(end_ms) if end_ms < at_ms => Some((end_ms, Next::End)), _ => Some((at_ms, Next::Point(place.point))) },
+            None => Some((end?, Next::End)),
+        }
+    }
+
+    /// Lets a series wait for what it has left, at first and once all of it up to some time was taken.
+    pub fn wait(&mut self, series: u32) -> Result<(), QueryError> {
+        let Some((at_ms, _)) = self.peek(series) else { return Ok(()); };
+        if self.order.insert((at_ms, series), ()) { Ok(()) } else { Err(QueryError::Allocation) }
+    }
+
+    /// The time of the first point, end or event that is left.
+    pub fn next_ms(&self) -> Option<u64> {
+        let point = self.order.after(None).and_then(|first| self.order.at(first)).map(|first| (first.0).0);
+        let event = self.frame.events().get(self.event).map(|event| event.ts_ms);
+        match (point, event) { (Some(point), Some(event)) => Some(point.min(event)), (Some(only), None) | (None, Some(only)) => Some(only), (None, None) => None }
+    }
+
+    /// Goes to the next series that has something up to a time.
+    pub fn next_series(&mut self, until_ms: u64) -> Option<u32> {
+        let (at_ms, series) = *self.order.at(self.order.after(None)?)?.0;
+        if at_ms > until_ms { return None; }
+        self.order.remove(&(at_ms, series));
+        Some(series)
+    }
+
+    /// Takes the next point or end of that series, if it is up to the time. `wait` has to follow the last of them.
+    pub fn next_of(&mut self, series: u32, until_ms: u64) -> Option<(u64, Next)> {
+        let (at_ms, next) = self.peek(series)?;
+        if at_ms > until_ms { return None; }
+        let place = self.places.get_mut(series as usize)?;
+        match next { Next::Point(_) => place.point = place.point.saturating_add(1), Next::End => place.end = place.end.saturating_add(1) }
+        Some((at_ms, next))
+    }
+
+    /// The place of the next event up to a time.
+    pub fn next_event(&mut self, until_ms: u64) -> Option<usize> {
+        let at = self.event;
+        if self.frame.events().get(at)?.ts_ms > until_ms { return None; }
+        self.event = at.saturating_add(1);
+        Some(at)
+    }
+}

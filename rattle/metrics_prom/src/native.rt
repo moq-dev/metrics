@@ -5,6 +5,7 @@
 
 use metrics_core::{Finite, NonNegativeFinite};
 use metrics_wire::model::{BucketLimit, BucketRun, ExpHistogram, SampleValue, Scale, SketchError, MAX_HISTOGRAM_RUNS};
+use metrics_sketch::mapping::{bounds, populated, zero_boundary};
 use crate::auth::{PromError, Reason};
 use crate::collect::STALE_NAN;
 
@@ -46,8 +47,8 @@ impl Native {
 
     /// What is to be stored, or why it can't be.
     pub(crate) fn read(&self) -> Result<Result<SampleValue, Reason>, PromError> {
-        if self.sum == STALE_NAN { return Ok(Ok(SampleValue::EndOfSeries)); }
         if self.unsupported || self.schema < MIN_SCHEMA || self.schema > MAX_SCHEMA { return Ok(Err(Reason::Unsupported)); }
+        if self.sum == STALE_NAN { return Ok(Ok(SampleValue::EndOfSeries)); }
         match self.sketch() {
             Ok(histogram) => Ok(Ok(SampleValue::Histogram(histogram))),
             Err(SketchError::Allocation) => Err(PromError::Allocation),
@@ -61,6 +62,10 @@ impl Native {
         let sum = Finite::from_bits(self.sum).ok_or(SketchError::Overflow)?;
         let mut positive = self.positive.runs()?;
         let mut negative = self.negative.runs()?;
+        let scale_value = i8::try_from(self.schema).map_err(|_| SketchError::InvalidScale)?;
+        let edge = zero_boundary(threshold, Scale::new(scale_value)?);
+        validate_original(&positive, scale_value, edge)?;
+        validate_original(&negative, scale_value, edge)?;
         // Prometheus has no limit of its own. Halving the scale joins two buckets into one that covers just both, and
         // at the smallest one all finite floats fit in 132.
         for _ in MIN_SCHEMA..MAX_SCHEMA {
@@ -81,7 +86,11 @@ impl Side {
         let mut deltas = self.deltas.iter();
         let mut index = 0i64;
         let mut count = 0i64;
+        let mut previous = None;
+        let mut first_span = true;
         for span in &self.spans {
+            if !first_span && span.offset < 0 { return Err(SketchError::InvalidRuns); }
+            first_span = false;
             index = index.checked_add(span.offset as i64).ok_or(SketchError::InvalidRuns)?;
             for _ in 0..span.length {
                 let Some(delta) = deltas.next() else { return Err(SketchError::InvalidRuns); };
@@ -89,13 +98,29 @@ impl Side {
                 let Ok(size) = u64::try_from(count) else { return Err(SketchError::InvalidRuns); };
                 let offset = index.checked_sub(1).ok_or(SketchError::InvalidRuns)?;
                 let Ok(offset) = i32::try_from(offset) else { return Err(SketchError::InvalidRuns); };
-                if size > 0 { runs.try_push(BucketRun { offset, count: size }).map_err(|_| SketchError::Allocation)?; }
+                if size > 0 {
+                    if let Some(previous) = previous {
+                        if offset <= previous { return Err(SketchError::InvalidRuns); }
+                    }
+                    runs.try_push(BucketRun { offset, count: size }).map_err(|_| SketchError::Allocation)?;
+                    previous = Some(offset);
+                }
                 index = index.checked_add(1).ok_or(SketchError::InvalidRuns)?;
             }
         }
         if deltas.next().is_some() { return Err(SketchError::InvalidRuns); }
         Ok(runs)
     }
+}
+
+fn validate_original(runs: &[BucketRun], scale: i8, edge: i32) -> Result<(), SketchError> {
+    let (lo, hi) = bounds(scale);
+    for run in runs {
+        if run.offset < lo || run.offset > hi || run.offset < edge || !populated(run.offset, scale) {
+            return Err(SketchError::InvalidRuns);
+        }
+    }
+    Ok(())
 }
 
 fn halve(runs: &mut Vec<BucketRun>) -> Result<(), SketchError> {

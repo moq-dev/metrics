@@ -3,12 +3,20 @@
 use metrics_core::{CoreError, Grant, PrincipalRole, Scope};
 use crate::report::{core_error, OtlpError};
 
+ghost { use Rattle.metrics_core.types as core_types };
+ghost { from Rattle.metrics_core.specs use boundary_prefix, relay_name, system_scope };
+ghost { from std.Bool use ◌||◌ };
+
 /// The base lies within the grant, or there is no principal.
 #[derive(Drop)]
 pub struct Principal {
     grant: Grant,
     role: PrincipalRole,
     base: Scope,
+    ghost valid: {
+        ((p : _) → grant ≡ core_types.scope-Grant.Prefix p → boundary_prefix p.text base.text ≡ true)
+        × ((system_scope base.text ≡ true) → role ≡ core_types.scope-PrincipalRole.System)
+    },
 }
 
 impl Principal {
@@ -32,9 +40,22 @@ impl Principal {
 
     pub(crate) fn base(&self) -> &Scope { &self.base }
 
-    pub(crate) fn allows_scope(&self, scope: &Scope) -> bool {
+    pub(crate) fn allows_scope(&self, scope: &Scope) -> bool
+        ensures confined {
+            (p : _) → self.now.grant ≡ core_types.scope-Grant.Prefix p
+                → result ≡ true → boundary_prefix p.text scope.now.text ≡ true
+        }
+        ensures relay {
+            result ≡ true → self.now.role ≡ core_types.scope-PrincipalRole.Relay → system_scope scope.now.text ≡ false
+        }
+    {
         self.grant.allows(scope) && (self.role == PrincipalRole::System || !scope.is_system_scope())
     }
 
-    pub(crate) fn allows_name(&self, scope: &Scope, name: &str) -> bool { self.role.allows_write(scope, name) }
+    pub(crate) fn allows_name(&self, scope: &Scope, name: &str) -> bool
+        ensures tenant {
+            result ≡ true → self.now.role ≡ core_types.scope-PrincipalRole.Tenant
+                → (system_scope scope.now.text || relay_name name.now) ≡ false
+        }
+    { self.role.allows_write(scope, name) }
 }

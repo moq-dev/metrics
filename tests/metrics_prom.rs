@@ -320,6 +320,23 @@ fn the_start_of_a_sample_is_the_last_one_before_it() {
 }
 
 #[test]
+fn created_lines_outside_time_are_discarded() {
+    let decoded = openmetrics(
+        "# TYPE a counter\n\
+         a_total{x=\"1\"} 2 10\n\
+         a_created{x=\"1\"} 1e300\n\
+         # EOF\n",
+    );
+    assert_eq!(
+        dump(&decoded),
+        [format!(
+            "{SCOPE} a_total{{x=1}} CumulativeCounterFloat @10000 start=? 2.0"
+        )]
+    );
+    assert_eq!(losses(&decoded), NO_LOSS.replace("starts=0", "starts=1"));
+}
+
+#[test]
 fn malformed_text_refuses_the_whole_request() {
     use TextFormat::{OpenMetrics, Prometheus};
     for line in [
@@ -342,6 +359,7 @@ fn malformed_text_refuses_the_whole_request() {
         "a{=\"d\"} 1",
         "a{\"\"=\"d\"} 1",
         "a{b=\"1\",b=\"2\"} 1",
+        "a{b=\"\",b=\"\"} 1",
         "a{moq_scope=\"tenant\",moq_scope=\"tenant\"} 1",
         "a{moq_scope=\"tenant//b\"} 1",
         "a{moq_scope=\"tenant/..\"} 1",
@@ -352,6 +370,8 @@ fn malformed_text_refuses_the_whole_request() {
         "a 1 # {} 1",
         "a 1\r",
         "# TYPE a",
+        "# TYPE \"\" counter",
+        "# TYPE \"a\"counter",
         "# TYPE a nonsense",
         "# TYPE a counter gauge",
         "# TYPE 1 counter",
@@ -367,6 +387,10 @@ fn malformed_text_refuses_the_whole_request() {
     assert_eq!(refusal("", OpenMetrics), PromError::Truncated);
     assert_eq!(refusal("# EOF\na 1\n", OpenMetrics), PromError::Invalid);
     assert_eq!(refusal("a 1 x\n# EOF\n", OpenMetrics), PromError::Invalid);
+    assert_eq!(
+        refusal("a{b=\"c\"}1\n# EOF\n", OpenMetrics),
+        PromError::Invalid
+    );
     for text in ["", "\n \t\n", "# nothing\n#\n# HELP a\n", "# EOF"] {
         assert_eq!(prometheus(text).batch_count(), 0, "{text:?}");
     }
@@ -375,6 +399,39 @@ fn malformed_text_refuses_the_whole_request() {
         dump(&prometheus("\ta { b = \"c\" , }\t1  \t 7 ")),
         [format!("{SCOPE} a{{b=c}} GaugeFloat @7 start=? 1.0")]
     );
+}
+
+#[test]
+fn metric_and_type_names_need_a_separator() {
+    use TextFormat::{OpenMetrics, Prometheus};
+    for text in [
+        "foo-1\n",
+        "foo.5\n",
+        "foo+1\n",
+        "# TYPE \"a\"counter\na 1\n",
+    ] {
+        assert!(
+            matches!(
+                TENANT.text(text.as_bytes(), Prometheus),
+                Err(PromError::Invalid)
+            ),
+            "{text:?}"
+        );
+    }
+    assert!(matches!(
+        TENANT.text(b"a{b=\"c\"}1\n# EOF\n", OpenMetrics),
+        Err(PromError::Invalid)
+    ));
+}
+
+#[test]
+fn empty_labels_do_not_consume_the_label_limit() {
+    let labels: String = (0..64).map(|it| format!("l{it}=\"x\",")).collect();
+    let decoded = prometheus(&format!("many{{{labels}empty=\"\"}} 1\n"));
+    assert_eq!(decoded.batch_count(), 1);
+    let frame = encode_batch(&decoded, 0).unwrap();
+    let batch = Batch::decode(&frame).unwrap();
+    assert_eq!(batch.sample_label_count(0).unwrap(), 64);
 }
 
 #[test]

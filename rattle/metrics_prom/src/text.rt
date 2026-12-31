@@ -98,10 +98,16 @@ impl<'a> Lines<'a> {
         line.eat(b'#');
         line.skip_blanks();
         match line.token() {
-            "EOF" if format == TextFormat::OpenMetrics => self.ended = true,
+            "EOF" if format == TextFormat::OpenMetrics => {
+                line.finish()?;
+                self.ended = true;
+            }
             "TYPE" => {
                 line.skip_blanks();
                 let name = if line.peek() == Some(b'"') { line.quoted()? } else { Text::Raw(line.name(true)?) };
+                if name.as_str().is_empty() || !matches!(line.peek(), Some(byte) if is_blank(byte)) {
+                    return Err(PromError::Invalid);
+                }
                 line.skip_blanks();
                 let metric = match line.token() {
                     "counter" => MetricType::Counter,
@@ -196,14 +202,24 @@ impl<'a> Line<'a> {
     }
 
     /// A name, labels in braces, or both. A name that needs quotes is in the braces.
-    fn series(&mut self) -> Result<Series<'a>, PromError> {
+    fn series(&mut self, format: TextFormat) -> Result<Series<'a>, PromError> {
         let mut series = Series::new();
-        if self.peek() != Some(b'{') { series.set_name(Text::Raw(self.name(true)?))?; }
+        if self.peek() != Some(b'{') {
+            series.set_name(Text::Raw(self.name(true)?))?;
+            if self.peek() != Some(b'{') && !matches!(self.peek(), Some(byte) if is_blank(byte)) {
+                return Err(PromError::Invalid);
+            }
+        }
         self.skip_blanks();
         if !self.eat(b'{') { return Ok(series); }
         for _ in 0..self.text.len() {
             self.skip_blanks();
-            if self.eat(b'}') { return Ok(series); }
+            if self.eat(b'}') {
+                if format == TextFormat::OpenMetrics && self.peek().is_some() && !matches!(self.peek(), Some(byte) if is_blank(byte)) {
+                    return Err(PromError::Invalid);
+                }
+                return Ok(series);
+            }
             self.label(&mut series)?;
             self.skip_blanks();
             if !self.eat(b',') && self.peek() != Some(b'}') { return Err(PromError::Invalid); }
@@ -305,12 +321,16 @@ fn read_created(text: &str, format: TextFormat, collector: &mut Collector<'_>) -
     for _ in 0..text.len() {
         let Some(mut line) = lines.next_sample(format)? else { break; };
         let Some(family) = &lines.family else { continue; };
-        let series = line.series()?;
+        let series = line.series(format)?;
         if !family.is_created(series.name()?) { continue; }
         let scope = collector.authorize(&series)?;
         line.skip_blanks();
         let start = millis_of(number(line.token())?);
-        read_time(&mut line, format)?;
+        let time = read_time(&mut line, format)?;
+        if matches!(time, Time::Outside) {
+            collector.discard_start();
+            continue;
+        }
         let Some(labels) = series.labels()? else {
             collector.discard_start();
             continue;
@@ -358,7 +378,7 @@ fn read_time(line: &mut Line<'_>, format: TextFormat) -> Result<Time, PromError>
 }
 
 fn read_sample(mut line: Line<'_>, format: TextFormat, family: Option<&Family<'_>>, created: &[Created], collector: &mut Collector<'_>) -> Result<(), PromError> {
-    let series = line.series()?;
+    let series = line.series(format)?;
     let name = series.name()?;
     // The first pass has read it.
     if let Some(family) = family { if family.is_created(name) { return Ok(()); } }

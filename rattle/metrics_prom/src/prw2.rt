@@ -6,6 +6,10 @@ use crate::auth::{PromError, Reason, Series, Text};
 use crate::collect::{Collector, Context, Decoded, MetricType, Times, MAX_REQUEST_BYTES};
 use crate::native::{Native, Side, Span};
 
+/// Native spans are folded before they reach the wire's 160-run cap. This bound keeps hostile packed deltas from
+/// allocating in proportion to the full request while retaining the largest supported wide-histogram inputs.
+const MAX_NATIVE_DELTAS: usize = 65_536;
+
 /// The value of one field. A cursor never looks past the message that it was made for.
 #[derive(Copy, Clone, Drop)]
 enum Value<'a> { Varint(u64), Fixed64(u64), Fixed32, Bytes(&'a [u8]) }
@@ -19,7 +23,19 @@ struct Cursor<'a> { data: &'a [u8], at: usize }
 impl<'a> Cursor<'a> {
     fn new(data: &'a [u8]) -> Cursor<'a> { Cursor { data, at: 0 } }
 
-    fn varint(&mut self) -> Result<u64, PromError> { get_varint(self.data, &mut self.at).ok_or(PromError::Invalid) }
+    fn varint(&mut self) -> Result<u64, PromError> {
+        let mut value = 0u64;
+        for shift in [0u32, 7, 14, 21, 28, 35, 42, 49, 56, 63] {
+            let Some(byte) = self.data.get(self.at).copied() else { return Err(PromError::Truncated); };
+            self.at = self.at.saturating_add(1);
+            if shift >= 64 { return Err(PromError::Invalid); }
+            if shift == 63 && byte > 1 { return Err(PromError::Invalid); }
+            if shift > 0 && byte == 0 { return Err(PromError::Invalid); }
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 { return Ok(value); }
+        }
+        Err(PromError::Invalid)
+    }
 
     fn take(&mut self, length: u64) -> Result<&'a [u8], PromError> {
         let length = usize::try_from(length).map_err(|_| PromError::Truncated)?;
@@ -174,11 +190,16 @@ fn read_series(data: &[u8], symbols: &[&str], collector: &mut Collector<'_>) -> 
             2 => {
                 floats = true;
                 let sample = read_sample(field.value.bytes()?)?;
-                (times_of(sample.timestamp, sample.start), metric.float(series.name()?, sample.value))
+                let reading = metric.float(series.name()?, sample.value);
+                if sample.start < 0 && matches!(reading, Ok((SeriesKind::CumulativeCounterFloat, _))) {
+                    collector.discard_start();
+                }
+                (times_of(sample.timestamp, sample.start), reading)
             }
             3 => {
                 histograms = true;
                 let mut native = read_histogram(field.value.bytes()?)?;
+                if native.start < 0 && metric != MetricType::GaugeHistogram { collector.discard_start(); }
                 if metric == MetricType::GaugeHistogram { native.unsupported = true; }
                 let value = match native.read()? { Ok(value) => Ok((SeriesKind::CumulativeHistogram, value)), Err(reason) => Err(reason) };
                 (times_of(native.timestamp, native.start), value)
@@ -295,6 +316,7 @@ fn read_deltas(value: Value<'_>, side: &mut Side) -> Result<(), PromError> {
     let mut deltas = Integers::new(value)?;
     for _ in 0..deltas.limit() {
         let Some(delta) = deltas.next()? else { break; };
+        if side.deltas.len() >= MAX_NATIVE_DELTAS { return Err(PromError::Limit); }
         side.deltas.try_push(unzigzag(delta)).map_err(|_| PromError::Allocation)?;
     }
     Ok(())

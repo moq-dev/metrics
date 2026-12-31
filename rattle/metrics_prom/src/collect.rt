@@ -124,6 +124,7 @@ pub(crate) struct Collector<'a> {
     referred: usize,
     /// Where the last incomplete scope is.
     incomplete: usize,
+    ghost valid: { samples ≤ 1024 },
 }
 
 impl<'a> Collector<'a> {
@@ -198,7 +199,9 @@ impl<'a> Collector<'a> {
         self.place(sample)
     }
 
-    fn place(&mut self, sample: MetricSample) -> Result<(), PromError> {
+    fn place(&mut self, sample: MetricSample) -> Result<(), PromError>
+        ensures { self.new.samples ≤ 1024 }
+    {
         let bytes = decoded_bytes(&sample);
         let strings = match self.out.batches.last() {
             Some(batch) => fresh_strings(batch.groups().last(), &sample),
@@ -212,6 +215,7 @@ impl<'a> Collector<'a> {
             self.samples = self.samples.saturating_add(1);
             self.strings = self.strings.saturating_add(strings);
         } else {
+            if bytes > MAX_DECODED_BYTES || strings > MAX_DICTIONARY_ENTRIES { return Err(PromError::Limit); }
             let index = self.out.batches.len();
             if index as u64 >= self.context.max_batches as u64 { return Err(PromError::Limit); }
             let id = self.context.batch_id.checked_add(index as u64).ok_or(PromError::Limit)?;

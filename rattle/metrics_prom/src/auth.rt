@@ -10,6 +10,7 @@ ghost { from std.Bool use ◌||◌ };
 /// The label that names the scope of a series. It is never stored as a label.
 pub const SCOPE_LABEL: &str = "moq_scope";
 const NAME_LABEL: &str = "__name__";
+const MAX_SEEN_LABEL_KEYS: usize = 4096;
 
 /// Any of these refuses the whole request.
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
@@ -109,20 +110,21 @@ impl<'a> Text<'a> {
 }
 
 #[derive(Drop)]
-struct Pair<'a> { key: Text<'a>, value: Text<'a> }
+struct Pair<'a> { key: usize, value: Text<'a> }
 
 /// The labels of a series as they were sent, but for its name and scope.
 #[derive(Drop)]
 pub(crate) struct Series<'a> {
     name: Option<Text<'a>>,
     scope: Option<Text<'a>>,
+    keys: Vec<Text<'a>>,
     pairs: Vec<Pair<'a>>,
     /// There were more labels than the wire carries. The rest weren't kept.
     oversized: bool,
 }
 
 impl<'a> Series<'a> {
-    pub(crate) fn new() -> Series<'a> { Series { name: None, scope: None, pairs: Vec::new(), oversized: false } }
+    pub(crate) fn new() -> Series<'a> { Series { name: None, scope: None, keys: Vec::new(), pairs: Vec::new(), oversized: false } }
 
     pub(crate) fn add(&mut self, key: Text<'a>, value: Text<'a>) -> Result<(), PromError> {
         if key.as_str() == NAME_LABEL { return self.set_name(value); }
@@ -132,13 +134,19 @@ impl<'a> Series<'a> {
             return Ok(());
         }
         if key.as_str().is_empty() { return Err(PromError::Invalid); }
+        if self.keys.len() >= MAX_SEEN_LABEL_KEYS {
+            self.oversized = true;
+            return Ok(());
+        }
+        let key_index = self.keys.len();
+        self.keys.try_push(key).map_err(|_| PromError::Allocation)?;
         // To Prometheus an empty label is an absent one.
         if value.as_str().is_empty() { return Ok(()); }
         if self.pairs.len() >= MAX_LABELS {
             self.oversized = true;
             return Ok(());
         }
-        self.pairs.try_push(Pair { key, value }).map_err(|_| PromError::Allocation)
+        self.pairs.try_push(Pair { key: key_index, value }).map_err(|_| PromError::Allocation)
     }
 
     pub(crate) fn set_name(&mut self, name: Text<'a>) -> Result<(), PromError> {
@@ -147,7 +155,7 @@ impl<'a> Series<'a> {
         Ok(())
     }
 
-    pub(crate) fn has_label(&self, key: &str) -> bool { self.pairs.iter().any(|pair| pair.key.as_str() == key) }
+    pub(crate) fn has_label(&self, key: &str) -> bool { self.pairs.iter().any(|pair| self.keys.get(pair.key).is_some_and(|it| it.as_str() == key)) }
 
     pub(crate) fn name(&self) -> Result<&str, PromError> {
         match &self.name { Some(name) => Ok(name.as_str()), None => Err(PromError::Invalid) }
@@ -169,10 +177,25 @@ impl<'a> Series<'a> {
 
     /// The canonical labels, or none if the wire can't carry this series. A repeated label is an error.
     pub(crate) fn labels(&self) -> Result<Option<Labels>, PromError> {
+        let mut order: Vec<usize> = Vec::new();
+        for index in 0..self.keys.len() { order.try_push(index).map_err(|_| PromError::Allocation)?; }
+        let keys = &self.keys;
+        order.sort_unstable_by(|left, right| {
+            let left = keys.get(*left).map(|it| it.as_str()).unwrap_or("");
+            let right = keys.get(*right).map(|it| it.as_str()).unwrap_or("");
+            left.cmp(right)
+        });
+        let mut previous = None;
+        for index in &order {
+            let key = keys.get(*index).ok_or(PromError::Invalid)?.as_str();
+            if previous == Some(key) { return Err(PromError::Invalid); }
+            previous = Some(key);
+        }
         if self.oversized || !valid_text(self.name()?, MAX_NAME_BYTES) { return Ok(None); }
         let mut labels = Labels::empty();
         for pair in &self.pairs {
-            match labels.insert(pair.key.as_str(), pair.value.as_str()) {
+            let key = self.keys.get(pair.key).ok_or(PromError::Invalid)?.as_str();
+            match labels.insert(key, pair.value.as_str()) {
                 Ok(()) => {}
                 Err(WireError::Allocation) => return Err(PromError::Allocation),
                 Err(WireError::NonCanonical) => return Err(PromError::Invalid),

@@ -74,6 +74,8 @@ A request over any of these is refused with `Limit`. Symbols, spans and deltas t
 | Each series passes through `authorize` before anything of it is stored or left out. | **Tested** in both formats, with every role, for stored, dropped and empty series. |
 | Samples become what the tables above say, with their times, starts and losses. | **Tested** with text fixtures, two captures of Prometheus 3.16.0, and seeded requests against a model. |
 | Native histograms keep every count and the edges of every bucket. | **Tested** against edges computed apart from the crate, for every schema and for halved scales. |
+| Native histogram spans are monotone and every populated run is in the original schema domain before any scale halving. | **Tested** by the span and original-domain checks in [native.rt](src/native.rt), with wide and malformed inputs in [metrics_prom.rs](../../tests/metrics_prom.rs). |
+| Collector text references, samples, strings and labels stay within the configured batch budgets. | **Tested** by the `Collector` budget state and `has_room` checks in [collect.rt](src/collect.rt). |
 | Numbers are read to the nearest float, and seconds to the nearest millisecond. | **Tested** with Rust's reader as the oracle. |
 | Every batch can be encoded, and its frame decodes to the same. | **Tested** for every accepted request of the suite, including mutated ones and those that fill a batch by samples, bytes or dictionary. |
 | A refused allocation gives `Allocation` and leaks nothing. | **Tested** by refusing each allocation in turn. |

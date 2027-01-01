@@ -19,5 +19,6 @@ Non-goals: capping legitimate large-batch decoding beyond a generous multiplier,
 
 ## Required
 
-- [Fix metrics_store clock/admit, O(N) dedup DoS, BlockCache LRU, and native_ffi durability bugs](/quest/m2/store-durability-and-cache-hardening.md) - bounds `rattle/metrics_store/native_ffi/zstd.rs` decompression allocation against frame content size so the guard starts green
+- [Delete metrics_store_linux, deduplicate zstd FFI, and collapse tests/sim](/quest/m2/retire-store-linux-and-collapse-sim.md) - deduplicates `metrics_store` zstd decompression onto `metrics_block/ffi/zstd.rs` with frame content-size bounds so the guard starts green
 - [Fix metrics_wire, metrics_sketch, metrics_core, and metrics_query validation, DoS, and proof-claim gaps](/quest/m3/core-wire-sketch-and-query-hardening.md) - fixes the known ~5,000x truncated-frame amplification in `metrics_wire` so the guard starts green
+- [Strip email wire framing from metrics_alert, fix HA double-page, and fix OTLP/PRW2/PromQL regressions](/quest/m3/adapters-promql-and-alert-cleanup.md) - bounds PRW2 `side.spans` and `symbols` allocations so the guard starts green

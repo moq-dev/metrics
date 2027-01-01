@@ -14,6 +14,10 @@ Non-goals: browser SDK bindings and the Rust client SDK (`/quest/m4/rust-client-
 - **Verification:**
   - Run an end-to-end relay fan-out & soak test against the compiled `moq-metrics` binary through `moq-relay`: 100 concurrent subscribers watching the same canonical query trigger exactly 1 live view evaluation on the metrics server, sustaining 100k samples/sec ingest + concurrent live MoQ subscribers + background compaction without missed ticks or memory growth.
 
+## Waiting
+
+- moq-dev/moq: native Rattle port of `kixel-00-wip` link control and `Service::Moq` / `Service::MoqPush` transport in `moq-dev/moq` ([moq-dev/moq#14679](https://github.com/moq-dev/moq/issues/14679)) so `moq-metrics` has a MoQ event loop to mount `rattle/metrics_serve` onto
+
 ## Related
 
 - [Zero-divergence Rust emitter and query SDK (moq-metrics-client)](/quest/m4/rust-client-sdk.md) - consumes these timed tracks in Rust

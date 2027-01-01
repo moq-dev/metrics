@@ -2,9 +2,9 @@
 
 ## Goal
 
-Fix the verified clock-jump, partial-duplicate admission, dedup-DoS, cache-budget/performance, and `native_ffi` durability/decompression bugs in `rattle/metrics_store` on `main` before assembling `moq-metrics` (`metrics_server`) or running `tests/sim`: keep `Engine::advance_clock` / `admit` / `restore` coherent, replace per-request `O(65,536)` linear scans in `DedupCheckpoint` and `O(N^2)` eviction / uncached footers in `BlockCache` using `fallible_allocations`-safe data structures, and harden `native_ffi/{disk,object_store,zstd}.rs`.
+Fix the verified clock-jump, partial-duplicate admission, dedup-DoS, cache-budget/performance, and `native_ffi` durability bugs in `rattle/metrics_store` on `main`: keep `Engine::advance_clock` / `admit` / `restore` coherent, replace per-request `O(65,536)` linear scans in `DedupCheckpoint` and `O(N^2)` eviction / uncached footers in `BlockCache` using `fallible_allocations`-safe data structures, and harden `native_ffi/{disk,object_store}.rs`.
 
-Non-goals: porting `NativeLogStore`/`LocalFs` to `std::fs::logged` (tracked by [issue #94](https://github.com/moq-dev/metrics/issues/94)), changing the range reader, changing `unframe` to truncate nonzero CRC mismatches (which must stay fail-closed as `StoreError::Corrupt`), or adding Tier-B PCM reader-lease proofs (`/quest/m4/store-pcm-reader-lease-proofs.md`).
+Non-goals: unifying `NativeLogStore`/`LocalFs`/`StoreDriver` into Rattle (tracked by [issue #94](https://github.com/moq-dev/metrics/issues/94) and [Unify metrics_store driver and Linux persistence in Rattle, retiring native_ffi Rust driver](/quest/m4/store-linux-logged-fs.md)), deduplicating `native_ffi/zstd.rs` (handled in [Delete metrics_store_linux, deduplicate zstd FFI, and collapse tests/sim](/quest/m2/retire-store-linux-and-collapse-sim.md)), fixing full-ring query drafts or wiring `Index::select` (tracked in [Fix metrics_store full-ring query drafts, wire Index::select postings, and fix quality/FFI bugs](/quest/m2/store-query-hotpath-and-correctness.md)), changing `unframe` to truncate nonzero CRC mismatches (which must stay fail-closed as `StoreError::Corrupt`), or adding Tier-B PCM reader-lease proofs (`/quest/m4/store-pcm-reader-lease-proofs.md`).
 
 ## Plan
 
@@ -18,17 +18,21 @@ Non-goals: porting `NativeLogStore`/`LocalFs` to `std::fs::logged` (tracked by [
 - **Eliminate `O(N)` dedup DoS and `O(N^2)` cache eviction without weakening `Allows.antt` (`rattle/metrics_store/src/{dedup,cold}.rt`):**
   - Replace the 4× per-request linear scans over up to 65,536 `Vec<RequestDedup>` entries (`request_known`, `has_request_room`, `tick`, `remember_request` in `dedup.rt:144-160`) and linear emitter scans (`dedup.rt:96-114`) with a `fallible_allocations`-safe indexed structure (such as an open-addressed hash table / `Table` + expiry ring or `metrics_live`'s skip-list `Order` — **not** `BTreeMap` removal/iteration, which pinned Rattle does not guarantee OOM-safe), preserving exact checkpoint serialization, `Allows.antt` (`("", no_more)` + `fallible_allocations`), and leaving `forgotten_watermark_ms` driven solely by `coverage` so `Engine::take` never skips `settle()`.
   - Refactor `BlockCache` (`cold.rt:180-258`) using a `fallible_allocations`-safe indexed LRU structure (e.g., slab + intrusive doubly-linked list + open-addressed index, avoiding `BTreeMap::remove`) to evict **before** inserting (never transiently exceeding `self.budget`), eliminate `O(N)` lookup and `O(N^2)` eviction scans, and cache decoded `Index` metadata alongside block bytes so cache hits avoid re-decoding footers on every read.
-- **Harden `native_ffi` durability & decompression edges (`rattle/metrics_store/native_ffi/{disk,object_store,zstd}.rs`):**
-  - `zstd.rs:43-50`: reject `raw_len > metrics_block::MAX_PAGE_BYTES` and `stored.is_empty()`, check `ZSTD_getFrameContentSize(stored)` before allocating `raw_len` bytes, and guard `room == 0` in `compress`.
+- **Harden `native_ffi` durability edges (`rattle/metrics_store/native_ffi/{disk,object_store}.rs`):**
   - `disk.rs:84-97, 153-162`: sync parent directory unconditionally when first opening a segment (avoiding skipped `sync_directory` if an earlier create crashed before dir sync) and sync directory on `remove`.
   - `object_store.rs:169-210, 260-285`: sync parent directory after `LocalFs::delete` and `LocalFs::delete_prefix`; keep whole-path-segment prefix isolation across all backends (`LocalFs`, `MockStore`, `HttpObjectStore` — never matching sibling prefixes like `tenant/ab` for `tenant/a`); and validate/filter `HttpObjectStore::list` responses against `canonical` and `start_after`.
 - **Verification:**
-  - Add regression tests in `tests/metrics_store.rs` and `tests/metrics_store.mjs` for: `advance_clock` + flush `marked_ms`, post-restart multi-batch `admit` with partial duplicates, `DedupCheckpoint` at scale (e.g. 10k requests + OOM sweep), `BlockCache` strict budget invariant + LRU eviction order + cached `Index`, `HttpObjectStore::list` out-of-prefix / pre-cursor filtering, and `zstd` hostile `raw_len` / empty slice refusal.
-  - Keep `#![never_panics]`, `#![total]`, and function-level `("", no_more)` / `fallible_allocations` in `rattle/metrics_store/specs/Allows.antt`; regenerate and upload MIR (`metrics_store`, `metrics_store_linux`) and pass `nix develop --command just ci`.
+  - Add regression tests in `tests/metrics_store.rs` and `tests/metrics_store.mjs` for: `advance_clock` + flush `marked_ms`, post-restart multi-batch `admit` with partial duplicates, `DedupCheckpoint` at scale (e.g. 10k requests + OOM sweep), `BlockCache` strict budget invariant + LRU eviction order + cached `Index`, and `HttpObjectStore::list` out-of-prefix / pre-cursor filtering.
+  - Keep `#![never_panics]`, `#![total]`, and function-level `("", no_more)` / `fallible_allocations` in `rattle/metrics_store/specs/Allows.antt`; regenerate and upload MIR (`metrics_store` and downstream dependents) and pass `nix develop --command just ci`.
+
+## Required
+
+- [Fix metrics_ring histogram eviction/admit bugs and metrics_live group, backfill, OOM, and keyframe bugs](/quest/m2/ring-and-live-correctness-hardening.md) - avoids `metrics_store/mir/sources.sha256` collisions from concurrent `metrics_ring` MIR regeneration
+- [Delete metrics_store_linux, deduplicate zstd FFI, and collapse tests/sim](/quest/m2/retire-store-linux-and-collapse-sim.md) - removes `metrics_store_linux` and deduplicates `native_ffi/zstd.rs` first so this quest doesn't patch dead copies
 
 ## Related
 
-- [Port metrics_store local disk and LocalFs I/O to Rattle std::fs::logged](https://github.com/moq-dev/metrics/issues/94) - inherits the hardened `NativeLogStore`/`LocalFs` durability contract
+- [Unify metrics_store driver and Linux persistence in Rattle, retiring native_ffi Rust driver](/quest/m4/store-linux-logged-fs.md) - inherits the hardened `NativeLogStore`/`LocalFs` durability contract
 
 ## Hosts
 

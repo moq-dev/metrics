@@ -24,6 +24,11 @@ Non-goals: changing the block format, the names of blocks, or how the engine cho
   - **Time and revocation:** Refuse a token before its time, after it, and while the clock is in doubt. `auth.json` can revoke a token by its id, and that ends what it could do within a second, as for the other credentials.
   - **Verification:** Test forged, cut, expired, early and revoked tokens, another key or algorithm, and scopes of another tenant against the program over TLS. Fuzz the parser in the core as Rust and wasm32, and refuse each of its allocations.
 
+## Required
+
+- [Ranged footer and page reads for metrics_store](/quest/m3/store-ranged-block-reads.md) - provides the authenticated ranged footer and page fetch API consumed by Tier 3 S3 reads
+- [Fix metrics_server NTP clock-jump wedge, Landlock <6.12 fallback, lock/buffer bounds, and sleep tests](/quest/m3/server-hardening-and-landlock-compat.md) - settles Landlock ABI negotiation, leveled store locking, non-blocking query execution, and aggregate response-buffer bounds before adding outbound S3 TLS and `moq-auth`
+
 ## Closes
 
 - [metrics_server: store blocks in S3-compatible object storage](https://github.com/moq-dev/metrics/issues/108)

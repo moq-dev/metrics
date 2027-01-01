@@ -2,7 +2,7 @@
 
 ## Goal
 
-Fix the verified high- and medium-severity correctness, OOM-immutability, and quality-propagation bugs in `rattle/metrics_ring` and `rattle/metrics_live` (plus `metrics_ring`'s `Mourns` spec) before `moq-metrics` (`metrics_server`) and `metrics_serve` (`m3/moq-query-tracks-core.md`) serve live streaming views in production.
+Fix the verified high- and medium-severity correctness, OOM-immutability, and quality-propagation bugs in `rattle/metrics_ring` and `rattle/metrics_live` (plus `metrics_ring`'s `Mourns` spec) before `moq-metrics` (`metrics_server`) and `rattle/metrics_serve` serve live streaming views in production.
 
 Non-goals: altering the `metrics_ring` slab architecture or adding new `metrics_query` operators.
 

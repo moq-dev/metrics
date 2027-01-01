@@ -11,10 +11,14 @@ Non-goals: writing the pure PromQL parser/NFA/evaluator (`rattle/metrics_promql`
 - **PromQL HTTP endpoints (`rattle/metrics_server/`):**
   - Mount authenticated `/api/v1/query`, `/api/v1/query_range`, `/api/v1/series`, `/api/v1/labels`, and `/api/v1/label/<name>/values` JSON routes on `moq-metrics`, enforcing each caller's granted `ScopeSelector`, executing lowered `metrics_query` v3 leaf selectors against `metrics_store`, and evaluating expressions through `rattle/metrics_promql`.
 - **Live alert loop, HA failover, webhook FFI, & `alert-test` CLI (`rattle/metrics_server/`):**
-  - Drive `rattle/metrics_alert::Evaluator` on `moq-metrics`'s timer loop for both canonical `metrics_query` pipelines and `metrics_promql` rules, wiring active/standby primary-heartbeat promotion and audited HTTP/SMTP notification transport (Discord, email/SMTP, PagerDuty/incident.io, templated JSON webhooks) plus dead-man heartbeat dispatch.
+  - Drive `rattle/metrics_alert::Evaluator` on `moq-metrics`'s timer loop for both canonical `metrics_query` pipelines and `metrics_promql` rules, wiring active/standby primary-heartbeat promotion and audited HTTP/SMTP notification transport (Discord, RFC 5322/2047 MIME email/SMTP framing at the transport edge, PagerDuty/incident.io, templated JSON webhooks) plus dead-man heartbeat dispatch.
   - Add the `moq-metrics alert-test` CLI subcommand evaluating rule configs deterministically against fixture series with a simulated clock via `metrics_alert` + `metrics_promql`.
 - **Verification:**
   - Integration-test the compiled `moq-metrics` binary with a templated Grafana dashboard using `/api/v1/label/<name>/values`, dual-push HA single-delivery alerting (verifying non-deduping webhooks such as Discord never double-page on primary/standby failover), and deterministic `moq-metrics alert-test` replay fixtures.
+
+## Required
+
+- [Strip email wire framing from metrics_alert, fix HA double-page, and fix OTLP/PRW2/PromQL regressions](/quest/m3/adapters-promql-and-alert-cleanup.md) - settles `metrics_alert`'s HA single-delivery contract, structured email payload API, and `metrics_promql` work-budget fixes before mounting them on `moq-metrics`
 
 ## Related
 

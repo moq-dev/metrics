@@ -21,7 +21,7 @@ Decided 2026-12-30 (maintainer, `/quest-plan`):
 
 ## Required
 
-- [Ranged footer and page reads for metrics_store](/quest/m3/store-ranged-block-reads.md) - stabilizes `metrics_store`'s reader and lease APIs before writing the Tier-B PCM proof tower
+- [Unify metrics_store driver and Linux persistence in Rattle, retiring native_ffi Rust driver](/quest/m3/store-linux-logged-fs.md) - stabilizes `metrics_store`'s unified sans-IO driver and `MB04` ranged reader-lease APIs before writing the Tier-B PCM proof tower
 
 ## Hosts
 

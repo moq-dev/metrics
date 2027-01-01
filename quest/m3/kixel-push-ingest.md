@@ -34,9 +34,14 @@ Decided 2026-12-28 (afk, /quest-afk):
 - moq-dev/moq: `kixel-00-wip` `Service::MoqPush` wire stability (tracked in [moq-dev/moq's `quest/0.23/kixel-net/lite-08-and-defaults.md`](https://github.com/moq-dev/moq/blob/main/quest/0.23/kixel-net/lite-08-and-defaults.md); `kixel-push-metadata` landed in [moq-dev/moq#14390](https://github.com/moq-dev/moq/pull/14390) and `kixel-push-track-end` in [moq-dev/moq#14482](https://github.com/moq-dev/moq/pull/14482))
 - moq-dev/moq: native Rattle port of `kixel-00-wip` link control and `Service::MoqPush` (`PUBLISH` + relay `Metadata`) in `moq-dev/moq`'s `rattle/kixel_link_*` and `rattle/moq_push_*` crates ([moq-dev/moq#14679](https://github.com/moq-dev/moq/issues/14679), tracked in [moq-dev/moq's `quest/0.24/rattle-kixel-push/README.md`](https://github.com/moq-dev/moq/blob/main/quest/0.24/rattle-kixel-push/README.md))
 
+## Required
+
+- [Fix metrics_server NTP clock-jump wedge, Landlock <6.12 fallback, lock/buffer bounds, and sleep tests](/quest/m3/server-hardening-and-landlock-compat.md) - settles `moq-metrics` concurrency, lock leveling, and clock handling before mounting the `Service::MoqPush` listener
+
 ## Related
 
-- [Companion Prometheus scraper and shipper (moq-metrics-agent)](/quest/m3/metrics-agent-scraper.md) - uses this emitter to push scraped metrics
+- [Companion Prometheus scraper and shipper (moq-metrics-agent)](/quest/m4/metrics-agent-scraper.md) - uses this emitter to push scraped metrics
+- [Wire @moq/metrics browser and JS push transport over @moq/net Service::MoqPush](/quest/m4/wasm-sdk-browser-push.md) - consumes this collector listener from browser/JS clients
 
 ## Hosts
 

@@ -4,12 +4,12 @@
 
 Eliminate the three-way store-driver duplication introduced by `#90`/`#95`/`#101` (`rattle/metrics_store/native_ffi/{disk,driver,object_store}.rs` in Rust, `rattle/metrics_server/src/{store,disk,compaction}.rt` in Rattle, and `rattle/metrics_server_core/src/sim.rt`): extract one shared sans-IO Rattle driver state machine plus one confined Linux persistence layer (`std::fs::logged` + `std::os::linux` `calls_named [...]` + `do ... finally` error-preserving cleanup), retire the unverified Rust `native_ffi` driver and fake `"LIST"`/`"DELETE_PREFIX"` `HttpObjectStore`, and point the collapsed crash/HA simulator in `tests/metrics_store.rs` at the single production Rattle driver.
 
-Non-goals: changing `metrics_store`'s log/flush/checkpoint/block formats or `DurabilityMode` semantics, adding Tier-3 S3 outbound TLS (tracked in [Object storage and moq-auth tokens for moq-metrics](/quest/m3/server-tier3-and-auth.md)), or closing Tier-B `std::algebra` PCM reader-lease proofs ([Prove metrics_store reader-lease safety with std::algebra PCM tokens](/quest/m4/store-pcm-reader-lease-proofs.md)).
+Non-goals: changing `metrics_store`'s log/flush/checkpoint/block formats or `DurabilityMode` semantics, adding Tier-3 S3 outbound TLS (tracked in [Store and read blocks in S3-compatible Tier 3 object storage with replica prefix isolation](/quest/m3/server-tier3-s3.md)), or closing Tier-B `std::algebra` PCM reader-lease proofs ([Prove metrics_store reader-lease safety with std::algebra PCM tokens](/quest/m4/store-pcm-reader-lease-proofs.md)).
 
 ## Plan
 
 Decided 2027-01-01 (maintainer, `/quest-plan`):
-- ✅ **Unify `native_ffi/driver.rs` + `metrics_server/src/{store,disk,compaction}.rt` + `metrics_server_core/src/sim.rt` into one shared Rattle store driver and retire the Rust `native_ffi` driver:** `#101` already implemented Linux `Log` and `Objects` persistence plus flush/recovery/compaction orchestration in Rattle (`rattle/metrics_server/src/{sys,disk,store,compaction}.rt`), leaving 1,380 LOC of diverging Rust in `rattle/metrics_store/native_ffi/` tested by a separate harness that doesn't exercise `metrics_server`'s code. Consolidate onto one Rattle driver state machine (consumable by both `metrics_server` and the deterministic crash/HA simulator in `tests/metrics_store.rs`) and one confined Linux persistence crate/module (rejected: maintaining a parallel Rust test driver permanently; porting Rust `NativeLogStore`/`LocalFs` separately from `metrics_server/src/disk.rt`).
+- ✅ **Unify `native_ffi/driver.rs` + `metrics_server/src/{store,disk,compaction}.rt` + `metrics_server_core/src/sim.rt` into one shared Rattle store driver and pull into `m3` ahead of Tier 3 S3:** `#101` already implemented Linux `Log` and `Objects` persistence plus flush/recovery/compaction orchestration in Rattle (`rattle/metrics_server/src/{sys,disk,store,compaction}.rt`), leaving 1,380 LOC of diverging Rust in `rattle/metrics_store/native_ffi/` tested by a separate harness that doesn't exercise `metrics_server`'s code. Consolidating onto one Rattle driver state machine (consumable by both `metrics_server` and the deterministic crash/HA simulator in `tests/metrics_store.rs`) and one confined Linux persistence crate/module before `m3/server-tier3-s3.md` lets S3 Tier 3 plug into one unified driver once and retires Rust `native_ffi` earlier (rejected: maintaining a parallel Rust test driver permanently; shipping S3 on `metrics_server`'s separate driver copy first and unifying in `m4`).
 
 - **1. Extract one sans-IO Rattle driver state machine (`rattle/metrics_store/`):**
   - Move the shared segment rotation, flush-commit staging (`<seq>.flush`, `checkpoint`, crash recovery), compaction loop, and ranged footer/page fetch orchestration out of `rattle/metrics_server/src/{store,compaction}.rt` and `rattle/metrics_server_core/src/sim.rt` into sans-IO Rattle (`rattle/metrics_store/`) so both `moq-metrics` and the deterministic `World` / crash-HA simulator drive the exact same proven state machine.
@@ -33,7 +33,8 @@ Decided 2027-01-01 (maintainer, `/quest-plan`):
 
 ## Related
 
-- [Prove metrics_store reader-lease safety with std::algebra PCM tokens](/quest/m4/store-pcm-reader-lease-proofs.md) - sibling `m4` post-integration hardening quest for `metrics_store`
+- [Store and read blocks in S3-compatible Tier 3 object storage with replica prefix isolation](/quest/m3/server-tier3-s3.md) - plugs S3 object transport directly into this unified Rattle store driver
+- [Prove metrics_store reader-lease safety with std::algebra PCM tokens](/quest/m4/store-pcm-reader-lease-proofs.md) - post-unification Tier-B formal proof quest for `metrics_store`
 
 ## Closes
 

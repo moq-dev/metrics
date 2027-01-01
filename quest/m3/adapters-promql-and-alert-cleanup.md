@@ -4,12 +4,12 @@
 
 Clean up the concrete bugs, regressions, and core bloat introduced across `rattle/metrics_alert`, `rattle/metrics_otlp`, `rattle/metrics_prom`, and `rattle/metrics_promql` in `#92`/`#93`/`#99`/`#100`/`#102`: strip half-compliant RFC 5322/2047 email framing from `metrics_alert/src/notify.rt`, refactor `Evaluator`'s 6 flat `group_*` fields into `Option<GroupIncident>`, fix the HA failover double-page bug, and fix the verified OTLP/JSON per-number allocation regression, OTLP drop misattribution, PRW2 duplicate label sorting and uncapped allocations, and PromQL 16x classic-histogram sort-work overcharge.
 
-Non-goals: mounting SMTP/webhook delivery or PromQL HTTP routes on `moq-metrics` (tracked in [Mount PromQL HTTP endpoints, alert loop, webhook delivery, and alert-test CLI](/quest/m4/promql-compat-and-alerts.md)), or reverting classic histogram support (`#92`/`#93`).
+Non-goals: mounting PromQL HTTP routes ([Mount PromQL HTTP read and metadata endpoints on moq-metrics](/quest/m4/server-promql-http.md)) or SMTP/webhook alert delivery ([Mount live alert loop, HA webhook/SMTP delivery, and alert-test CLI on moq-metrics](/quest/m4/server-alerting-and-cli.md)), or reverting classic histogram support (`#92`/`#93`).
 
 ## Plan
 
 Decided 2027-01-01 (maintainer, `/quest-plan`):
-- ✅ **Strip RFC 5322/2047 email wire formatting out of `metrics_alert/src/notify.rt`:** `metrics_alert` has zero production callers yet, and `notify.rt:81-156,213-229` carries ~150 LOC of half-compliant MIME/Base64 formatting (copy-pasted twice) while leaking email-only `sender`/`date` params onto Discord/PagerDuty/Webhook APIs. Keep structured alert payloads/routes in `metrics_alert` and implement MIME/SMTP framing at the server transport edge in `m4/promql-compat-and-alerts.md` (rejected: maintaining half-compliant RFC 5322/2047 email inside the sans-IO alert core).
+- ✅ **Strip RFC 5322/2047 email wire formatting out of `metrics_alert/src/notify.rt`:** `metrics_alert` has zero production callers yet, and `notify.rt:81-156,213-229` carries ~150 LOC of half-compliant MIME/Base64 formatting (copy-pasted twice) while leaking email-only `sender`/`date` params onto Discord/PagerDuty/Webhook APIs. Keep structured alert payloads/routes in `metrics_alert` and implement MIME/SMTP framing at the server transport edge in `m4/server-alerting-and-cli.md` (rejected: maintaining half-compliant RFC 5322/2047 email inside the sans-IO alert core).
 
 - **`metrics_alert` cleanup & HA single-delivery fix (`rattle/metrics_alert/`):**
   - **Strip email wire framing (`src/notify.rt:81-229`):** remove CRLF/998-byte/RFC 2047 Base64 email formatting and remove unused `sender`/`date` parameters from `build_payload_state` / `build_payload_with_key` (returning structured route/incident fields for email transport instead).
@@ -32,7 +32,8 @@ Decided 2027-01-01 (maintainer, `/quest-plan`):
 
 ## Related
 
-- [Mount PromQL HTTP endpoints, alert loop, webhook delivery, and alert-test CLI](/quest/m4/promql-compat-and-alerts.md) - inherits SMTP/RFC 5322 email framing at the transport edge and mounts these cleaned-up crates
+- [Mount PromQL HTTP read and metadata endpoints on moq-metrics](/quest/m4/server-promql-http.md) - mounts cleaned-up `metrics_promql` on `moq-metrics`
+- [Mount live alert loop, HA webhook/SMTP delivery, and alert-test CLI on moq-metrics](/quest/m4/server-alerting-and-cli.md) - inherits SMTP/RFC 5322 email framing at the transport edge and mounts cleaned-up `metrics_alert`
 
 ## Hosts
 

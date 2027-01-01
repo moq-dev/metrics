@@ -4,7 +4,7 @@
 
 Restore the "zero divergence / no core logic outside Rattle" invariant in `rattle/metrics_sdk` and `js/metrics/`: replace divergent TypeScript scope/metric/preset validation (which allows `client.preset("acme", "../q/...")` path traversal) with proven `metrics_sdk` WASM exports, consume the generated `index.d.ts` `Api` directly instead of hand-written `any` shims (while preserving bundler-safe literal asset URLs), expand `metrics_sdk`'s encoder beyond `CumulativeCounterInt`/`GaugeFloat`, and add `mir/cases.txt` coverage.
 
-Non-goals: adding browser MoQ push transport (still waiting on `moq-dev/moq#14679` / `@moq/net` push support), or rewriting the Rust client SDK (`/quest/m4/rust-client-sdk.md`).
+Non-goals: adding browser MoQ push transport (tracked in [Wire @moq/metrics browser and JS push transport over @moq/net Service::MoqPush](/quest/m4/wasm-sdk-browser-push.md), waiting on `moq-dev/moq#14679` / `@moq/net` push support), or rewriting the Rust client SDK ([Zero-divergence Rust emitter and query SDK (moq-metrics-client)](/quest/m4/rust-client-sdk.md)).
 
 ## Plan
 
@@ -26,6 +26,7 @@ Non-goals: adding browser MoQ push transport (still waiting on `moq-dev/moq#1467
 ## Related
 
 - [Gate x86-64 test-server in merge queue and close crates.mjs/quest.toml guard gaps](/quest/m3/ci-x86-server-gate-and-guard-fixes.md) - ensures `test-crate metrics_sdk` diff-checks `js/metrics/generated/` instead of mutating it in-place
+- [Wire @moq/metrics browser and JS push transport over @moq/net Service::MoqPush](/quest/m4/wasm-sdk-browser-push.md) - wires browser push transport on top of this zero-divergence SDK
 
 ## Hosts
 

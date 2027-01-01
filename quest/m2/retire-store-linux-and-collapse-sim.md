@@ -4,7 +4,7 @@
 
 Remove dead and duplicated storage/simulation scaffolding exposed by the 2027-01-01 audit: delete the unused 34-line `rattle/metrics_store_linux` crate and its `HOLDS_LOCKS` guard carve-out, deduplicate `rattle/metrics_store/native_ffi/zstd.rs` onto `rattle/metrics_block/ffi/zstd.rs`, and collapse `tests/sim.rs` + `tests/sim/world.rs` into `tests/metrics_store.rs` sharing `tests/metrics_store/world.rs` while fixing its simulator defects so all crash and HA checks run under `just test`.
 
-Non-goals: unifying `rattle/metrics_store/native_ffi/driver.rs` with `rattle/metrics_server/src/{store,disk,compaction}.rt` (tracked in [Unify metrics_store driver and Linux persistence in Rattle, retiring native_ffi Rust driver](/quest/m4/store-linux-logged-fs.md)), or changing `metrics_store`'s sans-IO `Engine` or `BlockCache` (tracked in [Fix metrics_store clock/admit bugs, O(N) dedup DoS, BlockCache eviction, and native_ffi edges](/quest/m2/store-durability-and-cache-hardening.md)).
+Non-goals: unifying `rattle/metrics_store/native_ffi/driver.rs` with `rattle/metrics_server/src/{store,disk,compaction}.rt` (tracked in [Unify metrics_store driver and Linux persistence in Rattle, retiring native_ffi Rust driver](/quest/m3/store-linux-logged-fs.md)), or changing `metrics_store`'s sans-IO `Engine` or `BlockCache` (tracked in [Fix metrics_store clock/admit bugs, O(N) dedup DoS, BlockCache eviction, and native_ffi edges](/quest/m2/store-durability-and-cache-hardening.md)).
 
 ## Plan
 
@@ -30,7 +30,8 @@ Decided 2027-01-01 (maintainer, `/quest-plan`):
 
 ## Related
 
-- [Unify metrics_store driver and Linux persistence in Rattle, retiring native_ffi Rust driver](/quest/m4/store-linux-logged-fs.md) - will later move the collapsed crash/HA simulator onto the unified Rattle store driver
+- [Unify metrics_store driver and Linux persistence in Rattle, retiring native_ffi Rust driver](/quest/m3/store-linux-logged-fs.md) - will later move the collapsed crash/HA simulator onto the unified Rattle store driver
+- [Gate x86-64 test-server in merge queue and close crates.mjs/quest.toml guard gaps](/quest/m3/ci-x86-server-gate-and-guard-fixes.md) - also edits `tests/crates.mjs` and `quest.toml`
 
 ## Hosts
 

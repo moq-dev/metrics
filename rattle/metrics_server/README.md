@@ -113,4 +113,4 @@ A tick is all 10,000 samples of one moment, from when they are offered until the
 
 ## Checks
 
-On x86-64 Linux, `just test-crate metrics_server metrics_server --native-only` proves and builds the program, and runs the tests above against it.
+On x86-64 Linux, `just test-crate metrics_server metrics_server` proves and builds the program, and runs the tests above against it.

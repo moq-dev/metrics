@@ -36,14 +36,14 @@ jobs:
           QUEST_INGEST_URL: https://kixel.quest
         run: |
           jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
-            --jq '[.jobs[] | select((.name | startswith("Queue / ")) and .conclusion != "skipped" and .started_at != null)]')
-          # A post-only rerun has no build in this attempt.
-          [[ "$jobs" != "[]" ]] || exit 0
+            --jq '[.jobs[] | select((.name | startswith("Queue / ")) and .conclusion != "skipped")]')
+          # A post-only rerun has no build in this attempt, and one cancelled before any job started has no times.
+          jq -e 'any(.started_at != null)' <<<"$jobs" >/dev/null || exit 0
           # One build from the first platform's start to the last one's end.
           status=$(jq -er '[.[].conclusion] |
             if any(. == "failure" or . == "timed_out") then "failure"
             elif all(. == "success") then "success"
             else "cancelled" end' <<<"$jobs")
           ./quest ci post --job build --status "$status" \
-            --started-at "$(jq -er 'map(.started_at) | min' <<<"$jobs")" \
-            --ended-at "$(jq -er 'map(.completed_at) | max' <<<"$jobs")"
+            --started-at "$(jq -er 'map(.started_at | values) | min' <<<"$jobs")" \
+            --ended-at "$(jq -er 'map(.completed_at | values) | max' <<<"$jobs")"

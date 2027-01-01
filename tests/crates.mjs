@@ -274,7 +274,7 @@ function ffiProblems(files, crates, withNativeFfi) {
 		for (const source of [foreign.image, ...(foreign.sources ?? [])].filter((source) => source !== undefined)) {
 			if (path.posix.normalize(source) !== source || !new RegExp(`^rattle/${name}/(?:ffi|native_ffi)/`).test(source)) {
 				found.push(`rattle/${name}/snek.toml [foreign] has ${source}, which isn't in ffi or native_ffi of ${name}`);
-			} else if (!files.has(source)) {
+			} else if (!files.has(source) && (source === foreign.image || ![...files.keys()].some((p) => p.startsWith(`${source}/`)))) {
 				found.push(`rattle/${name}/snek.toml [foreign] names missing ${source}`);
 			}
 		}
@@ -421,6 +421,7 @@ function repositoryProblems(files) {
 	// The queue runs every task on ARM64, and those with this tag on x86-64. A task that neither takes would never gate.
 	for (const [key, task] of Object.entries(toml(files.get("quest.toml")).tests)) {
 		if (task.tier !== "gate") continue;
+		if (task.os || task.arch) found.push(`[tests.${key}] must select hosts with platforms, not os or arch`);
 		const platforms = task.platforms ?? ["linux/aarch64"];
 		const isTagged = task.tags?.includes("x86_64") ?? false;
 		if (platforms.includes("linux/aarch64")) {
@@ -439,7 +440,8 @@ function repositoryProblems(files) {
 	if ((recipes.match(/\bothers\+?=/g) ?? []).length !== [...recipes.matchAll(OTHERS)].length) {
 		found.push("justfile must write each case of others as `crate) others=(crates) ;;` on one line");
 	}
-	for (const [, name] of recipes.matchAll(OTHERS)) {
+	for (const [, name, others] of recipes.matchAll(OTHERS)) {
+		if (name === "*" && others.trim()) found.push("justfile must name the crate of each nonempty others, not *");
 		if (name !== "*" && !files.has(`rattle/${name}/snek.toml`)) found.push(`${name} no longer exists. Remove its others from justfile`);
 	}
 	if (/\bnix\s+(-.*\s)?build\b|\bnixpkgs#/.test(recipes)) {
@@ -502,8 +504,8 @@ function selfTest() {
 	const pure = "rattle/metrics_pure";
 	const os = "rattle/metrics_os";
 	valid.set(`${pure}/snek.toml`, 'deps = ["metrics_open"]\n[rs]\ninterpreted = ["metrics_pure::cases::golden"]\n');
-	valid.set(`${os}/snek.toml`, `[foreign]\nimage = "${os}/native_ffi/image.sh"\nsources = ["${os}/native_ffi/seam.c"]\n`);
-	for (const source of ["image.sh", "seam.c"]) valid.set(`${os}/native_ffi/${source}`, "");
+	valid.set(`${os}/snek.toml`, `[foreign]\nimage = "${os}/native_ffi/image.sh"\nsources = ["${os}/native_ffi/seam.c", "${os}/native_ffi/deps"]\n`);
+	for (const source of ["image.sh", "seam.c", "deps/a.c"]) valid.set(`${os}/native_ffi/${source}`, "");
 	valid.delete(`${os}/src/lib.rt`);
 	valid.set(
 		`${os}/src/main.rt`,
@@ -538,9 +540,11 @@ function selfTest() {
 		[editTask("test-open", '"rattle/metrics_mods/**",', ""), "[tests.test-open] paths must include rattle/metrics_mods/**"],
 		[edit("justfile", "others=(metrics_mods) ;;", "others=(metrics_mods); echo ;;"), "must write each case of others"],
 		[edit("justfile", "others=() ;;", "others=() ;;\n    others+=(metrics_os)"), "must write each case of others"],
+		[edit("justfile", "*) others=()", "*) others=(metrics_os)"), "must name the crate of each nonempty others"],
 		[edit("justfile", "metrics_open) others", "metrics_gone) others"), "metrics_gone no longer exists. Remove its others"],
 		[editTask("test-os", '"crate","x86_64"', '"crate"'), "[tests.test-os] must run on linux/aarch64"],
 		[editTask("test-os", 'platforms = ["linux/x86_64"]', 'platforms = ["macos/aarch64"]'), "[tests.test-os] must run on linux/aarch64"],
+		[editTask("test-pure", 'tags = ["crate"]', 'tags = ["crate"]\nos = ["linux"]\narch = ["x86_64"]'), "must select hosts with platforms"],
 		[editTask("test-os", 'platforms = ["linux/x86_64"]', ""), "[tests.test-os] runs on ARM64 in the queue"],
 		[
 			edit(`${pure}/snek.toml`, "metrics_open", "metrics_gone"),
@@ -627,6 +631,7 @@ function selfTest() {
 		[edit(`${os}/snek.toml`, "native_ffi/seam.c", "src/seam.c"), "isn't in ffi or native_ffi"],
 		[edit(`${os}/snek.toml`, "native_ffi/seam.c", "native_ffi/../seam.c"), "isn't in ffi or native_ffi"],
 		[remove(`${os}/native_ffi/image.sh`), "names missing rattle/metrics_os/native_ffi/image.sh"],
+		[remove(`${os}/native_ffi/deps/a.c`), "names missing rattle/metrics_os/native_ffi/deps"],
 		[append("Cargo.toml", ""), "Remove the root Cargo.toml"],
 		[append("justfile", "test-pure:\n    true\n"), "Remove the justfile recipe test-pure"],
 		[append("justfile", '@test-pure mode="a":\n    true\n'), "Remove the justfile recipe test-pure"],

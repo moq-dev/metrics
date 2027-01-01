@@ -58,7 +58,7 @@ A maintainer with [MIR store access](https://github.com/kixel-ai/snek/blob/main/
 PRs target `main` and land as squash commits, so the PR title becomes the commit subject.
 
 - Use conventional-commit PR titles (`feat: ...`, `fix: ...`, `chore: ...`, `docs: ...`).
-- Never commit compiled binaries or build output.
+- Never commit compiled binaries or build output, except `js/metrics/generated/`.
 - Keep PR bodies short and structured:
   - **Problem**: why this change is needed.
   - **Approach**: what changed and what is proven vs. tested.

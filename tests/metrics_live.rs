@@ -566,38 +566,38 @@ fn is_below(prefix: &str, scope: &str) -> bool {
             .is_some_and(|it| it.starts_with('/'))
 }
 
-/// Whether the ring lately refused samples where the query looks, for a limit. The second value is for a prefix above,
-/// which had those of a prefix that had no place yet.
-fn has_refused(ring: &HotRing, query: &Query, now: u64) -> (bool, bool) {
+/// When refusals expire in the selected prefixes and in their ancestors within this tenant.
+fn refused_until(ring: &HotRing, query: &Query) -> (u64, u64) {
     let window = match query.rate {
         Rate::Raw => 0,
         Rate::Rate(ms) | Rate::Increase(ms) | Rate::Delta(ms) => ms,
     };
     let horizon = window.max(query.stale_ms);
-    let is_recent = |prefix: PrefixKey| {
-        let last = ring.last_cardinality_drop_ms(prefix);
-        last.is_some_and(|at| at + horizon > now)
+    let until = |prefix| {
+        ring.last_cardinality_drop_ms(prefix)
+            .map_or(0, |at| at + horizon)
     };
     let parts: Vec<_> = query.prefix.split('/').collect();
     let above = (1..parts.len()).rev().map(|count| parts[..count].join("/"));
-    let mut above: Vec<_> = above.filter_map(|scope| ring.find_prefix(&scope)).collect();
-    above.extend(ring.root_prefix());
-    let is_above = above.iter().any(|prefix| is_recent(*prefix));
+    let above = above
+        .filter_map(|scope| ring.find_prefix(&scope))
+        .map(until)
+        .max()
+        .unwrap_or(0);
     let Some(top) = ring.find_prefix(query.prefix) else {
-        return (is_recent(above[0]), is_above);
+        return (0, above);
     };
+    let mut selected = 0;
     let mut open = vec![(top, query.selector != Selector::Exact)];
     while let Some((prefix, is_deep)) = open.pop() {
-        if is_recent(prefix) {
-            return (true, is_above);
-        }
+        selected = selected.max(until(prefix));
         if is_deep {
             let children =
                 std::iter::successors(ring.first_child(prefix), |at| ring.next_sibling(*at));
             open.extend(children.map(|child| (child, query.selector == Selector::Recursive)));
         }
     }
-    (false, is_above)
+    (selected, above)
 }
 
 /// Everything the ring has, in no order that anything here depends on.
@@ -1042,13 +1042,32 @@ fn follow_random_traffic(
         f.truth = Some(HotRing::new(truth, seed, clock(NOW)).unwrap());
     }
     let mut totals = BTreeMap::new();
-    let mut views: Vec<(Query, ViewId, Reader)> = vec![];
+    // A running view remembers refusals even after the ring prunes the whole tenant.
+    let mut views: Vec<(Query, ViewId, Reader, u64)> = vec![];
+    let advance = |f: &mut Fixture, views: &mut [(Query, ViewId, Reader, u64)]| {
+        let lagged = f.ring.is_lagged();
+        f.advance();
+        let due = f.due();
+        for (query, id, _, until) in views {
+            if lagged || due.contains(id) {
+                let (selected, above) = refused_until(&f.ring, query);
+                let current = selected.max(above);
+                *until = if lagged {
+                    current
+                } else {
+                    (*until).max(current)
+                };
+            }
+        }
+        (lagged, due)
+    };
     for step in 0..40 {
         if views.len() < 8 {
             let query = Query::random(rng);
             match f.subscribe(&query.text()) {
                 Ok(id) if views.iter().all(|view| view.1 != id) => {
-                    views.push((query, id, Reader::default()));
+                    let (selected, above) = refused_until(&f.ring, &query);
+                    views.push((query, id, Reader::default(), selected.max(above)));
                 }
                 Ok(id) => assert!(f.engine.unsubscribe(id)),
                 Err(error) => assert_eq!(error, QueryError::TypeMismatch, "{}", query.text()),
@@ -1062,7 +1081,7 @@ fn follow_random_traffic(
             f.ingest(&batch);
             if rng.one_in(3) {
                 f.now += rng.below(300);
-                f.advance();
+                advance(&mut f, &mut views);
             }
         }
         f.now += match rng.below(12) {
@@ -1073,11 +1092,10 @@ fn follow_random_traffic(
         if rng.one_in(3) {
             f.sweep();
         }
-        let was_lagged = f.ring.is_lagged();
-        f.advance();
-        let due = f.due();
-        for (query, id, reader) in &mut views {
+        let (was_lagged, due) = advance(&mut f, &mut views);
+        for (query, id, reader, until) in &mut views {
             let what = format!("step {step}");
+            let (selected, above) = refused_until(&f.ring, query);
             let want = batch_of(f.truth.as_ref().unwrap_or(&f.ring), query, f.now);
             let bytes = match f.engine.frame(*id) {
                 Ok(bytes) => bytes,
@@ -1091,18 +1109,17 @@ fn follow_random_traffic(
             reader.read(&bytes);
             assert!(want.usable > 0 || want.mismatched == 0, "{}", query.text());
             let is_shed = reader.quality & SHED != 0;
-            let (has_refused, is_above) = has_refused(&f.ring, query, f.now);
             // A view that lacks a point says so. Any other has every value right, whatever the ring gave up since.
             if !can_miss || !is_shed {
                 check(query, &reader.table(), &want, &what);
                 seen[8] += u32::from(can_miss);
             }
-            if !can_miss && due.contains(id) {
-                assert!(!is_shed || has_refused || is_above, "{}", query.text());
+            if !can_miss {
+                assert!(!is_shed || *until > f.now, "{what}: {}", query.text());
             }
             // A prefix also has what was refused at those below it that are gone, whether the query is about them or not.
             if query.selector == Selector::Recursive && f.ring.find_prefix(query.prefix).is_some() {
-                assert!(is_shed || !has_refused || !due.contains(id), "{what}");
+                assert!(is_shed || selected <= f.now || !due.contains(id), "{what}");
             }
             seen[9] += u32::from(can_miss && is_shed);
             assert_eq!(
@@ -1131,6 +1148,12 @@ fn follow_random_traffic(
                     }
                     continue;
                 }
+                assert_eq!(
+                    fresh.quality & SHED != 0,
+                    selected.max(above) > f.now,
+                    "{what}: {}",
+                    query.text()
+                );
                 let bits = |reader: &Reader| -> Vec<_> {
                     let table = reader.table().into_iter();
                     table
@@ -2024,6 +2047,269 @@ fn counts_of_events_have_each_in_one_step() {
 }
 
 #[test]
+fn backfill_does_not_charge_ended_points_to_a_full_window() {
+    let live = LiveConfig {
+        max_points_per_series: 2,
+        max_points_per_view: 2,
+        ..LiveConfig::new()
+    };
+    let mut f = Fixture::new(roomy(), live);
+    let query = "metrics('a', 'bytes') | increase(5s) | sum";
+    f.count("a", "bytes", &[], 7);
+    f.now += 1;
+    f.count("a", "bytes", &[], 9);
+    f.now += 1;
+    f.end("a", "bytes", &[]);
+    let reader = f.fresh(query, live).unwrap();
+    assert_eq!(reader.quality, 0);
+    assert!(reader.rows.is_empty());
+
+    f.now += 1;
+    f.count("a", "bytes", &[], 11);
+    let reader = f.fresh(query, live).unwrap();
+    assert_eq!(reader.quality, 0);
+    assert_eq!(reader.only(), Some(11.0));
+}
+
+#[test]
+fn backfill_counts_a_future_end_once_even_in_a_full_window() {
+    let live = LiveConfig {
+        max_points_per_series: 2,
+        max_points_per_view: 2,
+        ..LiveConfig::new()
+    };
+    let mut f = Fixture::new(roomy(), live);
+    f.count("a", "bytes", &[], 7);
+    f.send(
+        NOW + 1000,
+        "a",
+        "bytes",
+        &[],
+        SeriesKind::UntypedEndOfSeries,
+        SampleValue::EndOfSeries,
+    );
+    let (id, mut reader) = f.view("metrics('a', 'bytes') | increase(5s) | sum");
+    assert_eq!(f.tick(0, id, &mut reader), Ok(0));
+    assert_eq!(reader.only(), Some(7.0));
+    assert_eq!(f.tick(1000, id, &mut reader), Ok(0));
+    assert!(reader.rows.is_empty());
+}
+
+#[test]
+fn a_reused_slot_gets_the_new_series_identity() {
+    let config = LimitsConfig {
+        max_series: 1,
+        max_series_per_scope: 1,
+        idle_ttl_ms: 10,
+        ..roomy()
+    };
+    let mut f = Fixture::new(config, LiveConfig::new());
+    let (id, mut reader) = f.view("metrics('a', 'bytes') | increase(5s) | sum by (region)");
+    for (index, name) in ["ignored", "bytes", "bytes", "ignored"]
+        .into_iter()
+        .enumerate()
+    {
+        f.now += 11;
+        let key = index.to_string();
+        f.count("a", name, &[("region", &key)], 1);
+        assert_eq!(f.tick(0, id, &mut reader), Ok(0));
+        if name == "ignored" {
+            assert!(reader.rows.is_empty());
+        } else {
+            assert_eq!(reader.names(), [key]);
+        }
+    }
+}
+
+#[test]
+fn drops_before_a_child_exists_reach_it_but_stop_at_the_tenant() {
+    let config = LimitsConfig {
+        max_children_per_prefix: 1,
+        idle_ttl_ms: 10,
+        ..roomy()
+    };
+    let mut f = Fixture::new(config, LiveConfig::new());
+    f.gauge("a/old", "load", &[], 1.0);
+    f.now += 5;
+    f.gauge("a", "anchor", &[], 1.0);
+    f.gauge("a/new", "load", &[], 2.0);
+    f.event(1, "a/new", "seen", &[]);
+    assert_eq!(
+        (
+            f.ring.stats().cardinality_dropped,
+            f.ring.stats().events_dropped
+        ),
+        (1, 1)
+    );
+    f.now += 6;
+    f.sweep();
+    f.gauge("a/new/deep", "load", &[], 3.0);
+    for query in [
+        "metrics('a/new/deep', 'load') | raw | sum",
+        "events('a/new/deep')",
+    ] {
+        assert_eq!(f.fresh(query, LiveConfig::new()).unwrap().quality, SHED);
+    }
+    f.now += 11;
+    f.sweep();
+    assert!(f.ring.find_prefix("a").is_none());
+    for query in ["metrics('b/new', 'load') | raw | sum", "events('b/new')"] {
+        assert_eq!(f.fresh(query, LiveConfig::new()).unwrap().quality, 0);
+    }
+}
+
+#[test]
+fn folded_events_keep_their_flag_and_leave_the_next_exact_slot_free() {
+    let live = LiveConfig {
+        max_groups: 1,
+        ..LiveConfig::new()
+    };
+    let mut f = Fixture::new(roomy(), live);
+    let (id, mut reader) = f.view("events('a') | count by (region) | every 1s | stale 3s");
+    f.event(1, "a", "seen", &[("region", "old")]);
+    assert_eq!(f.tick(0, id, &mut reader), Ok(0));
+    f.now += 2000;
+    f.event(2, "a", "seen", &[("region", "other")]);
+    assert_eq!(f.tick(0, id, &mut reader), Ok(FOLDED));
+    assert_eq!(reader.table()[&vec![None]], Some(1.0));
+    assert_eq!(f.tick(1000, id, &mut reader), Ok(FOLDED));
+    assert_eq!(reader.folded, 1);
+    assert_eq!(reader.table(), BTreeMap::from([(vec![None], Some(0.0))]));
+    f.event(3, "a", "seen", &[("region", "fresh")]);
+    assert_eq!(f.tick(1000, id, &mut reader), Ok(FOLDED));
+    assert_eq!(reader.of("fresh"), Some(1.0));
+    assert_eq!(f.tick(1000, id, &mut reader), Ok(0));
+    assert_eq!(reader.folded, 0);
+    assert_eq!(reader.names(), ["fresh"]);
+    f.event(4, "a", "seen", &[("region", "another")]);
+    assert_eq!(f.tick(0, id, &mut reader), Ok(FOLDED));
+    assert_eq!(reader.table()[&vec![None]], Some(1.0));
+}
+
+#[test]
+fn waking_an_idle_view_gives_a_new_reader_all_rows() {
+    let mut f = Fixture::roomy();
+    let query = "metrics('a', 'load') | raw | sum";
+    f.gauge("a", "load", &[], 7.0);
+    let (id, mut old) = f.view(query);
+    f.tick(0, id, &mut old).unwrap();
+    assert!(f.engine.unsubscribe(id));
+    let (same, mut new) = f.view(query);
+    assert!(same == id);
+    assert_eq!(f.tick(1000, same, &mut new), Ok(0));
+    assert!(new.is_keyframe);
+    assert_eq!(new.only(), Some(7.0));
+}
+
+#[test]
+fn live_limits_reject_unaddressable_buffers_and_windows() {
+    let live = LiveConfig::new();
+    let f = Fixture::roomy();
+    for invalid in [
+        LiveConfig {
+            max_views: u32::MAX,
+            ..live
+        },
+        LiveConfig {
+            max_groups: u32::MAX,
+            ..live
+        },
+        LiveConfig {
+            max_events: u32::MAX,
+            ..live
+        },
+        LiveConfig {
+            max_pending: u32::MAX,
+            ..live
+        },
+        LiveConfig {
+            max_points_per_series: u32::MAX,
+            ..live
+        },
+        LiveConfig {
+            max_window_ms: u64::MAX,
+            ..live
+        },
+    ] {
+        assert_eq!(
+            Engine::new(&f.ring, invalid, new_seed(1, 2).unwrap()).err(),
+            Some(QueryError::Limit)
+        );
+    }
+}
+
+#[test]
+fn event_rollup_backfill_allocates_only_for_identities() {
+    let cost = |with_fields: bool| {
+        let mut f = Fixture::roomy();
+        let mut batch = f.batch();
+        let mut event = Event::new(1, NOW, "a", "seen", labels(&[])).unwrap();
+        if with_fields {
+            event
+                .push_field("detail", "a payload the rollup never reads")
+                .unwrap();
+        }
+        batch.push_event(event).unwrap();
+        assert_eq!(f.ingest(&batch).events_stored, 1);
+        f.advance();
+        let before = alloc::allocations();
+        f.subscribe("events('a') | count").unwrap();
+        alloc::allocations() - before
+    };
+    assert_eq!(cost(true), cost(false));
+}
+
+#[test]
+fn recovery_commits_each_event_before_its_identity_can_be_trimmed() {
+    let setup = || {
+        let mut f = Fixture::new(
+            LimitsConfig {
+                max_deltas: 1,
+                ..roomy()
+            },
+            LiveConfig {
+                max_events: 2,
+                max_groups: 1,
+                ..LiveConfig::new()
+            },
+        );
+        let (id, mut reader) = f.view("events('a/**') | count by (region)");
+        f.tick(0, id, &mut reader).unwrap();
+        for seq in 1..=8 {
+            let (scope, region) = if seq % 2 == 1 {
+                ("a/x", "first")
+            } else {
+                ("a/y", "other")
+            };
+            f.event(seq, scope, "seen", &[("region", region)]);
+        }
+        assert!(f.ring.is_lagged());
+        (f, id, reader)
+    };
+    for refusal in [alloc::Refusal::Once, alloc::Refusal::Onward] {
+        for after in 0.. {
+            let _step = alloc::Step::new("event recovery", "refused allocation", after);
+            let (mut f, id, mut reader) = setup();
+            let (result, refused) = alloc::refuse(after, refusal, || {
+                f.engine.advance(&mut f.ring, clock(f.now))
+            });
+            assert_eq!(result, Ok(()));
+            if refused > 0 {
+                assert_eq!(f.engine.frame(id).err(), Some(QueryError::Allocation));
+            }
+            assert_eq!(f.tick(0, id, &mut reader), Ok(LAGGED | FOLDED));
+            assert_eq!(reader.of("first"), Some(4.0));
+            assert_eq!(reader.table()[&vec![None]], Some(4.0));
+            assert_eq!(reader.folded, 4);
+            if refused == 0 {
+                assert!(after > 0);
+                break;
+            }
+        }
+    }
+}
+
+#[test]
 fn everyone_who_asks_the_same_shares_a_view() {
     let mut live = LiveConfig::new();
     (live.max_views, live.idle_grace_ms) = (2, 1000);
@@ -2156,7 +2442,13 @@ fn a_refused_allocation_leaves_all_views_as_they_were() {
                 || (),
                 |(f, id), ()| f.engine.frame(*id),
                 |error| *error == QueryError::Allocation,
-                |(f, _), bytes| (f.engine.view_count(), bytes),
+                |(f, id), bytes| {
+                    (
+                        f.engine.view_count(),
+                        f.engine.next_due(None) == Some(*id),
+                        bytes,
+                    )
+                },
             );
         }
     }

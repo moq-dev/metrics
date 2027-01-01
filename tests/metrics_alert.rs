@@ -896,6 +896,74 @@ fn failover_remembers_cleared_members_until_the_whole_group_resets() {
     assert_eq!(pending.replay_firing(25, Some(15)).unwrap().len(), 1);
 }
 
+/// What a receiver tells incidents apart by. Another one after a failover would page twice.
+fn incident(event: &AlertEvent) -> (u64, u64, String) {
+    let (fingerprint, starts_at) = (event.incident_fingerprint(), event.incident_starts_at());
+    let key = DedupKey::new("cpu", fingerprint, starts_at).unwrap();
+    (fingerprint, starts_at, key.token().unwrap())
+}
+
+#[test]
+fn a_promoted_standby_names_an_incident_as_its_primary_did() {
+    let high = |id| EvaluatedSeries::new(id, Some(finite(12.0)), exact(), false);
+    let healthy = |id| EvaluatedSeries::new(id, Some(finite(1.0)), exact(), false);
+    for for_ms in [0, 5] {
+        for has_opener_cleared in [false, true] {
+            let new =
+                || Evaluator::new(rule(for_ms, true, false, OnIncompleteData::Hold, 0), 4).unwrap();
+            let (mut primary, mut standby) = (new(), new());
+            // Both see the same, and all that may differ is who pages.
+            let mut tick = |at, series: &[EvaluatedSeries]| {
+                let owned = primary.tick(at, series).unwrap();
+                let suppressed = standby.tick_owned(at, series, false).unwrap();
+                let identity = |event: &AlertEvent| {
+                    let own = (event.fingerprint(), event.starts_at());
+                    (event.action(), own, incident(event))
+                };
+                assert!(
+                    owned
+                        .iter()
+                        .map(identity)
+                        .eq(suppressed.iter().map(identity)),
+                    "at {at}"
+                );
+                assert!(suppressed.iter().all(|event| !event.notification()));
+                owned.into_iter().find(|event| event.notification())
+            };
+            let first = tick(10, &[high(8)]);
+            let first = first.or_else(|| tick(15, &[high(8)])).unwrap();
+            tick(20, &[healthy(8)]);
+            let heartbeat = 25;
+            let refired = tick(30, &[high(8)]);
+            let refired = refired.or_else(|| tick(35, &[high(8)])).unwrap();
+            assert_eq!(refired.action(), AlertAction::Started);
+            assert_ne!(incident(&first), incident(&refired));
+            if has_opener_cleared {
+                tick(40, &[high(9)]);
+                tick(45, &[high(9)]);
+                tick(50, &[healthy(8)]);
+            }
+
+            let replayed = standby.replay_firing(60, Some(heartbeat)).unwrap();
+            assert_eq!(replayed.len(), 1);
+            assert!(replayed[0].notification());
+            assert_eq!(replayed[0].action(), AlertAction::Started);
+            assert_eq!(incident(&replayed[0]), incident(&refired));
+            // The page names a series that still fires, even if that isn't the one that opened the incident.
+            let own = (replayed[0].fingerprint(), replayed[0].starts_at());
+            let opener = (refired.fingerprint(), refired.starts_at());
+            assert_eq!(own, if has_opener_cleared { (9, 40) } else { opener });
+
+            // It also closes what the primary opened.
+            let resolved = standby.tick(70, &[healthy(8), healthy(9)]).unwrap();
+            let resolved = resolved.last().unwrap();
+            assert!(resolved.notification());
+            assert_eq!(resolved.action(), AlertAction::Resolved);
+            assert_eq!(incident(resolved), incident(&refired));
+        }
+    }
+}
+
 #[test]
 fn regression_ha_email_and_dispatch_limits() {
     let mode = AlertHaMode::standby("peer").unwrap();

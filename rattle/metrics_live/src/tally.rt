@@ -11,6 +11,7 @@ use crate::frame::{FrameKind, Meta};
 use crate::group::{write_groups, Changes, Group, Table};
 use crate::route::{self, Named};
 use crate::spec::{Amount, Spec};
+use crate::wheel::Wheel;
 
 #[derive(Drop)]
 pub struct Tally {
@@ -18,6 +19,9 @@ pub struct Tally {
     table: Table,
     /// When each group had an event last, by its number.
     seen_ms: Vec<u64>,
+    /// Groups with counts awaiting a frame. Once sent they move to the expiry wheel.
+    pending: Vec<u32>,
+    wheel: Option<Wheel>,
     /// How often an event came since the last frame that had no room for a group of its own.
     folded: u32,
     /// Whether the last frame had a count, so that the next one says that it is over.
@@ -31,7 +35,7 @@ fn keys(plan: &AuthorizedPlan) -> &[GroupKey] {
 
 impl Tally {
     pub fn new(plan: &AuthorizedPlan, seeds: &SeededState, max_groups: u32, now_ms: u64) -> Tally {
-        Tally { spec: Spec::new(RateOp::Raw, &AggregateOp::Sum, plan.window().staleness_ms), table: Table::new(seeds, None, max_groups), seen_ms: Vec::new(), folded: 0, is_restarted: false, now_ms }
+        Tally { spec: Spec::new(RateOp::Raw, &AggregateOp::Sum, plan.window().staleness_ms), table: Table::new(seeds, None, max_groups), seen_ms: Vec::new(), pending: Vec::new(), wheel: None, folded: 0, is_restarted: false, now_ms }
     }
 
     pub fn group_count(&self) -> u32 { self.table.len() }
@@ -48,6 +52,10 @@ impl Tally {
         let name = route::name_of(series, plan, keys(plan))?;
         let bound = (self.table.bound() as usize).saturating_add(1);
         if self.seen_ms.len() < bound { self.seen_ms.try_resize(bound, 0u64).map_err(|_| QueryError::Allocation)?; }
+        if self.wheel.is_none() { self.wheel = Wheel::new(self.now_ms, self.spec.stale_ms); }
+        let wheel = self.wheel.as_mut().ok_or(QueryError::Allocation)?;
+        if !wheel.cover(self.table.bound().saturating_add(1)) { return Err(QueryError::Allocation); }
+        self.pending.try_reserve(1).map_err(|_| QueryError::Allocation)?;
         let (id, given_up) = self.table.join(seeds, name)?;
         // The group is one member of itself, until it is silent for too long.
         self.table.part(id, given_up);
@@ -55,6 +63,11 @@ impl Tally {
         if let Some(seen_ms) = self.seen_ms.get_mut(id as usize) { *seen_ms = self.now_ms; }
         if let Some(fold) = self.table.fold_mut(id) {
             if fold.series == 0 { fold.arrive(true); }
+            if fold.is_zero() {
+                wheel.clear(id);
+                if count == 0 { wheel.set(id, self.now_ms.saturating_add(self.spec.stale_ms)); }
+                else { self.pending.try_push(id).map_err(|_| QueryError::Allocation)?; }
+            }
             // A whole number needs no memory.
             fold.add(Amount::Count(count), &Arena::new())?;
         }
@@ -65,13 +78,11 @@ impl Tally {
 
     /// Lets go of groups that were silent for too long.
     pub fn advance(&mut self) {
-        for id in 0..self.table.bound() {
-            let seen_ms = self.seen_ms.get(id as usize).copied().unwrap_or(0);
-            if seen_ms.saturating_add(self.spec.stale_ms) > self.now_ms { continue; }
-            let Some(fold) = self.table.fold_mut(id) else { continue; };
-            // What came since the last frame has to be in one first.
-            if fold.series == 0 || !fold.is_zero() { continue; }
-            fold.leave(true);
+        let Some(wheel) = &mut self.wheel else { return; };
+        wheel.start(self.now_ms);
+        for _ in 0..self.table.len() {
+            let Some(id) = wheel.next_due(self.now_ms) else { break; };
+            if let Some(fold) = self.table.fold_mut(id) { fold.leave(true); }
             self.table.mark(id);
         }
     }
@@ -79,42 +90,36 @@ impl Tally {
     /// Without another event, nothing changes before this time.
     pub fn idle_until(&mut self) -> u64 {
         if self.is_restarted { return self.now_ms.saturating_add(1); }
-        let mut until = u64::MAX;
-        for id in 0..self.table.bound() {
-            let Some(fold) = self.table.fold_mut(id) else { continue; };
-            if fold.series == 0 { continue; }
-            until = until.min(self.seen_ms.get(id as usize).copied().unwrap_or(0).saturating_add(self.spec.stale_ms));
-        }
-        until
+        self.wheel.as_ref().map_or(u64::MAX, |wheel| wheel.idle_until())
     }
 
     /// Whether any event came since the last frame.
-    pub fn has_news(&mut self) -> bool {
-        for id in 0..self.table.bound() { if self.table.fold_mut(id).map_or(false, |fold| !fold.is_zero()) { return true; } }
-        false
-    }
+    pub fn has_news(&mut self) -> bool { !self.pending.is_empty() }
 
-    pub fn quality(&self) -> DataQuality { if self.folded > 0 { DataQuality::OVERFLOW_FOLDED } else { DataQuality::EXACT } }
+    pub fn quality(&self) -> DataQuality { if self.table.folded_active() { DataQuality::OVERFLOW_FOLDED } else { DataQuality::EXACT } }
 
     /// See `Evaluator::changes`.
     pub fn changes(&mut self, is_keyframe: bool) -> Result<(Changes, Vec<u32>), QueryError> { self.table.changes(&self.spec, is_keyframe) }
 
     pub fn write(&self, changes: &Changes, columns: usize, sequence: u64, timestamp_ms: u64, quality: DataQuality) -> Result<Vec<u8>, QueryError> {
-        let meta = Meta { kind: FrameKind::Groups, is_keyframe: changes.is_keyframe, quality, sequence, timestamp_ms, mismatched: 0, folded: self.folded, excluded: 0 };
+        // A zero-count row is still a folded row until it goes stale.
+        let folded = self.folded.max(self.table.folded_active() as u32);
+        let meta = Meta { kind: FrameKind::Groups, is_keyframe: changes.is_keyframe, quality, sequence, timestamp_ms, mismatched: 0, folded, excluded: 0 };
         write_groups(&self.table, changes, columns, &meta)
     }
 
     /// Takes note of what the reader has now, and counts from 0 again.
     pub fn commit(&mut self, changes: &Changes, first: Vec<u32>) {
         self.table.commit(changes, first);
-        self.is_restarted = false;
-        for id in 0..self.table.bound() {
-            let Some(fold) = self.table.fold_mut(id) else { continue; };
-            if fold.is_zero() { continue; }
-            fold.restart();
-            self.is_restarted = true;
-            self.table.mark(id);
+        self.is_restarted = !self.pending.is_empty();
+        for id in &self.pending {
+            if let Some(fold) = self.table.fold_mut(*id) { fold.restart(); }
+            self.table.mark(*id);
+            if let (Some(wheel), Some(seen)) = (&mut self.wheel, self.seen_ms.get(*id as usize)) {
+                wheel.set(*id, seen.saturating_add(self.spec.stale_ms));
+            }
         }
+        self.pending.clear();
         self.folded = 0;
     }
 }

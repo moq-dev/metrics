@@ -835,6 +835,58 @@ fn a_backfill_between_two_snapshots_changes_no_total() {
     }
 }
 
+/// After a restart a counter goes on from what was counted, whatever its next snapshots leave out. Only a new start is a
+/// reset, and that is marked.
+#[test]
+fn a_counter_that_starts_over_after_a_restart_is_marked_once() {
+    for mode in [LOGGED, DOUBLED] {
+        let world = World::default();
+        let mut driver = world.open(small(mode), NOW).unwrap();
+        let total = |batch, ts_ms, total, start_ms| {
+            Frame::new(1, batch)
+                .total(ts_ms, "a", "requests", total, start_ms)
+                .encode()
+        };
+        let resets = |world: &World| {
+            let stored = world.stored();
+            let marks = stored.of("requests").map(|chunk| chunk.resets).sum::<u64>();
+            (stored.total("requests"), marks)
+        };
+        commit(
+            &mut driver,
+            NOW,
+            &system(1),
+            &total(1, NOW, 10, Some(START)),
+        );
+        let at = NOW + SECOND;
+        commit(&mut driver, at, &system(1), &total(2, at, 20, Some(START)));
+        driver.flush(at).unwrap();
+        drop(driver);
+
+        let at = NOW + 2 * SECOND;
+        let mut driver = world.open(small(mode), at).unwrap();
+        // One from in between, and one that doesn't say when it started.
+        let between = total(3, NOW + SECOND / 2, 15, Some(START));
+        assert_eq!(
+            driver.ingest_historical(at, &system(1), &between),
+            AppendOutcome::Committed
+        );
+        let at = NOW + 3 * SECOND;
+        commit(&mut driver, at, &system(1), &total(4, at, 20, None));
+        driver.flush(at).unwrap();
+        assert_eq!(resets(&world), (20, 0), "{mode:?}");
+
+        let start_ms = NOW + 4 * SECOND;
+        for (batch, count) in [(5, 3), (6, 4)] {
+            let at = NOW + batch * SECOND;
+            let frame = total(batch, at, count, Some(start_ms));
+            commit(&mut driver, at, &system(1), &frame);
+        }
+        driver.flush(NOW + 6 * SECOND).unwrap();
+        assert_eq!(resets(&world), (24, 1), "{mode:?}");
+    }
+}
+
 /// An agent was cut off for an hour, sends what it kept, and then goes on live. A flush comes at any point.
 #[test]
 fn a_spool_goes_on_into_the_live_window() {
@@ -1903,7 +1955,37 @@ fn native_zstd_round_trip_preserves_exact_raw_length() {
     let decoded =
         native_ffi::zstd::decompress(&stored, raw.len() as u32).expect("zstd decompression");
     assert_eq!(decoded, raw);
-    assert!(native_ffi::zstd::decompress(&stored, (raw.len() as u32).saturating_add(1)).is_none());
+}
+
+/// The length comes from a footer and the page from an object store, so neither may make a reader ask for memory.
+#[test]
+fn a_page_that_lies_about_its_length_costs_no_memory() {
+    use native_ffi::zstd::{compress, decompress};
+    const MOST: u32 = 64 << 20;
+    let raw = b"metrics-store-zstd-page";
+    let len = raw.len() as u32;
+    let stored = compress(raw, 1).unwrap();
+    let empty = compress(b"", 1).unwrap();
+    // A frame that says how long it is, and is more than any page may be.
+    let bomb = compress(&vec![0; MOST as usize + 1], 1).unwrap();
+    let cases: [(&[u8], u32); 9] = [
+        (&stored, 0),
+        (&stored, len - 1),
+        (&stored, len + 1),
+        (&stored, MOST),
+        (&stored, u32::MAX),
+        (&bomb, MOST + 1),
+        (&[], 0),
+        (&[], len),
+        (b"no frame", len),
+    ];
+    for (at, (page, raw_len)) in cases.into_iter().enumerate() {
+        let (result, refused) =
+            alloc::refuse(0, alloc::Refusal::Onward, || decompress(page, raw_len));
+        assert_eq!((result, refused), (None, 0), "{at}");
+    }
+    assert_eq!(decompress(&stored[..stored.len() - 1], len), None);
+    assert_eq!(decompress(&empty, 0), Some(Vec::new()));
 }
 
 #[test]

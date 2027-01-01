@@ -325,6 +325,47 @@ test("a restart counts no lifetime again", () => {
 	assert.equal(dump(ring), "a known false 30 Increase@1000000:30;a unknown false 0 Baseline@1000000:0;");
 });
 
+const snapshot = (sum, count = 1n) => sketched("exp_ExpHistogram", sketch.ExpHistogram.from_runs(
+	sketched("mapping_Scale", sketch.Scale.new(2)), sketched("mapping_BucketLimit", sketch.BucketLimit.new(160)),
+	option("metrics_core_number_NonNegativeFinite", core.NonNegativeFinite.new(0)), 0n,
+	types.Slice_metrics_sketch_exp_BucketRun.make([sketch.BucketRun.make({ offset: 0, count })]), types.Slice_metrics_sketch_exp_BucketRun.make([]),
+	count, option("metrics_core_number_Finite", core.Finite.new(sum)), some("metrics_sketch_exp_Bounds", null)));
+
+test("seeded histograms are remembered on eviction and a baseline never subtracts", () => {
+	const ring = newRing(NOW, [16_000_000n, 8, 8, 8], { idle_ttl_ms: 10n });
+	const scope = ok("metrics_core_scope_Scope", "metrics_core_scope_CoreError", call(core.Scope.parse, "a"));
+	const seed = (start) => result("bool", "metrics_ring_error_RingError",
+		call(own.seed_histogram_baseline, ring, scope, "h", labels([]), some("u64", start), NOW, snapshot(1)));
+	assert.equal(seed(NOW + 1n).isOk, false);
+	assert.equal(HotRing.prefix_count(ring), 1);
+	assert.equal(seed(1n).value, true);
+	const at = NOW + 11n;
+	assert.equal(ringError(HotRing.sweep(ring, clock(at))), null);
+	assert.equal(HotRing.prefix_count(ring), 1);
+	const batch = newBatch(1n);
+	push(batch, at, "a", "h", since(1n), wire.SampleValue.make("Histogram", { _0: snapshot(-Number.MAX_VALUE) }));
+	push(batch, at + 1n, "a", "h", since(null), wire.SampleValue.make("EndOfSeries", {}));
+	push(batch, at + 2n, "a", "h", since(null), wire.SampleValue.make("Histogram", { _0: snapshot(Number.MAX_VALUE, 2n) }));
+	assert.equal(outcome(HotRing.ingest(ring, clock(at), root(1n), batch)), "Committed 3 0 0 0 0");
+	const [key] = allSeries(ring);
+	assert.equal(counter(HotRing.series_total(ring, key)), "0");
+	assert.deepEqual([0, 2].map(i => pointKind(ring, key, i)), ["Baseline", "Baseline"]);
+});
+
+test("admission uses the incoming clock and skips future histogram storage", () => {
+	const config = { max_emitters: 1, window_ms: 1000n, idle_ttl_ms: 1000n, max_future_ms: 0n };
+	const size = HotRing.memory_bytes(newRing(NOW, [16_000_000n, 8, 8, 8], config));
+	const ring = newRing(NOW, [size, 8, 8, 8], config);
+	const batch = (id, at) => push(newBatch(id), at, "a", "h", delta(), wire.SampleValue.make("Histogram", { _0: snapshot(1) }));
+	for (const [id, now] of [[1n, NOW], [2n, NOW + 1001n]]) {
+		const next = batch(id, now + 1n);
+		assert.equal(api.split(HotRing.can_admit(ring, clock(now), root(id), next)).tag, "Ok");
+		assert.equal(outcome(HotRing.ingest(ring, clock(now), root(id), next)), "Committed 0 0 1 0 0");
+	}
+	const { fields } = own.LimitsConfig.split(own.LimitsConfig.new(16_000_000n, 8, 8, 8));
+	assert.equal(api.split(own.Limits.new(own.LimitsConfig.make({ ...fields, max_symbols: 15 }))).tag, "Err");
+});
+
 const smallRing = () => newRing(110n, [16_000_000n, 8, 4, 2], {
 	max_prefixes: 16, max_points_per_series: 8, max_overflow_names: 8, max_label_values: 2, max_detail_series: 4, max_prefix_detail: 2,
 	max_symbols: 128, max_events: 4, max_events_per_scope: 2, max_emitters: 2, max_deltas: 64,

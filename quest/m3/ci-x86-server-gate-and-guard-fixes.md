@@ -16,10 +16,6 @@ Everything is built: the queue runs tasks tagged `x86_64` on `[self-hosted, publ
   - Land the guards now and the x86-64 job in its own PR (Recommended) - other quests get the guards today, and the job lands once one run of `test-server` has passed on that runner. The server stays ungated until then.
   - Change the runners first, then land all of this - one PR, but the guards wait for the runner. The organization's x86-64 `public` group has to admit `queue-build.yml` at `main`, and its guests have to allow `landlock_create_ruleset`, `landlock_add_rule` and `landlock_restrict_self`.
 
-## Related
-
-- [Delete metrics_store_linux, deduplicate zstd FFI, and collapse tests/sim](/quest/m2/retire-store-linux-and-collapse-sim.md) - also edits `tests/crates.mjs` and `quest.toml` (removes `HOLDS_LOCKS`, `test-store-linux`, and `test-sim`)
-
 ## Hosts
 
 - linux - verifies `just check`, `tests/crates.mjs --self-test`, and x86-64 `test-server` gating

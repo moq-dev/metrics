@@ -17,43 +17,6 @@ prove:
 test:
     quest test --tier gate --all --tag crate --no-cache
 
-# Run the deterministic crash and HA simulator. METRICS_SIM_SEEDS defaults to
-# 64 and can be set to 1000 (or more) for a deep sweep.
-[positional-arguments]
-sim seeds="":
-    #!/usr/bin/env bash
-    set -euo pipefail
-    out=".tmp/crates/sim"
-    rm -rf "$out"
-    mkdir -p "$out/rs" "$out/deps"
-    build_crate() {
-        local crate=$1
-        local destination="$out/deps/$crate"
-        mkdir -p "$destination/rs"
-        snek fetch "$crate"
-        snek rs emit "$crate" --out "$destination/rs/src"
-        rustc --edition=2024 --crate-type=lib --crate-name "$crate" "$destination/rs/src/lib.rs" --out-dir "$destination/rs" "${@:2}"
-    }
-    build_crate metrics_core
-    build_crate metrics_alert --extern "metrics_core=$out/deps/metrics_core/rs/libmetrics_core.rlib"
-    build_crate metrics_wire
-    build_crate metrics_block
-    snek fetch metrics_store
-    snek rs emit metrics_store --out "$out/rs/src"
-    rustc --edition=2024 --crate-type=lib --crate-name metrics_store "$out/rs/src/lib.rs" --out-dir "$out/rs" \
-      --extern "metrics_wire=$out/deps/metrics_wire/rs/libmetrics_wire.rlib" \
-      --extern "metrics_block=$out/deps/metrics_block/rs/libmetrics_block.rlib"
-    rustc --edition=2024 --test tests/sim.rs -o "$out/test" \
-      --extern "metrics_store=$out/rs/libmetrics_store.rlib" \
-      --extern "metrics_alert=$out/deps/metrics_alert/rs/libmetrics_alert.rlib" \
-      --extern "metrics_core=$out/deps/metrics_core/rs/libmetrics_core.rlib" \
-      --extern "metrics_wire=$out/deps/metrics_wire/rs/libmetrics_wire.rlib" \
-      --extern "metrics_block=$out/deps/metrics_block/rs/libmetrics_block.rlib" \
-      -L dependency="$out/rs" -L dependency="$out/deps/metrics_alert/rs" \
-      -L dependency="$out/deps/metrics_core/rs" -L dependency="$out/deps/metrics_wire/rs" \
-      -L dependency="$out/deps/metrics_block/rs"
-    METRICS_SIM_SEEDS="${1:-${METRICS_SIM_SEEDS:-64}}" "$out/test" --exact deterministic_crash_and_ha_sweep --nocapture
-
 # Pass --include-tests for interpreter replay, or --native-only to skip the wasm32 target.
 [positional-arguments]
 test-crate crate test_base mode="":

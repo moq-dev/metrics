@@ -9,6 +9,8 @@ use crate::world::*;
 use metrics_store::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+mod pair;
+
 const DAY: u64 = 24 * HOUR;
 /// The start of an hour, so that ranges from it suit every tier.
 const START: u64 = NOW - NOW % DAY;
@@ -438,6 +440,16 @@ impl Follower {
         );
         assert!(self.answer.quality.is_empty(), "{:?}", self.answer.quality);
     }
+
+    /// Once its store is gone it is only behind, and has nothing that wasn't sent.
+    fn check_behind(&self, all: &[Sent]) {
+        let all = self.question.answer(all).by(self.width_ms);
+        for (id, points) in &self.answer.by(self.width_ms).counts {
+            for (ts_ms, count) in points {
+                assert!(all.counts[id][ts_ms] >= *count);
+            }
+        }
+    }
 }
 
 const SCOPES: [&str; 5] = ["a", "a/x", "a/x/1", "a/y", "b/x"];
@@ -517,8 +529,8 @@ struct Fleet {
 }
 
 impl Fleet {
-    fn new() -> Self {
-        let world = World::default();
+    fn new(rng: &mut Rng) -> Self {
+        let world = World::seeded(rng);
         let driver = world.open(small(LOGGED), START).unwrap();
         Self {
             reached: Reached::default(),
@@ -670,17 +682,7 @@ impl Fleet {
             self.reached.cut_off += u64::from(result.is_err());
         }
         for follower in std::mem::take(&mut self.followers) {
-            let missing = |sent: &&Sent| follower.question.has(sent);
-            // It is only behind, and has nothing that wasn't sent.
-            let all = follower
-                .question
-                .answer(self.all.iter().filter(missing))
-                .by(follower.width_ms);
-            for (id, points) in &follower.answer.by(follower.width_ms).counts {
-                for (ts_ms, count) in points {
-                    assert!(all.counts[id][ts_ms] >= *count);
-                }
-            }
+            follower.check_behind(&self.all);
         }
         self.since = self.all.len();
         self.world.arm(None);
@@ -813,7 +815,7 @@ fn id(scope: &str, name: &str, labels: &[(&str, &str)]) -> SeriesId {
 fn every_answer_is_that_of_a_plain_list() {
     let mut reached = Reached::default();
     fuzz::cases("a_range", 40, |rng| {
-        let mut fleet = Fleet::new();
+        let mut fleet = Fleet::new(rng);
         for _ in 0..60 + rng.below(140) {
             let ms = match rng.below(8) {
                 0 => rng.below(40 * MINUTE),

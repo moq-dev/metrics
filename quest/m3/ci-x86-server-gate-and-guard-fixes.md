@@ -25,10 +25,6 @@ Non-goals: porting `metrics_server` to ARM64 (pending Rattle ARM64 native backen
   - Expand `tests/crates.mjs --self-test` with negative-control cases for every new guard.
   - Pass `nix develop .#check --command just check` and `nix develop --command just ci` (and verify on x86-64 Linux that `test-server` runs cleanly without dirtying `js/metrics/generated/`).
 
-## Related
-
-- [Delete metrics_store_linux, deduplicate zstd FFI, and collapse tests/sim](/quest/m2/retire-store-linux-and-collapse-sim.md) - also edits `tests/crates.mjs` and `quest.toml` (removes `HOLDS_LOCKS`, `test-store-linux`, and `test-sim`)
-
 ## Hosts
 
 - linux - verifies `just check`, `tests/crates.mjs --self-test`, and x86-64 `test-server` gating

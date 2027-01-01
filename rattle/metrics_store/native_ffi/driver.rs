@@ -180,9 +180,8 @@ impl StoreDriver {
         Self::open_with_backend_seed(objects, log, config, cache_budget, now_ms, key0, key1)
     }
 
-    /// Opens a backend with caller-supplied hash keys. Production callers use
-    /// [`Self::open_with_backend`], while deterministic simulations and replay
-    /// tools can keep the ring and reader hash layout stable across restarts.
+    /// The same with hash words from the caller, for simulations that have to repeat. Each start needs new ones: blocks
+    /// tell by them which start of the ring they are from, so with old ones a reader takes new samples for stored ones.
     pub fn open_with_backend_seed(
         objects: Box<dyn ObjectStore>,
         log: Box<dyn LogStore>,

@@ -4,7 +4,7 @@
 
 Fix the verified clock-jump, partial-duplicate admission, dedup-DoS, cache-budget/performance, and `native_ffi` durability bugs in `rattle/metrics_store` on `main`: keep `Engine::advance_clock` / `admit` / `restore` coherent, replace per-request `O(65,536)` linear scans in `DedupCheckpoint` and `O(N^2)` eviction / uncached footers in `BlockCache` using `fallible_allocations`-safe data structures, and harden `native_ffi/{disk,object_store}.rs`.
 
-Non-goals: unifying `NativeLogStore`/`LocalFs`/`StoreDriver` into Rattle (tracked by [issue #94](https://github.com/moq-dev/metrics/issues/94) and [Unify metrics_store driver and Linux persistence in Rattle, retiring native_ffi Rust driver](/quest/m3/store-linux-logged-fs.md)), deduplicating `native_ffi/zstd.rs` (handled in [Delete metrics_store_linux, deduplicate zstd FFI, and collapse tests/sim](/quest/m2/retire-store-linux-and-collapse-sim.md)), fixing full-ring query drafts or wiring `Index::select` (tracked in [Fix metrics_store full-ring query drafts, wire Index::select postings, and fix quality/FFI bugs](/quest/m2/store-query-hotpath-and-correctness.md)), changing `unframe` to truncate nonzero CRC mismatches (which must stay fail-closed as `StoreError::Corrupt`), or adding Tier-B PCM reader-lease proofs (`/quest/m4/store-pcm-reader-lease-proofs.md`).
+Non-goals: unifying `NativeLogStore`/`LocalFs`/`StoreDriver` into Rattle (tracked by [issue #94](https://github.com/moq-dev/metrics/issues/94) and [Unify metrics_store driver and Linux persistence in Rattle, retiring native_ffi Rust driver](/quest/m3/store-linux-logged-fs.md)), fixing full-ring query drafts or wiring `Index::select` (tracked in [Fix metrics_store full-ring query drafts, wire Index::select postings, and fix quality/FFI bugs](/quest/m2/store-query-hotpath-and-correctness.md)), changing `unframe` to truncate nonzero CRC mismatches (which must stay fail-closed as `StoreError::Corrupt`), or adding Tier-B PCM reader-lease proofs (`/quest/m4/store-pcm-reader-lease-proofs.md`).
 
 ## Plan
 
@@ -28,7 +28,6 @@ Non-goals: unifying `NativeLogStore`/`LocalFs`/`StoreDriver` into Rattle (tracke
 ## Required
 
 - [Fix metrics_ring histogram eviction/admit bugs and metrics_live group, backfill, OOM, and keyframe bugs](/quest/m2/ring-and-live-correctness-hardening.md) - avoids `metrics_store/mir/sources.sha256` collisions from concurrent `metrics_ring` MIR regeneration
-- [Delete metrics_store_linux, deduplicate zstd FFI, and collapse tests/sim](/quest/m2/retire-store-linux-and-collapse-sim.md) - removes `metrics_store_linux` and deduplicates `native_ffi/zstd.rs` first so this quest doesn't patch dead copies
 
 ## Related
 

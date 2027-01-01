@@ -115,7 +115,7 @@ impl Export {
         let mut out = String::new();
         for (name, count) in [
             ("invalid_value", drops.invalid_value), ("negative_counter", drops.negative_counter), ("timestamp", drops.timestamp),
-            ("metadata", drops.metadata), ("kind", drops.kind), ("histogram", drops.histogram),
+            ("metadata", drops.metadata), ("kind", drops.kind), ("histogram", drops.histogram), ("budget", drops.budget),
         ] {
             if count == 0 { continue; }
             if !out.is_empty() { label::push(&mut out, ", ")?; }
@@ -811,7 +811,7 @@ impl Builder {
         for _ in 0..body.len() {
             let Some(field) = cursor.next()? else { break; };
             match field.number {
-                2 if number == 7 || is_histogram || is_explicit => once(&mut order, field.value.varint()?)?,
+                2 if number == 7 || is_histogram => once(&mut order, field.value.varint()?)?,
                 3 if number == 7 => once(&mut is_monotonic, field.value.varint()?)?,
                 _ => {}
             }
@@ -829,17 +829,6 @@ impl Builder {
             if field.number != 1 { continue; }
             let point = field.value.bytes()?;
             self.export.spent = self.export.spent.point()?;
-            if !is_explicit {
-                let Ok(spent) = self.export.spent.with_expanded(1) else {
-                    let reason = Reason::Budget;
-                    self.export.drops.add(reason, 1);
-                    let report = self.export.scopes.get_mut(context.report).ok_or(OtlpError::Malformed)?;
-                    report.drops.add(reason, 1);
-                    report.quality = report.quality.union(DataQuality::CARDINALITY_SHED);
-                    continue;
-                };
-                self.export.spent = spent;
-            }
             let result = match shape {
                 Shape::Dropped(reason) => Err(Stop::Point(reason)),
                 _ => self.point(point, is_histogram, is_explicit, name, shape, context),
@@ -853,7 +842,7 @@ impl Builder {
                     report.drops.add(reason, 1);
                     let quality = match reason {
                         Reason::Timestamp => DataQuality::LATE_OR_LAGGED,
-                        Reason::Metadata | Reason::Budget => DataQuality::CARDINALITY_SHED,
+                        Reason::Metadata | Reason::HistogramBudget | Reason::Budget => DataQuality::CARDINALITY_SHED,
                         Reason::InvalidValue | Reason::NegativeCounter | Reason::Kind | Reason::Histogram => DataQuality::TYPE_MISMATCH_SKIPPED,
                     };
                     report.quality = report.quality.union(quality);
@@ -915,8 +904,8 @@ impl Builder {
     }
 
     fn ensure_expanded(&self, count: usize) -> Result<(), Stop> {
-        let count = u32::try_from(count).map_err(|_| Stop::Point(Reason::Budget))?;
-        if self.export.spent.expanded.saturating_add(count) > MAX_EXPANDED_SAMPLES { return Err(Stop::Point(Reason::Budget)); }
+        let count = u32::try_from(count).map_err(|_| Stop::Point(Reason::HistogramBudget))?;
+        if self.export.spent.expanded.saturating_add(count) > MAX_EXPANDED_SAMPLES { return Err(Stop::Point(Reason::HistogramBudget)); }
         Ok(())
     }
 
@@ -1026,11 +1015,11 @@ impl Builder {
                 Some(next) => (next, room.decoded),
                 None => {
                     if !first { cost.add(boundary); }
-                    (Room::new().with(context, cost).ok_or(Stop::Point(Reason::Budget))?, 0)
+                    (Room::new().with(context, cost).ok_or(Stop::Point(Reason::HistogramBudget))?, 0)
                 },
             };
             decoded = decoded.saturating_add(next.decoded.saturating_sub(before));
-            if decoded > MAX_HISTOGRAM_DECODED_BYTES { return Err(Stop::Point(Reason::Budget)); }
+            if decoded > MAX_HISTOGRAM_DECODED_BYTES { return Err(Stop::Point(Reason::HistogramBudget)); }
             room = next;
             has_batch = true;
             first = false;
@@ -1039,9 +1028,9 @@ impl Builder {
     }
 
     fn push_many(&mut self, samples: Vec<ExpandedSample>, boundary: Cost, context: &Context) -> Result<(), Stop> {
-        let count = u32::try_from(samples.len()).map_err(|_| Stop::Point(Reason::Budget))?;
+        let count = u32::try_from(samples.len()).map_err(|_| Stop::Point(Reason::HistogramBudget))?;
         let expanded = self.export.spent.expanded.saturating_add(count);
-        if expanded > MAX_EXPANDED_SAMPLES { return Err(Stop::Point(Reason::Budget)); }
+        if expanded > MAX_EXPANDED_SAMPLES { return Err(Stop::Point(Reason::HistogramBudget)); }
         let mut first = true;
         for expanded_sample in samples {
             self.push(expanded_sample.sample, context, expanded_sample.cost, boundary, first).map_err(Stop::Request)?;
@@ -1068,6 +1057,9 @@ impl Builder {
         let labels = point_labels(data, if is_histogram { 1 } else { 7 }, context, &mut cost)?;
         cost.sample(context.scope, name, &labels, &value);
         let sample = MetricSample::new_typed(time_ms, context.scope.as_str(), name, labels, kind, start_ms, value).map_err(wire_error)?;
+        // Only accepted points consume output capacity. Explicit expansions
+        // account for their entire sample set atomically in explicit_point.
+        self.export.spent = self.export.spent.with_expanded(1).map_err(|_| Stop::Point(Reason::Budget))?;
         self.push(sample, context, cost, Cost::new(), true)?;
         if is_corrected { self.export.bounds_dropped = self.export.bounds_dropped.saturating_add(1); }
         Ok(())

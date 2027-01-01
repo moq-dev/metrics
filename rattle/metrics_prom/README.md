@@ -59,9 +59,11 @@ Malformed text or protobuf, a repeated label, a series without a name, or a malf
 | Request | 8 MiB, the default `-remoteWrite.maxBlockSize` of vmagent |
 | Batches | `max_batches`, each within all limits of `metrics_wire`, with consecutive IDs |
 | Text that Remote Write series refer to, and `_created` lines | `max_batches` times 2 MiB |
+| Remote Write symbols | 4,096 per allowed batch, capped at 524,288 to fit the index in 8 MiB at 16 bytes per reference |
+| Native histogram spans and deltas | 65,536 of each per side, including empty spans |
 | Scopes with samples left out | 1,024 |
 
-A request over any of these is refused with `Limit`. Symbols, spans and deltas take at most a constant number of bytes for each byte of the request. References let a few bytes stand for a long text, so the text that they stand for is limited as well, and labels are only made for samples that are stored.
+A request over any of these is refused with `Limit`. Symbols, spans and deltas take at most a constant number of bytes for each byte of the request. References let a few bytes stand for a long text, so the text that they stand for is limited as well, and the decoder sorts borrowed labels once per series. Only stored samples receive owned labels.
 
 ## Proven vs. tested
 

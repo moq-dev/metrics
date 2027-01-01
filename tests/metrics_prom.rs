@@ -1130,6 +1130,67 @@ fn long_requests_split_into_batches_that_can_be_encoded() {
     assert_eq!(refusal(&scopes(1025), format), PromError::Limit);
 }
 
+fn excessive_indexes() -> [Vec<u8>; 3] {
+    // Two bytes per empty entry. Neither symbols nor spans require data to fill the index.
+    let spans = |tag| {
+        let hist = Native::new(0, &[], &[]).bytes(|out| out.extend([tag, 0].repeat(65_537)));
+        Request::one(3, &[(NAME, "h")], &hist)
+    };
+    [
+        [0x22, 0].repeat(TENANT.max_batches as usize * 4096 + 1),
+        spans(0x42),
+        spans(0x5a),
+    ]
+}
+
+#[test]
+fn empty_symbols_and_spans_cannot_amplify_the_request() {
+    for input in excessive_indexes() {
+        assert!(matches!(TENANT.prw2(&input), Err(PromError::Limit)));
+    }
+    let one = Peer {
+        max_batches: 1,
+        ..TENANT
+    };
+    assert!(one.prw2(&[0x22, 0].repeat(4096)).is_ok());
+    assert!(matches!(
+        one.prw2(&[0x22, 0].repeat(4097)),
+        Err(PromError::Limit)
+    ));
+    let unlimited = Peer {
+        max_batches: u32::MAX,
+        ..TENANT
+    };
+    assert!(matches!(
+        unlimited.prw2(&[0x22, 0].repeat(8 * 1024 * 1024 / 16 + 1)),
+        Err(PromError::Limit)
+    ));
+}
+
+#[test]
+fn empty_label_keys_are_validated_once_per_series() {
+    let keys: Vec<_> = (0..128).rev().map(|at| format!("k{at}")).collect();
+    let measure = |count, empty| {
+        let mut labels = vec![(NAME, "a")];
+        if empty {
+            labels.extend(keys.iter().map(|key| (&key[..], "")));
+        }
+        let input = Request::one(2, &labels, &sample(1f64.to_bits(), 1, 0).repeat(count));
+        let before = alloc::allocations();
+        let decoded = TENANT.prw2(&input).unwrap();
+        let calls = alloc::allocations() - before;
+        assert_eq!(dump(&decoded).len(), count);
+        calls
+    };
+    // Empty values disappear. Only the one-time series validation may cost extra.
+    assert_eq!(
+        measure(128, true) - measure(1, true),
+        measure(128, false) - measure(1, false)
+    );
+    let duplicate = Request::one(2, &[(NAME, "a"), ("z", ""), ("z", "v")], &[]);
+    assert!(matches!(TENANT.prw2(&duplicate), Err(PromError::Invalid)));
+}
+
 /// A few bytes of references can't make more memory than the batches may have.
 #[test]
 fn repeated_symbols_are_bounded_by_the_batches() {
@@ -1440,6 +1501,9 @@ fn records_answers_for_wasm32() {
                 parity.add(question, &input[..end], &ask(question, &input[..end]));
             }
         }
+    }
+    for input in excessive_indexes() {
+        parity.add("prw2", &input, "Limit");
     }
     let vmagent = unhex(include_str!("metrics_prom/vmagent.hex"));
     parity.add("prw2", &vmagent, &ask("prw2", &vmagent));

@@ -17,7 +17,7 @@ const attempt = (type, value, then) => {
 };
 const counts = (drops) => {
 	const { fields } = own.Drops.split(drops);
-	return ["invalid_value", "negative_counter", "timestamp", "metadata", "kind", "histogram"].map((it) => fields[it]).join(",");
+	return ["invalid_value", "negative_counter", "timestamp", "metadata", "kind", "histogram", "budget"].map((it) => fields[it]).join(",");
 };
 const text = (value) => {
 	const lent = option("str", value);
@@ -68,7 +68,7 @@ const gauge = (name, scope) => ({
 
 api.arena(() => {
 	const tenant = principal("tenant", "Tenant", "tenant/app");
-	assert.match(json(gauge("load"), tenant), /^1 0,0,0,0,0,0 0 0 0\ntenant\/app 0 0,0,0,0,0,0\n4d573031/);
+	assert.match(json(gauge("load"), tenant), /^1 0,0,0,0,0,0,0 0 0 0\ntenant\/app 0 0,0,0,0,0,0,0\n4d573031/);
 	assert.match(json(gauge("load", "tenant/other"), tenant), /\ntenant\/other 0 /);
 	assert.equal(json(gauge("load", "other"), tenant), "Unauthorized");
 	assert.equal(json(gauge("load", "tenant/../other"), tenant), "InvalidScope");
@@ -93,6 +93,28 @@ api.arena(() => {
 	assert.equal(own.Export.rejected_data_points(decoded), 0n);
 	assert.equal(own.Export.sums_omitted(decoded), 1);
 	assert.equal(own.Export.batch_count(decoded), 1);
+});
+
+api.arena(() => {
+	const tenant = principal("tenant", "Tenant", "tenant/app");
+	const body = JSON.stringify(gauge("load"));
+	assert.equal(dump(own.decode_json(lend(body.replace('"9007199254740993"', '"9\\u003007199254740993"')), tenant, runId(), 7n)),
+		dump(own.decode_json(lend(body), tenant, runId(), 7n)));
+	// Each point yields 125 finite buckets, +Inf, count and sum. The last
+	// expansion fits exactly, provided the unsupported sum cost no samples.
+	const point = {
+		timeUnixNano: "5000000", count: "0", sum: 0,
+		explicitBounds: Array.from({ length: 125 }, (_, i) => i), bucketCounts: Array(126).fill("0"),
+	};
+	const metrics = [
+		{ name: "unsupported", sum: { dataPoints: [{}] } },
+		{ name: "wide", histogram: { aggregationTemporality: 2, dataPoints: Array(2048).fill(point) } },
+		{ name: "sibling", gauge: { dataPoints: [{ timeUnixNano: "5000000", asInt: "1" }] } },
+	];
+	const input = JSON.stringify({ resourceMetrics: [{ scopeMetrics: [{ metrics }] }] });
+	const decoded = attempt("metrics_otlp_export_Export", own.decode_json(lend(input), tenant, runId(), 7n), (it) => it);
+	assert.equal(counts(own.Export.drops(decoded)), "0,0,0,0,1,0,1");
+	assert.equal(own.Export.rejected_data_points(decoded), 2n);
 });
 
 for (const line of readFileSync(new URL("../rattle/metrics_otlp/mir/cases.txt", import.meta.url), "utf8").trim().split("\n")) {

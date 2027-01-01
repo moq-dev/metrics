@@ -331,10 +331,11 @@ fn read_created(text: &str, format: TextFormat, collector: &mut Collector<'_>) -
             collector.discard_start();
             continue;
         }
-        let Some(labels) = series.labels()? else {
+        let Some(prepared) = series.prepare()? else {
             collector.discard_start();
             continue;
         };
+        let labels = prepared.labels()?;
         // An exporter that doesn't know the start may say 0, which would count everything since 1970.
         let start_ms = match start {
             None | Some(0) => {
@@ -391,12 +392,13 @@ fn read_sample(mut line: Line<'_>, format: TextFormat, family: Option<&Family<'_
         Time::At(at_ms) => at_ms,
         Time::Outside => return collector.drop_sample(&scope, Reason::Timestamp),
     };
-    let Some(labels) = series.labels()? else { return collector.drop_sample(&scope, Reason::Labels); };
+    let Some(prepared) = series.prepare()? else { return collector.drop_sample(&scope, Reason::Labels); };
     let metric = match family { Some(family) => family.metric_of(name), None => MetricType::Unknown }.of_series(&series);
     let (kind, value) = match metric.float(name, value) {
         Ok(stored) => stored,
         Err(reason) => return collector.drop_sample(&scope, reason),
     };
+    let labels = prepared.labels()?;
     let start_ms = match family {
         Some(family) if kind == SeriesKind::CumulativeCounterFloat => {
             let without = if metric == MetricType::Histogram { "le" } else { "" };

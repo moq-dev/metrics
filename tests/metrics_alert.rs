@@ -178,7 +178,7 @@ fn repeat_interval_and_bounded_capacity_are_deterministic() {
 fn ha_promotion_yields_on_recovery_and_dead_man_is_clock_driven() {
     let mode = AlertHaMode::standby("peer").unwrap();
     let mut ha = HaState::new(mode, 100).unwrap();
-    assert_eq!(ha.tick(0), HaAction::Suppress);
+    assert_eq!(ha.tick(10), HaAction::Suppress);
     assert_eq!(ha.receive_primary_heartbeat(10), HaAction::Suppress);
     assert_eq!(ha.receive_primary_heartbeat(5), HaAction::Suppress);
     assert_eq!(ha.last_primary_heartbeat(), Some(10));
@@ -327,8 +327,6 @@ fn payload_builders_and_retry_backoff_are_bounded() {
                 "https://example.invalid",
                 "title",
                 "body",
-                "alerts@example.invalid",
-                "Mon, 29 Dec 2026 12:00:00 +0000",
                 true,
                 &payload_key,
                 1024,
@@ -353,8 +351,6 @@ fn payload_builders_and_retry_backoff_are_bounded() {
         "route",
         "title",
         "body",
-        "alerts@example.invalid",
-        "Mon, 29 Dec 2026 12:00:00 +0000",
         true,
         &payload_key,
         1024,
@@ -372,8 +368,6 @@ fn payload_builders_and_retry_backoff_are_bounded() {
         "route",
         "title",
         "body",
-        "alerts@invalid.example",
-        "Mon, 29 Dec 2026 12:00:00 +0000",
         false,
         &payload_key,
         1024,
@@ -389,8 +383,6 @@ fn payload_builders_and_retry_backoff_are_bounded() {
         "alert-key",
         "title",
         "body",
-        "alerts@example.invalid",
-        "Mon, 29 Dec 2026 12:00:00 +0000",
         true,
         &payload_key,
         1024,
@@ -406,8 +398,6 @@ fn payload_builders_and_retry_backoff_are_bounded() {
         "alert-key",
         "title",
         "body",
-        "alerts@invalid.example",
-        "Mon, 29 Dec 2026 12:00:00 +0000",
         false,
         &payload_key,
         1024,
@@ -419,28 +409,21 @@ fn payload_builders_and_retry_backoff_are_bounded() {
         "oncall@example.invalid",
         "CPU élevé",
         "line\nnext",
-        "alerts@example.invalid",
-        "Mon, 29 Dec 2026 12:00:00 +0000",
         true,
         1024,
     )
     .unwrap();
-    assert!(email.body().contains("From: alerts@example.invalid\r\n"));
-    assert!(
-        email
-            .body()
-            .contains("Date: Mon, 29 Dec 2026 12:00:00 +0000\r\n")
-    );
-    assert!(email.body().contains("Subject: =?UTF-8?B?"));
-    assert!(email.body().contains("\r\n\r\nline\r\nnext"));
+    assert_eq!(email.destination(), "oncall@example.invalid");
+    assert_eq!(email.subject(), "CPU élevé");
+    assert_eq!(email.body(), "line\nnext");
+    assert!(email.firing());
+    assert_eq!(email.content_type(), "text/plain; charset=utf-8");
     let key = DedupKey::new("cpu", 7, 1_000).unwrap();
     let keyed = build_payload_with_key(
         NotificationKind::PagerDuty,
         "route",
         "title",
         "body",
-        "alerts@invalid.example",
-        "Mon, 29 Dec 2026 12:00:00 +0000",
         true,
         &key,
         1024,
@@ -549,14 +532,10 @@ fn provider_keys_preserve_identity_and_boundaries() {
     let token = key.token().unwrap();
     assert_eq!(token, "v1:0000000000000123:0000000000004567:a:b\"c\\d-é");
     for kind in [NotificationKind::PagerDuty, NotificationKind::IncidentIo] {
-        let trigger = build_payload_with_key(
-            kind, "route", "title", "body", "from", "date", true, &key, 4096,
-        )
-        .unwrap();
-        let resolve = build_payload_with_key(
-            kind, "route", "title", "body", "from", "date", false, &key, 4096,
-        )
-        .unwrap();
+        let trigger =
+            build_payload_with_key(kind, "route", "title", "body", true, &key, 4096).unwrap();
+        let resolve =
+            build_payload_with_key(kind, "route", "title", "body", false, &key, 4096).unwrap();
         let escaped = "v1:0000000000000123:0000000000004567:a:b\\\"c\\\\d-é";
         assert!(trigger.body().contains(escaped));
         assert!(resolve.body().contains(escaped));
@@ -569,16 +548,10 @@ fn provider_keys_preserve_identity_and_boundaries() {
         assert_eq!(key.token().unwrap().len(), 255);
         for kind in [NotificationKind::PagerDuty, NotificationKind::IncidentIo] {
             assert!(
-                build_payload_with_key(
-                    kind, "route", "title", "body", "from", "date", true, &key, 4096
-                )
-                .is_ok()
+                build_payload_with_key(kind, "route", "title", "body", true, &key, 4096).is_ok()
             );
             assert!(
-                build_payload_with_key(
-                    kind, "route", "title", "body", "from", "date", false, &key, 4096
-                )
-                .is_ok()
+                build_payload_with_key(kind, "route", "title", "body", false, &key, 4096).is_ok()
             );
         }
     }
@@ -587,9 +560,7 @@ fn provider_keys_preserve_identity_and_boundaries() {
     assert_eq!(oversized.token().unwrap().len(), 256);
     for kind in [NotificationKind::PagerDuty, NotificationKind::IncidentIo] {
         assert!(matches!(
-            build_payload_with_key(
-                kind, "route", "title", "body", "from", "date", true, &oversized, 4096
-            ),
+            build_payload_with_key(kind, "route", "title", "body", true, &oversized, 4096),
             Err(NotifyError::Limit)
         ));
     }
@@ -599,10 +570,7 @@ fn provider_keys_preserve_identity_and_boundaries() {
         NotificationKind::JsonWebhook,
     ] {
         assert!(
-            build_payload_with_key(
-                kind, "route", "title", "body", "from", "date", true, &oversized, 4096
-            )
-            .is_ok()
+            build_payload_with_key(kind, "route", "title", "body", true, &oversized, 4096).is_ok()
         );
     }
     assert!(
@@ -763,8 +731,22 @@ fn regression_group_order_replay_and_held_recovery() {
     mixed.tick_owned(0, &[first], false).unwrap();
     mixed.tick_owned(20, &[late], false).unwrap();
     let mixed_replay = mixed.replay_firing(20, Some(10)).unwrap();
-    assert_eq!(mixed_replay.len(), 1);
-    assert_eq!(mixed_replay[0].fingerprint(), 8);
+    assert!(mixed_replay.is_empty());
+    assert!(mixed.replay_firing(21, None).unwrap().is_empty());
+    let clears = mixed
+        .tick(
+            22,
+            &[
+                EvaluatedSeries::end_of_series(7, exact()),
+                EvaluatedSeries::end_of_series(8, exact()),
+            ],
+        )
+        .unwrap();
+    assert!(!clears[0].notification());
+    assert!(clears[1].notification());
+    assert_eq!(clears[1].incident_fingerprint(), 7);
+    assert_eq!(clears[1].incident_starts_at(), 0);
+    assert!(mixed.tick(23, &[late]).unwrap()[0].notification());
 
     let mut held = Evaluator::new(rule(0, false, false, OnIncompleteData::Hold, 0), 4).unwrap();
     held.tick(0, &[first]).unwrap();
@@ -892,13 +874,61 @@ fn regression_group_order_replay_and_held_recovery() {
 }
 
 #[test]
+fn failover_remembers_cleared_members_until_the_whole_group_resets() {
+    let high = |id| EvaluatedSeries::new(id, Some(finite(12.0)), exact(), false);
+    let end = |id| EvaluatedSeries::end_of_series(id, exact());
+    let mut standby = Evaluator::new(rule(0, true, false, OnIncompleteData::Hold, 0), 2).unwrap();
+    standby.tick_owned(10, &[high(8)], false).unwrap();
+    standby.tick_owned(16, &[high(7)], false).unwrap();
+    standby.tick_owned(17, &[end(8)], false).unwrap();
+    assert!(standby.replay_firing(25, Some(15)).unwrap().is_empty());
+    let resolved = standby.tick(26, &[end(7)]).unwrap();
+    assert!(resolved[0].notification());
+    assert_eq!(resolved[0].incident_fingerprint(), 8);
+    assert_eq!(resolved[0].incident_starts_at(), 10);
+    standby.tick_owned(27, &[high(7)], false).unwrap();
+    assert_eq!(standby.replay_firing(28, Some(15)).unwrap().len(), 1);
+
+    // A pending member at heartbeat time was not yet announced.
+    let mut pending = Evaluator::new(rule(6, true, false, OnIncompleteData::Hold, 0), 1).unwrap();
+    pending.tick_owned(10, &[high(8)], false).unwrap();
+    pending.tick_owned(16, &[high(8)], false).unwrap();
+    assert_eq!(pending.replay_firing(25, Some(15)).unwrap().len(), 1);
+}
+
+#[test]
 fn regression_ha_email_and_dispatch_limits() {
     let mode = AlertHaMode::standby("peer").unwrap();
     let mut ha = HaState::new(mode, 100).unwrap();
-    ha.tick(0);
-    ha.receive_primary_heartbeat(10);
+    ha.receive_primary_heartbeat(u64::MAX);
+    assert_eq!(ha.last_primary_heartbeat(), None);
+    ha.tick(10);
+    ha.receive_primary_heartbeat(20);
+    assert_eq!(ha.last_primary_heartbeat(), Some(10));
+    ha.tick(11);
+    ha.receive_primary_heartbeat(111);
+    assert_eq!(ha.last_primary_heartbeat(), Some(10));
+    // Neither an older nor a duplicate packet can advance coverage from 10
+    // to 16 and hide an alert that started after the primary failed.
+    let mut standby = Evaluator::new(rule(0, true, false, OnIncompleteData::Hold, 0), 1).unwrap();
+    standby
+        .tick_owned(14, &[sample(Some(12.0), exact(), false)], false)
+        .unwrap();
+    ha.tick(16);
+    for sent in [18, 20] {
+        assert_eq!(ha.receive_primary_heartbeat(sent), HaAction::Suppress);
+        assert_eq!(ha.last_primary_heartbeat(), Some(10));
+    }
     assert_eq!(ha.tick(110), HaAction::Promoted);
+    assert_eq!(
+        standby
+            .replay_firing(110, ha.last_primary_heartbeat())
+            .unwrap()
+            .len(),
+        1
+    );
     assert_eq!(ha.receive_primary_heartbeat(10), HaAction::Emit);
+    assert_eq!(ha.receive_primary_heartbeat(u64::MAX), HaAction::Emit);
     assert!(ha.active());
     let primary = HaState::new(AlertHaMode::primary("peer").unwrap(), 100).unwrap();
     let mut primary = primary;
@@ -910,61 +940,29 @@ fn regression_ha_email_and_dispatch_limits() {
             "to@example.invalid",
             "title",
             "bare\rreturn",
-            "from@example.invalid",
-            "date",
             true,
             4096,
         )
         .is_err()
     );
-    let email = build_payload_state(
-        NotificationKind::EmailSmtp,
-        "to@example.invalid",
-        &"é".repeat(256),
-        "body",
-        "from@example.invalid",
-        "date",
-        true,
-        4096,
-    )
-    .unwrap();
-    for line in email.body().split("\r\n") {
-        assert!(line.len() <= 998);
-        if line.contains("=?UTF-8?B?") {
-            for word in line
-                .split_whitespace()
-                .filter(|word| word.starts_with("=?UTF-8?B?"))
-            {
-                assert!(word.len() <= 75);
-            }
-        }
-    }
-    assert!(
+    let subject = "é".repeat(256);
+    let body = "x".repeat(1024);
+    let email = |limit| {
         build_payload_state(
             NotificationKind::EmailSmtp,
             "to@example.invalid",
-            "title",
-            "body",
-            &"f".repeat(1000),
-            "date",
-            true,
-            4096,
+            &subject,
+            &body,
+            false,
+            limit,
         )
-        .is_err()
-    );
-    assert!(
-        build_payload_state(
-            NotificationKind::EmailSmtp,
-            &"t".repeat(1000),
-            "title",
-            "body",
-            "from@example.invalid",
-            "date",
-            true,
-            4096,
-        )
-        .is_err()
-    );
+    };
+    assert!(matches!(email(1535), Err(NotifyError::Limit)));
+    let mut mail = DispatchQueue::new(1, 1, 1).unwrap();
+    mail.enqueue(1, email(1536).unwrap(), 0).unwrap();
+    assert_eq!(mail.payload_firing(1), Some(false));
+    assert_eq!(mail.payload_subject(1), Some(subject));
+    assert_eq!(mail.payload_body(1), Some(body));
 
     assert!(matches!(
         DispatchQueue::new(4097, 1, 1),
@@ -1138,8 +1136,6 @@ fn refused_allocations_change_and_leak_nothing() {
                     "dest",
                     "CPU \u{e9}lev\u{e9}",
                     "a\n\"b\"",
-                    "from",
-                    "date",
                     true,
                     &key,
                     4096,

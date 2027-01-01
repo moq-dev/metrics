@@ -31,7 +31,6 @@ Non-goals: writing the pure Rattle parsers (`/rattle/metrics_prom/README.md`, `/
 ## Required
 
 - [Mount authenticated HTTPS native metrics_wire v4 ingest (POST /v1/ingest) and shared HTTP ingest foundation](/quest/m3/server-http-native-ingest.md) - provides the shared HTTP ingest foundation (per-route body limits, durable request-digest dedup, multi-batch pre-checks, `IngestOutcome` status mapping)
-- [Strip email wire framing from metrics_alert, fix HA double-page, and fix OTLP/PRW2/PromQL regressions](/quest/m3/adapters-promql-and-alert-cleanup.md) - fixes PRW2 `side.spans`/`symbols` DoS caps and OTLP per-number allocation/drop-attribution bugs before mounting them on HTTP
 
 ## Closes
 

@@ -29,7 +29,7 @@ api.arena(() => {
   };
   const payload = (kind, keyValue, firing = true) => {
     const value = types.Result_metrics_alert_notify_NotificationPayload_metrics_alert_notify_NotifyError.split(
-      alert.build_payload_with_key(kind, text("route"), text("title"), text("body"), text("from"), text("date"), firing, keyValue, 4096));
+      alert.build_payload_with_key(kind, text("route"), text("title"), text("body"), firing, keyValue, 4096));
     assert.equal(value.tag, "Ok");
     return types.str.split(alert.NotificationPayload.body(value.fields._0));
   };
@@ -46,13 +46,13 @@ api.arena(() => {
   const wide = key("a".repeat(219), 1n, 2n);
   for (const kind of ["PagerDuty", "IncidentIo"]) {
     const outcome = types.Result_metrics_alert_notify_NotificationPayload_metrics_alert_notify_NotifyError.split(
-      alert.build_payload_with_key(alert.NotificationKind.make(kind, {}), text("route"), text("title"), text("body"), text("from"), text("date"), true, wide, 4096));
+      alert.build_payload_with_key(alert.NotificationKind.make(kind, {}), text("route"), text("title"), text("body"), true, wide, 4096));
     assert.equal(outcome.tag, "Err");
     assert.equal(alert.NotifyError.split(outcome.fields._0).tag, "Limit");
   }
   for (const kind of ["Discord", "EmailSmtp", "JsonWebhook"]) {
     const outcome = types.Result_metrics_alert_notify_NotificationPayload_metrics_alert_notify_NotifyError.split(
-      alert.build_payload_with_key(alert.NotificationKind.make(kind, {}), text("route"), text("title"), text("body"), text("from"), text("date"), true, wide, 4096));
+      alert.build_payload_with_key(alert.NotificationKind.make(kind, {}), text("route"), text("title"), text("body"), true, wide, 4096));
     assert.equal(outcome.tag, "Ok");
   }
   const threshold = option("metrics_core_number_Finite", core.Finite.from_bits(0x4024000000000000n));
@@ -97,25 +97,29 @@ api.arena(() => {
     alert.HaState.new(haMode.fields._0, 100n));
   assert.equal(ha.tag, "Ok");
   const haState = ha.fields._0;
-  assert.equal(alert.HaAction.split(alert.HaState.tick(haState, 0n)).tag, "Suppress");
-  assert.equal(alert.HaAction.split(alert.HaState.receive_primary_heartbeat(haState, 10n)).tag, "Suppress");
+  assert.equal(alert.HaAction.split(alert.HaState.tick(haState, 10n)).tag, "Suppress");
+  assert.equal(alert.HaAction.split(alert.HaState.receive_primary_heartbeat(haState, 20n)).tag, "Suppress");
+  assert.equal(alert.HaAction.split(alert.HaState.tick(haState, 16n)).tag, "Suppress");
+  for (const sent of [18n, 20n]) {
+    assert.equal(alert.HaAction.split(alert.HaState.receive_primary_heartbeat(haState, sent)).tag, "Suppress");
+    assert.equal(option("u64", alert.HaState.last_primary_heartbeat(haState)), 10n);
+  }
   assert.equal(alert.HaAction.split(alert.HaState.tick(haState, 110n)).tag, "Promoted");
   assert.equal(alert.HaAction.split(alert.HaState.receive_primary_heartbeat(haState, 10n)).tag, "Emit");
 
   const bareCr = types.Result_metrics_alert_notify_NotificationPayload_metrics_alert_notify_NotifyError.split(
     alert.build_payload_state(alert.NotificationKind.make("EmailSmtp", {}), text("to@example.invalid"), text("title"), text("bad\rbody"),
-      text("from@example.invalid"), text("date"), true, 4096));
+      true, 4096));
   assert.equal(bareCr.tag, "Err");
   const longSubject = types.Result_metrics_alert_notify_NotificationPayload_metrics_alert_notify_NotifyError.split(
     alert.build_payload_state(alert.NotificationKind.make("EmailSmtp", {}), text("to@example.invalid"), text("é".repeat(256)), text("body"),
-      text("from@example.invalid"), text("date"), true, 4096));
+      true, 4096));
   assert.equal(longSubject.tag, "Ok");
-  const emailBody = types.str.split(alert.NotificationPayload.body(longSubject.fields._0));
-  for (const line of emailBody.split("\r\n")) assert.ok(new TextEncoder().encode(line).length <= 998);
-  const longFrom = types.Result_metrics_alert_notify_NotificationPayload_metrics_alert_notify_NotifyError.split(
-    alert.build_payload_state(alert.NotificationKind.make("EmailSmtp", {}), text("to@example.invalid"), text("title"), text("body"),
-      text("f".repeat(1000)), text("date"), true, 4096));
-  assert.equal(longFrom.tag, "Err");
+  assert.equal(types.str.split(alert.NotificationPayload.body(longSubject.fields._0)), "body");
+  assert.equal(types.str.split(alert.NotificationPayload.subject(longSubject.fields._0)), "é".repeat(256));
+  assert.equal(alert.NotificationPayload.firing(longSubject.fields._0), true);
+  assert.equal(alert.HaAction.split(alert.HaState.receive_primary_heartbeat(haState, 2n ** 64n - 1n)).tag, "Emit");
+  assert.equal(option("u64", alert.HaState.last_primary_heartbeat(haState)), 10n);
 
   const tooWide = types.Result_metrics_alert_notify_DispatchQueue_metrics_alert_notify_NotifyError.split(
     alert.DispatchQueue.new(4097, 1n, 1n));
@@ -160,6 +164,24 @@ api.arena(() => {
   const replayAfterHeartbeat = types.Result_Vec_metrics_alert_eval_AlertEvent_metrics_alert_eval_AlertError.split(
     alert.Evaluator.replay_firing(replayEvaluator, 11n, types.Option_u64.make("Some", {_0: 10n})));
   assert.equal(types.Vec_metrics_alert_eval_AlertEvent.split(replayAfterHeartbeat.fields._0).length, 1);
+
+  for (const clearOpener of [false, true]) {
+    const mixedRule = result("Result_metrics_alert_eval_AlertRule_metrics_alert_eval_AlertError",
+      alert.AlertRule.new(text("cpu"), text("query/cpu"), alert.Comparator.make("Greater", {}),
+        option("metrics_core_number_Finite", core.Finite.from_bits(0x4024000000000000n)), 0n, true, false,
+        alert.OnIncompleteData.make("Hold", {}), text("ops"), 0n));
+    const mixed = result("Result_metrics_alert_eval_Evaluator_metrics_alert_eval_AlertError", alert.Evaluator.new(mixedRule, 4));
+    const mixedEvents = value => types.Vec_metrics_alert_eval_AlertEvent.split(result("Result_Vec_metrics_alert_eval_AlertEvent_metrics_alert_eval_AlertError", value));
+    for (const [at, key] of [[10n, 8], [11n, 7]]) {
+      mixedEvents(alert.Evaluator.tick_owned(mixed, at, types.Slice_metrics_alert_eval_EvaluatedSeries.make([makeHigh(key)]), false));
+    }
+    if (clearOpener) {
+      const end = alert.EvaluatedSeries.end_of_series(8n, core.DataQuality.exact());
+      mixedEvents(alert.Evaluator.tick_owned(mixed, 12n, types.Slice_metrics_alert_eval_EvaluatedSeries.make([end]), false));
+    }
+    assert.equal(mixedEvents(alert.Evaluator.replay_firing(mixed, 12n, types.Option_u64.make("Some", {_0: 10n}))).length, 0);
+    assert.equal(mixedEvents(alert.Evaluator.replay_firing(mixed, 13n, types.Option_u64.make("None", {}))).length, 0);
+  }
 
   const heldRule = result("Result_metrics_alert_eval_AlertRule_metrics_alert_eval_AlertError",
     alert.AlertRule.new(text("cpu"), text("query/cpu"), alert.Comparator.make("Greater", {}),

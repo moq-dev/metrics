@@ -51,9 +51,6 @@
               pkgs.rust-bin.stable.latest.rustfmt
               pkgs.just
               pkgs.nodejs_24
-              pkgs.bun
-              pkgs.chromium
-              pkgs.typescript
             ];
           };
 
@@ -64,8 +61,6 @@
               snek
               pkgs.binaryen
               pkgs.nodejs_24
-              pkgs.bun
-              pkgs.chromium
               pkgs.typescript
               # rattle/metrics_block/ffi/zstd.rs links it.
               pkgs.zstd

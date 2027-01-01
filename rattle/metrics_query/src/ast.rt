@@ -148,16 +148,25 @@ pub struct Plan {
     pub(crate) kind: QueryKind,
     pub(crate) predicates: Vec<LabelPredicate>,
     pub(crate) window: WindowSpec,
+    ghost bounded: { specs.Bounded kind (length predicates) },
+    ghost windowed: {
+        (types.ast-MIN_EVERY_MS ≤ window.every_ms) × (window.every_ms ≤ window.staleness_ms) × (window.staleness_ms ≤ types.ast-MAX_WINDOW_MS)
+    },
 }
 
 #[derive(Eq, PartialEq, Drop)]
 pub struct AuthorizedPlan {
     plan: Plan,
     grant: Grant,
+    ghost contained: {
+        (p : _) → grant ≡ core_types.scope-Grant.Prefix p → specs.boundary_prefix p.text plan.scope.prefix.text ≡ true
+    },
 }
 
 impl Plan {
-    pub fn new(scope: ScopeSelector, mut kind: QueryKind, predicates: Vec<LabelPredicate>, window: WindowSpec) -> Result<Plan, QueryError> {
+    pub fn new(scope: ScopeSelector, mut kind: QueryKind, predicates: Vec<LabelPredicate>, window: WindowSpec) -> Result<Plan, QueryError>
+        ensures { (plan : _) → result ≡ Ok plan → (plan.scope ≡ scope) × (plan.window ≡ window) × (length plan.predicates ≡ length predicates) }
+    {
         if predicates.len() > MAX_PREDICATES { return Err(QueryError::Limit); }
         if window.every_ms < MIN_EVERY_MS || window.every_ms > MAX_WINDOW_MS ||
             window.staleness_ms < window.every_ms || window.staleness_ms > MAX_WINDOW_MS { return Err(QueryError::Invalid); }
@@ -186,26 +195,8 @@ impl Plan {
                 }
             },
         }
-        let mut sorted = Vec::new();
-        for mut predicate in predicates {
-            if !valid_peer_label_key(predicate.key.as_str(), MAX_NAME_BYTES) { return Err(QueryError::Invalid); }
-            match &mut predicate.op {
-                PredicateOp::In(values) => normalize_values(values)?,
-                PredicateOp::Equal(s) | PredicateOp::NotEqual(s) | PredicateOp::Glob(s) | PredicateOp::Prefix(s) =>
-                    validate_text(s.as_str(), MAX_TEXT_BYTES)?,
-            }
-            for other in &mut sorted {
-                if predicate == *other { return Err(QueryError::NonCanonical); }
-                if contradictory(&predicate, other) { return Err(QueryError::Invalid); }
-            }
-            // Compare against every already accepted predicate before sorting. An
-            // insertion swap must never hide a contradiction from a later item.
-            for other in &mut sorted {
-                if predicate_before(&predicate, other) { std::mem::swap(&mut predicate, other); }
-            }
-            sorted.try_push(predicate).map_err(|_| QueryError::Allocation)?;
-        }
-        Ok(Plan { scope, kind, predicates: sorted, window })
+        let predicates = normalize_predicates(predicates)?;
+        Ok(Plan { scope, kind, predicates, window })
     }
 
     pub fn authorize(self, grant: &Grant) -> Result<AuthorizedPlan, QueryError>
@@ -275,7 +266,35 @@ pub fn matches_labels(predicates: &[LabelPredicate], labels: &[(&str, &str)]) ->
     true
 }
 
-fn normalize_groups(groups: &mut Vec<GroupKey>, scope_depth: usize) -> Result<(), QueryError> {
+/// Puts at most `MAX_PREDICATES` predicates in order, without a duplicate or a contradiction.
+fn normalize_predicates(predicates: Vec<LabelPredicate>) -> Result<Vec<LabelPredicate>, QueryError>
+    ensures { (sorted : _) → result ≡ Ok sorted → length sorted ≡ length predicates }
+{
+    let mut sorted = Vec::new();
+    for mut predicate in predicates {
+        if !valid_peer_label_key(predicate.key.as_str(), MAX_NAME_BYTES) { return Err(QueryError::Invalid); }
+        match &mut predicate.op {
+            PredicateOp::In(values) => normalize_values(values)?,
+            PredicateOp::Equal(s) | PredicateOp::NotEqual(s) | PredicateOp::Glob(s) | PredicateOp::Prefix(s) =>
+                validate_text(s.as_str(), MAX_TEXT_BYTES)?,
+        }
+        for other in &mut sorted {
+            if predicate == *other { return Err(QueryError::NonCanonical); }
+            if contradictory(&predicate, other) { return Err(QueryError::Invalid); }
+        }
+        // Compare against every already accepted predicate before sorting. An
+        // insertion swap must never hide a contradiction from a later item.
+        for other in &mut sorted {
+            if predicate_before(&predicate, other) { std::mem::swap(&mut predicate, other); }
+        }
+        sorted.try_push(predicate).map_err(|_| QueryError::Allocation)?;
+    }
+    Ok(sorted)
+}
+
+fn normalize_groups(groups: &mut Vec<GroupKey>, scope_depth: usize) -> Result<(), QueryError>
+    ensures { result ≡ Ok tt → length groups.new ≤ 16 }
+{
     if groups.len() > MAX_GROUP_KEYS { return Err(QueryError::Limit); }
     let mut sorted = Vec::new();
     for mut group in std::mem::take(groups) {

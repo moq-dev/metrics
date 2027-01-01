@@ -10,6 +10,7 @@ pub struct Batch {
     pub(crate) groups: Vec<SeriesGroup>,
     pub(crate) group_index: Vec<GroupIndex>,
     pub(crate) events: Vec<Event>,
+    ghost assigned: { ¬ (run_id ≡ 0) },
 }
 
 /// Which accessor has the value of a sample.
@@ -61,30 +62,32 @@ impl Batch {
     pub fn encode(&self) -> Result<Vec<u8>, WireError>
     { codec::encode_batch(self) }
 
-    /// Append in series order. A failed reservation leaves the batch untouched.
-    pub fn push_sample(&mut self, sample: MetricSample) -> Result<(), WireError> {
+    /// Adds a sample to its series, in the order of time. An error leaves the batch unchanged.
+    pub fn push_sample(&mut self, sample: MetricSample) -> Result<(), WireError>
+        ensures keeps { (error : _) → result ≡ Err error → self.new ≡ self.old }
+    {
         if self.sample_count() as usize >= MAX_BATCH_SAMPLES { return Err(WireError::Limit); }
-        sample.validate()?;
         let MetricSample { timestamp_ms, scope, name, labels, kind, start_ms, value } = sample;
-        if let Some(i) = find_index(&self.groups, &self.group_index, &scope, &name, &labels, kind) {
-            let group = self.groups.get_mut(i).ok_or(WireError::Invalid)?;
-            group.points.push_sorted(timestamp_ms, start_ms, value)?;
-            return Ok(());
+        match find_group(&self.groups, &self.group_index, &scope, &name, &labels, kind) {
+            Ok(group) => self.groups.get_mut(group).ok_or(WireError::Invalid)?.points.push_sorted(timestamp_ms, start_ms, value),
+            Err(at) => {
+                let mut points = SeriesPoints::new(kind);
+                points.push_sorted(timestamp_ms, start_ms, value)?;
+                let group = self.groups.len();
+                self.groups.try_push(SeriesGroup { scope, name, labels, kind, points }).map_err(|_| WireError::Allocation)?;
+                if self.group_index.try_insert(at, GroupIndex { group }).is_err() {
+                    self.groups.truncate(group);
+                    return Err(WireError::Allocation);
+                }
+                Ok(())
+            }
         }
-        let mut points = SeriesPoints::new(kind);
-        points.push_sorted(timestamp_ms, start_ms, value)?;
-        // Reserve every container before changing either one. A refused index
-        // allocation must leave the batch exactly as it was on entry.
-        self.groups.try_reserve(1).map_err(|_| WireError::Allocation)?;
-        self.group_index.try_reserve(1).map_err(|_| WireError::Allocation)?;
-        let group = self.groups.len();
-        let group_value = SeriesGroup { scope, name, labels, kind, points };
-        self.groups.try_push(group_value).map_err(|_| WireError::Allocation)?;
-        insert_group_index(&mut self.group_index, &self.groups, self.groups.get(group).ok_or(WireError::Invalid)?, group)
     }
 
     /// Adds an event after the earlier ones. An error leaves the batch unchanged.
-    pub fn push_event(&mut self, event: Event) -> Result<(), WireError> {
+    pub fn push_event(&mut self, event: Event) -> Result<(), WireError>
+        ensures keeps { (error : _) → result ≡ Err error → self.new ≡ self.old }
+    {
         if self.events.len() >= MAX_BATCH_EVENTS { return Err(WireError::Limit); }
         event.validate()?;
         self.events.try_push(event).map_err(|_| WireError::Allocation)
@@ -229,23 +232,14 @@ impl Batch {
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub(crate) struct GroupIndex { pub group: usize }
 
-pub(crate) fn insert_group_index(index: &mut Vec<GroupIndex>, groups: &[SeriesGroup], group: &SeriesGroup, group_number: usize) -> Result<(), WireError> {
-    index.try_reserve(1).map_err(|_| WireError::Allocation)?;
-    let at = index.binary_search_by(|entry| {
-        groups.get(entry.group)
-            .map(|candidate| candidate.compare_key(&group.scope, &group.name, &group.labels, group.kind))
-            .unwrap_or(std::cmp::Ordering::Less)
-    }).unwrap_or_else(|at| at);
-    index.try_push(GroupIndex { group: group_number }).map_err(|_| WireError::Allocation)?;
-    index[at..].rotate_right(1);
-    Ok(())
-}
-
-pub(crate) fn find_index(groups: &[SeriesGroup], index: &[GroupIndex], scope: &Scope, name: &str, labels: &Labels, kind: SeriesKind) -> Option<usize> {
+/// The group with a key, or where the index would name a new one.
+pub(crate) fn find_group(groups: &[SeriesGroup], index: &[GroupIndex], scope: &Scope, name: &str, labels: &Labels, kind: SeriesKind) -> Result<usize, usize>
+    ensures { (at : _) → result ≡ Err at → at ≤ length index.now }
+{
     let at = index.binary_search_by(|entry| {
         groups.get(entry.group)
             .map(|group| group.compare_key(scope, name, labels, kind))
             .unwrap_or(std::cmp::Ordering::Less)
-    }).ok()?;
-    Some(index.get(at)?.group)
+    })?;
+    Ok(index.get(at).map(|entry| entry.group).unwrap_or(groups.len()))
 }

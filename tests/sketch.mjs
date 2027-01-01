@@ -147,6 +147,10 @@ api.arena(() => {
 	const small = histogramResult(imported(-1, 1n, -Number.MAX_VALUE));
 	histogramResult(H.sub_delta(big, small), "Overflow");
 	histogramResult(H.sub_delta(small, big), "Reset");
+	// As many observations on both sides leave none, whatever their sums come to.
+	const none = histogramResult(H.sub_delta(small, histogramResult(imported(-1, 1n, Number.MAX_VALUE))));
+	assert.equal(H.count(none), 0n);
+	assert.ok(Object.is(Finite.get(H.sum(none)), 0));
 	assert.equal(quantile(histogramResult(imported(-1075)), 0.5), tiny);
 	histogramResult(imported(2147483647), "InvalidRuns");
 	// The last midpoint 1 - 2^-53 makes the exact power overflow.
@@ -191,7 +195,7 @@ replay(api, "metrics_sketch", {
 		const pair = [make(), make()];
 		let answer = "";
 		while (!script.done) {
-			const code = script.byte() % 6;
+			const code = script.byte() % 7;
 			let got;
 			if (code < 2) {
 				const value = option("metrics_core_number_Finite", core.Finite.new(script.float()));
@@ -206,9 +210,16 @@ replay(api, "metrics_sketch", {
 				const threshold = option("metrics_core_number_NonNegativeFinite", core.NonNegativeFinite.new(script.float()));
 				if (threshold === null) { answer += "none "; continue; }
 				got = result("unit", ExpHistogram.fold_zero(pair[0], threshold));
-			} else {
+			} else if (code === 5) {
 				got = result("metrics_sketch_exp_ExpHistogram", ExpHistogram.sub_delta(pair[0], pair[1]));
 				if ("ok" in got) pair[1] = got.ok;
+			} else {
+				const rank = option("metrics_core_number_Finite", core.Finite.new(script.byte() / 200));
+				got = result("Option_metrics_core_number_Finite", ExpHistogram.quantile(pair[0], rank));
+				if ("ok" in got) {
+					const estimate = option("metrics_core_number_Finite", got.ok);
+					answer += estimate === null ? "empty " : `${bits(core.Finite.get(estimate))} `;
+				}
 			}
 			answer += `${got.error ?? "ok"} `;
 		}

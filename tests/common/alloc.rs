@@ -16,6 +16,7 @@ const DISARMED: u64 = u64::MAX;
 thread_local! {
     static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
     static LIVE: Cell<i64> = const { Cell::new(0) };
+    static PEAK: Cell<i64> = const { Cell::new(0) };
     /// How many more allocations succeed before one is refused.
     static LEFT: Cell<u64> = const { Cell::new(DISARMED) };
     static REFUSAL: Cell<Refusal> = const { Cell::new(Refusal::Once) };
@@ -57,6 +58,7 @@ unsafe impl GlobalAlloc for Adversary {
         }
         ALLOCATIONS.set(ALLOCATIONS.get() + 1);
         LIVE.set(LIVE.get() + layout.size() as i64);
+        PEAK.set(PEAK.get().max(LIVE.get()));
         unsafe { System.alloc(layout) }
     }
 
@@ -77,6 +79,14 @@ pub fn allocations() -> u64 {
 /// The bytes that this thread has allocated and not freed.
 pub fn live() -> i64 {
     LIVE.get()
+}
+
+/// Gives the most bytes that `call` held at once, on top of what this thread held before.
+pub fn peak<T>(call: impl FnOnce() -> T) -> (T, i64) {
+    let before = live();
+    PEAK.set(before);
+    let result = call();
+    (result, PEAK.get() - before)
 }
 
 /// Runs `call` while the allocation after the next `after` ones fails. Gives how many were refused too.
@@ -108,8 +118,8 @@ pub fn leaks_nothing<T>(run: impl FnOnce() -> T) {
 /// Refuses each allocation of a call in turn, once and from there on, and gives how many there are.
 ///
 /// Each refusal has to give an error that `is_refusal` takes, leave the state as `view` had it, and leak nothing. The
-/// same call then has to succeed on that state and come to what it does without any refusal. `view` may take the state
-/// apart once it gets the result, for values that can only be read by consuming them.
+/// same call then has to succeed on that state and come to what it does without any refusal. Before the call, `view` has
+/// no result but still has to show the state. Use `sweep_opaque` for a state that can only be read by consuming it.
 pub fn sweep<S, A, T, E: Debug, V: PartialEq + Debug>(
     name: &'static str,
     state: impl Fn() -> S,
@@ -147,6 +157,59 @@ pub fn sweep<S, A, T, E: Debug, V: PartialEq + Debug>(
         }
     }
     count
+}
+
+/// `sweep` for a state that only `view` can read, by consuming it.
+///
+/// So each refusal happens twice, to equal states. One is compared with a state that no call has changed, and the other
+/// has to take the same call again.
+pub fn sweep_opaque<S, E: Debug, V: PartialEq + Debug>(
+    name: &'static str,
+    state: impl Fn() -> S,
+    call: impl Fn(&mut S) -> Result<(), E>,
+    is_refusal: impl Fn(&E) -> bool,
+    view: impl Fn(S) -> V,
+) -> u64 {
+    let untouched = view(state());
+    let (count, clean) = {
+        let mut state = state();
+        let before = allocations();
+        let result = call(&mut state);
+        let count = allocations() - before;
+        result.unwrap_or_else(|error| panic!("{name} without refusals: {error:?}"));
+        (count, view(state))
+    };
+    assert!(count > 0, "{name} doesn't allocate, so nothing was tested");
+    assert_ne!(untouched, clean, "{name}: the view doesn't show the change");
+    for refusal in [Refusal::Once, Refusal::Onward] {
+        for after in 0..count {
+            let _step = Step::new(name, "refused allocation", after);
+            leaks_nothing(|| {
+                let refused = || {
+                    let mut state = state();
+                    let (result, refused) = refuse(after, refusal, || call(&mut state));
+                    assert!(refused > 0, "{refusal:?}: the call took another path");
+                    match result {
+                        Ok(()) => panic!("{refusal:?}: succeeded without memory"),
+                        Err(error) => assert!(is_refusal(&error), "{refusal:?}: {error:?}"),
+                    }
+                    state
+                };
+                assert_eq!(view(refused()), untouched, "{refusal:?}: changed");
+                let mut again = refused();
+                call(&mut again).unwrap_or_else(|error| panic!("{refusal:?}: retry: {error:?}"));
+                assert_eq!(view(again), clean, "{refusal:?}: retry");
+            });
+        }
+    }
+    count
+}
+
+/// Checks that `call` refuses its input without asking for memory, so that an exhausted heap can't hide what is wrong.
+pub fn needs_no_memory<T>(call: impl FnOnce() -> T) -> T {
+    let (result, refused) = refuse(0, Refusal::Onward, call);
+    assert_eq!(refused, 0, "allocated");
+    result
 }
 
 /// Names the step that a test is at, if it ends there. Generated code aborts instead of unwinding, so that is seen too.

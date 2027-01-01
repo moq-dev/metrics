@@ -353,6 +353,142 @@ fn refused_allocations_are_errors_that_leak_nothing() {
     );
 }
 
+#[test]
+fn malformed_inputs_are_invalid_even_without_memory() {
+    let long = "a".repeat(4097);
+    let deep = ["a"; 33].join("/");
+    for text in [
+        "",
+        "a//b",
+        "a/",
+        r"a\q",
+        "a\u{85}",
+        "a/.metrics",
+        &long,
+        &deep,
+    ] {
+        alloc::needs_no_memory(|| {
+            assert!(matches!(Scope::parse(text), Err(CoreError::Invalid)));
+            assert!(matches!(Grant::parse(text), Err(CoreError::Invalid)));
+            assert!(matches!(
+                ScopeSelector::new(ScopeKind::Recursive, text),
+                Err(CoreError::Invalid)
+            ));
+        });
+    }
+}
+
+/// SipHash-1-3 as its paper states it, over whole bytes.
+fn siphash(key0: u64, key1: u64, message: &[u8]) -> u64 {
+    fn round(v: &mut [u64; 4]) {
+        for (a, b, turn) in [(0, 1, 13), (2, 3, 16)] {
+            v[a] = v[a].wrapping_add(v[b]);
+            v[b] = v[b].rotate_left(turn) ^ v[a];
+        }
+        v[0] = v[0].rotate_left(32);
+        for (a, b, turn) in [(2, 1, 17), (0, 3, 21)] {
+            v[a] = v[a].wrapping_add(v[b]);
+            v[b] = v[b].rotate_left(turn) ^ v[a];
+        }
+        v[2] = v[2].rotate_left(32);
+    }
+    let name = b"somepseudorandomlygeneratedbytes";
+    let mut v: [u64; 4] = std::array::from_fn(|at| {
+        let word = u64::from_be_bytes(name[at * 8..][..8].try_into().unwrap());
+        word ^ [key0, key1][at % 2]
+    });
+    let mut padded = message.to_vec();
+    padded.resize(message.len() / 8 * 8 + 7, 0);
+    padded.push(message.len() as u8);
+    for word in padded.chunks(8) {
+        let word = u64::from_le_bytes(word.try_into().unwrap());
+        v[3] ^= word;
+        round(&mut v);
+        v[0] ^= word;
+    }
+    v[2] ^= 0xff;
+    (0..3).for_each(|_| round(&mut v));
+    v[0] ^ v[1] ^ v[2] ^ v[3]
+}
+
+#[test]
+fn the_siphash_oracle_is_the_one_of_the_standard_library() {
+    use std::hash::Hasher;
+    for length in 0..40u8 {
+        let message: Vec<u8> = (0..length).collect();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        hasher.write(&message);
+        assert_eq!(siphash(0, 0, &message), hasher.finish());
+    }
+}
+
+/// Every keyed hash of two keys, a number and two texts. The first text takes `input[24]` bytes of the rest.
+fn hash_answer(input: &[u8]) -> String {
+    let word = |at: usize| u64::from_le_bytes(input[at * 8..][..8].try_into().unwrap());
+    let (key0, key1, number) = (word(0), word(1), word(2));
+    let rest = std::str::from_utf8(&input[25..]).unwrap();
+    let (first, second) = rest.split_at(usize::from(input[24]));
+    let state = SeededState::new(HashSeed::new(key0, key1).unwrap());
+
+    let hash = |domain: u64, number: Option<u64>, parts: &[&str]| {
+        let mut message = domain.to_le_bytes().to_vec();
+        message.extend(number.iter().flat_map(|it| it.to_le_bytes()));
+        for part in parts {
+            message.extend((part.len() as u64).to_le_bytes());
+            message.extend(part.as_bytes());
+            // Each part ends at a whole word, with its last bytes as one big-endian number.
+            let tail = message.len() - part.len() % 8;
+            message[tail..].reverse();
+            message.resize(message.len().next_multiple_of(8), 0);
+        }
+        siphash(key0, key1, &message)
+    };
+    let got = [
+        state.pair(first, second),
+        state.prefix(number, second),
+        state.emitter(number),
+        state.symbol(rest),
+        state.bytes(rest.as_bytes()),
+    ];
+    let expected = [
+        hash(4, None, &[first, second]),
+        hash(3, Some(number), &[second]),
+        hash(6, Some(number), &[]),
+        hash(7, None, &[rest]),
+        hash(10, None, &[rest]),
+    ];
+    assert_eq!(got, expected, "{input:?}");
+    let epoch = state.epoch(number);
+    let halves = [8, 9].map(|domain| u128::from(hash(domain, Some(number), &[])));
+    assert_eq!(epoch, (halves[0] << 64 | halves[1]).max(1), "{input:?}");
+    format!("{got:?} {epoch}")
+}
+
+fn hash_input(rng: &mut fuzz::Rng) -> Vec<u8> {
+    let mut text = || {
+        let length = rng.below(20);
+        (0..length)
+            .map(|_| *rng.pick(&['a', 'é', '/', '\0']))
+            .collect::<String>()
+    };
+    let (first, second) = (text(), text());
+    let mut input = Vec::new();
+    for word in [rng.wide(), rng.wide() | 1, rng.wide()] {
+        input.extend(word.to_le_bytes());
+    }
+    input.push(first.len() as u8);
+    input.extend(first.as_bytes());
+    input.extend(second.as_bytes());
+    input
+}
+
+#[test]
+fn seeded_hashes_are_siphash() {
+    fuzz::cases("core hashes", 5000, |rng| {
+        hash_answer(&hash_input(rng));
+    });
+}
+
 /// What the README says of a scope, apart from the crate's own scan of its bytes.
 fn is_scope(text: &str) -> bool {
     if text.is_empty() || text.len() > 4096 || text.chars().any(char::is_control) {
@@ -465,6 +601,10 @@ fn records_answers_for_wasm32() {
         };
         parity.add("varint", &bytes, &varint_answer(&bytes));
     }
+    for _ in 0..fuzz::iterations(500) {
+        let input = hash_input(rng);
+        parity.add("hash", &input, &hash_answer(&input));
+    }
     parity.write();
 }
 
@@ -526,5 +666,35 @@ mod broken {
             reserve(&mut first)?;
             reserve(&mut Vec::new()).inspect_err(|_| std::mem::forget(first))
         });
+    }
+
+    fn sweep_opaque<V: PartialEq + std::fmt::Debug>(
+        call: impl Fn(&mut Vec<u8>) -> Result<(), ()>,
+        view: impl Fn(Vec<u8>) -> V,
+    ) {
+        alloc::sweep_opaque("a broken call", Vec::new, call, |_| true, view);
+    }
+
+    #[test]
+    fn a_right_opaque_call_passes() {
+        let call = |list: &mut Vec<u8>| reserve(list).map(|()| list.push(1));
+        sweep_opaque(call, |list| list);
+    }
+
+    #[test]
+    #[should_panic(expected = "Once: changed")]
+    fn an_opaque_change_before_the_error() {
+        let call = |list: &mut Vec<u8>| {
+            reserve(list)?;
+            list.push(1);
+            reserve(&mut Vec::new())
+        };
+        sweep_opaque(call, |list| list);
+    }
+
+    #[test]
+    #[should_panic(expected = "the view doesn't show the change")]
+    fn an_opaque_view_of_nothing() {
+        sweep_opaque(|list| reserve(list).map(|()| list.push(1)), |_| ());
     }
 }

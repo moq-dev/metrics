@@ -82,6 +82,15 @@ api.arena(() => {
 	assert.throws(() => q.authorized("events('cdn/p10/**')", g), /Unauthorized/);
 	assert.equal(q.matchesScope("events('overflow(cdn/p1/live)')", g, q.scope("cdn/p1/live"), true), true);
 	assert.equal(q.matchesScope("events('overflow(cdn/p1/live)')", g, q.scope("cdn/p1/live"), false), false);
+	const all = api.metrics_query.Grant.root;
+	assert.equal(q.matchesScope("events('overflow(foo')", all(), q.scope("overflow(foo"), false), true);
+	assert.equal(q.matchesScope("events('overflow(foo')", all(), q.scope("overflow(foo"), true), false);
+	for (const rank of ["0.", "1."]) {
+		assert.throws(() => q.encode(`metrics('cdn/p1','bytes')|increase(1s)|histogram_quantile(${rank})`), /Invalid/);
+	}
+	assert.throws(() => q.encode("metrics('cdn/p1','bytes')|sum by (x)|rate(1s)"), /Invalid/);
+	assert.throws(() => q.encode("metrics('cdn/p1','bytes')|topk(1,value)|sum by (x)"), /Invalid/);
+	assert.throws(() => q.encode(`events('cdn/p1')|where x=='${"''".repeat(513)}'`), /Limit/);
 	assert.throws(() => q.encode("events('cdn/p1')|where x in ('a')"), /NonCanonical/);
 	assert.throws(() => q.encode("events('cdn/p1')|stale 30s"), /Invalid/);
 	assert.throws(() => q.encode("metrics('cdn/p1','bytes')|increase(1s)|histogram_quantile(1.000001)"), /Invalid/);

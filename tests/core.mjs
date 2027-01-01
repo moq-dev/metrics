@@ -176,6 +176,21 @@ replay(api, "metrics_core", {
 		const scope = present("metrics_core_scope_Scope", core.Scope.parse(api.copy(input)));
 		return scope === null ? "none" : `${core.Scope.is_system_scope(scope)} ${types.str.split(core.Scope.as_str(scope))}`;
 	},
+	hash: (input) => {
+		const view = new DataView(input.buffer, input.byteOffset, input.byteLength);
+		const [key0, key1, number] = [0, 8, 16].map((at) => view.getBigUint64(at, true));
+		const state = core.SeededState.new(present("metrics_core_hash_HashSeed", core.HashSeed.new(key0, key1)));
+		const at = 25 + input[24];
+		const [first, second, rest] = [input.slice(25, at), input.slice(at), input.slice(25)].map((part) => api.copy(part));
+		const hashes = [
+			core.SeededState.pair(state, first, second),
+			core.SeededState.prefix(state, number, second),
+			core.SeededState.emitter(state, number),
+			core.SeededState.symbol(state, rest),
+			core.SeededState.bytes(state, rest),
+		];
+		return `[${hashes.join(", ")}] ${core.SeededState.epoch(state, number)}`;
+	},
 	varint: (input) => {
 		const got = present("metrics_core_varint_Varint", core.decode_varint(api.copy(input)));
 		if (got === null) return "none";

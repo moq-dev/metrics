@@ -6,7 +6,9 @@ pub(crate) const VERSION: u8 = 3;
 pub(crate) const TRACK_PATH: &str = "/.metrics/q/";
 
 impl Plan {
-    pub(crate) fn encode(&self, include_scope: bool) -> Result<Vec<u8>, QueryError> {
+    pub(crate) fn encode(&self, include_scope: bool) -> Result<Vec<u8>, QueryError>
+        ensures { (bytes : _) → result ≡ Ok bytes → length bytes ≤ types.ast-MAX_TRACK_BYTES }
+    {
         let mut out = Vec::new();
         put_byte(&mut out, VERSION)?;
         put_byte(&mut out, match self.scope.kind {
@@ -75,17 +77,20 @@ impl Plan {
         Ok(out)
     }
 
-    pub fn canonical_bytes(&self) -> Result<Vec<u8>, QueryError> { self.encode(true) }
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, QueryError>
+        ensures { (bytes : _) → result ≡ Ok bytes → length bytes ≤ types.ast-MAX_TRACK_BYTES }
+    { self.encode(true) }
 
-    pub fn track_name(&self) -> Result<String, QueryError> {
+    pub fn track_name(&self) -> Result<String, QueryError>
+        ensures { (name : _) → result ≡ Ok name → (length name ≤ types.ast-MAX_TRACK_BYTES) × (take (length self.now.scope.prefix.text) name ≡ self.now.scope.prefix.text) }
+    {
         let prefix = self.scope.prefix();
         let encoded = base64url(&self.encode(false)?)?;
-        let total = prefix.len().checked_add(TRACK_PATH.len()).and_then(|n| n.checked_add(encoded.len())).ok_or(QueryError::Overflow)?;
-        if total > MAX_TRACK_BYTES { return Err(QueryError::Limit); }
         let mut out = String::new();
         out.try_push_str(prefix).map_err(|_| QueryError::Allocation)?;
         out.try_push_str(TRACK_PATH).map_err(|_| QueryError::Allocation)?;
         out.try_push_str(encoded.as_str()).map_err(|_| QueryError::Allocation)?;
+        if out.len() > MAX_TRACK_BYTES { return Err(QueryError::Limit); }
         Ok(out)
     }
 }

@@ -2,10 +2,11 @@
 
 use std::cmp::Ordering;
 
-ghost { from Rattle.metrics_core.specs use Text };
-ghost { from std.Option use none };
+ghost { from Rattle.metrics_core.specs use Text, internal_key };
+ghost { from Rattle.metrics_wire.specs.Labels use Peer };
 
 pub use metrics_core::{Finite, NonNegativeFinite, Scope, valid_text};
+use metrics_core::CoreError;
 pub use metrics_core::valid_peer_label_key;
 pub use metrics_core::scope::{MAX_SCOPE_BYTES, MAX_SCOPE_PARTS};
 pub use metrics_sketch::{Bounds, BucketLimit, BucketRun, ExpHistogram, Scale, SketchError};
@@ -40,6 +41,7 @@ pub enum WireError {
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub struct RunId {
     value: u128,
+    ghost assigned: { ¬ (value ≡ 0) },
 }
 
 impl RunId {
@@ -61,29 +63,24 @@ impl RunId {
 pub struct Label {
     key: String,
     value: String,
+    ghost bounded: { Text key 128 × Text value 256 },
 }
 
 impl Label {
-    pub fn new(key: &str, value: &str) -> Result<Label, WireError> {
+    pub fn new(key: &str, value: &str) -> Result<Label, WireError>
+        ensures { (label : _) → result ≡ Ok label → (label.key ≡ key.now) × (label.value ≡ value.now) × (internal_key label.key ≡ false) }
+    {
         validate_label_text(key, value)?;
-        let mut own_key = String::new();
-        let mut own_value = String::new();
-        if own_key.try_push_str(key).is_err() || own_value.try_push_str(value).is_err() {
-            return Err(WireError::Allocation);
-        }
-        Ok(Label { key: own_key, value: own_value })
+        Ok(Label { key: own(key)?, value: own(value)? })
     }
 
     /// Internal collector metadata may use reserved `__` keys. This constructor
     /// is deliberately separate from the peer-facing wire constructor.
-    pub fn new_internal(key: &str, value: &str) -> Result<Label, WireError> {
-        validate_label_text_internal(key, value)?;
-        let mut own_key = String::new();
-        let mut own_value = String::new();
-        if own_key.try_push_str(key).is_err() || own_value.try_push_str(value).is_err() {
-            return Err(WireError::Allocation);
-        }
-        Ok(Label { key: own_key, value: own_value })
+    pub fn new_internal(key: &str, value: &str) -> Result<Label, WireError>
+        ensures { (label : _) → result ≡ Ok label → (label.key ≡ key.now) × (label.value ≡ value.now) }
+    {
+        if !valid_text(key, MAX_LABEL_KEY_BYTES) || !valid_text(value, MAX_LABEL_VALUE_BYTES) { return Err(WireError::Invalid); }
+        Ok(Label { key: own(key)?, value: own(value)? })
     }
     pub fn key(&self) -> &str
         ensures { result.now ≡ self.now.key }
@@ -91,16 +88,10 @@ impl Label {
     pub fn value(&self) -> &str
         ensures { result.now ≡ self.now.value }
     { &self.value }
-    fn validate(&self) -> Result<(), WireError>
-
-
-    {
-        validate_label_text(&self.key, &self.value)
-    }
 }
 
 pub fn validate_label_text(key: &str, value: &str) -> Result<(), WireError>
-
+    ensures { result ≡ Ok tt → Text key.now 128 × (internal_key key.now ≡ false) × Text value.now 256 }
 {
     if !valid_peer_label_key(key, MAX_LABEL_KEY_BYTES) || !valid_text(value, MAX_LABEL_VALUE_BYTES) {
         Err(WireError::Invalid)
@@ -109,36 +100,40 @@ pub fn validate_label_text(key: &str, value: &str) -> Result<(), WireError>
     }
 }
 
-fn validate_label_text_internal(key: &str, value: &str) -> Result<(), WireError> {
-    if !valid_text(key, MAX_LABEL_KEY_BYTES) || !valid_text(value, MAX_LABEL_VALUE_BYTES) {
-        Err(WireError::Invalid)
-    } else {
-        Ok(())
-    }
+pub(crate) fn parse_scope(text: &str) -> Result<Scope, WireError> {
+    Scope::parse(text).map_err(|error| match error {
+        CoreError::Invalid => WireError::Invalid,
+        CoreError::Allocation => WireError::Allocation,
+    })
 }
 
-fn parse_scope(text: &str) -> Result<Scope, WireError> {
-    if text.len() > MAX_SCOPE_BYTES { return Err(WireError::Limit); }
-    let mut own = String::new();
-    own.try_push_str(text).map_err(|_| WireError::Allocation)?;
-    Scope::from_string(own).ok_or(WireError::Invalid)
+fn own(text: &str) -> Result<String, WireError>
+    ensures { (copy : _) → result ≡ Ok copy → copy ≡ text.now }
+{
+    let mut copy = String::new();
+    copy.try_push_str(text).map_err(|_| WireError::Allocation)?;
+    Ok(copy)
 }
 
-fn own_name(name: &str) -> Result<String, WireError> {
+/// The scope and the name of a series or an event. Neither is copied unless both are valid.
+pub(crate) fn own_names(scope: &str, name: &str) -> Result<(Scope, String), WireError>
+    ensures { (it : _) → result ≡ Ok it → Text it.1 256 }
+{
     if !valid_text(name, MAX_NAME_BYTES) { return Err(WireError::Invalid); }
-    let mut own = String::new();
-    own.try_push_str(name).map_err(|_| WireError::Allocation)?;
-    Ok(own)
+    Ok((parse_scope(scope)?, own(name)?))
 }
 
 /// Pairs in the order of their unique keys.
 #[derive(Eq, PartialEq, Drop)]
 pub struct Labels {
     pub(crate) pairs: Vec<Label>,
+    ghost bounded: { length pairs ≤ 64 },
 }
 
 impl Labels {
-    pub fn new(pairs: Vec<Label>) -> Result<Labels, WireError> {
+    pub fn new(pairs: Vec<Label>) -> Result<Labels, WireError>
+        ensures { (labels : _) → result ≡ Ok labels → (labels.pairs ≡ pairs) × Peer labels.pairs }
+    {
         if pairs.len() > MAX_LABELS { return Err(WireError::Limit); }
         let labels = Labels { pairs };
         labels.validate()?;
@@ -148,50 +143,45 @@ impl Labels {
     pub fn new_internal(pairs: Vec<Label>) -> Result<Labels, WireError> {
         if pairs.len() > MAX_LABELS { return Err(WireError::Limit); }
         let labels = Labels { pairs };
-        labels.validate_internal()?;
+        labels.ordered()?;
         Ok(labels)
     }
 
-
-    /// The pairs, for other crates of Rattle.
     pub fn empty() -> Labels { Labels { pairs: Vec::new() } }
+    /// The pairs, for other crates of Rattle.
     pub fn pairs(&self) -> &[Label]
         ensures { result.now ≡ self.now.pairs }
     { &self.pairs }
 
     /// Adds a pair at its canonical place. A duplicate key is an error, and an error leaves the labels unchanged.
-    pub fn insert(&mut self, key: &str, value: &str) -> Result<(), WireError> {
-        self.insert_peer(key, value)
+    pub fn insert(&mut self, key: &str, value: &str) -> Result<(), WireError>
+        ensures keeps { (error : _) → result ≡ Err error → self.new ≡ self.old }
+    {
+        let at = self.gap(key)?;
+        self.pairs.try_insert(at, Label::new(key, value)?).map_err(|_| WireError::Allocation)
     }
 
-    fn insert_peer(&mut self, key: &str, value: &str) -> Result<(), WireError> {
+    pub fn insert_internal(&mut self, key: &str, value: &str) -> Result<(), WireError>
+        ensures keeps { (error : _) → result ≡ Err error → self.new ≡ self.old }
+    {
+        let at = self.gap(key)?;
+        self.pairs.try_insert(at, Label::new_internal(key, value)?).map_err(|_| WireError::Allocation)
+    }
+
+    /// Where a new key goes, if there is room for it.
+    fn gap(&self, key: &str) -> Result<usize, WireError>
+        ensures { (at : _) → result ≡ Ok at → (at ≤ length self.now.pairs) × (length self.now.pairs < 64) }
+    {
         if self.pairs.len() >= MAX_LABELS { return Err(WireError::Limit); }
-        if self.pairs.iter().any(|it| it.key.as_str() == key) { return Err(WireError::NonCanonical); }
-        let mut carried = Label::new(key, value)?;
-        // With the room reserved, the push after the swaps can't fail.
-        self.pairs.try_reserve(1).map_err(|_| WireError::Allocation)?;
-        for pair in &mut self.pairs {
-            if carried.key.as_str() < pair.key.as_str() { std::mem::swap(pair, &mut carried); }
+        match self.pairs.binary_search_by(|it| it.key.as_str().cmp(key)) {
+            Ok(_) => Err(WireError::NonCanonical),
+            Err(at) => Ok(at),
         }
-        self.pairs.try_push(carried).map_err(|_| WireError::Allocation)
     }
 
-    pub fn insert_internal(&mut self, key: &str, value: &str) -> Result<(), WireError> {
-        if self.pairs.len() >= MAX_LABELS { return Err(WireError::Limit); }
-        if self.pairs.iter().any(|it| it.key.as_str() == key) { return Err(WireError::NonCanonical); }
-        let mut carried = Label::new_internal(key, value)?;
-        self.pairs.try_reserve(1).map_err(|_| WireError::Allocation)?;
-        for pair in &mut self.pairs {
-            if carried.key.as_str() < pair.key.as_str() { std::mem::swap(pair, &mut carried); }
-        }
-        self.pairs.try_push(carried).map_err(|_| WireError::Allocation)
-    }
-
-    fn validate_internal(&self) -> Result<(), WireError> {
-        if self.pairs.len() > MAX_LABELS { return Err(WireError::Limit); }
+    fn ordered(&self) -> Result<(), WireError> {
         let mut previous: Option<&str> = None;
         for pair in &self.pairs {
-            validate_label_text_internal(pair.key(), pair.value())?;
             if let Some(key) = previous {
                 if key >= pair.key() { return Err(WireError::NonCanonical); }
             }
@@ -200,17 +190,12 @@ impl Labels {
         Ok(())
     }
 
-    pub fn validate(&self) -> Result<(), WireError> {
-        if self.pairs.len() > MAX_LABELS { return Err(WireError::Limit); }
-        let mut previous: Option<&str> = None;
-        for pair in &self.pairs {
-            pair.validate()?;
-            if let Some(key) = previous {
-                if key >= pair.key.as_str() { return Err(WireError::NonCanonical); }
-            }
-            previous = Some(pair.key.as_str());
-        }
-        Ok(())
+    /// Whether a peer may send these labels, which rules out the reserved `__` keys of `new_internal`.
+    pub fn validate(&self) -> Result<(), WireError>
+        ensures { result ≡ Ok tt → Peer self.now.pairs }
+    {
+        for pair in &self.pairs { validate_label_text(pair.key(), pair.value())?; }
+        self.ordered()
     }
 }
 
@@ -218,16 +203,6 @@ impl Labels {
 pub enum Temporality {
     Cumulative { start_ms: Option<u64> },
     Delta { window_ms: u64 },
-}
-
-impl Temporality {
-    pub(crate) fn check(&self, timestamp_ms: u64) -> Result<(), WireError> {
-        match self {
-            Temporality::Cumulative { start_ms: Some(start) } if *start > timestamp_ms => Err(WireError::Invalid),
-            Temporality::Delta { window_ms: 0 } => Err(WireError::Invalid),
-            _ => Ok(()),
-        }
-    }
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
@@ -307,6 +282,27 @@ pub struct MetricSample {
     pub(crate) kind: SeriesKind,
     pub(crate) start_ms: Option<u64>,
     pub(crate) value: SampleValue,
+    ghost named: { Text name 256 },
+    ghost peer: { Peer labels.pairs },
+}
+
+/// Checks all of a sample but its texts.
+fn validate_sample(timestamp_ms: u64, labels: &Labels, kind: SeriesKind, start_ms: Option<u64>, value: &SampleValue) -> Result<(), WireError>
+    ensures { result ≡ Ok tt → Peer labels.now.pairs }
+{
+    kind.validate()?;
+    if let Some(start) = start_ms {
+        if !kind.is_cumulative() || start > timestamp_ms { return Err(WireError::Invalid); }
+    }
+    match (&kind, value) {
+        (SeriesKind::GaugeInt, SampleValue::Gauge(GaugeValue::Integer(_)))
+        | (SeriesKind::GaugeFloat, SampleValue::Gauge(GaugeValue::Float(_)))
+        | (SeriesKind::DeltaCounterInt { .. } | SeriesKind::CumulativeCounterInt, SampleValue::Counter(CounterValue::Integer(_)))
+        | (SeriesKind::DeltaCounterFloat { .. } | SeriesKind::CumulativeCounterFloat, SampleValue::Counter(CounterValue::Float(_)))
+        | (SeriesKind::DeltaHistogram { .. } | SeriesKind::CumulativeHistogram, SampleValue::Histogram(_))
+        | (_, SampleValue::EndOfSeries) => labels.validate(),
+        _ => Err(WireError::NonCanonical),
+    }
 }
 
 impl MetricSample {
@@ -316,6 +312,12 @@ impl MetricSample {
     pub fn name(&self) -> &str { self.name.as_str() }
     pub fn labels(&self) -> &Labels { &self.labels }
     pub fn value(&self) -> &SampleValue { &self.value }
+
+    /// A counter or histogram whose kind follows from its temporality and value, or an untyped end of a series.
+    ///
+    /// Gauges have no temporality and an end marker only has one as part of a typed series, so nothing would be left of
+    /// what this was given for them. They need `new_typed`, except that an end marker may have the start that says
+    /// nothing, `Cumulative { start_ms: None }`.
     pub fn new(
         timestamp_ms: u64,
         scope: &str,
@@ -324,20 +326,17 @@ impl MetricSample {
         temporality: Temporality,
         value: SampleValue,
     ) -> Result<MetricSample, WireError> {
-        // Gauges and end markers have no group temporality in v4. Callers
-        // must use `new_typed` for those values so an unrelated temporality
-        // cannot be silently discarded.
-        if matches!(value, SampleValue::Gauge(_)) { return Err(WireError::Invalid); }
-        if matches!(value, SampleValue::EndOfSeries) && matches!(temporality, Temporality::Cumulative { start_ms: Some(_) }) { return Err(WireError::Invalid); }
+        match &value {
+            SampleValue::Gauge(_) => return Err(WireError::Invalid),
+            SampleValue::EndOfSeries if temporality != (Temporality::Cumulative { start_ms: None }) => return Err(WireError::Invalid),
+            _ => (),
+        }
         let kind = kind_for(temporality, &value);
         let start_ms = match temporality {
             Temporality::Cumulative { start_ms } => start_ms,
             Temporality::Delta { .. } => None,
         };
-        if let Some(start) = start_ms { if start > timestamp_ms { return Err(WireError::Invalid); } }
-        let sample = MetricSample { timestamp_ms, scope: parse_scope(scope)?, name: own_name(name)?, labels, kind, start_ms, value };
-        sample.validate()?;
-        Ok(sample)
+        Self::new_typed(timestamp_ms, scope, name, labels, kind, start_ms, value)
     }
 
     /// Constructs a sample from the wire-v4 typed series kind. Gauges have no
@@ -352,38 +351,14 @@ impl MetricSample {
         start_ms: Option<u64>,
         value: SampleValue,
     ) -> Result<MetricSample, WireError> {
-        kind.validate()?;
-        if !kind.is_cumulative() && start_ms.is_some() { return Err(WireError::Invalid); }
-        if let Some(start) = start_ms { if start > timestamp_ms { return Err(WireError::Invalid); } }
-        let sample = MetricSample { timestamp_ms, scope: parse_scope(scope)?, name: own_name(name)?, labels, kind, start_ms, value };
-        sample.validate()?;
-        Ok(sample)
-    }
-
-    pub fn validate(&self) -> Result<(), WireError> {
-        if !valid_text(&self.name, MAX_NAME_BYTES) { return Err(WireError::Invalid); }
-        self.labels.validate()?;
-        self.kind.validate()?;
-        if self.kind.is_cumulative() {
-            if let Some(start) = self.start_ms { if start > self.timestamp_ms { return Err(WireError::Invalid); } }
-        } else if self.start_ms.is_some() {
-            return Err(WireError::Invalid);
-        }
-        match (&self.kind, &self.value) {
-            (SeriesKind::GaugeInt, SampleValue::Gauge(GaugeValue::Integer(_)))
-            | (SeriesKind::GaugeFloat, SampleValue::Gauge(GaugeValue::Float(_)))
-            | (SeriesKind::DeltaCounterInt { .. } | SeriesKind::CumulativeCounterInt, SampleValue::Counter(CounterValue::Integer(_)))
-            | (SeriesKind::DeltaCounterFloat { .. } | SeriesKind::CumulativeCounterFloat, SampleValue::Counter(CounterValue::Float(_)))
-            | (SeriesKind::DeltaHistogram { .. } | SeriesKind::CumulativeHistogram, SampleValue::Histogram(_))
-            | (_, SampleValue::EndOfSeries) => Ok(()),
-            _ => Err(WireError::NonCanonical),
-        }
+        validate_sample(timestamp_ms, &labels, kind, start_ms, &value)?;
+        let (scope, name) = own_names(scope, name)?;
+        Ok(MetricSample { timestamp_ms, scope, name, labels, kind, start_ms, value })
     }
 
     pub fn series_kind(&self) -> SeriesKind { self.kind }
     pub fn start_ms(&self) -> Option<u64> { self.start_ms }
 }
-
 
 /// Each point payload is private and selected by its series kind. An end marker
 /// is represented by `None` in the matching typed payload.
@@ -398,7 +373,7 @@ pub struct GaugeIntPoint { timestamp_ms: u64, value: Option<i64> }
 #[derive(Eq, PartialEq, Drop)]
 pub struct GaugeFloatPoint { timestamp_ms: u64, value: Option<Finite> }
 #[derive(Eq, PartialEq, Drop)]
-pub struct EndOfSeriesPoint { timestamp_ms: u64, start_ms: Option<u64> }
+pub struct EndOfSeriesPoint { timestamp_ms: u64 }
 
 /// A read-only borrowed view used by the codec and collector.
 #[derive(Copy, Clone, Drop)]
@@ -438,8 +413,7 @@ impl<'a> SamplePoint<'a> {
             SamplePoint::CounterInt(point) => point.start_ms,
             SamplePoint::CounterFloat(point) => point.start_ms,
             SamplePoint::Histogram(point) => point.start_ms,
-            SamplePoint::GaugeInt(_) | SamplePoint::GaugeFloat(_) => None,
-            SamplePoint::EndOfSeries(point) => point.start_ms,
+            SamplePoint::GaugeInt(_) | SamplePoint::GaugeFloat(_) | SamplePoint::EndOfSeries(_) => None,
         }
     }
 
@@ -476,6 +450,19 @@ pub enum SeriesPoints {
     GaugeInt(Vec<GaugeIntPoint>),
     GaugeFloat(Vec<GaugeFloatPoint>),
     UntypedEndOfSeries(Vec<EndOfSeriesPoint>),
+}
+
+/// Adds a point after all that are no later. Most come in order, and then there is nothing to search.
+fn place<T: Drop, F>(points: &mut Vec<T>, now: u64, time: F, point: T) -> Result<(), WireError>
+where
+    F: Fn(&T) -> u64 + Unconditional + Drop,
+    ensures keeps { (error : _) → result ≡ Err error → points.new ≡ points.old }
+{
+    let at = match points.last() {
+        Some(last) if time(last) > now => points.partition_point(|it| time(it) <= now),
+        _ => points.len(),
+    };
+    points.try_insert(at, point).map_err(|_| WireError::Allocation)
 }
 
 impl SeriesPoints {
@@ -541,49 +528,39 @@ impl SeriesPoints {
         }.map_err(|_| WireError::Allocation)
     }
 
-    pub(crate) fn push_sorted(&mut self, timestamp_ms: u64, start_ms: Option<u64>, value: SampleValue) -> Result<(), WireError> {
+    /// Adds a point after all that are no later. An error leaves the points unchanged.
+    pub(crate) fn push_sorted(&mut self, timestamp_ms: u64, start_ms: Option<u64>, value: SampleValue) -> Result<(), WireError>
+        ensures keeps { (error : _) → result ≡ Err error → self.new ≡ self.old }
+    {
         if let Some(start) = start_ms { if start > timestamp_ms { return Err(WireError::Invalid); } }
         match self {
             SeriesPoints::DeltaCounterInt(points) | SeriesPoints::CumulativeCounterInt(points) => {
                 let value = match value { SampleValue::Counter(CounterValue::Integer(value)) => Some(value), SampleValue::EndOfSeries => None, _ => return Err(WireError::NonCanonical) };
-                let at = points.partition_point(|previous| previous.timestamp_ms <= timestamp_ms);
-                points.try_push(CounterIntPoint { timestamp_ms, start_ms, value }).map_err(|_| WireError::Allocation)?;
-                points[at..].rotate_right(1);
+                place(points, timestamp_ms, |point| point.timestamp_ms, CounterIntPoint { timestamp_ms, start_ms, value })
             }
             SeriesPoints::DeltaCounterFloat(points) | SeriesPoints::CumulativeCounterFloat(points) => {
                 let value = match value { SampleValue::Counter(CounterValue::Float(value)) => Some(value), SampleValue::EndOfSeries => None, _ => return Err(WireError::NonCanonical) };
-                let at = points.partition_point(|previous| previous.timestamp_ms <= timestamp_ms);
-                points.try_push(CounterFloatPoint { timestamp_ms, start_ms, value }).map_err(|_| WireError::Allocation)?;
-                points[at..].rotate_right(1);
+                place(points, timestamp_ms, |point| point.timestamp_ms, CounterFloatPoint { timestamp_ms, start_ms, value })
             }
             SeriesPoints::DeltaHistogram(points) | SeriesPoints::CumulativeHistogram(points) => {
                 let value = match value { SampleValue::Histogram(value) => Some(value), SampleValue::EndOfSeries => None, _ => return Err(WireError::NonCanonical) };
-                let at = points.partition_point(|previous| previous.timestamp_ms <= timestamp_ms);
-                points.try_push(HistogramPoint { timestamp_ms, start_ms, value }).map_err(|_| WireError::Allocation)?;
-                points[at..].rotate_right(1);
+                place(points, timestamp_ms, |point| point.timestamp_ms, HistogramPoint { timestamp_ms, start_ms, value })
             }
             SeriesPoints::GaugeInt(points) => {
                 if start_ms.is_some() { return Err(WireError::Invalid); }
                 let value = match value { SampleValue::Gauge(GaugeValue::Integer(value)) => Some(value), SampleValue::EndOfSeries => None, _ => return Err(WireError::NonCanonical) };
-                let at = points.partition_point(|previous| previous.timestamp_ms <= timestamp_ms);
-                points.try_push(GaugeIntPoint { timestamp_ms, value }).map_err(|_| WireError::Allocation)?;
-                points[at..].rotate_right(1);
+                place(points, timestamp_ms, |point| point.timestamp_ms, GaugeIntPoint { timestamp_ms, value })
             }
             SeriesPoints::GaugeFloat(points) => {
                 if start_ms.is_some() { return Err(WireError::Invalid); }
                 let value = match value { SampleValue::Gauge(GaugeValue::Float(value)) => Some(value), SampleValue::EndOfSeries => None, _ => return Err(WireError::NonCanonical) };
-                let at = points.partition_point(|previous| previous.timestamp_ms <= timestamp_ms);
-                points.try_push(GaugeFloatPoint { timestamp_ms, value }).map_err(|_| WireError::Allocation)?;
-                points[at..].rotate_right(1);
+                place(points, timestamp_ms, |point| point.timestamp_ms, GaugeFloatPoint { timestamp_ms, value })
             }
             SeriesPoints::UntypedEndOfSeries(points) => {
                 if !matches!(value, SampleValue::EndOfSeries) || start_ms.is_some() { return Err(WireError::NonCanonical); }
-                let at = points.partition_point(|previous| previous.timestamp_ms <= timestamp_ms);
-                points.try_push(EndOfSeriesPoint { timestamp_ms, start_ms }).map_err(|_| WireError::Allocation)?;
-                points[at..].rotate_right(1);
+                place(points, timestamp_ms, |point| point.timestamp_ms, EndOfSeriesPoint { timestamp_ms })
             }
         }
-        Ok(())
     }
 
     pub(crate) fn validate(&self, kind: SeriesKind) -> Result<(), WireError> {
@@ -622,6 +599,8 @@ pub struct SeriesGroup {
     pub(crate) labels: Labels,
     pub(crate) kind: SeriesKind,
     pub(crate) points: SeriesPoints,
+    ghost named: { Text name 256 },
+    ghost peer: { Peer labels.pairs },
 }
 
 impl SeriesGroup {
@@ -697,27 +676,17 @@ fn compare_kind(left: SeriesKind, right: SeriesKind) -> Ordering {
 pub struct Field {
     key: String,
     value: String,
+    ghost bounded: { Text key 256 × ((value ≡ []) ⊎ Text value 256) },
 }
 
 impl Field {
     pub fn new(key: &str, value: &str) -> Result<Field, WireError> {
         if !valid_text(key, MAX_NAME_BYTES) || !(value.is_empty() || valid_text(value, MAX_FIELD_BYTES)) { return Err(WireError::Invalid); }
-        let mut own_key = String::new();
-        let mut own_value = String::new();
-        if own_key.try_push_str(key).is_err() || own_value.try_push_str(value).is_err() { return Err(WireError::Allocation); }
-        Ok(Field { key: own_key, value: own_value })
+        Ok(Field { key: own(key)?, value: own(value)? })
     }
 
     pub fn key(&self) -> &str { &self.key }
     pub fn value(&self) -> &str { &self.value }
-    fn validate(&self) -> Result<(), WireError> {
-
-        if !valid_text(&self.key, MAX_NAME_BYTES) || !(self.value.is_empty() || valid_text(&self.value, MAX_FIELD_BYTES)) {
-            Err(WireError::Invalid)
-        } else {
-            Ok(())
-        }
-    }
 }
 
 #[derive(Eq, PartialEq, Drop)]
@@ -728,6 +697,8 @@ pub struct Event {
     pub(crate) kind: String,
     pub(crate) labels: Labels,
     pub(crate) fields: Vec<Field>,
+    ghost named: { Text kind 256 },
+    ghost bounded: { length fields ≤ 64 },
 }
 
 impl Event {
@@ -745,39 +716,34 @@ impl Event {
 
     pub fn new(seq: u64, timestamp_ms: u64, scope: &str, kind: &str, labels: Labels) -> Result<Event, WireError> {
         labels.validate()?;
-        Ok(Event { seq, timestamp_ms, scope: parse_scope(scope)?, kind: own_name(kind)?, labels, fields: Vec::new() })
+        Self::new_internal(seq, timestamp_ms, scope, kind, labels)
     }
 
     pub fn new_internal(seq: u64, timestamp_ms: u64, scope: &str, kind: &str, labels: Labels) -> Result<Event, WireError> {
-        labels.validate_internal()?;
-        Ok(Event { seq, timestamp_ms, scope: parse_scope(scope)?, kind: own_name(kind)?, labels, fields: Vec::new() })
+        let (scope, kind) = own_names(scope, kind)?;
+        Ok(Event { seq, timestamp_ms, scope, kind, labels, fields: Vec::new() })
     }
 
-    /// Adds a field after the earlier ones. An error leaves the event unchanged.
-    pub fn push_field(&mut self, key: &str, value: &str) -> Result<(), WireError> {
+    /// Adds a field at its canonical place. A duplicate key is an error, and an error leaves the event unchanged.
+    pub fn push_field(&mut self, key: &str, value: &str) -> Result<(), WireError>
+        ensures keeps { (error : _) → result ≡ Err error → self.new ≡ self.old }
+    {
         self.insert_field(key, value)
     }
 
-    pub fn insert_field(&mut self, key: &str, value: &str) -> Result<(), WireError> {
+    pub fn insert_field(&mut self, key: &str, value: &str) -> Result<(), WireError>
+        ensures keeps { (error : _) → result ≡ Err error → self.new ≡ self.old }
+    {
         if self.fields.len() >= MAX_FIELDS { return Err(WireError::Limit); }
-        if self.fields.iter().any(|field| field.key.as_str() == key) { return Err(WireError::NonCanonical); }
-        let mut carried = Field::new(key, value)?;
-        self.fields.try_reserve(1).map_err(|_| WireError::Allocation)?;
-        for field in &mut self.fields {
-            if carried.key.as_str() < field.key.as_str() { std::mem::swap(field, &mut carried); }
-        }
-        self.fields.try_push(carried).map_err(|_| WireError::Allocation)
+        let Err(at) = self.fields.binary_search_by(|it| it.key.as_str().cmp(key)) else { return Err(WireError::NonCanonical); };
+        self.fields.try_insert(at, Field::new(key, value)?).map_err(|_| WireError::Allocation)
     }
 
+    /// Whether a peer may send this event, which rules out the reserved labels of `new_internal`.
     pub fn validate(&self) -> Result<(), WireError> {
-        if !valid_text(&self.kind, MAX_NAME_BYTES) {
-            return Err(WireError::Invalid);
-        }
         self.labels.validate()?;
-        if self.fields.len() > MAX_FIELDS { return Err(WireError::Invalid); }
         let mut previous: Option<&str> = None;
         for field in &self.fields {
-            field.validate()?;
             if let Some(key) = previous {
                 if key >= field.key() { return Err(WireError::NonCanonical); }
             }

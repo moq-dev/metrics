@@ -35,7 +35,7 @@ impl Bounds {
     { self.max }
 }
 
-#[derive(Eq, PartialEq, Drop)]
+#[derive(Drop)]
 pub struct ExpHistogram {
     scale: Scale,
     max_buckets: BucketLimit,
@@ -48,6 +48,24 @@ pub struct ExpHistogram {
     negative: Vec<BucketRun>,
     ghost valid: { specs.Valid scale.value max_buckets.value count_total zero_count positive negative },
 }
+
+// A derived comparison is allowed all that the vectors' allocator is, and one of slices isn't:
+// https://github.com/kixel-ai/rattle/issues/148
+impl PartialEq for ExpHistogram {
+    fn eq(&self, other: &ExpHistogram) -> bool {
+        self.scale == other.scale
+            && self.max_buckets == other.max_buckets
+            && self.zero_threshold == other.zero_threshold
+            && self.zero_count == other.zero_count
+            && self.count_total == other.count_total
+            && self.sum == other.sum
+            && self.bounds == other.bounds
+            && self.positive.as_slice() == other.positive.as_slice()
+            && self.negative.as_slice() == other.negative.as_slice()
+    }
+}
+
+impl Eq for ExpHistogram {}
 
 impl ExpHistogram {
     pub fn new(scale: Scale, max_buckets: BucketLimit) -> ExpHistogram
@@ -123,9 +141,11 @@ impl ExpHistogram {
                 × (h.scale ≡ scale) × (h.zero_threshold ≡ zero_threshold) × (h.zero_count ≡ zero_count) × (h.positive ≡ positive.now) × (h.negative ≡ negative.now)
         }
     {
-        if positive.len() > max_buckets.get() as usize || negative.len() > max_buckets.get() as usize { return Err(SketchError::InvalidRuns); }
-        Self::from_owned_runs(scale, max_buckets, zero_threshold, zero_count,
-            copy_runs(positive).ok_or(SketchError::Allocation)?, copy_runs(negative).ok_or(SketchError::Allocation)?, count_total, sum, bounds)
+        // Malformed runs are refused as such even where there is no memory for a copy.
+        let sum = check(scale, max_buckets, zero_threshold, zero_count, positive, negative, count_total, sum, bounds)?;
+        let positive = copy_runs(positive).ok_or(SketchError::Allocation)?;
+        let negative = copy_runs(negative).ok_or(SketchError::Allocation)?;
+        Ok(ExpHistogram { scale, max_buckets, zero_threshold, zero_count, count_total, sum, bounds, positive, negative })
     }
 
     /// Import an already budgeted pair of vectors without an extra allocation.
@@ -148,25 +168,8 @@ impl ExpHistogram {
             → h.sum ≡ sum → h.bounds ≡ bounds → result ≡ Ok h
         }
     {
-        if positive.len() > max_buckets.get() as usize || negative.len() > max_buckets.get() as usize {
-            return Err(SketchError::InvalidRuns);
-        }
-        let pos = validate(&positive, scale.get())?;
-        let neg = validate(&negative, scale.get())?;
-        let mass = pos.checked_add(neg).ok_or(SketchError::Overflow)?.checked_add(zero_count).ok_or(SketchError::Overflow)?;
-        if mass != count_total { return Err(SketchError::InvalidRuns); }
-        let boundary = zero_boundary(zero_threshold, scale);
-        if !retained(&positive, scale.get(), boundary) || !retained(&negative, scale.get(), boundary) {
-            return Err(SketchError::InvalidRuns);
-        }
-        let sum = if count_total == 0 && sum.bits() == 0x8000000000000000 { Finite::zero() } else { sum };
-        if !valid_extrema(scale, zero_threshold, zero_count, &positive, &negative, count_total, sum, bounds) {
-            return Err(SketchError::InvalidBounds);
-        }
-        Ok(ExpHistogram {
-            scale, max_buckets, zero_threshold, zero_count, count_total, sum, bounds,
-            positive, negative,
-        })
+        let sum = check(scale, max_buckets, zero_threshold, zero_count, &positive, &negative, count_total, sum, bounds)?;
+        Ok(ExpHistogram { scale, max_buckets, zero_threshold, zero_count, count_total, sum, bounds, positive, negative })
     }
 
     /// Can this histogram be imported verbatim? No allocation or rebinning.
@@ -500,6 +503,41 @@ fn valid_extrema(
         && extreme(scale, threshold, zero_count, negative, positive, true, b.min)
 }
 
+/// Checks the parts of a histogram before anything is made of them, and gives its canonical sum. Takes no memory.
+fn check(
+    scale: Scale, max_buckets: BucketLimit, zero_threshold: NonNegativeFinite, zero_count: u64,
+    positive: &[BucketRun], negative: &[BucketRun], count_total: u64,
+    sum: Finite, bounds: Option<Bounds>,
+) -> Result<Finite, SketchError>
+    ensures {
+        (canonical : _) → result ≡ Ok canonical
+          → specs.Valid scale.value max_buckets.value count_total zero_count positive.now negative.now × (0 < count_total → canonical ≡ sum)
+    }
+    ensures restores {
+        (h : types.exp-ExpHistogram) → specs.Importable h → h.scale ≡ scale → h.max_buckets ≡ max_buckets
+        → h.zero_threshold ≡ zero_threshold → h.zero_count ≡ zero_count
+        → h.positive ≡ positive.now → h.negative ≡ negative.now → h.count_total ≡ count_total
+        → h.sum ≡ sum → h.bounds ≡ bounds → result ≡ Ok sum
+    }
+{
+    if positive.len() > max_buckets.get() as usize || negative.len() > max_buckets.get() as usize {
+        return Err(SketchError::InvalidRuns);
+    }
+    let pos = validate(positive, scale.get())?;
+    let neg = validate(negative, scale.get())?;
+    let mass = pos.checked_add(neg).ok_or(SketchError::Overflow)?.checked_add(zero_count).ok_or(SketchError::Overflow)?;
+    if mass != count_total { return Err(SketchError::InvalidRuns); }
+    let boundary = zero_boundary(zero_threshold, scale);
+    if !retained(positive, scale.get(), boundary) || !retained(negative, scale.get(), boundary) {
+        return Err(SketchError::InvalidRuns);
+    }
+    let sum = if count_total == 0 && sum.bits() == 0x8000000000000000 { Finite::zero() } else { sum };
+    if !valid_extrema(scale, zero_threshold, zero_count, positive, negative, count_total, sum, bounds) {
+        return Err(SketchError::InvalidBounds);
+    }
+    Ok(sum)
+}
+
 fn validate(xs: &[BucketRun], scale: i8) -> Result<u64, SketchError>
     ensures { (total : ℕ) → result ≡ Ok total → specs.Sorted xs.now (length xs.now) × (total ≡ specs.mass xs.now) }
     ensures domain { (total : ℕ) → result ≡ Ok total → specs.InDomain scale xs.now (length xs.now) }
@@ -661,7 +699,7 @@ fn combine(a: &ExpHistogram, b: &ExpHistogram, scale: Scale, threshold: NonNegat
     if positive.len() > max_buckets.get() as usize || negative.len() > max_buckets.get() as usize { return Err(SketchError::Full); }
     validate(&positive, scale.get())?;
     validate(&negative, scale.get())?;
-    let sum = Finite::new(sum).ok_or(SketchError::Overflow)?;
-    let sum = if count_total == 0 { Finite::zero() } else { sum };
+    // Nothing is left to have a sum, so it doesn't matter how far apart those of the two snapshots are.
+    let sum = if count_total == 0 { Finite::zero() } else { Finite::new(sum).ok_or(SketchError::Overflow)? };
     Ok(ExpHistogram { scale, max_buckets, zero_threshold: threshold, zero_count, count_total, sum, bounds, positive, negative })
 }

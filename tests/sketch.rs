@@ -731,6 +731,39 @@ fn refused_allocations_change_and_leak_nothing() {
     );
 }
 
+#[test]
+fn malformed_runs_are_refused_as_such_without_memory() {
+    let run = |offset, count| BucketRun { offset, count };
+    for (positive, negative, count, sum, expected) in [
+        (
+            &[run(1, 1), run(1, 1)][..],
+            &[][..],
+            2,
+            1.,
+            SketchError::InvalidRuns,
+        ),
+        (&[run(1, 1)], &[run(2, 0)], 1, 1., SketchError::InvalidRuns),
+        (&[run(1024, 1)], &[], 1, 1., SketchError::InvalidRuns),
+        (&[], &[], 0, 1., SketchError::InvalidBounds),
+    ] {
+        let got = alloc::needs_no_memory(|| {
+            ExpHistogram::from_runs(
+                Scale::new(0).unwrap(),
+                BucketLimit::new(160).unwrap(),
+                nn(0.),
+                0,
+                positive,
+                negative,
+                count,
+                finite(sum),
+                None,
+            )
+            .err()
+        });
+        assert_eq!(got, Some(expected));
+    }
+}
+
 /// Reads bytes as calls on two histograms. `sketch.mjs` reads them the same.
 struct Script<'a>(std::slice::Iter<'a, u8>);
 
@@ -752,7 +785,7 @@ fn script_answer(bytes: &[u8]) -> String {
     });
     let mut answer = String::new();
     while script.0.len() > 0 {
-        let code = script.byte() % 6;
+        let code = script.byte() % 7;
         let before = dump(&pair[0]);
         let second = dump(&pair[1]);
         let [one, two] = &mut pair;
@@ -774,7 +807,15 @@ fn script_answer(bytes: &[u8]) -> String {
                 };
                 one.fold_zero(threshold)
             }
-            _ => one.sub_delta(two).map(|delta| *two = delta),
+            5 => one.sub_delta(two).map(|delta| *two = delta),
+            // A byte over 200 asks for a rank that no histogram has.
+            _ => one
+                .quantile(finite(f64::from(script.byte()) / 200.))
+                .map(|estimate| {
+                    assert_eq!((dump(one), dump(two)), (before.clone(), second.clone()));
+                    let bits = estimate.map(|it| it.get().to_bits());
+                    answer += &bits.map_or("empty ".into(), |it| format!("{it} "));
+                }),
         };
         match result {
             Ok(()) => answer += "ok ",
@@ -837,9 +878,9 @@ fn golden_script() -> Vec<u8> {
         bytes.extend(f64::to_le_bytes(value));
         bytes.push(1 + at as u8);
     }
-    bytes.extend([2, 5, 2, 3, 3, 4]);
+    bytes.extend([6, 0, 6, 100, 6, 200, 2, 6, 198, 5, 2, 3, 3, 4]);
     bytes.extend(f64::to_le_bytes(0.5));
-    bytes.extend([2, 5]);
+    bytes.extend([6, 50, 2, 5, 6, 201]);
     bytes
 }
 
@@ -958,6 +999,11 @@ fn invalid_ranks_and_overflow_are_distinct_from_empty_and_reset() {
     assert_eq!(current.sub_delta(&snapshot(2, 0.)).err(), None);
     let zero = current.sub_delta(&snapshot(2, 0.)).unwrap();
     assert_eq!((zero.count(), zero.sum().get().to_bits()), (0, 0));
+    // The difference of the sums is over the largest float, but no observation is left for it to add up.
+    let none = snapshot(2, f64::MAX)
+        .sub_delta(&snapshot(2, f64::MIN))
+        .unwrap();
+    assert_eq!((none.count(), none.sum().get().to_bits()), (0, 0));
     let oversized = [
         BucketRun {
             offset: -1,

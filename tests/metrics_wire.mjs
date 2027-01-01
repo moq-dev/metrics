@@ -106,6 +106,8 @@ function wire(api) {
 			}
 			return result("metrics_wire_model_MetricSample", call(own.MetricSample.new_typed, at, scope, name, labels, kind, start, value));
 		},
+		untyped: (at, scope, name, labels, temporality, { value }) =>
+			result("metrics_wire_model_MetricSample", call(own.MetricSample.new, at, scope, name, labels, temporality, value)),
 		event: (...args) => result("metrics_wire_model_Event", call(own.Event.new, ...args)),
 		field: (event, key, value) => result("unit", call(own.Event.push_field, event, key, value)),
 		batch: (runId, batchId) => {
@@ -439,6 +441,15 @@ api.arena(() => {
 	assert.deepEqual(w.decode(new Uint8Array([...frameHeader(), 2, 1, 0x61, 1, 0x61, 0, 0])), { error: "NonCanonical" });
 	assert.deepEqual(w.sample(5n, "a/../b", "name", w.labels([]), w.start(null), w.ended()), { error: "Invalid" });
 	assert.deepEqual(w.sample(5n, "a", "name", w.labels([]), w.delta(0n), w.counter("Integer", 1n)), { error: "Invalid" });
+	for (const temporality of [w.delta(0n), w.delta(5n), w.start(1n)]) {
+		const made = w.untyped(5n, "a", "name", w.labels([]), temporality, w.ended());
+		assert.deepEqual(made, { error: "Invalid" });
+	}
+	const entries = (...texts) => [texts.length, ...texts.flatMap((text) => [text.length, ...encoder.encode(text)])];
+	for (const [texts, error] of [[["s", "n", "x"], "NonCanonical"], [["s", "n", ""], "Invalid"], [["s", "n", "a\0"], "Invalid"]]) {
+		assert.deepEqual(w.decode(new Uint8Array([...frameHeader(), ...entries(...texts), 1, 0, 1, 0, 8, 1, 0, 0])), { error });
+	}
+	assert.deepEqual(w.decode(new Uint8Array([...frameHeader(), 0x80, 0x20])), { error: "Truncated" });
 	const reversed = api.metrics_sketch.Bounds.new(w.finite(2), w.finite(1));
 	const result = api.types.Result_metrics_sketch_exp_Bounds_metrics_sketch_mapping_SketchError.split(reversed);
 	assert.equal(result.tag, "Err");

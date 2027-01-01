@@ -108,6 +108,113 @@ fn scope_authorization_and_overflow_are_explicit() {
 }
 
 #[test]
+fn only_a_closed_overflow_selects_overflow() {
+    let root = Grant::root();
+    for (text, scope) in [
+        ("overflow(foo", "overflow(foo"),
+        ("overflow(a)/b", "overflow(a)/b"),
+        ("overflow(", "overflow("),
+    ] {
+        let plan = parse_authorized_binding(&format!("events('{text}')"), &root).unwrap();
+        let scope = Scope::parse(scope).unwrap();
+        assert!(authorized_matches_scope(&plan, &scope, false), "{text}");
+        assert!(!authorized_matches_scope(&plan, &scope, true), "{text}");
+    }
+    let plan = parse_authorized_binding("events('overflow(foo/**')", &root).unwrap();
+    let below = Scope::parse("overflow(foo/bar").unwrap();
+    assert!(authorized_matches_scope(&plan, &below, false));
+    for text in ["overflow()", "overflow(a/**)", "overflow(a//b)"] {
+        assert_eq!(
+            parse(&format!("events('{text}')")).err(),
+            Some(QueryError::Invalid),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_decimal_point_needs_digits_after_it() {
+    let quantile =
+        |digits| format!("metrics('cdn/p1','bytes')|increase(1s)|histogram_quantile({digits})");
+    for digits in ["0.", "1.", ".", ".5", "0.0.", "1.1", "0.1234567"] {
+        let got = parse(&quantile(digits)).err();
+        assert_eq!(got, Some(QueryError::Invalid), "{digits}");
+    }
+    assert_eq!(encoded(&quantile("1.0")), encoded(&quantile("1")));
+    assert_eq!(encoded(&quantile("0.000")), encoded(&quantile("0")));
+}
+
+#[test]
+fn a_quoted_text_is_cut_off_at_its_limit() {
+    let parse = |text: &str| parse(&format!("events('cdn/p1')|where x=='{text}'")).err();
+    let value = "v".repeat(511);
+    assert_eq!(parse(&format!("{value}''")), None);
+    assert_eq!(parse(&format!("{value}'''a")), Some(QueryError::Invalid));
+    assert_eq!(parse(&format!("{value}v''")), Some(QueryError::Limit));
+    assert_eq!(parse(&"''".repeat(512)), None);
+    assert_eq!(parse(&"''".repeat(513)), Some(QueryError::Limit));
+}
+
+/// A plan has one meaning per stage, so a query that puts them in another order would say something that it can't keep.
+#[test]
+fn stages_follow_the_order_in_which_a_plan_applies_them() {
+    let query = |stages: &[&str]| format!("metrics('cdn/p1','bytes')|{}", stages.join("|"));
+    for stages in [
+        &["sum by (x)", "rate(1s)"][..],
+        &["sum", "raw"],
+        &["sum", "increase(1s)"],
+        &["topk(1,value)", "sum by (x)"],
+        &["rate(1s)", "topk(1,value)", "sum by (x)"],
+    ] {
+        let query = query(stages);
+        assert_eq!(parse(&query).err(), Some(QueryError::Invalid), "{query}");
+    }
+    let canonical = encoded(&query(&[
+        "where y=='1'",
+        "rate(1s)",
+        "sum by (x)",
+        "topk(1,value)",
+        "every 1s",
+        "stale 2s",
+    ]));
+    // Where it stands doesn't change what a filter or a window means.
+    for stages in [
+        &[
+            "rate(1s)",
+            "sum by (x)",
+            "topk(1,value)",
+            "where y=='1'",
+            "stale 2s",
+            "every 1s",
+        ][..],
+        &[
+            "every 1s",
+            "stale 2s",
+            "rate(1s)",
+            "where y=='1'",
+            "sum by (x)",
+            "topk(1,value)",
+        ],
+    ] {
+        assert_eq!(encoded(&query(stages)), canonical);
+    }
+}
+
+#[test]
+fn a_canonical_name_stays_within_its_limit_and_scope() {
+    let query = |values: usize| {
+        let list: Vec<_> = (0..values).map(|it| format!("'{it:0>200}'")).collect();
+        parse(&format!("events('cdn/p1')|where x in ({})", list.join(","))).unwrap()
+    };
+    let fits = name_plan(&query(3)).unwrap();
+    assert!(fits.len() <= 1024 && fits.starts_with("cdn/p1/.metrics/q/"));
+    // The bytes still fit, but not their base64url.
+    assert!(encode_plan(&query(4)).unwrap().len() <= 1024);
+    assert_eq!(name_plan(&query(4)).err(), Some(QueryError::Limit));
+    assert_eq!(encode_plan(&query(5)).err(), Some(QueryError::Limit));
+}
+
+#[test]
 fn predicates_fail_closed_and_windows_are_bounded() {
     for query in [
         "metrics('cdn/p1','bytes')|where x=='a'|where x=='b'|sum",

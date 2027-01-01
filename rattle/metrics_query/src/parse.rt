@@ -1,10 +1,17 @@
 //! A bounded pipeline of stages, each scanned one token at a time.
+ghost { use Rattle.metrics_core.types as core_types };
 use crate::ast::*;
 use metrics_core::Grant;
 
 pub fn parse(input: &str) -> Result<Plan, QueryError> { parse_bytes(input.as_bytes()) }
 
-pub fn parse_authorized(input: &str, grant: &Grant) -> Result<AuthorizedPlan, QueryError> {
+pub fn parse_authorized(input: &str, grant: &Grant) -> Result<AuthorizedPlan, QueryError>
+    ensures granted { (value : _) → result ≡ Ok value → value.grant ≡ grant.now }
+    ensures contained {
+        (value : _) (p : _) → result ≡ Ok value → grant.now ≡ core_types.scope-Grant.Prefix p →
+        specs.boundary_prefix p.text value.plan.scope.prefix.text ≡ true
+    }
+{
     parse(input)?.authorize(grant)
 }
 
@@ -57,6 +64,8 @@ pub fn parse_bytes(input: &[u8]) -> Result<Plan, QueryError> {
             },
             "raw" | "rate" | "increase" | "delta" if !events => {
                 if rate.is_some() { return Err(QueryError::NonCanonical); }
+                // A rate of the sum is not the sum of the rates, which is all that a plan can say.
+                if aggregate.is_some() { return Err(QueryError::Invalid); }
                 rate = Some(match keyword {
                     "raw" => RateOp::Raw,
                     "rate" => RateOp::Rate { window_ms: duration(stage.argument()?)? },
@@ -66,6 +75,7 @@ pub fn parse_bytes(input: &[u8]) -> Result<Plan, QueryError> {
             },
             "topk" if !events => {
                 if topk.is_some() { return Err(QueryError::NonCanonical); }
+                if aggregate.is_none() { return Err(QueryError::Invalid); }
                 stage.expect("(")?;
                 let k = parse_u32(stage.word()?)?;
                 stage.expect(",")?;
@@ -116,9 +126,9 @@ pub fn parse_bytes(input: &[u8]) -> Result<Plan, QueryError> {
     Plan::new(scope, kind, predicates, window)
 }
 
+/// Text within `overflow(` and a final `)` always selects overflow. Any other may be a scope that only starts like that.
 fn parse_scope(text: &str) -> Result<ScopeSelector, QueryError> {
-    if let Some(inner) = text.strip_prefix("overflow(") {
-        let prefix = inner.strip_suffix(")").ok_or(QueryError::Invalid)?;
+    if let Some(prefix) = text.strip_prefix("overflow(").and_then(|inner| inner.strip_suffix(")")) {
         return ScopeSelector::new(ScopeKind::Overflow, prefix).map_err(QueryError::from_core);
     }
     match ScopeSelector::new(ScopeKind::Exact, text) {
@@ -186,6 +196,7 @@ impl<'a> Tokens<'a> {
                 validate_text(out.as_str(), max)?;
                 return Ok(out);
             }
+            if out.len() >= max { return Err(QueryError::Limit); }
             out.try_push('\'').map_err(|_| QueryError::Allocation)?;
             start = next.checked_add(1).ok_or(QueryError::Overflow)?;
         }
@@ -270,7 +281,7 @@ fn parse_quantile(value: &str) -> Result<u32, QueryError> {
     let fraction = digits.checked_mul(multiplier).ok_or(QueryError::Overflow)?;
     let million = whole.checked_mul(1_000_000).and_then(|it| it.checked_add(fraction)).ok_or(QueryError::Overflow)?; if million > 1_000_000 { return Err(QueryError::Invalid); } Ok(million)
 }
-fn split_decimal(value: &str) -> Result<(&str, &str), QueryError> { let bytes = value.as_bytes(); let mut at = None; for (index, byte) in bytes.iter().enumerate() { if *byte == b'.' { if at.is_some() { return Err(QueryError::Invalid); } at = Some(index); } } match at { Some(index) => Ok((sub(value, 0, index)?, value.get(index.checked_add(1).ok_or(QueryError::Overflow)?..).ok_or(QueryError::Invalid)?)), None => Ok((value, "")) } }
+fn split_decimal(value: &str) -> Result<(&str, &str), QueryError> { let bytes = value.as_bytes(); let mut at = None; for (index, byte) in bytes.iter().enumerate() { if *byte == b'.' { if at.is_some() { return Err(QueryError::Invalid); } at = Some(index); } } match at { Some(index) => { let digits = value.get(index.checked_add(1).ok_or(QueryError::Overflow)?..).ok_or(QueryError::Invalid)?; if digits.is_empty() { return Err(QueryError::Invalid); } Ok((sub(value, 0, index)?, digits)) }, None => Ok((value, "")) } }
 fn parse_u8(value: &str) -> Result<u8, QueryError> { let n = parse_u64(value)?; u8::try_from(n).map_err(|_| QueryError::Limit) }
 fn parse_u32(value: &str) -> Result<u32, QueryError> { let n = parse_u64(value)?; u32::try_from(n).map_err(|_| QueryError::Limit) }
 fn parse_u64(value: &str) -> Result<u64, QueryError> { let bytes = value.as_bytes(); if bytes.is_empty() { return Err(QueryError::Invalid); } let mut out = 0u64; for byte in bytes { if *byte < b'0' || *byte > b'9' { return Err(QueryError::Invalid); } out = out.checked_mul(10).and_then(|it| it.checked_add((*byte - b'0') as u64)).ok_or(QueryError::Overflow)?; } Ok(out) }

@@ -528,6 +528,7 @@ fn hostile_frames_are_refused_or_read_back_the_same() {
             cases.push(mutated);
         }
     }
+    cases.extend(malformed().into_iter().map(|(_, frame, _)| frame));
     for data in &cases {
         frame_answer(data);
     }
@@ -552,10 +553,31 @@ fn hostile_frames_are_refused_or_read_back_the_same() {
     parity.write();
 }
 
+/// A bound for the frames tested here, so that a count can't claim memory for items that it hasn't sent. It is no bound
+/// for every frame: many uses of one long string take more, up to the 2 MiB of `DecodeBudget`.
+const MEMORY_PER_BYTE: usize = 64;
+
+/// An accepted frame is the one that `encode` writes, except that a magnitude or an empty sum may be a negative zero.
+fn assert_canonical(data: &[u8], frame: &[u8]) {
+    assert_eq!(data.len(), frame.len());
+    for at in 0..data.len() {
+        let is_sign_of_zero = at >= 7
+            && (data[at], frame[at]) == (0x80, 0)
+            && data[at - 7..at].iter().all(|it| *it == 0);
+        assert!(data[at] == frame[at] || is_sign_of_zero, "byte {at}");
+    }
+}
+
 /// What a frame reads as, or its error. A batch has to survive its own frame.
 fn frame_answer(data: &[u8]) -> String {
     let hostile = hostile_case(data);
-    match Batch::decode(data) {
+    let (decoded, held) = alloc::peak(|| Batch::decode(data));
+    assert!(
+        held <= (data.len() * MEMORY_PER_BYTE) as i64,
+        "{held} bytes for a frame of {}",
+        data.len()
+    );
+    match decoded {
         Err(error) => {
             assert!((1..=8).contains(&hostile) && error != WireError::Allocation);
             format!("{error:?}")
@@ -563,6 +585,7 @@ fn frame_answer(data: &[u8]) -> String {
         Ok(batch) => {
             assert!(hostile & 0x100 != 0);
             let frame = check_round_trip(&batch);
+            assert_canonical(data, &frame);
             frame.iter().map(|it| format!("{it:02x}")).collect()
         }
     }
@@ -592,19 +615,15 @@ fn refused_allocations_change_and_leak_nothing() {
         dump(&batch)
     };
 
-    // Labels, samples and events only show what they hold as part of a batch, which consumes them.
-    alloc::sweep(
+    // Labels and events only show what they hold as part of a batch, which consumes them.
+    alloc::sweep_opaque(
         "Labels::insert",
-        || Some(labels(&[("a", "1"), ("c", "3"), ("d", "4"), ("e", "5")])),
-        || (),
-        |labels, _| labels.as_mut().unwrap().insert("b", "2"),
+        || labels(&[("a", "1"), ("c", "3"), ("d", "4"), ("e", "5")]),
+        |labels| labels.insert("b", "2"),
         is_refusal,
-        |labels, done| {
-            done.map(|()| {
-                let end = SampleValue::EndOfSeries;
-                let labels = labels.take().unwrap();
-                with_sample(MetricSample::new(1, "s", "n", labels, UNKNOWN_START, end).unwrap())
-            })
+        |labels| {
+            let end = SampleValue::EndOfSeries;
+            with_sample(MetricSample::new(1, "s", "n", labels, UNKNOWN_START, end).unwrap())
         },
     );
     alloc::sweep(
@@ -623,13 +642,12 @@ fn refused_allocations_change_and_leak_nothing() {
         is_refusal,
         |_, event| event.map(with_event),
     );
-    alloc::sweep(
+    alloc::sweep_opaque(
         "Event::push_field",
-        || Some(event()),
-        || (),
-        |event, _| event.as_mut().unwrap().push_field("detail", "x"),
+        event,
+        |event| event.push_field("detail", "x"),
         is_refusal,
-        |event, done| done.map(|()| with_event(event.take().unwrap())),
+        with_event,
     );
 
     let full = |name| {
@@ -1237,6 +1255,185 @@ fn header() -> Vec<u8> {
     bytes
 }
 
+fn frame(dictionary: &[&str], body: &[u8]) -> Vec<u8> {
+    let mut bytes = header();
+    bytes.extend(fuzz::varint(dictionary.len() as u64));
+    for text in dictionary {
+        bytes.extend(fuzz::varint(text.len() as u64));
+        bytes.extend(text.as_bytes());
+    }
+    bytes.extend(body);
+    bytes
+}
+
+/// One untyped end marker of the series `n` in the scope `s`, and no event.
+const ONE_END: [u8; 8] = [1, 0, 1, 0, 8, 1, 0, 0];
+
+/// Frames that each break one rule, with the error that names it.
+fn malformed() -> Vec<(&'static str, Vec<u8>, WireError)> {
+    use WireError::{Invalid, Limit, NonCanonical, Truncated};
+    let end = &ONE_END;
+    let mut cases = vec![
+        ("an empty entry", frame(&["s", "n", ""], end), Invalid),
+        ("a NUL", frame(&["s", "n", "a\0b"], end), Invalid),
+        ("a control", frame(&["s", "n", "a\u{85}"], end), Invalid),
+        (
+            "an unused entry",
+            frame(&["s", "n", "x"], end),
+            NonCanonical,
+        ),
+        ("no use at all", frame(&["s"], &[0, 0]), NonCanonical),
+        (
+            "entries in another order than their use",
+            frame(&["n", "s"], &[1, 1, 0, 0, 8, 1, 0, 0]),
+            NonCanonical,
+        ),
+    ];
+    // Each list says that it is as long as it may be, and then the frame ends.
+    let names = ["s", "n"];
+    let histogram = |cap: u64, runs: &[u8]| {
+        let mut body = vec![1, 0, 1, 0, 5, 1, 0, 0, 1, 0];
+        body.extend(fuzz::varint(cap));
+        body.extend([0; 8]); // Threshold.
+        body.extend([0, 3]); // Zero and total count.
+        body.extend([0; 8 + 2]); // Sum and no bounds.
+        body.extend(runs);
+        frame(&names, &body)
+    };
+    cases.extend([
+        (
+            "no dictionary",
+            [header(), vec![0x80, 0x20]].concat(),
+            Truncated,
+        ),
+        ("no groups", frame(&names, &[0x80, 8]), Truncated),
+        (
+            "no labels",
+            frame(&names, &[1, 0, 1, 64, 0, 0, 0]),
+            Truncated,
+        ),
+        (
+            "no points",
+            frame(&names, &[1, 0, 1, 0, 3, 0x80, 8]),
+            Truncated,
+        ),
+        ("no runs", histogram(160, &[0xa0, 1]), Truncated),
+        ("no events", frame(&names, &[0, 0x80, 8]), Truncated),
+        (
+            "no fields",
+            frame(&names, &[0, 1, 0, 0, 0, 1, 0, 64]),
+            Truncated,
+        ),
+        // Three runs on a side that has room for two.
+        (
+            "more runs than the capacity",
+            histogram(2, &[3, 0, 1, 2, 1, 2, 1, 0, 0]),
+            Limit,
+        ),
+    ]);
+    cases
+}
+
+#[test]
+fn each_rule_of_a_frame_has_its_error() {
+    let good = frame(&["s", "n"], &ONE_END);
+    assert_eq!(frame_answer(&good).len(), good.len() * 2);
+    for (name, data, error) in malformed() {
+        assert_eq!(Batch::decode(&data).err(), Some(error), "{name}");
+    }
+}
+
+#[test]
+fn a_count_without_its_items_reserves_no_memory() {
+    for (name, data, error) in malformed() {
+        let (got, held) = alloc::peak(|| Batch::decode(&data).err());
+        assert_eq!(got, Some(error), "{name}");
+        // Room for the items before it: a short dictionary, its index and one group.
+        assert!(held < 1024, "{name}: {held} bytes");
+    }
+}
+
+#[test]
+fn an_end_marker_only_has_a_temporality_in_a_typed_series() {
+    let new = |temporality| {
+        let end = SampleValue::EndOfSeries;
+        MetricSample::new(5, "a", "name", Labels::empty(), temporality, end).err()
+    };
+    assert_eq!(new(UNKNOWN_START), None);
+    for temporality in [
+        Temporality::Delta { window_ms: 0 },
+        Temporality::Delta { window_ms: 5 },
+        Temporality::Cumulative { start_ms: Some(1) },
+    ] {
+        assert_eq!(new(temporality), Some(WireError::Invalid));
+    }
+    let typed = |window_ms| {
+        let kind = SeriesKind::DeltaCounterInt { window_ms };
+        let end = SampleValue::EndOfSeries;
+        MetricSample::new_typed(5, "a", "name", Labels::empty(), kind, None, end).err()
+    };
+    assert_eq!(typed(0), Some(WireError::Invalid));
+    assert_eq!(typed(5), None);
+}
+
+#[test]
+fn malformed_values_are_refused_as_such_without_memory() {
+    let long = &*"v".repeat(4097);
+    let invalid = Some(WireError::Invalid);
+    let mut own = labels(&[("a", "1")]);
+    alloc::needs_no_memory(|| {
+        for (key, value) in [("", "v"), ("__x", "v"), ("k", ""), ("k", "\n"), ("k", long)] {
+            assert_eq!(own.insert(key, value).err(), invalid);
+        }
+        assert_eq!(own.insert("a", "2").err(), Some(WireError::NonCanonical));
+        for (scope, name) in [
+            ("", "n"),
+            ("a//b", "n"),
+            (long, "n"),
+            ("a", ""),
+            ("a", long),
+        ] {
+            let integer = SampleValue::Counter(CounterValue::Integer(1));
+            let sample = MetricSample::new(5, scope, name, Labels::empty(), UNKNOWN_START, integer);
+            assert_eq!(sample.err(), invalid);
+            assert_eq!(
+                Event::new(1, 1, scope, name, Labels::empty()).err(),
+                invalid
+            );
+        }
+    });
+    let mut event = Event::new(1, 1, "a", "kind", labels(&[])).unwrap();
+    event.push_field("a", "1").unwrap();
+    alloc::needs_no_memory(|| {
+        for (key, value) in [("", "v"), ("k", "\n"), ("k", &long[..257])] {
+            assert_eq!(event.push_field(key, value).err(), invalid);
+        }
+        let again = event.push_field("a", "2").err();
+        assert_eq!(again, Some(WireError::NonCanonical));
+    });
+}
+
+#[test]
+fn a_negative_zero_keeps_its_sign_only_in_a_gauge() {
+    let mut batch = Batch::new(RunId::new(1).unwrap(), 1);
+    let minus = NonNegativeFinite::new(-0.).unwrap();
+    let counter = SampleValue::Counter(CounterValue::Float(minus));
+    push(&mut batch, 1, "counter", UNKNOWN_START, counter);
+    let gauge = SampleValue::Gauge(GaugeValue::Float(finite(-0.)));
+    push(&mut batch, 1, "gauge", UNKNOWN_START, gauge);
+    let mut data = check_round_trip(&batch);
+    let zero = data.windows(8).position(|it| it == [0; 8]).unwrap();
+    // The run ID begins with zeros, and the counter comes after it.
+    let zero = if zero < 22 {
+        22 + data[22..].windows(8).position(|it| it == [0; 8]).unwrap()
+    } else {
+        zero
+    };
+    data[zero + 7] = 0x80;
+    let decoded = Batch::decode(&data).expect("a negative zero");
+    assert_eq!(dump(&decoded), dump(&batch));
+}
+
 #[test]
 fn counter_increments_restart_after_resets_and_markers() {
     let mut batch = Batch::new(RunId::new(1).unwrap(), 0);
@@ -1317,17 +1514,6 @@ fn every_strict_schema_rejection_is_checked_on_a_frame() {
     let mut zero_run = header();
     zero_run[20] = 0;
     assert_eq!(Batch::decode(&zero_run).err(), Some(WireError::Invalid));
-
-    let frame = |dictionary: &[&str], body: &[u8]| {
-        let mut bytes = header();
-        bytes.push(dictionary.len() as u8);
-        for text in dictionary {
-            bytes.push(text.len() as u8);
-            bytes.extend(text.as_bytes());
-        }
-        bytes.extend(body);
-        bytes
-    };
 
     // DeltaCounterFloat with a negative finite payload.
     let mut negative = frame(&["s", "n"], &[1, 0, 1, 0, 1, 1, 1, 0, 1]);

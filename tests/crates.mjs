@@ -365,20 +365,28 @@ function osProblems(files, name, p, list, reviewed) {
 		}
 	}
 	if (sources.has("main") && !isConfined(sources)) {
-		found.push(`rattle/${name}/src/main.rt must call the function that calls landlock_restrict_self`);
+		found.push(`rattle/${name}/src/main.rt must reach the call of landlock_restrict_self from main`);
 	}
 	return found;
 }
 
-// Whether main.rt has the call that gives up its rights with Landlock, or calls a function with it by its module's name.
+// Whether `main`, or a function of main.rt that it reaches, gives up its rights with Landlock or calls a module's function
+// that does.
 function isConfined(sources) {
-	const main = sources.get("main");
-	return [...sources].some(([module, code]) => {
-		const at = code.search(/\blandlock_restrict_self\s*\(/);
-		if (at < 0) return false;
-		const fn = functionsOf(code).findLast(({ start }) => start < at)?.name;
-		return module === "main" || (fn !== undefined && new RegExp(`\\b${module}::${fn}\\s*\\(`).test(main));
-	});
+	const textsOf = (code) => functionsOf(code).map(({ name, start }, at, all) => ({ name, text: code.slice(start, all[at + 1]?.start) }));
+	const calls = (text, name) => new RegExp(`\\b${name}\\s*\\(`).test(text);
+	const confining = [...sources]
+		.filter(([module]) => module !== "main")
+		.flatMap(([module, code]) => textsOf(code).filter(({ text }) => calls(text, "landlock_restrict_self")).map(({ name }) => `${module}::${name}`));
+	const functions = textsOf(sources.get("main"));
+	const reached = new Set(functions.filter(({ name }) => name === "main"));
+	for (const { text } of reached) {
+		if (["landlock_restrict_self", ...confining].some((name) => calls(text, name))) return true;
+		// The text of a function starts with its own name.
+		const body = text.slice(text.indexOf("{"));
+		for (const fn of functions) if (calls(body, fn.name)) reached.add(fn);
+	}
+	return false;
 }
 
 function allowanceProblems(p, text, { holdsLocks, lacksDefault, hasModules }) {
@@ -465,7 +473,7 @@ function selfTest() {
 		metrics_mods: allows('("", no_more),\n("a", fallible_allocations)'),
 		metrics_locks: allows('("", no_more),\n("a::f", allocations)'),
 		metrics_os: allows(
-			'("a", no_more),\n("a::confine", calls_named [ "landlock_restrict_self", "close" ]),\n("a::key", allocations),\n("b", calls_named ["read"]),\n("add", fallible_allocations)',
+			'("a", no_more),\n("a::confine", calls_named [ "landlock_restrict_self", "close" ]),\n("a::key", allocations),\n("b", calls_named ["read"]),\n("add", fallible_allocations),\n("start", no_more)',
 		),
 	};
 	const valid = new Map([
@@ -509,7 +517,7 @@ function selfTest() {
 	valid.delete(`${os}/src/lib.rt`);
 	valid.set(
 		`${os}/src/main.rt`,
-		"#![never_panics]\nmod a;\nmod b;\nstruct Open { a: u8 }\nimpl Drop for Open { fn drop(&mut self); }\nfn add() { if true {} }\nfn main() { a::confine(); }\n",
+		"#![never_panics]\nmod a;\nmod b;\nstruct Open { a: u8 }\nimpl Drop for Open { fn drop(&mut self); }\nfn add() { if true {} }\nfn main() { start(); }\nfn start() { a::confine(); }\n",
 	);
 	valid.set(`${os}/src/a.rt`, "pub fn confine() { linux::landlock_restrict_self(0, 0); }\nfn key() {}\n");
 	valid.set(`${os}/src/b/mod.rt`, "");
@@ -577,9 +585,14 @@ function selfTest() {
 		[append(`${os}/src/main.rt`, "fn more() {}\n"), 'must limit "more"'],
 		[append(`${os}/src/main.rt`, "impl<T> Wide<T> { fn more() {} }\nfn add() {}\n"), 'must limit "impl-Wide::more"'],
 		[edit(`${os}/specs/Allows.antt`, '("add", fallible_allocations)', '("add", fallible_allocations), ("main", no_more)'), 'need "main" any more'],
-		[edit(`${os}/src/main.rt`, "a::confine();", "// a::confine();\n"), "must call the function that calls landlock_restrict_self"],
-		[edit(`${os}/src/a.rt`, "linux::landlock_restrict_self(0, 0);", '"landlock_restrict_self(";'), "must call the function that calls landlock_restrict_self"],
-		[edit(`${os}/src/a.rt`, "{ linux::", "{}\nfn unused() { linux::"), "must call the function that calls landlock_restrict_self"],
+		[edit(`${os}/src/main.rt`, "a::confine();", "// a::confine();\n"), "must reach the call of landlock_restrict_self from main"],
+		[edit(`${os}/src/a.rt`, "linux::landlock_restrict_self(0, 0);", '"landlock_restrict_self(";'), "must reach the call of landlock_restrict_self from main"],
+		[edit(`${os}/src/main.rt`, "start(); }", "}"), "must reach the call of landlock_restrict_self from main"],
+		[
+			edit(`${os}/src/main.rt`, "a::confine(); }", "}\nfn add() { linux::landlock_restrict_self(0, 0); }"),
+			"must reach the call of landlock_restrict_self from main",
+		],
+		[edit(`${os}/src/a.rt`, "{ linux::", "{}\nfn unused() { linux::"), "must reach the call of landlock_restrict_self from main"],
 		[remove(`${pure}/specs/Allows.antt`), "Missing rattle/metrics_pure/specs/Allows.antt", 'links missing path "specs/Allows.antt"'],
 		[edit(`${pure}/specs/Allows.antt`, '("", no_more)', '("", fallible_allocations)'), 'must have ("", no_more)'],
 		[edit(`${pure}/specs/Allows.antt`, '("", no_more)', '-- ("", no_more)'), 'must have ("", no_more)'],

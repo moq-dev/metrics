@@ -13,8 +13,8 @@ Everything is built: the queue runs tasks tagged `x86_64` on `[self-hosted, publ
 ## Waiting
 
 - Maintainer: may metrics candidates use the x86-64 `public` runners, with Landlock allowed inside their guests? Landing this first would block every later candidate, as the group doesn't admit this repository and the server refuses to start without Landlock.
-  - Change the runners in dotfiles first, then land this (Recommended) - the queue gates the server from the first candidate on. In `ci-public-workflows.toml`, `[public]` `"moq-dev"` gets `metrics/.github/workflows/queue-build.yml@refs/heads/main`, and the guests' `--system-call-filter` gets `landlock_create_ruleset landlock_add_rule landlock_restrict_self`.
-  - Land the guards now and the x86-64 job later - other quests get the guards sooner, and the server stays ungated until a second PR.
+  - Land the guards now and the x86-64 job in its own PR (Recommended) - other quests get the guards today, and the job lands once one run of `test-server` has passed on that runner. The server stays ungated until then.
+  - Change the runners first, then land all of this - one PR, but the guards wait for the runner. The organization's x86-64 `public` group has to admit `queue-build.yml` at `main`, and its guests have to allow `landlock_create_ruleset`, `landlock_add_rule` and `landlock_restrict_self`.
 
 ## Related
 

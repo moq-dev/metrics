@@ -5,7 +5,7 @@
 Install [Nix with flakes](https://nixos.org/download/) and [Quest](https://github.com/kixel-ai/quest/blob/main/SETUP.md).
 The flake lock pins the Quest shell, `snek`, and the Rattle/LLVM tools.
 
-Before pushing, run the checks affected by your changes. Quest allocates CPU and memory for each task.
+Before pushing, run the checks affected by your changes. `just ci` and `just check` gate each task internally via `quest test` (Quest allocates CPU and memory per task) — do not wrap them in `quest gate` or nest `nix develop`.
 
 ```sh
 nix develop --command just ci
@@ -51,7 +51,7 @@ nix develop --command quest gate snek prove --write --affected <crate>
 
 Commit every updated `rattle/*/mir/` folder (hashes and any recorded interpreter answers in `mir/cases.txt`), including dependent crates re-proved by `--affected` (for example, `metrics_ring` when `metrics_wire` or `metrics_sketch` changes). Keep generated code and build artifacts in `.tmp/`.
 
-A maintainer with [MIR store access](https://github.com/kixel-ai/snek/blob/main/docs/proving.md#in-another-repository) publishes missing packages to `https://mir.moq.dev` with `quest gate snek upload` before the full gate runs. Anyone can fetch published MIR; fetching verifies that the MIR matches the committed sources without running the prover locally.
+A maintainer with [MIR store access](https://github.com/kixel-ai/snek/blob/main/docs/proving.md#in-another-repository) publishes missing packages to `https://mir.moq.dev` with `nix develop --command snek upload` (a light network upload; no `quest gate` needed) using the `SNEK_R2_ENDPOINT`, `SNEK_R2_BUCKET`, `SNEK_R2_ACCESS_KEY_ID`, and `SNEK_R2_SECRET_ACCESS_KEY` environment variables before the full gate runs. Anyone can fetch published MIR; fetching verifies that the MIR matches the committed sources without running the prover locally.
 
 ## Commits and PRs
 

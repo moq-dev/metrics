@@ -47,7 +47,7 @@ Decided 2026-12-31 (orchestrator, `/quest-import`):
 
 - **4. Documentation, MIR regeneration, and CI:**
   - Update `rattle/metrics_store_linux/README.md` with the documented durability contract, `calls_named [...]` syscall closure, and updated `<!-- proven -->` table distinguishing MIR-proven guarantees (`#![never_panics]`, syscall confinement, error-preserving cleanup) from tested crash/fault-injection guarantees; update `rattle/metrics_store/README.md` to remove the `#94` TODO and point local disk I/O to `rattle/metrics_store_linux`.
-  - Regenerate and publish MIR (`nix develop --command quest gate snek prove --write --affected metrics_store_linux`, `quest gate snek upload`) and pass `nix develop --command just ci --all`.
+  - Regenerate and publish MIR (`nix develop --command quest gate snek prove --write --affected metrics_store_linux`, `nix develop --command snek upload`) and pass `nix develop --command just ci --all`.
 
 ## Required
 

@@ -17,7 +17,7 @@ Decided 2026-12-30 (maintainer, `/quest-plan`):
   - Keep all existing `#![never_panics]`, `#![total]`, and function-level `("", no_more)` / `fallible_allocations` policies intact, with zero runtime overhead for the ghost tokens.
 - **Verification:**
   - Document the newly proven claim in `rattle/metrics_store/README.md`'s `<!-- proven -->` table.
-  - Regenerate and publish MIR (`nix develop --command quest gate snek prove --write --affected metrics_store`, `quest gate snek upload`) and pass `nix develop --command just ci --all`.
+  - Regenerate and publish MIR (`nix develop --command quest gate snek prove --write --affected metrics_store`, `nix develop --command snek upload`) and pass `nix develop --command just ci --all`.
 
 ## Required
 

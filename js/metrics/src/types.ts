@@ -87,23 +87,12 @@ export interface WasmMetricsFacade {
   queryPlan(query: string): Uint8Array;
   authorizedTrack(query: string, grant: string): string;
   wireRoundTrip(bytes: Uint8Array): Uint8Array;
-  encodeCounter(input: {
-    runId: bigint;
-    batchId: bigint;
-    timestampMs: bigint;
-    scope: string;
-    name: string;
-    startMs?: bigint;
-    value: bigint;
-  }): Uint8Array;
-  encodeGauge(input: {
-    runId: bigint;
-    batchId: bigint;
-    timestampMs: bigint;
-    scope: string;
-    name: string;
-    value: number;
-  }): Uint8Array;
+  /** Throws for what isn't a scope of `metrics_core`. */
+  validateScope(scope: string): void;
+  /** Throws for what the wire can't carry as the name of a metric or the kind of an event. */
+  validateMetricName(name: string): void;
+  /** The track of a preset. Throws for a name that no preset can have, such as one with a `/`. */
+  presetTrack(scope: string, name: string): string;
   encodeBatch(input: {
     runId: bigint;
     batchId: bigint;
@@ -112,6 +101,7 @@ export interface WasmMetricsFacade {
     labels?: readonly LabelPair[];
     samples: readonly TelemetrySample[];
   }): Uint8Array;
+  histogram(values: readonly number[], scale: number, maxBuckets: number): ExponentialHistogram;
   histogramQuantile(values: readonly number[], scale: number, maxBuckets: number, quantile: number): number | undefined;
   delta(previous: number, current: number): number;
 }
@@ -208,24 +198,73 @@ export interface MetricDestination {
   readonly __destination: unique symbol;
 }
 
-export interface CounterSample {
+interface SampleBase {
+  readonly runId: bigint;
+  readonly batchId: bigint;
+  readonly timestampMs: bigint;
+  /** Labels of this sample alone, beside those of its batch. Both can't have the same key. */
+  readonly labels?: readonly LabelPair[];
+}
+
+/**
+ * A `bigint` is an integer counter and a `number` a float counter, which are two different series, so keep to one of them.
+ * With `windowMs` the value is what was added in that window, and can't have a `startMs`. Without it, it is the total.
+ */
+export interface CounterSample extends SampleBase {
   readonly kind: "counter";
-  readonly runId: bigint;
-  readonly batchId: bigint;
-  readonly timestampMs: bigint;
   readonly startMs?: bigint;
-  readonly value: bigint;
+  readonly windowMs?: bigint;
+  readonly value: bigint | number;
 }
 
-export interface GaugeSample {
+/** A `bigint` is an integer gauge and a `number` a float gauge, which are two different series. */
+export interface GaugeSample extends SampleBase {
   readonly kind: "gauge";
-  readonly runId: bigint;
-  readonly batchId: bigint;
-  readonly timestampMs: bigint;
-  readonly value: number;
+  readonly value: bigint | number;
 }
 
-export type TelemetrySample = CounterSample | GaugeSample;
+/** A histogram of one window with `windowMs`, or else of all since `startMs`. */
+export interface HistogramSample extends SampleBase {
+  readonly kind: "histogram";
+  readonly startMs?: bigint;
+  readonly windowMs?: bigint;
+  /** What `MetricsClient.histogram` gives, or the same of another exponential histogram. */
+  readonly value: ExponentialHistogram;
+}
+
+/** Ends each series that has these labels, of whatever kind. */
+export interface EndOfSeriesSample extends SampleBase {
+  readonly kind: "end";
+}
+
+/** A structured event, whose kind is the name of the destination. */
+export interface EventSample extends SampleBase {
+  readonly kind: "event";
+  readonly seq: bigint;
+  readonly fields?: readonly LabelPair[];
+}
+
+export type TelemetrySample = CounterSample | GaugeSample | HistogramSample | EndOfSeriesSample | EventSample;
+
+/** One bucket that has values: its index at the scale of the histogram, and how many. */
+export interface BucketRun {
+  readonly offset: number;
+  readonly count: bigint;
+}
+
+export interface ExponentialHistogram {
+  readonly scale: number;
+  readonly maxBuckets: number;
+  readonly zeroThreshold: number;
+  readonly zeroCount: bigint;
+  readonly positive: readonly BucketRun[];
+  readonly negative: readonly BucketRun[];
+  readonly count: bigint;
+  readonly sum: number;
+  /** Either both of these are there or neither is. */
+  readonly min?: number;
+  readonly max?: number;
+}
 
 export interface MetricsClientOptions {
   readonly wasm?: WasmMetricsFacade | Promise<WasmMetricsFacade>;

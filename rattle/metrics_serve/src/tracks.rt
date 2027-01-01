@@ -5,6 +5,8 @@
 
 ghost { from Rattle.metrics_query.specs use boundary_prefix };
 ghost { use Rattle.metrics_core.types as core_types };
+ghost { from Rattle.metrics_serve.specs use view_path };
+ghost { from std.List use ◌++◌ };
 
 use metrics_core::{Grant, Scope, valid_text};
 use metrics_query::{AuthorizedPlan, QueryError};
@@ -38,13 +40,28 @@ impl ResolvedTrack {
 #[derive(Drop)]
 pub struct TrackRouter { scope: Scope, presets: Vec<Preset> }
 
-fn own(text: &str) -> Result<String, QueryError> {
+fn own(text: &str) -> Result<String, QueryError>
+    ensures { (value : _) → result ≡ Ok value → value ≡ text.now }
+{
     let mut value = String::new();
     value.try_push_str(text).map_err(|_| QueryError::Allocation)?;
     Ok(value)
 }
 
 fn is_name(name: &str) -> bool { valid_text(name, MAX_NAME_BYTES) && !name.as_bytes().contains(&b'/') && name != "." && name != ".." }
+
+/// The track of the preset that `add_preset` gives this name. It refuses each name that `add_preset` does, and each track
+/// that is too long for `resolve_for`, so that a name can't lead to any other track.
+pub fn preset_track(scope: &Scope, name: &str) -> Result<String, QueryError>
+    ensures { (path : _) → result ≡ Ok path → path ≡ (scope.now.text ++ view_path) ++ name.now }
+{
+    if !is_name(name) { return Err(QueryError::Invalid); }
+    if scope.as_str().len().saturating_add(VIEW_PATH.len()).saturating_add(name.len()) > MAX_TRACK_BYTES { return Err(QueryError::Limit); }
+    let mut path = own(scope.as_str())?;
+    path.try_push_str(VIEW_PATH).map_err(|_| QueryError::Allocation)?;
+    path.try_push_str(name).map_err(|_| QueryError::Allocation)?;
+    Ok(path)
+}
 
 pub(crate) fn same_bytes(one: &[u8], other: &[u8]) -> bool { one == other }
 

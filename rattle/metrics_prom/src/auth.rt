@@ -1,7 +1,7 @@
 //! What a peer may write, and the one form that both decoders bring a series into before anything is stored.
 
 use metrics_core::{DataQuality, Grant, PrincipalRole, Scope};
-use metrics_wire::model::{Labels, WireError, valid_text, MAX_LABELS, MAX_NAME_BYTES, MAX_SCOPE_BYTES};
+use metrics_wire::model::{Label, Labels, validate_label_text, valid_text, MAX_LABELS, MAX_NAME_BYTES, MAX_SCOPE_BYTES};
 
 ghost { use Rattle.metrics_core.types as core_types };
 ghost { from Rattle.metrics_core.specs use boundary_prefix, relay_name, system_scope };
@@ -175,33 +175,43 @@ impl<'a> Series<'a> {
         Ok(scope)
     }
 
-    /// The canonical labels, or none if the wire can't carry this series. A repeated label is an error.
-    pub(crate) fn labels(&self) -> Result<Option<Labels>, PromError> {
-        let mut order: Vec<usize> = Vec::new();
-        for index in 0..self.keys.len() { order.try_push(index).map_err(|_| PromError::Allocation)?; }
-        let keys = &self.keys;
-        order.sort_unstable_by(|left, right| {
-            let left = keys.get(*left).map(|it| it.as_str()).unwrap_or("");
-            let right = keys.get(*right).map(|it| it.as_str()).unwrap_or("");
-            left.cmp(right)
-        });
+    /// Validate once, including duplicate keys whose empty values will be omitted.
+    /// Keep only borrowed pairs in canonical order until a sample is stored.
+    pub(crate) fn prepare(&self) -> Result<Option<Prepared<'_>>, PromError> {
+        let mut pairs = Vec::new();
+        for key in &self.keys {
+            pairs.try_push((key.as_str(), "")).map_err(|_| PromError::Allocation)?;
+        }
+        for pair in &self.pairs {
+            let slot = pairs.get_mut(pair.key).ok_or(PromError::Invalid)?;
+            slot.1 = pair.value.as_str();
+        }
+        pairs.sort_unstable_by(|left, right| left.0.cmp(right.0));
         let mut previous = None;
-        for index in &order {
-            let key = keys.get(*index).ok_or(PromError::Invalid)?.as_str();
-            if previous == Some(key) { return Err(PromError::Invalid); }
-            previous = Some(key);
+        for (key, _) in &pairs {
+            if previous == Some(*key) { return Err(PromError::Invalid); }
+            previous = Some(*key);
         }
         if self.oversized || !valid_text(self.name()?, MAX_NAME_BYTES) { return Ok(None); }
-        let mut labels = Labels::empty();
-        for pair in &self.pairs {
-            let key = self.keys.get(pair.key).ok_or(PromError::Invalid)?.as_str();
-            match labels.insert(key, pair.value.as_str()) {
-                Ok(()) => {}
-                Err(WireError::Allocation) => return Err(PromError::Allocation),
-                Err(WireError::NonCanonical) => return Err(PromError::Invalid),
-                Err(_) => return Ok(None),
-            }
+        pairs.retain(|pair| !pair.1.is_empty());
+        for (key, value) in &pairs {
+            if validate_label_text(key, value).is_err() { return Ok(None); }
         }
-        Ok(Some(labels))
+        Ok(Some(Prepared { pairs }))
+    }
+}
+
+#[derive(Drop)]
+pub(crate) struct Prepared<'a> { pairs: Vec<(&'a str, &'a str)> }
+
+impl<'a> Prepared<'a> {
+    pub(crate) fn labels(&self) -> Result<Labels, PromError> {
+        let mut pairs = Vec::new();
+        pairs.try_reserve(self.pairs.len()).map_err(|_| PromError::Allocation)?;
+        for (key, value) in &self.pairs {
+            let label = Label::new(key, value).map_err(crate::collect::of_wire)?;
+            pairs.push_within_capacity(label).map_err(|_| PromError::Allocation)?;
+        }
+        Labels::new(pairs).map_err(crate::collect::of_wire)
     }
 }

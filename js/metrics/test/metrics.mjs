@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { createMetricsClient, destination, GeneratedMetricsWasm, MetricsSdkError } from "../dist/index.js";
+import { createMetricsClient, GeneratedMetricsWasm, MetricsSdkError } from "../dist/index.js";
+import { checkBundle } from "./bundle/check.mjs";
 
 const fixture = Buffer.from(readFileSync(new URL("../../../tests/fixtures/metrics_serve_timed_group.hex", import.meta.url), "utf8").trim().split(" ")[1], "hex");
 let requested;
@@ -48,20 +49,78 @@ assert.equal(frames[0].qualityByScope.get("cdn/p1"), 1);
 assert.equal(frames[0].bytes.byteOffset % 8, 0);
 assert.equal(closed, true);
 assert.equal(await client.delta(1.5, 3), 1.5);
-assert.throws(() => destination("", "requests"), RangeError);
-assert.throws(() => destination("tenant", "bad\u0000name"), RangeError);
-const emitter = client.emitter(destination("tenant/service", "requests"));
-const encoded = await emitter.counter({ runId: 1n, batchId: 2n, timestampMs: 3n, value: 4n });
-assert.equal(Buffer.from(encoded.subarray(0, 4)).toString(), "MW01");
-let published;
-await emitter.publish({ publish: (_destination, payload) => { published = payload; } }, {
+const isRefused = (code) => (error) => error instanceof MetricsSdkError && error.code === code;
+const deep = Array(33).fill("a").join("/");
+const badScopes = ["", "/a", "a/", "a//b", "a/../b", "a/./b", "a/.metrics", "a/.overflow", "a/*", "a/**", "a\u0085b", "a\u007f", "a\\b", deep];
+for (const scope of badScopes) await assert.rejects(client.destination(scope, "requests"), isRefused("Invalid"), scope);
+for (const scope of ["a\\/b", deep.slice(2), ".self"]) assert.equal((await client.destination(scope, "requests")).scope, scope);
+for (const name of ["", "bad\u0000name", "bad\u0085name", "é".repeat(129)]) await assert.rejects(client.destination("tenant", name), isRefused("Invalid"), name);
+// The limit is in bytes of UTF-8, and a metric can have a slash in its name.
+for (const name of ["é".repeat(128), "http/requests"]) assert.equal((await client.destination("tenant", name)).name, name);
+// UTF-8 can't say a lone surrogate, so it isn't replaced with another character.
+await assert.rejects(client.destination("tenant", "a\ud800"), isRefused("InvalidUtf8"));
+
+// No preset leads out of its scope's views, and nothing is asked of the transport for one that could.
+const asked = [];
+const presets = await createMetricsClient({
+  consumeBroadcast(path) {
+    return { track: (name) => { asked.push([path, name]); return { subscribe: () => ({ ordered: () => ({ readFrame: async () => undefined }) }) }; } };
+  },
+});
+const drain = async (result) => { for await (const _frame of result) assert.fail("the track is empty"); };
+for (const name of ["../q/foo", "..", ".", "", "a/b", "a\u0085"]) await assert.rejects(drain(presets.preset("acme", name)), isRefused("Invalid"), name);
+for (const scope of badScopes) await assert.rejects(drain(presets.preset(scope, "totals")), isRefused("Invalid"), scope);
+assert.deepEqual(asked, []);
+await drain(presets.preset("acme", "totals"));
+await drain(presets.preset("a\\/b", "totals"));
+// An escaped slash doesn't end a segment, so this scope has none that is reserved.
+await drain(presets.preset("a\\/.metrics/b", "totals"));
+await drain(presets.query("metrics('a\\/.metrics/b/**','value') | sum"));
+assert.deepEqual(asked.slice(0, 3), [["acme", ".metrics/view/totals"], ["a\\/b", ".metrics/view/totals"], ["a\\/.metrics/b", ".metrics/view/totals"]]);
+assert.equal(asked[3][0], "a\\/.metrics/b");
+assert.match(asked[3][1], /^\.metrics\/q\/[\w-]+$/);
+
+const emitter = client.emitter(await client.destination("tenant/service", "requests"));
+const at = (timestampMs) => ({ runId: 1n, batchId: 3n, timestampMs });
+const full = {
   labels: [{ key: "region", value: "eu" }],
   samples: [
-    { kind: "counter", runId: 1n, batchId: 3n, timestampMs: 10n, startMs: 1n, value: 9n },
-    { kind: "gauge", runId: 1n, batchId: 3n, timestampMs: 11n, value: 0.5 },
+    { kind: "counter", ...at(10n), windowMs: 1000n, value: 9n, labels: [{ key: "code", value: "200" }] },
+    { kind: "counter", ...at(11n), startMs: 1n, value: 9_007_199_254_740_993n },
+    { kind: "counter", ...at(12n), value: 0.5 },
+    { kind: "gauge", ...at(13n), value: -7n },
+    { kind: "gauge", ...at(14n), value: 0.5 },
+    { kind: "histogram", ...at(15n), windowMs: 1000n, value: await client.histogram([0.5, 2, 2, -1, 0], { scale: 2 }) },
+    { kind: "end", ...at(16n) },
+    { kind: "event", ...at(17n), seq: 42n, labels: [{ key: "code", value: "500" }], fields: [{ key: "outcome", value: "failed" }] },
   ],
-});
-assert.equal(Buffer.from(published.subarray(0, 4)).toString(), "MW01");
+};
+let published;
+await emitter.publish({ publish: (_destination, payload) => { published = payload; } }, full);
+// `batch_case` of metrics_sdk builds the same batch in Rattle, and checks what these bytes decode to.
+assert.equal(Buffer.from(published).toString("hex"), readFileSync(new URL("../../../tests/fixtures/metrics_sdk_batch.hex", import.meta.url), "utf8").trim());
+// One sample alone keeps its labels and window.
+const labels = [{ key: "code", value: "200" }];
+const single = await emitter.counter({ ...at(10n), windowMs: 1000n, value: 9n, labels });
+assert.deepEqual(single, await emitter.encode({ labels, samples: [{ kind: "counter", ...at(10n), windowMs: 1000n, value: 9n }] }));
+assert.notDeepEqual(single, await emitter.counter({ ...at(10n), windowMs: 1000n, value: 9n }));
+const refused = [
+  ["NonCanonical", { ...full, samples: [{ kind: "gauge", ...at(10n), value: 1, labels: full.labels }] }],
+  ["Invalid", { kind: "counter", ...at(10n), windowMs: 1000n, startMs: 1n, value: 9n }],
+  ["Invalid", { kind: "counter", ...at(10n), windowMs: 0n, value: 9n }],
+  ["Invalid", { kind: "counter", ...at(10n), value: -0.5 }],
+  ["Invalid", { kind: "gauge", ...at(10n), value: Number.NaN }],
+  ["Invalid", { kind: "histogram", ...at(10n), value: { ...full.samples[5].value, count: 9n } }],
+  ["Invalid", { kind: "histogram", ...at(10n), value: { ...full.samples[5].value, max: undefined } }],
+  ["Unsupported", { kind: "summary", ...at(10n), value: 1 }],
+];
+for (const [code, sample] of refused) await assert.rejects(emitter.encode(sample), isRefused(code), code);
+// What doesn't fit its integer is refused and not cut off.
+for (const sample of [{ kind: "counter", ...at(10n), value: 1n << 64n }, { kind: "counter", ...at(10n), value: -1n }, { kind: "gauge", ...at(10n), value: 1n << 63n }]) {
+  await assert.rejects(emitter.encode(sample));
+}
+await assert.rejects(client.histogram([1], { scale: 300 }));
+await assert.rejects(client.histogram([Number.POSITIVE_INFINITY]), isRefused("Invalid"));
 console.log("@moq/metrics contract passed");
 
 const decoded = (sequence, isKeyframe) => ({
@@ -168,3 +227,24 @@ const dictionaryApi = {
 const dictionaryDecoded = new GeneratedMetricsWasm(dictionaryApi).decodeFrame(dictionaryBytes);
 assert.deepEqual(dictionaryDecoded.strings, ["", "value"]);
 console.log("@moq/metrics dictionary contract passed");
+
+// Real groups of metrics_serve: a keyframe and the deltas after it. Without the first delta, the rest have nothing to add to.
+const recorded = readFileSync(new URL("../../../tests/fixtures/metrics_serve_timed_group.hex", import.meta.url), "utf8").trim().split("\n").map((line) => line.split(" "));
+const groupsOf = (name) => recorded.filter(([of]) => of === name).map(([, bytes]) => new Uint8Array(Buffer.from(bytes, "hex")));
+const collect = async (payloads) => {
+  const frames = [];
+  const golden = await createMetricsClient(resyncConnection(payloads));
+  for await (const frame of golden.query("metrics('tenant/**','value') | sum")) frames.push(frame);
+  return frames;
+};
+const loads = groupsOf("load");
+assert.deepEqual((await collect(loads)).map((frame) => [frame.sequence, frame.isKeyframe, frame.resynced]), [[0n, true, undefined], [1n, false, undefined], [2n, false, undefined], [3n, false, undefined]]);
+assert.deepEqual((await collect([loads[0], loads[2], loads[3], loads[0]])).map((frame) => [frame.sequence, frame.resynced]), [[0n, undefined], [0n, true]]);
+const [event] = await collect(groupsOf("events"));
+assert.equal(event.kind, "events");
+assert.equal(event.numbers.length, event.rows * 6);
+assert.deepEqual(event.strings, ["cdn/a", "failed", "region", "eu", "reason", "because"]);
+console.log("@moq/metrics recorded group contract passed");
+
+await checkBundle();
+console.log("@moq/metrics bundler contract passed");

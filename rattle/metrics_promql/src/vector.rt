@@ -227,7 +227,9 @@ struct ClassicBucket { upper: MaybeNan<f64>, infinite: bool, count: Finite }
 struct ClassicGroup { labels: Labels, origin: Origin, buckets: Vec<ClassicBucket>, overflow: bool, at: u64 }
 
 fn classic_bound(text: &str) -> Option<(MaybeNan<f64>, bool)> {
-    if matches!(text, "+Inf" | "Inf" | "+inf") {
+    // Match spellings explicitly so numeric overflow (e.g. 1e999) is not a sentinel.
+    let word = text.strip_prefix("+").unwrap_or(text);
+    if word.eq_ignore_ascii_case("inf") || word.eq_ignore_ascii_case("infinity") {
         return Some((MaybeNan::new(f64::from_bits(0x7ff0000000000000)), true));
     }
     let value = text.parse::<f64>().ok()?;
@@ -317,7 +319,7 @@ fn classic_quantile(q: Finite, input: Vector, work: &mut usize) -> Result<Vector
     }
     for group in &mut groups {
         let length = group.buckets.len();
-        charge(work, length.saturating_mul(usize::BITS as usize))?;
+        charge(work, length.saturating_mul(usize::BITS.saturating_sub(length.leading_zeros()).max(1) as usize))?;
         group.buckets.as_mut_slice().sort_unstable_by(|left, right| {
             if left.infinite && !right.infinite { Ordering::Greater }
             else if !left.infinite && right.infinite { Ordering::Less }
@@ -408,10 +410,14 @@ fn classic_quantile(q: Finite, input: Vector, work: &mut usize) -> Result<Vector
             out.append(Sample { labels: group.labels, name: String::new(), value: Value::Number(value), at: group.at, origin: group.origin })?;
             continue;
         }
-        if at == 0 && group.buckets.first().ok_or(QueryError::Invalid)?.count.get() == 0.0
-            && group.buckets.first().ok_or(QueryError::Invalid)?.upper > 0.0 {
-            if q.get() == 0.0 { out.quality = out.quality.union(DataQuality::OVERFLOW_EXCLUDED); }
-            continue;
+        if at == 0 {
+            let first = group.buckets.first().ok_or(QueryError::Invalid)?;
+            // A positive quantile can round down to rank zero. Only an
+            // actual zero quantile may use an empty nonpositive endpoint.
+            if first.count.get() == 0.0 && (q.get() > 0.0 || first.upper > 0.0) {
+                out.quality = out.quality.union(DataQuality::OVERFLOW_EXCLUDED);
+                continue;
+            }
         }
         let Some(value) = classic_interpolate(rank, at, &group.buckets, work)? else {
             out.quality = out.quality.union(DataQuality::OVERFLOW_EXCLUDED);

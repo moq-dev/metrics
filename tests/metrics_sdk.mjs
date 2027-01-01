@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { load } from "../.tmp/crates/metrics_sdk/wasm32/index.mjs";
+import { replay } from "./common/parity.mjs";
 
 const api = await load();
-const { metrics_sdk: sdk, types } = api;
+const { metrics_sdk: sdk, metrics_wire: wireApi, types } = api;
 const encoder = new TextEncoder();
 const bytes = (text) => new Uint8Array(Buffer.from(text, "hex"));
 const frame = bytes(readFileSync(new URL("./fixtures/metrics_serve_timed_group.hex", import.meta.url), "utf8").trim().split(" ")[1]);
@@ -69,9 +70,6 @@ assert.deepEqual([headerFields.sequence, headerFields.group_start_ms, headerFiel
 
 const roundTrip = api.arena(() => types.Vec_u8.split(resultType("Vec_u8", sdk.wire_round_trip(lend(wire)))));
 assert.deepEqual(Array.from(roundTrip), Array.from(wire));
-const encoded = api.arena(() => types.Vec_u8.split(resultType("Vec_u8", sdk.encode_gauge(1n, 2n, 10n, lend("tenant/service"), lend("load"), 0.5))));
-assert.equal(Buffer.from(encoded.subarray(0, 4)).toString(), "MW01");
-
 const histogramValues = new BigUint64Array([0.05, 0.1, 1, 5].map((value) => {
 	const view = new DataView(new ArrayBuffer(8));
 	view.setFloat64(0, value, true);
@@ -88,19 +86,48 @@ assert.equal(quantile.fields._0, 0x3fb99811203f478an);
 const delta = api.arena(() => resultType("u64", sdk.delta_bits(0x3ff8000000000000n, 0x4008000000000000n)));
 assert.equal(delta, 0x3ff8000000000000n);
 
-const encodedBatch = api.arena(() => {
-  const labels = types.Vec_metrics_sdk_api_BatchLabel.make([
-    sdk.BatchLabel.make({ key: types.String.make("region"), value: types.String.make("eu") }),
-  ]);
-  const samples = types.Vec_metrics_sdk_api_BatchSample.make([
-    sdk.BatchSample.make({ timestamp_ms: 10n, start_ms: types.Option_u64.make("Some", { _0: 1n }), value_bits: 9n, kind: 0 }),
-    sdk.BatchSample.make({ timestamp_ms: 11n, start_ms: types.Option_u64.make("None", {}), value_bits: 0x3fe0000000000000n, kind: 1 }),
-  ]);
-  return types.Vec_u8.split(resultType("Vec_u8", sdk.encode_batch(
-    1n, 3n, lend("tenant/service"), lend("requests"), labels, samples,
-  )));
+// Each recorded case, and all that Rust answered, which includes that the SDK and the server's router agree on each name.
+const answers = {
+	name_case: (input) => String(sdk.name_case(api.copy(input))),
+	kind_case: (input) => String(sdk.kind_case(api.copy(input))),
+	batch_case: (input) => String(Number(sdk.batch_case(api.copy(input)))),
+	frame_case: (input) => String(sdk.frame_case(api.copy(input))),
+};
+for (const line of readFileSync(new URL("../rattle/metrics_sdk/mir/cases.txt", import.meta.url), "utf8").trim().split("\n")) {
+	const [name, input, answer] = line.split(" ");
+	assert.equal(api.arena(() => answers[name](bytes(input))), answer, line);
+}
+replay(api, "metrics_sdk", answers);
+
+const failure = (name, value) => {
+	const split = types[`Result_${name}_metrics_sdk_api_SdkError`].split(value);
+	return split.tag === "Err" ? sdk.SdkError.split(split.fields._0).tag : null;
+};
+const presetTrack = (scope, name) => api.arena(() => types.String.split(resultType("String", sdk.preset_track(lend(scope), lend(name)))));
+assert.equal(presetTrack("acme", "totals"), "acme/.metrics/view/totals");
+assert.equal(presetTrack("a\\/b", "totals"), "a\\/b/.metrics/view/totals");
+for (const name of ["../q/foo", "..", ".", "", "a/b", "a\u0085", "a\n"]) {
+	assert.equal(api.arena(() => failure("String", sdk.preset_track(lend("acme"), lend(name)))), "Invalid", name);
+}
+const deep = Array(33).fill("a").join("/");
+for (const scope of ["", "a//b", "a/../b", "a/.metrics", "a/.overflow", "a/*", "a/**", "a\u0085b", "a\\b", deep]) {
+	assert.equal(api.arena(() => failure("unit", sdk.validate_scope(lend(scope)))), "Invalid", scope);
+}
+for (const scope of ["a\\/b", deep.slice(2)]) assert.equal(api.arena(() => failure("unit", sdk.validate_scope(lend(scope)))), null, scope);
+assert.equal(api.arena(() => failure("unit", sdk.validate_metric_name(lend("é".repeat(128))))), null);
+assert.equal(api.arena(() => failure("unit", sdk.validate_metric_name(lend("é".repeat(129))))), "Invalid");
+
+// The same key on a batch and its sample fails whole.
+const clash = api.arena(() => {
+	const labels = () => types.Vec_metrics_sdk_api_BatchLabel.make([sdk.BatchLabel.make({ key: types.String.make("region"), value: types.String.make("eu") })]);
+	const sample = sdk.BatchSample.make({
+		timestamp_ms: 10n, start_ms: types.Option_u64.make("None", {}), labels: labels(),
+		kind: wireApi.SeriesKind.make("GaugeInt", {}), value: sdk.BatchValue.make("GaugeInt", { _0: -1n }),
+	});
+	return failure("Vec_u8", sdk.encode_batch(1n, 3n, lend("a/b"), lend("c"), labels(),
+		types.Vec_metrics_sdk_api_BatchSample.make([sample]), types.Vec_metrics_sdk_api_BatchEvent.make([])));
 });
-assert.equal(Buffer.from(encodedBatch.subarray(0, 4)).toString(), "MW01");
+assert.equal(clash, "NonCanonical");
 
 for (let end = 0; end < frame.length; end++) {
   assert.throws(() => decode(frame.subarray(0, end)), `accepted truncated frame at ${end}`);

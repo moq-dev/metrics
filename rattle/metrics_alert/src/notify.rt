@@ -7,7 +7,6 @@ pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 pub const MAX_DESTINATION_BYTES: usize = 1024;
 pub const MAX_TITLE_BYTES: usize = 512;
 pub const MAX_DISCORD_BYTES: usize = 2000;
-pub const MAX_EMAIL_LINE_BYTES: usize = 998;
 pub const MAX_PROVIDER_DEDUP_KEY_BYTES: usize = 255;
 pub const MAX_DISPATCH_QUEUE: usize = 4096;
 
@@ -22,6 +21,8 @@ pub struct NotificationPayload {
     kind: NotificationKind,
     destination: String,
     content_type: String,
+    subject: String,
+    firing: bool,
     body: String,
 }
 
@@ -29,8 +30,11 @@ impl NotificationPayload {
     pub fn kind(&self) -> NotificationKind { self.kind }
     pub fn destination(&self) -> &str { &self.destination }
     pub fn content_type(&self) -> &str { &self.content_type }
+    /// The unencoded subject for SMTP, empty for JSON providers.
+    pub fn subject(&self) -> &str { &self.subject }
+    pub fn firing(&self) -> bool { self.firing }
     pub fn body(&self) -> &str { &self.body }
-    pub fn len(&self) -> u64 { self.body.len() as u64 }
+    pub fn len(&self) -> u64 { self.body.len().saturating_add(self.subject.len()) as u64 }
 }
 
 fn put(out: &mut String, text: &str, max: usize) -> Result<(), NotifyError>
@@ -38,11 +42,6 @@ fn put(out: &mut String, text: &str, max: usize) -> Result<(), NotifyError>
 {
     if out.len().checked_add(text.len()).ok_or(NotifyError::Overflow)? > max { return Err(NotifyError::Limit); }
     out.try_push_str(text).map_err(|_| NotifyError::Allocation)
-}
-
-fn put_char(out: &mut String, byte: u8, max: usize) -> Result<(), NotifyError> {
-    if out.len().checked_add(1).ok_or(NotifyError::Overflow)? > max { return Err(NotifyError::Limit); }
-    out.try_push(byte as char).map_err(|_| NotifyError::Allocation)
 }
 
 fn valid_body(text: &str, max: usize) -> bool {
@@ -80,111 +79,35 @@ fn put_json(out: &mut String, text: &str, max: usize) -> Result<(), NotifyError>
     put(out, suffix, max)
 }
 
-fn put_email_body(out: &mut String, text: &str, max: usize) -> Result<(), NotifyError> {
-    let bytes = text.as_bytes();
-    let mut start = 0usize;
-    for (index, byte) in bytes.iter().enumerate() {
-        if *byte != b'\n' { continue; }
-        let segment_end = if index > start && bytes.get(index.saturating_sub(1)) == Some(&b'\r') {
-            index.saturating_sub(1)
-        } else { index };
-        let segment = text.get(start..segment_end).ok_or(NotifyError::Invalid)?;
-        if segment.len() > MAX_EMAIL_LINE_BYTES { return Err(NotifyError::Limit); }
-        put(out, segment, max)?;
-        put(out, "\r\n", max)?;
-        start = index.checked_add(1).ok_or(NotifyError::Overflow)?;
-    }
-    let suffix = text.get(start..).ok_or(NotifyError::Invalid)?;
-    if suffix.len() > MAX_EMAIL_LINE_BYTES { return Err(NotifyError::Limit); }
-    put(out, suffix, max)
-}
-
-fn put_email_subject(out: &mut String, text: &str, max: usize) -> Result<(), NotifyError> {
-    let ascii = text.as_bytes().iter().all(|byte| *byte < 128);
-    if ascii { return put(out, text, max); }
-    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    // RFC 2047 limits each encoded-word to 75 characters. The UTF-8/B
-    // framing is 12 characters. Keep the first Subject line within 76 bytes
-    // as well as keeping each encoded-word below RFC 2047's 75-byte limit.
-    let mut start = 0usize;
-    let mut end = 0usize;
-    let mut word = 0usize;
-    for (index, _) in text.char_indices() {
-        if index.saturating_sub(start) <= 37 {
-            end = index;
-            continue;
-        }
-        let chunk = text.get(start..end).ok_or(NotifyError::Invalid)?.as_bytes();
-        if word != 0 { put(out, "\r\n ", max)?; }
-        put(out, "=?UTF-8?B?", max)?;
-        for encoded in chunk.chunks(3) {
-            let a = *encoded.first().unwrap_or(&0) as usize;
-            let b = *encoded.get(1).unwrap_or(&0) as usize;
-            let c = *encoded.get(2).unwrap_or(&0) as usize;
-            put_char(out, *alphabet.get(a >> 2).ok_or(NotifyError::Invalid)?, max)?;
-            put_char(out, *alphabet.get(((a & 3) << 4) | (b >> 4)).ok_or(NotifyError::Invalid)?, max)?;
-            if encoded.len() > 1 {
-                put_char(out, *alphabet.get(((b & 15) << 2) | (c >> 6)).ok_or(NotifyError::Invalid)?, max)?;
-            } else { put(out, "=", max)?; }
-            if encoded.len() > 2 {
-                put_char(out, *alphabet.get(c & 63).ok_or(NotifyError::Invalid)?, max)?;
-            } else { put(out, "=", max)?; }
-        }
-        put(out, "?=", max)?;
-        word = word.saturating_add(1);
-        start = end;
-        end = index;
-    }
-    if start < text.len() {
-        let chunk = text.get(start..).ok_or(NotifyError::Invalid)?.as_bytes();
-        if word != 0 { put(out, "\r\n ", max)?; }
-        put(out, "=?UTF-8?B?", max)?;
-        for encoded in chunk.chunks(3) {
-            let a = *encoded.first().unwrap_or(&0) as usize;
-            let b = *encoded.get(1).unwrap_or(&0) as usize;
-            let c = *encoded.get(2).unwrap_or(&0) as usize;
-            put_char(out, *alphabet.get(a >> 2).ok_or(NotifyError::Invalid)?, max)?;
-            put_char(out, *alphabet.get(((a & 3) << 4) | (b >> 4)).ok_or(NotifyError::Invalid)?, max)?;
-            if encoded.len() > 1 { put_char(out, *alphabet.get(((b & 15) << 2) | (c >> 6)).ok_or(NotifyError::Invalid)?, max)?; }
-            else { put(out, "=", max)?; }
-            if encoded.len() > 2 { put_char(out, *alphabet.get(c & 63).ok_or(NotifyError::Invalid)?, max)?; }
-            else { put(out, "=", max)?; }
-        }
-        put(out, "?=", max)?;
-    }
-    Ok(())
-}
-
-/// Build a transport-ready firing payload without ever growing past the caller's bound.
+/// Build a bounded firing payload without ever growing past the caller's bound.
 pub fn build_payload(kind: NotificationKind, destination: &str, title: &str, body: &str, max_bytes: u32) -> Result<NotificationPayload, NotifyError> {
-    build_payload_state(kind, destination, title, body, "metrics-alert@localhost",
-        "Thu, 01 Jan 1970 00:00:00 +0000", true, max_bytes)
+    build_payload_state(kind, destination, title, body, true, max_bytes)
 }
 
-/// Build a transport-ready firing or resolving payload with provider state included.
+/// Build a bounded firing or resolving payload with provider state included.
 pub fn build_payload_state(kind: NotificationKind, destination: &str, title: &str, body: &str,
-    sender: &str, date: &str, firing: bool, max_bytes: u32) -> Result<NotificationPayload, NotifyError> {
-    build_payload_inner(kind, destination, title, body, sender, date, firing, None, max_bytes)
+    firing: bool, max_bytes: u32) -> Result<NotificationPayload, NotifyError> {
+    build_payload_inner(kind, destination, title, body, firing, None, max_bytes)
 }
 
 /// Build a provider payload with a stable incident identity from a `DedupKey`.
 pub fn build_payload_with_key(kind: NotificationKind, destination: &str, title: &str, body: &str,
-    sender: &str, date: &str, firing: bool, dedup_key: &DedupKey, max_bytes: u32)
+    firing: bool, dedup_key: &DedupKey, max_bytes: u32)
     -> Result<NotificationPayload, NotifyError> {
-    build_payload_inner(kind, destination, title, body, sender, date, firing,
+    build_payload_inner(kind, destination, title, body, firing,
         Some(dedup_key), max_bytes)
 }
 
 fn build_payload_inner(kind: NotificationKind, destination: &str, title: &str, body: &str,
-    sender: &str, date: &str, firing: bool, dedup_key: Option<&DedupKey>, max_bytes: u32)
+    firing: bool, dedup_key: Option<&DedupKey>, max_bytes: u32)
     -> Result<NotificationPayload, NotifyError>
     ensures { (payload : _) → result ≡ Ok payload → length payload.body ≤ max_bytes }
+    ensures { (payload : _) → result ≡ Ok payload → length payload.subject + length payload.body ≤ max_bytes }
     ensures { (payload : _) → result ≡ Ok payload → (kind ≡ types.notify-NotificationKind.Discord) → length payload.body ≤ types.notify-MAX_DISCORD_BYTES }
 {
     let max = max_bytes as usize;
     if max == 0 || max > MAX_PAYLOAD_BYTES || !valid_text(destination, MAX_DESTINATION_BYTES)
-        || !valid_text(title, MAX_TITLE_BYTES) || !valid_body(body, MAX_PAYLOAD_BYTES)
-        || !valid_text(sender, MAX_DESTINATION_BYTES) || !valid_text(date, MAX_TITLE_BYTES) {
+        || !valid_text(title, MAX_TITLE_BYTES) || !valid_body(body, MAX_PAYLOAD_BYTES) {
         return Err(NotifyError::Invalid);
     }
     let dedup_text: Option<String> = if matches!(kind, NotificationKind::PagerDuty | NotificationKind::IncidentIo) {
@@ -199,6 +122,7 @@ fn build_payload_inner(kind: NotificationKind, destination: &str, title: &str, b
     } else { max };
     let mut target = String::new();
     let mut content_type = String::new();
+    let mut subject = String::new();
     let mut out = String::new();
     put(&mut target, destination, MAX_DESTINATION_BYTES)?;
     match kind {
@@ -211,23 +135,10 @@ fn build_payload_inner(kind: NotificationKind, destination: &str, title: &str, b
             put(&mut out, "\"}", output_limit)?;
         }
         NotificationKind::EmailSmtp => {
-            if sender.len().checked_add(6).ok_or(NotifyError::Overflow)? > MAX_EMAIL_LINE_BYTES
-                || destination.len().checked_add(4).ok_or(NotifyError::Overflow)? > MAX_EMAIL_LINE_BYTES {
-                return Err(NotifyError::Limit);
-            }
-            put(&mut content_type, "message/rfc822", 64)?;
-            put(&mut out, "From: ", output_limit)?;
-            put(&mut out, sender, output_limit)?;
-            put(&mut out, "\r\n", output_limit)?;
-            put(&mut out, "To: ", output_limit)?;
-            put(&mut out, destination, output_limit)?;
-            put(&mut out, "\r\nSubject: ", output_limit)?;
-            put_email_subject(&mut out, title, output_limit)?;
-            put(&mut out, "\r\nDate: ", output_limit)?;
-            put(&mut out, date, output_limit)?;
-            put(&mut out, "\r\n", output_limit)?;
-            put(&mut out, "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n", output_limit)?;
-            put_email_body(&mut out, body, output_limit)?;
+            // The host supplies envelopes, headers, encoding and line framing.
+            put(&mut content_type, "text/plain; charset=utf-8", 64)?;
+            put(&mut subject, title, output_limit)?;
+            put(&mut out, body, output_limit.saturating_sub(subject.len()))?;
         }
         NotificationKind::PagerDuty => {
             let dedup = match &dedup_text {
@@ -274,8 +185,8 @@ fn build_payload_inner(kind: NotificationKind, destination: &str, title: &str, b
             put(&mut out, "\"}", output_limit)?;
         }
     }
-    if out.len() > max { return Err(NotifyError::Limit); }
-    Ok(NotificationPayload { kind, destination: target, content_type, body: out })
+    if out.len().saturating_add(subject.len()) > max { return Err(NotifyError::Limit); }
+    Ok(NotificationPayload { kind, destination: target, content_type, subject, firing, body: out })
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
@@ -315,6 +226,13 @@ impl DispatchQueue {
         body.try_push_str(payload.body.as_str()).ok()?;
         Some(body)
     }
+    pub fn payload_subject(&self, id: u64) -> Option<String> {
+        let payload = &self.entries.get(&id)?.payload;
+        let mut subject = String::new();
+        subject.try_push_str(payload.subject.as_str()).ok()?;
+        Some(subject)
+    }
+    pub fn payload_firing(&self, id: u64) -> Option<bool> { Some(self.entries.get(&id)?.payload.firing) }
     pub fn payload_destination(&self, id: u64) -> Option<String> {
         let payload = &self.entries.get(&id)?.payload;
         let mut destination = String::new();

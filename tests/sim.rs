@@ -890,8 +890,10 @@ fn check_alert_failover(seed: u64) -> Result<(), String> {
             .map_err(|error| format!("standby start: {error:?}"))?,
     );
     primary_ha.tick(first_at);
+    standby_ha.tick(first_at);
     standby_ha.receive_primary_heartbeat(first_at);
     primary_ha.tick(heartbeat);
+    standby_ha.tick(heartbeat);
     standby_ha.receive_primary_heartbeat(heartbeat);
     if !keep_pre_firing {
         primary_events.extend(
@@ -1009,6 +1011,7 @@ fn check_alert_failover(seed: u64) -> Result<(), String> {
             "seed {seed}: primary/standby dedup identity diverged"
         ));
     }
+    standby_ha.tick(promotion + 2);
     if standby_ha.receive_primary_heartbeat(promotion + 2) != HaAction::Yielded
         || standby_ha.active()
         || standby_ha.tick(promotion + 3) != HaAction::Suppress

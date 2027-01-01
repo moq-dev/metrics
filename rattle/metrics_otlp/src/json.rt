@@ -351,23 +351,8 @@ impl<'a> Scanner<'a> {
 }
 
 impl<'a> Transcoder<'a> {
-    fn put(&mut self, byte: u8) -> Result<(), OtlpError> { self.out.try_push(byte).map_err(|_| OtlpError::Allocation) }
-
-    fn varint(&mut self, value: u64) -> Result<(), OtlpError> {
-        metrics_core::put_varint(&mut self.out, value).ok_or(OtlpError::Allocation)
-    }
-
-    fn tag(&mut self, number: u8, wire: u8) -> Result<(), OtlpError> {
-        self.varint(((number as u64) << 3) | wire as u64)
-    }
-
-    fn fixed(&mut self, number: u8, bits: u64) -> Result<(), OtlpError> {
-        self.tag(number, 1)?;
-        self.out.try_extend_from_copies(&bits.to_le_bytes()).map_err(|_| OtlpError::Allocation)
-    }
-
     fn begin(&mut self, number: u8) -> Result<usize, OtlpError> {
-        self.tag(number, 2)?;
+        tag(&mut self.out, number, 2)?;
         let at = self.out.len();
         self.out.try_extend_from_copies(&[0u8; LENGTH_BYTES]).map_err(|_| OtlpError::Allocation)?;
         Ok(at)
@@ -457,16 +442,16 @@ impl<'a> Transcoder<'a> {
                     Kind::Bool => Err(OtlpError::Malformed),
                     kind => {
                         if raw.len() > MAX_NUMBER_BYTES { return Err(OtlpError::Limit); }
-                        let mut unescaped = Vec::new();
-                        unescape(raw, &mut unescaped)?;
-                        self.numeric(slot.number, kind, unescaped.as_slice(), is_element)
+                        self.scratch.clear();
+                        unescape(raw, &mut self.scratch)?;
+                        numeric(&mut self.out, slot.number, kind, &self.scratch, is_element)
                     }
                 }
             }
             b'-' | b'0'..=b'9' => {
                 let raw = self.text.number(first)?;
                 if slot.kind == Kind::Skip { return Ok(()); }
-                self.numeric(slot.number, slot.kind, raw, is_element)
+                numeric(&mut self.out, slot.number, slot.kind, raw, is_element)
             }
             _ => Err(OtlpError::Malformed),
         }
@@ -475,41 +460,54 @@ impl<'a> Transcoder<'a> {
     fn truth(&mut self, slot: Slot, value: bool) -> Result<(), OtlpError> {
         match slot.kind {
             Kind::Skip => Ok(()),
-            Kind::Bool => { self.tag(slot.number, 0)?; self.varint(value as u64) }
+            Kind::Bool => { tag(&mut self.out, slot.number, 0)?; varint(&mut self.out, value as u64) }
             _ => Err(OtlpError::Malformed),
         }
     }
+}
 
-    // Proto3 JSON has 64-bit integers as strings, and lets every number be one.
-    fn numeric(&mut self, number: u8, kind: Kind, raw: &[u8], is_element: bool) -> Result<(), OtlpError> {
-        let text = std::str::from_utf8(raw).map_err(|_| OtlpError::Malformed)?;
-        match kind {
-            Kind::Fixed64 => self.fixed(number, natural(text)?),
-            Kind::Signed64 => self.fixed(number, integer(text)?.cast_unsigned()),
-            Kind::Double => self.fixed(number, double(text)?),
-            Kind::Uint32 => {
-                let value = natural(text)?;
-                if value > u32::MAX as u64 { return Err(OtlpError::Malformed); }
-                self.tag(number, 0)?;
-                self.varint(value)
-            }
-            Kind::Sint32 => {
-                let value = i32::try_from(integer(text)?).map_err(|_| OtlpError::Malformed)?;
-                self.tag(number, 0)?;
-                self.varint(metrics_core::zigzag(value as i64))
-            }
-            Kind::Int64 => {
-                let value = integer(text)?.cast_unsigned();
-                self.tag(number, 0)?;
-                self.varint(value)
-            }
-            Kind::Counts if is_element => self.varint(natural(text)?),
-            Kind::FixedCounts if is_element => {
-                self.out.try_extend_from_copies(&natural(text)?.to_le_bytes()).map_err(|_| OtlpError::Allocation)
-            }
-            Kind::Doubles if is_element => self.out.try_extend_from_copies(&double(text)?.to_le_bytes()).map_err(|_| OtlpError::Allocation),
-            _ => Err(OtlpError::Malformed),
+fn varint(out: &mut Vec<u8>, value: u64) -> Result<(), OtlpError> {
+    metrics_core::put_varint(out, value).ok_or(OtlpError::Allocation)
+}
+
+fn tag(out: &mut Vec<u8>, number: u8, wire: u8) -> Result<(), OtlpError> {
+    varint(out, ((number as u64) << 3) | wire as u64)
+}
+
+fn fixed(out: &mut Vec<u8>, number: u8, bits: u64) -> Result<(), OtlpError> {
+    tag(out, number, 1)?;
+    out.try_extend_from_copies(&bits.to_le_bytes()).map_err(|_| OtlpError::Allocation)
+}
+
+// Proto3 JSON has 64-bit integers as strings, and lets every number be one.
+fn numeric(out: &mut Vec<u8>, number: u8, kind: Kind, raw: &[u8], is_element: bool) -> Result<(), OtlpError> {
+    let text = std::str::from_utf8(raw).map_err(|_| OtlpError::Malformed)?;
+    match kind {
+        Kind::Fixed64 => fixed(out, number, natural(text)?),
+        Kind::Signed64 => fixed(out, number, integer(text)?.cast_unsigned()),
+        Kind::Double => fixed(out, number, double(text)?),
+        Kind::Uint32 => {
+            let value = natural(text)?;
+            if value > u32::MAX as u64 { return Err(OtlpError::Malformed); }
+            tag(out, number, 0)?;
+            varint(out, value)
         }
+        Kind::Sint32 => {
+            let value = i32::try_from(integer(text)?).map_err(|_| OtlpError::Malformed)?;
+            tag(out, number, 0)?;
+            varint(out, metrics_core::zigzag(value as i64))
+        }
+        Kind::Int64 => {
+            let value = integer(text)?.cast_unsigned();
+            tag(out, number, 0)?;
+            varint(out, value)
+        }
+        Kind::Counts if is_element => varint(out, natural(text)?),
+        Kind::FixedCounts if is_element => {
+            out.try_extend_from_copies(&natural(text)?.to_le_bytes()).map_err(|_| OtlpError::Allocation)
+        }
+        Kind::Doubles if is_element => out.try_extend_from_copies(&double(text)?.to_le_bytes()).map_err(|_| OtlpError::Allocation),
+        _ => Err(OtlpError::Malformed),
     }
 }
 

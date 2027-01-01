@@ -2,6 +2,7 @@ import { loadGeneratedMetricsWasm } from "./wasm.js";
 import type {
   CounterSample,
   DataQuality,
+  ExponentialHistogram,
   GaugeSample,
   MetricDestination,
   MetricFrame,
@@ -141,9 +142,10 @@ export class MetricsClient {
 
   private async *frames(query: string, options: QueryOptions, maxFrameBytes: number, maxFrames: number | undefined, cancel?: AbortSignal): AsyncGenerator<MetricFrame> {
     const wasm = await this.wasm;
-    const path = options.preset ? this.presetPath(options.scope ?? "", query) : wasm.queryTrack(query);
+    const path = options.preset ? wasm.presetTrack(options.scope ?? "", query) : wasm.queryTrack(query);
     const marker = "/.metrics/";
-    const markerAt = path.indexOf(marker);
+    // The last one, since a scope can have `\/.metrics/` in it, and neither a preset name nor an encoded query has a slash.
+    const markerAt = path.lastIndexOf(marker);
     if (markerAt <= 0) throw new MetricsConnectionError("canonical query track has an invalid scope");
     const canonicalScope = path.slice(0, markerAt);
     if (!options.preset && options.scope !== undefined && options.scope !== canonicalScope) {
@@ -222,12 +224,6 @@ export class MetricsClient {
     }
   }
 
-  private presetPath(scope: string, name: string): string {
-    validateScope(scope);
-    validateMetricName(name);
-    return `${scope}/.metrics/view/${name}`;
-  }
-
   async queryPlan(query: string): Promise<Uint8Array> {
     return (await this.wasm).queryPlan(query);
   }
@@ -236,16 +232,21 @@ export class MetricsClient {
     return (await this.wasm).authorizedTrack(query, grant);
   }
 
-  async encodeCounter(input: Omit<Parameters<WasmMetricsFacade["encodeCounter"]>[0], "scope" | "name"> & { destination: MetricDestination }): Promise<Uint8Array> {
-    return (await this.wasm).encodeCounter({ ...input, scope: input.destination.scope, name: input.destination.name });
-  }
-
-  async encodeGauge(input: Omit<Parameters<WasmMetricsFacade["encodeGauge"]>[0], "scope" | "name"> & { destination: MetricDestination }): Promise<Uint8Array> {
-    return (await this.wasm).encodeGauge({ ...input, scope: input.destination.scope, name: input.destination.name });
+  /** Construct a destination once, before any publisher or transport is touched. */
+  async destination(scope: string, name: string): Promise<MetricDestination> {
+    const wasm = await this.wasm;
+    wasm.validateScope(scope);
+    wasm.validateMetricName(name);
+    return Object.freeze({ scope, name }) as MetricDestination;
   }
 
   async encodeBatch(input: Omit<Parameters<WasmMetricsFacade["encodeBatch"]>[0], "scope" | "name"> & { destination: MetricDestination }): Promise<Uint8Array> {
     return (await this.wasm).encodeBatch({ ...input, scope: input.destination.scope, name: input.destination.name });
+  }
+
+  /** Sketches values into the histogram that a sample of kind `histogram` takes. */
+  async histogram(values: readonly number[], options: { readonly scale?: number; readonly maxBuckets?: number } = {}): Promise<ExponentialHistogram> {
+    return (await this.wasm).histogram(values, options.scale ?? 8, options.maxBuckets ?? 160);
   }
 
   async histogramQuantile(values: readonly number[], options: { readonly scale?: number; readonly maxBuckets?: number; readonly quantile?: number } = {}): Promise<number | undefined> {
@@ -265,50 +266,33 @@ export class Emitter<D extends MetricDestination> {
   constructor(private readonly client: MetricsClient, readonly destination: D) {}
 
   counter(sample: Omit<CounterSample, "kind">): Promise<Uint8Array> {
-    return this.client.encodeCounter({ ...sample, destination: this.destination });
+    return this.encode({ ...sample, kind: "counter" });
   }
 
   gauge(sample: Omit<GaugeSample, "kind">): Promise<Uint8Array> {
-    return this.client.encodeGauge({ ...sample, destination: this.destination });
+    return this.encode({ ...sample, kind: "gauge" });
+  }
+
+  /** Encodes one sample, or a batch of samples that share a `runId` and `batchId`. */
+  async encode(sample: TelemetrySample | TelemetryBatch): Promise<Uint8Array> {
+    const batch: TelemetryBatch = "samples" in sample ? sample : { samples: [sample] };
+    const first = batch.samples[0];
+    if (first === undefined) throw new MetricsConnectionError("telemetry batch must contain a sample");
+    if (batch.samples.some((item) => item.runId !== first.runId || item.batchId !== first.batchId)) {
+      throw new MetricsConnectionError("telemetry batch samples must share runId and batchId");
+    }
+    return this.client.encodeBatch({
+      destination: this.destination,
+      runId: first.runId,
+      batchId: first.batchId,
+      ...(batch.labels === undefined ? {} : { labels: batch.labels }),
+      samples: batch.samples,
+    });
   }
 
   async publish(transport: PublishTransport, sample: TelemetrySample | TelemetryBatch): Promise<void> {
-    let payload: Uint8Array;
-    if ("samples" in sample) {
-      const first = sample.samples[0];
-      if (first === undefined) throw new MetricsConnectionError("telemetry batch must contain a sample");
-      if (sample.samples.some((item) => item.runId !== first.runId || item.batchId !== first.batchId)) {
-        throw new MetricsConnectionError("telemetry batch samples must share runId and batchId");
-      }
-      payload = await this.client.encodeBatch({
-        destination: this.destination,
-        runId: first.runId,
-        batchId: first.batchId,
-        ...(sample.labels === undefined ? {} : { labels: sample.labels }),
-        samples: sample.samples,
-      });
-    } else {
-      payload = sample.kind === "counter" ? await this.counter(sample) : await this.gauge(sample);
-    }
-    await transport.publish(this.destination, payload);
+    await transport.publish(this.destination, await this.encode(sample));
   }
-}
-
-function validateScope(scope: string): void {
-  if (scope.length === 0 || scope.length > 4096 || /[\u0000-\u001f\u007f]/.test(scope)) throw new RangeError("invalid metric scope");
-  const parts = scope.split("/");
-  if (parts.some((part) => part.length === 0 || part === "." || part === ".." || part === ".metrics")) throw new RangeError("invalid metric scope");
-}
-
-function validateMetricName(name: string): void {
-  if (name.length === 0 || name.length > 256 || /[\u0000-\u001f\u007f]/.test(name)) throw new RangeError("invalid metric name");
-}
-
-/** Construct a destination once, before any publisher or transport is touched. */
-export function destination(scope: string, name: string): MetricDestination {
-  validateScope(scope);
-  validateMetricName(name);
-  return Object.freeze({ scope, name }) as MetricDestination;
 }
 
 export async function createMetricsClient(connection: MetricsConnection, options: MetricsClientOptions = {}): Promise<MetricsClient> {

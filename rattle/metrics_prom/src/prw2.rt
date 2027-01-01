@@ -1,7 +1,7 @@
 //! `io.prometheus.write.v2.Request`, uncompressed.
 
-use metrics_core::{get_varint, unzigzag};
-use metrics_wire::model::SeriesKind;
+use metrics_core::unzigzag;
+use metrics_wire::model::{SeriesKind, MAX_DICTIONARY_ENTRIES};
 use crate::auth::{PromError, Reason, Series, Text};
 use crate::collect::{Collector, Context, Decoded, MetricType, Times, MAX_REQUEST_BYTES};
 use crate::native::{Native, Side, Span};
@@ -117,6 +117,9 @@ impl<'a> Integers<'a> {
 pub fn decode_prw2(data: &[u8], context: &Context<'_>) -> Result<Decoded, PromError> {
     if data.len() > MAX_REQUEST_BYTES { return Err(PromError::Limit); }
     // The fields of a message may come in any order, so the symbols are read first.
+    // Bound the index by the available batch dictionaries and by one
+    // request worth of 16-byte string references on a 64-bit host.
+    let symbol_limit = (context.max_batches as usize).saturating_mul(MAX_DICTIONARY_ENTRIES).min(MAX_REQUEST_BYTES / 16);
     let mut symbols: Vec<&str> = Vec::new();
     let mut fields = Cursor::new(data);
     for _ in 0..data.len() {
@@ -125,6 +128,7 @@ pub fn decode_prw2(data: &[u8], context: &Context<'_>) -> Result<Decoded, PromEr
             // Remote Write 1.0 has its series and metadata here, and 2.0 reserves the numbers to tell the two apart.
             1 | 2 | 3 => return Err(PromError::Unsupported),
             4 => {
+                if symbols.len() >= symbol_limit { return Err(PromError::Limit); }
                 let text = std::str::from_utf8(field.value.bytes()?).map_err(|_| PromError::InvalidUtf8)?;
                 if symbols.is_empty() && !text.is_empty() { return Err(PromError::Invalid); }
                 symbols.try_push(text).map_err(|_| PromError::Allocation)?;
@@ -179,7 +183,7 @@ fn read_series(data: &[u8], symbols: &[&str], collector: &mut Collector<'_>) -> 
 
     let metric = metric.of_series(&series);
     // Labels are only made for what is stored, since a sample may take far fewer bytes than they do.
-    let has_labels = series.labels()?.is_some();
+    let prepared = series.prepare()?;
 
     let mut floats = false;
     let mut histograms = false;
@@ -210,14 +214,13 @@ fn read_series(data: &[u8], symbols: &[&str], collector: &mut Collector<'_>) -> 
             collector.drop_sample(&scope, Reason::Timestamp)?;
             continue;
         };
-        if !has_labels {
+        let Some(labels) = &prepared else {
             collector.drop_sample(&scope, Reason::Labels)?;
             continue;
-        }
+        };
         match reading {
             Ok((kind, value)) => {
-                let labels = series.labels()?.ok_or(PromError::Invalid)?;
-                collector.push(&scope, series.name()?, labels, kind, times, value)?;
+                collector.push(&scope, series.name()?, labels.labels()?, kind, times, value)?;
             }
             Err(reason) => collector.drop_sample(&scope, reason)?,
         }
@@ -299,6 +302,7 @@ fn read_histogram(data: &[u8]) -> Result<Native, PromError> {
 }
 
 fn read_span(data: &[u8], side: &mut Side) -> Result<(), PromError> {
+    if side.spans.len() >= MAX_NATIVE_DELTAS { return Err(PromError::Limit); }
     let mut span = Span { offset: 0, length: 0 };
     let mut fields = Cursor::new(data);
     for _ in 0..data.len() {

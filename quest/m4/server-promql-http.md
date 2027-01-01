@@ -21,7 +21,6 @@ Decided 2027-01-01 (maintainer, `/quest-plan`):
 
 ## Required
 
-- [Strip email wire framing from metrics_alert, fix HA double-page, and fix OTLP/PRW2/PromQL regressions](/quest/m3/adapters-promql-and-alert-cleanup.md) - settles `metrics_promql` classic-histogram work-budget and `+INF` fixes before mounting
 - [Fix metrics_server NTP clock-jump wedge, Landlock <6.12 fallback, lock/buffer bounds, and sleep tests](/quest/m3/server-hardening-and-landlock-compat.md) - settles non-blocking query execution, lock leveling, and aggregate response-buffer bounds
 
 ## Related

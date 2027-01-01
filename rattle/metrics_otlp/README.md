@@ -38,7 +38,7 @@ OTLP integer and double data points normalize to binary64 floats at this edge ad
 | `Limit` | A budget below |
 | `Allocation` | No memory |
 
-**Dropped points.** Anything wrong with a single point only drops that one. `drops()` counts them as `invalid_value` (NaN, infinite or missing), `negative_counter`, `timestamp`, `metadata`, `kind` and `histogram`. `scope_drops(i)` and `scope_quality(i)` say so for each scope. `rejected_data_points()` is the sum. `protobuf_response()` and `json_response()` give the body to answer with, which has the sum in `partial_success`. `invalid_value_dropped()` is for the counter `metrics.invalid_value_dropped`.
+**Dropped points.** Anything wrong with a single point only drops that one. `drops()` counts them as `invalid_value` (NaN, infinite or missing), `negative_counter`, `timestamp`, `metadata`, `kind`, `histogram` and `budget`. `scope_drops(i)` and `scope_quality(i)` say so for each scope. `rejected_data_points()` is the sum. `protobuf_response()` and `json_response()` give the body to answer with, which has the sum in `partial_success`. `invalid_value_dropped()` is for the counter `metrics.invalid_value_dropped`.
 
 A minimum or maximum outside of the outermost bucket, as from an exporter that rounds at a bucket's edge, only loses the histogram its bounds. `bounds_dropped()` counts those. The buckets stay exact. Explicit-bucket histograms keep their exact bucket edges while the parser emits classic counter series. A negative explicit sum is omitted from `_sum`, counted by `sums_omitted()`, and marked `TYPE_MISMATCH_SKIPPED` on the scope. OTLP `ExponentialHistogram` preserves signed sums natively.
 
@@ -57,7 +57,7 @@ A minimum or maximum outside of the outermost bucket, as from an exporter that r
 
 A batch ends before its samples could exceed the wire's limits, by an upper bound that lets the points of one instrumentation scope share its strings.
 
-Explicit histograms accept at most 160 finite, strictly increasing bounds. Their bucket vector must have one entry per bound plus the final `+Inf` bucket, and its checked sum must equal `count`. Points with malformed bounds, bucket counts, a colliding `le` label, or an expansion that would exceed a request budget are dropped individually as `histogram` or `metadata`, so sibling points continue through the request.
+Explicit histograms accept at most 160 finite, strictly increasing bounds. Their bucket vector must have one entry per bound plus the final `+Inf` bucket, and its checked sum must equal `count`. Points with malformed bounds, bucket counts, a colliding `le` label, or an expansion that would exceed a request budget are dropped individually as `histogram` or `metadata`, so sibling points continue through the request. A single-sample point beyond the shared expansion limit counts as `budget`. Rejected shapes count toward the input limit only.
 
 ## Proven vs. tested
 
@@ -65,13 +65,13 @@ Explicit histograms accept at most 160 finite, strictly increasing bounds. Their
 | Claim | How we know |
 | --- | --- |
 | The parser never panics, always ends, and has no undefined behavior for any bytes, principal and batch ID. | **Proven** by Rattle for the MIR of [src](src) (`#![never_panics]`, `#![total]`). |
-| No allocation can abort, and reading allocates nothing: the protobuf cursor, the JSON scanner, number parsing, authorization and all counters. | **Proven** by the `no_more` default in [Allows.antt](specs/Allows.antt). Only the functions named there may allocate, and only fallibly. |
+| The protobuf cursor, JSON scanner and numeric parsers use no heap allocation. Transcoding may grow its output and reusable scratch buffer fallibly. | **Proven** by the `no_more` default in [Allows.antt](specs/Allows.antt). Only the functions named there may allocate, and only fallibly. |
 | Bodies of the Python, JavaScript and .NET exporters are read in full, with delta and cumulative temporality. That includes the padded lengths and unpacked bucket counts of .NET. | **Tested** on [captured requests](../../tests/metrics_otlp_exports.txt) in [Rust](../../tests/metrics_otlp.rs) and [wasm32](../../tests/metrics_otlp.mjs). |
 | Both encodings of a request give the same batches and counts, whatever the order of fields, padding, escapes and number notation. | **Tested** on seeded requests by an independent writer. |
 | No foreign scope or reserved name gets in, and one refuses the whole request. | **Tested** for each role and grant. The checks themselves are proven in [`metrics_core`](../metrics_core/README.md). |
 | No request has more input points, expanded samples or decoded bytes than its budgets, no batch is charged more than the wire's limits, and JSON grows to 8 MiB of protobuf at most. | **Proven** as invariants of `Spent` and `Room` in [export.rt](src/export.rt) and the contract of `transcode` in [json.rt](src/json.rt). |
 | Ordinary points and explicit-histogram expansion share one request-wide expanded-sample budget. | **Proven** by `Spent::with_expanded` in [export.rt](src/export.rt), with mixed and multi-batch requests **tested** in [metrics_otlp.rs](../../tests/metrics_otlp.rs). |
-| JSON numeric strings are unescaped before numeric parsing and packed explicit bounds stay packed. | **Tested** by protobuf/JSON equivalence cases in [metrics_otlp.rs](../../tests/metrics_otlp.rs) and [metrics_otlp.mjs](../../tests/metrics_otlp.mjs). |
+| JSON numeric strings reuse key scratch storage. Packed explicit bounds stay packed. | **Tested** by allocation counts in Rust and protobuf/JSON equivalence cases in [metrics_otlp.rs](../../tests/metrics_otlp.rs) and [metrics_otlp.mjs](../../tests/metrics_otlp.mjs). |
 | What batches are charged is at least what the wire counts and allocators hand out. So every batch has a frame, and memory stays within the budget. | **Tested** with strings that share nothing, histograms of the largest size, and points that share the most. |
 | Floats in JSON are the nearest binary64, and float attributes are the shortest text that reads back. | **Tested** against Rust's own on seeded values. The parser of the standard library is proven. |
 | Each refused allocation gives `Allocation` and leaks nothing. | **Tested** by refusing each in turn. |

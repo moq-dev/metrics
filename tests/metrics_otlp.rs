@@ -471,7 +471,7 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-fn counts(drops: Drops) -> [u32; 6] {
+fn counts(drops: Drops) -> [u32; 7] {
     [
         drops.invalid_value,
         drops.negative_counter,
@@ -479,6 +479,7 @@ fn counts(drops: Drops) -> [u32; 6] {
         drops.metadata,
         drops.kind,
         drops.histogram,
+        drops.budget,
     ]
 }
 
@@ -693,7 +694,7 @@ fn only(node: Node) -> Row {
 }
 
 /// What becomes of one metric that has nothing but bad points.
-fn dropped(node: Node) -> [u32; 6] {
+fn dropped(node: Node) -> [u32; 7] {
     let export = decode(&simple(vec![node]));
     assert_eq!(export.batch_count(), 0);
     assert_eq!(
@@ -703,12 +704,12 @@ fn dropped(node: Node) -> [u32; 6] {
     counts(export.drops())
 }
 
-const INVALID_VALUE: [u32; 6] = [1, 0, 0, 0, 0, 0];
-const NEGATIVE_COUNTER: [u32; 6] = [0, 1, 0, 0, 0, 0];
-const TIMESTAMP: [u32; 6] = [0, 0, 1, 0, 0, 0];
-const METADATA: [u32; 6] = [0, 0, 0, 1, 0, 0];
-const KIND: [u32; 6] = [0, 0, 0, 0, 1, 0];
-const HISTOGRAM: [u32; 6] = [0, 0, 0, 0, 0, 1];
+const INVALID_VALUE: [u32; 7] = [1, 0, 0, 0, 0, 0, 0];
+const NEGATIVE_COUNTER: [u32; 7] = [0, 1, 0, 0, 0, 0, 0];
+const TIMESTAMP: [u32; 7] = [0, 0, 1, 0, 0, 0, 0];
+const METADATA: [u32; 7] = [0, 0, 0, 1, 0, 0, 0];
+const KIND: [u32; 7] = [0, 0, 0, 0, 1, 0, 0];
+const HISTOGRAM: [u32; 7] = [0, 0, 0, 0, 0, 1, 0];
 
 #[test]
 fn exporters_of_opentelemetry_are_understood() {
@@ -723,7 +724,7 @@ fn exporters_of_opentelemetry_are_understood() {
         let export = accepted(decoder(&body, &tenant(), run(), 7));
         let is_js = exporter.starts_with("js");
         let is_delta = exporter.contains("delta");
-        assert_eq!(counts(export.drops()), [0, 0, 0, 0, 0, 0], "{exporter}");
+        assert_eq!(counts(export.drops()), [0, 0, 0, 0, 0, 0, 0], "{exporter}");
         assert_eq!(
             export.attributes_omitted(),
             exporter.starts_with("python").into()
@@ -1220,17 +1221,38 @@ fn explicit_histogram_edges_drop_only_bad_points() {
 }
 
 #[test]
+fn quoted_json_numbers_reuse_the_key_buffer() {
+    let who = tenant();
+    let measure = |value: &str| {
+        let points = vec![format!(r#"{{"timeUnixNano":5000000,"asInt":{value}}}"#); 128].join(",");
+        let body = r#"{"resourceMetrics":[{"scopeMetrics":[{"metrics":[{"name":"g","gauge":{"dataPoints":[POINTS]}}]}]}]}"#.replace("POINTS", &points);
+        let before = alloc::allocations();
+        let export = accepted(decode_json(body.as_bytes(), &who, run(), 7));
+        let calls = alloc::allocations() - before;
+        assert_eq!(export.point_count(), 128);
+        assert_eq!(export.rejected_data_points(), 0);
+        calls
+    };
+    let plain = measure("123");
+    assert_eq!(measure(r#""123""#), plain);
+    assert_eq!(measure(r#""1\u00323""#), plain);
+}
+
+#[test]
 fn explicit_histogram_budgets_are_cumulative_and_keep_siblings() {
     let bounds: Vec<_> = (0..15).map(|index| index as f64).collect();
-    let counts = vec![0; 16];
-    let point = explicit_point(&bounds, &counts, 0, Some(0.0), &[]);
+    let point = explicit_point(&bounds, &[0; 16], 0, Some(0.0), &[]);
     let points = vec![point; (MAX_EXPANDED_SAMPLES as usize / 18) + 2];
     let export = accepted(decode_json(
         js(&request(vec![resource_metrics(
             &[],
             vec![
                 explicit("wide", 1, points),
-                gauge("sibling", vec![number(Signed(1), &[])]),
+                sum("unsupported", 0, true, vec![number(Signed(1), &[])]),
+                gauge(
+                    "sibling",
+                    vec![number(Signed(1), &[]); (MAX_EXPANDED_SAMPLES % 18 + 1) as usize],
+                ),
             ],
         )]))
         .as_bytes(),
@@ -1238,8 +1260,26 @@ fn explicit_histogram_budgets_are_cumulative_and_keep_siblings() {
         run(),
         7,
     ));
-    assert!(export.drops().histogram > 0);
-    assert!(rows(&export).iter().any(|row| row.name == "sibling"));
+    // The unsupported shape consumes an input point but none of the remaining output slots.
+    assert_eq!(counts(export.drops()), [0, 0, 0, 0, 1, 2, 1]);
+    assert_eq!(
+        counts(export.scope_drops(0).unwrap()),
+        counts(export.drops())
+    );
+    assert_eq!(export.rejected_data_points(), 4);
+    assert!(
+        export
+            .json_response()
+            .unwrap()
+            .contains("kind=1, histogram=2, budget=1")
+    );
+    assert_eq!(
+        rows(&export)
+            .iter()
+            .filter(|row| row.name == "sibling")
+            .count(),
+        (MAX_EXPANDED_SAMPLES % 18) as usize
+    );
 }
 
 #[test]
@@ -1463,7 +1503,7 @@ fn bad_points_are_dropped_and_counted_one_by_one() {
         (7, 4)
     );
     assert_eq!(export.invalid_value_dropped(), 3);
-    assert_eq!(counts(export.drops()), [2, 1, 0, 0, 1, 0]);
+    assert_eq!(counts(export.drops()), [2, 1, 0, 0, 1, 0, 0]);
     // What was lost belongs to the scope that lost it.
     assert_eq!(export.scope_count(), 2);
     let scope = |index| {
@@ -1474,8 +1514,8 @@ fn bad_points_are_dropped_and_counted_one_by_one() {
             drops,
         )
     };
-    assert_eq!(scope(0), ("tenant/app/a", 16, [2, 1, 0, 0, 1, 0]));
-    assert_eq!(scope(1), ("tenant/app/b", 0, [0; 6]));
+    assert_eq!(scope(0), ("tenant/app/a", 16, [2, 1, 0, 0, 1, 0, 0]));
+    assert_eq!(scope(1), ("tenant/app/b", 0, [0; 7]));
     assert!(export.scope(2).is_none());
 
     let message = "invalid_value=2, negative_counter=1, kind=1";

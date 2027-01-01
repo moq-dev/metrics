@@ -35,7 +35,7 @@ pub(crate) fn core_error(error: CoreError) -> OtlpError {
 
 /// Why one data point is dropped while the others go on.
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
-pub(crate) enum Reason { InvalidValue, NegativeCounter, Timestamp, Metadata, Kind, Histogram, Budget }
+pub(crate) enum Reason { InvalidValue, NegativeCounter, Timestamp, Metadata, Kind, Histogram, HistogramBudget, Budget }
 
 /// What ends the work on one data point.
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
@@ -62,11 +62,13 @@ pub struct Drops {
     pub kind: u32,
     /// An exponential histogram that is inconsistent, or an explicit expansion that exceeds its budget.
     pub histogram: u32,
+    /// A single output sample beyond the shared expansion budget.
+    pub budget: u32,
 }
 
 impl Drops {
     pub(crate) fn none() -> Drops {
-        Drops { invalid_value: 0, negative_counter: 0, timestamp: 0, metadata: 0, kind: 0, histogram: 0 }
+        Drops { invalid_value: 0, negative_counter: 0, timestamp: 0, metadata: 0, kind: 0, histogram: 0, budget: 0 }
     }
 
     pub(crate) fn add(&mut self, reason: Reason, count: u32) {
@@ -76,14 +78,14 @@ impl Drops {
             Reason::Timestamp => self.timestamp = self.timestamp.saturating_add(count),
             Reason::Metadata => self.metadata = self.metadata.saturating_add(count),
             Reason::Kind => self.kind = self.kind.saturating_add(count),
-            Reason::Histogram => self.histogram = self.histogram.saturating_add(count),
-            Reason::Budget => self.histogram = self.histogram.saturating_add(count),
+            Reason::Histogram | Reason::HistogramBudget => self.histogram = self.histogram.saturating_add(count),
+            Reason::Budget => self.budget = self.budget.saturating_add(count),
         }
     }
 
     pub fn total(&self) -> u64 {
         let mut total = 0u64;
-        for count in [self.invalid_value, self.negative_counter, self.timestamp, self.metadata, self.kind, self.histogram] {
+        for count in [self.invalid_value, self.negative_counter, self.timestamp, self.metadata, self.kind, self.histogram, self.budget] {
             total = total.saturating_add(count as u64);
         }
         total

@@ -236,6 +236,8 @@ fn classic_quantile_accepts_inf_spellings_and_marks_zero_rank_empty_bucket() {
         ("spelled_bucket", "", "1", 0.0),
         ("spelled_bucket", "", "2", 1.0),
         ("spelled_bucket", "", "+inf", 1.0),
+        ("spelled_bucket", "long", "1", 1.0),
+        ("spelled_bucket", "long", "+iNfiNiTy", 1.0),
     ]);
     let out = Access::root()
         .instant(
@@ -245,7 +247,59 @@ fn classic_quantile_accepts_inf_spellings_and_marks_zero_rank_empty_bucket() {
             1,
         )
         .unwrap();
-    assert_eq!(out.len(), 1);
+    assert_eq!(out.len(), 2);
+}
+
+#[test]
+fn positive_quantile_underflow_is_reported() {
+    let tiny = f64::from_bits(1);
+    let input = classic_input(&[
+        ("tiny_bucket", "positive", "1", 0.0),
+        ("tiny_bucket", "positive", "2", tiny),
+        ("tiny_bucket", "positive", "+INF", tiny),
+        ("tiny_bucket", "zero", "0", 0.0),
+        ("tiny_bucket", "zero", "2", tiny),
+        ("tiny_bucket", "zero", "+INF", tiny),
+    ]);
+    let out = Access::root()
+        .instant(
+            &parse("histogram_quantile(0.5, tiny_bucket)").unwrap(),
+            &input,
+            0,
+            1,
+        )
+        .unwrap();
+    assert_eq!(out.len(), 0);
+    assert_ne!(out.flags() & 2, 0);
+}
+
+#[test]
+fn classic_quantile_fits_a_full_hour_of_routes() {
+    // Fill the 1,024 series slots. Charging 64 comparisons per bucket
+    // consumes nearly all MAX_WORK before scanning any of the labels.
+    let mut input = Input::new();
+    for route in 0..64 {
+        for bucket in (1..=16).rev() {
+            let mut item = series("tenant/a", false, "latency_bucket", 0).unwrap();
+            let upper = if bucket == 16 {
+                "inf".to_string()
+            } else {
+                bucket.to_string()
+            };
+            item.label("le", &upper).unwrap();
+            item.label("route", &format!("/{route:02}")).unwrap();
+            item.gauge(0, f64::from(bucket).to_bits()).unwrap();
+            input.add(item).unwrap();
+        }
+    }
+    let query = parse("histogram_quantile(0.5, latency_bucket)").unwrap();
+    let out = Access::root()
+        .range(&query, &input, 0, 3_600_000, 15_000, 3_600_001)
+        .unwrap();
+    assert_eq!(out.len(), 64 * 241);
+    for at in 0..out.len() {
+        assert_eq!(out.number(at), Some(8f64.to_bits()));
+    }
 }
 
 #[test]

@@ -67,11 +67,18 @@ pub enum HaAction { Emit, Suppress, Promoted, Yielded }
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub enum HaError { Invalid, Allocation, Overflow }
 
+#[derive(Copy, Clone, Drop)]
+struct Heartbeat {
+    // Order packets on the peer clock, but never cover local alerts past receipt.
+    sent_at: u64,
+    covered_at: u64,
+}
+
 #[derive(Drop)]
 pub struct HaState {
     mode: AlertHaMode,
     heartbeat_timeout_ms: u64,
-    last_primary_heartbeat: Option<u64>,
+    last_primary_heartbeat: Option<Heartbeat>,
     last_tick_ms: Option<u64>,
     started_at: Option<u64>,
     active: bool,
@@ -109,7 +116,7 @@ impl HaState {
 
     pub fn active(&self) -> bool { self.active }
     pub fn heartbeat_timeout_ms(&self) -> u64 { self.heartbeat_timeout_ms }
-    pub fn last_primary_heartbeat(&self) -> Option<u64> { self.last_primary_heartbeat }
+    pub fn last_primary_heartbeat(&self) -> Option<u64> { self.last_primary_heartbeat.map(|last| last.covered_at) }
     pub fn mode(&self) -> &AlertHaMode { &self.mode }
     pub fn mode_tag(&self) -> u8 {
         match self.mode {
@@ -126,7 +133,7 @@ impl HaState {
             AlertHaMode::Standalone | AlertHaMode::Primary { .. } => { self.active = true; HaAction::Emit }
             AlertHaMode::Standby { .. } => {
                 if self.started_at.is_none() { self.started_at = Some(now_ms); }
-                let timed_out = match self.last_primary_heartbeat {
+                let timed_out = match self.last_primary_heartbeat() {
                     None => now_ms.saturating_sub(self.started_at.unwrap_or(now_ms)) >= self.heartbeat_timeout_ms,
                     Some(last) => now_ms.saturating_sub(last) >= self.heartbeat_timeout_ms,
                 };
@@ -148,20 +155,18 @@ impl HaState {
         if matches!(self.mode, AlertHaMode::Standalone | AlertHaMode::Primary { .. }) {
             return HaAction::Emit;
         }
-        if let Some(last) = self.last_primary_heartbeat {
-            if at_ms < last { return if self.active { HaAction::Emit } else { HaAction::Suppress }; }
+        // The host ticks at receipt before acting on the resulting ownership.
+        // Reject extreme skew and never mark later local firings as covered.
+        let Some(now_ms) = self.last_tick_ms else { return HaAction::Suppress; };
+        if self.last_primary_heartbeat.is_some_and(|last| at_ms <= last.sent_at || now_ms < last.covered_at)
+            || now_ms.saturating_sub(at_ms) >= self.heartbeat_timeout_ms
+            || at_ms.saturating_sub(now_ms) >= self.heartbeat_timeout_ms {
+            return if self.active { HaAction::Emit } else { HaAction::Suppress };
         }
-        if let Some(now_ms) = self.last_tick_ms {
-            if now_ms.saturating_sub(at_ms) >= self.heartbeat_timeout_ms {
-                return if self.active { HaAction::Emit } else { HaAction::Suppress };
-            }
-        }
-        self.last_primary_heartbeat = Some(at_ms);
-        if matches!(self.mode, AlertHaMode::Standby { .. }) {
-            let was_active = self.active;
-            self.active = false;
-            if was_active { HaAction::Yielded } else { HaAction::Suppress }
-        } else { HaAction::Emit }
+        self.last_primary_heartbeat = Some(Heartbeat { sent_at: at_ms, covered_at: at_ms.min(now_ms) });
+        let was_active = self.active;
+        self.active = false;
+        if was_active { HaAction::Yielded } else { HaAction::Suppress }
     }
 }
 

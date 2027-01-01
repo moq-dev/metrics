@@ -17,7 +17,7 @@ Decided 2027-01-01 (maintainer, `/quest-plan`):
   - Wire active/standby primary-heartbeat exchange and dead-man heartbeat dispatch so dual-push HA collectors fail over cleanly without double-paging non-deduping sinks (such as Discord).
 - **Outbound webhook & SMTP/MIME delivery (`rattle/metrics_server/`, `rattle/metrics_server_core/`):**
   - Reuse the bounded outbound TLS client seam and pre-Landlock endpoint/port allowlisting established in [Store and read blocks in S3-compatible Tier 3 object storage with replica prefix isolation](/quest/m3/server-tier3-s3.md), granting Landlock TCP connect rights strictly to configured alert/SMTP/HA-peer ports and confining connect syscalls in `specs/Allows.antt`.
-  - Deliver structured alert payloads from `metrics_alert` to Discord, PagerDuty/incident.io, templated JSON webhooks, and SMTP/TLS—implementing RFC 5322/2047 MIME email framing strictly at this server transport edge (matching the cleanup in `m3/adapters-promql-and-alert-cleanup.md`).
+  - Deliver structured alert payloads from `metrics_alert` to Discord, PagerDuty/incident.io, templated JSON webhooks, and SMTP/TLS—implementing RFC 5322/2047 MIME email framing strictly at this server transport edge.
 - **Deterministic `alert-test` CLI (`rattle/metrics_server/src/main.rt`):**
   - Add `moq-metrics alert-test` evaluating rule configs deterministically against fixture series with a simulated clock via `metrics_alert` + `metrics_promql` (and canonical `metrics_query`), requiring zero network access.
 - **Verification:**
@@ -27,7 +27,6 @@ Decided 2027-01-01 (maintainer, `/quest-plan`):
 
 ## Required
 
-- [Strip email wire framing from metrics_alert, fix HA double-page, and fix OTLP/PRW2/PromQL regressions](/quest/m3/adapters-promql-and-alert-cleanup.md) - settles `metrics_alert`'s HA single-delivery fix and structured email payload API
 - [Store and read blocks in S3-compatible Tier 3 object storage with replica prefix isolation](/quest/m3/server-tier3-s3.md) - establishes the outbound TLS client seam and Landlock TCP egress confinement reused by webhook/SMTP delivery
 - [Mount PromQL HTTP read and metadata endpoints on moq-metrics](/quest/m4/server-promql-http.md) - provides the shared native `metrics_server` store-backed PromQL evaluator reused by PromQL alert rules
 

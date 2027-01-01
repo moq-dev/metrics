@@ -6,7 +6,7 @@
 
 use metrics_core::{DataQuality, Grant, HashSeed, PrincipalRole, SeededState};
 use metrics_query::QueryError;
-use metrics_store::{CompactConfig, Envelope, FrameSource, RangeFrame, StoreConfig, StoreError, StreamId};
+use metrics_store::{CompactConfig, Envelope, FrameSource, RangeFrame, StoreConfig, StoreError};
 use metrics_wire::{Batch, Labels, WireError};
 use crate::answer::answer;
 use crate::clock::{Clock, Reading, Verdict};
@@ -58,7 +58,14 @@ pub struct Engine {
     store: metrics_store::Engine,
     compact: CompactConfig,
     clock: Clock,
+    /// Only believed readings in this process affect retention. A future checkpoint
+    /// must protect previous ingests without making today's raw samples unreadable.
+    horizon_ms: u64,
     gate: Gate,
+    frozen: bool,
+    candidate: Clock,
+    latest: Reading,
+    readings: u8,
     seeds: SeededState,
     started_ms: u64,
     /// The batches of the server's own metrics.
@@ -96,8 +103,9 @@ impl Engine {
         let seed = HashSeed::new(key0, key1).ok_or(ConfigError::DegenerateSeed)?;
         let store: StoreConfig = config.store;
         let store = metrics_store::Engine::new(store, key0, key1, now.wall_ms).map_err(|error| if error == StoreError::Allocation { ConfigError::Allocation } else { ConfigError::InvalidLimits })?;
+        let clock = Clock::new(now, config.max_clock_step_ms, config.max_clock_drift_ms);
         Ok(Engine {
-            store, compact: config.compact, clock: Clock::new(now, config.max_clock_step_ms, config.max_clock_drift_ms), gate: Gate::Open, seeds: SeededState::new(seed),
+            store, compact: config.compact, clock, horizon_ms: now.wall_ms, frozen: false, candidate: clock, latest: now, readings: 0, gate: Gate::Open, seeds: SeededState::new(seed),
             started_ms: now.wall_ms, own_batches: 0,
             totals: Totals { samples: 0, batches: 0, refused: 0, queries: 0, failed_queries: 0, clock_jumps: 0, flushes: 0, compactions: 0 },
         })
@@ -117,16 +125,52 @@ impl Engine {
         ensures { result ≡ true → self.now.gate ≡ types.engine-Gate.Open }
     { matches!(self.gate, Gate::Open) && !self.store.is_halted() }
 
+    /// Only a fresh start can restore destructive retention after an unconfirmed jump.
+    pub fn retention_frozen(&self) -> bool { self.frozen }
+
+    pub fn retention_time(&self) -> Option<u64>
+        ensures { (ms : _) → result ≡ Some ms → (self.now.frozen ≡ false) × (self.now.gate ≡ types.engine-Gate.Open) }
+    { if self.is_open() && !self.frozen { Some(self.horizon_ms) } else { None } }
+
+    /// Two independent intervals require three distinct readings. Compare with both the first and the
+    /// previous offset, so that alternating steps or slow drift can't masquerade as a stable correction.
+    fn sample(&mut self, now: Reading)
+        ensures { (self.new.gate ≡ self.old.gate) × (self.new.frozen ≡ self.old.frozen) }
+    {
+        let mut previous = self.clock;
+        previous.believe(self.latest);
+        if !self.clock.bounded(now) { self.readings = 0; }
+        else if self.readings != 0 && now.boot_ms > self.latest.boot_ms && matches!(previous.judge(now), Verdict::Steady)
+            && !matches!(self.candidate.judge(now), Verdict::Unconfirmed) {
+            self.readings = self.readings.saturating_add(1);
+        } else {
+            self.candidate = self.clock;
+            self.candidate.believe(now);
+            self.readings = 1;
+        }
+        self.latest = now;
+    }
+
     /// Looks at the clock. Call it often, since a step that is longer than `max_clock_step_ms` counts as a jump. While the
     /// gate isn't open, only `resume` believes a time.
     pub fn observe(&mut self, now: Reading) -> Gate
+        ensures sticky { self.old.frozen ≡ true → self.new.frozen ≡ true }
         ensures stays { ¬ (self.old.gate ≡ types.engine-Gate.Open) → ¬ (self.new.gate ≡ types.engine-Gate.Open) }
     {
         let verdict = self.clock.judge(now);
+        if matches!(verdict, Verdict::Unconfirmed) {
+            self.frozen = true;
+            self.sample(now);
+        } else { self.readings = 0; }
         let was_open = matches!(self.gate, Gate::Open);
         self.gate = match verdict {
             Verdict::Steady => {
-                if was_open { self.clock.believe(now); self.store.advance_clock(now.wall_ms); Gate::Open }
+                if was_open {
+                    self.clock.believe(now);
+                    self.horizon_ms = self.horizon_ms.max(now.wall_ms);
+                    self.store.advance_clock(now.wall_ms);
+                    Gate::Open
+                }
                 // It came back, or it was a jump that isn't flushed yet.
                 else { Gate::Flushing }
             }
@@ -146,12 +190,21 @@ impl Engine {
     /// Opens the gate again, once everything that was taken before the jump is stored. Until then it says `Backpressure`,
     /// and leaves a flush for the host to store. A time that isn't confirmed is `ClockJump`.
     pub fn resume(&mut self, now: Reading) -> Result<(), Refusal>
-        ensures { result ≡ Ok tt → specs.Agrees self.old.clock now }
+        ensures { result ≡ Ok tt → (specs.Agrees self.old.clock now ⊎ ((self.new.frozen ≡ true) × (3 ≤ self.old.readings) × specs.Agrees self.old.candidate now)) }
+        ensures sticky { self.old.frozen ≡ true → self.new.frozen ≡ true }
     {
-        if matches!(self.clock.judge(now), Verdict::Unconfirmed) { self.gate = Gate::Unconfirmed; return Err(Refusal::ClockJump); }
+        if matches!(self.clock.judge(now), Verdict::Unconfirmed) {
+            self.frozen = true;
+            self.gate = Gate::Unconfirmed;
+            if self.readings < 3 || self.latest != now || !self.clock.bounded(now) || matches!(self.candidate.judge(now), Verdict::Unconfirmed) {
+                return Err(Refusal::ClockJump);
+            }
+        }
         if self.store.seal(self.clock.last().wall_ms).map_err(refusal)? { return Err(Refusal::Backpressure); }
         self.store.advance_clock(now.wall_ms);
+        self.horizon_ms = self.horizon_ms.max(now.wall_ms);
         self.clock.believe(now);
+        self.readings = 0;
         self.gate = Gate::Open;
         Ok(())
     }
@@ -181,19 +234,20 @@ impl Engine {
         Ok(())
     }
 
-    /// Starts to read what a question needs. The host then goes through the steps of a reader of the store.
-    pub fn open(&mut self, question: &Question, plan: metrics_query::AuthorizedPlan) -> Result<StreamId, QueryError> {
+    /// Cut a snapshot before listing. The host pins its files until this reader is dropped.
+    pub fn open<'a>(&mut self, question: &'a Question) -> Result<metrics_store::engine::RangeReader<'a>, QueryError> {
+        if !self.is_open() { return Err(QueryError::Invalid); }
         let range = question.range().ok_or(QueryError::Invalid)?;
-        self.store.open_query(plan, range, self.compact, self.now_ms())
+        self.store.range_reader(&question.plan, range, self.compact, self.horizon_ms)
     }
 
     pub fn answer(&self, question: &Question, frame: RangeFrame) -> Result<String, QueryError> { answer(question, frame, &self.seeds) }
     pub fn seeds(&self) -> SeededState { self.seeds }
 
     /// The server's own state as an envelope of one batch below `.self`, which goes the way of all others.
-    pub fn own_metrics(&mut self) -> Result<Envelope, StoreError> {
+    pub fn own_metrics(&mut self, detached_readers: u64) -> Result<Envelope, StoreError> {
         self.own_batches = self.own_batches.saturating_add(1);
-        crate::health::own_metrics(self, self.own_batches)
+        crate::health::own_metrics(self, self.own_batches, detached_readers)
     }
 
     /// Whether what the ring says of itself is worth a look.

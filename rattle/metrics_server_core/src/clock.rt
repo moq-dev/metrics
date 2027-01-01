@@ -47,10 +47,18 @@ impl Clock {
         ensures steady { result ≡ types.clock-Verdict.Steady → specs.Agrees self.now now }
     {
         let passed = now.boot_ms.saturating_sub(self.last.boot_ms);
-        let expected = self.last.wall_ms.saturating_add(passed);
+        let Some(expected) = self.last.wall_ms.checked_add(passed) else { return Verdict::Unconfirmed; };
         if now.wall_ms.abs_diff(expected) > self.max_drift_ms { return Verdict::Unconfirmed; }
         if passed > self.max_step_ms || now.wall_ms > self.last.wall_ms.saturating_add(self.max_step_ms) { return Verdict::Confirmed; }
         Verdict::Steady
+    }
+
+    /// A correction must fit within one ordinary step, in either direction. The configured step is
+    /// strictly shorter than the live window less a flush interval.
+    pub fn bounded(&self, now: Reading) -> bool {
+        let Some(passed) = now.boot_ms.checked_sub(self.last.boot_ms) else { return false; };
+        let Some(expected) = self.last.wall_ms.checked_add(passed) else { return false; };
+        now.wall_ms.abs_diff(expected) <= self.max_step_ms
     }
 
     pub fn believe(&mut self, now: Reading)

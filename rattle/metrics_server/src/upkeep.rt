@@ -46,9 +46,9 @@ pub fn keep(shared: &Shared, certificates: &Directory, auth: &str, mut known: Ve
             Ok(new) => {
                 if new != gate {
                     tell(&[match new {
-                        Gate::Open => "the clock is right again, and all from before it is stored",
+                        Gate::Open => "service resumed after storing all pending samples",
                         Gate::Flushing => "the clock jumped, and what was taken before has to be stored first",
-                        Gate::Unconfirmed => "the time of day jumped and nothing confirms it, so nobody is served",
+                        Gate::Unconfirmed => "unconfirmed clock jump: service paused, retention frozen until restart",
                     }]);
                     gate = new;
                 }
@@ -58,16 +58,23 @@ pub fn keep(shared: &Shared, certificates: &Directory, auth: &str, mut known: Ve
         if ticks % TICKS_OF_AUTH == 0 {
             // A file that can't be read changes nothing, so half of one doesn't lock everyone out.
             match read_auth(certificates, auth) {
-                Ok((table, bytes)) => {
-                    if bytes != known { shared.replace_auth(table); known = bytes; tell(&["read ", auth, " again"]); }
+                Ok((mut table, bytes)) => {
+                    if bytes != known {
+                        let mut current = shared.auth.lock();
+                        std::mem::swap(&mut current.0, &mut table);
+                        current.1 = current.1.wrapping_add(1);
+                        current.unlock();
+                        known = bytes;
+                        tell(&["read ", auth, " again"]);
+                    }
                     is_auth_broken = false;
                 }
                 Err(errno) => if !is_auth_broken { is_auth_broken = true; tell(&["can't use ", auth, ", so what it said before counts: ", Fault::Disk(errno).explain().as_str()]); },
             }
-            let held = shared.store.look();
-            let said = if held.error.as_str() == told.as_str() { None } else { Some(crate::disk::join(&[held.error.as_str()])) };
-            drop(held);
-            if let Some(Ok(said)) = said { tell(&[said.as_str()]); told = said; }
+            if let Some(error) = shared.store.health().1 {
+                let said = error.explain();
+                if said != told { tell(&[said.as_str()]); told = said; }
+            }
         }
         if ticks % TICKS_OF_METRICS == 0 { own_metrics(shared); }
     }
@@ -78,9 +85,9 @@ pub fn keep(shared: &Shared, certificates: &Directory, auth: &str, mut known: Ve
 #[partial]
 #[unconfined]
 fn own_metrics(shared: &Shared) {
-    let mut held = shared.store.hold();
-    let envelope = held.engine.own_metrics();
-    drop(held);
+    let mut held = shared.store.take();
+    let envelope = held.engine.own_metrics(shared.store.health().0.detached_readers);
+    shared.store.give(held);
     match envelope {
         Ok(envelope) => match shared.store.push(&envelope, metrics_server_core::health::FIGURES as u64) {
             Ok(()) | Err(Refusal::ClockJump) => {}

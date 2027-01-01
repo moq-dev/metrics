@@ -1,7 +1,7 @@
-//! `moq-metrics`, a collector in Rattle alone but for TLS and zstd.
+//! `moq-metrics`, a collector in Rattle except for TLS, zstd and the Landlock version probe.
 //!
 //! `main` opens all that it needs, gives up the right to more, brings the store back, and only then lets anybody in. Its
-//! threads are one per worker, one for the clock and what depends on it, and one for compaction. They live in one scope, and
+//! threads include socket workers, query readers, upkeep and compaction. They live in one scope, and
 //! what they took is stored after the last of them is gone.
 #![targets("x86_64-linux")]
 #![never_panics]
@@ -11,6 +11,7 @@ mod confine;
 mod disk;
 mod fault;
 mod foreign;
+mod jobs;
 mod net;
 mod serve;
 mod soak;
@@ -144,7 +145,7 @@ fn sessions(workers: u32) -> Result<usize, Refused> {
 fn prepare(config: &ServerConfig) -> Result<(Shared, Directory, Vec<u8>, Vec<Descriptor>, u16), Refused> {
     let Open { data, certificates, listeners, port, bell } = open(config)?;
     let words = sys::random().map_err(|errno| refused("no random bytes: ", errno))?;
-    confine::confine(&data, &certificates).map_err(|errno| refused("can't give up its rights, for which this needs Linux 6.12 with Landlock: ", errno))?;
+    confine::confine(&data, &certificates, config.allow_unconfined_net).map_err(|errno| refused("can't confine the server (requires Landlock ABI 4 on Linux 6.7+ or explicit --allow-unconfined-net true on ABI 1-3): ", errno))?;
     if !confine::is_confined(&data) { return Err(misused("Landlock doesn't hold")); }
     // From here on a name in either directory can't lead out of it.
     let file = |name: &str| certificates.read(name);
@@ -161,7 +162,12 @@ fn prepare(config: &ServerConfig) -> Result<(Shared, Directory, Vec<u8>, Vec<Des
         StartError::Fault(fault) => Refused { status: 1, what: "can't bring back the store: ", why: fault.explain() },
     })?;
     for listener in &listeners { net::listen(listener).map_err(|errno| refused("can't listen: ", errno))?; }
-    Ok((Shared::new(store, auth, bell), certificates, known, listeners, port))
+    let mut wakes = Vec::new();
+    for _ in &listeners {
+        let wake = Bell::new().map_err(|errno| refused("can't make an eventfd: ", errno))?;
+        if wakes.try_push(wake).is_err() { return Err(misused("out of memory")); }
+    }
+    Ok((Shared::new(store, auth, bell, wakes), certificates, known, listeners, port))
 }
 
 /// Ends the process if a thread can't go on. A server without one of them would look as if it were fine.
@@ -187,7 +193,11 @@ fn run(given: &Given) -> Result<(), Refused> {
     report(&["ready on port ", plain(port as u64).as_str(), " after ", plain(took).as_str(), " ms"]);
     let (shared, config, certificates, load) = (&shared, &config, &certificates, given.load);
     thread::scope(move |scope| {
-        while let Some(listener) = listeners.pop() { scope.spawn(move || or_give_up(shared, "a worker", serve::work(shared, listener, sessions))); }
+        for _ in 0..jobs::READERS { scope.spawn(move || or_give_up(shared, "a query reader", jobs::run(shared))); }
+        while let Some(listener) = listeners.pop() {
+            let worker = listeners.len();
+            scope.spawn(move || or_give_up(shared, "a worker", serve::work(shared, listener, sessions, worker)));
+        }
         scope.spawn(move || or_give_up(shared, "the upkeep", upkeep::keep(shared, certificates, config.auth.as_str(), known)));
         scope.spawn(move || or_give_up(shared, "compaction", upkeep::compact(shared, config.compact, config.compact_every_ms)));
         if let Some(load) = load {
@@ -196,6 +206,7 @@ fn run(given: &Given) -> Result<(), Refused> {
         }
         // An error means that nobody can tell the server to stop, so it does.
         signals.wait().ok();
+        shared.pool.stop();
         shared.bell.ring();
     });
     shared.store.finish().map_err(|fault| Refused { status: 1, what: "what was taken last is only in the log: ", why: fault.explain() })?;

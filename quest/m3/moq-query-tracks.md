@@ -18,10 +18,6 @@ Non-goals: browser SDK bindings and the Rust client SDK (`/quest/m4/rust-client-
 
 - moq-dev/moq: native Rattle port of `kixel-00-wip` link control and `Service::Moq` / `Service::MoqPush` transport in `moq-dev/moq` ([moq-dev/moq#14679](https://github.com/moq-dev/moq/issues/14679)) so `moq-metrics` has a MoQ event loop to mount `rattle/metrics_serve` onto
 
-## Required
-
-- [Fix metrics_server NTP clock-jump wedge, Landlock <6.12 fallback, lock/buffer bounds, and sleep tests](/quest/m3/server-hardening-and-landlock-compat.md) - settles `moq-metrics` non-blocking query execution, lock leveling, and aggregate response-buffer bounds before mounting `Service::Moq` query tracks
-
 ## Related
 
 - [Rattle-first emitter and query client SDK (published to Rust via snek rs materialize)](/quest/m4/rust-client-sdk.md) - consumes these timed tracks in native Rattle and generated Rust crates

@@ -23,10 +23,6 @@ Decided 2027-01-01 (maintainer, `/quest-plan`):
   - Integration-test `POST /v1/ingest` against the compiled `moq-metrics` binary over TLS: counters (`Delta` and `Cumulative`), gauges, `ExponentialHistogram`s, `EndOfSeries`, and structured `Event`s round-tripped back through `POST /v1/query`; unauthenticated >128 KiB body rejected immediately at header parse without buffering; `Content-Encoding: zstd` (varying decoded sizes below the cap) and oversized-expansion rejection; cross-tenant `403` and non-relay `moq.*` refusal; multi-worker shared-token `Delta` pushes with distinct `X-Moq-Emitter-Id` headers retrying re-chunked batches without double-counting (and missing `X-Moq-Emitter-Id` on `Delta` rejected with `400`); mixed historical/live capacity exhaustion leaving zero partial commits; and crash-after-commit retry within the retry horizon counting exactly once via `Envelope::set_request`.
   - Regenerate and publish MIR for `metrics_server_core` and `metrics_server`; pass `nix develop --command just ci` on x86-64 Linux.
 
-## Required
-
-- [Fix metrics_server NTP clock-jump wedge, Landlock <6.12 fallback, lock/buffer bounds, and sleep tests](/quest/m3/server-hardening-and-landlock-compat.md) - settles server concurrency, response-buffer bounds, and clock handling before mounting HTTP ingest routes
-
 ## Related
 
 - [Mount PRW 2.0, text import, and OTLP/HTTP ingest routes on moq-metrics](/quest/m3/ingest-adapters.md) - reuses this shared HTTP ingest foundation, per-route body caps, and durable request-digest dedup

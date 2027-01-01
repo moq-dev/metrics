@@ -29,7 +29,6 @@ Decided 2027-01-01 (maintainer, `/quest-plan`):
 ## Required
 
 - [Ranged footer and page reads for metrics_store](/quest/m3/store-ranged-block-reads.md) - settles the `MB04` ranged footer/page contract that the unified Rattle driver and Linux persistence layer must implement
-- [Fix metrics_server NTP clock-jump wedge, Landlock <6.12 fallback, lock/buffer bounds, and sleep tests](/quest/m3/server-hardening-and-landlock-compat.md) - settles `metrics_server`'s leveled locking and non-blocking store architecture before extracting its disk/store layer
 
 ## Related
 

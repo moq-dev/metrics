@@ -10,7 +10,7 @@ use metrics_core::{DataQuality, ScopeSelector, TimeRange};
 use metrics_query::QueryError;
 use crate::ask::{Ask, Judge, Verdict, Wants, of_block, of_compact, of_store};
 use crate::codec::copy_text;
-use crate::cold::{ROOT_PARTITION, partition, read_key};
+use crate::cold::{BlockCache, ROOT_PARTITION, partition, read_key};
 use crate::gather::{Gather, Gathering, MAX_ANSWER_BYTES, Name};
 use crate::source::tenant_of;
 use crate::table::Table;
@@ -178,7 +178,13 @@ impl Reader {
         self.add_index(Index::open(bytes, bytes.len() as u64).map_err(of_block)?)
     }
 
-    pub(crate) fn add_index(&mut self, index: Index) -> Result<(), QueryError> {
+    pub(crate) fn add_cached(&mut self, cache: &mut BlockCache) -> Result<(), QueryError> {
+        let key = self.wants_block().ok_or(QueryError::Invalid)?;
+        let (_, index) = cache.block(key).ok_or(QueryError::Invalid)?;
+        self.add_index(index.copy().map_err(of_block)?)
+    }
+
+    fn add_index(&mut self, index: Index) -> Result<(), QueryError> {
         let Some(listed) = self.listed.get_mut(self.next_listed) else { return Err(QueryError::Invalid); };
         if index.resolution() != listed.resolution || index.time_range() != (listed.start_ms, listed.end_ms) { return Err(QueryError::Invalid); }
         listed.is_here = true;
@@ -291,6 +297,13 @@ impl Reader {
             self.gather.mark(judge.text(header.key.scope)?, quality)?;
         }
         Ok(())
+    }
+
+    /// The keys from the snapshot listing that the host must protect during planning.
+    pub(crate) fn listed(&self) -> Result<Vec<BlockHash>, QueryError> {
+        let mut out = Vec::new();
+        for block in &self.listed { out.try_push(block.hash).map_err(|_| QueryError::Allocation)?; }
+        Ok(out)
     }
 
     /// The stored blocks that pages are still wanted of, each once.

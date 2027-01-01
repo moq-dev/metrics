@@ -1,0 +1,171 @@
+//! The pool owns each request from admission until its response is consumed or discarded.
+//! Only the socket worker touches the connection. A session generation prevents a late response
+//! from going to the next occupant of a descriptor or a worker slot.
+
+use metrics_core::Grant;
+use metrics_query::QueryError;
+use metrics_server_core::http::{MAX_BODY, Response};
+use metrics_server_core::text::MAX_ANSWER;
+use std::sync::{Condvar, Leveled, Mutex};
+
+use crate::fault::Fault;
+use crate::serve::Shared;
+use crate::sys::{Errno, INVALID, NO_MEMORY};
+
+/// Match the default block cache. Two readers can build maximum answers concurrently
+/// while half the budget drains. Bound queued request copies separately to one maximum answer.
+const BUDGET: usize = 256 << 20;
+const REQUESTS: usize = MAX_ANSWER / MAX_BODY;
+pub const READERS: usize = BUDGET / MAX_ANSWER / 2;
+
+#[derive(Copy, Clone, Drop)]
+pub struct Peer { pub worker: usize, pub at: usize, pub session: u64 }
+
+#[derive(Drop)]
+struct Job { peer: Peer, revision: u64, grant: Grant, body: Vec<u8> }
+
+#[derive(Drop)]
+pub struct Done { pub peer: Peer, pub charge: usize, pub response: Result<Response, QueryError> }
+
+#[derive(Drop)]
+struct Queue {
+    waiting: Vec<Job>,
+    done: Vec<Done>,
+    /// Waiting, running or waiting for delivery. Each gets space for a completion.
+    outstanding: usize,
+    running: usize,
+    /// Actual body capacities in the completion queue and on socket workers.
+    retained: usize,
+    stopped: bool,
+}
+
+pub struct Pool {
+    queue: Mutex<Queue, Leveled>,
+    changed: Condvar,
+    ghost level: { queue ≡ specs.at 0 },
+}
+
+impl Drop for Pool {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self);
+}
+
+#[total]
+fn position(done: &[Done], worker: usize) -> usize {
+    done.iter().position(|item| item.peer.worker == worker).unwrap_or(usize::MAX)
+}
+
+impl Pool {
+    pub fn new() -> Pool {
+        let queue = Queue { waiting: Vec::new(), done: Vec::new(), outstanding: 0, running: 0, retained: 0, stopped: false };
+        Pool { queue: Mutex::with_level(queue), changed: Condvar::new() }
+    }
+
+    /// Small requests may queue behind running jobs. Shed load if even a single reader
+    /// cannot start until a peer releases memory, or the request queue is full.
+    #[partial]
+    #[unconfined]
+    pub fn submit(&self, peer: Peer, revision: u64, grant: Grant, body: &[u8]) -> Result<bool, Errno> {
+        let mut bytes = Vec::new();
+        bytes.try_extend_from_copies(body).map_err(|_| NO_MEMORY)?;
+        let mut queue = self.queue.lock();
+        let room = queue.outstanding.saturating_add(1).saturating_sub(queue.done.len());
+        let result = if queue.stopped || queue.outstanding >= REQUESTS || queue.retained > BUDGET - MAX_ANSWER { Ok(false) }
+        else if queue.done.try_reserve(room).is_err() { Err(NO_MEMORY) }
+        else if queue.waiting.try_push(Job { peer, revision, grant, body: bytes }).is_err() { Err(NO_MEMORY) }
+        else { queue.outstanding = queue.outstanding.saturating_add(1); Ok(true) };
+        queue.unlock();
+        self.changed.notify_one();
+        result
+    }
+
+    #[partial]
+    #[unconfined]
+    fn next(&self) -> Option<Job> {
+        loop {
+            let mut queue = self.queue.lock();
+            let stopped = queue.stopped;
+            let held = queue.retained.saturating_add(queue.running.saturating_mul(MAX_ANSWER));
+            let job = if stopped || queue.waiting.is_empty() || held > BUDGET - MAX_ANSWER { None }
+            else {
+                queue.running = queue.running.saturating_add(1);
+                Some(queue.waiting.remove(0))
+            };
+            let changed = self.changed.listen();
+            queue.unlock();
+            if stopped || job.is_some() { return job; }
+            changed.wait();
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn stop(&self) {
+        let mut queue = self.queue.lock();
+        queue.stopped = true;
+        queue.unlock();
+        self.changed.notify_all();
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn completed(&self, worker: usize) -> Option<Done> {
+        let mut queue = self.queue.lock();
+        let at = position(queue.done.as_slice(), worker);
+        let done = if at < queue.done.len() {
+            queue.outstanding = queue.outstanding.saturating_sub(1);
+            Some(queue.done.swap_remove(at))
+        } else { None };
+        queue.unlock();
+        done
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn release(&self, charge: usize) {
+        let mut queue = self.queue.lock();
+        queue.retained = queue.retained.saturating_sub(charge);
+        queue.unlock();
+        self.changed.notify_all();
+    }
+}
+
+#[partial]
+#[unconfined]
+fn current(shared: &Shared, revision: u64) -> bool {
+    let auth = shared.auth.lock();
+    let matches = auth.1 == revision;
+    auth.unlock();
+    matches
+}
+
+#[partial]
+#[unconfined]
+pub fn run(shared: &Shared) -> Result<(), Errno> {
+    let pool = &shared.pool;
+    while let Some(Job { peer, revision, grant, body }) = pool.next() {
+        // Reload invalidates even a grant that was valid at submission. Check on both sides
+        // of the snapshot, since the writer or a disk read can stall during authorization.
+        let response = if !current(shared, revision) { Response::error(503, "credentials_changed") }
+        else { match shared.store.answer(peer.session, body.as_slice(), &grant) {
+            _ if !current(shared, revision) => Response::error(503, "credentials_changed"),
+            Ok(Some(body)) => Ok(Response::new(200, body)),
+            Ok(None) => Response::error(503, "clock_not_confirmed"),
+            Err(Fault::Query(error)) => Response::refused(error),
+            Err(fault) => { shared.store.note(fault); Response::error(503, "store_unavailable") }
+        } };
+        // Exchange the full reservation for the live allocation before admitting more work.
+        let charge = match &response { Ok(reply) => reply.body.capacity(), Err(_) => 0 };
+        let mut queue = pool.queue.lock();
+        queue.running = queue.running.saturating_sub(1);
+        queue.retained = queue.retained.saturating_add(charge);
+        let result = queue.done.try_push(Done { peer, response, charge });
+        queue.unlock();
+        pool.changed.notify_all();
+        result.map_err(|_| NO_MEMORY)?;
+        shared.wakes.get(peer.worker).ok_or(INVALID)?.signal()?;
+    }
+    Ok(())
+}

@@ -7,10 +7,11 @@ use metrics_query::QueryError;
 use crate::text::{own, read_number};
 
 /// All settings there are, for a host that also looks elsewhere than in its arguments.
-pub const SETTINGS: [&str; 29] = [
+pub const SETTINGS: [&str; 30] = [
     "listen", "data-dir", "cert-dir", "certificate", "key", "client-authority", "auth", "require-client-certificate", "durability", "ha-confirmed", "hot-ms",
     "raw-ms", "minute-ms", "hour-ms", "flush-ms", "ring-bytes", "max-series", "max-series-per-scope", "max-children-per-prefix", "max-points-per-series",
     "max-emitters", "workers", "compact-every-ms", "cache-bytes", "max-clock-step-ms", "max-clock-drift-ms", "tier3-endpoint", "tier3-bucket", "max-events-per-scope",
+    "allow-unconfined-net",
 ];
 
 /// The most connections at once, which all workers share. The foreign code of the native server has room for as many.
@@ -67,6 +68,7 @@ pub struct ServerConfig {
     pub auth: String,
     /// Whether the handshake fails without a certificate of a client.
     pub is_mtls_required: bool,
+    pub allow_unconfined_net: bool,
     pub store: StoreConfig,
     pub compact: CompactConfig,
     pub workers: u32,
@@ -105,7 +107,7 @@ impl Draft {
         Ok(Draft {
             config: ServerConfig {
                 listen: String::new(), data_dir: String::new(), cert_dir: String::new(), certificate: default("server.pem")?, key: default("server.key")?,
-                clients: default("clients.pem")?, auth: default("auth.json")?, is_mtls_required: false, store, compact: CompactConfig::new(), workers: 2,
+                clients: default("clients.pem")?, auth: default("auth.json")?, is_mtls_required: false, allow_unconfined_net: false, store, compact: CompactConfig::new(), workers: 2,
                 compact_every_ms: 60_000, cache_bytes: 256 << 20, max_clock_step_ms: 60_000, max_clock_drift_ms: 10_000,
             },
             seen: Vec::new(), mode: None, is_ha_confirmed: false,
@@ -123,6 +125,7 @@ impl Draft {
             "key" => config.key = file(value)?,
             "client-authority" => config.clients = file(value)?,
             "auth" => config.auth = file(value)?,
+            "allow-unconfined-net" => config.allow_unconfined_net = flag(value)?,
             "require-client-certificate" => config.is_mtls_required = flag(value)?,
             "durability" => self.mode = Some(match value {
                 "frame-log" => DurabilityMode::DurableFrameLog,
@@ -224,3 +227,19 @@ pub fn explain(error: ConfigError) -> &'static str {
 }
 
 pub(crate) fn of_query(error: QueryError) -> ConfigError { if error == QueryError::Allocation { ConfigError::Allocation } else { ConfigError::Malformed } }
+
+/// Linux uapi/linux/landlock.h. ABI 2 adds REFER, 3 TRUNCATE, 4 TCP, 5 IOCTL_DEV and 6 scopes.
+#[derive(Copy, Clone, Drop)]
+pub struct Landlock { pub fs: u16, pub net: u8, pub scoped: u8, pub data: u16, pub certificates: u16 }
+
+pub fn landlock(abi: u32, allow_unconfined_net: bool) -> Option<Landlock>
+    ensures tcp { (policy : _) → result ≡ Some policy → allow_unconfined_net ≡ false → policy.net ≡ 3 }
+    ensures required { result ≡ None → 4 ≤ abi → ⊥ }
+{
+    if abi == 0 || (abi < 4 && !allow_unconfined_net) { return None; }
+    let fs = match abi { 1 => 0x1fff_u16, 2 => 0x3fff, 3 | 4 => 0x7fff, _ => 0xffff };
+    let net = if abi >= 4 { 3 } else { 0 };
+    let scoped = if abi >= 6 { 3 } else { 0 };
+    // Read and list certificates. Under data also write, remove and create files, make directories and truncate.
+    Some(Landlock { fs, net, scoped, data: fs & 0x41ae, certificates: fs & 0x0c })
+}

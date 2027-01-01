@@ -73,9 +73,13 @@ The window drops what is too old, so a wrong time could cost everything in it. T
 | --- | --- | --- |
 | Both went on by the same short time | `Steady` | The window moves on |
 | Both went on by the same long time | `Confirmed` | All that was taken is flushed first, and then the window moves on |
-| Only the time of day changed | `Unconfirmed` | Nothing is taken or answered until the two agree again |
+| Only the time of day changed | `Unconfirmed` | Freeze retention, pause service and flush at the old believed time |
 
 Meanwhile a push is refused with `ClockJump` before anything of it is written, and HTTP answers 503. Each push and query looks at the clock itself, so none gets in between a wake-up and the next look.
+
+The expected wall time is the last believed wall time plus elapsed boot time. Drift is checked in both directions. After the flush, returning within the drift tolerance resumes service immediately. A new offset must be within one configured maximum step of the old offset. It takes three consecutive bounded observations, spanning two distinct forward boot-time intervals. Each interval must be steady and each observation must agree with the first within the drift tolerance. Repeated timestamps, unstable offsets or a larger step break the sequence.
+
+An unconfirmed reading permanently disables `retention_time` for this engine. Neither recovery nor a later confirmed pause re-enables compaction planning or expiration. Verify the clock before restarting to restore retention.
 
 ## The server's own metrics
 
@@ -89,7 +93,9 @@ Every 10 seconds the numbers of `/health` go into the same store as `server.*` a
 | Nothing in `src` panics, runs forever or has undefined behavior, for any settings, credentials, requests and stored data. No failed allocation aborts. | **Proven** by Rattle for the MIR of [src](src). [Allows.antt](specs/Allows.antt) allows nothing but fallible allocations, for named functions. |
 | Only a credential with `subscribe` gets to queries, only one with `push` to ingest, and only the role `system` to `/health`. | **Proven** for `authorize`. That each route asks for the right one is **tested**. |
 | A plan has only scopes of its sender's grant, and an answer with values only counts series of both. | **Proven** in [metrics_query](../metrics_query/README.md) for the plan, and in [metrics_serve](../metrics_serve/README.md) for each series that its view counts. That the store gives no event of another scope is **tested**. |
-| While the clock is in doubt nothing is admitted, and only `resume` ends that, with a time that both clocks agree on. | **Proven** for `admit`, `apply`, `observe`, `is_steady` and `resume`. That all is stored before is **tested**. |
+| While the clock is in doubt nothing is admitted, and `resume` needs agreement with the old clock or a candidate after at least three readings with retention frozen. | **Proven** for `admit`, `apply`, `observe`, `is_steady` and `resume`. That all is stored before is **tested**. |
+| Retention requires an open gate and an unfrozen clock. | **Proven** for `retention_time`. The latch stays set across `observe` and `resume`. A two-year wall step and a confirmed two-year pause are **tested** against stored blocks. |
+| Default Landlock policy always handles both TCP rights. | **Proven** for `landlock`. ABI masks and opt-in are **tested** for versions 0–7. |
 | A request never has more bytes than came, and whoever waits for the rest of one has less than 144 KiB of it. | **Proven** for `parse`. |
 | Answers are those of a plain list of all samples, over blocks and the window, for each rate, aggregate, grouping and `topk`. | **Tested** in Rust with random samples. No theorem says it. |
 | A folded group never merges with one that a peer named `__other__`. | **Tested**. |

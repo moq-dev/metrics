@@ -967,6 +967,167 @@ fn a_jump_of_the_clock_stops_everybody_until_all_is_stored() {
     assert_eq!(answer.get("quality").get("exact"), &Json::Bool(true));
 }
 
+#[test]
+fn bounded_corrections_need_three_readings_and_a_durable_cut() {
+    let query = "metrics('a', 'hits') | increase(1s) | sum";
+    for base in [NOW - 30_000, NOW + 30_000, NOW + MINUTE] {
+        let mut server = server(SETTINGS);
+        let mut old = Frame::new(1);
+        old.delta(NOW, "a", "hits", "", 5);
+        server.push(1, "", &old.encode()).unwrap();
+        // A different offset, then a duplicate reading. Neither contributes an interval.
+        for (wall, boot) in [
+            (NOW + 12_000, 10),
+            (base + 100, 100),
+            (base + 100, 100),
+            (base + 200, 200),
+        ] {
+            assert_eq!(server.observe(wall, boot), Gate::Unconfirmed);
+            assert_eq!(server.resume(wall, boot), Err(Refusal::ClockJump));
+            assert_eq!(
+                send(
+                    &mut server,
+                    "POST",
+                    "/v1/query",
+                    "root",
+                    &asked(query, NOW, Some(NOW + 1))
+                )
+                .0,
+                503
+            );
+        }
+        let now = base + 300;
+        assert_eq!(server.observe(now, 300), Gate::Unconfirmed);
+        assert_eq!(server.resume(now, 300), Err(Refusal::Backpressure));
+        assert_eq!(server.block_count(), 0);
+        assert_eq!(server.flush(), Ok(true));
+        assert_eq!(server.block_count(), 1);
+        assert_eq!(server.resume(now, 300), Ok(()));
+        let (status, report) = send(&mut server, "GET", "/health", "root", "");
+        assert_eq!(status, 200);
+        assert_eq!(
+            Json::parse(&report).get("retention_frozen"),
+            &Json::Bool(true)
+        );
+        let mut next = Frame::new(2);
+        next.delta(base, "a", "hits", "", 7);
+        server.push(1, "", &next.encode()).unwrap();
+        let answer = ask(&mut server, query, NOW.min(base), Some(NOW.max(base) + 1));
+        assert_eq!(rows(&answer)[&NOW][""], Some(5.0));
+        assert_eq!(rows(&answer)[&base][""], Some(7.0));
+        assert_eq!(server.flush(), Ok(true));
+        let pinned = server.block_count();
+        // Even a subsequent, independently advancing boot clock cannot unfreeze retention.
+        let later = 730 * 24 * HOUR;
+        assert_eq!(server.observe(base + later, later), Gate::Flushing);
+        assert_eq!(server.resume(base + later, later), Ok(()));
+        assert_eq!(server.compact("a"), Ok(0));
+        assert_eq!(server.block_count(), pinned);
+    }
+}
+
+#[test]
+fn backward_correction_keeps_history_staging_and_retention_on_ring_time() {
+    let mut server = server(SETTINGS);
+    let high = NOW + 9 * SECOND;
+    assert_eq!(server.observe(high, 9000), Gate::Open);
+    for elapsed in [0, 100, 200] {
+        let wall = high - 30 * SECOND + elapsed;
+        let boot = 9000 + elapsed;
+        assert_eq!(server.observe(wall, boot), Gate::Unconfirmed);
+        if elapsed == 200 {
+            assert_eq!(server.resume(wall, boot), Ok(()));
+        }
+    }
+    // Between the old and new hot cutoffs. The ring has passed it, so history must take it.
+    let sample = high - 905 * SECOND;
+    let mut frame = Frame::new(1);
+    frame.delta(sample, "a", "hits", "", 13);
+    server.push(1, "", &frame.encode()).unwrap();
+    assert_eq!(server.flush(), Ok(true));
+    let query = "metrics('a', 'hits') | increase(1s) | sum";
+    let answer = ask(&mut server, query, sample, Some(sample + 1));
+    assert_eq!(rows(&answer)[&sample][""], Some(13.0));
+    // A non-aligned raw range before the original cutoff must remain unavailable.
+    let expired = high - 7 * 24 * HOUR - 5 * SECOND;
+    let (status, body) = send(
+        &mut server,
+        "POST",
+        "/v1/query",
+        "root",
+        &asked(query, expired, Some(expired + SECOND)),
+    );
+    assert_eq!(status, 422, "{body}");
+    assert!(body.contains("resolution_unavailable"));
+}
+
+#[test]
+fn stable_two_year_wall_step_never_expires_a_block() {
+    let years = 730 * 24 * HOUR;
+    for confirmed in [true, false] {
+        let mut server = server(SETTINGS);
+        // Expiration always protects the newest block of each tier. Give it older
+        // blocks in separate hours that a confirmed clock must actually retire.
+        let mut seen = NOW;
+        for hour in 0..6 {
+            let at = NOW + hour * HOUR;
+            wait(&mut server, &mut seen, at);
+            let mut frame = Frame::new(hour + 1);
+            frame.delta(at, "a", "hits", "", 5);
+            server.push(1, "", &frame.encode()).unwrap();
+            assert_eq!(server.flush(), Ok(true));
+        }
+        assert_eq!(server.block_count(), 6);
+        for tick in 1..=10 {
+            let wall = seen + years + tick * 100;
+            let boot = seen - NOW + if confirmed { years } else { 0 } + tick * 100;
+            let gate = server.observe(wall, boot);
+            if confirmed {
+                if tick == 1 {
+                    assert_eq!(server.resume(wall, boot), Ok(()));
+                }
+            } else {
+                assert_eq!(gate, Gate::Unconfirmed);
+                assert_eq!(server.resume(wall, boot), Err(Refusal::ClockJump));
+            }
+            let steps = server.compact("a").unwrap();
+            if confirmed {
+                assert!(server.block_count() < 6);
+            } else {
+                assert_eq!(steps, 0);
+                assert_eq!(server.block_count(), 6);
+            }
+        }
+    }
+}
+
+#[test]
+fn landlock_masks_both_ruleset_and_path_rights() {
+    for abi in 0..=7 {
+        for opt_in in [false, true] {
+            let policy = core::landlock(abi, opt_in);
+            if abi == 0 || (abi < 4 && !opt_in) {
+                assert!(policy.is_none());
+                continue;
+            }
+            let policy = policy.unwrap();
+            let bits = match abi {
+                1 => 13,
+                2 => 14,
+                3 | 4 => 15,
+                _ => 16,
+            };
+            let mask = ((1_u32 << bits) - 1) as u16;
+            assert_eq!(policy.fs, mask);
+            assert_eq!(policy.data, mask & 0x41ae);
+            assert_eq!(policy.certificates, mask & 12);
+            assert_eq!(policy.net, if abi >= 4 { 3 } else { 0 });
+            assert_eq!(policy.scoped, if abi >= 6 { 3 } else { 0 });
+        }
+    }
+    assert_eq!(core::clock_case(u64::MAX, 0, u64::MAX, 1), 2);
+}
+
 /// Judges against a plain reading of the rule.
 #[test]
 fn only_time_that_both_clocks_have_is_believed() {

@@ -4,7 +4,7 @@
 
 Close the CI blind spot where the merge queue never compiles or tests the x86-64 Linux `moq-metrics` binary (`metrics_server`), and fix the verified mechanical guard, path-closure, and workspace-mutation bugs in `tests/crates.mjs`, `quest.toml`, and `justfile`.
 
-Non-goals: porting `metrics_server` to ARM64 (pending Rattle ARM64 native backend), or refactoring `metrics_server` runtime behavior (tracked in [Fix metrics_server NTP clock-jump wedge, Landlock <6.12 fallback, lock/buffer bounds, and sleep tests](/quest/m3/server-hardening-and-landlock-compat.md)).
+Non-goals: porting `metrics_server` to ARM64 (pending Rattle ARM64 native backend), or refactoring `metrics_server` runtime behavior.
 
 ## Plan
 

@@ -20,6 +20,10 @@ fn level(name: &'static str, value: u64) -> Figure { Figure { name, value, is_to
 /// How many samples the server has of itself.
 pub const FIGURES: usize = 20;
 
+fn reading(figure: &Figure, detached_readers: u64) -> u64 {
+    if figure.name == "readers" { figure.value.saturating_add(detached_readers) } else { figure.value }
+}
+
 fn figures(engine: &Engine) -> [Figure; FIGURES] {
     let (store, totals) = (engine.store(), engine.totals);
     let ring = store.ring();
@@ -48,20 +52,21 @@ fn figures(engine: &Engine) -> [Figure; FIGURES] {
     ]
 }
 
-pub(crate) fn own_metrics(engine: &Engine, batch_id: u64) -> Result<Envelope, StoreError> {
+pub(crate) fn own_metrics(engine: &Engine, batch_id: u64, detached_readers: u64) -> Result<Envelope, StoreError> {
     let of_wire = |error: WireError| if error == WireError::Allocation { StoreError::Allocation } else { StoreError::Invalid };
     let now_ms = engine.now_ms();
     // Each start is a run of its own, so its batches never repeat those of the last one.
     let run = RunId::new(engine.store().ring().ring_epoch()).map_err(of_wire)?;
     let mut batch = Batch::new(run, batch_id);
     for figure in &figures(engine) {
+        let value = reading(figure, detached_readers);
         let mut name = String::new();
         name.try_push_str("server.").map_err(|_| StoreError::Allocation)?;
         name.try_push_str(figure.name).map_err(|_| StoreError::Allocation)?;
         let sample = if figure.is_total {
-            MetricSample::new_typed(now_ms, OWN_SCOPE, name.as_str(), Labels::empty(), SeriesKind::CumulativeCounterInt, Some(engine.started_ms().min(now_ms)), SampleValue::Counter(CounterValue::Integer(figure.value)))
+            MetricSample::new_typed(now_ms, OWN_SCOPE, name.as_str(), Labels::empty(), SeriesKind::CumulativeCounterInt, Some(engine.started_ms().min(now_ms)), SampleValue::Counter(CounterValue::Integer(value)))
         } else {
-            MetricSample::new_typed(now_ms, OWN_SCOPE, name.as_str(), Labels::empty(), SeriesKind::GaugeInt, None, SampleValue::Gauge(GaugeValue::Integer(i64::try_from(figure.value).unwrap_or(i64::MAX))))
+            MetricSample::new_typed(now_ms, OWN_SCOPE, name.as_str(), Labels::empty(), SeriesKind::GaugeInt, None, SampleValue::Gauge(GaugeValue::Integer(i64::try_from(value).unwrap_or(i64::MAX))))
         };
         batch.push_sample(sample.map_err(of_wire)?).map_err(of_wire)?;
     }
@@ -71,23 +76,42 @@ pub(crate) fn own_metrics(engine: &Engine, batch_id: u64) -> Result<Envelope, St
     envelope(OWN_EMITTER, grant, PrincipalRole::System, Labels::empty(), &batches)
 }
 
+/// A cheap copy for /health while the writer is syncing its log.
+#[derive(Copy, Clone, Drop)]
+pub struct Snapshot {
+    pub open: bool,
+    retention_frozen: bool,
+    pub detached_readers: u64,
+    pub now_ms: u64,
+    status: &'static str,
+    started_ms: u64,
+    counts: [Figure; FIGURES],
+}
+
+pub fn snapshot(engine: &Engine) -> Snapshot {
+    let status = if engine.store().is_halted() { "halted" } else { match engine.gate() { Gate::Open => "ok", Gate::Flushing => "flushing_after_clock_jump", Gate::Unconfirmed => "clock_unconfirmed" } };
+    Snapshot { open: engine.is_open(), retention_frozen: engine.retention_frozen(), detached_readers: 0, now_ms: engine.now_ms(), status, started_ms: engine.started_ms(), counts: figures(engine) }
+}
+
 /// The body of `GET /health`. `error` is the last thing that went wrong without failing a request.
-pub fn report(engine: &Engine, error: &str) -> Result<String, QueryError> {
+pub fn report(snapshot: &Snapshot, error: &str) -> Result<String, QueryError> {
     let mut out = String::new();
     push(&mut out, "{\"status\":")?;
-    let status = if engine.store().is_halted() { "halted" } else { match engine.gate() { Gate::Open => "ok", Gate::Flushing => "flushing_after_clock_jump", Gate::Unconfirmed => "clock_unconfirmed" } };
-    push_text(&mut out, status)?;
+    push_text(&mut out, snapshot.status)?;
+    push(&mut out, ",\"retention_frozen\":")?;
+    crate::text::push_bool(&mut out, snapshot.retention_frozen)?;
     push(&mut out, ",\"scope\":")?;
     push_text(&mut out, OWN_SCOPE)?;
     push(&mut out, ",\"now_ms\":")?;
-    push_number(&mut out, engine.now_ms())?;
+    push_number(&mut out, snapshot.now_ms)?;
     push(&mut out, ",\"started_ms\":")?;
-    push_number(&mut out, engine.started_ms())?;
-    for figure in &figures(engine) {
+    push_number(&mut out, snapshot.started_ms)?;
+    for figure in &snapshot.counts {
         push(&mut out, ",")?;
         push_text(&mut out, figure.name)?;
         push(&mut out, ":")?;
-        push_number(&mut out, figure.value)?;
+        let value = reading(figure, snapshot.detached_readers);
+        push_number(&mut out, value)?;
     }
     push(&mut out, ",\"last_error\":")?;
     if error.is_empty() { push(&mut out, "null")?; } else { push_text(&mut out, error)?; }

@@ -3,7 +3,9 @@
 // `soak` is the only source of samples until the relay ingest is mounted. Each of its samples is a function of a series and
 // a tick, so everything that an answer should have is computed here again, from nothing that the server says.
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { once } from "node:events";
+import { chmodSync, closeSync, constants, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { connect as connectPlain } from "node:net";
 import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
@@ -29,6 +31,8 @@ describe("moq-metrics", { concurrency: true }, () => {
 			[2, { "max-series": "0" }, /limits/],
 			[2, { "ring-bytes": "1000" }, /limits/],
 			[2, { "tier3-endpoint": "https://localhost" }, /object storage/],
+			[2, { "allow-unconfined-net": "yes" }, /no such value/],
+			[2, { "allow-unconfined-net": "true", "tier3-bucket": "archive" }, /object storage/],
 			[2, { colour: "blue" }, /isn't known/],
 			[2, { listen: "nobody.invalid:0" }, /listen/],
 			[1, { "cert-dir": join(HOME, "nowhere") }, /cert-dir/],
@@ -148,6 +152,120 @@ describe("moq-metrics", { concurrency: true }, () => {
 		const crowd = await Promise.all(Array.from({ length: 200 }, () => call(server, "GET", "/health", { token: "operator" })));
 		assert.ok(crowd.every(({ status }) => status === 200));
 		assert.equal(await slow, "");
+		await stop(server);
+	});
+
+	test("a blocked range read leaves another query and health running on one socket worker", async () => {
+		const data = fresh("data");
+		const seed = await start("soak", data, ...load(LOAD, 0));
+		await until("the sample", async () => (await health(seed)).samples > 0);
+		await stop(seed);
+		const own = fresh("certs");
+		mkdirSync(own);
+		for (const name of ["server.pem", "server.key", "clients.pem", "auth.json"]) writeFileSync(join(own, name), read(name));
+		const server = await run(["serve", "--listen", "127.0.0.1:0", "--data-dir", data, "--cert-dir", own, "--durability", "frame-log", "--workers", "1"], data);
+		// A read of this block cannot complete until we open the other end. No timing race with a fast disk.
+		const raw = join(data, "blocks/soak0/raw");
+		const file = join(raw, readdirSync(raw).find((name) => name.endsWith(".blk")));
+		renameSync(file, file + ".saved");
+		execFileSync("mkfifo", [file]);
+		const end = Date.now() + 1000;
+		const blocked = ask(server, LEVELS, end - 60_000, end);
+		const pinned = await until("a pinned reader", async () => {
+			const state = await health(server);
+			return state.readers === 1 && state;
+		});
+		// Keep the FIFO closed across the ten-second peer deadline, a sweep and a self-metrics tick.
+		const tick = await until("a self-report while the reader waits", async () => {
+			const state = await health(server);
+			return state.now_ms > pinned.now_ms + 11_000 && state.samples > pinned.samples && state;
+		});
+		const gauge = await answer(server, "metrics('.self', 'server.readers') | raw | sum | every 100ms | stale 1s", pinned.now_ms, tick.now_ms + 100);
+		assert.ok(gauge.series.some(({ points }) => points.some(([, value]) => value === 1)));
+		const other = await answer(server, LEVELS.replace("soak0", "soak1"), end - 60_000, end);
+		assert.ok(other.series.length);
+		assert.equal((await health(server)).readers, 1);
+		const unblock = () => until("the file to be open", () => {
+			try {
+				closeSync(openSync(file, constants.O_WRONLY | constants.O_NONBLOCK));
+				return true;
+			} catch (error) {
+				if (error.code !== "ENXIO") throw error;
+				return false;
+			}
+		});
+		await unblock();
+		assert.equal((await blocked).status, 503);
+		assert.equal((await health(server)).readers, 0);
+
+		// Occupy both readers across a credential change. Neither an outstanding
+		// snapshot nor a request waiting in the queue may use the revoked grant.
+		const request = () => ask(server, LEVELS, end - 60_000, undefined, { token: "reader" });
+		const active = [request(), request()];
+		await until("both readers", async () => (await health(server)).readers === 2);
+		const queued = request();
+		writeFileSync(join(own, "next"), JSON.stringify({ ...credentials, revoked: [...credentials.revoked, sha256("reader")] }));
+		renameSync(join(own, "next"), join(own, "auth.json"));
+		await until("the reload", () => server.said.includes("read auth.json again"));
+		await unblock();
+		for (const response of await Promise.all(active)) {
+			assert.equal(response.status, 503);
+			assert.equal(response.body.error, "credentials_changed");
+		}
+		// If the socket arrived after reload, the fresh lookup refuses it directly.
+		const pending = await queued;
+		assert.ok(pending.status === 403 || (pending.status === 503 && pending.body.error === "credentials_changed"));
+		assert.equal((await request()).status, 403);
+		assert.equal((await health(server)).readers, 0);
+		renameSync(file + ".saved", file);
+		const warm = await answer(server, LEVELS, end - 60_000, end);
+		assert.ok(warm.series.length);
+		// The next range needs only the cached directory and compressed pages.
+		renameSync(file, file + ".saved");
+		try {
+			writeFileSync(file, "");
+			assert.deepEqual((await answer(server, LEVELS, end - 60_000, end)).series, warm.series);
+		} finally {
+			renameSync(file + ".saved", file);
+		}
+		await stop(server);
+	});
+
+	test("slow TLS readers share a byte budget and give it back", async () => {
+		// A paused client can still drain a whole 9 MB reply into a 16 MiB Linux TCP send buffer.
+		// Keep 600 gauges visible for 2,000 steps so each reply exceeds that buffer.
+		const server = await start("soak", fresh("data"), "--workers", "1", ...load({ series: 2400, tenants: 1, every: 100 }, 0));
+		const state = await until("the gauges", async () => {
+			const state = await health(server);
+			return state.samples >= 2400 && state;
+		});
+		const start_ms = Math.ceil(state.now_ms / 100) * 100 + 100;
+		const query = "metrics('soak0/**', 'load') | raw | sum by (instance) | every 100ms | stale 5m";
+		const body = JSON.stringify({ query, start_ms, end_ms: start_ms + 200_000 });
+		const slow = async () => {
+			const socket = connect({ host: "127.0.0.1", port: server.port, ca: read("root.pem"), servername: "localhost" });
+			await once(socket, "secureConnect");
+			socket.write(`POST /v1/query HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer operator\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`);
+			const [head] = await once(socket, "data");
+			socket.pause();
+			assert.match(head.toString(), /^HTTP\/1.1 200 OK/);
+			const length = Number(/content-length: (\d+)/.exec(head)[1]);
+			assert.ok(length > 16 * 2 ** 20 && length <= 32 * 2 ** 20, String(length));
+			return socket;
+		};
+		// Each retained body has 32 MiB capacity. Four leave room for a dashboard burst.
+		const sockets = await Promise.all(Array.from({ length: 4 }, slow));
+		const small = () => ask(server, LEVELS, start_ms - 1000, start_ms);
+		const panels = await Promise.all(Array.from({ length: 8 }, small));
+		for (const panel of panels) assert.equal(panel.status, 200);
+		// With 7 * 32 MiB retained, another 64 MiB evaluation would exceed 256 MiB.
+		sockets.push(...await Promise.all(Array.from({ length: 3 }, slow)));
+		const refused = await small();
+		assert.equal(refused.status, 503);
+		assert.equal(refused.body.error, "query_busy");
+		assert.equal((await health(server)).status, "ok");
+		for (const socket of sockets) socket.destroy();
+		await until("a released reservation", async () => (await small()).status === 200);
 		await stop(server);
 	});
 
@@ -273,8 +391,9 @@ describe("moq-metrics", { concurrency: true }, () => {
 	test("two collectors of the same samples say the same, and one is enough", async () => {
 		const [one, two] = await Promise.all([start("soak", fresh("data"), ...QUICK, ...load()), start("soak", fresh("data"), "--flush-ms", "700", "--hot-ms", "120000", "--compact-every-ms", "500", ...load())]);
 		const from = Math.ceil((Date.now() + 1200) / 1000) * 1000;
-		await sleep(from + 4300 - Date.now());
 		const to = from + 4000;
+		const caughtUp = (server, end) => until("the last tick", async () => (await ticks(server, end - LOAD.every, end)).includes(end - LOAD.every));
+		await Promise.all([caughtUp(one, to), caughtUp(two, to)]);
 		const questions = [
 			"metrics('soak0/**', 'frames') | rate(1s) | sum by (region)",
 			"metrics('soak1/**', 'frames') | increase(1s) | max by (region)",
@@ -288,8 +407,8 @@ describe("moq-metrics", { concurrency: true }, () => {
 		await one.ended;
 		for (const [at, query] of questions.entries()) assert.deepEqual(facts(await answer(two, query, from, to)), facts(said[at]), query);
 		// The other one goes on without a gap.
-		await sleep(1500);
-		const later = Math.floor((Date.now() - 300) / 1000) * 1000;
+		const later = Math.max(to + 1000, Math.ceil(Date.now() / 1000) * 1000 + 1000);
+		await caughtUp(two, later);
 		assert.ok(later > to);
 		assert.equal((await ticks(two, from, later)).length, (later - from) / LOAD.every);
 		await stop(two);
@@ -298,11 +417,16 @@ describe("moq-metrics", { concurrency: true }, () => {
 	test("a process that stood still stores all of before and goes on", async () => {
 		const server = await start("soak", fresh("data"), "--max-clock-step-ms", "1500", "--max-clock-drift-ms", "200", "--hot-ms", "120000", "--flush-ms", "60000", ...load());
 		const from = Math.floor(Date.now() / 1000) * 1000;
-		await sleep(1500);
-		const known = await ticks(server, from, Date.now() + 1);
+		const known = await until("ticks before stopping", async () => {
+			const seen = await ticks(server, from, Date.now() + 1);
+			return seen.length >= 10 && seen;
+		});
 		assert.equal((await health(server)).flushes, 0);
 		server.child.kill("SIGSTOP");
-		await sleep(2500);
+		await until("the process to stop", () => /^State:\s+T/m.test(readFileSync(`/proc/${server.child.pid}/status`, "utf8")));
+		// Only the suspension itself has a duration. Both host clocks must pass the configured 1500 ms step.
+		const stopped = process.hrtime.bigint();
+		await until("a confirmed clock step", () => process.hrtime.bigint() - stopped > 1_500_000_000n);
 		server.child.kill("SIGCONT");
 		const after = await until("the clock", async () => {
 			const { status, body } = await call(server, "GET", "/health", { token: "operator" });
@@ -310,8 +434,10 @@ describe("moq-metrics", { concurrency: true }, () => {
 		});
 		assert.equal(after.clock_jumps, 1);
 		assert.ok(after.flushes >= 1, "the jump was over before all was stored");
-		await sleep(1000);
-		const back = new Set(await ticks(server, from, Date.now() + 1));
+		const back = await until("ticks after resuming", async () => {
+			const seen = new Set(await ticks(server, from, Date.now() + 1));
+			return seen.size > known.length + 5 && seen;
+		});
 		for (const at of known) assert.ok(back.has(at), `the tick at ${at} is gone`);
 		assert.ok(back.size > known.length + 5, "nothing came after the jump");
 		await stop(server);
@@ -344,9 +470,12 @@ describe("moq-metrics", { concurrency: true }, () => {
 		const many = { series: 3000, tenants: 1, every: 200 };
 		const limits = ["--max-series", "128", "--max-series-per-scope", "64", "--max-children-per-prefix", "8"];
 		const server = await start("soak", fresh("data"), ...limits, ...load(many));
-		await sleep(2500);
-		const to = Math.floor((Date.now() - 400) / 1000) * 1000;
-		const body = await answer(server, "metrics('soak0/**', 'frames') | increase(1s) | sum", to - 1000, to);
+		const first = Math.ceil(Date.now() / 1000) * 1000 + 1000;
+		await until("the counters through the first full interval", async () => {
+			const state = await health(server);
+			return state.now_ms >= first && state.samples >= many.series * (1000 / many.every + 1);
+		});
+		const body = await answer(server, "metrics('soak0/**', 'frames') | increase(1s) | sum", first, first + 1);
 		assert.equal(body.quality.exact, false);
 		assert.ok(body.quality.flags.length > 0);
 		assert.ok(body.quality.scopes.every(({ scope }) => scope === "soak0" || scope.startsWith("soak0/")), JSON.stringify(body.quality));

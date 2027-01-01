@@ -3,10 +3,8 @@
 //! Whatever two readers could take for different requests is refused, and so is all that no route here needs: other
 //! versions, bodies in chunks, lines that go on, and names or lengths that come twice.
 
-use metrics_query::{AuthorizedPlan, QueryError};
-use metrics_query::parse::parse_authorized;
+use metrics_query::QueryError;
 use crate::auth::{Action, AuthTable, Denied, Principal};
-use crate::question::{Asked, Question};
 use crate::text::{own, push, push_number, push_text, read_number};
 
 /// The most bytes of a request before its body, with the empty line, and how many headers it may have.
@@ -141,12 +139,6 @@ pub fn route<'a>(request: &Request<'_>, table: &'a AuthTable, certificate: Optio
     Ok(match route { Some(route) => Ok((route, principal)), None => Err(Response::error(501, "not_mounted")?) })
 }
 
-/// The question of what a request asks, and the plan for the store to read by. Both are of scopes that the sender may read.
-pub fn question(asked: &Asked, principal: &Principal, now_ms: u64) -> Result<(Question, AuthorizedPlan), QueryError> {
-    let question = Question::new(asked, principal.grant(), now_ms)?;
-    Ok((question, parse_authorized(asked.query.as_str(), principal.grant())?))
-}
-
 impl Response {
     pub fn new(status: u16, body: String) -> Response { Response { status, body } }
 
@@ -172,8 +164,8 @@ impl Response {
         Response::error(status, code)
     }
 
-    /// All bytes of the response.
-    pub fn write(&self, keeps: bool) -> Result<Vec<u8>, QueryError> {
+    /// Send this first, then the body in place, without a second copy of it.
+    pub fn head(&self, keeps: bool) -> Result<String, QueryError> {
         let mut head = own("HTTP/1.1 ")?;
         push_number(&mut head, self.status as u64)?;
         push(&mut head, " ")?;
@@ -184,6 +176,11 @@ impl Response {
         if self.status == 503 { push(&mut head, "\r\nretry-after: 1")?; }
         if !keeps { push(&mut head, "\r\nconnection: close")?; }
         push(&mut head, "\r\n\r\n")?;
+        Ok(head)
+    }
+
+    pub fn write(&self, keeps: bool) -> Result<Vec<u8>, QueryError> {
+        let head = self.head(keeps)?;
         let mut out = Vec::new();
         out.try_reserve_exact(head.len().saturating_add(self.body.len())).map_err(|_| QueryError::Allocation)?;
         out.try_extend_from_slice(head.as_bytes()).map_err(|_| QueryError::Allocation)?;

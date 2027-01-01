@@ -21,7 +21,7 @@ use crate::dedup::{DedupCheckpoint, Known};
 use crate::durable::DurabilityMode;
 use crate::error::StoreError;
 use crate::flush::{Flush, Sealing};
-use crate::frame::RangeFrame;
+use crate::frame::{RangeFrame, RangeMeta};
 use crate::historical::SnapshotValue;
 use crate::identity::Identities;
 use crate::history::{Import, live_anchor, stage};
@@ -197,15 +197,13 @@ impl Engine {
         result
     }
 
-    /// Accepts a time that is far ahead of the last one, once the host's clock is known to be right.
-    pub fn advance_clock(&mut self, now_ms: u64) { self.ring.advance_clock(CollectorTime::new(now_ms)); }
-
-    /// Never goes behind a time that something was stored or logged at, even if the host's clock is behind it now. What
-    /// was taken then would count as from the future, and be lost.
-    fn keep_clock(&mut self, seen_ms: u64) {
-        if seen_ms <= self.now_ms { return; }
-        self.now_ms = seen_ms;
-        self.advance_clock(seen_ms);
+    /// Keep admission and history staging on the same nondecreasing
+    /// timeline as the ring, even when the host corrects its query clock backwards.
+    pub fn advance_clock(&mut self, now_ms: u64)
+        ensures { self.old.now_ms ≤ self.new.now_ms }
+    {
+        self.now_ms = self.now_ms.max(now_ms);
+        self.ring.advance_clock(CollectorTime::new(self.now_ms));
     }
 
     fn knows(&self, envelope: &Envelope, run_id: u128, batch_id: u64) -> Known { self.dedup.knows(envelope.source.emitter_id(), run_id, batch_id) }
@@ -213,6 +211,7 @@ impl Engine {
     /// Says whether all of it can be taken. Nothing changes, so each error is a refusal that nothing is left of. The
     /// error is `Duplicate` if all of it counted before.
     pub fn admit(&self, now_ms: u64, envelope: &Envelope) -> Result<(), StoreError> {
+        let now_ms = self.now_ms.max(now_ms);
         if self.is_halted { return Err(StoreError::Ambiguous); }
         for batch in &envelope.batches { if !envelope.source.allows(batch) { return Err(StoreError::Unauthorized); } }
         if envelope.request.map_or(false, |request| self.dedup.request_known(request.0, now_ms)) { return Err(StoreError::Duplicate); }
@@ -224,7 +223,7 @@ impl Engine {
             match self.knows(envelope, batch.run_id(), batch.batch_id()) { Known::Duplicate => continue, Known::Stale => return Err(StoreError::Stale), Known::New => () }
             charge = self.ring.can_admit_next(now, &envelope.ring_source, batch, charge).map_err(of_outcome)?;
             fresh = true;
-            let import = Import { source: &envelope.source, batch, now_ms: self.now_ms.max(now_ms), window_ms: self.window_ms };
+            let import = Import { source: &envelope.source, batch, now_ms, window_ms: self.window_ms };
             if import.has_any_history() { history = history.saturating_add(bytes.len() as u64); }
         }
         if !fresh { return Err(StoreError::Duplicate); }
@@ -252,8 +251,9 @@ impl Engine {
     }
 
     fn take(&mut self, now_ms: u64, envelope: &Envelope) -> Result<(), StoreError> {
+        let now_ms = self.now_ms.max(now_ms);
         self.ring.sweep(CollectorTime::new(now_ms)).map_err(|_| StoreError::ClockJump)?;
-        self.now_ms = self.now_ms.max(now_ms);
+        self.now_ms = now_ms;
         self.readers.absorb(&mut self.ring, CollectorTime::new(self.now_ms));
         // Admission saw this snapshot. A fresh run can displace a previous run before its retry
         // appears later in the same envelope, including when the envelope is replayed from the log.
@@ -471,7 +471,7 @@ impl Engine {
     pub fn restore(&mut self, checkpoint: &[u8]) -> Result<(), StoreError> {
         if self.flushed != 0 || self.logged != 0 || self.taken.since_ms.is_some() || self.is_halted { return Err(StoreError::Invalid); }
         let (flushed, covered, sealed_ms, dedup, coverage) = self.read_checkpoint(checkpoint)?;
-        self.keep_clock(sealed_ms);
+        self.advance_clock(sealed_ms);
         self.marked_ms = self.now_ms;
         self.flushed = flushed;
         self.covered = covered;
@@ -536,7 +536,7 @@ impl Engine {
         if self.logged.checked_add(1) != Some(sequence) { return Err(StoreError::Corrupt); }
         if self.is_halted { return Err(StoreError::Ambiguous); }
         if self.pending.is_some() { return Err(StoreError::Backpressure); }
-        self.keep_clock(taken_ms);
+        self.advance_clock(taken_ms);
         let result = self.take(now_ms, &envelope);
         self.halt(result)?;
         self.taken.start(now_ms);
@@ -582,6 +582,14 @@ impl Engine {
         Ok((reader, token.cursor()))
     }
 
+    /// A one-shot reader for a host that pins its own listing until the read ends. Unlike a live stream this can be
+    /// moved to a worker, with no access to the engine after the cut. The host must exclude publication of a flush
+    /// between the cut and the listing, and prevent deletion of listed blocks until the reader goes away.
+    pub fn range_reader<'a>(&mut self, plan: &'a AuthorizedPlan, range: TimeRange, config: CompactConfig, now_ms: u64) -> Result<RangeReader<'a>, QueryError> {
+        let (reader, until) = self.read(Ask::Plan(plan), range, config, now_ms)?;
+        Ok(RangeReader { reader, plan, start_ms: range.start_ms(), until })
+    }
+
     /// Starts to read a plan over a range, up to now. `config` is the one that `Compactor` has, as it says what each tier
     /// still keeps. The host then lists, adds and supplies what the reader wants, and ends it with `take_history`, or with
     /// `cancel`. An error on the way ends it too.
@@ -601,7 +609,7 @@ impl Engine {
     pub fn follow(&mut self, plan: AuthorizedPlan, range: TimeRange, config: CompactConfig, now_ms: u64) -> Result<StreamId, QueryError> {
         let now = CollectorTime::new(now_ms);
         if range.end_ms().is_some() || self.ring.has_jumped(now) { return Err(QueryError::Invalid); }
-        self.keep_clock(now_ms);
+        self.advance_clock(now_ms);
         let (reader, sealed) = self.read(Ask::Plan(&plan), range, config, now_ms)?;
         self.readers.follow(&mut self.ring, now, plan, reader, range, sealed)
     }
@@ -634,7 +642,7 @@ impl Engine {
     /// error it can be tried again, and nothing is lost. A time that is far ahead is refused until `advance_clock`.
     pub fn poll(&mut self, id: StreamId, now_ms: u64) -> Result<Option<RangeFrame>, QueryError> {
         if self.is_halted || self.ring.has_jumped(CollectorTime::new(now_ms)) { return Err(QueryError::Invalid); }
-        self.keep_clock(now_ms);
+        self.advance_clock(now_ms);
         self.readers.poll(&mut self.ring, id, CollectorTime::new(self.now_ms), self.window_ms)
     }
 
@@ -665,5 +673,37 @@ fn live_kind(kind: BlockKind) -> Option<StreamKind> {
         BlockKind::CumulativeFloat => Some(StreamKind::CumulativeFloat),
         BlockKind::CumulativeHistogram => Some(StreamKind::CumulativeHistogram),
         _ => None,
+    }
+}
+
+/// A single snapshot, borrowing the same authorized plan for the listing, pages and evaluation.
+#[derive(Drop)]
+pub struct RangeReader<'a> { reader: Reader, plan: &'a AuthorizedPlan, start_ms: u64, until: u64 }
+
+impl<'a> RangeReader<'a> {
+    pub fn prefix(&self, at: usize) -> Option<&str> { self.reader.prefix(at) }
+    pub fn offer(&mut self, key: &str) -> Result<(), QueryError> { self.reader.offer(key) }
+    pub fn offered(&mut self) -> Result<(), QueryError> { self.reader.offered(Ask::Plan(self.plan)) }
+    /// All potential input blocks, including fallbacks if a coarser tier cannot answer.
+    pub fn listed(&self) -> Result<Vec<BlockHash>, QueryError> { self.reader.listed() }
+    pub fn wants_block(&self) -> Option<&str> { self.reader.wants_block() }
+    pub fn add_block(&mut self, block: &[u8]) -> Result<(), QueryError> { self.reader.add_block(block) }
+
+    /// Copies the wanted directory from a verified cache entry.
+    pub fn add_cached(&mut self, cache: &mut BlockCache) -> Result<(), QueryError> { self.reader.add_cached(cache) }
+
+    pub fn plan_reads(&mut self) -> Result<bool, QueryError> {
+        if !self.reader.plan(Ask::Plan(self.plan))? { return Ok(false); }
+        self.reader.read_ring(Ask::Plan(self.plan))?;
+        Ok(true)
+    }
+
+    pub fn wants_page(&self) -> Option<(&str, usize)> { self.reader.wants_page() }
+    pub fn supply(&mut self, raw: &[u8]) -> Result<(), QueryError> { self.reader.supply(Ask::Plan(self.plan), raw) }
+
+    pub fn finish(self) -> Result<RangeFrame, QueryError> {
+        let (found, resolution) = self.reader.finish()?;
+        let meta = RangeMeta { sequence: 0, resolution, handoff_ms: self.start_ms.max(found.last_ms.map_or(0, |ms| ms.saturating_add(1))), after: 0, until: self.until };
+        Ok(RangeFrame::new(meta, found.series, found.ids, found.events, found.quality))
     }
 }

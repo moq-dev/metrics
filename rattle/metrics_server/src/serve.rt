@@ -3,21 +3,23 @@
 //! A connection has at most one request in memory and one response on its way. While a response waits for its peer nothing
 //! more is read from it. Whoever is too slow is let go.
 
+use metrics_core::Grant;
 use metrics_query::QueryError;
 use metrics_server_core::auth::AuthTable;
 use metrics_server_core::health;
 use metrics_server_core::http::{self, Request, Response, Route};
-use std::sync::{Arc, Leveled, Mutex};
+use std::sync::{Leveled, Mutex};
 
-use crate::fault::Fault;
+use crate::jobs::{Peer, Pool};
 use crate::foreign;
 use crate::net::{self, Bell, Poll, Watch};
 use crate::store::Store;
-use crate::sys::{BLOCKED, Descriptor, Errno, INTERRUPTED, NO_MEMORY, micros};
+use crate::sys::{BLOCKED, Descriptor, Errno, INTERRUPTED, INVALID, NO_MEMORY, micros};
 
 const LISTENER: u64 = 0;
 const BELL: u64 = 1;
-const FIRST: u64 = 2;
+const COMPLETED: u64 = 2;
+const FIRST: u64 = 3;
 
 /// What a session of TLS takes at a time. A record has at most 16 KiB.
 const CHUNK: usize = 16 << 10;
@@ -30,7 +32,9 @@ const SECOND: u64 = 1_000_000;
 pub struct Shared {
     pub store: Store,
     /// Who may do what. Each request looks at it again, so whoever is revoked is out with the next one.
-    auth: Mutex<Arc<AuthTable>, Leveled>,
+    pub auth: Mutex<(AuthTable, u64), Leveled>,
+    pub pool: Pool,
+    pub wakes: Vec<Bell>,
     pub bell: Bell,
     ghost levels: { auth ≡ specs.at 0 },
 }
@@ -43,24 +47,29 @@ impl Drop for Shared {
 }
 
 impl Shared {
-    pub fn new(store: Store, auth: AuthTable, bell: Bell) -> Shared { Shared { store, auth: Mutex::with_level(Arc::new(auth)), bell } }
-
-    #[partial]
-    pub fn auth(&self) -> Arc<AuthTable> {
-        let auth = self.auth.lock();
-        let mine = Arc::clone(&auth);
-        auth.unlock();
-        mine
-    }
-
-    #[partial]
-    pub fn replace_auth(&self, table: AuthTable) {
-        let mut new = Arc::new(table);
-        let mut auth = self.auth.lock();
-        std::mem::swap(&mut *auth, &mut new);
-        auth.unlock();
+    pub fn new(store: Store, auth: AuthTable, bell: Bell, wakes: Vec<Bell>) -> Shared {
+        Shared { store, auth: Mutex::with_level((auth, 0)), pool: Pool::new(), wakes, bell }
     }
 }
+
+#[derive(Drop)]
+enum Action { Reply(Response), Health, Query(Grant) }
+
+/// Copy only the grant. No reference to a credential escapes the lock.
+#[total]
+fn authorize(auth: &AuthTable, request: &Request<'_>, certificate: Option<&[u8; 32]>) -> Result<Action, QueryError> {
+    let (route, principal) = match http::route(request, auth, certificate)? { Ok(found) => found, Err(response) => return Ok(Action::Reply(response)) };
+    match route {
+        Route::Health => Ok(Action::Health),
+        Route::Query => Ok(Action::Query(match principal.grant() {
+            Grant::Root => Grant::Root,
+            Grant::Prefix(scope) => Grant::parse(scope.as_str()).map_err(QueryError::from_core)?,
+        })),
+    }
+}
+
+#[derive(Drop)]
+struct Reply { head: String, body: String, offset: usize }
 
 /// A session of TLS, which ends with this.
 struct Session { number: u64 }
@@ -77,6 +86,10 @@ struct Connection {
     /// Sealed bytes for the peer, and how many of them went out.
     said: Vec<u8>,
     sent: usize,
+    reply: Option<Reply>,
+    keeps: bool,
+    waiting: bool,
+    reserved: usize,
     /// Whether nothing comes from the peer any more, or nothing after what is said already.
     is_deaf: bool,
     is_ending: bool,
@@ -84,6 +97,7 @@ struct Connection {
     has_answered: bool,
     watch: Watch,
     until: u64,
+    drain_by: u64,
 }
 
 impl Drop for Connection {
@@ -111,7 +125,7 @@ impl Connection {
         if number == u64::MAX { return None; }
         Some(Connection {
             socket, session: Session { number }, heard: Vec::new(), said: Vec::new(), sent: 0, is_deaf: false, is_ending: false, has_answered: false, watch: Watch::Reads,
-            until: now.saturating_add(REQUEST_MICROS),
+            reply: None, keeps: false, waiting: false, reserved: 0, drain_by: 0, until: now.saturating_add(REQUEST_MICROS),
         })
     }
 
@@ -129,18 +143,17 @@ impl Connection {
         self.said.clear();
         self.sent = 0;
         // All that was asked is answered, so the peer may take its time for more.
-        if self.has_answered && self.heard.is_empty() { self.until = now.saturating_add(IDLE_MICROS); }
+        if self.has_answered && self.reply.is_none() && self.heard.is_empty() { self.until = now.saturating_add(IDLE_MICROS); }
         Ok(true)
     }
 
-    /// Takes what TLS has for the peer.
+    /// Pull at most one chunk. No further TLS write until it has gone to the socket.
     fn drain(&mut self) -> Result<(), Errno> {
         let mut chunk = [0; CHUNK];
-        loop {
-            let count = usize::try_from(foreign::drain(self.session.number, &mut chunk)).unwrap_or(0);
-            if count == 0 { return Ok(()); }
-            self.said.try_extend_from_copies(chunk.get(..count).unwrap_or(&[])).map_err(|_| NO_MEMORY)?;
-        }
+        let count = usize::try_from(foreign::drain(self.session.number, &mut chunk)).map_err(|_| INVALID)?;
+        if count == 0 { return Ok(()); }
+        self.said.try_reserve_exact(CHUNK).map_err(|_| NO_MEMORY)?;
+        self.said.try_extend_from_copies(chunk.get(..count).ok_or(INVALID)?).map_err(|_| NO_MEMORY)
     }
 
     /// Takes what TLS has from the peer, up to its end or an error.
@@ -156,50 +169,70 @@ impl Connection {
         Ok(())
     }
 
-    fn say(&mut self, mut bytes: &[u8]) -> Result<(), Errno> {
-        while !bytes.is_empty() {
-            let count = usize::try_from(foreign::write(self.session.number, bytes)).unwrap_or(0);
-            if count == 0 { self.is_ending = true; return Ok(()); }
-            bytes = bytes.get(count..).unwrap_or(&[]);
-        }
+    fn begin(&mut self, response: Response) -> Result<(), Errno> {
+        let head = response.head(self.keeps).map_err(|_| NO_MEMORY)?;
+        self.reply = Some(Reply { head, body: response.body, offset: 0 });
         Ok(())
     }
 
-    /// Answers the next request, if all of it is here.
+    /// Seal one record, retaining the original body until the last record has drained.
     #[partial]
     #[unconfined]
-    fn answer(&mut self, shared: &Shared) -> Result<bool, Errno> {
+    fn say(&mut self, shared: &Shared) -> Result<(), Errno> {
+        let Some(reply) = &mut self.reply else { return Ok(()); };
+        let bytes = if reply.offset < reply.head.len() { reply.head.as_bytes().get(reply.offset..) }
+            else { reply.body.as_bytes().get(reply.offset.saturating_sub(reply.head.len())..) };
+        let bytes = bytes.ok_or(INVALID)?;
+        if !bytes.is_empty() {
+            let part = bytes.get(..CHUNK).unwrap_or(bytes);
+            let count = usize::try_from(foreign::write(self.session.number, part)).map_err(|_| INVALID)?;
+            if count == 0 || count > part.len() { return Err(INVALID); }
+            reply.offset = reply.offset.saturating_add(count);
+            return Ok(());
+        }
+        self.reply = None;
+        if self.reserved != 0 { shared.pool.release(self.reserved); self.reserved = 0; }
+        if !self.keeps { foreign::finish(self.session.number); self.is_ending = true; }
+        self.has_answered = true;
+        self.until = micros().saturating_add(if self.heard.is_empty() { IDLE_MICROS } else { REQUEST_MICROS });
+        Ok(())
+    }
+
+    /// Answers small requests here. A range has to get a reservation before a reader starts it.
+    #[partial]
+    #[unconfined]
+    fn answer(&mut self, shared: &Shared, peer: Peer) -> Result<bool, Errno> {
         let mut digest = [0; 32];
         let certificate = if foreign::peer(self.session.number, &mut digest) == 32 { Some(&digest) } else { None };
         let (response, len, keeps) = match http::parse(self.heard.as_slice()) {
             Ok(None) => return Ok(false),
-            Ok(Some(request)) => (respond(shared, &request, certificate), request.len, request.keeps),
-            Err(status) => (Response::error(status, http::code_of(status)), self.heard.len(), false),
+            Ok(Some(request)) => (respond(shared, peer, &request, certificate)?, request.len, request.keeps),
+            Err(status) => (Some(Response::error(status, http::code_of(status)).map_err(|_| NO_MEMORY)?), self.heard.len(), false),
         };
-        let bytes = response.and_then(|response| response.write(keeps)).map_err(|_| NO_MEMORY)?;
+        self.keeps = keeps;
         self.heard.drain(..len.min(self.heard.len()));
-        self.say(bytes.as_slice())?;
-        if !keeps { foreign::finish(self.session.number); self.is_ending = true; }
-        self.has_answered = true;
+        if let Some(response) = response { self.begin(response)?; } else { self.waiting = true; }
         Ok(true)
     }
 
     /// Goes on as far as it can without waiting. An error ends the connection.
     #[partial]
     #[unconfined]
-    fn go_on(&mut self, shared: &Shared) -> Result<Fate, Errno> {
+    fn go_on(&mut self, shared: &Shared, peer: Peer) -> Result<Fate, Errno> {
         let mut chunk = [0; CHUNK];
         // So that nobody keeps a worker for itself.
         for _ in 0..TURNS {
-            // A question may take longer than a peer has for its answer, and that time isn't the peer's.
             let now = micros();
             // Before anything else is heard, what was said is gone.
             if !self.said.is_empty() && !self.send(now)? { return Ok(Fate::Waits); }
-            if self.is_ending { return Ok(Fate::Ends); }
-            if !self.is_deaf { self.hear(now)?; }
-            let has_answered = self.answer(shared)?;
             self.drain()?;
-            if has_answered || !self.said.is_empty() { continue; }
+            if !self.said.is_empty() { continue; }
+            if self.is_ending { return Ok(Fate::Ends); }
+            if self.waiting { return Ok(Fate::Waits); }
+            if self.reply.is_some() { self.say(shared)?; continue; }
+            if !self.is_deaf { self.hear(now)?; }
+            self.drain()?;
+            if !self.said.is_empty() || self.answer(shared, peer)? { continue; }
             if self.is_deaf { return Ok(Fate::Ends); }
             match net::read(&self.socket, &mut chunk)? {
                 None => return Ok(Fate::Waits),
@@ -216,29 +249,31 @@ const TURNS: usize = 16;
 
 #[partial]
 #[unconfined]
-fn respond(shared: &Shared, request: &Request<'_>, certificate: Option<&[u8; 32]>) -> Result<Response, QueryError> {
-    let auth = shared.auth();
-    let (route, principal) = match http::route(request, &auth, certificate)? { Ok(found) => found, Err(refused) => return Ok(refused) };
-    match route {
-        Route::Health => {
-            let held = shared.store.look();
-            let body = health::report(&held.engine, held.error.as_str());
-            let is_open = held.engine.is_open();
-            drop(held);
-            Ok(Response::new(if is_open { 200 } else { 503 }, body?))
+fn respond(shared: &Shared, peer: Peer, request: &Request<'_>, certificate: Option<&[u8; 32]>) -> Result<Option<Response>, Errno> {
+    let auth = shared.auth.lock();
+    let action = authorize(&auth.0, request, certificate);
+    let revision = auth.1;
+    auth.unlock();
+    let response = match action.map_err(|_| NO_MEMORY)? {
+        Action::Reply(response) => response,
+        Action::Health => {
+            let (last, error) = shared.store.health();
+            let error = error.map_or(String::new(), |fault| fault.explain());
+            let body = health::report(&last, error.as_str()).map_err(|_| NO_MEMORY)?;
+            Response::new(if last.open { 200 } else { 503 }, body)
         }
-        Route::Query => match shared.store.answer(request, principal) {
-            Ok(Some(body)) => Ok(Response::new(200, body)),
-            Ok(None) => Response::error(503, "clock_not_confirmed"),
-            Err(Fault::Query(error)) => Response::refused(error),
-            Err(fault) => { shared.store.note(fault); Response::error(503, "store_unavailable") }
-        },
-    }
+        Action::Query(grant) => {
+            if shared.pool.submit(peer, revision, grant, request.body)? { return Ok(None); }
+            Response::error(503, "query_busy").map_err(|_| NO_MEMORY)?
+        }
+    };
+    Ok(Some(response))
 }
 
 /// The connections of a worker, each at the place that its token says.
 struct Worker<'a> {
     shared: &'a Shared,
+    number: usize,
     listener: Descriptor,
     poll: Poll,
     connections: Vec<Option<Connection>>,
@@ -256,13 +291,15 @@ impl Drop for Worker<'_> {
 /// Serves up to so many peers at a time until the bell rings.
 #[partial]
 #[unconfined]
-pub fn work(shared: &Shared, listener: Descriptor, sessions: usize) -> Result<(), Errno> {
+pub fn work(shared: &Shared, listener: Descriptor, sessions: usize, number: usize) -> Result<(), Errno> {
     let poll = Poll::new()?;
     poll.add(&listener, LISTENER, Watch::Reads)?;
     poll.add(shared.bell.descriptor(), BELL, Watch::Reads)?;
+    let wake = shared.wakes.get(number).ok_or(INVALID)?;
+    poll.add(wake.descriptor(), COMPLETED, Watch::Reads)?;
     let mut connections = Vec::new();
     for _ in 0..sessions { connections.try_push(None).map_err(|_| NO_MEMORY)?; }
-    let mut worker = Worker { shared, listener, poll, connections, is_full: false };
+    let mut worker = Worker { shared, number, listener, poll, connections, is_full: false };
     let mut tokens = Vec::new();
     // Those that didn't get to wait for their peer, and have another turn after the others.
     let mut again: Vec<usize> = Vec::new();
@@ -276,9 +313,18 @@ pub fn work(shared: &Shared, listener: Descriptor, sessions: usize) -> Result<()
             match *token {
                 BELL => return Ok(()),
                 LISTENER => worker.welcome()?,
+                COMPLETED => {
+                    wake.clear()?;
+                    while let Some(done) = shared.pool.completed(number) {
+                        let at = done.peer.at;
+                        let charge = done.charge;
+                        if !worker.deliver(done) { shared.pool.release(charge); }
+                        else if worker.serve(at) { again.try_push(at).map_err(|_| NO_MEMORY)?; }
+                    }
+                }
                 other => {
                     let at = usize::try_from(other.saturating_sub(FIRST)).unwrap_or(usize::MAX);
-                    if !going.contains(&at) && worker.serve(at) { again.try_push(at).map_err(|_| NO_MEMORY)?; }
+                    if !going.contains(&at) && !again.contains(&at) && worker.serve(at) { again.try_push(at).map_err(|_| NO_MEMORY)?; }
                 }
             }
         }
@@ -308,20 +354,49 @@ impl Worker<'_> {
         Ok(())
     }
 
+    /// A connection may have gone away while a query was running. Its reservation lasts until
+    /// the completion is discarded, even if the same place has since been reused.
+    #[partial]
+    #[unconfined]
+    fn deliver(&mut self, done: crate::jobs::Done) -> bool {
+        if let Some(place) = self.connections.get_mut(done.peer.at) {
+            if let Some(connection) = place {
+                if connection.waiting && connection.session.number == done.peer.session {
+                    connection.waiting = false;
+                    connection.until = micros().saturating_add(REQUEST_MICROS);
+                    if let Ok(response) = done.response {
+                        // A full answer gets one idle interval plus the ordinary progress grace.
+                        // Partial writes never extend this limit.
+                        let extra = (response.body.len() as u64).saturating_mul(IDLE_MICROS) / metrics_server_core::text::MAX_ANSWER as u64;
+                        connection.drain_by = connection.until.saturating_add(extra);
+                        if connection.begin(response).is_ok() { connection.reserved = done.charge; return true; }
+                    }
+                    *place = None;
+                }
+            }
+        }
+        false
+    }
+
     /// Gives a connection its turn, and says whether it needs another one.
     #[partial]
     #[unconfined]
     fn serve(&mut self, at: usize) -> bool {
         let Some(place) = self.connections.get_mut(at) else { return false; };
         let Some(connection) = place else { return false; };
-        let mut fate = connection.go_on(self.shared).unwrap_or(Fate::Ends);
+        let peer = Peer { worker: self.number, at, session: connection.session.number };
+        let mut fate = connection.go_on(self.shared, peer).unwrap_or(Fate::Ends);
         // While something waits to be sent, nothing is read.
-        let watch = if connection.said.is_empty() { Watch::Reads } else { Watch::Writes };
+        let watch = if !connection.said.is_empty() { Watch::Writes } else if connection.waiting { Watch::Nothing } else { Watch::Reads };
         if fate == Fate::Waits && watch != connection.watch {
             connection.watch = watch;
             if self.poll.change(&connection.socket, FIRST.saturating_add(at as u64), watch).is_err() { fate = Fate::Ends; }
         }
-        if fate == Fate::Ends { *place = None; }
+        if fate == Fate::Ends {
+            let reserved = connection.reserved;
+            *place = None;
+            if reserved != 0 { self.shared.pool.release(reserved); }
+        }
         fate == Fate::Goes
     }
 
@@ -330,7 +405,14 @@ impl Worker<'_> {
     #[unconfined]
     fn sweep(&mut self, now: u64) -> Result<(), Errno> {
         for place in &mut self.connections {
-            if matches!(place, Some(connection) if connection.until < now) { *place = None; }
+            if let Some(connection) = place {
+                // Queueing and evaluation are server time. Delivery starts a fresh peer deadline.
+                if !connection.waiting && (connection.until < now || (connection.reserved != 0 && connection.drain_by < now)) {
+                    let reserved = connection.reserved;
+                    *place = None;
+                    if reserved != 0 { self.shared.pool.release(reserved); }
+                }
+            }
         }
         if self.is_full { self.is_full = false; self.poll.change(&self.listener, LISTENER, Watch::Reads)?; }
         Ok(())

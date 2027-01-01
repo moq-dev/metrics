@@ -2,13 +2,9 @@
 
 use std::os::linux;
 
-use crate::sys::{Descriptor, Directory, Errno, check};
-
-/// The rights of Landlock on files: to write (2), read (4), list (8), remove a file (0x20), make a directory (0x80) and a
-/// file (0x100), and cut one (0x4000). Links, devices, sockets and programs aren't among them.
-const DATA: u16 = 0x41ae;
-/// To read and list.
-const CERTIFICATES: u16 = 0x0c;
+use crate::sys::{Descriptor, Directory, Errno, INVALID, check};
+use crate::tell::tell;
+use metrics_server_core::config::landlock;
 
 #[partial]
 #[unconfined]
@@ -17,23 +13,27 @@ fn allow(rules: &Descriptor, directory: &Directory, rights: u16) -> Result<(), E
     check(linux::landlock_add_rule_path_beneath(rules.number(), 1, Some(&[a, b, 0, 0, 0, 0, 0, 0, c, d, e, f]), 0)).map(|_| ())
 }
 
-/// Gives up new privileges, all capabilities, and every right that Landlock had by Linux 6.12: to open, run, make, move, cut
-/// or remove a file by its path, to connect or bind a TCP socket, to signal another process, and to connect to an abstract
-/// Unix socket. Only files below the two directories are left. What is open already still works.
-///
-/// An older Linux has fewer rights to give up and refuses, and the server doesn't start then.
+/// Use every right up to ABI 6. No rights on TCP ports are granted, including on the listening
+/// port, which is already bound. A kernel with no Landlock is never accepted.
 #[partial]
 #[unconfined]
-pub fn confine(data: &Directory, certificates: &Directory) -> Result<(), Errno> {
+pub fn confine(data: &Directory, certificates: &Directory, allow_unconfined_net: bool) -> Result<(), Errno> {
     // `PR_SET_NO_NEW_PRIVS`. Without it, Landlock asks for a capability.
     check(linux::prctl_set_no_new_privs(38, 1, 0, 0, 0))?;
     // Version 3 and this thread, and then no effective, permitted or inheritable capability.
     check(linux::capset(&[0x22, 0x05, 0x08, 0x20, 0, 0, 0, 0], &[0; 24]))?;
-    // Every right on files, on TCP ports and on what is outside, each as 8 bytes.
-    let handled = [0xff, 0xff, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0];
+    let abi = crate::foreign::landlock_version();
+    let policy = landlock(abi, allow_unconfined_net).ok_or(INVALID)?;
+    if policy.net == 0 { tell(&["WARNING: Landlock cannot restrict TCP bind or connect (--allow-unconfined-net true)"]); }
+    if policy.scoped == 0 { tell(&["WARNING: Landlock cannot scope signals or abstract Unix socket connections"]); }
+    if abi < 5 { tell(&["WARNING: Landlock cannot restrict device ioctl"]); }
+    if abi < 3 { tell(&["WARNING: Landlock cannot restrict file truncation"]); }
+    // Older kernels accept zero-filled trailing fields. Unsupported bits must be absent in both rules and allowances.
+    let [a, b] = policy.fs.to_le_bytes();
+    let handled = [a, b, 0, 0, 0, 0, 0, 0, policy.net, 0, 0, 0, 0, 0, 0, 0, policy.scoped, 0, 0, 0, 0, 0, 0, 0];
     let rules = Descriptor::of(linux::landlock_create_ruleset(Some(&handled), 24, 0))?;
-    allow(&rules, data, DATA)?;
-    allow(&rules, certificates, CERTIFICATES)?;
+    allow(&rules, data, policy.data)?;
+    allow(&rules, certificates, policy.certificates)?;
     check(linux::landlock_restrict_self(rules.number(), 0)).map(|_| ())
 }
 

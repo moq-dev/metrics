@@ -1,6 +1,6 @@
 # Native server
 
-`moq-metrics` is a collector for x86-64 Linux in one static program. It keeps metrics and events in the [live window](../metrics_ring/README.md) and in [blocks on disk](../metrics_store/README.md), and answers questions over HTTPS. Rattle compiles all of it but TLS and zstd.
+`moq-metrics` is a collector for x86-64 Linux in one static program. It keeps metrics and events in the [live window](../metrics_ring/README.md) and in [blocks on disk](../metrics_store/README.md), and answers questions over HTTPS. Rattle compiles all of it except TLS, zstd and the Landlock version probe.
 
 This crate has the threads, system calls and foreign code. What the server decides is in [metrics_server_core](../metrics_server_core/README.md), which does no I/O.
 
@@ -10,10 +10,11 @@ This crate has the threads, system calls and foreign code. What the server decid
 moq-metrics serve --listen '[::]:8443' --data-dir /var/lib/moq-metrics --cert-dir /etc/moq-metrics --durability frame-log
 ```
 
-It needs Linux 6.12 or newer with Landlock, and doesn't start without. Each setting may also be in the environment, as `MOQ_METRICS_DATA_DIR` for `data-dir`. An argument wins over it.
+The default requires Landlock ABI 4 or later (Linux 6.7+). The ABI reported by the kernel decides what is available. Each setting may also be in the environment, as `MOQ_METRICS_DATA_DIR` for `data-dir`. An argument wins over it.
 
 | Setting | Default | |
 | --- | --- | --- |
+| `allow-unconfined-net` | `false` | Allow ABI 1–3 without TCP protection. Landlock itself is always required |
 | `listen` | required | `ADDRESS:PORT`. A name is looked up once |
 | `data-dir` | required | Where the log and the blocks are. It is made if it is missing |
 | `durability` | required | `frame-log`, or `ha-micro-block` with `ha-confirmed true`. [What each may lose](../metrics_store/README.md#two-ways-to-be-safe) |
@@ -32,31 +33,49 @@ It needs Linux 6.12 or newer with Landlock, and doesn't start without. Each sett
 
 A setting that is unknown, repeated, or contradicts another ends the start with status 2 before anything is served. `tier3-endpoint` and `tier3-bucket` are refused as well: this server can't reach object storage yet ([issue 108](https://github.com/moq-dev/metrics/issues/108)), and its blocks stay in `data-dir`.
 
-`SIGTERM` and `SIGINT` stop the peers, store everything in blocks, and end with status 0.
+`SIGTERM` and `SIGINT` close peer connections (including outstanding queries), store everything in blocks, and end with status 0.
 
 ## What it does before it serves anyone
 
 1. It opens the two directories and binds its port.
-2. It gives up new privileges, all capabilities, and every right that Landlock knew by Linux 6.12. What is left is to read and write below `data-dir` and to read below `cert-dir`. It can't start a program, connect anywhere, or bind another port.
+2. It gives up new privileges and all capabilities. It probes Landlock and restricts every supported right through ABI 6. The only grants are for reading and listing below `cert-dir` and maintaining files below `data-dir`.
 3. It reads the certificates and credentials, and brings back the store from its last flush and the log.
 4. Only then does it listen.
 
+| Landlock ABI | Guarantees after binding |
+| --- | --- |
+| Unavailable or disabled | Startup fails, even with the opt-in |
+| 1–3 (Linux 5.13–6.6) | Requires `--allow-unconfined-net true`. File access and execution are restricted. Cross-directory reparenting is denied even on ABI 1. File truncation is restricted from ABI 3. Landlock cannot restrict TCP bind or connect |
+| 4 (Linux 6.7) | Also denies new TCP binds and connects on every port |
+| 5 (Linux 6.10) | Also restricts device ioctls |
+| 6+ (Linux 6.12+) | Also scopes outgoing signals and abstract Unix socket connections to the Landlock domain |
+
+The server warns about missing protections at startup. It refuses Tier 3 settings on every ABI. The opt-in provides no single-port network confinement.
+
+## The clock
+
+A long pause confirmed by both clocks causes a flush before the server advances time. If the clocks disagree by more than `max-clock-drift-ms` (10 seconds), the server pauses ingest and range queries (`ClockJump` and HTTP 503) and flushes pending samples at the old time. It can resume when the old offset returns or after [three consistent readings](../metrics_server_core/README.md#the-clock) within `max-clock-step-ms` (60 seconds) of the old offset. A larger correction in either direction keeps service paused. For backward corrections the ring, history staging and retention cutoffs keep their previous high-water time until the clock catches up.
+
+**Any unconfirmed jump freezes retention until restart**, even when service resumes. Compaction stops planning and deleting blocks. The `retention_frozen` field in `/health` stays true even after the service status returns to `ok`. Check the host clock independently before restarting, and watch free space while expiration is suspended. A restart trusts the host's current time for retention. A future checkpoint keeps its ingestion watermark without moving the new process's query cutoff.
+
 ## Threads
 
-- Each worker has its own socket on the port and its own `epoll`. It answers a question itself, so a slow one holds up the other peers of that worker.
-- The upkeep looks at the clock ten times a second and flushes when it is time.
-- Compaction reads and writes blocks without the lock, and takes it to choose them and to put the new ones in place. It stops between two pages when the server is told to stop. If it can't write a block, it still deletes the old ones.
+- Each socket worker owns its listener, `epoll` and TLS sessions. It answers health checks from a snapshot of the last completed store operation. A slow disk read leaves the worker free to serve peers. Check that `now_ms` advances to monitor writer progress. A stuck writer can leave the last status at `ok`.
+- Two readers handle range queries. A reader takes a cut of the ring and lists blocks with the writer, then returns the writer before reading pages and evaluating the query. Expiration protects the hashes on each active listing alongside live stream leases. Other tenants can still reclaim blocks. A successful credentials reload invalidates pending queries authorized under the previous table (retryable HTTP 503, `credentials_changed`). The next request uses the new table.
+- Upkeep checks the clock ten times a second and flushes when due. A single writer serializes log changes, flushes and block retirement. Threads wait for it outside the mutex.
+- Compaction reads and writes blocks separately. It checks for shutdown between pages. With a trusted clock, it can still expire old blocks when writing a new one fails.
 
-One lock is around the store. It is held while a batch goes to the log and while a flush runs. The locks for credentials and the cache are never held together with each other.
+The shared JSON budget is 256 MiB, equal to the default block cache. A reader reserves 64 MiB before evaluation, then charges only the allocated body capacity until it drains or is discarded. At most 512 jobs can await processing and delivery, bounding request body copies to another 64 MiB at 128 KiB per request. A full queue or insufficient space for one evaluation alongside retained answers gives HTTP 503 (`query_busy`). Each connection also has bounded request and TLS buffers. OpenSSL's BIO pair holds one [maximum TLS 1.3 record](https://www.rfc-editor.org/rfc/rfc8446#section-5.2) per direction (16,645 bytes each). The worker drains ciphertext in 16 KiB chunks before sealing more. The JSON budget excludes query working memory, TLS, request buffers and small HTTP headers, errors and health responses.
 
-A peer has 10 seconds for a request and may be silent for 60. There are at most 4096 connections, and all the memory of one is bounded. If the limit of open files (`ulimit -n`, or `LimitNOFILE` of systemd) is too low for that, there are fewer, and the start says how many: 32 descriptors and 8 for each worker are kept for files. 4,144 are enough for all with 2 workers. If none is left for a peer, the server doesn't start.
+A peer has 10 seconds to send its request or make progress receiving an answer and may be idle for 60 seconds. Time spent queued or executing a query does not count against the peer. Once delivered to the worker, a range answer must also drain within 10 seconds plus a share of the 60-second idle interval proportional to its size (70 seconds for 64 MiB). There are at most 4096 connections, and all the memory of one is bounded. If the limit of open files (`ulimit -n`, or `LimitNOFILE` of systemd) is too low for that, there are fewer, and the start says how many: 32 descriptors and 8 for each worker are kept for files. 4,144 are enough for all with 2 workers. If none is left for a peer, the server doesn't start.
 
 ## Foreign code
 
-[seam.c](native_ffi/seam.c) joins OpenSSL and zstd to the program. It works on memory alone: Rattle's code reads and writes the sockets and files. [metrics_server.verdict.axioms](metrics_server.verdict.axioms) has what the proof takes on trust from each of its functions, and why it holds. Each is trusted to keep to the memory it is given, not to end the process, and to ask Linux only for memory, and OpenSSL also for random bytes, the time and its process number:
+[seam.c](native_ffi/seam.c) joins OpenSSL and zstd to the program and asks Linux for its Landlock ABI. The pinned Rattle wrapper accepts only flags zero. Rattle reads and writes the sockets and files. [metrics_server.verdict.axioms](metrics_server.verdict.axioms) has what the proof takes on trust from each of its functions, and why it holds. Each must stay within the memory it receives and leave the process running. Alongside memory and locks, OpenSSL needs random bytes, the time and its process number. The probe makes only the version syscall.
 
 | Axioms | What they do |
 | --- | --- |
+| `landlock_version` | Queries the kernel with `LANDLOCK_CREATE_RULESET_VERSION`, returning zero on error |
 | `configure` | Takes the certificate, key and roots |
 | `open`, `close` | Start and end a session |
 | `feed`, `drain` | Take what the peer sent, and give what goes to it |
@@ -71,11 +90,12 @@ TLS is version 1.3 only. A new certificate needs a restart.
 <!-- proven -->
 | Claim | How we know |
 | --- | --- |
-| Nothing in `src` panics or has undefined behavior, whatever peers send and disks return. | **Proven** by Rattle for the MIR of [src](src), if the 12 axioms above hold. The loops of the threads don't end by themselves, so they are `#[partial]`. |
-| What serves peers, keeps the store and compacts it makes only the system calls that are listed for its module. None of them can run a program, connect, bind a port, or send a signal. | **Proven** for all modules but the start in [main.rt](src/main.rt), beside calls for memory and locks. The lists are in [Allows.antt](specs/Allows.antt). It rests on what the axioms say of OpenSSL and zstd, which a trace of the server's system calls agrees with. |
+| Nothing in `src` panics or has undefined behavior, whatever peers send and disks return. | **Proven** by Rattle for the MIR of [src](src), if the 13 axioms above hold. The loops of the threads don't end by themselves, so they are `#[partial]`. |
+| What serves peers, keeps the store and compacts it makes only the system calls that are listed for its module. None of them can run a program, connect, bind a port, or send a signal. | **Proven** for all modules but the start in [main.rt](src/main.rt), beside calls for memory and locks. The lists are in [Allows.antt](specs/Allows.antt). It relies on the foreign contracts. |
 | No failed allocation aborts. | **Proven** for the functions that [Allows.antt](specs/Allows.antt) gives `fallible_allocations`. A list of system calls doesn't rule it out for the others: they allocate by `try_` calls too, but that is by review. Threads and locks of `std` may abort. |
-| No thread waits for a lock that waits for it. | The order of the locks for credentials and the cache is **proven**. That the lock of the store comes first is by review, and the soak and all tests run with it. |
+| Leveled mutex acquisition has no cycle. | **Proven** with the store at level 1 and credentials, queue and cache at level 0. Condition-variable wakeups and writer handoff are checked by review and tests. |
 | Nothing starts with settings that contradict each other, or without its certificates, credentials or durability. | **Tested** with the program, for each such setting. |
+| A stalled block read leaves other tenants and health checks responsive. Slow peers keep their reservations. | **Tested** with a FIFO, a single socket worker and paused TLS readers. |
 | A peer without a credential gets 401, and one that asks for another tenant, for what its credential isn't for, or with a revoked token or certificate gets 403. | **Tested** over TLS, with tokens and client certificates. |
 | With `require-client-certificate`, no request is read from a peer without a certificate of the authority. | **Tested**, also with one of another authority and with TLS 1.2. |
 | No path leads out of the two directories. | **Tested** with symbolic links to files that the same user may read. |

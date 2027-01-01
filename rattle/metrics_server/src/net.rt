@@ -84,6 +84,9 @@ fn moved(result: Result<usize, Errno>) -> Result<Option<usize>, Errno> {
 
 const IN: u32 = 1;
 const OUT: u32 = 4;
+/// Linux still reports errors and hangups when no events were requested. While the
+/// reader owns a request, a disconnected peer must not keep waking its socket worker.
+const EDGE_TRIGGERED: u32 = 1 << 31;
 const CTL_ADD: u32 = 1;
 const CTL_MOD: u32 = 3;
 /// The most events of one wait, and what Linux keeps of each: its flags in 4 bytes, and our number in 8.
@@ -95,7 +98,7 @@ const EVENT: usize = 12;
 pub enum Watch { Reads, Writes, Nothing }
 
 fn event(token: u64, watch: Watch) -> [u8; EVENT] {
-    let [a, b, c, d] = (match watch { Watch::Reads => IN, Watch::Writes => OUT, Watch::Nothing => 0 }).to_le_bytes();
+    let [a, b, c, d] = (match watch { Watch::Reads => IN, Watch::Writes => OUT, Watch::Nothing => EDGE_TRIGGERED }).to_le_bytes();
     let [e, f, g, h, i, j, k, l] = token.to_le_bytes();
     [a, b, c, d, e, f, g, h, i, j, k, l]
 }
@@ -150,7 +153,29 @@ impl Bell {
 
     #[partial]
     #[unconfined]
-    pub fn ring(&self) { linux::write(self.descriptor.number(), &1_u64.to_le_bytes()); }
+    pub fn ring(&self) { self.signal().ok(); }
+
+    #[partial]
+    #[unconfined]
+    pub fn signal(&self) -> Result<(), Errno> {
+        loop {
+            match check(linux::write(self.descriptor.number(), &1_u64.to_le_bytes())) {
+                Err(INTERRUPTED) => continue,
+                Ok(_) | Err(BLOCKED) => return Ok(()),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Only for a worker's private completion bell. The shutdown bell stays readable.
+    #[partial]
+    #[unconfined]
+    pub fn clear(&self) -> Result<(), Errno> {
+        match check(linux::read(self.descriptor.number(), &mut [0; 8])) {
+            Ok(_) | Err(INTERRUPTED | BLOCKED) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
 
     pub fn descriptor(&self) -> &Descriptor { &self.descriptor }
 }

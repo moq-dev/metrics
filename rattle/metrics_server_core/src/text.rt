@@ -6,7 +6,17 @@ use metrics_query::QueryError;
 /// Every whole number up to this is a float.
 const MAX_WHOLE: u64 = 1 << 53;
 
-pub(crate) fn push(out: &mut String, text: &str) -> Result<(), QueryError> { out.try_push_str(text).map_err(|_| QueryError::Allocation) }
+/// Cap every append, including escaped labels, quality lists and event fields.
+pub const MAX_ANSWER: usize = 64 << 20;
+
+pub(crate) fn push(out: &mut String, text: &str) -> Result<(), QueryError> {
+    if out.len().saturating_add(text.len()) > MAX_ANSWER { return Err(QueryError::Limit); }
+    out.try_push_str(text).map_err(|_| QueryError::Allocation)
+}
+
+fn character(out: &mut String, ch: char) -> Result<(), QueryError> {
+    push(out, ch.encode_utf8(&mut [0; 4]))
+}
 
 pub(crate) fn own(text: &str) -> Result<String, QueryError> {
     let mut out = String::new();
@@ -21,7 +31,7 @@ pub(crate) fn push_number(out: &mut String, value: u64) -> Result<(), QueryError
         let digit = (value / place.max(1) % 10) as u8;
         if digit != 0 || !is_leading || place <= 1 {
             is_leading = false;
-            out.try_push((b'0' + digit) as char).map_err(|_| QueryError::Allocation)?;
+            character(out, (b'0' + digit) as char)?;
         }
         place /= 10;
     }
@@ -68,8 +78,8 @@ fn hex(digit: u32) -> char { "0123456789abcdef".as_bytes().get(digit as usize).m
 
 pub(crate) fn push_hex(out: &mut String, bytes: &[u8]) -> Result<(), QueryError> {
     for byte in bytes {
-        out.try_push(hex((*byte / 16) as u32)).map_err(|_| QueryError::Allocation)?;
-        out.try_push(hex((*byte % 16) as u32)).map_err(|_| QueryError::Allocation)?;
+        character(out, hex((*byte / 16) as u32))?;
+        character(out, hex((*byte % 16) as u32))?;
     }
     Ok(())
 }
@@ -89,9 +99,9 @@ pub(crate) fn push_text(out: &mut String, text: &str) -> Result<(), QueryError> 
                 // A script that has the answer in it must not end early.
                 if code < 32 || ch == '<' || code == 127 || code == 0x2028 || code == 0x2029 {
                     push(out, "\\u")?;
-                    for digit in [code / 4096, code / 256, code / 16, code] { out.try_push(hex(digit % 16)).map_err(|_| QueryError::Allocation)?; }
+                    for digit in [code / 4096, code / 256, code / 16, code] { character(out, hex(digit % 16))?; }
                 } else {
-                    out.try_push(ch).map_err(|_| QueryError::Allocation)?;
+                    character(out, ch)?;
                 }
             }
         }

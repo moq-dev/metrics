@@ -19,16 +19,12 @@ Decided 2027-01-01 (maintainer, `/quest-plan`):
   - Verify JWT signatures in OpenSSL through one bounded function in `native_ffi/seam.c` with its explicit axiom and memory/syscall limit in `src/foreign.rt` and `metrics_server.verdict.axioms`.
   - Operator configuration names trusted verification keys and each key's fixed algorithm; the token header chooses neither key source nor algorithm (`alg=none` and algorithm confusion rejected fail-closed).
 - **Clock checks & live revocation:**
-  - Refuse tokens before `nbf`, after `exp`, whenever `metrics_server_core::clock` is `Gate::Unconfirmed`, **or while the sticky unconfirmed-jump latch (from `m3/server-hardening-and-landlock-compat.md`) is set**—so a backward wall-clock step that re-anchors ingest/queries after `N` steady readings can never resurrect expired JWTs until an operator confirms the clock or restarts.
+  - Refuse tokens before `nbf`, after `exp`, whenever `metrics_server_core::clock` is `Gate::Unconfirmed`, **or while the sticky unconfirmed-jump latch is set**—so a backward wall-clock step that re-anchors ingest/queries after three steady readings can never resurrect expired JWTs until an operator confirms the clock or restarts.
   - Extend `auth.json` revocation support so revoking a token ID (`jti`) terminates its access within one second, matching opaque tokens and client certificates.
 - **Verification:**
   - Test forged, truncated, expired, not-yet-valid, wrong-key, wrong-algorithm, revoked, cross-tenant, and backward-clock-step (post-reanchor latched state refusing expired JWTs) tokens over TLS against the compiled `moq-metrics` binary, plus verify JWTs cannot invoke `/health` or write `moq.*` unless key-bound as `Relay`.
   - Fuzz the token/claim parser in `tests/metrics_server_core.{rs,mjs}` across Rust and wasm32, including allocation-refusal sweeps verifying zero leaks and fail-closed behavior.
   - Regenerate and publish MIR for `metrics_server_core` and `metrics_server`; pass `nix develop --command just ci` on x86-64 Linux.
-
-## Required
-
-- [Fix metrics_server NTP clock-jump wedge, Landlock <6.12 fallback, lock/buffer bounds, and sleep tests](/quest/m3/server-hardening-and-landlock-compat.md) - settles clock re-anchor semantics, `AuthTable` fallible allocations, and server concurrency before extending `auth.rt` and `seam.c`
 
 ## Closes
 

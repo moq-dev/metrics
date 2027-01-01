@@ -1277,6 +1277,39 @@ fn quiet_hours_and_wide_ranges_are_answered() {
     assert_eq!((frame.series_count(), frame.meta().handoff_ms), (0, START));
 }
 
+/// A verified restart sets the retention clock, even if an earlier boot used a future date.
+#[test]
+fn a_future_checkpoint_does_not_expire_current_queries() {
+    let world = World::default();
+    let future = NOW + 365 * DAY;
+    let mut driver = world.open(small(LOGGED), future).unwrap();
+    send(
+        &mut driver,
+        future,
+        (1, 1),
+        &[delta(future, "a/x", "requests", 3)],
+    );
+    driver.flush(future).unwrap();
+    drop(driver);
+    let mut driver = world.open(small(LOGGED), NOW).unwrap();
+    send(
+        &mut driver,
+        NOW,
+        (2, 1),
+        &[delta(NOW, "a/x", "requests", 7)],
+    );
+    driver.flush(NOW).unwrap();
+    let frame = driver
+        .query(
+            increase("a", "requests", SECOND, SECOND),
+            TimeRange::closed(NOW, NOW + SECOND).unwrap(),
+            CompactConfig::new(),
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(Answer::of(&frame).total(), 7);
+}
+
 /// One stream from an hour rollup through a minute rollup, a raw block and the ring to what comes in live.
 #[test]
 fn one_stream_goes_from_the_coarsest_tier_to_the_live_ring() {

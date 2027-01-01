@@ -4,7 +4,7 @@
 use metrics_block::{BlockError, Index};
 use metrics_core::{Grant, PrincipalRole};
 use metrics_query::QueryError;
-use metrics_store::{Compactor, Envelope, FrameSource, MockStore, RangeFrame, StoreError, StreamId};
+use metrics_store::{Compactor, Envelope, FrameSource, MockStore, RangeFrame, StoreError};
 use metrics_wire::{Batch, Labels, WireError};
 use crate::auth::{AuthTable, Principal};
 use crate::cases::read_lines;
@@ -12,8 +12,8 @@ use crate::clock::Reading;
 use crate::config::explain;
 use crate::engine::{Engine, Gate, Refusal, refusal};
 use crate::health;
-use crate::http::{Request, Response, Route, code_of, parse, question, route};
-use crate::question::Asked;
+use crate::http::{Request, Response, Route, code_of, parse, route};
+use crate::question::{Asked, Question};
 use crate::text::own;
 
 /// More than any test needs of one thing, so that no loop goes on forever.
@@ -54,7 +54,7 @@ impl Server {
 
     /// Takes what the server says of itself.
     pub fn push_own(&mut self) -> Result<(), Refusal> {
-        let envelope = self.engine.own_metrics().map_err(refusal)?;
+        let envelope = self.engine.own_metrics(0).map_err(refusal)?;
         self.take(&envelope, health::FIGURES as u64)
     }
 
@@ -100,7 +100,7 @@ impl Server {
         let Server { engine, auth, objects } = self;
         let (route, principal) = match route(request, auth, None)? { Ok(found) => found, Err(refused) => return Ok(refused) };
         match route {
-            Route::Health => Ok(Response::new(if engine.is_open() { 200 } else { 503 }, health::report(engine, "")?)),
+            Route::Health => Ok(Response::new(if engine.is_open() { 200 } else { 503 }, health::report(&health::snapshot(engine), "")?)),
             Route::Query => {
                 if !engine.is_open() { return Response::error(503, "clock_not_confirmed"); }
                 match answer(engine, objects, request, principal) { Ok(body) => Ok(Response::new(200, body)), Err(error) => Response::refused(error) }
@@ -110,6 +110,7 @@ impl Server {
 }
 
 fn compact(engine: &Engine, objects: &mut MockStore, tenant: &str) -> Result<usize, StoreError> {
+    let Some(now) = engine.retention_time() else { return Ok(0); };
     let prefix = metrics_store::partition(Some(tenant))?;
     let keys = objects.list(prefix.as_str(), None)?;
     // As on a disk, only a block says whose directory it is.
@@ -123,11 +124,11 @@ fn compact(engine: &Engine, objects: &mut MockStore, tenant: &str) -> Result<usi
     for key in &keys { compactor.add(key.as_str(), &objects.get(key)?)?; }
     let mut steps = 0usize;
     for _ in 0..MANY {
-        if !compactor.plan(engine.now_ms())? || !step(&mut compactor, objects)? { break; }
+        if !compactor.plan(now)? || !step(&mut compactor, objects)? { break; }
         steps = steps.saturating_add(1);
     }
     let leased = engine.store().leased().map_err(|_| StoreError::Allocation)?;
-    for at in compactor.expired(engine.now_ms(), &leased)? { objects.delete(compactor.key(at).ok_or(StoreError::Invalid)?); }
+    for at in compactor.expired(now, &leased)? { objects.delete(compactor.key(at).ok_or(StoreError::Invalid)?); }
     Ok(steps)
 }
 
@@ -156,34 +157,29 @@ fn step(compactor: &mut Compactor, objects: &mut MockStore) -> Result<bool, Stor
 }
 
 fn answer(engine: &mut Engine, objects: &mut MockStore, request: &Request<'_>, principal: &Principal) -> Result<String, QueryError> {
-    let (question, plan) = question(&Asked::parse(request.body)?, principal, engine.now_ms())?;
-    let id = engine.open(&question, plan)?;
-    match history(engine, objects, id) {
-        Ok(frame) => engine.answer(&question, frame),
-        Err(error) => { engine.store_mut().cancel(id); Err(error) }
-    }
+    let question = Question::new(&Asked::parse(request.body)?, principal.grant(), engine.now_ms())?;
+    let frame = history(engine.open(&question)?, objects)?;
+    engine.answer(&question, frame)
 }
 
-/// Lets a reader have all that it wants.
-fn history(engine: &mut Engine, objects: &mut MockStore, id: StreamId) -> Result<RangeFrame, QueryError> {
-    let store = engine.store_mut();
+fn history(mut reader: metrics_store::engine::RangeReader<'_>, objects: &mut MockStore) -> Result<RangeFrame, QueryError> {
     for at in 0..MANY {
-        let Some(prefix) = store.list_prefix(id, at) else { break; };
+        let Some(prefix) = reader.prefix(at) else { break; };
         let keys = objects.list(prefix, None).map_err(of_store)?;
-        for key in &keys { store.offer(id, key.as_str())?; }
+        for key in &keys { reader.offer(key.as_str())?; }
     }
-    store.offered(id)?;
+    reader.offered()?;
     for _ in 0..MANY {
-        let Some(key) = store.wants_block(id) else { if store.plan_reads(id)? { break; } else { continue; } };
+        let Some(key) = reader.wants_block() else { if reader.plan_reads()? { break; } else { continue; } };
         let block = objects.get(key).map_err(of_store)?;
-        store.add_block(id, &block)?;
+        reader.add_block(&block)?;
     }
     for _ in 0..MANY {
-        let (Some(key), Some(page)) = (store.wants_page_of(id), store.wants_page(id)) else { break; };
+        let Some((key, page)) = reader.wants_page() else { break; };
         let block = objects.get(key).map_err(of_store)?;
         let index = Index::open(&block, block.len() as u64).map_err(of_block)?;
         let raw = index.stored(page, &block).map_err(of_block)?;
-        store.supply_page(id, raw)?;
+        reader.supply(raw)?;
     }
-    store.take_history(id)
+    reader.finish()
 }

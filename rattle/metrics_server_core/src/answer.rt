@@ -11,9 +11,6 @@ use crate::evaluate::{Kind, Row, evaluate};
 use crate::question::{Question, method};
 use crate::text::{push, push_bool, push_float, push_hex, push_number, push_text};
 
-/// The most bytes of one answer.
-const MAX_ANSWER: usize = 64 << 20;
-
 const FLAGS: [(DataQuality, &str); 5] = [
     (DataQuality::OVERFLOW_FOLDED, "overflow_folded"),
     (DataQuality::OVERFLOW_EXCLUDED, "overflow_excluded"),
@@ -111,7 +108,6 @@ fn push_row(out: &mut String, question: &Question, keys: &[GroupKey], row: &Row)
         push(out, ",")?;
         match value { Some(value) => push_float(out, *value)?, None => push(out, "null")? }
         push(out, "]")?;
-        if out.len() > MAX_ANSWER { return Err(QueryError::Limit); }
     }
     push(out, "]}")
 }
@@ -163,6 +159,9 @@ pub fn answer(question: &Question, frame: RangeFrame, seeds: &SeededState) -> Re
     let rows = evaluate(question, &mut backlog, seeds)?;
     let frame = backlog.frame();
     let mut out = String::new();
+    // Larger than any JSON literal appended here. Variable text goes in one character at a
+    // time, so capacity always doubles from a power of two and never passes MAX_ANSWER.
+    out.try_reserve(32).map_err(|_| QueryError::Allocation)?;
     push(&mut out, "{\"track\":")?;
     push_text(&mut out, question.track())?;
     push(&mut out, ",\"start_ms\":")?;
@@ -195,7 +194,6 @@ pub fn answer(question: &Question, frame: RangeFrame, seeds: &SeededState) -> Re
                 if !is_first { push(&mut out, ",")?; }
                 is_first = false;
                 push_event(&mut out, event)?;
-                if out.len() > MAX_ANSWER { return Err(QueryError::Limit); }
             }
         }
     }

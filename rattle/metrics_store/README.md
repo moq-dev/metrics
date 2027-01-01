@@ -116,7 +116,9 @@ A `RawScan` has every series by itself, with its folded labels and its overflow 
 
 ### What a reader holds
 
-Once its plan is made, a reader holds each block that it still has to read, and `compact` deletes none of those. It lets go when history is taken, when any step fails, and when it is cancelled. There are at most 256 readers. The reader allows up to 256 MiB for the decoded footers of a query, including spare capacity, nested allocations and page directories. It also limits the answer to 256 MiB. Exceeding either budget gives `Limit`, so even a small answer can require a narrower time range.
+Once its plan is made, a registered stream holds each block that it still has to read, and `compact` deletes none of those. It lets go when history is taken, when any step fails, and when it is cancelled. There are at most 256 readers. The reader allows up to 256 MiB for the decoded footers of a query, including spare capacity, nested allocations and page directories. It also limits the answer to 256 MiB. Exceeding either budget gives `Limit`, so even a small answer can require a narrower time range.
+
+A host can also call `Engine::range_reader` for a detached one-shot query. It borrows the authorized plan and leaves the engine after the ring cut. The host must serialize the cut and listing with flush publication, limit concurrency itself, and protect all `listed()` hashes until the last read, including on error. Detached readers are outside the 256 registered streams and `Engine::leased()`. The native server adds their hashes to the lease set before expiration.
 
 A flush that failed has samples that no reader could find, so a reader ends that flush first, or fails.
 

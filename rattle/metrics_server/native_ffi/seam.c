@@ -1,4 +1,4 @@
-// TLS and zstd, which Rattle's library has no code for. ../src/foreign.rt has the other half, whose contracts are axioms.
+// TLS, zstd and a Landlock version probe, which Rattle's library has no code for. ../src/foreign.rt has the other half, whose contracts are axioms.
 //
 // Nothing here opens a file, a socket or a descriptor, or waits. Bytes go in and out through the slices of a call, and no
 // pointer to them is kept. A session is named by a number and not by a pointer, so a wrong or old one is only refused.
@@ -9,6 +9,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
 #include <openssl/bio.h>
 #include <openssl/crypto.h>
@@ -19,6 +21,13 @@
 #include <openssl/x509.h>
 #include <zstd.h>
 
+// Rattle's landlock_create_ruleset wrapper only admits flags == 0. VERSION takes no
+// descriptor or user buffer. No Landlock support (including a disabled LSM) fails closed.
+uint32_t metrics_landlock_version(void) {
+	long abi = syscall(SYS_landlock_create_ruleset, NULL, 0, 1 /* LANDLOCK_CREATE_RULESET_VERSION */);
+	return abi > 0 && abi <= UINT32_MAX ? (uint32_t)abi : 0;
+}
+
 // As in ../src/foreign.rt.
 #define WAITS 0
 #define CLOSED (-1)
@@ -26,10 +35,13 @@
 
 #define SESSIONS 4096
 #define FINGERPRINT 32
+// RFC 8446 section 5.2: one TLSCiphertext, including its five-byte header.
+#define RECORD (5 + (1 << 14) + 256)
 
 struct session {
 	pthread_mutex_t lock;
 	SSL *tls;
+	BIO *network;
 	// Goes up whenever the place is given up, so that an old number doesn't name the next session.
 	uint32_t turn;
 };
@@ -171,22 +183,19 @@ static void leave(struct session *session) {
 	pthread_mutex_unlock(&session->lock);
 }
 
-static SSL *made_session(void) {
+static SSL *made_session(BIO **network) {
 	pthread_mutex_lock(&shared);
 	SSL *tls = context == NULL ? NULL : SSL_new(context);
 	pthread_mutex_unlock(&shared);
-	BIO *in = BIO_new(BIO_s_mem());
-	BIO *out = BIO_new(BIO_s_mem());
-	if (tls == NULL || in == NULL || out == NULL) {
+	if (tls == NULL) return NULL;
+	// Both directions are fixed size. A full buffer returns WANT_WRITE (also during a
+	// multi-record handshake). The socket worker drains it before driving TLS again.
+	BIO *internal = NULL;
+	if (BIO_new_bio_pair(&internal, RECORD, network, RECORD) != 1) {
 		SSL_free(tls);
-		BIO_free(in);
-		BIO_free(out);
 		return NULL;
 	}
-	// An empty one asks to be tried again, and isn't at its end.
-	BIO_set_mem_eof_return(in, -1);
-	BIO_set_mem_eof_return(out, -1);
-	SSL_set_bio(tls, in, out);
+	SSL_set_bio(tls, internal, internal);
 	SSL_set_accept_state(tls);
 	return tls;
 }
@@ -194,7 +203,8 @@ static SSL *made_session(void) {
 // Starts the server's side of a session, and gives its number. All bits are set if there is no room or no configuration.
 uint64_t metrics_tls_open(void) {
 	if (pthread_once(&once, start) != 0 || !is_ready) return UINT64_MAX;
-	SSL *tls = made_session();
+	BIO *network = NULL;
+	SSL *tls = made_session(&network);
 	ERR_clear_error();
 	if (tls == NULL) return UINT64_MAX;
 	pthread_mutex_lock(&shared);
@@ -206,6 +216,7 @@ uint64_t metrics_tls_open(void) {
 		pthread_mutex_lock(&session->lock);
 		if (session->tls == NULL) {
 			session->tls = tls;
+			session->network = network;
 			uint64_t number = (uint64_t)session->turn << 32 | place;
 			pthread_mutex_unlock(&session->lock);
 			return number;
@@ -213,6 +224,7 @@ uint64_t metrics_tls_open(void) {
 		pthread_mutex_unlock(&session->lock);
 	}
 	SSL_free(tls);
+	BIO_free(network);
 	return UINT64_MAX;
 }
 
@@ -221,6 +233,8 @@ bool metrics_tls_close(uint64_t number) {
 	struct session *session = enter(number);
 	if (session == NULL) return false;
 	SSL_free(session->tls);
+	BIO_free(session->network);
+	session->network = NULL;
 	session->tls = NULL;
 	// The last turn is never given out, so that no number has all bits set.
 	session->turn = session->turn >= UINT32_MAX - 1 ? 0 : session->turn + 1;
@@ -234,7 +248,7 @@ int64_t metrics_tls_feed(uint64_t number, const uint8_t *bytes, size_t len) {
 	if (len > INT_MAX) return FAILED;
 	struct session *session = enter(number);
 	if (session == NULL) return FAILED;
-	int taken = BIO_write(SSL_get_rbio(session->tls), bytes, (int)len);
+	int taken = BIO_write(session->network, bytes, (int)len);
 	leave(session);
 	return taken == (int)len ? taken : FAILED;
 }
@@ -244,7 +258,7 @@ int64_t metrics_tls_drain(uint64_t number, uint8_t *out, size_t len) {
 	if (len == 0) return 0;
 	struct session *session = enter(number);
 	if (session == NULL) return FAILED;
-	int given = BIO_read(SSL_get_wbio(session->tls), out, len > INT_MAX ? INT_MAX : (int)len);
+	int given = BIO_read(session->network, out, len > INT_MAX ? INT_MAX : (int)len);
 	leave(session);
 	return given > 0 ? given : 0;
 }

@@ -2141,6 +2141,70 @@ fn rotating_runs_cannot_revive_a_retry_in_the_same_envelope() {
     }
 }
 
+/// After advancing, even an append and flush from an earlier host reading use the ring's cutoff.
+#[test]
+fn a_delayed_reading_cannot_reopen_the_live_window() {
+    let world = World::default();
+    let mut config = small(LOGGED);
+    config.max_requests = 1;
+    config.max_series_per_scope = 1;
+    let mut driver = world.open(config, NOW).unwrap();
+    let advanced = NOW + 2 * SECOND;
+    let old = Frame::new(1, 1)
+        .delta(NOW, "old", "first", 1)
+        .delta(NOW, "old", "overflow", 1)
+        .encode();
+    assert_eq!(
+        driver.append_all(NOW, &system(1), &[&old], Some((7, advanced))),
+        AppendOutcome::Committed
+    );
+    driver.advance_clock(advanced);
+    driver.advance_clock(NOW);
+    // The digest has expired and its slot can be reused. Only the advanced cutoff puts hits in history.
+    let between = NOW - config.window_ms + SECOND;
+    let fresh = Frame::new(1, 2)
+        .delta(between, "b", "hits", 7)
+        .delta(NOW, "a", "first", 1)
+        .encode();
+    assert_eq!(
+        driver.append_all(NOW, &system(1), &[&fresh], Some((7, advanced + SECOND))),
+        AppendOutcome::Committed
+    );
+    driver.flush(NOW).unwrap();
+    let files = world.files_ending(".flush");
+    assert_eq!(files.len(), 1);
+    let flush = FlushFile::decode(&world.state().files[&files[0]]).unwrap();
+    assert_eq!(flush.sealed_ms(), advanced);
+    let stored = world.stored();
+    assert_eq!(stored.total("hits"), 7);
+    assert_eq!(stored.of("hits").next().unwrap().times, [between]);
+    assert!(stored.quality.iter().any(|(_, scope, _)| scope == "old"));
+    assert!(!stored.quality.iter().any(|(_, scope, _)| scope == "a"));
+
+    // The previous drop predates the mark, but a new one at the flush millisecond still counts.
+    let next = Frame::new(1, 3)
+        .delta(advanced, "old", "first", 1)
+        .delta(advanced, "a", "overflow", 1)
+        .encode();
+    commit(&mut driver, NOW, &system(1), &next);
+    driver.flush(NOW).unwrap();
+    let after = world.stored();
+    assert_eq!(after.total("hits"), 7);
+    assert!(after.quality.iter().any(|(_, scope, _)| scope == "a"));
+    assert_eq!(
+        after
+            .quality
+            .iter()
+            .filter(|(_, scope, _)| scope == "old")
+            .count(),
+        stored
+            .quality
+            .iter()
+            .filter(|(_, scope, _)| scope == "old")
+            .count()
+    );
+}
+
 #[test]
 fn a_mark_at_the_flush_clock_counts_even_after_restart() {
     let world = World::default();

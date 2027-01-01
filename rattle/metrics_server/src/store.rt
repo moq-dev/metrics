@@ -8,23 +8,22 @@
 //!   there, a restart stores the rest of it again, byte for byte.
 //! * `checkpoint`, a copy of that of the last flush whose blocks are all in their places.
 //!
-//! One lock is around all of it. While a flush waits, the engine takes no batch and starts no reader anyway. Blocks never
-//! change, so they are read without that lock. The one around the cache may be taken while the first is held and never the
-//! other way around: it has a level, so whoever has it can't wait for anything.
+//! Only one writer can change the engine and its log. A short leveled critical section hands them
+//! to that writer. Neither system calls nor compression take place under a lock. A range reader
+//! takes a cut and lists its files as one operation, then owns its entire read independently.
 
-use std::sync::{Leveled, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Condvar, Leveled, Mutex};
 
 use metrics_core::{Grant, SeededState, TimeRange};
-use metrics_query::AuthorizedPlan;
 use metrics_query::parse::parse_authorized;
-use metrics_server_core::auth::Principal;
+use metrics_server_core::health;
 use metrics_server_core::clock::Reading;
 use metrics_server_core::config::{ConfigError, ServerConfig};
 use metrics_server_core::engine::{Engine, Gate, Refusal};
-use metrics_server_core::http::{self, Request};
+use metrics_store::engine::RangeReader;
 use metrics_server_core::question::{Asked, Question};
 use metrics_store::{BlockCache, CompactConfig, Compactor, Envelope, FlushFile, RangeFrame, StoreError, StreamId};
-use metrics_block::Index;
+use metrics_block::{BlockHash, Index};
 use crate::disk::{Log, Objects, STAGING, join, number, numbered};
 use crate::fault::{Fault, disk, query, store};
 use crate::sys::{Directory, EXISTS, Kind, NOT_FOUND, clocks};
@@ -64,6 +63,7 @@ fn is_staged(name: &str) -> bool { name.strip_suffix(STAGING).map_or(false, |nam
 #[derive(Drop)]
 pub struct Held {
     pub engine: Engine,
+    pins: Vec<Pin>,
     log: Log,
     segments: Vec<Segment>,
     flushes: Vec<Flushed>,
@@ -75,14 +75,27 @@ pub struct Held {
     /// Whether the last segment may have more than its whole records.
     is_torn: bool,
     /// The last thing that went wrong without failing a call.
-    pub error: String,
+    error: Option<Fault>,
+}
+
+/// A socket session can have only one outstanding range. Keep its possible input hashes
+/// with the writer, so expiration can still reclaim unrelated blocks during the read.
+#[derive(Drop)]
+struct Pin { session: u64, hashes: Vec<BlockHash> }
+
+#[derive(Drop)]
+struct Slot {
+    writer: Option<Held>,
+    health: (health::Snapshot, Option<Fault>),
 }
 
 pub struct Store {
-    held: RwLock<Held>,
+    held: Mutex<Slot, Leveled>,
+    changed: Condvar,
     cache: Mutex<BlockCache, Leveled>,
     objects: Objects,
-    ghost levels: { cache ≡ specs.at 0 },
+    ghost writer: { held ≡ specs.at 1 },
+    ghost cache_level: { cache ≡ specs.at 0 },
 }
 
 impl Drop for Store {
@@ -115,41 +128,69 @@ impl Store {
         let log = Log::open(data.child("log").map_err(disk)?).map_err(disk)?;
         let objects = Objects::open(data.child("blocks").map_err(disk)?).map_err(disk)?;
         let held = Held {
-            engine, log, segments: Vec::new(), flushes: Vec::new(), is_filed: false, published: 0, is_open: false, is_torn: false, error: String::new(),
+            engine, pins: Vec::new(), log, segments: Vec::new(), flushes: Vec::new(), is_filed: false, published: 0, is_open: false, is_torn: false, error: None,
         };
-        Ok(Store { held: RwLock::new(held), cache: Mutex::with_level(BlockCache::seeded(cache_bytes, seed).map_err(store)?), objects })
+        let slot = Slot { health: (health::snapshot(&held.engine), None), writer: Some(held) };
+        Ok(Store { held: Mutex::with_level(slot), changed: Condvar::new(), cache: Mutex::with_level(BlockCache::seeded(cache_bytes, seed).map_err(store)?), objects })
     }
 
     #[partial]
     #[unconfined]
     fn recover(&self) -> Result<(), Fault> {
-        let mut held = self.held.write();
+        let mut held = self.take();
         let result = held.recover(self);
-        drop(held);
+        self.give(held);
         result
     }
 
     pub fn objects(&self) -> &Objects { &self.objects }
 
-    /// All of the store. Nobody else gets at it until the guard goes.
+    /// Wait outside the lock, listening before unlocking to avoid losing the wakeup.
     #[partial]
     #[unconfined]
-    pub fn hold(&self) -> RwLockWriteGuard<'_, Held> { self.held.write() }
+    pub fn take(&self) -> Held {
+        loop {
+            let mut slot = self.held.lock();
+            let writer = slot.writer.take();
+            let changed = self.changed.listen();
+            slot.unlock();
+            if let Some(writer) = writer { return writer; }
+            changed.wait();
+        }
+    }
 
-    /// The same, for those who only look, which may be many at a time.
     #[partial]
     #[unconfined]
-    pub fn look(&self) -> RwLockReadGuard<'_, Held> { self.held.read() }
+    pub fn give(&self, held: Held) {
+        let mut health = (health::snapshot(&held.engine), held.error);
+        health.0.detached_readers = held.pins.len() as u64;
+        let mut writer = Some(held);
+        let mut slot = self.held.lock();
+        slot.health = health;
+        std::mem::swap(&mut slot.writer, &mut writer);
+        slot.unlock();
+        self.changed.notify_all();
+    }
+
+    /// The latest completed operation, available even while the disk is stalled.
+    #[partial]
+    #[unconfined]
+    pub fn health(&self) -> (health::Snapshot, Option<Fault>) {
+        let slot = self.held.lock();
+        let last = slot.health;
+        slot.unlock();
+        last
+    }
 
     /// Takes all batches of an envelope, or nothing of it. They are on disk after that, unless the operator chose a store
     /// without a log.
     #[partial]
     #[unconfined]
     pub fn push(&self, envelope: &Envelope, samples: u64) -> Result<(), Refusal> {
-        let mut held = self.hold();
+        let mut held = self.take();
         let result = held.push(self, envelope, samples);
         if result.is_err() { held.engine.totals.refused = held.engine.totals.refused.saturating_add(1); }
-        drop(held);
+        self.give(held);
         result
     }
 
@@ -158,9 +199,9 @@ impl Store {
     #[partial]
     #[unconfined]
     pub fn tick(&self, now: Reading) -> Result<Gate, Fault> {
-        let mut held = self.hold();
+        let mut held = self.take();
         let result = held.tick(self, now);
-        drop(held);
+        self.give(held);
         result
     }
 
@@ -168,67 +209,86 @@ impl Store {
     #[partial]
     #[unconfined]
     pub fn finish(&self) -> Result<(), Fault> {
-        let mut held = self.hold();
+        let mut held = self.take();
         let result = held.flush_all(self);
-        drop(held);
+        self.give(held);
         result
     }
 
-    /// Answers a request from the stored tiers and what the ring has beyond them. Nothing if nobody is served now.
     #[partial]
     #[unconfined]
-    pub fn answer(&self, request: &Request<'_>, principal: &Principal) -> Result<Option<String>, Fault> {
-        let mut result = self.answer_once(request, principal);
-        for _ in 0..2 {
-            // A block was replaced before this could hold it, so the listing is old.
-            if !matches!(result, Err(fault) if fault.is_gone()) { break; }
-            result = self.answer_once(request, principal);
-        }
-        let mut held = self.hold();
+    pub fn answer(&self, session: u64, body: &[u8], grant: &Grant) -> Result<Option<String>, Fault> {
+        let result = self.read_range(session, body, grant);
+        let mut held = self.take();
         let totals = &mut held.engine.totals;
         totals.queries = totals.queries.saturating_add(1);
         if result.is_err() { totals.failed_queries = totals.failed_queries.saturating_add(1); }
-        drop(held);
+        self.give(held);
         result
     }
 
     #[partial]
     #[unconfined]
-    fn answer_once(&self, request: &Request<'_>, principal: &Principal) -> Result<Option<String>, Fault> {
-        // What a peer wrote is read before anybody waits for the store.
-        let asked = Asked::parse(request.body).map_err(query)?;
-        let held = self.look();
-        let (is_steady, now_ms) = (held.is_steady(), held.engine.now_ms());
-        drop(held);
-        if !is_steady { return Ok(None); }
-        let (question, plan) = http::question(&asked, principal, now_ms).map_err(query)?;
-        let mut held = self.hold();
-        let opened = held.open(self, &question, plan);
-        drop(held);
-        let Some(id) = opened? else { return Ok(None); };
-        let result = self.gather(id);
-        if result.is_err() { self.cancel(id); }
-        let (frame, seeds) = result?;
-        // Nobody waits for the evaluation.
+    fn read_range(&self, session: u64, body: &[u8], grant: &Grant) -> Result<Option<String>, Fault> {
+        let asked = Asked::parse(body).map_err(query)?;
+        let now = self.health().0;
+        if !now.open { return Ok(None); }
+        let question = Question::new(&asked, grant, now.now_ms).map_err(query)?;
+        let mut held = self.take();
+        let seeds = held.engine.seeds();
+        let opened = held.open(self, session, &question);
+        self.give(held);
+        let Some(reader) = opened? else { return Ok(None); };
+        let result = self.history(reader);
+        let mut held = self.take();
+        held.pins.retain(|pin| pin.session != session);
+        self.give(held);
+        let frame = result?;
         Ok(Some(metrics_server_core::answer::answer(&question, frame, &seeds).map_err(query)?))
+    }
+
+    #[partial]
+    #[unconfined]
+    fn history(&self, mut reader: RangeReader<'_>) -> Result<RangeFrame, Fault> {
+        loop {
+            while let Some(key) = reader.wants_block() {
+                let mut cache = self.cache.lock();
+                if cache.has_block(key) {
+                    let result = reader.add_cached(&mut cache);
+                    cache.unlock();
+                    result.map_err(query)?;
+                    continue;
+                }
+                cache.unlock();
+                let block = self.fetch(key)?;
+                reader.add_block(block.as_slice()).map_err(query)?;
+            }
+            if reader.plan_reads().map_err(query)? { break; }
+        }
+        let mut open = None;
+        while let Some((key, page)) = reader.wants_page() {
+            let raw = self.page(key, page, &mut open)?;
+            reader.supply(raw.as_slice()).map_err(query)?;
+        }
+        reader.finish().map_err(query)
     }
 
     /// Lets go of all that a reader holds.
     #[partial]
     #[unconfined]
     pub fn cancel(&self, id: StreamId) {
-        let mut held = self.hold();
+        let mut held = self.take();
         held.engine.store_mut().cancel(id);
-        drop(held);
+        self.give(held);
     }
 
     /// Starts to follow a plan from now on. Its history was read already when this gives its number.
     #[partial]
     #[unconfined]
     pub fn follow(&self, text: &str) -> Result<StreamId, Fault> {
-        let mut held = self.hold();
+        let mut held = self.take();
         let opened = held.follow(self, text);
-        drop(held);
+        self.give(held);
         let id = opened?;
         if let Err(fault) = self.gather(id) { self.cancel(id); return Err(fault); }
         Ok(id)
@@ -238,10 +298,10 @@ impl Store {
     #[partial]
     #[unconfined]
     pub fn poll(&self, id: StreamId) -> Result<Option<u64>, Fault> {
-        let mut held = self.hold();
+        let mut held = self.take();
         let now_ms = held.engine.now_ms();
         let polled = held.engine.store_mut().poll(id, now_ms);
-        drop(held);
+        self.give(held);
         let Some(frame) = polled.map_err(query)? else { return Ok(None); };
         let mut points = 0_u64;
         for series in 0..frame.series_count() { points = points.saturating_add(frame.point_count(series).unwrap_or(0) as u64); }
@@ -253,31 +313,31 @@ impl Store {
     #[unconfined]
     pub fn gather(&self, id: StreamId) -> Result<(RangeFrame, SeededState), Fault> {
         loop {
-            let mut held = self.hold();
+            let mut held = self.take();
             let wanted = held.wants(self, id);
-            drop(held);
+            self.give(held);
             let key = match wanted? { Wants::Block(key) => key, Wants::Plan => continue, Wants::Nothing => break };
             let block = self.fetch(key.as_str())?;
-            let mut held = self.hold();
+            let mut held = self.take();
             let result = held.engine.store_mut().add_block(id, block.as_slice());
-            drop(held);
+            self.give(held);
             result.map_err(query)?;
         }
         let mut open = None;
         loop {
-            let held = self.look();
+            let held = self.take();
             let wanted = held.wants_page(id);
-            drop(held);
+            self.give(held);
             let Some((key, page)) = wanted? else { break; };
             let raw = self.page(key.as_str(), page, &mut open)?;
-            let mut held = self.hold();
+            let mut held = self.take();
             let result = held.engine.store_mut().supply_page(id, raw.as_slice());
-            drop(held);
+            self.give(held);
             result.map_err(query)?;
         }
-        let mut held = self.hold();
+        let mut held = self.take();
         let (frame, seeds) = (held.engine.store_mut().take_history(id), held.engine.seeds());
-        drop(held);
+        self.give(held);
         Ok((frame.map_err(query)?, seeds))
     }
 
@@ -364,10 +424,9 @@ impl Store {
     #[partial]
     #[unconfined]
     pub fn note(&self, fault: Fault) {
-        let said = fault.explain();
-        let mut held = self.hold();
-        held.error = said;
-        drop(held);
+        let mut held = self.take();
+        held.error = Some(fault);
+        self.give(held);
     }
 }
 
@@ -390,6 +449,14 @@ fn cached_page(cache: &mut BlockCache, key: &str, page: usize) -> Result<Option<
 enum Wants { Block(String), Plan, Nothing }
 
 impl Held {
+    pub fn leased(&self) -> Result<metrics_compact::set::BlockSet, Fault> {
+        let mut leased = self.engine.store().leased().map_err(query)?;
+        for pin in &self.pins {
+            leased.insert_all(pin.hashes.as_slice()).map_err(|_| Fault::Store(StoreError::Allocation))?;
+        }
+        Ok(leased)
+    }
+
     #[partial]
     #[unconfined]
     fn recover(&mut self, store_of: &Store) -> Result<(), Fault> {
@@ -509,12 +576,12 @@ impl Held {
     fn push(&mut self, store_of: &Store, envelope: &Envelope, samples: u64) -> Result<(), Refusal> {
         if self.engine.is_open() && !self.is_steady() { return Err(Refusal::ClockJump); }
         // A record that nobody knows the end of has to be gone before the log goes on.
-        if let Err(fault) = self.mend() { self.error = fault.explain(); return Err(Refusal::Backpressure); }
+        if let Err(fault) = self.mend() { self.error = Some(fault); return Err(Refusal::Backpressure); }
         // What is refused for good doesn't wait for a flush, and doesn't cause one either.
         match self.engine.admit(envelope) { Ok(()) | Err(Refusal::Backpressure) => {} Err(refusal) => return Err(refusal) }
         if self.engine.needs_flush() {
             if let Err(fault) = self.flush(store_of) {
-                self.error = fault.explain();
+                self.error = Some(fault);
                 return Err(if self.engine.store().is_halted() { Refusal::Halted } else { Refusal::Backpressure });
             }
         }
@@ -522,7 +589,7 @@ impl Held {
         if self.engine.store().has_log() {
             let record = self.engine.record(envelope)?;
             if let Err(fault) = self.write(record.as_slice()) {
-                self.error = fault.explain();
+                self.error = Some(fault);
                 // Part of it may come back with the log, so the sender has to send the very same batches again.
                 return Err(Refusal::Backpressure);
             }
@@ -574,9 +641,8 @@ impl Held {
     #[unconfined]
     fn tick(&mut self, store_of: &Store, now: Reading) -> Result<Gate, Fault> {
         match self.engine.observe(now) {
-            Gate::Unconfirmed => return Ok(Gate::Unconfirmed),
             Gate::Open => { if self.engine.needs_flush() { self.flush(store_of)?; } return Ok(Gate::Open); }
-            Gate::Flushing => {}
+            Gate::Flushing | Gate::Unconfirmed => {}
         }
         self.flush_all(store_of)?;
         self.engine.resume(now).ok();
@@ -640,7 +706,7 @@ impl Held {
         for _ in 0..self.segments.len() {
             let Some(segment) = self.segments.get(at) else { break; };
             let mut stays = !segment.is_covered(covered);
-            if !stays { if let Err(errno) = self.log.remove(segment.name.as_str()) { self.error = Fault::Disk(errno).explain(); stays = true; } }
+            if !stays { if let Err(errno) = self.log.remove(segment.name.as_str()) { self.error = Some(Fault::Disk(errno)); stays = true; } }
             if stays { at = at.saturating_add(1); } else if at < self.segments.len() { self.segments.remove(at); }
         }
     }
@@ -657,7 +723,7 @@ impl Held {
             let result = match flush_name(flush.sequence) { Ok(name) => self.log.remove(name.as_str()).map_err(disk), Err(fault) => Err(fault) };
             match result {
                 Ok(()) => { if at < self.flushes.len() { self.flushes.remove(at); } }
-                Err(fault) => { self.error = fault.explain(); at = at.saturating_add(1); }
+                Err(fault) => { self.error = Some(fault); at = at.saturating_add(1); }
             }
         }
     }
@@ -675,12 +741,20 @@ impl Held {
     /// Starts a reader for a question. Nothing if nobody is served now.
     #[partial]
     #[unconfined]
-    fn open(&mut self, store_of: &Store, question: &Question, plan: AuthorizedPlan) -> Result<Option<StreamId>, Fault> {
+    fn open<'a>(&mut self, store_of: &Store, session: u64, question: &'a Question) -> Result<Option<RangeReader<'a>>, Fault> {
         if !self.is_steady() { return Ok(None); }
         self.make_readable(store_of)?;
-        let id = self.engine.open(question, plan).map_err(query)?;
-        self.offer(store_of, id)?;
-        Ok(Some(id))
+        let mut reader = self.engine.open(question).map_err(query)?;
+        let mut at = 0usize;
+        while let Some(prefix) = reader.prefix(at) {
+            let keys = store_of.objects.list(prefix).map_err(disk)?;
+            for key in &keys { reader.offer(key.as_str()).map_err(query)?; }
+            at = at.saturating_add(1);
+        }
+        reader.offered().map_err(query)?;
+        let hashes = reader.listed().map_err(query)?;
+        self.pins.try_push(Pin { session, hashes }).map_err(|_| Fault::Store(StoreError::Allocation))?;
+        Ok(Some(reader))
     }
 
     #[partial]
@@ -695,7 +769,7 @@ impl Held {
         Ok(id)
     }
 
-    /// Lists the blocks that may have some of a reader's history. The lock is held since the reader started, so that no
+    /// Lists the blocks that may have some of a reader's history. The writer is reserved since the reader started, so that no
     /// flush makes a block of what the reader has from the ring already.
     #[partial]
     #[unconfined]

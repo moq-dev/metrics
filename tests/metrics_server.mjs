@@ -244,9 +244,15 @@ describe("moq-metrics", { concurrency: true }, () => {
 			const server = await start("soak", data, ...settings(round === 0 ? 85 : 0));
 			const back = new Set(await ticks(server, from, Date.now() + 1));
 			for (const at of known) assert.ok(back.has(at), `round ${round} lost the tick at ${at}`);
-			await sleep(400 + round * 130);
+			// New ticks set the pace, not the clock: a busy host is only slower. Each round has another number of them, so that the
+			// kills come at other points between flushes and merges.
+			const want = round === 0 ? 45 : 4 + round * 2;
+			const seen = await until(`${want} new ticks`, async () => {
+				const seen = await ticks(server, from, Date.now() + 1);
+				return seen.filter((at) => !known.has(at)).length >= want && seen;
+			});
 			// What a query has seen is acknowledged. The kill comes right after it.
-			for (const at of await ticks(server, from, Date.now() + 1)) known.add(at);
+			for (const at of seen) known.add(at);
 			server.child.kill("SIGKILL");
 			assert.equal((await server.ended).signal, "SIGKILL");
 		}

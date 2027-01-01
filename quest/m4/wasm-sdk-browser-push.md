@@ -4,7 +4,7 @@
 
 Complete the browser/JS telemetry write path in `@moq/metrics` (`js/metrics/`): implement a `PublishTransport` backed by `@moq/net`'s `Service::MoqPush` (`PUBLISH` + `PUBLISH_UPDATE` backpressure) paired with a zero-divergence per-destination `RunId`/`batch_id` emitter state machine (backed by `rattle/metrics_sdk` WASM) so browser and Node clients can push live metrics and structured `Event`s over MoQ with zero double-counting or silent drops.
 
-Non-goals: fixing existing JS validation divergence and expanding `metrics_sdk`'s wire encoder (tracked in [Close js/metrics validation divergence, path traversal, and generated-binding drift](/quest/m3/wasm-sdk-zero-divergence.md)), or implementing `@moq/net`'s wire protocol itself (tracked upstream in `moq-dev/moq#14679`).
+Non-goals: changing `metrics_sdk`'s validation and wire encoder, which already cover every sample kind and event, or implementing `@moq/net`'s wire protocol itself (tracked upstream in `moq-dev/moq#14679`).
 
 ## Plan
 
@@ -25,7 +25,6 @@ Decided 2027-01-01 (maintainer, `/quest-plan`):
 
 ## Required
 
-- [Close js/metrics validation divergence, path traversal, and generated-binding drift](/quest/m3/wasm-sdk-zero-divergence.md) - settles `metrics_sdk`'s full wire-v4 encoder and zero-divergence JS facade first
 - [kixel-net PUBLISH ingest listener and emitter in native Rattle](/quest/m3/kixel-push-ingest.md) - provides the collector-side `Service::MoqPush` listener tested end to end
 
 ## Hosts

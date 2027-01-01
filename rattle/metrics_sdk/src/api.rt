@@ -1,15 +1,19 @@
 //! Stable, owned values at the browser boundary.
 
-use metrics_core::{Finite, Grant};
+ghost { from Rattle.metrics_core.specs use Text, ValidScope };
+ghost { from Rattle.metrics_serve.specs use view_path };
+ghost { from std.List use ◌++◌ };
+
+use metrics_core::{CoreError, Finite, Grant, NonNegativeFinite, Scope, valid_scope, valid_text};
 use metrics_live::frame::{meta_of, Frame};
 use metrics_query::QueryError;
 use metrics_query::parse::parse;
 use metrics_query::canonical::name_plan;
 use metrics_query::parse::parse_authorized;
-use metrics_serve::read_header;
-use metrics_sketch::{BucketLimit, ExpHistogram, Scale, SketchError};
-use std::num::MaybeNan;
-use metrics_wire::{Batch, CounterValue, GaugeValue, Labels, MetricSample, RunId, SampleValue, SeriesKind, WireError};
+use metrics_serve::{preset_track as track_of_preset, read_header};
+use metrics_sketch::{Bounds, BucketLimit, BucketRun, ExpHistogram, Scale, SketchError};
+use metrics_wire::{Batch, CounterValue, Event, GaugeValue, Labels, MetricSample, RunId, SampleValue, SeriesKind, WireError};
+use metrics_wire::model::{MAX_BATCH_EVENTS, MAX_BATCH_SAMPLES, MAX_NAME_BYTES};
 
 /// Exhaustive error categories exposed as `MetricsSdkError.code` in the browser.
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
@@ -40,6 +44,10 @@ impl SdkError {
             QueryError::Overflow => SdkError::Overflow,
             QueryError::TypeMismatch | QueryError::ResolutionUnavailable => SdkError::TypeMismatch,
         }
+    }
+
+    fn core(error: CoreError) -> SdkError {
+        match error { CoreError::Invalid => SdkError::Invalid, CoreError::Allocation => SdkError::Allocation }
     }
 
     fn wire(error: WireError) -> SdkError {
@@ -106,21 +114,82 @@ pub struct TimedGroup {
     pub kind: u8,
 }
 
-/// A validated label pair supplied to the batch encoder.
+/// A label of a sample or event, or a field of an event. The encoder validates it.
 #[derive(Drop)]
 pub struct BatchLabel {
     pub key: String,
     pub value: String,
 }
 
-/// One sample in a batch. `kind` is 0 for an integer counter and 1 for a float gauge.
-/// Counter values are unsigned integers, while gauge values are IEEE-754 bits.
-#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+/// An exponential histogram as its bucket runs, with each float as its IEEE-754 bits.
+#[derive(Drop)]
+pub struct BatchHistogram {
+    pub scale: i8,
+    pub max_buckets: u16,
+    pub zero_threshold_bits: u64,
+    pub zero_count: u64,
+    pub positive: Vec<BucketRun>,
+    pub negative: Vec<BucketRun>,
+    pub count: u64,
+    pub sum_bits: u64,
+    /// Both are there or neither is.
+    pub min_bits: Option<u64>,
+    pub max_bits: Option<u64>,
+}
+
+/// The value of one sample, with each float as its IEEE-754 bits.
+#[derive(Drop)]
+pub enum BatchValue {
+    CounterInt(u64),
+    CounterFloat(u64),
+    GaugeInt(i64),
+    GaugeFloat(u64),
+    Histogram(BatchHistogram),
+    EndOfSeries,
+}
+
+/// One sample of a batch. Its labels are added to those of the whole batch. A value has to be of its series kind, and only
+/// a cumulative kind can have a start.
+#[derive(Drop)]
 pub struct BatchSample {
     pub timestamp_ms: u64,
     pub start_ms: Option<u64>,
-    pub value_bits: u64,
-    pub kind: u8,
+    pub labels: Vec<BatchLabel>,
+    pub kind: SeriesKind,
+    pub value: BatchValue,
+}
+
+/// One structured event of a batch, whose kind is the name of the batch.
+#[derive(Drop)]
+pub struct BatchEvent {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub labels: Vec<BatchLabel>,
+    pub fields: Vec<BatchLabel>,
+}
+
+/// Whether this is a scope of `metrics_core`.
+pub fn validate_scope(scope: &str) -> Result<(), SdkError>
+    ensures accepts { ValidScope scope.now → result ≡ Ok tt }
+    ensures checks { result ≡ Ok tt → ValidScope scope.now }
+{
+    if valid_scope(scope) { Ok(()) } else { Err(SdkError::Invalid) }
+}
+
+/// Whether the wire can carry this as the name of a metric or the kind of an event.
+pub fn validate_metric_name(name: &str) -> Result<(), SdkError>
+    ensures accepts { Text name.now 256 → result ≡ Ok tt }
+    ensures checks { result ≡ Ok tt → Text name.now 256 }
+{
+    if valid_text(name, MAX_NAME_BYTES) { Ok(()) } else { Err(SdkError::Invalid) }
+}
+
+/// The track of a preset, for just the scopes and names that `metrics_serve` can have one for.
+pub fn preset_track(scope: &str, name: &str) -> Result<String, SdkError>
+    ensures { (path : _) → result ≡ Ok path → ValidScope scope.now × (path ≡ (scope.now ++ view_path) ++ name.now) }
+{
+    let scope = Scope::parse(scope).map_err(SdkError::core)?;
+    track_of_preset(&scope, name).map_err(SdkError::query)
 }
 
 /// Validates a complete ML01 frame and returns an owned flat-buffer copy.
@@ -194,57 +263,43 @@ pub fn wire_round_trip(bytes: &[u8]) -> Result<Vec<u8>, SdkError> {
     Batch::decode(bytes).map_err(SdkError::wire)?.encode().map_err(SdkError::wire)
 }
 
-/// Encodes a one-sample cumulative integer counter batch.
-pub fn encode_counter(
-    run_id: u128,
-    batch_id: u64,
-    timestamp_ms: u64,
-    scope: &str,
-    name: &str,
-    start_ms: Option<u64>,
-    value: u64,
-) -> Result<Vec<u8>, SdkError> {
-    let id = RunId::new(run_id).map_err(SdkError::wire)?;
-    let sample = MetricSample::new_typed(
-        timestamp_ms,
-        scope,
-        name,
-        Labels::empty(),
-        SeriesKind::CumulativeCounterInt,
-        start_ms,
-        SampleValue::Counter(CounterValue::Integer(value)),
-    ).map_err(SdkError::wire)?;
-    let mut batch = Batch::new(id, batch_id);
-    batch.push_sample(sample).map_err(SdkError::wire)?;
-    batch.encode().map_err(SdkError::wire)
+fn finite(bits: u64) -> Result<Finite, SdkError> { Finite::from_bits(bits).ok_or(SdkError::Invalid) }
+
+/// The labels of the batch and those of one sample. A key that both have is `NonCanonical`.
+fn labels_of(shared: &[BatchLabel], own: &[BatchLabel]) -> Result<Labels, SdkError> {
+    let mut labels = Labels::empty();
+    for label in shared { labels.insert(label.key.as_str(), label.value.as_str()).map_err(SdkError::wire)?; }
+    for label in own { labels.insert(label.key.as_str(), label.value.as_str()).map_err(SdkError::wire)?; }
+    Ok(labels)
 }
 
-/// Encodes a one-sample finite gauge batch.
-pub fn encode_gauge(
-    run_id: u128,
-    batch_id: u64,
-    timestamp_ms: u64,
-    scope: &str,
-    name: &str,
-    value: f64,
-) -> Result<Vec<u8>, SdkError> {
-    let id = RunId::new(run_id).map_err(SdkError::wire)?;
-    let finite = Finite::new(MaybeNan::new(value)).ok_or(SdkError::Invalid)?;
-    let sample = MetricSample::new_typed(
-        timestamp_ms,
-        scope,
-        name,
-        Labels::empty(),
-        SeriesKind::GaugeFloat,
-        None,
-        SampleValue::Gauge(GaugeValue::Float(finite)),
-    ).map_err(SdkError::wire)?;
-    let mut batch = Batch::new(id, batch_id);
-    batch.push_sample(sample).map_err(SdkError::wire)?;
-    batch.encode().map_err(SdkError::wire)
+fn histogram_of(of: BatchHistogram) -> Result<ExpHistogram, SdkError> {
+    let scale = Scale::new(of.scale).map_err(SdkError::sketch)?;
+    let limit = BucketLimit::new(of.max_buckets).map_err(SdkError::sketch)?;
+    let threshold = NonNegativeFinite::from_bits(of.zero_threshold_bits).ok_or(SdkError::Invalid)?;
+    let sum = finite(of.sum_bits)?;
+    let bounds = match (of.min_bits, of.max_bits) {
+        (Some(min), Some(max)) => Some(Bounds::new(finite(min)?, finite(max)?).map_err(SdkError::sketch)?),
+        (None, None) => None,
+        _ => return Err(SdkError::Invalid),
+    };
+    ExpHistogram::from_owned_runs(scale, limit, threshold, of.zero_count, of.positive, of.negative, of.count, sum, bounds)
+        .map_err(SdkError::sketch)
 }
 
-/// Encodes a bounded batch of samples sharing one metric destination and labels.
+fn value_of(value: BatchValue) -> Result<SampleValue, SdkError> {
+    Ok(match value {
+        BatchValue::CounterInt(value) => SampleValue::Counter(CounterValue::Integer(value)),
+        BatchValue::CounterFloat(bits) => SampleValue::Counter(CounterValue::Float(NonNegativeFinite::from_bits(bits).ok_or(SdkError::Invalid)?)),
+        BatchValue::GaugeInt(value) => SampleValue::Gauge(GaugeValue::Integer(value)),
+        BatchValue::GaugeFloat(bits) => SampleValue::Gauge(GaugeValue::Float(finite(bits)?)),
+        BatchValue::Histogram(histogram) => SampleValue::Histogram(histogram_of(histogram)?),
+        BatchValue::EndOfSeries => SampleValue::EndOfSeries,
+    })
+}
+
+/// Encodes a bounded v4 batch of one destination. `name` is the metric of each sample and the kind of each event, and
+/// `labels` are on all of them.
 pub fn encode_batch(
     run_id: u128,
     batch_id: u64,
@@ -252,39 +307,58 @@ pub fn encode_batch(
     name: &str,
     labels: Vec<BatchLabel>,
     samples: Vec<BatchSample>,
+    events: Vec<BatchEvent>,
 ) -> Result<Vec<u8>, SdkError> {
-    if samples.len() > metrics_wire::model::MAX_BATCH_SAMPLES { return Err(SdkError::Limit); }
-    let id = RunId::new(run_id).map_err(SdkError::wire)?;
-    let mut batch = Batch::new(id, batch_id);
+    if samples.len() > MAX_BATCH_SAMPLES || events.len() > MAX_BATCH_EVENTS { return Err(SdkError::Limit); }
+    let mut batch = Batch::new(RunId::new(run_id).map_err(SdkError::wire)?, batch_id);
     for sample in samples {
-        let mut owned_labels = Labels::empty();
-        for label in &labels {
-            owned_labels.insert(label.key.as_str(), label.value.as_str()).map_err(SdkError::wire)?;
-        }
-        let (series_kind, value) = match sample.kind {
-            0 => (SeriesKind::CumulativeCounterInt, SampleValue::Counter(CounterValue::Integer(sample.value_bits))),
-            1 => {
-                let finite = Finite::from_bits(sample.value_bits).ok_or(SdkError::Invalid)?;
-                (SeriesKind::GaugeFloat, SampleValue::Gauge(GaugeValue::Float(finite)))
-            }
-            _ => return Err(SdkError::Invalid),
-        };
-        let item = MetricSample::new_typed(
-            sample.timestamp_ms,
-            scope,
-            name,
-            owned_labels,
-            series_kind,
-            sample.start_ms,
-            value,
-        ).map_err(SdkError::wire)?;
+        let all = labels_of(&labels, &sample.labels)?;
+        let value = value_of(sample.value)?;
+        let item = MetricSample::new_typed(sample.timestamp_ms, scope, name, all, sample.kind, sample.start_ms, value).map_err(SdkError::wire)?;
         batch.push_sample(item).map_err(SdkError::wire)?;
+    }
+    for event in events {
+        let all = labels_of(&labels, &event.labels)?;
+        let mut item = Event::new(event.seq, event.timestamp_ms, scope, name, all).map_err(SdkError::wire)?;
+        for field in &event.fields { item.push_field(field.key.as_str(), field.value.as_str()).map_err(SdkError::wire)?; }
+        batch.push_event(item).map_err(SdkError::wire)?;
     }
     batch.encode().map_err(SdkError::wire)
 }
 
-/// Builds the proven exponential histogram from IEEE-754 bit patterns and
-/// returns the quantile as bits. This keeps non-finite values unrepresentable
+fn observed(values: &[u64], scale: i8, max_buckets: u16) -> Result<ExpHistogram, SdkError> {
+    let scale = Scale::new(scale).map_err(SdkError::sketch)?;
+    let limit = BucketLimit::new(max_buckets).map_err(SdkError::sketch)?;
+    let mut histogram = ExpHistogram::new(scale, limit);
+    for bits in values { histogram.observe(finite(*bits)?, 1).map_err(SdkError::sketch)?; }
+    Ok(histogram)
+}
+
+fn copy_runs(runs: &[BucketRun]) -> Result<Vec<BucketRun>, SdkError> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(runs.len()).map_err(|_| SdkError::Allocation)?;
+    copy.try_extend_from_copies(runs).map_err(|_| SdkError::Allocation)?;
+    Ok(copy)
+}
+
+/// Sketches values, given as IEEE-754 bits, into the histogram that `encode_batch` takes.
+pub fn sketch_histogram(values: &[u64], scale: i8, max_buckets: u16) -> Result<BatchHistogram, SdkError> {
+    let histogram = observed(values, scale, max_buckets)?;
+    Ok(BatchHistogram {
+        scale: histogram.scale().get(),
+        max_buckets: histogram.max_buckets().get(),
+        zero_threshold_bits: histogram.zero_threshold().finite().bits(),
+        zero_count: histogram.zero_count(),
+        positive: copy_runs(histogram.positive())?,
+        negative: copy_runs(histogram.negative())?,
+        count: histogram.count(),
+        sum_bits: histogram.sum().bits(),
+        min_bits: histogram.min().map(|value| value.bits()),
+        max_bits: histogram.max().map(|value| value.bits()),
+    })
+}
+
+/// Sketches values, given as IEEE-754 bits, and returns a quantile as bits. This keeps non-finite values unrepresentable
 /// across the JavaScript boundary and preserves exact output bits.
 pub fn histogram_quantile_bits(
     values: &[u64],
@@ -292,15 +366,8 @@ pub fn histogram_quantile_bits(
     max_buckets: u16,
     quantile_bits: u64,
 ) -> Result<Option<u64>, SdkError> {
-    let scale = Scale::new(scale).map_err(SdkError::sketch)?;
-    let limit = BucketLimit::new(max_buckets).map_err(SdkError::sketch)?;
-    let quantile = Finite::from_bits(quantile_bits).ok_or(SdkError::Invalid)?;
-    let mut histogram = ExpHistogram::new(scale, limit);
-    for bits in values {
-        let value = Finite::from_bits(*bits).ok_or(SdkError::Invalid)?;
-        histogram.observe(value, 1).map_err(SdkError::sketch)?;
-    }
-    Ok(Some(histogram.quantile(quantile).map_err(SdkError::sketch)?.map(|value| value.bits())).flatten())
+    let quantile = finite(quantile_bits)?;
+    Ok(observed(values, scale, max_buckets)?.quantile(quantile).map_err(SdkError::sketch)?.map(|value| value.bits()))
 }
 
 /// Computes a finite gauge delta from exact IEEE-754 bit patterns.

@@ -1,53 +1,19 @@
 import type {
   DataQuality,
   DecodedFrame,
+  ExponentialHistogram,
   LabelPair,
   TelemetrySample,
   TimedGroupHeader,
   WasmMetricsFacade,
 } from "./types.js";
-import * as generatedModule from "../generated/index.mjs";
+import { instantiate, type Api, type Region } from "../generated/index.mjs";
 
-type Owned = object;
-type Region = Owned & {
-  fill<T>(run: (bytes: Uint8Array) => T): T;
-};
-type ResultHandle = Owned;
-type TypeBinding = { split(value: Owned): any; make?(value: any, fields?: Record<string, bigint>): Owned };
-type RawApi = {
-  arena<T>(run: () => T): T;
-  copy(bytes: Uint8Array): Region;
-  copyBytes(value: Owned): Uint8Array;
-  reserve(length: number): Region;
-  metrics_sdk: {
-    readonly BatchLabel: { make(fields: { key: Owned; value: Owned }): Owned };
-    readonly BatchSample: { make(fields: { timestamp_ms: bigint; start_ms: Owned; value_bits: bigint; kind: number }): Owned };
-    readonly DecodedFrame: { split(value: Owned): { fields: Record<string, unknown> } };
-    readonly SdkError: { split(value: Owned): { tag: string } };
-    readonly TimedGroup: { split(value: Owned): { fields: Record<string, unknown> } };
-    decode_frame(bytes: Region): ResultHandle;
-    timed_group_header(bytes: Region): ResultHandle;
-    query_track(query: Region): ResultHandle;
-    query_plan(query: Region): ResultHandle;
-    authorized_track(query: Region, grant: Region): ResultHandle;
-    wire_round_trip(bytes: Region): ResultHandle;
-    encode_counter(runId: bigint, batchId: bigint, timestampMs: bigint, scope: Region, name: Region, startMs: Owned, value: bigint): ResultHandle;
-    encode_gauge(runId: bigint, batchId: bigint, timestampMs: bigint, scope: Region, name: Region, value: number): ResultHandle;
-    encode_batch(runId: bigint, batchId: bigint, scope: Region, name: Region, labels: Owned, samples: Owned): ResultHandle;
-    histogram_quantile_bits(values: Region, scale: number, maxBuckets: number, quantileBits: bigint): ResultHandle;
-    delta_bits(previousBits: bigint, currentBits: bigint): ResultHandle;
-  };
-  types: {
-    readonly String: { make(value: string): Owned; split(value: Owned): string };
-    readonly Vec_u8: { split(value: Owned): Uint8Array };
-    readonly Vec_metrics_sdk_api_BatchLabel: TypeBinding & { make(values: Iterable<Owned>): Owned };
-    readonly Vec_metrics_sdk_api_BatchSample: TypeBinding & { make(values: Iterable<Owned>): Owned };
-    readonly Option_u64: { make(tag: "None" | "Some", fields: Record<string, bigint>): Owned; split(value: Owned): { tag: string; fields: Record<string, bigint> } };
-    readonly [name: string]: TypeBinding;
-  };
-};
-
-type GeneratedModule = { instantiate(wasm: ArrayBuffer | Uint8Array, json: string): Promise<RawApi> };
+type Sdk = Api["metrics_sdk"];
+/** A handle that a function of the generated API takes or gives. */
+type Made<T extends { make: (...args: never[]) => unknown }> = ReturnType<T["make"]>;
+type Labels = Made<Api["types"]["Vec_metrics_sdk_api_BatchLabel"]>;
+type Failure = { readonly tag: "Err"; readonly fields: { readonly _0: Made<Sdk["SdkError"]> } };
 
 export class MetricsSdkError extends Error {
   readonly code: string;
@@ -58,44 +24,37 @@ export class MetricsSdkError extends Error {
   }
 }
 
-function resultName(name: string): string {
-  return `Result_${name}_metrics_sdk_api_SdkError`;
+function unwrap<T>(api: Api, result: { readonly tag: "Ok"; readonly fields: { readonly _0: T } } | Failure, operation: string): T {
+  if (result.tag === "Err") throw new MetricsSdkError(operation, api.metrics_sdk.SdkError.split(result.fields._0).tag);
+  return result.fields._0;
 }
 
-function unwrap(api: RawApi, name: string, value: ResultHandle, operation: string): any {
-  const binding = api.types[resultName(name)];
-  if (binding === undefined) throw new MetricsSdkError(operation, "Unsupported");
-  const split = binding.split(value);
-  if (split.tag === "Err") {
-    throw new MetricsSdkError(operation, api.metrics_sdk.SdkError.split(split.fields._0).tag);
-  }
-  return split.fields._0!;
+function textRegion(api: Api, text: string): Region {
+  return api.copy(new TextEncoder().encode(wellFormed(text)));
 }
 
-function textRegion(api: RawApi, text: string): Region {
-  return api.copy(new TextEncoder().encode(text));
+/** UTF-8 has no lone surrogate. An encoder would replace it, and so name something else than what was asked for. */
+function wellFormed(text: string): string {
+  if (/\p{Surrogate}/u.test(text)) throw new MetricsSdkError("text input", "InvalidUtf8");
+  return text;
 }
 
-function frameKind(value: unknown): "groups" | "events" {
+function frameKind(value: number): "groups" | "events" {
   if (value === 0) return "groups";
   if (value === 1) return "events";
   throw new MetricsSdkError("decode_frame", "Invalid");
 }
 
-function bigint(value: unknown): bigint {
-  return BigInt(value as bigint | number);
-}
-
 /** Adapter over the exact generated snek-js ABI. It owns every handle in an arena. */
 export class GeneratedMetricsWasm implements WasmMetricsFacade {
-  constructor(private readonly api: RawApi) {}
+  constructor(private readonly api: Api) {}
 
   decodeFrame(bytes: Uint8Array): DecodedFrame {
     return this.api.arena(() => {
       const frame = this.api.metrics_sdk.DecodedFrame.split(
-        unwrap(this.api, "metrics_sdk_api_DecodedFrame", this.api.metrics_sdk.decode_frame(this.api.copy(bytes)), "decode_frame"),
+        unwrap(this.api, this.api.types.Result_metrics_sdk_api_DecodedFrame_metrics_sdk_api_SdkError.split(this.api.metrics_sdk.decode_frame(this.api.copy(bytes))), "decode_frame"),
       ).fields;
-      const owned = this.api.copyBytes(frame.bytes as Owned);
+      const owned = this.api.copyBytes(frame.bytes);
       const layout = {
         numbersAt: Number(frame.numbers_at),
         idsAt: Number(frame.ids_at),
@@ -109,11 +68,11 @@ export class GeneratedMetricsWasm implements WasmMetricsFacade {
         keyMaskWords: Number(frame.key_mask_words),
       };
       const kind = frameKind(frame.kind);
-      const rows = Number(frame.rows);
-      const columns = Number(frame.columns);
-      const named = Number(frame.named);
+      const rows = frame.rows;
+      const columns = frame.columns;
+      const named = frame.named;
       const base = owned.byteOffset;
-      const removedIds = new Uint32Array(owned.buffer, base + layout.removedAt, Number(frame.removed));
+      const removedIds = new Uint32Array(owned.buffer, base + layout.removedAt, frame.removed);
       const rowMask = new BigUint64Array(owned.buffer, base + layout.masksAt, layout.rowMaskWords);
       const foldedMask = new BigUint64Array(owned.buffer, base + layout.masksAt + layout.rowMaskWords * 8, layout.keyMaskWords);
       const stringEnds = new Uint32Array(owned.buffer, base + layout.endsAt, layout.stringCount);
@@ -130,18 +89,18 @@ export class GeneratedMetricsWasm implements WasmMetricsFacade {
         bytes: owned,
         removedIds, rowMask, foldedMask, stringEnds, strings, text, layout, foldedKeys,
         kind,
-        isKeyframe: Boolean(frame.is_keyframe),
-        quality: Number(frame.quality) as DataQuality,
+        isKeyframe: frame.is_keyframe,
+        quality: (frame.quality as number) as DataQuality,
         qualityByScope: new Map(),
-        sequence: bigint(frame.sequence),
-        timestampMs: bigint(frame.timestamp_ms),
+        sequence: frame.sequence,
+        timestampMs: frame.timestamp_ms,
         rows,
         named,
         columns,
-        removed: Number(frame.removed),
-        mismatched: Number(frame.mismatched),
-        folded: Number(frame.folded),
-        excluded: Number(frame.excluded),
+        removed: frame.removed,
+        mismatched: frame.mismatched,
+        folded: frame.folded,
+        excluded: frame.excluded,
       };
       if (kind === "groups") {
         return {
@@ -163,13 +122,13 @@ export class GeneratedMetricsWasm implements WasmMetricsFacade {
   timedGroupHeader(bytes: Uint8Array): TimedGroupHeader {
     return this.api.arena(() => {
       const header = this.api.metrics_sdk.TimedGroup.split(
-        unwrap(this.api, "metrics_sdk_api_TimedGroup", this.api.metrics_sdk.timed_group_header(this.api.copy(bytes)), "timed_group_header"),
+        unwrap(this.api, this.api.types.Result_metrics_sdk_api_TimedGroup_metrics_sdk_api_SdkError.split(this.api.metrics_sdk.timed_group_header(this.api.copy(bytes))), "timed_group_header"),
       ).fields;
       return {
-        groupStartMs: bigint(header.group_start_ms),
-        sequence: bigint(header.sequence),
-        quality: Number(header.quality) as DataQuality,
-        isKeyframe: Boolean(header.is_keyframe),
+        groupStartMs: header.group_start_ms,
+        sequence: header.sequence,
+        quality: (header.quality as number) as DataQuality,
+        isKeyframe: header.is_keyframe,
         kind: frameKind(header.kind),
       };
     });
@@ -177,85 +136,186 @@ export class GeneratedMetricsWasm implements WasmMetricsFacade {
 
   queryTrack(query: string): string {
     return this.api.arena(() => {
-      const value = unwrap(this.api, "String", this.api.metrics_sdk.query_track(textRegion(this.api, query)), "query_track");
+      const value = unwrap(this.api, this.api.types.Result_String_metrics_sdk_api_SdkError.split(this.api.metrics_sdk.query_track(textRegion(this.api, query))), "query_track");
       return this.api.types.String.split(value);
     });
   }
 
   queryPlan(query: string): Uint8Array {
-    return this.api.arena(() => this.api.copyBytes(unwrap(this.api, "Vec_u8", this.api.metrics_sdk.query_plan(textRegion(this.api, query)), "query_plan")));
+    return this.api.arena(() => this.api.copyBytes(unwrap(this.api, this.api.types.Result_Vec_u8_metrics_sdk_api_SdkError.split(this.api.metrics_sdk.query_plan(textRegion(this.api, query))), "query_plan")));
   }
 
   authorizedTrack(query: string, grant: string): string {
     return this.api.arena(() => {
-      const value = unwrap(this.api, "String", this.api.metrics_sdk.authorized_track(textRegion(this.api, query), textRegion(this.api, grant)), "authorized_track");
+      const value = unwrap(this.api, this.api.types.Result_String_metrics_sdk_api_SdkError.split(this.api.metrics_sdk.authorized_track(textRegion(this.api, query), textRegion(this.api, grant))), "authorized_track");
       return this.api.types.String.split(value);
     });
   }
 
   wireRoundTrip(bytes: Uint8Array): Uint8Array {
-    return this.api.arena(() => this.api.copyBytes(unwrap(this.api, "Vec_u8", this.api.metrics_sdk.wire_round_trip(this.api.copy(bytes)), "wire_round_trip")));
+    return this.api.arena(() => this.api.copyBytes(unwrap(this.api, this.api.types.Result_Vec_u8_metrics_sdk_api_SdkError.split(this.api.metrics_sdk.wire_round_trip(this.api.copy(bytes))), "wire_round_trip")));
   }
 
-  encodeCounter(input: Parameters<WasmMetricsFacade["encodeCounter"]>[0]): Uint8Array {
-    return this.api.arena(() => {
-      const start = input.startMs === undefined
-        ? this.api.types.Option_u64.make("None", {})
-        : this.api.types.Option_u64.make("Some", { _0: input.startMs });
-      const value = unwrap(this.api, "Vec_u8", this.api.metrics_sdk.encode_counter(
-        input.runId, input.batchId, input.timestampMs, textRegion(this.api, input.scope), textRegion(this.api, input.name), start, input.value,
-      ), "encode_counter");
-      return this.api.copyBytes(value);
+  validateScope(scope: string): void {
+    this.api.arena(() => {
+      const { Result_unit_metrics_sdk_api_SdkError: result } = this.api.types;
+      unwrap(this.api, result.split(this.api.metrics_sdk.validate_scope(textRegion(this.api, scope))), "validate_scope");
     });
   }
 
-  encodeGauge(input: Parameters<WasmMetricsFacade["encodeGauge"]>[0]): Uint8Array {
+  validateMetricName(name: string): void {
+    this.api.arena(() => {
+      const { Result_unit_metrics_sdk_api_SdkError: result } = this.api.types;
+      unwrap(this.api, result.split(this.api.metrics_sdk.validate_metric_name(textRegion(this.api, name))), "validate_metric_name");
+    });
+  }
+
+  presetTrack(scope: string, name: string): string {
     return this.api.arena(() => {
-      const value = unwrap(this.api, "Vec_u8", this.api.metrics_sdk.encode_gauge(
-        input.runId, input.batchId, input.timestampMs, textRegion(this.api, input.scope), textRegion(this.api, input.name), input.value,
-      ), "encode_gauge");
-      return this.api.copyBytes(value);
+      const { Result_String_metrics_sdk_api_SdkError: result, String: text } = this.api.types;
+      const track = this.api.metrics_sdk.preset_track(textRegion(this.api, scope), textRegion(this.api, name));
+      return text.split(unwrap(this.api, result.split(track), "preset_track"));
     });
   }
 
   encodeBatch(input: Parameters<WasmMetricsFacade["encodeBatch"]>[0]): Uint8Array {
     return this.api.arena(() => {
-      const labels = this.api.types.Vec_metrics_sdk_api_BatchLabel.make((input.labels ?? []).map((label: LabelPair) =>
-        this.api.metrics_sdk.BatchLabel.make({
-          key: this.api.types.String.make(label.key),
-          value: this.api.types.String.make(label.value),
-        }),
-      ));
-      const samples = this.api.types.Vec_metrics_sdk_api_BatchSample.make(input.samples.map((sample: TelemetrySample) => {
-        const isCounter = sample.kind === "counter";
-        return this.api.metrics_sdk.BatchSample.make({
-          timestamp_ms: sample.timestampMs,
-          start_ms: this.api.types.Option_u64.make(isCounter && sample.startMs !== undefined ? "Some" : "None", isCounter && sample.startMs !== undefined ? { _0: sample.startMs } : {}),
-          value_bits: isCounter ? sample.value : floatBits(sample.value),
-          kind: isCounter ? 0 : 1,
-        });
-      }));
-      const value = unwrap(this.api, "Vec_u8", this.api.metrics_sdk.encode_batch(
-        input.runId, input.batchId, textRegion(this.api, input.scope), textRegion(this.api, input.name), labels, samples,
-      ), "encode_batch");
-      return this.api.copyBytes(value);
+      const { metrics_sdk: sdk, types } = this.api;
+      const samples: Made<Sdk["BatchSample"]>[] = [];
+      const events: Made<Sdk["BatchEvent"]>[] = [];
+      for (const sample of input.samples) {
+        const labels = this.labels(sample.labels);
+        if (sample.kind === "event") {
+          events.push(sdk.BatchEvent.make({ seq: sample.seq, timestamp_ms: sample.timestampMs, labels, fields: this.labels(sample.fields) }));
+        } else {
+          const start = "startMs" in sample ? sample.startMs : undefined;
+          samples.push(sdk.BatchSample.make({ timestamp_ms: sample.timestampMs, start_ms: this.option(start), labels, ...this.valueOf(sample) }));
+        }
+      }
+      const bytes = sdk.encode_batch(
+        input.runId, input.batchId, textRegion(this.api, input.scope), textRegion(this.api, input.name), this.labels(input.labels),
+        types.Vec_metrics_sdk_api_BatchSample.make(samples), types.Vec_metrics_sdk_api_BatchEvent.make(events),
+      );
+      return this.api.copyBytes(unwrap(this.api, types.Result_Vec_u8_metrics_sdk_api_SdkError.split(bytes), "encode_batch"));
+    });
+  }
+
+  histogram(values: readonly number[], scale: number, maxBuckets: number): ExponentialHistogram {
+    return this.api.arena(() => {
+      const { metrics_sdk: sdk, metrics_sketch: sketch, types } = this.api;
+      const result = types.Result_metrics_sdk_api_BatchHistogram_metrics_sdk_api_SdkError.split(sdk.sketch_histogram(this.floats(values), scale, maxBuckets));
+      const made = sdk.BatchHistogram.split(unwrap(this.api, result, "sketch_histogram")).fields;
+      const runs = (value: typeof made.positive) => types.Vec_metrics_sketch_exp_BucketRun.split(value).map((run) => {
+        const { offset, count } = sketch.BucketRun.split(run).fields;
+        return { offset, count };
+      });
+      const min = types.Option_u64.split(made.min_bits);
+      const max = types.Option_u64.split(made.max_bits);
+      return {
+        scale: made.scale,
+        maxBuckets: made.max_buckets,
+        zeroThreshold: bitsFloat(made.zero_threshold_bits),
+        zeroCount: made.zero_count,
+        positive: runs(made.positive),
+        negative: runs(made.negative),
+        count: made.count,
+        sum: bitsFloat(made.sum_bits),
+        ...(min.tag === "Some" ? { min: bitsFloat(min.fields._0) } : {}),
+        ...(max.tag === "Some" ? { max: bitsFloat(max.fields._0) } : {}),
+      };
     });
   }
 
   histogramQuantile(values: readonly number[], scale: number, maxBuckets: number, quantile: number): number | undefined {
     return this.api.arena(() => {
-      const bits = new BigUint64Array(values.length);
-      const view = new DataView(bits.buffer);
-      values.forEach((value, index) => view.setBigUint64(index * 8, BigInt.asUintN(64, floatBits(value)), true));
-      const region = this.api.reserve(bits.byteLength);
-      region.fill((target) => target.set(new Uint8Array(bits.buffer)));
-      const option = this.api.types.Option_u64.split(unwrap(this.api, "Option_u64", this.api.metrics_sdk.histogram_quantile_bits(region, scale, maxBuckets, floatBits(quantile)), "histogram_quantile_bits"));
-      return option.tag === "Some" ? bitsFloat(option.fields._0!) : undefined;
+      const { metrics_sdk: sdk, types } = this.api;
+      const result = types.Result_Option_u64_metrics_sdk_api_SdkError.split(
+        sdk.histogram_quantile_bits(this.floats(values), scale, maxBuckets, floatBits(quantile)),
+      );
+      const option = types.Option_u64.split(unwrap(this.api, result, "histogram_quantile_bits"));
+      return option.tag === "Some" ? bitsFloat(option.fields._0) : undefined;
     });
   }
 
   delta(previous: number, current: number): number {
-    return this.api.arena(() => bitsFloat(unwrap(this.api, "u64", this.api.metrics_sdk.delta_bits(floatBits(previous), floatBits(current)), "delta_bits") as unknown as bigint));
+    return this.api.arena(() => bitsFloat(unwrap(this.api, this.api.types.Result_u64_metrics_sdk_api_SdkError.split(this.api.metrics_sdk.delta_bits(floatBits(previous), floatBits(current))), "delta_bits")));
+  }
+
+  private option(value: bigint | undefined): Made<Api["types"]["Option_u64"]> {
+    const { Option_u64: option } = this.api.types;
+    return value === undefined ? option.make("None", {}) : option.make("Some", { _0: value });
+  }
+
+  private labels(pairs: readonly LabelPair[] = []): Labels {
+    const { metrics_sdk: sdk, types } = this.api;
+    return types.Vec_metrics_sdk_api_BatchLabel.make(pairs.map(({ key, value }) =>
+      sdk.BatchLabel.make({ key: this.text(key), value: this.text(value) })));
+  }
+
+  private text(value: string): Made<Api["types"]["String"]> {
+    return this.api.types.String.make(wellFormed(value));
+  }
+
+  /** Lends floats as their bits. */
+  private floats(values: readonly number[]): Region {
+    const region = this.api.reserve(values.length * 8);
+    region.fill((target) => {
+      const view = new DataView(target.buffer, target.byteOffset, target.byteLength);
+      values.forEach((value, index) => view.setBigUint64(index * 8, floatBits(value), true));
+    });
+    return region;
+  }
+
+  private runs(runs: ExponentialHistogram["positive"]): Made<Api["types"]["Vec_metrics_sketch_exp_BucketRun"]> {
+    const { metrics_sketch: sketch, types } = this.api;
+    return types.Vec_metrics_sketch_exp_BucketRun.make(runs.map(({ offset, count }) => sketch.BucketRun.make({ offset, count })));
+  }
+
+  /** The series kind and value of a sample. What they can't be together is for Rattle to say. */
+  private valueOf(sample: Exclude<TelemetrySample, { kind: "event" }>): { kind: Made<Api["metrics_wire"]["SeriesKind"]>; value: Made<Sdk["BatchValue"]> } {
+    const { metrics_sdk: { BatchValue: value, BatchHistogram: histogram }, metrics_wire: { SeriesKind: kind } } = this.api;
+    switch (sample.kind) {
+      case "counter":
+        if (typeof sample.value === "bigint") {
+          return {
+            kind: sample.windowMs === undefined ? kind.make("CumulativeCounterInt", {}) : kind.make("DeltaCounterInt", { window_ms: sample.windowMs }),
+            value: value.make("CounterInt", { _0: sample.value }),
+          };
+        }
+        return {
+          kind: sample.windowMs === undefined ? kind.make("CumulativeCounterFloat", {}) : kind.make("DeltaCounterFloat", { window_ms: sample.windowMs }),
+          value: value.make("CounterFloat", { _0: floatBits(sample.value) }),
+        };
+      case "gauge":
+        return typeof sample.value === "bigint"
+          ? { kind: kind.make("GaugeInt", {}), value: value.make("GaugeInt", { _0: sample.value }) }
+          : { kind: kind.make("GaugeFloat", {}), value: value.make("GaugeFloat", { _0: floatBits(sample.value) }) };
+      case "histogram": {
+        const of = sample.value;
+        return {
+          kind: sample.windowMs === undefined ? kind.make("CumulativeHistogram", {}) : kind.make("DeltaHistogram", { window_ms: sample.windowMs }),
+          value: value.make("Histogram", {
+            _0: histogram.make({
+              scale: of.scale,
+              max_buckets: of.maxBuckets,
+              zero_threshold_bits: floatBits(of.zeroThreshold),
+              zero_count: of.zeroCount,
+              positive: this.runs(of.positive),
+              negative: this.runs(of.negative),
+              count: of.count,
+              sum_bits: floatBits(of.sum),
+              min_bits: this.option(of.min === undefined ? undefined : floatBits(of.min)),
+              max_bits: this.option(of.max === undefined ? undefined : floatBits(of.max)),
+            }),
+          }),
+        };
+      }
+      case "end":
+        return { kind: kind.make("UntypedEndOfSeries", {}), value: value.make("EndOfSeries", {}) };
+      default:
+        // A caller without types could ask for a kind that there is none of.
+        throw new MetricsSdkError("encode_batch", "Unsupported");
+    }
   }
 }
 
@@ -301,18 +361,18 @@ function stringsFromEnds(text: string, ends: Uint32Array): readonly string[] {
 
 /** Loads the generated module emitted by `snek js --size`. */
 export async function loadGeneratedMetricsWasm(): Promise<WasmMetricsFacade> {
-  const module = generatedModule as unknown as GeneratedModule;
+  // The module's own `load` passes these names through a variable. A bundler only emits what a literal URL names.
+  // Once `snek js` writes literals, call `load` instead and drop the exception for its warning in test/bundle/check.mjs.
   const wasmUrl = new URL("../generated/index.wasm", import.meta.url);
   const jsonUrl = new URL("../generated/index.json", import.meta.url);
   if (wasmUrl.protocol === "file:") {
-    // Keep the specifier out of browser bundler static resolution while preserving the
-    // generated loader's literal URLs for asset handling.
+    // Keep the specifier of Node's module out of what a browser bundler resolves.
     const fs = "node:fs/promises";
     const { readFile } = await import(/* webpackIgnore: true */ /* @vite-ignore */ fs);
-    return new GeneratedMetricsWasm(await module.instantiate(await readFile(wasmUrl), await readFile(jsonUrl, "utf8")));
+    return new GeneratedMetricsWasm(await instantiate(await readFile(wasmUrl), await readFile(jsonUrl, "utf8")));
   }
   const [wasmResponse, jsonResponse] = await Promise.all([fetch(wasmUrl), fetch(jsonUrl)]);
   if (!wasmResponse.ok) throw new Error(`index.wasm: ${wasmResponse.status}`);
   if (!jsonResponse.ok) throw new Error(`index.json: ${jsonResponse.status}`);
-  return new GeneratedMetricsWasm(await module.instantiate(await wasmResponse.arrayBuffer(), await jsonResponse.text()));
+  return new GeneratedMetricsWasm(await instantiate(await wasmResponse.arrayBuffer(), await jsonResponse.text()));
 }

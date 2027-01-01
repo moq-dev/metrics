@@ -1,0 +1,171 @@
+//! Small contract cases, which the interpreter, Rust and wasm run alike.
+
+use metrics_core::Grant;
+use metrics_query::QueryError;
+use metrics_serve::TrackRouter;
+use metrics_wire::{Batch, CounterValue, GaugeValue, SampleKind, SeriesKind};
+use crate::api::*;
+
+/// No answer of any case but for one that broke its contract.
+const BROKEN: u64 = 0xbad;
+
+fn code(error: SdkError) -> u64 {
+    match error {
+        SdkError::Invalid => 0x101,
+        SdkError::InvalidUtf8 => 0x102,
+        SdkError::Limit => 0x103,
+        SdkError::Allocation => 0x104,
+        SdkError::Unauthorized => 0x105,
+        SdkError::NonCanonical => 0x106,
+        SdkError::Truncated => 0x107,
+        SdkError::Unsupported => 0x108,
+        SdkError::Overflow => 0x109,
+        SdkError::TypeMismatch => 0x10a,
+    }
+}
+
+/// A scope and a name, apart by a byte that no text has.
+fn scope_and_name(data: &[u8]) -> Option<(&str, &str)> {
+    let at = data.iter().position(|byte| *byte == 0xff)?;
+    let scope = std::str::from_utf8(data.get(..at)?).ok()?;
+    let name = std::str::from_utf8(data.get(at.checked_add(1)?..)?).ok()?;
+    Some((scope, name))
+}
+
+/// Whether the router of the server takes this name for a preset, and then finds it on the track that we give.
+fn is_served(name: &str) -> Result<bool, QueryError> {
+    let mut router = TrackRouter::new("a/b")?;
+    let is_taken = match router.add_preset(name, "metrics('a/b/**','bytes') | sum") {
+        Ok(()) => true,
+        Err(QueryError::Invalid) => false,
+        Err(error) => return Err(error),
+    };
+    let Ok(track) = preset_track("a/b", name) else { return if is_taken { Err(QueryError::Unauthorized) } else { Ok(false) }; };
+    let grant = Grant::parse("a").map_err(|_| QueryError::Allocation)?;
+    router.resolve_for(track.as_str(), grant)?;
+    Ok(true)
+}
+
+/// What a scope and a name are good for: 1 for a scope, 2 for a metric name, 4 for a preset name and 8 for a preset track.
+/// The server has to agree on each.
+pub fn name_case(data: &[u8]) -> u64 {
+    let Some((scope, name)) = scope_and_name(data) else { return code(SdkError::InvalidUtf8); };
+    let is_scope = validate_scope(scope).is_ok();
+    if is_scope != TrackRouter::new(scope).is_ok() { return BROKEN; }
+    let Ok(is_preset) = is_served(name) else { return BROKEN; };
+    let is_track = match preset_track(scope, name) {
+        Ok(_) => true,
+        Err(SdkError::Limit) => false,
+        Err(_) => { if is_scope && is_preset { return BROKEN; } false }
+    };
+    if is_track && !(is_scope && is_preset) { return BROKEN; }
+    (is_scope as u64) | ((validate_metric_name(name).is_ok() as u64) << 1) | ((is_preset as u64) << 2) | ((is_track as u64) << 3)
+}
+
+fn one_half() -> u64 { 0x3fe0_0000_0000_0000 }
+
+/// Encodes a sample of the kind and the value that two bytes pick. Gives 0 if it reads back as such, or else the error.
+pub fn kind_case(data: &[u8]) -> u64 {
+    let (Some(kind), Some(value)) = (data.first(), data.get(1)) else { return code(SdkError::Truncated); };
+    let kind = match *kind {
+        0 => SeriesKind::DeltaCounterInt { window_ms: 1000 },
+        1 => SeriesKind::DeltaCounterFloat { window_ms: 1000 },
+        2 => SeriesKind::DeltaHistogram { window_ms: 1000 },
+        3 => SeriesKind::CumulativeCounterInt,
+        4 => SeriesKind::CumulativeCounterFloat,
+        5 => SeriesKind::CumulativeHistogram,
+        6 => SeriesKind::GaugeInt,
+        7 => SeriesKind::GaugeFloat,
+        8 => SeriesKind::UntypedEndOfSeries,
+        _ => SeriesKind::DeltaCounterInt { window_ms: 0 },
+    };
+    let (value, expected) = match *value {
+        0 => (BatchValue::CounterInt(7), SampleKind::Counter),
+        1 => (BatchValue::CounterFloat(one_half()), SampleKind::Counter),
+        2 => (BatchValue::GaugeInt(-7), SampleKind::Gauge),
+        3 => (BatchValue::GaugeFloat(one_half()), SampleKind::Gauge),
+        4 => match sketch_histogram(&[one_half()], 8, 160) {
+            Ok(histogram) => (BatchValue::Histogram(histogram), SampleKind::Histogram),
+            Err(error) => return code(error),
+        },
+        _ => (BatchValue::EndOfSeries, SampleKind::EndOfSeries),
+    };
+    let mut samples = Vec::new();
+    if samples.try_push(BatchSample { timestamp_ms: 10, start_ms: None, labels: Vec::new(), kind, value }).is_err() { return BROKEN; }
+    let bytes = match encode_batch(1, 2, "a/b", "c", Vec::new(), samples, Vec::new()) { Ok(bytes) => bytes, Err(error) => return code(error) };
+    let Ok(batch) = Batch::decode(&bytes) else { return BROKEN; };
+    if batch.sample_count() != 1 || batch.sample_series_kind(0) != Some(kind) || batch.sample_kind(0) != Some(expected) { return BROKEN; }
+    0
+}
+
+fn owned(text: &str) -> Result<String, SdkError> {
+    let mut value = String::new();
+    value.try_push_str(text).map_err(|_| SdkError::Allocation)?;
+    Ok(value)
+}
+
+fn pair(key: &str, value: &str) -> Result<Vec<BatchLabel>, SdkError> {
+    let mut pairs = Vec::new();
+    pairs.try_push(BatchLabel { key: owned(key)?, value: owned(value)? }).map_err(|_| SdkError::Allocation)?;
+    Ok(pairs)
+}
+
+fn add(samples: &mut Vec<BatchSample>, timestamp_ms: u64, start_ms: Option<u64>, kind: SeriesKind, value: BatchValue) -> Result<(), SdkError> {
+    samples.try_push(BatchSample { timestamp_ms, start_ms, labels: Vec::new(), kind, value }).map_err(|_| SdkError::Allocation)
+}
+
+/// A sample of each value and an event, which is what `tests/fixtures/metrics_sdk_batch.hex` has.
+fn full_batch() -> Result<Vec<u8>, SdkError> {
+    let window_ms = 1000;
+    let mut samples = Vec::new();
+    let value = BatchValue::CounterInt(9);
+    samples.try_push(BatchSample { timestamp_ms: 10, start_ms: None, labels: pair("code", "200")?, kind: SeriesKind::DeltaCounterInt { window_ms }, value })
+        .map_err(|_| SdkError::Allocation)?;
+    add(&mut samples, 11, Some(1), SeriesKind::CumulativeCounterInt, BatchValue::CounterInt(9_007_199_254_740_993))?;
+    add(&mut samples, 12, None, SeriesKind::CumulativeCounterFloat, BatchValue::CounterFloat(one_half()))?;
+    add(&mut samples, 13, None, SeriesKind::GaugeInt, BatchValue::GaugeInt(-7))?;
+    add(&mut samples, 14, None, SeriesKind::GaugeFloat, BatchValue::GaugeFloat(one_half()))?;
+    // 0.5, 2, 2, -1 and 0.
+    let histogram = sketch_histogram(&[one_half(), 0x4000_0000_0000_0000, 0x4000_0000_0000_0000, 0xbff0_0000_0000_0000, 0], 2, 160)?;
+    add(&mut samples, 15, None, SeriesKind::DeltaHistogram { window_ms }, BatchValue::Histogram(histogram))?;
+    add(&mut samples, 16, None, SeriesKind::UntypedEndOfSeries, BatchValue::EndOfSeries)?;
+    let mut events = Vec::new();
+    events.try_push(BatchEvent { seq: 42, timestamp_ms: 17, labels: pair("code", "500")?, fields: pair("outcome", "failed")? }).map_err(|_| SdkError::Allocation)?;
+    encode_batch(1, 3, "tenant/service", "requests", pair("region", "eu")?, samples, events)
+}
+
+/// Whether these bytes are those of the full batch, and say all that went into it.
+pub fn batch_case(data: &[u8]) -> bool {
+    let Ok(encoded) = full_batch() else { return false; };
+    if encoded.as_slice() != data { return false; }
+    let Ok(batch) = Batch::decode(data) else { return false; };
+    if batch.run_id() != 1 || batch.batch_id() != 3 || batch.sample_count() != 7 || batch.event_count() != 1 { return false; }
+    for index in 0..7u32 {
+        if batch.sample_scope(index) != Some("tenant/service") || batch.sample_name(index) != Some("requests") { return false; }
+        if batch.sample_timestamp_ms(index) != Some(10 + index as u64) || batch.sample_label_count(index) != Some(if index == 0 { 2 } else { 1 }) { return false; }
+    }
+    if batch.sample_label_value(0, 0) != Some("200") || batch.sample_label_value(0, 1) != Some("eu") || batch.sample_label_value(1, 0) != Some("eu") { return false; }
+    if batch.sample_series_kind(0) != Some(SeriesKind::DeltaCounterInt { window_ms: 1000 }) || batch.sample_counter(0) != Some(CounterValue::Integer(9)) { return false; }
+    if batch.sample_start_ms(1) != Some(1) || batch.sample_counter(1) != Some(CounterValue::Integer(9_007_199_254_740_993)) { return false; }
+    if !matches!(batch.sample_counter(2), Some(CounterValue::Float(value)) if value.bits() == one_half()) { return false; }
+    if batch.sample_gauge(3) != Some(GaugeValue::Integer(-7)) { return false; }
+    if !matches!(batch.sample_gauge(4), Some(GaugeValue::Float(value)) if value.bits() == one_half()) { return false; }
+    let Some(histogram) = batch.sample_histogram(5) else { return false; };
+    if histogram.scale != 2 || histogram.count != 5 || histogram.zero_count != 1 || histogram.positive_runs != 2 || histogram.negative_runs != 1 { return false; }
+    // The sum is 3.5, from -1 to 2.
+    if histogram.sum.bits() != 0x400c_0000_0000_0000 { return false; }
+    if !matches!((histogram.min, histogram.max), (Some(min), Some(max)) if min.bits() == 0xbff0_0000_0000_0000 && max.bits() == 0x4000_0000_0000_0000) { return false; }
+    if batch.sample_kind(6) != Some(SampleKind::EndOfSeries) { return false; }
+    if batch.event_seq(0) != Some(42) || batch.event_timestamp_ms(0) != Some(17) || batch.event_scope(0) != Some("tenant/service") || batch.event_kind(0) != Some("requests") { return false; }
+    batch.event_label_value(0, 0) == Some("500") && batch.event_label_value(0, 1) == Some("eu")
+        && batch.event_field_key(0, 0) == Some("outcome") && batch.event_field_value(0, 0) == Some("failed")
+}
+
+/// Reads a frame, whose header has to say the same alone. Gives its rows and folded rows, or else the error.
+pub fn frame_case(data: &[u8]) -> u64 {
+    let frame = match decode_frame(data) { Ok(frame) => frame, Err(error) => return code(error) };
+    let Ok(header) = timed_group_header(data) else { return BROKEN; };
+    if frame.bytes.as_slice() != data || frame.sequence != header.sequence || frame.kind != header.kind
+        || frame.quality != header.quality || frame.is_keyframe != header.is_keyframe { return BROKEN; }
+    ((frame.rows as u64) << 32) | ((frame.folded as u64) << 16) | (frame.is_keyframe as u64)
+}

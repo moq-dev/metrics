@@ -19,18 +19,27 @@ export interface Option_u64 extends Owned { readonly __brand: unique symbol }
 export interface Result_Option_u64_metrics_sdk_api_SdkError extends Owned { readonly __brand: unique symbol }
 export interface Result_String_metrics_sdk_api_SdkError extends Owned { readonly __brand: unique symbol }
 export interface Result_Vec_u8_metrics_sdk_api_SdkError extends Owned { readonly __brand: unique symbol }
+export interface Result_metrics_sdk_api_BatchHistogram_metrics_sdk_api_SdkError extends Owned { readonly __brand: unique symbol }
 export interface Result_metrics_sdk_api_DecodedFrame_metrics_sdk_api_SdkError extends Owned { readonly __brand: unique symbol }
 export interface Result_metrics_sdk_api_TimedGroup_metrics_sdk_api_SdkError extends Owned { readonly __brand: unique symbol }
 export interface Result_u64_metrics_sdk_api_SdkError extends Owned { readonly __brand: unique symbol }
+export interface Result_unit_metrics_sdk_api_SdkError extends Owned { readonly __brand: unique symbol }
 export interface String extends Owned { readonly __brand: unique symbol }
+export interface Vec_metrics_sdk_api_BatchEvent extends Owned { readonly __brand: unique symbol }
 export interface Vec_metrics_sdk_api_BatchLabel extends Owned { readonly __brand: unique symbol }
 export interface Vec_metrics_sdk_api_BatchSample extends Owned { readonly __brand: unique symbol }
+export interface Vec_metrics_sketch_exp_BucketRun extends Owned { readonly __brand: unique symbol }
 export interface Vec_u8 extends Owned { readonly __brand: unique symbol }
+export interface metrics_sdk_api_BatchEvent extends Owned { readonly __brand: unique symbol }
+export interface metrics_sdk_api_BatchHistogram extends Owned { readonly __brand: unique symbol }
 export interface metrics_sdk_api_BatchLabel extends Owned { readonly __brand: unique symbol }
 export interface metrics_sdk_api_BatchSample extends Owned { readonly __brand: unique symbol }
+export interface metrics_sdk_api_BatchValue extends Owned { readonly __brand: unique symbol }
 export interface metrics_sdk_api_DecodedFrame extends Owned { readonly __brand: unique symbol }
 export interface metrics_sdk_api_SdkError extends Owned { readonly __brand: unique symbol }
 export interface metrics_sdk_api_TimedGroup extends Owned { readonly __brand: unique symbol }
+export interface metrics_sketch_exp_BucketRun extends Owned { readonly __brand: unique symbol }
+export interface metrics_wire_model_SeriesKind extends Owned { readonly __brand: unique symbol }
 
 export interface Api {
   region(offset: number, length: number): Region;
@@ -43,13 +52,30 @@ export interface Api {
   copyBytes(value: Owned): Uint8Array;
   copyInto(value: Owned, bytes: Uint8Array): void;
   readonly metrics_sdk: {
+    readonly BatchEvent: {
+      "make"(fields: { readonly "seq": bigint; readonly "timestamp_ms": bigint; readonly "labels": Vec_metrics_sdk_api_BatchLabel; readonly "fields": Vec_metrics_sdk_api_BatchLabel; }): metrics_sdk_api_BatchEvent;
+      "split"(value: metrics_sdk_api_BatchEvent): { readonly tag: ""; readonly fields: { readonly "seq": U64; readonly "timestamp_ms": U64; readonly "labels": Vec_metrics_sdk_api_BatchLabel; readonly "fields": Vec_metrics_sdk_api_BatchLabel; } };
+    };
+    readonly BatchHistogram: {
+      "make"(fields: { readonly "scale": number; readonly "max_buckets": number; readonly "zero_threshold_bits": bigint; readonly "zero_count": bigint; readonly "positive": Vec_metrics_sketch_exp_BucketRun; readonly "negative": Vec_metrics_sketch_exp_BucketRun; readonly "count": bigint; readonly "sum_bits": bigint; readonly "min_bits": Option_u64; readonly "max_bits": Option_u64; }): metrics_sdk_api_BatchHistogram;
+      "split"(value: metrics_sdk_api_BatchHistogram): { readonly tag: ""; readonly fields: { readonly "scale": number; readonly "max_buckets": U53; readonly "zero_threshold_bits": U64; readonly "zero_count": U64; readonly "positive": Vec_metrics_sketch_exp_BucketRun; readonly "negative": Vec_metrics_sketch_exp_BucketRun; readonly "count": U64; readonly "sum_bits": U64; readonly "min_bits": Option_u64; readonly "max_bits": Option_u64; } };
+    };
     readonly BatchLabel: {
       "make"(fields: { readonly "key": String; readonly "value": String; }): metrics_sdk_api_BatchLabel;
       "split"(value: metrics_sdk_api_BatchLabel): { readonly tag: ""; readonly fields: { readonly "key": String; readonly "value": String; } };
     };
     readonly BatchSample: {
-      "make"(fields: { readonly "timestamp_ms": bigint; readonly "start_ms": Option_u64; readonly "value_bits": bigint; readonly "kind": number; }): metrics_sdk_api_BatchSample;
-      "split"(value: metrics_sdk_api_BatchSample): { readonly tag: ""; readonly fields: { readonly "timestamp_ms": U64; readonly "start_ms": Option_u64; readonly "value_bits": U64; readonly "kind": U53; } };
+      "make"(fields: { readonly "timestamp_ms": bigint; readonly "start_ms": Option_u64; readonly "labels": Vec_metrics_sdk_api_BatchLabel; readonly "kind": metrics_wire_model_SeriesKind; readonly "value": metrics_sdk_api_BatchValue; }): metrics_sdk_api_BatchSample;
+      "split"(value: metrics_sdk_api_BatchSample): { readonly tag: ""; readonly fields: { readonly "timestamp_ms": U64; readonly "start_ms": Option_u64; readonly "labels": Vec_metrics_sdk_api_BatchLabel; readonly "kind": metrics_wire_model_SeriesKind; readonly "value": metrics_sdk_api_BatchValue; } };
+    };
+    readonly BatchValue: {
+      "make"(tag: "CounterInt", fields: { readonly "_0": bigint; }): metrics_sdk_api_BatchValue;
+      "make"(tag: "CounterFloat", fields: { readonly "_0": bigint; }): metrics_sdk_api_BatchValue;
+      "make"(tag: "GaugeInt", fields: { readonly "_0": bigint; }): metrics_sdk_api_BatchValue;
+      "make"(tag: "GaugeFloat", fields: { readonly "_0": bigint; }): metrics_sdk_api_BatchValue;
+      "make"(tag: "Histogram", fields: { readonly "_0": metrics_sdk_api_BatchHistogram; }): metrics_sdk_api_BatchValue;
+      "make"(tag: "EndOfSeries", fields: { }): metrics_sdk_api_BatchValue;
+      "split"(value: metrics_sdk_api_BatchValue): { readonly tag: "CounterInt"; readonly fields: { readonly "_0": U64; } } | { readonly tag: "CounterFloat"; readonly fields: { readonly "_0": U64; } } | { readonly tag: "GaugeInt"; readonly fields: { readonly "_0": I64; } } | { readonly tag: "GaugeFloat"; readonly fields: { readonly "_0": U64; } } | { readonly tag: "Histogram"; readonly fields: { readonly "_0": metrics_sdk_api_BatchHistogram; } } | { readonly tag: "EndOfSeries"; readonly fields: { } };
     };
     readonly DecodedFrame: {
       "make"(fields: { readonly "bytes": Vec_u8; readonly "kind": number; readonly "is_keyframe": boolean; readonly "quality": number; readonly "sequence": bigint; readonly "timestamp_ms": bigint; readonly "rows": number; readonly "named": number; readonly "columns": number; readonly "removed": number; readonly "mismatched": number; readonly "folded": number; readonly "excluded": number; readonly "numbers_at": bigint; readonly "ids_at": bigint; readonly "removed_at": bigint; readonly "ends_at": bigint; readonly "masks_at": bigint; readonly "text_at": bigint; readonly "string_count": bigint; readonly "text_length": bigint; readonly "row_mask_words": bigint; readonly "key_mask_words": bigint; }): metrics_sdk_api_DecodedFrame;
@@ -75,14 +101,36 @@ export interface Api {
     "authorized_track"(arg0: Region, arg1: Region): Result_String_metrics_sdk_api_SdkError;
     "decode_frame"(arg0: Region): Result_metrics_sdk_api_DecodedFrame_metrics_sdk_api_SdkError;
     "delta_bits"(arg0: bigint, arg1: bigint): Result_u64_metrics_sdk_api_SdkError;
-    "encode_batch"(arg0: bigint, arg1: bigint, arg2: Region, arg3: Region, arg4: Vec_metrics_sdk_api_BatchLabel, arg5: Vec_metrics_sdk_api_BatchSample): Result_Vec_u8_metrics_sdk_api_SdkError;
-    "encode_counter"(arg0: bigint, arg1: bigint, arg2: bigint, arg3: Region, arg4: Region, arg5: Option_u64, arg6: bigint): Result_Vec_u8_metrics_sdk_api_SdkError;
-    "encode_gauge"(arg0: bigint, arg1: bigint, arg2: bigint, arg3: Region, arg4: Region, arg5: number): Result_Vec_u8_metrics_sdk_api_SdkError;
+    "encode_batch"(arg0: bigint, arg1: bigint, arg2: Region, arg3: Region, arg4: Vec_metrics_sdk_api_BatchLabel, arg5: Vec_metrics_sdk_api_BatchSample, arg6: Vec_metrics_sdk_api_BatchEvent): Result_Vec_u8_metrics_sdk_api_SdkError;
     "histogram_quantile_bits"(arg0: Region, arg1: number, arg2: number, arg3: bigint): Result_Option_u64_metrics_sdk_api_SdkError;
+    "preset_track"(arg0: Region, arg1: Region): Result_String_metrics_sdk_api_SdkError;
     "query_plan"(arg0: Region): Result_Vec_u8_metrics_sdk_api_SdkError;
     "query_track"(arg0: Region): Result_String_metrics_sdk_api_SdkError;
+    "sketch_histogram"(arg0: Region, arg1: number, arg2: number): Result_metrics_sdk_api_BatchHistogram_metrics_sdk_api_SdkError;
     "timed_group_header"(arg0: Region): Result_metrics_sdk_api_TimedGroup_metrics_sdk_api_SdkError;
+    "validate_metric_name"(arg0: Region): Result_unit_metrics_sdk_api_SdkError;
+    "validate_scope"(arg0: Region): Result_unit_metrics_sdk_api_SdkError;
     "wire_round_trip"(arg0: Region): Result_Vec_u8_metrics_sdk_api_SdkError;
+  };
+  readonly metrics_sketch: {
+    readonly BucketRun: {
+      "make"(fields: { readonly "offset": number; readonly "count": bigint; }): metrics_sketch_exp_BucketRun;
+      "split"(value: metrics_sketch_exp_BucketRun): { readonly tag: ""; readonly fields: { readonly "offset": number; readonly "count": U64; } };
+    };
+  };
+  readonly metrics_wire: {
+    readonly SeriesKind: {
+      "make"(tag: "DeltaCounterInt", fields: { readonly "window_ms": bigint; }): metrics_wire_model_SeriesKind;
+      "make"(tag: "DeltaCounterFloat", fields: { readonly "window_ms": bigint; }): metrics_wire_model_SeriesKind;
+      "make"(tag: "DeltaHistogram", fields: { readonly "window_ms": bigint; }): metrics_wire_model_SeriesKind;
+      "make"(tag: "CumulativeCounterInt", fields: { }): metrics_wire_model_SeriesKind;
+      "make"(tag: "CumulativeCounterFloat", fields: { }): metrics_wire_model_SeriesKind;
+      "make"(tag: "CumulativeHistogram", fields: { }): metrics_wire_model_SeriesKind;
+      "make"(tag: "GaugeInt", fields: { }): metrics_wire_model_SeriesKind;
+      "make"(tag: "GaugeFloat", fields: { }): metrics_wire_model_SeriesKind;
+      "make"(tag: "UntypedEndOfSeries", fields: { }): metrics_wire_model_SeriesKind;
+      "split"(value: metrics_wire_model_SeriesKind): { readonly tag: "DeltaCounterInt"; readonly fields: { readonly "window_ms": U64; } } | { readonly tag: "DeltaCounterFloat"; readonly fields: { readonly "window_ms": U64; } } | { readonly tag: "DeltaHistogram"; readonly fields: { readonly "window_ms": U64; } } | { readonly tag: "CumulativeCounterInt"; readonly fields: { } } | { readonly tag: "CumulativeCounterFloat"; readonly fields: { } } | { readonly tag: "CumulativeHistogram"; readonly fields: { } } | { readonly tag: "GaugeInt"; readonly fields: { } } | { readonly tag: "GaugeFloat"; readonly fields: { } } | { readonly tag: "UntypedEndOfSeries"; readonly fields: { } };
+    };
   };
   readonly types: {
     readonly Option_u64: {
@@ -105,6 +153,11 @@ export interface Api {
       "make"(tag: "Err", fields: { readonly "_0": metrics_sdk_api_SdkError; }): Result_Vec_u8_metrics_sdk_api_SdkError;
       "split"(value: Result_Vec_u8_metrics_sdk_api_SdkError): { readonly tag: "Ok"; readonly fields: { readonly "_0": Vec_u8; } } | { readonly tag: "Err"; readonly fields: { readonly "_0": metrics_sdk_api_SdkError; } };
     };
+    readonly Result_metrics_sdk_api_BatchHistogram_metrics_sdk_api_SdkError: {
+      "make"(tag: "Ok", fields: { readonly "_0": metrics_sdk_api_BatchHistogram; }): Result_metrics_sdk_api_BatchHistogram_metrics_sdk_api_SdkError;
+      "make"(tag: "Err", fields: { readonly "_0": metrics_sdk_api_SdkError; }): Result_metrics_sdk_api_BatchHistogram_metrics_sdk_api_SdkError;
+      "split"(value: Result_metrics_sdk_api_BatchHistogram_metrics_sdk_api_SdkError): { readonly tag: "Ok"; readonly fields: { readonly "_0": metrics_sdk_api_BatchHistogram; } } | { readonly tag: "Err"; readonly fields: { readonly "_0": metrics_sdk_api_SdkError; } };
+    };
     readonly Result_metrics_sdk_api_DecodedFrame_metrics_sdk_api_SdkError: {
       "make"(tag: "Ok", fields: { readonly "_0": metrics_sdk_api_DecodedFrame; }): Result_metrics_sdk_api_DecodedFrame_metrics_sdk_api_SdkError;
       "make"(tag: "Err", fields: { readonly "_0": metrics_sdk_api_SdkError; }): Result_metrics_sdk_api_DecodedFrame_metrics_sdk_api_SdkError;
@@ -120,10 +173,19 @@ export interface Api {
       "make"(tag: "Err", fields: { readonly "_0": metrics_sdk_api_SdkError; }): Result_u64_metrics_sdk_api_SdkError;
       "split"(value: Result_u64_metrics_sdk_api_SdkError): { readonly tag: "Ok"; readonly fields: { readonly "_0": U64; } } | { readonly tag: "Err"; readonly fields: { readonly "_0": metrics_sdk_api_SdkError; } };
     };
+    readonly Result_unit_metrics_sdk_api_SdkError: {
+      "make"(tag: "Ok", fields: { readonly "_0": null; }): Result_unit_metrics_sdk_api_SdkError;
+      "make"(tag: "Err", fields: { readonly "_0": metrics_sdk_api_SdkError; }): Result_unit_metrics_sdk_api_SdkError;
+      "split"(value: Result_unit_metrics_sdk_api_SdkError): { readonly tag: "Ok"; readonly fields: { readonly "_0": null; } } | { readonly tag: "Err"; readonly fields: { readonly "_0": metrics_sdk_api_SdkError; } };
+    };
     readonly String: {
       "bytes"(value: String): Uint8Array;
       "make"(values: string): String;
       "split"(value: String): string;
+    };
+    readonly Vec_metrics_sdk_api_BatchEvent: {
+      "make"(values: Iterable<metrics_sdk_api_BatchEvent>): Vec_metrics_sdk_api_BatchEvent;
+      "split"(value: Vec_metrics_sdk_api_BatchEvent): metrics_sdk_api_BatchEvent[];
     };
     readonly Vec_metrics_sdk_api_BatchLabel: {
       "make"(values: Iterable<metrics_sdk_api_BatchLabel>): Vec_metrics_sdk_api_BatchLabel;
@@ -132,6 +194,10 @@ export interface Api {
     readonly Vec_metrics_sdk_api_BatchSample: {
       "make"(values: Iterable<metrics_sdk_api_BatchSample>): Vec_metrics_sdk_api_BatchSample;
       "split"(value: Vec_metrics_sdk_api_BatchSample): metrics_sdk_api_BatchSample[];
+    };
+    readonly Vec_metrics_sketch_exp_BucketRun: {
+      "make"(values: Iterable<metrics_sketch_exp_BucketRun>): Vec_metrics_sketch_exp_BucketRun;
+      "split"(value: Vec_metrics_sketch_exp_BucketRun): metrics_sketch_exp_BucketRun[];
     };
     readonly Vec_u8: {
       "bytes"(value: Vec_u8): Uint8Array;

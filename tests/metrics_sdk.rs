@@ -3,10 +3,12 @@ mod alloc;
 #[path = "common/fuzz.rs"]
 mod fuzz;
 
+use fuzz::{Parity, Rng, mutate};
 use metrics_sdk::{
-    BatchLabel, BatchSample, authorized_track, decode_frame, delta_bits, encode_batch,
-    encode_counter, encode_gauge, histogram_quantile_bits, query_plan, query_track,
-    timed_group_header, wire_round_trip,
+    BatchEvent, BatchLabel, BatchSample, BatchValue, SdkError, SeriesKind, authorized_track,
+    batch_case, decode_frame, delta_bits, encode_batch, frame_case, histogram_quantile_bits,
+    kind_case, name_case, preset_track, query_plan, query_track, sketch_histogram,
+    timed_group_header, validate_metric_name, validate_scope, wire_round_trip,
 };
 
 fn hex(text: &str) -> Vec<u8> {
@@ -63,35 +65,285 @@ fn frame_and_timed_header_preserve_quality_and_columns() {
 fn wire_v4_fixture_round_trips_bit_for_bit() {
     let bytes = hex(include_str!("metrics_wire.hex").trim());
     assert_eq!(wire_round_trip(&bytes).unwrap(), bytes);
-    assert_eq!(
-        &encode_counter(1, 1, 10, "tenant/service", "requests", Some(1), 9).unwrap()[..4],
-        b"MW01"
-    );
-    assert_eq!(
-        &encode_gauge(1, 2, 10, "tenant/service", "load", 0.5).unwrap()[..4],
-        b"MW01"
-    );
-    let labels = vec![BatchLabel {
-        key: "region".into(),
-        value: "eu".into(),
-    }];
-    let samples = vec![
-        BatchSample {
-            timestamp_ms: 10,
-            start_ms: Some(1),
-            value_bits: 9,
-            kind: 0,
-        },
-        BatchSample {
-            timestamp_ms: 11,
-            start_ms: None,
-            value_bits: 0.5f64.to_bits(),
-            kind: 1,
-        },
+}
+
+fn label(key: &str, value: &str) -> BatchLabel {
+    BatchLabel {
+        key: key.into(),
+        value: value.into(),
+    }
+}
+
+fn sample(labels: Vec<BatchLabel>, kind: SeriesKind, value: BatchValue) -> BatchSample {
+    BatchSample {
+        timestamp_ms: 10,
+        start_ms: None,
+        labels,
+        kind,
+        value,
+    }
+}
+
+fn encode(labels: Vec<BatchLabel>, samples: Vec<BatchSample>) -> Result<Vec<u8>, SdkError> {
+    encode_batch(1, 3, "tenant/service", "requests", labels, samples, vec![])
+}
+
+fn end() -> (SeriesKind, BatchValue) {
+    (SeriesKind::UntypedEndOfSeries, BatchValue::EndOfSeries)
+}
+
+#[test]
+fn recorded_cases_match_the_interpreter() {
+    for line in include_str!("../rattle/metrics_sdk/mir/cases.txt").lines() {
+        let mut parts = line.split_whitespace();
+        let (name, data, answer) = (
+            parts.next().unwrap(),
+            hex(parts.next().unwrap()),
+            parts.next().unwrap(),
+        );
+        assert_eq!(answer_of(name, &data), answer, "{line}");
+    }
+}
+
+fn answer_of(name: &str, data: &[u8]) -> String {
+    match name {
+        "name_case" => name_case(data).to_string(),
+        "kind_case" => kind_case(data).to_string(),
+        "batch_case" => (batch_case(data) as u8).to_string(),
+        "frame_case" => frame_case(data).to_string(),
+        _ => panic!("unknown case {name}"),
+    }
+}
+
+/// Random names and mutated frames. `tests/metrics_sdk.mjs` puts the same to wasm32, and no answer may be `0xbad`, which a
+/// case gives if the server and the SDK disagree.
+#[test]
+fn hostile_inputs_agree_with_the_server() {
+    let mut parity = Parity::new();
+    let pieces = [
+        "a",
+        "b",
+        "/",
+        "/",
+        "..",
+        ".",
+        "*",
+        "**",
+        "\\",
+        "\\/",
+        ".overflow",
+        ".metrics",
+        "\u{85}",
+        "\u{1f}",
+        "\u{7f}",
+        "\u{a0}",
+        "é",
+        "😀",
+        " ",
+        "q",
     ];
+    let mut ask = |name: &str, data: &[u8]| {
+        let answer = answer_of(name, data);
+        assert_ne!(answer, 0xbad.to_string(), "{name} on {data:02x?}");
+        parity.add(name, data, &answer);
+    };
+    let batch = hex(include_str!("fixtures/metrics_sdk_batch.hex").trim());
+    ask("batch_case", &batch);
+    for kind in 0..10 {
+        for value in 0..6 {
+            ask("kind_case", &[kind, value]);
+        }
+    }
+    // The corpus grows here, which `fuzz::cases` would take for a leak.
+    let rng = &mut Rng::new(1);
+    for _ in 0..fuzz::iterations(3000) {
+        let mut data = vec![];
+        for part in 0..2 {
+            for _ in 0..rng.below(7) {
+                data.extend(rng.pick(&pieces).as_bytes());
+            }
+            if part == 0 {
+                data.push(0xff);
+            }
+        }
+        ask("name_case", &data);
+    }
+    let frame = frame_fixture();
+    for _ in 0..fuzz::iterations(2000) {
+        ask("frame_case", &mutate(rng, &frame));
+    }
+    parity.write();
+}
+
+#[test]
+fn names_follow_the_scope_and_preset_rules() {
     assert_eq!(
-        &encode_batch(1, 3, "tenant/service", "requests", labels, samples).unwrap()[..4],
-        b"MW01"
+        preset_track("acme", "totals").unwrap(),
+        "acme/.metrics/view/totals"
+    );
+    assert_eq!(
+        preset_track("a\\/b", "totals").unwrap(),
+        "a\\/b/.metrics/view/totals"
+    );
+    for name in ["../q/foo", "..", ".", "", "a/b", "a\u{85}", "a\nb"] {
+        assert_eq!(
+            preset_track("acme", name),
+            Err(SdkError::Invalid),
+            "{name:?}"
+        );
+    }
+    let deep = vec!["a"; 33].join("/");
+    for scope in [
+        "",
+        "/a",
+        "a/",
+        "a//b",
+        "a/../b",
+        "a/./b",
+        "a/.metrics",
+        "a/.overflow",
+        "a/*",
+        "a/**",
+        "a\u{85}b",
+        "a\u{7f}",
+        "a\\b",
+        "a\\",
+        &deep,
+    ] {
+        assert_eq!(validate_scope(scope), Err(SdkError::Invalid), "{scope:?}");
+        assert_eq!(
+            preset_track(scope, "totals"),
+            Err(SdkError::Invalid),
+            "{scope:?}"
+        );
+    }
+    for scope in [".self", "a\\/b/c", "é/😀", &deep[2..]] {
+        assert_eq!(validate_scope(scope), Ok(()), "{scope:?}");
+    }
+    // The limits count bytes of UTF-8 and not UTF-16 units.
+    assert_eq!(validate_metric_name(&"é".repeat(128)), Ok(()));
+    assert_eq!(
+        validate_metric_name(&"é".repeat(129)),
+        Err(SdkError::Invalid)
+    );
+    // The wire has names with a slash, but a preset can't.
+    assert_eq!(validate_metric_name("http/requests"), Ok(()));
+    // No track is over 1024 bytes, which the server would refuse.
+    let (longest, over) = ("a".repeat(1024 - 15 - 1), "a".repeat(1024 - 15));
+    assert_eq!(preset_track(&longest, "x").unwrap().len(), 1024);
+    assert_eq!(preset_track(&over, "x"), Err(SdkError::Limit));
+}
+
+#[test]
+fn batches_refuse_what_the_wire_has_no_form_for() {
+    let counter = || (SeriesKind::CumulativeCounterInt, BatchValue::CounterInt(1));
+    // A key that a batch and its sample both have would drop one of the two values.
+    let (kind, value) = counter();
+    assert_eq!(
+        encode(
+            vec![label("region", "eu")],
+            vec![sample(vec![label("region", "us")], kind, value)]
+        ),
+        Err(SdkError::NonCanonical)
+    );
+    for bad in [f64::NAN, f64::INFINITY] {
+        let (kind, value) = (
+            SeriesKind::GaugeFloat,
+            BatchValue::GaugeFloat(bad.to_bits()),
+        );
+        assert_eq!(
+            encode(vec![], vec![sample(vec![], kind, value)]),
+            Err(SdkError::Invalid)
+        );
+    }
+    let (kind, value) = (
+        SeriesKind::CumulativeCounterFloat,
+        BatchValue::CounterFloat((-1f64).to_bits()),
+    );
+    assert_eq!(
+        encode(vec![], vec![sample(vec![], kind, value)]),
+        Err(SdkError::Invalid)
+    );
+    // A delta has a window and no start, and a start isn't after its sample.
+    let delta = SeriesKind::DeltaCounterInt { window_ms: 1000 };
+    for (kind, start) in [(delta, 1), (SeriesKind::CumulativeCounterInt, 11)] {
+        let mut started = sample(vec![], kind, BatchValue::CounterInt(1));
+        started.start_ms = Some(start);
+        assert_eq!(encode(vec![], vec![started]), Err(SdkError::Invalid));
+    }
+    // The runs of a histogram have to come to its count, and it has both bounds or neither.
+    let edits: [fn(&mut metrics_sdk::BatchHistogram); 4] = [
+        |it| it.count += 1,
+        |it| it.min_bits = None,
+        |it| it.positive.reverse(),
+        |it| it.scale = 21,
+    ];
+    for edit in edits {
+        let mut of = sketch_histogram(&[1f64.to_bits(), 9f64.to_bits()], 4, 160).unwrap();
+        edit(&mut of);
+        let (kind, value) = (SeriesKind::CumulativeHistogram, BatchValue::Histogram(of));
+        assert_eq!(
+            encode(vec![], vec![sample(vec![], kind, value)]),
+            Err(SdkError::Invalid)
+        );
+    }
+    let many = |count| {
+        (0..count)
+            .map(|_| {
+                let (kind, value) = end();
+                sample(vec![], kind, value)
+            })
+            .collect()
+    };
+    assert!(encode(vec![], many(1024)).is_ok());
+    assert_eq!(encode(vec![], many(1025)), Err(SdkError::Limit));
+}
+
+#[test]
+fn refused_allocations_are_errors() {
+    let refused = |error: &SdkError| *error == SdkError::Allocation;
+    alloc::sweep(
+        "preset_track",
+        || (),
+        || (),
+        |_, _| preset_track("a/b", "c"),
+        refused,
+        |_, it| it,
+    );
+    let values = [1f64.to_bits(), 2f64.to_bits(), (-1f64).to_bits()];
+    alloc::sweep(
+        "sketch_histogram",
+        || (),
+        || (),
+        |_, _| sketch_histogram(&values, 4, 160),
+        refused,
+        |_, it| it.map(|it| (it.positive.len(), it.negative.len(), it.count)),
+    );
+    let args = || {
+        let of = sketch_histogram(&values, 4, 160).unwrap();
+        let samples = vec![
+            sample(
+                vec![label("code", "200")],
+                SeriesKind::CumulativeHistogram,
+                BatchValue::Histogram(of),
+            ),
+            sample(vec![], SeriesKind::GaugeInt, BatchValue::GaugeInt(-1)),
+        ];
+        let events = vec![BatchEvent {
+            seq: 1,
+            timestamp_ms: 11,
+            labels: vec![label("code", "500")],
+            fields: vec![label("outcome", "failed")],
+        }];
+        (vec![label("region", "eu")], samples, events)
+    };
+    alloc::sweep(
+        "encode_batch",
+        || (),
+        args,
+        |_, (labels, samples, events)| encode_batch(1, 3, "a/b", "c", labels, samples, events),
+        refused,
+        |_, it| it,
     );
 }
 

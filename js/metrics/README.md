@@ -4,7 +4,8 @@
 accepts an `@moq/net` connection or origin reader directly, as well as the same
 structural shape in a Node test double.
 
-The package has no JavaScript codec, histogram, or query canonicalizer. The
+The package has no JavaScript codec, histogram, query canonicalizer, or
+validation of scopes and names. The
 build emits one `metrics_sdk` module with `snek js --size`, and `src/wasm.ts`
 only owns the generated Region handles and copies returned values into ordinary
 JavaScript values. Frame bytes are copied once by the facade and can safely be
@@ -31,14 +32,49 @@ can request historical groups followed by the live edge, and
 `QueryResult.subscribe` provides a small reactive listener API in addition to
 async iteration.
 
-Use `destination(scope, name)` to construct a validated destination before
-creating an emitter. `Emitter<D>` keeps that destination in its type and calls
-the transport only after Rattle has encoded a valid v4 telemetry batch. A
-`publish` call can carry one sample or a bounded list of samples with validated
-label pairs. The list shares one `runId` and `batchId`, which are checked before
-encoding.
+`client.preset(scope, name)` reads a preset of the server's configuration. A
+scope or name that the server could have no preset for, such as `../q/foo`,
+fails before anything is asked of the transport.
 
-The snek v0.3.0 build of `index.wasm` is 89,036 bytes, or 36,272 bytes with
+## Encoding
+
+```ts
+const requests = client.emitter(await client.destination("cdn/p1", "requests"));
+const at = { runId, batchId, timestampMs };
+await requests.publish(transport, {
+  labels: [{ key: "region", value: "eu" }],
+  samples: [
+    { kind: "counter", ...at, windowMs: 1000n, value: 9n, labels: [{ key: "code", value: "200" }] },
+    { kind: "event", ...at, seq: 1n, fields: [{ key: "outcome", value: "failed" }] },
+  ],
+});
+```
+
+`client.destination(scope, name)` checks both in Rattle and rejects with a
+`MetricsSdkError` if either is invalid. `Emitter<D>` keeps that destination in
+its type and calls the transport only after Rattle has encoded a valid v4
+telemetry batch. `publish` and `encode` take one sample or a bounded list, which
+shares one `runId` and `batchId`.
+
+| `kind` | `value` |
+| --- | --- |
+| `counter` | What was added in `windowMs`, or else the total since `startMs` |
+| `gauge` | The current value |
+| `histogram` | What `client.histogram(values)` gives, of `windowMs` or since `startMs` |
+| `end` | None. It ends each series that has these labels |
+| `event` | None. It has a `seq` and `fields`, and the name of the destination is its kind |
+
+For a counter or gauge, a `bigint` is an integer and a `number` a float. Those
+are two different series, so keep to one of them. A sample can have labels
+beside those of its batch. If both have the same key, the batch is refused.
+
+## Bundling
+
+The package names its WASM and JSON with literal `new URL` calls, so a bundler
+that follows those emits both files. The tests check it with webpack, which warns about the same lookup in
+`generated/index.mjs`, which the package doesn't call.
+
+The snek v0.3.0 build of `index.wasm` is 98,491 bytes, or 39,302 bytes with
 `gzip -9c index.wasm`. If you serve the generated assets separately, deploy
 the JavaScript, JSON and WASM files together. They use web ABI v2.
 

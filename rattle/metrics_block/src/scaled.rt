@@ -11,6 +11,8 @@ use crate::wire::refused;
 
 /// Integers up to this are floats too.
 const MAX_EXACT: f64 = 9007199254740992.0;
+/// Below this, adding a half can lose whether the original fraction was below half.
+const ROUND_EXACT: f64 = 4503599627370496.0;
 
 fn power(decimals: u8) -> MaybeNan<f64> {
     MaybeNan::new(match decimals {
@@ -36,10 +38,18 @@ fn unscaled(units: i64, decimals: u8) -> Option<Finite> {
 /// The nearest whole number of units, unless that needs more than 53 bits.
 fn nearest(value: Finite, decimals: u8) -> Option<i64> {
     let scaled = value.get() * power(decimals);
-    let half = MaybeNan::new(if scaled < MaybeNan::new(0.0) { -0.5 } else { 0.5 });
-    let rounded = scaled + half;
-    if rounded >= MaybeNan::new(MAX_EXACT) || rounded <= MaybeNan::new(-MAX_EXACT) { return None; }
-    Some(rounded.cast())
+    if scaled >= MaybeNan::new(MAX_EXACT) || scaled <= MaybeNan::new(-MAX_EXACT) { return None; }
+    if scaled >= MaybeNan::new(ROUND_EXACT) || scaled <= MaybeNan::new(-ROUND_EXACT) { return Some(scaled.cast()); }
+    let whole: i64 = scaled.cast();
+    let fraction = scaled - MaybeNan::new(whole as f64);
+    let rounded = if fraction >= MaybeNan::new(0.5) {
+        whole.checked_add(1)?
+    } else if fraction <= MaybeNan::new(-0.5) {
+        whole.checked_sub(1)?
+    } else {
+        whole
+    };
+    Some(rounded)
 }
 
 /// Turns every value into units, if each comes back bit for bit.

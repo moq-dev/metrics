@@ -55,6 +55,11 @@ pub struct Merger {
     open: Option<Open>,
     /// The head that needs a page, and which.
     waits: Option<(usize, usize)>,
+    /// The min-heap of heads whose next headers are still being merged.
+    heap: Vec<usize>,
+    /// Bound each run without walking every input again after a page read.
+    chunks: usize,
+    event_head: usize,
     /// Whether everything is in the builder. An error leaves it `false` for good.
     is_done: bool,
 }
@@ -93,7 +98,10 @@ impl Merger {
         let width = if input == output { 1 } else { width_ms(output) };
         if start_ms >= end_ms {
             // Nothing is kept, so there is nothing to read and no range to write.
-            return Ok(Merger { heads, width, shape, start_ms, end_ms, builder: None, happenings: None, open: None, waits: None, is_done: true });
+            return Ok(Merger {
+                heads, width, shape, start_ms, end_ms, builder: None, happenings: None, open: None, waits: None,
+                heap: Vec::new(), chunks: 0, event_head: 0, is_done: true,
+            });
         }
         let (start_ms, end_ms) = aligned(start_ms, end_ms, width)?;
         let Some(range) = TimeRange::closed(start_ms, end_ms) else { return refused(CompactError::Limit); };
@@ -102,10 +110,52 @@ impl Merger {
         };
         let mut merger = Merger {
             heads, width, shape, start_ms, end_ms, builder: Some(BlockBuilder::new(meta, shape.page_items)), happenings: Some(Happenings::new()),
-            open: None, waits: None, is_done: false,
+            open: None, waits: None, heap: Vec::new(), chunks: 0, event_head: 0, is_done: false,
         };
+        merger.init_heap()?;
         merger.run()?;
         Ok(merger)
+    }
+
+    fn init_heap(&mut self) -> Result<(), CompactError> {
+        for at in 0..self.heads.len() {
+            let Some(head) = self.heads.get(at) else { return refused(CompactError::Invalid); };
+            self.chunks = self.chunks.checked_add(head.index.headers().len()).ok_or(CompactError::Limit)?;
+            if head.header().is_some() { self.heap.try_push(at).map_err(|_| CompactError::Allocation)?; }
+        }
+        for parent in (0..self.heap.len() / 2).rev() { self.heap_down(parent)?; }
+        Ok(())
+    }
+
+    fn less_heap(&self, left: usize, right: usize) -> Result<bool, CompactError> {
+        let one = *self.heap.get(left).ok_or(CompactError::Invalid)?;
+        let two = *self.heap.get(right).ok_or(CompactError::Invalid)?;
+        let first = self.heads.get(one).ok_or(CompactError::Invalid)?;
+        let second = self.heads.get(two).ok_or(CompactError::Invalid)?;
+        let (Some(a), Some(b)) = (first.header(), second.header()) else {
+            return Ok(first.header().is_some());
+        };
+        // Keep the original input order on ties. In particular, known gauges follow fresh inputs.
+        Ok(match compare(&first.index, a, &second.index, b)? {
+            Ordering::Less => true,
+            Ordering::Equal => one < two,
+            Ordering::Greater => false,
+        })
+    }
+
+    /// Only the root advances, and each head's headers are already sorted.
+    fn heap_down(&mut self, mut at: usize) -> Result<(), CompactError> {
+        for _ in 0..self.heap.len() {
+            let left = at.saturating_mul(2).saturating_add(1);
+            if left >= self.heap.len() { break; }
+            let right = left.saturating_add(1);
+            let child = if right < self.heap.len() && self.less_heap(right, left)? { right } else { left };
+            if !self.less_heap(child, at)? { break; }
+            if at >= self.heap.len() || child >= self.heap.len() { return refused(CompactError::Invalid); }
+            self.heap.swap(at, child);
+            at = child;
+        }
+        Ok(())
     }
 
     /// The block to read next, by its place in `Job::blocks`, and its page. `None` once `finish` may follow.
@@ -151,17 +201,18 @@ impl Merger {
             if let Some(waits) = self.next_events() { self.waits = Some(waits); return Ok(()); }
             self.close_events()?;
         }
-        let mut left = 1usize;
-        for head in &self.heads { left = left.saturating_add(head.index.headers().len().saturating_sub(head.at())); }
         // Each turn passes a chunk, and the last one ends.
-        for _ in 0..left {
+        for _ in 0..=self.chunks {
             match self.next()? {
                 Next::End => {
                     self.close()?;
                     self.is_done = true;
                     return Ok(());
                 }
-                Next::Pass(at) => { if let Some(head) = self.heads.get_mut(at) { head.pass(); } }
+                Next::Pass(at) => {
+                    if let Some(head) = self.heads.get_mut(at) { head.pass(); }
+                    self.heap_down(0)?;
+                }
                 Next::Open(at) => {
                     self.close()?;
                     let Some(head) = self.heads.get(at) else { return refused(CompactError::Invalid); };
@@ -178,14 +229,14 @@ impl Merger {
 
     /// The next page of events. Of the known blocks it leaves out those that are apart in time.
     fn next_events(&mut self) -> Option<(usize, usize)> {
-        let mut at = 0usize;
-        for head in &mut self.heads {
+        let (_, pending) = self.heads.split_at_mut_checked(self.event_head)?;
+        for head in pending {
             let Some((_, spans)) = head.index.event_spans().split_at_checked(head.event_page) else { return None; };
             for span in spans {
-                if !head.is_known || (span.start_ms < self.end_ms && self.start_ms < span.end_ms) { return Some((at, head.event_page)); }
+                if !head.is_known || (span.start_ms < self.end_ms && self.start_ms < span.end_ms) { return Some((self.event_head, head.event_page)); }
                 head.event_page = head.event_page.saturating_add(1);
             }
-            at = at.wrapping_add(1);
+            self.event_head = self.event_head.saturating_add(1);
         }
         None
     }
@@ -209,23 +260,9 @@ impl Merger {
 
     /// Finds the least series among the next chunks, the first head's if several have it.
     fn next(&self) -> Result<Next, CompactError> {
-        let mut least: Option<(usize, &Head)> = None;
-        let mut at = 0usize;
-        for head in &self.heads {
-            if let Some(header) = head.header() {
-                let is_less = match least {
-                    None => true,
-                    Some((_, other)) => match other.header() {
-                        None => true,
-                        Some(first) => compare(&head.index, header, &other.index, first)? == Ordering::Less,
-                    },
-                };
-                if is_less { least = Some((at, head)); }
-            }
-            at = at.wrapping_add(1);
-        }
-        let Some((at, head)) = least else { return Ok(Next::End); };
-        let Some(header) = head.header() else { return refused(CompactError::Invalid); };
+        let Some(&at) = self.heap.first() else { return Ok(Next::End); };
+        let Some(head) = self.heads.get(at) else { return refused(CompactError::Invalid); };
+        let Some(header) = head.header() else { return Ok(Next::End); };
         let is_open = match &self.open {
             None => false,
             Some(open) => {
@@ -244,11 +281,15 @@ impl Merger {
 
     /// Takes the next chunk of a head into the open series. `false` if its page has to be read first.
     fn take(&mut self, at: usize) -> Result<bool, CompactError> {
-        let Some(head) = self.heads.get_mut(at) else { return refused(CompactError::Invalid); };
-        if let Some(page) = head.wants() { self.waits = Some((at, page)); return Ok(false); }
-        let chunk = head.take()?;
-        let is_known = head.is_known;
-        head.pass();
+        let (chunk, is_known) = {
+            let Some(head) = self.heads.get_mut(at) else { return refused(CompactError::Invalid); };
+            if let Some(page) = head.wants() { self.waits = Some((at, page)); return Ok(false); }
+            let chunk = head.take()?;
+            let is_known = head.is_known;
+            head.pass();
+            (chunk, is_known)
+        };
+        self.heap_down(0)?;
         let Some(open) = &mut self.open else { return refused(CompactError::Invalid); };
         open.points.read(&chunk, is_known)?;
         if is_known { return Ok(true); }

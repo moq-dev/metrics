@@ -75,7 +75,7 @@ impl Page {
     pub fn of(items: u32, raw_len: usize, stored: &[u8]) -> Result<Page, BlockError>
         ensures { (page : _) → result ≡ Ok page → specs.holds page stored.now ≡ true }
     {
-        if raw_len as u64 > MAX_PAGE_BYTES as u64 || stored.len() as u64 > MAX_PAGE_BYTES as u64 { return refused(BlockError::Limit); }
+        if items == 0 || raw_len as u64 > MAX_PAGE_BYTES as u64 || stored.len() as u64 > MAX_PAGE_BYTES as u64 { return refused(BlockError::Limit); }
         Ok(Page { items, stored_len: stored.len() as u32, raw_len: raw_len as u32, checksum: crc32c(stored) })
     }
 }
@@ -116,15 +116,11 @@ impl Index {
         ensures { (found : _) → result ≡ Some found → specs.granule_from (drop (length self.now.spans) self.now.pages) self.now.headers at ≡ Some (found.0.now, found.1.now) }
         ensures none { result ≡ None → specs.granule_from (drop (length self.now.spans) self.now.pages) self.now.headers at ≡ None }
     {
-        let mut left = at;
-        let mut headers: &[Header] = &self.headers;
-        for page in self.granules() {
-            let (front, rest) = headers.split_at_checked(page.items as usize)?;
-            if left == 0 { return Some((page, front)); }
-            headers = rest;
-            left -= 1;
-        }
-        None
+        let page = self.granules().get(at)?;
+        let start = *self.granule_starts.get(at)?;
+        let end = start.checked_add(page.items as usize)?;
+        let headers = self.headers.get(start..end)?;
+        Some((page, headers))
     }
 
     /// The headers of the chunks that a page has. `None` for a page of events.
@@ -132,14 +128,14 @@ impl Index {
 
     /// The page that has a chunk, and which of the page's chunks it is.
     pub fn place(&self, chunk: usize) -> Option<(usize, usize)> {
-        let mut left = chunk;
-        let mut at = self.spans.len();
-        for page in self.granules() {
-            if left < page.items as usize { return Some((at, left)); }
-            left -= page.items as usize;
-            at = at.wrapping_add(1);
-        }
-        None
+        let after = self.granule_starts.partition_point(|start| *start <= chunk);
+        let granule = after.checked_sub(1)?;
+        let start = *self.granule_starts.get(granule)?;
+        let page_at = self.spans.len().checked_add(granule)?;
+        let page = self.pages.get(page_at)?;
+        let within = chunk.checked_sub(start)?;
+        if within >= page.items as usize { return None; }
+        Some((page_at, within))
     }
 
     /// Reads the chunks of a page once it is decompressed.

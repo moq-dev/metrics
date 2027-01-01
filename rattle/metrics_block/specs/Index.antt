@@ -1,6 +1,6 @@
 -- How the footer is read.
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
-from Rattle.core.specs.Traits.Cmp use Equal, Ordering, and_then, bool_cmp, list_cmp, nat_cmp
+from Rattle.core.specs.Traits.Cmp use Equal, Ordering, is_eq, and_then, bool_cmp, list_cmp, nat_cmp
 from Rattle.metrics_block.specs.Columns use plain_list
 from Rattle.metrics_block.specs.Format use Format, fail, return, ◌>>=◌
 from Rattle.metrics_block.specs.Model use after_run, codec, event_span, header, kind_rank, page, posting, quality, resolution, span
@@ -8,6 +8,7 @@ from Rattle.metrics_block.specs.Primitives use ascending, both, hash, listed, te
 from Rattle.metrics_core.specs.Scopes use valid_scope
 from Rattle.metrics_core.types use time-TimeRange as TimeRange
 from Rattle.metrics_block.types use
+    model-Codec as Codec, model-Codec.Raw as RawPages, model-Codec.Zstd as Zstd,
     index-Index as Index, index-Meta as Meta, model-CursorSpan as CursorSpan, model-Header as Header, model-Page as Page,
     model-Posting as Posting, model-EventSpan as EventSpan, model-ScopeQuality as ScopeQuality, model-BlockHash as BlockHash, model-LabelId as LabelId, model-ChunkKey as ChunkKey,
     model-OverflowClass as OverflowClass, model-OverflowClass.Exact as Exact, model-OverflowClass.OverflowDetail as OverflowDetail, model-OverflowClass.OverflowCatchAll as OverflowCatchAll,
@@ -17,6 +18,7 @@ from native.List use drop, get_elem?, length
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
+from std.Path use ◌≡◌
 
 unfoldable pub span_list : Format (List CursorSpan)
 span_list = listed span (λ _ now. record { last = some now }) (record { last = none })
@@ -95,21 +97,57 @@ unfoldable pub qualities_scoped : (strings : List (List ℕ)) → List ScopeQual
 qualities_scoped strings [] = true
 qualities_scoped strings (quality ∷ qualities) = both (is_scope_or_root strings quality.scope) (qualities_scoped strings qualities)
 
-unfoldable pub spans_scoped : (strings : List (List ℕ)) → List EventSpan → Bool
-spans_scoped strings [] = true
-spans_scoped strings (span ∷ spans) =
-    both (both (is_scope strings span.first_scope) (is_scope strings span.last_scope)) (spans_scoped strings spans)
+unfoldable pub spans_scoped : (strings : List (List ℕ)) → ℕ → List EventSpan → Bool
+spans_scoped strings last [] = true
+spans_scoped strings last (span ∷ spans) =
+    both (both (is_scope strings span.first_scope) (is_scope strings span.last_scope))
+      (both (leb last span.first_scope) (spans_scoped strings span.last_scope spans))
+
+unfoldable pub apart : Header → Header → Bool
+apart a b = cond (ltb a.last_ms b.key.first_ms) true
+    (cond (both (eqb a.key.scope b.key.scope) (both (eqb a.key.metric b.key.metric)
+      (both (eqb (kind_rank a.key.kind) (kind_rank b.key.kind))
+        (both (is_eq (nat_cmp (class_rank a.key.class) (class_rank b.key.class)))
+          (is_eq (list_cmp label_cmp a.key.labels b.key.labels)))))) false true)
+
+unfoldable pub disjoint : Option Header → List Header → Bool
+disjoint _ [] = true
+disjoint last (h ∷ rest) = both (elim last [ none ↦ true | some prev ↦ apart prev h ]) (disjoint (some h) rest)
+
+abbrev pub raw_pages : Codec → Bool
+raw_pages RawPages = true
+raw_pages Zstd = false
+
+unfoldable pub lengths_match : Codec → List Page → Bool
+lengths_match _ [] = true
+lengths_match codec (p ∷ rest) =
+    both (cond (raw_pages codec) (eqb p.stored_len p.raw_len) true) (lengths_match codec rest)
+
+-- Prefixes cached by the reader. `page_offsets` starts at the block magic and has one offset per page.
+abbrev pub page_offsets : ℕ → List Page → List ℕ
+page_offsets start [] = []
+page_offsets start (page ∷ pages) = start ∷ page_offsets (start + page.stored_len) pages
+
+-- Header offsets of the chunk pages, starting at zero within `headers`.
+abbrev pub granule_starts : List Page → ℕ → List ℕ
+granule_starts [] _ = []
+granule_starts (page ∷ pages) start = start ∷ granule_starts pages (start + page.items)
 
 unfoldable pub valid_index : Index → Bool
 valid_index i = both (hashes_rise i.meta.import_batch_hashes)
     (both (hashes_rise i.meta.replaces) (both (ascending {K = List ℕ} (list_cmp nat_cmp) (λ it. it) i.strings)
     (both (headers_rise i.headers) (both (ascending label_cmp (λ it. it.label) i.postings)
     (both (leb (length i.spans) (length i.pages)) (both (adds_up (drop (length i.spans) i.pages) (length i.headers))
-    (both (headers_scoped i.strings i.headers) (both (qualities_scoped i.strings i.qualities) (spans_scoped i.strings i.spans)))))))))
+    (both (headers_scoped i.strings i.headers) (both (qualities_scoped i.strings i.qualities) (both (spans_scoped i.strings 0 i.spans) (both (disjoint none i.headers) (lengths_match i.meta.codec i.pages)))))))))))
+
+abbrev pub footer : Meta → List (List ℕ) → List ScopeQuality → List Header → List Posting → List EventSpan → List Page → Index
+footer meta strings qualities headers postings spans pages =
+    record { meta = meta; strings = strings; qualities = qualities; headers = headers; postings = postings; spans = spans; pages = pages;
+      page_offsets = page_offsets 4 pages; granule_starts = granule_starts (drop (length spans) pages) 0 }
 
 unfoldable pub index : Format Index
 index = meta >>= λ meta. plain_list text >>= λ strings. quality_list (length strings) >>= λ qualities.
     header_list (length strings) meta.range.start_ms (end_of meta.range) >>= λ headers. posting_list (length strings) (length headers) >>= λ postings.
     event_span_list (length strings) meta.range.start_ms (end_of meta.range) >>= λ spans. plain_list page >>= λ pages.
-    cond (valid_index (record { meta = meta; strings = strings; qualities = qualities; headers = headers; postings = postings; spans = spans; pages = pages }))
-      (return (record { meta = meta; strings = strings; qualities = qualities; headers = headers; postings = postings; spans = spans; pages = pages })) fail
+    let i = footer meta strings qualities headers postings spans pages in
+    cond (valid_index i) (return i) fail

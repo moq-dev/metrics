@@ -41,11 +41,11 @@ api.arena(() => {
 });
 
 /** A raw block of one counter, which rises by `rise` at `at`. */
-const flushed = (cursor, at, rise) => {
+const flushed = (cursor, at, rise, last = cursor, resolution = "Raw", end = MINUTE) => {
 	const none = (type) => types[`Vec_metrics_block_model_${type}`].make([]);
-	const span = block.CursorSpan.make({ ring_epoch: 7n, min_cursor: cursor, max_cursor: cursor });
+	const span = block.CursorSpan.make({ ring_epoch: 7n, min_cursor: cursor, max_cursor: last });
 	const meta = block.Meta.make({
-		resolution: tier("Raw"), codec: block.Codec.make("Raw", {}), range: option(api.metrics_core.TimeRange.closed(START, START + MINUTE)),
+		resolution: tier(resolution), codec: block.Codec.make("Raw", {}), range: option(api.metrics_core.TimeRange.closed(START, START + end)),
 		cursor_spans: types.Vec_metrics_block_model_CursorSpan.make([span]), import_batch_hashes: none("BlockHash"), replaces: none("BlockHash"),
 	});
 	const builder = block.BlockBuilder.new(meta, 100);
@@ -124,6 +124,49 @@ api.arena(() => {
 	const again = start([raw, minutes]);
 	assert.equal(option(own.Merger.wants(again)), null);
 	assert.equal(option(result(own.Merger.finish(again))), null);
+});
+
+api.arena(() => {
+	const samples = own.Samples.new(block.SeriesKind.make("GaugeInt", {}));
+	const push = (start, resets) => result(own.Samples.push(samples, 10n, some("u64", start), resets, own.RawSample.make("Signed", { _0: 7n })));
+	assert.deepEqual(push(11n, 0n), { error: "Invalid" });
+	assert.deepEqual(push(null, 1n), { error: "Invalid" });
+	assert.equal(own.Samples.is_empty(samples), true);
+	assert.equal(push(null, 0n), null);
+	assert.equal(result(own.Samples.end(samples, 12n)), null);
+	const [chunk, exact] = api.split(result(own.Samples.chunk(samples, some("metrics_block_chunk_Latest", null)))).fields;
+	assert.equal(exact, true);
+	assert.equal(option(block.Chunk.signed(option(chunk), 0n)), 7n);
+});
+
+api.arena(() => {
+	const entries = (specs) => types.Vec_metrics_compact_catalog_BlockInfo.make(specs.map(([resolution, first, last, end]) => {
+		const it = flushed(first, 5n, 1n, last, resolution, end);
+		return result(own.BlockInfo.of(open(it), block.BlockHash.make(it.hash), 30n));
+	}));
+	const plan = (spans, fanout, bytes) => {
+		const catalog = result(own.Catalog.new(entries(spans.map(([a, b], at) => ["OneHour", a, b, BigInt(100 + at)]))));
+		const limits = result(own.Limits.new(fanout, 8, bytes));
+		return types.Vec_metrics_compact_plan_Task.split(result(own.Catalog.plan_merges(catalog, limits)))
+			.map((task) => [...types.Vec_usize.split(own.Task.split(task).fields.inputs)]);
+	};
+	assert.deepEqual(plan([[1n, 1n], [2n, 2n], [3n, 3n]], 4, 80n), [[0n, 1n]]);
+	assert.deepEqual(plan([[1n, 4n], [3n, 6n], [7n, 8n]], 2, 100n), [[0n, 2n]]);
+	const blocks = entries([
+		["Raw", 1n, 3n, 10n], ["OneMinute", 1n, 2n, 11n], ["OneHour", 1n, 2n, 12n],
+		["OneMinute", 5n, 7n, 13n], ["OneHour", 5n, 6n, 14n], ["Raw", 20n, 21n, 20n], ["OneMinute", 20n, 21n, 21n],
+	]);
+	const policy = own.Policy.new(result(own.Retention.new(0n, 5n, 10n, FOREVER)));
+	const gone = result(own.prune_listed(blocks, policy, START + 23n, own.BlockSet.new()));
+	assert.deepEqual([...types.Vec_usize.split(gone)], [0n, 1n, 3n]);
+	// The covered subset has two exact copies. Only one goes into the late rollup alongside the new input.
+	const catalog = result(own.Catalog.new(entries([
+		["Raw", 1n, 2n, 10n], ["Raw", 1n, 2n, 11n], ["Raw", 1n, 3n, 12n], ["OneMinute", 1n, 2n, 13n], ["Raw", 4n, 4n, 14n],
+	])));
+	const limits = result(own.Limits.new(2, 8, 100n));
+	const task = option(result(own.Catalog.plan_rollup(catalog, limits, tier("OneMinute"), FOREVER)));
+	const job = result(own.Catalog.job(catalog, task));
+	assert.deepEqual([...types.Slice_usize.split(own.Job.blocks(job))], [4n, 0n]);
 });
 
 replay(api, "metrics_compact", {

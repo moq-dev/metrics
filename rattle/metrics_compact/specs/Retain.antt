@@ -1,10 +1,13 @@
 -- When a block may be deleted.
 from Prim.Native.Nat use ℕ, ◌-◌
+from Rattle.core.specs.Traits.Cmp use is_eq
 from Rattle.metrics_block.types use
-    model-Resolution as Resolution, model-Resolution.Raw as Raw, model-Resolution.OneMinute as OneMinute, model-Resolution.OneHour as OneHour
-from Rattle.metrics_compact.types use catalog-BlockInfo as BlockInfo, retain-Retention as Retention, set-BlockSet as BlockSet
-from Rattle.metrics_compact.specs.Set use holds, is_replaced
-from native.Bool use leb, ltb
+    model-Resolution as Resolution, model-Resolution.Raw as Raw, model-Resolution.OneMinute as OneMinute, model-Resolution.OneHour as OneHour,
+    model-BlockHash as BlockHash
+from Rattle.metrics_core.types use scope-Scope as Scope
+from Rattle.metrics_compact.types use retain-Policy as Policy, catalog-BlockInfo as BlockInfo, retain-Retention as Retention, set-BlockSet as BlockSet
+from Rattle.metrics_compact.specs.Set use holds, is_replaced, hash_cmp
+from native.Bool use eqb, leb, ltb
 from native.List use get_elem?
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
@@ -12,10 +15,29 @@ from std.Logic use ◌⊎◌
 from std.Option use some
 from std.Path use ◌≡◌
 
+abbrev pub has_hash : List BlockInfo → BlockHash → Bool
+has_hash [] _ = false
+has_hash (it ∷ rest) hash = cond (is_eq (hash_cmp it.hash hash)) true (has_hash rest hash)
+
+abbrev pub any_of : BlockSet → List BlockHash → Bool
+any_of _ [] = false
+any_of visible (hash ∷ rest) = cond (holds visible.hashes hash) true (any_of visible rest)
+
+abbrev pub clear : List BlockInfo → List BlockHash → Bool
+clear _ [] = true
+clear blocks (hash ∷ rest) = cond (has_hash blocks hash) false (clear blocks rest)
+
 abbrev pub window : Retention → Resolution → ℕ
 window it Raw = it.raw_ms
 window it OneMinute = it.minute_ms
 window it OneHour = it.hour_ms
+
+abbrev pub override : List (Scope × Retention) → Resolution → ℕ → Bool
+override [] _ _ = false
+override (it ∷ rest) tier ms = cond (eqb (window it.1 tier) ms) true (override rest tier ms)
+
+abbrev pub configured : Policy → Resolution → ℕ → Bool
+configured policy tier ms = cond (eqb (window policy.all tier) ms) true (override policy.scopes tier ms)
 
 abbrev pub is_past : (end_ms now_ms window_ms : ℕ) → Bool
 is_past end_ms now_ms window_ms = cond (leb end_ms now_ms) (leb window_ms (now_ms - end_ms)) false
@@ -42,9 +64,10 @@ abbrev pub All : (ℕ → Type 0) → List ℕ → Type 0
 All _ [] = Unit {0}
 All Holds (it ∷ rest) = Holds it × All Holds rest
 
--- Nobody reads the block, and either a visible one has replaced it, or it is past some window and a newer one of its
+-- Nobody reads the block, and either a visible one has replaced it, or it is past a configured window and a newer one of its
 -- tier stays.
-abbrev pub MayGo : List BlockInfo → BlockSet → (now_ms at : ℕ) → Type 0
-MayGo blocks leased now_ms at =
+abbrev pub MayGo : List BlockInfo → Policy → BlockSet → (now_ms at : ℕ) → Type 0
+MayGo blocks policy leased now_ms at =
     (it : BlockInfo) × (get_elem? blocks at ≡ some it) × (holds leased.hashes it.hash ≡ false)
-    × ((is_replaced blocks it.hash ≡ true) ⊎ ((window_ms : ℕ) × (is_expired it (horizon it.resolution blocks) now_ms window_ms ≡ true)))
+    × (clear blocks it.replaces ≡ true)
+    × ((is_replaced blocks it.hash ≡ true) ⊎ ((window_ms : ℕ) × (configured policy it.resolution window_ms ≡ true) × (is_expired it (horizon it.resolution blocks) now_ms window_ms ≡ true)))

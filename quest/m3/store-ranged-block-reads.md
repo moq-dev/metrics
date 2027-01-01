@@ -48,7 +48,6 @@ Decided 2026-12-31 (orchestrator, `/quest-import`):
 
 ## Required
 
-- [Fix metrics_compact planner/retention/rollup bugs and metrics_block validation, rounding, and O(P^2) page-scan bugs](/quest/m2/block-and-compact-correctness-hardening.md) - touches `metrics_block/src/{block,index,page}.rt` and makes `Index::extent` O(1)
 - [Fix metrics_store clock/admit bugs, O(N) dedup DoS, BlockCache eviction, and native_ffi edges](/quest/m2/store-durability-and-cache-hardening.md) - refactors `BlockCache` and hardens `native_ffi/object_store.rs`
 
 ## Related

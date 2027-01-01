@@ -13,9 +13,14 @@ unsafe extern "C" {
         level: c_int,
     ) -> usize;
     fn ZSTD_compressBound(len: usize) -> usize;
+    fn ZSTD_getFrameContentSize(from: *const c_void, len: usize) -> u64;
     fn ZSTD_decompress(to: *mut c_void, room: usize, from: *const c_void, len: usize) -> usize;
     fn ZSTD_isError(code: usize) -> c_uint;
 }
+
+const MAX_PAGE_BYTES: usize = 0x0400_0000;
+const ZSTD_CONTENTSIZE_UNKNOWN: u64 = u64::MAX;
+const ZSTD_CONTENTSIZE_ERROR: u64 = u64::MAX - 1;
 
 /// `None` if there is no memory, or the library refuses the bytes.
 fn filled(room: usize, run: impl FnOnce(*mut c_void, usize) -> usize) -> Option<Vec<u8>> {
@@ -34,7 +39,7 @@ fn filled(room: usize, run: impl FnOnce(*mut c_void, usize) -> usize) -> Option<
 pub fn compress(raw: &[u8], level: i32) -> Option<Vec<u8>> {
     // SAFETY: it takes any number. A length that is too long gives an error or 0, where compressing fails.
     let room = unsafe { ZSTD_compressBound(raw.len()) };
-    if room > isize::MAX as usize {
+    if room == 0 || room > isize::MAX as usize {
         return None;
     }
     // SAFETY: `to` has `room` writable bytes and `raw` has `raw.len()` readable ones. They can't overlap, and the
@@ -47,7 +52,19 @@ pub fn compress(raw: &[u8], level: i32) -> Option<Vec<u8>> {
 /// Gives exactly `raw_len` bytes, which a page's footer names. However much `stored` would decompress to, it asks for no
 /// more memory than that.
 pub fn decompress(stored: &[u8], raw_len: u32) -> Option<Vec<u8>> {
+    if raw_len as usize > MAX_PAGE_BYTES || stored.is_empty() {
+        return None;
+    }
     let room = raw_len as usize;
+    // A footer gives us the exact output size. Reject unknown, malformed, or mismatched frames before allocating.
+    // SAFETY: the library reads at most the supplied slice and retains no pointer.
+    let frame_len = unsafe { ZSTD_getFrameContentSize(stored.as_ptr().cast(), stored.len()) };
+    if frame_len == ZSTD_CONTENTSIZE_UNKNOWN
+        || frame_len == ZSTD_CONTENTSIZE_ERROR
+        || frame_len != room as u64
+    {
+        return None;
+    }
     // SAFETY: as in `compress`.
     let raw = filled(room, |to, room| unsafe {
         ZSTD_decompress(to, room, stored.as_ptr().cast(), stored.len())

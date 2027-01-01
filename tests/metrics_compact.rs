@@ -1877,6 +1877,14 @@ fn pruning_follows_the_rules_and_loses_nothing_early() {
                 .flat_map(|it| cursors(it))
                 .collect::<BTreeSet<_>>()
         });
+        let pins: BTreeSet<_> = store
+            .blocks
+            .values()
+            .filter(|bytes| open(bytes).resolution() == Resolution::Raw)
+            .map(|bytes| cursors(bytes))
+            .filter(|has| has.is_disjoint(&tiers[1]) || has.is_subset(&tiers[1]))
+            .flatten()
+            .collect();
         for (at, block) in listing.iter().enumerate() {
             let hash = (block.hash.high, block.hash.low);
             let tier = TIERS.iter().position(|it| *it == block.resolution).unwrap();
@@ -1919,13 +1927,18 @@ fn pruning_follows_the_rules_and_loses_nothing_early() {
                 .unwrap();
             let has = cursors(&store.blocks[&hash]);
             let is_in_hours = has.is_subset(&tiers[2]) || is_past(2);
-            // Either the next tier has it, or that tier would have dropped it and the hours don't lack it.
-            let is_done = match tier {
-                0 => has.is_subset(&tiers[1]) || (is_past(1) && is_in_hours),
-                1 => is_in_hours,
-                _ => true,
+            let is_rolled = match tier {
+                0 => {
+                    !has.is_disjoint(&tiers[1])
+                        || (!has.is_disjoint(&tiers[2]) && !has.is_subset(&tiers[2]))
+                        || (is_past(1) && is_in_hours)
+                }
+                1 => {
+                    (!has.is_disjoint(&tiers[2]) && !has.is_subset(&tiers[2]))
+                        || (is_in_hours && has.is_disjoint(&pins))
+                }
+                _ => tiers[..tier].iter().all(|finer| has.is_disjoint(finer)),
             };
-            let is_rolled = is_done && tiers[..tier].iter().all(|finer| has.is_disjoint(finer));
             let is_free = !held.contains(&hash) && replaces(at).is_disjoint(&visible);
             let may_go = is_free
                 && (replaced.contains(&hash)
@@ -2091,4 +2104,279 @@ fn a_flush_that_comes_again_with_more_is_named_and_stops_nothing() {
         store.facts(minutes).cells.into_values().next(),
         Some(count(2))
     );
+}
+
+fn pending_samples() -> Samples {
+    let mut samples = Samples::new(SeriesKind::CumulativeInt);
+    for (at, value) in [(10, 2), (3, 1), (10, 5)] {
+        samples
+            .push(at, Some(1), 1, RawSample::Integer(value))
+            .unwrap();
+    }
+    for at in [14, 12, 14] {
+        samples.end(at).unwrap();
+    }
+    samples
+}
+
+#[test]
+fn samples_validate_before_accepting_and_settle_by_time() {
+    let mut samples = Samples::new(SeriesKind::GaugeInt);
+    assert_eq!(samples.kind(), SeriesKind::GaugeInt);
+    for (start, resets, value) in [
+        (Some(11), 0, RawSample::Signed(1)),
+        (None, 1, RawSample::Signed(1)),
+        (None, 0, RawSample::Integer(1)),
+    ] {
+        assert_eq!(
+            samples.push(10, start, resets, value),
+            Err(CompactError::Invalid)
+        );
+        assert!(samples.is_empty());
+    }
+    assert!(samples.chunk(None).unwrap().0.is_none());
+    let (chunk, exact) = pending_samples().chunk(None).unwrap();
+    assert!(exact);
+    let chunk = chunk.unwrap();
+    assert_eq!(chunk.timestamps(), &[3, 10]);
+    assert_eq!(chunk.ends(), &[12, 14]);
+    assert_eq!(chunk.resets(), &[1, 2]);
+    assert_eq!(chunk.integer(1), Some(7));
+    assert_eq!(chunk.start_ms(1), Some(1));
+}
+
+#[test]
+fn samples_survive_each_refused_allocation() {
+    let new = || Samples::new(SeriesKind::GaugeInt);
+    let refused = |error: &CompactError| *error == CompactError::Allocation;
+    alloc::sweep(
+        "Samples::push",
+        new,
+        || RawSample::Signed(7),
+        |s, value| s.push(10, None, 0, value),
+        refused,
+        |s, _| s.is_empty(),
+    );
+    alloc::sweep(
+        "Samples::end",
+        new,
+        || (),
+        |s, ()| s.end(10),
+        refused,
+        |s, _| s.is_empty(),
+    );
+    alloc::sweep(
+        "Samples::chunk",
+        || (),
+        pending_samples,
+        |_, s| s.chunk(None),
+        refused,
+        |_, result| {
+            result.map(|(chunk, exact)| {
+                let chunk = chunk.unwrap();
+                (
+                    exact,
+                    chunk.timestamps().to_vec(),
+                    chunk.ends().to_vec(),
+                    chunk.integer(1),
+                    chunk.reset_count(1),
+                )
+            })
+        },
+    );
+}
+
+// A listing with a controlled tier, time and byte count. Its provenance still comes from a real footer.
+fn listed_span(tier: Resolution, first: u64, last: u64, end: u64) -> BlockInfo {
+    let block = seal(
+        &ring(8, first, last).cell("a", REQUESTS, first, count(1)),
+        20,
+    );
+    let mut info = BlockInfo::of(&open(&block.bytes), block.hash, 30).unwrap();
+    info.resolution = tier;
+    info.end_ms = START + end;
+    info.hash.high = end as u128;
+    info
+}
+
+#[test]
+fn a_byte_cut_makes_progress_and_overlapping_owners_cannot_poison_a_batch() {
+    let hours = Resolution::OneHour;
+    let plan = |spans: &[(u64, u64)], fanout, cap| {
+        let catalog = Catalog::new(
+            spans
+                .iter()
+                .enumerate()
+                .map(|(at, &(a, b))| listed_span(hours, a, b, 100 + at as u64))
+                .collect(),
+        )
+        .unwrap();
+        let tasks = catalog
+            .plan_merges(&Limits::new(fanout, 8, cap).unwrap())
+            .unwrap();
+        tasks
+            .into_iter()
+            .map(|task| task.inputs)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(plan(&[(1, 1), (2, 2), (3, 3)], 4, 80), vec![vec![0, 1]]);
+    assert!(plan(&[(1, 1), (2, 2), (3, 3)], 4, 100).is_empty());
+    assert_eq!(plan(&[(1, 4), (3, 6), (7, 8)], 2, 100), vec![vec![0, 2]]);
+}
+
+#[test]
+fn a_stranded_superset_cannot_hide_a_known_gauge_or_event() {
+    let flush = |first, last| {
+        ring(8, first, last)
+            .cell("a", DEPTH, 5, Cell::Level(9))
+            .event(19, 3, 4)
+    };
+    let minutes = Resolution::OneMinute;
+    let limits = Limits::new(2, 8, 1 << 20).unwrap();
+    let mut store = Store::default();
+    store.put(seal(&flush(1, 5), 20));
+    let catalog = store.catalog();
+    let task = catalog
+        .plan_rollup(&limits, minutes, u64::MAX)
+        .unwrap()
+        .unwrap();
+    store.compact(&catalog, &task, false);
+    let before = store.facts(minutes);
+    let mut duplicate = flush(1, 5);
+    duplicate.end_ms += 1;
+    for raw in [duplicate, flush(1, 10), flush(11, 12)] {
+        store.put(seal(&raw, 20));
+    }
+    let catalog = store.catalog();
+    assert_eq!(catalog.stranded(minutes).unwrap().len(), 1);
+    let task = catalog
+        .plan_rollup(&limits, minutes, u64::MAX)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        catalog.job(&task).unwrap().blocks().len(),
+        2,
+        "fresh and one covered copy"
+    );
+    store.compact(&catalog, &task, false);
+    assert_eq!(store.facts(minutes), before);
+}
+
+#[test]
+fn stranded_blocks_expire_without_pinning_their_rollups() {
+    use Resolution::{OneHour, OneMinute, Raw};
+    let listing = || {
+        vec![
+            listed_span(Raw, 1, 3, 10),
+            listed_span(OneMinute, 1, 2, 11),
+            listed_span(OneHour, 1, 2, 12),
+            listed_span(OneMinute, 5, 7, 13),
+            listed_span(OneHour, 5, 6, 14),
+            listed_span(Raw, 20, 21, 20),
+            listed_span(OneMinute, 20, 21, 21),
+        ]
+    };
+    let policy = Policy::new(retention(5, 10, u64::MAX));
+    let none = BlockSet::new();
+    let gone = |blocks, now, leased| prune_listed(blocks, &policy, START + now, leased).unwrap();
+    assert_eq!(gone(listing(), 14, &none), vec![]);
+    assert_eq!(gone(listing(), 15, &none), vec![0]);
+    assert_eq!(gone(listing(), 23, &none), vec![0, 1, 3]);
+    let mut blocks = listing();
+    let mut leased = BlockSet::new();
+    leased.insert(blocks[0].hash).unwrap();
+    blocks.push(listed_span(Raw, 2, 2, 19));
+    assert_eq!(
+        gone(blocks, 23, &leased),
+        vec![3],
+        "a non-stranded raw still pins its minute"
+    );
+    let mut blocks = listing();
+    let replaced = blocks[0].hash;
+    blocks[1].replaces.push(replaced);
+    assert_eq!(
+        gone(blocks, 23, &none),
+        vec![0, 3],
+        "the replacement must outlive its input"
+    );
+    let zero = Policy::new(retention(0, 0, u64::MAX));
+    assert_eq!(
+        prune_listed(listing(), &zero, START + 10, &none).unwrap(),
+        vec![0]
+    );
+}
+
+#[test]
+fn saturated_rollup_counts_still_produce_readable_buckets() {
+    let tier = Resolution::OneMinute;
+    let stamp = START + MINUTE - 1;
+    for value in [1i64, -1, i64::MIN, i64::MAX] {
+        let mut store = Store::default();
+        for cursor in 1..=2 {
+            let mut builder = BlockBuilder::new(
+                Meta {
+                    resolution: tier,
+                    codec: Codec::Raw,
+                    range: TimeRange::closed(START, START + MINUTE).unwrap(),
+                    cursor_spans: vec![CursorSpan {
+                        ring_epoch: 8,
+                        min_cursor: cursor,
+                        max_cursor: cursor,
+                    }],
+                    import_batch_hashes: vec![],
+                    replaces: vec![],
+                },
+                1,
+            );
+            let count = 1u64 << 63;
+            let roll = IntRollup {
+                min: value,
+                max: value,
+                last: value,
+                last_ts_ms: stamp,
+                sum: value as i128 * count as i128,
+                count,
+            };
+            let chunk = Chunk::new(
+                SeriesKind::GaugeIntRollup,
+                vec![stamp],
+                vec![],
+                vec![],
+                Values::IntRollups(vec![roll]),
+                vec![],
+                None,
+            )
+            .unwrap();
+            builder
+                .push_series(Series {
+                    scope: scope_or_root("a"),
+                    class: OverflowClass::Exact,
+                    metric: "m".into(),
+                    labels: vec![],
+                    chunk,
+                })
+                .unwrap();
+            store.put(builder.build().unwrap().seal().unwrap());
+        }
+        let catalog = store.catalog();
+        let task = Task {
+            output: tier,
+            inputs: vec![0, 1],
+        };
+        let merged = store.run(&catalog, &task).unwrap().unwrap();
+        let facts = read(&merged.bytes, 1);
+        let value = value as i128;
+        assert_eq!(
+            facts.cells[&(name("a", DEPTH), stamp)],
+            Cell::Rollup {
+                min: value,
+                max: value,
+                last: value,
+                last_ts: stamp,
+                count: u64::MAX,
+                sum: value * u64::MAX as i128,
+            }
+        );
+        assert_eq!(facts.qualities, BTreeMap::from([("a".into(), 4)]));
+    }
 }

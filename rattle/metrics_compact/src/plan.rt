@@ -1,5 +1,6 @@
 //! What to merge and what to roll up. The grouping is a heuristic: `Catalog::job` and `Merger` check each plan.
 
+use std::collections::BTreeSet;
 use metrics_block::{BlockHash, Resolution};
 use crate::catalog::BlockInfo;
 use crate::error::{CompactError, refused};
@@ -14,7 +15,8 @@ use crate::set::BlockSet;
 pub struct Limits { fanout: u32, inputs: u32, bytes: u64 }
 
 impl Limits {
-    /// A merge waits for `fanout` blocks of about one size. No plan merges more than `inputs` blocks or `bytes`, but for a
+    /// A merge waits for `fanout` blocks of about one size, or at least two if the next one exceeds the byte cap.
+    /// No plan merges more than `inputs` blocks or `bytes`, but for a
     /// rollup of a single block. A rollup also reads the rolled up blocks of the same time, to find repeats.
     pub fn new(fanout: u32, inputs: u32, bytes: u64) -> Result<Limits, CompactError>
         ensures { (it : _) → result ≡ Ok it → (2 ≤ it.fanout) × (it.fanout ≤ it.inputs) × (0 < it.bytes) }
@@ -161,9 +163,9 @@ impl Catalog {
             let is_closed = match stamp(block.start_ms, width_ms(output)) { Some(last) => last < now_ms, None => false };
             let is_free = block.resolution == input && self.is_own(at) && !done.shares_with(&block.provenance);
             if is_closed && is_free && !picked.shares_with(&block.provenance) {
-                let more = bytes.saturating_add(block.bytes);
-                if !inputs.is_empty() && (inputs.len() as u64 >= limits.inputs as u64 || more > limits.bytes) { break; }
-                bytes = more;
+                let more = bytes.checked_add(block.bytes);
+                if !inputs.is_empty() && (inputs.len() as u64 >= limits.inputs as u64 || more.map_or(true, |size| size > limits.bytes)) { break; }
+                bytes = more.ok_or(CompactError::Limit)?;
                 picked = picked.union(&block.provenance)?;
                 inputs.try_push(at).map_err(|_| CompactError::Allocation)?;
             }
@@ -211,24 +213,29 @@ impl Catalog {
         }
         sort(&mut ready)?;
         let mut tasks = Vec::new();
-        let mut open: Option<(Group, Vec<usize>, u64)> = None;
+        let mut open: Option<(Group, Vec<usize>, u64, Provenance)> = None;
         for next in ready {
             let Some(block) = self.blocks.get(next.at) else { return refused(CompactError::Invalid); };
             open = Some(match open {
-                Some((group, mut inputs, bytes)) => {
-                    let more = bytes.saturating_add(block.bytes);
-                    if group == next.group && (inputs.len() as u64) < limits.inputs as u64 && more <= limits.bytes {
+                Some((group, mut inputs, bytes, picked)) => {
+                    let more = bytes.checked_add(block.bytes);
+                    if group == next.group && picked.shares_with(&block.provenance) {
+                        // A partial overlap cannot participate in this batch. Leave the open batch intact and
+                        // let the overlapping block be considered only by a later plan.
+                        (group, inputs, bytes, picked)
+                    } else if group == next.group && (inputs.len() as u64) < limits.inputs as u64 && more.map_or(false, |size| size <= limits.bytes) {
                         inputs.try_push(next.at).map_err(|_| CompactError::Allocation)?;
-                        (group, inputs, more)
+                        (group, inputs, more.ok_or(CompactError::Limit)?, picked.union(&block.provenance)?)
                     } else {
-                        add_task(&mut tasks, group.tier, inputs, limits)?;
-                        (next.group, one(next.at)?, block.bytes)
+                        let cut_by_bytes = group == next.group && more.map_or(true, |size| size > limits.bytes);
+                        add_task(&mut tasks, group.tier, inputs, limits, cut_by_bytes)?;
+                        (next.group, one(next.at)?, block.bytes, block.provenance.copy()?)
                     }
                 }
-                None => (next.group, one(next.at)?, block.bytes),
+                None => (next.group, one(next.at)?, block.bytes, block.provenance.copy()?),
             });
         }
-        if let Some((group, inputs, _)) = open { add_task(&mut tasks, group.tier, inputs, limits)?; }
+        if let Some((group, inputs, _, _)) = open { add_task(&mut tasks, group.tier, inputs, limits, false)?; }
         Ok(tasks)
     }
 
@@ -285,11 +292,14 @@ impl Catalog {
             end_ms = end_ms.max(block.end_ms);
         }
         let mut known = Vec::new();
+        let mut covered = BTreeSet::new();
         let mut at = 0usize;
         for block in &self.blocks {
             let overlaps = block.start_ms < end_ms && start_ms < block.end_ms;
-            if block.resolution == Resolution::Raw && overlaps && self.is_own(at) && done.covers(&block.provenance) {
-                known.try_push(at).map_err(|_| CompactError::Allocation)?;
+            if block.resolution == Resolution::Raw && overlaps && done.covers(&block.provenance) {
+                if covered.try_put(block.provenance.key()).map_err(|_| CompactError::Allocation)? {
+                    known.try_push(at).map_err(|_| CompactError::Allocation)?;
+                }
             }
             at = at.wrapping_add(1);
         }
@@ -357,7 +367,7 @@ fn one(at: usize) -> Result<Vec<usize>, CompactError> {
     Ok(all)
 }
 
-fn add_task(tasks: &mut Vec<Task>, output: Resolution, inputs: Vec<usize>, limits: &Limits) -> Result<(), CompactError> {
-    if (inputs.len() as u64) < limits.fanout as u64 { return Ok(()); }
+fn add_task(tasks: &mut Vec<Task>, output: Resolution, inputs: Vec<usize>, limits: &Limits, cut_by_bytes: bool) -> Result<(), CompactError> {
+    if (inputs.len() as u64) < limits.fanout as u64 && !(cut_by_bytes && inputs.len() >= 2) { return Ok(()); }
     tasks.try_push(Task { output, inputs }).map_err(|_| CompactError::Allocation)
 }

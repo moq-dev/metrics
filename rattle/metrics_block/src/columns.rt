@@ -136,11 +136,22 @@ impl Column for Starts {
     fn get(&mut self, input: &mut Reader<'_>) -> Result<Option<u64>, BlockError> {
         let tag = u8::get(input)?;
         if tag == 0 { return Ok(self.last); }
-        if tag == 1 { self.last = None; return Ok(None); }
-        if tag == 2 { let now = u64::get(input)?; self.last = Some(now); return Ok(Some(now)); }
+        if tag == 1 {
+            if self.last.is_none() { return refused(BlockError::Invalid); }
+            self.last = None;
+            return Ok(None);
+        }
+        if tag == 2 {
+            if self.last.is_some() { return refused(BlockError::Invalid); }
+            let now = u64::get(input)?;
+            self.last = Some(now);
+            return Ok(Some(now));
+        }
         if tag == 3 {
             let Some(last) = self.last else { return refused(BlockError::Invalid); };
-            let now = last.wrapping_add(i64::get(input)?.cast_unsigned());
+            let delta = i64::get(input)?;
+            if delta == 0 { return refused(BlockError::Invalid); }
+            let now = last.wrapping_add(delta.cast_unsigned());
             self.last = Some(now);
             return Ok(Some(now));
         }
@@ -167,7 +178,10 @@ pub(crate) fn get_changed(input: &mut Reader<'_>) -> Result<u64, BlockError>
     let zeros = u8::get(input)?;
     if zeros == 0 { return Ok(0); }
     if zeros > 64 { return refused(BlockError::Invalid); }
-    Ok(u64::get(input)? << (zeros as u32 - 1))
+    let change = u64::get(input)?;
+    let shift = zeros as u32 - 1;
+    if change == 0 || change % 2 == 0 || change > u64::MAX >> shift { return refused(BlockError::Invalid); }
+    Ok(change << shift)
 }
 
 pub(crate) fn finite(bits: u64) -> Result<Finite, BlockError>
@@ -250,10 +264,15 @@ pub struct IntRollup {
 }
 
 impl IntRollup {
-    /// Whether some samples may have made it: there is one, and the last lies between the least and the greatest.
+    /// The last sample and the mean must both be between the least and greatest values.
     pub fn is_possible(&self) -> bool
         ensures { result ≡ specs.possible_int self.now }
-    { self.count != 0 && self.min <= self.last && self.last <= self.max }
+    {
+        self.count != 0
+            && self.min <= self.last && self.last <= self.max
+            && (self.count as i128) * (self.min as i128) <= self.sum
+            && self.sum <= (self.count as i128) * (self.max as i128)
+    }
 }
 
 /// What a float gauge did in one bucket of a rollup.
@@ -416,7 +435,11 @@ impl Column for Ids {
     }
 
     fn get(&mut self, input: &mut Reader<'_>) -> Result<u128, BlockError> {
-        if !bool::get(input)? { self.last = u128::get(input)?; }
+        if !bool::get(input)? {
+            let now = u128::get(input)?;
+            if now == self.last { return refused(BlockError::Invalid); }
+            self.last = now;
+        }
         Ok(self.last)
     }
 }

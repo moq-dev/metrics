@@ -394,7 +394,7 @@ fn random_rollup(rng: &mut Rng, is_int: bool) -> Gauges {
     if is_int {
         let mut all = [(); 3].map(|()| rng.wide() as i64);
         all.sort();
-        let sum = rng.next() as i64 as i128 * rng.wide() as i128;
+        let sum = i128::from(all[1]) * i128::from(count);
         let [min, last, max] = all.map(|it| it as u64);
         return (min, max, sum as u128, count, last, last_ts_ms);
     }
@@ -1595,6 +1595,16 @@ fn records_answers_for_wasm32() {
         let answer = page_answer(&index, at, &bytes);
         parity.add("page", &[&[at as u8], &bytes[..]].concat(), &answer);
     }
+    for bytes in hostile_columns().into_iter().chain(hostile_layouts()) {
+        let answer = hostile_case(&bytes);
+        assert!(answer < 256);
+        parity.add("block", &bytes, &answer.to_string());
+    }
+    parity.add("posting", &forged_posting(), "0");
+    for bytes in [&block, &forged_posting()] {
+        let index = Index::open(bytes, bytes.len() as u64).unwrap();
+        parity.add("heap", bytes, &index.decoded_heap_bytes().to_string());
+    }
     parity.write();
 }
 
@@ -1737,7 +1747,11 @@ fn the_builder_refuses_what_no_reader_would_take() {
 
     // The last value of a rollup lies between its bounds, and there is one.
     let rollup = |min, max, last, count| {
-        let (int, sum, last_ts_ms) = (SeriesKind::GaugeIntRollup, 0, 5);
+        let (int, sum, last_ts_ms) = (
+            SeriesKind::GaugeIntRollup,
+            i128::from(min) * i128::from(count),
+            5,
+        );
         let it = IntRollup {
             min,
             max,
@@ -1750,7 +1764,7 @@ fn the_builder_refuses_what_no_reader_would_take() {
         let same = RealRollup {
             min: real(min),
             max: real(max),
-            sum: real(0),
+            sum: real(sum as i64),
             count,
             last: real(last),
             last_ts_ms,
@@ -2235,6 +2249,318 @@ fn scaled_floats_come_back_bit_for_bit() {
 }
 
 #[test]
+fn rounding_preserves_integer_units_and_values_below_half() {
+    let large = [
+        Finite::new((4_503_599_627_370_496u64 + 1) as f64).unwrap(),
+        Finite::new(-((4_503_599_627_370_496u64 + 1) as f64)).unwrap(),
+    ];
+    let Values::ScaledReals(0, units) = Values::rounded(&large, 0).unwrap() else {
+        panic!("large integers stay exact")
+    };
+    assert_eq!(units, [4_503_599_627_370_497, -4_503_599_627_370_497]);
+    let just_below_half = Finite::new(0.5 - 2f64.powi(-54)).unwrap();
+    let Values::ScaledReals(0, units) = Values::rounded(&[just_below_half], 0).unwrap() else {
+        panic!("half edge")
+    };
+    assert_eq!(units, [0]);
+
+    let edge = [0.5, -0.5, -(0.5 - 2f64.powi(-54))].map(|x| Finite::new(x).unwrap());
+    let Values::ScaledReals(0, units) = Values::rounded(&edge, 0).unwrap() else {
+        panic!("rounded units")
+    };
+    assert_eq!(units, [1, -1, 0]);
+}
+
+#[test]
+fn duplicate_event_keys_are_rejected_even_on_a_page_boundary() {
+    for budget in [1, 2, 100] {
+        let mut builder = BlockBuilder::new(meta(Codec::Raw), budget);
+        for seq in [1, 2, 2] {
+            builder.push_event(event_at(scope("a"), 1, seq)).unwrap();
+        }
+        assert_eq!(builder.build().err(), Some(BlockError::NonCanonical));
+    }
+}
+
+#[test]
+fn integer_rollup_sums_are_bounded_by_their_extrema() {
+    let impossible = IntRollup {
+        min: 0,
+        max: 1,
+        sum: 3,
+        count: 2,
+        last: 1,
+        last_ts_ms: START,
+    };
+    let chunk = Chunk::new(
+        SeriesKind::GaugeIntRollup,
+        vec![START],
+        vec![],
+        vec![],
+        Values::IntRollups(vec![impossible]),
+        vec![],
+        None,
+    );
+    let mut builder = BlockBuilder::new(meta(Codec::Raw), 1);
+    builder
+        .push_series(Series {
+            scope: Some(scope("a")),
+            class: OverflowClass::Exact,
+            metric: "impossible".into(),
+            labels: vec![],
+            chunk: chunk.unwrap(),
+        })
+        .unwrap();
+    assert!(matches!(builder.build(), Err(BlockError::Invalid)));
+}
+
+fn wire_words(words: &[u64]) -> Vec<u8> {
+    words
+        .iter()
+        .flat_map(|&word| encode_varint(word).unwrap())
+        .collect()
+}
+
+fn one_page(chunk: Chunk) -> Vec<u8> {
+    let mut builder = BlockBuilder::new(meta(Codec::Raw), 20);
+    builder
+        .push_series(Series {
+            scope: scope_or_root("a"),
+            class: OverflowClass::Exact,
+            metric: "m".into(),
+            labels: vec![],
+            chunk,
+        })
+        .unwrap();
+    builder.build().unwrap().seal().unwrap().bytes
+}
+
+// Change a single column and repair both checksums, so a checksum failure cannot satisfy the test.
+fn forged_column(block: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    let index = Index::open(block, block.len() as u64).unwrap();
+    let page = index.stored(0, block).unwrap();
+    assert_eq!(index.page_count(), 1);
+    let forged = replaced(page, from, to);
+    let mut bytes = block.to_vec();
+    bytes[4..4 + forged.len()].copy_from_slice(&forged);
+    let mut footer = footer_of(block);
+    let old = encode_varint(crc32c(page) as u64).unwrap();
+    assert!(footer.ends_with(&old));
+    footer.truncate(footer.len() - old.len());
+    footer.extend(encode_varint(crc32c(&forged) as u64).unwrap());
+    resealed(&bytes, &footer)
+}
+
+fn hostile_columns() -> Vec<Vec<u8>> {
+    let mut cases = vec![];
+    let rollup = IntRollup {
+        min: 0,
+        max: 1,
+        sum: 1,
+        count: 2,
+        last: 1,
+        last_ts_ms: START,
+    };
+    let ints = one_page(
+        Chunk::new(
+            SeriesKind::GaugeIntRollup,
+            vec![START],
+            vec![],
+            vec![],
+            Values::IntRollups(vec![rollup]),
+            vec![],
+            None,
+        )
+        .unwrap(),
+    );
+    // last, minimum and maximum deltas, then the two halves of sum, then count.
+    cases.push(forged_column(
+        &ints,
+        &[2, 1, 0, 0, 1, 2],
+        &[2, 1, 0, 0, 3, 2],
+    ));
+    let reals = one_page(
+        Chunk::new(
+            SeriesKind::GaugeFloat,
+            vec![START],
+            vec![],
+            vec![],
+            Values::Reals(vec![finite(3)]),
+            vec![],
+            None,
+        )
+        .unwrap(),
+    );
+    for word in [[4, 1, 1, 0], [4, 1, 1, 2], [4, 1, 64, 3]] {
+        cases.push(forged_column(&reals, &[4, 1, 1, 3], &word));
+    }
+    let counts = one_page(
+        Chunk::new(
+            SeriesKind::CumulativeInt,
+            vec![START, START + 1, START + 2],
+            vec![None, Some(40), Some(41)],
+            vec![],
+            Values::Integers(vec![5, 6, 7]),
+            vec![],
+            Some(Latest {
+                start_ms: Some(42),
+                ts_ms: 43,
+                total: Total::Integer(18),
+            }),
+        )
+        .unwrap(),
+    );
+    // Clearing an absent start, reintroducing a present start, and a zero delta all have shorter encodings.
+    for starts in [
+        [3, 1, 2, 40, 3, 2],
+        [3, 0, 2, 40, 2, 41],
+        [3, 0, 2, 40, 3, 0],
+    ] {
+        cases.push(forged_column(&counts, &[3, 0, 2, 40, 3, 2], &starts));
+    }
+    cases.push(forged_column(&counts, &[18, 1, 42, 43], &[18, 1, 44, 43]));
+    let mut builder = BlockBuilder::new(meta(Codec::Raw), 20);
+    builder.push_event(event_at(scope("a"), 41, 1)).unwrap();
+    builder.push_event(event_at(scope("a"), 42, 2)).unwrap();
+    let events = builder.build().unwrap().seal().unwrap().bytes;
+    cases.push(forged_column(
+        &events,
+        &[2, 0, 0, 41, 0, 0, 42],
+        &[2, 0, 0, 41, 0, 0, 41],
+    ));
+    cases
+}
+
+fn hostile_layouts() -> Vec<Vec<u8>> {
+    let mut builder = BlockBuilder::new(meta(Codec::Raw), 1);
+    for (seq, name) in [(1, "a"), (2, "b")] {
+        builder.push_event(event_at(scope(name), 1, seq)).unwrap();
+    }
+    for at in [START, START + 10] {
+        let mut series = gauge_at(scope_or_root("a"), OverflowClass::Exact, "m");
+        series.chunk = Chunk::new(
+            SeriesKind::GaugeInt,
+            vec![at],
+            vec![],
+            vec![],
+            Values::Signed(vec![1]),
+            vec![],
+            None,
+        )
+        .unwrap();
+        builder.push_series(series).unwrap();
+    }
+    let block = builder.build().unwrap().seal().unwrap().bytes;
+    let index = Index::open(&block, block.len() as u64).unwrap();
+    let page = index.page(0).unwrap();
+    let len = page.raw_len as u64;
+    let checksum = page.checksum as u64;
+    let footer = footer_of(&block);
+    let forge = |old: &[u64], new: &[u64]| {
+        resealed(
+            &block,
+            &replaced(&footer, &wire_words(old), &wire_words(new)),
+        )
+    };
+    vec![
+        forge(&[1, len, len, checksum], &[0, len, len, checksum]),
+        forge(&[1, len, len, checksum], &[1, len, len + 1, checksum]),
+        forge(
+            &[0, 0, START + 1, START + 2, 1, 1],
+            &[1, 1, START + 1, START + 2, 0, 0],
+        ),
+        forge(&[START, START, 1], &[START, START + 10, 1]),
+    ]
+}
+
+#[test]
+fn malformed_columns_and_layouts_fail_after_checksum_verification() {
+    for bytes in hostile_columns() {
+        let index = Index::open(&bytes, bytes.len() as u64).unwrap();
+        let page = index.stored(0, &bytes).unwrap();
+        assert_eq!(page_answer(&index, 0, page), "Invalid");
+    }
+    for bytes in hostile_layouts() {
+        assert!(matches!(
+            Index::open(&bytes, bytes.len() as u64),
+            Err(BlockError::Invalid | BlockError::Limit)
+        ));
+    }
+}
+
+fn forged_posting() -> Vec<u8> {
+    let mut builder = BlockBuilder::new(meta(Codec::Raw), 1);
+    let mut first = gauge_at(scope_or_root("a"), OverflowClass::Exact, "b");
+    first.labels.push(label("k", "v", false));
+    builder.push_series(first).unwrap();
+    builder
+        .push_series(gauge_at(scope_or_root("a"), OverflowClass::Exact, "c"))
+        .unwrap();
+    let block = builder.build().unwrap().seal().unwrap().bytes;
+    // The label k=v (ids 3,4) now claims both chunks.
+    let footer = replaced(
+        &footer_of(&block),
+        &[1, 3, 4, 0, 1, 0, 1],
+        &[1, 3, 4, 0, 1, 0, 2],
+    );
+    resealed(&block, &footer)
+}
+
+#[test]
+fn postings_cannot_select_a_chunk_without_its_label() {
+    let bytes = forged_posting();
+    let index = Index::open(&bytes, bytes.len() as u64).unwrap();
+    let query = Query {
+        scope: None,
+        class: None,
+        metric: None,
+        labels: vec![label("k", "v", false)],
+        range: TimeRange::live(0),
+    };
+    assert_eq!(listed(&index.select(query).unwrap()), vec![0]);
+}
+
+#[test]
+fn page_directories_agree_with_a_scan_and_are_charged_to_the_cache() {
+    let mut builder = BlockBuilder::new(meta(Codec::Raw), 1);
+    for seq in 0..64 {
+        builder.push_event(event_at(scope("a"), 1, seq)).unwrap();
+        let mut series = gauge_at(scope_or_root("a"), OverflowClass::Exact, &format!("m{seq}"));
+        series.labels.push(label("k", &seq.to_string(), false));
+        builder.push_series(series).unwrap();
+    }
+    let bytes = builder.build().unwrap().seal().unwrap().bytes;
+    let before = alloc::live();
+    let index = Index::open(&bytes, bytes.len() as u64).unwrap();
+    let held = alloc::live() - before;
+    assert!(
+        index.decoded_heap_bytes() >= held as u64,
+        "charged {} of {held} bytes",
+        index.decoded_heap_bytes()
+    );
+    assert_eq!(index.page_count(), 128);
+    let mut offset = 4;
+    for at in 0..index.page_count() {
+        let page = index.page(at).unwrap();
+        assert_eq!(index.extent(at), Ok((offset, page.stored_len)));
+        offset += page.stored_len as u64;
+        if at >= 64 {
+            assert_eq!(index.place(at - 64), Some((at, 0)));
+            assert_eq!(
+                index
+                    .chunks(at, index.stored(at, &bytes).unwrap())
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+    }
+    assert_eq!(index.place(64), None);
+    assert_eq!(index.place(usize::MAX), None);
+    assert!(index.extent(128).is_err());
+}
+
+#[test]
 fn digests_match_their_published_vectors() {
     // RFC 3720, B.4.
     assert_eq!(crc32c(&[0; 32]), 0x8a91_36aa);
@@ -2273,7 +2599,18 @@ fn zstd_gives_exactly_the_length_that_was_asked() {
     assert_eq!(zstd::decompress(&stored, 99_999), None);
     assert_eq!(zstd::decompress(&stored, 100_001), None);
     assert_eq!(zstd::decompress(&stored[..10], 100_000), None);
-    assert_eq!(zstd::decompress(b"not zstd", 8), None);
+    // Even when an attacker asks for a very large destination, never allocate before checking its frame.
+    for (frame, size) in [
+        (&stored[..], 100_001),
+        (&stored[..], 0x0400_0001),
+        (&[][..], 8),
+        (&b"not zstd"[..], 8),
+        (&[0x28, 0xb5, 0x2f, 0xfd, 0, 0, 1, 0, 0][..], 8),
+    ] {
+        let before = alloc::allocations();
+        assert_eq!(zstd::decompress(frame, size), None);
+        assert_eq!(alloc::allocations(), before);
+    }
 }
 
 #[test]

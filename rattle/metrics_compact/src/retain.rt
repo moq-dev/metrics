@@ -66,7 +66,9 @@ impl Policy {
 
     /// How long to keep a block that has scopes from `first` through `last`. One that scopes share stays for whichever
     /// keeps it longest.
-    fn window_ms(&self, scopes: Option<(&str, &str)>, tier: Resolution) -> u64 {
+    fn window_ms(&self, scopes: Option<(&str, &str)>, tier: Resolution) -> u64
+        ensures { specs.configured self.now tier result ≡ true }
+    {
         let Some((first, last)) = scopes else { return self.all.window_ms(tier); };
         // The longest that decides for every scope of the block.
         let mut depth = 0usize;
@@ -109,20 +111,23 @@ fn is_expired(block: &BlockInfo, horizon_ms: u64, now_ms: u64, window_ms: u64) -
 ///
 /// A block goes once another replaced it, or once its window is past. Until then it stays, and so does one that is in
 /// `leased`, the newest of each tier, one whose samples a coarser tier still lacks and should have, and one that
-/// replaces a block that is still there. The last would come back to life. A rollup also stays while a finer block has
-/// any of its sources, or that block would be rolled up again, or be stranded.
+/// replaces a block that is still there. The last would come back to life. A block that only partially overlaps
+/// its next tier cannot be rolled up and expires on its own schedule.
 pub fn prune(blocks: &[BlockInfo], policy: &Policy, now_ms: u64, leased: &BlockSet) -> Result<Vec<usize>, CompactError>
     ensures {
-        (gone : _) → result ≡ Ok gone → specs.All (λ at. specs.MayGo blocks.now leased.now now_ms at) gone
+        (gone : _) → result ≡ Ok gone → specs.All (λ at. specs.MayGo blocks.now policy.now leased.now now_ms at) gone
     }
 {
     let mut visible = BlockSet::new();
     let mut replaced = BlockSet::new();
     for block in blocks { visible.insert(block.hash)?; replaced.insert_all(&block.replaces)?; }
-    let raw = sources(blocks, Resolution::Raw)?;
     let (minutes, hours) = (sources(blocks, Resolution::OneMinute)?, sources(blocks, Resolution::OneHour)?);
+    // A partial repeat can never be rolled up, so it cannot keep the minute tier alive.
+    // Keep the hour tier pinned by all finer blocks until they actually disappear.
+    let raw = sources(blocks, Resolution::Raw)?;
+    let pins = minute_pins(blocks, &minutes)?;
     let horizons = (horizon_ms(blocks, Resolution::Raw), horizon_ms(blocks, Resolution::OneMinute), horizon_ms(blocks, Resolution::OneHour));
-    let known = Known { policy, now_ms, leased, visible: &visible, replaced: &replaced, raw: &raw, minutes: &minutes, hours: &hours };
+    let known = Known { policy, now_ms, leased, visible: &visible, replaced: &replaced, raw: &raw, pins: &pins, minutes: &minutes, hours: &hours };
     let mut gone = Vec::new();
     let mut at = 0usize;
     for block in blocks {
@@ -142,6 +147,7 @@ struct Known<'a> {
     visible: &'a BlockSet,
     replaced: &'a BlockSet,
     raw: &'a Provenance,
+    pins: &'a Provenance,
     minutes: &'a Provenance,
     hours: &'a Provenance,
 }
@@ -150,8 +156,9 @@ impl Known<'_> {
     fn may_go(&self, block: &BlockInfo, horizon_ms: u64) -> bool
         ensures {
             result ≡ true → (specs.holds self.now.leased.now.hashes block.now.hash ≡ false)
+            × (specs.any_of self.now.visible.now block.now.replaces ≡ false)
             × ((specs.holds self.now.replaced.now.hashes block.now.hash ≡ true)
-              ⊎ ((window_ms : ℕ) × (specs.is_expired block.now horizon_ms self.now.now_ms window_ms ≡ true)))
+              ⊎ ((window_ms : ℕ) × (specs.configured self.now.policy.now block.now.resolution window_ms ≡ true) × (specs.is_expired block.now horizon_ms self.now.now_ms window_ms ≡ true)))
         }
     {
         if self.leased.has(block.hash) || any_of(self.visible, &block.replaces) { return false; }
@@ -160,11 +167,15 @@ impl Known<'_> {
         let sources = &block.provenance;
         let is_in_hours = self.hours.covers(sources) || self.is_past(block, scopes, Resolution::OneHour);
         let is_done = match block.resolution {
-            Resolution::Raw => self.minutes.covers(sources) || (is_in_hours && self.is_past(block, scopes, Resolution::OneMinute)),
-            Resolution::OneMinute => is_in_hours && !self.raw.shares_with(sources),
+            // A partial minute overlap strands the raw even if hours already cover the remaining sources.
+            // Once those minutes have gone, a partial hour overlap still prevents another rollup.
+            Resolution::Raw => self.minutes.shares_with(sources)
+                || stranded(self.hours, sources) || (is_in_hours && self.is_past(block, scopes, Resolution::OneMinute)),
+            Resolution::OneMinute => stranded(self.hours, sources) || (is_in_hours && !self.pins.shares_with(sources)),
             Resolution::OneHour => !self.raw.shares_with(sources) && !self.minutes.shares_with(sources),
         };
-        is_done && is_expired(block, horizon_ms, self.now_ms, self.policy.window_ms(scopes, block.resolution))
+        let window_ms = self.policy.window_ms(scopes, block.resolution);
+        is_done && is_expired(block, horizon_ms, self.now_ms, window_ms)
     }
 
     fn is_past(&self, block: &BlockInfo, scopes: Option<(&str, &str)>, tier: Resolution) -> bool {
@@ -172,9 +183,25 @@ impl Known<'_> {
     }
 }
 
-fn any_of(set: &BlockSet, hashes: &[BlockHash]) -> bool {
-    for hash in hashes { if set.has(*hash) { return true; } }
+fn any_of(visible: &BlockSet, hashes: &[BlockHash]) -> bool
+    ensures { result ≡ specs.any_of visible.now hashes.now }
+{
+    for hash in hashes { if visible.has(*hash) { return true; } }
     false
+}
+
+fn stranded(tier: &Provenance, sources: &Provenance) -> bool {
+    tier.shares_with(sources) && !tier.covers(sources)
+}
+
+fn minute_pins(blocks: &[BlockInfo], minutes: &Provenance) -> Result<Provenance, CompactError> {
+    let mut pins = Provenance::empty();
+    for block in blocks {
+        if block.resolution == Resolution::Raw && !stranded(minutes, &block.provenance) {
+            pins.add(&block.provenance)?;
+        }
+    }
+    pins.joined()
 }
 
 /// Everything that a tier has, whichever of its blocks has it.

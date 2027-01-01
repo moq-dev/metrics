@@ -29,13 +29,13 @@ Run one compactor for each store. The plans of two could cover the same blocks i
 | Latest totals of cumulative series | The one that was sampled last, then the one that started last | The same |
 | Ends of series, quality marks | Every one, each for its own series or scope | The same |
 
-A sum that passes its type stays at the greatest value, and marks its scope as `CARDINALITY_SHED`.
+A count or floating-point sum that exceeds its range saturates and marks its scope as `CARDINALITY_SHED`. When an integer gauge count saturates, the writer bounds its sum by the extrema times that count after the reduction. This keeps the degraded bucket readable.
 
 **Which gauge was written last** goes by the cursors within one ring. Between rings, restarts and batches it goes by how far each got in time. A merged block counts as written with the last of its flushes, so between blocks that were each merged from flushes far apart this is only close.
 
-**Late data** becomes a small rollup of its own. A bucket may be in many blocks, and a reader adds them up like a merge does. Counters can't repeat, as their sources differ. Late gauges and events are compared with the raw blocks of the same time that are rolled up already, and repeats are dropped. So once a gauge is rolled up, another value for the same time is ignored. After those raw blocks are gone, everything late is added.
+**Late data** becomes a small rollup of its own. A bucket may be in many blocks, and a reader adds them up like a merge does. Counters can't repeat, as their sources differ. Late gauges and events are compared with one copy of every covered raw provenance overlapping their time, including copies shadowed by a stranded superset. Repeats are dropped. So once a gauge is rolled up, another value for the same time is ignored. After those raw blocks are gone, everything late is added.
 
-**A block is merged once the next tier has it.** Otherwise it might be merged with one that is rolled up, and could be neither rolled up nor left out. A flush that came twice is in no merge, and goes with the retention of its tier.
+**A block is merged once the next tier has it.** Otherwise it might be merged with one that is rolled up, and could be neither rolled up nor left out. Each batch skips inputs sharing sources with one already picked. It normally waits for `fanout` inputs. When the next eligible input would exceed the byte limit, a batch of two or more can merge immediately.
 
 ## The first block of a series
 
@@ -45,10 +45,11 @@ A sum that passes its type stays at the greatest value, and marks its scope as `
 
 `Retention::new` takes how long memory and each tier keep data, and refuses windows that get shorter from a finer to a coarser tier. `Policy::set` takes a validated `metrics_core::Scope` and gives that scope and all below it their own retention. A block that scopes share stays for whichever keeps it longest.
 
-A block may go once a visible one replaced it, or once it ended a window ago and the next tier has all of it. It stays while it is leased, while it is the newest of its tier, and while a block that it replaces is still visible.
+A block stays while leased or while any block it replaces is visible. Otherwise it can go if another visible block replaced it. An unreplaced block stays until a newer one of its tier exists and its own window expires. A zero window allows immediate expiry under these rules.
 
 - A backfill that is older than the `1m` window stays raw until the `1h` tier has it. If the `1h` tier would have dropped it as well, it goes without a rollup.
-- A rollup stays while a finer block has any of its sources. Otherwise that block would be rolled up twice.
+- A raw block normally waits for the minute tier, and a minute block for the hour tier. A partial overlap with the completed rollups strands a block. It can expire on its own schedule even when the hours are kept forever.
+- A minute rollup covered by the hours stays while a raw block that can still be rolled up shares its sources. A stranded raw block cannot pin that minute. Hours stay while any finer block shares their sources.
 
 ## Proven vs. tested
 
@@ -59,12 +60,14 @@ A block may go once a visible one replaced it, or once it ended a window ago and
 | No cursor or batch is merged twice, or merged into a tier that has it. All that an input has is in the merge or in the tier. | **Proven** for any plan by the contract of [`checked`](src/choose.rt), which `Merger::new` runs on every job. |
 | The union of sources has exactly the cursors that either has, so no gap is filled. | **Proven** by [`union` and `joined`](src/provenance.rt). |
 | However points are put into buckets, any choice of buckets counts what its points counted: increases, resets, samples of a gauge and entries of a histogram. The buckets rise in time, one point each. | **Proven** by [`gather` and `fuse`](src/points.rt) for any order of the points, unless a sum didn't fit, which they report. It covers same-millisecond increases and late blocks, and hours made of minutes by [`stamp-twice`](proofs/Rollup.antt). Sums of floats round. |
-| Rollups of integer gauges merge in any order and grouping. | **Proven** in [Rollup.antt](proofs/Rollup.antt), where the sums fit 128 bits, as those of fewer than 2<sup>64</sup> samples do. For the others it is **tested**. |
+| Rollups of integer gauges merge in any order and grouping. | **Proven** in [Rollup.antt](proofs/Rollup.antt), where the sums fit 128 bits, as those of fewer than 2<sup>64</sup> samples do. Writing a readable, quality-marked bucket after count saturation is **tested** in [Rust](../../tests/metrics_compact.rs). |
 | An event is dropped only for another with the same identity, or because a rollup has it. | **Proven** by [`firsts`](src/happen.rt). That no two of one identity stay is **tested**. |
 | A merge names each of its inputs in `replaces`. | **Proven** by [`Catalog::job`](src/plan.rt). That it carries on what they replaced is **tested** with simulated crashes. |
-| `prune` never names a leased block. It names only blocks that a visible one replaced, or that ended a window ago and before the newest of their tier. | **Proven** by [`MayGo`](specs/Retain.antt). Which window that is, and that the next tier has the data, is **tested** against the rules above on 60 random stores. |
+| `prune` never names a leased block. It never removes a replacement while one of its inputs is visible. A deletion requires a visible replacement or expiry under a configured window for that tier, before its newest block. | **Proven** by [`MayGo`](specs/Retain.antt). Scope selection, coverage and stranding are **tested** against the rules above on synthetic listings and 60 random stores. |
 | `Retention` never has a coarser tier with a shorter window. | **Proven** by its type. |
 | The blocks that come out say what the ones that went in said. | **Tested**: 160 random histories of restarts, gaps, late, repeated and imported flushes, bursts and crashes give the same samples in all three tiers as [a scan of every flush](../../tests/metrics_compact.rs). |
+| Merge batches respect the byte cap and skip overlapping owners. Covered raw copies still suppress late gauges and events. | **Tested** by the planner and rollup regressions in [Rust](../../tests/metrics_compact.rs) and planner cases in [wasm32](../../tests/metrics_compact.mjs). |
+| `Samples` rejects inconsistent start times and resets before mutation, and merges equal instants in time order. | **Tested** directly, including allocation refusal during push, end and chunk construction. |
 | Plans keep the number of blocks and rewrites low. | **Tested**: 256 flushes leave at most 18 blocks in all three tiers at any time, and each raw byte is rewritten less than 3 times. The heuristic has no proof, as a poor plan costs time but no data. |
 | Pruning between compactions costs the `1h` tier nothing. | **Tested**: 80 random histories are compacted and pruned in turn, and the hours still agree with a scan of every flush. |
 | Without memory, every call gives `Allocation` and leaks nothing. | **Tested** by refusing each allocation of a plan, a merge, a rollup and a pruning in turn in [Rust](../../tests/metrics_compact.rs). |
@@ -78,7 +81,7 @@ The proof ends at MIR. Translation by `mir2rs` and `snek js`, `rustc`, WebAssemb
 
 ## Memory
 
-A merge holds one page of each input, the output, and all of its events. `Limits::new` bounds how many blocks and stored bytes a job merges, except that a rollup always takes at least one block. It doesn't bound the raw blocks of the same time that a `1m` rollup reads to find repeats. Those are all that overlap its inputs, and each costs a page and its events.
+A binary min-heap picks the next series in input order on ties. Building it takes linear time in the number of heads, and advancing one head takes logarithmically many comparisons. A merge holds one page of each input, the output, and all of its events. `Limits::new` bounds how many blocks and stored bytes a job merges, except that a rollup always takes at least one block. It doesn't bound the raw blocks of the same time that a `1m` rollup reads to find repeats. Those are all that overlap its inputs, and each costs a page and its events.
 
 ## Checks
 

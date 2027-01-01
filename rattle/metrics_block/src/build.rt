@@ -7,7 +7,7 @@ use crate::chunk::Chunk;
 use crate::dictionary::{DictId, Dictionary, Strings, sorted_strings};
 use crate::error::BlockError;
 use crate::event::{EventKey, Events, Field};
-use crate::index::{Index, Meta};
+use crate::index::{cached_granules, make_granule_starts, make_page_offsets, Index, Meta};
 use crate::model::{ChunkKey, Codec, EventSpan, Header, LabelId, MAX_PAGE_BYTES, OverflowClass, Page, Posting, Run, ScopeQuality};
 use crate::order::sort;
 use crate::page::{encode_chunks, encode_events};
@@ -103,7 +103,9 @@ impl BlockBuilder {
         let spans = event_pages(happened, strings.len(), page_items, &mut pages)?;
         granules_of(&headers, &chunks, page_items, &mut pages)?;
         let Pages { described, raw } = pages;
-        let index = Index { meta, strings, qualities, headers, postings, spans, pages: described };
+        let page_offsets = make_page_offsets(&described)?;
+        let granule_starts = make_granule_starts(cached_granules(spans.len(), &described))?;
+        let index = Index { meta, strings, qualities, headers, postings, spans, pages: described, page_offsets, granule_starts };
         // Writing the footer checks all that opening it would. Its length hardly depends on the codec.
         index.put(&mut Vec::new())?;
         Ok(Draft { index, pages: raw })
@@ -137,6 +139,8 @@ impl Draft {
             *page = Page::of(page.items, page.raw_len as usize, stored)?;
             at = at.wrapping_add(1);
         }
+        index.page_offsets = make_page_offsets(&index.pages)?;
+        index.granule_starts = make_granule_starts(cached_granules(index.spans.len(), &index.pages))?;
         index.seal(&pages)
     }
 }
@@ -329,7 +333,10 @@ fn event_pages(happened: Vec<Happened>, strings: usize, budget: u32, pages: &mut
     let mut spans = Vec::new();
     let mut events = Events::empty();
     let mut bytes = 0u64;
+    let mut previous: Option<EventKey> = None;
     for it in happened {
+        if previous >= Some(it.key) { return refused(BlockError::NonCanonical); }
+        previous = Some(it.key);
         let more = it.most_bytes();
         if events.len() != 0 && (events.len() as u64 >= budget as u64 || bytes.saturating_add(more) > MAX_PAGE_BYTES as u64) {
             add_events(&events, strings, &mut spans, pages)?;

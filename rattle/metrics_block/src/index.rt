@@ -1,5 +1,6 @@
 //! The footer: everything about a block but its samples, small enough to keep in memory.
 
+use std::cmp::Ordering;
 use crate::columns::{get_list, put_list};
 use crate::error::BlockError;
 use crate::model::{
@@ -76,6 +77,65 @@ pub struct Index {
     pub(crate) spans: Vec<EventSpan>,
     /// The pages of events, one for each span, and then the granules.
     pub(crate) pages: Vec<Page>,
+    /// Stored-byte offsets of every page, from the block magic.
+    pub(crate) page_offsets: Vec<u64>,
+    /// Header offsets of every granule, within `headers`.
+    pub(crate) granule_starts: Vec<usize>,
+    ghost offsets: { page_offsets ≡ specs.page_offsets 4 pages },
+    ghost starts: { granule_starts ≡ specs.granule_starts (drop (length spans) pages) 0 },
+}
+
+pub(crate) fn make_page_offsets(pages: &[Page]) -> Result<Vec<u64>, BlockError>
+    ensures { (offsets : _) → result ≡ Ok offsets → offsets ≡ specs.page_offsets 4 pages.now }
+{
+    let mut offsets = Vec::new();
+    let mut at = 4u64;
+    for page in pages {
+        offsets.try_push(at).map_err(|_| BlockError::Allocation)?;
+        at = at.checked_add(page.stored_len as u64).ok_or(BlockError::Limit)?;
+    }
+    Ok(offsets)
+}
+
+pub(crate) fn cached_granules(spans: usize, pages: &[Page]) -> &[Page]
+    ensures { result.now ≡ drop spans pages.now }
+{
+    match pages.split_at_checked(spans) {
+        Some((_, granules)) => granules,
+        None => &[],
+    }
+}
+
+pub(crate) fn make_granule_starts(granules: &[Page]) -> Result<Vec<usize>, BlockError>
+    ensures { (starts : _) → result ≡ Ok starts → starts ≡ specs.granule_starts granules.now 0 }
+{
+    let mut starts = Vec::new();
+    let mut at = 0usize;
+    for page in granules {
+        starts.try_push(at).map_err(|_| BlockError::Allocation)?;
+        at = at.checked_add(page.items as usize).ok_or(BlockError::Limit)?;
+    }
+    Ok(starts)
+}
+
+fn valid_index_parts(
+    meta: &Meta,
+    strings: &[String],
+    qualities: &[ScopeQuality],
+    headers: &[Header],
+    postings: &[Posting],
+    spans: &[EventSpan],
+    pages: &[Page],
+) -> bool
+    ensures {
+        result ≡ specs.valid_index (specs.footer meta.now strings.now qualities.now headers.now postings.now spans.now pages.now)
+    }
+{
+    ascending(&meta.import_batch_hashes) && ascending(&meta.replaces)
+        && ascending(strings) && headers_rise(headers) && ascending(postings)
+        && spans.len() <= pages.len() && adds_up(cached_granules(spans.len(), pages), headers.len() as u64)
+        && headers_scoped(strings, headers) && qualities_scoped(strings, qualities)
+        && spans_scoped(strings, spans) && disjoint(headers) && lengths_match(meta.codec, pages)
 }
 
 /// Whether the granules hold `count` chunks between them, and each holds one.
@@ -145,11 +205,46 @@ fn qualities_scoped(strings: &[String], qualities: &[ScopeQuality]) -> bool
     true
 }
 
-/// Whether each page of events starts and ends with a scope.
-fn spans_scoped(strings: &[String], spans: &[EventSpan]) -> bool
-    ensures { result ≡ specs.spans_scoped strings.now spans.now }
+/// Adjacent chunks with the same series key must be disjoint, even across pages.
+fn apart(a: &Header, b: &Header) -> bool
+    ensures { result ≡ specs.apart a.now b.now }
 {
-    for span in spans { if !is_scope(strings, span.first_scope) || !is_scope(strings, span.last_scope) { return false; } }
+    a.last_ms < b.key.first_ms || a.key.scope != b.key.scope || a.key.metric != b.key.metric
+        || a.key.kind.tag() != b.key.kind.tag() || a.key.class.cmp(&b.key.class) != Ordering::Equal
+        || a.key.labels.as_slice().cmp(b.key.labels.as_slice()) != Ordering::Equal
+}
+
+fn disjoint(headers: &[Header]) -> bool
+    ensures { result ≡ specs.disjoint None headers.now }
+{
+    let mut last: Option<&Header> = None;
+    for header in headers {
+        if let Some(previous) = last {
+            if !apart(previous, header) { return false; }
+        }
+        last = Some(header);
+    }
+    true
+}
+
+fn lengths_match(codec: Codec, pages: &[Page]) -> bool
+    ensures { result ≡ specs.lengths_match codec pages.now }
+{
+    for page in pages {
+        if codec == Codec::Raw && page.stored_len != page.raw_len { return false; }
+    }
+    true
+}
+
+/// A scope may span pages, but the sequence of scopes cannot go backwards.
+fn spans_scoped(strings: &[String], spans: &[EventSpan]) -> bool
+    ensures { result ≡ specs.spans_scoped strings.now 0 spans.now }
+{
+    let mut last = 0u32;
+    for span in spans {
+        if !is_scope(strings, span.first_scope) || !is_scope(strings, span.last_scope) || span.first_scope < last { return false; }
+        last = span.last_scope;
+    }
     true
 }
 
@@ -177,10 +272,7 @@ impl Index {
     pub(crate) fn granules(&self) -> &[Page]
         ensures { result.now ≡ drop (length self.now.spans) self.now.pages }
     {
-        match self.pages.split_at_checked(self.spans.len()) {
-            Some((_, granules)) => granules,
-            None => &[],
-        }
+        cached_granules(self.spans.len(), &self.pages)
     }
 
     /// The first and the last scope that has a series.
@@ -192,11 +284,7 @@ impl Index {
     pub(crate) fn is_valid(&self) -> bool
         ensures { result ≡ specs.valid_index self.now }
     {
-        ascending(&self.meta.import_batch_hashes) && ascending(&self.meta.replaces)
-            && ascending(&self.strings) && headers_rise(&self.headers) && ascending(&self.postings)
-            && self.spans.len() <= self.pages.len() && adds_up(self.granules(), self.headers.len() as u64)
-            && headers_scoped(&self.strings, &self.headers) && qualities_scoped(&self.strings, &self.qualities)
-            && spans_scoped(&self.strings, &self.spans)
+        valid_index_parts(&self.meta, &self.strings, &self.qualities, &self.headers, &self.postings, &self.spans, &self.pages)
     }
 }
 
@@ -222,8 +310,12 @@ impl Wire for Index {
         let postings = get_listed(Postings::new(strings.len(), headers.len()), input)?;
         let spans = get_listed(EventSpans::new(strings.len(), meta.start_ms(), meta.end_ms()), input)?;
         let pages = get_list(input)?;
-        let index = Index { meta, strings, qualities, headers, postings, spans, pages };
-        if !index.is_valid() { return refused(BlockError::Invalid); }
+        if !valid_index_parts(&meta, &strings, &qualities, &headers, &postings, &spans, &pages) {
+            return refused(BlockError::Invalid);
+        }
+        let page_offsets = make_page_offsets(&pages).map_err(|_| BlockError::Allocation)?;
+        let granule_starts = make_granule_starts(cached_granules(spans.len(), &pages)).map_err(|_| BlockError::Allocation)?;
+        let index = Index { meta, strings, qualities, headers, postings, spans, pages, page_offsets, granule_starts };
         Ok(index)
     }
 }

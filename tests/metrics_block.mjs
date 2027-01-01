@@ -170,6 +170,15 @@ api.arena(() => {
 	assert.deepEqual([text(index, field._0), types.str.split(field._1)], ["track", "video"]);
 });
 
+api.arena(() => {
+	const odd = 2 ** 52 + 1;
+	const edge = 0.5 - 2 ** -54;
+	const values = [odd, -odd, edge, -edge, 0.5, -0.5].map((x) => option(api.metrics_core.Finite.new(x)));
+	const rounded = result(own.Values.rounded(types.Slice_metrics_core_number_Finite.make(values), 0));
+	const units = fields("Values", rounded)._1;
+	assert.deepEqual([...types.Vec_i64.split(units)], [BigInt(odd), -BigInt(odd), 0n, 0n, 1n, -1n]);
+});
+
 // A block that JavaScript builds and compresses.
 api.arena(() => {
 	const none = (type) => types[`Vec_metrics_block_model_${type}`].make([]);
@@ -220,6 +229,10 @@ api.arena(() => {
 		scope: parse(text), kind: string("log"), ts_ms: START, emitter: 1n, run, seq: 1n, labels: labels([]),
 		fields: types.Vec_Tuple_String_String.make([]),
 	}))), null);
+	const duplicate = start();
+	happen(duplicate, "a", 1n);
+	happen(duplicate, "a", 1n);
+	assert.deepEqual(result(own.BlockBuilder.build(duplicate)), { error: "NonCanonical" });
 	const builder = start();
 	push(builder, null, "OverflowDetail");
 	push(builder, null, "OverflowCatchAll");
@@ -270,6 +283,8 @@ for (let at = 0; at < golden.length; at++) {
 }
 
 replay(api, "metrics_block", {
+	heap: (input) => String(own.Index.decoded_heap_bytes(open(input, input.length))),
+	posting: (input) => select(open(input, input.length), null, "Exact", [["k", "v", false]]).join(","),
 	block: (input) => `${own.hostile_case(lend(input))}`,
 	page: ([page, ...bytes]) => {
 		const index = open(golden, golden.length);

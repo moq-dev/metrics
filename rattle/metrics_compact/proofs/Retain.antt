@@ -2,17 +2,33 @@ from RattleGenerated.Prelude use ThisTarget
 mod Retain ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
-from Rattle.metrics_compact.crate.needs use retain-prune-loop-block-2-preserved-goal
-from Rattle.metrics_compact.specs.Retain use All, MayGo
+from Rattle.metrics_compact.crate.needs use retain-prune-loop-block-2-preserved-goal, retain-impl-Known-may_go-returns-then-has-goal, retain-impl-Known-may_go-returns-goal
+from Rattle.metrics_compact.specs.Retain use All, MayGo, clear, any_of, has_hash
+from Rattle.metrics_compact.specs.Set use holds
+from Rattle.metrics_compact.types use set-BlockSet as BlockSet, catalog-BlockInfo as BlockInfo
+from Rattle.metrics_block.types use model-BlockHash as BlockHash
+from std.Bool use true, false
 from native.List use drop, get_elem?
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use some
 from std.Path use subst, sym, ◌∙◌, ◌≡◌
 from std.List use List, [], ◌++◌, ◌∷◌
 
+pub no_return : (blocks : List BlockInfo) (visible : BlockSet) (hashes : List BlockHash)
+    → ((hash : BlockHash) → has_hash blocks hash ≡ true → holds visible.hashes hash ≡ true)
+    → any_of visible hashes ≡ false → clear blocks hashes ≡ true
+no_return blocks visible [] seen absent = grind
+no_return blocks visible (hash ∷ rest) seen absent = grind (seen hash, absent, no_return blocks visible rest seen)
+
 pub all-append : (Holds : ℕ → Type 0) (list : List ℕ) (it : ℕ) → All Holds list → Holds it → All Holds (list ++ (it ∷ []))
 all-append _ [] _ _ holds = (holds, tt)
 all-append Holds (x ∷ rest) it all holds = (all.0, all-append Holds rest it all.1 holds)
+
+pub retain-impl-Known-may_go-returns-then-has {𝓁} : retain-impl-Known-may_go-returns-then-has-goal {𝓁}
+retain-impl-Known-may_go-returns-then-has known = grind_qf
+
+pub retain-impl-Known-may_go-returns {𝓁} : retain-impl-Known-may_go-returns-goal {𝓁}
+retain-impl-Known-may_go-returns known = grind_qf
 
 -- What is next in the list is at the place that counts the ones before it.
 pub next-at : {A : Type 0} (list rest : List A) (at : ℕ) (it : A) → drop at list ≡ it ∷ rest
@@ -34,12 +50,13 @@ retain-prune-loop-block-2-preserved known =
     (rw step here.1, grind only (old.1, next, step), elim known.if-may_go.branch [
       | inl way ↦
         let free = known.may_go.ensures.value way.if-may_go.is in
-        let holds : MayGo known.args.blocks.now known.args.leased.now known.args.now_ms known.loop-block-2.at =
-          (block, here.0, free.0, elim free.1 [
-            | inl replaced ↦ inl (known.loop-block.invariant block.hash (grind only (replaced)))
-            | inr old_enough ↦ inr (old_enough.0, grind only (old_enough.1, known.match-resolution, known.horizon_ms.ensures.value, known.horizon_ms-2.ensures.value, known.horizon_ms-3.ensures.value))
+        let holds : MayGo known.args.blocks.now known.args.policy.now known.args.leased.now known.args.now_ms known.loop-block-2.at =
+          (block, here.0, free.0, no_return known.args.blocks.now known.loop-block.visible block.replaces
+            (λ hash present. grind only (known.loop-block.invariant.1 hash present, known.next.ensures.value, known.in-None.is)) free.1, elim free.2 [
+            | inl replaced ↦ inl (known.loop-block.invariant.0 block.hash (grind only (replaced)))
+            | inr old_enough ↦ inr (old_enough.0, grind only old_enough.1, grind only (old_enough.2, known.match-resolution, known.horizon_ms.ensures.value, known.horizon_ms-2.ensures.value, known.horizon_ms-3.ensures.value))
           ]) in
-        subst (All (MayGo known.args.blocks.now known.args.leased.now known.args.now_ms))
+        subst (All (MayGo known.args.blocks.now known.args.policy.now known.args.leased.now known.args.now_ms))
           (grind only (way.gone-is, way.try_push.ensures.value, way.map_err, way.in_ok-map_err)) (all-append _ _ _ old.2 holds)
-      | inr way ↦ subst (All (MayGo known.args.blocks.now known.args.leased.now known.args.now_ms)) (sym way.gone-is) old.2
+      | inr way ↦ subst (All (MayGo known.args.blocks.now known.args.policy.now known.args.leased.now known.args.now_ms)) (sym way.gone-is) old.2
     ])

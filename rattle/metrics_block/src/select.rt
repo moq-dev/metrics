@@ -6,7 +6,7 @@ use crate::build::Label;
 use crate::dictionary::{Dictionary, Strings};
 use crate::error::BlockError;
 use crate::index::Index;
-use crate::model::{Header, LabelId, OverflowClass, Posting, Run};
+use crate::model::{Header, LabelId, OverflowClass, Posting};
 use crate::wire::refused;
 
 /// What a query asks of a chunk. Each part narrows it.
@@ -35,20 +35,6 @@ impl Selection {
 
     fn add(&mut self, at: usize) {
         if let Some(word) = self.words.get_mut(at / 64) { *word |= 1u64 << (at % 64) as u32; }
-    }
-
-    fn add_run(&mut self, run: Run) {
-        let mut at = run.start as u64;
-        let end = at + run.len as u64;
-        for index in (at / 64) as usize..self.words.len() {
-            if at >= end { return; }
-            let low = (at % 64) as u32;
-            let left = end - at;
-            let count = if left < 64 - low as u64 { left } else { 64 - low as u64 };
-            let bits = (u64::MAX >> (64 - count) as u32) << low;
-            if let Some(word) = self.words.get_mut(index) { *word |= bits; }
-            at += count;
-        }
     }
 
     /// Keeps what both have.
@@ -204,7 +190,15 @@ fn select_in<K: Strings>(index: &Index, query: &Query) -> Result<Selection, Bloc
             let label = LabelId { key: key.raw(), value: value.raw(), is_folded: label.is_folded };
             if let Ok(at) = index.postings.binary_search_by(|it: &Posting| it.label.cmp(&label)) {
                 if let Some(posting) = index.postings.get(at) {
-                    for run in &posting.runs { having.add_run(*run); }
+                    // A posting can narrow a search but cannot grant a label that a header lacks.
+                    for run in &posting.runs {
+                        let start = run.start as usize;
+                        for at in start..start.saturating_add(run.len as usize) {
+                            if !chosen.has(at) { continue; }
+                            let Some(header) = index.headers.get(at) else { return refused(BlockError::Invalid); };
+                            if header.key.labels.binary_search_by(|it| it.cmp(&label)).is_ok() { having.add(at); }
+                        }
+                    }
                 }
             }
         }

@@ -10,7 +10,7 @@ from Rattle.metrics_block.types use
     columns-Positives as Positives, columns-Reals as Reals, columns-Starts as Starts, columns-Times as Times
 from Rattle.metrics_core.types use number-Finite as Finite, number-NonNegativeFinite as Positive
 from Rattle.metrics_sketch.types use exp-BucketRun as Run
-from RattleIntegers.Integer use ltb_ℤ, negsuc, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌
+from RattleIntegers.Integer use ltb_ℤ, negsuc, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌*ℤ◌
 from native.Bool use eqb, leb, ltb
 from Rattle.core.specs.Numbers.F64 use forget_nan_bits, from_bits
 from RattleIeee.Compare use lt
@@ -41,19 +41,25 @@ delta state = integer >>= λ apart. return (wrapped 64 (state.last +ℤ apart))
 
 abbrev pub start_near : Option ℕ → Format (Option ℕ)
 start_near none = fail
-start_near (some last) = integer >>= λ step. return (some ((last + unsigned 64 step) % 2 ^ 64))
+start_near (some last) = integer >>= λ step.
+    cond (eqb (unsigned 64 step) 0) fail (return (some ((last + unsigned 64 step) % 2 ^ 64)))
 
 unfoldable pub start : Starts → Format (Option ℕ)
 start state = byte >>= λ tag.
     cond (eqb tag 0) (return state.last)
-      (cond (eqb tag 1) (return none)
-        (cond (eqb tag 2) (varint >>= λ now. return (some now))
+      (cond (eqb tag 1) (elim state.last [ none ↦ fail | some _ ↦ return none ])
+        (cond (eqb tag 2) (elim state.last [ none ↦ varint >>= λ now. return (some now) | some _ ↦ fail ])
           (cond (eqb tag 3) (start_near state.last) fail)))
 
 unfoldable pub changed : Format ℕ
 changed = byte >>= λ zeros.
     cond (eqb zeros 0) (return 0)
-      (cond (ltb 64 zeros) fail (varint >>= λ change. return (change * 2 ^ (zeros - 1) % 2 ^ 64)))
+      (cond (ltb 64 zeros) fail
+        (varint >>= λ change.
+          let shifted = change * 2 ^ (zeros - 1) % 2 ^ 64 in
+          cond (eqb change 0) fail
+            (cond (eqb (change % 2) 0) fail
+              (cond (ltb ((2 ^ 64 - 1) / 2 ^ (zeros - 1)) change) fail (return shifted)))))
 
 abbrev pub is_finite : ℕ → Bool
 is_finite bits = cond (eqb (bits / 2 ^ 52 % 2048) 2047) false true
@@ -72,7 +78,10 @@ positive state = changed >>= λ change.
 
 abbrev pub possible_int : IntRollup → Bool
 possible_int it = both (cond (eqb it.count 0) false true)
-    (both (cond (ltb_ℤ it.last it.min) false true) (cond (ltb_ℤ it.max it.last) false true))
+    (both (cond (ltb_ℤ it.last it.min) false true)
+      (both (cond (ltb_ℤ it.max it.last) false true)
+        (both (cond (ltb_ℤ it.sum (pos it.count *ℤ it.min)) false true)
+          (cond (ltb_ℤ (pos it.count *ℤ it.max) it.sum) false true))))
 
 abbrev pub int_rollup_of : IntRollup → Format IntRollup
 int_rollup_of it = cond (possible_int it) (return it) fail
@@ -109,4 +118,4 @@ bucket state = integer >>= λ apart.
         (varint >>= λ count. return (record { offset = state.last +ℤ apart; count = count })) fail) fail
 
 unfoldable pub id : Ids → Format ℕ
-id state = flag >>= λ same. cond same (return state.last) wide
+id state = flag >>= λ same. cond same (return state.last) (wide >>= λ now. cond (eqb now state.last) fail (return now))

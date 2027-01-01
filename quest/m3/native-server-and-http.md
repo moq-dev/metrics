@@ -1,43 +1,35 @@
-# [M] Assemble native x86-64 Linux Rattle server binary and HTTP/JSON API
+# [L] Object storage and moq-auth tokens for moq-metrics
 
 ## Goal
 
-Assemble `moq-metrics`: a single static native x86-64 Linux server binary compiled from Rattle via `snek` (`std::os::linux` `epoll`/`timerfd`/disk `fsync` + Landlock confinement + `specs/Allows.antt` `calls_named [...]` syscall allowlists & `all_but runs_out_of_heap` OOM-abort freedom on Rattle allocations, keeping small audited `native_ffi` seams only for TLS/AEAD, batched UDP until `kixel-ai/rattle#10`, HTTP/S3 TLS client, and `zstd`) hosting a transport-agnostic sans-IO `Engine` (3-tier storage + background compaction + live views) and an authenticated HTTP/JSON query API so the server binary ships and soak-tests immediately after `m2` while `m3/ingest-adapters.md`, `m3/kixel-push-ingest.md`, and `m3/moq-query-tracks.md` mount their HTTP and MoQ transports onto it.
+Finish the native server with the two parts of its plan that it lacks. The program, its durable store, the HTTP/JSON query API, compaction, confinement and the soak are done, as [its README](/rattle/metrics_server/README.md) describes.
 
-Non-goals: gating the server binary on upstream `kixel-net` Rattle porting (`/quest/m3/kixel-push-ingest.md`), PromQL HTTP endpoints (`/quest/m4/promql-compat-and-alerts.md`), or distributed sharding rings (HA runs as a dual-push active/active pair where emitters push to both nodes so each node holds a complete independent copy).
+- **Tier 3:** blocks go to an S3-compatible bucket and queries read them from there, so history outlives the disk of one collector. The server keeps its blocks in `<data-dir>/blocks` today and refuses `tier3-endpoint` and `tier3-bucket` at the start.
+- **Tokens:** a peer proves its scopes with a signed `moq-auth` token, so one token serves the relay and the collector without a line in `auth.json` for each client. The server knows peers by client certificates and by opaque bearer tokens today.
+
+Non-goals: changing the block format, the names of blocks, or how the engine chooses a tier; sharing one bucket between collectors that compact the same tenant; issuing tokens, or taking away certificates and opaque tokens.
 
 ## Plan
 
-Decided 2026-12-28 (afk, /quest-afk):
-- ✅ **Fail-closed startup config validation (`DurabilityMode`, monotonic retention, `Limits`), compile-time `AuthorizedPlan` on `/v1/query`, and `DataQuality` in HTTP responses:** Rejecting invalid durability, retention, and cardinality combinations before listening prevents operators from deploying misconfigured collectors, while `AuthorizedPlan` and `DataQuality` ensure HTTP clients/agents cannot bypass scope grants or misread overflow-degraded results as exact (alternatives: warn-and-clamp config at startup; return bare rows without quality flags).
+- **Tier 3 object storage:**
+  - **Outbound TLS (`rattle/metrics_server/`):** Use a TLS client of Rattle's std if there is one by then, or else add the client's entry points to `native_ffi/seam.c`, each with its axiom and its limit in `src/foreign.rt`. Check the certificate and the name of the endpoint.
+  - **Confinement:** Read the credentials and look up the endpoint before Landlock, and leave exactly one right to connect, to that port. Without Tier 3 the server still gives up all of them. Name the new system calls for the module that connects and for no other in `specs/Allows.antt`.
+  - **Requests:** Decide in `rattle/metrics_server_core` without I/O: SigV4, conditional creates, bounded listings, and what to do with each status. Compare with the vectors that AWS publishes and with `rattle/metrics_store/native_ffi/object_store.rs`.
+  - **Order of writes:** `Store::publish` stores a block only once the flush file is synced, and the checkpoint moves only after all of its blocks are stored. So a crash repeats an upload and never skips one. No request to the bucket waits under the lock of the store.
+  - **Reads:** Fetch footers and pages by range, check the hash of what is cached, and keep the memory of peers bounded when the bucket is slow.
+  - **Verification:** Run the program against a local S3-compatible server that fails, stalls, repeats and cuts off. Kill it at each step of a flush and of a compaction, and check that no acknowledged sample is lost or counted twice. Measure a cold query over a day in `just soak`.
+- **Tokens of `moq-auth`:**
+  - **Claims:** Turn verified claims into a `Principal` in `rattle/metrics_server_core/src/auth.rt`: `subscribe` scopes for queries and `push` scopes for ingest, each as a `Grant`, never one for the other. Use the proven rules of `moq_auth` in `kixel-ai/snek` rather than a second copy of them.
+  - **Signatures:** Check them in OpenSSL through one more function of `native_ffi/seam.c`, with its axiom and its limit. The operator names the keys and the algorithm of each. The token chooses neither.
+  - **Time and revocation:** Refuse a token before its time, after it, and while the clock is in doubt. `auth.json` can revoke a token by its id, and that ends what it could do within a second, as for the other credentials.
+  - **Verification:** Test forged, cut, expired, early and revoked tokens, another key or algorithm, and scopes of another tenant against the program over TLS. Fuzz the parser in the core as Rust and wasm32, and refuse each of its allocations.
 
-- **Transport-agnostic sans-IO engine & native verified Linux runtime (`rattle/metrics_server/src/main.rt`):**
-  - Keep the core `Engine` transport-agnostic (accepting authenticated `(metrics_ring::Source, metrics_wire::Batch)` pushes and returning stitched `metrics_live` / `metrics_store` frame streams for `metrics_query::AuthorizedPlan` + `metrics_core::TimeRange`) so HTTP ingest/query works on day one and `kixel-net` `PUBLISH` + `Service::Moq` tracks mount cleanly onto the same loop without restructuring the server.
-  - Follow `rattle/native_relay` and `rattle/native_moq`: single-binary worker loop with explicit config (listen addresses, TLS/mTLS identity, revocation/grant table watcher, local Tier 2 data directory, optional S3/B2 Tier 3 bucket, required `DurabilityMode`, monotonic retention windows, and validated `Limits` + CSPRNG `HashSeed`). Fail closed at startup on any config violation (`RingInitError`, non-monotonic retention, missing `DurabilityMode`, or flush interval `>= hot_window`).
-  - Follow `rattle/native_relay` and `rattle/native_moq`: explicit config read via panic-free **`std::env::{try_args, var_bytes}`**, monotonic clocks via **`std::time::Instant::try_now()`**, native DNS via **`std::net::dns::Resolver`** (zero libc `getaddrinfo` FFI), and disk micro-block persistence via **`std::os::linux` + `std::fs::logged`**.
-  - **Deadlock-free verified multi-threading:** coordinate ingest, concurrent HTTP/MoQ historical queries, shared live views, and background compaction/S3 upload using **`RwLock<T, Leveled>` + `main-lock_limit`** (compile-time deadlock freedom; avoid unleveled `#[partial]` `KeyedMutex`), **`std::sync::promise`** for one-shot shutdown/flush signaling (or `doorbell`-style leveled `Condvar::listen` + linear `Duty` for recurring wakes, since `Condvar::promise` allocates a fresh condvar per call), **`std::thread::{Scope, Scope::defer, join}`** (parallel Tier 2/3 block range scans + guaranteed `SIGTERM` flush before exit), and **`core::sync::{SetOnce, TakeOnce}`** for lock-free sealed micro-block handoff.
-  - Lock down filesystem paths (data dir + cert dir only) with `rattle/lockdown` (Landlock) before accepting any peer packet, enforce a compile-time proven syscall manifest via **`specs/Allows.antt` `calls_named [...]`** (mirroring `native_relay/specs/Allows.antt`), and handle `SIGTERM`/`SIGINT` via `std::signal::Signals` to flush hot rings into sealed Tier 2 micro-blocks cleanly.
-  - Document every remaining foreign axiom explicitly in `.verdict.axioms` and `README.md` (`<!-- proven -->` table).
-- **Clock-jump recovery:**
-  - On `ClockJump` from ingest or sweep, pause admission and verify the leap against the trusted OS clock independently of peer timestamps. Flush pending data before calling `HotRing::advance_clock` once and resuming. Until then, return HTTP `503` or a pre-append push refusal. Test suspend/resume and an unconfirmed jump.
-- **Authenticated HTTP/JSON API for CLI and agents:**
-  - Every HTTP route requires an authenticated identity (mTLS client cert or verified `moq-auth` bearer token) constructing a typed `metrics_core::Grant` and `PrincipalRole`; unauthenticated or out-of-scope requests fail closed (`401`/`403`). Derive each route’s grant only from scopes authorized for that action. Require `subscribe` for queries including PromQL and `push` for ingest.
-  - `POST /v1/query` — authorize the query into an `AuthorizedPlan` against the caller's `Grant`, execute the half-open `TimeRange` query, and return compact JSON/columnar response carrying explicit scoped `DataQuality` completeness metadata and distinct encoding for out-of-band `GroupValue::Folded` group keys (e.g. `{"folded": true}`, never colliding with literal `"__other__"`, alongside the deterministic stateless MoQ track path `<scope>/.metrics/q/<canonical-b64url>` if the caller wants to upgrade to a live subscription — zero server-side registration state).
-  - `GET /health` and self-metrics (the server emits its own operational metrics into its own local ring under `.self/` using `PrincipalRole::System`).
-  - Do **not** invent a separate public binary HTTP ingest endpoint here; external HTTP ingest mounts via `/quest/m3/ingest-adapters.md` (PRW2 / OTLP / text import) and native push mounts via `/quest/m3/kixel-push-ingest.md`, while the soak harness drives `Engine` directly.
-- **Verification:**
-  - Prove `#![never_panics]` and confinement on the native Rattle loop (modulo documented foreign axioms).
-  - Integration-test HTTP auth enforcement (unauthenticated 401, cross-tenant scope 403, read-only ingest and write-only query 403, revoked cert rejection) and dual-push HA failover (killing node A while node B serves identical totals with stateless track paths).
-  - Soak-test the compiled binary on x86-64 Linux under sustained 100k samples/sec direct-`Engine` ingest + concurrent live queries + background compaction + `SIGKILL` crash/recovery, recording memory RSS, bytes/sample, and p99 tick latency (live MoQ transport soak runs when `/quest/m3/kixel-push-ingest.md` and `/quest/m3/moq-query-tracks.md` mount onto this binary).
+## Closes
 
-## Related
-
-- [kixel-net PUBLISH ingest listener and emitter in native Rattle](/quest/m3/kixel-push-ingest.md) - plugs native `PUBLISH` ingest onto this server once upstream `moq-dev/moq#14679` lands
-- [Mount Service::Moq query tracks on moq-metrics and relay fan-out soak](/quest/m3/moq-query-tracks.md) - plugs timed MoQ query tracks onto this server
-- [Mount PRW 2.0, text import, and OTLP/HTTP ingest routes on moq-metrics](/quest/m3/ingest-adapters.md) - mounts optional PRW2 / OTLP / text import HTTP routes on this binary
-- [Mount PromQL HTTP endpoints, alert loop, webhook delivery, and alert-test CLI](/quest/m4/promql-compat-and-alerts.md) - adds PromQL routes and alert evaluation to this binary
+- [metrics_server: store blocks in S3-compatible object storage](https://github.com/moq-dev/metrics/issues/108)
+- [metrics_server: accept verified moq-auth tokens](https://github.com/moq-dev/metrics/issues/109)
 
 ## Hosts
 
-- linux - native Rattle binary and Landlock confinement require Linux
-- x86_64 - Rattle's native executable backend targets x86-64 Linux
+- linux - native server binary and Landlock confinement require Linux
+- x86_64 - native executable backend targets x86-64 Linux

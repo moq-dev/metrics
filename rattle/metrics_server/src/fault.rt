@@ -1,0 +1,49 @@
+//! What can go wrong below the server's peers, and what an operator is told of it.
+
+use metrics_query::QueryError;
+use metrics_store::StoreError;
+use crate::disk::join;
+use crate::sys::{Errno, NOT_FOUND};
+
+#[derive(Clone, Copy, Drop)]
+pub enum Fault {
+    Disk(Errno),
+    Store(StoreError),
+    Query(QueryError),
+    Compression,
+    /// A file that no store makes. It may be the wrong directory.
+    UnknownFile,
+}
+
+pub fn disk(errno: Errno) -> Fault { Fault::Disk(errno) }
+pub fn store(error: StoreError) -> Fault { Fault::Store(error) }
+pub fn query(error: QueryError) -> Fault { Fault::Query(error) }
+
+impl Fault {
+    pub fn is_gone(self) -> bool { matches!(self, Fault::Disk(NOT_FOUND)) }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Fault::Disk(_) => "the disk refused: errno ",
+            Fault::Compression => "zstd refused a page",
+            Fault::UnknownFile => "the directory of the log has a file that isn't its own",
+            Fault::Store(StoreError::Corrupt) => "a file isn't what the store wrote",
+            Fault::Store(StoreError::Backpressure) => "the store has no room before the next flush",
+            Fault::Store(StoreError::Allocation) => "out of memory",
+            Fault::Store(StoreError::Ambiguous) => "the store stopped in the middle of a change, and only a restart helps",
+            Fault::Store(StoreError::Conflict) => "a block has another's name",
+            Fault::Store(StoreError::Limit) => "the store is at one of its limits",
+            Fault::Store(_) => "the store refused",
+            Fault::Query(_) => "a query failed",
+        }
+    }
+
+    /// For `/health` and standard error.
+    pub fn explain(self) -> String {
+        let errno = match self { Fault::Disk(errno) => errno.0, _ => 0 };
+        let digits = [errno / 1000, errno / 100, errno / 10, errno].map(|part| b'0'.saturating_add((part % 10) as u8));
+        let digits = if errno == 0 { "" } else { std::str::from_utf8(&digits).unwrap_or("") };
+        // Without memory for it there is nothing to say.
+        join(&[self.reason(), digits.trim_start_matches('0')]).unwrap_or(String::new())
+    }
+}

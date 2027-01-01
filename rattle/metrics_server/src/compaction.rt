@@ -1,0 +1,159 @@
+//! Merges the blocks of each tenant, rolls them up, and deletes what was replaced or is too old.
+
+use metrics_block::Index;
+use metrics_store::{CompactConfig, Compactor, StoreError};
+use crate::disk::join;
+use crate::fault::{Fault, disk, store};
+use crate::store::{Store, open_index, raw_page};
+use crate::net::Rest;
+use crate::sys::NOT_FOUND;
+use crate::zstd;
+
+/// What is known of a tenant's blocks from one round to the next, so that each is read once.
+#[derive(Drop)]
+struct Known { directory: String, compactor: Compactor }
+
+/// A block that a step reads, and its footer.
+#[derive(Drop)]
+struct Open { block: Vec<u8>, index: Index }
+
+/// What rounds of compaction keep between them.
+#[derive(Drop)]
+pub struct Compaction { config: CompactConfig, tenants: Vec<Known> }
+
+impl Compaction {
+    pub fn new(config: CompactConfig) -> Compaction { Compaction { config, tenants: Vec::new() } }
+
+    /// Goes once through all tenants. If one fails, the others still have their turn, and it starts over in the next round.
+    /// It ends early once the bell rings.
+    #[partial]
+    #[unconfined]
+    pub fn round(&mut self, store_of: &Store, rest: &mut Rest) {
+        let tenants = match store_of.objects().tenants() { Ok(tenants) => tenants, Err(errno) => { store_of.note(Fault::Disk(errno)); return; } };
+        for tenant in tenants {
+            if rest.sleep(0) { return; }
+            let at = self.place(tenant.as_str());
+            // Without a tenant's compactor all of its blocks are read.
+            let known = if at < self.tenants.len() { Some(self.tenants.swap_remove(at).compactor) } else { None };
+            match self.tenant(store_of, rest, tenant.as_str(), known) {
+                Ok(Some(compactor)) => { self.tenants.try_push(Known { directory: tenant, compactor }).ok(); }
+                Ok(None) => {}
+                Err(fault) => store_of.note(fault),
+            }
+        }
+    }
+
+    fn place(&self, tenant: &str) -> usize { self.tenants.iter().position(|known| known.directory.as_str() == tenant).unwrap_or(self.tenants.len()) }
+
+    #[partial]
+    #[unconfined]
+    fn tenant(&self, store_of: &Store, rest: &mut Rest, directory: &str, known: Option<Compactor>) -> Result<Option<Compactor>, Fault> {
+        let prefix = join(&[directory, "/"]).map_err(disk)?;
+        let keys = store_of.objects().list(prefix.as_str()).map_err(disk)?;
+        let mut compactor = match known { Some(compactor) => compactor, None => match self.first(store_of, prefix.as_str(), &keys)? { Some(compactor) => compactor, None => return Ok(None) } };
+        for key in &keys {
+            if compactor.has(key.as_str()) { continue; }
+            if rest.sleep(0) { return Ok(None); }
+            let block = store_of.block(key.as_str())?;
+            compactor.add(key.as_str(), block.as_slice()).map_err(store)?;
+        }
+        let made = make(store_of, rest, &mut compactor);
+        // On a full disk nothing can be made, and this is what makes room.
+        let expired = expire(store_of, &mut compactor);
+        made?;
+        expired?;
+        Ok(Some(compactor))
+    }
+
+    /// Finds whose directory this is. Its name may be a digest, so that a block has to say.
+    #[partial]
+    #[unconfined]
+    fn first(&self, store_of: &Store, prefix: &str, keys: &[String]) -> Result<Option<Compactor>, Fault> {
+        if metrics_store::partition(None).map_err(store)?.as_str() == prefix { return Ok(Some(Compactor::new(None, self.config).map_err(store)?)); }
+        for key in keys {
+            let block = store_of.block(key.as_str())?;
+            let index = open_index(block.as_slice())?;
+            if let Some(compactor) = Compactor::of_directory(prefix, &index, self.config).map_err(store)? { return Ok(Some(compactor)); }
+        }
+        Ok(None)
+    }
+}
+
+/// Makes all blocks that are due, until the bell rings.
+#[partial]
+#[unconfined]
+fn make(store_of: &Store, rest: &mut Rest, compactor: &mut Compactor) -> Result<(), Fault> {
+    loop {
+        let held = store_of.look();
+        let (now_ms, is_open) = (held.engine.now_ms(), held.engine.is_open());
+        drop(held);
+        // Nobody knows what is over while the clock isn't to be believed.
+        if !is_open || !compactor.plan(now_ms).map_err(store)? || !step(store_of, rest, compactor)? { return Ok(()); }
+    }
+}
+
+/// Makes the block of a step that was planned. `false` if there is nothing in it, or if the bell rings.
+#[partial]
+#[unconfined]
+fn step(store_of: &Store, rest: &mut Rest, compactor: &mut Compactor) -> Result<bool, Fault> {
+    // The pages of all blocks are wanted by turns, so each block stays open from its first page to its last.
+    let mut open: Vec<Option<Open>> = Vec::new();
+    for _ in 0..compactor.len() { open.try_push(None).map_err(|_| Fault::Store(StoreError::Allocation))?; }
+    while let Some((at, page)) = compactor.wants() {
+        if rest.sleep(0) { return Ok(false); }
+        let place = open.get_mut(at).ok_or(Fault::Store(StoreError::Invalid))?;
+        if place.is_none() {
+            let block = store_of.block(compactor.key(at).ok_or(Fault::Store(StoreError::Invalid))?)?;
+            let index = open_index(block.as_slice())?;
+            *place = Some(Open { block, index });
+        }
+        let Some(Open { block, index }) = place else { return Err(Fault::Store(StoreError::Invalid)); };
+        let raw = raw_page(index, page, block.as_slice())?;
+        if page.saturating_add(1) >= index.page_count() { *place = None; }
+        compactor.read(raw.as_slice()).map_err(store)?;
+    }
+    drop(open);
+    if !compactor.finish().map_err(store)? { return Ok(false); }
+    while let Some(page) = compactor.page() {
+        if rest.sleep(0) { return Ok(false); }
+        let stored = zstd::compress(page)?;
+        compactor.supply(stored).map_err(store)?;
+    }
+    let (Some(key), Some(bytes)) = (compactor.output_key(), compactor.output_bytes()) else { return Err(Fault::Store(StoreError::Invalid)); };
+    let key = join(&[key]).map_err(disk)?;
+    let mut block = Vec::new();
+    block.try_extend_from_copies(bytes).map_err(|_| Fault::Store(StoreError::Allocation))?;
+    store_of.publish(key.as_str(), block.as_slice())?;
+    compactor.add(key.as_str(), block.as_slice()).map_err(store)?;
+    let mut held = store_of.hold();
+    held.engine.totals.compactions = held.engine.totals.compactions.saturating_add(1);
+    drop(held);
+    Ok(true)
+}
+
+/// Deletes what nobody needs. The store is held for all of it, so that no reader starts to hold a block in between.
+#[partial]
+#[unconfined]
+fn expire(store_of: &Store, compactor: &mut Compactor) -> Result<(), Fault> {
+    let mut gone = Vec::new();
+    let held = store_of.hold();
+    // Nobody knows what is too old while the clock isn't to be believed.
+    if !held.engine.is_open() { drop(held); return Ok(()); }
+    let result = delete(store_of, compactor, held.engine.store(), held.engine.now_ms(), &mut gone);
+    drop(held);
+    for key in &gone { compactor.forget(key.as_str()); }
+    result
+}
+
+#[partial]
+#[unconfined]
+fn delete(store_of: &Store, compactor: &Compactor, engine: &metrics_store::Engine, now_ms: u64, gone: &mut Vec<String>) -> Result<(), Fault> {
+    let leased = engine.leased().map_err(Fault::Query)?;
+    for at in compactor.expired(now_ms, &leased).map_err(store)? {
+        let key = join(&[compactor.key(at).ok_or(Fault::Store(StoreError::Invalid))?]).map_err(disk)?;
+        gone.try_reserve(1).map_err(|_| Fault::Store(StoreError::Allocation))?;
+        match store_of.objects().delete(key.as_str()) { Ok(_) | Err(NOT_FOUND) => {} Err(errno) => return Err(Fault::Disk(errno)) }
+        gone.try_push(key).ok();
+    }
+    Ok(())
+}

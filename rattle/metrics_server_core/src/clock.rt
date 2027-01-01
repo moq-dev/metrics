@@ -1,0 +1,59 @@
+//! Whether the host's clock can be believed. The ring drops what is too old by it, so a wrong time costs everything.
+//!
+//! `CLOCK_REALTIME` can be set, and `CLOCK_BOOTTIME` only runs, also while the host sleeps. A long step of the first that
+//! the second has as well is time that passed. One that it doesn't have is somebody's doing, and no peer's say changes that.
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct Reading {
+    pub wall_ms: u64,
+    pub boot_ms: u64,
+}
+
+impl Reading {
+    pub fn new(wall_ms: u64, boot_ms: u64) -> Reading
+        ensures { result ≡ record { wall_ms = wall_ms; boot_ms = boot_ms } }
+    { Reading { wall_ms, boot_ms } }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum Verdict {
+    /// No more time passed than between two looks at the clock.
+    Steady,
+    /// A long time passed for both clocks, so the host slept or the process stood still.
+    Confirmed,
+    /// Only the time of day changed.
+    Unconfirmed,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct Clock {
+    last: Reading,
+    /// The longest step that isn't a jump.
+    max_step_ms: u64,
+    /// How far the two clocks may come apart from one look to the next.
+    max_drift_ms: u64,
+}
+
+impl Clock {
+    pub fn new(first: Reading, max_step_ms: u64, max_drift_ms: u64) -> Clock
+        ensures { result ≡ record { last = first; max_step_ms = max_step_ms; max_drift_ms = max_drift_ms } }
+    { Clock { last: first, max_step_ms, max_drift_ms } }
+
+    pub fn last(&self) -> Reading { self.last }
+
+    /// Judges a reading against the last one that was believed.
+    pub fn judge(&self, now: Reading) -> Verdict
+        ensures confirmed { result ≡ types.clock-Verdict.Confirmed → specs.Agrees self.now now }
+        ensures steady { result ≡ types.clock-Verdict.Steady → specs.Agrees self.now now }
+    {
+        let passed = now.boot_ms.saturating_sub(self.last.boot_ms);
+        let expected = self.last.wall_ms.saturating_add(passed);
+        if now.wall_ms.abs_diff(expected) > self.max_drift_ms { return Verdict::Unconfirmed; }
+        if passed > self.max_step_ms || now.wall_ms > self.last.wall_ms.saturating_add(self.max_step_ms) { return Verdict::Confirmed; }
+        Verdict::Steady
+    }
+
+    pub fn believe(&mut self, now: Reading)
+        ensures { self.new ≡ record self.old { last = now } }
+    { self.last = now; }
+}

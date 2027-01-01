@@ -26,7 +26,6 @@ Non-goals: changing wire v4 or query v3 formats incompatibly for valid inputs, o
 
 ## Related
 
-- [Assemble native x86-64 Linux Rattle server binary and HTTP/JSON API](/quest/m3/native-server-and-http.md) - exposes wire and query parsing to network peers
 - [Zero-divergence browser and JS WASM SDK (`metrics_sdk` and `@moq/metrics`)](/js/metrics/README.md) - compiles `metrics_core`, `metrics_wire`, `metrics_sketch`, and `metrics_query` to wasm32
 - [Zero-divergence Rust emitter and query SDK (moq-metrics-client)](/quest/m4/rust-client-sdk.md) - wraps these foundation crates for Rust callers
 

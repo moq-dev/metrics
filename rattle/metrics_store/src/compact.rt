@@ -9,6 +9,7 @@ use metrics_core::Scope;
 use crate::codec::{copy_bytes, copy_text, of_block};
 use crate::error::StoreError;
 use crate::press::{Press, SealedBlock};
+use crate::source::tenant_of;
 use crate::staged::of_compact;
 
 /// How much one step of a compaction takes, and how long each tier keeps its blocks.
@@ -49,7 +50,23 @@ struct Work { inputs: Vec<usize>, merger: Merger }
 #[derive(Drop)]
 pub struct Compactor { tenant: Option<Scope>, limits: Limits, shape: Shape, policy: Policy, listed: Vec<Listed>, work: Option<Work>, press: Press }
 
+/// A scope of a block, which may have only events, or only marks of what was lost.
+fn first_scope(index: &Index) -> Option<&str> {
+    if let Some((scope, _)) = index.scope_range() { return Some(scope); }
+    if let Some(span) = index.event_spans().first() { return index.text(span.first_scope); }
+    index.text(index.qualities().first()?.scope())
+}
+
 impl Compactor {
+    /// Starts for the directory of a tenant, whose name may be a digest, so that one of its blocks has to say whose it is.
+    /// Nothing if that block has no scope.
+    pub fn of_directory(prefix: &str, index: &Index, config: CompactConfig) -> Result<Option<Compactor>, StoreError> {
+        let Some(scope) = first_scope(index) else { return Ok(None); };
+        let tenant = tenant_of(scope);
+        if crate::cold::partition(Some(tenant))?.as_str() != prefix { return Err(StoreError::Corrupt); }
+        Ok(Some(Compactor::new(Some(tenant), config)?))
+    }
+
     /// Without a tenant this is of the blocks that no tenant has.
     pub fn new(tenant: Option<&str>, config: CompactConfig) -> Result<Compactor, StoreError> {
         let retention = Retention::new(config.hot_ms, config.raw_ms, config.minute_ms, config.hour_ms).map_err(|_| StoreError::Invalid)?;
@@ -152,6 +169,11 @@ impl Compactor {
     /// The blocks that may be deleted, by their places in the listing: those that were merged, and those past their time.
     /// One that a reader holds stays.
     pub fn expired(&self, now_ms: u64, leased: &BlockSet) -> Result<Vec<usize>, StoreError> { prune(&self.infos()?, &self.policy, now_ms, leased).map_err(of_compact) }
+
+    /// Takes a block out of the listing that was deleted, so that the next round needn't read all others again.
+    pub fn forget(&mut self, key: &str) { self.listed.retain(|block| block.key.as_str() != key); }
+
+    pub fn has(&self, key: &str) -> bool { self.listed.iter().any(|block| block.key.as_str() == key) }
 
     pub fn len(&self) -> usize { self.listed.len() }
     pub fn key(&self, block: usize) -> Option<&str> { Some(self.listed.get(block)?.key.as_str()) }

@@ -1,0 +1,176 @@
+//! Works a question out at each step of its range, with the view that a MoQ track of the same plan has. So an answer says of
+//! a time what the track would have said then, or right before it if a rollup could answer. It only counts series that the
+//! plan and the grant have.
+
+use core::slice::sort::{ByOrd, sort_stably, spare_len};
+use metrics_block::SeriesKind;
+use metrics_core::{DataQuality, Finite, SeededState};
+use metrics_live::group::{GroupName, GroupValue};
+use metrics_live::route::name_of;
+use metrics_query::{AuthorizedPlan, GroupKey, QueryError, QueryKind};
+use metrics_query::decode::copy_plan;
+use metrics_serve::ServeConfig;
+use metrics_serve::feed::{Backlog, named};
+use metrics_serve::view::View;
+use metrics_store::RangeFrame;
+use std::slot::Slots;
+use crate::question::{Question, method};
+use crate::text::own;
+
+/// The most groups of an answer. The rest are in one whose keys are all folded.
+const MAX_GROUPS: u32 = 10_000;
+/// How many values an answer may have over all steps, and how often it may look at a series.
+const MAX_CELLS: u64 = 2_000_000;
+const MAX_VISITS: u64 = 200_000_000;
+
+/// What the series of a group are.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub(crate) enum Kind { Counter, Gauge, Histogram, Events, Mixed }
+
+#[derive(Drop)]
+pub(crate) struct Row { pub(crate) name: GroupName, pub(crate) kind: Kind, pub(crate) points: Vec<(u64, Option<Finite>)> }
+
+#[derive(Drop)]
+pub(crate) struct Rows { pub(crate) rows: Vec<Row>, pub(crate) quality: DataQuality }
+
+pub(crate) fn sort<T: Ord>(items: &mut Vec<T>) -> Result<(), QueryError> {
+    let mut spare = Slots::try_with_capacity(spare_len::<T>(items.len())).map_err(|_| QueryError::Allocation)?;
+    sort_stably(items.as_mut_slice(), spare.as_mut_slice(), ByOrd);
+    Ok(())
+}
+
+fn kind_of(kind: SeriesKind) -> Kind {
+    match kind {
+        SeriesKind::EventCount => Kind::Events,
+        SeriesKind::Histogram | SeriesKind::CumulativeHistogram => Kind::Histogram,
+        SeriesKind::GaugeInt | SeriesKind::GaugeFloat | SeriesKind::GaugeIntRollup | SeriesKind::GaugeFloatRollup => Kind::Gauge,
+        _ => Kind::Counter,
+    }
+}
+
+fn both(one: Option<Kind>, two: Kind) -> Kind { match one { Some(one) => if one == two { one } else { Kind::Mixed }, None => two } }
+
+/// What each group has, by its name and in the order of those. A frame of a view only has numbers.
+#[derive(Drop)]
+struct Kinds { groups: Vec<(GroupName, Kind)>, all: Kind }
+
+impl Kinds {
+    fn new(plan: &AuthorizedPlan, keys: &[GroupKey], frame: &RangeFrame) -> Result<Kinds, QueryError> {
+        let mut names = Vec::new();
+        let mut order = Vec::new();
+        let mut all = None;
+        for (at, series) in frame.series().iter().enumerate() {
+            names.try_push(name_of(&named(series)?, plan, keys)?).map_err(|_| QueryError::Allocation)?;
+            order.try_push(at).map_err(|_| QueryError::Allocation)?;
+            all = Some(both(all, kind_of(series.chunk.kind())));
+        }
+        let mut sorted: Vec<(&GroupName, usize)> = Vec::new();
+        for (name, at) in names.iter().zip(&order) { sorted.try_push((name, *at)).map_err(|_| QueryError::Allocation)?; }
+        sort(&mut sorted)?;
+        let mut groups: Vec<(GroupName, Kind)> = Vec::new();
+        for (name, at) in &sorted {
+            let Some(series) = frame.series().get(*at) else { continue; };
+            let kind = kind_of(series.chunk.kind());
+            match groups.last_mut() {
+                Some((last, known)) if *last == **name => *known = both(Some(*known), kind),
+                _ => groups.try_push((copy_name(name)?, kind)).map_err(|_| QueryError::Allocation)?,
+            }
+        }
+        Ok(Kinds { groups, all: all.unwrap_or(Kind::Mixed) })
+    }
+
+    /// The group of what had no room for its own has any of them.
+    fn of(&self, name: &GroupName) -> Kind {
+        match self.groups.binary_search_by(|(known, _)| known.cmp(name)) { Ok(at) => self.groups.get(at).map_or(self.all, |group| group.1), Err(_) => self.all }
+    }
+}
+
+/// The values so far. A view gives the number of a group that is over to the next one that comes.
+#[derive(Drop)]
+struct Sheet { open: Vec<Option<Row>>, done: Vec<Option<Row>>, cells: u64 }
+
+impl Sheet {
+    fn put(&mut self, kinds: &Kinds, id: u32, name: &GroupName, ts_ms: u64, value: Option<Finite>) -> Result<(), QueryError> {
+        self.cells = self.cells.saturating_add(1);
+        if self.cells > MAX_CELLS { return Err(QueryError::Limit); }
+        let id = id as usize;
+        for _ in self.open.len()..=id { self.open.try_push(None).map_err(|_| QueryError::Allocation)?; }
+        let Some(place) = self.open.get_mut(id) else { return Err(QueryError::Invalid); };
+        if place.as_ref().map_or(true, |row| row.name != *name) {
+            let old = place.replace(Row { name: copy_name(name)?, kind: kinds.of(name), points: Vec::new() });
+            if old.is_some() { self.done.try_push(old).map_err(|_| QueryError::Allocation)?; }
+        }
+        let Some(row) = place else { return Err(QueryError::Invalid); };
+        row.points.try_push((ts_ms, value)).map_err(|_| QueryError::Allocation)
+    }
+
+    /// One row for each name, in the order of those.
+    fn finish(self) -> Result<Vec<Row>, QueryError> {
+        let Sheet { open, mut done, .. } = self;
+        for row in open { if row.is_some() { done.try_push(row).map_err(|_| QueryError::Allocation)?; } }
+        let mut order = Vec::new();
+        for (at, row) in done.iter().enumerate() {
+            let Some(row) = row else { continue; };
+            let first_ms = row.points.first().map_or(0, |point| point.0);
+            order.try_push((copy_name(&row.name)?, first_ms, at)).map_err(|_| QueryError::Allocation)?;
+        }
+        sort(&mut order)?;
+        let mut rows: Vec<Row> = Vec::new();
+        for (name, _, at) in &order {
+            let Some(row) = done.get_mut(*at).and_then(|row| row.take()) else { return Err(QueryError::Invalid); };
+            match rows.last_mut() {
+                Some(last) if last.name == *name => for point in &row.points { last.points.try_push(*point).map_err(|_| QueryError::Allocation)?; },
+                _ => rows.try_push(row).map_err(|_| QueryError::Allocation)?,
+            }
+        }
+        Ok(rows)
+    }
+}
+
+fn copy_name(name: &GroupName) -> Result<GroupName, QueryError> {
+    let mut copy = GroupName::new();
+    for value in &name.values { copy.push(match value { GroupValue::Exact(text) => GroupValue::Exact(own(text.as_str())?), GroupValue::Folded => GroupValue::Folded })?; }
+    Ok(copy)
+}
+
+/// The bounds of one answer. The store has bounded the points already.
+fn config() -> ServeConfig {
+    let mut config = ServeConfig::new();
+    config.live.max_groups = MAX_GROUPS;
+    config.live.max_points_per_series = u32::MAX;
+    config.live.max_points_per_view = u32::MAX;
+    config.max_series = u32::MAX;
+    config
+}
+
+/// Nothing for a plan that lists events.
+pub(crate) fn evaluate(question: &Question, backlog: &mut Backlog, seeds: &SeededState) -> Result<Option<Rows>, QueryError> {
+    let plan = &question.plan;
+    let Some(method) = method(plan) else { return Ok(None); };
+    if (backlog.frame().series().len() as u64).saturating_mul(question.steps) > MAX_VISITS { return Err(QueryError::Limit); }
+    let kinds = Kinds::new(plan, method.keys, backlog.frame())?;
+    let mut sheet = Sheet { open: Vec::new(), done: Vec::new(), cells: 0 };
+    let mut quality = DataQuality::EXACT;
+    let is_count = matches!(plan.kind(), QueryKind::Events { .. });
+    // What a count has before its first step ends the step before that.
+    let mut step_ms = if is_count { question.first_ms.saturating_sub(question.every_ms) } else { question.first_ms };
+    let lag_ms = question.lag_ms();
+    let mut view = View::new(copy_plan(plan)?, *seeds, &config(), step_ms.saturating_sub(lag_ms))?;
+    for _ in 0..question.steps.saturating_add(if is_count { 1 } else { 0 }) {
+        let now_ms = step_ms.saturating_sub(lag_ms);
+        view.feed(backlog, now_ms, now_ms)?;
+        view.advance(now_ms)?;
+        view.settle(true)?;
+        let draft = view.draft(true)?;
+        if step_ms >= question.first_ms {
+            quality = quality.union(view.quality(true));
+            for id in draft.rows() {
+                let Some((name, value)) = view.row(*id) else { return Err(QueryError::Invalid); };
+                sheet.put(&kinds, *id, name, step_ms, value)?;
+            }
+        }
+        view.commit(draft);
+        step_ms = step_ms.saturating_add(question.every_ms);
+    }
+    Ok(Some(Rows { rows: sheet.finish()?, quality }))
+}

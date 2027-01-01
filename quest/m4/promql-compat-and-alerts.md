@@ -16,10 +16,6 @@ Non-goals: writing the pure PromQL parser/NFA/evaluator (`rattle/metrics_promql`
 - **Verification:**
   - Integration-test the compiled `moq-metrics` binary with a templated Grafana dashboard using `/api/v1/label/<name>/values`, dual-push HA single-delivery alerting (verifying non-deduping webhooks such as Discord never double-page on primary/standby failover), and deterministic `moq-metrics alert-test` replay fixtures.
 
-## Required
-
-- [Assemble native x86-64 Linux Rattle server binary and HTTP/JSON API](/quest/m3/native-server-and-http.md) - hosts the PromQL HTTP endpoints and alert evaluator loop
-
 ## Related
 
 - [Mount PRW 2.0, text import, and OTLP/HTTP ingest routes on moq-metrics](/quest/m3/ingest-adapters.md) - ingests existing Prometheus/VictoriaMetrics metrics into the same store

@@ -40,6 +40,8 @@ A checkpoint has the batches that count, the HTTP requests that can't be repeate
 3. It cuts off a torn record at the very end of the log. Damage anywhere else is an error, and the files stay as they are.
 4. It replays the records after the checkpoint with the sources that they came with. What fell out of the window meanwhile becomes history, and the rest goes to the window. Both parts and the identity of the batch are in one flush.
 
+The window keeps `window_ms`, 15 minutes if nothing else is said, and a flush has to come more often than that.
+
 The store's clock doesn't go back over a restart, even if the host's does. A clock that is far ahead is refused as `ClockJump` until `advance_clock` is called.
 
 ## History
@@ -63,7 +65,7 @@ Blocks are `<tenant>/<resolution>/<start>-<end>-<hash>.blk`, with 19 digits for 
 
 `compact` merges and rolls up the blocks of one tenant and deletes what was replaced or is too old. A block that a [reader](#range-reads) holds stays until the last one is through. `stranded` blocks are worth an alarm.
 
-`BlockCache` is charged for a block and for the index that is decoded from it.
+`BlockCache` is charged for a block and for the index that is decoded from it. `check_block` says whether the bytes of an object are those that its name promises, for a host that reads objects itself.
 
 ## Range reads
 

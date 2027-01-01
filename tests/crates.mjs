@@ -4,13 +4,13 @@ import { existsSync, globSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 
 // Crates that touch the OS declare syscalls with calls_named instead of defaulting to no_more.
-const OS_FACING = [];
+const OS_FACING = ["metrics_server"];
 // Crates whose functions hold a std::sync lock, which the standard library promises nothing tighter of than allocations.
 // They pass every other rule. Shrink-only as well: drop a crate once the pinned Rattle bounds its locks.
 const HOLDS_LOCKS = ["metrics_store_linux"];
 // Crates audited to hold unavoidable OS, crypto, compression, or network FFI seams (`ffi/` or `native_ffi/`).
 // Remove a crate once Rattle's stdlib absorbs its seam.
-const WITH_NATIVE_FFI = ["metrics_block", "metrics_store"];
+const WITH_NATIVE_FFI = ["metrics_block", "metrics_server", "metrics_store"];
 // Shrink-only: drop a crate in the change that makes it pass. Never add one.
 const WITHOUT_NO_MORE_DEFAULT = [];
 const WITH_MODULE_ALLOWANCES = [];
@@ -69,7 +69,7 @@ function problems(
 		if (text === undefined) {
 			found.push(`Missing ${p}`);
 		} else if (osFacing.includes(name)) {
-			if (!/\bcalls_named\b/.test(allowanceList(text) ?? "")) found.push(`${p} must declare calls_named`);
+			found.push(...osProblems(files, name, p, allowanceList(text) ?? ""));
 		} else {
 			found.push(
 				...allowanceProblems(p, text, {
@@ -255,6 +255,18 @@ function allowanceList(text) {
 	return /^allowances\s*=\s*\[([\s\S]*)\]\s*$/m.exec(withoutComments(text))?.[1];
 }
 
+// A binary can have no default, as no list allows the start of a thread. So each module but the roots needs its own.
+function osProblems(files, name, p, list) {
+	const found = /\bcalls_named\b/.test(list) ? [] : [`${p} must declare calls_named`];
+	const named = new Set([...list.matchAll(/\(\s*"([^"]*)"\s*,/g)].map(([, prefix]) => prefix));
+	for (const source of files.keys()) {
+		const module = new RegExp(`^rattle/${name}/src/([^/]+)\\.rt$`).exec(source)?.[1];
+		if (!module || module === "lib" || module === "main" || named.has("") || named.has(module)) continue;
+		found.push(`${p} must limit all of "${module}"`);
+	}
+	return found;
+}
+
 function allowanceProblems(p, text, { holdsLocks, lacksDefault, hasModules }) {
 	const list = allowanceList(text);
 	// Reject anything unexpected, so no other spelling can slip past the checks below.
@@ -366,6 +378,13 @@ function selfTest() {
 		[edit("rattle/metrics_os/specs/Allows.antt", "]\n", ', ("b", unrestricted)]\n'), "must not use unrestricted"],
 		[edit("rattle/metrics_open/specs/Allows.antt", "allowances", "from M use unrestricted\nallowances"), "must not use unrestricted"],
 		[edit("rattle/metrics_os/specs/Allows.antt", 'calls_named ["read"]', "no_more"), "must declare calls_named"],
+		[
+			(files) => {
+				edit("rattle/metrics_os/specs/Allows.antt", '""', '"a"')(files);
+				for (const module of ["a", "b"]) files.set(`rattle/metrics_os/src/${module}.rt`, "");
+			},
+			'must limit all of "b"',
+		],
 		[remove(`${pure}/specs/Allows.antt`), "Missing rattle/metrics_pure/specs/Allows.antt", 'links missing path "specs/Allows.antt"'],
 		[edit(`${pure}/specs/Allows.antt`, '("", no_more)', '("", fallible_allocations)'), 'must have ("", no_more)'],
 		[edit(`${pure}/specs/Allows.antt`, '("", no_more)', '-- ("", no_more)'), 'must have ("", no_more)'],

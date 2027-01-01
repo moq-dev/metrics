@@ -22,10 +22,6 @@ Non-goals: server-side HTTP ingest routes (`/quest/m3/ingest-adapters.md`), jour
 
 - [kixel-net PUBLISH ingest listener and emitter in native Rattle](/quest/m3/kixel-push-ingest.md) - transport used by `moq-metrics-agent`
 
-## Related
-
-- [Assemble native x86-64 Linux Rattle server binary and HTTP/JSON API](/quest/m3/native-server-and-http.md) - receives batches pushed by the agent
-
 ## Hosts
 
 - linux - Rattle proving and native agent binary build run on Linux

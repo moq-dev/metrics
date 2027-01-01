@@ -1,0 +1,179 @@
+//! Sockets that never wait, and `epoll`, which waits for all of them.
+
+use std::io::{self, IoSlice};
+use std::net::IpAddr;
+use std::os::linux;
+
+use crate::sys::{BLOCKED, Descriptor, Errno, INTERRUPTED, INVALID, check};
+
+const CLOSE_ON_EXEC: u32 = 0x8_0000;
+const NONBLOCK: u32 = 0x800;
+const STREAM: u32 = 1;
+const INET: u32 = 2;
+const INET6: u32 = 10;
+const TCP: u32 = 6;
+const NO_DELAY: u32 = 1;
+const SOCKET_LEVEL: u32 = 1;
+const REUSE_ADDRESS: u32 = 2;
+const REUSE_PORT: u32 = 15;
+/// So that a peer that left is an error, and not a `SIGPIPE`.
+const NO_SIGNAL: u32 = 0x4000;
+const WAITING: u32 = 1024;
+const YES: [u8; 4] = [1, 0, 0, 0];
+
+/// Makes a socket with an address. Several may have the same one, and Linux shares out who comes. Nobody can come before
+/// `listen`.
+#[partial]
+#[unconfined]
+pub fn bind(address: IpAddr, port: u16) -> Result<Descriptor, Errno> {
+    let family = match address { IpAddr::V4(_) => INET, IpAddr::V6(_) => INET6 };
+    let socket = Descriptor::of(linux::socket(family, STREAM | CLOSE_ON_EXEC | NONBLOCK, TCP))?;
+    check(linux::setsockopt_reuseaddr(socket.number(), SOCKET_LEVEL, REUSE_ADDRESS, Some(&YES), 4))?;
+    check(linux::setsockopt_reuseport(socket.number(), SOCKET_LEVEL, REUSE_PORT, Some(&YES), 4))?;
+    let [high, low] = port.to_be_bytes();
+    let answer = match address {
+        IpAddr::V4(address) => {
+            let [a, b, c, d] = address.octets();
+            linux::bind(socket.number(), Some(&[2, 0, high, low, a, b, c, d, 0, 0, 0, 0, 0, 0, 0, 0]), 16)
+        }
+        IpAddr::V6(address) => {
+            let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = address.octets();
+            linux::bind(socket.number(), Some(&[10, 0, high, low, 0, 0, 0, 0, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, 0, 0, 0, 0]), 28)
+        }
+    };
+    check(answer)?;
+    Ok(socket)
+}
+
+/// The port that a socket has, which Linux chose if it was asked for 0.
+#[partial]
+#[unconfined]
+pub fn port_of(socket: &Descriptor) -> Result<u16, Errno> {
+    let mut address = [0; 128];
+    check(linux::getsockname(socket.number(), &mut address, &mut [128, 0, 0, 0]))?;
+    Ok(u16::from_be_bytes([address[2], address[3]]))
+}
+
+#[partial]
+#[unconfined]
+pub fn listen(socket: &Descriptor) -> Result<(), Errno> { check(linux::listen(socket.number(), WAITING)).map(|_| ()) }
+
+/// Takes who came, if anybody did.
+#[partial]
+#[unconfined]
+pub fn accept(listener: &Descriptor) -> Result<Descriptor, Errno> {
+    let stream = Descriptor::of(linux::accept4_no_address(listener.number(), 0, 0, CLOSE_ON_EXEC | NONBLOCK))?;
+    linux::setsockopt_nodelay(stream.number(), TCP, NO_DELAY, Some(&YES), 4);
+    Ok(stream)
+}
+
+/// Reads what is there. 0 is the end, and nothing says that there is no more now.
+#[partial]
+#[unconfined]
+pub fn read(stream: &Descriptor, buffer: &mut [u8]) -> Result<Option<usize>, Errno> { moved(check(linux::read(stream.number(), buffer))) }
+
+#[partial]
+#[unconfined]
+pub fn write(stream: &Descriptor, bytes: &[u8]) -> Result<Option<usize>, Errno> {
+    moved(match io::send_message(stream.number(), &[IoSlice::new(bytes)], &[], NO_SIGNAL) { Ok(count) => Ok(count), Err(error) => Err(Errno(error.0)) })
+}
+
+fn moved(result: Result<usize, Errno>) -> Result<Option<usize>, Errno> {
+    match result { Ok(count) => Ok(Some(count)), Err(BLOCKED | INTERRUPTED) => Ok(None), Err(error) => Err(error) }
+}
+
+const IN: u32 = 1;
+const OUT: u32 = 4;
+const CTL_ADD: u32 = 1;
+const CTL_MOD: u32 = 3;
+/// The most events of one wait, and what Linux keeps of each: its flags in 4 bytes, and our number in 8.
+const EVENTS: usize = 256;
+const EVENT: usize = 12;
+
+/// What to be told of. An error or an end is always told.
+#[derive(Clone, Copy, Eq, PartialEq, Drop)]
+pub enum Watch { Reads, Writes, Nothing }
+
+fn event(token: u64, watch: Watch) -> [u8; EVENT] {
+    let [a, b, c, d] = (match watch { Watch::Reads => IN, Watch::Writes => OUT, Watch::Nothing => 0 }).to_le_bytes();
+    let [e, f, g, h, i, j, k, l] = token.to_le_bytes();
+    [a, b, c, d, e, f, g, h, i, j, k, l]
+}
+
+/// Waits for descriptors that each have a number of the caller's.
+#[derive(Drop)]
+pub struct Poll { descriptor: Descriptor }
+
+impl Poll {
+    #[partial]
+    #[unconfined]
+    pub fn new() -> Result<Poll, Errno> { Ok(Poll { descriptor: Descriptor::of(linux::epoll_create1(CLOSE_ON_EXEC))? }) }
+
+    #[partial]
+    #[unconfined]
+    pub fn add(&self, what: &Descriptor, token: u64, watch: Watch) -> Result<(), Errno> {
+        check(linux::epoll_ctl_add(self.descriptor.number(), CTL_ADD, what.number(), Some(&event(token, watch)))).map(|_| ())
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn change(&self, what: &Descriptor, token: u64, watch: Watch) -> Result<(), Errno> {
+        check(linux::epoll_ctl_mod(self.descriptor.number(), CTL_MOD, what.number(), Some(&event(token, watch)))).map(|_| ())
+    }
+
+    /// Puts the numbers of all that something happened to in place of what the list had, after so many milliseconds at most.
+    #[partial]
+    #[unconfined]
+    pub fn wait(&self, millis: u32, tokens: &mut Vec<u64>) -> Result<(), Errno> {
+        tokens.clear();
+        let mut bytes = [0; EVENTS * EVENT];
+        let count = match check(linux::epoll_wait(self.descriptor.number(), &mut bytes, EVENTS as u32, millis)) {
+            Err(INTERRUPTED) => return Ok(()),
+            other => other?,
+        };
+        for event in bytes.chunks_exact(EVENT).take(count) {
+            let &[_, _, _, _, a, b, c, d, e, f, g, h] = event else { return Err(INVALID); };
+            tokens.try_push(u64::from_le_bytes([a, b, c, d, e, f, g, h])).map_err(|_| INVALID)?;
+        }
+        Ok(())
+    }
+}
+
+/// Tells every thread that waits for it to stop. It is never quiet again.
+#[derive(Drop)]
+pub struct Bell { descriptor: Descriptor }
+
+impl Bell {
+    #[partial]
+    #[unconfined]
+    pub fn new() -> Result<Bell, Errno> { Ok(Bell { descriptor: Descriptor::of(linux::eventfd2(0, CLOSE_ON_EXEC | NONBLOCK))? }) }
+
+    #[partial]
+    #[unconfined]
+    pub fn ring(&self) { linux::write(self.descriptor.number(), &1_u64.to_le_bytes()); }
+
+    pub fn descriptor(&self) -> &Descriptor { &self.descriptor }
+}
+
+/// Sleeps until so much time is over or a bell rings, and says whether that was the bell.
+#[derive(Drop)]
+pub struct Rest { poll: Poll, tokens: Vec<u64> }
+
+impl Rest {
+    #[partial]
+    #[unconfined]
+    pub fn new(bell: &Bell) -> Result<Rest, Errno> {
+        let poll = Poll::new()?;
+        poll.add(&bell.descriptor, 0, Watch::Reads)?;
+        Ok(Rest { poll, tokens: Vec::new() })
+    }
+
+    /// An error counts as the bell, since a thread that can't wait can't go on.
+    #[partial]
+    #[unconfined]
+    pub fn sleep(&mut self, millis: u64) -> bool {
+        // The last value would wait forever.
+        let millis = u32::try_from(millis).unwrap_or(i32::MAX as u32).min(i32::MAX as u32);
+        self.poll.wait(millis, &mut self.tokens).is_err() || !self.tokens.is_empty()
+    }
+}

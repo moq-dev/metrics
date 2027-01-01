@@ -1,0 +1,228 @@
+//! The files of a server: the log with its flushes and checkpoint in one directory, and the blocks in another.
+//!
+//! Nothing here knows what the bytes mean. #94 is to share the first half with `metrics_store_linux`.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::sys::{Descriptor, Directory, EXISTS, Errno, INVALID, Kind, NO_MEMORY, NOT_FOUND, sync_data, write_all};
+
+/// The end of the name of a file that isn't whole yet.
+pub const STAGING: &str = ".tmp";
+/// The directories of a tenant.
+const TIERS: [&str; 3] = ["raw", "1m", "1h"];
+
+pub fn join(parts: &[&str]) -> Result<String, Errno> {
+    let mut joined = String::new();
+    for part in parts { joined.try_push_str(part).map_err(|_| NO_MEMORY)?; }
+    Ok(joined)
+}
+
+/// The directory of the log, which one process has for itself.
+#[derive(Drop)]
+pub struct Log {
+    directory: Directory,
+    /// The file that is written. After an error it is opened again, as Linux may report a lost write only once.
+    open: Option<(String, Descriptor)>,
+    /// Has the lock on the directory.
+    #[allow(dead_code)]
+    lock: Descriptor,
+}
+
+impl Log {
+    /// Fails with `BLOCKED` if another process has the directory.
+    #[partial]
+    #[unconfined]
+    pub fn open(directory: Directory) -> Result<Log, Errno> {
+        let lock = directory.lock("lock")?;
+        directory.sync()?;
+        Ok(Log { directory, open: None, lock })
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn list(&self) -> Result<Vec<(String, Kind)>, Errno> { self.directory.list() }
+
+    #[partial]
+    #[unconfined]
+    pub fn read(&self, name: &str) -> Result<Vec<u8>, Errno> { self.directory.read(name) }
+
+    /// Adds bytes to the end of a file, which it makes if there is none, and waits until they are on disk. After an error
+    /// any part of them may be there.
+    #[partial]
+    #[unconfined]
+    pub fn append(&mut self, name: &str, bytes: &[u8]) -> Result<(), Errno> {
+        let is_open = match &self.open { Some((open, _)) => open.as_str() == name, None => false };
+        if !is_open {
+            let own = join(&[name])?;
+            let (file, is_new) = self.directory.open_log(name)?;
+            if is_new { self.directory.sync()?; }
+            self.open = Some((own, file));
+        }
+        let result = match &self.open {
+            Some((_, file)) => write_all(file.number(), bytes).and_then(|()| sync_data(file.number())),
+            None => Err(INVALID),
+        };
+        if result.is_err() { self.open = None; }
+        result
+    }
+
+    /// Cuts a file to its first bytes, and waits until that is on disk.
+    #[partial]
+    #[unconfined]
+    pub fn truncate(&mut self, name: &str, len: u64) -> Result<(), Errno> {
+        self.open = None;
+        match self.directory.truncate(name, len) {
+            // The write that failed didn't even make the file.
+            Err(NOT_FOUND) if len == 0 => self.directory.sync(),
+            other => other,
+        }
+    }
+
+    /// Puts a whole file in the place of the one with this name, and waits until it is on disk. A crash leaves one of the
+    /// two.
+    #[partial]
+    #[unconfined]
+    pub fn replace(&self, name: &str, bytes: &[u8]) -> Result<(), Errno> {
+        let staged = join(&[name, STAGING])?;
+        put(&self.directory, staged.as_str(), name, bytes)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn remove(&mut self, name: &str) -> Result<(), Errno> {
+        let is_open = match &self.open { Some((open, _)) => open.as_str() == name, None => false };
+        if is_open { self.open = None; }
+        self.directory.remove(name).map(|_| ())
+    }
+}
+
+#[partial]
+#[unconfined]
+fn put(directory: &Directory, staged: &str, name: &str, bytes: &[u8]) -> Result<(), Errno> {
+    let mut result = directory.write(staged, bytes);
+    if result.is_ok() { result = directory.rename(staged, name); }
+    if result.is_err() {
+        directory.remove(staged).ok();
+        return result;
+    }
+    directory.sync()
+}
+
+/// The blocks, each a file that never changes. Its name is `<tenant>/<resolution>/<times and hash>.blk`.
+#[derive(Drop)]
+pub struct Objects {
+    root: Directory,
+    /// So that no two threads write the same file before it is put in its place.
+    staged: AtomicU64,
+}
+
+impl Objects {
+    /// Takes away what a crash left half written, which has a name that only `put` gives. All else stays. Only who has the
+    /// lock of the log may call this.
+    #[partial]
+    #[unconfined]
+    pub fn open(root: Directory) -> Result<Objects, Errno> {
+        for (tenant, kind) in root.list()? {
+            if kind != Kind::Directory { continue; }
+            let tenant = root.child(tenant.as_str())?;
+            for (tier, kind) in tenant.list()? {
+                if kind != Kind::Directory || !TIERS.contains(&tier.as_str()) { continue; }
+                let tier = tenant.child(tier.as_str())?;
+                for (name, kind) in tier.list()? { if kind == Kind::File && numbered(name.as_str(), STAGING).is_some() { tier.remove(name.as_str())?; } }
+            }
+        }
+        Ok(Objects { root, staged: AtomicU64::new(0) })
+    }
+
+    /// The directories of tenants.
+    #[partial]
+    #[unconfined]
+    pub fn tenants(&self) -> Result<Vec<String>, Errno> {
+        let mut tenants = Vec::new();
+        for (name, kind) in self.root.list()? { if kind == Kind::Directory { tenants.try_push(name).map_err(|_| NO_MEMORY)?; } }
+        Ok(tenants)
+    }
+
+    /// The names of all blocks below a tenant's directory, whose name ends with a slash, or of all tenants if it is empty.
+    #[partial]
+    #[unconfined]
+    pub fn list(&self, prefix: &str) -> Result<Vec<String>, Errno> {
+        let mut keys = Vec::new();
+        if prefix.is_empty() {
+            for tenant in self.tenants()? { self.list_tenant(tenant.as_str(), &mut keys)?; }
+        } else {
+            self.list_tenant(prefix.strip_suffix('/').ok_or(INVALID)?, &mut keys)?;
+        }
+        Ok(keys)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn list_tenant(&self, name: &str, keys: &mut Vec<String>) -> Result<(), Errno> {
+        let tenant = match self.root.child(name) { Err(NOT_FOUND) => return Ok(()), other => other? };
+        for tier in TIERS {
+            let blocks = match tenant.child(tier) { Err(NOT_FOUND) => continue, other => other? };
+            for (block, _) in blocks.list()? {
+                // One that is still being written isn't there yet.
+                if block.as_str().ends_with(".blk") { keys.try_push(join(&[name, "/", tier, "/", block.as_str()])?).map_err(|_| NO_MEMORY)?; }
+            }
+        }
+        Ok(())
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn get(&self, key: &str) -> Result<Vec<u8>, Errno> { self.root.read(key) }
+
+    /// Stores a block, and waits until it is on disk. If the name is taken, that has to be the very same block, or it is
+    /// `EXISTS`.
+    #[partial]
+    #[unconfined]
+    pub fn put(&self, key: &str, block: &[u8]) -> Result<(), Errno> {
+        let (tenant, rest) = key.split_once('/').ok_or(INVALID)?;
+        let (tier, name) = rest.split_once('/').ok_or(INVALID)?;
+        let directory = match self.root.child(tenant) {
+            Err(NOT_FOUND) => { self.root.make_child(tenant)?; self.root.child(tenant)? }
+            other => other?,
+        };
+        let directory = match directory.child(tier) {
+            Err(NOT_FOUND) => { directory.make_child(tier)?; directory.child(tier)? }
+            other => other?,
+        };
+        match directory.read(name) {
+            Ok(there) => {
+                if there.as_slice() != block { return Err(EXISTS); }
+                // It may be from a try that failed right before this.
+                return directory.sync();
+            }
+            Err(NOT_FOUND) => {}
+            Err(error) => return Err(error),
+        }
+        let turn = number(self.staged.fetch_add(1, Ordering::Relaxed))?;
+        let staged = join(&[turn.as_str(), STAGING])?;
+        put(&directory, staged.as_str(), name, block)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn delete(&self, key: &str) -> Result<bool, Errno> { self.root.remove(key) }
+}
+
+/// The number in a name that `number` and this end make.
+pub fn numbered(name: &str, end: &str) -> Option<u64> {
+    let digits = name.strip_suffix(end)?;
+    if digits.len() != 20 || !digits.as_bytes().iter().all(u8::is_ascii_digit) { return None; }
+    digits.parse().ok()
+}
+
+/// A number with 20 digits, so that names sort as their numbers do.
+pub fn number(mut value: u64) -> Result<String, Errno> {
+    let mut digits = [b'0'; 20];
+    for digit in digits.iter_mut().rev() {
+        *digit = b'0'.saturating_add((value % 10) as u8);
+        value /= 10;
+    }
+    let mut text = String::new();
+    for digit in digits { text.try_push(digit as char).map_err(|_| NO_MEMORY)?; }
+    Ok(text)
+}

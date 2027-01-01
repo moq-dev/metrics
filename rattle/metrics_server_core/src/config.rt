@@ -1,0 +1,226 @@
+//! What an operator has to say before the server listens. A setting that isn't known, comes twice or makes no sense stops
+//! the start, and so does one that is missing and has no safe default.
+
+use metrics_ring::Limits;
+use metrics_store::{CompactConfig, DurabilityMode, StoreConfig, StoreError};
+use metrics_query::QueryError;
+use crate::text::{own, read_number};
+
+/// All settings there are, for a host that also looks elsewhere than in its arguments.
+pub const SETTINGS: [&str; 29] = [
+    "listen", "data-dir", "cert-dir", "certificate", "key", "client-authority", "auth", "require-client-certificate", "durability", "ha-confirmed", "hot-ms",
+    "raw-ms", "minute-ms", "hour-ms", "flush-ms", "ring-bytes", "max-series", "max-series-per-scope", "max-children-per-prefix", "max-points-per-series",
+    "max-emitters", "workers", "compact-every-ms", "cache-bytes", "max-clock-step-ms", "max-clock-drift-ms", "tier3-endpoint", "tier3-bucket", "max-events-per-scope",
+];
+
+/// The most connections at once, which all workers share. The foreign code of the native server has room for as many.
+pub const MAX_SESSIONS: u64 = 4096;
+/// The descriptors that a worker needs beside its connections: its listener and its `epoll`, a connection that it has no
+/// place for, and the directories and files that one question has open at a time.
+const OF_A_WORKER: u64 = 8;
+/// What all other threads need together: the standard streams, the signals and the bell, the directories, the log and its
+/// lock, and what the upkeep and compaction have open at a time.
+const OF_THE_REST: u64 = 32;
+
+/// How many connections each worker may have if the process may have so many descriptors. Peers then can't use up those of
+/// the store and the credentials. Nothing if that leaves none for a peer.
+pub fn sessions_each(descriptors: u64, workers: u32) -> Option<usize> {
+    let workers = (workers as u64).max(1);
+    let each = descriptors.saturating_sub(OF_THE_REST).checked_div(workers)?.saturating_sub(OF_A_WORKER).min(MAX_SESSIONS.checked_div(workers)?);
+    if each == 0 { None } else { Some(each as usize) }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum ConfigError {
+    /// Not a setting of this server.
+    Unknown,
+    Repeated,
+    /// Not a number, or beyond what the setting can be.
+    Malformed,
+    MissingDurability,
+    UnconfirmedHa,
+    MissingListen,
+    MissingDataDirectory,
+    MissingCertificateDirectory,
+    /// Each tier has to keep longer than the one before it.
+    InvalidRetention,
+    /// Samples would leave the live window before they are stored.
+    FlushNotBelowHotWindow,
+    InvalidLimits,
+    /// Object storage has no transport here, and a server that leaves it out would lose what the operator counts on.
+    UnsupportedTier3,
+    /// Two zeros, which no random source gives.
+    DegenerateSeed,
+    Allocation,
+}
+
+#[derive(Drop)]
+pub struct ServerConfig {
+    /// `address:port`, or a name in place of the address.
+    pub listen: String,
+    pub data_dir: String,
+    /// The directory with the files below, which are names in it.
+    pub cert_dir: String,
+    pub certificate: String,
+    pub key: String,
+    pub clients: String,
+    pub auth: String,
+    /// Whether the handshake fails without a certificate of a client.
+    pub is_mtls_required: bool,
+    pub store: StoreConfig,
+    pub compact: CompactConfig,
+    pub workers: u32,
+    /// How often blocks are merged and rolled up.
+    pub compact_every_ms: u64,
+    /// What the server keeps of blocks that were read or written.
+    pub cache_bytes: u64,
+    pub max_clock_step_ms: u64,
+    pub max_clock_drift_ms: u64,
+}
+
+/// The settings by their names, and whether each came already.
+#[derive(Drop)]
+struct Draft { config: ServerConfig, seen: Vec<String>, mode: Option<DurabilityMode>, is_ha_confirmed: bool }
+
+fn text(value: &str) -> Result<String, ConfigError> {
+    if value.is_empty() || value.as_bytes().contains(&0) { return Err(ConfigError::Malformed); }
+    own(value).map_err(|_| ConfigError::Allocation)
+}
+
+/// A file in the directory of the certificates, and nowhere else.
+fn file(value: &str) -> Result<String, ConfigError> {
+    if value.as_bytes().contains(&b'/') || value == "." || value == ".." { return Err(ConfigError::Malformed); }
+    text(value)
+}
+
+fn number(value: &str) -> Result<u64, ConfigError> { read_number(value).ok_or(ConfigError::Malformed) }
+fn small(value: &str) -> Result<u32, ConfigError> { u32::try_from(number(value)?).map_err(|_| ConfigError::Malformed) }
+fn flag(value: &str) -> Result<bool, ConfigError> { match value { "true" => Ok(true), "false" => Ok(false), _ => Err(ConfigError::Malformed) } }
+
+impl Draft {
+    fn new() -> Result<Draft, ConfigError> {
+        let mut store = StoreConfig::new(DurabilityMode::DurableFrameLog);
+        store.page_items = 64;
+        let default = |name: &str| own(name).map_err(|_| ConfigError::Allocation);
+        Ok(Draft {
+            config: ServerConfig {
+                listen: String::new(), data_dir: String::new(), cert_dir: String::new(), certificate: default("server.pem")?, key: default("server.key")?,
+                clients: default("clients.pem")?, auth: default("auth.json")?, is_mtls_required: false, store, compact: CompactConfig::new(), workers: 2,
+                compact_every_ms: 60_000, cache_bytes: 256 << 20, max_clock_step_ms: 60_000, max_clock_drift_ms: 10_000,
+            },
+            seen: Vec::new(), mode: None, is_ha_confirmed: false,
+        })
+    }
+
+    fn set(&mut self, name: &str, value: &str) -> Result<(), ConfigError> {
+        for seen in &self.seen { if seen.as_str() == name { return Err(ConfigError::Repeated); } }
+        let config = &mut self.config;
+        match name {
+            "listen" => config.listen = text(value)?,
+            "data-dir" => config.data_dir = text(value)?,
+            "cert-dir" => config.cert_dir = text(value)?,
+            "certificate" => config.certificate = file(value)?,
+            "key" => config.key = file(value)?,
+            "client-authority" => config.clients = file(value)?,
+            "auth" => config.auth = file(value)?,
+            "require-client-certificate" => config.is_mtls_required = flag(value)?,
+            "durability" => self.mode = Some(match value {
+                "frame-log" => DurabilityMode::DurableFrameLog,
+                "ha-micro-block" => DurabilityMode::HaMicroBlockOnly { ha_confirmed: false },
+                _ => return Err(ConfigError::Malformed),
+            }),
+            "ha-confirmed" => self.is_ha_confirmed = flag(value)?,
+            "hot-ms" => { config.store.window_ms = number(value)?; config.compact.hot_ms = config.store.window_ms; }
+            "raw-ms" => config.compact.raw_ms = number(value)?,
+            "minute-ms" => config.compact.minute_ms = number(value)?,
+            "hour-ms" => config.compact.hour_ms = number(value)?,
+            "flush-ms" => config.store.flush_ms = number(value)?,
+            "ring-bytes" => config.store.max_ring_bytes = number(value)?,
+            "max-series" => config.store.max_series = small(value)?,
+            "max-series-per-scope" => config.store.max_series_per_scope = small(value)?,
+            "max-children-per-prefix" => config.store.max_children_per_prefix = small(value)?,
+            "max-points-per-series" => config.store.max_points_per_series = small(value)?,
+            "max-events-per-scope" => config.store.max_events_per_scope = small(value)?,
+            "max-emitters" => config.store.max_emitters = small(value)?,
+            "workers" => config.workers = small(value)?,
+            "compact-every-ms" => config.compact_every_ms = number(value)?,
+            "cache-bytes" => config.cache_bytes = number(value)?,
+            "max-clock-step-ms" => config.max_clock_step_ms = number(value)?,
+            "max-clock-drift-ms" => config.max_clock_drift_ms = number(value)?,
+            "tier3-endpoint" | "tier3-bucket" => return Err(ConfigError::UnsupportedTier3),
+            _ => return Err(ConfigError::Unknown),
+        }
+        self.seen.try_push(own(name).map_err(|_| ConfigError::Allocation)?).map_err(|_| ConfigError::Allocation)
+    }
+
+    fn finish(self) -> Result<ServerConfig, ConfigError> {
+        let Draft { mut config, mode, is_ha_confirmed, .. } = self;
+        config.store.mode = match mode {
+            None => return Err(ConfigError::MissingDurability),
+            Some(DurabilityMode::DurableFrameLog) => DurabilityMode::DurableFrameLog,
+            Some(DurabilityMode::HaMicroBlockOnly { .. }) => if is_ha_confirmed { DurabilityMode::HaMicroBlockOnly { ha_confirmed: true } } else { return Err(ConfigError::UnconfirmedHa); },
+        };
+        config.check()?;
+        Ok(config)
+    }
+}
+
+impl ServerConfig {
+    /// Reads all settings, each a name and a value.
+    pub fn read(settings: &[(String, String)]) -> Result<ServerConfig, ConfigError> {
+        let mut draft = Draft::new()?;
+        for (name, value) in settings { draft.set(name.as_str(), value.as_str())?; }
+        draft.finish()
+    }
+
+    /// `read` does this, and `Engine::new` does it again for one that was put together by hand.
+    pub fn check(&self) -> Result<(), ConfigError> {
+        if self.listen.is_empty() { return Err(ConfigError::MissingListen); }
+        if split_listen(self.listen.as_str()).is_none() { return Err(ConfigError::Malformed); }
+        if self.data_dir.is_empty() { return Err(ConfigError::MissingDataDirectory); }
+        if self.cert_dir.is_empty() { return Err(ConfigError::MissingCertificateDirectory); }
+        if matches!(self.store.mode, DurabilityMode::HaMicroBlockOnly { ha_confirmed: false }) { return Err(ConfigError::UnconfirmedHa); }
+        let tiers = &self.compact;
+        if tiers.hot_ms != self.store.window_ms || tiers.hot_ms == 0 || tiers.hot_ms >= tiers.raw_ms || tiers.raw_ms >= tiers.minute_ms || tiers.minute_ms >= tiers.hour_ms {
+            return Err(ConfigError::InvalidRetention);
+        }
+        if self.store.flush_ms == 0 || self.store.flush_ms >= self.store.window_ms { return Err(ConfigError::FlushNotBelowHotWindow); }
+        let limits: Result<Limits, StoreError> = self.store.limits();
+        if limits.is_err() { return Err(ConfigError::InvalidLimits); }
+        if self.workers == 0 || self.workers > 64 || self.compact_every_ms == 0 || self.cache_bytes == 0 { return Err(ConfigError::InvalidLimits); }
+        // A step that is no jump must not throw samples out of the window before they are stored.
+        if self.max_clock_step_ms == 0 || self.max_clock_step_ms >= self.store.window_ms.saturating_sub(self.store.flush_ms) || self.max_clock_drift_ms == 0
+            || self.max_clock_drift_ms > self.max_clock_step_ms { return Err(ConfigError::InvalidLimits); }
+        Ok(())
+    }
+}
+
+/// The host and the port. An IPv6 address is in brackets, which aren't part of it.
+pub fn split_listen(listen: &str) -> Option<(&str, u16)> {
+    let (host, port) = listen.rsplit_once(':')?;
+    let host = match host.strip_prefix('[') { Some(rest) => rest.strip_suffix(']')?, None => if host.as_bytes().contains(&b':') { return None; } else { host } };
+    if host.is_empty() { return None; }
+    Some((host, u16::try_from(read_number(port)?).ok()?))
+}
+
+/// What a start says of a setting that it refuses.
+pub fn explain(error: ConfigError) -> &'static str {
+    match error {
+        ConfigError::Unknown => "a setting isn't known",
+        ConfigError::Repeated => "a setting comes twice",
+        ConfigError::Malformed => "a setting has no such value",
+        ConfigError::MissingDurability => "durability has to be frame-log or ha-micro-block",
+        ConfigError::UnconfirmedHa => "ha-micro-block loses samples in a crash unless another collector takes the same ones: say ha-confirmed true",
+        ConfigError::MissingListen => "listen is missing",
+        ConfigError::MissingDataDirectory => "data-dir is missing",
+        ConfigError::MissingCertificateDirectory => "cert-dir is missing",
+        ConfigError::InvalidRetention => "retention has to grow: hot-ms < raw-ms < minute-ms < hour-ms",
+        ConfigError::FlushNotBelowHotWindow => "flush-ms has to be less than hot-ms",
+        ConfigError::InvalidLimits => "the limits contradict each other",
+        ConfigError::UnsupportedTier3 => "this server has no transport for object storage",
+        ConfigError::DegenerateSeed => "the random source gave only zeros",
+        ConfigError::Allocation => "out of memory",
+    }
+}
+
+pub(crate) fn of_query(error: QueryError) -> ConfigError { if error == QueryError::Allocation { ConfigError::Allocation } else { ConfigError::Malformed } }

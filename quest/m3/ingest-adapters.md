@@ -26,10 +26,6 @@ Non-goals: writing the pure Rattle parsers (`/rattle/metrics_prom/README.md`, `/
 
 - [ingest: vmagent can't send Remote Write 2.0, so the planned interop test can't pass](https://github.com/moq-dev/metrics/issues/75)
 
-## Required
-
-- [Assemble native x86-64 Linux Rattle server binary and HTTP/JSON API](/quest/m3/native-server-and-http.md) - hosts the PRW2, text import, and OTLP/HTTP endpoints
-
 ## Related
 
 - [Companion Prometheus scraper and shipper (moq-metrics-agent)](/quest/m3/metrics-agent-scraper.md) - shares `metrics_prom`'s OpenMetrics parser

@@ -1,0 +1,1423 @@
+#[path = "common/alloc.rs"]
+mod alloc;
+#[path = "common/fuzz.rs"]
+mod fuzz;
+
+use fuzz::{Parity, Rng, cases, mutate, mutate_text};
+use metrics_server_core::{self as core, Gate, Refusal, Server};
+use metrics_wire as wire;
+use std::collections::BTreeMap;
+
+const NOW: u64 = 1_700_000_000_000;
+const SECOND: u64 = 1000;
+
+const SETTINGS: &str = "listen 127.0.0.1:4443\ndata-dir data\ncert-dir certs\ndurability frame-log\nring-bytes 8388608\nmax-series 64\nmax-series-per-scope 32\nmax-children-per-prefix 16\nmax-points-per-series 1100\nmax-events-per-scope 1100\nmax-emitters 4";
+
+/// The SHA-256 of `root`, `read`, `write` and `gone`.
+const AUTH: &str = r#"{"credentials":[
+{"name":"operator","token_sha256":"4813494d137e1631bba301d5acab6e7bb7aa74ce1185d456565ef51d737677b2","role":"system","subscribe":true,"push":true},
+{"token_sha256":"3316348dbadfb7b11c7c2ea235949419e23f9fa898ad2c198f999617912a9925","role":"tenant","scope":"a","subscribe":true,"push":false},
+{"token_sha256":"10fd874b68dad080ed706762c8e163dabb20514bddae38fb159c56f714a3b143","role":"tenant","scope":"a","subscribe":false,"push":true},
+{"token_sha256":"283bb9deef02e6843abfb538efa1eca70801bd8a701c3f98191e123496339247","role":"relay","subscribe":true,"push":true}],
+"revoked":["283bb9deef02e6843abfb538efa1eca70801bd8a701c3f98191e123496339247"]}"#;
+
+fn server(settings: &str) -> Server {
+    Server::new(settings, AUTH, NOW, 0).unwrap()
+}
+
+/// JSON as another reader sees it.
+#[derive(Clone, Debug, PartialEq)]
+enum Json {
+    Null,
+    Bool(bool),
+    Number(f64),
+    Text(String),
+    Array(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+impl Json {
+    fn parse(text: &str) -> Self {
+        let mut rest = text;
+        let value = Self::value(&mut rest);
+        assert_eq!(rest, "", "{text}");
+        value
+    }
+
+    fn value(rest: &mut &str) -> Self {
+        for (word, value) in [
+            ("null", Self::Null),
+            ("true", Self::Bool(true)),
+            ("false", Self::Bool(false)),
+        ] {
+            if let Some(after) = rest.strip_prefix(word) {
+                *rest = after;
+                return value;
+            }
+        }
+        match rest.as_bytes()[0] {
+            b'"' => Self::Text(Self::text(rest)),
+            b'[' => {
+                let mut items = vec![];
+                *rest = &rest[1..];
+                while !rest.starts_with(']') {
+                    items.push(Self::value(rest));
+                    *rest = rest.strip_prefix(',').unwrap_or(rest);
+                }
+                *rest = &rest[1..];
+                Self::Array(items)
+            }
+            b'{' => {
+                let mut items = vec![];
+                *rest = &rest[1..];
+                while !rest.starts_with('}') {
+                    let key = Self::text(rest);
+                    *rest = rest.strip_prefix(':').unwrap();
+                    items.push((key, Self::value(rest)));
+                    *rest = rest.strip_prefix(',').unwrap_or(rest);
+                }
+                *rest = &rest[1..];
+                Self::Object(items)
+            }
+            _ => {
+                let end = rest
+                    .find(|ch: char| !ch.is_ascii_digit() && !"+-.eE".contains(ch))
+                    .unwrap_or(rest.len());
+                let (number, after) = rest.split_at(end);
+                *rest = after;
+                Self::Number(number.parse().unwrap())
+            }
+        }
+    }
+
+    fn text(rest: &mut &str) -> String {
+        let mut out = String::new();
+        let mut chars = rest.strip_prefix('"').unwrap().chars();
+        loop {
+            match chars.next().unwrap() {
+                '"' => break,
+                '\\' => out.push(match chars.next().unwrap() {
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    'u' => {
+                        let code: String = chars.by_ref().take(4).collect();
+                        char::from_u32(u32::from_str_radix(&code, 16).unwrap()).unwrap()
+                    }
+                    other => other,
+                }),
+                other => out.push(other),
+            }
+        }
+        *rest = chars.as_str();
+        out
+    }
+
+    fn get(&self, key: &str) -> &Json {
+        let Self::Object(items) = self else {
+            panic!("{key} of {self:?}")
+        };
+        &items
+            .iter()
+            .find(|item| item.0 == key)
+            .unwrap_or_else(|| panic!("no {key} in {self:?}"))
+            .1
+    }
+    fn items(&self) -> &[Json] {
+        let Self::Array(items) = self else {
+            panic!("{self:?}")
+        };
+        items
+    }
+    fn number(&self) -> f64 {
+        let Self::Number(value) = self else {
+            panic!("{self:?}")
+        };
+        *value
+    }
+    fn str(&self) -> &str {
+        let Self::Text(text) = self else {
+            panic!("{self:?}")
+        };
+        text
+    }
+}
+
+fn request(method: &str, path: &str, token: &str, body: &str) -> Vec<u8> {
+    let token = if token.is_empty() {
+        String::new()
+    } else {
+        format!("authorization: Bearer {token}\r\n")
+    };
+    format!(
+        "{method} {path} HTTP/1.1\r\nhost: x\r\n{token}content-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+fn asked(query: &str, start_ms: u64, end_ms: Option<u64>) -> String {
+    let end = end_ms.map_or(String::new(), |end| format!(",\"end_ms\":{end}"));
+    format!("{{\"query\":\"{query}\",\"start_ms\":{start_ms}{end}}}")
+}
+
+/// The status and the body of a response, after a look at its head.
+fn read(response: &[u8]) -> (u16, String) {
+    let text = std::str::from_utf8(response).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    assert!(
+        head.contains(&format!("\r\ncontent-length: {}", body.len())),
+        "{head}"
+    );
+    (
+        head.strip_prefix("HTTP/1.1 ").unwrap()[..3]
+            .parse()
+            .unwrap(),
+        body.to_owned(),
+    )
+}
+
+fn send(server: &mut Server, method: &str, path: &str, token: &str, body: &str) -> (u16, String) {
+    let bytes = request(method, path, token, body);
+    read(&server.respond(&bytes).unwrap().unwrap())
+}
+
+fn ask(server: &mut Server, query: &str, start_ms: u64, end_ms: Option<u64>) -> Json {
+    let (status, body) = send(
+        server,
+        "POST",
+        "/v1/query",
+        "root",
+        &asked(query, start_ms, end_ms),
+    );
+    assert_eq!(status, 200, "{query}: {body}");
+    assert_eq!(server.reader_count(), 0);
+    Json::parse(&body)
+}
+
+struct Frame(wire::Batch);
+
+impl Frame {
+    fn new(batch_id: u64) -> Self {
+        Self(wire::Batch::new(wire::RunId::new(1).unwrap(), batch_id))
+    }
+
+    fn put(
+        &mut self,
+        ts_ms: u64,
+        scope: &str,
+        name: &str,
+        region: &str,
+        kind: wire::SeriesKind,
+        start_ms: Option<u64>,
+        value: wire::SampleValue,
+    ) {
+        let mut labels = wire::Labels::empty();
+        if !region.is_empty() {
+            labels.insert("region", region).unwrap();
+        }
+        let sample =
+            wire::MetricSample::new_typed(ts_ms, scope, name, labels, kind, start_ms, value);
+        self.0.push_sample(sample.unwrap()).unwrap();
+    }
+
+    fn delta(&mut self, ts_ms: u64, scope: &str, name: &str, region: &str, value: u64) {
+        self.put(
+            ts_ms,
+            scope,
+            name,
+            region,
+            wire::SeriesKind::DeltaCounterInt { window_ms: 1000 },
+            None,
+            wire::SampleValue::Counter(wire::CounterValue::Integer(value)),
+        );
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        self.0.encode().unwrap()
+    }
+}
+
+/// One series as the test remembers it.
+#[derive(Clone)]
+struct Line {
+    scope: &'static str,
+    region: &'static str,
+    is_gauge: bool,
+    start_ms: u64,
+    total: u64,
+    /// The increase or the value of each sample.
+    points: Vec<(u64, f64)>,
+}
+
+/// What a row should have at a time, by the rules of `metrics_live`, from a plain list of all samples.
+fn expected(
+    lines: &[Line],
+    by_region: bool,
+    is_gauge: bool,
+    measure: &str,
+    window: u64,
+    stale: u64,
+    combine: &str,
+    at: u64,
+) -> BTreeMap<String, Option<f64>> {
+    let mut groups: BTreeMap<String, Vec<Option<f64>>> = BTreeMap::new();
+    for line in lines.iter().filter(|line| line.is_gauge == is_gauge) {
+        let seen: Vec<_> = line.points.iter().filter(|point| point.0 <= at).collect();
+        let Some(last) = seen.last() else { continue };
+        if last.0 + stale <= at {
+            continue;
+        }
+        let inside: Vec<f64> = seen
+            .iter()
+            .filter(|point| point.0 + window > at)
+            .map(|point| point.1)
+            .collect();
+        let value = match measure {
+            "raw" => Some(last.1),
+            // Without a gauge in the window it counts, and has no value.
+            "delta" => inside.first().map(|first| last.1 - first),
+            _ => Some(inside.iter().sum()),
+        };
+        let name = if by_region { line.region } else { "" };
+        groups.entry(name.to_owned()).or_default().push(value);
+    }
+    let scale = |value: f64| {
+        if measure == "rate" {
+            value * 1000.0 / window as f64
+        } else {
+            value
+        }
+    };
+    groups
+        .into_iter()
+        .map(|(name, values)| {
+            let numbers = values.iter().flatten().copied();
+            let value = match combine {
+                "sum" => Some(scale(numbers.sum())),
+                "avg" => Some(scale(numbers.sum()) / values.len() as f64),
+                "min" => numbers.reduce(f64::min).map(scale),
+                "max" => numbers.reduce(f64::max).map(scale),
+                _ => Some(values.len() as f64),
+            };
+            (name, value)
+        })
+        .collect()
+}
+
+/// The rows of an answer at each of its times, by the region.
+fn rows(answer: &Json) -> BTreeMap<u64, BTreeMap<String, Option<f64>>> {
+    let mut all: BTreeMap<u64, BTreeMap<String, Option<f64>>> = BTreeMap::new();
+    for series in answer.get("series").items() {
+        let region = match series.get("labels") {
+            Json::Object(labels) if labels.is_empty() => String::new(),
+            labels => match labels.get("region") {
+                Json::Null => String::new(),
+                region => region.str().to_owned(),
+            },
+        };
+        for point in series.get("points").items() {
+            let at = point.items()[0].number();
+            let value = match &point.items()[1] {
+                Json::Null => None,
+                value => Some(value.number()),
+            };
+            let old = all
+                .entry(at as u64)
+                .or_default()
+                .insert(region.clone(), value);
+            assert_eq!(old, None, "{region:?} has two rows at {at}");
+        }
+    }
+    all
+}
+
+/// Random series over blocks and the ring, each question against a plain list of the samples.
+#[test]
+fn every_answer_is_that_of_a_plain_list() {
+    cases("answers", 40, |rng| {
+        let mut server = server(SETTINGS);
+        let scopes = ["a", "a/x", "a/x/y", "a/z"];
+        // A peer may call a region what an overflow was once called.
+        let regions = ["", "eu", "us", "__other__"];
+        let mut lines: Vec<Line> = (0..2 + rng.below(8))
+            .map(|at| Line {
+                scope: scopes[at as usize % 4],
+                region: regions[at as usize / 4 % 4],
+                is_gauge: rng.one_in(2),
+                start_ms: 0,
+                total: 0,
+                points: vec![],
+            })
+            .collect();
+        let ticks = 20 + rng.below(30);
+        for tick in 0..ticks {
+            let now = NOW + tick * SECOND;
+            assert_eq!(server.observe(now, tick * SECOND), Gate::Open);
+            let mut frame = Frame::new(tick + 1);
+            let mut count = 0;
+            for line in &mut lines {
+                if rng.one_in(3) {
+                    continue;
+                }
+                let ts = now - rng.below(1000);
+                if line.points.last().is_some_and(|last| last.0 >= ts) {
+                    continue;
+                }
+                count += 1;
+                let eighths = rng.below(100);
+                if line.is_gauge {
+                    let value = eighths as f64 / 8.0 - 5.0;
+                    line.points.push((ts, value));
+                    frame.put(
+                        ts,
+                        line.scope,
+                        "load",
+                        line.region,
+                        wire::SeriesKind::GaugeFloat,
+                        None,
+                        wire::SampleValue::Gauge(wire::GaugeValue::Float(
+                            wire::Finite::new(value).unwrap(),
+                        )),
+                    );
+                } else {
+                    // One in ten starts over, and then all that it has is new.
+                    let is_new = line.points.is_empty() || rng.one_in(10);
+                    line.total = if is_new {
+                        eighths
+                    } else {
+                        line.total + eighths
+                    };
+                    line.points.push((ts, eighths as f64));
+                    line.start_ms = if is_new { ts - 1 } else { line.start_ms };
+                    frame.put(
+                        ts,
+                        line.scope,
+                        "hits",
+                        line.region,
+                        wire::SeriesKind::CumulativeCounterInt,
+                        Some(line.start_ms),
+                        wire::SampleValue::Counter(wire::CounterValue::Integer(line.total)),
+                    );
+                }
+            }
+            if count > 0 {
+                server.push(7, "", &frame.encode()).unwrap();
+            }
+            if rng.one_in(12) {
+                server.flush().unwrap();
+            }
+        }
+        for _ in 0..6 {
+            let is_gauge = rng.one_in(2);
+            let measure = *rng.pick(if is_gauge {
+                &["raw", "delta"]
+            } else {
+                &["rate", "increase"]
+            });
+            let combine = *rng.pick(&["sum", "avg", "min", "max", "count"]);
+            let (window, stale) = (1 + rng.below(12), 2 + rng.below(9));
+            let every = 1 + rng.below(3);
+            let by_region = rng.one_in(2);
+            let metric = if is_gauge { "load" } else { "hits" };
+            let calls = if measure == "raw" {
+                "raw".to_owned()
+            } else {
+                format!("{measure}({window}s)")
+            };
+            let by = if by_region { " by (region)" } else { "" };
+            let query = format!(
+                "metrics('a/**', '{metric}') | {calls} | {combine}{by} | every {every}s | stale {}s",
+                stale.max(every)
+            );
+            let start = NOW + rng.below(ticks * SECOND);
+            let end = start + 1 + rng.below(20 * SECOND);
+            let answer = ask(&mut server, &query, start, Some(end));
+            assert_eq!(answer.get("quality").get("exact"), &Json::Bool(true));
+            let kind = if is_gauge { "gauge" } else { "counter" };
+            for series in answer.get("series").items() {
+                assert_eq!(series.get("kind").str(), kind);
+                assert_eq!(series.get("scope").str(), "a");
+            }
+            let got = rows(&answer);
+            let step = every * SECOND;
+            let mut want = BTreeMap::new();
+            // The start is in the range, and the end isn't.
+            for at in (start.div_ceil(step) * step..end).step_by(step as usize) {
+                let row = expected(
+                    &lines,
+                    by_region,
+                    is_gauge,
+                    measure,
+                    window * SECOND,
+                    stale.max(every) * SECOND,
+                    combine,
+                    at,
+                );
+                if !row.is_empty() {
+                    want.insert(at, row);
+                }
+            }
+            assert_eq!(got, want, "{query} from {start} to {end}");
+        }
+    });
+}
+
+#[test]
+fn deterministic_cases() {
+    assert!(core::served_case(b""));
+}
+
+/// The best rows of each step are there, and nothing that one of them is below.
+#[test]
+fn the_highest_groups_are_those_of_each_step() {
+    let mut server = server(SETTINGS);
+    for tick in 0..10u64 {
+        server.observe(NOW + tick * SECOND, tick * SECOND);
+        let mut frame = Frame::new(tick + 1);
+        for (at, region) in ["eu", "us", "ap"].into_iter().enumerate() {
+            frame.delta(
+                NOW + tick * SECOND,
+                "a",
+                "hits",
+                region,
+                (at as u64 + tick) % 3 + 1,
+            );
+        }
+        server.push(1, "", &frame.encode()).unwrap();
+    }
+    let query = "metrics('a', 'hits') | increase(1s) | sum by (region) | topk(1, value)";
+    let answer = rows(&ask(&mut server, query, NOW, None));
+    assert_eq!(answer.len(), 9);
+    for (at, row) in answer {
+        let tick = (at - NOW) / SECOND;
+        let best = ["eu", "us", "ap"][((2 + 3 - tick % 3) % 3) as usize];
+        assert_eq!(
+            row,
+            BTreeMap::from([(best.to_owned(), Some(3.0))]),
+            "{tick}"
+        );
+    }
+}
+
+/// What was folded is no text, so a peer that sends the old marker as a label is still told from it.
+#[test]
+fn a_folded_group_is_never_one_that_a_peer_named() {
+    let few = SETTINGS.replace("max-series-per-scope 32", "max-series-per-scope 4");
+    let mut server = server(&few);
+    let mut frame = Frame::new(1);
+    frame.delta(NOW, "a", "hits", "__other__", 1);
+    for at in 0..40 {
+        frame.delta(NOW, "a", "hits", &format!("r{at}"), 1);
+    }
+    frame.delta(NOW, "b", "hits", "eu", 1);
+    server.push(1, "", &frame.encode()).unwrap();
+    let query = "metrics('a/**', 'hits') | increase(5s) | sum by (region)";
+    let answer = ask(&mut server, query, NOW, Some(NOW + 1));
+    let regions: Vec<_> = answer
+        .get("series")
+        .items()
+        .iter()
+        .map(|series| series.get("labels").get("region").clone())
+        .collect();
+    let folded = Json::Object(vec![("folded".to_owned(), Json::Bool(true))]);
+    assert_eq!(
+        regions.iter().filter(|region| **region == folded).count(),
+        1
+    );
+    assert!(regions.contains(&Json::Text("__other__".to_owned())));
+    let sum: f64 = rows_with_folded(&answer);
+    assert_eq!(sum, 41.0, "folding loses no sample");
+    let quality = answer.get("quality");
+    assert_eq!(quality.get("exact"), &Json::Bool(false));
+    assert_eq!(quality.get("scopes").items()[0].get("scope").str(), "a");
+
+    // The next tenant has nothing to do with it, and isn't told either.
+    let query = "metrics('b/**', 'hits') | increase(5s) | sum by (region)";
+    let answer = ask(&mut server, query, NOW, Some(NOW + 1));
+    assert_eq!(answer.get("quality").get("exact"), &Json::Bool(true));
+    assert_eq!(answer.get("quality").get("scopes").items(), []);
+}
+
+fn rows_with_folded(answer: &Json) -> f64 {
+    let series = answer.get("series").items().iter();
+    series
+        .flat_map(|series| series.get("points").items())
+        .map(|point| point.items()[1].number())
+        .sum()
+}
+
+/// Beyond the last limit samples are lost, and no answer that lacks them calls itself exact, stored or not.
+#[test]
+fn shed_samples_are_told_at_the_scope_that_lost_them() {
+    let few = SETTINGS
+        .replace("max-series 64", "max-series 8")
+        .replace("max-series-per-scope 32", "max-series-per-scope 8");
+    for is_stored in [false, true] {
+        let mut server = server(&few);
+        for batch in 0..4 {
+            let mut frame = Frame::new(batch + 1);
+            for at in 0..16 {
+                frame.delta(NOW, "a/web", &format!("hits_{}", batch * 16 + at), "", 1);
+            }
+            server.push(1, "", &frame.encode()).unwrap();
+        }
+        if is_stored {
+            server.flush().unwrap();
+        }
+        let query = "metrics('a/**', 'hits_0') | increase(5s) | sum";
+        let answer = ask(&mut server, query, NOW, Some(NOW + 1));
+        let quality = answer.get("quality");
+        assert_eq!(quality.get("exact"), &Json::Bool(false), "{answer:?}");
+        assert!(
+            quality
+                .get("flags")
+                .items()
+                .contains(&Json::Text("cardinality_shed".to_owned())),
+            "{answer:?}"
+        );
+        for scope in quality.get("scopes").items() {
+            assert!(scope.get("scope").str().starts_with('a'), "{answer:?}");
+        }
+        let (_, health) = send(&mut server, "GET", "/health", "root", "");
+        assert!(Json::parse(&health).get("cardinality_dropped").number() > 0.0);
+    }
+}
+
+/// The ring has no prefix of such a tenant that could be marked, so what they lost is noted above their scope.
+#[test]
+fn a_tenant_without_any_room_is_never_told_that_an_answer_is_exact() {
+    let few = SETTINGS.replace("max-children-per-prefix 16", "max-children-per-prefix 2");
+    assert_ne!(few, SETTINGS);
+    for is_stored in [false, true] {
+        let mut server = server(&few);
+        for (at, tenant) in ["a", "b", "c", "d"].into_iter().enumerate() {
+            let mut frame = Frame::new(at as u64 + 1);
+            frame.delta(NOW, &format!("{tenant}/web"), "hits", "", 1);
+            server.push(1, "", &frame.encode()).unwrap();
+        }
+        if is_stored {
+            server.flush().unwrap();
+        }
+        for tenant in ["c", "d"] {
+            let query = format!("metrics('{tenant}/**', 'hits') | increase(5s) | sum");
+            let answer = ask(&mut server, &query, NOW, Some(NOW + 1));
+            let quality = answer.get("quality");
+            assert_eq!(quality.get("exact"), &Json::Bool(false), "{answer:?}");
+            assert!(!quality.get("flags").items().is_empty(), "{answer:?}");
+        }
+    }
+}
+
+#[test]
+fn events_have_all_that_they_came_with() {
+    let mut server = server(SETTINGS);
+    let mut frame = Frame::new(1);
+    let mut event = wire::Event::new(3, NOW, "a/web", "deploy", wire::Labels::empty()).unwrap();
+    event.push_field("by", "\"</script>\\é").unwrap();
+    frame.0.push_event(event).unwrap();
+    server.push(u64::MAX - 1, "", &frame.encode()).unwrap();
+    let answer = ask(&mut server, "events('a/**', 'deploy')", NOW, Some(NOW + 1));
+    let [event] = answer.get("events").items() else {
+        panic!("{answer:?}")
+    };
+    assert_eq!(event.get("scope").str(), "a/web");
+    assert_eq!(event.get("emitter_id").str(), (u64::MAX - 1).to_string());
+    assert_eq!(event.get("fields").get("by").str(), "\"</script>\\é");
+    let none = ask(
+        &mut server,
+        "events('a/**', 'deploy')",
+        NOW + 1,
+        Some(NOW + 2),
+    );
+    assert_eq!(none.get("events").items(), []);
+    let count = ask(
+        &mut server,
+        "events('a/**') | count | every 1s",
+        NOW,
+        Some(NOW + 1),
+    );
+    assert_eq!(rows(&count)[&NOW][""], Some(1.0));
+}
+
+/// Who may do what, by route and credential.
+#[test]
+fn each_route_takes_only_who_may_have_it() {
+    let mut server = server(SETTINGS);
+    let own = asked(
+        "metrics('a/**', 'hits') | increase(1s) | sum",
+        NOW - 1,
+        None,
+    );
+    let other = asked(
+        "metrics('b/**', 'hits') | increase(1s) | sum",
+        NOW - 1,
+        None,
+    );
+    let all = asked("metrics('**', 'hits') | increase(1s) | sum", NOW - 1, None);
+    let query = "/v1/query";
+    let write = "/api/v1/write";
+    for (method, path, token, body, want) in [
+        ("GET", "/health", "", "", 401),
+        ("GET", "/health", "nobody", "", 401),
+        ("GET", "/health", "read", "", 403),
+        ("GET", "/health", "write", "", 403),
+        ("GET", "/health", "gone", "", 403),
+        ("GET", "/health", "root", "", 200),
+        ("POST", "/health", "root", "", 405),
+        ("POST", query, "", &own, 401),
+        ("POST", query, "nobody", &own, 401),
+        ("POST", query, "read", &own, 200),
+        ("POST", query, "read", &other, 403),
+        ("POST", query, "write", &own, 403),
+        ("POST", query, "gone", &own, 403),
+        ("POST", query, "root", &other, 200),
+        ("GET", query, "root", "", 405),
+        ("POST", write, "", "x", 401),
+        ("POST", write, "read", "x", 403),
+        ("POST", write, "gone", "x", 403),
+        ("POST", write, "write", "x", 501),
+        ("POST", "/api/v1/import/prometheus", "read", "x", 403),
+        ("POST", "/v1/metrics", "read", "x", 403),
+        ("GET", "/", "", "", 401),
+        ("GET", "/", "read", "", 404),
+    ] {
+        let (status, body) = send(&mut server, method, path, token, body);
+        assert_eq!(status, want, "{method} {path} {token}: {body}");
+        Json::parse(&body);
+    }
+    // All of a tenant isn't all there is.
+    let (status, _) = send(&mut server, "POST", query, "read", &all);
+    assert_ne!(status, 200);
+}
+
+fn many_names(count: usize) -> String {
+    let names: Vec<_> = (0..count).map(|at| format!("\"n{at}\":1")).collect();
+    names.join(",")
+}
+
+/// The range has its start and not its end, and an answer says where the same plan is live.
+#[test]
+fn a_question_has_a_range_and_a_track() {
+    let mut server = server(SETTINGS);
+    let mut frame = Frame::new(1);
+    for at in 0..3 {
+        frame.delta(NOW + at, "a", "hits", "", 1 << at);
+    }
+    server.push(1, "", &frame.encode()).unwrap();
+    server.observe(NOW + SECOND, SECOND);
+    let query = "metrics('a', 'hits') | increase(1s) | sum | every 100ms";
+    let answer = ask(&mut server, query, NOW, Some(NOW + 200));
+    let got = rows(&answer);
+    assert_eq!(got[&NOW][""], Some(1.0));
+    assert_eq!(got[&(NOW + 100)][""], Some(7.0));
+    assert_eq!(got.len(), 2);
+    let track = answer.get("track").str();
+    let name = track.strip_prefix("a/.metrics/q/").unwrap();
+    assert!(
+        name.bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+    );
+    // Spaces don't make another plan.
+    let same = ask(
+        &mut server,
+        "metrics( 'a' ,'hits')|increase(1000ms)|sum|every 100ms",
+        NOW,
+        None,
+    );
+    assert_eq!(same.get("track"), answer.get("track"));
+    assert_eq!(same.get("end_ms").number(), (NOW + SECOND) as f64);
+
+    let good = asked(query, NOW, Some(NOW + 1));
+    for (body, want) in [
+        (good.clone(), 200),
+        (asked(query, NOW, Some(NOW)), 400),
+        (asked(query, NOW + 1, Some(NOW)), 400),
+        (asked(query, NOW + SECOND, None), 400),
+        (asked("nonsense", NOW, None), 400),
+        (asked("metrics('a', 'hits') | sum", NOW, None), 422),
+        (asked("metrics('a', 'hits') | raw | sum", NOW, None), 422),
+        (asked(query, 0, None), 422),
+        (good.replace("\"start_ms\"", "\"start\""), 400),
+        (
+            good.replace("\"start_ms\"", "\"end_ms\":5,\"start_ms\""),
+            400,
+        ),
+        (good.replace("{\"query\"", "{\"step\":1,\"query\""), 400),
+        (good.replace(&NOW.to_string(), "-1"), 400),
+        (good.replace(&NOW.to_string(), "1e3"), 400),
+        (good.replace(&NOW.to_string(), "\"5\""), 400),
+        (format!("{good} x"), 400),
+        (format!("{{{}}}", many_names(16)), 400),
+        (format!("{{{}}}", many_names(17)), 422),
+        ("[]".to_owned(), 400),
+        ("{}".to_owned(), 400),
+        (String::new(), 400),
+    ] {
+        let (status, answer) = send(&mut server, "POST", "/v1/query", "root", &body);
+        assert_eq!(status, want, "{body}: {answer}");
+        assert_eq!(server.reader_count(), 0);
+    }
+}
+
+const MINUTE: u64 = 60 * SECOND;
+const HOUR: u64 = 60 * MINUTE;
+
+/// Goes on to a time with no step that is a jump.
+fn wait(server: &mut Server, seen: &mut u64, until: u64) {
+    while *seen < until {
+        *seen = until.min(*seen + MINUTE);
+        server.observe(*seen, *seen - NOW);
+    }
+}
+
+/// Once the raw samples are gone, steps of whole minutes and hours read the rollups of those, and have what they said.
+#[test]
+fn history_past_the_raw_samples_is_read_from_rollups() {
+    // What is at the very step is in the bucket that begins there, and so it is in the next step.
+    for offset in [0, 1, MINUTE - 1] {
+        rolled_up_history(offset);
+    }
+}
+
+fn rolled_up_history(offset: u64) {
+    let settings = format!("{SETTINGS}\nraw-ms 7200000");
+    let mut server = server(&settings);
+    // The first full hour after the start, and what each minute of the three after it adds.
+    let first = NOW.div_ceil(HOUR) * HOUR;
+    let added = |minute: u64| minute % 7 + 1;
+    let mut seen = NOW;
+    for minute in 0..180 {
+        let ts = first + minute * MINUTE + offset;
+        wait(&mut server, &mut seen, ts);
+        let mut frame = Frame::new(minute + 1);
+        frame.delta(ts, "a", "hits", "eu", added(minute));
+        let level = wire::SampleValue::Gauge(wire::GaugeValue::Integer(minute as i64));
+        frame.put(
+            ts,
+            "a",
+            "load",
+            "eu",
+            wire::SeriesKind::GaugeInt,
+            None,
+            level,
+        );
+        for at in 0..added(minute) {
+            let seq = minute * 7 + at;
+            let event = wire::Event::new(seq, ts, "a", "deploy", wire::Labels::empty());
+            frame.0.push_event(event.unwrap()).unwrap();
+        }
+        server.push(1, "", &frame.encode()).unwrap();
+        server.flush().unwrap();
+    }
+    let questions = |every: &str| {
+        [
+            format!("metrics('a/**', 'hits') | increase({every}) | sum | every {every}"),
+            format!("events('a/**') | count | every {every}"),
+            format!("metrics('a/**', 'load') | raw | sum | every {every}"),
+        ]
+    };
+    let (start, end) = (first + HOUR, first + 3 * HOUR);
+    let check = |server: &mut Server, every: &str, width: u64, resolution: f64| {
+        let [hits, events, load] = questions(every);
+        let step = width / MINUTE;
+        for query in [hits, events] {
+            let answer = ask(server, &query, start, Some(end));
+            assert_eq!(answer.get("resolution_ms").number(), resolution, "{query}");
+            assert_eq!(answer.get("quality").get("exact"), &Json::Bool(true));
+            let answer = rows(&answer);
+            assert_eq!(answer.len() as u64, 120 / step);
+            for (at, row) in &answer {
+                let minute = (at - first) / MINUTE;
+                let sum: u64 = (minute - step..minute).map(added).sum();
+                assert_eq!(row[""], Some(sum as f64), "{query} at {minute} + {offset}");
+            }
+        }
+        let answer = ask(server, &load, start, Some(end));
+        assert_eq!(answer.get("resolution_ms").number(), resolution, "{every}");
+        let answer = rows(&answer);
+        assert_eq!(answer.len() as u64, 120 / step);
+        for (at, row) in &answer {
+            let minute = (at - first) / MINUTE;
+            assert_eq!(row[""], Some((minute - 1) as f64), "{every} at {minute}");
+        }
+    };
+    check(&mut server, "1m", MINUTE, 1.0);
+    check(&mut server, "1h", HOUR, 1.0);
+
+    // Long after, no raw sample of these hours is left.
+    let blocks = server.block_count();
+    wait(&mut server, &mut seen, first + 8 * HOUR);
+    assert!(server.compact("a").unwrap() > 0);
+    assert!(server.block_count() < blocks);
+    check(&mut server, "1m", MINUTE, MINUTE as f64);
+    check(&mut server, "1h", HOUR, HOUR as f64);
+    // Steps that no rollup has are refused instead of answered with a part.
+    let query = "metrics('a/**', 'hits') | increase(1m) | sum | every 30s";
+    let (status, body) = send(
+        &mut server,
+        "POST",
+        "/v1/query",
+        "root",
+        &asked(query, start, Some(end)),
+    );
+    assert_eq!(
+        (status, body.contains("resolution_unavailable")),
+        (422, true),
+        "{body}"
+    );
+}
+
+/// Compaction only has a directory to go by, and learns from a block whose it is.
+#[test]
+fn every_tenant_is_rolled_up_and_expires() {
+    let long = "x".repeat(200);
+    for (tenant, has_samples) in [
+        ("quiet", false),
+        ("team\\/api", true),
+        ("team\\/quiet", false),
+        (long.as_str(), true),
+        (long.as_str(), false),
+    ] {
+        let mut server = server(&format!("{SETTINGS}\nraw-ms 7200000"));
+        let first = NOW.div_ceil(HOUR) * HOUR;
+        let mut seen = NOW;
+        let scope = format!("{tenant}/node1");
+        for minute in 0..60 {
+            let ts = first + minute * MINUTE;
+            wait(&mut server, &mut seen, ts);
+            let mut frame = Frame::new(minute + 1);
+            if has_samples {
+                frame.delta(ts, &scope, "hits", "", 1);
+            } else {
+                let event = wire::Event::new(minute, ts, &scope, "deploy", wire::Labels::empty());
+                frame.0.push_event(event.unwrap()).unwrap();
+            }
+            server.push(1, "", &frame.encode()).unwrap();
+            server.flush().unwrap();
+        }
+        assert_eq!(server.block_count(), 60);
+        wait(&mut server, &mut seen, first + 8 * HOUR);
+        assert!(server.compact(tenant).unwrap() > 0, "{scope}");
+        // The newest block of each tier stays, and few others do.
+        let left = server.block_count();
+        assert!(left < 12, "{left} blocks of {scope}");
+        let what = if has_samples {
+            "'hits') | increase(1m) | sum"
+        } else {
+            "'deploy') | count"
+        };
+        let signal = if has_samples { "metrics" } else { "events" };
+        let query = format!("{signal}('{tenant}/**', {what} | every 1m").replace('\\', "\\\\");
+        let answer = ask(
+            &mut server,
+            &query,
+            first + 10 * MINUTE,
+            Some(first + 50 * MINUTE),
+        );
+        assert_eq!(answer.get("resolution_ms").number(), MINUTE as f64);
+        let answer = rows(&answer);
+        assert_eq!(answer.len(), 40, "{scope}");
+        assert!(answer.values().all(|row| row[""] == Some(1.0)), "{scope}");
+    }
+}
+
+/// A host that slept goes on with the new time once all that it had is stored. One whose time was set doesn't.
+#[test]
+fn a_jump_of_the_clock_stops_everybody_until_all_is_stored() {
+    let body = asked(
+        "metrics('a', 'hits') | increase(1s) | sum",
+        NOW,
+        Some(NOW + SECOND),
+    );
+    let mut server = server(SETTINGS);
+    let mut frame = Frame::new(1);
+    frame.delta(NOW, "a", "hits", "", 5);
+    server.push(1, "", &frame.encode()).unwrap();
+    let mut next = Frame::new(2);
+    next.delta(NOW, "a", "hits", "", 6);
+    let hour = 3600 * SECOND;
+
+    // Only the time of day moved, forward or back.
+    for wall in [NOW + hour, NOW - hour] {
+        assert_eq!(server.observe(wall, 100), Gate::Unconfirmed);
+        assert_eq!(server.push(1, "", &next.encode()), Err(Refusal::ClockJump));
+        assert_eq!(server.resume(wall, 100), Err(Refusal::ClockJump));
+        assert_eq!(send(&mut server, "POST", "/v1/query", "root", &body).0, 503);
+        let (status, health) = send(&mut server, "GET", "/health", "root", "");
+        assert_eq!(status, 503);
+        assert_eq!(
+            Json::parse(&health).get("status").str(),
+            "clock_unconfirmed"
+        );
+        assert_eq!(server.block_count(), 0);
+    }
+    // Both clocks have the hour. The old samples would leave the window with it, so they are stored first.
+    assert_eq!(server.observe(NOW + hour, hour), Gate::Flushing);
+    assert_eq!(server.push(1, "", &next.encode()), Err(Refusal::ClockJump));
+    assert_eq!(server.resume(NOW + hour, hour), Err(Refusal::Backpressure));
+    assert_eq!(send(&mut server, "POST", "/v1/query", "root", &body).0, 503);
+    assert_eq!(server.flush(), Ok(true));
+    assert_eq!(server.push(1, "", &next.encode()), Err(Refusal::ClockJump));
+    assert_eq!(server.resume(NOW + hour, hour), Ok(()));
+    let (status, answer) = send(&mut server, "POST", "/v1/query", "root", &body);
+    assert_eq!(status, 200);
+    let answer = Json::parse(&answer);
+    assert_eq!(rows(&answer)[&NOW][""], Some(5.0));
+    assert_eq!(answer.get("quality").get("exact"), &Json::Bool(true));
+}
+
+/// Judges against a plain reading of the rule.
+#[test]
+fn only_time_that_both_clocks_have_is_believed() {
+    cases("clock", 2000, |rng| {
+        let (wall, boot) = (1_000_000 + rng.below(1000), rng.below(1_000_000));
+        let far = [
+            0, 1, 5000, 9_999, 10_000, 10_001, 59_999, 60_000, 60_001, 90_000,
+        ];
+        let passed = *rng.pick(&far);
+        let drift = *rng.pick(&far) as i64 * if rng.one_in(2) { 1 } else { -1 };
+        let now = (wall as i64 + passed as i64 + drift) as u64;
+        let want = if drift.abs() > 10_000 {
+            2
+        } else if passed > 60_000 || now > wall + 60_000 {
+            1
+        } else {
+            0
+        };
+        assert_eq!(core::clock_case(wall, boot, now, boot + passed), want);
+    });
+}
+
+/// The server's own state is a tenant like others, which only the operator may read.
+#[test]
+fn the_server_measures_itself() {
+    let mut server = server(SETTINGS);
+    let mut frame = Frame::new(1);
+    frame.delta(NOW, "a", "hits", "", 5);
+    server.push(1, "", &frame.encode()).unwrap();
+    for tick in 1..4 {
+        server.observe(NOW + tick * SECOND, tick * SECOND);
+        server.push_own().unwrap();
+    }
+    let query = "metrics('.self', 'server.samples') | increase(1m) | sum";
+    let answer = ask(&mut server, query, NOW + 2 * SECOND, None);
+    assert_eq!(rows(&answer)[&(NOW + 2 * SECOND)][""], Some(21.0));
+    let body = asked(query, NOW, None);
+    assert_eq!(send(&mut server, "POST", "/v1/query", "read", &body).0, 403);
+    // And nobody else writes there.
+    let mut fake = Frame::new(1);
+    fake.delta(NOW, ".self", "server.samples", "", 1);
+    assert_eq!(
+        server.push(1, "a", &fake.encode()),
+        Err(Refusal::Unauthorized)
+    );
+}
+
+/// A setting that stands in the way of a safe start, and what is said of it.
+#[test]
+fn a_start_refuses_what_makes_no_sense() {
+    assert_eq!(core::config_case(SETTINGS), None);
+    let change = |from: &str, to: &str| {
+        assert!(SETTINGS.contains(from));
+        core::config_case(&SETTINGS.replace(from, to))
+    };
+    let add = |line: &str| core::config_case(&format!("{SETTINGS}\n{line}"));
+    for (at, (got, want)) in [
+        (change("durability frame-log\n", ""), "durability"),
+        (change("frame-log", "none"), "no such value"),
+        (change("frame-log", "ha-micro-block"), "ha-confirmed"),
+        (
+            change("frame-log", "ha-micro-block\nha-confirmed false"),
+            "ha-confirmed",
+        ),
+        (change("listen 127.0.0.1:4443\n", ""), "listen is missing"),
+        (change("data-dir data\n", ""), "data-dir is missing"),
+        (change("cert-dir certs\n", ""), "cert-dir is missing"),
+        (change("127.0.0.1:4443", "127.0.0.1"), "no such value"),
+        (change("127.0.0.1:4443", "::1:4443"), "no such value"),
+        (change("127.0.0.1:4443", "127.0.0.1:65536"), "no such value"),
+        (change("max-series 64", "max-series 0"), "limits"),
+        (
+            change("max-series 64", "max-series 4294967296"),
+            "no such value",
+        ),
+        (change("max-series 64", "max-series 064"), "no such value"),
+        (change("max-series 64", "max-series -1"), "no such value"),
+        (add("listen 127.0.0.1:1"), "twice"),
+        (add("colour blue"), "isn't known"),
+        (add("hot-ms 900000\nflush-ms 900000"), "flush-ms"),
+        (add("hot-ms 900000\nflush-ms 900001"), "flush-ms"),
+        (add("flush-ms 0"), "flush-ms"),
+        (add("hot-ms 5000\nraw-ms 5000"), "retention"),
+        (add("raw-ms 9000000\nminute-ms 9000000"), "retention"),
+        (add("minute-ms 90000000\nhour-ms 80000000"), "retention"),
+        (add("workers 0"), "limits"),
+        (add("max-clock-step-ms 0"), "limits"),
+        (add("max-clock-drift-ms 90000"), "limits"),
+        (add("certificate ../key"), "no such value"),
+        (add("auth .."), "no such value"),
+        (add("tier3-endpoint https://x"), "object storage"),
+        (add("tier3-bucket x"), "object storage"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let got = got.unwrap_or_else(|| panic!("{at} is taken, not refused for {want}"));
+        assert!(got.contains(want), "{got}: {want}");
+    }
+    assert_eq!(
+        change("frame-log", "ha-micro-block\nha-confirmed true"),
+        None
+    );
+    assert_eq!(change("127.0.0.1:4443", "[::1]:4443"), None);
+    // The tables of the ring don't fit, which it only knows once it makes them.
+    let tiny = SETTINGS.replace("ring-bytes 8388608", "ring-bytes 1000");
+    let refused = Server::new(&tiny, AUTH, NOW, 0).err();
+    assert!(
+        refused.is_some_and(|said| said.contains("limits")),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn a_file_of_credentials_is_read_whole_or_not_at_all() {
+    const REVOKED: &str =
+        "\"revoked\":[\"283bb9deef02e6843abfb538efa1eca70801bd8a701c3f98191e123496339247\"]";
+    assert_eq!(core::auth_case(AUTH, "root"), Some(7));
+    assert_eq!(core::auth_case(AUTH, "read"), Some(1));
+    assert_eq!(core::auth_case(AUTH, "write"), Some(2));
+    assert_eq!(core::auth_case(AUTH, "gone"), Some(0));
+    assert_eq!(core::auth_case(AUTH, ""), Some(0));
+    for (from, to) in [
+        // A tenant without a scope would have all of them.
+        (",\"scope\":\"a\"", ""),
+        ("\"role\":\"tenant\"", "\"role\":\"admin\""),
+        ("\"push\":true", "\"push\":1"),
+        ("\"push\":true", "\"pusch\":true"),
+        ("\"role\":\"system\",", ""),
+        ("4813494d", "4813494"),
+        ("4813494d", "4813494x"),
+        (
+            "3316348dbadfb7b11c7c2ea235949419e23f9fa898ad2c198f999617912a9925",
+            "4813494d137e1631bba301d5acab6e7bb7aa74ce1185d456565ef51d737677b2",
+        ),
+        ("\"revoked\"", "\"forgotten\""),
+        // A list that isn't one would revoke nobody.
+        (REVOKED, "\"revoked\":\"283bb9de\""),
+        (REVOKED, "\"revoked\":null"),
+        (REVOKED, "\"revoked\":false"),
+        (REVOKED, "\"revoked\":0"),
+        (REVOKED, "\"revoked\":{}"),
+        ("]}", "]"),
+        ("]}", "]}}"),
+    ] {
+        assert!(AUTH.contains(from));
+        assert_eq!(
+            core::auth_case(&AUTH.replace(from, to), "root"),
+            None,
+            "{from} {to}"
+        );
+    }
+    assert_eq!(
+        core::auth_case(&AUTH.replace(REVOKED, "\"revoked\":[]"), "gone"),
+        Some(3)
+    );
+    for nobody in ["[]", "{}", "null", "\"x\"", "1"] {
+        let file = format!("{{\"credentials\":{nobody}}}");
+        assert_eq!(core::auth_case(&file, "root"), None, "{file}");
+    }
+    assert_eq!(core::auth_case("{}", "root"), None);
+}
+
+/// Requests that two readers could take for different ones are none.
+#[test]
+fn a_request_has_one_meaning() {
+    let good = "POST /v1/query HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer t\r\nContent-Length: 2\r\n\r\nab";
+    let case = |text: &str| core::http_case(text.as_bytes()).unwrap();
+    let len = good.len();
+    let taken = format!("POST \"/v1/query\" \"t\" 2 true {len}");
+    assert_eq!(case(good), taken);
+    // The next one waits, whatever it is.
+    assert_eq!(case(&format!("{good}GET")), taken);
+    for end in 0..len {
+        assert_eq!(case(&good[..end]), "more", "{end}");
+    }
+    for (from, to, want) in [
+        (
+            "Content-Length: 2",
+            "Content-Length: 2\r\nContent-Length: 2",
+            "400",
+        ),
+        ("Content-Length: 2", "Content-Length: +2", "400"),
+        ("Content-Length: 2", "Content-Length: 2, 2", "400"),
+        ("Content-Length: 2", "Content-Length : 2", "400"),
+        ("Content-Length: 2", "X: y", "411"),
+        ("Content-Length: 2", "Content-Length: 999999999", "413"),
+        (
+            "Content-Length: 2",
+            "Content-Length: 99999999999999999999",
+            "400",
+        ),
+        (
+            "Content-Length: 2",
+            "Content-Length: 2\r\nTransfer-Encoding: chunked",
+            "501",
+        ),
+        (
+            "Content-Length: 2",
+            "Content-Length: 2\r\n folded: 1",
+            "400",
+        ),
+        ("Content-Length: 2", "Content-Length: 2\r\nX: \x00", "400"),
+        ("Content-Length: 2", "Content-Length: 2\nX: y", "400"),
+        (
+            "Content-Length: 2",
+            "Content-Length: 2\r\nContent-Encoding: gzip",
+            "415",
+        ),
+        (
+            "Content-Length: 2",
+            "Content-Length: 2\r\nExpect: 100-continue",
+            "417",
+        ),
+        ("Content-Length: 2", "Content-Length: 2\r\nHost: y", "400"),
+        (
+            "Content-Length: 2",
+            "Content-Length: 2\r\nAuthorization: Bearer u",
+            "400",
+        ),
+        ("Host: x\r\n", "", "400"),
+        ("Bearer t", "Basic t", "401"),
+        ("Bearer t", "Bearer", "401"),
+        ("HTTP/1.1", "HTTP/1.0", "505"),
+        ("HTTP/1.1", "HTTP/1.1 x", "400"),
+        ("POST", "PUT", "405"),
+        ("POST", "post", "405"),
+        ("/v1/query", "http://x/v1/query", "400"),
+    ] {
+        assert!(good.contains(from));
+        assert_eq!(case(&good.replace(from, to)), want, "{to}");
+    }
+    let closes = good.replace("Host: x", "Host: x\r\nConnection: te, Close");
+    assert!(case(&closes).contains(" 2 false "));
+    // Neither a head nor a count of headers without an end is kept.
+    assert_eq!(case(&"a".repeat(16 << 10)), "431");
+    assert_eq!(
+        case(&format!("GET / HTTP/1.1\r\n{}\r\n", "a: b\r\n".repeat(65))),
+        "431"
+    );
+}
+
+/// Whoever reads a connection stops at the most bytes of a request, so no request may need more to be told.
+#[test]
+fn no_request_needs_more_than_its_bound() {
+    const HEAD: usize = 16 << 10;
+    const BODY: usize = 128 << 10;
+    let bytes = |head: usize, body: usize| {
+        let start = format!("POST / HTTP/1.1\r\nhost: x\r\ncontent-length: {BODY}\r\nx: ");
+        let filler = "y".repeat(head - start.len() - 4);
+        format!("{start}{filler}\r\n\r\n{}", "b".repeat(body)).into_bytes()
+    };
+    let case = |bytes: &[u8]| core::http_case(bytes).unwrap();
+    let whole = bytes(HEAD, BODY);
+    assert_eq!(whole.len(), HEAD + BODY);
+    assert_eq!(
+        case(&whole),
+        format!("POST \"/\" nobody {BODY} true {}", whole.len())
+    );
+    assert_eq!(case(&whole[..whole.len() - 1]), "more");
+    assert_eq!(case(&whole[..HEAD - 1]), "more");
+    for over in 1..5 {
+        assert_eq!(case(&bytes(HEAD + over, BODY)), "431", "{over}");
+        assert_eq!(case(&bytes(HEAD + over, 0)), "431", "{over}");
+    }
+}
+
+/// Peers leave descriptors for all else, however few there are.
+#[test]
+fn connections_leave_room_for_files() {
+    use core::sessions_each;
+    const MAX_SESSIONS: u64 = 4096;
+    for workers in 1..=64 {
+        for descriptors in (0..9000).chain([1 << 20, u64::MAX]) {
+            let all =
+                sessions_each(descriptors, workers).map_or(0, |each| each as u64) * workers as u64;
+            assert!(all <= MAX_SESSIONS);
+            assert!(all == 0 || all + 32 + 8 * workers as u64 <= descriptors);
+        }
+        let most = (MAX_SESSIONS / workers as u64) as usize;
+        assert_eq!(sessions_each(u64::MAX, workers), Some(most));
+    }
+    assert_eq!(sessions_each(1024, 2), Some(488));
+    assert_eq!(sessions_each(48, 2), None);
+    assert_eq!(sessions_each(50, 2), Some(1));
+}
+
+/// Refuses each allocation of an answer in turn. What is left behind answers the same question.
+#[test]
+fn an_answer_without_memory_is_none_and_holds_nothing() {
+    let start = || {
+        let mut server = server(SETTINGS);
+        let mut frame = Frame::new(1);
+        frame.delta(NOW, "a", "hits", "eu", 5);
+        server.push(1, "", &frame.encode()).unwrap();
+        server.flush().unwrap();
+        let mut frame = Frame::new(2);
+        frame.delta(NOW + 1, "a", "hits", "us", 6);
+        server.push(1, "", &frame.encode()).unwrap();
+        server
+    };
+    let query = "metrics('a', 'hits') | increase(1s) | sum by (region) | every 100ms";
+    let bytes = request(
+        "POST",
+        "/v1/query",
+        "root",
+        &asked(query, NOW, Some(NOW + 200)),
+    );
+    let clean = start().respond(&bytes).unwrap().unwrap();
+    assert_eq!(read(&clean).0, 200);
+    let mut server = start();
+    let before = alloc::allocations();
+    server.respond(&bytes).unwrap();
+    let count = alloc::allocations() - before;
+    assert!(count > 100);
+    for refusal in [alloc::Refusal::Once, alloc::Refusal::Onward] {
+        for after in 0..count {
+            let _step = alloc::Step::new("respond", "refused allocation", after);
+            alloc::leaks_nothing(|| {
+                let mut server = start();
+                let (result, refused) = alloc::refuse(after, refusal, || server.respond(&bytes));
+                assert!(refused > 0);
+                if let Ok(answer) = result {
+                    let (status, body) = read(&answer.unwrap());
+                    // Without memory nobody is known, which refuses.
+                    assert!([401, 503].contains(&status), "{status} {body}");
+                }
+                assert_eq!(server.reader_count(), 0);
+                assert!(server.respond(&bytes).unwrap().unwrap() == clean);
+            });
+        }
+    }
+}
+
+/// Every float comes back from its text, which has no digit too many.
+#[test]
+fn floats_are_short_and_come_back() {
+    cases("floats", 20_000, |rng| {
+        let value = match rng.below(3) {
+            0 => f64::from_bits(rng.next()),
+            1 => rng.wide() as f64,
+            _ => rng.below(1_000_000) as f64 / 1000.0,
+        };
+        let text = core::float_case(value.to_bits());
+        if !value.is_finite() {
+            assert_eq!(text, None);
+            return;
+        }
+        let text = text.unwrap();
+        let back: f64 = text.parse().unwrap();
+        assert!(back == value, "{value:e} {text}");
+        let digits = |text: &str| {
+            let text = text.split(['e', 'E']).next().unwrap();
+            let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+            digits.trim_matches('0').len()
+        };
+        if value.abs() < 1e15 {
+            assert_eq!(
+                digits(&text),
+                digits(&format!("{value:e}")),
+                "{value:e} {text}"
+            );
+        }
+    });
+}
+
+/// Hostile bytes of every kind, which wasm32 has to take the same way.
+#[test]
+fn hostile_input_is_the_same_everywhere() {
+    let mut parity = Parity::new();
+    let show = |value: Option<String>| value.unwrap_or("nothing".to_owned());
+    let asked = asked(
+        "metrics('a', 'hits') | increase(1s) | sum",
+        NOW,
+        Some(NOW + 1),
+    );
+    let requests = [
+        request("GET", "/health", "root", ""),
+        request("POST", "/v1/query", "root", &asked),
+        request("POST", "/v1/query", "read", &asked),
+        request("POST", "/api/v1/write", "write", "x"),
+    ];
+    let bytes_of = |numbers: &[u64]| -> Vec<u8> {
+        numbers
+            .iter()
+            .flat_map(|number| number.to_le_bytes())
+            .collect()
+    };
+    let mut served = server(SETTINGS);
+    let mut frame = Frame::new(1);
+    frame.delta(NOW, "a", "hits", "", 5);
+    let frame = frame.encode();
+    served.push(1, "", &frame).unwrap();
+    // One conversation, whose parts have their lengths before them.
+    let mut said = vec![];
+    let mut answers = vec![];
+    let mut tell = |bytes: &[u8]| {
+        said.extend((bytes.len() as u32).to_le_bytes());
+        said.extend(bytes);
+    };
+    tell(&frame);
+    let mut respond = |bytes: &[u8]| {
+        answers.push(match served.respond(bytes) {
+            Ok(Some(answer)) => sized(String::from_utf8(answer).unwrap()),
+            Ok(None) => "more".to_owned(),
+            Err(_) => "error".to_owned(),
+        });
+        assert_eq!(served.reader_count(), 0);
+        tell(bytes);
+    };
+    requests.iter().for_each(|bytes| respond(bytes));
+    let mut rng = Rng::new(1);
+    for _ in 0..fuzz::iterations(300) {
+        let golden = rng.pick(&requests).clone();
+        let bytes = mutate(&mut rng, &golden);
+        parity.add("request", &bytes, &show(core::http_case(&bytes)));
+        respond(&bytes);
+
+        let text = mutate_text(&mut rng, SETTINGS);
+        let said = core::config_case(&text).map(str::to_owned);
+        parity.add("settings", text.as_bytes(), &show(said));
+
+        let text = mutate_text(&mut rng, AUTH);
+        let may = core::auth_case(&text, "root").map(|may| may.to_string());
+        parity.add("credentials", text.as_bytes(), &show(may));
+        let count = core::json_case(&text).map(|count| count.to_string());
+        parity.add("json", text.as_bytes(), &show(count));
+        parity.add("text", text.as_bytes(), &show(core::text_case(&text)));
+
+        let bits = rng.next();
+        parity.add("float", &bytes_of(&[bits]), &show(core::float_case(bits)));
+        let clock = [
+            rng.below(200_000),
+            rng.below(200_000),
+            rng.below(200_000),
+            rng.below(200_000),
+        ];
+        let verdict = core::clock_case(clock[0], clock[1], clock[2], clock[3]);
+        parity.add("clock", &bytes_of(&clock), &verdict.to_string());
+    }
+    parity.add("conversation", &said, &answers.join("\n"));
+    parity.write();
+}
+
+/// An answer without how many bytes the ring has, which depends on the size of a pointer.
+fn sized(answer: String) -> String {
+    let Some((head, rest)) = answer.split_once("\"ring_bytes\":") else {
+        return answer;
+    };
+    let rest = rest.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    let (before, length) = head.split_once("content-length: ").unwrap();
+    let after = length.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    format!("{before}content-length: ?{after}\"ring_bytes\":?{rest}")
+}

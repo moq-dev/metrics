@@ -1,0 +1,102 @@
+//! What goes on beside the peers: the clock and the flushes that wait for it, who may do what, the server's own metrics, and
+//! compaction.
+
+use metrics_server_core::auth::AuthTable;
+use metrics_server_core::clock::Reading;
+use metrics_server_core::engine::{Gate, Refusal};
+use metrics_store::CompactConfig;
+
+use crate::compaction::Compaction;
+use crate::fault::Fault;
+use crate::net::Rest;
+use crate::serve::Shared;
+use crate::sys::{Directory, Errno, INVALID, clocks};
+use crate::tell::tell;
+
+/// How often to look at the clock. The bound on a step that isn't a jump is far above it.
+const TICK_MILLIS: u64 = 100;
+const TICKS_OF_AUTH: u64 = 10;
+const TICKS_OF_METRICS: u64 = 100;
+
+#[partial]
+#[unconfined]
+pub fn now() -> Result<Reading, Errno> { let (wall, boot) = clocks()?; Ok(Reading::new(wall, boot)) }
+
+/// Reads who may do what. It is all of the file or nothing.
+#[partial]
+#[unconfined]
+pub fn read_auth(certificates: &Directory, name: &str) -> Result<(AuthTable, Vec<u8>), Errno> {
+    let bytes = certificates.read(name)?;
+    let table = AuthTable::parse(std::str::from_utf8(bytes.as_slice()).map_err(|_| INVALID)?).map_err(|_| INVALID)?;
+    Ok((table, bytes))
+}
+
+/// Keeps the store going until the bell rings.
+#[partial]
+#[unconfined]
+pub fn keep(shared: &Shared, certificates: &Directory, auth: &str, mut known: Vec<u8>) -> Result<(), Errno> {
+    let mut rest = Rest::new(&shared.bell)?;
+    let mut ticks = 0_u64;
+    let mut gate = Gate::Open;
+    let mut told = String::new();
+    let mut is_auth_broken = false;
+    while !rest.sleep(TICK_MILLIS) {
+        ticks = ticks.wrapping_add(1);
+        match shared.store.tick(now()?) {
+            Ok(new) => {
+                if new != gate {
+                    tell(&[match new {
+                        Gate::Open => "the clock is right again, and all from before it is stored",
+                        Gate::Flushing => "the clock jumped, and what was taken before has to be stored first",
+                        Gate::Unconfirmed => "the time of day jumped and nothing confirms it, so nobody is served",
+                    }]);
+                    gate = new;
+                }
+            }
+            Err(fault) => shared.store.note(fault),
+        }
+        if ticks % TICKS_OF_AUTH == 0 {
+            // A file that can't be read changes nothing, so half of one doesn't lock everyone out.
+            match read_auth(certificates, auth) {
+                Ok((table, bytes)) => {
+                    if bytes != known { shared.replace_auth(table); known = bytes; tell(&["read ", auth, " again"]); }
+                    is_auth_broken = false;
+                }
+                Err(errno) => if !is_auth_broken { is_auth_broken = true; tell(&["can't use ", auth, ", so what it said before counts: ", Fault::Disk(errno).explain().as_str()]); },
+            }
+            let held = shared.store.look();
+            let said = if held.error.as_str() == told.as_str() { None } else { Some(crate::disk::join(&[held.error.as_str()])) };
+            drop(held);
+            if let Some(Ok(said)) = said { tell(&[said.as_str()]); told = said; }
+        }
+        if ticks % TICKS_OF_METRICS == 0 { own_metrics(shared); }
+    }
+    Ok(())
+}
+
+/// Puts the server's own numbers below `.self`, the way that all others go.
+#[partial]
+#[unconfined]
+fn own_metrics(shared: &Shared) {
+    let mut held = shared.store.hold();
+    let envelope = held.engine.own_metrics();
+    drop(held);
+    match envelope {
+        Ok(envelope) => match shared.store.push(&envelope, metrics_server_core::health::FIGURES as u64) {
+            Ok(()) | Err(Refusal::ClockJump) => {}
+            // The store itself has said why.
+            Err(_) => {}
+        },
+        Err(error) => shared.store.note(Fault::Store(error)),
+    }
+}
+
+/// Merges and rolls up until the bell rings.
+#[partial]
+#[unconfined]
+pub fn compact(shared: &Shared, config: CompactConfig, every_ms: u64) -> Result<(), Errno> {
+    let mut rest = Rest::new(&shared.bell)?;
+    let mut compaction = Compaction::new(config);
+    while !rest.sleep(every_ms) { compaction.round(&shared.store, &mut rest); }
+    Ok(())
+}

@@ -1,0 +1,204 @@
+//! An answer as JSON.
+
+use metrics_block::{Event, Label, Resolution};
+use metrics_compact::rollup::width_ms;
+use metrics_core::{DataQuality, SeededState};
+use metrics_live::group::{GroupName, GroupValue};
+use metrics_query::{GroupKey, QueryError, QueryKind};
+use metrics_serve::feed::Backlog;
+use metrics_store::RangeFrame;
+use crate::evaluate::{Kind, Row, evaluate};
+use crate::question::{Question, method};
+use crate::text::{push, push_bool, push_float, push_hex, push_number, push_text};
+
+/// The most bytes of one answer.
+const MAX_ANSWER: usize = 64 << 20;
+
+const FLAGS: [(DataQuality, &str); 5] = [
+    (DataQuality::OVERFLOW_FOLDED, "overflow_folded"),
+    (DataQuality::OVERFLOW_EXCLUDED, "overflow_excluded"),
+    (DataQuality::CARDINALITY_SHED, "cardinality_shed"),
+    (DataQuality::LATE_OR_LAGGED, "late_or_lagged"),
+    (DataQuality::TYPE_MISMATCH_SKIPPED, "type_mismatch_skipped"),
+];
+
+fn push_flags(out: &mut String, quality: DataQuality) -> Result<(), QueryError> {
+    push(out, "[")?;
+    let mut is_first = true;
+    for (flag, name) in &FLAGS {
+        if !quality.contains(*flag) { continue; }
+        if !is_first { push(out, ",")?; }
+        is_first = false;
+        push_text(out, name)?;
+    }
+    push(out, "]")
+}
+
+/// What may be wrong or missing, at the scope where it is. The empty scope is the root.
+fn push_quality(out: &mut String, question: &Question, frame: &RangeFrame, own: DataQuality) -> Result<(), QueryError> {
+    let mut said = DataQuality::EXACT;
+    for (_, quality) in frame.quality() { said = said.union(*quality); }
+    let all = said.union(own);
+    let mut own = own;
+    if said.contains(own) { own = DataQuality::EXACT; }
+    push(out, "{\"exact\":")?;
+    push_bool(out, all.is_exact())?;
+    push(out, ",\"flags\":")?;
+    push_flags(out, all)?;
+    push(out, ",\"scopes\":[")?;
+    let mut is_first = true;
+    for (scope, quality) in frame.quality() {
+        if quality.is_exact() { continue; }
+        push_scope_quality(out, scope.as_str(), *quality, is_first)?;
+        is_first = false;
+    }
+    // What the store didn't say already is about the answer itself, so it is at the scope of the plan.
+    if !own.is_exact() { push_scope_quality(out, question.plan.scope().prefix(), own, is_first)?; }
+    push(out, "]}")
+}
+
+fn push_scope_quality(out: &mut String, scope: &str, quality: DataQuality, is_first: bool) -> Result<(), QueryError> {
+    push(out, if is_first { "{\"scope\":" } else { ",{\"scope\":" })?;
+    push_text(out, scope)?;
+    push(out, ",\"flags\":")?;
+    push_flags(out, quality)?;
+    push(out, "}")
+}
+
+/// A folded value isn't a text, so that nothing that a peer sends looks like it. A label that isn't there is `null`.
+fn push_value(out: &mut String, value: &GroupValue) -> Result<(), QueryError> {
+    match value {
+        GroupValue::Folded => push(out, "{\"folded\":true}"),
+        GroupValue::Exact(text) => if text.is_empty() { push(out, "null") } else { push_text(out, text.as_str()) },
+    }
+}
+
+fn push_name(out: &mut String, question: &Question, keys: &[GroupKey], name: &GroupName) -> Result<(), QueryError> {
+    let mut deepest: Option<(u8, &GroupValue)> = None;
+    for (key, value) in keys.iter().zip(&name.values) {
+        if let GroupKey::Prefix { relative_depth } = key { if deepest.map_or(true, |known| known.0 < *relative_depth) { deepest = Some((*relative_depth, value)); } }
+    }
+    push(out, "\"scope\":")?;
+    match deepest { Some((_, value)) => push_value(out, value)?, None => push_text(out, question.plan.scope().prefix())? }
+    push(out, ",\"labels\":{")?;
+    let mut is_first = true;
+    for (key, value) in keys.iter().zip(&name.values) {
+        let GroupKey::Label { name } = key else { continue; };
+        if !is_first { push(out, ",")?; }
+        is_first = false;
+        push_text(out, name.as_str())?;
+        push(out, ":")?;
+        push_value(out, value)?;
+    }
+    push(out, "}")
+}
+
+fn kind_name(kind: Kind) -> &'static str {
+    match kind { Kind::Counter => "counter", Kind::Gauge => "gauge", Kind::Histogram => "histogram", Kind::Events => "events", Kind::Mixed => "mixed" }
+}
+
+fn push_row(out: &mut String, question: &Question, keys: &[GroupKey], row: &Row) -> Result<(), QueryError> {
+    push(out, "{")?;
+    push_name(out, question, keys, &row.name)?;
+    push(out, ",\"kind\":")?;
+    push_text(out, kind_name(row.kind))?;
+    push(out, ",\"points\":[")?;
+    let mut is_first = true;
+    for (ts_ms, value) in &row.points {
+        push(out, if is_first { "[" } else { ",[" })?;
+        is_first = false;
+        push_number(out, *ts_ms)?;
+        push(out, ",")?;
+        match value { Some(value) => push_float(out, *value)?, None => push(out, "null")? }
+        push(out, "]")?;
+        if out.len() > MAX_ANSWER { return Err(QueryError::Limit); }
+    }
+    push(out, "]}")
+}
+
+fn push_labels(out: &mut String, labels: &[Label]) -> Result<(), QueryError> {
+    push(out, "{")?;
+    let mut is_first = true;
+    for label in labels {
+        if !is_first { push(out, ",")?; }
+        is_first = false;
+        push_text(out, label.key.as_str())?;
+        push(out, ":")?;
+        if label.is_folded { push(out, "{\"folded\":true}")?; } else { push_text(out, label.value.as_str())?; }
+    }
+    push(out, "}")
+}
+
+fn push_event(out: &mut String, event: &Event) -> Result<(), QueryError> {
+    push(out, "{\"ts_ms\":")?;
+    push_number(out, event.ts_ms)?;
+    push(out, ",\"scope\":")?;
+    push_text(out, event.scope.as_str())?;
+    push(out, ",\"kind\":")?;
+    push_text(out, event.kind.as_str())?;
+    // Beyond what a number of JSON holds in many readers.
+    push(out, ",\"emitter_id\":\"")?;
+    push_number(out, event.emitter)?;
+    push(out, "\",\"run_id\":\"")?;
+    push_hex(out, &event.run.to_be_bytes())?;
+    push(out, "\",\"seq\":\"")?;
+    push_number(out, event.seq)?;
+    push(out, "\",\"labels\":")?;
+    push_labels(out, &event.labels)?;
+    push(out, ",\"fields\":{")?;
+    let mut is_first = true;
+    for (key, value) in &event.fields {
+        if !is_first { push(out, ",")?; }
+        is_first = false;
+        push_text(out, key.as_str())?;
+        push(out, ":")?;
+        push_text(out, value.as_str())?;
+    }
+    push(out, "}}")
+}
+
+/// Evaluates the question over what the store found for its range.
+pub fn answer(question: &Question, frame: RangeFrame, seeds: &SeededState) -> Result<String, QueryError> {
+    let mut backlog = Backlog::new(frame, seeds.prefix(8, ""))?;
+    let rows = evaluate(question, &mut backlog, seeds)?;
+    let frame = backlog.frame();
+    let mut out = String::new();
+    push(&mut out, "{\"track\":")?;
+    push_text(&mut out, question.track())?;
+    push(&mut out, ",\"start_ms\":")?;
+    push_number(&mut out, question.start_ms)?;
+    push(&mut out, ",\"end_ms\":")?;
+    push_number(&mut out, question.end_ms)?;
+    push(&mut out, ",\"every_ms\":")?;
+    push_number(&mut out, question.every_ms)?;
+    push(&mut out, ",\"resolution_ms\":")?;
+    push_number(&mut out, width_ms(frame.meta().resolution))?;
+    push(&mut out, ",\"quality\":")?;
+    push_quality(&mut out, question, frame, rows.as_ref().map_or(DataQuality::EXACT, |rows| rows.quality))?;
+    if let QueryKind::Metrics { name, .. } = question.plan.kind() {
+        push(&mut out, ",\"metric\":")?;
+        push_text(&mut out, name.as_str())?;
+    }
+    let mut is_first = true;
+    match (&rows, method(&question.plan)) {
+        (Some(rows), Some(method)) => {
+            push(&mut out, ",\"series\":[")?;
+            for row in &rows.rows {
+                if !is_first { push(&mut out, ",")?; }
+                is_first = false;
+                push_row(&mut out, question, method.keys, row)?;
+            }
+        }
+        _ => {
+            push(&mut out, ",\"events\":[")?;
+            for event in frame.events() {
+                if !is_first { push(&mut out, ",")?; }
+                is_first = false;
+                push_event(&mut out, event)?;
+                if out.len() > MAX_ANSWER { return Err(QueryError::Limit); }
+            }
+        }
+    }
+    push(&mut out, "]}")?;
+    Ok(out)
+}

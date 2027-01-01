@@ -1,0 +1,189 @@
+//! A whole server in memory, for tests and for hosts that have no disk: the same requests, credentials, clock and store as
+//! the native one, over blocks that are kept as they are.
+
+use metrics_block::{BlockError, Index};
+use metrics_core::{Grant, PrincipalRole};
+use metrics_query::QueryError;
+use metrics_store::{Compactor, Envelope, FrameSource, MockStore, RangeFrame, StoreError, StreamId};
+use metrics_wire::{Batch, Labels, WireError};
+use crate::auth::{AuthTable, Principal};
+use crate::cases::read_lines;
+use crate::clock::Reading;
+use crate::config::explain;
+use crate::engine::{Engine, Gate, Refusal, refusal};
+use crate::health;
+use crate::http::{Request, Response, Route, code_of, parse, question, route};
+use crate::question::Asked;
+use crate::text::own;
+
+/// More than any test needs of one thing, so that no loop goes on forever.
+const MANY: usize = 100_000;
+
+#[derive(Drop)]
+pub struct Server { engine: Engine, auth: AuthTable, objects: MockStore }
+
+fn of_store(error: StoreError) -> QueryError { if error == StoreError::Allocation { QueryError::Allocation } else { QueryError::Invalid } }
+fn of_block(error: BlockError) -> QueryError { if error == BlockError::Allocation { QueryError::Allocation } else { QueryError::Invalid } }
+fn of_wire(error: WireError) -> Refusal { if error == WireError::Allocation { Refusal::Allocation } else { Refusal::Invalid } }
+
+impl Server {
+    /// Starts with settings, one in each line, and a file of credentials. Fails with what a start says.
+    pub fn new(settings: &str, auth: &str, wall_ms: u64, boot_ms: u64) -> Result<Server, &'static str> {
+        let config = read_lines(settings).map_err(explain)?;
+        let auth = AuthTable::parse(auth).map_err(|_| "the credentials can't be read")?;
+        let engine = Engine::new(&config, 1, 2, Reading::new(wall_ms, boot_ms)).map_err(explain)?;
+        Ok(Server { engine, auth, objects: MockStore::new().map_err(|_| "out of memory")? })
+    }
+
+    /// Takes a frame of an emitter whose grant is a scope, or all of them for an empty one.
+    pub fn push(&mut self, emitter_id: u64, scope: &str, frame: &[u8]) -> Result<(), Refusal> {
+        let samples = Batch::decode(frame).map_err(of_wire)?.sample_count() as u64;
+        let (grant, role) = if scope.is_empty() { (Grant::root(), PrincipalRole::System) } else { (Grant::parse(scope).map_err(|_| Refusal::Unauthorized)?, PrincipalRole::Tenant) };
+        let source = FrameSource::new(emitter_id, grant, role, Labels::empty()).encode().map_err(refusal)?;
+        let mut envelope = Envelope::new(&source).map_err(refusal)?;
+        envelope.push_frame(frame).map_err(refusal)?;
+        self.take(&envelope, samples)
+    }
+
+    fn take(&mut self, envelope: &Envelope, samples: u64) -> Result<(), Refusal> {
+        if self.engine.needs_flush() && self.engine.is_open() { self.flush()?; }
+        self.engine.admit(envelope)?;
+        self.engine.record(envelope)?;
+        self.engine.apply(envelope, samples)
+    }
+
+    /// Takes what the server says of itself.
+    pub fn push_own(&mut self) -> Result<(), Refusal> {
+        let envelope = self.engine.own_metrics().map_err(refusal)?;
+        self.take(&envelope, health::FIGURES as u64)
+    }
+
+    pub fn observe(&mut self, wall_ms: u64, boot_ms: u64) -> Gate { self.engine.observe(Reading::new(wall_ms, boot_ms)) }
+    pub fn resume(&mut self, wall_ms: u64, boot_ms: u64) -> Result<(), Refusal> { self.engine.resume(Reading::new(wall_ms, boot_ms)) }
+
+    /// Stores all that isn't yet, and says whether there was anything.
+    pub fn flush(&mut self) -> Result<bool, Refusal> {
+        let now_ms = self.engine.now_ms();
+        let store = self.engine.store_mut();
+        if !store.seal(now_ms).map_err(refusal)? { return Ok(false); }
+        for _ in 0..MANY {
+            let Some(page) = store.page() else { break; };
+            let mut stored = Vec::new();
+            stored.try_extend_from_slice(page).map_err(|_| Refusal::Allocation)?;
+            store.supply(stored).map_err(refusal)?;
+        }
+        store.close().map_err(refusal)?;
+        for at in 0..store.flush_block_count() {
+            if let (Some(key), Some(block)) = (store.flush_key(at), store.flush_bytes(at)) { self.objects.put_if_absent(key, block).map_err(refusal)?; }
+        }
+        store.commit().map_err(refusal)?;
+        Ok(true)
+    }
+
+    /// Rolls up and merges the blocks of a tenant, deletes those that nobody needs, and says how many steps that took.
+    pub fn compact(&mut self, tenant: &str) -> Result<usize, Refusal> { compact(&self.engine, &mut self.objects, tenant).map_err(refusal) }
+
+    pub fn block_count(&self) -> usize { self.objects.len() }
+    pub fn reader_count(&self) -> usize { self.engine.store().reader_count() }
+
+    /// All bytes of the response to the first request of a connection. Nothing if some of it is still to come.
+    pub fn respond(&mut self, bytes: &[u8]) -> Result<Option<Vec<u8>>, QueryError> {
+        let (response, keeps) = match parse(bytes) {
+            Err(status) => (Response::error(status, code_of(status))?, false),
+            Ok(None) => return Ok(None),
+            Ok(Some(request)) => (self.serve(&request)?, request.keeps),
+        };
+        Ok(Some(response.write(keeps)?))
+    }
+
+    fn serve(&mut self, request: &Request<'_>) -> Result<Response, QueryError> {
+        let Server { engine, auth, objects } = self;
+        let (route, principal) = match route(request, auth, None)? { Ok(found) => found, Err(refused) => return Ok(refused) };
+        match route {
+            Route::Health => Ok(Response::new(if engine.is_open() { 200 } else { 503 }, health::report(engine, "")?)),
+            Route::Query => {
+                if !engine.is_open() { return Response::error(503, "clock_not_confirmed"); }
+                match answer(engine, objects, request, principal) { Ok(body) => Ok(Response::new(200, body)), Err(error) => Response::refused(error) }
+            }
+        }
+    }
+}
+
+fn compact(engine: &Engine, objects: &mut MockStore, tenant: &str) -> Result<usize, StoreError> {
+    let prefix = metrics_store::partition(Some(tenant))?;
+    let keys = objects.list(prefix.as_str(), None)?;
+    // As on a disk, only a block says whose directory it is.
+    let mut found = None;
+    for key in &keys {
+        let block = objects.get(key)?;
+        found = Compactor::of_directory(prefix.as_str(), &open(&block)?, engine.compact_config())?;
+        if found.is_some() { break; }
+    }
+    let Some(mut compactor) = found else { return Ok(0); };
+    for key in &keys { compactor.add(key.as_str(), &objects.get(key)?)?; }
+    let mut steps = 0usize;
+    for _ in 0..MANY {
+        if !compactor.plan(engine.now_ms())? || !step(&mut compactor, objects)? { break; }
+        steps = steps.saturating_add(1);
+    }
+    let leased = engine.store().leased().map_err(|_| StoreError::Allocation)?;
+    for at in compactor.expired(engine.now_ms(), &leased)? { objects.delete(compactor.key(at).ok_or(StoreError::Invalid)?); }
+    Ok(steps)
+}
+
+fn open(block: &[u8]) -> Result<Index, StoreError> { Index::open(block, block.len() as u64).map_err(|_| StoreError::Corrupt) }
+
+/// Makes the block of a step that was planned. `false` if there is nothing in it.
+fn step(compactor: &mut Compactor, objects: &mut MockStore) -> Result<bool, StoreError> {
+    for _ in 0..MANY {
+        let Some((block, page)) = compactor.wants() else { break; };
+        let block = objects.get(compactor.key(block).ok_or(StoreError::Invalid)?)?;
+        compactor.read(open(&block)?.stored(page, &block).map_err(|_| StoreError::Corrupt)?)?;
+    }
+    if !compactor.finish()? { return Ok(false); }
+    for _ in 0..MANY {
+        let Some(page) = compactor.page() else { break; };
+        let mut stored = Vec::new();
+        stored.try_extend_from_slice(page).map_err(|_| StoreError::Allocation)?;
+        compactor.supply(stored)?;
+    }
+    let (Some(key), Some(bytes)) = (compactor.output_key(), compactor.output_bytes()) else { return Err(StoreError::Invalid); };
+    objects.put_if_absent(key, bytes)?;
+    let key = own(key).map_err(|_| StoreError::Allocation)?;
+    let block = objects.get(key.as_str())?;
+    compactor.add(key.as_str(), &block)?;
+    Ok(true)
+}
+
+fn answer(engine: &mut Engine, objects: &mut MockStore, request: &Request<'_>, principal: &Principal) -> Result<String, QueryError> {
+    let (question, plan) = question(&Asked::parse(request.body)?, principal, engine.now_ms())?;
+    let id = engine.open(&question, plan)?;
+    match history(engine, objects, id) {
+        Ok(frame) => engine.answer(&question, frame),
+        Err(error) => { engine.store_mut().cancel(id); Err(error) }
+    }
+}
+
+/// Lets a reader have all that it wants.
+fn history(engine: &mut Engine, objects: &mut MockStore, id: StreamId) -> Result<RangeFrame, QueryError> {
+    let store = engine.store_mut();
+    for at in 0..MANY {
+        let Some(prefix) = store.list_prefix(id, at) else { break; };
+        let keys = objects.list(prefix, None).map_err(of_store)?;
+        for key in &keys { store.offer(id, key.as_str())?; }
+    }
+    store.offered(id)?;
+    for _ in 0..MANY {
+        let Some(key) = store.wants_block(id) else { if store.plan_reads(id)? { break; } else { continue; } };
+        let block = objects.get(key).map_err(of_store)?;
+        store.add_block(id, &block)?;
+    }
+    for _ in 0..MANY {
+        let (Some(key), Some(page)) = (store.wants_page_of(id), store.wants_page(id)) else { break; };
+        let block = objects.get(key).map_err(of_store)?;
+        let index = Index::open(&block, block.len() as u64).map_err(of_block)?;
+        let raw = index.stored(page, &block).map_err(of_block)?;
+        store.supply_page(id, raw)?;
+    }
+    store.take_history(id)
+}

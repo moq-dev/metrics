@@ -1,0 +1,112 @@
+//! Text that never aborts without memory, and the numbers and strings of JSON.
+
+use metrics_core::Finite;
+use metrics_query::QueryError;
+
+/// Every whole number up to this is a float.
+const MAX_WHOLE: u64 = 1 << 53;
+
+pub(crate) fn push(out: &mut String, text: &str) -> Result<(), QueryError> { out.try_push_str(text).map_err(|_| QueryError::Allocation) }
+
+pub(crate) fn own(text: &str) -> Result<String, QueryError> {
+    let mut out = String::new();
+    push(&mut out, text)?;
+    Ok(out)
+}
+
+pub(crate) fn push_number(out: &mut String, value: u64) -> Result<(), QueryError> {
+    let mut place = 10_000_000_000_000_000_000u64;
+    let mut is_leading = true;
+    for _ in 0..20 {
+        let digit = (value / place.max(1) % 10) as u8;
+        if digit != 0 || !is_leading || place <= 1 {
+            is_leading = false;
+            out.try_push((b'0' + digit) as char).map_err(|_| QueryError::Allocation)?;
+        }
+        place /= 10;
+    }
+    Ok(())
+}
+
+pub(crate) fn push_bool(out: &mut String, value: bool) -> Result<(), QueryError> { push(out, if value { "true" } else { "false" }) }
+
+/// The fewest digits that are read back as the same float, with an exponent where plain digits would take many zeros.
+pub(crate) fn push_float(out: &mut String, value: Finite) -> Result<(), QueryError> {
+    let bits = value.bits();
+    let size = bits % 0x8000_0000_0000_0000;
+    if size == 0 { return push(out, "0"); }
+    if size != bits { push(out, "-")?; }
+    let Some((digits, place)) = core::str::print_float::f64_digits(f64::from_bits(size)) else { return Err(QueryError::Overflow); };
+    let exponent = (core::str::print_float::ONES as i64).saturating_sub(place as i64);
+    // Eighteen zeros are the most that fit a `u64` with a digit before them.
+    let mut unit = 1u64;
+    for _ in 0..exponent.unsigned_abs().min(18) { unit = unit.saturating_mul(10); }
+    let unit = unit.max(1);
+    if exponent >= 0 {
+        if let Some(whole) = digits.checked_mul(unit) {
+            if exponent <= 18 && whole <= MAX_WHOLE { return push_number(out, whole); }
+        }
+    } else if exponent >= -18 {
+        push_number(out, digits / unit)?;
+        push(out, ".")?;
+        let rest = digits % unit;
+        let mut place = unit / 10;
+        for _ in 0..18 {
+            if place <= 1 || place <= rest { break; }
+            push(out, "0")?;
+            place /= 10;
+        }
+        return push_number(out, rest);
+    }
+    push_number(out, digits)?;
+    push(out, "e")?;
+    if exponent < 0 { push(out, "-")?; }
+    push_number(out, exponent.unsigned_abs())
+}
+
+fn hex(digit: u32) -> char { "0123456789abcdef".as_bytes().get(digit as usize).map_or('0', |byte| *byte as char) }
+
+pub(crate) fn push_hex(out: &mut String, bytes: &[u8]) -> Result<(), QueryError> {
+    for byte in bytes {
+        out.try_push(hex((*byte / 16) as u32)).map_err(|_| QueryError::Allocation)?;
+        out.try_push(hex((*byte % 16) as u32)).map_err(|_| QueryError::Allocation)?;
+    }
+    Ok(())
+}
+
+/// A string of JSON, with its quotes.
+pub(crate) fn push_text(out: &mut String, text: &str) -> Result<(), QueryError> {
+    push(out, "\"")?;
+    for ch in text.chars() {
+        match ch {
+            '"' => push(out, "\\\"")?,
+            '\\' => push(out, "\\\\")?,
+            '\n' => push(out, "\\n")?,
+            '\r' => push(out, "\\r")?,
+            '\t' => push(out, "\\t")?,
+            _ => {
+                let code = ch as u32;
+                // A script that has the answer in it must not end early.
+                if code < 32 || ch == '<' || code == 127 || code == 0x2028 || code == 0x2029 {
+                    push(out, "\\u")?;
+                    for digit in [code / 4096, code / 256, code / 16, code] { out.try_push(hex(digit % 16)).map_err(|_| QueryError::Allocation)?; }
+                } else {
+                    out.try_push(ch).map_err(|_| QueryError::Allocation)?;
+                }
+            }
+        }
+    }
+    push(out, "\"")
+}
+
+/// A decimal without a sign, a fraction or zeros that lead.
+pub(crate) fn read_number(text: &str) -> Option<u64> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || (bytes.len() > 1 && bytes.first() == Some(&b'0')) { return None; }
+    let mut value = 0u64;
+    for byte in bytes {
+        if !byte.is_ascii_digit() { return None; }
+        value = value.checked_mul(10)?.checked_add((*byte).saturating_sub(b'0') as u64)?;
+    }
+    Some(value)
+}

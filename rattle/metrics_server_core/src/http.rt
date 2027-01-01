@@ -1,0 +1,219 @@
+//! HTTP/1.1 without its sockets: a request out of the bytes that came, who may have it, and the bytes of a response.
+//!
+//! Whatever two readers could take for different requests is refused, and so is all that no route here needs: other
+//! versions, bodies in chunks, lines that go on, and names or lengths that come twice.
+
+use metrics_query::{AuthorizedPlan, QueryError};
+use metrics_query::parse::parse_authorized;
+use crate::auth::{Action, AuthTable, Denied, Principal};
+use crate::question::{Asked, Question};
+use crate::text::{own, push, push_number, push_text, read_number};
+
+/// The most bytes of a request before its body, with the empty line, and how many headers it may have.
+pub const MAX_HEAD: usize = 16 << 10;
+const MAX_HEADERS: usize = 64;
+/// A query has at most 16 KiB, of which an escape may take several for each.
+pub const MAX_BODY: usize = 128 << 10;
+/// The most bytes of one request, so more never have to be kept.
+pub const MAX_REQUEST: usize = MAX_HEAD + MAX_BODY;
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum Method { Get, Post }
+
+/// One request in the bytes of its connection.
+#[derive(Copy, Clone, Drop)]
+pub struct Request<'a> {
+    pub method: Method,
+    pub path: &'a str,
+    pub token: Option<&'a str>,
+    pub body: &'a [u8],
+    /// Whether another one may follow it.
+    pub keeps: bool,
+    /// How many bytes it has.
+    pub len: usize,
+}
+
+#[derive(Eq, PartialEq, Drop)]
+pub struct Response { pub status: u16, pub body: String }
+
+fn is_token(byte: u8) -> bool { byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte) }
+
+/// Where the empty line ends, if it came.
+fn head_len(bytes: &[u8]) -> Option<usize> {
+    for (at, window) in bytes.windows(4).enumerate() {
+        if at.saturating_add(4) > MAX_HEAD { break; }
+        if window == b"\r\n\r\n" { return Some(at.saturating_add(4)); }
+    }
+    None
+}
+
+/// The value of a header without the blanks around it.
+fn trim(value: &str) -> &str { value.trim_matches(|ch: char| ch == ' ' || ch == '\t') }
+
+#[derive(Copy, Clone, Drop)]
+struct Headers<'a> { token: Option<&'a str>, length: Option<usize>, has_host: bool, closes: bool }
+
+fn headers<'a>(head: &'a str) -> Result<Headers<'a>, u16> {
+    let mut found = Headers { token: None, length: None, has_host: false, closes: false };
+    let mut count = 0usize;
+    for line in head.split("\r\n") {
+        if line.is_empty() { continue; }
+        count = count.saturating_add(1);
+        if count > MAX_HEADERS { return Err(431); }
+        let Some((name, value)) = line.split_once(':') else { return Err(400); };
+        if name.is_empty() || !name.as_bytes().iter().all(|byte| is_token(*byte)) { return Err(400); }
+        let value = trim(value);
+        if value.as_bytes().iter().any(|byte| (*byte < 32 && *byte != b'\t') || *byte == 127) { return Err(400); }
+        if name.eq_ignore_ascii_case("host") {
+            if found.has_host { return Err(400); }
+            found.has_host = true;
+        } else if name.eq_ignore_ascii_case("content-length") {
+            if found.length.is_some() { return Err(400); }
+            let Some(length) = read_number(value) else { return Err(400); };
+            if length > MAX_BODY as u64 { return Err(413); }
+            found.length = Some(length as usize);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") || name.eq_ignore_ascii_case("upgrade") {
+            return Err(501);
+        } else if name.eq_ignore_ascii_case("content-encoding") {
+            return Err(415);
+        } else if name.eq_ignore_ascii_case("expect") {
+            return Err(417);
+        } else if name.eq_ignore_ascii_case("connection") {
+            for part in value.split(',') { if trim(part).eq_ignore_ascii_case("close") { found.closes = true; } }
+        } else if name.eq_ignore_ascii_case("authorization") {
+            if found.token.is_some() { return Err(400); }
+            let Some((scheme, token)) = value.split_once(' ') else { return Err(401); };
+            if !scheme.eq_ignore_ascii_case("bearer") || trim(token).is_empty() { return Err(401); }
+            found.token = Some(trim(token));
+        }
+    }
+    if !found.has_host { return Err(400); }
+    Ok(found)
+}
+
+/// The first request of the bytes. Nothing if some of it is still to come, and the status that refuses it if it can't be
+/// one, after which nobody knows where the next one starts.
+pub fn parse(bytes: &[u8]) -> Result<Option<Request<'_>>, u16>
+    ensures { (request : _) → result ≡ Ok (Some request) → request.len ≤ length bytes.now }
+    ensures bounded { result ≡ Ok None → length bytes.now < 147456 }
+{
+    let Some(head) = head_len(bytes) else { return if bytes.len() >= MAX_HEAD { Err(431) } else { Ok(None) }; };
+    let Some(text) = bytes.get(..head).and_then(|head| std::str::from_utf8(head).ok()) else { return Err(400); };
+    let Some((line, rest)) = text.split_once("\r\n") else { return Err(400); };
+    let mut words = line.split(' ');
+    let (Some(method), Some(path), Some(version), None) = (words.next(), words.next(), words.next(), words.next()) else { return Err(400); };
+    if version != "HTTP/1.1" { return Err(505); }
+    let method = match method { "GET" => Method::Get, "POST" => Method::Post, _ => return Err(405) };
+    if !path.starts_with('/') { return Err(400); }
+    let found = headers(rest)?;
+    let length = match (method, found.length) { (Method::Post, None) => return Err(411), (_, length) => length.unwrap_or(0) };
+    let end = head.saturating_add(length);
+    // Whoever waits for more has less than a whole request, so what it keeps is bounded.
+    let Some(body) = bytes.get(head..end) else { return if bytes.len() >= MAX_REQUEST { Err(413) } else { Ok(None) }; };
+    Ok(Some(Request { method, path, token: found.token, body, keeps: !found.closes, len: end }))
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum Route { Health, Query }
+
+fn denied(denied: Denied) -> Result<Response, QueryError> {
+    match denied {
+        Denied::Unknown => Response::error(401, "unauthenticated"),
+        Denied::Forbidden => Response::error(403, "forbidden"),
+        Denied::Revoked => Response::error(403, "revoked"),
+    }
+}
+
+/// Finds the route of a request, for somebody who may have it. The paths of push are there so that nobody without `push`
+/// gets another answer than that, but nothing is mounted at them yet.
+pub fn route<'a>(request: &Request<'_>, table: &'a AuthTable, certificate: Option<&[u8; 32]>) -> Result<Result<(Route, &'a Principal), Response>, QueryError> {
+    let (action, method, route) = match request.path {
+        "/health" => (Action::Health, Method::Get, Some(Route::Health)),
+        "/v1/query" => (Action::Query, Method::Post, Some(Route::Query)),
+        "/api/v1/write" | "/api/v1/import/prometheus" | "/v1/metrics" => (Action::Push, Method::Post, None),
+        _ => {
+            // Only somebody who is known learns what isn't here.
+            return Ok(Err(match table.identify(request.token, certificate) { Ok(_) => Response::error(404, "not_found")?, Err(reason) => denied(reason)? }));
+        }
+    };
+    let principal = match table.authorize(request.token, certificate, action) { Ok(principal) => principal, Err(reason) => return Ok(Err(denied(reason)?)) };
+    if request.method != method { return Ok(Err(Response::error(405, "method_not_allowed")?)); }
+    Ok(match route { Some(route) => Ok((route, principal)), None => Err(Response::error(501, "not_mounted")?) })
+}
+
+/// The question of what a request asks, and the plan for the store to read by. Both are of scopes that the sender may read.
+pub fn question(asked: &Asked, principal: &Principal, now_ms: u64) -> Result<(Question, AuthorizedPlan), QueryError> {
+    let question = Question::new(asked, principal.grant(), now_ms)?;
+    Ok((question, parse_authorized(asked.query.as_str(), principal.grant())?))
+}
+
+impl Response {
+    pub fn new(status: u16, body: String) -> Response { Response { status, body } }
+
+    pub fn error(status: u16, code: &str) -> Result<Response, QueryError> {
+        let mut body = String::new();
+        push(&mut body, "{\"error\":")?;
+        push_text(&mut body, code)?;
+        push(&mut body, "}")?;
+        Ok(Response { status, body })
+    }
+
+    /// Why a query has no answer.
+    pub fn refused(error: QueryError) -> Result<Response, QueryError> {
+        let (status, code) = match error {
+            QueryError::Unauthorized => (403, "forbidden"),
+            QueryError::Allocation => (503, "out_of_memory"),
+            QueryError::Limit => (422, "limit"),
+            QueryError::TypeMismatch => (422, "type_mismatch"),
+            QueryError::ResolutionUnavailable => (422, "resolution_unavailable"),
+            QueryError::Unsupported => (422, "unsupported"),
+            _ => (400, "invalid_query"),
+        };
+        Response::error(status, code)
+    }
+
+    /// All bytes of the response.
+    pub fn write(&self, keeps: bool) -> Result<Vec<u8>, QueryError> {
+        let mut head = own("HTTP/1.1 ")?;
+        push_number(&mut head, self.status as u64)?;
+        push(&mut head, " ")?;
+        push(&mut head, reason(self.status))?;
+        push(&mut head, "\r\ncontent-type: application/json\r\ncache-control: no-store\r\ncontent-length: ")?;
+        push_number(&mut head, self.body.len() as u64)?;
+        if self.status == 401 { push(&mut head, "\r\nwww-authenticate: Bearer")?; }
+        if self.status == 503 { push(&mut head, "\r\nretry-after: 1")?; }
+        if !keeps { push(&mut head, "\r\nconnection: close")?; }
+        push(&mut head, "\r\n\r\n")?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(head.len().saturating_add(self.body.len())).map_err(|_| QueryError::Allocation)?;
+        out.try_extend_from_slice(head.as_bytes()).map_err(|_| QueryError::Allocation)?;
+        out.try_extend_from_slice(self.body.as_bytes()).map_err(|_| QueryError::Allocation)?;
+        Ok(out)
+    }
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        411 => "Length Required",
+        413 => "Content Too Large",
+        415 => "Unsupported Media Type",
+        417 => "Expectation Failed",
+        422 => "Unprocessable Content",
+        431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
+        505 => "HTTP Version Not Supported",
+        _ => "Internal Server Error",
+    }
+}
+
+/// The code that goes with a status that `parse` gives.
+pub fn code_of(status: u16) -> &'static str {
+    match status { 401 => "unauthenticated", 405 => "method_not_allowed", 411 => "length_required", 413 => "body_too_large", 415 => "unsupported_encoding", 431 => "head_too_large", 501 => "not_implemented", 505 => "version_not_supported", _ => "invalid_request" }
+}

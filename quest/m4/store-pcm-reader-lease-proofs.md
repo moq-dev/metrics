@@ -19,10 +19,6 @@ Decided 2026-12-30 (maintainer, `/quest-plan`):
   - Document the newly proven claim in `rattle/metrics_store/README.md`'s `<!-- proven -->` table.
   - Regenerate and publish MIR (`nix develop --command quest gate snek prove --write --affected metrics_store`, `nix develop --command snek upload`) and pass `nix develop --command just ci --all`.
 
-## Required
-
-- [Assemble native x86-64 Linux Rattle server binary and HTTP/JSON API](/quest/m3/native-server-and-http.md) - stabilizes `metrics_store`'s reader API under real concurrent server integration before locking down Tier-B proofs
-
 ## Hosts
 
 - linux - Rattle proving and MIR regeneration require x86-64 or ARM64 Linux

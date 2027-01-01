@@ -1,0 +1,243 @@
+//! A bounded reader of JSON. One loop goes over the text, and what it finds is one flat list, so no nesting can use up a
+//! stack.
+
+use metrics_query::QueryError;
+use crate::text::push;
+
+/// Nesting beyond this has no meaning to any request or file.
+const MAX_DEPTH: usize = 16;
+/// Neither has an object with more names than this. Each new one is compared with all before it.
+const MAX_NAMES: usize = 16;
+
+#[derive(Eq, PartialEq, Drop)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    /// As it was written.
+    Number(String),
+    Text(String),
+    Array,
+    Object,
+}
+
+#[derive(Drop)]
+pub struct Node {
+    /// The name in the object that it is in.
+    pub key: Option<String>,
+    pub value: Value,
+    /// The place after all that is in it.
+    end: usize,
+}
+
+#[derive(Drop)]
+pub struct Document { nodes: Vec<Node> }
+
+#[derive(Copy, Clone, Drop)]
+struct Reader<'a> { text: &'a str, at: usize }
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+enum Expect { Value, FirstValue, Key, FirstKey, Next }
+
+impl<'a> Reader<'a> {
+    fn peek(&self) -> Option<u8> { self.text.as_bytes().get(self.at).copied() }
+    fn step(&mut self) { self.at = self.at.saturating_add(1); }
+
+    fn space(&mut self) {
+        for _ in self.at..self.text.len() {
+            if !matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) { return; }
+            self.step();
+        }
+    }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        if self.peek() != Some(byte) { return false; }
+        self.step();
+        true
+    }
+
+    fn word(&mut self, word: &str) -> Result<(), QueryError> {
+        let end = self.at.saturating_add(word.len());
+        if self.text.get(self.at..end) != Some(word) { return Err(QueryError::Invalid); }
+        self.at = end;
+        Ok(())
+    }
+
+    fn digits(&mut self) -> Result<(), QueryError> {
+        if !self.peek().map_or(false, |byte| byte.is_ascii_digit()) { return Err(QueryError::Invalid); }
+        for _ in self.at..self.text.len() {
+            if !self.peek().map_or(false, |byte| byte.is_ascii_digit()) { return Ok(()); }
+            self.step();
+        }
+        Ok(())
+    }
+
+    fn number(&mut self) -> Result<String, QueryError> {
+        let start = self.at;
+        self.eat(b'-');
+        if !self.eat(b'0') { self.digits()?; }
+        if self.eat(b'.') { self.digits()?; }
+        if self.eat(b'e') || self.eat(b'E') {
+            if !self.eat(b'+') { self.eat(b'-'); }
+            self.digits()?;
+        }
+        crate::text::own(self.text.get(start..self.at).ok_or(QueryError::Invalid)?)
+    }
+
+    fn unit(&mut self) -> Result<u32, QueryError> {
+        let end = self.at.saturating_add(4);
+        let digits = self.text.get(self.at..end).ok_or(QueryError::Invalid)?;
+        let mut unit = 0u32;
+        for byte in digits.as_bytes() {
+            let digit = (*byte as char).to_digit(16).ok_or(QueryError::Invalid)?;
+            unit = unit.saturating_mul(16).saturating_add(digit);
+        }
+        self.at = end;
+        Ok(unit)
+    }
+
+    fn escape(&mut self) -> Result<char, QueryError> {
+        let byte = self.peek().ok_or(QueryError::Invalid)?;
+        self.step();
+        Ok(match byte {
+            b'"' => '"',
+            b'\\' => '\\',
+            b'/' => '/',
+            b'b' => '\u{8}',
+            b'f' => '\u{c}',
+            b'n' => '\n',
+            b'r' => '\r',
+            b't' => '\t',
+            b'u' => {
+                let first = self.unit()?;
+                let code = if first >= 0xd800 && first < 0xdc00 {
+                    self.word("\\u")?;
+                    let second = self.unit()?;
+                    if second < 0xdc00 || second >= 0xe000 { return Err(QueryError::Invalid); }
+                    first.saturating_sub(0xd800).saturating_mul(0x400).saturating_add(second.saturating_sub(0xdc00)).saturating_add(0x1_0000)
+                } else { first };
+                char::from_u32(code).ok_or(QueryError::Invalid)?
+            }
+            _ => return Err(QueryError::Invalid),
+        })
+    }
+
+    /// A string, whose first quote comes next.
+    fn string(&mut self) -> Result<String, QueryError> {
+        if !self.eat(b'"') { return Err(QueryError::Invalid); }
+        let mut out = String::new();
+        let mut start = self.at;
+        for _ in self.at..self.text.len() {
+            let byte = self.peek().ok_or(QueryError::Invalid)?;
+            if byte < 32 { return Err(QueryError::Invalid); }
+            if byte != b'"' && byte != b'\\' { self.step(); continue; }
+            push(&mut out, self.text.get(start..self.at).ok_or(QueryError::Invalid)?)?;
+            self.step();
+            if byte == b'"' { return Ok(out); }
+            out.try_push(self.escape()?).map_err(|_| QueryError::Allocation)?;
+            start = self.at;
+        }
+        Err(QueryError::Invalid)
+    }
+
+    fn scalar(&mut self) -> Result<Value, QueryError> {
+        Ok(match self.peek() {
+            Some(b'"') => Value::Text(self.string()?),
+            Some(b't') => { self.word("true")?; Value::Bool(true) }
+            Some(b'f') => { self.word("false")?; Value::Bool(false) }
+            Some(b'n') => { self.word("null")?; Value::Null }
+            _ => Value::Number(self.number()?),
+        })
+    }
+}
+
+impl Document {
+    /// Reads one value with nothing after it. An object that has a name twice, or too many names, is refused.
+    pub fn parse(text: &str) -> Result<Document, QueryError> {
+        let mut reader = Reader { text, at: 0 };
+        let mut document = Document { nodes: Vec::new() };
+        let mut open: Vec<usize> = Vec::new();
+        let mut expect = Expect::Value;
+        let mut key = None;
+        // Every round takes at least one byte.
+        for _ in 0..text.len() {
+            reader.space();
+            let Some(byte) = reader.peek() else { return Err(QueryError::Invalid); };
+            let is_object = document.is_object(open.last().copied());
+            match expect {
+                Expect::Next => {
+                    reader.step();
+                    if byte == b',' { expect = if is_object { Expect::Key } else { Expect::Value }; }
+                    else { document.close(&mut open, byte, is_object)?; }
+                }
+                Expect::FirstKey | Expect::FirstValue if byte == b'}' || byte == b']' => {
+                    reader.step();
+                    document.close(&mut open, byte, is_object)?;
+                    expect = Expect::Next;
+                }
+                Expect::Key | Expect::FirstKey => {
+                    let name = reader.string()?;
+                    document.check_new(open.last().copied(), name.as_str())?;
+                    reader.space();
+                    if !reader.eat(b':') { return Err(QueryError::Invalid); }
+                    key = Some(name);
+                    expect = Expect::Value;
+                }
+                Expect::Value | Expect::FirstValue => {
+                    let is_open = byte == b'{' || byte == b'[';
+                    let value = if byte == b'{' { Value::Object } else if byte == b'[' { Value::Array } else { reader.scalar()? };
+                    let at = document.nodes.len();
+                    document.nodes.try_push(Node { key: key.take(), value, end: at.saturating_add(1) }).map_err(|_| QueryError::Allocation)?;
+                    expect = Expect::Next;
+                    if is_open {
+                        reader.step();
+                        if open.len() >= MAX_DEPTH { return Err(QueryError::Limit); }
+                        open.try_push(at).map_err(|_| QueryError::Allocation)?;
+                        expect = if byte == b'{' { Expect::FirstKey } else { Expect::FirstValue };
+                    }
+                }
+            }
+            if open.is_empty() && expect == Expect::Next {
+                reader.space();
+                return if reader.at == text.len() { Ok(document) } else { Err(QueryError::Invalid) };
+            }
+        }
+        Err(QueryError::Invalid)
+    }
+
+    fn is_object(&self, at: Option<usize>) -> bool { at.and_then(|at| self.nodes.get(at)).map_or(false, |node| node.value == Value::Object) }
+
+    fn close(&mut self, open: &mut Vec<usize>, byte: u8, is_object: bool) -> Result<(), QueryError> {
+        if byte != (if is_object { b'}' } else { b']' }) { return Err(QueryError::Invalid); }
+        let end = self.nodes.len();
+        let node = self.nodes.get_mut(open.pop().ok_or(QueryError::Invalid)?).ok_or(QueryError::Invalid)?;
+        node.end = end;
+        Ok(())
+    }
+
+    /// Refuses a name that an object, which is still open, has already or has no room for.
+    fn check_new(&self, object: Option<usize>, name: &str) -> Result<(), QueryError> {
+        let mut at = object.ok_or(QueryError::Invalid)?.saturating_add(1);
+        for _ in 0..MAX_NAMES {
+            let Some(node) = self.nodes.get(at) else { return Ok(()); };
+            if node.key.as_deref() == Some(name) { return Err(QueryError::Invalid); }
+            at = node.end;
+        }
+        Err(QueryError::Limit)
+    }
+
+    pub fn node(&self, at: usize) -> Option<&Node> { self.nodes.get(at) }
+    /// The first value in an array or object.
+    pub fn first(&self, parent: usize) -> Option<usize> { self.inside(parent, parent.saturating_add(1)) }
+    /// The one after it.
+    pub fn next(&self, parent: usize, at: usize) -> Option<usize> { self.inside(parent, self.nodes.get(at)?.end) }
+    fn inside(&self, parent: usize, at: usize) -> Option<usize> { if at < self.nodes.get(parent)?.end { Some(at) } else { None } }
+    pub fn len(&self) -> usize { self.nodes.len() }
+}
+
+impl Node {
+    pub fn text(&self) -> Result<&str, QueryError> { match &self.value { Value::Text(text) => Ok(text.as_str()), _ => Err(QueryError::Invalid) } }
+    pub fn bool(&self) -> Result<bool, QueryError> { match &self.value { Value::Bool(value) => Ok(*value), _ => Err(QueryError::Invalid) } }
+    pub fn whole(&self) -> Result<u64, QueryError> {
+        match &self.value { Value::Number(text) => crate::text::read_number(text.as_str()).ok_or(QueryError::Invalid), _ => Err(QueryError::Invalid) }
+    }
+}

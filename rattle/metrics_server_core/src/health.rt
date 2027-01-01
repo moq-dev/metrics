@@ -1,0 +1,96 @@
+//! What the server says of itself: to an operator as JSON, and to its own ring as metrics below `.self`.
+
+use metrics_core::{Grant, PrincipalRole};
+use metrics_query::QueryError;
+use metrics_store::{Envelope, StoreError};
+use metrics_wire::{Batch, CounterValue, GaugeValue, Labels, MetricSample, RunId, SampleValue, SeriesKind, WireError};
+use crate::engine::{Engine, Gate, envelope};
+use crate::text::{push, push_number, push_text};
+
+pub const OWN_SCOPE: &str = ".self";
+/// The emitter of the server's own metrics. Those of peers come from their grants, which don't have `.self`.
+const OWN_EMITTER: u64 = u64::MAX;
+
+#[derive(Copy, Clone, Drop)]
+struct Figure { name: &'static str, value: u64, is_total: bool }
+
+fn total(name: &'static str, value: u64) -> Figure { Figure { name, value, is_total: true } }
+fn level(name: &'static str, value: u64) -> Figure { Figure { name, value, is_total: false } }
+
+/// How many samples the server has of itself.
+pub const FIGURES: usize = 20;
+
+fn figures(engine: &Engine) -> [Figure; FIGURES] {
+    let (store, totals) = (engine.store(), engine.totals);
+    let ring = store.ring();
+    let stats = ring.stats();
+    [
+        total("samples", totals.samples),
+        total("batches", totals.batches),
+        total("refused", totals.refused),
+        total("queries", totals.queries),
+        total("failed_queries", totals.failed_queries),
+        total("clock_jumps", totals.clock_jumps),
+        total("flushes", totals.flushes),
+        total("compactions", totals.compactions),
+        total("cardinality_dropped", stats.cardinality_dropped),
+        total("late_dropped", stats.late_dropped),
+        total("future_dropped", stats.future_dropped),
+        total("kind_dropped", stats.kind_dropped),
+        total("range_dropped", stats.range_dropped),
+        total("bytes_dropped", stats.bytes_dropped),
+        total("folded", stats.folded),
+        total("unflushed_points", stats.unflushed_points),
+        level("series", ring.series_count() as u64),
+        level("ring_bytes", ring.memory_bytes()),
+        level("unflushed_records", store.logged().saturating_sub(store.covered())),
+        level("readers", store.reader_count() as u64),
+    ]
+}
+
+pub(crate) fn own_metrics(engine: &Engine, batch_id: u64) -> Result<Envelope, StoreError> {
+    let of_wire = |error: WireError| if error == WireError::Allocation { StoreError::Allocation } else { StoreError::Invalid };
+    let now_ms = engine.now_ms();
+    // Each start is a run of its own, so its batches never repeat those of the last one.
+    let run = RunId::new(engine.store().ring().ring_epoch()).map_err(of_wire)?;
+    let mut batch = Batch::new(run, batch_id);
+    for figure in &figures(engine) {
+        let mut name = String::new();
+        name.try_push_str("server.").map_err(|_| StoreError::Allocation)?;
+        name.try_push_str(figure.name).map_err(|_| StoreError::Allocation)?;
+        let sample = if figure.is_total {
+            MetricSample::new_typed(now_ms, OWN_SCOPE, name.as_str(), Labels::empty(), SeriesKind::CumulativeCounterInt, Some(engine.started_ms().min(now_ms)), SampleValue::Counter(CounterValue::Integer(figure.value)))
+        } else {
+            MetricSample::new_typed(now_ms, OWN_SCOPE, name.as_str(), Labels::empty(), SeriesKind::GaugeInt, None, SampleValue::Gauge(GaugeValue::Integer(i64::try_from(figure.value).unwrap_or(i64::MAX))))
+        };
+        batch.push_sample(sample.map_err(of_wire)?).map_err(of_wire)?;
+    }
+    let grant = Grant::parse(OWN_SCOPE).map_err(|_| StoreError::Allocation)?;
+    let mut batches = Vec::new();
+    batches.try_push(batch).map_err(|_| StoreError::Allocation)?;
+    envelope(OWN_EMITTER, grant, PrincipalRole::System, Labels::empty(), &batches)
+}
+
+/// The body of `GET /health`. `error` is the last thing that went wrong without failing a request.
+pub fn report(engine: &Engine, error: &str) -> Result<String, QueryError> {
+    let mut out = String::new();
+    push(&mut out, "{\"status\":")?;
+    let status = if engine.store().is_halted() { "halted" } else { match engine.gate() { Gate::Open => "ok", Gate::Flushing => "flushing_after_clock_jump", Gate::Unconfirmed => "clock_unconfirmed" } };
+    push_text(&mut out, status)?;
+    push(&mut out, ",\"scope\":")?;
+    push_text(&mut out, OWN_SCOPE)?;
+    push(&mut out, ",\"now_ms\":")?;
+    push_number(&mut out, engine.now_ms())?;
+    push(&mut out, ",\"started_ms\":")?;
+    push_number(&mut out, engine.started_ms())?;
+    for figure in &figures(engine) {
+        push(&mut out, ",")?;
+        push_text(&mut out, figure.name)?;
+        push(&mut out, ":")?;
+        push_number(&mut out, figure.value)?;
+    }
+    push(&mut out, ",\"last_error\":")?;
+    if error.is_empty() { push(&mut out, "null")?; } else { push_text(&mut out, error)?; }
+    push(&mut out, "}")?;
+    Ok(out)
+}

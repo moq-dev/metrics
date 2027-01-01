@@ -4,11 +4,11 @@
 //! pages, stores the file, the blocks and the checkpoint, and then calls `commit`. After a restart it calls `restore`,
 //! `seed_page`, `settle` and `replay`, in this order.
 
-use metrics_block::{Codec, Index, SeriesKind as BlockKind};
+use metrics_block::{BlockHash, Codec, Index, SeriesKind as BlockKind};
 use metrics_compact::set::BlockSet;
 use metrics_core::{Scope, ScopeSelector, TimeRange};
 use metrics_query::{AuthorizedPlan, QueryError};
-use metrics_ring::{CollectorTime, HashSeed, HotRing, IngestOutcome, Limits, LimitsConfig, PointKind, RingError, SealToken, SeriesKey, StreamKind};
+use metrics_ring::{CollectorTime, HashSeed, HotRing, IngestOutcome, Limits, LimitsConfig, PointKind, RingError, RingInitError, SealToken, SeriesKey, StreamKind};
 use metrics_ring::identity::Stamped;
 use metrics_wire::SamplePointValue;
 use metrics_wire::model::{Label, SeriesGroup};
@@ -23,6 +23,7 @@ use crate::error::StoreError;
 use crate::flush::{Flush, Sealing};
 use crate::frame::RangeFrame;
 use crate::historical::SnapshotValue;
+use crate::identity::Identities;
 use crate::history::{Import, live_anchor, stage};
 use crate::press::SealedBlock;
 use crate::reader::Reader;
@@ -58,6 +59,8 @@ pub struct StoreConfig {
     pub page_items: u32,
     /// How long samples wait for a flush, which is less than the live window.
     pub flush_ms: u64,
+    /// The live window: what is older is history. A silent series stays as long, and the clock may go ahead by as much.
+    pub window_ms: u64,
 }
 
 impl StoreConfig {
@@ -65,16 +68,20 @@ impl StoreConfig {
         StoreConfig {
             mode, max_ring_bytes: 256 << 20, max_series: 65_536, max_series_per_scope: 16_384, max_children_per_prefix: 1024,
             max_points_per_series: 4096, max_events_per_scope: 4096, max_emitters: 1024, max_requests: 65_536,
-            max_staged_bytes: 64 << 20, max_coverage_bytes: 256 << 20, page_items: 64, flush_ms: 30_000,
+            max_staged_bytes: 64 << 20, max_coverage_bytes: 256 << 20, page_items: 64, flush_ms: 30_000, window_ms: 900_000,
         }
     }
 
-    fn limits(&self) -> Result<Limits, StoreError> {
+    /// The bounds of the ring, if all of these go together.
+    pub fn limits(&self) -> Result<Limits, StoreError> {
         let mut limits = LimitsConfig::new(self.max_ring_bytes, self.max_series, self.max_series_per_scope, self.max_children_per_prefix);
         limits.max_points_per_series = self.max_points_per_series;
         limits.max_events_per_scope = self.max_events_per_scope;
         limits.max_events = self.max_events_per_scope.saturating_mul(4);
         limits.max_emitters = self.max_emitters;
+        limits.window_ms = self.window_ms;
+        limits.idle_ttl_ms = self.window_ms;
+        limits.max_clock_jump_ms = self.window_ms;
         if self.max_points_per_series <= MAX_BATCH_ITEMS || self.max_events_per_scope <= MAX_BATCH_ITEMS || self.page_items == 0 { return Err(StoreError::Invalid); }
         if self.flush_ms == 0 || self.flush_ms >= limits.window_ms.min(limits.idle_ttl_ms) || self.max_staged_bytes == 0 { return Err(StoreError::Invalid); }
         Limits::new(limits).map_err(|_| StoreError::Invalid)
@@ -105,6 +112,7 @@ pub struct Engine {
     ring: HotRing,
     dedup: DedupCheckpoint,
     coverage: Coverage,
+    identities: Identities,
     staged: Staged,
     pending: Option<Flush>,
     taken: Taken,
@@ -140,7 +148,7 @@ impl Engine {
         config.mode.validate()?;
         let limits = config.limits()?;
         let seed = HashSeed::new(key0, key1).ok_or(StoreError::Invalid)?;
-        let ring = HotRing::new(limits, seed, CollectorTime::new(now_ms)).map_err(|_| StoreError::Allocation)?;
+        let ring = HotRing::new(limits, seed, CollectorTime::new(now_ms)).map_err(|error| if error == RingInitError::AllocationFailed { StoreError::Allocation } else { StoreError::Invalid })?;
         let seed = HashSeed::new(key1, key0).ok_or(StoreError::Invalid)?;
         let readers = Readers::new(&ring, seed).map_err(|error| if error == QueryError::Allocation { StoreError::Allocation } else { StoreError::Invalid })?;
         Ok(Engine {
@@ -149,6 +157,7 @@ impl Engine {
             ring,
             dedup: DedupCheckpoint::new(config.max_emitters as usize, config.max_requests as usize, 0)?,
             coverage: Coverage::new(config.max_coverage_bytes),
+            identities: Identities::new(),
             staged: Staged::new(),
             pending: None,
             taken: Taken::nothing(),
@@ -259,17 +268,29 @@ impl Engine {
 
     fn cumulative(group: &SeriesGroup) -> Option<StreamKind> { StreamKind::from_series_kind(group.kind()).filter(|kind| kind.is_cumulative()) }
 
+    fn find(&self, import: Import<'_>, group: &SeriesGroup, kind: StreamKind) -> Option<SeriesKey> {
+        self.ring.find_series(group.scope(), group.name(), import.source.stamp(group.labels()), kind)
+    }
+
+    /// The digest that names a stream, with the key that the ring has for it if it does.
+    fn identify(&mut self, key: Option<SeriesKey>, import: Import<'_>, group: &SeriesGroup, kind: StreamKind) -> Result<BlockHash, StoreError> {
+        if let Some(id) = key.and_then(|key| self.identities.get(key)) { return Ok(id); }
+        let id = import.stream(group, kind)?.id;
+        if let Some(key) = key { self.identities.remember(key, id); }
+        Ok(id)
+    }
+
     /// Moves the live streams of a batch on to what is counted of them, so that they add only what is new. History did
     /// that, or they were gone from the ring.
     fn catch_up(&mut self, import: Import<'_>) -> Result<(), StoreError> {
         for group in import.batch.groups() {
             let Some(kind) = Engine::cumulative(group) else { continue; };
-            let stream = import.stream(group, kind)?;
-            let Some(span) = self.coverage.get(stream.id) else { continue; };
-            let key = self.ring.find_series(stream.scope, stream.name, stream.labels, kind);
+            let key = self.find(import, group, kind);
+            let id = self.identify(key, import, group, kind)?;
+            let Some(span) = self.coverage.get(id) else { continue; };
             let live_ms = key.and_then(|key| self.ring.series(key)?.state.last_ms);
             if live_ms.map_or(false, |live_ms| live_ms >= span.last.ts_ms) { continue; }
-            match self.ring.seed_cumulative_baseline(stream.scope, stream.name, stream.labels, span.last.start_ms, span.last.ts_ms, span.last.value.as_point()) {
+            match self.ring.seed_cumulative_baseline(group.scope(), group.name(), import.source.stamp(group.labels()), span.last.start_ms, span.last.ts_ms, span.last.value.as_point()) {
                 // Without room the ring counts nothing of the stream that it can't tell from what was counted.
                 Ok(_) | Err(RingError::Limit) => (),
                 Err(RingError::AllocationFailed) => return Err(StoreError::Allocation),
@@ -283,12 +304,12 @@ impl Engine {
     fn cover(&mut self, import: Import<'_>) -> Result<(), StoreError> {
         for group in import.batch.groups() {
             let Some(kind) = Engine::cumulative(group) else { continue; };
-            let stream = import.stream(group, kind)?;
-            let Some(key) = self.ring.find_series(stream.scope, stream.name, stream.labels, kind) else { continue; };
+            let Some(key) = self.find(import, group, kind) else { continue; };
             let Some(last) = live_anchor(&self.ring, key)? else { continue; };
-            if self.coverage.get(stream.id).is_some() { self.coverage.advance(stream.id, last)?; continue; }
+            let id = self.identify(Some(key), import, group, kind)?;
+            if self.coverage.get(id).is_some() { self.coverage.advance(id, last)?; continue; }
             let first = match self.first_of(key, group)? { Some(first) => first, None => last.copy()? };
-            self.coverage.cover(stream.id, first, last)?;
+            self.coverage.cover(id, first, last)?;
         }
         Ok(())
     }
@@ -319,8 +340,7 @@ impl Engine {
         if self.taken.samples <= room || self.taken.is_full { return Ok(()); }
         for group in import.batch.groups() {
             let Some(kind) = StreamKind::from_series_kind(group.kind()) else { continue; };
-            let stream = import.stream(group, kind)?;
-            let Some(key) = self.ring.find_series(stream.scope, stream.name, stream.labels, kind) else { continue; };
+            let Some(key) = self.find(import, group, kind) else { continue; };
             let (Some(first), Some(count)) = (self.ring.first_after(key, self.ring.flushed_cursor()), self.ring.series_point_count(key)) else { continue; };
             if count.saturating_sub(first) as u64 > room { self.taken.is_full = true; }
         }

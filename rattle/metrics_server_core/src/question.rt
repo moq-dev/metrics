@@ -1,0 +1,116 @@
+//! What a request asks: a plan that its sender may read, the steps to answer, and what the store has to read for them.
+
+use metrics_core::{Grant, TimeRange};
+use metrics_live::spec::Spec;
+use metrics_query::{AuthorizedPlan, EventRollup, GroupKey, QueryError, QueryKind};
+use metrics_query::canonical::name_plan;
+use metrics_query::parse::parse_authorized;
+use metrics_store::allows_width;
+use crate::json::Document;
+use crate::text::own;
+
+/// The most steps of one answer, which is a week of minutes.
+pub const MAX_STEPS: u64 = 10_080;
+
+/// The buckets of the rollups.
+const MINUTE_MS: u64 = 60_000;
+const HOUR_MS: u64 = 3_600_000;
+
+/// The body of `POST /v1/query`.
+#[derive(Eq, PartialEq, Drop)]
+pub struct Asked { pub query: String, pub start_ms: u64, pub end_ms: Option<u64> }
+
+impl Asked {
+    /// Each name counts once, and there are no others.
+    pub fn parse(body: &[u8]) -> Result<Asked, QueryError> {
+        let document = Document::parse(std::str::from_utf8(body).map_err(|_| QueryError::InvalidUtf8)?)?;
+        let mut query = None;
+        let mut start_ms = None;
+        let mut end_ms = None;
+        let mut at = document.first(0);
+        for _ in 0..document.len() {
+            let Some(place) = at else { break; };
+            let node = document.node(place).ok_or(QueryError::Invalid)?;
+            match node.key.as_deref() {
+                Some("query") => query = Some(own(node.text()?)?),
+                Some("start_ms") => start_ms = Some(node.whole()?),
+                Some("end_ms") => end_ms = Some(node.whole()?),
+                _ => return Err(QueryError::Invalid),
+            }
+            at = document.next(0, place);
+        }
+        match (query, start_ms) {
+            (Some(query), Some(start_ms)) => Ok(Asked { query, start_ms, end_ms }),
+            _ => Err(QueryError::Invalid),
+        }
+    }
+}
+
+/// What a plan that has steps says of its rows: what names them, and how much earlier than a step its points start.
+#[derive(Drop)]
+pub(crate) struct Method<'a> { pub(crate) keys: &'a [GroupKey], pub(crate) lead_ms: u64 }
+
+/// Nothing for a plan that lists events.
+pub(crate) fn method(plan: &AuthorizedPlan) -> Option<Method<'_>> {
+    let window = plan.window();
+    match plan.kind() {
+        QueryKind::Metrics { rate, aggregate, group_by, .. } => Some(Method { keys: group_by, lead_ms: Spec::new(*rate, aggregate, window.staleness_ms).horizon_ms() }),
+        // A count is of one step.
+        QueryKind::Events { rollup: Some(EventRollup::Count { group_by }), .. } => Some(Method { keys: group_by, lead_ms: window.every_ms }),
+        QueryKind::Events { rollup: None, .. } => None,
+    }
+}
+
+#[derive(Drop)]
+pub struct Question {
+    pub(crate) plan: AuthorizedPlan,
+    pub(crate) track: String,
+    pub(crate) start_ms: u64,
+    pub(crate) end_ms: u64,
+    pub(crate) every_ms: u64,
+    /// The first multiple of a step in the range, and how many there are.
+    pub(crate) first_ms: u64,
+    pub(crate) steps: u64,
+}
+
+impl Question {
+    /// Fails with `Unauthorized` if the grant doesn't have all of the plan's scopes. The range has its start, but not its
+    /// end, which is the time of the server without one.
+    pub fn new(asked: &Asked, grant: &Grant, now_ms: u64) -> Result<Question, QueryError> {
+        let plan = parse_authorized(asked.query.as_str(), grant)?;
+        let end_ms = asked.end_ms.unwrap_or(now_ms);
+        if asked.start_ms >= end_ms { return Err(QueryError::Invalid); }
+        let every_ms = plan.window().every_ms.max(1);
+        let first_ms = asked.start_ms.div_ceil(every_ms).checked_mul(every_ms).ok_or(QueryError::Overflow)?;
+        let steps = if first_ms >= end_ms { 0 } else { (end_ms - first_ms).div_ceil(every_ms) };
+        if method(&plan).is_some() && steps > MAX_STEPS { return Err(QueryError::Limit); }
+        let track = name_plan(plan.plan())?;
+        Ok(Question { plan, track, start_ms: asked.start_ms, end_ms, every_ms, first_ms, steps })
+    }
+
+    /// Where the plan could be followed live.
+    pub fn track(&self) -> &str { self.track.as_str() }
+    pub fn steps(&self) -> u64 { self.steps }
+
+    /// How long the buckets of the coarsest rollup are that could answer, or 1 if none can.
+    fn width_ms(&self) -> u64 {
+        if allows_width(&self.plan, HOUR_MS) { HOUR_MS } else if allows_width(&self.plan, MINUTE_MS) { MINUTE_MS } else { 1 }
+    }
+
+    /// How much earlier than a step its view is. A bucket ends right before the next one begins, so a rollup can't say what
+    /// is at the very step. Where one could answer, the last millisecond before the step counts instead, whatever is read.
+    /// So an answer doesn't change once its samples are rolled up.
+    pub(crate) fn lag_ms(&self) -> u64 { if self.width_ms() > 1 { 1 } else { 0 } }
+
+    /// What the store has to read: with the first step's whole window, and as far back as a silent series counts. It goes
+    /// from bucket to bucket of the coarsest tier whose buckets the steps have, as a tier only answers for whole ones.
+    pub fn range(&self) -> Option<TimeRange> {
+        let Some(method) = method(&self.plan) else { return TimeRange::closed(self.start_ms, self.end_ms); };
+        let last_ms = self.first_ms.saturating_add(self.every_ms.saturating_mul(self.steps.saturating_sub(1)));
+        let width_ms = self.width_ms().max(1);
+        let start_ms = self.first_ms.saturating_sub(method.lead_ms);
+        let start_ms = start_ms.saturating_sub(start_ms % width_ms);
+        let end_ms = last_ms.saturating_sub(self.lag_ms()).saturating_add(1);
+        TimeRange::closed(start_ms, end_ms.max(start_ms.saturating_add(width_ms)))
+    }
+}

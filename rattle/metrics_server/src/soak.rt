@@ -1,0 +1,195 @@
+//! Load for a server that runs, from inside of it: samples that are the same on every server and after every start, pushed
+//! through the store as a peer's are, and readers beside them. It is for tests and measurements.
+//!
+//! Every sample is a function of its series and of a tick, and ticks are multiples of a period since 1970. So two servers
+//! get the same batches with the same numbers, and one that was killed sends again what it doesn't know came through.
+
+use metrics_core::{Grant, PrincipalRole};
+use metrics_server_core::engine::{Refusal, envelope};
+use metrics_store::{Envelope, StoreError};
+use metrics_wire::{Batch, CounterValue, GaugeValue, Labels, MetricSample, RunId, SampleValue, SeriesKind, WireError};
+
+use crate::disk::join;
+use crate::fault::Fault;
+use crate::net::Rest;
+use crate::serve::Shared;
+use crate::sys::{Errno, NO_MEMORY, clocks, micros};
+use crate::tell::{plain, report};
+
+const EMITTER: u64 = 1;
+const RUN: u128 = 1;
+const DAY_MS: u64 = 86_400_000;
+const BATCH: u64 = 1000;
+/// How far the load may be behind before it leaves ticks out, and says so.
+const MAX_BEHIND_MS: u64 = 5000;
+
+#[derive(Clone, Copy, Drop)]
+pub struct Load {
+    /// How many series there are, of how many tenants, and how often each has a sample.
+    pub series: u64,
+    pub tenants: u64,
+    pub every_ms: u64,
+    /// For how long. Then the server goes on without it.
+    pub seconds: u64,
+    /// How long ago the first tick is. All since then come at once, as after an outage.
+    pub ago_seconds: u64,
+    /// Whether to follow a plan as well.
+    pub has_reader: bool,
+}
+
+impl Load {
+    /// Takes a setting of the load by its name. False if it isn't one, or the value isn't.
+    pub fn set(&mut self, name: &str, value: &str) -> bool {
+        let Ok(value) = value.parse::<u64>() else { return false; };
+        match name {
+            "series" => self.series = value,
+            "tenants" => self.tenants = value,
+            "every-ms" => self.every_ms = value,
+            "seconds" => self.seconds = value,
+            "ago-seconds" => self.ago_seconds = value,
+            "readers" => self.has_reader = value > 0,
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn is_valid(&self) -> bool { self.series > 0 && self.series <= 1_000_000 && self.tenants > 0 && self.tenants <= 1000 && self.every_ms >= 10 && self.every_ms <= 60_000 && self.ago_seconds <= 86_400 }
+}
+
+fn of_wire(error: WireError) -> StoreError { if error == WireError::Allocation { StoreError::Allocation } else { StoreError::Invalid } }
+
+/// The sample of a series at a tick. Of every four series three count, by a step of their own, since the day began. The
+/// other one is a level.
+fn sample(load: Load, series: u64, tick: u64) -> Result<MetricSample, StoreError> {
+    let at_ms = tick.saturating_mul(load.every_ms);
+    let text = |parts: &[&str]| join(parts).map_err(|_| StoreError::Allocation);
+    let scope = text(&["soak", plain(series % load.tenants.max(1)).as_str(), "/node"])?;
+    let mut labels = Labels::empty();
+    labels.insert("instance", plain(series).as_str()).map_err(of_wire)?;
+    labels.insert("region", match series / load.tenants.max(1) % 4 { 0 => "eu", 1 => "us", 2 => "ap", _ => "sa" }).map_err(of_wire)?;
+    if series / load.tenants.max(1) % 4 == 3 {
+        let level = i64::try_from(tick.wrapping_add(series) % 100).unwrap_or(0);
+        return MetricSample::new_typed(at_ms, scope.as_str(), "load", labels, SeriesKind::GaugeInt, None, SampleValue::Gauge(GaugeValue::Integer(level))).map_err(of_wire);
+    }
+    let start_ms = at_ms - at_ms % DAY_MS;
+    let ticks = (at_ms - start_ms) / load.every_ms.max(1);
+    let value = ticks.saturating_mul((series % 7).saturating_add(1));
+    MetricSample::new_typed(at_ms, scope.as_str(), "frames", labels, SeriesKind::CumulativeCounterInt, Some(start_ms), SampleValue::Counter(CounterValue::Integer(value))).map_err(of_wire)
+}
+
+/// Everything of one tick, which goes into the log as one record.
+fn tick_of(load: Load, tick: u64) -> Result<Envelope, StoreError> {
+    let run = RunId::new(RUN).map_err(of_wire)?;
+    let count = load.series.div_ceil(BATCH);
+    let mut batches = Vec::new();
+    for part in 0..count {
+        let mut batch = Batch::new(run, tick.saturating_mul(count).saturating_add(part));
+        let first = part.saturating_mul(BATCH);
+        for series in first..first.saturating_add(BATCH).min(load.series) { batch.push_sample(sample(load, series, tick)?).map_err(of_wire)?; }
+        batches.try_push(batch).map_err(|_| StoreError::Allocation)?;
+    }
+    envelope(EMITTER, Grant::Root, PrincipalRole::Relay, Labels::empty(), &batches)
+}
+
+/// The value that so many of a thousand are at or below.
+fn quantile(sorted: &[u64], per_mille: usize) -> u64 {
+    let at = sorted.len().saturating_mul(per_mille).div_ceil(1000).saturating_sub(1);
+    sorted.get(at).copied().unwrap_or(0)
+}
+
+/// What came of the load since the last line.
+#[derive(Drop)]
+struct Count { samples: u64, ticks: Vec<u64>, repeated: u64, refused: u64, skipped: u64 }
+
+impl Count {
+    fn new() -> Count { Count { samples: 0, ticks: Vec::new(), repeated: 0, refused: 0, skipped: 0 } }
+
+    #[partial]
+    #[unconfined]
+    fn say(&mut self, what: &str, passed: u64) {
+        self.ticks.sort_unstable();
+        let rate = self.samples.saturating_mul(1_000_000) / passed.max(1);
+        let ticks = self.ticks.as_slice();
+        report(&[
+            what, " samples=", plain(self.samples).as_str(), " rate=", plain(rate).as_str(), " ticks=", plain(ticks.len() as u64).as_str(),
+            " p50_us=", plain(quantile(ticks, 500)).as_str(), " p99_us=", plain(quantile(ticks, 990)).as_str(), " max_us=", plain(quantile(ticks, 1000)).as_str(),
+            " repeated=", plain(self.repeated).as_str(), " refused=", plain(self.refused).as_str(), " skipped=", plain(self.skipped).as_str(),
+        ]);
+    }
+}
+
+/// Pushes until the time is over or the bell rings.
+#[partial]
+#[unconfined]
+pub fn push(shared: &Shared, load: Load) -> Result<(), Errno> {
+    let mut rest = Rest::new(&shared.bell)?;
+    let every_ms = load.every_ms.max(1);
+    let ago_ms = load.ago_seconds.saturating_mul(1000);
+    let mut tick = clocks()?.0.saturating_sub(ago_ms) / every_ms;
+    let (began, mut said) = (micros(), micros());
+    let (mut all, mut recent) = (Count::new(), Count::new());
+    loop {
+        tick = tick.saturating_add(1);
+        let (now_ms, _) = clocks()?;
+        let due_ms = tick.saturating_mul(every_ms);
+        if due_ms > now_ms { if rest.sleep(due_ms - now_ms) { break; } }
+        else if now_ms - due_ms > ago_ms.saturating_add(MAX_BEHIND_MS) {
+            let next = now_ms / every_ms;
+            all.skipped = all.skipped.saturating_add(next.saturating_sub(tick));
+            recent.skipped = recent.skipped.saturating_add(next.saturating_sub(tick));
+            tick = next;
+        } else if rest.sleep(0) { break; }
+        let made = match tick_of(load, tick) { Ok(made) => made, Err(error) => { shared.store.note(Fault::Store(error)); return Ok(()); } };
+        let mut is_over = false;
+        loop {
+            let from = micros();
+            let result = shared.store.push(&made, load.series);
+            let took = micros().saturating_sub(from);
+            for count in [&mut all, &mut recent] {
+                match result {
+                    Ok(()) => { count.samples = count.samples.saturating_add(load.series); count.ticks.try_push(took).map_err(|_| NO_MEMORY)?; }
+                    Err(Refusal::Duplicate) => count.repeated = count.repeated.saturating_add(1),
+                    Err(_) => count.refused = count.refused.saturating_add(1),
+                }
+            }
+            // The very same batches again, as a peer does that doesn't know what came of them.
+            if !matches!(result, Err(Refusal::Backpressure | Refusal::ClockJump)) { break; }
+            if rest.sleep(every_ms) { is_over = true; break; }
+        }
+        let now = micros();
+        if now.saturating_sub(said) >= 10_000_000 { recent.say("soak:", now.saturating_sub(said)); recent = Count::new(); said = now; }
+        if is_over || now.saturating_sub(began) >= load.seconds.saturating_mul(1_000_000) { break; }
+    }
+    all.say("soak: done:", micros().saturating_sub(began));
+    Ok(())
+}
+
+/// Follows a plan of the first tenant until the bell rings, as a subscriber of its track would, and says what came.
+#[partial]
+#[unconfined]
+pub fn follow(shared: &Shared) -> Result<(), Errno> {
+    let mut rest = Rest::new(&shared.bell)?;
+    let (mut frames, mut points, mut opened, mut failed) = (0_u64, 0_u64, 0_u64, 0_u64);
+    let mut is_over = false;
+    while !is_over {
+        match shared.store.follow(QUERY) {
+            Err(_) => { failed = failed.saturating_add(1); is_over = rest.sleep(1000); }
+            Ok(id) => {
+                opened = opened.saturating_add(1);
+                loop {
+                    if rest.sleep(250) { is_over = true; break; }
+                    match shared.store.poll(id) {
+                        Ok(None) => {}
+                        Ok(Some(count)) => { frames = frames.saturating_add(1); points = points.saturating_add(count); }
+                        Err(_) => { failed = failed.saturating_add(1); break; }
+                    }
+                }
+                shared.store.cancel(id);
+            }
+        }
+    }
+    report(&["soak: live frames=", plain(frames).as_str(), " points=", plain(points).as_str(), " opened=", plain(opened).as_str(), " failed=", plain(failed).as_str()]);
+    Ok(())
+}
+
+const QUERY: &str = "metrics('soak0/**', 'frames') | rate(10s) | sum by (region)";

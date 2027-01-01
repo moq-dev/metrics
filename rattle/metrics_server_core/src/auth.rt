@@ -1,0 +1,183 @@
+//! Who may ask for what. The file with the credentials has only digests, so it gives nobody a token.
+
+use metrics_block::BlockHash;
+use metrics_core::{CoreError, Grant, PrincipalRole, Scope};
+use metrics_query::QueryError;
+use crate::json::{Document, Node, Value};
+
+/// The most credentials, and the most revoked ones.
+const MAX_CREDENTIALS: usize = 4096;
+
+/// What a route does with the scopes of a grant.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum Action {
+    /// Needs `subscribe`.
+    Query,
+    /// Needs `push`.
+    Push,
+    /// Is about the server itself, so it needs the role `system`.
+    Health,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum Denied {
+    /// Nobody that the table knows.
+    Unknown,
+    /// Known, but not for this.
+    Forbidden,
+    Revoked,
+}
+
+/// What proves who somebody is.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+enum Proof {
+    /// The SHA-256 of a bearer token.
+    Token(BlockHash),
+    /// The SHA-256 of a client certificate, which was checked against the authority already.
+    Certificate(BlockHash),
+}
+
+#[derive(Drop)]
+pub struct Principal { proof: Proof, grant: Grant, role: PrincipalRole, may_subscribe: bool, may_push: bool }
+
+impl Principal {
+    pub fn grant(&self) -> &Grant { &self.grant }
+    pub fn role(&self) -> PrincipalRole { self.role }
+
+    pub fn may(&self, action: Action) -> bool
+        ensures { result ≡ specs.permits action self.now }
+    {
+        match action { Action::Query => self.may_subscribe, Action::Push => self.may_push, Action::Health => matches!(self.role, PrincipalRole::System) }
+    }
+}
+
+#[derive(Drop)]
+pub struct AuthTable { principals: Vec<Principal>, revoked: Vec<BlockHash> }
+
+fn of_core(error: CoreError) -> QueryError { match error { CoreError::Invalid => QueryError::Invalid, CoreError::Allocation => QueryError::Allocation } }
+
+fn digest(node: &Node) -> Result<BlockHash, QueryError> {
+    let (high, low) = node.text()?.split_at_checked(32).ok_or(QueryError::Invalid)?;
+    Ok(BlockHash { high: half(high)?, low: half(low)? })
+}
+
+/// 32 hexadecimal digits.
+fn half(text: &str) -> Result<u128, QueryError> {
+    if text.len() != 32 { return Err(QueryError::Invalid); }
+    let mut value = 0u128;
+    for byte in text.as_bytes() {
+        let Some(digit) = (*byte as char).to_digit(16) else { return Err(QueryError::Invalid); };
+        value = (value << 4) | digit as u128;
+    }
+    Ok(value)
+}
+
+impl AuthTable {
+    pub fn new() -> AuthTable { AuthTable { principals: Vec::new(), revoked: Vec::new() } }
+    pub fn len(&self) -> usize { self.principals.len() }
+
+    /// Reads all of a file, or refuses all of it.
+    pub fn parse(text: &str) -> Result<AuthTable, QueryError> {
+        let document = Document::parse(text)?;
+        let mut table = AuthTable::new();
+        let mut at = document.first(0);
+        for _ in 0..document.len() {
+            let Some(place) = at else { break; };
+            let node = document.node(place).ok_or(QueryError::Invalid)?;
+            // Anything else has nothing in it, and would look like an empty list.
+            if node.value != Value::Array { return Err(QueryError::Invalid); }
+            let key = node.key.as_deref();
+            let mut inside = document.first(place);
+            for _ in 0..document.len() {
+                let Some(item) = inside else { break; };
+                match key {
+                    Some("credentials") => table.add(principal(&document, item)?)?,
+                    Some("revoked") => table.revoke(digest(document.node(item).ok_or(QueryError::Invalid)?)?)?,
+                    _ => return Err(QueryError::Invalid),
+                }
+                inside = document.next(place, item);
+            }
+            if !matches!(key, Some("credentials" | "revoked")) { return Err(QueryError::Invalid); }
+            at = document.next(0, place);
+        }
+        if table.principals.is_empty() { return Err(QueryError::Invalid); }
+        Ok(table)
+    }
+
+    fn add(&mut self, principal: Principal) -> Result<(), QueryError> {
+        if self.principals.len() >= MAX_CREDENTIALS { return Err(QueryError::Limit); }
+        // Which of two would count is anyone's guess.
+        if self.find(principal.proof).is_some() { return Err(QueryError::Invalid); }
+        self.principals.try_push(principal).map_err(|_| QueryError::Allocation)
+    }
+
+    fn revoke(&mut self, digest: BlockHash) -> Result<(), QueryError> {
+        if self.revoked.len() >= MAX_CREDENTIALS { return Err(QueryError::Limit); }
+        self.revoked.try_push(digest).map_err(|_| QueryError::Allocation)
+    }
+
+    fn find(&self, proof: Proof) -> Option<&Principal> {
+        for principal in &self.principals { if principal.proof == proof { return Some(principal); } }
+        None
+    }
+
+    fn is_revoked(&self, digest: BlockHash) -> bool {
+        for revoked in &self.revoked { if *revoked == digest { return true; } }
+        false
+    }
+
+    /// Whom a request is from. A certificate that was revoked is refused whatever token comes with it, and one that is known
+    /// counts before a token.
+    pub fn identify(&self, token: Option<&str>, certificate: Option<&[u8; 32]>) -> Result<&Principal, Denied> {
+        if let Some(certificate) = certificate {
+            let certificate = BlockHash::from_bytes(certificate).ok_or(Denied::Unknown)?;
+            if self.is_revoked(certificate) { return Err(Denied::Revoked); }
+            if let Some(principal) = self.find(Proof::Certificate(certificate)) { return Ok(principal); }
+        }
+        let Some(token) = token else { return Err(Denied::Unknown); };
+        // Without memory for it nobody is known.
+        let Ok(digest) = BlockHash::of(token.as_bytes()) else { return Err(Denied::Unknown); };
+        if self.is_revoked(digest) { return Err(Denied::Revoked); }
+        self.find(Proof::Token(digest)).ok_or(Denied::Unknown)
+    }
+
+    /// The same, for what a route does.
+    pub fn authorize(&self, token: Option<&str>, certificate: Option<&[u8; 32]>, action: Action) -> Result<&Principal, Denied>
+        ensures { (who : _) → result ≡ Ok who → specs.permits action who.now ≡ true }
+    {
+        let principal = self.identify(token, certificate)?;
+        if principal.may(action) { Ok(principal) } else { Err(Denied::Forbidden) }
+    }
+}
+
+fn principal(document: &Document, at: usize) -> Result<Principal, QueryError> {
+    let mut proof = None;
+    let mut grant = None;
+    let mut role = None;
+    let mut may_subscribe = false;
+    let mut may_push = false;
+    let mut inside = document.first(at);
+    for _ in 0..document.len() {
+        let Some(place) = inside else { break; };
+        let node = document.node(place).ok_or(QueryError::Invalid)?;
+        match node.key.as_deref() {
+            Some("token_sha256") if proof.is_none() => proof = Some(Proof::Token(digest(node)?)),
+            Some("certificate_sha256") if proof.is_none() => proof = Some(Proof::Certificate(digest(node)?)),
+            Some("scope") => grant = Some(Grant::Prefix(Scope::parse(node.text()?).map_err(of_core)?)),
+            Some("role") => role = Some(match node.text()? { "tenant" => PrincipalRole::Tenant, "relay" => PrincipalRole::Relay, "system" => PrincipalRole::System, _ => return Err(QueryError::Invalid) }),
+            Some("subscribe") => may_subscribe = node.bool()?,
+            Some("push") => may_push = node.bool()?,
+            // For whoever reads the file.
+            Some("name") => { node.text()?; }
+            _ => return Err(QueryError::Invalid),
+        }
+        inside = document.next(at, place);
+    }
+    let (Some(proof), Some(role)) = (proof, role) else { return Err(QueryError::Invalid); };
+    let grant = match grant {
+        Some(grant) => grant,
+        // All scopes are never what a tenant's credential means.
+        None => if role == PrincipalRole::Tenant { return Err(QueryError::Invalid); } else { Grant::Root },
+    };
+    Ok(Principal { proof, grant, role, may_subscribe, may_push })
+}

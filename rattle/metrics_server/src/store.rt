@@ -1,0 +1,689 @@
+//! Drives the engine with files. The order of the steps is here, and so is what a failed one leaves behind. What a batch,
+//! a block or a checkpoint is, and whether one counts, is up to `metrics_store`.
+//!
+//! The directory of the log has
+//!
+//! * `<first record>.log`, segments of the log. Each flush starts a new one, and so does a write that failed.
+//! * `<flush>.flush`, all blocks of a flush and its checkpoint in one file. This is the flush's commit point: once it is
+//!   there, a restart stores the rest of it again, byte for byte.
+//! * `checkpoint`, a copy of that of the last flush whose blocks are all in their places.
+//!
+//! One lock is around all of it. While a flush waits, the engine takes no batch and starts no reader anyway. Blocks never
+//! change, so they are read without that lock. The one around the cache may be taken while the first is held and never the
+//! other way around: it has a level, so whoever has it can't wait for anything.
+
+use std::sync::{Leveled, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use metrics_core::{Grant, SeededState, TimeRange};
+use metrics_query::AuthorizedPlan;
+use metrics_query::parse::parse_authorized;
+use metrics_server_core::auth::Principal;
+use metrics_server_core::clock::Reading;
+use metrics_server_core::config::{ConfigError, ServerConfig};
+use metrics_server_core::engine::{Engine, Gate, Refusal};
+use metrics_server_core::http::{self, Request};
+use metrics_server_core::question::{Asked, Question};
+use metrics_store::{BlockCache, Envelope, FlushFile, RangeFrame, StoreError, StreamId};
+use metrics_block::Index;
+use crate::disk::{Log, Objects, STAGING, join, number, numbered};
+use crate::fault::{Fault, disk, query, store};
+use crate::sys::{Directory, EXISTS, Kind, NOT_FOUND, clocks};
+use crate::zstd;
+
+const CHECKPOINT: &str = "checkpoint";
+
+/// A file of the log.
+#[derive(Drop)]
+struct Segment {
+    name: String,
+    first: u64,
+    /// How many records are whole, and how long they are together.
+    records: u64,
+    len: u64,
+}
+
+impl Segment {
+    fn new(first: u64) -> Result<Segment, Fault> {
+        Ok(Segment { name: join(&[number(first).map_err(disk)?.as_str(), ".log"]).map_err(disk)?, first, records: 0, len: 0 })
+    }
+
+    /// Whether every record in it is in a flush.
+    fn is_covered(&self, covered: u64) -> bool { self.first.saturating_add(self.records) <= covered.saturating_add(1) }
+}
+
+/// A file of a flush, and when that was sealed.
+#[derive(Clone, Copy, Drop)]
+struct Flushed { sequence: u64, sealed_ms: u64 }
+
+fn flush_name(sequence: u64) -> Result<String, Fault> { join(&[number(sequence).map_err(disk)?.as_str(), ".flush"]).map_err(disk) }
+
+/// Whether a name is one that `Log::replace` gives to a flush or checkpoint until it is whole.
+fn is_staged(name: &str) -> bool { name.strip_suffix(STAGING).map_or(false, |name| name == CHECKPOINT || numbered(name, ".flush").is_some()) }
+
+/// What the lock is around.
+#[derive(Drop)]
+pub struct Held {
+    pub engine: Engine,
+    log: Log,
+    segments: Vec<Segment>,
+    flushes: Vec<Flushed>,
+    /// How much of the flush that waits is done, so that another try goes on from there.
+    is_filed: bool,
+    published: usize,
+    /// Whether the last segment goes on. A new one starts after each flush and each write that failed.
+    is_open: bool,
+    /// Whether the last segment may have more than its whole records.
+    is_torn: bool,
+    /// The last thing that went wrong without failing a call.
+    pub error: String,
+}
+
+pub struct Store {
+    held: RwLock<Held>,
+    cache: Mutex<BlockCache, Leveled>,
+    objects: Objects,
+    ghost levels: { cache ≡ specs.at 0 },
+}
+
+impl Drop for Store {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self);
+}
+
+/// Why a start fails.
+#[derive(Clone, Copy, Drop)]
+pub enum StartError { Config(ConfigError), Fault(Fault) }
+
+impl Store {
+    /// Brings back all that was acknowledged. It changes nothing of what it can't read, and fails.
+    #[partial]
+    #[unconfined]
+    pub fn open(config: &ServerConfig, data: &Directory, (key0, key1): (u64, u64), now: Reading) -> Result<Store, StartError> {
+        let engine = Engine::new(config, key0, key1, now).map_err(StartError::Config)?;
+        let store = Store::empty(engine, config.cache_bytes, data).map_err(StartError::Fault)?;
+        store.recover().map_err(StartError::Fault)?;
+        Ok(store)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn empty(engine: Engine, cache_bytes: u64, data: &Directory) -> Result<Store, Fault> {
+        data.make_child("log").map_err(disk)?;
+        data.make_child("blocks").map_err(disk)?;
+        let log = Log::open(data.child("log").map_err(disk)?).map_err(disk)?;
+        let objects = Objects::open(data.child("blocks").map_err(disk)?).map_err(disk)?;
+        let held = Held {
+            engine, log, segments: Vec::new(), flushes: Vec::new(), is_filed: false, published: 0, is_open: false, is_torn: false, error: String::new(),
+        };
+        Ok(Store { held: RwLock::new(held), cache: Mutex::with_level(BlockCache::new(cache_bytes).map_err(store)?), objects })
+    }
+
+    #[partial]
+    #[unconfined]
+    fn recover(&self) -> Result<(), Fault> {
+        let mut held = self.held.write();
+        let result = held.recover(self);
+        drop(held);
+        result
+    }
+
+    pub fn objects(&self) -> &Objects { &self.objects }
+
+    /// All of the store. Nobody else gets at it until the guard goes.
+    #[partial]
+    #[unconfined]
+    pub fn hold(&self) -> RwLockWriteGuard<'_, Held> { self.held.write() }
+
+    /// The same, for those who only look, which may be many at a time.
+    #[partial]
+    #[unconfined]
+    pub fn look(&self) -> RwLockReadGuard<'_, Held> { self.held.read() }
+
+    /// Takes all batches of an envelope, or nothing of it. They are on disk after that, unless the operator chose a store
+    /// without a log.
+    #[partial]
+    #[unconfined]
+    pub fn push(&self, envelope: &Envelope, samples: u64) -> Result<(), Refusal> {
+        let mut held = self.hold();
+        let result = held.push(self, envelope, samples);
+        if result.is_err() { held.engine.totals.refused = held.engine.totals.refused.saturating_add(1); }
+        drop(held);
+        result
+    }
+
+    /// Looks at the clock, and does what that asks for. After a jump that both clocks have, all that was taken is stored
+    /// before the new time counts. Until then nobody is served.
+    #[partial]
+    #[unconfined]
+    pub fn tick(&self, now: Reading) -> Result<Gate, Fault> {
+        let mut held = self.hold();
+        let result = held.tick(self, now);
+        drop(held);
+        result
+    }
+
+    /// Stores everything, for the last time.
+    #[partial]
+    #[unconfined]
+    pub fn finish(&self) -> Result<(), Fault> {
+        let mut held = self.hold();
+        let result = held.flush_all(self);
+        drop(held);
+        result
+    }
+
+    /// Answers a request from the stored tiers and what the ring has beyond them. Nothing if nobody is served now.
+    #[partial]
+    #[unconfined]
+    pub fn answer(&self, request: &Request<'_>, principal: &Principal) -> Result<Option<String>, Fault> {
+        let mut result = self.answer_once(request, principal);
+        for _ in 0..2 {
+            // A block was replaced before this could hold it, so the listing is old.
+            if !matches!(result, Err(fault) if fault.is_gone()) { break; }
+            result = self.answer_once(request, principal);
+        }
+        let mut held = self.hold();
+        let totals = &mut held.engine.totals;
+        totals.queries = totals.queries.saturating_add(1);
+        if result.is_err() { totals.failed_queries = totals.failed_queries.saturating_add(1); }
+        drop(held);
+        result
+    }
+
+    #[partial]
+    #[unconfined]
+    fn answer_once(&self, request: &Request<'_>, principal: &Principal) -> Result<Option<String>, Fault> {
+        // What a peer wrote is read before anybody waits for the store.
+        let asked = Asked::parse(request.body).map_err(query)?;
+        let held = self.look();
+        let (is_steady, now_ms) = (held.is_steady(), held.engine.now_ms());
+        drop(held);
+        if !is_steady { return Ok(None); }
+        let (question, plan) = http::question(&asked, principal, now_ms).map_err(query)?;
+        let mut held = self.hold();
+        let opened = held.open(self, &question, plan);
+        drop(held);
+        let Some(id) = opened? else { return Ok(None); };
+        let result = self.gather(id);
+        if result.is_err() { self.cancel(id); }
+        let (frame, seeds) = result?;
+        // Nobody waits for the evaluation.
+        Ok(Some(metrics_server_core::answer::answer(&question, frame, &seeds).map_err(query)?))
+    }
+
+    /// Lets go of all that a reader holds.
+    #[partial]
+    #[unconfined]
+    pub fn cancel(&self, id: StreamId) {
+        let mut held = self.hold();
+        held.engine.store_mut().cancel(id);
+        drop(held);
+    }
+
+    /// Starts to follow a plan from now on. Its history was read already when this gives its number.
+    #[partial]
+    #[unconfined]
+    pub fn follow(&self, text: &str) -> Result<StreamId, Fault> {
+        let mut held = self.hold();
+        let opened = held.follow(self, text);
+        drop(held);
+        let id = opened?;
+        if let Err(fault) = self.gather(id) { self.cancel(id); return Err(fault); }
+        Ok(id)
+    }
+
+    /// How many points came for a reader since the last time, or nothing if it is too soon or none did.
+    #[partial]
+    #[unconfined]
+    pub fn poll(&self, id: StreamId) -> Result<Option<u64>, Fault> {
+        let mut held = self.hold();
+        let now_ms = held.engine.now_ms();
+        let polled = held.engine.store_mut().poll(id, now_ms);
+        drop(held);
+        let Some(frame) = polled.map_err(query)? else { return Ok(None); };
+        let mut points = 0_u64;
+        for series in 0..frame.series_count() { points = points.saturating_add(frame.point_count(series).unwrap_or(0) as u64); }
+        Ok(Some(points))
+    }
+
+    /// Reads what a reader wants: first the footers of blocks, until it is clear which pages it needs, and then those.
+    #[partial]
+    #[unconfined]
+    pub fn gather(&self, id: StreamId) -> Result<(RangeFrame, SeededState), Fault> {
+        loop {
+            let mut held = self.hold();
+            let wanted = held.wants(id);
+            drop(held);
+            let key = match wanted? { Wants::Block(key) => key, Wants::Plan => continue, Wants::Nothing => break };
+            let block = self.block(key.as_str())?;
+            let mut held = self.hold();
+            let result = held.engine.store_mut().add_block(id, block.as_slice());
+            drop(held);
+            result.map_err(query)?;
+        }
+        let mut open: Option<(String, Vec<u8>, Index)> = None;
+        loop {
+            let held = self.look();
+            let wanted = held.wants_page(id);
+            drop(held);
+            let Some((key, page)) = wanted? else { break; };
+            let is_open = match &open { Some((opened, ..)) => opened.as_str() == key.as_str(), None => false };
+            if !is_open {
+                let block = self.block(key.as_str())?;
+                let index = open_index(block.as_slice())?;
+                open = Some((key, block, index));
+            }
+            let Some((_, block, index)) = &open else { return Err(Fault::Store(StoreError::Invalid)); };
+            let raw = raw_page(index, page, block.as_slice())?;
+            let mut held = self.hold();
+            let result = held.engine.store_mut().supply_page(id, raw.as_slice());
+            drop(held);
+            result.map_err(query)?;
+        }
+        let mut held = self.hold();
+        let (frame, seeds) = (held.engine.store_mut().take_history(id), held.engine.seeds());
+        drop(held);
+        Ok((frame.map_err(query)?, seeds))
+    }
+
+    /// A stored block, whose hash is checked unless it is in the cache.
+    #[partial]
+    #[unconfined]
+    pub fn block(&self, key: &str) -> Result<Vec<u8>, Fault> {
+        let mut cache = self.cache.lock();
+        let cached = cache.get(key);
+        cache.unlock();
+        if let Ok(block) = cached { return Ok(block); }
+        let block = self.objects.get(key).map_err(disk)?;
+        metrics_store::check_block(key, block.as_slice()).map_err(store)?;
+        self.remember(key, block.as_slice());
+        Ok(block)
+    }
+
+    /// Keeps a block for readers. Without memory for it, they get it from disk.
+    #[partial]
+    #[unconfined]
+    fn remember(&self, key: &str, block: &[u8]) {
+        let mut cache = self.cache.lock();
+        cache.insert_block(key, block).ok();
+        cache.unlock();
+    }
+
+    /// Stores a block below its name.
+    #[partial]
+    #[unconfined]
+    pub fn publish(&self, key: &str, block: &[u8]) -> Result<(), Fault> {
+        match self.objects.put(key, block) {
+            Ok(()) => {}
+            Err(EXISTS) => return Err(Fault::Store(StoreError::Conflict)),
+            Err(errno) => return Err(Fault::Disk(errno)),
+        }
+        self.remember(key, block);
+        Ok(())
+    }
+
+    /// Keeps what went wrong for `/health`.
+    #[partial]
+    #[unconfined]
+    pub fn note(&self, fault: Fault) {
+        let said = fault.explain();
+        let mut held = self.hold();
+        held.error = said;
+        drop(held);
+    }
+}
+
+/// What a reader needs before it can say which pages it reads.
+#[derive(Drop)]
+enum Wants { Block(String), Plan, Nothing }
+
+impl Held {
+    #[partial]
+    #[unconfined]
+    fn recover(&mut self, store_of: &Store) -> Result<(), Fault> {
+        self.find_files()?;
+        let files = self.restore(store_of)?;
+        // The last totals come before anything is replayed, and before any stream counts as forgotten.
+        for file in &files {
+            for at in 0..file.block_count() { self.seed(file.block(at).ok_or(Fault::Store(StoreError::Corrupt))?)?; }
+        }
+        drop(files);
+        self.engine.store_mut().settle();
+        for records in self.read_log()? {
+            let mut from = 0;
+            while let Some(record) = metrics_store::record_at(records.as_slice(), from).map_err(store)? {
+                if self.engine.needs_flush() { self.flush(store_of)?; }
+                let now_ms = self.engine.now_ms();
+                let payload = records.get(record.start..record.end).ok_or(Fault::Store(StoreError::Corrupt))?;
+                self.engine.store_mut().replay(now_ms, payload).map_err(store)?;
+                from = record.next;
+            }
+        }
+        self.drop_covered();
+        Ok(())
+    }
+
+    #[partial]
+    #[unconfined]
+    fn find_files(&mut self) -> Result<(), Fault> {
+        let mut staged = Vec::new();
+        for (name, kind) in self.log.list().map_err(disk)? {
+            let text = name.as_str();
+            if kind != Kind::File { return Err(Fault::UnknownFile); }
+            if is_staged(text) {
+                staged.try_push(name).map_err(|_| Fault::Store(StoreError::Allocation))?;
+            } else if let Some(first) = numbered(text, ".log") {
+                self.segments.try_push(Segment::new(first)?).map_err(|_| Fault::Store(StoreError::Allocation))?;
+            } else if let Some(sequence) = numbered(text, ".flush") {
+                self.flushes.try_push(Flushed { sequence, sealed_ms: 0 }).map_err(|_| Fault::Store(StoreError::Allocation))?;
+            } else if text != CHECKPOINT && text != "lock" {
+                return Err(Fault::UnknownFile);
+            }
+        }
+        // They were never put in their places, so nothing counts on them. In a directory of somebody else none is taken away.
+        for name in &staged { self.log.remove(name.as_str()).map_err(disk)?; }
+        self.segments.sort_unstable_by_key(|segment| segment.first);
+        self.flushes.sort_unstable_by_key(|flush| flush.sequence);
+        Ok(())
+    }
+
+    /// Goes on from the last flush, and first stores the rest of one that was cut off. Gives the flushes that are here.
+    #[partial]
+    #[unconfined]
+    fn restore(&mut self, store_of: &Store) -> Result<Vec<FlushFile>, Fault> {
+        let checkpoint = match self.log.read(CHECKPOINT) { Ok(bytes) => Some(bytes), Err(NOT_FOUND) => None, Err(errno) => return Err(Fault::Disk(errno)) };
+        let mut files = Vec::new();
+        for flush in &mut self.flushes {
+            let bytes = self.log.read(flush_name(flush.sequence)?.as_str()).map_err(disk)?;
+            let file = FlushFile::decode(bytes.as_slice()).map_err(store)?;
+            if file.sequence() != flush.sequence { return Err(Fault::Store(StoreError::Corrupt)); }
+            flush.sealed_ms = file.sealed_ms();
+            files.try_push(file).map_err(|_| Fault::Store(StoreError::Allocation))?;
+        }
+        let stored = match &checkpoint { Some(checkpoint) => metrics_store::checkpoint_sequence(checkpoint.as_slice()).map_err(store)?, None => 0 };
+        let Some(newest) = files.last() else {
+            // The last flush always stays, so without one there was none.
+            return if checkpoint.is_none() { Ok(files) } else { Err(Fault::Store(StoreError::Corrupt)) };
+        };
+        if stored.checked_add(1) == Some(newest.sequence()) {
+            for at in 0..newest.block_count() {
+                let (Some(key), Some(block)) = (newest.key(at), newest.block(at)) else { return Err(Fault::Store(StoreError::Corrupt)); };
+                store_of.publish(key, block)?;
+            }
+            self.log.replace(CHECKPOINT, newest.checkpoint()).map_err(disk)?;
+        } else if stored != newest.sequence() {
+            return Err(Fault::Store(StoreError::Corrupt));
+        }
+        self.engine.store_mut().restore(newest.checkpoint()).map_err(store)?;
+        Ok(files)
+    }
+
+    fn seed(&mut self, block: &[u8]) -> Result<(), Fault> {
+        metrics_block::block::verify(block).map_err(|_| Fault::Store(StoreError::Corrupt))?;
+        let index = open_index(block)?;
+        for page in 0..index.page_count() {
+            let raw = raw_page(&index, page, block)?;
+            self.engine.store_mut().seed_page(&index, page, raw.as_slice()).map_err(store)?;
+        }
+        Ok(())
+    }
+
+    /// Reads and checks all segments before any of them counts, and cuts off what a crash left at the end.
+    #[partial]
+    #[unconfined]
+    fn read_log(&mut self) -> Result<Vec<Vec<u8>>, Fault> {
+        let mut logs = Vec::new();
+        let count = self.segments.len();
+        for (at, segment) in self.segments.iter_mut().enumerate() {
+            let mut bytes = self.log.read(segment.name.as_str()).map_err(disk)?;
+            let whole = metrics_store::scan_segment(bytes.as_slice(), at.saturating_add(1) == count).map_err(store)?;
+            if whole != bytes.len() {
+                self.log.truncate(segment.name.as_str(), whole as u64).map_err(disk)?;
+                bytes.truncate(whole);
+            }
+            segment.len = whole as u64;
+            let mut from = 0;
+            while let Some(record) = metrics_store::record_at(bytes.as_slice(), from).map_err(store)? {
+                segment.records = segment.records.saturating_add(1);
+                from = record.next;
+            }
+            logs.try_push(bytes).map_err(|_| Fault::Store(StoreError::Allocation))?;
+        }
+        Ok(logs)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn push(&mut self, store_of: &Store, envelope: &Envelope, samples: u64) -> Result<(), Refusal> {
+        if self.engine.is_open() && !self.is_steady() { return Err(Refusal::ClockJump); }
+        // A record that nobody knows the end of has to be gone before the log goes on.
+        if let Err(fault) = self.mend() { self.error = fault.explain(); return Err(Refusal::Backpressure); }
+        // What is refused for good doesn't wait for a flush, and doesn't cause one either.
+        match self.engine.admit(envelope) { Ok(()) | Err(Refusal::Backpressure) => {} Err(refusal) => return Err(refusal) }
+        if self.engine.needs_flush() {
+            if let Err(fault) = self.flush(store_of) {
+                self.error = fault.explain();
+                return Err(if self.engine.store().is_halted() { Refusal::Halted } else { Refusal::Backpressure });
+            }
+        }
+        self.engine.admit(envelope)?;
+        if self.engine.store().has_log() {
+            let record = self.engine.record(envelope)?;
+            if let Err(fault) = self.write(record.as_slice()) {
+                self.error = fault.explain();
+                // Part of it may come back with the log, so the sender has to send the very same batches again.
+                return Err(Refusal::Backpressure);
+            }
+        }
+        self.engine.apply(envelope, samples)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn write(&mut self, record: &[u8]) -> Result<(), Fault> {
+        if !self.is_open {
+            let segment = Segment::new(self.engine.store().logged().saturating_add(1))?;
+            self.segments.try_push(segment).map_err(|_| Fault::Store(StoreError::Allocation))?;
+            self.is_open = true;
+        }
+        let Some(segment) = self.segments.last_mut() else { return Err(Fault::Store(StoreError::Invalid)); };
+        if let Err(errno) = self.log.append(segment.name.as_str(), record) {
+            self.is_torn = true;
+            return Err(Fault::Disk(errno));
+        }
+        segment.records = segment.records.saturating_add(1);
+        segment.len = segment.len.saturating_add(record.len() as u64);
+        Ok(())
+    }
+
+    /// Takes back whatever a failed write left. The log then goes on in a new segment.
+    #[partial]
+    #[unconfined]
+    fn mend(&mut self) -> Result<(), Fault> {
+        if !self.is_torn { return Ok(()); }
+        let mut is_empty = false;
+        if let Some(segment) = self.segments.last() {
+            self.log.truncate(segment.name.as_str(), segment.len).map_err(disk)?;
+            is_empty = segment.records == 0;
+            if is_empty { self.log.remove(segment.name.as_str()).map_err(disk)?; }
+        }
+        if is_empty { self.segments.pop(); }
+        self.is_torn = false;
+        self.is_open = false;
+        Ok(())
+    }
+
+    /// Whether anybody is served at the time that it is now. After a jump nobody is, even before `tick` sees that.
+    #[partial]
+    #[unconfined]
+    fn is_steady(&self) -> bool { match clocks() { Ok((wall, boot)) => self.engine.is_steady(Reading::new(wall, boot)), Err(_) => false } }
+
+    #[partial]
+    #[unconfined]
+    fn tick(&mut self, store_of: &Store, now: Reading) -> Result<Gate, Fault> {
+        match self.engine.observe(now) {
+            Gate::Unconfirmed => return Ok(Gate::Unconfirmed),
+            Gate::Open => { if self.engine.needs_flush() { self.flush(store_of)?; } return Ok(Gate::Open); }
+            Gate::Flushing => {}
+        }
+        self.flush_all(store_of)?;
+        self.engine.resume(now).ok();
+        Ok(self.engine.gate())
+    }
+
+    /// The first flush may only end one that is from before some of what is here.
+    #[partial]
+    #[unconfined]
+    fn flush_all(&mut self, store_of: &Store) -> Result<(), Fault> {
+        for _ in 0..2 { if !self.flush(store_of)? { break; } }
+        Ok(())
+    }
+
+    /// Stores everything that isn't yet, and says whether there was anything. After an error, another call goes on with the
+    /// same flush where this one stopped.
+    #[partial]
+    #[unconfined]
+    fn flush(&mut self, store_of: &Store) -> Result<bool, Fault> {
+        self.mend()?;
+        if self.engine.store().pending_sequence() == 0 { self.is_filed = false; self.published = 0; }
+        let now_ms = self.engine.now_ms();
+        if !self.engine.store_mut().seal(now_ms).map_err(store)? { return Ok(false); }
+        // The records from here on are of the next flush.
+        self.is_open = false;
+        while let Some(page) = self.engine.store().page() {
+            let stored = zstd::compress(page)?;
+            self.engine.store_mut().supply(stored).map_err(store)?;
+        }
+        self.engine.store_mut().close().map_err(store)?;
+        let sequence = self.engine.store().pending_sequence();
+        if !self.is_filed {
+            let file = self.engine.store().flush_file().ok_or(Fault::Store(StoreError::Invalid))?;
+            self.log.replace(flush_name(sequence)?.as_str(), file).map_err(disk)?;
+            self.is_filed = true;
+        }
+        while self.published < self.engine.store().flush_block_count() {
+            let engine = self.engine.store();
+            let (Some(key), Some(block)) = (engine.flush_key(self.published), engine.flush_bytes(self.published)) else { return Err(Fault::Store(StoreError::Invalid)); };
+            store_of.publish(key, block)?;
+            self.published = self.published.saturating_add(1);
+        }
+        let checkpoint = self.engine.store().flush_checkpoint().ok_or(Fault::Store(StoreError::Invalid))?;
+        self.log.replace(CHECKPOINT, checkpoint).map_err(disk)?;
+        // Before the engine forgets the flush, as nothing may fail between that and this.
+        self.flushes.try_reserve(1).map_err(|_| Fault::Store(StoreError::Allocation))?;
+        self.engine.store_mut().commit().map_err(store)?;
+        self.flushes.try_push(Flushed { sequence, sealed_ms: now_ms }).ok();
+        self.engine.totals.flushes = self.engine.totals.flushes.saturating_add(1);
+        self.drop_covered();
+        self.drop_old_flushes(now_ms);
+        Ok(true)
+    }
+
+    /// Removes the segments that the last flush has. One that can't be removed now is tried again after the next.
+    #[partial]
+    #[unconfined]
+    fn drop_covered(&mut self) {
+        let covered = self.engine.store().covered();
+        let mut at = 0;
+        for _ in 0..self.segments.len() {
+            let Some(segment) = self.segments.get(at) else { break; };
+            let mut stays = !segment.is_covered(covered);
+            if !stays { if let Err(errno) = self.log.remove(segment.name.as_str()) { self.error = Fault::Disk(errno).explain(); stays = true; } }
+            if stays { at = at.saturating_add(1); } else if at < self.segments.len() { self.segments.remove(at); }
+        }
+    }
+
+    /// Removes flushes whose streams the live window has let go by now. The last one stays.
+    #[partial]
+    #[unconfined]
+    fn drop_old_flushes(&mut self, now_ms: u64) {
+        let keep_ms = self.engine.store().window_ms().saturating_mul(2);
+        let mut at = 0;
+        for _ in 0..self.flushes.len() {
+            let Some(flush) = self.flushes.get(at).copied() else { break; };
+            if at.saturating_add(1) >= self.flushes.len() || flush.sealed_ms.saturating_add(keep_ms) >= now_ms { break; }
+            let result = match flush_name(flush.sequence) { Ok(name) => self.log.remove(name.as_str()).map_err(disk), Err(fault) => Err(fault) };
+            match result {
+                Ok(()) => { if at < self.flushes.len() { self.flushes.remove(at); } }
+                Err(fault) => { self.error = fault.explain(); at = at.saturating_add(1); }
+            }
+        }
+    }
+
+    /// Stores what is neither in the ring nor in a block that is stored, as a reader would miss it.
+    #[partial]
+    #[unconfined]
+    pub fn make_readable(&mut self, store_of: &Store) -> Result<(), Fault> {
+        if self.engine.store().is_halted() { return Err(Fault::Store(StoreError::Ambiguous)); }
+        for _ in 0..2 { if self.engine.store().has_unread() { self.flush(store_of)?; } }
+        if self.engine.store().has_unread() { return Err(Fault::Store(StoreError::Backpressure)); }
+        Ok(())
+    }
+
+    /// Starts a reader for a question. Nothing if nobody is served now.
+    #[partial]
+    #[unconfined]
+    fn open(&mut self, store_of: &Store, question: &Question, plan: AuthorizedPlan) -> Result<Option<StreamId>, Fault> {
+        if !self.is_steady() { return Ok(None); }
+        self.make_readable(store_of)?;
+        let id = self.engine.open(question, plan).map_err(query)?;
+        self.offer(store_of, id)?;
+        Ok(Some(id))
+    }
+
+    #[partial]
+    #[unconfined]
+    fn follow(&mut self, store_of: &Store, text: &str) -> Result<StreamId, Fault> {
+        let plan = parse_authorized(text, &Grant::Root).map_err(query)?;
+        let (now_ms, config) = (self.engine.now_ms(), self.engine.compact_config());
+        let range = TimeRange::live(now_ms);
+        self.make_readable(store_of)?;
+        let id = self.engine.store_mut().follow(plan, range, config, now_ms).map_err(query)?;
+        self.offer(store_of, id)?;
+        Ok(id)
+    }
+
+    /// Lists the blocks that may have some of a reader's history. The lock is held since the reader started, so that no
+    /// flush makes a block of what the reader has from the ring already.
+    #[partial]
+    #[unconfined]
+    pub fn offer(&mut self, store_of: &Store, id: StreamId) -> Result<(), Fault> {
+        let result = self.offer_all(store_of, id);
+        if result.is_err() { self.engine.store_mut().cancel(id); }
+        result
+    }
+
+    #[partial]
+    #[unconfined]
+    fn offer_all(&mut self, store_of: &Store, id: StreamId) -> Result<(), Fault> {
+        let mut at = 0;
+        while let Some(prefix) = self.engine.store().list_prefix(id, at) {
+            let keys = store_of.objects.list(prefix).map_err(disk)?;
+            for key in &keys { self.engine.store_mut().offer(id, key.as_str()).map_err(query)?; }
+            at = at.saturating_add(1);
+        }
+        self.engine.store_mut().offered(id).map_err(query)
+    }
+
+    fn wants(&mut self, id: StreamId) -> Result<Wants, Fault> {
+        if let Some(key) = self.engine.store().wants_block(id) { return Ok(Wants::Block(join(&[key]).map_err(disk)?)); }
+        // From then on it holds the blocks that it needs.
+        Ok(if self.engine.store_mut().plan_reads(id).map_err(query)? { Wants::Nothing } else { Wants::Plan })
+    }
+
+    fn wants_page(&self, id: StreamId) -> Result<Option<(String, usize)>, Fault> {
+        let engine = self.engine.store();
+        let (Some(key), Some(page)) = (engine.wants_page_of(id), engine.wants_page(id)) else { return Ok(None); };
+        Ok(Some((join(&[key]).map_err(disk)?, page)))
+    }
+}
+
+pub fn open_index(block: &[u8]) -> Result<Index, Fault> { Index::open(block, block.len() as u64).map_err(|_| Fault::Store(StoreError::Corrupt)) }
+
+pub fn raw_page(index: &Index, page: usize, block: &[u8]) -> Result<Vec<u8>, Fault> {
+    let stored = index.stored(page, block).map_err(|_| Fault::Store(StoreError::Corrupt))?;
+    let raw_len = index.page(page).ok_or(Fault::Store(StoreError::Corrupt))?.raw_len;
+    zstd::decompress(stored, raw_len as usize)
+}

@@ -1,9 +1,9 @@
 //! The state of one plan while frames of the store come in: the same evaluator, event log and tally that a live view has.
 
 use metrics_block::BlockHash;
-use metrics_core::{DataQuality, SeededState};
+use metrics_core::{DataQuality, Finite, SeededState};
 use metrics_live::evaluator::Evaluator;
-use metrics_live::group::Changes;
+use metrics_live::group::{Changes, GroupName, Value};
 use metrics_live::log::{EventLog, Identity};
 use metrics_live::order::Order;
 use metrics_live::route;
@@ -61,6 +61,11 @@ pub struct Draft {
     pub is_news: bool,
     /// Rows or events that readers have after it.
     shown: u64,
+}
+
+impl Draft {
+    /// The numbers of the groups that a keyframe has. `View::row` says what they are, for a host that doesn't send frames.
+    pub fn rows(&self) -> &[u32] { match &self.changes { Some((changes, _)) => changes.named.as_slice(), None => &[] } }
 }
 
 fn columns_of(plan: &AuthorizedPlan) -> usize {
@@ -247,6 +252,13 @@ impl View {
             Kind::Events(events) => if events.log.lacks(is_keyframe) { DataQuality::CARDINALITY_SHED } else { DataQuality::EXACT },
             Kind::Counts(tally) => tally.quality(),
         }
+    }
+
+    /// A row of a draft that isn't committed yet: the name of its group, and its value if it is a number.
+    pub fn row(&self, id: u32) -> Option<(&GroupName, Option<Finite>)> {
+        let group = match &self.kind { Kind::Metrics(metrics) => metrics.evaluator.group(id)?, Kind::Counts(tally) => tally.group(id)?, Kind::Events(_) => return None };
+        let Value(value) = group.now?;
+        Some((&group.name, value))
     }
 
     /// Changes nothing, so it can be done again without memory.

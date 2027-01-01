@@ -1,0 +1,131 @@
+//! What Rust, JavaScript and Rattle's interpreter have to say the same of.
+
+use metrics_core::{Finite, Grant, PrincipalRole};
+use metrics_query::QueryError;
+use metrics_store::DurabilityMode;
+use metrics_wire::{Batch, CounterValue, Labels, MetricSample, RunId, SampleValue, SeriesKind};
+use crate::auth::{Action, AuthTable};
+use crate::clock::{Clock, Reading, Verdict};
+use crate::config::{ConfigError, ServerConfig, explain};
+use crate::engine::{Engine, Gate, Refusal, envelope};
+use crate::http::{Method, parse};
+use crate::json::Document;
+use crate::question::{Asked, Question};
+use crate::text::{own, push, push_bool, push_float, push_number, push_text};
+
+/// The shortest text of a float, by its bits.
+pub fn float_case(bits: u64) -> Option<String> {
+    let mut out = String::new();
+    push_float(&mut out, Finite::from_bits(bits)?).ok()?;
+    Some(out)
+}
+
+pub fn text_case(text: &str) -> Option<String> {
+    let mut out = String::new();
+    push_text(&mut out, text).ok()?;
+    Some(out)
+}
+
+/// How many values a text of JSON has. Nothing if it isn't one.
+pub fn json_case(text: &str) -> Option<usize> { Document::parse(text).ok().map(|document| document.len()) }
+
+/// 0 for a steady clock, 1 for a jump that both clocks agree on, and 2 for one that they don't.
+pub fn clock_case(last_wall_ms: u64, last_boot_ms: u64, wall_ms: u64, boot_ms: u64) -> u8 {
+    match Clock::new(Reading::new(last_wall_ms, last_boot_ms), 60_000, 10_000).judge(Reading::new(wall_ms, boot_ms)) {
+        Verdict::Steady => 0,
+        Verdict::Confirmed => 1,
+        Verdict::Unconfirmed => 2,
+    }
+}
+
+/// Who may do what by a file of credentials: 1 for a query, 2 for a push and 4 for the health. Nothing for a file that is
+/// refused.
+pub fn auth_case(file: &str, token: &str) -> Option<u8> {
+    let table = AuthTable::parse(file).ok()?;
+    let mut may = 0u8;
+    if table.authorize(Some(token), None, Action::Query).is_ok() { may |= 1; }
+    if table.authorize(Some(token), None, Action::Push).is_ok() { may |= 2; }
+    if table.authorize(Some(token), None, Action::Health).is_ok() { may |= 4; }
+    Some(may)
+}
+
+fn push_request(out: &mut String, bytes: &[u8]) -> Result<(), QueryError> {
+    match parse(bytes) {
+        Err(status) => push_number(out, status as u64),
+        Ok(None) => push(out, "more"),
+        Ok(Some(request)) => {
+            push(out, match request.method { Method::Get => "GET ", Method::Post => "POST " })?;
+            push_text(out, request.path)?;
+            push(out, " ")?;
+            match request.token { Some(token) => push_text(out, token)?, None => push(out, "nobody")? }
+            push(out, " ")?;
+            push_number(out, request.body.len() as u64)?;
+            push(out, " ")?;
+            push_bool(out, request.keeps)?;
+            push(out, " ")?;
+            push_number(out, request.len as u64)
+        }
+    }
+}
+
+/// What the first request of a connection is taken for.
+pub fn http_case(bytes: &[u8]) -> Option<String> {
+    let mut out = String::new();
+    push_request(&mut out, bytes).ok()?;
+    Some(out)
+}
+
+/// Settings, one in each line.
+pub fn read_lines(text: &str) -> Result<ServerConfig, ConfigError> {
+    let mut settings = Vec::new();
+    for line in text.split('\n') {
+        if line.is_empty() { continue; }
+        let (name, value) = line.split_once(' ').unwrap_or((line, ""));
+        let pair = (own(name).map_err(|_| ConfigError::Allocation)?, own(value).map_err(|_| ConfigError::Allocation)?);
+        settings.try_push(pair).map_err(|_| ConfigError::Allocation)?;
+    }
+    ServerConfig::read(&settings)
+}
+
+/// What a start says of settings, one in each line. Nothing if it takes them.
+pub fn config_case(text: &str) -> Option<&'static str> {
+    match read_lines(text) { Ok(_) => None, Err(error) => Some(explain(error)) }
+}
+
+const NOW_MS: u64 = 1_700_000_000_000;
+
+/// Takes one batch, and answers after a jump of the clock once that is stored.
+fn served() -> Result<bool, QueryError> {
+    let of_store = |_| QueryError::Invalid;
+    let config = read_lines("listen 127.0.0.1:0\ndata-dir d\ncert-dir c\ndurability frame-log\nring-bytes 8388608\nmax-series 64\nmax-series-per-scope 64\nmax-children-per-prefix 8\nmax-points-per-series 1100\nmax-events-per-scope 1100\nmax-emitters 4")
+        .map_err(|_| QueryError::Invalid)?;
+    if !matches!(config.store.mode, DurabilityMode::DurableFrameLog) { return Ok(false); }
+    let mut engine = Engine::new(&config, 1, 2, Reading::new(NOW_MS, 0)).map_err(|_| QueryError::Invalid)?;
+    let mut batch = Batch::new(RunId::new(9).map_err(|_| QueryError::Invalid)?, 1);
+    let sample = MetricSample::new_typed(NOW_MS, "tenant/a", "requests", Labels::empty(), SeriesKind::CumulativeCounterInt, Some(NOW_MS - 10), SampleValue::Counter(CounterValue::Integer(5)));
+    batch.push_sample(sample.map_err(|_| QueryError::Invalid)?).map_err(|_| QueryError::Invalid)?;
+    let mut batches = Vec::new();
+    batches.try_push(batch).map_err(|_| QueryError::Allocation)?;
+    let sent = envelope(7, Grant::root(), PrincipalRole::System, Labels::empty(), &batches).map_err(of_store)?;
+    if engine.admit(&sent) != Ok(()) || engine.record(&sent).is_err() || engine.apply(&sent, 1) != Ok(()) || engine.admit(&sent) != Err(Refusal::Duplicate) { return Ok(false); }
+
+    let later = Reading::new(NOW_MS + 100_000, 100_000);
+    if engine.observe(Reading::new(NOW_MS + 100_000, 1)) != Gate::Unconfirmed || engine.resume(Reading::new(NOW_MS + 100_000, 1)) != Err(Refusal::ClockJump) { return Ok(false); }
+    if engine.observe(later) != Gate::Flushing || engine.admit(&sent) != Err(Refusal::ClockJump) || engine.resume(later) != Err(Refusal::Backpressure) { return Ok(false); }
+    let store = engine.store_mut();
+    for _ in 0..8 {
+        let Some(page) = store.page() else { break; };
+        let mut stored = Vec::new();
+        stored.try_extend_from_slice(page).map_err(|_| QueryError::Allocation)?;
+        store.supply(stored).map_err(of_store)?;
+    }
+    store.close().map_err(of_store)?;
+    if store.flush_block_count() != 1 { return Ok(false); }
+    store.commit().map_err(of_store)?;
+    if engine.is_open() || engine.resume(later) != Ok(()) || !engine.is_open() || engine.now_ms() != NOW_MS + 100_000 { return Ok(false); }
+    let asked = Asked::parse(b"{\"query\":\"metrics('tenant/**', 'requests') | increase(1s) | sum\",\"start_ms\":1700000000000}")?;
+    let question = Question::new(&asked, &Grant::root(), engine.now_ms())?;
+    Ok(question.steps() == 100)
+}
+
+pub fn served_case(_data: &[u8]) -> bool { served() == Ok(true) }

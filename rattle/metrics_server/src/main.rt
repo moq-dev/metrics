@@ -1,0 +1,214 @@
+//! `moq-metrics`, a collector in Rattle alone but for TLS and zstd.
+//!
+//! `main` opens all that it needs, gives up the right to more, brings the store back, and only then lets anybody in. Its
+//! threads are one per worker, one for the clock and what depends on it, and one for compaction. They live in one scope, and
+//! what they took is stored after the last of them is gone.
+#![targets("x86_64-linux")]
+#![never_panics]
+
+mod compaction;
+mod confine;
+mod disk;
+mod fault;
+mod foreign;
+mod net;
+mod serve;
+mod soak;
+mod store;
+mod sys;
+mod tell;
+mod upkeep;
+mod zstd;
+
+use std::env;
+use std::net::IpAddr;
+use std::net::dns::Resolver;
+use std::signal::{Signal, Signals};
+use std::thread;
+use std::time::Instant;
+
+use metrics_server_core::config::{MAX_SESSIONS, SETTINGS, ServerConfig, explain, sessions_each, split_listen};
+
+use crate::disk::join;
+use crate::fault::Fault;
+use crate::net::Bell;
+use crate::serve::Shared;
+use crate::soak::Load;
+use crate::store::{StartError, Store};
+use crate::sys::{Descriptor, Directory, Errno};
+use crate::tell::{plain, report, tell};
+
+/// The start of the name of each setting in the environment, where it is in capitals and has `_` for `-`.
+const PREFIX: &str = "MOQ_METRICS_";
+const USAGE: &str = "usage: moq-metrics serve|soak [--SETTING VALUE]...";
+
+/// What the start is given.
+#[derive(Drop)]
+struct Given { settings: Vec<(String, String)>, load: Option<Load> }
+
+fn add(settings: &mut Vec<(String, String)>, name: &str, value: &str) -> Option<()> {
+    settings.try_push((join(&[name]).ok()?, join(&[value]).ok()?)).ok()
+}
+
+/// Reads the arguments, and the environment for what they leave out. Nothing if they are no use.
+#[partial]
+#[unconfined]
+fn given() -> Option<Given> {
+    let mut words = env::try_args().ok()?;
+    words.next()?;
+    let command = words.next()?;
+    let mut load = match command.as_str() {
+        "serve" => None,
+        "soak" => Some(Load { series: 10_000, tenants: 10, every_ms: 100, seconds: 60, ago_seconds: 0, has_reader: true }),
+        _ => return None,
+    };
+    let mut settings = Vec::new();
+    while let Some(name) = words.next() {
+        let name = name.as_str().strip_prefix("--")?;
+        let value = words.next()?;
+        match (&mut load, name.strip_prefix("soak-")) {
+            (Some(load), Some(name)) => if !load.set(name, value.as_str()) { return None; },
+            _ => add(&mut settings, name, value.as_str())?,
+        }
+    }
+    if let Some(load) = &load { if !load.is_valid() { return None; } }
+    for name in SETTINGS {
+        if settings.iter().any(|(given, _)| given.as_str() == name) { continue; }
+        let mut variable = join(&[PREFIX]).ok()?;
+        for letter in name.chars() { variable.try_push(if letter == '-' { '_' } else { letter.to_ascii_uppercase() }).ok()?; }
+        let Some(value) = env::var_bytes(variable.as_str().as_bytes()) else { continue; };
+        add(&mut settings, name, std::str::from_utf8(value).ok()?)?;
+    }
+    Some(Given { settings, load })
+}
+
+/// Why nothing starts, and what the process ends with.
+#[derive(Drop)]
+struct Refused { status: u8, what: &'static str, why: String }
+
+fn refused(what: &'static str, errno: Errno) -> Refused { Refused { status: 1, what, why: Fault::Disk(errno).explain() } }
+fn misused(why: &str) -> Refused { Refused { status: 2, what: "", why: join(&[why]).unwrap_or(String::new()) } }
+
+/// The address to listen at. A name is looked up once, before the right to connect is gone.
+#[partial]
+#[unconfined]
+fn address(host: &str) -> Option<IpAddr> {
+    if let Ok(address) = host.parse::<IpAddr>() { return Some(address); }
+    let resolver = Resolver::of_system().ok()?;
+    resolver.look_up(host).ok()?.first().copied()
+}
+
+/// What is open before the rights are gone.
+struct Open { data: Directory, certificates: Directory, listeners: Vec<Descriptor>, port: u16, bell: Bell }
+
+impl Drop for Open {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self);
+}
+
+#[partial]
+#[unconfined]
+fn open(config: &ServerConfig) -> Result<Open, Refused> {
+    let Some((host, mut port)) = split_listen(config.listen.as_str()) else { return Err(misused("listen has to be ADDRESS:PORT")); };
+    let Some(host) = address(host) else { return Err(misused("nobody knows the name in listen")); };
+    let data = Directory::make(config.data_dir.as_str()).map_err(|errno| refused("can't open data-dir: ", errno))?;
+    let certificates = Directory::open(config.cert_dir.as_str()).map_err(|errno| refused("can't open cert-dir: ", errno))?;
+    let mut listeners = Vec::new();
+    for _ in 0..config.workers {
+        let listener = net::bind(host, port).map_err(|errno| refused("can't listen: ", errno))?;
+        // The others share the port that Linux chose for the first.
+        port = net::port_of(&listener).map_err(|errno| refused("can't listen: ", errno))?;
+        if listeners.try_push(listener).is_err() { return Err(misused("out of memory")); }
+    }
+    Ok(Open { data, certificates, listeners, port, bell: Bell::new().map_err(|errno| refused("can't make an eventfd: ", errno))? })
+}
+
+/// How many connections each worker may have by the limit of open files.
+#[partial]
+#[unconfined]
+fn sessions(workers: u32) -> Result<usize, Refused> {
+    let descriptors = sys::descriptors().map_err(|errno| refused("can't tell the limit of open files: ", errno))?;
+    let Some(each) = sessions_each(descriptors, workers) else {
+        return Err(Refused { status: 1, what: "the limit of open files is too low for any peer: ", why: plain(descriptors) });
+    };
+    let all = (each as u64).saturating_mul(workers as u64);
+    if all < MAX_SESSIONS / (workers as u64).max(1) * workers as u64 { tell(&["at most ", plain(all).as_str(), " connections at once, as the limit of open files is ", plain(descriptors).as_str()]); }
+    Ok(each)
+}
+
+/// Opens everything, and leaves only the threads to start.
+#[partial]
+#[unconfined]
+fn prepare(config: &ServerConfig) -> Result<(Shared, Directory, Vec<u8>, Vec<Descriptor>, u16), Refused> {
+    let Open { data, certificates, listeners, port, bell } = open(config)?;
+    let words = sys::random().map_err(|errno| refused("no random bytes: ", errno))?;
+    confine::confine(&data, &certificates).map_err(|errno| refused("can't give up its rights, for which this needs Linux 6.12 with Landlock: ", errno))?;
+    if !confine::is_confined(&data) { return Err(misused("Landlock doesn't hold")); }
+    // From here on a name in either directory can't lead out of it.
+    let file = |name: &str| certificates.read(name);
+    let chain = file(config.certificate.as_str()).map_err(|errno| refused("can't read the certificate: ", errno))?;
+    let key = file(config.key.as_str()).map_err(|errno| refused("can't read the key: ", errno))?;
+    let clients = file(config.clients.as_str()).map_err(|errno| refused("can't read client-authority: ", errno))?;
+    if !foreign::configure(chain.as_slice(), key.as_slice(), clients.as_slice(), config.is_mtls_required) {
+        return Err(misused("the certificate, its key and client-authority have to be PEM, and the first two belong together"));
+    }
+    let (auth, known) = upkeep::read_auth(&certificates, config.auth.as_str()).map_err(|errno| refused("can't use auth: ", errno))?;
+    let now = upkeep::now().map_err(|errno| refused("no clock: ", errno))?;
+    let store = Store::open(config, &data, words, now).map_err(|error| match error {
+        StartError::Config(error) => misused(explain(error)),
+        StartError::Fault(fault) => Refused { status: 1, what: "can't bring back the store: ", why: fault.explain() },
+    })?;
+    for listener in &listeners { net::listen(listener).map_err(|errno| refused("can't listen: ", errno))?; }
+    Ok((Shared::new(store, auth, bell), certificates, known, listeners, port))
+}
+
+/// Ends the process if a thread can't go on. A server without one of them would look as if it were fine.
+#[partial]
+#[unconfined]
+fn or_give_up(shared: &Shared, what: &str, result: Result<(), Errno>) {
+    let Err(errno) = result else { return; };
+    tell(&[what, " can't go on: ", Fault::Disk(errno).explain().as_str()]);
+    if let Err(fault) = shared.store.finish() { tell(&["what was taken last isn't in a block: ", fault.explain().as_str()]); }
+    std::process::exit(1)
+}
+
+#[partial]
+#[unconfined]
+fn run(given: &Given) -> Result<(), Refused> {
+    let config = ServerConfig::read(given.settings.as_slice()).map_err(|error| misused(explain(error)))?;
+    // Before any thread, so that every one of them leaves these to `wait`.
+    let Ok(signals) = Signals::new(&[Signal::Interrupt, Signal::Terminate]) else { return Err(misused("can't take signals")); };
+    let Ok(began) = Instant::try_now() else { return Err(misused("no clock")); };
+    let sessions = sessions(config.workers)?;
+    let (shared, certificates, known, mut listeners, port) = prepare(&config)?;
+    let took = Instant::try_now().map_or(0, |now| u64::try_from(now.saturating_duration_since(began).as_millis()).unwrap_or(u64::MAX));
+    report(&["ready on port ", plain(port as u64).as_str(), " after ", plain(took).as_str(), " ms"]);
+    let (shared, config, certificates, load) = (&shared, &config, &certificates, given.load);
+    thread::scope(move |scope| {
+        while let Some(listener) = listeners.pop() { scope.spawn(move || or_give_up(shared, "a worker", serve::work(shared, listener, sessions))); }
+        scope.spawn(move || or_give_up(shared, "the upkeep", upkeep::keep(shared, certificates, config.auth.as_str(), known)));
+        scope.spawn(move || or_give_up(shared, "compaction", upkeep::compact(shared, config.compact, config.compact_every_ms)));
+        if let Some(load) = load {
+            scope.spawn(move || or_give_up(shared, "the load", soak::push(shared, load)));
+            if load.has_reader { scope.spawn(move || or_give_up(shared, "the reader", soak::follow(shared))); }
+        }
+        // An error means that nobody can tell the server to stop, so it does.
+        signals.wait().ok();
+        shared.bell.ring();
+    });
+    shared.store.finish().map_err(|fault| Refused { status: 1, what: "what was taken last is only in the log: ", why: fault.explain() })?;
+    report(&["stored everything"]);
+    Ok(())
+}
+
+#[partial]
+#[unconfined]
+fn main() -> u8 {
+    let Some(given) = given() else { tell(&[USAGE]); return 2; };
+    match run(&given) {
+        Ok(()) => 0,
+        Err(Refused { status, what, why }) => { tell(&[what, why.as_str()]); status }
+    }
+}

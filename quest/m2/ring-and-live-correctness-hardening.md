@@ -2,7 +2,7 @@
 
 ## Goal
 
-Fix the verified high- and medium-severity correctness, OOM-immutability, and quality-propagation bugs in `rattle/metrics_ring` and `rattle/metrics_live` (plus `metrics_ring`'s `Mourns` spec) before `moq-metrics` (`m3/native-server-and-http.md`) and `metrics_serve` (`m3/moq-query-tracks-core.md`) serve live streaming views in production.
+Fix the verified high- and medium-severity correctness, OOM-immutability, and quality-propagation bugs in `rattle/metrics_ring` and `rattle/metrics_live` (plus `metrics_ring`'s `Mourns` spec) before `moq-metrics` (`metrics_server`) and `metrics_serve` (`m3/moq-query-tracks-core.md`) serve live streaming views in production.
 
 Non-goals: altering the `metrics_ring` slab architecture or adding new `metrics_query` operators.
 
@@ -26,10 +26,6 @@ Non-goals: altering the `metrics_ring` slab architecture or adding new `metrics_
 - **Verification:**
   - Add targeted regression tests in `tests/ring.rs`, `tests/metrics_live.rs`, and wasm32 parity suites covering every bug above (including checking `engine.next_due(None)` in `a_refused_allocation_leaves_all_views_as_they_were` and sweeping OOM on `EventView::recover` with `max_events = 2` and >4 events).
   - Regenerate and upload MIR for `metrics_ring`, `metrics_live`, and downstream crates; pass `nix develop --command just ci`.
-
-## Related
-
-- [Assemble native x86-64 Linux Rattle server binary and HTTP/JSON API](/quest/m3/native-server-and-http.md) - hosts `metrics_ring` and `metrics_live`
 
 ## Hosts
 

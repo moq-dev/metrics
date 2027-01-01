@@ -1,0 +1,203 @@
+//! The store behind the server: when it may take a batch, when it has to flush first, and what a jump of the clock does.
+//!
+//! A host asks `admit`, writes `record` to its log and calls `apply`, as `metrics_store` says. While the clock isn't to be
+//! believed nothing is admitted and nobody is answered. A jump that both clocks agree on ends once all that was taken is
+//! stored and `resume` accepts the new time.
+
+use metrics_core::{DataQuality, Grant, HashSeed, PrincipalRole, SeededState};
+use metrics_query::QueryError;
+use metrics_store::{CompactConfig, Envelope, FrameSource, RangeFrame, StoreConfig, StoreError, StreamId};
+use metrics_wire::{Batch, Labels, WireError};
+use crate::answer::answer;
+use crate::clock::{Clock, Reading, Verdict};
+use crate::config::{ConfigError, ServerConfig};
+use crate::question::Question;
+
+/// Why a batch isn't taken. Nothing of it is left behind.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum Refusal {
+    Unauthorized,
+    /// It counted before.
+    Duplicate,
+    Stale,
+    /// It may come again later.
+    Backpressure,
+    /// The clock jumped, and what was taken before isn't stored yet or the new time isn't confirmed. It may come again.
+    ClockJump,
+    /// Only a restart helps.
+    Halted,
+    Allocation,
+    Invalid,
+}
+
+/// What stands between the server and its peers.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum Gate {
+    Open,
+    /// The time is right, but all that was taken has to be stored before it counts.
+    Flushing,
+    /// Nobody knows what time it is.
+    Unconfirmed,
+}
+
+/// Counts since the start.
+#[derive(Copy, Clone, Drop)]
+pub struct Totals {
+    pub samples: u64,
+    pub batches: u64,
+    pub refused: u64,
+    pub queries: u64,
+    pub failed_queries: u64,
+    pub clock_jumps: u64,
+    pub flushes: u64,
+    pub compactions: u64,
+}
+
+#[derive(Drop)]
+pub struct Engine {
+    store: metrics_store::Engine,
+    compact: CompactConfig,
+    clock: Clock,
+    gate: Gate,
+    seeds: SeededState,
+    started_ms: u64,
+    /// The batches of the server's own metrics.
+    own_batches: u64,
+    pub totals: Totals,
+}
+
+pub(crate) fn refusal(error: StoreError) -> Refusal {
+    match error {
+        StoreError::Unauthorized => Refusal::Unauthorized,
+        StoreError::Duplicate => Refusal::Duplicate,
+        StoreError::Stale => Refusal::Stale,
+        StoreError::Backpressure => Refusal::Backpressure,
+        StoreError::ClockJump => Refusal::ClockJump,
+        StoreError::Ambiguous => Refusal::Halted,
+        StoreError::Allocation => Refusal::Allocation,
+        _ => Refusal::Invalid,
+    }
+}
+
+/// Puts batches that one source sent together into one record of the log.
+pub fn envelope(emitter_id: u64, grant: Grant, role: PrincipalRole, labels: Labels, batches: &[Batch]) -> Result<Envelope, StoreError> {
+    let mut envelope = Envelope::new(&FrameSource::new(emitter_id, grant, role, labels).encode()?)?;
+    for batch in batches {
+        let frame = batch.encode().map_err(|error| if error == WireError::Allocation { StoreError::Allocation } else { StoreError::Invalid })?;
+        envelope.push_frame(&frame)?;
+    }
+    Ok(envelope)
+}
+
+impl Engine {
+    /// The words are fresh random ones for each start.
+    pub fn new(config: &ServerConfig, key0: u64, key1: u64, now: Reading) -> Result<Engine, ConfigError> {
+        config.check()?;
+        let seed = HashSeed::new(key0, key1).ok_or(ConfigError::DegenerateSeed)?;
+        let store: StoreConfig = config.store;
+        let store = metrics_store::Engine::new(store, key0, key1, now.wall_ms).map_err(|error| if error == StoreError::Allocation { ConfigError::Allocation } else { ConfigError::InvalidLimits })?;
+        Ok(Engine {
+            store, compact: config.compact, clock: Clock::new(now, config.max_clock_step_ms, config.max_clock_drift_ms), gate: Gate::Open, seeds: SeededState::new(seed),
+            started_ms: now.wall_ms, own_batches: 0,
+            totals: Totals { samples: 0, batches: 0, refused: 0, queries: 0, failed_queries: 0, clock_jumps: 0, flushes: 0, compactions: 0 },
+        })
+    }
+
+    pub fn store(&self) -> &metrics_store::Engine { &self.store }
+    /// For the steps of a flush, a recovery and a reader, which are the store's.
+    pub fn store_mut(&mut self) -> &mut metrics_store::Engine { &mut self.store }
+    pub fn compact_config(&self) -> CompactConfig { self.compact }
+    pub fn gate(&self) -> Gate { self.gate }
+    pub fn started_ms(&self) -> u64 { self.started_ms }
+    /// The last time that was believed. All that is taken gets this one.
+    pub fn now_ms(&self) -> u64 { self.clock.last().wall_ms }
+
+    /// Whether anybody is served.
+    pub fn is_open(&self) -> bool
+        ensures { result ≡ true → self.now.gate ≡ types.engine-Gate.Open }
+    { matches!(self.gate, Gate::Open) && !self.store.is_halted() }
+
+    /// Looks at the clock. Call it often, since a step that is longer than `max_clock_step_ms` counts as a jump. While the
+    /// gate isn't open, only `resume` believes a time.
+    pub fn observe(&mut self, now: Reading) -> Gate
+        ensures stays { ¬ (self.old.gate ≡ types.engine-Gate.Open) → ¬ (self.new.gate ≡ types.engine-Gate.Open) }
+    {
+        let verdict = self.clock.judge(now);
+        let was_open = matches!(self.gate, Gate::Open);
+        self.gate = match verdict {
+            Verdict::Steady => {
+                if was_open { self.clock.believe(now); self.store.advance_clock(now.wall_ms); Gate::Open }
+                // It came back, or it was a jump that isn't flushed yet.
+                else { Gate::Flushing }
+            }
+            Verdict::Confirmed => Gate::Flushing,
+            Verdict::Unconfirmed => Gate::Unconfirmed,
+        };
+        if was_open && !matches!(self.gate, Gate::Open) { self.totals.clock_jumps = self.totals.clock_jumps.saturating_add(1); }
+        self.gate
+    }
+
+    /// Whether a time goes on from the last one that was believed. A host asks for each batch and question, since by the old
+    /// time all that comes after a jump looks as if it were from the future.
+    pub fn is_steady(&self, now: Reading) -> bool
+        ensures { result ≡ true → self.now.gate ≡ types.engine-Gate.Open }
+    { self.is_open() && matches!(self.clock.judge(now), Verdict::Steady) }
+
+    /// Opens the gate again, once everything that was taken before the jump is stored. Until then it says `Backpressure`,
+    /// and leaves a flush for the host to store. A time that isn't confirmed is `ClockJump`.
+    pub fn resume(&mut self, now: Reading) -> Result<(), Refusal>
+        ensures { result ≡ Ok tt → specs.Agrees self.old.clock now }
+    {
+        if matches!(self.clock.judge(now), Verdict::Unconfirmed) { self.gate = Gate::Unconfirmed; return Err(Refusal::ClockJump); }
+        if self.store.seal(self.clock.last().wall_ms).map_err(refusal)? { return Err(Refusal::Backpressure); }
+        self.store.advance_clock(now.wall_ms);
+        self.clock.believe(now);
+        self.gate = Gate::Open;
+        Ok(())
+    }
+
+    /// Says whether all of an envelope can be taken now, and changes nothing. `Backpressure` may end with a flush, which
+    /// `needs_flush` tells.
+    pub fn admit(&self, envelope: &Envelope) -> Result<(), Refusal>
+        ensures { result ≡ Ok tt → self.now.gate ≡ types.engine-Gate.Open }
+    {
+        if self.store.is_halted() { return Err(Refusal::Halted); }
+        if !self.is_open() { return Err(Refusal::ClockJump); }
+        self.store.admit(self.now_ms(), envelope).map_err(refusal)
+    }
+
+    pub fn needs_flush(&self) -> bool { self.store.needs_flush(self.now_ms()) }
+    /// The record of the log that makes the envelope durable.
+    pub fn record(&self, envelope: &Envelope) -> Result<Vec<u8>, Refusal> { self.store.record(self.now_ms(), envelope).map_err(refusal) }
+
+    /// Counts an envelope that was admitted and that the log has.
+    pub fn apply(&mut self, envelope: &Envelope, samples: u64) -> Result<(), Refusal>
+        ensures { result ≡ Ok tt → self.old.gate ≡ types.engine-Gate.Open }
+    {
+        if !self.is_open() { return Err(Refusal::Halted); }
+        self.store.apply(self.now_ms(), envelope).map_err(refusal)?;
+        self.totals.batches = self.totals.batches.saturating_add(1);
+        self.totals.samples = self.totals.samples.saturating_add(samples);
+        Ok(())
+    }
+
+    /// Starts to read what a question needs. The host then goes through the steps of a reader of the store.
+    pub fn open(&mut self, question: &Question, plan: metrics_query::AuthorizedPlan) -> Result<StreamId, QueryError> {
+        let range = question.range().ok_or(QueryError::Invalid)?;
+        self.store.open_query(plan, range, self.compact, self.now_ms())
+    }
+
+    pub fn answer(&self, question: &Question, frame: RangeFrame) -> Result<String, QueryError> { answer(question, frame, &self.seeds) }
+    pub fn seeds(&self) -> SeededState { self.seeds }
+
+    /// The server's own state as an envelope of one batch below `.self`, which goes the way of all others.
+    pub fn own_metrics(&mut self) -> Result<Envelope, StoreError> {
+        self.own_batches = self.own_batches.saturating_add(1);
+        crate::health::own_metrics(self, self.own_batches)
+    }
+
+    /// Whether what the ring says of itself is worth a look.
+    pub fn ring_quality(&self) -> DataQuality {
+        if self.store.ring().stats().cardinality_dropped > 0 { DataQuality::CARDINALITY_SHED } else { DataQuality::EXACT }
+    }
+}

@@ -1,0 +1,343 @@
+//! What the server asks of Linux beside its sockets: directories, files, clocks and random bytes. All names are below a
+//! directory that is open, so that the rules of Landlock are easy to see, and a call that fails says why.
+
+use std::os::linux;
+
+/// Why Linux refused a call.
+#[derive(Clone, Copy, Eq, PartialEq, Drop)]
+pub struct Errno(pub u16);
+
+pub const NOT_FOUND: Errno = Errno(2);
+pub const INTERRUPTED: Errno = Errno(4);
+pub const BLOCKED: Errno = Errno(11);
+pub const NO_MEMORY: Errno = Errno(12);
+pub const EXISTS: Errno = Errno(17);
+pub const INVALID: Errno = Errno(22);
+pub const TOO_BIG: Errno = Errno(27);
+
+const HERE: u32 = 0xffff_ff9c;
+const CLOSE_ON_EXEC: u32 = 0x8_0000;
+const NO_TERMINAL: u32 = 0o400;
+const DIRECTORY: u32 = 0o20_0000;
+const WRITE_ONLY: u32 = 1;
+const READ_WRITE: u32 = 2;
+const CREATE: u32 = 0o100;
+const EXCLUSIVE: u32 = 0o200;
+const TRUNCATE: u32 = 0o1000;
+const APPEND: u32 = 0o2000;
+/// Only who runs the server reads its files.
+const FILE_MODE: u32 = 0o600;
+const DIRECTORY_MODE: u32 = 0o700;
+
+/// A longer file isn't one of the server's.
+const MAX_FILE: usize = 4 << 30;
+
+/// What a call gave, or why it failed.
+pub fn check(answer: isize) -> Result<usize, Errno> {
+    if answer < 0 { Err(Errno(u16::try_from(answer.saturating_neg()).unwrap_or(0))) } else { Ok(answer.cast_unsigned()) }
+}
+
+/// Something open, which is closed when this goes.
+pub struct Descriptor { number: u32 }
+
+impl Descriptor {
+    /// Takes what a call gave that opens something.
+    pub fn of(answer: isize) -> Result<Descriptor, Errno> {
+        Ok(Descriptor { number: u32::try_from(check(answer)?).map_err(|_| INVALID)? })
+    }
+
+    pub fn number(&self) -> u32 { self.number }
+}
+
+impl Drop for Descriptor {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self) {
+        // SAFETY: only this value has the number, since `of` got it new from Linux.
+        unsafe { linux::close(self.number) };
+    }
+}
+
+/// Whether the only zero is at the end.
+fn ends_at_first_zero(bytes: &[u8]) -> bool
+    ensures { result ≡ true → specs.linux.ends_at_first_zero bytes.now ≡ true }
+{
+    match bytes {
+        [0] => true,
+        [first, rest @ ..] if *first != 0 => ends_at_first_zero(rest),
+        _ => false,
+    }
+}
+
+/// A name as Linux wants it.
+#[derive(Drop)]
+pub struct Name {
+    bytes: Vec<u8>,
+    ghost valid: { specs.linux.is_string bytes ≡ true },
+}
+
+impl Name {
+    /// Joins the parts. It fails for one with a zero, or if they are too long together.
+    pub fn new(parts: &[&str]) -> Result<Name, Errno> {
+        let mut bytes = Vec::new();
+        for part in parts { bytes.try_extend_from_copies(part.as_bytes()).map_err(|_| NO_MEMORY)?; }
+        bytes.try_push(0).map_err(|_| NO_MEMORY)?;
+        if bytes.len() > 4096 || !ends_at_first_zero(bytes.as_slice()) { return Err(INVALID); }
+        Ok(Name { bytes })
+    }
+
+    fn bytes(&self) -> &[u8]
+        ensures { specs.linux.is_string result.now ≡ true }
+    { self.bytes.as_slice() }
+}
+
+/// An open directory.
+#[derive(Drop)]
+pub struct Directory { descriptor: Descriptor }
+
+#[derive(Clone, Copy, Eq, PartialEq, Drop)]
+pub enum Kind { File, Directory, Other }
+
+impl Directory {
+    #[partial]
+    #[unconfined]
+    pub fn open(path: &str) -> Result<Directory, Errno> {
+        let answer = linux::openat(HERE, Name::new(&[path])?.bytes(), DIRECTORY | CLOSE_ON_EXEC | NO_TERMINAL, 0);
+        Ok(Directory { descriptor: Descriptor::of(answer)? })
+    }
+
+    /// Opens a directory and makes all that is missing on the way. Each is on disk before the one below it.
+    #[partial]
+    #[unconfined]
+    pub fn make(path: &str) -> Result<Directory, Errno> {
+        let mut at = Directory::open(if path.starts_with('/') { "/" } else { "." })?;
+        for part in path.split('/') {
+            if part.is_empty() || part == "." { continue; }
+            at.make_child(part)?;
+            at = at.child(part)?;
+        }
+        Ok(at)
+    }
+
+    pub fn number(&self) -> u32 { self.descriptor.number() }
+
+    #[partial]
+    #[unconfined]
+    pub fn child(&self, name: &str) -> Result<Directory, Errno> {
+        let answer = linux::openat(self.number(), Name::new(&[name])?.bytes(), DIRECTORY | CLOSE_ON_EXEC | NO_TERMINAL, 0);
+        Ok(Directory { descriptor: Descriptor::of(answer)? })
+    }
+
+    /// Makes a directory in this one, if it isn't there, and waits until it is on disk.
+    #[partial]
+    #[unconfined]
+    pub fn make_child(&self, name: &str) -> Result<(), Errno> {
+        match check(linux::mkdirat(self.number(), Name::new(&[name])?.bytes(), DIRECTORY_MODE)) {
+            Ok(_) => self.sync(),
+            // It may be from before a crash, and not be on disk yet. Somebody else's parent can't be synced, and needn't be.
+            Err(EXISTS) => { self.sync().ok(); Ok(()) }
+            Err(error) => Err(error),
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn sync(&self) -> Result<(), Errno> { check(linux::fsync(self.number())).map(|_| ()) }
+
+    /// The names in it, but not of itself and its parent.
+    #[partial]
+    #[unconfined]
+    pub fn list(&self) -> Result<Vec<(String, Kind)>, Errno> {
+        // Each open description has a place of its own in the list.
+        let again = self.child(".")?;
+        let (mut names, mut buffer) = (Vec::new(), [0; LISTED]);
+        loop {
+            let count = check(linux::getdents64(again.number(), &mut buffer, LISTED as u32))?;
+            if count == 0 { return Ok(names); }
+            read_entries(buffer.get(..count).ok_or(INVALID)?, &mut names)?;
+        }
+    }
+
+    /// Reads a whole file.
+    #[partial]
+    #[unconfined]
+    pub fn read(&self, name: &str) -> Result<Vec<u8>, Errno> {
+        let file = Descriptor::of(linux::openat(self.number(), Name::new(&[name])?.bytes(), CLOSE_ON_EXEC | NO_TERMINAL, 0))?;
+        // To the end, and then back.
+        let size = check(linux::lseek(file.number(), 0, 2))?;
+        if size > MAX_FILE { return Err(TOO_BIG); }
+        check(linux::lseek(file.number(), 0, 0))?;
+        let mut bytes = zeros(size)?;
+        let mut done = 0;
+        while let Some(rest) = bytes.get_mut(done..) {
+            if rest.is_empty() { break; }
+            match check(linux::read(file.number(), rest)) {
+                Ok(0) => break,
+                Ok(count) => done = done.saturating_add(count),
+                Err(INTERRUPTED) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        bytes.truncate(done);
+        Ok(bytes)
+    }
+
+    /// Opens a file to add to its end, and makes it if there is none. The second one says whether it did.
+    #[partial]
+    #[unconfined]
+    pub fn open_log(&self, name: &str) -> Result<(Descriptor, bool), Errno> {
+        let name = Name::new(&[name])?;
+        let flags = WRITE_ONLY | APPEND | CLOSE_ON_EXEC | NO_TERMINAL;
+        match Descriptor::of(linux::openat(self.number(), name.bytes(), flags, 0)) {
+            Err(NOT_FOUND) => {}
+            other => return Ok((other?, false)),
+        }
+        Ok((Descriptor::of(linux::openat(self.number(), name.bytes(), flags | CREATE | EXCLUSIVE, FILE_MODE))?, true))
+    }
+
+    /// Makes a file with these bytes, which are on disk after this. Its name may not be yet.
+    #[partial]
+    #[unconfined]
+    pub fn write(&self, name: &str, bytes: &[u8]) -> Result<(), Errno> {
+        let flags = WRITE_ONLY | CREATE | TRUNCATE | CLOSE_ON_EXEC | NO_TERMINAL;
+        let file = Descriptor::of(linux::openat(self.number(), Name::new(&[name])?.bytes(), flags, FILE_MODE))?;
+        write_all(file.number(), bytes)?;
+        check(linux::fsync(file.number())).map(|_| ())
+    }
+
+    /// Puts a file in the place of another. `sync` makes it last.
+    #[partial]
+    #[unconfined]
+    pub fn rename(&self, from: &str, to: &str) -> Result<(), Errno> {
+        check(linux::renameat(self.number(), Name::new(&[from])?.bytes(), self.number(), Name::new(&[to])?.bytes())).map(|_| ())
+    }
+
+    /// Removes a file, and says whether there was one.
+    #[partial]
+    #[unconfined]
+    pub fn remove(&self, name: &str) -> Result<bool, Errno> {
+        match check(linux::unlinkat(self.number(), Name::new(&[name])?.bytes(), 0)) {
+            Ok(_) => Ok(true),
+            Err(NOT_FOUND) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Cuts a file to its first bytes, and waits until that is on disk.
+    #[partial]
+    #[unconfined]
+    pub fn truncate(&self, name: &str, len: u64) -> Result<(), Errno> {
+        let file = Descriptor::of(linux::openat(self.number(), Name::new(&[name])?.bytes(), WRITE_ONLY | CLOSE_ON_EXEC | NO_TERMINAL, 0))?;
+        check(linux::ftruncate(file.number(), usize::try_from(len).map_err(|_| INVALID)?))?;
+        check(linux::fsync(file.number())).map(|_| ())
+    }
+
+    /// Takes a file for this process alone, until the descriptor is closed. `BLOCKED` if another has it.
+    #[partial]
+    #[unconfined]
+    pub fn lock(&self, name: &str) -> Result<Descriptor, Errno> {
+        let file = Descriptor::of(linux::openat(self.number(), Name::new(&[name])?.bytes(), READ_WRITE | CREATE | CLOSE_ON_EXEC | NO_TERMINAL, FILE_MODE))?;
+        // Alone, and without waiting.
+        check(linux::flock(file.number(), 2 | 4))?;
+        Ok(file)
+    }
+}
+
+/// The room for the names that one call gives.
+const LISTED: usize = 32 << 10;
+
+/// Each entry is 8 bytes of a number, 8 of a place, 2 of its own length, 1 of its kind, and a name with a zero.
+fn read_entries(mut bytes: &[u8], names: &mut Vec<(String, Kind)>) -> Result<(), Errno> {
+    for _ in 0..bytes.len() {
+        if bytes.is_empty() { break; }
+        let (&[low, high], &[kind]) = (bytes.get(16..18).ok_or(INVALID)?, bytes.get(18..19).ok_or(INVALID)?) else { return Err(INVALID) };
+        let len = usize::from(u16::from_le_bytes([low, high]));
+        let rest = bytes.get(19..len).ok_or(INVALID)?;
+        let end = rest.iter().position(|byte| *byte == 0).ok_or(INVALID)?;
+        // A name that isn't UTF-8 is none of the server's.
+        let name = std::str::from_utf8(rest.get(..end).ok_or(INVALID)?).map_err(|_| INVALID)?;
+        if name != "." && name != ".." {
+            let mut own = String::new();
+            own.try_push_str(name).map_err(|_| NO_MEMORY)?;
+            names.try_push((own, match kind { 8 => Kind::File, 4 => Kind::Directory, _ => Kind::Other })).map_err(|_| NO_MEMORY)?;
+        }
+        bytes = bytes.get(len..).ok_or(INVALID)?;
+    }
+    Ok(())
+}
+
+pub fn zeros(len: usize) -> Result<Vec<u8>, Errno> {
+    let mut bytes = Vec::new();
+    bytes.try_resize(len, 0).map_err(|_| NO_MEMORY)?;
+    Ok(bytes)
+}
+
+#[partial]
+#[unconfined]
+pub fn write_all(file: u32, mut bytes: &[u8]) -> Result<(), Errno> {
+    while !bytes.is_empty() {
+        match check(linux::write(file, bytes)) {
+            Ok(0) => return Err(Errno(28)),
+            Ok(count) => bytes = bytes.get(count..).ok_or(INVALID)?,
+            Err(INTERRUPTED) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Waits until what was written to a file is on disk, with its size.
+#[partial]
+#[unconfined]
+pub fn sync_data(file: u32) -> Result<(), Errno> { check(linux::fdatasync(file)).map(|_| ()) }
+
+const REALTIME: u32 = 0;
+const MONOTONIC: u32 = 1;
+const BOOTTIME: u32 = 7;
+
+/// Two numbers of 8 bytes, as Linux gives them.
+fn words(bytes: [u8; 16]) -> (u64, u64) {
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = bytes;
+    (u64::from_le_bytes([a, b, c, d, e, f, g, h]), u64::from_le_bytes([i, j, k, l, m, n, o, p]))
+}
+
+/// Milliseconds of the time of day and of the time since the host started, which goes on while it sleeps.
+#[partial]
+#[unconfined]
+pub fn clocks() -> Result<(u64, u64), Errno> {
+    let (mut wall, mut boot) = ([0; 16], [0; 16]);
+    check(linux::clock_gettime(REALTIME, &mut wall))?;
+    check(linux::clock_gettime(BOOTTIME, &mut boot))?;
+    let millis = |(seconds, nanos): (u64, u64)| seconds.saturating_mul(1000).saturating_add(nanos / 1_000_000);
+    Ok((millis(words(wall)), millis(words(boot))))
+}
+
+/// Microseconds that only grow. This isn't a time of day.
+#[partial]
+#[unconfined]
+pub fn micros() -> u64 {
+    let mut time = [0; 16];
+    if linux::clock_gettime(MONOTONIC, &mut time) != 0 { return 0; }
+    let (seconds, nanos) = words(time);
+    seconds.saturating_mul(1_000_000).saturating_add(nanos / 1000)
+}
+
+/// How many descriptors this process may have open.
+#[partial]
+#[unconfined]
+pub fn descriptors() -> Result<u64, Errno> {
+    let mut limits = [0; 16];
+    // `RLIMIT_NOFILE` of this process, which is only read. The first of the two is the one that holds.
+    check(linux::prlimit64(0, 7, 0, &mut limits))?;
+    Ok(words(limits).0)
+}
+
+/// Two random words.
+#[partial]
+#[unconfined]
+pub fn random() -> Result<(u64, u64), Errno> {
+    let mut random = [0; 16];
+    if check(linux::getrandom(&mut random, 0))? != 16 { return Err(INVALID); }
+    Ok(words(random))
+}

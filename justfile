@@ -66,6 +66,16 @@ test-crate crate test_base mode="":
         ""|--include-tests|--native-only) ;;
         *) echo "Unknown test mode: $3" >&2; exit 1 ;;
     esac
+    if [[ $crate == metrics_server ]]; then
+        # It calls foreign code, so nothing makes Rust of it. Rattle's compiler makes the program, and the suites run that.
+        snek prove --o3 "$crate"
+        mkdir -p "$out/rs"
+        cp ".tmp/proofs/$crate" "$out/moq-metrics"
+        rustc --edition=2024 --test "tests/$base.rs" -o "$out/rs/test"
+        MOQ_METRICS_BIN="$out/moq-metrics" "$out/rs/test"
+        MOQ_METRICS_BIN="$out/moq-metrics" node "tests/$base.mjs"
+        exit 0
+    fi
     snek fetch "$crate"
     snek rs emit "$crate" --out "$out/rs"
     rustc --edition=2024 --crate-type=lib --crate-name "$crate" "$out/rs/lib.rs" --out-dir "$out/rs"
@@ -73,6 +83,7 @@ test-crate crate test_base mode="":
     case "$crate" in
         metrics_ring) others=(metrics_otlp) ;;
         metrics_promql) others=(metrics_otlp metrics_ring) ;;
+        metrics_server_core) others=(metrics_wire) ;;
         metrics_store) others=(metrics_wire metrics_block) ;;
         metrics_serve) others=(metrics_live) ;;
         *) others=() ;;
@@ -123,6 +134,16 @@ explain *crates:
 ci *args:
     quest check
     quest test --tier gate "$@"
+
+# Hold the native server at 100,000 samples a second, with queries, compaction and a kill, and say what it took.
+[positional-arguments]
+soak seconds="300":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    snek prove --o3 metrics_server
+    mkdir -p .tmp/crates/metrics_server
+    cp .tmp/proofs/metrics_server .tmp/crates/metrics_server/moq-metrics
+    node tests/metrics_server/soak.mjs "$1"
 
 # Measure bytes per sample and scan speed of blocks, compressed with zstd.
 bench-block:

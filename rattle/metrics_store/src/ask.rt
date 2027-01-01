@@ -102,6 +102,18 @@ fn signal_of(kind: SeriesKind) -> SignalKind {
 
 fn is_multiple(value: u64, width_ms: u64) -> bool { value.checked_rem(width_ms) == Some(0) }
 
+/// Whether buckets of a width say all that a plan needs. A rollup has the increase of a bucket, and the last sample of a
+/// gauge in it. So its buckets have to divide the step and the window, and what needs each sample has no use for it.
+pub fn allows_width(plan: &AuthorizedPlan, width_ms: u64) -> bool {
+    if width_ms <= 1 { return true; }
+    is_multiple(plan.window().every_ms, width_ms) && match plan.kind() {
+        QueryKind::Metrics { rate: RateOp::Rate { window_ms } | RateOp::Increase { window_ms }, .. } => is_multiple(*window_ms, width_ms),
+        QueryKind::Metrics { rate: RateOp::Delta { .. }, .. } => false,
+        QueryKind::Metrics { rate: RateOp::Raw, .. } => true,
+        QueryKind::Events { rollup, .. } => rollup.is_some(),
+    }
+}
+
 impl<'a> Ask<'a> {
     pub(crate) fn wants(&self) -> Wants {
         let Ask::Plan(plan) = self else { return Wants::Points; };
@@ -126,17 +138,11 @@ impl<'a> Ask<'a> {
         }
     }
 
-    /// Whether buckets of a width say all that is needed. A rollup has the increase of a bucket, and the last sample of a
-    /// gauge in it. So its buckets have to divide the step and the window, and what needs each sample has no use for it.
+    /// Whether buckets of a width say all that is needed.
     pub(crate) fn allows_width(&self, width_ms: u64) -> bool {
         if width_ms <= 1 { return true; }
         match self {
-            Ask::Plan(plan) => is_multiple(plan.window().every_ms, width_ms) && match plan.kind() {
-                QueryKind::Metrics { rate: RateOp::Rate { window_ms } | RateOp::Increase { window_ms }, .. } => is_multiple(*window_ms, width_ms),
-                QueryKind::Metrics { rate: RateOp::Delta { .. }, .. } => false,
-                QueryKind::Metrics { rate: RateOp::Raw, .. } => true,
-                QueryKind::Events { rollup, .. } => rollup.is_some(),
-            },
+            Ask::Plan(plan) => allows_width(plan, width_ms),
             Ask::Scan(scan) => matches!(scan.operator, RawOperator::Rate | RawOperator::Increase) && is_multiple(scan.step_ms, width_ms) && is_multiple(scan.window_ms, width_ms),
         }
     }

@@ -123,6 +123,16 @@ lengths_match _ [] = true
 lengths_match codec (p ∷ rest) =
     both (cond (raw_pages codec) (eqb p.stored_len p.raw_len) true) (lengths_match codec rest)
 
+abbrev pub folded : List LabelId → Bool
+folded [] = false
+folded (label ∷ rest) = cond label.is_folded true (folded rest)
+
+abbrev pub uncertain : List Header → ℕ → List ℕ
+uncertain [] _ = []
+uncertain (h ∷ rest) at =
+    let later = uncertain rest (at + 1) in
+    cond (eqb (class_rank h.key.class) 0) (cond (folded h.key.labels) (at ∷ later) later) (at ∷ later)
+
 -- Prefixes cached by the reader. `page_offsets` starts at the block magic and has one offset per page.
 abbrev pub page_offsets : ℕ → List Page → List ℕ
 page_offsets start [] = []
@@ -134,16 +144,16 @@ granule_starts [] _ = []
 granule_starts (page ∷ pages) start = start ∷ granule_starts pages (start + page.items)
 
 unfoldable pub valid_index : Index → Bool
-valid_index i = both (hashes_rise i.meta.import_batch_hashes)
+valid_index i = both (ltb (length i.pages) 4294967296) (both (hashes_rise i.meta.import_batch_hashes)
     (both (hashes_rise i.meta.replaces) (both (ascending {K = List ℕ} (list_cmp nat_cmp) (λ it. it) i.strings)
     (both (headers_rise i.headers) (both (ascending label_cmp (λ it. it.label) i.postings)
     (both (leb (length i.spans) (length i.pages)) (both (adds_up (drop (length i.spans) i.pages) (length i.headers))
-    (both (headers_scoped i.strings i.headers) (both (qualities_scoped i.strings i.qualities) (both (spans_scoped i.strings 0 i.spans) (both (disjoint none i.headers) (lengths_match i.meta.codec i.pages)))))))))))
+    (both (headers_scoped i.strings i.headers) (both (qualities_scoped i.strings i.qualities) (both (spans_scoped i.strings 0 i.spans) (both (disjoint none i.headers) (lengths_match i.meta.codec i.pages))))))))))))
 
 abbrev pub footer : Meta → List (List ℕ) → List ScopeQuality → List Header → List Posting → List EventSpan → List Page → Index
 footer meta strings qualities headers postings spans pages =
     record { meta = meta; strings = strings; qualities = qualities; headers = headers; postings = postings; spans = spans; pages = pages;
-      page_offsets = page_offsets 4 pages; granule_starts = granule_starts (drop (length spans) pages) 0 }
+      uncertain = uncertain headers 0; page_offsets = page_offsets 4 pages; granule_starts = granule_starts (drop (length spans) pages) 0 }
 
 unfoldable pub index : Format Index
 index = meta >>= λ meta. plain_list text >>= λ strings. quality_list (length strings) >>= λ qualities.

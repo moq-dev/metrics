@@ -61,6 +61,9 @@ fn count_files(path: &Path) -> Result<u32, ObjectStoreError> {
 fn list_files(root: &Path, path: &Path, out: &mut Vec<String>) -> Result<(), ObjectStoreError> {
     for entry in fs::read_dir(path).map_err(ObjectStoreError::Io)? {
         let entry = entry.map_err(ObjectStoreError::Io)?;
+        if path == root && entry.file_name() == STAGING {
+            continue;
+        }
         let child = entry.path();
         if entry.file_type().map_err(ObjectStoreError::Io)?.is_dir() {
             list_files(root, &child, out)?;

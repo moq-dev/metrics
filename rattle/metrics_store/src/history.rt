@@ -145,9 +145,11 @@ fn anchored(series: BlockHash, anchor: &Anchor) -> Result<Snapshot, StoreError> 
 fn stage_increases(coverage: &mut Coverage, staged: &mut Staged, batch: BlockHash, works: &Table<Work<'_>>, mut incoming: Vec<Snapshot>) -> Result<(), StoreError> {
     if incoming.is_empty() { return Ok(()); }
     let mut table = SnapshotTable::new();
-    let fresh = table.ingest_batch(incoming)?;
+    table.ingest_batch(incoming)?;
     incoming = Vec::new();
-    for (series, _) in works.items() {
+    for (series, work) in works.items() {
+        // Only conflicting points in this import count, before the coverage anchors join them.
+        if let Some(ts_ms) = table.conflict_ms(*series) { staged.mark(work.stream.scope.as_str(), batch, ts_ms, DataQuality::LATE_OR_LAGGED)?; }
         if table.snapshot_count(*series) == 0 { continue; }
         let Some(span) = coverage.get(*series) else { continue; };
         incoming.try_push(anchored(*series, &span.first)?).map_err(|_| StoreError::Allocation)?;
@@ -156,8 +158,6 @@ fn stage_increases(coverage: &mut Coverage, staged: &mut Staged, batch: BlockHas
     table.ingest_batch(incoming)?;
     for (id, series) in table.into_series() {
         let Some(work) = works.get(id) else { return Err(StoreError::Invalid); };
-        // Two values for one time are a fault of the source, and only one of them counts.
-        if fresh.conflicts > 0 { if let Some(first) = series.first() { staged.mark(work.stream.scope.as_str(), batch, first.ts_ms, DataQuality::LATE_OR_LAGGED)?; } }
         stage_series(coverage, staged, batch, work, series)?;
     }
     Ok(())

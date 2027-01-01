@@ -1,10 +1,10 @@
 //! Tier 3 immutable object names, a mock object backend, and bounded local cache.
 
-use metrics_block::{BlockHash, Index, Page, Resolution};
+use metrics_block::{BlockHash, Codec, Index, Page, Resolution};
 use metrics_core::Scope;
 use metrics_core::scope::CoreError;
 use metrics_live::order::Order;
-use crate::codec::{copy_bytes, copy_text, of_block};
+use crate::codec::{copy_bytes, of_block};
 use crate::error::StoreError;
 use crate::source::tenant_of;
 
@@ -257,6 +257,14 @@ pub struct BlockCache {
     ghost bounded: { used ≤ budget },
 }
 
+/// Reserve exactly for retained data, then charge the actual capacity, including allocator slack.
+fn retained(bytes: &[u8]) -> Result<Vec<u8>, StoreError> {
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(bytes.len()).map_err(|_| StoreError::Allocation)?;
+    copy.try_extend_from_copies(bytes).map_err(|_| StoreError::Allocation)?;
+    Ok(copy)
+}
+
 impl BlockCache {
     pub fn new(budget: u64) -> Result<BlockCache, StoreError> { Self::seeded(budget, 0) }
 
@@ -320,10 +328,21 @@ impl BlockCache {
     fn admit(&mut self, key: &str, bytes: &[u8], decoded: u64, index: Option<Index>) -> Result<bool, StoreError>
         ensures { (self.new.budget ≡ self.old.budget) × (self.new.used ≤ self.old.budget) }
     {
-        let charged = (bytes.len() as u64).checked_add(decoded).ok_or(StoreError::Limit)?;
-        if charged == 0 || charged > self.budget { return Ok(false); }
-        let bytes = copy_bytes(bytes)?;
-        let at = match self.place(key) {
+        let payload = (bytes.len() as u64).checked_add(decoded).ok_or(StoreError::Limit)?;
+        if payload == 0 || payload.checked_add(key.len() as u64).ok_or(StoreError::Limit)? > self.budget { return Ok(false); }
+        let bytes = retained(bytes)?;
+        let old = self.place(key);
+        let mut name = String::new();
+        let key_bytes = match old {
+            Some(at) => self.entries.at(at).ok_or(StoreError::Invalid)?.0.capacity(),
+            None => {
+                name.try_push_str(key).map_err(|_| StoreError::Allocation)?;
+                name.capacity()
+            }
+        };
+        let charged = decoded.checked_add(bytes.capacity() as u64).and_then(|n| n.checked_add(key_bytes as u64)).ok_or(StoreError::Limit)?;
+        if charged > self.budget { return Ok(false); }
+        let at = match old {
             Some(at) => {
                 self.unlink(at);
                 let old = self.entries.value_mut(at).ok_or(StoreError::Invalid)?.take().ok_or(StoreError::Invalid)?;
@@ -331,7 +350,7 @@ impl BlockCache {
                 at
             }
             None => {
-                if !self.entries.insert(copy_text(key)?, None) { return Err(StoreError::Allocation); }
+                if !self.entries.insert(name, None) { return Err(StoreError::Allocation); }
                 self.place(key).ok_or(StoreError::Invalid)?
             }
         };
@@ -365,6 +384,8 @@ impl BlockCache {
     pub fn has_block(&self, key: &str) -> bool {
         self.place(key).and_then(|at| self.entry(at)).map_or(false, |entry| entry.index.is_some())
     }
+
+    pub fn codec(&mut self, key: &str) -> Option<Codec> { Some(self.block(key)?.1.codec()) }
 
     pub fn page(&mut self, key: &str, at: usize) -> Option<Page> { self.block(key)?.1.page(at) }
 

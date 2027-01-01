@@ -37,14 +37,6 @@ impl Selection {
         if let Some(word) = self.words.get_mut(at / 64) { *word |= 1u64 << (at % 64) as u32; }
     }
 
-    /// Keeps what both have.
-    fn keep(&mut self, other: &Selection) {
-        for index in 0..self.words.len() {
-            let kept = *other.words.get(index).unwrap_or(&0);
-            if let Some(word) = self.words.get_mut(index) { *word &= kept; }
-        }
-    }
-
     pub fn has(&self, at: usize) -> bool {
         match self.words.get(at / 64) {
             None => false,
@@ -75,6 +67,12 @@ impl Index {
     /// The chunks that may have what a query asks for. It reads no page.
     pub fn select(&self, query: Query) -> Result<Selection, BlockError> {
         select_counted(self, &query, self.strings.len())
+    }
+
+    /// Add headers that can report missing data even if the selector or a literal label
+    /// missed. A reader must judge their scope, metric, time and labels before counting them.
+    pub fn include_uncertain(&self, selection: &mut Selection) {
+        for at in &self.uncertain { selection.add(*at); }
     }
 
     /// The pages that may have events of a scope and a time range, whose end is outside it. It reads no page.
@@ -173,42 +171,42 @@ fn select_in<K: Strings>(index: &Index, query: &Query) -> Result<Selection, Bloc
             Some(id) => Some(id.raw()),
         },
     };
-    match &query.scope {
-        None => choose(index, (0, count), query, metric, None, &mut chosen),
-        Some(selector) => {
-            // A recursive selector wants all that is there, so nothing has to be read.
-            let among = if selector.kind == ScopeKind::Recursive { None } else { Some(selector) };
-            choose(index, index.scoped(dictionary.own(selector.prefix())), query, metric, among, &mut chosen);
-            if selector.kind == ScopeKind::Recursive || selector.kind == ScopeKind::Direct {
-                choose(index, index.scoped(dictionary.below(selector.prefix())), query, metric, among, &mut chosen);
-            }
-        }
-    }
+    // Start with the shortest posting and verify every required label on its headers.
+    // A forged run cannot grant a label, and no bitmap per predicate is needed.
+    let mut required = Vec::new();
+    let mut shortest: Option<&Posting> = None;
+    let mut fewest = u64::MAX;
     for label in &query.labels {
-        let mut having = Selection::none(count)?;
-        if let (Some(key), Some(value)) = (dictionary.find(&label.key), dictionary.find(&label.value)) {
-            let label = LabelId { key: key.raw(), value: value.raw(), is_folded: label.is_folded };
-            if let Ok(at) = index.postings.binary_search_by(|it: &Posting| it.label.cmp(&label)) {
-                if let Some(posting) = index.postings.get(at) {
-                    // A posting can narrow a search but cannot grant a label that a header lacks.
-                    for run in &posting.runs {
-                        let start = run.start as usize;
-                        for at in start..start.saturating_add(run.len as usize) {
-                            if !chosen.has(at) { continue; }
-                            let Some(header) = index.headers.get(at) else { return refused(BlockError::Invalid); };
-                            if header.key.labels.binary_search_by(|it| it.cmp(&label)).is_ok() { having.add(at); }
-                        }
-                    }
-                }
-            }
+        let Some(key) = dictionary.find(&label.key) else { return Ok(chosen); };
+        let Some(value) = dictionary.find(&label.value) else { return Ok(chosen); };
+        let label = LabelId { key: key.raw(), value: value.raw(), is_folded: label.is_folded };
+        let Ok(at) = index.postings.binary_search_by(|it: &Posting| it.label.cmp(&label)) else { return Ok(chosen); };
+        let posting = index.postings.get(at).ok_or(BlockError::Invalid)?;
+        let mut size = 0u64;
+        for run in &posting.runs { size = size.saturating_add(run.len as u64); }
+        if size < fewest { fewest = size; shortest = Some(posting); }
+        required.try_push(label).map_err(|_| BlockError::Allocation)?;
+    }
+    if let Some(posting) = shortest {
+        for run in &posting.runs {
+            let start = run.start as usize;
+            choose(index, (start, start.saturating_add(run.len as usize)), query, metric, query.scope.as_ref(), &required, &mut chosen);
         }
-        chosen.keep(&having);
+    } else if let Some(selector) = &query.scope {
+        // The dictionary already checked the boundary of a recursive selector.
+        let among = if selector.kind == ScopeKind::Recursive { None } else { Some(selector) };
+        choose(index, index.scoped(dictionary.own(selector.prefix())), query, metric, among, &[], &mut chosen);
+        if selector.kind == ScopeKind::Recursive || selector.kind == ScopeKind::Direct {
+            choose(index, index.scoped(dictionary.below(selector.prefix())), query, metric, among, &[], &mut chosen);
+        }
+    } else {
+        choose(index, (0, count), query, metric, None, &[], &mut chosen);
     }
     Ok(chosen)
 }
 
 /// Chooses those of a run of chunks that fit, and whose scopes the selector wants if there is one.
-fn choose(index: &Index, run: (usize, usize), query: &Query, metric: Option<u32>, among: Option<&ScopeSelector>, chosen: &mut Selection) {
+fn choose(index: &Index, run: (usize, usize), query: &Query, metric: Option<u32>, among: Option<&ScopeSelector>, required: &[LabelId], chosen: &mut Selection) {
     // Chunks of one scope follow each other, so each scope is read once: is it wanted as itself, and for what overflowed?
     let mut last: Option<(u32, bool, bool)> = None;
     for at in run.0..run.1 {
@@ -226,7 +224,7 @@ fn choose(index: &Index, run: (usize, usize), query: &Query, metric: Option<u32>
             last = Some((scope, exact, folded));
             if !(if header.key.class == OverflowClass::Exact { exact } else { folded }) { continue; }
         }
-        chosen.add(at);
+        if required.iter().all(|label| header.key.labels.binary_search_by(|it| it.cmp(label)).is_ok()) { chosen.add(at); }
     }
 }
 

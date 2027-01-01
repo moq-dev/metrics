@@ -81,12 +81,40 @@ pub struct Index {
     pub(crate) page_offsets: Vec<u64>,
     /// Header offsets of every granule, within `headers`.
     pub(crate) granule_starts: Vec<usize>,
+    /// Overflow and folded labels can affect quality even outside a literal selection.
+    pub(crate) uncertain: Vec<usize>,
+    ghost marked: { uncertain ≡ specs.uncertain headers 0 },
     ghost offsets: { page_offsets ≡ specs.page_offsets 4 pages },
     ghost starts: { granule_starts ≡ specs.granule_starts (drop (length spans) pages) 0 },
 }
 
+fn folded(labels: &[crate::model::LabelId]) -> bool
+    ensures { result ≡ specs.folded labels.now }
+{
+    for label in labels { if label.is_folded { return true; } }
+    false
+}
+
+pub(crate) fn make_uncertain(headers: &[Header]) -> Result<Vec<usize>, BlockError>
+    ensures { (ids : _) → result ≡ Ok ids → ids ≡ specs.uncertain headers.now 0 }
+    ensures refuses { (error : _) → result ≡ Err error → error ≡ types.error-BlockError.Allocation }
+{
+    let mut ids = Vec::new();
+    let mut at = 0usize;
+    for header in headers {
+        if header.key.class != OverflowClass::Exact || folded(&header.key.labels) {
+            ids.try_push(at).map_err(|_| BlockError::Allocation)?;
+        }
+        at += 1;
+    }
+    Ok(ids)
+}
+
+/// A wire list has at most u32::MAX pages of at most u32::MAX bytes each.
+/// Even with the four-byte magic, those offsets fit in u64.
 pub(crate) fn make_page_offsets(pages: &[Page]) -> Result<Vec<u64>, BlockError>
     ensures { (offsets : _) → result ≡ Ok offsets → offsets ≡ specs.page_offsets 4 pages.now }
+    ensures refuses { (error : _) → result ≡ Err error → length pages.now < 2 ^ 32 → error ≡ types.error-BlockError.Allocation }
 {
     let mut offsets = Vec::new();
     let mut at = 4u64;
@@ -131,7 +159,7 @@ fn valid_index_parts(
         result ≡ specs.valid_index (specs.footer meta.now strings.now qualities.now headers.now postings.now spans.now pages.now)
     }
 {
-    ascending(&meta.import_batch_hashes) && ascending(&meta.replaces)
+    pages.len() as u64 <= 0xffff_ffff && ascending(&meta.import_batch_hashes) && ascending(&meta.replaces)
         && ascending(strings) && headers_rise(headers) && ascending(postings)
         && spans.len() <= pages.len() && adds_up(cached_granules(spans.len(), pages), headers.len() as u64)
         && headers_scoped(strings, headers) && qualities_scoped(strings, qualities)
@@ -286,8 +314,8 @@ impl Index {
             postings.try_push(Posting { label: posting.label, runs: copies(&posting.runs)? }).map_err(|_| BlockError::Allocation)?;
         }
         Ok(Index {
-            meta, strings, qualities: copies(&self.qualities)?, headers, postings, spans: copies(&self.spans)?, pages: copies(&self.pages)?,
-            page_offsets: copies(&self.page_offsets)?, granule_starts: copies(&self.granule_starts)?,
+            meta, strings, qualities: copies(&self.qualities)?, postings, spans: copies(&self.spans)?, pages: copies(&self.pages)?,
+            uncertain: make_uncertain(&headers)?, headers, page_offsets: copies(&self.page_offsets)?, granule_starts: copies(&self.granule_starts)?,
         })
     }
 
@@ -355,9 +383,10 @@ impl Wire for Index {
         if !valid_index_parts(&meta, &strings, &qualities, &headers, &postings, &spans, &pages) {
             return refused(BlockError::Invalid);
         }
-        let page_offsets = make_page_offsets(&pages).map_err(|_| BlockError::Allocation)?;
+        let page_offsets = make_page_offsets(&pages)?;
         let granule_starts = make_granule_starts(cached_granules(spans.len(), &pages)).map_err(|_| BlockError::Allocation)?;
-        let index = Index { meta, strings, qualities, headers, postings, spans, pages, page_offsets, granule_starts };
+        let uncertain = make_uncertain(&headers)?;
+        let index = Index { uncertain, meta, strings, qualities, headers, postings, spans, pages, page_offsets, granule_starts };
         Ok(index)
     }
 }

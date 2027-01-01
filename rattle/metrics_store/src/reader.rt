@@ -247,8 +247,7 @@ impl Reader {
     fn add_event_pages(&mut self, ask: Ask<'_>, at: usize, is_known: bool) -> Result<(), QueryError> {
         if ask.wants() == Wants::Points { return Ok(()); }
         let Some(block) = self.blocks.get(at) else { return Err(QueryError::Invalid); };
-        let selector = match ask.selector() { Some(selector) => Some(ScopeSelector::new(selector.kind, selector.prefix()).map_err(QueryError::from_core)?), None => None };
-        let pages = block.index.select_events(selector, self.range).map_err(of_block)?;
+        let pages = block.index.select_events(ask.copy_selector()?, self.range).map_err(of_block)?;
         for page in 0..block.index.event_page_count() {
             if pages.has(page) { self.work.try_push(Work { block: at, page, is_known }).map_err(|_| QueryError::Allocation)?; }
         }
@@ -263,26 +262,33 @@ impl Reader {
             let scope = index.text(mark.scope()).ok_or(QueryError::Invalid)?;
             self.gather.mark(scope, ask.part_of(scope, mark.quality().ok_or(QueryError::Invalid)?))?;
         }
+        if ask.wants() == Wants::Events || index.chunk_count() == 0 { return Ok(()); }
+        let chosen = ask.candidates(index, self.range)?;
         let mut judge = Judge::new(ask, index);
-        for page in index.event_page_count()..index.page_count() {
-            let mut is_wanted = false;
-            for header in index.page_headers(page).ok_or(QueryError::Invalid)? {
-                if !is_header_in(header, &self.range) { continue; }
-                let quality = match judge.judge(header)? {
-                    Verdict::Unrelated => continue,
-                    Verdict::Counted => {
-                        is_wanted = true;
-                        if header.key.class == metrics_block::OverflowClass::Exact { continue; }
-                        DataQuality::OVERFLOW_FOLDED
+        let mut from = 0usize;
+        let mut page_end = 0usize;
+        for _ in 0..index.chunk_count() {
+            let Some(chunk) = chosen.next(from) else { break; };
+            from = chunk.saturating_add(1);
+            let header = index.headers().get(chunk).ok_or(QueryError::Invalid)?;
+            if !is_header_in(header, &self.range) { continue; }
+            let quality = match judge.judge(header)? {
+                Verdict::Unrelated => continue,
+                Verdict::Counted => {
+                    self.has_counted = true;
+                    if chunk >= page_end {
+                        let (page, within) = index.place(chunk).ok_or(QueryError::Invalid)?;
+                        let items = index.page(page).ok_or(QueryError::Invalid)?.items as usize;
+                        page_end = chunk.saturating_sub(within).saturating_add(items);
+                        self.work.try_push(Work { block: at, page, is_known: false }).map_err(|_| QueryError::Allocation)?;
                     }
-                    Verdict::Excluded => DataQuality::OVERFLOW_EXCLUDED,
-                    Verdict::Mismatched => { self.has_mismatched = true; DataQuality::TYPE_MISMATCH_SKIPPED }
-                };
-                self.gather.mark(judge.text(header.key.scope)?, quality)?;
-            }
-            if !is_wanted { continue; }
-            self.has_counted = true;
-            self.work.try_push(Work { block: at, page, is_known: false }).map_err(|_| QueryError::Allocation)?;
+                    if header.key.class == metrics_block::OverflowClass::Exact { continue; }
+                    DataQuality::OVERFLOW_FOLDED
+                }
+                Verdict::Excluded => DataQuality::OVERFLOW_EXCLUDED,
+                Verdict::Mismatched => { self.has_mismatched = true; DataQuality::TYPE_MISMATCH_SKIPPED }
+            };
+            self.gather.mark(judge.text(header.key.scope)?, quality)?;
         }
         Ok(())
     }

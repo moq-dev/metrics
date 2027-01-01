@@ -2637,3 +2637,14 @@ fn interpreter_cases_replay() {
     let hash = golden_block().unwrap().hash;
     assert_eq!(golden_case(&[]), (hash.high >> 64) as u64);
 }
+
+#[test]
+fn footer_page_limits_remain_distinct_from_allocation_refusal() {
+    // The first fixture has a page with zero items. Even u32::MAX pages of
+    // u32::MAX bytes cannot overflow a u64 offset (proved by make_page_offsets).
+    let bytes = hostile_layouts().remove(0);
+    assert_eq!(
+        Index::open(&bytes, bytes.len() as u64).err(),
+        Some(BlockError::Limit)
+    );
+}

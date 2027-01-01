@@ -1375,7 +1375,7 @@ fn a_block_that_is_not_the_same_is_never_taken_for_it() {
     let index = Index::open(&block, block.len() as u64).unwrap();
     assert_eq!(
         driver.cache_used_bytes(),
-        block.len() as u64 + index.decoded_heap_bytes()
+        (key.len() + block.len()) as u64 + index.decoded_heap_bytes()
     );
     assert!(index.decoded_heap_bytes() > 0);
 }
@@ -1732,9 +1732,23 @@ fn object_store_can_list_all_tenant_partitions_for_range_reads() {
     let objects = LocalFs::open(&root).unwrap();
     assert!(objects.put_if_absent("tenant-a/raw/a.blk", b"a").unwrap());
     assert!(objects.put_if_absent("%root/raw/b.blk", b"b").unwrap());
+    std::fs::write(root.join(".staging/pending.blk"), b"partial").unwrap();
+    assert!(
+        objects
+            .put_if_absent("tenant-a/.staging/nested", b"visible")
+            .unwrap()
+    );
     let mut keys = objects.list("", None).unwrap();
     keys.sort();
-    assert_eq!(keys, ["%root/raw/b.blk", "tenant-a/raw/a.blk"]);
+    assert_eq!(
+        keys,
+        [
+            "%root/raw/b.blk",
+            "tenant-a/.staging/nested",
+            "tenant-a/raw/a.blk"
+        ]
+    );
+    assert_eq!(objects.list("", Some(&keys[0])).unwrap(), keys[1..]);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -2274,9 +2288,11 @@ fn refused_index_growth_cannot_forget_an_acknowledgement() {
 fn cache_matches_a_byte_bounded_lru_under_replacement_and_churn() {
     let mut cache = BlockCache::new(128).unwrap();
     let mut model = Vec::<(String, Vec<u8>)>::new();
+    let charge = |entry: &(String, Vec<u8>)| entry.0.capacity() + entry.1.len();
     let mut rng = fuzz::Rng::new(7);
     for _ in 0..2000 {
-        let key = rng.below(48).to_string();
+        let mut key = String::new();
+        key.push_str(&rng.below(48).to_string());
         let old = model.iter().position(|entry| entry.0 == key);
         if rng.one_in(3) {
             let expected = old.map(|at| {
@@ -2291,7 +2307,7 @@ fn cache_matches_a_byte_bounded_lru_under_replacement_and_churn() {
             if let Some(at) = old {
                 model.remove(at);
             }
-            while model.iter().map(|entry| entry.1.len()).sum::<usize>() + bytes.len() > 128 {
+            while model.iter().map(charge).sum::<usize>() + key.capacity() + bytes.len() > 128 {
                 model.remove(0);
             }
             assert!(cache.insert(&key, &bytes, 0).unwrap());
@@ -2300,18 +2316,18 @@ fn cache_matches_a_byte_bounded_lru_under_replacement_and_churn() {
         assert_eq!(cache.len(), model.len());
         assert_eq!(
             cache.used_bytes(),
-            model.iter().map(|entry| entry.1.len() as u64).sum::<u64>()
+            model.iter().map(charge).sum::<usize>() as u64
         );
         assert!(cache.used_bytes() <= 128);
     }
     assert!(!cache.insert("oversize", b"x", 128).unwrap());
-    assert!(cache.insert("all", b"x", 127).unwrap());
+    assert!(cache.insert("all-room", b"x", 119).unwrap());
     assert_eq!((cache.len(), cache.used_bytes()), (1, 128));
     let mut cache = BlockCache::new(u64::MAX).unwrap();
-    cache.insert("old", b"x", u64::MAX - 1).unwrap();
-    cache.insert("new", b"y", 0).unwrap();
-    assert_eq!((cache.len(), cache.used_bytes()), (1, 1));
-    assert_eq!(cache.get("old"), Err(StoreError::NotFound));
+    cache.insert("old-name", b"x", u64::MAX - 9).unwrap();
+    cache.insert("new-name", b"y", 0).unwrap();
+    assert_eq!((cache.len(), cache.used_bytes()), (1, 9));
+    assert_eq!(cache.get("old-name"), Err(StoreError::NotFound));
 }
 
 #[test]
@@ -2327,31 +2343,31 @@ fn cached_directories_survive_hits_without_allocating_and_oom_preserves_lru() {
     driver.flush(NOW).unwrap();
     let block = world.state().objects.values().next().unwrap().clone();
     let index = Index::open(&block, block.len() as u64).unwrap();
-    let charge = block.len() as u64 + index.decoded_heap_bytes();
+    let charge = 8 + block.len() as u64 + index.decoded_heap_bytes();
     let mut cache = BlockCache::new(charge).unwrap();
-    assert!(cache.insert_block("a", &block).unwrap());
+    assert!(cache.insert_block("cached-a", &block).unwrap());
     assert_eq!(cache.used_bytes(), charge);
     let ((), refused) = alloc::refuse(0, alloc::Refusal::Onward, || {
-        assert!(cache.has_block("a"));
+        assert!(cache.has_block("cached-a"));
         for page in 0..index.page_count() {
             assert_eq!(
-                cache.page("a", page).unwrap().raw_len,
+                cache.page("cached-a", page).unwrap().raw_len,
                 index.page(page).unwrap().raw_len
             );
             assert_eq!(
-                cache.stored("a", page).unwrap(),
+                cache.stored("cached-a", page).unwrap(),
                 index.stored(page, &block).unwrap()
             );
         }
     });
     assert_eq!(refused, 0);
-    for key in ["a", "new"] {
+    for key in ["cached-a", "cached-c"] {
         alloc::sweep(
             "block replacement",
             || {
                 let mut cache = BlockCache::new(charge).unwrap();
-                cache.insert("a", b"a", 0).unwrap();
-                cache.insert("b", b"b", 0).unwrap();
+                cache.insert("cached-a", b"cached-a", 0).unwrap();
+                cache.insert("cached-b", b"cached-b", 0).unwrap();
                 cache
             },
             || (),
@@ -2360,9 +2376,9 @@ fn cached_directories_survive_hits_without_allocating_and_oom_preserves_lru() {
             |cache, _| {
                 (
                     cache.used_bytes(),
-                    cache.get("a"),
-                    cache.get("b"),
-                    cache.get("new"),
+                    cache.get("cached-a"),
+                    cache.get("cached-b"),
+                    cache.get("cached-c"),
                 )
             },
         );
@@ -2415,4 +2431,449 @@ fn listings_and_deletions_keep_whole_path_segments_and_exclusive_cursors() {
     assert_eq!(http.delete_prefix("tenant/a").unwrap(), 2);
     assert_eq!(mock.delete_prefix("tenant/a").unwrap(), 2);
     assert_eq!(mock.list("", None).unwrap(), ["tenant/ab/y"]);
+}
+
+#[test]
+fn cache_overwrite_refusal_preserves_bytes_budget_and_recency() {
+    // Each entry takes an eight-byte key and four retained bytes.
+    let make = || {
+        let mut cache = BlockCache::new(24).unwrap();
+        for key in ["cached-a", "cached-b"] {
+            assert!(cache.insert(key, b"kept", 0).unwrap());
+        }
+        cache
+    };
+    let mut cache = make();
+    assert!(!cache.insert("cached-a", b"large", 12).unwrap());
+    assert!(!cache.insert(&"x".repeat(24), b"x", 0).unwrap());
+    assert_eq!(cache.used_bytes(), 24);
+    alloc::sweep(
+        "overwrite",
+        make,
+        || (),
+        |cache, ()| cache.insert("cached-a", b"changed", 0),
+        |error| *error == StoreError::Allocation,
+        |cache, _| {
+            (
+                cache.used_bytes(),
+                cache.get("cached-a"),
+                cache.get("cached-b"),
+            )
+        },
+    );
+    for refusal in [alloc::Refusal::Once, alloc::Refusal::Onward] {
+        let mut cache = make();
+        let (result, _) = alloc::refuse(0, refusal, || cache.insert("cached-a", b"changed", 0));
+        assert_eq!(result, Err(StoreError::Allocation));
+        assert!(cache.insert("cached-c", b"next", 0).unwrap());
+        assert_eq!(cache.get("cached-a"), Err(StoreError::NotFound));
+        assert_eq!(cache.get("cached-b").unwrap(), b"kept");
+    }
+}
+
+#[test]
+fn conflicting_history_marks_only_the_affected_scope() {
+    let world = World::default();
+    let mut driver = world.open(small(LOGGED), NOW).unwrap();
+    let then = NOW - HOUR;
+    let frame = Frame::new(1, 1)
+        .total(then, "a/bad", "hits", 10, None)
+        .total(then, "a/bad", "hits", 11, None)
+        .total(then, "a/good", "hits", 20, None)
+        .total(then, "a/good", "hits", 20, None)
+        .total(then, "b", "hits", 30, None)
+        .encode();
+    commit(&mut driver, NOW, &system(1), &frame);
+    driver.flush(NOW).unwrap();
+    let stored = world.stored();
+    assert_eq!(stored.chunks.len(), 3);
+    let marks: Vec<_> = stored
+        .quality
+        .iter()
+        .map(|(_, scope, bits)| (scope.as_str(), *bits))
+        .collect();
+    assert_eq!(marks, [("a/bad", 8)]);
+}
+
+fn read_hits(selector: Option<ScopeSelector>, predicates: Vec<LabelPredicate>) -> RawScan {
+    RawScan::new(
+        Grant::root(),
+        selector,
+        Some("hits".into()),
+        predicates,
+        1,
+        1,
+        RawOperator::Increase,
+    )
+    .unwrap()
+}
+
+fn query_work(series: u64) -> [u64; 3] {
+    let world = World::default();
+    let mut config = small(LOGGED);
+    config.max_ring_bytes = 64 << 20;
+    config.max_series = 512;
+    config.max_series_per_scope = 512;
+    config.page_items = 4;
+    let mut driver = world.open(config, NOW).unwrap();
+    let mut batch = Frame::new(1, 1);
+    for i in 0..series {
+        batch = batch
+            .sample(
+                NOW,
+                "a/hot",
+                "hits",
+                &[("id", &i.to_string())],
+                wire::SeriesKind::DeltaCounterInt { window_ms: SECOND },
+                None,
+                integer(i + 1),
+            )
+            .event(i + 1, NOW, "a/hot", "start");
+    }
+    if series > 0 {
+        commit(&mut driver, NOW, &system(1), &batch.encode());
+    }
+    let read = |driver: &mut StoreDriver, range, expected| {
+        let scan = read_hits(
+            Some(ScopeSelector::new(ScopeKind::Exact, "a/hot").unwrap()),
+            vec![LabelPredicate {
+                key: "id".into(),
+                op: PredicateOp::Equal("0".into()),
+            }],
+        );
+        let before = alloc::allocations();
+        let frame = driver
+            .scan_raw_series(scan, range, CompactConfig::new(), NOW)
+            .unwrap();
+        let work = alloc::allocations() - before;
+        assert_eq!(frame.series_count(), expected);
+        if expected == 1 {
+            assert_eq!(frame.point_integer(0, 0), Some(1));
+        }
+        assert_eq!((frame.event_count(), frame.quality_count()), (0, 0));
+        work
+    };
+    let historical = read(
+        &mut driver,
+        TimeRange::closed(NOW - MINUTE, NOW).unwrap(),
+        0,
+    );
+    let matching = u32::from(series > 0);
+    let hot = read(&mut driver, TimeRange::live(NOW), matching);
+    driver.flush(NOW).unwrap();
+    let cached = read(&mut driver, TimeRange::live(NOW), matching);
+    [historical, hot, cached]
+}
+
+#[test]
+fn historical_and_selective_query_work() {
+    let empty = query_work(0);
+    let many = query_work(256);
+    eprintln!(
+        "allocations [historical, ring, cached] empty={empty:?} 256 series and events={many:?}"
+    );
+    assert_eq!(empty[0], many[0]);
+}
+
+/// A writer independent of the store, with a distinct value and id on every chunk.
+fn random_raw_block(rng: &mut fuzz::Rng) -> (String, Vec<u8>) {
+    use b::OverflowClass::{Exact, OverflowCatchAll, OverflowDetail};
+    use metrics_block as b;
+    let end = NOW + 100;
+    let mut builder = b::BlockBuilder::new(
+        b::Meta {
+            resolution: b::Resolution::Raw,
+            codec: b::Codec::Raw,
+            range: b::TimeRange::closed(NOW, end).unwrap(),
+            cursor_spans: vec![b::CursorSpan {
+                ring_epoch: 1,
+                min_cursor: 1,
+                max_cursor: 128,
+            }],
+            import_batch_hashes: vec![],
+            replaces: vec![],
+        },
+        1 + rng.below(6) as u32,
+    );
+    builder
+        .push_quality(
+            Some(b::Scope::parse("a/x").unwrap()),
+            b::DataQuality::from_bits(4).unwrap(),
+        )
+        .unwrap();
+    for id in 1..=128 {
+        let class = *rng.pick(&[Exact, Exact, Exact, OverflowDetail, OverflowCatchAll]);
+        let scope = *rng.pick(&["a", "a/x", "a/x/y", "a/x/y/z", "a/xx"]);
+        let mut labels = vec![b::Label {
+            key: "id".into(),
+            value: id.to_string(),
+            is_folded: false,
+        }];
+        if class != OverflowCatchAll && !rng.one_in(6) {
+            labels.push(b::Label {
+                key: "zone".into(),
+                value: rng.below(3).to_string(),
+                is_folded: rng.one_in(7),
+            });
+        }
+        let (kind, starts, values) = if rng.one_in(4) {
+            (
+                b::SeriesKind::GaugeInt,
+                vec![],
+                b::Values::Signed(vec![id as i64]),
+            )
+        } else {
+            (
+                b::SeriesKind::CounterInt,
+                vec![None],
+                b::Values::Integers(vec![id]),
+            )
+        };
+        builder
+            .push_series(b::Series {
+                scope: Some(b::Scope::parse(scope).unwrap()),
+                class,
+                metric: if rng.one_in(4) { "ignored" } else { "hits" }.into(),
+                labels,
+                chunk: b::Chunk::new(
+                    kind,
+                    vec![NOW + rng.below(100)],
+                    starts,
+                    vec![],
+                    values,
+                    vec![],
+                    None,
+                )
+                .unwrap(),
+            })
+            .unwrap();
+    }
+    let block = builder.build().unwrap().seal().unwrap();
+    let key = format!(
+        "a/raw/{NOW:019}-{end:019}-{:032x}{:032x}.blk",
+        block.hash.high, block.hash.low
+    );
+    (key, block.bytes)
+}
+
+#[test]
+fn raw_blocks_read_through_the_driver_with_and_without_cache() {
+    let (key, bytes) = random_raw_block(&mut fuzz::Rng::new(42));
+    let world = World::default();
+    world.state().objects.insert(key, bytes);
+    let mut answers = Vec::new();
+    for budget in [1, 1 << 20] {
+        let mut driver = StoreDriver::open_with_backend_seed(
+            Box::new(world.clone()),
+            Box::new(world.clone()),
+            small(LOGGED),
+            budget,
+            NOW,
+            3,
+            4,
+        )
+        .unwrap();
+        let frame = driver
+            .scan_raw_series(
+                read_hits(None, vec![]),
+                TimeRange::live(NOW),
+                CompactConfig::new(),
+                NOW,
+            )
+            .unwrap();
+        assert!((driver.cache_used_bytes() > 0) == (budget > 1));
+        assert!(frame.series_count() > 0);
+        answers.push(
+            (0..frame.series_count())
+                .map(|i| frame.point_integer(i, 0).unwrap())
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(answers[0], answers[1]);
+}
+
+#[test]
+fn postings_match_a_full_scan_including_quality_and_requested_pages() {
+    use ScopeKind::{Direct, Exact, Overflow, Recursive};
+    use metrics_block as b;
+    let mut pages = (0, 0);
+    fuzz::cases("store postings", 12, |rng| {
+        let mut engine = Engine::new(small(LOGGED), 3, 4, NOW).unwrap();
+        let (key, bytes) = random_raw_block(rng);
+        let index = b::Index::open(&bytes, bytes.len() as u64).unwrap();
+        for kind in [Exact, Direct, Recursive, Overflow] {
+            let zone = rng.below(4).to_string();
+            let from = NOW + rng.below(25);
+            let end = NOW + 75 + rng.below(25);
+            let mut expected = BTreeMap::new();
+            let mut quality = BTreeMap::from([("a/x".to_owned(), 4u8)]);
+            let mut requested = std::collections::BTreeSet::new();
+            let mut mismatch = false;
+            // No postings or reader predicates in the oracle. Inspect every header,
+            // including those on pages from which the query will read no values.
+            for at in 0..index.chunk_count() {
+                let info = index.chunk_info(at).unwrap();
+                let scope = index.text(info.scope).unwrap();
+                if index.text(info.metric) != Some("hits") || !(from..end).contains(&info.first_ms)
+                {
+                    continue;
+                }
+                let overflow = info.class != b::OverflowClass::Exact;
+                let selected = match kind {
+                    Exact => !overflow && scope == "a/x",
+                    Direct => {
+                        if overflow {
+                            scope == "a/x"
+                        } else {
+                            scope == "a/x/y"
+                        }
+                    }
+                    Recursive => matches!(scope, "a/x" | "a/x/y" | "a/x/y/z"),
+                    Overflow => overflow && scope == "a/x",
+                };
+                let beside = overflow
+                    && (matches!(scope, "a" | "a/x") || (kind == Direct && scope == "a/x/y"));
+                if !selected && !beside {
+                    continue;
+                }
+                let label = index.chunk_label(at, 1);
+                let unknown = label.is_some_and(|v| v.is_folded)
+                    || info.class == b::OverflowClass::OverflowCatchAll;
+                if !unknown && label.and_then(|v| index.text(v.value)) != Some(&zone) {
+                    continue;
+                }
+                let gauge = info.kind == b::SeriesKind::GaugeInt;
+                let mark = if !selected || unknown {
+                    if gauge {
+                        continue;
+                    }
+                    2
+                } else if gauge {
+                    mismatch = true;
+                    16
+                } else {
+                    let value = index
+                        .text(index.chunk_label(at, 0).unwrap().value)
+                        .unwrap()
+                        .parse::<u64>()
+                        .unwrap();
+                    expected.insert(value, (scope.to_owned(), info.first_ms));
+                    requested.insert(index.place(at).unwrap().0);
+                    if !overflow {
+                        continue;
+                    }
+                    1
+                };
+                *quality.entry(scope.to_owned()).or_default() |= mark;
+            }
+            let scan = read_hits(
+                Some(ScopeSelector::new(kind, "a/x").unwrap()),
+                vec![LabelPredicate {
+                    key: "zone".into(),
+                    op: PredicateOp::Equal(zone),
+                }],
+            );
+            let id = engine
+                .open_scan(
+                    scan,
+                    TimeRange::closed(from, end).unwrap(),
+                    CompactConfig::new(),
+                    NOW,
+                )
+                .unwrap();
+            engine.offer(id, &key).unwrap();
+            engine.offered(id).unwrap();
+            engine.add_block(id, &bytes).unwrap();
+            let plan = engine.plan_reads(id);
+            if expected.is_empty() && mismatch {
+                assert_eq!(plan, Err(QueryError::TypeMismatch));
+                continue;
+            }
+            assert_eq!(plan, Ok(true));
+            let mut supplied = vec![];
+            while let Some(page) = engine.wants_page(id) {
+                supplied.push(page);
+                engine
+                    .supply_page(id, index.stored(page, &bytes).unwrap())
+                    .unwrap();
+            }
+            assert_eq!(supplied, requested.into_iter().collect::<Vec<_>>());
+            pages.0 += supplied.len();
+            pages.1 += index.page_count();
+            let frame = engine.take_history(id).unwrap();
+            let found: BTreeMap<_, _> = (0..frame.series_count())
+                .map(|i| {
+                    assert_eq!(frame.point_count(i), Some(1));
+                    (
+                        frame.point_integer(i, 0).unwrap(),
+                        (
+                            frame.series_scope(i).unwrap().to_owned(),
+                            frame.point(i, 0).unwrap().ts_ms,
+                        ),
+                    )
+                })
+                .collect();
+            let marks: BTreeMap<_, _> = (0..frame.quality_count())
+                .map(|i| {
+                    (
+                        frame.quality_scope(i).unwrap().to_owned(),
+                        frame.quality_at(i).unwrap().bits(),
+                    )
+                })
+                .collect();
+            assert_eq!(found, expected, "{kind:?}");
+            assert_eq!(marks, quality, "{kind:?}");
+        }
+    });
+    eprintln!("supplied {} of {} pages", pages.0, pages.1);
+}
+
+#[test]
+fn filtered_ring_keeps_scope_loss_from_unselected_histograms() {
+    let world = World::default();
+    let mut driver = world.open(small(LOGGED), NOW).unwrap();
+    for batch in 1..=2 {
+        let mut histogram = wire::ExpHistogram::new(
+            wire::Scale::new(3).unwrap(),
+            wire::BucketLimit::new(160).unwrap(),
+        );
+        // Both samples fit separately. Settling one instant overflows the sum.
+        histogram
+            .observe(wire::Finite::new(1.0e308).unwrap(), 1)
+            .unwrap();
+        let frame = Frame::new(1, batch)
+            .sample(
+                NOW,
+                "a",
+                "duration",
+                &[],
+                wire::SeriesKind::DeltaHistogram { window_ms: SECOND },
+                None,
+                wire::SampleValue::Histogram(histogram),
+            )
+            .delta(NOW, "a", "hits", 1)
+            .encode();
+        commit(&mut driver, NOW, &system(1), &frame);
+    }
+    let read = |driver: &mut StoreDriver| {
+        let frame = driver
+            .scan_raw_series(
+                read_hits(None, vec![]),
+                TimeRange::live(NOW),
+                CompactConfig::new(),
+                NOW,
+            )
+            .unwrap();
+        assert_eq!(frame.series_count(), 1);
+        assert_eq!(frame.point_integer(0, 0), Some(2));
+        (
+            frame.quality_scope(0).map(str::to_owned),
+            frame.quality_at(0).map(|q| q.bits()),
+        )
+    };
+    let hot = read(&mut driver);
+    driver.flush(NOW).unwrap();
+    let stored = read(&mut driver);
+    assert_eq!(stored, (Some("a".into()), Some(8)));
+    assert_eq!(hot, stored);
 }

@@ -45,10 +45,6 @@ Decided 2026-12-31 (orchestrator, `/quest-import`):
   - Benchmark cold-cache full GET vs. ranged suffix + coalesced/single-page GETs over merged raw blocks (request count, bytes transferred, footer overhead across candidate `page_items` settings, and latency) to ground both `page_items` and the default tail probe size (e.g., 64 KiB).
   - Pass `nix develop --command just ci` across all affected crates (Rust and wasm32) and publish updated MIR via `nix develop --command snek upload`.
 
-## Required
-
-- [Fix metrics_store full-ring query drafts, wire Index::select postings, and fix quality/FFI bugs](/quest/m2/store-query-hotpath-and-correctness.md) - settles `metrics_store`'s reader and query paths before upgrading blocks to `MB04` ranged reads
-
 ## Related
 
 - [Unify metrics_store driver and Linux persistence in Rattle, retiring native_ffi Rust driver](/quest/m3/store-linux-logged-fs.md) - unifies Linux local persistence and driver orchestration in Rattle, inheriting the ranged-read contract

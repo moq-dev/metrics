@@ -1,11 +1,13 @@
 //! What a reader asks for, and what each series and event is to it. The live tail answers a plan by the same rules.
 
-use metrics_block::{BlockError, Header, Index, OverflowClass, SeriesKind};
+use metrics_block::{BlockError, Header, Index, Label, OverflowClass, Query, Selection, SeriesKind};
 use metrics_compact::CompactError;
-use metrics_core::{DataQuality, Grant, Scope, ScopeSelector};
+use metrics_core::{DataQuality, Grant, Scope, ScopeSelector, TimeRange};
 use metrics_live::route::{Match, Place, is_beside, place_of};
-use metrics_query::{AuthorizedPlan, LabelPredicate, Plan, QueryError, QueryKind, RateOp, SignalKind, SignalOperatorMatrix, matches_labels};
+use metrics_query::{AuthorizedPlan, LabelPredicate, Plan, PredicateOp, QueryError, QueryKind, RateOp, SignalKind, SignalOperatorMatrix, matches_labels};
 use metrics_query::ast::MAX_PREDICATES;
+use metrics_ring::{HotRing, SeriesKey};
+use crate::codec::copy_text;
 use crate::error::StoreError;
 
 pub(crate) fn of_store(error: StoreError) -> QueryError {
@@ -174,6 +176,57 @@ impl<'a> Ask<'a> {
         if !scope.is_empty() && (selector.matches(scope, false) || selector.matches(scope, true)) { return quality; }
         if !scope.is_empty() && !is_beside(selector, scope) { return DataQuality::EXACT; }
         DataQuality::from_bits(quality.bits() & 0b11110).unwrap_or(quality)
+    }
+
+    pub(crate) fn copy_selector(&self) -> Result<Option<ScopeSelector>, QueryError> {
+        match self.selector() {
+            Some(selector) => Ok(Some(ScopeSelector::new(selector.kind, selector.prefix()).map_err(QueryError::from_core)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Only equality is a necessary literal posting. The judge rechecks all predicates and
+    /// authorization, including on chunks that can only contribute a quality mark.
+    pub(crate) fn candidates(&self, index: &Index, range: TimeRange) -> Result<Selection, QueryError> {
+        let mut labels = Vec::new();
+        for predicate in self.predicates() {
+            let PredicateOp::Equal(value) = &predicate.op else { continue; };
+            let label = Label { key: copy_text(&predicate.key).map_err(of_store)?, value: copy_text(value).map_err(of_store)?, is_folded: false };
+            labels.try_push(label).map_err(|_| QueryError::Allocation)?;
+        }
+        let metric = match self.name() { Some(name) => Some(copy_text(name).map_err(of_store)?), None => None };
+        let mut chosen = index.select(Query { scope: self.copy_selector()?, class: None, metric, labels, range }).map_err(of_block)?;
+        index.include_uncertain(&mut chosen);
+        Ok(chosen)
+    }
+
+    /// A cheap prefilter for the cut. Indeterminate overflow must still reach the footer judge.
+    pub(crate) fn ring_series(&self, ring: &HotRing, key: SeriesKey) -> Result<bool, StoreError> {
+        if self.wants() != Wants::Points || self.name().map_or(false, |name| ring.series_name(key) != Some(name)) { return Ok(false); }
+        let predicates = self.predicates();
+        if predicates.is_empty() || ring.series_class(key) == Some(metrics_ring::SeriesClass::Overflow(metrics_ring::OverflowClass::CatchAll)) { return Ok(true); }
+        let mut pairs = Vec::new();
+        for at in 0..ring.series_label_count(key).unwrap_or(0) {
+            let name = ring.series_label_key(key, at).ok_or(StoreError::Corrupt)?;
+            if !is_named(predicates, name) { continue; }
+            let Some(value) = ring.series_label_value(key, at) else { return Ok(true); };
+            if predicates.len() == 1 { return Ok(matches_labels(predicates, &[(name, value)])); }
+            pairs.try_push((name, value)).map_err(|_| StoreError::Allocation)?;
+        }
+        Ok(matches_labels(predicates, &pairs))
+    }
+
+    pub(crate) fn ring_event(&self, event: &metrics_wire::model::Event) -> Result<bool, StoreError> {
+        if self.wants() == Wants::Points || self.name().map_or(false, |name| name != event.kind()) { return Ok(false); }
+        let predicates = self.predicates();
+        if predicates.is_empty() { return Ok(true); }
+        let mut pairs = Vec::new();
+        for label in event.labels().pairs() {
+            if !is_named(predicates, label.key()) { continue; }
+            if predicates.len() == 1 { return Ok(matches_labels(predicates, &[(label.key(), label.value())])); }
+            pairs.try_push((label.key(), label.value())).map_err(|_| StoreError::Allocation)?;
+        }
+        Ok(matches_labels(predicates, &pairs))
     }
 
     pub(crate) fn takes_event(&self, kind: &str, labels: &[(&str, &str, bool)]) -> Result<bool, QueryError> {

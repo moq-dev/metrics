@@ -49,15 +49,15 @@ api.arena(() => {
 });
 
 api.arena(() => {
-	const cache = inner(own.BlockCache.new(6n));
+	const cache = inner(own.BlockCache.new(30n));
 	const put = (key, size) => inner(call(own.BlockCache.insert, cache, key, api.copy(new Uint8Array(size)), 0n));
-	for (const key of ["a", "b", "c"]) assert.equal(put(key, 2), true);
-	assert.notEqual(inner(call(own.BlockCache.get, cache, "a")), null);
-	assert.equal(put("d", 4), true);
-	assert.equal(own.BlockCache.used_bytes(cache), 6n);
-	for (const key of ["b", "c"]) assert.equal(api.split(call(own.BlockCache.get, cache, key)).tag, "Err");
-	assert.equal(put("a", 7), false);
-	assert.notEqual(inner(call(own.BlockCache.get, cache, "a")), null);
+	for (const key of ["cached-a", "cached-b", "cached-c"]) assert.equal(put(key, 2), true);
+	assert.notEqual(inner(call(own.BlockCache.get, cache, "cached-a")), null);
+	assert.equal(put("cached-d", 4), true);
+	assert.equal(own.BlockCache.used_bytes(cache), 22n);
+	for (const key of ["cached-b", "cached-c"]) assert.equal(api.split(call(own.BlockCache.get, cache, key)).tag, "Err");
+	assert.equal(put("cached-a", 23), false);
+	assert.notEqual(inner(call(own.BlockCache.get, cache, "cached-a")), null);
 	for (const last of [true, false]) {
 		const partial = api.copy(Uint8Array.of(1, 0, 0, 0, 254, 255, 0, 0, 0));
 		const result = own.scan_segment(partial, last);
@@ -146,7 +146,7 @@ function history(engine, objects, id) {
 			assert.equal(inner(call(own.BlockCache.insert_block, cache, name, api.copy(bytes))), true);
 			assert.equal(call(own.BlockCache.has_block, cache, name), true);
 			const index = inner(block.Index.open(api.copy(bytes), BigInt(bytes.length)));
-			charged += BigInt(bytes.length) + block.Index.decoded_heap_bytes(index);
+			charged += BigInt(encoder.encode(name).length + bytes.length) + block.Index.decoded_heap_bytes(index);
 			assert.equal(own.BlockCache.used_bytes(cache), charged);
 			inner(own.Engine.add_cached(engine, it(), cache));
 		}
@@ -212,11 +212,21 @@ function reads(script) {
 				assert.equal(api.split(own.Engine.admit(restored, now, mixed)).tag, "Err");
 				checkpoint = null;
 			}
+			const first = !previous;
 			previous = bytes;
 			const envelope = inner(own.Envelope.new(api.copy(source)));
 			inner(own.Envelope.push_frame(envelope, api.copy(bytes)));
 			inner(own.Engine.admit(engine, now, envelope));
 			inner(own.Engine.apply(engine, now, envelope));
+			if (first) {
+				// The script starts with an unflushed batch at most 400 seconds old.
+				const older = inner(core.TimeRange.closed(now - 600n * SECOND, now - 500n * SECOND));
+				const id = inner(own.Engine.open_query(engine, plan(0), older, own.CompactConfig.new(), now));
+				const frame = history(engine, objects, id);
+				assert.equal(own.RangeFrame.series_count(frame), 0);
+				assert.equal(own.RangeFrame.quality_count(frame), 0);
+				assert.equal(own.RangeMeta.split(own.RangeFrame.meta(frame)).fields.until > 0n, true);
+			}
 		} else if (what === 2) {
 			checkpoint = flush(engine, objects, now);
 		} else if (what === 3) {

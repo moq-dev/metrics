@@ -65,7 +65,7 @@ Blocks are `<tenant>/<resolution>/<start>-<end>-<hash>.blk`, with 19 digits for 
 
 `compact` merges and rolls up the blocks of one tenant and deletes what was replaced or is too old. A block that a [reader](#range-reads) holds stays until the last one is through. `stranded` blocks are worth an alarm.
 
-`BlockCache` charges the block length and the decoded index's heap capacity. This budget excludes keys, slot storage and temporary allocations. It evicts the least recently used blocks before admitting a replacement. Page reads borrow the cached directory. A query takes its own copy so eviction can proceed while the query runs. `check_block` says whether the bytes of an object are those that its name promises, for a host that reads objects itself.
+`BlockCache` charges the retained capacity of the key, block bytes and decoded index. This budget excludes slot storage and temporary allocations. It evicts the least recently used blocks before admitting a replacement. Page reads borrow the cached directory. A query takes its own copy so eviction can proceed while the query runs. `check_block` says whether the bytes of an object are those that its name promises, for a host that reads objects itself.
 
 ## Range reads
 
@@ -80,6 +80,10 @@ A reader gets every sample and event of a range once, whichever tier has it, and
 | `unsubscribe(id)` | Ends it |
 
 `config` is the `CompactConfig` that `compact` has. A `RangeFrame` has points and not results: the increases of counters and histograms, gauges, events and event counts, each by its series. `series_id` is the same for a series in every frame of a stream. The caller evaluates `rate`, `sum` and the like, so for a full first window it has to ask from one window earlier.
+
+The reader seals the ring even for a historical query, so its cursor always identifies the cut. If the unflushed timestamps and marks cannot overlap the range, it builds no ring block. Otherwise it copies only candidate series and events into the snapshot. A durable flush still takes the entire cut.
+
+For label equality the reader starts from the shortest posting. It also checks overflow and folded headers that can affect quality, including those above the selected scope. The reader verifies the scope, metric, kind and all predicates before requesting a page. This assumes complete postings from the block writer, as described by [metrics_block](../metrics_block/README.md).
 
 ### Which tier answers
 
@@ -138,7 +142,7 @@ The driver reads a whole block even if only its footer is wanted ([issue 98](htt
 | A reader gets what a plain list of all that was sent has, or `ResolutionUnavailable` exactly if no tier that fits keeps the range. | **Tested** in Rust with random traffic, late samples, history, flushes, compactions, restarts, compactions that were cut off, and deleted blocks that came back. No theorem says it. |
 | A live range has each sample and event once, from hour rollups through minutes, raw blocks and the window to live frames, also if it comes late, at the same millisecond, or from a run after a restart. | **Tested** in Rust against the same list. No theorem says it. |
 | No scan passes its grant, and only the root grant scans without a selector. | **Tested**. The grant checks themselves are proven in [metrics_core](../metrics_core/README.md), and what a plan selects in [metrics_live](../metrics_live/README.md). |
-| What is wrong at one scope is said there and at no other, by the window, raw blocks, rollups and live frames alike. | **Tested** in Rust. |
+| What is wrong at one scope is said there and at no other, by the window, raw blocks, rollups and live frames alike. | **Tested** against a full header scan on seeded blocks, including pages skipped, folded and excluded overflow, and mismatched kinds. A separate test imports conflicting historical snapshots alongside unrelated scopes. |
 | Compaction deletes no block that a reader holds, and a reader that ended holds none. | That compaction leaves held blocks alone is **proven** in [metrics_compact](../metrics_compact/README.md). That a reader holds what it reads, and lets go after success, cancellation and a failure at each read, is **tested** in Rust. |
 | A reader without memory ends and holds nothing, and a live frame that couldn't be made comes with the next try. | **Tested** in Rust by refusing each allocation of each step in turn. |
 | Rust and wasm32 give the same frames. | **Tested** in [Node.js](../../tests/metrics_store.mjs), which repeats Rust's answers over blocks, the window and live frames. |

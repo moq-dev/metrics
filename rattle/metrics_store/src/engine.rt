@@ -6,13 +6,13 @@
 
 use metrics_block::{BlockHash, Codec, Index, SeriesKind as BlockKind};
 use metrics_compact::set::BlockSet;
-use metrics_core::{Scope, ScopeSelector, TimeRange};
+use metrics_core::{Scope, TimeRange};
 use metrics_query::{AuthorizedPlan, QueryError};
 use metrics_ring::{CollectorTime, HashSeed, HotRing, IngestOutcome, Limits, LimitsConfig, PointKind, RingError, RingInitError, SealToken, SeriesKey, StreamKind};
 use metrics_ring::identity::Stamped;
 use metrics_wire::SamplePointValue;
 use metrics_wire::model::{Label, SeriesGroup};
-use crate::ask::{RawScan, of_store};
+use crate::ask::{Ask, RawScan, of_store};
 use crate::codec::{Fields, frame, of_block, put_u64, put_u8, unframe_whole};
 use crate::cold::{BlockCache, ROOT_PARTITION, partition};
 use crate::compact::CompactConfig;
@@ -28,7 +28,7 @@ use crate::history::{Import, live_anchor, stage};
 use crate::press::SealedBlock;
 use crate::reader::Reader;
 use crate::source::{Envelope, of_wire, tenant_of};
-use crate::staged::{Layout, Staged};
+use crate::staged::{Layout, Staged, Times};
 use crate::streams::{Readers, StreamId};
 use crate::tiers::RetentionHorizons;
 
@@ -93,6 +93,8 @@ impl StoreConfig {
 struct Taken {
     /// When the first of it came. Nothing if there is none.
     since_ms: Option<u64>,
+    /// Includes refused points and mark times, so it can only overestimate the unflushed span.
+    times: Times,
     samples: u64,
     events: u64,
     /// Whether another batch could push something out of the ring before it is stored.
@@ -100,7 +102,18 @@ struct Taken {
 }
 
 impl Taken {
-    fn nothing() -> Taken { Taken { since_ms: None, samples: 0, events: 0, is_full: false } }
+    fn nothing() -> Taken { Taken { since_ms: None, times: Times::new(), samples: 0, events: 0, is_full: false } }
+
+    fn note_times(&mut self, import: Import<'_>) {
+        self.times.add(import.now_ms);
+        for group in import.batch.groups() {
+            // Each wire group is in timestamp order, even for late deltas.
+            let points = group.points();
+            if let Some(first) = points.get(0) { self.times.add(first.timestamp_ms()); }
+            if let Some(last) = points.get(points.len().saturating_sub(1)) { self.times.add(last.timestamp_ms()); }
+        }
+        for event in import.batch.events() { self.times.add(event.timestamp_ms()); }
+    }
 
     fn start(&mut self, host_ms: u64) { if self.since_ms.is_none() { self.since_ms = Some(host_ms); } }
 }
@@ -263,6 +276,7 @@ impl Engine {
             self.dedup.commit(envelope.source.emitter_id(), batch.run_id(), batch.batch_id(), self.now_ms)?;
             self.taken.samples = self.taken.samples.saturating_add(batch.sample_count() as u64);
             self.taken.events = self.taken.events.saturating_add(batch.event_count() as u64);
+            self.taken.note_times(import);
             self.note_full(import)?;
         }
         if let Some((digest, expires_ms)) = envelope.request { self.dedup.tick(self.now_ms); self.dedup.remember_request(digest, expires_ms)?; }
@@ -388,8 +402,8 @@ impl Engine {
         // Without a new cursor there is nothing that could tell the block from one that came before.
         if token.cursor() > self.ring.flushed_cursor() {
             let sealing = self.sealing(token, layout);
-            if let Some(root) = self.ring.root_prefix() { if let Some(draft) = sealing.draft(root, false)? { flush.press.add(None, draft)?; } }
-            for prefix in sealing.tenants()? { if let Some(draft) = sealing.draft(prefix, true)? { flush.press.add(sealing.scope(prefix)?, draft)?; } }
+            if let Some(root) = self.ring.root_prefix() { if let Some(draft) = sealing.draft(root, false, None)? { flush.press.add(None, draft)?; } }
+            for prefix in sealing.tenants()? { if let Some(draft) = sealing.draft(prefix, true, None)? { flush.press.add(sealing.scope(prefix)?, draft)?; } }
             self.lost = self.lost_now();
             self.marked_ms = self.now_ms;
         }
@@ -536,14 +550,21 @@ impl Engine {
     pub fn has_unread(&self) -> bool { self.pending.is_some() || !self.staged.is_empty() }
 
     /// Cuts the ring here, and gives what it has up to the cut and no block has yet to a new reader.
-    fn read(&mut self, selector: Option<&ScopeSelector>, range: TimeRange, config: CompactConfig, now_ms: u64) -> Result<(Reader, u64), QueryError> {
+    fn read(&mut self, ask: Ask<'_>, range: TimeRange, config: CompactConfig, now_ms: u64) -> Result<(Reader, u64), QueryError> {
         if self.is_halted || self.has_unread() { return Err(QueryError::Invalid); }
+        let selector = ask.selector();
         let mut reader = Reader::new(selector, range, RetentionHorizons::new(config, now_ms)?)?;
         let token = self.ring.seal();
         if token.cursor() <= self.ring.flushed_cursor() { return Ok((reader, token.cursor())); }
         let sealing = self.sealing(token, Layout { codec: Codec::Raw, page_items: self.config.page_items });
+        // Marks exactly at the previous seal can still be repeated. Loss is marked at now_ms.
+        let mut times = self.taken.times;
+        if self.flushed > 0 { times.add(self.marked_ms); }
+        if sealing.has_lost { times.add(self.now_ms); }
+        if !times.overlaps(range) { return Ok((reader, token.cursor())); }
+        let filter = Some((ask, range));
         if let Some(root) = self.ring.root_prefix() {
-            if let Some(draft) = sealing.draft(root, false).map_err(of_store)? { let (index, pages) = draft.into_parts(); reader.add_ring(ROOT_PARTITION, index, pages)?; }
+            if let Some(draft) = sealing.draft(root, false, filter).map_err(of_store)? { let (index, pages) = draft.into_parts(); reader.add_ring(ROOT_PARTITION, index, pages)?; }
         }
         let tenants = match selector {
             None => sealing.tenants().map_err(of_store)?,
@@ -554,7 +575,7 @@ impl Engine {
             }
         };
         for prefix in tenants {
-            let Some(draft) = sealing.draft(prefix, true).map_err(of_store)? else { continue; };
+            let Some(draft) = sealing.draft(prefix, true, filter).map_err(of_store)? else { continue; };
             let (index, pages) = draft.into_parts();
             reader.add_ring(partition(self.ring.prefix_scope(prefix)).map_err(of_store)?.as_str(), index, pages)?;
         }
@@ -565,13 +586,13 @@ impl Engine {
     /// still keeps. The host then lists, adds and supplies what the reader wants, and ends it with `take_history`, or with
     /// `cancel`. An error on the way ends it too.
     pub fn open_query(&mut self, plan: AuthorizedPlan, range: TimeRange, config: CompactConfig, now_ms: u64) -> Result<StreamId, QueryError> {
-        let (reader, sealed) = self.read(Some(plan.scope()), range, config, now_ms)?;
+        let (reader, sealed) = self.read(Ask::Plan(&plan), range, config, now_ms)?;
         self.readers.open_plan(plan, reader, range, sealed)
     }
 
     /// The same for a scan of series as they are.
     pub fn open_scan(&mut self, scan: RawScan, range: TimeRange, config: CompactConfig, now_ms: u64) -> Result<StreamId, QueryError> {
-        let (reader, sealed) = self.read(scan.selector(), range, config, now_ms)?;
+        let (reader, sealed) = self.read(Ask::Scan(&scan), range, config, now_ms)?;
         self.readers.open_scan(scan, reader, range, sealed)
     }
 
@@ -581,7 +602,7 @@ impl Engine {
         let now = CollectorTime::new(now_ms);
         if range.end_ms().is_some() || self.ring.has_jumped(now) { return Err(QueryError::Invalid); }
         self.keep_clock(now_ms);
-        let (reader, sealed) = self.read(Some(plan.scope()), range, config, now_ms)?;
+        let (reader, sealed) = self.read(Ask::Plan(&plan), range, config, now_ms)?;
         self.readers.follow(&mut self.ring, now, plan, reader, range, sealed)
     }
 

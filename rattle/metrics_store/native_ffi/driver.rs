@@ -14,8 +14,9 @@ use super::disk::{LogStore, NativeLogStore, STAGING};
 use super::object_store::{LocalFs, ObjectStore, ObjectStoreError};
 use super::zstd;
 use metrics_store::{
-    AuthorizedPlan, BlockCache, CompactConfig, Compactor, Engine, Envelope, FlushFile, Index,
-    QueryError, RangeFrame, RawScan, StoreConfig, StoreError, StreamId, TimeRange, partition,
+    AuthorizedPlan, BlockCache, Codec, CompactConfig, Compactor, Engine, Envelope, FlushFile,
+    Index, QueryError, RangeFrame, RawScan, StoreConfig, StoreError, StreamId, TimeRange,
+    partition,
 };
 use std::io::Read;
 use std::path::PathBuf;
@@ -601,7 +602,8 @@ impl StoreDriver {
             .page(key, page)
             .ok_or(StoreError::Corrupt)?
             .raw_len;
-        zstd::decompress(self.cache.stored(key, page)?, raw_len).ok_or(DriverError::Compression)
+        let codec = self.cache.codec(key).ok_or(StoreError::Corrupt)?;
+        decode_page(codec, self.cache.stored(key, page)?, raw_len)
     }
 
     /// Rolls up and merges the blocks of a tenant until nothing is left to do, and deletes what is replaced or too old.
@@ -854,7 +856,20 @@ fn open_index(block: &[u8]) -> Result<Index, DriverError> {
 fn raw_page(index: &Index, page: usize, block: &[u8]) -> Result<Vec<u8>, DriverError> {
     let stored = index.stored(page, block).map_err(|_| StoreError::Corrupt)?;
     let raw_len = index.page(page).ok_or(StoreError::Corrupt)?.raw_len;
-    zstd::decompress(stored, raw_len).ok_or(DriverError::Compression)
+    decode_page(index.codec(), stored, raw_len)
+}
+
+fn decode_page(codec: Codec, stored: &[u8], raw_len: u32) -> Result<Vec<u8>, DriverError> {
+    match codec {
+        Codec::Raw => {
+            let mut raw = Vec::new();
+            raw.try_reserve_exact(stored.len())
+                .map_err(|_| StoreError::Allocation)?;
+            raw.extend_from_slice(stored);
+            Ok(raw)
+        }
+        Codec::Zstd => zstd::decompress(stored, raw_len).ok_or(DriverError::Compression),
+    }
 }
 
 fn fresh_seed_words() -> std::io::Result<(u64, u64)> {

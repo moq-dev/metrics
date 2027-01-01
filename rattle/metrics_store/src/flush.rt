@@ -2,9 +2,11 @@
 
 use metrics_block::{BlockBuilder, CursorSpan, Draft, Event, Label, Latest, OverflowClass, Series};
 use metrics_compact::{RawSample, Samples};
-use metrics_core::{DataQuality, Scope};
+use metrics_core::{DataQuality, Scope, TimeRange};
+use metrics_live::route::is_beside;
 use metrics_ring::{HotRing, PointKind, PointValue, PrefixKey, SealToken, SeriesClass, SeriesKey};
 use metrics_wire::{CounterValue, GaugeValue};
+use crate::ask::Ask;
 use crate::codec::{Fields, copy_bytes, copy_text, frame, of_block, put_bytes, put_len, put_u64, unframe_whole};
 use crate::error::StoreError;
 use crate::history::live_anchor;
@@ -26,12 +28,12 @@ pub(crate) struct Sealing<'a> {
 
 /// The contents of a block while they are collected.
 #[derive(Drop)]
-struct Parts { series: Vec<Series>, events: Vec<Event>, marks: Vec<(Option<Scope>, DataQuality)>, times: Times }
+struct Parts<'a> { filter: Option<(Ask<'a>, TimeRange)>, series: Vec<Series>, events: Vec<Event>, marks: Vec<(Option<Scope>, DataQuality)>, times: Times }
 
 impl<'a> Sealing<'a> {
     /// The block of a prefix and all below it, or of just the root. Nothing if nothing new is there.
-    pub(crate) fn draft(&self, prefix: PrefixKey, is_whole: bool) -> Result<Option<Draft>, StoreError> {
-        let mut parts = Parts { series: Vec::new(), events: Vec::new(), marks: Vec::new(), times: Times::new() };
+    pub(crate) fn draft(&self, prefix: PrefixKey, is_whole: bool, filter: Option<(Ask<'_>, TimeRange)>) -> Result<Option<Draft>, StoreError> {
+        let mut parts = Parts { filter, series: Vec::new(), events: Vec::new(), marks: Vec::new(), times: Times::new() };
         let mut waiting = Vec::new();
         waiting.try_push(prefix).map_err(|_| StoreError::Allocation)?;
         for _ in 0..self.ring.prefix_count() {
@@ -50,6 +52,9 @@ impl<'a> Sealing<'a> {
             parts.marks.try_push((self.scope(prefix)?, DataQuality::LATE_OR_LAGGED)).map_err(|_| StoreError::Allocation)?;
         }
         if !parts.times.has_any() { return Ok(None); }
+        if let Some((_, range)) = filter {
+            if !parts.times.overlaps(range) || (parts.series.is_empty() && parts.events.is_empty() && parts.marks.is_empty()) { return Ok(None); }
+        }
         let mut meta = self.layout.meta(&parts.times)?;
         let span = CursorSpan { ring_epoch: self.ring.ring_epoch(), min_cursor: self.ring.flushed_cursor().saturating_add(1), max_cursor: self.token.cursor() };
         meta.cursor_spans.try_push(span).map_err(|_| StoreError::Allocation)?;
@@ -81,7 +86,7 @@ impl<'a> Sealing<'a> {
     }
 
     /// Takes what is at one prefix, and not below it.
-    fn collect(&self, prefix: PrefixKey, parts: &mut Parts) -> Result<(), StoreError> {
+    fn collect(&self, prefix: PrefixKey, parts: &mut Parts<'_>) -> Result<(), StoreError> {
         self.collect_marks(prefix, parts)?;
         for first in [self.ring.first_series(prefix), self.ring.first_overflow(prefix)] {
             let mut at = first;
@@ -102,7 +107,7 @@ impl<'a> Sealing<'a> {
 
     fn is_fresh(&self, cursor: u64) -> bool { cursor > self.ring.flushed_cursor() && cursor <= self.token.cursor() }
 
-    fn collect_marks(&self, prefix: PrefixKey, parts: &mut Parts) -> Result<(), StoreError> {
+    fn collect_marks(&self, prefix: PrefixKey, parts: &mut Parts<'_>) -> Result<(), StoreError> {
         let kinds = [
             (self.ring.last_overflow_ms(prefix), DataQuality::OVERFLOW_FOLDED),
             (self.ring.last_cardinality_drop_ms(prefix), DataQuality::CARDINALITY_SHED),
@@ -117,9 +122,36 @@ impl<'a> Sealing<'a> {
         Ok(())
     }
 
-    fn collect_series(&self, prefix: PrefixKey, key: SeriesKey, parts: &mut Parts) -> Result<(), StoreError> {
+    fn collect_series(&self, prefix: PrefixKey, key: SeriesKey, parts: &mut Parts<'_>) -> Result<(), StoreError> {
         let Some(first) = self.ring.first_after(key, self.ring.flushed_cursor()) else { return Ok(()); };
         let Some(series) = self.ring.series(key) else { return Ok(()); };
+        let mut wanted = true;
+        if let Some((ask, range)) = parts.filter {
+            // Scope marks describe the original partition span, including unrelated streams.
+            // Late deltas need not be ordered, so neither endpoint alone bounds a series.
+            let mut times = Times::new();
+            let mut previous = None;
+            let mut may_lose = false;
+            for at in first as usize..series.points.len() {
+                let Some(point) = series.points.get(at) else { break; };
+                if point.cursor > self.token.cursor() { break; }
+                parts.times.add(point.timestamp_ms);
+                times.add(point.timestamp_ms);
+                // Settling coincident samples can overflow even when each sample fits alone.
+                if previous.map_or(false, |last| last >= point.timestamp_ms) { may_lose = true; }
+                previous = Some(point.timestamp_ms);
+                if let PointValue::Histogram = point.value {
+                    if !series.histograms.get(at).and_then(|h| h.as_ref()).map_or(false, |h| h.is_importable()) { may_lose = true; }
+                }
+            }
+            let scope = self.ring.prefix_scope(prefix).unwrap_or("");
+            let overflow = series.class != SeriesClass::Exact;
+            let near = ask.selector().map_or(true, |selector| selector.matches(scope, overflow) || (overflow && is_beside(selector, scope)));
+            wanted = near && times.overlaps(range) && ask.ring_series(self.ring, key)?;
+            if !wanted {
+                if !may_lose || block_kind(series.kind).is_gauge() || ask.part_of(scope, DataQuality::LATE_OR_LAGGED).is_exact() { return Ok(()); }
+            }
+        }
         let mut samples = Samples::new(block_kind(series.kind));
         let mut is_exact = true;
         for at in first as usize..series.points.len() {
@@ -146,6 +178,7 @@ impl<'a> Sealing<'a> {
         } else { None };
         let (chunk, fits) = samples.chunk(latest).map_err(of_compact)?;
         if !is_exact || !fits { parts.marks.try_push((self.scope(prefix)?, DataQuality::LATE_OR_LAGGED)).map_err(|_| StoreError::Allocation)?; }
+        if !wanted { return Ok(()); }
         let Some(chunk) = chunk else { return Ok(()); };
         let class = match series.class {
             SeriesClass::Exact => OverflowClass::Exact,
@@ -163,8 +196,12 @@ impl<'a> Sealing<'a> {
         parts.series.try_push(Series { scope: self.scope(prefix)?, class, metric, labels, chunk }).map_err(|_| StoreError::Allocation)
     }
 
-    fn collect_event(&self, key: metrics_ring::EventKey, parts: &mut Parts) -> Result<(), StoreError> {
+    fn collect_event(&self, key: metrics_ring::EventKey, parts: &mut Parts<'_>) -> Result<(), StoreError> {
         let Some(event) = self.ring.event(key) else { return Ok(()); };
+        parts.times.add(event.timestamp_ms());
+        if let Some((ask, range)) = parts.filter {
+            if !range.contains(event.timestamp_ms()) || !ask.selector().map_or(true, |s| s.matches_scope(event.scope(), false)) || !ask.ring_event(event)? { return Ok(()); }
+        }
         let (Some(emitter), Some(run)) = (self.ring.event_emitter_id(key), self.ring.event_run_id(key)) else { return Ok(()); };
         let mut labels = Vec::new();
         for label in event.labels().pairs() {
@@ -172,7 +209,6 @@ impl<'a> Sealing<'a> {
         }
         let mut fields = Vec::new();
         for field in event.fields() { fields.try_push((copy_text(field.key())?, copy_text(field.value())?)).map_err(|_| StoreError::Allocation)?; }
-        parts.times.add(event.timestamp_ms());
         parts.events.try_push(Event {
             scope: copy_scope(event.scope())?, kind: copy_text(event.kind())?, ts_ms: event.timestamp_ms(), emitter, run, seq: event.seq(), labels, fields,
         }).map_err(|_| StoreError::Allocation)

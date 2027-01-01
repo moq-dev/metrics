@@ -1,0 +1,313 @@
+//! Stable, owned values at the browser boundary.
+
+use metrics_core::{Finite, Grant};
+use metrics_live::frame::{meta_of, Frame};
+use metrics_query::QueryError;
+use metrics_query::parse::parse;
+use metrics_query::canonical::name_plan;
+use metrics_query::parse::parse_authorized;
+use metrics_serve::read_header;
+use metrics_sketch::{BucketLimit, ExpHistogram, Scale, SketchError};
+use std::num::MaybeNan;
+use metrics_wire::{Batch, CounterValue, GaugeValue, Labels, MetricSample, RunId, SampleValue, SeriesKind, WireError};
+
+/// Errors returned by the facade. The enum is intentionally open for future
+/// core errors while callers continue to handle the stable categories.
+#[non_exhaustive]
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum SdkError {
+    Invalid,
+    InvalidUtf8,
+    Limit,
+    Allocation,
+    Unauthorized,
+    NonCanonical,
+    Truncated,
+    Unsupported,
+    Overflow,
+    TypeMismatch,
+}
+
+impl SdkError {
+    fn query(error: QueryError) -> SdkError {
+        match error {
+            QueryError::Invalid => SdkError::Invalid,
+            QueryError::InvalidUtf8 => SdkError::InvalidUtf8,
+            QueryError::Limit => SdkError::Limit,
+            QueryError::Allocation => SdkError::Allocation,
+            QueryError::Unauthorized => SdkError::Unauthorized,
+            QueryError::NonCanonical => SdkError::NonCanonical,
+            QueryError::Truncated => SdkError::Truncated,
+            QueryError::Unsupported => SdkError::Unsupported,
+            QueryError::Overflow => SdkError::Overflow,
+            QueryError::TypeMismatch | QueryError::ResolutionUnavailable => SdkError::TypeMismatch,
+        }
+    }
+
+    fn wire(error: WireError) -> SdkError {
+        match error {
+            WireError::Invalid => SdkError::Invalid,
+            WireError::Truncated => SdkError::Truncated,
+            WireError::Unsupported => SdkError::Unsupported,
+            WireError::Limit => SdkError::Limit,
+            WireError::Allocation => SdkError::Allocation,
+            WireError::NonFinite => SdkError::Invalid,
+            WireError::NonCanonical => SdkError::NonCanonical,
+            WireError::Overflow => SdkError::Overflow,
+        }
+    }
+
+    fn sketch(error: SketchError) -> SdkError {
+        match error {
+            SketchError::Allocation => SdkError::Allocation,
+            SketchError::Overflow => SdkError::Overflow,
+            SketchError::InvalidQuantile => SdkError::Invalid,
+            SketchError::InvalidScale | SketchError::InvalidCapacity | SketchError::InvalidThreshold
+            | SketchError::InvalidBounds | SketchError::InvalidRuns | SketchError::Reset
+            | SketchError::Full => SdkError::Invalid,
+        }
+    }
+}
+
+/// A decoded ML01 frame. `bytes` is the validated flat columnar frame and is
+/// copied once by the generated JavaScript binding with `copyBytes`.
+#[derive(Drop)]
+pub struct DecodedFrame {
+    pub bytes: Vec<u8>,
+    pub kind: u8,
+    pub is_keyframe: bool,
+    pub quality: u8,
+    pub sequence: u64,
+    pub timestamp_ms: u64,
+    pub rows: u32,
+    pub named: u32,
+    pub columns: u32,
+    pub removed: u32,
+    pub mismatched: u32,
+    pub folded: u32,
+    pub excluded: u32,
+    pub numbers_at: usize,
+    pub ids_at: usize,
+    pub removed_at: usize,
+    pub ends_at: usize,
+    pub masks_at: usize,
+    pub text_at: usize,
+    pub string_count: usize,
+    pub text_length: usize,
+    pub row_mask_words: usize,
+    pub key_mask_words: usize,
+}
+
+/// The fixed timed-group header used by `metrics_serve`.
+#[derive(Drop)]
+pub struct TimedGroup {
+    pub group_start_ms: u64,
+    pub sequence: u64,
+    pub quality: u8,
+    pub is_keyframe: bool,
+    pub kind: u8,
+}
+
+/// A validated label pair supplied to the batch encoder.
+#[derive(Drop)]
+pub struct BatchLabel {
+    pub key: String,
+    pub value: String,
+}
+
+/// One sample in a batch. `kind` is 0 for an integer counter and 1 for a float gauge.
+/// Counter values are unsigned integers, while gauge values are IEEE-754 bits.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct BatchSample {
+    pub timestamp_ms: u64,
+    pub start_ms: Option<u64>,
+    pub value_bits: u64,
+    pub kind: u8,
+}
+
+/// Validates a complete ML01 frame and returns an owned flat-buffer copy.
+pub fn decode_frame(bytes: &[u8]) -> Result<DecodedFrame, SdkError> {
+    let frame = Frame::decode(bytes).map_err(SdkError::query)?;
+    let meta = frame.meta();
+    let kind = match meta.kind { metrics_live::FrameKind::Groups => 0, metrics_live::FrameKind::Events => 1 };
+    let is_keyframe = meta.is_keyframe;
+    let quality = meta.quality.bits();
+    let sequence = meta.sequence;
+    let timestamp_ms = meta.timestamp_ms;
+    let rows = frame.row_count();
+    let named = frame.named_count();
+    let columns = frame.column_count();
+    let removed = frame.removed_count();
+    let mismatched = meta.mismatched;
+    let folded = meta.folded;
+    let excluded = meta.excluded;
+    let numbers_at = frame.numbers_offset();
+    let ids_at = frame.ids_offset();
+    let removed_at = frame.removed_offset();
+    let ends_at = frame.ends_offset();
+    let masks_at = frame.masks_offset();
+    let text_at = frame.text_offset();
+    let string_count = frame.string_count();
+    let text_length = frame.text_length();
+    let row_mask_words = frame.row_mask_words();
+    let key_mask_words = frame.key_mask_words();
+    let owned = frame.into_bytes();
+    Ok(DecodedFrame {
+        bytes: owned,
+        kind, is_keyframe, quality, sequence, timestamp_ms, rows, named, columns, removed,
+        mismatched, folded, excluded, numbers_at, ids_at, removed_at, ends_at, masks_at,
+        text_at, string_count, text_length, row_mask_words, key_mask_words,
+    })
+}
+
+/// Reads the timed-group header without decoding any rows.
+pub fn timed_group_header(bytes: &[u8]) -> Result<TimedGroup, SdkError> {
+    let header = read_header(bytes).ok_or(SdkError::Invalid)?;
+    Ok(TimedGroup {
+        group_start_ms: header.group_start_ms,
+        sequence: header.sequence,
+        quality: header.quality.bits(),
+        is_keyframe: header.is_keyframe,
+        kind: match header.kind { metrics_live::FrameKind::Groups => 0, metrics_live::FrameKind::Events => 1 },
+    })
+}
+
+/// Compiles a canonical v3 query track path.
+pub fn query_track(query: &str) -> Result<String, SdkError> {
+    let plan = parse(query).map_err(SdkError::query)?;
+    name_plan(&plan).map_err(SdkError::query)
+}
+
+/// Returns the canonical v3 plan bytes.
+pub fn query_plan(query: &str) -> Result<Vec<u8>, SdkError> {
+    let plan = parse(query).map_err(SdkError::query)?;
+    plan.canonical_bytes().map_err(SdkError::query)
+}
+
+/// Compiles and authorizes a query against a typed scope grant.
+pub fn authorized_track(query: &str, grant: &str) -> Result<String, SdkError> {
+    let grant = Grant::parse(grant).map_err(|_| SdkError::Unauthorized)?;
+    let plan = parse_authorized(query, &grant).map_err(SdkError::query)?;
+    name_plan(plan.plan()).map_err(SdkError::query)
+}
+
+/// Decodes and re-encodes a canonical v4 telemetry batch.
+pub fn wire_round_trip(bytes: &[u8]) -> Result<Vec<u8>, SdkError> {
+    Batch::decode(bytes).map_err(SdkError::wire)?.encode().map_err(SdkError::wire)
+}
+
+/// Encodes a one-sample cumulative integer counter batch.
+pub fn encode_counter(
+    run_id: u128,
+    batch_id: u64,
+    timestamp_ms: u64,
+    scope: &str,
+    name: &str,
+    start_ms: Option<u64>,
+    value: u64,
+) -> Result<Vec<u8>, SdkError> {
+    let id = RunId::new(run_id).map_err(SdkError::wire)?;
+    let sample = MetricSample::new_typed(
+        timestamp_ms,
+        scope,
+        name,
+        Labels::empty(),
+        SeriesKind::CumulativeCounterInt,
+        start_ms,
+        SampleValue::Counter(CounterValue::Integer(value)),
+    ).map_err(SdkError::wire)?;
+    let mut batch = Batch::new(id, batch_id);
+    batch.push_sample(sample).map_err(SdkError::wire)?;
+    batch.encode().map_err(SdkError::wire)
+}
+
+/// Encodes a one-sample finite gauge batch.
+pub fn encode_gauge(
+    run_id: u128,
+    batch_id: u64,
+    timestamp_ms: u64,
+    scope: &str,
+    name: &str,
+    value: f64,
+) -> Result<Vec<u8>, SdkError> {
+    let id = RunId::new(run_id).map_err(SdkError::wire)?;
+    let finite = Finite::new(MaybeNan::new(value)).ok_or(SdkError::Invalid)?;
+    let sample = MetricSample::new_typed(
+        timestamp_ms,
+        scope,
+        name,
+        Labels::empty(),
+        SeriesKind::GaugeFloat,
+        None,
+        SampleValue::Gauge(GaugeValue::Float(finite)),
+    ).map_err(SdkError::wire)?;
+    let mut batch = Batch::new(id, batch_id);
+    batch.push_sample(sample).map_err(SdkError::wire)?;
+    batch.encode().map_err(SdkError::wire)
+}
+
+/// Encodes a bounded batch of samples sharing one metric destination and labels.
+pub fn encode_batch(
+    run_id: u128,
+    batch_id: u64,
+    scope: &str,
+    name: &str,
+    labels: Vec<BatchLabel>,
+    samples: Vec<BatchSample>,
+) -> Result<Vec<u8>, SdkError> {
+    if samples.len() > metrics_wire::model::MAX_BATCH_SAMPLES { return Err(SdkError::Limit); }
+    let id = RunId::new(run_id).map_err(SdkError::wire)?;
+    let mut batch = Batch::new(id, batch_id);
+    for sample in samples {
+        let mut owned_labels = Labels::empty();
+        for label in &labels {
+            owned_labels.insert(label.key.as_str(), label.value.as_str()).map_err(SdkError::wire)?;
+        }
+        let (series_kind, value) = match sample.kind {
+            0 => (SeriesKind::CumulativeCounterInt, SampleValue::Counter(CounterValue::Integer(sample.value_bits))),
+            1 => {
+                let finite = Finite::from_bits(sample.value_bits).ok_or(SdkError::Invalid)?;
+                (SeriesKind::GaugeFloat, SampleValue::Gauge(GaugeValue::Float(finite)))
+            }
+            _ => return Err(SdkError::Invalid),
+        };
+        let item = MetricSample::new_typed(
+            sample.timestamp_ms,
+            scope,
+            name,
+            owned_labels,
+            series_kind,
+            sample.start_ms,
+            value,
+        ).map_err(SdkError::wire)?;
+        batch.push_sample(item).map_err(SdkError::wire)?;
+    }
+    batch.encode().map_err(SdkError::wire)
+}
+
+/// Builds the proven exponential histogram from IEEE-754 bit patterns and
+/// returns the quantile as bits. This keeps non-finite values unrepresentable
+/// across the JavaScript boundary and preserves exact output bits.
+pub fn histogram_quantile_bits(
+    values: &[u64],
+    scale: i8,
+    max_buckets: u16,
+    quantile_bits: u64,
+) -> Result<Option<u64>, SdkError> {
+    let scale = Scale::new(scale).map_err(SdkError::sketch)?;
+    let limit = BucketLimit::new(max_buckets).map_err(SdkError::sketch)?;
+    let quantile = Finite::from_bits(quantile_bits).ok_or(SdkError::Invalid)?;
+    let mut histogram = ExpHistogram::new(scale, limit);
+    for bits in values {
+        let value = Finite::from_bits(*bits).ok_or(SdkError::Invalid)?;
+        histogram.observe(value, 1).map_err(SdkError::sketch)?;
+    }
+    Ok(Some(histogram.quantile(quantile).map_err(SdkError::sketch)?.map(|value| value.bits())).flatten())
+}
+
+/// Computes a finite gauge delta from exact IEEE-754 bit patterns.
+pub fn delta_bits(previous_bits: u64, current_bits: u64) -> Result<u64, SdkError> {
+    let previous = Finite::from_bits(previous_bits).ok_or(SdkError::Invalid)?;
+    let current = Finite::from_bits(current_bits).ok_or(SdkError::Invalid)?;
+    Finite::new(current.get() - previous.get()).ok_or(SdkError::Overflow).map(|value| value.bits())
+}

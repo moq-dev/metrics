@@ -22,7 +22,7 @@ Traditional observability splits live telemetry and historical TSDBs into separa
 
 ## Status and crates
 
-The foundational `m0`, `m1` ring, queries and live views, `m2` block and compaction cores and durable store, `m3` Prometheus and OTLP parsers, and standalone `m4` alerting and PromQL crates listed below are implemented today; range queries over all tiers, HTTP ingest/PromQL routes, MoQ query tracks, SDKs, and the native server binary are planned across `m2`–`m4` (see [quest/README.md](quest/README.md)).
+The foundational `m0`, `m1` ring, queries and live views, `m2` block and compaction cores and durable store, `m3` Prometheus and OTLP parsers, standalone `m4` alerting and PromQL crates, and the browser WASM SDK listed below are implemented today; range queries over all tiers, HTTP ingest/PromQL routes, MoQ query tracks, the Rust SDK, and the native server binary remain planned across `m2`–`m4` (see [quest/README.md](quest/README.md)).
 
 | Crate | Purpose | Proven vs. tested |
 | --- | --- | --- |
@@ -41,6 +41,7 @@ The foundational `m0`, `m1` ring, queries and live views, `m2` block and compact
 | [`metrics_store_linux`](rattle/metrics_store_linux/README.md) | The block cache behind a lock, for threads that share one. | `#![never_panics]` **proven**; the budget under contention **tested** (native Rust only). |
 | [`metrics_otlp`](rattle/metrics_otlp/README.md) | OTLP/HTTP metrics in protobuf or JSON as `metrics_wire` batches, with scope and name authorization, request budgets, and counts of dropped points for `partial_success`. | `#![never_panics]`, `#![total]`, a `no_more` cursor and scanner, and fallible allocation **proven**; exporter captures, agreement of both encodings, frame and memory budgets, and Rust/wasm32 parity **tested**. |
 | [`metrics_prom`](rattle/metrics_prom/README.md) | Prometheus and OpenMetrics text and Remote Write 2.0 to authorized `metrics_wire` batches, with native histograms, starts, stale markers, and counted drops. | `#![never_panics]`, `#![total]`, fallible allocation, and scope and `moq.*` confinement of `authorize` **proven**; what samples become, captures of Prometheus, request limits, and Rust/wasm32 parity **tested**. |
+| [`metrics_sdk`](rattle/metrics_sdk/README.md) / [`@moq/metrics`](js/metrics/README.md) | One proven WASM facade and headless TypeScript client for canonical query tracks, ML01 frames, timed-group headers, v4 telemetry batches, histogram quantiles, and bounded emitters. | Facade panic freedom, totality, and fail-closed validation **proven**; typed-array layout, native/Rust/wasm32 parity, retained views across growth, query stitching, and package contracts **tested**. |
 
 Each crate's README documents the exact proof boundary. Proofs cover Rattle MIR. Tests exercise generated Rust (`mir2rs`), wasm32 (`snek js` via `mir2llvm`) and their runtimes.
 

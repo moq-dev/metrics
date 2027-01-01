@@ -89,8 +89,19 @@ test-crate crate test_base mode="":
     rm -f "$out/parity.bin"
     "$out/rs/test"
     if [[ ${3:-} == --native-only ]]; then exit 0; fi
-    snek js --out "$out/wasm32" ${3:+"$3"} "$crate"
+    snek js --size --out "$out/wasm32" ${3:+"$3"} "$crate"
     node "tests/$base.mjs"
+    if [[ "$crate" == metrics_sdk ]]; then
+        snek js --size --out js/metrics/generated metrics_sdk
+        npm ci --ignore-scripts --prefix js/metrics
+        rm -rf js/metrics/dist
+        tsc -p js/metrics/tsconfig.build.json
+        tsc -p js/metrics/tsconfig.contract.json
+        node js/metrics/test/metrics.mjs
+    fi
+
+# The browser facade is deliberately a normal crate gate so native and wasm32
+# answers use the same generated MIR.
 
 # Try only proof obligations matching PREFIX. This is diagnostic and proves nothing.
 [positional-arguments]

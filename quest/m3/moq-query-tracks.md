@@ -4,7 +4,7 @@
 
 Mount `rattle/metrics_serve` onto `moq-metrics`'s transport-agnostic `Engine` and native event loop so any subscriber holding a MoQ `Subscribe` grant on `<scope>` can subscribe to `<scope>/.metrics/q/<canonical-b64url>` or `<scope>/.metrics/view/<name>` over `Service::Moq`, receiving faster-than-real-time historical backfill transitioning seamlessly onto Tier 1's 1-second live tail — cached and fanned out by `moq-relay` at O(1) server evaluation cost.
 
-Non-goals: browser SDK bindings (`/quest/m4/wasm-sdk.md`) and the Rust client SDK (`/quest/m4/rust-client-sdk.md`), which consume these tracks downstream.
+Non-goals: browser SDK bindings and the Rust client SDK (`/quest/m4/rust-client-sdk.md`), which consume these tracks downstream.
 
 
 ## Plan
@@ -20,7 +20,6 @@ Non-goals: browser SDK bindings (`/quest/m4/wasm-sdk.md`) and the Rust client SD
 
 ## Related
 
-- [Zero-divergence browser and JS WASM SDK (metrics_sdk and @moq/metrics)](/quest/m4/wasm-sdk.md) - consumes these timed tracks in browsers
 - [Zero-divergence Rust emitter and query SDK (moq-metrics-client)](/quest/m4/rust-client-sdk.md) - consumes these timed tracks in Rust
 
 ## Hosts

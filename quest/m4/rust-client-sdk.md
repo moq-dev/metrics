@@ -4,7 +4,7 @@
 
 Publish `rs/moq-metrics-client/`: an ergonomic, zero-divergence Rust client SDK compiled straight from the proven Rattle cores via `mir2rs` (`metrics_core`, `metrics_wire`, `metrics_sketch`, `metrics_query`, `metrics_serve`, and `metrics_push`), providing a lock-free/atomic high-throughput emitter pushing over `kixel-net` `PUBLISH` and a typed query subscriber consuming `Service::Moq` timed tracks for services, relays, and agents.
 
-Non-goals: browser/TypeScript WASM bindings (`/quest/m4/wasm-sdk.md`) or `moq-relay` semantic conventions and `moq-stats` replacement adapter (`/quest/m4/moq-relay-integration.md`).
+Non-goals: browser/TypeScript WASM bindings or `moq-relay` semantic conventions and `moq-stats` replacement adapter (`/quest/m4/moq-relay-integration.md`).
 
 ## Plan
 
@@ -27,7 +27,6 @@ Decided 2026-12-28 (afk, `/quest-afk` anti-misuse contract):
 ## Related
 
 - [Standard MoQ relay metric conventions and moq-stats replacement adapter](/quest/m4/moq-relay-integration.md) - first Rust SDK consumer
-- [Zero-divergence browser and JS WASM SDK (metrics_sdk and @moq/metrics)](/quest/m4/wasm-sdk.md) - browser/TS sibling SDK generated from the same Rattle cores
 
 ## Hosts
 

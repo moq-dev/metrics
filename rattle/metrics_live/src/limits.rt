@@ -2,6 +2,9 @@
 
 use metrics_query::QueryError;
 
+/// Even a single u32 per slot must fit in a wasm32 vector.
+pub(crate) const MAX_SLOTS: u32 = (i32::MAX as u32) / 4;
+
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub struct LiveConfig {
     /// Different queries at a time. Any number of subscribers share a view.
@@ -37,6 +40,13 @@ impl LiveConfig {
         for limit in [self.max_views, self.max_groups, self.max_points_per_series, self.max_points_per_view, self.max_events, self.max_pending, self.keyframe_every] {
             if limit == 0 { return Err(QueryError::Invalid); }
         }
-        if self.max_window_ms == 0 { Err(QueryError::Invalid) } else { Ok(()) }
+        if self.max_window_ms == 0 { return Err(QueryError::Invalid); }
+        if self.max_window_ms > metrics_query::ast::MAX_WINDOW_MS { return Err(QueryError::Limit); }
+        // The store bounds points before evaluation. Only a live engine needs
+        // to check the per-series buffer limit when it attaches to a ring.
+        for slots in [self.max_views, self.max_pending, self.max_groups.saturating_add(1), self.max_events.saturating_add(1)] {
+            if slots > MAX_SLOTS { return Err(QueryError::Limit); }
+        }
+        Ok(())
     }
 }

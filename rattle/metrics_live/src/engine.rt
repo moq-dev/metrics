@@ -159,6 +159,7 @@ impl Engine {
     /// The engine is the one reader of the ring's changes. The caller draws the seed at random, as for the ring.
     pub fn new(ring: &HotRing, config: LiveConfig, seed: HashSeed) -> Result<Engine, QueryError> {
         config.check()?;
+        if config.max_points_per_series > crate::limits::MAX_SLOTS { return Err(QueryError::Limit); }
         Ok(Engine { config, seeds: SeededState::new(seed), ring_epoch: ring.ring_epoch(), views: Vec::new(), generation: 0, now_ms: 0 })
     }
 
@@ -224,7 +225,10 @@ impl Engine {
             if let Kind::Metrics(view) = &view.kind { if view.is_mismatched() { return Err(QueryError::TypeMismatch); } }
             view.subscribers = view.subscribers.checked_add(1).ok_or(QueryError::Limit)?;
             // Nobody looked for refused samples while it was idle.
-            if view.idle_ms.take().is_some() { view.advance(ring, &self.seeds, &self.config, self.now_ms, None); }
+            if view.idle_ms.take().is_some() {
+                view.until_keyframe = 0;
+                view.advance(ring, &self.seeds, &self.config, self.now_ms, None);
+            }
             return Ok(ViewId { index: u32::try_from(index).map_err(|_| QueryError::Limit)?, generation: view.generation });
         }
         let kind = build(ring, &plan, &self.seeds, &self.config, self.now_ms)?;
@@ -310,8 +314,9 @@ impl Engine {
         let now_ms = self.now_ms;
         let config = self.config;
         let Some(view) = self.view_mut(id) else { return Err(QueryError::Invalid); };
-        view.step(now_ms);
-        view.frame(&config)
+        let result = view.frame(&config);
+        if matches!(result, Ok(_) | Err(QueryError::TypeMismatch)) { view.step(now_ms); }
+        result
     }
 
     /// The next frame of a tail, which has all since the one before, as of the last `advance` that found it due. An error

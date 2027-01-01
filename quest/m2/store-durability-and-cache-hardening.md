@@ -25,10 +25,6 @@ Non-goals: unifying `NativeLogStore`/`LocalFs`/`StoreDriver` into Rattle (tracke
   - Add regression tests in `tests/metrics_store.rs` and `tests/metrics_store.mjs` for: `advance_clock` + flush `marked_ms`, post-restart multi-batch `admit` with partial duplicates, `DedupCheckpoint` at scale (e.g. 10k requests + OOM sweep), `BlockCache` strict budget invariant + LRU eviction order + cached `Index`, and `HttpObjectStore::list` out-of-prefix / pre-cursor filtering.
   - Keep `#![never_panics]`, `#![total]`, and function-level `("", no_more)` / `fallible_allocations` in `rattle/metrics_store/specs/Allows.antt`; regenerate and upload MIR (`metrics_store` and downstream dependents) and pass `nix develop --command just ci`.
 
-## Required
-
-- [Fix metrics_ring histogram eviction/admit bugs and metrics_live group, backfill, OOM, and keyframe bugs](/quest/m2/ring-and-live-correctness-hardening.md) - avoids `metrics_store/mir/sources.sha256` collisions from concurrent `metrics_ring` MIR regeneration
-
 ## Related
 
 - [Unify metrics_store driver and Linux persistence in Rattle, retiring native_ffi Rust driver](/quest/m3/store-linux-logged-fs.md) - inherits the hardened `NativeLogStore`/`LocalFs` durability contract

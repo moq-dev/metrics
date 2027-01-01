@@ -47,6 +47,12 @@ impl GroupName {
         Ok(name)
     }
 
+    fn is_folded(&self) -> bool {
+        if self.values.is_empty() { return false; }
+        for value in &self.values { if !matches!(value, GroupValue::Folded) { return false; } }
+        true
+    }
+
     /// A tag that only the owner of the seed knows, so equal values have an order that no peer can choose.
     fn tag(&self, seeds: &SeededState) -> u64 {
         let mut tag = seeds.prefix(5, "");
@@ -107,6 +113,8 @@ pub struct Table {
     /// How many series each name without a group has, by its tag. While it has any, the others of the name go with them,
     /// so no name is in two places.
     folded: Order<u64, u32>,
+    /// The all-folded row has its own place beside the exact group budget.
+    folded_id: Option<u32>,
     groups: Arena<Group>,
     /// Has room for every group, so marking one never fails.
     dirty: Vec<u32>,
@@ -124,7 +132,7 @@ impl Table {
     pub fn new(seeds: &SeededState, topk: Option<TopKSpec>, max_groups: u32) -> Table {
         Table {
             names: Order::new(seeds.prefix(1, "")), folded: Order::new(seeds.prefix(6, "")), groups: Arena::new(), dirty: Vec::new(), ranks: Order::new(seeds.prefix(2, "")), topk, shown: Vec::new(),
-            turn: 0, max_groups,
+            turn: 0, max_groups, folded_id: None,
         }
     }
 
@@ -133,12 +141,17 @@ impl Table {
     pub fn len(&self) -> u32 { self.groups.len() }
     pub fn bound(&self) -> u32 { self.groups.bound() }
 
+    pub(crate) fn folded_active(&self) -> bool {
+        self.folded_id.and_then(|id| self.groups.get(id)).map_or(false, |group| group.fold.series > 0)
+    }
+
     /// The group of this name, which is made if there is room. Beyond the limit all go to one whose keys are all folded,
     /// and the second value is the tag of the name that was given up, for `part`.
     pub fn join(&mut self, seeds: &SeededState, name: GroupName) -> Result<(u32, Option<u64>), QueryError> {
         if let Some(id) = self.names.get(&name) { return Ok((self.enter(*id), None)); }
         let tag = name.tag(seeds);
-        let is_full = self.groups.len() >= self.max_groups && !name.values.is_empty();
+        let exact = self.groups.len().saturating_sub(self.folded_id.is_some() as u32);
+        let is_full = exact >= self.max_groups && !name.values.is_empty();
         if !is_full && self.folded.get(&tag).is_none() { return Ok((self.make(seeds, name)?, None)); }
         let folded = GroupName::folded(name.values.len())?;
         let given_up = if name == folded { None } else { Some(tag) };
@@ -149,14 +162,17 @@ impl Table {
             }
         }
         if let Some(id) = self.names.get(&folded) { return Ok((self.enter(*id), given_up)); }
-        Ok((self.make(seeds, folded)?, given_up))
+        match self.make(seeds, folded) {
+            Ok(id) => Ok((id, given_up)),
+            Err(error) => { self.release_tag(given_up); Err(error) }
+        }
     }
 
     /// Makes a group of a table that this one takes the place of, so that its name has one again. If no series joins it, it
     /// goes with the next frame.
     pub fn keep(&mut self, seeds: &SeededState, old: &Table, id: u32) -> Result<(), QueryError> {
         let Some(group) = old.groups.get(id) else { return Ok(()); };
-        if self.names.get(&group.name).is_some() || group.name == GroupName::folded(group.name.values.len())? { return Ok(()); }
+        if self.names.get(&group.name).is_some() || group.name.is_folded() { return Ok(()); }
         let (id, given_up) = self.join(seeds, group.name.copy()?)?;
         self.part(id, given_up);
         Ok(())
@@ -171,21 +187,27 @@ impl Table {
         let wanted = (self.groups.bound() as usize).saturating_add(1).saturating_sub(self.dirty.len());
         self.dirty.try_reserve(wanted).map_err(|_| QueryError::Allocation)?;
         let tag = name.tag(seeds);
+        let is_folded = name.is_folded();
         let group = Group {
             name: name.copy()?, fold: Fold::new(tag), members: 1, tag, is_dirty: false, now: None, sent: None, ranked: None, shown: 0,
         };
         let id = self.groups.insert(group).ok_or(QueryError::Allocation)?;
         if !self.names.insert(name, id) { self.groups.remove(id); return Err(QueryError::Allocation); }
+        if is_folded { self.folded_id = Some(id); }
         self.mark(id);
         Ok(id)
     }
 
-    /// Gives up the place of one series. The group goes with the next frame if it was the last.
-    pub fn part(&mut self, id: u32, given_up: Option<u64>) {
+    fn release_tag(&mut self, given_up: Option<u64>) {
         if let Some(tag) = given_up {
             let left = match self.folded.get_mut(&tag) { Some(count) => { *count = count.saturating_sub(1); *count } None => 0 };
             if left == 0 { self.folded.remove(&tag); }
         }
+    }
+
+    /// Gives up the place of one series. The group goes with the next frame if it was the last.
+    pub fn part(&mut self, id: u32, given_up: Option<u64>) {
+        self.release_tag(given_up);
         if let Some(group) = self.groups.get_mut(id) { group.members = group.members.saturating_sub(1); }
         self.mark(id);
     }
@@ -282,7 +304,14 @@ impl Table {
         self.refresh(spec)?;
         let mut changes = Changes { named: Vec::new(), changed: Vec::new(), removed: Vec::new(), is_keyframe };
         let Some(topk) = self.topk else {
-            if is_keyframe { for id in 0..self.groups.bound() { self.compare(id, &mut changes)?; } }
+            if is_keyframe {
+                let mut at = None;
+                for _ in 0..self.names.len() {
+                    at = self.names.after(at);
+                    let Some((_, id)) = at.and_then(|at| self.names.at(at)) else { break; };
+                    self.compare(*id, &mut changes)?;
+                }
+            }
             else { for id in &self.dirty { self.compare(*id, &mut changes)?; } }
             return Ok((changes, Vec::new()));
         };
@@ -316,6 +345,7 @@ impl Table {
             let Some(group) = self.groups.get_mut(id) else { continue; };
             if group.now.is_none() { group.sent = None; }
             if group.members == 0 && group.now.is_none() {
+                if self.folded_id == Some(id) { self.folded_id = None; }
                 if let Some(group) = self.groups.remove(id) { self.names.remove(&group.name); }
             } else if group.fold.needs_merge(true) {
                 // The buckets are merged again for the next keyframe, which has to look at the group then.

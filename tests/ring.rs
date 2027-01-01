@@ -381,6 +381,13 @@ fn active_emitters_are_never_forgotten() {
     assert_eq!(ingest(&mut f, NOW, 3), full);
     assert_eq!(ingest(&mut f, NOW, 1), IngestOutcome::Duplicate);
     assert_eq!(f.ring.stats().backpressure_batches, 1);
+    let source = root(3, Labels::empty());
+    let batch = f.batch();
+    assert_eq!(
+        f.ring.can_admit(clock(NOW + 1000), &source, &batch),
+        Err(full)
+    );
+    assert_eq!(f.ring.can_admit(clock(NOW + 1001), &source, &batch), Ok(()));
     assert!(is_committed(ingest(&mut f, NOW + 1001, 3)));
 }
 
@@ -1838,6 +1845,20 @@ fn limits_say_what_they_default_to() {
         ..limits
     };
     assert_eq!(refusal(none), Some(LimitsError::Zero));
+    assert_eq!(
+        refusal(LimitsConfig {
+            max_symbols: 15,
+            ..limits
+        }),
+        Some(LimitsError::Zero)
+    );
+    assert_eq!(
+        refusal(LimitsConfig {
+            max_symbols: 16,
+            ..limits
+        }),
+        None
+    );
     let detail = LimitsConfig {
         max_detail_series: 10,
         max_prefix_detail: 11,
@@ -2862,6 +2883,131 @@ fn a_heap_that_refuses_is_no_reset_either() {
         assert_eq!(f.total(key), 8);
     }
     assert!(failures > 3);
+}
+
+#[test]
+fn a_seeded_histogram_survives_rebase_and_is_remembered_after_eviction() {
+    let mut f = Fixture::new(LimitsConfig {
+        idle_ttl_ms: 100,
+        ..wide()
+    });
+    let scope = Scope::parse("a").unwrap();
+    let last = histogram(2, 0, 7.0, &[(0, 7)]);
+    let seed = |f: &mut Fixture, name: &str, start, at| {
+        seed_histogram_baseline(
+            &mut f.ring,
+            &scope,
+            name,
+            &labels(&[]),
+            Some(start),
+            at,
+            &last,
+        )
+    };
+    assert_eq!(
+        seed(&mut f, "bad", NOW + 1, NOW),
+        Err(RingError::InvalidKind)
+    );
+    assert_eq!(f.ring.prefix_count(), 1);
+    for name in ["fresh", "idle"] {
+        assert_eq!(seed(&mut f, name, 1, NOW), Ok(true));
+    }
+    f.ring.advance_clock(clock(NOW + 80));
+    assert_eq!(seed(&mut f, "fresh", 1, NOW + 80), Ok(true));
+    f.now += 101;
+    f.ring.sweep(clock(f.now)).unwrap();
+    assert_eq!(f.ring.stats().evicted_series, 1);
+    for (name, kind, count) in [
+        ("fresh", PointKind::Increase, 2),
+        ("idle", PointKind::Baseline, 0),
+    ] {
+        let value = SampleValue::Histogram(histogram(2, 0, 9.0, &[(0, 9)]));
+        assert_eq!(f.send(f.now, "a", name, &[], since(1), value).stored, 1);
+        let key = f.only("a", false, name);
+        assert_eq!(f.ring.point_kind(key, 0), Some(kind));
+        assert_eq!(f.total(key), count);
+    }
+}
+
+#[test]
+fn refused_histogram_seeds_leave_no_series_or_prefix() {
+    let scope = Scope::parse("a").unwrap();
+    let last = histogram(2, 0, 7.0, &[(0, 7)]);
+    let empty = labels(&[]);
+    let seed = |f: &mut Fixture, ()| {
+        seed_histogram_baseline(&mut f.ring, &scope, "h", &empty, Some(1), NOW, &last)
+    };
+    let mut f = Fixture::new(tight(32_000, 1));
+    let before = f.ring.memory_bytes();
+    assert_eq!(seed(&mut f, ()), Ok(true));
+    let needed = f.ring.memory_bytes() - before;
+    for spare in [0, needed - 1] {
+        let mut f = Fixture::new(tight(spare, 1));
+        assert_eq!(seed(&mut f, ()), Err(RingError::Limit));
+        assert_eq!((f.ring.memory_bytes(), f.ring.prefix_count()), (before, 1));
+    }
+    alloc::sweep(
+        "seed histogram",
+        || Fixture::new(tight(32_000, 1)),
+        || (),
+        seed,
+        |error| *error == RingError::AllocationFailed,
+        |f, seeded| (f.ring.memory_bytes(), f.ring.prefix_count(), seeded),
+    );
+}
+
+#[test]
+fn after_an_end_a_baseline_never_subtracts_the_previous_histogram() {
+    let mut f = Fixture::new(wide());
+    let shot = |n, sum| SampleValue::Histogram(histogram(0, 0, sum, &[(0, n)]));
+    assert_eq!(
+        f.send(NOW, "a", "h", &[], since(1), shot(1, -f64::MAX))
+            .stored,
+        1
+    );
+    f.send(NOW + 1, "a", "h", &[], UNKNOWN, SampleValue::EndOfSeries);
+    assert_eq!(
+        f.send(NOW + 2, "a", "h", &[], UNKNOWN, shot(2, f64::MAX))
+            .stored,
+        1
+    );
+    let key = f.only("a", false, "h");
+    assert_eq!(f.ring.point_kind(key, 2), Some(PointKind::Baseline));
+    assert_eq!(f.ring.point_histogram(key, 2).unwrap().count, 0);
+    assert_eq!(f.total(key), 1);
+}
+
+#[test]
+fn admission_ignores_delta_histograms_that_ingest_will_drop() {
+    for (spare, ahead, points) in [(3000, 0, 1), (6000, 60_001, 2)] {
+        let mut f = Fixture::new(tight(spare, 1));
+        let mut batch = f.batch();
+        for name in ["h", "other"].into_iter().take(points) {
+            batch
+                .push_sample(
+                    MetricSample::new(NOW + ahead, "a", name, Labels::empty(), DELTA, big(1))
+                        .unwrap(),
+                )
+                .unwrap();
+        }
+        assert_eq!(f.ring.can_admit(clock(NOW), &f.source, &batch), Ok(()));
+        let summary = committed(f.ingest(NOW, &batch));
+        assert_eq!(
+            (summary.dropped_bytes, summary.dropped_future),
+            if ahead == 0 { (1, 0) } else { (0, 2) }
+        );
+    }
+}
+
+#[test]
+fn a_floor_without_detail_never_pays_for_peer_values() {
+    let bytes = |pairs: &[(&str, &str)]| {
+        let mut f = Fixture::new(tight(32_000, 1));
+        f.delta("a", "fill", 1);
+        assert_eq!(f.send(NOW, "a", "n", pairs, DELTA, integer(1)).folded, 1);
+        f.ring.memory_bytes()
+    };
+    assert_eq!(bytes(&[("key", "v")]), bytes(&[]));
 }
 
 #[test]

@@ -160,15 +160,17 @@ fn take_point(groups: &[SeriesGroup], heads: &[u16], cursors: &mut [Cursor], slo
 fn is_late(timestamp_ms: u64, window_ms: u64, now_ms: u64) -> bool { timestamp_ms.saturating_add(window_ms) < now_ms }
 
 /// The bytes that the Delta histograms of a batch need at most. All else that a Delta sample needs is reserved. Those that
-/// are late by now need none, as they are dropped.
-fn delta_heap(batch: &Batch, window_ms: u64, now_ms: u64) -> u64 {
+/// are outside the window or can never fit need none, as they are dropped.
+fn delta_heap(batch: &Batch, limits: &Limits, budget: &Budget, now_ms: u64) -> u64 {
     let mut total = 0u64;
     for group in batch.groups() {
         if !group.kind().is_delta() { continue; }
         for index in 0..group.points().len() {
             if let Some(point) = group.points().get(index) {
-                if is_late(point.timestamp_ms(), window_ms, now_ms) { continue; }
-                if let Some(histogram) = point.histogram() { total = total.saturating_add(crate::adapter::heap_bytes(histogram)); }
+                if is_late(point.timestamp_ms(), limits.of.window_ms, now_ms) || point.timestamp_ms() > now_ms.saturating_add(limits.of.max_future_ms) { continue; }
+                let Some(histogram) = point.histogram() else { continue; };
+                let heap = adapter::heap_bytes(histogram);
+                if budget.could_hold(heap) { total = total.saturating_add(heap); }
             }
         }
     }
@@ -279,7 +281,7 @@ impl HotRing {
             Known::Stale => return Err(IngestOutcome::Stale),
             Known::New => (),
         }
-        self.check_room(source, self.delta_heap(now, batch))
+        self.check_room(now, source, self.delta_heap(now, batch))
     }
 
     /// The same for several batches of one source that have to be applied together. Batches that already counted are
@@ -295,10 +297,10 @@ impl HotRing {
             }
             bytes = bytes.saturating_add(self.delta_heap(now, batch));
         }
-        self.check_room(source, bytes)
+        self.check_room(now, source, bytes)
     }
 
-    fn delta_heap(&self, now: CollectorTime, batch: &Batch) -> u64 { delta_heap(batch, self.tables.limits.of.window_ms, self.now_ms.max(now.unix_ms())) }
+    fn delta_heap(&self, now: CollectorTime, batch: &Batch) -> u64 { delta_heap(batch, &self.tables.limits, &self.tables.budget, self.now_ms.max(now.unix_ms())) }
 
     fn check(&self, now: CollectorTime, source: &Source, batch: &Batch) -> Result<(), IngestOutcome> {
         if !source.allows_batch(batch) { return Err(IngestOutcome::Unauthorized); }
@@ -306,8 +308,8 @@ impl HotRing {
         Ok(())
     }
 
-    fn check_room(&self, source: &Source, bytes: u64) -> Result<(), IngestOutcome> {
-        if self.emitters.is_full() && self.emitter(source.emitter_id).is_none() && self.silent_emitter().is_none() {
+    fn check_room(&self, now: CollectorTime, source: &Source, bytes: u64) -> Result<(), IngestOutcome> {
+        if self.emitters.is_full() && self.emitter(source.emitter_id).is_none() && self.silent_emitter_at(self.now_ms.max(now.unix_ms())).is_none() {
             return Err(IngestOutcome::Backpressure(BackpressureReason::EmitterTableFull));
         }
         if self.tables.budget.left() < bytes { return Err(IngestOutcome::Backpressure(BackpressureReason::MemoryBudget)); }
@@ -355,7 +357,7 @@ impl HotRing {
             self.evict(SeriesId::Overflow(oldest));
         }
         for _ in 0..self.emitters.len() {
-            let Some(silent) = self.silent_emitter() else { break; };
+            let Some(silent) = self.silent_emitter_at(self.now_ms) else { break; };
             self.forget(silent);
         }
         for _ in 0..self.tables.events.len() {
@@ -372,16 +374,16 @@ impl HotRing {
 
     /// The emitter that was silent for the longest, if it can go. A retry is refused for its time only after the window,
     /// so its batches have to be known until then.
-    fn silent_emitter(&self) -> Option<Slot<Emitters>>
+    fn silent_emitter_at(&self, now_ms: u64) -> Option<Slot<Emitters>>
         ensures {
             (slot : _) → result ≡ Some slot → (emitter : types.emitter-Emitter) × (specs.slab.at self.now.emitters.entries slot.index ≡ Some emitter)
-              × specs.story.Silent self.now.tables.limits self.now.now_ms emitter
+              × specs.story.Silent self.now.tables.limits now_ms emitter
         }
     {
         let oldest = self.emitters.oldest()?;
         let seen_ms = self.emitters.get(oldest)?.seen_ms;
         let retry_ms = self.tables.limits.of.window_ms.saturating_add(self.tables.limits.of.max_future_ms);
-        if self.is_idle(seen_ms) && seen_ms.saturating_add(retry_ms) < self.now_ms { Some(oldest) } else { None }
+        if seen_ms.saturating_add(self.tables.limits.of.idle_ttl_ms) < now_ms && seen_ms.saturating_add(retry_ms) < now_ms { Some(oldest) } else { None }
     }
 
     fn forget(&mut self, silent: Slot<Emitters>)
@@ -744,7 +746,7 @@ impl HotRing {
         let tag = self.tables.tag(id);
         let key = self.series_key(id);
         let Some(series) = self.remove(id) else { return; };
-        if !series.state.is_used && series.state.last.is_none() { return; }
+        if !series.state.is_used && series.state.last.is_none() && series.last_histogram.is_none() { return; }
         if let (Some(series), true) = (key, series.state.is_used) { self.deltas.publish(IngestDelta::SeriesEvicted { series }); }
         count(&mut self.evicted.series);
         for at in 0..series.points.len() {
@@ -795,6 +797,7 @@ impl HotRing {
         ensures repaid { specs.ledger.Repays self.old self.new }
     {
         if !metrics_core::valid_text(name, metrics_wire::model::MAX_NAME_BYTES) { return Err(RingError::InvalidName); }
+        if start_ms.map_or(false, |start| start > last_ms) { return Err(RingError::InvalidKind); }
         let (kind, value, buckets) = match last {
             SamplePointValue::Counter(value) => (match value { CounterValue::Integer(_) => StreamKind::CumulativeInteger, CounterValue::Float(_) => StreamKind::CumulativeFloat }, Some(value), None),
             SamplePointValue::Histogram(value) => (StreamKind::CumulativeHistogram, None, Some(value)),
@@ -805,21 +808,28 @@ impl HotRing {
         if let Some(id) = found {
             if self.tables.series_of(id).map_or(false, |series| series.state.last_ms.map_or(false, |seen| seen >= last_ms)) { return Ok(false); }
         }
-        let seated = match found { Some(id) => Ok(id), None => self.seat(&identity) };
+        let snapshot = if let Some(buckets) = buckets {
+            if self.tables.budget.left() < adapter::heap_bytes(buckets) { self.set_forgotten_ms(last_ms); return Err(RingError::Limit); }
+            let Ok(copy) = adapter::copy(buckets) else { self.set_forgotten_ms(last_ms); return Err(RingError::AllocationFailed); };
+            Some(copy)
+        } else { None };
+        let seated = match found { Some(id) => Ok(id), None => self.seat(&identity, adapter::heap_of(&snapshot)) };
         match seated {
-            Ok(id) => self.rebase(id, start_ms, last_ms, value, buckets),
+            Ok(id) => { self.rebase(id, start_ms, last_ms, value, snapshot); Ok(true) }
             Err(error) => { self.set_forgotten_ms(last_ms); Err(error) }
         }
     }
 
     /// Makes a series that has no sample yet.
-    fn seat(&mut self, identity: &Identity<'_>) -> Result<SeriesId, RingError>
+    fn seat(&mut self, identity: &Identity<'_>, heap: u64) -> Result<SeriesId, RingError>
         ensures repaid { specs.ledger.Repays self.old self.new }
     {
         let mut log = Journal::new();
         let mark = self.mark(&log);
         match self.place(&mut log, identity) {
             Ok(id) => {
+                // The new series and its prefixes also took bytes. Keep placement reversible until both fit.
+                if self.tables.budget.left() < heap { self.undo(&mut log, mark); return Err(RingError::Limit); }
                 self.commit(log);
                 Ok(id)
             }
@@ -831,23 +841,11 @@ impl HotRing {
     }
 
     /// Puts a snapshot in the place of the last one of a series. The buckets of a histogram have to fit beside the old ones.
-    fn rebase(&mut self, id: SeriesId, start_ms: Option<u64>, last_ms: u64, value: Option<CounterValue>, buckets: Option<&ExpHistogram>) -> Result<bool, RingError>
+    fn rebase(&mut self, id: SeriesId, start_ms: Option<u64>, last_ms: u64, value: Option<CounterValue>, snapshot: Option<ExpHistogram>)
         ensures repaid { specs.ledger.Repays self.old self.new }
     {
-        if let Some(buckets) = buckets {
-            if let Err(error) = self.replace_buckets(id, buckets) { self.set_forgotten_ms(last_ms); return Err(error); }
-        }
+        if let Some(copy) = snapshot { self.undo_one(Op::Snapshot(id, Some(copy))); }
         self.tables.set_baseline(id, start_ms, last_ms, value);
-        Ok(true)
-    }
-
-    fn replace_buckets(&mut self, id: SeriesId, buckets: &ExpHistogram) -> Result<(), RingError>
-        ensures repaid { specs.ledger.Repays self.old self.new }
-    {
-        if self.tables.budget.left() < adapter::heap_bytes(buckets) { return Err(RingError::Limit); }
-        let Ok(copy) = adapter::copy(buckets) else { return Err(RingError::AllocationFailed); };
-        // The same step takes back a snapshot, and pays for the one that it puts there.
-        self.undo_one(Op::Snapshot(id, Some(copy)));
-        Ok(())
+        self.touch(id);
     }
 }

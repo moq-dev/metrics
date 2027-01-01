@@ -23,14 +23,17 @@ pub(crate) const IGNORED: u32 = 1;
 
 /// The member of each series by its slot in the ring, so finding one hashes nothing.
 #[derive(Drop)]
-pub(crate) struct Index { exact: Vec<u32>, overflow: Vec<u32> }
+pub(crate) struct Index { exact: Vec<Option<(SeriesKey, u32)>>, overflow: Vec<Option<(SeriesKey, u32)>> }
 
 impl Index {
     pub(crate) fn new() -> Index { Index { exact: Vec::new(), overflow: Vec::new() } }
 
     pub(crate) fn get(&self, key: SeriesKey) -> u32 {
         let slots = if key.is_overflow() { &self.overflow } else { &self.exact };
-        slots.get(key.index() as usize).copied().unwrap_or(NEW)
+        match slots.get(key.index() as usize) {
+            Some(Some((stored, value))) if *stored == key => *value,
+            _ => NEW,
+        }
     }
 
     /// Makes room for the slot, so that `set` can't fail.
@@ -38,12 +41,15 @@ impl Index {
         let slots = if key.is_overflow() { &mut self.overflow } else { &mut self.exact };
         let len = (key.index() as usize).saturating_add(1);
         if len <= slots.len() { return Ok(()); }
-        slots.try_resize(len, NEW).map_err(|_| QueryError::Allocation)
+        slots.try_resize(len, None).map_err(|_| QueryError::Allocation)
     }
 
     pub(crate) fn set(&mut self, key: SeriesKey, value: u32) {
         let slots = if key.is_overflow() { &mut self.overflow } else { &mut self.exact };
-        if let Some(place) = slots.get_mut(key.index() as usize) { *place = value; }
+        if let Some(place) = slots.get_mut(key.index() as usize) {
+            if value != NEW { *place = Some((key, value)); }
+            else if let Some((stored, _)) = place { if *stored == key { *place = None; } }
+        }
     }
 }
 
@@ -117,13 +123,18 @@ impl MetricView {
         for _ in 0..ring.series_count() {
             let Some(key) = at else { break; };
             if let Some(id) = self.find(ring, plan, seeds, key)? {
-                // The series can go on after an end that has no point anymore.
-                if let Some(ended_ms) = ring.series(key).and_then(|series| series.state.ended_ms) {
-                    if ended_ms.saturating_add(horizon_ms) > now_ms { self.evaluator.take(id, ended_ms, 0, PointValue::EndOfSeries, None)?; }
+                // Apply a due end first so dead points never consume the view's budget. A retained
+                // future end must wait for its turn in the replay and occupy only one slot.
+                let ended = ring.series(key).and_then(|series| series.state.ended_ms);
+                if let Some(ended_ms) = ended {
+                    if ended_ms.saturating_add(horizon_ms) > now_ms && (ended_ms <= now_ms || !has_end(ring, key, ended_ms)) {
+                        self.evaluator.take(id, ended_ms, 0, PointValue::EndOfSeries, None)?;
+                    }
                 }
                 for index in 0..ring.series_point_count(key).unwrap_or(0) {
                     let Some(point) = ring.point(key, index) else { break; };
                     if point.timestamp_ms.saturating_add(horizon_ms) <= now_ms { continue; }
+                    if ended.map_or(false, |end| end <= now_ms && point.timestamp_ms <= end) { continue; }
                     self.evaluator.take(id, point.timestamp_ms, point.cursor, point.value, ring.histogram(key, index))?;
                 }
                 if let Some(evicted_ms) = ring.series_evicted_ms(key) { self.evaluator.take_evicted(id, evicted_ms)?; }
@@ -194,17 +205,10 @@ impl MetricView {
 
     /// Looks for refused samples at the prefixes that the plan is about, if the ring refused any since.
     fn note_drops(&mut self, ring: &HotRing, plan: &AuthorizedPlan) {
-        let drops = ring.stats().cardinality_dropped;
-        if self.drops_seen == Some(drops) { return; }
-        self.drops_seen = Some(drops);
-        let Some(top) = nearest(ring, plan.scope().prefix()) else { return; };
-        let mut at = Some(top);
-        for _ in 0..ring.prefix_count() {
-            let Some(prefix) = at else { break; };
-            if let Some(dropped) = ring.last_cardinality_drop_ms(prefix) { self.dropped_ms = Some(self.dropped_ms.map_or(dropped, |last| last.max(dropped))); }
-            if ring.prefix_scope(top) != Some(plan.scope().prefix()) { break; }
-            at = next_below(ring, top, prefix, plan.scope().kind);
-        }
+        let total = ring.stats().cardinality_dropped;
+        if self.drops_seen == Some(total) { return; }
+        self.drops_seen = Some(total);
+        if let Some(at) = drops(ring, plan, false).0 { self.dropped_ms = Some(self.dropped_ms.map_or(at, |old| old.max(at))); }
     }
 
     pub fn quality(&self) -> DataQuality {
@@ -225,6 +229,41 @@ impl MetricView {
         self.evaluator.commit(&changes, first);
         Ok(bytes)
     }
+}
+
+fn has_end(ring: &HotRing, key: SeriesKey, ended_ms: u64) -> bool {
+    for index in 0..ring.series_point_count(key).unwrap_or(0) {
+        let Some(point) = ring.point(key, index) else { break; };
+        if point.timestamp_ms == ended_ms && point.value == PointValue::EndOfSeries { return true; }
+    }
+    false
+}
+
+/// A refusal may have been stamped before the selected child existed. Include its ancestors
+/// within the tenant. The root also collects watermarks from unrelated, pruned tenants.
+pub(crate) fn drops(ring: &HotRing, plan: &AuthorizedPlan, events: bool) -> (Option<u64>, u64) {
+    let Some(top) = nearest(ring, plan.scope().prefix()) else { return (None, 0); };
+    let root = ring.root_prefix();
+    let mut latest: Option<u64> = None;
+    let mut seq = 0u64;
+    let mut at = Some(top);
+    let mut below = ring.prefix_scope(top) == Some(plan.scope().prefix());
+    for _ in 0..ring.prefix_count() {
+        let Some(prefix) = at else { break; };
+        if Some(prefix) == root { break; }
+        let last = if events {
+            seq = seq.max(ring.last_event_drop_seq(prefix));
+            ring.last_event_drop_ms(prefix)
+        } else { ring.last_cardinality_drop_ms(prefix) };
+        if let Some(time) = last { latest = Some(latest.map_or(time, |old| old.max(time))); }
+        if below {
+            at = next_below(ring, top, prefix, plan.scope().kind);
+            if at.is_some() { continue; }
+            below = false;
+            at = ring.prefix_parent(top);
+        } else { at = ring.prefix_parent(prefix); }
+    }
+    (latest, seq)
 }
 
 /// The buckets of a point that the ring just told of.

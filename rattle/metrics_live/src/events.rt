@@ -14,7 +14,7 @@ use crate::limits::LiveConfig;
 use crate::log::{EventLog, Identity};
 use crate::route::Named;
 use crate::tally::Tally;
-use crate::view::{nearest, next_below};
+use crate::view::drops;
 
 #[derive(Drop)]
 pub struct EventView {
@@ -91,31 +91,26 @@ impl EventView {
     }
 
     fn look(&mut self, ring: &HotRing, plan: &AuthorizedPlan, seeds: &SeededState, is_count: bool) -> Result<(), QueryError> {
-        let looked = self.looked;
-        let prefix = plan.scope().prefix();
-        let Some(top) = nearest(ring, prefix) else { return Ok(()); };
-        if ring.prefix_scope(top) != Some(prefix) { return Ok(()); }
-        let mut newest = looked;
-        let mut at = Some(top);
-        for _ in 0..ring.prefix_count() {
-            let Some(prefix) = at else { break; };
-            let mut event = ring.first_event(prefix);
-            for _ in 0..ring.event_count() {
-                let Some(key) = event else { break; };
-                let cursor = ring.event_cursor(key).unwrap_or(0);
-                if cursor > looked { self.take(ring, plan, seeds, key, cursor, is_count)?; newest = newest.max(cursor); }
-                self.log.is_here(cursor);
-                event = ring.next_event(key);
+        // A retry may come after earlier identities were trimmed. Commit the cursor after each
+        // successful take, in ring order across all prefixes, so those events cannot count twice.
+        let mut at = ring.oldest_event();
+        for _ in 0..ring.event_count() {
+            let Some(key) = at else { break; };
+            let cursor = ring.event_cursor(key).ok_or(QueryError::Invalid)?;
+            if cursor > self.looked {
+                self.take(ring, plan, seeds, key, cursor, is_count)?;
+                self.looked = cursor;
             }
-            at = next_below(ring, top, prefix, plan.scope().kind);
+            self.log.is_here(cursor);
+            at = ring.newer_event(key);
         }
-        self.looked = newest;
         Ok(())
     }
 
     pub fn apply(&mut self, ring: &HotRing, plan: &AuthorizedPlan, seeds: &SeededState, delta: &IngestDelta) -> Result<(), QueryError> {
         match delta {
             IngestDelta::EventStored { event, cursor } => {
+                if *cursor <= self.looked { return Ok(()); }
                 let is_count = self.counts.is_some();
                 self.take(ring, plan, seeds, *event, *cursor, is_count)?;
                 self.looked = self.looked.max(*cursor);
@@ -151,18 +146,12 @@ impl EventView {
     }
 
     fn note_drops(&mut self, ring: &HotRing, plan: &AuthorizedPlan) {
-        let drops = ring.stats().events_dropped;
-        if self.drops_seen == Some(drops) { return; }
-        self.drops_seen = Some(drops);
-        let Some(top) = nearest(ring, plan.scope().prefix()) else { return; };
-        let mut at = Some(top);
-        for _ in 0..ring.prefix_count() {
-            let Some(prefix) = at else { break; };
-            if let Some(dropped) = ring.last_event_drop_ms(prefix) { self.dropped_ms = Some(self.dropped_ms.map_or(dropped, |last| last.max(dropped))); }
-            self.drop_seq = self.drop_seq.max(ring.last_event_drop_seq(prefix));
-            if ring.prefix_scope(top) != Some(plan.scope().prefix()) { break; }
-            at = next_below(ring, top, prefix, plan.scope().kind);
-        }
+        let total = ring.stats().events_dropped;
+        if self.drops_seen == Some(total) { return; }
+        self.drops_seen = Some(total);
+        let (last, seq) = drops(ring, plan, true);
+        if let Some(at) = last { self.dropped_ms = Some(self.dropped_ms.map_or(at, |old| old.max(at))); }
+        self.drop_seq = self.drop_seq.max(seq);
     }
 
     pub fn advance(&mut self, ring: &HotRing, plan: &AuthorizedPlan, is_frame_due: bool) {

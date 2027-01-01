@@ -136,6 +136,93 @@ api.arena(() => {
 	assert.equal(text(own.TailFrame.series_label_value(frame, 0, 0)), "eu");
 });
 
+// A child admitted after a refusal inherits its tenant's watermark. Pruning the tenant must not leak that signal.
+api.arena(() => {
+	const { fields } = ring.LimitsConfig.split(ring.LimitsConfig.new(16_000_000n, 8, 8, 1));
+	const hot = ok(ring.HotRing.new(ok(ring.Limits.new(ring.LimitsConfig.make({ ...fields, idle_ttl_ms: 10n }))), ok(ring.new_seed(11n, 12n)), clock(NOW)));
+	const engine = ok(own.Engine.new(hot, own.LiveConfig.new(), ok(ring.new_seed(13n, 14n))));
+	const source = ring.Source.new(1n, core.Grant.root(), core.PrincipalRole.make("System", {}), labels([]));
+	const send = (id, now, scope, drop) => {
+		const batch = wire.Batch.new(ok(wire.RunId.new(1n)), id);
+		const gauge = wire.SampleValue.make("Gauge", { _0: wire.GaugeValue.make("Integer", { _0: 1n }) });
+		ok(wire.Batch.push_sample(batch, ok(call(wire.MetricSample.new_typed, now, scope, "load", labels([]),
+			wire.SeriesKind.make("GaugeInt", {}), types.Option_u64.make("None", {}), gauge))));
+		if (drop) ok(wire.Batch.push_event(batch, ok(call(wire.Event.new, id, now, scope, "seen", labels([])))));
+		assert.equal(ring.IngestOutcome.split(ring.HotRing.ingest(hot, clock(now), source, batch)).tag, "Committed");
+	};
+	const check = (scope, now, expected) => {
+		for (const query of [`events('${scope}')`, `metrics('${scope}', 'load') | raw | sum`]) {
+			const id = ok(call(own.subscribe_query, engine, hot, clock(now), query, core.Grant.root()));
+			const frame = ok(own.Frame.decode(api.copy(types.Vec_u8.split(ok(own.Engine.frame(engine, id))))));
+			assert.equal(core.DataQuality.bits(own.Meta.split(own.Frame.meta(frame)).fields.quality), expected);
+		}
+	};
+	send(1n, NOW, "a/old", false);
+	send(2n, NOW + 5n, "a", false);
+	send(3n, NOW + 5n, "a/new", true);
+	send(4n, NOW + 11n, "a/new/deep", false);
+	check("a/new/deep", NOW + 11n, 4);
+	ok(ring.HotRing.sweep(hot, clock(NOW + 22n)));
+	check("b/new", NOW + 22n, 0);
+});
+
+// A retained future end takes exactly one slot. A due end frees the whole window.
+for (const due of [false, true]) api.arena(() => {
+	const hot = newRing();
+	const { fields } = own.LiveConfig.split(own.LiveConfig.new());
+	const config = (more) => own.LiveConfig.make({ ...fields, ...more });
+	assert.equal(failure(own.Engine.new(hot, config({ max_groups: 0xffffffff }), ok(ring.new_seed(1n, 2n)))), "Limit");
+	const engine = ok(own.Engine.new(hot, config({ max_points_per_series: 2 }), ok(ring.new_seed(3n, 4n))));
+	const source = ring.Source.new(1n, core.Grant.root(), core.PrincipalRole.make("System", {}), labels([]));
+	const batch = wire.Batch.new(ok(wire.RunId.new(1n)), 1n);
+	const add = (at, kind, value) => ok(wire.Batch.push_sample(batch, ok(call(wire.MetricSample.new_typed,
+		at, "a", "bytes", labels([]), kind, types.Option_u64.make("None", {}), value))));
+	const increment = (at) => add(at, wire.SeriesKind.make("DeltaCounterInt", { window_ms: 1000n }), wire.SampleValue.make("Counter", { _0: wire.CounterValue.make("Integer", { _0: 7n }) }));
+	if (due) increment(NOW - 2n);
+	increment(NOW - 1n);
+	add(due ? NOW : NOW + 1000n, wire.SeriesKind.make("UntypedEndOfSeries", {}), wire.SampleValue.make("EndOfSeries", {}));
+	assert.equal(ring.IngestOutcome.split(ring.HotRing.ingest(hot, clock(NOW), source, batch)).tag, "Committed");
+	for (let i = 0; i < 2; i++) {
+		const id = ok(call(own.subscribe_query, engine, hot, clock(NOW), "metrics('a', 'bytes') | increase(5s) | sum", core.Grant.root()));
+		const frame = ok(own.Frame.decode(api.copy(types.Vec_u8.split(ok(own.Engine.frame(engine, api.duplicate(id)))))));
+		const meta = own.Meta.split(own.Frame.meta(frame)).fields;
+		assert.deepEqual([meta.is_keyframe, core.DataQuality.bits(meta.quality), own.Frame.row_count(frame)], [true, 0, due ? 0 : 1]);
+		if (!due) assert.equal(core.Finite.get(inner(own.Frame.row_value(frame, 0))), 7);
+		assert.equal(own.Engine.unsubscribe(engine, id), true);
+	}
+});
+
+// Recovery counts in cursor order across scopes. A stale exact row frees capacity beside the folded one.
+api.arena(() => {
+	const { fields } = ring.LimitsConfig.split(ring.LimitsConfig.new(16_000_000n, 8, 8, 8));
+	const hot = ok(ring.HotRing.new(ok(ring.Limits.new(ring.LimitsConfig.make({ ...fields, max_deltas: 1 }))), ok(ring.new_seed(11n, 12n)), clock(NOW)));
+	const { fields: live } = own.LiveConfig.split(own.LiveConfig.new());
+	const engine = ok(own.Engine.new(hot, own.LiveConfig.make({ ...live, max_groups: 1, max_events: 2, keyframe_every: 1 }), ok(ring.new_seed(13n, 14n))));
+	const id = ok(call(own.subscribe_query, engine, hot, clock(NOW), "events('a/**') | count by (region) | every 1s | stale 3s", core.Grant.root()));
+	const source = ring.Source.new(1n, core.Grant.root(), core.PrincipalRole.make("System", {}), labels([]));
+	const send = (seq, ms, name) => {
+		const batch = wire.Batch.new(ok(wire.RunId.new(1n)), seq);
+		ok(wire.Batch.push_event(batch, ok(call(wire.Event.new, seq, NOW + ms, "a/" + name, "seen", labels([["region", name]])))));
+		assert.equal(ring.IngestOutcome.split(ring.HotRing.ingest(hot, clock(NOW + ms), source, batch)).tag, "Committed");
+	};
+	const read = (ms) => {
+		ok(own.Engine.advance(engine, hot, clock(NOW + ms)));
+		const frame = ok(own.Frame.decode(api.copy(types.Vec_u8.split(ok(own.Engine.frame(engine, api.duplicate(id)))))));
+		const meta = own.Meta.split(own.Frame.meta(frame)).fields;
+		const rows = Array.from({ length: own.Frame.row_count(frame) }, (_, i) =>
+			[text(own.Frame.row_key(frame, i, 0)), core.Finite.get(inner(own.Frame.row_value(frame, i)))]);
+		return [core.DataQuality.bits(meta.quality), meta.folded, Object.fromEntries(rows)];
+	};
+	for (let seq = 1n; seq <= 8n; seq++) send(seq, 0n, seq % 2n ? "first" : "other");
+	assert.deepEqual(read(0n), [9, 4, { first: 4, null: 4 }]);
+	send(9n, 2000n, "other");
+	assert.deepEqual(read(2000n), [1, 1, { first: 0, null: 1 }]);
+	assert.deepEqual(read(3000n), [1, 1, { null: 0 }]);
+	send(10n, 4000n, "fresh");
+	assert.deepEqual(read(4000n), [1, 1, { fresh: 1, null: 0 }]);
+	assert.deepEqual(read(5000n), [0, 0, { fresh: 0 }]);
+});
+
 const answer = (run) => (input) => `${BigInt.asUintN(64, run(api.copy(input)))}`;
 replay(api, "metrics_live", { frame: answer(own.frame_case), script: answer(own.live_cases), tail: answer(own.tail_cases) });
 console.log("metrics_live wasm32 contract passed");

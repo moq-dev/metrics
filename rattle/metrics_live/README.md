@@ -7,11 +7,11 @@
 `Engine::new(ring, config, seed)` is the one reader of the ring's queue of changes. The caller draws the seed at random, as for the ring.
 
 - `advance(ring, now)` takes in all changes and lets go of what is over by now. Call it often enough that the ring's queue doesn't overflow. A time that the ring would refuse as a jump of the clock is `Invalid` and changes nothing.
-- `subscribe(ring, now, plan)` takes only an `AuthorizedPlan`. Plans with the same canonical bytes share a view, which is found by a SipHash-1-3 tag under the seed and then by comparing the bytes. `unsubscribe` gives up one place. A view without subscribers goes after `idle_grace_ms`.
+- `subscribe(ring, now, plan)` takes only an `AuthorizedPlan`. Plans with the same canonical bytes share a view, which is found by a SipHash-1-3 tag under the seed and then by comparing the bytes. `unsubscribe` gives up one place. A view without subscribers goes after `idle_grace_ms`. If a subscriber returns during that interval, the next frame is a keyframe.
 - `absorb(ring, now)` only takes in the changes. A host that calls it after each batch loses none, however rarely it calls `advance`.
-- `next_due(last)` goes through the views whose step is over, and `frame(id)` writes the next frame of one. If that fails, the same frame can be asked for again. Only `advance` looks for samples that the ring refused, and only for views that are due, so ask for no others.
+- `next_due(last)` goes through the views whose step is over, and `frame(id)` writes the next frame of one. An allocation refusal leaves the view due for the same frame. A type mismatch advances the step. Only `advance` looks for samples that the ring refused, and only for views that are due, so ask for no others.
 
-`LiveConfig` bounds views, groups, points of a series and of a view, events, windows and what waits in a tail. A subscription beyond them fails with `Limit`.
+`LiveConfig` bounds views, groups, points of a series and of a view, events, windows and what waits in a tail. The maximum window is seven days, the query language limit. In a live engine each per-buffer limit must leave room for at least one 32-bit index per slot in a wasm32 vector, including the extra folded group or incoming event. The point budget across all series can use the full `u32` range. Historical queries can also use the full range for points per series because the store bounds them before evaluation.
 
 Generated Rust and JavaScript use `subscribe_query`, which takes the text of a query and a grant.
 
@@ -47,6 +47,8 @@ A view depends only on what the ring got, and not on when the view saw it. One t
 
 A series whose kind the plan has no meaning for is skipped and counted. If there are no others, `subscribe` and `frame` fail with `TypeMismatch`. So a tenant that sends a gauge under the name of a shared counter can't take the view away from the rest.
 
+Metric group assignments and type checks follow ring membership. A silent series retains its group until ring eviction, even while its row is absent. The `folded` and `mismatched` counts and their flags include those series until then. Event counts keep the folded flag while the folded row exists. The `folded` field counts individual live events or historical batches folded in this step, with a minimum of one while the row remains visible at zero. A historical batch contributes its full event count to the row value.
+
 Taking a histogram of a coarser scale out again leaves the buckets of the others too coarse. If a finer scale is sure to fit, the next frame merges the group again from its series. With more than 80 buckets of one sign it may not fit, and only merging tells, so the next keyframe does that. Until then the quantiles have the error of the coarser scale.
 
 ### Quality
@@ -57,7 +59,7 @@ Every frame has the `DataQuality` of its values.
 | --- | --- |
 | `OVERFLOW_FOLDED` | An active overflow series is among those that count, or the view had no room for a group. |
 | `OVERFLOW_EXCLUDED` | Active overflow may have samples of the plan, but doesn't say: a label of `where` is folded, or it is of a prefix above an exact scope. It isn't counted. |
-| `CARDINALITY_SHED` | The ring lately refused samples or events at a prefix of the plan, or the view lacks a point that would count now, an event that no frame had, or, for a keyframe, one that the ring still has. Event watermarks are a coarse quality signal, not an exact per-tenant drop count. |
+| `CARDINALITY_SHED` | The ring lately refused samples or events at a prefix of the plan, or the view lacks a point that would count now, an event that no frame had, or, for a keyframe, one that the ring still has. Both kinds include drops recorded above the selected scope up to the tenant, since a child might have had no slot yet. The shared root is excluded. |
 | `LATE_OR_LAGGED` | The view was built from the ring again since the last frame, because changes were lost or memory failed. |
 | `TYPE_MISMATCH_SKIPPED` | Series were skipped for their kind. |
 
@@ -74,7 +76,7 @@ A frame is one buffer that a reader checks once, with `Frame::decode`, and then 
 | 6 | `DataQuality` bits, and a zero byte |
 | 8, 16 | Sequence number and time in Unix milliseconds, `u64` |
 | 24 | Rows, named rows, columns, removed rows, strings and bytes of text, `u32` each |
-| 48 | Mismatched, folded and excluded series, `u32` each |
+| 48 | Mismatched, folded and excluded series, `u32` each. For event rollups, the middle field counts live events or historical batches folded this step, at least one while the folded row is visible. |
 | 60 | Offsets of the numbers, IDs, removed IDs, string ends, masks and text, and the size of the frame, `u32` each |
 | 88 | Columns |
 

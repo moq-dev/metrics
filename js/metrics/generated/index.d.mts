@@ -13,7 +13,8 @@ export interface Region {
   readBytes(): Uint8Array;
   fill<T>(run: (bytes: Uint8Array) => T): T;
 }
-export type Field = Owned | null | boolean | number | bigint;
+export type NumericArray = Int8Array | Uint8Array | Int16Array | Uint16Array | Int32Array | Uint32Array | BigInt64Array | BigUint64Array | Float32Array | Float64Array;
+export type Field = Owned | null | boolean | number | bigint | NumericArray;
 export interface Option_u64 extends Owned { readonly __brand: unique symbol }
 export interface Result_Option_u64_metrics_sdk_api_SdkError extends Owned { readonly __brand: unique symbol }
 export interface Result_String_metrics_sdk_api_SdkError extends Owned { readonly __brand: unique symbol }
@@ -38,7 +39,7 @@ export interface Api {
   end(): void;
   split(value: Owned): { readonly tag: string; readonly fields: Field[] };
   duplicate<T extends Owned>(value: T): T;
-  copyOut(value: Owned): Field[] | Uint8Array;
+  copyOut(value: Owned): Field[] | NumericArray;
   copyBytes(value: Owned): Uint8Array;
   copyInto(value: Owned, bytes: Uint8Array): void;
   readonly metrics_sdk: {
@@ -148,7 +149,7 @@ export interface Api {
    * width or a `MaybeNan`. It refuses what a write could break, for which there is `copyOut`: a `&[T]`, a list of `f32` or `f64`, and
    * a list that something still borrows. The view must not escape the callback.
    */
-  withView<T>(value: Owned, run: (view: Uint8Array | Int8Array | Uint16Array | Int16Array | Uint32Array | Int32Array | BigUint64Array | BigInt64Array | Float32Array | Float64Array) => T): T;
+  withView<T>(value: Owned, run: (view: NumericArray) => T): T;
   copyText(value: Owned): string;
   /** Frees a region of `reserve`. */
   release(region: Region): void;

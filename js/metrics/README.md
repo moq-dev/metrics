@@ -38,14 +38,9 @@ the transport only after Rattle has encoded a valid v4 telemetry batch. A
 label pairs. The list shares one `runId` and `batchId`, which are checked before
 encoding.
 
-The measured `index.wasm` artifact is 88,492 bytes, or 36,255 bytes with
-`gzip -9`. On `azure-arm` aarch64 Linux with Node.js 24.22.3, decoding the
-156-byte recorded frame took 11.98 microseconds on average over 10,000 calls
-after 1,000 warm-up calls.
-
-The repository contract passed in Node.js 24.22.3 and Bun 1.4.5. A headless
-Chromium 159.0.8154.107 page also loaded the package through its browser fetch
-path and matched the canonical track and histogram answer.
+The snek v0.3.0 build of `index.wasm` is 89,036 bytes, or 36,272 bytes with
+`gzip -9c index.wasm`. If you serve the generated assets separately, deploy
+the JavaScript, JSON and WASM files together. They use web ABI v2.
 
 ## Build
 

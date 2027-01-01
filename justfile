@@ -31,16 +31,16 @@ sim seeds="":
         local destination="$out/deps/$crate"
         mkdir -p "$destination/rs"
         snek fetch "$crate"
-        snek rs emit "$crate" --out "$destination/rs"
-        rustc --edition=2024 --crate-type=lib --crate-name "$crate" "$destination/rs/lib.rs" --out-dir "$destination/rs" "${@:2}"
+        snek rs emit "$crate" --out "$destination/rs/src"
+        rustc --edition=2024 --crate-type=lib --crate-name "$crate" "$destination/rs/src/lib.rs" --out-dir "$destination/rs" "${@:2}"
     }
     build_crate metrics_core
     build_crate metrics_alert --extern "metrics_core=$out/deps/metrics_core/rs/libmetrics_core.rlib"
     build_crate metrics_wire
     build_crate metrics_block
     snek fetch metrics_store
-    snek rs emit metrics_store --out "$out/rs"
-    rustc --edition=2024 --crate-type=lib --crate-name metrics_store "$out/rs/lib.rs" --out-dir "$out/rs" \
+    snek rs emit metrics_store --out "$out/rs/src"
+    rustc --edition=2024 --crate-type=lib --crate-name metrics_store "$out/rs/src/lib.rs" --out-dir "$out/rs" \
       --extern "metrics_wire=$out/deps/metrics_wire/rs/libmetrics_wire.rlib" \
       --extern "metrics_block=$out/deps/metrics_block/rs/libmetrics_block.rlib"
     rustc --edition=2024 --test tests/sim.rs -o "$out/test" \
@@ -77,8 +77,9 @@ test-crate crate test_base mode="":
         exit 0
     fi
     snek fetch "$crate"
-    snek rs emit "$crate" --out "$out/rs"
-    rustc --edition=2024 --crate-type=lib --crate-name "$crate" "$out/rs/lib.rs" --out-dir "$out/rs"
+    # snek replaces its entire output directory. Keep rustc artifacts outside it.
+    snek rs emit "$crate" --out "$out/rs/src"
+    rustc --edition=2024 --crate-type=lib --crate-name "$crate" "$out/rs/src/lib.rs" --out-dir "$out/rs"
     # Crates whose own encoders or decoders the suite holds this one against.
     case "$crate" in
         metrics_ring) others=(metrics_otlp) ;;
@@ -92,8 +93,8 @@ test-crate crate test_base mode="":
     for dependency in "${others[@]}"; do
         dep_out="$out/deps/$dependency"
         snek fetch "$dependency"
-        snek rs emit "$dependency" --out "$dep_out/rs"
-        rustc --edition=2024 --crate-type=lib --crate-name "$dependency" "$dep_out/rs/lib.rs" --out-dir "$dep_out/rs"
+        snek rs emit "$dependency" --out "$dep_out/rs/src"
+        rustc --edition=2024 --crate-type=lib --crate-name "$dependency" "$dep_out/rs/src/lib.rs" --out-dir "$dep_out/rs"
         extra_externs+=(--extern "$dependency=$dep_out/rs/lib$dependency.rlib")
     done
     rustc --edition=2024 --test "tests/$base.rs" --extern "$crate=$out/rs/lib$crate.rlib" "${extra_externs[@]}" -o "$out/rs/test"
@@ -151,8 +152,8 @@ bench-block:
     set -euo pipefail
     out=.tmp/crates/metrics_block/bench
     snek fetch metrics_block
-    snek rs emit metrics_block --out "$out"
-    rustc --edition=2024 -C opt-level=3 -C codegen-units=1 --crate-type=lib --crate-name metrics_block "$out/lib.rs" --out-dir "$out"
+    snek rs emit metrics_block --out "$out/src"
+    rustc --edition=2024 -C opt-level=3 -C codegen-units=1 --crate-type=lib --crate-name metrics_block "$out/src/lib.rs" --out-dir "$out"
     rustc --edition=2024 -C opt-level=3 rattle/metrics_block/bench/block.rs --extern "metrics_block=$out/libmetrics_block.rlib" -o "$out/bench"
     "$out/bench"
 
@@ -162,7 +163,7 @@ bench-live:
     set -euo pipefail
     out=.tmp/crates/metrics_live/bench
     snek fetch metrics_live
-    snek rs emit metrics_live --out "$out"
-    rustc --edition=2024 -C opt-level=3 -C codegen-units=1 --crate-type=lib --crate-name metrics_live "$out/lib.rs" --out-dir "$out"
+    snek rs emit metrics_live --out "$out/src"
+    rustc --edition=2024 -C opt-level=3 -C codegen-units=1 --crate-type=lib --crate-name metrics_live "$out/src/lib.rs" --out-dir "$out"
     rustc --edition=2024 -C opt-level=3 rattle/metrics_live/bench/live.rs --extern "metrics_live=$out/libmetrics_live.rlib" -o "$out/bench"
     "$out/bench"

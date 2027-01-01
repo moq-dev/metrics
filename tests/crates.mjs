@@ -299,6 +299,11 @@ function allowanceProblems(p, text, { holdsLocks, lacksDefault, hasModules }) {
 
 function repositoryProblems(files) {
 	const found = [];
+	// The snek pin selects the MIR format and both code generators.
+	for (const [key, task] of Object.entries(toml(files.get("quest.toml")).tests)) {
+		if (key !== "prove" && key !== "published" && !key.startsWith("test-")) continue;
+		if (!task.paths?.includes("flake.lock")) found.push(`[tests.${key}] paths must include flake.lock`);
+	}
 	if (files.has("Cargo.toml")) found.push("Remove the root Cargo.toml. Rust is generated from rattle/");
 	// A shebang runs, so it is not a comment.
 	const recipes = (files.get("justfile") ?? "").replace(/^\s*#(?!!).*/gm, "");
@@ -340,7 +345,7 @@ function selfTest() {
 		for (const root of ["lib", "main"]) valid.set(`rattle/${name}/src/${root}.rt`, "#![never_panics]\n#![total]\n");
 		valid.set(`tests/${short}.rs`, 'include!("common/mod.rs");\n');
 		valid.set(`tests/${short}.mjs`, "");
-		const paths = [`rattle/${name}/**`, "rattle/metrics_open/**", `tests/${short}.rs`, `tests/${short}.mjs`, "tests/common/**"];
+		const paths = ["flake.lock", `rattle/${name}/**`, "rattle/metrics_open/**", `tests/${short}.rs`, `tests/${short}.mjs`, "tests/common/**"];
 		tasks += `[tests.test-${short}]\ntier = "gate"\ntags = ["crate"]\nrun = "just test-crate ${name} ${short} "\npaths = ${JSON.stringify(paths)}\n`;
 	}
 	valid.set("quest.toml", tasks);
@@ -363,6 +368,7 @@ function selfTest() {
 	const remove = (p) => (files) => files.delete(p);
 	const cases = [
 		[edit("quest.toml", "[tests.test-pure]", "[tests.other]"), "Missing gate task [tests.test-pure]"],
+		[edit("quest.toml", '"flake.lock",', ""), "[tests.test-pure] paths must include flake.lock"],
 		[edit("quest.toml", '"rattle/metrics_pure/**",', ""), "paths must include rattle/metrics_pure/**"],
 		[edit("quest.toml", '"rattle/metrics_open/**",', ""), "[tests.test-pure] paths must include rattle/metrics_open/**"],
 		[edit("quest.toml", '"tests/pure.rs",', ""), "paths must include tests/pure.rs"],

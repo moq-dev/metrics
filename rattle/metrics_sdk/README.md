@@ -33,7 +33,10 @@ the boundary. The core proofs do not claim those implementation layers.
 
 ## Measured browser artifact
 
-On the `azure-arm` aarch64 Linux build on 2026-12-31, `snek js --size`
+See the [SDK README](../../js/metrics/README.md) for the current WASM size.
+The measurements below predate the switch to snek v0.3.0.
+
+On the aarch64 Linux build on 2026-12-31, `snek js --size`
 produced an 88,492-byte `index.wasm`, 36,255 bytes after `gzip -9`. A Node.js
 24.22.3 run decoded the 156-byte recorded timed-group frame 10,000 times after
 1,000 warm-up calls. The mean was 11.98 microseconds per frame. This measures

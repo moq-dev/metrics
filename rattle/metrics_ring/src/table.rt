@@ -275,13 +275,21 @@ impl HotRing {
     /// `Ok` is no promise. Without memory `ingest` can still refuse, as it can if other samples of the batch take the
     /// bytes. A refusal for bytes is on the safe side: a series could still make room by giving up its own points.
     pub fn can_admit(&self, now: CollectorTime, source: &Source, batch: &Batch) -> Result<(), IngestOutcome> {
+        self.can_admit_next(now, source, batch, 0).map(|_| ())
+    }
+
+    /// Extends one source's admission check by a fresh batch. Start at zero and pass the returned charge on
+    /// to the next call. A durable caller can skip batches known only to its checkpoint without cloning them.
+    pub fn can_admit_next(&self, now: CollectorTime, source: &Source, batch: &Batch, prior_bytes: u64) -> Result<u64, IngestOutcome> {
         self.check(now, source, batch)?;
         match self.knows(source.emitter_id, batch) {
             Known::Duplicate => return Err(IngestOutcome::Duplicate),
             Known::Stale => return Err(IngestOutcome::Stale),
             Known::New => (),
         }
-        self.check_room(now, source, self.delta_heap(now, batch))
+        let bytes = prior_bytes.saturating_add(self.delta_heap(now, batch));
+        self.check_room(now, source, bytes)?;
+        Ok(bytes)
     }
 
     /// The same for several batches of one source that have to be applied together. Batches that already counted are

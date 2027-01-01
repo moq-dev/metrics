@@ -88,11 +88,9 @@ impl NativeLogStore {
     fn append_open(&mut self, name: &str, bytes: &[u8]) -> io::Result<()> {
         if self.open.as_ref().is_none_or(|(open, _)| open != name) {
             let path = self.directory.join(name);
-            let is_new = !path.exists();
             let file = OpenOptions::new().append(true).create(true).open(&path)?;
-            if is_new {
-                sync_directory(&self.directory)?;
-            }
+            // A previous create may have stopped before syncing the name.
+            sync_directory(&self.directory)?;
             self.open = Some((name.to_owned(), file));
         }
         let (_, file) = self.open.as_mut().expect("the file was just opened");
@@ -168,7 +166,7 @@ impl LogStore for NativeLogStore {
         }
         match fs::remove_file(self.directory.join(name)) {
             Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
-            _ => Ok(()),
+            _ => sync_directory(&self.directory),
         }
     }
 }

@@ -1,9 +1,10 @@
 //! Tier 3 immutable object names, a mock object backend, and bounded local cache.
 
-use metrics_block::{BlockHash, Index, Resolution};
+use metrics_block::{BlockHash, Index, Page, Resolution};
 use metrics_core::Scope;
 use metrics_core::scope::CoreError;
-use crate::codec::of_block;
+use metrics_live::order::Order;
+use crate::codec::{copy_bytes, copy_text, of_block};
 use crate::error::StoreError;
 use crate::source::tenant_of;
 
@@ -237,85 +238,149 @@ impl MockStore {
 
 #[derive(Drop)]
 struct CacheEntry {
-    key: String,
     bytes: Vec<u8>,
+    index: Option<Index>,
     charged: u64,
-    age: u64,
+    older: Option<u32>,
+    newer: Option<u32>,
 }
 
-/// Bounded LRU cache. Admission charges raw bytes and the decoded footer/index
-/// before the entry becomes visible.
+/// The skip list owns stable arena slots. A second, intrusive order connects slots from least to most recent.
+/// An empty slot reserves a name before eviction, so allocation refusal cannot displace a useful block.
 #[derive(Drop)]
 pub struct BlockCache {
     budget: u64,
     used: u64,
-    clock: u64,
-    entries: Vec<CacheEntry>,
+    entries: Order<String, Option<CacheEntry>>,
+    oldest: Option<u32>,
+    newest: Option<u32>,
+    ghost bounded: { used ≤ budget },
 }
 
 impl BlockCache {
-    pub fn new(budget: u64) -> Result<BlockCache, StoreError> {
+    pub fn new(budget: u64) -> Result<BlockCache, StoreError> { Self::seeded(budget, 0) }
+
+    pub fn seeded(budget: u64, seed: u64) -> Result<BlockCache, StoreError> {
         if budget == 0 { return Err(StoreError::Invalid); }
-        Ok(BlockCache { budget, used: 0, clock: 0, entries: Vec::new() })
+        Ok(BlockCache { budget, used: 0, entries: Order::new(seed), oldest: None, newest: None })
     }
 
-    fn evict(&mut self) {
-        for _ in 0..self.entries.len() {
-            if self.used <= self.budget || self.entries.is_empty() { break; }
-            let mut oldest = 0usize;
-            let mut age = self.entries[0].age;
-            for (at, entry) in self.entries.iter().enumerate() {
-                if entry.age < age { oldest = at; age = entry.age; }
-            }
-            if oldest >= self.entries.len() { break; }
-            let entry = self.entries.remove(oldest);
-            self.used = self.used.saturating_sub(entry.charged);
+    fn place(&self, key: &str) -> Option<u32> { self.entries.find_by(|name| name.as_str().cmp(key)) }
+    fn entry(&self, at: u32) -> Option<&CacheEntry> { self.entries.at(at)?.1.as_ref() }
+    fn entry_mut(&mut self, at: u32) -> Option<&mut CacheEntry>
+        ensures { (self.new.budget ≡ self.old.budget) × (self.new.used ≡ self.old.used) }
+    { self.entries.value_mut(at)?.as_mut() }
+
+    fn unlink(&mut self, at: u32)
+        ensures { (self.new.budget ≡ self.old.budget) × (self.new.used ≡ self.old.used) }
+    {
+        let Some(entry) = self.entry(at) else { return; };
+        let (older, newer) = (entry.older, entry.newer);
+        match older {
+            None => self.oldest = newer,
+            Some(id) => if let Some(other) = self.entry_mut(id) { other.newer = newer; },
         }
+        match newer {
+            None => self.newest = older,
+            Some(id) => if let Some(other) = self.entry_mut(id) { other.older = older; },
+        }
+    }
+
+    fn link(&mut self, at: u32)
+        ensures { (self.new.budget ≡ self.old.budget) × (self.new.used ≡ self.old.used) }
+    {
+        let older = self.newest;
+        if let Some(entry) = self.entry_mut(at) { entry.older = older; entry.newer = None; }
+        match older {
+            None => self.oldest = Some(at),
+            Some(id) => if let Some(other) = self.entry_mut(id) { other.newer = Some(at); },
+        }
+        self.newest = Some(at);
+    }
+
+    fn touch(&mut self, at: u32)
+        ensures { (self.new.budget ≡ self.old.budget) × (self.new.used ≡ self.old.used) }
+    {
+        if self.newest != Some(at) { self.unlink(at); self.link(at); }
+    }
+
+    fn evict(&mut self, room: u64) -> Result<(), StoreError>
+        ensures { self.new.budget ≡ self.old.budget }
+    {
+        for _ in 0..self.entries.len() {
+            if self.used <= room { break; }
+            let oldest = self.oldest.ok_or(StoreError::Invalid)?;
+            self.unlink(oldest);
+            let (_, entry) = self.entries.remove_at(oldest).ok_or(StoreError::Invalid)?;
+            self.used = self.used.checked_sub(entry.ok_or(StoreError::Invalid)?.charged).ok_or(StoreError::Invalid)?;
+        }
+        Ok(())
+    }
+
+    fn admit(&mut self, key: &str, bytes: &[u8], decoded: u64, index: Option<Index>) -> Result<bool, StoreError>
+        ensures { (self.new.budget ≡ self.old.budget) × (self.new.used ≤ self.old.budget) }
+    {
+        let charged = (bytes.len() as u64).checked_add(decoded).ok_or(StoreError::Limit)?;
+        if charged == 0 || charged > self.budget { return Ok(false); }
+        let bytes = copy_bytes(bytes)?;
+        let at = match self.place(key) {
+            Some(at) => {
+                self.unlink(at);
+                let old = self.entries.value_mut(at).ok_or(StoreError::Invalid)?.take().ok_or(StoreError::Invalid)?;
+                self.used = self.used.checked_sub(old.charged).ok_or(StoreError::Invalid)?;
+                at
+            }
+            None => {
+                if !self.entries.insert(copy_text(key)?, None) { return Err(StoreError::Allocation); }
+                self.place(key).ok_or(StoreError::Invalid)?
+            }
+        };
+        self.evict(self.budget.saturating_sub(charged))?;
+        let used = self.used.checked_add(charged).ok_or(StoreError::Limit)?;
+        if used > self.budget { return Err(StoreError::Invalid); }
+        *self.entries.value_mut(at).ok_or(StoreError::Invalid)? = Some(CacheEntry { bytes, index, charged, older: None, newer: None });
+        self.link(at);
+        self.used = used;
+        Ok(true)
     }
 
     pub fn insert(&mut self, key: &str, bytes: &[u8], decoded_index_bytes: u64) -> Result<bool, StoreError> {
-        let charged = (bytes.len() as u64).checked_add(decoded_index_bytes).ok_or(StoreError::Limit)?;
-        if charged > self.budget { return Ok(false); }
-        let mut owned_key = String::new();
-        owned_key.try_push_str(key).map_err(|_| StoreError::Allocation)?;
-        let mut owned_bytes = Vec::new();
-        owned_bytes.try_extend_from_copies(bytes).map_err(|_| StoreError::Allocation)?;
-        let mut at = 0usize;
-        for index in 0..self.entries.len() {
-            at = index;
-            if self.entries.get(at).map(|entry| entry.key.as_str()) == Some(key) {
-                let old = self.entries.remove(at);
-                self.used = self.used.saturating_sub(old.charged);
-                break;
-            }
-        }
-        self.clock = self.clock.saturating_add(1);
-        self.entries.try_push(CacheEntry { key: owned_key, bytes: owned_bytes, charged, age: self.clock }).map_err(|_| StoreError::Allocation)?;
-        self.used = self.used.saturating_add(charged);
-        self.evict();
-        Ok(self.entries.iter().any(|entry| entry.key == key))
+        self.admit(key, bytes, decoded_index_bytes, None)
     }
 
-    /// Admits a whole block. Its footer is decoded first, so a malformed block never takes room, and the entry is charged
-    /// for the index that a reader decodes from it.
+    /// Decode once, before any eviction. Malformed blocks never take room.
     pub fn insert_block(&mut self, key: &str, block: &[u8]) -> Result<bool, StoreError> {
         let index = Index::open(block, block.len() as u64).map_err(of_block)?;
-        self.insert(key, block, index.decoded_heap_bytes())
+        self.admit(key, block, index.decoded_heap_bytes(), Some(index))
+    }
+
+    /// Only whole blocks have directories. A borrowed hit needs no allocation, even for the key.
+    pub(crate) fn block(&mut self, key: &str) -> Option<(&[u8], &Index)> {
+        let at = self.place(key)?;
+        self.touch(at);
+        let entry = self.entry(at)?;
+        Some((&entry.bytes, entry.index.as_ref()?))
+    }
+
+    pub fn has_block(&self, key: &str) -> bool {
+        self.place(key).and_then(|at| self.entry(at)).map_or(false, |entry| entry.index.is_some())
+    }
+
+    pub fn page(&mut self, key: &str, at: usize) -> Option<Page> { self.block(key)?.1.page(at) }
+
+    /// The bytes of one page, checked against the cached directory.
+    pub fn stored(&mut self, key: &str, at: usize) -> Result<&[u8], StoreError> {
+        let (bytes, index) = self.block(key).ok_or(StoreError::NotFound)?;
+        index.stored(at, bytes).map_err(of_block)
     }
 
     pub fn get(&mut self, key: &str) -> Result<Vec<u8>, StoreError> {
-        let mut found = None;
-        for (at, entry) in self.entries.iter().enumerate() { if entry.key == key { found = Some(at); break; } }
-        let Some(at) = found else { return Err(StoreError::NotFound); };
-        self.clock = self.clock.saturating_add(1);
-        let entry = self.entries.get_mut(at).ok_or(StoreError::NotFound)?;
-        entry.age = self.clock;
-        let mut bytes = Vec::new();
-        bytes.try_extend_from_copies(&entry.bytes).map_err(|_| StoreError::Allocation)?;
+        let at = self.place(key).ok_or(StoreError::NotFound)?;
+        let bytes = copy_bytes(&self.entry(at).ok_or(StoreError::NotFound)?.bytes)?;
+        self.touch(at);
         Ok(bytes)
     }
 
     pub fn used_bytes(&self) -> u64 { self.used }
-    pub fn len(&self) -> usize { self.entries.len() }
+    pub fn len(&self) -> usize { self.entries.len() as usize }
 }
-

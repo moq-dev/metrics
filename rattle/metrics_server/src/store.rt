@@ -23,7 +23,7 @@ use metrics_server_core::config::{ConfigError, ServerConfig};
 use metrics_server_core::engine::{Engine, Gate, Refusal};
 use metrics_server_core::http::{self, Request};
 use metrics_server_core::question::{Asked, Question};
-use metrics_store::{BlockCache, Envelope, FlushFile, RangeFrame, StoreError, StreamId};
+use metrics_store::{BlockCache, CompactConfig, Compactor, Envelope, FlushFile, RangeFrame, StoreError, StreamId};
 use metrics_block::Index;
 use crate::disk::{Log, Objects, STAGING, join, number, numbered};
 use crate::fault::{Fault, disk, query, store};
@@ -102,14 +102,14 @@ impl Store {
     #[unconfined]
     pub fn open(config: &ServerConfig, data: &Directory, (key0, key1): (u64, u64), now: Reading) -> Result<Store, StartError> {
         let engine = Engine::new(config, key0, key1, now).map_err(StartError::Config)?;
-        let store = Store::empty(engine, config.cache_bytes, data).map_err(StartError::Fault)?;
+        let store = Store::empty(engine, config.cache_bytes, key1, data).map_err(StartError::Fault)?;
         store.recover().map_err(StartError::Fault)?;
         Ok(store)
     }
 
     #[partial]
     #[unconfined]
-    fn empty(engine: Engine, cache_bytes: u64, data: &Directory) -> Result<Store, Fault> {
+    fn empty(engine: Engine, cache_bytes: u64, seed: u64, data: &Directory) -> Result<Store, Fault> {
         data.make_child("log").map_err(disk)?;
         data.make_child("blocks").map_err(disk)?;
         let log = Log::open(data.child("log").map_err(disk)?).map_err(disk)?;
@@ -117,7 +117,7 @@ impl Store {
         let held = Held {
             engine, log, segments: Vec::new(), flushes: Vec::new(), is_filed: false, published: 0, is_open: false, is_torn: false, error: String::new(),
         };
-        Ok(Store { held: RwLock::new(held), cache: Mutex::with_level(BlockCache::new(cache_bytes).map_err(store)?), objects })
+        Ok(Store { held: RwLock::new(held), cache: Mutex::with_level(BlockCache::seeded(cache_bytes, seed).map_err(store)?), objects })
     }
 
     #[partial]
@@ -254,29 +254,22 @@ impl Store {
     pub fn gather(&self, id: StreamId) -> Result<(RangeFrame, SeededState), Fault> {
         loop {
             let mut held = self.hold();
-            let wanted = held.wants(id);
+            let wanted = held.wants(self, id);
             drop(held);
             let key = match wanted? { Wants::Block(key) => key, Wants::Plan => continue, Wants::Nothing => break };
-            let block = self.block(key.as_str())?;
+            let block = self.fetch(key.as_str())?;
             let mut held = self.hold();
             let result = held.engine.store_mut().add_block(id, block.as_slice());
             drop(held);
             result.map_err(query)?;
         }
-        let mut open: Option<(String, Vec<u8>, Index)> = None;
+        let mut open = None;
         loop {
             let held = self.look();
             let wanted = held.wants_page(id);
             drop(held);
             let Some((key, page)) = wanted? else { break; };
-            let is_open = match &open { Some((opened, ..)) => opened.as_str() == key.as_str(), None => false };
-            if !is_open {
-                let block = self.block(key.as_str())?;
-                let index = open_index(block.as_slice())?;
-                open = Some((key, block, index));
-            }
-            let Some((_, block, index)) = &open else { return Err(Fault::Store(StoreError::Invalid)); };
-            let raw = raw_page(index, page, block.as_slice())?;
+            let raw = self.page(key.as_str(), page, &mut open)?;
             let mut held = self.hold();
             let result = held.engine.store_mut().supply_page(id, raw.as_slice());
             drop(held);
@@ -288,18 +281,61 @@ impl Store {
         Ok((frame.map_err(query)?, seeds))
     }
 
-    /// A stored block, whose hash is checked unless it is in the cache.
+    /// A miss. Never hold the cache while reading from disk.
     #[partial]
     #[unconfined]
-    pub fn block(&self, key: &str) -> Result<Vec<u8>, Fault> {
-        let mut cache = self.cache.lock();
-        let cached = cache.get(key);
-        cache.unlock();
-        if let Ok(block) = cached { return Ok(block); }
+    fn fetch(&self, key: &str) -> Result<Vec<u8>, Fault> {
         let block = self.objects.get(key).map_err(disk)?;
         metrics_store::check_block(key, block.as_slice()).map_err(store)?;
         self.remember(key, block.as_slice());
         Ok(block)
+    }
+
+    /// Only the compressed page leaves the cache. Decompression never holds up another hit.
+    #[partial]
+    #[unconfined]
+    pub fn page(&self, key: &str, page: usize, open: &mut Option<Open>) -> Result<Vec<u8>, Fault> {
+        if !matches!(open, Some(block) if block.key.as_str() == key) {
+            *open = None;
+            let mut cache = self.cache.lock();
+            let cached = cached_page(&mut cache, key, page);
+            cache.unlock();
+            if let Some((bytes, raw_len)) = cached? { return zstd::decompress(bytes.as_slice(), raw_len); }
+            let bytes = self.fetch(key)?;
+            let index = open_index(bytes.as_slice())?;
+            *open = Some(Open { key: join(&[key]).map_err(disk)?, bytes, index });
+        }
+        let Some(block) = open else { return Err(Fault::Store(StoreError::Invalid)); };
+        let raw = raw_page(&block.index, page, block.bytes.as_slice())?;
+        if page.saturating_add(1) >= block.index.page_count() { *open = None; }
+        Ok(raw)
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn directory(&self, prefix: &str, key: &str, config: CompactConfig) -> Result<Option<Compactor>, Fault> {
+        let mut cache = self.cache.lock();
+        let result = Compactor::of_cached_directory(prefix, key, &mut cache, config);
+        cache.unlock();
+        match result {
+            Err(StoreError::NotFound) => {
+                let block = self.fetch(key)?;
+                Compactor::of_directory(prefix, &open_index(block.as_slice())?, config).map_err(store)
+            }
+            other => other.map_err(store),
+        }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn add_to(&self, compactor: &mut Compactor, key: &str) -> Result<(), Fault> {
+        let mut cache = self.cache.lock();
+        let result = compactor.add_cached(key, &mut cache);
+        cache.unlock();
+        match result {
+            Err(StoreError::NotFound) => compactor.add(key, self.fetch(key)?.as_slice()).map_err(store),
+            other => other.map_err(store),
+        }
     }
 
     /// Keeps a block for readers. Without memory for it, they get it from disk.
@@ -333,6 +369,20 @@ impl Store {
         held.error = said;
         drop(held);
     }
+}
+
+/// Keep an uncached block across consecutive page reads, even if it is too large to fit.
+#[derive(Drop)]
+pub struct Open { key: String, bytes: Vec<u8>, index: Index }
+
+#[total]
+fn cached_page(cache: &mut BlockCache, key: &str, page: usize) -> Result<Option<(Vec<u8>, usize)>, Fault> {
+    if !cache.has_block(key) { return Ok(None); }
+    let raw_len = cache.page(key, page).ok_or(Fault::Store(StoreError::Corrupt))?.raw_len;
+    let mut bytes = Vec::new();
+    let stored = cache.stored(key, page).map_err(Fault::Store)?;
+    bytes.try_extend_from_copies(stored).map_err(|_| Fault::Store(StoreError::Allocation))?;
+    Ok(Some((bytes, raw_len as usize)))
 }
 
 /// What a reader needs before it can say which pages it reads.
@@ -667,8 +717,20 @@ impl Held {
         self.engine.store_mut().offered(id).map_err(query)
     }
 
-    fn wants(&mut self, id: StreamId) -> Result<Wants, Fault> {
-        if let Some(key) = self.engine.store().wants_block(id) { return Ok(Wants::Block(join(&[key]).map_err(disk)?)); }
+    #[partial]
+    #[unconfined]
+    fn wants(&mut self, store_of: &Store, id: StreamId) -> Result<Wants, Fault> {
+        if let Some(key) = self.engine.store().wants_block(id) {
+            let mut cache = store_of.cache.lock();
+            if cache.has_block(key) {
+                let result = self.engine.store_mut().add_cached(id, &mut cache);
+                cache.unlock();
+                result.map_err(query)?;
+                return Ok(Wants::Plan);
+            }
+            cache.unlock();
+            return Ok(Wants::Block(join(&[key]).map_err(disk)?));
+        }
         // From then on it holds the blocks that it needs.
         Ok(if self.engine.store_mut().plan_reads(id).map_err(query)? { Wants::Nothing } else { Wants::Plan })
     }

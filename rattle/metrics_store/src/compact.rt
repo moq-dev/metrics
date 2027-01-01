@@ -7,6 +7,7 @@ use metrics_compact::retain::{Policy, Retention, prune};
 use metrics_compact::set::BlockSet;
 use metrics_core::Scope;
 use crate::codec::{copy_bytes, copy_text, of_block};
+use crate::cold::BlockCache;
 use crate::error::StoreError;
 use crate::press::{Press, SealedBlock};
 use crate::source::tenant_of;
@@ -67,6 +68,12 @@ impl Compactor {
         Ok(Some(Compactor::new(Some(tenant), config)?))
     }
 
+    /// Find the tenant without copying a cached block or decoding its directory again.
+    pub fn of_cached_directory(prefix: &str, key: &str, cache: &mut BlockCache, config: CompactConfig) -> Result<Option<Compactor>, StoreError> {
+        let (_, index) = cache.block(key).ok_or(StoreError::NotFound)?;
+        Compactor::of_directory(prefix, index, config)
+    }
+
     /// Without a tenant this is of the blocks that no tenant has.
     pub fn new(tenant: Option<&str>, config: CompactConfig) -> Result<Compactor, StoreError> {
         let retention = Retention::new(config.hot_ms, config.raw_ms, config.minute_ms, config.hour_ms).map_err(|_| StoreError::Invalid)?;
@@ -83,11 +90,21 @@ impl Compactor {
 
     /// Adds a stored block. All blocks of the tenant have to be here before anything is planned.
     pub fn add(&mut self, key: &str, block: &[u8]) -> Result<(), StoreError> {
+        self.add_bytes(key, block, false)
+    }
+
+    /// The cache has already decoded this exact footer. The compaction catalog keeps its compact wire copy.
+    pub fn add_cached(&mut self, key: &str, cache: &mut BlockCache) -> Result<(), StoreError> {
+        let (bytes, _) = cache.block(key).ok_or(StoreError::NotFound)?;
+        self.add_bytes(key, bytes, true)
+    }
+
+    fn add_bytes(&mut self, key: &str, block: &[u8], decoded: bool) -> Result<(), StoreError> {
         let hash = metrics_block::block::verify(block).map_err(of_block)?;
         let footer = (Trailer::read(block).map_err(of_block)?.footer_len as usize).saturating_add(TRAILER_BYTES);
         let footer = copy_bytes(block.get(block.len().saturating_sub(footer)..).ok_or(StoreError::Corrupt)?)?;
         let listed = Listed { key: copy_text(key)?, hash, bytes: block.len() as u64, footer };
-        listed.index()?;
+        if !decoded { listed.index()?; }
         self.listed.try_push(listed).map_err(|_| StoreError::Allocation)
     }
 

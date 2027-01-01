@@ -17,7 +17,7 @@
 | `Unauthorized` | A scope is outside of the grant, or a name is reserved for another role. This is looked at first, for every sample and event. | Free | Refuses it |
 | `ClockJump` | The collector's time went ahead by more than `max_clock_jump_ms`. | Free | Checks its clock, and calls `advance_clock` |
 
-`can_admit` tells a caller that logs a batch first what is already known to refuse it, and changes nothing. It is no promise, since the heap can still refuse. `can_admit_all` does so for several batches at once.
+`can_admit` tells a caller that logs a batch first what is already known to refuse it, and changes nothing. It is no promise, since the heap can still refuse. `can_admit_all` does so for several batches at once. A store with its own checkpoint uses `can_admit_next` to accumulate the charge of just the fresh batches, starting at zero.
 
 A limit on cardinality is no reason to send a batch again, so what is over it is dropped, counted and committed. So is a histogram that is larger than the whole budget. A Delta sample that only lacks bytes refuses its batch.
 

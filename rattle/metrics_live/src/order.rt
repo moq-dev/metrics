@@ -2,6 +2,7 @@
 //! when something is taken out of them, and nothing says yet that going along them can't.
 
 use std::cmp::Ordering;
+use std::marker::Unconditional;
 use crate::arena::Arena;
 
 const NONE: u32 = u32::MAX;
@@ -40,6 +41,9 @@ impl<K, V> Order<K, V> {
 
     pub fn at(&self, place: u32) -> Option<(&K, &V)> { let node = self.nodes.get(place)?; Some((&node.key, &node.value)) }
 
+    /// Places stay stable until removal. Keys must remain immutable so a change cannot disturb the order.
+    pub fn value_mut(&mut self, place: u32) -> Option<&mut V> { Some(&mut self.nodes.get_mut(place)?.value) }
+
     fn known(&self, place: u32) -> Option<u32> { if place == NONE { None } else { Some(place) } }
 
     /// The next node on a level, after one or from the start.
@@ -68,7 +72,7 @@ impl<K, V> Order<K, V> {
 
 impl<K: Ord, V> Order<K, V> {
     /// On each level, the last node whose key is less.
-    fn path(&self, key: &K) -> [u32; HEIGHT] {
+    fn path_by<F: Fn(&K) -> Ordering + Unconditional + Drop>(&self, compare: F) -> [u32; HEIGHT] {
         let mut path = [NONE; HEIGHT];
         let mut at = NONE;
         for down in 0..HEIGHT {
@@ -76,12 +80,21 @@ impl<K: Ord, V> Order<K, V> {
             for _ in 0..self.nodes.len() {
                 let next = self.next(at, level);
                 let Some(node) = self.nodes.get(next) else { break; };
-                if node.key.cmp(key) != Ordering::Less { break; }
+                if compare(&node.key) != Ordering::Less { break; }
                 at = next;
             }
             if let Some(place) = path.get_mut(level) { *place = at; }
         }
         path
+    }
+
+    fn path(&self, key: &K) -> [u32; HEIGHT] { self.path_by(|item| item.cmp(key)) }
+
+    /// Search without allocating an owned key. The comparator must agree with the order on K.
+    pub fn find_by<F: Fn(&K) -> Ordering + Unconditional + Copy + Drop>(&self, compare: F) -> Option<u32> {
+        let path = self.path_by(compare);
+        let place = self.next(path.first().copied().unwrap_or(NONE), 0);
+        if compare(&self.nodes.get(place)?.key) == Ordering::Equal { Some(place) } else { None }
     }
 
     fn found(&self, path: &[u32; HEIGHT], key: &K) -> Option<u32> {
@@ -117,6 +130,15 @@ impl<K: Ord, V> Order<K, V> {
     pub fn remove(&mut self, key: &K) -> Option<(K, V)> where K: Drop, V: Drop {
         let path = self.path(key);
         let place = self.found(&path, key)?;
+        self.unlink(place, path)
+    }
+
+    pub fn remove_at(&mut self, place: u32) -> Option<(K, V)> where K: Drop, V: Drop {
+        let path = self.path(&self.nodes.get(place)?.key);
+        self.unlink(place, path)
+    }
+
+    fn unlink(&mut self, place: u32, path: [u32; HEIGHT]) -> Option<(K, V)> where K: Drop, V: Drop {
         let Node { key, value, next, previous } = self.nodes.remove(place)?;
         for level in 0..HEIGHT {
             let before = path.get(level).copied().unwrap_or(NONE);

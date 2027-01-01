@@ -28,7 +28,7 @@ Decided 2026-12-31 (orchestrator, `/quest-import`):
   - Return typed page descriptors (`PageSpan { offset, stored_len, raw_len, hash }`) from `Engine::wants_page*` (`reader.rt:301-305`, `engine.rt:574-576`) and `Compactor::wants` (`compact.rt:111-115`), plus a batch/contiguous-span query or iterator so hosts can coalesce adjacent wanted pages into bounded multi-page ranged GETs (and choose a whole-object GET when most/all of a block is wanted) without re-fetching or re-opening footers.
   - **Symmetric `max_footer_bytes` cap:** Define one shared `max_footer_bytes` cap (either a crate-level constant or a shared field/default reused by both `StoreConfig` and `CompactConfig`, bounded consistently with `CompactConfig::max_bytes`) and enforce it on **both** readers (before issuing any second tail fetch, rejecting hostile `footer_len` up to `u32::MAX`) and writers (splitting flushes and splitting or skipping an oversized merge in compaction without stalling subsequent rollups/retention deletes) so the store never seals a block its own readers refuse to open or wedges a tenant's compaction loop.
   - Raise `StoreConfig`/`CompactConfig` default `page_items` (`engine.rt:68`, `compact.rt:33`; currently 64 samples per `build.rt:388`) to a benchmark-grounded value alongside `MB04` so per-page SHA-256 hashes do not bloat footers or create excessive tiny pages.
-  - Extend `BlockCache` (`cold.rt:257-314`, building on `/quest/m2/store-durability-and-cache-hardening.md`) to cache decoded footers/indexes and/or individual verified pages under the same strict memory budget.
+  - Extend `BlockCache` to cache standalone decoded footers and/or individual verified pages under the same strict memory budget.
 
 - **3. Add minimal in-memory/LocalFs ranged-read test seam and coalescing in `rattle/metrics_store/native_ffi`:**
   - Add bounded byte-range and suffix-range methods to `ObjectStore` (`native_ffi/object_store.rs:34-43`), `MockStore`, and `LocalFs` (`object_store.rs:169-179`, minimal `Seek`/bounded read with defined short-file and past-EOF handling) returning `RangeResponse { bytes, total_len }`, without investing in throwaway `HttpObjectStore` HTTP `206`/`416`/`Content-Range` parsing (which `m3/store-linux-logged-fs.md` deletes and `m3/server-tier3-s3.md` implements in Rattle).
@@ -47,7 +47,7 @@ Decided 2026-12-31 (orchestrator, `/quest-import`):
 
 ## Required
 
-- [Fix metrics_store full-ring query drafts, wire Index::select postings, and fix quality/FFI bugs](/quest/m2/store-query-hotpath-and-correctness.md) - settles `metrics_store`'s reader and query paths (and transitively `m2/store-durability-and-cache-hardening.md`) before upgrading blocks to `MB04` ranged reads
+- [Fix metrics_store full-ring query drafts, wire Index::select postings, and fix quality/FFI bugs](/quest/m2/store-query-hotpath-and-correctness.md) - settles `metrics_store`'s reader and query paths before upgrading blocks to `MB04` ranged reads
 
 ## Related
 

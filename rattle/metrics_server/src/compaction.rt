@@ -1,10 +1,9 @@
 //! Merges the blocks of each tenant, rolls them up, and deletes what was replaced or is too old.
 
-use metrics_block::Index;
 use metrics_store::{CompactConfig, Compactor, StoreError};
 use crate::disk::join;
 use crate::fault::{Fault, disk, store};
-use crate::store::{Store, open_index, raw_page};
+use crate::store::{Open, Store};
 use crate::net::Rest;
 use crate::sys::NOT_FOUND;
 use crate::zstd;
@@ -12,10 +11,6 @@ use crate::zstd;
 /// What is known of a tenant's blocks from one round to the next, so that each is read once.
 #[derive(Drop)]
 struct Known { directory: String, compactor: Compactor }
-
-/// A block that a step reads, and its footer.
-#[derive(Drop)]
-struct Open { block: Vec<u8>, index: Index }
 
 /// What rounds of compaction keep between them.
 #[derive(Drop)]
@@ -54,8 +49,7 @@ impl Compaction {
         for key in &keys {
             if compactor.has(key.as_str()) { continue; }
             if rest.sleep(0) { return Ok(None); }
-            let block = store_of.block(key.as_str())?;
-            compactor.add(key.as_str(), block.as_slice()).map_err(store)?;
+            store_of.add_to(&mut compactor, key.as_str())?;
         }
         let made = make(store_of, rest, &mut compactor);
         // On a full disk nothing can be made, and this is what makes room.
@@ -71,9 +65,7 @@ impl Compaction {
     fn first(&self, store_of: &Store, prefix: &str, keys: &[String]) -> Result<Option<Compactor>, Fault> {
         if metrics_store::partition(None).map_err(store)?.as_str() == prefix { return Ok(Some(Compactor::new(None, self.config).map_err(store)?)); }
         for key in keys {
-            let block = store_of.block(key.as_str())?;
-            let index = open_index(block.as_slice())?;
-            if let Some(compactor) = Compactor::of_directory(prefix, &index, self.config).map_err(store)? { return Ok(Some(compactor)); }
+            if let Some(compactor) = store_of.directory(prefix, key.as_str(), self.config)? { return Ok(Some(compactor)); }
         }
         Ok(None)
     }
@@ -96,20 +88,13 @@ fn make(store_of: &Store, rest: &mut Rest, compactor: &mut Compactor) -> Result<
 #[partial]
 #[unconfined]
 fn step(store_of: &Store, rest: &mut Rest, compactor: &mut Compactor) -> Result<bool, Fault> {
-    // The pages of all blocks are wanted by turns, so each block stays open from its first page to its last.
+    // The pages of all blocks are wanted by turns. Keep each miss open from its first page to its last.
     let mut open: Vec<Option<Open>> = Vec::new();
     for _ in 0..compactor.len() { open.try_push(None).map_err(|_| Fault::Store(StoreError::Allocation))?; }
     while let Some((at, page)) = compactor.wants() {
         if rest.sleep(0) { return Ok(false); }
         let place = open.get_mut(at).ok_or(Fault::Store(StoreError::Invalid))?;
-        if place.is_none() {
-            let block = store_of.block(compactor.key(at).ok_or(Fault::Store(StoreError::Invalid))?)?;
-            let index = open_index(block.as_slice())?;
-            *place = Some(Open { block, index });
-        }
-        let Some(Open { block, index }) = place else { return Err(Fault::Store(StoreError::Invalid)); };
-        let raw = raw_page(index, page, block.as_slice())?;
-        if page.saturating_add(1) >= index.page_count() { *place = None; }
+        let raw = store_of.page(compactor.key(at).ok_or(Fault::Store(StoreError::Invalid))?, page, place)?;
         compactor.read(raw.as_slice()).map_err(store)?;
     }
     drop(open);

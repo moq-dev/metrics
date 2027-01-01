@@ -1622,9 +1622,7 @@ fn a_killed_process_loses_no_acknowledged_batch() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// The window charges a Delta histogram for its buckets. History has to come through even if no more of them fit.
-#[test]
-fn history_needs_no_room_in_the_window() {
+fn histogram_batch(batch: u64, from_ms: u64, samples: u64) -> Vec<u8> {
     let real = |value: f64| wire::Finite::new(value).unwrap();
     let wide = || {
         let mut histogram = wire::ExpHistogram::new(
@@ -1639,14 +1637,14 @@ fn history_needs_no_room_in_the_window() {
         wire::SampleValue::Histogram(histogram)
     };
     let kind = wire::SeriesKind::DeltaHistogram { window_ms: 1000 };
-    let batch = |batch: u64, from_ms: u64, samples: u64| {
-        let mut frame = Frame::new(1, batch);
-        for at in 0..samples {
-            frame = frame.sample(from_ms + at, "a", "latency", &[], kind, None, wide());
-        }
-        frame.encode()
-    };
-    let world = World::default();
+    let mut frame = Frame::new(1, batch);
+    for at in 0..samples {
+        frame = frame.sample(from_ms + at, "a", "latency", &[], kind, None, wide());
+    }
+    frame.encode()
+}
+
+fn tight_ring() -> StoreConfig {
     let mut config = small(LOGGED);
     // The least that a window of this shape takes, and a few histograms.
     config.max_ring_bytes = (0..64)
@@ -1659,15 +1657,25 @@ fn history_needs_no_room_in_the_window() {
             Engine::new(config, 1, 2, NOW).is_ok()
         })
         .unwrap();
+    config
+}
+
+/// The window charges a Delta histogram for its buckets. History has to come through even if no more of them fit.
+#[test]
+fn history_needs_no_room_in_the_window() {
+    let world = World::default();
+    let config = tight_ring();
     let mut driver = world.open(config, NOW).unwrap();
     let source = system(1);
     let mut last = 0;
-    while driver.append(NOW, &source, &batch(last + 1, NOW, 50)) == AppendOutcome::Committed {
+    while driver.append(NOW, &source, &histogram_batch(last + 1, NOW, 50))
+        == AppendOutcome::Committed
+    {
         last += 1;
         assert!(last < 100, "the window never fills up");
     }
     let live = last * 50;
-    let old = batch(1000, LONG_AGO, 500);
+    let old = histogram_batch(1000, LONG_AGO, 500);
     commit(&mut driver, NOW, &source, &old);
     driver.flush(NOW).unwrap();
     let stored = world.stored();
@@ -2058,4 +2066,353 @@ fn native_local_object_store_publishes_atomically_and_deletes_only_its_prefix() 
     assert_eq!(store.delete_prefix("tenant/a").unwrap(), 1);
     assert!(store.get("tenant/a/raw/block").is_err());
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_restart_only_charges_the_fresh_part_of_an_envelope() {
+    // A batch stored by a larger ring cannot fit in the smaller ring after a restart.
+    let world = World::default();
+    let mut driver = world.open(small(LOGGED), NOW).unwrap();
+    let source = system(1);
+    let duplicate = histogram_batch(1, NOW - 500, 500);
+    let fresh = Frame::new(1, 2).delta(NOW, "a", "hits", 7).encode();
+    commit(&mut driver, NOW, &source, &duplicate);
+    driver.flush(NOW).unwrap();
+    drop(driver);
+    let config = tight_ring();
+    let mut empty = World::default().open(config, NOW).unwrap();
+    assert_eq!(
+        empty.append(NOW, &source, &duplicate),
+        AppendOutcome::Refused(StoreError::Backpressure)
+    );
+    let mut driver = world.open(config, NOW).unwrap();
+    let frames = [duplicate.as_slice(), fresh.as_slice()];
+    assert_eq!(
+        driver.append_all(NOW, &source, &frames, None),
+        AppendOutcome::Committed
+    );
+    assert_eq!(
+        driver.append_all(NOW, &source, &frames, None),
+        AppendOutcome::Duplicate
+    );
+    driver.flush(NOW).unwrap();
+    let stored = world.stored();
+    assert_eq!(stored.total("hits"), 7);
+    assert_eq!(stored.total("latency"), 500 * 150);
+}
+
+#[test]
+fn rotating_runs_cannot_revive_a_retry_in_the_same_envelope() {
+    for replay in [false, true] {
+        let world = World::default();
+        let mut driver = world.open(small(LOGGED), NOW).unwrap();
+        let source = system(1);
+        let frame = |run| Frame::new(run, 1).delta(NOW, "a", "hits", 1).encode();
+        let first = frame(1);
+        commit(&mut driver, NOW, &source, &first);
+        commit(&mut driver, NOW, &source, &frame(2));
+        driver.flush(NOW).unwrap();
+        drop(driver);
+        let mut driver = world.open(small(LOGGED), NOW).unwrap();
+        assert_eq!(
+            driver.append_all(NOW, &source, &[&frame(3), &first], None),
+            AppendOutcome::Committed
+        );
+        if replay {
+            drop(driver);
+            driver = world.open(small(LOGGED), NOW).unwrap();
+        }
+        driver.flush(NOW).unwrap();
+        assert_eq!(world.stored().total("hits"), 3, "replay={replay}");
+    }
+}
+
+#[test]
+fn a_mark_at_the_flush_clock_counts_even_after_restart() {
+    let world = World::default();
+    let mut config = small(LOGGED);
+    config.max_series_per_scope = 1;
+    let mut driver = world.open(config, NOW).unwrap();
+    let later = NOW + HOUR;
+    driver.advance_clock(later);
+    commit(
+        &mut driver,
+        later,
+        &system(1),
+        &Frame::new(1, 1).delta(later, "a", "x", 1).encode(),
+    );
+    driver.flush(later).unwrap();
+    drop(driver);
+    let mut driver = world.open(config, NOW).unwrap();
+    commit(
+        &mut driver,
+        later,
+        &system(1),
+        &Frame::new(1, 2).delta(later, "a", "x", 1).encode(),
+    );
+    driver.flush(later).unwrap();
+    // Overflow after the second flush in the very same millisecond.
+    commit(
+        &mut driver,
+        later,
+        &system(1),
+        &Frame::new(1, 3).delta(later, "a", "y", 1).encode(),
+    );
+    driver.flush(later).unwrap();
+    assert!(
+        world
+            .stored()
+            .quality
+            .iter()
+            .any(|(_, scope, bits)| scope == "a" && *bits != 0)
+    );
+}
+
+#[test]
+fn only_a_zero_filled_partial_header_can_end_the_last_segment() {
+    let engine = Engine::new(small(LOGGED), 1, 2, NOW).unwrap();
+    let mut envelope = Envelope::new(&system(1)).unwrap();
+    envelope
+        .push_frame(&Frame::new(1, 1).delta(NOW, "a", "x", 1).encode())
+        .unwrap();
+    let record = engine.record(NOW, &envelope).unwrap();
+    for cut in 0..8 {
+        let mut log = record.clone();
+        log.extend_from_slice(&record[..cut]);
+        log.resize(record.len() * 2, 0);
+        assert_eq!(scan_segment(&log, true), Ok(record.len()));
+        assert_eq!(scan_segment(&log, false), Err(StoreError::Corrupt));
+        *log.last_mut().unwrap() = 1;
+        assert_eq!(scan_segment(&log, true), Err(StoreError::Corrupt));
+    }
+    let mut bad = record.clone();
+    bad[4] ^= 1;
+    bad[5..].fill(0);
+    assert_eq!(scan_segment(&bad, true), Err(StoreError::Corrupt));
+    // Even on the very last record, do not excuse damage to a complete checksum.
+    let mut bad = record;
+    *bad.last_mut().unwrap() ^= 1;
+    assert_eq!(scan_segment(&bad, true), Err(StoreError::Corrupt));
+}
+
+#[test]
+fn indexed_requests_keep_wire_order_and_expire_in_deadline_order() {
+    const N: usize = 10_000;
+    let mut checkpoint = DedupCheckpoint::new(1, N, 17).unwrap();
+    let mut rng = fuzz::Rng::new(13);
+    let mut requests = Vec::new();
+    for serial in 0..N {
+        let digest = ((rng.next() as u128) << 64) | serial as u128;
+        let expires = rng.below(1000) + 1;
+        assert!(checkpoint.has_request_room(0));
+        checkpoint.tick(0);
+        checkpoint.remember_request(digest, expires).unwrap();
+        requests.push((digest, expires));
+    }
+    assert_eq!(
+        checkpoint.remember_request(0, 1),
+        Err(StoreError::Backpressure)
+    );
+    for (digest, expires) in requests.iter_mut().step_by(3) {
+        checkpoint.remember_request(*digest, 2000).unwrap();
+        checkpoint.remember_request(*digest, 1).unwrap();
+        *expires = 2000;
+    }
+    assert!(!checkpoint.has_request_room(0));
+    assert!(checkpoint.has_request_room(1000));
+    let bytes = checkpoint.encode().unwrap();
+    let mut checkpoint = DedupCheckpoint::decode(&bytes, 1, N).unwrap();
+    assert_eq!(checkpoint.encode().unwrap(), bytes);
+    let ((), refused) = alloc::refuse(0, alloc::Refusal::Onward, || {
+        for (digest, expires) in &requests {
+            assert!(checkpoint.request_known(*digest, expires - 1));
+            assert!(!checkpoint.request_known(*digest, *expires));
+        }
+        checkpoint.tick(1000);
+    });
+    assert_eq!(refused, 0);
+    requests.retain(|(_, expires)| *expires > 1000);
+    checkpoint.remember_request(0, 1111).unwrap();
+    requests.push((0, 1111));
+    let bytes = checkpoint.encode().unwrap();
+    // Version-one payload: watermark, two empty emitter lists, then requests in insertion order.
+    let mut payload = 17u64.to_le_bytes().to_vec();
+    payload.extend(0u64.to_le_bytes());
+    payload.extend((requests.len() as u32).to_le_bytes());
+    for (digest, expires) in requests {
+        payload.extend(digest.to_le_bytes());
+        payload.extend(expires.to_le_bytes());
+    }
+    assert_eq!(&bytes[8..bytes.len() - 4], payload);
+}
+
+#[test]
+fn refused_index_growth_cannot_forget_an_acknowledgement() {
+    for emitters in [false, true] {
+        alloc::sweep(
+            "durable indexes",
+            || {
+                let mut state = DedupCheckpoint::new(1, 1, 17).unwrap();
+                state.commit(1, 1, 1, 2).unwrap();
+                state
+            },
+            || (),
+            |state, ()| {
+                if emitters {
+                    state.commit(2, 2, 1, 1)
+                } else {
+                    state.remember_request(1, 1)
+                }
+            },
+            |error| *error == StoreError::Allocation,
+            |state, _| state.encode().unwrap(),
+        );
+    }
+}
+
+#[test]
+fn cache_matches_a_byte_bounded_lru_under_replacement_and_churn() {
+    let mut cache = BlockCache::new(128).unwrap();
+    let mut model = Vec::<(String, Vec<u8>)>::new();
+    let mut rng = fuzz::Rng::new(7);
+    for _ in 0..2000 {
+        let key = rng.below(48).to_string();
+        let old = model.iter().position(|entry| entry.0 == key);
+        if rng.one_in(3) {
+            let expected = old.map(|at| {
+                let entry = model.remove(at);
+                let bytes = entry.1.clone();
+                model.push(entry);
+                bytes
+            });
+            assert_eq!(cache.get(&key), expected.ok_or(StoreError::NotFound));
+        } else {
+            let bytes = vec![rng.next() as u8; 1 + rng.below(16) as usize];
+            if let Some(at) = old {
+                model.remove(at);
+            }
+            while model.iter().map(|entry| entry.1.len()).sum::<usize>() + bytes.len() > 128 {
+                model.remove(0);
+            }
+            assert!(cache.insert(&key, &bytes, 0).unwrap());
+            model.push((key, bytes));
+        }
+        assert_eq!(cache.len(), model.len());
+        assert_eq!(
+            cache.used_bytes(),
+            model.iter().map(|entry| entry.1.len() as u64).sum::<u64>()
+        );
+        assert!(cache.used_bytes() <= 128);
+    }
+    assert!(!cache.insert("oversize", b"x", 128).unwrap());
+    assert!(cache.insert("all", b"x", 127).unwrap());
+    assert_eq!((cache.len(), cache.used_bytes()), (1, 128));
+    let mut cache = BlockCache::new(u64::MAX).unwrap();
+    cache.insert("old", b"x", u64::MAX - 1).unwrap();
+    cache.insert("new", b"y", 0).unwrap();
+    assert_eq!((cache.len(), cache.used_bytes()), (1, 1));
+    assert_eq!(cache.get("old"), Err(StoreError::NotFound));
+}
+
+#[test]
+fn cached_directories_survive_hits_without_allocating_and_oom_preserves_lru() {
+    let world = World::default();
+    let mut driver = world.open(small(LOGGED), NOW).unwrap();
+    commit(
+        &mut driver,
+        NOW,
+        &system(1),
+        &Frame::new(1, 1).delta(NOW, "a", "hits", 5).encode(),
+    );
+    driver.flush(NOW).unwrap();
+    let block = world.state().objects.values().next().unwrap().clone();
+    let index = Index::open(&block, block.len() as u64).unwrap();
+    let charge = block.len() as u64 + index.decoded_heap_bytes();
+    let mut cache = BlockCache::new(charge).unwrap();
+    assert!(cache.insert_block("a", &block).unwrap());
+    assert_eq!(cache.used_bytes(), charge);
+    let ((), refused) = alloc::refuse(0, alloc::Refusal::Onward, || {
+        assert!(cache.has_block("a"));
+        for page in 0..index.page_count() {
+            assert_eq!(
+                cache.page("a", page).unwrap().raw_len,
+                index.page(page).unwrap().raw_len
+            );
+            assert_eq!(
+                cache.stored("a", page).unwrap(),
+                index.stored(page, &block).unwrap()
+            );
+        }
+    });
+    assert_eq!(refused, 0);
+    for key in ["a", "new"] {
+        alloc::sweep(
+            "block replacement",
+            || {
+                let mut cache = BlockCache::new(charge).unwrap();
+                cache.insert("a", b"a", 0).unwrap();
+                cache.insert("b", b"b", 0).unwrap();
+                cache
+            },
+            || (),
+            |cache, ()| cache.insert_block(key, &block),
+            |error| *error == StoreError::Allocation,
+            |cache, _| {
+                (
+                    cache.used_bytes(),
+                    cache.get("a"),
+                    cache.get("b"),
+                    cache.get("new"),
+                )
+            },
+        );
+    }
+}
+
+#[test]
+fn listings_and_deletions_keep_whole_path_segments_and_exclusive_cursors() {
+    use native_ffi::object_store::{
+        HttpObjectStore, ObjectStore, ObjectStoreError, ObjectTransport,
+    };
+    struct Unfiltered;
+    impl ObjectTransport for Unfiltered {
+        fn request(
+            &self,
+            method: &str,
+            key: &str,
+            body: &[u8],
+            _: bool,
+        ) -> Result<(u16, Vec<u8>), ObjectStoreError> {
+            assert_eq!(key, "tenant/a/");
+            if method == "DELETE_PREFIX" {
+                return Ok((200, 2u32.to_le_bytes().to_vec()));
+            }
+            assert_eq!((method, body), ("LIST", b"tenant/a/m".as_slice()));
+            Ok((
+                200,
+                b"tenant/ab/y\ntenant/a/z\ntenant/b/z\ntenant/a/a\ntenant/a/m\ntenant/a/z\n"
+                    .to_vec(),
+            ))
+        }
+    }
+    let http = HttpObjectStore {
+        transport: Unfiltered,
+    };
+    let mut mock = MockStore::new().unwrap();
+    for key in ["tenant/a/a", "tenant/a/z", "tenant/ab/y"] {
+        mock.put_if_absent(key, b"one").unwrap();
+    }
+    for prefix in ["tenant/a", "tenant/a/"] {
+        assert_eq!(
+            http.list(prefix, Some("tenant/a/m")).unwrap(),
+            ["tenant/a/z"]
+        );
+        assert_eq!(
+            mock.list(prefix, Some("tenant/a/m")).unwrap(),
+            ["tenant/a/z"]
+        );
+    }
+    assert_eq!(http.delete_prefix("tenant/a").unwrap(), 2);
+    assert_eq!(mock.delete_prefix("tenant/a").unwrap(), 2);
+    assert_eq!(mock.list("", None).unwrap(), ["tenant/ab/y"]);
 }

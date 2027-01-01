@@ -77,6 +77,7 @@ fn list_files(root: &Path, path: &Path, out: &mut Vec<String>) -> Result<(), Obj
 fn relative(root: &Path, key: &str) -> Result<PathBuf, ObjectStoreError> {
     if key.is_empty()
         || key.starts_with('/')
+        || key.contains(['\\', '\0', '\r', '\n'])
         || key
             .split('/')
             .any(|part| part.is_empty() || part == "." || part == "..")
@@ -85,6 +86,18 @@ fn relative(root: &Path, key: &str) -> Result<PathBuf, ObjectStoreError> {
         return Err(ObjectStoreError::InvalidKey);
     }
     Ok(root.join(key))
+}
+
+// Even a missing file may have just been removed without a successful sync.
+// If an ancestor was removed too, persist its absence in the first surviving parent.
+fn sync_parent(path: &Path) -> Result<(), ObjectStoreError> {
+    for parent in path.ancestors().skip(1) {
+        match sync_directory(parent) {
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            result => return result.map_err(ObjectStoreError::Io),
+        }
+    }
+    Err(ObjectStoreError::InvalidKey)
 }
 
 fn canonical_prefix(prefix: &str) -> Result<String, ObjectStoreError> {
@@ -190,39 +203,36 @@ impl ObjectStore for LocalFs {
         } else {
             relative(&self.root, trimmed)?
         };
-        if !prefix_path.exists() {
-            return Ok(Vec::new());
-        }
         let mut keys = Vec::new();
-        if prefix_path.is_file() {
-            let key = prefix.trim_end_matches('/').to_owned();
-            if start_after.map_or(true, |after| key.as_str() > after) {
-                keys.push(key);
-            }
-        } else {
+        if prefix_path.try_exists().map_err(ObjectStoreError::Io)? && !prefix_path.is_file() {
             list_files(&self.root, &prefix_path, &mut keys)?;
-            keys.retain(|key| start_after.map_or(true, |after| key.as_str() > after));
+            keys.retain(|key| start_after.is_none_or(|after| key.as_str() > after));
             keys.sort();
         }
         Ok(keys)
     }
 
     fn delete(&self, key: &str) -> Result<bool, ObjectStoreError> {
-        match fs::remove_file(relative(&self.root, key)?) {
-            Ok(()) => Ok(true),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(ObjectStoreError::Io(error)),
-        }
+        let path = relative(&self.root, key)?;
+        let deleted = match fs::remove_file(&path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == ErrorKind::NotFound => false,
+            Err(error) => return Err(ObjectStoreError::Io(error)),
+        };
+        sync_parent(&path)?;
+        Ok(deleted)
     }
 
     fn delete_prefix(&self, prefix: &str) -> Result<u32, ObjectStoreError> {
         let canonical = canonical_prefix(prefix)?;
         let path = relative(&self.root, canonical.trim_end_matches('/'))?;
-        if !path.exists() {
+        if !path.try_exists().map_err(ObjectStoreError::Io)? || path.is_file() {
+            sync_parent(&path)?;
             return Ok(0);
         }
         let count = count_files(&path)?;
-        fs::remove_dir_all(path).map_err(ObjectStoreError::Io)?;
+        fs::remove_dir_all(&path).map_err(ObjectStoreError::Io)?;
+        sync_parent(&path)?;
         Ok(count)
     }
 }
@@ -285,10 +295,15 @@ impl<T: ObjectTransport> ObjectStore for HttpObjectStore<T> {
             if line.is_empty() {
                 continue;
             }
-            let key = String::from_utf8(line.to_vec()).map_err(|_| ObjectStoreError::InvalidKey)?;
-            keys.push(key);
+            let key = std::str::from_utf8(line).map_err(|_| ObjectStoreError::InvalidKey)?;
+            if !key.starts_with(&canonical) || start_after.is_some_and(|after| key <= after) {
+                continue;
+            }
+            relative(Path::new("."), key)?;
+            keys.push(key.to_owned());
         }
         keys.sort();
+        keys.dedup();
         Ok(keys)
     }
 

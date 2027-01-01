@@ -11,6 +11,7 @@ use metrics_live::{Engine as LiveEngine, LiveConfig, TailFrame, ViewId};
 use metrics_query::{AuthorizedPlan, QueryError};
 use metrics_ring::{CollectorTime, HashSeed, HotRing};
 use crate::ask::{Ask, RawScan, of_store};
+use crate::cold::BlockCache;
 use crate::frame::{RangeFrame, RangeMeta};
 use crate::gather::{Gather, Gathering};
 use crate::leases::ReaderLeases;
@@ -187,6 +188,18 @@ impl Readers {
         self.ended(id, result)
     }
     fn do_add_block(&mut self, id: StreamId, bytes: &[u8]) -> Result<(), QueryError> { self.parts(id)?.0.add_block(bytes) }
+
+    pub(crate) fn add_cached(&mut self, id: StreamId, cache: &mut BlockCache) -> Result<(), QueryError> {
+        let result = self.do_add_cached(id, cache);
+        self.ended(id, result)
+    }
+
+    fn do_add_cached(&mut self, id: StreamId, cache: &mut BlockCache) -> Result<(), QueryError> {
+        let reader = self.parts(id)?.0;
+        let key = reader.wants_block().ok_or(QueryError::Invalid)?;
+        let (_, index) = cache.block(key).ok_or(QueryError::Invalid)?;
+        reader.add_index(index.copy().map_err(crate::ask::of_block)?)
+    }
 
     /// Makes the plan, and from then on holds each block that is still to be read.
     pub(crate) fn plan(&mut self, id: StreamId) -> Result<bool, QueryError> {

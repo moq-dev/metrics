@@ -27,6 +27,45 @@ api.arena(() => {
 	}
 });
 
+api.arena(() => {
+	const dedup = own.DedupCheckpoint;
+	const count = 10_000n;
+	const table = inner(dedup.new(1n, count, 17n));
+	for (let i = 0n; i < count; i++) {
+		inner(dedup.remember_request(table, i, count - i));
+		assert.equal(dedup.request_known(table, i, 0n), true);
+		dedup.tick(table, 0n);
+	}
+	assert.equal(dedup.has_request_room(table, 0n), false);
+	inner(dedup.remember_request(table, count - 1n, count));
+	assert.equal(dedup.has_request_room(table, 1n), false);
+	assert.equal(dedup.has_request_room(table, 2n), true);
+	const saved = new Uint8Array(types.Vec_u8.split(inner(dedup.encode(table))));
+	const restored = inner(dedup.decode(api.copy(saved), 1n, count));
+	dedup.tick(restored, 2n);
+	assert.equal(dedup.request_known(restored, count - 2n, 0n), false);
+	assert.equal(dedup.request_known(restored, count - 1n, 0n), true);
+	assert.equal(dedup.forgotten_watermark_ms(restored), 17n);
+});
+
+api.arena(() => {
+	const cache = inner(own.BlockCache.new(6n));
+	const put = (key, size) => inner(call(own.BlockCache.insert, cache, key, api.copy(new Uint8Array(size)), 0n));
+	for (const key of ["a", "b", "c"]) assert.equal(put(key, 2), true);
+	assert.notEqual(inner(call(own.BlockCache.get, cache, "a")), null);
+	assert.equal(put("d", 4), true);
+	assert.equal(own.BlockCache.used_bytes(cache), 6n);
+	for (const key of ["b", "c"]) assert.equal(api.split(call(own.BlockCache.get, cache, key)).tag, "Err");
+	assert.equal(put("a", 7), false);
+	assert.notEqual(inner(call(own.BlockCache.get, cache, "a")), null);
+	for (const last of [true, false]) {
+		const partial = api.copy(Uint8Array.of(1, 0, 0, 0, 254, 255, 0, 0, 0));
+		const result = own.scan_segment(partial, last);
+		if (last) assert.equal(inner(result), 0n);
+		else assert.equal(api.split(result).tag, "Err");
+	}
+});
+
 const RESOLUTIONS = ["Raw", "OneMinute", "OneHour"];
 const CLASSES = ["Exact", "OverflowDetail", "OverflowCatchAll"];
 const KINDS = ["CounterInt", "CounterFloat", "CumulativeInt", "CumulativeFloat", "GaugeInt", "GaugeFloat", "Histogram", "CumulativeHistogram", "GaugeIntRollup", "GaugeFloatRollup", "EventCount"];
@@ -86,25 +125,36 @@ function flush(engine, objects, now) {
 	for (const at of range(own.Engine.flush_block_count(engine))) {
 		objects.set(text(own.Engine.flush_key(engine, BigInt(at))), types.Slice_u8.split(inner(own.Engine.flush_bytes(engine, BigInt(at)))).slice());
 	}
+	const checkpoint = types.Slice_u8.split(inner(own.Engine.flush_checkpoint(engine))).slice();
 	inner(own.Engine.commit(engine));
+	return checkpoint;
 }
 
 /** Gives a reader all that it wants, and takes its history. */
 function history(engine, objects, id) {
 	const it = () => api.duplicate(id);
+	const cache = inner(own.BlockCache.new(1n << 20n));
+	let charged = 0n;
 	for (const at of [0n, 1n]) {
 		const prefix = text(own.Engine.list_prefix(engine, it(), at));
 		for (const name of [...objects.keys()].sort()) if (name.startsWith(prefix)) inner(call(own.Engine.offer, engine, it(), name));
 	}
 	inner(own.Engine.offered(engine, it()));
 	do {
-		for (let name; (name = text(own.Engine.wants_block(engine, it()))) !== null; ) inner(own.Engine.add_block(engine, it(), api.copy(objects.get(name))));
+		for (let name; (name = text(own.Engine.wants_block(engine, it()))) !== null; ) {
+			const bytes = objects.get(name);
+			assert.equal(inner(call(own.BlockCache.insert_block, cache, name, api.copy(bytes))), true);
+			assert.equal(call(own.BlockCache.has_block, cache, name), true);
+			const index = inner(block.Index.open(api.copy(bytes), BigInt(bytes.length)));
+			charged += BigInt(bytes.length) + block.Index.decoded_heap_bytes(index);
+			assert.equal(own.BlockCache.used_bytes(cache), charged);
+			inner(own.Engine.add_cached(engine, it(), cache));
+		}
 	} while (!inner(own.Engine.plan_reads(engine, it())));
 	for (let name; (name = text(own.Engine.wants_page_of(engine, it()))) !== null; ) {
 		const page = inner(own.Engine.wants_page(engine, it()));
-		const stored = api.copy(objects.get(name));
-		const index = inner(block.Index.open(stored, BigInt(objects.get(name).length)));
-		inner(own.Engine.supply_page(engine, it(), api.copy(types.Slice_u8.split(inner(block.Index.stored(index, BigInt(page), stored))).slice())));
+		const stored = inner(call(own.BlockCache.stored, cache, name, BigInt(page)));
+		inner(own.Engine.supply_page(engine, it(), api.copy(types.Slice_u8.split(stored).slice())));
 	}
 	return inner(own.Engine.take_history(engine, it()));
 }
@@ -142,6 +192,7 @@ function reads(script) {
 	const objects = new Map();
 	const [answers, ids] = [[], []];
 	let [engine, source] = [null, null];
+	let previous, checkpoint;
 	for (let at = 0; at < script.length; ) {
 		const [what, now, length] = [script[at], view.getBigUint64(at + 1, true), view.getUint32(at + 9, true)];
 		const bytes = script.slice(at + 13, at + 13 + length);
@@ -150,12 +201,24 @@ function reads(script) {
 			source = bytes;
 			engine = inner(own.Engine.new(config(), 1n, 2n, now));
 		} else if (what === 1) {
+			if (checkpoint) {
+				const restored = inner(own.Engine.new(config(), 3n, 4n, now));
+				inner(own.Engine.restore(restored, api.copy(checkpoint)));
+				own.Engine.advance_clock(restored, now);
+				const mixed = inner(own.Envelope.new(api.copy(source)));
+				for (const frame of [previous, bytes]) inner(own.Envelope.push_frame(mixed, api.copy(frame)));
+				inner(own.Engine.admit(restored, now, mixed));
+				inner(own.Engine.apply(restored, now, mixed));
+				assert.equal(api.split(own.Engine.admit(restored, now, mixed)).tag, "Err");
+				checkpoint = null;
+			}
+			previous = bytes;
 			const envelope = inner(own.Envelope.new(api.copy(source)));
 			inner(own.Envelope.push_frame(envelope, api.copy(bytes)));
 			inner(own.Engine.admit(engine, now, envelope));
 			inner(own.Engine.apply(engine, now, envelope));
 		} else if (what === 2) {
-			flush(engine, objects, now);
+			checkpoint = flush(engine, objects, now);
 		} else if (what === 3) {
 			const from = new DataView(bytes.buffer).getBigUint64(0, true);
 			for (let ask = 0; ask < 5; ask++) {

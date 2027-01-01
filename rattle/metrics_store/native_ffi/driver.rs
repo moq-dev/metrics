@@ -196,7 +196,7 @@ impl StoreDriver {
             engine,
             log,
             objects,
-            cache: BlockCache::new(cache_budget)?,
+            cache: BlockCache::seeded(cache_budget, key1)?,
             segments: Vec::new(),
             flushes: Vec::new(),
             progress: Progress::default(),
@@ -562,16 +562,46 @@ impl StoreDriver {
 
     /// A stored block, whose hash is checked unless it is in the cache.
     pub fn read_block(&mut self, key: &str) -> Result<Vec<u8>, DriverError> {
-        if let Ok(bytes) = self.cache.get(key) {
-            return Ok(bytes);
+        match self.cache.get(key) {
+            Ok(bytes) => Ok(bytes),
+            Err(StoreError::NotFound) => {
+                let block = self.fetch_block(key)?;
+                let _ = self.cache.insert_block(key, &block);
+                Ok(block)
+            }
+            Err(error) => Err(error.into()),
         }
+    }
+
+    fn fetch_block(&self, key: &str) -> Result<Vec<u8>, DriverError> {
         let block = self.objects.get(key)?;
         let hash = metrics_store::verify(&block).map_err(|_| StoreError::Corrupt)?;
         if !key.ends_with(&format!("-{:032x}{:032x}.blk", hash.high, hash.low)) {
             return Err(StoreError::Corrupt.into());
         }
-        let _ = self.cache.insert_block(key, &block);
         Ok(block)
+    }
+
+    /// Return verified bytes only if the block cannot be cached. A hit keeps both bytes and directory in place.
+    fn load(&mut self, key: &str) -> Result<Option<Vec<u8>>, DriverError> {
+        if self.cache.has_block(key) {
+            return Ok(None);
+        }
+        let block = self.fetch_block(key)?;
+        match self.cache.insert_block(key, &block) {
+            Ok(true) => Ok(None),
+            Ok(false) | Err(StoreError::Allocation) => Ok(Some(block)),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn cached_page(&mut self, key: &str, page: usize) -> Result<Vec<u8>, DriverError> {
+        let raw_len = self
+            .cache
+            .page(key, page)
+            .ok_or(StoreError::Corrupt)?
+            .raw_len;
+        zstd::decompress(self.cache.stored(key, page)?, raw_len).ok_or(DriverError::Compression)
     }
 
     /// Rolls up and merges the blocks of a tenant until nothing is left to do, and deletes what is replaced or too old.
@@ -584,15 +614,20 @@ impl StoreDriver {
     ) -> Result<Compacted, DriverError> {
         let mut compactor = Compactor::new(tenant, config)?;
         for key in self.objects.list(&partition(tenant)?, None)? {
-            let block = self.read_block(&key)?;
-            compactor.add(&key, &block)?;
+            match self.load(&key)? {
+                Some(bytes) => compactor.add(&key, &bytes)?,
+                None => compactor.add_cached(&key, &mut self.cache)?,
+            }
         }
         let mut written = 0;
         while compactor.plan(now_ms)? {
             while let Some((block, page)) = compactor.wants() {
                 let key = compactor.key(block).ok_or(StoreError::Invalid)?.to_owned();
-                let block = self.read_block(&key)?;
-                compactor.read(&raw_page(&open_index(&block)?, page, &block)?)?;
+                let raw = match self.load(&key)? {
+                    Some(bytes) => raw_page(&open_index(&bytes)?, page, &bytes)?,
+                    None => self.cached_page(&key, page)?,
+                };
+                compactor.read(&raw)?;
             }
             if !compactor.finish()? {
                 break;
@@ -628,8 +663,9 @@ impl StoreDriver {
 
     /// Deletes every stored block of a tenant, and gives how many there were. What is live or waits for a flush goes on.
     pub fn delete_tenant(&mut self, tenant: &str, cache_budget: u64) -> Result<u32, DriverError> {
+        let cache = BlockCache::seeded(cache_budget, fresh_seed_words()?.1)?;
         let deleted = self.objects.delete_prefix(&partition(Some(tenant))?)?;
-        self.cache = BlockCache::new(cache_budget)?;
+        self.cache = cache;
         Ok(deleted)
     }
 
@@ -770,8 +806,10 @@ impl StoreDriver {
         self.engine.offered(id)?;
         loop {
             while let Some(key) = self.engine.wants_block(id).map(str::to_owned) {
-                let block = self.read_block(&key)?;
-                self.engine.add_block(id, &block)?;
+                match self.load(&key)? {
+                    Some(bytes) => self.engine.add_block(id, &bytes)?,
+                    None => self.engine.add_cached(id, &mut self.cache)?,
+                }
             }
             if self.engine.plan_reads(id)? {
                 return Ok(());
@@ -781,19 +819,20 @@ impl StoreDriver {
 
     /// Reads those pages. All pages of a block follow each other, so each block is opened once.
     fn read_history(&mut self, id: StreamId) -> Result<RangeFrame, DriverError> {
-        let mut open: Option<(String, Vec<u8>, Index)> = None;
-        while let (Some(key), Some(page)) =
-            (self.engine.wants_page_of(id), self.engine.wants_page(id))
-        {
-            if open.as_ref().is_none_or(|(opened, ..)| opened != key) {
-                let key = key.to_owned();
-                let block = self.read_block(&key)?;
-                let index = open_index(&block)?;
-                open = Some((key, block, index));
+        while let Some(key) = self.engine.wants_page_of(id).map(str::to_owned) {
+            let bytes = self.load(&key)?;
+            let open = bytes
+                .as_deref()
+                .map(|bytes| Ok::<_, DriverError>((open_index(bytes)?, bytes)))
+                .transpose()?;
+            while self.engine.wants_page_of(id) == Some(&key) {
+                let page = self.engine.wants_page(id).ok_or(StoreError::Invalid)?;
+                let raw = match &open {
+                    Some((index, bytes)) => raw_page(index, page, bytes)?,
+                    None => self.cached_page(&key, page)?,
+                };
+                self.engine.supply_page(id, &raw)?;
             }
-            let (_, block, index) = open.as_ref().expect("a block is open");
-            let raw = raw_page(index, page, block)?;
-            self.engine.supply_page(id, &raw)?;
         }
         Ok(self.engine.take_history(id)?)
     }

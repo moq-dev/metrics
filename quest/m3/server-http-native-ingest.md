@@ -26,7 +26,6 @@ Decided 2027-01-01 (maintainer, `/quest-plan`):
 ## Required
 
 - [Fix metrics_server NTP clock-jump wedge, Landlock <6.12 fallback, lock/buffer bounds, and sleep tests](/quest/m3/server-hardening-and-landlock-compat.md) - settles server concurrency, response-buffer bounds, and clock handling before mounting HTTP ingest routes
-- [Fix metrics_store clock/admit bugs, O(N) dedup DoS, BlockCache eviction, and native_ffi edges](/quest/m2/store-durability-and-cache-hardening.md) - replaces `DedupCheckpoint`'s `O(65,536)` linear scans before HTTP ingest routes activate `Envelope::set_request` in production
 
 ## Related
 

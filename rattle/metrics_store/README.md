@@ -29,7 +29,7 @@ There is no default. `StoreConfig::new` takes a `DurabilityMode`:
 
 A flush seals the window once, compresses the pages, writes the flush file, stores each block under its name if nothing has that name yet, and replaces the checkpoint. Only then does it tell the ring that the span is stored, and removes the log that the flush covers. After an error the next call goes on with the same bytes where the last one stopped, and until then new batches are refused.
 
-A checkpoint has the batches that count, the HTTP requests that can't be repeated yet, what is counted of each cumulative stream, and the clock.
+A checkpoint has the batches that count, the HTTP requests that can't be repeated yet, what is counted of each cumulative stream, and the clock. Emitters and requests are indexed by identity and by time in memory. Checkpoints still write each list in insertion order, including when the timestamps tie. On a retry, the store checks authorization for every batch and only charges the ring for new ones.
 
 ## After a crash
 
@@ -65,7 +65,7 @@ Blocks are `<tenant>/<resolution>/<start>-<end>-<hash>.blk`, with 19 digits for 
 
 `compact` merges and rolls up the blocks of one tenant and deletes what was replaced or is too old. A block that a [reader](#range-reads) holds stays until the last one is through. `stranded` blocks are worth an alarm.
 
-`BlockCache` is charged for a block and for the index that is decoded from it. `check_block` says whether the bytes of an object are those that its name promises, for a host that reads objects itself.
+`BlockCache` charges the block length and the decoded index's heap capacity. This budget excludes keys, slot storage and temporary allocations. It evicts the least recently used blocks before admitting a replacement. Page reads borrow the cached directory. A query takes its own copy so eviction can proceed while the query runs. `check_block` says whether the bytes of an object are those that its name promises, for a host that reads objects itself.
 
 ## Range reads
 
@@ -134,7 +134,7 @@ The driver reads a whole block even if only its footer is wanted ([issue 98](htt
 | An engine that runs out of memory refuses the batch, or halts until the log is replayed. | **Tested** by refusing each allocation in turn. |
 | Nothing outside of a source's grant and role is written, also after a replay. | **Tested.** The checks themselves are proven in [metrics_core](../metrics_core/README.md). |
 | A block and its marks have the scopes of one tenant only. | **Tested**. |
-| The cache stays within its budget. | **Tested**. |
+| The cache's charged byte count stays within budget. | **Proven** by the `BlockCache` invariant in [cold.rt](src/cold.rt) and its [eviction loop](proofs/Invariants.antt). The charges and eviction order are **tested** against a list, including refused allocations. |
 | A reader gets what a plain list of all that was sent has, or `ResolutionUnavailable` exactly if no tier that fits keeps the range. | **Tested** in Rust with random traffic, late samples, history, flushes, compactions, restarts, compactions that were cut off, and deleted blocks that came back. No theorem says it. |
 | A live range has each sample and event once, from hour rollups through minutes, raw blocks and the window to live frames, also if it comes late, at the same millisecond, or from a run after a restart. | **Tested** in Rust against the same list. No theorem says it. |
 | No scan passes its grant, and only the root grant scans without a selector. | **Tested**. The grant checks themselves are proven in [metrics_core](../metrics_core/README.md), and what a plan selects in [metrics_live](../metrics_live/README.md). |

@@ -14,7 +14,7 @@ use metrics_wire::SamplePointValue;
 use metrics_wire::model::{Label, SeriesGroup};
 use crate::ask::{RawScan, of_store};
 use crate::codec::{Fields, frame, of_block, put_u64, put_u8, unframe_whole};
-use crate::cold::{ROOT_PARTITION, partition};
+use crate::cold::{BlockCache, ROOT_PARTITION, partition};
 use crate::compact::CompactConfig;
 use crate::coverage::{Anchor, Coverage};
 use crate::dedup::{DedupCheckpoint, Known};
@@ -155,7 +155,7 @@ impl Engine {
             config,
             window_ms: limits.config().window_ms,
             ring,
-            dedup: DedupCheckpoint::new(config.max_emitters as usize, config.max_requests as usize, 0)?,
+            dedup: DedupCheckpoint::seeded(config.max_emitters as usize, config.max_requests as usize, 0, key0)?,
             coverage: Coverage::new(config.max_coverage_bytes),
             identities: Identities::new(),
             staged: Staged::new(),
@@ -204,17 +204,17 @@ impl Engine {
         for batch in &envelope.batches { if !envelope.source.allows(batch) { return Err(StoreError::Unauthorized); } }
         if envelope.request.map_or(false, |request| self.dedup.request_known(request.0, now_ms)) { return Err(StoreError::Duplicate); }
         let now = CollectorTime::new(now_ms);
-        let mut fresh = 0usize;
+        let mut fresh = false;
+        let mut charge = 0u64;
         let mut history = 0u64;
         for (batch, bytes) in envelope.batches.iter().zip(&envelope.frames) {
             match self.knows(envelope, batch.run_id(), batch.batch_id()) { Known::Duplicate => continue, Known::Stale => return Err(StoreError::Stale), Known::New => () }
-            self.ring.can_admit(now, &envelope.ring_source, batch).map_err(of_outcome)?;
-            fresh = fresh.saturating_add(1);
+            charge = self.ring.can_admit_next(now, &envelope.ring_source, batch, charge).map_err(of_outcome)?;
+            fresh = true;
             let import = Import { source: &envelope.source, batch, now_ms: self.now_ms.max(now_ms), window_ms: self.window_ms };
             if import.has_any_history() { history = history.saturating_add(bytes.len() as u64); }
         }
-        if fresh == 0 { return Err(StoreError::Duplicate); }
-        self.ring.can_admit_all(now, &envelope.ring_source, &envelope.batches).map_err(of_outcome)?;
+        if !fresh { return Err(StoreError::Duplicate); }
         if history > 0 && !self.staged.is_empty() && self.staged.bytes().saturating_add(history) > self.config.max_staged_bytes { return Err(StoreError::Backpressure); }
         if envelope.request.is_some() && !self.dedup.has_request_room(now_ms) { return Err(StoreError::Backpressure); }
         if self.pending.is_some() { return Err(StoreError::Backpressure); }
@@ -242,7 +242,11 @@ impl Engine {
         self.ring.sweep(CollectorTime::new(now_ms)).map_err(|_| StoreError::ClockJump)?;
         self.now_ms = self.now_ms.max(now_ms);
         self.readers.absorb(&mut self.ring, CollectorTime::new(self.now_ms));
+        // Admission saw this snapshot. A fresh run can displace a previous run before its retry
+        // appears later in the same envelope, including when the envelope is replayed from the log.
+        let before = self.dedup.emitter(envelope.source.emitter_id());
         for (batch, bytes) in envelope.batches.iter().zip(&envelope.frames) {
+            if before.map_or(false, |emitter| emitter.knows(batch.run_id(), batch.batch_id()) != Known::New) { continue; }
             if self.knows(envelope, batch.run_id(), batch.batch_id()) != Known::New { continue; }
             let import = Import { source: &envelope.source, batch, now_ms: self.now_ms, window_ms: self.window_ms };
             if import.has_any_history() {
@@ -454,6 +458,7 @@ impl Engine {
         if self.flushed != 0 || self.logged != 0 || self.taken.since_ms.is_some() || self.is_halted { return Err(StoreError::Invalid); }
         let (flushed, covered, sealed_ms, dedup, coverage) = self.read_checkpoint(checkpoint)?;
         self.keep_clock(sealed_ms);
+        self.marked_ms = self.now_ms;
         self.flushed = flushed;
         self.covered = covered;
         self.logged = covered;
@@ -469,7 +474,7 @@ impl Engine {
         let covered = fields.u64()?;
         let sealed_ms = fields.u64()?;
         if flushed == 0 { return Err(StoreError::Corrupt); }
-        let dedup = DedupCheckpoint::read(&mut fields, self.config.max_emitters as usize, self.config.max_requests as usize)?;
+        let dedup = DedupCheckpoint::read(&mut fields, self.config.max_emitters as usize, self.config.max_requests as usize, self.dedup.seed)?;
         let coverage = Coverage::decode(&mut fields, self.config.max_coverage_bytes)?;
         fields.finish()?;
         Ok((flushed, covered, sealed_ms, dedup, coverage))
@@ -592,6 +597,8 @@ impl Engine {
     pub fn wants_block(&self, id: StreamId) -> Option<&str> { self.readers.reader(id)?.wants_block() }
     /// Takes that block, whose hash the host has checked.
     pub fn add_block(&mut self, id: StreamId, block: &[u8]) -> Result<(), QueryError> { self.readers.add_block(id, block) }
+    /// Takes a cached block checked by the host under the wanted name. The reader keeps its own directory.
+    pub fn add_cached(&mut self, id: StreamId, cache: &mut BlockCache) -> Result<(), QueryError> { self.readers.add_cached(id, cache) }
     /// Chooses what to read once no block is wanted, and holds that until it is read. `false` if more blocks are wanted.
     pub fn plan_reads(&mut self, id: StreamId) -> Result<bool, QueryError> { self.readers.plan(id) }
     /// The name of the block that the next page is in.

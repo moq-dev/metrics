@@ -248,7 +248,49 @@ fn spans_scoped(strings: &[String], spans: &[EventSpan]) -> bool
     true
 }
 
+fn copies<T: Copy + Drop>(items: &[T]) -> Result<Vec<T>, BlockError>
+    ensures { (copy : _) → result ≡ Ok copy → copy ≡ items.now }
+{
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(items.len()).map_err(|_| BlockError::Allocation)?;
+    copy.try_extend_from_copies(items).map_err(|_| BlockError::Allocation)?;
+    Ok(copy)
+}
+
 impl Index {
+    /// A reader owns its directory even if the cache evicts the source block while the query is running.
+    /// Copy the validated fields and page directories without decoding the wire format again.
+    pub fn copy(&self) -> Result<Index, BlockError> {
+        let meta = Meta {
+            resolution: self.meta.resolution, codec: self.meta.codec, range: self.meta.range,
+            cursor_spans: copies(&self.meta.cursor_spans)?, import_batch_hashes: copies(&self.meta.import_batch_hashes)?,
+            replaces: copies(&self.meta.replaces)?,
+        };
+        let mut strings = Vec::new();
+        strings.try_reserve_exact(self.strings.len()).map_err(|_| BlockError::Allocation)?;
+        for text in &self.strings {
+            strings.try_push(crate::dictionary::copy_text(text)?).map_err(|_| BlockError::Allocation)?;
+        }
+        let mut headers = Vec::new();
+        headers.try_reserve_exact(self.headers.len()).map_err(|_| BlockError::Allocation)?;
+        for header in &self.headers {
+            let key = &header.key;
+            let key = crate::model::ChunkKey {
+                scope: key.scope, class: key.class, metric: key.metric, labels: copies(&key.labels)?, kind: key.kind, first_ms: key.first_ms,
+            };
+            headers.try_push(Header { key, last_ms: header.last_ms, samples: header.samples }).map_err(|_| BlockError::Allocation)?;
+        }
+        let mut postings = Vec::new();
+        postings.try_reserve_exact(self.postings.len()).map_err(|_| BlockError::Allocation)?;
+        for posting in &self.postings {
+            postings.try_push(Posting { label: posting.label, runs: copies(&posting.runs)? }).map_err(|_| BlockError::Allocation)?;
+        }
+        Ok(Index {
+            meta, strings, qualities: copies(&self.qualities)?, headers, postings, spans: copies(&self.spans)?, pages: copies(&self.pages)?,
+            page_offsets: copies(&self.page_offsets)?, granule_starts: copies(&self.granule_starts)?,
+        })
+    }
+
     pub fn meta(&self) -> &Meta { &self.meta }
 
     /// What an id of this block stands for.

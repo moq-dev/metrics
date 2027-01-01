@@ -102,7 +102,18 @@ fn is_blank(bytes: &[u8]) -> bool {
 pub(crate) fn unframe<'a>(bytes: &'a [u8]) -> Result<Option<(&'a [u8], &'a [u8])>, StoreError> {
     let mut fields = Fields::new(bytes);
     let (Ok(len), Ok(check)) = (fields.u32(), fields.u32()) else { return Ok(None); };
-    if check != !len { return if is_blank(bytes) { Ok(None) } else { Err(StoreError::Corrupt) }; }
+    if check != !len {
+        // A write into zero-filled space can stop anywhere in the length or its complement.
+        // Every complement byte that made it to disk must agree, and nothing may follow it.
+        if !is_blank(fields.rest()) { return Err(StoreError::Corrupt); }
+        let expected = (!len).to_le_bytes();
+        let actual = check.to_le_bytes();
+        for written in 0..4 {
+            let (prefix, tail) = actual.split_at(written);
+            if expected.get(..written) == Some(prefix) && is_blank(tail) { return Ok(None); }
+        }
+        return Err(StoreError::Corrupt);
+    }
     let (Ok(payload), Ok(crc)) = (fields.raw(len as usize), fields.u32()) else { return Ok(None); };
     if crc32c(payload) != crc { return Err(StoreError::Corrupt); }
     Ok(Some((payload, fields.rest())))

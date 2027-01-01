@@ -24,7 +24,7 @@ Non-goals: browser SDK bindings and the Rust client SDK (`/quest/m4/rust-client-
 
 ## Related
 
-- [Zero-divergence Rust emitter and query SDK (moq-metrics-client)](/quest/m4/rust-client-sdk.md) - consumes these timed tracks in Rust
+- [Rattle-first emitter and query client SDK (published to Rust via snek rs materialize)](/quest/m4/rust-client-sdk.md) - consumes these timed tracks in native Rattle and generated Rust crates
 
 ## Hosts
 

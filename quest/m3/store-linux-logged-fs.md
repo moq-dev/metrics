@@ -17,7 +17,7 @@ Decided 2027-01-01 (maintainer, `/quest-plan`):
 - **2. Consolidate Linux disk/object persistence onto `std::fs::logged` + `std::os::linux`:**
   - Extract and harden `rattle/metrics_server/src/{sys,disk}.rt`'s `Log` and `Objects` implementations into a shared confined Linux module/crate using `std::fs::logged` (`File::{open, create, rename, remove, remove_dir, create_dir}`, `Logged::*`) wherever available and `std::os::linux` syscalls (`flock`, `linkat`, `openat`, `getdents64`, `newfstatat`, `unlinkat`, `ftruncate`, `fsync`, `fdatasync`) with explicit `calls_named [...]` and `do { ... } finally { ... }` error-preserving cleanup where `std::fs` lacks confined wrappers.
   - Preserve the full durability and ranged-read contract: recursive parent `fsync` on directory creation, exclusive non-blocking `flock` lock file, closing/reopening cached log fds on write/sync errors, atomic `.tmp` staging with error-preserving unlink, symlink-safe `list` / `delete_prefix` (never leaking staging directories), `put_if_absent` atomic publish with unconditional parent `fsync` on `AlreadyExists`, and bounded ranged reads (short-file and past-EOF behavior).
-  - File upstream `kixel-ai/rattle` issues for any stdlib confinement gaps encountered (e.g., confined `hard_link`, `d_type`-preserving `read_dir`, dirfd-relative `remove_dir_all`), citing this module and workaround.
+  - Track remaining stdlib confinement gaps (confined `Directory` / `linkat`, `flock`, `d_type`-preserving `ReadDir`, and directory `fsync`) via [kixel-ai/rattle#245](https://github.com/kixel-ai/rattle/issues/245) and hosted `mir2llvm/src/hosted.c` syscall parity via [kixel-ai/snek#938](https://github.com/kixel-ai/snek/issues/938).
 - **3. Retire `rattle/metrics_store/native_ffi/` Rust driver & fake `HttpObjectStore`:**
   - Rewire `tests/metrics_store.rs` (including the collapsed crash/HA simulator in `tests/metrics_store/pair.rs`) to drive the unified Rattle sans-IO driver against in-memory fault-injecting `World` backends on macOS/Linux/wasm32 and against the confined Rattle Linux backend on Linux (including `SIGKILL`, `flock` contention, concurrent `put_if_absent`, and symlink-escape tests).
   - Delete `rattle/metrics_store/native_ffi/{disk.rs,driver.rs,object_store.rs,mod.rs}` (including the fake `"LIST"`/`"DELETE_PREFIX"` `HttpObjectStore`), removing `"metrics_store"` from `WITH_NATIVE_FFI` in `tests/crates.mjs`.
@@ -35,6 +35,7 @@ Decided 2027-01-01 (maintainer, `/quest-plan`):
 
 - [Store and read blocks in S3-compatible Tier 3 object storage with replica prefix isolation](/quest/m3/server-tier3-s3.md) - plugs S3 object transport directly into this unified Rattle store driver
 - [Prove metrics_store reader-lease safety with std::algebra PCM tokens](/quest/m4/store-pcm-reader-lease-proofs.md) - post-unification Tier-B formal proof quest for `metrics_store`
+- [Port metrics_store tests and crash/HA simulator to native Rattle](/quest/m5/native-rattle-tests-store.md) - migrates the store test harness off Rust once this unified Rattle driver ships
 
 ## Closes
 

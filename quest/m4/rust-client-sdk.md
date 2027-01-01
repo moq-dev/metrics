@@ -1,19 +1,23 @@
-# [M] Zero-divergence Rust emitter and query SDK (moq-metrics-client)
+# [M] Rattle-first emitter and query client SDK (published to Rust via snek rs materialize)
 
 ## Goal
 
-Publish `rs/moq-metrics-client/`: an ergonomic, zero-divergence Rust client SDK compiled straight from the proven Rattle cores via `mir2rs` (`metrics_core`, `metrics_wire`, `metrics_sketch`, `metrics_query`, `metrics_serve`, and `metrics_push`), providing a lock-free/atomic high-throughput emitter pushing over `kixel-net` `PUBLISH` and a typed query subscriber consuming `Service::Moq` timed tracks for services, relays, and agents.
+Build the proven native-Rattle client SDK crate (`rattle/metrics_client/`: emitter registry, bounded per-destination `kixel-net` `PUBLISH` batching, and typed `Service::Moq` stitched historical+live query subscriber built over `metrics_core`, `metrics_wire`, `metrics_sketch`, `metrics_query`, `metrics_serve`, and `metrics_push`), and publish the generated-only `moq-metrics-client` Rust crate for external Rust consumers via `snek rs materialize` / `snek rs verify-package` without introducing permanent hand-written Rust source in `moq-dev/metrics`.
 
-Non-goals: browser/TypeScript WASM bindings or `moq-relay` semantic conventions and `moq-stats` replacement adapter (`/quest/m4/moq-relay-integration.md`).
+Non-goals: browser/TypeScript WASM bindings (`/quest/m4/wasm-sdk-browser-push.md`), `moq-relay` semantic conventions and `moq-stats` replacement adapter (`/quest/m4/moq-relay-integration.md`), or hand-written Rust business logic in `rs/`.
 
 ## Plan
 
-- **Rust emitter (`rs/moq-metrics-client/`):**
-  - Wrap `mir2rs`-generated `metrics_core`, `metrics_wire`, `metrics_sketch`, and `metrics_push` behind an ergonomic Rust registry API (`counter()`, `gauge()`, `histogram()`, `event()`, scoped handles) that batches and pushes via `kixel-net` `PUBLISH` on a configurable tick (default 1s) without blocking hot media/request threads.
-- **Rust query subscriber (`rs/moq-metrics-client/`):**
-  - Wrap `mir2rs`-generated `metrics_query` and `metrics_serve` decoders to provide typed query subscription streams over `moq-net` / `kixel-net` returning stitched historical + live frames from `Service::Moq` timed tracks.
+Decided 2027-01-01 (maintainer, `/quest-plan`):
+- ✅ **Build client emitter/subscriber logic in native Rattle (`rattle/metrics_client/`) and publish Rust crates strictly via `snek rs materialize`:** Keeps `moq-dev/metrics` at zero permanent hand-written Rust while still shipping a zero-divergence `moq-metrics-client` crate for Rust callers via `snek`/`mir2rs` (rejected: maintaining hand-written Rust emitter/subscriber shells in `rs/moq-metrics-client/`).
+
+- **Native Rattle emitter & query client (`rattle/metrics_client/`):**
+  - Implement the ergonomic typed registry API (`counter()`, `gauge()`, `histogram()`, `event()`, scoped handles with per-destination typestate and local cardinality ceilings) and `kixel-net` `PUBLISH` tick batcher in proven Rattle over `metrics_core`, `metrics_wire`, `metrics_sketch`, and `metrics_push`.
+  - Implement the typed `Service::Moq` query subscriber state machine over `metrics_query` and `metrics_serve` returning stitched historical + live frames with scoped `DataQuality` propagation.
+- **Generated-only Rust crate publishing (`snek rs materialize`):**
+  - Export the complete client surface in `rattle/metrics_client/snek.toml` `[rs]` and wire `snek rs materialize` + `snek rs verify-package` (compiling and validating the generated tarball inside `.tmp/` via a dedicated `devShells.rs-publish` shell once `m5/native-rattle-tests-server-and-retire-rust.md` drops `rustc` from `devShells.default`, or via the current shell if this quest lands first) so external Rust consumers can depend on `moq-metrics-client` without keeping hand-written `.rs` files checked into this repository.
 - **Verification:**
-  - Verify bit-for-bit parity between native Rattle and `mir2rs` Rust using the same recorded wire frames, exponential histogram quantiles, canonical query track names, and `metrics_serve` timed groups as the WASM SDK. Check the `metrics_live` column offsets, little-endian values and UTF-8 table through the generated decoder.
+  - Verify bit-for-bit parity between native Rattle, `snek rs verify-package` Rust execution (run through the publish/verify gate), and the WASM SDK using the same recorded wire frames, exponential histogram quantiles, canonical query track names, and `metrics_serve` timed groups. Check the `metrics_live` column offsets, little-endian values and UTF-8 table through the generated decoder.
   - End-to-end test emitter push and live+historical query subscriptions against `moq-metrics`.
 
 Decided 2026-12-28 (afk, `/quest-afk` anti-misuse contract):

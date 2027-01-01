@@ -15,8 +15,8 @@ Non-goals: modifying `moq-dev/moq` directly in this repo (upstream wiring will r
     - Gauges: `moq.sessions_active`, `moq.announced` (boolean/start timestamp per side), `moq.viewers_active`.
     - ExponentialHistograms (byte-weighted): `moq.egress_lag_ms`, `moq.ingress_drift_ms`.
     - Structured `Event`s (with `(verified_principal, run_id, seq)`): `moq.session.refused`, `moq.session.failed`, `moq.session.summary` (matching `moq-stats`'s `Outcome` taxonomy).
-- **Relay emitter bridge (`rs/moq-metrics-relay/`):**
-  - Drains `moq_net::stats::Registry` (or hooks directly into relay events) and pushes compact columnar batches over `kixel-net` `PUBLISH`, replacing per-node JSON snapshot broadcasts and custom `grace`/`epoch` folding.
+- **Native Rattle relay emitter adapter (`rattle/metrics_relay/`):**
+  - Implement the relay semantic-convention adapter in proven Rattle (`rattle/metrics_relay/`, built on `rattle/metrics_client/` and `rattle/metrics_push/`), pushing compact columnar batches over `kixel-net` `PUBLISH` and replacing per-node JSON snapshot broadcasts and custom `grace`/`epoch` folding; expose `[rs]` exports for `snek rs materialize` only if downstream `moq-relay` still needs a transitional Rust package while completing its own Rattle migration (no permanent hand-written Rust in `rs/moq-metrics-relay/`).
   - **Unparseable broadcast path isolation:** before pushing a batch, map every broadcast path through `metrics_core::Scope::parse`; if a peer attempts to publish a MoQ path containing forbidden segments (`.metrics`, `.overflow`, `.`, `..`, `*`, `**`, control characters, or `> 32` segments / `> 4096` bytes) or a reserved leading-`.self` scope, fold its relay counters into the longest valid parent prefix (or a dedicated sanitized relay invalid-path scope) with a diagnostic counter so one malformed broadcast path can never trigger whole-batch rejection on the relay's shared telemetry stream.
 - **Canonical query catalog for dashboards:**
   - Verify and test standard `metrics_query` v3 pipeline queries (`metrics('<scope>', '<metric>')` with explicit aggregation and relative `by (prefix(relative_depth))`) reproducing every view formerly hand-coded in `moq-stats::aggregate` and downstream aggregators: global totals (`<root>/**`), per-region, per-protocol/tier, per-country, top-N broadcasts, prefix rollups, single-broadcast breakdown, active sessions, `histogram_quantile` lag/drift, and recent history + live tail with `DataQuality` completeness verification.
@@ -25,7 +25,7 @@ Non-goals: modifying `moq-dev/moq` directly in this repo (upstream wiring will r
 
 ## Required
 
-- [Zero-divergence Rust emitter and query SDK (moq-metrics-client)](/quest/m4/rust-client-sdk.md) - builds on the Rust emitter and query SDKs
+- [Rattle-first emitter and query client SDK (published to Rust via snek rs materialize)](/quest/m4/rust-client-sdk.md) - builds on the native-Rattle emitter and query client SDK
 - [kixel-net PUBLISH ingest listener and emitter in native Rattle](/quest/m3/kixel-push-ingest.md) - enforces collector-side ACK, dedup, and reserved `moq.*` authorization tested end to end
 
 ## Related

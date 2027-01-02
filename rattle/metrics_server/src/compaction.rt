@@ -44,18 +44,20 @@ impl Compaction {
     #[unconfined]
     fn tenant(&self, store_of: &Store, rest: &mut Rest, directory: &str, known: Option<Compactor>) -> Result<Option<Compactor>, Fault> {
         let prefix = join(&[directory, "/"]).map_err(disk)?;
-        // Snapshot the engine before listing this tenant. A publication bound belongs in this cut.
+        // Cut before listing, while publication and the clock are locked.
         let held = store_of.take();
         let time = held.engine.retention_time();
+        let before = held.engine.store().compact_before();
         store_of.give(held);
         if time.is_none() { return Ok(known); }
+        let before = before.map_err(store)?;
         let keys = store_of.objects().list(prefix.as_str(), None).map_err(disk)?;
         let mut compactor = match known { Some(compactor) => compactor, None => match self.first(store_of, prefix.as_str(), &keys)? { Some(compactor) => compactor, None => return Ok(None) } };
         for key in &keys {
             if compactor.has(key.as_str()) { continue; }
             if rest.sleep(0) { return Ok(None); }
             let tail = store_of.tail(key.as_str())?;
-            compactor.add_tail(key.as_str(), tail.bytes(), tail.total()).map_err(store)?;
+            compactor.add_tail(key.as_str(), tail.bytes(), tail.total(), before).map_err(store)?;
         }
         let made = make(store_of, rest, &mut compactor);
         // On a full disk nothing can be made, and this is what makes room.

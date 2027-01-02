@@ -85,8 +85,8 @@ struct Bins {
     bounds: Option<(u64, u64)>,
 }
 
-/// A rollup of a gauge: least, greatest, sum, count, last and its time. Floats go by their bits.
-type Gauges = (u64, u64, u128, u64, u64, u64);
+/// A rollup of a gauge: least, greatest, sum, count, last, its time and ordinal. Floats go by their bits.
+type Gauges = (u64, u64, u128, u64, u64, u64, u64);
 
 /// The values of a chunk as the test means them, floats by their bits.
 #[derive(Clone, Debug, PartialEq)]
@@ -212,27 +212,33 @@ fn values(data: &Data, kind: SeriesKind) -> Values {
         Data::Rollups(items) if kind == SeriesKind::GaugeIntRollup => Values::IntRollups(
             items
                 .iter()
-                .map(|&(min, max, sum, count, last, last_ts_ms)| IntRollup {
-                    min: min as i64,
-                    max: max as i64,
-                    sum: sum as i128,
-                    count,
-                    last: last as i64,
-                    last_ts_ms,
-                })
+                .map(
+                    |&(min, max, sum, count, last, last_ts_ms, written)| IntRollup {
+                        written,
+                        min: min as i64,
+                        max: max as i64,
+                        sum: sum as i128,
+                        count,
+                        last: last as i64,
+                        last_ts_ms,
+                    },
+                )
                 .collect(),
         ),
         Data::Rollups(items) => Values::RealRollups(
             items
                 .iter()
-                .map(|&(min, max, sum, count, last, last_ts_ms)| RealRollup {
-                    min: finite(min),
-                    max: finite(max),
-                    sum: finite(sum as u64),
-                    count,
-                    last: finite(last),
-                    last_ts_ms,
-                })
+                .map(
+                    |&(min, max, sum, count, last, last_ts_ms, written)| RealRollup {
+                        written,
+                        min: finite(min),
+                        max: finite(max),
+                        sum: finite(sum as u64),
+                        count,
+                        last: finite(last),
+                        last_ts_ms,
+                    },
+                )
                 .collect(),
         ),
         Data::Bins(items) => Values::Histograms(
@@ -284,7 +290,15 @@ fn samples(chunk: &Chunk) -> Samples {
                 .map(|at| chunk.int_rollup(at).unwrap())
                 .map(|it| {
                     let (min, max, last) = (it.min as u64, it.max as u64, it.last as u64);
-                    (min, max, it.sum as u128, it.count, last, it.last_ts_ms)
+                    (
+                        min,
+                        max,
+                        it.sum as u128,
+                        it.count,
+                        last,
+                        it.last_ts_ms,
+                        it.written,
+                    )
                 })
                 .collect(),
         ),
@@ -294,7 +308,15 @@ fn samples(chunk: &Chunk) -> Samples {
                 .map(|it| {
                     let [min, max, sum, last] =
                         [it.min, it.max, it.sum, it.last].map(|it| it.get().to_bits());
-                    (min, max, sum.into(), it.count, last, it.last_ts_ms)
+                    (
+                        min,
+                        max,
+                        sum.into(),
+                        it.count,
+                        last,
+                        it.last_ts_ms,
+                        it.written,
+                    )
                 })
                 .collect(),
         ),
@@ -396,13 +418,13 @@ fn random_rollup(rng: &mut Rng, is_int: bool) -> Gauges {
         all.sort();
         let sum = i128::from(all[1]) * i128::from(count);
         let [min, last, max] = all.map(|it| it as u64);
-        return (min, max, sum as u128, count, last, last_ts_ms);
+        return (min, max, sum as u128, count, last, last_ts_ms, rng.wide());
     }
     let mut all = [(); 3].map(|()| random_float(rng, true));
     all.sort_by(f64::total_cmp);
     let [min, last, max] = all.map(f64::to_bits);
     let sum = random_float(rng, true).to_bits().into();
-    (min, max, sum, count, last, last_ts_ms)
+    (min, max, sum, count, last, last_ts_ms, rng.wide())
 }
 
 fn random_data(rng: &mut Rng, kind: SeriesKind, count: usize) -> Data {
@@ -583,6 +605,7 @@ fn label(key: &str, value: &str, is_folded: bool) -> Label {
 fn meta(codec: Codec) -> Meta {
     Meta {
         resolution: Resolution::Raw,
+        written: Some(WriteSpan { first: 1, last: 1 }),
         codec,
         range: TimeRange::closed(START, END).unwrap(),
         cursor_spans: vec![],
@@ -1242,6 +1265,7 @@ fn readable(chunk: &Chunk) -> Option<Samples> {
 /// What a footer says of its block, without the types that only the crate can compare.
 #[derive(Debug, PartialEq)]
 struct Stated {
+    written: Option<WriteSpan>,
     resolution: Resolution,
     codec: Codec,
     range: (u64, u64),
@@ -1316,6 +1340,7 @@ fn contents(index: &Index, block: &[u8]) -> Option<Contents> {
     Some(Contents {
         meta: Stated {
             resolution: index.resolution(),
+            written: index.written(),
             codec: index.codec(),
             range: index.time_range(),
             cursor_spans: (0..).map_while(|at| index.cursor_span(at)).collect(),
@@ -1338,6 +1363,7 @@ fn survives(index: &Index, block: &[u8]) -> Option<bool> {
     let (start_ms, end_ms) = own.range;
     let meta = Meta {
         resolution: own.resolution,
+        written: own.written,
         codec: own.codec,
         range: TimeRange::closed(start_ms, end_ms).expect("a block has a closed range"),
         cursor_spans: own.cursor_spans.clone(),
@@ -1653,15 +1679,18 @@ fn page_answer(index: &Index, at: usize, bytes: &[u8]) -> String {
                     let it = chunk.int_rollup(at).unwrap();
                     let (sum, count) = (it.sum, it.count);
                     format!(
-                        "{} {} {sum} {count} {} {}",
-                        it.min, it.max, it.last, it.last_ts_ms
+                        "{} {} {sum} {count} {} {} {}",
+                        it.min, it.max, it.last, it.last_ts_ms, it.written
                     )
                 }
                 SeriesKind::GaugeFloatRollup => {
                     let it = chunk.real_rollup(at).unwrap();
                     let [min, max, sum, last] =
                         [it.min, it.max, it.sum, it.last].map(|it| it.get().to_bits());
-                    format!("{min} {max} {sum} {} {last} {}", it.count, it.last_ts_ms)
+                    format!(
+                        "{min} {max} {sum} {} {last} {} {}",
+                        it.count, it.last_ts_ms, it.written
+                    )
                 }
                 _ => chunk.real(at).unwrap().get().to_bits().to_string(),
             });
@@ -1681,6 +1710,7 @@ fn records_answers_for_wasm32() {
     let footer_len = Trailer::read(&block).unwrap().footer_len as usize;
     let footer = &block[block.len() - TRAILER - footer_len..block.len() - TRAILER];
     let mut parity = fuzz::Parity::new();
+    parity.add("golden", &block, "ok");
     let rng = &mut Rng::new(1);
     for _ in 0..fuzz::iterations(1000) {
         // Without matching hashes hardly anything gets past the trailer.
@@ -1845,7 +1875,7 @@ fn the_builder_refuses_what_no_reader_would_take() {
     assert!(!resetting(SeriesKind::CounterInt, vec![3]));
     assert!(!resetting(SeriesKind::EventCount, vec![3]));
 
-    // The last value of a rollup lies between its bounds, and there is one.
+    // The last value of a rollup lies between its bounds, even for a correction.
     let rollup = |min, max, last, count| {
         let (int, sum, last_ts_ms) = (
             SeriesKind::GaugeIntRollup,
@@ -1853,6 +1883,7 @@ fn the_builder_refuses_what_no_reader_would_take() {
             5,
         );
         let it = IntRollup {
+            written: 1,
             min,
             max,
             sum,
@@ -1862,6 +1893,7 @@ fn the_builder_refuses_what_no_reader_would_take() {
         };
         let real = |it: i64| Finite::new(it as f64).unwrap();
         let same = RealRollup {
+            written: 1,
             min: real(min),
             max: real(max),
             sum: real(sum as i64),
@@ -1880,7 +1912,7 @@ fn the_builder_refuses_what_no_reader_would_take() {
         is_kept
     };
     assert!(rollup(-1, 3, 3, 2) && rollup(2, 2, 2, 1));
-    assert!(!rollup(-1, 3, 4, 2) && !rollup(-1, 3, -2, 2) && !rollup(2, 2, 2, 0));
+    assert!(!rollup(-1, 3, 4, 2) && !rollup(-1, 3, -2, 2) && rollup(2, 2, 2, 0));
 }
 
 fn gauge_at(scope: Option<Scope>, class: OverflowClass, metric: &str) -> Series {
@@ -2249,6 +2281,7 @@ fn footers_keep_where_a_block_came_from() {
     };
     let whole = Meta {
         resolution: Resolution::OneHour,
+        written: None,
         cursor_spans: vec![span(1, 5), span(9, u64::MAX)],
         import_batch_hashes: vec![hash(7), hash(3)],
         replaces: vec![hash(u128::MAX)],
@@ -2428,6 +2461,7 @@ fn duplicate_event_keys_are_rejected_even_on_a_page_boundary() {
 #[test]
 fn integer_rollup_sums_are_bounded_by_their_extrema() {
     let impossible = IntRollup {
+        written: 1,
         min: 0,
         max: 1,
         sum: 3,
@@ -2501,6 +2535,7 @@ fn forged_column(block: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
 fn hostile_columns() -> Vec<Vec<u8>> {
     let mut cases = vec![];
     let rollup = IntRollup {
+        written: 1,
         min: 0,
         max: 1,
         sum: 1,
@@ -2715,8 +2750,8 @@ fn page_directories_agree_with_a_scan_and_are_charged_to_the_cache() {
 }
 
 #[test]
-fn raw_blocks_match_the_original_mb04_writer() {
-    // Length-delimited output of the e8d21133 builder. Keep libzstd versions out of this vector.
+fn raw_blocks_match_the_ordered_mb04_writer() {
+    // Length-delimited MB04 blocks with randomized rollup ordinals. Keep libzstd versions out of this vector.
     let mut bytes = Vec::new();
     let raw = (0..400).step_by(2).map(|seed| build(&random(seed), seed));
     for block in std::iter::once(golden_block().unwrap()).chain(raw) {
@@ -2726,8 +2761,8 @@ fn raw_blocks_match_the_original_mb04_writer() {
     assert_eq!(
         BlockHash::of(&bytes).unwrap(),
         BlockHash {
-            high: 0xfef35a36eb7ddf600794ceec048a243a,
-            low: 0x5afeb7adf630bf8f366496d8e7579963,
+            high: 0x21a03850e297a9594576e40e1b1fd9c1,
+            low: 0xe50b5c3c136fae8f9a8cdb43babc01c5,
         }
     );
 }
@@ -2861,4 +2896,95 @@ fn footer_page_limits_remain_distinct_from_allocation_refusal() {
         Index::open(&bytes, bytes.len() as u64).err(),
         Some(BlockError::Limit)
     );
+}
+
+#[test]
+fn raw_spans_are_mandatory_and_cannot_wrap() {
+    let build = |written| {
+        let mut meta = meta(Codec::Raw);
+        meta.written = written;
+        let mut builder = BlockBuilder::new(meta, 1);
+        builder
+            .push_series(gauge_at(Some(scope("a")), OverflowClass::Exact, "m"))
+            .unwrap();
+        builder.build()
+    };
+    for span in [
+        None,
+        Some(WriteSpan { first: 0, last: 2 }),
+        Some(WriteSpan { first: 8, last: 7 }),
+    ] {
+        assert_eq!(build(span).err(), Some(BlockError::Invalid));
+    }
+    let span = WriteSpan {
+        first: 1,
+        last: u64::MAX,
+    };
+    let bytes = build(Some(span)).unwrap().seal().unwrap().bytes;
+    assert_eq!(open_block(&bytes).unwrap().written(), Some(span));
+    let mut footer = footer_of(&bytes);
+    assert_eq!(&footer[..2], &[3, 1]);
+    for first in [0, 2] {
+        footer[1] = first;
+        assert_eq!(
+            open_block(&resealed(&bytes, &footer)).err(),
+            Some(BlockError::Invalid)
+        );
+    }
+}
+
+#[test]
+fn gauge_rollups_keep_nonmonotone_ordinals_and_zero_count_corrections() {
+    let ordinals = [0, 1, u64::MAX, 1 << 63, 1, 0];
+    let times: Vec<_> = (START..).take(ordinals.len()).collect();
+    let zero = Finite::new(0.0).unwrap();
+    let one = Finite::new(1.0).unwrap();
+    for real in [false, true] {
+        let (kind, values) = if real {
+            let items = times
+                .iter()
+                .zip(ordinals)
+                .map(|(&last_ts_ms, written)| RealRollup {
+                    min: one,
+                    max: one,
+                    last: one,
+                    sum: zero,
+                    count: 0,
+                    last_ts_ms,
+                    written,
+                })
+                .collect();
+            (SeriesKind::GaugeFloatRollup, Values::RealRollups(items))
+        } else {
+            let items = times
+                .iter()
+                .zip(ordinals)
+                .map(|(&last_ts_ms, written)| IntRollup {
+                    min: 1,
+                    max: 1,
+                    last: 1,
+                    sum: 0,
+                    count: 0,
+                    last_ts_ms,
+                    written,
+                })
+                .collect();
+            (SeriesKind::GaugeIntRollup, Values::IntRollups(items))
+        };
+        let bytes = one_page(
+            Chunk::new(kind, times.clone(), vec![], vec![], values, vec![], None).unwrap(),
+        );
+        let index = open_block(&bytes).unwrap();
+        let chunks = all_chunks(&index, &bytes);
+        for (i, expected) in ordinals.into_iter().enumerate() {
+            let (written, count) = if real {
+                let v = chunks[0].real_rollup(i).unwrap();
+                (v.written, v.count)
+            } else {
+                let v = chunks[0].int_rollup(i).unwrap();
+                (v.written, v.count)
+            };
+            assert_eq!((written, count), (expected, 0));
+        }
+    }
 }

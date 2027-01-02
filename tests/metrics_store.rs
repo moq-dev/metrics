@@ -2987,6 +2987,7 @@ fn random_raw_block(rng: &mut fuzz::Rng) -> (String, Vec<u8>) {
     let mut builder = b::BlockBuilder::new(
         b::Meta {
             resolution: b::Resolution::Raw,
+            written: Some(b::WriteSpan { first: 1, last: 1 }),
             codec: b::Codec::Raw,
             range: b::TimeRange::closed(NOW, end).unwrap(),
             cursor_spans: vec![b::CursorSpan {

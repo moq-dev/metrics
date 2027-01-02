@@ -194,14 +194,6 @@ impl Provenance {
         }
     { Ok(are_apart(&self.beside(other)?)) }
 
-    /// The cursor hull, only when all the stretches belong to one ring. They are sorted by source.
-    pub(crate) fn ring_span(&self) -> Option<CursorSpan> {
-        let first = self.stretches.first()?;
-        let last = self.stretches.last()?;
-        if first.source.class != 0 || first.source != last.source { return None; }
-        Some(CursorSpan { ring_epoch: first.source.low, min_cursor: first.first, max_cursor: last.last })
-    }
-
     /// The parts of a footer, in its order.
     pub fn spans(&self) -> Result<Vec<CursorSpan>, CompactError> {
         let mut spans = Vec::new();
@@ -228,6 +220,11 @@ impl Provenance {
 #[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
 struct Claim { source: Source, first: u64, shortness: u64, smallness: u128, at: usize }
 
+/// A source of one's own allows a rollup. A raw merge must also avoid
+/// partial repeats, even if the ordinals of the blocks are disjoint.
+#[derive(Copy, Clone, Drop)]
+pub(crate) struct Ownership { pub(crate) own: bool, pub(crate) shared: bool }
+
 /// What many blocks have, to find those that only repeat others.
 #[derive(Drop)]
 pub(crate) struct Claims { all: Vec<Claim> }
@@ -247,17 +244,102 @@ impl Claims {
     /// Marks each block that has a stretch of its own, which is inside no other one. What the others have is all in
     /// marked blocks, as the widest stretch around each of theirs belongs to one. So a block that another
     /// has all of stays unmarked, and of equal blocks only the first is marked.
-    pub(crate) fn mark_own(mut self, marks: &mut [bool]) -> Result<(), CompactError> {
+    pub(crate) fn mark_own(mut self, marks: &mut [Ownership]) -> Result<(), CompactError> {
         sort(&mut self.all)?;
-        let mut widest: Option<(Source, u64)> = None;
+        let mut widest: Option<&Claim> = None;
         for claim in &self.all {
-            let is_inside = match widest { Some((source, shortness)) => source == claim.source && shortness <= claim.shortness, None => false };
-            if is_inside { continue; }
-            widest = Some((claim.source, claim.shortness));
-            if let Some(mark) = marks.get_mut(claim.at) { *mark = true; }
+            if let Some(prior) = widest {
+                if prior.source == claim.source && claim.first <= u64::MAX - prior.shortness {
+                    marks.get_mut(prior.at).ok_or(CompactError::Invalid)?.shared = true;
+                    marks.get_mut(claim.at).ok_or(CompactError::Invalid)?.shared = true;
+                    if prior.shortness <= claim.shortness { continue; }
+                }
+            }
+            widest = Some(claim);
+            marks.get_mut(claim.at).ok_or(CompactError::Invalid)?.own = true;
         }
         Ok(())
     }
+}
+
+/// Sweep by source and first cursor. A query at a raw span's last
+/// cursor sees exactly the rollup starts at or before it. Among those,
+/// take the greatest rank whose end reaches the raw span's first cursor.
+/// A Fenwick tree over reversed ends keeps this logarithmic even when
+/// a listing has many copies of the same covered source.
+#[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
+struct Crossing { source: Source, at: u64, query: bool, other: u64, place: usize }
+
+pub(crate) fn covered_ranks(rollups: &[(&Provenance, usize)], known: &[Provenance], ranks: &mut Vec<usize>) -> Result<(), CompactError> {
+    let mut events = Vec::new();
+    let mut ends = Vec::new();
+    for (provenance, rank) in rollups {
+        for span in &provenance.stretches {
+            let start = Crossing { source: span.source, at: span.first, query: false, other: span.last, place: *rank };
+            events.try_push(start).map_err(|_| CompactError::Allocation)?;
+            ends.try_push((span.source, span.last)).map_err(|_| CompactError::Allocation)?;
+        }
+    }
+    for provenance in known {
+        let place = ranks.len();
+        ranks.try_push(0).map_err(|_| CompactError::Allocation)?;
+        for span in &provenance.stretches {
+            let query = Crossing { source: span.source, at: span.last, query: true, other: span.first, place };
+            events.try_push(query).map_err(|_| CompactError::Allocation)?;
+        }
+    }
+    sort(&mut events)?;
+    sort(&mut ends)?;
+    let mut tree = Vec::new();
+    tree.try_resize(ends.len(), 0usize).map_err(|_| CompactError::Allocation)?;
+    for event in events {
+        let before = ends.partition_point(|end| *end < (event.source, event.other));
+        let mut i = ends.len().saturating_sub(before);
+        // Each step clears the lowest set bit or moves it up. A u64
+        // bounds the index width on both native and wasm32.
+        for _ in 0..u64::BITS {
+            if i == 0 || i > tree.len() { break; }
+            let cell = tree.get_mut(i.saturating_sub(1)).ok_or(CompactError::Invalid)?;
+            if event.query {
+                let rank = ranks.get_mut(event.place).ok_or(CompactError::Invalid)?;
+                *rank = (*rank).max(*cell);
+                i &= i.saturating_sub(1);
+            } else {
+                *cell = (*cell).max(event.place);
+                i = i.saturating_add(i & 0usize.wrapping_sub(i));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
+struct Numbered { ordinal: u64, hash: Option<BlockHash>, at: usize }
+
+/// Legacy sources precede every numbered block. Only they need the
+/// fallback comparison by provenance. Numbered ties use the object hash.
+pub fn ordered_blocks(blocks: &[(&Provenance, u64, u64, Option<BlockHash>)]) -> Result<Vec<usize>, CompactError> {
+    let mut legacy = Vec::new();
+    let mut places = Vec::new();
+    let mut numbered = Vec::new();
+    let mut out = Vec::new();
+    out.try_reserve_exact(blocks.len()).map_err(|_| CompactError::Allocation)?;
+    for (at, block) in blocks.iter().enumerate() {
+        if block.2 == 0 {
+            legacy.try_push((block.0, block.1)).map_err(|_| CompactError::Allocation)?;
+            places.try_push(at).map_err(|_| CompactError::Allocation)?;
+        } else {
+            numbered.try_push(Numbered { ordinal: block.2, hash: block.3, at }).map_err(|_| CompactError::Allocation)?;
+        }
+    }
+    if !legacy.is_empty() {
+        for place in in_write_order(&legacy)? {
+            out.try_push(*places.get(place).ok_or(CompactError::Invalid)?).map_err(|_| CompactError::Allocation)?;
+        }
+    }
+    sort(&mut numbered)?;
+    for it in numbered { out.try_push(it.at).map_err(|_| CompactError::Allocation)?; }
+    Ok(out)
 }
 
 /// What tells which of two blocks was written last: the source that got furthest in time, and how far the block has it.

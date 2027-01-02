@@ -107,7 +107,7 @@ fn charge(bytes: &mut u64, more: u64) -> Result<(), QueryError> {
 /// stable merge. A Chunk here owns typed vectors, with no page encoding.
 #[derive(Drop)]
 enum Collected {
-    Ordered { kind: SeriesKind, times: Vec<u64>, starts: Vec<Option<u64>>, resets: Vec<u64>, values: Values, ends: Vec<u64> },
+    Ordered { kind: SeriesKind, writes: Vec<(usize, u64)>, times: Vec<u64>, starts: Vec<Option<u64>>, resets: Vec<u64>, values: Values, ends: Vec<u64> },
     Merge(Samples),
 }
 
@@ -120,7 +120,7 @@ impl Collected {
             SeriesKind::GaugeFloat => Values::Reals(Vec::new()),
             _ => return Collected::Merge(Samples::new(kind)),
         };
-        Collected::Ordered { kind, times: Vec::new(), starts: Vec::new(), resets: Vec::new(), values, ends: Vec::new() }
+        Collected::Ordered { kind, writes: Vec::new(), times: Vec::new(), starts: Vec::new(), resets: Vec::new(), values, ends: Vec::new() }
     }
 
     fn kind(&self) -> SeriesKind {
@@ -130,7 +130,7 @@ impl Collected {
     fn finish(self) -> Result<(Option<Chunk>, bool), QueryError> {
         match self {
             Collected::Merge(samples) => samples.chunk(None).map_err(of_compact),
-            Collected::Ordered { kind, times, starts, resets, values, ends } => {
+            Collected::Ordered { kind, times, starts, resets, values, ends, .. } => {
                 if times.is_empty() && ends.is_empty() { return Ok((None, true)); }
                 Ok((Some(Chunk::new(kind, times, starts, resets, values, ends, None).map_err(of_block)?), true))
             }
@@ -138,13 +138,19 @@ impl Collected {
     }
 
     fn merge(&mut self) -> Result<&mut Samples, QueryError> {
-        if let Collected::Ordered { kind, .. } = self {
+        if let Collected::Ordered { kind, writes, .. } = self {
+            let writes = std::mem::replace(writes, Vec::new());
             let empty = Collected::Merge(Samples::new(*kind));
             let (columns, _) = std::mem::replace(self, empty).finish()?;
             let Collected::Merge(samples) = self else { return Err(QueryError::Invalid); };
             if let Some(chunk) = columns {
+                let mut next = 0usize;
+                let mut written = 0u64;
                 for (at, time) in chunk.timestamps().iter().enumerate() {
-                    let (_, sample) = sample_of(&chunk, at, *time)?.ok_or(QueryError::Invalid)?;
+                    if let Some((first, ordinal)) = writes.get(next) {
+                        if *first == at { written = *ordinal; next = next.saturating_add(1); }
+                    }
+                    let (_, sample) = sample_of(&chunk, at, *time, written)?.ok_or(QueryError::Invalid)?;
                     samples.push(*time, chunk.start_ms(at), chunk.reset_count(at).unwrap_or(0), sample).map_err(of_compact)?;
                 }
                 for end in chunk.ends() { samples.end(*end).map_err(of_compact)?; }
@@ -155,19 +161,26 @@ impl Collected {
     }
 
     fn push(&mut self, time: u64, start: Option<u64>, count: u64, sample: RawSample) -> Result<(), QueryError> {
-        if let Collected::Ordered { times, starts, resets, values, kind, .. } = self {
+        if let Collected::Ordered { times, starts, resets, values, kind, writes, .. } = self {
             if times.last().map_or(true, |last| *last < time) {
                 if !kind.is_gauge() { starts.try_push(start).map_err(|_| QueryError::Allocation)?; }
                 if count != 0 || !resets.is_empty() {
                     if resets.is_empty() { resets.try_resize(times.len(), 0).map_err(|_| QueryError::Allocation)?; }
                     resets.try_push(count).map_err(|_| QueryError::Allocation)?;
                 }
+                // Retain each change of ordinal until a later overlap
+                // can no longer send these columns through merge().
+                if let RawSample::Signed(_, ordinal) | RawSample::Real(_, ordinal) = &sample {
+                    if writes.last().map_or(0, |last| last.1) != *ordinal {
+                        writes.try_push((times.len(), *ordinal)).map_err(|_| QueryError::Allocation)?;
+                    }
+                }
                 times.try_push(time).map_err(|_| QueryError::Allocation)?;
                 return match (values, sample) {
                     (Values::Integers(out), RawSample::Integer(n)) => out.try_push(n).map_err(|_| QueryError::Allocation),
                     (Values::Positives(out), RawSample::Float(n)) => out.try_push(n).map_err(|_| QueryError::Allocation),
-                    (Values::Signed(out), RawSample::Signed(n)) => out.try_push(n).map_err(|_| QueryError::Allocation),
-                    (Values::Reals(out), RawSample::Real(n)) => out.try_push(n).map_err(|_| QueryError::Allocation),
+                    (Values::Signed(out), RawSample::Signed(n, _)) => out.try_push(n).map_err(|_| QueryError::Allocation),
+                    (Values::Reals(out), RawSample::Real(n, _)) => out.try_push(n).map_err(|_| QueryError::Allocation),
                     _ => Err(QueryError::Invalid),
                 };
             }
@@ -362,17 +375,61 @@ impl Gather {
         std::mem::replace(self, next).finish()
     }
 
+    /// Decoded timestamps strictly increase. Copy the selected part of
+    /// an ordered raw gauge in one operation and record one write span.
+    /// A later overlap promotes all columns, including the ordinal runs.
+    fn take_levels(&mut self, name: &Name<'_>, chunk: &Chunk, range: &TimeRange, written: u64) -> Result<Option<usize>, QueryError> {
+        let times = chunk.timestamps();
+        let start = times.partition_point(|ts| *ts < range.start_ms());
+        let end = match range.end_ms() { Some(end) => times.partition_point(|ts| *ts < end), None => times.len() };
+        let selected = times.get(start..end).ok_or(QueryError::Invalid)?;
+        let (Some(first), Some(last)) = (selected.first(), selected.last()) else { return Ok(None); };
+        self.points_left = self.points_left.checked_sub(selected.len()).ok_or(QueryError::Limit)?;
+        let id = self.add_series(name, chunk.kind())?;
+        self.charge(ITEM_BYTES.saturating_mul(selected.len() as u64))?;
+        self.see(*last);
+        let samples = &mut self.series.get_mut(id).ok_or(QueryError::Invalid)?.samples;
+        if let Collected::Ordered { times, writes, values, .. } = samples {
+            if times.last().map_or(true, |prior| prior < first) {
+                if writes.last().map_or(0, |run| run.1) != written {
+                    writes.try_push((times.len(), written)).map_err(|_| QueryError::Allocation)?;
+                }
+                times.try_extend_from_copies(selected).map_err(|_| QueryError::Allocation)?;
+                match (values, chunk.values()) {
+                    (Values::Signed(out), Values::Signed(src)) => out.try_extend_from_copies(src.get(start..end).ok_or(QueryError::Invalid)?).map_err(|_| QueryError::Allocation)?,
+                    (Values::Reals(out), Values::Reals(src)) => out.try_extend_from_copies(src.get(start..end).ok_or(QueryError::Invalid)?).map_err(|_| QueryError::Allocation)?,
+                    (Values::Reals(out), Values::ScaledReals(_, _)) => {
+                        out.try_reserve(selected.len()).map_err(|_| QueryError::Allocation)?;
+                        for at in start..end { out.try_push(chunk.real(at).ok_or(QueryError::Invalid)?).map_err(|_| QueryError::Allocation)?; }
+                    }
+                    _ => return Err(QueryError::Invalid),
+                }
+                return Ok(Some(id));
+            }
+        }
+        let merge = samples.merge()?;
+        for (i, time) in selected.iter().enumerate() {
+            let (_, sample) = sample_of(chunk, start.saturating_add(i), *time, written)?.ok_or(QueryError::Invalid)?;
+            merge.push(*time, None, 0, sample).map_err(of_compact)?;
+        }
+        Ok(Some(id))
+    }
+
     /// Takes the samples of a chunk that are in the range. A gauge that was rolled up counts as its last sample, at the
     /// time of that. A series that was only rolled up in part is one series.
-    pub(crate) fn take_chunk(&mut self, name: &Name<'_>, chunk: &Chunk, range: &TimeRange) -> Result<(), QueryError> {
+    pub(crate) fn take_chunk(&mut self, name: &Name<'_>, chunk: &Chunk, range: &TimeRange, written: u64) -> Result<(), QueryError> {
         let kind = match chunk.kind() { SeriesKind::GaugeIntRollup => SeriesKind::GaugeInt, SeriesKind::GaugeFloatRollup => SeriesKind::GaugeFloat, kind => kind };
         let mut id = None;
-        for (at, ts_ms) in chunk.timestamps().iter().enumerate() {
-            if !range.contains(*ts_ms) { continue; }
-            self.points_left = self.points_left.checked_sub(1).ok_or(QueryError::Limit)?;
-            let (ts_ms, sample) = sample_of(chunk, at, *ts_ms)?.ok_or(QueryError::Invalid)?;
-            let id = match id { Some(id) => id, None => { let fresh = self.add_series(name, kind)?; id = Some(fresh); fresh } };
-            self.push(id, ts_ms, chunk.start_ms(at), chunk.reset_count(at).unwrap_or(0), sample)?;
+        if matches!(chunk.kind(), SeriesKind::GaugeInt | SeriesKind::GaugeFloat) {
+            id = self.take_levels(name, chunk, range, written)?;
+        } else {
+            for (at, ts_ms) in chunk.timestamps().iter().enumerate() {
+                if !range.contains(*ts_ms) { continue; }
+                self.points_left = self.points_left.checked_sub(1).ok_or(QueryError::Limit)?;
+                let (ts_ms, sample) = sample_of(chunk, at, *ts_ms, written)?.ok_or(QueryError::Invalid)?;
+                let id = match id { Some(id) => id, None => { let fresh = self.add_series(name, kind)?; id = Some(fresh); fresh } };
+                self.push(id, ts_ms, chunk.start_ms(at), chunk.reset_count(at).unwrap_or(0), sample)?;
+            }
         }
         for ts_ms in chunk.ends() {
             if !range.contains(*ts_ms) { continue; }
@@ -450,8 +507,8 @@ impl Gather {
                 TailValue::End => { self.end(id, point.timestamp_ms)?; continue; }
                 TailValue::Counter(CounterValue::Integer(value)) => RawSample::Integer(*value),
                 TailValue::Counter(CounterValue::Float(value)) => RawSample::Float(*value),
-                TailValue::Gauge(GaugeValue::Integer(value)) => RawSample::Signed(*value),
-                TailValue::Gauge(GaugeValue::Float(value)) => RawSample::Real(*value),
+                TailValue::Gauge(GaugeValue::Integer(value)) => RawSample::Signed(*value, 0),
+                TailValue::Gauge(GaugeValue::Float(value)) => RawSample::Real(*value, 0),
                 TailValue::Histogram(value) => RawSample::Histogram(metrics_ring::adapter::copy(value).map_err(|error| of_store(crate::flush::of_sketch(error)))?),
             };
             // A flush leaves it out as well.
@@ -544,15 +601,15 @@ struct Found<'a> {
     fields: &'a [(&'a str, &'a str)],
 }
 
-fn sample_of(chunk: &Chunk, at: usize, ts_ms: u64) -> Result<Option<(u64, RawSample)>, QueryError> {
+fn sample_of(chunk: &Chunk, at: usize, ts_ms: u64, written: u64) -> Result<Option<(u64, RawSample)>, QueryError> {
     let sample = match chunk.kind() {
         SeriesKind::CounterInt | SeriesKind::CumulativeInt | SeriesKind::EventCount => chunk.integer(at).map(RawSample::Integer),
         SeriesKind::CounterFloat | SeriesKind::CumulativeFloat => match chunk.real(at) { Some(value) => NonNegativeFinite::new(value.get()).map(RawSample::Float), None => None },
-        SeriesKind::GaugeInt => chunk.signed(at).map(RawSample::Signed),
-        SeriesKind::GaugeFloat => chunk.real(at).map(RawSample::Real),
+        SeriesKind::GaugeInt => chunk.signed(at).map(|v| RawSample::Signed(v, written)),
+        SeriesKind::GaugeFloat => chunk.real(at).map(|v| RawSample::Real(v, written)),
         SeriesKind::Histogram | SeriesKind::CumulativeHistogram => chunk.histogram(at).map_err(of_block)?.map(RawSample::Histogram),
-        SeriesKind::GaugeIntRollup => return Ok(chunk.int_rollup(at).map(|rollup| (rollup.last_ts_ms, RawSample::Signed(rollup.last)))),
-        SeriesKind::GaugeFloatRollup => return Ok(chunk.real_rollup(at).map(|rollup| (rollup.last_ts_ms, RawSample::Real(rollup.last)))),
+        SeriesKind::GaugeIntRollup => return Ok(chunk.int_rollup(at).map(|rollup| (rollup.last_ts_ms, RawSample::Signed(rollup.last, rollup.written)))),
+        SeriesKind::GaugeFloatRollup => return Ok(chunk.real_rollup(at).map(|rollup| (rollup.last_ts_ms, RawSample::Real(rollup.last, rollup.written)))),
     };
     Ok(sample.map(|sample| (ts_ms, sample)))
 }

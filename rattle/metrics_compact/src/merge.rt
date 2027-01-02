@@ -71,7 +71,7 @@ pub struct Merger {
 impl Merger {
     /// Takes the footers of a job's blocks, in the order of `Job::blocks`.
     pub fn new(job: Job, indexes: Vec<Index>, shape: Shape) -> Result<Merger, CompactError> {
-        let Job { output, input, blocks: _, inputs, known, done, replaces } = job;
+        let Job { output, input, blocks: _, inputs, known, done, replaces, ranks, bounds } = job;
         let inputs_len = inputs.len();
         if indexes.len() as u64 != (inputs_len as u64).saturating_add(known.len() as u64) { return refused(CompactError::Invalid); }
         let choices = choose(&done, inputs)?;
@@ -80,6 +80,7 @@ impl Merger {
         let mut start_ms = u64::MAX;
         let mut end_ms = 0u64;
         let mut at = 0usize;
+        let mut written: Option<metrics_block::WriteSpan> = None;
         for index in indexes {
             let is_known = at >= inputs_len;
             let (expected, is_kept) = if is_known {
@@ -89,13 +90,22 @@ impl Merger {
                 let Some(it) = choices.get(at) else { return refused(CompactError::Invalid); };
                 (&it.provenance, it.is_kept)
             };
+            let meta = index.meta();
+            if bounds.get(at) != Some(&(meta.start_ms(), meta.end_ms(), meta.written)) { return refused(CompactError::Invalid); }
             if !fits_job(&index, input, expected)? { return refused(CompactError::Invalid); }
             if is_kept {
                 if !is_known {
+                    if output == Resolution::Raw {
+                        let span = index.meta().written.ok_or(CompactError::Partial)?;
+                        written = Some(match written {
+                            None => span,
+                            Some(old) => metrics_block::WriteSpan { first: old.first.min(span.first), last: old.last.max(span.last) },
+                        });
+                    }
                     start_ms = start_ms.min(index.meta().start_ms());
                     end_ms = end_ms.max(index.meta().end_ms());
                 }
-                heads.try_push(Head::new(index, at, is_known)).map_err(|_| CompactError::Allocation)?;
+                heads.try_push(Head::new(index, at, is_known, ranks.get(at).copied().unwrap_or(0))).map_err(|_| CompactError::Allocation)?;
             }
             at = at.wrapping_add(1);
         }
@@ -110,7 +120,7 @@ impl Merger {
         let (start_ms, end_ms) = aligned(start_ms, end_ms, width)?;
         let Some(range) = TimeRange::closed(start_ms, end_ms) else { return refused(CompactError::Limit); };
         let meta = Meta {
-            resolution: output, codec: shape.codec, range, cursor_spans: kept.spans()?, import_batch_hashes: kept.imports()?, replaces,
+            resolution: output, written, codec: shape.codec, range, cursor_spans: kept.spans()?, import_batch_hashes: kept.imports()?, replaces,
         };
         let mut merger = Merger {
             heads, width, shape, start_ms, end_ms, builder: Some(BlockBuilder::new(meta, shape.page_items)), happenings: Some(Happenings::new()),
@@ -302,17 +312,17 @@ impl Merger {
 
     /// Takes the next chunk of a head into the open series. `false` if its page has to be read first.
     fn take(&mut self, at: usize) -> Result<bool, CompactError> {
-        let (chunk, is_known) = {
+        let (chunk, is_known, written, rank) = {
             let Some(head) = self.heads.get_mut(at) else { return refused(CompactError::Invalid); };
             if let Some(page) = head.wants() { self.waits = Some((at, page)); return Ok(false); }
             let chunk = head.take()?;
             let is_known = head.is_known;
             head.pass();
-            (chunk, is_known)
+            (chunk, is_known, head.index.meta().written.map_or(0, |span| span.last), head.rank)
         };
         self.heap_down(0)?;
         let Some(open) = &mut self.open else { return refused(CompactError::Invalid); };
-        open.points.read(&chunk, is_known)?;
+        open.points.read(&chunk, is_known, written, rank)?;
         if is_known { return Ok(true); }
         open.ends.try_extend_from_copies(chunk.ends()).map_err(|_| CompactError::Allocation)?;
         let latest = chunk.into_latest();

@@ -393,6 +393,35 @@ export function remoteWrite() {
 		const blocks = readdirSync(dir + "/blocks", { recursive: true }).filter((name) => name.endsWith(".blk"));
 		assert.equal(blocks.length, 2);
 	});
+	test("loss matching and PromQL evaluation share one work budget", async () => {
+		const server = await start("serve", fresh("matcher-budget"));
+		const time = Math.floor((await health(server)).now_ms / 1000) - 2;
+		const scope = "soak0/" + "x".repeat(90);
+		const points = [[time * 1000, 1]];
+		const rows = Array.from({ length: 1024 }, (_, i) => ({
+			name: "level", scope, tags: { id: String(i) }, points,
+		}));
+		written(await write(server, request(...rows)), 204, rows.length);
+		// All 33 repetitions stay active until the end of each scope.
+		// Either set of 1,024 matches fits alone. Their union exceeds 2^24.
+		const check = async (metric, status) => {
+			const query = `sum(${metric}{moq_scope!~"${".*".repeat(33)}z"})`;
+			for (const [route, args] of [
+				["query", { query, time }],
+				["query_range", { query, start: time - 1, end: time, step: 1 }],
+			]) {
+				const result = await call(server, "GET", "/api/v1/" + route + "?" + new URLSearchParams(args), { token: "reader" });
+				assert.equal(result.status, status, result.text);
+				if (status === 422) assert.equal(result.body.error, "limit");
+			}
+		};
+		await check("level", 200);
+		const loss = rows.map((_, i) => ({ scope: scope + i, name: "bad", points: [[time * 1000, Infinity]] }));
+		written(await write(server, request({ name: "other", points }, ...loss)), 400, 1);
+		await check("absent_metric", 200);
+		await check("level", 422);
+		await stop(server);
+	});
 	test("invalid-only sends leave no log records, series or blocks", async () => {
 		const dir = fresh("garbage");
 		const server = await start("serve", dir);

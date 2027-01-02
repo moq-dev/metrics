@@ -2,7 +2,7 @@
 //! canonical RLE `start_ms` runs, and a lossless fallback ring for wide timestamps/cursors or mismatched values.
 
 ghost { from native.List use get_elem?, length };
-ghost { from native.Bool use ltb };
+ghost { from native.Bool use leb, ltb };
 ghost { from std.List use ◌++◌ };
 
 use std::marker::Model;
@@ -364,6 +364,199 @@ fn find_extra_idx(extras: &Ring<Extra>, base: u64, off: u64) -> Option<usize>
     None
 }
 
+/// Keeps the runs canonical when the oldest point goes, whose sequence is `base`.
+fn pop_start(starts: &mut Ring<StartRun>, base: u64, next: u64, is_last: bool)
+    ensures { starts.new ≡ record starts.old { items = specs.points.starts_popped base next is_last starts.old.items } }
+{
+    let Some(first) = starts.get(0).copied() else { return; };
+    if first.seq != base { return; }
+    if is_last { starts.pop(); return; }
+    if let Some(second) = starts.get(1).copied() {
+        if second.seq == next {
+            starts.pop();
+            if second.rule.same(StartRule::None) { starts.pop(); }
+            return;
+        }
+    }
+    if let Some(slot) = starts.get_mut(0) { *slot = StartRun { seq: next, rule: first.rule }; }
+}
+
+/// Keeps the runs canonical when a point with this rule comes before the one at `base`, or changes nothing and says so if
+/// there is no room.
+fn lead_start(starts: &mut Ring<StartRun>, base: u64, seq: u64, rule: StartRule, is_first: bool) -> bool
+    ensures {
+        (result ≡ leb (length (specs.points.starts_led base seq rule is_first starts.old.items)) starts.old.capacity)
+        × (starts.new ≡ cond result (record starts.old { items = specs.points.starts_led base seq rule is_first starts.old.items }) starts.old)
+    }
+{
+    if rule.same(StartRule::None) { return true; }
+    let room = starts.capacity() - starts.len();
+    if !is_first {
+        let Some(first) = starts.get(0).copied() else {
+            if room < 2 { return false; }
+            starts.push_first(StartRun { seq: base, rule: StartRule::None });
+            starts.push_first(StartRun { seq, rule });
+            return true;
+        };
+        if first.seq != base {
+            if room < 2 { return false; }
+            starts.push_first(StartRun { seq: base, rule: StartRule::None });
+            starts.push_first(StartRun { seq, rule });
+            return true;
+        }
+        if first.rule.same(rule) {
+            if let Some(slot) = starts.get_mut(0) { *slot = StartRun { seq, rule: first.rule }; }
+            return true;
+        }
+    }
+    if room == 0 { return false; }
+    starts.push_first(StartRun { seq, rule });
+    true
+}
+
+/// Drops the run of the newest point, if it began one.
+fn pop_last_start(starts: &mut Ring<StartRun>, seq: u64)
+    ensures { starts.new ≡ record starts.old { items = specs.points.starts_trimmed seq starts.old.items } }
+{
+    let Some(at) = starts.len().checked_sub(1) else { return; };
+    if starts.get(at).map_or(false, |last| last.seq == seq) { starts.pop_last(); }
+}
+
+fn pop_extra(extras: &mut Ring<Extra>, seq: u64)
+    ensures { extras.new ≡ record extras.old { items = specs.points.extras_popped seq extras.old.items } }
+{ if extras.get(0).map_or(false, |first| first.seq == seq) { extras.pop(); } }
+
+fn pop_last_extra(extras: &mut Ring<Extra>, seq: u64)
+    ensures { extras.new ≡ record extras.old { items = specs.points.extras_trimmed seq extras.old.items } }
+{
+    let Some(at) = extras.len().checked_sub(1) else { return; };
+    if extras.get(at).map_or(false, |last| last.seq == seq) { extras.pop_last(); }
+}
+
+/// Writes the slot of `point`, whichever kind the slots are.
+fn push_slot(slots: &mut PointSlots, point: Point)
+    ensures { slots.new ≡ specs.points.push_slots point slots.old }
+{
+    match slots {
+        PointSlots::Numeric(ring) => { ring.push(encode_slot20(point)); }
+        PointSlots::Histogram(ring) => { ring.push(encode_header(point)); }
+    }
+}
+
+fn lead_slot(slots: &mut PointSlots, point: Point)
+    ensures { slots.new ≡ specs.points.lead_slots point slots.old }
+{
+    match slots {
+        PointSlots::Numeric(ring) => { ring.push_first(encode_slot20(point)); }
+        PointSlots::Histogram(ring) => { ring.push_first(encode_header(point)); }
+    }
+}
+
+fn pop_slot(slots: &mut PointSlots)
+    ensures { slots.new ≡ specs.points.pop_slots slots.old }
+{
+    match slots {
+        PointSlots::Numeric(ring) => { ring.pop(ZERO_SLOT20); }
+        PointSlots::Histogram(ring) => { ring.pop(ZERO_HEADER); }
+    }
+}
+
+fn pop_last_slot(slots: &mut PointSlots)
+    ensures { slots.new ≡ specs.points.trim_slots slots.old }
+{
+    match slots {
+        PointSlots::Numeric(ring) => { ring.pop_last(ZERO_SLOT20); }
+        PointSlots::Histogram(ring) => { ring.pop_last(ZERO_HEADER); }
+    }
+}
+
+fn set_slot(slots: &mut PointSlots, index: usize, point: Point)
+    ensures { slots.new ≡ specs.points.set_slots index point slots.old }
+{
+    match slots {
+        PointSlots::Numeric(ring) => if let Some(slot) = ring.get_mut(index) { *slot = encode_slot20(point); },
+        PointSlots::Histogram(ring) => if let Some(slot) = ring.get_mut(index) { *slot = encode_header(point); },
+    }
+}
+
+/// Moves slots that fit in one chunk to `buf` and returns the old chunk.
+fn swap_small(slots: &mut PointSlots, buf: SmallPoints) -> SmallPoints
+    requires {
+        (specs.points.like_small slots.old buf ≡ true)
+        × (0 < specs.points.small_len buf) × (specs.points.small_len buf ≤ 64)
+        × (0 < specs.points.slots_cap slots.old) × (specs.points.slots_cap slots.old ≤ 64)
+    }
+    ensures {
+        (slots.new ≡ specs.points.rehouse_slots (specs.points.small_len buf) slots.old)
+        × (specs.points.small_len result ≡ specs.points.slots_cap slots.old)
+        × (specs.points.like_small slots.old result ≡ true)
+    }
+{
+    match slots {
+        PointSlots::Numeric(ring) => match buf {
+            SmallPoints::Numeric(buf) => SmallPoints::Numeric(ring.rehouse_small(buf, ZERO_SLOT20)),
+            other => other,
+        },
+        PointSlots::Histogram(ring) => match buf {
+            SmallPoints::Histogram(buf) => SmallPoints::Histogram(ring.rehouse_small(buf, ZERO_HEADER)),
+            other => other,
+        },
+    }
+}
+
+fn add_chunk(slots: &mut PointSlots, capacity: usize, chunk: SmallPoints, table: ChunkTable) -> ChunkTable
+    requires {
+        (specs.points.like_small slots.old chunk ≡ true)
+        × (specs.points.like_table slots.old table ≡ true)
+        × (specs.points.small_len chunk ≡ 64)
+        × (64 ≤ specs.points.slots_cap slots.old)
+        × (specs.points.slots_cap slots.old % 64 ≡ 0)
+        × (specs.points.slots_cap slots.old < capacity)
+        × (capacity ≤ specs.points.slots_cap slots.old + 64)
+        × (capacity ≤ specs.chunks.MAX_CHUNKED_CAP)
+        × (specs.points.table_len table ≡ specs.chunks.chunk_count (specs.points.slots_cap slots.old) + 1)
+    }
+    ensures {
+        (slots.new ≡ specs.points.rehouse_slots capacity slots.old)
+        × (specs.points.table_len result ≡ specs.chunks.chunk_count (specs.points.slots_cap slots.old))
+        × (specs.points.like_table slots.old result ≡ true)
+    }
+{
+    match slots {
+        PointSlots::Numeric(ring) => match chunk {
+            SmallPoints::Numeric(chunk) => match table {
+                ChunkTable::Numeric(table) => ChunkTable::Numeric(ring.grow_chunk(capacity, chunk, table)),
+                other => other,
+            },
+            _ => table,
+        },
+        PointSlots::Histogram(ring) => match chunk {
+            SmallPoints::Histogram(chunk) => match table {
+                ChunkTable::Histogram(table) => ChunkTable::Histogram(ring.grow_chunk(capacity, chunk, table)),
+                other => other,
+            },
+            _ => table,
+        },
+    }
+}
+
+fn drop_chunk(slots: &mut PointSlots, capacity: usize, table: ChunkTable)
+    requires {
+        (specs.points.like_table slots.old table ≡ true)
+        × (64 ≤ capacity)
+        × (capacity < specs.points.slots_cap slots.old)
+        × (specs.points.slots_len slots.old ≤ capacity)
+        × (specs.chunks.chunk_count capacity + 1 ≡ specs.chunks.chunk_count (specs.points.slots_cap slots.old))
+        × (specs.points.table_len table ≡ specs.chunks.chunk_count capacity)
+    }
+    ensures { slots.new ≡ specs.points.rehouse_slots capacity slots.old }
+{
+    match slots {
+        PointSlots::Numeric(ring) => if let ChunkTable::Numeric(table) = table { ring.shrink_chunk(capacity, table); },
+        PointSlots::Histogram(ring) => if let ChunkTable::Histogram(table) = table { ring.shrink_chunk(capacity, table); },
+    }
+}
+
 #[derive(Drop)]
 pub struct PointRing {
     kind: StreamKind,
@@ -587,10 +780,7 @@ impl PointRing {
         if add_extra && self.extras.is_full() { return false; }
 
         let seq = self.base.wrapping_add(len as u64);
-        match &mut self.slots {
-            PointSlots::Numeric(ring) => { ring.push(encode_slot20(point)); }
-            PointSlots::Histogram(ring) => { ring.push(encode_header(point)); }
-        }
+        push_slot(&mut self.slots, point);
         if add_start {
             self.starts.push(StartRun { seq, rule: r });
         }
@@ -610,35 +800,10 @@ impl PointRing {
         let old_base = self.base;
         let new_base = old_base.wrapping_add(1);
         let new_len = old_len - 1;
-        match &mut self.slots {
-            PointSlots::Numeric(ring) => { ring.pop(ZERO_SLOT20); }
-            PointSlots::Histogram(ring) => { ring.pop(ZERO_HEADER); }
-        }
+        pop_slot(&mut self.slots);
         self.base = new_base;
-        if let Some(first) = self.starts.get(0) {
-            if first.seq == old_base {
-                if new_len == 0 {
-                    self.starts.pop();
-                } else if let Some(second) = self.starts.get(1) {
-                    if second.seq == new_base {
-                        let drop_second = second.rule.same(StartRule::None);
-                        self.starts.pop();
-                        if drop_second {
-                            self.starts.pop();
-                        }
-                    } else if let Some(slot) = self.starts.get_mut(0) {
-                        slot.seq = new_base;
-                    }
-                } else if let Some(slot) = self.starts.get_mut(0) {
-                    slot.seq = new_base;
-                }
-            }
-        }
-        if let Some(first) = self.extras.get(0) {
-            if first.seq == old_base {
-                self.extras.pop();
-            }
-        }
+        pop_start(&mut self.starts, old_base, new_base, new_len == 0);
+        pop_extra(&mut self.extras, old_base);
         out
     }
 
@@ -651,44 +816,12 @@ impl PointRing {
         let old_base = self.base;
         let new_base = old_base.wrapping_sub(1);
         let r = rule_of(self.kind, point.timestamp_ms, point.start_ms);
-        let r_is_none = r.same(StartRule::None);
-
-        let starts_mode: u8 = if r_is_none {
-            0
-        } else if old_len == 0 {
-            1
-        } else {
-            match self.starts.get(0) {
-                Some(first) => {
-                    if first.seq == old_base {
-                        if first.rule.same(r) { 2 } else { 1 }
-                    } else {
-                        3
-                    }
-                }
-                None => 3,
-            }
-        };
-        let need_starts: usize = if starts_mode == 0 || starts_mode == 2 { 0 } else if starts_mode == 1 { 1 } else { 2 };
-        if self.starts.capacity() - self.starts.len() < need_starts { return false; }
         let add_extra = !fits_compact(self.kind, point);
         if add_extra && self.extras.is_full() { return false; }
+        if !lead_start(&mut self.starts, old_base, new_base, r, old_len == 0) { return false; }
 
-        match &mut self.slots {
-            PointSlots::Numeric(ring) => { ring.push_first(encode_slot20(point)); }
-            PointSlots::Histogram(ring) => { ring.push_first(encode_header(point)); }
-        }
+        lead_slot(&mut self.slots, point);
         self.base = new_base;
-        if starts_mode == 1 {
-            self.starts.push_first(StartRun { seq: new_base, rule: r });
-        } else if starts_mode == 2 {
-            if let Some(slot) = self.starts.get_mut(0) {
-                slot.seq = new_base;
-            }
-        } else if starts_mode == 3 {
-            self.starts.push_first(StartRun { seq: old_base, rule: StartRule::None });
-            self.starts.push_first(StartRun { seq: new_base, rule: r });
-        }
         if add_extra {
             self.extras.push_first(Extra { seq: new_base, point });
         }
@@ -704,26 +837,9 @@ impl PointRing {
         let last_idx = old_len - 1;
         let out = self.get(last_idx);
         let last_seq = self.base.wrapping_add(last_idx as u64);
-        match &mut self.slots {
-            PointSlots::Numeric(ring) => { ring.pop_last(ZERO_SLOT20); }
-            PointSlots::Histogram(ring) => { ring.pop_last(ZERO_HEADER); }
-        }
-        let sn = self.starts.len();
-        if sn > 0 {
-            if let Some(last) = self.starts.get(sn - 1) {
-                if last.seq == last_seq {
-                    self.starts.pop_last();
-                }
-            }
-        }
-        let en = self.extras.len();
-        if en > 0 {
-            if let Some(last) = self.extras.get(en - 1) {
-                if last.seq == last_seq {
-                    self.extras.pop_last();
-                }
-            }
-        }
+        pop_last_slot(&mut self.slots);
+        pop_last_start(&mut self.starts, last_seq);
+        pop_last_extra(&mut self.extras, last_seq);
         out
     }
 
@@ -742,18 +858,7 @@ impl PointRing {
         let was_compact = fits_compact(self.kind, old_point);
         let now_compact = fits_compact(self.kind, new_point);
         if was_compact != now_compact { return false; }
-        match &mut self.slots {
-            PointSlots::Numeric(ring) => {
-                if let Some(slot) = ring.get_mut(index) {
-                    *slot = encode_slot20(new_point);
-                }
-            }
-            PointSlots::Histogram(ring) => {
-                if let Some(head) = ring.get_mut(index) {
-                    *head = encode_header(new_point);
-                }
-            }
-        }
+        set_slot(&mut self.slots, index, new_point);
         if !was_compact {
             if let Some(pos) = find_extra_idx(&self.extras, self.base, index as u64) {
                 if let Some(e) = self.extras.get_mut(pos) {
@@ -779,13 +884,7 @@ impl PointRing {
             × (specs.points.small_len result ≡ self.old.capacity)
             × (specs.points.small_matches self.old.kind result ≡ true)
         }
-    {
-        match (&mut self.slots, slots) {
-            (PointSlots::Numeric(ring), SmallPoints::Numeric(buf)) => SmallPoints::Numeric(ring.rehouse_small(buf, ZERO_SLOT20)),
-            (PointSlots::Histogram(ring), SmallPoints::Histogram(buf)) => SmallPoints::Histogram(ring.rehouse_small(buf, ZERO_HEADER)),
-            (_, other) => other,
-        }
-    }
+    { swap_small(&mut self.slots, slots) }
 
     /// Appends one 64-slot chunk when `capacity` is a positive multiple of 64.
     pub fn grow_chunk(&mut self, new_capacity: usize, new_chunk: SmallPoints, new_table: ChunkTable) -> ChunkTable
@@ -805,17 +904,7 @@ impl PointRing {
             × (specs.points.table_len result ≡ specs.chunks.chunk_count self.old.capacity)
             × (specs.points.table_matches self.old.kind result ≡ true)
         }
-    {
-        match (&mut self.slots, new_chunk, new_table) {
-            (PointSlots::Numeric(ring), SmallPoints::Numeric(chunk), ChunkTable::Numeric(table)) => {
-                ChunkTable::Numeric(ring.grow_chunk(new_capacity, chunk, table))
-            }
-            (PointSlots::Histogram(ring), SmallPoints::Histogram(chunk), ChunkTable::Histogram(table)) => {
-                ChunkTable::Histogram(ring.grow_chunk(new_capacity, chunk, table))
-            }
-            (_, _, other) => other,
-        }
-    }
+    { add_chunk(&mut self.slots, new_capacity, new_chunk, new_table) }
 
     /// Undoes `grow_chunk`, removing one 64-slot chunk without allocating.
     pub fn shrink_chunk(&mut self, old_capacity: usize, old_table: ChunkTable)
@@ -828,13 +917,7 @@ impl PointRing {
             × (specs.points.table_len old_table ≡ specs.chunks.chunk_count old_capacity)
         }
         ensures { self.new ≡ specs.points.rehoused old_capacity self.old }
-    {
-        match (&mut self.slots, old_table) {
-            (PointSlots::Numeric(ring), ChunkTable::Numeric(table)) => ring.shrink_chunk(old_capacity, table),
-            (PointSlots::Histogram(ring), ChunkTable::Histogram(table)) => ring.shrink_chunk(old_capacity, table),
-            _ => {}
-        }
-    }
+    { drop_chunk(&mut self.slots, old_capacity, old_table) }
 
     /// Replaces the backing buffer of `starts` without changing logical items.
     pub fn rehouse_starts(&mut self, slots: Vec<Option<StartRun>>) -> Vec<Option<StartRun>>

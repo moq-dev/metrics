@@ -1,0 +1,478 @@
+-- What each change of a compact ring makes of its points, for canonical parts.
+from RattleGenerated.Prelude use ThisTarget
+mod Ends ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌%◌, ◌<◌, ◌≤◌
+from Rattle.metrics_ring.crate.proofs.Canon use canon
+from Rattle.metrics_ring.crate.proofs.Edits use
+    extras_after_pop, extras_after_set, extras_after_trim, extras_unset, split_last, starts_after_lead, starts_after_pop, starts_after_set, starts_after_trim
+from Rattle.metrics_ring.crate.proofs.Points use
+    extra_count_snoc, extras_list_len, extras_list_snoc, points_valid_facts, rle_count_snoc, slots_match_len, starts_runs_len, starts_runs_snoc
+from Rattle.metrics_ring.crate.proofs.Circle use take_short
+from Rattle.metrics_ring.crate.proofs.Window use newest_off_more
+from Rattle.metrics_ring.specs.Chunks use MAX_CHUNKED_CAP
+from Rattle.metrics_ring.specs.Parts use RingParts
+from Rattle.metrics_ring.specs.Points use
+    can_push, can_push_first, eq_bool, lead_slots, like_small, like_table, pop_slots, PointsModel, push_slots, rehouse_slots, revalued, set_slots, small_matches, table_matches, trim_slots, wrap_sub,
+    popped as model_popped, popped_last as model_trimmed, pushed as model_pushed, pushed_first as model_led, rehoused as model_rehoused,
+    decode_all, encode_header, encode_slot20, extra_count, extras_list, extras_popped, extras_trimmed, fits_compact, last_rule, rle_count, rule_eq, rule_of, slots_cap,
+    slots_len, SlotsMatch, starts_led, starts_popped, starts_runs, starts_trimmed, U64_MOD, Valid, ValidPoint, ValidPoints
+from Rattle.metrics_ring.specs.Ring use newest_off, oldest_off, popped, popped_last, pushed, pushed_first, written
+from Rattle.metrics_ring.specs.Series use histogrammed
+from RattleGenerated.Prelude use Bool, cond, false, inl, inr, length, List, None, Some, true, [], refl, ⊤, ◌++◌, ◌≡◌, ◌∷◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length-append, map-set, set, take
+from std.List use map
+from std.Path use ap, subst, sym, ◌∙◌
+use Rattle.metrics_ring.types as types
+from Rattle.metrics_ring.types use points-ChunkTable, points-Extra, points-Header, points-PointSlots, points-Slot20, points-SmallPoints, points-StartRule, points-StartRun, series-Point, series-PointValue, series-StreamKind
+
+abbrev NONE : points-StartRule
+NONE = types.points-StartRule.None
+
+map_more : {A B : Type 0} (f : A → B) (xs : List A) (x : A) → map f (xs ++ (x ∷ [])) ≡ map f xs ++ (f x ∷ [])
+map_more f [] x = refl
+map_more f (y ∷ ys) x = ap (λ l. f y ∷ l) (map_more f ys x)
+
+map_first_off : {A B : Type 0} (f : A → B) (xs : List A) → oldest_off (map f xs) ≡ map f (oldest_off xs)
+map_first_off f [] = refl
+map_first_off f (_ ∷ _) = refl
+
+map_last_off : {A B : Type 0} (f : A → B) (xs : List A) → newest_off (map f xs) ≡ map f (newest_off xs)
+map_last_off f [] = refl
+map_last_off f (_ ∷ []) = refl
+map_last_off f (x ∷ y ∷ ys) = ap (λ l. f x ∷ l) (map_last_off f (y ∷ ys))
+
+slots_pushed : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (items : List series-Point) (p : series-Point)
+    → SlotsMatch kind slots items → length items < slots_cap slots
+    → let after = push_slots p slots in
+      SlotsMatch kind after (items ++ (p ∷ [])) × (slots_cap after ≡ slots_cap slots)
+slots_pushed kind (types.points-PointSlots.Numeric r) items p (is, same) room =
+    let len = slots_match_len kind (types.points-PointSlots.Numeric r) items (is, same) in
+    let free : leb r.capacity (length r.items) ≡ false = grind (len, room) in
+    rw free ((is, ap (λ l. l ++ (encode_slot20 p ∷ [])) same ∙ sym (map_more encode_slot20 items p)), refl)
+slots_pushed kind (types.points-PointSlots.Histogram r) items p (is, same) room =
+    let len = slots_match_len kind (types.points-PointSlots.Histogram r) items (is, same) in
+    let free : leb r.capacity (length r.items) ≡ false = grind (len, room) in
+    rw free ((is, ap (λ l. l ++ (encode_header p ∷ [])) same ∙ sym (map_more encode_header items p)), refl)
+
+slots_led : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (items : List series-Point) (p : series-Point)
+    → SlotsMatch kind slots items → length items < slots_cap slots
+    → let after = lead_slots p slots in
+      SlotsMatch kind after (p ∷ items) × (slots_cap after ≡ slots_cap slots)
+slots_led kind (types.points-PointSlots.Numeric r) items p (is, same) room =
+    let len = slots_match_len kind (types.points-PointSlots.Numeric r) items (is, same) in
+    let free : leb r.capacity (length r.items) ≡ false = grind (len, room) in
+    rw free ((is, ap (λ l. encode_slot20 p ∷ l) same), refl)
+slots_led kind (types.points-PointSlots.Histogram r) items p (is, same) room =
+    let len = slots_match_len kind (types.points-PointSlots.Histogram r) items (is, same) in
+    let free : leb r.capacity (length r.items) ≡ false = grind (len, room) in
+    rw free ((is, ap (λ l. encode_header p ∷ l) same), refl)
+
+slots_popped : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (items : List series-Point)
+    → SlotsMatch kind slots items
+    → let after = pop_slots slots in SlotsMatch kind after (oldest_off items) × (slots_cap after ≡ slots_cap slots)
+slots_popped kind (types.points-PointSlots.Numeric r) items (is, same) = ((is, ap oldest_off same ∙ map_first_off encode_slot20 items), refl)
+slots_popped kind (types.points-PointSlots.Histogram r) items (is, same) = ((is, ap oldest_off same ∙ map_first_off encode_header items), refl)
+
+slots_trimmed : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (items : List series-Point)
+    → SlotsMatch kind slots items
+    → let after = trim_slots slots in SlotsMatch kind after (newest_off items) × (slots_cap after ≡ slots_cap slots)
+slots_trimmed kind (types.points-PointSlots.Numeric r) items (is, same) = ((is, ap newest_off same ∙ map_last_off encode_slot20 items), refl)
+slots_trimmed kind (types.points-PointSlots.Histogram r) items (is, same) = ((is, ap newest_off same ∙ map_last_off encode_header items), refl)
+
+slots_set : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (items : List series-Point) (i : ℕ) (p : series-Point)
+    → SlotsMatch kind slots items
+    → let after = set_slots i p slots in SlotsMatch kind after (set items i p) × (slots_cap after ≡ slots_cap slots)
+slots_set kind (types.points-PointSlots.Numeric r) items i p (is, same) = ((is, ap (λ l. set l i (encode_slot20 p)) same ∙ sym (map-set encode_slot20 items i p)), refl)
+slots_set kind (types.points-PointSlots.Histogram r) items i p (is, same) = ((is, ap (λ l. set l i (encode_header p)) same ∙ sym (map-set encode_header items i p)), refl)
+
+valid_more : (kind : series-StreamKind) (items : List series-Point) (p : series-Point) → ValidPoints kind items → ValidPoint kind p → ValidPoints kind (items ++ (p ∷ []))
+valid_more kind [] p _ one = (one, tt)
+valid_more kind (q ∷ rest) p all one = (all.0, valid_more kind rest p all.1 one)
+
+valid_off : (kind : series-StreamKind) (items : List series-Point) → ValidPoints kind items → ValidPoints kind (oldest_off items)
+valid_off kind [] all = all
+valid_off kind (_ ∷ _) all = all.1
+
+valid_last_off : (kind : series-StreamKind) (items : List series-Point) → ValidPoints kind items → ValidPoints kind (newest_off items)
+valid_last_off kind [] all = all
+valid_last_off kind (_ ∷ []) _ = tt
+valid_last_off kind (_ ∷ y ∷ ys) all = (all.0, valid_last_off kind (y ∷ ys) all.1)
+
+valid_set : (kind : series-StreamKind) (items : List series-Point) (i : ℕ) (p : series-Point) → ValidPoints kind items → ValidPoint kind p → ValidPoints kind (set items i p)
+valid_set kind [] i p all _ = all
+valid_set kind (_ ∷ _) zero p all one = (one, all.1)
+valid_set kind (_ ∷ rest) (suc i) p all one = (all.0, valid_set kind rest i p all.1 one)
+
+-- A valid ring after a change, and its points.
+abbrev pub Becomes : series-StreamKind → points-PointSlots RingParts → ℕ → RingParts points-StartRun → RingParts points-Extra → List series-Point → Type 0
+Becomes kind slots base starts extras items = Valid kind slots base starts extras × (decode_all kind slots base starts.items extras.items ≡ items)
+
+pub after_push : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (base : ℕ) (starts starts' : RingParts points-StartRun) (extras extras' : RingParts points-Extra)
+    (p : series-Point)
+    → base < U64_MOD → Valid kind slots base starts extras → slots_len slots < slots_cap slots → ValidPoint kind p
+    → let items = decode_all kind slots base starts.items extras.items in
+      let at = (base + length items) % U64_MOD in
+      let rule = rule_of kind p.timestamp_ms p.start_ms in
+      (starts'.capacity ≡ starts.capacity) × (length starts'.items ≤ starts'.capacity)
+        × (starts'.items ≡ cond (rule_eq rule (last_rule kind items)) starts.items (starts.items ++ (record { seq = at; rule = rule } ∷ [])))
+    → (extras'.capacity ≡ extras.capacity) × (length extras'.items ≤ extras'.capacity)
+        × (extras'.items ≡ cond (fits_compact kind p) extras.items (extras.items ++ (record { seq = at; point = p } ∷ [])))
+    → Becomes kind (push_slots p slots) base starts' extras' (items ++ (p ∷ []))
+after_push kind slots base starts starts' extras extras' p small v room valid (_, starts_fit, starts_is) (_, extras_fit, extras_is) =
+    let items = decode_all kind slots base starts.items extras.items in
+    let len = slots_match_len kind slots items v.5 in
+    let s = slots_pushed kind slots items p v.5 (omega (len, room)) in
+    canon kind (push_slots p slots) base starts' extras' (items ++ (p ∷ [])) small s.0 (valid_more kind items p v.4 valid)
+        (omega (length-append items (p ∷ []), len, room, s.1)) (omega (s.1, v.1)) starts_fit extras_fit
+        (starts_is ∙ ap (λ l. cond (rule_eq (rule_of kind p.timestamp_ms p.start_ms) (last_rule kind items)) l
+            (l ++ (record { seq = (base + length items) % U64_MOD; rule = rule_of kind p.timestamp_ms p.start_ms } ∷ []))) v.6 ∙ sym (starts_runs_snoc kind base NONE items p small))
+        (extras_is ∙ ap (λ l. cond (fits_compact kind p) l (l ++ (record { seq = (base + length items) % U64_MOD; point = p } ∷ []))) v.7 ∙ sym (extras_list_snoc kind base items p small))
+
+pub after_lead : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (base seq : ℕ) (starts starts' : RingParts points-StartRun) (extras extras' : RingParts points-Extra)
+    (p : series-Point)
+    → base < U64_MOD → seq < U64_MOD → (seq + 1) % U64_MOD ≡ base → Valid kind slots base starts extras → slots_len slots < slots_cap slots → ValidPoint kind p
+    → let items = decode_all kind slots base starts.items extras.items in
+      (length starts'.items ≤ starts'.capacity) × (starts'.items ≡ starts_led base seq (rule_of kind p.timestamp_ms p.start_ms) (eqb (length items) 0) starts.items)
+    → (length extras'.items ≤ extras'.capacity) × (extras'.items ≡ cond (fits_compact kind p) extras.items (record { seq = seq; point = p } ∷ extras.items))
+    → Becomes kind (lead_slots p slots) seq starts' extras' (p ∷ items)
+after_lead kind slots base seq starts starts' extras extras' p small below follows v room valid (starts_fit, starts_is) (extras_fit, extras_is) =
+    let items = decode_all kind slots base starts.items extras.items in
+    let len = slots_match_len kind slots items v.5 in
+    let s = slots_led kind slots items p v.5 (omega (len, room)) in
+    canon kind (lead_slots p slots) seq starts' extras' (p ∷ items) below s.0 (valid, v.4)
+        (omega (len, room, s.1)) (omega (s.1, v.1)) starts_fit extras_fit
+        (starts_is ∙ ap (starts_led base seq (rule_of kind p.timestamp_ms p.start_ms) (eqb (length items) 0)) v.6
+            ∙ starts_after_lead kind base seq p items small follows (omega (len, room, v.1)))
+        (extras_is ∙ ap (λ l. cond (fits_compact kind p) l (record { seq = seq; point = p } ∷ l)) v.7
+            ∙ ap (λ b. cond (fits_compact kind p) (extras_list kind b items) (record { seq = seq; point = p } ∷ extras_list kind b items)) (sym follows))
+
+shorter : {A : Type 0} (xs : List A) → length (oldest_off xs) ≤ length xs
+shorter [] = omega
+shorter (_ ∷ _) = omega
+
+shorter_last : {A : Type 0} (xs : List A) → length (newest_off xs) ≤ length xs
+shorter_last [] = omega
+shorter_last (_ ∷ []) = omega
+shorter_last (_ ∷ y ∷ ys) = omega (shorter_last (y ∷ ys))
+
+pub after_pop : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (base : ℕ) (starts starts' : RingParts points-StartRun) (extras extras' : RingParts points-Extra)
+    → base < U64_MOD → Valid kind slots base starts extras → 0 < slots_len slots
+    → let items = decode_all kind slots base starts.items extras.items in
+      (starts'.capacity ≡ starts.capacity) × (starts'.items ≡ starts_popped base ((base + 1) % U64_MOD) (eqb (length items - 1) 0) starts.items)
+    → (extras'.capacity ≡ extras.capacity) × (extras'.items ≡ extras_popped base extras.items)
+    → Becomes kind (pop_slots slots) ((base + 1) % U64_MOD) starts' extras' (oldest_off items)
+after_pop kind slots base starts starts' extras extras' small v some (starts_cap, starts_is) (extras_cap, extras_is) =
+    let items = decode_all kind slots base starts.items extras.items in
+    let len = slots_match_len kind slots items v.5 in
+    let s = slots_popped kind slots items v.5 in
+    let next = (base + 1) % U64_MOD in
+    let runs : starts'.items ≡ starts_runs kind next NONE (oldest_off items) =
+        starts_is ∙ ap (starts_popped base next (eqb (length items - 1) 0)) v.6 ∙ runs_of items (omega (len, some)) (omega (len, v.0, v.1)) in
+    let extra : extras'.items ≡ extras_list kind next (oldest_off items) =
+        extras_is ∙ ap (extras_popped base) v.7 ∙ extras_of items (omega (len, some)) (omega (len, v.0, v.1)) in
+    canon kind (pop_slots slots) next starts' extras' (oldest_off items) omega s.0 (valid_off kind items v.4)
+        (omega (len, s.1, v.0, shorter items)) (omega (s.1, v.1))
+        (omega (ap length starts_is, popped_short base next (eqb (length items - 1) 0) starts.items, starts_cap, v.2))
+        (omega (ap length extras_is, extras_short base extras.items, extras_cap, v.3)) runs extra
+  where
+    runs_of : (items : List series-Point) → 0 < length items → length items ≤ U64_MOD
+        → starts_popped base ((base + 1) % U64_MOD) (eqb (length items - 1) 0) (starts_runs kind base NONE items) ≡ starts_runs kind ((base + 1) % U64_MOD) NONE (oldest_off items)
+    runs_of [] bad _ = absurd omega
+    runs_of (q ∷ rest) _ fits =
+        let less : suc (length rest) - 1 ≡ length rest = omega in
+        rw less (starts_after_pop kind base q rest small fits)
+    extras_of : (items : List series-Point) → 0 < length items → length items ≤ U64_MOD
+        → extras_popped base (extras_list kind base items) ≡ extras_list kind ((base + 1) % U64_MOD) (oldest_off items)
+    extras_of [] bad _ = absurd omega
+    extras_of (q ∷ rest) _ fits = extras_after_pop kind base q rest small fits
+    popped_short : (base next : ℕ) (is_last : Bool) (runs : List points-StartRun) → length (starts_popped base next is_last runs) ≤ length runs
+    popped_short _ _ _ [] = omega
+    popped_short base next is_last (first ∷ []) = grind
+    popped_short base next is_last (first ∷ second ∷ rest) = grind
+    extras_short : (base : ℕ) (extras : List points-Extra) → length (extras_popped base extras) ≤ length extras
+    extras_short _ [] = omega
+    extras_short base (first ∷ rest) = grind
+
+pub after_trim : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (base : ℕ) (starts starts' : RingParts points-StartRun) (extras extras' : RingParts points-Extra)
+    → base < U64_MOD → Valid kind slots base starts extras → 0 < slots_len slots
+    → let items = decode_all kind slots base starts.items extras.items in
+      let at = (base + (length items - 1)) % U64_MOD in
+      (starts'.capacity ≡ starts.capacity) × (starts'.items ≡ starts_trimmed at starts.items)
+    → (extras'.capacity ≡ extras.capacity) × (extras'.items ≡ extras_trimmed at extras.items)
+    → Becomes kind (trim_slots slots) base starts' extras' (newest_off items)
+after_trim kind slots base starts starts' extras extras' small v some (starts_cap, starts_is) (extras_cap, extras_is) =
+    let items = decode_all kind slots base starts.items extras.items in
+    let len = slots_match_len kind slots items v.5 in
+    let s = slots_trimmed kind slots items v.5 in
+    let at = (base + (length items - 1)) % U64_MOD in
+    let both = trims items (omega (len, some)) (omega (len, v.0, v.1)) in
+    let runs : starts'.items ≡ starts_runs kind base NONE (newest_off items) = starts_is ∙ ap (starts_trimmed at) v.6 ∙ both.0 in
+    let extra : extras'.items ≡ extras_list kind base (newest_off items) = extras_is ∙ ap (extras_trimmed at) v.7 ∙ both.1 in
+    canon kind (trim_slots slots) base starts' extras' (newest_off items) small s.0 (valid_last_off kind items v.4)
+        (omega (len, s.1, v.0, shorter_last items)) (omega (s.1, v.1))
+        (omega (ap length starts_is, runs_short at starts.items, starts_cap, v.2))
+        (omega (ap length extras_is, extras_short at extras.items, extras_cap, v.3)) runs extra
+  where
+    trims : (items : List series-Point) → 0 < length items → length items ≤ U64_MOD
+        → (starts_trimmed ((base + (length items - 1)) % U64_MOD) (starts_runs kind base NONE items) ≡ starts_runs kind base NONE (newest_off items))
+          × (extras_trimmed ((base + (length items - 1)) % U64_MOD) (extras_list kind base items) ≡ extras_list kind base (newest_off items))
+    trims [] bad _ = absurd omega
+    trims (x ∷ xs) _ fits =
+        let (init, last, whole, off, _) = split_last x xs in
+        let size : suc (length xs) ≡ length init + 1 = ap length whole ∙ length-append init (last ∷ []) in
+        let index : suc (length xs) - 1 ≡ length init = omega size in
+        ( rw (index, off) (ap (λ l. starts_trimmed ((base + length init) % U64_MOD) (starts_runs kind base NONE l)) whole ∙ starts_after_trim kind base init last small (omega (size, fits)))
+        , rw (index, off) (ap (λ l. extras_trimmed ((base + length init) % U64_MOD) (extras_list kind base l)) whole ∙ extras_after_trim kind base init last small (omega (size, fits))) )
+    runs_short : (at : ℕ) (runs : List points-StartRun) → length (starts_trimmed at runs) ≤ length runs
+    runs_short at runs = grind (shorter_last runs)
+    extras_short : (at : ℕ) (extras : List points-Extra) → length (extras_trimmed at extras) ≤ length extras
+    extras_short at extras = grind (shorter_last extras)
+
+slots_rehoused : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (items : List series-Point) (cap : ℕ)
+    → SlotsMatch kind slots items → slots_len slots ≤ cap
+    → let after = rehouse_slots cap slots in SlotsMatch kind after items × (slots_cap after ≡ cap)
+slots_rehoused kind (types.points-PointSlots.Numeric r) items cap (is, same) fit = ((is, take_short cap r.items fit ∙ same), refl)
+slots_rehoused kind (types.points-PointSlots.Histogram r) items cap (is, same) fit = ((is, take_short cap r.items fit ∙ same), refl)
+
+set_length : {A : Type 0} (xs : List A) (i : ℕ) (x : A) → length (set xs i x) ≡ length xs
+set_length [] i x = refl
+set_length (_ ∷ _) zero x = refl
+set_length (_ ∷ ys) (suc i) x = ap suc (set_length ys i x)
+
+-- ---- Each operation on the parts is the operation on the model
+
+-- What contracts see of these parts.
+abbrev pub model : series-StreamKind → points-PointSlots RingParts → ℕ → RingParts points-StartRun → RingParts points-Extra → PointsModel
+model kind slots base starts extras = record {
+    kind = kind; capacity = slots_cap slots; items = decode_all kind slots base starts.items extras.items; starts_cap = starts.capacity; extras_cap = extras.capacity }
+
+-- Valid parts that contracts see as this.
+abbrev pub Makes : series-StreamKind → points-PointSlots RingParts → ℕ → RingParts points-StartRun → RingParts points-Extra → PointsModel → Type 0
+Makes kind slots base starts extras to = Valid kind slots base starts extras × (model kind slots base starts extras ≡ to)
+
+made : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (base : ℕ) (starts : RingParts points-StartRun) (extras : RingParts points-Extra)
+    (items : List series-Point) (cap starts_cap extras_cap : ℕ)
+    → Becomes kind slots base starts extras items → slots_cap slots ≡ cap → starts.capacity ≡ starts_cap → extras.capacity ≡ extras_cap
+    → Makes kind slots base starts extras (record { kind = kind; capacity = cap; items = items; starts_cap = starts_cap; extras_cap = extras_cap })
+made kind slots base starts extras items cap starts_cap extras_cap becomes a b c = (becomes.0, rw (becomes.1, a, b, c) refl)
+
+push_cap : (p : series-Point) (slots : points-PointSlots RingParts) → slots_cap (push_slots p slots) ≡ slots_cap slots
+push_cap p (types.points-PointSlots.Numeric r) = grind
+push_cap p (types.points-PointSlots.Histogram r) = grind
+
+lead_cap : (p : series-Point) (slots : points-PointSlots RingParts) → slots_cap (lead_slots p slots) ≡ slots_cap slots
+lead_cap p (types.points-PointSlots.Numeric r) = grind
+lead_cap p (types.points-PointSlots.Histogram r) = grind
+
+pop_cap : (slots : points-PointSlots RingParts) → slots_cap (pop_slots slots) ≡ slots_cap slots
+pop_cap (types.points-PointSlots.Numeric r) = refl
+pop_cap (types.points-PointSlots.Histogram r) = refl
+
+trim_cap : (slots : points-PointSlots RingParts) → slots_cap (trim_slots slots) ≡ slots_cap slots
+trim_cap (types.points-PointSlots.Numeric r) = refl
+trim_cap (types.points-PointSlots.Histogram r) = refl
+
+push_if : {T : Type 0} (skip : Bool) (x : T) (r r' : RingParts T)
+    → r' ≡ cond skip r (pushed x r) → (skip ≡ false → length r.items < r.capacity) → length r.items ≤ r.capacity
+    → (r'.capacity ≡ r.capacity) × (length r'.items ≤ r'.capacity) × (r'.items ≡ cond skip r.items (r.items ++ (x ∷ [])))
+push_if true x r r' is _ fit = rw is (refl, fit, refl)
+push_if false x r r' is room _ =
+    let free : leb r.capacity (length r.items) ≡ false = grind (room refl) in
+    rw is (rw free (refl, omega (length-append r.items (x ∷ []), room refl), refl))
+
+lead_if : {T : Type 0} (skip : Bool) (x : T) (r r' : RingParts T)
+    → r' ≡ cond skip r (pushed_first x r) → (skip ≡ false → length r.items < r.capacity) → length r.items ≤ r.capacity
+    → (r'.capacity ≡ r.capacity) × (length r'.items ≤ r'.capacity) × (r'.items ≡ cond skip r.items (x ∷ r.items))
+lead_if true x r r' is _ fit = rw is (refl, fit, refl)
+lead_if false x r r' is room _ =
+    let free : leb r.capacity (length r.items) ≡ false = grind (room refl) in
+    rw is (rw free (refl, omega (room refl), refl))
+
+pub runs_count : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (base : ℕ) (starts : RingParts points-StartRun) (extras : RingParts points-Extra)
+    → Valid kind slots base starts extras
+    → let items = decode_all kind slots base starts.items extras.items in
+      (rle_count kind items ≡ length starts.items) × (extra_count kind items ≡ length extras.items)
+runs_count kind slots base starts extras v =
+    let items = decode_all kind slots base starts.items extras.items in
+    (starts_runs_len kind 0 base NONE items ∙ sym (ap length v.6), extras_list_len kind 0 base items ∙ sym (ap length v.7))
+
+pub push_refused : (p : series-Point) (ring : PointsModel)
+    → (rle_count ring.kind (ring.items ++ (p ∷ [])) ≤ ring.starts_cap → extra_count ring.kind (ring.items ++ (p ∷ [])) ≤ ring.extras_cap → ⊥)
+    → model_pushed p ring ≡ ring
+push_refused p ring never = grind
+
+pub lead_refused : (p : series-Point) (ring : PointsModel)
+    → (rle_count ring.kind (p ∷ ring.items) ≤ ring.starts_cap → extra_count ring.kind (p ∷ ring.items) ≤ ring.extras_cap → ⊥)
+    → model_led p ring ≡ ring
+lead_refused p ring never = grind
+
+pub push_makes : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (base : ℕ) (starts starts' : RingParts points-StartRun) (extras extras' : RingParts points-Extra)
+    (p : series-Point)
+    → base < U64_MOD → Valid kind slots base starts extras → ValidPoint kind p
+    → let items = decode_all kind slots base starts.items extras.items in
+      let at = (base + length items) % U64_MOD in
+      let rule = rule_of kind p.timestamp_ms p.start_ms in
+      let old = rule_eq rule (last_rule kind items) in
+      length items < slots_cap slots
+    → starts' ≡ cond old starts (pushed (record { seq = at; rule = rule }) starts) → (old ≡ false → length starts.items < starts.capacity)
+    → extras' ≡ cond (fits_compact kind p) extras (pushed (record { seq = at; point = p }) extras) → (fits_compact kind p ≡ false → length extras.items < extras.capacity)
+    → Makes kind (push_slots p slots) base starts' extras' (model_pushed p (model kind slots base starts extras))
+push_makes kind slots base starts starts' extras extras' p small v valid room starts_is starts_room extras_is extras_room =
+    let items = decode_all kind slots base starts.items extras.items in
+    let len = slots_match_len kind slots items v.5 in
+    let rule = rule_of kind p.timestamp_ms p.start_ms in
+    let at = (base + length items) % U64_MOD in
+    let s = push_if (rule_eq rule (last_rule kind items)) (record { seq = at; rule = rule }) starts starts' starts_is starts_room v.2 in
+    let e = push_if (fits_compact kind p) (record { seq = at; point = p }) extras extras' extras_is extras_room v.3 in
+    let counts = runs_count kind slots base starts extras v in
+    let can : can_push p (model kind slots base starts extras) ≡ true =
+        grind (room, rle_count_snoc kind items p, extra_count_snoc kind items p, counts.0, counts.1, starts_room, extras_room, v.2, v.3) in
+    rw can (made kind (push_slots p slots) base starts' extras' (items ++ (p ∷ [])) (slots_cap slots) starts.capacity extras.capacity
+        (after_push kind slots base starts starts' extras extras' p small v (omega (len, room)) valid s e) (push_cap p slots) s.0 e.0)
+
+-- The runs that a point before the first asks for.
+pub led_count : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (base seq : ℕ) (starts : RingParts points-StartRun) (extras : RingParts points-Extra)
+    (p : series-Point)
+    → base < U64_MOD → (seq + 1) % U64_MOD ≡ base → Valid kind slots base starts extras
+    → let items = decode_all kind slots base starts.items extras.items in
+      length items < slots_cap slots
+    → (rle_count kind (p ∷ items) ≡ length (starts_led base seq (rule_of kind p.timestamp_ms p.start_ms) (eqb (length items) 0) starts.items))
+        × (extra_count kind (p ∷ items) ≡ cond (fits_compact kind p) (length extras.items) (length extras.items + 1))
+led_count kind slots base seq starts extras p small follows v room =
+    let items = decode_all kind slots base starts.items extras.items in
+    let rule = rule_of kind p.timestamp_ms p.start_ms in
+    let runs = ap (starts_led base seq rule (eqb (length items) 0)) v.6 ∙ starts_after_lead kind base seq p items small follows (omega (room, v.1)) in
+    ( starts_runs_len kind 0 seq NONE (p ∷ items) ∙ sym (ap length runs)
+    , elim (fits_compact kind p) as (λ b. length (cond b (extras_list kind ((0 + 1) % U64_MOD) items) (record { seq = 0; point = p } ∷ extras_list kind ((0 + 1) % U64_MOD) items))
+            ≡ cond b (length extras.items) (length extras.items + 1))
+        [ true ↦ rest | false ↦ omega rest ] )
+  where
+    rest : length (extras_list kind ((0 + 1) % U64_MOD) (decode_all kind slots base starts.items extras.items)) ≡ length extras.items
+    rest = extras_list_len kind ((0 + 1) % U64_MOD) base (decode_all kind slots base starts.items extras.items) ∙ sym (ap length v.7)
+
+pub lead_makes : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (base seq : ℕ) (starts starts' : RingParts points-StartRun) (extras extras' : RingParts points-Extra)
+    (p : series-Point)
+    → base < U64_MOD → seq < U64_MOD → (seq + 1) % U64_MOD ≡ base → Valid kind slots base starts extras → ValidPoint kind p
+    → let items = decode_all kind slots base starts.items extras.items in
+      let led = starts_led base seq (rule_of kind p.timestamp_ms p.start_ms) (eqb (length items) 0) starts.items in
+      length items < slots_cap slots
+    → length led ≤ starts.capacity → starts' ≡ record starts { items = led }
+    → extras' ≡ cond (fits_compact kind p) extras (pushed_first (record { seq = seq; point = p }) extras) → (fits_compact kind p ≡ false → length extras.items < extras.capacity)
+    → Makes kind (lead_slots p slots) seq starts' extras' (model_led p (model kind slots base starts extras))
+lead_makes kind slots base seq starts starts' extras extras' p small below follows v valid room starts_fit starts_is extras_is extras_room =
+    let items = decode_all kind slots base starts.items extras.items in
+    let len = slots_match_len kind slots items v.5 in
+    let e = lead_if (fits_compact kind p) (record { seq = seq; point = p }) extras extras' extras_is extras_room v.3 in
+    let counts = led_count kind slots base seq starts extras p small follows v room in
+    let can : can_push_first p (model kind slots base starts extras) ≡ true = grind (room, counts.0, counts.1, starts_fit, extras_room, v.3) in
+    let s : (length starts'.items ≤ starts'.capacity) × (starts'.items ≡ starts_led base seq (rule_of kind p.timestamp_ms p.start_ms) (eqb (length items) 0) starts.items) =
+        rw starts_is (starts_fit, refl) in
+    rw can (made kind (lead_slots p slots) seq starts' extras' (p ∷ items) (slots_cap slots) starts.capacity extras.capacity
+        (after_lead kind slots base seq starts starts' extras extras' p small below follows v (omega (len, room)) valid s (e.1, e.2)) (lead_cap p slots) (ap (λ r. r.capacity) starts_is) e.0)
+
+pub pop_makes : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (base : ℕ) (starts starts' : RingParts points-StartRun) (extras extras' : RingParts points-Extra)
+    → base < U64_MOD → Valid kind slots base starts extras
+    → let items = decode_all kind slots base starts.items extras.items in
+      0 < length items
+    → starts' ≡ record starts { items = starts_popped base ((base + 1) % U64_MOD) (eqb (length items - 1) 0) starts.items }
+    → extras' ≡ record extras { items = extras_popped base extras.items }
+    → Makes kind (pop_slots slots) ((base + 1) % U64_MOD) starts' extras' (model_popped (model kind slots base starts extras))
+pop_makes kind slots base starts starts' extras extras' small v some starts_is extras_is =
+    let items = decode_all kind slots base starts.items extras.items in
+    let len = slots_match_len kind slots items v.5 in
+    let sc = ap (λ r. r.capacity) starts_is in
+    let ec = ap (λ r. r.capacity) extras_is in
+    made kind (pop_slots slots) ((base + 1) % U64_MOD) starts' extras' (oldest_off items) (slots_cap slots) starts.capacity extras.capacity
+        (after_pop kind slots base starts starts' extras extras' small v (omega (len, some)) (sc, ap (λ r. r.items) starts_is) (ec, ap (λ r. r.items) extras_is)) (pop_cap slots) sc ec
+
+pub trim_makes : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (base : ℕ) (starts starts' : RingParts points-StartRun) (extras extras' : RingParts points-Extra)
+    → base < U64_MOD → Valid kind slots base starts extras
+    → let items = decode_all kind slots base starts.items extras.items in
+      let at = (base + (length items - 1)) % U64_MOD in
+      0 < length items
+    → starts' ≡ record starts { items = starts_trimmed at starts.items } → extras' ≡ record extras { items = extras_trimmed at extras.items }
+    → Makes kind (trim_slots slots) base starts' extras' (model_trimmed (model kind slots base starts extras))
+trim_makes kind slots base starts starts' extras extras' small v some starts_is extras_is =
+    let items = decode_all kind slots base starts.items extras.items in
+    let len = slots_match_len kind slots items v.5 in
+    let sc = ap (λ r. r.capacity) starts_is in
+    let ec = ap (λ r. r.capacity) extras_is in
+    made kind (trim_slots slots) base starts' extras' (newest_off items) (slots_cap slots) starts.capacity extras.capacity
+        (after_trim kind slots base starts starts' extras extras' small v (omega (len, some)) (sc, ap (λ r. r.items) starts_is) (ec, ap (λ r. r.items) extras_is)) (trim_cap slots) sc ec
+
+pub rehouse_makes : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (base : ℕ) (starts : RingParts points-StartRun) (extras : RingParts points-Extra) (cap : ℕ)
+    → base < U64_MOD → Valid kind slots base starts extras
+    → length (decode_all kind slots base starts.items extras.items) ≤ cap → cap ≤ MAX_CHUNKED_CAP
+    → Makes kind (rehouse_slots cap slots) base starts extras (model_rehoused cap (model kind slots base starts extras))
+rehouse_makes kind slots base starts extras cap small v fit most =
+    let items = decode_all kind slots base starts.items extras.items in
+    let len = slots_match_len kind slots items v.5 in
+    let s = slots_rehoused kind slots items cap v.5 (omega (len, fit)) in
+    rw (take_short cap items fit) (made kind (rehouse_slots cap slots) base starts extras items cap starts.capacity extras.capacity
+        (canon kind (rehouse_slots cap slots) base starts extras items small s.0 v.4 (omega (s.1, fit)) (omega (s.1, most)) v.2 v.3 v.6 v.7) s.1 refl refl)
+
+pub set_makes : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (base : ℕ) (starts : RingParts points-StartRun) (extras extras' : RingParts points-Extra)
+    (i : ℕ) (p p' : series-Point)
+    → base < U64_MOD → Valid kind slots base starts extras
+    → get_elem? (decode_all kind slots base starts.items extras.items) i ≡ Some p
+    → p'.timestamp_ms ≡ p.timestamp_ms → p'.start_ms ≡ p.start_ms → fits_compact kind p' ≡ fits_compact kind p → ValidPoint kind p'
+    → (fits_compact kind p ≡ true → extras' ≡ extras)
+    → (fits_compact kind p ≡ false → (k : ℕ) × (e : points-Extra) × (get_elem? extras.items k ≡ Some e) × (wrap_sub e.seq base ≡ i)
+        × (extras' ≡ written k (record { seq = e.seq; point = p' }) extras))
+    → Makes kind (set_slots i p' slots) base starts extras' (record (model kind slots base starts extras) { items = set (decode_all kind slots base starts.items extras.items) i p' })
+set_makes kind slots base starts extras extras' i p p' small v got ts start same valid plain extra =
+    let items = decode_all kind slots base starts.items extras.items in
+    let len = slots_match_len kind slots items v.5 in
+    let s = slots_set kind slots items i p' v.5 in
+    let size = set_length items i p' in
+    let base0 : (base + 0) % U64_MOD ≡ base = omega small in
+    let rule : rule_of kind p'.timestamp_ms p'.start_ms ≡ rule_of kind p.timestamp_ms p.start_ms = rw (ts, start) refl in
+    let found : (extras'.capacity ≡ extras.capacity) × (length extras'.items ≡ length extras.items) × (extras'.items ≡ extras_list kind base (set items i p')) =
+        elim (fits_compact kind p) as (λ b. fits_compact kind p ≡ b
+            → (extras'.capacity ≡ extras.capacity) × (length extras'.items ≡ length extras.items) × (extras'.items ≡ extras_list kind base (set items i p')))
+          [ true ↦ λ is.
+              let eq = plain is in
+              (ap (λ r. r.capacity) eq, ap (λ r. length r.items) eq, ap (λ r. r.items) eq ∙ v.7 ∙ sym (extras_unset kind base items i p p' got is (same ∙ is)))
+          | false ↦ λ is.
+              let (k, e, at, off, eq) = extra is in
+              let listed : get_elem? (extras_list kind ((base + 0) % U64_MOD) items) k ≡ Some e = rw base0 (ap (λ l. get_elem? l k) (sym v.7) ∙ at) in
+              let after = extras_after_set kind base 0 items i p p' k e (omega (len, v.0, v.1)) got is (same ∙ is) listed (omega off) in
+              ( ap (λ r. r.capacity) eq, ap (λ r. length r.items) eq ∙ set_length extras.items k _
+              , ap (λ r. r.items) eq ∙ ap (λ l. set l k (record { seq = e.seq; point = p' })) v.7 ∙ rw base0 at after ) ] refl in
+    made kind (set_slots i p' slots) base starts extras' (set items i p') (slots_cap slots) starts.capacity extras.capacity
+        (canon kind (set_slots i p' slots) base starts extras' (set items i p') small s.0 (valid_set kind items i p' v.4 valid)
+            (omega (size, s.1, len, v.0)) (omega (s.1, v.1)) v.2 (omega (found.0, found.1, v.3))
+            (v.6 ∙ sym (starts_after_set kind base NONE items i p p' got rule)) found.2)
+        s.1 refl found.0
+
+pub revalued_at : (ring : PointsModel) (i : ℕ) (p : series-Point) (value : series-PointValue)
+    → get_elem? ring.items i ≡ Some p → fits_compact ring.kind (record p { value = value }) ≡ fits_compact ring.kind p
+    → revalued i value ring ≡ record ring { items = set ring.items i (record p { value = value }) }
+revalued_at ring i p value got same = rw (got, same) (agree (fits_compact ring.kind p))
+  where
+    agree : (b : Bool) → cond (eq_bool b b) (record ring { items = set ring.items i (record p { value = value }) }) ring ≡ record ring { items = set ring.items i (record p { value = value }) }
+    agree true = refl
+    agree false = refl
+
+pub revalued_not : (ring : PointsModel) (i : ℕ) (p : series-Point) (value : series-PointValue)
+    → get_elem? ring.items i ≡ Some p → eq_bool (fits_compact ring.kind p) (fits_compact ring.kind (record p { value = value })) ≡ false → revalued i value ring ≡ ring
+revalued_not ring i p value got differ = rw got (differs (fits_compact ring.kind p) (fits_compact ring.kind (record p { value = value })) differ)
+  where
+    differs : (a b : Bool) → eq_bool a b ≡ false → cond (eq_bool a b) (record ring { items = set ring.items i (record p { value = value }) }) ring ≡ ring
+    differs a b apart = rw apart refl
+
+pub small_like : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (items : List series-Point) (buf : points-SmallPoints)
+    → SlotsMatch kind slots items → small_matches kind buf ≡ like_small slots buf
+small_like kind (types.points-PointSlots.Numeric r) items (types.points-SmallPoints.Numeric _) (is, _) = rw is refl
+small_like kind (types.points-PointSlots.Numeric r) items (types.points-SmallPoints.Histogram _) (is, _) = is
+small_like kind (types.points-PointSlots.Histogram r) items (types.points-SmallPoints.Numeric _) (is, _) = rw is refl
+small_like kind (types.points-PointSlots.Histogram r) items (types.points-SmallPoints.Histogram _) (is, _) = is
+
+pub table_like : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (items : List series-Point) (table : points-ChunkTable)
+    → SlotsMatch kind slots items → table_matches kind table ≡ like_table slots table
+table_like kind (types.points-PointSlots.Numeric r) items (types.points-ChunkTable.Numeric _) (is, _) = rw is refl
+table_like kind (types.points-PointSlots.Numeric r) items (types.points-ChunkTable.Histogram _) (is, _) = is
+table_like kind (types.points-PointSlots.Histogram r) items (types.points-ChunkTable.Numeric _) (is, _) = rw is refl
+table_like kind (types.points-PointSlots.Histogram r) items (types.points-ChunkTable.Histogram _) (is, _) = is

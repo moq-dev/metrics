@@ -1,0 +1,357 @@
+-- Canonical slots, starts and extras decode to exactly the points that they were made of.
+from RattleGenerated.Prelude use ThisTarget
+mod Canon ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌<◌, ◌≤◌
+from Rattle.metrics_core.specs.Lemmas.Signed use unzigzag-zigzag, zigzag-small
+from Rattle.metrics_ring.crate.proofs.Points use
+    extras_list_bounds, extras_seq_lt, find_extra_none_of_miss, rule_at_offset_all_gt, rule_eq_true, starts_runs_bounds, wrap_sub_add
+from Rattle.metrics_ring.specs.Chunks use MAX_CHUNKED_CAP
+from Rattle.metrics_ring.specs.Parts use RingParts
+from Rattle.metrics_ring.specs.Points use
+    decode_all, decode_finite, decode_from, decode_kind, decode_nnf, decode_slot_at, decode_value, encode_header, encode_slot20, extras_list, find_extra,
+    fits_compact, header_cursor, header_kind, header_ts, is_end_kind, is_end_value, kind_code, MAX_CURSOR, MAX_TS, resolve_start, rule_at_offset, rule_eq, rule_of,
+    slots_cap, slots_len, SlotsMatch, starts_runs, U64_MOD, Valid, ValidPoint, ValidPoints, ValidValue, value_matches_kind, word_of_value, wrap_sub
+from Rattle.metrics_ring.specs.Series use histogrammed
+from RattleGenerated.Prelude use Bool, cond, false, inl, inr, length, List, None, Option, Some, true, [], refl, ⊤, ◌≡◌, ◌⊎◌, ◌∷◌
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length-map
+from std.Bool use ◌&&◌
+from std.List use map
+from std.Logic use ◌≢◌
+from std.Path use ap, subst, sym, ◌∙◌
+use Rattle.metrics_ring.types as types
+from Rattle.metrics_ring.types use
+    points-Extra, points-PointSlots, points-StartRule, points-StartRun, series-Point, series-PointKind, series-PointValue, series-StreamKind
+from Rattle.metrics_wire.types use model-CounterValue, model-GaugeValue
+
+rule_split : (kind : series-StreamKind) (base off : ℕ) (prev goal : points-StartRule) (q : series-Point) (rest : List series-Point) (i : ℕ)
+    → off < U64_MOD
+    → (let r = rule_of kind q.timestamp_ms q.start_ms in rule_at_offset (starts_runs kind (((base + off) % U64_MOD + 1) % U64_MOD) r rest) base (off + i) r ≡ goal)
+    → rule_at_offset (starts_runs kind ((base + off) % U64_MOD) prev (q ∷ rest)) base (off + i) prev ≡ goal
+rule_split kind base off prev goal q rest i small main =
+    let r = rule_of kind q.timestamp_ms q.start_ms in
+    let tail = starts_runs kind (((base + off) % U64_MOD + 1) % U64_MOD) r rest in
+    let hd : points-StartRun = record { seq = (base + off) % U64_MOD; rule = r } in
+    let seq_off : wrap_sub ((base + off) % U64_MOD) base ≡ off = wrap_sub_add base off small in
+    let here : leb (wrap_sub ((base + off) % U64_MOD) base) (off + i) ≡ true = leb_true (wrap_sub ((base + off) % U64_MOD) base) (off + i) (omega seq_off) in
+    elim (rule_eq r prev) as (λ b. rule_eq r prev ≡ b → rule_at_offset (cond b tail (hd ∷ tail)) base (off + i) prev ≡ goal)
+      [ true ↦ λ is. ap (rule_at_offset tail base (off + i)) (sym (rule_eq_true r prev is)) ∙ main
+      | false ↦ λ _. ap (λ b. cond b (rule_at_offset tail base (off + i) r) prev) here ∙ main ] refl
+  where
+    leb_true : (a b : ℕ) → a ≤ b → leb a b ≡ true
+    leb_true a b le = grind only le
+
+-- The start rule in force at a point is the rule of that point.
+pub rule_here : (kind : series-StreamKind) (base off : ℕ) (prev : points-StartRule) (items : List series-Point) (i : ℕ) (p : series-Point)
+    → off + length items ≤ U64_MOD
+    → get_elem? items i ≡ Some p
+    → rule_at_offset (starts_runs kind ((base + off) % U64_MOD) prev items) base (off + i) prev ≡ rule_of kind p.timestamp_ms p.start_ms
+rule_here _ _ _ _ [] _ _ _ bad = absurd (grind only bad)
+rule_here kind base off prev (q ∷ rest) zero p fits at =
+    let r = rule_of kind q.timestamp_ms q.start_ms in
+    let step : ((base + off) % U64_MOD + 1) % U64_MOD ≡ (base + suc off) % U64_MOD = omega in
+    let same : q ≡ p = grind only at in
+    let bounds = starts_runs_bounds kind base (suc off) r rest omega in
+    rule_split kind base off prev (rule_of kind p.timestamp_ms p.start_ms) q rest 0 omega
+        (rw step (rule_at_offset_all_gt (starts_runs kind ((base + suc off) % U64_MOD) r rest) base (off + 0) r (λ j run got. omega (bounds.1 j run got).0))
+            ∙ ap (λ x. rule_of kind x.timestamp_ms x.start_ms) same)
+rule_here kind base off prev (q ∷ rest) (suc j) p fits at =
+    let r = rule_of kind q.timestamp_ms q.start_ms in
+    let step : ((base + off) % U64_MOD + 1) % U64_MOD ≡ (base + suc off) % U64_MOD = omega in
+    let shift : off + suc j ≡ suc off + j = omega in
+    rule_split kind base off prev (rule_of kind p.timestamp_ms p.start_ms) q rest (suc j) omega
+        (rw (step, shift) (rule_here kind base (suc off) r rest j p omega at))
+
+-- Extras hold exactly the points that don't fit in a slot.
+pub extra_here : (kind : series-StreamKind) (base off : ℕ) (items : List series-Point) (i : ℕ) (p : series-Point)
+    → off + length items ≤ U64_MOD
+    → get_elem? items i ≡ Some p
+    → find_extra (extras_list kind ((base + off) % U64_MOD) items) ((base + (off + i)) % U64_MOD) ≡ cond (fits_compact kind p) None (Some p)
+extra_here _ _ _ [] _ _ _ bad = absurd (grind only bad)
+extra_here kind base off (q ∷ rest) zero p fits at =
+    let same : q ≡ p = grind only at in
+    let add0 : base + (off + 0) ≡ base + off = omega in
+    let step : ((base + off) % U64_MOD + 1) % U64_MOD ≡ (base + suc off) % U64_MOD = omega in
+    let bounds = extras_list_bounds kind base (suc off) rest omega in
+    let less = extras_seq_lt kind ((base + suc off) % U64_MOD) rest omega in
+    let miss : find_extra (extras_list kind ((base + suc off) % U64_MOD) rest) ((base + off) % U64_MOD) ≡ None =
+        find_extra_none_of_miss (extras_list kind ((base + suc off) % U64_MOD) rest) base off omega less (λ j e got eq. omega ((bounds.1 j e got).0, eq)) in
+    let self_eq : eqb ((base + off) % U64_MOD) ((base + off) % U64_MOD) ≡ true = grind in
+    rw (add0, step) (subst (λ x. find_extra (cond (fits_compact kind q) (extras_list kind ((base + suc off) % U64_MOD) rest)
+          (record { seq = (base + off) % U64_MOD; point = q } ∷ extras_list kind ((base + suc off) % U64_MOD) rest)) ((base + off) % U64_MOD) ≡ cond (fits_compact kind x) None (Some x)) same
+      (elim (fits_compact kind q) as (λ b. find_extra (cond b (extras_list kind ((base + suc off) % U64_MOD) rest)
+          (record { seq = (base + off) % U64_MOD; point = q } ∷ extras_list kind ((base + suc off) % U64_MOD) rest)) ((base + off) % U64_MOD) ≡ cond b None (Some q))
+        [ true ↦ miss | false ↦ rw self_eq refl ]))
+extra_here kind base off (q ∷ rest) (suc j) p fits at =
+    let step : ((base + off) % U64_MOD + 1) % U64_MOD ≡ (base + suc off) % U64_MOD = omega in
+    let shift : off + suc j ≡ suc off + j = omega in
+    let short : suc j < suc (length rest) = at_most (q ∷ rest) (suc j) p at in
+    let apart : eqb ((base + off) % U64_MOD) ((base + (suc off + j)) % U64_MOD) ≡ false =
+        let o1 = wrap_sub_add base off omega in
+        let o2 = wrap_sub_add base (suc off + j) omega in
+        let ne : (base + off) % U64_MOD ≢ (base + (suc off + j)) % U64_MOD = λ same. omega (o1, o2, ap (λ s. wrap_sub s base) same) in
+        grind (ne) in
+    let rec = extra_here kind base (suc off) rest j p omega at in
+    rw (shift, step) (elim (fits_compact kind q) as (λ b. find_extra (cond b (extras_list kind ((base + suc off) % U64_MOD) rest)
+          (record { seq = (base + off) % U64_MOD; point = q } ∷ extras_list kind ((base + suc off) % U64_MOD) rest)) ((base + (suc off + j)) % U64_MOD) ≡ cond (fits_compact kind p) None (Some p))
+        [ true ↦ rec | false ↦ rw apart rec ])
+  where
+    at_most : {A : Type 0} (xs : List A) (k : ℕ) (x : A) → get_elem? xs k ≡ Some x → k < length xs
+    at_most [] _ _ bad = absurd (grind only bad)
+    at_most (_ ∷ _) zero _ _ = omega
+    at_most (_ ∷ r) (suc k) x is = omega (at_most r k x is)
+
+-- ---- A point that fits comes back out of its slot
+
+start_back : (kind : series-StreamKind) (ts : ℕ) (start : Option ℕ) → resolve_start (rule_of kind ts start) ts ≡ start
+start_back kind ts None = refl
+start_back kind ts (Some s) = grind
+
+kind_back : (low : ℕ) (kind : series-PointKind) → low < 8192 → decode_kind ((low + kind_code kind * 8192) / 8192) ≡ kind
+kind_back low kind lt =
+    let high : (low + kind_code kind * 8192) / 8192 ≡ kind_code kind = omega only lt in
+    rw high (table kind)
+  where
+    table : (k : series-PointKind) → decode_kind (kind_code k) ≡ k
+    table types.series-PointKind.Delta = refl
+    table types.series-PointKind.Baseline = refl
+    table types.series-PointKind.Start = refl
+    table types.series-PointKind.Increase = refl
+    table types.series-PointKind.Reset = refl
+    table types.series-PointKind.Gauge = refl
+    table types.series-PointKind.EndOfSeries = refl
+
+word_back : (w : ℕ) → w < U64_MOD → ((w / 4294967296) % 4294967296) * 4294967296 + w % 4294967296 ≡ w
+word_back w lt = omega only lt
+
+pub header_ts_back : (p : series-Point) → p.timestamp_ms ≤ MAX_TS → header_ts (encode_header p) ≡ p.timestamp_ms
+header_ts_back p le = omega only le
+
+pub header_cursor_back : (p : series-Point) → p.cursor ≤ MAX_CURSOR → header_cursor (encode_header p) ≡ p.cursor
+header_cursor_back p le =
+    let low : ((p.cursor / 4294967296) % 8192 + kind_code p.kind * 8192) % 8192 ≡ (p.cursor / 4294967296) % 8192 = omega in
+    rw low (omega only le)
+
+pub header_kind_back : (p : series-Point) → header_kind (encode_header p) ≡ p.kind
+header_kind_back p = kind_back ((p.cursor / 4294967296) % 8192) p.kind omega
+
+word_small : (value : series-PointValue) → ValidValue value → word_of_value value < U64_MOD
+word_small (types.series-PointValue.Counter (model-CounterValue.Integer n)) ok = ok
+word_small (types.series-PointValue.Counter (model-CounterValue.Float v)) ok = omega ok
+word_small (types.series-PointValue.Gauge (model-GaugeValue.Integer n)) ok = zigzag-small n ok
+word_small (types.series-PointValue.Gauge (model-GaugeValue.Float v)) ok = ok.0
+word_small types.series-PointValue.Histogram _ = omega
+word_small types.series-PointValue.EndOfSeries _ = omega
+
+nnf_back : (w : ℕ) → w < 9218868437227405312 → decode_nnf w ≡ record { value = record { bits = w } }
+nnf_back w lt =
+    let whole : eqb w 9223372036854775808 ≡ false = grind only lt in
+    let low : ltb w 9218868437227405312 ≡ true = grind only lt in
+    rw (whole, low) refl
+
+finite_back : (w : ℕ) → ¬ (w / 4503599627370496 % 2048 ≡ 2047) → decode_finite w ≡ record { bits = w }
+finite_back w ne =
+    let usual : eqb ((w / 4503599627370496) % 2048) 2047 ≡ false = grind only ne in
+    rw usual refl
+
+sample_back : (kind : series-StreamKind) (pkind : series-PointKind) (value : series-PointValue)
+    → is_end_kind pkind ≡ false → value_matches_kind kind value ≡ true → ValidValue value
+    → decode_value kind pkind (word_of_value value) ≡ value
+sample_back types.series-StreamKind.DeltaInteger pkind (types.series-PointValue.Counter (model-CounterValue.Integer n)) not_end _ _ = rw not_end refl
+sample_back types.series-StreamKind.CumulativeInteger pkind (types.series-PointValue.Counter (model-CounterValue.Integer n)) not_end _ _ = rw not_end refl
+sample_back types.series-StreamKind.DeltaFloat pkind (types.series-PointValue.Counter (model-CounterValue.Float v)) not_end _ ok = rw (not_end, nnf_back v.value.bits ok) refl
+sample_back types.series-StreamKind.CumulativeFloat pkind (types.series-PointValue.Counter (model-CounterValue.Float v)) not_end _ ok = rw (not_end, nnf_back v.value.bits ok) refl
+sample_back types.series-StreamKind.GaugeInteger pkind (types.series-PointValue.Gauge (model-GaugeValue.Integer n)) not_end _ _ = rw (not_end, unzigzag-zigzag n) refl
+sample_back types.series-StreamKind.GaugeFloat pkind (types.series-PointValue.Gauge (model-GaugeValue.Float v)) not_end _ ok = rw (not_end, finite_back v.bits ok.1) refl
+sample_back types.series-StreamKind.DeltaHistogram pkind types.series-PointValue.Histogram not_end _ _ = rw not_end refl
+sample_back types.series-StreamKind.CumulativeHistogram pkind types.series-PointValue.Histogram not_end _ _ = rw not_end refl
+sample_back types.series-StreamKind.DeltaInteger _ (types.series-PointValue.Counter (model-CounterValue.Float _)) _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.DeltaInteger _ (types.series-PointValue.Gauge (model-GaugeValue.Integer _)) _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.DeltaInteger _ (types.series-PointValue.Gauge (model-GaugeValue.Float _)) _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.DeltaInteger _ types.series-PointValue.Histogram _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.DeltaInteger _ types.series-PointValue.EndOfSeries _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.CumulativeInteger _ (types.series-PointValue.Counter (model-CounterValue.Float _)) _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.CumulativeInteger _ (types.series-PointValue.Gauge (model-GaugeValue.Integer _)) _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.CumulativeInteger _ (types.series-PointValue.Gauge (model-GaugeValue.Float _)) _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.CumulativeInteger _ types.series-PointValue.Histogram _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.CumulativeInteger _ types.series-PointValue.EndOfSeries _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.DeltaFloat _ (types.series-PointValue.Counter (model-CounterValue.Integer _)) _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.DeltaFloat _ (types.series-PointValue.Gauge (model-GaugeValue.Integer _)) _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.DeltaFloat _ (types.series-PointValue.Gauge (model-GaugeValue.Float _)) _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.DeltaFloat _ types.series-PointValue.Histogram _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.DeltaFloat _ types.series-PointValue.EndOfSeries _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.CumulativeFloat _ (types.series-PointValue.Counter (model-CounterValue.Integer _)) _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.CumulativeFloat _ (types.series-PointValue.Gauge (model-GaugeValue.Integer _)) _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.CumulativeFloat _ (types.series-PointValue.Gauge (model-GaugeValue.Float _)) _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.CumulativeFloat _ types.series-PointValue.Histogram _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.CumulativeFloat _ types.series-PointValue.EndOfSeries _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.GaugeInteger _ (types.series-PointValue.Counter (model-CounterValue.Integer _)) _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.GaugeInteger _ (types.series-PointValue.Counter (model-CounterValue.Float _)) _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.GaugeInteger _ (types.series-PointValue.Gauge (model-GaugeValue.Float _)) _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.GaugeInteger _ types.series-PointValue.Histogram _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.GaugeInteger _ types.series-PointValue.EndOfSeries _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.GaugeFloat _ (types.series-PointValue.Counter (model-CounterValue.Integer _)) _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.GaugeFloat _ (types.series-PointValue.Counter (model-CounterValue.Float _)) _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.GaugeFloat _ (types.series-PointValue.Gauge (model-GaugeValue.Integer _)) _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.GaugeFloat _ types.series-PointValue.Histogram _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.GaugeFloat _ types.series-PointValue.EndOfSeries _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.DeltaHistogram _ (types.series-PointValue.Counter (model-CounterValue.Integer _)) _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.DeltaHistogram _ (types.series-PointValue.Counter (model-CounterValue.Float _)) _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.DeltaHistogram _ (types.series-PointValue.Gauge (model-GaugeValue.Integer _)) _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.DeltaHistogram _ (types.series-PointValue.Gauge (model-GaugeValue.Float _)) _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.DeltaHistogram _ types.series-PointValue.EndOfSeries _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.CumulativeHistogram _ (types.series-PointValue.Counter (model-CounterValue.Integer _)) _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.CumulativeHistogram _ (types.series-PointValue.Counter (model-CounterValue.Float _)) _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.CumulativeHistogram _ (types.series-PointValue.Gauge (model-GaugeValue.Integer _)) _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.CumulativeHistogram _ (types.series-PointValue.Gauge (model-GaugeValue.Float _)) _ bad _ = absurd (grind only bad)
+sample_back types.series-StreamKind.CumulativeHistogram _ types.series-PointValue.EndOfSeries _ bad _ = absurd (grind only bad)
+
+end_back : (value : series-PointValue) → is_end_value value ≡ true → value ≡ types.series-PointValue.EndOfSeries
+end_back types.series-PointValue.EndOfSeries _ = refl
+end_back (types.series-PointValue.Counter _) bad = absurd (grind only bad)
+end_back (types.series-PointValue.Gauge _) bad = absurd (grind only bad)
+end_back types.series-PointValue.Histogram bad = absurd (grind only bad)
+
+-- What `fits_compact` says, in parts.
+pub fits_parts : (kind : series-StreamKind) (p : series-Point) → fits_compact kind p ≡ true
+    → (p.timestamp_ms ≤ MAX_TS) × (p.cursor ≤ MAX_CURSOR)
+      × (cond (is_end_kind p.kind) (is_end_value p.value) (value_matches_kind kind p.value) ≡ true)
+fits_parts kind p fits =
+    elim (leb p.timestamp_ms MAX_TS) as (λ a. leb p.timestamp_ms MAX_TS ≡ a
+        → (a && leb p.cursor MAX_CURSOR && cond (is_end_kind p.kind) (is_end_value p.value) (value_matches_kind kind p.value)) ≡ true
+        → (p.timestamp_ms ≤ MAX_TS) × (p.cursor ≤ MAX_CURSOR) × (cond (is_end_kind p.kind) (is_end_value p.value) (value_matches_kind kind p.value) ≡ true))
+      [ true ↦ λ at. elim (leb p.cursor MAX_CURSOR) as (λ b. leb p.cursor MAX_CURSOR ≡ b
+            → (b && cond (is_end_kind p.kind) (is_end_value p.value) (value_matches_kind kind p.value)) ≡ true
+            → (p.timestamp_ms ≤ MAX_TS) × (p.cursor ≤ MAX_CURSOR) × (cond (is_end_kind p.kind) (is_end_value p.value) (value_matches_kind kind p.value) ≡ true))
+          [ true ↦ λ cu rest. (grind only at, grind only cu, rest)
+          | false ↦ λ _ bad. absurd (grind only bad) ] refl
+      | false ↦ λ _ bad. absurd (grind only bad) ] refl fits
+
+pub value_back : (kind : series-StreamKind) (p : series-Point) → fits_compact kind p ≡ true → ValidValue p.value
+    → decode_value kind p.kind (word_of_value p.value) ≡ p.value
+value_back kind p fits ok =
+    elim (is_end_kind p.kind) as (λ e. is_end_kind p.kind ≡ e → cond e (is_end_value p.value) (value_matches_kind kind p.value) ≡ true
+        → decode_value kind p.kind (word_of_value p.value) ≡ p.value)
+      [ true ↦ λ is_end ended. rw is_end (sym (end_back p.value ended))
+      | false ↦ λ not_end matches. sample_back kind p.kind p.value not_end matches ok ] refl (fits_parts kind p fits).2
+
+abbrev Hist : series-StreamKind → Type 0
+Hist kind = histogrammed kind ≡ true
+
+-- A histogram's point has no word of its own.
+word_none : (kind : series-StreamKind) (p : series-Point) → fits_compact kind p ≡ true → Hist kind → word_of_value p.value ≡ 0
+word_none kind p fits is =
+    elim (is_end_kind p.kind) as (λ e. cond e (is_end_value p.value) (value_matches_kind kind p.value) ≡ true → word_of_value p.value ≡ 0)
+      [ true ↦ λ ended. ap word_of_value (end_back p.value ended)
+      | false ↦ λ matches. buckets kind p.value is matches ] (fits_parts kind p fits).2
+  where
+    buckets : (k : series-StreamKind) (v : series-PointValue) → Hist k → value_matches_kind k v ≡ true → word_of_value v ≡ 0
+    buckets _ types.series-PointValue.Histogram _ _ = refl
+    buckets _ types.series-PointValue.EndOfSeries _ _ = refl
+    buckets types.series-StreamKind.DeltaHistogram (types.series-PointValue.Counter _) _ bad = absurd (grind only bad)
+    buckets types.series-StreamKind.DeltaHistogram (types.series-PointValue.Gauge _) _ bad = absurd (grind only bad)
+    buckets types.series-StreamKind.CumulativeHistogram (types.series-PointValue.Counter _) _ bad = absurd (grind only bad)
+    buckets types.series-StreamKind.CumulativeHistogram (types.series-PointValue.Gauge _) _ bad = absurd (grind only bad)
+    buckets types.series-StreamKind.DeltaInteger (types.series-PointValue.Counter _) bad _ = absurd (grind only bad)
+    buckets types.series-StreamKind.DeltaInteger (types.series-PointValue.Gauge _) bad _ = absurd (grind only bad)
+    buckets types.series-StreamKind.DeltaFloat (types.series-PointValue.Counter _) bad _ = absurd (grind only bad)
+    buckets types.series-StreamKind.DeltaFloat (types.series-PointValue.Gauge _) bad _ = absurd (grind only bad)
+    buckets types.series-StreamKind.CumulativeInteger (types.series-PointValue.Counter _) bad _ = absurd (grind only bad)
+    buckets types.series-StreamKind.CumulativeInteger (types.series-PointValue.Gauge _) bad _ = absurd (grind only bad)
+    buckets types.series-StreamKind.CumulativeFloat (types.series-PointValue.Counter _) bad _ = absurd (grind only bad)
+    buckets types.series-StreamKind.CumulativeFloat (types.series-PointValue.Gauge _) bad _ = absurd (grind only bad)
+    buckets types.series-StreamKind.GaugeInteger (types.series-PointValue.Counter _) bad _ = absurd (grind only bad)
+    buckets types.series-StreamKind.GaugeInteger (types.series-PointValue.Gauge _) bad _ = absurd (grind only bad)
+    buckets types.series-StreamKind.GaugeFloat (types.series-PointValue.Counter _) bad _ = absurd (grind only bad)
+    buckets types.series-StreamKind.GaugeFloat (types.series-PointValue.Gauge _) bad _ = absurd (grind only bad)
+
+-- ---- All points
+
+map_at : {A B : Type 0} (f : A → B) (xs : List A) (i : ℕ) (x : A) → get_elem? xs i ≡ Some x → get_elem? (map f xs) i ≡ Some (f x)
+map_at f [] _ _ bad = absurd (grind only bad)
+map_at f (y ∷ _) zero x is = grind only is
+map_at f (_ ∷ rest) (suc i) x is = map_at f rest i x is
+
+pub valid_at : (kind : series-StreamKind) (items : List series-Point) (i : ℕ) (p : series-Point)
+    → ValidPoints kind items → get_elem? items i ≡ Some p → ValidPoint kind p
+valid_at kind [] _ _ _ bad = absurd (grind only bad)
+valid_at kind (q ∷ _) zero p all at = let same : q ≡ p = grind only at in subst (ValidPoint kind) same all.0
+valid_at kind (_ ∷ rest) (suc i) p all at = valid_at kind rest i p all.1 at
+
+slot_here : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (items : List series-Point) (i : ℕ) (p : series-Point)
+    → SlotsMatch kind slots items → get_elem? items i ≡ Some p → fits_compact kind p ≡ true → ValidValue p.value
+    → decode_slot_at kind slots i (rule_of kind p.timestamp_ms p.start_ms) ≡ Some p
+slot_here kind (types.points-PointSlots.Numeric r) items i p (_, same) at fits ok =
+    let parts = fits_parts kind p fits in
+    let slot : get_elem? r.items i ≡ Some (encode_slot20 p) = ap (λ xs. get_elem? xs i) same ∙ map_at encode_slot20 items i p at in
+    rw (slot, header_ts_back p parts.0, header_cursor_back p parts.1, header_kind_back p, word_back (word_of_value p.value) (word_small p.value ok),
+        value_back kind p fits ok, start_back kind p.timestamp_ms p.start_ms) refl
+slot_here kind (types.points-PointSlots.Histogram r) items i p (is, same) at fits ok =
+    let parts = fits_parts kind p fits in
+    let slot : get_elem? r.items i ≡ Some (encode_header p) = ap (λ xs. get_elem? xs i) same ∙ map_at encode_header items i p at in
+    let value : decode_value kind p.kind 0 ≡ p.value = ap (decode_value kind p.kind) (sym (word_none kind p fits is)) ∙ value_back kind p fits ok in
+    rw (slot, header_ts_back p parts.0, header_cursor_back p parts.1, header_kind_back p, value, start_back kind p.timestamp_ms p.start_ms) refl
+
+item_here : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (base : ℕ) (items : List series-Point) (i : ℕ) (p : series-Point)
+    → base < U64_MOD → length items ≤ U64_MOD → SlotsMatch kind slots items → ValidPoints kind items → get_elem? items i ≡ Some p
+    → elim (find_extra (extras_list kind base items) ((base + i) % U64_MOD)) [
+        | Some q ↦ Some q
+        | None ↦ decode_slot_at kind slots i (rule_at_offset (starts_runs kind base types.points-StartRule.None items) base i types.points-StartRule.None) ] ≡ Some p
+item_here kind slots base items i p small short matches valid at =
+    let at0 : (base + 0) % U64_MOD ≡ base = omega small in
+    let add0 : 0 + i ≡ i = omega in
+    let extra : find_extra (extras_list kind base items) ((base + i) % U64_MOD) ≡ cond (fits_compact kind p) None (Some p) =
+        subst (λ s. find_extra (extras_list kind s items) ((base + i) % U64_MOD) ≡ cond (fits_compact kind p) None (Some p)) at0 (rw add0 at (extra_here kind base 0 items i p (omega short) at)) in
+    let rule : rule_at_offset (starts_runs kind base types.points-StartRule.None items) base i types.points-StartRule.None ≡ rule_of kind p.timestamp_ms p.start_ms =
+        subst (λ s. rule_at_offset (starts_runs kind s types.points-StartRule.None items) base i types.points-StartRule.None ≡ rule_of kind p.timestamp_ms p.start_ms) at0
+            (rw add0 at (rule_here kind base 0 types.points-StartRule.None items i p (omega short) at)) in
+    rw (extra, rule) (elim (fits_compact kind p) as (λ b. fits_compact kind p ≡ b
+        → elim (cond b None (Some p)) [ Some q ↦ Some q | None ↦ decode_slot_at kind slots i (rule_of kind p.timestamp_ms p.start_ms) ] ≡ Some p)
+      [ true ↦ λ fits. slot_here kind slots items i p matches at fits (valid_at kind items i p valid at fits)
+      | false ↦ λ _. refl ] refl)
+
+decode_rest : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (base : ℕ) (starts : List points-StartRun) (extras : List points-Extra)
+    (start : ℕ) (rest : List series-Point)
+    → ((j : ℕ) (p : series-Point) → get_elem? rest j ≡ Some p
+        → elim (find_extra extras ((base + (start + j)) % U64_MOD)) [
+            | Some q ↦ Some q
+            | None ↦ decode_slot_at kind slots (start + j) (rule_at_offset starts base (start + j) types.points-StartRule.None) ] ≡ Some p)
+    → decode_from kind slots base starts extras start (length rest) ≡ rest
+decode_rest _ _ _ _ _ _ [] _ = refl
+decode_rest kind slots base starts extras start (p ∷ rest) each =
+    let add0 : start + 0 ≡ start = omega in
+    let here = rw add0 at (each 0 p refl) in
+    let more = decode_rest kind slots base starts extras (suc start) rest (λ j q at.
+        let shift : suc start + j ≡ start + suc j = omega in rw shift (each (suc j) q at)) in
+    rw here (ap (λ r. p ∷ r) more)
+
+match_len : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (items : List series-Point)
+    → SlotsMatch kind slots items → slots_len slots ≡ length items
+match_len kind (types.points-PointSlots.Numeric r) items (_, same) = ap length same ∙ length-map items encode_slot20
+match_len kind (types.points-PointSlots.Histogram r) items (_, same) = ap length same ∙ length-map items encode_header
+
+pub decode_all_canonical : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (base : ℕ) (items : List series-Point)
+    → base < U64_MOD → length items ≤ U64_MOD → SlotsMatch kind slots items → ValidPoints kind items
+    → decode_all kind slots base (starts_runs kind base types.points-StartRule.None items) (extras_list kind base items) ≡ items
+decode_all_canonical kind slots base items small short matches valid =
+    rw (match_len kind slots items matches) (decode_rest kind slots base (starts_runs kind base types.points-StartRule.None items) (extras_list kind base items) 0 items
+        (λ j p at. let add0 : 0 + j ≡ j = omega in rw add0 (item_here kind slots base items j p small short matches valid at)))
+
+-- Canonical parts make a valid ring that has these points.
+pub canon : (kind : series-StreamKind) (slots : points-PointSlots RingParts) (base : ℕ) (starts : RingParts points-StartRun) (extras : RingParts points-Extra)
+    (items : List series-Point)
+    → base < U64_MOD → SlotsMatch kind slots items → ValidPoints kind items
+    → length items ≤ slots_cap slots → slots_cap slots ≤ MAX_CHUNKED_CAP
+    → length starts.items ≤ starts.capacity → length extras.items ≤ extras.capacity
+    → starts.items ≡ starts_runs kind base types.points-StartRule.None items → extras.items ≡ extras_list kind base items
+    → Valid kind slots base starts extras × (decode_all kind slots base starts.items extras.items ≡ items)
+canon kind slots base starts extras items small matches valid room cap starts_fit extras_fit starts_is extras_is =
+    let back : decode_all kind slots base starts.items extras.items ≡ items =
+        rw (starts_is, extras_is) (decode_all_canonical kind slots base items small (omega (room, cap)) matches valid) in
+    ( ( omega (match_len kind slots items matches, room), cap, starts_fit, extras_fit
+      , subst (ValidPoints kind) (sym back) valid
+      , subst (SlotsMatch kind slots) (sym back) matches
+      , starts_is ∙ ap (starts_runs kind base types.points-StartRule.None) (sym back)
+      , extras_is ∙ ap (extras_list kind base) (sym back) )
+    , back )

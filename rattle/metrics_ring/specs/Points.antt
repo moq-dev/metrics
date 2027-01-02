@@ -12,7 +12,9 @@ from Rattle.metrics_core.types use number-Finite, number-NonNegativeFinite
 from Rattle.metrics_wire.types use model-CounterValue, model-GaugeValue
 from Rattle.metrics_ring.specs.Chunks use MAX_CHUNKED_CAP
 from Rattle.metrics_ring.specs.Parts use PointParts, RingParts
-from Rattle.metrics_ring.specs.Ring use newest, newest_off, oldest, oldest_off
+from Rattle.metrics_ring.specs.Ring use
+    newest, newest_off, oldest, oldest_off, popped as ring_popped, popped_last as ring_popped_last, pushed as ring_pushed,
+    pushed_first as ring_pushed_first, rehoused as ring_rehoused, written as ring_written
 from Rattle.metrics_ring.specs.Series use histogrammed
 use Rattle.metrics_ring.types as types
 from Rattle.metrics_ring.types use
@@ -248,6 +250,64 @@ Valid kind slots base starts extras =
     × (starts.items ≡ starts_runs kind base types.points-StartRule.None items)
     × (extras.items ≡ extras_list kind base items)
 
+-- What each operation makes of the slots, whichever kind they are.
+abbrev pub push_slots : series-Point → points-PointSlots RingParts → points-PointSlots RingParts
+push_slots p (types.points-PointSlots.Numeric r) = types.points-PointSlots.Numeric (ring_pushed (encode_slot20 p) r)
+push_slots p (types.points-PointSlots.Histogram r) = types.points-PointSlots.Histogram (ring_pushed (encode_header p) r)
+
+abbrev pub lead_slots : series-Point → points-PointSlots RingParts → points-PointSlots RingParts
+lead_slots p (types.points-PointSlots.Numeric r) = types.points-PointSlots.Numeric (ring_pushed_first (encode_slot20 p) r)
+lead_slots p (types.points-PointSlots.Histogram r) = types.points-PointSlots.Histogram (ring_pushed_first (encode_header p) r)
+
+abbrev pub pop_slots : points-PointSlots RingParts → points-PointSlots RingParts
+pop_slots (types.points-PointSlots.Numeric r) = types.points-PointSlots.Numeric (ring_popped r)
+pop_slots (types.points-PointSlots.Histogram r) = types.points-PointSlots.Histogram (ring_popped r)
+
+abbrev pub trim_slots : points-PointSlots RingParts → points-PointSlots RingParts
+trim_slots (types.points-PointSlots.Numeric r) = types.points-PointSlots.Numeric (ring_popped_last r)
+trim_slots (types.points-PointSlots.Histogram r) = types.points-PointSlots.Histogram (ring_popped_last r)
+
+abbrev pub set_slots : ℕ → series-Point → points-PointSlots RingParts → points-PointSlots RingParts
+set_slots i p (types.points-PointSlots.Numeric r) = types.points-PointSlots.Numeric (ring_written i (encode_slot20 p) r)
+set_slots i p (types.points-PointSlots.Histogram r) = types.points-PointSlots.Histogram (ring_written i (encode_header p) r)
+
+abbrev pub rehouse_slots : ℕ → points-PointSlots RingParts → points-PointSlots RingParts
+rehouse_slots cap (types.points-PointSlots.Numeric r) = types.points-PointSlots.Numeric (ring_rehoused cap r)
+rehouse_slots cap (types.points-PointSlots.Histogram r) = types.points-PointSlots.Histogram (ring_rehoused cap r)
+
+-- What the edits at either end make of canonical runs and extras.
+abbrev pub starts_popped : ℕ → ℕ → Bool → List points-StartRun → List points-StartRun
+starts_popped _ _ _ [] = []
+starts_popped base next is_last (first ∷ []) = cond (eqb first.seq base) (cond is_last [] [ record { seq = next; rule = first.rule } ]) [ first ]
+starts_popped base next is_last (first ∷ (second ∷ rest)) =
+    cond (eqb first.seq base)
+        (cond is_last (second ∷ rest)
+            (cond (eqb second.seq next)
+                (cond (rule_eq second.rule types.points-StartRule.None) rest (second ∷ rest))
+                (record { seq = next; rule = first.rule } ∷ (second ∷ rest))))
+        (first ∷ (second ∷ rest))
+
+abbrev pub starts_led : ℕ → ℕ → points-StartRule → Bool → List points-StartRun → List points-StartRun
+starts_led base seq rule is_first [] =
+    cond (rule_eq rule types.points-StartRule.None) []
+        (cond is_first [ record { seq = seq; rule = rule } ] (record { seq = seq; rule = rule } ∷ [ record { seq = base; rule = types.points-StartRule.None } ]))
+starts_led base seq rule is_first (first ∷ rest) =
+    cond (rule_eq rule types.points-StartRule.None) (first ∷ rest)
+        (cond is_first (record { seq = seq; rule = rule } ∷ (first ∷ rest))
+            (cond (eqb first.seq base)
+                (cond (rule_eq first.rule rule) (record { seq = seq; rule = first.rule } ∷ rest) (record { seq = seq; rule = rule } ∷ (first ∷ rest)))
+                (record { seq = seq; rule = rule } ∷ (record { seq = base; rule = types.points-StartRule.None } ∷ (first ∷ rest)))))
+
+abbrev pub starts_trimmed : ℕ → List points-StartRun → List points-StartRun
+starts_trimmed seq runs = elim (newest runs) [ Some last ↦ cond (eqb last.seq seq) (newest_off runs) runs | None ↦ runs ]
+
+abbrev pub extras_popped : ℕ → List points-Extra → List points-Extra
+extras_popped _ [] = []
+extras_popped seq (first ∷ rest) = cond (eqb first.seq seq) rest (first ∷ rest)
+
+abbrev pub extras_trimmed : ℕ → List points-Extra → List points-Extra
+extras_trimmed seq extras = elim (newest extras) [ Some last ↦ cond (eqb last.seq seq) (newest_off extras) extras | None ↦ extras ]
+
 -- ---- Abstract operations on `PointParts`
 
 abbrev pub PointsModel : Type 0
@@ -313,3 +373,14 @@ table_len (types.points-ChunkTable.Histogram v) = length v
 abbrev pub table_matches : series-StreamKind → points-ChunkTable → Bool
 table_matches kind (types.points-ChunkTable.Numeric _) = not (histogrammed kind)
 table_matches kind (types.points-ChunkTable.Histogram _) = histogrammed kind
+
+-- Buffers for the kind of slots that a ring has.
+abbrev pub like_small : points-PointSlots RingParts → points-SmallPoints → Bool
+like_small (types.points-PointSlots.Numeric _) (types.points-SmallPoints.Numeric _) = true
+like_small (types.points-PointSlots.Histogram _) (types.points-SmallPoints.Histogram _) = true
+like_small _ _ = false
+
+abbrev pub like_table : points-PointSlots RingParts → points-ChunkTable → Bool
+like_table (types.points-PointSlots.Numeric _) (types.points-ChunkTable.Numeric _) = true
+like_table (types.points-PointSlots.Histogram _) (types.points-ChunkTable.Histogram _) = true
+like_table _ _ = false

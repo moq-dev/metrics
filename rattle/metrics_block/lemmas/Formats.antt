@@ -3,12 +3,16 @@ from Prim.Native.Nat use bit_and, bit_or, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+
 from RattleGenerated.Prelude use Err, Ok, Result
 from Rattle.metrics_block.specs.Format use Format, and_then, Reads, StartsWith, Writes, fail, return, ◌>>=◌
 from Rattle.metrics_core.specs.Lemmas.Varints use Reading, never-full, start, step
-from Rattle.metrics_block.specs.Primitives use both, byte, chain, leb-from, raw, resume, varint
+from Rattle.metrics_block.specs.Primitives use both, byte, chain, flag, hash, leb-from, listed, narrow, raw, resume, text, varint, wide
+from Rattle.metrics_block.specs.Columns use plain_list
+from Rattle.metrics_block.specs.Dictionary use arena_table
+from Rattle.metrics_block.specs.Model use allows_label, class, codec, header_chain, header_resume, header_with, kind, label, quality, resolution, span
+from Rattle.metrics_block.specs.Index use labels_packed, meta, quality_list, span_list
 from Rattle.metrics_block.specs.Wire use leb
-from Rattle.metrics_block.types use error-BlockError as BlockError
+from Rattle.metrics_block.types use error-BlockError as BlockError, model-Header as Header, model-Headers as Headers, model-LabelId as LabelId, model-LabelIds as LabelIds, model-OverflowClass as OverflowClass, model-SeriesKind as SeriesKind, model-Codec as Codec, model-Resolution as Resolution, model-Tier as Tier, model-CursorSpan as CursorSpan, model-BlockHash as BlockHash, model-ScopeQuality as ScopeQuality, index-Meta as Meta, dictionary-TextArena as TextArena
 from native.Bool use eqb, ltb
-from native.List use drop, drop_left, get_or, length, length-append, take, take-append-drop, take_left
-from std.Bool use cond, false, true
+from native.List use drop, drop_left, get_or, length, length-append, length-drop, take, take-append-drop, take_left
+from std.Bool use Bool, cond, false, true
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, some
@@ -143,3 +147,385 @@ pub leb-step : (fuel index value : ℕ) → 0 < fuel → leb-from fuel index val
 unfolding leb-from
 leb-step zero index value above = absurd (omega only above)
 leb-step (suc fuel) index value _ = let less : suc fuel - 1 ≡ fuel = omega in rw less refl
+
+mod _ (state : Headers) where
+  unfolding header_chain header_resume
+
+  pub header_resume-start : (offset n : ℕ) (input : List ℕ)
+      → (header_chain state offset n).read input ≡ (header_resume state offset n [] []).read input
+  unfolding ◌>>=◌ return
+  header_resume-start offset n input = go ((header_chain state offset n).read input)
+    where
+      go : (found : Option ((List Header × List LabelId) × List ℕ))
+          → found ≡ and_then {A = (List Header × List LabelId) × List ℕ} {B = (List Header × List LabelId) × List ℕ}
+              (λ ((hs, ls), rest). some (([] ++ hs, [] ++ ls), rest)) found
+      go none = refl
+      go (some ((_, _), _)) = refl
+
+  pub header_resume-end : (offset : ℕ) (hs : List Header) (ls : List LabelId) (input : List ℕ)
+      → (header_resume state offset 0 hs ls).read input ≡ some ((hs, ls), input)
+  unfolding ◌>>=◌ return
+  header_resume-end offset hs ls input =
+      ap (λ it. some ((it, ls ++ []), input)) (append-nil hs) ∙ ap (λ it. some ((hs, it), input)) (append-nil ls)
+
+  pub header_resume-more : (offset n : ℕ) (hs : List Header) (ls more : List LabelId) (input middle : List ℕ) (h : Header)
+      → (header_with state offset).read input ≡ some ((h, more), middle)
+      → (header_resume state offset (suc n) hs ls).read input
+        ≡ (header_resume state (offset + length more) n (hs ++ [ h ]) (ls ++ more)).read middle
+  unfolding ◌>>=◌ return
+  header_resume-more offset n hs ls more input middle h reads =
+      rw reads (go ((header_chain state (offset + length more) n).read middle))
+    where
+      go : (found : Option ((List Header × List LabelId) × List ℕ))
+          → and_then {A = (List Header × List LabelId) × List ℕ} {B = (List Header × List LabelId) × List ℕ}
+              (λ ((rest, tail), r). some ((hs ++ rest, ls ++ tail), r))
+              (and_then {A = (List Header × List LabelId) × List ℕ} {B = (List Header × List LabelId) × List ℕ}
+                (λ ((rest, tail), r). some ((h ∷ rest, more ++ tail), r)) found)
+            ≡ and_then {A = (List Header × List LabelId) × List ℕ} {B = (List Header × List LabelId) × List ℕ}
+                (λ ((rest, tail), r). some (((hs ++ [ h ]) ++ rest, (ls ++ more) ++ tail), r)) found
+      go none = refl
+      go (some ((rest, tail), r)) =
+          λ i. some ((sym (append_assoc hs [ h ] rest) i, sym (append_assoc ls more tail) i), r)
+
+  pub header_resume-fails : (offset n : ℕ) (hs : List Header) (ls : List LabelId) (input : List ℕ)
+      → (header_with state offset).read input ≡ none
+      → (header_resume state offset (suc n) hs ls).read input ≡ none
+  unfolding ◌>>=◌
+  header_resume-fails offset n hs ls input fails = rw fails refl
+
+pub labels_packed-le : (headers : List Header) (offset total : ℕ)
+    → labels_packed headers offset total ≡ true → offset ≤ total
+unfolding labels_packed
+labels_packed-le [] offset total packed = grind only packed
+labels_packed-le (h ∷ rest) offset total packed =
+    let more = labels_packed-le rest (offset + h.key.labels.len) total (grind only packed) in
+    omega only more
+
+pub labels_packed-append : (headers : List Header) (offset : ℕ) (h : Header) (total : ℕ)
+    → labels_packed headers offset h.key.labels.start ≡ true
+    → h.key.labels.start + h.key.labels.len ≡ total
+    → labels_packed (headers ++ [ h ]) offset total ≡ true
+unfolding labels_packed
+labels_packed-append [] offset h total packed end = grind only (packed, end)
+labels_packed-append (first ∷ rest) offset h total packed end =
+    let more = labels_packed-append rest (offset + first.key.labels.len) h total (grind only packed) end in
+    grind only (packed, more)
+
+pub labels_packed-tail : (headers : List Header) (offset total : ℕ)
+    → labels_packed headers offset total ≡ true
+    → (rest : List Header) (h : Header) → headers ≡ h ∷ rest
+    → (h.key.labels.start ≡ offset) × (offset + h.key.labels.len ≤ total) × (labels_packed rest (offset + h.key.labels.len) total ≡ true)
+unfolding labels_packed
+labels_packed-tail [] offset total _ rest h eq = absurd (grind only eq)
+labels_packed-tail (first ∷ more) offset total packed rest h eq =
+    let step : labels_packed more (offset + first.key.labels.len) total ≡ true = grind only packed in
+    let bound = labels_packed-le more (offset + first.key.labels.len) total step in
+    grind only (packed, eq, step, bound)
+
+pub raw-shrinks : (n : ℕ) (input bytes rest : List ℕ) → (raw n).read input ≡ some (bytes, rest) → length rest + n ≤ length input
+unfolding raw
+raw-shrinks n input bytes rest reads = grind (length-drop, reads)
+
+pub byte-shrinks : (input rest : List ℕ) (b : ℕ) → byte.read input ≡ some (b, rest) → length rest + 1 ≤ length input
+unfolding byte ◌>>=◌ return
+byte-shrinks input rest b reads = go ((raw 1).read input) refl reads
+  where
+    go : (got : Option (List ℕ × List ℕ)) → (raw 1).read input ≡ got
+        → and_then {B = ℕ × List ℕ} (λ (bs, r). some (get_or bs 0 0, r)) got ≡ some (b, rest)
+        → length rest + 1 ≤ length input
+    go none _ bad = absurd (grind only bad)
+    go (some (bs, r)) eq ok =
+        let one = raw-shrinks 1 input bs r eq in
+        let same : r ≡ rest = grind only ok in
+        omega only (one, ap length same)
+
+pub leb-shrinks : (fuel index value : ℕ) (input rest : List ℕ) (out : ℕ)
+    → (leb-from fuel index value).read input ≡ some (out, rest) → length rest + 1 ≤ length input
+unfolding leb-from ◌>>=◌ return
+leb-shrinks zero _ _ _ _ _ reads = absurd (grind only (reads, formats))
+leb-shrinks (suc fuel) index value input rest out reads =
+    go (byte.read input) refl reads (λ v mid ok. leb-shrinks fuel (index + 1) v mid rest out ok)
+  where
+    go : (got : Option (ℕ × List ℕ)) → byte.read input ≡ got
+        → and_then (λ (next, mid). (cond (both (eqb (index * 7) 63) (ltb 1 next)) fail (cond (both (eqb next 0) (ltb 0 index)) fail
+            (cond (eqb (bit_and next 128) 0)
+              (return (bit_or value (bit_and next 127 * 2 ^ (index * 7) % 2 ^ 64)))
+              (leb-from fuel (index + 1) (bit_or value (bit_and next 127 * 2 ^ (index * 7) % 2 ^ 64)))))).read mid) got ≡ some (out, rest)
+        → ((v : ℕ) (mid : List ℕ) → (leb-from fuel (index + 1) v).read mid ≡ some (out, rest) → length rest + 1 ≤ length mid)
+        → length rest + 1 ≤ length input
+    go none _ bad _ = absurd (grind only bad)
+    go (some (next, mid)) eq ok rec =
+        let one = byte-shrinks input mid next eq in
+        let cases : (bit_and next 128 ≡ 0) ⊎ (0 < bit_and next 128) = omega in
+        elim cases [
+          | inl z ↦
+              let same : mid ≡ rest = grind only (ok, z, formats) in
+              omega only (one, ap length same)
+          | inr nz ↦
+              let more = rec (bit_or value (bit_and next 127 * 2 ^ (index * 7) % 2 ^ 64)) mid (grind only (ok, nz, formats)) in
+              omega only (one, more)
+        ]
+
+pub varint-shrinks : (input rest : List ℕ) (n : ℕ) → varint.read input ≡ some (n, rest) → length rest + 1 ≤ length input
+unfolding varint
+varint-shrinks = leb-shrinks 10 0 0
+
+pub narrow-shrinks : (input rest : List ℕ) (n : ℕ) → narrow.read input ≡ some (n, rest) → length rest + 1 ≤ length input
+unfolding narrow ◌>>=◌ return
+narrow-shrinks input rest n reads = go (varint.read input) refl reads
+  where
+    go : (got : Option (ℕ × List ℕ)) → varint.read input ≡ got
+        → and_then (λ (v, mid). (cond (ltb 0xffffffff v) fail (return v)).read mid) got ≡ some (n, rest)
+        → length rest + 1 ≤ length input
+    go none _ bad = absurd (grind only bad)
+    go (some (v, mid)) eq ok =
+        let one = varint-shrinks input mid v eq in
+        let same : mid ≡ rest = grind only (ok, formats) in
+        omega only (one, ap length same)
+
+pub flag-shrinks : (input rest : List ℕ) (f : Bool) → flag.read input ≡ some (f, rest) → length rest + 1 ≤ length input
+unfolding flag ◌>>=◌ return
+flag-shrinks input rest f reads = go (byte.read input) refl reads
+  where
+    go : (got : Option (ℕ × List ℕ)) → byte.read input ≡ got
+        → and_then (λ (n, mid). (cond (eqb n 0) (return false) (cond (eqb n 1) (return true) fail)).read mid) got ≡ some (f, rest)
+        → length rest + 1 ≤ length input
+    go none _ bad = absurd (grind only bad)
+    go (some (n, mid)) eq ok =
+        let one = byte-shrinks input mid n eq in
+        let same : mid ≡ rest = grind only (ok, formats) in
+        omega only (one, ap length same)
+
+pub label-shrinks : (state : LabelIds) (input rest : List ℕ) (it : LabelId)
+    → (label state).read input ≡ some (it, rest) → length rest + 1 ≤ length input
+unfolding label ◌>>=◌ return
+label-shrinks state input rest it reads = go1 (narrow.read input) refl reads
+  where
+    go3 : (k v : ℕ) (m2 : List ℕ) (got : Option (Bool × List ℕ)) → flag.read m2 ≡ got
+        → and_then (λ (f, m3). (cond (allows_label state (record { key = k; value = v; is_folded = f })) (return (record { key = k; value = v; is_folded = f })) fail).read m3) got ≡ some (it, rest)
+        → length rest ≤ length m2
+    go3 k v m2 none _ bad = absurd (grind only bad)
+    go3 k v m2 (some (f, m3)) eq ok =
+        let step = flag-shrinks m2 m3 f eq in
+        let same : m3 ≡ rest = grind only (ok, formats) in
+        omega only (step, ap length same)
+    go2 : (k : ℕ) (m1 : List ℕ) (got : Option (ℕ × List ℕ)) → narrow.read m1 ≡ got
+        → and_then (λ (v, m2). (flag >>= λ f. cond (allows_label state (record { key = k; value = v; is_folded = f })) (return (record { key = k; value = v; is_folded = f })) fail).read m2) got ≡ some (it, rest)
+        → length rest ≤ length m1
+    go2 k m1 none _ bad = absurd (grind only bad)
+    go2 k m1 (some (v, m2)) eq ok =
+        let s2 = narrow-shrinks m1 m2 v eq in
+        let s3 = go3 k v m2 (flag.read m2) refl ok in
+        omega only (s2, s3)
+    go1 : (got : Option (ℕ × List ℕ)) → narrow.read input ≡ got
+        → and_then (λ (k, m1). (narrow >>= λ v. flag >>= λ f. cond (allows_label state (record { key = k; value = v; is_folded = f })) (return (record { key = k; value = v; is_folded = f })) fail).read m1) got ≡ some (it, rest)
+        → length rest + 1 ≤ length input
+    go1 none _ bad = absurd (grind only bad)
+    go1 (some (k, m1)) eq ok =
+        let s1 = narrow-shrinks input m1 k eq in
+        let s2 = go2 k m1 (narrow.read m1) refl ok in
+        omega only (s1, s2)
+
+unfoldable Shrinks : {A : Type 0} → Format A → Type 0
+Shrinks {A} f = (input rest : List ℕ) (a : A) → f.read input ≡ some (a, rest) → length rest ≤ length input
+
+shrinks-le : {A : Type 0} {f : Format A} → Shrinks f → (input rest : List ℕ) (a : A) → f.read input ≡ some (a, rest) → length rest ≤ length input
+unfolding Shrinks
+shrinks-le s = s
+
+return-shrinks : {A : Type 0} {a : A} → Shrinks (return a)
+unfolding Shrinks return
+return-shrinks input rest x eq = let same : input ≡ rest = grind only eq in omega only (ap length same)
+
+fail-shrinks : {A : Type 0} → Shrinks (fail {A = A})
+unfolding Shrinks fail
+fail-shrinks input rest x eq = absurd (grind only eq)
+
+bind-shrinks : {A B : Type 0} {first : Format A} {next : A → Format B}
+    → Shrinks first → ((a : A) → Shrinks (next a)) → Shrinks (first >>= next)
+unfolding Shrinks ◌>>=◌
+bind-shrinks {A} {first = first} {next = next} s1 s2 input rest b reads = go (first.read input) refl reads
+  where
+    go : (got : Option (A × List ℕ)) → first.read input ≡ got
+        → and_then (λ (a, mid). (next a).read mid) got ≡ some (b, rest)
+        → length rest ≤ length input
+    go none _ bad = absurd (grind only bad)
+    go (some (a, mid)) eq ok = omega only (s1 input mid a eq, s2 a mid rest b ok)
+
+cond-shrinks : {A : Type 0} {c : Bool} {t e : Format A} → Shrinks t → Shrinks e → Shrinks (cond c t e)
+cond-shrinks {c = false} _ se = se
+cond-shrinks {c = true} st _ = st
+
+byte-s : Shrinks byte
+unfolding Shrinks
+byte-s i r b e = omega only (byte-shrinks i r b e)
+
+varint-s : Shrinks varint
+unfolding Shrinks
+varint-s i r v e = omega only (varint-shrinks i r v e)
+
+narrow-s : Shrinks narrow
+unfolding Shrinks
+narrow-s i r v e = omega only (narrow-shrinks i r v e)
+
+raw-s : (n : ℕ) → Shrinks (raw n)
+unfolding Shrinks
+raw-s n i r bs e = omega only (raw-shrinks n i bs r e)
+
+chain-shrinks : {S A : Type 0} (item : S → Format A) (after : S → A → S)
+    → ((s : S) → Shrinks (item s)) → (s : S) (n : ℕ) → Shrinks (chain item after s n)
+unfolding chain
+chain-shrinks item after si s zero = return-shrinks
+chain-shrinks item after si s (suc n) =
+    bind-shrinks (si s) λ a.
+    bind-shrinks (chain-shrinks item after si (after s a) n) λ rest.
+    return-shrinks
+
+listed-shrinks : {S A : Type 0} (item : S → Format A) (after : S → A → S)
+    → ((s : S) → Shrinks (item s)) → (s : S) → Shrinks (listed item after s)
+unfolding listed
+listed-shrinks item after si s =
+    bind-shrinks narrow-s (chain-shrinks item after si s)
+
+plain_list-shrinks : {A : Type 0} (item : Format A) → Shrinks item → Shrinks (plain_list item)
+unfolding plain_list
+plain_list-shrinks item si = listed-shrinks (λ _. item) (λ s _. s) (λ _. si) _
+
+wide-s : Shrinks wide
+unfolding wide
+wide-s = bind-shrinks varint-s λ h. bind-shrinks varint-s λ l. return-shrinks
+
+hash-s : Shrinks hash
+unfolding hash
+hash-s = bind-shrinks (raw-s 16) λ h.
+    bind-shrinks (raw-s 16) λ l. return-shrinks
+
+text-s : Shrinks text
+unfolding text
+text-s = bind-shrinks narrow-s λ n.
+    bind-shrinks (raw-s n) λ bs.
+    cond-shrinks return-shrinks fail-shrinks
+
+class-s : Shrinks class
+unfolding class
+class-s = bind-shrinks byte-s λ tag. go (eqb tag 0) (eqb tag 1) (eqb tag 2)
+  where
+    go : (b0 b1 b2 : Bool) → Shrinks (cond b0 (return OverflowClass.Exact)
+        (cond b1 (return OverflowClass.OverflowDetail)
+        (cond b2 (return OverflowClass.OverflowCatchAll) fail)))
+    go true _ _ = return-shrinks
+    go false true _ = return-shrinks
+    go false false true = return-shrinks
+    go false false false = fail-shrinks
+
+kind-s : Shrinks kind
+unfolding kind
+kind-s = bind-shrinks byte-s λ tag. go (eqb tag 0) (eqb tag 1) (eqb tag 2) (eqb tag 3) (eqb tag 4) (eqb tag 5) (eqb tag 6) (eqb tag 7) (eqb tag 8) (eqb tag 9) (eqb tag 10)
+  where
+    go : (b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 : Bool) → Shrinks (cond b0 (return SeriesKind.CounterInt)
+        (cond b1 (return SeriesKind.CounterFloat)
+        (cond b2 (return SeriesKind.CumulativeInt)
+        (cond b3 (return SeriesKind.CumulativeFloat)
+        (cond b4 (return SeriesKind.GaugeInt)
+        (cond b5 (return SeriesKind.GaugeFloat)
+        (cond b6 (return SeriesKind.Histogram)
+        (cond b7 (return SeriesKind.CumulativeHistogram)
+        (cond b8 (return SeriesKind.GaugeIntRollup)
+        (cond b9 (return SeriesKind.GaugeFloatRollup)
+        (cond b10 (return SeriesKind.EventCount) fail)))))))))))
+    go true _ _ _ _ _ _ _ _ _ _ = return-shrinks
+    go false true _ _ _ _ _ _ _ _ _ = return-shrinks
+    go false false true _ _ _ _ _ _ _ _ = return-shrinks
+    go false false false true _ _ _ _ _ _ _ = return-shrinks
+    go false false false false true _ _ _ _ _ _ = return-shrinks
+    go false false false false false true _ _ _ _ _ = return-shrinks
+    go false false false false false false true _ _ _ _ = return-shrinks
+    go false false false false false false false true _ _ _ = return-shrinks
+    go false false false false false false false false true _ _ = return-shrinks
+    go false false false false false false false false false true _ = return-shrinks
+    go false false false false false false false false false false true = return-shrinks
+    go false false false false false false false false false false false = fail-shrinks
+
+resolution-s : Shrinks resolution
+unfolding resolution
+resolution-s = bind-shrinks byte-s λ tag. go tag (eqb tag 0) (eqb tag 1) (eqb tag 2) (eqb tag 3)
+  where
+    tail : Format Tier
+    tail = varint >>= λ first. varint >>= λ width.
+        cond (eqb first 0) fail (cond (ltb (0xffffffffffffffff - first) width) fail
+          (return (record { resolution = Resolution.Raw; written = some (record { first = first; last = first + width }) })))
+    tail-s : Shrinks tail
+    tail-s = bind-shrinks varint-s λ first. bind-shrinks varint-s λ width. go2 first width (eqb first 0) (ltb (0xffffffffffffffff - first) width)
+      where
+        go2 : (first width : ℕ) (b0 b1 : Bool) → Shrinks {A = Tier} (cond b0 fail (cond b1 fail
+            (return (record { resolution = Resolution.Raw; written = some (record { first = first; last = first + width }) }))))
+        go2 _ _ true _ = fail-shrinks
+        go2 _ _ false true = fail-shrinks
+        go2 _ _ false false = return-shrinks
+    go : (tag : ℕ) (b0 b1 b2 b3 : Bool) → Shrinks {A = Tier} (cond b0 (return (record { resolution = Resolution.Raw; written = none }))
+        (cond b1 (return (record { resolution = Resolution.OneMinute; written = none }))
+        (cond b2 (return (record { resolution = Resolution.OneHour; written = none }))
+        (cond b3 tail fail))))
+    go _ true _ _ _ = return-shrinks
+    go _ false true _ _ = return-shrinks
+    go _ false false true _ = return-shrinks
+    go _ false false false true = tail-s
+    go _ false false false false = fail-shrinks
+
+codec-s : Shrinks codec
+unfolding codec
+codec-s = bind-shrinks byte-s λ tag. go (eqb tag 0) (eqb tag 1)
+  where
+    go : (b0 b1 : Bool) → Shrinks (cond b0 (return Codec.Raw) (cond b1 (return Codec.Zstd) fail))
+    go true _ = return-shrinks
+    go false true = return-shrinks
+    go false false = fail-shrinks
+
+span-s : (s : _) → Shrinks (span s)
+unfolding span
+span-s s = bind-shrinks wide-s λ a. bind-shrinks varint-s λ b. bind-shrinks varint-s λ c.
+    cond-shrinks return-shrinks fail-shrinks
+
+meta-s : Shrinks meta
+unfolding meta span_list
+meta-s = bind-shrinks resolution-s λ r. bind-shrinks codec-s λ c.
+    bind-shrinks varint-s λ start_ms. bind-shrinks varint-s λ end_ms.
+    bind-shrinks (cond-shrinks return-shrinks fail-shrinks) λ range.
+    bind-shrinks (listed-shrinks span _ span-s _) λ spans.
+    bind-shrinks (plain_list-shrinks hash hash-s) λ imports.
+    bind-shrinks (plain_list-shrinks hash hash-s) λ replaces.
+    return-shrinks
+
+arena_table-s : Shrinks arena_table
+unfolding arena_table
+arena_table-s = bind-shrinks (plain_list-shrinks text text-s) λ xs. return-shrinks
+
+quality-s : (s : _) → Shrinks (quality s)
+unfolding quality
+quality-s s = bind-shrinks narrow-s λ a. bind-shrinks byte-s λ b.
+    cond-shrinks return-shrinks fail-shrinks
+
+quality_list-s : (n : ℕ) → Shrinks (quality_list n)
+unfolding quality_list
+quality_list-s n = listed-shrinks quality _ quality-s _
+
+pub varint-le : (input rest : List ℕ) (v : ℕ) → varint.read input ≡ some (v, rest) → length rest ≤ length input
+varint-le = shrinks-le varint-s
+
+pub narrow-le : (input rest : List ℕ) (v : ℕ) → narrow.read input ≡ some (v, rest) → length rest ≤ length input
+narrow-le = shrinks-le narrow-s
+
+pub class-le : (input rest : List ℕ) (v : OverflowClass) → class.read input ≡ some (v, rest) → length rest ≤ length input
+class-le = shrinks-le class-s
+
+pub kind-le : (input rest : List ℕ) (v : SeriesKind) → kind.read input ≡ some (v, rest) → length rest ≤ length input
+kind-le = shrinks-le kind-s
+
+pub meta-le : (input rest : List ℕ) (v : Meta) → meta.read input ≡ some (v, rest) → length rest ≤ length input
+meta-le = shrinks-le meta-s
+
+pub arena_table-le : (input rest : List ℕ) (v : TextArena) → arena_table.read input ≡ some (v, rest) → length rest ≤ length input
+arena_table-le = shrinks-le arena_table-s
+
+pub quality_list-le : (n : ℕ) (input rest : List ℕ) (v : List ScopeQuality) → (quality_list n).read input ≡ some (v, rest) → length rest ≤ length input
+quality_list-le n = shrinks-le (quality_list-s n)

@@ -1,0 +1,167 @@
+-- Properties of the flat UTF-8 string arena.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Text.Str use between as utf8-between
+from Rattle.core.specs.Text.Str use IsBoundary, IsRange, between, is_utf8
+from Rattle.metrics_block.specs.Dictionary use arena_items, arena_strings, arena_valid, arena_valid_from, concat_bytes, pack_arena, pack_ends, texts
+from Rattle.metrics_block.types use dictionary-TextArena as TextArena
+from native.List use drop, drop-append_of_le, drop-drop, drop_left, get_elem?, get_elem?-eq-none, length, length-append, length-drop, length-take_of_le, lengths, take, take-append-drop, take-append_of_le, take-length, take_left
+from std.Bool use true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub arena-len : (bytes : List ℕ) (start : ℕ) (ends : List ℕ)
+    → length (arena_items bytes start ends) ≡ length ends
+unfolding arena_items
+arena-len bytes start [] = refl
+arena-len bytes start (end ∷ rest) = ap suc (arena-len bytes end rest)
+
+get_elem?-append-lt : {A : Type 0} (xs ys : List A) (i : ℕ) → i < length xs
+    → get_elem? (xs ++ ys) i ≡ get_elem? xs i
+get_elem?-append-lt [] ys i lt = absurd (omega only lt)
+get_elem?-append-lt (x ∷ xs) ys zero _ = refl
+get_elem?-append-lt (x ∷ xs) ys (suc i) lt = get_elem?-append-lt xs ys i (omega only lt)
+
+pub boundary-zero : (bytes : List ℕ) → IsBoundary bytes 0
+boundary-zero bytes = (omega, λ _ pos _. absurd (omega only pos))
+
+pub boundary-end : (bytes : List ℕ) → IsBoundary bytes (length bytes)
+boundary-end bytes = (omega, λ byte _ at. absurd (grind only (get_elem?-eq-none bytes {n = length bytes} omega, at)))
+
+pub boundary-append : (bytes text : List ℕ) (pos : ℕ)
+    → IsBoundary bytes pos
+    → is_utf8 text ≡ true
+    → IsBoundary (bytes ++ text) pos
+boundary-append bytes text pos bound utf8 =
+    let cases : (pos < length bytes) ⊎ (pos ≡ length bytes) = omega only bound.0 in
+    elim cases [
+      | inl lt ↦
+          ( omega only (bound.0, length-append bytes text)
+          , λ byte gt at. bound.1 byte gt (sym (get_elem?-append-lt bytes text pos lt) ∙ at) )
+      | inr eq ↦ subst (IsBoundary (bytes ++ text)) (sym eq) (utf8-between bytes text utf8)
+    ]
+
+pub arena-push-valid : (bytes text : List ℕ) (start : ℕ) (ends : List ℕ)
+    → arena_valid_from bytes start ends
+    → is_utf8 text ≡ true
+    → arena_valid_from (bytes ++ text) start (ends ++ [ length bytes + length text ])
+unfolding arena_valid_from
+arena-push-valid bytes text start [] valid utf8 =
+    ( omega only valid
+    , subst (IsBoundary (bytes ++ text)) (length-append bytes text) (boundary-end (bytes ++ text))
+    , sym (length-append bytes text) )
+arena-push-valid bytes text start (end ∷ rest) (ordered, bound, more) utf8 =
+    ( ordered
+    , boundary-append bytes text end bound utf8
+    , arena-push-valid bytes text end rest more utf8 )
+
+pub between-append : (bytes text : List ℕ) (start end : ℕ)
+    → end ≤ length bytes
+    → between (bytes ++ text) start end ≡ between bytes start end
+between-append bytes text start end fits =
+    ap (drop start) (take-append_of_le end bytes text fits)
+
+pub between-tail : (bytes text : List ℕ)
+    → between (bytes ++ text) (length bytes) (length bytes + length text) ≡ text
+between-tail bytes text =
+    ap (drop (length bytes)) (ap (λ n. take n (bytes ++ text)) (sym (length-append bytes text)) ∙ take-length (bytes ++ text))
+    ∙ drop_left bytes text
+
+pub arena-push-items : (bytes text : List ℕ) (start : ℕ) (ends : List ℕ)
+    → arena_valid_from bytes start ends
+    → arena_items (bytes ++ text) start (ends ++ [ length bytes + length text ])
+      ≡ arena_items bytes start ends ++ [ text ]
+unfolding arena_items arena_valid_from
+arena-push-items bytes text start [] valid =
+    ap (λ s. [ between (bytes ++ text) s (length bytes + length text) ]) valid
+    ∙ ap (λ it. [ it ]) (between-tail bytes text)
+arena-push-items bytes text start (end ∷ rest) (ordered, bound, more) =
+    λ i. between-append bytes text start end bound.0 i ∷ arena-push-items bytes text end rest more i
+
+pub arena-at : (bytes : List ℕ) (start : ℕ) (ends : List ℕ) (at : ℕ)
+    → IsBoundary bytes start
+    → arena_valid_from bytes start ends
+    → at < length ends
+    → (s e : ℕ)
+      × (get_elem? ends at ≡ some e)
+      × ((at ≡ 0 → s ≡ start) × (0 < at → get_elem? ends (at - 1) ≡ some s))
+      × IsRange bytes s e
+      × (get_elem? (arena_items bytes start ends) at ≡ some (between bytes s e))
+unfolding arena_items arena_valid_from
+arena-at bytes start [] at _ _ lt = absurd (omega only lt)
+arena-at bytes start (end ∷ rest) zero start_bound (ordered, end_bound, _) _ =
+    (start, end, refl, (λ _. refl, λ gt. absurd (omega only gt)), (ordered, start_bound, end_bound), refl)
+arena-at bytes start (end ∷ rest) (suc zero) _ (_, end_bound, more) lt =
+    let (s, e, e_at, (s_zero, _), range, item_at) = arena-at bytes end rest zero end_bound more (omega only lt) in
+    (s, e, e_at, (λ z. absurd (omega only z), λ _. ap some (sym (s_zero refl))), range, item_at)
+arena-at bytes start (end ∷ rest) (suc (suc k)) _ (_, end_bound, more) lt =
+    let (s, e, e_at, (_, s_prev), range, item_at) = arena-at bytes end rest (suc k) end_bound more (omega only lt) in
+    let prev : get_elem? (end ∷ rest) (suc (suc k) - 1) ≡ some s =
+      ap (get_elem? (end ∷ rest)) {y = suc k} omega ∙ ap (get_elem? rest) {y = suc k - 1} omega ∙ s_prev omega in
+    (s, e, e_at, (λ z. absurd (omega only z), λ _. prev), range, item_at)
+
+pub arena-at-root : (bytes : List ℕ) (ends : List ℕ) (at : ℕ)
+    → arena_valid bytes ends
+    → at < length ends
+    → (s e : ℕ)
+      × (get_elem? ends at ≡ some e)
+      × ((at ≡ 0 → s ≡ 0) × (0 < at → get_elem? ends (at - 1) ≡ some s))
+      × IsRange bytes s e
+      × (get_elem? (arena_strings bytes ends) at ≡ some (between bytes s e))
+arena-at-root bytes ends at valid lt = arena-at bytes 0 ends at (boundary-zero bytes) valid lt
+
+-- Pack / unpack bijection between `List (List ℕ)` and valid `TextArena`.
+pub concat-reconstruct : (bytes : List ℕ) (start : ℕ) (ends : List ℕ)
+    → arena_valid_from bytes start ends
+    → concat_bytes (arena_items bytes start ends) ≡ drop start bytes
+unfolding arena_items arena_valid_from concat_bytes
+concat-reconstruct bytes start [] valid =
+    sym (ap (λ n. drop n bytes) valid ∙ grind only (lengths))
+concat-reconstruct bytes start (end ∷ rest) (ordered, bound, more) =
+    let tail = concat-reconstruct bytes end rest more in
+    let split : drop start (take end bytes) ++ drop end bytes ≡ drop start bytes =
+      sym (drop-append_of_le start (take end bytes) (drop end bytes) (omega only (ordered, length-take_of_le end bytes bound.0)))
+      ∙ ap (drop start) (take-append-drop end bytes) in
+    ap (λ it. between bytes start end ++ it) tail ∙ split
+
+pub pack_ends-reconstruct : (bytes : List ℕ) (start : ℕ) (ends : List ℕ)
+    → arena_valid_from bytes start ends
+    → pack_ends start (arena_items bytes start ends) ≡ ends
+unfolding arena_items arena_valid_from pack_ends
+pack_ends-reconstruct bytes start [] _ = refl
+pack_ends-reconstruct bytes start (end ∷ rest) (ordered, bound, more) =
+    let part_len : length (between bytes start end) ≡ end - start =
+      length-drop start (take end bytes) ∙ ap (λ n. n - start) (length-take_of_le end bytes bound.0) in
+    let step : start + length (between bytes start end) ≡ end = omega only (ordered, part_len) in
+    λ i. step i ∷ (ap (λ s. pack_ends s (arena_items bytes end rest)) step ∙ pack_ends-reconstruct bytes end rest more) i
+
+pub pack-unpack : (a : TextArena) → arena_valid a.bytes a.ends → pack_arena (texts a) ≡ a
+pack-unpack a valid =
+    let b : concat_bytes (texts a) ≡ a.bytes = concat-reconstruct a.bytes 0 a.ends valid in
+    let e : pack_ends 0 (texts a) ≡ a.ends = pack_ends-reconstruct a.bytes 0 a.ends valid in
+    λ i. record { bytes = b i; ends = e i }
+
+pub concat-append : (xs ys : List (List ℕ)) → concat_bytes (xs ++ ys) ≡ concat_bytes xs ++ concat_bytes ys
+unfolding concat_bytes
+concat-append [] ys = refl
+concat-append (x ∷ xs) ys = ap (λ it. x ++ it) (concat-append xs ys) ∙ sym (append_assoc x (concat_bytes xs) (concat_bytes ys))
+
+pub pack_ends-append-one : (start : ℕ) (xs : List (List ℕ)) (s : List ℕ)
+    → pack_ends start (xs ++ [ s ]) ≡ pack_ends start xs ++ [ start + length (concat_bytes xs) + length s ]
+unfolding pack_ends concat_bytes
+pack_ends-append-one start [] s = ap (λ n. [ n ]) omega
+pack_ends-append-one start (x ∷ xs) s =
+    let ih = pack_ends-append-one (start + length x) xs s in
+    let assoc : start + length x + length (concat_bytes xs) + length s ≡ start + length (x ++ concat_bytes xs) + length s =
+      omega only (length-append x (concat_bytes xs)) in
+    ap (λ it. (start + length x) ∷ it) (ih ∙ ap (λ n. pack_ends (start + length x) xs ++ [ n ]) assoc)
+
+pub pack-append-one : (ss : List (List ℕ)) (s : List ℕ)
+    → pack_arena (ss ++ [ s ])
+      ≡ record { bytes = concat_bytes ss ++ s; ends = pack_ends 0 ss ++ [ length (concat_bytes ss) + length s ] }
+unfolding concat_bytes
+pack-append-one ss s =
+    let b = concat-append ss [ s ] ∙ ap (λ it. concat_bytes ss ++ it) (append-nil s) in
+    let e = pack_ends-append-one 0 ss s ∙ ap (λ n. pack_ends 0 ss ++ [ n ]) omega in
+    λ i. record { bytes = b i; ends = e i }

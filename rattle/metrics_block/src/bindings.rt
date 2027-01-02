@@ -35,11 +35,12 @@ fn heap<T>(items: &Vec<T>) -> u64 {
 
 impl Index {
     /// Charge both readers the 64-bit MIR layout, including padding. Pointer-bearing slots have
-    /// different sizes on wasm32: String is three words, Header includes a ChunkKey and Vec,
-    /// Posting includes a LabelId and Vec, and granule starts are usize. All other slots are fixed.
+    /// different sizes on wasm32: Posting includes a LabelId and Vec, and uncertain and granule
+    /// starts are usize. All other slots are fixed.
     pub fn decoded_heap_bytes(&self) -> u64 {
-        let mut total = (self.strings.capacity() as u64).saturating_mul(24)
-            .saturating_add((self.headers.capacity() as u64).saturating_mul(72))
+        let mut total = self.strings.heap_bytes()
+            .saturating_add(heap(&self.headers))
+            .saturating_add(heap(&self.header_labels))
             .saturating_add((self.postings.capacity() as u64).saturating_mul(40))
             .saturating_add(heap(&self.qualities))
             .saturating_add(heap(&self.spans))
@@ -50,8 +51,6 @@ impl Index {
             .saturating_add(heap(&self.meta.cursor_spans))
             .saturating_add(heap(&self.meta.import_batch_hashes))
             .saturating_add(heap(&self.meta.replaces));
-        for text in &self.strings { total = total.saturating_add(text.capacity() as u64); }
-        for header in &self.headers { total = total.saturating_add(heap(&header.key.labels)); }
         for posting in &self.postings { total = total.saturating_add(heap(&posting.runs)); }
         total
     }
@@ -80,12 +79,13 @@ impl Index {
         let key = &header.key;
         Some(ChunkInfo {
             scope: key.scope, class: key.class, metric: key.metric, kind: key.kind,
-            first_ms: key.first_ms, last_ms: header.last_ms, samples: header.samples, labels: key.labels.len(),
+            first_ms: key.first_ms, last_ms: header.last_ms, samples: header.samples, labels: key.labels.len as usize,
         })
     }
 
     pub fn chunk_label(&self, chunk: usize, at: usize) -> Option<LabelId> {
-        Some(*self.headers.get(chunk)?.key.labels.get(at)?)
+        let header = self.headers.get(chunk)?;
+        Some(*self.header_labels(header).get(at)?)
     }
 
     /// A scope that has more than exact data, and what it went through.

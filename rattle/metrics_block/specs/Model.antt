@@ -9,6 +9,7 @@ from Rattle.metrics_block.types use
     model-Headers as Headers,
     model-LabelId as LabelId,
     model-LabelIds as LabelIds,
+    model-LabelSpan as LabelSpan,
     model-Run as Run,
     model-Runs as Runs,
     model-Posting as Posting,
@@ -44,8 +45,9 @@ from Rattle.metrics_block.types use
     model-SeriesKind.GaugeFloatRollup as GaugeFloatRollup,
     model-SeriesKind.EventCount as EventCount
 from native.Bool use eqb, leb, ltb
+from native.List use length
 from std.Bool use Bool, cond, false, true
-from std.List use List, [], ◌∷◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 
 unfoldable pub resolution : Format Tier
@@ -134,15 +136,30 @@ allows_header state scope metric first_ms last_ms =
     both (ltb scope state.strings) (both (ltb metric state.strings)
       (both (leb state.start_ms first_ms) (both (leb first_ms last_ms) (ltb last_ms state.end_ms))))
 
-unfoldable pub header : Headers → Format Header
-header state = narrow >>= λ scope. class >>= λ class. narrow >>= λ metric. labels state.strings >>= λ labels.
+unfoldable pub header_with : Headers → ℕ → Format (Header × List LabelId)
+header_with state offset = narrow >>= λ scope. class >>= λ class. narrow >>= λ metric. labels state.strings >>= λ ls.
     kind >>= λ kind. varint >>= λ first_ms. varint >>= λ last_ms. narrow >>= λ samples.
     cond (allows_header state scope metric first_ms last_ms)
       (return (record {
-        key = record { scope = scope; class = class; metric = metric; labels = labels; kind = kind; first_ms = first_ms };
+        key = record { scope = scope; class = class; metric = metric;
+          labels = record { start = offset; len = length ls }; kind = kind; first_ms = first_ms };
         last_ms = last_ms;
-        samples = samples }))
+        samples = samples }, ls))
       fail
+
+unfoldable pub header_chain : Headers → ℕ → ℕ → Format (List Header × List LabelId)
+header_chain state offset zero = return ([], [])
+header_chain state offset (suc n) =
+    header_with state offset >>= λ (first, ls).
+    header_chain state (offset + length ls) n >>= λ (rest, more).
+    return (first ∷ rest, ls ++ more)
+
+unfoldable pub header_resume : Headers → ℕ → ℕ → List Header → List LabelId → Format (List Header × List LabelId)
+header_resume state offset n headers all =
+    header_chain state offset n >>= λ (rest, more). return (headers ++ rest, all ++ more)
+
+unfoldable pub header_table : Headers → Format (List Header × List LabelId)
+header_table state = narrow >>= λ n. header_chain state 0 n
 
 unfoldable pub allows_run : Runs → Run → Bool
 allows_run state run = both (leb state.next run.start) (both (ltb 0 run.len)

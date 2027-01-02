@@ -2988,3 +2988,42 @@ fn gauge_rollups_keep_nonmonotone_ordinals_and_zero_count_corrections() {
         }
     }
 }
+
+#[test]
+fn opening_uses_flat_string_and_label_arenas() {
+    let mut builder = BlockBuilder::new(meta(Codec::Raw), 65_536);
+    for at in 0..1_000usize {
+        let mut series = gauge_at(
+            scope_or_root(&format!("tenant/room-{:04}", at / 4)),
+            OverflowClass::Exact,
+            &format!("metric-{}", at % 4),
+        );
+        series
+            .labels
+            .push(label("region", &format!("region-{}", at % 5), false));
+        builder.push_series(series).unwrap();
+    }
+    let bytes = builder.build().unwrap().seal().unwrap().bytes;
+    let before_allocs = alloc::allocations();
+    let before_live = alloc::live();
+    let index = Index::open(&bytes, bytes.len() as u64).unwrap();
+    let allocs = alloc::allocations() - before_allocs;
+    let held = alloc::live() - before_live;
+    assert_eq!(index.chunk_count(), 1_000);
+    // Flat string arena + flat header_labels buffer: O(log N) growth allocs, never per-string or per-header.
+    assert!(
+        allocs < 80,
+        "opening 1,000 series made {allocs} allocations (expected < 80 with flat arenas)"
+    );
+    assert!(
+        index.decoded_heap_bytes() >= held as u64,
+        "charged {} of {held} bytes",
+        index.decoded_heap_bytes()
+    );
+    for at in 0..index.chunk_count() {
+        let info = index.chunk_info(at).unwrap();
+        assert_eq!(info.labels, 1);
+        let label = index.chunk_label(at, 0).unwrap();
+        assert_eq!(index.text(label.key), Some("region"));
+    }
+}

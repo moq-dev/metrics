@@ -1,0 +1,45 @@
+-- One UTF-8 arena for a block's string dictionary, indexed by end offsets.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.core.specs.Text.Str use IsBoundary, between
+from Rattle.metrics_block.specs.Columns use plain_list
+from Rattle.metrics_block.specs.Format use Format, return, ◌>>=◌
+from Rattle.metrics_block.specs.Primitives use text
+from Rattle.metrics_block.types use dictionary-TextArena as TextArena
+from native.List use length
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- Extract strings from `bytes` starting at `start` using `ends`.
+unfoldable pub arena_items : List ℕ → ℕ → List ℕ → List (List ℕ)
+arena_items bytes start [] = []
+arena_items bytes start (end ∷ rest) = between bytes start end ∷ arena_items bytes end rest
+
+abbrev pub arena_strings : List ℕ → List ℕ → List (List ℕ)
+arena_strings bytes ends = arena_items bytes 0 ends
+
+abbrev pub texts : TextArena → List (List ℕ)
+texts a = arena_strings a.bytes a.ends
+
+-- Every offset is a non-decreasing UTF-8 boundary of `bytes`, ending at `length bytes`.
+unfoldable pub arena_valid_from : List ℕ → ℕ → List ℕ → Type 0
+arena_valid_from bytes start [] = start ≡ length bytes
+arena_valid_from bytes start (end ∷ rest) =
+    (start ≤ end) × IsBoundary bytes end × arena_valid_from bytes end rest
+
+abbrev pub arena_valid : List ℕ → List ℕ → Type 0
+arena_valid bytes ends = arena_valid_from bytes 0 ends
+
+-- Pack a list of byte strings into its canonical flat arena.
+unfoldable pub concat_bytes : List (List ℕ) → List ℕ
+concat_bytes [] = []
+concat_bytes (s ∷ rest) = s ++ concat_bytes rest
+
+unfoldable pub pack_ends : ℕ → List (List ℕ) → List ℕ
+pack_ends _ [] = []
+pack_ends start (s ∷ rest) = (start + length s) ∷ pack_ends (start + length s) rest
+
+abbrev pub pack_arena : List (List ℕ) → TextArena
+pack_arena ss = record { bytes = concat_bytes ss; ends = pack_ends 0 ss }
+
+unfoldable pub arena_table : Format TextArena
+arena_table = plain_list text >>= λ ss. return (pack_arena ss)

@@ -4,14 +4,14 @@ use std::marker::Brand;
 use metrics_core::{DataQuality, Scope};
 use crate::block::Block;
 use crate::chunk::Chunk;
-use crate::dictionary::{DictId, Dictionary, Strings, sorted_strings};
+use crate::dictionary::{DictId, Dictionary, Strings, TextArena, sorted_strings};
 use crate::error::BlockError;
 use crate::event::{EventKey, Events, Field};
-use crate::index::{cached_granules, make_granule_starts, make_page_offsets, Index, Meta};
-use crate::model::{ChunkKey, Codec, EventSpan, Header, LabelId, MAX_PAGE_BYTES, OverflowClass, Page, Posting, Run, ScopeQuality};
+use crate::index::{are_labels_packed, cached_granules, labels_slice, make_granule_starts, make_page_offsets, Index, Meta};
+use crate::model::{ChunkKey, Codec, EventSpan, Header, LabelId, LabelSpan, MAX_PAGE_BYTES, OverflowClass, Page, Posting, Run, ScopeQuality, SeriesKind};
 use crate::order::sort;
 use crate::page::{encode_chunks, encode_events};
-use crate::wire::{Reader, Wire, refused};
+use crate::wire::{Reader, refused};
 
 /// A label as its source wrote it.
 #[derive(Eq, PartialEq, Drop)]
@@ -100,16 +100,17 @@ impl BlockBuilder {
         sort(&mut keys)?;
         sort(&mut happened)?;
         let qualities = merged_marks(&mut marks)?;
-        let (headers, chunks) = in_order(keys, series)?;
-        let postings = postings_of(&headers)?;
+        let (headers, header_labels, chunks) = in_order(keys, series)?;
+        let postings = postings_of(&headers, &header_labels)?;
         let mut pages = Pages { described: Vec::new(), raw: Vec::new() };
         let spans = event_pages(happened, strings.len(), page_items, &mut pages)?;
         granules_of(&headers, &chunks, page_items, &mut pages)?;
         let Pages { described, raw } = pages;
         let page_offsets = make_page_offsets(&described)?;
         let granule_starts = make_granule_starts(cached_granules(spans.len(), &described))?;
-        let uncertain = crate::index::make_uncertain(&headers)?;
-        let index = Index { uncertain, meta, strings, qualities, headers, postings, spans, pages: described, page_offsets, granule_starts };
+        let uncertain = crate::index::make_uncertain(&header_labels, &headers)?;
+        if !are_labels_packed(&headers, header_labels.len()) { return refused(BlockError::Invalid); }
+        let index = Index { uncertain, meta, strings, qualities, headers, header_labels, postings, spans, pages: described, page_offsets, granule_starts };
         // Validate the cross-list constraints here. Encoding checks the individual
         // fields, and Page::of already checked the items and lengths of every page.
         if !index.is_valid() { return refused(BlockError::Invalid); }
@@ -126,7 +127,8 @@ impl Draft {
     pub fn reopened_heap_bytes(&self) -> Result<u64, BlockError> {
         let mut footer = Vec::new();
         self.index.put_encoded(&self.directory, &mut footer)?;
-        let reopened = Index::get(&mut Reader::new(&footer))?;
+        if footer.len() as u64 > 0xffff_ffff { return refused(BlockError::Limit); }
+        let reopened = Index::read(&mut Reader::new(&footer))?;
         Ok(reopened.decoded_heap_bytes())
     }
 
@@ -174,9 +176,19 @@ impl Pages {
     }
 }
 
+#[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
+struct BuildKey {
+    scope: u32,
+    class: OverflowClass,
+    metric: u32,
+    labels: Vec<LabelId>,
+    kind: SeriesKind,
+    first_ms: u64,
+}
+
 /// The key of an input and its place, which sorts like the key.
 #[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
-struct Placed { key: ChunkKey, at: usize }
+struct Placed { key: BuildKey, at: usize }
 
 #[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
 struct Mark { scope: u32, bits: u8 }
@@ -201,7 +213,7 @@ fn add<'a>(texts: &mut Vec<&'a str>, text: &'a str) -> Result<(), BlockError> {
 /// How the dictionary has a scope. The root is an empty text, which no scope is.
 fn scope_text(scope: &Option<Scope>) -> &str { match scope { Some(scope) => scope.as_str(), None => "" } }
 
-fn strings_of(series: &[Series], events: &[Event], qualities: &[(Option<Scope>, u8)]) -> Result<Vec<String>, BlockError> {
+fn strings_of(series: &[Series], events: &[Event], qualities: &[(Option<Scope>, u8)]) -> Result<TextArena, BlockError> {
     let mut texts: Vec<&str> = Vec::new();
     for it in series {
         add(&mut texts, scope_text(&it.scope))?;
@@ -239,12 +251,12 @@ fn labels_in<K: Strings>(dictionary: Dictionary<'_, K>, labels: &[Label]) -> Res
 type Ids = (Vec<Placed>, Vec<Mark>, Vec<Happened>);
 
 /// Names the dictionary of this one call, by how many strings it has.
-fn ids_counted(strings: &[String], series: &[Series], events: &[Event], qualities: &[(Option<Scope>, u8)], count: usize) -> Result<Ids, BlockError>
-    requires { count ≡ length strings.now }
+fn ids_counted(strings: &TextArena, series: &[Series], events: &[Event], qualities: &[(Option<Scope>, u8)], count: usize) -> Result<Ids, BlockError>
+    requires { count ≡ length (specs.texts strings.now) }
 { ids_of::<Brand>(strings, series, events, qualities) }
 
-fn ids_of<K: Strings>(strings: &[String], series: &[Series], events: &[Event], qualities: &[(Option<Scope>, u8)]) -> Result<Ids, BlockError>
-    requires { length strings.now ≡ K-Strings.count }
+fn ids_of<K: Strings>(strings: &TextArena, series: &[Series], events: &[Event], qualities: &[(Option<Scope>, u8)]) -> Result<Ids, BlockError>
+    requires { length (specs.texts strings.now) ≡ K-Strings.count }
 {
     let dictionary = Dictionary::<K>::new(strings);
     let mut keys = Vec::new();
@@ -252,7 +264,7 @@ fn ids_of<K: Strings>(strings: &[String], series: &[Series], events: &[Event], q
     let mut at = 0usize;
     for it in series {
         let Some((first_ms, _)) = it.chunk.span() else { return refused(BlockError::Invalid); };
-        let key = ChunkKey {
+        let key = BuildKey {
             scope: found(dictionary, scope_text(&it.scope))?, class: it.class, metric: found(dictionary, &it.metric)?,
             labels: labels_in(dictionary, &it.labels)?, kind: it.chunk.kind, first_ms,
         };
@@ -295,12 +307,13 @@ fn merged_marks(marks: &mut Vec<Mark>) -> Result<Vec<ScopeQuality>, BlockError> 
     Ok(merged)
 }
 
-fn in_order(keys: Vec<Placed>, series: Vec<Series>) -> Result<(Vec<Header>, Vec<Chunk>), BlockError> {
+fn in_order(keys: Vec<Placed>, series: Vec<Series>) -> Result<(Vec<Header>, Vec<LabelId>, Vec<Chunk>), BlockError> {
     let mut waiting: Vec<Option<Chunk>> = Vec::new();
     waiting.try_reserve_exact(series.len()).map_err(|_| BlockError::Allocation)?;
     for it in series { waiting.try_push(Some(it.chunk)).map_err(|_| BlockError::Allocation)?; }
     let mut headers: Vec<Header> = Vec::new();
     headers.try_reserve_exact(keys.len()).map_err(|_| BlockError::Allocation)?;
+    let mut header_labels: Vec<LabelId> = Vec::new();
     let mut chunks = Vec::new();
     chunks.try_reserve_exact(keys.len()).map_err(|_| BlockError::Allocation)?;
     for placed in keys {
@@ -308,26 +321,34 @@ fn in_order(keys: Vec<Placed>, series: Vec<Series>) -> Result<(Vec<Header>, Vec<
         let Some(chunk) = slot.take() else { return refused(BlockError::Invalid); };
         let Some((_, last_ms)) = chunk.span() else { return refused(BlockError::Invalid); };
         let Ok(samples) = u32::try_from(chunk.timestamps.len()) else { return refused(BlockError::Limit); };
-        let key = placed.key;
+        let BuildKey { scope, class, metric, labels, kind, first_ms } = placed.key;
+        let Ok(start) = u32::try_from(header_labels.len()) else { return refused(BlockError::Limit); };
+        let Ok(len) = u32::try_from(labels.len()) else { return refused(BlockError::Limit); };
+        if (start as u64).saturating_add(len as u64) > 0xffff_ffff { return refused(BlockError::Limit); }
         if let Some(last) = headers.last() {
-            if same_series(&last.key, &key) && last.last_ms >= key.first_ms { return refused(BlockError::NonCanonical); }
+            if same_series(last, &header_labels, scope, class, metric, &labels, kind) && last.last_ms >= first_ms {
+                return refused(BlockError::NonCanonical);
+            }
         }
+        header_labels.try_extend_from_copies(&labels).map_err(|_| BlockError::Allocation)?;
+        let key = ChunkKey { scope, class, metric, labels: LabelSpan { start, len }, kind, first_ms };
         headers.try_push(Header { key, last_ms, samples }).map_err(|_| BlockError::Allocation)?;
         chunks.try_push(chunk).map_err(|_| BlockError::Allocation)?;
     }
-    Ok((headers, chunks))
+    Ok((headers, header_labels, chunks))
 }
 
-fn same_series(a: &ChunkKey, b: &ChunkKey) -> bool {
-    a.scope == b.scope && a.class == b.class && a.metric == b.metric && a.labels[..] == b.labels[..] && a.kind == b.kind
+fn same_series(a: &Header, all_labels: &[LabelId], scope: u32, class: OverflowClass, metric: u32, labels: &[LabelId], kind: SeriesKind) -> bool {
+    a.key.scope == scope && a.key.class == class && a.key.metric == metric
+        && labels_slice(all_labels, a.key.labels) == labels && a.key.kind == kind
 }
 
-fn postings_of(headers: &[Header]) -> Result<Vec<Posting>, BlockError> {
+fn postings_of(headers: &[Header], header_labels: &[LabelId]) -> Result<Vec<Posting>, BlockError> {
     let mut having: Vec<(LabelId, u32)> = Vec::new();
     let mut at = 0u64;
     for header in headers {
         let Ok(chunk) = u32::try_from(at) else { return refused(BlockError::Limit); };
-        for label in &header.key.labels { having.try_push((*label, chunk)).map_err(|_| BlockError::Allocation)?; }
+        for label in labels_slice(header_labels, header.key.labels) { having.try_push((*label, chunk)).map_err(|_| BlockError::Allocation)?; }
         at = at.wrapping_add(1);
     }
     sort(&mut having)?;

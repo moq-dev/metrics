@@ -1,7 +1,145 @@
-//! The strings of one block, in order, and ids that can't be taken to another block.
+//! The strings of one block, in order, in one UTF-8 arena, and ids that can't be taken to another block.
 
+use std::cmp::Ordering;
 use std::marker::PhantomData;
 use crate::error::BlockError;
+use crate::wire::{Reader, Wire, put_len, put_str, read_str, refused};
+
+ghost { from Rattle.metrics_block.specs.Format use Reads, Writes };
+ghost { from Rattle.core.specs.Traits.Cmp use list_cmp, nat_cmp };
+ghost { from native.List use get_elem? };
+
+/// One UTF-8 buffer for all strings of a block, with one end offset per string.
+/// String 0 starts at 0; string `i` starts at `ends[i - 1]` and ends at `ends[i]`.
+#[derive(Eq, PartialEq, Drop)]
+pub(crate) struct TextArena {
+    bytes: String,
+    ends: Vec<u32>,
+    ghost valid: { specs.arena_valid bytes ends },
+}
+
+impl TextArena {
+    pub(crate) fn new() -> TextArena
+        ensures { result ≡ record { bytes = []; ends = [] } }
+    {
+        TextArena { bytes: String::new(), ends: Vec::new() }
+    }
+
+    pub(crate) fn with_capacity(strings: usize, bytes: usize) -> Result<TextArena, BlockError>
+        ensures { (arena : _) → result ≡ Ok arena → arena ≡ record { bytes = []; ends = [] } }
+        ensures refuses { (error : _) → result ≡ Err error → error ≡ types.error-BlockError.Allocation }
+    {
+        let mut buf = String::new();
+        buf.try_reserve(bytes).map_err(|_| BlockError::Allocation)?;
+        let mut ends = Vec::new();
+        ends.try_reserve_exact(strings).map_err(|_| BlockError::Allocation)?;
+        Ok(TextArena { bytes: buf, ends })
+    }
+
+    pub(crate) fn len(&self) -> usize
+        ensures { result ≡ length (specs.texts self.now) }
+    {
+        self.ends.len()
+    }
+
+    pub(crate) fn push(&mut self, text: &str) -> Result<(), BlockError>
+        requires { length self.old.bytes + length text.now < 2 ^ 32 }
+        ensures { result ≡ Ok tt → (self.new.bytes ≡ self.old.bytes ++ text.now) × (self.new.ends ≡ self.old.ends ++ [ length self.old.bytes + length text.now ]) }
+        ensures refuses { (error : _) → result ≡ Err error → error ≡ types.error-BlockError.Allocation }
+    {
+        let _ = text.as_bytes();
+        let next = self.bytes.len() + text.len();
+        self.ends.try_push(next as u32).map_err(|_| BlockError::Allocation)?;
+        if self.bytes.try_push_str(text).is_err() {
+            self.ends.pop();
+            return refused(BlockError::Allocation);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn push_checked(&mut self, text: &str) -> Result<(), BlockError> {
+        let Some(next) = self.bytes.len().checked_add(text.len()) else { return refused(BlockError::Limit); };
+        if next as u64 > 0xffff_ffff { return refused(BlockError::Limit); }
+        self.push(text)
+    }
+
+    pub(crate) fn at(&self, at: usize) -> &str
+        requires { at < length (specs.texts self.now) }
+        ensures { get_elem? (specs.texts self.now) at ≡ Some result.now }
+    {
+        let end = self.ends[at] as usize;
+        let start = if at == 0 { 0 } else { self.ends[at - 1] as usize };
+        &self.bytes.as_str()[start..end]
+    }
+
+    pub(crate) fn get(&self, at: usize) -> Option<&str>
+        ensures { elim result [ Some text ↦ get_elem? (specs.texts self.now) at ≡ Some text.now | None ↦ get_elem? (specs.texts self.now) at ≡ None ] }
+    {
+        if at >= self.ends.len() { return None; }
+        Some(self.at(at))
+    }
+
+    pub(crate) fn last(&self) -> Option<&str> {
+        let len = self.ends.len();
+        if len == 0 { return None; }
+        self.get(len - 1)
+    }
+
+    pub(crate) fn copy(&self) -> Result<TextArena, BlockError>
+        ensures { (copy : _) → result ≡ Ok copy → copy ≡ self.now }
+    {
+        let mut bytes = String::new();
+        bytes.try_reserve(self.bytes.len()).map_err(|_| BlockError::Allocation)?;
+        bytes.try_push_str(self.bytes.as_str()).map_err(|_| BlockError::Allocation)?;
+        let mut ends = Vec::new();
+        ends.try_reserve_exact(self.ends.len()).map_err(|_| BlockError::Allocation)?;
+        ends.try_extend_from_copies(&self.ends).map_err(|_| BlockError::Allocation)?;
+        Ok(TextArena { bytes, ends })
+    }
+
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        (self.bytes.capacity() as u64)
+            .saturating_add((self.ends.capacity() as u64).saturating_mul(std::mem::size_of::<u32>() as u64))
+    }
+
+    pub(crate) fn is_ascending(&self) -> bool
+        ensures { result ≡ specs.ascending (list_cmp nat_cmp) (λ it. it) (specs.texts self.now) }
+    {
+        let mut last: Option<&str> = None;
+        for at in 0..self.len() {
+            let text = self.at(at);
+            if let Some(prev) = last {
+                if prev.cmp(text) != Ordering::Less { return false; }
+            }
+            last = Some(text);
+        }
+        true
+    }
+}
+
+pub(crate) fn put_strings(strings: &TextArena, out: &mut Vec<u8>) -> Result<(), BlockError>
+    ensures { Writes specs.arena_table strings.now result out.old out.new }
+{
+    put_len(out, strings.len())?;
+    for at in 0..strings.len() {
+        put_str(strings.at(at), out)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn get_strings(input: &mut Reader<'_>) -> Result<TextArena, BlockError>
+    requires { length input.old < 2 ^ 32 }
+    ensures { Reads specs.arena_table result input.old input.new }
+{
+    let count = u32::get(input)?;
+    let reserve = if count as usize <= input.len() { count as usize } else { 0 };
+    let mut arena = TextArena::with_capacity(reserve, 0)?;
+    for _ in 0..count {
+        let text = read_str(input)?;
+        arena.push(text)?;
+    }
+    Ok(arena)
+}
 
 /// The dictionary that an id belongs to.
 pub(crate) trait Strings {
@@ -29,22 +167,35 @@ impl<K: Strings> DictId<K> {
 #[keyed_by(Strings)]
 #[derive_where(Copy, Clone, Drop)]
 pub(crate) struct Dictionary<'a, K: Strings> {
-    strings: &'a [String],
+    strings: &'a TextArena,
     of: PhantomData<K>,
-    ghost is_whole: { length strings.now ≡ K-Strings.count },
+    ghost is_whole: { length (specs.texts strings.now) ≡ K-Strings.count },
 }
 
 impl<'a, K: Strings> Dictionary<'a, K> {
-    pub(crate) fn new(strings: &'a [String]) -> Self
-        requires { length strings.now ≡ K-Strings.count }
+    pub(crate) fn new(strings: &'a TextArena) -> Self
+        requires { length (specs.texts strings.now) ≡ K-Strings.count }
     { Dictionary { strings, of: PhantomData } }
 
     pub(crate) fn len(&self) -> usize { self.strings.len() }
 
     pub(crate) fn find(&self, text: &str) -> Option<DictId<K>> {
-        let Ok(at) = self.strings.binary_search_by(|it| it.as_str().cmp(text)) else { return None; };
-        if at as u64 > 0xffff_ffff { return None; }
-        Some(DictId { at: at as u32, of: PhantomData })
+        let mut low = 0usize;
+        let mut high = self.strings.len();
+        for _ in 0..64 {
+            if low >= high { return None; }
+            let mid = low + (high - low) / 2;
+            let Some(item) = self.strings.get(mid) else { return None; };
+            match item.cmp(text) {
+                Ordering::Less => low = mid.saturating_add(1),
+                Ordering::Greater => high = mid,
+                Ordering::Equal => {
+                    if mid >= self.strings.len() || mid as u64 > 0xffff_ffff { return None; }
+                    return Some(DictId { at: mid as u32, of: PhantomData });
+                }
+            }
+        }
+        None
     }
 
     /// The id that a record of the block holds.
@@ -53,7 +204,7 @@ impl<'a, K: Strings> Dictionary<'a, K> {
         Some(DictId { at: raw, of: PhantomData })
     }
 
-    pub(crate) fn text(&self, id: &DictId<K>) -> &'a str { self.strings[id.at as usize].as_str() }
+    pub(crate) fn text(&self, id: &DictId<K>) -> &'a str { self.strings.at(id.at as usize) }
 
     /// The id of a text, as the first and one past the last. They are the same if it isn't there.
     pub(crate) fn own(&self, text: &str) -> (usize, usize) {
@@ -63,9 +214,24 @@ impl<'a, K: Strings> Dictionary<'a, K> {
     /// The ids of the scopes below one, as the first and one past the last. They follow each other, because
     /// they share its text and a slash.
     pub(crate) fn below(&self, scope: &str) -> (usize, usize) {
-        let start = self.strings.partition_point(|it| against_children(it.as_bytes(), scope.as_bytes()) == Side::Before);
-        let end = self.strings.partition_point(|it| against_children(it.as_bytes(), scope.as_bytes()) != Side::After);
-        (start, end)
+        let mut low = 0usize;
+        let mut high = self.strings.len();
+        for _ in 0..64 {
+            if low >= high { break; }
+            let mid = low + (high - low) / 2;
+            let Some(item) = self.strings.get(mid) else { break; };
+            if against_children(item.as_bytes(), scope.as_bytes()) == Side::Before { low = mid.saturating_add(1); } else { high = mid; }
+        }
+        let start = low;
+        let mut low = start;
+        let mut high = self.strings.len();
+        for _ in 0..64 {
+            if low >= high { break; }
+            let mid = low + (high - low) / 2;
+            let Some(item) = self.strings.get(mid) else { break; };
+            if against_children(item.as_bytes(), scope.as_bytes()) != Side::After { low = mid.saturating_add(1); } else { high = mid; }
+        }
+        (start, low)
     }
 }
 
@@ -88,14 +254,14 @@ fn against_children(text: &[u8], scope: &[u8]) -> Side {
 }
 
 /// Copies each different string once, in order.
-pub(crate) fn sorted_strings(texts: &mut Vec<&str>) -> Result<Vec<String>, BlockError> {
+pub(crate) fn sorted_strings(texts: &mut Vec<&str>) -> Result<TextArena, BlockError> {
     crate::order::sort(texts)?;
-    let mut strings: Vec<String> = Vec::new();
+    let mut strings = TextArena::new();
     for text in texts.iter() {
         if let Some(last) = strings.last() {
-            if last.as_str() == *text { continue; }
+            if last == *text { continue; }
         }
-        strings.try_push(copy_text(text)?).map_err(|_| BlockError::Allocation)?;
+        strings.push_checked(text)?;
     }
     Ok(strings)
 }

@@ -43,32 +43,39 @@ from Rattle.metrics_block.crate.needs use
     index-impl-Index-put_encoded-returns-goal,
     index-impl-Index-append_directory-returns-goal,
     index-impl-Index-directory-returns-goal,
-    index-impl-Wire-for-Index-put-returns-goal,
-    index-impl-Wire-for-Index-get-returns-in_err-meta-goal,
-    index-impl-Wire-for-Index-get-returns-in_err-strings-goal,
-    index-impl-Wire-for-Index-get-returns-in_err-qualities-goal,
-    index-impl-Wire-for-Index-get-returns-in_err-headers-goal,
-    index-impl-Wire-for-Index-get-returns-in_err-postings-goal,
-    index-impl-Wire-for-Index-get-returns-in_err-spans-goal,
-    index-impl-Wire-for-Index-get-returns-in_err-pages-goal,
-    index-impl-Wire-for-Index-get-returns-then-not-valid_index_parts-goal,
-    index-impl-Wire-for-Index-get-returns-goal,
-    index-impl-Wire-for-Index-get-returns-in_err-page_offsets-goal,
-    index-impl-Wire-for-Index-get-returns-in_err-granule_starts-goal,
-    index-impl-Wire-for-Index-get-invariant_of-index-goal,
+    index-labels_slice-returns-goal,
+    index-are_labels_packed-returns-then-start-offset-goal,
+    index-are_labels_packed-returns-else-checked_add-goal,
+    index-are_labels_packed-loop-header-preserved-goal,
+    index-are_labels_packed-returns-goal,
+    index-impl-Index-read-returns-in_err-meta-goal,
+    index-impl-Index-read-get_strings-strings-requires-goal,
+    index-impl-Index-read-returns-in_err-strings-goal,
+    index-impl-Index-read-returns-in_err-qualities-goal,
+    index-impl-Index-read-get_headers-headers-requires-goal,
+    index-impl-Index-read-returns-in_err-headers-goal,
+    index-impl-Index-read-returns-in_err-postings-goal,
+    index-impl-Index-read-returns-in_err-spans-goal,
+    index-impl-Index-read-returns-in_err-pages-goal,
+    index-impl-Index-read-returns-then-not-valid_index_parts-goal,
+    index-impl-Index-read-returns-in_err-page_offsets-goal,
+    index-impl-Index-read-returns-goal,
     index-make_granule_starts-loop-page-preserved-goal,
     index-make_granule_starts-returns-goal
 
-from Rattle.metrics_block.specs.Lemmas.Formats use formats, Writes-bytes
+from Rattle.metrics_block.specs.Lemmas.Formats use arena_table-le, formats, labels_packed-le, meta-le, quality_list-le, Writes-bytes
 from Rattle.metrics_block.specs.Lemmas.Blocks use added, wrote
 from Rattle.metrics_block.specs.Primitives use ascending_after
-from native.List use drop, get_elem?-eq-none, length
+from native.Bool use ltb
+from native.List use drop, drop_of_length-le, get_elem?-eq-none, length, length-take_of_le, take, take_of_length-le
+from Rattle.metrics_block.specs.Dictionary use texts
+from std.Bool use Bool, true
 from std.Option use none
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 from std.List use append-nil, append_assoc
 from Rattle.core.specs.Traits.Cmp use Equal, and_then, list_cmp, nat_cmp
 from Rattle.metrics_block.contracts use
-    model-ChunkKey-impl-Ord-members, model-OverflowClass-impl-Ord-members, model-SeriesKind-impl-Ord-members
+    model-OverflowClass-impl-Ord-members, model-SeriesKind-impl-Ord-members
 from Rattle.metrics_block.specs.Index use class_rank, granule_starts, page_offsets, label_cmp
 from Rattle.metrics_block.specs.Model use kind_rank
 from Rattle.metrics_block.types use
@@ -78,8 +85,8 @@ from Rattle.metrics_block.types use
     model-SeriesKind.CounterInt as CounterInt, model-SeriesKind.CounterFloat as CounterFloat, model-SeriesKind.CumulativeInt as CumulativeInt, model-SeriesKind.CumulativeFloat as CumulativeFloat, model-SeriesKind.GaugeInt as GaugeInt, model-SeriesKind.GaugeFloat as GaugeFloat, model-SeriesKind.Histogram as Histogram, model-SeriesKind.CumulativeHistogram as CumulativeHistogram, model-SeriesKind.GaugeIntRollup as GaugeIntRollup, model-SeriesKind.GaugeFloatRollup as GaugeFloatRollup, model-SeriesKind.EventCount as EventCount
 
 from Rattle.metrics_block.specs.Columns use plain_list
-from Rattle.metrics_block.specs.Index use apart, disjoint, lengths_match, headers_scoped, qualities_scoped, scopes_named, spans_scoped, chunk_cmp, event_span_list, headers_rise, adds_up, header_list, index, directory, meta, posting_list, quality_list, span_list, valid_index
-from RattleGenerated.Prelude use List, [], ℕ, ◌+◌, ◌++◌, ◌∷◌
+from Rattle.metrics_block.specs.Index use apart, disjoint, labels_packed, lengths_match, headers_scoped, qualities_scoped, scopes_named, spans_scoped, chunk_cmp, event_span_list, headers_rise, adds_up, header_list, index, directory, meta, posting_list, quality_list, span_list, valid_index
+from RattleGenerated.Prelude use List, [], false, ℕ, ◌+◌, ◌++◌, ◌<◌, ◌∷◌
 
 pub granule_starts_step {𝓁} : (page : Page) → (pages : List Page) → (at : ℕ) →
     granule_starts (page ∷ pages) at ≡ at ∷ granule_starts pages (at + page.items)
@@ -158,55 +165,107 @@ index-impl-Index-directory-returns known = λ bytes is rest.
     let a = added directory _ _ _ (wrote known.in_ok-put_directory.is known.put_directory.ensures.value) in
     grind (a.reads rest, a.is)
 
-pub index-impl-Wire-for-Index-put-returns {𝓁} : index-impl-Wire-for-Index-put-returns-goal {𝓁}
-unfolding index plain_list
-index-impl-Wire-for-Index-put-returns known = grind formats
+pub index-labels_slice-returns {𝓁} : index-labels_slice-returns-goal {𝓁}
+index-labels_slice-returns known =
+    let xs = known.args.header_labels.now in
+    let s = known.args.span.start in
+    let l = known.args.span.len in
+    let end = known.min-end.result in
+    let take_eq = go_take (ltb (s + l) (length xs)) refl in
+    let drop_eq = go_drop (ltb s end) refl in
+    grind (take_eq, drop_eq)
+  where
+    go_take : (b : Bool) → ltb (known.args.span.start + known.args.span.len) (length known.args.header_labels.now) ≡ b
+        → take known.min-end.result known.args.header_labels.now ≡ take (known.args.span.start + known.args.span.len) known.args.header_labels.now
+    go_take true h = let e_eq : known.min-end.result ≡ known.args.span.start + known.args.span.len = grind (h, known.min-end.ensures.value, known.saturating_add.ensures.value, known.len.ensures.value, known.ranges.header_labels-length) in ap (λ n. take n known.args.header_labels.now) e_eq
+    go_take false h = let e_eq : known.min-end.result ≡ length known.args.header_labels.now = grind (h, known.min-end.ensures.value, known.saturating_add.ensures.value, known.len.ensures.value, known.ranges.header_labels-length) in
+        ap (λ n. take n known.args.header_labels.now) e_eq
+          ∙ take_of_length-le known.args.header_labels.now {i = length known.args.header_labels.now} omega
+          ∙ sym (take_of_length-le known.args.header_labels.now {i = known.args.span.start + known.args.span.len} (grind only h))
+    go_drop : (b : Bool) → ltb known.args.span.start known.min-end.result ≡ b
+        → drop known.min-start.result (take known.min-end.result known.args.header_labels.now) ≡ drop known.args.span.start (take known.min-end.result known.args.header_labels.now)
+    go_drop true h = let s_eq : known.min-start.result ≡ known.args.span.start = grind only (h, known.min-start.ensures.value) in ap (λ n. drop n (take known.min-end.result known.args.header_labels.now)) s_eq
+    go_drop false h = let s_eq : known.min-start.result ≡ known.min-end.result = grind only (h, known.min-start.ensures.value) in
+        let take_len : length (take known.min-end.result known.args.header_labels.now) ≡ known.min-end.result = length-take_of_le known.min-end.result known.args.header_labels.now (grind only (known.min-end.ensures.value, known.len.ensures.value)) in
+        ap (λ n. drop n (take known.min-end.result known.args.header_labels.now)) s_eq
+          ∙ drop_of_length-le (take known.min-end.result known.args.header_labels.now) {i = known.min-end.result} (omega only take_len)
+          ∙ sym (drop_of_length-le (take known.min-end.result known.args.header_labels.now) {i = known.args.span.start} (grind only (h, take_len)))
 
-pub index-impl-Wire-for-Index-get-returns-in_err-meta {𝓁} : index-impl-Wire-for-Index-get-returns-in_err-meta-goal {𝓁}
+pub index-are_labels_packed-returns-then-start-offset {𝓁} : index-are_labels_packed-returns-then-start-offset-goal {𝓁}
+unfolding labels_packed
+index-are_labels_packed-returns-then-start-offset known = grind formats
+
+pub index-are_labels_packed-returns-else-checked_add {𝓁} : index-are_labels_packed-returns-else-checked_add-goal {𝓁}
+unfolding labels_packed
+index-are_labels_packed-returns-else-checked_add known =
+    let h = known.in-Some.field-0.now in
+    let left = known.borrow-next.new in
+    let steps : known.loop-header.header-iterator ≡ h ∷ left = grind_qf only (known.in-Some.is, known.next.ensures.value) in
+    let over : known.args.total < known.loop-header.offset + h.key.labels.len = grind in
+    let bad : labels_packed left (known.loop-header.offset + h.key.labels.len) known.args.total ≡ false =
+      grind (labels_packed-le left (known.loop-header.offset + h.key.labels.len) known.args.total, over) in
+    grind (steps, bad)
+
+pub index-are_labels_packed-loop-header-preserved {𝓁} : index-are_labels_packed-loop-header-preserved-goal {𝓁}
+unfolding labels_packed
+index-are_labels_packed-loop-header-preserved known = grind formats
+
+pub index-are_labels_packed-returns {𝓁} : index-are_labels_packed-returns-goal {𝓁}
+unfolding labels_packed
+index-are_labels_packed-returns known = grind formats
+
+pub index-impl-Index-read-returns-in_err-meta {𝓁} : index-impl-Index-read-returns-in_err-meta-goal {𝓁}
 unfolding index directory quality_list header_list posting_list event_span_list plain_list
-index-impl-Wire-for-Index-get-returns-in_err-meta known = grind formats
+index-impl-Index-read-returns-in_err-meta known = grind formats
 
-pub index-impl-Wire-for-Index-get-returns-in_err-strings {𝓁} : index-impl-Wire-for-Index-get-returns-in_err-strings-goal {𝓁}
+pub index-impl-Index-read-get_strings-strings-requires {𝓁} : index-impl-Index-read-get_strings-strings-requires-goal {𝓁}
+index-impl-Index-read-get_strings-strings-requires known =
+    let s1 = meta-le known.args.input.old known.borrow-get.new known.in_ok-meta.field-0 (grind only (known.get-meta.ensures.value, known.in_ok-meta.is)) in
+    omega only (known.requires, s1)
+
+pub index-impl-Index-read-returns-in_err-strings {𝓁} : index-impl-Index-read-returns-in_err-strings-goal {𝓁}
 unfolding index directory quality_list header_list posting_list event_span_list plain_list
-index-impl-Wire-for-Index-get-returns-in_err-strings known = grind formats
+index-impl-Index-read-returns-in_err-strings known = grind formats
 
-pub index-impl-Wire-for-Index-get-returns-in_err-qualities {𝓁} : index-impl-Wire-for-Index-get-returns-in_err-qualities-goal {𝓁}
+pub index-impl-Index-read-returns-in_err-qualities {𝓁} : index-impl-Index-read-returns-in_err-qualities-goal {𝓁}
 unfolding index directory quality_list header_list posting_list event_span_list plain_list
-index-impl-Wire-for-Index-get-returns-in_err-qualities known = grind formats
+index-impl-Index-read-returns-in_err-qualities known = grind formats
 
-pub index-impl-Wire-for-Index-get-returns-in_err-headers {𝓁} : index-impl-Wire-for-Index-get-returns-in_err-headers-goal {𝓁}
+pub index-impl-Index-read-get_headers-headers-requires {𝓁} : index-impl-Index-read-get_headers-headers-requires-goal {𝓁}
+unfolding quality_list
+index-impl-Index-read-get_headers-headers-requires known =
+    let s1 = meta-le known.args.input.old known.borrow-get.new known.in_ok-meta.field-0 (grind only (known.get-meta.ensures.value, known.in_ok-meta.is)) in
+    let s2 = arena_table-le known.borrow-get.new known.borrow-get_strings.new known.in_ok-strings.field-0 (grind only (known.get_strings-strings.ensures.value, known.in_ok-strings.is)) in
+    let s3 = quality_list-le (length (texts known.in_ok-strings.field-0)) known.borrow-get_strings.new known.borrow-get_listed.new known.in_ok-qualities.field-0 (grind (known.get_listed-qualities.ensures.value, known.in_ok-qualities.is)) in
+    omega only (known.requires, s1, s2, s3)
+
+pub index-impl-Index-read-returns-in_err-headers {𝓁} : index-impl-Index-read-returns-in_err-headers-goal {𝓁}
 unfolding index directory quality_list header_list posting_list event_span_list plain_list
-index-impl-Wire-for-Index-get-returns-in_err-headers known = grind formats
+index-impl-Index-read-returns-in_err-headers known = grind formats
 
-pub index-impl-Wire-for-Index-get-returns-in_err-postings {𝓁} : index-impl-Wire-for-Index-get-returns-in_err-postings-goal {𝓁}
+pub index-impl-Index-read-returns-in_err-postings {𝓁} : index-impl-Index-read-returns-in_err-postings-goal {𝓁}
 unfolding index directory quality_list header_list posting_list event_span_list plain_list
-index-impl-Wire-for-Index-get-returns-in_err-postings known = grind formats
+index-impl-Index-read-returns-in_err-postings known = grind formats
 
-pub index-impl-Wire-for-Index-get-returns-in_err-spans {𝓁} : index-impl-Wire-for-Index-get-returns-in_err-spans-goal {𝓁}
+pub index-impl-Index-read-returns-in_err-spans {𝓁} : index-impl-Index-read-returns-in_err-spans-goal {𝓁}
 unfolding index directory quality_list header_list posting_list event_span_list plain_list
-index-impl-Wire-for-Index-get-returns-in_err-spans known = grind formats
+index-impl-Index-read-returns-in_err-spans known = grind formats
 
-pub index-impl-Wire-for-Index-get-returns-in_err-pages {𝓁} : index-impl-Wire-for-Index-get-returns-in_err-pages-goal {𝓁}
+pub index-impl-Index-read-returns-in_err-pages {𝓁} : index-impl-Index-read-returns-in_err-pages-goal {𝓁}
 unfolding index directory quality_list header_list posting_list event_span_list plain_list
-index-impl-Wire-for-Index-get-returns-in_err-pages known = grind formats
+index-impl-Index-read-returns-in_err-pages known = grind formats
 
-pub index-impl-Wire-for-Index-get-returns-then-not-valid_index_parts {𝓁} : index-impl-Wire-for-Index-get-returns-then-not-valid_index_parts-goal {𝓁}
+pub index-impl-Index-read-returns-then-not-valid_index_parts {𝓁} : index-impl-Index-read-returns-then-not-valid_index_parts-goal {𝓁}
 unfolding index directory quality_list header_list posting_list event_span_list plain_list
-index-impl-Wire-for-Index-get-returns-then-not-valid_index_parts known = grind formats
+index-impl-Index-read-returns-then-not-valid_index_parts known = grind formats
 
-pub index-impl-Wire-for-Index-get-returns {𝓁} : index-impl-Wire-for-Index-get-returns-goal {𝓁}
-unfolding index directory quality_list header_list posting_list event_span_list plain_list
-index-impl-Wire-for-Index-get-returns known = grind formats
-
-pub index-impl-Wire-for-Index-get-returns-in_err-page_offsets {𝓁} : index-impl-Wire-for-Index-get-returns-in_err-page_offsets-goal {𝓁}
+pub index-impl-Index-read-returns-in_err-page_offsets {𝓁} : index-impl-Index-read-returns-in_err-page_offsets-goal {𝓁}
 unfolding valid_index
-index-impl-Wire-for-Index-get-returns-in_err-page_offsets known = grind formats
+index-impl-Index-read-returns-in_err-page_offsets known = grind formats
 
-pub index-impl-Wire-for-Index-get-returns-in_err-granule_starts {𝓁} : index-impl-Wire-for-Index-get-returns-in_err-granule_starts-goal {𝓁}
-index-impl-Wire-for-Index-get-returns-in_err-granule_starts known = grind formats
-
-pub index-impl-Wire-for-Index-get-invariant_of-index {𝓁} : index-impl-Wire-for-Index-get-invariant_of-index-goal {𝓁}
-index-impl-Wire-for-Index-get-invariant_of-index known = grind
+pub index-impl-Index-read-returns {𝓁} : index-impl-Index-read-returns-goal {𝓁}
+unfolding index directory quality_list header_list posting_list event_span_list plain_list
+index-impl-Index-read-returns known = grind formats
 
 pub index-make_granule_starts-loop-page-preserved {𝓁} : index-make_granule_starts-loop-page-preserved-goal {𝓁}
 unfolding granule_starts
@@ -372,15 +431,8 @@ kind_agrees EventCount GaugeIntRollup = refl
 kind_agrees EventCount GaugeFloatRollup = refl
 kind_agrees EventCount EventCount = refl
 
-pub chunk_agrees {𝓁} : (a b : ChunkKey) → (model-ChunkKey-impl-Ord-members {𝓁}).cmp a b ≡ chunk_cmp a b
-chunk_agrees a b =
-    ap (λ it. and_then (nat_cmp a.scope b.scope) (and_then it (and_then (nat_cmp a.metric b.metric) (and_then (list_cmp label_cmp a.labels b.labels)
-        (and_then ((model-SeriesKind-impl-Ord-members {𝓁}).cmp a.kind b.kind) (and_then (nat_cmp a.first_ms b.first_ms) Equal)))))) (class_agrees {𝓁} a.class b.class)
-    ∙ ap (λ it. and_then (nat_cmp a.scope b.scope) (and_then (nat_cmp (class_rank a.class) (class_rank b.class)) (and_then (nat_cmp a.metric b.metric)
-        (and_then (list_cmp label_cmp a.labels b.labels) (and_then it (and_then (nat_cmp a.first_ms b.first_ms) Equal)))))) (kind_agrees {𝓁} a.kind b.kind)
-
 pub index-precedes-returns {𝓁} : index-precedes-returns-goal {𝓁}
-index-precedes-returns known = grind (formats, chunk_agrees {𝓁} known.args.a.now.key known.args.b.now.key)
+index-precedes-returns known = grind (formats, class_agrees {𝓁} known.args.a.now.key.class known.args.b.now.key.class, kind_agrees {𝓁} known.args.a.now.key.kind known.args.b.now.key.kind)
 
 pub index-impl-Wire-for-Meta-get-returns-else-closed {𝓁} : index-impl-Wire-for-Meta-get-returns-else-closed-goal {𝓁}
 unfolding meta span_list plain_list

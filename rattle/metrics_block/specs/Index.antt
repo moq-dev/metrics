@@ -2,19 +2,21 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
 from Rattle.core.specs.Traits.Cmp use Equal, Ordering, is_eq, and_then, bool_cmp, list_cmp, nat_cmp
 from Rattle.metrics_block.specs.Columns use plain_list
+from Rattle.metrics_block.specs.Dictionary use arena_table, texts
 from Rattle.metrics_block.specs.Format use Format, fail, return, ◌>>=◌
-from Rattle.metrics_block.specs.Model use after_run, codec, event_span, header, kind_rank, page, posting, quality, resolution, span
+from Rattle.metrics_block.specs.Model use after_run, codec, event_span, header_table, kind_rank, page, posting, quality, resolution, span
 from Rattle.metrics_block.specs.Primitives use ascending, both, hash, listed, text, varint
 from Rattle.metrics_core.specs.Scopes use valid_scope
 from Rattle.metrics_core.types use time-TimeRange as TimeRange
 from Rattle.metrics_block.types use
+    dictionary-TextArena as TextArena,
     model-Codec as Codec, model-Codec.Raw as RawPages, model-Codec.Zstd as Zstd,
     index-Index as Index, index-Meta as Meta, model-CursorSpan as CursorSpan, model-Header as Header, model-Page as Page,
-    model-Posting as Posting, model-EventSpan as EventSpan, model-ScopeQuality as ScopeQuality, model-BlockHash as BlockHash, model-LabelId as LabelId, model-ChunkKey as ChunkKey,
+    model-Posting as Posting, model-EventSpan as EventSpan, model-ScopeQuality as ScopeQuality, model-BlockHash as BlockHash, model-LabelId as LabelId, model-LabelSpan as LabelSpan, model-ChunkKey as ChunkKey,
     model-OverflowClass as OverflowClass, model-OverflowClass.Exact as Exact, model-OverflowClass.OverflowDetail as OverflowDetail, model-OverflowClass.OverflowCatchAll as OverflowCatchAll,
     model-SeriesKind as SeriesKind, model-SeriesKind.CounterInt as CounterInt, model-SeriesKind.CounterFloat as CounterFloat, model-SeriesKind.CumulativeInt as CumulativeInt, model-SeriesKind.CumulativeFloat as CumulativeFloat, model-SeriesKind.GaugeInt as GaugeInt, model-SeriesKind.GaugeFloat as GaugeFloat, model-SeriesKind.Histogram as Histogram, model-SeriesKind.CumulativeHistogram as CumulativeHistogram
 from native.Bool use eqb, leb, ltb
-from native.List use drop, get_elem?, length
+from native.List use drop, get_elem?, length, take
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
@@ -37,8 +39,8 @@ meta = resolution >>= λ resolution. codec >>= λ codec. varint >>= λ start_ms.
 unfoldable pub quality_list : (strings : ℕ) → Format (List ScopeQuality)
 quality_list strings = listed quality (λ state now. record { strings = state.strings; next = now.scope + 1 }) (record { strings = strings; next = 0 })
 
-unfoldable pub header_list : (strings start_ms end_ms : ℕ) → Format (List Header)
-header_list strings start_ms end_ms = listed header (λ state _. state) (record { strings = strings; start_ms = start_ms; end_ms = end_ms })
+unfoldable pub header_list : (strings start_ms end_ms : ℕ) → Format (List Header × List LabelId)
+header_list strings start_ms end_ms = header_table (record { strings = strings; start_ms = start_ms; end_ms = end_ms })
 
 unfoldable pub posting_list : (strings chunks : ℕ) → Format (List Posting)
 posting_list strings chunks = listed posting (λ state _. state) (record { strings = strings; chunks = chunks })
@@ -59,17 +61,25 @@ class_rank OverflowCatchAll = 2
 abbrev pub label_cmp : LabelId → LabelId → Ordering
 label_cmp a b = and_then (nat_cmp a.key b.key) (and_then (nat_cmp a.value b.value) (and_then (bool_cmp a.is_folded b.is_folded) Equal))
 
+abbrev pub header_slice : List LabelId → LabelSpan → List LabelId
+header_slice all span = drop span.start (take (span.start + span.len) all)
+
+unfoldable pub labels_packed : List Header → ℕ → ℕ → Bool
+labels_packed [] offset total = eqb offset total
+labels_packed (h ∷ rest) offset total =
+    both (eqb h.key.labels.start offset) (labels_packed rest (offset + h.key.labels.len) total)
+
 -- Chunks are in order of scope, overflow class, metric, labels, kind and first timestamp.
-abbrev pub chunk_cmp : ChunkKey → ChunkKey → Ordering
-chunk_cmp a b = and_then (nat_cmp a.scope b.scope) (and_then (nat_cmp (class_rank a.class) (class_rank b.class))
-    (and_then (nat_cmp a.metric b.metric) (and_then (list_cmp label_cmp a.labels b.labels)
+abbrev pub chunk_cmp : List LabelId → ChunkKey → ChunkKey → Ordering
+chunk_cmp all a b = and_then (nat_cmp a.scope b.scope) (and_then (nat_cmp (class_rank a.class) (class_rank b.class))
+    (and_then (nat_cmp a.metric b.metric) (and_then (list_cmp label_cmp (header_slice all a.labels) (header_slice all b.labels))
     (and_then (nat_cmp (kind_rank a.kind) (kind_rank b.kind)) (and_then (nat_cmp a.first_ms b.first_ms) Equal)))))
 
 abbrev pub hashes_rise : List BlockHash → Bool
 hashes_rise = ascending (λ (a : BlockHash) b. and_then (nat_cmp a.high b.high) (and_then (nat_cmp a.low b.low) Equal)) (λ it. it)
 
-unfoldable pub headers_rise : List Header → Bool
-headers_rise = ascending chunk_cmp (λ it. it.key)
+unfoldable pub headers_rise : List LabelId → List Header → Bool
+headers_rise all = ascending (chunk_cmp all) (λ it. it.key)
 
 -- What an id stands for. An empty text stands for the root.
 abbrev pub is_scope : (strings : List (List ℕ)) (id : ℕ) → Bool
@@ -103,16 +113,16 @@ spans_scoped strings last (span ∷ spans) =
     both (both (is_scope strings span.first_scope) (is_scope strings span.last_scope))
       (both (leb last span.first_scope) (spans_scoped strings span.last_scope spans))
 
-unfoldable pub apart : Header → Header → Bool
-apart a b = cond (ltb a.last_ms b.key.first_ms) true
+unfoldable pub apart : List LabelId → Header → Header → Bool
+apart all a b = cond (ltb a.last_ms b.key.first_ms) true
     (cond (both (eqb a.key.scope b.key.scope) (both (eqb a.key.metric b.key.metric)
       (both (eqb (kind_rank a.key.kind) (kind_rank b.key.kind))
         (both (is_eq (nat_cmp (class_rank a.key.class) (class_rank b.key.class)))
-          (is_eq (list_cmp label_cmp a.key.labels b.key.labels)))))) false true)
+          (is_eq (list_cmp label_cmp (header_slice all a.key.labels) (header_slice all b.key.labels))))))) false true)
 
-unfoldable pub disjoint : Option Header → List Header → Bool
-disjoint _ [] = true
-disjoint last (h ∷ rest) = both (elim last [ none ↦ true | some prev ↦ apart prev h ]) (disjoint (some h) rest)
+unfoldable pub disjoint : List LabelId → Option Header → List Header → Bool
+disjoint _ _ [] = true
+disjoint all last (h ∷ rest) = both (elim last [ none ↦ true | some prev ↦ apart all prev h ]) (disjoint all (some h) rest)
 
 abbrev pub raw_pages : Codec → Bool
 raw_pages RawPages = true
@@ -127,11 +137,11 @@ abbrev pub folded : List LabelId → Bool
 folded [] = false
 folded (label ∷ rest) = cond label.is_folded true (folded rest)
 
-abbrev pub uncertain : List Header → ℕ → List ℕ
-uncertain [] _ = []
-uncertain (h ∷ rest) at =
-    let later = uncertain rest (at + 1) in
-    cond (eqb (class_rank h.key.class) 0) (cond (folded h.key.labels) (at ∷ later) later) (at ∷ later)
+abbrev pub uncertain : List LabelId → List Header → ℕ → List ℕ
+uncertain _ [] _ = []
+uncertain all (h ∷ rest) at =
+    let later = uncertain all rest (at + 1) in
+    cond (eqb (class_rank h.key.class) 0) (cond (folded (header_slice all h.key.labels)) (at ∷ later) later) (at ∷ later)
 
 -- Prefixes cached by the reader. `page_offsets` starts at the block magic and has one offset per page.
 abbrev pub page_offsets : ℕ → List Page → List ℕ
@@ -145,30 +155,32 @@ granule_starts (page ∷ pages) start = start ∷ granule_starts pages (start + 
 
 unfoldable pub valid_index : Index → Bool
 valid_index i = both (ltb (length i.pages) 4294967296) (both (hashes_rise i.meta.import_batch_hashes)
-    (both (hashes_rise i.meta.replaces) (both (ascending {K = List ℕ} (list_cmp nat_cmp) (λ it. it) i.strings)
-    (both (headers_rise i.headers) (both (ascending label_cmp (λ it. it.label) i.postings)
+    (both (hashes_rise i.meta.replaces) (both (ascending {K = List ℕ} (list_cmp nat_cmp) (λ it. it) (texts i.strings))
+    (both (labels_packed i.headers 0 (length i.header_labels))
+    (both (headers_rise i.header_labels i.headers) (both (ascending label_cmp (λ it. it.label) i.postings)
     (both (leb (length i.spans) (length i.pages)) (both (adds_up (drop (length i.spans) i.pages) (length i.headers))
-    (both (headers_scoped i.strings i.headers) (both (qualities_scoped i.strings i.qualities) (both (spans_scoped i.strings 0 i.spans) (both (disjoint none i.headers) (lengths_match i.meta.codec i.pages))))))))))))
+    (both (headers_scoped (texts i.strings) i.headers) (both (qualities_scoped (texts i.strings) i.qualities) (both (spans_scoped (texts i.strings) 0 i.spans) (both (disjoint i.header_labels none i.headers) (lengths_match i.meta.codec i.pages)))))))))))))
 
-abbrev pub footer : Meta → List (List ℕ) → List ScopeQuality → List Header → List Posting → List EventSpan → List Page → Index
-footer meta strings qualities headers postings spans pages =
-    record { meta = meta; strings = strings; qualities = qualities; headers = headers; postings = postings; spans = spans; pages = pages;
-      uncertain = uncertain headers 0; page_offsets = page_offsets 4 pages; granule_starts = granule_starts (drop (length spans) pages) 0 }
+abbrev pub footer : Meta → TextArena → List ScopeQuality → List Header → List LabelId → List Posting → List EventSpan → List Page → Index
+footer meta strings qualities headers header_labels postings spans pages =
+    record { meta = meta; strings = strings; qualities = qualities; headers = headers; header_labels = header_labels; postings = postings; spans = spans; pages = pages;
+      uncertain = uncertain header_labels headers 0; page_offsets = page_offsets 4 pages; granule_starts = granule_starts (drop (length spans) pages) 0 }
 
 -- Compression can change only the page list. The empty list stands in for it in the directory.
 abbrev pub directory_of : Index → Index
-directory_of i = footer i.meta i.strings i.qualities i.headers i.postings i.spans []
+directory_of i = footer i.meta i.strings i.qualities i.headers i.header_labels i.postings i.spans []
 
 unfoldable pub directory : Format Index
-directory = meta >>= λ meta. plain_list text >>= λ strings. quality_list (length strings) >>= λ qualities.
-    header_list (length strings) meta.range.start_ms (end_of meta.range) >>= λ headers. posting_list (length strings) (length headers) >>= λ postings.
-    event_span_list (length strings) meta.range.start_ms (end_of meta.range) >>= λ spans.
-    return (footer meta strings qualities headers postings spans [])
+directory = meta >>= λ meta. arena_table >>= λ strings. quality_list (length (texts strings)) >>= λ qualities.
+    header_list (length (texts strings)) meta.range.start_ms (end_of meta.range) >>= λ (headers, header_labels).
+    posting_list (length (texts strings)) (length headers) >>= λ postings.
+    event_span_list (length (texts strings)) meta.range.start_ms (end_of meta.range) >>= λ spans.
+    return (footer meta strings qualities headers header_labels postings spans [])
 
 abbrev pub Encoded : Index → List ℕ → Type 0
 Encoded i bytes = (rest : List ℕ) → directory.read (bytes ++ rest) ≡ some (directory_of i, rest)
 
 unfoldable pub index : Format Index
 index = directory >>= λ d. plain_list page >>= λ pages.
-    let i = footer d.meta d.strings d.qualities d.headers d.postings d.spans pages in
+    let i = footer d.meta d.strings d.qualities d.headers d.header_labels d.postings d.spans pages in
     cond (valid_index i) (return i) fail

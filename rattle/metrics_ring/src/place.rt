@@ -284,6 +284,7 @@ impl HotRing {
         let bytes = self.first_bytes(identity);
         if self.tables.exact.is_full() || self.tables.budget.left() < bytes { self.reclaim(false, bytes); }
         if self.tables.exact.is_full() { return Err(Refusal::Cardinality); }
+        if !self.reserve_series(false, identity.kind.is_cumulative()) { return Err(Refusal::Allocation); }
         match self.make(log, node, tag, identity, false) {
             // There is a slot for the series, so it is the texts that have none.
             Err(Refusal::Cardinality) => if self.find_room(identity)? { self.make(log, node, tag, identity, false) } else { Err(Refusal::Cardinality) },
@@ -492,6 +493,7 @@ impl HotRing {
         }
         let count = self.tables.prefixes.get(tenant).map_or(0, |prefix| prefix.floors);
         if count >= self.tables.limits.of.max_overflow_names { return Err(Refusal::Cardinality); }
+        if !self.reserve_series(true, false) { return Err(Refusal::Allocation); }
         match self.make(log, tenant, tag, &identity, true)? { SeriesId::Overflow(at) => Ok(at), SeriesId::Exact(_) => Err(Refusal::Cardinality) }
     }
 
@@ -512,6 +514,7 @@ impl HotRing {
         if count as u64 >= eighths(self.tables.limits.of.max_prefix_detail, share) { return Ok(None); }
         if self.tables.detail as u64 >= eighths(self.tables.limits.of.max_detail_series, share) { return Ok(None); }
         if identity.text_len() > DETAIL_TEXT_BYTES { return Ok(None); }
+        if !self.reserve_series(true, false) { return Err(Refusal::Allocation); }
         match self.make(log, node, tag, &identity, false) {
             Ok(id) => Ok(Some(id)),
             // For memory the whole batch waits.
@@ -538,6 +541,17 @@ impl HotRing {
             if is_over && is_enough && (frees_prefix || !needs_prefix) { self.evict(SeriesId::Exact(index)); return; }
             at = self.tables.exact.newer(index);
         }
+    }
+
+    fn reserve_series(&mut self, is_overflow: bool, is_cumulative: bool) -> bool
+        ensures { self.new ≡ self.old }
+    {
+        if !self.tables.reserve_series(is_overflow) { return false; }
+        if !is_overflow && is_cumulative {
+            let target = (self.tables.exact.len() as usize).saturating_add(1);
+            if !self.tombstones.reserve(target) { return false; }
+        }
+        true
     }
 
     /// Frees a series and its place in the prefix. The caller decides what to remember of it.

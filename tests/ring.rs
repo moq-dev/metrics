@@ -2319,7 +2319,15 @@ fn a_batch_that_the_heap_refuses_changes_nothing_and_can_come_again() {
                         ..stats
                     }
                 );
-                assert_eq!(alloc::live(), before);
+                // Lazy slabs may keep backing capacity already reserved in `empty`,
+                // but a refused batch must stay within `empty` and never leak.
+                let after_fail = alloc::live();
+                assert!(after_fail >= before && after_fail - start <= empty as i64);
+                let (again, _) = alloc::refuse(0, alloc::Refusal::Onward, || {
+                    ring.ingest(clock(GOLDEN_NOW), &source, &batch)
+                });
+                assert_eq!(again, failed);
+                assert_eq!(alloc::live(), after_fail);
                 // The batch was never remembered, so it can come again, and does the same as if nothing had happened.
                 let retry = ring.ingest(clock(GOLDEN_NOW), &source, &batch);
                 assert_eq!(retry, IngestOutcome::Committed(clean.2));
@@ -3453,6 +3461,25 @@ fn resident() -> i64 {
     let statm = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
     let pages = statm.split(' ').nth(1).and_then(|it| it.parse().ok());
     pages.unwrap_or(0i64) * 4096
+}
+
+#[test]
+fn lazy_slab_does_not_allocate_unused_series_slots() {
+    let config = LimitsConfig {
+        max_prefixes: 4_096,
+        max_points_per_series: 16,
+        max_symbols: 1_024,
+        ..LimitsConfig::new(256_000_000, 100_000, 16, 4_096)
+    };
+    let before = alloc::live();
+    let f = Fixture::new(config);
+    let startup_heap = alloc::live() - before;
+    // Before lazy Slab growth, reserving 100k exact series slots allocated ~80 MiB upfront.
+    assert!(
+        startup_heap < 4_000_000,
+        "expected lazy slab startup heap < 4 MiB, got {startup_heap} bytes"
+    );
+    assert!(startup_heap <= f.ring.memory_bytes() as i64);
 }
 
 /// Ten thousand broadcasts, each of its own scope, with four counters, and an allowance for a busy tenant's overflow.

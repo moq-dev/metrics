@@ -30,7 +30,7 @@ pub struct Tombstones;
 
 /// A series that went after a cumulative stream was counted. If the stream comes back, its lifetime isn't new.
 #[derive(Copy, Clone, Drop)]
-struct Tombstone {
+pub(crate) struct Tombstone {
     last_ms: u64,
 }
 
@@ -63,7 +63,7 @@ pub struct HotRing {
     pub(crate) symbols: SymbolPool,
     pub(crate) deltas: Deltas,
     emitters: Slab<Emitters, Emitter>,
-    tombstones: Slab<Tombstones, Tombstone>,
+    pub(crate) tombstones: Slab<Tombstones, Tombstone>,
     /// The latest time in a tombstone that had to go. A stream that started before may be one that was counted.
     forgotten_ms: Option<u64>,
     /// Grows with each batch, so that a series says whether the current one changed it.
@@ -390,6 +390,15 @@ impl HotRing {
         self.emitters.touch(slot);
     }
 
+    fn reserve_emitter(&mut self, emitter_id: u64) -> Result<(), BackpressureReason>
+        ensures { self.new ≡ self.old }
+    {
+        if self.emitter(emitter_id).is_some() { return Ok(()); }
+        if self.emitters.is_full() { return Err(BackpressureReason::EmitterTableFull); }
+        if !self.emitters.reserve(1) { return Err(BackpressureReason::AllocationFailed); }
+        Ok(())
+    }
+
     fn apply_batch(&mut self, source: &Source, batch: &Batch) -> Result<CommitSummary, BackpressureReason>
         requires { specs.PermittedBatch source.now.grant source.now.role batch.now.groups batch.now.events }
         ensures learned {
@@ -402,6 +411,7 @@ impl HotRing {
         ensures repaid { specs.ledger.Repays self.old self.new }
     {
         // The slot is taken first, so that a batch that counts is always remembered.
+        self.reserve_emitter(source.emitter_id)?;
         let Some((sender, is_new)) = self.welcome(source.emitter_id, batch.run_id(), batch.batch_id()) else { return Err(BackpressureReason::EmitterTableFull); };
         self.batch = self.batch.saturating_add(1);
         let mut log = Journal::new();
@@ -913,7 +923,10 @@ impl Window {
             None => match ring.emitter(source.emitter_id).and_then(|at| ring.emitters.get(at)) {
                 Some(sender) => *sender,
                 None if ring.emitters.is_full() => return IngestOutcome::Backpressure(BackpressureReason::EmitterTableFull),
-                None => Emitter::new(source.emitter_id, ring.now_ms, batch.run_id(), batch.batch_id()),
+                None => {
+                    if !ring.emitters.reserve(1) { return IngestOutcome::Backpressure(BackpressureReason::AllocationFailed); }
+                    Emitter::new(source.emitter_id, ring.now_ms, batch.run_id(), batch.batch_id())
+                }
             },
         };
         match sender.knows(batch.run_id(), batch.batch_id()) {

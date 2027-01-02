@@ -4,7 +4,7 @@
 
 Mount `rattle/metrics_alert` onto `moq-metrics`: drive the continuous alert evaluation loop for canonical `metrics_query` and `metrics_promql` rules with active/standby HA heartbeat failover, deliver notifications over audited outbound HTTPS webhooks and SMTP/TLS (with RFC 5322/2047 MIME framing at the transport edge), and ship the deterministic `moq-metrics alert-test` CLI replay subcommand.
 
-Non-goals: writing the pure alert evaluator state machine (`rattle/metrics_alert`), mounting PromQL HTTP read endpoints (tracked in [Mount PromQL HTTP read and metadata endpoints on moq-metrics](/quest/m4/server-promql-http.md)), or putting MIME/SMTP formatting back into the sans-IO alert core.
+Non-goals: writing the pure alert evaluator state machine (`rattle/metrics_alert`), mounting PromQL HTTP read endpoints, or putting MIME/SMTP formatting back into the sans-IO alert core.
 
 ## Plan
 
@@ -13,7 +13,7 @@ Decided 2027-01-01 (maintainer, `/quest-plan`):
 
 - **Live alert evaluation loop & HA failover (`rattle/metrics_server/`):**
   - Load and validate alert rule configurations and route credentials before Landlock confinement.
-  - Drive `rattle/metrics_alert::Evaluator` on `moq-metrics`'s timer loop against both canonical `metrics_query` pipelines and `metrics_promql` rules, propagating scoped `DataQuality` into `OnIncompleteData` handling.
+  - Drive `rattle/metrics_alert::Evaluator` on `moq-metrics`'s timer loop against both canonical `metrics_query` pipelines and `metrics_promql` rules via the server’s `promql::Reader::evaluate`, propagating scoped `DataQuality` into `OnIncompleteData` handling.
   - Wire active/standby primary-heartbeat exchange and dead-man heartbeat dispatch so dual-push HA collectors fail over cleanly without double-paging non-deduping sinks (such as Discord).
 - **Outbound webhook & SMTP/MIME delivery (`rattle/metrics_server/`, `rattle/metrics_server_core/`):**
   - Reuse the bounded outbound TLS client seam and pre-Landlock endpoint/port allowlisting established in [Store and read blocks in S3-compatible Tier 3 object storage with replica prefix isolation](/quest/m3/server-tier3-s3.md), granting Landlock TCP connect rights strictly to configured alert/SMTP/HA-peer ports and confining connect syscalls in `specs/Allows.antt`.
@@ -28,7 +28,6 @@ Decided 2027-01-01 (maintainer, `/quest-plan`):
 ## Required
 
 - [Store and read blocks in S3-compatible Tier 3 object storage with replica prefix isolation](/quest/m3/server-tier3-s3.md) - establishes the outbound TLS client seam and Landlock TCP egress confinement reused by webhook/SMTP delivery
-- [Mount PromQL HTTP read and metadata endpoints on moq-metrics](/quest/m4/server-promql-http.md) - provides the shared native `metrics_server` store-backed PromQL evaluator reused by PromQL alert rules
 
 ## Hosts
 

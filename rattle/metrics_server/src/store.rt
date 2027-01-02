@@ -14,13 +14,14 @@
 
 use std::sync::{Condvar, Leveled, Mutex};
 
-use metrics_core::{Grant, SeededState, TimeRange};
+use metrics_core::{Grant, PrincipalRole, SeededState, TimeRange};
 use metrics_query::parse::parse_authorized;
 use metrics_server_core::health;
 use metrics_server_core::clock::Reading;
 use metrics_server_core::config::{ConfigError, ServerConfig};
 use metrics_server_core::engine::{Engine, Gate, Refusal};
 use metrics_store::engine::RangeReader;
+use metrics_store::RawScan;
 use metrics_server_core::question::{Asked, Question};
 use metrics_store::{BlockCache, CompactConfig, Compactor, Envelope, FlushFile, RangeFrame, StoreError, StreamId};
 use metrics_block::{BlockHash, Index};
@@ -58,6 +59,10 @@ fn flush_name(sequence: u64) -> Result<String, Fault> { join(&[number(sequence).
 
 /// Whether a name is one that `Log::replace` gives to a flush or checkpoint until it is whole.
 fn is_staged(name: &str) -> bool { name.strip_suffix(STAGING).map_or(false, |name| name == CHECKPOINT || numbered(name, ".flush").is_some()) }
+
+/// A single cut and listing, whether a plan or a raw, half-open time range.
+#[derive(Copy, Clone, Drop)]
+enum Read<'a> { Plan(&'a Question), Raw(&'a RawScan, Option<u64>, u64) }
 
 /// What the lock is around.
 #[derive(Drop)]
@@ -217,8 +222,16 @@ impl Store {
 
     #[partial]
     #[unconfined]
-    pub fn answer(&self, session: u64, body: &[u8], grant: &Grant) -> Result<Option<String>, Fault> {
-        let result = self.read_range(session, body, grant);
+    pub fn answer(&self, session: u64, target: &str, body: &[u8], grant: &Grant, role: PrincipalRole) -> Result<Option<String>, Fault> {
+        let result = if target.is_empty() { self.read_range(session, body, grant) } else {
+            let now = self.health().0;
+            if !now.open { return Ok(None); }
+            let reader = crate::promql::Reader { store: self, session, grant, role };
+            match metrics_server_core::prom::Parameters::parse(target, body) {
+                Ok(params) => reader.answer(&params, now.now_ms),
+                Err(error) => Err(query(error)),
+            }
+        };
         let mut held = self.take();
         let totals = &mut held.engine.totals;
         totals.queries = totals.queries.saturating_add(1);
@@ -234,22 +247,34 @@ impl Store {
         let now = self.health().0;
         if !now.open { return Ok(None); }
         let question = Question::new(&asked, grant, now.now_ms).map_err(query)?;
+        let Some((reader, seeds)) = self.snapshot(session, Read::Plan(&question))? else { return Ok(None); };
+        Ok(Some(metrics_server_core::answer::answer(&question, reader.finish().map_err(query)?, &seeds).map_err(query)?))
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn scan<'a>(&self, session: u64, scan: &'a RawScan, start: Option<u64>, end: u64) -> Result<Option<RangeReader<'a>>, Fault> {
+        Ok(self.snapshot(session, Read::Raw(scan, start, end))?.map(|cut| cut.0))
+    }
+
+    #[partial]
+    #[unconfined]
+    fn snapshot<'a>(&self, session: u64, read: Read<'a>) -> Result<Option<(RangeReader<'a>, SeededState)>, Fault> {
         let mut held = self.take();
         let seeds = held.engine.seeds();
-        let opened = held.open(self, session, &question);
+        let opened = held.open(self, session, read);
         self.give(held);
         let Some(reader) = opened? else { return Ok(None); };
         let result = self.history(reader);
         let mut held = self.take();
         held.pins.retain(|pin| pin.session != session);
         self.give(held);
-        let frame = result?;
-        Ok(Some(metrics_server_core::answer::answer(&question, frame, &seeds).map_err(query)?))
+        Ok(Some((result?, seeds)))
     }
 
     #[partial]
     #[unconfined]
-    fn history(&self, mut reader: RangeReader<'_>) -> Result<RangeFrame, Fault> {
+    fn history<'a>(&self, mut reader: RangeReader<'a>) -> Result<RangeReader<'a>, Fault> {
         loop {
             while let Some(key) = reader.wants_block() {
                 let mut cache = self.cache.lock();
@@ -270,7 +295,7 @@ impl Store {
             let raw = self.page(key, page, &mut open)?;
             reader.supply(raw.as_slice()).map_err(query)?;
         }
-        reader.finish().map_err(query)
+        Ok(reader)
     }
 
     /// Lets go of all that a reader holds.
@@ -741,10 +766,16 @@ impl Held {
     /// Starts a reader for a question. Nothing if nobody is served now.
     #[partial]
     #[unconfined]
-    fn open<'a>(&mut self, store_of: &Store, session: u64, question: &'a Question) -> Result<Option<RangeReader<'a>>, Fault> {
+    fn open<'a>(&mut self, store_of: &Store, session: u64, read: Read<'a>) -> Result<Option<RangeReader<'a>>, Fault> {
         if !self.is_steady() { return Ok(None); }
         self.make_readable(store_of)?;
-        let mut reader = self.engine.open(question).map_err(query)?;
+        let mut reader = match read {
+            Read::Plan(question) => self.engine.open(question),
+            Read::Raw(scan, start, end) => self.engine.scan(scan, start, end),
+        }.map_err(query)?;
+        if let Read::Raw(..) = read {
+            reader.restrict(metrics_promql::eval::MAX_SERIES, metrics_promql::eval::MAX_POINTS);
+        }
         let mut at = 0usize;
         while let Some(prefix) = reader.prefix(at) {
             let keys = store_of.objects.list(prefix).map_err(disk)?;

@@ -19,7 +19,8 @@ pub const MAX_WORK: usize = MAX_POINTS * MAX_PIPELINE_FIELDS * 4;
 
 #[derive(Drop)]
 pub enum Point {
-    Counter(NonNegativeFinite, Option<u64>), Gauge(Finite), Histogram(ExpHistogram), End,
+    // A sampled lifetime counter, or the store's (increase, read-relative total).
+    Counter(NonNegativeFinite, Option<u64>), Increase(NonNegativeFinite, NonNegativeFinite), Gauge(Finite), Histogram(ExpHistogram), End,
 }
 
 #[derive(Drop)]
@@ -50,7 +51,7 @@ const HISTOGRAM: u8 = 4;
 
 impl Point {
     fn kind(&self) -> u8 {
-        match self { Point::Counter(_, _) => COUNTER, Point::Gauge(_) => GAUGE, Point::Histogram(_) => HISTOGRAM, Point::End => 0 }
+        match self { Point::Counter(_, _) | Point::Increase(_, _) => COUNTER, Point::Gauge(_) => GAUGE, Point::Histogram(_) => HISTOGRAM, Point::End => 0 }
     }
 }
 
@@ -70,6 +71,7 @@ pub struct Series {
     overflow: bool,
     name: String,
     labels: Labels,
+    projected: bool,
     points: Vec<(u64, Point)>,
     // Every kind among the points, as bits.
     kinds: u8,
@@ -82,8 +84,10 @@ impl Series {
         let path = if scope.is_empty() && overflow { None }
             else { Some(Scope::from_string(own(scope)?).ok_or(QueryError::Invalid)?) };
         if !valid_text(name, MAX_NAME_BYTES) { return Err(QueryError::Invalid); }
-        Ok(Series { scope: path, overflow, name: own(name)?, labels: Labels::new(), points: Vec::new(), kinds: 0, quality })
+        Ok(Series { scope: path, overflow, name: own(name)?, labels: Labels::new(), projected: false, points: Vec::new(), kinds: 0, quality })
     }
+    pub fn name(&self) -> &str { self.name.as_str() }
+    pub fn pairs(&self) -> &[(String, String)] { &self.labels.pairs }
     fn scope(&self) -> &str { self.scope.as_ref().map(|s| s.as_str()).unwrap_or("") }
     fn key(&self, name: &str, work: &mut usize) -> Result<String, QueryError> {
         index::key(&self.labels, &[], false, name, Some((self.scope(), self.overflow)), work)
@@ -91,10 +95,20 @@ impl Series {
     pub fn label(&mut self, key: &str, value: &str) -> Result<(), QueryError> {
         self.labels.insert(key, value)
     }
+    /// Keep the real scope for authorization. Once projected it participates
+    /// in matching as an ordinary label, without a second hidden origin.
+    pub fn project_scope(&mut self) -> Result<(), QueryError> {
+        let scope = self.scope.as_ref().ok_or(QueryError::Invalid)?;
+        self.labels.insert_scope(scope.as_str())?;
+        self.projected = true;
+        Ok(())
+    }
+
     pub fn push(&mut self, at: u64, point: Point) -> Result<(), QueryError> {
         if self.points.len() >= MAX_POINTS { return Err(QueryError::Limit); }
-        if let Some((previous, _)) = self.points.last() {
-            if *previous >= at { return Err(QueryError::Invalid); }
+        if let Some((previous, prior)) = self.points.last() {
+            let ends_here = matches!(point, Point::End) && !matches!(prior, Point::End);
+            if *previous > at || (*previous == at && !ends_here) { return Err(QueryError::Invalid); }
         }
         if let Point::Counter(_, Some(start)) = &point {
             if *start > at { return Err(QueryError::Invalid); }
@@ -153,6 +167,17 @@ pub fn lower_selector(leaf: &Selector, grant: &Grant, scope: &ScopeSelector) -> 
 {
     if !grant.allows_selector(scope) { return Err(QueryError::Unauthorized); }
     if leaf.name.is_empty() { return Err(QueryError::Unsupported); }
+    let predicates = restrictions(leaf)?;
+    let selection = ScopeSelector::new(scope.kind, scope.prefix()).map_err(QueryError::from_core)?;
+    // v3 requires an aggregate. Raw scans only consume the selector fields.
+    let kind = QueryKind::Metrics { name: own(&leaf.name)?, rate: RateOp::Raw,
+        aggregate: AggregateOp::Sum, group_by: Vec::new(), topk: None };
+    let window = WindowSpec { every_ms: DEFAULT_EVERY_MS, staleness_ms: DEFAULT_STALENESS_MS };
+    Plan::new(selection, kind, predicates, window)?.authorize(grant)
+}
+
+/// Necessary predicates for a raw scan. The evaluator rechecks the complete selector.
+pub fn restrictions(leaf: &Selector) -> Result<Vec<LabelPredicate>, QueryError> {
     let mut predicates: Vec<LabelPredicate> = Vec::new();
     for matcher in &leaf.matchers {
         if predicates.iter().any(|p| p.key == matcher.key) { continue; }
@@ -160,12 +185,7 @@ pub fn lower_selector(leaf: &Selector, grant: &Grant, scope: &ScopeSelector) -> 
             predicates.try_push(LabelPredicate { key: own(&matcher.key)?, op }).map_err(|_| QueryError::Allocation)?;
         }
     }
-    let selection = ScopeSelector::new(scope.kind, scope.prefix()).map_err(QueryError::from_core)?;
-    // v3 requires an aggregate. Raw scans only consume the selector fields.
-    let kind = QueryKind::Metrics { name: own(&leaf.name)?, rate: RateOp::Raw,
-        aggregate: AggregateOp::Sum, group_by: Vec::new(), topk: None };
-    let window = WindowSpec { every_ms: DEFAULT_EVERY_MS, staleness_ms: DEFAULT_STALENESS_MS };
-    Plan::new(selection, kind, predicates, window)?.authorize(grant)
+    Ok(predicates)
 }
 
 pub(crate) fn charge(left: &mut usize, units: usize) -> Result<(), QueryError>
@@ -289,26 +309,31 @@ fn counter(points: &[(u64, Point)], f: Function, now: u64, window: u64) -> Resul
     let mut delta = MaybeNan::new(0.0);
     let mut prior: Option<(u64, MaybeNan<f64>)> = None;
     let mut known_start: Option<u64> = None;
-    let mut initial = MaybeNan::new(0.0);
+    let mut initial = None;
     let mut first = 0u64;
     let mut count = 0u64;
     for (at, p) in points {
         if matches!(p, Point::End) { continue; }
-        let Point::Counter(value, start) = p else { return Err(QueryError::TypeMismatch); };
-        let x = value.get();
+        let (x, start, increase) = match p {
+            Point::Counter(value, start) => (value.get(), *start, None),
+            Point::Increase(change, total) => (total.get(), None, Some(change.get())),
+            _ => return Err(QueryError::TypeMismatch),
+        };
         // The same rule as metrics_ring. A start that first shows up only means a reset if it is after the last sample.
-        let reset = match (known_start, *start) {
+        let reset = match (known_start, start) {
             (Some(old), Some(new)) if new < old => continue,
             (Some(old), Some(new)) => new > old,
             (None, Some(new)) => prior.is_some_and(|(last, _)| new > last),
             _ => false,
         };
-        if start.is_some() { known_start = *start; }
+        if start.is_some() { known_start = start; }
         if let Some((last, y)) = prior {
-            let change = if x < y || reset { x } else { x - y };
+            let change = increase.unwrap_or(if x < y || reset { x } else { x - y });
             if f == Function::Irate { first = last; delta = change; } else { delta += change; }
         } else {
-            initial = x;
+            // The first observation is the baseline. Its increase ends there,
+            // before the measured span. Extrapolation accounts for the left gap.
+            if increase.is_none() { initial = Some(x); }
             first = *at;
         }
         prior = Some((*at, x));
@@ -325,7 +350,10 @@ fn counter(points: &[(u64, Point)], f: Function, now: u64, window: u64) -> Resul
     let mut after = float(now.saturating_sub(last));
     if before >= threshold { before = mean / MaybeNan::new(2.0); }
     if after >= threshold { after = mean / MaybeNan::new(2.0); }
-    if delta > MaybeNan::new(0.0) { before = before.min(span * (initial / delta)); }
+    // A read-relative total cannot tell us when the counter was zero.
+    if let Some(value) = initial {
+        if delta > MaybeNan::new(0.0) { before = before.min(span * (value / delta)); }
+    }
     let mut factor = (span + before + after) / span;
     if f == Function::Rate { factor /= float(window) / second; }
     Ok(Some(vector::numeric(delta * factor)?))
@@ -353,7 +381,7 @@ fn over_time(points: &[(u64, Point)], f: Function) -> Result<Option<Value>, Quer
 
 fn point_value(point: &Point, work: &mut usize) -> Result<Value, QueryError> {
     match point {
-        Point::Counter(v, _) => vector::numeric(v.get()),
+        Point::Counter(v, _) | Point::Increase(_, v) => vector::numeric(v.get()),
         Point::Gauge(v) => Ok(Value::Number(*v)),
         Point::Histogram(h) => {
             charge(work, histogram::cost(h))?;
@@ -578,7 +606,8 @@ fn recent_bounds(item: &Series, now: u64, stale: u64, window: Option<u64>) -> Re
 
 fn sample(item: &Series, name: &str, value: Value, at: u64, work: &mut usize) -> Result<Sample, QueryError> {
     charge(work, item.labels.pairs.len().saturating_add(1))?;
-    Sample::new(&item.labels, name, value, at, Origin::new(item.scope(), item.overflow)?)
+    let origin = if item.projected { Origin::none() } else { Origin::new(item.scope(), item.overflow)? };
+    Sample::new(&item.labels, name, value, at, origin)
 }
 
 fn read(leaf: &Selector, call: Option<Function>, scan: &Scan, series: &[Series], leaf_index: usize,

@@ -6,7 +6,7 @@
 use metrics_block::{BlockHash, Index, Resolution};
 use metrics_compact::provenance::in_write_order;
 use metrics_compact::rollup::width_ms;
-use metrics_core::{DataQuality, ScopeSelector, TimeRange};
+use metrics_core::{DataQuality, TimeRange};
 use metrics_query::QueryError;
 use crate::ask::{Ask, Judge, Verdict, Wants, of_block, of_compact, of_store};
 use crate::codec::copy_text;
@@ -75,17 +75,20 @@ impl Hull {
 }
 
 impl Reader {
-    pub(crate) fn new(selector: Option<&ScopeSelector>, range: TimeRange, horizons: RetentionHorizons) -> Result<Reader, QueryError> {
+    pub(crate) fn new(ask: Ask<'_>, range: TimeRange, horizons: RetentionHorizons) -> Result<Reader, QueryError> {
+        let selector = ask.selector();
         let mut prefixes = Vec::new();
         let first = match selector { Some(selector) => partition(Some(tenant_of(selector.prefix()))).map_err(of_store)?, None => String::new() };
         prefixes.try_push(first).map_err(|_| QueryError::Allocation)?;
-        if selector.is_some() { prefixes.try_push(partition(None).map_err(of_store)?).map_err(|_| QueryError::Allocation)?; }
+        if selector.is_some() && ask.includes_root() { prefixes.try_push(partition(None).map_err(of_store)?).map_err(|_| QueryError::Allocation)?; }
         Ok(Reader {
             range, horizons, prefixes, places: Table::new(), partitions: Vec::new(), listed: Vec::new(), next_listed: 0, tiers: Vec::new(),
             blocks: Vec::new(), footer_bytes: 0, work: Vec::new(), next: 0, is_planned: false, resolution: Resolution::Raw, gather: Gather::new(),
             has_counted: false, has_mismatched: false,
         })
     }
+
+    pub(crate) fn restrict(&mut self, series: usize, points: usize) { self.gather.restrict(series, points); }
 
     /// Below which names the blocks are that have to be offered. The empty one is of all.
     pub(crate) fn prefix(&self, at: usize) -> Option<&str> { Some(self.prefixes.get(at)?.as_str()) }
@@ -282,7 +285,11 @@ impl Reader {
                 Verdict::Unrelated => continue,
                 Verdict::Counted => {
                     self.has_counted = true;
-                    if chunk >= page_end {
+                    // An endpoint in the interval proves membership. Only sparse
+                    // chunks straddling the entire interval need a page to decide.
+                    if ask.names_only() && (self.range.contains(header.key.first_ms) || self.range.contains(header.last_ms)) {
+                        self.gather.identify(&judge, header)?;
+                    } else if chunk >= page_end {
                         let (page, within) = index.place(chunk).ok_or(QueryError::Invalid)?;
                         let items = index.page(page).ok_or(QueryError::Invalid)?.items as usize;
                         page_end = chunk.saturating_sub(within).saturating_add(items);
@@ -359,12 +366,23 @@ impl Reader {
         let mut judge = Judge::new(ask, index);
         for (header, chunk) in headers.iter().zip(&chunks) {
             if !is_header_in(header, range) || judge.judge(header)? != Verdict::Counted { continue; }
+            if ask.names_only() {
+                if chunk.timestamps().iter().any(|time| range.contains(*time)) || chunk.ends().iter().any(|time| range.contains(*time)) {
+                    gather.identify(&judge, header)?;
+                }
+                continue;
+            }
             let mut labels = Vec::new();
             for label in &header.key.labels { labels.try_push((judge.text(label.key)?, judge.text(label.value)?, label.is_folded)).map_err(|_| QueryError::Allocation)?; }
             let name = Name { scope: judge.text(header.key.scope)?, class: header.key.class, metric: judge.text(header.key.metric)?, labels: &labels };
             gather.take_chunk(&name, chunk, range)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn catalog(self) -> Result<crate::gather::Catalog, QueryError> {
+        if !self.is_planned || self.next < self.work.len() { return Err(QueryError::Invalid); }
+        self.gather.catalog()
     }
 
     /// The answer, once every page was read, and the coarsest tier that is in it.

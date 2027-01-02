@@ -2,9 +2,9 @@
 //! Only the socket worker touches the connection. A session generation prevents a late response
 //! from going to the next occupant of a descriptor or a worker slot.
 
-use metrics_core::Grant;
+use metrics_core::{Grant, PrincipalRole};
 use metrics_query::QueryError;
-use metrics_server_core::http::{MAX_BODY, Response};
+use metrics_server_core::http::{MAX_BODY, Response, failure};
 use metrics_server_core::text::MAX_ANSWER;
 use std::sync::{Condvar, Leveled, Mutex};
 
@@ -22,7 +22,7 @@ pub const READERS: usize = BUDGET / MAX_ANSWER / 2;
 pub struct Peer { pub worker: usize, pub at: usize, pub session: u64 }
 
 #[derive(Drop)]
-struct Job { peer: Peer, revision: u64, grant: Grant, body: Vec<u8> }
+struct Job { peer: Peer, revision: u64, grant: Grant, role: PrincipalRole, target: String, body: Vec<u8> }
 
 #[derive(Drop)]
 pub struct Done { pub peer: Peer, pub charge: usize, pub response: Result<Response, QueryError> }
@@ -67,14 +67,16 @@ impl Pool {
     /// cannot start until a peer releases memory, or the request queue is full.
     #[partial]
     #[unconfined]
-    pub fn submit(&self, peer: Peer, revision: u64, grant: Grant, body: &[u8]) -> Result<bool, Errno> {
+    pub fn submit(&self, peer: Peer, revision: u64, grant: Grant, role: PrincipalRole, target: &str, body: &[u8]) -> Result<bool, Errno> {
+        let target = metrics_server_core::text::own(target).map_err(|_| NO_MEMORY)?;
         let mut bytes = Vec::new();
+        bytes.try_reserve_exact(body.len()).map_err(|_| NO_MEMORY)?;
         bytes.try_extend_from_copies(body).map_err(|_| NO_MEMORY)?;
         let mut queue = self.queue.lock();
         let room = queue.outstanding.saturating_add(1).saturating_sub(queue.done.len());
         let result = if queue.stopped || queue.outstanding >= REQUESTS || queue.retained > BUDGET - MAX_ANSWER { Ok(false) }
         else if queue.done.try_reserve(room).is_err() { Err(NO_MEMORY) }
-        else if queue.waiting.try_push(Job { peer, revision, grant, body: bytes }).is_err() { Err(NO_MEMORY) }
+        else if queue.waiting.try_push(Job { peer, revision, grant, role, target, body: bytes }).is_err() { Err(NO_MEMORY) }
         else { queue.outstanding = queue.outstanding.saturating_add(1); Ok(true) };
         queue.unlock();
         self.changed.notify_one();
@@ -145,16 +147,17 @@ fn current(shared: &Shared, revision: u64) -> bool {
 #[unconfined]
 pub fn run(shared: &Shared) -> Result<(), Errno> {
     let pool = &shared.pool;
-    while let Some(Job { peer, revision, grant, body }) = pool.next() {
+    while let Some(Job { peer, revision, grant, role, target, body }) = pool.next() {
+        let prom = !target.is_empty();
         // Reload invalidates even a grant that was valid at submission. Check on both sides
         // of the snapshot, since the writer or a disk read can stall during authorization.
-        let response = if !current(shared, revision) { Response::error(503, "credentials_changed") }
-        else { match shared.store.answer(peer.session, body.as_slice(), &grant) {
-            _ if !current(shared, revision) => Response::error(503, "credentials_changed"),
+        let response = if !current(shared, revision) { failure(prom, 503, "credentials_changed") }
+        else { match shared.store.answer(peer.session, &target, body.as_slice(), &grant, role) {
+            _ if !current(shared, revision) => failure(prom, 503, "credentials_changed"),
             Ok(Some(body)) => Ok(Response::new(200, body)),
-            Ok(None) => Response::error(503, "clock_not_confirmed"),
-            Err(Fault::Query(error)) => Response::refused(error),
-            Err(fault) => { shared.store.note(fault); Response::error(503, "store_unavailable") }
+            Ok(None) => failure(prom, 503, "clock_not_confirmed"),
+            Err(Fault::Query(error)) => Response::refused(error, prom),
+            Err(fault) => { shared.store.note(fault); failure(prom, 503, "store_unavailable") }
         } };
         // Exchange the full reservation for the live allocation before admitting more work.
         let charge = match &response { Ok(reply) => reply.body.capacity(), Err(_) => 0 };

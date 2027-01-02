@@ -18,6 +18,8 @@ use crate::table::Table;
 pub(crate) const MAX_ANSWER_BYTES: u64 = 256 << 20;
 /// What a point, a series or an event takes at least, with what finds it.
 const ITEM_BYTES: u64 = 64;
+/// The byte budget already bounds each count, on both native and wasm32.
+const MAX_ITEMS: usize = (MAX_ANSWER_BYTES / ITEM_BYTES) as usize;
 
 /// Who a series is. The empty scope is the root.
 #[derive(Copy, Clone, Drop)]
@@ -87,9 +89,18 @@ pub(crate) struct Gather {
     seen: Table<u64>,
     marks: Table<(String, DataQuality)>,
     bytes: u64,
+    max_series: usize,
+    points_left: usize,
     /// The time of the last point or event, and whether there is any.
     last_ms: Option<u64>,
 }
+
+/// The distinct names observed in a range. No synthetic samples or page payloads.
+#[derive(Drop)]
+pub struct Identity { pub scope: Option<Scope>, pub class: OverflowClass, pub metric: String, pub labels: Vec<Label> }
+
+#[derive(Drop)]
+pub struct Catalog { pub series: Vec<Identity>, pub quality: DataQuality }
 
 /// An answer, but for what tells it from the others of its stream.
 #[derive(Drop)]
@@ -104,7 +115,12 @@ pub(crate) struct Gathering {
 }
 
 impl Gather {
-    pub(crate) fn new() -> Gather { Gather { series: Table::new(), events: Vec::new(), seen: Table::new(), marks: Table::new(), bytes: 0, last_ms: None } }
+    pub(crate) fn new() -> Gather { Gather { series: Table::new(), events: Vec::new(), seen: Table::new(), marks: Table::new(), bytes: 0, max_series: MAX_ITEMS, points_left: MAX_ITEMS, last_ms: None } }
+
+    pub(crate) fn restrict(&mut self, series: usize, points: usize) {
+        self.max_series = self.max_series.min(series);
+        self.points_left = self.points_left.min(points);
+    }
 
     pub(crate) fn charge(&mut self, more: u64) -> Result<(), QueryError> { charge(&mut self.bytes, more) }
 
@@ -122,6 +138,7 @@ impl Gather {
     fn add_series(&mut self, name: &Name<'_>, kind: SeriesKind) -> Result<BlockHash, QueryError> {
         let id = name.id(kind)?;
         if self.series.has(id) { return Ok(id); }
+        if self.series.len() >= self.max_series { return Err(QueryError::Limit); }
         self.charge(name.bytes())?;
         let fresh = Gathered {
             scope: scope_of(name.scope)?, class: name.class, metric: copy_text(name.metric).map_err(of_store)?, labels: copy_labels(name.labels)?, samples: Samples::new(kind),
@@ -150,12 +167,14 @@ impl Gather {
         let mut id = None;
         for (at, ts_ms) in chunk.timestamps().iter().enumerate() {
             if !range.contains(*ts_ms) { continue; }
+            self.points_left = self.points_left.checked_sub(1).ok_or(QueryError::Limit)?;
             let (ts_ms, sample) = sample_of(chunk, at, *ts_ms)?.ok_or(QueryError::Invalid)?;
             let id = match id { Some(id) => id, None => { let fresh = self.add_series(name, kind)?; id = Some(fresh); fresh } };
             self.push(id, ts_ms, chunk.start_ms(at), chunk.reset_count(at).unwrap_or(0), sample)?;
         }
         for ts_ms in chunk.ends() {
             if !range.contains(*ts_ms) { continue; }
+            self.points_left = self.points_left.checked_sub(1).ok_or(QueryError::Limit)?;
             let id = match id { Some(id) => id, None => { let fresh = self.add_series(name, kind)?; id = Some(fresh); fresh } };
             self.end(id, *ts_ms)?;
         }
@@ -260,6 +279,27 @@ impl Gather {
         for event in tail.events() { if event.event.timestamp_ms() >= from_ms { self.take_tail_event(ask, event, delivered)?; } }
         for (scope, quality) in tail.quality() { self.mark(scope.as_str(), *quality)?; }
         Ok(())
+    }
+
+    /// Record the identity without retaining its samples.
+    pub(crate) fn identify(&mut self, judge: &Judge<'_>, header: &metrics_block::Header) -> Result<(), QueryError> {
+        let mut labels = Vec::new();
+        for label in &header.key.labels {
+            labels.try_push((judge.text(label.key)?, judge.text(label.value)?, label.is_folded)).map_err(|_| QueryError::Allocation)?;
+        }
+        let name = Name { scope: judge.text(header.key.scope)?, class: header.key.class, metric: judge.text(header.key.metric)?, labels: &labels };
+        self.add_series(&name, header.key.kind)?;
+        Ok(())
+    }
+
+    pub(crate) fn catalog(self) -> Result<Catalog, QueryError> {
+        let mut series = Vec::new();
+        for (_, item) in self.series.into_items() {
+            series.try_push(Identity { scope: item.scope, class: item.class, metric: item.metric, labels: item.labels }).map_err(|_| QueryError::Allocation)?;
+        }
+        let mut quality = DataQuality::EXACT;
+        for (_, (_, mark)) in self.marks.into_items() { quality = quality.union(mark); }
+        Ok(Catalog { series, quality })
     }
 
     /// Puts it in order. What shares an instant is put together as a merge would.

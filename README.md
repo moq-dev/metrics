@@ -22,7 +22,7 @@ Traditional observability splits live telemetry and historical TSDBs into separa
 
 ## Status and crates
 
-The foundational `m0`, `m1` ring, queries and live views, `m2` block and compaction cores and durable store with range queries over all tiers, `m3` Prometheus and OTLP parsers, standalone `m4` alerting and PromQL crates, the browser WASM SDK, and the native x86-64 Linux server with its HTTPS query API listed below are implemented today; HTTP ingest and PromQL routes, MoQ transport and object storage in the native server, and the Rust SDK are planned across `m3`–`m4` (see [quest/README.md](quest/README.md)).
+The foundational `m0`, `m1` ring, queries and live views, `m2` block and compaction cores and durable store with range queries over all tiers, `m3` Prometheus and OTLP parsers, standalone `m4` alerting and PromQL crates, the browser WASM SDK, and the native x86-64 Linux server with its HTTPS query API and [Prometheus read endpoints](rattle/metrics_server/README.md#prometheus-reads) are implemented today. HTTP ingest, MoQ transport and object storage in the native server, and the Rust SDK are planned across `m3`–`m4` (see [quest/README.md](quest/README.md)).
 
 | Crate | Purpose | Proven vs. tested |
 | --- | --- | --- |

@@ -39,7 +39,6 @@ Non-goals: writing the pure Rattle parsers (`/rattle/metrics_prom/README.md`, `/
 ## Related
 
 - [Companion Prometheus scraper and shipper (moq-metrics-agent)](/quest/m4/metrics-agent-scraper.md) - shares `metrics_prom`'s OpenMetrics parser
-- [Mount PromQL HTTP read and metadata endpoints on moq-metrics](/quest/m4/server-promql-http.md) - completes Prometheus/Grafana read compatibility over ingested metrics
 - [Mount live alert loop, HA webhook/SMTP delivery, and alert-test CLI on moq-metrics](/quest/m4/server-alerting-and-cli.md) - completes drop-in VictoriaMetrics/Prometheus replacement
 
 ## Hosts

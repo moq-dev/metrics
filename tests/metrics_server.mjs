@@ -13,6 +13,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { connect } from "node:tls";
 import { CERTS, HOME, LEVELS, LOAD, answer, ask, call, clean, credentials, fresh, growth, health, identity, load, prepare, read, refuses, run, sha256, start, stop, ticks, until } from "./metrics_server/host.mjs";
 
+import { dashboard } from "./metrics_server/promql.mjs";
+
 before(prepare);
 after(clean);
 
@@ -51,6 +53,8 @@ describe("moq-metrics", { concurrency: true }, () => {
 		// None of them has left anything where a store would be.
 		assert.equal(existsSync(join(good["data-dir"], "blocks")) && readdirSync(join(good["data-dir"], "blocks")).length > 0, false);
 	});
+
+	test("a templated Prometheus dashboard on the ring and blocks", dashboard);
 
 	test("each peer gets what its credentials allow", async () => {
 		const server = await start("soak", fresh("data"), ...load());
@@ -201,9 +205,10 @@ describe("moq-metrics", { concurrency: true }, () => {
 		// Occupy both readers across a credential change. Neither an outstanding
 		// snapshot nor a request waiting in the queue may use the revoked grant.
 		const request = () => ask(server, LEVELS, end - 60_000, undefined, { token: "reader" });
-		const active = [request(), request()];
+		const metadata = () => call(server, "GET", "/api/v1/labels", { token: "reader" });
+		const active = [request(), metadata()];
 		await until("both readers", async () => (await health(server)).readers === 2);
-		const queued = request();
+		const queued = call(server, "GET", "/api/v1/query?query=frames", { token: "reader" });
 		writeFileSync(join(own, "next"), JSON.stringify({ ...credentials, revoked: [...credentials.revoked, sha256("reader")] }));
 		renameSync(join(own, "next"), join(own, "auth.json"));
 		await until("the reload", () => server.said.includes("read auth.json again"));
@@ -260,6 +265,9 @@ describe("moq-metrics", { concurrency: true }, () => {
 		for (const panel of panels) assert.equal(panel.status, 200);
 		// With 7 * 32 MiB retained, another 64 MiB evaluation would exceed 256 MiB.
 		sockets.push(...await Promise.all(Array.from({ length: 3 }, slow)));
+		const busy = await call(server, "GET", "/api/v1/query?query=1", { token: "reader" });
+		assert.equal(busy.status, 503);
+		assert.deepEqual(busy.body, { status: "error", errorType: "unavailable", error: "query_busy" });
 		const refused = await small();
 		assert.equal(refused.status, 503);
 		assert.equal(refused.body.error, "query_busy");
@@ -466,6 +474,45 @@ describe("moq-metrics", { concurrency: true }, () => {
 		await stop(await run(args(data)));
 	});
 
+	test("Prometheus limits only count the caller's scopes", async () => {
+		const loadSize = { series: 2052, tenants: 3, every: 100 };
+		const server = await start("soak", fresh("data"), ...load(loadSize, 0));
+		const state = await until("all tenants", async () => {
+			const state = await health(server);
+			return state.samples === loadSize.series && state;
+		});
+		const get = (token, path) => call(server, "GET", "/api/v1/" + path, { token });
+		const path = "label/instance/values";
+		const values = await get("reader", path);
+		assert.equal(values.status, 200, values.text);
+		assert.equal(values.body.data.length, 684);
+		assert.ok(values.body.data.every((s) => Number(s) % 3 === 0));
+		assert.equal(values.body.warnings, undefined);
+		assert.equal((await get("operator", path)).status, 422);
+		assert.equal((await get("operator", "query?query=frames")).status, 422);
+		// The full tenant set exceeds MAX_SERIES. Only two series match this union.
+		const pair = ['frames{instance="0"}', 'load{instance="9"}'];
+		const union = await get("operator", "query?query=" + encodeURIComponent(pair.join(" or ")));
+		assert.equal(union.status, 200, union.text);
+		assert.equal(union.body.data.result.length, 2);
+		const metadata = await get("operator", path + "?" + new URLSearchParams(pair.map((q) => ["match[]", q])));
+		assert.deepEqual(metadata.body.data, ["0", "9"]);
+		// Each regexp fits on its own. The union must share one work budget.
+		const selector = '{__name__=~"frames|load",instance=~"' + ".?".repeat(120) + '"}';
+		const matches = (n) => call(server, "POST", "/api/v1/" + path, {
+			token: "reader", body: new URLSearchParams(Array(n).fill(["match[]", selector])).toString(),
+		});
+		assert.deepEqual((await matches(1)).body, values.body);
+		const expensive = await matches(32);
+		assert.equal(expensive.status, 422);
+		assert.equal(expensive.body.error, "limit");
+		const now = Math.ceil(state.now_ms / 1000);
+		const large = await get("reader", "query_range?query=frames&start=" + now + "&end=" + (now + 200) + "&step=1");
+		assert.equal(large.status, 422);
+		assert.equal(large.body.error, "limit");
+		await stop(server);
+	});
+
 	test("too many series are folded or refused, and no answer hides that", async () => {
 		const many = { series: 3000, tenants: 1, every: 200 };
 		const limits = ["--max-series", "128", "--max-series-per-scope", "64", "--max-children-per-prefix", "8"];
@@ -481,6 +528,11 @@ describe("moq-metrics", { concurrency: true }, () => {
 		assert.ok(body.quality.scopes.every(({ scope }) => scope === "soak0" || scope.startsWith("soak0/")), JSON.stringify(body.quality));
 		const { series } = await health(server);
 		assert.ok(series < 3000);
+		for (const path of ["labels", "query?query=sum(frames)", "label/instance/values"]) {
+			const reply = await call(server, "GET", "/api/v1/" + path, { token: "reader" });
+			assert.equal(reply.status, 200, reply.text);
+			assert.ok(reply.body.warnings.some((flag) => body.quality.flags.includes(flag)), reply.text);
+		}
 		await stop(server);
 	});
 });

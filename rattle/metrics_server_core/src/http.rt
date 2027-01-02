@@ -112,14 +112,19 @@ pub fn parse(bytes: &[u8]) -> Result<Option<Request<'_>>, u16>
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
-pub enum Route { Health, Query }
+pub enum Route { Health, Query, Prometheus }
 
-fn denied(denied: Denied) -> Result<Response, QueryError> {
-    match denied {
-        Denied::Unknown => Response::error(401, "unauthenticated"),
-        Denied::Forbidden => Response::error(403, "forbidden"),
-        Denied::Revoked => Response::error(403, "revoked"),
-    }
+fn denied(denied: Denied, prom: bool) -> Result<Response, QueryError> {
+    let (status, code) = match denied {
+        Denied::Unknown => (401, "unauthenticated"),
+        Denied::Forbidden => (403, "forbidden"),
+        Denied::Revoked => (403, "revoked"),
+    };
+    failure(prom, status, code)
+}
+
+pub fn failure(prom: bool, status: u16, code: &str) -> Result<Response, QueryError> {
+    if prom { crate::prom::error(status, code) } else { Response::error(status, code) }
 }
 
 /// Finds the route of a request, for somebody who may have it. The paths of push are there so that nobody without `push`
@@ -128,13 +133,18 @@ pub fn route<'a>(request: &Request<'_>, table: &'a AuthTable, certificate: Optio
     let (action, method, route) = match request.path {
         "/health" => (Action::Health, Method::Get, Some(Route::Health)),
         "/v1/query" => (Action::Query, Method::Post, Some(Route::Query)),
+        path if crate::prom::endpoint(path).is_some() => (Action::Query, request.method, Some(Route::Prometheus)),
         "/api/v1/write" | "/api/v1/import/prometheus" | "/v1/metrics" => (Action::Push, Method::Post, None),
         _ => {
             // Only somebody who is known learns what isn't here.
-            return Ok(Err(match table.identify(request.token, certificate) { Ok(_) => Response::error(404, "not_found")?, Err(reason) => denied(reason)? }));
+            return Ok(Err(match table.identify(request.token, certificate) { Ok(_) => Response::error(404, "not_found")?, Err(reason) => denied(reason, false)? }));
         }
     };
-    let principal = match table.authorize(request.token, certificate, action) { Ok(principal) => principal, Err(reason) => return Ok(Err(denied(reason)?)) };
+    let principal = match table.authorize(request.token, certificate, action) { Ok(principal) => principal, Err(reason) => return Ok(Err(denied(reason, route == Some(Route::Prometheus))?)) };
+    if route == Some(Route::Prometheus) {
+        if request.method == Method::Get && !request.body.is_empty() { return Ok(Err(crate::prom::error(400, "unexpected_body")?)); }
+        if request.path.len().saturating_add(request.body.len()) > MAX_BODY { return Ok(Err(crate::prom::error(413, "body_too_large")?)); }
+    }
     if request.method != method { return Ok(Err(Response::error(405, "method_not_allowed")?)); }
     Ok(match route { Some(route) => Ok((route, principal)), None => Err(Response::error(501, "not_mounted")?) })
 }
@@ -151,7 +161,7 @@ impl Response {
     }
 
     /// Why a query has no answer.
-    pub fn refused(error: QueryError) -> Result<Response, QueryError> {
+    pub fn refused(error: QueryError, prom: bool) -> Result<Response, QueryError> {
         let (status, code) = match error {
             QueryError::Unauthorized => (403, "forbidden"),
             QueryError::Allocation => (503, "out_of_memory"),
@@ -161,7 +171,7 @@ impl Response {
             QueryError::Unsupported => (422, "unsupported"),
             _ => (400, "invalid_query"),
         };
-        Response::error(status, code)
+        failure(prom, status, code)
     }
 
     /// Send this first, then the body in place, without a second copy of it.

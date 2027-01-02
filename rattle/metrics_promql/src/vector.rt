@@ -22,6 +22,11 @@ impl Labels {
         let at = self.pairs.partition_point(|(k, _)| k.as_str() < key);
         self.pairs.try_insert(at, (own(key)?, own(value)?)).map_err(|_| QueryError::Allocation)
     }
+    pub(crate) fn insert_scope(&mut self, scope: &str) -> Result<(), QueryError> {
+        if !self.get("moq_scope").is_empty() || self.pairs.len() > MAX_LABELS { return Err(QueryError::Invalid); }
+        let at = self.pairs.partition_point(|(k, _)| k.as_str() < "moq_scope");
+        self.pairs.try_insert(at, (own("moq_scope")?, own(scope)?)).map_err(|_| QueryError::Allocation)
+    }
     pub fn get(&self, key: &str) -> &str {
         for (k, v) in &self.pairs { if k.as_str() == key { return v.as_str(); } }
         ""
@@ -72,7 +77,7 @@ pub struct Sample {
 pub(crate) struct Origin { pub scope: String, pub overflow: bool }
 
 impl Origin {
-    fn none() -> Origin { Origin { scope: String::new(), overflow: false } }
+    pub(crate) fn none() -> Origin { Origin { scope: String::new(), overflow: false } }
     pub fn new(scope: &str, overflow: bool) -> Result<Origin, QueryError> { Ok(Origin { scope: own(scope)?, overflow }) }
     fn copy(&self) -> Result<Origin, QueryError> { Origin::new(&self.scope, self.overflow) }
 }
@@ -85,6 +90,7 @@ impl Sample {
     pub fn label(&self, key: &str) -> &str {
         if key == "__name__" { self.name.as_str() } else { self.labels.get(key) }
     }
+    pub fn pairs(&self) -> &[(String, String)] { &self.labels.pairs }
     pub fn value(&self) -> &Value { &self.value }
     /// The scope, or nothing for the overflow of all scopes or a value made of several series.
     pub fn scope(&self) -> &str { &self.origin.scope }
@@ -241,7 +247,9 @@ fn classic_labels(labels: &Labels, work: &mut usize) -> Result<Labels, QueryErro
     let mut out = Labels::new();
     for (name, value) in &labels.pairs {
         charge(work, 1)?;
-        if name.as_str() != "le" && name.as_str() != "__name__" { out.insert(name, value)?; }
+        if name.as_str() == "le" || name.as_str() == "__name__" { continue; }
+        // A sorted subset of validated labels, including a possible projected scope.
+        out.pairs.try_push((own(name)?, own(value)?)).map_err(|_| QueryError::Allocation)?;
     }
     Ok(out)
 }
@@ -602,7 +610,9 @@ fn join_labels(left: &Sample, right: &Sample, m: &Matching) -> Result<Labels, Qu
     let mut labels = left.labels.project(&m.include, false)?;
     for key in &m.include {
         let v = right.label(key);
-        if !v.is_empty() { labels.insert(key, v)?; }
+        if v.is_empty() { continue; }
+        if key.as_str() == "moq_scope" { labels.insert_scope(v)?; }
+        else { labels.insert(key, v)?; }
     }
     Ok(labels)
 }

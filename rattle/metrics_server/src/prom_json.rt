@@ -1,0 +1,236 @@
+//! Prometheus JSON. Sort borrowed keys once to transpose step-major samples without copying labels.
+use metrics_core::{DataQuality, Finite};
+use metrics_promql::eval::{MAX_SERIES, Series};
+use metrics_promql::vector::{Sample, Value};
+use metrics_query::QueryError;
+use metrics_server_core::answer::push_flags;
+use metrics_server_core::evaluate::sort;
+use metrics_server_core::prom::{Endpoint, Parameters};
+use metrics_server_core::text::{push, push_float, push_number, push_text};
+use metrics_sketch::{BucketRun, ExpHistogram};
+use std::num::MaybeNan;
+use std::num::casts::FloatCast;
+use crate::promql::Evaluation;
+
+fn success() -> Result<String, QueryError> {
+    let mut out = String::new();
+    // All literals fit, and push_text escapes one character at a time. The allocation
+    // doubles from a power of two up to the same MAX_ANSWER as a native response.
+    out.try_reserve(64).map_err(|_| QueryError::Allocation)?;
+    push(&mut out, "{\"status\":\"success\",\"data\":")?;
+    Ok(out)
+}
+
+fn finish(mut out: String, quality: DataQuality, truncated: bool) -> Result<String, QueryError> {
+    if truncated || !quality.is_exact() {
+        push(&mut out, ",\"warnings\":")?;
+        push_flags(&mut out, quality, truncated)?;
+    }
+    push(&mut out, "}")?;
+    Ok(out)
+}
+
+fn metric(out: &mut String, name: &str, labels: &[(String, String)]) -> Result<(), QueryError> {
+    push(out, "{")?;
+    let mut comma = !name.is_empty();
+    if comma { push(out, "\"__name__\":")?; push_text(out, name)?; }
+    for (key, value) in labels {
+        if comma { push(out, ",")?; }
+        comma = true;
+        push_text(out, key)?;
+        push(out, ":")?;
+        push_text(out, value)?;
+    }
+    push(out, "}")
+}
+
+fn omitted(count: usize, limit: Option<u64>) -> bool { limit.is_some_and(|cap| cap > 0 && count as u64 > cap) }
+
+fn next(out: &mut String, count: &mut usize, limit: Option<u64>) -> Result<bool, QueryError> {
+    if *count >= MAX_SERIES { return Err(QueryError::Limit); }
+    *count = count.saturating_add(1);
+    if omitted(*count, limit) { return Ok(false); }
+    if *count > 1 { push(out, ",")?; }
+    Ok(true)
+}
+
+pub fn metadata(params: &Parameters, series: &[Series], selected: &[bool], quality: DataQuality) -> Result<String, QueryError> {
+    let mut out = success()?;
+    push(&mut out, "[")?;
+    let mut rows = Vec::new();
+    let mut texts: Vec<&str> = Vec::new();
+    for (at, item) in series.iter().enumerate() {
+        if !params.matches.is_empty() && !selected.get(at).copied().ok_or(QueryError::Invalid)? { continue; }
+        match params.endpoint {
+            Endpoint::Series => rows.try_push((item.name(), item.pairs())).map_err(|_| QueryError::Allocation)?,
+            Endpoint::Labels => {
+                texts.try_push("__name__").map_err(|_| QueryError::Allocation)?;
+                for (key, _) in item.pairs() { texts.try_push(key.as_str()).map_err(|_| QueryError::Allocation)?; }
+            }
+            Endpoint::Values => {
+                if params.label.as_str() == "__name__" { texts.try_push(item.name()).map_err(|_| QueryError::Allocation)?; }
+                for (key, value) in item.pairs() {
+                    if *key == params.label { texts.try_push(value.as_str()).map_err(|_| QueryError::Allocation)?; }
+                }
+            }
+            _ => return Err(QueryError::Invalid),
+        }
+    }
+    let mut count = 0usize;
+    sort(&mut rows)?;
+    let mut last = None;
+    for row in rows {
+        if last == Some(row) { continue; }
+        if next(&mut out, &mut count, params.limit)? { metric(&mut out, row.0, row.1)?; }
+        last = Some(row);
+    }
+    sort(&mut texts)?;
+    let mut previous = None;
+    for text in texts {
+        if previous == Some(text) { continue; }
+        if next(&mut out, &mut count, params.limit)? { push_text(&mut out, text)?; }
+        previous = Some(text);
+    }
+    push(&mut out, "]")?;
+    finish(out, quality, omitted(count, params.limit))
+}
+
+fn quoted(out: &mut String, number: Finite) -> Result<(), QueryError> {
+    push(out, "\"")?;
+    push_float(out, number)?;
+    push(out, "\"")
+}
+
+fn scaled(out: &mut String, value: MaybeNan<f64>, ms: u64) -> Result<(), QueryError> {
+    let width: MaybeNan<f64> = ms.cast();
+    quoted(out, Finite::new(value / (width / MaybeNan::new(1000.0))).ok_or(QueryError::Overflow)?)
+}
+
+fn bucket(out: &mut String, first: &mut bool, code: &str, low: MaybeNan<f64>, high: MaybeNan<f64>, count: u64, ms: u64) -> Result<(), QueryError> {
+    if !*first { push(out, ",")?; }
+    *first = false;
+    push(out, code)?;
+    quoted(out, Finite::new(low).ok_or(QueryError::Overflow)?)?;
+    push(out, ",")?;
+    quoted(out, Finite::new(high).ok_or(QueryError::Overflow)?)?;
+    push(out, ",")?;
+    scaled(out, count.cast(), ms)?;
+    push(out, "]")
+}
+
+fn edge(index: i32, scale: i8) -> MaybeNan<f64> {
+    let power: MaybeNan<f64> = index.cast();
+    let scale: MaybeNan<f64> = scale.cast();
+    let width = MaybeNan::new(f64::powf_almost_nearest(2.0, f64::from_bits((-scale).to_bits())));
+    MaybeNan::new(f64::powf_almost_nearest(2.0, f64::from_bits((power * width).to_bits())))
+}
+
+fn side(out: &mut String, first: &mut bool, h: &ExpHistogram, run: &BucketRun, negative: bool, ms: u64) -> Result<(), QueryError> {
+    let low = edge(run.offset, h.scale().get()).max(h.zero_threshold().get());
+    let high = edge(run.offset.saturating_add(1), h.scale().get());
+    if negative { bucket(out, first, "[1,", -high, -low, run.count, ms) }
+    else { bucket(out, first, "[0,", low, high, run.count, ms) }
+}
+
+fn histogram(out: &mut String, h: &ExpHistogram, ms: u64) -> Result<(), QueryError> {
+    push(out, "{\"count\":")?;
+    scaled(out, h.count().cast(), ms)?;
+    push(out, ",\"sum\":")?;
+    scaled(out, h.sum().get(), ms)?;
+    push(out, ",\"buckets\":[")?;
+    let mut first = true;
+    for run in h.negative().iter().rev() { side(out, &mut first, h, run, true, ms)?; }
+    if h.zero_count() > 0 {
+        let threshold = h.zero_threshold().get();
+        bucket(out, &mut first, "[3,", -threshold, threshold, h.zero_count(), ms)?;
+    }
+    for run in h.positive() { side(out, &mut first, h, run, false, ms)?; }
+    push(out, "]}")
+}
+
+fn timestamp(out: &mut String, time: u64) -> Result<(), QueryError> {
+    push(out, "[")?;
+    push_number(out, time / 1000)?;
+    let ms = time % 1000;
+    if ms != 0 {
+        push(out, if ms < 10 { ".00" } else if ms < 100 { ".0" } else { "." })?;
+        push_number(out, ms)?;
+    }
+    push(out, ",")
+}
+
+fn point(out: &mut String, sample: &Sample) -> Result<(), QueryError> {
+    timestamp(out, sample.timestamp_ms())?;
+    match sample.value() {
+        Value::Number(value) => quoted(out, *value)?,
+        Value::Histogram(h, ms) => histogram(out, h, *ms)?,
+    }
+    push(out, "]")
+}
+
+fn rows(out: &mut String, samples: &[Sample], matrix: bool, limit: Option<u64>) -> Result<bool, QueryError> {
+    let mut order = Vec::new();
+    for (at, sample) in samples.iter().enumerate() {
+        let key = (sample.label("__name__"), sample.pairs());
+        let hist = matches!(sample.value(), Value::Histogram(_, _));
+        order.try_push((key, hist, sample.timestamp_ms(), at)).map_err(|_| QueryError::Allocation)?;
+    }
+    sort(&mut order)?;
+    let mut count = 0usize;
+    push(out, "[")?;
+    if !matrix {
+        // Sorting is only for duplicate detection. Preserve topk order on the wire.
+        let mut prior = None;
+        for (key, _, _, _) in order {
+            if prior == Some(key) { return Err(QueryError::Invalid); }
+            prior = Some(key);
+        }
+        for sample in samples {
+            if !next(out, &mut count, limit)? { continue; }
+            push(out, "{\"metric\":")?;
+            metric(out, sample.label("__name__"), sample.pairs())?;
+            push(out, if matches!(sample.value(), Value::Histogram(_, _)) { ",\"histogram\":" } else { ",\"value\":" })?;
+            point(out, sample)?;
+            push(out, "}")?;
+        }
+        push(out, "]")?;
+        return Ok(omitted(count, limit));
+    }
+    let mut prior = None;
+    for (key, hist, time, at) in order {
+        let same = prior.is_some_and(|(last, _, _)| last == key);
+        let field = if hist { ",\"histograms\":[" } else { ",\"values\":[" };
+        if prior == Some((key, hist, time)) { return Err(QueryError::Invalid); }
+        if !same {
+            if prior.is_some() && !omitted(count, limit) { push(out, "]}")?; }
+            if !next(out, &mut count, limit)? { prior = Some((key, hist, time)); continue; }
+            push(out, "{\"metric\":")?;
+            metric(out, key.0, key.1)?;
+            push(out, field)?;
+        } else if omitted(count, limit) { prior = Some((key, hist, time)); continue; }
+        else if prior.is_some_and(|(_, kind, _)| hist != kind) { push(out, "]")?; push(out, field)?; }
+        else { push(out, ",")?; }
+        point(out, samples.get(at).ok_or(QueryError::Invalid)?)?;
+        prior = Some((key, hist, time));
+    }
+    if prior.is_some() && !omitted(count, limit) { push(out, "]}")?; }
+    push(out, "]")?;
+    Ok(omitted(count, limit))
+}
+
+pub fn result(answer: &Evaluation, limit: Option<u64>) -> Result<String, QueryError> {
+    let mut out = success()?;
+    let scalar = !answer.matrix && answer.vector.is_scalar();
+    push(&mut out, "{\"resultType\":")?;
+    push_text(&mut out, if scalar { "scalar" } else if answer.matrix { "matrix" } else { "vector" })?;
+    push(&mut out, ",\"result\":")?;
+    let samples = answer.vector.samples();
+    let truncated = if scalar {
+        if let Some(sample) = samples.first() { point(&mut out, sample)?; }
+        else if !answer.quality.is_exact() { timestamp(&mut out, answer.at)?; push(&mut out, "\"NaN\"]")?; }
+        else { return Err(QueryError::Invalid); }
+        false
+    } else { rows(&mut out, samples, answer.matrix, limit)? };
+    push(&mut out, "}")?;
+    finish(out, answer.quality, truncated)
+}

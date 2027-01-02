@@ -554,7 +554,7 @@ impl Engine {
     fn read(&mut self, ask: Ask<'_>, range: TimeRange, config: CompactConfig, now_ms: u64) -> Result<(Reader, u64), QueryError> {
         if self.is_halted || self.has_unread() { return Err(QueryError::Invalid); }
         let selector = ask.selector();
-        let mut reader = Reader::new(selector, range, RetentionHorizons::new(config, now_ms)?)?;
+        let mut reader = Reader::new(ask, range, RetentionHorizons::new(config, now_ms)?)?;
         let token = self.ring.seal();
         if token.cursor() <= self.ring.flushed_cursor() { return Ok((reader, token.cursor())); }
         let sealing = self.sealing(token, Layout { codec: Codec::Raw, page_items: self.config.page_items });
@@ -564,7 +564,7 @@ impl Engine {
         if sealing.has_lost { times.add(self.now_ms); }
         if !times.overlaps(range) { return Ok((reader, token.cursor())); }
         let filter = Some((ask, range));
-        if let Some(root) = self.ring.root_prefix() {
+        if let Some(root) = self.ring.root_prefix().filter(|_| ask.includes_root()) {
             if let Some(draft) = sealing.draft(root, false, filter).map_err(of_store)? { let (index, pages) = draft.into_parts(); reader.add_ring(ROOT_PARTITION, index, pages)?; }
         }
         let tenants = match selector {
@@ -588,7 +588,14 @@ impl Engine {
     /// between the cut and the listing, and prevent deletion of listed blocks until the reader goes away.
     pub fn range_reader<'a>(&mut self, plan: &'a AuthorizedPlan, range: TimeRange, config: CompactConfig, now_ms: u64) -> Result<RangeReader<'a>, QueryError> {
         let (reader, until) = self.read(Ask::Plan(plan), range, config, now_ms)?;
-        Ok(RangeReader { reader, plan, start_ms: range.start_ms(), until })
+        Ok(RangeReader { reader, ask: Ask::Plan(plan), start_ms: range.start_ms(), until })
+    }
+
+    /// Detached raw scan. The same cut, listing and pin contract as range_reader.
+    pub fn scan_reader<'a>(&mut self, scan: &'a RawScan, range: TimeRange, config: CompactConfig, now_ms: u64) -> Result<RangeReader<'a>, QueryError> {
+        let ask = Ask::Scan(scan);
+        let (reader, until) = self.read(ask, range, config, now_ms)?;
+        Ok(RangeReader { reader, ask, start_ms: range.start_ms(), until })
     }
 
     /// Starts to read a plan over a range, up to now. `config` is the one that `Compactor` has, as it says what each tier
@@ -601,6 +608,7 @@ impl Engine {
 
     /// The same for a scan of series as they are.
     pub fn open_scan(&mut self, scan: RawScan, range: TimeRange, config: CompactConfig, now_ms: u64) -> Result<StreamId, QueryError> {
+        if scan.names_only() { return Err(QueryError::Invalid); }
         let (reader, sealed) = self.read(Ask::Scan(&scan), range, config, now_ms)?;
         self.readers.open_scan(scan, reader, range, sealed)
     }
@@ -677,14 +685,16 @@ fn live_kind(kind: BlockKind) -> Option<StreamKind> {
     }
 }
 
-/// A single snapshot, borrowing the same authorized plan for the listing, pages and evaluation.
+/// A single snapshot, borrowing the same authorized plan or scan for the listing, pages and evaluation.
 #[derive(Drop)]
-pub struct RangeReader<'a> { reader: Reader, plan: &'a AuthorizedPlan, start_ms: u64, until: u64 }
+pub struct RangeReader<'a> { reader: Reader, ask: Ask<'a>, start_ms: u64, until: u64 }
 
 impl<'a> RangeReader<'a> {
+    /// Lower the limits before reading any page, counting only selected raw series and points.
+    pub fn restrict(&mut self, series: usize, points: usize) { self.reader.restrict(series, points); }
     pub fn prefix(&self, at: usize) -> Option<&str> { self.reader.prefix(at) }
     pub fn offer(&mut self, key: &str) -> Result<(), QueryError> { self.reader.offer(key) }
-    pub fn offered(&mut self) -> Result<(), QueryError> { self.reader.offered(Ask::Plan(self.plan)) }
+    pub fn offered(&mut self) -> Result<(), QueryError> { self.reader.offered(self.ask) }
     /// All potential input blocks, including fallbacks if a coarser tier cannot answer.
     pub fn listed(&self) -> Result<Vec<BlockHash>, QueryError> { self.reader.listed() }
     pub fn wants_block(&self) -> Option<&str> { self.reader.wants_block() }
@@ -694,15 +704,21 @@ impl<'a> RangeReader<'a> {
     pub fn add_cached(&mut self, cache: &mut BlockCache) -> Result<(), QueryError> { self.reader.add_cached(cache) }
 
     pub fn plan_reads(&mut self) -> Result<bool, QueryError> {
-        if !self.reader.plan(Ask::Plan(self.plan))? { return Ok(false); }
-        self.reader.read_ring(Ask::Plan(self.plan))?;
+        if !self.reader.plan(self.ask)? { return Ok(false); }
+        self.reader.read_ring(self.ask)?;
         Ok(true)
     }
 
     pub fn wants_page(&self) -> Option<(&str, usize)> { self.reader.wants_page() }
-    pub fn supply(&mut self, raw: &[u8]) -> Result<(), QueryError> { self.reader.supply(Ask::Plan(self.plan), raw) }
+    pub fn supply(&mut self, raw: &[u8]) -> Result<(), QueryError> { self.reader.supply(self.ask, raw) }
+
+    pub fn catalog(self) -> Result<crate::gather::Catalog, QueryError> {
+        if !self.ask.names_only() { return Err(QueryError::Invalid); }
+        self.reader.catalog()
+    }
 
     pub fn finish(self) -> Result<RangeFrame, QueryError> {
+        if self.ask.names_only() { return Err(QueryError::Invalid); }
         let (found, resolution) = self.reader.finish()?;
         let meta = RangeMeta { sequence: 0, resolution, handoff_ms: self.start_ms.max(found.last_ms.map_or(0, |ms| ms.saturating_add(1))), after: 0, until: self.until };
         Ok(RangeFrame::new(meta, found.series, found.ids, found.events, found.quality))

@@ -1462,6 +1462,100 @@ fn an_answer_without_memory_is_none_and_holds_nothing() {
     }
 }
 
+// Up to three slots per match[] when the vector grows (24 bytes a slot for
+// at least nine input bytes), plus a decoded byte buffer and the owned strings.
+// Four initial slots, the credential hash and the bounded HTTP error fit in 2 KiB.
+const FORM_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
+    per_byte: 3 * 24 / 9 + 4,
+    fixed: 2048,
+};
+
+#[test]
+fn prometheus_forms_are_bounded_and_fail_whole() {
+    let mut server = server(SETTINGS);
+    let mut check = |path: &str, form: &str| {
+        let bytes = request("POST", path, "read", form);
+        let answer = FORM_HEAP.check(bytes.len(), || server.respond(&bytes).unwrap().unwrap());
+        read(&answer).0
+    };
+    let range = "/api/v1/query_range?query=rate%28hits%5B1m%5D%29";
+    let form = "start=1.007&end=2&step=0.1";
+    // The simulator stops at native evaluation. Errors come earlier.
+    assert_eq!(check(range, form), 501);
+    for bad in [
+        "query=b",
+        "start=2",
+        "limit=-1",
+        "limit=1&limit=1",
+        "x=%",
+        "time=1",
+    ] {
+        assert_eq!(check(range, &format!("{form}&{bad}")), 400, "{bad}");
+    }
+    for bad in [
+        "start=0&end=1",
+        "start=2&end=1&step=1s",
+        "start=0&end=1&step=0",
+        "start=1&end=2&step=1.0001",
+        "start=2025-02-29T00:00:00Z&end=2&step=1",
+        "start=2024-02-29T00:00:00%2B24:00&end=2&step=1",
+        "start=2024-02-29T00:00:00.Z&end=2&step=1",
+        "start=0&end=1&step=18446744073709551615m",
+    ] {
+        assert_eq!(check(range, bad), 400, "{bad}");
+    }
+    let path = "/api/v1/label/reg%69on/values";
+    for time in [
+        "1700000000.1234567",
+        "2024-02-29T00:00:00.123456789Z",
+        "1970-01-01T01:00:00%2B01:00",
+        "1969-12-31T23:00:00-01:00",
+    ] {
+        assert_eq!(
+            check("/api/v1/query", &format!("query=up&time={time}")),
+            501
+        );
+    }
+    for n in 0..=33 {
+        assert_eq!(
+            check(path, &"match[]=a&".repeat(n)),
+            if n <= 32 { 501 } else { 422 }
+        );
+    }
+    for bad in ["%", "%1", "%zz", "%ff", "%c0%80"] {
+        assert_eq!(check(path, &format!("match[]={bad}")), 400);
+    }
+    cases("prometheus forms", 500, |rng| {
+        let changed = mutate_text(
+            rng,
+            "match%5B%5D=hits%7Bjob%3D%7E%22e.%2A%22%7D&start=2.010&limit=2",
+        );
+        assert!(matches!(check(path, &changed), 400 | 422 | 501));
+    });
+
+    for (path, form) in [(range, form), (path, "match[]=a&match%5b%5d=b&limit=1")] {
+        let bytes = request("POST", path, "read", form);
+        let before = alloc::allocations();
+        let clean = server.respond(&bytes).unwrap().unwrap();
+        let count = alloc::allocations() - before;
+        assert_eq!(read(&clean).0, 501);
+        for refusal in [alloc::Refusal::Once, alloc::Refusal::Onward] {
+            for after in 0..count {
+                let _step = alloc::Step::new("prometheus", "refused allocation", after);
+                alloc::leaks_nothing(|| {
+                    let (result, refused) =
+                        alloc::refuse(after, refusal, || server.respond(&bytes));
+                    assert_ne!(refused, 0);
+                    if let Ok(Some(response)) = result {
+                        assert!(matches!(read(&response).0, 401 | 503));
+                    }
+                    assert_eq!(server.respond(&bytes).unwrap().unwrap(), clean);
+                });
+            }
+        }
+    }
+}
+
 /// Every float comes back from its text, which has no digit too many.
 #[test]
 fn floats_are_short_and_come_back() {
@@ -1509,6 +1603,18 @@ fn hostile_input_is_the_same_everywhere() {
         request("POST", "/v1/query", "root", &asked),
         request("POST", "/v1/query", "read", &asked),
         request("POST", "/api/v1/write", "write", "x"),
+        request(
+            "GET",
+            "/api/v1/label/region/values?match%5B%5D=hits",
+            "read",
+            "",
+        ),
+        request(
+            "POST",
+            "/api/v1/query_range",
+            "read",
+            "query=hits&start=1&end=2&step=0.050",
+        ),
     ];
     let bytes_of = |numbers: &[u64]| -> Vec<u8> {
         numbers

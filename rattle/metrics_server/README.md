@@ -35,6 +35,31 @@ A setting that is unknown, repeated, or contradicts another ends the start with 
 
 `SIGTERM` and `SIGINT` close peer connections (including outstanding queries), store everything in blocks, and end with status 0.
 
+## Prometheus reads
+
+Use the server's HTTPS origin as the Prometheus data source in Grafana. Give it a bearer token or client certificate with [`subscribe`](../metrics_server_core/README.md#who-may-do-what). Each route accepts GET with URL parameters or POST with URL-encoded form data. Encode a literal plus as `%2B`.
+
+| Path | Parameters |
+| --- | --- |
+| `/api/v1/query` | `query` and optional `time` (default now) |
+| `/api/v1/query_range` | `query`, `start`, `end`, `step` |
+| `/api/v1/series` | One or more `match[]` selectors |
+| `/api/v1/labels` | Optional `match[]` selectors |
+| `/api/v1/label/<name>/values` | Optional `match[]` selectors. Use `__name__` for metric names |
+
+Times are Unix seconds or RFC 3339 timestamps, rounded to the nearest millisecond. The last step counts when it lands on `end`. A step is in seconds or an integer with `ms`, `s`, `m`, `h`, `d` or `w`. Metadata accepts optional `start` and `end`, defaulting to the raw retention horizon and now. Repeated selectors form a union. Other parameters may appear only once. A positive `limit` asks for a prefix of the result series or strings, with a warning if any were omitted. Zero requests all results within the server limits.
+
+```sh
+curl -G -H "Authorization: Bearer $TOKEN" "$ORIGIN/api/v1/query" \
+  --data-urlencode 'query=sum by (region) (rate(frames[5m]))'
+```
+
+The [PromQL evaluator](../metrics_promql/README.md) reads raw samples in the credential's scope and its descendants. Each exact series carries its scope as `moq_scope`, the label used by [Prometheus ingest](../metrics_prom/README.md#scopes). Matching that label never expands the grant. Series with a conflicting stored label and series with folded labels are excluded with an `overflow_excluded` warning. Check `warnings` on successes, including empty results, for quality flags such as `cardinality_shed`.
+
+Instant selectors look back five minutes. The store keeps counter increases. The evaluator sums them from the beginning of the read, restarting at resets, so a bare counter can differ from the emitter's lifetime total. Window functions read the increases directly so the start of a panel cannot change a counter rate. Histogram samples hold interval observations. Use `rate` or `increase` for panels over a window. A range that needs expired raw history fails with HTTP 422 and `resolution_unavailable`, including when the requested lookback crosses that boundary.
+
+The two readers and their [byte limits](#threads) also cover Prometheus. A request has at most 128 KiB of target and body combined, 16 KiB per expression, 32 metadata selectors, 10,080 steps, 1,024 input series, 65,536 raw evaluation points and 65,536 step/series pairs. Metadata counts distinct series without collecting their samples. It reads chunk headers and checks pages for gaps when neither endpoint is in the requested range. Each query has a shared [matcher and evaluation work limit](../metrics_promql/README.md#bounds). A response has at most 1,024 distinct series or strings and 64 MiB of JSON. Exceeding a server evaluation limit refuses the whole request with HTTP 422, even when the caller supplies a smaller result limit. Errors include `status`, `errorType` and `error`.
+
 ## What it does before it serves anyone
 
 1. It opens the two directories and binds its port.
@@ -61,7 +86,7 @@ A long pause confirmed by both clocks causes a flush before the server advances 
 ## Threads
 
 - Each socket worker owns its listener, `epoll` and TLS sessions. It answers health checks from a snapshot of the last completed store operation. A slow disk read leaves the worker free to serve peers. Check that `now_ms` advances to monitor writer progress. A stuck writer can leave the last status at `ok`.
-- Two readers handle range queries. A reader takes a cut of the ring and lists blocks with the writer, then returns the writer before reading pages and evaluating the query. Expiration protects the hashes on each active listing alongside live stream leases. Other tenants can still reclaim blocks. A successful credentials reload invalidates pending queries authorized under the previous table (retryable HTTP 503, `credentials_changed`). The next request uses the new table.
+- Two readers handle native range queries, PromQL and metadata. A reader takes a cut of the ring and lists blocks with the writer, then returns the writer before reading pages and evaluating the query. Expiration protects the hashes on each active listing alongside live stream leases. Other tenants can still reclaim blocks. A successful credentials reload invalidates pending queries authorized under the previous table (retryable HTTP 503, `credentials_changed`). The next request uses the new table.
 - Upkeep checks the clock ten times a second and flushes when due. A single writer serializes log changes, flushes and block retirement. Threads wait for it outside the mutex.
 - Compaction reads and writes blocks separately. It checks for shutdown between pages. With a trusted clock, it can still expire old blocks when writing a new one fails.
 
@@ -95,6 +120,7 @@ TLS is version 1.3 only. A new certificate needs a restart.
 | No failed allocation aborts. | **Proven** for the functions that [Allows.antt](specs/Allows.antt) gives `fallible_allocations`. A list of system calls doesn't rule it out for the others: they allocate by `try_` calls too, but that is by review. Threads and locks of `std` may abort. |
 | Leveled mutex acquisition has no cycle. | **Proven** with the store at level 1 and credentials, queue and cache at level 0. Condition-variable wakeups and writer handoff are checked by review and tests. |
 | Nothing starts with settings that contradict each other, or without its certificates, credentials or durability. | **Tested** with the program, for each such setting. |
+| A Grafana-style sequence of metadata, instant and range requests observes only the subscriber’s data, including classic and native histogram quantiles. | **Tested** over TLS on the ring and again after restart in [promql.mjs](../../tests/metrics_server/promql.mjs). |
 | A stalled block read leaves other tenants and health checks responsive. Slow peers keep their reservations. | **Tested** with a FIFO, a single socket worker and paused TLS readers. |
 | A peer without a credential gets 401, and one that asks for another tenant, for what its credential isn't for, or with a revoked token or certificate gets 403. | **Tested** over TLS, with tokens and client certificates. |
 | With `require-client-certificate`, no request is read from a peer without a certificate of the authority. | **Tested**, also with one of another authority and with TLS 1.2. |

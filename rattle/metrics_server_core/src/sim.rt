@@ -101,9 +101,14 @@ impl Server {
         let (route, principal) = match route(request, auth, None)? { Ok(found) => found, Err(refused) => return Ok(refused) };
         match route {
             Route::Health => Ok(Response::new(if engine.is_open() { 200 } else { 503 }, health::report(&health::snapshot(engine), "")?)),
+            // The simulator exercises the entire HTTP edge. Evaluation needs native math.
+            Route::Prometheus => match crate::prom::Parameters::parse(request.path, request.body) {
+                Ok(_) => crate::prom::error(501, "native_only"),
+                Err(error) => Response::refused(error, true),
+            },
             Route::Query => {
                 if !engine.is_open() { return Response::error(503, "clock_not_confirmed"); }
-                match answer(engine, objects, request, principal) { Ok(body) => Ok(Response::new(200, body)), Err(error) => Response::refused(error) }
+                match answer(engine, objects, request, principal) { Ok(body) => Ok(Response::new(200, body)), Err(error) => Response::refused(error, false) }
             }
         }
     }

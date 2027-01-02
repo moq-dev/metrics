@@ -3,7 +3,7 @@
 //! A connection has at most one request in memory and one response on its way. While a response waits for its peer nothing
 //! more is read from it. Whoever is too slow is let go.
 
-use metrics_core::Grant;
+use metrics_core::{Grant, PrincipalRole};
 use metrics_query::QueryError;
 use metrics_server_core::auth::AuthTable;
 use metrics_server_core::health;
@@ -53,18 +53,18 @@ impl Shared {
 }
 
 #[derive(Drop)]
-enum Action { Reply(Response), Health, Query(Grant) }
+enum Action { Reply(Response), Health, Query(Grant, PrincipalRole, bool) }
 
-/// Copy only the grant. No reference to a credential escapes the lock.
+/// Copy only the grant and role. No reference to a credential escapes the lock.
 #[total]
 fn authorize(auth: &AuthTable, request: &Request<'_>, certificate: Option<&[u8; 32]>) -> Result<Action, QueryError> {
     let (route, principal) = match http::route(request, auth, certificate)? { Ok(found) => found, Err(response) => return Ok(Action::Reply(response)) };
     match route {
         Route::Health => Ok(Action::Health),
-        Route::Query => Ok(Action::Query(match principal.grant() {
+        Route::Query | Route::Prometheus => Ok(Action::Query(match principal.grant() {
             Grant::Root => Grant::Root,
             Grant::Prefix(scope) => Grant::parse(scope.as_str()).map_err(QueryError::from_core)?,
-        })),
+        }, principal.role(), route == Route::Prometheus)),
     }
 }
 
@@ -262,9 +262,10 @@ fn respond(shared: &Shared, peer: Peer, request: &Request<'_>, certificate: Opti
             let body = health::report(&last, error.as_str()).map_err(|_| NO_MEMORY)?;
             Response::new(if last.open { 200 } else { 503 }, body)
         }
-        Action::Query(grant) => {
-            if shared.pool.submit(peer, revision, grant, request.body)? { return Ok(None); }
-            Response::error(503, "query_busy").map_err(|_| NO_MEMORY)?
+        Action::Query(grant, role, prom) => {
+            let target = if prom { request.path } else { "" };
+            if shared.pool.submit(peer, revision, grant, role, target, request.body)? { return Ok(None); }
+            http::failure(prom, 503, "query_busy").map_err(|_| NO_MEMORY)?
         }
     };
     Ok(Some(response))

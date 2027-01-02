@@ -4,11 +4,12 @@
 
 ## Requests
 
-HTTP/1.1, with JSON both ways. Errors are `{"error": "<code>"}`.
+HTTP/1.1. The native query API uses JSON both ways. Its errors are `{"error": "<code>"}`.
 
 | Route | Needs | |
 | --- | --- | --- |
 | `POST /v1/query` | `subscribe` | A question about a range |
+| `GET` or `POST` on [Prometheus read endpoints](../metrics_server/README.md#prometheus-reads) | `subscribe` | URL or form parameters, Prometheus JSON responses |
 | `GET /health` | role `system` | The state of the server and its counts |
 | `POST /api/v1/write`, `/api/v1/import/prometheus`, `/v1/metrics` | `push` | Nothing is here yet, so the answer is 501 |
 
@@ -108,6 +109,8 @@ Every 10 seconds the numbers of `/health` go into the same store as `server.*` a
 | Numbers come back from JSON as the same floats. | **Tested** with random bits. |
 | Rust and wasm32 decide and answer the same. | **Tested** in [Node.js](../../tests/metrics_server_core.mjs), which repeats whole conversations and hostile input. |
 <!-- /proven -->
+
+The simulator checks Prometheus authorization and parameters, then returns 501 for a valid request. Only the native server links the PromQL evaluator.
 
 The proof ends at MIR. `mir2rs`, `snek js` and `rustc` are tested, not proven.
 

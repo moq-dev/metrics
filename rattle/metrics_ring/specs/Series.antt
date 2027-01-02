@@ -4,18 +4,23 @@ from RattleGenerated.Prelude use
 from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, set
 from std.Bool use ◌&&◌
-from Prim.Native.Nat use suc
+from Prim.Native.Nat use suc, ◌%◌
 from Rattle.metrics_sketch.specs.Buckets use Sums
 from Rattle.metrics_sketch.types use exp-ExpHistogram
+from Rattle.metrics_ring.specs.Chunks use chunk_count, MAX_CHUNKED_CAP
 from Rattle.metrics_ring.specs.Parts use RingParts
 from Rattle.metrics_ring.specs.Ring use popped_last, pushed_first, rehoused, written
+pub from Rattle.metrics_ring.specs.Kinds use histogrammed
+from Rattle.metrics_ring.specs.Points use
+    can_push_first, extra_count, PointsModel, reextras, restarts, revalued, rle_count, small_len, small_matches, table_len, table_matches, takes_small, takes_table,
+    popped_last as points_popped_last, pushed_first as points_pushed_first, rehoused as points_rehoused
 use Rattle.metrics_ring.types as types
-from Rattle.metrics_ring.types use series-HistSide, series-Point, series-PointValue, series-SeriesId, series-Series, series-State, series-Store, series-StreamKind, tables-Change, limits-Budget, journal-Op, journal-Journal
+from Rattle.metrics_ring.types use series-Growth, series-HistSide, series-Point, series-PointValue, series-Room, series-SeriesId, series-Series, series-State, series-Store, series-StreamKind, tables-Change, limits-Budget, journal-Op, journal-Journal
 use Rattle.metrics_wire.types as wire
 pub from Rattle.metrics_wire.specs use buckets_of, buckets_point, counted, counted_point, whole
 
 abbrev pub Series : Type 0
-Series = series-Series RingParts
+Series = series-Series RingParts PointsModel
 
 abbrev pub Buckets : Type 0
 Buckets = exp-ExpHistogram
@@ -69,14 +74,9 @@ Fits limit old new = (new.points.capacity ≤ max limit (old.points.capacity)) �
 
 -- ---- What a series keeps: its points, their buckets and its last snapshot
 
-abbrev pub histogrammed : series-StreamKind → Bool
-histogrammed types.series-StreamKind.DeltaHistogram = true
-histogrammed types.series-StreamKind.CumulativeHistogram = true
-histogrammed _ = false
-
 -- A series of histograms has a side box with a place for the buckets of each point, and any other has none.
-abbrev pub Paired : series-StreamKind → RingParts series-Point → List (series-HistSide RingParts) → Type 0
-Paired kind points hist = (0 < points.capacity)
+abbrev pub Paired : series-StreamKind → PointsModel → List (series-HistSide RingParts) → Type 0
+Paired kind points hist = (0 < points.capacity) × (points.kind ≡ kind)
     × cond (histogrammed kind)
         ((side : series-HistSide RingParts) × (hist ≡ side ∷ []) × (side.ring.capacity ≡ points.capacity) × (length side.ring.items ≡ length points.items))
         (hist ≡ [])
@@ -84,28 +84,73 @@ Paired kind points hist = (0 < points.capacity)
 abbrev pub SameStock : Series → Series → Type 0
 SameStock old new = (new.hist ≡ old.hist) × (new.points ≡ old.points)
 
-abbrev pub revalued : ℕ → series-PointValue → RingParts series-Point → RingParts series-Point
-revalued index value ring = elim (get_elem? ring.items index) [ Some point ↦ written index (record point { value = value }) ring | None ↦ ring ]
+-- What a ring of buckets has to be for each way to grow or to go back, if there is one.
+abbrev pub OneChunk : ℕ → List (series-HistSide RingParts) → Type 0
+OneChunk count [] = ⊤
+OneChunk count (side ∷ _) = (0 < count) × (count ≤ 64) × (0 < side.ring.capacity) × (side.ring.capacity ≤ 64)
 
--- Whether these are rings that a series of this kind had before larger ones.
-abbrev pub is_smaller : series-StreamKind → ℕ → ℕ → ℕ → Bool
-is_smaller kind capacity points histograms = leb points capacity && ltb 0 points && eqb histograms (cond (histogrammed kind) points 0)
+abbrev pub OneMoreChunk : ℕ → ℕ → ℕ → List (series-HistSide RingParts) → Type 0
+OneMoreChunk capacity chunk table [] = ⊤
+OneMoreChunk capacity chunk table (side ∷ _) = (chunk ≡ 64) × (64 ≤ side.ring.capacity) × (side.ring.capacity % 64 ≡ 0) × (side.ring.capacity < capacity)
+    × (capacity ≤ side.ring.capacity + 64) × (capacity ≤ MAX_CHUNKED_CAP) × (table ≡ chunk_count side.ring.capacity + 1)
+
+abbrev pub OneLessChunk : ℕ → ℕ → List (series-HistSide RingParts) → Type 0
+OneLessChunk capacity table [] = ⊤
+OneLessChunk capacity table (side ∷ _) = (64 ≤ capacity) × (capacity < side.ring.capacity) × (length side.ring.items ≤ capacity)
+    × (chunk_count capacity + 1 ≡ chunk_count side.ring.capacity) × (table ≡ chunk_count capacity)
 
 abbrev pub flat : Option (Option Buckets) → Option Buckets
 flat None = None
 flat (Some found) = found
 
+-- Buffers that are larger than what the series has, and of its kind.
+abbrev pub Larger : series-Room → Series → Type 0
+Larger (types.series-Room.Small points histograms) series = (small_matches series.points.kind points ≡ true) × (series.points.capacity < small_len points)
+    × (small_len points ≤ 64) × (length histograms ≡ cond (histogrammed series.kind) (small_len points) 0)
+Larger (types.series-Room.Chunk capacity chunk table places rows) series = (small_matches series.points.kind chunk ≡ true) × (small_len chunk ≡ 64)
+    × (table_matches series.points.kind table ≡ true) × (table_len table ≡ chunk_count series.points.capacity + 1)
+    × (64 ≤ series.points.capacity) × (series.points.capacity % 64 ≡ 0) × (series.points.capacity < capacity) × (capacity ≤ series.points.capacity + 64)
+    × (capacity ≤ MAX_CHUNKED_CAP) × (length places ≡ cond (histogrammed series.kind) 64 0)
+    × (length rows ≡ cond (histogrammed series.kind) (chunk_count series.points.capacity + 1) 0)
+Larger (types.series-Room.Starts starts) series = series.points.starts_cap ≤ length starts
+Larger (types.series-Room.Extras extras) series = series.points.extras_cap ≤ length extras
+
+-- How many points fit with these buffers.
+abbrev pub roomy : series-Room → Series → ℕ
+roomy (types.series-Room.Small points _) _ = small_len points
+roomy (types.series-Room.Chunk capacity _ _ _ _) _ = capacity
+roomy _ series = series.points.capacity
+
+abbrev pub enlarged : series-Room → Series → Series
+enlarged (types.series-Room.Small points histograms) series = record series
+    { points = points_rehoused (small_len points) series.points; hist = map_ring (rehoused (length histograms)) series.hist }
+enlarged (types.series-Room.Chunk capacity _ _ _ _) series = record series { points = points_rehoused capacity series.points; hist = map_ring (rehoused capacity) series.hist }
+enlarged (types.series-Room.Starts starts) series = record series { points = restarts (length starts) series.points }
+enlarged (types.series-Room.Extras extras) series = record series { points = reextras (length extras) series.points }
+
+-- A series with the rings that it had before it grew, if those are of a series like this.
+abbrev pub ungrown : series-Growth → Series → Series
+ungrown (types.series-Growth.Small points histograms) series =
+    cond (takes_small points series.points && eqb (length histograms) (cond (histogrammed series.kind) (small_len points) 0))
+        (record series { points = points_rehoused (small_len points) series.points; hist = map_ring (rehoused (length histograms)) series.hist }) series
+ungrown (types.series-Growth.Chunk capacity table rows) series =
+    cond (takes_table capacity table series.points && eqb (length rows) (cond (histogrammed series.kind) (chunk_count capacity) 0))
+        (record series { points = points_rehoused capacity series.points; hist = map_ring (rehoused capacity) series.hist }) series
+ungrown (types.series-Growth.Starts starts) series =
+    cond (leb (rle_count series.points.kind series.points.items) (length starts)) (record series { points = restarts (length starts) series.points }) series
+ungrown (types.series-Growth.Extras extras) series =
+    cond (leb (extra_count series.points.kind series.points.items) (length extras)) (record series { points = reextras (length extras) series.points }) series
+
 -- A series after one change of the journal is taken back.
 abbrev pub undone : journal-Op → Series → Series
 undone (types.journal-Op.State _ state) series = record series { state = state }
 undone (types.journal-Op.Snapshot _ before) series = record series { hist = with_last before series.hist }
-undone (types.journal-Op.Pushed _ _) series = record series { points = popped_last series.points; hist = map_ring popped_last series.hist }
-undone (types.journal-Op.Popped _ point histogram) series = record series
-    { points = pushed_first point series.points; hist = map_ring (pushed_first (flat histogram)) series.hist }
+undone (types.journal-Op.Pushed _ _) series = record series { points = points_popped_last series.points; hist = map_ring popped_last series.hist }
+undone (types.journal-Op.Popped _ point histogram) series = cond (can_push_first point series.points)
+    (record series { points = points_pushed_first point series.points; hist = map_ring (pushed_first (flat histogram)) series.hist }) series
 undone (types.journal-Op.Joined _ index value buckets _) series = record series
     { points = revalued index value series.points; hist = elim buckets [ Some some ↦ map_ring (written index (Some some)) series.hist | None ↦ series.hist ] }
-undone (types.journal-Op.Grown _ points histograms _) series = cond (is_smaller series.kind series.points.capacity (length points) (length histograms))
-    (record series { points = rehoused (length points) series.points; hist = map_ring (rehoused (length histograms)) series.hist }) series
+undone (types.journal-Op.Grown _ growth _) series = ungrown growth series
 undone _ series = series
 
 -- The same for all of these changes, from the newest on.
@@ -119,7 +164,7 @@ Moving id (types.journal-Op.Snapshot at _) = at ≡ id
 Moving id (types.journal-Op.Pushed at _) = at ≡ id
 Moving id (types.journal-Op.Popped at _ _) = at ≡ id
 Moving id (types.journal-Op.Joined at _ _ _ _) = at ≡ id
-Moving id (types.journal-Op.Grown at _ _ _) = at ≡ id
+Moving id (types.journal-Op.Grown at _ _) = at ≡ id
 Moving id _ = ⊥
 
 abbrev pub AllMoving : series-SeriesId → List journal-Op → Type 0

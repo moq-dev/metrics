@@ -1,19 +1,30 @@
 -- That each change of the points of a series is taken back exactly.
 from RattleGenerated.Prelude use ThisTarget
 mod Steps ⦃this_target : ThisTarget⦄ where
-from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, inl, inr, leb, length, refl, true, ℕ, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌, ◌⊎◌
-from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, false, inl, inr, leb, length, max, refl, true, ℕ, ◌+◌, ◌++◌, ◌<◌, ◌≡◌, ◌≤◌, ◌∷◌, ◌⊎◌
+from Prim.Native.Nat use suc, zero, ◌%◌
+from native.Bool use eqb
+from std.Bool use ◌&&◌
 from native.List use get_elem?, set
 from Rattle.metrics_ring.crate.proofs.Circle use take_short
 from Rattle.metrics_ring.crate.proofs.Window use newest_off_more
 from Rattle.metrics_ring.specs.Parts use RingParts
 from Rattle.metrics_ring.specs.Ring use newest_off, oldest, oldest_off, popped, popped_last, pushed, pushed_first, rehoused, written
-from Rattle.metrics_ring.specs.Series use Adds, bag, held, instead, Joins, map_ring, Merges, ring_of, ring_of_vec, SameBuckets, Buckets, flat, histogrammed, is_smaller, Paired, revalued, SameStock, Series, undone, Values
+from Rattle.metrics_ring.specs.Chunks use chunk_count, MAX_CHUNKED_CAP
+from Rattle.metrics_ring.specs.Points use
+    can_push, can_push_first, eq_bool, extra_count, fits_compact, PointsModel, reextras, restarts, revalued, rle_count, small_len, small_matches, table_len, table_matches, takes_small, takes_table,
+    popped as points_popped, popped_last as points_popped_last, pushed as points_pushed, pushed_first as points_pushed_first, rehoused as points_rehoused
+from Rattle.metrics_ring.specs.Series use
+    Adds, bag, enlarged, held, instead, Joins, Larger, map_ring, Merges, ring_of, ring_of_vec, roomy, SameBuckets, Buckets, flat, histogrammed, Paired, SameStock, Series, undone, ungrown, Values
 use Rattle.metrics_ring.types as types
-from Rattle.metrics_ring.types use delta-IngestDelta, series-HistSide, series-Point, series-PointValue, series-SeriesId, series-StreamKind
+from Rattle.metrics_ring.types use delta-IngestDelta, points-ChunkTable, points-Extra, points-SmallPoints, points-StartRun, series-Growth, series-HistSide, series-Point, series-PointValue, series-Room, series-SeriesId, series-StreamKind
 from Rattle.metrics_sketch.specs.Buckets use count_at, Sums
 from Rattle.metrics_ring.crate.proofs.Moves use append_nil, sheds_same
 from std.Path use ap, subst, sym, ◌∙◌
+
+cond_true : {A : Type 0} (b : Bool) (x y : A) → b ≡ true → cond b x y ≡ x
+cond_true true _ _ _ = refl
+cond_true false _ _ bad = absurd (grind (bad))
 
 no_items : {T : Type 0} (items : List T) → length items ≡ 0 → items ≡ []
 no_items [] _ = refl
@@ -60,19 +71,92 @@ set_back [] i it other bad = absurd (grind (bad))
 set_back (first ∷ rest) zero it other is = grind (is)
 set_back (first ∷ rest) (suc i) it other is = grind (set_back rest i it other (grind (is)))
 
-pub unrevalued : (index : ℕ) (before after : series-PointValue) (ring : RingParts series-Point) (point : series-Point) → get_elem? ring.items index ≡ Some point → point.value ≡ before
-    → revalued index before (revalued index after ring) ≡ ring
-unrevalued index before after ring point here is =
-    grind (here, is, at_set ring.items index point (record point { value = after }) here, set_back ring.items index point (record point { value = after }) here)
+set_same : {T : Type 0} (items : List T) (i : ℕ) (it : T) → get_elem? items i ≡ Some it → set items i it ≡ items
+set_same [] i it bad = absurd (grind (bad))
+set_same (first ∷ rest) zero it is = grind (is)
+set_same (first ∷ rest) (suc i) it is = grind (set_same rest i it (grind (is)))
 
-pub revalued_same : (index : ℕ) (value : series-PointValue) (ring : RingParts series-Point) (point : series-Point) → get_elem? ring.items index ≡ Some point → point.value ≡ value
-    → revalued index value ring ≡ ring
-revalued_same index value ring point here is = grind (here, is, set_same ring.items index point here)
+-- What a valid ring of points says of its numbers.
+abbrev pub Roomed : PointsModel → Type 0
+Roomed ring = (length ring.items ≤ ring.capacity) × (ring.capacity ≤ MAX_CHUNKED_CAP) × (rle_count ring.kind ring.items ≤ ring.starts_cap)
+    × (extra_count ring.kind ring.items ≤ ring.extras_cap)
+
+pub points_emptied : (ring : PointsModel) → oldest ring.items ≡ None → points_popped ring ≡ ring
+points_emptied ring is = go ring.items refl is
   where
-    set_same : {T : Type 0} (items : List T) (i : ℕ) (it : T) → get_elem? items i ≡ Some it → set items i it ≡ items
-    set_same [] i it bad = absurd (grind (bad))
-    set_same (first ∷ rest) zero it is = grind (is)
-    set_same (first ∷ rest) (suc i) it is = grind (set_same rest i it (grind (is)))
+    go : (items : List series-Point) → ring.items ≡ items → oldest items ≡ None → points_popped ring ≡ ring
+    go [] has _ = grind (has)
+    go (_ ∷ _) _ bad = absurd (grind (bad))
+
+pub points_lead : (ring : PointsModel) (it : series-Point) → Roomed ring → oldest ring.items ≡ Some it
+    → (can_push_first it (points_popped ring) ≡ true) × (it ∷ oldest_off ring.items ≡ ring.items)
+points_lead ring it (fits, _, runs, extras) is =
+    let whole = all ring.items is in
+    let short : length (oldest_off ring.items) < ring.capacity = omega (fits, ap length whole) in
+    (grind (short, ap (rle_count ring.kind) whole, ap (extra_count ring.kind) whole, runs, extras), whole)
+  where
+    all : (items : List series-Point) → oldest items ≡ Some it → it ∷ oldest_off items ≡ items
+    all [] bad = absurd (grind (bad))
+    all (first ∷ rest) is = grind only is
+
+pub points_unpopped : (ring : PointsModel) (it : series-Point) → Roomed ring → oldest ring.items ≡ Some it → points_pushed_first it (points_popped ring) ≡ ring
+points_unpopped ring it roomed is =
+    let (can, whole) = points_lead ring it roomed is in
+    cond_true (can_push_first it (points_popped ring)) (record (points_popped ring) { items = it ∷ oldest_off ring.items }) (points_popped ring) can
+      ∙ ap (λ l. record ring { items = l }) whole
+
+pub points_unpushed : (ring : PointsModel) (it : series-Point) → can_push it ring ≡ true → points_popped_last (points_pushed it ring) ≡ ring
+points_unpushed ring it can = rw (can) (ap (λ l. record ring { items = l }) (newest_off_more ring.items it))
+
+pub points_kept : (ring : PointsModel) (more : ℕ) → length ring.items ≤ more → points_rehoused more ring ≡ record ring { capacity = more }
+points_kept ring more fits = ap (λ l. record ring { capacity = more; items = l }) (take_short more ring.items fits)
+
+pub points_unhoused : (ring : PointsModel) (more : ℕ) → length ring.items ≤ ring.capacity → ring.capacity ≤ more → points_rehoused ring.capacity (points_rehoused more ring) ≡ ring
+points_unhoused ring more fits grows =
+    ap (points_rehoused ring.capacity) (points_kept ring more (omega (fits, grows))) ∙ ap (λ l. record ring { items = l }) (take_short ring.capacity ring.items fits)
+
+-- Changing a value twice: both changes are made, or neither is.
+pub unrevalued : (index : ℕ) (before after : series-PointValue) (ring : PointsModel) (point : series-Point) → get_elem? ring.items index ≡ Some point → point.value ≡ before
+    → revalued index before (revalued index after ring) ≡ ring
+unrevalued index before after ring point here is = go (eq_bool (fits_compact ring.kind point) (fits_compact ring.kind other)) refl
+  where
+    other : series-Point
+    other = record point { value = after }
+    same : record point { value = before } ≡ point
+    same = ap (λ v. record point { value = v }) (sym is)
+    flipped : (a b : Bool) → eq_bool a b ≡ true → eq_bool b a ≡ true
+    flipped true true _ = refl
+    flipped false false _ = refl
+    flipped true false bad = absurd (grind (bad))
+    flipped false true bad = absurd (grind (bad))
+    go : (agree : Bool) → eq_bool (fits_compact ring.kind point) (fits_compact ring.kind other) ≡ agree → revalued index before (revalued index after ring) ≡ ring
+    go true agree =
+        let back : eq_bool (fits_compact ring.kind other) (fits_compact ring.kind (record point { value = before })) ≡ true =
+            ap (λ p. eq_bool (fits_compact ring.kind other) (fits_compact ring.kind p)) same ∙ flipped (fits_compact ring.kind point) (fits_compact ring.kind other) agree in
+        rw (here, agree, at_set ring.items index point other here, back)
+            (ap (λ l. record ring { items = l }) (ap (set (set ring.items index other) index) same ∙ set_back ring.items index point other here))
+    go false apart = rw (here, apart, here) (unchanged index before ring point here is)
+      where
+        unchanged : (index : ℕ) (value : series-PointValue) (ring : PointsModel) (point : series-Point) → get_elem? ring.items index ≡ Some point → point.value ≡ value
+            → cond (eq_bool (fits_compact ring.kind point) (fits_compact ring.kind (record point { value = value })))
+                (record ring { items = set ring.items index (record point { value = value }) }) ring ≡ ring
+        unchanged index value ring point here is =
+            subst (λ v. cond (eq_bool (fits_compact ring.kind point) (fits_compact ring.kind (record point { value = v })))
+                (record ring { items = set ring.items index (record point { value = v }) }) ring ≡ ring) is
+                (one (eq_bool (fits_compact ring.kind point) (fits_compact ring.kind point)))
+          where
+            one : (b : Bool) → cond b (record ring { items = set ring.items index point }) ring ≡ ring
+            one true = ap (λ l. record ring { items = l }) (set_same ring.items index point here)
+            one false = refl
+
+pub revalued_same : (index : ℕ) (value : series-PointValue) (ring : PointsModel) (point : series-Point) → get_elem? ring.items index ≡ Some point → point.value ≡ value
+    → revalued index value ring ≡ ring
+revalued_same index value ring point here is =
+    subst (λ v. revalued index v ring ≡ ring) is (rw (here) (one (eq_bool (fits_compact ring.kind point) (fits_compact ring.kind point))))
+  where
+    one : (b : Bool) → cond b (record ring { items = set ring.items index point }) ring ≡ ring
+    one true = ap (λ l. record ring { items = l }) (set_same ring.items index point here)
+    one false = refl
 
 pub unwritten : {T : Type 0} (index : ℕ) (it other : T) (ring : RingParts T) → get_elem? ring.items index ≡ Some it → written index it (written index other ring) ≡ ring
 unwritten index it other ring here = grind (set_back ring.items index it other here)
@@ -84,20 +168,23 @@ paired_fits series paired fits = go (histogrammed series.kind) refl
   where
     go : (on : Bool) → histogrammed series.kind ≡ on → length (ring_of series).items ≤ (ring_of series).capacity
     go true on =
-        let (side, has, cap, long) = rw (on) at paired.1 in
+        let (side, has, cap, long) = rw (on) at paired.2 in
         rw (ap ring_of_vec has) (omega (fits, cap, long))
     go false off =
-        let none : series.hist ≡ [] = rw (off) at paired.1 in
+        let none : series.hist ≡ [] = rw (off) at paired.2 in
         rw (ap ring_of_vec none) omega
 
 pub pop_back : (id : series-SeriesId) (old done : Series) (point : series-Point) (histogram : Option (Option Buckets)) → Paired old.kind old.points old.hist
-    → length old.points.items ≤ old.points.capacity → length (ring_of old).items ≤ (ring_of old).capacity
+    → Roomed old.points → length (ring_of old).items ≤ (ring_of old).capacity
     → oldest old.points.items ≡ Some point → histogram ≡ oldest (ring_of old).items
-    → done ≡ record old { points = popped old.points; hist = map_ring popped old.hist; heap_bytes = done.heap_bytes }
+    → done ≡ record old { points = points_popped old.points; hist = map_ring popped old.hist; heap_bytes = done.heap_bytes }
     → SameStock old (undone (types.journal-Op.Popped id point histogram) done)
 pop_back id old done point histogram paired fits fits-2 first first-2 is =
+    let can : can_push_first point done.points ≡ true = ap (λ (series : Series). can_push_first point series.points) is ∙ (points_lead old.points point fits first).0 in
+    subst (SameStock old) (sym (cond_true (can_push_first point done.points)
+            (record done { points = points_pushed_first point done.points; hist = map_ring (pushed_first (flat histogram)) done.hist }) done can))
     ( go (histogrammed old.kind) refl
-    , ap (λ (series : Series). pushed_first point series.points) is ∙ unpopped old.points point fits first )
+    , ap (λ (series : Series). points_pushed_first point series.points) is ∙ points_unpopped old.points point fits first )
   where
     some_first : {T : Type 0} (items : List T) → 0 < length items → (it : T) × (oldest items ≡ Some it)
     some_first [] bad = absurd (omega (bad))
@@ -108,9 +195,9 @@ pop_back id old done point histogram paired fits fits-2 first first-2 is =
         none : (items : List series-Point) → oldest items ≡ Some point → 0 < length items
         none [] bad = absurd (grind (bad))
         none (_ ∷ _) _ = omega
-    go : (is-2 : Bool) → histogrammed old.kind ≡ is-2 → (undone (types.journal-Op.Popped id point histogram) done).hist ≡ old.hist
+    go : (is-2 : Bool) → histogrammed old.kind ≡ is-2 → map_ring (pushed_first (flat histogram)) done.hist ≡ old.hist
     go true this-is =
-        let (side, has, _, long) = rw (this-is) at paired.1 in
+        let (side, has, _, long) = rw (this-is) at paired.2 in
         let (it, here) = some_first side.ring.items (omega (one_more, long)) in
         let fit-side : length side.ring.items ≤ side.ring.capacity = rw (has) at fits-2 in
         let first-side : histogram ≡ oldest side.ring.items = first-2 ∙ ap (λ h. oldest (ring_of_vec h).items) has in
@@ -119,55 +206,208 @@ pop_back id old done point histogram paired fits fits-2 first first-2 is =
           ∙ ap (λ r. record side { ring = r } ∷ []) (ap (λ it. pushed_first (flat it) (popped side.ring)) (first-side ∙ here) ∙ unpopped side.ring it fit-side here)
           ∙ sym has
     go false is-off =
-        let none : old.hist ≡ [] = rw (is-off) at paired.1 in
+        let none : old.hist ≡ [] = rw (is-off) at paired.2 in
         ap (λ (series : Series). map_ring (pushed_first (flat histogram)) series.hist) is
           ∙ ap (λ h. map_ring (pushed_first (flat histogram)) (map_ring popped h)) none
           ∙ sym none
 
+pub can_push_room : (point : series-Point) (ring : PointsModel) → can_push point ring ≡ true → length ring.items < ring.capacity
+can_push_room point ring can = grind only (can)
+
 pub push_back : (id : series-SeriesId) (delta : delta-IngestDelta) (old done : Series) (point : series-Point) (buckets : Option Buckets) → Paired old.kind old.points old.hist
-    → length old.points.items < old.points.capacity
-    → done ≡ record old { points = pushed point old.points; hist = map_ring (pushed buckets) old.hist; heap_bytes = done.heap_bytes }
+    → can_push point old.points ≡ true
+    → done ≡ record old { points = points_pushed point old.points; hist = map_ring (pushed buckets) old.hist; heap_bytes = done.heap_bytes }
     → SameStock old (undone (types.journal-Op.Pushed id delta) done)
-push_back id delta old done point buckets paired room is =
+push_back id delta old done point buckets paired can is =
     ( ap (λ (series : Series). map_ring popped_last series.hist) is ∙ go (histogrammed old.kind) refl
-    , ap (λ (series : Series). popped_last series.points) is ∙ unpushed old.points point room )
+    , ap (λ (series : Series). points_popped_last series.points) is ∙ points_unpushed old.points point can )
   where
+    room : length old.points.items < old.points.capacity
+    room = can_push_room point old.points can
     go : (is-2 : Bool) → histogrammed old.kind ≡ is-2 → map_ring popped_last (map_ring (pushed buckets) old.hist) ≡ old.hist
     go true this-is =
-        let (side, has, cap, long) = rw (this-is) at paired.1 in
+        let (side, has, cap, long) = rw (this-is) at paired.2 in
         ap (λ h. map_ring popped_last (map_ring (pushed buckets) h)) has
           ∙ ap (λ r. record side { ring = r } ∷ []) (unpushed side.ring buckets (omega (room, cap, long)))
           ∙ sym has
     go false is-off =
-        let none : old.hist ≡ [] = rw (is-off) at paired.1 in
+        let none : old.hist ≡ [] = rw (is-off) at paired.2 in
         ap (λ h. map_ring popped_last (map_ring (pushed buckets) h)) none ∙ sym none
 
-pub grow_back : (id : series-SeriesId) (points : List (Option series-Point)) (histograms : List (Option (Option Buckets))) (bytes more more-2 : ℕ) (old done : Series)
-    → Paired old.kind old.points old.hist → length old.points.items ≤ old.points.capacity → length (ring_of old).items ≤ (ring_of old).capacity
-    → old.points.capacity ≤ more → more-2 ≡ cond (histogrammed old.kind) more 0
-    → length points ≡ old.points.capacity → length histograms ≡ (ring_of old).capacity
-    → done ≡ record old { points = rehoused more old.points; hist = map_ring (rehoused more-2) old.hist; ring_bytes = done.ring_bytes }
-    → SameStock old (undone (types.journal-Op.Grown id points histograms bytes) done)
-grow_back id points histograms bytes more more-2 old done paired fits fits-2 grows same large large-2 is =
-    let one = unhoused old.points more fits grows in
-    let two : map_ring (rehoused (length histograms)) (map_ring (rehoused more-2) old.hist) ≡ old.hist = go (histogrammed old.kind) refl in
-    let cap_h : (ring_of old).capacity ≡ cond (histogrammed old.kind) old.points.capacity 0 = elim (histogrammed old.kind) as (λ b. histogrammed old.kind ≡ b → (ring_of old).capacity ≡ cond b old.points.capacity 0)
-        [ true ↦ λ on. let (side, has, cap, _) = rw (on) at paired.1 in ap (λ h. (ring_of_vec h).capacity) has ∙ cap
-        | false ↦ λ off. let none : old.hist ≡ [] = rw (off) at paired.1 in ap (λ h. (ring_of_vec h).capacity) none ] refl in
-    let smaller : is_smaller done.kind done.points.capacity (length points) (length histograms) ≡ true = grind (is, large, large-2, grows, paired.0, cap_h) in
-    grind (is, smaller, one, two, large, large-2)
+pub hist_capacity_of : (kind : series-StreamKind) (points : PointsModel) (hist : List (series-HistSide RingParts)) → Paired kind points hist
+    → (ring_of_vec hist).capacity ≡ cond (histogrammed kind) points.capacity 0
+hist_capacity_of kind points hist paired = go (histogrammed kind) refl
   where
-    go : (is-2 : Bool) → histogrammed old.kind ≡ is-2 → map_ring (rehoused (length histograms)) (map_ring (rehoused more-2) old.hist) ≡ old.hist
+    go : (b : Bool) → histogrammed kind ≡ b → (ring_of_vec hist).capacity ≡ cond b points.capacity 0
+    go true on = let (side, has, cap, _) = rw (on) at paired.2 in ap (λ h. (ring_of_vec h).capacity) has ∙ cap
+    go false off = let none : hist ≡ [] = rw (off) at paired.2 in ap (λ h. (ring_of_vec h).capacity) none
+
+hist_capacity : (series : Series) → Paired series.kind series.points series.hist → (ring_of series).capacity ≡ cond (histogrammed series.kind) series.points.capacity 0
+hist_capacity series paired = hist_capacity_of series.kind series.points series.hist paired
+
+-- Buckets go back to the smaller ring that they came from.
+hist_unhoused : (series : Series) (more back : ℕ) → Paired series.kind series.points series.hist → length (ring_of series).items ≤ (ring_of series).capacity
+    → (histogrammed series.kind ≡ true → series.points.capacity ≤ more) → (histogrammed series.kind ≡ true → back ≡ series.points.capacity)
+    → map_ring (rehoused back) (map_ring (rehoused more) series.hist) ≡ series.hist
+hist_unhoused series more back paired fits grows same = go (histogrammed series.kind) refl
+  where
+    go : (is : Bool) → histogrammed series.kind ≡ is → map_ring (rehoused back) (map_ring (rehoused more) series.hist) ≡ series.hist
     go true on =
-        let (side, has, cap, _) = rw (on) at paired.1 in
-        let fit-side : length side.ring.items ≤ side.ring.capacity = rw (has) at fits-2 in
-        let len-h : length histograms ≡ side.ring.capacity = large-2 ∙ ap (λ h. (ring_of_vec h).capacity) has in
-        ap (λ h. map_ring (rehoused (length histograms)) (map_ring (rehoused more-2) h)) has
-          ∙ ap (λ r. record side { ring = r } ∷ []) (ap (λ n. rehoused n (rehoused more-2 side.ring)) len-h ∙ unhoused side.ring more-2 fit-side (omega (cap, same, grows, ap (λ b. cond b more 0) on)))
+        let (side, has, cap, _) = rw (on) at paired.2 in
+        let fit-side : length side.ring.items ≤ side.ring.capacity = rw (has) at fits in
+        ap (λ h. map_ring (rehoused back) (map_ring (rehoused more) h)) has
+          ∙ ap (λ r. record side { ring = r } ∷ []) (ap (λ n. rehoused n (rehoused more side.ring)) (same on ∙ sym cap) ∙ unhoused side.ring more fit-side (omega (cap, grows on)))
           ∙ sym has
     go false off =
-        let none : old.hist ≡ [] = rw (off) at paired.1 in
-        ap (λ h. map_ring (rehoused (length histograms)) (map_ring (rehoused more-2) h)) none ∙ sym none
+        let none : series.hist ≡ [] = rw (off) at paired.2 in
+        ap (λ h. map_ring (rehoused back) (map_ring (rehoused more) h)) none ∙ sym none
+
+both_true : (a b : Bool) → a ≡ true → b ≡ true → (a && b) ≡ true
+both_true true true _ _ = refl
+both_true true false _ bad = absurd (grind (bad))
+both_true false _ bad _ = absurd (grind (bad))
+
+pub small_back : (old : Series) (points : points-SmallPoints) (histograms : List (Option Buckets)) (was : points-SmallPoints) (were : List (Option Buckets))
+    → Paired old.kind old.points old.hist → Roomed old.points → length (ring_of old).items ≤ (ring_of old).capacity
+    → Larger (types.series-Room.Small points histograms) old
+    → small_len was ≡ old.points.capacity → small_matches old.points.kind was ≡ true → length were ≡ (ring_of old).capacity
+    → SameStock old (ungrown (types.series-Growth.Small was were) (enlarged (types.series-Room.Small points histograms) old))
+small_back old points histograms was were paired roomed fits (kinds, grows, most, places) len like lens =
+    let more = small_len points in
+    let kept : points_rehoused more old.points ≡ record old.points { capacity = more } = points_kept old.points more (omega (roomed.0, grows)) in
+    let takes : takes_small was (points_rehoused more old.points) ≡ true = subst (λ (ring : PointsModel). takes_small was ring ≡ true) (sym kept) (grind (like, len, paired.0, grows, most, roomed.0)) in
+    let counts : eqb (length were) (cond (histogrammed old.kind) (small_len was) 0) ≡ true = grind (lens, len, hist_capacity old paired) in
+    let now = enlarged (types.series-Room.Small points histograms) old in
+    subst (SameStock old) (sym (cond_true (takes_small was now.points && eqb (length were) (cond (histogrammed old.kind) (small_len was) 0))
+            (record now { points = points_rehoused (small_len was) now.points; hist = map_ring (rehoused (length were)) now.hist }) now (both_true _ _ takes counts)))
+        ( hist_unhoused old (length histograms) (length were) paired fits (λ on. omega (places ∙ ap (λ b. cond b more 0) on, grows))
+            (λ on. lens ∙ hist_capacity old paired ∙ ap (λ b. cond b old.points.capacity 0) on)
+        , ap (λ n. points_rehoused n (points_rehoused more old.points)) len ∙ points_unhoused old.points more roomed.0 (omega grows) )
+
+pub chunk_back : (old : Series) (capacity : ℕ) (chunk : points-SmallPoints) (table : points-ChunkTable) (places : List (Option Buckets)) (rows : List (List (Option Buckets)))
+    (was : points-ChunkTable) (were : List (List (Option Buckets)))
+    → Paired old.kind old.points old.hist → Roomed old.points → length (ring_of old).items ≤ (ring_of old).capacity
+    → Larger (types.series-Room.Chunk capacity chunk table places rows) old
+    → table_len was ≡ chunk_count old.points.capacity → table_matches old.points.kind was ≡ true → length were ≡ chunk_count (ring_of old).capacity
+    → SameStock old (ungrown (types.series-Growth.Chunk old.points.capacity was were) (enlarged (types.series-Room.Chunk capacity chunk table places rows) old))
+chunk_back old capacity chunk table places rows was were paired roomed fits (_, _, _, _, large, whole, grows, one, most, _, _) len like lens =
+    let kept : points_rehoused capacity old.points ≡ record old.points { capacity = capacity } = points_kept old.points capacity (omega (roomed.0, grows)) in
+    let count : chunk_count capacity ≡ chunk_count old.points.capacity + 1 = one_more old.points.capacity capacity large whole grows one in
+    let takes : takes_table old.points.capacity was (points_rehoused capacity old.points) ≡ true =
+        subst (λ (ring : PointsModel). takes_table old.points.capacity was ring ≡ true) (sym kept) (grind (like, len, large, grows, roomed.0, count)) in
+    let counts : eqb (length were) (cond (histogrammed old.kind) (chunk_count old.points.capacity) 0) ≡ true = grind (lens, hist_capacity old paired, zero_chunks) in
+    let now = enlarged (types.series-Room.Chunk capacity chunk table places rows) old in
+    subst (SameStock old) (sym (cond_true (takes_table old.points.capacity was now.points && eqb (length were) (cond (histogrammed old.kind) (chunk_count old.points.capacity) 0))
+            (record now { points = points_rehoused old.points.capacity now.points; hist = map_ring (rehoused old.points.capacity) now.hist }) now (both_true _ _ takes counts)))
+        ( hist_unhoused old capacity old.points.capacity paired fits (λ _. omega grows) (λ _. refl)
+        , points_unhoused old.points capacity roomed.0 (omega grows) )
+  where
+    zero_chunks : chunk_count 0 ≡ 0
+    zero_chunks = refl
+    one_more : (from to : ℕ) → 64 ≤ from → from % 64 ≡ 0 → from < to → to ≤ from + 64 → chunk_count to ≡ chunk_count from + 1
+    one_more zero _ bad _ _ _ = absurd (omega bad)
+    one_more (suc n) zero _ _ bad _ = absurd (omega bad)
+    one_more (suc n) (suc m) _ whole grows one = omega (whole, grows, one)
+
+cond_most : (b : Bool) (n m : ℕ) → m ≡ cond b n 0 → m ≤ n
+cond_most true n m is = omega is
+cond_most false n m is = omega is
+
+hist_least : (series : Series) → Paired series.kind series.points series.hist → (ring_of series).capacity ≤ series.points.capacity
+hist_least series paired = cond_most (histogrammed series.kind) series.points.capacity (ring_of series).capacity (hist_capacity series paired)
+
+hist_most : (series : Series) (n most : ℕ) → n ≤ most → (ring_of_vec (map_ring (rehoused n) series.hist)).capacity ≤ most
+hist_most series n most le = go series.hist
+  where
+    go : (h : List (series-HistSide RingParts)) → (ring_of_vec (map_ring (rehoused n) h)).capacity ≤ most
+    go [] = omega
+    go (_ ∷ _) = le
+
+held_housed : (series : Series) (more : ℕ) → Paired series.kind series.points series.hist → length (ring_of series).items ≤ (ring_of series).capacity
+    → (histogrammed series.kind ≡ true → series.points.capacity ≤ more) → bag (ring_of_vec (map_ring (rehoused more) series.hist)).items ≡ held series
+held_housed series more paired fits grows = go (histogrammed series.kind) refl
+  where
+    go : (is : Bool) → histogrammed series.kind ≡ is → bag (ring_of_vec (map_ring (rehoused more) series.hist)).items ≡ held series
+    go true on =
+        let (side, has, cap, _) = rw (on) at paired.2 in
+        let fit-side : length side.ring.items ≤ side.ring.capacity = rw (has) at fits in
+        ap (λ h. bag (ring_of_vec (map_ring (rehoused more) h)).items) has ∙ ap bag (take_short more side.ring.items (omega (fit-side, cap, grows on)))
+          ∙ sym (ap (λ h. bag (ring_of_vec h).items) has)
+    go false off =
+        let none : series.hist ≡ [] = rw (off) at paired.2 in
+        ap (λ h. bag (ring_of_vec (map_ring (rehoused more) h)).items) none ∙ sym (ap (λ h. bag (ring_of_vec h).items) none)
+
+-- The buckets have as many places as the points have slots.
+housed_paired : (old : Series) (more places : ℕ) → Paired old.kind old.points old.hist → Roomed old.points → length (ring_of old).items ≤ (ring_of old).capacity
+    → old.points.capacity ≤ more → places ≡ cond (histogrammed old.kind) more 0
+    → Paired old.kind (points_rehoused more old.points) (map_ring (rehoused places) old.hist)
+housed_paired old more places paired roomed fits grows is = (omega (paired.0, grows), paired.1, go (histogrammed old.kind) refl)
+  where
+    go : (on : Bool) → histogrammed old.kind ≡ on → cond on ((side : series-HistSide RingParts) × (map_ring (rehoused places) old.hist ≡ side ∷ []) × (side.ring.capacity ≡ more)
+        × (length side.ring.items ≡ length (points_rehoused more old.points).items)) (map_ring (rehoused places) old.hist ≡ [])
+    go true on =
+        let (side, has, cap, long) = rw (on) at paired.2 in
+        let whole : places ≡ more = is ∙ ap (λ b. cond b more 0) on in
+        let fit-side : length side.ring.items ≤ side.ring.capacity = rw (has) at fits in
+        ( record side { ring = rehoused places side.ring }, ap (map_ring (rehoused places)) has, whole
+        , ap length (take_short places side.ring.items (omega (fit-side, cap, whole, grows))) ∙ long ∙ sym (ap length (take_short more old.points.items (omega (roomed.0, grows)))) )
+    go false off = let none : old.hist ≡ [] = rw (off) at paired.2 in ap (map_ring (rehoused places)) none
+
+pub enlarged_paired : (room : series-Room) (old : Series) → Paired old.kind old.points old.hist → Roomed old.points → length (ring_of old).items ≤ (ring_of old).capacity → Larger room old
+    → Paired old.kind (enlarged room old).points (enlarged room old).hist
+enlarged_paired (types.series-Room.Small points histograms) old paired roomed fits (_, grows, _, places) =
+    housed_paired old (small_len points) (length histograms) paired roomed fits (omega grows) places
+enlarged_paired (types.series-Room.Chunk capacity _ _ _ _) old paired roomed fits (_, _, _, _, _, _, grows, _, _, _, _) =
+    (omega (paired.0, grows), paired.1, go (histogrammed old.kind) refl)
+  where
+    go : (on : Bool) → histogrammed old.kind ≡ on → cond on ((side : series-HistSide RingParts) × (map_ring (rehoused capacity) old.hist ≡ side ∷ []) × (side.ring.capacity ≡ capacity)
+        × (length side.ring.items ≡ length (points_rehoused capacity old.points).items)) (map_ring (rehoused capacity) old.hist ≡ [])
+    go true on = (rw (on) at (housed_paired old capacity (cond (histogrammed old.kind) capacity 0) paired roomed fits (omega grows) refl)).2
+    go false off = let none : old.hist ≡ [] = rw (off) at paired.2 in ap (map_ring (rehoused capacity)) none
+enlarged_paired (types.series-Room.Starts _) old paired roomed fits _ = paired
+enlarged_paired (types.series-Room.Extras _) old paired roomed fits _ = paired
+
+-- The buckets get no larger than the limit either.
+pub enlarged_fits : (room : series-Room) (old : Series) (limit : ℕ) → Paired old.kind old.points old.hist → Roomed old.points → length (ring_of old).items ≤ (ring_of old).capacity
+    → Larger room old → (enlarged room old).points.capacity ≡ roomy room old → roomy room old ≤ max limit old.points.capacity
+    → (ring_of (enlarged room old)).capacity ≤ max limit ((ring_of old).capacity)
+enlarged_fits room old limit paired roomed fits larger is most =
+    go (histogrammed old.kind) (hist_capacity old paired)
+        (hist_capacity_of old.kind (enlarged room old).points (enlarged room old).hist (enlarged_paired room old paired roomed fits larger))
+  where
+    go : (b : Bool) → (ring_of old).capacity ≡ cond b old.points.capacity 0 → (ring_of (enlarged room old)).capacity ≡ cond b (enlarged room old).points.capacity 0
+        → (ring_of (enlarged room old)).capacity ≤ max limit ((ring_of old).capacity)
+    go true was now = omega (was, now, is, most)
+    go false was now = omega now
+
+pub starts_back : (old : Series) (starts was : List (Option points-StartRun)) → Roomed old.points → length was ≡ old.points.starts_cap
+    → SameStock old (ungrown (types.series-Growth.Starts was) (enlarged (types.series-Room.Starts starts) old))
+starts_back old starts was roomed len =
+    let now = enlarged (types.series-Room.Starts starts) old in
+    subst (SameStock old) (sym (cond_true (leb (rle_count old.points.kind old.points.items) (length was)) (record now { points = restarts (length was) now.points }) now (grind (roomed.2, len))))
+        (refl, ap (λ n. record old.points { starts_cap = n }) len)
+
+pub extras_back : (old : Series) (extras was : List (Option points-Extra)) → Roomed old.points → length was ≡ old.points.extras_cap
+    → SameStock old (ungrown (types.series-Growth.Extras was) (enlarged (types.series-Room.Extras extras) old))
+extras_back old extras was roomed len =
+    let now = enlarged (types.series-Room.Extras extras) old in
+    subst (SameStock old) (sym (cond_true (leb (extra_count old.points.kind old.points.items) (length was)) (record now { points = reextras (length was) now.points }) now (grind (roomed.3, len))))
+        (refl, ap (λ n. record old.points { extras_cap = n }) len)
+
+-- Larger rings keep all that is here.
+pub enlarged_kept : (room : series-Room) (old : Series) → Paired old.kind old.points old.hist → Roomed old.points → length (ring_of old).items ≤ (ring_of old).capacity → Larger room old
+    → ((enlarged room old).points.items ≡ old.points.items) × ((enlarged room old).points.capacity ≡ roomy room old) × (old.points.capacity ≤ roomy room old)
+        × (held (enlarged room old) ≡ held old) × ((ring_of (enlarged room old)).capacity ≤ roomy room old)
+        × (enlarged room old ≡ record old { points = (enlarged room old).points; hist = (enlarged room old).hist })
+enlarged_kept (types.series-Room.Small points histograms) old paired roomed fits (_, grows, _, places) =
+    ( ap (λ (r : PointsModel). r.items) (points_kept old.points (small_len points) (omega (roomed.0, grows))), refl, omega grows
+    , held_housed old (length histograms) paired fits (λ on. omega (places ∙ ap (λ b. cond b (small_len points) 0) on, grows))
+    , hist_most old (length histograms) (small_len points) (cond_most (histogrammed old.kind) (small_len points) (length histograms) places), refl )
+enlarged_kept (types.series-Room.Chunk capacity _ _ _ _) old paired roomed fits (_, _, _, _, _, _, grows, _, _, _, _) =
+    ( ap (λ (r : PointsModel). r.items) (points_kept old.points capacity (omega (roomed.0, grows))), refl, omega grows
+    , held_housed old capacity paired fits (λ _. omega grows), hist_most old capacity capacity omega, refl )
+enlarged_kept (types.series-Room.Starts _) old paired roomed fits _ = (refl, refl, omega, refl, hist_least old paired, refl)
+enlarged_kept (types.series-Room.Extras _) old paired roomed fits _ = (refl, refl, omega, refl, hist_least old paired, refl)
 
 pub join_back : (id : series-SeriesId) (delta : delta-IngestDelta) (index : ℕ) (before after : series-PointValue) (old done : Series) → Values index before old
     → done ≡ record old { points = revalued index after old.points }
@@ -211,7 +451,7 @@ push_held old done buckets paired room is = ap bag_of is ∙ go (histogrammed ol
     bag_of h = bag (ring_of_vec h).items
     go : (is-2 : Bool) → histogrammed old.kind ≡ is-2 → bag_of (map_ring (pushed buckets) old.hist) ≡ held old ++ cond is-2 (bag (buckets ∷ [])) []
     go true this-is =
-        let (side, has, cap, long) = rw (this-is) at paired.1 in
+        let (side, has, cap, long) = rw (this-is) at paired.2 in
         let free : length side.ring.items < side.ring.capacity = omega (room, cap, long) in
         ap (λ h. bag_of (map_ring (pushed buckets) h)) has
           ∙ ap (λ (ring : RingParts (Option Buckets)). bag ring.items) (stands side.ring free)
@@ -221,7 +461,7 @@ push_held old done buckets paired room is = ap bag_of is ∙ go (histogrammed ol
         stands : (ring : RingParts (Option Buckets)) → length ring.items < ring.capacity → pushed buckets ring ≡ record ring { items = ring.items ++ (buckets ∷ []) }
         stands ring free = grind (free)
     go false off =
-        let none : old.hist ≡ [] = rw (off) at paired.1 in
+        let none : old.hist ≡ [] = rw (off) at paired.2 in
         ap (λ h. bag_of (map_ring (pushed buckets) h)) none ∙ sym (ap bag_of none) ∙ append_nil (bag_of old.hist)
 
 -- One place has other buckets, and all others keep theirs.
@@ -261,10 +501,10 @@ set_missing [] i it _ = refl
 set_missing (first ∷ rest) zero it bad = absurd (grind (bad))
 set_missing (first ∷ rest) (suc i) it is = grind (set_missing rest i it (grind (is)))
 
-pub less_paired : (kind : series-StreamKind) (points : RingParts series-Point) (hist : List (series-HistSide RingParts)) (points-2 : RingParts series-Point) (hist-2 : List (series-HistSide RingParts))
-    → Paired kind points hist → points-2 ≡ popped_last points → hist-2 ≡ map_ring popped_last hist → Paired kind points-2 hist-2
-less_paired kind points hist points-2 hist-2 (large, rest) is is-2 =
-    ( omega (large, ap (λ (ring : RingParts series-Point). ring.capacity) is)
+pub less_paired : (kind : series-StreamKind) (points : PointsModel) (hist : List (series-HistSide RingParts)) (points-2 : PointsModel) (hist-2 : List (series-HistSide RingParts))
+    → Paired kind points hist → points-2 ≡ points_popped_last points → hist-2 ≡ map_ring popped_last hist → Paired kind points-2 hist-2
+less_paired kind points hist points-2 hist-2 (large, kinds, rest) is is-2 =
+    ( omega (large, ap (λ (ring : PointsModel). ring.capacity) is), ap (λ (ring : PointsModel). ring.kind) is ∙ kinds
     , go (histogrammed kind) refl )
   where
     go : (on : Bool) → histogrammed kind ≡ on → cond on ((side : series-HistSide RingParts) × (hist-2 ≡ side ∷ []) × (side.ring.capacity ≡ points-2.capacity) × (length side.ring.items ≡ length points-2.items)) (hist-2 ≡ [])
@@ -272,10 +512,10 @@ less_paired kind points hist points-2 hist-2 (large, rest) is is-2 =
         let (side, has, cap, long) = rw (on) at rest in
         let side-2 = record side { ring = popped_last side.ring } in
         ( side-2, is-2 ∙ ap (map_ring popped_last) has
-        , cap ∙ sym (ap (λ (ring : RingParts series-Point). ring.capacity) is)
+        , cap ∙ sym (ap (λ (ring : PointsModel). ring.capacity) is)
         , elim (less_newest side.ring.items) [
-            | inl a ↦ elim (less_newest points.items) [ inl b ↦ omega (a, b, long, ap (λ (ring : RingParts series-Point). length ring.items) is) | inr b ↦ omega (a, b.0, long) ]
-            | inr a ↦ elim (less_newest points.items) [ inl b ↦ omega (a.0, b, long) | inr b ↦ omega (a.1, b.1, ap (λ (ring : RingParts series-Point). length ring.items) is) ] ] )
+            | inl a ↦ elim (less_newest points.items) [ inl b ↦ omega (a, b, long, ap (λ (ring : PointsModel). length ring.items) is) | inr b ↦ omega (a, b.0, long) ]
+            | inr a ↦ elim (less_newest points.items) [ inl b ↦ omega (a.0, b, long) | inr b ↦ omega (a.1, b.1, ap (λ (ring : PointsModel). length ring.items) is) ] ] )
     go false off =
         let none : hist ≡ [] = rw (off) at rest in
         is-2 ∙ ap (map_ring popped_last) none

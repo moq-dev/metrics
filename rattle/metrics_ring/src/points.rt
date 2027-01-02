@@ -9,7 +9,7 @@ use std::marker::Model;
 use metrics_core::number::{Finite, NonNegativeFinite};
 use metrics_core::varint::{unzigzag, zigzag};
 use metrics_wire::model::{CounterValue, GaugeValue};
-use crate::chunks::{ChunkedRing, CHUNK_LEN, MAX_CHUNKED_CAP};
+use crate::chunks::{chunk_count, ChunkedRing, CHUNK_LEN, MAX_CHUNKED_CAP};
 use crate::ring::Ring;
 use crate::series::{Point, PointKind, PointValue, StreamKind};
 
@@ -95,14 +95,24 @@ pub enum ChunkTable {
     Histogram(Vec<Vec<Header>>),
 }
 
-/// Owned pre-growth buffer recorded in the undo journal so every growth rolls back without allocating.
-#[derive(Drop)]
-pub enum PointGrowth {
-    None,
-    Small(SmallPoints),
-    Chunk(usize, ChunkTable),
-    Starts(Vec<Option<StartRun>>),
-    Extras(Vec<Option<Extra>>),
+impl SmallPoints {
+    pub fn len(&self) -> usize
+        ensures { result ≡ specs.points.small_len self.now }
+    { match self { SmallPoints::Numeric(buf) => buf.len(), SmallPoints::Histogram(buf) => buf.len() } }
+
+    fn is_for(&self, kind: StreamKind) -> bool
+        ensures { result ≡ specs.points.small_matches kind self.now }
+    { match self { SmallPoints::Numeric(_) => !kind.is_histogram(), SmallPoints::Histogram(_) => kind.is_histogram() } }
+}
+
+impl ChunkTable {
+    pub fn len(&self) -> usize
+        ensures { result ≡ specs.points.table_len self.now }
+    { match self { ChunkTable::Numeric(table) => table.len(), ChunkTable::Histogram(table) => table.len() } }
+
+    fn is_for(&self, kind: StreamKind) -> bool
+        ensures { result ≡ specs.points.table_matches kind self.now }
+    { match self { ChunkTable::Numeric(_) => !kind.is_histogram(), ChunkTable::Histogram(_) => kind.is_histogram() } }
 }
 
 fn kind_code(kind: PointKind) -> u16
@@ -598,15 +608,11 @@ impl PointRing {
         }
     }
 
-    /// Exact heap bytes for the sparse `starts` and `extras` side rings.
-    pub fn side_bytes(starts_cap: usize, extras_cap: usize) -> u64 {
-        Ring::<StartRun>::bytes(starts_cap).saturating_add(Ring::<Extra>::bytes(extras_cap))
-    }
+    /// Exact heap bytes of a `starts` ring with this capacity.
+    pub fn starts_bytes(capacity: usize) -> u64 { Ring::<StartRun>::bytes(capacity) }
 
-    /// Exact total heap bytes allocated by this `PointRing` at these capacities.
-    pub fn bytes(capacity: usize, has_histograms: bool, starts_cap: usize, extras_cap: usize) -> u64 {
-        Self::slot_bytes(capacity, has_histograms).saturating_add(Self::side_bytes(starts_cap, extras_cap))
-    }
+    /// Exact heap bytes of an `extras` ring with this capacity.
+    pub fn extras_bytes(capacity: usize) -> u64 { Ring::<Extra>::bytes(capacity) }
 
     /// Pre-allocates a small-phase (`0 < capacity <= 64`) slot buffer for `kind`.
     pub fn small_buffer(kind: StreamKind, capacity: usize) -> Option<SmallPoints>
@@ -638,13 +644,13 @@ impl PointRing {
         }
     }
 
-    /// Allocates a new empty `PointRing` with initial small capacity (`0 < capacity <= 64`).
-    pub fn housed(kind: StreamKind, capacity: usize) -> Option<PointRing>
+    /// Allocates an empty ring with one small chunk (`0 < capacity <= 64`), and side rings with room for this many.
+    pub fn housed(kind: StreamKind, capacity: usize, sides: usize) -> Option<PointRing>
         requires { (0 < capacity) × (capacity ≤ 64) }
         ensures {
             (ring : _) → result ≡ Some ring →
                 (ring.kind ≡ kind) × (ring.capacity ≡ capacity) × (ring.items ≡ [])
-                × (ring.starts_cap ≡ 0) × (ring.extras_cap ≡ 0)
+                × (ring.starts_cap ≡ sides) × (ring.extras_cap ≡ sides)
         }
     {
         let slots = if kind.is_histogram() {
@@ -654,7 +660,7 @@ impl PointRing {
             let buf = ChunkedRing::<Slot20>::copy_buffer(capacity, ZERO_SLOT20)?;
             PointSlots::Numeric(ChunkedRing::<Slot20>::from_small(buf)?)
         };
-        Some(PointRing { kind, slots, base: 0, starts: Ring::new(), extras: Ring::new() })
+        Some(PointRing { kind, slots, base: 0, starts: Ring::<StartRun>::housed(sides)?, extras: Ring::<Extra>::housed(sides)? })
     }
 
     pub fn len(&self) -> usize
@@ -727,6 +733,38 @@ impl PointRing {
         }
     {
         !fits_compact(self.kind, point) && self.extras.is_full()
+    }
+
+    /// Whether `push` has room for `point` in the slots and in both side rings.
+    pub fn can_push(&self, point: Point) -> bool
+        ensures { result ≡ specs.points.can_push point self.now }
+    { !self.is_full() && !self.needs_start(point) && !self.needs_extra(point) }
+
+    /// How many runs of starts the points have.
+    pub fn run_count(&self) -> usize
+        ensures { result ≡ specs.points.rle_count self.now.kind self.now.items }
+    { self.starts.len() }
+
+    /// How many points aren't compact.
+    pub fn extra_count(&self) -> usize
+        ensures { result ≡ specs.points.extra_count self.now.kind self.now.items }
+    { self.extras.len() }
+
+    /// Whether `rehouse_small` can move everything back to a buffer that the ring had before it grew.
+    pub fn takes_small(&self, buf: &SmallPoints) -> bool
+        ensures { result ≡ specs.points.takes_small buf.now self.now }
+    {
+        let len = buf.len();
+        buf.is_for(self.kind) && 0 < len && len <= self.capacity() && self.capacity() <= CHUNK_LEN && self.len() <= len
+    }
+
+    /// Whether `shrink_chunk` can go back to this capacity with the table that the ring had then.
+    pub fn takes_table(&self, capacity: usize, table: &ChunkTable) -> bool
+        ensures { result ≡ specs.points.takes_table capacity table.now self.now }
+    {
+        let count = chunk_count(capacity);
+        table.is_for(self.kind) && CHUNK_LEN <= capacity && capacity < self.capacity() && self.len() <= capacity
+            && self.chunk_len() == count.saturating_add(1) && table.len() == count
     }
 
     /// Next `starts` capacity: 0 -> 1, then doubles up to `max_points`.
@@ -810,6 +848,7 @@ impl PointRing {
     /// Prepends `point` at the front (for `undo_pop`), without allocating.
     pub fn push_first(&mut self, point: Point) -> bool
         ensures { self.new ≡ specs.points.pushed_first point self.old }
+        ensures room { result ≡ specs.points.can_push_first point self.old }
     {
         let old_len = self.len();
         if old_len >= self.capacity() { return false; }

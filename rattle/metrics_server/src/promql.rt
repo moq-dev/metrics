@@ -1,7 +1,8 @@
 //! The native boundary between the store's interval samples and the pure evaluator.
 //! One snapshot for every leaf, even for joins and unions of metadata selectors.
 use metrics_block::{BlockError, Label, OverflowClass, SeriesKind};
-use metrics_core::{DataQuality, Finite, Grant, NonNegativeFinite, PrincipalRole, Scope, ScopeKind, ScopeSelector};
+use metrics_server_core::auth::ReadAuthority;
+use metrics_core::{DataQuality, Finite, Grant, NonNegativeFinite, Scope, ScopeKind, ScopeSelector};
 use metrics_promql::eval::{self, MAX_SERIES, MAX_WORK, Point, Series};
 use metrics_promql::parse::{Expression, Selector, parse};
 use metrics_promql::vector::Answer;
@@ -24,18 +25,16 @@ const SCOPE: &str = "moq_scope";
 pub struct Evaluation { pub data: Answer, pub quality: DataQuality, pub matrix: bool, pub at: u64 }
 
 #[derive(Copy, Clone, Drop)]
-pub struct Reader<'a> { pub store: &'a Store, pub session: u64, pub grant: &'a Grant, pub role: PrincipalRole, pub deadline: u64 }
+pub struct Reader<'a> { pub store: &'a Store, pub authority: &'a ReadAuthority, pub deadline: u64 }
 
 #[derive(Drop)]
 struct Input { series: Vec<Series>, quality: DataQuality }
 
 /// Prefix and role come exclusively from the credential. A selector can only narrow them.
-fn scan(grant: &Grant, role: PrincipalRole, leaves: &[&Selector], metric: Option<&str>) -> Result<RawScan, QueryError> {
-    let (copy, scope) = match grant {
-        Grant::Root if role == PrincipalRole::Tenant => return Err(QueryError::Unauthorized),
+fn scan(authority: &ReadAuthority, leaves: &[&Selector], metric: Option<&str>) -> Result<RawScan, QueryError> {
+    let (copy, scope) = match authority.grant() {
         Grant::Root => (Grant::Root, None),
         Grant::Prefix(path) => {
-            if path.is_system_scope() && role == PrincipalRole::Tenant { return Err(QueryError::Unauthorized); }
             let scope = ScopeSelector::new(ScopeKind::Recursive, path.as_str()).map_err(QueryError::from_core)?;
             (Grant::parse(path.as_str()).map_err(QueryError::from_core)?, Some(scope))
         }
@@ -192,7 +191,7 @@ impl<'a> Reader<'a> {
                 lookback = lookback.max(leaf.window_ms().unwrap_or(stale));
             }
         }
-        let scan = scan(self.grant, self.role, &leaves, None).map_err(query)?;
+        let scan = scan(self.authority, &leaves, None).map_err(query)?;
         let matrix_leaf = expr.node_count() == 1 && leaves.first().and_then(|leaf| leaf.window_ms()).is_some();
         if step.is_some() && matrix_leaf { return Err(query(QueryError::TypeMismatch)); }
         let input = if leaves.is_empty() {
@@ -200,13 +199,13 @@ impl<'a> Reader<'a> {
             Input { series: Vec::new(), quality: DataQuality::EXACT }
         } else {
             let stop = end.checked_add(1).ok_or(query(QueryError::Invalid))?;
-            let Some(frame) = self.store.scan(self.session, &scan, Some(start.saturating_sub(lookback)), stop, self.deadline)? else { return Ok(None); };
+            let Some(frame) = self.store.scan(&scan, Some(start.saturating_sub(lookback)), stop, self.deadline)? else { return Ok(None); };
             convert(frame.finish().map_err(query)?).map_err(query)?
         };
         if crate::sys::micros() >= self.deadline { return Err(Fault::Timeout); }
         let data = match step {
-            Some(ms) => eval::evaluate_range(expr, self.grant, scan.selector(), self.store.seeds, &input.series, start, end, ms, stale).map(Answer::Range),
-            None => eval::evaluate_instant(expr, self.grant, scan.selector(), self.store.seeds, &input.series, start, stale).map(Answer::Instant),
+            Some(ms) => eval::evaluate_range(expr, self.authority.grant(), scan.selector(), self.store.seeds, &input.series, start, end, ms, stale).map(Answer::Range),
+            None => eval::evaluate_instant(expr, self.authority.grant(), scan.selector(), self.store.seeds, &input.series, start, stale).map(Answer::Instant),
         }.map_err(query)?;
         let matrix = step.is_some() || matrix_leaf;
         Ok(Some(Evaluation { quality: input.quality.union(data.quality()), data, matrix, at: start }))
@@ -225,10 +224,10 @@ impl<'a> Reader<'a> {
         for expr in &selectors {
             leaves.try_push(expr.selector(0).ok_or(query(QueryError::Invalid))?).map_err(|_| query(QueryError::Allocation))?;
         }
-        let mut scan = scan(self.grant, self.role, &leaves, params.metric.as_deref()).map_err(query)?;
+        let mut scan = scan(self.authority, &leaves, params.metric.as_deref()).map_err(query)?;
         scan.identities();
         let stop = end.checked_add(1).ok_or(query(QueryError::Invalid))?;
-        let Some(reader) = self.store.scan(self.session, &scan, params.start, stop, self.deadline)? else { return Ok(None); };
+        let Some(reader) = self.store.scan(&scan, params.start, stop, self.deadline)? else { return Ok(None); };
         let catalog = reader.catalog().map_err(query)?;
         let mut quality = catalog.quality;
         let mut series = Vec::new();
@@ -252,7 +251,7 @@ impl<'a> Reader<'a> {
         selected.try_resize(series.len(), false).map_err(|_| query(QueryError::Allocation))?;
         let mut work = MAX_WORK;
         for leaf in leaves {
-            let matched = eval::scan_raw_series(self.grant, scan.selector(), leaf, self.store.seeds, &series, &mut work).map_err(query)?;
+            let matched = eval::scan_raw_series(self.authority.grant(), scan.selector(), leaf, self.store.seeds, &series, &mut work).map_err(query)?;
             quality = quality.union(matched.quality);
             for at in &matched.indices { *selected.get_mut(*at).ok_or(query(QueryError::Invalid))? = true; }
         }

@@ -1,3 +1,5 @@
+#[path = "metrics_server_core/admission.rs"]
+mod admission;
 #[path = "common/alloc.rs"]
 mod alloc;
 #[path = "common/fuzz.rs"]
@@ -1395,6 +1397,8 @@ fn a_file_of_credentials_is_read_whole_or_not_at_all() {
     for (from, to) in [
         // A tenant without a scope would have all of them.
         (",\"scope\":\"a\"", ""),
+        ("\"scope\":\"a\"", "\"scope\":\".self\""),
+        ("\"scope\":\"a\"", "\"scope\":\".self/child\""),
         ("\"role\":\"tenant\"", "\"role\":\"admin\""),
         ("\"push\":true", "\"push\":1"),
         ("\"push\":true", "\"pusch\":true"),
@@ -2079,6 +2083,7 @@ fn floats_are_short_and_come_back() {
 #[test]
 fn hostile_input_is_the_same_everywhere() {
     let mut parity = Parity::new();
+    admission::parity(&mut parity);
     let show = |value: Option<String>| value.unwrap_or("nothing".to_owned());
     let asked = asked(
         "metrics('a', 'hits') | increase(1s) | sum",

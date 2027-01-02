@@ -6,8 +6,15 @@ work=$(mktemp -d "$PWD/.tmp/objects.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 cp -R snek.toml rattle "$work/"
 cp tests/metrics_server/objects.rt "$work/rattle/metrics_server/src/"
+cat tests/metrics_server/pins.rt >>"$work/rattle/metrics_server/src/store.rt"
+# The fixture can stop a dispatched ingest at a FIFO while the real socket
+# worker fills the queue. Trace both sides without relying on TLS timings.
+sed -i '/let result = crate::serve::ingest/i\                crate::tell::tell(&["dispatch ", emitter.as_deref().unwrap_or("")]);\n                if emitter.as_deref() == Some("hold") { shared.store.objects().read("hold/raw/writer.blk", metrics_store::ByteRange::Suffix(1)).ok(); }' "$work/rattle/metrics_server/src/jobs.rt"
+sed -i '/if shared.writes.submit/s/return Ok(None);/crate::tell::tell(\&["enqueue ", request.emitter.unwrap_or("")]); return Ok(None);/' "$work/rattle/metrics_server/src/serve.rt"
 # Keep every production module so the exact production syscall allowlist is checked.
 sed -e '/^fn main() -> u8 {/a\    if given().is_none() { return objects::test(); }' \
+    -e 's/let config = ServerConfig::read/let mut config = ServerConfig::read/' \
+    -e '/^    let Ok(signals) = Signals::new/i\    if config.data_dir.as_str().ends_with("/tiny") { config.store.max_requests = 1; }' \
     -e '/^    let ready = upkeep::now()/i\    objects::populate(&store, &data).map_err(|e| refused("cannot load test samples: ", e))?;' \
     rattle/metrics_server/src/main.rt >"$work/rattle/metrics_server/src/main.rt"
 echo 'mod objects;' >>"$work/rattle/metrics_server/src/main.rt"
@@ -100,3 +107,7 @@ awk '
     END { if (!removed) exit 1 }
 ' full/trace
 echo "confined expiry and full-disk tests passed"
+
+mkdir -p pins/data/pins pins/certs
+(cd pins && ../.tmp/proofs/metrics_server)
+echo "independent detached reader pins passed"

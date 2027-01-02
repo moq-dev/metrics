@@ -100,6 +100,9 @@ api.arena(() => {
 	]) {
 		const s = scope(path);
 		assert.equal(Scope.is_system_scope(s), system);
+		for (const role of ["Tenant", "Relay", "System"]) {
+			assert.equal(call(PrincipalRole.allows_read, PrincipalRole.make(role, {}), s), role !== "Tenant" || !system);
+		}
 		assert.equal(call(core.valid_scope, path), true);
 		for (const [name, reserved] of [["moq", true], ["moq.", true], ["moq.session", true], ["moqs", false]]) {
 			const allows = role => call(PrincipalRole.allows_write, PrincipalRole.make(role, {}), s, name);

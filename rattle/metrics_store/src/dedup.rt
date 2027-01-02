@@ -333,3 +333,197 @@ fn read_emitters(fields: &mut Fields<'_>, most: usize, list: &mut Timed<EmitterW
     }
     Ok(())
 }
+
+#[derive(Drop)]
+pub(crate) struct Ledger {
+    pub(crate) native: DedupCheckpoint,
+    tenants: Vec<(String, DedupCheckpoint)>,
+    pub(crate) protect_ms: u64,
+}
+
+impl DedupCheckpoint {
+    fn available(&self, emitter: u64, now: u64, protect: u64) -> bool {
+        self.emitters.get(emitter as u128).is_some() || self.emitters.len() < self.max_emitters ||
+            self.emitters.oldest().is_some_and(|(age, _)| age.ms.saturating_add(protect) < now)
+    }
+
+    /// The last active sender is newer than any evicted sender. A
+    /// credential move can also leave an evicted sender by itself.
+    fn newest_sender(&self) -> Option<u64> {
+        let mut latest = None;
+        for list in [&self.emitters, &self.evicted] {
+            let ages = &list.by_age;
+            if let Some((age, _)) = ages.before(None).and_then(|at| ages.at(at)) {
+                latest = latest.max(Some(age.ms));
+            }
+        }
+        latest
+    }
+
+    fn expired(&self, now: u64) -> bool {
+        let digests = &self.requests.by_age;
+        digests.before(None).and_then(|at| digests.at(at)).map_or(true, |(age, _)| age.ms <= now)
+    }
+}
+
+pub(crate) fn owner(text: &str) -> Result<&str, StoreError> {
+    if !text.is_empty() && (!metrics_core::valid_scope(text) || crate::source::tenant_of(text) != text) { return Err(StoreError::Corrupt); }
+    Ok(text)
+}
+
+impl Ledger {
+    pub(crate) fn new(native: DedupCheckpoint, protect_ms: u64) -> Ledger {
+        Ledger { native, tenants: Vec::new(), protect_ms }
+    }
+
+    fn place(&self, name: &str) -> Result<usize, usize> {
+        self.tenants.binary_search_by(|item| item.0.as_str().cmp(name))
+    }
+
+    pub(crate) fn table(&self, name: Option<&str>) -> Option<&DedupCheckpoint> {
+        match name {
+            None => Some(&self.native),
+            Some(text) => Some(&self.tenants.get(self.place(text).ok()?)?.1),
+        }
+    }
+
+    pub(crate) fn retirements(&self, name: &str, limit: usize) -> usize {
+        let extra = if self.tenants.len() < limit || self.place(name).is_ok() { 0 } else { 1 };
+        self.tenants.len().saturating_add(extra).saturating_sub(limit)
+    }
+
+    pub(crate) fn admit(&self, name: &str, emitter: u64, now: u64, limit: usize) -> Result<(), StoreError> {
+        if let Some(table) = self.table(Some(name)) {
+            if !table.has_request_room(now) || !table.available(emitter, now, self.protect_ms) { return Err(StoreError::Backpressure); }
+        } else if self.native.max_requests == 0 { return Err(StoreError::Backpressure); }
+        // A lower setting can require several owners to expire. Never spend
+        // an unexpired digest or protected watermark to make the new limit fit.
+        let mut needed = self.retirements(name, limit);
+        if needed == 0 { return Ok(()); }
+        for (other, table) in &self.tenants {
+            if other.as_str() != name && table.expired(now) && table.newest_sender().map_or(true, |ms| ms.saturating_add(self.protect_ms) < now) {
+                needed = needed.saturating_sub(1);
+                if needed == 0 { return Ok(()); }
+            }
+        }
+        Err(StoreError::Backpressure)
+    }
+
+    /// The record carries the original decision. Never reapply the new
+    /// capacity or protection window during replay. Rank only by durable
+    /// state, with a full name tie-break, and remove exactly the oldest N.
+    pub(crate) fn retire(&mut self, name: &str, now: u64, count: usize) -> Result<(), StoreError> {
+        if count == 0 { return Ok(()); }
+        let keep = self.tenants.len().checked_sub(count).ok_or(StoreError::Corrupt)?;
+        self.tenants.sort_unstable_by(|a, b| {
+            let left = a.0.as_str() == name || !a.1.expired(now);
+            let right = b.0.as_str() == name || !b.1.expired(now);
+            if left != right { return right.cmp(&left); }
+            let first = a.1.newest_sender();
+            let second = b.1.newest_sender();
+            if first != second { return second.cmp(&first); }
+            b.0.as_str().cmp(a.0.as_str())
+        });
+        let item = self.tenants.get(keep).ok_or(StoreError::Corrupt)?;
+        if item.0.as_str() == name || !item.1.expired(now) { return Err(StoreError::Corrupt); }
+        self.tenants.truncate(keep);
+        self.tenants.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+        Ok(())
+    }
+
+    /// A credential can be moved at reload. The digest and emitter identities
+    /// keep their original meaning across every table and format revision.
+    pub(crate) fn request_known(&self, digest: u128, now: u64) -> bool {
+        self.native.request_known(digest, now) || self.tenants.iter().any(|item| item.1.request_known(digest, now))
+    }
+
+    pub(crate) fn emitter(&self, id: u64) -> Option<EmitterWatermark> {
+        if let Some(value) = self.native.emitter(id) { return Some(value); }
+        for (_, table) in &self.tenants {
+            if let Some(value) = table.emitter(id) { return Some(value); }
+        }
+        None
+    }
+
+    pub(crate) fn knows(&self, id: u64, run: u128, batch: u64) -> Known {
+        self.emitter(id).map_or(Known::New, |value| value.knows(run, batch))
+    }
+
+    fn ensure(&mut self, name: &str) -> Result<usize, StoreError> {
+        let at = match self.place(name) { Ok(at) => return Ok(at), Err(at) => at };
+        if at > self.tenants.len() { return Err(StoreError::Corrupt); }
+        let table = DedupCheckpoint::seeded(self.native.max_emitters, self.native.max_requests, 0, self.native.seed)?;
+        self.tenants.try_insert(at, (crate::codec::copy_text(name)?, table)).map_err(|_| StoreError::Allocation)?;
+        Ok(at)
+    }
+
+    /// Called only after durable append (failure halts the writer) or on a
+    /// private recovery image. The frame and watermark publish together.
+    pub(crate) fn install(&mut self, name: Option<&str>, emitter: EmitterWatermark, request: Option<(u128, u64)>) -> Result<usize, StoreError> {
+        let now = emitter.seen_ms;
+        let key = emitter.emitter_id as u128;
+        let target = if let Some(text) = name {
+            let at = self.ensure(text)?;
+            self.native.emitters.remove(key);
+            self.native.evicted.remove(key);
+            Some(at)
+        } else { None };
+        for (at, (_, table)) in self.tenants.iter_mut().enumerate() {
+            if Some(at) != target { table.emitters.remove(key); table.evicted.remove(key); }
+        }
+        let table = match target {
+            Some(at) => &mut self.tenants.get_mut(at).ok_or(StoreError::Corrupt)?.1,
+            None => &mut self.native,
+        };
+        table.install(emitter)?;
+        if let Some((digest, expires)) = request {
+            table.tick(now);
+            table.remember_request(digest, expires)?;
+        }
+        Ok(table.emitter_count())
+    }
+
+    pub(crate) fn tick(&mut self, now: u64) {
+        self.native.tick(now);
+        for (_, table) in &mut self.tenants { table.tick(now); }
+    }
+
+    pub(crate) fn write(&self, out: &mut Vec<u8>) -> Result<(), StoreError> {
+        self.native.write(out)?;
+        put_len(out, self.tenants.len())?;
+        for (name, table) in &self.tenants {
+            crate::codec::put_bytes(out, name.as_bytes())?;
+            table.write(out)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read(&mut self, fields: &mut Fields<'_>) -> Result<(), StoreError> {
+        let count = fields.u32()? as usize;
+        // A u32 name length, a u64 watermark and three u32 counts per table.
+        // The framed checkpoint, not the next policy, bounds recovery.
+        if count > fields.rest().len() / 24 { return Err(StoreError::Corrupt); }
+        let mut senders = Vec::new();
+        for _ in 0..count {
+            let name = owner(fields.text()?)?;
+            if self.tenants.last().is_some_and(|item| item.0.as_str() >= name) { return Err(StoreError::Corrupt); }
+            let table = DedupCheckpoint::read(fields, self.native.max_emitters, self.native.max_requests, self.native.seed)?;
+            for list in [&table.emitters, &table.evicted] {
+                for pos in list.positions()? {
+                    if self.native.emitter(u64::try_from(pos.key).map_err(|_| StoreError::Corrupt)?).is_some() { return Err(StoreError::Corrupt); }
+                    senders.try_push(pos.key).map_err(|_| StoreError::Allocation)?;
+                }
+            }
+            self.tenants.try_push((crate::codec::copy_text(name)?, table)).map_err(|_| StoreError::Allocation)?;
+        }
+        // Detect cross-owner aliasing in one sort, without searching all
+        // preceding owners for every sender in the checkpoint.
+        crate::order::sort(&mut senders)?;
+        let mut previous = None;
+        for id in &senders {
+            if previous == Some(*id) { return Err(StoreError::Corrupt); }
+            previous = Some(*id);
+        }
+        Ok(())
+    }
+}

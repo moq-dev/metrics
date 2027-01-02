@@ -800,10 +800,17 @@ fn checkpoint_versions_read_the_same_runs_and_reserve_written() {
     d.flush(NOW).unwrap();
     let bytes = world.state().files["checkpoint"].clone();
     let mut payload = bytes[8..bytes.len() - 4].to_vec();
-    assert_eq!(payload[0], 2);
+    assert_eq!(payload[0], 3);
     assert_eq!(&payload[25..33], &[0; 8]);
     payload[25..33].fill(0xff);
-    for version in [2, 1] {
+    for version in [3, 2, 1] {
+        if version == 2 {
+            payload[0] = 2;
+            // Header, native table with one single-run sender, then no HTTP owners.
+            let owners = 33 + 20 + 57;
+            assert_eq!(&payload[owners..owners + 4], &[0; 4]);
+            payload.drain(owners..owners + 4);
+        }
         if version == 1 {
             payload[0] = 1;
             payload.drain(25..33);

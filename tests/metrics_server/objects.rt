@@ -127,7 +127,8 @@ fn run() -> Result<(), Errno> {
     confine::confine(&data, &certificates, false)?;
     if !confine::is_confined(&data) { return Err(INVALID); }
     if let Ok(root) = data.child("append") { return append(&root); }
-    if let Ok(root) = data.child("expiry") { return expiry(&root); }
+    if let Ok(root) = data.child("pins") { return expiry(&root, true); }
+    if let Ok(root) = data.child("expiry") { return expiry(&root, false); }
     workers()?;
     journal(&data)?;
     let log = Log::open(data.child("log")?)?;
@@ -186,7 +187,7 @@ fn append(root: &Directory) -> Result<(), Errno> {
 /// No system clock changes and no background thread races with fault injection.
 #[partial]
 #[unconfined]
-fn expiry(root: &Directory) -> Result<(), Errno> {
+fn expiry(root: &Directory, pins: bool) -> Result<(), Errno> {
     let mut settings = Vec::new();
     for (name, value) in [("listen", "127.0.0.1:0"), ("data-dir", "data"), ("cert-dir", "certs"), ("durability", "ha-micro-block"), ("ha-confirmed", "true")] {
         settings.try_push((join(&[name])?, join(&[value])?)).map_err(|_| INVALID)?;
@@ -212,6 +213,11 @@ fn expiry(root: &Directory) -> Result<(), Errno> {
             crate::compaction::Compaction::new(tiers).round(&store, &mut rest);
             if store.health().1.is_some() { return Err(INVALID); }
         }
+    }
+    if pins {
+        // A second raw block is required. The newest of a tier never expires.
+        let store = open(start + 3 * hour)?;
+        return test_pins(&store, &mut rest, start, start + 3 * hour, tiers).map_err(|_| INVALID);
     }
     tell::report(&["before expiry"]);
     for (window, step) in [(tiers.raw_ms, 1000_u64), (tiers.minute_ms, 60_000), (tiers.hour_ms, hour)] {
@@ -269,4 +275,30 @@ fn length(bytes: &mut &[u8]) -> Result<usize, Errno> {
     let (n, rest) = bytes.split_at_checked(4).ok_or(INVALID)?;
     *bytes = rest;
     Ok(u32::from_le_bytes(n.try_into().map_err(|_| INVALID)?) as usize)
+}
+
+/// Hold two detached cuts over the same raw
+/// block without sockets, then let expiry run after each release.
+#[partial]
+#[unconfined]
+fn test_pins(store: &crate::store::Store, rest: &mut crate::net::Rest, start: u64, end: u64, tiers: metrics_store::CompactConfig) -> Result<(), crate::fault::Fault> {
+    use crate::fault::{Fault, disk, query};
+    use metrics_store::{RawScan, StoreError};
+    use metrics_core::Grant;
+    use metrics_server_core::clock::Reading;
+    let invalid = Fault::Store(StoreError::Invalid);
+    let scan = RawScan::new(Grant::Root, None, None, Vec::new(), 1, 1, metrics_store::RawOperator::Raw).map_err(query)?;
+    let (reader, second) = crate::store::test_open(store, &scan, start, end)?;
+    let now = end.checked_add(tiers.raw_ms).ok_or(invalid)?;
+    store.tick(Reading::new(now, tiers.raw_ms))?;
+    let before = store.objects().list("soak0/", None).map_err(disk)?;
+    let mut compaction = crate::compaction::Compaction::new(tiers);
+    compaction.round(store, rest);
+    let after = store.objects().list("soak0/", None).map_err(disk)?;
+    if store.health().1.is_some() || !before.iter().all(|name| after.contains(name)) { return Err(invalid); }
+    crate::store::test_finish(store, reader, second)?;
+    compaction.round(store, rest);
+    let remaining = store.objects().list("soak0/", None).map_err(disk)?;
+    if store.health().1.is_some() || before.iter().all(|name| remaining.contains(name)) { return Err(invalid); }
+    Ok(())
 }

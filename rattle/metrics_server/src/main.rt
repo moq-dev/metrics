@@ -30,7 +30,7 @@ use std::signal::{Signal, Signals};
 use std::thread;
 use std::time::Instant;
 
-use metrics_server_core::config::{MAX_SESSIONS, SETTINGS, ServerConfig, explain, sessions_each, split_listen};
+use metrics_server_core::config::{ConfigError, MAX_SESSIONS, SETTINGS, ServerConfig, explain, sessions_each, split_listen};
 
 use crate::disk::join;
 use crate::fault::Fault;
@@ -157,10 +157,17 @@ fn prepare(config: &ServerConfig) -> Result<(Shared, Directory, Vec<u8>, Vec<Des
     if !foreign::configure(chain.as_slice(), key.as_slice(), clients.as_slice(), config.is_mtls_required) {
         return Err(misused("the certificate, its key and client-authority have to be PEM, and the first two belong together"));
     }
-    let read_auth = || upkeep::read_auth(&certificates, config.auth.as_str()).map_err(|errno| refused("can't use auth: ", errno));
+    let limit = config.store.max_push_tenants as usize;
+    let read_auth = || upkeep::read_auth(&certificates, config.auth.as_str(), limit).map_err(|error| match error {
+        upkeep::Problem::Read(errno) => refused("can't use auth: ", errno),
+        upkeep::Problem::Malformed => refused("can't use auth: ", sys::INVALID),
+        upkeep::Problem::Limit(count) => Refused { status: 1, what: "can't use auth: ", why: join(&[
+            plain(count as u64).as_str(), " push namespaces exceed max-push-tenants=", plain(limit as u64).as_str()]).unwrap_or(String::new()) },
+    });
     let initial = read_auth()?;
     let now = upkeep::now().map_err(|errno| refused("no clock: ", errno))?;
     let store = Store::open(config, &data, words, now).map_err(|error| match error {
+        StartError::Config(ConfigError::InvalidLimits) => limits_error(config.store.max_push_tenants, config.store.max_emitters, config.store.max_ring_bytes),
         StartError::Config(error) => misused(explain(error)),
         StartError::Fault(fault) => Refused { status: 1, what: "can't bring back the store: ", why: fault.explain() },
     })?;
@@ -176,7 +183,7 @@ fn prepare(config: &ServerConfig) -> Result<(Shared, Directory, Vec<u8>, Vec<Des
         let wake = Bell::new().map_err(|errno| refused("can't make an eventfd: ", errno))?;
         if wakes.try_push(wake).is_err() { return Err(misused("out of memory")); }
     }
-    Ok((Shared::new(store, auth, bell, wakes), certificates, known, listeners, port))
+    Ok((Shared::new(store, auth, bell, wakes, words, limit), certificates, known, listeners, port))
 }
 
 /// Ends the process if a thread can't go on. A server without one of them would look as if it were fine.
@@ -189,10 +196,24 @@ fn or_give_up(shared: &Shared, what: &str, result: Result<(), Errno>) {
     std::process::exit(1)
 }
 
+fn limits_error(tenants: u32, emitters: u32, bytes: u64) -> Refused {
+    Refused { status: 2, what: "incompatible store limits: ", why: join(&[
+        "max-push-tenants=", plain(tenants as u64).as_str(),
+        ", max-emitters=", plain(emitters as u64).as_str(),
+        ", ring-bytes=", plain(bytes).as_str()]).unwrap_or(String::new()) }
+}
+
 #[partial]
 #[unconfined]
 fn run(given: &Given) -> Result<(), Refused> {
-    let config = ServerConfig::read(given.settings.as_slice()).map_err(|error| misused(explain(error)))?;
+    let config = ServerConfig::read(given.settings.as_slice()).map_err(|error| match error {
+        ConfigError::PushTenants => {
+            let value = given.settings.iter().find(|item| item.0.as_str() == "max-push-tenants").map_or("", |item| item.1.as_str());
+            Refused { status: 2, what: "max-push-tenants must be a positive u32, got ", why: join(&[value]).unwrap_or(String::new()) }
+        }
+        ConfigError::StoreLimits(tenants, emitters, bytes) => limits_error(tenants, emitters, bytes),
+        _ => misused(explain(error)),
+    })?;
     // Before any thread, so that every one of them leaves these to `wait`.
     let Ok(signals) = Signals::new(&[Signal::Interrupt, Signal::Terminate]) else { return Err(misused("can't take signals")); };
     let Ok(began) = Instant::try_now() else { return Err(misused("no clock")); };
@@ -202,7 +223,8 @@ fn run(given: &Given) -> Result<(), Refused> {
     report(&["ready on port ", plain(port as u64).as_str(), " after ", plain(took).as_str(), " ms"]);
     let (shared, config, certificates, load) = (&shared, &config, &certificates, given.load);
     thread::scope(move |scope| {
-        for _ in 0..jobs::READERS { scope.spawn(move || or_give_up(shared, "a query reader", jobs::run(shared))); }
+        for _ in 0..jobs::READERS { scope.spawn(move || or_give_up(shared, "a query reader", jobs::run(shared, &shared.pool))); }
+        scope.spawn(move || or_give_up(shared, "ingest", jobs::run(shared, &shared.writes)));
         while let Some(listener) = listeners.pop() {
             let worker = listeners.len();
             scope.spawn(move || or_give_up(shared, "a worker", serve::work(shared, listener, sessions, worker)));
@@ -217,6 +239,7 @@ fn run(given: &Given) -> Result<(), Refused> {
         // An error means that nobody can tell the server to stop, so it does.
         signals.wait().ok();
         shared.pool.stop();
+        shared.writes.stop();
         shared.bell.ring();
     });
     shared.store.finish().map_err(|fault| Refused { status: 1, what: "what was taken last is only in the log: ", why: fault.explain() })?;

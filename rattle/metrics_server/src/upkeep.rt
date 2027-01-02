@@ -11,7 +11,7 @@ use crate::compaction::Compaction;
 use crate::fault::Fault;
 use crate::net::Rest;
 use crate::serve::{Credentials, Shared};
-use crate::sys::{Directory, Errno, INVALID, NO_MEMORY, clocks, micros};
+use crate::sys::{Directory, Errno, NO_MEMORY, clocks, micros};
 use crate::tell::{plain, tell};
 
 /// How often to look at the clock. The bound on a step that isn't a jump is far above it.
@@ -23,23 +23,25 @@ const TICKS_OF_METRICS: u64 = 100;
 #[unconfined]
 pub fn now() -> Result<Reading, Errno> { let (wall, boot) = clocks()?; Ok(Reading::new(wall, boot)) }
 
-fn parse_auth(bytes: &[u8]) -> Result<AuthTable, Errno> {
-    AuthTable::parse(std::str::from_utf8(bytes).map_err(|_| INVALID)?)
-        .map_err(|error| if error == QueryError::Allocation { NO_MEMORY } else { INVALID })
+fn parse_auth(bytes: &[u8], limit: usize) -> Result<AuthTable, Problem> {
+    let table = AuthTable::parse(std::str::from_utf8(bytes).map_err(|_| Problem::Malformed)?)
+        .map_err(|error| if error == QueryError::Allocation { Problem::Read(NO_MEMORY) } else { Problem::Malformed })?;
+    if table.push_tenants() > limit { return Err(Problem::Limit(table.push_tenants())); }
+    Ok(table)
 }
 
 /// Read the whole table before serving anyone.
 #[partial]
 #[unconfined]
-pub fn read_auth(certificates: &Directory, name: &str) -> Result<(Credentials, Vec<u8>), Errno> {
-    let checked_ms = now()?.boot_ms;
-    let bytes = certificates.read_policy(name)?;
-    let table = parse_auth(bytes.as_slice())?;
+pub fn read_auth(certificates: &Directory, name: &str, limit: usize) -> Result<(Credentials, Vec<u8>), Problem> {
+    let checked_ms = now().map_err(Problem::Read)?.boot_ms;
+    let bytes = certificates.read_policy(name).map_err(Problem::Read)?;
+    let table = parse_auth(bytes.as_slice(), limit)?;
     Ok((Credentials { table, revision: 0, checked_ms }, bytes))
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Drop)]
-enum Problem { Malformed, Read(Errno) }
+pub enum Problem { Malformed, Limit(usize), Read(Errno) }
 
 /// A malformed edit leaves the last complete policy in force. A stalled read, I/O
 /// error or allocation failure cannot renew it. Never hold the lock across file I/O.
@@ -49,8 +51,8 @@ fn refresh(shared: &Shared, certificates: &Directory, name: &str, known: &mut Ve
     let started = micros();
     let checked_ms = now().map_err(Problem::Read)?.boot_ms;
     let bytes = certificates.read_policy(name).map_err(Problem::Read)?;
-    let replacement = if bytes.as_slice() == known.as_slice() { Ok(None) } else { parse_auth(bytes.as_slice()).map(Some) };
-    if let Err(NO_MEMORY) = replacement { return Err(Problem::Read(NO_MEMORY)); }
+    let replacement = if bytes.as_slice() == known.as_slice() { Ok(None) } else { parse_auth(bytes.as_slice(), shared.max_push_tenants).map(Some) };
+    if let Err(Problem::Read(errno)) = replacement { return Err(Problem::Read(errno)); }
     let mut current = shared.auth.lock();
     let previous = current.checked_ms;
     current.checked_ms = checked_ms;
@@ -66,7 +68,7 @@ fn refresh(shared: &Shared, certificates: &Directory, name: &str, known: &mut Ve
         return Ok(());
     }
     current.unlock();
-    replacement.map(|_| ()).map_err(|_| Problem::Malformed)
+    replacement.map(|_| ())
 }
 
 /// Leave half the revocation interval for the read and scheduling. The age check
@@ -82,6 +84,8 @@ pub fn reload(shared: &Shared, certificates: &Directory, auth: &str, mut known: 
             previous = problem;
             match problem {
                 None => tell(&["can use ", auth, " again"]),
+                Some(Problem::Limit(count)) => tell(&["can't use ", auth, ": ", plain(count as u64).as_str(),
+                    " push namespaces exceed max-push-tenants=", plain(shared.max_push_tenants as u64).as_str(), ", keeping the last valid policy"]),
                 Some(Problem::Malformed) => tell(&["can't use ", auth, ": malformed, keeping the last valid policy"]),
                 Some(Problem::Read(errno)) => tell(&["can't use ", auth, ": ", Fault::Disk(errno).explain().as_str(), ", credentials expire after one second without a check"]),
             }
@@ -129,7 +133,7 @@ pub fn keep(shared: &Shared) -> Result<(), Errno> {
 #[unconfined]
 fn own_metrics(shared: &Shared) {
     let mut held = shared.store.take();
-    let envelope = held.engine.own_metrics(shared.store.health().0.detached_readers);
+    let envelope = held.engine.own_metrics(held.detached_readers());
     shared.store.give(held);
     match envelope {
         Ok(envelope) => match shared.store.push(&envelope, metrics_server_core::health::FIGURES as u64) {

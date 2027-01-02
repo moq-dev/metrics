@@ -1712,6 +1712,8 @@ fn a_log_that_is_too_long_for_the_window_is_one_flush() {
     let mut driver = world
         .open(
             StoreConfig {
+                // Keep room for the long unsealed series in the 4 MiB test ring.
+                max_push_tenants: 1,
                 max_points_per_series: 20_000,
                 ..small(LOGGED)
             },
@@ -3289,5 +3291,198 @@ fn complete_series_share_a_cut_and_query_limits() {
             assert!(refused > 0);
             assert!(result.is_err(), "{after} {result:?}");
         });
+    }
+}
+
+fn isolated_retry(emitters: bool) {
+    for checkpoint in [false, true] {
+        let world = World::default();
+        let mut config = small(LOGGED);
+        if emitters {
+            config.max_emitters = 2;
+        } else {
+            config.max_requests = 2;
+        }
+        let mut d = world.open(config, NOW).unwrap();
+        let send = |d: &mut StoreDriver, now: u64, tenant: &str, n: u64| {
+            let id = if tenant == "b" {
+                100
+            } else if emitters {
+                n
+            } else {
+                1
+            };
+            let prefix = if n == 2 { "a/api" } else { tenant };
+            let frame = Frame::new(1, n)
+                .delta(NOW + n, &format!("{tenant}/api"), tenant, n)
+                .encode();
+            d.append_all(
+                now,
+                &source(id, Some(prefix), PrincipalRole::Tenant, &[]),
+                &[&frame],
+                Some((n as u128, NOW + 15 * MINUTE)),
+            )
+        };
+        for n in [1, 2] {
+            assert_eq!(send(&mut d, NOW, "a", n), AppendOutcome::Committed);
+        }
+        if checkpoint {
+            d.flush(NOW).unwrap();
+        }
+        drop(d);
+        let mut d = world.open(config, NOW + 1).unwrap();
+        let busy = AppendOutcome::Refused(StoreError::Backpressure);
+        assert_eq!(send(&mut d, NOW + 1, "a", 3), busy);
+        assert_eq!(send(&mut d, NOW + 1, "b", 4), AppendOutcome::Committed);
+        assert_eq!(send(&mut d, NOW + 1, "a", 1), AppendOutcome::Duplicate);
+        d.flush(NOW + 1).unwrap();
+        drop(d);
+        let mut d = world.open(config, NOW + 2).unwrap();
+        assert_eq!(send(&mut d, NOW + 2, "a", 3), busy);
+        assert_eq!(send(&mut d, NOW + 2, "b", 4), AppendOutcome::Duplicate);
+        let expiry = NOW
+            + if emitters {
+                config.window_ms + MINUTE + 1
+            } else {
+                15 * MINUTE
+            };
+        d.advance_clock(expiry);
+        assert_eq!(send(&mut d, expiry, "a", 3), AppendOutcome::Committed);
+        assert_eq!(send(&mut d, expiry, "a", 3), AppendOutcome::Duplicate);
+        d.flush(expiry).unwrap();
+        assert_eq!(world.stored().total("a"), 6);
+        assert_eq!(world.stored().total("b"), 4);
+    }
+}
+
+#[test]
+fn request_slots_survive_replay_and_expire_per_tenant() {
+    isolated_retry(false);
+}
+
+#[test]
+fn emitter_slots_survive_replay_and_expire_per_tenant() {
+    isolated_retry(true);
+}
+
+#[test]
+fn a_full_policy_can_rotate_then_only_the_oldest_idle_owner_retires() {
+    let world = World::default();
+    let mut config = small(LOGGED);
+    config.max_push_tenants = 10;
+    let mut d = world.open(config, NOW).unwrap();
+    let send = |d: &mut StoreDriver, now, id: u64| {
+        let scope = format!("t{id}");
+        let frame = Frame::new(1, 1).delta(LONG_AGO, &scope, "hits", 1).encode();
+        d.append_all(
+            now,
+            &source(id, Some(&scope), PrincipalRole::Tenant, &[]),
+            &[&frame],
+            Some((id as u128, now + 15 * MINUTE)),
+        )
+    };
+    // One complete incoming policy gets a share before any outgoing digest expires.
+    for id in 1..=20 {
+        assert_eq!(send(&mut d, NOW + id, id), AppendOutcome::Committed);
+    }
+    let full = AppendOutcome::Refused(StoreError::Backpressure);
+    assert_eq!(send(&mut d, NOW + 21, 21), full);
+    d.flush(NOW + 21).unwrap();
+    let later = NOW + config.window_ms + MINUTE + 100;
+    d.advance_clock(later);
+    assert_eq!(send(&mut d, later, 21), AppendOutcome::Committed);
+    // Sender 2 is also idle, but its watermark still protects this historical Delta.
+    assert_eq!(send(&mut d, later, 2), AppendOutcome::Duplicate);
+    drop(d);
+    let mut larger = config;
+    larger.window_ms = HOUR;
+    let mut d = world.open(larger, later).unwrap();
+    assert_eq!(send(&mut d, later, 2), AppendOutcome::Duplicate);
+    assert_eq!(send(&mut d, later, 21), AppendOutcome::Duplicate);
+    // Log replay retires exactly owner 1, even with a longer protection window.
+    // Its name cannot re-enter until one of the 20 retained slots expires.
+    assert_eq!(send(&mut d, later, 1), full);
+    assert_eq!(world.stored().total("hits"), 21);
+}
+
+#[test]
+fn replay_of_an_expired_sender_replacement_uses_the_original_write_decision() {
+    let world = World::default();
+    let mut config = small(LOGGED);
+    config.max_emitters = 1;
+    let mut d = world.open(config, NOW).unwrap();
+    let send = |d: &mut StoreDriver, now, id: u64| {
+        let frame = Frame::new(1, 1).delta(now, "a", "hits", 1).encode();
+        d.append_all(
+            now,
+            &source(id, Some("a"), PrincipalRole::Tenant, &[]),
+            &[&frame],
+            Some((id as u128, now + 15 * MINUTE)),
+        )
+    };
+    assert_eq!(send(&mut d, NOW, 1), AppendOutcome::Committed);
+    d.flush(NOW).unwrap();
+    let later = NOW + config.window_ms + MINUTE + 1;
+    d.advance_clock(later);
+    assert_eq!(send(&mut d, later, 2), AppendOutcome::Committed);
+    drop(d);
+    config.window_ms = HOUR;
+    let mut d = world.open(config, later).unwrap();
+    assert_eq!(send(&mut d, later, 2), AppendOutcome::Duplicate);
+    assert_eq!(world.stored().total("hits"), 2);
+}
+
+#[test]
+fn lowering_push_capacity_preserves_checkpoint_and_unsealed_log_retries() {
+    for checkpoint_at in [0, 3, 6] {
+        let world = World::default();
+        let mut config = small(LOGGED);
+        config.max_push_tenants = 6;
+        let send = |d: &mut StoreDriver, now: u64, tenant: u64, batch: u64| {
+            let name = format!("owner{tenant}");
+            let frame = Frame::new(1, batch)
+                .delta(LONG_AGO, &name, "hits", 1)
+                .encode();
+            d.append_all(
+                now,
+                &source(tenant, Some(&name), PrincipalRole::Tenant, &[]),
+                &[&frame],
+                Some(((tenant * 10 + batch) as u128, now + 15 * MINUTE)),
+            )
+        };
+        let mut d = world.open(config, NOW).unwrap();
+        for tenant in 1..=6 {
+            assert_eq!(send(&mut d, NOW, tenant, 1), AppendOutcome::Committed);
+            if tenant == checkpoint_at {
+                d.flush(NOW).unwrap();
+            }
+        }
+        drop(d);
+        config.max_push_tenants = 1;
+        let mut d = world.open(config, NOW + 1).unwrap();
+        for tenant in 1..=6 {
+            assert_eq!(send(&mut d, NOW + 1, tenant, 1), AppendOutcome::Duplicate);
+        }
+        let busy = AppendOutcome::Refused(StoreError::Backpressure);
+        assert_eq!(send(&mut d, NOW + 1, 1, 2), busy);
+        assert_eq!(send(&mut d, NOW + 1, 7, 1), busy);
+        d.flush(NOW + 1).unwrap();
+        drop(d);
+        let mut d = world.open(config, NOW + 2).unwrap();
+        let still_protected = NOW + 15 * MINUTE;
+        d.advance_clock(still_protected);
+        for tenant in 1..=6 {
+            assert_eq!(
+                send(&mut d, still_protected, tenant, 1),
+                AppendOutcome::Duplicate
+            );
+        }
+        assert_eq!(send(&mut d, still_protected, 7, 1), busy);
+        let later = NOW + config.window_ms + MINUTE + 1;
+        d.advance_clock(later);
+        assert_eq!(send(&mut d, later, 7, 1), AppendOutcome::Committed);
+        assert_eq!(send(&mut d, later, 7, 1), AppendOutcome::Duplicate);
+        d.flush(later).unwrap();
+        assert_eq!(world.stored().total("hits"), 7);
     }
 }

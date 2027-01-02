@@ -3,6 +3,7 @@
 //! A connection has at most one request in memory and one response on its way. While a response waits for its peer nothing
 //! more is read from it. Whoever is too slow is let go.
 
+use metrics_server_core::auth::ReadAuthority;
 use metrics_core::{Grant, PrincipalRole};
 use metrics_query::QueryError;
 use metrics_server_core::auth::{AuthTable, REVOCATION_MS, fresh};
@@ -10,7 +11,7 @@ use metrics_server_core::health;
 use metrics_server_core::http::{self, Request, Response, Route};
 use std::sync::{Leveled, Mutex};
 
-use crate::jobs::{Peer, Pool};
+use crate::jobs::{Peer, Pool, Reservation, Work};
 use crate::foreign;
 use crate::net::{self, Bell, Poll, Watch};
 use crate::store::Store;
@@ -37,6 +38,8 @@ pub struct Shared {
     pub store: Store,
     pub auth: Mutex<Credentials, Leveled>,
     pub pool: Pool,
+    pub writes: Pool,
+    pub max_push_tenants: usize,
     pub wakes: Vec<Bell>,
     pub bell: Bell,
     ghost levels: { auth ≡ specs.at 0 },
@@ -50,8 +53,10 @@ impl Drop for Shared {
 }
 
 impl Shared {
-    pub fn new(store: Store, auth: Credentials, bell: Bell, wakes: Vec<Bell>) -> Shared {
-        Shared { store, auth: Mutex::with_level(auth), pool: Pool::new(), wakes, bell }
+    fn delivery(&self, writing: bool) -> &Pool { if writing { &self.writes } else { &self.pool } }
+
+    pub fn new(store: Store, auth: Credentials, bell: Bell, wakes: Vec<Bell>, words: (u64, u64), max_push_tenants: usize) -> Shared {
+        Shared { store, auth: Mutex::with_level(auth), pool: Pool::new(words.0, 0), writes: Pool::new(words.1, max_push_tenants), max_push_tenants, wakes, bell }
     }
 
     #[partial]
@@ -65,7 +70,7 @@ impl Shared {
 }
 
 #[derive(Drop)]
-enum Action { Reply(Response), Health, Query(Grant, PrincipalRole, bool), Ingest(Grant, PrincipalRole, u64) }
+enum Action { Reply(Response), Health, Query(ReadAuthority, bool), Ingest(Grant, PrincipalRole, u64) }
 
 /// Copy only the grant and role. No reference to a credential escapes the lock.
 #[total]
@@ -73,10 +78,7 @@ fn authorize(auth: &AuthTable, request: &Request<'_>, certificate: Option<&[u8; 
     let (route, principal) = match http::route(request, auth, certificate)? { Ok(found) => found, Err(response) => return Ok(Action::Reply(response)) };
     match route {
         Route::Health => Ok(Action::Health),
-        Route::Query | Route::Prometheus => Ok(Action::Query(match principal.grant() {
-            Grant::Root => Grant::Root,
-            Grant::Prefix(scope) => Grant::parse(scope.as_str()).map_err(QueryError::from_core)?,
-        }, principal.role(), route == Route::Prometheus)),
+        Route::Query | Route::Prometheus => Ok(Action::Query(principal.read()?, route == Route::Prometheus)),
         Route::Ingest => Ok(Action::Ingest(match principal.grant() {
             Grant::Root => Grant::Root,
             Grant::Prefix(scope) => Grant::parse(scope.as_str()).map_err(QueryError::from_core)?,
@@ -135,7 +137,8 @@ struct Connection {
     waiting: bool,
     /// Stays with an authorized request until all its TLS records have drained.
     permit: Option<Permit>,
-    reserved: usize,
+    reserved: u64,
+    writing: bool,
     /// Whether nothing comes from the peer any more, or nothing after what is said already.
     is_deaf: bool,
     is_ending: bool,
@@ -144,7 +147,8 @@ struct Connection {
     /// Header classification and the declared body size, learned before body buffering.
     head_len: usize,
     body_len: usize,
-    ingest_reserved: usize,
+    ingest_reserved: u64,
+    upload_revision: u64,
     /// Body bytes still to discard after a head-first refusal. They are read before TLS closes so the peer sees the response.
     discard: usize,
     classified: bool,
@@ -178,8 +182,8 @@ impl Connection {
         if number == u64::MAX { return None; }
         Some(Connection {
             socket, session: Session { number }, heard: Vec::new(), said: Vec::new(), sent: 0, is_deaf: false, is_ending: false, has_answered: false,
-            head_len: 0, body_len: 0, ingest_reserved: 0, discard: 0, classified: false, watch: Watch::Reads,
-            reply: None, keeps: false, waiting: false, permit: None, reserved: 0, drain_by: 0, until: now.saturating_add(REQUEST_MICROS),
+            head_len: 0, body_len: 0, ingest_reserved: 0, upload_revision: 0, discard: 0, classified: false, watch: Watch::Reads,
+            reply: None, keeps: false, waiting: false, permit: None, reserved: 0, writing: false, drain_by: 0, until: now.saturating_add(REQUEST_MICROS),
         })
     }
 
@@ -272,8 +276,8 @@ impl Connection {
         }
         self.reply = None;
         self.permit = None;
-        if self.reserved != 0 { shared.pool.release(self.reserved); self.reserved = 0; }
-        if self.ingest_reserved != 0 { shared.pool.release_ingest(self.ingest_reserved); self.ingest_reserved = 0; }
+        if self.reserved != 0 { shared.delivery(self.writing).release(Reservation::Job(self.reserved)); self.reserved = 0; }
+        if self.ingest_reserved != 0 { shared.writes.release(Reservation::Upload(self.ingest_reserved)); self.ingest_reserved = 0; }
         if !self.keeps && self.discard == 0 { foreign::finish(self.session.number); self.is_ending = true; }
         self.has_answered = true;
         self.head_len = 0;
@@ -323,47 +327,59 @@ impl Connection {
             }
             let found = {
                 let auth = shared.auth.lock();
-                match http::route_head(&head, &auth.table, certificate) {
-                    Ok(Ok((route, _))) => Ok(Ok(route)),
+                let found = match http::route_head(&head, &auth.table, certificate) {
+                    Ok(Ok((Route::Ingest, principal))) => {
+                        self.upload_revision = auth.revision;
+                        match metrics_server_core::text::own(metrics_server_core::auth::tenant(principal.grant())) {
+                            Ok(name) => Ok(Ok(Some(name))),
+                            Err(error) => Err(error),
+                        }
+                    }
+                    Ok(Ok(_)) => Ok(Ok(None)),
                     Ok(Err(response)) => Ok(Err(response)),
                     Err(error) => Err(error),
-                }
+                };
+                auth.unlock();
+                found
             };
             let found = found.map_err(|_| NO_MEMORY)?;
-            let route = match found {
-                Ok(route) => route,
+            let upload = match found {
+                Ok(upload) => upload,
                 Err(response) => {
                     self.refuse_head(head.len, head.length);
                     self.begin(response)?;
                     return Ok(true);
                 }
             };
-            if route == Route::Ingest && !matches!(head.content_type, Some(value) if value.eq_ignore_ascii_case("application/x-moq-metrics-v4") || value.eq_ignore_ascii_case("application/octet-stream")) {
-                self.refuse_head(head.len, head.length);
-                self.begin(Response::error(415, "unsupported_media_type").map_err(|_| NO_MEMORY)?)?;
-                return Ok(true);
-            }
-            if route == Route::Ingest && !shared.pool.reserve_ingest(head.length) {
-                self.refuse_head(head.len, head.length);
-                self.begin(Response::error(503, "ingest_busy").map_err(|_| NO_MEMORY)?)?;
-                return Ok(true);
+            if let Some(tenant) = upload {
+                if http::ingest_content_type(head.content_type).is_err() {
+                    self.refuse_head(head.len, head.length);
+                    self.begin(Response::error(415, "unsupported_media_type").map_err(|_| NO_MEMORY)?)?;
+                    return Ok(true);
+                }
+                let ticket = shared.writes.submit(peer, self.upload_revision, Work::Upload(tenant.as_str(), head.length))?;
+                if ticket == 0 {
+                    self.refuse_head(head.len, head.length);
+                    self.begin(Response::error(503, "ingest_busy").map_err(|_| NO_MEMORY)?)?;
+                    return Ok(true);
+                }
+                self.ingest_reserved = ticket;
             }
             self.head_len = head.len;
             self.body_len = head.length;
-            self.ingest_reserved = if route == Route::Ingest { head.length } else { 0 };
             self.classified = true;
         }
         if self.heard.len() < self.head_len.saturating_add(self.body_len) { return Ok(false); }
         let (response, len, keeps) = match http::parse(self.heard.as_slice()) {
             Ok(None) => return Ok(false),
             Ok(Some(request)) => {
-                let response = respond(shared, peer, &request, certificate, &mut self.permit)?;
+                let response = respond(shared, peer, &request, certificate, &mut self.permit, self.ingest_reserved, self.upload_revision)?;
                 if response.is_none() && self.ingest_reserved != 0 { self.ingest_reserved = 0; }
-                else if self.ingest_reserved != 0 { shared.pool.release_ingest(self.ingest_reserved); self.ingest_reserved = 0; }
+                else if self.ingest_reserved != 0 { shared.writes.release(Reservation::Upload(self.ingest_reserved)); self.ingest_reserved = 0; }
                 (response, request.len, request.keeps)
             },
             Err(status) => {
-                if self.ingest_reserved != 0 { shared.pool.release_ingest(self.ingest_reserved); self.ingest_reserved = 0; }
+                if self.ingest_reserved != 0 { shared.writes.release(Reservation::Upload(self.ingest_reserved)); self.ingest_reserved = 0; }
                 (Some(Response::error(status, http::code_of(status)).map_err(|_| NO_MEMORY)?), self.heard.len(), false)
             },
         };
@@ -444,7 +460,7 @@ const TURNS: usize = 16;
 
 #[partial]
 #[unconfined]
-fn respond(shared: &Shared, peer: Peer, request: &Request<'_>, certificate: Option<&[u8; 32]>, permit: &mut Option<Permit>) -> Result<Option<Response>, Errno> {
+fn respond(shared: &Shared, peer: Peer, request: &Request<'_>, certificate: Option<&[u8; 32]>, permit: &mut Option<Permit>, upload: u64, upload_revision: u64) -> Result<Option<Response>, Errno> {
     let auth = shared.auth.lock();
     let (revision, checked) = (auth.revision, auth.checked_ms);
     let action = authorize(&auth.table, request, certificate);
@@ -462,7 +478,7 @@ fn respond(shared: &Shared, peer: Peer, request: &Request<'_>, certificate: Opti
             let body = health::report(&last, error.as_str()).map_err(|_| NO_MEMORY)?;
             Response::new(if last.open { 200 } else { 503 }, body)
         }
-        Action::Query(grant, role, prom) => {
+        Action::Query(authority, prom) => {
             *permit = Some(Permit { revision, prom, deadline: u64::MAX });
             let start = micros();
             let params = if prom {
@@ -475,12 +491,16 @@ fn respond(shared: &Shared, peer: Peer, request: &Request<'_>, certificate: Opti
                 start.saturating_add(ms.saturating_mul(1000).min(REQUEST_MICROS)));
             *permit = Some(Permit { revision, prom, deadline });
             let body = if prom { &[] } else { request.body };
-            if shared.pool.submit(peer, revision, grant, role, params, deadline, None, body)? { return Ok(None); }
+            if shared.pool.submit(peer, revision, Work::Query { authority, params, deadline, body })? != 0 { return Ok(None); }
             http::failure(prom, 503, "query_busy").map_err(|_| NO_MEMORY)?
         }
         Action::Ingest(grant, role, principal_id) => {
+            if upload == 0 || revision != upload_revision {
+                return Ok(Some(Response::error(503, "credentials_changed").map_err(|_| NO_MEMORY)?));
+            }
             *permit = Some(Permit { revision, prom: false, deadline: u64::MAX });
-            if shared.pool.submit(peer, revision, grant, role, None, u64::MAX, Some((request.encoding, principal_id, request.emitter, request.content_type)), request.body)? { return Ok(None); }
+            let work = Work::Ingest { grant, role, encoding: request.encoding, principal_id, emitter: request.emitter, content_type: request.content_type, upload, body: request.body };
+            if shared.writes.submit(peer, revision, work)? != 0 { return Ok(None); }
             Response::error(503, "ingest_busy").map_err(|_| NO_MEMORY)?
         },
     };
@@ -521,30 +541,35 @@ pub fn work(shared: &Shared, listener: Descriptor, sessions: usize, number: usiz
     let mut tokens = Vec::new();
     // Those that didn't get to wait for their peer, and have another turn after the others.
     let mut again: Vec<usize> = Vec::new();
+    let mut going = Vec::new();
     let mut swept = micros();
     let mut revision = shared.revision();
     loop {
         let wait = worker.earliest.saturating_sub(micros()).div_ceil(1000).min(REVOCATION_MS / 2);
         worker.poll.wait(if again.is_empty() { wait as u32 } else { 0 }, &mut tokens)?;
         let now = micros();
-        let going = std::mem::take(&mut again);
-        for at in &going { if worker.serve(*at) { again.try_push(*at).map_err(|_| NO_MEMORY)?; } }
+        going.clear();
+        std::mem::swap(&mut going, &mut again);
+        for at in &going { if worker.serve(*at) { worker.schedule(*at, &mut again); } }
         for token in &tokens {
             match *token {
                 BELL => return Ok(()),
                 LISTENER => worker.welcome()?,
                 COMPLETED => {
                     wake.clear()?;
-                    while let Some(done) = shared.pool.completed(number) {
-                        let at = done.peer.at;
-                        let charge = done.charge;
-                        if !worker.deliver(done) { shared.pool.release(charge); }
-                        else if worker.serve(at) { again.try_push(at).map_err(|_| NO_MEMORY)?; }
+                    for writing in [false, true] {
+                        let pool = shared.delivery(writing);
+                        while let Some(done) = pool.completed(number) {
+                            let at = done.peer.at;
+                            let ticket = done.ticket;
+                            if !worker.deliver(done, writing) { pool.release(Reservation::Job(ticket)); }
+                            else if worker.serve(at) { worker.schedule(at, &mut again); }
+                        }
                     }
                 }
                 other => {
                     let at = usize::try_from(other.saturating_sub(FIRST)).unwrap_or(usize::MAX);
-                    if !going.contains(&at) && !again.contains(&at) && worker.serve(at) { again.try_push(at).map_err(|_| NO_MEMORY)?; }
+                    if !going.contains(&at) && !again.contains(&at) && worker.serve(at) { worker.schedule(at, &mut again); }
                 }
             }
         }
@@ -554,11 +579,11 @@ pub fn work(shared: &Shared, listener: Descriptor, sessions: usize, number: usiz
         if current != revision || now >= worker.earliest {
             revision = current;
             worker.earliest = u64::MAX;
-            for (at, place) in worker.connections.iter().enumerate() {
-                if let Some(connection) = place {
+            for at in 0..worker.connections.len() {
+                if let Some(Some(connection)) = worker.connections.get(at) {
                     if let Some(permit) = connection.permit {
                         if Some(permit.revision) != current || (connection.waiting && now >= permit.deadline) {
-                            again.try_push(at).map_err(|_| NO_MEMORY)?;
+                            worker.schedule(at, &mut again);
                         } else if connection.waiting { worker.earliest = worker.earliest.min(permit.deadline); }
                     }
                 }
@@ -594,7 +619,7 @@ impl Worker<'_> {
     /// the completion is discarded, even if the same place has since been reused.
     #[partial]
     #[unconfined]
-    fn deliver(&mut self, done: crate::jobs::Done) -> bool {
+    fn deliver(&mut self, done: crate::jobs::Done, writing: bool) -> bool {
         if let Some(place) = self.connections.get_mut(done.peer.at) {
             if let Some(connection) = place {
                 if connection.waiting && connection.session.number == done.peer.session {
@@ -608,7 +633,7 @@ impl Worker<'_> {
                         // Partial writes never extend this limit.
                         let extra = (response.body.len() as u64).saturating_mul(IDLE_MICROS) / metrics_server_core::text::MAX_ANSWER as u64;
                         connection.drain_by = connection.until.saturating_add(extra);
-                        if connection.begin(response).is_ok() { connection.reserved = done.charge; return true; }
+                        if connection.begin(response).is_ok() { connection.writing = writing; connection.reserved = done.ticket; return true; }
                     }
                     *place = None;
                 }
@@ -634,14 +659,17 @@ impl Worker<'_> {
             connection.watch = watch;
             if self.poll.change(&connection.socket, FIRST.saturating_add(at as u64), watch).is_err() { fate = Fate::Ends; }
         }
-        if fate == Fate::Ends {
-            let reserved = connection.reserved;
-            let ingest_reserved = connection.ingest_reserved;
-            *place = None;
-            if reserved != 0 { self.shared.pool.release(reserved); }
-            if ingest_reserved != 0 { self.shared.pool.release_ingest(ingest_reserved); }
-        }
+        if fate == Fate::Ends { close(self.shared, place); }
         fate == Fate::Goes
+    }
+
+    /// A failed reschedule must not strand a peer with no epoll interest.
+    #[partial]
+    #[unconfined]
+    fn schedule(&mut self, at: usize, again: &mut Vec<usize>) {
+        if !again.contains(&at) && again.try_push(at).is_err() {
+            if let Some(place) = self.connections.get_mut(at) { close(self.shared, place); }
+        }
     }
 
     /// Lets go of whoever is too slow, and lets others in again.
@@ -652,15 +680,20 @@ impl Worker<'_> {
             if let Some(connection) = place {
                 // Queueing and evaluation are server time. Delivery starts a fresh peer deadline.
                 if !connection.waiting && (connection.until < now || (connection.reserved != 0 && connection.drain_by < now)) {
-                    let reserved = connection.reserved;
-                    let ingest_reserved = connection.ingest_reserved;
-                    *place = None;
-                    if reserved != 0 { self.shared.pool.release(reserved); }
-                    if ingest_reserved != 0 { self.shared.pool.release_ingest(ingest_reserved); }
+                    close(self.shared, place);
                 }
             }
         }
         if self.is_full { self.is_full = false; self.poll.change(&self.listener, LISTENER, Watch::Reads)?; }
         Ok(())
+    }
+}
+
+#[partial]
+#[unconfined]
+fn close(shared: &Shared, place: &mut Option<Connection>) {
+    if let Some(connection) = place.take() {
+        if connection.reserved != 0 { shared.delivery(connection.writing).release(Reservation::Job(connection.reserved)); }
+        if connection.ingest_reserved != 0 { shared.writes.release(Reservation::Upload(connection.ingest_reserved)); }
     }
 }

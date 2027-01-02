@@ -29,6 +29,7 @@ impl Server {
     pub fn new(settings: &str, auth: &str, wall_ms: u64, boot_ms: u64) -> Result<Server, &'static str> {
         let config = read_lines(settings).map_err(explain)?;
         let auth = AuthTable::parse(auth).map_err(|_| "the credentials can't be read")?;
+        if auth.push_tenants() > config.store.max_push_tenants as usize { return Err("too many push namespaces for max-push-tenants"); }
         let engine = Engine::new(&config, 1, 2, Reading::new(wall_ms, boot_ms)).map_err(explain)?;
         Ok(Server { journal: Journal::new(), engine, auth, objects: MockStore::new().map_err(|_| "out of memory")? })
     }
@@ -92,7 +93,7 @@ impl Server {
     pub fn reference(&mut self, bytes: &[u8]) -> Result<String, QueryError> {
         let request = parse(bytes).map_err(|_| QueryError::Invalid)?.ok_or(QueryError::Invalid)?;
         let Ok((Route::Query, principal)) = route(&request, &self.auth, None)? else { return Err(QueryError::Unauthorized); };
-        let question = Question::new(&Asked::parse(request.body)?, principal.grant(), self.engine.now_ms())?;
+        let question = Question::new(&Asked::parse(request.body)?, principal.read()?.grant(), self.engine.now_ms())?;
         let frame = history(self.engine.open(&question)?, &mut self.objects)?;
         crate::answer::reference(&question, frame, &self.engine.seeds())
     }
@@ -201,7 +202,7 @@ fn compact(engine: &mut Engine, objects: &mut MockStore, tenant: &str) -> Result
 }
 
 fn answer(engine: &mut Engine, objects: &mut MockStore, request: &Request<'_>, principal: &Principal) -> Result<String, QueryError> {
-    let question = Question::new(&Asked::parse(request.body)?, principal.grant(), engine.now_ms())?;
+    let question = Question::new(&Asked::parse(request.body)?, principal.read()?.grant(), engine.now_ms())?;
     let frame = history(engine.open(&question)?, objects)?;
     engine.answer(&question, frame)
 }

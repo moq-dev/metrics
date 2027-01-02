@@ -6,7 +6,8 @@
 
 use std::sync::{Condvar, Leveled, Mutex};
 
-use metrics_core::{Grant, PrincipalRole, SeededState, TimeRange};
+use metrics_server_core::auth::ReadAuthority;
+use metrics_core::{Grant, SeededState, TimeRange};
 use metrics_ring::CommitSummary;
 use metrics_query::parse::parse_authorized;
 use metrics_server_core::health;
@@ -36,16 +37,17 @@ enum Pages<'a, 'b> { Detached(&'a RangeReader<'b>), Registered(StreamId) }
 pub struct Held {
     pub engine: Engine,
     pins: Vec<Pin>,
+    last_pin: u64,
     log: Log,
     journal: Journal,
     /// The last thing that went wrong without failing a call.
     error: Option<Fault>,
 }
 
-/// A socket session can have only one outstanding range. Keep its possible input hashes
+/// Each detached read has its own lifetime. Keep its possible input hashes
 /// with the writer, so expiration can still reclaim unrelated blocks during the read.
 #[derive(Drop)]
-struct Pin { session: u64, hashes: Vec<BlockHash> }
+struct Pin { pin_id: u64, hashes: Vec<BlockHash> }
 
 #[derive(Drop)]
 struct Slot {
@@ -95,7 +97,7 @@ impl Store {
         objects.load_expired(engine.store_mut()).map_err(disk)?;
         let seeds = engine.seeds();
         let held = Held {
-            engine, pins: Vec::new(), log, journal: Journal::new(), error: None,
+            engine, pins: Vec::new(), last_pin: 0, log, journal: Journal::new(), error: None,
         };
         let slot = Slot { health: (health::snapshot(&held.engine), None), writer: Some(held) };
         Ok(Store { seeds, held: Mutex::with_level(slot), changed: Condvar::new(), cache: Mutex::with_level(BlockCache::seeded(cache_bytes, seed).map_err(store)?), objects })
@@ -130,7 +132,7 @@ impl Store {
     #[unconfined]
     pub fn give(&self, held: Held) {
         let mut health = (health::snapshot(&held.engine), held.error);
-        health.0.detached_readers = held.pins.len() as u64;
+        health.0.detached_readers = held.detached_readers();
         let mut writer = Some(held);
         let mut slot = self.held.lock();
         slot.health = health;
@@ -193,18 +195,18 @@ impl Store {
 
     #[partial]
     #[unconfined]
-    pub fn answer(&self, session: u64, params: Option<&metrics_server_core::prom::Parameters>, deadline: u64,
-                  body: &[u8], grant: &Grant, role: PrincipalRole) -> Result<Option<String>, Fault> {
+    pub fn answer(&self, params: Option<&metrics_server_core::prom::Parameters>, deadline: u64,
+                  body: &[u8], authority: &ReadAuthority) -> Result<Option<String>, Fault> {
         let result = if let Some(params) = params {
             let now = self.health().0;
             if !now.open { Ok(None) }
             else if crate::sys::micros() >= deadline { Err(Fault::Timeout) }
             else {
-                let reader = crate::promql::Reader { store: self, session, grant, role, deadline };
+                let reader = crate::promql::Reader { store: self, authority, deadline };
                 let answer = reader.answer(params, now.now_ms);
                 if crate::sys::micros() >= deadline { Err(Fault::Timeout) } else { answer }
             }
-        } else { self.read_range(session, body, grant) };
+        } else { self.read_range(body, authority) };
         let mut held = self.take();
         let totals = &mut held.engine.totals;
         totals.queries = totals.queries.saturating_add(1);
@@ -215,32 +217,32 @@ impl Store {
 
     #[partial]
     #[unconfined]
-    fn read_range(&self, session: u64, body: &[u8], grant: &Grant) -> Result<Option<String>, Fault> {
+    fn read_range(&self, body: &[u8], authority: &ReadAuthority) -> Result<Option<String>, Fault> {
         let asked = Asked::parse(body).map_err(query)?;
         let now = self.health().0;
         if !now.open { return Ok(None); }
-        let question = Question::new(&asked, grant, now.now_ms).map_err(query)?;
-        let Some((reader, seeds)) = self.snapshot(session, Read::Plan(&question), u64::MAX)? else { return Ok(None); };
+        let question = Question::new(&asked, authority.grant(), now.now_ms).map_err(query)?;
+        let Some((reader, seeds)) = self.snapshot(Read::Plan(&question), u64::MAX)? else { return Ok(None); };
         Ok(Some(metrics_server_core::answer::answer(&question, reader.finish().map_err(query)?, &seeds).map_err(query)?))
     }
 
     #[partial]
     #[unconfined]
-    pub fn scan<'a>(&self, session: u64, scan: &'a RawScan, start: Option<u64>, end: u64, deadline: u64) -> Result<Option<RangeReader<'a>>, Fault> {
-        Ok(self.snapshot(session, Read::Raw(scan, start, end), deadline)?.map(|cut| cut.0))
+    pub fn scan<'a>(&self, scan: &'a RawScan, start: Option<u64>, end: u64, deadline: u64) -> Result<Option<RangeReader<'a>>, Fault> {
+        Ok(self.snapshot(Read::Raw(scan, start, end), deadline)?.map(|cut| cut.0))
     }
 
     #[partial]
     #[unconfined]
-    fn snapshot<'a>(&self, session: u64, read: Read<'a>, deadline: u64) -> Result<Option<(RangeReader<'a>, SeededState)>, Fault> {
+    fn snapshot<'a>(&self, read: Read<'a>, deadline: u64) -> Result<Option<(RangeReader<'a>, SeededState)>, Fault> {
         let mut held = self.take();
         let seeds = held.engine.seeds();
-        let opened = held.open(self, session, read);
+        let opened = if held.is_steady() { held.open(self, read) } else { Ok(None) };
         self.give(held);
-        let Some(reader) = opened? else { return Ok(None); };
+        let Some((reader, pin_id)) = opened? else { return Ok(None); };
         let result = self.history(reader, deadline);
         let mut held = self.take();
-        held.pins.retain(|pin| pin.session != session);
+        held.unpin(pin_id);
         self.give(held);
         Ok(Some((result?, seeds)))
     }
@@ -449,6 +451,10 @@ fn cached_page(cache: &mut BlockCache, key: &str, page: usize) -> Result<Option<
 enum Wants { Block(String), Plan, Nothing }
 
 impl Held {
+    pub fn detached_readers(&self) -> u64 { self.pins.len() as u64 }
+
+    fn unpin(&mut self, pin_id: u64) { self.pins.retain(|pin| pin.pin_id != pin_id); }
+
     pub fn leased(&self) -> Result<metrics_compact::set::BlockSet, Fault> {
         let mut leased = self.engine.store().leased().map_err(query)?;
         for pin in &self.pins {
@@ -618,8 +624,7 @@ impl Held {
     /// Starts a reader for a question. Nothing if nobody is served now.
     #[partial]
     #[unconfined]
-    fn open<'a>(&mut self, store_of: &Store, session: u64, read: Read<'a>) -> Result<Option<RangeReader<'a>>, Fault> {
-        if !self.is_steady() { return Ok(None); }
+    fn open<'a>(&mut self, store_of: &Store, read: Read<'a>) -> Result<Option<(RangeReader<'a>, u64)>, Fault> {
         self.make_readable(store_of)?;
         let mut reader = match read {
             Read::Plan(question) => self.engine.open(question),
@@ -636,8 +641,10 @@ impl Held {
         }
         reader.offered().map_err(query)?;
         let hashes = reader.listed().map_err(query)?;
-        self.pins.try_push(Pin { session, hashes }).map_err(|_| Fault::Store(StoreError::Allocation))?;
-        Ok(Some(reader))
+        let pin_id = self.last_pin.checked_add(1).ok_or(Fault::Store(StoreError::Limit))?;
+        self.pins.try_push(Pin { pin_id, hashes }).map_err(|_| Fault::Store(StoreError::Allocation))?;
+        self.last_pin = pin_id;
+        Ok(Some((reader, pin_id)))
     }
 
     #[partial]

@@ -50,7 +50,38 @@ enum Proof {
 #[derive(Drop)]
 pub struct Principal { proof: Proof, grant: Grant, role: PrincipalRole, may_subscribe: bool, may_push: bool }
 
+/// Only a subscriber can issue this authority. A prefix and every scope
+/// beneath it belong to the same top-level namespace.
+#[derive(Drop)]
+pub struct ReadAuthority { grant: Grant }
+
+impl ReadAuthority {
+    pub fn grant(&self) -> &Grant { &self.grant }
+}
+
+fn readable(role: PrincipalRole, grant: &Grant) -> bool {
+    match grant {
+        Grant::Root => !matches!(role, PrincipalRole::Tenant),
+        Grant::Prefix(scope) => role.allows_read(scope),
+    }
+}
+
+pub fn tenant(grant: &Grant) -> &str {
+    match grant { Grant::Root => "", Grant::Prefix(scope) => metrics_store::source::tenant_of(scope.as_str()) }
+}
+
 impl Principal {
+    pub fn read(&self) -> Result<ReadAuthority, QueryError>
+        ensures { (authority : _) → result ≡ Ok authority → self.now.may_subscribe ≡ true }
+    {
+        if !self.may_subscribe || !readable(self.role, &self.grant) { return Err(QueryError::Unauthorized); }
+        let grant = match &self.grant {
+            Grant::Root => Grant::Root,
+            Grant::Prefix(scope) => Grant::parse(scope.as_str()).map_err(of_core)?,
+        };
+        Ok(ReadAuthority { grant })
+    }
+
     pub fn grant(&self) -> &Grant { &self.grant }
     pub fn role(&self) -> PrincipalRole { self.role }
 
@@ -69,7 +100,7 @@ impl Principal {
 }
 
 #[derive(Drop)]
-pub struct AuthTable { principals: Vec<Principal>, revoked: Vec<BlockHash> }
+pub struct AuthTable { push_tenants: usize, principals: Vec<Principal>, revoked: Vec<BlockHash> }
 
 fn of_core(error: CoreError) -> QueryError { match error { CoreError::Invalid => QueryError::Invalid, CoreError::Allocation => QueryError::Allocation } }
 
@@ -90,7 +121,8 @@ fn half(text: &str) -> Result<u128, QueryError> {
 }
 
 impl AuthTable {
-    pub fn new() -> AuthTable { AuthTable { principals: Vec::new(), revoked: Vec::new() } }
+    pub fn new() -> AuthTable { AuthTable { push_tenants: 0, principals: Vec::new(), revoked: Vec::new() } }
+    pub fn push_tenants(&self) -> usize { self.push_tenants }
     pub fn len(&self) -> usize { self.principals.len() }
 
     /// Reads all of a file, or refuses all of it.
@@ -118,6 +150,19 @@ impl AuthTable {
             at = document.next(0, place);
         }
         if table.principals.is_empty() { return Err(QueryError::Invalid); }
+        // Size active HTTP writers by distinct authenticated namespaces. A
+        // second bearer or a more specific grant consumes no additional share.
+        let mut writers: Vec<&str> = Vec::new();
+        for principal in &table.principals {
+            let hash = match principal.proof { Proof::Token(hash) | Proof::Certificate(hash) => hash };
+            if principal.may_push && !table.is_revoked(hash) {
+                let name = tenant(principal.grant());
+                if let Err(at) = writers.binary_search_by(|item| (*item).cmp(name)) {
+                    writers.try_insert(at, name).map_err(|_| QueryError::Allocation)?;
+                }
+            }
+        }
+        table.push_tenants = writers.len();
         Ok(table)
     }
 
@@ -191,10 +236,7 @@ fn principal(document: &Document, at: usize) -> Result<Principal, QueryError> {
         inside = document.next(at, place);
     }
     let (Some(proof), Some(role)) = (proof, role) else { return Err(QueryError::Invalid); };
-    let grant = match grant {
-        Some(grant) => grant,
-        // All scopes are never what a tenant's credential means.
-        None => if role == PrincipalRole::Tenant { return Err(QueryError::Invalid); } else { Grant::Root },
-    };
+    let grant = grant.unwrap_or(Grant::Root);
+    if !readable(role, &grant) { return Err(QueryError::Invalid); }
     Ok(Principal { proof, grant, role, may_subscribe, may_push })
 }

@@ -49,6 +49,18 @@ function conversation(bytes) {
 
 replay(api, "metrics_server_core", {
 	conversation,
+	admission(bytes) {
+		const queue = own.Admission.new(2n, 6n, 2n, 4n, 4n);
+		const bodies = own.Admission.new(0n, 12n, 4n, 12n, 4n);
+		const results = [];
+		for (let i = 0; i < bytes.length; i += 2) {
+			const op = bytes[i], id = BigInt(bytes[i + 1]);
+			results.push(op < 3 ? inner(own.Admission.submit(queue, text(String(op)))) : op === 3 ? own.Admission.dispatch(queue)
+				: op === 5 ? inner(own.Admission.reserve(bodies, text(String(id % 3n)), id % 5n)) : op === 6 ? Number(own.Admission.release(bodies, id))
+				: Number(op === 4 ? own.Admission.finish(queue, id, 1n) : own.Admission.release(queue, id)));
+		}
+		return results.join(",");
+	},
 	request: (bytes) => shown(own.http_case(api.copy(bytes)), string),
 	settings: (bytes) => shown(own.config_case(api.copy(bytes)), (said) => types.str.split(said)),
 	credentials: (bytes) => shown(own.auth_case(api.copy(bytes), text("root")), String),

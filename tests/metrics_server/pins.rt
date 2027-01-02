@@ -1,0 +1,25 @@
+
+#[partial]
+#[unconfined]
+pub fn test_open<'a>(store: &Store, scan: &'a RawScan, start: u64, end: u64) -> Result<(RangeReader<'a>, u64), Fault> {
+    let invalid = Fault::Store(StoreError::Invalid);
+    let mut held = store.take();
+    let read = Read::Raw(scan, Some(start), end);
+    let (_, first) = held.open(store, read)?.ok_or(invalid)?;
+    let (reader, second) = held.open(store, read)?.ok_or(invalid)?;
+    if first >= second || reader.listed().map_err(query)?.is_empty() { return Err(invalid); }
+    held.unpin(first);
+    if held.detached_readers() != 1 { return Err(invalid); }
+    store.give(held);
+    Ok((reader, second))
+}
+
+#[partial]
+#[unconfined]
+pub fn test_finish(store: &Store, reader: RangeReader<'_>, second: u64) -> Result<(), Fault> {
+    store.history(reader, u64::MAX)?;
+    let mut held = store.take();
+    held.unpin(second);
+    store.give(held);
+    Ok(())
+}

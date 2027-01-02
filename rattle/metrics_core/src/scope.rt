@@ -39,6 +39,15 @@ fn depth(text: &str) -> Option<u8>
     ensures accepts { specs.ValidScope text.now → (n : ℕ) × (result ≡ Some n) }
 {
     if !valid_text(text, MAX_SCOPE_BYTES) { return None; }
+    text_depth(text)
+}
+
+fn text_depth(text: &str) -> Option<u8>
+    requires { specs.Text text.now 4096 }
+    ensures checks { (n : ℕ) → result ≡ Some n → specs.ValidScope text.now }
+    ensures counted { (n : ℕ) → result ≡ Some n → n ≡ specs.scope_depth text.now }
+    ensures accepts { specs.ValidScope text.now → (n : ℕ) × (result ≡ Some n) }
+{
     let bytes = text.as_bytes();
     let mut start = 0usize;
     let mut parts = 1u8;
@@ -89,7 +98,20 @@ impl Scope {
         ensures rejects { result ≡ Err types.scope-CoreError.Invalid → ¬ (specs.ValidScope text.now) }
         ensures allocation { result ≡ Err types.scope-CoreError.Allocation → specs.ValidScope text.now }
     {
-        let Some(parts) = depth(text) else { return Err(CoreError::Invalid); };
+        if !valid_text(text, MAX_SCOPE_BYTES) { return Err(CoreError::Invalid); }
+        Self::parse_text(text)
+    }
+
+    /// Parse the path grammar after a dictionary has checked the text.
+    pub fn parse_text(text: &str) -> Result<Scope, CoreError>
+        requires { specs.Text text.now 4096 }
+        ensures { (scope : _) → result ≡ Ok scope → scope.text ≡ text.now }
+        ensures counted { (scope : _) → result ≡ Ok scope → scope.depth ≡ specs.scope_depth text.now }
+        ensures accepts { specs.ValidScope text.now → ((v : _) × (result ≡ Ok v)) ⊎ (result ≡ Err types.scope-CoreError.Allocation) }
+        ensures rejects { result ≡ Err types.scope-CoreError.Invalid → ¬ (specs.ValidScope text.now) }
+        ensures allocation { result ≡ Err types.scope-CoreError.Allocation → specs.ValidScope text.now }
+    {
+        let Some(parts) = text_depth(text) else { return Err(CoreError::Invalid); };
         let mut owned = String::new();
         if owned.try_push_str(text).is_err() { return Err(CoreError::Allocation); }
         Ok(Scope { text: owned, depth: parts })

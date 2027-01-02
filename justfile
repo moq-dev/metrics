@@ -148,6 +148,21 @@ bench-block:
     rustc --edition=2024 -C opt-level=3 tests/bench/block.rs --extern "metrics_block=$out/libmetrics_block.rlib" -o "$out/bench"
     "$out/bench"
 
+# Run under quest gate. Pass core, sketch, wire or ring to isolate a workload.
+bench-ring *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out=.tmp/bench-ring
+    libs=()
+    for crate in metrics_core metrics_sketch metrics_wire metrics_ring; do
+        snek fetch "$crate"
+        snek rs emit "$crate" --out "$out/$crate"
+        rustc --edition=2024 -C opt-level=3 -C codegen-units=1 --crate-type=lib --crate-name "$crate" "$out/$crate/lib.rs" --out-dir "$out"
+        libs+=(--extern "$crate=$out/lib$crate.rlib")
+    done
+    rustc --edition=2024 -C opt-level=3 tests/bench/ring.rs "${libs[@]}" -o "$out/bench"
+    "$out/bench" {{args}}
+
 # Measure what a sample and a tick cost with 10,000 series and 20 live views.
 bench-live:
     #!/usr/bin/env bash

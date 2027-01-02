@@ -16,13 +16,23 @@ const DECODE_STRING_OVERHEAD: usize = 16;
 const DECODE_VECTOR_OVERHEAD: usize = 24;
 // Fixed wire accounting across targets. Allow the 64-bit layout of two
 // strings, a labels vector, a payload vector and temporality or two u64s.
-// A point includes its timestamp, discriminant and inline histogram.
+// A group index holds two u16s. Events have no index.
 const RECORD_BYTES: usize = 128;
-const POINT_BYTES: usize = 160;
+const GROUP_BYTES: usize = RECORD_BYTES + 4;
 const PAIR_BYTES: usize = 48;
 const STRING_BYTES: usize = 24;
-/// Four 64-bit indices in each branch or leaf of the transient dictionary index.
-const NODE_BYTES: usize = 32;
+// Use the 64-bit MIR layouts even on wasm32 so admission stays identical.
+// Counters include an optional start even for deltas. Histogram runs are separate.
+fn point_bytes(kind: SeriesKind) -> usize {
+    match kind {
+        SeriesKind::DeltaHistogram { .. } | SeriesKind::CumulativeHistogram => 136,
+        SeriesKind::DeltaCounterInt { .. } | SeriesKind::DeltaCounterFloat { .. }
+        | SeriesKind::CumulativeCounterInt | SeriesKind::CumulativeCounterFloat => 40,
+        SeriesKind::GaugeInt | SeriesKind::GaugeFloat => 24,
+        SeriesKind::UntypedEndOfSeries => 8,
+    }
+}
+
 // The fewest bytes that one item of each list takes in a frame, and so what a count has to have left behind it.
 /// A length and the one byte that no string is without.
 const MIN_TEXT_BYTES: usize = 2;
@@ -45,14 +55,11 @@ impl DecodeBudget {
         ensures { (result.used ≡ 0) × (result.points ≡ 0) }
     { DecodeBudget { used: 0, points: 0 } }
 
-    fn points(&mut self, count: usize) -> Result<(), WireError>
-
-
-    {
+    fn points(&mut self, count: usize, kind: SeriesKind) -> Result<(), WireError> {
         if count == 0 { return Err(WireError::NonCanonical); }
         self.points = self.points.checked_add(count).ok_or(WireError::Overflow)?;
         if self.points > MAX_BATCH_SAMPLES { return Err(WireError::Limit); }
-        self.charge_vector(count, POINT_BYTES)
+        self.charge_vector(count, point_bytes(kind))
     }
 
     fn charge(&mut self, bytes: usize) -> Result<(), WireError>
@@ -128,9 +135,7 @@ fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), WireError>
 {
     if bytes.len() > MAX_DECODED_BYTES { return Err(WireError::Limit); }
     put_varint(out, bytes.len() as u64)?;
-    if out.try_reserve(bytes.len()).is_err() { return Err(WireError::Allocation); }
-    for byte in bytes { put_byte(out, *byte)?; }
-    Ok(())
+    out.try_extend_from_copies(bytes).map_err(|_| WireError::Allocation)
 }
 
 fn get_bytes<'a>(data: &'a [u8], at: &mut usize, max: usize) -> Result<&'a [u8], WireError>
@@ -422,40 +427,46 @@ fn before_tail(data: &[u8], later: usize, item_bytes: usize) -> Result<&[u8], Wi
     data.get(0..end).ok_or(WireError::Truncated)
 }
 
-fn put_index(out: &mut Vec<u8>, dict: &Dictionary<'_>, text: &str, budget: &mut DecodeBudget) -> Result<(), WireError>
+fn put_index<'a>(out: &mut Vec<u8>, dict: &mut Dictionary<'a>, text: &'a str, budget: &mut DecodeBudget) -> Result<(), WireError>
 {
     budget.charge_string(text.len())?;
-    put_u64(out, dict.index(text)?)
+    put_u64(out, dict.intern(text)?)
+}
+
+#[derive(Copy, Clone, Drop)]
+struct Name<'a> {
+    text: &'a str,
+    ghost clean: { Text text.now 4096 },
 }
 
 /// The dictionary of a frame that is being read. Its strings are in the order of their first use, so `used` is both how
 /// many had one so far and the only index that can come next for the first time.
 #[derive(Drop)]
 struct Names<'a> {
-    texts: Vec<&'a str>,
+    texts: Vec<Name<'a>>,
     used: usize,
 }
 
 fn get_index<'a>(data: &[u8], at: &mut usize, names: &mut Names<'a>, budget: &mut DecodeBudget) -> Result<&'a str, WireError>
+    ensures { (text : _) → result ≡ Ok text → Text text.now 4096 }
 {
     let index = usize::try_from(get_u64(data, at)?).map_err(|_| WireError::Invalid)?;
-    let text = *names.texts.get(index).ok_or(WireError::Invalid)?;
+    let text = names.texts.get(index).ok_or(WireError::Invalid)?.text;
     if index > names.used { return Err(WireError::NonCanonical); }
     if index == names.used { names.used = names.used.checked_add(1).ok_or(WireError::Overflow)?; }
     budget.charge_string(text.len())?;
     Ok(text)
 }
 
-fn put_metadata(out: &mut Vec<u8>, dict: &Dictionary<'_>, scope: &Scope, name: &str, labels: &Labels, budget: &mut DecodeBudget) -> Result<(), WireError>
+fn put_metadata<'a>(out: &mut Vec<u8>, dict: &mut Dictionary<'a>, scope: &'a Scope, name: &'a str, labels: &'a Labels, budget: &mut DecodeBudget) -> Result<(), WireError>
 {
     put_index(out, dict, scope.as_str(), budget)?;
     put_index(out, dict, name, budget)?;
     put_labels(out, dict, labels, budget)
 }
 
-fn put_labels(out: &mut Vec<u8>, dict: &Dictionary<'_>, labels: &Labels, budget: &mut DecodeBudget) -> Result<(), WireError>
+fn put_labels<'a>(out: &mut Vec<u8>, dict: &mut Dictionary<'a>, labels: &'a Labels, budget: &mut DecodeBudget) -> Result<(), WireError>
 {
-    labels.validate()?;
     budget.charge_vector(labels.pairs.len(), PAIR_BYTES)?;
     put_u64(out, labels.pairs.len() as u64)?;
     for label in &labels.pairs {
@@ -470,8 +481,12 @@ fn get_metadata(data: &[u8], at: &mut usize, names: &mut Names<'_>, budget: &mut
 {
     let scope = get_index(data, at, names, budget)?;
     let name = get_index(data, at, names, budget)?;
-    let (scope, name) = own_names(scope, name)?;
-    Ok((scope, name, get_labels(data, at, names, budget)?))
+    if name.len() > MAX_NAME_BYTES { return Err(WireError::Invalid); }
+    let scope = Scope::parse_text(scope).map_err(|error| match error {
+        metrics_core::CoreError::Invalid => WireError::Invalid,
+        metrics_core::CoreError::Allocation => WireError::Allocation,
+    })?;
+    Ok((scope, own(name)?, get_labels(data, at, names, budget)?))
 }
 
 fn get_labels(data: &[u8], at: &mut usize, names: &mut Names<'_>, budget: &mut DecodeBudget) -> Result<Labels, WireError>
@@ -484,14 +499,13 @@ fn get_labels(data: &[u8], at: &mut usize, names: &mut Names<'_>, budget: &mut D
     for _ in 0..count {
         let key = get_index(data, at, names, budget)?;
         let value = get_index(data, at, names, budget)?;
-        pairs.try_push(Label::new(key, value)?).map_err(|_| WireError::Allocation)?;
+        pairs.try_push(Label::from_text(key, value)?).map_err(|_| WireError::Allocation)?;
     }
     Labels::new(pairs)
 }
 
-fn put_group(out: &mut Vec<u8>, dict: &Dictionary<'_>, group: &SeriesGroup, budget: &mut DecodeBudget) -> Result<(), WireError>
+fn put_group<'a>(out: &mut Vec<u8>, dict: &mut Dictionary<'a>, group: &'a SeriesGroup, budget: &mut DecodeBudget) -> Result<(), WireError>
 {
-    group.validate()?;
     put_metadata(out, dict, &group.scope, &group.name, &group.labels, budget)?;
     put_kind(out, group.kind)?;
     put_points(out, group.kind, &group.points, budget)
@@ -499,7 +513,7 @@ fn put_group(out: &mut Vec<u8>, dict: &Dictionary<'_>, group: &SeriesGroup, budg
 
 fn put_points(out: &mut Vec<u8>, kind: SeriesKind, points: &SeriesPoints, budget: &mut DecodeBudget) -> Result<(), WireError>
 {
-    budget.points(points.len())?;
+    budget.points(points.len(), kind)?;
     put_u64(out, points.len() as u64)?;
     let mut last = None;
     for index in 0..points.len() {
@@ -523,9 +537,7 @@ fn get_group(data: &[u8], at: &mut usize, names: &mut Names<'_>, budget: &mut De
     let (scope, name, labels) = get_metadata(data, at, names, budget)?;
     let kind = get_kind(data, at)?;
     let points = get_points(data, at, kind, budget)?;
-    let group = SeriesGroup { scope, name, labels, kind, points };
-    group.validate()?;
-    Ok(group)
+    Ok(SeriesGroup { scope, name, labels, kind, points })
 }
 
 /// A timestamp, then a marker of a start if the kind has one, then a marker of a value if it has one.
@@ -539,7 +551,7 @@ fn get_points(data: &[u8], at: &mut usize, kind: SeriesKind, budget: &mut Decode
 {
     let minimum = min_point_bytes(kind);
     let count = get_count(data, at, MAX_BATCH_SAMPLES, minimum)?;
-    budget.points(count)?;
+    budget.points(count, kind)?;
     let mut points = SeriesPoints::new(kind);
     points.reserve_exact(count)?;
     let mut last = None;
@@ -564,7 +576,7 @@ fn get_points(data: &[u8], at: &mut usize, kind: SeriesKind, budget: &mut Decode
     Ok(points)
 }
 
-fn put_event(out: &mut Vec<u8>, dict: &Dictionary<'_>, event: &Event, budget: &mut DecodeBudget) -> Result<(), WireError>
+fn put_event<'a>(out: &mut Vec<u8>, dict: &mut Dictionary<'a>, event: &'a Event, budget: &mut DecodeBudget) -> Result<(), WireError>
 {
     put_u64(out, event.seq)?;
     put_u64(out, event.timestamp_ms)?;
@@ -572,7 +584,7 @@ fn put_event(out: &mut Vec<u8>, dict: &Dictionary<'_>, event: &Event, budget: &m
     put_fields(out, dict, event.fields(), budget)
 }
 
-fn put_fields(out: &mut Vec<u8>, dict: &Dictionary<'_>, fields: &[Field], budget: &mut DecodeBudget) -> Result<(), WireError>
+fn put_fields<'a>(out: &mut Vec<u8>, dict: &mut Dictionary<'a>, fields: &'a [Field], budget: &mut DecodeBudget) -> Result<(), WireError>
 {
     if fields.len() > MAX_FIELDS { return Err(WireError::Limit); }
     budget.charge_vector(fields.len(), PAIR_BYTES)?;
@@ -591,9 +603,7 @@ fn get_event(data: &[u8], at: &mut usize, names: &mut Names<'_>, budget: &mut De
     let timestamp_ms = get_u64(data, at)?;
     let (scope, kind, labels) = get_metadata(data, at, names, budget)?;
     let fields = get_fields(data, at, names, budget)?;
-    let event = Event { seq, timestamp_ms, scope, kind, labels, fields };
-    event.validate()?;
-    Ok(event)
+    Ok(Event { seq, timestamp_ms, scope, kind, labels, fields })
 }
 
 fn get_fields(data: &[u8], at: &mut usize, names: &mut Names<'_>, budget: &mut DecodeBudget) -> Result<Vec<Field>, WireError>
@@ -601,21 +611,24 @@ fn get_fields(data: &[u8], at: &mut usize, names: &mut Names<'_>, budget: &mut D
 {
     let count = get_count(data, at, MAX_FIELDS, MIN_PAIR_BYTES)?;
     budget.charge_vector(count, PAIR_BYTES)?;
-    let mut fields = Vec::new();
+    let mut fields: Vec<Field> = Vec::new();
     fields.try_reserve_exact(count).map_err(|_| WireError::Allocation)?;
     for _ in 0..count {
         let key = get_index(data, at, names, budget)?;
+        if let Some(last) = fields.last() {
+            if last.key() >= key { return Err(WireError::NonCanonical); }
+        }
         let value = get_text(data, at, MAX_FIELD_BYTES, budget)?;
-        fields.try_push(Field::new(key, value)?).map_err(|_| WireError::Allocation)?;
+        fields.try_push(Field::from_text(key, value)?).map_err(|_| WireError::Allocation)?;
     }
     Ok(fields)
 }
 
 
-fn put_groups(out: &mut Vec<u8>, dict: &Dictionary<'_>, groups: &[SeriesGroup], budget: &mut DecodeBudget) -> Result<(), WireError>
+fn put_groups<'a>(out: &mut Vec<u8>, dict: &mut Dictionary<'a>, groups: &'a [SeriesGroup], budget: &mut DecodeBudget) -> Result<(), WireError>
 {
     if groups.len() > MAX_BATCH_SAMPLES { return Err(WireError::Limit); }
-    budget.charge_vector(groups.len(), RECORD_BYTES)?;
+    budget.charge_vector(groups.len(), GROUP_BYTES)?;
     put_u64(out, groups.len() as u64)?;
     for group in groups {
         put_group(out, dict, group, budget)?;
@@ -626,7 +639,7 @@ fn put_groups(out: &mut Vec<u8>, dict: &Dictionary<'_>, groups: &[SeriesGroup], 
 fn get_groups(data: &[u8], at: &mut usize, names: &mut Names<'_>, budget: &mut DecodeBudget) -> Result<(Vec<SeriesGroup>, Vec<crate::batch::GroupIndex>), WireError>
 {
     let count = get_count(data, at, MAX_BATCH_SAMPLES, MIN_RECORD_BYTES)?;
-    budget.charge_vector(count, RECORD_BYTES)?;
+    budget.charge_vector(count, GROUP_BYTES)?;
     let mut groups: Vec<SeriesGroup> = Vec::new();
     let mut index: Vec<crate::batch::GroupIndex> = Vec::new();
     groups.try_reserve_exact(count).map_err(|_| WireError::Allocation)?;
@@ -634,16 +647,14 @@ fn get_groups(data: &[u8], at: &mut usize, names: &mut Names<'_>, budget: &mut D
     for later in (0..count).rev() {
         let head = before_tail(data, later, MIN_RECORD_BYTES)?;
         let group = get_group(head, at, names, budget)?;
-        let Err(at) = crate::batch::find_group(&groups, &index, &group.scope, &group.name, &group.labels, group.kind) else {
-            return Err(WireError::NonCanonical);
-        };
-        index.try_insert(at, crate::batch::GroupIndex { group: groups.len() }).map_err(|_| WireError::Allocation)?;
+        index.try_push(crate::batch::GroupIndex::new(groups.len())?).map_err(|_| WireError::Allocation)?;
         groups.try_push(group).map_err(|_| WireError::Allocation)?;
     }
+    crate::batch::index_groups(&groups, &mut index)?;
     Ok((groups, index))
 }
 
-fn put_events(out: &mut Vec<u8>, dict: &Dictionary<'_>, events: &[Event], budget: &mut DecodeBudget) -> Result<(), WireError>
+fn put_events<'a>(out: &mut Vec<u8>, dict: &mut Dictionary<'a>, events: &'a [Event], budget: &mut DecodeBudget) -> Result<(), WireError>
 {
     if events.len() > MAX_BATCH_EVENTS { return Err(WireError::Limit); }
     budget.charge_vector(events.len(), RECORD_BYTES)?;
@@ -684,38 +695,53 @@ fn get_dictionary<'a>(data: &'a [u8], at: &mut usize, budget: &mut DecodeBudget)
 {
     let count = get_count(data, at, MAX_DICTIONARY_ENTRIES, MIN_TEXT_BYTES)?;
     budget.charge_vector(count, STRING_BYTES)?;
-    // One leaf per entry and a branch per split. The index only overlaps the
-    // dictionary (at most one frame of text), never the decoded records.
-    let nodes = count.checked_mul(2).ok_or(WireError::Overflow)?.saturating_sub(1);
+    // Preserve first-use order and check uniqueness on borrowed slices only.
     let before = budget.used;
-    budget.charge_vector(nodes, NODE_BYTES)?;
+    budget.charge_vector(count, 16)?;
     let scratch = budget.used.checked_sub(before).ok_or(WireError::Overflow)?;
-    let mut dict = Dictionary::new();
-    dict.reserve(count, nodes)?;
+    let mut texts = Vec::new();
+    let mut sorted = Vec::new();
+    texts.try_reserve_exact(count).map_err(|_| WireError::Allocation)?;
+    sorted.try_reserve_exact(count).map_err(|_| WireError::Allocation)?;
     for _ in 0..count {
         let text = get_text(data, at, MAX_SCOPE_BYTES, budget)?;
-        // The index reads a NUL as the end of a string, and no field of a record may have any control character.
         if !valid_text(text, MAX_SCOPE_BYTES) { return Err(WireError::Invalid); }
-        dict.add(text)?;
+        texts.try_push(Name { text }).map_err(|_| WireError::Allocation)?;
+        sorted.try_push(text).map_err(|_| WireError::Allocation)?;
     }
-    let texts = dict.into_values();
+    sorted.sort_unstable_by(|a, b| a.cmp(b));
+    let mut previous = None;
+    for text in &sorted {
+        if previous == Some(*text) { return Err(WireError::NonCanonical); }
+        previous = Some(*text);
+    }
     budget.used = budget.used.checked_sub(scratch).ok_or(WireError::Overflow)?;
     Ok(Names { texts, used: 0 })
 }
 
 pub(crate) fn encode_batch(batch: &Batch) -> Result<Vec<u8>, WireError>
 {
-    let dict = Dictionary::collect(batch)?;
+    let mut dict = Dictionary::new();
     let mut budget = DecodeBudget::new();
     let mut out = Vec::new();
+    // Hint for a scalar batch: header, record metadata and timestamp/value pairs.
+    let records = batch.groups.len().saturating_add(batch.events.len());
+    let size = 32usize.saturating_add(records.saturating_mul(16)).saturating_add((batch.samples as usize).saturating_mul(10));
+    out.try_reserve_exact(size).map_err(|_| WireError::Allocation)?;
     out.try_extend_from_copies(&MAGIC).map_err(|_| WireError::Allocation)?;
     put_byte(&mut out, VERSION)?;
     out.try_extend_from_copies(&batch.run_id.to_be_bytes()).map_err(|_| WireError::Allocation)?;
     put_u64(&mut out, batch.batch_id)?;
+    // Intern while writing each reference. Move the dictionary in front of
+    // the body once, without a second index lookup or an extra frame buffer.
+    let header = out.len();
+    put_groups(&mut out, &mut dict, &batch.groups, &mut budget)?;
+    put_events(&mut out, &mut dict, &batch.events, &mut budget)?;
+    let end = out.len();
     put_dictionary(&mut out, &dict, &mut budget)?;
-    put_groups(&mut out, &dict, &batch.groups, &mut budget)?;
-    put_events(&mut out, &dict, &batch.events, &mut budget)?;
     if out.len() > MAX_FRAME_BYTES { return Err(WireError::Limit); }
+    if header > end || end > out.len() { return Err(WireError::Invalid); }
+    out[header..].rotate_left(end - header);
     Ok(out)
 }
 
@@ -742,8 +768,9 @@ pub(crate) fn decode_batch(data: &[u8]) -> Result<Batch, WireError>
     if at != data.len() { return Err(WireError::Invalid); }
     if names.used != names.texts.len() { return Err(WireError::NonCanonical); }
     let mut batch = Batch::new(run_id, batch_id);
+    batch.samples = u32::try_from(budget.points).map_err(|_| WireError::Overflow)?;
     batch.groups = groups;
-    batch.group_index = group_index;
+    batch.group_index.entries = group_index;
     batch.events = events;
     Ok(batch)
 }

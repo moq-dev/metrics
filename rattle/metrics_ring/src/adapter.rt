@@ -24,8 +24,7 @@ pub fn copy(source: &ExpHistogram) -> Result<ExpHistogram, SketchError>
     ensures { (out : _) → result ≡ Ok out → out.count_total ≡ source.now.count_total }
     ensures buckets { (out : _) → result ≡ Ok out → specs.series.SameBuckets source.now out }
 {
-    ExpHistogram::from_runs(source.scale(), capacity()?, source.zero_threshold(), source.zero_count(),
-        source.positive(), source.negative(), source.count(), source.sum(), source.bounds())
+    source.try_copy()?.into_limit(capacity()?)
 }
 
 /// No observations, in the buckets of the source.
@@ -80,6 +79,10 @@ fn aligned(source: &ExpHistogram, scale: Scale, threshold: NonNegativeFinite) ->
 pub fn subtract(current: &ExpHistogram, previous: &ExpHistogram) -> Result<ExpHistogram, SketchError>
     ensures { (out : _) → result ≡ Ok out → out.count_total + previous.now.count_total ≡ current.now.count_total }
 {
+    // Equal grids need neither the tolerance fold nor two aligned copies.
+    if current.scale() == previous.scale() && current.zero_threshold() == previous.zero_threshold() {
+        return current.sub_delta(previous)?.into_limit(capacity()?);
+    }
     let scale = Scale::new(current.scale().get().min(previous.scale().get()))?;
     let threshold = if current.zero_threshold().get() < previous.zero_threshold().get() {
         previous.zero_threshold()

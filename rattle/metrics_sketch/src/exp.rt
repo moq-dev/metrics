@@ -130,6 +130,26 @@ impl ExpHistogram {
     pub fn positive_count(&self) -> u64 { sum_runs(&self.positive) }
     pub fn negative_count(&self) -> u64 { sum_runs(&self.negative) }
 
+    /// Copy an existing sketch without crossing the untrusted import boundary.
+    pub fn try_copy(&self) -> Result<ExpHistogram, SketchError>
+        ensures { (copy : _) → result ≡ Ok copy → copy ≡ self.now }
+    {
+        let positive = copy_runs(&self.positive).ok_or(SketchError::Allocation)?;
+        let negative = copy_runs(&self.negative).ok_or(SketchError::Allocation)?;
+        Ok(ExpHistogram { scale: self.scale, max_buckets: self.max_buckets,
+            zero_threshold: self.zero_threshold, zero_count: self.zero_count,
+            count_total: self.count_total, sum: self.sum, bounds: self.bounds, positive, negative })
+    }
+
+    /// Change a receiver's growth policy without rebinning its existing counts.
+    pub fn into_limit(mut self, limit: BucketLimit) -> Result<ExpHistogram, SketchError>
+        ensures { (out : _) → result ≡ Ok out → out ≡ record self { max_buckets = limit } }
+    {
+        if self.positive.len().max(self.negative.len()) > limit.get() as usize { return Err(SketchError::Full); }
+        self.max_buckets = limit;
+        Ok(self)
+    }
+
     pub fn from_runs(
         scale: Scale, max_buckets: BucketLimit, zero_threshold: NonNegativeFinite, zero_count: u64,
         positive: &[BucketRun], negative: &[BucketRun], count_total: u64,
@@ -473,7 +493,7 @@ fn signed(value: Finite, negative: bool) -> bool
 }
 
 // The outermost run wins, then zero, then the opposite sign's nearest run.
-fn extreme(scale: Scale, threshold: NonNegativeFinite, zeros: u64, outer: &[BucketRun],
+pub fn extreme(scale: Scale, threshold: NonNegativeFinite, zeros: u64, outer: &[BucketRun],
     inner: &[BucketRun], negative: bool, value: Finite) -> bool
     ensures checks { result ≡ true → specs.Extreme scale.value threshold.value.bits zeros outer.now inner.now negative (not negative) value }
     ensures accepts { specs.Extreme scale.value threshold.value.bits zeros outer.now inner.now negative (not negative) value → result ≡ true }
@@ -562,6 +582,11 @@ fn validate(xs: &[BucketRun], scale: i8) -> Result<u64, SketchError>
 
 // The destination never grows beyond the limit, even during alignment.
 fn append(xs: &mut Vec<BucketRun>, cap: u16, run: BucketRun) -> Result<(), SketchError>
+    ensures ordered {
+        result ≡ Ok tt → specs.Sorted xs.old (length xs.old)
+        → (0 < length xs.old → (specs.at xs.old (length xs.old - 1)).offset <ℤ run.offset)
+        → specs.Sorted xs.new (length xs.new)
+    }
     ensures { result ≡ Ok tt → specs.mass xs.new ≡ specs.mass xs.old + run.count }
     ensures buckets { result ≡ Ok tt → (down : ℕ) → (bucket : ℤ) → specs.counted down bucket xs.new ≡ specs.counted down bucket xs.old + specs.share down bucket run }
 {
@@ -628,6 +653,7 @@ fn aligned(h: &ExpHistogram, scale: Scale, threshold: NonNegativeFinite) -> Resu
 // Walk the union of the keys in order. In subtraction a missing key in the
 // current snapshot has count zero, so the same checked subtraction rejects it.
 fn join(a: &[BucketRun], b: &[BucketRun], cap: u16, subtract: bool) -> Result<Vec<BucketRun>, SketchError>
+    ensures ordered { (out : _) → result ≡ Ok out → specs.Sorted out (length out) }
     ensures {
         (out : _) → result ≡ Ok out → specs.Combined subtract (specs.mass a.now) (specs.mass b.now) (specs.mass out)
     }
@@ -637,6 +663,10 @@ fn join(a: &[BucketRun], b: &[BucketRun], cap: u16, subtract: bool) -> Result<Ve
     }
 {
     let mut out = Vec::new();
+    // A union retains at least the larger input. A difference may cancel
+    // every common run, so only reserve the part guaranteed to survive.
+    let room = if subtract { a.len().saturating_sub(b.len()) } else { a.len().saturating_add(b.len()) };
+    out.try_reserve_exact(room.min(cap as usize)).map_err(|_| SketchError::Allocation)?;
     let mut i = 0usize;
     let mut j = 0usize;
     'union: while i < a.len() || j < b.len() {
@@ -649,6 +679,7 @@ fn join(a: &[BucketRun], b: &[BucketRun], cap: u16, subtract: bool) -> Result<Ve
         if i < a.len() && x.offset == offset { left = x.count; i += 1; }
         if j < b.len() && y.offset == offset { right = y.count; j += 1; }
         let count = if subtract { left.checked_sub(right) } else { left.checked_add(right) };
+        if !out.is_empty() && read_run(&out, out.len() - 1).offset >= offset { return Err(SketchError::InvalidRuns); }
         append(&mut out, cap, BucketRun { offset, count: count.ok_or(if subtract { SketchError::Reset } else { SketchError::Overflow })? })?;
     }
     Ok(out)
@@ -697,8 +728,6 @@ fn combine(a: &ExpHistogram, b: &ExpHistogram, scale: Scale, threshold: NonNegat
     let positive = join(&left.positive, &right.positive, max_buckets.get(), subtract)?;
     let negative = join(&left.negative, &right.negative, max_buckets.get(), subtract)?;
     if positive.len() > max_buckets.get() as usize || negative.len() > max_buckets.get() as usize { return Err(SketchError::Full); }
-    validate(&positive, scale.get())?;
-    validate(&negative, scale.get())?;
     // Nothing is left to have a sum, so it doesn't matter how far apart those of the two snapshots are.
     let sum = if count_total == 0 { Finite::zero() } else { Finite::new(sum).ok_or(SketchError::Overflow)? };
     Ok(ExpHistogram { scale, max_buckets, zero_threshold: threshold, zero_count, count_total, sum, bounds, positive, negative })

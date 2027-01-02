@@ -23,15 +23,15 @@ Decided 2027-01-02 (`Maintainer:`, `/quest-plan` full hot-path physics suite): k
 
 Proposed in [PR #154](https://github.com/moq-dev/metrics/pull/154) from its measurements, as the way to get there (`Orchestrator:` chose to land the packing change by itself):
 
-- Work with the wire batch builder. `Batch::push_sample` consumes a `MetricSample` with owned labels even when the group already exists. Let a checked group accept more points with the same series identity, preserving order, type and timestamp checks. Prepare labels once per PRW2 TimeSeries and move them only when creating a group.
+- Use [#183](https://github.com/moq-dev/metrics/pull/183)'s `Batch::push_series` and `push_point` for repeated keys. Discard the group index at each batch boundary. Prepare labels once per PRW2 TimeSeries and move them only when creating a group.
 - Merge resource and instrumentation labels once per OTLP scope. Preserve point conflicts, resource prefixes, omissions and budget charges. Share the base across up to 163 expanded explicit histogram samples. Measure allocations on repeated series and large label sets. Profile remaining sibling scans when protobuf descriptors come last.
+- Revisit the conservative OTLP rollover estimate in `metrics_otlp/src/export.rt` for ordinary points and explicit expansions together. It still budgets 128 + 160 bytes to preserve existing batch boundaries. The wire now charges 132 per group plus 8–136 per point. Verify admission one byte either side of a full batch, including a 163-sample expansion.
 - Track distinct active dictionary strings in `metrics_prom/src/collect.rt` across every group, resetting on rollover. Isolate the observable packing change from the other optimizations. Today `repeated_series_keep_the_same_batch_charges` shows that interleaved a, b, then 430 a samples split into two batches and fail with `max_batches = 1`. Update that example to expect one batch and document the change to batch IDs and admission. Cover both PRW2 and text with interleaved series and exact limit tests.
-- Export the proven extrema check `extreme` from `metrics_sketch/src/exp.rt` and delete its unproven copy `fits` in `metrics_otlp/src/histogram.rt`, so that one rule decides whether a histogram keeps its bounds.
 - Re-run the frozen benchmark in at least five alternating pairs through `quest gate`. Report medians and ranges, retaining only measured wins. Compare randomized valid, mutated and truncated requests against the prior decoders byte for byte, accounting for the isolated packing change. Keep the Rattle proofs, allocation sweeps, heap tests and wasm32 parity, publish affected MIR and run `nix develop --command just ci`.
 
 ## Related
 
-- [Ring memory and wire overhead](/quest/m3/perf-ring-and-wire.md) - coordinates changes to batch insertion and validation
+- [Ring memory and steady-state ingest](/quest/m3/perf-ring-and-wire.md) - coordinates changes to batch insertion and validation
 - [Ingest routes](/quest/m3/ingest-adapters.md) - mounts the parsers on the HTTP server
 - [Native Rattle benchmarks](/quest/m5/native-rattle-benchmarks.md) - ports the Rust harness
 

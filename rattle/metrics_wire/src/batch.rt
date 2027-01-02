@@ -1,14 +1,16 @@
 //! The opaque batch that every binding shares. Each value in it was validated when it was pushed or decoded.
 
 use crate::codec;
+use std::cmp::Ordering;
 use crate::model::*;
 
 #[derive(Eq, PartialEq, Drop)]
 pub struct Batch {
     pub(crate) run_id: u128,
     pub(crate) batch_id: u64,
+    pub(crate) samples: u32,
     pub(crate) groups: Vec<SeriesGroup>,
-    pub(crate) group_index: Vec<GroupIndex>,
+    pub(crate) group_index: GroupOrder,
     pub(crate) events: Vec<Event>,
     ghost assigned: { ¬ (run_id ≡ 0) },
 }
@@ -46,12 +48,25 @@ impl Batch {
         ensures {
             result.run_id ≡ run_id.value
             × result.batch_id ≡ batch_id
+            × result.samples ≡ 0
             × result.groups ≡ []
-            × result.group_index ≡ []
+            × result.group_index.entries ≡ []
             × result.events ≡ []
         }
     {
-        Batch { run_id: run_id.get(), batch_id, groups: Vec::new(), group_index: Vec::new(), events: Vec::new() }
+        Batch { run_id: run_id.get(), batch_id, samples: 0, groups: Vec::new(), group_index: GroupOrder { entries: Vec::new() }, events: Vec::new() }
+    }
+
+    // Decoding starts every block at zero. Compare each logical rank as
+    // well as all the data when checking a round trip.
+    pub(crate) fn same_index(&self, other: &Batch) -> bool {
+        if self.group_index.entries.len() != other.group_index.entries.len() { return false; }
+        for rank in 0..self.group_index.entries.len() {
+            let Some(a) = self.group_index.entries.get(physical(&self.group_index.entries, rank)) else { return false };
+            let Some(b) = other.group_index.entries.get(physical(&other.group_index.entries, rank)) else { return false };
+            if a.group != b.group { return false; }
+        }
+        true
     }
 
     /// Reads one whole frame of untrusted bytes.
@@ -66,22 +81,47 @@ impl Batch {
     pub fn push_sample(&mut self, sample: MetricSample) -> Result<(), WireError>
         ensures keeps { (error : _) → result ≡ Err error → self.new ≡ self.old }
     {
-        if self.sample_count() as usize >= MAX_BATCH_SAMPLES { return Err(WireError::Limit); }
+        self.push_series(sample).map(|_| ())
+    }
+
+    /// Push the first point of a series and return its stable index in this batch.
+    /// A later call with an existing key returns the same index.
+    pub fn push_series(&mut self, sample: MetricSample) -> Result<u32, WireError>
+        ensures keeps { (error : _) → result ≡ Err error → self.new ≡ self.old }
+    {
+        if self.samples as usize >= MAX_BATCH_SAMPLES { return Err(WireError::Limit); }
         let MetricSample { timestamp_ms, scope, name, labels, kind, start_ms, value } = sample;
-        match find_group(&self.groups, &self.group_index, &scope, &name, &labels, kind) {
-            Ok(group) => self.groups.get_mut(group).ok_or(WireError::Invalid)?.points.push_sorted(timestamp_ms, start_ms, value),
-            Err(at) => {
-                let mut points = SeriesPoints::new(kind);
-                points.push_sorted(timestamp_ms, start_ms, value)?;
-                let group = self.groups.len();
-                self.groups.try_push(SeriesGroup { scope, name, labels, kind, points }).map_err(|_| WireError::Allocation)?;
-                if self.group_index.try_insert(at, GroupIndex { group }).is_err() {
-                    self.groups.truncate(group);
-                    return Err(WireError::Allocation);
-                }
-                Ok(())
+        let at = match find_group(&self.groups, &self.group_index.entries, &scope, &name, &labels, kind) {
+            Ok(group) => {
+                self.push_point(group, timestamp_ms, start_ms, value)?;
+                return Ok(group);
             }
+            Err(at) => at,
+        };
+        let mut points = SeriesPoints::new(kind);
+        points.push_sorted(timestamp_ms, start_ms, value)?;
+        let group = self.groups.len();
+        let entry = GroupIndex::new(group)?;
+        self.groups.try_push(SeriesGroup { scope, name, labels, kind, points }).map_err(|_| WireError::Allocation)?;
+        if self.group_index.entries.try_push(entry).is_err() {
+            self.groups.truncate(group);
+            return Err(WireError::Allocation);
         }
+        insert(&mut self.group_index.entries, at, entry.group);
+        self.samples += 1;
+        Ok(count(group))
+    }
+
+    /// Reuse this batch's group identity. Type, start and ordering rules still apply.
+    pub fn push_point(&mut self, group: u32, timestamp_ms: u64, start_ms: Option<u64>, value: SampleValue) -> Result<(), WireError>
+        ensures keeps { (error : _) → result ≡ Err error → self.new ≡ self.old }
+    {
+        if self.samples as usize >= MAX_BATCH_SAMPLES { return Err(WireError::Limit); }
+        let entry = self.groups.get_mut(group as usize).ok_or(WireError::Invalid)?;
+        if start_ms.is_some() && !entry.kind.is_cumulative() { return Err(WireError::Invalid); }
+        entry.points.push_sorted(timestamp_ms, start_ms, value)?;
+        self.samples += 1;
+        Ok(())
     }
 
     /// Adds an event after the earlier ones. An error leaves the batch unchanged.
@@ -110,11 +150,7 @@ impl Batch {
     { self.batch_id }
     pub fn group_count(&self) -> u32 { count(self.groups.len()) }
     pub fn group_size(&self, index: u32) -> Option<u32> { Some(count(self.groups.get(index as usize)?.points.len())) }
-    pub fn sample_count(&self) -> u32 {
-        let mut total = 0u32;
-        for group in &self.groups { total = total.saturating_add(count(group.points.len())); }
-        total
-    }
+    pub fn sample_count(&self) -> u32 { self.samples }
     pub fn event_count(&self) -> u32 { count(self.events.len()) }
 
     fn locate(&self, mut index: u32) -> Option<(&SeriesGroup, usize)> {
@@ -227,19 +263,104 @@ impl Batch {
     }
 }
 
-/// Both the builder and the decoder enforce one group per key. Updating
-/// points leaves the projection onto keys unchanged.
-#[derive(Copy, Clone, Eq, PartialEq, Drop)]
-pub(crate) struct GroupIndex { pub group: usize }
+// The batch already compares every group in first-use order. Its private
+// search index is derived from those keys. Only the length is independent
+// of how the builder rotated its blocks. Round-trip tests additionally
+// compare every logical rank against an independently sorted index.
+#[derive(Drop)]
+pub(crate) struct GroupOrder { pub entries: Vec<GroupIndex> }
 
-/// The group with a key, or where the index would name a new one.
-pub(crate) fn find_group(groups: &[SeriesGroup], index: &[GroupIndex], scope: &Scope, name: &str, labels: &Labels, kind: SeriesKind) -> Result<usize, usize>
-    ensures { (at : _) → result ≡ Err at → at ≤ length index.now }
+impl PartialEq for GroupOrder {
+    fn eq(&self, other: &GroupOrder) -> bool { self.entries.len() == other.entries.len() }
+}
+
+impl Eq for GroupOrder {}
+
+/// A sorted vector in circular blocks. The first slot of a full block
+/// holds its origin. The partial block at the end always starts at zero.
+/// Even the decoded byte budget alone allows fewer than 2^16 groups.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub(crate) struct GroupIndex { group: u16, origin: u16 }
+
+impl GroupIndex {
+    pub(crate) fn new(group: usize) -> Result<GroupIndex, WireError> {
+        Ok(GroupIndex { group: u16::try_from(group).map_err(|_| WireError::Limit)?, origin: 0 })
+    }
+}
+
+// Balance the work inside the two end blocks and the number of intervening
+// blocks. Round sqrt(max groups) to a power of two for the circular offsets.
+fn width() -> u16
+    ensures { 0 < result }
 {
-    let at = index.binary_search_by(|entry| {
-        groups.get(entry.group)
-            .map(|group| group.compare_key(scope, name, labels, kind))
-            .unwrap_or(std::cmp::Ordering::Less)
-    })?;
-    Ok(index.get(at).map(|entry| entry.group).unwrap_or(groups.len()))
+    1u16 << ((u32::BITS - (MAX_BATCH_SAMPLES as u32).leading_zeros()) / 2)
+}
+
+fn physical(index: &[GroupIndex], rank: usize) -> usize {
+    let mask = (width() - 1) as usize;
+    let base = rank & !mask;
+    let origin = index.get(base).map(|entry| entry.origin as usize).unwrap_or(0);
+    base | (rank.wrapping_add(origin) & mask)
+}
+
+// The caller already appended a slot. Shift one partial block at either
+// end. Each whole block between them needs just a new head and one write.
+fn insert(index: &mut [GroupIndex], at: usize, mut group: u16) {
+    let block = width();
+    let size = block as usize;
+    let mask = block - 1;
+    let len = index.len();
+    if at >= len.saturating_sub(1) { return; }
+    let mut rank = at;
+    for _ in at..len {
+        if rank >= len { break; }
+        if rank & (mask as usize) == 0 && size < len - rank {
+            let head = index[rank].origin.wrapping_sub(1) & mask;
+            index[rank].origin = head;
+            let pos = rank | (head as usize);
+            if let Some(entry) = index.get_mut(pos) { std::mem::swap(&mut entry.group, &mut group); }
+            rank += size;
+        } else {
+            let pos = physical(index, rank);
+            if let Some(entry) = index.get_mut(pos) { std::mem::swap(&mut entry.group, &mut group); }
+            rank += 1;
+        }
+    }
+}
+
+fn compare(groups: &[SeriesGroup], a: GroupIndex, b: GroupIndex) -> Ordering {
+    match (groups.get(a.group as usize), groups.get(b.group as usize)) {
+        (Some(left), Some(right)) => left.compare_key(&right.scope, &right.name, &right.labels, right.kind),
+        _ => a.group.cmp(&b.group),
+    }
+}
+
+/// Decoding knows the whole set. Sort once with all origins at zero.
+pub(crate) fn index_groups(groups: &[SeriesGroup], index: &mut [GroupIndex]) -> Result<(), WireError> {
+    index.sort_unstable_by(|a, b| compare(groups, *a, *b));
+    let mut previous = None;
+    for entry in index.iter() {
+        if let Some(last) = previous {
+            if compare(groups, last, *entry) == Ordering::Equal { return Err(WireError::NonCanonical); }
+        }
+        previous = Some(*entry);
+    }
+    Ok(())
+}
+
+fn find_group(groups: &[SeriesGroup], index: &[GroupIndex], scope: &Scope, name: &str, labels: &Labels, kind: SeriesKind) -> Result<u32, usize> {
+    let mut lo = 0;
+    let mut hi = index.len();
+    for step in 0..u32::BITS {
+        if lo >= hi { break; }
+        let mid = if step == 0 { 0 } else if step == 1 { hi - 1 } else { lo + (hi - lo) / 2 };
+        let entry = index.get(physical(index, mid)).ok_or(lo)?;
+        let group = groups.get(entry.group as usize).ok_or(lo)?;
+        match group.compare_key(scope, name, labels, kind) {
+            Ordering::Less => lo = mid + 1,
+            Ordering::Greater => hi = mid,
+            Ordering::Equal => return Ok(entry.group as u32),
+        }
+    }
+    Err(lo)
 }

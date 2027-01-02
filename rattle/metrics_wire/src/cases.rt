@@ -67,7 +67,7 @@ pub fn round_trip(batch: Batch) -> Option<Result<Batch, WireError>>
         Err(_) => return Some(Err(WireError::Allocation)),
     };
     if reencoded != encoded { return Some(Err(WireError::Allocation)); }
-    if decoded != batch { return Some(Err(WireError::Allocation)); }
+    if decoded != batch || !decoded.same_index(&batch) { return Some(Err(WireError::Allocation)); }
     Some(Ok(decoded))
 }
 
@@ -122,6 +122,15 @@ pub fn strict_case(data: &[u8]) -> u64 {
     if batch.push_sample(second).is_err() || batch.group_count() != 1 || batch.sample_start_ms(1) != Some(7) { return 0; }
     let marker = match MetricSample::new_typed(12, "scope", "gauge", Labels::empty(), SeriesKind::GaugeInt, None, SampleValue::EndOfSeries) { Ok(sample) => sample, Err(_) => return 0 };
     if batch.push_sample(marker).is_err() || batch.sample_series_kind(2) != Some(SeriesKind::GaugeInt) || batch.sample_kind(2) != Some(SampleKind::EndOfSeries) { return 0; }
+    // The 33rd descending key rotates a complete block in the builder.
+    // A decode starts with every block at zero, but the batches are equal.
+    let mut rotated = Batch::new(run_id, 2);
+    for window_ms in (1..34u64).rev() {
+        let kind = SeriesKind::DeltaCounterInt { window_ms };
+        let Ok(point) = MetricSample::new_typed(40, "s", "n", Labels::empty(), kind, None, SampleValue::EndOfSeries) else { return 0 };
+        if rotated.push_sample(point).is_err() { return 0; }
+    }
+    let Some(Ok(_)) = round_trip(rotated) else { return 0 };
     if Batch::decode(&[
         0x4d, 0x57, 0x30, 0x31, 0x04,
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,

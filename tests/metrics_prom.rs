@@ -17,11 +17,12 @@ const OPENMETRICS: &str = include_str!("metrics_prom/openmetrics.txt");
 const PROMETHEUS: &str = include_str!("metrics_prom/prometheus.txt");
 
 // A histogram of two bytes (`0x1a 0`) is the densest, with a point of 136 while the points grow. A line of text takes
-// at least four bytes, and its series a group of 128, an index of 8, four points of 24, its name and the scope.
-// The first sample makes four slots of a batch (96), a group, an index and the widest point.
+// at least four bytes, and its series a group of 128, an index of 4, four points of 24, its name and the scope.
+// The first sample makes four slots of a batch (112), a group, an index and the widest point.
+// The first point itself is already covered by its input bytes, leaving three spare point slots.
 const REQUEST_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
     per_byte: 3 * 136 / 2,
-    fixed: 4 * (96 + 128 + 8 + 136),
+    fixed: 4 * (std::mem::size_of::<Batch>() + 128 + 4) + 3 * 136,
 };
 
 fn unhex(text: &str) -> Vec<u8> {

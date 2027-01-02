@@ -3130,40 +3130,48 @@ fn only_a_real_decrease_of_a_histogram_is_a_reset() {
 
 #[test]
 fn a_heap_that_refuses_is_no_reset_either() {
-    let batch = |id, round: u64| {
-        let mut batch = Batch::new(RunId::new(1).unwrap(), id);
-        let runs = [(-3, round), (5, 2 * round)];
-        let value = SampleValue::Histogram(histogram(2, round, round as f64, &runs));
+    let batch = |round: u64, scale: i8| {
+        let mut batch = Batch::new(RunId::new(1).unwrap(), round);
+        // Both grids project onto the same two bins at scale 2.
+        let step = 1 << (scale - 2);
+        let runs = [(-3 * step, round), (5 * step, 2 * round)];
+        let value = SampleValue::Histogram(histogram(scale, round, round as f64, &runs));
         let sample = MetricSample::new(NOW + round, "a", "h", Labels::empty(), since(1), value);
         batch.push_sample(sample.unwrap()).unwrap();
         batch
     };
-    let mut failures = 0;
-    for after in 0.. {
-        let mut f = Fixture::new(narrow(8, 8, 8));
-        committed(f.ingest(NOW, &batch(1, 1)));
-        let before = (dump(&f.ring), f.ring.memory_bytes());
-        let second = batch(2, 2);
-        let (outcome, refused) =
-            alloc::refuse(after, alloc::Refusal::Once, || f.ingest(NOW, &second));
-        if refused == 0 {
-            committed(outcome);
-            break;
-        }
-        failures += 1;
-        let failed = IngestOutcome::Backpressure(BackpressureReason::AllocationFailed);
-        assert_eq!(outcome, failed);
-        assert_eq!((dump(&f.ring), f.ring.memory_bytes()), before);
-        assert_eq!(
-            (f.ring.stats().resets, f.ring.stats().bytes_dropped),
-            (0, 0)
-        );
-        committed(f.ingest(NOW, &second));
-        let key = f.only("a", false, "h");
-        assert_eq!(f.counted(key)[1].0, PointKind::Increase);
-        assert_eq!(f.total(key), 8);
-    }
-    assert!(failures > 3);
+    let sweep = |scale| {
+        alloc::sweep(
+            "cumulative histogram",
+            || {
+                let mut f = Fixture::new(narrow(8, 8, 8));
+                committed(f.ingest(NOW, &batch(1, 2)));
+                f
+            },
+            || batch(2, scale),
+            |f, second| match f.ingest(NOW, &second) {
+                IngestOutcome::Committed(summary) => Ok(summary),
+                other => Err(other),
+            },
+            |outcome| *outcome == IngestOutcome::Backpressure(BackpressureReason::AllocationFailed),
+            |f, summary| {
+                assert_eq!(
+                    (f.ring.stats().resets, f.ring.stats().bytes_dropped),
+                    (0, 0)
+                );
+                if summary.is_some() {
+                    let key = f.only("a", false, "h");
+                    assert_eq!(f.counted(key)[1].0, PointKind::Increase);
+                    assert_eq!(f.total(key), 8);
+                }
+                (dump(&f.ring), f.ring.memory_bytes(), summary)
+            },
+        )
+    };
+    let matching = sweep(2);
+    let aligned = sweep(3);
+    assert!(aligned > 3);
+    assert!(matching + 2 <= aligned);
 }
 
 #[test]

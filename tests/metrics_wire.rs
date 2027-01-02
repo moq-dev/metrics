@@ -614,9 +614,9 @@ fn the_densest_frames_fit_the_heap_limit() {
         let claimed = fuzz::varint((rest.len() as u64 - 1) / 6);
         let hostile = [head, &claimed, &rest[1..]].concat();
         // Six bytes per claimed group leave too little for the nested
-        // histogram list. Only the groups and their index (128 + 8) fit.
+        // histogram list. Only the groups and their index (128 + 4) fit.
         let reservation = fuzz::HeapLimit {
-            per_byte: (128usize + 8).div_ceil(6),
+            per_byte: (128usize + 4).div_ceil(6),
             fixed: 0,
         };
         let read = reservation.check(hostile.len(), || Batch::decode(&hostile));
@@ -1084,13 +1084,15 @@ fn seeded_batches_round_trip() {
     let mut digest = 0xcbf2_9ce4_8422_2325_u64;
     for index in 0..4096 {
         let frame = check_round_trip(&seeded.batch());
-        if index < SHARED_BATCHES {
-            for byte in frame {
-                digest = (digest ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
-            }
+        for byte in frame {
+            digest = (digest ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
+        }
+        if index + 1 == SHARED_BATCHES {
+            assert_eq!(digest, CORPUS_DIGEST, "got {digest:#x}");
         }
     }
-    assert_eq!(digest, CORPUS_DIGEST, "got {digest:#x}");
+    // All 4,096 v4 frames from 9ba91b8, including the Rust-only suffix.
+    assert_eq!(digest, 0xec69_2ef0_8d86_bb5d);
 }
 
 /// Reads the values back through the accessors instead of trusting `==`.
@@ -1541,6 +1543,14 @@ fn malformed_groups_and_overflowing_increments_are_rejected() {
     duplicate.push(0);
     assert_eq!(decode(&duplicate), Some(WireError::NonCanonical));
 
+    // The last group repeats a key separated by another group.
+    let mut separated = vec![3];
+    separated.extend(group);
+    separated.extend([0, 0, 0, 8, 1, 0]);
+    separated.extend(group);
+    separated.push(0);
+    assert_eq!(decode(&separated), Some(WireError::NonCanonical));
+
     // One group cannot claim more than the batch point budget.
     let mut over_limit = vec![1, 0, 0, 0, 6, 0x81, 0x08];
     for _ in 0..1025 {
@@ -1660,4 +1670,183 @@ fn repeated_dictionary_references_exhaust_the_decoded_budget_on_both_paths() {
     assert!(bytes.len() < 8192);
     assert!(matches!(Batch::decode(&bytes), Err(WireError::Limit)));
     assert!(matches!(batch.encode(), Err(WireError::Limit)));
+}
+
+#[test]
+fn decoded_point_charges_cover_each_mir_layout() {
+    use SeriesKind::*;
+    for (kind, width) in [
+        (DeltaCounterInt { window_ms: 1 }, 40),
+        (DeltaCounterFloat { window_ms: 1 }, 40),
+        (DeltaHistogram { window_ms: 1 }, 136),
+        (CumulativeCounterInt, 40),
+        (CumulativeCounterFloat, 40),
+        (CumulativeHistogram, 136),
+        (GaugeInt, 24),
+        (GaugeFloat, 24),
+        (UntypedEndOfSeries, 8),
+    ] {
+        // An end marker occupies the full typed slot with no runs on the heap.
+        let measure = |count| {
+            let mut batch = Batch::new(RunId::new(1).unwrap(), 1);
+            for at in 0..count {
+                batch
+                    .push_sample(
+                        MetricSample::new_typed(
+                            at,
+                            "s",
+                            "n",
+                            Labels::empty(),
+                            kind,
+                            None,
+                            SampleValue::EndOfSeries,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+            }
+            let frame = batch.encode().unwrap();
+            let before = alloc::live();
+            let (decoded, peak) = alloc::peak(|| Batch::decode(&frame).unwrap());
+            let held = alloc::live() - before;
+            assert_eq!(decoded.sample_count() as u64, count);
+            assert!(peak <= 2 * MAX_FRAME_BYTES as i64);
+            held
+        };
+        assert_eq!(measure(1024) - measure(1), 1023 * width, "{kind:?}");
+        // Fill the remaining budget to the byte. The dictionary already has "a".
+        // Group + labels and points headers, two string references, one new name.
+        let extra = 132 + 2 * 24 + 2 * 17 + 41 + 1024 * width;
+        let fixed = 3 * 24 + 41 + 44 + 64 * 43 + extra;
+        let event = 128 + 17 + 20 + 24 + 24 + 64 * (48 + 19 + 16);
+        let room = 2 * MAX_FRAME_BYTES as i64 - fixed;
+        let build = |spare| {
+            let mut batch = padded((room / event - 1) as u64, 0, spare);
+            let first = MetricSample::new_typed(
+                0,
+                "a",
+                "n",
+                Labels::empty(),
+                kind,
+                None,
+                SampleValue::EndOfSeries,
+            )
+            .unwrap();
+            let index = batch.push_series(first).unwrap();
+            for at in 1..1024 {
+                batch
+                    .push_point(index, at, None, SampleValue::EndOfSeries)
+                    .unwrap();
+            }
+            batch.encode()
+        };
+        let spare = (room % event) as usize;
+        let frame = build(spare).unwrap();
+        alloc::bounded(frame.len(), 2 * MAX_FRAME_BYTES, || Batch::decode(&frame)).unwrap();
+        assert!(matches!(build(spare + 1), Err(WireError::Limit)));
+    }
+}
+
+#[test]
+fn stable_group_handles_match_first_use_even_after_decode_and_more_insertions() {
+    let mut rng = fuzz::Rng::new(31);
+    let mut batch = Batch::new(RunId::new(1).unwrap(), 1);
+    let mut order = Vec::new();
+    let mut expected = Vec::<Vec<(u64, i64)>>::new();
+    let value = |i| SampleValue::Gauge(GaugeValue::Integer(i));
+    for i in 0..1024 {
+        let key = rng.below(251);
+        let time = rng.below(4);
+        let group = order.iter().position(|old| *old == key).unwrap_or_else(|| {
+            order.push(key);
+            expected.push(vec![]);
+            order.len() - 1
+        });
+        if expected[group].is_empty() || rng.one_in(2) {
+            let sample = MetricSample::new_typed(
+                time,
+                "s",
+                &key.to_string(),
+                Labels::empty(),
+                SeriesKind::GaugeInt,
+                None,
+                value(i),
+            )
+            .unwrap();
+            assert_eq!(batch.push_series(sample).unwrap() as usize, group);
+        } else {
+            batch
+                .push_point(group as u32, time, None, value(i))
+                .unwrap();
+        }
+        expected[group].push((time, i));
+        assert_eq!(batch.sample_count(), i as u32 + 1);
+        if i % 51 == 0 {
+            batch = Batch::decode(&batch.encode().unwrap()).unwrap();
+            let before = batch.encode().unwrap();
+            assert_eq!(
+                batch.push_point(group as u32, time, Some(0), value(i)),
+                Err(WireError::Invalid)
+            );
+            assert_eq!(
+                batch.push_point(
+                    group as u32,
+                    time,
+                    None,
+                    SampleValue::Counter(CounterValue::Integer(0))
+                ),
+                Err(WireError::NonCanonical)
+            );
+            assert_eq!(
+                batch.push_point(u32::MAX, time, None, value(i)),
+                Err(WireError::Invalid)
+            );
+            assert_eq!(before, batch.encode().unwrap());
+        }
+    }
+    assert_eq!(
+        batch.push_point(0, 0, None, value(0)),
+        Err(WireError::Limit)
+    );
+    let mut index = 0;
+    for (key, mut points) in order.into_iter().zip(expected) {
+        points.sort_by_key(|p| p.0);
+        for (at, n) in points {
+            assert_eq!(batch.sample_name(index), Some(key.to_string().as_str()));
+            assert_eq!(batch.sample_timestamp_ms(index), Some(at));
+            assert!(matches!(batch.sample_gauge(index),Some(GaugeValue::Integer(v)) if n==v));
+            index += 1;
+        }
+    }
+    assert_eq!(index, batch.sample_count());
+}
+
+#[test]
+fn every_key_remains_searchable_after_block_rotations() {
+    for count in [31u32, 32, 33, 63, 64, 65, 511, 512] {
+        for stride in [1u32, 37, 1023] {
+            let mut batch = Batch::new(RunId::new(1).unwrap(), 1);
+            let sample = |i| {
+                let key: u32 = (i * stride) % 1024u32;
+                MetricSample::new(
+                    1,
+                    "s",
+                    &format!("{key:04}"),
+                    Labels::empty(),
+                    UNKNOWN_START,
+                    SampleValue::EndOfSeries,
+                )
+                .unwrap()
+            };
+            for i in 0..count {
+                assert_eq!(batch.push_series(sample(i)).unwrap(), i);
+            }
+            let mut decoded = Batch::decode(&batch.encode().unwrap()).unwrap();
+            for i in (0..count).rev() {
+                assert_eq!(batch.push_series(sample(i)).unwrap(), i);
+                assert_eq!(decoded.push_series(sample(i)).unwrap(), i);
+            }
+            assert_eq!(batch.encode().unwrap(), decoded.encode().unwrap());
+        }
+    }
 }

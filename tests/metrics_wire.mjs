@@ -115,6 +115,8 @@ function wire(api) {
 			return call(own.Batch.new, made, batchId);
 		},
 		pushSample: (batch, sample) => result("unit", own.Batch.push_sample(batch, sample)),
+		pushSeries: (batch, sample) => result("u32", own.Batch.push_series(batch, sample)),
+		pushPoint: (batch, index, at, start, point) => result("unit", own.Batch.push_point(batch, index, at, some("u64", start), point.value)),
 		pushEvent: (batch, event) => result("unit", own.Batch.push_event(batch, event)),
 		encode: (batch) => {
 			const bytes = result("Vec_u8", own.Batch.encode(batch));
@@ -413,6 +415,20 @@ const recorded = read("../rattle/metrics_wire/mir/cases.txt").split("\n").map((l
 
 const api = await load();
 const w = wire(api);
+api.arena(() => {
+	const batch = w.batch(runId, 1n);
+	const counter = (n) => w.counter("Integer", n);
+	const first = w.sample(3n, "a", "n", w.labels([]), w.start(1n), counter(3n));
+	assert.equal(w.pushSeries(batch, first), 0);
+	assert.equal(w.pushPoint(batch, 0, 2n, 1n, counter(2n)), null);
+	const frame = w.encode(batch);
+	assert.deepEqual(w.pushPoint(batch, 0, 2n, 3n, counter(1n)), { error: "Invalid" });
+	assert.deepEqual(w.pushPoint(batch, 0, 2n, null, w.gauge("Integer", 2n)), { error: "NonCanonical" });
+	assert.deepEqual(w.encode(batch), frame);
+	const decoded = w.decode(frame);
+	assert.deepEqual(w.dump(decoded), w.dump(batch));
+	for (const it of [batch, decoded]) it[Symbol.dispose]();
+});
 api.arena(() => {
 
 	const batch = build(w);

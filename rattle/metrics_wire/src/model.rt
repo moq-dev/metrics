@@ -74,6 +74,15 @@ impl Label {
         Ok(Label { key: own(key)?, value: own(value)? })
     }
 
+    /// The dictionary already excluded empty text and controls. Labels::new
+    /// still checks peer keys and their order across the whole list.
+    pub(crate) fn from_text(key: &str, value: &str) -> Result<Label, WireError>
+        requires { Text key.now 4096 × Text value.now 4096 }
+    {
+        if key.len() > MAX_LABEL_KEY_BYTES || value.len() > MAX_LABEL_VALUE_BYTES { return Err(WireError::Invalid); }
+        Ok(Label { key: own(key)?, value: own(value)? })
+    }
+
     /// Internal collector metadata may use reserved `__` keys. This constructor
     /// is deliberately separate from the peer-facing wire constructor.
     pub fn new_internal(key: &str, value: &str) -> Result<Label, WireError>
@@ -107,7 +116,7 @@ pub(crate) fn parse_scope(text: &str) -> Result<Scope, WireError> {
     })
 }
 
-fn own(text: &str) -> Result<String, WireError>
+pub(crate) fn own(text: &str) -> Result<String, WireError>
     ensures { (copy : _) → result ≡ Ok copy → copy ≡ text.now }
 {
     let mut copy = String::new();
@@ -194,7 +203,9 @@ impl Labels {
     pub fn validate(&self) -> Result<(), WireError>
         ensures { result ≡ Ok tt → Peer self.now.pairs }
     {
-        for pair in &self.pairs { validate_label_text(pair.key(), pair.value())?; }
+        for pair in &self.pairs {
+            if pair.key().as_bytes().starts_with(b"__") { return Err(WireError::Invalid); }
+        }
         self.ordered()
     }
 }
@@ -681,7 +692,14 @@ pub struct Field {
 
 impl Field {
     pub fn new(key: &str, value: &str) -> Result<Field, WireError> {
-        if !valid_text(key, MAX_NAME_BYTES) || !(value.is_empty() || valid_text(value, MAX_FIELD_BYTES)) { return Err(WireError::Invalid); }
+        if !valid_text(key, MAX_NAME_BYTES) { return Err(WireError::Invalid); }
+        Self::from_text(key, value)
+    }
+
+    pub(crate) fn from_text(key: &str, value: &str) -> Result<Field, WireError>
+        requires { Text key.now 4096 }
+    {
+        if key.len() > MAX_NAME_BYTES || !(value.is_empty() || valid_text(value, MAX_FIELD_BYTES)) { return Err(WireError::Invalid); }
         Ok(Field { key: own(key)?, value: own(value)? })
     }
 

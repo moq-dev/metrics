@@ -2,7 +2,6 @@
 //! A missing byte is zero (metadata forbids NUL), so a prefix and its extensions
 //! are distinct. One leaf and at most one branch per distinct string. No hashes.
 
-use crate::batch::Batch;
 use crate::model::*;
 
 #[derive(Copy, Clone, Drop)]
@@ -42,45 +41,6 @@ pub(crate) struct Dictionary<'a> {
 impl<'a> Dictionary<'a> {
     pub(crate) fn new() -> Dictionary<'a> { Dictionary { nodes: Vec::new(), values: Vec::new() } }
 
-    pub(crate) fn reserve(&mut self, count: usize, nodes: usize) -> Result<(), WireError> {
-        self.values.try_reserve_exact(count).map_err(|_| WireError::Allocation)?;
-        self.nodes.try_reserve_exact(nodes).map_err(|_| WireError::Allocation)
-    }
-
-    /// Adds a string that isn't there yet.
-    pub(crate) fn add(&mut self, text: &'a str) -> Result<(), WireError> {
-        let before = self.values.len();
-        self.intern(text)?;
-        if self.values.len() == before { Err(WireError::NonCanonical) } else { Ok(()) }
-    }
-
-    pub(crate) fn into_values(self) -> Vec<&'a str> {
-        let Dictionary { nodes: _, values } = self;
-        values
-    }
-
-    pub(crate) fn collect(batch: &'a Batch) -> Result<Dictionary<'a>, WireError> {
-        let mut dict = Dictionary::new();
-        for group in &batch.groups {
-            dict.metadata(&group.scope, &group.name, &group.labels)?;
-        }
-        for event in &batch.events {
-            dict.metadata(&event.scope, &event.kind, &event.labels)?;
-            for field in event.fields() { dict.intern(field.key())?; }
-        }
-        Ok(dict)
-    }
-
-    fn metadata(&mut self, scope: &'a Scope, name: &'a str, labels: &'a Labels) -> Result<(), WireError> {
-        self.intern(scope.as_str())?;
-        self.intern(name)?;
-        for pair in &labels.pairs {
-            self.intern(pair.key())?;
-            self.intern(pair.value())?;
-        }
-        Ok(())
-    }
-
     // Stop once the next test is at or beyond the proposed split.
     fn descend(&self, text: &str, stop: usize) -> Result<usize, WireError>
     {
@@ -101,21 +61,15 @@ impl<'a> Dictionary<'a> {
         Ok(self.nodes.get(at).ok_or(WireError::Invalid)?.index)
     }
 
-    pub(crate) fn index(&self, text: &str) -> Result<u64, WireError>
-    {
-        let index = self.candidate(text)?;
-        if *self.values.get(index).ok_or(WireError::Invalid)? != text { return Err(WireError::Invalid); }
-        Ok(index as u64)
-    }
-
-    fn intern(&mut self, text: &'a str) -> Result<(), WireError> {
+    pub(crate) fn intern(&mut self, text: &'a str) -> Result<u64, WireError> {
         let index = self.values.len();
         let leaf = Node { index, bit: (MAX_SCOPE_BYTES + 1) * 8, left: 0, right: 0 };
         if index == 0 {
             self.nodes.try_push(leaf).map_err(|_| WireError::Allocation)?;
         } else {
-            let old = *self.values.get(self.candidate(text)?).ok_or(WireError::Invalid)?;
-            if old == text { return Ok(()); }
+            let candidate = self.candidate(text)?;
+            let old = *self.values.get(candidate).ok_or(WireError::Invalid)?;
+            if old == text { return Ok(candidate as u64); }
             if index >= MAX_DICTIONARY_ENTRIES { return Err(WireError::Limit); }
             let bit = different(old, text).ok_or(WireError::Invalid)?;
             let at = self.descend(text, bit)?;
@@ -127,6 +81,7 @@ impl<'a> Dictionary<'a> {
             let (left, right) = if right(text, bit) { (first, second) } else { (second, first) };
             *self.nodes.get_mut(at).ok_or(WireError::Invalid)? = Node { index, bit, left, right };
         }
-        self.values.try_push(text).map_err(|_| WireError::Allocation)
+        self.values.try_push(text).map_err(|_| WireError::Allocation)?;
+        Ok(index as u64)
     }
 }

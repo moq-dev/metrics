@@ -35,8 +35,8 @@ const scopeOf = (asked) => asked.split("'")[1].replace(/[*]+$/, "").replace(/[/]
 function headerOf(group) {
 	const header = inner(own.read_header(api.copy(group)));
 	if (header === null) return null;
-	const { group_start_ms, sequence, quality, is_keyframe } = own.TimedGroupHeader.split(header).fields;
-	return { group_start_ms, sequence, quality: core.DataQuality.bits(quality), is_keyframe };
+	const { frame_ts_ms, frame_index: sequence, quality, is_keyframe } = own.TimedFrameHeader.split(header).fields;
+	return { frame_ts_ms, sequence, quality: core.DataQuality.bits(quality), is_keyframe };
 }
 
 api.arena(() => {
@@ -74,7 +74,7 @@ api.arena(() => {
 	}
 
 	// Both are one view, which goes after the grace.
-	const subscribe = (path) => own.Subscription.split(inner(own.Views.subscribe(views, inner(ask(path, "cdn/p1")), core.TimeRange.live(START)))).fields;
+	const subscribe = (path) => own.Subscription.split(inner(own.Views.subscribe(views, inner(ask(path, "cdn/p1")), START))).fields;
 	const [first, second] = paths.map(subscribe);
 	assert.deepEqual([first.is_new, second.is_new, own.Views.view_count(views)], [true, false, 1]);
 	const id = () => api.duplicate(first.view);
@@ -187,9 +187,8 @@ class Host {
 	open(now, start, end, asked) {
 		const router = inner(call(own.TrackRouter.new, scopeOf(asked)));
 		const track = inner(call(own.TrackRouter.resolve_for, router, trackOf(asked), grant(scopeOf(asked))));
-		const [plan] = Object.values(api.split(own.ResolvedTrack.into_parts(track)).fields);
-		const over = end === 0n ? core.TimeRange.live(start) : inner(core.TimeRange.closed(start, end));
-		const stream = inner(own.QueryStream.new(plan, over, this.config, inner(core.HashSeed.new(7n, 8n))));
+		const seed = inner(core.HashSeed.new(7n, 8n));
+		const stream = inner(end === 0n ? own.QueryStream.subscribe(track, start, this.config, seed) : own.FetchCursor.open(track, inner(core.TimeRange.closed(start, end)), this.config, seed));
 		const source = inner(own.open_source(this.engine, stream, tiers(), now));
 		const id = () => api.duplicate(source);
 		inner(own.QueryStream.push(stream, this.history(id), now));
@@ -200,7 +199,9 @@ class Host {
 	groups({ stream, id, isLive }, now) {
 		const groups = [];
 		const drain = () => {
-			for (let group; (group = inner(inner(own.QueryStream.poll(stream, now)))) !== null; ) groups.push(types.Vec_u8.split(group).slice());
+			for (let group; (group = inner(inner(own.QueryStream.poll(stream, now)))) !== null; ) {
+				groups.push(own.TrackEvent.split(group));
+			}
 		};
 		if (!own.QueryStream.wants_frame(stream)) drain();
 		if (isLive) {
@@ -234,13 +235,33 @@ function serves(script) {
 		else if (what === 4) host.open(now, ask.getBigUint64(0, true), ask.getBigUint64(8, true), new TextDecoder().decode(bytes.slice(16)));
 		else {
 			for (const [stream, follow] of host.follows.entries()) {
-				for (const group of host.groups(follow, now)) {
-					const { group_start_ms, sequence, quality, is_keyframe } = headerOf(group);
-					answers.push(`${stream} ${group_start_ms} ${sequence} ${quality} ${Number(is_keyframe)} ${hash(group)}`);
+				for (const { tag, fields } of host.groups(follow, now)) {
+					if (tag === "EmptySpan") {
+						answers.push(`${stream} gap ${fields.start_ms} ${fields.end_ms}`);
+						continue;
+					}
+					const key = fields.group_key_ms;
+					if (tag === "EndGroup") {
+						const end = own.GroupEnd.split(fields.end);
+						answers.push(`${stream} end ${key} ${end.tag === "Implicit" ? "implicit" : Object.values(end.fields)[0]}`);
+						continue;
+					}
+					const group = types.Vec_u8.split(fields.payload ?? fields.frame_0_payload).slice();
+					const prev = tag === "StartGroup" ? own.Prev.split(fields.prev) : null;
+					const link = prev === null ? "delta" : prev.tag === "Unknown" ? "unknown" : Object.values(prev.fields)[0];
+					const { frame_ts_ms, sequence, quality, is_keyframe } = headerOf(group);
+					if (prev === null) assert.deepEqual([fields.frame_index, fields.frame_ts_ms], [sequence, frame_ts_ms]);
+					answers.push(`${stream} ${key} ${link} ${frame_ts_ms} ${sequence} ${quality} ${Number(is_keyframe)} ${hash(group)}`);
 				}
 			}
 		}
 	}
+	const router = inner(call(own.TrackRouter.new, "cdn"));
+	inner(call(own.TrackRouter.add_preset, router, "sum", "metrics('cdn/**', 'bytes') | increase(1s) | sum | stale 5s"));
+	const snapshot = inner(own.CatalogGroup.snapshot(router, grant(null, "Relay"), host.engine, host.config, inner(core.HashSeed.new(7n, 8n)), START));
+	const { payload, end } = own.CatalogGroup.split(snapshot).fields;
+	assert.equal(own.GroupEnd.split(end).tag, "Implicit");
+	answers.push(`catalog ${hash(types.Vec_u8.split(payload).slice())}`);
 	return answers.join("\n");
 }
 replay(api, "metrics_serve", { serves });
@@ -255,7 +276,7 @@ class Reader {
 		const frame = inner(Frame.decode(api.copy(group)));
 		const meta = live.Meta.split(Frame.meta(frame)).fields;
 		const header = headerOf(group);
-		assert.deepEqual([header.group_start_ms, header.sequence, header.is_keyframe], [meta.timestamp_ms, meta.sequence, meta.is_keyframe]);
+		assert.deepEqual([header.frame_ts_ms, header.sequence, header.is_keyframe], [meta.timestamp_ms, meta.sequence, meta.is_keyframe]);
 		if (meta.is_keyframe) [this.rows, this.events] = [new Map(), []];
 		if (live.FrameKind.split(meta.kind).tag === "Events") {
 			for (const row of range(Frame.row_count(frame))) this.events.push(inner(Frame.event_seq(frame, row)));
@@ -268,7 +289,7 @@ class Reader {
 			}
 		}
 		const rows = [...this.rows.values()].map(([key, value]) => `${key}=${value}`).sort();
-		return [Number(header.group_start_ms - START), header.is_keyframe, header.quality, rows, this.events.map(Number)];
+		return [Number(header.frame_ts_ms - START), header.is_keyframe, header.quality, rows, this.events.map(Number)];
 	}
 }
 
@@ -279,11 +300,11 @@ api.arena(() => {
 	const said = { load: [], events: [] };
 	const readers = { load: new Reader(), events: new Reader() };
 	for (const [name, group] of fixture) said[name].push(readers[name].read(group));
-	assert.deepEqual(said.load[0], [100, true, 1, ["eu=-1.5", "null=6.25", "sa=8"], []]);
-	assert.deepEqual(said.load[1], [1100, false, 1, ["eu=0.5", "null=6.25", "sa=8"], []]);
+	assert.deepEqual(said.load[0], [999, true, 1, ["eu=-1.5", "null=6.25", "sa=8"], []]);
+	assert.deepEqual(said.load[1], [1999, false, 1, ["eu=0.5", "null=6.25", "sa=8"], []]);
 	assert.deepEqual(said.load[2].slice(3), [["eu=1.5"], []]);
 	assert.deepEqual(said.load.at(-1).slice(3), [[], []]);
-	assert.deepEqual(said.events, [[100, true, 0, [], [1]], [1100, false, 0, [], [1, 2]]]);
+	assert.deepEqual(said.events, [[50, true, 0, [], [1]], [1999, false, 0, [], [1, 2]]]);
 });
 
 // A header that is cut off is none, and one of other bytes is none or what they say.

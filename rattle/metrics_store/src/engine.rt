@@ -201,6 +201,8 @@ pub struct Engine {
     now_ms: u64,
     /// When the marks that are stored were read.
     marked_ms: u64,
+    /// The latest instant a block outside the unflushed ring might contain.
+    cold_through: u64,
     boundary: Option<Boundary>,
     /// The points and events that the ring had given up before they were stored, as of then.
     lost: u64,
@@ -241,6 +243,7 @@ impl Engine {
             taken: Taken::nothing(),
             now_ms,
             marked_ms: now_ms,
+            cold_through: now_ms.saturating_add(limits.config().max_future_ms),
             boundary: None,
             lost: 0,
             logged: 0,
@@ -635,6 +638,7 @@ impl Engine {
     }
 
     fn make_flush(&mut self, now_ms: u64, recovery: Option<&mut Staged>) -> Result<Flush, StoreError> {
+        self.cold_through = self.cold_through.max(self.taken.times.last_ms).max(now_ms);
         let ordinal = self.next_write(now_ms)?;
         let mut layout = Layout { ordinal, codec: Codec::Zstd, page_items: self.config.page_items };
         if let Some(boundary) = &mut self.boundary { boundary.promote(self.window.get()); }
@@ -727,6 +731,7 @@ impl Engine {
         if self.append.is_some() || self.flushed != 0 || self.logged != 0 || self.taken.since_ms.is_some() || self.is_halted { return Err(StoreError::Invalid); }
         let (flushed, covered, sealed_ms, written, dedup, coverage) = self.read_checkpoint(checkpoint)?;
         self.advance_clock(sealed_ms);
+        self.cold_through = self.cold_through.max(sealed_ms.saturating_add(self.config.limits()?.config().max_future_ms));
         self.marked_ms = self.now_ms;
         self.written = written.max(sealed_ms);
         self.flushed = flushed;
@@ -894,7 +899,11 @@ impl Engine {
         let now = CollectorTime::new(now_ms);
         if range.end_ms().is_some() || self.window.get().has_jumped(now) { return Err(QueryError::Invalid); }
         self.advance_clock(now_ms);
-        let (reader, sealed) = self.read(Ask::Plan(&plan), range, config, now_ms)?;
+        let (mut reader, sealed) = self.read(Ask::Plan(&plan), range, config, now_ms)?;
+        if self.has_log() && self.pending.is_none() && range.start_ms() > self.cold_through &&
+            range.start_ms() >= self.now_ms.saturating_sub(self.window_ms) {
+            reader.ring_only();
+        }
         self.readers.follow(self.window.idle().ok_or(QueryError::Invalid)?, now, plan, reader, range, sealed)
     }
 

@@ -1,0 +1,47 @@
+//! A single MC01 frame. No label values, row IDs, event payloads or scope
+//! names cross this boundary. Only the current ring and configured views count.
+
+use metrics_core::{HashSeed, ReadGrant};
+use metrics_query::QueryError;
+use metrics_store::Engine;
+use crate::config::ServeConfig;
+use crate::tracks::TrackRouter;
+use crate::wire::GroupEnd;
+
+#[derive(Drop)]
+pub struct CatalogGroup { pub group_key_ms: u64, pub payload: Vec<u8>, pub end: GroupEnd }
+
+fn put(bytes: &mut Vec<u8>, text: &[u8]) -> Result<(), QueryError> {
+    bytes.try_extend_from_slice(text).map_err(|_| QueryError::Allocation)
+}
+
+fn entry(bytes: &mut Vec<u8>, kind: u8, prefix: &str, name: &str) -> Result<(), QueryError> {
+    let size = u16::try_from(prefix.len().saturating_add(name.len())).map_err(|_| QueryError::Limit)?;
+    put(bytes, &[kind])?;
+    put(bytes, &size.to_le_bytes())?;
+    put(bytes, prefix.as_bytes())?;
+    put(bytes, name.as_bytes())
+}
+
+impl CatalogGroup {
+    /// The ring bounds the work. Distinct schema names consume the same
+    /// cardinality budgets as the views they describe, before any copying.
+    pub fn snapshot(router: &TrackRouter, access: &ReadGrant, store: &Engine, config: &ServeConfig, seed: HashSeed, now_ms: u64) -> Result<CatalogGroup, QueryError> {
+        let prefix = router.prefix();
+        if !access.allows(prefix) { return Err(QueryError::Unauthorized); }
+        config.check()?;
+        let names = metrics_store::schema::names(store, access, prefix, config.max_series, config.live.max_events, seed)?;
+        let mut payload = Vec::new();
+        put(&mut payload, b"MC01")?;
+        for i in 0..router.preset_count() {
+            entry(&mut payload, 0, "view/", router.preset_name(i).ok_or(QueryError::Invalid)?)?;
+        }
+        let mut previous = None;
+        for _ in 0..names.len() {
+            previous = names.after(previous);
+            let ((kind, name), _) = names.at(previous.ok_or(QueryError::Invalid)?).ok_or(QueryError::Invalid)?;
+            entry(&mut payload, *kind, "", *name)?;
+        }
+        Ok(CatalogGroup { group_key_ms: now_ms, payload, end: GroupEnd::Implicit })
+    }
+}

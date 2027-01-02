@@ -95,8 +95,8 @@ export interface Api {
       "split"(value: metrics_sdk_api_SdkError): { readonly tag: "Invalid"; readonly fields: { } } | { readonly tag: "InvalidUtf8"; readonly fields: { } } | { readonly tag: "Limit"; readonly fields: { } } | { readonly tag: "Allocation"; readonly fields: { } } | { readonly tag: "Unauthorized"; readonly fields: { } } | { readonly tag: "NonCanonical"; readonly fields: { } } | { readonly tag: "Truncated"; readonly fields: { } } | { readonly tag: "Unsupported"; readonly fields: { } } | { readonly tag: "Overflow"; readonly fields: { } } | { readonly tag: "TypeMismatch"; readonly fields: { } };
     };
     readonly TimedGroup: {
-      "make"(fields: { readonly "group_start_ms": bigint; readonly "sequence": bigint; readonly "quality": number; readonly "is_keyframe": boolean; readonly "kind": number; }): metrics_sdk_api_TimedGroup;
-      "split"(value: metrics_sdk_api_TimedGroup): { readonly tag: ""; readonly fields: { readonly "group_start_ms": U64; readonly "sequence": U64; readonly "quality": U53; readonly "is_keyframe": boolean; readonly "kind": U53; } };
+      "make"(fields: { readonly "frame_ts_ms": bigint; readonly "frame_index": bigint; readonly "quality": number; readonly "is_keyframe": boolean; readonly "kind": number; }): metrics_sdk_api_TimedGroup;
+      "split"(value: metrics_sdk_api_TimedGroup): { readonly tag: ""; readonly fields: { readonly "frame_ts_ms": U64; readonly "frame_index": U64; readonly "quality": U53; readonly "is_keyframe": boolean; readonly "kind": U53; } };
     };
     "authorized_track"(arg0: Region, arg1: Region): Result_String_metrics_sdk_api_SdkError;
     "decode_frame"(arg0: Region): Result_metrics_sdk_api_DecodedFrame_metrics_sdk_api_SdkError;

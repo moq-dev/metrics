@@ -1,32 +1,39 @@
-//! What a host needs to know of a frame before it sends it, read out of the frame itself.
-//!
-//! A timed group is a frame of `metrics_live` as it is, with nothing around it. Its header has the time, so nothing else
-//! has to say it, and a reader hands the payload to `metrics_live::Frame` without taking anything apart.
+//! The transport carries the group key. ML01 carries the frame time and its zero-based index within that group.
 
 use metrics_core::DataQuality;
 use metrics_live::FrameKind;
 use metrics_live::frame::meta_of;
 
-/// Units of a second in the time of each group: Unix milliseconds.
 pub const TIMESCALE: u32 = 1000;
 
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
-pub struct TimedGroupHeader {
-    /// The time that the frame is of, which grows with each frame of a track.
-    pub group_start_ms: u64,
-    /// One more than that of the frame before. A delta only makes sense right after that one.
-    pub sequence: u64,
+pub enum Prev { Unknown, Key(u64) }
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum GroupEnd { Implicit, Explicit(u64) }
+
+/// A host must keep one evaluation and publisher identity from StartGroup through EndGroup.
+#[derive(Drop)]
+pub enum TrackEvent {
+    StartGroup { group_key_ms: u64, prev: Prev, frame_0_payload: Vec<u8> },
+    AppendFrame { group_key_ms: u64, frame_index: u64, frame_ts_ms: u64, payload: Vec<u8> },
+    EndGroup { group_key_ms: u64, end: GroupEnd },
+    EmptySpan { start_ms: u64, end_ms: u64 },
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct TimedFrameHeader {
+    pub frame_ts_ms: u64,
+    pub frame_index: u64,
     pub quality: DataQuality,
-    /// Whether the frame says all that a new reader has to know, so that a MoQ group starts with it.
     pub is_keyframe: bool,
     pub kind: FrameKind,
 }
 
-/// Reads the header of a payload, at a cost that doesn't grow with it. Nothing if it has none. This doesn't look at the
-/// rows: `metrics_live::Frame::decode` does.
-pub fn read_header(payload: &[u8]) -> Option<TimedGroupHeader> {
+/// Structural ML01 header only. The transport supplies the key and checks continuity within its group.
+pub fn read_header(payload: &[u8]) -> Option<TimedFrameHeader> {
     let meta = meta_of(payload)?;
-    Some(TimedGroupHeader { group_start_ms: meta.timestamp_ms, sequence: meta.sequence, quality: meta.quality, is_keyframe: meta.is_keyframe, kind: meta.kind })
+    Some(TimedFrameHeader { frame_ts_ms: meta.timestamp_ms, frame_index: meta.sequence, quality: meta.quality, is_keyframe: meta.is_keyframe, kind: meta.kind })
 }
 
 pub fn timescale() -> u32 { TIMESCALE }

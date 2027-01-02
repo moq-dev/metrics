@@ -142,8 +142,8 @@ export class GeneratedMetricsWasm implements WasmMetricsFacade {
         unwrap(this.api, this.api.types.Result_metrics_sdk_api_TimedGroup_metrics_sdk_api_SdkError.split(this.api.metrics_sdk.timed_group_header(this.api.copy(bytes))), "timed_group_header"),
       ).fields;
       return {
-        groupStartMs: header.group_start_ms,
-        sequence: header.sequence,
+        frameTsMs: header.frame_ts_ms,
+        frameIndex: header.frame_index,
         quality: (header.quality as number) as DataQuality,
         isKeyframe: header.is_keyframe,
         kind: frameKind(header.kind),

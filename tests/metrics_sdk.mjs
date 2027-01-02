@@ -67,7 +67,7 @@ const retainedNumbers = first.numbers;
 const retainedNumbersBefore = retainedNumbers.slice();
 
 const headerFields = timedHeader(frame);
-assert.deepEqual([headerFields.sequence, headerFields.group_start_ms, headerFields.quality], [0n, 1699999200100n, 1]);
+assert.deepEqual([headerFields.frame_index, headerFields.frame_ts_ms, headerFields.quality], [0n, 1699999200999n, 1]);
 
 const roundTrip = api.arena(() => types.Vec_u8.split(resultType("Vec_u8", sdk.wire_round_trip(lend(wire)))));
 assert.deepEqual(Array.from(roundTrip), Array.from(wire));

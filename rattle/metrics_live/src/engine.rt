@@ -222,7 +222,17 @@ impl Shared {
 
     fn step(&mut self, now_ms: u64) {
         let step_ms = self.step_ms();
-        self.next_ms = now_ms.checked_div(step_ms).unwrap_or(0).saturating_add(1).saturating_mul(step_ms);
+        // A tail polled at the beginning of a step must still deliver
+        // observations made before that step's last millisecond.
+        let tail = matches!(self.kind, Kind::Tail(_));
+        let clock = if tail { now_ms.saturating_add(1) } else { now_ms };
+        let next = clock.checked_div(step_ms).unwrap_or(0).saturating_add(1).saturating_mul(step_ms);
+        if !tail { self.next_ms = next; return; }
+        // Raw events have their own millisecond grid. A coarse plan's
+        // boundary need not be a multiple of the periodic drain interval.
+        let every = match self.plan.kind() { QueryKind::Events { rollup: None, .. } => 1, _ => self.plan.window().every_ms };
+        let boundary = clock.checked_div(every).unwrap_or(0).saturating_add(1).saturating_mul(every);
+        self.next_ms = next.min(boundary).saturating_sub(1);
     }
 
     fn is_due(&self, now_ms: u64) -> bool { self.subscribers > 0 && self.next_ms <= now_ms }

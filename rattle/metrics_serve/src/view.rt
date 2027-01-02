@@ -33,8 +33,6 @@ struct Events {
     log: EventLog,
     /// Grows with each event.
     cursor: u64,
-    now_ms: u64,
-    window_ms: u64,
 }
 
 #[derive(Drop)]
@@ -64,6 +62,8 @@ pub struct Draft {
 }
 
 impl Draft {
+    pub fn empty(&self) -> bool { self.shown == 0 }
+
     /// Groups no longer visible, including those displaced from top-k.
     pub fn removed(&self) -> &[u32] { match &self.changes { Some((changes, _)) => changes.removed.as_slice(), None => &[] } }
 
@@ -153,14 +153,15 @@ fn feed_counts(tally: &mut Tally, seeds: &SeededState, plan: &AuthorizedPlan, ba
     Ok(())
 }
 
-/// Takes events up to a time, but no more than the log has room for, so that each is in some group.
+/// A millisecond is indivisible. Refuse a batch that cannot fit instead of inventing later timestamps.
 fn feed_events(events: &mut Events, plan: &AuthorizedPlan, max_events: u32, backlog: &mut Backlog, until_ms: u64) -> Result<(), QueryError> {
-    for _ in 0..max_events {
+    for _ in 0..backlog.frame().event_count() {
         let Some(at) = backlog.next_event(until_ms) else { break; };
+        if events.log.len() >= max_events { return Err(QueryError::Limit); }
         let Some(stored) = backlog.frame().events().get(at) else { return Err(QueryError::Invalid); };
         let Some(event) = event_of(stored, plan)? else { continue; };
         let identity = Identity { emitter_id: stored.emitter, run_id: stored.run, seq: stored.seq, scope: metrics_live::group::own(stored.scope.as_str())? };
-        events.cursor = events.cursor.saturating_add(1);
+        events.cursor = events.cursor.checked_add(1).ok_or(QueryError::Overflow)?;
         if events.log.insert(events.cursor, identity, Some(event))? { events.log.trim(); }
     }
     Ok(())
@@ -173,18 +174,18 @@ impl View {
             QueryKind::Metrics { .. } => Kind::Metrics(Metrics {
                 evaluator: Evaluator::new(&plan, &seeds, &config.live, now_ms)?, numbers: Order::new(seeds.prefix(7, "")), names: Vec::new(), kept: 0, cursor: 0,
             }),
-            QueryKind::Events { rollup: None, .. } => Kind::Events(Events { log: EventLog::new(&seeds, config.live.max_events), cursor: 0, now_ms, window_ms: config.event_window_ms }),
+            QueryKind::Events { rollup: None, .. } => Kind::Events(Events { log: EventLog::new(&seeds, config.live.max_pending), cursor: 0 }),
             QueryKind::Events { rollup: Some(_), .. } => Kind::Counts(Tally::new(&plan, &seeds, config.live.max_groups, now_ms)),
         };
         let columns = columns_of(&plan);
-        Ok(View { plan, seeds, kind, columns, max_series: config.max_series, max_events: config.live.max_events, shown: 0 })
+        Ok(View { plan, seeds, kind, columns, max_series: config.max_series, max_events: config.live.max_pending, shown: 0 })
     }
 
     pub fn plan(&self) -> &AuthorizedPlan { &self.plan }
 
     /// How long something can still change what the view says.
     pub fn horizon_ms(&self) -> u64 {
-        match &self.kind { Kind::Metrics(metrics) => metrics.evaluator.spec().horizon_ms(), Kind::Events(events) => events.window_ms, Kind::Counts(_) => self.plan.window().staleness_ms }
+        match &self.kind { Kind::Metrics(metrics) => metrics.evaluator.spec().horizon_ms(), Kind::Events(_) => 0, Kind::Counts(_) => self.plan.window().staleness_ms }
     }
 
     /// How much earlier than its range a view has to read, so that its first window is full. A count is only of its range.
@@ -204,7 +205,7 @@ impl View {
         let View { plan, seeds, kind, max_series, max_events, .. } = self;
         match kind {
             Kind::Metrics(metrics) => { metrics.evaluator.start(now_ms); feed_points(metrics, seeds, plan, *max_series, backlog, until_ms) }
-            Kind::Events(events) => { events.now_ms = events.now_ms.max(now_ms); feed_events(events, plan, *max_events, backlog, until_ms) }
+            Kind::Events(events) => feed_events(events, plan, *max_events, backlog, until_ms),
             Kind::Counts(tally) => { tally.start(now_ms); feed_counts(tally, seeds, plan, backlog, until_ms) }
         }
     }
@@ -213,7 +214,7 @@ impl View {
     pub fn advance(&mut self, now_ms: u64) -> Result<(), QueryError> {
         match &mut self.kind {
             Kind::Metrics(metrics) => { metrics.evaluator.start(now_ms); metrics.evaluator.advance() }
-            Kind::Events(events) => { events.now_ms = events.now_ms.max(now_ms); events.log.expire(events.now_ms.saturating_sub(events.window_ms)); Ok(()) }
+            Kind::Events(_) => Ok(()),
             Kind::Counts(tally) => { tally.start(now_ms); tally.advance(); Ok(()) }
         }
     }
@@ -281,7 +282,11 @@ impl View {
         match (&mut self.kind, changes) {
             (Kind::Metrics(metrics), Some((changes, first))) => metrics.evaluator.commit(&changes, first),
             (Kind::Counts(tally), Some((changes, first))) => tally.commit(&changes, first),
-            (Kind::Events(events), _) => events.log.commit(events.cursor),
+            (Kind::Events(events), _) => {
+                // Raw batches never repeat entries from an older group.
+                events.log = EventLog::new(&self.seeds, self.max_events);
+                self.shown = 0;
+            }
             _ => (),
         }
     }

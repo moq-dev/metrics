@@ -32,12 +32,17 @@ struct Input { series: Vec<Series>, quality: DataQuality }
 
 /// Prefix and role come exclusively from the credential. A selector can only narrow them.
 fn scan(authority: &ReadAuthority, leaves: &[&Selector], metric: Option<&str>) -> Result<RawScan, QueryError> {
-    let (copy, scope) = match authority.grant() {
-        Grant::Root => (Grant::Root, None),
-        Grant::Prefix(path) => {
-            let scope = ScopeSelector::new(ScopeKind::Recursive, path.as_str()).map_err(QueryError::from_core)?;
-            (Grant::parse(path.as_str()).map_err(QueryError::from_core)?, Some(scope))
+    for leaf in leaves {
+        for at in 0..leaf.matcher_count() {
+            if let Some((SCOPE, value)) = leaf.exact_matcher(at) {
+                if !authority.allows_prom_scope(value) { return Err(QueryError::Unauthorized); }
+            }
         }
+    }
+    let access = authority.access().copy().map_err(QueryError::from_core)?;
+    let scope = match access.grant() {
+        Grant::Root => None,
+        Grant::Prefix(path) => Some(ScopeSelector::new(ScopeKind::Recursive, path.as_str()).map_err(QueryError::from_core)?),
     };
     let mut filters = Vec::new();
     for leaf in leaves {
@@ -53,7 +58,7 @@ fn scan(authority: &ReadAuthority, leaves: &[&Selector], metric: Option<&str>) -
         Some(filter) => filter,
         None => (match metric { Some(name) if !name.is_empty() => Some(own(name)?), _ => None }, Vec::new(), None),
     };
-    let mut scan = RawScan::new(copy, scope, name, predicates, 1, 1, RawOperator::Raw)?;
+    let mut scan = RawScan::new(access, scope, name, predicates, 1, 1, RawOperator::Raw)?;
     if let Some(op) = path { scan.narrow_scope(op)?; }
     for (name, predicates, path) in filters {
         scan.include(name, predicates)?;

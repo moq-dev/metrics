@@ -173,19 +173,17 @@ impl MetricView {
         match delta {
             IngestDelta::Point { series, .. } | IngestDelta::Joined { series, .. } => {
                 let Some(id) = self.find(ring, plan, seeds, *series)? else { return Ok(()); };
-                self.update(ring, id, delta, lookup)
+                self.update(id, delta, lookup.buckets(ring, delta))
             }
             IngestDelta::SeriesEvicted { series, .. } => self.evict(*series),
             _ => Ok(()),
         }
     }
 
-    pub(crate) fn update(&mut self, ring: &HotRing, id: u32, delta: &IngestDelta, lookup: &mut Lookup) -> Result<(), QueryError> {
+    pub(crate) fn update(&mut self, id: u32, delta: &IngestDelta, histogram: Option<&ExpHistogram>) -> Result<(), QueryError> {
         match *delta {
-            IngestDelta::Point { series, cursor, timestamp_ms, value, .. } =>
-                self.evaluator.take(id, timestamp_ms, cursor, value, lookup.buckets(ring, series, cursor, value)),
-            IngestDelta::Joined { series, cursor, timestamp_ms, value } =>
-                self.evaluator.join(id, timestamp_ms, cursor, value, lookup.buckets(ring, series, cursor, value)),
+            IngestDelta::Point { cursor, timestamp_ms, value, .. } => self.evaluator.take(id, timestamp_ms, cursor, value, histogram),
+            IngestDelta::Joined { cursor, timestamp_ms, value, .. } => self.evaluator.join(id, timestamp_ms, cursor, value, histogram),
             _ => Ok(()),
         }
     }
@@ -329,14 +327,24 @@ impl Lookup {
 
     pub(crate) fn index(&mut self, ring: &HotRing, key: SeriesKey, cursor: u64) -> Option<u32> {
         if let Some(index) = self.resolved { return index; }
-        let index = cursor.checked_sub(1).and_then(|before| ring.first_after(key, before))
-            .filter(|at| ring.point_cursor(key, *at) == Some(cursor));
+        // Draining each batch usually finds the newest point. Older
+        // deltas and joins still require the cursor-checked search.
+        let last = ring.series_point_count(key).and_then(|count| count.checked_sub(1));
+        let index = match last {
+            Some(at) if ring.point_cursor(key, at) == Some(cursor) => Some(at),
+            _ => cursor.checked_sub(1).and_then(|before| ring.first_after(key, before))
+                .filter(|at| ring.point_cursor(key, *at) == Some(cursor)),
+        };
         self.resolved = Some(index);
         index
     }
 
-    fn buckets<'a>(&mut self, ring: &'a HotRing, key: SeriesKey, cursor: u64, value: PointValue) -> Option<&'a ExpHistogram> {
-        if !matches!(value, PointValue::Histogram) { return None; }
+    pub(crate) fn buckets<'a>(&mut self, ring: &'a HotRing, delta: &IngestDelta) -> Option<&'a ExpHistogram> {
+        let (key, cursor) = match *delta {
+            IngestDelta::Point { series, cursor, value: PointValue::Histogram, .. } |
+            IngestDelta::Joined { series, cursor, value: PointValue::Histogram, .. } => (series, cursor),
+            _ => return None,
+        };
         ring.histogram(key, self.index(ring, key, cursor)?)
     }
 }

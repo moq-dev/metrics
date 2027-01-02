@@ -12,15 +12,16 @@
 
 ## Architecture pillars
 
-- **Ingest via `kixel-net` `PUBLISH` (`Service::MoqPush`):**
-  - Zero announce/route bloat for ephemeral emitters, relay-verified `Metadata` (and cert-derived identity on direct P2P links) for tamper-proof host/scope labels, direct P2P mode so infrastructure alerting survives relay outages, and native `PUBLISH_UPDATE` freshness/backpressure.
-  - Typed series (`Counter`, `Gauge`, `ExponentialHistogram`) plus structured `Event`s / outcomes: `Delta` with emitter `current - last_acked` diffing for prefix-tree emitters, `Cumulative { start_ms: Option<u64> }` (no reset-heuristic spikes), and explicit `EndOfSeries` markers.
+- **Native MoQ ingest (`Service::Moq` pull for relays + `Service::MoqPush` for edge/agents/browsers):**
+  - Long-lived `moq-relay` fleets expose bounded retention rings of `MW01` `Delta` batches on hidden `Service::Moq` broadcasts (`.metrics-src/relay/<node>`, origin-authenticated over direct mTLS by default or optional trusted cluster-peer links with `.metrics-src` client exclusion), pulled via `SUBSCRIBE` + `FETCH` with `Deflate` and zero custom ACK state machine (sharing 1× relay egress across HA collectors when pulled through the relay mesh).
+  - Ephemeral, agent, and browser emitters push over unacked `Service::MoqPush` (`PUBLISH` to `<scope>` Broadcast Paths with multi-track QoS delivery classes, `Offer::with_listener` HA dual-push, direct P2P mode so infrastructure alerting survives relay outages, relay-verified `Metadata`, and native `PUBLISH_UPDATE` freshness/backpressure).
+  - Typed series (`Counter`, `Gauge`, `ExponentialHistogram`) plus structured `Event`s / outcomes: `Delta` (overflow-foldable for pull/HTTP ingest), `Cumulative { start_ms: Option<u64> }` (self-healing under unacked push shedding, no reset-heuristic spikes), and explicit `EndOfSeries` markers.
   - **Edge-only ecosystem bridges:** Prometheus Remote Write 2.0, timestamped Prometheus text import, OTLP/HTTP, and `/metrics` scraping translate into canonical native batches at the perimeter without distorting native wire or storage semantics.
 - **3-tier streaming-first storage (no bespoke WAL):**
   - **Tier 1 (Hot RAM):** Fixed-memory rings, incremental materialized views, and per-prefix cardinality ceilings (exact overflow folding for Delta streams, fail-loud shedding with per-scope `DataQuality` for uncapped cumulative series).
   - **Tier 2 (Warm local LSM):** Immutable 10–30s micro-blocks (plus optional checksummed wire-frame append log for single-node zero-loss ACK mode) sorted by `(scope_prefix, overflow_class, metric_name, series_key, ts_ms)` with per-block dictionaries, bitmap postings, pure-Rattle CRC32C/SHA-256, `zstd` block compression, and prompt commutative-monoid `1m`/`1h` rollups with crash-safe `replaces` footers.
   - **Tier 3 (Cold object storage):** Per-scope-partitioned immutable `<scope>/<res>/<start>-<end>-<hash>.blk` objects on S3/B2/R2 for multi-year retention and instant tenant deletion.
-- **Query & alerting surface:** Canonical structured query AST (excluding time range) and concise pipeline syntax encoded statelessly into cached MoQ timed track names and an authenticated HTTP/JSON API, plus an edge PromQL read layer and proven sans-IO HA alert evaluator.
+- **Query & alerting surface:** Canonical structured query AST (excluding time range) and concise pipeline syntax served on hidden Broadcast `.metrics/<scope>` (with `moq-auth` read-only `mounts`) across `q/<b64url>`, `view/<name>`, and `catalog` Tracks using deterministic epoch-aligned multi-frame keyframe+delta `Timescale::MILLI` Groups (`Deflate`) over split `SUBSCRIBE` + `FETCH`, plus an authenticated HTTP/JSON API, edge PromQL read layer, and proven sans-IO HA alert evaluator.
 - **Single binary, prefix-sharded scale:** Deploy one static binary (standalone or dual-push HA pair, where each replica writes to its own isolated Tier 3 bucket or replica prefix so distinct `ring_epoch` copies never double-count) with zero coordination-cluster sprawl; scale beyond one node by routing disjoint MoQ `scope` prefixes to independent HA pairs sharing stateless Tier 3 object storage.
 
 ## Anti-goals

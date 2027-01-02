@@ -5,17 +5,25 @@ ghost { from Rattle.metrics_query.specs use boundary_prefix };
 ghost { use Rattle.metrics_core.types as core_types };
 
 use metrics_block::{Chunk, OverflowClass, SeriesKind};
-use metrics_core::{DataQuality, Finite};
+use metrics_core::{DataQuality, Finite, SeededState};
 use metrics_live::exact::ExactSum;
-use metrics_live::group::GroupName;
-use metrics_live::route::{Named, Standing, name_of, parts};
-use metrics_live::spec::{Combine, Measure, Spec, number};
-use metrics_query::{AuthorizedPlan, GroupKey, QueryError, QueryKind};
-use metrics_serve::feed::{kind_of, named, standing_of};
+use metrics_live::group::{GroupName, GroupValue};
+use metrics_live::route::{Named, Standing, distinct_of, name_of, parts};
+use metrics_live::spec::{Combine, Measure, Spec, number, order_of};
+use metrics_query::{AggregateOp, AuthorizedPlan, EventRollup, GroupKey, OrderBy, QueryError, QueryKind, TopKSpec};
+use metrics_serve::feed::{is_counted, kind_of, named, standing_of};
 use metrics_store::RangeFrame;
 use std::num::casts::FloatCast;
-use crate::evaluate::{MAX_CELLS, MAX_GROUPS, Row, Rows, copy_name, sort};
+use crate::answer::{ROW_BUF, build_stamps, push_header, push_row_indexed};
+use crate::evaluate::{Kind, MAX_CELLS, MAX_GROUPS, sort};
 use crate::question::Question;
+use crate::text::push;
+
+/// Cap the dense per-step top-k table so hostile wide k * steps queries stay bounded.
+const MAX_TOPK_SLOTS: usize = 262_144;
+
+#[derive(Copy, Clone, Drop)]
+struct Winner { desc: u64, tag: u64, group: u32, value: Option<Finite> }
 
 #[derive(Drop)]
 struct Window<'a> { data: &'a Chunk, first: usize, next: usize, end: usize }
@@ -78,9 +86,17 @@ impl Window<'_> {
     }
 }
 
-fn fold(question: &Question, spec: &Spec, windows: &mut [Window<'_>], left: &mut u64, extreme: Option<bool>) -> Result<Vec<(u64, Option<Finite>)>, QueryError> {
+fn fold(
+    question: &Question,
+    spec: &Spec,
+    windows: &mut [Window<'_>],
+    left: &mut u64,
+    extreme: Option<bool>,
+    points: &mut Vec<(usize, Option<Finite>)>,
+) -> Result<(), QueryError> {
+    points.clear();
+    let steps = usize::try_from(question.steps).map_err(|_| QueryError::Limit)?;
     if extreme.is_none() {
-    let mut points = Vec::new();
         let mut sum = ExactSum::new();
         // An increase can outlive its series' visibility. Keep these windows
         // separately so a silent series can return without replaying old points.
@@ -93,7 +109,7 @@ fn fold(question: &Question, spec: &Spec, windows: &mut [Window<'_>], left: &mut
         }
         let lag = question.lag_ms();
         let mut step = question.first_ms;
-        for _ in 0..question.steps {
+        for step_idx in 0..steps {
             let now = step.saturating_sub(lag);
             if separate || spec.measure != Measure::Increase { sum = ExactSum::new(); }
             let mut active = 0u64;
@@ -111,31 +127,35 @@ fn fold(question: &Question, spec: &Spec, windows: &mut [Window<'_>], left: &mut
             if active > 0 {
                 *left = left.checked_sub(1).ok_or(QueryError::Limit)?;
                 let value = if spec.combine == Combine::Count { Finite::new(number(active)) } else { spec.scaled(&sum, active) };
-                points.try_push((step, value)).map_err(|_| QueryError::Allocation)?;
+                points.try_push((step_idx, value)).map_err(|_| QueryError::Allocation)?;
             }
             step = step.saturating_add(question.every_ms);
         }
-        return Ok(points)
+        return Ok(());
     }
-    let mut points = Vec::new();
+    let collect = spec.measure != Measure::Newest;
     let mut totals = Vec::new();
-    totals.try_reserve_exact(windows.len()).map_err(|_| QueryError::Allocation)?;
-    for _ in 0..windows.len() { totals.try_push(ExactSum::new()).map_err(|_| QueryError::Allocation)?; }
+    if collect {
+        totals.try_reserve_exact(windows.len()).map_err(|_| QueryError::Allocation)?;
+        for _ in 0..windows.len() { totals.try_push(ExactSum::new()).map_err(|_| QueryError::Allocation)?; }
+    }
+    let mut unused = ExactSum::new();
     let lag = question.lag_ms();
     let mut step = question.first_ms;
     let least = extreme.ok_or(QueryError::Invalid)?;
-    for _ in 0..question.steps {
+    for step_idx in 0..steps {
         let now = step.saturating_sub(lag);
         let mut active = 0u64;
         let mut best: Option<Finite> = None;
         let mut best_order = 0u64;
-        for (window, total) in windows.iter_mut().zip(&mut totals) {
-            let collect = spec.measure != Measure::Newest;
+        for idx in 0..windows.len() {
+            let window = windows.get_mut(idx).ok_or(QueryError::Invalid)?;
+            let total = if collect { totals.get_mut(idx).ok_or(QueryError::Invalid)? } else { &mut unused };
             if !window.advance(spec, now, total, collect)? { continue; }
             active = active.saturating_add(1);
             let value = if collect { spec.scaled(total, 1) } else { Some(newest(window.data, window.next.checked_sub(1).ok_or(QueryError::Invalid)?)?) };
             if let Some(value) = value {
-                let order = metrics_live::spec::order_of(value);
+                let order = order_of(value);
                 if best.is_none() || (least && order < best_order) || (!least && order > best_order) {
                     best = Some(value);
                     best_order = order;
@@ -144,33 +164,323 @@ fn fold(question: &Question, spec: &Spec, windows: &mut [Window<'_>], left: &mut
         }
         if active > 0 {
             *left = left.checked_sub(1).ok_or(QueryError::Limit)?;
-            points.try_push((step, best)).map_err(|_| QueryError::Allocation)?;
+            points.try_push((step_idx, best)).map_err(|_| QueryError::Allocation)?;
         }
         step = step.saturating_add(question.every_ms);
     }
-    Ok(points)
+    Ok(())
 }
 
 /// Only a series selected by both the grant and plan can enter the fold.
-fn admit(order: &mut Vec<(GroupName, usize)>, plan: &AuthorizedPlan, keys: &[GroupKey], series: &Named<'_>, at: usize) -> Result<(), QueryError>
+fn admit(
+    order: &mut Vec<(GroupName, Option<String>, usize)>,
+    plan: &AuthorizedPlan,
+    keys: &[GroupKey],
+    distinct_label: Option<&str>,
+    series: &Named<'_>,
+    at: usize,
+) -> Result<(), QueryError>
     requires {
         (boundary_prefix plan.now.plan.scope.prefix.text series.now.scope.now ≡ true)
         × ((p : _) → plan.now.grant ≡ core_types.scope-Grant.Prefix p → boundary_prefix p.text series.now.scope.now ≡ true)
     }
 {
-    order.try_push((name_of(series, plan, keys)?, at)).map_err(|_| QueryError::Allocation)
+    let distinct = match distinct_label {
+        Some(label) => distinct_of(series, label)?,
+        None => None,
+    };
+    order.try_push((name_of(series, plan, keys)?, distinct, at)).map_err(|_| QueryError::Allocation)
+}
+
+fn fold_distinct(
+    question: &Question,
+    spec: &Spec,
+    frame: &RangeFrame,
+    group: &[(GroupName, Option<String>, usize)],
+    left: &mut u64,
+    active_any: &mut Vec<bool>,
+    distinct_counts: &mut Vec<u32>,
+    points: &mut Vec<(usize, Option<Finite>)>,
+) -> Result<(), QueryError> {
+    points.clear();
+    let steps = usize::try_from(question.steps).map_err(|_| QueryError::Limit)?;
+    active_any.clear();
+    active_any.try_resize(steps, false).map_err(|_| QueryError::Allocation)?;
+    distinct_counts.clear();
+    distinct_counts.try_resize(steps, 0u32).map_err(|_| QueryError::Allocation)?;
+    let mut windows = Vec::new();
+    let mut unused = ExactSum::new();
+    let lag = question.lag_ms();
+    for (idx, (_, distinct, at)) in group.iter().enumerate() {
+        let data = &frame.series().get(*at).ok_or(QueryError::Invalid)?.chunk;
+        windows.try_push(Window { data, first: 0, next: 0, end: 0 }).map_err(|_| QueryError::Allocation)?;
+        if group.get(idx.saturating_add(1)).is_some_and(|next| &next.1 == distinct) { continue; }
+        let has_label = distinct.is_some();
+        let mut step = question.first_ms;
+        if windows.len() == 1 {
+            let window = windows.get_mut(0).ok_or(QueryError::Invalid)?;
+            for step_idx in 0..steps {
+                let now = step.saturating_sub(lag);
+                if window.advance(spec, now, &mut unused, false)? {
+                    if let Some(flag) = active_any.get_mut(step_idx) { *flag = true; }
+                    if has_label {
+                        if let Some(cnt) = distinct_counts.get_mut(step_idx) { *cnt = cnt.saturating_add(1); }
+                    }
+                }
+                step = step.saturating_add(question.every_ms);
+            }
+        } else {
+            for step_idx in 0..steps {
+                let now = step.saturating_sub(lag);
+                let mut any = false;
+                for window in &mut windows {
+                    if window.advance(spec, now, &mut unused, false)? { any = true; }
+                }
+                if any {
+                    if let Some(flag) = active_any.get_mut(step_idx) { *flag = true; }
+                    if has_label {
+                        if let Some(cnt) = distinct_counts.get_mut(step_idx) { *cnt = cnt.saturating_add(1); }
+                    }
+                }
+                step = step.saturating_add(question.every_ms);
+            }
+        }
+        windows.clear();
+    }
+    for step_idx in 0..steps {
+        if active_any.get(step_idx).copied().unwrap_or(false) {
+            *left = left.checked_sub(1).ok_or(QueryError::Limit)?;
+            let count = distinct_counts.get(step_idx).copied().unwrap_or(0);
+            points.try_push((step_idx, Finite::new(number(count as u64)))).map_err(|_| QueryError::Allocation)?;
+        }
+    }
+    Ok(())
+}
+
+fn group_tag(name: &GroupName, seeds: &SeededState) -> u64 {
+    let mut tag = seeds.prefix(5, "");
+    for value in &name.values {
+        tag = match value {
+            GroupValue::Exact(text) => seeds.prefix(tag, text.as_str()),
+            GroupValue::Folded => seeds.prefix(!tag, ""),
+        };
+    }
+    tag
+}
+
+fn worse(a: Winner, b: Winner) -> bool {
+    a.desc > b.desc || (a.desc == b.desc && a.tag > b.tag)
+}
+
+/// Maintain a max-heap of size <= `cap` where slot 0 is the worst ranked winner.
+fn heap_offer(winners: &mut [Winner], counts: &mut [usize], step: usize, cap: usize, cand: Winner) {
+    let Some(count) = counts.get_mut(step) else { return; };
+    let base = step.saturating_mul(cap);
+    let end = base.saturating_add(cap);
+    let Some(heap) = winners.get_mut(base..end) else { return; };
+    let len = *count;
+    if len < cap {
+        let Some(slot) = heap.get_mut(len) else { return; };
+        *slot = cand;
+        *count = len.saturating_add(1);
+        let mut i = len;
+        for _ in 0..16 {
+            if i == 0 { break; }
+            let parent = (i - 1) / 2;
+            let (Some(cur), Some(par)) = (heap.get(i).copied(), heap.get(parent).copied()) else { break; };
+            if !worse(cur, par) { break; }
+            if let Some(slot) = heap.get_mut(parent) { *slot = cur; }
+            if let Some(slot) = heap.get_mut(i) { *slot = par; }
+            i = parent;
+        }
+        return;
+    }
+    let Some(top) = heap.get(0).copied() else { return; };
+    if !worse(top, cand) { return; }
+    if let Some(slot) = heap.get_mut(0) { *slot = cand; }
+    let mut i = 0usize;
+    for _ in 0..16 {
+        let left = i.saturating_mul(2).saturating_add(1);
+        if left >= cap { break; }
+        let right = left.saturating_add(1);
+        let Some(lv) = heap.get(left).copied() else { break; };
+        let (child, cv) = match heap.get(right).copied() {
+            Some(rv) if right < cap && worse(rv, lv) => (right, rv),
+            _ => (left, lv),
+        };
+        let Some(cur) = heap.get(i).copied() else { break; };
+        if !worse(cv, cur) { break; }
+        if let Some(slot) = heap.get_mut(i) { *slot = cv; }
+        if let Some(slot) = heap.get_mut(child) { *slot = cur; }
+        i = child;
+    }
+}
+
+fn fill_windows<'a>(frame: &'a RangeFrame, order: &[(GroupName, Option<String>, usize)], start: usize, end: usize, windows: &mut Vec<Window<'a>>) -> Result<Kind, QueryError> {
+    windows.clear();
+    let mut kind = Kind::Counter;
+    for (_, _, at) in order.get(start..end).ok_or(QueryError::Invalid)? {
+        let data = &frame.series().get(*at).ok_or(QueryError::Invalid)?.chunk;
+        kind = crate::evaluate::kind_of(data.kind());
+        windows.try_push(Window { data, first: 0, next: 0, end: 0 }).map_err(|_| QueryError::Allocation)?;
+    }
+    Ok(kind)
+}
+
+fn fold_group<'a>(
+    question: &Question,
+    spec: &Spec,
+    frame: &'a RangeFrame,
+    order: &[(GroupName, Option<String>, usize)],
+    from: usize,
+    to: usize,
+    left: &mut u64,
+    windows: &mut Vec<Window<'a>>,
+    active_any: &mut Vec<bool>,
+    distinct_counts: &mut Vec<u32>,
+    points: &mut Vec<(usize, Option<Finite>)>,
+) -> Result<Kind, QueryError> {
+    if spec.combine == Combine::Distinct {
+        let group = order.get(from..to).ok_or(QueryError::Invalid)?;
+        let mut kind = Kind::Counter;
+        if let Some((_, _, at)) = group.first() {
+            let data = &frame.series().get(*at).ok_or(QueryError::Invalid)?.chunk;
+            kind = crate::evaluate::kind_of(data.kind());
+        }
+        fold_distinct(question, spec, frame, group, left, active_any, distinct_counts, points)?;
+        return Ok(kind);
+    }
+    let kind = fill_windows(frame, order, from, to, windows)?;
+    match spec.combine {
+        Combine::Least => fold(question, spec, windows.as_mut_slice(), left, Some(true), points)?,
+        Combine::Most => fold(question, spec, windows.as_mut_slice(), left, Some(false), points)?,
+        _ => fold(question, spec, windows.as_mut_slice(), left, None, points)?,
+    }
+    Ok(kind)
+}
+
+fn fold_events(
+    question: &Question,
+    stale_ms: u64,
+    windows: &mut [Window<'_>],
+    left: &mut u64,
+    points: &mut Vec<(usize, Option<Finite>)>,
+) -> Result<(), QueryError> {
+    points.clear();
+    let steps = usize::try_from(question.steps).map_err(|_| QueryError::Limit)?;
+    let lag = question.lag_ms();
+    let pre_now = question.first_ms.saturating_sub(question.every_ms).saturating_sub(lag);
+    let mut seen_ms: Option<u64> = None;
+    for window in &mut *windows {
+        let times = window.data.timestamps();
+        let mut count = 0u64;
+        for at in window.next..times.len() {
+            if times.get(at).map_or(true, |time| *time > pre_now) { break; }
+            count = count.saturating_add(window.data.integer(at).ok_or(QueryError::Invalid)?);
+            window.next = at.saturating_add(1);
+        }
+        if count > 0 { seen_ms = Some(pre_now); }
+    }
+    let mut step = question.first_ms;
+    for step_idx in 0..steps {
+        let now = step.saturating_sub(lag);
+        let mut sum = ExactSum::new();
+        let mut has_new = false;
+        for window in &mut *windows {
+            let times = window.data.timestamps();
+            let mut count = 0u64;
+            for at in window.next..times.len() {
+                if times.get(at).map_or(true, |time| *time > now) { break; }
+                count = count.saturating_add(window.data.integer(at).ok_or(QueryError::Invalid)?);
+                window.next = at.saturating_add(1);
+            }
+            if count > 0 {
+                sum.add_whole(count as i128);
+                has_new = true;
+            }
+        }
+        if has_new {
+            seen_ms = Some(now);
+            *left = left.checked_sub(1).ok_or(QueryError::Limit)?;
+            points.try_push((step_idx, sum.value())).map_err(|_| QueryError::Allocation)?;
+        } else if seen_ms.is_some_and(|seen| seen.saturating_add(stale_ms) > now) {
+            *left = left.checked_sub(1).ok_or(QueryError::Limit)?;
+            points.try_push((step_idx, Some(Finite::zero()))).map_err(|_| QueryError::Allocation)?;
+        } else {
+            seen_ms = None;
+        }
+        step = step.saturating_add(question.every_ms);
+    }
+    Ok(())
+}
+
+fn events_json(question: &Question, frame: &RangeFrame, event_kind: &Option<String>, group_by: &[GroupKey]) -> Result<Option<String>, QueryError> {
+    let plan = &question.plan;
+    if question.first_ms < question.every_ms { return Ok(None); }
+    let mut order = Vec::new();
+    for (at, series) in frame.series().iter().enumerate() {
+        if series.class != OverflowClass::Exact || series.chunk.kind() != SeriesKind::EventCount { return Ok(None); }
+        if event_kind.as_deref().is_some_and(|k| k != series.metric.as_str()) { continue; }
+        let who = named(series)?;
+        if !is_counted(&who, plan)? { continue; }
+        admit(&mut order, plan, group_by, None, &who, at)?;
+    }
+    sort(&mut order)?;
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    for index in 0..order.len() {
+        let next = index.saturating_add(1);
+        let same = match (order.get(index), order.get(next)) {
+            (Some(a), Some(b)) => a.0 == b.0,
+            _ => false,
+        };
+        if !same {
+            spans.try_push((start, next)).map_err(|_| QueryError::Allocation)?;
+            start = next;
+        }
+    }
+    let groups = u32::try_from(spans.len()).map_err(|_| QueryError::Limit)?;
+    if groups > MAX_GROUPS { return Ok(None); }
+    let mut out = String::new();
+    crate::text::reserve(&mut out, question.track().len().max(64))?;
+    push_header(&mut out, question, frame, DataQuality::EXACT)?;
+    push(&mut out, ",\"series\":[")?;
+    let stamps = if groups > 1 { build_stamps(question)? } else { Vec::new() };
+    let mut buf = Vec::new();
+    if groups > 0 { buf.try_reserve_exact(ROW_BUF.saturating_add(80)).map_err(|_| QueryError::Allocation)?; }
+    let mut left = MAX_CELLS;
+    let mut windows = Vec::new();
+    let mut points = Vec::new();
+    let mut is_first = true;
+    let stale_ms = plan.window().staleness_ms;
+    for (from, to) in &spans {
+        let (name, _, _) = order.get(*from).ok_or(QueryError::Invalid)?;
+        let _ = fill_windows(frame, order.as_slice(), *from, *to, &mut windows)?;
+        fold_events(question, stale_ms, windows.as_mut_slice(), &mut left, &mut points)?;
+        if !points.is_empty() {
+            if !is_first { push(&mut out, ",")?; }
+            is_first = false;
+            push_row_indexed(&mut out, &mut buf, question, group_by, name, Kind::Events, points.as_slice(), stamps.as_slice())?;
+        }
+    }
+    push(&mut out, "]}")?;
+    Ok(Some(out))
 }
 
 /// Select a fold before reading points. Ordered, bucket and folding plans need
 /// the live table's admission and tie rules. No error retries a different path.
-pub(crate) fn numeric(question: &Question, frame: &RangeFrame) -> Result<Option<Rows>, QueryError> {
+pub(crate) fn numeric_json(question: &Question, frame: &RangeFrame, seeds: &SeededState) -> Result<Option<String>, QueryError> {
     let plan = &question.plan;
-    let QueryKind::Metrics { rate, aggregate, topk: None, .. } = plan.kind() else { return Ok(None); };
+    if let QueryKind::Events { kind, rollup: Some(EventRollup::Count { group_by }) } = plan.kind() {
+        return events_json(question, frame, kind, group_by);
+    }
+    let QueryKind::Metrics { rate, aggregate, topk, .. } = plan.kind() else { return Ok(None); };
     let spec = Spec::new(*rate, aggregate, plan.window().staleness_ms);
     // Delta gauges need the live member's replacement and reset admission to
     // distinguish a real zero from a step with no comparable oldest value.
     if spec.measure == Measure::Change && spec.has_extrema() { return Ok(None); }
-    if !matches!(spec.combine, Combine::Sum | Combine::Average | Combine::Count | Combine::Least | Combine::Most) { return Ok(None); }
+    if !matches!(spec.combine, Combine::Sum | Combine::Average | Combine::Count | Combine::Least | Combine::Most | Combine::Distinct) { return Ok(None); }
+    let distinct_label = match aggregate { AggregateOp::CountDistinct { label } => Some(label.as_str()), _ => None };
     let parts = parts(plan).ok_or(QueryError::Invalid)?;
     let mut order = Vec::new();
     for (at, series) in frame.series().iter().enumerate() {
@@ -179,32 +489,189 @@ pub(crate) fn numeric(question: &Question, frame: &RangeFrame) -> Result<Option<
         if kind.is_histogram() { return Ok(None); }
         let who = named(series)?;
         let Some(Standing::Counted) = standing_of(&who, kind, plan, &parts, &spec)? else { return Ok(None); };
-        admit(&mut order, plan, parts.keys, &who, at)?;
+        admit(&mut order, plan, parts.keys, distinct_label, &who, at)?;
     }
     sort(&mut order)?;
-    let mut groups = 0u32;
-    let mut previous = None;
-    for (name, _) in &order {
-        if previous != Some(name) { groups = groups.saturating_add(1); previous = Some(name); }
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    for index in 0..order.len() {
+        let next = index.saturating_add(1);
+        let same = match (order.get(index), order.get(next)) {
+            (Some(a), Some(b)) => a.0 == b.0,
+            _ => false,
+        };
+        if !same {
+            spans.try_push((start, next)).map_err(|_| QueryError::Allocation)?;
+            start = next;
+        }
     }
+    let groups = u32::try_from(spans.len()).map_err(|_| QueryError::Limit)?;
     if groups > MAX_GROUPS { return Ok(None); }
+
+    let steps = usize::try_from(question.steps).map_err(|_| QueryError::Limit)?;
+    let mut out = String::new();
+    crate::text::reserve(&mut out, question.track().len().max(64))?;
+
+    if let Some(TopKSpec { k: 0, .. }) = topk {
+        push_header(&mut out, question, frame, DataQuality::EXACT)?;
+        push(&mut out, ",\"series\":[]}")?;
+        return Ok(Some(out));
+    }
+
+    let mut active_any = Vec::new();
+    let mut distinct_counts = Vec::new();
+
+    if let Some(TopKSpec { k, order_by: OrderBy::Value }) = topk {
+        if *k < groups {
+            let cap = *k as usize;
+            let Some(table_len) = steps.checked_mul(cap) else { return Ok(None); };
+            if table_len > MAX_TOPK_SLOTS { return Ok(None); }
+            let mut tags = Vec::new();
+            let mut sorted_tags = Vec::new();
+            tags.try_reserve_exact(spans.len()).map_err(|_| QueryError::Allocation)?;
+            sorted_tags.try_reserve_exact(spans.len()).map_err(|_| QueryError::Allocation)?;
+            for (from, _) in &spans {
+                let (name, _, _) = order.get(*from).ok_or(QueryError::Invalid)?;
+                let tag = group_tag(name, seeds);
+                tags.try_push(tag).map_err(|_| QueryError::Allocation)?;
+                sorted_tags.try_push(tag).map_err(|_| QueryError::Allocation)?;
+            }
+            sort(&mut sorted_tags)?;
+            for idx in 1..sorted_tags.len() {
+                if sorted_tags.get(idx.saturating_sub(1)) == sorted_tags.get(idx) { return Ok(None); }
+            }
+            let empty = Winner { desc: 0, tag: 0, group: 0, value: None };
+            let mut winners = Vec::new();
+            winners.try_reserve_exact(table_len).map_err(|_| QueryError::Allocation)?;
+            winners.try_resize(table_len, empty).map_err(|_| QueryError::Allocation)?;
+            let mut counts = Vec::new();
+            counts.try_reserve_exact(steps).map_err(|_| QueryError::Allocation)?;
+            counts.try_resize(steps, 0usize).map_err(|_| QueryError::Allocation)?;
+            let mut kinds = Vec::new();
+            kinds.try_reserve_exact(spans.len()).map_err(|_| QueryError::Allocation)?;
+            let mut windows = Vec::new();
+            let mut points = Vec::new();
+            for (g, (from, to)) in spans.iter().enumerate() {
+                let mut unlimited = u64::MAX;
+                let kind = fold_group(question, &spec, frame, order.as_slice(), *from, *to, &mut unlimited, &mut windows, &mut active_any, &mut distinct_counts, &mut points)?;
+                kinds.try_push(kind).map_err(|_| QueryError::Allocation)?;
+                let tag = *tags.get(g).ok_or(QueryError::Invalid)?;
+                let group = u32::try_from(g).map_err(|_| QueryError::Limit)?;
+                for (step_idx, val) in &points {
+                    let desc = val.map_or(u64::MAX, |v| !order_of(v));
+                    heap_offer(winners.as_mut_slice(), counts.as_mut_slice(), *step_idx, cap, Winner { desc, tag, group, value: *val });
+                }
+            }
+            let mut group_counts = Vec::new();
+            group_counts.try_reserve_exact(spans.len()).map_err(|_| QueryError::Allocation)?;
+            group_counts.try_resize(spans.len(), 0usize).map_err(|_| QueryError::Allocation)?;
+            let mut total_cells = 0u64;
+            for step_idx in 0..steps {
+                let count = *counts.get(step_idx).ok_or(QueryError::Invalid)?;
+                total_cells = total_cells.saturating_add(count as u64);
+                if total_cells > MAX_CELLS { return Err(QueryError::Limit); }
+                let base = step_idx.saturating_mul(cap);
+                for j in 0..count {
+                    let w = *winners.get(base.saturating_add(j)).ok_or(QueryError::Invalid)?;
+                    if let Some(slot) = group_counts.get_mut(w.group as usize) { *slot = slot.saturating_add(1); }
+                }
+            }
+            let mut offsets = Vec::new();
+            let mut write_at = Vec::new();
+            offsets.try_reserve_exact(spans.len()).map_err(|_| QueryError::Allocation)?;
+            write_at.try_reserve_exact(spans.len()).map_err(|_| QueryError::Allocation)?;
+            let mut cursor = 0usize;
+            let mut non_empty = 0u32;
+            for count in &group_counts {
+                if *count > 0 { non_empty = non_empty.saturating_add(1); }
+                offsets.try_push(cursor).map_err(|_| QueryError::Allocation)?;
+                write_at.try_push(cursor).map_err(|_| QueryError::Allocation)?;
+                cursor = cursor.saturating_add(*count);
+            }
+            let mut flat = Vec::new();
+            flat.try_reserve_exact(cursor).map_err(|_| QueryError::Allocation)?;
+            flat.try_resize(cursor, (0usize, None)).map_err(|_| QueryError::Allocation)?;
+            for step_idx in 0..steps {
+                let count = *counts.get(step_idx).ok_or(QueryError::Invalid)?;
+                let base = step_idx.saturating_mul(cap);
+                for j in 0..count {
+                    let w = *winners.get(base.saturating_add(j)).ok_or(QueryError::Invalid)?;
+                    let Some(pos_slot) = write_at.get_mut(w.group as usize) else { return Err(QueryError::Invalid); };
+                    let pos = *pos_slot;
+                    *pos_slot = pos.saturating_add(1);
+                    if let Some(slot) = flat.get_mut(pos) { *slot = (step_idx, w.value); }
+                }
+            }
+            let estimate = (cursor.saturating_mul(20)).min(crate::text::MAX_ANSWER);
+            if estimate > out.capacity() { crate::text::reserve(&mut out, estimate)?; }
+            push_header(&mut out, question, frame, DataQuality::EXACT)?;
+            push(&mut out, ",\"series\":[")?;
+            let stamps = if non_empty > 1 { build_stamps(question)? } else { Vec::new() };
+            let mut buf = Vec::new();
+            if non_empty > 0 { buf.try_reserve_exact(ROW_BUF.saturating_add(80)).map_err(|_| QueryError::Allocation)?; }
+            let mut is_first = true;
+            for g in 0..spans.len() {
+                let from = *offsets.get(g).ok_or(QueryError::Invalid)?;
+                let to = *write_at.get(g).ok_or(QueryError::Invalid)?;
+                if from >= to { continue; }
+                let (ord_from, _) = *spans.get(g).ok_or(QueryError::Invalid)?;
+                let (name, _, _) = order.get(ord_from).ok_or(QueryError::Invalid)?;
+                let kind = *kinds.get(g).ok_or(QueryError::Invalid)?;
+                if !is_first { push(&mut out, ",")?; }
+                is_first = false;
+                let slice = flat.get(from..to).ok_or(QueryError::Invalid)?;
+                push_row_indexed(&mut out, &mut buf, question, parts.keys, name, kind, slice, stamps.as_slice())?;
+            }
+            push(&mut out, "]}")?;
+            return Ok(Some(out));
+        }
+    }
+
+    push_header(&mut out, question, frame, DataQuality::EXACT)?;
+    push(&mut out, ",\"series\":[")?;
+    let key_limit = match topk {
+        Some(TopKSpec { k, order_by: OrderBy::Key }) if *k < groups => Some(*k),
+        _ => None,
+    };
+    let mut step_counts = Vec::new();
+    if key_limit.is_some() {
+        step_counts.try_reserve_exact(steps).map_err(|_| QueryError::Allocation)?;
+        step_counts.try_resize(steps, 0u32).map_err(|_| QueryError::Allocation)?;
+    }
+    let stamps = if groups > 1 { build_stamps(question)? } else { Vec::new() };
+    let mut buf = Vec::new();
+    if groups > 0 { buf.try_reserve_exact(ROW_BUF.saturating_add(80)).map_err(|_| QueryError::Allocation)?; }
     let mut left = MAX_CELLS;
-    let mut rows = Vec::new();
     let mut windows = Vec::new();
-    for (index, (name, at)) in order.iter().enumerate() {
-        let data = &frame.series().get(*at).ok_or(QueryError::Invalid)?.chunk;
-        windows.try_push(Window { data, first: 0, next: 0, end: 0 }).map_err(|_| QueryError::Allocation)?;
-        if order.get(index.saturating_add(1)).is_some_and(|pair| &pair.0 == name) { continue; }
-        let points = match spec.combine {
-            Combine::Least => fold(question, &spec, windows.as_mut_slice(), &mut left, Some(true))?,
-            Combine::Most => fold(question, &spec, windows.as_mut_slice(), &mut left, Some(false))?,
-            _ => fold(question, &spec, windows.as_mut_slice(), &mut left, None)?,
+    let mut points = Vec::new();
+    let mut is_first = true;
+    for (from, to) in &spans {
+        let (name, _, _) = order.get(*from).ok_or(QueryError::Invalid)?;
+        let kind = if let Some(limit) = key_limit {
+            let mut unlimited = u64::MAX;
+            let kind = fold_group(question, &spec, frame, order.as_slice(), *from, *to, &mut unlimited, &mut windows, &mut active_any, &mut distinct_counts, &mut points)?;
+            let mut kept = 0usize;
+            for idx in 0..points.len() {
+                let (step_idx, val) = *points.get(idx).ok_or(QueryError::Invalid)?;
+                let cnt = step_counts.get_mut(step_idx).ok_or(QueryError::Invalid)?;
+                if *cnt < limit {
+                    *cnt = cnt.saturating_add(1);
+                    left = left.checked_sub(1).ok_or(QueryError::Limit)?;
+                    if let Some(slot) = points.get_mut(kept) { *slot = (step_idx, val); }
+                    kept = kept.saturating_add(1);
+                }
+            }
+            points.truncate(kept);
+            kind
+        } else {
+            fold_group(question, &spec, frame, order.as_slice(), *from, *to, &mut left, &mut windows, &mut active_any, &mut distinct_counts, &mut points)?
         };
         if !points.is_empty() {
-            let row = Row { name: copy_name(name)?, kind: crate::evaluate::kind_of(data.kind()), points };
-            rows.try_push(row).map_err(|_| QueryError::Allocation)?;
+            if !is_first { push(&mut out, ",")?; }
+            is_first = false;
+            push_row_indexed(&mut out, &mut buf, question, parts.keys, name, kind, points.as_slice(), stamps.as_slice())?;
         }
-        windows.clear();
     }
-    Ok(Some(Rows { rows, quality: DataQuality::EXACT }))
+    push(&mut out, "]}")?;
+    Ok(Some(out))
 }

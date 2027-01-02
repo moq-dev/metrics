@@ -9,6 +9,7 @@ ghost { use Rattle.metrics_core.types as core_types };
 use metrics_core::DataQuality;
 use metrics_query::{AggregateOp, AuthorizedPlan, QueryError, QueryKind};
 use metrics_ring::StreamKind;
+use metrics_wire::model::GaugeValue;
 use metrics_ring::seed::SeededState;
 use metrics_ring::series::PointValue;
 use metrics_sketch::ExpHistogram;
@@ -17,7 +18,7 @@ use crate::histogram::Points;
 use crate::frame::{FrameKind, Meta};
 use crate::group::{Changes, Group, Table, write_groups};
 use crate::limits::LiveConfig;
-use crate::member::{Context, Entry, Member, Role};
+use crate::member::{Context, Entry, Gauge, Member, Pool, Role, Window};
 use crate::route::{self, Named, Parts, Standing};
 use crate::spec::{Amount, Combine, Measure, Spec};
 use crate::wheel::Wheel;
@@ -27,6 +28,12 @@ pub struct Evaluator {
     spec: Spec,
     table: Table,
     members: Arena<Member>,
+    // Current raw float gauges, including extrema.
+    gauges: Vec<Gauge>,
+    // Non-extrema windows where no point outlives the series.
+    windows: Vec<Window>,
+    pool: Pool,
+    span: u64,
     histograms: Points,
     wheel: Wheel,
     now_ms: u64,
@@ -51,7 +58,11 @@ impl Evaluator {
         let QueryKind::Metrics { rate, aggregate, topk, .. } = plan.kind() else { return Err(QueryError::Unsupported); };
         let spec = Spec::new(*rate, aggregate, plan.window().staleness_ms);
         if spec.horizon_ms() > config.max_window_ms { return Err(QueryError::Limit); }
+        let span = if spec.window_ms.is_some() && !spec.has_extrema() && spec.span_ms() <= spec.stale_ms {
+            spec.span_ms()
+        } else { 0 };
         Ok(Evaluator {
+            gauges: Vec::new(), windows: Vec::new(), pool: Pool::new(), span,
             spec, table: Table::new(seeds, *topk, config.max_groups, spec.combine), members: Arena::new(), histograms: Points::new(),
             wheel: Wheel::new(now_ms).ok_or(QueryError::Allocation)?, now_ms, max_points_per_series: config.max_points_per_series as usize,
             points: 0, max_points: config.max_points_per_view as u64, usable: 0, mismatched: 0, overflowing: 0, excluded: 0, folded: 0, missed_until_ms: 0,
@@ -95,6 +106,12 @@ impl Evaluator {
         };
         let distinct = match parts.aggregate { AggregateOp::CountDistinct { label } => route::distinct_of(series, label.as_str())?, _ => None };
         let id = self.members.insert(Member::new(role, series.is_overflow(), !kind.is_histogram(), distinct, given_up)).ok_or(QueryError::Allocation)?;
+        if self.span != 0 && self.windows.len() < self.members.bound() as usize {
+            self.windows.try_resize(self.members.bound() as usize, Window::empty()).map_err(|_| QueryError::Allocation)?;
+        }
+        if self.spec.measure == Measure::Newest && self.gauges.len() < self.members.bound() as usize {
+            self.gauges.try_resize(self.members.bound() as usize, Gauge::empty()).map_err(|_| QueryError::Allocation)?;
+        }
         if !self.wheel.cover(self.members.bound()) { return Err(QueryError::Allocation); }
         match role {
             Role::Counted(_) => self.usable = self.usable.saturating_add(1),
@@ -106,6 +123,19 @@ impl Evaluator {
 
     /// Lets go of a series and of all that it counts for.
     pub fn evict(&mut self, id: u32) -> Result<(), QueryError> {
+        // Expire every link in place. Replaying a long chain here would
+        // allocate a member buffer only to discard it again.
+        if let Some(window) = self.windows.get_mut(id as usize) {
+            if window.len != 0 {
+                let fold = self.table.fold_mut(window.group).ok_or(QueryError::Invalid)?;
+                self.points = self.points.saturating_sub(window.len as u64);
+                if self.spec.measure == Measure::Change {
+                    window.change(&mut self.pool, &self.histograms, fold, None, self.span, u64::MAX)?;
+                } else {
+                    window.roll(&mut self.pool, &mut self.histograms, fold, None, self.span, u64::MAX)?;
+                }
+            }
+        } else { self.unpack(id)?; }
         self.wheel.clear(id);
         let Some(mut member) = self.members.remove(id) else { return Ok(()); };
         self.points = self.points.saturating_sub(member.len() as u64);
@@ -131,6 +161,7 @@ impl Evaluator {
 
     /// A sample of this time and maybe others before it are lost. An evaluator that had them still has them.
     pub fn take_evicted(&mut self, id: u32, evicted_ms: u64) -> Result<(), QueryError> {
+        self.unpack(id)?;
         let Some(member) = self.members.get_mut(id) else { return Ok(()); };
         if evicted_ms <= self.now_ms || member.role == Role::Excluded { member.see(evicted_ms); }
         if matches!(member.role, Role::Counted(_)) && member.misses(&self.spec, evicted_ms, self.now_ms) { self.miss(evicted_ms); }
@@ -151,12 +182,48 @@ impl Evaluator {
     fn amount(&mut self, timestamp_ms: u64, value: PointValue, histogram: Option<&ExpHistogram>) -> Result<Option<Amount>, QueryError> {
         if let Some(amount) = self.spec.amount(value) { return Ok(Some(amount)); }
         let Some(histogram) = histogram else { self.miss_all(timestamp_ms); return Ok(None); };
-        if let Some(amount) = self.spec.histogram_amount(histogram) { return Ok(Some(amount)); }
-        Ok(Some(Amount::Buckets(self.histograms.insert(histogram)?)))
+        Ok(Some(self.histogram(histogram)?))
+    }
+
+    fn histogram(&mut self, histogram: &ExpHistogram) -> Result<Amount, QueryError> {
+        if let Some(amount) = self.spec.histogram_amount(histogram) { return Ok(amount); }
+        Ok(Amount::Buckets(self.histograms.insert(histogram)?))
     }
 
     /// Takes a point of a series. `cursor` is what `join` finds it by. After an error the evaluator has to be made anew.
     pub fn take(&mut self, id: u32, timestamp_ms: u64, cursor: u64, value: PointValue, histogram: Option<&ExpHistogram>) -> Result<(), QueryError> {
+        if let Some(window) = self.windows.get(id as usize) {
+            if window.len != 0 {
+                if self.points >= self.max_points && value != PointValue::EndOfSeries { self.miss_all(timestamp_ms); return Ok(()); }
+                if timestamp_ms >= window.last_ms && timestamp_ms <= self.now_ms && (window.len as usize) < self.max_points_per_series && value != PointValue::EndOfSeries {
+                    let amount = match self.spec.amount(value) {
+                        Some(scalar) => scalar,
+                        None => {
+                            let Some(histogram) = histogram else { self.miss_all(timestamp_ms); return Ok(()); };
+                            self.histogram(histogram)?
+                        }
+                    };
+                    return self.roll(id, Some(Entry { timestamp_ms, cursor, amount }));
+                }
+                self.unpack(id)?;
+            }
+        }
+        if let Some(gauge) = self.gauges.get_mut(id as usize) {
+            if gauge.active() {
+                if let PointValue::Gauge(GaugeValue::Float(value)) = value {
+                    let until = timestamp_ms.saturating_add(self.spec.stale_ms);
+                    if timestamp_ms >= gauge.timestamp_ms && timestamp_ms <= self.now_ms && until > self.now_ms && self.points < self.max_points {
+                        let group = gauge.group;
+                        let fold = self.table.fold_mut(group).ok_or(QueryError::Invalid)?;
+                        gauge.replace(fold, &self.histograms, timestamp_ms, cursor, value)?;
+                        self.table.mark(group);
+                        if until == u64::MAX { self.wheel.clear(id); } else { self.wheel.set(id, until); }
+                        return Ok(());
+                    }
+                }
+                self.members.get_mut(id).ok_or(QueryError::Invalid)?.restore(gauge)?;
+            }
+        }
         let group = match self.members.get(id) { Some(member) => member.role, None => return Ok(()) };
         let Role::Counted(_) = group else {
             if let Some(member) = self.members.get_mut(id) { member.see(timestamp_ms); }
@@ -169,6 +236,7 @@ impl Evaluator {
 
     /// Adds to a point that is here. The buckets of a histogram are those of the whole point.
     pub fn join(&mut self, id: u32, timestamp_ms: u64, cursor: u64, value: PointValue, histogram: Option<&ExpHistogram>) -> Result<(), QueryError> {
+        self.unpack(id)?;
         let group = match self.members.get(id) { Some(member) => member.role, None => return Ok(()) };
         // The point keeps the time that it came with, whatever the time of the sample that joins it.
         let Role::Counted(group) = group else { return Ok(()); };
@@ -178,6 +246,41 @@ impl Evaluator {
         let mut context = Context { spec: &self.spec, histograms: &mut self.histograms, now_ms: self.now_ms };
         member.join(&mut context, fold, cursor, amount, matches!(value, PointValue::Histogram))?;
         self.transition(id, None)
+    }
+
+    fn unpack(&mut self, id: u32) -> Result<(), QueryError> {
+        if let Some(gauge) = self.gauges.get_mut(id as usize) {
+            if gauge.active() { self.members.get_mut(id).ok_or(QueryError::Invalid)?.restore(gauge)?; }
+        }
+        let Some(window) = self.windows.get_mut(id as usize) else { return Ok(()); };
+        if window.len != 0 {
+            self.members.get_mut(id).ok_or(QueryError::Invalid)?.unpack(window, &mut self.pool)?;
+        }
+        Ok(())
+    }
+
+    fn roll(&mut self, id: u32, entry: Option<Entry>) -> Result<(), QueryError> {
+        let window = self.windows.get_mut(id as usize).ok_or(QueryError::Invalid)?;
+        let group = window.group;
+        let fold = self.table.fold_mut(group).ok_or(QueryError::Invalid)?;
+        let before = window.len;
+        if self.spec.measure == Measure::Change {
+            window.change(&mut self.pool, &self.histograms, fold, entry, self.span, self.now_ms)?;
+        } else {
+            window.roll(&mut self.pool, &mut self.histograms, fold, entry, self.span, self.now_ms)?;
+        }
+        self.points = self.points.saturating_sub(before as u64).saturating_add(window.len as u64);
+        self.table.mark(group);
+        if window.len == 0 {
+            self.members.get_mut(id).ok_or(QueryError::Invalid)?.unpack(window, &mut self.pool)?;
+            return self.transition(id, None);
+        }
+        // An append leaves the deadline alone unless it also expires a point.
+        if entry.is_none() || window.len <= before {
+            let due = window.deadline(self.span);
+            if due == u64::MAX { self.wheel.clear(id); } else { self.wheel.set(id, due); }
+        }
+        Ok(())
     }
 
     /// Brings one series to the current time, and says when it is due next.
@@ -190,17 +293,11 @@ impl Evaluator {
                 let Some(fold) = self.table.fold_mut(group) else { return Ok(()); };
                 let mut context = Context { spec: &self.spec, histograms: &mut self.histograms, now_ms: self.now_ms };
                 let before = member.len() as u64;
-                let rolled = if self.spec.measure == Measure::Increase && !self.spec.has_extrema() {
-                    member.roll(&mut context, fold, entry)?
-                } else { None };
-                let due = match rolled {
-                    Some(until) => if until == u64::MAX { None } else { Some(until) },
-                    None => {
-                        missed = member.settle(&mut context, fold, entry, self.max_points_per_series)?;
-                        member.due_ms(&self.spec)
-                    }
-                };
+                missed = member.settle(&mut context, fold, entry, self.max_points_per_series)?;
+                let due = member.due_ms(&self.spec);
                 self.points = self.points.saturating_sub(before).saturating_add(member.len() as u64);
+                if let Some(gauge) = self.gauges.get_mut(id as usize) { member.project(group, gauge); }
+                if let Some(window) = self.windows.get_mut(id as usize) { member.pack(group, window, &mut self.pool)?; }
                 self.table.mark(group);
                 due
             }
@@ -231,7 +328,8 @@ impl Evaluator {
     pub fn advance(&mut self) -> Result<(), QueryError> {
         for _ in 0..=self.members.len() {
             let Some(id) = self.wheel.next_due(self.now_ms) else { break; };
-            self.transition(id, None)?;
+            if self.windows.get(id as usize).map_or(false, |window| window.len != 0) { self.roll(id, None)?; }
+            else { self.unpack(id)?; self.transition(id, None)?; }
         }
         Ok(())
     }
@@ -250,6 +348,7 @@ impl Evaluator {
             let Some(member) = self.members.get(id) else { continue; };
             let Role::Counted(group) = member.role else { continue; };
             let Some(fold) = self.table.merging_fold(group) else { continue; };
+            if let Some(window) = self.windows.get(id as usize) { window.merge_again(&self.pool, &self.histograms, fold)?; }
             member.merge_again(&self.histograms, fold)?;
         }
         self.table.settle_buckets();

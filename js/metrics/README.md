@@ -97,7 +97,7 @@ To supply a different asset location, pass a fetchable URL or a
 For direct access to the generated API, import `instantiate` from
 `@moq/metrics` and call `await instantiate(bytes)`.
 
-The current build of `index.wasm` is 97,260 bytes, or 38,834 bytes with
+The current build of `index.wasm` is 104,781 bytes, or 42,477 bytes with
 `gzip -9c index.wasm`. If you serve the generated assets separately, deploy
 the JavaScript and WASM files together. They use web ABI v2.
 

@@ -160,10 +160,10 @@ fn valid_index_parts(
     }
 {
     pages.len() as u64 <= 0xffff_ffff && ascending(&meta.import_batch_hashes) && ascending(&meta.replaces)
-        && ascending(strings) && headers_rise(headers) && ascending(postings)
+        && ascending(strings) && valid_headers(strings, headers) && ascending(postings)
         && spans.len() <= pages.len() && adds_up(cached_granules(spans.len(), pages), headers.len() as u64)
-        && headers_scoped(strings, headers) && qualities_scoped(strings, qualities)
-        && spans_scoped(strings, spans) && disjoint(headers) && lengths_match(meta.codec, pages)
+        && qualities_scoped(strings, qualities)
+        && spans_scoped(strings, spans) && lengths_match(meta.codec, pages)
 }
 
 /// Whether the granules hold `count` chunks between them, and each holds one.
@@ -179,10 +179,9 @@ fn adds_up(granules: &[Page], count: u64) -> bool
     left == 0
 }
 
-/// Whether chunks are in order of scope, overflow class, metric, labels, kind and first timestamp.
-fn headers_rise(headers: &[Header]) -> bool
-    ensures { result ≡ specs.headers_rise headers.now }
-{ ascending(headers) }
+fn precedes(a: &Header, b: &Header) -> bool
+    ensures { result ≡ specs.is_less (specs.chunk_cmp a.now.key b.now.key) }
+{ a.key.cmp(&b.key) == Ordering::Less }
 
 /// Whether an id stands for a scope.
 fn is_scope(strings: &[String], id: u32) -> bool
@@ -208,12 +207,19 @@ pub(crate) fn scopes_named(strings: &[String], ids: &[u32]) -> bool
     true
 }
 
-/// Whether each chunk is of a scope. Only what overflowed may be of the root.
-fn headers_scoped(strings: &[String], headers: &[Header]) -> bool
-    ensures { result ≡ specs.headers_scoped strings.now headers.now }
+/// Check scope membership, strict key order and disjoint time ranges in one walk.
+/// Cache the last validated exact scope. Only overflow may name the root.
+fn valid_headers(strings: &[String], headers: &[Header]) -> bool
+    ensures { result ≡ specs.both (specs.headers_rise headers.now) (specs.both (specs.headers_scoped strings.now headers.now) (specs.disjoint None headers.now)) }
 {
     let mut last: Option<u32> = None;
+    let mut previous: Option<&Header> = None;
     for header in headers {
+        if let Some(before) = previous {
+            if !precedes(before, header) { return false; }
+            if !apart(before, header) { return false; }
+        }
+        previous = Some(header);
         let scope = header.key.scope;
         if header.key.class != OverflowClass::Exact {
             if !is_scope_or_root(strings, scope) { return false; }
@@ -240,19 +246,6 @@ fn apart(a: &Header, b: &Header) -> bool
     a.last_ms < b.key.first_ms || a.key.scope != b.key.scope || a.key.metric != b.key.metric
         || a.key.kind.tag() != b.key.kind.tag() || a.key.class.cmp(&b.key.class) != Ordering::Equal
         || a.key.labels.as_slice().cmp(b.key.labels.as_slice()) != Ordering::Equal
-}
-
-fn disjoint(headers: &[Header]) -> bool
-    ensures { result ≡ specs.disjoint None headers.now }
-{
-    let mut last: Option<&Header> = None;
-    for header in headers {
-        if let Some(previous) = last {
-            if !apart(previous, header) { return false; }
-        }
-        last = Some(header);
-    }
-    true
 }
 
 fn lengths_match(codec: Codec, pages: &[Page]) -> bool
@@ -356,6 +349,60 @@ impl Index {
     {
         valid_index_parts(&self.meta, &self.strings, &self.qualities, &self.headers, &self.postings, &self.spans, &self.pages)
     }
+
+    fn put_directory(&self, out: &mut Vec<u8>) -> Result<(), BlockError>
+        ensures { Writes specs.directory (specs.directory_of self.now) result out.old out.new }
+    {
+        self.meta.put(out)?;
+        put_list(&self.strings, out)?;
+        put_listed(Qualities::new(self.strings.len()), &self.qualities, out)?;
+        put_listed(Headers::new(self.strings.len(), self.meta.start_ms(), self.meta.end_ms()), &self.headers, out)?;
+        put_listed(Postings::new(self.strings.len(), self.headers.len()), &self.postings, out)?;
+        put_listed(EventSpans::new(self.strings.len(), self.meta.start_ms(), self.meta.end_ms()), &self.spans, out)
+    }
+
+    pub(crate) fn directory(&self) -> Result<Vec<u8>, BlockError>
+        ensures { (bytes : _) → result ≡ Ok bytes → specs.Encoded self.now bytes }
+    {
+        let mut bytes = Vec::new();
+        self.put_directory(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn append_directory(&self, bytes: &[u8], out: &mut Vec<u8>) -> Result<(), BlockError>
+        requires { specs.Encoded self.now bytes.now }
+        ensures { Writes specs.directory (specs.directory_of self.now) result out.old out.new }
+    {
+        out.try_extend_from_copies(bytes).map_err(|_| BlockError::Allocation)
+    }
+
+    pub(crate) fn put_encoded(&self, bytes: &[u8], out: &mut Vec<u8>) -> Result<(), BlockError>
+        requires { specs.Encoded self.now bytes.now }
+        ensures { Writes specs.index self.now result out.old out.new }
+    {
+        if !self.is_valid() { return refused(BlockError::Invalid); }
+        self.append_directory(bytes, out)?;
+        put_list(&self.pages, out)
+    }
+
+    /// Keep the admission bound used by the store. After compression only stored_len
+    /// can grow, from at least one to at most four bytes for a 64 MiB page.
+    pub(crate) fn footer_bound(&self, directory: usize) -> u64 {
+        let Ok(count) = u32::try_from(self.pages.len()) else { return u64::MAX; };
+        let mut size = (directory as u64).saturating_add(width(count));
+        for page in &self.pages {
+            let fields = width(page.items) + width(page.stored_len) + width(page.raw_len);
+            size = size.saturating_add(fields + 32 + 3);
+        }
+        size
+    }
+}
+
+fn width(value: u32) -> u64
+    ensures { result ≤ 5 }
+{
+    if value < 1 << 7 { 1 } else if value < 1 << 14 { 2 } else if value < 1 << 21 { 3 }
+    else if value < 1 << 28 { 4 } else { 5 }
 }
 
 impl Wire for Index {
@@ -363,12 +410,7 @@ impl Wire for Index {
 
     fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> {
         if !self.is_valid() { return refused(BlockError::Invalid); }
-        self.meta.put(out)?;
-        put_list(&self.strings, out)?;
-        put_listed(Qualities::new(self.strings.len()), &self.qualities, out)?;
-        put_listed(Headers::new(self.strings.len(), self.meta.start_ms(), self.meta.end_ms()), &self.headers, out)?;
-        put_listed(Postings::new(self.strings.len(), self.headers.len()), &self.postings, out)?;
-        put_listed(EventSpans::new(self.strings.len(), self.meta.start_ms(), self.meta.end_ms()), &self.spans, out)?;
+        self.put_directory(out)?;
         put_list(&self.pages, out)
     }
 

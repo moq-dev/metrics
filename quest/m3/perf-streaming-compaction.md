@@ -32,7 +32,7 @@ Decided 2027-01-02 (`Maintainer:`, `/quest-plan` full hot-path physics suite):
 
 ## Related
 
-- [Accelerate metrics_block digests, zstd reuse, flat arenas, and multi-posting selection](/quest/m3/perf-block-codec-and-digests.md) - supplies thread-local `ZSTD_CCtx` reuse and fast digests
+- [Reuse zstd workspaces and accelerate block digests](https://github.com/moq-dev/metrics/pull/184) - preserve thread-local workspace reuse
 - [Upgrade blocks to MB05 with compressed delta footers and selective chunk decoding](/quest/m3/perf-block-mb05-footer-and-selective-decode.md) - pairs with streaming `BlockWriter` to emit `MB05` chunk offset tables and compressed footers directly
 
 ## Hosts

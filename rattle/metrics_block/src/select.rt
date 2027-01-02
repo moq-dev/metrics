@@ -6,7 +6,7 @@ use crate::build::Label;
 use crate::dictionary::{Dictionary, Strings};
 use crate::error::BlockError;
 use crate::index::Index;
-use crate::model::{Header, LabelId, OverflowClass, Posting};
+use crate::model::{Header, LabelId, OverflowClass, Posting, Run};
 use crate::wire::refused;
 
 /// What a query asks of a chunk. Each part narrows it.
@@ -64,6 +64,21 @@ impl Selection {
 }
 
 impl Index {
+    // include_uncertain can add headers to an otherwise empty selection without allocating.
+    fn miss(&self) -> Result<Selection, BlockError> {
+        Selection::none(if self.uncertain.is_empty() { 0 } else { self.headers.len() })
+    }
+
+    // Class and metric are ordered only within a scope, and metric only within a class.
+    fn own_range(&self, ids: (usize, usize), class: Option<OverflowClass>, metric: Option<u32>) -> (usize, usize) {
+        let Some(class) = class else { return self.scoped(ids); };
+        let low = (ids.0, class, metric.unwrap_or(0));
+        let high = (ids.0, class, metric.unwrap_or(u32::MAX));
+        let start = self.headers.partition_point(|h| (h.key.scope as usize, h.key.class, h.key.metric) < low);
+        let end = self.headers.partition_point(|h| (h.key.scope as usize, h.key.class, h.key.metric) <= high);
+        (start, end)
+    }
+
     /// The chunks that may have what a query asks for. It reads no page.
     pub fn select(&self, query: Query) -> Result<Selection, BlockError> {
         select_counted(self, &query, self.strings.len())
@@ -162,51 +177,94 @@ fn select_in<K: Strings>(index: &Index, query: &Query) -> Result<Selection, Bloc
     requires { length index.now.strings ≡ K-Strings.count }
 {
     let dictionary = Dictionary::<K>::new(&index.strings);
-    let count = index.headers.len();
-    let mut chosen = Selection::none(count)?;
     let metric = match &query.metric {
         None => None,
         Some(metric) => match dictionary.find(metric) {
-            None => return Ok(chosen),
+            None => return index.miss(),
             Some(id) => Some(id.raw()),
         },
     };
-    // Start with the shortest posting and verify every required label on its headers.
-    // A forged run cannot grant a label, and no bitmap per predicate is needed.
+    let (own, below) = if let Some(selector) = &query.scope {
+        let ids = dictionary.own(selector.prefix());
+        let own = if ids.0 < ids.1 { index.own_range(ids, query.class, metric) } else { (0, 0) };
+        let below = if selector.kind == ScopeKind::Recursive || selector.kind == ScopeKind::Direct {
+            index.scoped(dictionary.below(selector.prefix()))
+        } else { (0, 0) };
+        (own, below)
+    } else { ((0, index.headers.len()), (0, 0)) };
+    if own.0 >= own.1 && below.0 >= below.1 { return index.miss(); }
     let mut required = Vec::new();
-    let mut shortest: Option<&Posting> = None;
-    let mut fewest = u64::MAX;
     for label in &query.labels {
-        let Some(key) = dictionary.find(&label.key) else { return Ok(chosen); };
-        let Some(value) = dictionary.find(&label.value) else { return Ok(chosen); };
+        let Some(key) = dictionary.find(&label.key) else { return index.miss(); };
+        let Some(value) = dictionary.find(&label.value) else { return index.miss(); };
         let label = LabelId { key: key.raw(), value: value.raw(), is_folded: label.is_folded };
-        let Ok(at) = index.postings.binary_search_by(|it: &Posting| it.label.cmp(&label)) else { return Ok(chosen); };
+        let Ok(at) = index.postings.binary_search_by(|it: &Posting| it.label.cmp(&label)) else { return index.miss(); };
         let posting = index.postings.get(at).ok_or(BlockError::Invalid)?;
-        let mut size = 0u64;
-        for run in &posting.runs { size = size.saturating_add(run.len as u64); }
-        if size < fewest { fewest = size; shortest = Some(posting); }
-        required.try_push(label).map_err(|_| BlockError::Allocation)?;
+        if posting.runs.is_empty() { return index.miss(); }
+        required.try_push(posting).map_err(|_| BlockError::Allocation)?;
     }
-    if let Some(posting) = shortest {
-        for run in &posting.runs {
-            let start = run.start as usize;
-            choose(index, (start, start.saturating_add(run.len as usize)), query, metric, query.scope.as_ref(), &required, &mut chosen);
-        }
-    } else if let Some(selector) = &query.scope {
-        // The dictionary already checked the boundary of a recursive selector.
-        let among = if selector.kind == ScopeKind::Recursive { None } else { Some(selector) };
-        choose(index, index.scoped(dictionary.own(selector.prefix())), query, metric, among, &[], &mut chosen);
-        if selector.kind == ScopeKind::Recursive || selector.kind == ScopeKind::Direct {
-            choose(index, index.scoped(dictionary.below(selector.prefix())), query, metric, among, &[], &mut chosen);
-        }
-    } else {
-        choose(index, (0, count), query, metric, None, &[], &mut chosen);
-    }
+    let mut chosen = Selection::none(index.headers.len())?;
+    let among = match &query.scope {
+        Some(selector) if selector.kind != ScopeKind::Recursive => Some(selector),
+        _ => None,
+    };
+    intersect(index, own, query, metric, among, &required, &mut chosen)?;
+    intersect(index, below, query, metric, among, &required, &mut chosen)?;
     Ok(chosen)
 }
 
+fn end_of(run: &Run) -> usize { (run.start as usize).saturating_add(run.len as usize) }
+
+/// Seek past disjoint runs, then merge in order. Each iteration exhausts a run or the scope.
+/// The header checks in choose remain authoritative even for a forged posting.
+fn intersect(index: &Index, range: (usize, usize), query: &Query, metric: Option<u32>, among: Option<&ScopeSelector>,
+    required: &[&Posting], chosen: &mut Selection) -> Result<(), BlockError> {
+    if range.0 >= range.1 { return Ok(()); }
+    if required.is_empty() {
+        choose(index, range, query, metric, among, required, chosen);
+        return Ok(());
+    }
+    if required.len() == 1 {
+        let runs = &required[0].runs;
+        let first = runs.partition_point(|run| end_of(run) <= range.0);
+        for at in first..runs.len() {
+            let run = &runs[at];
+            let start = range.0.max(run.start as usize);
+            if start >= range.1 { break; }
+            choose(index, (start, end_of(run).min(range.1)), query, metric, among, required, chosen);
+        }
+        return Ok(());
+    }
+    let mut cursors = Vec::new();
+    for posting in required {
+        let first = posting.runs.partition_point(|run| end_of(run) <= range.0);
+        cursors.try_push(first).map_err(|_| BlockError::Allocation)?;
+    }
+    let mut next = range.0;
+    for _ in range.0..range.1 {
+        let mut start = next;
+        let mut end = range.1;
+        for (posting, cursor) in required.iter().zip(cursors.iter_mut()) {
+            let Some((_, runs)) = posting.runs.split_at_checked(*cursor) else { return refused(BlockError::Invalid); };
+            if runs.first().map_or(false, |run| end_of(run) <= start) {
+                let skip = if runs.get(1).map_or(false, |run| end_of(run) <= start) {
+                    runs.partition_point(|run| end_of(run) <= start)
+                } else { 1 };
+                *cursor = cursor.saturating_add(skip);
+            }
+            let Some(run) = posting.runs.get(*cursor) else { return Ok(()); };
+            start = start.max(run.start as usize);
+            end = end.min(end_of(run));
+        }
+        if start < end { choose(index, (start, end), query, metric, among, required, chosen); }
+        next = start.max(end);
+        if next >= range.1 { break; }
+    }
+    Ok(())
+}
+
 /// Chooses those of a run of chunks that fit, and whose scopes the selector wants if there is one.
-fn choose(index: &Index, run: (usize, usize), query: &Query, metric: Option<u32>, among: Option<&ScopeSelector>, required: &[LabelId], chosen: &mut Selection) {
+fn choose(index: &Index, run: (usize, usize), query: &Query, metric: Option<u32>, among: Option<&ScopeSelector>, required: &[&Posting], chosen: &mut Selection) {
     // Chunks of one scope follow each other, so each scope is read once: is it wanted as itself, and for what overflowed?
     let mut last: Option<(u32, bool, bool)> = None;
     for at in run.0..run.1 {
@@ -224,7 +282,7 @@ fn choose(index: &Index, run: (usize, usize), query: &Query, metric: Option<u32>
             last = Some((scope, exact, folded));
             if !(if header.key.class == OverflowClass::Exact { exact } else { folded }) { continue; }
         }
-        if required.iter().all(|label| header.key.labels.binary_search_by(|it| it.cmp(label)).is_ok()) { chosen.add(at); }
+        if required.iter().all(|posting| header.key.labels.binary_search_by(|it| it.cmp(&posting.label)).is_ok()) { chosen.add(at); }
     }
 }
 

@@ -87,6 +87,38 @@ fn blocks(objects: &Objects) -> Result<(), Errno> {
     Ok(())
 }
 
+/// Check that each worker can reuse its zstd workspace after a bad frame or length.
+fn frames(byte: u8) -> Result<(), Errno> {
+    for len in [0usize, 1, 255, 65536] {
+        let mut raw = Vec::new();
+        raw.try_resize(len, byte).map_err(|_| INVALID)?;
+        let frame = crate::zstd::compress(&raw).map_err(|_| INVALID)?;
+        let Some((_, short)) = frame.split_last() else { return Err(INVALID); };
+        if crate::zstd::decompress(short, len).is_ok() { return Err(INVALID); }
+        if crate::zstd::decompress(&frame, len.saturating_add(1)).is_ok() { return Err(INVALID); }
+        if len > 0 && crate::zstd::decompress(&frame, len - 1).is_ok() { return Err(INVALID); }
+        let decoded = crate::zstd::decompress(&frame, len).map_err(|_| INVALID)?;
+        if decoded.as_slice() != raw.as_slice() { return Err(INVALID); }
+    }
+    Ok(())
+}
+
+#[partial]
+#[unconfined]
+fn workers() -> Result<(), Errno> {
+    let score = AtomicU64::new(0);
+    let passed = &score;
+    thread::scope(move |scope| {
+        for byte in 0_u8..8 {
+            scope.spawn(move || {
+                if frames(byte).is_ok() { passed.fetch_add(1, Ordering::Relaxed); }
+            });
+        }
+    });
+    if score.load(Ordering::Relaxed) != 8 { return Err(INVALID); }
+    Ok(())
+}
+
 #[partial]
 #[unconfined]
 fn run() -> Result<(), Errno> {
@@ -96,6 +128,7 @@ fn run() -> Result<(), Errno> {
     if !confine::is_confined(&data) { return Err(INVALID); }
     if let Ok(root) = data.child("append") { return append(&root); }
     if let Ok(root) = data.child("expiry") { return expiry(&root); }
+    workers()?;
     journal(&data)?;
     let log = Log::open(data.child("log")?)?;
     let objects = Objects::open(data.child("blocks")?)?;

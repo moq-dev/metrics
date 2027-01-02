@@ -30,7 +30,7 @@ Decided 2027-01-02 (`Orchestrator:`, `/quest-plan` advice on `MB05` sequencing &
 
 ## Required
 
-- [Accelerate metrics_block digests, zstd reuse, flat arenas, and multi-posting selection](/quest/m3/perf-block-codec-and-digests.md) - provides the flat `Index` arenas and thread-local zstd context reuse that `MB05` builds on
+- [Finish flat block arenas and portable digest and scan throughput](/quest/m3/perf-block-codec-and-digests.md) - provides the flat `Index` arenas that `MB05` builds on
 - [Order gauge writes by a durable write ordinal through flush, restart, merge and rollup](/quest/m3/store-write-order.md) - extends `MB04` with the fields that `MB05` makes mandatory, before Tier 3 keeps immutable objects
 
 ## Related

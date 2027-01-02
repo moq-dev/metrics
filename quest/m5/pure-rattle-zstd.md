@@ -31,7 +31,7 @@ Decided 2027-01-01 (maintainer, `/quest-plan`):
 
 ## Related
 
-- [Accelerate metrics_block digests, zstd reuse, flat arenas, and multi-posting selection](/quest/m3/perf-block-codec-and-digests.md) - pure-Rattle Zstandard should preserve reusable compression/decompression contexts when retiring `libzstd`
+- [Reuse zstd workspaces and accelerate block digests](https://github.com/moq-dev/metrics/pull/184) - preserve thread-local workspace reuse
 - [Model Landlock ABI version query (LANDLOCK_CREATE_RULESET_VERSION) in std::os::linux without C FFI](https://github.com/kixel-ai/rattle/issues/244) - companion `seam.c` shrink once pinned Rattle supports Landlock ABI version probing natively
 - [Rewrite metrics_block and metrics_live benchmarks in native Rattle](/quest/m5/native-rattle-benchmarks.md) - consumes pure-Rattle Zstandard in `bench-block`
 - [Port metrics_block and metrics_compact test suites to native Rattle](/quest/m5/native-rattle-tests-block-compact.md) - runs `metrics_block` tests natively with zero FFI

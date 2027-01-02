@@ -52,42 +52,67 @@ fn nearest(value: Finite, decimals: u8) -> Option<i64> {
     Some(rounded)
 }
 
-/// Turns every value into units, if each comes back bit for bit.
-fn exact(values: &[Finite], decimals: u8) -> Result<Option<Vec<i64>>, BlockError> {
+trait Decimal {
+    type Unit: Copy + Drop;
+    fn number(&self) -> Finite;
+    fn unit(value: i64) -> Option<Self::Unit>;
+}
+
+impl Decimal for Finite {
+    type Unit = i64;
+    fn number(&self) -> Finite { *self }
+    fn unit(value: i64) -> Option<i64> { Some(value) }
+}
+
+impl Decimal for NonNegativeFinite {
+    type Unit = u64;
+    fn number(&self) -> Finite { self.finite() }
+    fn unit(value: i64) -> Option<u64> { u64::try_from(value).ok() }
+}
+
+/// Grow only once. Keep the first failure as a witness against coarser scales:
+/// noisy columns can reject the remaining scales before writing another prefix.
+fn exact<T: Decimal>(values: &[T]) -> Result<Option<(u8, Vec<T::Unit>)>, BlockError> {
     let mut units = Vec::new();
-    for value in values {
-        let Some(unit) = nearest(*value, decimals) else { return Ok(None); };
-        let Some(back) = unscaled(unit, decimals) else { return Ok(None); };
-        if back.bits() != value.bits() { return Ok(None); }
-        units.try_push(unit).map_err(|_| BlockError::Allocation)?;
+    let mut witness = 0usize;
+    for decimals in 0..=MAX_DECIMALS {
+        if let Some(value) = values.get(witness) {
+            if represent(value.number(), decimals).is_none() { continue; }
+        }
+        units.truncate(0);
+        units.try_reserve_exact(values.len()).map_err(|_| BlockError::Allocation)?;
+        for value in values {
+            let Some(signed) = represent(value.number(), decimals) else { break; };
+            let unit = T::unit(signed).ok_or(BlockError::Invalid)?;
+            units.try_push(unit).map_err(|_| BlockError::Allocation)?;
+        }
+        if units.len() == values.len() { return Ok(Some((decimals, units))); }
+        witness = units.len();
     }
-    Ok(Some(units))
+    Ok(None)
+}
+
+fn represent(value: Finite, decimals: u8) -> Option<i64> {
+    let unit = nearest(value, decimals)?;
+    if unscaled(unit, decimals)?.bits() != value.bits() { return None; }
+    Some(unit)
 }
 
 impl Values {
     /// Holds float gauges the smaller way that loses nothing.
     pub fn reals(values: Vec<Finite>) -> Result<Values, BlockError> {
-        for decimals in 0..=MAX_DECIMALS {
-            if let Some(units) = exact(&values, decimals)? { return Ok(Values::ScaledReals(decimals, units)); }
+        match exact(&values)? {
+            Some((decimals, units)) => Ok(Values::ScaledReals(decimals, units)),
+            None => Ok(Values::Reals(values)),
         }
-        Ok(Values::Reals(values))
     }
 
     /// Holds float increases the smaller way that loses nothing.
     pub fn positives(values: Vec<NonNegativeFinite>) -> Result<Values, BlockError> {
-        let mut finite = Vec::new();
-        for value in &values { finite.try_push(value.finite()).map_err(|_| BlockError::Allocation)?; }
-        for decimals in 0..=MAX_DECIMALS {
-            if let Some(signed) = exact(&finite, decimals)? {
-                let mut units = Vec::new();
-                for unit in &signed {
-                    let Ok(unit) = u64::try_from(*unit) else { return refused(BlockError::Invalid); };
-                    units.try_push(unit).map_err(|_| BlockError::Allocation)?;
-                }
-                return Ok(Values::ScaledPositives(decimals, units));
-            }
+        match exact(&values)? {
+            Some((decimals, units)) => Ok(Values::ScaledPositives(decimals, units)),
+            None => Ok(Values::Positives(values)),
         }
-        Ok(Values::Positives(values))
     }
 
     /// Rounds noisy float gauges to so many decimals, which loses what is beyond them.

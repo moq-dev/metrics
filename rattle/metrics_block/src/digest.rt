@@ -1,7 +1,7 @@
 //! CRC32C for records and SHA-256 for stored pages and the footer, with no foreign crypto.
 
 use core::simd::{sha256, u32x16, u32x4, u32x8};
-use core::slice::copy_chunk_at;
+use core::slice::{chunk_at_mut, copy_chunk_at};
 use crate::error::BlockError;
 
 /// FIPS 180-4 section 4.2.2.
@@ -36,12 +36,61 @@ static REDUCED: [u32; 256] = {
     table
 };
 
+// Each additional table advances a byte by another eight zero bits.
+const fn advance(prev: &[u32; 256]) -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let crc = prev[i];
+        table[i] = (crc >> 8) ^ reduced((crc % 256) as u8);
+        i += 1;
+    }
+    table
+}
+
+static SLICE2: [u32; 256] = advance(&REDUCED);
+static SLICE3: [u32; 256] = advance(&SLICE2);
+static SLICE4: [u32; 256] = advance(&SLICE3);
+static SLICE5: [u32; 256] = advance(&SLICE4);
+static SLICE6: [u32; 256] = advance(&SLICE5);
+static SLICE7: [u32; 256] = advance(&SLICE6);
+static SLICE8: [u32; 256] = advance(&SLICE7);
+static SLICE9: [u32; 256] = advance(&SLICE8);
+static SLICE10: [u32; 256] = advance(&SLICE9);
+static SLICE11: [u32; 256] = advance(&SLICE10);
+static SLICE12: [u32; 256] = advance(&SLICE11);
+static SLICE13: [u32; 256] = advance(&SLICE12);
+static SLICE14: [u32; 256] = advance(&SLICE13);
+static SLICE15: [u32; 256] = advance(&SLICE14);
+static SLICE16: [u32; 256] = advance(&SLICE15);
+
+#[inline(always)]
+fn stripe(crc: u32, bytes: &[u8; 16]) -> u32
+    ensures { result ≡ specs.crc_from crc bytes.now }
+{
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p] = *bytes;
+    // Fold the independent high bytes before introducing the carried dependency.
+    let high = SLICE12[e as usize] ^ (SLICE11[f as usize] ^ (SLICE10[g as usize] ^ (SLICE9[h as usize]
+        ^ (SLICE8[i as usize] ^ (SLICE7[j as usize] ^ (SLICE6[k as usize] ^ (SLICE5[l as usize]
+        ^ (SLICE4[m as usize] ^ (SLICE3[n as usize] ^ (SLICE2[o as usize] ^ REDUCED[p as usize]))))))))));
+    let low = SLICE16[((crc ^ a as u32) & 255) as usize]
+        ^ (SLICE15[(((crc >> 8) ^ b as u32) & 255) as usize]
+        ^ (SLICE14[(((crc >> 16) ^ c as u32) & 255) as usize]
+        ^ SLICE13[(((crc >> 24) ^ d as u32) & 255) as usize]));
+    high ^ low
+}
+
 /// CRC-32C (Castagnoli), as in iSCSI.
 pub fn crc32c(data: &[u8]) -> u32
     ensures { result ≡ specs.crc32c data.now }
 {
     let mut crc = u32::MAX;
-    for byte in data {
+    let mut rest = data;
+    'slices: while rest.len() >= 16 {
+        crc = stripe(crc, rest.first_chunk::<16>().unwrap());
+        rest = rest.split_at(16).1;
+    }
+    for byte in rest {
         crc = (crc >> 8) ^ REDUCED[((crc ^ *byte as u32) & 0xff) as usize];
     }
     !crc
@@ -69,42 +118,44 @@ fn compress(start: [u32; 8], block: &[u8; 64]) -> [u32; 8]
     (state + u32x8::from_array(start)).to_array()
 }
 
-/// SHA-256 (FIPS 180-4). Only the padding is copied, at most two blocks of it.
-pub fn sha256(message: &[u8]) -> Result<[u8; 32], BlockError>
-    ensures { (result ≡ Err types.error-BlockError.Allocation) ⊎ (result ≡ Ok (specs.sha256 message.now)) }
+fn full_block(message: &[u8], start: usize) -> &[u8; 64]
+    requires { start + 64 ≤ length message.now }
+    ensures { result.now ≡ take 64 (drop start message.now) }
 {
-    let len = message.len();
-    let whole = len / 64;
-    let tail = padding(message, 64 * whole)?;
-    let mut state = INITIAL;
-    let mut n = 0usize;
-    'blocks: while n < whole {
-        state = compress(state, &copy_chunk_at(message, 64 * n));
-        n += 1;
-    }
-    let rest = tail.len() / 64;
-    let mut m = 0usize;
-    'rest: while m < rest {
-        state = compress(state, &copy_chunk_at(&tail, 64 * m));
-        m += 1;
-    }
-    let [a, b, c, d, e, f, g, h] = state;
-    Ok(bytes(a, b, c, d, e, f, g, h))
+    message.split_at(start).1.first_chunk::<64>().unwrap()
 }
 
-/// What is left of the padded message from `start`.
-fn padding(message: &[u8], start: usize) -> Result<Vec<u8>, BlockError>
-    requires { (start ≤ length message.now) × (length message.now < start + 64) }
-    ensures { (result ≡ Err types.error-BlockError.Allocation) ⊎ (result ≡ Ok (drop start (specs.pad message.now))) }
+/// SHA-256 (FIPS 180-4). Use the same stack block for both parts of a long tail.
+pub fn sha256(message: &[u8]) -> Result<[u8; 32], BlockError>
+    ensures { result ≡ Ok (specs.sha256 message.now) }
 {
-    let len = message.len();
-    let mut tail = Vec::new();
-    tail.try_reserve_exact(128).map_err(|_| BlockError::Allocation)?;
-    tail.try_extend_from_copies(message.split_at(start).1).map_err(|_| BlockError::Allocation)?;
-    tail.try_push(0x80).map_err(|_| BlockError::Allocation)?;
-    for _ in 0..((119 - len % 64) % 64) as u32 { tail.try_push(0).map_err(|_| BlockError::Allocation)?; }
-    tail.try_extend_from_copies(&(len as u64).wrapping_mul(8).to_be_bytes()).map_err(|_| BlockError::Allocation)?;
-    Ok(tail)
+    let length = message.len();
+    let bits = (length as u64).wrapping_mul(8).to_be_bytes();
+    let count = length / 64;
+    let mut state = INITIAL;
+    let mut n = 0;
+    'blocks: while n < count {
+        state = compress(state, full_block(message, 64 * n));
+        n += 1;
+    }
+
+    let used = length % 64;
+    let mut block = [0_u8; 64];
+    block.split_at_mut(used).0.copy_from_slice(message.split_at(length - used).1);
+    block[used] = 0x80;
+    if used >= 56 {
+        state = compress(state, &block);
+        block = [0_u8; 64];
+    }
+    *chunk_at_mut(&mut block, 56) = bits;
+    Ok(finish(compress(state, &block)))
+}
+
+fn finish(state: [u32; 8]) -> [u8; 32]
+    ensures { result ≡ specs.digest state }
+{
+    let [a, b, c, d, e, f, g, h] = state;
+    bytes(a, b, c, d, e, f, g, h)
 }
 
 /// The digest order of the eight words.

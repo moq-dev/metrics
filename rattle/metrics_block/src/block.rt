@@ -115,16 +115,35 @@ fn read_footer(trailer: Trailer, footer: &[u8], total: u64) -> Result<Index, Blo
     Ok(index)
 }
 
+/// Reserve against actual bytes supplied by the caller, never untrusted declared lengths.
+fn allocate(pages: &[Vec<u8>], footer: u64) -> Result<Vec<u8>, BlockError>
+    ensures { (out : _) → result ≡ Ok out → out ≡ [] }
+{
+    let mut size = footer.saturating_add((MAGIC_BYTES + TRAILER_BYTES) as u64);
+    for page in pages { size = size.saturating_add(page.len() as u64); }
+    let room = usize::try_from(size).map_err(|_| BlockError::Limit)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(room).map_err(|_| BlockError::Allocation)?;
+    Ok(out)
+}
+
 impl Index {
     /// Puts a block together from the stored bytes of its pages, which `Page::of` described to the footer.
     pub fn seal(&self, pages: &[Vec<u8>]) -> Result<Block, BlockError>
         ensures { (block : _) → result ≡ Ok block → specs.Sealed self.now pages.now block }
     {
-        let mut out = Vec::new();
+        self.seal_encoded(pages, &self.directory()?)
+    }
+
+    pub(crate) fn seal_encoded(&self, pages: &[Vec<u8>], directory: &[u8]) -> Result<Block, BlockError>
+        requires { specs.Encoded self.now directory.now }
+        ensures { (block : _) → result ≡ Ok block → specs.Sealed self.now pages.now block }
+    {
+        let mut out = allocate(pages, self.footer_bound(directory.len()))?;
         put_word(&mut out, MAGIC)?;
         put_pages(&self.pages, pages, &mut out)?;
         let start = out.len();
-        self.put(&mut out)?;
+        self.put_encoded(directory, &mut out)?;
         let footer = out.split_at(start).1;
         if footer.len() as u64 > 0xffff_ffff { return refused(BlockError::Limit); }
         let footer_len = footer.len() as u32;

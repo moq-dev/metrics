@@ -1,12 +1,17 @@
 //! Zstandard for the pages of a block, by the reference library. This is the crate's only foreign code: Rattle proves
 //! nothing about it, so `Page::holds` checks what goes in, and the page decoders take whatever comes out.
 
+use core::cell::RefCell;
 use core::ffi::{c_int, c_uint, c_void};
-use core::mem::MaybeUninit;
 
 #[link(name = "zstd")]
 unsafe extern "C" {
-    fn ZSTD_compress(
+    fn ZSTD_createCCtx() -> *mut c_void;
+    fn ZSTD_createDCtx() -> *mut c_void;
+    fn ZSTD_freeCCtx(ctx: *mut c_void) -> usize;
+    fn ZSTD_freeDCtx(ctx: *mut c_void) -> usize;
+    fn ZSTD_compressCCtx(
+        ctx: *mut c_void,
         to: *mut c_void,
         room: usize,
         from: *const c_void,
@@ -15,7 +20,13 @@ unsafe extern "C" {
     ) -> usize;
     fn ZSTD_compressBound(len: usize) -> usize;
     fn ZSTD_getFrameContentSize(from: *const c_void, len: usize) -> u64;
-    fn ZSTD_decompress(to: *mut c_void, room: usize, from: *const c_void, len: usize) -> usize;
+    fn ZSTD_decompressDCtx(
+        ctx: *mut c_void,
+        to: *mut c_void,
+        room: usize,
+        from: *const c_void,
+        len: usize,
+    ) -> usize;
     fn ZSTD_isError(code: usize) -> c_uint;
 }
 
@@ -23,26 +34,50 @@ const MAX_PAGE_BYTES: usize = 0x0400_0000;
 const ZSTD_CONTENTSIZE_UNKNOWN: u64 = u64::MAX;
 const ZSTD_CONTENTSIZE_ERROR: u64 = u64::MAX - 1;
 
-/// `None` if there is no memory, or the library refuses the bytes.
-fn filled(room: usize, run: impl FnOnce(*mut c_void, usize) -> usize) -> Option<Vec<u8>> {
-    // The foreign call writes exactly the prefix it reports. Keeping the vector length at zero until that report means
-    // an error or a short write never exposes an uninitialized byte to Rust or to a destructor.
-    let mut to = Vec::<MaybeUninit<u8>>::new();
+// Each thread retains only the workspaces it uses. ZSTD_compressCCtx starts a fresh
+// frame with the supplied level on every call, even after a library error.
+struct Contexts {
+    encoder: *mut c_void,
+    decoder: *mut c_void,
+}
+
+impl Drop for Contexts {
+    fn drop(&mut self) {
+        // SAFETY: each pointer is null or exclusively owned by this thread.
+        unsafe {
+            ZSTD_freeCCtx(self.encoder);
+            ZSTD_freeDCtx(self.decoder);
+        }
+    }
+}
+
+thread_local! {
+    static CONTEXTS: RefCell<Contexts> = const { RefCell::new(Contexts {
+        encoder: core::ptr::null_mut(), decoder: core::ptr::null_mut(),
+    }) };
+}
+
+/// None on allocation failure, reentry, TLS teardown, or library error.
+fn filled(
+    room: usize,
+    run: impl FnOnce(&mut Contexts, *mut c_void) -> Option<usize>,
+) -> Option<Vec<u8>> {
+    let mut to = Vec::<u8>::new();
     to.try_reserve_exact(room).ok()?;
-    let ptr = to.as_mut_ptr().cast::<u8>();
-    let capacity = to.capacity();
-    let len = run(ptr.cast(), room);
+    let len = CONTEXTS
+        .try_with(|slot| {
+            let mut contexts = slot.try_borrow_mut().ok()?;
+            run(&mut contexts, to.as_mut_ptr().cast())
+        })
+        .ok()??;
     // SAFETY: it takes any number.
-    if unsafe { ZSTD_isError(len) } != 0 {
+    if unsafe { ZSTD_isError(len) } != 0 || len > room {
         return None;
     }
-    if len > room {
-        return None;
-    }
-    // SAFETY: zstd initialized every byte in the reported prefix, and no byte beyond that prefix is made readable. The
-    // allocation came from this vector and has the same capacity and element alignment.
-    core::mem::forget(to);
-    Some(unsafe { Vec::from_raw_parts(ptr, len, capacity) })
+    // SAFETY: both callers give zstd exactly room writable bytes. A successful
+    // return initializes the reported prefix, and only that prefix is exposed.
+    unsafe { to.set_len(len) };
+    Some(to)
 }
 
 pub fn compress(raw: &[u8], level: i32) -> Option<Vec<u8>> {
@@ -53,8 +88,21 @@ pub fn compress(raw: &[u8], level: i32) -> Option<Vec<u8>> {
     }
     // SAFETY: `to` has `room` writable bytes and `raw` has `raw.len()` readable ones. They can't overlap, and the
     // library keeps neither.
-    filled(room, |to, room| unsafe {
-        ZSTD_compress(to, room, raw.as_ptr().cast(), raw.len(), level)
+    filled(room, |ctx, to| unsafe {
+        if ctx.encoder.is_null() {
+            ctx.encoder = ZSTD_createCCtx();
+            if ctx.encoder.is_null() {
+                return None;
+            }
+        }
+        Some(ZSTD_compressCCtx(
+            ctx.encoder,
+            to,
+            room,
+            raw.as_ptr().cast(),
+            raw.len(),
+            level,
+        ))
     })
 }
 
@@ -75,8 +123,20 @@ pub fn decompress(stored: &[u8], raw_len: u32) -> Option<Vec<u8>> {
         return None;
     }
     // SAFETY: as in `compress`.
-    let raw = filled(room, |to, room| unsafe {
-        ZSTD_decompress(to, room, stored.as_ptr().cast(), stored.len())
+    let raw = filled(room, |ctx, to| unsafe {
+        if ctx.decoder.is_null() {
+            ctx.decoder = ZSTD_createDCtx();
+            if ctx.decoder.is_null() {
+                return None;
+            }
+        }
+        Some(ZSTD_decompressDCtx(
+            ctx.decoder,
+            to,
+            room,
+            stored.as_ptr().cast(),
+            stored.len(),
+        ))
     })?;
     (raw.len() == room).then_some(raw)
 }

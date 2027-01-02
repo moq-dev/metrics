@@ -2,14 +2,14 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.metrics_block.crate.given use
-    event-impl-Events-have_runs-given, index-scopes_named-given, index-headers_scoped-given, index-qualities_scoped-given, index-spans_scoped-given, index-disjoint-given, index-lengths_match-given,
+    event-impl-Events-have_runs-given, index-scopes_named-given, index-valid_headers-given, index-qualities_scoped-given, index-spans_scoped-given, index-lengths_match-given,
     chunk-starts_fit-given, event-impl-Events-is_valid-given, wire-ascending-given, block-put_pages-given, block-check_pages-given, select-select_counted-given, select-events_counted-given, build-ids_counted-given, build-granules_of-given, page-all_describe-given, page-impl-Index-granule-given, block-impl-Index-extent-given, block-end_from-given, index-adds_up-given, wire-put_all-given, wire-get_all-given, wire-read_varint-given,
-    digest-crc32c-given, digest-compress-given, digest-sha256-given, digest-padding-given,
+    digest-advance-given, digest-crc32c-given, digest-compress-given, digest-sha256-given,
     index-make_page_offsets-given, index-make_granule_starts-given, index-make_uncertain-given, index-folded-given,
     build-impl-Draft-seal_stored-given
 from Rattle.metrics_block.specs.Chunk use starts_fit
 from Rattle.metrics_block.specs.Event use have_runs, rise
-from Rattle.metrics_block.specs.Index use adds_up, headers_scoped, is_scope, qualities_scoped, scopes_named, spans_scoped, disjoint, lengths_match
+from Rattle.metrics_block.specs.Index use adds_up, chunk_cmp, headers_scoped, is_scope, qualities_scoped, scopes_named, spans_scoped, disjoint, lengths_match
 from Rattle.metrics_block.specs.Index use page_offsets, granule_starts, uncertain, folded
 from Rattle.metrics_block.specs.Block use all_hold, check_pages, end_from, extent, joined
 from Rattle.metrics_block.specs.Page use all_describe, granule_from
@@ -20,10 +20,18 @@ from Rattle.metrics_block.specs.Format use StartsWith
 from Rattle.metrics_block.specs.Wire use leb
 from RattleGenerated.Prelude use List, ⊤, None, Option, Some, false, true, ℕ, [], bit_xor, drop, length, take, ◌%◌, ◌*◌, ◌+◌, ◌++◌, ◌-◌, ◌<◌, ◌^◌, ◌∷◌, ◌≡◌, ◌≤◌
 from RattleOwnership.References use RefValue
-from native.List use replicate
+from Rattle.metrics_block.types use model-Header as Header, model-ChunkKey as ChunkKey
+
+abbrev pub digest-advance {𝓁} : digest-advance-given {𝓁, _}
+digest-advance = record {
+  loop-i = λ now. now.i ≤ 256;
+  loop-i-measure = λ now. 256 - now.i;
+}
 
 abbrev pub digest-crc32c {𝓁} : digest-crc32c-given {𝓁, _}
 digest-crc32c = record {
+  slices = λ now. (crc_from now.crc now.rest.now ≡ crc_from (2 ^ 32 - 1) now.args.data.now) × (now.crc < 2 ^ 32);
+  slices-measure = λ now. length now.rest;
   loop-byte = λ now. (crc_from now.crc now.byte-iterator ≡ crc_from (2 ^ 32 - 1) now.args.data.now) × (now.crc < 2 ^ 32);
 }
 
@@ -38,15 +46,8 @@ digest-compress = record {
 
 abbrev pub digest-sha256 {𝓁} : digest-sha256-given {𝓁, _}
 digest-sha256 = record {
-  blocks = λ now. (now.state ≡ blocks now.n (pad now.args.message.now)) × (now.n ≤ now.whole);
-  blocks-measure = λ now. now.whole - now.n;
-  rest = λ now. (now.state ≡ blocks (now.whole + now.m) (pad now.args.message.now)) × (now.m ≤ now.rest);
-  rest-measure = λ now. now.rest - now.m;
-}
-
-abbrev pub digest-padding {𝓁} : digest-padding-given {𝓁, _}
-digest-padding = record {
-  loop-tail = λ now. now.tail ≡ drop now.args.start now.args.message.now ++ ([ 0x80 ] ++ replicate now.for-counter 0);
+  blocks = λ now. (now.state ≡ blocks now.n (pad now.args.message.now)) × (now.n ≤ now.count);
+  blocks-measure = λ now. now.count - now.n;
 }
 
 abbrev pub wire-read_varint {𝓁} : wire-read_varint-given {𝓁, _}
@@ -108,10 +109,17 @@ index-scopes_named = record {
     × ((id : ℕ) → now.last ≡ Some id → is_scope now.args.strings.now id ≡ true);
 }
 
-abbrev pub index-headers_scoped {𝓁} : index-headers_scoped-given {𝓁, _}
-index-headers_scoped = record {
+abbrev previous_key : Option (RefValue Header) → Option ChunkKey
+previous_key None = None
+previous_key (Some it) = Some it.now.key
+
+abbrev pub index-valid_headers {𝓁} : index-valid_headers-given {𝓁, _}
+index-valid_headers = record {
   loop-header = λ now. (headers_scoped now.args.strings.now now.header-iterator ≡ headers_scoped now.args.strings.now now.args.headers.now)
-    × ((id : ℕ) → now.last ≡ Some id → is_scope now.args.strings.now id ≡ true);
+    × ((id : ℕ) → now.last ≡ Some id → is_scope now.args.strings.now id ≡ true)
+    × (disjoint (seen now.previous) now.header-iterator ≡ disjoint None now.args.headers.now)
+    × (ascending_after chunk_cmp (λ it. it.key) (previous_key now.previous) now.header-iterator
+        ≡ ascending_after chunk_cmp (λ it. it.key) None now.args.headers.now);
 }
 
 abbrev pub index-qualities_scoped {𝓁} : index-qualities_scoped-given {𝓁, _}
@@ -122,11 +130,6 @@ index-qualities_scoped = record {
 abbrev pub index-spans_scoped {𝓁} : index-spans_scoped-given {𝓁, _}
 index-spans_scoped = record {
   loop-span = λ now. spans_scoped now.args.strings.now now.last now.span-iterator ≡ spans_scoped now.args.strings.now 0 now.args.spans.now;
-}
-
-abbrev pub index-disjoint {𝓁} : index-disjoint-given {𝓁, _}
-index-disjoint = record {
-  loop-header = λ now. disjoint (seen now.last) now.header-iterator ≡ disjoint None now.args.headers.now;
 }
 
 abbrev pub index-lengths_match {𝓁} : index-lengths_match-given {𝓁, _}

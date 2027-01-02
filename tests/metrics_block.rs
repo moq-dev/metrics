@@ -1013,7 +1013,7 @@ fn the_densest_pages_fit_the_heap_limit() {
     let gauge = [4, 1, 0, 0, 0, 3, 1, 0, 0, 0];
     let counter = [0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0];
     for chunk in [&ended[..], &gauge, &counter] {
-        // A list reserves up to 4,096 slots at once, and grows from there.
+        // Include both sides of the old reservation cutoff.
         for count in [1, 2, 3, 5, 9, 4096, 4097] {
             let page = [fuzz::varint(count as u64), chunk.repeat(count)].concat();
             // All chunks are read before they are held against the footer, which has none here.
@@ -1915,6 +1915,29 @@ fn event_at(scope: Scope, run: u128, seq: u64) -> Event {
     }
 }
 
+#[test]
+fn absent_scope_needs_no_bitmap() {
+    let mut builder = BlockBuilder::new(meta(Codec::Raw), 100);
+    builder
+        .push_series(gauge_at(scope_or_root("a"), OverflowClass::Exact, "load"))
+        .unwrap();
+    let block = builder.build().unwrap().seal().unwrap();
+    let index = Index::open(&block.bytes, block.bytes.len() as u64).unwrap();
+    for kind in SELECTORS {
+        let query = Query {
+            scope: Some(selector(kind, "missing")),
+            class: None,
+            metric: None,
+            labels: vec![],
+            range: TimeRange::live(0),
+        };
+        let before = alloc::allocations();
+        let chosen = index.select(query).unwrap();
+        assert_eq!(chosen.count(), 0);
+        assert_eq!(alloc::allocations(), before);
+    }
+}
+
 /// What the root overflowed into comes back, and only a scan of everything finds it.
 #[test]
 fn the_root_has_only_what_overflowed() {
@@ -2329,7 +2352,21 @@ fn scaled_floats_come_back_bit_for_bit() {
             .collect();
         let held =
             Values::reals(values.iter().map(|it| Finite::new(*it).unwrap()).collect()).unwrap();
-        scaled += usize::from(matches!(held, Values::ScaledReals(..)));
+        // Compare every candidate scale independently, including values near the 53-bit limit.
+        let expected = (0u8..=9).find(|&scale| {
+            let factor = 10f64.powi(i32::from(scale));
+            values.iter().all(|&value| {
+                let scaled = value * factor;
+                scaled.abs() < 9007199254740992.0
+                    && ((scaled.round() as i64 as f64) / factor).to_bits() == value.to_bits()
+            })
+        });
+        let actual = match &held {
+            Values::ScaledReals(scale, _) => Some(*scale),
+            _ => None,
+        };
+        assert_eq!(actual, expected, "{values:?}");
+        scaled += usize::from(actual.is_some());
         let (kind, times) = (SeriesKind::GaugeFloat, vec![1, 2, 3, 4]);
         let held = Chunk::new(kind, times, vec![], vec![], held, vec![], None).unwrap();
         for (at, value) in values.iter().enumerate() {
@@ -2675,6 +2712,66 @@ fn page_directories_agree_with_a_scan_and_are_charged_to_the_cache() {
     assert_eq!(index.place(64), None);
     assert_eq!(index.place(usize::MAX), None);
     assert!(index.extent(128).is_err());
+}
+
+#[test]
+fn raw_blocks_match_the_original_mb04_writer() {
+    // Length-delimited output of the e8d21133 builder. Keep libzstd versions out of this vector.
+    let mut bytes = Vec::new();
+    let raw = (0..400).step_by(2).map(|seed| build(&random(seed), seed));
+    for block in std::iter::once(golden_block().unwrap()).chain(raw) {
+        bytes.extend_from_slice(&(block.bytes.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&block.bytes);
+    }
+    assert_eq!(
+        BlockHash::of(&bytes).unwrap(),
+        BlockHash {
+            high: 0xfef35a36eb7ddf600794ceec048a243a,
+            low: 0x5afeb7adf630bf8f366496d8e7579963,
+        }
+    );
+}
+
+#[test]
+fn digests_need_no_heap_and_match_across_stripe_boundaries() {
+    let rng = &mut Rng::new(37);
+    let bytes: Vec<u8> = (0..320).map(|_| rng.wide() as u8).collect();
+    for offset in 0..16 {
+        let mut crc = !0u32;
+        for len in 0..=256 {
+            let input = &bytes[offset..offset + len];
+            let before = alloc::allocations();
+            assert_eq!(crc32c(input), !crc);
+            std::hint::black_box(BlockHash::of(input).unwrap());
+            assert_eq!(alloc::allocations(), before);
+            crc ^= u32::from(bytes[offset + len]);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0x82f6_3b78 & 0u32.wrapping_sub(crc & 1));
+            }
+        }
+    }
+}
+
+#[test]
+fn zstd_reuse_is_independent_across_frames_and_threads() {
+    let raw: Vec<u8> = (0..16384).map(|i| (i % 251) as u8).collect();
+    let expected = zstd::compress(&raw, 3).unwrap();
+    std::thread::scope(|scope| {
+        for level in [-1, 1, 5, 9] {
+            let (raw, expected) = (&raw, &expected);
+            scope.spawn(move || {
+                for len in [0, 7, 1024, raw.len()] {
+                    let frame = zstd::compress(&raw[..len], level).unwrap();
+                    assert_eq!(
+                        zstd::decompress(&frame[..frame.len() - 1], len as u32),
+                        None
+                    );
+                    assert_eq!(zstd::decompress(&frame, len as u32).unwrap(), raw[..len]);
+                    assert_eq!(zstd::compress(raw, 3).unwrap(), *expected);
+                }
+            });
+        }
+    });
 }
 
 #[test]

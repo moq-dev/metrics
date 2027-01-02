@@ -16,7 +16,7 @@ from Rattle.metrics_block.types use
 from native.Bool use eqb, leb, ltb
 from native.List use drop, get_elem?, length
 from std.Bool use Bool, cond, false, true
-from std.List use List, [], ◌∷◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
 
@@ -155,9 +155,20 @@ footer meta strings qualities headers postings spans pages =
     record { meta = meta; strings = strings; qualities = qualities; headers = headers; postings = postings; spans = spans; pages = pages;
       uncertain = uncertain headers 0; page_offsets = page_offsets 4 pages; granule_starts = granule_starts (drop (length spans) pages) 0 }
 
-unfoldable pub index : Format Index
-index = meta >>= λ meta. plain_list text >>= λ strings. quality_list (length strings) >>= λ qualities.
+-- Compression can change only the page list. The empty list stands in for it in the directory.
+abbrev pub directory_of : Index → Index
+directory_of i = footer i.meta i.strings i.qualities i.headers i.postings i.spans []
+
+unfoldable pub directory : Format Index
+directory = meta >>= λ meta. plain_list text >>= λ strings. quality_list (length strings) >>= λ qualities.
     header_list (length strings) meta.range.start_ms (end_of meta.range) >>= λ headers. posting_list (length strings) (length headers) >>= λ postings.
-    event_span_list (length strings) meta.range.start_ms (end_of meta.range) >>= λ spans. plain_list page >>= λ pages.
-    let i = footer meta strings qualities headers postings spans pages in
+    event_span_list (length strings) meta.range.start_ms (end_of meta.range) >>= λ spans.
+    return (footer meta strings qualities headers postings spans [])
+
+abbrev pub Encoded : Index → List ℕ → Type 0
+Encoded i bytes = (rest : List ℕ) → directory.read (bytes ++ rest) ≡ some (directory_of i, rest)
+
+unfoldable pub index : Format Index
+index = directory >>= λ d. plain_list page >>= λ pages.
+    let i = footer d.meta d.strings d.qualities d.headers d.postings d.spans pages in
     cond (valid_index i) (return i) fail

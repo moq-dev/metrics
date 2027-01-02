@@ -80,7 +80,7 @@ A label is a key, a value and whether overflow folded the value. So a folded val
 | Each list, and the dictionary | 2<sup>32</sup> - 1 items |
 | Footer | 2<sup>32</sup> − 1 bytes on wire, 64 MiB in the store |
 
-A block has no secrets from whoever can write one, so take only blocks from your own store. The reader preallocates at most 4,096 items per list. It skips that reservation when the remaining input has less than one byte per item or cannot cover the slots at 35 bytes per input byte (a 280-byte chunk takes at least eight bytes on disk). It then grows the list as it reads items. Limit the footer length that you fetch and how many pages you decode at once to limit memory.
+A block has no secrets from whoever can write one, so take only blocks from your own store. The reader reserves the declared list length. It skips that reservation when the remaining input has less than one byte per item or cannot cover the slots at 35 bytes per input byte (a 280-byte chunk takes at least eight bytes on disk). It then grows the list as it reads items. Limit the footer length that you fetch and how many pages you decode at once to limit memory.
 
 The builder ends a page before what it holds could pass 64 MiB, so only a single chunk or event over that is refused.
 

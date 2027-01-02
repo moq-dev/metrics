@@ -114,9 +114,6 @@ pub(crate) fn put_all<C: Column>(mut column: C, items: &[C::Item], out: &mut Vec
     Ok(())
 }
 
-/// Enough for an hour of samples, one a second.
-const MAX_RESERVED: usize = 4096;
-
 /// The densest slots are chunks: 280 bytes on 64-bit targets for at least eight bytes
 /// (kind, five list lengths, value tag and latest flag). Even an empty label set takes one byte.
 const SLOT_BYTES_PER_BYTE: usize = 280 / 8;
@@ -127,9 +124,9 @@ pub(crate) fn get_all<C: Column>(mut column: C, count: u32, input: &mut Reader<'
     // If the count can't justify the reservation, grow only as we read actual items.
     // This preserves the column's error for the first bad field.
     let width = std::mem::size_of::<C::Item>().div_ceil(SLOT_BYTES_PER_BYTE).max(1);
-    let reserve = if count as usize <= input.len() / width { (count as usize).min(MAX_RESERVED) } else { 0 };
+    let reserve = if count as usize <= input.len() / width { count as usize } else { 0 };
     let mut items = Vec::new();
-    items.try_reserve(reserve).map_err(|_| BlockError::Allocation)?;
+    items.try_reserve_exact(reserve).map_err(|_| BlockError::Allocation)?;
     for _ in 0..count {
         items.try_push(column.get(input)?).map_err(|_| BlockError::Allocation)?;
     }
@@ -252,20 +249,14 @@ pub(crate) fn put_len(out: &mut Vec<u8>, len: usize) -> Result<(), BlockError>
 pub(crate) fn put_word(out: &mut Vec<u8>, value: u32) -> Result<(), BlockError>
     ensures { Writes specs.word value result out.old out.new }
 {
-    ((value % 256) as u8).put(out)?;
-    ((value / 256 % 256) as u8).put(out)?;
-    ((value / 65536 % 256) as u8).put(out)?;
-    ((value / 16_777_216) as u8).put(out)
+    put_bytes(out, &value.to_le_bytes())
 }
 
 pub(crate) fn get_word(input: &mut Reader<'_>) -> Result<u32, BlockError>
     ensures { Reads specs.word result input.old input.new }
 {
-    let a = u8::get(input)? as u32;
-    let b = u8::get(input)? as u32;
-    let c = u8::get(input)? as u32;
-    let d = u8::get(input)? as u32;
-    Ok(a + 256 * b + 65536 * c + 16_777_216 * d)
+    let bytes = input.raw(4)?;
+    Ok(u32::from_le_bytes(core::slice::copy_chunk_at(bytes, 0)))
 }
 
 impl Wire for i64 {

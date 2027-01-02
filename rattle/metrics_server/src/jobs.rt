@@ -134,23 +134,14 @@ impl Pool {
 
 #[partial]
 #[unconfined]
-fn current(shared: &Shared, revision: u64) -> bool {
-    let auth = shared.auth.lock();
-    let matches = auth.1 == revision;
-    auth.unlock();
-    matches
-}
-
-#[partial]
-#[unconfined]
 pub fn run(shared: &Shared) -> Result<(), Errno> {
     let pool = &shared.pool;
     while let Some(Job { peer, revision, grant, body }) = pool.next() {
         // Reload invalidates even a grant that was valid at submission. Check on both sides
         // of the snapshot, since the writer or a disk read can stall during authorization.
-        let response = if !current(shared, revision) { Response::error(503, "credentials_changed") }
+        let response = if shared.revision() != Some(revision) { Response::error(503, "credentials_changed") }
         else { match shared.store.answer(peer.session, body.as_slice(), &grant) {
-            _ if !current(shared, revision) => Response::error(503, "credentials_changed"),
+            _ if shared.revision() != Some(revision) => Response::error(503, "credentials_changed"),
             Ok(Some(body)) => Ok(Response::new(200, body)),
             Ok(None) => Response::error(503, "clock_not_confirmed"),
             Err(Fault::Query(error)) => Response::refused(error),

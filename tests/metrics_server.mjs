@@ -4,6 +4,7 @@
 // a tick, so everything that an answer should have is computed here again, from nothing that the server says.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { generateKeyPairSync, sign } from "node:crypto";
 import { once } from "node:events";
 import { chmodSync, closeSync, constants, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { connect as connectPlain } from "node:net";
@@ -19,6 +20,26 @@ after(clean);
 const QUICK = ["--flush-ms", "1000", "--hot-ms", "120000", "--compact-every-ms", "700"];
 
 describe("moq-metrics", { concurrency: true }, () => {
+	test("the Ed25519 seam verifies a compact JWS but a signature alone grants nothing", async () => {
+		const verifier = fresh("verify");
+		execFileSync("metrics-image-cc", ["-std=gnu17", "-Wall", "-Wextra", "-Werror", "-pthread", "-o", verifier, "rattle/metrics_server/native_ffi/seam.c", "tests/metrics_server/ed25519.c"]);
+		const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+		const key = Buffer.from(publicKey.export({ format: "jwk" }).x, "base64url");
+		const encode = (object) => Buffer.from(JSON.stringify(object)).toString("base64url");
+		const now = Math.floor(Date.now() / 1000);
+		const header = encode({ alg: "EdDSA", kid: "test", typ: "JWT" });
+		const payload = encode({ subscribe: ["room"], jti: "id", nbf: now, exp: now + 60 });
+		const input = Buffer.from(`${header}.${payload}`);
+		const signature = sign(null, input, privateKey);
+		execFileSync(verifier, [], { input: Buffer.concat([key, signature, input]) });
+		const token = `${input}.${signature.toString("base64url")}`;
+		const server = await start("serve", fresh("data"));
+		assert.equal((await call(server, "GET", "/health", { token })).status, 401);
+		assert.equal((await ask(server, LEVELS, Date.now(), undefined, { token })).status, 401);
+		assert.ok(!server.said.includes(token));
+		await stop(server);
+	});
+
 	test("nothing starts that isn't safe", { concurrency: true }, async (t) => {
 		const good = { listen: "127.0.0.1:0", "data-dir": fresh("data"), "cert-dir": CERTS, durability: "frame-log" };
 		const args = (change) => ["serve", ...Object.entries({ ...good, ...change }).filter(([, value]) => value !== null).flatMap(([name, value]) => [`--${name}`, value])];
@@ -109,6 +130,19 @@ describe("moq-metrics", { concurrency: true }, () => {
 		put(JSON.stringify({ ...credentials, revoked: sha256("operator") }));
 		await until("the next complaint", () => complaints() > before);
 		assert.equal(await status(), 403);
+		// A blocked file read cannot keep authority alive past the revocation window.
+		// Restore a readable file before shutdown so the reload thread can exit.
+		put(JSON.stringify(credentials));
+		await until("operator restored", async () => (await status()) === 200);
+		execFileSync("mkfifo", [join(own, "stalled")]);
+		renameSync(join(own, "stalled"), join(own, "auth.json"));
+		try {
+			await until("stale credentials", async () => (await status()) === 503);
+		} finally {
+			closeSync(openSync(join(own, "auth.json"), constants.O_WRONLY | constants.O_NONBLOCK));
+			put(JSON.stringify(credentials));
+		}
+		await until("fresh credentials", async () => (await status()) === 200);
 		await stop(again);
 	});
 
@@ -201,22 +235,32 @@ describe("moq-metrics", { concurrency: true }, () => {
 		// Occupy both readers across a credential change. Neither an outstanding
 		// snapshot nor a request waiting in the queue may use the revoked grant.
 		const request = () => ask(server, LEVELS, end - 60_000, undefined, { token: "reader" });
-		const active = [request(), request()];
+		const certificate = () => ask(server, LEVELS, end - 60_000, undefined, { client: "relay" });
+		const active = [request(), certificate()];
 		await until("both readers", async () => (await health(server)).readers === 2);
 		const queued = request();
-		writeFileSync(join(own, "next"), JSON.stringify({ ...credentials, revoked: [...credentials.revoked, sha256("reader")] }));
+		const relay = credentials.credentials.find((entry) => entry.role === "relay" && entry.certificate_sha256);
+		writeFileSync(join(own, "next"), JSON.stringify({ ...credentials, revoked: [...credentials.revoked, sha256("reader"), relay.certificate_sha256] }));
 		renameSync(join(own, "next"), join(own, "auth.json"));
-		await until("the reload", () => server.said.includes("read auth.json again"));
-		await unblock();
-		for (const response of await Promise.all(active)) {
-			assert.equal(response.status, 503);
-			assert.equal(response.body.error, "credentials_changed");
+		// Revoke access while both readers are still blocked. Waiting until the
+		// FIFO opens would allow a stalled disk to defeat the one-second deadline.
+		try {
+			const results = await Promise.race([Promise.all([...active, queued]), sleep(1000).then(() => null)]);
+			assert.ok(results, "access survived the one-second revocation interval");
+			const pending = results.pop();
+			for (const response of results) {
+				assert.equal(response.status, 503);
+				assert.equal(response.body.error, "credentials_changed");
+			}
+			// If the socket arrived after reload, the fresh lookup refuses it directly.
+			assert.ok(pending.status === 403 || (pending.status === 503 && pending.body.error === "credentials_changed"));
+			assert.equal((await health(server)).readers, 2);
+		} finally {
+			await unblock();
 		}
-		// If the socket arrived after reload, the fresh lookup refuses it directly.
-		const pending = await queued;
-		assert.ok(pending.status === 403 || (pending.status === 503 && pending.body.error === "credentials_changed"));
 		assert.equal((await request()).status, 403);
-		assert.equal((await health(server)).readers, 0);
+		assert.equal((await certificate()).status, 403);
+		await until("the pins released", async () => (await health(server)).readers === 0);
 		renameSync(file + ".saved", file);
 		const warm = await answer(server, LEVELS, end - 60_000, end);
 		assert.ok(warm.series.length);
@@ -234,7 +278,10 @@ describe("moq-metrics", { concurrency: true }, () => {
 	test("slow TLS readers share a byte budget and give it back", async () => {
 		// A paused client can still drain a whole 9 MB reply into a 16 MiB Linux TCP send buffer.
 		// Keep 600 gauges visible for 2,000 steps so each reply exceeds that buffer.
-		const server = await start("soak", fresh("data"), "--workers", "1", ...load({ series: 2400, tenants: 1, every: 100 }, 0));
+		const own = fresh("certs");
+		mkdirSync(own);
+		for (const name of ["server.pem", "server.key", "clients.pem", "auth.json"]) writeFileSync(join(own, name), read(name));
+		const server = await run(["soak", "--listen", "127.0.0.1:0", "--data-dir", fresh("data"), "--cert-dir", own, "--durability", "frame-log", "--workers", "1", ...load({ series: 2400, tenants: 1, every: 100 }, 0)]);
 		const state = await until("the gauges", async () => {
 			const state = await health(server);
 			return state.samples >= 2400 && state;
@@ -242,16 +289,16 @@ describe("moq-metrics", { concurrency: true }, () => {
 		const start_ms = Math.ceil(state.now_ms / 100) * 100 + 100;
 		const query = "metrics('soak0/**', 'load') | raw | sum by (instance) | every 100ms | stale 5m";
 		const body = JSON.stringify({ query, start_ms, end_ms: start_ms + 200_000 });
-		const slow = async () => {
+		const slow = async (token = "operator") => {
 			const socket = connect({ host: "127.0.0.1", port: server.port, ca: read("root.pem"), servername: "localhost" });
 			await once(socket, "secureConnect");
-			socket.write(`POST /v1/query HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer operator\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`);
+			socket.write(`POST /v1/query HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${token}\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`);
 			const [head] = await once(socket, "data");
 			socket.pause();
 			assert.match(head.toString(), /^HTTP\/1.1 200 OK/);
 			const length = Number(/content-length: (\d+)/.exec(head)[1]);
 			assert.ok(length > 16 * 2 ** 20 && length <= 32 * 2 ** 20, String(length));
-			return socket;
+			return { socket, length, received: head.length - head.indexOf("\r\n\r\n") - 4 };
 		};
 		// Each retained body has 32 MiB capacity. Four leave room for a dashboard burst.
 		const sockets = await Promise.all(Array.from({ length: 4 }, slow));
@@ -264,8 +311,21 @@ describe("moq-metrics", { concurrency: true }, () => {
 		assert.equal(refused.status, 503);
 		assert.equal(refused.body.error, "query_busy");
 		assert.equal((await health(server)).status, "ok");
-		for (const socket of sockets) socket.destroy();
+		for (const { socket } of sockets) socket.destroy();
 		await until("a released reservation", async () => (await small()).status === 200);
+		// The header has already gone out. The kernel can still deliver bytes it
+		// accepted before revocation, but the worker must discard the rest.
+		const draining = await slow("reader");
+		writeFileSync(join(own, "next"), JSON.stringify({ ...credentials, revoked: [...credentials.revoked, sha256("reader")] }));
+		renameSync(join(own, "next"), join(own, "auth.json"));
+		await until("revocation during TLS delivery", () => server.said.includes("read auth.json again"));
+		const closed = new Promise((resolve) => draining.socket.once("close", resolve));
+		draining.socket.on("data", (chunk) => draining.received += chunk.length);
+		draining.socket.on("error", (error) => assert.equal(error.code, "ECONNRESET"));
+		draining.socket.resume();
+		await closed;
+		assert.ok(draining.received < draining.length);
+		assert.equal((await small()).status, 200);
 		await stop(server);
 	});
 

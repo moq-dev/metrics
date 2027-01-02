@@ -5,7 +5,7 @@
 
 use metrics_core::Grant;
 use metrics_query::QueryError;
-use metrics_server_core::auth::AuthTable;
+use metrics_server_core::auth::{AuthTable, fresh};
 use metrics_server_core::health;
 use metrics_server_core::http::{self, Request, Response, Route};
 use std::sync::{Leveled, Mutex};
@@ -28,11 +28,13 @@ const REQUEST_MICROS: u64 = 10_000_000;
 const IDLE_MICROS: u64 = 60_000_000;
 const SECOND: u64 = 1_000_000;
 
+#[derive(Drop)]
+pub struct Credentials { pub table: AuthTable, pub revision: u64, pub checked_ms: u64 }
+
 /// What every worker has.
 pub struct Shared {
     pub store: Store,
-    /// Who may do what. Each request looks at it again, so whoever is revoked is out with the next one.
-    pub auth: Mutex<(AuthTable, u64), Leveled>,
+    pub auth: Mutex<Credentials, Leveled>,
     pub pool: Pool,
     pub wakes: Vec<Bell>,
     pub bell: Bell,
@@ -47,8 +49,17 @@ impl Drop for Shared {
 }
 
 impl Shared {
-    pub fn new(store: Store, auth: AuthTable, bell: Bell, wakes: Vec<Bell>) -> Shared {
-        Shared { store, auth: Mutex::with_level((auth, 0)), pool: Pool::new(), wakes, bell }
+    pub fn new(store: Store, auth: Credentials, bell: Bell, wakes: Vec<Bell>) -> Shared {
+        Shared { store, auth: Mutex::with_level(auth), pool: Pool::new(), wakes, bell }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn revision(&self) -> Option<u64> {
+        let auth = self.auth.lock();
+        let (revision, checked) = (auth.revision, auth.checked_ms);
+        auth.unlock();
+        if fresh(checked, crate::sys::clocks().ok()?.1) { Some(revision) } else { None }
     }
 }
 
@@ -89,6 +100,8 @@ struct Connection {
     reply: Option<Reply>,
     keeps: bool,
     waiting: bool,
+    /// Stays with an authorized request until all its TLS records have drained.
+    revision: Option<u64>,
     reserved: usize,
     /// Whether nothing comes from the peer any more, or nothing after what is said already.
     is_deaf: bool,
@@ -125,17 +138,19 @@ impl Connection {
         if number == u64::MAX { return None; }
         Some(Connection {
             socket, session: Session { number }, heard: Vec::new(), said: Vec::new(), sent: 0, is_deaf: false, is_ending: false, has_answered: false, watch: Watch::Reads,
-            reply: None, keeps: false, waiting: false, reserved: 0, drain_by: 0, until: now.saturating_add(REQUEST_MICROS),
+            reply: None, keeps: false, waiting: false, revision: None, reserved: 0, drain_by: 0, until: now.saturating_add(REQUEST_MICROS),
         })
     }
 
     /// Sends what waits, and says whether all of it is gone.
     #[partial]
     #[unconfined]
-    fn send(&mut self, now: u64) -> Result<bool, Errno> {
+    fn send(&mut self, shared: &Shared, now: u64) -> Result<bool, Errno> {
         loop {
             let rest = self.said.get(self.sent..).unwrap_or(&[]);
             if rest.is_empty() { break; }
+            // Recheck even ciphertext sealed before the reload, including partial writes.
+            if self.revision.is_some() && self.revision != shared.revision() { return Err(INVALID); }
             let Some(count) = net::write(&self.socket, rest)? else { return Ok(false); };
             self.sent = self.sent.saturating_add(count);
             self.until = now.saturating_add(REQUEST_MICROS);
@@ -191,6 +206,7 @@ impl Connection {
             return Ok(());
         }
         self.reply = None;
+        self.revision = None;
         if self.reserved != 0 { shared.pool.release(self.reserved); self.reserved = 0; }
         if !self.keeps { foreign::finish(self.session.number); self.is_ending = true; }
         self.has_answered = true;
@@ -204,11 +220,12 @@ impl Connection {
     fn answer(&mut self, shared: &Shared, peer: Peer) -> Result<bool, Errno> {
         let mut digest = [0; 32];
         let certificate = if foreign::peer(self.session.number, &mut digest) == 32 { Some(&digest) } else { None };
-        let (response, len, keeps) = match http::parse(self.heard.as_slice()) {
+        let ((response, revision), len, keeps) = match http::parse(self.heard.as_slice()) {
             Ok(None) => return Ok(false),
             Ok(Some(request)) => (respond(shared, peer, &request, certificate)?, request.len, request.keeps),
-            Err(status) => (Some(Response::error(status, http::code_of(status)).map_err(|_| NO_MEMORY)?), self.heard.len(), false),
+            Err(status) => ((Some(Response::error(status, http::code_of(status)).map_err(|_| NO_MEMORY)?), None), self.heard.len(), false),
         };
+        self.revision = revision;
         self.keeps = keeps;
         self.heard.drain(..len.min(self.heard.len()));
         if let Some(response) = response { self.begin(response)?; } else { self.waiting = true; }
@@ -224,10 +241,21 @@ impl Connection {
         for _ in 0..TURNS {
             let now = micros();
             // Before anything else is heard, what was said is gone.
-            if !self.said.is_empty() && !self.send(now)? { return Ok(Fate::Waits); }
+            if !self.said.is_empty() && !self.send(shared, now)? { return Ok(Fate::Waits); }
             self.drain()?;
             if !self.said.is_empty() { continue; }
             if self.is_ending { return Ok(Fate::Ends); }
+            if self.revision.is_some() && self.revision != shared.revision() {
+                // Once a record has been sealed there is no replacing its response.
+                if self.reply.as_ref().map_or(false, |reply| reply.offset != 0) { return Ok(Fate::Ends); }
+                // Close after the error. A late completion must never match a second
+                // request on this session while the first is still in the reader.
+                self.keeps = false;
+                self.waiting = false;
+                self.revision = None;
+                self.until = now.saturating_add(REQUEST_MICROS);
+                self.begin(Response::error(503, "credentials_changed").map_err(|_| NO_MEMORY)?)?;
+            }
             if self.waiting { return Ok(Fate::Waits); }
             if self.reply.is_some() { self.say(shared)?; continue; }
             if !self.is_deaf { self.hear(now)?; }
@@ -249,13 +277,16 @@ const TURNS: usize = 16;
 
 #[partial]
 #[unconfined]
-fn respond(shared: &Shared, peer: Peer, request: &Request<'_>, certificate: Option<&[u8; 32]>) -> Result<Option<Response>, Errno> {
+fn respond(shared: &Shared, peer: Peer, request: &Request<'_>, certificate: Option<&[u8; 32]>) -> Result<(Option<Response>, Option<u64>), Errno> {
     let auth = shared.auth.lock();
-    let action = authorize(&auth.0, request, certificate);
-    let revision = auth.1;
+    let (revision, checked) = (auth.revision, auth.checked_ms);
+    let action = authorize(&auth.table, request, certificate);
     auth.unlock();
+    if !fresh(checked, crate::sys::clocks()?.1) {
+        return Ok((Some(Response::error(503, "credentials_stale").map_err(|_| NO_MEMORY)?), None));
+    }
     let response = match action.map_err(|_| NO_MEMORY)? {
-        Action::Reply(response) => response,
+        Action::Reply(response) => return Ok((Some(response), None)),
         Action::Health => {
             let (last, error) = shared.store.health();
             let error = error.map_or(String::new(), |fault| fault.explain());
@@ -263,11 +294,11 @@ fn respond(shared: &Shared, peer: Peer, request: &Request<'_>, certificate: Opti
             Response::new(if last.open { 200 } else { 503 }, body)
         }
         Action::Query(grant) => {
-            if shared.pool.submit(peer, revision, grant, request.body)? { return Ok(None); }
+            if shared.pool.submit(peer, revision, grant, request.body)? { return Ok((None, Some(revision))); }
             Response::error(503, "query_busy").map_err(|_| NO_MEMORY)?
         }
     };
-    Ok(Some(response))
+    Ok((Some(response), Some(revision)))
 }
 
 /// The connections of a worker, each at the place that its token says.
@@ -304,9 +335,22 @@ pub fn work(shared: &Shared, listener: Descriptor, sessions: usize, number: usiz
     // Those that didn't get to wait for their peer, and have another turn after the others.
     let mut again: Vec<usize> = Vec::new();
     let mut swept = micros();
+    let mut revision = shared.revision();
     loop {
-        worker.poll.wait(if again.is_empty() { 1000 } else { 0 }, &mut tokens)?;
+        worker.poll.wait(if again.is_empty() { (metrics_server_core::auth::REVOCATION_MS / 2) as u32 } else { 0 }, &mut tokens)?;
         let now = micros();
+        // Reload signals our private bell. Also catch a stale table when a read stalls.
+        let current = shared.revision();
+        if current != revision {
+            revision = current;
+            for (at, place) in worker.connections.iter().enumerate() {
+                if let Some(connection) = place {
+                    if connection.revision.is_some() && connection.revision != current {
+                        again.try_push(at).map_err(|_| NO_MEMORY)?;
+                    }
+                }
+            }
+        }
         let going = std::mem::take(&mut again);
         for at in &going { if worker.serve(*at) { again.try_push(*at).map_err(|_| NO_MEMORY)?; } }
         for token in &tokens {

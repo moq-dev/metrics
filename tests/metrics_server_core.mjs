@@ -52,6 +52,27 @@ replay(api, "metrics_server_core", {
 	request: (bytes) => shown(own.http_case(api.copy(bytes)), string),
 	settings: (bytes) => shown(own.config_case(api.copy(bytes)), (said) => types.str.split(said)),
 	credentials: (bytes) => shown(own.auth_case(api.copy(bytes), text("root")), String),
+	jws: (bytes) => shown(own.jws_case(api.copy(bytes), text("test")), (value) => {
+		const parts = decoder.decode(bytes).split(".");
+		assert.equal(parts.length, 3);
+		const [head, payload, signature] = parts.map((encoded) => {
+			const raw = Buffer.from(encoded, "base64url");
+			assert.equal(raw.toString("base64url"), encoded);
+			return raw;
+		});
+		const header = JSON.parse(head);
+		assert.equal(header.kid, "test");
+		assert.equal(header.alg, "EdDSA");
+		assert.deepEqual(Object.keys(header).filter((key) => !["alg", "kid", "typ"].includes(key)), []);
+		if ("typ" in header) assert.equal(header.typ, "JWT");
+		const claims = JSON.parse(payload);
+		assert.ok(claims && typeof claims === "object" && !Array.isArray(claims));
+		assert.equal(signature.length, 64);
+		const expected = Buffer.concat([Buffer.from(parts.slice(0, 2).join(".")), signature]);
+		const actual = Buffer.from(types.Vec_u8.split(value));
+		assert.deepEqual(actual, expected);
+		return actual.toString("base64url");
+	}),
 	json: (bytes) => {
 		const got = shown(own.json_case(api.copy(bytes)), String);
 		// What it takes is what JavaScript takes, and has as many values. It refuses a name that comes twice, for one.
@@ -74,4 +95,19 @@ replay(api, "metrics_server_core", {
 	clock: (bytes) => String(own.clock_case(word(bytes, 0), word(bytes, 1), word(bytes, 2), word(bytes, 3))),
 });
 api.arena(() => assert.equal(own.served_case(api.copy(new Uint8Array())), true));
+api.arena(() => {
+	const server = inner(own.Server.new(text(SETTINGS), text(AUTH), NOW, 0n));
+	const now = NOW / 1000n;
+	assert.equal(own.fresh(10n, 1009n), true);
+	assert.equal(own.fresh(10n, 1010n), false);
+	assert.equal(own.Server.token_valid(server, NOW, 0n, now, now + 1n), true);
+	assert.equal(own.Server.token_valid(server, NOW + 1000n, 1000n, now, now + 1n), false);
+	const wall = NOW - 30_000n;
+	for (const t of [0n, 100n, 200n]) {
+		assert.equal(api.split(own.Server.observe(server, wall + t, t)).tag, "Unconfirmed");
+		assert.equal(own.Server.token_valid(server, wall + t, t, 0n, now + 1n), false);
+	}
+	inner(own.Server.resume(server, wall + 200n, 200n));
+	assert.equal(own.Server.token_valid(server, wall + 200n, 200n, 0n, now + 1n), false);
+});
 console.log("metrics_server_core wasm32 contract passed");

@@ -4,9 +4,9 @@ mod alloc;
 mod fuzz;
 
 use metrics_core::{
-    CoreError, DataQuality, Finite, Grant, HashSeed, NonNegativeFinite, PrincipalRole, Scope,
-    ScopeKind, ScopeSelector, SeededState, TimeRange, decode_varint, encode_varint, unzigzag,
-    valid_peer_label_key, valid_scope, valid_text, zigzag,
+    CoreError, DataQuality, Finite, Grant, HashSeed, NonNegativeFinite, PrincipalRole, ReadGrant,
+    Scope, ScopeKind, ScopeSelector, SeededState, TimeRange, decode_varint, encode_varint,
+    unzigzag, valid_peer_label_key, valid_scope, valid_text, zigzag,
 };
 
 #[test]
@@ -234,10 +234,38 @@ fn write_roles_and_peer_keys_respect_namespace_boundaries() {
         (r"acme\/.metrics", false),
     ] {
         let scope = Scope::parse(path).unwrap();
+        let selector = ScopeSelector::new(ScopeKind::Recursive, path).unwrap();
         assert_eq!(scope.is_system_scope(), system);
         assert_eq!(Tenant.allows_read(&scope), !system);
-        assert!(Relay.allows_read(&scope));
+        assert_eq!(Relay.allows_read(&scope), !system);
         assert!(System.allows_read(&scope));
+        // ReadGrant enforces the same policy at construction and at every scope check.
+        assert_eq!(
+            ReadGrant::new(Grant::parse(path).unwrap(), Tenant).is_some(),
+            !system
+        );
+        assert_eq!(
+            ReadGrant::new(Grant::parse(path).unwrap(), Relay).is_some(),
+            !system
+        );
+        assert!(ReadGrant::new(Grant::parse(path).unwrap(), System).is_some());
+        let relay_root = ReadGrant::new(Grant::root(), Relay).unwrap();
+        let system_root = ReadGrant::new(Grant::root(), System).unwrap();
+        assert!(!relay_root.allows_system());
+        assert!(system_root.allows_system());
+        assert!(relay_root.allows_root_overflow());
+        assert!(system_root.allows_root_overflow());
+        assert_eq!(relay_root.allows(&scope), !system);
+        assert_eq!(relay_root.allows_selector(&selector), !system);
+        assert_eq!(relay_root.allows_prom_scope(path), !system);
+        assert!(system_root.allows(&scope));
+        assert!(system_root.allows_selector(&selector));
+        assert!(system_root.allows_prom_scope(path));
+        let tenant_acme = ReadGrant::new(Grant::parse("acme").unwrap(), Tenant).unwrap();
+        assert!(!tenant_acme.allows_system());
+        assert!(!tenant_acme.allows_root_overflow());
+        assert!(tenant_acme.allows_prom_scope(path));
+        assert!(ReadGrant::new(Grant::root(), Tenant).is_none());
         for (name, reserved) in [
             ("moq", true),
             ("moq.", true),

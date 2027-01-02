@@ -235,7 +235,8 @@ fn expiry(root: &Directory, pins: bool) -> Result<(), Errno> {
 
         let store = open(now)?;
         let mut held = store.take();
-        let scan = metrics_store::RawScan::new(metrics_core::Grant::Root, None, None, Vec::new(), step, step, metrics_store::RawOperator::Increase).map_err(|_| INVALID)?;
+        let access = metrics_core::ReadGrant::new(metrics_core::Grant::Root, metrics_core::PrincipalRole::System).ok_or(INVALID)?;
+        let scan = metrics_store::RawScan::new(access, None, None, Vec::new(), step, step, metrics_store::RawOperator::Increase).map_err(|_| INVALID)?;
         let range = metrics_core::TimeRange::closed(start, start + hour).ok_or(INVALID)?;
         let id = held.engine.store_mut().open_scan(scan, range, tiers, now).map_err(|_| INVALID)?;
         let answer = held.offer(&store, id);
@@ -284,10 +285,11 @@ fn length(bytes: &mut &[u8]) -> Result<usize, Errno> {
 fn test_pins(store: &crate::store::Store, rest: &mut crate::net::Rest, start: u64, end: u64, tiers: metrics_store::CompactConfig) -> Result<(), crate::fault::Fault> {
     use crate::fault::{Fault, disk, query};
     use metrics_store::{RawScan, StoreError};
-    use metrics_core::Grant;
+    use metrics_core::{Grant, PrincipalRole, ReadGrant};
     use metrics_server_core::clock::Reading;
     let invalid = Fault::Store(StoreError::Invalid);
-    let scan = RawScan::new(Grant::Root, None, None, Vec::new(), 1, 1, metrics_store::RawOperator::Raw).map_err(query)?;
+    let access = ReadGrant::new(Grant::Root, PrincipalRole::System).ok_or(invalid)?;
+    let scan = RawScan::new(access, None, None, Vec::new(), 1, 1, metrics_store::RawOperator::Raw).map_err(query)?;
     let (reader, second) = crate::store::test_open(store, &scan, start, end)?;
     let now = end.checked_add(tiers.raw_ms).ok_or(invalid)?;
     store.tick(Reading::new(now, tiers.raw_ms))?;

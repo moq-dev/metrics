@@ -158,7 +158,7 @@ A refused sample that exceeded a cardinality limit contributes `CARDINALITY_SHED
 
 A tenant with only refusals gets one raw block in its own partition. The footer charge for each group or event covers a scope and at least 105 bytes of metadata, bounding the number and total name length of pending entries. They share the usual 32 MiB flush threshold and 64 MiB admission bound. Only an unrestricted root scan sees anonymous root marks alongside named marks. Older blocks retain only the attribution they already had. Live views and tails also consult the ring’s tenant loss table. Sample refusals for lack of bytes stay live-only. The reader still checks root overflow series for a matching name and labels before reporting an exclusion.
 
-A `RawScan` has every series by itself, with its folded labels and its overflow class. Its `Grant` is checked when it is made. Without a selector it is of all scopes and of the overflow of the root, which only the root grant may see.
+A `RawScan` has every series by itself, with its folded labels and its overflow class. Its [`ReadGrant`](../metrics_core/README.md) is checked when it is made. Without a selector it covers every scope allowed by that authority and root overflow, which only a root grant may see; non-`System` unrestricted scans exclude the `.self` partition (series, quality marks, pending flushes and expiry records).
 
 ### What a reader holds
 

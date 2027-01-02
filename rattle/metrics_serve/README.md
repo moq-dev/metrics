@@ -13,7 +13,7 @@ A `TrackRouter` is for one scope, and knows two kinds of names:
 | `<scope>/.metrics/q/<base64url>` | The [canonical query](../metrics_query/README.md) that the name says |
 | `<scope>/.metrics/view/<name>` | The query that the configuration gave that name with `add_preset` |
 
-`resolve_for(path, grant)` takes the grant of the one who subscribes, each time. A path of another scope, a grant that doesn't cover the scope, and a name that nobody gave are all `Unauthorized`, so the answer doesn't tell which it was. A preset is checked like the query that it stands for. Nothing is kept of who asked, so any host with the same configuration has the same tracks.
+`resolve_for(path, access)` takes the validated [`ReadGrant`](../metrics_core/README.md) of the one who subscribes, each time. A path of another scope, a grant or role that doesn't allow the scope (including `.self` for `Tenant` and `Relay`), and a name that nobody gave are all `Unauthorized`, so the answer doesn't tell which it was. A preset is checked like the query that it stands for. Nothing is kept of who asked, so any host with the same configuration has the same tracks.
 
 A subscriber gets the path of a preset from `preset_track(scope, name)`. It refuses whatever `add_preset` or `resolve_for` would, such as a name with a `/`.
 
@@ -49,7 +49,7 @@ What the store says is wrong or missing at the selected scopes stays in the qual
 | --- | --- |
 | No call panics, overflows, indexes out of bounds or has undefined behavior, for any path, frame, time or bytes, and each one ends. | **Proven** by Rattle for the MIR of [the `.rt` sources](src), with `#![never_panics]` and `#![total]` on the whole crate. |
 | Lack of memory never aborts, and only the listed functions can allocate or free. `read_header` isn't one of them. | **Proven**. [Allows.antt](specs/Allows.antt) has `no_more` for everything, and `fallible_allocations` for each function by its name. |
-| A track that was resolved has the grant of its subscriber, and that grant covers the scope of its query, for queries and presets alike. | **Proven** as `granted` and `contained` of [`resolve_for`](src/tracks.rt). |
+| A track that was resolved has the grant of its subscriber, that grant covers the scope of its query, and non-`System` roles never resolve `.self` or its descendants, for queries and presets alike. | **Proven** as `granted`, `contained` and `non_system` of [`resolve_for`](src/tracks.rt). |
 | The track of a preset is its scope, `/.metrics/view/` and its name, and nothing else. | **Proven** as the contract of [`preset_track`](src/tracks.rt). That the name has no `/` and isn't `.` or `..` is **tested**, in Rust and wasm32 against `add_preset` and `resolve_for`. |
 | Every series that a view counts is of a scope under both the grant's prefix and the plan's, whatever frame the store gave. | **Proven**. `Evaluator::admit` and `Tally::add` of `metrics_live` require it of each caller, and [`standing_of` and `is_counted`](src/feed.rt) ensure it. |
 | So is every event that `event_of` lets through. | **Proven** as `granted` and `selected` of [`event_of`](src/feed.rt). That a view takes its events from nowhere else is plain to see in [`feed_events`](src/view.rt), and no theorem says it. |

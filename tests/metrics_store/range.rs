@@ -897,7 +897,7 @@ fn event(ts_ms: u64, scope: &str, run_id: u128, seq: u64) -> Sent {
 fn scan(operator: RawOperator, name: &str, step_ms: u64) -> RawScan {
     let selector = selector(ScopeKind::Recursive, "a");
     RawScan::new(
-        Grant::root(),
+        ReadGrant::new(Grant::root(), PrincipalRole::System).unwrap(),
         Some(selector),
         Some(name.to_owned()),
         Vec::new(),
@@ -1595,7 +1595,7 @@ fn a_refusal_at_the_root_is_only_the_refused_tenants_loss() {
     };
     let root = |driver: &mut StoreDriver| {
         let scan = RawScan::new(
-            Grant::root(),
+            ReadGrant::new(Grant::root(), PrincipalRole::System).unwrap(),
             None,
             Some("load".into()),
             vec![],
@@ -1687,13 +1687,28 @@ fn loss_follows_the_selected_branch_up_to_the_tenant() {
             BTreeMap::from([(String::new(), EXCLUDED)])
         );
         // Selecting a tenant with the root grant is still scoped. Only an unrestricted scan sees everything.
-        for (grant, path, marks, hits) in [
-            (Grant::root(), None, &all, 4),
-            (Grant::root(), Some("b"), &local, 3),
-            (Grant::parse("b").unwrap(), Some("b/busy/x"), &local, 1),
+        for (access, path, marks, hits) in [
+            (
+                ReadGrant::new(Grant::root(), PrincipalRole::System).unwrap(),
+                None,
+                &all,
+                4,
+            ),
+            (
+                ReadGrant::new(Grant::root(), PrincipalRole::System).unwrap(),
+                Some("b"),
+                &local,
+                3,
+            ),
+            (
+                ReadGrant::new(Grant::parse("b").unwrap(), PrincipalRole::Tenant).unwrap(),
+                Some("b/busy/x"),
+                &local,
+                1,
+            ),
         ] {
             let scan = RawScan::new(
-                grant,
+                access,
                 path.map(|s| selector(ScopeKind::Recursive, s)),
                 Some("hits".to_owned()),
                 vec![],
@@ -1909,7 +1924,7 @@ fn what_is_wrong_at_one_scope_says_nothing_of_another() {
             (PredicateOp::Equal("b".into()), false),
         ] {
             let mut narrowed = RawScan::new(
-                Grant::parse("a").unwrap(),
+                ReadGrant::new(Grant::parse("a").unwrap(), PrincipalRole::Tenant).unwrap(),
                 Some(selector(ScopeKind::Recursive, "a")),
                 Some("hits".into()),
                 Vec::new(),
@@ -1932,7 +1947,7 @@ fn what_is_wrong_at_one_scope_says_nothing_of_another() {
             );
         }
         let everything = RawScan::new(
-            Grant::root(),
+            ReadGrant::new(Grant::root(), PrincipalRole::System).unwrap(),
             None,
             Some("hits".to_owned()),
             Vec::new(),
@@ -1960,7 +1975,7 @@ fn what_is_wrong_at_one_scope_says_nothing_of_another() {
     }
     for grant in ["a", "b/c"] {
         let scan = RawScan::new(
-            Grant::parse(grant).unwrap(),
+            ReadGrant::new(Grant::parse(grant).unwrap(), PrincipalRole::Tenant).unwrap(),
             None,
             None,
             Vec::new(),
@@ -1975,7 +1990,7 @@ fn what_is_wrong_at_one_scope_says_nothing_of_another() {
         );
     }
     let other = RawScan::new(
-        Grant::parse("a").unwrap(),
+        ReadGrant::new(Grant::parse("a").unwrap(), PrincipalRole::Tenant).unwrap(),
         Some(selector(ScopeKind::Recursive, "ab")),
         None,
         Vec::new(),
@@ -1984,6 +1999,19 @@ fn what_is_wrong_at_one_scope_says_nothing_of_another() {
         RawOperator::Raw,
     );
     assert_eq!(other.err(), Some(QueryError::Unauthorized));
+    // A relay root scan cannot select `.self` or its descendants explicitly.
+    for path in [".self", ".self/node"] {
+        let denied = RawScan::new(
+            ReadGrant::new(Grant::root(), PrincipalRole::Relay).unwrap(),
+            Some(selector(ScopeKind::Recursive, path)),
+            None,
+            Vec::new(),
+            1,
+            1,
+            RawOperator::Raw,
+        );
+        assert_eq!(denied.err(), Some(QueryError::Unauthorized), "{path}");
+    }
 }
 
 /// A compaction leaves every block alone that somebody still reads, and nobody holds one for longer than that.
@@ -2660,7 +2688,7 @@ fn restarted_gauges(corrected: &str, flush: bool, history: bool) {
             for scope in [Some(selector(ScopeKind::Recursive, corrected)), None] {
                 let all = scope.is_none();
                 let scan = RawScan::new(
-                    Grant::root(),
+                    ReadGrant::new(Grant::root(), PrincipalRole::System).unwrap(),
                     scope,
                     Some("load".into()),
                     vec![],
@@ -2920,7 +2948,7 @@ fn backward_restart_raw_event() {
         0
     );
     let root = RawScan::new(
-        Grant::root(),
+        ReadGrant::new(Grant::root(), PrincipalRole::System).unwrap(),
         None,
         None,
         vec![],
@@ -2933,10 +2961,50 @@ fn backward_restart_raw_event() {
         refusal(driver.scan_raw_series(root, range, config, corrected)),
         QueryError::ResolutionUnavailable
     );
+    // An unrestricted relay scan ignores `.self` expiry gaps even while `System` sees `ResolutionUnavailable`.
+    drop(driver);
+    let self_expired = world.state().expired.remove("a/").unwrap();
+    assert_eq!(partition(Some(".self")).unwrap(), "%2Eself/");
+    world
+        .state()
+        .expired
+        .insert("%2Eself/".to_owned(), self_expired.clone());
+    let mut driver = world.open(small(LOGGED), corrected).unwrap();
+    let sys_scan = RawScan::new(
+        ReadGrant::new(Grant::root(), PrincipalRole::System).unwrap(),
+        None,
+        None,
+        vec![],
+        SECOND,
+        SECOND,
+        RawOperator::Raw,
+    )
+    .unwrap();
+    assert_eq!(
+        refusal(driver.scan_raw_series(sys_scan, range, config, corrected)),
+        QueryError::ResolutionUnavailable
+    );
+    let relay_scan = RawScan::new(
+        ReadGrant::new(Grant::root(), PrincipalRole::Relay).unwrap(),
+        None,
+        None,
+        vec![],
+        SECOND,
+        SECOND,
+        RawOperator::Raw,
+    )
+    .unwrap();
+    let relay_frame = driver
+        .scan_raw_series(relay_scan, range, config, corrected)
+        .unwrap();
+    assert_eq!(relay_frame.quality_count(), 0);
     // The only warning left for a scoped read lives in the root directory, with no blocks.
     drop(driver);
-    let bytes = world.state().expired.remove("a/").unwrap();
-    world.state().expired.insert("%root/".to_owned(), bytes);
+    world.state().expired.remove("%2Eself/").unwrap();
+    world
+        .state()
+        .expired
+        .insert("%root/".to_owned(), self_expired);
     let mut driver = world.open(small(LOGGED), corrected).unwrap();
     let frame = driver
         .query(event_plan("b"), range, config, corrected)
@@ -4103,6 +4171,72 @@ fn interleaved_hours(mode: DurabilityMode) {
     w.check();
     w.reopen();
     w.check();
+}
+
+/// An unrestricted relay scan omits `.self` series and `.self` loss marks in both the ring and flushed blocks.
+#[test]
+fn relay_root_scan_omits_self_series_and_loss_marks() {
+    let mut config = small(LOGGED);
+    config.max_series_per_scope = 2;
+    let world = World::default();
+    let mut driver = world.open(config, NOON).unwrap();
+    let tiers = CompactConfig::new();
+    let range = TimeRange::closed(NOON, NOON + MINUTE).unwrap();
+    let mut frame = Frame::new(1, 1);
+    frame = frame
+        .delta(NOON, "a/web", "hits", 5)
+        .delta(NOON, ".self", "hits", 11)
+        .delta(NOON, ".self", "server.a", 1)
+        .delta(NOON, ".self", "server.b", 2)
+        .delta(NOON, ".self", "server.c", 3)
+        .delta(NOON, ".self/node", "hits", 13);
+    commit(&mut driver, NOON, &system(1), &frame.encode());
+    for source in ["ring", "blocks"] {
+        let sys_scan = RawScan::new(
+            ReadGrant::new(Grant::root(), PrincipalRole::System).unwrap(),
+            None,
+            Some("hits".to_owned()),
+            vec![],
+            SECOND,
+            SECOND,
+            RawOperator::Increase,
+        )
+        .unwrap();
+        let sys = driver
+            .scan_raw_series(sys_scan, range, tiers, NOON)
+            .unwrap();
+        let sys_answer = Answer::of(&sys);
+        assert!(sys_answer.total() >= 16, "{source}: {sys_answer:?}");
+        assert!(
+            sys_answer.quality.contains_key(".self"),
+            "{source}: expected .self loss mark for System, got {:?}",
+            sys_answer.quality
+        );
+
+        let relay_scan = RawScan::new(
+            ReadGrant::new(Grant::root(), PrincipalRole::Relay).unwrap(),
+            None,
+            Some("hits".to_owned()),
+            vec![],
+            SECOND,
+            SECOND,
+            RawOperator::Increase,
+        )
+        .unwrap();
+        let relay = driver
+            .scan_raw_series(relay_scan, range, tiers, NOON)
+            .unwrap();
+        let relay_answer = Answer::of(&relay);
+        assert_eq!(relay_answer.total(), 5, "{source}: relay saw .self data");
+        assert!(
+            relay_answer.quality.is_empty(),
+            "{source}: relay saw .self quality marks: {:?}",
+            relay_answer.quality
+        );
+        if source == "ring" {
+            assert!(driver.flush(NOON).unwrap());
+        }
+    }
 }
 
 #[test]

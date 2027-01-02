@@ -390,7 +390,10 @@ impl MemLog {
             match journal.next(engine, now_ms).unwrap() {
                 Persist::Idle => return,
                 Persist::Compress => {
-                    let stored = self.encoder.compress(engine.page().unwrap(), ZSTD_LEVEL).unwrap();
+                    let stored = self
+                        .encoder
+                        .compress(engine.page().unwrap(), ZSTD_LEVEL)
+                        .unwrap();
                     engine.supply(stored).unwrap();
                     continue;
                 }
@@ -474,7 +477,9 @@ impl MemLog {
                 }
                 Reload::Decompress { raw_len } => {
                     decompresses += 1;
-                    input = Some(metrics_block::decompress(recovery.bytes().unwrap(), raw_len).unwrap());
+                    input = Some(
+                        metrics_block::decompress(recovery.bytes().unwrap(), raw_len).unwrap(),
+                    );
                 }
                 Reload::Truncate { len } => {
                     files
@@ -483,7 +488,11 @@ impl MemLog {
                         .truncate(len as usize);
                 }
                 Reload::Flush => {
-                    let mut tmp = MemLog { files, objects, encoder: metrics_block::ZstdEncoder::new() };
+                    let mut tmp = MemLog {
+                        files,
+                        objects,
+                        encoder: metrics_block::ZstdEncoder::new(),
+                    };
                     tmp.flush(&mut journal, &mut engine, now_ms);
                     files = tmp.files;
                     objects = tmp.objects;
@@ -705,8 +714,10 @@ fn bench_cache() {
     let iters = 100u32;
     let alloc_before = alloc::allocations();
     let mut add_dur = Duration::ZERO;
+    let mut whole = Duration::ZERO;
     for _ in 0..iters {
         let auth = make_plan("t0", "reqs", vec![]);
+        let begun = Instant::now();
         let id = engine
             .open_query(auth, range, compact, NOW + 200 * SECOND)
             .unwrap();
@@ -719,12 +730,20 @@ fn bench_cache() {
             engine.add_cached(id, &mut cache).unwrap();
         }
         add_dur += t0.elapsed();
-        engine.cancel(id);
+        assert!(engine.plan_reads(id).unwrap());
+        while let Some(page) = engine.wants_page(id) {
+            let key = engine.wants_page_of(id).unwrap().to_owned();
+            let raw = metrics_block::decompress(cache.stored(&key, page.at).unwrap(), page.raw_len);
+            engine.supply_page(id, &raw.unwrap()).unwrap();
+        }
+        assert_eq!(engine.take_history(id).unwrap().series_count(), 1000);
+        whole += begun.elapsed();
     }
     let allocs = alloc::allocations() - alloc_before;
     println!(
-        "cache_add us/query={:.1} blocks={} alloc/query={:.1}",
+        "cache_add us/query={:.1} whole_us/query={:.1} blocks={} alloc/query={:.1}",
         add_dur.as_secs_f64() * 1e6 / iters as f64,
+        whole.as_secs_f64() * 1e6 / iters as f64,
         keys.len(),
         allocs as f64 / iters as f64,
     );

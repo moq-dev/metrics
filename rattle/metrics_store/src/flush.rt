@@ -99,6 +99,52 @@ pub(crate) struct Partition<'a> {
     entry: Option<&'a Entry>,
 }
 
+/// Where a block would put each series. An answer keeps that order, and the first kind of a name wins a shared
+/// timestamp, so a query has to find the same one before a flush as after it. The ring has the labels by key already.
+fn series_order(series: &[Series]) -> Result<Option<Vec<usize>>, StoreError> {
+    let mut ranks = Vec::new();
+    ranks.try_reserve_exact(series.len()).map_err(|_| StoreError::Allocation)?;
+    for (at, item) in series.iter().enumerate() {
+        let scope = item.scope.as_ref().map_or("", |scope| scope.as_str());
+        ranks.try_push(((scope, item.class, item.metric.as_str()), (item.labels.as_slice(), item.chunk.kind()), at)).map_err(|_| StoreError::Allocation)?;
+    }
+    places(ranks)
+}
+
+/// The same for events, of which those of one time stay as they were found.
+fn event_order(events: &[Event]) -> Result<Option<Vec<usize>>, StoreError> {
+    let mut ranks = Vec::new();
+    ranks.try_reserve_exact(events.len()).map_err(|_| StoreError::Allocation)?;
+    for (at, item) in events.iter().enumerate() {
+        ranks.try_push(((item.scope.as_str(), item.kind.as_str()), (item.ts_ms, item.emitter, item.run, item.seq), at)).map_err(|_| StoreError::Allocation)?;
+    }
+    places(ranks)
+}
+
+/// The places that the items had, in their new order. Nothing if they were in order.
+fn places<A: Ord + Drop, B: Ord + Drop>(mut ranks: Vec<(A, B, usize)>) -> Result<Option<Vec<usize>>, StoreError> {
+    if ranks.iter().zip(ranks.iter().skip(1)).all(|(one, next)| one <= next) { return Ok(None); }
+    crate::order::sort(&mut ranks)?;
+    let mut order = Vec::new();
+    order.try_reserve_exact(ranks.len()).map_err(|_| StoreError::Allocation)?;
+    for rank in &ranks { order.try_push(rank.2).map_err(|_| StoreError::Allocation)?; }
+    Ok(Some(order))
+}
+
+fn in_order<T: Drop>(items: Vec<T>, order: Option<Vec<usize>>) -> Result<Vec<T>, StoreError> {
+    let Some(order) = order else { return Ok(items); };
+    let mut waiting = Vec::new();
+    waiting.try_reserve_exact(items.len()).map_err(|_| StoreError::Allocation)?;
+    for item in items { waiting.try_push(Some(item)).map_err(|_| StoreError::Allocation)?; }
+    let mut out = Vec::new();
+    out.try_reserve_exact(order.len()).map_err(|_| StoreError::Allocation)?;
+    for at in &order {
+        let item = waiting.get_mut(*at).and_then(|slot| slot.take()).ok_or(StoreError::Invalid)?;
+        out.try_push(item).map_err(|_| StoreError::Allocation)?;
+    }
+    Ok(out)
+}
+
 /// Direct snapshot of one unflushed ring partition for query readers, avoiding BlockBuilder/Index/page churn.
 #[derive(Drop)]
 pub(crate) struct RingPart {
@@ -157,15 +203,20 @@ impl<'a> Sealing<'a> {
     pub(crate) fn snapshot(&self, part: Partition<'_>, ask: Ask<'a>, range: TimeRange) -> Result<Option<RingPart>, StoreError> {
         let Some(parts) = self.collect_parts(part, Some((ask, range)))? else { return Ok(None); };
         let _ = parts.times.range()?;
+        let Parts { times, series, events, marks, bytes, .. } = parts;
+        let order = series_order(&series)?;
+        let series = in_order(series, order)?;
+        let order = event_order(&events)?;
+        let events = in_order(events, order)?;
         let span = CursorSpan { ring_epoch: self.ring.ring_epoch(), min_cursor: self.ring.flushed_cursor().saturating_add(1), max_cursor: self.token.cursor() };
         Ok(Some(RingPart {
-            times: parts.times,
+            times,
             written: self.layout.ordinal,
             span,
-            series: parts.series,
-            events: parts.events,
-            marks: parts.marks,
-            bytes: parts.bytes,
+            series,
+            events,
+            marks,
+            bytes,
         }))
     }
 
@@ -451,6 +502,7 @@ impl<'a> Sealing<'a> {
             bytes = bytes.saturating_add(48).saturating_add(field.key().len() as u64).saturating_add(field.value().len() as u64);
             fields.try_push((copy_text(field.key())?, copy_text(field.value())?)).map_err(|_| StoreError::Allocation)?;
         }
+        if parts.filter.is_some() { crate::order::sort(&mut fields)?; }
         parts.bytes = parts.bytes.saturating_add(bytes);
         parts.events.try_push(Event {
             scope: copy_scope(event.scope())?, kind: copy_text(event.kind())?, ts_ms: event.timestamp_ms(), emitter, run, seq: event.seq(), labels, fields,

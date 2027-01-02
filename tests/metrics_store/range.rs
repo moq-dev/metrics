@@ -7,6 +7,7 @@ use crate::fuzz::{self, Rng};
 use crate::host::{AppendOutcome, DriverError, StoreDriver};
 use crate::world::*;
 use metrics_store::*;
+use metrics_wire as wire;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod pair;
@@ -3892,7 +3893,7 @@ fn old_blocks_and_log() {
         }
         let index = metrics_block::Index::open(bytes, bytes.len() as u64).unwrap();
         for page in index.event_page_count()..index.page_count() {
-            let raw = crate::zstd::decompress(
+            let raw = metrics_block::decompress(
                 index.stored(page, bytes).unwrap(),
                 index.page(page).unwrap().raw_len,
             )
@@ -4321,4 +4322,70 @@ fn reordering_gauges_keeps_settled_increases() {
             }
         }
     }
+}
+
+/// A block sorts its records, and where kinds share a name and a time the first one wins. So an answer
+/// from the ring has to have that order too, whatever order its samples came in.
+#[test]
+fn a_flush_changes_no_order_of_series_or_events() {
+    let world = World::default();
+    let mut driver = world.open(small(LOGGED), START).unwrap();
+    let mut frame = Frame::new(1, 1);
+    for (scope, host) in [("a/y", "2"), ("a/x", "9"), ("a/x", "1"), ("a", "5")] {
+        for name in ["n", "m"] {
+            let labels = [("host", host)];
+            let gauge = wire::SampleValue::Gauge(wire::GaugeValue::Integer(7));
+            frame = frame
+                .sample(
+                    START,
+                    scope,
+                    name,
+                    &labels,
+                    wire::SeriesKind::GaugeInt,
+                    None,
+                    gauge,
+                )
+                .sample(
+                    START,
+                    scope,
+                    name,
+                    &labels,
+                    wire::SeriesKind::DeltaCounterInt { window_ms: 1000 },
+                    None,
+                    integer(3),
+                );
+        }
+    }
+    for (seq, scope, kind) in [
+        (4, "a/y", "z"),
+        (3, "a/x", "k"),
+        (2, "a/x", "b"),
+        (1, "a", "z"),
+    ] {
+        frame = frame.event(seq, START, scope, kind);
+    }
+    commit(&mut driver, START, &system(1), &frame.encode());
+    let range = TimeRange::closed(START, START + SECOND).unwrap();
+    let mut answers = Vec::new();
+    for _ in 0..2 {
+        let series = driver
+            .scan_raw_series(scan(RawOperator::Raw, "m", 1), range, tiers(), START)
+            .unwrap();
+        let happened = plan_of(
+            selector(ScopeKind::Recursive, "a"),
+            events(None, false),
+            Vec::new(),
+            1000,
+        );
+        let happened = driver.query(happened, range, tiers(), START).unwrap();
+        let bare = |frame: &RangeFrame| {
+            let text = written(frame);
+            text.split_once('\n').unwrap().1.to_owned()
+        };
+        answers.push((bare(&series), bare(&happened)));
+        driver.flush(START).unwrap();
+    }
+    assert_eq!(answers[0].0.lines().count(), 8);
+    assert_eq!(answers[0].1.lines().count(), 4);
+    assert_eq!(answers[0], answers[1]);
 }

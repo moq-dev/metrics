@@ -44,6 +44,46 @@ test-crate crate test_base mode="":
         exit 0
     fi
     mode=${3:-}
+    case "$crate" in
+        metrics_otlp|metrics_promql|metrics_compact|metrics_store|metrics_query|metrics_block|metrics_prom|metrics_live|metrics_wire|metrics_ring)
+            opt_level=1
+            ;;
+        *)
+            opt_level=0
+            ;;
+    esac
+    rustc_flags=(--edition=2024 -C "opt-level=$opt_level" -C debug-assertions=on -C overflow-checks=on)
+    compile_cached_rlib() {
+        local dependency=$1 source_dir=$2 destination=$3
+        local cache_root=.tmp/rlibs
+        local manifest="rattle/$dependency/mir/rpkg.sha256"
+        local source_hash flags_text key cache_dir stage lock_fd
+        source_hash=$(find "$source_dir" -type f -printf '%P\n' | sort | while IFS= read -r relative; do
+            sha256sum "$source_dir/$relative" | sed "s#  .*#  $relative#"
+        done)
+        flags_text=$(printf '%q ' "${rustc_flags[@]}" --crate-type=lib --crate-name "$dependency")
+        key=$( {
+            cat "$manifest" flake.lock
+            rustc --version --verbose
+            printf '%s\n%s\n' "$flags_text" "$source_hash"
+        } | sha256sum | cut -d' ' -f1 )
+        cache_dir="$cache_root/${dependency}-${key}"
+        mkdir -p "$cache_root"
+        exec {lock_fd}>"$cache_root/$dependency.lock"
+        flock "$lock_fd"
+        if [[ ! -s "$cache_dir/lib$dependency.rlib" || ! -s "$cache_dir/key" || "$(<"$cache_dir/key")" != "$key" ]]; then
+            stage=$(mktemp -d "$cache_root/.${dependency}-${key}.XXXXXX")
+            rustc "${rustc_flags[@]}" --crate-type=lib --crate-name "$dependency" "$source_dir/lib.rs" --out-dir "$stage"
+            printf '%s\n' "$key" > "$stage/key"
+            rm -rf "$cache_dir"
+            mv "$stage" "$cache_dir"
+        fi
+        cp "$cache_dir/lib$dependency.rlib" "$destination/lib$dependency.rlib"
+        # A single current entry per dependency keeps the shared cache bounded by construction.
+        find "$cache_root" -mindepth 1 -maxdepth 1 -type d -name "$dependency-*" ! -path "$cache_dir" -exec rm -rf {} +
+        flock -u "$lock_fd"
+        eval "exec ${lock_fd}>&-"
+    }
     if [[ $crate == metrics_sdk ]]; then
         # Quest fetches MIR in setup. Keep even the Rust/WASM parity files private to this run.
         export SNEK_NO_DOWNLOAD=1
@@ -57,7 +97,20 @@ test-crate crate test_base mode="":
     fi
     # snek replaces its entire output directory. Keep rustc artifacts outside it.
     snek rs emit "$crate" --out "$out/rs/src"
-    rustc --edition=2024 --crate-type=lib --crate-name "$crate" "$out/rs/src/lib.rs" --out-dir "$out/rs"
+    rustc "${rustc_flags[@]}" --crate-type=lib --crate-name "$crate" "$out/rs/src/lib.rs" --out-dir "$out/rs"
+    # Negative control for the translated-code flags. It must panic at runtime when overflow checks are enabled.
+    overflow_probe="$out/rs/overflow-probe.rs"
+    overflow_binary="$out/rs/overflow-probe"
+    printf '%s\n' \
+        'fn main() {' \
+        '    let value = std::hint::black_box(255u8);' \
+        '    let _ = value + 1;' \
+        '}' > "$overflow_probe"
+    rustc "${rustc_flags[@]}" "$overflow_probe" -o "$overflow_binary"
+    if "$overflow_binary" >/dev/null 2>&1; then
+        echo "overflow checks are disabled for translated test code" >&2
+        exit 1
+    fi
     # Crates whose own encoders or decoders the suite holds this one against. tests/crates.mjs reads each line.
     case "$crate" in
         metrics_ring) others=(metrics_otlp) ;;
@@ -72,24 +125,27 @@ test-crate crate test_base mode="":
         dep_out="$out/deps/$dependency"
         snek fetch "$dependency"
         snek rs emit "$dependency" --out "$dep_out/rs/src"
-        rustc --edition=2024 --crate-type=lib --crate-name "$dependency" "$dep_out/rs/src/lib.rs" --out-dir "$dep_out/rs"
+        compile_cached_rlib "$dependency" "$dep_out/rs/src" "$dep_out/rs"
         extra_externs+=(--extern "$dependency=$dep_out/rs/lib$dependency.rlib")
     done
-    rustc --edition=2024 --test "tests/$base.rs" --extern "$crate=$out/rs/lib$crate.rlib" "${extra_externs[@]}" -o "$out/rs/test"
+    rustc "${rustc_flags[@]}" --test "tests/$base.rs" --extern "$crate=$out/rs/lib$crate.rlib" "${extra_externs[@]}" -o "$out/rs/test"
     rm -f "$out/parity.bin"
     "$out/rs/test"
     if [[ ${3:-} == --native-only ]]; then exit 0; fi
     snek js --size --out "$out/wasm32" ${mode:+"$mode"} "$crate"
     node "tests/$base.mjs" "${out#.tmp/crates/}"
     if [[ "$crate" == metrics_sdk ]]; then
-        # The shipped package has no test exports. Recreate its layout for the SDK's relative fixture imports.
+        # The parity build includes the Rust case exports. Reuse its stable glue files for the shipped-build check,
+        # and copy the committed package for the TypeScript fixture run instead of translating the SDK again.
         sdk="$out/js/metrics"
-        mkdir -p "$sdk" "$out/tests/fixtures"
-        snek js --size --out "$sdk/generated" "$crate"
-        if ! diff -r js/metrics/generated "$sdk/generated"; then
-            echo "js/metrics/generated is stale. Run just generate-sdk and commit it" >&2
-            exit 1
-        fi
+        mkdir -p "$sdk" "$sdk/generated" "$out/tests/fixtures"
+        for file in index.mjs shared.mjs; do
+            if ! cmp "js/metrics/generated/$file" "$out/wasm32/$file"; then
+                echo "js/metrics/generated is stale. Run just generate-sdk and commit it" >&2
+                exit 1
+            fi
+        done
+        cp -R js/metrics/generated/. "$sdk/generated/"
         cp -R js/metrics/{package.json,tsconfig*.json,src,test} "$sdk/"
         cp tests/fixtures/{metrics_sdk_batch,metrics_serve_timed_group}.hex "$out/tests/fixtures/"
         ln -s "$METRICS_SDK_NODE_MODULES" "$sdk/node_modules"

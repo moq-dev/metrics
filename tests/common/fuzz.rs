@@ -1,7 +1,7 @@
 //! Deterministic hostile inputs for every crate suite, and the corpus that wasm32 has to answer like Rust.
 //!
-//! `METRICS_FUZZ_ITERS` sets how many cases each loop runs, for sweeps that are deeper than the gate's. A failure names
-//! its case, and `METRICS_FUZZ_SEED` runs only that one.
+//! `METRICS_FUZZ_SCALE` multiplies each loop's default, while `METRICS_FUZZ_ITERS` sets one loop absolutely for a
+//! focused sweep. A failure names its case, and `METRICS_FUZZ_SEED` runs only that one.
 #![allow(dead_code)]
 
 use crate::alloc::{self, Step, leaks_nothing};
@@ -40,9 +40,18 @@ fn setting(name: &str) -> Option<u64> {
     )
 }
 
-/// How many cases to run, unless `METRICS_FUZZ_ITERS` says otherwise.
+/// How many cases to run, scaling this loop's own default unless an absolute override is set.
 pub fn iterations(default: u64) -> u64 {
-    let count = setting("METRICS_FUZZ_ITERS").unwrap_or(default);
+    let count = match setting("METRICS_FUZZ_ITERS") {
+        Some(count) => count,
+        None => {
+            let scale = setting("METRICS_FUZZ_SCALE").unwrap_or(1);
+            assert!(scale > 0, "METRICS_FUZZ_SCALE has to be above 0");
+            default
+                .checked_mul(scale)
+                .expect("METRICS_FUZZ_SCALE is too large")
+        }
+    };
     assert!(count > 0, "METRICS_FUZZ_ITERS has to be above 0");
     count
 }

@@ -707,9 +707,9 @@ fn records_answers_for_wasm32() {
 
 #[test]
 fn prepared_globs_match_the_scalar_automaton_for_labels_and_descendants() {
-    for n in 0..625 {
+    for n in 0..fuzz::iterations(625) {
         let pattern: String = (0..4)
-            .map(|i| ['*', '?', '/', 'a', '🌍'][(n / 5usize.pow(i)) % 5])
+            .map(|i| ['*', '?', '/', 'a', '🌍'][(n as usize / 5usize.pow(i)) % 5])
             .collect();
         for prefix in [0, 59, 60, 61] {
             let head = "a".repeat(prefix);

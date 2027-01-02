@@ -742,7 +742,7 @@ fn event_places(index: &Index, at: usize, block: &[u8]) -> Vec<(String, u64)> {
 
 #[test]
 fn blocks_give_back_what_went_in() {
-    for seed in 0..400 {
+    for seed in 0..fuzz::iterations(400) {
         let wanted = random(seed);
         let block = build(&wanted, seed);
         assert_eq!(verify(&block.bytes), Ok(block.hash), "seed {seed}");
@@ -834,11 +834,11 @@ const TRAILER: usize = 40;
 #[test]
 fn postings_select_what_a_scan_does() {
     let mut hits = 0;
-    for seed in 0..200 {
+    for seed in 0..fuzz::iterations(200) {
         let block = build(&random(seed), seed);
         let index = Index::open(&block.bytes, block.bytes.len() as u64).unwrap();
         let rng = &mut Rng::new(seed + 1000);
-        for _ in 0..50 {
+        for _ in 0..fuzz::iterations(50) {
             let scope = rng
                 .one_in(2)
                 .then(|| (*rng.pick(&SELECTORS), *rng.pick(&PREFIXES)));
@@ -909,14 +909,14 @@ fn postings_select_what_a_scan_does() {
 #[test]
 fn event_pages_are_picked_by_scope_and_time() {
     let (mut picked, mut skipped) = (0, 0);
-    for seed in 0..200 {
+    for seed in 0..fuzz::iterations(200) {
         let block = build(&random(seed), seed);
         let index = Index::open(&block.bytes, block.bytes.len() as u64).unwrap();
         let pages: Vec<_> = (0..index.event_page_count())
             .map(|at| event_places(&index, at, &block.bytes))
             .collect();
         let rng = &mut Rng::new(seed + 2000);
-        for _ in 0..50 {
+        for _ in 0..fuzz::iterations(50) {
             let scope = rng
                 .one_in(2)
                 .then(|| (*rng.pick(&SELECTORS), *rng.pick(&PREFIXES)));
@@ -2374,7 +2374,7 @@ fn a_page_has_the_bytes_that_the_readme_says() {
 fn scaled_floats_come_back_bit_for_bit() {
     let rng = &mut Rng::new(5);
     let mut scaled = 0;
-    for _ in 0..20_000 {
+    for _ in 0..fuzz::iterations(20_000) {
         let decimals = rng.below(12) as i32;
         let values: Vec<f64> = (0..4)
             .map(|_| {

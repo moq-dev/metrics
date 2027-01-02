@@ -71,7 +71,13 @@ impl Layout {
 pub(crate) struct Stream<'a> { pub(crate) id: BlockHash, pub(crate) kind: StreamKind, pub(crate) scope: &'a Scope, pub(crate) name: &'a str, pub(crate) labels: Stamped<'a> }
 
 #[derive(Drop)]
-pub(crate) struct StagedSeries { scope: Scope, metric: String, labels: Vec<Label>, samples: Samples, latest: Option<Anchor> }
+enum Row {
+    Sample(u64, Option<u64>, u64, RawSample),
+    End(u64),
+}
+
+#[derive(Drop)]
+pub(crate) struct StagedSeries { scope: Scope, metric: String, labels: Vec<Label>, kind: SeriesKind, rows: Vec<Row>, latest: Option<Anchor> }
 
 impl StagedSeries {
     /// Keeps the later total of two.
@@ -98,7 +104,14 @@ impl StagedTenant {
         let mut builder = BlockBuilder::new(meta, layout.page_items);
         for (_, (scope, quality)) in marks.into_items() { builder.push_quality(Some(scope), quality).map_err(of_block)?; }
         for (_, staged) in series.into_items() {
-            let StagedSeries { scope, metric, labels, samples, latest } = staged;
+            let StagedSeries { scope, metric, labels, kind, rows, latest } = staged;
+            let mut samples = Samples::new(kind);
+            for row in rows {
+                match row {
+                    Row::Sample(ts, start, resets, sample) => samples.push(ts, start, resets, sample).map_err(of_compact)?,
+                    Row::End(ts) => samples.end(ts).map_err(of_compact)?,
+                }
+            }
             let latest: Option<Latest> = match latest { Some(latest) => Some(latest.latest()?), None => None };
             let (chunk, is_exact) = samples.chunk(latest).map_err(of_compact)?;
             if !is_exact { builder.push_quality(Some(copy_scope(&scope)?), DataQuality::LATE_OR_LAGGED).map_err(of_block)?; }
@@ -147,7 +160,7 @@ impl Staged {
         if !tenant.series.has(stream.id) {
             let fresh = StagedSeries {
                 scope: copy_scope(stream.scope)?, metric: copy_text(stream.name)?, labels: block_labels(stream.labels)?,
-                samples: Samples::new(block_kind(stream.kind)), latest: None,
+                kind: block_kind(stream.kind), rows: Vec::new(), latest: None,
             };
             tenant.series.insert(stream.id, fresh)?;
         }
@@ -157,11 +170,11 @@ impl Staged {
     /// Adds a sample. One that no block can hold is left out, and marked.
     pub(crate) fn push(&mut self, stream: &Stream<'_>, batch: BlockHash, ts_ms: u64, start_ms: Option<u64>, resets: u64, sample: RawSample) -> Result<(), StoreError> {
         if !is_storable(&sample) { return self.mark(stream.scope.as_str(), batch, ts_ms, DataQuality::LATE_OR_LAGGED); }
-        self.series(stream, batch, ts_ms)?.samples.push(ts_ms, start_ms, resets, sample).map_err(of_compact)
+        self.series(stream, batch, ts_ms)?.rows.try_push(Row::Sample(ts_ms, start_ms, resets, sample)).map_err(|_| StoreError::Allocation)
     }
 
     pub(crate) fn end(&mut self, stream: &Stream<'_>, batch: BlockHash, ts_ms: u64) -> Result<(), StoreError> {
-        self.series(stream, batch, ts_ms)?.samples.end(ts_ms).map_err(of_compact)
+        self.series(stream, batch, ts_ms)?.rows.try_push(Row::End(ts_ms)).map_err(|_| StoreError::Allocation)
     }
 
     pub(crate) fn note_latest(&mut self, stream: &Stream<'_>, latest: Anchor) -> Result<(), StoreError> {
@@ -171,9 +184,9 @@ impl Staged {
     }
 
     /// Adds an event, unless the very same is here.
-    pub(crate) fn event(&mut self, batch: BlockHash, id: BlockHash, event: Event) -> Result<(), StoreError> {
+    pub(crate) fn event(&mut self, previous: &Staged, batch: BlockHash, id: BlockHash, event: Event) -> Result<(), StoreError> {
         let tenant = self.tenant(event.scope.as_str(), batch)?;
-        if tenant.events.has(id) { return Ok(()); }
+        if previous.tenants.get(name_id(tenant_of(event.scope.as_str()))?).map_or(false, |old| old.events.has(id)) || tenant.events.has(id) { return Ok(()); }
         tenant.times.add(event.ts_ms);
         tenant.events.insert(id, event)
     }
@@ -185,6 +198,28 @@ impl Staged {
         let id = name_id(scope)?;
         if let Some(known) = tenant.marks.get_mut(id) { known.1 = known.1.union(quality); return Ok(()); }
         tenant.marks.insert(id, (Scope::from_string(copy_text(scope)?).ok_or(StoreError::Invalid)?, quality))
+    }
+
+    /// Install one envelope's resolved history in arrival order. No further classification
+    /// or cumulative arithmetic occurs here. Only allocation can interrupt this step.
+    pub(crate) fn append(&mut self, incoming: Staged) -> Result<(), StoreError> {
+        self.bytes = self.bytes.saturating_add(incoming.bytes);
+        for (id, fresh) in incoming.tenants.into_items() {
+            let Some(tenant) = self.tenants.get_mut(id) else { self.tenants.insert(id, fresh)?; continue; };
+            if fresh.times.has_any() { tenant.times.add(fresh.times.first_ms); tenant.times.add(fresh.times.last_ms); }
+            for import in fresh.imports { tenant.imports.try_push(import).map_err(|_| StoreError::Allocation)?; }
+            for (key, mark) in fresh.marks.into_items() {
+                if let Some(old) = tenant.marks.get_mut(key) { old.1 = old.1.union(mark.1); }
+                else { tenant.marks.insert(key, mark)?; }
+            }
+            for (key, event) in fresh.events.into_items() { tenant.events.insert(key, event)?; }
+            for (key, series) in fresh.series.into_items() {
+                let Some(old) = tenant.series.get_mut(key) else { tenant.series.insert(key, series)?; continue; };
+                if let Some(latest) = series.latest { old.note_latest(latest); }
+                for row in series.rows { old.rows.try_push(row).map_err(|_| StoreError::Allocation)?; }
+            }
+        }
+        Ok(())
     }
 
     /// Takes everything out as one block for each tenant, whose pages are yet to be compressed.

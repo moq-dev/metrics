@@ -381,13 +381,7 @@ fn active_emitters_are_never_forgotten() {
     assert_eq!(ingest(&mut f, NOW, 3), full);
     assert_eq!(ingest(&mut f, NOW, 1), IngestOutcome::Duplicate);
     assert_eq!(f.ring.stats().backpressure_batches, 1);
-    let source = root(3, Labels::empty());
-    let batch = f.batch();
-    assert_eq!(
-        f.ring.can_admit(clock(NOW + 1000), &source, &batch),
-        Err(full)
-    );
-    assert_eq!(f.ring.can_admit(clock(NOW + 1001), &source, &batch), Ok(()));
+    assert_eq!(ingest(&mut f, NOW + 1000, 3), full);
     assert!(is_committed(ingest(&mut f, NOW + 1001, 3)));
 }
 
@@ -2128,7 +2122,6 @@ fn one_sample_out_of_the_grant_refuses_the_whole_batch() {
         // A jump of the clock is no way to learn whether a batch would be allowed.
         for now in [NOW, u64::MAX] {
             let refused = IngestOutcome::Unauthorized;
-            assert_eq!(f.ring.can_admit(clock(now), &tenant, &batch), Err(refused));
             assert_eq!(f.ring.ingest(clock(now), &tenant, &batch), refused);
         }
         assert_eq!(
@@ -2200,7 +2193,6 @@ fn a_jump_of_the_clock_changes_nothing_until_it_is_confirmed() {
         current_ms: NOW,
         received_ms: far,
     };
-    assert_eq!(f.ring.can_admit(clock(far), &f.source, &batch), Err(jump));
     assert_eq!(f.ingest(far, &batch), jump);
     let refused = f.ring.sweep(clock(far));
     assert!(
@@ -2820,7 +2812,6 @@ fn a_batch_without_bytes_can_come_again_when_there_are_some() {
     }
     let before = (dump(&f.ring), f.ring.memory_bytes(), f.ring.stats());
     let full = IngestOutcome::Backpressure(BackpressureReason::MemoryBudget);
-    assert_eq!(f.ring.can_admit(clock(NOW), &f.source, &batch), Err(full));
     for refusals in 1..4 {
         assert_eq!(f.ingest(NOW, &batch), full);
         // The first sample had room, but it went back with the others.
@@ -2837,8 +2828,6 @@ fn a_batch_without_bytes_can_come_again_when_there_are_some() {
     let later = NOW + 900_001;
     f.ring.advance_clock(clock(later));
     f.ring.sweep(clock(later)).unwrap();
-    let admitted = f.ring.can_admit(clock(later), &f.source, &batch);
-    assert_eq!(admitted, Ok(()));
     assert_eq!(committed(f.ingest(later, &batch)).stored, 4);
     assert_eq!(f.below("a", "n"), Some(7));
 }
@@ -3009,7 +2998,6 @@ fn admission_ignores_delta_histograms_that_ingest_will_drop() {
                 )
                 .unwrap();
         }
-        assert_eq!(f.ring.can_admit(clock(NOW), &f.source, &batch), Ok(()));
         let summary = committed(f.ingest(NOW, &batch));
         assert_eq!(
             (summary.dropped_bytes, summary.dropped_future),
@@ -3283,4 +3271,40 @@ fn mutated_frames_never_break_the_ring() {
         parity.add("script", &script, &ring_cases(&script).to_string());
     }
     parity.write();
+}
+
+#[test]
+fn rebasing_credits_one_snapshot_and_a_real_refusal_remembers_the_time() {
+    let scope = Scope::parse("a").unwrap();
+    let first = histogram(2, 0, 7., &[(0, 7)]);
+    let second = histogram(2, 0, 9., &[(0, 9)]);
+    let seed = |f: &mut Fixture, ts, value: &ExpHistogram| {
+        seed_histogram_baseline(&mut f.ring, &scope, "h", &labels(&[]), Some(1), ts, value)
+    };
+    let mut roomy = Fixture::new(tight(32_000, 2));
+    let empty = roomy.ring.memory_bytes();
+    assert_eq!(seed(&mut roomy, NOW - 2, &first), Ok(true));
+    let one = roomy.ring.memory_bytes() - empty;
+    let mut f = Fixture::new(tight(one, 2));
+    assert_eq!(seed(&mut f, NOW - 2, &first), Ok(true));
+    assert_eq!(f.ring.memory_bytes(), empty + one);
+    assert_eq!(seed(&mut f, NOW - 1, &second), Ok(true));
+    assert_eq!(seed(&mut f, NOW - 1, &first), Ok(false));
+    assert_eq!(f.ring.memory_bytes(), empty + one);
+    let wider = histogram(2, 0, 10., &[(0, 3), (2, 3), (4, 4)]);
+    assert_eq!(seed(&mut f, NOW, &wider), Err(RingError::Limit));
+    assert_eq!(f.ring.memory_bytes(), empty + one);
+    // Free the one slot. An unrelated lifetime that predates the failed
+    // snapshot must start at a baseline even though it has no tombstone.
+    f.now += 10_000_000;
+    f.ring.advance_clock(clock(f.now));
+    f.ring.sweep(clock(f.now)).unwrap();
+    assert_eq!(
+        f.send(f.now, "a", "n", &[], since(NOW), integer(99)).stored,
+        1
+    );
+    assert_eq!(
+        f.counted(f.only("a", false, "n")),
+        [(PointKind::Baseline, 0)]
+    );
 }

@@ -18,6 +18,14 @@ There is no default. `StoreConfig::new` takes a `DurabilityMode`:
 - `Refused`: nothing of it was written. All checks of its grant, role, repeats, clock and room come before the first byte.
 - `Ambiguous`: a write failed, and the record may come back with the log. The sender may only send the very same batch again. Before the log goes on, the driver cuts the record off.
 
+## Appending an envelope
+
+A host can call `admit` before an optional flush to reject unauthorized or repeated input early. Only `prepare` determines whether the envelope fits. It applies each fresh frame once, journals the live changes and cumulative coverage, then encodes the existing v1 record. A refusal undoes the whole envelope. The initial sweep may still remove expired data and advance the collector clock. A flushed, ended series may give up its slot. When a Delta histogram displaces unflushed buckets, those bytes still count toward the store budget. A flushed point releases its bytes and a folded point pays only for the merged buckets.
+
+In logged mode the host calls `Journal::append`, writes the prepared record and acknowledges the synced length with `appended`. On any error it calls `abort_append`. Only the journal decides whether repair is needed. After acknowledgement, or immediately in memory-only mode, the host calls `commit_append` to publish live deltas, history rows, deduplication and the footer charge. The reader queue drains once per fresh frame with that frame’s marks. Commit makes no placement decisions. The coverage undo buffer keeps its capacity for the next append. If publishing runs out of memory the engine halts. Readers cannot take a new cut or poll a subscription during a pending write.
+
+Replay still uses the original frames. A checkpoint does not capture every live placement decision, so under pressure a restart can produce a different result. The journal alone does not keep every unflushed point in the window.
+
 ## The directory
 
 | File | What it has |

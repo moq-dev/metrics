@@ -572,6 +572,14 @@ fn a_flush_splits_at_an_envelope_boundary_before_the_footer_can_overflow() {
     let mut config = small(LOGGED);
     config.max_ring_bytes = 128 << 20;
     config.max_points_per_series = 4096;
+    // Cancelling the host write must return the entire footer reservation.
+    let mut engine = Engine::new(config, 1, 2, NOW).unwrap();
+    let mut envelope = Envelope::new(&source).unwrap();
+    envelope.push_frame(&frames[0]).unwrap();
+    engine.prepare(NOW, &envelope).unwrap();
+    engine.abort_append();
+    engine.apply(NOW, &envelope).unwrap();
+    assert!(!engine.needs_flush(NOW));
     let mut driver = world.open(config, NOW).unwrap();
     assert_eq!(
         driver.append_all(NOW, &source, &[&frames[0], &frames[1]], None),

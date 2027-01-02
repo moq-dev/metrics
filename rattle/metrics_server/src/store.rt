@@ -494,24 +494,24 @@ impl Held {
         if self.engine.is_open() && !self.is_steady() { return Err(Refusal::ClockJump); }
         // A record that nobody knows the end of has to be gone before the log goes on.
         if let Err(fault) = self.mend() { self.error = Some(fault); return Err(Refusal::Backpressure); }
-        // What is refused for good doesn't wait for a flush, and doesn't cause one either.
-        match self.engine.admit(envelope) { Ok(()) | Err(Refusal::Backpressure) => {} Err(refusal) => return Err(refusal) }
         if self.engine.needs_flush() {
+            // What is refused for good doesn't wait for a flush, and doesn't cause one either.
+            match self.engine.admit(envelope) { Ok(()) | Err(Refusal::Backpressure) => {} Err(refusal) => return Err(refusal) }
             if let Err(fault) = self.flush(store_of) {
                 self.error = Some(fault);
                 return Err(if self.engine.store().is_halted() { Refusal::Halted } else { Refusal::Backpressure });
             }
         }
-        self.engine.admit(envelope)?;
+        let record = self.engine.prepare(envelope)?;
         if self.engine.store().has_log() {
-            let record = self.engine.record(envelope)?;
             if let Err(fault) = self.write(record.as_slice()) {
+                self.engine.abort_append();
                 self.error = Some(fault);
                 // Part of it may come back with the log, so the sender has to send the very same batches again.
                 return Err(Refusal::Backpressure);
             }
         }
-        self.engine.apply(envelope, samples)
+        self.engine.commit_append(samples)
     }
 
     #[partial]

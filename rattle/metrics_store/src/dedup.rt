@@ -129,6 +129,15 @@ impl RunWatermark {
 }
 
 impl EmitterWatermark {
+    pub(crate) fn next(before: Option<EmitterWatermark>, emitter_id: u64, run_id: u128, batch_id: u64, seen_ms: u64) -> Result<EmitterWatermark, StoreError> {
+        let mut emitter = match before {
+            Some(known) => known,
+            None => EmitterWatermark { emitter_id, seen_ms, current: RunWatermark::new(run_id, batch_id)?, previous: None },
+        };
+        emitter.commit(run_id, batch_id, seen_ms)?;
+        Ok(emitter)
+    }
+
     fn commit(&mut self, run_id: u128, batch_id: u64, seen_ms: u64) -> Result<(), StoreError> {
         if self.current.run_id != run_id {
             if let Some(previous) = &mut self.previous {
@@ -173,16 +182,12 @@ impl DedupCheckpoint {
 
     /// Prepare both inserts before forgetting either victim. A promoted emitter brings both runs along.
     pub fn commit(&mut self, emitter_id: u64, run_id: u128, batch_id: u64, seen_ms: u64) -> Result<(), StoreError> {
-        let key = emitter_id as u128;
-        if let Some((_, mut emitter)) = self.emitters.get(key) {
-            emitter.commit(run_id, batch_id, seen_ms)?;
-            return self.emitters.update(key, seen_ms, emitter);
-        }
-        let mut emitter = match self.evicted.get(key) {
-            Some((_, known)) => known,
-            None => EmitterWatermark { emitter_id, seen_ms, current: RunWatermark::new(run_id, batch_id)?, previous: None },
-        };
-        emitter.commit(run_id, batch_id, seen_ms)?;
+        self.install(EmitterWatermark::next(self.emitter(emitter_id), emitter_id, run_id, batch_id, seen_ms)?)
+    }
+
+    pub(crate) fn install(&mut self, emitter: EmitterWatermark) -> Result<(), StoreError> {
+        let (key, seen_ms) = (emitter.emitter_id as u128, emitter.seen_ms);
+        if self.emitters.get(key).is_some() { return self.emitters.update(key, seen_ms, emitter); }
         let victim = if self.emitters.len() >= self.max_emitters { self.emitters.oldest() } else { None };
         self.emitters.insert(key, seen_ms, emitter)?;
         if let Some((age, old)) = victim {

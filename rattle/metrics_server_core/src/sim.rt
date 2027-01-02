@@ -46,15 +46,23 @@ impl Server {
     }
 
     fn take(&mut self, envelope: &Envelope, samples: u64) -> Result<(), Refusal> {
-        match self.engine.admit(envelope) { Ok(()) | Err(Refusal::Backpressure) => {} Err(error) => return Err(error) }
-        if self.engine.needs_flush() { self.flush()?; }
-        self.engine.admit(envelope)?;
-        if self.engine.store().has_log() {
-            let record = self.engine.record(envelope)?;
-            self.journal.append(self.engine.store()).map_err(refusal)?;
-            self.journal.appended(record.len() as u64).map_err(refusal)?;
+        if self.engine.needs_flush() {
+            match self.engine.admit(envelope) { Ok(()) | Err(Refusal::Backpressure) => {} Err(refusal) => return Err(refusal) }
+            self.flush()?;
         }
-        self.engine.apply(envelope, samples)
+        let record = self.engine.prepare(envelope)?;
+        if self.engine.store().has_log() {
+            // The simulated write always succeeds, but reserving its segment may fail.
+            if let Err(error) = self.journal.append(self.engine.store()) {
+                self.engine.abort_append();
+                return Err(refusal(error));
+            }
+            if let Err(error) = self.journal.appended(record.len() as u64) {
+                self.engine.abort_append();
+                return Err(refusal(error));
+            }
+        }
+        self.engine.commit_append(samples)
     }
 
     /// Takes what the server says of itself.

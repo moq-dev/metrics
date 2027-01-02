@@ -71,13 +71,13 @@ struct Work<'a> {
 }
 
 /// Stages all history of a batch, and moves on what is counted.
-pub(crate) fn stage(ring: &HotRing, coverage: &mut Coverage, staged: &mut Staged, import: Import<'_>) -> Result<(), StoreError> {
+pub(crate) fn stage(ring: &HotRing, coverage: &mut Coverage, previous: &Staged, staged: &mut Staged, import: Import<'_>) -> Result<(), StoreError> {
     let batch = import_digest(import.source.emitter_id(), import.batch.run_id(), import.batch.batch_id())?;
     let mut works: Table<Work<'_>> = Table::new();
     let mut incoming = Vec::new();
     for group in import.batch.groups() {
         if !import.has_history(group) { continue; }
-        let Some(kind) = StreamKind::from_series_kind(group.kind()) else { stage_ends(ring, staged, import, batch, group)?; continue; };
+        let Some(kind) = StreamKind::from_series_kind(group.kind()) else { stage_ends(ring, previous, staged, import, batch, group)?; continue; };
         let stream = import.stream(group, kind)?;
         if kind.is_cumulative() && !works.has(stream.id) {
             if let Some(key) = ring.find_series(stream.scope, stream.name, stream.labels, kind) {
@@ -96,7 +96,7 @@ pub(crate) fn stage(ring: &HotRing, coverage: &mut Coverage, staged: &mut Staged
         }
     }
     stage_increases(coverage, staged, batch, &works, incoming)?;
-    stage_events(staged, import, batch)
+    stage_events(previous, staged, import, batch)
 }
 
 /// Samples that count for themselves.
@@ -112,10 +112,10 @@ fn stage_sample(staged: &mut Staged, stream: &Stream<'_>, batch: BlockHash, poin
 }
 
 /// An end that names no kind is one of each stream that is known by the rest of its names.
-fn stage_ends(ring: &HotRing, staged: &mut Staged, import: Import<'_>, batch: BlockHash, group: &SeriesGroup) -> Result<(), StoreError> {
+fn stage_ends(ring: &HotRing, previous: &Staged, staged: &mut Staged, import: Import<'_>, batch: BlockHash, group: &SeriesGroup) -> Result<(), StoreError> {
     for kind in KINDS {
         let stream = import.stream(group, kind)?;
-        if ring.find_series(stream.scope, stream.name, stream.labels, kind).is_none() && !staged.has(&stream)? { continue; }
+        if ring.find_series(stream.scope, stream.name, stream.labels, kind).is_none() && !staged.has(&stream)? && !previous.has(&stream)? { continue; }
         for at in 0..group.points().len() {
             let Some(point) = group.points().get(at) else { break; };
             let is_end = matches!(point.value(), SamplePointValue::EndOfSeries);
@@ -188,7 +188,7 @@ fn stage_series(coverage: &mut Coverage, staged: &mut Staged, batch: BlockHash, 
     coverage.cover(stream.id, first, last)
 }
 
-fn stage_events(staged: &mut Staged, import: Import<'_>, batch: BlockHash) -> Result<(), StoreError> {
+fn stage_events(previous: &Staged, staged: &mut Staged, import: Import<'_>, batch: BlockHash) -> Result<(), StoreError> {
     let emitter = import.source.emitter_id();
     let run = import.batch.run_id();
     for event in import.batch.events() {
@@ -200,7 +200,7 @@ fn stage_events(staged: &mut Staged, import: Import<'_>, batch: BlockHash) -> Re
         put_u64(&mut text, event.seq())?;
         let mut fields = Vec::new();
         for field in event.fields() { fields.try_push((copy_text(field.key())?, copy_text(field.value())?)).map_err(|_| StoreError::Allocation)?; }
-        staged.event(batch, BlockHash::of(&text).map_err(of_block)?, Event {
+        staged.event(previous, batch, BlockHash::of(&text).map_err(of_block)?, Event {
             scope: copy_scope(event.scope())?, kind: copy_text(event.kind())?, ts_ms: event.timestamp_ms(), emitter, run, seq: event.seq(),
             labels: block_labels(import.source.stamp(event.labels()))?, fields,
         })?;

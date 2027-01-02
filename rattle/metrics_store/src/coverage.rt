@@ -8,7 +8,7 @@ use crate::codec::{Fields, of_block, put_hash, put_len, put_u64};
 use crate::error::StoreError;
 use crate::historical::SnapshotValue;
 use crate::order::sort;
-use crate::table::Table;
+use metrics_live::order::Order;
 
 /// A time up to which, or from which, a stream is counted, and its total then.
 #[derive(Drop)]
@@ -35,24 +35,78 @@ impl Span {
     fn bytes(&self) -> u64 { 512u64.saturating_add(self.first.bytes()).saturating_add(self.last.bytes()) }
 }
 
+/// Unlike the append-only tables, this index can remove a new stream without
+/// allocating or leaving a hash behind for every refused stream.
+#[derive(Drop)]
+struct Spans { index: Order<BlockHash, usize>, items: Vec<(BlockHash, Span)> }
+
+impl Spans {
+    fn new(seed: u64) -> Spans { Spans { index: Order::new(seed), items: Vec::new() } }
+
+    fn insert(&mut self, id: BlockHash, span: Span) -> Result<(), StoreError> {
+        self.items.try_reserve(1).map_err(|_| StoreError::Allocation)?;
+        if !self.index.insert(id, self.items.len()) { return Err(StoreError::Allocation); }
+        self.items.try_push((id, span)).map_err(|_| StoreError::Allocation)
+    }
+}
+
+#[derive(Drop)]
+enum Undo {
+    Inserted,
+    Changed(usize, Option<Anchor>, Option<Anchor>),
+    Rebuilt(Spans),
+}
+
 /// The spans of the streams that were seen last. The bound is in bytes, since histograms differ.
 #[derive(Drop)]
-pub(crate) struct Coverage { spans: Table<Span>, bytes: u64, max_bytes: u64, forgotten_ms: u64 }
+pub(crate) struct Coverage {
+    spans: Spans, bytes: u64, max_bytes: u64, forgotten_ms: u64, seed: u64,
+    before: Option<(u64, u64)>, undo: Vec<Undo>,
+}
 
 impl Coverage {
-    pub(crate) fn new(max_bytes: u64) -> Coverage { Coverage { spans: Table::new(), bytes: 0, max_bytes, forgotten_ms: 0 } }
+    pub(crate) fn new(max_bytes: u64, seed: u64) -> Coverage {
+        Coverage { spans: Spans::new(seed), bytes: 0, max_bytes, forgotten_ms: 0, seed, before: None, undo: Vec::new() }
+    }
 
-    pub(crate) fn get(&self, series: BlockHash) -> Option<&Span> { self.spans.get(series) }
+    pub(crate) fn begin(&mut self) { self.before = Some((self.bytes, self.forgotten_ms)); }
+    pub(crate) fn commit(&mut self) { self.before = None; self.undo.truncate(0); }
+
+    pub(crate) fn abort(&mut self) {
+        let Some((bytes, forgotten)) = self.before.take() else { return; };
+        for _ in 0..self.undo.len() {
+            match self.undo.pop() {
+                Some(Undo::Inserted) => if let Some((id, _)) = self.spans.items.pop() { self.spans.index.remove(&id); },
+                Some(Undo::Changed(at, first, last)) => if let Some((_, span)) = self.spans.items.get_mut(at) {
+                    if let Some(first) = first { span.first = first; }
+                    if let Some(last) = last { span.last = last; }
+                }
+                Some(Undo::Rebuilt(spans)) => self.spans = spans,
+                None => break,
+            }
+        }
+        self.bytes = bytes;
+        self.forgotten_ms = forgotten;
+    }
+
+    fn reserve(&mut self) -> Result<(), StoreError> {
+        if self.before.is_some() { self.undo.try_reserve(1).map_err(|_| StoreError::Allocation)?; }
+        Ok(())
+    }
+
+    pub(crate) fn get(&self, series: BlockHash) -> Option<&Span> { Some(&self.spans.items.get(*self.spans.index.get(&series)?)?.1) }
 
     /// A stream that isn't here may have been counted up to this time.
     pub(crate) fn forgotten_ms(&self) -> u64 { self.forgotten_ms }
 
-    pub(crate) fn len(&self) -> usize { self.spans.len() }
+    pub(crate) fn len(&self) -> usize { self.spans.items.len() }
 
     /// Adds a stream that isn't here yet.
     fn put(&mut self, series: BlockHash, span: Span) -> Result<(), StoreError> {
         let bytes = span.bytes();
+        self.reserve()?;
         self.spans.insert(series, span)?;
+        if self.before.is_some() { let _ = self.undo.try_push(Undo::Inserted); }
         self.bytes = self.bytes.saturating_add(bytes);
         if self.bytes > self.max_bytes { self.forget_oldest()?; }
         Ok(())
@@ -60,10 +114,20 @@ impl Coverage {
 
     /// Widens what is counted of a stream. Neither end ever moves inward.
     pub(crate) fn cover(&mut self, series: BlockHash, first: Anchor, last: Anchor) -> Result<(), StoreError> {
-        let Some(known) = self.spans.get_mut(series) else { return self.put(series, Span { first, last }); };
+        let Some(&at) = self.spans.index.get(&series) else { return self.put(series, Span { first, last }); };
+        self.extend(at, Some(first), last)
+    }
+
+    fn extend(&mut self, at: usize, first: Option<Anchor>, last: Anchor) -> Result<(), StoreError> {
+        self.reserve()?;
+        let (_, known) = self.spans.items.get_mut(at).ok_or(StoreError::Invalid)?;
         let before = known.bytes();
-        if first.ts_ms < known.first.ts_ms { known.first = first; }
-        if last.ts_ms > known.last.ts_ms { known.last = last; }
+        let old_first = match first {
+            Some(value) if value.ts_ms < known.first.ts_ms => Some(std::mem::replace(&mut known.first, value)),
+            _ => None,
+        };
+        let old_last = if last.ts_ms > known.last.ts_ms { Some(std::mem::replace(&mut known.last, last)) } else { None };
+        if self.before.is_some() { let _ = self.undo.try_push(Undo::Changed(at, old_first, old_last)); }
         self.bytes = self.bytes.saturating_sub(before).saturating_add(known.bytes());
         if self.bytes > self.max_bytes { self.forget_oldest()?; }
         Ok(())
@@ -71,36 +135,42 @@ impl Coverage {
 
     /// Moves the last of a stream on to what the ring has. A stream that was let go may be counted all along since.
     pub(crate) fn advance(&mut self, series: BlockHash, last: Anchor) -> Result<(), StoreError> {
+        if let Some(&at) = self.spans.index.get(&series) { return self.extend(at, None, last); }
         let mut first = last.copy()?;
         first.ts_ms = first.ts_ms.min(self.forgotten_ms);
-        if self.spans.has(series) { first.ts_ms = u64::MAX; }
-        self.cover(series, first, last)
+        self.put(series, Span { first, last })
     }
 
     /// Lets the quarter go that was seen the longest ago, so that this is rare. What they had counted can't be told any
     /// more, and neither can what came before the latest of them. Without memory it is unfit for use.
     fn forget_oldest(&mut self) -> Result<(), StoreError> {
         let mut times = Vec::new();
-        times.try_reserve_exact(self.spans.len()).map_err(|_| StoreError::Allocation)?;
-        for (_, span) in self.spans.items() { times.try_push(span.last.ts_ms).map_err(|_| StoreError::Allocation)?; }
+        times.try_reserve_exact(self.spans.items.len()).map_err(|_| StoreError::Allocation)?;
+        for (_, span) in &self.spans.items { times.try_push(span.last.ts_ms).map_err(|_| StoreError::Allocation)?; }
         sort(&mut times)?;
         let Some(until) = times.get(times.len() / 4) else { return Ok(()); };
         let until = *until;
-        let spans = std::mem::replace(&mut self.spans, Table::new());
-        self.bytes = 0;
-        for (series, span) in spans.into_items() {
+        // Build beside the old table. Even an allocation failure halfway through
+        // compaction must leave the old eviction order and every anchor available.
+        self.reserve()?;
+        let mut kept = Spans::new(self.seed);
+        let mut bytes = 0u64;
+        for (series, span) in &self.spans.items {
             if span.last.ts_ms <= until { continue; }
-            self.bytes = self.bytes.saturating_add(span.bytes());
-            self.spans.insert(series, span)?;
+            bytes = bytes.saturating_add(span.bytes());
+            kept.insert(*series, Span { first: span.first.copy()?, last: span.last.copy()? })?;
         }
+        let old = std::mem::replace(&mut self.spans, kept);
+        if self.before.is_some() { let _ = self.undo.try_push(Undo::Rebuilt(old)); }
+        self.bytes = bytes;
         self.forgotten_ms = self.forgotten_ms.max(until);
         Ok(())
     }
 
     pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), StoreError> {
         put_u64(out, self.forgotten_ms)?;
-        put_len(out, self.spans.len())?;
-        for (series, span) in self.spans.items() {
+        put_len(out, self.spans.items.len())?;
+        for (series, span) in &self.spans.items {
             put_hash(out, *series)?;
             span.first.latest()?.write(out).map_err(of_block)?;
             span.last.latest()?.write(out).map_err(of_block)?;
@@ -109,8 +179,8 @@ impl Coverage {
     }
 
     /// Reads what `encode` wrote. A smaller bound than it had lets the oldest go.
-    pub(crate) fn decode(fields: &mut Fields<'_>, max_bytes: u64) -> Result<Coverage, StoreError> {
-        let mut coverage = Coverage::new(max_bytes);
+    pub(crate) fn decode(fields: &mut Fields<'_>, max_bytes: u64, seed: u64) -> Result<Coverage, StoreError> {
+        let mut coverage = Coverage::new(max_bytes, seed);
         coverage.forgotten_ms = fields.u64()?;
         for _ in 0..fields.u32()? {
             let series = fields.hash()?;

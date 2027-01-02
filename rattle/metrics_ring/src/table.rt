@@ -5,6 +5,8 @@ use metrics_wire::batch::Batch;
 use metrics_sketch::ExpHistogram;
 use metrics_wire::model::{CounterValue, Event, Label, SamplePoint, SamplePointValue, SeriesGroup, MAX_BATCH_SAMPLES};
 use crate::adapter;
+use crate::event::EventLog;
+use crate::write::Trace;
 use crate::delta::{Deltas, IngestDelta};
 use crate::emitter::{Emitter, Known};
 use crate::error::{BackpressureReason, Refusal, RingError, RingInitError};
@@ -70,6 +72,9 @@ pub struct HotRing {
     pub(crate) cursor: u64,
     pub(crate) sealed: u64,
     pub(crate) flushed: u64,
+    /// During a live write, the watermark that survives an abort. Losing a
+    /// tombstone raises both clocks. A failed seed raises only forgotten_ms.
+    rollback_ms: Option<Option<u64>>,
     ghost named: { 0 < ring_epoch },
     ghost ordered: { (flushed ≤ sealed) × (sealed < cursor) },
     ghost housed: { specs.ledger.Housed tables.limits emitters tombstones symbols deltas },
@@ -86,7 +91,7 @@ impl Model for HotRing {
             (specs.parts.SlabParts (types.slab-Entry types.table-Tombstone))
     };
     ghost HotRing = {
-        λ tables seeds ring_epoch stats evicted symbols deltas emitters tombstones forgotten_ms batch now_ms cursor sealed flushed.
+        λ tables seeds ring_epoch stats evicted symbols deltas emitters tombstones forgotten_ms batch now_ms cursor sealed flushed _.
         record { tables = tables; seeds = seeds; ring_epoch = ring_epoch; stats = stats; evicted = evicted; symbols = symbols; deltas = deltas; emitters = emitters; tombstones = tombstones; forgotten_ms = forgotten_ms; batch = batch; now_ms = now_ms; cursor = cursor; sealed = sealed; flushed = flushed }
     };
     ghost facts = { λ ring. (0 < ring.ring_epoch) × (ring.flushed ≤ ring.sealed) × (ring.sealed < ring.cursor) × specs.ledger.Housed ring.tables.limits ring.emitters ring.tombstones ring.symbols ring.deltas };
@@ -156,28 +161,13 @@ fn take_point(groups: &[SeriesGroup], heads: &[u16], cursors: &mut [Cursor], slo
     Some((best as usize, point as usize))
 }
 
-/// Whether a sample is from before the live window, which has no room for it.
-fn is_late(timestamp_ms: u64, window_ms: u64, now_ms: u64) -> bool { timestamp_ms.saturating_add(window_ms) < now_ms }
-
-/// The bytes that the Delta histograms of a batch need at most. All else that a Delta sample needs is reserved. Those that
-/// are outside the window or can never fit need none, as they are dropped.
-fn delta_heap(batch: &Batch, limits: &Limits, budget: &Budget, now_ms: u64) -> u64 {
-    let mut total = 0u64;
-    for group in batch.groups() {
-        if !group.kind().is_delta() { continue; }
-        for index in 0..group.points().len() {
-            if let Some(point) = group.points().get(index) {
-                if is_late(point.timestamp_ms(), limits.of.window_ms, now_ms) || point.timestamp_ms() > now_ms.saturating_add(limits.of.max_future_ms) { continue; }
-                let Some(histogram) = point.histogram() else { continue; };
-                let heap = adapter::heap_bytes(histogram);
-                if budget.could_hold(heap) { total = total.saturating_add(heap); }
-            }
-        }
-    }
-    total
-}
-
 impl HotRing {
+    pub(crate) fn writing(&self) -> bool { self.rollback_ms.is_some() }
+
+    pub(crate) fn can_reclaim(&self, series: &Series) -> bool {
+        !self.writing() || series.points.get(series.points.len().saturating_sub(1)).map_or(true, |point| point.cursor <= self.flushed)
+    }
+
     /// Allocates every table at once. The seed has to be fresh for each start of the process, since `ring_epoch` and
     /// every hash come from it. `initial_time` is the first time that the collector's clock is trusted at.
     pub fn new(limits: Limits, seed: HashSeed, initial_time: CollectorTime) -> Result<HotRing, RingInitError>
@@ -220,7 +210,7 @@ impl HotRing {
             now_ms: initial_time.unix_ms(),
             cursor: 1,
             sealed: 0,
-            flushed: 0,
+            flushed: 0, rollback_ms: None,
         })
     }
 
@@ -268,60 +258,6 @@ impl HotRing {
             Ok(summary) => IngestOutcome::Committed(summary),
             Err(reason) => { count(&mut self.stats.backpressure_batches); IngestOutcome::Backpressure(reason) }
         }
-    }
-
-    /// What is already known to keep a batch from being applied, for a caller that has to log it first. Nothing changes.
-    ///
-    /// `Ok` is no promise. Without memory `ingest` can still refuse, as it can if other samples of the batch take the
-    /// bytes. A refusal for bytes is on the safe side: a series could still make room by giving up its own points.
-    pub fn can_admit(&self, now: CollectorTime, source: &Source, batch: &Batch) -> Result<(), IngestOutcome> {
-        self.can_admit_next(now, source, batch, 0).map(|_| ())
-    }
-
-    /// Extends one source's admission check by a fresh batch. Start at zero and pass the returned charge on
-    /// to the next call. A durable caller can skip batches known only to its checkpoint without cloning them.
-    pub fn can_admit_next(&self, now: CollectorTime, source: &Source, batch: &Batch, prior_bytes: u64) -> Result<u64, IngestOutcome> {
-        self.check(now, source, batch)?;
-        match self.knows(source.emitter_id, batch) {
-            Known::Duplicate => return Err(IngestOutcome::Duplicate),
-            Known::Stale => return Err(IngestOutcome::Stale),
-            Known::New => (),
-        }
-        let bytes = prior_bytes.saturating_add(self.delta_heap(now, batch));
-        self.check_room(now, source, bytes)?;
-        Ok(bytes)
-    }
-
-    /// The same for several batches of one source that have to be applied together. Batches that already counted are
-    /// skipped, since ingesting them again changes nothing.
-    pub fn can_admit_all(&self, now: CollectorTime, source: &Source, batches: &[Batch]) -> Result<(), IngestOutcome> {
-        let mut bytes = 0u64;
-        for batch in batches {
-            self.check(now, source, batch)?;
-            match self.knows(source.emitter_id, batch) {
-                Known::Duplicate => continue,
-                Known::Stale => return Err(IngestOutcome::Stale),
-                Known::New => (),
-            }
-            bytes = bytes.saturating_add(self.delta_heap(now, batch));
-        }
-        self.check_room(now, source, bytes)
-    }
-
-    fn delta_heap(&self, now: CollectorTime, batch: &Batch) -> u64 { delta_heap(batch, &self.tables.limits, &self.tables.budget, self.now_ms.max(now.unix_ms())) }
-
-    fn check(&self, now: CollectorTime, source: &Source, batch: &Batch) -> Result<(), IngestOutcome> {
-        if !source.allows_batch(batch) { return Err(IngestOutcome::Unauthorized); }
-        if self.has_jumped(now) { return Err(IngestOutcome::ClockJump { current_ms: self.now_ms, received_ms: now.unix_ms() }); }
-        Ok(())
-    }
-
-    fn check_room(&self, now: CollectorTime, source: &Source, bytes: u64) -> Result<(), IngestOutcome> {
-        if self.emitters.is_full() && self.emitter(source.emitter_id).is_none() && self.silent_emitter_at(self.now_ms.max(now.unix_ms())).is_none() {
-            return Err(IngestOutcome::Backpressure(BackpressureReason::EmitterTableFull));
-        }
-        if self.tables.budget.left() < bytes { return Err(IngestOutcome::Backpressure(BackpressureReason::MemoryBudget)); }
-        Ok(())
     }
 
     /// Whether `ingest` and `sweep` would refuse this time. Readers with a clock of their own have to refuse it too.
@@ -372,7 +308,7 @@ impl HotRing {
             let Some(oldest) = self.tables.events.oldest() else { break; };
             let Some(event) = self.tables.events.get(oldest) else { break; };
             if event.seen_ms.saturating_add(self.tables.limits.of.window_ms) >= self.now_ms { break; }
-            self.evict_event(oldest);
+            self.evict_event(oldest, &mut EventLog::direct());
         }
     }
 
@@ -431,27 +367,27 @@ impl HotRing {
     }
 
     /// The slot of an emitter, which takes one if it is new. Without a free one there is none.
-    fn welcome(&mut self, emitter_id: u64, batch: &Batch) -> Option<(Slot<Emitters>, bool)>
+    fn welcome(&mut self, emitter_id: u64, run_id: u128, batch_id: u64) -> Option<(Slot<Emitters>, bool)>
         ensures { (self.new.tables ≡ self.old.tables) × (self.new.forgotten_ms ≡ self.old.forgotten_ms) × (self.new.tombstones ≡ self.old.tombstones) × (self.new.now_ms ≡ self.old.now_ms) }
         ensures texts { self.new.symbols ≡ self.old.symbols }
-        ensures welcomes { specs.story.Welcomes emitter_id batch.now.run_id batch.now.batch_id result self.old.emitters self.new.emitters }
+        ensures welcomes { specs.story.Welcomes emitter_id run_id batch_id result self.old.emitters self.new.emitters }
     {
         if let Some(slot) = self.emitter(emitter_id) { return Some((slot, false)); }
-        let slot = self.emitters.insert(self.seeds.emitter(emitter_id), Emitter::new(emitter_id, self.now_ms, batch.run_id(), batch.batch_id())).ok()?;
+        let slot = self.emitters.insert(self.seeds.emitter(emitter_id), Emitter::new(emitter_id, self.now_ms, run_id, batch_id), None).ok()?;
         Some((slot, true))
     }
 
     /// Settles that a batch was applied.
-    fn remember_batch(&mut self, slot: Slot<Emitters>, batch: &Batch)
+    fn remember_batch(&mut self, slot: Slot<Emitters>, run_id: u128, batch_id: u64)
         ensures { (self.new.tables ≡ self.old.tables) × (self.new.forgotten_ms ≡ self.old.forgotten_ms) × (self.new.tombstones ≡ self.old.tombstones) × (self.new.now_ms ≡ self.old.now_ms) }
         ensures texts { self.new.symbols ≡ self.old.symbols }
         ensures adds {
             (was : types.emitter-Emitter) → specs.slab.at self.old.emitters.entries slot.index ≡ Some was → (now : types.emitter-Emitter)
-              × specs.emitters.Adds was batch.now.run_id batch.now.batch_id now × (now.seen_ms ≡ self.old.now_ms) × specs.slab.Put slot.index (Some now) self.old.emitters.entries self.new.emitters.entries
+              × specs.emitters.Adds was run_id batch_id now × (now.seen_ms ≡ self.old.now_ms) × specs.slab.Put slot.index (Some now) self.old.emitters.entries self.new.emitters.entries
         }
     {
         if let Some(emitter) = self.emitters.get_mut(slot) {
-            emitter.commit(batch.run_id(), batch.batch_id());
+            emitter.commit(run_id, batch_id);
             emitter.seen_ms = self.now_ms;
         }
         self.emitters.touch(slot);
@@ -469,19 +405,19 @@ impl HotRing {
         ensures repaid { specs.ledger.Repays self.old self.new }
     {
         // The slot is taken first, so that a batch that counts is always remembered.
-        let Some((sender, is_new)) = self.welcome(source.emitter_id, batch) else { return Err(BackpressureReason::EmitterTableFull); };
+        let Some((sender, is_new)) = self.welcome(source.emitter_id, batch.run_id(), batch.batch_id()) else { return Err(BackpressureReason::EmitterTableFull); };
         self.batch = self.batch.saturating_add(1);
         let mut log = Journal::new();
         let mut summary = CommitSummary::new();
         let start = self.mark(&log);
-        let mut applied = self.apply_samples(&mut log, source, batch, &mut summary);
+        let mut applied = self.apply_samples(&mut log, source, batch, &mut summary, &mut Trace::direct());
         if applied.is_ok() {
             match self.stage_events(source, batch, &mut summary) {
                 // Nothing is refused from here on.
                 Ok(events) => {
-                    self.commit(log);
-                    self.store_events(events, &mut summary);
-                    self.remember_batch(sender, batch);
+                    self.commit(&log, 0, log.len());
+                    self.store_events(events, &mut summary, &mut EventLog::direct());
+                    self.remember_batch(sender, batch.run_id(), batch.batch_id());
                     return Ok(summary);
                 }
                 Err(reason) => applied = Err(reason),
@@ -492,7 +428,7 @@ impl HotRing {
         match applied { Ok(()) => Ok(summary), Err(reason) => Err(reason) }
     }
 
-    fn apply_samples(&mut self, log: &mut Journal, source: &Source, batch: &Batch, summary: &mut CommitSummary) -> Result<(), BackpressureReason>
+    fn apply_samples(&mut self, log: &mut Journal, source: &Source, batch: &Batch, summary: &mut CommitSummary, trace: &mut Trace) -> Result<(), BackpressureReason>
         requires { specs.PermittedGroups source.now.grant source.now.role batch.now.groups }
         ensures { specs.ledger.Works self.old log.old.ops self.new log.new.ops }
         ensures counted { result ≡ Ok tt → specs.story.Commits batch.now.groups source.now.metadata.pairs self.old self.new summary.old summary.new }
@@ -502,7 +438,12 @@ impl HotRing {
         if groups.len() <= 1 {
             if let Some(group) = groups.first() {
                 for index in 0..group.points().len() {
-                    if let Some(point) = group.points().get(index) { self.apply(log, source, group, point, summary)?; }
+                    if let Some(point) = group.points().get(index) {
+                        let start = log.len();
+                        let before = *summary;
+                        self.apply(log, source, group, point, summary)?;
+                        trace.sample(self, 0, index, log, start, before, summary);
+                    }
                 }
             }
             return Ok(());
@@ -516,7 +457,10 @@ impl HotRing {
                 let Some((index, at)) = taken else { self.refuse(Refusal::Range, summary); continue; };
                 let Some(group) = groups.get(index) else { self.refuse(Refusal::Range, summary); continue; };
                 let Some(point) = group.points().get(at) else { self.refuse(Refusal::Range, summary); continue; };
+                let start = log.len();
+                let before = *summary;
                 self.apply(log, source, group, point, summary)?;
+                trace.sample(self, index, at, log, start, before, summary);
             }
         }
         Ok(())
@@ -558,10 +502,10 @@ impl HotRing {
     }
 
     /// Lets the changes of a batch stand, tells the readers, and frees what it displaced.
-    fn commit(&mut self, log: Journal)
+    fn commit(&mut self, log: &Journal, from: usize, to: usize)
         ensures { specs.ledger.Settles self.old self.new }
     {
-        for index in 0..log.len() {
+        for index in from..to {
             let Some(op) = log.get(index) else { break; };
             match op {
                 Op::Created(id) => {
@@ -575,7 +519,7 @@ impl HotRing {
         }
     }
 
-    fn publish(&mut self, delta: IngestDelta)
+    pub(crate) fn publish(&mut self, delta: IngestDelta)
         ensures { specs.ledger.Still self.old self.new }
     { self.deltas.publish(delta); }
 
@@ -775,7 +719,7 @@ impl HotRing {
             let oldest = match self.tombstones.oldest() { Some(oldest) => self.tombstones.remove(oldest), None => None };
             if let Some(oldest) = oldest { self.set_forgotten_ms(oldest.last_ms); }
         }
-        if self.tombstones.insert(tag, Tombstone { last_ms }).is_err() { self.set_forgotten_ms(last_ms); }
+        if self.tombstones.insert(tag, Tombstone { last_ms }, None).is_err() { self.set_forgotten_ms(last_ms); }
     }
 
     /// Says that streams which started up to this time may have been counted already, as after a restart. Without a
@@ -786,7 +730,14 @@ impl HotRing {
         ensures tombstones { self.new.tombstones ≡ self.old.tombstones }
         ensures texts { self.new.symbols ≡ self.old.symbols }
         ensures repaid { specs.ledger.Repays self.old self.new }
-    { self.forgotten_ms = Some(self.forgotten_ms.unwrap_or(0).max(unix_ms)); }
+    {
+        self.forgotten_ms = Some(self.forgotten_ms.unwrap_or(0).max(unix_ms));
+        if let Some(rollback) = &mut self.rollback_ms { *rollback = Some(rollback.unwrap_or(0).max(unix_ms)); }
+    }
+
+    fn forget_seed(&mut self, last_ms: u64)
+        ensures repaid { specs.ledger.Repays self.old self.new }
+    { self.forgotten_ms = Some(self.forgotten_ms.unwrap_or(0).max(last_ms)); }
 
     /// The series that keeps the state of this very stream, whether or not it had a sample yet. The labels are what a
     /// source sent, under those that were verified for it.
@@ -805,6 +756,16 @@ impl HotRing {
     pub fn seed_cumulative_baseline(&mut self, scope: &metrics_core::Scope, name: &str, labels: Stamped<'_>, start_ms: Option<u64>, last_ms: u64, last: SamplePointValue<'_>) -> Result<bool, RingError>
         ensures repaid { specs.ledger.Repays self.old self.new }
     {
+        let mut log = Journal::new();
+        let start = self.mark(&log);
+        let result = self.seed_into(&mut log, scope, name, labels, start_ms, last_ms, last);
+        if result.is_ok() { self.commit(&log, 0, log.len()); } else { self.undo(&mut log, start); }
+        result
+    }
+
+    fn seed_into(&mut self, log: &mut Journal, scope: &metrics_core::Scope, name: &str, labels: Stamped<'_>, start_ms: Option<u64>, last_ms: u64, last: SamplePointValue<'_>) -> Result<bool, RingError>
+        ensures repaid { specs.ledger.Repays self.old self.new }
+    {
         if !metrics_core::valid_text(name, metrics_wire::model::MAX_NAME_BYTES) { return Err(RingError::InvalidName); }
         if start_ms.map_or(false, |start| start > last_ms) { return Err(RingError::InvalidKind); }
         let (kind, value, buckets) = match last {
@@ -818,43 +779,223 @@ impl HotRing {
             if self.tables.series_of(id).map_or(false, |series| series.state.last_ms.map_or(false, |seen| seen >= last_ms)) { return Ok(false); }
         }
         let snapshot = if let Some(buckets) = buckets {
-            if self.tables.budget.left() < adapter::heap_bytes(buckets) { self.set_forgotten_ms(last_ms); return Err(RingError::Limit); }
-            let Ok(copy) = adapter::copy(buckets) else { self.set_forgotten_ms(last_ms); return Err(RingError::AllocationFailed); };
+            // Rebase replaces the previous snapshot. It refunds those buckets before
+            // charging the new ones, and rollback restores them in the opposite order.
+            let credit = found.and_then(|id| self.tables.series_of(id)).map_or(0, |series| adapter::heap_of(&series.last_histogram));
+            if self.tables.budget.left().saturating_add(credit) < adapter::heap_bytes(buckets) {
+                self.forget_seed(last_ms);
+                return Err(RingError::Limit);
+            }
+            let Ok(copy) = adapter::copy(buckets) else { self.forget_seed(last_ms); return Err(RingError::AllocationFailed); };
             Some(copy)
         } else { None };
-        let seated = match found { Some(id) => Ok(id), None => self.seat(&identity, adapter::heap_of(&snapshot)) };
+        let seated = match found { Some(id) => Ok(id), None => self.seat(log, &identity, adapter::heap_of(&snapshot)) };
         match seated {
-            Ok(id) => { self.rebase(id, start_ms, last_ms, value, snapshot); Ok(true) }
-            Err(error) => { self.set_forgotten_ms(last_ms); Err(error) }
+            Ok(id) => {
+                let series = self.tables.series_of(id).ok_or(RingError::InvalidKind)?;
+                let old = match &series.last_histogram {
+                    Some(old) => Some(adapter::copy(old).map_err(|_| RingError::AllocationFailed)?),
+                    None => None,
+                };
+                if !log.note(Op::State(id, series.state)) { return Err(RingError::AllocationFailed); }
+                if snapshot.is_some() && !log.note(Op::Snapshot(id, old)) { return Err(RingError::AllocationFailed); }
+                self.rebase(id, start_ms, last_ms, value, snapshot);
+                Ok(true)
+            }
+            Err(error) => { self.forget_seed(last_ms); Err(error) }
         }
     }
 
     /// Makes a series that has no sample yet.
-    fn seat(&mut self, identity: &Identity<'_>, heap: u64) -> Result<SeriesId, RingError>
+    fn seat(&mut self, log: &mut Journal, identity: &Identity<'_>, heap: u64) -> Result<SeriesId, RingError>
         ensures repaid { specs.ledger.Repays self.old self.new }
     {
-        let mut log = Journal::new();
-        let mark = self.mark(&log);
-        match self.place(&mut log, identity) {
+        let mark = self.mark(log);
+        match self.place(log, identity) {
             Ok(id) => {
                 // The new series and its prefixes also took bytes. Keep placement reversible until both fit.
-                if self.tables.budget.left() < heap { self.undo(&mut log, mark); return Err(RingError::Limit); }
-                self.commit(log);
+                if self.tables.budget.left() < heap { self.undo(log, mark); return Err(RingError::Limit); }
                 Ok(id)
             }
             Err(refusal) => {
-                self.undo(&mut log, mark);
+                self.undo(log, mark);
                 Err(if refusal == Refusal::Allocation { RingError::AllocationFailed } else { RingError::Limit })
             }
         }
     }
 
-    /// Puts a snapshot in the place of the last one of a series. The buckets of a histogram have to fit beside the old ones.
+    /// Puts a snapshot in the place of the last one of a series.
     fn rebase(&mut self, id: SeriesId, start_ms: Option<u64>, last_ms: u64, value: Option<CounterValue>, snapshot: Option<ExpHistogram>)
         ensures repaid { specs.ledger.Repays self.old self.new }
     {
         if let Some(copy) = snapshot { self.undo_one(Op::Snapshot(id, Some(copy))); }
         self.tables.set_baseline(id, start_ms, last_ms, value);
-        self.touch(id);
+    }
+}
+
+/// One reversible write of a single source. No other writer or reader can borrow the
+/// ring mutably between begin and finish. Only the writer sees tentative placement.
+#[derive(Drop)]
+pub struct Window {
+    ring: HotRing,
+    pending: Option<Write>,
+    /// Reuse the allocation. Only a pending write owns undo values.
+    log: Journal,
+    trace: Trace,
+}
+
+#[derive(Drop)]
+struct Write {
+    start: Mark,
+    clock: u64,
+    events: EventLog,
+    /// Restore events between sample groups in reverse allocation order.
+    boundaries: Vec<(usize, usize)>,
+    sender: Option<Emitter>,
+    batches: Vec<(u128, u64, usize, usize)>,
+}
+
+impl Window {
+    pub fn new(ring: HotRing) -> Window { Window { ring, pending: None, log: Journal::new(), trace: Trace::direct() } }
+    pub fn get(&self) -> &HotRing { &self.ring }
+    pub fn idle(&mut self) -> Option<&mut HotRing> { if self.pending.is_some() { None } else { Some(&mut self.ring) } }
+
+    pub fn begin(&mut self, now: CollectorTime) -> Result<(), RingError> {
+        if self.pending.is_some() { return Err(RingError::Limit); }
+        let clock = self.ring.now_ms;
+        if self.ring.has_jumped(now) { return Err(RingError::ClockJump { current_ms: clock, received_ms: now.unix_ms() }); }
+        let counts = self.residents();
+        self.ring.sweep(now)?;
+        // Expiry is irreversible. Preserve its clock on abort too, so a
+        // backward host correction cannot resurrect an expired event ID.
+        let clock = if self.residents() == counts { clock } else { self.ring.now_ms };
+        self.log.clear();
+        self.trace.begin(self.ring.cursor);
+        self.pending = Some(Write {
+            start: self.ring.mark(&self.log), clock,
+            events: EventLog::new(), boundaries: Vec::new(), sender: None, batches: Vec::new(),
+        });
+        self.ring.rollback_ms = Some(self.ring.forgotten_ms);
+        self.ring.batch = self.ring.batch.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn seed(&mut self, scope: &metrics_core::Scope, name: &str, labels: Stamped<'_>, start_ms: Option<u64>, last_ms: u64, last: SamplePointValue<'_>) -> Result<bool, RingError> {
+        if self.pending.is_none() { return Err(RingError::InvalidKind); }
+        self.ring.seed_into(&mut self.log, scope, name, labels, start_ms, last_ms, last)
+    }
+
+    pub fn apply(&mut self, source: &Source, batch: &Batch) -> IngestOutcome {
+        if !source.allows_batch(batch) { return IngestOutcome::Unauthorized; }
+        let Some(write) = &mut self.pending else { return IngestOutcome::Unauthorized; };
+        let ring = &mut self.ring;
+        let mut sender = match write.sender {
+            Some(sender) if sender.id == source.emitter_id => sender,
+            Some(_) => return IngestOutcome::Unauthorized,
+            None => match ring.emitter(source.emitter_id).and_then(|at| ring.emitters.get(at)) {
+                Some(sender) => *sender,
+                None if ring.emitters.is_full() => return IngestOutcome::Backpressure(BackpressureReason::EmitterTableFull),
+                None => Emitter::new(source.emitter_id, ring.now_ms, batch.run_id(), batch.batch_id()),
+            },
+        };
+        match sender.knows(batch.run_id(), batch.batch_id()) {
+            Known::Duplicate => return IngestOutcome::Duplicate,
+            Known::Stale => return IngestOutcome::Stale,
+            Known::New => (),
+        }
+        let marks = self.trace.marks.len();
+        let mut summary = CommitSummary::new();
+        if let Err(reason) = ring.apply_samples(&mut self.log, source, batch, &mut summary, &mut self.trace) { return IngestOutcome::Backpressure(reason); }
+        let oom = IngestOutcome::Backpressure(BackpressureReason::AllocationFailed);
+        if self.trace.failed { return oom; }
+        self.trace.finish(ring, batch, marks);
+        if self.trace.held > ring.tables.budget.left() { return IngestOutcome::Backpressure(BackpressureReason::MemoryBudget); }
+        if !batch.events().is_empty() {
+            if write.boundaries.try_push((self.log.len(), write.events.len())).is_err() { return oom; }
+            let from = write.events.results.len();
+            let events = match ring.stage_events(source, batch, &mut summary) { Ok(events) => events, Err(reason) => return IngestOutcome::Backpressure(reason) };
+            ring.store_events(events, &mut summary, &mut write.events);
+            if write.events.finish(ring, batch, from).is_err() { return oom; }
+        }
+        if write.batches.try_push((batch.run_id(), batch.batch_id(), self.log.len(), write.events.len())).is_err() { return oom; }
+        sender.commit(batch.run_id(), batch.batch_id());
+        write.sender = Some(sender);
+        IngestOutcome::Committed(summary)
+    }
+
+    pub fn samples(&self) -> &[crate::write::Sample] { match &self.pending { Some(_) => &self.trace.samples, None => &[] } }
+    pub fn events(&self) -> &[crate::event::EventResult] { match &self.pending { Some(write) => &write.events.results, None => &[] } }
+
+    /// A journal entry names the resolved target and contribution. Cumulative
+    /// buckets live either at that cursor or in the undo entry that displaced it.
+    pub fn stored(&self, at: usize) -> Option<(IngestDelta, Option<&ExpHistogram>)> {
+        let write = self.pending.as_ref()?;
+        let log = &self.log;
+        let delta = match log.get(at)? {
+            Op::Joined(_, _, _, _, delta) | Op::Pushed(_, delta) => *delta,
+            _ => return None,
+        };
+        let IngestDelta::Point { series, cursor, .. } = delta else { return Some((delta, None)); };
+        if self.ring.series_kind(series)? != StreamKind::CumulativeHistogram { return Some((delta, None)); }
+        if let Some(index) = self.ring.first_after(series, cursor.saturating_sub(1)) {
+            if self.ring.point_cursor(series, index) == Some(cursor) { return Some((delta, self.ring.histogram(series, index))); }
+        }
+        let index = usize::try_from(cursor.checked_sub(write.start.cursor)?).ok()?;
+        let Op::Popped(_, point, Some(Some(value))) = log.get(*self.trace.displaced.get(index)?)? else { return None; };
+        if point.cursor == cursor { Some((delta, Some(value))) } else { None }
+    }
+
+    fn residents(&self) -> u64 {
+        let tables = &self.ring.tables;
+        tables.exact.len() as u64 + tables.overflow.len() as u64 + tables.events.len() as u64 + self.ring.emitters.len() as u64
+    }
+
+    /// Returns the clock at which the remaining entries are valid.
+    pub fn abort(&mut self) -> CollectorTime {
+        let Some(mut write) = self.pending.take() else { return CollectorTime::new(self.ring.now_ms); };
+        self.trace.marks_until(&mut self.ring, 0, self.trace.samples.len(), false);
+        write.events.marks(&mut self.ring, 0, write.events.results.len(), false);
+        for _ in 0..write.boundaries.len() {
+            let Some((ops, events)) = write.boundaries.pop() else { break; };
+            self.ring.undo(&mut self.log, Mark { ops, ..write.start });
+            write.events.undo(&mut self.ring, events);
+        }
+        self.ring.undo(&mut self.log, write.start);
+        write.events.reorder(&mut self.ring, write.start.cursor);
+        if let Some(before) = self.ring.rollback_ms.take() { self.ring.forgotten_ms = before; }
+        self.ring.now_ms = write.clock;
+        CollectorTime::new(write.clock)
+    }
+
+    /// Publish in frame order so the host can drain its bounded delta queue
+    /// between frames. Taking the journal ends the possibility of rollback.
+    pub fn commit(&mut self) -> Option<Publication<'_>> {
+        let write = self.pending.take()?;
+        self.ring.rollback_ms = None;
+        Some(Publication { ring: &mut self.ring, log: &mut self.log, trace: &self.trace, write, at: 0, samples: 0, events: 0, marks: 0, results: 0 })
+    }
+}
+
+#[derive(Drop)]
+pub struct Publication<'a> { ring: &'a mut HotRing, log: &'a mut Journal, trace: &'a Trace, write: Write, at: usize, samples: usize, events: usize, marks: usize, results: usize }
+
+impl<'a> Publication<'a> {
+    pub fn ring(&mut self) -> &mut HotRing { self.ring }
+
+    pub fn publish(&mut self, sample_end: usize, event_end: usize) {
+        let ring = &mut *self.ring;
+        let Some(&(run, batch, samples, events)) = self.write.batches.get(self.at) else { return; };
+        ring.commit(self.log, self.samples, samples);
+        self.marks = self.trace.marks_until(ring, self.marks, sample_end, true);
+        self.write.events.marks(ring, self.results, event_end, true);
+        self.results = event_end;
+        self.write.events.publish(ring, self.events, events);
+        if let Some(sender) = self.write.sender {
+            if let Some((at, _)) = ring.welcome(sender.id, run, batch) { ring.remember_batch(at, run, batch); }
+        }
+        self.at = self.at.saturating_add(1);
+        self.samples = samples;
+        self.events = events;
+        if self.at == self.write.batches.len() { self.log.clear(); }
     }
 }

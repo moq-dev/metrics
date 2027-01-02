@@ -248,13 +248,13 @@ impl StoreDriver {
             self.last_error = Some(error);
             return AppendOutcome::Ambiguous;
         }
-        // An unauthorized or repeated batch doesn't wait for a flush, and doesn't cause one either.
-        match self.engine.admit(now_ms, envelope) {
-            Ok(()) | Err(StoreError::Backpressure) => (),
-            Err(StoreError::Duplicate) => return AppendOutcome::Duplicate,
-            Err(error) => return AppendOutcome::Refused(error),
-        }
         if self.engine.needs_flush(now_ms) {
+            // An unauthorized or repeated batch doesn't wait for a flush, and doesn't cause one either.
+            match self.engine.admit(now_ms, envelope) {
+                Ok(()) | Err(StoreError::Backpressure) => (),
+                Err(StoreError::Duplicate) => return AppendOutcome::Duplicate,
+                Err(error) => return AppendOutcome::Refused(error),
+            }
             if let Err(error) = self.flush(now_ms) {
                 self.last_error = Some(error);
                 return if self.engine.is_halted() {
@@ -264,22 +264,23 @@ impl StoreDriver {
                 };
             }
         }
-        match self.engine.admit(now_ms, envelope) {
-            Ok(()) => (),
+        let record = match self.engine.prepare(now_ms, envelope) {
+            Ok(record) => record,
             Err(StoreError::Duplicate) => return AppendOutcome::Duplicate,
             Err(error) => return AppendOutcome::Refused(error),
-        }
+        };
         if self.engine.has_log() {
-            let record = match self.engine.record(now_ms, envelope) {
-                Ok(record) => record,
-                Err(error) => return AppendOutcome::Refused(error),
-            };
+            if let Err(error) = self.journal.append(&self.engine) {
+                self.engine.abort_append();
+                return AppendOutcome::Refused(error);
+            }
             if let Err(error) = self.write(&record) {
-                self.last_error = Some(error.into());
+                self.engine.abort_append();
+                self.last_error = Some(error);
                 return AppendOutcome::Ambiguous;
             }
         }
-        match self.engine.apply(now_ms, envelope) {
+        match self.engine.commit_append() {
             Ok(()) => AppendOutcome::Committed,
             Err(error) => {
                 self.last_error = Some(error.into());
@@ -289,7 +290,6 @@ impl StoreDriver {
     }
 
     fn write(&mut self, record: &[u8]) -> Result<(), DriverError> {
-        self.journal.append(&self.engine)?;
         self.log
             .append(self.journal.active().ok_or(StoreError::Invalid)?, record)?;
         Ok(self.journal.appended(record.len() as u64)?)

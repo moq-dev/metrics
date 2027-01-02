@@ -17,7 +17,7 @@
 | `Unauthorized` | A scope is outside of the grant, or a name is reserved for another role. This is looked at first, for every sample and event. | Free | Refuses it |
 | `ClockJump` | The collector's time went ahead by more than `max_clock_jump_ms`. | Free | Checks its clock, and calls `advance_clock` |
 
-`can_admit` tells a caller that logs a batch first what is already known to refuse it, and changes nothing. It is no promise, since the heap can still refuse. `can_admit_all` does so for several batches at once. A store with its own checkpoint uses `can_admit_next` to accumulate the charge of just the fresh batches, starting at zero.
+A store that writes a log wraps the ring in `Window`. Between `begin` and `commit`, placement and baseline seeding share a journal across all frames from the source. The journal owns displaced points and events. An abort restores their slots, order, counts and marks without allocating. The initial sweep can expire data. A flushed, ended series may give up its slot even while a baseline is being seeded. Losing a tombstone permanently advances the forgotten time. A failed seed advances it only if the write commits. Both kinds of eviction may stand after an abort. Expiry also keeps its collector time. A successful write publishes each frame’s deltas and quality marks together so live views can drain the queue between frames.
 
 A limit on cardinality is no reason to send a batch again, so what is over it is dropped, counted and committed. So is a histogram that is larger than the whole budget. A Delta sample that only lacks bytes refuses its batch.
 
@@ -88,7 +88,7 @@ A key finds nothing once what it names is gone, nor in another ring. Until then 
 
 ## Memory
 
-`max_bytes` covers every table and an upper bound of the heap of what is in them. 10,000 broadcasts with four counters each take 43 MB, of which 32 MB are tables for 40,000 series. The counting allocator has 42.8 MB, and the process grows by about 35 MB. [The test](../../tests/ring.rs) prints these. While a batch is applied, its journal and the old copies of rings that grow come on top.
+`max_bytes` covers every table and an upper bound of the heap of what is in them. 10,000 broadcasts with four counters each take 43 MB, of which 32 MB are tables for 40,000 series. The counting allocator has 42.8 MB, and the process grows by about 35 MB. [The test](../../tests/ring.rs) prints these. While a batch is applied, its journal and the old copies of rings that grow come on top. A store window releases the displaced values after publication or rollback, but retains the journal and outcome buffers for reuse. Their capacity depends on the largest envelope seen.
 
 ## Proven and tested
 
@@ -109,7 +109,7 @@ A key finds nothing once what it names is gone, nor in another ring. Until then 
 | A lookup finds a series, a tombstone or an emitter if it is there. | **Proven** from the invariants that [`Slab`](src/slab.rt) has every used slot in the hash chain of its tag and every other one in the free list, each once, and that `HotRing` files each series, tombstone and emitter under its tag. The tag is [SipHash-1-3](../metrics_core/specs/Sip.antt) of all that identifies it, so it is always the same one. That it is the function of `std` is **tested** in the interpreter and in both translations. |
 | The lists of a prefix have exactly the children, series, overflow series and events that are at it, each once, and as many as it counts. | **Proven** as the invariant `listed` of [`Tables`](src/tables.rt). That the walks of the caller and `delta_total` follow them is only tested. |
 | A text and the scope of a prefix stay as they are for as long as a series refers to them, so a series tells the same scope, name and labels for its whole life. | **Proven** by the invariants `backed` of `HotRing` and `listed` of `Tables`, and by `SameNames` in every step above. |
-| Between calls, the pool counts exactly the references that the names and labels of all series have. So a text whose last series went is free again, whatever was refused or undone. | **Proven**. A new ring is [`Accounted`](specs/Ledger.antt), and each public method that changes a ring has the postcondition `repaid`, or, for `advance_clock`, that only the time changes. [`stays_accounted`](proofs/References.antt) joins the two. |
+| Between calls, the pool counts exactly the references that the names and labels of all series have. So a text whose last series went is free again, whatever was refused or undone. | **Proven**. A new ring is [`Accounted`](specs/Ledger.antt), and each public method that changes a `HotRing` directly has the postcondition `repaid`, or, for `advance_clock`, that only the time changes. [`stays_accounted`](proofs/References.antt) joins the two. The `Window` and `Publication` paths are **tested**. |
 | A ring's epoch isn't 0, what is flushed is sealed, and what is sealed was stored. | **Proven** as invariants of `HotRing`. |
 | `memory_bytes` is what was charged for the tables and for all that is in them, and never more than `max_bytes`. | **Proven** as the postcondition of `memory_bytes`, and as an invariant of [`Tables`](src/tables.rt) that sums all slots. |
 | If `mark_flushed` succeeds, the token is of this ring, and its cursor is the one that is flushed. | **Proven** as its postcondition. |

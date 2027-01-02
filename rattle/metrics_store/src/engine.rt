@@ -1,6 +1,6 @@
 //! The store without its I/O: what may be taken, what a taken batch changes, and what a flush has.
 //!
-//! A host asks `admit`, writes `record` to its log, and then calls `apply`. For a flush it calls `seal`, compresses the
+//! A host calls `prepare`, writes its result to the log, then calls `commit_append`. For a flush it calls `seal`, compresses the
 //! pages, stores the file, the blocks and the checkpoint, and then calls `commit`. After a restart it calls `restore`,
 //! `seed_page`, `settle` and `replay`, in this order.
 
@@ -9,6 +9,7 @@ use metrics_compact::set::BlockSet;
 use metrics_core::{Scope, TimeRange};
 use metrics_query::{AuthorizedPlan, QueryError};
 use metrics_ring::{CollectorTime, HashSeed, HotRing, IngestOutcome, Limits, LimitsConfig, PointKind, RingError, RingInitError, SealToken, SeriesKey, StreamKind};
+use metrics_ring::table::Window;
 use metrics_ring::identity::Stamped;
 use metrics_wire::SamplePointValue;
 use metrics_wire::model::{Label, SeriesGroup};
@@ -17,7 +18,7 @@ use crate::codec::{Fields, frame, of_block, put_u64, put_u8, unframe_whole};
 use crate::cold::{BlockCache, PageSpan, ROOT_PARTITION, partition};
 use crate::compact::CompactConfig;
 use crate::coverage::{Anchor, Coverage};
-use crate::dedup::{DedupCheckpoint, Known};
+use crate::dedup::{DedupCheckpoint, EmitterWatermark, Known};
 use crate::durable::DurabilityMode;
 use crate::error::StoreError;
 use crate::flush::{Flush, Sealing};
@@ -120,11 +121,26 @@ impl Taken {
     fn start(&mut self, host_ms: u64) { if self.since_ms.is_none() { self.since_ms = Some(host_ms); } }
 }
 
+/// Everything that waits for the host's write. The window and coverage keep
+/// their own undo entries until the same commit point.
+#[derive(Drop)]
+struct Append {
+    before: (metrics_ring::Stats, u64, u32, usize),
+    now_ms: u64,
+    taken: Taken,
+    staged: Staged,
+    emitter: Option<EmitterWatermark>,
+    request: Option<(u128, u64)>,
+    /// Exclusive ends in Window::samples and Window::events. None for a repeated frame.
+    ends: Vec<Option<(usize, usize)>>,
+}
+
 #[derive(Drop)]
 pub struct Engine {
     config: StoreConfig,
     window_ms: u64,
-    ring: HotRing,
+    window: Window,
+    append: Option<Append>,
     dedup: DedupCheckpoint,
     coverage: Coverage,
     identities: Identities,
@@ -169,9 +185,10 @@ impl Engine {
         Ok(Engine {
             config,
             window_ms: limits.config().window_ms,
-            ring,
+            window: Window::new(ring),
+            append: None,
             dedup: DedupCheckpoint::seeded(config.max_emitters as usize, config.max_requests as usize, 0, key0)?,
-            coverage: Coverage::new(config.max_coverage_bytes),
+            coverage: Coverage::new(config.max_coverage_bytes, key0),
             identities: Identities::new(),
             staged: Staged::new(),
             pending: None,
@@ -190,8 +207,16 @@ impl Engine {
     /// Whether only a restart helps. Until then nothing is taken, and nobody can tell what counts.
     pub fn is_halted(&self) -> bool { self.is_halted }
     pub fn has_log(&self) -> bool { self.config.mode.has_log() }
-    /// What readers of the live window ask.
-    pub fn ring(&self) -> &HotRing { &self.ring }
+    pub(crate) fn ring(&self) -> &HotRing { self.window.get() }
+    pub fn ring_bytes(&self) -> u64 { self.status().1 }
+    pub fn ring_epoch(&self) -> u128 { self.window.get().ring_epoch() }
+
+    /// Health reports describe committed state even while the writer awaits I/O.
+    pub fn status(&self) -> (metrics_ring::Stats, u64, u32, usize) {
+        if let Some(append) = &self.append { return append.before; }
+        let ring = self.window.get();
+        (ring.stats(), ring.memory_bytes(), ring.series_count(), self.coverage.len())
+    }
     pub fn window_ms(&self) -> u64 { self.window_ms }
 
     fn halt<T>(&mut self, result: Result<T, StoreError>) -> Result<T, StoreError> {
@@ -204,14 +229,14 @@ impl Engine {
     pub fn advance_clock(&mut self, now_ms: u64)
         ensures { self.old.now_ms ≤ self.new.now_ms }
     {
+        if self.append.is_some() { return; }
         self.now_ms = self.now_ms.max(now_ms);
-        self.ring.advance_clock(CollectorTime::new(self.now_ms));
+        if let Some(ring) = self.window.idle() { ring.advance_clock(CollectorTime::new(self.now_ms)); }
     }
 
     fn knows(&self, envelope: &Envelope, run_id: u128, batch_id: u64) -> Known { self.dedup.knows(envelope.source.emitter_id(), run_id, batch_id) }
 
-    /// Says whether all of it can be taken. Nothing changes, so each error is a refusal that nothing is left of. The
-    /// error is `Duplicate` if all of it counted before.
+    /// Check authorization and eligibility before deciding to flush. Placement happens only in `prepare`.
     pub fn admit(&self, now_ms: u64, envelope: &Envelope) -> Result<(), StoreError> {
         let now_ms = self.now_ms.max(now_ms);
         if self.is_halted { return Err(StoreError::Ambiguous); }
@@ -219,11 +244,10 @@ impl Engine {
         if envelope.request.map_or(false, |request| self.dedup.request_known(request.0, now_ms)) { return Err(StoreError::Duplicate); }
         let now = CollectorTime::new(now_ms);
         let mut fresh = false;
-        let mut charge = 0u64;
         let mut history = 0u64;
         for (batch, bytes) in envelope.batches.iter().zip(&envelope.frames) {
             match self.knows(envelope, batch.run_id(), batch.batch_id()) { Known::Duplicate => continue, Known::Stale => return Err(StoreError::Stale), Known::New => () }
-            charge = self.ring.can_admit_next(now, &envelope.ring_source, batch, charge).map_err(of_outcome)?;
+            if self.window.get().has_jumped(now) { return Err(StoreError::ClockJump); }
             fresh = true;
             let import = Import { source: &envelope.source, batch, now_ms, window_ms: self.window_ms };
             if import.has_any_history() { history = history.saturating_add(bytes.len() as u64); }
@@ -235,66 +259,115 @@ impl Engine {
         if self.taken.footer_charge.saturating_add(footer) > crate::cold::MAX_FOOTER_BYTES as u64 { return Err(StoreError::Backpressure); }
         if history > 0 && !self.staged.is_empty() && self.staged.bytes().saturating_add(history) > self.config.max_staged_bytes { return Err(StoreError::Backpressure); }
         if envelope.request.is_some() && !self.dedup.has_request_room(now_ms) { return Err(StoreError::Backpressure); }
-        if self.pending.is_some() { return Err(StoreError::Backpressure); }
+        if self.pending.is_some() || self.append.is_some() { return Err(StoreError::Backpressure); }
         Ok(())
     }
 
-    /// The next record of the log, which has all of an envelope. It counts once `apply` took the same envelope.
-    pub fn record(&self, now_ms: u64, envelope: &Envelope) -> Result<Vec<u8>, StoreError> {
-        frame(&envelope.encode(self.logged.checked_add(1).ok_or(StoreError::Limit)?, self.now_ms.max(now_ms))?)
+    /// Apply once, keeping the undo journal through encoding and the host write.
+    /// On a write error the host calls abort_append, even for a torn record.
+    pub fn prepare(&mut self, now_ms: u64, envelope: &Envelope) -> Result<Vec<u8>, StoreError> {
+        self.admit(now_ms, envelope)?;
+        let result = self.prepare_record(now_ms, envelope);
+        if result.is_err() { self.abort_append(); }
+        result
     }
 
-    /// Counts an envelope that was admitted, and that the log has. Halts if it can't, as the log has all of it then and
-    /// memory only some.
-    pub fn apply(&mut self, now_ms: u64, envelope: &Envelope) -> Result<(), StoreError> {
-        if self.is_halted { return Err(StoreError::Ambiguous); }
-        if self.pending.is_some() { return Err(StoreError::Backpressure); }
-        let result = self.take(now_ms, envelope);
-        self.halt(result)?;
-        self.taken.start(now_ms);
+    fn prepare_record(&mut self, now_ms: u64, envelope: &Envelope) -> Result<Vec<u8>, StoreError> {
+        let now = self.now_ms.max(now_ms);
+        let before = self.status();
+        self.window.begin(CollectorTime::new(now)).map_err(|_| StoreError::ClockJump)?;
+        self.coverage.begin();
+        self.append = Some(self.take(now_ms, envelope, Some(before))?);
+        if !self.has_log() { return Ok(Vec::new()); }
+        frame(&envelope.encode(self.logged.checked_add(1).ok_or(StoreError::Limit)?, now)?)
+    }
+
+    pub fn abort_append(&mut self) {
+        self.now_ms = self.window.abort().unix_ms();
+        self.coverage.abort();
+        self.append = None;
+    }
+
+    /// All refusals precede the write. Allocation failure publishing the durable
+    /// result halts the engine until restart.
+    pub fn commit_append(&mut self) -> Result<(), StoreError> {
+        let append = self.append.take().ok_or(StoreError::Invalid)?;
+        if let Some(mut publication) = self.window.commit() {
+            let now = CollectorTime::new(append.now_ms);
+            self.readers.absorb(publication.ring(), now);
+            for end in &append.ends {
+                let Some((samples, events)) = end else { continue; };
+                publication.publish(*samples, *events);
+                self.readers.absorb(publication.ring(), now);
+            }
+        }
+        self.coverage.commit();
+        let result = self.publish(append);
+        self.halt(result).map_err(|_| StoreError::Ambiguous)?;
         if self.has_log() { self.logged = self.logged.saturating_add(1); }
         Ok(())
     }
 
-    fn take(&mut self, now_ms: u64, envelope: &Envelope) -> Result<(), StoreError> {
-        self.taken.footer_charge = self.taken.footer_charge.saturating_add(envelope.footer_charge());
-        let now_ms = self.now_ms.max(now_ms);
-        self.ring.sweep(CollectorTime::new(now_ms)).map_err(|_| StoreError::ClockJump)?;
-        self.now_ms = now_ms;
-        self.readers.absorb(&mut self.ring, CollectorTime::new(self.now_ms));
-        // Admission saw this snapshot. A fresh run can displace a previous run before its retry
-        // appears later in the same envelope, including when the envelope is replayed from the log.
-        let before = self.dedup.emitter(envelope.source.emitter_id());
-        for (batch, bytes) in envelope.batches.iter().zip(&envelope.frames) {
-            if before.map_or(false, |emitter| emitter.knows(batch.run_id(), batch.batch_id()) != Known::New) { continue; }
-            if self.knows(envelope, batch.run_id(), batch.batch_id()) != Known::New { continue; }
-            let import = Import { source: &envelope.source, batch, now_ms: self.now_ms, window_ms: self.window_ms };
-            if import.has_any_history() {
-                stage(&self.ring, &mut self.coverage, &mut self.staged, import)?;
-                self.staged.charge(bytes.len());
-            }
-            self.catch_up(import)?;
-            match self.ring.ingest(CollectorTime::new(self.now_ms), &envelope.ring_source, batch) {
-                IngestOutcome::Committed(_) => (),
-                outcome => return Err(of_outcome(outcome)),
-            }
-            self.readers.absorb(&mut self.ring, CollectorTime::new(self.now_ms));
-            self.cover(import)?;
-            self.dedup.commit(envelope.source.emitter_id(), batch.run_id(), batch.batch_id(), self.now_ms)?;
-            self.taken.samples = self.taken.samples.saturating_add(batch.sample_count() as u64);
-            self.taken.events = self.taken.events.saturating_add(batch.event_count() as u64);
-            self.taken.note_times(import);
-            self.note_full(import)?;
-        }
-        if let Some((digest, expires_ms)) = envelope.request { self.dedup.tick(self.now_ms); self.dedup.remember_request(digest, expires_ms)?; }
+    /// In-memory hosts have no intervening write.
+    pub fn apply(&mut self, now_ms: u64, envelope: &Envelope) -> Result<(), StoreError> {
+        self.prepare(now_ms, envelope)?;
+        self.commit_append()
+    }
+
+    fn publish(&mut self, append: Append) -> Result<(), StoreError> {
+        self.now_ms = append.now_ms;
+        self.taken = append.taken;
+        self.staged.append(append.staged)?;
+        if let Some(emitter) = append.emitter { self.dedup.install(emitter)?; }
+        if let Some((digest, expires_ms)) = append.request { self.dedup.tick(self.now_ms); self.dedup.remember_request(digest, expires_ms)?; }
         if self.coverage.forgotten_ms() > self.dedup.forgotten_watermark_ms() { self.settle(); }
         Ok(())
+    }
+
+    fn take(&mut self, host_ms: u64, envelope: &Envelope, status: Option<(metrics_ring::Stats, u64, u32, usize)>) -> Result<Append, StoreError> {
+        let replay = status.is_none();
+        let now_ms = self.now_ms.max(host_ms);
+        let mut taken = self.taken;
+        taken.start(host_ms);
+        taken.footer_charge = taken.footer_charge.saturating_add(envelope.footer_charge());
+        let mut staged = Staged::new();
+        let mut ends = Vec::new();
+        let id = envelope.source.emitter_id();
+        // Admission saw this snapshot. A fresh run can displace a previous run before its retry.
+        let before = self.dedup.emitter(id);
+        let mut emitter = None;
+        for (batch, bytes) in envelope.batches.iter().zip(&envelope.frames) {
+            let (run, number) = (batch.run_id(), batch.batch_id());
+            if before.map_or(false, |known| known.knows(run, number) != Known::New) ||
+                emitter.map_or(false, |known: EmitterWatermark| known.knows(run, number) != Known::New) {
+                ends.try_push(None).map_err(|_| StoreError::Allocation)?;
+                continue;
+            }
+            let import = Import { source: &envelope.source, batch, now_ms, window_ms: self.window_ms };
+            if import.has_any_history() {
+                stage(self.window.get(), &mut self.coverage, &self.staged, &mut staged, import)?;
+                staged.charge(bytes.len());
+            }
+            self.catch_up(import, replay)?;
+            let outcome = if replay {
+                self.window.idle().ok_or(StoreError::Invalid)?.ingest(CollectorTime::new(now_ms), &envelope.ring_source, batch)
+            } else { self.window.apply(&envelope.ring_source, batch) };
+            match outcome { IngestOutcome::Committed(_) => (), outcome => return Err(of_outcome(outcome)) }
+            self.cover(import)?;
+            emitter = Some(EmitterWatermark::next(emitter.or(before), id, run, number, now_ms)?);
+            taken.samples = taken.samples.saturating_add(batch.sample_count() as u64);
+            taken.events = taken.events.saturating_add(batch.event_count() as u64);
+            taken.note_times(import);
+            self.note_full(&mut taken, import)?;
+            ends.try_push(Some((self.window.samples().len(), self.window.events().len()))).map_err(|_| StoreError::Allocation)?;
+        }
+        Ok(Append { before: status.unwrap_or(self.status()), now_ms, taken, staged, emitter, request: envelope.request, ends })
     }
 
     fn cumulative(group: &SeriesGroup) -> Option<StreamKind> { StreamKind::from_series_kind(group.kind()).filter(|kind| kind.is_cumulative()) }
 
     fn find(&self, import: Import<'_>, group: &SeriesGroup, kind: StreamKind) -> Option<SeriesKey> {
-        self.ring.find_series(group.scope(), group.name(), import.source.stamp(group.labels()), kind)
+        self.window.get().find_series(group.scope(), group.name(), import.source.stamp(group.labels()), kind)
     }
 
     /// The digest that names a stream, with the key that the ring has for it if it does.
@@ -307,15 +380,18 @@ impl Engine {
 
     /// Moves the live streams of a batch on to what is counted of them, so that they add only what is new. History did
     /// that, or they were gone from the ring.
-    fn catch_up(&mut self, import: Import<'_>) -> Result<(), StoreError> {
+    fn catch_up(&mut self, import: Import<'_>, replay: bool) -> Result<(), StoreError> {
         for group in import.batch.groups() {
             let Some(kind) = Engine::cumulative(group) else { continue; };
             let key = self.find(import, group, kind);
             let id = self.identify(key, import, group, kind)?;
             let Some(span) = self.coverage.get(id) else { continue; };
-            let live_ms = key.and_then(|key| self.ring.series(key)?.state.last_ms);
+            let live_ms = key.and_then(|key| self.window.get().series(key)?.state.last_ms);
             if live_ms.map_or(false, |live_ms| live_ms >= span.last.ts_ms) { continue; }
-            match self.ring.seed_cumulative_baseline(group.scope(), group.name(), import.source.stamp(group.labels()), span.last.start_ms, span.last.ts_ms, span.last.value.as_point()) {
+            let seed = if replay {
+                self.window.idle().ok_or(StoreError::Invalid)?.seed_cumulative_baseline(group.scope(), group.name(), import.source.stamp(group.labels()), span.last.start_ms, span.last.ts_ms, span.last.value.as_point())
+            } else { self.window.seed(group.scope(), group.name(), import.source.stamp(group.labels()), span.last.start_ms, span.last.ts_ms, span.last.value.as_point()) };
+            match seed {
                 // Without room the ring counts nothing of the stream that it can't tell from what was counted.
                 Ok(_) | Err(RingError::Limit) => (),
                 Err(RingError::AllocationFailed) => return Err(StoreError::Allocation),
@@ -330,7 +406,7 @@ impl Engine {
         for group in import.batch.groups() {
             let Some(kind) = Engine::cumulative(group) else { continue; };
             let Some(key) = self.find(import, group, kind) else { continue; };
-            let Some(last) = live_anchor(&self.ring, key)? else { continue; };
+            let Some(last) = live_anchor(self.window.get(), key)? else { continue; };
             let id = self.identify(Some(key), import, group, kind)?;
             if self.coverage.get(id).is_some() { self.coverage.advance(id, last)?; continue; }
             let first = match self.first_of(key, group)? { Some(first) => first, None => last.copy()? };
@@ -342,7 +418,7 @@ impl Engine {
     /// Where the count of a stream begins that this very batch began. That is the start of its lifetime if all since then
     /// counted.
     fn first_of(&self, key: SeriesKey, group: &SeriesGroup) -> Result<Option<Anchor>, StoreError> {
-        let Some(series) = self.ring.series(key) else { return Ok(None); };
+        let Some(series) = self.window.get().series(key) else { return Ok(None); };
         let Some(first) = series.points.get(0) else { return Ok(None); };
         for at in 0..group.points().len() {
             let Some(point) = group.points().get(at) else { break; };
@@ -358,16 +434,16 @@ impl Engine {
 
     /// Notes whether a series or scope may lack room for another batch by now. No series has more points than there were
     /// samples, so most of the time there is nothing to look up.
-    fn note_full(&mut self, import: Import<'_>) -> Result<(), StoreError> {
+    fn note_full(&self, taken: &mut Taken, import: Import<'_>) -> Result<(), StoreError> {
         let room = self.config.max_events_per_scope.saturating_sub(MAX_BATCH_ITEMS) as u64;
-        if self.taken.events > room { self.taken.is_full = true; }
+        if taken.events > room { taken.is_full = true; }
         let room = self.config.max_points_per_series.saturating_sub(MAX_BATCH_ITEMS) as u64;
-        if self.taken.samples <= room || self.taken.is_full { return Ok(()); }
+        if taken.samples <= room || taken.is_full { return Ok(()); }
         for group in import.batch.groups() {
             let Some(kind) = StreamKind::from_series_kind(group.kind()) else { continue; };
             let Some(key) = self.find(import, group, kind) else { continue; };
-            let (Some(first), Some(count)) = (self.ring.first_after(key, self.ring.flushed_cursor()), self.ring.series_point_count(key)) else { continue; };
-            if count.saturating_sub(first) as u64 > room { self.taken.is_full = true; }
+            let (Some(first), Some(count)) = (self.window.get().first_after(key, self.window.get().flushed_cursor()), self.window.get().series_point_count(key)) else { continue; };
+            if count.saturating_sub(first) as u64 > room { taken.is_full = true; }
         }
         Ok(())
     }
@@ -383,6 +459,7 @@ impl Engine {
     /// so that trying again never seals anything twice.
     pub fn seal(&mut self, now_ms: u64) -> Result<bool, StoreError> {
         if self.is_halted { return Err(StoreError::Ambiguous); }
+        if self.append.is_some() { return Err(StoreError::Backpressure); }
         if self.pending.is_some() { return Ok(true); }
         if self.taken.since_ms.is_none() { return Ok(false); }
         let result = self.make_flush(self.now_ms.max(now_ms));
@@ -393,23 +470,23 @@ impl Engine {
 
     /// The points and events that the ring has given up before they were stored.
     fn lost_now(&self) -> u64 {
-        let stats = self.ring.stats();
+        let stats = self.window.get().stats();
         stats.unflushed_points.saturating_add(stats.unflushed_events)
     }
 
     fn sealing(&self, token: SealToken, layout: Layout) -> Sealing<'_> {
-        Sealing { ring: &self.ring, token, since_ms: self.marked_ms, has_lost: self.lost_now() > self.lost, now_ms: self.now_ms, layout }
+        Sealing { ring: self.window.get(), token, since_ms: self.marked_ms, has_lost: self.lost_now() > self.lost, now_ms: self.now_ms, layout }
     }
 
     fn make_flush(&mut self, now_ms: u64) -> Result<Flush, StoreError> {
         let layout = Layout { codec: Codec::Zstd, page_items: self.config.page_items };
-        let token = self.ring.seal();
+        let token = self.window.idle().ok_or(StoreError::Invalid)?.seal();
         let sequence = self.flushed.checked_add(1).ok_or(StoreError::Limit)?;
         let mut flush = Flush::new(sequence, token, self.logged, now_ms);
         // Without a new cursor there is nothing that could tell the block from one that came before.
-        if token.cursor() > self.ring.flushed_cursor() {
+        if token.cursor() > self.window.get().flushed_cursor() {
             let sealing = self.sealing(token, layout);
-            if let Some(root) = self.ring.root_prefix() { if let Some(draft) = sealing.draft(root, false, None)? { flush.press.add(None, draft)?; } }
+            if let Some(root) = self.window.get().root_prefix() { if let Some(draft) = sealing.draft(root, false, None)? { flush.press.add(None, draft)?; } }
             for prefix in sealing.tenants()? { if let Some(draft) = sealing.draft(prefix, true, None)? { flush.press.add(sealing.scope(prefix)?, draft)?; } }
             self.lost = self.lost_now();
             self.marked_ms = self.now_ms;
@@ -459,7 +536,7 @@ impl Engine {
         if self.is_halted { return Err(StoreError::Ambiguous); }
         let Some(flush) = &self.pending else { return Err(StoreError::Invalid); };
         let (token, sequence, covers) = (flush.token, flush.sequence, flush.covers);
-        let result = self.ring.mark_flushed(token).map_err(|_| StoreError::Invalid);
+        let result = self.window.idle().ok_or(StoreError::Invalid)?.mark_flushed(token).map_err(|_| StoreError::Invalid);
         self.halt(result)?;
         self.pending = None;
         self.flushed = sequence;
@@ -476,7 +553,7 @@ impl Engine {
 
     /// Goes on from a checkpoint. This has to be the first thing after a start.
     pub fn restore(&mut self, checkpoint: &[u8]) -> Result<(), StoreError> {
-        if self.flushed != 0 || self.logged != 0 || self.taken.since_ms.is_some() || self.is_halted { return Err(StoreError::Invalid); }
+        if self.append.is_some() || self.flushed != 0 || self.logged != 0 || self.taken.since_ms.is_some() || self.is_halted { return Err(StoreError::Invalid); }
         let (flushed, covered, sealed_ms, dedup, coverage) = self.read_checkpoint(checkpoint)?;
         self.advance_clock(sealed_ms);
         self.marked_ms = self.now_ms;
@@ -496,7 +573,7 @@ impl Engine {
         let sealed_ms = fields.u64()?;
         if flushed == 0 { return Err(StoreError::Corrupt); }
         let dedup = DedupCheckpoint::read(&mut fields, self.config.max_emitters as usize, self.config.max_requests as usize, self.dedup.seed)?;
-        let coverage = Coverage::decode(&mut fields, self.config.max_coverage_bytes)?;
+        let coverage = Coverage::decode(&mut fields, self.config.max_coverage_bytes, self.dedup.seed)?;
         fields.finish()?;
         Ok((flushed, covered, sealed_ms, dedup, coverage))
     }
@@ -519,7 +596,7 @@ impl Engine {
             let stored = Anchor::of(latest)?;
             let id = crate::source::series_id(kind, scope.as_str(), name, labels)?;
             let last = match self.coverage.get(id) { Some(span) if span.last.ts_ms >= stored.ts_ms => &span.last, _ => &stored };
-            match self.ring.seed_cumulative_baseline(&scope, name, labels, last.start_ms, last.ts_ms, last.value.as_point()) {
+            match self.window.idle().ok_or(StoreError::Invalid)?.seed_cumulative_baseline(&scope, name, labels, last.start_ms, last.ts_ms, last.value.as_point()) {
                 Ok(_) | Err(RingError::Limit) => (),
                 Err(RingError::AllocationFailed) => return Err(StoreError::Allocation),
                 Err(_) => return Err(StoreError::Corrupt),
@@ -532,7 +609,8 @@ impl Engine {
     pub fn settle(&mut self) {
         let forgotten_ms = self.dedup.forgotten_watermark_ms().max(self.coverage.forgotten_ms());
         if forgotten_ms == 0 { return; }
-        self.ring.set_forgotten_ms(forgotten_ms);
+        let Some(ring) = self.window.idle() else { return; };
+        ring.set_forgotten_ms(forgotten_ms);
         self.dedup.set_forgotten_ms(forgotten_ms);
     }
 
@@ -542,11 +620,11 @@ impl Engine {
         if sequence <= self.covered { return Ok(false); }
         if self.logged.checked_add(1) != Some(sequence) { return Err(StoreError::Corrupt); }
         if self.is_halted { return Err(StoreError::Ambiguous); }
-        if self.pending.is_some() { return Err(StoreError::Backpressure); }
+        if self.pending.is_some() || self.append.is_some() { return Err(StoreError::Backpressure); }
         self.advance_clock(taken_ms);
-        let result = self.take(now_ms, &envelope);
+        self.window.idle().ok_or(StoreError::Invalid)?.sweep(CollectorTime::new(self.now_ms.max(now_ms))).map_err(|_| StoreError::ClockJump)?;
+        let result = self.take(now_ms, &envelope, None).and_then(|append| self.publish(append));
         self.halt(result)?;
-        self.taken.start(now_ms);
         // The log counts even if the store keeps none any more.
         self.logged = sequence;
         Ok(true)
@@ -554,15 +632,15 @@ impl Engine {
 
     /// Whether something isn't in the ring and may not be stored either: history that waits for a flush, or a flush that
     /// isn't done. No reader can start before `commit` is through with it.
-    pub fn has_unread(&self) -> bool { self.pending.is_some() || !self.staged.is_empty() }
+    pub fn has_unread(&self) -> bool { self.append.is_some() || self.pending.is_some() || !self.staged.is_empty() }
 
     /// Cuts the ring here, and gives what it has up to the cut and no block has yet to a new reader.
     fn read(&mut self, ask: Ask<'_>, range: TimeRange, config: CompactConfig, now_ms: u64) -> Result<(Reader, u64), QueryError> {
         if self.is_halted || self.has_unread() { return Err(QueryError::Invalid); }
         let selector = ask.selector();
         let mut reader = Reader::new(ask, range, RetentionHorizons::new(config, now_ms)?)?;
-        let token = self.ring.seal();
-        if token.cursor() <= self.ring.flushed_cursor() { return Ok((reader, token.cursor())); }
+        let token = self.window.idle().ok_or(QueryError::Invalid)?.seal();
+        if token.cursor() <= self.window.get().flushed_cursor() { return Ok((reader, token.cursor())); }
         let sealing = self.sealing(token, Layout { codec: Codec::Raw, page_items: self.config.page_items });
         // Marks exactly at the previous seal can still be repeated. Loss is marked at now_ms.
         let mut times = self.taken.times;
@@ -570,21 +648,21 @@ impl Engine {
         if sealing.has_lost { times.add(self.now_ms); }
         if !times.overlaps(range) { return Ok((reader, token.cursor())); }
         let filter = Some((ask, range));
-        if let Some(root) = self.ring.root_prefix().filter(|_| ask.includes_root()) {
+        if let Some(root) = self.window.get().root_prefix().filter(|_| ask.includes_root()) {
             if let Some(draft) = sealing.draft(root, false, filter).map_err(of_store)? { let (index, pages) = draft.into_parts(); reader.add_ring(ROOT_PARTITION, index, pages)?; }
         }
         let tenants = match selector {
             None => sealing.tenants().map_err(of_store)?,
             Some(selector) => {
                 let mut one = Vec::new();
-                if let Some(prefix) = self.ring.find_prefix(tenant_of(selector.prefix())) { one.try_push(prefix).map_err(|_| QueryError::Allocation)?; }
+                if let Some(prefix) = self.window.get().find_prefix(tenant_of(selector.prefix())) { one.try_push(prefix).map_err(|_| QueryError::Allocation)?; }
                 one
             }
         };
         for prefix in tenants {
             let Some(draft) = sealing.draft(prefix, true, filter).map_err(of_store)? else { continue; };
             let (index, pages) = draft.into_parts();
-            reader.add_ring(partition(self.ring.prefix_scope(prefix)).map_err(of_store)?.as_str(), index, pages)?;
+            reader.add_ring(partition(self.window.get().prefix_scope(prefix)).map_err(of_store)?.as_str(), index, pages)?;
         }
         Ok((reader, token.cursor()))
     }
@@ -623,10 +701,10 @@ impl Engine {
     /// from here on, once and however late it is. What is too old for the ring is only in later history.
     pub fn follow(&mut self, plan: AuthorizedPlan, range: TimeRange, config: CompactConfig, now_ms: u64) -> Result<StreamId, QueryError> {
         let now = CollectorTime::new(now_ms);
-        if range.end_ms().is_some() || self.ring.has_jumped(now) { return Err(QueryError::Invalid); }
+        if range.end_ms().is_some() || self.window.get().has_jumped(now) { return Err(QueryError::Invalid); }
         self.advance_clock(now_ms);
         let (reader, sealed) = self.read(Ask::Plan(&plan), range, config, now_ms)?;
-        self.readers.follow(&mut self.ring, now, plan, reader, range, sealed)
+        self.readers.follow(self.window.idle().ok_or(QueryError::Invalid)?, now, plan, reader, range, sealed)
     }
 
     /// Whether a reader's history wasn't taken yet.
@@ -660,9 +738,9 @@ impl Engine {
     /// What came for a reader that follows, about once a second. Nothing if that is too soon, or nothing came. After an
     /// error it can be tried again, and nothing is lost. A time that is far ahead is refused until `advance_clock`.
     pub fn poll(&mut self, id: StreamId, now_ms: u64) -> Result<Option<RangeFrame>, QueryError> {
-        if self.is_halted || self.ring.has_jumped(CollectorTime::new(now_ms)) { return Err(QueryError::Invalid); }
+        if self.is_halted || self.window.get().has_jumped(CollectorTime::new(now_ms)) { return Err(QueryError::Invalid); }
         self.advance_clock(now_ms);
-        self.readers.poll(&mut self.ring, id, CollectorTime::new(self.now_ms), self.window_ms)
+        self.readers.poll(self.window.idle().ok_or(QueryError::Invalid)?, id, CollectorTime::new(self.now_ms), self.window_ms)
     }
 
     /// Ends a reader, and says whether there was one.
@@ -676,7 +754,7 @@ impl Engine {
     /// Whether a batch counts, or can't be told from one that does.
     pub fn knows_batch(&self, emitter_id: u64, run_id: u128, batch_id: u64) -> Known { self.dedup.knows(emitter_id, run_id, batch_id) }
     /// The cumulative streams whose counted span is known.
-    pub fn stream_count(&self) -> usize { self.coverage.len() }
+    pub fn stream_count(&self) -> usize { self.status().3 }
 }
 
 /// The number of the flush that a checkpoint is of.

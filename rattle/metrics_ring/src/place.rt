@@ -259,6 +259,8 @@ impl HotRing {
     pub(crate) fn mark_prefix(&mut self, log: &mut Journal, scope: &str, is_folded: bool) -> Result<(), Refusal>
         ensures { specs.ledger.Goes self.old log.old.ops self.new log.new.ops }
     {
+        // A window publishes its marks one frame at a time from the trace.
+        if self.writing() { return Ok(()); }
         log.reserve(1)?;
         let node = self.nearest(scope);
         let now = Some(self.now_ms);
@@ -333,7 +335,7 @@ impl HotRing {
             if scan.left == 0 { return false; }
             scan.left = scan.left.saturating_sub(1);
             scan.at = self.tables.exact.newer(index);
-            let is_over = self.tables.exact.get(index).map_or(false, |series| series.over_ms().is_some() && series.batch != self.batch && self.houses(series, text.len()));
+            let is_over = self.tables.exact.get(index).map_or(false, |series| self.can_reclaim(series) && series.over_ms().is_some() && series.batch != self.batch && self.houses(series, text.len()));
             if is_over { self.evict(SeriesId::Exact(index)); }
         }
         false
@@ -529,7 +531,7 @@ impl HotRing {
                 None => false,
             };
             let is_enough = self.tables.budget.left().saturating_add(series.charged()) >= bytes || frees_prefix;
-            let is_over = series.over_ms().is_some() && series.batch != self.batch;
+            let is_over = self.can_reclaim(series) && series.over_ms().is_some() && series.batch != self.batch;
             if is_over && is_enough && (frees_prefix || !needs_prefix) { self.evict(SeriesId::Exact(index)); return; }
             at = self.tables.exact.newer(index);
         }

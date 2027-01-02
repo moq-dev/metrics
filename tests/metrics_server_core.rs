@@ -1732,3 +1732,16 @@ fn sized(answer: String) -> String {
     let after = length.trim_start_matches(|ch: char| ch.is_ascii_digit());
     format!("{before}content-length: ?{after}\"ring_bytes\":?{rest}")
 }
+
+#[test]
+fn a_halted_store_never_asks_the_writer_to_retry_a_clock_jump() {
+    let mut server = server(SETTINGS);
+    let mut first = Frame::new(1);
+    first.delta(NOW, "a", "hits", "", 7);
+    server.push(1, "", &first.encode()).unwrap();
+    let mut next = Frame::new(2);
+    next.delta(NOW, "a", "hits", "", 8);
+    let (sealed, _) = alloc::refuse(0, alloc::Refusal::Onward, || server.flush());
+    assert!(sealed.is_err());
+    assert_eq!(server.push(1, "", &next.encode()), Err(Refusal::Halted));
+}

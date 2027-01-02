@@ -1,6 +1,6 @@
 //! The store behind the server: when it may take a batch, when it has to flush first, and what a jump of the clock does.
 //!
-//! A host asks `admit`, writes `record` to its log and calls `apply`, as `metrics_store` says. While the clock isn't to be
+//! A host writes the result of `prepare` to its log and calls `commit_append` or `abort_append`. While the clock isn't to be
 //! believed nothing is admitted and nobody is answered. A jump that both clocks agree on ends once all that was taken is
 //! stored and `resume` accepts the new time.
 
@@ -209,8 +209,7 @@ impl Engine {
         Ok(())
     }
 
-    /// Says whether all of an envelope can be taken now, and changes nothing. `Backpressure` may end with a flush, which
-    /// `needs_flush` tells.
+    /// Check eligibility before starting an optional flush.
     pub fn admit(&self, envelope: &Envelope) -> Result<(), Refusal>
         ensures { result ≡ Ok tt → self.now.gate ≡ types.engine-Gate.Open }
     {
@@ -220,15 +219,20 @@ impl Engine {
     }
 
     pub fn needs_flush(&self) -> bool { self.store.needs_flush(self.now_ms()) }
-    /// The record of the log that makes the envelope durable.
-    pub fn record(&self, envelope: &Envelope) -> Result<Vec<u8>, Refusal> { self.store.record(self.now_ms(), envelope).map_err(refusal) }
-
-    /// Counts an envelope that was admitted and that the log has.
-    pub fn apply(&mut self, envelope: &Envelope, samples: u64) -> Result<(), Refusal>
-        ensures { result ≡ Ok tt → self.old.gate ≡ types.engine-Gate.Open }
+    /// Apply the envelope before the log write. The writer must commit or abort it.
+    pub fn prepare(&mut self, envelope: &Envelope) -> Result<Vec<u8>, Refusal>
+        ensures { (bytes : _) → result ≡ Ok bytes → self.old.gate ≡ types.engine-Gate.Open }
     {
-        if !self.is_open() { return Err(Refusal::Halted); }
-        self.store.apply(self.now_ms(), envelope).map_err(refusal)?;
+        if self.store.is_halted() { return Err(Refusal::Halted); }
+        if !self.is_open() { return Err(Refusal::ClockJump); }
+        let now = self.now_ms();
+        self.store.prepare(now, envelope).map_err(refusal)
+    }
+
+    pub fn abort_append(&mut self) { self.store.abort_append(); }
+
+    pub fn commit_append(&mut self, samples: u64) -> Result<(), Refusal> {
+        self.store.commit_append().map_err(refusal)?;
         self.totals.batches = self.totals.batches.saturating_add(1);
         self.totals.samples = self.totals.samples.saturating_add(samples);
         Ok(())
@@ -260,6 +264,6 @@ impl Engine {
 
     /// Whether what the ring says of itself is worth a look.
     pub fn ring_quality(&self) -> DataQuality {
-        if self.store.ring().stats().cardinality_dropped > 0 { DataQuality::CARDINALITY_SHED } else { DataQuality::EXACT }
+        if self.store.status().0.cardinality_dropped > 0 { DataQuality::CARDINALITY_SHED } else { DataQuality::EXACT }
     }
 }

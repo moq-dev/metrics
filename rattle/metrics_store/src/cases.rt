@@ -63,8 +63,8 @@ fn restarted() -> Result<bool, StoreError> {
     engine.close()?;
     let file = FlushFile::decode(engine.flush_file().unwrap_or(b""))?;
     if file.block_count() != 1 || engine.flush_key(0).map_or(true, |key| !key.starts_with("tenant/raw/")) || engine.commit()? != 1 { return Ok(false); }
-    let log = engine.record(NOW_MS + 5, &second)?;
-    engine.apply(NOW_MS + 5, &second)?;
+    let log = engine.prepare(NOW_MS + 5, &second)?;
+    engine.commit_append()?;
     if scan_segment(&log, false)? != log.len() { return Ok(false); }
     let Some(record) = record_at(&log, 0)? else { return Ok(false); };
     let mut later = small_engine()?;
@@ -214,4 +214,35 @@ pub fn lease_case(_data: &[u8]) -> bool {
     let Ok(held) = leases.leased() else { return false; };
     if !held.has(one) || held.has(other) || !held.has(third) { return false; }
     leases.release(one) && leases.release(third) && leases.held() == 0 && !leases.release(one) && leases.active(third) == 0
+}
+
+/// Compare what a flush cannot show, including the identities and FIFO order
+/// visible to existing readers. The host tests compare the entire flush separately.
+pub fn same_window(left: &Engine, right: &Engine) -> bool {
+    let (a, b) = (left.ring(), right.ring());
+    if a.stats() != b.stats() || a.memory_bytes() != b.memory_bytes() || a.is_lagged() != b.is_lagged() { return false; }
+    if a.series_count() != b.series_count() || a.prefix_count() != b.prefix_count() || a.event_count() != b.event_count() { return false; }
+    let mut event = a.oldest_event();
+    if event != b.oldest_event() { return false; }
+    for _ in 0..a.event_count() {
+        let Some(key) = event else { return false; };
+        if a.event_cursor(key) != b.event_cursor(key) || a.event_seq(key) != b.event_seq(key) || a.next_event(key) != b.next_event(key) { return false; }
+        event = a.newer_event(key);
+        if event != b.newer_event(key) { return false; }
+    }
+    let mut series = None;
+    for _ in 0..a.series_count() {
+        let next = a.next_series(series);
+        if next != b.next_series(series) { return false; }
+        let Some(key) = next else { return false; };
+        if a.series_last_counter(key) != b.series_last_counter(key) || a.series_total(key) != b.series_total(key) ||
+            a.series_start_ms(key) != b.series_start_ms(key) || a.series_ended_ms(key) != b.series_ended_ms(key) ||
+            a.series_evicted_ms(key) != b.series_evicted_ms(key) || a.series_point_count(key) != b.series_point_count(key) { return false; }
+        for at in 0..a.series_point_count(key).unwrap_or(0) {
+            if a.point_timestamp_ms(key, at) != b.point_timestamp_ms(key, at) || a.point_cursor(key, at) != b.point_cursor(key, at) ||
+                a.point_start_ms(key, at) != b.point_start_ms(key, at) || a.point_counter(key, at) != b.point_counter(key, at) { return false; }
+        }
+        series = next;
+    }
+    true
 }

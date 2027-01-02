@@ -108,7 +108,7 @@ fn unchain<T>(entries: &mut Vec<Entry<T>>, start: u32, index: u32, next: u32)
 }
 
 /// Puts a value in a free slot, and gives the next free one. A slot that has a value keeps it, and the caller has this one back.
-fn fill<T: Drop>(entries: &mut Vec<Entry<T>>, index: u32, tag: u64, chain: u32, value: T) -> Result<u32, Option<T>>
+fn fill<T: Drop>(entries: &mut Vec<Entry<T>>, index: u32, tag: u64, chain: u32, value: T, generation: Option<u32>) -> Result<u32, Option<T>>
     ensures {
         elim result [
           | Err back ↦ (entries.new ≡ entries.old) × (back ≡ Some value)
@@ -124,6 +124,7 @@ fn fill<T: Drop>(entries: &mut Vec<Entry<T>>, index: u32, tag: u64, chain: u32, 
     let Some(entry) = entries.get_mut(index as usize) else { return Err(Some(value)); };
     if entry.value.is_some() { return Err(Some(value)); }
     let next = entry.chain;
+    entry.generation = generation.unwrap_or(entry.generation);
     entry.tag = tag;
     entry.chain = chain;
     entry.next = NONE;
@@ -334,7 +335,7 @@ impl<K, T> Slab<K, T> {
 
     /// Takes a free slot as the newest. Without one the caller has the value back. The last slot that was freed goes first, so
     /// undoing insertions from the newest on leaves the next ones the same slots.
-    pub fn insert(&mut self, tag: u64, value: T) -> Result<Slot<K>, Option<T>> where T: Drop
+    pub fn insert(&mut self, tag: u64, value: T, generation: Option<u32>) -> Result<Slot<K>, Option<T>> where T: Drop
         ensures { elim result [ Err back ↦ (self.new ≡ self.old) × (back ≡ Some value) | Ok slot ↦ specs.slab.Takes slot.index value self.old self.new ] }
         ensures links {
             (slot : _) → result ≡ Ok slot → (specs.slab.tag_at self.new.entries slot.index ≡ tag) × ((i : ℕ) → i ≢ slot.index → specs.slab.Alike self.old self.new i)
@@ -347,7 +348,7 @@ impl<K, T> Slab<K, T> {
         let Some(&chain) = self.heads.get(head) else { return Err(Some(value)); };
         let index = if self.free != NONE {
             let index = self.free;
-            self.free = fill(&mut self.entries, index, tag, chain, value)?;
+            self.free = fill(&mut self.entries, index, tag, chain, value, generation)?;
             index
         } else {
             let Ok(index) = u32::try_from(self.entries.len()) else { return Err(Some(value)); };

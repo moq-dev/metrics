@@ -2665,3 +2665,71 @@ fn a_raw_merge_cannot_overtake_the_live_correction_after_a_restart() {
 fn a_raw_merge_cannot_reorder_another_tenant_in_a_root_scan() {
     restarted_gauges("b", true);
 }
+
+#[test]
+fn an_aborted_write_never_reaches_live_readers() {
+    let mut host = Host::new();
+    let mut ids = Vec::new();
+    for ask in 0..HOST_PLANS {
+        let id = host
+            .engine
+            .follow(
+                host_plan(ask),
+                TimeRange::live(NOON - SECOND),
+                CompactConfig::new(),
+                NOON,
+            )
+            .unwrap();
+        host.read(id);
+        host.engine.take_history(id).unwrap();
+        ids.push(id);
+    }
+    let mut envelope = Envelope::new(&system(1)).unwrap();
+    for batch in 1..=3 {
+        envelope.push_frame(&mixed(batch, NOON + batch)).unwrap();
+    }
+    host.engine.prepare(NOON + 10, &envelope).unwrap();
+    for id in &ids {
+        assert!(host.engine.poll(*id, NOON + SECOND).is_err());
+    }
+    host.engine.abort_append();
+    for id in &ids {
+        assert!(host.engine.poll(*id, NOON + SECOND).unwrap().is_none());
+    }
+    host.engine.prepare(NOON + SECOND, &envelope).unwrap();
+    host.engine.commit_append().unwrap();
+    for id in ids {
+        assert!(host.engine.poll(id, NOON + 2 * SECOND).unwrap().is_some());
+    }
+}
+
+#[test]
+fn one_envelope_can_outgrow_the_delta_queue_without_lagging_a_reader() {
+    let mut host = Host::new();
+    let id = host
+        .engine
+        .follow(
+            host_plan(0),
+            TimeRange::live(NOON - SECOND),
+            CompactConfig::new(),
+            NOON,
+        )
+        .unwrap();
+    host.read(id);
+    host.engine.take_history(id).unwrap();
+    // Each series fits inside its own point limit. The envelope as a whole
+    // produces more than the default queue of 4,096 deltas.
+    let mut envelope = Envelope::new(&system(1)).unwrap();
+    for batch in 1..=5 {
+        let scope = format!("a/p{batch}");
+        let mut frame = Frame::new(1, batch);
+        for i in 1..=1024 {
+            frame = frame.delta(NOON + i, &scope, "requests", 1);
+        }
+        envelope.push_frame(&frame.encode()).unwrap();
+    }
+    host.engine.prepare(NOON + 1024, &envelope).unwrap();
+    host.engine.commit_append().unwrap();
+    let frame = host.engine.poll(id, NOON + 2 * SECOND).unwrap().unwrap();
+    assert_eq!(Answer::of(&frame).total(), 5 * 1024);
+}

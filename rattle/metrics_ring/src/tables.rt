@@ -253,7 +253,7 @@ impl Tables {
         let mut budget = budget;
         budget.settle();
         let mut prefixes = Slab::new(of.max_prefixes)?;
-        let root = prefixes.insert(0, Prefix::new(None, "")?).ok()?;
+        let root = prefixes.insert(0, Prefix::new(None, "")?, None).ok()?;
         Some(Tables {
             limits, budget, exact: Slab::new(of.max_series)?, overflow: Slab::new(limits.overflow_slots())?, detail: 0, unused: 0,
             prefixes, root, events: Slab::new(of.max_events)?,
@@ -300,7 +300,7 @@ impl Tables {
         let bytes = series.charged();
         let has_room = match self.prefixes.get(node) { Some(prefix) => prefix.series < self.limits.of.max_series_per_scope, None => false };
         if !has_room || bytes == u64::MAX || self.budget.left() < bytes || self.exact.is_full() { return Err(Some(series)); }
-        let at = self.exact.insert(tag, series)?;
+        let at = self.exact.insert(tag, series, None)?;
         self.budget.charge(bytes);
         let next = list_exact(&mut self.prefixes, node, at);
         self.exact.join(None, at, next);
@@ -325,7 +325,7 @@ impl Tables {
             None => false,
         };
         if !has_room || bytes == u64::MAX || self.budget.left() < bytes || self.overflow.is_full() { return Err(Some(series)); }
-        let at = self.overflow.insert(tag, series)?;
+        let at = self.overflow.insert(tag, series, None)?;
         self.budget.charge(bytes);
         let next = list_overflow(&mut self.prefixes, node, at, is_floor);
         if !is_floor { self.detail = self.detail.saturating_add(1); }
@@ -404,7 +404,7 @@ impl Tables {
         let bytes = text_bytes(text);
         if self.budget.left() < bytes { return Err(self.full(bytes)); }
         let made = Prefix::new(Some(parent), text).ok_or(Refusal::Allocation)?;
-        let made = self.prefixes.insert(tag, made).map_err(|_| Refusal::Allocation)?;
+        let made = self.prefixes.insert(tag, made, None).map_err(|_| Refusal::Allocation)?;
         self.budget.charge(bytes);
         let next = list_child(&mut self.prefixes, parent, made);
         self.prefixes.join(None, made, next);
@@ -534,14 +534,14 @@ impl Tables {
     }
 
     /// Stores an event as the newest of its prefix, if there is room.
-    pub fn add_event(&mut self, tag: u64, stored: StoredEvent) -> Option<EventSlot>
+    pub fn add_event(&mut self, tag: u64, stored: StoredEvent, generation: Option<u32>) -> Option<EventSlot>
         ensures { specs.ledger.Apart self.old self.new }
         ensures scopes { specs.ledger.Scopes self.old self.new }
     {
         let node = stored.node;
         let bytes = stored.bytes;
         if self.prefixes.get(node)?.events >= self.limits.of.max_events_per_scope || self.budget.left() < bytes { return None; }
-        let index = self.events.insert(tag, stored).ok()?;
+        let index = self.events.insert(tag, stored, generation).ok()?;
         self.budget.charge(bytes);
         let last = list_event(&mut self.prefixes, node, index, bytes);
         self.events.join(last, index, None);

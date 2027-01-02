@@ -1,0 +1,141 @@
+//! Outcomes in application order. A folded target remains addressable until the write ends.
+//! The wire location identifies the original input even when groups interleave by timestamp.
+
+use crate::adapter;
+use crate::delta::IngestDelta;
+use crate::journal::{Journal, Op};
+use crate::series::PointKind;
+use crate::source::CommitSummary;
+use crate::table::HotRing;
+
+#[derive(Copy, Clone, Drop)]
+pub enum Dropped { Outside, Late, Kind, Range, Cardinality, Bytes, UnmatchedEnd }
+
+#[derive(Drop)]
+pub enum Outcome {
+    /// Index in the journal. Window::stored borrows the actual target and increase.
+    Stored(usize),
+    /// Bit i means the marker ended StreamKind i. Repeated markers change no kinds.
+    Ended(u8),
+    Dropped(Dropped),
+}
+
+#[derive(Drop)]
+pub struct Sample { pub group: usize, pub point: usize, pub outcome: Outcome, pub mark: Option<crate::key::PrefixKey> }
+
+#[derive(Drop)]
+pub(crate) struct Trace {
+    active: bool,
+    pub(crate) failed: bool,
+    pub(crate) held: u64,
+    pub(crate) samples: Vec<Sample>,
+    pub(crate) marks: Vec<usize>,
+    first: u64,
+    /// Only allocated if a cumulative increase made in this write leaves
+    /// the ring. Index by cursor within the write, never by absolute cursor.
+    pub(crate) displaced: Vec<usize>,
+}
+
+impl Trace {
+    pub(crate) fn direct() -> Trace { Trace { active: false, failed: false, held: 0, samples: Vec::new(), marks: Vec::new(), first: 0, displaced: Vec::new() } }
+    pub(crate) fn begin(&mut self, first: u64) {
+        self.active = true;
+        self.failed = false;
+        self.held = 0;
+        self.first = first;
+        self.samples.truncate(0);
+        self.marks.truncate(0);
+        self.displaced.truncate(0);
+    }
+
+    pub(crate) fn sample(&mut self, ring: &HotRing, group: usize, point: usize, log: &Journal, start: usize, before: CommitSummary, after: &CommitSummary) {
+        if !self.active || self.failed { return; }
+        let Some(outcome) = resolve(ring, log, start, before, after, self) else { self.failed = true; return; };
+        if before.folded != after.folded || before.dropped_cardinality != after.dropped_cardinality {
+            if self.marks.try_push(self.samples.len()).is_err() { self.failed = true; return; }
+        }
+        if self.samples.try_push(Sample { group, point, outcome, mark: None }).is_err() { self.failed = true; }
+    }
+
+    pub(crate) fn finish(&mut self, ring: &mut HotRing, batch: &metrics_wire::batch::Batch, from: usize) {
+        for at in from..self.marks.len() {
+            let Some(index) = self.marks.get(at) else { break; };
+            let Some(sample) = self.samples.get_mut(*index) else { break; };
+            let Some(group) = batch.groups().get(sample.group) else { break; };
+            sample.mark = ring.hold_mark(group.scope().as_str());
+        }
+    }
+
+    /// Hold only the target of each mark, so other flushed identities can
+    /// still be reclaimed. Release it on both abort and publication.
+    pub(crate) fn marks_until(&self, ring: &mut HotRing, from: usize, end: usize, publish: bool) -> usize {
+        let mut next = from;
+        for at in from..self.marks.len() {
+            let Some(index) = self.marks.get(at) else { break; };
+            if *index >= end { break; }
+            next = at.saturating_add(1);
+            let Some(sample) = self.samples.get(*index) else { continue; };
+            let Some(node) = sample.mark.and_then(|key| ring.prefix_slot(key)) else { continue; };
+            if publish {
+                if let Some(prefix) = ring.tables.prefixes.get(node) {
+                    let folded = matches!(&sample.outcome, Outcome::Stored(_));
+                    let overflow = if folded { Some(ring.now_ms) } else { prefix.last_overflow_ms };
+                    let drop = if folded { prefix.last_cardinality_drop_ms } else { Some(ring.now_ms) };
+                    ring.tables.set_marks(node, overflow, drop);
+                }
+            }
+            ring.release(node);
+        }
+        next
+    }
+}
+
+impl HotRing {
+    pub(crate) fn hold_mark(&mut self, scope: &str) -> Option<crate::key::PrefixKey> {
+        let node = self.nearest(scope);
+        let key = self.prefix_key(node)?;
+        self.tables.hold(node);
+        Some(key)
+    }
+}
+
+fn resolve(ring: &HotRing, log: &Journal, start: usize, before: CommitSummary, after: &CommitSummary, trace: &mut Trace) -> Option<Outcome> {
+    if after.stored == before.stored && after.folded == before.folded {
+        return Some(Outcome::Dropped(
+            if before.dropped_future != after.dropped_future { Dropped::Outside }
+            else if before.dropped_late != after.dropped_late { Dropped::Late }
+            else if before.dropped_kind != after.dropped_kind { Dropped::Kind }
+            else if before.dropped_range != after.dropped_range { Dropped::Range }
+            else if before.dropped_cardinality != after.dropped_cardinality { Dropped::Cardinality }
+            else if before.dropped_bytes != after.dropped_bytes { Dropped::Bytes }
+            else { Dropped::UnmatchedEnd }
+        ));
+    }
+    let mut ended = 0u8;
+    for at in start..log.len() {
+        match log.get(at)? {
+            // Preserve the store's byte budget for outstanding Delta buckets.
+            // Flushed points release their charge, and joining keeps the old
+            // observations in the merged histogram, charged by the series.
+            Op::Popped(_, old, Some(Some(buckets))) if old.kind == PointKind::Delta && old.cursor > ring.flushed => {
+                trace.held = trace.held.saturating_add(adapter::heap_bytes(buckets));
+            }
+            Op::Popped(_, old, Some(Some(_))) if old.kind != PointKind::Delta && old.cursor >= trace.first => {
+                let index = usize::try_from(old.cursor.saturating_sub(trace.first)).ok()?;
+                if index >= trace.displaced.len() { trace.displaced.try_resize(index.checked_add(1)?, 0usize).ok()?; }
+                *trace.displaced.get_mut(index)? = at;
+            }
+            Op::Joined(_, _, _, _, _) => return Some(Outcome::Stored(at)),
+            Op::Pushed(id, delta) => {
+                if let IngestDelta::Point { kind: PointKind::EndOfSeries, .. } = delta {
+                    let series = ring.tables.series_of(*id)?;
+                    ended |= 1u8.checked_shl(series.kind as u32).unwrap_or(0);
+                } else {
+                    return Some(Outcome::Stored(at));
+                }
+            }
+            _ => (),
+        }
+    }
+    Some(Outcome::Ended(ended))
+}

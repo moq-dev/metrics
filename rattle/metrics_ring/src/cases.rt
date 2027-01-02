@@ -6,6 +6,7 @@ use metrics_wire::batch::Batch;
 use metrics_wire::model::*;
 use metrics_core::{Grant, PrincipalRole, ScopeKind, ScopeSelector};
 use crate::identity::SeriesClass;
+use crate::delta::IngestDelta;
 use crate::key::CollectorTime;
 use crate::limits::{Limits, LimitsConfig};
 use crate::seed::HashSeed;
@@ -182,6 +183,120 @@ pub fn ring_cases(data: &[u8]) -> u64 {
         let Some(rest) = data.get(cut..) else { break; };
         if !is_std_sip(mix(cut as u64, data.len() as u64), rest) { return 0; }
     }
+    if data.is_empty() && (resolved().is_none() || frame_marks().is_none() || intervals().is_none()) { return 0; }
     if folds().is_none() || !crate::prefix::is_kept_sized() { return 0; }
     run(data).unwrap_or(0)
+}
+
+/// The seventh cumulative histogram displaces the first. Both contributions
+/// must still be readable before the writer encodes the envelope.
+fn resolved() -> Option<()> {
+    let mut window = crate::table::Window::new(small_ring()?);
+    let source = source(Labels::empty());
+    let run = RunId::new(1).ok()?;
+    window.begin(CollectorTime::new(100_000)).ok()?;
+    for index in 1..=7u64 {
+        let mut frame = Batch::new(run, index);
+        frame.push_sample(sample(6, 0, 100_000u64.saturating_add(index), 1).ok()?).ok()?;
+        frame.push_event(Event::new(1, 100_000, "edge", "start", Labels::empty()).ok()?).ok()?;
+        if !matches!(window.apply(&source, &frame), IngestOutcome::Committed(_)) { return None; }
+    }
+    if !matches!(window.events().first(), Some(crate::event::EventResult::Kept)) ||
+        !matches!(window.events().last(), Some(crate::event::EventResult::Duplicate)) { return None; }
+    for (index, sample) in window.samples().iter().enumerate() {
+        let crate::write::Outcome::Stored(at) = &sample.outcome else { return None; };
+        let (_, increase) = window.stored(*at)?;
+        if increase?.count() != (if index == 0 { 3 } else { 0 }) { return None; }
+    }
+    if window.samples().len() != 7 { return None; }
+    window.abort();
+    if window.get().series_count() == 0 && window.get().event_count() == 0 { Some(()) } else { None }
+}
+
+/// The first frame fills both child slots. Only the second loses a gauge,
+/// folds a Delta and drops an event. Drain as a live reader between them.
+fn frame_marks() -> Option<()> {
+    let mut window = crate::table::Window::new(small_ring()?);
+    let source = source(Labels::empty());
+    let run = RunId::new(1).ok()?;
+    let now = CollectorTime::new(100_000);
+    let mut first = Batch::new(run, 1);
+    first.push_sample(sample(0, 0, 100_000, 1).ok()?).ok()?;
+    first.push_sample(sample(0, 1, 100_000, 1).ok()?).ok()?;
+    first.push_event(Event::new(1, 100_000, "cdn/a/one", "open", Labels::empty()).ok()?).ok()?;
+    let mut second = Batch::new(run, 2);
+    second.push_sample(sample(4, 2, 100_000, 1).ok()?).ok()?;
+    second.push_sample(sample(0, 2, 100_000, 1).ok()?).ok()?;
+    second.push_sample(sample(0, 2, 100_001, 1).ok()?).ok()?;
+    second.push_event(Event::new(1, 100_000, "cdn/a/one", "open", Labels::empty()).ok()?).ok()?;
+    second.push_event(Event::new(2, 100_000, "cdn/a/three", "open", Labels::empty()).ok()?).ok()?;
+    for abort in [true, false] {
+        window.begin(now).ok()?;
+        if !matches!(window.apply(&source, &first), IngestOutcome::Committed(_)) { return None; }
+        let (samples, events) = (window.samples().len(), window.events().len());
+        if !matches!(window.apply(&source, &second), IngestOutcome::Committed(_)) { return None; }
+        // Exact deltas keep their interval. The folded point and the next
+        // contribution to its step may cover unrelated intervals.
+        let mut joined = false;
+        let mut folded = false;
+        for sample in window.samples() {
+            if let crate::write::Outcome::Stored(at) = &sample.outcome {
+                match window.stored(*at)?.0 {
+                    IngestDelta::Point { series, start_ms, .. } if series.is_overflow() => {
+                        if start_ms.is_some() { return None; }
+                        folded = true;
+                    }
+                    IngestDelta::Point { start_ms: Some(99_000), .. } => (),
+                    IngestDelta::Joined { series, .. } if series.is_overflow() => joined = true,
+                    _ => return None,
+                }
+            }
+        }
+        if !folded || !joined { return None; }
+        if abort {
+            window.abort();
+            if window.get().prefix_count() != 1 || window.idle()?.next_delta().is_some() { return None; }
+            continue;
+        }
+        let (end, last) = (window.samples().len(), window.events().len());
+        let mut publication = window.commit()?;
+        publication.publish(samples, events);
+        let ring = publication.ring();
+        let key = ring.find_prefix("cdn/a")?;
+        for _ in 0..3 { ring.next_delta()?; }
+        if ring.next_delta().is_some() || ring.last_event_drop_ms(key).is_some() ||
+            ring.last_overflow_ms(key).is_some() || ring.last_cardinality_drop_ms(key).is_some() { return None; }
+        publication.publish(end, last);
+        let ring = publication.ring();
+        if ring.last_event_drop_ms(key) != Some(100_000) || ring.last_event_drop_seq(key) != 1 ||
+            ring.last_overflow_ms(key) != Some(100_000) || ring.last_cardinality_drop_ms(key) != Some(100_000) { return None; }
+    }
+    Some(())
+}
+
+/// A seventh Delta displaces the first. An aborted append must restore its
+/// exact interval together with the point that carried it.
+fn intervals() -> Option<()> {
+    let mut window = crate::table::Window::new(small_ring()?);
+    let source = source(Labels::empty());
+    let run = RunId::new(1).ok()?;
+    let now = CollectorTime::new(100_000);
+    let mut first = Batch::new(run, 1);
+    for at in 100_000..100_006u64 {
+        first.push_sample(sample(0, 0, at, 1).ok()?).ok()?;
+    }
+    window.begin(now).ok()?;
+    if !matches!(window.apply(&source, &first), IngestOutcome::Committed(_)) { return None; }
+    window.commit()?.publish(6, 0);
+    let key = window.get().next_series(None)?;
+    let mut next = Batch::new(run, 2);
+    next.push_sample(sample(0, 0, 100_006, 2).ok()?).ok()?;
+    window.begin(now).ok()?;
+    if !matches!(window.apply(&source, &next), IngestOutcome::Committed(_)) { return None; }
+    if window.get().point_start_ms(key, 0) != Some(99_001) { return None; }
+    window.abort();
+    for i in 0..6u32 {
+        if window.get().point_start_ms(key, i) != Some(99_000u64.saturating_add(i as u64)) { return None; }
+    }
+    Some(())
 }

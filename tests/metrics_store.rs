@@ -1,5 +1,7 @@
 #[path = "common/alloc.rs"]
 mod alloc;
+#[path = "metrics_store/append.rs"]
+mod append;
 #[path = "common/fuzz.rs"]
 mod fuzz;
 #[path = "../rattle/metrics_store/native_ffi/mod.rs"]
@@ -238,12 +240,14 @@ fn a_segment_opens_only_after_retirement_and_a_successful_reservation() {
     let mut journal = Journal::new();
     let mut envelope = Envelope::new(&system(7)).unwrap();
     envelope.push_frame(&script()[0].frame).unwrap();
-    engine.admit(NOW, &envelope).unwrap();
-    let record = engine.record(NOW, &envelope).unwrap();
+    let record = engine.prepare(NOW, &envelope).unwrap();
     journal.append(&engine).unwrap();
     assert_eq!(journal.next(&mut engine, NOW), Err(StoreError::Invalid));
     journal.appended(record.len() as u64).unwrap();
-    engine.apply(NOW, &envelope).unwrap();
+    engine.commit_append().unwrap();
+    let mut next = Envelope::new(&system(8)).unwrap();
+    next.push_frame(&Frame::new(1, 1).delta(NOW, "a", "new", 1).encode())
+        .unwrap();
     loop {
         let request = journal.next(&mut engine, NOW).unwrap();
         assert_eq!(journal.append(&engine), Err(StoreError::Invalid));
@@ -254,7 +258,14 @@ fn a_segment_opens_only_after_retirement_and_a_successful_reservation() {
                 assert_eq!(journal.next(&mut engine, NOW), Ok(request));
                 journal.persisted(&mut engine, NOW).unwrap();
                 if request == Persist::Checkpoint {
+                    // Only the journal knows that retirement is outstanding.
+                    let before = engine.ring_bytes();
+                    engine.prepare(NOW, &next).unwrap();
                     assert_eq!(journal.append(&engine), Err(StoreError::Invalid));
+                    engine.abort_append();
+                    assert_eq!(engine.ring_bytes(), before);
+                    assert_eq!(engine.logged(), 1);
+                    assert_eq!(journal.repair(), None);
                 }
             }
             Persist::Retire => {
@@ -266,8 +277,12 @@ fn a_segment_opens_only_after_retirement_and_a_successful_reservation() {
         }
     }
     assert_eq!(journal.next(&mut engine, NOW), Ok(Persist::Committed));
+    let record = engine.prepare(NOW, &next).unwrap();
     journal.append(&engine).unwrap();
     assert_eq!(journal.active(), Some("00000000000000000002.log"));
+    journal.appended(record.len() as u64).unwrap();
+    engine.commit_append().unwrap();
+    assert_eq!(engine.logged(), 2);
 }
 
 #[test]
@@ -1327,8 +1342,8 @@ fn an_engine_without_memory_refuses_or_halts() {
             let envelope = envelope();
             let (result, refused) = alloc::refuse(after, refusal, || {
                 engine.admit(NOW, &envelope)?;
-                let record = engine.record(NOW, &envelope)?;
-                engine.apply(NOW, &envelope)?;
+                let record = engine.prepare(NOW, &envelope)?;
+                engine.commit_append()?;
                 engine.seal(NOW)?;
                 Ok::<_, StoreError>(record)
             });
@@ -2503,12 +2518,12 @@ fn a_mark_at_the_flush_clock_counts_even_after_restart() {
 
 #[test]
 fn only_a_zero_filled_partial_header_can_end_the_last_segment() {
-    let engine = Engine::new(small(LOGGED), 1, 2, NOW).unwrap();
+    let mut engine = Engine::new(small(LOGGED), 1, 2, NOW).unwrap();
     let mut envelope = Envelope::new(&system(1)).unwrap();
     envelope
         .push_frame(&Frame::new(1, 1).delta(NOW, "a", "x", 1).encode())
         .unwrap();
-    let record = engine.record(NOW, &envelope).unwrap();
+    let record = engine.prepare(NOW, &envelope).unwrap();
     for cut in 0..8 {
         let mut log = record.clone();
         log.extend_from_slice(&record[..cut]);

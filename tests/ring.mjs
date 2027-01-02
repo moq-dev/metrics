@@ -352,14 +352,13 @@ test("seeded histograms are remembered on eviction and a baseline never subtract
 	assert.deepEqual([0, 2].map(i => pointKind(ring, key, i)), ["Baseline", "Baseline"]);
 });
 
-test("admission uses the incoming clock and skips future histogram storage", () => {
+test("ingest uses the incoming clock and skips future histogram storage", () => {
 	const config = { max_emitters: 1, window_ms: 1000n, idle_ttl_ms: 1000n, max_future_ms: 0n };
 	const size = HotRing.memory_bytes(newRing(NOW, [16_000_000n, 8, 8, 8], config));
 	const ring = newRing(NOW, [size, 8, 8, 8], config);
 	const batch = (id, at) => push(newBatch(id), at, "a", "h", delta(), wire.SampleValue.make("Histogram", { _0: snapshot(1) }));
 	for (const [id, now] of [[1n, NOW], [2n, NOW + 1001n]]) {
 		const next = batch(id, now + 1n);
-		assert.equal(api.split(HotRing.can_admit(ring, clock(now), root(id), next)).tag, "Ok");
 		assert.equal(outcome(HotRing.ingest(ring, clock(now), root(id), next)), "Committed 0 0 1 0 0");
 	}
 	const { fields } = own.LimitsConfig.split(own.LimitsConfig.new(16_000_000n, 8, 8, 8));

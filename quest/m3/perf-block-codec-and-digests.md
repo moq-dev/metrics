@@ -24,7 +24,7 @@ Decided 2027-01-02 (`Maintainer:`, `/quest-plan` full hot-path physics suite; `O
   - Otherwise keep the local copy, record the numbers in the PR, and file the gap on `kixel-ai/snek` with this implementation as the proposed fix. Either result closes #164.
 - **2. Context-reused `zstd` without redundant zero-fill (`rattle/metrics_block/ffi/zstd.rs`, `rattle/metrics_server/native_ffi/seam.c`, `rattle/metrics_server/src/zstd.rt`):**
   - Reuse thread-local `ZSTD_CCtx` and `ZSTD_DCtx` (`ZSTD_compressCCtx` / `ZSTD_decompressDCtx`) in both `seam.c:343-351` and `ffi/zstd.rs:42-70` (eliminating per-page ~1–4 MB `CCtx` and ~128 KB `DCtx` allocations/frees inside libzstd).
-  - Eliminate `to.resize(room, 0u8)` / `zeros(bound)` / `zeros(raw_len)` pre-zeroing (`ffi/zstd.rs:28`, `metrics_server/src/zstd.rt:11, 20`) where safe (writing into uninitialized capacity or passing exact output length after compression, and shrinking oversized capacity if retained).
+  - ✅ Eliminate `to.resize(room, 0u8)` in `ffi/zstd.rs` where safe. The server-side `zeros(bound)` / `zeros(raw_len)` pre-zeroing remains with the context-reuse work.
 - **3. Flat in-memory `Index` arenas & single-pass `Index::open` (`rattle/metrics_block/src/{index,model,wire}.rt`):**
   - Replace 5,000+ individual `String` heap allocations (`Dictionary`: `Vec<String>`) and 40,000+ individual `Vec<LabelId>` heap allocations (`Header.key.labels`) with one flat UTF-8 byte buffer + `Vec<u32>` offsets for strings and one flat `Vec<LabelId>` + `(start, len)` spans for header labels (dropping 45,000+ heap allocs on 40k-series `Index::open` to ~6!).
   - Fuse the 5 separate validation and directory passes in `Index::open` / `valid_index_parts` (`index.rt:104-171, 372-386`) into a single streaming pass over headers, and pre-reserve vector capacities bounded by remaining input byte ratios (eliminating the `MAX_RESERVED = 4096` 4× reallocation copies in `wire.rt:115-128` while staying OOM/zip-bomb safe).
@@ -34,7 +34,7 @@ Decided 2027-01-02 (`Maintainer:`, `/quest-plan` full hot-path physics suite; `O
   - In `build.rt:87-109, 205-213`: eliminate the scratch serialization only while preserving footer validation and the upper bound used by `Draft::footer_bound`, use in-place insertion sort for small per-series label lists (eliminating 40k heap `Slots` allocations), and pre-reserve output buffers in `Index::seal` (`block.rt:108`).
   - In `scaled.rt:63-91`: determine the minimal lossless decimal precision (`0..=9`) in a single zero-alloc scan over the floats before allocating one exact-sized `Vec<i64>` (eliminating up to 10 trial `Vec` allocations and `Values::positives`'s 3× vector copies).
 - **5. Verification & physics hillclimb:**
-  - Freeze `just bench-block` as the benchmark harness (adding a multi-label + scope `select` row and a `build` throughput row).
+  - ✅ Freeze `just bench-block` as the benchmark harness (adding a multi-label + scope `select` row and a `build` throughput row).
   - Run ≥ 5 alternating A/B trials via `quest gate` per change, reporting median and range, and revert non-wins.
   - Preserve every `metrics_block` formal proof (including `crc32c`, `sha256` wherever it then lives, `Sealed`, `valid_index`, `Columns`, `Chunk`, heap-limit fuzzing, OOM refusal sweeps, and wasm32 parity). Regenerate and publish MIR across all affected crates; pass `nix develop --command just ci`.
 

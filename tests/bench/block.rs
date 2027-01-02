@@ -190,7 +190,26 @@ const WORKLOADS: [Workload; 3] = [
     },
 ];
 
-fn block(workload: &Workload, only: Option<usize>) -> (Block, u64) {
+const MULTI_LABEL_WORKLOAD: Workload = Workload {
+    name: "40,000 broadcasts' series, two labels",
+    series: 40_000,
+    samples: 60,
+    step_ms: 10_000,
+    jitter_ms: 0,
+    named: |at| {
+        let broadcast = at / 8;
+        let id = (broadcast as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        (
+            format!("tenant-{:02}/room/{id:016x}", broadcast % 50),
+            vec![
+                ("region", format!("region-{}", broadcast % 5)),
+                ("host", format!("host-{:04}", broadcast % 100)),
+            ],
+        )
+    },
+};
+
+fn builder(workload: &Workload, only: Option<usize>) -> (BlockBuilder, u64) {
     let rng = &mut Rng(42);
     let meta = Meta {
         resolution: Resolution::Raw,
@@ -253,6 +272,11 @@ fn block(workload: &Workload, only: Option<usize>) -> (Block, u64) {
             .unwrap();
         raw += workload.samples as u64;
     }
+    (builder, raw)
+}
+
+fn block(workload: &Workload, only: Option<usize>) -> (Block, u64) {
+    let (builder, raw) = builder(workload, only);
     let draft = builder.build().unwrap();
     let pages = (0..)
         .map_while(|at| draft.page(at))
@@ -372,9 +396,10 @@ fn main() {
             }],
             range: TimeRange::live(0),
         };
+        assert!(index.select(query()).unwrap().count() > 0);
         let select = best(|| index.select(query()).unwrap());
         println!(
-            "| {} | {samples} | {:.2} | {:.1}% | {:.1} ms | {:.0} M samples/s | {:.0} µs |",
+            "| {} | {samples} | {:.2} | {:.1}% | {:.1} ms | {:.0} M samples/s | {:.2} µs |",
             workload.name,
             total as f64 / samples as f64,
             100.0 * footer as f64 / total as f64,
@@ -383,6 +408,52 @@ fn main() {
             select * 1e6,
         );
     }
+
+    let (multi_block, _) = block(&MULTI_LABEL_WORKLOAD, None);
+    let multi_index = Index::open(&multi_block.bytes, multi_block.bytes.len() as u64).unwrap();
+    let multi_query = || Query {
+        scope: Some(ScopeSelector::new(ScopeKind::Recursive, "tenant-01").unwrap()),
+        class: None,
+        metric: Some("load".into()),
+        labels: vec![
+            Label {
+                key: "host".into(),
+                value: "host-0001".into(),
+                is_folded: false,
+            },
+            Label {
+                key: "region".into(),
+                value: "region-1".into(),
+                is_folded: false,
+            },
+        ],
+        range: TimeRange::live(0),
+    };
+    assert!(multi_index.select(multi_query()).unwrap().count() > 0);
+    let multi = best(|| multi_index.select(multi_query()).unwrap());
+    println!("Multi-label + scope select: {:.2} µs", multi * 1e6);
+
+    let build_workload = &WORKLOADS[0];
+    let mut builders: Vec<_> = (0..5).map(|_| builder(build_workload, None).0).collect();
+    let build = best(|| builders.pop().unwrap().build().unwrap());
+    println!(
+        "\nBuild: {:.0} series/s ({:.1} ms for {} series)",
+        build_workload.series as f64 / build,
+        build * 1e3,
+        build_workload.series,
+    );
+
+    let zraw: Vec<u8> = (0..1 << 20)
+        .map(|at: u32| (at.wrapping_mul(0x9e37_79b9) >> 24) as u8)
+        .collect();
+    let zstored = zstd::compress(&zraw, LEVEL).unwrap();
+    let zcompress = best(|| zstd::compress(&zraw, LEVEL));
+    let zdecompress = best(|| zstd::decompress(&zstored, zraw.len() as u32));
+    println!(
+        "Zstd: compress {:.0} MB/s, decompress {:.0} MB/s",
+        zraw.len() as f64 / zcompress / 1e6,
+        zraw.len() as f64 / zdecompress / 1e6,
+    );
 
     println!(
         "\n| Floats, 100 series of 3,600 | Gorilla's bits | and zstd | XOR in whole bytes and zstd | as `Values::reals` holds them, and zstd |"

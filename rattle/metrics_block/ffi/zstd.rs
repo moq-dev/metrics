@@ -2,6 +2,7 @@
 //! nothing about it, so `Page::holds` checks what goes in, and the page decoders take whatever comes out.
 
 use core::ffi::{c_int, c_uint, c_void};
+use core::mem::MaybeUninit;
 
 #[link(name = "zstd")]
 unsafe extern "C" {
@@ -24,16 +25,24 @@ const ZSTD_CONTENTSIZE_ERROR: u64 = u64::MAX - 1;
 
 /// `None` if there is no memory, or the library refuses the bytes.
 fn filled(room: usize, run: impl FnOnce(*mut c_void, usize) -> usize) -> Option<Vec<u8>> {
-    let mut to = Vec::new();
+    // The foreign call writes exactly the prefix it reports. Keeping the vector length at zero until that report means
+    // an error or a short write never exposes an uninitialized byte to Rust or to a destructor.
+    let mut to = Vec::<MaybeUninit<u8>>::new();
     to.try_reserve_exact(room).ok()?;
-    to.resize(room, 0u8);
-    let len = run(to.as_mut_ptr().cast(), to.len());
+    let ptr = to.as_mut_ptr().cast::<u8>();
+    let capacity = to.capacity();
+    let len = run(ptr.cast(), room);
     // SAFETY: it takes any number.
     if unsafe { ZSTD_isError(len) } != 0 {
         return None;
     }
-    to.truncate(len);
-    Some(to)
+    if len > room {
+        return None;
+    }
+    // SAFETY: zstd initialized every byte in the reported prefix, and no byte beyond that prefix is made readable. The
+    // allocation came from this vector and has the same capacity and element alignment.
+    core::mem::forget(to);
+    Some(unsafe { Vec::from_raw_parts(ptr, len, capacity) })
 }
 
 pub fn compress(raw: &[u8], level: i32) -> Option<Vec<u8>> {

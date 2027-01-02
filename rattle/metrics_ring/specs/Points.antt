@@ -1,0 +1,315 @@
+-- Specification for typed compact `PointRing` storage with RLE `start_ms` and lossless `extras` fallback.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌, ◌^◌, ◌<◌, ◌≤◌
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌, not
+from native.Bool use eqb, leb, ltb
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from native.List use get_elem?, length, set, take
+from std.Option use Option, none, some
+from RattleGenerated.Prelude use None, Some, ⊤, ◌≡◌, ◌⊎◌
+from Rattle.core.specs.Numbers.Int use Fits
+from Rattle.metrics_core.specs.Varint use unzigzag, zigzag
+from Rattle.metrics_core.types use number-Finite, number-NonNegativeFinite
+from Rattle.metrics_wire.types use model-CounterValue, model-GaugeValue
+from Rattle.metrics_ring.specs.Chunks use MAX_CHUNKED_CAP
+from Rattle.metrics_ring.specs.Parts use PointParts, RingParts
+from Rattle.metrics_ring.specs.Ring use newest, newest_off, oldest, oldest_off
+from Rattle.metrics_ring.specs.Series use histogrammed
+use Rattle.metrics_ring.types as types
+from Rattle.metrics_ring.types use
+    points-ChunkTable, points-Extra, points-Header, points-PointSlots, points-Slot20, points-SmallPoints, points-StartRule, points-StartRun,
+    series-Point, series-PointKind, series-PointValue, series-StreamKind
+
+abbrev pub MAX_TS : ℕ
+MAX_TS = 281474976710655
+
+abbrev pub MAX_CURSOR : ℕ
+MAX_CURSOR = 35184372088831
+
+abbrev pub U64_MOD : ℕ
+U64_MOD = 18446744073709551616
+
+abbrev pub is_delta_kind : series-StreamKind → Bool
+is_delta_kind types.series-StreamKind.DeltaInteger = true
+is_delta_kind types.series-StreamKind.DeltaFloat = true
+is_delta_kind types.series-StreamKind.DeltaHistogram = true
+is_delta_kind _ = false
+
+abbrev pub kind_code : series-PointKind → ℕ
+kind_code types.series-PointKind.Delta = 0
+kind_code types.series-PointKind.Baseline = 1
+kind_code types.series-PointKind.Start = 2
+kind_code types.series-PointKind.Increase = 3
+kind_code types.series-PointKind.Reset = 4
+kind_code types.series-PointKind.Gauge = 5
+kind_code types.series-PointKind.EndOfSeries = 6
+
+abbrev pub decode_kind : ℕ → series-PointKind
+decode_kind n =
+    cond (eqb n 0) types.series-PointKind.Delta
+    (cond (eqb n 1) types.series-PointKind.Baseline
+    (cond (eqb n 2) types.series-PointKind.Start
+    (cond (eqb n 3) types.series-PointKind.Increase
+    (cond (eqb n 4) types.series-PointKind.Reset
+    (cond (eqb n 5) types.series-PointKind.Gauge
+    types.series-PointKind.EndOfSeries)))))
+
+abbrev pub rule_eq : points-StartRule → points-StartRule → Bool
+rule_eq types.points-StartRule.None types.points-StartRule.None = true
+rule_eq (types.points-StartRule.Fixed a) (types.points-StartRule.Fixed b) = eqb a b
+rule_eq (types.points-StartRule.Window a) (types.points-StartRule.Window b) = eqb a b
+rule_eq _ _ = false
+
+abbrev pub rule_of : series-StreamKind → ℕ → Option ℕ → points-StartRule
+rule_of _ _ None = types.points-StartRule.None
+rule_of kind ts (Some s) = cond (is_delta_kind kind && leb s ts) (types.points-StartRule.Window (ts - s)) (types.points-StartRule.Fixed s)
+
+abbrev pub resolve_start : points-StartRule → ℕ → Option ℕ
+resolve_start types.points-StartRule.None _ = None
+resolve_start (types.points-StartRule.Fixed s) _ = Some s
+resolve_start (types.points-StartRule.Window w) ts = cond (leb w ts) (Some (ts - w)) None
+
+abbrev pub value_matches_kind : series-StreamKind → series-PointValue → Bool
+value_matches_kind types.series-StreamKind.DeltaInteger (types.series-PointValue.Counter (model-CounterValue.Integer _)) = true
+value_matches_kind types.series-StreamKind.CumulativeInteger (types.series-PointValue.Counter (model-CounterValue.Integer _)) = true
+value_matches_kind types.series-StreamKind.DeltaFloat (types.series-PointValue.Counter (model-CounterValue.Float _)) = true
+value_matches_kind types.series-StreamKind.CumulativeFloat (types.series-PointValue.Counter (model-CounterValue.Float _)) = true
+value_matches_kind types.series-StreamKind.GaugeInteger (types.series-PointValue.Gauge (model-GaugeValue.Integer _)) = true
+value_matches_kind types.series-StreamKind.GaugeFloat (types.series-PointValue.Gauge (model-GaugeValue.Float _)) = true
+value_matches_kind types.series-StreamKind.DeltaHistogram types.series-PointValue.Histogram = true
+value_matches_kind types.series-StreamKind.CumulativeHistogram types.series-PointValue.Histogram = true
+value_matches_kind _ _ = false
+
+abbrev pub is_end_kind : series-PointKind → Bool
+is_end_kind types.series-PointKind.EndOfSeries = true
+is_end_kind _ = false
+
+abbrev pub is_end_value : series-PointValue → Bool
+is_end_value types.series-PointValue.EndOfSeries = true
+is_end_value _ = false
+
+abbrev pub fits_compact : series-StreamKind → series-Point → Bool
+fits_compact kind point =
+    leb point.timestamp_ms MAX_TS && leb point.cursor MAX_CURSOR
+    && cond (is_end_kind point.kind) (is_end_value point.value) (value_matches_kind kind point.value)
+
+abbrev pub ValidValue : series-PointValue → Type 0
+ValidValue (types.series-PointValue.Counter (model-CounterValue.Integer n)) = n < U64_MOD
+ValidValue (types.series-PointValue.Counter (model-CounterValue.Float v)) = v.value.bits < 9218868437227405312
+ValidValue (types.series-PointValue.Gauge (model-GaugeValue.Integer n)) = Fits 64 n
+ValidValue (types.series-PointValue.Gauge (model-GaugeValue.Float v)) = (v.bits < U64_MOD) × ¬ (v.bits / 4503599627370496 % 2048 ≡ 2047)
+ValidValue _ = ⊤
+
+abbrev pub ValidPoint : series-StreamKind → series-Point → Type 0
+ValidPoint kind p = fits_compact kind p ≡ true → ValidValue p.value
+
+abbrev pub ValidPoints : series-StreamKind → List series-Point → Type 0
+ValidPoints _ [] = ⊤
+ValidPoints kind (p ∷ rest) = ValidPoint kind p × ValidPoints kind rest
+
+abbrev pub word_of_value : series-PointValue → ℕ
+word_of_value (types.series-PointValue.Counter (model-CounterValue.Integer n)) = n
+word_of_value (types.series-PointValue.Counter (model-CounterValue.Float v)) = v.value.bits
+word_of_value (types.series-PointValue.Gauge (model-GaugeValue.Integer n)) = zigzag n
+word_of_value (types.series-PointValue.Gauge (model-GaugeValue.Float v)) = v.bits
+word_of_value _ = 0
+
+abbrev pub encode_header : series-Point → points-Header
+encode_header p = record {
+    ts_lo = p.timestamp_ms % 4294967296;
+    cur_lo = p.cursor % 4294967296;
+    ts_hi = (p.timestamp_ms / 4294967296) % 65536;
+    cur_hi_kind = (p.cursor / 4294967296) % 8192 + kind_code p.kind * 8192;
+}
+
+abbrev pub encode_slot20 : series-Point → points-Slot20
+encode_slot20 p =
+    let w = word_of_value p.value in
+    record { head = encode_header p; val_lo = w % 4294967296; val_hi = (w / 4294967296) % 4294967296 }
+
+abbrev pub header_ts : points-Header → ℕ
+header_ts h = h.ts_hi * 4294967296 + h.ts_lo
+
+abbrev pub header_cursor : points-Header → ℕ
+header_cursor h = (h.cur_hi_kind % 8192) * 4294967296 + h.cur_lo
+
+abbrev pub header_kind : points-Header → series-PointKind
+header_kind h = decode_kind (h.cur_hi_kind / 8192)
+
+abbrev pub decode_finite : ℕ → number-Finite
+decode_finite w = cond (eqb ((w / 4503599627370496) % 2048) 2047) (record { bits = 0 }) (record { bits = w })
+
+abbrev pub decode_nnf : ℕ → number-NonNegativeFinite
+decode_nnf w =
+    let word = cond (eqb w 9223372036854775808) 0 w in
+    cond (ltb word 9218868437227405312) (record { value = record { bits = word } }) (record { value = record { bits = 0 } })
+
+abbrev pub decode_value : series-StreamKind → series-PointKind → ℕ → series-PointValue
+decode_value kind pkind w = cond (is_end_kind pkind) types.series-PointValue.EndOfSeries (go kind)
+  where
+    go : series-StreamKind → series-PointValue
+    go types.series-StreamKind.DeltaInteger = types.series-PointValue.Counter (model-CounterValue.Integer w)
+    go types.series-StreamKind.CumulativeInteger = types.series-PointValue.Counter (model-CounterValue.Integer w)
+    go types.series-StreamKind.DeltaFloat = types.series-PointValue.Counter (model-CounterValue.Float (decode_nnf w))
+    go types.series-StreamKind.CumulativeFloat = types.series-PointValue.Counter (model-CounterValue.Float (decode_nnf w))
+    go types.series-StreamKind.GaugeInteger = types.series-PointValue.Gauge (model-GaugeValue.Integer (unzigzag w))
+    go types.series-StreamKind.GaugeFloat = types.series-PointValue.Gauge (model-GaugeValue.Float (decode_finite w))
+    go types.series-StreamKind.DeltaHistogram = types.series-PointValue.Histogram
+    go types.series-StreamKind.CumulativeHistogram = types.series-PointValue.Histogram
+
+abbrev pub last_rule_of : series-StreamKind → points-StartRule → List series-Point → points-StartRule
+last_rule_of _ prev [] = prev
+last_rule_of kind _ (p ∷ rest) = last_rule_of kind (rule_of kind p.timestamp_ms p.start_ms) rest
+
+abbrev pub last_rule : series-StreamKind → List series-Point → points-StartRule
+last_rule kind items = last_rule_of kind types.points-StartRule.None items
+
+-- Canonical RLE start runs for `items` starting at `seq` with previous rule `prev`.
+abbrev pub starts_runs : series-StreamKind → ℕ → points-StartRule → List series-Point → List points-StartRun
+starts_runs _ _ _ [] = []
+starts_runs kind seq prev (p ∷ rest) =
+    let r = rule_of kind p.timestamp_ms p.start_ms in
+    let next = (seq + 1) % U64_MOD in
+    cond (rule_eq r prev) (starts_runs kind next r rest) (record { seq = seq; rule = r } ∷ starts_runs kind next r rest)
+
+abbrev pub rle_count : series-StreamKind → List series-Point → ℕ
+rle_count kind items = length (starts_runs kind 0 types.points-StartRule.None items)
+
+-- Canonical sparse extras list for points that don't fit compactly.
+abbrev pub extras_list : series-StreamKind → ℕ → List series-Point → List points-Extra
+extras_list _ _ [] = []
+extras_list kind seq (p ∷ rest) =
+    let next = (seq + 1) % U64_MOD in
+    cond (fits_compact kind p) (extras_list kind next rest) (record { seq = seq; point = p } ∷ extras_list kind next rest)
+
+abbrev pub extra_count : series-StreamKind → List series-Point → ℕ
+extra_count kind items = length (extras_list kind 0 items)
+
+-- Lookup helpers used in `decode_all`.
+abbrev pub wrap_sub : ℕ → ℕ → ℕ
+wrap_sub a b = (a + U64_MOD - b % U64_MOD) % U64_MOD
+
+abbrev pub rule_at_offset : List points-StartRun → ℕ → ℕ → points-StartRule → points-StartRule
+rule_at_offset [] _ _ cur = cur
+rule_at_offset (run ∷ rest) base off cur =
+    cond (leb (wrap_sub run.seq base) off) (rule_at_offset rest base off run.rule) cur
+
+abbrev pub find_extra : List points-Extra → ℕ → Option series-Point
+find_extra [] _ = None
+find_extra (e ∷ rest) target = cond (eqb e.seq target) (Some e.point) (find_extra rest target)
+
+abbrev pub slots_cap : points-PointSlots RingParts → ℕ
+slots_cap (types.points-PointSlots.Numeric r) = r.capacity
+slots_cap (types.points-PointSlots.Histogram r) = r.capacity
+
+abbrev pub slots_len : points-PointSlots RingParts → ℕ
+slots_len (types.points-PointSlots.Numeric r) = length r.items
+slots_len (types.points-PointSlots.Histogram r) = length r.items
+
+abbrev pub decode_slot_at : series-StreamKind → points-PointSlots RingParts → ℕ → points-StartRule → Option series-Point
+decode_slot_at kind (types.points-PointSlots.Numeric r) i rule = elim (get_elem? r.items i) [
+    | Some s ↦
+        let ts = header_ts s.head in
+        let pkind = header_kind s.head in
+        let w = s.val_hi * 4294967296 + s.val_lo in
+        Some (record { timestamp_ms = ts; cursor = header_cursor s.head; start_ms = resolve_start rule ts; kind = pkind; value = decode_value kind pkind w })
+    | None ↦ None ]
+decode_slot_at kind (types.points-PointSlots.Histogram r) i rule = elim (get_elem? r.items i) [
+    | Some h ↦
+        let ts = header_ts h in
+        let pkind = header_kind h in
+        Some (record { timestamp_ms = ts; cursor = header_cursor h; start_ms = resolve_start rule ts; kind = pkind; value = decode_value kind pkind 0 })
+    | None ↦ None ]
+
+abbrev pub decode_from : series-StreamKind → points-PointSlots RingParts → ℕ → List points-StartRun → List points-Extra → ℕ → ℕ → List series-Point
+decode_from _ _ _ _ _ _ zero = []
+decode_from kind slots base starts extras i (suc n) =
+    let seq = (base + i) % U64_MOD in
+    let item : Option series-Point = elim (find_extra extras seq) [
+        | Some p ↦ Some p
+        | None ↦ decode_slot_at kind slots i (rule_at_offset starts base i types.points-StartRule.None) ] in
+    elim item [ Some p ↦ p ∷ decode_from kind slots base starts extras (suc i) n | None ↦ decode_from kind slots base starts extras (suc i) n ]
+
+abbrev pub decode_all : series-StreamKind → points-PointSlots RingParts → ℕ → List points-StartRun → List points-Extra → List series-Point
+decode_all kind slots base starts extras = decode_from kind slots base starts extras 0 (slots_len slots)
+
+abbrev pub SlotsMatch : series-StreamKind → points-PointSlots RingParts → List series-Point → Type 0
+SlotsMatch kind (types.points-PointSlots.Numeric r) items = (histogrammed kind ≡ false) × (r.items ≡ map encode_slot20 items)
+SlotsMatch kind (types.points-PointSlots.Histogram r) items = (histogrammed kind ≡ true) × (r.items ≡ map encode_header items)
+
+abbrev pub Valid : series-StreamKind → points-PointSlots RingParts → ℕ → RingParts points-StartRun → RingParts points-Extra → Type 0
+Valid kind slots base starts extras =
+    let items = decode_all kind slots base starts.items extras.items in
+    (slots_len slots ≤ slots_cap slots)
+    × (slots_cap slots ≤ MAX_CHUNKED_CAP)
+    × (length starts.items ≤ starts.capacity)
+    × (length extras.items ≤ extras.capacity)
+    × ValidPoints kind items
+    × SlotsMatch kind slots items
+    × (starts.items ≡ starts_runs kind base types.points-StartRule.None items)
+    × (extras.items ≡ extras_list kind base items)
+
+-- ---- Abstract operations on `PointParts`
+
+abbrev pub PointsModel : Type 0
+PointsModel = PointParts series-StreamKind series-Point
+
+abbrev pub is_full : PointsModel → Bool
+is_full ring = leb ring.capacity (length ring.items)
+
+abbrev pub can_push : series-Point → PointsModel → Bool
+can_push point ring =
+    ltb (length ring.items) ring.capacity
+    && leb (rle_count ring.kind (ring.items ++ [ point ])) ring.starts_cap
+    && leb (extra_count ring.kind (ring.items ++ [ point ])) ring.extras_cap
+
+abbrev pub can_push_first : series-Point → PointsModel → Bool
+can_push_first point ring =
+    ltb (length ring.items) ring.capacity
+    && leb (rle_count ring.kind (point ∷ ring.items)) ring.starts_cap
+    && leb (extra_count ring.kind (point ∷ ring.items)) ring.extras_cap
+
+abbrev pub pushed : series-Point → PointsModel → PointsModel
+pushed point ring = cond (can_push point ring) (record ring { items = ring.items ++ [ point ] }) ring
+
+abbrev pub pushed_first : series-Point → PointsModel → PointsModel
+pushed_first point ring = cond (can_push_first point ring) (record ring { items = point ∷ ring.items }) ring
+
+abbrev pub popped : PointsModel → PointsModel
+popped ring = record ring { items = oldest_off ring.items }
+
+abbrev pub popped_last : PointsModel → PointsModel
+popped_last ring = record ring { items = newest_off ring.items }
+
+abbrev pub rehoused : ℕ → PointsModel → PointsModel
+rehoused cap ring = record ring { capacity = cap; items = take cap ring.items }
+
+abbrev pub restarts : ℕ → PointsModel → PointsModel
+restarts cap ring = record ring { starts_cap = cap }
+
+abbrev pub reextras : ℕ → PointsModel → PointsModel
+reextras cap ring = record ring { extras_cap = cap }
+
+abbrev pub eq_bool : Bool → Bool → Bool
+eq_bool a b = cond a b (not b)
+
+abbrev pub revalued : ℕ → series-PointValue → PointsModel → PointsModel
+revalued index value ring = elim (get_elem? ring.items index) [
+    | Some point ↦ cond (eq_bool (fits_compact ring.kind point) (fits_compact ring.kind (record point { value = value })))
+        (record ring { items = set ring.items index (record point { value = value }) }) ring
+    | None ↦ ring ]
+
+abbrev pub small_len : points-SmallPoints → ℕ
+small_len (types.points-SmallPoints.Numeric v) = length v
+small_len (types.points-SmallPoints.Histogram v) = length v
+
+abbrev pub small_matches : series-StreamKind → points-SmallPoints → Bool
+small_matches kind (types.points-SmallPoints.Numeric _) = not (histogrammed kind)
+small_matches kind (types.points-SmallPoints.Histogram _) = histogrammed kind
+
+abbrev pub table_len : points-ChunkTable → ℕ
+table_len (types.points-ChunkTable.Numeric v) = length v
+table_len (types.points-ChunkTable.Histogram v) = length v
+
+abbrev pub table_matches : series-StreamKind → points-ChunkTable → Bool
+table_matches kind (types.points-ChunkTable.Numeric _) = not (histogrammed kind)
+table_matches kind (types.points-ChunkTable.Histogram _) = histogrammed kind

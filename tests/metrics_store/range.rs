@@ -1535,7 +1535,158 @@ fn events_and_their_counts_have_each_event_once() {
 
 const FOLDED: u8 = 1;
 const EXCLUDED: u8 = 2;
+const SHED: u8 = 4;
+const LAGGED: u8 = 8;
 const MISMATCHED: u8 = 16;
+
+#[test]
+fn a_refusal_at_the_root_is_not_a_tenant_loss() {
+    let mut config = small(LOGGED);
+    config.max_children_per_prefix = 1;
+    let world = World::default();
+    let mut driver = world.open(config, NOON).unwrap();
+    let range = TimeRange::closed(NOON, NOON + SECOND).unwrap();
+    let check = |driver: &mut StoreDriver| {
+        let plan = Plan::new(
+            selector(ScopeKind::Recursive, "b"),
+            metric("load", RateOp::Raw, AggregateOp::Sum),
+            Vec::new(),
+            WindowSpec {
+                every_ms: SECOND,
+                staleness_ms: 30_000,
+            },
+        )
+        .unwrap();
+        let plan = authorize_plan(plan, Grant::parse("b").unwrap()).unwrap();
+        let frame = driver
+            .query(plan, range, CompactConfig::new(), NOON)
+            .unwrap();
+        assert_eq!(frame.point_signed(0, 0), Some(7));
+        assert_eq!(Answer::of(&frame).quality, BTreeMap::new());
+    };
+    commit(
+        &mut driver,
+        NOON,
+        &system(1),
+        &Frame::new(1, 1).gauge(NOON, "b/here", "load", 7).encode(),
+    );
+    check(&mut driver);
+    commit(
+        &mut driver,
+        NOON,
+        &system(1),
+        &Frame::new(1, 2)
+            .gauge(NOON, "a/no-room", "load", 8)
+            .encode(),
+    );
+    check(&mut driver);
+    assert!(driver.flush(NOON).unwrap());
+    check(&mut driver);
+}
+
+/// Both the root and b/busy have refused a gauge and an event. Only the root has folded a delta.
+/// The same marks are in the ring cut, each flush, the merged raw block and the rollup.
+#[test]
+fn loss_follows_the_selected_branch_up_to_the_tenant() {
+    let mut config = small(LOGGED);
+    config.max_children_per_prefix = 2;
+    let world = World::default();
+    let mut driver = world.open(config, NOON).unwrap();
+    let tiers = CompactConfig {
+        fanout: 2,
+        ..CompactConfig::new()
+    };
+    let range = TimeRange::closed(NOON, NOON + MINUTE).unwrap();
+    let write = |driver: &mut StoreDriver, batch, time| {
+        let frame = Frame::new(1, batch)
+            .delta(time, "b/quiet", "hits", 1)
+            .delta(time, "b/busy/x", "hits", 1)
+            .delta(time, "b/busy/y", "hits", 1)
+            .delta(time, "c", "hits", 1)
+            .gauge(time, "b/busy/z", "load", 2)
+            .gauge(time, "a", "load", 3)
+            .delta(time, "a", "spilled", 4)
+            .event(batch, time, "b/quiet", "start")
+            .event(batch, time, "b/busy/z", "start")
+            .event(batch, time, "a", "start");
+        commit(driver, time, &system(1), &frame.encode());
+    };
+    let local = BTreeMap::from([("b/busy".to_owned(), SHED | LAGGED)]);
+    let mut all = local.clone();
+    all.insert(String::new(), FOLDED | SHED | LAGGED);
+    let check = |driver: &mut StoreDriver, now, step, tier, batches: u64| {
+        // An absent child still inherits its nearest ancestor's loss. A sibling does not.
+        for (path, marks) in [
+            ("b", &local),
+            ("b/busy", &local),
+            ("b/busy/z", &local),
+            ("b/busyish", &BTreeMap::new()),
+            ("b/quiet", &BTreeMap::new()),
+        ] {
+            for kind in [
+                metric(
+                    "hits",
+                    RateOp::Increase { window_ms: step },
+                    AggregateOp::Sum,
+                ),
+                events(None, false),
+                events(Some("start"), true),
+            ] {
+                let plan = plan_of(selector(ScopeKind::Recursive, path), kind, vec![], step);
+                let frame = driver.query(plan, range, tiers, now).unwrap();
+                assert_eq!(&Answer::of(&frame).quality, marks, "{tier:?} {path}");
+            }
+        }
+        let excluded = driver
+            .query(
+                increase("b/quiet", "spilled", step, step),
+                range,
+                tiers,
+                now,
+            )
+            .unwrap();
+        assert_eq!(excluded.series_count(), 0);
+        assert_eq!(
+            Answer::of(&excluded).quality,
+            BTreeMap::from([(String::new(), EXCLUDED)])
+        );
+        // Selecting a tenant with the root grant is still scoped. Only an unrestricted scan sees everything.
+        for (grant, path, marks, hits) in [
+            (Grant::root(), None, &all, 4),
+            (Grant::root(), Some("b"), &local, 3),
+            (Grant::parse("b").unwrap(), Some("b/busy/x"), &local, 1),
+        ] {
+            let scan = RawScan::new(
+                grant,
+                path.map(|s| selector(ScopeKind::Recursive, s)),
+                Some("hits".to_owned()),
+                vec![],
+                step,
+                step,
+                RawOperator::Increase,
+            )
+            .unwrap();
+            let frame = driver.scan_raw_series(scan, range, tiers, now).unwrap();
+            assert_eq!(frame.meta().resolution, tier);
+            let answer = Answer::of(&frame);
+            assert_eq!(answer.total(), hits * batches);
+            assert_eq!(&answer.quality, marks, "{tier:?} {path:?}");
+        }
+    };
+    write(&mut driver, 1, NOON);
+    check(&mut driver, NOON, SECOND, Resolution::Raw, 1);
+    assert!(driver.flush(NOON).unwrap());
+    check(&mut driver, NOON, SECOND, Resolution::Raw, 1);
+    write(&mut driver, 2, NOON + SECOND);
+    assert!(driver.flush(NOON + SECOND).unwrap());
+    let now = NOON + 2 * MINUTE;
+    for tenant in [None, Some("b"), Some("c")] {
+        let result = driver.compact(tenant, tiers, now).unwrap();
+        assert_eq!(result.deleted, 2);
+    }
+    check(&mut driver, now, SECOND, Resolution::Raw, 2);
+    check(&mut driver, now, MINUTE, Resolution::OneMinute, 2);
+}
 
 /// What is wrong is said where it is, by the ring, a raw block, a rollup and a live frame alike.
 #[test]

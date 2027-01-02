@@ -1,5 +1,7 @@
 //! What a reader asks for, and what each series and event is to it. The live tail answers a plan by the same rules.
 
+ghost { use Rattle.metrics_core.types as core_types };
+
 use metrics_block::{BlockError, Header, Index, Label, OverflowClass, Query, Selection, SeriesKind};
 use metrics_compact::CompactError;
 use metrics_core::{DataQuality, Grant, Scope, ScopeSelector, TimeRange};
@@ -134,7 +136,7 @@ pub fn allows_width(plan: &AuthorizedPlan, width_ms: u64) -> bool {
 }
 
 impl<'a> Ask<'a> {
-    /// A prefix scan cannot even see quality marks of overflow above its grant.
+    /// Whether to inspect root overflow series for a possible match. Root marks have no such evidence.
     pub(crate) fn includes_root(&self) -> bool {
         match self { Ask::Scan(scan) => scan.grant.allows_root_overflow(), Ask::Plan(_) => true }
     }
@@ -208,14 +210,26 @@ impl<'a> Ask<'a> {
         Ok(match self { Ask::Plan(plan) => place_of(plan, &scope, is_overflow), Ask::Scan(scan) => scan.place(&scope, is_overflow) })
     }
 
-    /// Whether what a block or the ring says of a scope is about the reader too, and in which part. What was folded above
-    /// the selected scopes says nothing of them by itself: the series there do, by their names and labels.
-    pub(crate) fn part_of(&self, scope: &str, quality: DataQuality) -> DataQuality {
+    /// A refusal can be recorded on an ancestor before a selected child exists. The shared root
+    /// has lost the tenant's identity, so only an unrestricted scan can inherit its marks.
+    pub(crate) fn part_of(&self, scope: &str, quality: DataQuality) -> DataQuality
+        ensures root {
+            scope.now ≡ [] → ¬ (result.field-0 ≡ 0) →
+            (scan : _) × (self.now ≡ types.ask-Ask.Scan scan) × (scan.now.selector ≡ None) × (scan.now.grant ≡ core_types.scope-Grant.Root)
+        }
+    {
+        if scope.is_empty() {
+            return match self {
+                Ask::Scan(scan) if scan.selector.is_none() && scan.grant.allows_root_overflow() => quality,
+                _ => DataQuality::EXACT,
+            };
+        }
         if !self.includes_scope(scope) { return DataQuality::EXACT; }
         let Some(selector) = self.selector() else { return quality; };
-        if !scope.is_empty() && (selector.matches(scope, false) || selector.matches(scope, true)) { return quality; }
-        if !scope.is_empty() && !is_beside(selector, scope) { return DataQuality::EXACT; }
-        DataQuality::from_bits(quality.bits() & 0b11110).unwrap_or(quality)
+        if selector.matches(scope, false) || selector.matches(scope, true) { return quality; }
+        if !is_beside(selector, scope) { return DataQuality::EXACT; }
+        // Above the selection, only a matching series can establish an overflow exclusion.
+        DataQuality::from_bits(quality.bits() & !DataQuality::OVERFLOW_FOLDED.bits()).unwrap_or(quality)
     }
 
     pub(crate) fn copy_selector(&self) -> Result<Option<ScopeSelector>, QueryError> {

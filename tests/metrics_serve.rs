@@ -1389,6 +1389,34 @@ fn more_groups_than_there_is_room_for_are_folded_and_marked() {
 }
 
 #[test]
+fn history_keyframes_hold_only_the_tenants_own_loss() {
+    let query = "metrics('cdn/**', 'load') | raw | sum";
+    let range = TimeRange::closed(START, START + SECOND).unwrap();
+    for (refused, expected) in [("other/a", 0), ("cdn/b", SHED)] {
+        let mut world = World::with(START, (64, 2, 1), ServeConfig::new());
+        let load = |scope| Sample {
+            name: "load",
+            kind: live::SeriesKind::GaugeInt,
+            value: whole_gauge(7),
+            ..bytes(START, scope, &[], 0)
+        };
+        world.samples(vec![load("cdn/a"), load(refused)]);
+        world.now += SECOND;
+        for stored in [false, true] {
+            if stored {
+                world.flush();
+            }
+            let mut follow = world.open(query, range);
+            let mut reader = Reader::default();
+            reader.read(&follow.groups(&mut world)[0]);
+            assert!(reader.is_keyframe);
+            assert_eq!(reader.table(), only(7.0));
+            assert_eq!(reader.quality, expected, "{refused} stored={stored}");
+        }
+    }
+}
+
+#[test]
 fn what_the_store_folded_or_lost_is_said_where_it_matters() {
     // Two series of their own for each scope, and the rest go to an overflow series of it.
     let queries = [

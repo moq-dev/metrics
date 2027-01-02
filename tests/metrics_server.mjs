@@ -13,7 +13,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { connect } from "node:tls";
 import { CERTS, HOME, LEVELS, LOAD, answer, ask, call, clean, credentials, fresh, growth, health, identity, load, prepare, read, refuses, run, sha256, start, stop, ticks, until } from "./metrics_server/host.mjs";
 
-import { dashboard, wideHistogram } from "./metrics_server/promql.mjs";
+import { dashboard, lossMarks, wideHistogram } from "./metrics_server/promql.mjs";
 import { storage } from "./metrics_server/storage.mjs";
 
 before(prepare);
@@ -85,6 +85,7 @@ describe("moq-metrics", { concurrency: true }, () => {
 	});
 
 	test("a templated Prometheus dashboard on the ring and blocks", dashboard);
+	test("range queries report only attributable loss over HTTPS", lossMarks);
 
 	test("each peer gets what its credentials allow", async () => {
 		const server = await start("soak", fresh("data"), ...load());

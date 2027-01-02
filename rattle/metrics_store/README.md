@@ -114,6 +114,8 @@ A live frame may have events that history had already, if a sender repeats them 
 
 Each mark of a frame is at its own scope, and what is wrong at a scope that has nothing to do with the selected ones isn't in it. What was folded above the selected scopes is `OVERFLOW_EXCLUDED` if it may have samples of the plan. A series whose kind the plan has no meaning for is skipped with `TYPE_MISMATCH_SKIPPED`, and `TypeMismatch` is the answer if there are no others.
 
+The ring can record a refusal on an ancestor before a child exists. A range query keeps loss marks from the selection and its ancestors within the tenant. Marks on the shared root have no tenant identity. Only a root scan without a selector inherits them, even when reading older blocks. A tenant refused before it gets a prefix can therefore miss its own warning ([#165](https://github.com/moq-dev/metrics/issues/165)). The reader still checks root overflow series for a matching name and labels before reporting an exclusion.
+
 A `RawScan` has every series by itself, with its folded labels and its overflow class. Its `Grant` is checked when it is made. Without a selector it is of all scopes and of the overflow of the root, which only the root grant may see.
 
 ### What a reader holds
@@ -200,6 +202,7 @@ rustc --edition=2024 -Copt-level=3 --test tests/metrics_store.rs --extern "metri
 | A reader gets what a plain list of all that was sent has, or `ResolutionUnavailable` exactly if no tier that fits keeps the range. | **Tested** in Rust with random traffic, late samples, history, flushes, compactions, restarts, compactions that were cut off, and deleted blocks that came back. No theorem says it. |
 | A live range has each sample and event once, from hour rollups through minutes, raw blocks and the window to live frames, also if it comes late, at the same millisecond, or from a run after a restart. | **Tested** in Rust against the same list. No theorem says it. |
 | No scan passes its grant, and only the root grant scans without a selector. | **Tested**. The grant checks themselves are proven in [metrics_core](../metrics_core/README.md), and what a plan selects in [metrics_live](../metrics_live/README.md). |
+| `Ask::part_of` returns a nonzero mark for the empty scope only for a root grant without a selector. | **Proven** by the `root` postcondition in [ask.rt](src/ask.rt). Attribution across the ring, flush, merge and rollup is **tested** in [range.rs](../../tests/metrics_store/range.rs). |
 | What is wrong at one scope is said there and at no other, by the window, raw blocks, rollups and live frames alike. | **Tested** against a full header scan on seeded blocks, including pages skipped, folded and excluded overflow, and mismatched kinds. A separate test imports conflicting historical snapshots alongside unrelated scopes. |
 | Compaction deletes no block that a reader holds, and a reader that ended holds none. | That compaction leaves held blocks alone is **proven** in [metrics_compact](../metrics_compact/README.md). That a reader holds what it reads, and lets go after success, cancellation and a failure at each read, is **tested** in Rust. |
 | A reader without memory ends and holds nothing, and a live frame that couldn't be made comes with the next try. | **Tested** in Rust by refusing each allocation of each step in turn. |

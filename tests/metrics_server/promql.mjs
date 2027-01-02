@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { load } from "../../js/metrics/generated/index.mjs";
-import { call, fresh, health, start, stop } from "./host.mjs";
+import { ask, call, fresh, health, start, stop } from "./host.mjs";
 
 function record(time, frames) {
 	const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32LE(n >>> 0); return b; };
@@ -78,6 +78,35 @@ function dashboardData(add, sdk, histogram) {
 	// More than 65,536 points, but only 65 distinct label sets.
 	const dense = Array.from({ length: 1024 }, (_, i) => (1023 - i) / 1000);
 	for (let i = 0; i < 65; i++) add("soak2/api", "dense", { slot: String(i) }, "GaugeInt", gauge(1n), dense);
+}
+
+export async function lossMarks() {
+	for (const refused of ["soak1/api", "soak0/other"]) {
+		const data = fresh("loss");
+		const startMs = Math.floor(Date.now() / 1000) * 1000;
+		await sampleLog(data, startMs, (add, sdk) => {
+			const gauge = (n) => () => sdk.BatchValue.make("GaugeInt", { _0: n });
+			add("soak0/api", "load", {}, "GaugeInt", gauge(7n), [0]);
+			add(refused, "load", {}, "GaugeInt", gauge(8n), [0]);
+		});
+		for (const source of ["ring", "blocks"]) {
+			const server = await start("serve", data, "--max-children-per-prefix", "1");
+			const end = Math.ceil((await health(server)).now_ms / 1000);
+			const params = new URLSearchParams({ query: "load", start: startMs / 1000, end, step: 1 });
+			const shed = ["cardinality_shed"];
+			const own = refused === "soak0/other";
+			for (const token of ["reader", "operator"]) {
+				const { status, body, text } = await call(server, "GET", "/api/v1/query_range?" + params, { token });
+				assert.equal(status, 200, text);
+				assert.deepEqual(body.data.result.map((row) => row.values[0]), [[startMs / 1000, "7"]], source);
+				assert.deepEqual(body.warnings, own || token === "operator" ? shed : undefined, source);
+			}
+			const native = await ask(server, "metrics('soak0/**', 'load') | raw | sum", startMs, end * 1000 + 1, { token: "reader" });
+			assert.equal(native.status, 200, native.text);
+			assert.deepEqual(native.body.quality.flags, own ? shed : [], source);
+			await stop(server);
+		}
+	}
 }
 
 export async function dashboard() {

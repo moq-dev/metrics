@@ -31,7 +31,6 @@ Decided 2027-01-01 (maintainer, `/quest-plan`):
 ## Required
 
 - [Store and read blocks in S3-compatible Tier 3 object storage with replica prefix isolation](/quest/m3/server-tier3-s3.md) - establishes the outbound TLS client seam, pre-Landlock DNS resolver, and Landlock TCP egress confinement reused by webhook/SMTP delivery
-- [Add per-tenant query admission fairness, unified .self role checks, and monotonic block pins](/quest/m3/server-tenant-isolation-and-pin-safety.md) - decouples `promql::Reader` block pins from TLS `session: u64` so concurrent alert-loop evaluations cannot unpin active reads
 
 ## Hosts
 

@@ -7,10 +7,10 @@ use metrics_query::QueryError;
 use crate::text::{own, read_number};
 
 /// All settings there are, for a host that also looks elsewhere than in its arguments.
-pub const SETTINGS: [&str; 30] = [
+pub const SETTINGS: [&str; 31] = [
     "listen", "data-dir", "cert-dir", "certificate", "key", "client-authority", "auth", "require-client-certificate", "durability", "ha-confirmed", "hot-ms",
     "raw-ms", "minute-ms", "hour-ms", "flush-ms", "ring-bytes", "max-series", "max-series-per-scope", "max-children-per-prefix", "max-points-per-series",
-    "max-emitters", "workers", "compact-every-ms", "cache-bytes", "max-clock-step-ms", "max-clock-drift-ms", "tier3-endpoint", "tier3-bucket", "max-events-per-scope",
+    "max-emitters", "max-push-tenants", "workers", "compact-every-ms", "cache-bytes", "max-clock-step-ms", "max-clock-drift-ms", "tier3-endpoint", "tier3-bucket", "max-events-per-scope",
     "allow-unconfined-net",
 ];
 
@@ -48,6 +48,8 @@ pub enum ConfigError {
     /// Samples would leave the live window before they are stored.
     FlushNotBelowHotWindow,
     InvalidLimits,
+    StoreLimits(u32, u32, u64),
+    PushTenants,
     /// Object storage has no transport here, and a server that leaves it out would lose what the operator counts on.
     UnsupportedTier3,
     /// Two zeros, which no random source gives.
@@ -144,6 +146,7 @@ impl Draft {
             "max-points-per-series" => config.store.max_points_per_series = small(value)?,
             "max-events-per-scope" => config.store.max_events_per_scope = small(value)?,
             "max-emitters" => config.store.max_emitters = small(value)?,
+            "max-push-tenants" => config.store.max_push_tenants = small(value).map_err(|_| ConfigError::PushTenants)?,
             "workers" => config.workers = small(value)?,
             "compact-every-ms" => config.compact_every_ms = number(value)?,
             "cache-bytes" => config.cache_bytes = number(value)?,
@@ -188,7 +191,8 @@ impl ServerConfig {
         }
         if self.store.flush_ms == 0 || self.store.flush_ms >= self.store.window_ms { return Err(ConfigError::FlushNotBelowHotWindow); }
         let limits: Result<Limits, StoreError> = self.store.limits();
-        if limits.is_err() { return Err(ConfigError::InvalidLimits); }
+        if self.store.max_push_tenants == 0 { return Err(ConfigError::PushTenants); }
+        if limits.is_err() { return Err(ConfigError::StoreLimits(self.store.max_push_tenants, self.store.max_emitters, self.store.max_ring_bytes)); }
         if self.workers == 0 || self.workers > 64 || self.compact_every_ms == 0 || self.cache_bytes == 0 { return Err(ConfigError::InvalidLimits); }
         // A step that is no jump must not throw samples out of the window before they are stored.
         if self.max_clock_step_ms == 0 || self.max_clock_step_ms >= self.store.window_ms.saturating_sub(self.store.flush_ms) || self.max_clock_drift_ms == 0
@@ -218,7 +222,8 @@ pub fn explain(error: ConfigError) -> &'static str {
         ConfigError::MissingCertificateDirectory => "cert-dir is missing",
         ConfigError::InvalidRetention => "retention has to grow: hot-ms < raw-ms < minute-ms < hour-ms",
         ConfigError::FlushNotBelowHotWindow => "flush-ms has to be less than hot-ms",
-        ConfigError::InvalidLimits => "the limits contradict each other",
+        ConfigError::PushTenants => "max-push-tenants must be a positive u32",
+        ConfigError::StoreLimits(_, _, _) | ConfigError::InvalidLimits => "the limits contradict each other",
         ConfigError::UnsupportedTier3 => "this server has no transport for object storage",
         ConfigError::DegenerateSeed => "the random source gave only zeros",
         ConfigError::Allocation => "out of memory",

@@ -2,12 +2,14 @@
 //! Only the socket worker touches the connection. A session generation prevents a late response
 //! from going to the next occupant of a descriptor or a worker slot.
 
+use metrics_server_core::auth::ReadAuthority;
+use metrics_server_core::admission::Admission;
 use metrics_core::{Grant, PrincipalRole};
 use metrics_query::QueryError;
 use metrics_server_core::http::{Encoding, MAX_BODY, Response, failure};
 use metrics_server_core::text::MAX_ANSWER;
 use metrics_server_core::prom::Parameters;
-use std::sync::atomic::{AtomicU64, Ordering};
+use metrics_live::order::Order;
 use std::sync::{Condvar, Leveled, Mutex};
 
 use crate::fault::Fault;
@@ -18,39 +20,49 @@ use crate::sys::{Errno, INVALID, NO_MEMORY};
 /// while half the budget drains. Bound queued request copies separately to one maximum answer.
 const BUDGET: usize = 256 << 20;
 const REQUESTS: usize = MAX_ANSWER / MAX_BODY;
-/// Aggregate compressed ingest bodies. A slow peer therefore cannot reserve one maximum body for every open connection.
-pub const INGEST_BODY_BUDGET: usize = 16 << 20;
+/// Preserve a full burst of sixteen maximum frames per tenant.
+const UPLOAD_BYTES: usize = 16 * metrics_server_core::http::MAX_INGEST_BODY;
+/// Make room for another full batch of partial uploads behind a full queue.
+const UPLOADS: usize = REQUESTS + UPLOAD_BYTES / metrics_server_core::http::MAX_INGEST_BODY;
+/// The fixed summary has 13 counters with at most 20 decimal digits each,
+/// plus fewer than 512 literal bytes. Round to the next allocation class.
+const SUMMARY: usize = 1024;
 pub const READERS: usize = BUDGET / MAX_ANSWER / 2;
 
 #[derive(Copy, Clone, Drop)]
 pub struct Peer { pub worker: usize, pub at: usize, pub session: u64 }
 
 #[derive(Drop)]
-enum Kind { Query, Ingest { encoding: Encoding, content_type: Option<String>, emitter: Option<String>, principal_id: u64 } }
+pub enum Work<'a> {
+    Upload(&'a str, usize),
+    Query { authority: ReadAuthority, params: Option<Parameters>, deadline: u64, body: &'a [u8] },
+    Ingest { grant: Grant, role: PrincipalRole, encoding: Encoding, principal_id: u64, emitter: Option<&'a str>, content_type: Option<&'a str>, upload: u64, body: &'a [u8] },
+}
+
+#[derive(Copy, Clone, Drop)]
+pub enum Reservation { Upload(u64), Job(u64) }
 
 #[derive(Drop)]
-struct Job { peer: Peer, revision: u64, grant: Grant, role: PrincipalRole, params: Option<Parameters>, deadline: u64, body: Vec<u8>, kind: Kind }
+enum Kind { Query(ReadAuthority), Ingest { grant: Grant, role: PrincipalRole, encoding: Encoding, content_type: Option<String>, emitter: Option<String>, principal_id: u64 } }
 
 #[derive(Drop)]
-pub struct Done { pub peer: Peer, pub charge: usize, pub response: Result<Response, QueryError> }
+struct Job { ticket: u64, upload: u64, peer: Peer, revision: u64, params: Option<Parameters>, deadline: u64, body: Vec<u8>, kind: Kind }
+
+#[derive(Drop)]
+pub struct Done { pub peer: Peer, pub ticket: u64, pub response: Result<Response, QueryError> }
 
 #[derive(Drop)]
 struct Queue {
-    waiting: Vec<Job>,
+    waiting: Order<u64, Job>,
     done: Vec<Done>,
-    /// Waiting, running or waiting for delivery. Each gets space for a completion.
-    outstanding: usize,
-    running: usize,
-    ingest_running: usize,
-    /// Actual body capacities in the completion queue and on socket workers.
-    retained: usize,
+    admission: Admission,
+    bodies: Admission,
     stopped: bool,
 }
 
 pub struct Pool {
     queue: Mutex<Queue, Leveled>,
     changed: Condvar,
-    ingest_reserved: AtomicU64,
     ghost level: { queue ≡ specs.at 0 },
 }
 
@@ -66,52 +78,68 @@ fn position(done: &[Done], worker: usize) -> usize {
     done.iter().position(|item| item.peer.worker == worker).unwrap_or(usize::MAX)
 }
 
-#[total]
-fn runnable(waiting: &[Job], ingest_running: usize, held: usize) -> usize {
-    waiting.iter().position(|job| match &job.kind {
-        Kind::Ingest { .. } => ingest_running == 0,
-        Kind::Query => held.saturating_add(MAX_ANSWER) <= BUDGET,
-    }).unwrap_or(usize::MAX)
-}
-
 impl Pool {
-    pub fn new() -> Pool {
-        let queue = Queue { waiting: Vec::new(), done: Vec::new(), outstanding: 0, running: 0, ingest_running: 0, retained: 0, stopped: false };
-        Pool { queue: Mutex::with_level(queue), changed: Condvar::new(), ingest_reserved: AtomicU64::new(0) }
+    pub fn new(seed: u64, push_tenants: usize) -> Pool {
+        // ServerConfig checks the ring's (2N + 1) u32 sender slots. These
+        // smaller products fit the native target even for u32::MAX tenants.
+        let admission = if push_tenants != 0 {
+            let writes = REQUESTS.saturating_mul(push_tenants);
+            Admission::new(1, writes.saturating_mul(SUMMARY), SUMMARY, writes, REQUESTS)
+        } else { Admission::new(READERS, BUDGET, MAX_ANSWER, REQUESTS, REQUESTS) };
+        let bodies = Admission::new(0, UPLOAD_BYTES.saturating_mul(push_tenants), UPLOAD_BYTES,
+            UPLOADS.saturating_mul(push_tenants), UPLOADS);
+        let queue = Queue { bodies, waiting: Order::new(seed), done: Vec::new(), admission, stopped: false };
+        Pool { queue: Mutex::with_level(queue), changed: Condvar::new() }
     }
 
-    /// Small requests may queue behind running jobs. Shed load if even a single reader
-    /// cannot start until a peer releases memory, or the request queue is full.
+    /// All reservations have a positive ticket. Zero means this tenant is busy.
+    /// A head reserves bytes immediately, while complete jobs wait for dispatch.
     #[partial]
     #[unconfined]
-    pub fn submit(&self, peer: Peer, revision: u64, grant: Grant, role: PrincipalRole, params: Option<Parameters>, deadline: u64, ingest: Option<(Encoding, u64, Option<&str>, Option<&str>)>, body: &[u8]) -> Result<bool, Errno> {
+    pub fn submit(&self, peer: Peer, revision: u64, work: Work<'_>) -> Result<u64, Errno> {
+        let (kind, upload, params, deadline, body) = match work {
+            Work::Upload(tenant, size) => {
+                let mut queue = self.queue.lock();
+                let ticket = if queue.stopped { Some(0) } else { queue.bodies.reserve(tenant, size) };
+                queue.unlock();
+                return ticket.ok_or(NO_MEMORY);
+            }
+            Work::Query { authority, params, deadline, body } => (Kind::Query(authority), 0, params, deadline, body),
+            Work::Ingest { grant, role, encoding, principal_id, emitter, content_type, upload, body } => {
+                let content_type = if let Some(value) = content_type {
+                    let mut copy = String::new();
+                    copy.try_push_str(value).map_err(|_| NO_MEMORY)?;
+                    Some(copy)
+                } else { None };
+                let emitter = if let Some(value) = emitter {
+                    let mut copy = String::new();
+                    copy.try_push_str(value).map_err(|_| NO_MEMORY)?;
+                    Some(copy)
+                } else { None };
+                (Kind::Ingest { grant, role, encoding, content_type, emitter, principal_id }, upload, None, u64::MAX, body)
+            }
+        };
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(body.len()).map_err(|_| NO_MEMORY)?;
         bytes.try_extend_from_copies(body).map_err(|_| NO_MEMORY)?;
-        let kind = if let Some((encoding, principal_id, emitter, content_type)) = ingest {
-            let content_type = if let Some(value) = content_type {
-                let mut copy = String::new();
-                copy.try_push_str(value).map_err(|_| NO_MEMORY)?;
-                Some(copy)
-            } else { None };
-            let emitter = if let Some(value) = emitter {
-                let mut copy = String::new();
-                copy.try_push_str(value).map_err(|_| NO_MEMORY)?;
-                Some(copy)
-            } else { None };
-            Kind::Ingest { encoding, content_type, emitter, principal_id }
-        } else { Kind::Query };
-        let is_ingest = matches!(&kind, Kind::Ingest { .. });
+        let grant = match &kind { Kind::Query(authority) => authority.grant(), Kind::Ingest { grant, .. } => grant };
+        let tenant = metrics_server_core::auth::tenant(grant);
         let mut queue = self.queue.lock();
-        let room = queue.outstanding.saturating_add(1).saturating_sub(queue.done.len());
-        let result = if queue.stopped || queue.outstanding >= REQUESTS || (!is_ingest && queue.retained > BUDGET - MAX_ANSWER) { Ok(false) }
+        // Reserve completion space before admission. Roll back admission on index OOM.
+        let room = queue.admission.outstanding().saturating_add(1).saturating_sub(queue.done.len());
+        let result = if queue.stopped { Ok(0) }
         else if queue.done.try_reserve(room).is_err() { Err(NO_MEMORY) }
         else {
-            let job = Job { peer, revision, grant, role, params, deadline, body: bytes, kind };
-            let pushed = queue.waiting.try_push(job);
-            if pushed.is_err() { Err(NO_MEMORY) } else { queue.outstanding = queue.outstanding.saturating_add(1); Ok(true) }
-        }
-        ;
+            match queue.admission.submit(tenant) {
+                None => Err(NO_MEMORY),
+                Some(0) => Ok(0),
+                Some(ticket) => {
+                    let job = Job { ticket, upload, peer, revision, params, deadline, body: bytes, kind };
+                    if !queue.waiting.insert(ticket, job) { queue.admission.release(ticket); Err(NO_MEMORY) }
+                    else { Ok(ticket) }
+                }
+            }
+        };
         queue.unlock();
         self.changed.notify_one();
         result
@@ -123,15 +151,8 @@ impl Pool {
         loop {
             let mut queue = self.queue.lock();
             let stopped = queue.stopped;
-            let held = queue.retained.saturating_add(queue.running.saturating_mul(MAX_ANSWER));
-            let at = runnable(queue.waiting.as_slice(), queue.ingest_running, held);
-            let job = if stopped { None }
-            else if at < queue.waiting.len() {
-                let job = queue.waiting.remove(at);
-                if matches!(&job.kind, Kind::Ingest { .. }) { queue.ingest_running = queue.ingest_running.saturating_add(1); }
-                else { queue.running = queue.running.saturating_add(1); }
-                Some(job)
-            } else { None };
+            let ticket = if stopped { 0 } else { queue.admission.dispatch() };
+            let job = if ticket == 0 { None } else { match queue.waiting.remove(&ticket) { Some((_, job)) => Some(job), None => None } };
             let changed = self.changed.listen();
             queue.unlock();
             if stopped || job.is_some() { return job; }
@@ -154,7 +175,6 @@ impl Pool {
         let mut queue = self.queue.lock();
         let at = position(queue.done.as_slice(), worker);
         let done = if at < queue.done.len() {
-            queue.outstanding = queue.outstanding.saturating_sub(1);
             Some(queue.done.swap_remove(at))
         } else { None };
         queue.unlock();
@@ -163,36 +183,14 @@ impl Pool {
 
     #[partial]
     #[unconfined]
-    pub fn release(&self, charge: usize) {
+    pub fn release(&self, reservation: Reservation) {
         let mut queue = self.queue.lock();
-        queue.retained = queue.retained.saturating_sub(charge);
+        match reservation {
+            Reservation::Upload(ticket) => { queue.bodies.release(ticket); }
+            Reservation::Job(ticket) => { queue.admission.release(ticket); }
+        }
         queue.unlock();
-        self.changed.notify_all();
-    }
-
-    /// Reserves declared ingest body capacity before the connection reads it.
-    /// The reservation is aggregate across all socket workers.
-    #[partial]
-    #[unconfined]
-    pub fn reserve_ingest(&self, bytes: usize) -> bool {
-        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
-        loop {
-            let old = self.ingest_reserved.load(Ordering::Acquire);
-            if bytes > (INGEST_BODY_BUDGET as u64).saturating_sub(old) { return false; }
-            let new = old.saturating_add(bytes);
-            if self.ingest_reserved.compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire).is_ok() { return true; }
-        }
-    }
-
-    #[partial]
-    #[unconfined]
-    pub fn release_ingest(&self, bytes: usize) {
-        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
-        loop {
-            let old = self.ingest_reserved.load(Ordering::Acquire);
-            let new = old.saturating_sub(bytes);
-            if self.ingest_reserved.compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire).is_ok() { break; }
-        }
+        if matches!(reservation, Reservation::Job(_)) { self.changed.notify_all(); }
     }
 }
 
@@ -204,9 +202,8 @@ fn current(shared: &Shared, revision: u64) -> bool {
 
 #[partial]
 #[unconfined]
-pub fn run(shared: &Shared) -> Result<(), Errno> {
-    let pool = &shared.pool;
-    while let Some(Job { peer, revision, grant, role, params, deadline, body, kind }) = pool.next() {
+pub fn run(shared: &Shared, pool: &Pool) -> Result<(), Errno> {
+    while let Some(Job { ticket, upload, peer, revision, params, deadline, body, kind }) = pool.next() {
         let prom = params.is_some();
         let is_ingest = matches!(&kind, Kind::Ingest { .. });
         // Reload invalidates even a grant that was valid at submission. Check on both sides
@@ -214,7 +211,7 @@ pub fn run(shared: &Shared) -> Result<(), Errno> {
         let response = if !current(shared, revision) {
             if is_ingest { Response::error(503, "credentials_changed") } else { failure(prom, 503, "credentials_changed") }
         } else { match kind {
-            Kind::Query => match shared.store.answer(peer.session, params.as_ref(), deadline, body.as_slice(), &grant, role) {
+            Kind::Query(authority) => match shared.store.answer(params.as_ref(), deadline, body.as_slice(), &authority) {
                 _ if !current(shared, revision) => failure(prom, 503, "credentials_changed"),
                 Err(Fault::Timeout) => failure(prom, 503, "timeout"),
                 Ok(Some(body)) => Ok(Response::new(200, body)),
@@ -222,7 +219,7 @@ pub fn run(shared: &Shared) -> Result<(), Errno> {
                 Err(Fault::Query(error)) => Response::refused(error, prom),
                 Err(fault) => { shared.store.note(fault); failure(prom, 503, "store_unavailable") }
             },
-            Kind::Ingest { encoding, content_type, emitter, principal_id } => {
+            Kind::Ingest { grant, role, encoding, content_type, emitter, principal_id } => {
                 let result = crate::serve::ingest(shared, body.as_slice(), encoding, content_type.as_deref(), emitter.as_deref(), grant, role, principal_id, shared.store.health().0.now_ms);
                 match result {
                     Ok(response) if current(shared, revision) => Ok(response),
@@ -231,14 +228,15 @@ pub fn run(shared: &Shared) -> Result<(), Errno> {
                 }
             }
         } };
-        if is_ingest { pool.release_ingest(body.len()); }
+        drop(body);
         // Exchange the full reservation for the live allocation before admitting more work.
         let charge = match &response { Ok(reply) => reply.body.capacity(), Err(_) => 0 };
         let mut queue = pool.queue.lock();
-        if is_ingest { queue.ingest_running = queue.ingest_running.saturating_sub(1); }
-        else { queue.running = queue.running.saturating_sub(1); }
-        queue.retained = queue.retained.saturating_add(charge);
-        let result = queue.done.try_push(Done { peer, response, charge });
+        if is_ingest { queue.bodies.release(upload); }
+        let response = if queue.admission.finish(ticket, charge) { response }
+            else { queue.admission.finish(ticket, 0); Err(QueryError::Limit) };
+        let result = queue.done.try_push(Done { peer, response, ticket });
+        if result.is_err() { queue.admission.release(ticket); }
         queue.unlock();
         pool.changed.notify_all();
         result.map_err(|_| NO_MEMORY)?;

@@ -25,7 +25,8 @@ The default requires Landlock ABI 4 or later (Linux 6.7+). The ABI reported by t
 | `require-client-certificate` | `false` | Whether the handshake fails without one |
 | `hot-ms`, `raw-ms`, `minute-ms`, `hour-ms` | 15 min, 7 d, 30 d, 400 d | How long the window, raw blocks and both rollups are kept. Each has to be longer than the one before |
 | `flush-ms` | 30 s | The longest that samples are only in the log. Less than `hot-ms` |
-| `ring-bytes`, `max-series`, `max-series-per-scope`, `max-children-per-prefix`, `max-points-per-series`, `max-events-per-scope`, `max-emitters` | 256 MiB, 65536, 16384, 1024, 4096, 4096, 1024 | The [limits](../metrics_ring/README.md) of the window |
+| `ring-bytes`, `max-series`, `max-series-per-scope`, `max-children-per-prefix`, `max-points-per-series`, `max-events-per-scope`, `max-emitters` | 256 MiB, 65536, 16384, 1024, 4096, 4096, 1024 | The [limits](../metrics_ring/README.md) of the window. Each push namespace gets `max-emitters` sender slots. |
+| `max-push-tenants` | 64 | Distinct active [push namespaces](#threads). Set a positive integer. The ring reserves `(2 × max-push-tenants + 1) × max-emitters` slots for an active policy, a retiring policy and internal writes. Check that this fits `ring-bytes` before upgrading. |
 | `cache-bytes` | 256 MiB | What is kept of blocks in memory |
 | `compact-every-ms` | 60 s | How often blocks are merged and rolled up |
 | `workers` | 2 | Threads for peers, at most 64 |
@@ -90,7 +91,7 @@ A long pause confirmed by both clocks causes a flush before the server advances 
 
 The [store journal](../metrics_store/src/driver.rt) chooses the segment, orders flush writes and drives recovery. The [server](src/store.rt) performs those requests with the [Linux backend](src/disk.rt). It holds the writer across a request and releases the mutex before I/O or compression.
 
-**Flush a v1 or v2 frame log with the old server before upgrading.** The [v3 reader](../metrics_store/README.md#records-and-checkpoints) accepts both checkpoint versions and covered records. It leaves files untouched if older records still need a flush. At startup it publishes outstanding v3 records as a single flush before serving requests.
+**Flush a v1 or v2 frame log with the old server before upgrading.** Back up the stopped data directory before upgrading. The [reader](../metrics_store/README.md#records-and-checkpoints) accepts checkpoints v1–v3 and covered records. It leaves files untouched if older records still need a flush. At startup it publishes outstanding v3 and v4 records as a single flush before serving requests. After a v3 checkpoint or v4 HTTP write, the previous binary cannot open the directory. Rolling back requires restoring the backup and loses later writes.
 
 On a cache miss the [range cursor](../metrics_store/src/fetch.rt) asks for a 64 KiB suffix, a missing footer prefix if needed and the selected page ranges. The server uses `openat` with `O_NOFOLLOW`, `lseek` and `read` on one descriptor for the length and bytes. Short exact reads fail. The [compactor](src/compaction.rt) samples the engine under the writer before listing a tenant. It releases the writer for reads, compression and verification, then rechecks the clock and all reader pins under the writer before unlinking.
 
@@ -106,6 +107,8 @@ Retention overwrites the older slot and waits for `fsync` before unlinking. A cr
 
 ## Credential reload
 
+**Before upgrading**, remove any `tenant` credential whose scope is `.self` or one of its descendants. Check the number of distinct push namespaces against the [ingest limits](#threads). Either violation invalidates the whole file. Startup refuses it and a live reload keeps the previous policy, including any credentials you meant to revoke. Relay read permissions are unchanged.
+
 Replace `auth.json` atomically with a regular file. The server opens the file in nonblocking mode and checks the open descriptor, so a FIFO is rejected without waiting for a writer. A dedicated thread waits 500 ms between checks, independently of the store writer. On a valid change, standard error reports `read auth.json again in … us, checks … ms apart`. The first number includes reading, parsing, publishing and waking workers. The second measures the time between the starts of consecutive checks. Even a whitespace edit invalidates **all** outstanding authorizations, including those of unaffected peers.
 
 Before a response starts, invalidation returns HTTP 503 (`credentials_changed`) and closes the connection. Once delivery starts, the worker cuts it short. Discard an incomplete response and retry with current credentials. The kernel can still deliver bytes it already accepted. A blocked reader can finish later, but its result is discarded. Idle connections authenticate again on each request.
@@ -118,15 +121,38 @@ Workers check the table at admission and before every authorized socket write. T
 ## Threads
 
 - Each socket worker owns its listener, `epoll` and TLS sessions. It answers health checks from a snapshot of the last completed store operation. A slow disk read leaves the worker free to serve peers. Check that `now_ms` advances to monitor writer progress. A stuck writer can leave the last status at `ok`.
-- Two readers handle native range queries, PromQL and metadata. A reader takes a cut of the ring and lists blocks with the writer, then returns the writer before reading pages and evaluating the query. Expiration protects the hashes on each active listing alongside live stream leases. Other tenants can still reclaim blocks.
+- Two readers handle native range queries, PromQL and metadata. A reader takes a cut of the ring and lists blocks with the writer, then returns the writer before reading pages and evaluating the query. Each detached listing has its own monotonic pin, independent of the TLS session. Expiration protects all pinned hashes alongside live stream leases. Other tenants can still reclaim blocks.
+- A separate ingest worker serializes pushes in round-robin order across authenticated namespaces. It shares the store writer with upkeep.
 - Upkeep checks the clock ten times a second and flushes when due. A single writer serializes log changes, flushes and block retirement. Threads wait for it outside the mutex.
 - Compaction reads and writes blocks separately. It checks for shutdown between pages. With a trusted clock, it can still expire old blocks when writing a new one fails.
 
-The shared JSON budget is 256 MiB, equal to the default block cache. A reader reserves 64 MiB before evaluation, then charges only the allocated body capacity until it drains or is discarded. At most 512 jobs can await processing and delivery, bounding request body copies to another 64 MiB at 128 KiB per request. A full queue or insufficient space for one evaluation alongside retained answers gives HTTP 503 (`query_busy`). Each connection also has bounded request and TLS buffers. OpenSSL's BIO pair holds one [maximum TLS 1.3 record](https://www.rfc-editor.org/rfc/rfc8446#section-5.2) per direction (16,645 bytes each). The worker drains ciphertext in 16 KiB chunks before sealing more. The JSON budget excludes query working memory, TLS, request buffers and small HTTP headers, errors and health responses.
+Queries and uploads share a tenant identity across tokens, client certificates, emitter IDs and narrower grants. It is the first segment of the authenticated prefix, respecting escaped slashes. All unrestricted grants use a single separate identity.
+
+The query pool visits tenants in round-robin order and runs each tenant's oldest eligible job. One tenant can use one of the two readers, 192 MiB of the answer budget and 511 of the 512 tickets. The last reader and one maximum answer remain available to a neighbour even before it arrives. Additional panels queue while a reader is busy.
+
+The shared JSON budget is 256 MiB, equal to the default block cache. A reader reserves 64 MiB before evaluation, then charges only the allocated body capacity until it drains or is discarded. At most 512 jobs can await processing and delivery, bounding request body copies to another 64 MiB at 128 KiB per request. A full queue or insufficient room in the tenant's own retained-answer allowance for one evaluation gives HTTP 503 (`query_busy`). A job can wait for global answer space without holding any itself. Each connection also has bounded request and TLS buffers. OpenSSL's BIO pair holds one [maximum TLS 1.3 record](https://www.rfc-editor.org/rfc/rfc8446#section-5.2) per direction (16,645 bytes each). The worker drains ciphertext in 16 KiB chunks before sealing more. The JSON budget excludes query working memory, TLS, request buffers and small HTTP headers, errors and health responses.
 
 Native ingest at `POST /v1/ingest` requires `push` permission. Send one metrics_wire v4 frame as `application/x-moq-metrics-v4` or `application/octet-stream`, with identity or `zstd` content encoding. The frame must fit in 1 MiB both before and after decompression. Include a stable `X-Moq-Emitter-Id` for Delta series. Use a distinct ID for each sender sharing a credential.
 
-**All tenants share the current limits.** The server reserves up to 16 MiB for incoming ingest bodies and runs one ingest job at a time. The store retains up to 65,536 request digests for 15 minutes. That allows about 73 distinct pushes per second across all tenants (65,536 divided by 900). Once the table fills, new pushes from every tenant receive HTTP 429 until entries expire. A retry of a committed request returns HTTP 200 with `duplicate: true` and zero counts. A 413 `envelope_too_large` means the write cannot fit even after a flush. Split it into smaller batches before resending.
+The credential file admits up to `max-push-tenants` distinct push namespaces. Revoked credentials consume no share and unrestricted writers count together. Changing the setting requires a restart. At startup and on reload, an over-limit policy reports the actual count and the configured limit. A rejected reload keeps the entire previous policy, including credentials the edit would have revoked.
+
+Each namespace gets the following allowances.
+
+- Up to 16 MiB across 528 incoming bodies and 512 queued, running or draining pushes. A partial upload reserves its declared length. Disconnect or completion returns the space. An exhausted allowance returns HTTP 503 (`ingest_busy`).
+- Up to 65,536 distinct requests in 900 seconds, about 72.8 pushes per second sustained. At ten pushes per second this leaves 56,536 burst slots. Retry state grows on demand.
+- Up to `max-emitters` active senders (1,024 by default). The store protects each watermark for the hot window plus the allowed future skew. Internal writes have a separate allowance.
+
+The [allocator benchmarks](../../tests/metrics_store/bench.rs) on 64-bit Linux measured these costs per namespace. Retry costs average ten namespaces with one active sender each. Peak includes spare capacity, checkpoint construction and flush scratch above the idle engine. Series, connections and uploads have separate budgets.
+
+| Load | Live bytes | Peak bytes |
+| --- | ---: | ---: |
+| Idle, 2 × 1,024 preallocated sender slots | 335,872 | 335,872 |
+| Steady, 9,000 digests at ten requests/s | 3,166,764 | 4,031,164 |
+| Burst, 65,536 digests | 12,696,108 | 18,987,964 |
+
+At 64 namespaces the sender shares cost 20.5 MiB, about 8% of the 256 MiB ring. The whole idle ring charges 78,382,496 bytes, up from 60,231,328 at ten namespaces. At 128 it charges 100,779,424 bytes, including more root prefixes and their overflow series. The default is the largest power of two that keeps the sender shares below a tenth of the ring. The root prefix allowance grows for larger policies within the configured child and series limits. At the default, declared upload lengths can total 1 GiB across all connections. The server allocates bodies and jobs as they arrive. The shared connection limit still applies.
+
+A full request or sender table returns HTTP 429 on new writes needing a slot. Two retry tables per configured namespace allow one full policy replacement with all outgoing senders still protected. Further rotations can fill the remaining tables. Lowering the setting preserves all checkpoint and log tables for duplicate checks. New writes wait for enough old digests and sender protections to expire, then reclaim only the oldest eligible tables needed to fit. A retry of a committed request returns HTTP 200 with `duplicate: true` and zero counts. A 413 `envelope_too_large` means the write cannot fit even after a flush. Split it into smaller batches before resending.
 
 A peer has 10 seconds to send its request or make progress receiving an answer and may be idle for 60 seconds. Time spent queued or executing a query does not count against the peer. Once delivered to the worker, a range answer must also drain within 10 seconds plus a share of the 60-second idle interval proportional to its size (70 seconds for 64 MiB). There are at most 4096 connections, and all the memory of one is bounded. If the limit of open files (`ulimit -n`, or `LimitNOFILE` of systemd) is too low for that, there are fewer, and the start says how many: 32 descriptors and 8 for each worker are kept for files. 4,144 are enough for all with 2 workers. If none is left for a peer, the server doesn't start.
 

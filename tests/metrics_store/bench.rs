@@ -70,3 +70,80 @@ fn ingest_and_reopen() {
         flushed.as_micros()
     );
 }
+
+/// Drop one future point per write to isolate retry state from series and pages.
+/// The allocator counts vector capacity, both sides of realloc and framing scratch.
+#[test]
+#[ignore = "optimized builds only"]
+fn retry_heap() {
+    for owners in [10, 20] {
+        measure_retry_heap(owners);
+    }
+}
+
+fn measure_retry_heap(owners: u64) {
+    let sources: Vec<_> = (0..owners)
+        .map(|i| {
+            let name = format!("tenant-{i:02}");
+            let src = source(i + 1, Some(&name), PrincipalRole::Tenant, &[]);
+            (format!("{name}/api"), src)
+        })
+        .collect();
+    let mut engine = Engine::new(StoreConfig::new(LOGGED), 11, 22, NOW).unwrap();
+    let before = alloc::live();
+    for batch in 1..=65536 {
+        for (i, (scope, src)) in sources.iter().enumerate() {
+            let mut request = Envelope::new(src).unwrap();
+            let frame = Frame::new(1, batch)
+                .delta(NOW + HOUR, scope, "hits", 1)
+                .encode();
+            request.push_frame(&frame).unwrap();
+            let digest = (owners as u128 * batch as u128 + i as u128)
+                .wrapping_mul(0xb27540f3a7be47c686e7336484cb31c9);
+            request.set_request(digest, NOW + 15 * MINUTE);
+            match engine.prepare(NOW, &request) {
+                Err(StoreError::Backpressure) => {
+                    assert!(engine.seal(NOW).unwrap());
+                    engine.close().unwrap();
+                    engine.commit().unwrap();
+                    engine.prepare(NOW, &request).unwrap();
+                }
+                other => {
+                    other.unwrap();
+                }
+            }
+            assert_eq!(engine.commit_append().unwrap().dropped_future, 1);
+        }
+        if [9000, 16384, 65536].contains(&batch) {
+            let live = alloc::live() - before;
+            let (checkpoint, extra) = alloc::peak(|| {
+                assert!(engine.seal(NOW).unwrap());
+                let size = engine.flush_checkpoint().unwrap().len();
+                engine.close().unwrap();
+                size
+            });
+            engine.commit().unwrap();
+            println!(
+                "owners={owners} each={batch} live={live} peak={} checkpoint={checkpoint}",
+                live + extra
+            );
+        }
+    }
+}
+
+/// Measure both the ring's charge and the live allocation over an idle process.
+#[test]
+#[ignore = "optimized builds only"]
+fn idle_ring() {
+    for tenants in [1, 10, 32, 64, 128, 256] {
+        let mut config = StoreConfig::new(LOGGED);
+        config.max_push_tenants = tenants;
+        let before = alloc::live();
+        let engine = Engine::new(config, 11, 22, NOW).unwrap();
+        println!(
+            "tenants={tenants} ring={} live={}",
+            engine.ring_bytes(),
+            alloc::live() - before
+        );
+    }
+}

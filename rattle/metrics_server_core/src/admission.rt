@@ -1,0 +1,226 @@
+//! A ticket spans the queue, evaluation and delivery. Only its state determines
+//! the charge. Late or duplicate completions cannot release another request.
+use crate::text::own;
+
+#[derive(Copy, Clone, Drop)]
+enum State { Waiting, Running, Draining(usize) }
+
+#[derive(Copy, Clone, Drop)]
+struct Ticket { id: u64, state: State }
+
+#[derive(Drop)]
+struct Lane { name: String, jobs: Vec<Ticket>, used: Usage }
+
+#[derive(Copy, Clone, Drop)]
+struct Usage { requests: usize, running: usize, retained: usize }
+
+impl Usage {
+    fn empty() -> Usage { Usage { requests: 0, running: 0, retained: 0 } }
+
+    fn charge(&mut self, state: State) {
+        self.requests = self.requests.saturating_add(1);
+        match state {
+            State::Waiting => (),
+            State::Running => self.running = self.running.saturating_add(1),
+            State::Draining(bytes) => self.retained = self.retained.saturating_add(bytes),
+        }
+    }
+
+    fn refund(&mut self, state: State) {
+        self.requests = self.requests.saturating_sub(1);
+        match state {
+            State::Waiting => (),
+            State::Running => self.running = self.running.saturating_sub(1),
+            State::Draining(bytes) => self.retained = self.retained.saturating_sub(bytes),
+        }
+    }
+
+    fn change(&mut self, from: State, to: State) {
+        self.refund(from);
+        self.charge(to);
+    }
+
+    fn room(&self, budget: usize, cost: usize) -> bool
+        ensures { result ≡ true → self.now.retained + cost ≤ budget }
+    {
+        cost <= budget && self.retained <= budget - cost
+    }
+
+    fn ready(&self, readers: usize, budget: usize, cost: usize) -> bool
+        ensures { result ≡ true → (self.now.running < readers) × (self.now.retained + self.now.running * cost + cost ≤ budget) }
+    {
+        if self.running >= readers { return false; }
+        let Some(active) = self.running.checked_mul(cost) else { return false; };
+        let Some(left) = budget.checked_sub(active) else { return false; };
+        self.room(left, cost)
+    }
+}
+
+/// Keep the last slot for a different tenant whenever there are two.
+fn share(slots: usize) -> usize
+    ensures { 1 < slots → result + 1 ≡ slots }
+    ensures { slots ≤ 1 → result ≡ 1 }
+{
+    if slots > 1 { slots - 1 } else { 1 }
+}
+
+/// Start at the successor even when the previous winner was last.
+/// For a full rotation the two consecutive intervals are [cursor, count)
+/// and [0, cursor). No addition can overflow.
+fn turn(cursor: usize, offset: usize, count: usize) -> usize
+    requires { cursor ≤ count }
+    requires { offset < count }
+    ensures { (result < count) × ((result ≡ cursor + offset) ⊎ (result + count ≡ cursor + offset)) }
+{
+    let tail = count - cursor;
+    if offset < tail { cursor + offset } else { offset - tail }
+}
+
+/// Sorted by the full authenticated first segment. The empty name denotes
+/// unrestricted credentials. Keep the last turn even if its lane goes idle:
+/// disconnecting and immediately rejoining cannot jump the rotation.
+#[derive(Drop)]
+pub struct Admission {
+    lanes: Vec<Lane>,
+    used: Usage,
+    cursor: usize,
+    last: u64,
+    readers: usize,
+    budget: usize,
+    cost: usize,
+    requests: usize,
+    share: usize,
+}
+
+impl Admission {
+    pub fn new(readers: usize, budget: usize, cost: usize, requests: usize, share: usize) -> Admission {
+        Admission { lanes: Vec::new(), used: Usage::empty(), cursor: 0, last: 0, readers, budget, cost, requests, share }
+    }
+
+    fn lane_budget(&self) -> usize
+        ensures { self.now.cost + self.now.cost ≤ self.now.budget → result + self.now.cost ≡ self.now.budget }
+    {
+        self.budget.saturating_sub(self.cost).max(self.cost)
+    }
+
+    pub fn outstanding(&self) -> usize { self.used.requests }
+
+    /// Counters for the whole pool or one authenticated namespace.
+    pub fn usage(&self, tenant: Option<&str>) -> (usize, usize, usize) {
+        let used = match tenant {
+            None => self.used,
+            Some(name) => self.lanes.binary_search_by(|lane| lane.name.as_str().cmp(name)).ok()
+                .and_then(|at| self.lanes.get(at)).map_or(Usage::empty(), |lane| lane.used),
+        };
+        (used.requests, used.running, used.retained)
+    }
+
+    /// Zero means busy. None means allocation failure. Neither publishes a ticket.
+    pub fn submit(&mut self, tenant: &str) -> Option<u64> {
+        if self.readers == 0 || self.cost == 0 { return Some(0); }
+        self.insert(tenant, State::Waiting, self.cost, self.lane_budget())
+    }
+
+    /// A body is already resident at admission. Reserve its declared length
+    /// before reading the first record beyond the bounded header buffer.
+    pub fn reserve(&mut self, tenant: &str, bytes: usize) -> Option<u64> {
+        if self.readers != 0 || bytes > self.cost { return Some(0); }
+        self.insert(tenant, State::Draining(bytes), bytes, self.cost)
+    }
+
+    fn insert(&mut self, tenant: &str, state: State, cost: usize, budget: usize) -> Option<u64> {
+        let all = self.used;
+        // A waiting ticket holds no answer bytes. An eligible neighbour can
+        // queue panels while an earlier reply drains the last global slot.
+        if all.requests >= self.requests || cost > self.budget { return Some(0); }
+        if matches!(state, State::Draining(_)) && !all.room(self.budget, cost) { return Some(0); }
+        let id = self.last.checked_add(1)?;
+        let ticket = Ticket { id, state };
+        let limit = if self.readers > 1 { self.share.min(share(self.requests)) } else { self.share.min(self.requests) };
+        if limit == 0 { return Some(0); }
+        match self.lanes.binary_search_by(|lane| lane.name.as_str().cmp(tenant)) {
+            Ok(at) => {
+                let lane = self.lanes.get_mut(at)?;
+                if lane.jobs.len() >= limit || !lane.used.room(budget, cost) { return Some(0); }
+                lane.jobs.try_push(ticket).ok()?;
+                lane.used.charge(state);
+            }
+            Err(at) => {
+                let mut jobs = Vec::new();
+                jobs.try_push(ticket).ok()?;
+                let mut used = Usage::empty();
+                used.charge(state);
+                self.lanes.try_insert(at, Lane { name: own(tenant).ok()?, jobs, used }).ok()?;
+                if at < self.cursor { self.cursor = self.cursor.saturating_add(1); }
+            }
+        }
+        self.used.charge(state);
+        self.last = id;
+        Some(id)
+    }
+
+    /// Scan once from the successor of the previous winner. A capped lane
+    /// stays queued. Each lane dispatches its oldest waiting ticket.
+    pub fn dispatch(&mut self) -> u64 {
+        if !self.used.ready(self.readers, self.budget, self.cost) { return 0; }
+        let readers = share(self.readers);
+        let budget = self.lane_budget();
+        let count = self.lanes.len();
+        for offset in 0..count {
+            let at = turn(self.cursor.min(count), offset, count);
+            let Some(lane) = self.lanes.get_mut(at) else { return 0; };
+            if !lane.used.ready(readers, budget, self.cost) { continue; }
+            // FIFO dispatch leaves a suffix of waiting tickets, even after cancellation.
+            let first = lane.jobs.partition_point(|item| !matches!(item.state, State::Waiting));
+            let Some(job) = lane.jobs.get_mut(first) else { continue; };
+            lane.used.change(job.state, State::Running);
+            self.used.change(job.state, State::Running);
+            job.state = State::Running;
+            let id = job.id;
+            let previous = self.cursor.checked_sub(1);
+            self.cursor = at.saturating_add(1);
+            if let Some(old) = previous {
+                if old < self.lanes.len() && self.lanes.get(old).is_some_and(|l| l.jobs.is_empty()) {
+                    self.lanes.remove(old);
+                    if old < at { self.cursor = at; }
+                }
+            }
+            return id;
+        }
+        0
+    }
+
+    /// The caller discards oversized results before releasing the ticket.
+    pub fn finish(&mut self, id: u64, bytes: usize) -> bool {
+        if bytes > self.cost { return false; }
+        for lane in &mut self.lanes {
+            if let Ok(at) = lane.jobs.binary_search_by(|job| job.id.cmp(&id)) {
+                let Some(job) = lane.jobs.get_mut(at) else { return false; };
+                if !matches!(job.state, State::Running) { return false; }
+                lane.used.change(job.state, State::Draining(bytes));
+                self.used.change(job.state, State::Draining(bytes));
+                job.state = State::Draining(bytes);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn release(&mut self, id: u64) -> bool {
+        for at in 0..self.lanes.len() {
+            let Some(lane) = self.lanes.get_mut(at) else { return false; };
+            if let Ok(place) = lane.jobs.binary_search_by(|job| job.id.cmp(&id)) {
+                if place >= lane.jobs.len() { return false; }
+                let job = lane.jobs.remove(place);
+                lane.used.refund(job.state);
+                self.used.refund(job.state);
+                if lane.jobs.is_empty() && at.saturating_add(1) != self.cursor && at < self.lanes.len() {
+                    self.lanes.remove(at);
+                    if at < self.cursor { self.cursor = self.cursor.saturating_sub(1); }
+                }
+                return true;
+            }
+        }
+        false
+    }
+}

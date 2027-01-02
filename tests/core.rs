@@ -235,6 +235,9 @@ fn write_roles_and_peer_keys_respect_namespace_boundaries() {
     ] {
         let scope = Scope::parse(path).unwrap();
         assert_eq!(scope.is_system_scope(), system);
+        assert_eq!(Tenant.allows_read(&scope), !system);
+        assert!(Relay.allows_read(&scope));
+        assert!(System.allows_read(&scope));
         for (name, reserved) in [
             ("moq", true),
             ("moq.", true),

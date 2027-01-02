@@ -15,9 +15,12 @@ import { CERTS, HOME, LEVELS, LOAD, answer, ask, call, clean, credentials, fresh
 import { dashboard, encodeFrames, lossMarks, wideHistogram } from "./metrics_server/promql.mjs";
 import { storage } from "./metrics_server/storage.mjs";
 
+import { isolation } from "./metrics_server/isolation.mjs";
+
 before(prepare);
 after(clean);
 describe("storage", storage);
+describe("admission", isolation);
 
 const QUICK = ["--flush-ms", "1000", "--hot-ms", "120000", "--compact-every-ms", "700"];
 
@@ -60,7 +63,10 @@ describe("moq-metrics", { concurrency: true }, () => {
 			[2, { "hot-ms": "60000", "flush-ms": "60000" }, /flush-ms has to be less/],
 			[2, { "hot-ms": "900000", "raw-ms": "800000" }, /retention/],
 			[2, { "max-series": "0" }, /limits/],
-			[2, { "ring-bytes": "1000" }, /limits/],
+			[2, { "ring-bytes": "1000" }, /max-push-tenants=64, max-emitters=1024, ring-bytes=1000/],
+			[2, { "max-push-tenants": "0" }, /max-push-tenants.*positive.*0/],
+			[2, { "max-push-tenants": "invalid" }, /max-push-tenants.*invalid/],
+			[2, { "max-push-tenants": "4294967295" }, /max-push-tenants=4294967295, max-emitters=1024, ring-bytes=268435456/],
 			[2, { "tier3-endpoint": "https://localhost" }, /object storage/],
 			[2, { "allow-unconfined-net": "yes" }, /no such value/],
 			[2, { "allow-unconfined-net": "true", "tier3-bucket": "archive" }, /object storage/],
@@ -127,15 +133,26 @@ describe("moq-metrics", { concurrency: true }, () => {
 		mkdirSync(own);
 		for (const name of ["server.pem", "server.key", "clients.pem"]) writeFileSync(join(own, name), read(name));
 		const put = (text) => (writeFileSync(join(own, "new"), text), renameSync(join(own, "new"), join(own, "auth.json")));
-		put(JSON.stringify(credentials));
-		const args = ["serve", "--listen", "127.0.0.1:0", "--data-dir", fresh("data"), "--cert-dir", own, "--durability", "frame-log"];
+		const args = ["serve", "--listen", "127.0.0.1:0", "--data-dir", fresh("data"), "--cert-dir", own, "--durability", "frame-log", "--max-push-tenants", "10"];
+		const extra = Array.from({ length: 8 }, (_, n) => ({
+			token_sha256: sha256("extra" + n), role: "tenant", scope: "extra" + n, push: true,
+		}));
+		const policy = (n, revoked = credentials.revoked) => JSON.stringify({ credentials: [...credentials.credentials, ...extra.slice(0, n)], revoked });
+		put(policy(8));
+		assert.match(await refuses(1, args), /11 push namespaces exceed max-push-tenants=10/);
+		put(policy(7));
 		const again = await run(args);
 		const status = async () => (await call(again, "GET", "/health", { token: "operator" })).status;
 		assert.equal(await status(), 200);
-		put("{");
+		put(JSON.stringify({ ...credentials, credentials: credentials.credentials.map((entry) =>
+			entry.role === "tenant" ? { ...entry, scope: ".self/child" } : entry), revoked: [...credentials.revoked, sha256("operator")] }));
 		await until("the complaint", () => again.said.includes("can't use auth.json"));
 		assert.equal(await status(), 200);
-		put(JSON.stringify({ ...credentials, revoked: [...credentials.revoked, sha256("operator")] }));
+		const revoke = [...credentials.revoked, sha256("operator")];
+		put(policy(8, revoke));
+		await until("writer limit diagnostic", () => again.said.includes("11 push namespaces exceed max-push-tenants=10"));
+		assert.equal(await status(), 200);
+		put(policy(7, revoke));
 		await until("the revocation", async () => (await status()) === 403);
 		// One digest in place of a list revokes nobody else, and lets nobody in again.
 		const complaints = () => again.said.split("can't use auth.json").length;
@@ -226,7 +243,7 @@ describe("moq-metrics", { concurrency: true }, () => {
 		renameSync(file, file + ".saved");
 		execFileSync("mkfifo", [file]);
 		const end = Date.now() + 1000;
-		const blocked = ask(server, LEVELS, end - 60_000, end);
+		const blocked = ask(server, LEVELS, end - 60_000, end, { token: "reader" });
 		const pinned = await until("a pinned reader", async () => {
 			const state = await health(server);
 			return state.readers === 1 && state;
@@ -352,7 +369,7 @@ describe("moq-metrics", { concurrency: true }, () => {
 		await stop(server);
 	});
 
-	test("native ingest is authenticated, deduplicated, and bounds slow bodies", async () => {
+	test("native ingest is authenticated and deduplicated", async () => {
 		const data = fresh("data");
 		const retention = ["--workers", "1", "--raw-ms", "2000000000000", "--minute-ms", "3000000000000", "--hour-ms", "4000000000000"];
 		const server = await start("serve", data, ...retention);
@@ -448,37 +465,6 @@ describe("moq-metrics", { concurrency: true }, () => {
 		const stale = await push(server, staleFrame, "operator", { "x-moq-emitter-id": "worker-a" });
 		assert.equal(stale.status, 409, stale.text);
 
-		const bodyLength = 1 * 2 ** 20;
-		const head = `POST /v1/ingest HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer operator\r\nContent-Type: application/x-moq-metrics-v4\r\nX-Moq-Emitter-Id: slow\r\nContent-Length: ${bodyLength}\r\n\r\n`;
-		const slow = async () => {
-			const socket = connect({ host: "127.0.0.1", port: server.port, ca: read("root.pem"), servername: "localhost" });
-			await once(socket, "secureConnect");
-			socket.write(`${head}x`);
-			return socket;
-		};
-		const sockets = await Promise.all(Array.from({ length: 16 }, slow));
-		// Let the single worker classify all sixteen complete headers before asking for the seventeenth.
-		await call(server, "GET", "/health", { token: "operator" });
-		const refused = await new Promise((done, fail) => {
-			let text = "";
-			const socket = connect({ host: "127.0.0.1", port: server.port, ca: read("root.pem"), servername: "localhost" });
-			socket.on("error", fail);
-			socket.on("data", (part) => (text += part.toString()));
-			socket.on("close", () => done(text));
-			socket.once("secureConnect", () => socket.end(`${head}x`));
-		});
-		assert.match(refused, /^HTTP\/1\.1 503 /);
-		for (const socket of sockets) socket.destroy();
-
-		// Emitter-table pressure is reported as bounded backpressure, with no
-		// second HTTP deduplication structure involved.
-		const limited = await start("serve", fresh("limited"), "--max-emitters", "1", ...retention);
-		const firstEmitter = await push(limited, frame, "operator", { "x-moq-emitter-id": "limited-a" });
-		assert.equal(firstEmitter.status, 200, firstEmitter.text);
-		const secondEmitter = await push(limited, frame, "operator", { "x-moq-emitter-id": "limited-b" });
-		assert.equal(secondEmitter.status, 429, secondEmitter.text);
-		await stop(limited);
-
 		// A committed request survives a crash and remains a durable duplicate after
 		// restart, without a second deduplication layer in the HTTP server.
 		server.child.kill("SIGKILL");
@@ -504,25 +490,37 @@ describe("moq-metrics", { concurrency: true }, () => {
 		const start_ms = Math.ceil(state.now_ms / 100) * 100 + 100;
 		const query = "metrics('soak0/**', 'load') | raw | sum by (instance) | every 100ms | stale 5m";
 		const body = JSON.stringify({ query, start_ms, end_ms: start_ms + 200_000 });
-		const slow = () => paused(server, "/v1/query", body, "operator");
-		// Each retained body has 32 MiB capacity. Four leave room for a dashboard burst.
-		const sockets = await Promise.all(Array.from({ length: 4 }, slow));
-		const small = () => ask(server, LEVELS, start_ms - 1000, start_ms);
+		const slow = () => paused(server, "/v1/query", body, "reader");
+		// Retain four 32 MiB replies globally. Three for this tenant leave
+		// room for both an evaluation and the completed panels still draining.
+		const sockets = await Promise.all([slow(), slow(), slow(), paused(server, "/v1/query", body, "operator")]);
+		const small = () => ask(server, LEVELS, start_ms - 1000, start_ms, { token: "reader" });
 		const panels = await Promise.all(Array.from({ length: 8 }, small));
 		for (const panel of panels) assert.equal(panel.status, 200);
-		// With 7 * 32 MiB retained, another 64 MiB evaluation would exceed 256 MiB.
-		sockets.push(...await Promise.all(Array.from({ length: 3 }, slow)));
+		// Four retained for this tenant leave exactly one evaluation.
+		sockets.push(await slow());
+		assert.equal((await small()).status, 200);
+		// With 5 * 32 MiB retained, another 64 MiB would exceed the tenant allowance.
+		sockets.push(await slow());
 		const busy = await call(server, "GET", "/api/v1/query?query=1", { token: "reader" });
 		assert.equal(busy.status, 503);
 		assert.deepEqual(busy.body, { status: "error", errorType: "unavailable", error: "query_busy" });
 		const refused = await small();
 		assert.equal(refused.status, 503);
 		assert.equal(refused.body.error, "query_busy");
+		const other = { token: "other-reader" };
+		// With 192 MiB retained across both slow grants, a tiny earlier
+		// answer can transiently occupy the last slot. Queue every panel.
+		const neighbours = await Promise.all(Array.from({ length: 8 }, () =>
+			ask(server, LEVELS.replace("soak0", "soak1"), start_ms - 1000, start_ms, other)));
+		for (const panel of neighbours) assert.equal(panel.status, 200, panel.text);
+		assert.equal((await call(server, "GET", "/api/v1/query?query=1", other)).status, 200);
 		assert.equal((await health(server)).status, "ok");
 		for (const { socket } of sockets) socket.destroy();
 		await until("a released reservation", async () => (await small()).status === 200);
 		await revokeDuringDelivery(server, own, "/v1/query", body);
-		assert.equal((await small()).status, 200);
+		assert.equal((await small()).status, 403);
+		assert.equal((await ask(server, LEVELS, start_ms - 1000, start_ms)).status, 200);
 		await stop(server);
 	});
 
@@ -605,7 +603,7 @@ describe("moq-metrics", { concurrency: true }, () => {
 		}
 		const all = await ticks(server, from, to);
 		assert.equal(all.length, (to - from) / LOAD.every);
-		// What it says of itself went the same way, and is only the operator's.
+		// A subscribing relay retains its root read grant. Tenant reads stay under their prefix.
 		const own = "metrics('.self', 'server.samples') | increase(1m) | sum";
 		const body = await until("its own metrics", async () => {
 			const body = await answer(server, own, Math.floor(Date.now() / 1000) * 1000 - 1000);
@@ -613,6 +611,19 @@ describe("moq-metrics", { concurrency: true }, () => {
 		});
 		assert.ok(body.series[0].points.at(-1)[1] >= LOAD.series);
 		assert.equal((await ask(server, own, from, to, { token: "reader" })).status, 403);
+		const end = (await health(server)).now_ms + 1;
+		const relay = await ask(server, own, end - 60_000, end, { client: "relay" });
+		assert.equal(relay.status, 200);
+		assert.ok(relay.body.series.length);
+		for (const [who, visible] of [[{ token: "reader" }, false], [{ client: "relay" }, true], [{ token: "operator" }, true]]) {
+			for (const selector of [null, '{moq_scope=".self"}']) {
+				const params = new URLSearchParams({ start: (end - 60_000) / 1000, end: end / 1000 });
+				if (selector) params.set("match[]", selector);
+				const labels = await call(server, "GET", "/api/v1/label/moq_scope/values?" + params, who);
+				assert.equal(labels.status, 200, labels.text);
+				assert.equal(labels.body.data.includes(".self"), visible, labels.text);
+			}
+		}
 
 		// A stop leaves nothing in the log, and the same answer after it.
 		const kept = await answer(server, LEVELS, from, to);

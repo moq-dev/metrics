@@ -139,6 +139,8 @@ pub struct State {
     /// All increases since the series is here, and for a histogram the number of its observations.
     pub total: CounterValue,
     pub start_ms: Option<u64>,
+    /// Only a start supplied with the last total rules out an intervening restart.
+    pub start_confirmed: bool,
     /// The last snapshot of a cumulative counter, as the emitter sent it.
     pub last: Option<CounterValue>,
     pub last_ms: Option<u64>,
@@ -210,6 +212,12 @@ fn difference(now: CounterValue, before: CounterValue) -> Option<CounterValue>
     }
 }
 
+/// The previous total may already include the lifetime named by this
+/// start. A carried start can identify a repeat but cannot prove a reset.
+pub fn overlapping_start(old: Option<u64>, confirmed: bool, last_ms: u64, start: Option<u64>) -> bool {
+    !confirmed && start.is_some_and(|new| new <= last_ms && old.map_or(true, |before| new > before))
+}
+
 /// How much of a cumulative snapshot is new.
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 enum Counted { Nothing, Whole, Difference }
@@ -249,7 +257,7 @@ impl Series {
         };
         Series {
             node, class, is_floor: false, name, labels, kind,
-            state: State { total, start_ms: None, last: None, last_ms: None, ended_ms: None, evicted_ms: None, is_used: false },
+            state: State { total, start_ms: None, start_confirmed: false, last: None, last_ms: None, ended_ms: None, evicted_ms: None, is_used: false },
             last_histogram: None, batch: 0, seen_ms: now_ms, points, histograms, identity_bytes: 0, ring_bytes: 0, heap_bytes: 0,
         }
     }
@@ -590,7 +598,10 @@ impl Series {
         match (self.state.start_ms, start_ms) {
             (Some(old), Some(new)) => {
                 if new < old { return None; }
-                if new > old { return Some((PointKind::Reset, Counted::Whole)); }
+                if new > old {
+                    if overlapping_start(self.state.start_ms, self.state.start_confirmed, self.state.last_ms?, start_ms) { return Some(goes_on); }
+                    return Some((PointKind::Reset, Counted::Whole));
+                }
                 // The lifetime since this start was counted, so what is left of it isn't new.
                 Some(if went_back { (PointKind::Reset, Counted::Nothing) } else { goes_on })
             }
@@ -637,6 +648,7 @@ impl Series {
         }
         self.state.total = total;
         self.state.start_ms = self.start_of(start_ms, kind);
+        self.state.start_confirmed = start_ms.is_some();
         self.seen(timestamp_ms);
     }
 

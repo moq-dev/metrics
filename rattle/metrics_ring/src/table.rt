@@ -762,12 +762,12 @@ impl HotRing {
     {
         let mut log = Journal::new();
         let start = self.mark(&log);
-        let result = self.seed_into(&mut log, scope, name, labels, start_ms, last_ms, last, ended);
+        let result = self.seed_into(&mut log, scope, name, labels, start_ms, last_ms, last, ended, false);
         if result.is_ok() { self.commit(&log, 0, log.len()); } else { self.undo(&mut log, start); }
         result
     }
 
-    fn seed_into(&mut self, log: &mut Journal, scope: &metrics_core::Scope, name: &str, labels: Stamped<'_>, start_ms: Option<u64>, last_ms: u64, last: SamplePointValue<'_>, ended: bool) -> Result<bool, RingError>
+    fn seed_into(&mut self, log: &mut Journal, scope: &metrics_core::Scope, name: &str, labels: Stamped<'_>, start_ms: Option<u64>, last_ms: u64, last: SamplePointValue<'_>, ended: bool, confirmed: bool) -> Result<bool, RingError>
         ensures repaid { specs.ledger.Repays self.old self.new }
     {
         if !metrics_core::valid_text(name, metrics_wire::model::MAX_NAME_BYTES) { return Err(RingError::InvalidName); }
@@ -787,7 +787,7 @@ impl HotRing {
             let learns_end = ended && state.ended_ms != Some(last_ms);
             if self.writing() && state.last_ms == Some(last_ms) && (learns_start || learns_end) {
                 if !log.note(Op::State(id, state)) { return Err(RingError::AllocationFailed); }
-                if learns_start { state.start_ms = start_ms; }
+                if learns_start { state.start_ms = start_ms; state.start_confirmed = confirmed; }
                 if learns_end { state.ended_ms = Some(last_ms); }
                 self.undo_one(Op::State(id, state));
                 return Ok(true);
@@ -815,7 +815,7 @@ impl HotRing {
                 };
                 if !log.note(Op::State(id, series.state)) { return Err(RingError::AllocationFailed); }
                 if snapshot.is_some() && !log.note(Op::Snapshot(id, old)) { return Err(RingError::AllocationFailed); }
-                self.rebase(id, start_ms, last_ms, value, snapshot, ended);
+                self.rebase(id, start_ms, last_ms, value, snapshot, ended, confirmed);
                 Ok(true)
             }
             Err(error) => { self.forget_seed(last_ms); Err(error) }
@@ -841,11 +841,11 @@ impl HotRing {
     }
 
     /// Puts a snapshot in the place of the last one of a series.
-    fn rebase(&mut self, id: SeriesId, start_ms: Option<u64>, last_ms: u64, value: Option<CounterValue>, snapshot: Option<ExpHistogram>, ended: bool)
+    fn rebase(&mut self, id: SeriesId, start_ms: Option<u64>, last_ms: u64, value: Option<CounterValue>, snapshot: Option<ExpHistogram>, ended: bool, confirmed: bool)
         ensures repaid { specs.ledger.Repays self.old self.new }
     {
         if let Some(copy) = snapshot { self.undo_one(Op::Snapshot(id, Some(copy))); }
-        self.tables.set_baseline(id, start_ms, last_ms, value, ended);
+        self.tables.set_baseline(id, start_ms, last_ms, value, ended, confirmed);
     }
 }
 
@@ -910,9 +910,9 @@ impl Window {
         Ok(())
     }
 
-    pub fn seed(&mut self, scope: &metrics_core::Scope, name: &str, labels: Stamped<'_>, start_ms: Option<u64>, last_ms: u64, last: SamplePointValue<'_>, ended: bool) -> Result<bool, RingError> {
+    pub fn seed(&mut self, scope: &metrics_core::Scope, name: &str, labels: Stamped<'_>, start_ms: Option<u64>, last_ms: u64, last: SamplePointValue<'_>, ended: bool, confirmed: bool) -> Result<bool, RingError> {
         if self.pending.is_none() { return Err(RingError::InvalidKind); }
-        self.ring.seed_into(&mut self.log, scope, name, labels, start_ms, last_ms, last, ended)
+        self.ring.seed_into(&mut self.log, scope, name, labels, start_ms, last_ms, last, ended, confirmed)
     }
 
     pub fn apply(&mut self, source: &Source, batch: &Batch) -> IngestOutcome {
@@ -953,6 +953,8 @@ impl Window {
         IngestOutcome::Committed(summary)
     }
 
+    /// Indices in the pending sample trace whose lifetime was uncertain.
+    pub fn uncertain(&self) -> &[usize] { match &self.pending { Some(_) => &self.trace.uncertain, None => &[] } }
     pub fn samples(&self) -> &[crate::write::Sample] { match &self.pending { Some(_) => &self.trace.samples, None => &[] } }
     pub fn events(&self) -> &[crate::event::EventResult] { match &self.pending { Some(write) => &write.events.results, None => &[] } }
 

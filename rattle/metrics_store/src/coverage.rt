@@ -12,13 +12,20 @@ use metrics_live::order::Order;
 
 /// A time up to which, or from which, a stream is counted, and its total then.
 #[derive(Drop)]
-pub(crate) struct Anchor { pub(crate) ended: bool, pub(crate) ts_ms: u64, pub(crate) start_ms: Option<u64>, pub(crate) value: SnapshotValue }
+pub(crate) struct Anchor {
+    pub(crate) ended: bool,
+    pub(crate) ts_ms: u64,
+    pub(crate) start_ms: Option<u64>,
+    /// Latest on disk stores a start but cannot say which snapshot supplied it.
+    pub(crate) start_confirmed: bool,
+    pub(crate) value: SnapshotValue,
+}
 
 impl Anchor {
-    pub(crate) fn copy(&self) -> Result<Anchor, StoreError> { Ok(Anchor { ended: self.ended, ts_ms: self.ts_ms, start_ms: self.start_ms, value: self.value.copy()? }) }
+    pub(crate) fn copy(&self) -> Result<Anchor, StoreError> { Ok(Anchor { ended: self.ended, ts_ms: self.ts_ms, start_ms: self.start_ms, start_confirmed: self.start_confirmed, value: self.value.copy()? }) }
 
     pub(crate) fn of(latest: &Latest) -> Result<Anchor, StoreError> {
-        Ok(Anchor { ended: false, ts_ms: latest.ts_ms, start_ms: latest.start_ms, value: SnapshotValue::of_total(&latest.total)? })
+        Ok(Anchor { ended: false, ts_ms: latest.ts_ms, start_ms: latest.start_ms, start_confirmed: false, value: SnapshotValue::of_total(&latest.total)? })
     }
 
     pub(crate) fn latest(&self) -> Result<Latest, StoreError> { Ok(Latest { total: self.value.total()?, start_ms: self.start_ms, ts_ms: self.ts_ms }) }
@@ -36,6 +43,14 @@ pub(crate) struct Span {
 }
 
 impl Span {
+    /// A stream that left coverage may already have been counted all the
+    /// way back to the watermark. The ring still has its latest total.
+    pub(crate) fn resumed(last: Anchor, forgotten_ms: u64, has_reset: bool) -> Result<Span, StoreError> {
+        let mut first = last.copy()?;
+        first.ts_ms = first.ts_ms.min(forgotten_ms);
+        Ok(Span { first, last, has_reset })
+    }
+
     /// The table has its digest twice, and room that it grew by.
     fn bytes(&self) -> u64 { 512u64.saturating_add(self.first.bytes()).saturating_add(self.last.bytes()) }
 }
@@ -153,9 +168,7 @@ impl Coverage {
     /// Moves the last of a stream on to what the ring has. A stream that was let go may be counted all along since.
     pub(crate) fn advance(&mut self, series: BlockHash, last: Anchor, has_reset: bool) -> Result<(), StoreError> {
         if let Some(&at) = self.spans.index.get(&series) { return self.extend(at, None, last, has_reset); }
-        let mut first = last.copy()?;
-        first.ts_ms = first.ts_ms.min(self.forgotten_ms);
-        self.put(series, Span { first, last, has_reset })
+        self.put(series, Span::resumed(last, self.forgotten_ms, has_reset)?)
     }
 
     /// Lets the quarter go that was seen the longest ago, so that this is rare. What they had counted can't be told any

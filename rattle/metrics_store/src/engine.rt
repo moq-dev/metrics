@@ -9,7 +9,7 @@ use metrics_core::{Scope, TimeRange};
 use metrics_query::{AuthorizedPlan, QueryError};
 use metrics_ring::{BackpressureReason, CollectorTime, CommitSummary, HashSeed, HotRing, IngestOutcome, Limits, LimitsConfig, PointKind, RingError, RingInitError, SealToken, SeriesKey, StreamKind};
 use metrics_ring::table::Window;
-use metrics_ring::write::Outcome;
+use metrics_ring::write::{Dropped, Outcome};
 use metrics_ring::identity::Stamped;
 use metrics_wire::SamplePointValue;
 use metrics_wire::model::{Label, SeriesGroup};
@@ -425,7 +425,7 @@ impl Engine {
                 stage(self.window.get(), &mut self.coverage, &self.staged, &mut staged, import, &mut summary)?;
                 staged.charge(bytes.len());
             }
-            self.apply_live(&envelope.ring_source, import, &mut refused, empty, mixed, &mut summary)?;
+            self.apply_live(&envelope.ring_source, import, &mut refused, &mut staged, empty, mixed, &mut summary)?;
             taken.samples = taken.samples.saturating_add(batch.sample_count() as u64);
             taken.events = taken.events.saturating_add(batch.event_count() as u64);
             taken.note_times(import);
@@ -438,10 +438,12 @@ impl Engine {
     }
 
     /// Apply one frame and record the refusals and coverage of its accepted points.
-    fn apply_live(&mut self, source: &metrics_ring::Source, import: Import<'_>, refused: &mut Refused, empty: bool, mixed: bool, summary: &mut CommitSummary) -> Result<(), StoreError> {
+    fn apply_live(&mut self, source: &metrics_ring::Source, import: Import<'_>, refused: &mut Refused, staged: &mut Staged, empty: bool, mixed: bool, summary: &mut CommitSummary) -> Result<(), StoreError> {
         self.catch_up(import)?;
         let samples = self.window.samples().len();
         let events = self.window.events().len();
+        let uncertain = self.window.uncertain().len();
+        let prior_late = summary.dropped_late;
         let stats = self.window.get().stats();
         let outcome = self.window.apply(source, import.batch);
         match outcome {
@@ -466,7 +468,15 @@ impl Engine {
             IngestOutcome::Backpressure(BackpressureReason::MemoryBudget) if empty => return Err(StoreError::Limit),
             IngestOutcome::Backpressure(_) => return Err(StoreError::Backpressure),
         }
-        self.cover(import, samples, stats.resets.saturating_add(stats.ended))
+        // Only the write trace knows which transitions were accepted.
+        for &at in self.window.uncertain().get(uncertain..).ok_or(StoreError::Invalid)? {
+            let item = self.window.samples().get(at).ok_or(StoreError::Invalid)?;
+            let group = import.batch.groups().get(item.group).ok_or(StoreError::Invalid)?;
+            let ts = group.points().get(item.point).ok_or(StoreError::Invalid)?.timestamp_ms();
+            staged.lagged(group.scope().as_str(), ts)?;
+        }
+        let late = prior_late == u32::MAX || prior_late != summary.dropped_late;
+        self.cover(import, samples, stats.resets.saturating_add(stats.ended), late, staged)
     }
 
     fn find(&self, import: Import<'_>, group: &SeriesGroup, kind: StreamKind) -> Option<SeriesKey> {
@@ -503,7 +513,7 @@ impl Engine {
             let learns_end = span.last.ended && live.over_ms().is_none();
             if live.state.last_ms.map_or(false, |ms| ms > span.last.ts_ms || (ms == span.last.ts_ms && !learns_start && !learns_end)) { return Ok(()); }
         }
-        let seed = self.window.seed(group.scope(), group.name(), import.source.stamp(group.labels()), span.last.start_ms, span.last.ts_ms, span.last.value.as_point(), span.last.ended);
+        let seed = self.window.seed(group.scope(), group.name(), import.source.stamp(group.labels()), span.last.start_ms, span.last.ts_ms, span.last.value.as_point(), span.last.ended, span.last.start_confirmed);
         match seed {
             // Without room the ring counts nothing of the stream that it can't tell from what was counted.
             Ok(_) | Err(RingError::Limit) => Ok(()),
@@ -512,14 +522,44 @@ impl Engine {
         }
     }
 
+    /// A late end cannot change an already stored total, but it breaks
+    /// continuity across that time. An untyped end can be on time for one
+    /// kind and late for another, even if the ring handled the marker.
+    fn interior_end(&self, import: Import<'_>, group: &SeriesGroup, ts: u64) -> Result<u8, StoreError> {
+        let expected = StreamKind::from_series_kind(group.kind());
+        let mut mask = 0u8;
+        for kind in CUMULATIVE {
+            if expected.is_some_and(|target| target != kind) { continue; }
+            let Some(key) = self.find(import, group, kind) else { continue; };
+            let id = match self.identities.get(key) { Some(id) => id, None => import.stream(group, kind)?.id };
+            if self.coverage.get(id).is_some_and(|span| span.first.ts_ms <= ts && ts < span.last.ts_ms) {
+                mask |= 1u8.checked_shl(kind as u32).unwrap_or(0);
+            }
+        }
+        Ok(mask)
+    }
+
     /// Notes how far the streams of a batch are counted now.
-    fn cover(&mut self, import: Import<'_>, first_sample: usize, breaks: u64) -> Result<(), StoreError> {
+    fn cover(&mut self, import: Import<'_>, first_sample: usize, breaks: u64, late: bool, staged: &mut Staged) -> Result<(), StoreError> {
         // Only the ring knows which points it accepted. Inspect this frame's
         // trace once on a reset or end, even if the last sample grew past it.
-        let mut reset = [false; MAX_BATCH_ITEMS as usize];
+        // One bit per kind: a late untyped end can intersect only some of them.
+        let mut reset = [0u8; MAX_BATCH_ITEMS as usize];
         let stats = self.window.get().stats();
-        if breaks == u64::MAX || breaks != stats.resets.saturating_add(stats.ended) {
+        if breaks == u64::MAX || breaks != stats.resets.saturating_add(stats.ended) || late {
             for item in self.window.samples().get(first_sample..).ok_or(StoreError::Invalid)? {
+                if matches!(&item.outcome, Outcome::Dropped(Dropped::Late) | Outcome::Ended(_)) {
+                    let group = import.batch.groups().get(item.group).ok_or(StoreError::Invalid)?;
+                    let point = group.points().get(item.point).ok_or(StoreError::Invalid)?;
+                    if !import.is_history(point.timestamp_ms()) && matches!(point.value(), SamplePointValue::EndOfSeries) {
+                        let mask = self.interior_end(import, group, point.timestamp_ms())?;
+                        if mask != 0 {
+                            *reset.get_mut(item.group).ok_or(StoreError::Invalid)? |= mask;
+                            staged.lagged(group.scope().as_str(), point.timestamp_ms())?;
+                        }
+                    }
+                    continue;
+                }
                 let Outcome::Stored(at) = &item.outcome else { continue; };
                 let (delta, _) = self.window.stored(*at).ok_or(StoreError::Invalid)?;
                 let metrics_ring::IngestDelta::Point { kind, series, cursor, .. } = delta else { continue; };
@@ -533,14 +573,15 @@ impl Engine {
                         if !self.coverage.get(id).map_or(false, |span| span.last.ended) { continue; }
                     }
                 } else if kind != PointKind::Reset { continue; }
-                *reset.get_mut(item.group).ok_or(StoreError::Invalid)? = true;
+                *reset.get_mut(item.group).ok_or(StoreError::Invalid)? = u8::MAX;
             }
         }
         for (index, group) in import.batch.groups().iter().enumerate() {
+            let broken = *reset.get(index).ok_or(StoreError::Invalid)?;
             if let Some(kind) = StreamKind::from_series_kind(group.kind()) {
-                if kind.is_cumulative() { self.cover_kind(import, group, kind, *reset.get(index).ok_or(StoreError::Invalid)?)?; }
+                if kind.is_cumulative() { self.cover_kind(import, group, kind, broken != 0)?; }
             } else {
-                for kind in CUMULATIVE { self.cover_kind(import, group, kind, false)?; }
+                for kind in CUMULATIVE { self.cover_kind(import, group, kind, broken & 1u8.checked_shl(kind as u32).unwrap_or(0) != 0)?; }
             }
         }
         Ok(())
@@ -565,8 +606,8 @@ impl Engine {
             if point.timestamp_ms() != first.timestamp_ms { continue; }
             let Some(value) = SnapshotValue::of_point(point.value())? else { continue; };
             return Ok(Some(match (first.kind, first.start_ms) {
-                (PointKind::Start, Some(start_ms)) => Anchor { ended: false, ts_ms: start_ms.min(first.timestamp_ms), start_ms: first.start_ms, value: value.zero()? },
-                _ => Anchor { ended: false, ts_ms: first.timestamp_ms, start_ms: first.start_ms, value },
+                (PointKind::Start, Some(start_ms)) => Anchor { ended: false, ts_ms: start_ms.min(first.timestamp_ms), start_ms: first.start_ms, start_confirmed: first.start_ms.is_some(), value: value.zero()? },
+                _ => Anchor { ended: false, ts_ms: first.timestamp_ms, start_ms: first.start_ms, start_confirmed: first.start_ms.is_some(), value },
             }));
         }
         Ok(None)

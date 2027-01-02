@@ -417,10 +417,15 @@ fn cumulative_streams_count_only_what_is_new() {
             &[(None, 100), (None, 130), (None, 20)],
             &[(Baseline, 0), (Increase, 30), (Reset, 20)],
         ),
-        // A later start is a restart, even if the value is higher.
+        // A later start is a restart if the previous total reported its own start.
         (
             &[(Some(10), 100), (Some(20), 150)],
             &[(Start, 100), (Reset, 150)],
+        ),
+        // An intervening snapshot without a start may already include the restart.
+        (
+            &[(Some(10), 100), (None, 200), (Some(20), 205)],
+            &[(Start, 100), (Increase, 100), (Increase, 5)],
         ),
         // A decrease under the same start contradicts it, so nothing counts.
         (

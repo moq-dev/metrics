@@ -59,6 +59,8 @@ An HTTP write in v4 or v5 that retires owner tables ends with one extra positive
 
 Each v4 checkpoint entry and v5 log edit has another boolean byte after the ended flag. A reset inside the span stops an earlier start time from carrying over to the last total. The endpoints alone cannot tell whether a counter fell and then grew past the first total. For older checkpoints and records the reader keeps explicit starts and assumes a reset is possible.
 
+Neither flag says which snapshot supplied the start. Recovery keeps the start for recognizing a repeated lifetime, but treats it as unconfirmed until a new snapshot supplies its own start. This applies to baselines from blocks as well as checkpoints and logs.
+
 ## After a crash
 
 Pass every regular filename to `Recovery::discover` before touching any staging file. Reject non-files and unrecognized names. `Recovery::advance` takes the result of one operation and asks for the next. Only a missing checkpoint means absence. A failed read stops recovery. Discard the recovery, journal and engine together on failure.
@@ -78,9 +80,13 @@ Samples and events that are older than the window go into blocks of their own, w
 
 Cumulative snapshots become increases on the way in, so blocks and compaction only ever add up. The store knows from when to when each stream is counted. A snapshot from in between adds nothing, an earlier one reaches up to the first, and a later one goes on from the last. The live window goes on from there too. Within an import, `SnapshotTable` reckons increases from neighbors in time, whatever order or batches the snapshots came in. If two give different values for one time, the first stays and the scope is marked.
 
+A start carried forward from an earlier snapshot can identify a repeated lifetime but cannot prove a restart. If the last total has no confirmed start, a newly reported start at or before its timestamp may already have contributed to that total. For a nondecreasing total, both live and historical ingest count only the difference and mark the scope `LATE_OR_LAGGED`. A decrease still signals a reset and adds nothing under the same start. A start after the last timestamp opens a new lifetime.
+
+The writer takes the anchors for every stream in a historical frame before updating coverage. A baseline still in the ring can then return to coverage without evicting a baseline another stream in that frame still needs.
+
 The first end closes a cumulative span even when the marker comes in its own import. Further ends count as handled but add no closing row until an accepted snapshot reopens the stream. The first snapshot without a start after an end supplies a new baseline. When the previous start is unknown, an explicit start must be later than the end to identify a new lifetime.
 
-Within a frame the earliest closing time wins. Across frames the first closing end to arrive wins. An earlier marker that arrives later breaks continuity inside the counted span, but cannot move the boundary back because the closed anchor no longer holds the time of the last total. For example, if an end at 27 arrives before one at 25 in a separate frame, a start at 26 cannot establish a new lifetime after 27.
+Within a frame the earliest closing time wins. Across frames the first closing end to arrive wins. An earlier marker that arrives later breaks continuity inside the counted span, but cannot move the boundary back because the closed anchor no longer holds the time of the last total. This also applies to ends dropped as late by the live window. An untyped end breaks continuity separately for each matching span that contains it. For example, if an end at 27 arrives before one at 25 in a separate frame, a start at 26 cannot establish a new lifetime after 27.
 
 After the first anchor and through a closing end, later imports add nothing and receive a `LATE_OR_LAGGED` mark. The mark also applies strictly between the anchors after a reset or restart, or when an older store left continuity unknown. An end carries no total and the store keeps no interior snapshots. It cannot distinguish a late contribution from an already counted snapshot repeated under a new batch identity. A recognized batch retry still returns `Duplicate` without adding a mark.
 

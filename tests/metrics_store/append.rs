@@ -189,6 +189,23 @@ fn a_cancelled_backfill_undoes_its_inferred_start_and_reset() {
     check_rollback(fresh, incoming);
 }
 
+#[test]
+fn refusing_an_uncertain_increase_restores_the_unconfirmed_start() {
+    let initial = envelope(&[Frame::new(1, 1)
+        .total(NOW, "a", "r", 10, Some(LONG_AGO))
+        .total(NOW + 20, "a", "r", 1000, None)
+        .encode()]);
+    let fresh = || {
+        let mut engine = Engine::new(small(LOGGED), 1, 2, NOW).unwrap();
+        engine.apply(NOW, &initial).unwrap();
+        engine
+    };
+    let incoming = envelope(&[Frame::new(1, 2)
+        .total(NOW + 30, "a", "r", 1003, Some(NOW + 7))
+        .encode()]);
+    check_rollback(fresh, incoming);
+}
+
 fn check_rollback(fresh: impl Fn() -> Engine, incoming: Envelope) {
     let mut baseline = fresh();
     let before = alloc::allocations();

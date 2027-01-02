@@ -10,6 +10,7 @@ use metrics_store::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod pair;
+mod refused;
 
 const DAY: u64 = 24 * HOUR;
 /// The start of an hour, so that ranges from it suit every tier.
@@ -1540,7 +1541,7 @@ const LAGGED: u8 = 8;
 const MISMATCHED: u8 = 16;
 
 #[test]
-fn only_an_unrestricted_store_scan_inherits_a_root_refusal() {
+fn a_refusal_at_the_root_is_only_the_refused_tenants_loss() {
     let mut config = small(LOGGED);
     config.max_children_per_prefix = 1;
     let world = World::default();
@@ -1579,6 +1580,20 @@ fn only_an_unrestricted_store_scan_inherits_a_root_refusal() {
             .gauge(NOON, "a/no-room", "load", 8)
             .encode(),
     );
+    let check = |driver: &mut StoreDriver| {
+        check(driver);
+        for (tenant, bits) in [("a", SHED), ("c", 0)] {
+            refused::check(
+                driver,
+                tenant,
+                range,
+                CompactConfig::new(),
+                NOON,
+                SECOND,
+                bits,
+            );
+        }
+    };
     let root = |driver: &mut StoreDriver| {
         let scan = RawScan::new(
             Grant::root(),
@@ -1595,7 +1610,7 @@ fn only_an_unrestricted_store_scan_inherits_a_root_refusal() {
             .unwrap();
         assert_eq!(
             Answer::of(&frame).quality,
-            BTreeMap::from([(String::new(), SHED)])
+            BTreeMap::from([(String::new(), SHED), ("a".into(), SHED)])
         );
     };
     root(&mut driver);
@@ -1635,6 +1650,7 @@ fn loss_follows_the_selected_branch_up_to_the_tenant() {
     let local = BTreeMap::from([("b/busy".to_owned(), SHED | LAGGED)]);
     let mut all = local.clone();
     all.insert(String::new(), FOLDED | SHED | LAGGED);
+    all.insert("a".to_owned(), SHED | LAGGED);
     let check = |driver: &mut StoreDriver, now, step, tier, batches: u64| {
         // An absent child still inherits its nearest ancestor's loss. A sibling does not.
         for (path, marks) in [
@@ -1701,7 +1717,7 @@ fn loss_follows_the_selected_branch_up_to_the_tenant() {
     write(&mut driver, 2, NOON + SECOND);
     assert!(driver.flush(NOON + SECOND).unwrap());
     let now = NOON + 2 * MINUTE;
-    for tenant in [None, Some("b"), Some("c")] {
+    for tenant in [None, Some("a"), Some("b"), Some("c")] {
         let result = driver.compact(tenant, tiers, now).unwrap();
         assert_eq!(result.deleted, 2);
     }
@@ -2551,7 +2567,16 @@ fn a_host_in_a_browser_reads_the_same() {
         let mut ids = Vec::new();
         for batch in 1..=10u64 {
             now_ms += rng.below(400);
-            let frame = mixed(batch, now_ms - rng.below(5) * 100 * SECOND);
+            let frame = if case == 0 && batch == 1 {
+                // Force the following a/x and a/y losses to the root on both targets.
+                let mut frame = Frame::new(1, batch);
+                for n in 0..16 {
+                    frame = frame.gauge(now_ms, &format!("tenant{n}"), "load", 1);
+                }
+                frame.encode()
+            } else {
+                mixed(batch, now_ms - rng.below(5) * 100 * SECOND)
+            };
             host.take(now_ms, &source, &frame);
             step(1, now_ms, &frame);
             if batch % (2 + case % 3) == 0 {

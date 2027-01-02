@@ -1,4 +1,4 @@
-//! Resolved log v2. Target numbers are dense, local to one envelope and defined
+//! Resolved log v3. Target numbers are dense, local to one envelope and defined
 //! at first use. No ring slot, cursor, hash seed or placement policy survives.
 use std::collections::BTreeMap;
 use metrics_block::{BlockHash, Event, Label, Latest, OverflowClass, SeriesKind, StoredHistogram, Total};
@@ -295,8 +295,20 @@ fn prefix(out: &mut Vec<u8>, ring: &HotRing, key: Option<PrefixKey>) -> Result<(
     text(out, name)
 }
 
+/// An empty marked prefix alone loses the sender's tenant. A prefix
+/// below the root already includes it. The clock alone loses late times.
+fn refusal(out: &mut Vec<u8>, ring: &HotRing, key: Option<PrefixKey>, scope: &Scope) -> Result<(), StoreError> {
+    prefix(out, ring, key)?;
+    if key == ring.root_prefix() { text(out, tenant_of(scope.as_str()))?; }
+    Ok(())
+}
+
 fn points(out: &mut Vec<u8>, names: &mut Names, window: &Window, envelope: &Envelope, batch: &metrics_wire::Batch, items: &[metrics_ring::write::Sample], now: u64) -> Result<(), StoreError> {
     let ring = window.get();
+    // Trace order may interleave groups. Define each refused group on
+    // first use so a long tenant name costs only one copy per group.
+    let mut refused = Vec::new();
+    let mut next = 0u64;
     put_len(out, items.len())?;
     for item in items {
         match &item.outcome {
@@ -306,7 +318,20 @@ fn points(out: &mut Vec<u8>, names: &mut Names, window: &Window, envelope: &Enve
                     Dropped::Cardinality => 4, Dropped::Bytes => 5, Dropped::UnmatchedEnd => 6,
                 };
                 put_u8(out, tag)?;
-                if tag == 4 { prefix(out, ring, item.mark)?; }
+                if tag == 4 {
+                    let group = batch.groups().get(item.group).ok_or(StoreError::Invalid)?;
+                    let point = group.points().get(item.point).ok_or(StoreError::Invalid)?;
+                    if refused.is_empty() { refused.try_resize(batch.groups().len(), None).map_err(|_| StoreError::Allocation)?; }
+                    let slot = refused.get_mut(item.group).ok_or(StoreError::Invalid)?;
+                    if let Some(id) = *slot { number(out, id)?; }
+                    else {
+                        number(out, next)?;
+                        *slot = Some(next);
+                        next = next.saturating_add(1);
+                        refusal(out, ring, item.mark, group.scope())?;
+                    }
+                    put_u64(out, point.timestamp_ms())?;
+                }
             }
             Outcome::Ended(mask) => {
                 put_u8(out, 7)?;
@@ -356,7 +381,7 @@ fn events(out: &mut Vec<u8>, window: &Window, envelope: &Envelope, batch: &metri
         match result {
             EventResult::Outside => put_u8(out, 0)?,
             EventResult::Duplicate => put_u8(out, 1)?,
-            EventResult::Dropped(_, key) => { put_u8(out, 2)?; prefix(out, window.get(), key.map(|origin| origin.prefix))?; }
+            EventResult::Dropped(_, key) => { put_u8(out, 2)?; refusal(out, window.get(), key.map(|origin| origin.prefix), item.scope())?; put_u64(out, item.timestamp_ms())?; }
             EventResult::Kept => {
                 put_u8(out, 3)?;
                 text(out, item.scope().as_str())?;
@@ -380,7 +405,7 @@ pub(crate) fn encode(sequence: u64, envelope: &Envelope, window: &Window, covera
     put_u64(&mut out, emitter.seen_ms)?;
     // A zero-length FrameSource is impossible in v1.
     put_u32(&mut out, 0)?;
-    put_u8(&mut out, 2)?;
+    put_u8(&mut out, 3)?;
     emitter.write(&mut out)?;
     put_len(&mut out, emitters)?;
     put_u8(&mut out, envelope.request.is_some() as u8)?;
@@ -432,17 +457,32 @@ fn row(live: &mut Staged, key: Target, value: Row) -> Result<(), StoreError> {
     stream.rows.try_push(value).map_err(|_| StoreError::Allocation)
 }
 
-fn loss(fields: &mut Fields<'_>, live: &mut Staged, now: u64, quality: DataQuality) -> Result<(), StoreError> {
+fn loss(fields: &mut Fields<'_>, live: &mut Staged, now: u64, quality: DataQuality) -> Result<BlockHash, StoreError> {
     let name = read_text(fields)?;
-    let part = live.tenant(name, None)?;
-    part.note_mark(name, quality, Some(now))
+    live.tenant(name, None)?.note_mark(name, quality, Some(now))?;
+    if !name.is_empty() { return name_id(tenant_of(name)); }
+    // Leave the anonymous mark at the root and add the named mark to
+    // the tenant. Only the refused item's time belongs to this copy.
+    let tenant = read_text(fields)?;
+    if tenant.is_empty() || tenant_of(tenant) != tenant { return Err(StoreError::Corrupt); }
+    live.tenant(tenant, None)?.note_mark(tenant, quality, None)?;
+    name_id(tenant)
 }
 
 fn read_points(fields: &mut Fields<'_>, live: &mut Staged, names: &mut Vec<Target>, now: u64) -> Result<(), StoreError> {
+    let mut refused = Vec::new();
     for _ in 0..fields.u32()? {
         match fields.u8()? {
             0 | 1 | 2 | 3 | 5 | 6 => (),
-            4 => loss(fields, live, now, DataQuality::CARDINALITY_SHED)?,
+            4 => {
+                let id = usize::try_from(read_number(fields)?).map_err(|_| StoreError::Corrupt)?;
+                if id == refused.len() {
+                    let tenant = loss(fields, live, now, DataQuality::CARDINALITY_SHED)?;
+                    refused.try_push(tenant).map_err(|_| StoreError::Allocation)?;
+                }
+                let tenant = *refused.get(id).ok_or(StoreError::Corrupt)?;
+                live.tenants.get_mut(tenant).ok_or(StoreError::Corrupt)?.times.add(fields.u64()?);
+            }
             7 => {
                 let mask = fields.u8()?;
                 let ts = fields.u64()?;
@@ -454,7 +494,10 @@ fn read_points(fields: &mut Fields<'_>, live: &mut Staged, names: &mut Vec<Targe
                 }
             }
             tag @ (8 | 9) => {
-                if tag == 9 { loss(fields, live, now, DataQuality::OVERFLOW_FOLDED)?; }
+                if tag == 9 {
+                    let name = read_text(fields)?;
+                    live.tenant(name, None)?.note_mark(name, DataQuality::OVERFLOW_FOLDED, Some(now))?;
+                }
                 let key = target(fields, live, names)?;
                 if key.folded != (tag == 9) { return Err(StoreError::Corrupt); }
                 row(live, key, read_row(fields, now, key.kind)?)?;
@@ -469,7 +512,10 @@ fn read_events(fields: &mut Fields<'_>, live: &mut Staged, now: u64) -> Result<(
     for _ in 0..fields.u32()? {
         match fields.u8()? {
             0 | 1 => (),
-            2 => loss(fields, live, now, DataQuality::LATE_OR_LAGGED)?,
+            2 => {
+                let tenant = loss(fields, live, now, DataQuality::LATE_OR_LAGGED)?;
+                live.tenants.get_mut(tenant).ok_or(StoreError::Corrupt)?.times.add(fields.u64()?);
+            }
             3 => {
                 let item = read_event(fields)?;
                 let part = live.tenant(item.scope.as_str(), None)?;
@@ -491,7 +537,11 @@ fn read_events(fields: &mut Fields<'_>, live: &mut Staged, now: u64) -> Result<(
 pub(crate) fn decode(fields: &mut Fields<'_>, live: &mut Staged, staged: &mut Staged, coverage: &mut Coverage, dedup: &mut DedupCheckpoint) -> Result<u64, StoreError> {
     let now = fields.u64()?;
     if fields.u32()? != 0 { return Err(StoreError::UncoveredV1); }
-    if fields.u8()? != 2 { return Err(StoreError::Unsupported); }
+    match fields.u8()? {
+        2 => return Err(StoreError::UncoveredV2),
+        3 => (),
+        _ => return Err(StoreError::Unsupported),
+    }
     let emitter = EmitterWatermark::read(fields)?;
     if emitter.seen_ms != now { return Err(StoreError::Corrupt); }
     dedup.install(emitter)?;

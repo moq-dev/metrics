@@ -739,10 +739,24 @@ fn v1() -> Vec<u8> {
 }
 
 #[test]
-fn v1_needs_the_old_writer_only_when_uncovered() {
+fn older_records_need_the_old_writer_only_when_uncovered() {
+    // A v3 envelope with no refusals has the same body as v2.
+    let mut engine = Engine::new(small(LOGGED), 1, 2, NOW).unwrap();
+    let mut env = Envelope::new(&system(1)).unwrap();
+    env.push_frame(&Frame::new(1, 1).delta(NOW, "a", "hits", 1).encode())
+        .unwrap();
+    let record = engine.prepare(NOW, &env).unwrap();
+    let mut payload = record[8..record.len() - 4].to_vec();
+    assert_eq!(payload[20], 3);
+    payload[20] = 2;
+    for bytes in [v1(), reframe(&payload)] {
+        check_upgrade(bytes);
+    }
+}
+
+fn check_upgrade(mut bytes: Vec<u8>) {
     let world = World::default();
     let config = small(LOGGED);
-    let mut bytes = v1();
     bytes.extend([1, 2, 3]);
     world.state().files.insert(FIRST.into(), bytes.clone());
     world.state().files.insert("checkpoint.tmp".into(), vec![0]);
@@ -811,13 +825,17 @@ fn mixed_log() -> Vec<u8> {
             .total(NOW, "a", "r", 10, Some(START))
             .shape(NOW, "a", "h", 3)
             .event(1, NOW, "a", "j")
+            .gauge(NOW, "lost", "refused", 1)
+            .event(3, NOW, "other", "refused")
             .event(2, LONG_AGO, "b", "j")
             .delta(LONG_AGO, "a", "old", 5)
             .encode(),
     )
     .unwrap();
     env.set_request(77, NOW + HOUR);
-    Engine::new(small(LOGGED), 1, 2, NOW)
+    let mut config = small(LOGGED);
+    config.max_children_per_prefix = 1;
+    Engine::new(config, 1, 2, NOW)
         .unwrap()
         .prepare(NOW, &env)
         .unwrap()
@@ -884,7 +902,7 @@ pub(super) fn read_checked(
 }
 
 #[test]
-fn v2_interior_truncation_and_mutation_after_repairing_the_crc() {
+fn v3_interior_truncation_and_mutation_after_repairing_the_crc() {
     let bytes = mixed_log();
     let payload = &bytes[8..bytes.len() - 4];
     let read = |data: &[u8]| read_checked(small(LOGGED), NOW, data);
@@ -917,7 +935,7 @@ fn a_seal_time_mark_only_repeats_when_the_scope_loses_again() {
 }
 
 #[test]
-fn only_the_last_loss_of_each_kind_extends_the_block_range() {
+fn loss_times_and_last_collector_mark_agree_on_restart() {
     let mut c = small(LOGGED);
     c.max_series_per_scope = 1;
     compare(

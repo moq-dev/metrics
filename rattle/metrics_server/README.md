@@ -90,7 +90,7 @@ A long pause confirmed by both clocks causes a flush before the server advances 
 
 The [store journal](../metrics_store/src/driver.rt) chooses the segment, orders flush writes and drives recovery. The [server](src/store.rt) performs those requests with the [Linux backend](src/disk.rt). It holds the writer across a request and releases the mutex before I/O or compression.
 
-**Upgrade from a v1 frame log** by flushing with the old server first. The [v2 reader](../metrics_store/README.md#records-and-checkpoints) accepts v1 checkpoints and covered records. With unflushed v1 records it leaves the files untouched and asks for the old version. At startup it publishes outstanding v2 records as a single flush before serving requests.
+**Flush a v1 or v2 frame log with the old server before upgrading.** The [v3 reader](../metrics_store/README.md#records-and-checkpoints) accepts both checkpoint versions and covered records. It leaves files untouched if older records still need a flush. At startup it publishes outstanding v3 records as a single flush before serving requests.
 
 On a cache miss the [range cursor](../metrics_store/src/fetch.rt) asks for a 64 KiB suffix, a missing footer prefix if needed and the selected page ranges. The server uses `openat` with `O_NOFOLLOW`, `lseek` and `read` on one descriptor for the length and bytes. Short exact reads fail. The [compactor](src/compaction.rt) samples the engine under the writer before listing a tenant. It releases the writer for reads, compression and verification, then rechecks the clock and all reader pins under the writer before unlinking.
 

@@ -35,7 +35,7 @@ Non-goals: which late samples the ring or retention accepts, order between two c
 - Reserve the span in `Envelope::footer_charge` (`source.rt`).
 - A retried flush keeps its sealed bytes, and so its ordinals.
 - **Checkpoint v2** has `written: u64` right after `sealed_ms`. [#151](https://github.com/moq-dev/metrics/pull/151) owns that version and reserves the field: it writes 0 until this lands. Restore `max(written, sealed_ms)`, which also covers 0 and v1. If this lands first, it adds v2 with just this field and #151 takes v3. `checkpoint_sequence` (`engine.rt:683`) reads the version too.
-- **Log record v2** needs no field. The flush that folds the log has to go through `make_flush`, keep the recorded live and history rows in separate blocks, and keep the log's order within each.
+- **Log record v3** needs no field. A raw block containing only refusal marks gets the same write span as the other raw blocks of its cut. The flush that folds the log has to go through `make_flush`, keep the recorded live and history rows in separate blocks, and keep the log's order within each.
 
 ### 2. Store them (`rattle/metrics_block/src/{index,model,columns,chunk}.rt`)
 

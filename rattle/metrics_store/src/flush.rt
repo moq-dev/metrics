@@ -12,6 +12,7 @@ use crate::codec::{Fields, copy_bytes, copy_text, frame, of_block, put_bytes, pu
 use crate::error::StoreError;
 use crate::history::live_anchor;
 use crate::press::Press;
+use crate::refused::{Entry, Refused};
 use crate::staged::{Layout, Times, block_kind, copy_scope, is_storable, of_compact};
 
 /// A timestamp alone cannot distinguish marks on either side of a seal
@@ -79,6 +80,7 @@ impl Boundary {
 #[derive(Copy, Clone, Drop)]
 pub(crate) struct Sealing<'a> {
     pub(crate) ring: &'a HotRing,
+    pub(crate) refused: &'a Refused,
     pub(crate) token: SealToken,
     /// When the ring was last sealed. Marks from before that are stored.
     pub(crate) since_ms: u64,
@@ -89,20 +91,34 @@ pub(crate) struct Sealing<'a> {
     pub(crate) layout: Layout,
 }
 
+/// The root has no name. A tenant refused before admission has no prefix.
+#[derive(Copy, Clone, Drop)]
+pub(crate) struct Partition<'a> {
+    pub(crate) name: Option<&'a str>,
+    prefix: Option<PrefixKey>,
+    entry: Option<&'a Entry>,
+}
+
 /// The contents of a block while they are collected.
 #[derive(Drop)]
 struct Parts<'a> { filter: Option<(Ask<'a>, TimeRange)>, series: Vec<Series>, events: Vec<Event>, marks: Vec<(Option<Scope>, DataQuality)>, times: Times }
 
 impl<'a> Sealing<'a> {
     /// The block of a prefix and all below it, or of just the root. Nothing if nothing new is there.
-    pub(crate) fn draft(&self, prefix: PrefixKey, is_whole: bool, filter: Option<(Ask<'_>, TimeRange)>) -> Result<Option<Draft>, StoreError> {
+    pub(crate) fn draft(&self, part: Partition<'_>, filter: Option<(Ask<'_>, TimeRange)>) -> Result<Option<Draft>, StoreError> {
         let mut parts = Parts { filter, series: Vec::new(), events: Vec::new(), marks: Vec::new(), times: Times::new() };
         let mut waiting = Vec::new();
-        waiting.try_push(prefix).map_err(|_| StoreError::Allocation)?;
+        if let Some(prefix) = part.prefix {
+            waiting.try_push(prefix).map_err(|_| StoreError::Allocation)?;
+            if self.has_lost {
+                parts.times.add(self.now_ms);
+                parts.marks.try_push((self.scope(prefix)?, DataQuality::LATE_OR_LAGGED)).map_err(|_| StoreError::Allocation)?;
+            }
+        }
         for _ in 0..self.ring.prefix_count() {
             let Some(at) = waiting.pop() else { break; };
             self.collect(at, &mut parts)?;
-            if !is_whole { break; }
+            if part.name.is_none() { break; }
             let mut child = self.ring.first_child(at);
             for _ in 0..self.ring.prefix_count() {
                 let Some(key) = child else { break; };
@@ -110,14 +126,16 @@ impl<'a> Sealing<'a> {
                 child = self.ring.next_sibling(key);
             }
         }
-        if self.has_lost {
-            parts.times.add(self.now_ms);
-            parts.marks.try_push((self.scope(prefix)?, DataQuality::LATE_OR_LAGGED)).map_err(|_| StoreError::Allocation)?;
+        if let Some(entry) = part.entry {
+            parts.times.add(entry.times.first_ms);
+            parts.times.add(entry.times.last_ms);
+            // Prefer the ring's narrower marks while their tenant survives.
+            if entry.held.is_none() || entry.held != part.prefix {
+                parts.marks.try_push((Some(copy_scope(&entry.tenant)?), entry.quality)).map_err(|_| StoreError::Allocation)?;
+            }
         }
-        if !parts.times.has_any() { return Ok(None); }
-        if let Some((_, range)) = filter {
-            if !parts.times.overlaps(range) || (parts.series.is_empty() && parts.events.is_empty() && parts.marks.is_empty()) { return Ok(None); }
-        }
+        if parts.series.is_empty() && parts.events.is_empty() && parts.marks.is_empty() { return Ok(None); }
+        if let Some((_, range)) = filter { if !parts.times.overlaps(range) { return Ok(None); } }
         let mut meta = self.layout.meta(&parts.times)?;
         let span = CursorSpan { ring_epoch: self.ring.ring_epoch(), min_cursor: self.ring.flushed_cursor().saturating_add(1), max_cursor: self.token.cursor() };
         meta.cursor_spans.try_push(span).map_err(|_| StoreError::Allocation)?;
@@ -129,14 +147,35 @@ impl<'a> Sealing<'a> {
         Ok(Some(builder.build().map_err(of_block)?))
     }
 
-    /// Every prefix whose block has all below it, which is each tenant's. The root gets one of its own beside them.
-    pub(crate) fn tenants(&self) -> Result<Vec<PrefixKey>, StoreError> {
+    /// Partition once by current occupancy, even if a mark predates admission.
+    pub(crate) fn partitions(&self, tenant: Option<&'a str>, root: bool) -> Result<Vec<Partition<'a>>, StoreError> {
         let mut out = Vec::new();
+        if root {
+            if let Some(key) = self.ring.root_prefix() {
+                out.try_push(Partition { name: None, prefix: Some(key), entry: None }).map_err(|_| StoreError::Allocation)?;
+            }
+        }
+        if let Some(name) = tenant {
+            let prefix = self.ring.find_prefix(name);
+            let entry = self.refused.get(name)?;
+            if prefix.is_some() || entry.is_some() {
+                out.try_push(Partition { name: Some(name), prefix, entry }).map_err(|_| StoreError::Allocation)?;
+            }
+            return Ok(out);
+        }
         let mut child = self.ring.root_prefix().and_then(|root| self.ring.first_child(root));
         for _ in 0..self.ring.prefix_count() {
-            let Some(prefix) = child else { break; };
-            out.try_push(prefix).map_err(|_| StoreError::Allocation)?;
-            child = self.ring.next_sibling(prefix);
+            let Some(key) = child else { break; };
+            let name = self.ring.prefix_scope(key).ok_or(StoreError::Invalid)?;
+            let entry = self.refused.get(name)?;
+            out.try_push(Partition { name: Some(name), prefix: Some(key), entry }).map_err(|_| StoreError::Allocation)?;
+            child = self.ring.next_sibling(key);
+        }
+        for entry in &self.refused.entries {
+            let name = entry.tenant.as_str();
+            if self.ring.find_prefix(name).is_none() {
+                out.try_push(Partition { name: Some(name), prefix: None, entry: Some(entry) }).map_err(|_| StoreError::Allocation)?;
+            }
         }
         Ok(out)
     }

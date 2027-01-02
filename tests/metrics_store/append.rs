@@ -692,3 +692,21 @@ fn every_allocation_before_a_pin_refusal_leaves_the_envelope_retryable() {
         }
     }
 }
+
+#[test]
+fn refusing_two_frames_does_not_publish_either_on_abort_or_oom() {
+    let mut config = small(LOGGED);
+    config.max_children_per_prefix = 1;
+    let first = envelope(&[Frame::new(1, 1).gauge(NOW, "b", "kept", 7).encode()]);
+    check_rollback(
+        || {
+            let mut engine = Engine::new(config, 1, 2, NOW).unwrap();
+            engine.apply(NOW, &first).unwrap();
+            engine
+        },
+        envelope(&[
+            Frame::new(1, 2).gauge(NOW, "a", "lost", 1).encode(),
+            Frame::new(1, 3).event(1, NOW, "c", "lost").encode(),
+        ]),
+    );
+}

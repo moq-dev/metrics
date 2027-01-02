@@ -46,6 +46,7 @@ export function prepare() {
 		credentials: [
 			credential("operator", "system", true, true),
 			credential("reader", "tenant", true, false, "soak0"),
+			credential("other-reader", "tenant", true, false, "soak1"),
 			credential("writer", "tenant", false, true, "soak0"),
 			credential("lost", "tenant", true, true, "soak0"),
 			{ certificate_sha256: certificateHash("relay"), role: "relay", subscribe: true, push: true },

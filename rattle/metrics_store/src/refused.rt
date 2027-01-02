@@ -1,0 +1,95 @@
+//! Losses since the last flush. Prefix keys include their generation, so
+//! admitting a tenant again cannot hide the loss of its previous prefix.
+use std::collections::BTreeMap;
+use metrics_core::{DataQuality, Scope};
+use metrics_ring::{HotRing, PrefixKey};
+use metrics_ring::event::EventResult;
+use metrics_ring::table::Window;
+use metrics_ring::write::{Dropped, Outcome};
+use crate::codec::copy_text;
+use crate::error::StoreError;
+use crate::source::tenant_of;
+use crate::staged::Times;
+
+#[derive(Drop)]
+pub(crate) struct Entry {
+    pub(crate) tenant: Scope,
+    pub(crate) times: Times,
+    pub(crate) quality: DataQuality,
+    /// None once any mark has escaped this tenant's subtree.
+    pub(crate) held: Option<PrefixKey>,
+}
+
+impl Entry {
+    fn combine(&mut self, times: Times, quality: DataQuality, held: Option<PrefixKey>) {
+        self.times.add(times.first_ms);
+        self.times.add(times.last_ms);
+        self.quality = self.quality.union(quality);
+        if self.held != held { self.held = None; }
+    }
+}
+
+#[derive(Drop)]
+pub(crate) struct Refused {
+    by_name: BTreeMap<String, usize>,
+    pub(crate) entries: Vec<Entry>,
+}
+
+impl Refused {
+    pub(crate) fn new() -> Refused { Refused { by_name: BTreeMap::new(), entries: Vec::new() } }
+
+    pub(crate) fn get(&self, name: &str) -> Result<Option<&Entry>, StoreError> {
+        if self.entries.is_empty() { return Ok(None); }
+        let Some(index) = self.by_name.get(&copy_text(name)?) else { return Ok(None); };
+        Ok(self.entries.get(*index))
+    }
+
+    fn insert(&mut self, name: String, times: Times, quality: DataQuality, held: Option<PrefixKey>) -> Result<(), StoreError> {
+        if let Some(index) = self.by_name.get(&name) {
+            self.entries.get_mut(*index).ok_or(StoreError::Invalid)?.combine(times, quality, held);
+            return Ok(());
+        }
+        let tenant = Scope::from_string(copy_text(name.as_str())?).ok_or(StoreError::Invalid)?;
+        self.by_name.try_put(name, self.entries.len()).map_err(|_| StoreError::Allocation)?;
+        self.entries.try_push(Entry { tenant, times, quality, held }).map_err(|_| StoreError::Allocation)
+    }
+
+    fn note(&mut self, ring: &HotRing, scope: &Scope, key: Option<PrefixKey>, times: Times, quality: DataQuality) -> Result<(), StoreError> {
+        let name = tenant_of(scope.as_str());
+        let held = if key == ring.root_prefix() { None } else { Some(ring.find_prefix(name).ok_or(StoreError::Invalid)?) };
+        self.insert(copy_text(name)?, times, quality, held)
+    }
+
+    pub(crate) fn collect(&mut self, window: &Window, batch: &metrics_wire::Batch, samples: usize, events: usize) -> Result<(), StoreError> {
+        // Trace order can interleave groups. All marks for a group were
+        // resolved together after applying that frame's samples.
+        let mut groups = Vec::new();
+        for item in window.samples().get(samples..).ok_or(StoreError::Invalid)? {
+            if !matches!(item.outcome, Outcome::Dropped(Dropped::Cardinality)) { continue; }
+            if groups.is_empty() { groups.try_resize(batch.groups().len(), (Times::new(), None)).map_err(|_| StoreError::Allocation)?; }
+            let group = batch.groups().get(item.group).ok_or(StoreError::Invalid)?;
+            let (times, key) = groups.get_mut(item.group).ok_or(StoreError::Invalid)?;
+            times.add(group.points().get(item.point).ok_or(StoreError::Invalid)?.timestamp_ms());
+            *key = item.mark;
+        }
+        for (group, (times, key)) in batch.groups().iter().zip(groups) {
+            if times.has_any() { self.note(window.get(), group.scope(), key, times, DataQuality::CARDINALITY_SHED)?; }
+        }
+        for (event, result) in batch.events().iter().zip(window.events().get(events..).ok_or(StoreError::Invalid)?) {
+            if let EventResult::Dropped(_, key) = result {
+                let mut times = Times::new();
+                times.add(event.timestamp_ms());
+                self.note(window.get(), event.scope(), key.map(|origin| origin.prefix), times, DataQuality::LATE_OR_LAGGED)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn append(&mut self, fresh: Refused) -> Result<(), StoreError> {
+        if self.entries.is_empty() { *self = fresh; return Ok(()); }
+        for entry in fresh.entries {
+            self.insert(copy_text(entry.tenant.as_str())?, entry.times, entry.quality, entry.held)?;
+        }
+        Ok(())
+    }
+}

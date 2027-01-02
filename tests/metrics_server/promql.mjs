@@ -30,12 +30,15 @@ export async function sampleFrames(data, time, populate, batch = 1024) {
 	const frames = [];
 	const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
 	const add = (scope, name, pairs, kind, value, ages = [2, 1, 0]) => api.arena(() => {
-		const samples = ages.map((ago, i) => sdk.BatchSample.make({
+		const events = kind === "Event" ? [sdk.BatchEvent.make({
+			seq: 1n, timestamp_ms: BigInt(time), labels: labels({}), fields: labels({}),
+		})] : [];
+		const samples = events.length ? [] : ages.map((ago, i) => sdk.BatchSample.make({
 			timestamp_ms: BigInt(time - Math.round(1000 * ago)), start_ms: types.Option_u64.make("None", {}), labels: labels({}),
 			kind: wire.SeriesKind.make(kind, { window_ms: 1000n }), value: value(ago, i),
 		}));
 		const frame = api.copyBytes(ok(sdk.encode_batch(1n, BigInt(frames.length + 1), text(scope), text(name), labels(pairs),
-			types.Vec_metrics_sdk_api_BatchSample.make(samples), types.Vec_metrics_sdk_api_BatchEvent.make([]))));
+			types.Vec_metrics_sdk_api_BatchSample.make(samples), types.Vec_metrics_sdk_api_BatchEvent.make(events))));
 		frames.push(Buffer.concat([u32(frame.length), frame, u32(samples.length)]));
 	});
 	const histogram = (values, scale) => sdk.BatchValue.make("Histogram", {
@@ -96,29 +99,47 @@ function dashboardData(add, sdk, histogram) {
 }
 
 export async function lossMarks() {
-	for (const refused of ["soak1/api", "soak0/other"]) {
+	for (const pressure of ["tenant", "child", "series", "symbols", "overflow", "event"]) {
+		const own = pressure === "child";
+		const refused = own ? "soak0/other" : "soak1/api";
+		const limits = pressure === "series" ? ["--max-series", "1", "--max-series-per-scope", "1"]
+			: pressure === "symbols" ? ["--max-series", "512", "--max-series-per-scope", "512"]
+			: ["--max-children-per-prefix", "1"];
 		const data = fresh("loss");
 		const startMs = Math.floor(Date.now() / 1000) * 1000;
 		await sampleFrames(data, startMs, (add, sdk) => {
 			const gauge = (n) => () => sdk.BatchValue.make("GaugeInt", { _0: n });
 			add("soak0/api", "load", {}, "GaugeInt", gauge(7n), [0]);
-			add(refused, "load", {}, "GaugeInt", gauge(8n), [0]);
+			const count = () => sdk.BatchValue.make("CounterInt", { _0: 8n });
+			if (pressure === "event") add(refused, "open", {}, "Event");
+			else if (pressure === "overflow") {
+				for (let i = 0; i < 17; i++) add(refused, "delta" + i, {}, "DeltaCounterInt", count, [0]);
+			} else if (pressure === "symbols") {
+				const long = (n) => "m" + String(n).padStart(130, "0");
+				for (let i = 0; i < 256; i++) add("soak0/api", long(i), {}, "GaugeInt", gauge(1n), [0]);
+				add(refused, long(256), {}, "GaugeInt", gauge(8n), [0]);
+			} else if (pressure === "series") add(refused, "total", {}, "CumulativeCounterInt", count, [0]);
+			else add(refused, "load", {}, "GaugeInt", gauge(8n), [0]);
 		});
 		for (const source of ["ring", "blocks"]) {
-			const server = source === "ring" ? await startPopulated(data, "--max-children-per-prefix", "1") : await start("serve", data, "--max-children-per-prefix", "1");
+			const server = source === "ring" ? await startPopulated(data, ...limits) : await start("serve", data, ...limits);
 			const end = Math.ceil((await health(server)).now_ms / 1000);
 			const params = new URLSearchParams({ query: "load", start: startMs / 1000, end, step: 1 });
-			const shed = ["cardinality_shed"];
-			const own = refused === "soak0/other";
+			const warning = [pressure === "event" ? "late_or_lagged" : "cardinality_shed"];
 			for (const token of ["reader", "operator"]) {
 				const { status, body, text } = await call(server, "GET", "/api/v1/query_range?" + params, { token });
 				assert.equal(status, 200, text);
 				assert.deepEqual(body.data.result.map((row) => row.values[0]), [[startMs / 1000, "7"]], source);
-				assert.deepEqual(body.warnings, own || token === "operator" ? shed : undefined, source);
+				if (token === "operator" && pressure === "overflow") assert.ok(body.warnings.includes("cardinality_shed"), text);
+				else assert.deepEqual(body.warnings, own || token === "operator" ? warning : undefined, pressure + " " + source);
 			}
+			const other = await call(server, "GET", "/api/v1/query_range?" + params, { token: "other-reader" });
+			assert.equal(other.status, 200, other.text);
+			assert.deepEqual(other.body.data.result, [], source);
+			assert.deepEqual(other.body.warnings, own ? undefined : warning, pressure + " " + source);
 			const native = await ask(server, "metrics('soak0/**', 'load') | raw | sum", startMs, end * 1000 + 1, { token: "reader" });
 			assert.equal(native.status, 200, native.text);
-			assert.deepEqual(native.body.quality.flags, own ? shed : [], source);
+			assert.deepEqual(native.body.quality.flags, own ? warning : [], pressure + " " + source);
 			await finish(server, source);
 		}
 	}

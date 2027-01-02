@@ -23,6 +23,9 @@ pub enum DriverError {
 impl std::fmt::Display for DriverError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Store(StoreError::UncoveredV2) => f.write_str(
+                "unflushed v2 log records. Open and flush with the old version before upgrading",
+            ),
             Self::Store(StoreError::UncoveredV1) => f.write_str(
                 "unflushed v1 log records. Open and flush with the old version before upgrading",
             ),

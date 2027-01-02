@@ -14,7 +14,7 @@ use metrics_wire::SamplePointValue;
 use metrics_wire::model::{Label, SeriesGroup};
 use crate::ask::{Ask, RawScan, of_store};
 use crate::codec::{Fields, frame, of_block, put_u64, put_u8, unframe_whole};
-use crate::cold::{BlockCache, PageSpan, ROOT_PARTITION, partition};
+use crate::cold::{BlockCache, PageSpan, partition, tenant_scope};
 use crate::compact::CompactConfig;
 use crate::coverage::{Anchor, Coverage};
 use crate::dedup::{DedupCheckpoint, EmitterWatermark, Known};
@@ -27,6 +27,7 @@ use crate::identity::Identities;
 use crate::history::{Import, live_anchor, stage};
 use crate::press::SealedBlock;
 use crate::reader::Reader;
+use crate::refused::Refused;
 use crate::source::{Envelope, of_wire, tenant_of};
 use crate::staged::{Layout, Staged, Times};
 use crate::streams::{Readers, StreamId};
@@ -130,6 +131,7 @@ struct Append {
     now_ms: u64,
     taken: Taken,
     staged: Staged,
+    refused: Refused,
     emitter: Option<EmitterWatermark>,
     request: Option<(u128, u64)>,
     /// Exclusive ends in Window::samples and Window::events. None for a repeated frame.
@@ -146,6 +148,7 @@ pub struct Engine {
     coverage: Coverage,
     identities: Identities,
     staged: Staged,
+    refused: Refused,
     pending: Option<Flush>,
     taken: Taken,
     now_ms: u64,
@@ -183,6 +186,7 @@ impl Engine {
             coverage: Coverage::new(config.max_coverage_bytes, key0),
             identities: Identities::new(),
             staged: Staged::new(),
+            refused: Refused::new(),
             pending: None,
             taken: Taken::nothing(),
             now_ms,
@@ -336,6 +340,7 @@ impl Engine {
     fn publish(&mut self, append: Append) -> Result<(), StoreError> {
         self.now_ms = append.now_ms;
         self.taken = append.taken;
+        self.refused.append(append.refused)?;
         self.staged.append(append.staged)?;
         if let Some(emitter) = append.emitter { self.dedup.install(emitter)?; }
         if let Some((digest, expires_ms)) = append.request { self.dedup.tick(self.now_ms); self.dedup.remember_request(digest, expires_ms)?; }
@@ -350,6 +355,7 @@ impl Engine {
         taken.start(host_ms);
         taken.footer_charge = taken.footer_charge.saturating_add(envelope.footer_charge());
         let mut staged = Staged::new();
+        let mut refused = Refused::new();
         let mut ends = Vec::new();
         let id = envelope.source.emitter_id();
         // Admission saw this snapshot. A fresh run can displace a previous run before its retry.
@@ -368,9 +374,15 @@ impl Engine {
                 staged.charge(bytes.len());
             }
             self.catch_up(import)?;
+            let samples = self.window.samples().len();
+            let events = self.window.events().len();
             let outcome = self.window.apply(&envelope.ring_source, batch);
             match outcome {
-                IngestOutcome::Committed(_) => (),
+                IngestOutcome::Committed(summary) => {
+                    if summary.dropped_cardinality != 0 || summary.dropped_events_limit != 0 {
+                        refused.collect(&self.window, batch, samples, events)?;
+                    }
+                }
                 IngestOutcome::Unauthorized => return Err(StoreError::Unauthorized),
                 IngestOutcome::Duplicate => return Err(StoreError::Duplicate),
                 IngestOutcome::Stale => return Err(StoreError::Stale),
@@ -393,7 +405,7 @@ impl Engine {
             self.note_full(&mut taken, import)?;
             ends.try_push(Some((self.window.samples().len(), self.window.events().len()))).map_err(|_| StoreError::Allocation)?;
         }
-        Ok(Append { before: status, now_ms, taken, staged, emitter, request: envelope.request, ends })
+        Ok(Append { before: status, now_ms, taken, staged, refused, emitter, request: envelope.request, ends })
     }
 
     fn find(&self, import: Import<'_>, group: &SeriesGroup, kind: StreamKind) -> Option<SeriesKey> {
@@ -507,6 +519,7 @@ impl Engine {
         let result = self.make_flush(self.now_ms.max(now_ms), None);
         self.pending = Some(self.halt(result)?);
         self.taken = Taken::nothing();
+        self.refused = Refused::new();
         Ok(true)
     }
 
@@ -517,7 +530,7 @@ impl Engine {
     }
 
     fn sealing(&self, token: SealToken, layout: Layout) -> Sealing<'_> {
-        Sealing { ring: self.window.get(), token, since_ms: self.marked_ms, boundary: self.boundary.as_ref(), has_lost: self.lost_now() > self.lost, now_ms: self.now_ms, layout }
+        Sealing { ring: self.window.get(), refused: &self.refused, token, since_ms: self.marked_ms, boundary: self.boundary.as_ref(), has_lost: self.lost_now() > self.lost, now_ms: self.now_ms, layout }
     }
 
     fn make_flush(&mut self, now_ms: u64, recovery: Option<&mut Staged>) -> Result<Flush, StoreError> {
@@ -534,8 +547,9 @@ impl Engine {
             live.take(layout, &mut flush.press, Some(span))?;
         } else if token.cursor() > self.window.get().flushed_cursor() {
             let sealing = self.sealing(token, layout);
-            if let Some(root) = self.window.get().root_prefix() { if let Some(draft) = sealing.draft(root, false, None)? { flush.press.add(None, draft)?; } }
-            for prefix in sealing.tenants()? { if let Some(draft) = sealing.draft(prefix, true, None)? { flush.press.add(sealing.scope(prefix)?, draft)?; } }
+            for part in sealing.partitions(None, true)? {
+                if let Some(draft) = sealing.draft(part, None)? { flush.press.add(tenant_scope(part.name)?, draft)?; }
+            }
             self.lost = self.lost_now();
             self.marked_ms = self.now_ms;
             self.boundary = Some(Boundary::new());
@@ -721,21 +735,11 @@ impl Engine {
         if sealing.has_lost { times.add(self.now_ms); }
         if !times.overlaps(range) { return Ok((reader, token.cursor())); }
         let filter = Some((ask, range));
-        if let Some(root) = self.window.get().root_prefix().filter(|_| ask.includes_root()) {
-            if let Some(draft) = sealing.draft(root, false, filter).map_err(of_store)? { let (index, pages) = draft.into_parts(); reader.add_ring(ROOT_PARTITION, index, pages)?; }
-        }
-        let tenants = match selector {
-            None => sealing.tenants().map_err(of_store)?,
-            Some(selector) => {
-                let mut one = Vec::new();
-                if let Some(prefix) = self.window.get().find_prefix(tenant_of(selector.prefix())) { one.try_push(prefix).map_err(|_| QueryError::Allocation)?; }
-                one
-            }
-        };
-        for prefix in tenants {
-            let Some(draft) = sealing.draft(prefix, true, filter).map_err(of_store)? else { continue; };
+        let tenant = selector.map(|s| tenant_of(s.prefix()));
+        for part in sealing.partitions(tenant, ask.includes_root()).map_err(of_store)? {
+            let Some(draft) = sealing.draft(part, filter).map_err(of_store)? else { continue; };
             let (index, pages) = draft.into_parts();
-            reader.add_ring(partition(self.window.get().prefix_scope(prefix)).map_err(of_store)?.as_str(), index, pages)?;
+            reader.add_ring(partition(part.name).map_err(of_store)?.as_str(), index, pages)?;
         }
         Ok((reader, token.cursor()))
     }

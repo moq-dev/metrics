@@ -1491,6 +1491,33 @@ const FORM_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
     fixed: 2048,
 };
 
+// The parser outputs are the only owned values. These allowances leave room for the largest Vec growth step and the
+// fixed header state, while keeping a declared length from reserving an arbitrary body or list.
+const HTTP_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
+    per_byte: 24,
+    fixed: 4096,
+};
+const CONFIG_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
+    per_byte: 80,
+    fixed: 4096,
+};
+const AUTH_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
+    per_byte: 112,
+    fixed: 8192,
+};
+const JSON_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
+    per_byte: 104,
+    fixed: 4096,
+};
+const TEXT_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
+    per_byte: 18,
+    fixed: 4096,
+};
+const RESPOND_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
+    per_byte: 112,
+    fixed: 32 * 1024,
+};
+
 #[test]
 fn prometheus_forms_are_bounded_and_fail_whole() {
     let mut server = server(SETTINGS);
@@ -1600,6 +1627,125 @@ fn prometheus_forms_are_bounded_and_fail_whole() {
     }
 }
 
+fn dense_json() -> String {
+    let mut text = String::from("[");
+    for at in 0..8192 {
+        if at != 0 {
+            text.push(',');
+        }
+        text.push('0');
+    }
+    text.push(']');
+    text
+}
+
+fn dense_auth() -> String {
+    let mut text = String::from("{\"credentials\":[");
+    for at in 0..512 {
+        if at != 0 {
+            text.push(',');
+        }
+        let token = if at == 0 {
+            String::from("4813494d137e1631bba301d5acab6e7bb7aa74ce1185d456565ef51d737677b2")
+        } else {
+            // Keep each credential distinct while retaining one real `root` token for the auth probe.
+            format!("{at:064x}")
+        };
+        text.push_str(&format!(
+            "{{\"name\":\"operator-{at}\",\"token_sha256\":\"{token}\",\"role\":\"system\",\"subscribe\":true,\"push\":true}}"
+        ));
+    }
+    text.push_str("]}");
+    text
+}
+
+#[test]
+fn hostile_parsers_are_bounded_on_dense_inputs() {
+    let head = 16 << 10;
+    let body = 128 << 10;
+    let start = format!("POST / HTTP/1.1\r\nhost: x\r\ncontent-length: {body}\r\nx: ");
+    let request_bytes = format!(
+        "{start}{}\r\n\r\n{}",
+        "y".repeat(head - start.len() - 4),
+        "b".repeat(body)
+    )
+    .into_bytes();
+    assert_eq!(request_bytes.len(), head + body);
+    assert_eq!(
+        HTTP_HEAP.check(request_bytes.len(), || core::http_case(&request_bytes)),
+        Some(format!(
+            "POST \"/\" nobody {body} true {}",
+            request_bytes.len()
+        ))
+    );
+
+    for (path, token) in [
+        (format!("/{}", "<".repeat(12_000)), String::new()),
+        (String::from("/"), "<".repeat(1_000)),
+    ] {
+        let bytes = request("GET", &path, &token, "");
+        let escaped_path = path.replace('<', "\\u003c");
+        let escaped_token = if token.is_empty() {
+            String::from("nobody")
+        } else {
+            format!("\"{}\"", token.replace('<', "\\u003c"))
+        };
+        assert_eq!(
+            HTTP_HEAP.check(bytes.len(), || core::http_case(&bytes)),
+            Some(format!(
+                "GET \"{escaped_path}\" {escaped_token} 0 true {}",
+                bytes.len()
+            ))
+        );
+    }
+
+    let settings = SETTINGS.to_owned();
+    assert!(
+        CONFIG_HEAP
+            .check(settings.len(), || core::config_case(&settings))
+            .is_none()
+    );
+    let dense_settings = "a\n".repeat(1025);
+    assert!(
+        CONFIG_HEAP
+            .check(dense_settings.len(), || core::config_case(&dense_settings))
+            .is_some()
+    );
+
+    let auth = AUTH.to_owned();
+    assert_eq!(
+        AUTH_HEAP.check(auth.len(), || core::auth_case(&auth, "root")),
+        Some(7)
+    );
+    let dense_auth = dense_auth();
+    assert_eq!(
+        AUTH_HEAP.check(dense_auth.len(), || core::auth_case(&dense_auth, "root")),
+        Some(7)
+    );
+
+    let json = dense_json();
+    assert_eq!(
+        JSON_HEAP.check(json.len(), || core::json_case(&json)),
+        Some(8193)
+    );
+
+    // Every input byte expands to six output bytes, and this output length crosses a Vec doubling boundary.
+    let text = "<".repeat(21_846);
+    assert_eq!(
+        TEXT_HEAP.check(text.len(), || core::text_case(&text)),
+        Some(format!("\"{}\"", "\\u003c".repeat(text.len())))
+    );
+
+    let mut responding = server(SETTINGS);
+    let body = dense_json();
+    let bytes = request("POST", "/v1/query", "read", &body);
+    let answer = RESPOND_HEAP
+        .check(bytes.len(), || responding.respond(&bytes))
+        .unwrap()
+        .unwrap();
+    assert_eq!(read(&answer).0, 400);
+}
+
 /// Every float comes back from its text, which has no digit too many.
 #[test]
 fn floats_are_short_and_come_back() {
@@ -1680,11 +1826,13 @@ fn hostile_input_is_the_same_everywhere() {
     };
     tell(&frame);
     let mut respond = |bytes: &[u8]| {
-        answers.push(match served.respond(bytes) {
-            Ok(Some(answer)) => sized(String::from_utf8(answer).unwrap()),
-            Ok(None) => "more".to_owned(),
-            Err(_) => "error".to_owned(),
-        });
+        answers.push(
+            match RESPOND_HEAP.check(bytes.len(), || served.respond(bytes)) {
+                Ok(Some(answer)) => sized(String::from_utf8(answer).unwrap()),
+                Ok(None) => "more".to_owned(),
+                Err(_) => "error".to_owned(),
+            },
+        );
         assert_eq!(served.reader_count(), 0);
         tell(bytes);
     };
@@ -1693,19 +1841,27 @@ fn hostile_input_is_the_same_everywhere() {
     for _ in 0..fuzz::iterations(300) {
         let golden = rng.pick(&requests).clone();
         let bytes = mutate(&mut rng, &golden);
-        parity.add("request", &bytes, &show(core::http_case(&bytes)));
+        let http = HTTP_HEAP.check(bytes.len(), || core::http_case(&bytes));
+        parity.add("request", &bytes, &show(http));
         respond(&bytes);
 
         let text = mutate_text(&mut rng, SETTINGS);
-        let said = core::config_case(&text).map(str::to_owned);
+        let said = CONFIG_HEAP
+            .check(text.len(), || core::config_case(&text))
+            .map(str::to_owned);
         parity.add("settings", text.as_bytes(), &show(said));
 
         let text = mutate_text(&mut rng, AUTH);
-        let may = core::auth_case(&text, "root").map(|may| may.to_string());
+        let may = AUTH_HEAP
+            .check(text.len(), || core::auth_case(&text, "root"))
+            .map(|may| may.to_string());
         parity.add("credentials", text.as_bytes(), &show(may));
-        let count = core::json_case(&text).map(|count| count.to_string());
+        let count = JSON_HEAP
+            .check(text.len(), || core::json_case(&text))
+            .map(|count| count.to_string());
         parity.add("json", text.as_bytes(), &show(count));
-        parity.add("text", text.as_bytes(), &show(core::text_case(&text)));
+        let rendered = TEXT_HEAP.check(text.len(), || core::text_case(&text));
+        parity.add("text", text.as_bytes(), &show(rendered));
 
         let bits = rng.next();
         parity.add("float", &bytes_of(&[bits]), &show(core::float_case(bits)));

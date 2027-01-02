@@ -1985,11 +1985,7 @@ fn hostile_checkpoints_are_bounded() {
     let payload = &encoded[record.start..record.end];
     let read = |data: &[u8]| {
         // Repair the framing so damaged counts and truncated lists reach the reader.
-        let len = data.len() as u32;
-        let mut bytes = len.to_le_bytes().to_vec();
-        bytes.extend((!len).to_le_bytes());
-        bytes.extend_from_slice(data);
-        bytes.extend(metrics_block::crc32c(data).to_le_bytes());
+        let bytes = reframe(data);
         let result = CHECKPOINT_HEAP.check(bytes.len(), || {
             DedupCheckpoint::decode(&bytes, limits.0, limits.1)
         });
@@ -2015,6 +2011,277 @@ fn hostile_checkpoints_are_bounded() {
     }
     fuzz::cases("checkpoint", 3000, |rng| {
         read(&fuzz::mutate(rng, payload));
+    });
+}
+
+fn reframe(payload: &[u8]) -> Vec<u8> {
+    let len = payload.len() as u32;
+    let mut bytes = len.to_le_bytes().to_vec();
+    bytes.extend((!len).to_le_bytes());
+    bytes.extend_from_slice(payload);
+    bytes.extend(metrics_block::crc32c(payload).to_le_bytes());
+    bytes
+}
+
+fn encoded_source(labels: u32) -> Vec<u8> {
+    // Write ordered pairs directly so the fixture can exceed the encoder's label limit.
+    let mut bytes = system(7);
+    bytes[10..14].copy_from_slice(&labels.to_le_bytes());
+    for at in 0..labels {
+        let key = format!("k{at:04}");
+        for text in [key.as_str(), "v"] {
+            bytes.extend((text.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(text.as_bytes());
+        }
+    }
+    bytes
+}
+
+#[test]
+fn hostile_store_decoders_are_bounded() {
+    const FLUSH_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
+        per_byte: 8,
+        fixed: 4096,
+    };
+    const RESTORE_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
+        per_byte: 24,
+        fixed: 4096,
+    };
+    const REPLAY_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
+        // The wire decoder's densest valid marker holds 136 bytes for two encoded bytes, as FRAME_HEAP records.
+        per_byte: 72,
+        fixed: 16 * 1024,
+    };
+    const HISTORY_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
+        // A timestamp mutation can stage all 1024 markers as history. Growing the
+        // 144-byte Row vector holds 512 + 1024 slots alongside the decoded batch.
+        per_byte: REPLAY_HEAP.per_byte + (512 + 1024) * 144 / (1024 * 2),
+        fixed: REPLAY_HEAP.fixed,
+    };
+    const SOURCE_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
+        per_byte: 18,
+        fixed: 4096,
+    };
+
+    let config = small(LOGGED);
+    let source_bytes = source(
+        7,
+        Some("tenant"),
+        PrincipalRole::Tenant,
+        &[
+            ("node", "edge-0001"),
+            ("region", "us-east-1"),
+            ("zone", "us-east-1a"),
+            ("rack", "r01"),
+            ("role", "collector"),
+            ("version", "2027.01"),
+            ("build", "abcdef0123456789"),
+            ("cluster", "metrics"),
+        ],
+    );
+    let frame = Frame::new(1, 1)
+        .total(NOW - SECOND, "tenant/a", "requests", 5, Some(NOW - SECOND))
+        .delta(NOW, "tenant/a", "hits", 2)
+        .shape(NOW, "tenant/a", "latency", 3)
+        .encode();
+    let mut envelope = Envelope::new(&source_bytes).unwrap();
+    envelope.push_frame(&frame).unwrap();
+    envelope.set_request(77, NOW + MINUTE);
+    let dense_source = encoded_source(64);
+    let hostile_source = encoded_source(1025);
+
+    // Build one dense checkpoint and flush file. The decoder calls below start with a fresh, already allocated engine.
+    let mut checkpoint_config = config;
+    checkpoint_config.max_requests = 2048;
+    let mut fixture = Engine::new(checkpoint_config, 1, 2, NOW).unwrap();
+    for at in 0..1025u64 {
+        let frame = if at == 0 {
+            Frame::new(1, at + 1)
+                .total(NOW - SECOND, "tenant/a", "requests", 5, Some(NOW - SECOND))
+                .encode()
+        } else {
+            Frame::new(1, at + 1)
+                .delta(NOW + at, "tenant/a", "hits", 2)
+                .encode()
+        };
+        let mut one = Envelope::new(&source_bytes).unwrap();
+        one.push_frame(&frame).unwrap();
+        one.set_request(at as u128 + 1, NOW + MINUTE);
+        fixture.admit(NOW + at, &one).unwrap();
+        fixture.apply(NOW + at, &one).unwrap();
+    }
+    fixture.seal(NOW).unwrap();
+    let checkpoint = fixture.flush_checkpoint().unwrap().to_vec();
+    while let Some(page) = fixture.page() {
+        fixture.supply(page.to_vec()).unwrap();
+    }
+    fixture.close().unwrap();
+
+    let mut flush_fixture = Engine::new(config, 7, 8, NOW).unwrap();
+    for at in 0..16u64 {
+        let name = format!("metric-{at}");
+        let histogram = format!("histogram-{at}");
+        let frame = Frame::new(2, at + 1)
+            .delta(NOW + at, "tenant/a", &name, 2)
+            .shape(NOW + at, "tenant/a", &histogram, 3)
+            .encode();
+        let mut one = Envelope::new(&source_bytes).unwrap();
+        one.push_frame(&frame).unwrap();
+        flush_fixture.admit(NOW + at, &one).unwrap();
+        flush_fixture.apply(NOW + at, &one).unwrap();
+    }
+    flush_fixture.seal(NOW).unwrap();
+    while let Some(page) = flush_fixture.page() {
+        flush_fixture.supply(page.to_vec()).unwrap();
+    }
+    flush_fixture.close().unwrap();
+    let flush = flush_fixture.flush_file().unwrap().to_vec();
+
+    let mut coverage_fixture = Engine::new(checkpoint_config, 9, 10, NOW).unwrap();
+    let mut coverage_batch = wire::Batch::new(wire::RunId::new(3).unwrap(), 1);
+    for at in 0..32 {
+        let name = format!("counter-{at}");
+        let sample = wire::MetricSample::new_typed(
+            NOW,
+            "tenant/a",
+            &name,
+            wire::Labels::empty(),
+            wire::SeriesKind::CumulativeCounterInt,
+            Some(NOW - SECOND),
+            wire::SampleValue::Counter(wire::CounterValue::Integer(at + 1)),
+        )
+        .unwrap();
+        coverage_batch.push_sample(sample).unwrap();
+    }
+    let mut histogram = wire::ExpHistogram::new(
+        wire::Scale::new(3).unwrap(),
+        wire::BucketLimit::new(160).unwrap(),
+    );
+    histogram
+        .observe(wire::Finite::new(1.5).unwrap(), 3)
+        .unwrap();
+    let sample = wire::MetricSample::new_typed(
+        NOW,
+        "tenant/a",
+        "cumulative-histogram",
+        wire::Labels::empty(),
+        wire::SeriesKind::CumulativeHistogram,
+        Some(NOW - SECOND),
+        wire::SampleValue::Histogram(histogram),
+    )
+    .unwrap();
+    coverage_batch.push_sample(sample).unwrap();
+    let mut coverage_envelope = Envelope::new(&source_bytes).unwrap();
+    coverage_envelope
+        .push_frame(&coverage_batch.encode().unwrap())
+        .unwrap();
+    coverage_envelope.set_request(88, NOW + MINUTE);
+    coverage_fixture.admit(NOW, &coverage_envelope).unwrap();
+    coverage_fixture.apply(NOW, &coverage_envelope).unwrap();
+    coverage_fixture.seal(NOW).unwrap();
+    let coverage_checkpoint = coverage_fixture.flush_checkpoint().unwrap().to_vec();
+
+    let payload = |bytes: &[u8]| {
+        let record = record_at(bytes, 0).unwrap().unwrap();
+        bytes[record.start..record.end].to_vec()
+    };
+    let flush_payload = payload(&flush);
+    let checkpoint_payload = payload(&checkpoint);
+    let coverage_payload = payload(&coverage_checkpoint);
+
+    let read_flush = |data: &[u8]| {
+        let bytes = reframe(data);
+        let result = FLUSH_HEAP.check(bytes.len(), || FlushFile::decode(&bytes));
+        if let Err(error) = &result {
+            assert_ne!(*error, StoreError::Allocation);
+        }
+        result.is_ok()
+    };
+    assert!(read_flush(&flush_payload));
+    fuzz::cases("flush decoder", 3000, |rng| {
+        read_flush(&fuzz::mutate(rng, &flush_payload));
+    });
+
+    let read_restore = |data: &[u8]| {
+        let bytes = reframe(data);
+        let mut engine = Engine::new(checkpoint_config, 3, 4, NOW).unwrap();
+        let result = RESTORE_HEAP.check(bytes.len(), || engine.restore(&bytes));
+        if let Err(error) = &result {
+            assert_ne!(*error, StoreError::Allocation);
+        }
+        result.is_ok()
+    };
+    assert!(read_restore(&checkpoint_payload));
+    assert!(read_restore(&coverage_payload));
+    fuzz::cases("engine restore", 300, |rng| {
+        read_restore(&fuzz::mutate(rng, &checkpoint_payload));
+        read_restore(&fuzz::mutate(rng, &coverage_payload));
+    });
+
+    let mut marker_batch = wire::Batch::new(wire::RunId::new(9).unwrap(), 1);
+    for at in 0..1024 {
+        let sample = wire::MetricSample::new_typed(
+            NOW + at as u64,
+            "tenant/a",
+            "ended",
+            wire::Labels::empty(),
+            wire::SeriesKind::DeltaHistogram { window_ms: 1 },
+            None,
+            wire::SampleValue::EndOfSeries,
+        )
+        .unwrap();
+        marker_batch.push_sample(sample).unwrap();
+    }
+    let mut marker_envelope = Envelope::new(&source_bytes).unwrap();
+    marker_envelope
+        .push_frame(&marker_batch.encode().unwrap())
+        .unwrap();
+    let mut replay_envelope = Envelope::new(&source_bytes).unwrap();
+    replay_envelope.push_frame(&frame).unwrap();
+    replay_envelope.set_request(77, NOW + MINUTE);
+    let mut replay_config = small(LOGGED);
+    replay_config.max_series = 2048;
+    replay_config.max_series_per_scope = 2048;
+    replay_config.max_children_per_prefix = 2048;
+    let record_payload = |envelope: &Envelope| {
+        let mut engine = Engine::new(replay_config, 5, 6, NOW).unwrap();
+        let encoded = engine.prepare(NOW, envelope).unwrap();
+        engine.commit_append().unwrap();
+        let record = record_at(&encoded, 0).unwrap().unwrap();
+        encoded[record.start..record.end].to_vec()
+    };
+    let marker_payload = record_payload(&marker_envelope);
+    let replay_payload = record_payload(&replay_envelope);
+    let read_replay = |data: &[u8], now, heap: fuzz::HeapLimit| {
+        let mut engine = Engine::new(replay_config, 5, 6, now).unwrap();
+        let result = heap.check(data.len(), || engine.replay(now, data));
+        if let Err(error) = &result {
+            assert_ne!(*error, StoreError::Allocation);
+        }
+        result.is_ok()
+    };
+    assert!(read_replay(&marker_payload, NOW, REPLAY_HEAP));
+    assert!(read_replay(&marker_payload, NOW + HOUR, HISTORY_HEAP));
+    assert!(read_replay(&replay_payload, NOW, REPLAY_HEAP));
+    fuzz::cases("engine replay", 300, |rng| {
+        read_replay(&fuzz::mutate(rng, &marker_payload), NOW, HISTORY_HEAP);
+        read_replay(&fuzz::mutate(rng, &replay_payload), NOW, REPLAY_HEAP);
+    });
+
+    let read_source = |data: &[u8]| {
+        let result = SOURCE_HEAP.check(data.len(), || FrameSource::decode(data));
+        if let Err(error) = &result {
+            assert_ne!(*error, StoreError::Allocation);
+        }
+        result.map(|_| ())
+    };
+    assert_eq!(read_source(&source_bytes), Ok(()));
+    assert_eq!(read_source(&dense_source), Ok(()));
+    assert_eq!(read_source(&hostile_source), Err(StoreError::Limit));
+    fuzz::cases("frame source decoder", 3000, |rng| {
+        let _ = read_source(&fuzz::mutate(rng, &source_bytes));
+        let _ = read_source(&fuzz::mutate(rng, &dense_source));
+        let _ = read_source(&fuzz::mutate(rng, &hostile_source));
     });
 }
 

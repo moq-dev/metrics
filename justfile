@@ -30,7 +30,8 @@ test-crate crate test_base mode="":
         *) echo "Unknown test mode: $3" >&2; exit 1 ;;
     esac
     if [[ $crate == metrics_server ]]; then
-        # It calls foreign code, so nothing makes Rust of it. Rattle's compiler makes the program, and the suites run that.
+        # It calls foreign code, so nothing makes Rust or wasm32 of it. Rattle's compiler makes the program, and the suites run that.
+        if [[ -n ${3:-} ]]; then echo "metrics_server takes no test mode" >&2; exit 1; fi
         snek prove --o3 "$crate"
         mkdir -p "$out/rs"
         cp ".tmp/proofs/$crate" "$out/moq-metrics"
@@ -43,7 +44,7 @@ test-crate crate test_base mode="":
     # snek replaces its entire output directory. Keep rustc artifacts outside it.
     snek rs emit "$crate" --out "$out/rs/src"
     rustc --edition=2024 --crate-type=lib --crate-name "$crate" "$out/rs/src/lib.rs" --out-dir "$out/rs"
-    # Crates whose own encoders or decoders the suite holds this one against.
+    # Crates whose own encoders or decoders the suite holds this one against. tests/crates.mjs reads each line.
     case "$crate" in
         metrics_ring) others=(metrics_otlp) ;;
         metrics_promql) others=(metrics_otlp metrics_ring) ;;
@@ -67,7 +68,16 @@ test-crate crate test_base mode="":
     snek js --size --out "$out/wasm32" ${3:+"$3"} "$crate"
     node "tests/$base.mjs"
     if [[ "$crate" == metrics_sdk ]]; then
-        snek js --size --out js/metrics/generated metrics_sdk
+        # What ships has no cases to replay, so a suite that replays some tests another build.
+        package="$out/wasm32"
+        if [[ ${3:-} == --include-tests ]]; then
+            package="$out/package"
+            snek js --size --out "$package" "$crate"
+        fi
+        if ! diff -r js/metrics/generated "$package"; then
+            echo "js/metrics/generated is stale. Run just generate-sdk and commit it" >&2
+            exit 1
+        fi
         npm ci --ignore-scripts --prefix js/metrics
         rm -rf js/metrics/dist
         tsc -p js/metrics/tsconfig.build.json
@@ -75,8 +85,10 @@ test-crate crate test_base mode="":
         node js/metrics/test/metrics.mjs
     fi
 
-# The browser facade is deliberately a normal crate gate so native and wasm32
-# answers use the same generated MIR.
+# Replace the committed browser build of metrics_sdk, which test-crate compares with a new one.
+generate-sdk:
+    snek fetch metrics_sdk
+    snek js --size --out js/metrics/generated metrics_sdk
 
 # Try only proof obligations matching PREFIX. This is diagnostic and proves nothing.
 [positional-arguments]

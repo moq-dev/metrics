@@ -49,7 +49,7 @@ After changing a Rattle crate, regenerate its MIR hashes on `linux/x86_64` or `l
 nix develop --command quest gate snek prove --write --affected <crate>
 ```
 
-Commit every updated `rattle/*/mir/` folder (hashes and any recorded interpreter answers in `mir/cases.txt`), including dependent crates re-proved by `--affected` (for example, `metrics_ring` when `metrics_wire` or `metrics_sketch` changes). Keep generated code and build artifacts in `.tmp/`.
+Commit every updated `rattle/*/mir/` folder (hashes and any recorded interpreter answers in `mir/cases.txt`), including dependent crates re-proved by `--affected` (for example, `metrics_ring` when `metrics_wire` or `metrics_sketch` changes). Keep generated code and build artifacts in `.tmp/`, except the browser build of `metrics_sdk`: when it changes, run `nix develop --command just generate-sdk` and commit `js/metrics/generated/`.
 
 A maintainer with [MIR store access](https://github.com/kixel-ai/snek/blob/main/docs/proving.md#in-another-repository) publishes missing packages to `https://mir.moq.dev` with `nix develop --command snek upload` (a light network upload; no `quest gate` needed) using the `SNEK_R2_ENDPOINT`, `SNEK_R2_BUCKET`, `SNEK_R2_ACCESS_KEY_ID`, and `SNEK_R2_SECRET_ACCESS_KEY` environment variables before the full gate runs. Anyone can fetch published MIR; fetching verifies that the MIR matches the committed sources without running the prover locally.
 
@@ -58,7 +58,7 @@ A maintainer with [MIR store access](https://github.com/kixel-ai/snek/blob/main/
 PRs target `main` and land as squash commits, so the PR title becomes the commit subject.
 
 - Use conventional-commit PR titles (`feat: ...`, `fix: ...`, `chore: ...`, `docs: ...`).
-- Never commit compiled binaries or build output.
+- Never commit compiled binaries or build output, except `js/metrics/generated/`.
 - Keep PR bodies short and structured:
   - **Problem**: why this change is needed.
   - **Approach**: what changed and what is proven vs. tested.
@@ -68,4 +68,4 @@ PRs target `main` and land as squash commits, so the PR title becomes the commit
 
 ## Landing
 
-PR branches run no CI. The merge queue checks each squashed pick and runs `nix develop .#check --command just ci --fail-fast` against the combined diff of a protected candidate using the reusable workflow on `main`.
+PR branches run no CI. The merge queue checks each squashed pick and runs `nix develop .#check --command just ci --fail-fast` on ARM64 Linux against the combined diff of a protected candidate, using the reusable workflow on `main`. It **doesn't** run `test-server`, which needs x86-64 Linux, until [this quest](quest/m3/ci-x86-server-gate-and-guard-fixes.md) adds a runner. Before a change that reaches `metrics_server` lands, run `just ci` on x86-64 Linux and say so in the PR.

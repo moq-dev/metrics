@@ -80,6 +80,7 @@ the JavaScript, JSON and WASM files together. They use web ABI v2.
 
 ## Build
 
-From the repository development shell, run `npm run build` in this directory.
-It first emits `generated/index.{wasm,mjs,d.ts}` from `rattle/metrics_sdk`, then
-compiles the declarations and ESM output in `dist/`.
+From the repository development shell, run `npm run build` in this directory to
+compile the declarations and ESM output in `dist/`. After a change to
+`rattle/metrics_sdk` or the crates below it, run `just generate-sdk` and commit
+`generated/`. The gate builds it again and refuses any difference.

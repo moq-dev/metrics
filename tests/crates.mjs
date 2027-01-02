@@ -3,14 +3,34 @@ import { execFileSync } from "node:child_process";
 import { existsSync, globSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 
-// Crates that touch the OS declare syscalls with calls_named instead of defaulting to no_more.
-const OS_FACING = ["metrics_server"];
+// Crates that touch the OS declare syscalls with calls_named instead of defaulting to no_more. Each lists what was reviewed:
+// `allocations` may abort without memory, as std::sync promises nothing tighter of its locks. `modules` have one allowance
+// for all of their functions, and `roots` are functions of lib.rt and main.rt that Allows.antt doesn't limit. Shrink-only:
+// drop a name in the change that makes it unneeded.
+const OS_FACING = {
+	metrics_server: {
+		allocations: [
+			"jobs::impl-Drop-for-Pool",
+			"jobs::impl-Pool::completed",
+			"jobs::impl-Pool::release",
+			"jobs::impl-Pool::stop",
+			"jobs::impl-Pool::submit",
+			"store::impl-Store::health",
+		],
+		modules: ["compaction", "jobs", "serve", "soak", "store", "upkeep", "zstd"],
+		roots: ["Open::impl-Drop", "address", "given", "main", "open", "or_give_up", "prepare", "run", "sessions"],
+	},
+};
 // Crates audited to hold unavoidable OS, crypto, compression, or network FFI seams (`ffi/` or `native_ffi/`).
 // Remove a crate once Rattle's stdlib absorbs its seam.
 const WITH_NATIVE_FFI = ["metrics_block", "metrics_server", "metrics_store"];
 // Shrink-only: drop a crate in the change that makes it pass. Never add one.
 const WITHOUT_NO_MORE_DEFAULT = [];
 const WITH_MODULE_ALLOWANCES = [];
+// Gate tasks that the merge queue does NOT run, each with the quest that ends this. Until then whoever changes what such a
+// task tests runs it by hand. Shrink-only as well.
+const QUEUE_PLATFORM = "linux/aarch64";
+const NOT_QUEUED = { "test-server": "quest/m3/ci-x86-server-gate-and-guard-fixes.md" };
 
 const INPUTS = [
 	"quest.toml",
@@ -20,7 +40,7 @@ const INPUTS = [
 	"rattle/*/README.md",
 	"rattle/*/specs/Allows.antt",
 	"rattle/*/mir/cases.txt",
-	"rattle/*/src/*.rt",
+	"rattle/*/src/**/*.rt",
 	"rattle/*/ffi/**",
 	"rattle/*/native_ffi/**",
 	"tests/*.{mjs,rs}",
@@ -35,19 +55,19 @@ function toml(text) {
 // Returns every problem in a repository given as a map from path to text.
 function problems(
 	files,
-	{ osFacing, withNativeFfi, withoutNoMoreDefault, withModuleAllowances },
+	{ osFacing, withNativeFfi, withoutNoMoreDefault, withModuleAllowances, notQueued },
 	exists = (target) => files.has(target) || [...files.keys()].some((key) => key.startsWith(`${target}/`)),
 ) {
 	const found = [];
 	const crates = [...files.keys()].flatMap((p) => /^rattle\/([^/]+)\/snek\.toml$/.exec(p)?.[1] ?? []);
 
-	for (const [list, names] of Object.entries({ osFacing, withNativeFfi, withoutNoMoreDefault, withModuleAllowances })) {
+	for (const [list, names] of Object.entries({ osFacing: Object.keys(osFacing), withNativeFfi, withoutNoMoreDefault, withModuleAllowances })) {
 		for (const name of names) {
 			if (!crates.includes(name)) found.push(`${name} no longer exists. Remove it from ${list} in tests/crates.mjs`);
 		}
 	}
 	for (const name of crates) {
-		const isOsFacing = osFacing.includes(name);
+		const isOsFacing = Object.hasOwn(osFacing, name);
 		found.push(...gateProblems(files, name));
 		found.push(...attributeProblems(files, name, isOsFacing));
 		found.push(...readmeProblems(files, name, exists));
@@ -65,8 +85,8 @@ function problems(
 		const text = files.get(p);
 		if (text === undefined) {
 			found.push(`Missing ${p}`);
-		} else if (osFacing.includes(name)) {
-			found.push(...osProblems(files, name, p, allowanceList(text) ?? ""));
+		} else if (Object.hasOwn(osFacing, name)) {
+			found.push(...osProblems(files, name, p, allowanceList(text), osFacing[name]));
 		} else {
 			found.push(
 				...allowanceProblems(p, text, {
@@ -76,17 +96,25 @@ function problems(
 			);
 		}
 	}
-	found.push(...repositoryProblems(files));
+	found.push(...repositoryProblems(files, notQueued, exists));
 	return found;
 }
 
-// Each gate task must track every crate that contributes to its MIR.
-function closure(files, crate) {
-	const crates = new Set([crate]);
+// Each gate task must track every crate that contributes to its MIR or its test.
+function closure(files, roots) {
+	const crates = new Set(roots);
 	for (const name of crates) {
 		for (const dep of toml(files.get(`rattle/${name}/snek.toml`) ?? "").deps ?? []) crates.add(dep);
 	}
 	return crates;
+}
+
+// The crates that `just test-crate` links beside the one under test.
+const OTHERS = /^[ \t]*(\w+|\*)\)[ \t]*others=\(([\w ]*)\)[ \t]*;;[ \t]*$/gm;
+
+function othersOf(files, name) {
+	const lines = [...(files.get("justfile") ?? "").matchAll(OTHERS)];
+	return lines.filter(([, crate]) => crate === name).flatMap(([, , others]) => others.split(" ").filter(Boolean));
 }
 
 function gateProblems(files, name) {
@@ -96,8 +124,11 @@ function gateProblems(files, name) {
 		return [`Missing gate task [tests.${key}] for ${name}`];
 	}
 	const suite = task.run.split(" ")[3];
-	const sources = [`tests/${suite}.rs`, `tests/${suite}.mjs`];
-	const crates = [...closure(files, name)];
+	const script = `tests/${suite}.mjs`;
+	// A native-only suite has no wasm32 half, so it has a script only if the task runs one itself.
+	const hasScript = !task.run.includes(" --native-only") || task.run.includes(script);
+	const sources = [`tests/${suite}.rs`, ...(hasScript ? [script] : [])];
+	const crates = [...closure(files, [name, ...othersOf(files, name)])];
 	const required = [...crates.map((dep) => `rattle/${dep}/snek.toml`), ...sources];
 	const inputs = [...crates.map((dep) => `rattle/${dep}/**`), ...sources];
 	// An edit to the shared harness has to run every suite that includes it.
@@ -138,21 +169,34 @@ function readmeProblems(files, name, exists) {
 	return found;
 }
 
+// snek replays each function of `interpreted` on its lines in cases.txt, so neither may have one that the other lacks.
 function casesProblems(files, name) {
 	const p = `rattle/${name}/mir/cases.txt`;
-	const text = files.get(p);
-	if (text === undefined) return [];
+	const interpreted = new Set(
+		(toml(files.get(`rattle/${name}/snek.toml`)).rs?.interpreted ?? []).map((item) => item.split("::").at(-1)),
+	);
 	const hasMiri = new Map();
-	for (const raw of text.split("\n")) {
+	for (const raw of (files.get(p) ?? "").split("\n")) {
 		const parts = raw.trim().split(/\s+/).filter(Boolean);
 		if (parts.length === 0) continue;
 		const fn = parts[0];
 		if (!hasMiri.has(fn)) hasMiri.set(fn, false);
 		if (parts.at(-1) === "miri") hasMiri.set(fn, true);
 	}
-	return [...hasMiri.entries()]
-		.filter(([, ok]) => !ok)
-		.map(([fn]) => `${p}: function "${fn}" needs one line ending with " miri"`);
+	const found = [];
+	for (const [fn, ok] of hasMiri) {
+		if (!ok) found.push(`${p}: function "${fn}" needs one line ending with " miri"`);
+		if (!interpreted.has(fn)) found.push(`${p}: function "${fn}" isn't in interpreted of rattle/${name}/snek.toml`);
+	}
+	for (const fn of interpreted) {
+		if (!hasMiri.has(fn)) found.push(`${p} has no line for the interpreted function "${fn}"`);
+	}
+	// Only these modes replay the cases, or have no wasm32 build to replay them on.
+	const run = Object.values(toml(files.get("quest.toml")).tests).find((task) => task.run?.startsWith(`just test-crate ${name} `))?.run;
+	if (interpreted.size > 0 && run && !/ --(?:include-tests|native-only)\b/.test(run)) {
+		found.push(`The gate task of ${name} must pass --include-tests to replay its interpreted functions`);
+	}
+	return found;
 }
 
 function stripRtNoise(text) {
@@ -230,14 +274,27 @@ function ffiProblems(files, crates, withNativeFfi) {
 		const m = /^rattle\/([^/]+)\/(?:ffi|native_ffi)\//.exec(p);
 		if (m && crates.includes(m[1])) actual.add(m[1]);
 	}
+	for (const name of crates) {
+		const { foreign } = toml(files.get(`rattle/${name}/snek.toml`));
+		if (foreign === undefined) continue;
+		actual.add(name);
+		// Foreign code anywhere else would escape the audit of these folders.
+		for (const source of [foreign.image, ...(foreign.sources ?? [])].filter((source) => source !== undefined)) {
+			if (path.posix.normalize(source) !== source || !new RegExp(`^rattle/${name}/(?:ffi|native_ffi)/`).test(source)) {
+				found.push(`rattle/${name}/snek.toml [foreign] has ${source}, which isn't in ffi or native_ffi of ${name}`);
+			} else if (!files.has(source) && (source === foreign.image || ![...files.keys()].some((p) => p.startsWith(`${source}/`)))) {
+				found.push(`rattle/${name}/snek.toml [foreign] names missing ${source}`);
+			}
+		}
+	}
 	for (const name of actual) {
 		if (!withNativeFfi.includes(name)) {
-			found.push(`${name} has ffi/native_ffi files. Keep core logic in Rattle or add ${name} to WITH_NATIVE_FFI in tests/crates.mjs`);
+			found.push(`${name} has foreign code. Keep core logic in Rattle or add ${name} to WITH_NATIVE_FFI in tests/crates.mjs`);
 		}
 	}
 	for (const name of withNativeFfi) {
 		if (crates.includes(name) && !actual.has(name)) {
-			found.push(`${name} has no ffi/native_ffi files. Remove it from withNativeFfi in tests/crates.mjs`);
+			found.push(`${name} has no foreign code. Remove it from withNativeFfi in tests/crates.mjs`);
 		}
 	}
 	return found;
@@ -251,16 +308,93 @@ function allowanceList(text) {
 	return /^allowances\s*=\s*\[([\s\S]*)\]\s*$/m.exec(withoutComments(text))?.[1];
 }
 
-// A binary can have no default, as no list allows the start of a thread. So each module but the roots needs its own.
-function osProblems(files, name, p, list) {
-	const found = /\bcalls_named\b/.test(list) ? [] : [`${p} must declare calls_named`];
-	const named = new Set([...list.matchAll(/\(\s*"([^"]*)"\s*,/g)].map(([, prefix]) => prefix));
-	for (const source of files.keys()) {
-		const module = new RegExp(`^rattle/${name}/src/([^/]+)\\.rt$`).exec(source)?.[1];
-		if (!module || module === "lib" || module === "main" || named.has("") || named.has(module)) continue;
-		found.push(`${p} must limit all of "${module}"`);
+// Each function of a source file, named as Allows.antt does, with where it starts in `code`, which has no comments.
+function functionsOf(code) {
+	const found = [];
+	const impls = [];
+	let depth = 0;
+	for (const match of code.matchAll(/\bimpl\b([^{;]*)\{|\bfn\s+(\w+)|[{}]/g)) {
+		const [text, header, fn] = match;
+		if (header !== undefined) {
+			const words = header.replace(/<[^<>]*>/g, "").replace(/\bwhere\b[\s\S]*/, "").trim().split(/\s+for\s+/);
+			impls.push({ depth, type: words.at(-1).split("::").at(-1), trait: words.length > 1 ? words[0].split("::").at(-1) : undefined });
+			depth += 1;
+		} else if (fn !== undefined) {
+			const owner = impls.at(-1);
+			const name = !owner ? fn : owner.trait ? `${owner.type}::impl-${owner.trait}` : `impl-${owner.type}::${fn}`;
+			found.push({ name, start: match.index });
+		} else {
+			depth += text === "{" ? 1 : -1;
+			if (impls.at(-1)?.depth === depth) impls.pop();
+		}
 	}
 	return found;
+}
+
+// A binary can have no default but no_more, as no list allows the start of a thread. So each module needs its own, and each
+// function of the roots is limited or reviewed.
+function osProblems(files, name, p, list, reviewed) {
+	const entry = /\(\s*"([^"]*)"\s*,\s*(?:(no_more|fallible_allocations|allocations)|(calls_named)\s*\[\s*"\w+"(?:\s*,\s*"\w+")*\s*\])\s*\)/g;
+	// Reject anything unexpected, so no other spelling can slip past the checks below.
+	if (list === undefined || !/^(\s*E\s*(,|$))*\s*$/.test(list.replace(entry, "E"))) {
+		return [`${p} must list only no_more, fallible_allocations, allocations and calls_named with names`];
+	}
+	const entries = [...list.matchAll(entry)].map(([, prefix, plain, calls]) => ({ prefix, allowance: plain ?? calls }));
+	const named = new Set(entries.map(({ prefix }) => prefix));
+	const sources = new Map();
+	for (const [source, text] of files) {
+		const module = new RegExp(`^rattle/${name}/src/(.+)\\.rt$`).exec(source)?.[1];
+		if (module) sources.set(module.replace(/\/mod$/, "").replaceAll("/", "::"), stripRtNoise(text));
+	}
+	const roots = ["lib", "main"].filter((root) => sources.has(root));
+	const modules = [...sources.keys()].filter((module) => !roots.includes(module));
+
+	const found = entries.some(({ allowance }) => allowance === "calls_named") ? [] : [`${p} must declare calls_named`];
+	for (const module of modules) {
+		const parents = module.split("::").map((_, at, parts) => parts.slice(0, at + 1).join("::"));
+		if (!named.has("") && !parents.some((parent) => named.has(parent))) found.push(`${p} must limit all of "${module}"`);
+	}
+	const uses = {
+		allocations: entries.filter(({ allowance }) => allowance === "allocations").map(({ prefix }) => prefix),
+		modules: entries
+			.filter(({ prefix, allowance }) => allowance !== "no_more" && (modules.includes(prefix) || prefix === "" || prefix.endsWith("::")))
+			.map(({ prefix }) => prefix),
+		roots: [...new Set(roots.flatMap((root) => functionsOf(sources.get(root)).map((fn) => fn.name)))].filter((fn) => !named.has(fn)),
+	};
+	const wants = {
+		allocations: (prefix) => `${p} must not let "${prefix}" abort without memory. Use fallible_allocations`,
+		modules: (prefix) => `${p} must limit functions of "${prefix}", not all of it at once`,
+		roots: (fn) => `${p} must limit "${fn}" of the crate's root`,
+	};
+	for (const [kind, used] of Object.entries(uses)) {
+		found.push(...used.filter((item) => !reviewed[kind].includes(item)).map(wants[kind]));
+		for (const item of reviewed[kind]) {
+			if (!used.includes(item)) found.push(`${p} doesn't need "${item}" any more. Remove it from ${kind} of ${name} in tests/crates.mjs`);
+		}
+	}
+	if (sources.has("main") && !isConfined(sources)) {
+		found.push(`rattle/${name}/src/main.rt must reach the call of landlock_restrict_self from main`);
+	}
+	return found;
+}
+
+// Whether `main`, or a function of main.rt that it reaches, gives up its rights with Landlock or calls a module's function
+// that does.
+function isConfined(sources) {
+	const textsOf = (code) => functionsOf(code).map(({ name, start }, at, all) => ({ name, text: code.slice(start, all[at + 1]?.start) }));
+	const calls = (text, name) => new RegExp(`\\b${name}\\s*\\(`).test(text);
+	const confining = [...sources]
+		.filter(([module]) => module !== "main")
+		.flatMap(([module, code]) => textsOf(code).filter(({ text }) => calls(text, "landlock_restrict_self")).map(({ name }) => `${module}::${name}`));
+	const functions = textsOf(sources.get("main"));
+	const reached = new Set(functions.filter(({ name }) => name === "main"));
+	for (const { text } of reached) {
+		if (["landlock_restrict_self", ...confining].some((name) => calls(text, name))) return true;
+		// The text of a function starts with its own name.
+		const body = text.slice(text.indexOf("{"));
+		for (const fn of functions) if (calls(body, fn.name)) reached.add(fn);
+	}
+	return false;
 }
 
 function allowanceProblems(p, text, { lacksDefault, hasModules }) {
@@ -288,18 +422,40 @@ function allowanceProblems(p, text, { lacksDefault, hasModules }) {
 	return found;
 }
 
-function repositoryProblems(files) {
+function repositoryProblems(files, notQueued, exists) {
 	const found = [];
 	// The snek pin selects the MIR format and both code generators.
 	for (const [key, task] of Object.entries(toml(files.get("quest.toml")).tests)) {
 		if (key !== "prove" && key !== "published" && !key.startsWith("test-")) continue;
 		if (!task.paths?.includes("flake.lock")) found.push(`[tests.${key}] paths must include flake.lock`);
 	}
+	// The queue runs the gate on ARM64 Linux alone, so a task that can't run there lands untested.
+	const { repo, tests } = toml(files.get("quest.toml"));
+	const isQueued = (task) => (task.platforms ?? repo?.platforms ?? [QUEUE_PLATFORM]).includes(QUEUE_PLATFORM);
+	for (const [key, task] of Object.entries(tests)) {
+		if (task.tier !== "gate") continue;
+		if (task.os || task.arch) found.push(`[tests.${key}] must select hosts with platforms, not os or arch`);
+		if (!isQueued(task) && !Object.hasOwn(notQueued, key)) {
+			found.push(`[tests.${key}] must run on ${QUEUE_PLATFORM}, the only platform of the merge queue`);
+		}
+	}
+	for (const [key, quest] of Object.entries(notQueued)) {
+		if (tests[key]?.tier !== "gate" || isQueued(tests[key])) found.push(`The queue no longer skips ${key}. Remove it from notQueued in tests/crates.mjs`);
+		if (!exists(quest)) found.push(`${key} is in notQueued of tests/crates.mjs without its quest ${quest}`);
+	}
 	if (files.has("Cargo.toml")) found.push("Remove the root Cargo.toml. Rust is generated from rattle/");
 	// A shebang runs, so it is not a comment.
 	const recipes = (files.get("justfile") ?? "").replace(/^\s*#(?!!).*/gm, "");
 	for (const [, name] of recipes.matchAll(/^@?(test-[\w-]+)(?!\s*:=)(?=[\s:])/gm)) {
 		if (name !== "test-crate") found.push(`Remove the justfile recipe ${name}. Use just test-crate`);
+	}
+	// gateProblems reads these lines, so one that it can't read would hide a crate from it.
+	if ((recipes.match(/\bothers\+?=/g) ?? []).length !== [...recipes.matchAll(OTHERS)].length) {
+		found.push("justfile must write each case of others as `crate) others=(crates) ;;` on one line");
+	}
+	for (const [, name, others] of recipes.matchAll(OTHERS)) {
+		if (name === "*" && others.trim()) found.push("justfile must name the crate of each nonempty others, not *");
+		if (name !== "*" && !files.has(`rattle/${name}/snek.toml`)) found.push(`${name} no longer exists. Remove its others from justfile`);
 	}
 	if (/\bnix\s+(-.*\s)?build\b|\bnixpkgs#/.test(recipes)) {
 		found.push("justfile must not run nix build or nixpkgs#. Pin the tool in flake.nix");
@@ -309,23 +465,32 @@ function repositoryProblems(files) {
 
 function selfTest() {
 	const lists = {
-		osFacing: ["metrics_os"],
-		withNativeFfi: ["metrics_pure"],
+		osFacing: { metrics_os: { allocations: ["a::key"], modules: ["b"], roots: ["Open::impl-Drop", "main"] } },
+		withNativeFfi: ["metrics_pure", "metrics_os"],
 		withoutNoMoreDefault: ["metrics_open"],
 		withModuleAllowances: ["metrics_mods"],
+		notQueued: { "test-os": "quest/os.md" },
 	};
 	const allows = (entries) => `mod Allows where\nallowances = [\n${entries}\n]\n`;
 	const allowances = {
 		metrics_pure: allows('  ("", no_more), -- unrestricted\n  ("a::f", fallible_allocations),\n  ("b", no_more),'),
 		metrics_open: 'allowances = [("", fallible_allocations)]\n',
 		metrics_mods: allows('("", no_more),\n("a", fallible_allocations)'),
-		metrics_os: allows('("", calls_named ["read"])'),
+		metrics_os: allows(
+			'("a", no_more),\n("a::confine", calls_named [ "landlock_restrict_self", "close" ]),\n("a::key", allocations),\n("b", calls_named ["read"]),\n("add", fallible_allocations),\n("start", no_more)',
+		),
 	};
-	const valid = new Map([["justfile", "# nix build nixpkgs#x\ntest:\n    just test-crate a a\n\ntest-crate crate:\n    nix develop --command just build\n"]]);
+	const valid = new Map([
+		[
+			"justfile",
+			"# nix build nixpkgs#x\ntest:\n    just test-crate a a\n\ntest-crate crate:\n    nix develop --command just build\n        metrics_open) others=(metrics_mods) ;;\n        *) others=() ;;\n",
+		],
+	]);
+	const modes = { metrics_pure: " --include-tests", metrics_mods: " --native-only" };
 	let tasks = "";
 	for (const [name, text] of Object.entries(allowances)) {
 		const short = name.replace("metrics_", "");
-		valid.set(`rattle/${name}/snek.toml`, name === "metrics_pure" ? 'deps = ["metrics_open"]\n' : "");
+		valid.set(`rattle/${name}/snek.toml`, "");
 		valid.set(`rattle/${name}/specs/Allows.antt`, text);
 		valid.set(
 			`rattle/${name}/README.md`,
@@ -333,9 +498,12 @@ function selfTest() {
 		);
 		for (const root of ["lib", "main"]) valid.set(`rattle/${name}/src/${root}.rt`, "#![never_panics]\n#![total]\n");
 		valid.set(`tests/${short}.rs`, 'include!("common/mod.rs");\n');
-		valid.set(`tests/${short}.mjs`, "");
-		const paths = ["flake.lock", `rattle/${name}/**`, "rattle/metrics_open/**", `tests/${short}.rs`, `tests/${short}.mjs`, "tests/common/**"];
-		tasks += `[tests.test-${short}]\ntier = "gate"\ntags = ["crate"]\nrun = "just test-crate ${name} ${short} "\npaths = ${JSON.stringify(paths)}\n`;
+		const scripts = name === "metrics_mods" ? [] : [`tests/${short}.mjs`];
+		for (const script of scripts) valid.set(script, "");
+		const other = name === "metrics_open" ? "rattle/metrics_mods/**" : "rattle/metrics_open/**";
+		const paths = ["flake.lock", `rattle/${name}/**`, other, `tests/${short}.rs`, ...scripts, "tests/common/**"];
+		const host = name === "metrics_os" ? 'tags = ["crate"]\nplatforms = ["linux/x86_64"]' : 'tags = ["crate"]';
+		tasks += `[tests.test-${short}]\ntier = "gate"\n${host}\nrun = "just test-crate ${name} ${short}${modes[name] ?? ""}"\npaths = ${JSON.stringify(paths)}\n`;
 	}
 	valid.set("quest.toml", tasks);
 	valid.set("rattle/metrics_pure/ffi/zstd.rs", "");
@@ -345,13 +513,29 @@ function selfTest() {
 		"struct T { map: BTreeMap<u64, usize>, items: Vec<u64> }\nfn f(t: &T, map: &[u64]) { let _ = t.items.iter(); for _ in map {} }\n",
 	);
 	valid.set("rattle/metrics_pure/src/cases.rt", "use std::hash::DefaultHasher;\n");
-	valid.set("rattle/metrics_os/src/lib.rt", "#![never_panics]\n");
-	valid.delete("rattle/metrics_os/src/main.rt");
-
 	const pure = "rattle/metrics_pure";
+	const os = "rattle/metrics_os";
+	valid.set(`${pure}/snek.toml`, 'deps = ["metrics_open"]\n[rs]\ninterpreted = ["metrics_pure::cases::golden"]\n');
+	valid.set(`${os}/snek.toml`, `[foreign]\nimage = "${os}/native_ffi/image.sh"\nsources = ["${os}/native_ffi/seam.c", "${os}/native_ffi/deps"]\n`);
+	for (const source of ["image.sh", "seam.c", "deps/a.c"]) valid.set(`${os}/native_ffi/${source}`, "");
+	valid.delete(`${os}/src/lib.rt`);
+	valid.set(
+		`${os}/src/main.rt`,
+		"#![never_panics]\nmod a;\nmod b;\nstruct Open { a: u8 }\nimpl Drop for Open { fn drop(&mut self); }\nfn add() { if true {} }\nfn main() { start(); }\nfn start() { a::confine(); }\n",
+	);
+	valid.set(`${os}/src/a.rt`, "pub fn confine() { linux::landlock_restrict_self(0, 0); }\nfn key() {}\n");
+	valid.set(`${os}/src/b/mod.rt`, "");
+	valid.set(`${os}/src/b/c.rt`, "");
+	valid.set("quest/os.md", "");
+
 	const edit = (p, from, to) => (files) => {
 		if (!files.get(p).includes(from)) throw new Error(`Self-test fixture ${p} lacks ${from}`);
 		files.set(p, files.get(p).replace(from, to));
+	};
+	const editTask = (key, from, to) => (files) => {
+		const [before, after] = files.get("quest.toml").split(`[tests.${key}]`);
+		if (!after?.includes(from)) throw new Error(`Self-test fixture [tests.${key}] lacks ${from}`);
+		files.set("quest.toml", `${before}[tests.${key}]${after.replace(from, to)}`);
 	};
 	const append = (p, text) => (files) => files.set(p, (files.get(p) ?? "") + text);
 	const remove = (p) => (files) => files.delete(p);
@@ -364,22 +548,58 @@ function selfTest() {
 		[edit("quest.toml", '"tests/pure.mjs",', ""), "paths must include tests/pure.mjs"],
 		[edit("quest.toml", ',"tests/common/**"', ""), "paths must include tests/common/**"],
 		[remove("tests/pure.mjs"), "Missing tests/pure.mjs"],
+		[editTask("test-mods", " --native-only", ""), "Missing tests/mods.mjs", "paths must include tests/mods.mjs"],
+		[editTask("test-mods", " --native-only", " --native-only && node tests/mods.mjs"), "Missing tests/mods.mjs", "paths must include tests/mods.mjs"],
+		[editTask("test-open", '"rattle/metrics_mods/**",', ""), "[tests.test-open] paths must include rattle/metrics_mods/**"],
+		[edit("justfile", "others=(metrics_mods) ;;", "others=(metrics_mods); echo ;;"), "must write each case of others"],
+		[edit("justfile", "others=() ;;", "others=() ;;\n    others+=(metrics_os)"), "must write each case of others"],
+		[edit("justfile", "*) others=()", "*) others=(metrics_os)"), "must name the crate of each nonempty others"],
+		[edit("justfile", "metrics_open) others", "metrics_gone) others"), "metrics_gone no longer exists. Remove its others"],
+		[editTask("test-pure", 'tags = ["crate"]', 'tags = ["crate"]\nplatforms = ["linux/x86_64"]'), "[tests.test-pure] must run on linux/aarch64"],
+		[(files) => files.set("quest.toml", `[repo]\nplatforms = ["linux/x86_64"]\n${files.get("quest.toml")}`), ...["pure", "open", "mods"].map((name) => `[tests.test-${name}] must run on linux/aarch64`)],
+		[editTask("test-pure", 'tags = ["crate"]', 'tags = ["crate"]\nos = ["linux"]\narch = ["x86_64"]'), "must select hosts with platforms"],
+		[editTask("test-os", 'platforms = ["linux/x86_64"]', ""), "The queue no longer skips test-os"],
+		[(_, lists) => (lists.notQueued["test-gone"] = "quest/os.md"), "The queue no longer skips test-gone"],
+		[remove("quest/os.md"), "without its quest quest/os.md"],
 		[
 			edit(`${pure}/snek.toml`, "metrics_open", "metrics_gone"),
 			"Missing rattle/metrics_gone/snek.toml",
 			"paths must include rattle/metrics_gone/**",
 		],
 		[append(`${pure}/specs/Allows.antt`, "alias = unrestricted\n"), "must not use unrestricted"],
-		[edit("rattle/metrics_os/specs/Allows.antt", "]\n", ', ("b", unrestricted)]\n'), "must not use unrestricted"],
+		[edit(`${os}/specs/Allows.antt`, "\n]\n", ', ("c", unrestricted)\n]\n'), "must not use unrestricted", "must list only"],
 		[edit("rattle/metrics_open/specs/Allows.antt", "allowances", "from M use unrestricted\nallowances"), "must not use unrestricted"],
-		[edit("rattle/metrics_os/specs/Allows.antt", 'calls_named ["read"]', "no_more"), "must declare calls_named"],
+		[edit(`${os}/specs/Allows.antt`, '["read"]', '["read"])'), "must list only"],
+		[edit(`${os}/specs/Allows.antt`, '"read"', '"*"'), "must list only"],
+		[edit(`${os}/specs/Allows.antt`, 'calls_named ["read"]', "calls_named []"), "must list only"],
+		[edit(`${os}/specs/Allows.antt`, 'calls_named ["read"]', "may_call"), "must list only"],
 		[
 			(files) => {
-				edit("rattle/metrics_os/specs/Allows.antt", '""', '"a"')(files);
-				for (const module of ["a", "b"]) files.set(`rattle/metrics_os/src/${module}.rt`, "");
+				edit(`${os}/specs/Allows.antt`, 'calls_named ["read"]', "fallible_allocations")(files);
+				edit(`${os}/specs/Allows.antt`, 'calls_named [ "landlock_restrict_self", "close" ]', "no_more")(files);
 			},
-			'must limit all of "b"',
+			"must declare calls_named",
 		],
+		[edit(`${os}/specs/Allows.antt`, '("a", no_more),', ""), 'must limit all of "a"'],
+		[append(`${os}/src/c.rt`, ""), 'must limit all of "c"'],
+		[append(`${os}/src/c/d.rt`, ""), 'must limit all of "c::d"'],
+		[edit(`${os}/specs/Allows.antt`, '("b", calls_named', '("b::c", calls_named'), 'must limit all of "b"', 'must limit functions of "b::c"', 'need "b" any more'],
+		[edit(`${os}/specs/Allows.antt`, '("a", no_more)', '("a", fallible_allocations)'), 'must limit functions of "a"'],
+		[edit(`${os}/specs/Allows.antt`, '("a", no_more)', '("", calls_named ["read"])'), 'must limit functions of ""'],
+		[edit(`${os}/specs/Allows.antt`, '("b", calls_named ["read"])', '("b", no_more)'), 'need "b" any more'],
+		[edit(`${os}/specs/Allows.antt`, '"a::confine", calls_named [ "landlock_restrict_self", "close" ]', '"a::confine", allocations'), 'must not let "a::confine" abort'],
+		[edit(`${os}/specs/Allows.antt`, '("a::key", allocations)', '("a::key", fallible_allocations)'), 'need "a::key" any more'],
+		[append(`${os}/src/main.rt`, "fn more() {}\n"), 'must limit "more"'],
+		[append(`${os}/src/main.rt`, "impl<T> Wide<T> { fn more() {} }\nfn add() {}\n"), 'must limit "impl-Wide::more"'],
+		[edit(`${os}/specs/Allows.antt`, '("add", fallible_allocations)', '("add", fallible_allocations), ("main", no_more)'), 'need "main" any more'],
+		[edit(`${os}/src/main.rt`, "a::confine();", "// a::confine();\n"), "must reach the call of landlock_restrict_self from main"],
+		[edit(`${os}/src/a.rt`, "linux::landlock_restrict_self(0, 0);", '"landlock_restrict_self(";'), "must reach the call of landlock_restrict_self from main"],
+		[edit(`${os}/src/main.rt`, "start(); }", "}"), "must reach the call of landlock_restrict_self from main"],
+		[
+			edit(`${os}/src/main.rt`, "a::confine(); }", "}\nfn add() { linux::landlock_restrict_self(0, 0); }"),
+			"must reach the call of landlock_restrict_self from main",
+		],
+		[edit(`${os}/src/a.rt`, "{ linux::", "{}\nfn unused() { linux::"), "must reach the call of landlock_restrict_self from main"],
 		[remove(`${pure}/specs/Allows.antt`), "Missing rattle/metrics_pure/specs/Allows.antt", 'links missing path "specs/Allows.antt"'],
 		[edit(`${pure}/specs/Allows.antt`, '("", no_more)', '("", fallible_allocations)'), 'must have ("", no_more)'],
 		[edit(`${pure}/specs/Allows.antt`, '("", no_more)', '-- ("", no_more)'), 'must have ("", no_more)'],
@@ -396,22 +616,38 @@ function selfTest() {
 		[edit(`${pure}/src/main.rt`, "#![never_panics]", ""), "main.rt must declare #![never_panics]"],
 		[edit(`${pure}/src/main.rt`, "#![total]", ""), "main.rt must declare #![total]"],
 		[remove(`${pure}/src/main.rt`), "Missing rattle/metrics_pure/src/main.rt"],
-		[edit("rattle/metrics_os/src/lib.rt", "#![never_panics]", ""), "must declare #![never_panics]"],
-		[remove("rattle/metrics_os/src/lib.rt"), "Missing rattle/metrics_os/src/lib.rt", "Missing rattle/metrics_os/src/main.rt", 'links missing path "src"'],
+		[edit(`${os}/src/main.rt`, "#![never_panics]", ""), "must declare #![never_panics]"],
+		[
+			remove(`${os}/src/main.rt`),
+			"Missing rattle/metrics_os/src/lib.rt",
+			"Missing rattle/metrics_os/src/main.rt",
+			'need "main" any more',
+			'need "Open::impl-Drop" any more',
+		],
 		[remove(`${pure}/README.md`), "must have a <!-- proven --> table"],
 		[edit(`${pure}/README.md`, "<!-- /proven -->", ""), "must have a <!-- proven --> table"],
 		[edit(`${pure}/README.md`, "| Ends | [Allows](specs/Allows.antt) in [src](src) |\n", ""), "must have a <!-- proven --> table"],
 		[edit(`${pure}/README.md`, "specs/Allows.antt", "specs/Missing.antt"), 'links missing path "specs/Missing.antt"'],
 		[edit(`${pure}/mir/cases.txt`, " miri", ""), 'function "golden" needs one line ending with " miri"'],
+		[append(`${pure}/mir/cases.txt`, "extra 00 1 miri\n"), 'function "extra" isn\'t in interpreted'],
+		[edit(`${pure}/snek.toml`, "::golden", "::golden\", \"metrics_pure::cases::gone"), 'no line for the interpreted function "gone"'],
+		[remove(`${pure}/mir/cases.txt`), 'no line for the interpreted function "golden"'],
+		[editTask("test-pure", " --include-tests", ""), "must pass --include-tests"],
 		[append(`${pure}/src/lib.rt`, "use std::hash::DefaultHasher;\n"), "must use metrics_core::SeededState"],
+		[append(`${pure}/src/deep/er.rt`, "use std::hash::DefaultHasher;\n"), "deep/er.rt must use metrics_core::SeededState"],
 		[append(`${pure}/src/lib.rt`, 'const Q: u8 = b\'"\';\nuse std::hash::DefaultHasher;\nconst S: &str = "http://x";\n'), "must use metrics_core::SeededState"],
 		[append(`${pure}/src/table.rt`, "fn g(t: &mut T) { t.map.remove(&1); }\n"), 'calls "map.remove"'],
 		[append(`${pure}/src/table.rt`, "fn g(t: &T) { let _ = t.map\n    .keys(); }\n"), 'calls "map.keys"'],
 		[append(`${pure}/src/table.rt`, "fn g(t: &T) { for _ in &t.map {} }\n"), 'iterates over BTreeMap/BTreeSet "map"'],
 		[append(`${pure}/src/table.rt`, "fn g(m: &mut BTreeMap<u64, u64>) { m.retain(|_, _| true); }\n"), 'calls "m.retain"'],
 		[append(`${pure}/src/table.rt`, "fn g(m: &mut BTreeMap<u64, u64>) { BTreeMap::iter(m); }\n"), "uses BTreeMap/BTreeSet::iter"],
-		[append("rattle/metrics_open/native_ffi/disk.rs", ""), "metrics_open has ffi/native_ffi files"],
-		[remove(`${pure}/ffi/zstd.rs`), "metrics_pure has no ffi/native_ffi files"],
+		[append("rattle/metrics_open/native_ffi/disk.rs", ""), "metrics_open has foreign code"],
+		[remove(`${pure}/ffi/zstd.rs`), "metrics_pure has no foreign code"],
+		[append("rattle/metrics_open/snek.toml", "[foreign]\nstack = 1\n"), "metrics_open has foreign code"],
+		[edit(`${os}/snek.toml`, "native_ffi/seam.c", "src/seam.c"), "isn't in ffi or native_ffi"],
+		[edit(`${os}/snek.toml`, "native_ffi/seam.c", "native_ffi/../seam.c"), "isn't in ffi or native_ffi"],
+		[remove(`${os}/native_ffi/image.sh`), "names missing rattle/metrics_os/native_ffi/image.sh"],
+		[remove(`${os}/native_ffi/deps/a.c`), "names missing rattle/metrics_os/native_ffi/deps"],
 		[append("Cargo.toml", ""), "Remove the root Cargo.toml"],
 		[append("justfile", "test-pure:\n    true\n"), "Remove the justfile recipe test-pure"],
 		[append("justfile", '@test-pure mode="a":\n    true\n'), "Remove the justfile recipe test-pure"],
@@ -419,8 +655,11 @@ function selfTest() {
 		[append("justfile", "tool:\n    nix --option a 'b c' build github:a/b\n"), "must not run nix build"],
 		[append("justfile", "tool:\n    nix run nixpkgs#tool\n"), "must not run nix build"],
 		[append("justfile", "tool:\n    #!/usr/bin/env -S nix shell nixpkgs#tool\n"), "must not run nix build"],
-		...Object.entries(lists).map(([list]) => [
-			(_, lists) => lists[list].push("metrics_gone"),
+		...Object.keys(lists).filter((list) => list !== "notQueued").map((list) => [
+			(_, lists) => {
+				if (list === "osFacing") lists.osFacing.metrics_gone = {};
+				else lists[list].push("metrics_gone");
+			},
 			`metrics_gone no longer exists. Remove it from ${list}`,
 		]),
 	];
@@ -454,6 +693,7 @@ if (process.argv[2] === "--self-test") {
 			withNativeFfi: WITH_NATIVE_FFI,
 			withoutNoMoreDefault: WITHOUT_NO_MORE_DEFAULT,
 			withModuleAllowances: WITH_MODULE_ALLOWANCES,
+			notQueued: NOT_QUEUED,
 		},
 		(target) => existsSync(target),
 	);

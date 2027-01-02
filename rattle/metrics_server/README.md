@@ -133,4 +133,4 @@ A tick is all 10,000 samples of one moment, from when they are offered until the
 
 ## Checks
 
-On x86-64 Linux, `just test-crate metrics_server metrics_server --native-only` proves and builds the program, and runs the tests above against it.
+On x86-64 Linux, `just test-crate metrics_server metrics_server` proves and builds the program, and runs the tests above against it. The merge queue runs only ARM64, so it [doesn't run them yet](../../quest/m3/ci-x86-server-gate-and-guard-fixes.md).

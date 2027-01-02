@@ -1144,6 +1144,113 @@ fn long_requests_split_into_batches_that_can_be_encoded() {
     assert_eq!(refusal(&scopes(1025), format), PromError::Limit);
 }
 
+#[test]
+fn dictionary_limits_count_text_across_groups_and_symbol_aliases() {
+    // Eight keys, scope and name, then 4,086 distinct values. Prefixes,
+    // escapes and repeated values exercise both edges of a trie branch.
+    let one = Peer {
+        max_batches: 1,
+        ..TENANT
+    };
+    let mut text = String::new();
+    let mut request = Request::default();
+    let mut distinct = BTreeSet::from([SCOPE.to_owned(), "m".into()]);
+    for i in 0..511 {
+        let values: Vec<_> = (0..8)
+            .map(|j| {
+                let v = (8 * i + j).min(4085);
+                (format!("k{j}"), format!("v\\{v}"))
+            })
+            .collect();
+        let mut labels = vec![(NAME, "m")];
+        let mut pairs = vec![];
+        for (k, v) in &values {
+            distinct.extend([k.clone(), v.clone()]);
+            labels.push((k.as_str(), v.as_str()));
+            pairs.push(format!("{k}={v:?}"));
+        }
+        text.push_str(&format!("m{{{}}} 0 1\n", pairs.join(",")));
+        request.series(2, &labels, &sample(0, 1, 0));
+    }
+    assert_eq!(distinct.len(), 4096);
+    let full = one.text(text.as_bytes(), TextFormat::Prometheus).unwrap();
+    assert_eq!(full.batch_count(), 1);
+    // An alternative symbol for the same value must not force a split.
+    let alias = request.symbols.len() as u64;
+    request.symbols.push("v\\0".into());
+    let mut refs = vec![];
+    for index in [
+        request.symbol(NAME),
+        request.symbol("m"),
+        request.symbol("k0"),
+        alias,
+    ] {
+        refs.extend(fuzz::varint(index));
+    }
+    let mut series = vec![];
+    put_bytes(&mut series, 1, &refs);
+    series.extend(sample(0, 1, 0));
+    put_bytes(&mut request.series, 5, &series);
+    text.push_str("m{k0=\"v\\\\0\"} 0 1\n");
+    let full = one.text(text.as_bytes(), TextFormat::Prometheus).unwrap();
+    let remote = TENANT.prw2(&request.bytes(true)).unwrap();
+    assert_eq!(remote.batch_count(), 1);
+    assert_eq!(
+        encode_batch(&full, 0).unwrap(),
+        encode_batch(&remote, 0).unwrap()
+    );
+    text.push_str("m{k0=\"extra\"} 0 1\n");
+    request.series(2, &[(NAME, "m"), ("k0", "extra")], &sample(0, 1, 0));
+    assert!(matches!(
+        one.text(text.as_bytes(), TextFormat::Prometheus),
+        Err(PromError::Limit)
+    ));
+    let split = prometheus(&text);
+    assert_eq!(split.batch_count(), 2);
+    assert_eq!(
+        dump(&split),
+        dump(&TENANT.prw2(&request.bytes(false)).unwrap())
+    );
+    assert_eq!(
+        Batch::decode(&encode_batch(&split, 0).unwrap())
+            .unwrap()
+            .sample_count(),
+        512
+    );
+}
+
+fn dictionary_line(i: usize) -> String {
+    let labels: Vec<_> = (0..8).map(|j| format!("k{j}=\"v{i}-{j}\"")).collect();
+    format!("m{{{}}} 1\n", labels.join(","))
+}
+
+#[test]
+fn refused_allocations_while_indexing_committed_groups() {
+    // Each group contributes eight new values after the first ten common
+    // strings. The 511th line forces the first exact count, then rollover.
+    let prefix: String = (0..510).map(dictionary_line).collect();
+    let full = format!("{prefix}{}", dictionary_line(510));
+    let read = |input: &str| TENANT.text(input.as_bytes(), TextFormat::Prometheus);
+    let allocations = |input| {
+        let before = alloc::allocations();
+        let result = read(input).unwrap();
+        (result.batch_count(), alloc::allocations() - before)
+    };
+    let (first, start) = allocations(&prefix);
+    let (last, end) = allocations(&full);
+    assert_eq!((first, last), (1, 2));
+    assert!(end > start);
+    for refusal in [alloc::Refusal::Once, alloc::Refusal::Onward] {
+        for after in start..end {
+            alloc::leaks_nothing(|| {
+                let (result, refused) = alloc::refuse(after, refusal, || read(&full));
+                assert!(refused > 0);
+                assert!(matches!(result, Err(PromError::Allocation)));
+            });
+        }
+    }
+}
+
 /// The last appended group can differ from the series currently receiving
 /// points. Splitting that series at any sample must preserve all wire frames.
 #[test]
@@ -1170,7 +1277,8 @@ fn repeated_series_keep_the_same_batch_charges() {
     together.series(2, &labels("a"), &repeated);
     let request = together.bytes(true);
     let decoded = TENANT.prw2(&request).unwrap();
-    assert_eq!(decoded.batch_count(), 2);
+    // Packing is keyed by the active batch dictionary, so the interleaved a/b groups stay admitted together.
+    assert_eq!(decoded.batch_count(), 1);
     assert_eq!(
         answer(Ok(decoded)),
         answer(TENANT.prw2(&separate.bytes(false)))
@@ -1179,7 +1287,40 @@ fn repeated_series_keep_the_same_batch_charges() {
         max_batches: 1,
         ..TENANT
     };
-    assert!(matches!(one.prw2(&request), Err(PromError::Limit)));
+    assert!(one.prw2(&request).is_ok());
+
+    let compact_labels = |name| [(NAME, name)];
+    let mut exact = Request::default();
+    for name in ["a", "b"] {
+        exact.series(2, &compact_labels(name), &sample(0, 0, 0));
+    }
+    let mut exact_points = Vec::new();
+    for at in 1..=1022 {
+        exact_points.extend(sample(1f64.to_bits(), at, 0));
+    }
+    exact.series(2, &compact_labels("a"), &exact_points);
+    let exact_decoded = one.prw2(&exact.bytes(true)).unwrap();
+    assert_eq!(exact_decoded.batch_count(), 1);
+    assert_eq!(dump(&exact_decoded).len(), 1024);
+    exact.series(2, &compact_labels("a"), &sample(1f64.to_bits(), 1023, 0));
+    assert!(matches!(
+        one.prw2(&exact.bytes(true)),
+        Err(PromError::Limit)
+    ));
+
+    // Text interleaves the same two label sets and reaches the exact sample limit in one batch.
+    let mut text = String::from("a 1\nb 1\n");
+    for _ in 0..1022 {
+        text.push_str("a 1\n");
+    }
+    let exact = one.text(text.as_bytes(), TextFormat::Prometheus).unwrap();
+    assert_eq!(exact.batch_count(), 1);
+    assert_eq!(dump(&exact).len(), 1024);
+    text.push_str("a 1\n");
+    assert!(matches!(
+        one.text(text.as_bytes(), TextFormat::Prometheus),
+        Err(PromError::Limit)
+    ));
 }
 
 fn excessive_indexes() -> [Vec<u8>; 3] {
@@ -1653,6 +1794,12 @@ fn typed_series_syntax_precedes_refusals() {
 fn records_answers_for_wasm32() {
     let mut parity = fuzz::Parity::new();
     generated_requests(&mut parity);
+    let full: String = (0..511).map(dictionary_line).collect();
+    parity.add(
+        "prometheus",
+        full.as_bytes(),
+        &ask("prometheus", full.as_bytes()),
+    );
     for question in QUESTIONS {
         for input in golden(question) {
             // The short one is cut at every byte, and the captures at some.

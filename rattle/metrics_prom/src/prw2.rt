@@ -142,11 +142,12 @@ pub fn decode_prw2(data: &[u8], context: &Context<'_>) -> Result<Decoded, PromEr
     let mut last = None;
     // Symbols can even follow the series. Never scan the leading dictionary twice.
     let Some((first, at)) = series_at else { return Ok(collector.finish()); };
-    read_series(first.bytes()?, &symbols, &mut collector, &mut last)?;
+    let mut series = Series::new();
+    read_series(first.bytes()?, &symbols, &mut series, &mut collector, &mut last)?;
     let mut fields = Cursor { data, at };
     for _ in 0..data.len() {
         let Some(field) = fields.field()? else { break; };
-        if field.number == 5 { read_series(field.value.bytes()?, &symbols, &mut collector, &mut last)?; }
+        if field.number == 5 { read_series(field.value.bytes()?, &symbols, &mut series, &mut collector, &mut last)?; }
     }
     Ok(collector.finish())
 }
@@ -156,8 +157,8 @@ fn symbol<'a>(symbols: &[&'a str], index: u64) -> Result<&'a str, PromError> {
     Ok(*symbols.get(index).ok_or(PromError::Invalid)?)
 }
 
-fn read_series(data: &[u8], symbols: &[&str], collector: &mut Collector<'_>, last: &mut Option<Scope>) -> Result<(), PromError> {
-    let mut series = Series::new();
+fn read_series<'a>(data: &[u8], symbols: &[&'a str], series: &mut Series<'a>, collector: &mut Collector<'_>, last: &mut Option<Scope>) -> Result<(), PromError> {
+    series.reset();
     let mut key: Option<&str> = None;
     let mut metric = MetricType::Unknown;
     let mut first = None;
@@ -192,13 +193,13 @@ fn read_series(data: &[u8], symbols: &[&str], collector: &mut Collector<'_>, las
     }
     if key.is_some() { return Err(PromError::Invalid); }
     // Even a series of which nothing is stored has to be one that the peer may write.
-    let scope = collector.authorize(&series, last)?;
+    let scope = collector.authorize(series, last)?;
 
-    let metric = metric.of_series(&series);
+    let metric = metric.of_series(series);
     // Labels are only made for what is stored, since a sample may take far fewer bytes than they do.
     let prepared = series.prepare()?;
 
-    let mut cost = None;
+    let mut group = None;
     let mut floats = false;
     let mut histograms = false;
     // Metadata normally follows the sample. Retain the first sample inline so a
@@ -243,7 +244,7 @@ fn read_series(data: &[u8], symbols: &[&str], collector: &mut Collector<'_>, las
         match reading {
             Ok((kind, value)) => {
                 if histograms { collector.histogram(); }
-                collector.push(scope, series.name()?, series.labels()?, kind, times, value, &mut cost)?;
+                collector.push_series(scope, series, kind, times, value, &mut group)?;
             }
             Err(reason) => collector.drop_sample(scope, reason)?,
         }

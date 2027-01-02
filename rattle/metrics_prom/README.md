@@ -65,6 +65,10 @@ Malformed text or protobuf, a repeated label, a series without a name, or a malf
 
 A request over any of these is refused with `Limit`. Symbols, spans and deltas take at most a constant number of bytes for each byte of the request. References let a few bytes stand for a long text, so the text that they stand for is limited as well, and the decoder sorts borrowed labels once per series. Only stored samples receive owned labels. A Remote Write series shares its parsed scope and label costs across points. The parser still checks each metric name against the grant and role, including on a reused scope.
 
+## Batch admission
+
+Repeated series points reuse their existing group metadata. Prometheus batches also track distinct dictionary strings across every group until rollover, so interleaved series can remain in one batch when their combined dictionary and decoded-byte costs fit. Batch IDs stay consecutive, while `max_batches` admission can accept a request that previously needed a second batch or refuse at the exact point where the active batch cannot fit. Every new batch still checks all wire limits before changing the output.
+
 ## Proven vs. tested
 
 <!-- proven -->

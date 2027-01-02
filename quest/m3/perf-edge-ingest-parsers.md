@@ -1,33 +1,35 @@
-# [S] Share series labels and finish edge ingest batch packing
+# [S] Raise distinct-series Prometheus ingest throughput
 
 ## Goal
 
-Reach 200–400 MB/s per x86-64 core for PRW 2.0, Prometheus/OpenMetrics text and OTLP ingest. Preserve validation, grant checks, wire invariants, heap bounds, request budgets and refusal precedence. HTTP routing belongs to the ingest adapters.
-
-[PR #154](https://github.com/moq-dev/metrics/pull/154) shortened the scans, borrowed unescaped text and removed padded JSON lengths. It kept the original batch boundaries and refusals. On a shared Ryzen 9 9950X, the eight decode-through-drop cases together took 14.1% less time at the paired median (7.0–30.0% less across 26 alternating pairs). No median hit the target.
-
-| just bench-ingest workload | Original MB/s, median [range] | After #154 MB/s, median [range] |
-|---|---:|---:|
-| PRW2 | 48.3 [26.5–59.4] | 51.8 [26.0–70.8] |
-| Prometheus | 88.3 [39.6–105.9] | 110.4 [66.5–140.2] |
-| OpenMetrics | 81.2 [37.4–97.4] | 92.0 [62.3–111.5] |
-| OTLP protobuf | 74.1 [42.0–88.3] | 82.3 [56.9–103.1] |
-| OTLP JSON | 143.5 [86.5–173.8] | 174.1 [107.1–215.1] |
-| Exponential, valid bounds | 112.6 [66.5–146.0] | 138.4 [79.7–183.3] |
-| Exponential, half invalid bounds | 105.2 [50.8–123.1] | 138.6 [96.1–169.9] |
-| Explicit histogram | 24.8 [16.9–30.5] | 26.3 [15.8–30.5] |
+Reach 200–400 MB/s per x86-64 core on the `prw2-distinct` and `prometheus-distinct` workloads in `just bench-ingest`. Both have 1,024 series and one point per series. Preserve grant checks, refusal order, exact dictionary admission, heap and request budgets, allocation safety and wasm32 parity.
 
 ## Plan
 
 Decided 2027-01-02 (`Maintainer:`, `/quest-plan` full hot-path physics suite): keep optimizing the parsers and batch builder on a single core instead of adding ingest worker threads, pack batches by their active dictionary, and share labels across points.
 
-Proposed in [PR #154](https://github.com/moq-dev/metrics/pull/154) from its measurements, as the way to get there (`Orchestrator:` chose to land the packing change by itself):
+Optimize group lookup and construction on one core. On an AMD Ryzen 9 9950X, gated `perf record` attributed 14–15% of samples to byte comparison, another 7–8% to comparing series keys, and 7–8% to wire group insertion. Profile comparisons of common key prefixes and the remaining eight allocations per new series. Keep full key comparisons and stable first-use order under hostile input.
 
-- Use [#183](https://github.com/moq-dev/metrics/pull/183)'s `Batch::push_series` and `push_point` for repeated keys. Discard the group index at each batch boundary. Prepare labels once per PRW2 TimeSeries and move them only when creating a group.
-- Merge resource and instrumentation labels once per OTLP scope. Preserve point conflicts, resource prefixes, omissions and budget charges. Share the base across up to 163 expanded explicit histogram samples. Measure allocations on repeated series and large label sets. Profile remaining sibling scans when protobuf descriptors come last.
-- Revisit the conservative OTLP rollover estimate in `metrics_otlp/src/export.rt` for ordinary points and explicit expansions together. It still budgets 128 + 160 bytes to preserve existing batch boundaries. The wire now charges 132 per group plus 8–136 per point. Verify admission one byte either side of a full batch, including a 163-sample expansion.
-- Track distinct active dictionary strings in `metrics_prom/src/collect.rt` across every group, resetting on rollover. Isolate the observable packing change from the other optimizations. Today `repeated_series_keep_the_same_batch_charges` shows that interleaved a, b, then 430 a samples split into two batches and fail with `max_batches = 1`. Update that example to expect one batch and document the change to batch IDs and admission. Cover both PRW2 and text with interleaved series and exact limit tests.
-- Re-run the frozen benchmark in at least five alternating pairs through `quest gate`. Report medians and ranges, retaining only measured wins. Compare randomized valid, mutated and truncated requests against the prior decoders byte for byte, accounting for the isolated packing change. Keep the Rattle proofs, allocation sweeps, heap tests and wasm32 parity, publish affected MIR and run `nix develop --command just ci`.
+At the reported maximum clock of 5.76 GHz, 200 MB/s allows 28.8 cycles per byte. Gated `perf stat` over 4,096 requests counted 48.91 billion instructions for 179,703,808 PRW2 bytes and 51.83 billion for 263,987,200 text bytes. At those instruction counts the target requires 9.45 and 6.82 instructions per cycle respectively. The runs sustained 4.72 and 3.26. Reduce work per series and measure again.
+
+Compare at least five alternating pairs through `quest gate` with the same optimized translation, and report medians and ranges for all ingest workloads. Verify valid, truncated and mutated requests byte for byte against the previous decoders. Run allocation refusal sweeps, heap bounds, native and wasm32 parity, affected MIR proofs and publication, and `nix develop --command just ci`.
+
+Use these regression baselines from [#189](https://github.com/moq-dev/metrics/pull/189) on the same CPU class. Five alternating gated rounds measured decode through drop, in median MB/s [range]. All eight original workloads cleared 200 MB/s.
+
+| Workload | Main 3908f828 | #189 |
+|---|---:|---:|
+| prw2 | 90.58 [50.49–91.44] | 310.16 [203.57–318.36] |
+| prw2-distinct | 87.20 [75.38–88.29] | 92.23 [82.25–100.20] |
+| prometheus | 160.81 [158.56–163.31] | 365.66 [343.81–371.41] |
+| prometheus-distinct | 118.78 [117.34–120.11] | 127.71 [122.49–130.66] |
+| openmetrics | 136.26 [132.84–137.40] | 229.35 [223.00–237.40] |
+| protobuf | 118.62 [117.54–122.01] | 235.80 [221.66–237.71] |
+| json | 252.09 [245.40–254.09] | 382.73 [369.39–390.69] |
+| valid-bounds | 198.90 [192.60–200.85] | 411.05 [275.12–417.67] |
+| exponential | 198.78 [188.16–200.15] | 411.60 [219.49–421.69] |
+| explicit | 39.13 [37.74–39.89] | 513.70 [332.05–530.43] |
+
+Keep descriptor-last protobuf requests in the profile. With the metric name after the data, five alternating pairs measured 228.16 [178.01–240.57] MB/s on gauges and 503.54 [286.07–532.16] on explicit histograms. The field cursor took 10.02% and 7.61% of sampled cycles respectively, including sibling scans.
 
 ## Related
 
@@ -37,4 +39,4 @@ Proposed in [PR #154](https://github.com/moq-dev/metrics/pull/154) from its meas
 
 ## Hosts
 
-- linux - Rattle proving, MIR regeneration and benchmarks
+- linux - Rattle proving, MIR regeneration and gated profiling

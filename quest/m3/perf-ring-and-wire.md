@@ -60,7 +60,7 @@ The wire cases build gauges with two labels per group. `shuffled` uses 1,024 dis
 | decode-repeated | 15.10 [14.31–19.53] | 14.40 [13.53–38.90] |
 | build-by-index | — | 13.68 [13.22–32.96] |
 
-`just bench-ingest` includes parsing, authorization, batch building and drop. The two exponential histogram medians were lower with overlapping ranges. Exporting the existing extrema check lets OTLP reuse the same proven rule. The [edge quest](/quest/m3/perf-edge-ingest-parsers.md) still needs to use the group index and reduce per-point label work.
+`just bench-ingest` includes parsing, authorization, batch building and drop. The two exponential histogram medians were lower with overlapping ranges. Exporting the existing extrema check lets OTLP reuse the same proven rule. The edge parsers now reuse group indexes for repeated series while preserving the existing validation and budget checks.
 
 | Fifteen pairs | Before MB/s | After MB/s |
 |---|---:|---:|

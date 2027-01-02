@@ -42,9 +42,11 @@ fn decode_samples(text: &str, format: TextFormat, context: &Context<'_>) -> Resu
     let mut created = read_created(text, format, &mut collector, false)?;
     created.sort_unstable_by(|a, b| a.order(b));
     let mut lines = Lines { rest: text, family: None, ended: false };
+    let mut group = None;
+    let mut series = Series::new();
     for _ in 0..text.len() {
         let Some(line) = lines.next_sample(format)? else { break; };
-        read_sample(line, format, lines.family.as_ref(), &created, &mut collector, &mut last)?;
+        read_sample(line, &mut series, format, lines.family.as_ref(), &created, &mut collector, &mut last, &mut group)?;
     }
     if format == TextFormat::OpenMetrics && !lines.ended { return Err(PromError::Truncated); }
     Ok(collector.finish())
@@ -215,8 +217,8 @@ impl<'a> Line<'a> {
     }
 
     /// A name, labels in braces, or both. A name that needs quotes is in the braces.
-    fn series(&mut self, format: TextFormat) -> Result<Series<'a>, PromError> {
-        let mut series = Series::new();
+    fn series(&mut self, format: TextFormat, series: &mut Series<'a>) -> Result<(), PromError> {
+        series.reset();
         if self.peek() != Some(b'{') {
             series.set_name(Text::Raw(self.name(true)?))?;
             if self.peek() != Some(b'{') && !matches!(self.peek(), Some(byte) if is_blank(byte)) {
@@ -224,16 +226,16 @@ impl<'a> Line<'a> {
             }
         }
         self.skip_blanks();
-        if !self.eat(b'{') { return Ok(series); }
+        if !self.eat(b'{') { return Ok(()); }
         for _ in 0..self.text.len() {
             self.skip_blanks();
             if self.eat(b'}') {
                 if format == TextFormat::OpenMetrics && self.peek().is_some() && !matches!(self.peek(), Some(byte) if is_blank(byte)) {
                     return Err(PromError::Invalid);
                 }
-                return Ok(series);
+                return Ok(());
             }
-            self.label(&mut series)?;
+            self.label(series)?;
             self.skip_blanks();
             if !self.eat(b',') && self.peek() != Some(b'}') { return Err(PromError::Invalid); }
         }
@@ -311,6 +313,12 @@ impl Created {
         match self.family.as_str().cmp(family) { Ordering::Equal => {}, order => return order }
         compare_labels(self.labels.pairs(), labels.pairs(), without)
     }
+
+    fn compare_series(&self, scope: &Scope, family: &str, series: &Series<'_>, without: &str) -> Result<Ordering, PromError> {
+        match self.scope.as_str().cmp(scope.as_str()) { Ordering::Equal => {}, order => return Ok(order) }
+        match self.family.as_str().cmp(family) { Ordering::Equal => {}, order => return Ok(order) }
+        Ok(series.compare_labels(&self.labels, without))
+    }
 }
 
 fn compare_labels(ours: &[Label], theirs: &[Label], without: &str) -> Ordering {
@@ -345,7 +353,8 @@ fn read_created(text: &str, format: TextFormat, collector: &mut Collector<'_>, c
                 if !rest.starts_with("_created") { continue; }
             }
         }
-        let mut series = line.series(format)?;
+        let mut series = Series::new();
+        line.series(format, &mut series)?;
         if !family.is_created(series.name()?) { continue; }
         let mut scope = None;
         collector.authorize(&series, &mut scope)?;
@@ -404,13 +413,14 @@ fn read_time(line: &mut Line<'_>, format: TextFormat) -> Result<Time, PromError>
     Ok(time)
 }
 
-fn read_sample(mut line: Line<'_>, format: TextFormat, family: Option<&Family<'_>>, created: &[Created], collector: &mut Collector<'_>, last: &mut Option<Scope>) -> Result<(), PromError> {
-    let mut series = line.series(format)?;
+fn read_sample<'a>(mut line: Line<'a>, series: &mut Series<'a>, format: TextFormat, family: Option<&Family<'_>>, created: &[Created], collector: &mut Collector<'_>, last: &mut Option<Scope>,
+    group: &mut Option<crate::collect::Group>) -> Result<(), PromError> {
+    line.series(format, series)?;
     let name = series.name()?;
     // The first pass has read it.
     if let Some(family) = family { if family.is_created(name) { return Ok(()); } }
     // Even a sample that isn't stored has to be one that the peer may write.
-    let scope = collector.authorize(&series, last)?;
+    let scope = collector.authorize(series, last)?;
     line.skip_blanks();
     let value = number(line.token())?;
     let at_ms = match read_time(&mut line, format)? {
@@ -420,35 +430,34 @@ fn read_sample(mut line: Line<'_>, format: TextFormat, family: Option<&Family<'_
     };
     if !series.prepare()? { return collector.drop_sample(scope, Reason::Labels); };
     let name = series.name()?;
-    let metric = match family { Some(family) => family.metric_of(name), None => MetricType::Unknown }.of_series(&series);
+    let metric = match family { Some(family) => family.metric_of(name), None => MetricType::Unknown }.of_series(series);
     let (kind, value) = match metric.float(name, value) {
         Ok(stored) => stored,
         Err(reason) => return collector.drop_sample(scope, reason),
     };
-    let labels = series.labels()?;
     let start_ms = match family {
-        Some(family) if kind == SeriesKind::CumulativeCounterFloat => {
+        Some(family) if kind == SeriesKind::CumulativeCounterFloat && !created.is_empty() => {
             let without = if metric == MetricType::Histogram { "le" } else { "" };
-            find_start(created, scope, family.name.as_str(), &labels, without, at_ms, collector)
+            find_start_series(created, scope, family.name.as_str(), series, without, at_ms, collector)
         }
         _ => None,
     };
-    collector.push(scope, name, labels, kind, Times { at_ms, start_ms }, value, &mut None)
+    collector.push_line(scope, series, kind, Times { at_ms, start_ms }, value, group)
 }
 
 /// The last start that isn't after the sample. A text with history may have one from before and after each restart.
-fn find_start(created: &[Created], scope: &Scope, family: &str, labels: &Labels, without: &str, at_ms: u64, collector: &mut Collector<'_>) -> Option<u64> {
-    let after = created.partition_point(|entry| match entry.compare(scope, family, labels, without) {
-        Ordering::Less => true,
-        Ordering::Equal => entry.start_ms <= at_ms,
-        Ordering::Greater => false,
+fn find_start_series(created: &[Created], scope: &Scope, family: &str, series: &Series<'_>, without: &str, at_ms: u64, collector: &mut Collector<'_>) -> Option<u64> {
+    let after = created.partition_point(|entry| match entry.compare_series(scope, family, series, without) {
+        Ok(Ordering::Less) => true,
+        Ok(Ordering::Equal) => entry.start_ms <= at_ms,
+        Ok(Ordering::Greater) => false,
+        Err(_) => false,
     });
     if let Some(entry) = created.get(after.saturating_sub(1)) {
-        if after > 0 && entry.compare(scope, family, labels, without) == Ordering::Equal { return Some(entry.start_ms); }
+        if after > 0 && entry.compare_series(scope, family, series, without) == Ok(Ordering::Equal) { return Some(entry.start_ms); }
     }
-    // All that there are come later, so none of them is of this sample.
     if let Some(entry) = created.get(after) {
-        if entry.compare(scope, family, labels, without) == Ordering::Equal { collector.discard_start(); }
+        if entry.compare_series(scope, family, series, without) == Ok(Ordering::Equal) { collector.discard_start(); }
     }
     None
 }

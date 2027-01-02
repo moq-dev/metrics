@@ -157,6 +157,9 @@ pub(crate) struct RingPart {
     pub(crate) bytes: u64,
 }
 
+/// A time, an optional start, a value and a count of resets, as a chunk holds them in columns.
+const RING_POINT_BYTES: u64 = 8 + 16 + 8 + 8;
+
 /// The contents of a block while they are collected.
 #[derive(Drop)]
 struct Parts<'a> { filter: Option<(Ask<'a>, TimeRange)>, series: Vec<Series>, events: Vec<Event>, marks: Vec<(Option<Scope>, DataQuality)>, times: Times, bytes: u64 }
@@ -370,6 +373,7 @@ impl<'a> Sealing<'a> {
             }
         }
         let kind = block_kind(series.kind);
+        let mut buckets = 0u64;
         let chunk = if ordered {
             if point_count == 0 && end_count == 0 { None }
             else {
@@ -438,7 +442,10 @@ impl<'a> Sealing<'a> {
                     PointValue::Gauge(GaugeValue::Integer(value)) => RawSample::Signed(value, 0),
                     PointValue::Gauge(GaugeValue::Float(value)) => RawSample::Real(value, 0),
                     PointValue::Histogram => match series.histograms.get(at) {
-                        Some(Some(value)) => RawSample::Histogram(metrics_ring::adapter::copy(value).map_err(of_sketch)?),
+                        Some(Some(value)) => {
+                            buckets = buckets.saturating_add(std::mem::size_of::<metrics_sketch::ExpHistogram>() as u64).saturating_add(metrics_ring::adapter::heap_bytes(value));
+                            RawSample::Histogram(metrics_ring::adapter::copy(value).map_err(of_sketch)?)
+                        }
                         _ => { is_exact = false; continue; }
                     },
                 };
@@ -467,14 +474,14 @@ impl<'a> Sealing<'a> {
         let label_count = self.ring.series_label_count(key).unwrap_or(0);
         let mut labels = Vec::new();
         labels.try_reserve_exact(label_count as usize).map_err(|_| StoreError::Allocation)?;
-        let mut bytes = 64u64
-            .saturating_add((chunk.timestamps().len() as u64).saturating_mul(24))
+        let mut bytes = buckets.saturating_add(std::mem::size_of::<Series>() as u64)
+            .saturating_add((chunk.timestamps().len() as u64).saturating_mul(RING_POINT_BYTES))
             .saturating_add((chunk.ends().len() as u64).saturating_mul(8));
         for at in 0..label_count {
             let is_folded = self.ring.series_label_folded(key, at).unwrap_or(false);
             let name = copy_text(self.ring.series_label_key(key, at).ok_or(StoreError::Corrupt)?)?;
             let value = copy_text(self.ring.series_label_value(key, at).unwrap_or(""))?;
-            bytes = bytes.saturating_add(48).saturating_add(name.len() as u64).saturating_add(value.len() as u64);
+            bytes = bytes.saturating_add(std::mem::size_of::<Label>() as u64).saturating_add(name.len() as u64).saturating_add(value.len() as u64);
             labels.try_push(Label { key: name, value, is_folded }).map_err(|_| StoreError::Allocation)?;
         }
         let metric = copy_text(self.ring.series_name(key).ok_or(StoreError::Corrupt)?)?;
@@ -492,9 +499,9 @@ impl<'a> Sealing<'a> {
         }
         let (Some(emitter), Some(run)) = (self.ring.event_emitter_id(key), self.ring.event_run_id(key)) else { return Ok(()); };
         let mut labels = Vec::new();
-        let mut bytes = 128u64.saturating_add(event.scope().as_str().len() as u64).saturating_add(event.kind().len() as u64);
+        let mut bytes = (std::mem::size_of::<Event>() as u64).saturating_add(event.scope().as_str().len() as u64).saturating_add(event.kind().len() as u64);
         for label in event.labels().pairs() {
-            bytes = bytes.saturating_add(48).saturating_add(label.key().len() as u64).saturating_add(label.value().len() as u64);
+            bytes = bytes.saturating_add(std::mem::size_of::<Label>() as u64).saturating_add(label.key().len() as u64).saturating_add(label.value().len() as u64);
             labels.try_push(Label { key: copy_text(label.key())?, value: copy_text(label.value())?, is_folded: false }).map_err(|_| StoreError::Allocation)?;
         }
         let mut fields = Vec::new();

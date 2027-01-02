@@ -53,7 +53,8 @@ fn an_inferred_start_cannot_prove_an_overlapping_restart() {
             assert_eq!(stored.total("r"), 1_000_003, "{checkpoint:?} {next}");
             assert!(late(&stored, "a"), "{checkpoint:?} {next}");
             assert_eq!(stored.of("r").map(|c| c.resets).sum::<u64>(), 0);
-            assert_eq!(stored.all_imports().len(), if next == NOW { 2 } else { 3 });
+            // The warning has the batch as its source even for live input.
+            assert_eq!(stored.all_imports().len(), 3);
         }
     }
 }
@@ -100,6 +101,9 @@ fn restoring_a_second_stream_cannot_evict_the_baseline_being_imported() {
             // The imported total also has to reach the next live write.
             let after = Frame::new(1, 7).total(NOW + 1, "a", "r", 18, Some(at + 39));
             commit(&mut d, NOW, &system(1), &after.encode());
+            // A restart cannot make a snapshot before b's end count again.
+            let inside = Frame::new(1, 8).total(at + 45, "a", "b", 20, Some(at + 30));
+            commit(&mut d, NOW, &system(1), &inside.encode());
             d.flush(NOW).unwrap();
             let stored = world.stored();
             let mut counts: Vec<_> = stored
@@ -109,6 +113,8 @@ fn restoring_a_second_stream_cannot_evict_the_baseline_being_imported() {
             counts.sort_unstable();
             assert_eq!(counts, [3, 3, 12], "{checkpoint:?}");
             assert_eq!(stored.total("r"), 18, "{checkpoint:?}");
+            assert_eq!(stored.total("b"), 12, "{checkpoint:?}");
+            assert!(late(&stored, "a"));
             assert_eq!(
                 stored
                     .of("b")
@@ -196,6 +202,29 @@ fn a_late_end_only_breaks_spans_it_intersects() {
         assert!(!late(&stored, "a"));
         assert!(late(&stored, "b"));
     }
+}
+
+#[test]
+fn an_ended_sibling_cannot_hide_a_late_untyped_end() {
+    let world = World::default();
+    let mut d = world.open(small(LOGGED), NOW).unwrap();
+    let first = Frame::new(1, 1)
+        .total(NOW, "a", "r", 10, None)
+        .total(NOW + 20, "a", "r", 1000, None)
+        .gauge(NOW, "a", "r", 5);
+    for frame in [
+        first,
+        end(2, NOW + 1, "r", wire::SeriesKind::GaugeInt),
+        end(3, NOW + 5, "r", wire::SeriesKind::UntypedEndOfSeries),
+        Frame::new(1, 4).total(LONG_AGO, "a", "r", 7, Some(LONG_AGO)),
+        Frame::new(1, 5).total(NOW + 30, "a", "r", 4, Some(LONG_AGO)),
+    ] {
+        commit(&mut d, NOW, &system(1), &frame.encode());
+    }
+    d.flush(NOW).unwrap();
+    let stored = world.stored();
+    assert_eq!(stored.total("r"), 1004);
+    assert!(late(&stored, "a"));
 }
 
 #[test]

@@ -498,6 +498,17 @@ impl Engine {
         Ok(frame)
     }
 
+    /// A committed counter increase in this scope may be incomplete.
+    /// Like a failed delta, a failed mark requires a rebuild before delivery.
+    pub fn warn_counter(&mut self, scope: &str) {
+        for place in &mut self.views {
+            let Some(view) = place else { continue; };
+            let Kind::Tail(tail) = &mut view.kind else { continue; };
+            if !matches!(view.plan.kind(), QueryKind::Metrics { .. }) || !view.plan.scope().matches(scope, false) { continue; }
+            if own(scope).and_then(|name| tail.mark(&view.plan, name, DataQuality::LATE_OR_LAGGED)).is_err() { view.is_broken = true; }
+        }
+    }
+
     /// Groups, and series or events, that a view keeps. For a tail, its series and all that waits for a frame.
     pub fn view_sizes(&self, id: ViewId) -> Option<ViewSizes> {
         let (groups, members) = match &self.view(id)?.kind { Kind::Metrics(view) => view.sizes(), Kind::Events(view) => view.sizes(), Kind::Tail(view) => view.sizes() };

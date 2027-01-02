@@ -391,6 +391,7 @@ impl Engine {
     fn publish(&mut self, append: Append) -> Result<(), StoreError> {
         self.now_ms = append.now_ms;
         self.taken = append.taken;
+        self.readers.warn_live(&append.staged);
         self.refused.append(append.refused)?;
         self.staged.append(append.staged)?;
         if let Some(emitter) = append.emitter {
@@ -473,10 +474,10 @@ impl Engine {
             let item = self.window.samples().get(at).ok_or(StoreError::Invalid)?;
             let group = import.batch.groups().get(item.group).ok_or(StoreError::Invalid)?;
             let ts = group.points().get(item.point).ok_or(StoreError::Invalid)?.timestamp_ms();
-            staged.lagged(group.scope().as_str(), ts)?;
+            staged.lagged(import, group.scope().as_str(), ts)?;
         }
         let late = prior_late == u32::MAX || prior_late != summary.dropped_late;
-        self.cover(import, samples, stats.resets.saturating_add(stats.ended), late, staged)
+        self.cover(import, samples, stats.resets, late, staged)
     }
 
     fn find(&self, import: Import<'_>, group: &SeriesGroup, kind: StreamKind) -> Option<SeriesKey> {
@@ -546,7 +547,7 @@ impl Engine {
         // One bit per kind: a late untyped end can intersect only some of them.
         let mut reset = [0u8; MAX_BATCH_ITEMS as usize];
         let stats = self.window.get().stats();
-        if breaks == u64::MAX || breaks != stats.resets.saturating_add(stats.ended) || late {
+        if breaks == u64::MAX || breaks != stats.resets || self.window.handled_end() || late {
             for item in self.window.samples().get(first_sample..).ok_or(StoreError::Invalid)? {
                 if matches!(&item.outcome, Outcome::Dropped(Dropped::Late) | Outcome::Ended(_)) {
                     let group = import.batch.groups().get(item.group).ok_or(StoreError::Invalid)?;
@@ -555,7 +556,7 @@ impl Engine {
                         let mask = self.interior_end(import, group, point.timestamp_ms())?;
                         if mask != 0 {
                             *reset.get_mut(item.group).ok_or(StoreError::Invalid)? |= mask;
-                            staged.lagged(group.scope().as_str(), point.timestamp_ms())?;
+                            staged.lagged(import, group.scope().as_str(), point.timestamp_ms())?;
                         }
                     }
                     continue;

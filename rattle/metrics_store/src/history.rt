@@ -118,6 +118,7 @@ struct Work<'a> {
     /// A live baseline no longer in coverage. Keep it here until every
     /// stream has taken its anchors, since reinserting it can evict a peer.
     resumed: Option<Span>,
+    has_snapshots: bool,
     ends: Vec<u64>,
 }
 
@@ -131,7 +132,7 @@ fn prepare_work<'a>(ring: &HotRing, coverage: &Coverage, works: &mut Table<Work<
         }
     }
     let counted = known.or(resumed.as_ref()).map(|span| (span.first.ts_ms, span.last.ts_ms));
-    works.insert(stream.id, Work { stream, counted, resumed, ends: Vec::new() })
+    works.insert(stream.id, Work { stream, counted, resumed, has_snapshots: false, ends: Vec::new() })
 }
 
 /// Stages all history of a batch, and moves on what is counted.
@@ -171,48 +172,51 @@ pub(crate) fn stage(window: &mut Window, coverage: &mut Coverage, previous: &Sta
             }
         }
     }
-    let added = stage_increases(coverage, staged, batch, &mut works, incoming)?;
+    let added = stage_increases(window, coverage, staged, batch, &mut works, incoming)?;
     summary.stored = summary.stored.saturating_add(added);
     // A covered, conflicting or forgotten snapshot made no new contribution.
     summary.dropped_late = summary.dropped_late.saturating_add(snapshots.checked_sub(added).ok_or(StoreError::Invalid)?);
-    // Even a frame containing only ends can break an already counted
-    // span. The first end after the last total closes it until it reopens.
-    for (id, work) in works.items() {
-        if work.ends.is_empty() { continue; }
-        let Some(span) = coverage.get(*id).or(work.resumed.as_ref()) else {
-            for &ts in &work.ends { staged.end(&work.stream, batch, ts)?; }
-            continue;
-        };
-        let mut interior = false;
-        let mut closing = None;
-        for &ts in &work.ends {
-            if ts < span.last.ts_ms {
-                staged.end(&work.stream, batch, ts)?;
-                if ts >= span.first.ts_ms { interior = true; }
-            } else if !span.last.ended {
-                closing = Some(ts.min(closing.unwrap_or(ts)));
-            }
-        }
-        if closing.is_none() && (!interior || span.has_reset) { continue; }
-        let mut last = span.last.copy()?;
-        if let Some(ts) = closing {
-            staged.end(&work.stream, batch, ts)?;
-            last.ts_ms = ts;
-            last.ended = true;
-            // Closing a ring-only baseline adds no total. Keep it in its
-            // existing slot instead of displacing a newly counted total.
-            if coverage.get(*id).is_none() {
-                let stream = &work.stream;
-                match window.seed(stream.scope, stream.name, stream.labels, last.start_ms, ts, last.value.as_point(), true, last.start_confirmed) {
-                    Ok(_) => continue,
-                    Err(RingError::AllocationFailed) => return Err(StoreError::Allocation),
-                    Err(_) => return Err(StoreError::Invalid),
-                }
-            }
-        }
-        coverage.advance(*id, last, interior)?;
-    }
     stage_events(previous, staged, import, batch, summary)
+}
+
+/// Even an end-only import can break continuity. The first end after
+/// the last total closes the span until a snapshot reopens it.
+fn close(window: &mut Window, coverage: &mut Coverage, staged: &mut Staged, batch: BlockHash, work: &Work<'_>) -> Result<(), StoreError> {
+    let id = work.stream.id;
+    if work.ends.is_empty() { return Ok(()); }
+    let Some(span) = coverage.get(id).or(work.resumed.as_ref()) else {
+        for &ts in &work.ends { staged.end(&work.stream, batch, ts)?; }
+        return Ok(());
+    };
+    let mut interior = false;
+    let mut closing = None;
+    for &ts in &work.ends {
+        if ts < span.last.ts_ms {
+            staged.end(&work.stream, batch, ts)?;
+            if ts >= span.first.ts_ms { interior = true; }
+        } else if !span.last.ended {
+            closing = Some(ts.min(closing.unwrap_or(ts)));
+        }
+    }
+    if closing.is_none() && (!interior || span.has_reset) { return Ok(()); }
+    let mut last = span.last.copy()?;
+    if let Some(ts) = closing {
+        staged.end(&work.stream, batch, ts)?;
+        last.ts_ms = ts;
+        last.ended = true;
+        // Closing an evicted stream also advances the ring. The coverage
+        // edit below either persists the end or advances the watermark.
+        if work.resumed.is_some() {
+            let stream = &work.stream;
+            match window.seed(stream.scope, stream.name, stream.labels, last.start_ms, ts, last.value.as_point(), true, last.start_confirmed) {
+                Ok(_) => (),
+                Err(RingError::AllocationFailed) => return Err(StoreError::Allocation),
+                Err(RingError::Limit) => return Err(StoreError::Limit),
+                Err(_) => return Err(StoreError::Invalid),
+            }
+        }
+    }
+    coverage.advance(id, last, interior)
 }
 
 /// Repeated markers still count as handled. For cumulative streams wait
@@ -286,8 +290,7 @@ fn anchored(series: BlockHash, anchor: &Anchor) -> Result<Snapshot, StoreError> 
     Ok(Snapshot { series, ts_ms: anchor.ts_ms, start_ms: anchor.start_ms, value: anchor.value.copy()?, is_opening: false })
 }
 
-fn stage_increases(coverage: &mut Coverage, staged: &mut Staged, batch: BlockHash, works: &mut Table<Work<'_>>, incoming: Vec<Snapshot>) -> Result<u32, StoreError> {
-    if incoming.is_empty() { return Ok(0); }
+fn stage_increases(window: &mut Window, coverage: &mut Coverage, staged: &mut Staged, batch: BlockHash, works: &mut Table<Work<'_>>, incoming: Vec<Snapshot>) -> Result<u32, StoreError> {
     let mut added = 0u32;
     let mut table = SnapshotTable::new();
     table.ingest_batch(incoming)?;
@@ -295,6 +298,7 @@ fn stage_increases(coverage: &mut Coverage, staged: &mut Staged, batch: BlockHas
     let mut all = table.into_series();
     for (id, series) in &mut all {
         let work = works.get_mut(*id).ok_or(StoreError::Invalid)?;
+        work.has_snapshots = true;
         let span = coverage.get(*id).or(work.resumed.as_ref());
         if let Some(span) = span {
             if span.last.ended { work.ends.try_push(span.last.ts_ms).map_err(|_| StoreError::Allocation)?; }
@@ -319,11 +323,19 @@ fn stage_increases(coverage: &mut Coverage, staged: &mut Staged, batch: BlockHas
             }
             earlier.map_or(true, |end| series.reopens(end, *ts))
         });
+        // The full series now includes both of the old anchors.
+        work.resumed = None;
+    }
+    // Restore end-only streams first. Any eviction now advances the
+    // durable watermark before the frame installs its new totals.
+    for (_, work) in works.items() {
+        if !work.has_snapshots { close(window, coverage, staged, batch, work)?; }
     }
     for (id, series) in all {
         let Some(work) = works.get(id) else { return Err(StoreError::Invalid); };
         if let Some(ts_ms) = series.conflict_ms.or(series.uncertain_ms) { staged.mark(work.stream.scope.as_str(), batch, ts_ms, DataQuality::LATE_OR_LAGGED)?; }
         added = added.saturating_add(stage_series(coverage, staged, batch, work, series)?);
+        close(window, coverage, staged, batch, work)?;
     }
     Ok(added)
 }

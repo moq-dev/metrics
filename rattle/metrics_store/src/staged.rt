@@ -99,7 +99,7 @@ pub(crate) struct Mark {
     pub(crate) scope: Option<Scope>,
     pub(crate) quality: DataQuality,
     // Live seals use the last time per kind. History carries its range directly.
-    folded: Option<u64>, shed: Option<u64>, late: Option<u64>,
+    folded: Option<u64>, shed: Option<u64>, pub(crate) late: Option<u64>,
 }
 
 #[derive(Drop)]
@@ -123,7 +123,7 @@ impl StagedTenant {
         mark.quality = mark.quality.union(quality);
         if quality.contains(DataQuality::OVERFLOW_FOLDED) { mark.folded = live; }
         if quality.contains(DataQuality::CARDINALITY_SHED) { mark.shed = live; }
-        if quality.contains(DataQuality::LATE_OR_LAGGED) { mark.late = live; }
+        if quality.contains(DataQuality::LATE_OR_LAGGED) && live.is_some() { mark.late = live; }
         Ok(())
     }
 
@@ -227,13 +227,14 @@ impl Staged {
         Ok(true)
     }
 
-    /// Log live uncertainty with the resolved marks. It has no historical
-    /// batch digest, and adds no row or cursor to the live stream.
-    pub(crate) fn lagged(&mut self, scope: &str, ts_ms: u64) -> Result<(), StoreError> {
+    /// A mark may be the only staged item. Attribute it to the input
+    /// batch so that readers and compaction can identify its source.
+    pub(crate) fn lagged(&mut self, import: crate::history::Import<'_>, scope: &str, ts_ms: u64) -> Result<(), StoreError> {
         self.charge(scope.len());
-        let tenant = self.tenant(scope, None)?;
+        let batch = crate::source::import_digest(import.source.emitter_id(), import.batch.run_id(), import.batch.batch_id())?;
+        let tenant = self.tenant(scope, Some(batch))?;
         tenant.times.add(ts_ms);
-        tenant.note_mark(scope, DataQuality::LATE_OR_LAGGED, None)
+        tenant.note_mark(scope, DataQuality::LATE_OR_LAGGED, Some(ts_ms))
     }
 
     /// Says that a scope misses something from about this time.

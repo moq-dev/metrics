@@ -82,7 +82,9 @@ Cumulative snapshots become increases on the way in, so blocks and compaction on
 
 A start carried forward from an earlier snapshot can identify a repeated lifetime but cannot prove a restart. If the last total has no confirmed start, a newly reported start at or before its timestamp may already have contributed to that total. For a nondecreasing total, both live and historical ingest count only the difference and mark the scope `LATE_OR_LAGGED`. A decrease still signals a reset and adds nothing under the same start. A start after the last timestamp opens a new lifetime.
 
-The writer takes the anchors for every stream in a historical frame before updating coverage. A baseline still in the ring can then return to coverage without evicting a baseline another stream in that frame still needs.
+The writer takes the anchors for every stream in a historical frame before updating coverage. It records end-only streams first, so a closure that no longer fits in coverage advances the durable watermark before the new totals are installed.
+
+Live uncertainty reaches current followers on their next frame. The stored warning uses the input batch digest even if it is the only item outside the ring. This lets a range reader or compaction identify its source after a flush or a restart.
 
 The first end closes a cumulative span even when the marker comes in its own import. Further ends count as handled but add no closing row until an accepted snapshot reopens the stream. The first snapshot without a start after an end supplies a new baseline. When the previous start is unknown, an explicit start must be later than the end to identify a new lifetime.
 

@@ -43,6 +43,7 @@ pub(crate) struct Trace {
     pub(crate) uncertain: Vec<usize>,
     pub(crate) marks: Vec<(usize, Option<crate::loss::Origin>)>,
     pub(crate) has_stored_marks: bool,
+    pub(crate) handled_end: bool,
     first: u64,
     /// Only allocated if a cumulative increase made in this write leaves
     /// the ring. Index by cursor within the write, never by absolute cursor.
@@ -50,7 +51,7 @@ pub(crate) struct Trace {
 }
 
 impl Trace {
-    pub(crate) fn direct() -> Trace { Trace { active: false, failed: false, held: 0, samples: Vec::new(), uncertain: Vec::new(), marks: Vec::new(), has_stored_marks: false, first: 0, displaced: Vec::new() } }
+    pub(crate) fn direct() -> Trace { Trace { active: false, failed: false, held: 0, samples: Vec::new(), uncertain: Vec::new(), marks: Vec::new(), has_stored_marks: false, handled_end: false, first: 0, displaced: Vec::new() } }
     pub(crate) fn begin(&mut self, first: u64) {
         self.active = true;
         self.failed = false;
@@ -66,6 +67,7 @@ impl Trace {
     pub(crate) fn sample(&mut self, ring: &HotRing, group: usize, point: usize, log: &Journal, start: usize, before: CommitSummary, after: &CommitSummary) {
         if !self.active || self.failed { return; }
         let Some(outcome) = resolve(ring, log, start, before, after, self) else { self.failed = true; return; };
+        if matches!(&outcome, Outcome::Ended(_)) { self.handled_end = true; }
         if before.folded != after.folded || before.dropped_cardinality != after.dropped_cardinality || before.dropped_bytes != after.dropped_bytes {
             if self.marks.try_push((self.samples.len(), None)).is_err() { self.failed = true; return; }
         }

@@ -3,7 +3,7 @@
 use metrics_block::{BlockHash, Event};
 use metrics_compact::RawSample;
 use metrics_core::DataQuality;
-use metrics_ring::{CommitSummary, HotRing, SeriesKey, StreamKind};
+use metrics_ring::{CommitSummary, HotRing, RingError, SeriesKey, StreamKind};
 use metrics_ring::event::EventResult;
 use metrics_ring::table::Window;
 use metrics_ring::write::{Dropped, Outcome};
@@ -135,7 +135,7 @@ fn prepare_work<'a>(ring: &HotRing, coverage: &Coverage, works: &mut Table<Work<
 }
 
 /// Stages all history of a batch, and moves on what is counted.
-pub(crate) fn stage(ring: &HotRing, coverage: &mut Coverage, previous: &Staged, staged: &mut Staged, import: Import<'_>, summary: &mut CommitSummary) -> Result<(), StoreError> {
+pub(crate) fn stage(window: &mut Window, coverage: &mut Coverage, previous: &Staged, staged: &mut Staged, import: Import<'_>, summary: &mut CommitSummary) -> Result<(), StoreError> {
     let mut snapshots = 0u32;
     let batch = import_digest(import.source.emitter_id(), import.batch.run_id(), import.batch.batch_id())?;
     let mut works: Table<Work<'_>> = Table::new();
@@ -145,7 +145,7 @@ pub(crate) fn stage(ring: &HotRing, coverage: &mut Coverage, previous: &Staged, 
         if !import.has_history(group) { continue; }
         let Some(kind) = StreamKind::from_series_kind(group.kind()) else { untyped = true; continue; };
         let stream = import.stream(group, kind)?;
-        prepare_work(ring, coverage, &mut works, stream)?;
+        prepare_work(window.get(), coverage, &mut works, stream)?;
         for at in 0..group.points().len() {
             let Some(point) = group.points().get(at) else { break; };
             if !import.is_history(point.timestamp_ms()) { continue; }
@@ -167,7 +167,7 @@ pub(crate) fn stage(ring: &HotRing, coverage: &mut Coverage, previous: &Staged, 
     if untyped {
         for group in import.batch.groups() {
             if StreamKind::from_series_kind(group.kind()).is_none() && import.has_history(group) {
-                stage_ends(ring, coverage, previous, staged, import, batch, group, &mut works, summary)?;
+                stage_ends(window.get(), coverage, previous, staged, import, batch, group, &mut works, summary)?;
             }
         }
     }
@@ -199,6 +199,16 @@ pub(crate) fn stage(ring: &HotRing, coverage: &mut Coverage, previous: &Staged, 
             staged.end(&work.stream, batch, ts)?;
             last.ts_ms = ts;
             last.ended = true;
+            // Closing a ring-only baseline adds no total. Keep it in its
+            // existing slot instead of displacing a newly counted total.
+            if coverage.get(*id).is_none() {
+                let stream = &work.stream;
+                match window.seed(stream.scope, stream.name, stream.labels, last.start_ms, ts, last.value.as_point(), true, last.start_confirmed) {
+                    Ok(_) => continue,
+                    Err(RingError::AllocationFailed) => return Err(StoreError::Allocation),
+                    Err(_) => return Err(StoreError::Invalid),
+                }
+            }
         }
         coverage.advance(*id, last, interior)?;
     }

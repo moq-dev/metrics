@@ -97,9 +97,18 @@ fn restoring_a_second_stream_cannot_evict_the_baseline_being_imported() {
                 );
             commit(&mut d, NOW, &system(1), &frame.encode());
             let mut d = recover(&world, d, config, checkpoint);
+            // The imported total also has to reach the next live write.
+            let after = Frame::new(1, 7).total(NOW + 1, "a", "r", 18, Some(at + 39));
+            commit(&mut d, NOW, &system(1), &after.encode());
             d.flush(NOW).unwrap();
             let stored = world.stored();
-            assert_eq!(stored.total("r"), 15, "{checkpoint:?}");
+            let mut counts: Vec<_> = stored
+                .of("r")
+                .flat_map(|c| c.counts.iter().copied())
+                .collect();
+            counts.sort_unstable();
+            assert_eq!(counts, [3, 3, 12], "{checkpoint:?}");
+            assert_eq!(stored.total("r"), 18, "{checkpoint:?}");
             assert_eq!(
                 stored
                     .of("b")

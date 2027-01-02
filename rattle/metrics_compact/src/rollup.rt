@@ -8,6 +8,8 @@ use metrics_sketch::{ExpHistogram, SketchError};
 use std::marker::Unconditional;
 use crate::error::{CompactError, refused};
 
+ghost { from std.Bool use cond };
+
 /// How long the buckets of a resolution are.
 pub fn width_ms(resolution: Resolution) -> u64
     ensures { 0 < result }
@@ -70,16 +72,33 @@ impl Sample for Amount {
 const LARGEST: u64 = 0x7fef_ffff_ffff_ffff;
 const SIGN: u64 = 0x8000_0000_0000_0000;
 
-/// A gauge at one instant. If it was written twice, the last writer wins.
+/// Gauge points have neither counter starts nor resets. Keep only
+/// their time, value and order in the stable time sort.
 #[derive(Copy, Clone, Drop)]
-pub(crate) struct Level<T: Copy + Drop>(pub(crate) T);
+pub(crate) struct Level<T: Copy + Drop> {
+    pub(crate) ts_ms: u64,
+    pub(crate) value: T,
+    pub(crate) written: u64,
+    /// Only needed to compare two pre-ordinal blocks while rolling up.
+    pub(crate) rank: usize,
+    /// Whether the winner is already counted, and whether any input is.
+    known: bool,
+    counted: bool,
+}
 
-impl<T: Copy + Drop> Sample for Level<T> {
-    ghost mass = { λ _. 0 };
+impl<T: Copy + Drop> Level<T> {
+    pub(crate) fn new(ts_ms: u64, value: T, written: u64, rank: usize, known: bool) -> Level<T> {
+        Level { ts_ms, value, written, rank, known, counted: known }
+    }
 
-    fn absorb(&mut self, later: Level<T>) -> Result<bool, CompactError> {
-        *self = later;
-        Ok(true)
+    pub(crate) fn absorb(&mut self, later: Level<T>) {
+        self.counted = self.counted || later.counted;
+        if (self.written, self.rank) <= (later.written, later.rank) {
+            self.value = later.value;
+            self.written = later.written;
+            self.rank = later.rank;
+            self.known = later.known;
+        }
     }
 }
 
@@ -122,7 +141,7 @@ pub fn merge_ints(a: IntRollup, b: IntRollup) -> (IntRollup, bool)
     ensures fits { result.1 ≡ true → result.0.count ≡ a.count + b.count }
 {
     let (count, fits) = add_counts(a.count, b.count);
-    let is_later = a.last_ts_ms < b.last_ts_ms || (a.last_ts_ms == b.last_ts_ms && a.last < b.last);
+    let is_later = a.last_ts_ms < b.last_ts_ms || (a.last_ts_ms == b.last_ts_ms && (a.written < b.written || (a.written == b.written && a.last < b.last)));
     (IntRollup {
         min: if b.min < a.min { b.min } else { a.min },
         max: if a.max < b.max { b.max } else { a.max },
@@ -130,6 +149,7 @@ pub fn merge_ints(a: IntRollup, b: IntRollup) -> (IntRollup, bool)
         sum: a.sum.wrapping_add(b.sum),
         count,
         last: if is_later { b.last } else { a.last },
+        written: if is_later { b.written } else { a.written },
         last_ts_ms: if is_later { b.last_ts_ms } else { a.last_ts_ms },
     }, fits)
 }
@@ -144,13 +164,14 @@ impl Sample for RealRollup {
             // Only two of one sign can pass the greatest float.
             None => (Finite::from_bits(LARGEST | (self.sum.bits() & SIGN)).ok_or(CompactError::Limit)?, false),
         };
-        let is_later = self.last_ts_ms < later.last_ts_ms || (self.last_ts_ms == later.last_ts_ms && self.last.get() < later.last.get());
+        let is_later = self.last_ts_ms < later.last_ts_ms || (self.last_ts_ms == later.last_ts_ms && (self.written < later.written || (self.written == later.written && self.last.get() < later.last.get())));
         *self = RealRollup {
             min: if later.min.get() < self.min.get() { later.min } else { self.min },
             max: if self.max.get() < later.max.get() { later.max } else { self.max },
             sum,
             count,
             last: if is_later { later.last } else { self.last },
+            written: if is_later { later.written } else { self.written },
             last_ts_ms: if is_later { later.last_ts_ms } else { self.last_ts_ms },
         };
         Ok(fits && is_finite)
@@ -164,8 +185,6 @@ pub(crate) struct Point<S: Sample> {
     /// When its increase began, if that is known.
     pub(crate) start_ms: Option<u64>,
     pub(crate) resets: u64,
-    /// Whether a rollup has this instant already.
-    pub(crate) is_known: bool,
     pub(crate) sample: S,
 }
 
@@ -178,11 +197,10 @@ impl<S: Sample> Point<S> {
         }
         ensures stays { self.new.ts_ms ≡ self.old.ts_ms }
     {
-        let Point { ts_ms: _, start_ms, resets, is_known, sample } = later;
+        let Point { ts_ms: _, start_ms, resets, sample } = later;
         let (resets, fits) = add_counts(self.resets, resets);
         self.resets = resets;
         self.start_ms = newest(self.start_ms, start_ms);
-        self.is_known = self.is_known || is_known;
         Ok(self.sample.absorb(sample)? && fits)
     }
 }
@@ -228,22 +246,23 @@ pub(crate) fn fuse<S: Sample>(points: Vec<Point<S>>, width: u64) -> Result<(Vec<
     Ok((out, exact))
 }
 
-/// Rolls up what gauges measured, one sample each. Points that a rollup has already are left out.
-pub(crate) fn lift<T: Copy + Drop, S: Sample, F: Fn(T, u64) -> S + Unconditional + Drop>(points: Vec<Point<Level<T>>>, roll: F) -> Result<Vec<Point<S>>, CompactError> {
+/// A known winner adds nothing. A correction of a known instant changes
+/// the last value but adds neither another sample nor another term to the sum.
+pub(crate) fn lift<T: Copy + Drop, S: Sample, F: Fn(T, u64, u64, bool) -> S + Unconditional + Drop>(points: Vec<Level<T>>, roll: F) -> Result<Vec<Point<S>>, CompactError> {
     let mut out = Vec::new();
     for point in points {
-        if point.is_known { continue; }
-        let sample = roll(point.sample.0, point.ts_ms);
-        let point = Point { ts_ms: point.ts_ms, start_ms: None, resets: 0, is_known: false, sample };
+        if point.known { continue; }
+        let sample = roll(point.value, point.ts_ms, point.written, point.counted);
+        let point = Point { ts_ms: point.ts_ms, start_ms: None, resets: 0, sample };
         out.try_push(point).map_err(|_| CompactError::Allocation)?;
     }
     Ok(out)
 }
 
-pub fn int_rollup(value: i64, ts_ms: u64) -> IntRollup
-    ensures { result ≡ record { min = value; max = value; sum = value; count = 1; last = value; last_ts_ms = ts_ms } }
-{ IntRollup { min: value, max: value, sum: value as i128, count: 1, last: value, last_ts_ms: ts_ms } }
+pub fn int_rollup(value: i64, ts_ms: u64, written: u64, correction: bool) -> IntRollup
+    ensures { result ≡ record { min = value; max = value; sum = cond correction (pos 0) value; count = cond correction 0 1; last = value; last_ts_ms = ts_ms; written = written } }
+{ IntRollup { min: value, max: value, sum: if correction { 0 } else { value as i128 }, count: if correction { 0 } else { 1 }, last: value, last_ts_ms: ts_ms, written } }
 
-pub fn real_rollup(value: Finite, ts_ms: u64) -> RealRollup
-    ensures { result ≡ record { min = value; max = value; sum = value; count = 1; last = value; last_ts_ms = ts_ms } }
-{ RealRollup { min: value, max: value, sum: value, count: 1, last: value, last_ts_ms: ts_ms } }
+pub fn real_rollup(value: Finite, ts_ms: u64, written: u64, correction: bool) -> RealRollup
+    ensures { result ≡ record { min = value; max = value; sum = cond correction (record { bits = 0 }) value; count = cond correction 0 1; last = value; last_ts_ms = ts_ms; written = written } }
+{ RealRollup { min: value, max: value, sum: if correction { Finite::zero() } else { value }, count: if correction { 0 } else { 1 }, last: value, last_ts_ms: ts_ms, written } }

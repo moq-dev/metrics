@@ -2,13 +2,18 @@ from RattleGenerated.Prelude use ThisTarget
 mod Columns ⦃this_target : ThisTarget⦄ where
 
 from Rattle.metrics_block.crate.needs use
+    columns-get_stamp-returns-goal,
+    columns-get_stamp-returns-in_err-get-2-goal,
+    columns-get_stamp-returns-then-not-ordered-goal,
+    columns-get_stamp-returns-in_err-get-goal,
+    columns-put_stamp-returns-goal,
     columns-impl-Column-for-IntRollups-put-returns-goal,
     columns-impl-Column-for-IntRollups-get-returns-in_err-get-goal,
     columns-impl-Column-for-IntRollups-get-returns-in_err-get-2-goal,
     columns-impl-Column-for-IntRollups-get-returns-in_err-get-3-goal,
     columns-impl-Column-for-IntRollups-get-returns-in_err-sum-goal,
     columns-impl-Column-for-IntRollups-get-returns-in_err-count-goal,
-    columns-impl-Column-for-IntRollups-get-returns-in_err-get-4-goal,
+    columns-impl-Column-for-IntRollups-get-returns-in_err-stamp-goal,
     columns-impl-Column-for-IntRollups-get-returns-then-not-is_possible-goal,
     columns-impl-Column-for-IntRollups-get-returns-goal,
     columns-impl-Column-for-RealRollups-put-returns-goal,
@@ -17,7 +22,7 @@ from Rattle.metrics_block.crate.needs use
     columns-impl-Column-for-RealRollups-get-returns-in_err-max-goal,
     columns-impl-Column-for-RealRollups-get-returns-in_err-sum-goal,
     columns-impl-Column-for-RealRollups-get-returns-in_err-count-goal,
-    columns-impl-Column-for-RealRollups-get-returns-in_err-get-goal,
+    columns-impl-Column-for-RealRollups-get-returns-in_err-stamp-goal,
     columns-impl-Column-for-RealRollups-get-returns-then-not-is_possible-goal,
     columns-impl-Column-for-RealRollups-get-returns-goal,
     columns-impl-Times-step-returns-goal,
@@ -76,7 +81,7 @@ from Rattle.metrics_block.crate.needs use
 from Rattle.metrics_block.specs.Lemmas.Formats use formats, read-bind, read-fail, writes-nothing, writes-then
 from Rattle.metrics_block.specs.Format use Format, Reads, return
 from Rattle.metrics_block.specs.Primitives use integer, varint
-from Rattle.metrics_block.specs.Columns use int_rollup_of, possible_int, possible_real, real_rollup_of
+from Rattle.metrics_block.specs.Columns use stamp, int_rollup_of, possible_int, possible_real, real_rollup_of
 from native.Bits use bit_xor_cancel_right
 from RattleGenerated.Prelude use Err, Ok, Result, Some as some, false, true
 from Rattle.metrics_block.types use error-BlockError as BlockError
@@ -312,17 +317,14 @@ columns-impl-Column-for-IntRollups-put-returns known =
     let step = known.wrapping_sub.result in
     let below = known.wrapping_sub-2.result in
     let above = known.wrapping_sub-3.result in
-    let later = known.cast_signed.result in
     let last : wrapped 64 (state.last +ℤ step) ≡ it.last = grind only (known.wrapping_sub.ensures.value, back it.last state.last (grind only known.ranges) (grind only known.ranges)) in
     let low : wrapped 64 (it.last +ℤ below) ≡ it.min = grind only (known.wrapping_sub-2.ensures.value, back it.min it.last (grind only known.ranges) (grind only known.ranges)) in
     let high : wrapped 64 (it.last +ℤ above) ≡ it.max = grind only (known.wrapping_sub-3.ensures.value, back it.max it.last (grind only known.ranges) (grind only known.ranges)) in
-    let when : (state.ts + unsigned 64 later) % 2 ^ 64 ≡ it.last_ts_ms =
-      grind only (known.wrapping_sub-4.ensures.value, known.cast_signed.ensures.value, back-on it.last_ts_ms state.ts (grind only known.ranges) (grind only known.ranges)) in
     let fits : possible_int it ≡ true = grind only (known.is_possible.ensures.value, known.if-not-is_possible.is) in
     let made : int_rollup_of (record {
           min = wrapped 64 (wrapped 64 (state.last +ℤ step) +ℤ below); max = wrapped 64 (wrapped 64 (state.last +ℤ step) +ℤ above);
-          sum = it.sum; count = it.count; last = wrapped 64 (state.last +ℤ step); last_ts_ms = (state.ts + unsigned 64 later) % 2 ^ 64 })
-        ≡ return it = rw (last, low, high, when, fits) refl in
+          sum = it.sum; count = it.count; last = wrapped 64 (state.last +ℤ step); last_ts_ms = it.last_ts_ms; written = it.written })
+        ≡ return it = rw (last, low, high, fits) refl in
     record {
       value =
           writes-then _ _ step it _ _ _ (rw known.in_ok-put.is at known.put.ensures.value)
@@ -330,7 +332,7 @@ columns-impl-Column-for-IntRollups-put-returns known =
           (writes-then _ _ above it _ _ _ (rw known.in_ok-put-3.is at known.put-3.ensures.value)
           (writes-then _ _ it.sum it _ _ _ (rw known.in_ok-put-4.is at known.put-4.ensures.value)
           (writes-then _ _ it.count it _ _ _ (rw known.in_ok-put-5.is at known.put-5.ensures.value)
-          (writes-then _ _ later it _ _ _ (rw known.in_ok-put-6.is at known.put-6.ensures.value) (rw made (writes-nothing it _)))))));
+          (writes-then _ _ (it.last_ts_ms, it.written) it _ _ _ (rw known.in_ok-put_stamp.is at known.put_stamp.ensures.value) (rw made (writes-nothing it _)))))));
       next = λ _. grind;
     }
 
@@ -354,9 +356,9 @@ pub columns-impl-Column-for-IntRollups-get-returns-in_err-count {𝓁} : columns
 unfolding int_rollup
 columns-impl-Column-for-IntRollups-get-returns-in_err-count known = grind formats
 
-pub columns-impl-Column-for-IntRollups-get-returns-in_err-get-4 {𝓁} : columns-impl-Column-for-IntRollups-get-returns-in_err-get-4-goal {𝓁}
+pub columns-impl-Column-for-IntRollups-get-returns-in_err-stamp {𝓁} : columns-impl-Column-for-IntRollups-get-returns-in_err-stamp-goal {𝓁}
 unfolding int_rollup
-columns-impl-Column-for-IntRollups-get-returns-in_err-get-4 known = grind formats
+columns-impl-Column-for-IntRollups-get-returns-in_err-stamp known = grind formats
 
 pub columns-impl-Column-for-IntRollups-get-returns-then-not-is_possible {𝓁} : columns-impl-Column-for-IntRollups-get-returns-then-not-is_possible-goal {𝓁}
 unfolding int_rollup
@@ -390,9 +392,9 @@ pub columns-impl-Column-for-RealRollups-get-returns-in_err-count {𝓁} : column
 unfolding real_rollup
 columns-impl-Column-for-RealRollups-get-returns-in_err-count known = grind formats
 
-pub columns-impl-Column-for-RealRollups-get-returns-in_err-get {𝓁} : columns-impl-Column-for-RealRollups-get-returns-in_err-get-goal {𝓁}
+pub columns-impl-Column-for-RealRollups-get-returns-in_err-stamp {𝓁} : columns-impl-Column-for-RealRollups-get-returns-in_err-stamp-goal {𝓁}
 unfolding real_rollup
-columns-impl-Column-for-RealRollups-get-returns-in_err-get known = grind formats
+columns-impl-Column-for-RealRollups-get-returns-in_err-stamp known = grind formats
 
 is_read : {A : Type 0} (format : Format A) (input : List ℕ) {result : Result A BlockError} {rest : List ℕ} {a : A}
     → result ≡ Ok a → Reads format result input rest → format.read input ≡ some (a, rest)
@@ -409,11 +411,31 @@ columns-impl-Column-for-RealRollups-get-returns-then-not-is_possible known =
         ∙ read-bind _ _ _ _ _ (is_read (real (record { last = known.in_ok-last.field-0.bits })) known.borrow-get-3.new known.in_ok-max.is (rw same-2 at known.get-max.ensures.value))
         ∙ read-bind _ _ _ _ _ (is_read (real (record { last = 0 })) known.borrow-get-5.new known.in_ok-sum.is known.get-sum.ensures.value)
         ∙ read-bind _ _ _ _ _ (is_read varint known.borrow-get-7.new known.in_ok-count.is known.get-count.ensures.value)
-        ∙ read-bind _ _ _ _ _ (is_read integer known.borrow-get-9.new known.in_ok-get.is known.get.ensures.value)
-        ∙ grind only (off, known.if-not-is_possible.is, known.wrapping_add-last_ts_ms.ensures.value, known.cast_unsigned.ensures.value, read-fail)));
+        ∙ read-bind _ _ _ _ _ (is_read (stamp known.args.self.old.ts known.args.self.old.written known.args.self.old.ordered) known.borrow-get-9.new known.in_ok-stamp.is known.get_stamp-stamp.ensures.value)
+        ∙ grind only (off, known.if-not-is_possible.is, read-fail)));
       next = λ _. grind;
     }
 
 pub columns-impl-Column-for-RealRollups-get-returns {𝓁} : columns-impl-Column-for-RealRollups-get-returns-goal {𝓁}
 unfolding real_rollup
 columns-impl-Column-for-RealRollups-get-returns known = grind formats
+
+pub columns-put_stamp-returns {𝓁} : columns-put_stamp-returns-goal {𝓁}
+unfolding stamp
+columns-put_stamp-returns known = grind formats
+
+pub columns-get_stamp-returns-in_err-get {𝓁} : columns-get_stamp-returns-in_err-get-goal {𝓁}
+unfolding stamp
+columns-get_stamp-returns-in_err-get known = grind formats
+
+pub columns-get_stamp-returns-then-not-ordered {𝓁} : columns-get_stamp-returns-then-not-ordered-goal {𝓁}
+unfolding stamp
+columns-get_stamp-returns-then-not-ordered known = grind formats
+
+pub columns-get_stamp-returns-in_err-get-2 {𝓁} : columns-get_stamp-returns-in_err-get-2-goal {𝓁}
+unfolding stamp
+columns-get_stamp-returns-in_err-get-2 known = grind formats
+
+pub columns-get_stamp-returns {𝓁} : columns-get_stamp-returns-goal {𝓁}
+unfolding stamp
+columns-get_stamp-returns known = grind formats

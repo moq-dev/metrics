@@ -785,7 +785,7 @@ fn check_upgrade(mut bytes: Vec<u8>) {
 }
 
 #[test]
-fn checkpoint_versions_read_the_same_runs_and_reserve_written() {
+fn checkpoint_versions_read_the_same_runs_and_restore_written() {
     let world = World::default();
     let config = small(LOGGED);
     let mut d = world.open(config, NOW).unwrap();
@@ -801,7 +801,7 @@ fn checkpoint_versions_read_the_same_runs_and_reserve_written() {
     let bytes = world.state().files["checkpoint"].clone();
     let mut payload = bytes[8..bytes.len() - 4].to_vec();
     assert_eq!(payload[0], 3);
-    assert_eq!(&payload[25..33], &[0; 8]);
+    assert_eq!(&payload[25..33], &(NOW + 1).to_le_bytes());
     payload[25..33].fill(0xff);
     for version in [3, 2, 1] {
         if version == 2 {
@@ -822,6 +822,20 @@ fn checkpoint_versions_read_the_same_runs_and_reserve_written() {
         engine.restore(&checkpoint).unwrap();
         assert_eq!(engine.knows_batch(1, 1, 1), Known::Duplicate);
         assert_eq!(engine.stream_count(), 1);
+        if version >= 2 {
+            assert_eq!(engine.compact_before(), Err(StoreError::Limit));
+            // Before numbered blocks, both versions reserved a zero word.
+            // A restart with an earlier clock still advances past the seal.
+            let mut legacy = payload.clone();
+            legacy[25..33].fill(0);
+            let mut upgraded = Engine::new(config, 3, 4, NOW - 1).unwrap();
+            upgraded.restore(&reframe(&legacy)).unwrap();
+            assert_eq!(upgraded.knows_batch(1, 1, 1), Known::Duplicate);
+            assert_eq!(upgraded.stream_count(), 1);
+            assert_eq!(upgraded.compact_before(), Ok(NOW + 1));
+        } else {
+            assert_eq!(engine.compact_before(), Ok(NOW + 1));
+        }
     }
 }
 

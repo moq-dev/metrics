@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use crate::columns::{get_list, put_list};
 use crate::error::BlockError;
 use crate::model::{
-    BlockHash, Codec, CursorSpan, EventSpan, EventSpans, Header, Headers, OverflowClass, Page, Posting, Postings, Qualities, Resolution, ScopeQuality, Spans,
+    BlockHash, Codec, CursorSpan, EventSpan, EventSpans, Header, Headers, OverflowClass, Page, Posting, Postings, Qualities, Resolution, Tier, WriteSpan, ScopeQuality, Spans,
 };
 use crate::wire::{Reader, Wire, ascending, get_listed, put_listed, refused};
 use metrics_core::{TimeRange, valid_scope};
@@ -15,6 +15,7 @@ ghost { from Rattle.metrics_block.specs.Format use Reads, Writes };
 #[derive(Eq, PartialEq, Drop)]
 pub struct Meta {
     pub resolution: Resolution,
+    pub written: Option<WriteSpan>,
     pub codec: Codec,
     /// The time range, which has to be closed. No block has a live one.
     pub range: TimeRange,
@@ -41,7 +42,7 @@ impl Wire for Meta {
     ghost format = { specs.meta };
 
     fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> {
-        self.resolution.put(out)?;
+        Tier { resolution: self.resolution, written: self.written }.put(out)?;
         self.codec.put(out)?;
         let Some(end_ms) = self.range.end_ms() else { return refused(BlockError::Invalid); };
         self.range.start_ms().put(out)?;
@@ -52,7 +53,7 @@ impl Wire for Meta {
     }
 
     fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
-        let resolution = Resolution::get(input)?;
+        let resolution = Tier::get(input)?;
         let codec = Codec::get(input)?;
         let start_ms = u64::get(input)?;
         let end_ms = u64::get(input)?;
@@ -60,7 +61,7 @@ impl Wire for Meta {
         let cursor_spans = get_listed(Spans::new(), input)?;
         let import_batch_hashes = get_list(input)?;
         let replaces = get_list(input)?;
-        Ok(Meta { resolution, codec, range, cursor_spans, import_batch_hashes, replaces })
+        Ok(Meta { resolution: resolution.resolution, written: resolution.written, codec, range, cursor_spans, import_batch_hashes, replaces })
     }
 }
 
@@ -283,7 +284,7 @@ impl Index {
     /// Copy the validated fields and page directories without decoding the wire format again.
     pub fn copy(&self) -> Result<Index, BlockError> {
         let meta = Meta {
-            resolution: self.meta.resolution, codec: self.meta.codec, range: self.meta.range,
+            resolution: self.meta.resolution, written: self.meta.written, codec: self.meta.codec, range: self.meta.range,
             cursor_spans: copies(&self.meta.cursor_spans)?, import_batch_hashes: copies(&self.meta.import_batch_hashes)?,
             replaces: copies(&self.meta.replaces)?,
         };

@@ -76,27 +76,31 @@ positive state = changed >>= λ change.
     cond (leb 0x7ff0000000000000 (bit_xor change state.last)) fail
       (return (record { value = record { bits = bit_xor change state.last } }))
 
+unfoldable pub stamp : ℕ → ℕ → Bool → Format (ℕ × ℕ)
+stamp ts written ordered = integer >>= λ later.
+    let time = (ts + unsigned 64 later) % 2 ^ 64 in
+    cond ordered (integer >>= λ delta. return (time, (written + unsigned 64 delta) % 2 ^ 64)) (return (time, 0))
+
 abbrev pub possible_int : IntRollup → Bool
-possible_int it = both (cond (eqb it.count 0) false true)
-    (both (cond (ltb_ℤ it.last it.min) false true)
+possible_int it = both (cond (ltb_ℤ it.last it.min) false true)
       (both (cond (ltb_ℤ it.max it.last) false true)
         (both (cond (ltb_ℤ it.sum (pos it.count *ℤ it.min)) false true)
-          (cond (ltb_ℤ (pos it.count *ℤ it.max) it.sum) false true))))
+          (cond (ltb_ℤ (pos it.count *ℤ it.max) it.sum) false true)))
 
 abbrev pub int_rollup_of : IntRollup → Format IntRollup
 int_rollup_of it = cond (possible_int it) (return it) fail
 
 unfoldable pub int_rollup : IntRollups → Format IntRollup
-int_rollup state = integer >>= λ step. integer >>= λ below. integer >>= λ above. broad >>= λ sum. varint >>= λ count. integer >>= λ later.
+int_rollup state = integer >>= λ step. integer >>= λ below. integer >>= λ above. broad >>= λ sum. varint >>= λ count. stamp state.ts state.written state.ordered >>= λ at.
     int_rollup_of (record {
       min = wrapped 64 (wrapped 64 (state.last +ℤ step) +ℤ below); max = wrapped 64 (wrapped 64 (state.last +ℤ step) +ℤ above);
-      sum = sum; count = count; last = wrapped 64 (state.last +ℤ step); last_ts_ms = (state.ts + unsigned 64 later) % 2 ^ 64 })
+      sum = sum; count = count; last = wrapped 64 (state.last +ℤ step); written = at.1; last_ts_ms = at.0 })
 
 abbrev pub is_under : Finite → Finite → Bool
 is_under a b = lt (forget_nan_bits (from_bits a.bits)) (forget_nan_bits (from_bits b.bits))
 
 abbrev pub possible_real : RealRollup → Bool
-possible_real it = both (cond (eqb it.count 0) false true)
+possible_real it = both (cond (eqb it.count 0) (eqb it.sum.bits 0) true)
     (both (cond (is_under it.last it.min) false true) (cond (is_under it.max it.last) false true))
 
 abbrev pub real_rollup_of : RealRollup → Format RealRollup
@@ -104,9 +108,9 @@ real_rollup_of it = cond (possible_real it) (return it) fail
 
 unfoldable pub real_rollup : RealRollups → Format RealRollup
 real_rollup state = real (record { last = state.last }) >>= λ last. real (record { last = last.bits }) >>= λ low.
-    real (record { last = last.bits }) >>= λ high. real (record { last = 0 }) >>= λ sum. varint >>= λ count. integer >>= λ later.
+    real (record { last = last.bits }) >>= λ high. real (record { last = 0 }) >>= λ sum. varint >>= λ count. stamp state.ts state.written state.ordered >>= λ at.
     real_rollup_of (record {
-      min = low; max = high; sum = sum; count = count; last = last; last_ts_ms = (state.ts + unsigned 64 later) % 2 ^ 64 })
+      min = low; max = high; sum = sum; count = count; last = last; written = at.1; last_ts_ms = at.0 })
 
 abbrev pub inside : (low high n : ℤ) → Bool
 inside low high n = cond (ltb_ℤ n low) false (cond (ltb_ℤ high n) false true)

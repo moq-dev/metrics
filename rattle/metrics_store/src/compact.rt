@@ -87,20 +87,23 @@ impl Compactor {
         })
     }
 
-    /// Adds a stored block. All blocks of the tenant have to be here before anything is planned.
-    pub fn add(&mut self, key: &str, block: &[u8]) -> Result<(), StoreError> {
-        self.add_tail(key, block, block.len() as u64)
+    /// Add the entire tenant listing using one Engine::compact_before
+    /// snapshot taken before the first list request.
+    pub fn add(&mut self, key: &str, block: &[u8], before: u64) -> Result<(), StoreError> {
+        self.add_tail(key, block, block.len() as u64, before)
     }
 
-    pub fn add_tail(&mut self, key: &str, tail: &[u8], total: u64) -> Result<(), StoreError> {
+    pub fn add_tail(&mut self, key: &str, tail: &[u8], total: u64, before: u64) -> Result<(), StoreError> {
         let directory = Directory::open(key, tail, total)?;
+        if directory.index.meta().written.map_or(false, |span| span.last >= before) { return Ok(()); }
         self.listed.try_push(Listed { key: copy_text(key)?, directory }).map_err(|_| StoreError::Allocation)
     }
 
-    pub fn add_cached(&mut self, key: &str, cache: &mut BlockCache) -> Result<(), StoreError> {
+    pub fn add_cached(&mut self, key: &str, cache: &mut BlockCache, before: u64) -> Result<(), StoreError> {
         let cached = cache.directory(key).ok_or(StoreError::NotFound)?;
         let parts = read_key(key).ok_or(StoreError::Corrupt)?;
         if parts.hash != cached.hash || cached.index.time_range() != (parts.start_ms, parts.end_ms) || cached.index.resolution() != parts.resolution { return Err(StoreError::Corrupt); }
+        if cached.index.meta().written.map_or(false, |span| span.last >= before) { return Ok(()); }
         let directory = Directory { index: cached.index.copy().map_err(of_block)?, total: cached.total, hash: cached.hash, verified: cached.verified };
         self.listed.try_push(Listed { key: copy_text(key)?, directory }).map_err(|_| StoreError::Allocation)
     }

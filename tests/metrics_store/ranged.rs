@@ -75,6 +75,10 @@ fn series_block(
     let mut builder = b::BlockBuilder::new(
         b::Meta {
             resolution: b::Resolution::Raw,
+            written: Some(b::WriteSpan {
+                first: first as u64 + 1,
+                last: first as u64 + 1,
+            }),
             codec: b::Codec::Zstd,
             range: b::TimeRange::closed(NOW, END).unwrap(),
             cursor_spans: vec![b::CursorSpan {
@@ -157,6 +161,7 @@ fn an_empty_compressed_page_is_refused_before_issuing_a_range() {
     let mut builder = b::BlockBuilder::new(
         b::Meta {
             resolution: b::Resolution::Raw,
+            written: Some(b::WriteSpan { first: 1, last: 1 }),
             codec: b::Codec::Zstd,
             range: b::TimeRange::closed(NOW, END).unwrap(),
             cursor_spans: vec![b::CursorSpan {
@@ -353,13 +358,13 @@ fn a_long_directory_is_bounded_and_any_failed_read_releases_the_lease() {
     let mut compactor = Compactor::new(Some("a"), CompactConfig::new()).unwrap();
     assert!(
         compactor
-            .add_tail(&key, tail, bytes.len() as u64 + 1)
+            .add_tail(&key, tail, bytes.len() as u64 + 1, u64::MAX)
             .is_err()
     );
     let wrong = format!("{}{}.blk", &key[..key.len() - 68], "0".repeat(64));
     assert!(
         compactor
-            .add_tail(&wrong, tail, bytes.len() as u64)
+            .add_tail(&wrong, tail, bytes.len() as u64, u64::MAX)
             .is_err()
     );
     assert_eq!(compactor.len(), 0);
@@ -389,8 +394,10 @@ fn a_crashed_merge_with_a_corrupt_page_cannot_retire_its_sources() {
     let tail = &merged[merged.len() - 65536..];
     let config = CompactConfig::new();
     let mut compactor = Compactor::new(Some("a"), config).unwrap();
-    compactor.add(&source, &original).unwrap();
-    compactor.add_tail(&replacement, tail, len).unwrap();
+    compactor.add(&source, &original, u64::MAX).unwrap();
+    compactor
+        .add_tail(&replacement, tail, len, u64::MAX)
+        .unwrap();
     let mut engine = Engine::new(small(LOGGED), 1, 2, END).unwrap();
     let leased = engine.leased().unwrap();
     assert_eq!(compactor.to_verify(END, &leased).unwrap(), [1]);
@@ -621,7 +628,7 @@ fn refused_tail_admission_preserves_the_cache_and_compactor() {
         "compaction tail",
         || Compactor::new(Some("a"), CompactConfig::new()).unwrap(),
         || (),
-        |compactor, ()| compactor.add_tail(&key, tail, total),
+        |compactor, ()| compactor.add_tail(&key, tail, total, u64::MAX),
         |error| *error == StoreError::Allocation,
         |compactor, _| compactor.len(),
     );
@@ -736,6 +743,10 @@ fn a_late_event_reads_the_overlapping_event_pages_in_one_range() {
         let mut builder = b::BlockBuilder::new(
             b::Meta {
                 resolution: b::Resolution::Raw,
+                written: Some(b::WriteSpan {
+                    first: epoch as u64,
+                    last: epoch as u64,
+                }),
                 codec: b::Codec::Zstd,
                 range: b::TimeRange::closed(NOW, END).unwrap(),
                 cursor_spans: vec![b::CursorSpan {
@@ -882,10 +893,10 @@ fn raw_expiry_checks_its_cover_and_one_newer_block() {
         },
     )
     .unwrap();
-    compactor.add(&key, &bytes).unwrap();
+    compactor.add(&key, &bytes, u64::MAX).unwrap();
     for (name, block) in [minute, recent] {
         compactor
-            .add_tail(name, &block[4..], block.len() as u64)
+            .add_tail(name, &block[4..], block.len() as u64, u64::MAX)
             .unwrap();
     }
     let mut engine = Engine::new(small(LOGGED), 1, 2, NOW).unwrap();

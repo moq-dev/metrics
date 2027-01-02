@@ -14,7 +14,7 @@ Decided 2027-01-02 (`Orchestrator:`, `/quest-plan` advice on `MB05` sequencing &
 - ✅ **Bundle delta timestamps, delta posting starts, authenticated zstd-compressed footers, and per-page chunk offset tables into one `MB05` bump after PR `#136` (`MB04`) and ahead of Tier 3 S3:** Today each of 40,000 headers repeats two 6-byte absolute Unix timestamps (`first_ms`, `last_ms`, wasting ~480 KB = 46% of the footer before compression), the footer is never compressed (22.3% of the block), and `Index::chunks` decodes every chunk in a page even when 1 series matches. Landing all four in a single pre-1.0 bump before `m3/server-tier3-s3.md` avoids permanent S3 format debt (rejected: keeping uncompressed `MB04` footers forever; landing four separate format bumps).
 - ✅ **Clean pre-1.0 `MB05` break enforced ahead of Tier 3 S3 (`server-tier3-s3.md` `## Required`):** Because `server-tier3-s3.md` requires this quest, no immutable `MB04` objects are ever written to S3, so `metrics_block` does not carry a permanent dual `MB04`/`MB05` reader or startup rewrite layer (rejected: leaving `MB05` only in `## Related` where S3 could accumulate `MB04` objects; keeping a permanent `MB04` compat reader pre-1.0).
 
-- ✅ **Carry the write order over and drop its `MB04` fallbacks:** `MB05` keeps the write span of raw blocks and the `written` column of gauge rollups from [the write order quest](/quest/m3/store-write-order.md), both mandatory. Delete the tags without them and the ranking of old blocks that only they need. That quest is required first, so that no object in Tier 3 lacks an order.
+- ✅ **Carry the write order over and drop its `MB04` fallbacks:** `MB05` keeps the write span of raw blocks and the `written` column of gauge rollups from [MB04](/rattle/metrics_block/README.md), both mandatory. Delete the tags without them and the ranking of old blocks that only they need.
 - ✅ **Authenticate compressed footer bytes BEFORE decompressing and enforce a strict `raw_len <= max_footer_bytes` ceiling:** A hostile or corrupt trailer must never trigger decompression before cryptographic verification against `<hash>.blk` (`Trailer.hash`), nor allocate past the symmetric `max_footer_bytes` cap.
 - **1. Compact delta-encoded + zstd-compressed `MB05` footer (`rattle/metrics_block/src/{block,index,model}.rt`):**
   - Bump `MAGIC` from `MB04` to `MB05` and extend `Trailer` with `stored_footer_len: u32` and `raw_footer_len: u32` (alongside `hash: BlockHash` and `MAGIC`), defining `Trailer.hash = SHA-256(MAGIC || stored_footer || stored_footer_len || raw_footer_len)` so tail-only ranged reads authenticate the compressed footer bytes against `<hash>.blk` **before** decompressing.
@@ -31,7 +31,6 @@ Decided 2027-01-02 (`Orchestrator:`, `/quest-plan` advice on `MB05` sequencing &
 ## Required
 
 - [Finish flat block arenas and portable digest and scan throughput](/quest/m3/perf-block-codec-and-digests.md) - provides the flat `Index` arenas that `MB05` builds on
-- [Order gauge writes by a durable write ordinal through flush, restart, merge and rollup](/quest/m3/store-write-order.md) - extends `MB04` with the fields that `MB05` makes mandatory, before Tier 3 keeps immutable objects
 
 ## Related
 

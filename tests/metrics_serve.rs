@@ -267,9 +267,10 @@ impl World {
     fn compact(&mut self, tenant: &str) {
         self.script.add(COMPACT, self.now, tenant.as_bytes());
         let mut compactor = Compactor::new(Some(tenant), tiers()).unwrap();
+        let before = self.store.compact_before().unwrap();
         for (key, block) in &self.objects {
             if key.starts_with(&format!("{tenant}/")) {
-                compactor.add(key, block).unwrap();
+                compactor.add(key, block, before).unwrap();
             }
         }
         while compactor.plan(self.now).unwrap() {
@@ -288,7 +289,7 @@ impl World {
             }
             let key = compactor.output_key().unwrap().to_owned();
             let block = compactor.output_bytes().unwrap().to_vec();
-            compactor.add(&key, &block).unwrap();
+            compactor.add(&key, &block, before).unwrap();
             self.objects.insert(key, block);
         }
         let leased = self.store.leased().unwrap();

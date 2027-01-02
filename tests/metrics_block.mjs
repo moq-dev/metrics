@@ -9,8 +9,8 @@ const START = 1_700_000_000_000n;
 const cases = readFileSync(new URL("../rattle/metrics_block/mir/cases.txt", import.meta.url), "utf8")
 	.trim().split("\n").map((line) => line.split(" "));
 const fromHex = (hex) => new Uint8Array(Buffer.from(hex, "hex"));
-// The block that Rust writes too, whose 23 samples and 2 events all read back.
-const golden = fromHex(cases.find(([name, , answer]) => name === "hostile_case" && answer === "281")[1]);
+// The original unnumbered MB04 case.
+const legacy = fromHex(cases.find(([name, , answer]) => name === "hostile_case" && answer === "281")[1]);
 
 const api = await load();
 const { metrics_block: own, types } = api;
@@ -116,10 +116,13 @@ const select = (index, prefix, kind, wanted, end_ms = 2n ** 64n - 1n) => {
 	return found;
 };
 
+let golden;
 api.arena(() => {
 	for (const [name, hex, answer] of cases) assert.equal(own[name](lend(fromHex(hex))), BigInt(answer), `${name} ${hex.slice(0, 40)}`);
 	const { bytes, hash } = fields("Block", result(own.golden_block()));
-	assert.deepEqual(new Uint8Array(types.Vec_u8.split(bytes)), golden, "wasm32 and Rust write the same block");
+	golden = new Uint8Array(types.Vec_u8.split(bytes));
+	assert.equal(option(own.Index.written(open(legacy, legacy.length))), null);
+	assert.deepEqual({ ...fields("WriteSpan", option(own.Index.written(open(golden, golden.length)))) }, { first: 1n, last: 1n });
 	assert.deepEqual(fields("BlockHash", result(own.verify(lend(golden)))), fields("BlockHash", hash));
 });
 
@@ -183,7 +186,7 @@ api.arena(() => {
 api.arena(() => {
 	const none = (type) => types[`Vec_metrics_block_model_${type}`].make([]);
 	const meta = own.Meta.make({
-		resolution: own.Resolution.make("OneMinute", {}), codec: own.Codec.make("Zstd", {}), range: option(api.metrics_core.TimeRange.closed(START, START + 10n ** 9n)),
+		written: some("metrics_block_model_WriteSpan", null), resolution: own.Resolution.make("OneMinute", {}), codec: own.Codec.make("Zstd", {}), range: option(api.metrics_core.TimeRange.closed(START, START + 10n ** 9n)),
 		cursor_spans: none("CursorSpan"), import_batch_hashes: none("BlockHash"), replaces: none("BlockHash"),
 	});
 	const builder = own.BlockBuilder.new(meta, 100);
@@ -216,7 +219,7 @@ api.arena(() => {
 api.arena(() => {
 	const none = (type) => types[`Vec_metrics_block_model_${type}`].make([]);
 	const start = () => own.BlockBuilder.new(own.Meta.make({
-		resolution: own.Resolution.make("Raw", {}), codec: own.Codec.make("Raw", {}), range: option(api.metrics_core.TimeRange.closed(START, START + 10n)),
+		written: some("metrics_block_model_WriteSpan", own.WriteSpan.make({ first: 1n, last: 1n })), resolution: own.Resolution.make("Raw", {}), codec: own.Codec.make("Raw", {}), range: option(api.metrics_core.TimeRange.closed(START, START + 10n)),
 		cursor_spans: none("CursorSpan"), import_batch_hashes: none("BlockHash"), replaces: none("BlockHash"),
 	}), 1);
 	const push = (builder, text, folding) => {
@@ -283,6 +286,7 @@ for (let at = 0; at < golden.length; at++) {
 }
 
 replay(api, "metrics_block", {
+	golden: (input) => { assert.deepEqual(new Uint8Array(input), golden); return "ok"; },
 	heap: (input) => String(own.Index.decoded_heap_bytes(open(input, input.length))),
 	posting: (input) => select(open(input, input.length), null, "Exact", [["k", "v", false]]).join(","),
 	block: (input) => `${own.hostile_case(lend(input))}`,
@@ -310,8 +314,8 @@ replay(api, "metrics_block", {
 				}
 				if (kind.endsWith("Rollup")) {
 					const [name, type, amount] = kind === "GaugeIntRollup" ? ["int_rollup", "IntRollup", (it) => it] : ["real_rollup", "RealRollup", (it) => bits(number(it))];
-					const { min, max, sum, count, last, last_ts_ms } = fields(type, option(own.Chunk[name](chunk, at)));
-					return [amount(min), amount(max), amount(sum), count, amount(last), last_ts_ms].join(" ");
+					const { min, max, sum, count, last, last_ts_ms, written } = fields(type, option(own.Chunk[name](chunk, at)));
+					return [amount(min), amount(max), amount(sum), count, amount(last), last_ts_ms, written].join(" ");
 				}
 				if (kind.endsWith("Float")) return bits(number(option(own.Chunk.real(chunk, at))));
 				return option(kind === "GaugeInt" ? own.Chunk.signed(chunk, at) : own.Chunk.integer(chunk, at));

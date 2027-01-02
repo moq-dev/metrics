@@ -1,11 +1,11 @@
 //! What to merge and what to roll up. The grouping is a heuristic: `Catalog::job` and `Merger` check each plan.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, BTreeMap};
 use metrics_block::{BlockHash, Resolution};
 use crate::catalog::BlockInfo;
 use crate::error::{CompactError, refused};
 use crate::order::sort;
-use crate::provenance::{Claims, Provenance, in_write_order};
+use crate::provenance::{Claims, Ownership, Provenance, covered_ranks, ordered_blocks};
 use crate::retain::sources;
 use crate::rollup::{stamp, width_ms};
 use crate::set::BlockSet;
@@ -37,9 +37,10 @@ pub struct Task {
 #[derive(Drop)]
 pub struct Catalog {
     blocks: Vec<BlockInfo>,
+    raw: Vec<Raw>,
     /// Whether each block has sources that no other of its tier has. One that doesn't is a flush that came twice, and no
     /// plan takes it: merged with others, it would share some of its sources with the block that has them already.
-    is_own: Vec<bool>,
+    ownership: Vec<Ownership>,
     /// Every visible block, replaced or not.
     visible: BlockSet,
 }
@@ -54,6 +55,9 @@ pub struct Job {
     pub(crate) inputs: Vec<Provenance>,
     /// Blocks that a rollup has already, whose gauges and events the inputs may repeat.
     pub(crate) known: Vec<Provenance>,
+    pub(crate) ranks: Vec<usize>,
+    /// Bind each input to the time and ordinal bounds checked by the planner.
+    pub(crate) bounds: Vec<(u64, u64, Option<metrics_block::WriteSpan>)>,
     /// What the output's tier and the coarser ones have already.
     pub(crate) done: Provenance,
     pub(crate) replaces: Vec<BlockHash>,
@@ -78,38 +82,77 @@ struct Group { tier: Resolution, partition: u64 }
 #[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
 struct Grouped { group: Group, bytes: u64, at: usize }
 
-/// A position in one ordered sequence before filtering on size, ownership, partition or readiness.
-/// Coordinates are ring cursors, or times for an isolated prefix of imports followed by one ring.
-#[derive(Eq, PartialEq, PartialOrd, Ord, Drop)]
-struct Raw {
-    sequence: u128, first: u64, last: u64, at: usize,
-    /// Either all end together, or all start after the same preceding foreign end.
-    fixed: bool, boundary: u64,
+/// A raw block occupies a half-open time interval and a closed interval
+/// of writes. Neither interval alone determines whether a merge is safe.
+#[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Ord, Drop)]
+struct Hull { first: u64, last: u64, start_ms: u64, end_ms: u64 }
+
+impl Hull {
+    fn of(block: &BlockInfo) -> Option<Hull> {
+        let span = block.written?;
+        Some(Hull { first: span.first, last: span.last, start_ms: block.start_ms, end_ms: block.end_ms })
+    }
+
+    fn join(self, next: Hull) -> Option<Hull>
+        ensures { (h : _) → result ≡ Some h → h ≡ specs.joined self next }
+    {
+        if self.last >= next.first { return None; }
+        Some(Hull { first: self.first, last: next.last, start_ms: self.start_ms.min(next.start_ms), end_ms: self.end_ms.max(next.end_ms) })
+    }
+
+    fn apart(self, other: Hull) -> bool
+        ensures { result ≡ specs.separate self other }
+    {
+        self.last < other.first || other.last < self.first || self.end_ms <= other.start_ms || other.end_ms <= self.start_ms
+    }
 }
 
-fn adjacent(left: &Raw, right: &Raw) -> bool
-    ensures { result ≡ specs.raw_adjacent left.now right.now }
-{
-    left.sequence == right.sequence && left.last < right.first && left.fixed == right.fixed && left.boundary == right.boundary
+#[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Ord, Drop)]
+struct Raw { hull: Hull, at: usize, prefix: u64 }
+
+fn raw_rows(blocks: &[BlockInfo]) -> Result<Vec<Raw>, CompactError> {
+    let mut rows = Vec::new();
+    for (at, block) in blocks.iter().enumerate() {
+        if block.resolution != Resolution::Raw { continue; }
+        let Some(hull) = Hull::of(block) else { continue; };
+        if hull.first == 0 || hull.first > hull.last || hull.start_ms >= hull.end_ms { return refused(CompactError::Invalid); }
+        rows.try_push(Raw { hull, at, prefix: 0 }).map_err(|_| CompactError::Allocation)?;
+    }
+    sort(&mut rows)?;
+    let mut prefix = 0u64;
+    for row in &mut rows { prefix = prefix.max(row.hull.last); row.prefix = prefix; }
+    Ok(rows)
 }
 
-/// A raw task is a slice of the unfiltered write order. Never pick around an intervening write.
-fn raw_task(run: &[Raw]) -> Result<Task, CompactError>
-    ensures {
-        (task : _) → result ≡ Ok task → (task.inputs ≡ specs.raw_places run.now) × (specs.raw_chain None run.now ≡ true)
-    }
+/// Match each input once, in write order. All remaining rows must be
+/// disjoint from the replacement in at least one dimension.
+fn raw_clear(rows: &[Raw], hull: Hull, inputs: &[usize]) -> bool
+    ensures { result ≡ specs.raw_clear rows.now hull inputs.now }
 {
-    let mut inputs = Vec::new();
-    let mut previous: Option<&Raw> = None;
-    for row in run {
-        if row.first > row.last { return refused(CompactError::Invalid); }
-        if let Some(last) = previous {
-            if !adjacent(last, row) { return refused(CompactError::Invalid); }
-        }
-        inputs.try_push(row.at).map_err(|_| CompactError::Allocation)?;
-        previous = Some(row);
+    let mut left = inputs;
+    for row in rows {
+        if left.first() == Some(&row.at) {
+            if left.is_empty() { return false; }
+            left = left.split_at(1).1;
+        } else if !hull.apart(row.hull) { return false; }
     }
-    Ok(Task { output: Resolution::Raw, inputs })
+    left.is_empty()
+}
+
+#[derive(Drop)]
+struct Run { start: usize, end: usize, hull: Hull, inputs: Vec<usize>, bytes: u64, smallest: u64, largest: u64 }
+
+impl Run {
+    fn start(start: usize, row: Raw, bytes: u64) -> Result<Run, CompactError> {
+        Ok(Run { start, end: start, hull: row.hull, inputs: one(row.at)?, bytes, smallest: bytes, largest: bytes })
+    }
+}
+
+fn reserve_run(rows: &mut [Raw], end: usize, hull: Hull) -> Result<(), CompactError> {
+    let latest = rows.get_mut(end).ok_or(CompactError::Invalid)?;
+    latest.hull.start_ms = hull.start_ms;
+    latest.hull.end_ms = hull.end_ms;
+    Ok(())
 }
 
 /// The next coarser tier.
@@ -134,29 +177,40 @@ impl Catalog {
     pub fn new(blocks: Vec<BlockInfo>) -> Result<Catalog, CompactError> {
         let mut visible = BlockSet::new();
         let mut replaced = BlockSet::new();
-        for block in &blocks { visible.insert(block.hash)?; replaced.insert_all(&block.replaces)?; }
-        let mut places = Vec::new();
-        let mut waiting = Vec::new();
-        let mut at = 0usize;
-        for block in blocks {
-            if !replaced.has(block.hash) {
+        let mut ordered = true;
+        let mut previous = None;
+        for block in &blocks {
+            visible.insert(block.hash)?;
+            replaced.insert_all(&block.replaces)?;
+            let key = (block.end_ms, block.start_ms, block.hash);
+            if previous.map_or(false, |prior| prior > key) { ordered = false; }
+            previous = Some(key);
+        }
+        // Filtering an ordered listing preserves its order. Keep the
+        // original allocation instead of moving every footer twice.
+        let mut live = blocks;
+        live.retain(|block| !replaced.has(block.hash));
+        if !ordered {
+            let mut places = Vec::new();
+            let mut waiting = Vec::new();
+            for (at, block) in live.into_iter().enumerate() {
                 places.try_push(Placed { end_ms: block.end_ms, start_ms: block.start_ms, hash: block.hash, at }).map_err(|_| CompactError::Allocation)?;
+                waiting.try_push(Some(block)).map_err(|_| CompactError::Allocation)?;
             }
-            waiting.try_push(Some(block)).map_err(|_| CompactError::Allocation)?;
-            at = at.wrapping_add(1);
+            sort(&mut places)?;
+            live = Vec::new();
+            for place in places {
+                let Some(slot) = waiting.get_mut(place.at) else { return refused(CompactError::Invalid); };
+                let Some(block) = slot.take() else { return refused(CompactError::Invalid); };
+                live.try_push(block).map_err(|_| CompactError::Allocation)?;
+            }
         }
-        sort(&mut places)?;
-        let mut live = Vec::new();
-        for place in places {
-            let Some(slot) = waiting.get_mut(place.at) else { return refused(CompactError::Invalid); };
-            let Some(block) = slot.take() else { return refused(CompactError::Invalid); };
-            live.try_push(block).map_err(|_| CompactError::Allocation)?;
-        }
-        let is_own = owners(&live)?;
-        Ok(Catalog { blocks: live, is_own, visible })
+        let ownership = owners(&live)?;
+        let raw = raw_rows(&live)?;
+        Ok(Catalog { blocks: live, raw, ownership, visible })
     }
 
-    fn is_own(&self, at: usize) -> bool { match self.is_own.get(at) { Some(is_own) => *is_own, None => false } }
+    fn is_own(&self, at: usize) -> bool { self.ownership.get(at).map_or(false, |mark| mark.own) }
 
     pub fn blocks(&self) -> &[BlockInfo] { &self.blocks }
     pub fn len(&self) -> usize { self.blocks.len() }
@@ -226,119 +280,98 @@ impl Catalog {
         Ok(all)
     }
 
-    /// In a spool of unique imports followed by one ring, time is itself a write order
-    /// if ranges are disjoint and cursors advance. Every subset lists the imports first
-    /// by end, then the ring by cursor. A single block straddling the cut stays at the
-    /// cut whichever source sets its rank. Check the whole raw tier before using times.
-    fn time_order(&self) -> Result<Option<Vec<Raw>>, CompactError> {
-        let mut rows = Vec::new();
-        let mut imports = BTreeSet::new();
-        let mut ring = None;
-        let mut end = 0u64;
-        for (at, block) in self.blocks.iter().enumerate() {
-            if block.resolution != Resolution::Raw { continue; }
-            if block.start_ms < end { return Ok(None); }
-            let batches = block.provenance.imports()?;
-            if batches.is_empty() && rows.is_empty() { return Ok(None); }
-            if !batches.is_empty() && ring.is_some() { return Ok(None); }
-            for hash in batches {
-                if !imports.try_put(hash).map_err(|_| CompactError::Allocation)? { return Ok(None); }
-            }
-            for span in block.provenance.spans()? {
-                if let Some((epoch, last)) = ring {
-                    if epoch != span.ring_epoch || last >= span.min_cursor { return Ok(None); }
-                }
-                ring = Some((span.ring_epoch, span.max_cursor));
-            }
-            end = block.end_ms;
-            // One sequence for the entire listing, with no need to distinguish rings.
-            rows.try_push(Raw {
-                sequence: 0, first: block.start_ms, last: end.saturating_sub(1), at, fixed: false, boundary: 0,
-            }).map_err(|_| CompactError::Allocation)?;
-        }
-        Ok(Some(rows))
+    /// Earlier rows can reach into the run and later ones can start
+    /// inside its last member. Both cuts include ties.
+    fn fits(raw: &[Raw], hull: Hull, inputs: &[usize]) -> bool {
+        let start = raw.partition_point(|row| row.prefix < hull.first);
+        let end = raw.partition_point(|row| row.hull.first <= hull.last);
+        let Some(rows) = raw.get(start..end) else { return false; };
+        raw_clear(rows, hull, inputs)
     }
 
-    /// A reader ranks rings by the latest end it sees for each. A merge cannot move a ring
-    /// past another even in a narrower time selection. In catalog (end) order, record the last
-    /// foreign end. If it falls inside a block, or there is a tie, only join equal ends.
-    fn raw_order(&self) -> Result<Vec<Raw>, CompactError> {
-        if let Some(rows) = self.time_order()? { return Ok(rows); }
-        let mut raw: Vec<Raw> = Vec::new();
-        let mut mixed = BTreeSet::new();
-        let mut prior = None;
-        let mut end = 0u64;
-        let mut boundary = 0u64;
-        for (at, block) in self.blocks.iter().enumerate() {
-            if block.resolution != Resolution::Raw { continue; }
-            let span = block.provenance.ring_span();
-            let epoch = span.map(|s| s.ring_epoch);
-            if prior != epoch { boundary = end; }
-            let tied = end == block.end_ms;
-            if tied && prior.is_some() {
-                if let Some(last) = raw.last_mut() { last.fixed = true; last.boundary = end; }
-            }
-            end = block.end_ms;
-            prior = epoch;
-            let Some(span) = span else {
-                // Imports have no cursor order. A mixed input also prevents advancing any
-                // of its rings independently, including in a query which skips that input.
-                for part in block.provenance.spans()? { mixed.try_put(part.ring_epoch).map_err(|_| CompactError::Allocation)?; }
-                continue;
-            };
-            let fixed = tied || block.start_ms < boundary;
-            raw.try_push(Raw {
-                sequence: span.ring_epoch, first: span.min_cursor, last: span.max_cursor, at,
-                fixed, boundary: if fixed { end } else { boundary },
-            }).map_err(|_| CompactError::Allocation)?;
+    fn check_raw(&self, inputs: &[usize]) -> Result<(), CompactError> {
+        let mut hull: Option<Hull> = None;
+        for at in inputs {
+            let block = self.blocks.get(*at).ok_or(CompactError::Invalid)?;
+            let next = Hull::of(block).ok_or(CompactError::Partial)?;
+            hull = Some(match hull {
+                None => next,
+                Some(first) => first.join(next).ok_or(CompactError::Partial)?,
+            });
         }
-        raw.retain(|row| !mixed.contains(&row.sequence));
-        sort(&mut raw)?;
-        Ok(raw)
+        if !Self::fits(&self.raw, hull.ok_or(CompactError::Invalid)?, inputs) { return refused(CompactError::Partial); }
+        Ok(())
     }
 
-    /// Scan one sequence at a time. A repeated or partially shared cursor is a barrier
-    /// on both sides. All cuts, including deferrals and input limits, leave contiguous runs.
+    /// There is one open run per hour. An intervening write in another
+    /// partition is harmless only if its time misses the entire new hull.
     fn raw_merges(&self, limits: &Limits, done: &Provenance, deferred: &BlockSet) -> Result<Vec<Task>, CompactError> {
-        let rows = self.raw_order()?;
         let mut tasks = Vec::new();
-        let mut start = 0usize;
-        let mut bytes = 0u64;
-        let mut smallest = u64::MAX;
-        let mut largest = 0u64;
-        let mut reach = None;
-        for (pos, row) in rows.iter().enumerate() {
+        let mut slots: BTreeMap<u64, usize> = BTreeMap::new();
+        let mut runs: Vec<Option<Run>> = Vec::new();
+        // A single plan may publish every task, in any order. At each
+        // publishable join widen the last input's time to the run's hull.
+        // Its first ordinal is no later than any subsequent joining row,
+        // and its last is the run's last. Thus every later check whose
+        // ordinals intersect the run examines this row. Prefixes and
+        // the ordinal sort are unchanged. Earlier rows still cover the
+        // original inputs if a task is skipped or fails to publish.
+        let mut planned = Vec::new();
+        planned.try_extend_from_copies(&self.raw).map_err(|_| CompactError::Allocation)?;
+        for (position, row) in self.raw.iter().enumerate() {
             let block = self.blocks.get(row.at).ok_or(CompactError::Invalid)?;
-            let earlier = match reach { Some((epoch, last)) if epoch == row.sequence => Some(last), _ => None };
-            reach = Some((row.sequence, earlier.unwrap_or(0).max(row.last)));
-            let next = rows.get(pos.saturating_add(1));
-            let shared = earlier.map_or(false, |last| row.first <= last) || next.map_or(false, |it| it.sequence == row.sequence && it.first <= row.last);
-            let eligible = !shared && block.bytes < limits.bytes && self.is_own(row.at) && !deferred.has(block.hash) && done.covers(&block.provenance);
-            let total = bytes.checked_add(block.bytes);
-            let full = total.map_or(true, |n| n > limits.bytes);
-            if start < pos {
-                let first = rows.get(start).ok_or(CompactError::Invalid)?;
-                let left = self.blocks.get(first.at).ok_or(CompactError::Invalid)?;
-                let same = eligible && adjacent(first, row) && left.start_ms / RAW_PARTITION == block.start_ms / RAW_PARTITION
-                    && largest.max(block.bytes) < smallest.min(block.bytes).max(1).saturating_mul(limits.fanout as u64);
-                let count = pos.saturating_sub(start);
-                if !same || full || count as u64 >= limits.inputs as u64 {
-                    if count as u64 >= limits.fanout as u64 || (same && full && count >= 2) {
-                        tasks.try_push(raw_task(rows.get(start..pos).ok_or(CompactError::Invalid)?)?).map_err(|_| CompactError::Allocation)?;
-                    }
-                    start = pos;
-                    bytes = 0;
-                    smallest = u64::MAX;
-                    largest = 0;
+            let hour = block.start_ms / RAW_PARTITION;
+            let eligible = block.bytes < limits.bytes && self.ownership.get(row.at).map_or(false, |mark| mark.own && !mark.shared) && !deferred.has(block.hash) && done.covers(&block.provenance);
+            let at = match slots.get(&hour) {
+                Some(at) => *at,
+                None => {
+                    let at = runs.len();
+                    slots.try_put(hour, at).map_err(|_| CompactError::Allocation)?;
+                    runs.try_push(None).map_err(|_| CompactError::Allocation)?;
+                    at
                 }
+            };
+            let slot = runs.get_mut(at).ok_or(CompactError::Invalid)?;
+            if let Some(mut run) = slot.take() {
+                let smallest = run.smallest.min(block.bytes);
+                let largest = run.largest.max(block.bytes);
+                let same = eligible && largest < smallest.max(1).saturating_mul(limits.fanout as u64);
+                let mut cut = false;
+                if same && (run.inputs.len() as u64) < limits.inputs as u64 {
+                    if let Some(hull) = run.hull.join(row.hull) {
+                        run.inputs.try_push(row.at).map_err(|_| CompactError::Allocation)?;
+                        // Consecutive inputs already account for every row
+                        // between the cuts. Two neighbors certify the cuts
+                        // without searching and scanning this run again.
+                        let consecutive = position.saturating_sub(run.start) == run.inputs.len().saturating_sub(1)
+                            && run.start.checked_sub(1).and_then(|i| self.raw.get(i)).map_or(true, |left| left.prefix < hull.first)
+                            && self.raw.get(position.saturating_add(1)).map_or(true, |right| hull.last < right.hull.first);
+                        if consecutive || Self::fits(&planned, hull, &run.inputs) {
+                            if let Some(bytes) = run.bytes.checked_add(block.bytes) {
+                                if bytes <= limits.bytes {
+                                    // Below fanout the run might never publish. A later
+                                    // join checks its whole hull again before admission.
+                                    if run.inputs.len() as u64 >= limits.fanout as u64 {
+                                        reserve_run(&mut planned, position, hull)?;
+                                    }
+                                    *slot = Some(Run { start: run.start, end: position, hull, inputs: run.inputs, bytes, smallest, largest });
+                                    continue;
+                                }
+                            }
+                            // A byte cut can publish a shorter run. The check
+                            // just admitted a superset of its hull and inputs.
+                            if run.inputs.len() > 2 { reserve_run(&mut planned, run.end, run.hull)?; }
+                            cut = true;
+                        }
+                        run.inputs.pop();
+                    }
+                }
+                add_task(&mut tasks, Resolution::Raw, run.inputs, limits, cut)?;
             }
-            if !eligible { start = pos.saturating_add(1); continue; }
-            bytes = bytes.checked_add(block.bytes).ok_or(CompactError::Limit)?;
-            smallest = smallest.min(block.bytes);
-            largest = largest.max(block.bytes);
+            if eligible { *slot = Some(Run::start(position, *row, block.bytes)?); }
         }
-        if rows.len().saturating_sub(start) as u64 >= limits.fanout as u64 {
-            tasks.try_push(raw_task(rows.get(start..).ok_or(CompactError::Invalid)?)?).map_err(|_| CompactError::Allocation)?;
+        for run in runs {
+            if let Some(run) = run { add_task(&mut tasks, Resolution::Raw, run.inputs, limits, false)?; }
         }
         Ok(tasks)
     }
@@ -423,14 +456,55 @@ impl Catalog {
         let is_merge = input == task.output;
         if !is_merge && below(task.output) != Some(input) { return refused(CompactError::Invalid); }
         let mut blocks = self.written(&task.inputs, input)?;
+        if is_merge && input == Resolution::Raw { self.check_raw(&blocks)?; }
         let inputs = self.provenances(&blocks)?;
         let replaces = if is_merge { self.replaced_by(&task.inputs)? } else { Vec::new() };
         let done = if is_merge { Provenance::empty() } else { self.done(task.output)? };
         // Only raw blocks have what can repeat under other sources.
         let places = if is_merge || input != Resolution::Raw { Vec::new() } else { self.known(&task.inputs, &done)? };
         let known = self.provenances(&places)?;
+        let ranks = if !places.is_empty() && blocks.first().and_then(|at| self.blocks.get(*at)).map_or(false, |block| block.written.is_none()) {
+            self.legacy_ranks(&blocks, &known)?
+        } else { Vec::new() };
         blocks.try_extend_from_copies(&places).map_err(|_| CompactError::Allocation)?;
-        Ok(Job { output: task.output, input, blocks, inputs, known, done, replaces })
+        let mut bounds = Vec::new();
+        bounds.try_reserve_exact(blocks.len()).map_err(|_| CompactError::Allocation)?;
+        for at in &blocks {
+            let block = self.blocks.get(*at).ok_or(CompactError::Invalid)?;
+            bounds.try_push((block.start_ms, block.end_ms, block.written)).map_err(|_| CompactError::Allocation)?;
+        }
+        Ok(Job { output: task.output, input, blocks, inputs, known, done, replaces, ranks, bounds })
+    }
+
+    /// For legacy gauges compare the fresh raw input to the rollups a
+    /// reader sees, even though the merger reads their raw sources.
+    fn legacy_ranks(&self, inputs: &[usize], known: &[Provenance]) -> Result<Vec<usize>, CompactError> {
+        let mut legacy = Vec::new();
+        let mut ranks = Vec::new();
+        let mut start = u64::MAX;
+        let mut end = 0u64;
+        for at in inputs {
+            let block = self.blocks.get(*at).ok_or(CompactError::Invalid)?;
+            start = start.min(block.start_ms);
+            end = end.max(block.end_ms);
+            legacy.try_push((&block.provenance, block.end_ms, block.written.map_or(0, |span| span.last), Some(block.hash))).map_err(|_| CompactError::Allocation)?;
+            ranks.try_push(0usize).map_err(|_| CompactError::Allocation)?;
+        }
+        for block in &self.blocks {
+            if block.resolution != Resolution::Raw && block.start_ms < end && start < block.end_ms {
+                legacy.try_push((&block.provenance, block.end_ms, 0, None)).map_err(|_| CompactError::Allocation)?;
+            }
+        }
+        let mut rollups = Vec::new();
+        for (rank, at) in ordered_blocks(&legacy)?.iter().enumerate() {
+            if let Some(place) = ranks.get_mut(*at) { *place = rank; }
+            else {
+                let row = legacy.get(*at).ok_or(CompactError::Invalid)?;
+                rollups.try_push((row.0, rank)).map_err(|_| CompactError::Allocation)?;
+            }
+        }
+        covered_ranks(&rollups, known, &mut ranks)?;
+        Ok(ranks)
     }
 
     /// The inputs from the first written to the last, all of one tier and none twice.
@@ -441,10 +515,10 @@ impl Catalog {
             let Some(block) = self.blocks.get(*at) else { return refused(CompactError::Invalid); };
             if block.resolution != tier || taken.has(block.hash) { return refused(CompactError::Invalid); }
             taken.insert(block.hash)?;
-            blocks.try_push((&block.provenance, block.end_ms)).map_err(|_| CompactError::Allocation)?;
+            blocks.try_push((&block.provenance, block.end_ms, block.written.map_or(0, |span| span.last), Some(block.hash))).map_err(|_| CompactError::Allocation)?;
         }
         let mut order = Vec::new();
-        for place in in_write_order(&blocks)? {
+        for place in ordered_blocks(&blocks)? {
             let Some(at) = places.get(place) else { return refused(CompactError::Invalid); };
             order.try_push(*at).map_err(|_| CompactError::Allocation)?;
         }
@@ -514,12 +588,12 @@ impl Catalog {
     }
 }
 
-fn owners(blocks: &[BlockInfo]) -> Result<Vec<bool>, CompactError> {
+fn owners(blocks: &[BlockInfo]) -> Result<Vec<Ownership>, CompactError> {
     let mut marks = Vec::new();
     let (mut raw, mut minutes, mut hours) = (Claims::new(), Claims::new(), Claims::new());
     let mut at = 0usize;
     for block in blocks {
-        marks.try_push(false).map_err(|_| CompactError::Allocation)?;
+        marks.try_push(Ownership { own: false, shared: false }).map_err(|_| CompactError::Allocation)?;
         let claims = match block.resolution { Resolution::Raw => &mut raw, Resolution::OneMinute => &mut minutes, Resolution::OneHour => &mut hours };
         claims.add(at, &block.provenance)?;
         at = at.wrapping_add(1);

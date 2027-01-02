@@ -213,6 +213,7 @@ fn builder(workload: &Workload, only: Option<usize>) -> (BlockBuilder, u64) {
     let rng = &mut Rng(42);
     let meta = Meta {
         resolution: Resolution::Raw,
+        written: Some(WriteSpan { first: 1, last: 1 }),
         codec: Codec::Zstd,
         range: TimeRange::closed(
             START,
@@ -358,6 +359,42 @@ fn gorilla(values: &[f64]) -> Vec<u8> {
 }
 
 fn main() {
+    // A day of minute buckets from a drifting gauge, flushed every minute.
+    let mut rng = Rng(42);
+    let mut level = 1000i64;
+    let times: Vec<_> = (1..=1440).map(|n| START + n * 60_000 - 1).collect();
+    let items = times
+        .iter()
+        .map(|&ts| {
+            level += rng.around(3);
+            IntRollup {
+                min: level - 2,
+                max: level + 2,
+                sum: level as i128 * 60,
+                count: 60,
+                last: level,
+                last_ts_ms: ts - 999,
+                written: ts + 1,
+            }
+        })
+        .collect();
+    let chunk = Chunk::new(
+        SeriesKind::GaugeIntRollup,
+        times,
+        vec![],
+        vec![],
+        Values::IntRollups(items),
+        vec![],
+        None,
+    )
+    .unwrap();
+    let page = gauge_page(chunk);
+    println!(
+        "1440 minute gauge buckets: {} bytes, {} after zstd level {LEVEL}",
+        page.len(),
+        zstd::compress(&page, LEVEL).unwrap().len()
+    );
+
     println!("bytes for each sample, with the footer, at zstd level {LEVEL}\n");
     println!("| Series | 1 s for an hour | with 5 ms jitter |");
     println!("| --- | --- | --- |");
@@ -508,11 +545,12 @@ fn at_even_times(count: u64, values: Values) -> Chunk {
 }
 
 /// The page of a chunk of floats at even times, whose other columns take a few bytes.
-fn value_bytes(chunk: Chunk) -> Vec<u8> {
+fn gauge_page(chunk: Chunk) -> Vec<u8> {
     let meta = Meta {
         resolution: Resolution::Raw,
+        written: Some(WriteSpan { first: 1, last: 1 }),
         codec: Codec::Raw,
-        range: TimeRange::closed(START, START + 1000 * chunk.timestamps().len() as u64).unwrap(),
+        range: TimeRange::closed(START, chunk.timestamps().last().unwrap() + 1).unwrap(),
         cursor_spans: vec![],
         import_batch_hashes: vec![],
         replaces: vec![],
@@ -527,7 +565,11 @@ fn value_bytes(chunk: Chunk) -> Vec<u8> {
             chunk,
         })
         .unwrap();
-    let page = builder.build().unwrap().page(0).unwrap().to_vec();
+    builder.build().unwrap().page(0).unwrap().to_vec()
+}
+
+fn value_bytes(chunk: Chunk) -> Vec<u8> {
+    let page = gauge_page(chunk);
     // The timestamps come first: one byte for each but a few.
     page[page.len().min(3600)..].to_vec()
 }

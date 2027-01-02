@@ -13,6 +13,11 @@ from std.List use List, append-nil, append_assoc, [], ◌++◌, ◌∷◌
 from std.Option use some
 from std.Path use subst, ◌≡◌
 
+from Rattle.metrics_compact.types use plan-Raw as Row, plan-Hull as Hull
+from Rattle.metrics_compact.specs.Plan use raw_clear, separate
+from native.Bool use eqb
+from std.Bool use Bool, false
+
 pub listed-append : (one two : List BlockHash) (hash : BlockHash) → is_listed (one ++ two) hash ≡ cond (is_listed one hash) true (is_listed two hash)
 listed-append [] _ _ = grind
 listed-append (x ∷ one) two hash = grind (listed-append one two hash)
@@ -51,3 +56,40 @@ plan-impl-Catalog-replaced_by-returns known all is =
     let same : known.loop-at.all ++ more.0 ≡ all = grind only (more.1, is) in
     subst (λ places. AllReplaced known.args.self.now.blocks all places) whole
       (subst (λ list. AllReplaced known.args.self.now.blocks list old.0) same (still-replaced _ _ more.0 _ old.2))
+
+-- Delete only the inputs consumed by the checked scan, in that order.
+abbrev pub survivors : List Row → List ℕ → List Row
+survivors [] _ = []
+survivors rows [] = rows
+survivors (x ∷ xs) (i ∷ rest) = cond (eqb i x.at) (survivors xs rest) (x ∷ survivors xs (i ∷ rest))
+
+abbrev pub pairwise : List Row → Bool
+pairwise [] = true
+pairwise (x ∷ xs) = cond (raw_clear xs x.hull []) (pairwise xs) false
+
+still-apart : (xs : List Row) (ids : List ℕ) (h : Hull)
+    → raw_clear xs h [] ≡ true → raw_clear (survivors xs ids) h [] ≡ true
+still-apart [] _ _ _ = grind
+still-apart (x ∷ xs) [] _ ok = ok
+still-apart (x ∷ xs) (i ∷ rest) h apart =
+    grind (apart, still-apart xs rest h, still-apart xs (i ∷ rest) h)
+
+kept-apart : (xs : List Row) (ids : List ℕ)
+    → pairwise xs ≡ true → pairwise (survivors xs ids) ≡ true
+kept-apart [] _ _ = grind
+kept-apart (x ∷ xs) [] ok = ok
+kept-apart (x ∷ xs) (i ∷ rest) ok =
+    grind (ok, kept-apart xs rest, kept-apart xs (i ∷ rest), still-apart xs (i ∷ rest) x.hull)
+
+checked-apart : (xs : List Row) (ids : List ℕ) (h : Hull)
+    → raw_clear xs h ids ≡ true → raw_clear (survivors xs ids) h [] ≡ true
+checked-apart [] _ _ _ = grind
+checked-apart (x ∷ xs) [] _ ok = grind ok
+checked-apart (x ∷ xs) (i ∷ rest) h ok =
+    grind (ok, checked-apart xs rest h, checked-apart xs (i ∷ rest) h)
+
+pub replacement-apart : (xs : List Row) (ids : List ℕ) (replacement : Row)
+    → pairwise xs ≡ true → raw_clear xs replacement.hull ids ≡ true
+    → pairwise (replacement ∷ survivors xs ids) ≡ true
+replacement-apart xs ids replacement apart ok =
+    grind (kept-apart xs ids apart, checked-apart xs ids replacement.hull ok)

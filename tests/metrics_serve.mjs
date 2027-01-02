@@ -136,8 +136,9 @@ class Host {
 	compact(now, tenant) {
 		const { objects } = this;
 		const { Compactor } = store;
+		const before = inner(store.Engine.compact_before(this.engine));
 		const compactor = inner(Compactor.new(types.Option_str.make("Some", { _0: types.str.make(tenant) }), tiers()));
-		for (const name of [...objects.keys()].sort()) if (name.startsWith(`${tenant}/`)) inner(call(Compactor.add, compactor, name, api.copy(objects.get(name))));
+		for (const name of [...objects.keys()].sort()) if (name.startsWith(`${tenant}/`)) inner(call(Compactor.add, compactor, name, api.copy(objects.get(name)), before));
 		while (inner(Compactor.plan(compactor, now))) {
 			for (let wanted; (wanted = inner(Compactor.wants(compactor))) !== null; ) {
 				const [from, page] = Object.values(api.split(wanted).fields);
@@ -146,7 +147,7 @@ class Host {
 			if (!inner(Compactor.finish(compactor))) continue;
 			for (let page; (page = inner(Compactor.page(compactor))) !== null; ) inner(Compactor.supply(compactor, types.Vec_u8.make(slice(page))));
 			const [name, bytes] = [text(Compactor.output_key(compactor)), slice(inner(Compactor.output_bytes(compactor)))];
-			inner(call(Compactor.add, compactor, name, api.copy(bytes)));
+			inner(call(Compactor.add, compactor, name, api.copy(bytes), before));
 			objects.set(name, bytes);
 		}
 		const leased = inner(store.Engine.leased(this.engine));

@@ -28,8 +28,7 @@ const OS_FACING = {
 // Remove a crate once Rattle's stdlib absorbs its seam.
 // The number of foreign axioms may only shrink. Lower it in the change that removes one.
 const WITH_NATIVE_FFI = {
-	metrics_block: { directory: "ffi" },
-	metrics_server: { directory: "native_ffi", axioms: 13 },
+	metrics_server: { directory: "native_ffi", axioms: 10 },
 };
 
 // Rattle also names specializations with an underscore, as in accept4_no_address.
@@ -52,7 +51,7 @@ function repositoryFiles() {
 			throw new Error(`${p} must be a regular file or directory`);
 		}
 	}
-	for (const p of globSync(["quest.toml", "justfile", "Cargo.toml", "rattle", "tests/*.{mjs,rs}"])) visit(p);
+	for (const p of globSync(["snek.toml", "quest.toml", "justfile", "Cargo.toml", "rattle", "tests/*.{mjs,rs}"])) visit(p);
 	return files;
 }
 
@@ -145,8 +144,10 @@ function gateProblems(files, name) {
 	const hasScript = !task.run.includes(" --native-only") || task.run.includes(script);
 	const sources = [`tests/${suite}.rs`, ...(hasScript ? [script] : [])];
 	const crates = [...closure(files, [name, ...othersOf(files, name)])];
-	const required = [...crates.map((dep) => `rattle/${dep}/snek.toml`), ...sources];
-	const inputs = [...crates.map((dep) => `rattle/${dep}/**`), ...sources];
+	const external = toml(files.get("snek.toml") ?? "").external ?? {};
+	const manifest = (dep) => Object.hasOwn(external, dep) ? "snek.toml" : `rattle/${dep}/snek.toml`;
+	const required = [...crates.map(manifest), ...sources];
+	const inputs = [...crates.map((dep) => manifest(dep).replace("/snek.toml", "/**")), ...sources];
 	// An edit to the shared harness has to run every suite that includes it.
 	if (sources.some((source) => /["/]common\//.test(files.get(source) ?? ""))) inputs.push("tests/common/**");
 	return [
@@ -553,11 +554,12 @@ function selfTest() {
 		const scripts = name === "metrics_mods" ? [] : [`tests/${short}.mjs`];
 		for (const script of scripts) valid.set(script, "");
 		const other = name === "metrics_open" ? "rattle/metrics_mods/**" : "rattle/metrics_open/**";
-		const paths = ["flake.lock", `rattle/${name}/**`, other, `tests/${short}.rs`, ...scripts, "tests/common/**"];
+		const paths = ["flake.lock", "snek.toml", `rattle/${name}/**`, other, `tests/${short}.rs`, ...scripts, "tests/common/**"];
 		const host = name === "metrics_os" ? 'tags = ["crate","x86_64"]\nplatforms = ["linux/x86_64"]' : 'tags = ["crate"]';
 		tasks += `[tests.test-${short}]\ntier = "gate"\n${host}\nrun = "just test-crate ${name} ${short}${modes[name] ?? ""}"\npaths = ${JSON.stringify(paths)}\n`;
 	}
 	valid.set("quest.toml", tasks);
+	valid.set("snek.toml", '[external.shared]\npath = "rattle/shared"\n');
 	valid.set("rattle/metrics_pure/ffi/zstd.rs", "");
 	valid.set("rattle/metrics_pure/mir/cases.txt", "golden 00 1 miri\ngolden 01 2\n");
 	valid.set(
@@ -567,7 +569,7 @@ function selfTest() {
 	valid.set("rattle/metrics_pure/src/cases.rt", "use std::hash::DefaultHasher;\n");
 	const pure = "rattle/metrics_pure";
 	const os = "rattle/metrics_os";
-	valid.set(`${pure}/snek.toml`, 'deps = ["metrics_open"]\n[rs]\ninterpreted = ["metrics_pure::cases::golden"]\n');
+	valid.set(`${pure}/snek.toml`, 'deps = ["metrics_open", "shared"]\n[rs]\ninterpreted = ["metrics_pure::cases::golden"]\n');
 	valid.set(`${os}/snek.toml`, `[foreign]\naxioms = "review/verdict.axioms"\nimage = "${os}/native_ffi/image.sh"\nsources = ["${os}/native_ffi/seam.c", "${os}/native_ffi/deps"]\n`);
 	const verdict = `${os}/review/verdict.axioms`;
 	valid.set(verdict, "axiom metrics_os::foreign::read, of the symbol `read`\n  // axiom explanation\n");
@@ -593,6 +595,7 @@ function selfTest() {
 	const append = (p, text) => (files) => files.set(p, (files.get(p) ?? "") + text);
 	const remove = (p) => (files) => files.delete(p);
 	const cases = [
+		[edit("quest.toml", '"snek.toml",', ""), "[tests.test-pure] paths must include snek.toml"],
 		[edit("quest.toml", "[tests.test-pure]", "[tests.other]"), "Missing gate task [tests.test-pure]"],
 		[edit("quest.toml", '"flake.lock",', ""), "[tests.test-pure] paths must include flake.lock"],
 		[edit("quest.toml", '"rattle/metrics_pure/**",', ""), "paths must include rattle/metrics_pure/**"],

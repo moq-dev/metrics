@@ -40,6 +40,7 @@ pub struct Held {
     last_pin: u64,
     log: Log,
     journal: Journal,
+    encoder: zstd::ZstdEncoder,
     /// The last thing that went wrong without failing a call.
     error: Option<Fault>,
 }
@@ -97,7 +98,7 @@ impl Store {
         objects.load_expired(engine.store_mut()).map_err(disk)?;
         let seeds = engine.seeds();
         let held = Held {
-            engine, pins: Vec::new(), last_pin: 0, log, journal: Journal::new(), error: None,
+            engine, pins: Vec::new(), last_pin: 0, log, journal: Journal::new(), encoder: zstd::ZstdEncoder::new(), error: None,
         };
         let slot = Slot { health: (health::snapshot(&held.engine), None), writer: Some(held) };
         Ok(Store { seeds, held: Mutex::with_level(slot), changed: Condvar::new(), cache: Mutex::with_level(BlockCache::seeded(cache_bytes, seed).map_err(store)?), objects })
@@ -487,7 +488,7 @@ impl Held {
                 }
                 Reload::Publish => store_of.publish(name?, recovery.bytes().map_err(store)?)?,
                 Reload::Replace => self.log.replace(name?, recovery.bytes().map_err(store)?).map_err(disk)?,
-                Reload::Decompress { raw_len } => input = Some(zstd::decompress(recovery.bytes().map_err(store)?, raw_len as usize)?),
+                Reload::Decompress { raw_len } => input = Some(zstd::decompress(recovery.bytes().map_err(store)?, raw_len)?),
                 Reload::Truncate { len } => self.log.truncate(name?, len).map_err(disk)?,
                 Reload::Flush => { self.flush(store_of)?; }
                 Reload::Retire => self.retire()?,
@@ -580,7 +581,7 @@ impl Held {
             match request {
                 Persist::Idle => return Ok(false),
                 Persist::Compress => {
-                    let stored = zstd::compress(engine.page().ok_or(invalid)?)?;
+                    let stored = zstd::compress(&mut self.encoder, engine.page().ok_or(invalid)?)?;
                     self.engine.store_mut().supply(stored).map_err(store)?;
                     continue;
                 }
@@ -718,6 +719,6 @@ pub fn decode(page: PageSpan, stored: &[u8]) -> Result<Vec<u8>, Fault> {
             bytes.try_extend_from_copies(stored).map_err(|_| Fault::Store(StoreError::Allocation))?;
             Ok(bytes)
         }
-        Codec::Zstd => zstd::decompress(stored, page.raw_len as usize),
+        Codec::Zstd => zstd::decompress(stored, page.raw_len),
     }
 }

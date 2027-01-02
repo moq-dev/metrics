@@ -1,0 +1,67 @@
+//! A stored page is one Zstandard frame with an exact content size.
+use crate::error::BlockError;
+use crate::error::BlockError::{Allocation, Invalid, Limit};
+use crate::model::MAX_PAGE_BYTES;
+use snek_zstd::decode::Decoder;
+use snek_zstd::encode::{encode, encode_bound, encode_scratch_size};
+
+/// Keep one per writer. Only the workspace survives a call, never frame state.
+#[derive(Drop)]
+pub struct ZstdEncoder { scratch: Vec<u8> }
+
+impl ZstdEncoder {
+    pub fn new() -> Self { Self { scratch: Vec::new() } }
+
+    pub fn compress(&mut self, raw: &[u8], level: u8) -> Result<Vec<u8>, BlockError>
+        ensures { (page : _) → result ≡ Ok page → length page ≤ 67108864 }
+    {
+        if raw.len() > MAX_PAGE_BYTES as usize { return Err(Limit); }
+        let needed = encode_scratch_size(raw.len(), level).map_err(|_| Invalid)?;
+        // Refusing either allocation must leave the writer's retained workspace unchanged.
+        let mut stored = Vec::new();
+        stored.try_resize(encode_bound(raw.len()).map_err(|_| Limit)?, 0).map_err(|_| Allocation)?;
+        if self.scratch.len() < needed {
+            self.scratch.try_resize(needed, 0).map_err(|_| Allocation)?;
+        }
+        let len = encode(raw, &mut stored, &mut self.scratch, level).map_err(|_| Invalid)?;
+        if len == 0 || len > stored.len() || len > MAX_PAGE_BYTES as usize { return Err(Limit); }
+        stored.truncate(len);
+        Ok(stored)
+    }
+}
+
+// Decoder::start validates and consumes the header but doesn't expose its optional size.
+// RFC 8878 §3.1.1.1.5 puts it last. The two-byte encoding has an implicit offset of 256.
+fn declared(header: &[u8]) -> Option<u64> {
+    let flags = *header.get(4)?;
+    let bytes = match flags >> 6 {
+        0 => if flags & 32 == 0 { return None; } else { 1 },
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+    let mut size = [0u8; 8];
+    size.get_mut(..bytes)?.copy_from_slice(header.get(header.len().checked_sub(bytes)?..)?);
+    u64::from_le_bytes(size).checked_add(if bytes == 2 { 256 } else { 0 })
+}
+
+pub fn decompress(stored: &[u8], raw_len: u32) -> Result<Vec<u8>, BlockError>
+    ensures { (raw : _) → result ≡ Ok raw → length raw ≡ raw_len × raw_len ≤ 67108864 }
+{
+    if stored.is_empty() { return Err(Invalid); }
+    if raw_len > MAX_PAGE_BYTES || stored.len() > MAX_PAGE_BYTES as usize { return Err(Limit); }
+    let mut rest = stored;
+    let mut decoder = Decoder::start(&mut rest, raw_len as usize).map_err(|_| Invalid)?;
+    let header = stored.get(..stored.len().saturating_sub(rest.len())).ok_or(Invalid)?;
+    if declared(header) != Some(raw_len as u64) { return Err(Invalid); }
+    let mut raw = Vec::new();
+    raw.try_resize(raw_len as usize, 0).map_err(|_| Allocation)?;
+    // Each successful block consumes at least one byte.
+    for _ in 0..rest.len() {
+        if let Some(len) = decoder.block(&mut rest, &mut raw).map_err(|_| Invalid)? {
+            if !rest.is_empty() || len != raw_len as usize || raw.len() != len { return Err(Invalid); }
+            return Ok(raw);
+        }
+    }
+    Err(Invalid)
+}

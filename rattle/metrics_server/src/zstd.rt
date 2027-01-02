@@ -1,39 +1,37 @@
-//! Pages in and out of zstd, with the room for each asked for before.
-
+//! Pages require an exact advertised size. HTTP accepts a sequence of frames under one budget.
 use crate::fault::Fault;
-use crate::foreign;
-use crate::sys::{INVALID, zeros};
+use crate::sys::{NO_MEMORY, zeros};
+use metrics_block::BlockError;
+pub use metrics_block::zstd::ZstdEncoder;
 
-const LEVEL: i32 = 3;
-
-pub fn compress(page: &[u8]) -> Result<Vec<u8>, Fault> {
-    let bound = usize::try_from(foreign::bound(page.len() as u64)).map_err(|_| Fault::Compression)?;
-    let mut out = zeros(bound).map_err(Fault::Disk)?;
-    let len = usize::try_from(foreign::compress(page, out.as_mut_slice(), LEVEL)).map_err(|_| Fault::Compression)?;
-    if len == 0 { return Err(Fault::Compression); }
-    out.truncate(len);
-    Ok(out)
+fn fault(error: BlockError) -> Fault {
+    match error {
+        BlockError::Allocation => Fault::Disk(NO_MEMORY),
+        _ => Fault::Compression,
+    }
 }
 
-/// Fails unless exactly so many bytes come out.
-pub fn decompress(stored: &[u8], raw_len: usize) -> Result<Vec<u8>, Fault> {
-    let mut out = zeros(raw_len).map_err(Fault::Disk)?;
-    let len = usize::try_from(foreign::decompress(stored, out.as_mut_slice())).map_err(|_| Fault::Compression)?;
-    if len != raw_len { return Err(Fault::Disk(INVALID)); }
-    Ok(out)
+pub fn compress(encoder: &mut ZstdEncoder, page: &[u8]) -> Result<Vec<u8>, Fault> {
+    encoder.compress(page, 3).map_err(fault)
+}
+
+pub fn decompress(stored: &[u8], raw_len: u32) -> Result<Vec<u8>, Fault> {
+    metrics_block::zstd::decompress(stored, raw_len).map_err(fault)
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Drop)]
 pub enum DecodeError { Allocation, Invalid, Limit }
 
-/// Decompresses into a fixed cap without trusting a size carried by the peer.
-/// The returned vector is exactly the number of bytes zstd produced.
-pub fn decompress_bounded(stored: &[u8], max_bytes: usize) -> Result<Vec<u8>, DecodeError> {
+/// Never size the allocation from a peer's header, which can omit the content size.
+pub fn decompress_bounded(stored: &[u8], max_bytes: usize) -> Result<Vec<u8>, DecodeError>
+    ensures { (raw : _) → result ≡ Ok raw → length raw ≤ max_bytes }
+{
+    if stored.is_empty() { return Err(DecodeError::Invalid); }
     let mut out = zeros(max_bytes).map_err(|_| DecodeError::Allocation)?;
-    let raw = foreign::decompress(stored, out.as_mut_slice());
-    if raw == -3 { return Err(DecodeError::Limit); }
-    let len = usize::try_from(raw).map_err(|_| DecodeError::Invalid)?;
-    if len > max_bytes { return Err(DecodeError::Limit); }
+    let len = snek_zstd::decode::decode(stored, &mut out, max_bytes).map_err(|error| match error {
+        snek_zstd::Error::Limit => DecodeError::Limit,
+        _ => DecodeError::Invalid,
+    })?;
     out.truncate(len);
     Ok(out)
 }

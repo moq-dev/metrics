@@ -504,12 +504,60 @@ fn recorded_interpreter_cases_match() {
     }
 }
 
+// All the values have the same four-byte suffix. Cross full index blocks
+// in both directions and exercise UTF-8 on either side of the storage boundary.
+fn colliding_groups() -> Vec<u8> {
+    let mut batch = Batch::new(RunId::new(1).unwrap(), 1);
+    let pairs: Vec<_> = (0..512)
+        .map(|i| {
+            let key = if i == 511 {
+                "é".repeat(64)
+            } else {
+                "é".into()
+            };
+            let size = if i == 511 { 384 } else { 23 + i % 3 };
+            let value = format!("東京{i:03}{}-end", "x".repeat(size - key.len() - 13));
+            (key, value)
+        })
+        .collect();
+    let point = |i: usize| {
+        let (key, value) = &pairs[i];
+        MetricSample::new_typed(
+            1,
+            SCOPE,
+            "name",
+            labels(&[(key, value)]),
+            SeriesKind::GaugeInt,
+            None,
+            SampleValue::Gauge(GaugeValue::Integer(i as i64)),
+        )
+        .unwrap()
+    };
+    for i in 0..512 {
+        assert_eq!(batch.push_series(point(i)).unwrap(), i as u32);
+    }
+    for i in (256..512).rev() {
+        assert_eq!(batch.push_series(point(i)).unwrap(), i as u32);
+    }
+    batch = Batch::decode(&batch.encode().unwrap()).unwrap();
+    for i in (0..256).rev() {
+        assert_eq!(batch.push_series(point(i)).unwrap(), i as u32);
+    }
+    for (i, (key, value)) in pairs.iter().enumerate() {
+        let at = 2 * i as u32;
+        assert_eq!(batch.sample_label_key(at, 0), Some(key.as_str()));
+        assert_eq!(batch.sample_label_value(at, 0), Some(value.as_str()));
+    }
+    batch.encode().unwrap()
+}
+
 #[test]
 fn hostile_frames_are_refused_or_read_back_the_same() {
     let golden = golden();
     let mut cases = vec![
         Vec::new(),
         b"MW01".to_vec(),
+        colliding_groups(),
         vec![0xff; MAX_FRAME_BYTES + 1],
     ];
     let rng = &mut fuzz::Rng::new(1);
@@ -685,7 +733,7 @@ fn refused_allocations_change_and_leak_nothing() {
     alloc::sweep_opaque(
         "Labels::insert",
         || labels(&[("a", "1"), ("c", "3"), ("d", "4"), ("e", "5")]),
-        |labels| labels.insert("b", "2"),
+        |labels| labels.insert("b", "long enough to require owned storage"),
         is_refusal,
         |labels| {
             let end = SampleValue::EndOfSeries;

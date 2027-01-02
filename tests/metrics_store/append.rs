@@ -86,29 +86,47 @@ fn each_failed_allocation_or_cancelled_write_undoes_the_entire_envelope() {
         }
         let mut incoming = envelope(&frames);
         incoming.set_request(99, NOW + HOUR);
-        let mut baseline = fresh();
-        let before = alloc::allocations();
-        baseline.prepare(NOW + SECOND, &incoming).unwrap();
-        let count = alloc::allocations() - before;
-        assert_eq!(baseline.logged(), 1);
-        assert_eq!(baseline.seal(NOW), Err(StoreError::Backpressure));
-        let (_, allocations) = alloc::refuse(0, alloc::Refusal::Onward, || baseline.abort_append());
-        assert_eq!(allocations, 0);
-        assert_unchanged(baseline, fresh(), &incoming);
-        for refusal in [alloc::Refusal::Once, alloc::Refusal::Onward] {
-            for after in 0..count {
-                let mut engine = fresh();
-                let (result, _) =
-                    alloc::refuse(after, refusal, || engine.prepare(NOW + SECOND, &incoming));
-                if result.is_ok() {
-                    // An optional allocation (e.g. the digest cache) may be dispensable.
-                    engine.commit_append().unwrap();
-                } else {
-                    assert_unchanged(engine, fresh(), &incoming);
-                }
+        check_rollback(fresh, incoming);
+    });
+}
+
+#[test]
+fn refusing_a_histogram_copy_undoes_the_envelope() {
+    let initial = envelope(&[Frame::new(1, 1).delta(NOW, "a", "bytes", 2).encode()]);
+    let fresh = || {
+        let mut engine = Engine::new(small(LOGGED), 1, 2, NOW).unwrap();
+        engine.apply(NOW, &initial).unwrap();
+        engine
+    };
+    let incoming = envelope(&[Frame::new(1, 2)
+        .observations(NOW, "a", "latency", 1, 0.5, 1)
+        .encode()]);
+    check_rollback(fresh, incoming);
+}
+
+fn check_rollback(fresh: impl Fn() -> Engine, incoming: Envelope) {
+    let mut baseline = fresh();
+    let before = alloc::allocations();
+    baseline.prepare(NOW + SECOND, &incoming).unwrap();
+    let count = alloc::allocations() - before;
+    assert_eq!(baseline.logged(), 1);
+    assert_eq!(baseline.seal(NOW), Err(StoreError::Backpressure));
+    let (_, allocations) = alloc::refuse(0, alloc::Refusal::Onward, || baseline.abort_append());
+    assert_eq!(allocations, 0);
+    assert_unchanged(baseline, fresh(), &incoming);
+    for refusal in [alloc::Refusal::Once, alloc::Refusal::Onward] {
+        for after in 0..count {
+            let mut engine = fresh();
+            let (result, _) =
+                alloc::refuse(after, refusal, || engine.prepare(NOW + SECOND, &incoming));
+            if result.is_ok() {
+                // An optional allocation (e.g. the digest cache) may be dispensable.
+                engine.commit_append().unwrap();
+            } else {
+                assert_unchanged(engine, fresh(), &incoming);
             }
         }
-    });
+    }
 }
 
 fn wide(id: u64) -> Vec<u8> {
@@ -176,16 +194,25 @@ fn real_placement_decides_each_frame_before_the_write() {
 }
 
 #[test]
-fn without_pressure_one_envelope_matches_the_v1_batch_path() {
-    let mut live = Engine::new(small(LOGGED), 1, 2, NOW).unwrap();
-    let mut direct = Engine::new(small(LOGGED), 1, 2, NOW).unwrap();
+fn an_entire_envelope_reopens_as_blocks_without_populating_the_window() {
+    let world = World::default();
+    let mut live = Engine::new(small(LOGGED), 1, 2, NOW + 71 * SECOND).unwrap();
     let frames: Vec<_> = script().into_iter().map(|sent| sent.frame).collect();
     let record = live.prepare(NOW, &envelope(&frames)).unwrap();
     live.commit_append().unwrap();
-    let range = record_at(&record, 0).unwrap().unwrap();
-    assert!(direct.replay(NOW, &record[range.start..range.end]).unwrap());
-    assert!(same_window(&live, &direct));
-    assert_eq!(flush(&mut live), flush(&mut direct));
+    world
+        .state()
+        .files
+        .insert("00000000000000000001.log".into(), record);
+    let recovered = world.open(small(LOGGED), NOW).unwrap();
+    assert_eq!(
+        recovered.engine().ring_bytes(),
+        Engine::new(small(LOGGED), 1, 2, NOW).unwrap().ring_bytes()
+    );
+    assert_eq!(recovered.engine().covered(), 1);
+    assert_eq!(recovered.engine().logged(), live.logged());
+    assert_eq!(recovered.engine().stream_count(), live.stream_count());
+    check_script(&world.stored(), "one resolved envelope");
 }
 
 #[test]

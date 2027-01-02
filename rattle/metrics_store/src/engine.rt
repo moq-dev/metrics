@@ -1,8 +1,7 @@
 //! The store without its I/O: what may be taken, what a taken batch changes, and what a flush has.
 //!
 //! A host calls `prepare`, writes its result to the log, then calls `commit_append`. For a flush it calls `seal`, compresses the
-//! pages, stores the file, the blocks and the checkpoint, and then calls `commit`. After a restart it calls `restore`,
-//! `seed_page`, `settle` and `replay`, in this order.
+//! pages, stores the file, the blocks and the checkpoint, and then calls `commit`. Restart goes through `Recovery`.
 
 use metrics_block::{BlockHash, Codec, Index, SeriesKind as BlockKind};
 use metrics_compact::set::BlockSet;
@@ -21,7 +20,7 @@ use crate::coverage::{Anchor, Coverage};
 use crate::dedup::{DedupCheckpoint, EmitterWatermark, Known};
 use crate::durable::DurabilityMode;
 use crate::error::StoreError;
-use crate::flush::{Flush, Sealing};
+use crate::flush::{Boundary, Flush, Sealing};
 use crate::frame::{RangeFrame, RangeMeta};
 use crate::historical::SnapshotValue;
 use crate::identity::Identities;
@@ -35,7 +34,9 @@ use crate::tiers::RetentionHorizons;
 
 /// The most samples, and the most events, that a batch has.
 const MAX_BATCH_ITEMS: u32 = 1024;
-const CHECKPOINT_VERSION: u8 = 1;
+const CHECKPOINT_VERSION: u8 = 2;
+/// An untyped end can close several cumulative lifetimes.
+const CUMULATIVE: [StreamKind; 3] = [StreamKind::CumulativeInteger, StreamKind::CumulativeFloat, StreamKind::CumulativeHistogram];
 
 /// Every bound of a store. `new` fills in defaults, and `Engine::new` checks what comes of it.
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
@@ -150,6 +151,7 @@ pub struct Engine {
     now_ms: u64,
     /// When the marks that are stored were read.
     marked_ms: u64,
+    boundary: Option<Boundary>,
     /// The points and events that the ring had given up before they were stored, as of then.
     lost: u64,
     /// The last record of the log that counts.
@@ -195,6 +197,7 @@ impl Engine {
             taken: Taken::nothing(),
             now_ms,
             marked_ms: now_ms,
+            boundary: None,
             lost: 0,
             logged: 0,
             flushed: 0,
@@ -276,10 +279,14 @@ impl Engine {
         let now = self.now_ms.max(now_ms);
         let before = self.status();
         self.window.begin(CollectorTime::new(now)).map_err(|_| StoreError::ClockJump)?;
-        self.coverage.begin();
-        self.append = Some(self.take(now_ms, envelope, Some(before))?);
+        self.coverage.begin(self.has_log());
+        self.append = Some(self.take(now_ms, envelope, before)?);
         if !self.has_log() { return Ok(Vec::new()); }
-        frame(&envelope.encode(self.logged.checked_add(1).ok_or(StoreError::Limit)?, now)?)
+        let append = self.append.as_ref().ok_or(StoreError::Invalid)?;
+        let emitter = append.emitter.ok_or(StoreError::Invalid)?;
+        let emitters = self.dedup.after_install(emitter.emitter_id);
+        crate::record::encode(self.logged.checked_add(1).ok_or(StoreError::Limit)?, envelope, &self.window, &self.coverage,
+            &append.staged, emitter, emitters, &append.ends)
     }
 
     pub fn abort_append(&mut self) {
@@ -292,6 +299,12 @@ impl Engine {
     /// result halts the engine until restart.
     pub fn commit_append(&mut self) -> Result<(), StoreError> {
         let append = self.append.take().ok_or(StoreError::Invalid)?;
+        if append.now_ms == self.marked_ms {
+            if let Some(boundary) = &mut self.boundary {
+                let result = boundary.record(&self.window);
+                self.halt(result).map_err(|_| StoreError::Ambiguous)?;
+            }
+        }
         if let Some(mut publication) = self.window.commit() {
             let now = CollectorTime::new(append.now_ms);
             self.readers.absorb(publication.ring(), now);
@@ -324,8 +337,7 @@ impl Engine {
         Ok(())
     }
 
-    fn take(&mut self, host_ms: u64, envelope: &Envelope, status: Option<(metrics_ring::Stats, u64, u32, usize)>) -> Result<Append, StoreError> {
-        let replay = status.is_none();
+    fn take(&mut self, host_ms: u64, envelope: &Envelope, status: (metrics_ring::Stats, u64, u32, usize)) -> Result<Append, StoreError> {
         let now_ms = self.now_ms.max(host_ms);
         let mut taken = self.taken;
         taken.start(host_ms);
@@ -348,10 +360,8 @@ impl Engine {
                 stage(self.window.get(), &mut self.coverage, &self.staged, &mut staged, import)?;
                 staged.charge(bytes.len());
             }
-            self.catch_up(import, replay)?;
-            let outcome = if replay {
-                self.window.idle().ok_or(StoreError::Invalid)?.ingest(CollectorTime::new(now_ms), &envelope.ring_source, batch)
-            } else { self.window.apply(&envelope.ring_source, batch) };
+            self.catch_up(import)?;
+            let outcome = self.window.apply(&envelope.ring_source, batch);
             match outcome { IngestOutcome::Committed(_) => (), outcome => return Err(of_outcome(outcome)) }
             self.cover(import)?;
             emitter = Some(EmitterWatermark::next(emitter.or(before), id, run, number, now_ms)?);
@@ -361,10 +371,8 @@ impl Engine {
             self.note_full(&mut taken, import)?;
             ends.try_push(Some((self.window.samples().len(), self.window.events().len()))).map_err(|_| StoreError::Allocation)?;
         }
-        Ok(Append { before: status.unwrap_or(self.status()), now_ms, taken, staged, emitter, request: envelope.request, ends })
+        Ok(Append { before: status, now_ms, taken, staged, emitter, request: envelope.request, ends })
     }
-
-    fn cumulative(group: &SeriesGroup) -> Option<StreamKind> { StreamKind::from_series_kind(group.kind()).filter(|kind| kind.is_cumulative()) }
 
     fn find(&self, import: Import<'_>, group: &SeriesGroup, kind: StreamKind) -> Option<SeriesKey> {
         self.window.get().find_series(group.scope(), group.name(), import.source.stamp(group.labels()), kind)
@@ -380,39 +388,51 @@ impl Engine {
 
     /// Moves the live streams of a batch on to what is counted of them, so that they add only what is new. History did
     /// that, or they were gone from the ring.
-    fn catch_up(&mut self, import: Import<'_>, replay: bool) -> Result<(), StoreError> {
+    fn catch_up(&mut self, import: Import<'_>) -> Result<(), StoreError> {
         for group in import.batch.groups() {
-            let Some(kind) = Engine::cumulative(group) else { continue; };
-            let key = self.find(import, group, kind);
-            let id = self.identify(key, import, group, kind)?;
-            let Some(span) = self.coverage.get(id) else { continue; };
-            let live_ms = key.and_then(|key| self.window.get().series(key)?.state.last_ms);
-            if live_ms.map_or(false, |live_ms| live_ms >= span.last.ts_ms) { continue; }
-            let seed = if replay {
-                self.window.idle().ok_or(StoreError::Invalid)?.seed_cumulative_baseline(group.scope(), group.name(), import.source.stamp(group.labels()), span.last.start_ms, span.last.ts_ms, span.last.value.as_point())
-            } else { self.window.seed(group.scope(), group.name(), import.source.stamp(group.labels()), span.last.start_ms, span.last.ts_ms, span.last.value.as_point()) };
-            match seed {
-                // Without room the ring counts nothing of the stream that it can't tell from what was counted.
-                Ok(_) | Err(RingError::Limit) => (),
-                Err(RingError::AllocationFailed) => return Err(StoreError::Allocation),
-                Err(_) => return Err(StoreError::Invalid),
+            if let Some(kind) = StreamKind::from_series_kind(group.kind()) {
+                if kind.is_cumulative() { self.seed_kind(import, group, kind)?; }
+            } else {
+                for kind in CUMULATIVE { self.seed_kind(import, group, kind)?; }
             }
         }
         Ok(())
     }
 
+    fn seed_kind(&mut self, import: Import<'_>, group: &SeriesGroup, kind: StreamKind) -> Result<(), StoreError> {
+        let key = self.find(import, group, kind);
+        let id = self.identify(key, import, group, kind)?;
+        let Some(span) = self.coverage.get(id) else { return Ok(()); };
+        let live_ms = key.and_then(|key| self.window.get().series(key)?.state.last_ms);
+        if live_ms.map_or(false, |live_ms| live_ms >= span.last.ts_ms) { return Ok(()); }
+        let seed = self.window.seed(group.scope(), group.name(), import.source.stamp(group.labels()), span.last.start_ms, span.last.ts_ms, span.last.value.as_point(), span.last.ended);
+        match seed {
+            // Without room the ring counts nothing of the stream that it can't tell from what was counted.
+            Ok(_) | Err(RingError::Limit) => Ok(()),
+            Err(RingError::AllocationFailed) => Err(StoreError::Allocation),
+            Err(_) => Err(StoreError::Invalid),
+        }
+    }
+
     /// Notes how far the streams of a batch are counted now.
     fn cover(&mut self, import: Import<'_>) -> Result<(), StoreError> {
         for group in import.batch.groups() {
-            let Some(kind) = Engine::cumulative(group) else { continue; };
-            let Some(key) = self.find(import, group, kind) else { continue; };
-            let Some(last) = live_anchor(self.window.get(), key)? else { continue; };
-            let id = self.identify(Some(key), import, group, kind)?;
-            if self.coverage.get(id).is_some() { self.coverage.advance(id, last)?; continue; }
-            let first = match self.first_of(key, group)? { Some(first) => first, None => last.copy()? };
-            self.coverage.cover(id, first, last)?;
+            if let Some(kind) = StreamKind::from_series_kind(group.kind()) {
+                if kind.is_cumulative() { self.cover_kind(import, group, kind)?; }
+            } else {
+                for kind in CUMULATIVE { self.cover_kind(import, group, kind)?; }
+            }
         }
         Ok(())
+    }
+
+    fn cover_kind(&mut self, import: Import<'_>, group: &SeriesGroup, kind: StreamKind) -> Result<(), StoreError> {
+        let Some(key) = self.find(import, group, kind) else { return Ok(()); };
+        let Some(last) = live_anchor(self.window.get(), key)? else { return Ok(()); };
+        let id = self.identify(Some(key), import, group, kind)?;
+        if self.coverage.get(id).is_some() { return self.coverage.advance(id, last); }
+        let first = match self.first_of(key, group)? { Some(first) => first, None => last.copy()? };
+        self.coverage.cover(id, first, last)
     }
 
     /// Where the count of a stream begins that this very batch began. That is the start of its lifetime if all since then
@@ -425,8 +445,8 @@ impl Engine {
             if point.timestamp_ms() != first.timestamp_ms { continue; }
             let Some(value) = SnapshotValue::of_point(point.value())? else { continue; };
             return Ok(Some(match (first.kind, first.start_ms) {
-                (PointKind::Start, Some(start_ms)) => Anchor { ts_ms: start_ms.min(first.timestamp_ms), start_ms: first.start_ms, value: value.zero()? },
-                _ => Anchor { ts_ms: first.timestamp_ms, start_ms: first.start_ms, value },
+                (PointKind::Start, Some(start_ms)) => Anchor { ended: false, ts_ms: start_ms.min(first.timestamp_ms), start_ms: first.start_ms, value: value.zero()? },
+                _ => Anchor { ended: false, ts_ms: first.timestamp_ms, start_ms: first.start_ms, value },
             }));
         }
         Ok(None)
@@ -462,7 +482,7 @@ impl Engine {
         if self.append.is_some() { return Err(StoreError::Backpressure); }
         if self.pending.is_some() { return Ok(true); }
         if self.taken.since_ms.is_none() { return Ok(false); }
-        let result = self.make_flush(self.now_ms.max(now_ms));
+        let result = self.make_flush(self.now_ms.max(now_ms), None);
         self.pending = Some(self.halt(result)?);
         self.taken = Taken::nothing();
         Ok(true)
@@ -475,23 +495,30 @@ impl Engine {
     }
 
     fn sealing(&self, token: SealToken, layout: Layout) -> Sealing<'_> {
-        Sealing { ring: self.window.get(), token, since_ms: self.marked_ms, has_lost: self.lost_now() > self.lost, now_ms: self.now_ms, layout }
+        Sealing { ring: self.window.get(), token, since_ms: self.marked_ms, boundary: self.boundary.as_ref(), has_lost: self.lost_now() > self.lost, now_ms: self.now_ms, layout }
     }
 
-    fn make_flush(&mut self, now_ms: u64) -> Result<Flush, StoreError> {
+    fn make_flush(&mut self, now_ms: u64, recovery: Option<&mut Staged>) -> Result<Flush, StoreError> {
         let layout = Layout { codec: Codec::Zstd, page_items: self.config.page_items };
+        if let Some(boundary) = &mut self.boundary { boundary.promote(self.window.get()); }
         let token = self.window.idle().ok_or(StoreError::Invalid)?.seal();
         let sequence = self.flushed.checked_add(1).ok_or(StoreError::Limit)?;
         let mut flush = Flush::new(sequence, token, self.logged, now_ms);
-        // Without a new cursor there is nothing that could tell the block from one that came before.
-        if token.cursor() > self.window.get().flushed_cursor() {
+        if let Some(live) = recovery {
+            // A fresh, disjoint epoch keeps recovered provenance separate from
+            // this process's first live cursor. No ring cursor is consumed.
+            let epoch = (self.ring_epoch() ^ (1u128 << 127)).max(1);
+            let span = metrics_block::CursorSpan { ring_epoch: epoch, min_cursor: self.covered.saturating_add(1), max_cursor: self.logged };
+            live.take(layout, &mut flush.press, Some(span))?;
+        } else if token.cursor() > self.window.get().flushed_cursor() {
             let sealing = self.sealing(token, layout);
             if let Some(root) = self.window.get().root_prefix() { if let Some(draft) = sealing.draft(root, false, None)? { flush.press.add(None, draft)?; } }
             for prefix in sealing.tenants()? { if let Some(draft) = sealing.draft(prefix, true, None)? { flush.press.add(sealing.scope(prefix)?, draft)?; } }
             self.lost = self.lost_now();
             self.marked_ms = self.now_ms;
+            self.boundary = Some(Boundary::new());
         }
-        self.staged.take(layout, &mut flush.press)?;
+        self.staged.take(layout, &mut flush.press, None)?;
         self.dedup.tick(now_ms);
         flush.checkpoint = self.checkpoint(sequence, now_ms)?;
         Ok(flush)
@@ -503,6 +530,7 @@ impl Engine {
         put_u64(&mut out, sequence)?;
         put_u64(&mut out, self.logged)?;
         put_u64(&mut out, now_ms)?;
+        put_u64(&mut out, 0)?; // written, reserved for write order
         self.dedup.write(&mut out)?;
         self.coverage.encode(&mut out)?;
         frame(&out)
@@ -567,13 +595,15 @@ impl Engine {
 
     fn read_checkpoint(&self, checkpoint: &[u8]) -> Result<(u64, u64, u64, DedupCheckpoint, Coverage), StoreError> {
         let mut fields = Fields::new(unframe_whole(checkpoint)?);
-        if fields.u8()? != CHECKPOINT_VERSION { return Err(StoreError::Unsupported); }
+        let version = fields.u8()?;
+        if version != 1 && version != CHECKPOINT_VERSION { return Err(StoreError::Unsupported); }
         let flushed = fields.u64()?;
         let covered = fields.u64()?;
         let sealed_ms = fields.u64()?;
+        if version >= 2 { let _written = fields.u64()?; }
         if flushed == 0 { return Err(StoreError::Corrupt); }
         let dedup = DedupCheckpoint::read(&mut fields, self.config.max_emitters as usize, self.config.max_requests as usize, self.dedup.seed)?;
-        let coverage = Coverage::decode(&mut fields, self.config.max_coverage_bytes, self.dedup.seed)?;
+        let coverage = Coverage::decode(&mut fields, version, self.config.max_coverage_bytes, self.dedup.seed)?;
         fields.finish()?;
         Ok((flushed, covered, sealed_ms, dedup, coverage))
     }
@@ -593,10 +623,11 @@ impl Engine {
             let labels = Stamped { peer: &labels, verified: &[] };
             let scope = Scope::parse(text(header.key.scope)?).map_err(|_| StoreError::Corrupt)?;
             let name = text(header.key.metric)?;
-            let stored = Anchor::of(latest)?;
+            let mut stored = Anchor::of(latest)?;
+            stored.ended = chunk.ends().last() == Some(&stored.ts_ms);
             let id = crate::source::series_id(kind, scope.as_str(), name, labels)?;
             let last = match self.coverage.get(id) { Some(span) if span.last.ts_ms >= stored.ts_ms => &span.last, _ => &stored };
-            match self.window.idle().ok_or(StoreError::Invalid)?.seed_cumulative_baseline(&scope, name, labels, last.start_ms, last.ts_ms, last.value.as_point()) {
+            match self.window.idle().ok_or(StoreError::Invalid)?.seed_cumulative_baseline(&scope, name, labels, last.start_ms, last.ts_ms, last.value.as_point(), last.ended) {
                 Ok(_) | Err(RingError::Limit) => (),
                 Err(RingError::AllocationFailed) => return Err(StoreError::Allocation),
                 Err(_) => return Err(StoreError::Corrupt),
@@ -604,6 +635,8 @@ impl Engine {
         }
         Ok(())
     }
+
+    pub(crate) fn has_forgotten(&self) -> bool { self.coverage.forgotten_ms() != 0 }
 
     /// Ends the seeding. Streams from before what was forgotten count as seen from here on, unless they have a baseline.
     pub fn settle(&mut self) {
@@ -614,20 +647,23 @@ impl Engine {
         self.dedup.set_forgotten_ms(forgotten_ms);
     }
 
-    /// Takes a record of the log again, unless the last flush has it. Records come in the order that they were written.
-    pub fn replay(&mut self, now_ms: u64, payload: &[u8]) -> Result<bool, StoreError> {
-        let (sequence, taken_ms, envelope) = Envelope::decode(payload)?;
-        if sequence <= self.covered { return Ok(false); }
+    /// Recovery owns both the engine and these rows until open succeeds.
+    pub(crate) fn replay(&mut self, live: &mut Staged, sequence: u64, payload: &[u8]) -> Result<(), StoreError> {
+        let mut fields = Fields::new(payload);
+        if sequence == 0 || sequence != fields.u64()? { return Err(StoreError::Corrupt); }
+        if sequence <= self.covered { return Ok(()); }
         if self.logged.checked_add(1) != Some(sequence) { return Err(StoreError::Corrupt); }
-        if self.is_halted { return Err(StoreError::Ambiguous); }
-        if self.pending.is_some() || self.append.is_some() { return Err(StoreError::Backpressure); }
-        self.advance_clock(taken_ms);
-        self.window.idle().ok_or(StoreError::Invalid)?.sweep(CollectorTime::new(self.now_ms.max(now_ms))).map_err(|_| StoreError::ClockJump)?;
-        let result = self.take(now_ms, &envelope, None).and_then(|append| self.publish(append));
-        self.halt(result)?;
-        // The log counts even if the store keeps none any more.
+        let taken = crate::record::decode(&mut fields, live, &mut self.staged, &mut self.coverage, &mut self.dedup)?;
+        fields.finish()?;
+        self.advance_clock(taken);
         self.logged = sequence;
-        Ok(true)
+        Ok(())
+    }
+
+    pub(crate) fn finish_recovery(&mut self, live: &mut Staged, now_ms: u64) -> Result<(), StoreError> {
+        self.settle();
+        self.pending = Some(self.make_flush(self.now_ms.max(now_ms), Some(live))?);
+        Ok(())
     }
 
     /// Whether something isn't in the ring and may not be stored either: history that waits for a flush, or a flush that
@@ -639,12 +675,12 @@ impl Engine {
         if self.is_halted || self.has_unread() { return Err(QueryError::Invalid); }
         let selector = ask.selector();
         let mut reader = Reader::new(ask, range, RetentionHorizons::new(config, now_ms)?)?;
+        if let Some(boundary) = &mut self.boundary { boundary.promote(self.window.get()); }
         let token = self.window.idle().ok_or(QueryError::Invalid)?.seal();
         if token.cursor() <= self.window.get().flushed_cursor() { return Ok((reader, token.cursor())); }
         let sealing = self.sealing(token, Layout { codec: Codec::Raw, page_items: self.config.page_items });
-        // Marks exactly at the previous seal can still be repeated. Loss is marked at now_ms.
+        // Loss is marked at now_ms.
         let mut times = self.taken.times;
-        if self.flushed > 0 { times.add(self.marked_ms); }
         if sealing.has_lost { times.add(self.now_ms); }
         if !times.overlaps(range) { return Ok((reader, token.cursor())); }
         let filter = Some((ask, range));
@@ -760,7 +796,8 @@ impl Engine {
 /// The number of the flush that a checkpoint is of.
 pub fn checkpoint_sequence(checkpoint: &[u8]) -> Result<u64, StoreError> {
     let mut fields = Fields::new(unframe_whole(checkpoint)?);
-    if fields.u8()? != CHECKPOINT_VERSION { return Err(StoreError::Unsupported); }
+    let version = fields.u8()?;
+    if version != 1 && version != CHECKPOINT_VERSION { return Err(StoreError::Unsupported); }
     fields.u64()
 }
 

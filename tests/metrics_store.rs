@@ -2,6 +2,8 @@
 mod alloc;
 #[path = "metrics_store/append.rs"]
 mod append;
+#[path = "metrics_store/bench.rs"]
+mod bench;
 #[path = "common/fuzz.rs"]
 mod fuzz;
 #[path = "metrics_store/host.rs"]
@@ -10,6 +12,8 @@ mod host;
 mod range;
 #[path = "metrics_store/ranged.rs"]
 mod ranged;
+#[path = "metrics_store/recovery.rs"]
+mod recovery;
 #[path = "metrics_store/world.rs"]
 mod world;
 #[path = "../rattle/metrics_block/ffi/zstd.rs"]
@@ -584,7 +588,7 @@ fn a_flush_that_fails_goes_on_with_the_same_blocks() {
 }
 
 #[test]
-fn an_outage_longer_than_the_window_splits_a_batch() {
+fn an_outage_longer_than_the_window_does_not_reclassify_a_live_batch() {
     let world = World::default();
     let edge = source(5, Some("a"), PrincipalRole::Tenant, &[("node", "eu-1")]);
     let mut driver = world.open(small(LOGGED), NOW).unwrap();
@@ -605,25 +609,13 @@ fn an_outage_longer_than_the_window_splits_a_batch() {
     assert_eq!(stored.total("requests"), 45);
     assert_eq!(stored.total("hits"), 3);
     assert_eq!(stored.events.len(), 2);
-    let mut identity = 5u64.to_le_bytes().to_vec();
-    identity.extend(77u128.to_le_bytes());
-    identity.extend(1u64.to_le_bytes());
-    let digest = metrics_block::BlockHash::of(&identity).unwrap();
     for chunk in &stored.chunks {
-        // What the transport verified is still there, although the batch never said it.
         assert_eq!(chunk.labels, [("node".to_owned(), "eu-1".to_owned())]);
-        let is_history = chunk.times == [NOW];
-        assert_eq!(
-            stored.imports[&chunk.key],
-            if is_history {
-                vec![(digest.high, digest.low)]
-            } else {
-                vec![]
-            }
-        );
-        assert_eq!(stored.cursors[&chunk.key].is_empty(), is_history);
+        assert_eq!(chunk.times, [NOW, NOW + 50 * SECOND]);
+        assert!(stored.imports[&chunk.key].is_empty());
+        assert_eq!(stored.cursors[&chunk.key].len(), 1);
     }
-    assert_eq!(stored.chunks.len(), 4);
+    assert_eq!(stored.chunks.len(), 2);
     assert_eq!(
         driver.append(
             now_ms,
@@ -632,7 +624,7 @@ fn an_outage_longer_than_the_window_splits_a_batch() {
         ),
         AppendOutcome::Duplicate
     );
-    // The grant came back with the frames, and wasn't widened.
+    // Fresh input is still checked against the authenticated grant.
     assert_eq!(
         driver.append(
             now_ms,
@@ -1537,15 +1529,20 @@ fn damage_is_refused_and_never_cut_off() {
     while let Some(record) = record_at(&whole[log], at).unwrap() {
         (last, at) = (at, record.next);
     }
+    let published = world.state().objects.clone();
     for len in last..whole[log].len() {
+        let world = World::default();
         let mut files = whole.clone();
         files.get_mut(log).unwrap().truncate(len);
         world.state().files = files;
+        world.state().objects = published.clone();
         let driver = recover(&world).unwrap();
         assert_eq!(
-            (driver.engine().logged(), world.state().files[log].len()),
-            (3, last)
+            (driver.engine().logged(), driver.engine().covered()),
+            (3, 3)
         );
+        assert!(!world.state().files.contains_key(log));
+        assert_eq!(world.stored().total("hits"), 3);
     }
     // Nothing but a store's own files may be there, and a missing one is no fresh start.
     world.state().files = whole.clone();
@@ -1702,9 +1699,9 @@ fn streams_beyond_what_is_remembered_have_no_spike() {
     }
 }
 
-/// The log of a store with room for more is replayed in as many flushes as it takes.
+/// One recovery flush covers the log even when the new window could not hold it.
 #[test]
-fn a_log_that_is_too_long_for_the_window_is_flushed_on_the_way() {
+fn a_log_that_is_too_long_for_the_window_is_one_flush() {
     let world = World::default();
     let mut driver = world
         .open(
@@ -1724,7 +1721,7 @@ fn a_log_that_is_too_long_for_the_window_is_flushed_on_the_way() {
     assert_eq!(driver.engine().flushed(), 0);
     drop(driver);
     let mut driver = world.open(small(LOGGED), NOW + 10 * SECOND).unwrap();
-    assert!(driver.engine().flushed() > 2);
+    assert_eq!(driver.engine().flushed(), 1);
     driver.flush(NOW + 10 * SECOND).unwrap();
     assert_eq!(world.stored().total("hits"), 10_000);
 }
@@ -2047,17 +2044,6 @@ fn hostile_store_decoders_are_bounded() {
         per_byte: 24,
         fixed: 4096,
     };
-    const REPLAY_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
-        // The wire decoder's densest valid marker holds 136 bytes for two encoded bytes, as FRAME_HEAP records.
-        per_byte: 72,
-        fixed: 16 * 1024,
-    };
-    const HISTORY_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
-        // A timestamp mutation can stage all 1024 markers as history. Growing the
-        // 144-byte Row vector holds 512 + 1024 slots alongside the decoded batch.
-        per_byte: REPLAY_HEAP.per_byte + (512 + 1024) * 144 / (1024 * 2),
-        fixed: REPLAY_HEAP.fixed,
-    };
     const SOURCE_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
         per_byte: 18,
         fixed: 4096,
@@ -2252,20 +2238,13 @@ fn hostile_store_decoders_are_bounded() {
     };
     let marker_payload = record_payload(&marker_envelope);
     let replay_payload = record_payload(&replay_envelope);
-    let read_replay = |data: &[u8], now, heap: fuzz::HeapLimit| {
-        let mut engine = Engine::new(replay_config, 5, 6, now).unwrap();
-        let result = heap.check(data.len(), || engine.replay(now, data));
-        if let Err(error) = &result {
-            assert_ne!(*error, StoreError::Allocation);
-        }
-        result.is_ok()
-    };
-    assert!(read_replay(&marker_payload, NOW, REPLAY_HEAP));
-    assert!(read_replay(&marker_payload, NOW + HOUR, HISTORY_HEAP));
-    assert!(read_replay(&replay_payload, NOW, REPLAY_HEAP));
+    let read_replay = |data: &[u8], now| recovery::read_checked(replay_config, now, data).is_ok();
+    assert!(read_replay(&marker_payload, NOW));
+    assert!(read_replay(&marker_payload, NOW + HOUR));
+    assert!(read_replay(&replay_payload, NOW));
     fuzz::cases("engine replay", 300, |rng| {
-        read_replay(&fuzz::mutate(rng, &marker_payload), NOW, HISTORY_HEAP);
-        read_replay(&fuzz::mutate(rng, &replay_payload), NOW, REPLAY_HEAP);
+        read_replay(&fuzz::mutate(rng, &marker_payload), NOW);
+        read_replay(&fuzz::mutate(rng, &replay_payload), NOW);
     });
 
     let read_source = |data: &[u8]| {

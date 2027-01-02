@@ -1,26 +1,22 @@
-// Replay a frame log of SDK-encoded samples through the real store. This works even
-// on a server with no network ingest adapter, before and after a flush.
+// Feed SDK frames to the test server, then reopen its synced log with the
+// production server. The fixture contains no store format or placement logic.
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { load } from "../../js/metrics/generated/index.mjs";
-import { ask, call, fresh, health, start, stop } from "./host.mjs";
+import { CERTS, ask, call, fresh, health, populated, start, stop } from "./host.mjs";
 
-function record(time, frames, sequence) {
-	const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32LE(n >>> 0); return b; };
-	const u64 = (n) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return b; };
-	const sized = (b) => Buffer.concat([u32(b.length), b]);
-	const relay = Buffer.concat([u64(1), Buffer.from([0, 1]), u32(0)]);
-	const payload = Buffer.concat([u64(sequence), u64(time), sized(relay), Buffer.of(0), u32(frames.length), ...frames.map(sized)]);
-	let crc = -1;
-	for (const byte of payload) {
-		crc ^= byte;
-		for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0x82f63b78 : 0);
-	}
-	return Buffer.concat([u32(payload.length), u32(~payload.length), payload, u32(~crc)]);
+export function startPopulated(data, ...more) {
+	return populated(["serve", "--listen", "127.0.0.1:0", "--data-dir", data, "--cert-dir", CERTS, "--durability", "frame-log", ...more], data);
 }
 
-export async function sampleLog(data, time, populate, batch = 1024) {
+async function finish(server, source) {
+	if (source === "blocks") return stop(server);
+	server.child.kill("SIGKILL");
+	assert.equal((await server.ended).signal, "SIGKILL");
+}
+
+export async function sampleFrames(data, time, populate, batch = 1024) {
 	const api = await load();
 	const { metrics_sdk: sdk, metrics_wire: wire, types } = api;
 	const text = (s) => api.copy(new TextEncoder().encode(s));
@@ -32,30 +28,33 @@ export async function sampleLog(data, time, populate, batch = 1024) {
 		return fields[0];
 	};
 	const frames = [];
+	const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };
 	const add = (scope, name, pairs, kind, value, ages = [2, 1, 0]) => api.arena(() => {
 		const samples = ages.map((ago, i) => sdk.BatchSample.make({
 			timestamp_ms: BigInt(time - Math.round(1000 * ago)), start_ms: types.Option_u64.make("None", {}), labels: labels({}),
 			kind: wire.SeriesKind.make(kind, { window_ms: 1000n }), value: value(ago, i),
 		}));
-		frames.push(api.copyBytes(ok(sdk.encode_batch(1n, BigInt(frames.length + 1), text(scope), text(name), labels(pairs),
-			types.Vec_metrics_sdk_api_BatchSample.make(samples), types.Vec_metrics_sdk_api_BatchEvent.make([])))));
+		const frame = api.copyBytes(ok(sdk.encode_batch(1n, BigInt(frames.length + 1), text(scope), text(name), labels(pairs),
+			types.Vec_metrics_sdk_api_BatchSample.make(samples), types.Vec_metrics_sdk_api_BatchEvent.make([]))));
+		frames.push(Buffer.concat([u32(frame.length), frame, u32(samples.length)]));
 	});
 	const histogram = (values, scale) => sdk.BatchValue.make("Histogram", {
 		_0: ok(sdk.sketch_histogram(api.copy(new Uint8Array(values.buffer)), scale, 160)),
 	});
 	populate(add, sdk, histogram);
-	mkdirSync(join(data, "log"), { recursive: true });
+	mkdirSync(data, { recursive: true });
 	const records = [];
 	for (let i = 0; i < frames.length; i += batch) {
-		records.push(record(time, frames.slice(i, i + batch), records.length + 1));
+		const group = frames.slice(i, i + batch);
+		records.push(u32(group.length), ...group);
 	}
-	writeFileSync(join(data, "log", "00000000000000000001.log"), Buffer.concat(records));
+	writeFileSync(join(data, "samples"), Buffer.concat(records));
 }
 
 // One observation per bucket. A range of 6,400 steps repeats this histogram
 // often enough to exceed even a 16 MiB TCP send buffer.
 export function wideHistogram(data, time) {
-	return sampleLog(data, time, (add, sdk, histogram) => {
+	return sampleFrames(data, time, (add, sdk, histogram) => {
 		const values = Float64Array.from({ length: 64 }, (_, i) => 2 ** ((i + 0.5) / 64));
 		add("soak0/api", "duration", {}, "DeltaHistogram", () => histogram(values, 6), [0]);
 	});
@@ -100,13 +99,13 @@ export async function lossMarks() {
 	for (const refused of ["soak1/api", "soak0/other"]) {
 		const data = fresh("loss");
 		const startMs = Math.floor(Date.now() / 1000) * 1000;
-		await sampleLog(data, startMs, (add, sdk) => {
+		await sampleFrames(data, startMs, (add, sdk) => {
 			const gauge = (n) => () => sdk.BatchValue.make("GaugeInt", { _0: n });
 			add("soak0/api", "load", {}, "GaugeInt", gauge(7n), [0]);
 			add(refused, "load", {}, "GaugeInt", gauge(8n), [0]);
 		});
 		for (const source of ["ring", "blocks"]) {
-			const server = await start("serve", data, "--max-children-per-prefix", "1");
+			const server = source === "ring" ? await startPopulated(data, "--max-children-per-prefix", "1") : await start("serve", data, "--max-children-per-prefix", "1");
 			const end = Math.ceil((await health(server)).now_ms / 1000);
 			const params = new URLSearchParams({ query: "load", start: startMs / 1000, end, step: 1 });
 			const shed = ["cardinality_shed"];
@@ -120,7 +119,7 @@ export async function lossMarks() {
 			const native = await ask(server, "metrics('soak0/**', 'load') | raw | sum", startMs, end * 1000 + 1, { token: "reader" });
 			assert.equal(native.status, 200, native.text);
 			assert.deepEqual(native.body.quality.flags, own ? shed : [], source);
-			await stop(server);
+			await finish(server, source);
 		}
 	}
 }
@@ -128,9 +127,9 @@ export async function lossMarks() {
 export async function dashboard() {
 	const data = fresh("dashboard");
 	const t = Math.floor(Date.now() / 1000) - 2 + 0.007;
-	await sampleLog(data, Math.round(t * 1000), dashboardData);
+	await sampleFrames(data, Math.round(t * 1000), dashboardData);
 	for (const source of ["ring", "blocks"]) {
-		const server = await start("serve", data);
+		const server = source === "ring" ? await startPopulated(data) : await start("serve", data);
 		const read = async (route, params, method = "GET", token = "reader", want = 200) => {
 			const encoded = new URLSearchParams(params).toString();
 			const path = "/api/v1/" + route + (method === "GET" ? "?" + encoded : "");
@@ -284,6 +283,6 @@ export async function dashboard() {
 		assert.deepEqual((await read("label/zone/values", { limit: "1" })).data, ["east"]);
 		await read("labels", { "match[]": "sum(queue)" }, "GET", "reader", 400);
 		assert.equal((await health(server)).readers, 0);
-		await stop(server);
+		await finish(server, source);
 	}
 }

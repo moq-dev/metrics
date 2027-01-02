@@ -753,17 +753,17 @@ impl HotRing {
     /// The labels are as for `find_series`. Readers see the series once it has a sample.
     /// Without room for it, streams from before the snapshot count as seen, so its next sample adds nothing.
     /// This is for the collector's own storage, and checks no grant.
-    pub fn seed_cumulative_baseline(&mut self, scope: &metrics_core::Scope, name: &str, labels: Stamped<'_>, start_ms: Option<u64>, last_ms: u64, last: SamplePointValue<'_>) -> Result<bool, RingError>
+    pub fn seed_cumulative_baseline(&mut self, scope: &metrics_core::Scope, name: &str, labels: Stamped<'_>, start_ms: Option<u64>, last_ms: u64, last: SamplePointValue<'_>, ended: bool) -> Result<bool, RingError>
         ensures repaid { specs.ledger.Repays self.old self.new }
     {
         let mut log = Journal::new();
         let start = self.mark(&log);
-        let result = self.seed_into(&mut log, scope, name, labels, start_ms, last_ms, last);
+        let result = self.seed_into(&mut log, scope, name, labels, start_ms, last_ms, last, ended);
         if result.is_ok() { self.commit(&log, 0, log.len()); } else { self.undo(&mut log, start); }
         result
     }
 
-    fn seed_into(&mut self, log: &mut Journal, scope: &metrics_core::Scope, name: &str, labels: Stamped<'_>, start_ms: Option<u64>, last_ms: u64, last: SamplePointValue<'_>) -> Result<bool, RingError>
+    fn seed_into(&mut self, log: &mut Journal, scope: &metrics_core::Scope, name: &str, labels: Stamped<'_>, start_ms: Option<u64>, last_ms: u64, last: SamplePointValue<'_>, ended: bool) -> Result<bool, RingError>
         ensures repaid { specs.ledger.Repays self.old self.new }
     {
         if !metrics_core::valid_text(name, metrics_wire::model::MAX_NAME_BYTES) { return Err(RingError::InvalidName); }
@@ -799,7 +799,7 @@ impl HotRing {
                 };
                 if !log.note(Op::State(id, series.state)) { return Err(RingError::AllocationFailed); }
                 if snapshot.is_some() && !log.note(Op::Snapshot(id, old)) { return Err(RingError::AllocationFailed); }
-                self.rebase(id, start_ms, last_ms, value, snapshot);
+                self.rebase(id, start_ms, last_ms, value, snapshot, ended);
                 Ok(true)
             }
             Err(error) => { self.forget_seed(last_ms); Err(error) }
@@ -825,11 +825,11 @@ impl HotRing {
     }
 
     /// Puts a snapshot in the place of the last one of a series.
-    fn rebase(&mut self, id: SeriesId, start_ms: Option<u64>, last_ms: u64, value: Option<CounterValue>, snapshot: Option<ExpHistogram>)
+    fn rebase(&mut self, id: SeriesId, start_ms: Option<u64>, last_ms: u64, value: Option<CounterValue>, snapshot: Option<ExpHistogram>, ended: bool)
         ensures repaid { specs.ledger.Repays self.old self.new }
     {
         if let Some(copy) = snapshot { self.undo_one(Op::Snapshot(id, Some(copy))); }
-        self.tables.set_baseline(id, start_ms, last_ms, value);
+        self.tables.set_baseline(id, start_ms, last_ms, value, ended);
     }
 }
 
@@ -880,9 +880,9 @@ impl Window {
         Ok(())
     }
 
-    pub fn seed(&mut self, scope: &metrics_core::Scope, name: &str, labels: Stamped<'_>, start_ms: Option<u64>, last_ms: u64, last: SamplePointValue<'_>) -> Result<bool, RingError> {
+    pub fn seed(&mut self, scope: &metrics_core::Scope, name: &str, labels: Stamped<'_>, start_ms: Option<u64>, last_ms: u64, last: SamplePointValue<'_>, ended: bool) -> Result<bool, RingError> {
         if self.pending.is_none() { return Err(RingError::InvalidKind); }
-        self.ring.seed_into(&mut self.log, scope, name, labels, start_ms, last_ms, last)
+        self.ring.seed_into(&mut self.log, scope, name, labels, start_ms, last_ms, last, ended)
     }
 
     pub fn apply(&mut self, source: &Source, batch: &Batch) -> IngestOutcome {
@@ -971,6 +971,12 @@ impl Window {
     /// between frames. Taking the journal ends the possibility of rollback.
     pub fn commit(&mut self) -> Option<Publication<'_>> {
         let write = self.pending.take()?;
+        // Even an envelope containing only loss marks needs a nonempty
+        // cursor span so that a flush can publish those marks exactly once.
+        if self.ring.cursor.saturating_sub(1) == self.ring.flushed &&
+            (!self.trace.marks.is_empty() || write.events.results.iter().any(|result| matches!(result, crate::event::EventResult::Dropped(_, _)))) {
+            self.ring.cursor = self.ring.cursor.saturating_add(1);
+        }
         self.ring.rollback_ms = None;
         Some(Publication { ring: &mut self.ring, log: &mut self.log, trace: &self.trace, write, at: 0, samples: 0, events: 0, marks: 0, results: 0 })
     }

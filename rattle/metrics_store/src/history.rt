@@ -14,7 +14,7 @@ use crate::source::{FrameSource, block_labels, import_digest, series_id};
 use crate::staged::{Staged, Stream, copy_scope};
 use crate::table::Table;
 
-const KINDS: [StreamKind; 8] = [
+pub(crate) const KINDS: [StreamKind; 8] = [
     StreamKind::DeltaInteger, StreamKind::DeltaFloat, StreamKind::DeltaHistogram,
     StreamKind::CumulativeInteger, StreamKind::CumulativeFloat, StreamKind::CumulativeHistogram,
     StreamKind::GaugeInteger, StreamKind::GaugeFloat,
@@ -59,7 +59,7 @@ pub(crate) fn live_anchor(ring: &HotRing, key: SeriesKey) -> Result<Option<Ancho
         (None, Some(value)) => Some(SnapshotValue::Counter(value)),
         (None, None) => None,
     };
-    Ok(value.map(|value| Anchor { ts_ms, start_ms: series.state.start_ms, value }))
+    Ok(value.map(|value| Anchor { ended: series.over_ms().is_some(), ts_ms, start_ms: series.state.start_ms, value }))
 }
 
 /// A cumulative stream that a batch has history of.
@@ -164,12 +164,12 @@ fn stage_increases(coverage: &mut Coverage, staged: &mut Staged, batch: BlockHas
 fn stage_series(coverage: &mut Coverage, staged: &mut Staged, batch: BlockHash, work: &Work<'_>, series: SnapshotSeries) -> Result<(), StoreError> {
     let stream = &work.stream;
     let (Some(first), Some((last, last_start_ms))) = (series.first(), series.last()) else { return Ok(()); };
-    let last = Anchor { ts_ms: last.ts_ms, start_ms: last_start_ms, value: last.value.copy()? };
+    let last = Anchor { ended: false, ts_ms: last.ts_ms, start_ms: last_start_ms, value: last.value.copy()? };
     // The first snapshot of a lifetime that is new has all since its start.
     let opened_ms = if first.is_opening { first.start_ms } else { None };
     let first = match opened_ms {
-        Some(start) => Anchor { ts_ms: start.min(first.ts_ms), start_ms: first.start_ms, value: first.value.zero()? },
-        None => Anchor { ts_ms: first.ts_ms, start_ms: first.start_ms, value: first.value.copy()? },
+        Some(start) => Anchor { ended: false, ts_ms: start.min(first.ts_ms), start_ms: first.start_ms, value: first.value.zero()? },
+        None => Anchor { ended: false, ts_ms: first.ts_ms, start_ms: first.start_ms, value: first.value.copy()? },
     };
     let reaches_back = work.counted.map_or(true, |(counted, _)| first.ts_ms < counted);
     if reaches_back && opened_ms.is_none() {
@@ -188,19 +188,25 @@ fn stage_series(coverage: &mut Coverage, staged: &mut Staged, batch: BlockHash, 
     coverage.cover(stream.id, first, last)
 }
 
+/// The ring numbers events independently per scope and emitter run.
+pub(crate) fn event_id(scope: &str, emitter: u64, run: u128, seq: u64) -> Result<BlockHash, StoreError> {
+    let mut text = Vec::new();
+    put_bytes(&mut text, scope.as_bytes())?;
+    put_u64(&mut text, emitter)?;
+    put_u128(&mut text, run)?;
+    put_u64(&mut text, seq)?;
+    BlockHash::of(&text).map_err(of_block)
+}
+
 fn stage_events(previous: &Staged, staged: &mut Staged, import: Import<'_>, batch: BlockHash) -> Result<(), StoreError> {
     let emitter = import.source.emitter_id();
     let run = import.batch.run_id();
     for event in import.batch.events() {
         if !import.is_history(event.timestamp_ms()) { continue; }
-        let mut text = Vec::new();
-        put_bytes(&mut text, event.scope().as_str().as_bytes())?;
-        put_u64(&mut text, emitter)?;
-        put_u128(&mut text, run)?;
-        put_u64(&mut text, event.seq())?;
+        let id = event_id(event.scope().as_str(), emitter, run, event.seq())?;
         let mut fields = Vec::new();
         for field in event.fields() { fields.try_push((copy_text(field.key())?, copy_text(field.value())?)).map_err(|_| StoreError::Allocation)?; }
-        staged.event(previous, batch, BlockHash::of(&text).map_err(of_block)?, Event {
+        staged.event(previous, batch, id, Event {
             scope: copy_scope(event.scope())?, kind: copy_text(event.kind())?, ts_ms: event.timestamp_ms(), emitter, run, seq: event.seq(),
             labels: block_labels(import.source.stamp(event.labels()))?, fields,
         })?;

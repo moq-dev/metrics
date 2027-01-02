@@ -72,11 +72,10 @@ fn restarted() -> Result<bool, StoreError> {
     let mut later = small_engine()?;
     later.restore(file.checkpoint())?;
     later.settle();
-    if !later.replay(NOW_MS + 10, log.get(record.start..record.end).unwrap_or(b""))? { return Ok(false); }
-    let ring = later.ring();
-    let total = ring.next_series(None).and_then(|series| ring.series_total(series));
-    // The first 5 are in the block, and the ring goes on from there.
-    Ok(later.logged() == 2 && total == Some(CounterValue::Integer(3)) && later.admit(NOW_MS + 10, &first) == Err(StoreError::Duplicate))
+    let mut live = crate::staged::Staged::new();
+    later.replay(&mut live, 2, log.get(record.start..record.end).unwrap_or(b""))?;
+    later.finish_recovery(&mut live, NOW_MS + 10)?;
+    Ok(later.logged() == 2 && later.ring().series_count() == 0 && later.page().is_some() && later.admit(NOW_MS + 10, &first) == Err(StoreError::Duplicate))
 }
 
 pub fn durability_case(_data: &[u8]) -> bool { restarted() == Ok(true) }

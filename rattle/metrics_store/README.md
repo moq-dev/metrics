@@ -8,7 +8,7 @@ There is no default. `StoreConfig::new` takes a `DurabilityMode`:
 
 | Mode | A batch counts once | A crash loses |
 | --- | --- | --- |
-| `DurableFrameLog` | its frame is in the log and the log is synced | Nothing that was acknowledged |
+| `DurableFrameLog` | its resolved envelope is in the synced log | Nothing that was acknowledged |
 | `HaMicroBlockOnly { ha_confirmed: true }` | the window has it | What came since the last flush, so a second collector has to take the same batches. `false` is refused |
 
 The test adapter reports four possible outcomes for an append.
@@ -20,17 +20,17 @@ The test adapter reports four possible outcomes for an append.
 
 ## Appending an envelope
 
-A host can call `admit` before an optional flush to reject unauthorized or repeated input early. Only `prepare` determines whether the envelope fits. It applies each fresh frame once, journals the live changes and cumulative coverage, then encodes the existing v1 record. A refusal undoes the whole envelope. The initial sweep may still remove expired data and advance the collector clock. A flushed, ended series may give up its slot. When a Delta histogram displaces unflushed buckets, those bytes still count toward the store budget. A flushed point releases its bytes and a folded point pays only for the merged buckets.
+A host can call `admit` before an optional flush to reject unauthorized or repeated input early. Only `prepare` determines whether the envelope fits. It applies each fresh frame once, journals the live changes and cumulative coverage, then encodes one [v2 record](src/record.rt) from those results. A refusal undoes the whole envelope. The initial sweep may still remove expired data and advance the collector clock. A flushed, ended series may give up its slot. When a Delta histogram displaces unflushed buckets, those bytes still count toward the store budget. A flushed point releases its bytes and a folded point pays only for the merged buckets.
 
 In logged mode the host calls `Journal::append`, writes the prepared record and acknowledges the synced length with `appended`. On any error it calls `abort_append`. Only the journal decides whether repair is needed. After acknowledgement, or immediately in memory-only mode, the host calls `commit_append` to publish live deltas, history rows, deduplication and the footer charge. The reader queue drains once per fresh frame with that frame’s marks. Commit makes no placement decisions. The coverage undo buffer keeps its capacity for the next append. If publishing runs out of memory the engine halts. Readers cannot take a new cut or poll a subscription during a pending write.
 
-Replay still uses the original frames. A checkpoint does not capture every live placement decision, so under pressure a restart can produce a different result. The journal alone does not keep every unflushed point in the window.
+The log preserves acknowledged contributions even when they outgrow the window. A running window can still evict unflushed data under pressure. [Pinning unflushed items](../../quest/m3/ring-unflushed-pin-guards.md) tracks that separate live-path limitation.
 
 ## The directory
 
 | File | What it has |
 | --- | --- |
-| `<first record>.log` | Records of the log. Each has its number, when it was taken, the authenticated source, the frames as they came, and a CRC-32C |
+| `<first record>.log` | One framed record per accepted envelope, with its sequence number, collector time and resolved contributions |
 | `<flush>.flush` | All blocks of one flush and its checkpoint. This file is the commit point |
 | `checkpoint` | The checkpoint of the last flush whose blocks are all in the object store |
 | `lock` | Keeps a second process out |
@@ -39,18 +39,22 @@ Before appending, the host asks `Journal::append` to reserve a segment and mark 
 
 `Journal::next` gives one operation at a time. Supply compressed pages to the engine and call `persisted` only after each successful durable write. A flush seals the window once, compresses the pages, writes the flush file, stores each block under its name if nothing has that name yet, and replaces the checkpoint. Only then does it tell the ring that the span is stored, and removes the log that the flush covers. After an error the next call goes on with the same bytes where the last one stopped, and until then new batches are refused.
 
-A checkpoint has the batches that count, the HTTP requests that can't be repeated yet, what is counted of each cumulative stream, and the clock. Emitters and requests are indexed by identity and by time in memory. Checkpoints still write each list in insertion order, including when the timestamps tie. On a retry, the store checks authorization for every batch and only charges the ring for new ones.
+### Records and checkpoints
+
+Both use a little-endian 32-bit length, its complement, the payload and a CRC-32C of the payload. A log payload starts with the sequence and collector time (two 64-bit integers). In v1 the next 32 bits give a nonempty frame source's length. In v2 they are zero and the next byte is 2.
+
+The [record](src/record.rt) stores the resulting emitter runs and batch windows, active emitter count and optional request digest and expiry. A skipped frame takes one byte. Each fresh frame records its sample and event outcomes in input order. A kept or folded point refers to a target defined on first use in this envelope, with kind, overflow class, scope, metric, stamped labels and any latest cumulative snapshot. Point times are distances from the collector time and intervals are distances from the sample. Rows carry resolved increases and resets. Ends name the matched kinds. Drops and folds retain the marked prefix. Kept events carry their fields and identity. Resolved history follows with its own ranges, imports, marks and rows. The last section carries the edits to cumulative coverage in application order.
+
+[Checkpoint](src/engine.rt) v2 begins with a version byte and four little-endian 64-bit integers, in order `flushed`, `covered`, `sealed_ms` and `written`. The writer emits zero for `written` and readers accept any value. Deduplication tables follow in insertion order, including ties. Each coverage entry keeps the first and last snapshots and whether the stream ended. Live snapshots at the same timestamp replace one another in log order. A v1 checkpoint lacks `written` and the ended flag. The reader treats those streams as open.
 
 ## After a crash
 
 Pass every regular filename to `Recovery::discover` before touching any staging file. Reject non-files and unrecognized names. `Recovery::advance` takes the result of one operation and asks for the next. Only a missing checkpoint means absence. A failed read stops recovery. Discard the recovery, journal and engine together on failure.
 
-Recovery proceeds in this order.
-
-1. It restores the checkpoint of the last flush file. If the flush was cut off, it stores the rest first.
-2. It seeds the last totals of cumulative streams from the flush files that are still here. Only then are older streams marked as forgotten, so the first sample after a restart makes no spike.
-3. It cuts off a torn record at the very end of the log. Damage anywhere else is an error, and the files stay as they are.
-4. It replays the records after the checkpoint with the sources that they came with. What fell out of the window meanwhile becomes history, and the rest goes to the window. Both parts and the identity of the batch are in one flush.
+1. Restore the newest flush file's checkpoint. Check the sequence and checksum of every complete log record before changing any files. Skip covered records, including v1. **If a v1 record remains uncovered, open and flush with the old version before upgrading.** Its input frames cannot tell the new reader what the old window kept.
+2. Decode uncovered v2 records directly into live and history rows in log order. Lengths used for reservations must fit the remaining checked payload. Temporary storage scales with the log and recent flush files. Recovery never applies a batch to the ring or admits its history again.
+3. Discard staging files, truncate only a torn final record and finish publishing a previous flush if necessary. Publish all uncovered records as one flush, with a fresh epoch for live blocks and separate history blocks. A crash after writing that flush resumes publication of its exact bytes.
+4. Start with no recovered samples or events in the window. Coverage supplies cumulative baselines on demand. When coverage has forgotten streams, recent flush files can seed their baselines, newest first. Retire covered segments only after publication.
 
 The window keeps `window_ms`, 15 minutes if nothing else is said, and a flush has to come more often than that.
 
@@ -205,6 +209,7 @@ rustc --edition=2024 -Copt-level=3 --test tests/metrics_store.rs --extern "metri
 | Two collectors of the same batches each have exactly what they acknowledged, whether one of them fails or both do. With a log that is all of it. Without one, each crash loses less than `flush_ms` of batches, and never one from before a batch that it kept. | **Tested** in both modes with random failures and crashes of both at any write, also of a recovery, a flush or a compaction, with clocks that leap, and counters that restart at their first sample. Answers, live frames and the blocks themselves are held against a list of the batches. The simulation covers samples that age out before the next flush. |
 | A killed process loses no batch that it acknowledged. | **Tested** with `SIGKILL` and real files. A loss of power isn't tested. |
 | A flush that is tried again writes the same blocks, and the log goes last. | **Tested** with a failure at each write of a flush. |
+| A restart preserves resolved contributions and duplicate protection. | **Tested** by [randomized comparisons](../../tests/metrics_store/recovery.rs) of live and recovered blocks, crashes at every recovery write, repaired-checksum mutations, version fixtures and allocation refusals. |
 | Damage to a log, a flush file or a checkpoint is refused, and changes no file. | **Tested** by flipping each single bit of them. |
 | Totals don't depend on how an import is cut, on its order, or on flushes in between, also after rollups. | **Tested** with random histories against a plain sum, and through compaction. |
 | An import that runs out of memory changes nothing, and costs nothing for other series. | **Tested** by refusing each allocation in turn, and by counting them. |

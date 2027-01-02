@@ -147,3 +147,35 @@ fn append(root: &Directory) -> Result<(), Errno> {
     if !once { return Err(INVALID); }
     Ok(())
 }
+
+/// Feed SDK frames to the live server before its first query. Only this
+/// test binary reads the fixture. Production reopens its log after a crash.
+#[partial]
+#[unconfined]
+pub fn populate(store: &crate::store::Store, data: &Directory) -> Result<(), Errno> {
+    use metrics_core::{Grant, PrincipalRole};
+    use metrics_store::{Envelope, FrameSource};
+    let source = FrameSource::new(1, Grant::Root, PrincipalRole::Relay, metrics_wire::Labels::empty()).encode().map_err(|_| INVALID)?;
+    let bytes = data.read_file("samples")?;
+    let mut rest = bytes.as_slice();
+    while !rest.is_empty() {
+        let count = length(&mut rest)?;
+        let mut envelope = Envelope::new(&source).map_err(|_| INVALID)?;
+        let mut samples = 0u64;
+        for _ in 0..count {
+            let len = length(&mut rest)?;
+            let (frame, next) = rest.split_at_checked(len).ok_or(INVALID)?;
+            envelope.push_frame(frame).map_err(|_| INVALID)?;
+            rest = next;
+            samples = samples.saturating_add(length(&mut rest)? as u64);
+        }
+        store.push(&envelope, samples).map_err(|_| INVALID)?;
+    }
+    Ok(())
+}
+
+fn length(bytes: &mut &[u8]) -> Result<usize, Errno> {
+    let (n, rest) = bytes.split_at_checked(4).ok_or(INVALID)?;
+    *bytes = rest;
+    Ok(u32::from_le_bytes(n.try_into().map_err(|_| INVALID)?) as usize)
+}

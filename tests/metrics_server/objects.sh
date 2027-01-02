@@ -7,16 +7,17 @@ trap 'rm -rf "$work"' EXIT
 cp -R snek.toml rattle "$work/"
 cp tests/metrics_server/objects.rt "$work/rattle/metrics_server/src/"
 # Keep every production module so the exact production syscall allowlist is checked.
-sed '/^fn main() -> u8/,$d' rattle/metrics_server/src/main.rt >"$work/rattle/metrics_server/src/main.rt"
-cat >>"$work/rattle/metrics_server/src/main.rt" <<'EOF'
-fn main() -> u8 { objects::test() }
-mod objects;
-EOF
+sed -e '/^fn main() -> u8 {/a\    if given().is_none() { return objects::test(); }' \
+    -e '/^    let ready = upkeep::now()/i\    objects::populate(&store, &data).map_err(|e| refused("cannot load test samples: ", e))?;' \
+    rattle/metrics_server/src/main.rt >"$work/rattle/metrics_server/src/main.rt"
+echo 'mod objects;' >>"$work/rattle/metrics_server/src/main.rt"
+fixture="$PWD/.tmp/crates/metrics_server/fixture"
 cd "$work"
 # snek enumerates the foreign image inputs with git ls-files.
 git init -q
 git add snek.toml rattle
-snek prove metrics_server
+snek prove --o3 metrics_server
+cp .tmp/proofs/metrics_server "$fixture"
 mkdir -p data/log data/blocks/a/raw data/blocks/ab/raw certs
 printf stale >data/log/checkpoint.tmp
 printf partial >data/blocks/a/raw/00000000000000000000.tmp

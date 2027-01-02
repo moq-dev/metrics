@@ -1,0 +1,516 @@
+//! Resolved log v2. Target numbers are dense, local to one envelope and defined
+//! at first use. No ring slot, cursor, hash seed or placement policy survives.
+use std::collections::BTreeMap;
+use metrics_block::{BlockHash, Event, Label, Latest, OverflowClass, SeriesKind, StoredHistogram, Total};
+use metrics_compact::RawSample;
+use metrics_core::{DataQuality, Finite, NonNegativeFinite, Scope, get_varint, put_varint, unzigzag, zigzag};
+use metrics_ring::{HotRing, IngestDelta, PointKind, PointValue, PrefixKey, SeriesClass, SeriesKey};
+use metrics_ring::event::EventResult;
+use metrics_ring::table::Window;
+use metrics_ring::write::{Dropped, Outcome};
+use metrics_wire::{CounterValue, GaugeValue, SamplePointValue};
+use crate::codec::{Fields, copy_text, frame, of_block, put_raw, put_hash, put_len, put_u8, put_u32, put_u64, put_u128};
+use crate::coverage::{Anchor, Coverage, read_anchor};
+use crate::dedup::{DedupCheckpoint, EmitterWatermark};
+use crate::error::StoreError;
+use crate::history::{KINDS, event_id, live_anchor};
+use crate::source::{Envelope, block_labels, tenant_of};
+use crate::staged::{Row, Staged, StagedSeries, block_kind, name_id};
+
+fn number(out: &mut Vec<u8>, n: u64) -> Result<(), StoreError> { put_varint(out, n).ok_or(StoreError::Allocation) }
+
+fn read_number(fields: &mut Fields<'_>) -> Result<u64, StoreError> {
+    let mut at = 0;
+    let n = get_varint(fields.rest(), &mut at).ok_or(StoreError::Corrupt)?;
+    fields.raw(at)?;
+    Ok(n)
+}
+
+fn text(out: &mut Vec<u8>, s: &str) -> Result<(), StoreError> {
+    number(out, s.len() as u64)?;
+    put_raw(out, s.as_bytes())
+}
+
+fn read_text<'a>(fields: &mut Fields<'a>) -> Result<&'a str, StoreError> {
+    let len = usize::try_from(read_number(fields)?).map_err(|_| StoreError::Corrupt)?;
+    core::str::from_utf8(fields.raw(len)?).map_err(|_| StoreError::Corrupt)
+}
+
+fn scope(name: &str) -> Result<Option<Scope>, StoreError> {
+    if name.is_empty() { return Ok(None); }
+    Ok(Some(Scope::from_string(copy_text(name)?).ok_or(StoreError::Corrupt)?))
+}
+
+fn label(out: &mut Vec<u8>, key: &str, value: &str, folded: bool) -> Result<(), StoreError> {
+    text(out, key)?;
+    text(out, value)?;
+    put_u8(out, folded as u8)
+}
+
+fn labels(out: &mut Vec<u8>, pairs: &[Label]) -> Result<(), StoreError> {
+    number(out, pairs.len() as u64)?;
+    for pair in pairs { label(out, pair.key.as_str(), pair.value.as_str(), pair.is_folded)?; }
+    Ok(())
+}
+
+fn read_labels(fields: &mut Fields<'_>) -> Result<Vec<Label>, StoreError> {
+    let mut pairs = Vec::new();
+    let count = usize::try_from(read_number(fields)?).map_err(|_| StoreError::Corrupt)?;
+    if count > fields.rest().len() / 3 { return Err(StoreError::Corrupt); }
+    pairs.try_reserve_exact(count).map_err(|_| StoreError::Allocation)?;
+    for _ in 0..count {
+        let key = copy_text(read_text(fields)?)?;
+        let value = copy_text(read_text(fields)?)?;
+        let is_folded = fields.flag()?;
+        pairs.try_push(Label { key, value, is_folded }).map_err(|_| StoreError::Allocation)?;
+    }
+    Ok(pairs)
+}
+
+fn write_latest(out: &mut Vec<u8>, anchor: Option<&Anchor>) -> Result<(), StoreError> {
+    put_u8(out, anchor.is_some() as u8)?;
+    if let Some(anchor) = anchor { anchor.latest()?.write(out).map_err(of_block)?; }
+    Ok(())
+}
+
+fn histogram(out: &mut Vec<u8>, value: &metrics_sketch::ExpHistogram) -> Result<(), StoreError> {
+    let total = Total::Histogram(StoredHistogram::of(value).map_err(of_block)?);
+    Latest { total, start_ms: None, ts_ms: 0 }.write(out).map_err(of_block)
+}
+
+fn sample(out: &mut Vec<u8>, value: PointValue, buckets: Option<&metrics_sketch::ExpHistogram>) -> Result<(), StoreError> {
+    match value {
+        PointValue::Counter(CounterValue::Integer(n)) => number(out, n),
+        PointValue::Counter(CounterValue::Float(n)) => put_u64(out, n.bits()),
+        PointValue::Gauge(GaugeValue::Integer(n)) => number(out, zigzag(n)),
+        PointValue::Gauge(GaugeValue::Float(n)) => put_u64(out, n.bits()),
+        PointValue::Histogram => histogram(out, buckets.ok_or(StoreError::Invalid)?),
+        PointValue::EndOfSeries => Err(StoreError::Invalid),
+    }
+}
+
+fn read_sample(fields: &mut Fields<'_>, kind: SeriesKind) -> Result<RawSample, StoreError> {
+    Ok(match kind {
+        SeriesKind::CounterInt | SeriesKind::CumulativeInt => RawSample::Integer(read_number(fields)?),
+        SeriesKind::CounterFloat | SeriesKind::CumulativeFloat => RawSample::Float(NonNegativeFinite::from_bits(fields.u64()?).ok_or(StoreError::Corrupt)?),
+        SeriesKind::GaugeInt => RawSample::Signed(unzigzag(read_number(fields)?)),
+        SeriesKind::GaugeFloat => RawSample::Real(Finite::from_bits(fields.u64()?).ok_or(StoreError::Corrupt)?),
+        SeriesKind::Histogram | SeriesKind::CumulativeHistogram => {
+            let anchor = read_anchor(fields)?;
+            let crate::historical::SnapshotValue::Histogram(value) = anchor.value else { return Err(StoreError::Corrupt); };
+            RawSample::Histogram(value)
+        }
+        _ => return Err(StoreError::Corrupt),
+    })
+}
+
+fn stamp(out: &mut Vec<u8>, now: u64, ts: u64, start: Option<u64>, resets: u64) -> Result<(), StoreError> {
+    number(out, ts.abs_diff(now))?;
+    number(out, resets.checked_mul(4).ok_or(StoreError::Limit)? | (((ts < now) as u64) << 1) | start.is_some() as u64)?;
+    if let Some(start) = start { number(out, ts.checked_sub(start).ok_or(StoreError::Invalid)?)?; }
+    Ok(())
+}
+
+fn read_row(fields: &mut Fields<'_>, now: u64, kind: SeriesKind) -> Result<Row, StoreError> {
+    let distance = read_number(fields)?;
+    let flags = read_number(fields)?;
+    let ts = if flags & 2 != 0 { now.checked_sub(distance) } else { now.checked_add(distance) }.ok_or(StoreError::Corrupt)?;
+    let start = if flags & 1 != 0 { Some(ts.checked_sub(read_number(fields)?).ok_or(StoreError::Corrupt)?) } else { None };
+    Ok(Row::Sample(ts, start, flags >> 2, read_sample(fields, kind)?))
+}
+
+fn event(out: &mut Vec<u8>, item: &Event) -> Result<(), StoreError> {
+    text(out, item.scope.as_str())?;
+    text(out, item.kind.as_str())?;
+    put_u64(out, item.ts_ms)?;
+    put_u64(out, item.emitter)?;
+    put_u128(out, item.run)?;
+    put_u64(out, item.seq)?;
+    labels(out, &item.labels)?;
+    put_len(out, item.fields.len())?;
+    for (key, value) in &item.fields { text(out, key.as_str())?; text(out, value.as_str())?; }
+    Ok(())
+}
+
+fn read_event(fields: &mut Fields<'_>) -> Result<Event, StoreError> {
+    let scope = scope(read_text(fields)?)?.ok_or(StoreError::Corrupt)?;
+    let kind = copy_text(read_text(fields)?)?;
+    let ts_ms = fields.u64()?;
+    let emitter = fields.u64()?;
+    let run = fields.u128()?;
+    let seq = fields.u64()?;
+    let labels = read_labels(fields)?;
+    let mut pairs = Vec::new();
+    for _ in 0..fields.u32()? {
+        let key = copy_text(read_text(fields)?)?;
+        pairs.try_push((key, copy_text(read_text(fields)?)?)).map_err(|_| StoreError::Allocation)?;
+    }
+    Ok(Event { scope, kind, ts_ms, emitter, run, seq, labels, fields: pairs })
+}
+
+fn kind_tag(kind: SeriesKind) -> Result<u8, StoreError> {
+    Ok(match kind {
+        SeriesKind::CounterInt => 0, SeriesKind::CounterFloat => 1, SeriesKind::CumulativeInt => 2, SeriesKind::CumulativeFloat => 3,
+        SeriesKind::GaugeInt => 4, SeriesKind::GaugeFloat => 5, SeriesKind::Histogram => 6, SeriesKind::CumulativeHistogram => 7,
+        _ => return Err(StoreError::Invalid),
+    })
+}
+
+fn read_series(fields: &mut Fields<'_>) -> Result<StagedSeries, StoreError> {
+    let kind = match fields.u8()? {
+        0 => SeriesKind::CounterInt, 1 => SeriesKind::CounterFloat, 2 => SeriesKind::CumulativeInt, 3 => SeriesKind::CumulativeFloat,
+        4 => SeriesKind::GaugeInt, 5 => SeriesKind::GaugeFloat, 6 => SeriesKind::Histogram, 7 => SeriesKind::CumulativeHistogram,
+        _ => return Err(StoreError::Corrupt),
+    };
+    let class = match fields.u8()? {
+        0 => OverflowClass::Exact, 1 => OverflowClass::OverflowDetail, 2 => OverflowClass::OverflowCatchAll, _ => return Err(StoreError::Corrupt),
+    };
+    let scope = scope(read_text(fields)?)?;
+    let metric = copy_text(read_text(fields)?)?;
+    let labels = read_labels(fields)?;
+    Ok(StagedSeries { scope, metric, labels, kind, class, rows: Vec::new(), latest: None })
+}
+
+/// An import has already resolved overlaps, backfill arithmetic and conflicts.
+/// Keep its original partition times even when all that survived was a mark.
+fn history(out: &mut Vec<u8>, staged: &Staged, now: u64) -> Result<(), StoreError> {
+    put_len(out, staged.tenants.len())?;
+    for (_, tenant) in staged.tenants.items() {
+        text(out, tenant.scope.as_ref().ok_or(StoreError::Invalid)?.as_str())?;
+        put_u64(out, tenant.times.first_ms)?;
+        put_u64(out, tenant.times.last_ms)?;
+        put_len(out, tenant.imports.len())?;
+        for id in &tenant.imports { put_hash(out, *id)?; }
+        put_len(out, tenant.marks.len())?;
+        for (_, mark) in tenant.marks.items() {
+            text(out, mark.scope.as_ref().ok_or(StoreError::Invalid)?.as_str())?;
+            put_u8(out, mark.quality.bits())?;
+        }
+        put_len(out, tenant.events.len())?;
+        for (id, item) in tenant.events.items() { put_hash(out, *id)?; event(out, item)?; }
+        put_len(out, tenant.series.len())?;
+        for (id, stream) in tenant.series.items() {
+            put_hash(out, *id)?;
+            put_u8(out, kind_tag(stream.kind)?)?;
+            put_u8(out, 0)?;
+            text(out, stream.scope.as_ref().ok_or(StoreError::Invalid)?.as_str())?;
+            text(out, stream.metric.as_str())?;
+            labels(out, &stream.labels)?;
+            write_latest(out, stream.latest.as_ref())?;
+            put_len(out, stream.rows.len())?;
+            for row in &stream.rows {
+                match row {
+                    Row::End(ts) => { put_u8(out, 0)?; put_u64(out, *ts)?; }
+                    Row::Sample(ts, start, resets, value) => {
+                        put_u8(out, 1)?;
+                        stamp(out, now, *ts, *start, *resets)?;
+                        match value {
+                            RawSample::Integer(n) => number(out, *n)?,
+                            RawSample::Float(n) => put_u64(out, n.bits())?,
+                            RawSample::Signed(n) => number(out, zigzag(*n))?,
+                            RawSample::Real(n) => put_u64(out, n.bits())?,
+                            RawSample::Histogram(h) => histogram(out, h)?,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_history(fields: &mut Fields<'_>, staged: &mut Staged, now: u64) -> Result<(), StoreError> {
+    let mut incoming = Staged::new();
+    for _ in 0..fields.u32()? {
+        let name = read_text(fields)?;
+        if name.is_empty() || tenant_of(name) != name { return Err(StoreError::Corrupt); }
+        let tenant = incoming.tenant(name, None)?;
+        let first = fields.u64()?;
+        let last = fields.u64()?;
+        if first <= last { tenant.times.add(first); tenant.times.add(last); }
+        for _ in 0..fields.u32()? { tenant.imports.try_push(fields.hash()?).map_err(|_| StoreError::Allocation)?; }
+        for _ in 0..fields.u32()? {
+            let scope = read_text(fields)?;
+            if tenant_of(scope) != name { return Err(StoreError::Corrupt); }
+            tenant.note_mark(scope, DataQuality::from_bits(fields.u8()?).ok_or(StoreError::Corrupt)?, None)?;
+        }
+        for _ in 0..fields.u32()? {
+            let id = fields.hash()?;
+            let item = read_event(fields)?;
+            if tenant_of(item.scope.as_str()) != name { return Err(StoreError::Corrupt); }
+            tenant.events.insert(id, item)?;
+        }
+        for _ in 0..fields.u32()? {
+            let id = fields.hash()?;
+            let mut stream = read_series(fields)?;
+            if stream.class != OverflowClass::Exact || stream.scope.as_ref().map_or(true, |scope| tenant_of(scope.as_str()) != name) { return Err(StoreError::Corrupt); }
+            if fields.flag()? { stream.latest = Some(read_anchor(fields)?); }
+            let count = fields.u32()? as usize;
+            if count > fields.rest().len() / 4 { return Err(StoreError::Corrupt); }
+            stream.rows.try_reserve_exact(count).map_err(|_| StoreError::Allocation)?;
+            for _ in 0..count {
+                let row = if fields.flag()? { read_row(fields, now, stream.kind)? } else { Row::End(fields.u64()?) };
+                stream.rows.try_push(row).map_err(|_| StoreError::Allocation)?;
+            }
+            tenant.series.insert(id, stream)?;
+        }
+    }
+    staged.append(incoming)
+}
+
+#[derive(Drop)]
+struct Names { ids: BTreeMap<u64, usize>, next: usize, last: Option<(u64, usize)> }
+
+impl Names {
+    fn target(&mut self, out: &mut Vec<u8>, ring: &HotRing, key: SeriesKey) -> Result<(), StoreError> {
+        let slot = ((key.index() as u64) << 1) | key.is_overflow() as u64;
+        if let Some((recent, id)) = self.last { if recent == slot { return number(out, id as u64); } }
+        if let Some(id) = self.ids.get(&slot) { self.last = Some((slot, *id)); return number(out, *id as u64); }
+        self.last = Some((slot, self.next));
+        number(out, self.next as u64)?;
+        self.ids.try_put(slot, self.next).map_err(|_| StoreError::Allocation)?;
+        self.next = self.next.saturating_add(1);
+        let kind = ring.series_kind(key).ok_or(StoreError::Invalid)?;
+        put_u8(out, kind_tag(block_kind(kind))?)?;
+        put_u8(out, match ring.series_class(key).ok_or(StoreError::Invalid)? {
+            SeriesClass::Exact => 0,
+            SeriesClass::Overflow(metrics_ring::OverflowClass::Detail) => 1,
+            SeriesClass::Overflow(metrics_ring::OverflowClass::CatchAll) => 2,
+        })?;
+        text(out, ring.series_scope(key).ok_or(StoreError::Invalid)?)?;
+        text(out, ring.series_name(key).ok_or(StoreError::Invalid)?)?;
+        let count = ring.series_label_count(key).ok_or(StoreError::Invalid)?;
+        number(out, count as u64)?;
+        for i in 0..count {
+            label(out, ring.series_label_key(key, i).ok_or(StoreError::Invalid)?, ring.series_label_value(key, i).unwrap_or(""), ring.series_label_folded(key, i).ok_or(StoreError::Invalid)?)?;
+        }
+        // The snapshot visible at the end of prepare, even for an end-only record.
+        if kind.is_cumulative() { write_latest(out, live_anchor(ring, key)?.as_ref())?; }
+        Ok(())
+    }
+}
+
+fn prefix(out: &mut Vec<u8>, ring: &HotRing, key: Option<PrefixKey>) -> Result<(), StoreError> {
+    let name = ring.prefix_scope(key.ok_or(StoreError::Invalid)?).ok_or(StoreError::Invalid)?;
+    text(out, name)
+}
+
+fn points(out: &mut Vec<u8>, names: &mut Names, window: &Window, envelope: &Envelope, batch: &metrics_wire::Batch, items: &[metrics_ring::write::Sample], now: u64) -> Result<(), StoreError> {
+    let ring = window.get();
+    put_len(out, items.len())?;
+    for item in items {
+        match &item.outcome {
+            Outcome::Dropped(reason) => {
+                let tag = match reason {
+                    Dropped::Outside => 0, Dropped::Late => 1, Dropped::Kind => 2, Dropped::Range => 3,
+                    Dropped::Cardinality => 4, Dropped::Bytes => 5, Dropped::UnmatchedEnd => 6,
+                };
+                put_u8(out, tag)?;
+                if tag == 4 { prefix(out, ring, item.mark)?; }
+            }
+            Outcome::Ended(mask) => {
+                put_u8(out, 7)?;
+                put_u8(out, *mask)?;
+                let group = batch.groups().get(item.group).ok_or(StoreError::Invalid)?;
+                let point = group.points().get(item.point).ok_or(StoreError::Invalid)?;
+                put_u64(out, point.timestamp_ms())?;
+                for kind in KINDS {
+                    if *mask & (1u8 << kind as u8) == 0 { continue; }
+                    let key = ring.find_series(group.scope(), group.name(), envelope.source.stamp(group.labels()), kind).ok_or(StoreError::Invalid)?;
+                    names.target(out, ring, key)?;
+                }
+            }
+            Outcome::Stored(at) => {
+                let (delta, increase) = window.stored(*at).ok_or(StoreError::Invalid)?;
+                let (key, ts, start, reset, value) = match delta {
+                    IngestDelta::Point { series, timestamp_ms, start_ms, kind, value, .. } => (series, timestamp_ms, start_ms, kind == PointKind::Reset, value),
+                    IngestDelta::Joined { series, timestamp_ms, value, .. } => (series, timestamp_ms, None, false, value),
+                    _ => return Err(StoreError::Invalid),
+                };
+                put_u8(out, if key.is_overflow() { 9 } else { 8 })?;
+                if key.is_overflow() { prefix(out, ring, item.mark)?; }
+                names.target(out, ring, key)?;
+                stamp(out, now, ts, start, reset as u64)?;
+                if matches!(value, PointValue::Histogram) && increase.is_none() {
+                    let group = batch.groups().get(item.group).ok_or(StoreError::Invalid)?;
+                    let point = group.points().get(item.point).ok_or(StoreError::Invalid)?;
+                    let SamplePointValue::Histogram(h) = point.value() else { return Err(StoreError::Invalid); };
+                    // A Delta is borrowed from the frame. Persist the capacity
+                    // store_delta gives it before equal-time observations merge.
+                    if h.max_buckets().get() as usize == metrics_sketch::exp::MAX_BUCKETS {
+                        histogram(out, h)?;
+                    } else {
+                        histogram(out, &metrics_ring::adapter::copy(h).map_err(crate::flush::of_sketch)?)?;
+                    }
+                } else { sample(out, value, increase)?; }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn events(out: &mut Vec<u8>, window: &Window, envelope: &Envelope, batch: &metrics_wire::Batch, items: &[EventResult]) -> Result<(), StoreError> {
+    if items.len() != batch.events().len() { return Err(StoreError::Invalid); }
+    put_len(out, items.len())?;
+    for (result, item) in items.iter().zip(batch.events()) {
+        match result {
+            EventResult::Outside => put_u8(out, 0)?,
+            EventResult::Duplicate => put_u8(out, 1)?,
+            EventResult::Dropped(_, key) => { put_u8(out, 2)?; prefix(out, window.get(), *key)?; }
+            EventResult::Kept => {
+                put_u8(out, 3)?;
+                text(out, item.scope().as_str())?;
+                text(out, item.kind())?;
+                put_u64(out, item.timestamp_ms())?;
+                put_u64(out, envelope.source.emitter_id())?;
+                put_u128(out, batch.run_id())?;
+                put_u64(out, item.seq())?;
+                labels(out, &block_labels(envelope.source.stamp(item.labels()))?)?;
+                put_len(out, item.fields().len())?;
+                for field in item.fields() { text(out, field.key())?; text(out, field.value())?; }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn encode(sequence: u64, envelope: &Envelope, window: &Window, coverage: &Coverage, staged: &Staged, emitter: EmitterWatermark, emitters: usize, ends: &[Option<(usize, usize)>]) -> Result<Vec<u8>, StoreError> {
+    let mut out = Vec::new();
+    put_u64(&mut out, sequence)?;
+    put_u64(&mut out, emitter.seen_ms)?;
+    // A zero-length FrameSource is impossible in v1.
+    put_u32(&mut out, 0)?;
+    put_u8(&mut out, 2)?;
+    emitter.write(&mut out)?;
+    put_len(&mut out, emitters)?;
+    put_u8(&mut out, envelope.request.is_some() as u8)?;
+    if let Some((digest, until)) = envelope.request { put_u128(&mut out, digest)?; put_u64(&mut out, until)?; }
+    let mut names = Names { ids: BTreeMap::new(), next: 0, last: None };
+    let (mut s, mut e) = (0, 0);
+    put_len(&mut out, ends.len())?;
+    for (batch, end) in envelope.batches.iter().zip(ends) {
+        put_u8(&mut out, end.is_some() as u8)?;
+        let Some((samples, kept)) = end else { continue; };
+        points(&mut out, &mut names, window, envelope, batch, window.samples().get(s..*samples).ok_or(StoreError::Invalid)?, emitter.seen_ms)?;
+        events(&mut out, window, envelope, batch, window.events().get(e..*kept).ok_or(StoreError::Invalid)?)?;
+        s = *samples;
+        e = *kept;
+    }
+    history(&mut out, staged, emitter.seen_ms)?;
+    coverage.write_changes(&mut out)?;
+    frame(&out)
+}
+
+#[derive(Copy, Clone, Drop)]
+struct Target { tenant: BlockHash, series: BlockHash, kind: SeriesKind, folded: bool }
+
+fn target(fields: &mut Fields<'_>, live: &mut Staged, names: &mut Vec<Target>) -> Result<Target, StoreError> {
+    let n = usize::try_from(read_number(fields)?).map_err(|_| StoreError::Corrupt)?;
+    if n != names.len() { return names.get(n).copied().ok_or(StoreError::Corrupt); }
+    let start = fields.rest();
+    let mut stream = read_series(fields)?;
+    let bytes = start.get(..start.len().saturating_sub(fields.rest().len())).ok_or(StoreError::Corrupt)?;
+    let series = BlockHash::of(bytes).map_err(of_block)?;
+    let name = stream.scope.as_ref().map_or("", |scope| scope.as_str());
+    let tenant = name_id(tenant_of(name))?;
+    let kind = stream.kind;
+    let folded = stream.class != OverflowClass::Exact;
+    let part = live.tenant(name, None)?;
+    if kind.is_cumulative() && fields.flag()? { stream.latest = Some(read_anchor(fields)?); }
+    if let Some(old) = part.series.get_mut(series) {
+        old.latest = stream.latest;
+    } else { part.series.insert(series, stream)?; }
+    let key = Target { tenant, series, kind, folded };
+    names.try_push(key).map_err(|_| StoreError::Allocation)?;
+    Ok(key)
+}
+
+fn row(live: &mut Staged, key: Target, value: Row) -> Result<(), StoreError> {
+    let part = live.tenants.get_mut(key.tenant).ok_or(StoreError::Corrupt)?;
+    part.times.add(match &value { Row::Sample(ts, ..) | Row::End(ts) => *ts });
+    let stream = part.series.get_mut(key.series).ok_or(StoreError::Corrupt)?;
+    stream.rows.try_push(value).map_err(|_| StoreError::Allocation)
+}
+
+fn loss(fields: &mut Fields<'_>, live: &mut Staged, now: u64, quality: DataQuality) -> Result<(), StoreError> {
+    let name = read_text(fields)?;
+    let part = live.tenant(name, None)?;
+    part.note_mark(name, quality, Some(now))
+}
+
+fn read_points(fields: &mut Fields<'_>, live: &mut Staged, names: &mut Vec<Target>, now: u64) -> Result<(), StoreError> {
+    for _ in 0..fields.u32()? {
+        match fields.u8()? {
+            0 | 1 | 2 | 3 | 5 | 6 => (),
+            4 => loss(fields, live, now, DataQuality::CARDINALITY_SHED)?,
+            7 => {
+                let mask = fields.u8()?;
+                let ts = fields.u64()?;
+                for kind in KINDS {
+                    if mask & (1u8 << kind as u8) == 0 { continue; }
+                    let key = target(fields, live, names)?;
+                    if key.kind != block_kind(kind) || key.folded { return Err(StoreError::Corrupt); }
+                    row(live, key, Row::End(ts))?;
+                }
+            }
+            tag @ (8 | 9) => {
+                if tag == 9 { loss(fields, live, now, DataQuality::OVERFLOW_FOLDED)?; }
+                let key = target(fields, live, names)?;
+                if key.folded != (tag == 9) { return Err(StoreError::Corrupt); }
+                row(live, key, read_row(fields, now, key.kind)?)?;
+            }
+            _ => return Err(StoreError::Corrupt),
+        }
+    }
+    Ok(())
+}
+
+fn read_events(fields: &mut Fields<'_>, live: &mut Staged, now: u64) -> Result<(), StoreError> {
+    for _ in 0..fields.u32()? {
+        match fields.u8()? {
+            0 | 1 => (),
+            2 => loss(fields, live, now, DataQuality::LATE_OR_LAGGED)?,
+            3 => {
+                let item = read_event(fields)?;
+                let part = live.tenant(item.scope.as_str(), None)?;
+                // An evicted event can be admitted again before a seal.
+                // Preserve the first copy, as for history and the live index.
+                let id = event_id(item.scope.as_str(), item.emitter, item.run, item.seq)?;
+                if part.events.has(id) { continue; }
+                part.times.add(item.ts_ms);
+                part.events.insert(id, item)?;
+            }
+            _ => return Err(StoreError::Corrupt),
+        }
+    }
+    Ok(())
+}
+
+/// Called only on a complete checksummed payload. The owning recovery is
+/// discarded on any error, before publication or retirement can begin.
+pub(crate) fn decode(fields: &mut Fields<'_>, live: &mut Staged, staged: &mut Staged, coverage: &mut Coverage, dedup: &mut DedupCheckpoint) -> Result<u64, StoreError> {
+    let now = fields.u64()?;
+    if fields.u32()? != 0 { return Err(StoreError::UncoveredV1); }
+    if fields.u8()? != 2 { return Err(StoreError::Unsupported); }
+    let emitter = EmitterWatermark::read(fields)?;
+    if emitter.seen_ms != now { return Err(StoreError::Corrupt); }
+    dedup.install(emitter)?;
+    if dedup.emitter_count() < fields.u32()? as usize { return Err(StoreError::Limit); }
+    if fields.flag()? {
+        let digest = fields.u128()?;
+        dedup.tick(now);
+        dedup.remember_request(digest, fields.u64()?)?;
+    }
+    let mut names = Vec::new();
+    let mut fresh = false;
+    for _ in 0..fields.u32()? {
+        if !fields.flag()? { continue; }
+        fresh = true;
+        read_points(fields, live, &mut names, now)?;
+        read_events(fields, live, now)?;
+    }
+    if !fresh { return Err(StoreError::Corrupt); }
+    read_history(fields, staged, now)?;
+    coverage.apply_changes(fields.bytes()?)?;
+    Ok(now)
+}

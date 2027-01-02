@@ -65,8 +65,8 @@ let names = 0;
 export const fresh = (what) => join(HOME, `${what}${names++}`);
 
 /** Runs the program, by way of another one that gives it other limits if there is one. */
-function launch(args, env, [by, ...before] = []) {
-	const child = spawn(by ?? BIN, by ? [...before, BIN, ...args] : args, { stdio: ["ignore", "pipe", "pipe"], env: by ? { PATH: process.env.PATH, ...env } : env });
+function launch(args, env, [by, ...before] = [], binary = BIN) {
+	const child = spawn(by ?? binary, by ? [...before, binary, ...args] : args, { stdio: ["ignore", "pipe", "pipe"], env: by ? { PATH: process.env.PATH, ...env } : env });
 	running.add(child);
 	return child;
 }
@@ -75,8 +75,11 @@ function launch(args, env, [by, ...before] = []) {
 export async function start(command, data, ...more) {
 	return run([command, "--listen", "127.0.0.1:0", "--data-dir", data, "--cert-dir", CERTS, "--durability", "frame-log", ...more], data);
 }
-export async function run(args, data, by) {
-	const child = launch(args, {}, by);
+export async function populated(args, data) {
+	return run(args, data, undefined, resolve(".tmp/crates/metrics_server/fixture"));
+}
+export async function run(args, data, by, binary) {
+	const child = launch(args, {}, by, binary);
 	const server = { child, data, said: "" };
 	server.ended = new Promise((done) => child.on("close", (code, signal) => (running.delete(child), done({ code, signal, said: server.said }))));
 	const ready = new Promise((done) => {

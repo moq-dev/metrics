@@ -185,6 +185,12 @@ impl DedupCheckpoint {
         self.install(EmitterWatermark::next(self.emitter(emitter_id), emitter_id, run_id, batch_id, seen_ms)?)
     }
 
+    /// Refuse a smaller table on reopen just as we do for a checkpoint.
+    pub(crate) fn after_install(&self, id: u64) -> usize {
+        let extra = self.emitters.get(id as u128).is_none() as usize;
+        self.emitters.len().saturating_add(extra).min(self.max_emitters)
+    }
+
     pub(crate) fn install(&mut self, emitter: EmitterWatermark) -> Result<(), StoreError> {
         let (key, seen_ms) = (emitter.emitter_id as u128, emitter.seen_ms);
         if self.emitters.get(key).is_some() { return self.emitters.update(key, seen_ms, emitter); }
@@ -298,14 +304,14 @@ impl RunWatermark {
 }
 
 impl EmitterWatermark {
-    fn write(&self, out: &mut Vec<u8>) -> Result<(), StoreError> {
+    pub(crate) fn write(&self, out: &mut Vec<u8>) -> Result<(), StoreError> {
         put_u64(out, self.emitter_id)?;
         put_u64(out, self.seen_ms)?;
         self.current.write(out)?;
         match &self.previous { None => put_u8(out, 0), Some(previous) => { put_u8(out, 1)?; previous.write(out) } }
     }
 
-    fn read(fields: &mut Fields<'_>) -> Result<EmitterWatermark, StoreError> {
+    pub(crate) fn read(fields: &mut Fields<'_>) -> Result<EmitterWatermark, StoreError> {
         let emitter_id = fields.u64()?;
         let seen_ms = fields.u64()?;
         let current = RunWatermark::read(fields)?;

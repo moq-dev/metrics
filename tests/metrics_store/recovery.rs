@@ -1,0 +1,1072 @@
+//! Reopen an acknowledged log under conditions the writer never saw.
+//! Compare the contents of the published blocks with the input, independently of the ring.
+use super::*;
+
+pub(super) fn bounded(spare: u64) -> StoreConfig {
+    let mut config = small(LOGGED);
+    config.max_ring_bytes = Engine::new(config, 1, 2, NOW).unwrap().ring_bytes() + spare;
+    config
+}
+
+fn assert_deltas(world: &World, last: u64) {
+    let mut received: Vec<_> = world
+        .stored()
+        .of("hits")
+        .flat_map(|chunk| {
+            chunk
+                .times
+                .iter()
+                .copied()
+                .zip(chunk.counts.iter().copied())
+        })
+        .collect();
+    received.sort_unstable();
+    assert_eq!(
+        received,
+        (1..=last).map(|i| (NOW + i, i)).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn two_full_frames_in_one_log_record_survive_a_1025_point_cap() {
+    let world = World::default();
+    let source = system(1);
+    let mut driver = world
+        .open(
+            StoreConfig {
+                max_points_per_series: 2048,
+                ..small(LOGGED)
+            },
+            NOW,
+        )
+        .unwrap();
+    let frames = [1, 2].map(|batch| {
+        let mut frame = Frame::new(1, batch);
+        for i in 1..=1024 {
+            let seq = (batch - 1) * 1024 + i;
+            frame = frame.delta(NOW + seq, "a", "hits", seq);
+        }
+        frame.encode()
+    });
+    let frames = frames.each_ref().map(Vec::as_slice);
+    assert_eq!(
+        driver.append_all(NOW, &source, &frames, None),
+        AppendOutcome::Committed
+    );
+    assert_eq!(
+        (driver.engine().logged(), driver.engine().covered()),
+        (1, 0)
+    );
+    drop(driver);
+
+    let config = StoreConfig {
+        max_points_per_series: 1025,
+        ..small(LOGGED)
+    };
+    let mut driver = world.open(config, NOW).unwrap();
+    assert_eq!(
+        (driver.engine().flushed(), driver.engine().covered()),
+        (1, 1)
+    );
+    assert_eq!(
+        driver.append_all(NOW, &source, &frames, None),
+        AppendOutcome::Duplicate
+    );
+    assert_deltas(&world, 2048);
+}
+
+#[test]
+fn recovery_never_readmits_history_against_a_smaller_staging_budget() {
+    for timestamp in [NOW, LONG_AGO] {
+        let world = World::default();
+        let first = Frame::new(1, 1).delta(timestamp, "a", "hits", 1).encode();
+        let mut second = Frame::new(1, 2);
+        for i in 1..=100 {
+            second = second.delta(timestamp + i, "a", "hits", i);
+        }
+        let second = second.encode();
+        let config = StoreConfig {
+            max_staged_bytes: (second.len() + first.len() / 2) as u64,
+            ..small(LOGGED)
+        };
+        assert!((first.len() as u64) < config.max_staged_bytes / 2);
+        let mut driver = world.open(small(LOGGED), NOW).unwrap();
+        commit(&mut driver, NOW, &system(1), &first);
+        assert!(!driver.engine().needs_flush(NOW));
+        commit(&mut driver, NOW, &system(1), &second);
+        assert_eq!(driver.engine().covered(), 0);
+        drop(driver);
+        let wall = NOW + config.window_ms + SECOND;
+        let mut driver = world.open(config, wall).unwrap();
+        driver.flush(wall).unwrap();
+        let stored = world.stored();
+        assert_eq!(stored.total("hits"), 5051);
+        // On the log's clock only the already historical records are imports.
+        assert_eq!(
+            stored.all_imports().len(),
+            if timestamp == NOW { 0 } else { 2 }
+        );
+        assert_eq!(
+            stored.cursors.values().flatten().count() > 0,
+            timestamp == NOW
+        );
+    }
+}
+
+#[test]
+fn consecutive_records_with_the_same_clock_reopen_with_fewer_bytes() {
+    let world = World::default();
+    let mut driver = world.open(small(LOGGED), NOW).unwrap();
+    for id in 1..=11 {
+        commit(
+            &mut driver,
+            NOW,
+            &system(1),
+            &Frame::new(1, id).delta(NOW + id, "a", "hits", id).encode(),
+        );
+    }
+    assert_eq!(driver.engine().covered(), 0);
+    drop(driver);
+    let config = bounded(512);
+    let mut driver = world.open(config, NOW).unwrap();
+    assert_eq!(driver.engine().logged(), 11);
+    driver.flush(NOW).unwrap();
+    assert!(driver.engine().ring_bytes() <= config.max_ring_bytes);
+    drop(driver);
+    let _driver = world.open(config, NOW).unwrap();
+    assert_deltas(&world, 11);
+}
+
+fn crash_during_recovery(fault: Option<Fault>) -> u64 {
+    let world = World::default();
+    let source = system(1);
+    let mut driver = world.open(small(LOGGED), NOW).unwrap();
+    commit(
+        &mut driver,
+        NOW,
+        &source,
+        &Frame::new(1, 1)
+            .total(NOW, "b", "requests", 10, Some(START))
+            .encode(),
+    );
+    driver.flush(NOW).unwrap();
+    let mut first = Frame::new(1, 2);
+    for i in 1..=20 {
+        first = first.delta(NOW + i, "a", "hits", i);
+    }
+    let first = first.encode();
+    let second = Frame::new(1, 3)
+        .total(NOW + 1, "b", "requests", 12, Some(START))
+        .event(1, NOW, "b", "joined")
+        .encode();
+    let frames = [first.as_slice(), second.as_slice()];
+    assert_eq!(
+        driver.append_all(NOW, &source, &frames, None),
+        AppendOutcome::Committed
+    );
+    assert_eq!(driver.engine().covered(), 1);
+    drop(driver);
+
+    let config = bounded(512);
+    let from = world.state().writes.len();
+    world.arm(fault);
+    let recovered = world.open(config, NOW);
+    let writes = world.state().writes.len() - from;
+    if fault.is_some() {
+        assert!(world.is_down(), "{fault:?}");
+    } else {
+        assert_eq!(recovered.as_ref().unwrap().engine().covered(), 2);
+    }
+    drop(recovered);
+    world.arm(None);
+    let mut driver = world.open(config, NOW).unwrap();
+    assert_eq!(
+        driver.append_all(NOW, &source, &frames, None),
+        AppendOutcome::Duplicate
+    );
+    assert_eq!(driver.engine().covered(), 2);
+    assert_deltas(&world, 20);
+    let stored = world.stored();
+    assert_eq!(stored.total("requests"), 12, "{fault:?}");
+    assert_eq!(stored.events.values().copied().collect::<Vec<_>>(), [1]);
+    writes as u64
+}
+
+#[test]
+fn crashing_at_every_write_of_an_oversized_record_counts_each_delta_once() {
+    let writes = crash_during_recovery(None);
+    assert!(writes >= 5); // flush file, two tenants, checkpoint and log removal
+    for at in 1..=writes {
+        for loss in LOSSES {
+            crash_during_recovery(Some(Fault {
+                at,
+                loss,
+                is_crash: true,
+            }));
+        }
+    }
+}
+
+#[test]
+fn forgotten_streams_seed_only_the_baseline_for_the_next_increase() {
+    for coverage in [1, small(LOGGED).max_coverage_bytes] {
+        let mut config = small(LOGGED);
+        config.max_coverage_bytes = coverage;
+        let run = |spare: Option<u64>| {
+            let world = World::default();
+            let mut d = world.open(config, NOW).unwrap();
+            for (id, total) in [(1, 10), (2, 12), (3, 15), (4, 17)] {
+                let f = Frame::new(1, id).total(NOW + id, "b", "requests", total, Some(START));
+                commit(&mut d, NOW, &system(1), &f.encode());
+                if id == 1 {
+                    d.flush(NOW).unwrap();
+                }
+                if id == 3 {
+                    if let Some(bytes) = spare {
+                        drop(d);
+                        let mut again = config;
+                        again.max_ring_bytes = bounded(bytes).max_ring_bytes;
+                        d = world.open(again, NOW).unwrap();
+                        assert!(!d.flush(NOW).unwrap());
+                        assert_eq!(d.engine().covered(), 3);
+                    } else {
+                        d.flush(NOW).unwrap();
+                    }
+                    assert_eq!(world.stored().total("requests"), 15);
+                    if spare == Some(1) {
+                        return world;
+                    }
+                }
+            }
+            d.flush(NOW).unwrap();
+            assert_eq!(world.stored().total("requests"), 17);
+            world
+        };
+        run(Some(1));
+        assert_eq!(contents(&run(None)), contents(&run(Some(512))));
+    }
+}
+
+#[test]
+fn a_restart_before_the_next_sample_keeps_the_last_lifetime_in_log_order() {
+    for kind in [
+        Some(wire::SeriesKind::CumulativeCounterInt),
+        Some(wire::SeriesKind::UntypedEndOfSeries),
+        None,
+    ] {
+        for flush in [true, false] {
+            let mut script = vec![step(
+                NOW,
+                Frame::new(1, 1).total(NOW, "a", "r", 10, None),
+                false,
+            )];
+            let second = match kind {
+                Some(k) => end(2, NOW + 1, "r", k),
+                None => Frame::new(1, 2).total(NOW, "a", "r", 12, None),
+            };
+            script.push(step(NOW + 1, second, flush));
+            let run = |restart: bool| {
+                let world = World::default();
+                let mut d = world.open(small(LOGGED), NOW).unwrap();
+                for (at, _, frames, _) in &script {
+                    commit(&mut d, *at, &system(1), &frames[0]);
+                }
+                if flush || !restart {
+                    d.flush(NOW + 1).unwrap();
+                }
+                if restart {
+                    drop(d);
+                    d = world.open(small(LOGGED), NOW + 1).unwrap();
+                }
+                commit(
+                    &mut d,
+                    NOW + 2,
+                    &system(1),
+                    &Frame::new(1, 3).total(NOW + 2, "a", "r", 15, None).encode(),
+                );
+                d.flush(NOW + 2).unwrap();
+                contents(&world)
+            };
+            assert_eq!(run(true), run(false), "{kind:?} flush={flush}");
+        }
+    }
+}
+
+// Compare decoded rows and the entire decompressed columns (including histogram
+// buckets, event fields and interval starts). File hashes and cursor epochs change.
+fn contents(world: &World) -> (Vec<String>, Vec<((u64, u64), Vec<String>, Vec<Vec<u8>>)>) {
+    let mut blocks = Vec::new();
+    for bytes in world.state().objects.values() {
+        let index = metrics_block::Index::open(bytes, bytes.len() as u64).unwrap();
+        let strings = (0..)
+            .map_while(|i| index.text(i).map(str::to_owned))
+            .collect();
+        let pages = (0..index.page_count())
+            .map(|i| {
+                zstd::decompress(
+                    index.stored(i, bytes).unwrap(),
+                    index.page(i).unwrap().raw_len,
+                )
+                .unwrap()
+            })
+            .collect();
+        blocks.push((index.time_range(), strings, pages));
+    }
+    blocks.sort();
+    let mut stored = world.stored();
+    let mut out = Vec::new();
+    for chunk in &mut stored.chunks {
+        chunk.key.clear();
+        out.push(format!("{chunk:?} {:?} {:?}", chunk.starts, chunk.ends));
+    }
+    for (_, scope, q) in stored.quality {
+        out.push(format!("mark {scope}={q}"));
+    }
+    out.push(format!("{:?}", stored.events));
+    for imports in stored.imports.into_values() {
+        out.push(format!("imports {imports:?}"));
+    }
+    out.sort();
+    (out, blocks)
+}
+
+type Step = (u64, u64, Vec<Vec<u8>>, bool);
+fn run(config: StoreConfig, script: &[Step], restart: bool) -> World {
+    let world = World::default();
+    let mut driver = world.open(config, NOW).unwrap();
+    for (at, emitter, frames, flush) in script {
+        let frames: Vec<_> = frames.iter().map(Vec::as_slice).collect();
+        let result = driver.append_all(*at, &system(*emitter), &frames, None);
+        assert!(
+            matches!(result, AppendOutcome::Committed | AppendOutcome::Duplicate),
+            "{result:?}"
+        );
+        if *flush {
+            driver.flush(*at).unwrap();
+        }
+    }
+    let last = script.last().unwrap().0;
+    if restart {
+        drop(driver);
+        driver = world.open(config, last).unwrap();
+    }
+    driver.flush(last).unwrap();
+    world
+}
+fn compare(config: StoreConfig, script: &[Step]) {
+    let recovered = contents(&run(config, script, true));
+    let live = contents(&run(config, script, false));
+    assert_eq!(recovered.0, live.0);
+    assert_eq!(recovered.1, live.1);
+}
+
+fn step(at: u64, f: Frame, flush: bool) -> Step {
+    (at, 1, vec![f.encode()], flush)
+}
+fn end(id: u64, ts: u64, name: &str, kind: wire::SeriesKind) -> Frame {
+    Frame::new(1, id).sample(
+        ts,
+        "a",
+        name,
+        &[],
+        kind,
+        None,
+        wire::SampleValue::EndOfSeries,
+    )
+}
+
+#[test]
+fn recorded_placement_wins_over_empty_slots_and_growth() {
+    for spare in [512, 100000] {
+        for flush in [true, false] {
+            let mut c = bounded(spare);
+            c.max_series_per_scope = 1;
+            compare(
+                c,
+                &[
+                    step(NOW, Frame::new(1, 1).gauge(NOW, "a", "saved", 1), flush),
+                    step(
+                        NOW,
+                        Frame::new(1, 2).gauge(NOW + 1, "a", "other", 2).gauge(
+                            NOW + 2,
+                            "a",
+                            "saved",
+                            3,
+                        ),
+                        false,
+                    ),
+                ],
+            );
+        }
+    }
+}
+
+#[test]
+fn recorded_ends_and_equal_time_totals() {
+    for c in [small(LOGGED), bounded(512)] {
+        for flush in [true, false] {
+            for kind in [
+                wire::SeriesKind::GaugeInt,
+                wire::SeriesKind::UntypedEndOfSeries,
+            ] {
+                compare(
+                    c,
+                    &[
+                        step(NOW, Frame::new(1, 1).gauge(NOW, "a", "g", 7), flush),
+                        step(NOW + 1, end(2, NOW + 1, "g", kind), false),
+                    ],
+                );
+            }
+            compare(
+                c,
+                &[
+                    step(NOW, Frame::new(1, 1).total(NOW, "a", "r", 100, None), false),
+                    step(
+                        NOW + 1,
+                        end(2, NOW + 1, "r", wire::SeriesKind::CumulativeCounterInt),
+                        flush,
+                    ),
+                    step(
+                        NOW + 2,
+                        Frame::new(1, 3).total(NOW + 2, "a", "r", 150, None),
+                        false,
+                    ),
+                ],
+            );
+            compare(
+                c,
+                &[
+                    step(
+                        NOW,
+                        Frame::new(1, 1).total(NOW, "a", "r", 10, Some(START)),
+                        false,
+                    ),
+                    step(
+                        NOW,
+                        Frame::new(1, 2).total(NOW, "a", "r", 12, Some(START)),
+                        flush,
+                    ),
+                    step(
+                        NOW + 1,
+                        Frame::new(1, 3).total(NOW + 1, "a", "r", 15, Some(START)),
+                        false,
+                    ),
+                ],
+            );
+        }
+    }
+}
+
+fn labeled(f: Frame, at: u64, value: &str, n: u64) -> Frame {
+    f.sample(
+        at,
+        "a",
+        "h",
+        &[("v", value)],
+        wire::SeriesKind::DeltaCounterInt { window_ms: 1000 },
+        None,
+        integer(n),
+    )
+}
+
+#[test]
+fn random_scripts_flush_identically_after_reopening() {
+    fuzz::cases("resolved log", 32, |rng| {
+        let mut config = small(LOGGED);
+        config.max_series_per_scope = 1 + rng.below(6) as u32;
+        config.max_events_per_scope = 1025;
+        let mut script = Vec::new();
+        for i in 1..=10 {
+            let at = NOW + i;
+            let emitter = 1 + rng.below(3);
+            let mut frames = Vec::new();
+            for j in 0..=rng.below(2) {
+                let id = 2 * i + j;
+                let mut f = Frame::new(1, id)
+                    .total(at, "a", "r", rng.below(30), Some(START))
+                    .delta(at, "a", "d", i)
+                    .shape(at, "b", "histogram", id)
+                    .event(id, at, "a", "open")
+                    .event(id, LONG_AGO + i, "b", "past")
+                    .delta(LONG_AGO + i, "b", "old", id);
+                f = if rng.one_in(3) {
+                    f.sample(
+                        at,
+                        "b",
+                        "g",
+                        &[],
+                        *rng.pick(&[
+                            wire::SeriesKind::GaugeInt,
+                            wire::SeriesKind::UntypedEndOfSeries,
+                        ]),
+                        None,
+                        wire::SampleValue::EndOfSeries,
+                    )
+                } else {
+                    f.gauge(at, "b", "g", id as i64)
+                };
+                for k in 0..rng.below(6) {
+                    f = labeled(f, at, &format!("v{k}"), k + 1);
+                }
+                frames.push(f.encode());
+            }
+            if rng.one_in(3) {
+                frames.push(kinds(at, 100 + i, i));
+            }
+            let flush = i < 10 && rng.one_in(4);
+            script.push((at, emitter, frames.clone(), flush));
+            if rng.one_in(3) {
+                script.push((at, emitter, frames, false));
+            }
+        }
+        compare(config, &script);
+
+        // Fill one event scope, then cross its bound with a duplicate
+        // followed by fresh events. Only flushed occupants may be displaced.
+        let old = (1..=1024).fold(Frame::new(1, 1), |f, i| f.event(i, NOW, "a", "open"));
+        let more = (1025..=1026 + rng.below(6))
+            .fold(Frame::new(1, 2).event(1024, NOW, "a", "open"), |f, i| {
+                f.event(i, NOW, "a", "open")
+            });
+        compare(config, &[step(NOW, old, true), step(NOW + 1, more, false)]);
+
+        // A tight byte budget and a full scope force a recorded refusal
+        // without depending on how many unflushed points can be evicted.
+        let mut tight = bounded(512 + rng.below(512));
+        tight.max_series_per_scope = 1;
+        let first = Frame::new(1, 1).gauge(NOW, "a", "saved", 1);
+        let next = (0..1 + rng.below(5)).fold(Frame::new(1, 2), |f, i| {
+            f.gauge(NOW, "a", &format!("other{i}"), i as i64)
+        });
+        compare(
+            tight,
+            &[
+                step(NOW, first, rng.one_in(2)),
+                step(NOW + 1, next.gauge(NOW + 1, "a", "saved", 3), false),
+            ],
+        );
+    });
+}
+
+#[test]
+fn reclaimed_series_and_fold_plans_survive_a_checkpoint() {
+    let mut one = small(LOGGED);
+    one.max_series = 1;
+    one.max_series_per_scope = 1;
+    compare(
+        one,
+        &[
+            step(
+                NOW,
+                Frame::new(1, 1).total(NOW, "a", "r", 100, Some(START)),
+                false,
+            ),
+            step(
+                NOW + 1,
+                end(2, NOW + 1, "r", wire::SeriesKind::CumulativeCounterInt),
+                true,
+            ),
+            step(NOW + 2, Frame::new(1, 3).gauge(NOW + 2, "b", "g", 7), false),
+        ],
+    );
+    let mut per = small(LOGGED);
+    per.max_series_per_scope = 1;
+    let mut first = labeled(Frame::new(1, 1), NOW, "x", 1);
+    for i in 0..16 {
+        first = labeled(first, NOW, &format!("v{i}"), 1);
+    }
+    let next = labeled(
+        labeled(Frame::new(1, 2), NOW + 1, "x", 1),
+        NOW + 1,
+        "late",
+        5,
+    );
+    compare(per, &[step(NOW, first, true), step(NOW + 1, next, false)]);
+}
+
+#[test]
+fn fewer_emitters_cannot_silently_drop_duplicate_protection() {
+    for flush in [true, false] {
+        let world = World::default();
+        let mut config = small(LOGGED);
+        let mut d = world.open(config, NOW).unwrap();
+        for emitter in 1..=2 {
+            commit(
+                &mut d,
+                NOW,
+                &system(emitter),
+                &Frame::new(1, 1).delta(NOW, "a", "hits", 1).encode(),
+            );
+        }
+        if flush {
+            d.flush(NOW).unwrap();
+        }
+        drop(d);
+        config.max_emitters = 1;
+        let before = world.state().files.clone();
+        assert!(matches!(
+            world.open(config, NOW),
+            Err(DriverError::Store(StoreError::Limit))
+        ));
+        assert_eq!(before, world.state().files);
+    }
+}
+
+#[test]
+fn growth_after_a_flush_cannot_displace_kept_events_on_reopen() {
+    let mut c = small(LOGGED);
+    c.max_series = 4;
+    c.max_series_per_scope = 4;
+    c.max_emitters = 1;
+    let fixed = Engine::new(c, 1, 2, NOW).unwrap().ring_bytes();
+    let deltas =
+        |id, from| (from..from + 5).fold(Frame::new(1, id), |f, i| f.delta(NOW + i, "a", "h", i));
+    let (mut whole, mut evicted) = (0, 0);
+    for spare in [600, 760, 920, 1080, 1240, 1480, 1800, 2040, 2520, 2960] {
+        c.max_ring_bytes = fixed + spare;
+        for n in 1..=8 {
+            let ev = (1..=n)
+                .fold(Frame::new(1, 2), |f, i| f.event(i, NOW, "b", "j"))
+                .encode();
+            for together in [true, false] {
+                let mut script = vec![
+                    step(NOW, deltas(1, 1), true),
+                    (NOW, 1, vec![ev.clone()], false),
+                ];
+                if together {
+                    script[1].2.push(deltas(3, 11).encode());
+                } else {
+                    script.push(step(NOW, deltas(3, 11), false));
+                }
+                let live = run(c, &script, false);
+                let recovered = run(c, &script, true);
+                let ls = live.stored();
+                let rs = recovered.stored();
+                // The first flush is the common starting point. In the next
+                // interval even a point that live evicted was acknowledged.
+                let tail = |s: &Stored| {
+                    s.of("h")
+                        .flat_map(|c| &c.counts)
+                        .filter(|n| **n >= 11)
+                        .copied()
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(tail(&rs), [11, 12, 13, 14, 15], "{spare} {n} {together}");
+                let events = |s: &Stored| s.events.keys().map(|k| k.5).collect::<Vec<_>>();
+                let expected: Vec<_> = (1..=n).collect();
+                if tail(&ls).len() == 5 && events(&ls) == expected {
+                    whole += 1;
+                    assert_eq!(contents(&live), contents(&recovered));
+                } else {
+                    if tail(&ls).len() < 5 {
+                        evicted += 1;
+                    }
+                    assert_eq!(events(&rs), expected, "{spare} {n} {together}");
+                }
+            }
+        }
+    }
+    assert!(whole > 0 && evicted > 0);
+}
+
+const FIRST: &str = "00000000000000000001.log";
+
+fn v1() -> Vec<u8> {
+    let mut payload = 1u64.to_le_bytes().to_vec();
+    payload.extend(NOW.to_le_bytes());
+    let source = system(1);
+    payload.extend((source.len() as u32).to_le_bytes());
+    payload.extend(source);
+    payload.push(0);
+    payload.extend(1u32.to_le_bytes());
+    let batch = Frame::new(1, 1).delta(NOW, "a", "hits", 1).encode();
+    payload.extend((batch.len() as u32).to_le_bytes());
+    payload.extend(batch);
+    reframe(&payload)
+}
+
+#[test]
+fn v1_needs_the_old_writer_only_when_uncovered() {
+    let world = World::default();
+    let config = small(LOGGED);
+    let mut bytes = v1();
+    bytes.extend([1, 2, 3]);
+    world.state().files.insert(FIRST.into(), bytes.clone());
+    world.state().files.insert("checkpoint.tmp".into(), vec![0]);
+    let files = world.state().files.clone();
+    let err = world.open(config, NOW).err().unwrap();
+    assert!(
+        err.to_string()
+            .contains("Open and flush with the old version")
+    );
+    assert_eq!(files, world.state().files);
+    assert!(world.state().writes.is_empty());
+    let world = World::default();
+    let mut driver = world.open(config, NOW).unwrap();
+    commit(
+        &mut driver,
+        NOW,
+        &system(1),
+        &Frame::new(1, 1).delta(NOW, "a", "hits", 1).encode(),
+    );
+    driver.flush(NOW).unwrap();
+    drop(driver);
+    world.state().files.insert(FIRST.into(), bytes);
+    world.open(config, NOW).unwrap();
+    assert_eq!(world.stored().total("hits"), 1);
+    assert!(!world.state().files.contains_key(FIRST));
+}
+
+#[test]
+fn checkpoint_versions_read_the_same_runs_and_reserve_written() {
+    let world = World::default();
+    let config = small(LOGGED);
+    let mut d = world.open(config, NOW).unwrap();
+    commit(
+        &mut d,
+        NOW,
+        &system(1),
+        &Frame::new(1, 1)
+            .total(NOW, "a", "r", 10, Some(START))
+            .encode(),
+    );
+    d.flush(NOW).unwrap();
+    let bytes = world.state().files["checkpoint"].clone();
+    let mut payload = bytes[8..bytes.len() - 4].to_vec();
+    assert_eq!(payload[0], 2);
+    assert_eq!(&payload[25..33], &[0; 8]);
+    payload[25..33].fill(0xff);
+    for version in [2, 1] {
+        if version == 1 {
+            payload[0] = 1;
+            payload.drain(25..33);
+            assert_eq!(payload.pop(), Some(0)); // v1 has no ended flag
+        }
+        let checkpoint = reframe(&payload);
+        assert_eq!(checkpoint_sequence(&checkpoint), Ok(1));
+        let mut engine = Engine::new(config, 3, 4, NOW).unwrap();
+        engine.restore(&checkpoint).unwrap();
+        assert_eq!(engine.knows_batch(1, 1, 1), Known::Duplicate);
+        assert_eq!(engine.stream_count(), 1);
+    }
+}
+
+fn mixed_log() -> Vec<u8> {
+    let mut env = Envelope::new(&system(1)).unwrap();
+    env.push_frame(
+        &Frame::new(1, 1)
+            .total(NOW, "a", "r", 10, Some(START))
+            .shape(NOW, "a", "h", 3)
+            .event(1, NOW, "a", "j")
+            .event(2, LONG_AGO, "b", "j")
+            .delta(LONG_AGO, "a", "old", 5)
+            .encode(),
+    )
+    .unwrap();
+    env.set_request(77, NOW + HOUR);
+    Engine::new(small(LOGGED), 1, 2, NOW)
+        .unwrap()
+        .prepare(NOW, &env)
+        .unwrap()
+}
+
+fn opening(config: StoreConfig, now: u64) -> (Recovery, Journal, Engine) {
+    let mut engine = Engine::new(config, 3, 4, now).unwrap();
+    let mut journal = Journal::new();
+    let mut recovery = Recovery::new();
+    recovery.discover(FIRST).unwrap();
+    assert_eq!(
+        recovery.advance(&mut journal, &mut engine, now, None),
+        Ok(Reload::Checkpoint)
+    );
+    assert_eq!(
+        recovery.advance(&mut journal, &mut engine, now, None),
+        Ok(Reload::Segment)
+    );
+    (recovery, journal, engine)
+}
+
+#[test]
+fn every_recovery_allocation_can_be_refused_before_publication() {
+    let bytes = mixed_log();
+    for refusal in [alloc::Refusal::Once, alloc::Refusal::Onward] {
+        let (mut r, mut j, mut e) = opening(small(LOGGED), NOW);
+        let log = bytes.clone();
+        let before = alloc::allocations();
+        assert_eq!(r.advance(&mut j, &mut e, NOW, Some(log)), Ok(Reload::Flush));
+        let count = alloc::allocations() - before;
+        for after in 0..count {
+            let (mut r, mut j, mut e) = opening(small(LOGGED), NOW);
+            let log = bytes.clone();
+            let (result, _) =
+                alloc::refuse(after, refusal, || r.advance(&mut j, &mut e, NOW, Some(log)));
+            assert_eq!(
+                result,
+                Err(StoreError::Allocation),
+                "allocation {after} of {count}"
+            );
+            assert_eq!(e.covered(), 0);
+        }
+    }
+}
+
+pub(super) fn read_checked(
+    config: StoreConfig,
+    now: u64,
+    data: &[u8],
+) -> Result<Reload, StoreError> {
+    // A four-byte history sample can grow a 144-byte Row vector with
+    // 1.5x capacity live during reallocation. Allow another copy for the
+    // block builder and fixed space for the flush and dictionary.
+    const HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
+        per_byte: 128,
+        fixed: 16 * 1024,
+    };
+    let (mut r, mut j, mut e) = opening(config, now);
+    let bytes = reframe(data);
+    let result = HEAP.check(bytes.len(), || r.advance(&mut j, &mut e, now, Some(bytes)));
+    assert_eq!(e.covered(), 0);
+    assert_ne!(result, Err(StoreError::Allocation));
+    result
+}
+
+#[test]
+fn v2_interior_truncation_and_mutation_after_repairing_the_crc() {
+    let bytes = mixed_log();
+    let payload = &bytes[8..bytes.len() - 4];
+    let read = |data: &[u8]| read_checked(small(LOGGED), NOW, data);
+    for at in 0..payload.len() {
+        assert!(read(&payload[..at]).is_err(), "{at}");
+    }
+    fuzz::cases("resolved record corruption", 512, |rng| {
+        let _ = read(&fuzz::mutate(rng, payload));
+    });
+}
+#[test]
+fn a_seal_time_mark_only_repeats_when_the_scope_loses_again() {
+    let world = World::default();
+    let mut c = small(LOGGED);
+    c.max_series_per_scope = 1;
+    let mut d = world.open(c, NOW).unwrap();
+    for id in 1..=3 {
+        let mut f = Frame::new(1, id).gauge(NOW, "a", "in", 1);
+        if id != 2 {
+            f = f.gauge(NOW, "a", "out", 2);
+        }
+        commit(&mut d, NOW, &system(1), &f.encode());
+        d.flush(NOW).unwrap();
+        assert_eq!(
+            world.stored().quality.len(),
+            if id == 3 { 2 } else { 1 },
+            "flush {id}"
+        );
+    }
+}
+
+#[test]
+fn only_the_last_loss_of_each_kind_extends_the_block_range() {
+    let mut c = small(LOGGED);
+    c.max_series_per_scope = 1;
+    compare(
+        c,
+        &[
+            step(NOW, Frame::new(1, 1).gauge(NOW, "a", "full", 1), true),
+            step(NOW + 1, Frame::new(1, 2).gauge(NOW, "a", "lost", 2), false),
+            step(NOW + 2, Frame::new(1, 3).gauge(NOW, "a", "lost", 3), false),
+        ],
+    );
+}
+
+#[test]
+fn restart_keeps_both_runs_request_ids_and_sparse_batch_windows() {
+    let run = |restart: bool| {
+        let world = World::default();
+        let mut d = world.open(small(LOGGED), NOW).unwrap();
+        let submit = |d: &mut StoreDriver, run, batch, request| {
+            d.append_all(
+                NOW,
+                &system(1),
+                &[&Frame::new(run, batch).delta(NOW, "a", "h", 1).encode()],
+                request,
+            )
+        };
+        for (run, batch) in [(1, 1), (1, 201), (2, 5), (1, 199)] {
+            assert_eq!(submit(&mut d, run, batch, None), AppendOutcome::Committed);
+        }
+        let req = Some((99, NOW + HOUR));
+        assert_eq!(submit(&mut d, 2, 6, req), AppendOutcome::Committed);
+        if restart {
+            drop(d);
+            d = world.open(small(LOGGED), NOW).unwrap();
+        }
+        let answers = [
+            submit(&mut d, 2, 7, req),
+            submit(&mut d, 2, 5, None),
+            submit(&mut d, 1, 199, None),
+            submit(&mut d, 1, 1, None),
+            submit(&mut d, 1, 200, None),
+        ];
+        d.flush(NOW).unwrap();
+        assert_eq!(world.stored().total("h"), 6);
+        answers
+    };
+    assert_eq!(run(true), run(false));
+}
+
+#[test]
+fn evicted_event_kept_twice_in_one_envelope_reopens_once() {
+    let mut c = small(LOGGED);
+    c.max_events_per_scope = 1025;
+    let mut first = Frame::new(1, 1);
+    for seq in 1..=1024 {
+        first = first.event(seq, NOW, "a", "open");
+    }
+    let more = Frame::new(1, 2)
+        .event(1025, NOW, "a", "open")
+        .event(1026, NOW, "a", "open");
+    let again = Frame::new(1, 3).event(1, NOW, "a", "open");
+    let world = run(
+        c,
+        &[(
+            NOW,
+            1,
+            vec![first.encode(), more.encode(), again.encode()],
+            false,
+        )],
+        true,
+    );
+    let stored = world.stored();
+    assert_eq!(stored.events.len(), 1026);
+    assert!(stored.events.values().all(|n| *n == 1));
+}
+
+#[test]
+fn untyped_end_after_recovery_closes_the_previous_lifetime() {
+    for checkpoint in [true, false] {
+        let world = World::default();
+        let c = small(LOGGED);
+        let mut d = world.open(c, NOW).unwrap();
+        commit(
+            &mut d,
+            NOW,
+            &system(1),
+            &Frame::new(1, 1).total(NOW, "a", "r", 100, None).encode(),
+        );
+        if checkpoint {
+            d.flush(NOW).unwrap();
+        }
+        drop(d);
+        let mut d = world.open(c, NOW + 1).unwrap();
+        commit(
+            &mut d,
+            NOW + 1,
+            &system(1),
+            &end(2, NOW + 1, "r", wire::SeriesKind::UntypedEndOfSeries).encode(),
+        );
+        commit(
+            &mut d,
+            NOW + 2,
+            &system(1),
+            &Frame::new(1, 3)
+                .total(NOW + 2, "a", "r", 150, None)
+                .encode(),
+        );
+        d.flush(NOW + 2).unwrap();
+        let stored = world.stored();
+        assert_eq!(stored.total("r"), 0);
+        assert_eq!(
+            stored
+                .of("r")
+                .flat_map(|chunk| chunk.ends.clone())
+                .collect::<Vec<_>>(),
+            [NOW + 1]
+        );
+    }
+}
+
+#[test]
+fn a_join_keeps_its_original_time_even_after_the_point_is_displaced() {
+    let mut c = small(LOGGED);
+    c.max_series_per_scope = 1;
+    c.window_ms = 2 * HOUR;
+    c.max_points_per_series = 1025;
+    // Put an exact occupant and one folded target in the same scope.
+    let first = labeled(labeled(Frame::new(1, 1), NOW, "exact", 1), NOW, "extra", 2);
+    let join = labeled(Frame::new(1, 2), NOW + 1, "extra", 3);
+    let mut tail = Frame::new(1, 3);
+    for i in 1..=1024 {
+        tail = labeled(tail, NOW - i * 1000, "extra", 1);
+    }
+    let pop = labeled(Frame::new(1, 4), NOW - 1025 * 1000, "extra", 1);
+    let frames = vec![first.encode(), join.encode(), tail.encode(), pop.encode()];
+    let stored = run(c, &[(NOW, 1, frames, false)], true).stored();
+    let counts: Vec<_> = stored
+        .of("h")
+        .flat_map(|chunk| chunk.times.iter().zip(&chunk.counts))
+        .filter(|(ts, _)| **ts >= NOW)
+        .map(|(ts, n)| (*ts, *n))
+        .collect();
+    assert!(counts.contains(&(NOW, 5)), "{counts:?}");
+}
+
+#[test]
+fn same_time_shed_mark_follows_a_reclaimed_prefix() {
+    let world = World::default();
+    let mut c = small(LOGGED);
+    c.max_series = 1;
+    c.max_series_per_scope = 1;
+    let mut d = world.open(c, NOW).unwrap();
+    let old = Frame::new(1, 1).gauge(NOW, "a/child", "g", 1).sample(
+        NOW,
+        "a/child",
+        "g",
+        &[],
+        wire::SeriesKind::GaugeInt,
+        None,
+        wire::SampleValue::EndOfSeries,
+    );
+    commit(&mut d, NOW, &system(1), &old.encode());
+    d.flush(NOW).unwrap();
+    // The full child sheds a sample. Its flushed, ended occupant can
+    // subsequently give its slot to a series in the parent scope.
+    commit(
+        &mut d,
+        NOW,
+        &system(1),
+        &Frame::new(1, 2).gauge(NOW, "a/child", "other", 2).encode(),
+    );
+    commit(
+        &mut d,
+        NOW,
+        &system(1),
+        &Frame::new(1, 3).gauge(NOW, "a", "parent", 3).encode(),
+    );
+    d.flush(NOW).unwrap();
+    let stored = world.stored();
+    assert_eq!(stored.of("parent").count(), 1);
+    assert_eq!(
+        stored
+            .quality
+            .iter()
+            .map(|(_, scope, q)| (scope.as_str(), *q))
+            .collect::<Vec<_>>(),
+        [("a", 4)]
+    );
+}
+
+#[test]
+fn delta_histograms_merge_with_the_ring_capacity_after_recovery() {
+    let point = |batch, value| {
+        step(
+            NOW,
+            Frame::new(1, batch).observations(NOW, "a", "latency", 1, value, 1),
+            false,
+        )
+    };
+    let script = [point(1, 0.5), point(2, 2.0)];
+    let live = run(small(LOGGED), &script, false);
+    let reopened = run(small(LOGGED), &script, true);
+    assert_eq!(live.stored().total("latency"), 2);
+    assert_eq!(reopened.stored().total("latency"), 2);
+    assert_eq!(contents(&live), contents(&reopened));
+}

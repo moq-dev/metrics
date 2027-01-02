@@ -4,7 +4,7 @@
 //! from before it reaches up to its first, and one from after it goes on from its last.
 
 use metrics_block::{BlockHash, Latest};
-use crate::codec::{Fields, of_block, put_hash, put_len, put_u64};
+use crate::codec::{Fields, of_block, put_hash, put_len, put_u64, put_u8, put_bytes};
 use crate::error::StoreError;
 use crate::historical::SnapshotValue;
 use crate::order::sort;
@@ -12,13 +12,13 @@ use metrics_live::order::Order;
 
 /// A time up to which, or from which, a stream is counted, and its total then.
 #[derive(Drop)]
-pub(crate) struct Anchor { pub(crate) ts_ms: u64, pub(crate) start_ms: Option<u64>, pub(crate) value: SnapshotValue }
+pub(crate) struct Anchor { pub(crate) ended: bool, pub(crate) ts_ms: u64, pub(crate) start_ms: Option<u64>, pub(crate) value: SnapshotValue }
 
 impl Anchor {
-    pub(crate) fn copy(&self) -> Result<Anchor, StoreError> { Ok(Anchor { ts_ms: self.ts_ms, start_ms: self.start_ms, value: self.value.copy()? }) }
+    pub(crate) fn copy(&self) -> Result<Anchor, StoreError> { Ok(Anchor { ended: self.ended, ts_ms: self.ts_ms, start_ms: self.start_ms, value: self.value.copy()? }) }
 
     pub(crate) fn of(latest: &Latest) -> Result<Anchor, StoreError> {
-        Ok(Anchor { ts_ms: latest.ts_ms, start_ms: latest.start_ms, value: SnapshotValue::of_total(&latest.total)? })
+        Ok(Anchor { ended: false, ts_ms: latest.ts_ms, start_ms: latest.start_ms, value: SnapshotValue::of_total(&latest.total)? })
     }
 
     pub(crate) fn latest(&self) -> Result<Latest, StoreError> { Ok(Latest { total: self.value.total()?, start_ms: self.start_ms, ts_ms: self.ts_ms }) }
@@ -61,15 +61,15 @@ enum Undo {
 #[derive(Drop)]
 pub(crate) struct Coverage {
     spans: Spans, bytes: u64, max_bytes: u64, forgotten_ms: u64, seed: u64,
-    before: Option<(u64, u64)>, undo: Vec<Undo>,
+    logging: bool, changes: Vec<u8>, before: Option<(u64, u64)>, undo: Vec<Undo>,
 }
 
 impl Coverage {
     pub(crate) fn new(max_bytes: u64, seed: u64) -> Coverage {
-        Coverage { spans: Spans::new(seed), bytes: 0, max_bytes, forgotten_ms: 0, seed, before: None, undo: Vec::new() }
+        Coverage { spans: Spans::new(seed), bytes: 0, max_bytes, forgotten_ms: 0, seed, logging: false, changes: Vec::new(), before: None, undo: Vec::new() }
     }
 
-    pub(crate) fn begin(&mut self) { self.before = Some((self.bytes, self.forgotten_ms)); }
+    pub(crate) fn begin(&mut self, logging: bool) { self.logging = logging; self.changes.clear(); self.before = Some((self.bytes, self.forgotten_ms)); }
     pub(crate) fn commit(&mut self) { self.before = None; self.undo.truncate(0); }
 
     pub(crate) fn abort(&mut self) {
@@ -105,6 +105,7 @@ impl Coverage {
     fn put(&mut self, series: BlockHash, span: Span) -> Result<(), StoreError> {
         let bytes = span.bytes();
         self.reserve()?;
+        if self.logging { write_change(&mut self.changes, series, Some(&span.first), &span.last)?; }
         self.spans.insert(series, span)?;
         if self.before.is_some() { let _ = self.undo.try_push(Undo::Inserted); }
         self.bytes = self.bytes.saturating_add(bytes);
@@ -120,13 +121,15 @@ impl Coverage {
 
     fn extend(&mut self, at: usize, first: Option<Anchor>, last: Anchor) -> Result<(), StoreError> {
         self.reserve()?;
-        let (_, known) = self.spans.items.get_mut(at).ok_or(StoreError::Invalid)?;
+        let (id, known) = self.spans.items.get_mut(at).ok_or(StoreError::Invalid)?;
+        if self.logging { write_change(&mut self.changes, *id, first.as_ref(), &last)?; }
         let before = known.bytes();
+        let first_is_live = first.is_none();
         let old_first = match first {
             Some(value) if value.ts_ms < known.first.ts_ms => Some(std::mem::replace(&mut known.first, value)),
             _ => None,
         };
-        let old_last = if last.ts_ms > known.last.ts_ms { Some(std::mem::replace(&mut known.last, last)) } else { None };
+        let old_last = if last.ts_ms > known.last.ts_ms || (first_is_live && last.ts_ms == known.last.ts_ms) { Some(std::mem::replace(&mut known.last, last)) } else { None };
         if self.before.is_some() { let _ = self.undo.try_push(Undo::Changed(at, old_first, old_last)); }
         self.bytes = self.bytes.saturating_sub(before).saturating_add(known.bytes());
         if self.bytes > self.max_bytes { self.forget_oldest()?; }
@@ -167,6 +170,28 @@ impl Coverage {
         Ok(())
     }
 
+    /// Record the forward edits in the same order as the undo journal. This
+    /// preserves eviction order without copying untouched checkpoint entries.
+    pub(crate) fn write_changes(&self, out: &mut Vec<u8>) -> Result<(), StoreError> {
+        put_bytes(out, &self.changes)
+    }
+
+    pub(crate) fn apply_changes(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
+        let mut fields = Fields::new(bytes);
+        for _ in 0..bytes.len() {
+            if fields.rest().is_empty() { break; }
+            let id = fields.hash()?;
+            let first = if fields.flag()? { Some(read_anchor(&mut fields)?) } else { None };
+            let mut last = read_anchor(&mut fields)?;
+            last.ended = fields.flag()?;
+            if let Some(first) = first {
+                if first.ts_ms > last.ts_ms { return Err(StoreError::Corrupt); }
+                self.cover(id, first, last)?;
+            } else { self.advance(id, last)?; }
+        }
+        fields.finish()
+    }
+
     pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), StoreError> {
         put_u64(out, self.forgotten_ms)?;
         put_len(out, self.spans.items.len())?;
@@ -174,18 +199,20 @@ impl Coverage {
             put_hash(out, *series)?;
             span.first.latest()?.write(out).map_err(of_block)?;
             span.last.latest()?.write(out).map_err(of_block)?;
+            put_u8(out, span.last.ended as u8)?;
         }
         Ok(())
     }
 
     /// Reads what `encode` wrote. A smaller bound than it had lets the oldest go.
-    pub(crate) fn decode(fields: &mut Fields<'_>, max_bytes: u64, seed: u64) -> Result<Coverage, StoreError> {
+    pub(crate) fn decode(fields: &mut Fields<'_>, version: u8, max_bytes: u64, seed: u64) -> Result<Coverage, StoreError> {
         let mut coverage = Coverage::new(max_bytes, seed);
         coverage.forgotten_ms = fields.u64()?;
         for _ in 0..fields.u32()? {
             let series = fields.hash()?;
             let first = read_anchor(fields)?;
-            let last = read_anchor(fields)?;
+            let mut last = read_anchor(fields)?;
+            if version >= 2 { last.ended = fields.flag()?; }
             if coverage.get(series).is_some() || first.ts_ms > last.ts_ms { return Err(StoreError::Corrupt); }
             coverage.put(series, Span { first, last })?;
         }
@@ -193,7 +220,15 @@ impl Coverage {
     }
 }
 
-fn read_anchor(fields: &mut Fields<'_>) -> Result<Anchor, StoreError> {
+fn write_change(out: &mut Vec<u8>, series: BlockHash, first: Option<&Anchor>, last: &Anchor) -> Result<(), StoreError> {
+    put_hash(out, series)?;
+    put_u8(out, first.is_some() as u8)?;
+    if let Some(first) = first { first.latest()?.write(out).map_err(of_block)?; }
+    last.latest()?.write(out).map_err(of_block)?;
+    put_u8(out, last.ended as u8)
+}
+
+pub(crate) fn read_anchor(fields: &mut Fields<'_>) -> Result<Anchor, StoreError> {
     let (latest, len) = Latest::read(fields.rest()).map_err(of_block)?;
     fields.raw(len)?;
     Anchor::of(&latest)

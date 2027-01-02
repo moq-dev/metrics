@@ -248,16 +248,16 @@ pub struct Recovery {
     block: usize,
     index: Option<Index>,
     page: usize,
-    logs: Vec<Vec<u8>>,
+    live: crate::staged::Staged,
     log: usize,
-    from: usize,
+    torn: Option<u64>,
 }
 
 impl Recovery {
     pub fn new() -> Recovery {
         Recovery {
             action: Reload::List, staged: Vec::new(), flushes: Vec::new(), segments: Vec::new(), name: String::new(), checkpoint: None,
-            files: Vec::new(), file: 0, block: 0, index: None, page: 0, logs: Vec::new(), log: 0, from: 0,
+            files: Vec::new(), file: 0, block: 0, index: None, page: 0, live: crate::staged::Staged::new(), log: 0, torn: None,
         }
     }
 
@@ -304,39 +304,51 @@ impl Recovery {
                 crate::order::sort(&mut self.segments)?;
                 crate::order::sort(&mut self.flushes)?;
                 self.staged.reverse();
-                if self.staged.is_empty() { Reload::Checkpoint } else { Reload::Discard }
+                Reload::Checkpoint
             }
-            Reload::Discard => {
-                self.staged.pop();
-                if self.staged.is_empty() { Reload::Checkpoint } else { Reload::Discard }
-            }
+            Reload::Discard => { self.staged.pop(); self.checked(journal, engine, now_ms)? }
             Reload::Checkpoint => {
                 if let Some(bytes) = input { self.checkpoint = Some(checkpoint_sequence(&bytes)?); }
-                self.read_flush(engine)?
+                self.read_flush(journal, engine, now_ms)?
             }
             Reload::File => {
                 let file = FlushFile::decode(&input.ok_or(StoreError::Corrupt)?)?;
                 let sequence = file.sequence();
+                if engine.flushed() != 0 {
+                    // Only the new, already committed recovery flush is read
+                    // here. Supply missing baselines from it before older files.
+                    if sequence != engine.flushed() { return Err(StoreError::Corrupt); }
+                    self.files.try_push(file).map_err(|_| StoreError::Allocation)?;
+                    self.files.reverse();
+                    self.block = 0;
+                    self.action = self.seed(journal, engine)?;
+                    return Ok(self.action);
+                }
                 if self.flushes.get(self.files.len()) != Some(&sequence) { return Err(StoreError::Corrupt); }
                 let name = std::mem::take(&mut self.name);
                 let flush = Flushed { name, sequence, sealed_ms: file.sealed_ms(), retired: false };
                 journal.flushes.try_push(flush).map_err(|_| StoreError::Allocation)?;
                 self.files.try_push(file).map_err(|_| StoreError::Allocation)?;
-                self.read_flush(engine)?
+                self.read_flush(journal, engine, now_ms)?
             }
             Reload::Publish => {
                 self.block = self.block.saturating_add(1);
                 if self.block < self.files.last().ok_or(StoreError::Corrupt)?.block_count() { Reload::Publish } else { Reload::Replace }
             }
-            Reload::Replace => self.restore(engine)?,
+            Reload::Replace => { self.checkpoint = Some(engine.flushed()); self.checked(journal, engine, now_ms)? }
             Reload::Decompress { .. } => {
                 engine.seed_page(self.index.as_ref().ok_or(StoreError::Invalid)?, self.page, &input.ok_or(StoreError::Invalid)?)?;
                 self.page = self.page.saturating_add(1);
-                self.seed(engine)?
+                self.seed(journal, engine)?
             }
             Reload::Segment => self.scanned(journal, engine, now_ms, input.ok_or(StoreError::Corrupt)?)?,
-            Reload::Truncate { .. } => self.read_log(journal, engine, now_ms)?,
-            Reload::Flush => self.replay(journal, engine, now_ms)?,
+            Reload::Truncate { .. } => self.checked(journal, engine, now_ms)?,
+            Reload::Flush => {
+                if engine.has_forgotten() {
+                    self.name = filename(engine.flushed(), ".flush")?;
+                    Reload::File
+                } else { Reload::Done }
+            }
             Reload::Retire => if journal.retire(engine, None) { Reload::Retire } else { Reload::Done },
             Reload::Done => return Err(StoreError::Invalid),
         };
@@ -344,29 +356,46 @@ impl Recovery {
     }
 
     /// At most one flush can be ahead of the checkpoint. Re-publish exactly its bytes, in order.
-    fn read_flush(&mut self, engine: &mut Engine) -> Result<Reload, StoreError> {
+    fn read_flush(&mut self, journal: &mut Journal, engine: &mut Engine, now_ms: u64) -> Result<Reload, StoreError> {
         if let Some(sequence) = self.flushes.get(self.files.len()) {
             self.name = filename(*sequence, ".flush")?;
             return Ok(Reload::File);
         }
         if let Some(newest) = self.files.last() {
             let stored = self.checkpoint.unwrap_or(0);
-            if stored.checked_add(1) == Some(newest.sequence()) {
-                return Ok(if newest.block_count() > 0 { Reload::Publish } else { Reload::Replace });
-            }
-            if stored != newest.sequence() { return Err(StoreError::Corrupt); }
+            if stored != newest.sequence() && stored.checked_add(1) != Some(newest.sequence()) { return Err(StoreError::Corrupt); }
+            engine.restore(newest.checkpoint())?;
+            if engine.flushed() != newest.sequence() { return Err(StoreError::Corrupt); }
         } else if self.checkpoint.is_some() { return Err(StoreError::Corrupt); }
-        self.restore(engine)
+        self.checked(journal, engine, now_ms)
     }
 
-    fn restore(&mut self, engine: &mut Engine) -> Result<Reload, StoreError> {
-        if let Some(newest) = self.files.last() { engine.restore(newest.checkpoint())?; }
+    /// No file changes until every segment has passed the version, checksum
+    /// and sequence checks, including when a prior flush needs publication.
+    fn checked(&mut self, journal: &mut Journal, engine: &mut Engine, now_ms: u64) -> Result<Reload, StoreError> {
+        if let Some(first) = self.segments.get(self.log) {
+            self.name = filename(*first, ".log")?;
+            return Ok(Reload::Segment);
+        }
+        if !self.staged.is_empty() { return Ok(Reload::Discard); }
+        if let Some(len) = self.torn.take() { return Ok(Reload::Truncate { len }); }
+        if let Some(newest) = self.files.last() {
+            if self.checkpoint != Some(newest.sequence()) {
+                return Ok(if newest.block_count() > 0 { Reload::Publish } else { Reload::Replace });
+            }
+        }
+        if !engine.has_forgotten() { self.files.clear(); }
+        if engine.logged() > engine.covered() {
+            engine.finish_recovery(&mut self.live, now_ms)?;
+            return Ok(Reload::Flush);
+        }
+        self.files.reverse();
         self.block = 0;
-        self.seed(engine)
+        self.seed(journal, engine)
     }
 
     /// Seed all cumulative baselines before settling. FlushFile::decode checked each whole block.
-    fn seed(&mut self, engine: &mut Engine) -> Result<Reload, StoreError> {
+    fn seed(&mut self, journal: &mut Journal, engine: &mut Engine) -> Result<Reload, StoreError> {
         for file in self.files.get(self.file..).ok_or(StoreError::Invalid)? {
             for at in self.block..file.block_count() {
                 let block = file.block(at).ok_or(StoreError::Corrupt)?;
@@ -391,48 +420,30 @@ impl Recovery {
         }
         self.files.clear();
         engine.settle();
-        self.segment()
+        Ok(if journal.retire(engine, None) { Reload::Retire } else { Reload::Done })
     }
 
-    fn segment(&mut self) -> Result<Reload, StoreError> {
-        let Some(first) = self.segments.get(self.logs.len()) else { return Ok(Reload::Done); };
-        self.name = filename(*first, ".log")?;
-        Ok(Reload::Segment)
-    }
-
-    /// Check every segment before changing the ring. Only the last can be torn.
-    fn scanned(&mut self, journal: &mut Journal, engine: &mut Engine, now_ms: u64, mut bytes: Vec<u8>) -> Result<Reload, StoreError> {
-        let first = *self.segments.get(self.logs.len()).ok_or(StoreError::Invalid)?;
-        let last = self.logs.len().saturating_add(1) == self.segments.len();
-        let (whole, records) = crate::durable::scan(&bytes, last)?;
-        let torn = whole != bytes.len();
-        bytes.truncate(whole);
-        let len = whole as u64;
+    /// Decode each frame once, immediately after its CRC. The host can drop
+    /// the entire segment as soon as the resolved rows have been gathered.
+    fn scanned(&mut self, journal: &mut Journal, engine: &mut Engine, now_ms: u64, bytes: Vec<u8>) -> Result<Reload, StoreError> {
+        let first = *self.segments.get(self.log).ok_or(StoreError::Invalid)?;
+        self.log = self.log.saturating_add(1);
+        let mut at = 0;
+        let mut records = 0u64;
+        for _ in 0..bytes.len() {
+            let Some(record) = record_at(&bytes, at)? else { break; };
+            let sequence = first.checked_add(records).ok_or(StoreError::Corrupt)?;
+            engine.replay(&mut self.live, sequence, bytes.get(record.start..record.end).ok_or(StoreError::Corrupt)?)?;
+            records = records.saturating_add(1);
+            at = record.next;
+        }
+        let len = at as u64;
+        if at != bytes.len() {
+            if self.log != self.segments.len() { return Err(StoreError::Corrupt); }
+            self.torn = Some(len);
+        }
         let name = copy_text(self.name.as_str())?;
         journal.segments.try_push(Segment { name, first, records, len, retired: false }).map_err(|_| StoreError::Allocation)?;
-        self.logs.try_push(bytes).map_err(|_| StoreError::Allocation)?;
-        if torn { return Ok(Reload::Truncate { len }); }
-        self.read_log(journal, engine, now_ms)
-    }
-
-    fn read_log(&mut self, journal: &mut Journal, engine: &mut Engine, now_ms: u64) -> Result<Reload, StoreError> {
-        if self.logs.len() < self.segments.len() { return self.segment(); }
-        self.replay(journal, engine, now_ms)
-    }
-
-    /// A replay flush may retire files, so the cursor refers to the checked bytes, never a directory index.
-    fn replay(&mut self, journal: &mut Journal, engine: &mut Engine, now_ms: u64) -> Result<Reload, StoreError> {
-        for bytes in self.logs.get(self.log..).ok_or(StoreError::Invalid)? {
-            for _ in self.from..bytes.len() {
-                if self.from == bytes.len() { break; }
-                if engine.needs_flush(now_ms) { return Ok(Reload::Flush); }
-                let record = record_at(bytes, self.from)?.ok_or(StoreError::Corrupt)?;
-                engine.replay(now_ms, bytes.get(record.start..record.end).ok_or(StoreError::Corrupt)?)?;
-                self.from = record.next;
-            }
-            self.from = 0;
-            self.log = self.log.saturating_add(1);
-        }
-        Ok(if journal.retire(engine, None) { Reload::Retire } else { Reload::Done })
+        self.checked(journal, engine, now_ms)
     }
 }

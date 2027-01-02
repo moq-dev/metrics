@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { after, before, describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { connect } from "node:tls";
-import { CERTS, HOME, LEVELS, LOAD, answer, ask, call, clean, credentials, fresh, growth, health, identity, load, prepare, read, refuses, run, sha256, start, stop, ticks, until } from "./metrics_server/host.mjs";
+import { CERTS, HOME, LEVELS, LOAD, answer, ask, call, clean, credentials, fresh, growth, health, identity, load, populated, prepare, read, refuses, run, sha256, start, stop, ticks, until } from "./metrics_server/host.mjs";
 
 import { dashboard, lossMarks, wideHistogram } from "./metrics_server/promql.mjs";
 import { storage } from "./metrics_server/storage.mjs";
@@ -344,7 +344,7 @@ describe("moq-metrics", { concurrency: true }, () => {
 		const data = fresh("prom");
 		const t = Math.floor(Date.now() / 1000) - 10;
 		await wideHistogram(data, t * 1000);
-		const server = await run(["serve", "--listen", "127.0.0.1:0", "--data-dir", data, "--cert-dir", own, "--durability", "frame-log"]);
+		const server = await populated(["serve", "--listen", "127.0.0.1:0", "--data-dir", data, "--cert-dir", own, "--durability", "frame-log"]);
 		const body = new URLSearchParams({ query: "duration", start: t, end: t + 6.399, step: "1ms" }).toString();
 		await revokeDuringDelivery(server, own, "/api/v1/query_range", body);
 		assert.equal((await health(server)).status, "ok");

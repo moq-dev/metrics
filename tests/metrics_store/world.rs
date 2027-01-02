@@ -406,12 +406,24 @@ impl Frame {
 
     /// The increase of a histogram by some observations.
     pub fn shape(self, ts_ms: u64, scope: &str, name: &str, count: u64) -> Self {
+        self.observations(ts_ms, scope, name, 160, 1.5, count)
+    }
+
+    pub fn observations(
+        self,
+        ts_ms: u64,
+        scope: &str,
+        name: &str,
+        capacity: u16,
+        value: f64,
+        count: u64,
+    ) -> Self {
         let mut shape = wire::ExpHistogram::new(
             wire::Scale::new(3).unwrap(),
-            wire::BucketLimit::new(160).unwrap(),
+            wire::BucketLimit::new(capacity).unwrap(),
         );
         shape
-            .observe(wire::Finite::new(1.5).unwrap(), count)
+            .observe(wire::Finite::new(value).unwrap(), count)
             .unwrap();
         self.sample(
             ts_ms,
@@ -506,6 +518,8 @@ pub struct Chunk {
     pub reals: Vec<f64>,
     pub signed: Vec<i64>,
     pub resets: u64,
+    pub starts: Vec<Option<u64>>,
+    pub ends: Vec<u64>,
     /// When the latest total started and was sampled, and what it is if it is an integer.
     pub latest: Option<(Option<u64>, u64, Option<u64>)>,
 }
@@ -630,6 +644,8 @@ impl Stored {
                     .map(|value| value.get())
                     .collect(),
                 signed: samples.clone().filter_map(|at| chunk.signed(at)).collect(),
+                starts: samples.clone().map(|at| chunk.start_ms(at)).collect(),
+                ends: chunk.ends().to_vec(),
                 resets: samples.map(|at| chunk.reset_count(at).unwrap()).sum(),
                 latest: chunk
                     .latest_ms()

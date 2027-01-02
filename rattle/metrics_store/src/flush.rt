@@ -1,5 +1,6 @@
 //! What one seal of the ring stores, from drafts of blocks up to the one file that makes all of it count at once.
 
+use std::collections::BTreeMap;
 use metrics_block::{BlockBuilder, CursorSpan, Draft, Event, Label, Latest, OverflowClass, Series};
 use metrics_compact::{RawSample, Samples};
 use metrics_core::{DataQuality, Scope, TimeRange};
@@ -13,6 +14,67 @@ use crate::history::live_anchor;
 use crate::press::Press;
 use crate::staged::{Layout, Times, block_kind, copy_scope, is_storable, of_compact};
 
+/// A timestamp alone cannot distinguish marks on either side of a seal
+/// at the same millisecond. Only those ties need a separate index.
+#[derive(Drop)]
+pub(crate) struct Boundary {
+    by_prefix: BTreeMap<PrefixKey, usize>,
+    nodes: Vec<(PrefixKey, Option<PrefixKey>, DataQuality)>,
+}
+
+impl Boundary {
+    pub(crate) fn new() -> Boundary { Boundary { by_prefix: BTreeMap::new(), nodes: Vec::new() } }
+
+    fn note(&mut self, ring: &HotRing, prefix: PrefixKey, quality: DataQuality) -> Result<(), StoreError> {
+        // Hold the lineage by generation, never a slot or a pin. A pruned
+        // prefix passes its marks to its nearest surviving ancestor.
+        let mut at = Some(prefix);
+        for _ in 0..=metrics_core::scope::MAX_SCOPE_PARTS {
+            let Some(key) = at else { break; };
+            if self.by_prefix.contains_key(&key) { break; }
+            at = ring.prefix_parent(key);
+            self.by_prefix.try_put(key, self.nodes.len()).map_err(|_| StoreError::Allocation)?;
+            self.nodes.try_push((key, at, DataQuality::EXACT)).map_err(|_| StoreError::Allocation)?;
+        }
+        let index = *self.by_prefix.get(&prefix).ok_or(StoreError::Invalid)?;
+        let (_, _, old) = self.nodes.get_mut(index).ok_or(StoreError::Invalid)?;
+        *old = old.union(quality);
+        Ok(())
+    }
+
+    fn has(&self, prefix: PrefixKey, quality: DataQuality) -> bool {
+        self.by_prefix.get(&prefix).and_then(|i| self.nodes.get(*i)).map_or(false, |node| node.2.contains(quality))
+    }
+
+    /// Follow the same transfers as drop_prefix, including when several
+    /// levels disappeared at once. No allocation is needed at a cut.
+    pub(crate) fn promote(&mut self, ring: &HotRing) {
+        for i in 0..self.nodes.len() {
+            let Some((origin, mut parent, quality)) = self.nodes.get(i).copied() else { break; };
+            if quality.is_exact() || ring.prefix_scope(origin).is_some() { continue; }
+            for _ in 0..metrics_core::scope::MAX_SCOPE_PARTS {
+                let Some(key) = parent else { break; };
+                let Some(index) = self.by_prefix.get(&key) else { break; };
+                let Some((_, up, marks)) = self.nodes.get_mut(*index) else { break; };
+                if ring.prefix_scope(key).is_some() { *marks = marks.union(quality); break; }
+                parent = *up;
+            }
+        }
+    }
+
+    pub(crate) fn record(&mut self, window: &metrics_ring::table::Window) -> Result<(), StoreError> {
+        for sample in window.samples() {
+            let Some(key) = sample.mark else { continue; };
+            let folded = matches!(&sample.outcome, metrics_ring::write::Outcome::Stored(_));
+            self.note(window.get(), key, if folded { DataQuality::OVERFLOW_FOLDED } else { DataQuality::CARDINALITY_SHED })?;
+        }
+        for event in window.events() {
+            if let metrics_ring::event::EventResult::Dropped(_, Some(key)) = event { self.note(window.get(), *key, DataQuality::LATE_OR_LAGGED)?; }
+        }
+        Ok(())
+    }
+}
+
 /// What the ring has that isn't stored yet, which has to be something.
 #[derive(Copy, Clone, Drop)]
 pub(crate) struct Sealing<'a> {
@@ -20,6 +82,7 @@ pub(crate) struct Sealing<'a> {
     pub(crate) token: SealToken,
     /// When the ring was last sealed. Marks from before that are stored.
     pub(crate) since_ms: u64,
+    pub(crate) boundary: Option<&'a Boundary>,
     /// Whether the ring gave up samples before they were stored.
     pub(crate) has_lost: bool,
     pub(crate) now_ms: u64,
@@ -119,6 +182,11 @@ impl<'a> Sealing<'a> {
         for (at, quality) in kinds {
             let Some(at) = at else { continue; };
             if at < self.since_ms { continue; }
+            if at == self.since_ms {
+                if let Some(boundary) = self.boundary {
+                    if !boundary.has(prefix, quality) { continue; }
+                }
+            }
             parts.times.add(at);
             parts.marks.try_push((self.scope(prefix)?, quality)).map_err(|_| StoreError::Allocation)?;
         }

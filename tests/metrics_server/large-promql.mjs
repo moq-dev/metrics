@@ -2,15 +2,15 @@
 // sides of the join and the two buckets of each classic histogram.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { call, clean, fresh, prepare, start, stop } from "./host.mjs";
-import { sampleLog } from "./promql.mjs";
+import { call, clean, fresh, prepare, stop } from "./host.mjs";
+import { sampleFrames, startPopulated } from "./promql.mjs";
 
 prepare();
 try {
 	const data = fresh("large");
 	const end = Math.floor(Date.now() / 1000) - 1;
 	const ages = Array.from({ length: 260 }, (_, i) => (259 - i) * 15);
-	await sampleLog(data, end * 1000, (add, sdk) => {
+	await sampleFrames(data, end * 1000, (add, sdk) => {
 		for (let i = 0; i < 10_000; i++) {
 			const id = Math.floor(i / 2);
 			const labels = {
@@ -24,7 +24,7 @@ try {
 		}
 	}, 100);
 	// Keep the full hour plus warmup in the ring. Query budgets stay at defaults.
-	const server = await start("serve", data, "--hot-ms", "7200000", "--ring-bytes", "1073741824", "--flush-ms", "3600000");
+	const server = await startPopulated(data, "--hot-ms", "7200000", "--ring-bytes", "1073741824", "--flush-ms", "3600000");
 	const peak = () => Number(/VmHWM:\s+(\d+)/.exec(readFileSync(`/proc/${server.child.pid}/status`, "utf8"))[1]);
 	console.log("before queries, peak KiB", peak());
 	async function panel(query, width = 4) {

@@ -1735,3 +1735,49 @@ fn delta_histograms_merge_with_the_ring_capacity_after_recovery() {
     assert_eq!(reopened.stored().total("latency"), 2);
     assert_eq!(contents(&live), contents(&reopened));
 }
+
+#[test]
+fn multi_flush_coverage_eviction_seeds_stream_from_oldest_flush() {
+    // Exercise both evicted (forgotten_ms > 0) and clean (forgotten_ms == 0) recovery
+    // when a cumulative stream appears only in the oldest retained flush file.
+    for max_coverage_bytes in [2048, small(LOGGED).max_coverage_bytes] {
+        let mut config = small(LOGGED);
+        config.max_coverage_bytes = max_coverage_bytes;
+        let world = World::default();
+        let mut d = world.open(config, NOW).unwrap();
+        let mut batch = 1u64;
+        let mut f0 = Frame::new(1, batch).total(NOW, "a", "early", 100, Some(START));
+        for i in 0..4 {
+            f0 = f0.total(NOW, "a", &format!("s0_{i}"), 10, Some(START));
+        }
+        commit(&mut d, NOW, &system(1), &f0.encode());
+        d.flush(NOW).unwrap();
+
+        // Subsequent flushes write unrelated cumulative streams so Coverage evicts "early"
+        // under the small budget, leaving "early" present only in flush 1.
+        for flush_idx in 1..5u64 {
+            batch += 1;
+            let ts = NOW + flush_idx * SECOND;
+            let mut f = Frame::new(1, batch);
+            for i in 0..6 {
+                f = f.total(ts, "a", &format!("s{flush_idx}_{i}"), 20, Some(START));
+            }
+            commit(&mut d, ts, &system(1), &f.encode());
+            d.flush(ts).unwrap();
+        }
+        assert_eq!(world.files_ending(".flush").len(), 5);
+        drop(d);
+
+        let reopen_ms = NOW + 5 * SECOND;
+        let mut d = world.open(config, reopen_ms).unwrap();
+        batch += 1;
+        let next = Frame::new(1, batch).total(reopen_ms, "a", "early", 125, Some(START));
+        commit(&mut d, reopen_ms, &system(1), &next.encode());
+        d.flush(reopen_ms).unwrap();
+        assert_eq!(
+            world.stored().total("early"),
+            125,
+            "max_coverage_bytes={max_coverage_bytes}: restart must add only 25, not spike"
+        );
+    }
+}

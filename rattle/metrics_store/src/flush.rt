@@ -502,6 +502,22 @@ impl Flush {
 pub struct FlushFile { sequence: u64, sealed_ms: u64, checkpoint: Vec<u8>, blocks: Vec<(String, Vec<u8>)> }
 
 impl FlushFile {
+    /// Validates framing, sequence, sealed time, and embedded checkpoint version without hashing
+    /// or copying block payloads. Used for older retained flushes when Coverage has no evictions.
+    pub fn check_header(bytes: &[u8]) -> Result<(u64, u64), StoreError> {
+        let mut fields = Fields::new(unframe_whole(bytes)?);
+        let sequence = fields.u64()?;
+        let sealed_ms = fields.u64()?;
+        let checkpoint = fields.bytes()?;
+        if crate::engine::checkpoint_sequence(checkpoint)? != sequence { return Err(StoreError::Corrupt); }
+        for _ in 0..fields.u32()? {
+            let _ = fields.text()?;
+            let _ = fields.bytes()?;
+        }
+        fields.finish()?;
+        Ok((sequence, sealed_ms))
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<FlushFile, StoreError> {
         let mut fields = Fields::new(unframe_whole(bytes)?);
         let sequence = fields.u64()?;

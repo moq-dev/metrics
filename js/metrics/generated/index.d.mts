@@ -225,7 +225,7 @@ export interface Api {
    */
   arena<T>(run: () => T): T;
 }
-export declare function instantiate(wasm: BufferSource, index: string): Promise<Api>;
+export declare function instantiate(wasm: BufferSource): Promise<Api>;
 /** Fixed-size reservations with revocable leases. */
 export declare class RegionPool {
   constructor(api: Api, length: number, count?: number);

@@ -9,8 +9,7 @@ import webpack from "webpack";
 const here = (relative) => fileURLToPath(new URL(relative, import.meta.url));
 
 /**
- * Bundles the package for a browser and runs the bundle with its assets behind HTTP. A bundler only emits the assets that
- * a literal `new URL("..", import.meta.url)` names, so this fails once `loadGeneratedMetricsWasm` passes a variable.
+ * Bundles the package for a browser and runs the bundle with its assets behind HTTP.
  */
 export async function checkBundle() {
   const out = await mkdtemp(path.join(tmpdir(), "moq-metrics-bundle-"));
@@ -34,10 +33,9 @@ export async function checkBundle() {
       }, (error, done) => error ? reject(error) : resolve(done));
     });
     assert.ok(!stats.hasErrors(), stats.toString());
-    // The `load` of snek, which we don't call, names its assets by a variable. No other module may.
-    for (const { moduleName } of stats.toJson().warnings) assert.match(moduleName, /generated\/index\.mjs$/, stats.toString());
+    assert.deepEqual(stats.toJson().warnings, [], stats.toString());
     const files = await readdir(out);
-    for (const extension of [".wasm", ".json"]) {
+    for (const extension of [".wasm"]) {
       const [name, ...others] = files.filter((file) => file.endsWith(extension));
       assert.ok(name !== undefined && others.length === 0, `the bundle has to have one ${extension} file: ${files}`);
       assert.deepEqual(await readFile(path.join(out, name)), await readFile(here(`../../generated/index${extension}`)));

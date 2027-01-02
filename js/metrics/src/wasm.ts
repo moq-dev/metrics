@@ -7,7 +7,7 @@ import type {
   TimedGroupHeader,
   WasmMetricsFacade,
 } from "./types.js";
-import { instantiate, type Api, type Region } from "../generated/index.mjs";
+import { load as loadGenerated, type Api, type Region } from "../generated/index.mjs";
 
 type Sdk = Api["metrics_sdk"];
 /** A handle that a function of the generated API takes or gives. */
@@ -361,18 +361,5 @@ function stringsFromEnds(text: string, ends: Uint32Array): readonly string[] {
 
 /** Loads the generated module emitted by `snek js --size`. */
 export async function loadGeneratedMetricsWasm(): Promise<WasmMetricsFacade> {
-  // The module's own `load` passes these names through a variable. A bundler only emits what a literal URL names.
-  // Once `snek js` writes literals, call `load` instead and drop the exception for its warning in test/bundle/check.mjs.
-  const wasmUrl = new URL("../generated/index.wasm", import.meta.url);
-  const jsonUrl = new URL("../generated/index.json", import.meta.url);
-  if (wasmUrl.protocol === "file:") {
-    // Keep the specifier of Node's module out of what a browser bundler resolves.
-    const fs = "node:fs/promises";
-    const { readFile } = await import(/* webpackIgnore: true */ /* @vite-ignore */ fs);
-    return new GeneratedMetricsWasm(await instantiate(await readFile(wasmUrl), await readFile(jsonUrl, "utf8")));
-  }
-  const [wasmResponse, jsonResponse] = await Promise.all([fetch(wasmUrl), fetch(jsonUrl)]);
-  if (!wasmResponse.ok) throw new Error(`index.wasm: ${wasmResponse.status}`);
-  if (!jsonResponse.ok) throw new Error(`index.json: ${jsonResponse.status}`);
-  return new GeneratedMetricsWasm(await instantiate(await wasmResponse.arrayBuffer(), await jsonResponse.text()));
+  return new GeneratedMetricsWasm(await loadGenerated());
 }

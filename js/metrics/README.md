@@ -70,13 +70,14 @@ beside those of its batch. If both have the same key, the batch is refused.
 
 ## Bundling
 
-The package names its WASM and JSON with literal `new URL` calls, so a bundler
-that follows those emits both files. The tests check it with webpack, which warns about the same lookup in
-`generated/index.mjs`, which the package doesn't call.
+The package names its WASM with a literal `new URL` call, so a bundler that
+follows it emits the asset. The generated module reads its ABI metadata from a
+custom section in that WASM, so no separate JSON file is needed. The tests
+check this with webpack.
 
-The snek v0.3.0 build of `index.wasm` is 98,491 bytes, or 39,302 bytes with
+The current build of `index.wasm` is 97,260 bytes, or 38,834 bytes with
 `gzip -9c index.wasm`. If you serve the generated assets separately, deploy
-the JavaScript, JSON and WASM files together. They use web ABI v2.
+the JavaScript and WASM files together. They use web ABI v2.
 
 ## Build
 

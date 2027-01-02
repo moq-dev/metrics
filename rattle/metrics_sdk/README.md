@@ -47,8 +47,8 @@ the boundary. The core proofs do not claim those implementation layers.
 
 ## Measured browser artifact
 
-With snek v0.3.0, `snek js --size` produces a 98,491-byte `index.wasm`, 39,302
-bytes after `gzip -9`. The interpreter cases aren't in it.
+With the pinned snek main, `snek js --size` produces a 97,260-byte `index.wasm`,
+38,834 bytes after `gzip -9`. The interpreter cases aren't in it.
 
 On an aarch64 Linux host on 2027-01-01, Node.js 24.22.3 decoded the 156-byte
 recorded timed-group frame in 9.0 to 10.6 microseconds, as the means of five

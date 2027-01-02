@@ -167,13 +167,13 @@ Each namespace gets the following allowances.
 - Up to 65,536 distinct requests in 900 seconds, about 72.8 pushes per second sustained. At ten pushes per second this leaves 56,536 burst slots. Retry state grows on demand.
 - Up to `max-emitters` active senders (1,024 by default). The store protects each watermark for the hot window plus the allowed future skew. Internal writes have a separate allowance.
 
-The [allocator benchmarks](../../tests/metrics_store/bench.rs) on 64-bit Linux measured these costs per namespace. Retry costs average ten namespaces with one active sender each. Peak includes spare capacity, checkpoint construction and flush scratch above the idle engine. Series, connections and uploads have separate budgets.
+The [allocator benchmarks](../../tests/metrics_store/bench.rs) on 64-bit Linux measured these costs per namespace. Retry costs average ten namespaces with one active sender each. Each allocated digest slot includes room for the original written counts and storage drop reasons, even for native requests. Peak includes spare capacity, checkpoint construction and flush scratch above the idle engine. Series, connections and uploads have separate budgets.
 
 | Load | Live bytes | Peak bytes |
 | --- | ---: | ---: |
 | Idle, 2 × 1,024 preallocated sender slots | 335,872 | 335,872 |
-| Steady, 9,000 digests at ten requests/s | 3,166,764 | 4,031,164 |
-| Burst, 65,536 digests | 12,696,108 | 18,987,964 |
+| Steady, 9,000 digests at ten requests/s | 3,691,052 | 4,555,452 |
+| Burst, 65,536 digests | 14,793,260 | 21,085,116 |
 
 At 64 namespaces the sender shares cost 20.5 MiB, about 8% of the 256 MiB ring. The whole idle ring charges 78,382,496 bytes, up from 60,231,328 at ten namespaces. At 128 it charges 100,779,424 bytes, including more root prefixes and their overflow series. The default is the largest power of two that keeps the sender shares below a tenth of the ring. The root prefix allowance grows for larger policies within the configured child and series limits. At the default, declared upload lengths can total 1 GiB across all connections. The server allocates bodies and jobs as they arrive. The shared connection limit still applies.
 

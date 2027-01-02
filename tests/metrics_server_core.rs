@@ -657,6 +657,13 @@ fn each_route_takes_only_who_may_have_it() {
     let all = asked("metrics('**', 'hits') | increase(1s) | sum", NOW - 1, None);
     let query = "/v1/query";
     let write = "/api/v1/write";
+    for token in ["", "nobody"] {
+        let known = send(&mut server, "GET", "/api/v1/query", token, "");
+        assert_eq!(known.0, 401);
+        for path in ["/api/v1/nonexistent", "/api/v1/metadata", write] {
+            assert_eq!(send(&mut server, "GET", path, token, ""), known);
+        }
+    }
     for (method, path, token, body, want) in [
         ("GET", "/health", "", "", 401),
         ("GET", "/health", "nobody", "", 401),
@@ -1496,10 +1503,30 @@ fn prometheus_forms_are_bounded_and_fail_whole() {
     let form = "start=1.007&end=2&step=0.1";
     // The simulator stops at native evaluation. Errors come earlier.
     assert_eq!(check(range, form), 501);
+    for step in [
+        "1m30s",
+        "1h30m",
+        "1y",
+        "1y1w1d1h1m1s1ms",
+        "14.9999",
+        "1.0001",
+    ] {
+        let form = format!("start=1&end=2&step={step}&stats=all&timeout=30s&lookback_delta=1m30s");
+        assert_eq!(check(range, &form), 501, "{form}");
+    }
+    assert_eq!(
+        check("/api/v1/metadata", "metric=up&limit_per_metric=1"),
+        501
+    );
     for bad in [
         "query=b",
         "start=2",
         "limit=-1",
+        "stats=all&stats=all",
+        "timeout=0",
+        "timeout=1s&timeout=2s",
+        "lookback_delta=8d",
+        "lookback_delta=1m&lookback_delta=1h",
         "limit=1&limit=1",
         "x=%",
         "time=1",
@@ -1510,7 +1537,10 @@ fn prometheus_forms_are_bounded_and_fail_whole() {
         "start=0&end=1",
         "start=2&end=1&step=1s",
         "start=0&end=1&step=0",
-        "start=1&end=2&step=1.0001",
+        "start=1&end=2&step=0.0004",
+        "start=1&end=2&step=1s1m",
+        "start=1&end=2&step=1m1m",
+        "start=1&end=2&step=1ms2s",
         "start=2025-02-29T00:00:00Z&end=2&step=1",
         "start=2024-02-29T00:00:00%2B24:00&end=2&step=1",
         "start=2024-02-29T00:00:00.Z&end=2&step=1",

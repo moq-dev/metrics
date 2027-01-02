@@ -631,7 +631,8 @@ impl HotRing {
             };
         };
         let identity = Identity { scope: sample.scope().as_str(), name: sample.name(), kind, class: SeriesClass::Exact, labels, plan: &[] };
-        let result = match self.place(log, &identity) { Ok(id) => self.record(log, id, point, kind), Err(refusal) => Err(refusal) };
+        let interval = crate::series::delta_start(sample.kind(), at);
+        let result = match self.place(log, &identity) { Ok(id) => self.record(log, id, point, kind, interval), Err(refusal) => Err(refusal) };
         let (is_folded, refusal) = match result { Ok(is_folded) => (is_folded, None), Err(refusal) => (false, Some(refusal)) };
         if let Some(refusal) = refusal { self.give_up(log, mark, refusal, kind.is_delta(), summary)?; }
         else if is_folded {
@@ -664,7 +665,7 @@ impl HotRing {
     }
 
     /// Gives `true` if an overflow series took the sample.
-    fn record(&mut self, log: &mut Journal, id: SeriesId, point: SamplePoint<'_>, kind: StreamKind) -> Result<bool, Refusal>
+    fn record(&mut self, log: &mut Journal, id: SeriesId, point: SamplePoint<'_>, kind: StreamKind, interval: Option<u64>) -> Result<bool, Refusal>
         ensures { specs.ledger.Works self.old log.old.ops self.new log.new.ops }
         ensures counted {
             (is_folded : _) → result ≡ Ok is_folded → (step : specs.story.Step) × specs.story.Takes step × (step.point ≡ point)
@@ -678,18 +679,18 @@ impl HotRing {
             (Some(start), Some(forgotten)) => start > forgotten,
         };
         let is_new = is_known && self.tombstones.first(self.tables.tag(id)).is_none();
-        self.change(log, id, point, Change::Sample { kind, is_new })?;
+        self.change(log, id, point, Change::Sample { kind, is_new }, interval)?;
         Ok(matches!(id, SeriesId::Overflow(_)))
     }
 
     /// Runs one change of a series with all that it needs, and moves the cursor on.
-    fn change(&mut self, log: &mut Journal, id: SeriesId, point: SamplePoint<'_>, change: Change) -> Result<(), Refusal>
+    fn change(&mut self, log: &mut Journal, id: SeriesId, point: SamplePoint<'_>, change: Change, interval: Option<u64>) -> Result<(), Refusal>
         ensures { specs.ledger.Framed self.old self.new × specs.ledger.Changes id self.old.batch change point (specs.ledger.is_done result) self.old.tables self.new.tables log.old.ops log.new.ops }
         ensures names { specs.ledger.SameNames self.old self.new }
     {
         let key = self.series_key(id).ok_or(Refusal::Kind)?;
         let moment = Moment { batch: self.batch, now_ms: self.now_ms, cursor: self.cursor, flushed: self.flushed, sealed: self.sealed };
-        self.tables.change(&mut self.stats, log, id, key, moment, point, change)?;
+        self.tables.change(&mut self.stats, log, id, key, moment, point, change, interval)?;
         self.cursor = self.cursor.saturating_add(1);
         Ok(())
     }
@@ -724,7 +725,7 @@ impl HotRing {
             // count as a handled marker and cannot inflate unmatched_ends.
             if self.tables.series_of(id).map_or(false, |series| series.over_ms().is_some()) { is_ended = true; continue; }
             let mark = self.mark(log);
-            match self.change(log, id, point, Change::End) {
+            match self.change(log, id, point, Change::End, None) {
                 Ok(()) => is_ended = true,
                 Err(Refusal::Allocation) => return Err(Refusal::Allocation),
                 Err(refusal) => { self.undo(log, mark); refused = Some(refusal); }

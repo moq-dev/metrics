@@ -130,6 +130,7 @@ pub fn failure(prom: bool, status: u16, code: &str) -> Result<Response, QueryErr
 /// Finds the route of a request, for somebody who may have it. The paths of push are there so that nobody without `push`
 /// gets another answer than that, but nothing is mounted at them yet.
 pub fn route<'a>(request: &Request<'_>, table: &'a AuthTable, certificate: Option<&[u8; 32]>) -> Result<Result<(Route, &'a Principal), Response>, QueryError> {
+    let prom = request.path.starts_with("/api/v1/");
     let (action, method, route) = match request.path {
         "/health" => (Action::Health, Method::Get, Some(Route::Health)),
         "/v1/query" => (Action::Query, Method::Post, Some(Route::Query)),
@@ -137,10 +138,10 @@ pub fn route<'a>(request: &Request<'_>, table: &'a AuthTable, certificate: Optio
         "/api/v1/write" | "/api/v1/import/prometheus" | "/v1/metrics" => (Action::Push, Method::Post, None),
         _ => {
             // Only somebody who is known learns what isn't here.
-            return Ok(Err(match table.identify(request.token, certificate) { Ok(_) => Response::error(404, "not_found")?, Err(reason) => denied(reason, false)? }));
+            return Ok(Err(match table.identify(request.token, certificate) { Ok(_) => failure(prom, 404, "not_found")?, Err(reason) => denied(reason, prom)? }));
         }
     };
-    let principal = match table.authorize(request.token, certificate, action) { Ok(principal) => principal, Err(reason) => return Ok(Err(denied(reason, route == Some(Route::Prometheus))?)) };
+    let principal = match table.authorize(request.token, certificate, action) { Ok(principal) => principal, Err(reason) => return Ok(Err(denied(reason, prom)?)) };
     if route == Some(Route::Prometheus) {
         if request.method == Method::Get && !request.body.is_empty() { return Ok(Err(crate::prom::error(400, "unexpected_body")?)); }
         if request.path.len().saturating_add(request.body.len()) > MAX_BODY { return Ok(Err(crate::prom::error(413, "body_too_large")?)); }
@@ -166,6 +167,7 @@ impl Response {
             QueryError::Unauthorized => (403, "forbidden"),
             QueryError::Allocation => (503, "out_of_memory"),
             QueryError::Limit => (422, "limit"),
+            QueryError::Overflow => (422, "overflow"),
             QueryError::TypeMismatch => (422, "type_mismatch"),
             QueryError::ResolutionUnavailable => (422, "resolution_unavailable"),
             QueryError::Unsupported => (422, "unsupported"),

@@ -1,5 +1,5 @@
 //! Vector operators compare label projections, never caller-supplied hashes.
-use crate::eval::{MAX_OUTPUT, charge};
+use crate::eval::{MAX_OUTPUT, MAX_OUTPUT_BYTES, charge};
 use crate::index::{Found, Index, key};
 use crate::parse::{Function, Matching, Op, Selector, own};
 use metrics_query::ast::{MAX_LABELS, MAX_NAME_BYTES, MAX_TEXT_BYTES, QueryError};
@@ -31,8 +31,16 @@ impl Labels {
         for (k, v) in &self.pairs { if k.as_str() == key { return v.as_str(); } }
         ""
     }
+    pub(crate) fn charge_copy(&self, work: &mut usize, extra_bytes: usize) -> Result<(), QueryError> {
+        let mut bytes = extra_bytes;
+        for (key, value) in &self.pairs { bytes = bytes.saturating_add(key.len()).saturating_add(value.len()); }
+        charge(work, self.pairs.len().saturating_add(crate::index::bulk(bytes)).saturating_add(1))
+    }
     fn project(&self, keys: &[String], include: bool) -> Result<Labels, QueryError> {
         let mut out = Labels::new();
+        if keys.is_empty() && !include {
+            out.pairs.try_reserve_exact(self.pairs.len()).map_err(|_| QueryError::Allocation)?;
+        }
         for (key, value) in &self.pairs {
             if keys.contains(key) == include {
                 out.pairs.try_push((own(key)?, own(value)?)).map_err(|_| QueryError::Allocation)?;
@@ -86,6 +94,23 @@ impl Sample {
     pub(crate) fn new(labels: &Labels, name: &str, value: Value, at: u64, origin: Origin) -> Result<Sample, QueryError> {
         Ok(Sample { labels: labels.project(&[], false)?, name: own(name)?, value, at, origin })
     }
+    fn bytes(&self) -> usize {
+        let pairs = self.labels.pairs.capacity().saturating_mul(std::mem::size_of::<(String, String)>());
+        let mut bytes = std::mem::size_of::<Sample>().saturating_add(pairs)
+            .saturating_add(self.name.capacity()).saturating_add(self.origin.scope.capacity());
+        for (key, value) in &self.labels.pairs {
+            bytes = bytes.saturating_add(key.capacity()).saturating_add(value.capacity());
+        }
+        if let Value::Histogram(h, _) = &self.value {
+            // Allow for geometric growth on both signs, as in metrics_ring::adapter.
+            for runs in [h.positive_len(), h.negative_len()] {
+                if runs != 0 {
+                    bytes = bytes.saturating_add(runs.saturating_mul(2).max(4).saturating_mul(std::mem::size_of::<metrics_sketch::BucketRun>()));
+                }
+            }
+        }
+        bytes
+    }
     pub fn timestamp_ms(&self) -> u64 { self.at }
     pub fn label(&self, key: &str) -> &str {
         if key == "__name__" { self.name.as_str() } else { self.labels.get(key) }
@@ -105,6 +130,7 @@ pub struct Vector {
     pub(crate) quality: DataQuality,
     pub(crate) usable: bool,
     scalar: bool,
+    remaining: usize,
 }
 
 impl Vector {
@@ -112,7 +138,7 @@ impl Vector {
     pub fn quality(&self) -> DataQuality { self.quality }
     pub fn is_scalar(&self) -> bool { self.scalar }
     pub(crate) fn new(scalar: bool) -> Vector {
-        Vector { samples: Vec::new(), quality: DataQuality::EXACT, usable: false, scalar }
+        Vector { samples: Vec::new(), quality: DataQuality::EXACT, usable: false, scalar, remaining: MAX_OUTPUT_BYTES }
     }
     pub(crate) fn scalar(n: Finite, at: u64, work: &mut usize) -> Result<Vector, QueryError> {
         let mut v = Vector::new(true);
@@ -122,7 +148,10 @@ impl Vector {
     }
     pub(crate) fn append(&mut self, s: Sample) -> Result<(), QueryError> {
         if self.samples.len() >= MAX_OUTPUT { return Err(QueryError::Limit); }
-        self.samples.try_push(s).map_err(|_| QueryError::Allocation)
+        let remaining = self.remaining.checked_sub(s.bytes()).ok_or(QueryError::Limit)?;
+        self.samples.try_push(s).map_err(|_| QueryError::Allocation)?;
+        self.remaining = remaining;
+        Ok(())
     }
     /// Refuses two samples that only a dropped name or label told apart.
     fn distinct(&self, work: &mut usize) -> Result<(), QueryError> {
@@ -656,10 +685,18 @@ pub(crate) fn binary(op: Op, m: &Matching, a: Vector, b: Vector, work: &mut usiz
             },
             Err(error) => return Err(error),
         };
-        charge(work, row.labels.pairs.len().saturating_add(1))?;
-        let labels = if joins { join_labels(left, right, m)? } else { row.labels.project(&[], false)? };
-        // Matching on some labels keeps only those, so the scope goes too.
-        let origin = if joins && m.on && !m.group_left { Origin::none() } else { row.origin.copy()? };
+        // Charge the projection itself, including labels brought across by group_left.
+        let drop_scope = joins && m.on && !m.group_left;
+        let scope_bytes = if drop_scope { 0 } else { row.origin.scope.len() };
+        let labels = if joins {
+            let labels = join_labels(left, right, m)?;
+            labels.charge_copy(work, scope_bytes)?;
+            labels
+        } else {
+            row.labels.charge_copy(work, scope_bytes)?;
+            row.labels.project(&[], false)?
+        };
+        let origin = if drop_scope { Origin::none() } else { row.origin.copy()? };
         out.append(Sample { labels, name: String::new(), value, at: left.at, origin })?;
     }
     // The result has no names, and `on` drops the scope, so rows can become alike.

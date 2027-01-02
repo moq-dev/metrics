@@ -50,13 +50,24 @@ impl PredicateOp {
         }
     }
 
-    fn matches(&self, value: &str) -> bool {
+    pub fn matches(&self, value: &str) -> bool {
         match self {
             PredicateOp::Equal(s) => value == s.as_str(),
             PredicateOp::NotEqual(s) => value != s.as_str(),
             PredicateOp::Prefix(s) => value.starts_with(s.as_str()),
-            PredicateOp::Glob(pattern) => glob(pattern.as_str(), value),
+            PredicateOp::Glob(pattern) => glob(pattern.as_str(), value, false),
             PredicateOp::In(values) => values.iter().any(|s| s.as_str() == value),
+        }
+    }
+
+    /// Can a folded scope hide a match below this path? Call after ruling out the path itself.
+    pub fn matches_descendant(&self, path: &str) -> bool {
+        if path.is_empty() { return true; }
+        match self {
+            PredicateOp::Equal(s) | PredicateOp::Prefix(s) => metrics_core::scope::at_boundary(path, s),
+            PredicateOp::NotEqual(_) => true,
+            PredicateOp::Glob(pattern) => glob(pattern, path, true),
+            PredicateOp::In(values) => values.iter().any(|s| metrics_core::scope::at_boundary(path, s)),
         }
     }
 }
@@ -64,7 +75,7 @@ impl PredicateOp {
 // One row of the glob automaton. At column j, the first j pattern characters
 // match the text consumed so far. A star can consume nothing or one more
 // character. '?' consumes one Unicode scalar. No recursion or backtracking.
-fn glob(pattern: &str, value: &str) -> bool {
+fn glob(pattern: &str, value: &str, descendant: bool) -> bool {
     let mut row = [false; MAX_TEXT_BYTES + 1];
     row[0] = true;
     let mut width = 0usize;
@@ -84,6 +95,16 @@ fn glob(pattern: &str, value: &str) -> bool {
             left = *cell;
             diagonal = above;
         }
+    }
+    if descendant {
+        // A reachable pattern suffix must consume '/' and at least one more character.
+        for (at, token) in pattern.chars().enumerate() {
+            // A star stays active in its own column even after consuming path text.
+            let next = at.saturating_add(1);
+            if token == '*' && row.get(next).copied().unwrap_or(false) { return true; }
+            if matches!(token, '/' | '?') && next < width && row.get(at).copied().unwrap_or(false) { return true; }
+        }
+        return false;
     }
     row.get(width).copied().unwrap_or(false)
 }

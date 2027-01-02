@@ -75,6 +75,18 @@ function dashboardData(add, sdk, histogram) {
 	add("soak2/us", "hits", {}, "DeltaCounterInt", (_, i) => sdk.BatchValue.make("CounterInt", { _0: [100n, 0n, 0n, 10n, 0n][i] }), [40, 30, 20, 10, 0]);
 	add("soak2/us", "jobs", {}, "DeltaCounterInt", (_, i) => i === 1 ? sdk.BatchValue.make("EndOfSeries", {}) :
 		sdk.BatchValue.make("CounterInt", { _0: i === 0 ? 5n : 10n }), [2, 2, 0]);
+	const real = (tag, n) => () => sdk.BatchValue.make(tag, { _0: new BigUint64Array(Float64Array.of(n).buffer)[0] });
+	add("soak2/us", "extreme", {}, "DeltaHistogram", () => histogram(Float64Array.of(Number.MAX_VALUE, -Number.MAX_VALUE), 0), [0]);
+	add("soak2/us", "overflow", {}, "GaugeFloat", real("GaugeFloat", Number.MAX_VALUE), [1, 0]);
+	add("soak2/us", "shared", {}, "GaugeInt", gauge(7n));
+	add("soak2/us", "shared", {}, "DeltaHistogram", () => histogram(Float64Array.of(2, 2), 2));
+	add("soak2/us", "transition", {}, "GaugeInt", gauge(7n), [2]);
+	add("soak2/us", "transition", {}, "GaugeFloat", real("GaugeFloat", 8.5), [1, 0]);
+	add("soak2/us", "changes", {}, "DeltaCounterInt", () => sdk.BatchValue.make("CounterInt", { _0: 2n }), [2]);
+	add("soak2/us", "changes", {}, "DeltaCounterFloat", real("CounterFloat", 3.5), [1, 0]);
+	add("soak2/us", "totals", {}, "CumulativeCounterInt", (_, i) => sdk.BatchValue.make("CounterInt", { _0: BigInt(10 + i) }), [1, 0]);
+	for (let i = 0; i < 100; i++) add("soak2/us", "panel", { id: String(i) }, "DeltaCounterInt",
+		() => sdk.BatchValue.make("CounterInt", { _0: 1n }), [2, 1, 0]);
 	// More than 65,536 points, but only 65 distinct label sets.
 	const dense = Array.from({ length: 1024 }, (_, i) => (1023 - i) / 1000);
 	for (let i = 0; i < 65; i++) add("soak2/api", "dense", { slot: String(i) }, "GaugeInt", gauge(1n), dense);
@@ -126,6 +138,16 @@ export async function dashboard() {
 			return body;
 		};
 		const interval = { start: t - 2, end: t };
+		const meta = (type) => ({ type, help: "", unit: "" });
+		assert.deepEqual((await read("metadata", {})).data, {
+			duration: [meta("histogram")], duration_bucket: [meta("counter")], queue: [meta("gauge")],
+		});
+		assert.deepEqual((await read("metadata", { metric: "servers" })).data, {});
+		assert.deepEqual((await read("metadata", { metric: "duration" }, "GET", "operator")).data,
+			{ duration: [meta("gauge"), meta("histogram")] });
+		assert.deepEqual((await read("metadata", { metric: "duration", limit_per_metric: 1 }, "GET", "operator")).data,
+			{ duration: [meta("gauge")] });
+		assert.deepEqual((await read("metadata", { limit: 1 })).data, { duration: [meta("histogram")] });
 		const names = await read("labels", interval);
 		assert.deepEqual(names.data, ["__name__", "le", "moq_scope", "zone"]);
 		assert.equal(names.warnings, undefined);
@@ -169,17 +191,57 @@ export async function dashboard() {
 			const result = (await root(query)).data.result;
 			assert.ok(result.length && result.every((row) => row.metric.moq_scope === wide.moq_scope));
 		}
+		const grafana = await read("query_range", { query: "queue", start: t, end: t + 30, step: "14.9999",
+			timeout: "1h30m", lookback_delta: "1m30s", stats: "all" });
+		assert.deepEqual(grafana.data.result[0].values, [[t, "8"], [t + 15, "8"], [t + 30, "8"]]);
+		assert.deepEqual((await read("query", { query: "queue", time: t + 91, lookback_delta: "1m30s" })).data.result, []);
+		assert.equal((await read("query_range", { query: "queue", start: t, end: t + 90, step: "1m30s", lookback_delta: "1m" })).data.result[0].values.length, 1);
+		const aggregate = await read("query_range", { query: "sum(rate(panel[3s]))", start: t - 1.44, end: t, step: "1ms" }, "GET", "operator");
+		assert.equal(aggregate.data.result[0].values.length, 1441);
+		for (const [i, [, value]] of aggregate.data.result[0].values.entries()) {
+			const intervals = i < 440 ? 1 : i < 1440 ? 2 : 3;
+			assert.ok(Math.abs(Number(value) - 100 * intervals / 3) < 1e-10);
+		}
+		const buckets = (await root("extreme")).data.result[0].histogram[1].buckets;
+		assert.equal(buckets[0][1], "-Inf");
+		assert.equal(buckets.at(-1)[2], "+Inf");
+		const failed = await read("query", { query: "avg_over_time(overflow[3s])", time: t }, "GET", "operator", 422);
+		assert.deepEqual(failed, { status: "error", errorType: "execution", error: "overflow" });
+		const hist = await root("rate(shared[3s])");
+		assert.equal(hist.data.result[0].histogram[1].count, "2");
+		assert.ok(hist.warnings.includes("type_mismatch_skipped"));
+		assert.equal((await root("max_over_time(shared[3s])")).data.result[0].value[1], "7");
+		assert.deepEqual((await root("transition[3s]")).data.result[0].values, [[t - 2, "7"], [t - 1, "8.5"], [t, "8.5"]]);
+		assert.deepEqual((await root("changes[3s]")).data.result[0].values, [[t - 2, "2"], [t - 1, "5.5"], [t, "9"]]);
+		for (const [op, expected] of [["rate", [2 / 3, 5.5 / 3, 3].map(String)], ["increase", ["2", "5.5", "9"]]]) {
+			const changing = await read("query_range", { query: op + "(changes[3s])", ...interval, step: 1 }, "GET", "operator");
+			assert.deepEqual(changing.data.result[0].values.map(([, value]) => value), expected);
+			assert.deepEqual((await root(op + "(totals[2s])", { time: t - 1 })).data.result, []);
+			assert.equal((await root(op + "(totals[2s])")).data.result.length, 1);
+		}
+		for (const [duration, seconds] of [["1m0s", 60], ["1m30s", 90], ["1h30m", 5400]]) {
+			const rate = await root("rate(changes[" + duration + "])");
+			assert.equal(Number(rate.data.result[0].value[1]), 9 / seconds);
+		}
+		await read("query", { query: "rate(changes[1s1m])" }, "GET", "operator", 400);
+		await read("query", { query: "rate(changes[1y])" }, "GET", "operator", 422);
+		// A short-lived series contributes only the events it actually recorded.
+		assert.equal(Number((await root("rate(changes[5m])", { time: t + 200 })).data.result[0].value[1]), 9 / 300);
 		const collision = await root("collision");
 		assert.deepEqual(collision.data.result, []);
 		assert.ok(collision.warnings.includes("overflow_excluded"));
+		for (const filter of ['moq_scope="soak2/eu"', 'moq_scope=~"soak2/e.*"', 'moq_scope=~"soak2/eu|soak2/fr"', 'moq_scope=~"soak2/.*u"']) {
+			assert.equal((await root("collision{" + filter + "}")).warnings, undefined);
+		}
 		const increase = "increase(hits[30s])";
 		const over = await read("query_range", { query: increase, start: t - 10, end: t, step: 10 }, "GET", "operator");
-		assert.deepEqual(over.data.result[0].values.at(-1), [t, "15"]);
-		assert.deepEqual((await root(increase)).data.result[0].value, [t, "15"]);
+		assert.deepEqual(over.data.result[0].values.at(-1), [t, "10"]);
+		assert.deepEqual((await root(increase)).data.result[0].value, [t, "10"]);
 		assert.deepEqual((await root("increase(jobs[3s])")).data.result[0].value, [t, "15"]);
 		assert.deepEqual((await root("rate(jobs[3s])")).data.result[0].value, [t, "5"]);
-		// Stored increments 5,0 correspond to the flat Prometheus counter 5,5.
-		for (const op of ["increase", "rate"]) assert.deepEqual((await root(op + "(flat[2s])")).data.result[0].value, [t, "0"]);
+		// Both intervals are wholly in the window, including the first increment.
+		assert.deepEqual((await root("increase(flat[2s])")).data.result[0].value, [t, "5"]);
+		assert.deepEqual((await root("rate(flat[2s])")).data.result[0].value, [t, "2.5"]);
 		const slots = await read("label/slot/values", { "match[]": "dense" }, "GET", "operator");
 		assert.equal(slots.data.length, 65);
 		await read("query", { query: "dense", time: t }, "GET", "operator", 422);
@@ -192,11 +254,15 @@ export async function dashboard() {
 		assert.deepEqual((await instant('duration{moq_scope="soak1/api"}')).data.result, []);
 		assert.deepEqual((await read("label/secret/values", {})).data, []);
 		assert.deepEqual((await read("label/secret/values", {}, "GET", "operator")).data, ["private"]);
-		for (const route of ["labels", "label/zone/values", "series", "query", "query_range"]) {
+		for (const route of ["metadata", "labels", "label/zone/values", "series", "query", "query_range"]) {
 			await read(route, {}, "GET", "", 401);
 			await read(route, {}, "POST", "writer", 403);
 		}
+		assert.deepEqual(await read("nonexistent", {}, "GET", "", 401), await read("query", {}, "GET", "", 401));
 		await read("series", {}, "GET", "reader", 400);
+		for (const route of ["metadata", "labels"]) {
+			assert.equal((await read(route, { end: 1 }, "GET", "reader", 422)).error, "resolution_unavailable");
+		}
 		await read("query", { query: "queue", time: 1 }, "GET", "reader", 422).then((r) => assert.equal(r.error, "resolution_unavailable"));
 		await read("labels", { start: 0 }, "GET", "reader", 422).then((r) => assert.equal(r.error, "resolution_unavailable"));
 		await read("query_range", { query: "queue", ...interval, step: "0" }, "GET", "reader", 400);

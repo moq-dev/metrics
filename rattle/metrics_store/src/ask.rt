@@ -50,14 +50,27 @@ impl RawOperator {
     pub fn irate() -> RawOperator { RawOperator::Irate }
 }
 
+/// One conjunction within the grant. A projected scope is never a stored label.
+#[derive(Drop)]
+struct Filter { name: Option<String>, predicates: Vec<LabelPredicate>, scope: Option<PredicateOp> }
+
+impl Filter {
+    fn accepts(&self, metric: &str, path: &str, overflow: bool) -> Match {
+        if self.name.as_deref().is_some_and(|n| n != metric) { return Match::No; }
+        let Some(op) = &self.scope else { return Match::Yes; };
+        if op.matches(path) { return Match::Yes; }
+        // An overflow bucket can stand for any descendant within the grant.
+        if overflow && op.matches_descendant(path) { Match::Unknown } else { Match::No }
+    }
+}
+
 /// A scan of series as they are, for PromQL and operators of the store. Nothing is aggregated.
 #[derive(Drop)]
 pub struct RawScan {
     grant: Grant,
     selector: Option<ScopeSelector>,
-    name: Option<String>,
-    predicates: Vec<LabelPredicate>,
-    alternatives: Vec<(Option<String>, Vec<LabelPredicate>)>,
+    first: Filter,
+    alternatives: Vec<Filter>,
     names_only: bool,
     step_ms: u64,
     window_ms: u64,
@@ -71,21 +84,24 @@ impl RawScan {
         if !is_allowed { return Err(QueryError::Unauthorized); }
         if step_ms == 0 || window_ms == 0 { return Err(QueryError::Invalid); }
         if predicates.len() > MAX_PREDICATES { return Err(QueryError::Limit); }
-        Ok(RawScan { grant, selector, name, predicates, alternatives: Vec::new(), names_only: false, step_ms, window_ms, operator })
+        Ok(RawScan { grant, selector, first: Filter { name, predicates, scope: None }, alternatives: Vec::new(), names_only: false, step_ms, window_ms, operator })
     }
 
     /// An OR of necessary restrictions over the same grant, range and snapshot.
     pub fn include(&mut self, name: Option<String>, predicates: Vec<LabelPredicate>) -> Result<(), QueryError> {
         if self.alternatives.len() >= MAX_PREDICATES - 1 || predicates.len() > MAX_PREDICATES { return Err(QueryError::Limit); }
-        self.alternatives.try_push((name, predicates)).map_err(|_| QueryError::Allocation)
+        self.alternatives.try_push(Filter { name, predicates, scope: None }).map_err(|_| QueryError::Allocation)
     }
 
     pub fn identities(&mut self) { self.names_only = true; }
     pub fn names_only(&self) -> bool { self.names_only }
 
-    fn names(&self, metric: &str) -> bool {
-        self.name.as_deref().map_or(true, |n| n == metric) ||
-            self.alternatives.iter().any(|(name, _)| name.as_deref().map_or(true, |n| n == metric))
+    /// Apply a scope predicate to the current alternative without changing the grant or selector.
+    pub fn narrow_scope(&mut self, op: PredicateOp) -> Result<(), QueryError> {
+        let filter = self.alternatives.last_mut().unwrap_or(&mut self.first);
+        if filter.scope.is_some() { return Err(QueryError::Invalid); }
+        filter.scope = Some(op);
+        Ok(())
     }
 
     pub fn selector(&self) -> Option<&ScopeSelector> { self.selector.as_ref() }
@@ -167,7 +183,7 @@ impl<'a> Ask<'a> {
     fn predicates(&self) -> &'a [LabelPredicate] {
         match self {
             Ask::Plan(plan) => plan.predicates(),
-            Ask::Scan(scan) if scan.alternatives.is_empty() => &scan.predicates,
+            Ask::Scan(scan) if scan.alternatives.is_empty() => &scan.first.predicates,
             _ => &[],
         }
     }
@@ -175,7 +191,7 @@ impl<'a> Ask<'a> {
     /// The metric, or the kind of the events.
     fn name(&self) -> Option<&'a str> {
         match self {
-            Ask::Scan(scan) => if scan.alternatives.is_empty() { scan.name.as_deref() } else { None },
+            Ask::Scan(scan) => if scan.alternatives.is_empty() { scan.first.name.as_deref() } else { None },
             Ask::Plan(plan) => match plan.kind() { QueryKind::Metrics { name, .. } => Some(name.as_str()), QueryKind::Events { kind, .. } => kind.as_deref() },
         }
     }
@@ -256,21 +272,18 @@ impl<'a> Ask<'a> {
 
     /// A cheap prefilter for the cut. Indeterminate overflow must still reach the footer judge.
     pub(crate) fn ring_series(&self, ring: &HotRing, key: SeriesKey) -> Result<bool, StoreError> {
+        let metric = ring.series_name(key).ok_or(StoreError::Corrupt)?;
         if let Ask::Scan(scan) = self {
-            if !scan.names(ring.series_name(key).ok_or(StoreError::Corrupt)?) { return Ok(false); }
+            let path = ring.series_scope(key).ok_or(StoreError::Corrupt)?;
+            let overflow = ring.series_class(key).ok_or(StoreError::Corrupt)? != metrics_ring::SeriesClass::Exact;
+            if scan.first.accepts(metric, path, overflow) != Match::No && ring_matches(ring, key, &scan.first.predicates)? { return Ok(true); }
+            for filter in &scan.alternatives {
+                if filter.accepts(metric, path, overflow) != Match::No && ring_matches(ring, key, &filter.predicates)? { return Ok(true); }
+            }
+            return Ok(false);
         }
-        if self.wants() != Wants::Points || self.name().map_or(false, |name| ring.series_name(key) != Some(name)) { return Ok(false); }
-        let predicates = self.predicates();
-        if predicates.is_empty() || ring.series_class(key) == Some(metrics_ring::SeriesClass::Overflow(metrics_ring::OverflowClass::CatchAll)) { return Ok(true); }
-        let mut pairs = Vec::new();
-        for at in 0..ring.series_label_count(key).unwrap_or(0) {
-            let name = ring.series_label_key(key, at).ok_or(StoreError::Corrupt)?;
-            if !is_named(predicates, name) { continue; }
-            let Some(value) = ring.series_label_value(key, at) else { return Ok(true); };
-            if predicates.len() == 1 { return Ok(matches_labels(predicates, &[(name, value)])); }
-            pairs.try_push((name, value)).map_err(|_| StoreError::Allocation)?;
-        }
-        Ok(matches_labels(predicates, &pairs))
+        if self.wants() != Wants::Points || self.name().is_some_and(|name| name != metric) { return Ok(false); }
+        ring_matches(ring, key, self.predicates())
     }
 
     pub(crate) fn ring_event(&self, event: &metrics_wire::model::Event) -> Result<bool, StoreError> {
@@ -331,21 +344,23 @@ impl<'a> Judge<'a> {
     }
 
     fn matches(&self, header: &Header) -> Result<Match, QueryError> {
-        if let Ask::Scan(scan) = self.ask {
-            if !scan.alternatives.is_empty() {
-                let metric = self.text(header.key.metric)?;
-                let mut answer = Match::No;
-                if scan.name.as_deref().map_or(true, |n| n == metric) { answer = self.test(header, &scan.predicates)?; }
-                for (name, predicates) in &scan.alternatives {
-                    if answer == Match::Yes { break; }
-                    if name.as_deref().is_some_and(|n| n != metric) { continue; }
-                    let found = self.test(header, predicates)?;
-                    if found != Match::No { answer = found; }
-                }
-                return Ok(answer);
-            }
+        let Ask::Scan(scan) = self.ask else { return self.test(header, self.ask.predicates()); };
+        let metric = self.text(header.key.metric)?;
+        let path = self.text(header.key.scope)?;
+        let mut answer = self.filtered(header, &scan.first, metric, path)?;
+        for filter in &scan.alternatives {
+            if answer == Match::Yes { break; }
+            let found = self.filtered(header, filter, metric, path)?;
+            if found != Match::No { answer = found; }
         }
-        self.test(header, self.ask.predicates())
+        Ok(answer)
+    }
+
+    fn filtered(&self, header: &Header, filter: &Filter, metric: &str, path: &str) -> Result<Match, QueryError> {
+        let scope = filter.accepts(metric, path, header.key.class != OverflowClass::Exact);
+        if scope == Match::No { return Ok(Match::No); }
+        let labels = self.test(header, &filter.predicates)?;
+        Ok(if labels == Match::Yes { scope } else { labels })
     }
 
     fn test(&self, header: &Header, predicates: &[LabelPredicate]) -> Result<Match, QueryError> {
@@ -378,4 +393,17 @@ impl<'a> Judge<'a> {
         if !self.ask.takes(kind) { return Ok(if is_counted { Verdict::Mismatched } else { Verdict::Unrelated }); }
         Ok(if is_counted { Verdict::Counted } else { Verdict::Excluded })
     }
+}
+
+fn ring_matches(ring: &HotRing, key: SeriesKey, predicates: &[LabelPredicate]) -> Result<bool, StoreError> {
+    if predicates.is_empty() || ring.series_class(key) == Some(metrics_ring::SeriesClass::Overflow(metrics_ring::OverflowClass::CatchAll)) { return Ok(true); }
+    let mut pairs = Vec::new();
+    for at in 0..ring.series_label_count(key).unwrap_or(0) {
+        let name = ring.series_label_key(key, at).ok_or(StoreError::Corrupt)?;
+        if !is_named(predicates, name) { continue; }
+        let Some(value) = ring.series_label_value(key, at) else { return Ok(true); };
+        if predicates.len() == 1 { return Ok(matches_labels(predicates, &[(name, value)])); }
+        pairs.try_push((name, value)).map_err(|_| StoreError::Allocation)?;
+    }
+    Ok(matches_labels(predicates, &pairs))
 }

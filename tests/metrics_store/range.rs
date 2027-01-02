@@ -1856,6 +1856,45 @@ fn what_is_wrong_at_one_scope_says_nothing_of_another() {
             (Some("id"), Some(true)),
             "{what}"
         );
+        // The folded series at a/noisy could include a descendant. Other subtrees
+        // and overflow above the credential must never contribute even a warning.
+        for (op, excluded) in [
+            (PredicateOp::Equal("a/noisy/x".into()), true),
+            (PredicateOp::Prefix("a/noisy/x".into()), true),
+            (
+                PredicateOp::In(vec!["a/noisy/x".into(), "b/x".into()]),
+                true,
+            ),
+            (PredicateOp::Glob("a/n?isy/*/x".into()), true),
+            (PredicateOp::Glob("*eu*".into()), true),
+            (PredicateOp::Glob("a/*canary".into()), true),
+            (PredicateOp::Equal("a/noisy2/x".into()), false),
+            (PredicateOp::Glob("a/quiet/*".into()), false),
+            (PredicateOp::Equal("b".into()), false),
+        ] {
+            let mut narrowed = RawScan::new(
+                Grant::parse("a").unwrap(),
+                Some(selector(ScopeKind::Recursive, "a")),
+                Some("hits".into()),
+                Vec::new(),
+                MINUTE,
+                MINUTE,
+                RawOperator::Increase,
+            )
+            .unwrap();
+            narrowed.narrow_scope(op).unwrap();
+            let frame = driver
+                .scan_raw_series(narrowed, range, tiers, NOON + 2 * SECOND)
+                .unwrap();
+            assert_eq!(frame.series_count(), 0, "{what}");
+            let quality = Answer::of(&frame).quality;
+            assert!(!quality.contains_key(""), "{what}");
+            assert_eq!(
+                quality.get("a/noisy").copied().unwrap_or(0) & EXCLUDED != 0,
+                excluded,
+                "{what}"
+            );
+        }
         let everything = RawScan::new(
             Grant::root(),
             None,

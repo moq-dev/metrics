@@ -34,10 +34,6 @@ Decided 2027-01-02 (`Maintainer:`, `/quest-plan` full hot-path physics suite; `O
   - Only after benchmarks prove O(1) indexing, columnar matrices, and sliding windows are in place, give `MAX_WORK` its own independent constant (not derived from `MAX_SERIES` / `MAX_POINTS`, `eval.rt:15-18`) and replace the cramped `MAX_SERIES = 1,024`, `MAX_POINTS = 65,536`, and `MAX_OUTPUT = 65,536` crutches with explicit byte-budgeted limits (keeping `MAX_WORK`, `MAX_ANSWER = 64 MiB`, `MAX_QUERY_BYTES = 16 KiB`, `MAX_NFA_STATES = 512`, `MAX_MATCH_STEPS = 16,384` intact and testing hostile worst-case queries stay strictly within memory and CPU budgets).
   - Run ≥ 5 alternating A/B trials via `quest gate`, revert non-wins, pass `promtool test rules` (`tests/metrics_promql.yml`), OOM refusal sweeps, and hostile-mutation tests; regenerate and publish MIR and pass `nix develop --command just ci`.
 
-## Required
-
-- [Fix PromQL HTTP correctness, Grafana compatibility, pushdown, and honest output budgets](/quest/m3/server-promql-compat-and-correctness.md) - establishes the PromQL HTTP correctness, byte-budget, and Grafana compatibility tests that serve as the oracle for the columnar matrix rewrite
-
 ## Related
 
 - [Fix metrics_store hot-path bugs, direct ring reads, batch query eval, and recovery seeding](/quest/m3/perf-store-engine-and-query-path.md) - accelerates the raw-series scan feeding `metrics_promql`

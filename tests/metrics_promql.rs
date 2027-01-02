@@ -1612,6 +1612,65 @@ fn ordinary_panels_fit_the_work_budget() {
 }
 
 #[test]
+fn range_charges_only_emitted_rows_and_bounds_retained_label_copies() {
+    let mut input = Input::new();
+    for pod in 0..100 {
+        let mut item = series("tenant", false, "hits", 0).unwrap();
+        item.label("pod", &pod.to_string()).unwrap();
+        for second in [0, 1] {
+            item.counter(second * 1000, (second as f64).to_bits(), None)
+                .unwrap();
+        }
+        input.add(item).unwrap();
+    }
+    let access = Access::root();
+    let panel = |expr: &str| access.range(&parse(expr).unwrap(), &input, 1000, 2440, 1, 1000);
+    let sums = panel("sum(rate(hits[3s]))").unwrap();
+    assert_eq!(sums.len(), 1441);
+    assert!(matches!(panel("rate(hits[3s])"), Err(QueryError::Limit)));
+
+    let mut wide = series("tenant", false, "wide", 0).unwrap();
+    for i in 0..64 {
+        wide.label(&format!("k{i:0127}"), &"v".repeat(256)).unwrap();
+    }
+    wide.gauge(0, 0).unwrap();
+    let mut input = Input::new();
+    input.add(wide).unwrap();
+    let query = parse("wide").unwrap();
+    let (result, peak) = alloc::peak(|| access.range(&query, &input, 0, 10_000, 1, 300_000));
+    assert!(matches!(result, Err(QueryError::Limit)));
+    // One 64 MiB output plus headroom for a growing vector and the in-flight step.
+    assert!(peak < 2 * (64 << 20), "peak {peak}");
+
+    // Only one scalar-sized row survives each step. The intermediate binary
+    // operators still copy over a GiB of text if their work is left uncharged.
+    let chain = parse(&format!("sum(wide{})", " + 1".repeat(30))).unwrap();
+    assert!(matches!(
+        access.range(&chain, &input, 0, 1500, 1, 300_000),
+        Err(QueryError::Limit)
+    ));
+}
+
+#[test]
+fn full_label_copies_fit_without_rounding_each_set_up_to_32_pairs() {
+    let mut input = Input::new();
+    for pod in 0..25 {
+        let mut item = series("tenant", false, "up", 0).unwrap();
+        item.label("pod", &pod.to_string()).unwrap();
+        for i in 0..17 {
+            item.label(&format!("field_{i:02}"), "abcdefghijklmnop")
+                .unwrap();
+        }
+        item.gauge(0, 0).unwrap();
+        input.add(item).unwrap();
+    }
+    let out = Access::root()
+        .range(&parse("up").unwrap(), &input, 0, 1440, 1, 300_000)
+        .unwrap();
+    assert_eq!(out.len(), 25 * 1441);
+}
+
+#[test]
 fn wide_labels_run_out_of_work() {
     let access = Access::root();
     // The widest series that the wire takes, alike in all but the last label, run out of work soon.

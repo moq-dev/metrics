@@ -6,7 +6,7 @@ use crate::http::{MAX_BODY, Response};
 use crate::text::{own, push, push_text, read_number};
 
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
-pub enum Endpoint { Instant, Range, Series, Labels, Values }
+pub enum Endpoint { Instant, Range, Series, Labels, Values, Metadata }
 
 fn label(path: &str) -> Option<&str> {
     let name = path.strip_prefix("/api/v1/label/")?.strip_suffix("/values")?;
@@ -19,6 +19,7 @@ pub fn endpoint(target: &str) -> Option<Endpoint> {
         "/api/v1/query" => Some(Endpoint::Instant),
         "/api/v1/query_range" => Some(Endpoint::Range),
         "/api/v1/series" => Some(Endpoint::Series),
+        "/api/v1/metadata" => Some(Endpoint::Metadata),
         "/api/v1/labels" => Some(Endpoint::Labels),
         _ => label(path).map(|_| Endpoint::Values),
     }
@@ -54,21 +55,21 @@ fn decode(text: &str, form: bool) -> Result<String, QueryError> {
 }
 
 /// Unix seconds or a decimal step, to millisecond precision, without a float round trip.
-fn seconds(text: &str, exact: bool) -> Option<u64> {
+fn seconds(text: &str) -> Option<u64> {
     let (whole, fraction) = match text.split_once('.') {
         Some((whole, fraction)) if !fraction.is_empty() => (whole, fraction),
         Some(_) => return None,
         None => (text, ""),
     };
-    read_number(whole)?.checked_mul(1000)?.checked_add(fraction_ms(fraction, exact)?)
+    read_number(whole)?.checked_mul(1000)?.checked_add(fraction_ms(fraction)?)
 }
 
-fn fraction_ms(fraction: &str, exact: bool) -> Option<u64> {
+fn fraction_ms(fraction: &str) -> Option<u64> {
     let mut ms = 0u64;
     let mut scale = 100u64;
     for (at, byte) in fraction.as_bytes().iter().enumerate() {
-        if !byte.is_ascii_digit() || (exact && scale == 0 && *byte != b'0') { return None; }
-        if !exact && at == 3 && *byte >= b'5' { ms = ms.checked_add(1)?; }
+        if !byte.is_ascii_digit() { return None; }
+        if at == 3 && *byte >= b'5' { ms = ms.checked_add(1)?; }
         ms = ms.checked_add(((*byte - b'0') as u64).checked_mul(scale)?)?;
         scale /= 10;
     }
@@ -76,10 +77,12 @@ fn fraction_ms(fraction: &str, exact: bool) -> Option<u64> {
 }
 
 fn duration(text: &str) -> Option<u64> {
-    for (suffix, unit) in [("ms", 1u64), ("s", 1000), ("m", 60_000), ("h", 3_600_000), ("d", 86_400_000), ("w", 604_800_000)] {
-        if let Some(number) = text.strip_suffix(suffix) { return read_number(number)?.checked_mul(unit); }
-    }
-    seconds(text, true)
+    if text.as_bytes().last()?.is_ascii_digit() { return seconds(text); }
+    metrics_query::parse::compound_ms(text)
+}
+
+fn positive(text: &str) -> Result<u64, QueryError> {
+    duration(text).filter(|ms| *ms != 0).ok_or(QueryError::Invalid)
 }
 
 fn digits(text: &str) -> Option<u64> {
@@ -102,7 +105,7 @@ fn clock(text: &str) -> Option<u64> {
 
 /// Milliseconds since the Unix epoch. Accept RFC 3339 offsets as well as numeric seconds.
 fn timestamp(text: &str) -> Option<u64> {
-    if text.get(4..5) != Some("-") { return seconds(text, false); }
+    if text.get(4..5) != Some("-") { return seconds(text); }
     if text.get(7..8)? != "-" || !text.get(10..11)?.eq_ignore_ascii_case("T") || text.get(16..17)? != ":" { return None; }
     let year = digits(text.get(..4)?)?;
     let month = digits(text.get(5..7)?)?;
@@ -133,7 +136,7 @@ fn timestamp(text: &str) -> Option<u64> {
     if !fraction.is_empty() {
         let part = fraction.strip_prefix('.')?;
         if part.is_empty() { return None; }
-        ms = ms.checked_add(fraction_ms(part, false)?)?;
+        ms = ms.checked_add(fraction_ms(part)?)?;
     }
     // 1969 full Gregorian years through the day before 1970-01-01.
     ms.checked_sub(719_162 * 86_400_000)
@@ -149,6 +152,11 @@ pub struct Parameters {
     pub end: Option<u64>,
     pub step: Option<u64>,
     pub limit: Option<u64>,
+    pub lookback_ms: Option<u64>,
+    pub timeout_ms: Option<u64>,
+    pub metric: Option<String>,
+    pub limit_per_metric: Option<u64>,
+    stats: bool,
 }
 
 impl Parameters {
@@ -156,7 +164,8 @@ impl Parameters {
         if target.len().saturating_add(body.len()) > MAX_BODY { return Err(QueryError::Limit); }
         let endpoint = endpoint(target).ok_or(QueryError::Invalid)?;
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
-        let mut params = Parameters { endpoint, query: None, matches: Vec::new(), label: String::new(), start: None, end: None, step: None, limit: None };
+        let mut params = Parameters { endpoint, query: None, matches: Vec::new(), label: String::new(), start: None, end: None, step: None,
+            limit: None, lookback_ms: None, timeout_ms: None, metric: None, limit_per_metric: None, stats: false };
         if let Some(name) = label(path) {
             let name = decode(name, false)?;
             if name.as_str() != "__name__" && !valid_peer_label_key(&name, MAX_NAME_BYTES) { return Err(QueryError::Invalid); }
@@ -180,26 +189,33 @@ impl Parameters {
     }
 
     fn form(&mut self, form: &str) -> Result<(), QueryError> {
-        let metadata = matches!(self.endpoint, Endpoint::Series | Endpoint::Labels | Endpoint::Values);
+        let query = matches!(self.endpoint, Endpoint::Instant | Endpoint::Range);
         for field in form.split('&') {
             if field.is_empty() { continue; }
             let (key, raw) = field.split_once('=').ok_or(QueryError::Invalid)?;
             let value = decode(raw, true)?;
             if value.len() > MAX_QUERY_BYTES { return Err(QueryError::Limit); }
             match decode(key, true)?.as_str() {
-                "query" if !metadata && self.query.is_none() && !value.is_empty() => self.query = Some(value),
-                "match[]" if metadata && !value.is_empty() => {
+                "query" if query && self.query.is_none() && !value.is_empty() => self.query = Some(value),
+                "match[]" if !query && self.endpoint != Endpoint::Metadata && !value.is_empty() => {
                     if self.matches.len() >= MAX_PREDICATES { return Err(QueryError::Limit); }
                     self.matches.try_push(value).map_err(|_| QueryError::Allocation)?;
                 }
                 "time" if self.endpoint == Endpoint::Instant && self.start.is_none() => self.start = Some(timestamp(&value).ok_or(QueryError::Invalid)?),
                 "start" if self.endpoint != Endpoint::Instant && self.start.is_none() => self.start = Some(timestamp(&value).ok_or(QueryError::Invalid)?),
                 "end" if self.endpoint != Endpoint::Instant && self.end.is_none() => self.end = Some(timestamp(&value).ok_or(QueryError::Invalid)?),
-                "step" if self.endpoint == Endpoint::Range && self.step.is_none() => {
-                    let step = duration(&value).ok_or(QueryError::Invalid)?;
-                    if step == 0 { return Err(QueryError::Invalid); }
-                    self.step = Some(step);
+                "step" if self.endpoint == Endpoint::Range && self.step.is_none() => self.step = Some(positive(&value)?),
+                "lookback_delta" if query && self.lookback_ms.is_none() => {
+                    let ms = positive(&value)?;
+                    if ms > metrics_query::ast::MAX_WINDOW_MS { return Err(QueryError::Invalid); }
+                    self.lookback_ms = Some(ms);
                 }
+                "timeout" if query && self.timeout_ms.is_none() => self.timeout_ms = Some(positive(&value)?),
+                // Prometheus reserves stats for optional query statistics.
+                "stats" if query && !self.stats => self.stats = true,
+                "metric" if self.endpoint == Endpoint::Metadata && self.metric.is_none() => self.metric = Some(value),
+                "limit_per_metric" if self.endpoint == Endpoint::Metadata && self.limit_per_metric.is_none() =>
+                    self.limit_per_metric = Some(read_number(&value).ok_or(QueryError::Invalid)?),
                 "limit" if self.limit.is_none() => self.limit = Some(read_number(&value).ok_or(QueryError::Invalid)?),
                 _ => return Err(QueryError::Invalid),
             }
@@ -210,7 +226,7 @@ impl Parameters {
 
 pub fn error(status: u16, code: &str) -> Result<Response, QueryError> {
     let mut body = own("{\"status\":\"error\",\"errorType\":")?;
-    push_text(&mut body, match status { 400 => "bad_data", 401 => "unauthorized", 403 => "forbidden", 422 => "execution", _ => "unavailable" })?;
+    push_text(&mut body, match status { 503 if code == "timeout" => "timeout", 400 => "bad_data", 401 => "unauthorized", 403 => "forbidden", 422 => "execution", _ => "unavailable" })?;
     push(&mut body, ",\"error\":")?;
     push_text(&mut body, code)?;
     push(&mut body, "}")?;

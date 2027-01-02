@@ -2732,6 +2732,25 @@ fn a_view_that_follows_the_changes_is_never_behind_the_ring() {
 }
 
 #[test]
+fn exact_delta_points_keep_their_own_intervals() {
+    let mut f = Fixture::new(narrow(8, 8, 1));
+    for width in [1000, 250, NOW + 1] {
+        f.send(
+            NOW,
+            "a/x",
+            "c",
+            &[],
+            Temporality::Delta { window_ms: width },
+            integer(1),
+        );
+        let Some(IngestDelta::Point { start_ms, .. }) = f.ring.next_delta() else {
+            panic!("lost delta");
+        };
+        assert_eq!(start_ms, NOW.checked_sub(width));
+    }
+}
+
+#[test]
 fn a_change_says_where_its_point_is() {
     let mut f = Fixture::new(narrow(8, 8, 1));
     f.send(NOW, "a/x", "c", &[], since(5), integer(10));

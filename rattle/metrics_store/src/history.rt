@@ -91,7 +91,7 @@ pub(crate) fn stage(ring: &HotRing, coverage: &mut Coverage, staged: &mut Staged
             let Some(point) = group.points().get(at) else { break; };
             if !import.is_history(point.timestamp_ms()) { continue; }
             if matches!(point.value(), SamplePointValue::EndOfSeries) { staged.end(&stream, batch, point.timestamp_ms())?; }
-            else if !kind.is_cumulative() { stage_sample(staged, &stream, batch, point)?; }
+            else if !kind.is_cumulative() { stage_sample(staged, &stream, batch, point, group.kind())?; }
             else { gather(coverage, staged, &stream, batch, counted, point, &mut incoming)?; }
         }
     }
@@ -100,7 +100,7 @@ pub(crate) fn stage(ring: &HotRing, coverage: &mut Coverage, staged: &mut Staged
 }
 
 /// Samples that count for themselves.
-fn stage_sample(staged: &mut Staged, stream: &Stream<'_>, batch: BlockHash, point: SamplePoint<'_>) -> Result<(), StoreError> {
+fn stage_sample(staged: &mut Staged, stream: &Stream<'_>, batch: BlockHash, point: SamplePoint<'_>, kind: metrics_wire::SeriesKind) -> Result<(), StoreError> {
     let sample = match point.value() {
         SamplePointValue::Counter(CounterValue::Integer(value)) => RawSample::Integer(value),
         SamplePointValue::Counter(CounterValue::Float(value)) => RawSample::Float(value),
@@ -108,7 +108,7 @@ fn stage_sample(staged: &mut Staged, stream: &Stream<'_>, batch: BlockHash, poin
         SamplePointValue::Gauge(GaugeValue::Float(value)) => RawSample::Real(value),
         value => match SnapshotValue::of_point(value)? { Some(value) => value.into_sample(), None => return Ok(()) },
     };
-    staged.push(stream, batch, point.timestamp_ms(), point.start_ms(), 0, sample)
+    staged.push(stream, batch, point.timestamp_ms(), metrics_ring::series::delta_start(kind, point.timestamp_ms()), 0, sample)
 }
 
 /// An end that names no kind is one of each stream that is known by the rest of its names.

@@ -1,4 +1,5 @@
 //! Prometheus JSON. Sort borrowed keys once to transpose step-major samples without copying labels.
+use metrics_block::SeriesKind;
 use metrics_core::{DataQuality, Finite};
 use metrics_promql::eval::{MAX_SERIES, Series};
 use metrics_promql::vector::{Sample, Value};
@@ -95,6 +96,50 @@ pub fn metadata(params: &Parameters, series: &[Series], selected: &[bool], quali
     finish(out, quality, omitted(count, params.limit))
 }
 
+pub fn kind(kind: SeriesKind) -> &'static str {
+    match kind {
+        SeriesKind::Histogram | SeriesKind::CumulativeHistogram => "histogram",
+        SeriesKind::GaugeInt | SeriesKind::GaugeFloat | SeriesKind::GaugeIntRollup | SeriesKind::GaugeFloatRollup => "gauge",
+        SeriesKind::EventCount => "unknown",
+        _ => "counter",
+    }
+}
+
+/// The store has no HELP or UNIT strings. Preserve every distinct observed type.
+pub fn descriptions(params: &Parameters, mut rows: Vec<(&str, &str)>, quality: DataQuality) -> Result<String, QueryError> {
+    sort(&mut rows)?;
+    let mut out = success()?;
+    push(&mut out, "{")?;
+    let mut prior = None;
+    let mut count = 0usize;
+    let mut entries = 0usize;
+    let mut truncated = false;
+    for (name, kind) in rows {
+        if prior == Some((name, kind)) { continue; }
+        if !prior.is_some_and(|(last, _)| name == last) {
+            if prior.is_some() { push(&mut out, "]")?; }
+            if !next(&mut out, &mut count, params.limit)? {
+                truncated = true;
+                prior = None;
+                break;
+            }
+            push_text(&mut out, name)?;
+            push(&mut out, ":[")?;
+            entries = 0;
+        }
+        prior = Some((name, kind));
+        entries = entries.saturating_add(1);
+        if omitted(entries, params.limit_per_metric) { truncated = true; continue; }
+        if entries > 1 { push(&mut out, ",")?; }
+        push(&mut out, "{\"type\":")?;
+        push_text(&mut out, kind)?;
+        push(&mut out, ",\"help\":\"\",\"unit\":\"\"}")?;
+    }
+    if prior.is_some() { push(&mut out, "]")?; }
+    push(&mut out, "}")?;
+    finish(out, quality, truncated)
+}
+
 fn quoted(out: &mut String, number: Finite) -> Result<(), QueryError> {
     push(out, "\"")?;
     push_float(out, number)?;
@@ -106,13 +151,22 @@ fn scaled(out: &mut String, value: MaybeNan<f64>, ms: u64) -> Result<(), QueryEr
     quoted(out, Finite::new(value / (width / MaybeNan::new(1000.0))).ok_or(QueryError::Overflow)?)
 }
 
+// A valid exponential bucket can straddle the largest finite double.
+fn bound(out: &mut String, value: MaybeNan<f64>) -> Result<(), QueryError> {
+    match value.to_bits() {
+        0x7ff0_0000_0000_0000 => push(out, "\"+Inf\""),
+        0xfff0_0000_0000_0000 => push(out, "\"-Inf\""),
+        _ => quoted(out, Finite::new(value).ok_or(QueryError::Overflow)?),
+    }
+}
+
 fn bucket(out: &mut String, first: &mut bool, code: &str, low: MaybeNan<f64>, high: MaybeNan<f64>, count: u64, ms: u64) -> Result<(), QueryError> {
     if !*first { push(out, ",")?; }
     *first = false;
     push(out, code)?;
-    quoted(out, Finite::new(low).ok_or(QueryError::Overflow)?)?;
+    bound(out, low)?;
     push(out, ",")?;
-    quoted(out, Finite::new(high).ok_or(QueryError::Overflow)?)?;
+    bound(out, high)?;
     push(out, ",")?;
     scaled(out, count.cast(), ms)?;
     push(out, "]")

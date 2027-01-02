@@ -188,7 +188,7 @@ fn plan_at(prefixes: &mut Slab<Scopes, Prefix>, node: PrefixSlot, seeds: &Seeded
 // One series, in either slab. The budget pays for what it gets.
 
 /// `true` if it had no sample yet.
-fn change_at<K>(slab: &mut Slab<K, Series>, at: Slot<K>, store: &mut Store<'_>, batch: u64, point: SamplePoint<'_>, change: Change) -> Result<bool, Refusal>
+fn change_at<K>(slab: &mut Slab<K, Series>, at: Slot<K>, store: &mut Store<'_>, batch: u64, point: SamplePoint<'_>, change: Change, interval: Option<u64>) -> Result<bool, Refusal>
     requires { specs.slab.total specs.series.charged slab.old.entries ≤ store.old.budget.old.used }
     ensures { specs.tables.Reworks store.old.limits.max_points_per_series store.old.budget.old store.new.budget.old slab.old slab.new }
     ensures store { specs.series.SameStore store.old store.new }
@@ -201,7 +201,7 @@ fn change_at<K>(slab: &mut Slab<K, Series>, at: Slot<K>, store: &mut Store<'_>, 
     let was_used = series.state.is_used;
     if !store.log.note(Op::State(store.id, series.state)) { return Err(Refusal::Allocation); }
     series.batch = batch;
-    series.take(store, point, change)?;
+    series.take(store, point, change, interval)?;
     Ok(!was_used)
 }
 
@@ -476,7 +476,7 @@ impl Tables {
     }
 
     /// Runs one change of a series with all that it needs.
-    pub fn change(&mut self, stats: &mut Stats, log: &mut Journal, id: SeriesId, key: SeriesKey, moment: Moment, point: SamplePoint<'_>, change: Change) -> Result<(), Refusal>
+    pub fn change(&mut self, stats: &mut Stats, log: &mut Journal, id: SeriesId, key: SeriesKey, moment: Moment, point: SamplePoint<'_>, change: Change, interval: Option<u64>) -> Result<(), Refusal>
         ensures { specs.ledger.Changes id moment.batch change point (specs.ledger.is_done result) self.old self.new log.old.ops log.new.ops }
         ensures scopes { specs.ledger.Scopes self.old self.new }
         ensures tags { specs.ledger.SameTags self.old self.new }
@@ -486,8 +486,8 @@ impl Tables {
             now_ms: moment.now_ms, cursor: moment.cursor, flushed: moment.flushed, sealed: moment.sealed,
         };
         let is_first = match id {
-            SeriesId::Exact(at) => change_at(&mut self.exact, at, &mut store, moment.batch, point, change),
-            SeriesId::Overflow(at) => change_at(&mut self.overflow, at, &mut store, moment.batch, point, change),
+            SeriesId::Exact(at) => change_at(&mut self.exact, at, &mut store, moment.batch, point, change, interval),
+            SeriesId::Overflow(at) => change_at(&mut self.overflow, at, &mut store, moment.batch, point, change, interval),
         };
         if is_first? { self.unused = self.unused.saturating_sub(1); }
         Ok(())

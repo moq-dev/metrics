@@ -84,7 +84,7 @@ struct Reply { head: String, body: String, offset: usize }
 
 /// Keep the error format even when the request is gone and a reader is still blocked.
 #[derive(Clone, Copy, Drop)]
-struct Permit { revision: u64, prom: bool }
+struct Permit { revision: u64, prom: bool, deadline: u64 }
 
 /// A session of TLS, which ends with this.
 struct Session { number: u64 }
@@ -251,7 +251,8 @@ impl Connection {
             if !self.said.is_empty() { continue; }
             if self.is_ending { return Ok(Fate::Ends); }
             if let Some(permit) = self.permit {
-                if Some(permit.revision) != shared.revision() {
+                let revoked = Some(permit.revision) != shared.revision();
+                if revoked || (self.waiting && now >= permit.deadline) {
                     // Once a record has been sealed there is no replacing its response.
                     if self.reply.as_ref().is_some_and(|reply| reply.offset != 0) { return Ok(Fate::Ends); }
                     // Close after the error. A late completion must never match a second
@@ -260,7 +261,7 @@ impl Connection {
                     self.waiting = false;
                     self.permit = None;
                     self.until = now.saturating_add(REQUEST_MICROS);
-                    self.begin(http::failure(permit.prom, 503, "credentials_changed").map_err(|_| NO_MEMORY)?)?;
+                    self.begin(http::failure(permit.prom, 503, if revoked { "credentials_changed" } else { "timeout" }).map_err(|_| NO_MEMORY)?)?;
                 }
             }
             if self.waiting { return Ok(Fate::Waits); }
@@ -290,22 +291,32 @@ fn respond(shared: &Shared, peer: Peer, request: &Request<'_>, certificate: Opti
     let action = authorize(&auth.table, request, certificate);
     auth.unlock();
     if !fresh(checked, crate::sys::clocks()?.1) {
-        let prom = metrics_server_core::prom::endpoint(request.path).is_some();
+        let prom = request.path.starts_with("/api/v1/");
         return Ok(Some(http::failure(prom, 503, "credentials_stale").map_err(|_| NO_MEMORY)?));
     }
     let response = match action.map_err(|_| NO_MEMORY)? {
         Action::Reply(response) => response,
         Action::Health => {
-            *permit = Some(Permit { revision, prom: false });
+            *permit = Some(Permit { revision, prom: false, deadline: u64::MAX });
             let (last, error) = shared.store.health();
             let error = error.map_or(String::new(), |fault| fault.explain());
             let body = health::report(&last, error.as_str()).map_err(|_| NO_MEMORY)?;
             Response::new(if last.open { 200 } else { 503 }, body)
         }
         Action::Query(grant, role, prom) => {
-            *permit = Some(Permit { revision, prom });
-            let target = if prom { request.path } else { "" };
-            if shared.pool.submit(peer, revision, grant, role, target, request.body)? { return Ok(None); }
+            *permit = Some(Permit { revision, prom, deadline: u64::MAX });
+            let start = micros();
+            let params = if prom {
+                match metrics_server_core::prom::Parameters::parse(request.path, request.body) {
+                    Ok(params) => Some(params),
+                    Err(error) => return Ok(Some(Response::refused(error, true).map_err(|_| NO_MEMORY)?)),
+                }
+            } else { None };
+            let deadline = params.as_ref().and_then(|p| p.timeout_ms).map_or(u64::MAX, |ms|
+                start.saturating_add(ms.saturating_mul(1000).min(REQUEST_MICROS)));
+            *permit = Some(Permit { revision, prom, deadline });
+            let body = if prom { &[] } else { request.body };
+            if shared.pool.submit(peer, revision, grant, role, params, deadline, body)? { return Ok(None); }
             http::failure(prom, 503, "query_busy").map_err(|_| NO_MEMORY)?
         }
     };
@@ -321,6 +332,7 @@ struct Worker<'a> {
     connections: Vec<Option<Connection>>,
     /// Whether nobody is let in until a second is over, as Linux has no more descriptors.
     is_full: bool,
+    earliest: u64,
 }
 
 impl Drop for Worker<'_> {
@@ -341,14 +353,15 @@ pub fn work(shared: &Shared, listener: Descriptor, sessions: usize, number: usiz
     poll.add(wake.descriptor(), COMPLETED, Watch::Reads)?;
     let mut connections = Vec::new();
     for _ in 0..sessions { connections.try_push(None).map_err(|_| NO_MEMORY)?; }
-    let mut worker = Worker { shared, number, listener, poll, connections, is_full: false };
+    let mut worker = Worker { shared, number, listener, poll, connections, is_full: false, earliest: u64::MAX };
     let mut tokens = Vec::new();
     // Those that didn't get to wait for their peer, and have another turn after the others.
     let mut again: Vec<usize> = Vec::new();
     let mut swept = micros();
     let mut revision = shared.revision();
     loop {
-        worker.poll.wait(if again.is_empty() { (metrics_server_core::auth::REVOCATION_MS / 2) as u32 } else { 0 }, &mut tokens)?;
+        let wait = worker.earliest.saturating_sub(micros()).div_ceil(1000).min(metrics_server_core::auth::REVOCATION_MS / 2);
+        worker.poll.wait(if again.is_empty() { wait as u32 } else { 0 }, &mut tokens)?;
         let now = micros();
         let going = std::mem::take(&mut again);
         for at in &going { if worker.serve(*at) { again.try_push(*at).map_err(|_| NO_MEMORY)?; } }
@@ -374,12 +387,15 @@ pub fn work(shared: &Shared, listener: Descriptor, sessions: usize, number: usiz
         // Check after clearing the private bell so a simultaneous reload cannot lose
         // its wakeup. The poll timeout also catches a stalled file read.
         let current = shared.revision();
-        if current != revision {
+        if current != revision || now >= worker.earliest {
             revision = current;
+            worker.earliest = u64::MAX;
             for (at, place) in worker.connections.iter().enumerate() {
                 if let Some(connection) = place {
-                    if connection.permit.is_some_and(|permit| Some(permit.revision) != current) {
-                        again.try_push(at).map_err(|_| NO_MEMORY)?;
+                    if let Some(permit) = connection.permit {
+                        if Some(permit.revision) != current || (connection.waiting && now >= permit.deadline) {
+                            again.try_push(at).map_err(|_| NO_MEMORY)?;
+                        } else if connection.waiting { worker.earliest = worker.earliest.min(permit.deadline); }
                     }
                 }
             }
@@ -418,8 +434,11 @@ impl Worker<'_> {
         if let Some(place) = self.connections.get_mut(done.peer.at) {
             if let Some(connection) = place {
                 if connection.waiting && connection.session.number == done.peer.session {
+                    let now = micros();
+                    // Leave expired requests to go_on, which also checks revocation.
+                    if connection.permit.is_some_and(|p| now >= p.deadline) { self.earliest = now; return false; }
                     connection.waiting = false;
-                    connection.until = micros().saturating_add(REQUEST_MICROS);
+                    connection.until = now.saturating_add(REQUEST_MICROS);
                     if let Ok(response) = done.response {
                         // A full answer gets one idle interval plus the ordinary progress grace.
                         // Partial writes never extend this limit.
@@ -442,6 +461,9 @@ impl Worker<'_> {
         let Some(connection) = place else { return false; };
         let peer = Peer { worker: self.number, at, session: connection.session.number };
         let mut fate = connection.go_on(self.shared, peer).unwrap_or(Fate::Ends);
+        if connection.waiting {
+            if let Some(p) = connection.permit { self.earliest = self.earliest.min(p.deadline); }
+        }
         // While something waits to be sent, nothing is read.
         let watch = if !connection.said.is_empty() { Watch::Writes } else if connection.waiting { Watch::Nothing } else { Watch::Reads };
         if fate == Fate::Waits && watch != connection.watch {

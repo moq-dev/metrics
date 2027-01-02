@@ -7,7 +7,7 @@ Close the multi-tenant isolation, `.self` role-enforcement, and internal concurr
 - Enforce one proven `(Grant, PrincipalRole)` `.self` read-authorization policy across `AuthTable::parse`, native `POST /v1/query`, and Prometheus `/api/v1/*` (`rattle/metrics_server_core/src/auth.rt`, `rattle/metrics_server/src/{store,promql}.rt`).
 - Decouple block `Pin` identity from TLS `session: u64` via monotonic `pin_id: u64` in `Held::open`, and fix worker-loop transient OOM termination (`serve.rt:312,322`) and stale `detached_readers` reporting (`upkeep.rt:89`).
 
-Non-goals: multi-core off-lock flush/WAL decoupling, `READERS` core scaling, or atomic `totals.queries` (all owned by [Decouple moq-metrics flush/WAL/readers and scale across tenant-routed core shards](/quest/m3/perf-server-pipeline-and-sharding.md)), or PromQL query semantics/Grafana parameters ([Fix PromQL HTTP correctness, Grafana compatibility, pushdown, and honest output budgets](/quest/m3/server-promql-compat-and-correctness.md)).
+Non-goals: multi-core off-lock flush/WAL decoupling, `READERS` core scaling, or atomic `totals.queries` (all owned by [Decouple moq-metrics flush/WAL/readers and scale across tenant-routed core shards](/quest/m3/perf-server-pipeline-and-sharding.md)), or PromQL query semantics/Grafana parameters.
 
 ## Plan
 
@@ -36,7 +36,6 @@ Decided 2027-01-02 (`Orchestrator:`, `/quest-plan` advice from `claude-opus-5-6`
 
 - [Accept verified moq-auth JWTs on moq-metrics](/quest/m3/server-moq-auth.md) - modifies `metrics_server/src/{serve,jobs}.rt` and auth reload
 - [Mount authenticated HTTPS native metrics_wire v4 ingest (POST /v1/ingest) and shared HTTP ingest foundation](/quest/m3/server-http-native-ingest.md) - modifies `metrics_server/src/{serve,store}.rt`
-- [Fix PromQL HTTP correctness, Grafana compatibility, pushdown, and honest output budgets](/quest/m3/server-promql-compat-and-correctness.md) - shares `promql::Reader` and `http.rt`
 - [Decouple moq-metrics flush/WAL/readers and scale across tenant-routed core shards](/quest/m3/perf-server-pipeline-and-sharding.md) - scales `jobs::Pool` readers and moves `totals.queries` to atomics
 - [Mount live alert loop, HA webhook/SMTP delivery, and alert-test CLI on moq-metrics](/quest/m4/server-alerting-and-cli.md) - introduces concurrent non-TLS `promql::Reader` callers relying on monotonic `pin_id`
 

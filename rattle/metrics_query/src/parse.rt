@@ -238,6 +238,32 @@ impl<'a> Tokens<'a> {
     }
 }
 
+/// A sum of integer durations in strictly descending units, for query adapters.
+/// The native pipeline retains its single-unit grammar below.
+pub fn compound_ms(text: &str) -> Option<u64> {
+    let mut rest = text;
+    let mut total = 0u64;
+    let mut last = u64::MAX;
+    for _ in 0..7 {
+        let at = rest.as_bytes().iter().position(|byte| !byte.is_ascii_digit())?;
+        let count = parse_u64(rest.get(..at)?).ok()?;
+        rest = rest.get(at..)?;
+        let (unit, width) = if rest.starts_with("ms") { (1u64, 2) } else {
+            let unit = match rest.as_bytes().first()? {
+                b'y' => 31_536_000_000, b'w' => 604_800_000, b'd' => 86_400_000,
+                b'h' => 3_600_000, b'm' => 60_000, b's' => 1000, _ => return None,
+            };
+            (unit, 1)
+        };
+        if unit >= last { return None; }
+        last = unit;
+        total = total.checked_add(count.checked_mul(unit)?)?;
+        rest = rest.get(width..)?;
+        if rest.is_empty() { return Some(total); }
+    }
+    None
+}
+
 fn duration(word: &str) -> Result<u64, QueryError> {
     let (number, multiplier) = if let Some(n) = word.strip_suffix("ms") { (n, 1) }
         else if let Some(n) = word.strip_suffix("s") { (n, 1000) }

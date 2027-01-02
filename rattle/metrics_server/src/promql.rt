@@ -1,11 +1,12 @@
 //! The native boundary between the store's interval samples and the pure evaluator.
 //! One snapshot for every leaf, even for joins and unions of metadata selectors.
-use metrics_block::{BlockError, Chunk, Label, OverflowClass, SeriesKind};
+use metrics_block::{BlockError, Label, OverflowClass, SeriesKind};
 use metrics_core::{DataQuality, Finite, Grant, NonNegativeFinite, PrincipalRole, Scope, ScopeKind, ScopeSelector};
-use metrics_promql::eval::{self, MAX_OUTPUT, MAX_SERIES, MAX_WORK, Point, Series};
+use metrics_promql::eval::{self, MAX_SERIES, MAX_WORK, Point, Series};
 use metrics_promql::parse::{Expression, Selector, parse};
 use metrics_promql::vector::Vector;
-use metrics_query::{PredicateOp, QueryError};
+use metrics_query::QueryError;
+use metrics_server_core::evaluate::sort;
 use metrics_server_core::prom::{Endpoint, Parameters};
 use metrics_server_core::text::{MAX_ANSWER, own};
 use metrics_store::{RangeFrame, RawOperator, RawScan};
@@ -23,13 +24,13 @@ const SCOPE: &str = "moq_scope";
 pub struct Evaluation { pub vector: Vector, pub quality: DataQuality, pub matrix: bool, pub at: u64 }
 
 #[derive(Copy, Clone, Drop)]
-pub struct Reader<'a> { pub store: &'a Store, pub session: u64, pub grant: &'a Grant, pub role: PrincipalRole }
+pub struct Reader<'a> { pub store: &'a Store, pub session: u64, pub grant: &'a Grant, pub role: PrincipalRole, pub deadline: u64 }
 
 #[derive(Drop)]
 struct Input { series: Vec<Series>, quality: DataQuality }
 
 /// Prefix and role come exclusively from the credential. A selector can only narrow them.
-fn scan(grant: &Grant, role: PrincipalRole, leaves: &[&Selector]) -> Result<RawScan, QueryError> {
+fn scan(grant: &Grant, role: PrincipalRole, leaves: &[&Selector], metric: Option<&str>) -> Result<RawScan, QueryError> {
     let (copy, scope) = match grant {
         Grant::Root if role == PrincipalRole::Tenant => return Err(QueryError::Unauthorized),
         Grant::Root => (Grant::Root, None),
@@ -43,32 +44,54 @@ fn scan(grant: &Grant, role: PrincipalRole, leaves: &[&Selector]) -> Result<RawS
     for leaf in leaves {
         let name = if leaf.name().is_empty() { None } else { Some(own(leaf.name())?) };
         let mut predicates = eval::restrictions(leaf)?;
-        // Projected labels and regexes are checked by the bounded evaluator.
-        predicates.retain(|p| p.key.as_str() != SCOPE && matches!(p.op, PredicateOp::Equal(_)));
-        filters.try_push((name, predicates)).map_err(|_| QueryError::Allocation)?;
+        let path = match predicates.iter().position(|p| p.key.as_str() == SCOPE) {
+            Some(at) if at < predicates.len() => Some(predicates.swap_remove(at).op),
+            _ => None,
+        };
+        filters.try_push((name, predicates, path)).map_err(|_| QueryError::Allocation)?;
     }
-    let (name, predicates) = filters.pop().unwrap_or((None, Vec::new()));
+    let (name, predicates, path) = match filters.pop() {
+        Some(filter) => filter,
+        None => (match metric { Some(name) if !name.is_empty() => Some(own(name)?), _ => None }, Vec::new(), None),
+    };
     let mut scan = RawScan::new(copy, scope, name, predicates, 1, 1, RawOperator::Raw)?;
-    for (name, predicates) in filters { scan.include(name, predicates)?; }
+    if let Some(op) = path { scan.narrow_scope(op)?; }
+    for (name, predicates, path) in filters {
+        scan.include(name, predicates)?;
+        if let Some(op) = path { scan.narrow_scope(op)?; }
+    }
     Ok(scan)
 }
 
-/// Recover a cumulative counter within this read. Each stored point is an increase,
-/// including the first increase following a reset. End markers suppress stale samples.
-fn samples(chunk: &Chunk, out: &mut Series) -> Result<(), QueryError> {
-    let mut total = MaybeNan::new(0.0);
-    let mut at = 0usize;
-    let mut end = 0usize;
-    for _ in 0..chunk.timestamps().len().saturating_add(chunk.ends().len()) {
-        let time = chunk.timestamps().get(at).copied();
-        if let Some(stop) = chunk.ends().get(end).copied() {
-            if time.map_or(true, |ts| stop < ts) {
-                out.push(stop, Point::End)?;
-                end = end.saturating_add(1);
-                continue;
-            }
+// Merge storage kinds into one chronological Prometheus identity. At a simultaneous
+// collision keep one stable native kind and report the discarded competing value.
+fn samples(frame: &RangeFrame, chunks: &[usize], out: &mut Series, quality: &mut DataQuality) -> Result<(), QueryError> {
+    let mut order = Vec::new();
+    for index in chunks {
+        let chunk = &frame.series().get(*index).ok_or(QueryError::Invalid)?.chunk;
+        let kind = chunk.kind() as u8;
+        for (at, ts) in chunk.timestamps().iter().enumerate() {
+            order.try_push((*ts, false, kind, *index, at)).map_err(|_| QueryError::Allocation)?;
         }
-        let Some(ts) = time else { break; };
+        for ts in chunk.ends() { order.try_push((*ts, true, kind, *index, 0)).map_err(|_| QueryError::Allocation)?; }
+    }
+    sort(&mut order)?;
+    let mut total = MaybeNan::new(0.0);
+    let mut active = None;
+    let mut previous = None;
+    for (ts, end, kind, index, at) in order {
+        if end {
+            // An older representation ending must not hide its replacement.
+            if active == Some(kind) { out.push(ts, Point::End)?; active = None; }
+            continue;
+        }
+        if previous == Some(ts) {
+            *quality = quality.union(DataQuality::TYPE_MISMATCH_SKIPPED);
+            continue;
+        }
+        active = Some(kind);
+        previous = Some(ts);
+        let chunk = &frame.series().get(index).ok_or(QueryError::Invalid)?.chunk;
         let point = match chunk.kind() {
             SeriesKind::GaugeInt => Point::Gauge(Finite::new(chunk.signed(at).ok_or(QueryError::Invalid)?.cast()).ok_or(QueryError::Overflow)?),
             SeriesKind::GaugeFloat => Point::Gauge(chunk.real(at).ok_or(QueryError::Invalid)?),
@@ -81,12 +104,12 @@ fn samples(chunk: &Chunk, out: &mut Series) -> Result<(), QueryError> {
                 };
                 if chunk.reset_count(at).unwrap_or(0) > 0 { total = MaybeNan::new(0.0); }
                 total += value;
-                Point::Increase(NonNegativeFinite::new(value).ok_or(QueryError::Overflow)?, NonNegativeFinite::new(total).ok_or(QueryError::Overflow)?)
+                let start = if chunk.kind().is_cumulative() { None } else { chunk.start_ms(at) };
+                Point::Increase(NonNegativeFinite::new(value).ok_or(QueryError::Overflow)?, NonNegativeFinite::new(total).ok_or(QueryError::Overflow)?, start)
             }
             _ => return Err(QueryError::ResolutionUnavailable),
         };
         out.push(ts, point)?;
-        at = at.saturating_add(1);
     }
     Ok(())
 }
@@ -104,21 +127,36 @@ fn project(scope: Option<&Scope>, class: OverflowClass, metric: &str, labels: &[
     Ok(Some(row))
 }
 
-fn convert(frame: RangeFrame, steps: u64, matrix_leaf: bool) -> Result<Input, QueryError> {
+fn convert(frame: RangeFrame) -> Result<Input, QueryError> {
     let mut quality = DataQuality::EXACT;
     for (_, mark) in frame.quality() { quality = quality.union(*mark); }
     let mut series = Vec::new();
-    let count = frame.series().len();
-    if count > MAX_SERIES || steps.saturating_mul(count.max(1) as u64) > MAX_OUTPUT as u64 { return Err(QueryError::Limit); }
-    // A raw range selector can repeat one wide label set for every point.
+    if frame.series().len() > MAX_SERIES { return Err(QueryError::Limit); }
     let mut left = MAX_ANSWER;
-    for item in frame.series() {
-        let Some(mut row) = project(item.scope.as_ref(), item.class, &item.metric, &item.labels, &mut quality)? else { continue; };
+    let mut projected = Vec::new();
+    for (index, item) in frame.series().iter().enumerate() {
+        let Some(row) = project(item.scope.as_ref(), item.class, &item.metric, &item.labels, &mut quality)? else { continue; };
         let mut width = item.metric.len();
         for (key, value) in row.pairs() { width = width.saturating_add(key.len()).saturating_add(value.len()); }
-        let copies = if matrix_leaf { item.chunk.timestamps().len() } else { usize::try_from(steps).map_err(|_| QueryError::Limit)? };
-        left = left.checked_sub(width.saturating_mul(copies)).ok_or(QueryError::Limit)?;
-        samples(&item.chunk, &mut row)?;
+        left = left.checked_sub(width).ok_or(QueryError::Limit)?;
+        projected.try_push((Some(row), index, prom_json::kind(item.chunk.kind()))).map_err(|_| QueryError::Allocation)?;
+    }
+    let mut order = Vec::new();
+    for (at, (row, index, family)) in projected.iter().enumerate() {
+        let row = row.as_ref().ok_or(QueryError::Invalid)?;
+        order.try_push(((row.name(), row.pairs(), *family), at, *index)).map_err(|_| QueryError::Allocation)?;
+    }
+    sort(&mut order)?;
+    let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut last = None;
+    for (key, at, index) in order {
+        if last != Some(key) { groups.try_push((at, Vec::new())).map_err(|_| QueryError::Allocation)?; }
+        groups.last_mut().ok_or(QueryError::Invalid)?.1.try_push(index).map_err(|_| QueryError::Allocation)?;
+        last = Some(key);
+    }
+    for (at, chunks) in groups {
+        let mut row = projected.get_mut(at).ok_or(QueryError::Invalid)?.0.take().ok_or(QueryError::Invalid)?;
+        samples(&frame, &chunks, &mut row, &mut quality)?;
         series.try_push(row).map_err(|_| QueryError::Allocation)?;
     }
     Ok(Input { series, quality })
@@ -128,7 +166,7 @@ impl<'a> Reader<'a> {
     /// For instant rules as well as HTTP. A paused clock gives no evaluation, not an empty vector.
     #[partial]
     #[unconfined]
-    pub fn evaluate(&self, expr: &Expression, start: u64, end: u64, step: Option<u64>) -> Result<Option<Evaluation>, Fault> {
+    pub fn evaluate(&self, expr: &Expression, start: u64, end: u64, step: Option<u64>, stale: u64) -> Result<Option<Evaluation>, Fault> {
         let steps = match step {
             Some(ms) => end.checked_sub(start).and_then(|span| span.checked_div(ms)).ok_or(query(QueryError::Invalid))?.saturating_add(1),
             None => 1,
@@ -139,20 +177,24 @@ impl<'a> Reader<'a> {
         for at in 0..expr.node_count() {
             if let Some(leaf) = expr.selector(at) {
                 leaves.try_push(leaf).map_err(|_| query(QueryError::Allocation))?;
-                lookback = lookback.max(leaf.window_ms().unwrap_or(LOOKBACK_MS));
+                lookback = lookback.max(leaf.window_ms().unwrap_or(stale));
             }
         }
-        let scan = scan(self.grant, self.role, &leaves).map_err(query)?;
+        let scan = scan(self.grant, self.role, &leaves, None).map_err(query)?;
         let matrix_leaf = expr.node_count() == 1 && leaves.first().and_then(|leaf| leaf.window_ms()).is_some();
         if step.is_some() && matrix_leaf { return Err(query(QueryError::TypeMismatch)); }
-        let input = if leaves.is_empty() { Input { series: Vec::new(), quality: DataQuality::EXACT } } else {
+        let input = if leaves.is_empty() {
+            if !self.store.steady() { return Ok(None); }
+            Input { series: Vec::new(), quality: DataQuality::EXACT }
+        } else {
             let stop = end.checked_add(1).ok_or(query(QueryError::Invalid))?;
-            let Some(frame) = self.store.scan(self.session, &scan, Some(start.saturating_sub(lookback)), stop)? else { return Ok(None); };
-            convert(frame.finish().map_err(query)?, steps, matrix_leaf).map_err(query)?
+            let Some(frame) = self.store.scan(self.session, &scan, Some(start.saturating_sub(lookback)), stop, self.deadline)? else { return Ok(None); };
+            convert(frame.finish().map_err(query)?).map_err(query)?
         };
+        if crate::sys::micros() >= self.deadline { return Err(Fault::Timeout); }
         let vector = match step {
-            Some(ms) => eval::evaluate_range(expr, self.grant, scan.selector(), &input.series, start, end, ms, LOOKBACK_MS),
-            None => eval::evaluate_instant(expr, self.grant, scan.selector(), &input.series, start, LOOKBACK_MS),
+            Some(ms) => eval::evaluate_range(expr, self.grant, scan.selector(), &input.series, start, end, ms, stale),
+            None => eval::evaluate_instant(expr, self.grant, scan.selector(), &input.series, start, stale),
         }.map_err(query)?;
         let matrix = step.is_some() || matrix_leaf;
         Ok(Some(Evaluation { quality: input.quality.union(vector.quality()), vector, matrix, at: start }))
@@ -171,17 +213,23 @@ impl<'a> Reader<'a> {
         for expr in &selectors {
             leaves.try_push(expr.selector(0).ok_or(query(QueryError::Invalid))?).map_err(|_| query(QueryError::Allocation))?;
         }
-        let mut scan = scan(self.grant, self.role, &leaves).map_err(query)?;
+        let mut scan = scan(self.grant, self.role, &leaves, params.metric.as_deref()).map_err(query)?;
         scan.identities();
         let stop = end.checked_add(1).ok_or(query(QueryError::Invalid))?;
-        let Some(reader) = self.store.scan(self.session, &scan, params.start, stop)? else { return Ok(None); };
+        let Some(reader) = self.store.scan(self.session, &scan, params.start, stop, self.deadline)? else { return Ok(None); };
         let catalog = reader.catalog().map_err(query)?;
         let mut quality = catalog.quality;
         let mut series = Vec::new();
+        let mut types = Vec::new();
         for item in &catalog.series {
             if let Some(row) = project(item.scope.as_ref(), item.class, &item.metric, &item.labels, &mut quality).map_err(query)? {
-                series.try_push(row).map_err(|_| query(QueryError::Allocation))?;
+                if params.endpoint == Endpoint::Metadata {
+                    types.try_push((item.metric.as_str(), prom_json::kind(item.kind))).map_err(|_| query(QueryError::Allocation))?;
+                } else { series.try_push(row).map_err(|_| query(QueryError::Allocation))?; }
             }
+        }
+        if params.endpoint == Endpoint::Metadata {
+            return Ok(Some(prom_json::descriptions(params, types, quality).map_err(query)?));
         }
         let mut selected = [false; MAX_SERIES];
         let mut work = MAX_WORK;
@@ -200,7 +248,8 @@ impl<'a> Reader<'a> {
             Endpoint::Instant | Endpoint::Range => {
                 let expr = parse(params.query.as_deref().ok_or(query(QueryError::Invalid))?).map_err(query)?;
                 let start = params.start.unwrap_or(now);
-                let Some(answer) = self.evaluate(&expr, start, params.end.unwrap_or(start), params.step)? else { return Ok(None); };
+                let Some(answer) = self.evaluate(&expr, start, params.end.unwrap_or(start), params.step, params.lookback_ms.unwrap_or(LOOKBACK_MS))? else { return Ok(None); };
+                if crate::sys::micros() >= self.deadline { return Err(Fault::Timeout); }
                 prom_json::result(&answer, params.limit).map_err(query)?
             }
             _ => return self.metadata(params, params.end.unwrap_or(now)),

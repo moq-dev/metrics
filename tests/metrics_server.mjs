@@ -255,9 +255,13 @@ describe("moq-metrics", { concurrency: true }, () => {
 		// Occupy both readers across a credential change. Neither an outstanding
 		// snapshot nor a request waiting in the queue may use the revoked grant.
 		const request = () => ask(server, LEVELS, end - 60_000, undefined, { token: "reader" });
-		const certificate = () => call(server, "GET", "/api/v1/labels", { client: "relay" });
+		const certificate = () => call(server, "GET", "/api/v1/metadata", { client: "relay" });
 		const active = [request(), certificate()];
 		await until("both readers", async () => (await health(server)).readers === 2);
+		// A client deadline must fire even while both readers are pinned.
+		const expired = await call(server, "GET", "/api/v1/query?query=1&timeout=1ms", { token: "reader" });
+		assert.equal(expired.status, 503);
+		assert.deepEqual(expired.body, { status: "error", errorType: "timeout", error: "timeout" });
 		const queued = call(server, "GET", "/api/v1/query?query=frames", { token: "reader" });
 		const relay = credentials.credentials.find((entry) => entry.role === "relay" && entry.certificate_sha256);
 		writeFileSync(join(own, "next"), JSON.stringify({ ...credentials, revoked: [...credentials.revoked, sha256("reader"), relay.certificate_sha256] }));
@@ -468,7 +472,15 @@ describe("moq-metrics", { concurrency: true }, () => {
 
 	test("two collectors of the same samples say the same, and one is enough", async () => {
 		const [one, two] = await Promise.all([start("soak", fresh("data"), ...QUICK, ...load()), start("soak", fresh("data"), "--flush-ms", "700", "--hot-ms", "120000", "--compact-every-ms", "500", ...load())]);
-		const from = Math.ceil((Date.now() + 1200) / 1000) * 1000;
+		// The first cumulative sample includes the total since midnight. Both
+		// collectors need a baseline before the longest (two-second) window.
+		const after = Date.now();
+		const baseline = await until("a shared tick", async () => {
+			const end = Date.now() + 1;
+			const [a, b] = await Promise.all([ticks(one, after, end), ticks(two, after, end)]);
+			return a.find((at) => b.includes(at));
+		});
+		const from = Math.ceil((baseline + LOAD.every + 2000) / 1000) * 1000;
 		const to = from + 4000;
 		const caughtUp = (server, end) => until("the last tick", async () => (await ticks(server, end - LOAD.every, end)).includes(end - LOAD.every));
 		await Promise.all([caughtUp(one, to), caughtUp(two, to)]);
@@ -567,6 +579,27 @@ describe("moq-metrics", { concurrency: true }, () => {
 		assert.equal(values.body.warnings, undefined);
 		assert.equal((await get("operator", path)).status, 422);
 		assert.equal((await get("operator", "query?query=frames")).status, 422);
+		// Each necessary predicate must narrow the scan before the series limit.
+		for (const [matcher, accepts] of [
+			['instance=~"2.*"', (n) => n.startsWith("2")],
+			['instance=~"0|1|2"', (n) => Number(n) <= 2],
+			['instance=~"1.*0"', (n) => /^1.*0$/.test(n)],
+			['moq_scope="soak0/node"', (n) => Number(n) % 3 === 0],
+			['moq_scope=~"soak1/.*"', (n) => Number(n) % 3 === 1],
+		]) {
+			const selector = "frames{" + matcher + "}";
+			for (const token of ["operator", "reader"]) {
+				const expected = Array.from({ length: loadSize.series }, (_, n) => n)
+					.filter((n) => Math.floor(n / 3) % 4 !== 3 && (token === "operator" || n % 3 === 0)).map(String).filter(accepts).sort();
+				const result = await get(token, path + "?" + new URLSearchParams({ "match[]": selector }));
+				assert.equal(result.status, 200, result.text);
+				assert.deepEqual(result.body.data, expected);
+				assert.equal(result.body.warnings, undefined);
+				const points = await get(token, "query?" + new URLSearchParams({ query: selector }));
+				assert.equal(points.status, 200, points.text);
+				assert.deepEqual(points.body.data.result.map((row) => row.metric.instance).sort(), expected);
+			}
+		}
 		// The full tenant set exceeds MAX_SERIES. Only two series match this union.
 		const pair = ['frames{instance="0"}', 'load{instance="9"}'];
 		const union = await get("operator", "query?query=" + encodeURIComponent(pair.join(" or ")));

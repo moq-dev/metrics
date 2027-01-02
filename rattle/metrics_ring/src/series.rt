@@ -31,6 +31,14 @@ pub enum StreamKind {
     GaugeFloat,
 }
 
+/// Delta windows live on the wire group, while raw blocks store per-point starts.
+pub fn delta_start(kind: SeriesKind, at: u64) -> Option<u64> {
+    match kind {
+        SeriesKind::DeltaCounterInt { window_ms } | SeriesKind::DeltaCounterFloat { window_ms } => at.checked_sub(window_ms),
+        _ => None,
+    }
+}
+
 impl StreamKind {
     /// The ring identity component for a typed wire kind.
     pub fn from_series_kind(kind: SeriesKind) -> Option<StreamKind>
@@ -481,7 +489,7 @@ impl Series {
     }
 
     /// Joins the point of its step in an overflow series, or appends one.
-    fn store_delta(&mut self, store: &mut Store<'_>, timestamp_ms: u64, value: PointValue, buckets: Option<&ExpHistogram>) -> Result<(), Refusal>
+    fn store_delta(&mut self, store: &mut Store<'_>, timestamp_ms: u64, start: Option<u64>, value: PointValue, buckets: Option<&ExpHistogram>) -> Result<(), Refusal>
         requires { specs.series.Paid self.old store.old.budget.old }
         requires whole { buckets ≢ None → value ≡ types.series-PointValue.Histogram }
         ensures { specs.series.Moves self.old self.new store.old store.new }
@@ -489,11 +497,13 @@ impl Series {
     {
         if self.class != SeriesClass::Exact { if self.join(store, timestamp_ms, value, buckets)? { return Ok(()); } }
         let owned = match buckets { Some(buckets) => Some(adapter::copy(buckets).map_err(|error| refusal_of(error))?), None => None };
-        self.append(store, timestamp_ms, None, PointKind::Delta, value, owned)
+        // Folded points can join deltas with unrelated intervals.
+        let start = start.filter(|_| self.class == SeriesClass::Exact);
+        self.append(store, timestamp_ms, start, PointKind::Delta, value, owned)
     }
 
     /// Takes a point of a sample, or its end marker.
-    pub fn take(&mut self, store: &mut Store<'_>, point: SamplePoint<'_>, change: Change) -> Result<(), Refusal>
+    pub fn take(&mut self, store: &mut Store<'_>, point: SamplePoint<'_>, change: Change, interval: Option<u64>) -> Result<(), Refusal>
         requires { specs.series.Paid self.old store.old.budget.old }
         ensures { specs.series.Alters self.old self.new store.old store.new }
         ensures counts { result ≡ Ok tt → specs.series.Does change point self.old self.new }
@@ -505,7 +515,7 @@ impl Series {
             Change::Sample { kind, is_new } if kind.is_cumulative() => self.observe(store, at, start_ms, is_new, point.value())?,
             Change::Sample { .. } => match point.value() {
                 SamplePointValue::Gauge(value) => self.set_gauge(store, at, value)?,
-                value => self.add_delta(store, at, value)?,
+                value => self.add_delta(store, at, interval, value)?,
             },
         }
         self.state.is_used = true;
@@ -513,7 +523,7 @@ impl Series {
     }
 
     /// Adds an increment. One that comes late, but within the window, counts like any other.
-    pub fn add_delta(&mut self, store: &mut Store<'_>, timestamp_ms: u64, sample: SamplePointValue<'_>) -> Result<(), Refusal>
+    pub fn add_delta(&mut self, store: &mut Store<'_>, timestamp_ms: u64, start: Option<u64>, sample: SamplePointValue<'_>) -> Result<(), Refusal>
         requires { specs.series.Paid self.old store.old.budget.old }
         ensures { specs.series.Alters self.old self.new store.old store.new }
         ensures added { result ≡ Ok tt → specs.series.whole self.new.state.total ≡ specs.series.whole self.old.state.total + specs.series.amount sample }
@@ -526,7 +536,7 @@ impl Series {
             _ => return Err(Refusal::Range),
         };
         let total = add(self.state.total, increase).ok_or(Refusal::Range)?;
-        self.store_delta(store, timestamp_ms, value, buckets)?;
+        self.store_delta(store, timestamp_ms, start, value, buckets)?;
         self.state.total = total;
         self.seen(timestamp_ms);
         Ok(())

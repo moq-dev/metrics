@@ -222,16 +222,27 @@ impl Store {
 
     #[partial]
     #[unconfined]
-    pub fn answer(&self, session: u64, target: &str, body: &[u8], grant: &Grant, role: PrincipalRole) -> Result<Option<String>, Fault> {
-        let result = if target.is_empty() { self.read_range(session, body, grant) } else {
+    pub fn steady(&self) -> bool {
+        let held = self.take();
+        let steady = held.is_steady();
+        self.give(held);
+        steady
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn answer(&self, session: u64, params: Option<&metrics_server_core::prom::Parameters>, deadline: u64,
+                  body: &[u8], grant: &Grant, role: PrincipalRole) -> Result<Option<String>, Fault> {
+        let result = if let Some(params) = params {
             let now = self.health().0;
-            if !now.open { return Ok(None); }
-            let reader = crate::promql::Reader { store: self, session, grant, role };
-            match metrics_server_core::prom::Parameters::parse(target, body) {
-                Ok(params) => reader.answer(&params, now.now_ms),
-                Err(error) => Err(query(error)),
+            if !now.open { Ok(None) }
+            else if crate::sys::micros() >= deadline { Err(Fault::Timeout) }
+            else {
+                let reader = crate::promql::Reader { store: self, session, grant, role, deadline };
+                let answer = reader.answer(params, now.now_ms);
+                if crate::sys::micros() >= deadline { Err(Fault::Timeout) } else { answer }
             }
-        };
+        } else { self.read_range(session, body, grant) };
         let mut held = self.take();
         let totals = &mut held.engine.totals;
         totals.queries = totals.queries.saturating_add(1);
@@ -247,25 +258,25 @@ impl Store {
         let now = self.health().0;
         if !now.open { return Ok(None); }
         let question = Question::new(&asked, grant, now.now_ms).map_err(query)?;
-        let Some((reader, seeds)) = self.snapshot(session, Read::Plan(&question))? else { return Ok(None); };
+        let Some((reader, seeds)) = self.snapshot(session, Read::Plan(&question), u64::MAX)? else { return Ok(None); };
         Ok(Some(metrics_server_core::answer::answer(&question, reader.finish().map_err(query)?, &seeds).map_err(query)?))
     }
 
     #[partial]
     #[unconfined]
-    pub fn scan<'a>(&self, session: u64, scan: &'a RawScan, start: Option<u64>, end: u64) -> Result<Option<RangeReader<'a>>, Fault> {
-        Ok(self.snapshot(session, Read::Raw(scan, start, end))?.map(|cut| cut.0))
+    pub fn scan<'a>(&self, session: u64, scan: &'a RawScan, start: Option<u64>, end: u64, deadline: u64) -> Result<Option<RangeReader<'a>>, Fault> {
+        Ok(self.snapshot(session, Read::Raw(scan, start, end), deadline)?.map(|cut| cut.0))
     }
 
     #[partial]
     #[unconfined]
-    fn snapshot<'a>(&self, session: u64, read: Read<'a>) -> Result<Option<(RangeReader<'a>, SeededState)>, Fault> {
+    fn snapshot<'a>(&self, session: u64, read: Read<'a>, deadline: u64) -> Result<Option<(RangeReader<'a>, SeededState)>, Fault> {
         let mut held = self.take();
         let seeds = held.engine.seeds();
         let opened = held.open(self, session, read);
         self.give(held);
         let Some(reader) = opened? else { return Ok(None); };
-        let result = self.history(reader);
+        let result = self.history(reader, deadline);
         let mut held = self.take();
         held.pins.retain(|pin| pin.session != session);
         self.give(held);
@@ -274,9 +285,10 @@ impl Store {
 
     #[partial]
     #[unconfined]
-    fn history<'a>(&self, mut reader: RangeReader<'a>) -> Result<RangeReader<'a>, Fault> {
+    fn history<'a>(&self, mut reader: RangeReader<'a>, deadline: u64) -> Result<RangeReader<'a>, Fault> {
         loop {
             while let Some(key) = reader.wants_block() {
+                if deadline != u64::MAX && crate::sys::micros() >= deadline { return Err(Fault::Timeout); }
                 let mut cache = self.cache.lock();
                 if cache.has_block(key) {
                     let result = reader.add_cached(&mut cache);
@@ -292,6 +304,7 @@ impl Store {
         }
         let mut open = None;
         while let Some((key, page)) = reader.wants_page() {
+            if deadline != u64::MAX && crate::sys::micros() >= deadline { return Err(Fault::Timeout); }
             let raw = self.page(key, page.at, &mut open)?;
             reader.supply(raw.as_slice()).map_err(query)?;
         }

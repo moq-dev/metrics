@@ -3,16 +3,17 @@
 
 use metrics_core::Finite;
 use metrics_query::QueryError;
-use metrics_sketch::{BucketLimit, ExpHistogram, SketchError};
+use metrics_sketch::SketchError;
 use crate::exact::ExactSum;
 use crate::spec::{Amount, Combine, Spec, number, of_order};
-use crate::arena::Arena;
+use crate::histogram::{Points, Runs, Scratch};
 use crate::order::Order;
 
 /// Merged buckets, at the finest scale that all merged so far have.
 #[derive(Drop)]
 struct Buckets {
-    merged: Option<ExpHistogram>,
+    merged: Option<Runs>,
+    scratch: Scratch,
     /// How many histograms are in it.
     count: u64,
     /// How many of each scale those with observations have, to know when it is coarser than all of them.
@@ -26,9 +27,9 @@ struct Buckets {
 }
 
 /// Scales go from -4 to 20.
-const SCALES: usize = 25;
+pub(crate) const SCALES: usize = 25;
 
-fn scale_index(one: &ExpHistogram) -> usize { (one.scale().get() as i32).saturating_add(4).max(0) as usize }
+fn scale_index(one: &Runs) -> usize { (one.scale.get() as i32).saturating_add(4).max(0) as usize }
 
 #[derive(Drop)]
 pub struct Fold {
@@ -45,54 +46,46 @@ pub struct Fold {
     pub is_merging: bool,
 }
 
-fn no_buckets() -> Buckets { Buckets { merged: None, count: 0, scales: [0; SCALES], widest: 0, is_broken: false, is_lost: false } }
-
-/// The buckets alone, since sums and extrema can't be taken out exactly.
-pub fn bare(source: &ExpHistogram) -> Result<Option<ExpHistogram>, QueryError> {
-    let made = match BucketLimit::new(metrics_sketch::exp::MAX_BUCKETS as u16) {
-        Ok(limit) => ExpHistogram::from_runs(source.scale(), limit, source.zero_threshold(), source.zero_count(),
-            source.positive(), source.negative(), source.count(), Finite::zero(), None),
-        Err(error) => Err(error),
-    };
-    match made {
-        Ok(histogram) => Ok(Some(histogram)),
-        Err(SketchError::Allocation) => Err(QueryError::Allocation),
-        Err(_) => Ok(None),
-    }
-}
+fn no_buckets() -> Buckets { Buckets { merged: None, scratch: Scratch::new(), count: 0, scales: [0; SCALES], widest: 0, is_broken: false, is_lost: false } }
 
 impl Buckets {
-    fn add(&mut self, one: &ExpHistogram) -> Result<(), QueryError> {
+    fn clear(&mut self) {
+        if let Some(merged) = &mut self.merged { merged.clear(); }
+        self.count = 0;
+        self.scales = [0; SCALES];
+        self.widest = 0;
+        self.is_broken = false;
+        self.is_lost = false;
+    }
+
+    fn add(&mut self, one: &Runs) -> Result<(), QueryError> {
         self.count = self.count.saturating_add(1);
-        if one.count() > 0 { if let Some(count) = self.scales.get_mut(scale_index(one)) { *count = count.saturating_add(1); } }
+        if one.count > 0 { if let Some(count) = self.scales.get_mut(scale_index(one)) { *count = count.saturating_add(1); } }
         if self.is_broken { return Ok(()); }
-        let Some(merged) = &mut self.merged else {
-            self.widest = 1;
-            match bare(one)? { Some(copy) => self.merged = Some(copy), None => self.lose() }
-            return Ok(());
-        };
-        let before = merged.zero_threshold();
-        match merged.merge(one) {
+        if self.merged.is_none() { self.merged = Some(Runs::empty(one.scale)); }
+        let Some(merged) = &mut self.merged else { return Err(QueryError::Invalid); };
+        let before = merged.threshold;
+        match merged.combine(one, &mut self.scratch, false) {
             Ok(()) => (),
             Err(SketchError::Allocation) => return Err(QueryError::Allocation),
             Err(_) => { self.lose(); return Ok(()); }
         }
-        if merged.zero_threshold() != before { self.widest = 1; }
-        else if one.zero_threshold() == before { self.widest = self.widest.saturating_add(1); }
+        if merged.threshold != before { self.widest = 1; }
+        else if one.threshold == before { self.widest = self.widest.saturating_add(1); }
         Ok(())
     }
 
     fn lose(&mut self) { self.is_broken = true; self.is_lost = true; }
 
-    fn take(&mut self, one: &ExpHistogram) -> Result<(), QueryError> {
+    fn take(&mut self, one: &Runs) -> Result<(), QueryError> {
         self.count = self.count.saturating_sub(1);
-        if self.count == 0 { *self = no_buckets(); return Ok(()); }
-        if one.count() > 0 { if let Some(count) = self.scales.get_mut(scale_index(one)) { *count = count.saturating_sub(1); } }
+        if self.count == 0 { self.clear(); return Ok(()); }
+        if one.count > 0 { if let Some(count) = self.scales.get_mut(scale_index(one)) { *count = count.saturating_sub(1); } }
         if self.is_broken { self.is_lost = true; return Ok(()); }
-        let Some(merged) = &self.merged else { return Ok(()); };
-        if merged.zero_threshold() == one.zero_threshold() { self.widest = self.widest.saturating_sub(1); }
-        match merged.sub_delta(one) {
-            Ok(rest) => self.merged = Some(rest),
+        let Some(merged) = &mut self.merged else { return Ok(()); };
+        if merged.threshold == one.threshold { self.widest = self.widest.saturating_sub(1); }
+        match merged.combine(one, &mut self.scratch, true) {
+            Ok(()) => (),
             Err(SketchError::Allocation) => return Err(QueryError::Allocation),
             // Zero intervals of different widths don't always come apart again.
             Err(_) => self.lose(),
@@ -103,6 +96,7 @@ impl Buckets {
     /// Whether these buckets are lost, or coarser than those of the same histograms would be if they were merged now. If
     /// it takes merging to know, the answer is `is_thorough`.
     fn needs_merge(&self, is_thorough: bool) -> bool {
+        if self.count == 0 { return false; }
         if self.is_broken { return self.is_lost; }
         let Some(merged) = &self.merged else { return false; };
         if self.widest == 0 { return true; }
@@ -110,7 +104,7 @@ impl Buckets {
         for index in 0..SCALES { if coarsest == SCALES && self.scales.get(index).copied().unwrap_or(0) > 0 { coarsest = index; } }
         if coarsest == SCALES || scale_index(merged) >= coarsest { return false; }
         // A finer scale has at most twice the runs, so half the limit always fits one.
-        let runs = merged.positive().len().max(merged.negative().len());
+        let runs = merged.positive.len().max(merged.negative.len());
         is_thorough || runs <= metrics_sketch::exp::MAX_BUCKETS / 2
     }
 }
@@ -134,7 +128,7 @@ impl Fold {
     }
 
     /// An error leaves the group wrong, so its view is built again.
-    pub fn add(&mut self, amount: Amount, histograms: &Arena<ExpHistogram>) -> Result<(), QueryError> {
+    pub fn add(&mut self, amount: Amount, histograms: &Points) -> Result<(), QueryError> {
         match amount {
             Amount::Count(value) => self.sum.add_whole(value as i128),
             Amount::Whole(value) => self.sum.add_whole(value as i128),
@@ -148,7 +142,7 @@ impl Fold {
         Ok(())
     }
 
-    pub fn take(&mut self, amount: Amount, histograms: &Arena<ExpHistogram>) -> Result<(), QueryError> {
+    pub fn take(&mut self, amount: Amount, histograms: &Points) -> Result<(), QueryError> {
         match amount {
             Amount::Count(value) => self.sum.take_whole(value as i128),
             Amount::Whole(value) => self.sum.take_whole(value as i128),
@@ -160,7 +154,7 @@ impl Fold {
     }
 
     pub fn needs_merge(&self, is_thorough: bool) -> bool { self.buckets.needs_merge(is_thorough) }
-    pub fn forget_buckets(&mut self) { self.buckets = no_buckets(); self.is_merging = true; }
+    pub fn forget_buckets(&mut self) { self.buckets.clear(); self.is_merging = true; }
     /// What still doesn't merge won't until something is taken out.
     pub fn settle_buckets(&mut self) { self.buckets.is_lost = false; self.is_merging = false; }
 
@@ -197,7 +191,17 @@ impl Fold {
     pub fn restart(&mut self) { self.sum = ExactSum::new(); }
 
     /// What the group's row says, or nothing if no number does, as for a quantile of no observations.
-    pub fn value(&self, spec: &Spec) -> Option<Finite> {
+    pub fn value(&self, spec: &Spec) -> Result<Option<Finite>, QueryError> {
+        if let Combine::Quantile(parts) = spec.combine {
+            if self.buckets.is_broken { return Ok(None); }
+            let Some(merged) = &self.buckets.merged else { return Ok(None); };
+            let q = Finite::new(number(parts as u64) / number(1_000_000)).ok_or(QueryError::Invalid)?;
+            return merged.quantile(q);
+        }
+        Ok(self.scalar(spec))
+    }
+
+    fn scalar(&self, spec: &Spec) -> Option<Finite> {
         match spec.combine {
             Combine::Sum | Combine::Average => spec.scaled(&self.sum, self.series),
             Combine::Count => {
@@ -208,11 +212,7 @@ impl Fold {
             Combine::Least => of_order(*self.extrema.at(self.extrema.after(None)?)?.0),
             Combine::Most => of_order(*self.extrema.at(self.extrema.before(None)?)?.0),
             Combine::Distinct => Finite::new(number(self.distinct.len() as u64)),
-            Combine::Quantile(parts) => {
-                if self.buckets.is_broken { return None; }
-                let merged = self.buckets.merged.as_ref()?;
-                merged.quantile(Finite::new(number(parts as u64) / number(1_000_000))?).ok()?
-            }
+            Combine::Quantile(_) => None,
         }
     }
 }

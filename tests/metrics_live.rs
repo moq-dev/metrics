@@ -777,7 +777,9 @@ fn batch_of(ring: &HotRing, query: &Query, now: u64) -> Answer {
                 Rate::Delta(_) => points
                     .first()
                     .map(|first| points.last().unwrap().1 - first.1),
-                Rate::Increase(_) => Some(points.iter().map(|it| it.1).sum()),
+                // The exact accumulator starts at +0 even when a still-active
+                // counter has no points in the window. f64::sum starts at -0.
+                Rate::Increase(_) => Some(points.iter().fold(0.0, |sum, it| sum + it.1)),
                 Rate::Rate(ms) => {
                     Some(points.iter().map(|it| it.1).sum::<f64>() * 1000.0 / ms as f64)
                 }
@@ -1184,6 +1186,100 @@ fn a_view_without_all_points_says_so_or_has_the_right_values() {
         follow_random_traffic(rng, roomy(), true, &mut seen);
     });
     assert!(seen[5..].iter().all(|count| *count > 10), "{seen:?}");
+}
+
+#[test]
+fn changing_subscriptions_follow_each_series_and_each_scope_mark() {
+    let mut rng = Rng::new(176);
+    let limits = LimitsConfig {
+        max_series_per_scope: 2,
+        max_detail_series: 1,
+        max_prefix_detail: 1,
+        ..roomy()
+    };
+    let live = LiveConfig {
+        idle_grace_ms: 0,
+        ..LiveConfig::new()
+    };
+    let mut f = Fixture::new(limits, live);
+    let base = Query {
+        prefix: "cdn",
+        selector: Selector::Recursive,
+        name: "bytes",
+        filter: None,
+        rate: Rate::Increase(3000),
+        aggregate: Aggregate::Sum,
+        group_by: vec![],
+        top: None,
+        stale_ms: 4000,
+    };
+    // Wildcards select scopes. The metric name is exact, even when the
+    // refusal of a different metric must set the quality bit on this view.
+    let queries = [
+        base.clone(),
+        Query {
+            name: "unused",
+            ..base.clone()
+        },
+        Query {
+            prefix: "edge",
+            ..base.clone()
+        },
+        Query {
+            selector: Selector::Direct,
+            ..base.clone()
+        },
+        Query {
+            prefix: "cdn/a",
+            selector: Selector::Exact,
+            ..base.clone()
+        },
+        Query {
+            filter: Some(("region", true, "eu")),
+            ..base
+        },
+    ];
+    let mut views: Vec<_> = queries.iter().map(|q| f.view(&q.text())).collect();
+    let mut seen = 0;
+    f.count("cdn/a", "bytes", &[("region", "eu")], 1);
+    f.count("cdn/a", "bytes", &[("region", "us")], 2);
+    f.count("edge/a", "bytes", &[], 3);
+    for step in 0..48 {
+        f.now += 1000;
+        let slot = rng.below(queries.len() as u64) as usize;
+        let (old, _) = views[slot];
+        assert!(f.engine.unsubscribe(old));
+        f.advance();
+        assert_eq!(f.engine.view_count() as usize, views.len() - 1);
+        let user = format!("u{step}");
+        f.count("cdn/a", "bytes", &[("region", "eu"), ("user", &user)], 4);
+        views[slot] = f.view(&queries[slot].text());
+        assert!(!f.engine.unsubscribe(old));
+        match step % 8 {
+            0 => f.gauge("cdn/a", "other", &[], 1.0),
+            1 => f.end("cdn/a", "bytes", &[("region", "eu")]),
+            _ => f.count("cdn/a", "bytes", &[("region", "eu")], rng.below(100)),
+        }
+        f.count("cdn/a/deep", "bytes", &[], rng.below(100));
+        f.advance();
+        for (query, (id, reader)) in queries.iter().zip(&mut views) {
+            reader.read(&f.engine.frame(*id).unwrap());
+            let want = batch_of(&f.ring, query, f.now);
+            let (below, above) = refused_until(&f.ring, query);
+            let shed = if below.max(above) > f.now { SHED } else { 0 };
+            assert_eq!(reader.quality, want.quality | shed, "{step} {query:?}");
+            assert_eq!(reader.excluded, want.excluded);
+            assert_eq!(reader.mismatched, want.mismatched);
+            let bits = |rows: BTreeMap<Vec<Key>, Option<f64>>| {
+                rows.into_iter()
+                    .map(|(k, v)| (k, v.map(f64::to_bits)))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(bits(reader.table()), bits(want.rows), "{step} {query:?}");
+            seen |= reader.quality;
+        }
+    }
+    assert_eq!(seen, FOLDED | EXCLUDED | SHED);
 }
 
 #[test]
@@ -1716,6 +1812,228 @@ fn a_reader_of_the_ring_that_falls_behind_builds_anew() {
     let seqs: Vec<_> = stream.events.iter().map(|event| event.seq).collect();
     assert_eq!(seqs, (1..30).collect::<Vec<_>>());
     assert_eq!(f.tick(10, id, &mut reader), Ok(0));
+}
+
+#[test]
+fn quantiles_recycle_points_and_merge_without_allocating_on_update_or_expiry() {
+    for offsets in [vec![0, 1, 2, 3], vec![-1_000_000_000, 1_000_000_000]] {
+        let mut f = Fixture::roomy();
+        let (id, mut reader) =
+            f.view("metrics('cdn/**', 'latency') | increase(4s) | histogram_quantile(0.5)");
+        for step in 0..20 {
+            f.now += 1000;
+            // Expire one point first, then fill the freed slot. A steady window uses
+            // existing storage even when the offsets span two billion buckets.
+            if step >= 5 {
+                alloc::needs_no_memory(|| f.advance());
+            } else {
+                f.advance();
+            }
+            let runs: Vec<_> = offsets.iter().map(|&at| (at, step + 1)).collect();
+            f.send(
+                f.now,
+                "cdn/a",
+                "latency",
+                &[],
+                SeriesKind::DeltaHistogram { window_ms: 1000 },
+                SampleValue::Histogram(histogram(20, 0.0, &runs)),
+            );
+            if step >= 5 {
+                alloc::needs_no_memory(|| f.advance());
+            } else {
+                f.advance();
+            }
+            reader.read(&f.engine.frame(id).unwrap());
+            assert_eq!(reader.quality, 0);
+            let total = (step.saturating_sub(3)..=step).map(|i| i + 1).sum();
+            let expected: Vec<_> = offsets.iter().map(|&at| (at, total)).collect();
+            let want = histogram(20, 0.0, &expected).quantile(finite(0.5)).unwrap();
+            assert_eq!(reader.only().map(f64::to_bits), want.map(|v| v.bits()));
+        }
+    }
+}
+
+#[test]
+fn a_wide_point_does_not_leave_its_capacity_on_a_narrow_replacement() {
+    let mut f = Fixture::roomy();
+    let (id, mut reader) =
+        f.view("metrics('cdn/**', 'latency') | increase(2s) | histogram_quantile(0.5)");
+    let send = |f: &mut Fixture, width: i32| {
+        let runs: Vec<_> = (0..width).map(|i| (i, 1)).collect();
+        f.send(
+            f.now,
+            "cdn/a",
+            "latency",
+            &[],
+            SeriesKind::DeltaHistogram { window_ms: 1000 },
+            SampleValue::Histogram(histogram(3, 0.0, &runs)),
+        );
+    };
+    send(&mut f, 160);
+    f.tick(0, id, &mut reader).unwrap();
+    f.now += 2000;
+    f.advance();
+    send(&mut f, 8);
+    // Exclude the ring's own allocations and measure the change in the view.
+    // The group's two buffers are already warm and the slot is free.
+    let before = alloc::live();
+    f.advance();
+    let released = before - alloc::live();
+    assert!(
+        released >= (160 - 2 * 8) * std::mem::size_of::<BucketRun>() as i64,
+        "{released}"
+    );
+    assert_eq!(f.tick(0, id, &mut reader), Ok(0));
+}
+
+#[test]
+fn a_scale_rebuild_keeps_the_buffers_for_the_next_update() {
+    let mut f = Fixture::roomy();
+    let (id, mut reader) =
+        f.view("metrics('cdn/**', 'latency') | increase(2s) | histogram_quantile(0.5)");
+    for step in 0..20 {
+        f.now += 1000;
+        alloc::needs_no_memory(|| f.advance());
+        // Expiring a coarse point leaves a finer one. Reading it rebuilds the
+        // group at the finer scale before the next coarse point arrives.
+        if step >= 2 {
+            reader.read(&f.engine.frame(id).unwrap());
+            let last = histogram((step - 1) % 2, 0.0, &[(1, 1), (5, 2)]);
+            let want = last.quantile(finite(0.5)).unwrap();
+            assert_eq!(reader.only().map(f64::to_bits), want.map(|v| v.bits()));
+            assert_eq!(reader.quality, 0);
+        }
+        f.send(
+            f.now,
+            "cdn/a",
+            "latency",
+            &[],
+            SeriesKind::DeltaHistogram { window_ms: 1000 },
+            SampleValue::Histogram(histogram(step % 2, 0.0, &[(1, 1), (5, 2)])),
+        );
+        if step >= 6 {
+            alloc::needs_no_memory(|| f.advance());
+        } else {
+            f.advance();
+        }
+    }
+}
+
+#[test]
+fn removing_interior_buckets_reopens_a_gap_for_the_next_merge() {
+    let mut f = Fixture::roomy();
+    let (id, mut reader) =
+        f.view("metrics('cdn/**', 'latency') | increase(2s) | histogram_quantile(0.5)");
+    let send = |f: &mut Fixture, runs: &[(i32, u64)]| {
+        f.send(
+            f.now,
+            "cdn/a",
+            "latency",
+            &[],
+            SeriesKind::DeltaHistogram { window_ms: 1000 },
+            SampleValue::Histogram(histogram(3, 1.0, runs)),
+        );
+        f.advance();
+    };
+    // The older point is contiguous. The second changes only the endpoints.
+    send(&mut f, &[(-1, 1), (0, 1), (1, 1)]);
+    f.now += 1000;
+    send(&mut f, &[(-1, 2), (1, 2)]);
+    f.now += 1000;
+    alloc::needs_no_memory(|| f.advance());
+    let check = |reader: &Reader, runs: &[(i32, u64)]| {
+        let want = histogram(3, 0.0, runs).quantile(finite(0.5)).unwrap();
+        assert_eq!(reader.only().map(f64::to_bits), want.map(|v| v.bits()));
+        assert_eq!(reader.quality, 0);
+    };
+    reader.read(&f.engine.frame(id).unwrap());
+    check(&reader, &[(-1, 2), (1, 2)]);
+    send(&mut f, &[(0, 9)]);
+    reader.read(&f.engine.frame(id).unwrap());
+    check(&reader, &[(-1, 2), (0, 9), (1, 2)]);
+}
+
+#[test]
+fn signed_quantiles_follow_the_sketch_across_zero_and_scale_changes() {
+    let mut rng = Rng::new(91);
+    let mut f = Fixture::roomy();
+    let mut views = [0.1, 0.5, 0.9].map(|q| {
+        let text = format!("metrics('cdn/**', 'latency') | increase(5s) | histogram_quantile({q})");
+        let (id, reader) = f.view(&text);
+        (q, id, reader)
+    });
+    let mut points = vec![];
+    for step in 0..48 {
+        f.now += 1000;
+        let scale = Scale::new(*rng.pick(&[0, 2, 6, 20])).unwrap();
+        let threshold = NonNegativeFinite::new(*rng.pick(&[0.0, 0.0, 1.0])).unwrap();
+        let zeros = rng.below(10);
+        let mut side = || {
+            (0..8)
+                .map(|n| BucketRun {
+                    offset: (n - if threshold.get() == 0.0 { 4 } else { 0 }) * 4
+                        + rng.below(4) as i32,
+                    count: 1 + rng.below(10),
+                })
+                .collect::<Vec<_>>()
+        };
+        let (positive, negative) = (side(), side());
+        let count = zeros
+            + positive
+                .iter()
+                .chain(&negative)
+                .map(|r| r.count)
+                .sum::<u64>();
+        let make = || {
+            ExpHistogram::from_runs(
+                scale,
+                BucketLimit::new(160).unwrap(),
+                threshold,
+                zeros,
+                &positive,
+                &negative,
+                count,
+                finite(0.0),
+                None,
+            )
+            .unwrap()
+        };
+        points.push(make());
+        f.send(
+            f.now,
+            "cdn/a",
+            "latency",
+            &[],
+            SeriesKind::DeltaHistogram { window_ms: 1000 },
+            SampleValue::Histogram(make()),
+        );
+        f.advance();
+        let mut merged = ExpHistogram::from_runs(
+            scale,
+            BucketLimit::new(160).unwrap(),
+            NonNegativeFinite::new(0.0).unwrap(),
+            0,
+            &[],
+            &[],
+            0,
+            finite(0.0),
+            None,
+        )
+        .unwrap();
+        for point in points.iter().rev().take(5).rev() {
+            merged.merge(point).unwrap();
+        }
+        for (q, id, reader) in &mut views {
+            reader.read(&f.engine.frame(*id).unwrap());
+            assert_eq!(reader.quality, 0);
+            let expected = merged.quantile(finite(*q)).unwrap();
+            assert_eq!(
+                reader.only().map(f64::to_bits),
+                expected.map(|v| v.bits()),
+                "{step} {q}"
+            );
+        }
+    }
 }
 
 #[test]

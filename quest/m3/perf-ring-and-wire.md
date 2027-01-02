@@ -39,7 +39,7 @@ Decided 2027-01-02 (`Maintainer:`, `/quest-plan` full hot-path physics suite; `O
 
 ## Related
 
-- [Eliminate O(V) fan-out, histogram churn, and wheel pile-up in metrics_live](/quest/m3/perf-live-views.md) - consumes the ring point handle in `IngestDelta::Point` and `metrics_sketch` trusted merge helpers
+- [Eliminate O(V) fan-out and wheel pile-up in metrics_live](/quest/m3/perf-live-views.md) - consumes the ring point handle in `IngestDelta::Point` and `metrics_sketch` trusted merge helpers
 - [Fix metrics_store hot-path bugs, direct ring reads, batch query eval, and recovery seeding](/quest/m3/perf-store-engine-and-query-path.md) - reads the new compact Tier-1 ring directly without per-query `BlockBuilder` serialization
 - [metrics_ring: capacity pressure can evict acknowledged unflushed points](https://github.com/moq-dev/metrics/issues/141) - ensure the new typed ring buffer preserves the unflushed-point retention invariant
 

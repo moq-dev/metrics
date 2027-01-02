@@ -1,0 +1,248 @@
+//! Window points retain only the counts needed to undo a merge. The ring may evict them before the window does.
+//! A free point keeps its buffers. Neither point nor group storage depends on the distance between offsets.
+
+use metrics_core::{Finite, NonNegativeFinite};
+use metrics_query::QueryError;
+use metrics_sketch::{BucketLimit, BucketRun, ExpHistogram, Scale, SketchError, zero_boundary};
+use metrics_sketch::exp::MAX_BUCKETS;
+use metrics_sketch::mapping::MIN_SCALE;
+
+#[derive(Drop)]
+pub struct Runs {
+    pub scale: Scale,
+    pub threshold: NonNegativeFinite,
+    pub count: u64,
+    zeros: u64,
+    pub positive: Vec<BucketRun>,
+    pub negative: Vec<BucketRun>,
+}
+
+#[derive(Drop)]
+struct Slot {
+    runs: Runs,
+    next: u32,
+}
+
+const NONE: u32 = u32::MAX;
+
+/// One slot per retained histogram, plus the one being inserted or joined.
+#[derive(Drop)]
+pub struct Points {
+    slots: Vec<Slot>,
+    free: u32,
+}
+
+impl Points {
+    pub fn new() -> Points { Points { slots: Vec::new(), free: NONE } }
+
+    pub fn get(&self, id: u32) -> Option<&Runs> { Some(&self.slots.get(id as usize)?.runs) }
+
+    pub fn insert(&mut self, h: &ExpHistogram) -> Result<u32, QueryError> {
+        let id = self.free;
+        if let Some(slot) = self.slots.get_mut(id as usize) {
+            slot.runs.copy(h)?;
+            self.free = slot.next;
+            return Ok(id);
+        }
+        let id = u32::try_from(self.slots.len()).map_err(|_| QueryError::Limit)?;
+        if id == NONE { return Err(QueryError::Limit); }
+        let mut runs = Runs::empty(h.scale());
+        runs.copy(h)?;
+        self.slots.try_push(Slot { runs, next: NONE }).map_err(|_| QueryError::Allocation)?;
+        Ok(id)
+    }
+
+    pub fn remove(&mut self, id: u32) {
+        if let Some(slot) = self.slots.get_mut(id as usize) {
+            slot.next = self.free;
+            self.free = id;
+        }
+    }
+}
+
+fn copy(out: &mut Vec<BucketRun>, runs: &[BucketRun]) -> Result<(), QueryError> {
+    // Slots circulate across series. Match the ring's two-times run charge
+    // (adapter::run_bytes) so rare wide points cannot widen every narrow slot.
+    if out.capacity() > runs.len().saturating_mul(2) { *out = Vec::new(); }
+    out.clear();
+    out.try_reserve_exact(runs.len()).map_err(|_| QueryError::Allocation)?;
+    out.try_extend_from_copies(runs).map_err(|_| QueryError::Allocation)
+}
+
+impl Runs {
+    pub fn empty(scale: Scale) -> Runs {
+        Runs { scale, threshold: NonNegativeFinite::zero(), count: 0, zeros: 0, positive: Vec::new(), negative: Vec::new() }
+    }
+
+    pub fn clear(&mut self) {
+        self.count = 0;
+        self.zeros = 0;
+        self.threshold = NonNegativeFinite::zero();
+        self.positive.clear();
+        self.negative.clear();
+    }
+
+    fn copy(&mut self, h: &ExpHistogram) -> Result<(), QueryError> {
+        copy(&mut self.positive, h.positive())?;
+        copy(&mut self.negative, h.negative())?;
+        self.scale = h.scale();
+        self.threshold = h.zero_threshold();
+        self.count = h.count();
+        self.zeros = h.zero_count();
+        Ok(())
+    }
+
+    /// Materialize once per dirty group at frame time, using the sketch's checked quantile and rounding.
+    pub fn quantile(&self, q: Finite) -> Result<Option<Finite>, QueryError> {
+        let limit = BucketLimit::new(MAX_BUCKETS as u16).map_err(|_| QueryError::Invalid)?;
+        let h = ExpHistogram::from_runs(self.scale, limit, self.threshold, self.zeros,
+            &self.positive, &self.negative, self.count, Finite::zero(), None)
+            .map_err(|error| if error == SketchError::Allocation { QueryError::Allocation } else { QueryError::Invalid })?;
+        h.quantile(q).map_err(|_| QueryError::Invalid)
+    }
+
+    /// Exactly the common scale and wider zero interval of merge/sub_delta. Retry at a coarser
+    /// scale only for capacity. The caller discards a broken aggregate on arithmetic failure.
+    pub fn combine(&mut self, one: &Runs, scratch: &mut Scratch, subtract: bool) -> Result<(), SketchError> {
+        let count = adjust(self.count, one.count, subtract)?;
+        if subtract && one.zeros > self.zeros { return Err(SketchError::Reset); }
+        if self.scale == one.scale && self.threshold == one.threshold
+            && covered(&self.positive, &one.positive) && covered(&self.negative, &one.negative) {
+            self.zeros = adjust(self.zeros, one.zeros, subtract)?;
+            self.count = count;
+            update(&mut self.positive, &one.positive, subtract)?;
+            return update(&mut self.negative, &one.negative, subtract);
+        }
+        let threshold = if one.threshold.bits() > self.threshold.bits() { one.threshold } else { self.threshold };
+        let mut scale = if one.count == 0 || (self.count != 0 && self.scale.get() <= one.scale.get()) { self.scale } else { one.scale };
+        for _ in 0..crate::fold::SCALES {
+            let boundary = zero_boundary(threshold, scale);
+            let left = shift(self.scale, scale);
+            let right = shift(one.scale, scale);
+            let mut zeros = self.zeros;
+            let mut more = one.zeros;
+            let positive = join(&mut scratch.positive, &self.positive, &one.positive, left, right, boundary, &mut zeros, &mut more, subtract);
+            let result = match positive {
+                Ok(()) => join(&mut scratch.negative, &self.negative, &one.negative, left, right, boundary, &mut zeros, &mut more, subtract),
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(()) => {
+                    // Subtraction can only remove offsets. Leave enough room in
+                    // both buffers for the next expiry, even on the first swap.
+                    if !subtract {
+                        reserve(&mut self.positive, scratch.positive.len())?;
+                        reserve(&mut self.negative, scratch.negative.len())?;
+                    }
+                    self.zeros = adjust(zeros, more, subtract)?;
+                    self.count = count;
+                    self.threshold = threshold;
+                    self.scale = scale;
+                    std::mem::swap(&mut self.positive, &mut scratch.positive);
+                    std::mem::swap(&mut self.negative, &mut scratch.negative);
+                    return Ok(());
+                }
+                Err(SketchError::Full) if !subtract && scale.get() > MIN_SCALE => scale = Scale::new(scale.get().saturating_sub(1))?,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(SketchError::Full)
+    }
+}
+
+#[derive(Drop)]
+pub struct Scratch {
+    positive: Vec<BucketRun>,
+    negative: Vec<BucketRun>,
+}
+
+impl Scratch {
+    pub fn new() -> Scratch { Scratch { positive: Vec::new(), negative: Vec::new() } }
+}
+
+/// The runs are strictly increasing. If their span equals their length, every offset
+/// between the endpoints exists. Only then can a point update just its own buckets.
+fn covered(sum: &[BucketRun], point: &[BucketRun]) -> bool {
+    let (Some(first), Some(last)) = (point.first(), point.last()) else { return true; };
+    let (Some(lo), Some(hi)) = (sum.first(), sum.last()) else { return false; };
+    let Ok(span) = usize::try_from(hi.offset.saturating_sub(lo.offset)) else { return false; };
+    first.offset >= lo.offset && last.offset <= hi.offset && span == sum.len().saturating_sub(1)
+}
+
+/// An underflow breaks the aggregate and forces a rebuild. A bucket whose last
+/// observation left makes a gap, so compact before the next coverage check.
+fn update(sum: &mut Vec<BucketRun>, point: &[BucketRun], subtract: bool) -> Result<(), SketchError> {
+    let Some(first) = sum.first().copied() else { return Ok(()); };
+    let mut gap = false;
+    for run in point {
+        let index = usize::try_from(run.offset.saturating_sub(first.offset)).map_err(|_| SketchError::InvalidRuns)?;
+        let target = sum.get_mut(index).ok_or(SketchError::InvalidRuns)?;
+        target.count = adjust(target.count, run.count, subtract)?;
+        if target.count == 0 { gap = true; }
+    }
+    if gap {
+        let mut kept = 0usize;
+        for at in 0..sum.len() {
+            let Some(run) = sum.get(at).copied() else { break; };
+            if run.count == 0 { continue; }
+            if let Some(place) = sum.get_mut(kept) { *place = run; }
+            kept = kept.saturating_add(1);
+        }
+        sum.truncate(kept);
+    }
+    Ok(())
+}
+
+fn adjust(left: u64, right: u64, subtract: bool) -> Result<u64, SketchError> {
+    if subtract { left.checked_sub(right).ok_or(SketchError::Reset) }
+    else { left.checked_add(right).ok_or(SketchError::Overflow) }
+}
+
+fn shift(from: Scale, to: Scale) -> u32 { (from.get() as i32).saturating_sub(to.get() as i32).max(0) as u32 }
+
+/// Consume one parent at a time, including all children of either sign that moved into the zero interval.
+fn parent(runs: &[BucketRun], at: &mut usize, shift: u32, boundary: i32, zeros: &mut u64) -> Result<BucketRun, SketchError> {
+    let mut out = BucketRun { offset: i32::MAX, count: 0 };
+    for _ in 0..runs.len() {
+        let Some(run) = runs.get(*at) else { break; };
+        let offset = run.offset >> shift.min(31);
+        if offset < boundary {
+            *zeros = adjust(*zeros, run.count, false)?;
+        } else {
+            if out.count != 0 && out.offset != offset { break; }
+            out.offset = offset;
+            out.count = adjust(out.count, run.count, false)?;
+        }
+        *at = at.saturating_add(1);
+    }
+    Ok(out)
+}
+
+fn reserve(out: &mut Vec<BucketRun>, needed: usize) -> Result<(), SketchError> {
+    out.try_reserve_exact(needed.saturating_sub(out.len())).map_err(|_| SketchError::Allocation)
+}
+
+/// Merge the two projected streams in sorted order, omitting empty buckets. Each step
+/// consumes at least one input run. Even a failed attempt never writes a 161st run.
+fn join(out: &mut Vec<BucketRun>, a: &[BucketRun], b: &[BucketRun], left: u32, right: u32,
+    boundary: i32, zeros: &mut u64, more: &mut u64, subtract: bool) -> Result<(), SketchError> {
+    out.clear();
+    if a.is_empty() && b.is_empty() { return Ok(()); }
+    reserve(out, if subtract { a.len() } else { a.len().saturating_add(b.len()).min(MAX_BUCKETS) })?;
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut x = parent(a, &mut i, left, boundary, zeros)?;
+    let mut y = parent(b, &mut j, right, boundary, more)?;
+    for _ in 0..a.len().saturating_add(b.len()) {
+        if x.count == 0 && y.count == 0 { break; }
+        let offset = x.offset.min(y.offset);
+        let count = adjust(if x.offset == offset { x.count } else { 0 }, if y.offset == offset { y.count } else { 0 }, subtract)?;
+        if count > 0 {
+            if out.len() >= MAX_BUCKETS { return Err(SketchError::Full); }
+            out.try_push(BucketRun { offset, count }).map_err(|_| SketchError::Allocation)?;
+        }
+        if x.offset == offset { x = parent(a, &mut i, left, boundary, zeros)?; }
+        if y.offset == offset { y = parent(b, &mut j, right, boundary, more)?; }
+    }
+    Ok(())
+}

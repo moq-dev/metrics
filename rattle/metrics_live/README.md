@@ -51,6 +51,8 @@ A series whose kind the plan has no meaning for is skipped and counted. If there
 
 Metric group assignments and type checks follow ring membership. A silent series retains its group until ring eviction, even while its row is absent. The `folded` and `mismatched` counts and their flags include those series until then. Event counts keep the folded flag while the folded row exists. The `folded` field counts individual live events or historical batches folded in this step, with a minimum of one while the row remains visible at zero. A historical batch contributes its full event count to the row value.
 
+Quantile views keep a [pool of sparse bucket runs](src/histogram.rt) for the points they may still need to subtract, even after ring eviction. Each point slot reuses its buffers up to twice the incoming run count per sign, bounded by 160. Replacing a wide point with a much narrower one releases the excess. A group grows two sorted buffers per sign as needed, also bounded by 160 runs each, and retains them across scale recovery. When offsets already cover a contiguous interval, only the incoming counts need updating. Otherwise a single pass combines the projected runs, folding observations into the common zero interval. Neither path allocates in proportion to offset distance. The frame uses the checked sketch quantile once per dirty group.
+
 Taking a histogram of a coarser scale out again leaves the buckets of the others too coarse. If a finer scale is sure to fit, the next frame merges the group again from its series. With more than 80 buckets of one sign it may not fit, and only merging tells, so the next keyframe does that. Until then the quantiles have the error of the coarser scale.
 
 ### Quality
@@ -95,7 +97,7 @@ A keyframe has all rows, and the first frame after a view is built is one. So is
 
 ## Cost
 
-`just bench-live` has 10,000 series that each send a sample a second, two thirds of them into windows of ten seconds, on one core of a busy Neoverse-V3 host:
+`just bench-live` has 10,000 series that each send a sample a second, two thirds of them into windows of ten seconds, on one core of a busy Neoverse-V3 host before the histogram buffer changes:
 
 | | 20 views |
 | --- | --- |
@@ -105,7 +107,9 @@ A keyframe has all rows, and the first frame after a view is built is one. So is
 
 A sum costs a sample 0.07 µs, an extremum 0.2 to 0.3 µs, and a quantile 0.25 µs. If all 10,000 series send in the same millisecond, all of their points leave the windows together too, and that one tick takes 11 ms.
 
-Sums, counts and merged buckets take values out again in constant time. Extrema, distinct values, names and the ranks of `topk` are in [skip lists](src/order.rt) whose shape depends on the seed. `std`'s `BTreeMap` isn't used, since in the pinned Rattle nothing says that taking out of it ([kixel-ai/rattle#109](https://github.com/kixel-ai/rattle/issues/109)) and walking it ([#142](https://github.com/kixel-ai/rattle/issues/142)) can't abort without memory. A [timing wheel](src/wheel.rt) finds the series that are due.
+The 100-view spread run adds 80 distinct metrics with no traffic, keeping the same matching queries. Pass `--focused` to the benchmark executable for just the 20-view spread, 20-view synchronized and 100-view spread runs.
+
+Sums and counts take values out again in constant time. Merged buckets take work bounded by the run limit and scale range. Extrema, distinct values, names and the ranks of `topk` are in [skip lists](src/order.rt) whose shape depends on the seed. `std`'s `BTreeMap` isn't used, since in the pinned Rattle nothing says that taking out of it ([kixel-ai/rattle#109](https://github.com/kixel-ai/rattle/issues/109)) and walking it ([#142](https://github.com/kixel-ai/rattle/issues/142)) can't abort without memory. A [timing wheel](src/wheel.rt) finds the series that are due.
 
 ## Proven and tested
 
@@ -118,6 +122,7 @@ Sums, counts and merged buckets take values out again in constant time. Extrema,
 | Views only run plans that were authorized. | By type: `Engine::subscribe` takes an `AuthorizedPlan`, which only `metrics_query` makes. |
 | A view says what a scan of the whole ring says: rows, values, order, quality flags and counts. | **Tested** in [Rust](../../tests/metrics_live.rs) with an evaluator of its own over random queries and traffic: resets, late and early samples, `EndOfSeries`, silence, evicted series, overflow, mixed kinds and a queue that overflows. No theorem says it. |
 | Its values have the same bits as those of a view that is made now. | **Tested** in Rust over the same traffic, and for sums near the limits of binary64. No theorem says it. |
+| Warm histogram merges and expiries reuse storage even across widely separated offsets. | **Tested** in Rust by refusing every allocation on those calls and checking quantile bits against the sketch. |
 | Leaders and holders of an extremum that fall, end or go silent are replaced at once. | **Tested** in Rust. |
 | A tally with pending counts never returns the idle sentinel. | **Proven** by the postconditions of [`has_news` and `idle_until`](src/tally.rt). |
 | Each event comes once, also after lost changes and for an emitter that starts over, and is in one step of a count. | **Tested** in Rust. No theorem says it. |

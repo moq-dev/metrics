@@ -13,7 +13,7 @@ use metrics_ring::seed::SeededState;
 use metrics_ring::series::PointValue;
 use metrics_sketch::ExpHistogram;
 use crate::arena::Arena;
-use crate::fold::bare;
+use crate::histogram::Points;
 use crate::frame::{FrameKind, Meta};
 use crate::group::{Changes, Group, Table, write_groups};
 use crate::limits::LiveConfig;
@@ -27,7 +27,7 @@ pub struct Evaluator {
     spec: Spec,
     table: Table,
     members: Arena<Member>,
-    histograms: Arena<ExpHistogram>,
+    histograms: Points,
     wheel: Wheel,
     now_ms: u64,
     max_points_per_series: usize,
@@ -52,7 +52,7 @@ impl Evaluator {
         let spec = Spec::new(*rate, aggregate, plan.window().staleness_ms);
         if spec.horizon_ms() > config.max_window_ms { return Err(QueryError::Limit); }
         Ok(Evaluator {
-            spec, table: Table::new(seeds, *topk, config.max_groups), members: Arena::new(), histograms: Arena::new(),
+            spec, table: Table::new(seeds, *topk, config.max_groups), members: Arena::new(), histograms: Points::new(),
             wheel: Wheel::new(now_ms, spec.horizon_ms()).ok_or(QueryError::Allocation)?, now_ms, max_points_per_series: config.max_points_per_series as usize,
             points: 0, max_points: config.max_points_per_view as u64, usable: 0, mismatched: 0, overflowing: 0, excluded: 0, folded: 0, missed_until_ms: 0,
         })
@@ -152,8 +152,7 @@ impl Evaluator {
         if let Some(amount) = self.spec.amount(value) { return Ok(Some(amount)); }
         let Some(histogram) = histogram else { self.miss_all(timestamp_ms); return Ok(None); };
         if let Some(amount) = self.spec.histogram_amount(histogram) { return Ok(Some(amount)); }
-        let Some(copy) = bare(histogram)? else { self.miss_all(timestamp_ms); return Ok(None); };
-        Ok(Some(Amount::Buckets(self.histograms.insert(copy).ok_or(QueryError::Allocation)?)))
+        Ok(Some(Amount::Buckets(self.histograms.insert(histogram)?)))
     }
 
     /// Takes a point of a series. `cursor` is what `join` finds it by. After an error the evaluator has to be made anew.

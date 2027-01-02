@@ -1,4 +1,4 @@
-//! What a sample and a tick cost with 10,000 active series and 20 views. `just bench-live` runs it.
+//! What a sample and a tick cost with 10,000 active series and 20 or 100 views. `just bench-live` runs it.
 
 use metrics_live::*;
 use std::time::{Duration, Instant};
@@ -127,6 +127,7 @@ fn run(queries: &[&str], is_spread: bool) -> Times {
         let now = CollectorTime::new(START);
         subscribe_query(&mut engine, &mut ring, now, query, Grant::root()).unwrap();
     }
+    assert_eq!(engine.view_count() as usize, queries.len());
     let mut rng = Rng(7);
     let mut sent = 0;
     let mut times = Times {
@@ -203,9 +204,23 @@ fn main() {
             it.bytes / it.frames.len(),
         );
     };
-    row("none", &[], true);
+    let focused = std::env::args().any(|arg| arg == "--focused");
+    if !focused {
+        row("none", &[], true);
+    }
     row("all 20", &QUERIES, true);
     row("all 20, every series at the same time", &QUERIES, false);
+    // Keep the same subscribers per series as the 20-view run. Each extra
+    // view tracks a different metric that these emitters never send.
+    let extra: Vec<_> = (0..80)
+        .map(|i| format!("metrics('cdn/**', 'other{i}') | rate(10s) | sum"))
+        .collect();
+    let mut fanout = QUERIES.to_vec();
+    fanout.extend(extra.iter().map(String::as_str));
+    row("all 100", &fanout, true);
+    if focused {
+        return;
+    }
     for query in QUERIES {
         row(&format!("`{query}`"), &[query], true);
     }

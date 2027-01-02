@@ -990,10 +990,12 @@ fn read(leaf: &Selector, call: Option<Function>, scan: &Scan, plan: Option<&Grou
                 }
             }
         }
+        let cached_histogram = cache.is_some() && leaf.window.is_some() && call.is_some() && item.kinds == HISTOGRAM;
+        if cached_histogram { kinds = HISTOGRAM; }
         if exact {
             charge(work, 1usize.saturating_add(points.len().min(2)))?;
             if !points.is_empty() { kinds = COUNTER; }
-        } else if cached.is_none() {
+        } else if cached.is_none() && !cached_histogram {
             charge(work, points.len().saturating_add(1))?;
             for (_, point) in points { kinds |= point.kind(); }
         }
@@ -1291,6 +1293,10 @@ pub(crate) fn evaluate_range_with_work(expr: &Expression, node_limit: usize, gra
 
 pub fn evaluate_range(expr: &Expression, grant: &Grant, scope: Option<&ScopeSelector>, state: SeededState, series: &[Series],
                       start: u64, end: u64, step: u64, stale_ms: u64) -> Result<Matrix, QueryError>
+    ensures granted {
+        (value : _) (p : _) → result ≡ Ok value → grant.now ≡ core_types.scope-Grant.Prefix p →
+        (s : _) × (scope ≡ Some s) × (boundary_prefix p.text s.now.prefix.text ≡ true)
+    }
 {
     let mut work = MAX_WORK;
     evaluate_range_with_work(expr, expr.node_count(), grant, scope, state, series, start, end, step, stale_ms, &mut work)
@@ -1315,6 +1321,8 @@ pub struct BatchedRange<'a> {
     work: usize,
     merged: Option<Matrix>,
     quality: DataQuality,
+    skipped: bool,
+    usable: bool,
 }
 
 impl<'a> BatchedRange<'a> {
@@ -1322,25 +1330,48 @@ impl<'a> BatchedRange<'a> {
                start: u64, end: u64, step: u64, stale: u64) -> Result<Option<BatchedRange<'a>>, QueryError> {
         let Some(Node::Call(Function::Quantile(q), _)) = expr.nodes().last() else { return Ok(None); };
         if step == 0 || end < start || stale == 0 || stale > MAX_WINDOW_MS || expr.node_count() < 2 { return Err(QueryError::Invalid); }
-        let mut sum = None;
-        for (at, node) in expr.nodes().iter().take(expr.node_count().saturating_sub(1)).enumerate() {
-            if let Node::Call(Function::Sum, keys) = node { sum = Some((at, keys.as_slice())); break; }
+        let sum_index = expr.node_count().saturating_sub(2);
+        let Some(Node::Call(Function::Sum, group_keys)) = expr.nodes().get(sum_index) else { return Ok(None); };
+        let Some(inner) = expr.nodes().get(sum_index.saturating_sub(1)) else { return Ok(None); };
+        if !matches!(inner, Node::Leaf(_)) {
+            let Node::Call(Function::Rate | Function::Increase, _) = inner else { return Ok(None); };
+            if !matches!(expr.nodes().get(sum_index.saturating_sub(2)), Some(Node::Leaf(_))) { return Ok(None); }
         }
-        let Some((sum_index, group_keys)) = sum else { return Ok(None); };
+        authorize(grant, scope)?;
         Ok(Some(BatchedRange { expr, grant, scope, state, start, end, step, stale, q: *q,
-            inner_nodes: sum_index, group_keys, work: MAX_WORK, merged: None, quality: DataQuality::EXACT }))
+            inner_nodes: sum_index, group_keys, work: MAX_WORK, merged: None, quality: DataQuality::EXACT,
+            skipped: false, usable: false }))
     }
 
-    pub fn push(&mut self, series: &[Series], quality: DataQuality) -> Result<(), QueryError> {
+    pub fn push(&mut self, series: &[Series], quality: DataQuality) -> Result<(), QueryError>
+        ensures granted {
+            (value : _) (p : _) → result ≡ Ok value → self.old.grant.now ≡ core_types.scope-Grant.Prefix p →
+            (s : _) × (self.old.scope ≡ Some s) × (boundary_prefix p.text s.now.prefix.text ≡ true)
+        }
+    {
+        authorize(self.grant, self.scope)?;
         let frame = evaluate_range_with_work(self.expr, self.inner_nodes, self.grant, self.scope, self.state, series,
-            self.start, self.end, self.step, self.stale, &mut self.work)?;
+            self.start, self.end, self.step, self.stale, &mut self.work);
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(QueryError::TypeMismatch) => { self.skipped = true; return Ok(()); },
+            Err(error) => return Err(error),
+        };
+        self.usable = self.usable || !frame.columns.is_empty();
         self.quality = self.quality.union(quality).union(frame.quality);
         if self.merged.is_none() { self.merged = Some(Matrix::new()); }
         self.merged.as_mut().ok_or(QueryError::Invalid)?.merge_group_sum(frame, self.group_keys, self.state, &mut self.work)?;
         Ok(())
     }
 
-    pub fn finish(mut self) -> Result<Matrix, QueryError> {
+    pub fn finish(mut self) -> Result<Matrix, QueryError>
+        ensures granted {
+            (value : _) (p : _) → result ≡ Ok value → self.grant.now ≡ core_types.scope-Grant.Prefix p →
+            (s : _) × (self.scope ≡ Some s) × (boundary_prefix p.text s.now.prefix.text ≡ true)
+        }
+    {
+        authorize(self.grant, self.scope)?;
+        if self.skipped && !self.usable { return Err(QueryError::TypeMismatch); }
         let mut merged = self.merged.take().unwrap_or_else(Matrix::new);
         merged.quality = merged.quality.union(self.quality);
         merged.quantile(self.q, self.state, self.start, self.end, self.step, &mut self.work)

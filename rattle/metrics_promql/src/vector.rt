@@ -799,9 +799,6 @@ pub struct Column {
 
 impl Column {
     pub fn pairs(&self) -> &[(String, String)] { &self.labels.pairs }
-    pub(crate) fn name(&self) -> &str { self.name.as_str() }
-    pub(crate) fn scope(&self) -> &str { self.origin.scope.as_str() }
-    pub(crate) fn overflow(&self) -> bool { self.origin.overflow }
 }
 
 #[derive(Drop)]
@@ -871,26 +868,6 @@ impl Matrix {
         bytes
     }
 
-    fn rebuild_order(&mut self, work: &mut usize) -> Result<(), QueryError> {
-        let mut order = Vec::new();
-        for (row, column) in self.columns.iter().enumerate() {
-            let row = u32::try_from(row).map_err(|_| QueryError::Limit)?;
-            for (pos, (at, _)) in column.numbers.iter().enumerate() {
-                let pos = u32::try_from(pos).map_err(|_| QueryError::Limit)?;
-                order.try_push((*at, row, pos)).map_err(|_| QueryError::Allocation)?;
-            }
-            for (pos, (at, _, _)) in column.histograms.iter().enumerate() {
-                let pos = u32::try_from(pos).map_err(|_| QueryError::Limit)?;
-                order.try_push((*at, row, HISTOGRAM_LANE | pos)).map_err(|_| QueryError::Allocation)?;
-            }
-        }
-        charge(work, order.len().saturating_mul(usize::BITS as usize))?;
-        order.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-        self.order.clear();
-        for (_, row, encoded) in order { self.order.try_push((row, encoded)).map_err(|_| QueryError::Allocation)?; }
-        Ok(())
-    }
-
     /// Merge one bounded evaluator result into the query-wide result. Every
     /// key is hashed with a full projection comparison by `Index`.
     pub(crate) fn merge_sum(&mut self, other: Matrix, state: SeededState, work: &mut usize) -> Result<(), QueryError> {
@@ -926,14 +903,17 @@ impl Matrix {
                 if target.histograms.get(pos).is_some_and(|(known, _, _)| *known == at) {
                     let existing = target.histograms.get_mut(pos).ok_or(QueryError::Invalid)?;
                     if existing.2 != ms { return Err(QueryError::Unsupported); }
+                    let before = histogram_bytes(&existing.1);
                     crate::histogram::merge(&mut existing.1, &value, work)?;
+                    let growth = histogram_bytes(&existing.1).saturating_sub(before);
+                    self.remaining = self.remaining.checked_sub(growth).ok_or(QueryError::Limit)?;
                 } else {
                     self.remaining = self.remaining.checked_sub(growth(&target.histograms).saturating_add(histogram_bytes(&value))).ok_or(QueryError::Limit)?;
                     target.histograms.try_insert(pos, (at, value, ms)).map_err(|_| QueryError::Allocation)?;
                 }
             }
         }
-        self.rebuild_order(work)
+        Ok(())
     }
 
     fn project_group_sum(&mut self, keys: &[String], work: &mut usize) -> Result<(), QueryError> {
@@ -968,11 +948,15 @@ impl Matrix {
             let mut input = Vector::new(false);
             input.quality = self.quality;
             for column in &self.columns {
-                if let Some((_, value)) = column.numbers.iter().find(|(ts, _)| *ts == at) {
+                let number_pos = column.numbers.partition_point(|(ts, _)| *ts < at);
+                charge(work, usize::BITS as usize)?;
+                if let Some((_, value)) = column.numbers.get(number_pos).filter(|(ts, _)| *ts == at) {
                     input.append(Sample { labels: column.labels.project(&[], false)?, name: own(&column.name)?, value: Value::Number(*value), at,
                         origin: column.origin.copy()? })?;
                 }
-                if let Some((_, value, ms)) = column.histograms.iter().find(|(ts, _, _)| *ts == at) {
+                let histogram_pos = column.histograms.partition_point(|(ts, _, _)| *ts < at);
+                charge(work, usize::BITS as usize)?;
+                if let Some((_, value, ms)) = column.histograms.get(histogram_pos).filter(|(ts, _, _)| *ts == at) {
                     input.append(Sample { labels: column.labels.project(&[], false)?, name: own(&column.name)?, value: Value::Histogram(value.try_copy().map_err(|_| QueryError::Allocation)?, *ms), at,
                         origin: column.origin.copy()? })?;
                 }

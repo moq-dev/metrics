@@ -83,7 +83,7 @@ test-crate crate test_base mode="":
             mv "$stage" "$cache_dir"
         fi
         cp "$cache_dir/lib$dependency.rlib" "$destination/lib$dependency.rlib"
-        # Keep the current entry and one other profile or source revision, so the cache is bounded by construction.
+        # Keep the current entry and one older source revision for this profile, so the cache is bounded by construction.
         entries=("$cache_root/$dependency-O${opt_level}"-*)
         kept=0
         for entry in "${entries[@]}"; do

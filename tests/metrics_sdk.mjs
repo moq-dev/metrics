@@ -20,7 +20,11 @@ const withResult = (name, run, ...args) => api.arena(() => {
 	const value = run(...args.map((arg) => (arg instanceof Uint8Array || typeof arg === "string" ? lend(arg) : arg)));
 	return resultType(name, value);
 });
-const queryString = (run, query) => api.arena(() => types.String.split(resultType("String", run(lend(query)))));
+const pair = (run, ...args) => api.arena(() => {
+	const value = resultType("metrics_query_canonical_QueryTrack", run(...args.map(lend)));
+	const { broadcast, track } = api.metrics_query.QueryTrack.split(value).fields;
+	return [types.String.split(broadcast), types.String.split(track)];
+});
 const queryBytes = (run, query) => api.arena(() => types.Vec_u8.split(resultType("Vec_u8", run(lend(query)))));
 const decode = (value) => api.arena(() => {
 	const fields = sdk.DecodedFrame.split(resultType("metrics_sdk_api_DecodedFrame", sdk.decode_frame(lend(value)))).fields;
@@ -44,15 +48,12 @@ const timedHeader = (value) => api.arena(() => {
 	return { ...fields };
 });
 
-const track = queryString(sdk.query_track, "metrics('cdn/p1/**','egress_bytes') | rate(10s) | sum by (country) | topk(10, value)");
-assert.equal(track, "cdn/p1/.metrics/q/AwIADGVncmVzc19ieXRlcwGQTgABAAdjb3VudHJ5AQoA6Aew6gEA");
+const track = pair(sdk.query_track, "metrics('cdn/p1/**','egress_bytes') | rate(10s) | sum by (country) | topk(10, value)");
+assert.deepEqual(track, [".metrics/cdn/p1", "q/AwIADGVncmVzc19ieXRlcwGQTgABAAdjb3VudHJ5AQoA6Aew6gEA"]);
 const plan = queryBytes(sdk.query_plan, "metrics('cdn/p1/**','egress_bytes') | sum");
 assert.equal(plan[0], 3);
-const authorized = api.arena(() => {
-	const value = sdk.authorized_track(lend("metrics('cdn/p1/**','egress_bytes') | sum"), lend("cdn/p1"));
-	return types.String.split(resultType("String", value));
-});
-assert.match(authorized, /^cdn\/p1\/.metrics\/q\//);
+const authorized = pair(sdk.authorized_track, "metrics('cdn/p1/**','egress_bytes') | sum", "cdn/p1");
+assert.deepEqual(authorized, pair(sdk.query_track, "metrics('cdn/p1/**','egress_bytes') | sum"));
 
 const first = decode(frame);
 assert.deepEqual(Array.from(first.bytes), Array.from(frame));
@@ -104,11 +105,17 @@ const failure = (name, value) => {
 	const split = types[`Result_${name}_metrics_sdk_api_SdkError`].split(value);
 	return split.tag === "Err" ? sdk.SdkError.split(split.fields._0).tag : null;
 };
-const presetTrack = (scope, name) => api.arena(() => types.String.split(resultType("String", sdk.preset_track(lend(scope), lend(name)))));
-assert.equal(presetTrack("acme", "totals"), "acme/.metrics/view/totals");
-assert.equal(presetTrack("a\\/b", "totals"), "a\\/b/.metrics/view/totals");
+for (const scope of ["acme", "a\\/b", "a\\/.metrics/b", "a".repeat(4087), Array(31).fill("a").join("/")]) {
+	assert.deepEqual(pair(sdk.preset_track, scope, "totals"), [".metrics/" + scope, "view/totals"]);
+	assert.equal(pair(sdk.query_track, "events('" + scope + "')")[0], ".metrics/" + scope);
+}
+for (const scope of ["a".repeat(4088), "a".repeat(4096), Array(32).fill("a").join("/")]) {
+	assert.throws(() => pair(sdk.preset_track, scope, "totals"), /Limit/);
+	assert.throws(() => pair(sdk.query_track, "events('" + scope + "')"), /Limit/);
+	assert.equal(queryBytes(sdk.query_plan, "events('" + scope + "')")[0], 3);
+}
 for (const name of ["../q/foo", "..", ".", "", "a/b", "a\u0085", "a\n"]) {
-	assert.equal(api.arena(() => failure("String", sdk.preset_track(lend("acme"), lend(name)))), "Invalid", name);
+	assert.equal(api.arena(() => failure("metrics_query_canonical_QueryTrack", sdk.preset_track(lend("acme"), lend(name)))), "Invalid", name);
 }
 const deep = Array(33).fill("a").join("/");
 for (const scope of ["", "a//b", "a/../b", "a/.metrics", "a/.overflow", "a/*", "a/**", "a\u0085b", "a\\b", deep]) {

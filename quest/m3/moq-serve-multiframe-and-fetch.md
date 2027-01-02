@@ -37,7 +37,6 @@ Decided 2027-01-02 (`Maintainer:`, `/quest-plan` MoQ alignment & `/quest-back`):
 
 ## Related
 
-- [Align query broadcast/track namespace to .metrics and decouple path limits](/quest/m3/moq-query-namespace.md) - updates `TrackRouter` to `.metrics/<scope>` + `q/`/`view/`/`catalog`
 - [Align @moq/metrics query client with .metrics namespace, multi-frame Groups, and @moq/net 0.23](/quest/m3/sdk-moq-client-alignment.md) - consumes multi-frame Groups and `catalog` track in `@moq/metrics`
 - [Mount Service::Moq query tracks on moq-metrics and relay fan-out soak](/quest/m3/moq-query-tracks.md) - mounts live `SUBSCRIBE` + `FetchHandler` + `Deflate` on `moq-metrics`
 - [moq-dev/moq#15270](https://github.com/moq-dev/moq/issues/15270) - cacheable empty-span `FETCH_MISSING(Skipped)` proofs in `moq-lite-08` for sparse historical queries

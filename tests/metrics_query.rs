@@ -67,20 +67,76 @@ fn encoded(query: &str) -> Vec<u8> {
 }
 
 #[test]
-fn track_length_is_checked_before_encoding_and_before_copying_the_name() {
-    let events = |len| parse(&format!("events('{}')", "a".repeat(len))).unwrap();
-    let too_long = events(1024 - "/.metrics/q/".len() + 1);
-    let result = alloc::needs_no_memory(|| name_plan(&too_long));
-    assert_eq!(result, Err(QueryError::Limit));
+fn scope_and_payload_have_independent_limits_before_allocation() {
+    let root = Grant::root();
+    let suffix = name_plan(&parse("events('a')").unwrap()).unwrap().track;
+    for (scope, fits) in [
+        ("a".repeat(1025), true),
+        ("é".repeat(2043) + "a", true),
+        (vec!["a"; 31].join("/"), true),
+        (r"a\/.metrics/b".to_owned(), true),
+        (vec!["a"; 32].join("/"), false),
+    ]
+    .into_iter()
+    .chain((4088..=4096).map(|n| ("a".repeat(n), false)))
+    {
+        let plan = parse(&format!("events('{scope}')")).unwrap();
+        let bytes = encode_plan(&plan).unwrap();
+        assert_eq!(canonical_round_trip_binding(&bytes, &root).unwrap(), bytes);
+        let broadcast = format!(".metrics/{scope}");
+        if fits {
+            let pair = name_plan(&plan).unwrap();
+            assert_eq!(pair.broadcast, broadcast);
+            assert_eq!(pair.track, suffix);
+            let got = decode_track_binding(&broadcast, &suffix, &root).unwrap();
+            assert_eq!(authorized_encode(&got).unwrap(), bytes);
+        } else {
+            assert_eq!(
+                alloc::needs_no_memory(|| name_plan(&plan)),
+                Err(QueryError::Limit)
+            );
+            assert_eq!(
+                alloc::needs_no_memory(|| decode_track_binding(&broadcast, &suffix, &root).err()),
+                Some(QueryError::Limit)
+            );
+        }
+    }
 
-    let extra = name_plan(&events(1)).unwrap().len() - 1;
-    let full = events(1024 - extra);
-    assert_eq!(name_plan(&full).unwrap().len(), 1024);
-    let over = events(1025 - extra);
-    // The encoded suffix is the same for each prefix. A longer prefix must never be copied.
-    let (error, held) = alloc::peak(|| name_plan(&over).err());
-    assert_eq!(error, Some(QueryError::Limit));
-    assert!(held < (1025 - extra) as i64);
+    // 524 fixed payload bytes plus the last value. 766 bytes use exactly 1022 base64url characters.
+    let sized = |n, m| {
+        parse(&format!(
+            "events('{}','{}')|where x=='{}'",
+            "a".repeat(n),
+            "b".repeat(512),
+            "c".repeat(m)
+        ))
+        .unwrap()
+    };
+    let full = name_plan(&sized(4087, 242)).unwrap();
+    assert_eq!((full.broadcast.len(), full.track.len()), (4096, 1024));
+    let over = sized(1, 243);
+    assert_eq!(
+        alloc::needs_no_memory(|| name_plan(&over)),
+        Err(QueryError::Limit)
+    );
+    let long = full.track + "x";
+    assert_eq!(
+        alloc::needs_no_memory(|| decode_track_binding(&full.broadcast, &long, &root).err()),
+        Some(QueryError::Limit)
+    );
+    let mut bytes = encode_plan(&sized(4096, 498)).unwrap();
+    assert_eq!(bytes.len(), 5120);
+    assert_eq!(canonical_round_trip_binding(&bytes, &root).unwrap(), bytes);
+    let over = sized(4096, 499);
+    assert_eq!(
+        alloc::needs_no_memory(|| encode_plan(&over)),
+        Err(QueryError::Limit)
+    );
+    bytes.push(0);
+    assert_eq!(
+        alloc::needs_no_memory(|| decode_plan_binding(&bytes, &root).err()),
+        Some(QueryError::Limit)
+    );
 }
 
 #[test]
@@ -94,8 +150,8 @@ fn v3_vectors_round_trip_and_track_scope() {
         assert_eq!(hex, vector, "{query}");
         assert_eq!(bytes[0], 3);
         let track = name_plan(&plan).unwrap();
-        let authorized =
-            decode_track_binding(&track, &g).unwrap_or_else(|e| panic!("{query}: {e:?}"));
+        let authorized = decode_track_binding(&track.broadcast, &track.track, &g)
+            .unwrap_or_else(|e| panic!("{query}: {e:?}"));
         assert_eq!(authorized_encode(&authorized).unwrap(), bytes);
         assert_eq!(canonical_round_trip_binding(&bytes, &g).unwrap(), bytes);
         let decoded = decode_plan_binding(&bytes, &g).unwrap();
@@ -273,11 +329,13 @@ fn a_canonical_name_stays_within_its_limit_and_scope() {
         parse(&format!("events('cdn/p1')|where x in ({})", list.join(","))).unwrap()
     };
     let fits = name_plan(&query(3)).unwrap();
-    assert!(fits.len() <= 1024 && fits.starts_with("cdn/p1/.metrics/q/"));
+    assert_eq!(fits.broadcast, ".metrics/cdn/p1");
+    assert!(fits.track.len() <= 1024 && fits.track.starts_with("q/"));
     // The bytes still fit, but not their base64url.
     assert!(encode_plan(&query(4)).unwrap().len() <= 1024);
     assert_eq!(name_plan(&query(4)).err(), Some(QueryError::Limit));
-    assert_eq!(encode_plan(&query(5)).err(), Some(QueryError::Limit));
+    assert!(encode_plan(&query(5)).unwrap().len() > 1024);
+    assert_eq!(encode_plan(&query(26)).err(), Some(QueryError::Limit));
 }
 
 #[test]
@@ -504,23 +562,28 @@ fn canonical_scope_is_unambiguous_and_hash_is_absent() {
     let a = encoded("events('cdn/p1/**')");
     let b = encoded("events('cdn/p2/**')");
     assert_ne!(a, b);
-    assert!(
-        name_plan(&parse("events('cdn/p1/**')").unwrap())
-            .unwrap()
-            .starts_with("cdn/p1/.metrics/q/")
-    );
-    let moved = format!(
-        "cdn/p2/.metrics/q/{}",
-        name_plan(&parse("events('cdn/p1/**')").unwrap())
-            .unwrap()
-            .split("/.metrics/q/")
-            .nth(1)
-            .unwrap()
-    );
-    assert!(matches!(
-        decode_track_binding(&moved, &grant()),
-        Err(QueryError::Unauthorized)
-    ));
+    let pair = name_plan(&parse("events('cdn/p1/**')").unwrap()).unwrap();
+    assert_eq!(pair.broadcast, ".metrics/cdn/p1");
+    assert!(pair.track.starts_with("q/"));
+    for outside in [".metrics/cdn/p2", ".metrics/cdn/p10", r".metrics/cdn/p1\/x"] {
+        assert_eq!(
+            decode_track_binding(outside, &pair.track, &grant()).err(),
+            Some(QueryError::Unauthorized)
+        );
+    }
+    for invalid in [
+        "cdn/p1",
+        ".metrics/",
+        ".metrics//cdn/p1",
+        ".metrics/.metrics/cdn/p1",
+        ".metrics/cdn/p1/",
+        r".metrics/cdn/p1\q",
+    ] {
+        assert_eq!(
+            decode_track_binding(invalid, &pair.track, &Grant::root()).err(),
+            Some(QueryError::Invalid)
+        );
+    }
 }
 
 #[test]
@@ -564,7 +627,9 @@ fn refused_allocations_are_errors_that_leak_nothing() {
         let authorized: [(_, &dyn Fn() -> Result<_, _>); 3] = [
             ("parse_authorized", &|| parse_authorized_binding(query, &g)),
             ("decode_plan", &|| decode_plan_binding(&bytes, &g)),
-            ("decode_track", &|| decode_track_binding(&track, &g)),
+            ("decode_track", &|| {
+                decode_track_binding(&track.broadcast, &track.track, &g)
+            }),
         ];
         for (name, call) in authorized {
             alloc::sweep(
@@ -616,9 +681,15 @@ fn plan_answer(bytes: &[u8]) -> String {
     let got = QUERY_HEAP
         .check(bytes.len(), || decode_plan_binding(bytes, &g))
         .and_then(|plan| {
-            let track = authorized_name(&plan).unwrap();
+            let track = match authorized_name(&plan) {
+                Ok(track) => track,
+                Err(QueryError::Limit) => return authorized_encode(&plan),
+                Err(other) => panic!("{other:?}"),
+            };
             let again = QUERY_HEAP
-                .check(track.len(), || decode_track_binding(&track, &g))
+                .check(track.broadcast.len() + track.track.len(), || {
+                    decode_track_binding(&track.broadcast, &track.track, &g)
+                })
                 .unwrap();
             assert_eq!(authorized_encode(&again).unwrap(), bytes);
             authorized_encode(&plan)
@@ -629,11 +700,17 @@ fn plan_answer(bytes: &[u8]) -> String {
     answer(got)
 }
 
-fn track_answer(track: &str) -> String {
+fn track_answer(broadcast: &str, track: &str) -> String {
     let got = QUERY_HEAP
-        .check(track.len(), || decode_track_binding(track, &grant()))
+        .check(broadcast.len() + track.len(), || {
+            decode_track_binding(broadcast, track, &grant())
+        })
         .and_then(|plan| {
-            assert_eq!(authorized_name(&plan).unwrap(), track);
+            let pair = authorized_name(&plan).unwrap();
+            assert_eq!(
+                (pair.broadcast.as_str(), pair.track.as_str()),
+                (broadcast, track)
+            );
             authorized_encode(&plan)
         });
     if let Ok(encoded) = &got {
@@ -666,8 +743,13 @@ fn mutated(rng: &mut fuzz::Rng, mut send: impl FnMut(&'static str, &[u8], String
         }
         1 => {
             let track = name_plan(&parse(query).unwrap()).unwrap();
-            let track = fuzz::mutate_text(rng, &track);
-            send("track", track.as_bytes(), track_answer(&track));
+            let (broadcast, track) = if rng.below(2) == 0 {
+                (fuzz::mutate_text(rng, &track.broadcast), track.track)
+            } else {
+                (track.broadcast, fuzz::mutate_text(rng, &track.track))
+            };
+            let input = [broadcast.as_bytes(), &[0xff], track.as_bytes()].concat();
+            send("track", &input, track_answer(&broadcast, &track));
         }
         _ => {
             let text = fuzz::mutate(rng, query.as_bytes());

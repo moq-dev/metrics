@@ -28,7 +28,10 @@ const text = (value) => {
 const range = (count) => Array.from({ length: Number(count) }, (_, at) => at);
 const grant = (scope, role = "Tenant") => inner(core.ReadGrant.new(scope === null ? core.Grant.root() : inner(call(core.Grant.parse, scope)), core.PrincipalRole.make(role, {})));
 const slice = (value) => types.Slice_u8.split(value).slice();
-const trackOf = (asked) => types.String.split(inner(query.name_plan(inner(call(query.parse, asked)))));
+const trackOf = (asked) => {
+	const { broadcast, track } = query.QueryTrack.split(inner(query.name_plan(inner(call(query.parse, asked))))).fields;
+	return [types.String.split(broadcast), types.String.split(track)];
+};
 const scopeOf = (asked) => asked.split("'")[1].replace(/[*]+$/, "").replace(/[/]$/, "");
 
 /** What a header says, without the rest of its group. */
@@ -52,25 +55,32 @@ api.arena(() => {
 	const router = inner(call(own.TrackRouter.new, "cdn/p1"));
 	inner(call(own.TrackRouter.add_preset, router, "totals", asked));
 	assert.equal(failure(call(own.TrackRouter.add_preset, router, "wide", asked.replace("cdn/p1", "cdn"))), "Unauthorized");
-	const ask = (path, scope) => call(own.TrackRouter.resolve_for, router, path, grant(scope));
-	const paths = [trackOf(asked), "cdn/p1/.metrics/view/totals"];
+	const ask = (path, scope) => call(own.TrackRouter.resolve_for, router, ...path, grant(scope));
+	const paths = [trackOf(asked), [".metrics/cdn/p1", "view/totals"]];
 	const views = inner(own.Views.new(own.ServeConfig.new(), inner(core.HashSeed.new(1n, 2n))));
 	const keys = paths.map((path) => {
 		for (const scope of ["cdn/p2", "edge", "cdn/p1/below", "cdn/p"]) assert.equal(failure(ask(path, scope)), "Unauthorized", `${path} by ${scope}`);
 		return own.Views.key_of(views, api.copy(slice(own.ResolvedTrack.canonical(inner(ask(path, "cdn"))))));
 	});
 	assert.equal(keys[0], keys[1]);
-	for (const path of [trackOf(asked.replace("p1", "p2")), "cdn/p2/.metrics/view/totals", "cdn/p1/.metrics/view/none", ""]) {
+	for (const path of [trackOf(asked.replace("p1", "p2")), [".metrics/cdn/p2", "view/totals"], [".metrics/cdn/p1", "view/none"], ["", ""]]) {
 		assert.equal(failure(ask(path, "cdn")), "Unauthorized", path);
 	}
 	// Relay root grants cannot resolve `.self` query tracks or presets; only System can.
-	const selfAsked = "metrics('.self', 'server.samples') | increase(1s) | sum";
-	const selfRouter = inner(call(own.TrackRouter.new, ".self"));
-	inner(call(own.TrackRouter.add_preset, selfRouter, "own", selfAsked));
-	for (const path of [trackOf(selfAsked), ".self/.metrics/view/own"]) {
-		assert.equal(failure(call(own.TrackRouter.resolve_for, selfRouter, path, grant(null, "Relay"))), "Unauthorized", path);
-		assert.equal(failure(call(own.TrackRouter.resolve_for, selfRouter, path, grant("cdn", "Tenant"))), "Unauthorized", path);
-		inner(call(own.TrackRouter.resolve_for, selfRouter, path, grant(null, "System")));
+	for (const scope of [".self", ".self/node", "a\\/.metrics/b", "x".repeat(4087), Array(31).fill("s").join("/")]) {
+		const queryText = "metrics('" + scope + "', 'server.samples') | increase(1s) | sum";
+		const other = inner(call(own.TrackRouter.new, scope));
+		inner(call(own.TrackRouter.add_preset, other, "own", queryText));
+		for (const [broadcast, track] of [trackOf(queryText), [".metrics/" + scope, "view/own"]]) {
+			const resolve = (name, prefix, role) => call(own.TrackRouter.resolve_for, other, name, track, grant(prefix, role));
+			if (scope.startsWith(".self")) assert.equal(failure(resolve(broadcast, null, "Relay")), "Unauthorized");
+			else inner(resolve(broadcast, null, "Relay"));
+			assert.equal(failure(resolve(broadcast, "cdn", "Tenant")), "Unauthorized");
+			inner(resolve(broadcast, null, "System"));
+			for (const invalid of [".metrics/.metrics/a", ".metrics//a", ".metrics/a/.metrics/b", "a", ".metrics/a\\q"]) {
+				assert.equal(failure(resolve(invalid, null, "System")), "Unauthorized");
+			}
+		}
 	}
 
 	// Both are one view, which goes after the grace.
@@ -186,7 +196,7 @@ class Host {
 	/** Opens a stream by the name of its track, as a subscriber does. An end of 0 is none. */
 	open(now, start, end, asked) {
 		const router = inner(call(own.TrackRouter.new, scopeOf(asked)));
-		const track = inner(call(own.TrackRouter.resolve_for, router, trackOf(asked), grant(scopeOf(asked))));
+		const track = inner(call(own.TrackRouter.resolve_for, router, ...trackOf(asked), grant(scopeOf(asked))));
 		const [plan] = Object.values(api.split(own.ResolvedTrack.into_parts(track)).fields);
 		const over = end === 0n ? core.TimeRange.live(start) : inner(core.TimeRange.closed(start, end));
 		const stream = inner(own.QueryStream.new(plan, over, this.config, inner(core.HashSeed.new(7n, 8n))));

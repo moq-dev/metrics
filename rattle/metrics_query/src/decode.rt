@@ -2,7 +2,7 @@
 ghost { use Rattle.metrics_core.types as core_types };
 
 use crate::ast::*;
-use crate::canonical::{TRACK_PATH, VERSION};
+use crate::canonical::{BROADCAST_PREFIX, QUERY_PREFIX, VERSION, check_broadcast};
 use metrics_core::{get_varint, Grant, ScopeSelector};
 
 pub fn decode_plan(bytes: &[u8], grant: &Grant) -> Result<AuthorizedPlan, QueryError>
@@ -17,21 +17,22 @@ pub fn decode_plan(bytes: &[u8], grant: &Grant) -> Result<AuthorizedPlan, QueryE
     Ok(plan)
 }
 
-pub fn decode_track(track: &str, grant: &Grant) -> Result<AuthorizedPlan, QueryError>
+pub fn decode_track(broadcast: &str, track: &str, grant: &Grant) -> Result<AuthorizedPlan, QueryError>
     ensures granted { (value : _) → result ≡ Ok value → value.grant ≡ grant.now }
     ensures contained {
         (value : _) (p : _) → result ≡ Ok value → grant.now ≡ core_types.scope-Grant.Prefix p →
         specs.boundary_prefix p.text value.plan.scope.prefix.text ≡ true
     }
 {
-    if track.len() > MAX_TRACK_BYTES { return Err(QueryError::Limit); }
-    let at = track.rfind(TRACK_PATH).ok_or(QueryError::Invalid)?;
-    let outer = track.get(..at).ok_or(QueryError::Invalid)?;
-    let start = at.checked_add(TRACK_PATH.len()).ok_or(QueryError::Overflow)?;
-    let encoded = track.get(start..).ok_or(QueryError::Invalid)?;
+    if broadcast.len() > MAX_SCOPE_BYTES || track.len() > MAX_TRACK_BYTES { return Err(QueryError::Limit); }
+    let outer = broadcast.strip_prefix(BROADCAST_PREFIX).ok_or(QueryError::Invalid)?;
+    let depth = metrics_core::scope::depth(outer).ok_or(QueryError::Invalid)?;
+    check_broadcast(outer, depth)?;
+    let encoded = track.strip_prefix(QUERY_PREFIX).ok_or(QueryError::Invalid)?;
     let bytes = base64url_decode(encoded)?;
     let plan = decode(bytes.as_slice(), Some(outer))?.authorize(grant)?;
-    if plan.plan().track_name()?.as_str() != track { return Err(QueryError::NonCanonical); }
+    let pair = plan.plan().moq_track()?;
+    if pair.broadcast.as_str() != broadcast || pair.track.as_str() != track { return Err(QueryError::NonCanonical); }
     Ok(plan)
 }
 
@@ -41,7 +42,7 @@ pub fn copy_plan(plan: &AuthorizedPlan) -> Result<AuthorizedPlan, QueryError>
 { decode_plan(plan.plan().canonical_bytes()?.as_slice(), plan.grant()) }
 
 fn decode(bytes: &[u8], outer: Option<&str>) -> Result<Plan, QueryError> {
-    if bytes.len() > MAX_TRACK_BYTES { return Err(QueryError::Limit); }
+    if bytes.len() > MAX_PLAN_BYTES { return Err(QueryError::Limit); }
     let mut reader = Reader { bytes, at: 0 };
     if reader.byte()? != VERSION { return Err(QueryError::Unsupported); }
     let selector = match reader.byte()? {

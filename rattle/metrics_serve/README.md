@@ -6,16 +6,16 @@ The numbers come from the code of [`metrics_live`](../metrics_live/README.md): i
 
 ## Tracks
 
-A `TrackRouter` is for one scope, and knows two kinds of names:
+A `TrackRouter` handles the hidden broadcast `.metrics/<scope>` for one scope. The separate root lets a relay mount read access without claiming the media broadcast at `<scope>`. The router resolves two kinds of tracks.
 
 | Track | What it asks for |
 | --- | --- |
-| `<scope>/.metrics/q/<base64url>` | The [canonical query](../metrics_query/README.md) that the name says |
-| `<scope>/.metrics/view/<name>` | The query that the configuration gave that name with `add_preset` |
+| `q/<base64url>` | The [canonical query](../metrics_query/README.md) that the name says |
+| `view/<name>` | The query that the configuration gave that name with `add_preset` |
 
-`resolve_for(path, access)` takes the validated [`ReadGrant`](../metrics_core/README.md) of the one who subscribes, each time. A path of another scope, a grant or role that doesn't allow the scope (including `.self` for `Tenant` and `Relay`), and a name that nobody gave are all `Unauthorized`, so the answer doesn't tell which it was. A preset is checked like the query that it stands for. Nothing is kept of who asked, so any host with the same configuration has the same tracks.
+`resolve_for(broadcast, track, access)` takes the validated [`ReadGrant`](../metrics_core/README.md) of the one who subscribes, each time. A path of another scope, a grant or role that doesn't allow the scope (including `.self` for `Tenant` and `Relay`), and a name that nobody gave are all `Unauthorized`, so the answer doesn't tell which it was. A preset is checked like the query that it stands for. Nothing is kept of who asked, so any host with the same configuration has the same tracks.
 
-A subscriber gets the path of a preset from `preset_track(scope, name)`. It refuses whatever `add_preset` or `resolve_for` would, such as a name with a `/`.
+A subscriber gets the broadcast and track of a preset from `preset_track(scope, name)`. It rejects a name with a `/` and a scope that exceeds the broadcast limits. The name `catalog` is reserved for discovery and does not resolve to a query.
 
 `Views` shares the streams. Live subscribers of the same canonical bytes have one view, whichever name they used. It is found by a SipHash-1-3 key under the host's seed, and then by comparing the bytes. Closed ranges are shared until the first group is out. A view without subscribers works out nothing, and `expire` ends it after `idle_grace_ms`. Whoever comes back before that gets a keyframe with the next step. `ServeConfig` bounds the views, and the series, groups, points and events of each.
 
@@ -50,7 +50,7 @@ What the store says is wrong or missing at the selected scopes stays in the qual
 | No call panics, overflows, indexes out of bounds or has undefined behavior, for any path, frame, time or bytes, and each one ends. | **Proven** by Rattle for the MIR of [the `.rt` sources](src), with `#![never_panics]` and `#![total]` on the whole crate. |
 | Lack of memory never aborts, and only the listed functions can allocate or free. `read_header` isn't one of them. | **Proven**. [Allows.antt](specs/Allows.antt) has `no_more` for everything, and `fallible_allocations` for each function by its name. |
 | A track that was resolved has the grant of its subscriber, that grant covers the scope of its query, and non-`System` roles never resolve `.self` or its descendants, for queries and presets alike. | **Proven** as `granted`, `contained` and `non_system` of [`resolve_for`](src/tracks.rt). |
-| The track of a preset is its scope, `/.metrics/view/` and its name, and nothing else. | **Proven** as the contract of [`preset_track`](src/tracks.rt). That the name has no `/` and isn't `.` or `..` is **tested**, in Rust and wasm32 against `add_preset` and `resolve_for`. |
+| A preset has exactly the broadcast `.metrics/<scope>` and track `view/<name>`, within both wire limits. | **Proven** as the contract of [`preset_track`](src/tracks.rt). That the name has no `/` and isn't `.` or `..` is **tested**, in Rust and wasm32 against `add_preset` and `resolve_for`. |
 | Every series that a view counts is of a scope under both the grant's prefix and the plan's, whatever frame the store gave. | **Proven**. `Evaluator::admit` and `Tally::add` of `metrics_live` require it of each caller, and [`standing_of` and `is_counted`](src/feed.rt) ensure it. |
 | So is every event that `event_of` lets through. | **Proven** as `granted` and `selected` of [`event_of`](src/feed.rt). That a view takes its events from nowhere else is plain to see in [`feed_events`](src/view.rt), and no theorem says it. |
 | Each group that `poll` gives is later than all before it, over history, the handoff and the live tail, whatever the clock says. | **Proven** as `grows` and `strictly` of [`QueryStream::poll`](src/stream.rt) for the time that the stream notes. That the frame has that time in it is **tested**. |

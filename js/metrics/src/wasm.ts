@@ -151,11 +151,17 @@ export class GeneratedMetricsWasm implements WasmMetricsFacade {
     });
   }
 
+  // Remove when client.ts consumes the two MoQ fields directly (sdk-moq-client-alignment).
+  private combinedPath(result: ReturnType<Sdk["query_track"]>, operation: string): string {
+    const { types, metrics_query } = this.api;
+    const pair = unwrap(this.api, types.Result_metrics_query_canonical_QueryTrack_metrics_sdk_api_SdkError.split(result), operation);
+    const { broadcast, track } = metrics_query.QueryTrack.split(pair).fields;
+    const scope = types.String.split(broadcast).slice(".metrics/".length);
+    return scope + "/.metrics/" + types.String.split(track);
+  }
+
   queryTrack(query: string): string {
-    return this.arena(() => {
-      const value = unwrap(this.api, this.api.types.Result_String_metrics_sdk_api_SdkError.split(this.api.metrics_sdk.query_track(textRegion(this.api, query))), "query_track");
-      return this.api.types.String.split(value);
-    });
+    return this.arena(() => this.combinedPath(this.api.metrics_sdk.query_track(textRegion(this.api, query)), "query_track"));
   }
 
   queryPlan(query: string): Uint8Array {
@@ -163,10 +169,7 @@ export class GeneratedMetricsWasm implements WasmMetricsFacade {
   }
 
   authorizedTrack(query: string, grant: string): string {
-    return this.arena(() => {
-      const value = unwrap(this.api, this.api.types.Result_String_metrics_sdk_api_SdkError.split(this.api.metrics_sdk.authorized_track(textRegion(this.api, query), textRegion(this.api, grant))), "authorized_track");
-      return this.api.types.String.split(value);
-    });
+    return this.arena(() => this.combinedPath(this.api.metrics_sdk.authorized_track(textRegion(this.api, query), textRegion(this.api, grant)), "authorized_track"));
   }
 
   wireRoundTrip(bytes: Uint8Array): Uint8Array {
@@ -188,11 +191,7 @@ export class GeneratedMetricsWasm implements WasmMetricsFacade {
   }
 
   presetTrack(scope: string, name: string): string {
-    return this.arena(() => {
-      const { Result_String_metrics_sdk_api_SdkError: result, String: text } = this.api.types;
-      const track = this.api.metrics_sdk.preset_track(textRegion(this.api, scope), textRegion(this.api, name));
-      return text.split(unwrap(this.api, result.split(track), "preset_track"));
-    });
+    return this.arena(() => this.combinedPath(this.api.metrics_sdk.preset_track(textRegion(this.api, scope), textRegion(this.api, name)), "preset_track"));
   }
 
   encodeBatch(input: Parameters<WasmMetricsFacade["encodeBatch"]>[0]): Uint8Array {

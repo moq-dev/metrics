@@ -3,22 +3,23 @@
 //! A track either says its whole query, or is an alias of the configuration for one that does. Both come to the same plan
 //! by the same way, and nothing is kept of who asked.
 
-ghost { from Rattle.metrics_query.specs use boundary_prefix };
+ghost { from Rattle.metrics_query.specs use boundary_prefix, broadcast_prefix };
 ghost { use Rattle.metrics_core.types as core_types };
 ghost { use Rattle.metrics_core.specs as core_specs };
 ghost { from Rattle.metrics_serve.specs use view_path };
 ghost { from std.List use ◌++◌ };
 
 use metrics_core::{ReadGrant, Scope, valid_text};
-use metrics_query::{AuthorizedPlan, QueryError};
-use metrics_query::ast::MAX_TRACK_BYTES;
+use metrics_query::{AuthorizedPlan, QueryError, QueryTrack};
+use metrics_query::ast::{MAX_SCOPE_BYTES, MAX_SCOPE_PARTS, MAX_TRACK_BYTES};
+use metrics_query::canonical::{BROADCAST_PREFIX, QUERY_PREFIX, broadcast_path};
 use metrics_query::decode::{decode_plan, decode_track};
 use metrics_query::parse::parse;
 
 pub const MAX_PRESETS: usize = 64;
 const MAX_NAME_BYTES: usize = 256;
-pub const QUERY_PATH: &str = "/.metrics/q/";
-pub const VIEW_PATH: &str = "/.metrics/view/";
+pub const CATALOG_TRACK: &str = "catalog";
+pub const VIEW_PATH: &str = "view/";
 
 #[derive(Drop)]
 struct Preset { name: String, canonical: Vec<u8> }
@@ -53,15 +54,16 @@ fn is_name(name: &str) -> bool { valid_text(name, MAX_NAME_BYTES) && !name.as_by
 
 /// The track of the preset that `add_preset` gives this name. It refuses each name that `add_preset` does, and each track
 /// that is too long for `resolve_for`, so that a name can't lead to any other track.
-pub fn preset_track(scope: &Scope, name: &str) -> Result<String, QueryError>
-    ensures { (path : _) → result ≡ Ok path → path ≡ (scope.now.text ++ view_path) ++ name.now }
+pub fn preset_track(scope: &str, name: &str) -> Result<QueryTrack, QueryError>
+    ensures { (pair : _) → result ≡ Ok pair → core_specs.ValidScope scope.now × (pair.broadcast ≡ broadcast_prefix ++ scope.now) × (pair.track ≡ view_path ++ name.now) }
+    ensures bounds { (pair : _) → result ≡ Ok pair → (length pair.broadcast ≤ 4096) × (core_specs.scope_depth scope.now < 32) × (length pair.track ≤ 1024) }
 {
     if !is_name(name) { return Err(QueryError::Invalid); }
-    if scope.as_str().len().saturating_add(VIEW_PATH.len()).saturating_add(name.len()) > MAX_TRACK_BYTES { return Err(QueryError::Limit); }
-    let mut path = own(scope.as_str())?;
-    path.try_push_str(VIEW_PATH).map_err(|_| QueryError::Allocation)?;
-    path.try_push_str(name).map_err(|_| QueryError::Allocation)?;
-    Ok(path)
+    if VIEW_PATH.len().saturating_add(name.len()) > MAX_TRACK_BYTES { return Err(QueryError::Limit); }
+    let broadcast = broadcast_path(scope)?;
+    let mut track = own(VIEW_PATH)?;
+    track.try_push_str(name).map_err(|_| QueryError::Allocation)?;
+    Ok(QueryTrack { broadcast, track })
 }
 
 pub(crate) fn same_bytes(one: &[u8], other: &[u8]) -> bool { one == other }
@@ -85,7 +87,7 @@ impl TrackRouter {
 
     /// Finds what a path asks for, by the read authority of this one subscriber. An alias is no way around that. What isn't
     /// of this scope, has no such name, or is beyond the grant or role is `Unauthorized`, so that none of them tells which it was.
-    pub fn resolve_for(&self, path: &str, access: ReadGrant) -> Result<ResolvedTrack, QueryError>
+    pub fn resolve_for(&self, broadcast: &str, track: &str, access: ReadGrant) -> Result<ResolvedTrack, QueryError>
         ensures granted { (track : _) → result ≡ Ok track → track.plan.grant ≡ access.grant }
         ensures contained {
             (track : _) (p : _) → result ≡ Ok track → access.grant ≡ core_types.scope-Grant.Prefix p →
@@ -96,13 +98,15 @@ impl TrackRouter {
             core_specs.system_scope track.plan.plan.scope.prefix.text ≡ false
         }
     {
-        if path.len() > MAX_TRACK_BYTES { return Err(QueryError::Limit); }
-        let Some(rest) = path.strip_prefix(self.scope.as_str()) else { return Err(QueryError::Unauthorized); };
+        if broadcast.len() > MAX_SCOPE_BYTES || track.len() > MAX_TRACK_BYTES { return Err(QueryError::Limit); }
+        // Match the entire validated scope, including escapes. Never search for a separator inside it.
+        if broadcast.strip_prefix(BROADCAST_PREFIX) != Some(self.scope.as_str()) { return Err(QueryError::Unauthorized); }
+        if self.scope.depth() as usize >= MAX_SCOPE_PARTS { return Err(QueryError::Limit); }
         if !access.allows(&self.scope) { return Err(QueryError::Unauthorized); }
-        let plan = if rest.starts_with(QUERY_PATH) {
-            decode_track(path, access.grant())?
+        let plan = if track.starts_with(QUERY_PREFIX) {
+            decode_track(broadcast, track, access.grant())?
         } else {
-            let Some(name) = rest.strip_prefix(VIEW_PATH) else { return Err(QueryError::Unauthorized); };
+            let Some(name) = track.strip_prefix(VIEW_PATH) else { return Err(QueryError::Unauthorized); };
             let Some(preset) = self.preset(name) else { return Err(QueryError::Unauthorized); };
             decode_plan(&preset.canonical, access.grant())?
         };

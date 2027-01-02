@@ -29,7 +29,6 @@ Decided 2027-01-02 (`Maintainer:`, `/quest-plan` MoQ alignment):
 
 ## Required
 
-- [Align query broadcast/track namespace to .metrics and decouple path limits](/quest/m3/moq-query-namespace.md) - establishes `.metrics/<scope>` + `q/`/`view/`/`catalog` naming and decoupled path limits
 - [Refactor metrics_serve to multi-frame keyframe+delta Groups and split SUBSCRIBE/FETCH](/quest/m3/moq-serve-multiframe-and-fetch.md) - supplies live `SUBSCRIBE`, stateless `FetchHandler`, and `catalog` track encoders
 - [Accept verified moq-auth JWT tokens in moq-metrics](/quest/m3/server-moq-auth.md) - provides verified `moq-auth` JWT parsing and `.metrics/<scope>` / `mounts` claim normalization shared by HTTPS and direct `Service::Moq`
 

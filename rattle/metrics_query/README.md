@@ -30,7 +30,9 @@ Predicates and group keys are sorted. Contradictory equalities and equality/ineq
 | Predicates / membership entries / group keys | 32 / 32 / 16 |
 | Input labels per series or event | 64 |
 | Ranking size / window | 1,000 / 7 days |
-| Standalone canonical bytes / entire track name | 1,024 bytes each |
+| Standalone canonical plan, including scope | 5,120 bytes |
+| MoQ broadcast `.metrics/<scope>` | 4,096 bytes and 32 segments, leaving 4,087 bytes and 31 segments for the scope |
+| MoQ track `q/<base64url>` | 1,024 bytes, including the two-byte prefix |
 
 ## AST and authorization
 
@@ -42,7 +44,9 @@ Parsing cannot determine a metric's signal kind. Live and store evaluators must 
 
 ## Canonical v3
 
-Version 2 and earlier plans are rejected. Standalone bytes start with byte tag `3`, followed by a selector tag and a length-prefixed scope prefix. Metric plans use kind tag `0`, rate tags `0..3`, aggregate tags `0..6`, and event plans use kind tag `1` with rollup tag `0` or `1`. All lengths, counts, durations and integer arguments use canonical unsigned LEB128 from `metrics_core`. Metric names are length-prefixed required text. Event kinds use a zero length for omission. Group prefixes store relative depth. Event-count rollups encode both `every` and `stale`, while raw event plans retain the default windows. The suffix of `<scope>/.metrics/q/<base64url>` omits the scope prefix, which is restored from the path during decoding.
+Version 2 and earlier plans are rejected. Standalone bytes start with byte tag `3`, followed by a selector tag and a length-prefixed scope prefix. Metric plans use kind tag `0`, rate tags `0..3`, aggregate tags `0..6`, and event plans use kind tag `1` with rollup tag `0` or `1`. All lengths, counts, durations and integer arguments use canonical unsigned LEB128. Metric names are length-prefixed required text. Event kinds use a zero length for omission. Group prefixes store relative depth. Event-count rollups encode both `every` and `stale`, while raw event plans retain the default windows.
+
+`Plan::moq_track()` returns a `QueryTrack` with separate `broadcast` and `track` strings. The unpadded base64url payload omits the length and bytes of the scope. `decode_track(broadcast, track, grant)` restores the scope from the broadcast, checks the grant and compares both fields with the canonical pair. An escaped slash stays inside its segment.
 
 Unseeded FNV-1a plan hashes are removed. Downstream view tables should key canonical bytes with their seeded hash state.
 
@@ -54,7 +58,7 @@ Unseeded FNV-1a plan hashes are removed. Downstream view tables should key canon
 | `matches_labels`, `glob`, `same_bytes`, `SignalOperatorMatrix::check`, `AuthorizedPlan::matches_scope` and getters perform no heap operations. | **Proven** on Rattle MIR by the `("", no_more)` default in [Allows.antt](specs/Allows.antt). |
 | Query operations terminate, never panic and permit only fallible allocation. | **Proven** on Rattle MIR. Explicit exceptions cover owned plan construction and authorization, parsing, codecs, their wrappers and destructors. Six derived equality methods also inherit [allocator effects from vector comparison](https://github.com/kixel-ai/rattle/issues/148). |
 | Successful authorization preserves the original plan and grant. The selector of every `AuthorizedPlan` lies under its granted prefix (if any), and so do those of `parse_authorized`, `decode_plan` and `decode_track` under the grant that they were given. A scope match lies under both the granted prefix and the selector prefix. | **Proven** by the type invariant of `AuthorizedPlan`, the postconditions of these functions and `AuthorizedPlan::matches_scope`, and shared `metrics_core` contracts. |
-| Every `Plan` has at most 32 predicates and 16 group keys, and its windows are ordered and within their limits. `Plan::new` keeps the scope, the window and the number of predicates. Canonical bytes and track names have at most 1,024 bytes, and a track name starts with its scope. | **Proven** by the type invariants of `Plan` in [ast.rt](src/ast.rt) and the postconditions in [canonical.rt](src/canonical.rt). |
+| Every `Plan` has at most 32 predicates and 16 group keys, and its windows are ordered and within their limits. `Plan::new` keeps the scope, the window and the number of predicates. Plans encode to at most 5,120 bytes. A successful MoQ pair has exactly `.metrics/<scope>` within the broadcast limits and a `q/` track of at most 1,024 bytes. | **Proven** by the type invariants of `Plan` in [ast.rt](src/ast.rt) and the postconditions in [canonical.rt](src/canonical.rt). |
 | Successful `canonical_round_trip` returns bytes identical to its input. | **Proven** by the postcondition in [canonical.rt](src/canonical.rt). |
 | Predicate semantics, normalization, authorization, exact bytes and track round trips agree across generated Rust and wasm32. | **Tested** in [Rust](../../tests/metrics_query.rs) and [Node](../../tests/metrics_query.mjs) using [shared vectors](../../tests/metrics_query_vectors.txt). |
 | Without memory, every parser, decoder and encoder gives `QueryError::Allocation` and leaks nothing. Malformed input remains `QueryError::Invalid`, while refused allocations remain `QueryError::Allocation`. | **Tested** by refusing each allocation in turn in [Rust](../../tests/metrics_query.rs). |

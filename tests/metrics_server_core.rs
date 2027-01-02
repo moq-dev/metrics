@@ -1182,6 +1182,51 @@ fn many_names(count: usize) -> String {
     names.join(",")
 }
 
+#[test]
+fn http_answers_even_when_the_moq_address_does_not_fit() {
+    let mut server = server(SETTINGS);
+    let mut check = |query: &str, broadcast: Option<String>| {
+        let answer = ask(&mut server, query, NOW, Some(NOW + SECOND));
+        assert_eq!(answer.get("start_ms").number(), NOW as f64);
+        if let Some(expected) = broadcast {
+            assert_eq!(answer.get("broadcast").str(), expected);
+            assert!(answer.get("track").str().starts_with("q/"));
+        } else {
+            let Json::Object(fields) = answer else {
+                panic!()
+            };
+            assert!(
+                fields
+                    .iter()
+                    .all(|(key, _)| key != "broadcast" && key != "track")
+            );
+        }
+    };
+    for (scope, fits) in [
+        ("x".repeat(4087), true),
+        (vec!["a"; 31].join("/"), true),
+        (vec!["a"; 32].join("/"), false),
+        (r"a\/.metrics/b".to_owned(), true),
+    ]
+    .into_iter()
+    .chain((4088..=4096).map(|n| ("x".repeat(n), false)))
+    {
+        let text = scope.replace('\\', "\\\\");
+        check(
+            &format!("metrics('{text}','hits')|sum"),
+            fits.then(|| format!(".metrics/{scope}")),
+        );
+    }
+    check(
+        &format!(
+            "events('a','{}')|where x=='{}'",
+            "b".repeat(512),
+            "c".repeat(243)
+        ),
+        None,
+    );
+}
+
 /// The range has its start and not its end, and an answer says where the same plan is live.
 #[test]
 fn a_question_has_a_range_and_a_track() {
@@ -1199,7 +1244,8 @@ fn a_question_has_a_range_and_a_track() {
     assert_eq!(got[&(NOW + 100)][""], Some(7.0));
     assert_eq!(got.len(), 2);
     let track = answer.get("track").str();
-    let name = track.strip_prefix("a/.metrics/q/").unwrap();
+    assert_eq!(answer.get("broadcast").str(), ".metrics/a");
+    let name = track.strip_prefix("q/").unwrap();
     assert!(
         name.bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))

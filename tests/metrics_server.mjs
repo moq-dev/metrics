@@ -4,6 +4,7 @@
 // a tick, so everything that an answer should have is computed here again, from nothing that the server says.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { generateKeyPairSync, sign } from "node:crypto";
 import { once } from "node:events";
 import { chmodSync, closeSync, constants, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { connect as connectPlain } from "node:net";
@@ -19,6 +20,26 @@ after(clean);
 const QUICK = ["--flush-ms", "1000", "--hot-ms", "120000", "--compact-every-ms", "700"];
 
 describe("moq-metrics", { concurrency: true }, () => {
+	test("the Ed25519 seam verifies a compact JWS but a signature alone grants nothing", async () => {
+		const verifier = fresh("verify");
+		execFileSync("metrics-image-cc", ["-std=gnu17", "-Wall", "-Wextra", "-Werror", "-pthread", "-o", verifier, "rattle/metrics_server/native_ffi/seam.c", "tests/metrics_server/ed25519.c"]);
+		const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+		const key = Buffer.from(publicKey.export({ format: "jwk" }).x, "base64url");
+		const encode = (object) => Buffer.from(JSON.stringify(object)).toString("base64url");
+		const now = Math.floor(Date.now() / 1000);
+		const header = encode({ alg: "EdDSA", kid: "test", typ: "JWT" });
+		const payload = encode({ subscribe: ["room"], jti: "id", nbf: now, exp: now + 60 });
+		const input = Buffer.from(`${header}.${payload}`);
+		const signature = sign(null, input, privateKey);
+		execFileSync(verifier, [], { input: Buffer.concat([key, signature, input]) });
+		const token = `${input}.${signature.toString("base64url")}`;
+		const server = await start("serve", fresh("data"));
+		assert.equal((await call(server, "GET", "/health", { token })).status, 401);
+		assert.equal((await ask(server, LEVELS, Date.now(), undefined, { token })).status, 401);
+		assert.ok(!server.said.includes(token));
+		await stop(server);
+	});
+
 	test("nothing starts that isn't safe", { concurrency: true }, async (t) => {
 		const good = { listen: "127.0.0.1:0", "data-dir": fresh("data"), "cert-dir": CERTS, durability: "frame-log" };
 		const args = (change) => ["serve", ...Object.entries({ ...good, ...change }).filter(([, value]) => value !== null).flatMap(([name, value]) => [`--${name}`, value])];

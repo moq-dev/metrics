@@ -83,6 +83,14 @@ A long pause confirmed by both clocks causes a flush before the server advances 
 
 **Any unconfirmed jump freezes retention until restart**, even when service resumes. Compaction stops planning and deleting blocks. The `retention_frozen` field in `/health` stays true even after the service status returns to `ok`. Check the host clock independently before restarting, and watch free space while expiration is suspended. A restart trusts the host's current time for retention. A future checkpoint keeps its ingestion watermark without moving the new process's query cutoff.
 
+## Local storage
+
+Use a filesystem that supports hard links and directory `fsync`. The operator’s `data-dir` path may contain symlinks. The server syncs each parent on that path and refuses symlinks when opening store directories below it. Each log segment open syncs its directory before the first append. Later appends reuse the descriptor until rotation or a failed write or sync. Every append waits for `fdatasync` in frame-log mode.
+
+Flush files and checkpoints replace their previous names with `renameat`. Immutable blocks use `linkat` in the same directory after syncing an exclusively created staging file. If another publisher wins, only identical bytes count as success. The server syncs existing and new parent entries, including the directory after removing a staging name, expired block or retired segment. Recovery and queries accept raw and zstd pages. The writer continues to use zstd.
+
+[Directory operations](src/sys.rt) use descriptor-relative Linux calls under [the syscall allowlists](specs/Allows.antt) and Landlock. The pinned standard library lacks [confined directory and hard-link operations](https://github.com/kixel-ai/rattle/issues/245). [Hosted syscall parity](https://github.com/kixel-ai/snek/issues/938) is tracked separately.
+
 ## Credential reload
 
 Replace `auth.json` atomically with a regular file. The server opens the file in nonblocking mode and checks the open descriptor, so a FIFO is rejected without waiting for a writer. A dedicated thread waits 500 ms between checks, independently of the store writer. On a valid change, standard error reports `read auth.json again in … us, checks … ms apart`. The first number includes reading, parsing, publishing and waking workers. The second measures the time between the starts of consecutive checks. Even a whitespace edit invalidates **all** outstanding authorizations, including those of unaffected peers.
@@ -139,6 +147,7 @@ TLS is version 1.3 only. A new certificate needs a restart.
 | No path leads out of the two directories. | **Tested** with symbolic links to files that the same user may read. |
 | Requests that come in pieces, many at once, never end, or aren't HTTP or TLS harm nobody else. | **Tested** over sockets. |
 | `SIGKILL` loses no sample that a query has shown, and none counts twice. | **Tested** with 8 kills in a row while flushes and compaction run, and once more in the soak. A loss of power isn't tested. |
+| Segment reopen, staging cleanup, immutable publication and retirement sync the directory that owns each name. Raw MB04 pages work with or without a cached block. | **Tested** on Linux with [traced syscalls, injected faults and HTTPS queries](../../tests/metrics_server/storage.mjs). Power loss and filesystem behavior below the syscall boundary are outside these checks. |
 | A start removes only files that the server itself left half written. If the log has a file of somebody else, it removes none from the log. | **Tested** with names that are nearly the same. |
 | Peers that say nothing leave descriptors for the store, and old blocks go even if no new one can be written. | **Tested** with `ulimit`, and with a directory that can't be written. |
 | A record that was cut off is dropped, and any other damage stops the start and changes no file. | **Tested** with the program. |

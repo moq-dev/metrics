@@ -14,9 +14,11 @@ import { connect } from "node:tls";
 import { CERTS, HOME, LEVELS, LOAD, answer, ask, call, clean, credentials, fresh, growth, health, identity, load, prepare, read, refuses, run, sha256, start, stop, ticks, until } from "./metrics_server/host.mjs";
 
 import { dashboard, wideHistogram } from "./metrics_server/promql.mjs";
+import { storage } from "./metrics_server/storage.mjs";
 
 before(prepare);
 after(clean);
+describe("storage", storage);
 
 const QUICK = ["--flush-ms", "1000", "--hot-ms", "120000", "--compact-every-ms", "700"];
 
@@ -534,11 +536,18 @@ describe("moq-metrics", { concurrency: true }, () => {
 		symlinkSync("real.json", join(own, "auth.json"));
 		const data = fresh("data");
 		mkdirSync(data);
+		// Within the data root, directory traversal itself refuses symlinks.
 		symlinkSync(outside, join(data, "blocks"));
 		assert.match(await refuses(1, args(data)), /can't bring back the store/);
 		rmSync(join(data, "blocks"));
-		// A link to a file beside it is fine, so it was the place and not the link.
-		await stop(await run(args(data)));
+		// The operator can select a volume via a symlink before confinement.
+		// Landlock also permits the link to real.json inside the certificate directory.
+		const selected = fresh("volume");
+		symlinkSync(data, selected);
+		await stop(await run(args(selected)));
+		assert.ok(existsSync(join(data, "log/lock")));
+		await stop(await run(args(join(selected, "child"))));
+		assert.ok(existsSync(join(data, "child/log/lock")));
 	});
 
 	test("Prometheus limits only count the caller's scopes", async () => {

@@ -24,7 +24,7 @@ const WRITE_ONLY: u32 = 1;
 const READ_WRITE: u32 = 2;
 const CREATE: u32 = 0o100;
 const EXCLUSIVE: u32 = 0o200;
-const TRUNCATE: u32 = 0o1000;
+const NO_FOLLOW: u32 = 0o40_0000;
 const APPEND: u32 = 0o2000;
 /// Only who runs the server reads its files.
 const FILE_MODE: u32 = 0o600;
@@ -48,6 +48,13 @@ impl Descriptor {
     }
 
     pub fn number(&self) -> u32 { self.number }
+
+    #[partial]
+    #[unconfined]
+    pub fn store(&self, bytes: &[u8]) -> Result<(), Errno> {
+        write_all(self.number, bytes)?;
+        check(linux::fsync(self.number)).map(|_| ())
+    }
 }
 
 impl Drop for Descriptor {
@@ -116,7 +123,10 @@ impl Directory {
         for part in path.split('/') {
             if part.is_empty() || part == "." { continue; }
             at.make_child(part)?;
-            at = at.child(part)?;
+            // The operator selects the root before confinement. It may point to
+            // a mounted volume through a symlink. Only names below it are untrusted.
+            let answer = linux::openat(at.number(), Name::new(&[part])?.bytes(), DIRECTORY | CLOSE_ON_EXEC | NO_TERMINAL, 0);
+            at = Directory { descriptor: Descriptor::of(answer)? };
         }
         Ok(at)
     }
@@ -126,7 +136,7 @@ impl Directory {
     #[partial]
     #[unconfined]
     pub fn child(&self, name: &str) -> Result<Directory, Errno> {
-        let answer = linux::openat(self.number(), Name::new(&[name])?.bytes(), DIRECTORY | CLOSE_ON_EXEC | NO_TERMINAL, 0);
+        let answer = linux::openat(self.number(), Name::new(&[name])?.bytes(), DIRECTORY | NO_FOLLOW | CLOSE_ON_EXEC | NO_TERMINAL, 0);
         Ok(Directory { descriptor: Descriptor::of(answer)? })
     }
 
@@ -135,9 +145,8 @@ impl Directory {
     #[unconfined]
     pub fn make_child(&self, name: &str) -> Result<(), Errno> {
         match check(linux::mkdirat(self.number(), Name::new(&[name])?.bytes(), DIRECTORY_MODE)) {
-            Ok(_) => self.sync(),
-            // It may be from before a crash, and not be on disk yet. Somebody else's parent can't be synced, and needn't be.
-            Err(EXISTS) => { self.sync().ok(); Ok(()) }
+            // A creator may have failed before syncing the directory entry.
+            Ok(_) | Err(EXISTS) => self.sync(),
             Err(error) => Err(error),
         }
     }
@@ -168,12 +177,34 @@ impl Directory {
         Self::contents(&file)
     }
 
+    /// Block reads run outside the writer and may block on storage.
+    #[partial]
+    #[unconfined]
+    pub fn read_block(&self, name: &str) -> Result<Vec<u8>, Errno> {
+        let file = Descriptor::of(linux::openat(self.number(), Name::new(&[name])?.bytes(), CLOSE_ON_EXEC | NO_TERMINAL | NO_FOLLOW, 0))?;
+        Self::contents(&file)
+    }
+
+    /// Recovery and publication must never wait for a FIFO writer.
+    #[partial]
+    #[unconfined]
+    pub fn read_file(&self, name: &str) -> Result<Vec<u8>, Errno> {
+        let flags = CLOSE_ON_EXEC | NO_TERMINAL | NONBLOCK | NO_FOLLOW;
+        Self::regular(Descriptor::of(linux::openat(self.number(), Name::new(&[name])?.bytes(), flags, 0))?)
+    }
+
     /// A named pipe must not hold shutdown hostage waiting for a writer. Check
     /// the open descriptor so even a concurrent rename cannot swap in a device.
     #[partial]
     #[unconfined]
     pub fn read_policy(&self, name: &str) -> Result<Vec<u8>, Errno> {
-        let file = Descriptor::of(linux::openat(self.number(), Name::new(&[name])?.bytes(), CLOSE_ON_EXEC | NO_TERMINAL | NONBLOCK, 0))?;
+        let flags = CLOSE_ON_EXEC | NO_TERMINAL | NONBLOCK;
+        Self::regular(Descriptor::of(linux::openat(self.number(), Name::new(&[name])?.bytes(), flags, 0))?)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn regular(file: Descriptor) -> Result<Vec<u8>, Errno> {
         // Linux x86-64 struct stat, st_mode at offset 24. Require S_IFREG.
         let mut status = [0; 144];
         check(linux::fstat(file.number(), &mut status))?;
@@ -204,27 +235,29 @@ impl Directory {
         Ok(bytes)
     }
 
-    /// Opens a file to add to its end, and makes it if there is none. The second one says whether it did.
+    /// A new or previously opened segment must have a durable name before its first append.
     #[partial]
     #[unconfined]
-    pub fn open_log(&self, name: &str) -> Result<(Descriptor, bool), Errno> {
-        let name = Name::new(&[name])?;
-        let flags = WRITE_ONLY | APPEND | CLOSE_ON_EXEC | NO_TERMINAL;
-        match Descriptor::of(linux::openat(self.number(), name.bytes(), flags, 0)) {
-            Err(NOT_FOUND) => {}
-            other => return Ok((other?, false)),
-        }
-        Ok((Descriptor::of(linux::openat(self.number(), name.bytes(), flags | CREATE | EXCLUSIVE, FILE_MODE))?, true))
+    pub fn open_log(&self, name: &str) -> Result<Descriptor, Errno> {
+        let flags = WRITE_ONLY | APPEND | CREATE | CLOSE_ON_EXEC | NO_TERMINAL | NO_FOLLOW | NONBLOCK;
+        let file = Descriptor::of(linux::openat(self.number(), Name::new(&[name])?.bytes(), flags, FILE_MODE))?;
+        self.sync()?;
+        Ok(file)
     }
 
-    /// Makes a file with these bytes, which are on disk after this. Its name may not be yet.
+    /// Only a successful creator owns the staging name and may clean it up.
     #[partial]
     #[unconfined]
-    pub fn write(&self, name: &str, bytes: &[u8]) -> Result<(), Errno> {
-        let flags = WRITE_ONLY | CREATE | TRUNCATE | CLOSE_ON_EXEC | NO_TERMINAL;
-        let file = Descriptor::of(linux::openat(self.number(), Name::new(&[name])?.bytes(), flags, FILE_MODE))?;
-        write_all(file.number(), bytes)?;
-        check(linux::fsync(file.number())).map(|_| ())
+    pub fn create(&self, name: &str) -> Result<Descriptor, Errno> {
+        let flags = WRITE_ONLY | CREATE | EXCLUSIVE | CLOSE_ON_EXEC | NO_TERMINAL;
+        Descriptor::of(linux::openat(self.number(), Name::new(&[name])?.bytes(), flags, FILE_MODE))
+    }
+
+    /// Publishes a second name in the same directory, never replacing an existing name.
+    #[partial]
+    #[unconfined]
+    pub fn link(&self, from: &str, to: &str) -> Result<(), Errno> {
+        check(linux::linkat(self.number(), Name::new(&[from])?.bytes(), self.number(), Name::new(&[to])?.bytes(), 0)).map(|_| ())
     }
 
     /// Puts a file in the place of another. `sync` makes it last.
@@ -239,8 +272,9 @@ impl Directory {
     #[unconfined]
     pub fn remove(&self, name: &str) -> Result<bool, Errno> {
         match check(linux::unlinkat(self.number(), Name::new(&[name])?.bytes(), 0)) {
-            Ok(_) => Ok(true),
-            Err(NOT_FOUND) => Ok(false),
+            Ok(_) => self.sync().map(|()| true),
+            // Also finish a previous unlink whose sync failed.
+            Err(NOT_FOUND) => self.sync().map(|()| false),
             Err(error) => Err(error),
         }
     }
@@ -249,7 +283,7 @@ impl Directory {
     #[partial]
     #[unconfined]
     pub fn truncate(&self, name: &str, len: u64) -> Result<(), Errno> {
-        let file = Descriptor::of(linux::openat(self.number(), Name::new(&[name])?.bytes(), WRITE_ONLY | CLOSE_ON_EXEC | NO_TERMINAL, 0))?;
+        let file = Descriptor::of(linux::openat(self.number(), Name::new(&[name])?.bytes(), WRITE_ONLY | CLOSE_ON_EXEC | NO_TERMINAL | NO_FOLLOW | NONBLOCK, 0))?;
         check(linux::ftruncate(file.number(), usize::try_from(len).map_err(|_| INVALID)?))?;
         check(linux::fsync(file.number())).map(|_| ())
     }
@@ -258,7 +292,7 @@ impl Directory {
     #[partial]
     #[unconfined]
     pub fn lock(&self, name: &str) -> Result<Descriptor, Errno> {
-        let file = Descriptor::of(linux::openat(self.number(), Name::new(&[name])?.bytes(), READ_WRITE | CREATE | CLOSE_ON_EXEC | NO_TERMINAL, FILE_MODE))?;
+        let file = Descriptor::of(linux::openat(self.number(), Name::new(&[name])?.bytes(), READ_WRITE | CREATE | CLOSE_ON_EXEC | NO_TERMINAL | NO_FOLLOW, FILE_MODE))?;
         // Alone, and without waiting.
         check(linux::flock(file.number(), 2 | 4))?;
         Ok(file)

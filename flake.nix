@@ -92,7 +92,10 @@
               pkgs.openssl
             ]
             # The server is an x86-64 program. Other hosts check its proofs without its foreign half.
-            ++ pkgs.lib.optional (system == "x86_64-linux") imageCc;
+            ++ pkgs.lib.optionals (system == "x86_64-linux") [
+              imageCc
+              pkgs.strace
+            ];
           };
         };
     };

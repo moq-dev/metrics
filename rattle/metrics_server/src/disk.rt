@@ -44,7 +44,7 @@ impl Log {
 
     #[partial]
     #[unconfined]
-    pub fn read(&self, name: &str) -> Result<Vec<u8>, Errno> { self.directory.read(name) }
+    pub fn read(&self, name: &str) -> Result<Vec<u8>, Errno> { self.directory.read_file(name) }
 
     /// Adds bytes to the end of a file, which it makes if there is none, and waits until they are on disk. After an error
     /// any part of them may be there.
@@ -54,8 +54,7 @@ impl Log {
         let is_open = match &self.open { Some((open, _)) => open.as_str() == name, None => false };
         if !is_open {
             let own = join(&[name])?;
-            let (file, is_new) = self.directory.open_log(name)?;
-            if is_new { self.directory.sync()?; }
+            let file = self.directory.open_log(name)?;
             self.open = Some((own, file));
         }
         let result = match &self.open {
@@ -84,7 +83,25 @@ impl Log {
     #[unconfined]
     pub fn replace(&self, name: &str, bytes: &[u8]) -> Result<(), Errno> {
         let staged = join(&[name, STAGING])?;
-        put(&self.directory, staged.as_str(), name, bytes)
+        let staged = staged.as_str();
+        // The log lock excludes other writers. An earlier failure may have
+        // left this fixed staging name behind if even its unlink failed.
+        let file = match self.directory.create(staged) {
+            Err(EXISTS) => {
+                self.directory.remove(staged)?;
+                self.directory.create(staged)?
+            }
+            other => other?,
+        };
+        let mut renamed = false;
+        do {
+            file.store(bytes)?;
+            self.directory.rename(staged, name)?;
+            renamed = true;
+        } finally {
+            if !renamed { self.directory.remove(staged).ok(); }
+        }
+        self.directory.sync()
     }
 
     #[partial]
@@ -96,16 +113,14 @@ impl Log {
     }
 }
 
-#[partial]
-#[unconfined]
-fn put(directory: &Directory, staged: &str, name: &str, bytes: &[u8]) -> Result<(), Errno> {
-    let mut result = directory.write(staged, bytes);
-    if result.is_ok() { result = directory.rename(staged, name); }
-    if result.is_err() {
-        directory.remove(staged).ok();
-        return result;
+/// A block has exactly two directory components below the object root.
+fn components(key: &str) -> Result<(&str, &str, &str), Errno> {
+    let (tenant, rest) = key.split_once('/').ok_or(INVALID)?;
+    let (tier, name) = rest.split_once('/').ok_or(INVALID)?;
+    if tenant.is_empty() || tenant == "." || tenant == ".." || !TIERS.contains(&tier) || name.contains('/') || !name.ends_with(".blk") {
+        return Err(INVALID);
     }
-    directory.sync()
+    Ok((tenant, tier, name))
 }
 
 /// The blocks, each a file that never changes. Its name is `<tenant>/<resolution>/<times and hash>.blk`.
@@ -170,42 +185,67 @@ impl Objects {
         Ok(())
     }
 
+    /// Resolve each component from its parent. In particular, unlink and sync must
+    /// use the same descriptor even if a directory is concurrently renamed.
     #[partial]
     #[unconfined]
-    pub fn get(&self, key: &str) -> Result<Vec<u8>, Errno> { self.root.read(key) }
+    fn location<'a>(&self, key: &'a str) -> Result<(Directory, &'a str), Errno> {
+        let (tenant, tier, name) = components(key)?;
+        Ok((self.root.child(tenant)?.child(tier)?, name))
+    }
 
-    /// Stores a block, and waits until it is on disk. If the name is taken, that has to be the very same block, or it is
-    /// `EXISTS`.
+    #[partial]
+    #[unconfined]
+    pub fn get(&self, key: &str) -> Result<Vec<u8>, Errno> {
+        let (directory, name) = self.location(key)?;
+        directory.read_block(name)
+    }
+
+    /// Stores a block, and waits until it is on disk. An existing name must have the very same bytes.
     #[partial]
     #[unconfined]
     pub fn put(&self, key: &str, block: &[u8]) -> Result<(), Errno> {
-        let (tenant, rest) = key.split_once('/').ok_or(INVALID)?;
-        let (tier, name) = rest.split_once('/').ok_or(INVALID)?;
-        let directory = match self.root.child(tenant) {
-            Err(NOT_FOUND) => { self.root.make_child(tenant)?; self.root.child(tenant)? }
-            other => other?,
-        };
-        let directory = match directory.child(tier) {
-            Err(NOT_FOUND) => { directory.make_child(tier)?; directory.child(tier)? }
-            other => other?,
-        };
-        match directory.read(name) {
-            Ok(there) => {
-                if there.as_slice() != block { return Err(EXISTS); }
-                // It may be from a try that failed right before this.
-                return directory.sync();
-            }
+        let (tenant, tier, name) = components(key)?;
+        self.root.make_child(tenant)?;
+        let parent = self.root.child(tenant)?;
+        parent.make_child(tier)?;
+        let directory = parent.child(tier)?;
+        // Replaying an already published flush needs no room for a second copy.
+        match directory.read_file(name) {
+            Ok(there) if there.as_slice() == block => return directory.sync(),
+            Ok(_) => return Err(EXISTS),
             Err(NOT_FOUND) => {}
             Err(error) => return Err(error),
         }
         let turn = number(self.staged.fetch_add(1, Ordering::Relaxed))?;
         let staged = join(&[turn.as_str(), STAGING])?;
-        put(&directory, staged.as_str(), name, block)
+        let staged = staged.as_str();
+        let file = directory.create(staged)?;
+        let mut cleanup = Ok(());
+        do {
+            file.store(block)?;
+            match directory.link(staged, name) {
+                Ok(()) => {}
+                // A concurrent publisher won. Only identical content is a success.
+                Err(EXISTS) => {
+                    if directory.read_file(name)?.as_slice() != block { return Err(EXISTS); }
+                }
+                Err(error) => return Err(error),
+            }
+        } finally {
+            // The parent sync commits both the link and the unlink. Report its
+            // error on success, but preserve an earlier write or link error.
+            cleanup = directory.remove(staged).map(|_| ());
+        }
+        cleanup
     }
 
     #[partial]
     #[unconfined]
-    pub fn delete(&self, key: &str) -> Result<bool, Errno> { self.root.remove(key) }
+    pub fn delete(&self, key: &str) -> Result<bool, Errno> {
+        let (directory, name) = self.location(key)?;
+        directory.remove(name)
+    }
 }
 
 /// The number in a name that `number` and this end make.

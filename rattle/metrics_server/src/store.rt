@@ -24,7 +24,7 @@ use metrics_store::engine::RangeReader;
 use metrics_store::RawScan;
 use metrics_server_core::question::{Asked, Question};
 use metrics_store::{BlockCache, CompactConfig, Compactor, Envelope, FlushFile, RangeFrame, StoreError, StreamId};
-use metrics_block::{BlockHash, Index};
+use metrics_block::{BlockHash, Codec, Index};
 use crate::disk::{Log, Objects, STAGING, join, number, numbered};
 use crate::fault::{Fault, disk, query, store};
 use crate::sys::{Directory, EXISTS, Kind, NOT_FOUND, clocks};
@@ -376,7 +376,7 @@ impl Store {
         Ok(block)
     }
 
-    /// Only the compressed page leaves the cache. Decompression never holds up another hit.
+    /// Only the stored page leaves the cache. Decompression never holds up another hit.
     #[partial]
     #[unconfined]
     pub fn page(&self, key: &str, page: usize, open: &mut Option<Open>) -> Result<Vec<u8>, Fault> {
@@ -385,7 +385,9 @@ impl Store {
             let mut cache = self.cache.lock();
             let cached = cached_page(&mut cache, key, page);
             cache.unlock();
-            if let Some((bytes, raw_len)) = cached? { return zstd::decompress(bytes.as_slice(), raw_len); }
+            if let Some((codec, bytes, raw_len)) = cached? {
+                return match codec { Codec::Raw => Ok(bytes), Codec::Zstd => zstd::decompress(bytes.as_slice(), raw_len) };
+            }
             let bytes = self.fetch(key)?;
             let index = open_index(bytes.as_slice())?;
             *open = Some(Open { key: join(&[key]).map_err(disk)?, bytes, index });
@@ -460,13 +462,14 @@ impl Store {
 pub struct Open { key: String, bytes: Vec<u8>, index: Index }
 
 #[total]
-fn cached_page(cache: &mut BlockCache, key: &str, page: usize) -> Result<Option<(Vec<u8>, usize)>, Fault> {
+fn cached_page(cache: &mut BlockCache, key: &str, page: usize) -> Result<Option<(Codec, Vec<u8>, usize)>, Fault> {
     if !cache.has_block(key) { return Ok(None); }
+    let codec = cache.codec(key).ok_or(Fault::Store(StoreError::Corrupt))?;
     let raw_len = cache.page(key, page).ok_or(Fault::Store(StoreError::Corrupt))?.raw_len;
     let mut bytes = Vec::new();
     let stored = cache.stored(key, page).map_err(Fault::Store)?;
     bytes.try_extend_from_copies(stored).map_err(|_| Fault::Store(StoreError::Allocation))?;
-    Ok(Some((bytes, raw_len as usize)))
+    Ok(Some((codec, bytes, raw_len as usize)))
 }
 
 /// What a reader needs before it can say which pages it reads.
@@ -852,5 +855,12 @@ pub fn open_index(block: &[u8]) -> Result<Index, Fault> { Index::open(block, blo
 pub fn raw_page(index: &Index, page: usize, block: &[u8]) -> Result<Vec<u8>, Fault> {
     let stored = index.stored(page, block).map_err(|_| Fault::Store(StoreError::Corrupt))?;
     let raw_len = index.page(page).ok_or(Fault::Store(StoreError::Corrupt))?.raw_len;
-    zstd::decompress(stored, raw_len as usize)
+    match index.codec() {
+        Codec::Raw => {
+            let mut bytes = Vec::new();
+            bytes.try_extend_from_copies(stored).map_err(|_| Fault::Store(StoreError::Allocation))?;
+            Ok(bytes)
+        }
+        Codec::Zstd => zstd::decompress(stored, raw_len as usize),
+    }
 }

@@ -13,6 +13,7 @@ use metrics_live::spec::{Combine, Measure, Spec, number};
 use metrics_query::{AuthorizedPlan, GroupKey, QueryError, QueryKind};
 use metrics_serve::feed::{kind_of, named, standing_of};
 use metrics_store::RangeFrame;
+use std::num::casts::FloatCast;
 use crate::evaluate::{MAX_CELLS, MAX_GROUPS, Row, Rows, copy_name, sort};
 use crate::question::Question;
 
@@ -34,8 +35,16 @@ fn apply(data: &Chunk, at: usize, sum: &mut ExactSum, minus: bool) -> Result<(),
     Ok(())
 }
 
+fn newest(data: &Chunk, at: usize) -> Result<Finite, QueryError> {
+    match data.kind() {
+        SeriesKind::GaugeInt => Finite::new(data.signed(at).ok_or(QueryError::Invalid)?.cast()).ok_or(QueryError::Overflow),
+        SeriesKind::GaugeFloat => data.real(at).ok_or(QueryError::Invalid),
+        _ => Err(QueryError::Invalid),
+    }
+}
+
 impl Window<'_> {
-    fn advance(&mut self, spec: &Spec, now: u64, sum: &mut ExactSum) -> Result<bool, QueryError> {
+    fn advance(&mut self, spec: &Spec, now: u64, sum: &mut ExactSum, collect: bool) -> Result<bool, QueryError> {
         let times = self.data.timestamps();
         let old = self.next;
         for at in old..times.len() {
@@ -50,6 +59,7 @@ impl Window<'_> {
         let active = self.next.checked_sub(1).and_then(|at| times.get(at)).is_some_and(|time|
             time.saturating_add(spec.stale_ms) > now && ended.map_or(true, |end| *time > *end));
         if spec.combine == Combine::Count { return Ok(active); }
+        if !collect { return Ok(active); }
         let increase = spec.measure == Measure::Increase;
         // Remove expired increases before adding new ones. End wins a tie.
         for at in self.first..self.next {
@@ -68,39 +78,73 @@ impl Window<'_> {
     }
 }
 
-fn fold(question: &Question, spec: &Spec, windows: &mut [Window<'_>], left: &mut u64) -> Result<Vec<(u64, Option<Finite>)>, QueryError> {
+fn fold(question: &Question, spec: &Spec, windows: &mut [Window<'_>], left: &mut u64, extreme: Option<bool>) -> Result<Vec<(u64, Option<Finite>)>, QueryError> {
+    if extreme.is_none() {
     let mut points = Vec::new();
-    let mut sum = ExactSum::new();
-    // An increase can outlive its series' visibility. Keep these windows
-    // separately so a silent series can return without replaying old points.
-    // A single series needs no separation: no row is emitted while silent.
-    let separate = windows.len() > 1 && spec.measure == Measure::Increase && spec.combine != Combine::Count && spec.span_ms() > spec.stale_ms;
-    let mut totals = Vec::new();
-    if separate {
-        totals.try_reserve_exact(windows.len()).map_err(|_| QueryError::Allocation)?;
-        for _ in 0..windows.len() { totals.try_push(ExactSum::new()).map_err(|_| QueryError::Allocation)?; }
+        let mut sum = ExactSum::new();
+        // An increase can outlive its series' visibility. Keep these windows
+        // separately so a silent series can return without replaying old points.
+        // A single series needs no separation: no row is emitted while silent.
+        let separate = windows.len() > 1 && spec.measure == Measure::Increase && spec.combine != Combine::Count && spec.span_ms() > spec.stale_ms;
+        let mut totals = Vec::new();
+        if separate {
+            totals.try_reserve_exact(windows.len()).map_err(|_| QueryError::Allocation)?;
+            for _ in 0..windows.len() { totals.try_push(ExactSum::new()).map_err(|_| QueryError::Allocation)?; }
+        }
+        let lag = question.lag_ms();
+        let mut step = question.first_ms;
+        for _ in 0..question.steps {
+            let now = step.saturating_sub(lag);
+            if separate || spec.measure != Measure::Increase { sum = ExactSum::new(); }
+            let mut active = 0u64;
+            if separate {
+                for (window, total) in windows.iter_mut().zip(&mut totals) {
+                    if !window.advance(spec, now, total, true)? { continue; }
+                    if !sum.add_sum(total) { return Err(QueryError::Allocation); }
+                    active = active.saturating_add(1);
+                }
+            } else {
+                for window in &mut *windows {
+                    if window.advance(spec, now, &mut sum, true)? { active = active.saturating_add(1); }
+                }
+            }
+            if active > 0 {
+                *left = left.checked_sub(1).ok_or(QueryError::Limit)?;
+                let value = if spec.combine == Combine::Count { Finite::new(number(active)) } else { spec.scaled(&sum, active) };
+                points.try_push((step, value)).map_err(|_| QueryError::Allocation)?;
+            }
+            step = step.saturating_add(question.every_ms);
+        }
+        return Ok(points)
     }
+    let mut points = Vec::new();
+    let mut totals = Vec::new();
+    totals.try_reserve_exact(windows.len()).map_err(|_| QueryError::Allocation)?;
+    for _ in 0..windows.len() { totals.try_push(ExactSum::new()).map_err(|_| QueryError::Allocation)?; }
     let lag = question.lag_ms();
     let mut step = question.first_ms;
+    let least = extreme.ok_or(QueryError::Invalid)?;
     for _ in 0..question.steps {
         let now = step.saturating_sub(lag);
-        if separate || spec.measure != Measure::Increase { sum = ExactSum::new(); }
         let mut active = 0u64;
-        if separate {
-            for (window, total) in windows.iter_mut().zip(&mut totals) {
-                if !window.advance(spec, now, total)? { continue; }
-                if !sum.add_sum(total) { return Err(QueryError::Allocation); }
-                active = active.saturating_add(1);
-            }
-        } else {
-            for window in &mut *windows {
-                if window.advance(spec, now, &mut sum)? { active = active.saturating_add(1); }
+        let mut best: Option<Finite> = None;
+        let mut best_order = 0u64;
+        for (window, total) in windows.iter_mut().zip(&mut totals) {
+            let collect = spec.measure != Measure::Newest;
+            if !window.advance(spec, now, total, collect)? { continue; }
+            active = active.saturating_add(1);
+            let value = if collect { spec.scaled(total, 1) } else { Some(newest(window.data, window.next.checked_sub(1).ok_or(QueryError::Invalid)?)?) };
+            if let Some(value) = value {
+                let order = metrics_live::spec::order_of(value);
+                if best.is_none() || (least && order < best_order) || (!least && order > best_order) {
+                    best = Some(value);
+                    best_order = order;
+                }
             }
         }
         if active > 0 {
             *left = left.checked_sub(1).ok_or(QueryError::Limit)?;
-            let value = if spec.combine == Combine::Count { Finite::new(number(active)) } else { spec.scaled(&sum, active) };
-            points.try_push((step, value)).map_err(|_| QueryError::Allocation)?;
+            points.try_push((step, best)).map_err(|_| QueryError::Allocation)?;
         }
         step = step.saturating_add(question.every_ms);
     }
@@ -123,7 +167,10 @@ pub(crate) fn numeric(question: &Question, frame: &RangeFrame) -> Result<Option<
     let plan = &question.plan;
     let QueryKind::Metrics { rate, aggregate, topk: None, .. } = plan.kind() else { return Ok(None); };
     let spec = Spec::new(*rate, aggregate, plan.window().staleness_ms);
-    if !matches!(spec.combine, Combine::Sum | Combine::Average | Combine::Count) { return Ok(None); }
+    // Delta gauges need the live member's replacement and reset admission to
+    // distinguish a real zero from a step with no comparable oldest value.
+    if spec.measure == Measure::Change && spec.has_extrema() { return Ok(None); }
+    if !matches!(spec.combine, Combine::Sum | Combine::Average | Combine::Count | Combine::Least | Combine::Most) { return Ok(None); }
     let parts = parts(plan).ok_or(QueryError::Invalid)?;
     let mut order = Vec::new();
     for (at, series) in frame.series().iter().enumerate() {
@@ -148,7 +195,11 @@ pub(crate) fn numeric(question: &Question, frame: &RangeFrame) -> Result<Option<
         let data = &frame.series().get(*at).ok_or(QueryError::Invalid)?.chunk;
         windows.try_push(Window { data, first: 0, next: 0, end: 0 }).map_err(|_| QueryError::Allocation)?;
         if order.get(index.saturating_add(1)).is_some_and(|pair| &pair.0 == name) { continue; }
-        let points = fold(question, &spec, windows.as_mut_slice(), &mut left)?;
+        let points = match spec.combine {
+            Combine::Least => fold(question, &spec, windows.as_mut_slice(), &mut left, Some(true))?,
+            Combine::Most => fold(question, &spec, windows.as_mut_slice(), &mut left, Some(false))?,
+            _ => fold(question, &spec, windows.as_mut_slice(), &mut left, None)?,
+        };
         if !points.is_empty() {
             let row = Row { name: copy_name(name)?, kind: crate::evaluate::kind_of(data.kind()), points };
             rows.try_push(row).map_err(|_| QueryError::Allocation)?;

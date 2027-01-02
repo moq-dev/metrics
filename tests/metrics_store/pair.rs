@@ -89,6 +89,9 @@ impl Senders {
 struct Hit {
     failures: u64,
     failed_reads: u64,
+    failed_lists: u64,
+    failed_files: u64,
+    failed_queries: u64,
     crashes: u64,
     /// Starts that failed.
     recoveries: u64,
@@ -109,6 +112,9 @@ impl Hit {
         let mut all = vec![
             self.failures,
             self.failed_reads,
+            self.failed_lists,
+            self.failed_files,
+            self.failed_queries,
             self.crashes,
             self.recoveries,
             self.leaps,
@@ -126,6 +132,9 @@ impl Hit {
     fn add(&mut self, other: &Self) {
         self.failures += other.failures;
         self.failed_reads += other.failed_reads;
+        self.failed_lists += other.failed_lists;
+        self.failed_files += other.failed_files;
+        self.failed_queries += other.failed_queries;
         self.crashes += other.crashes;
         self.recoveries += other.recoveries;
         self.duplicates += other.duplicates;
@@ -319,6 +328,24 @@ impl Collector {
             // Recover on either side of the previous wall time. Advance to the
             // sender's time on the usual next tick, independently on each peer.
             let back = self.next as u64 * SECOND % MINUTE;
+            if tries == 0 {
+                // Listing, checkpoint (including its absence), then flushes and log segments.
+                let reads = 2
+                    + self.world.files_ending(".flush").len()
+                    + self.world.files_ending(".log").len();
+                let at = rng.below(reads as u64);
+                let writes = self.world.state().writes.len();
+                self.world.state().reads_left = Some(at);
+                assert!(matches!(
+                    self.world.open(small(self.mode), now_ms - back),
+                    Err(DriverError::Io(error)) if error.kind() == std::io::ErrorKind::Other
+                ));
+                assert_eq!(self.world.state().writes.len(), writes);
+                assert!(self.world.state().reads_left.is_none());
+                self.hit.failed_lists += u64::from(at == 0);
+                self.hit.failed_files += u64::from(at != 0);
+                continue;
+            }
             match self.world.open(small(self.mode), now_ms - back) {
                 // A log that it couldn't remove waits for the next flush, unless that was its end.
                 Ok(driver) if !self.world.is_down() => {
@@ -358,7 +385,7 @@ impl Collector {
         }
     }
 
-    /// Without faults, as any answer is of a store that works.
+    /// Disable write faults before asking for an answer.
     fn readable(&mut self, now_ms: u64) -> Option<&mut StoreDriver> {
         if self.is_in_doubt {
             return None;
@@ -400,17 +427,34 @@ impl Collector {
         if let Some(rng) = rng {
             asks = vec![asks.swap_remove(rng.below(asks.len() as u64) as usize)];
         }
+        let world = self.world.clone();
+        let mut failed = self.hit.failed_queries;
         let Some(driver) = self.readable(now_ms) else {
             return false;
         };
         let frames: Vec<_> = asks
             .iter()
             .map(|ask| {
+                let readers = driver.engine().reader_count();
+                let leases = driver.engine().lease_count();
+                world.state().reads_left = Some(failed % 3);
+                let result = driver.query(ask.plan(), ask.range(), tiers(), now_ms);
+                if world.state().reads_left.take().is_some() {
+                    return result.unwrap();
+                }
+                assert!(matches!(
+                    result,
+                    Err(DriverError::Object(ObjectStoreError::Io(_)))
+                ));
+                assert_eq!(driver.engine().reader_count(), readers);
+                assert_eq!(driver.engine().lease_count(), leases);
+                failed += 1;
                 driver
                     .query(ask.plan(), ask.range(), tiers(), now_ms)
                     .unwrap()
             })
             .collect();
+        self.hit.failed_queries = failed;
         for (ask, frame) in asks.iter().zip(&frames) {
             let width_ms = width_of(frame.meta().resolution);
             let answer = Answer::of(frame);

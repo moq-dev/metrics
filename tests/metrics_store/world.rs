@@ -184,6 +184,18 @@ impl State {
         }
     }
 
+    fn read(&mut self) -> io::Result<()> {
+        self.up()?;
+        if let Some(left) = self.reads_left {
+            self.reads_left = left.checked_sub(1);
+            if left == 0 {
+                self.failures += 1;
+                return Err(io::Error::other("injected read"));
+            }
+        }
+        Ok(())
+    }
+
     /// Counts a write, and says what becomes of it.
     fn write(&mut self, name: &str) -> io::Result<Option<Loss>> {
         self.up()?;
@@ -272,13 +284,13 @@ impl World {
 
 impl World {
     pub fn files(&self) -> io::Result<Vec<String>> {
-        let state = self.state();
-        state.up()?;
+        let mut state = self.state();
+        state.read()?;
         Ok(state.files.keys().cloned().collect())
     }
     pub fn read(&self, name: &str) -> io::Result<Vec<u8>> {
-        let state = self.state();
-        state.up()?;
+        let mut state = self.state();
+        state.read()?;
         state
             .files
             .get(name)
@@ -344,14 +356,7 @@ impl World {
         range: Option<ByteRange>,
     ) -> Result<RangeResponse, ObjectStoreError> {
         let mut state = self.state();
-        state.up().map_err(ObjectStoreError::Io)?;
-        if let Some(left) = state.reads_left {
-            state.reads_left = left.checked_sub(1);
-            if left == 0 {
-                state.failures += 1;
-                return Err(ObjectStoreError::Io(io::Error::other("injected read")));
-            }
-        }
+        state.read().map_err(ObjectStoreError::Io)?;
         let object = state.objects.get(key).ok_or(ObjectStoreError::NotFound)?;
         let total_len = object.len() as u64;
         let (offset, len) = range

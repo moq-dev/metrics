@@ -2,6 +2,514 @@
 //! Compare the contents of the published blocks with the input, independently of the ring.
 use super::*;
 
+#[test]
+fn an_ended_counter_can_restart_and_end_again_after_reopen() {
+    let at = LONG_AGO;
+    let world = World::default();
+    for (id, frame, now) in [
+        (
+            1,
+            Frame::new(1, 1).total(at + 20, "a", "requests", 10, None),
+            at + 25,
+        ),
+        (
+            2,
+            Frame::new(1, 2)
+                .total(at + 30, "a", "requests", 12, None)
+                .total(at + 40, "a", "requests", 20, None),
+            at + 45,
+        ),
+    ] {
+        let mut driver = world.open(small(LOGGED), now).unwrap();
+        let frame = frame.sample(
+            now,
+            "a",
+            "requests",
+            &[],
+            wire::SeriesKind::CumulativeCounterInt,
+            None,
+            wire::SampleValue::EndOfSeries,
+        );
+        commit(&mut driver, now, &system(1), &frame.encode());
+        assert_eq!(driver.engine().logged(), id);
+    }
+    let mut driver = world.open(small(LOGGED), NOW).unwrap();
+    let both = Frame::new(1, 3)
+        .total(at + 10, "a", "requests", 7, Some(at))
+        .total(at + 50, "a", "requests", 25, Some(at + 27));
+    commit(&mut driver, NOW, &system(1), &both.encode());
+    driver.flush(NOW).unwrap();
+    assert_eq!(world.stored().total("requests"), 10 + 8 + 5);
+}
+
+#[test]
+fn an_end_cannot_silently_cover_late_totals() {
+    let at = LONG_AGO;
+    for restart_first in [false, true] {
+        let mut engine = Engine::new(small(LOGGED), 1, 2, NOW).unwrap();
+        let mut input = Envelope::new(&system(1)).unwrap();
+        let mut frames = [
+            Frame::new(1, 1).total(at + 20, "a", "requests", 10, None),
+            end(
+                2,
+                at + 50,
+                "requests",
+                wire::SeriesKind::CumulativeCounterInt,
+            ),
+            Frame::new(1, 3)
+                .total(at + 30, "a", "requests", 12, None)
+                .total(at + 40, "a", "requests", 20, None),
+            Frame::new(1, 4).total(at + 60, "a", "requests", 25, None),
+        ];
+        if restart_first {
+            frames.swap(2, 3);
+        }
+        for frame in frames {
+            input.push_frame(&frame.encode()).unwrap();
+        }
+        engine.prepare(NOW, &input).unwrap();
+        let summary = engine.commit_append().unwrap();
+        // Two baselines and one end were stored. The intervening totals arrived late.
+        assert_eq!((summary.stored, summary.dropped_late), (3, 2));
+        let stored = Stored::read(&append::blocks(&mut engine));
+        assert_eq!(stored.total("requests"), 0);
+        assert!(
+            stored
+                .quality
+                .iter()
+                .any(|(_, scope, q)| scope == "a" && q & 8 != 0)
+        );
+    }
+}
+
+#[test]
+fn explicit_start_uses_the_end_time_in_live_and_historical_frames() {
+    let at = LONG_AGO;
+    for live in [true, false] {
+        for split in [true, false] {
+            for (start, expected) in [(24, 2), (25, 2), (26, 12)] {
+                let world = World::default();
+                let now = if live { at + 30 } else { NOW };
+                let mut driver = world.open(small(LOGGED), now).unwrap();
+                let mut frame = Frame::new(1, 1)
+                    .total(at + 20, "a", "requests", 10, None)
+                    .sample(
+                        at + 25,
+                        "a",
+                        "requests",
+                        &[],
+                        wire::SeriesKind::CumulativeCounterInt,
+                        None,
+                        wire::SampleValue::EndOfSeries,
+                    );
+                if split {
+                    commit(&mut driver, now, &system(1), &frame.encode());
+                    frame = Frame::new(1, 2);
+                }
+                frame = frame.total(at + 30, "a", "requests", 12, Some(at + start));
+                commit(&mut driver, now, &system(1), &frame.encode());
+                driver.flush(now).unwrap();
+                assert_eq!(
+                    world.stored().total("requests"),
+                    expected,
+                    "live={live} split={split} start={start}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_interior_end_in_its_own_frame_stops_start_inference() {
+    let at = LONG_AGO;
+    for kind in [
+        wire::SeriesKind::CumulativeCounterInt,
+        wire::SeriesKind::UntypedEndOfSeries,
+    ] {
+        for live in [false, true] {
+            for reopen in [false, true] {
+                let world = World::default();
+                let mut d = world.open(small(LOGGED), NOW).unwrap();
+                let initial = Frame::new(1, 1)
+                    .total(at + 20, "a", "requests", 10, None)
+                    .total(at + 40, "a", "requests", 12, None);
+                commit(&mut d, NOW, &system(1), &initial.encode());
+                commit(
+                    &mut d,
+                    NOW,
+                    &system(1),
+                    &end(2, at + 25, "requests", kind).encode(),
+                );
+                if reopen {
+                    drop(d);
+                    d = world.open(small(LOGGED), NOW).unwrap();
+                }
+                let backfill = Frame::new(1, 3).total(at + 10, "a", "requests", 7, Some(at));
+                let next = Frame::new(1, 4).total(
+                    if live { NOW } else { at + 50 },
+                    "a",
+                    "requests",
+                    15,
+                    Some(at + 27),
+                );
+                commit(&mut d, NOW, &system(1), &backfill.encode());
+                commit(&mut d, NOW, &system(1), &next.encode());
+                d.flush(NOW).unwrap();
+                // Already published 2, then 7 + 3 up to the first anchor.
+                // Only 15 - 12 can be added beyond the second anchor.
+                assert_eq!(
+                    world.stored().total("requests"),
+                    2 + 10 + 3,
+                    "live={live} reopen={reopen}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_repeated_end_keeps_the_first_boundary_until_a_restart() {
+    let at = LONG_AGO;
+    for live in [true, false] {
+        for split in [false, true] {
+            for separate_end in [false, true] {
+                let world = World::default();
+                let now = if live { at + 30 } else { NOW };
+                let mut d = world.open(small(LOGGED), now).unwrap();
+                let kind = wire::SeriesKind::CumulativeCounterInt;
+                let mut frame = Frame::new(1, 1)
+                    .total(at + 20, "a", "requests", 10, None)
+                    .sample(
+                        at + 25,
+                        "a",
+                        "requests",
+                        &[],
+                        kind,
+                        None,
+                        wire::SampleValue::EndOfSeries,
+                    );
+                if separate_end {
+                    commit(&mut d, now, &system(1), &frame.encode());
+                    frame = Frame::new(1, 2);
+                }
+                frame = frame.sample(
+                    at + 27,
+                    "a",
+                    "requests",
+                    &[],
+                    kind,
+                    None,
+                    wire::SampleValue::EndOfSeries,
+                );
+                if split {
+                    commit(&mut d, now, &system(1), &frame.encode());
+                    if !live {
+                        drop(d);
+                        d = world.open(small(LOGGED), now).unwrap();
+                    }
+                    frame = Frame::new(1, 3);
+                }
+                let frame = frame.total(at + 30, "a", "requests", 12, Some(at + 26));
+                commit(&mut d, now, &system(1), &frame.encode());
+                d.flush(now).unwrap();
+                let stored = world.stored();
+                assert_eq!(
+                    stored.total("requests"),
+                    12,
+                    "live={live} split={split} separate_end={separate_end}"
+                );
+                assert_eq!(
+                    stored
+                        .of("requests")
+                        .flat_map(|c| &c.ends)
+                        .copied()
+                        .collect::<Vec<_>>(),
+                    [at + 25],
+                    "live={live} split={split} separate_end={separate_end}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn only_an_accepted_snapshot_can_reopen_a_counter_between_ends() {
+    let at = LONG_AGO;
+    for kind in [
+        wire::SeriesKind::CumulativeCounterInt,
+        wire::SeriesKind::UntypedEndOfSeries,
+    ] {
+        let close = |frame: Frame, ts| {
+            frame.sample(
+                ts,
+                "a",
+                "r",
+                &[],
+                kind,
+                None,
+                wire::SampleValue::EndOfSeries,
+            )
+        };
+        for split in [false, true] {
+            // A stale lifetime between the markers must not make the second end effective.
+            for intervening in [None, Some(at + 9), Some(at + 26)] {
+                let world = World::default();
+                let mut d = world.open(small(LOGGED), NOW).unwrap();
+                let old = intervening.map(|_| at + 10);
+                let mut frame = close(Frame::new(1, 1).total(at + 20, "a", "r", 10, old), at + 25);
+                if split {
+                    commit(&mut d, NOW, &system(1), &frame.encode());
+                    drop(d);
+                    d = world.open(small(LOGGED), NOW).unwrap();
+                    frame = Frame::new(1, 2);
+                }
+                if intervening.is_some() {
+                    frame = frame.total(at + 30, "a", "r", 12, intervening);
+                }
+                commit(&mut d, NOW, &system(1), &close(frame, at + 35).encode());
+                drop(d);
+                let mut d = world.open(small(LOGGED), NOW).unwrap();
+                let mut expected = vec![at + 25];
+                if intervening == Some(at + 26) {
+                    expected.push(at + 35);
+                } else {
+                    let backfill = Frame::new(1, 3).total(at + 30, "a", "r", 12, Some(at + 26));
+                    commit(&mut d, NOW, &system(1), &backfill.encode());
+                }
+                d.flush(NOW).unwrap();
+                let stored = world.stored();
+                let mut ends: Vec<_> = stored.of("r").flat_map(|c| c.ends.clone()).collect();
+                ends.sort_unstable();
+                assert_eq!(ends, expected, "split={split} intervening={intervening:?}");
+                assert_eq!(stored.total("r"), if old.is_some() { 22 } else { 12 });
+            }
+        }
+    }
+}
+
+#[test]
+fn a_trailing_historical_end_survives_the_next_import() {
+    let at = LONG_AGO;
+    for kind in [
+        wire::SeriesKind::CumulativeCounterInt,
+        wire::SeriesKind::UntypedEndOfSeries,
+    ] {
+        for (alone, end_ms, reopen) in [
+            (false, at + 25, false),
+            (false, at + 25, true),
+            (true, at + 25, true),
+            (true, at + 20, false),
+        ] {
+            let world = World::default();
+            let mut driver = world.open(small(LOGGED), NOW).unwrap();
+            let first = Frame::new(1, 1).total(at + 20, "a", "requests", 10, None);
+            if alone {
+                commit(&mut driver, NOW, &system(1), &first.encode());
+                if reopen {
+                    drop(driver);
+                    driver = world.open(small(LOGGED), NOW).unwrap();
+                }
+                commit(
+                    &mut driver,
+                    NOW,
+                    &system(1),
+                    &end(2, end_ms, "requests", kind).encode(),
+                );
+            } else {
+                let first = first.sample(
+                    end_ms,
+                    "a",
+                    "requests",
+                    &[],
+                    kind,
+                    None,
+                    wire::SampleValue::EndOfSeries,
+                );
+                commit(&mut driver, NOW, &system(1), &first.encode());
+            }
+            if reopen {
+                driver.flush(NOW).unwrap();
+                drop(driver);
+                driver = world.open(small(LOGGED), NOW).unwrap();
+            }
+            let later = Frame::new(1, 3)
+                .total(at + 30, "a", "requests", 12, None)
+                .total(at + 40, "a", "requests", 20, None);
+            commit(&mut driver, NOW, &system(1), &later.encode());
+            let both = Frame::new(1, 4)
+                .total(at + 10, "a", "requests", 7, Some(at))
+                .total(at + 50, "a", "requests", 25, Some(at + 27));
+            commit(&mut driver, NOW, &system(1), &both.encode());
+            driver.flush(NOW).unwrap();
+            assert_eq!(
+                world.stored().total("requests"),
+                10 + 8 + 5,
+                "alone={alone} reopen={reopen} end={end_ms}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_backfill_cannot_bridge_an_end_and_restart_in_one_frame() {
+    let at = LONG_AGO;
+    for live in [true, false] {
+        for kind in [
+            wire::SeriesKind::CumulativeCounterInt,
+            wire::SeriesKind::UntypedEndOfSeries,
+        ] {
+            let world = World::default();
+            let now = if live { at + 40 } else { NOW };
+            let mut driver = world.open(small(LOGGED), now).unwrap();
+            let baseline = Frame::new(1, 1)
+                .total(at + 20, "a", "requests", 10, None)
+                .sample(
+                    at + 25,
+                    "a",
+                    "requests",
+                    &[],
+                    kind,
+                    None,
+                    wire::SampleValue::EndOfSeries,
+                )
+                .total(at + 30, "a", "requests", 12, None)
+                .total(at + 40, "a", "requests", 20, None);
+            commit(&mut driver, now, &system(1), &baseline.encode());
+            drop(driver);
+            let mut driver = world.open(small(LOGGED), NOW).unwrap();
+            let both = Frame::new(1, 2)
+                .total(at + 10, "a", "requests", 7, Some(at))
+                .total(at + 50, "a", "requests", 25, Some(at + 27));
+            commit(&mut driver, NOW, &system(1), &both.encode());
+            driver.flush(NOW).unwrap();
+            // 10 in the first lifetime, then 8 + 5 since the baseline of 12.
+            assert_eq!(world.stored().total("requests"), 10 + 8 + 5, "live={live}");
+        }
+    }
+}
+
+#[test]
+fn an_unchanged_end_still_allows_learning_the_start() {
+    let world = World::default();
+    let mut driver = world.open(small(LOGGED), NOW).unwrap();
+    for frame in [
+        Frame::new(1, 1).total(NOW, "a", "requests", 10, None),
+        end(2, NOW, "requests", wire::SeriesKind::CumulativeCounterInt),
+        Frame::new(1, 3).total(LONG_AGO, "a", "requests", 7, Some(LONG_AGO)),
+        Frame::new(1, 4).total(NOW + 1, "a", "requests", 4, Some(LONG_AGO)),
+    ] {
+        commit(&mut driver, NOW, &system(1), &frame.encode());
+    }
+    driver.flush(NOW).unwrap();
+    assert_eq!(world.stored().total("requests"), 10);
+}
+
+// The two endpoints (10 and 12) hide a reset to 3. Backfilling the
+// first lifetime must not also give its start to the second lifetime.
+#[test]
+fn a_backfill_cannot_bridge_a_hidden_reset() {
+    let at = LONG_AGO;
+    for (live, restart, flush) in [
+        (true, true, true),
+        (false, false, false),
+        (false, true, false),
+        (false, true, true),
+    ] {
+        let world = World::default();
+        let now = if live { at + 40 } else { NOW };
+        let mut driver = world.open(small(LOGGED), now).unwrap();
+        let baseline = Frame::new(1, 1)
+            .total(at + 20, "a", "requests", 10, None)
+            .total(at + 30, "a", "requests", 3, None)
+            .total(at + 40, "a", "requests", 12, None);
+        commit(&mut driver, now, &system(1), &baseline.encode());
+        if flush {
+            driver.flush(now).unwrap();
+        }
+        if restart {
+            drop(driver);
+            driver = world.open(small(LOGGED), NOW).unwrap();
+        }
+        let both = Frame::new(1, 2)
+            .total(at + 10, "a", "requests", 7, Some(at))
+            .total(at + 50, "a", "requests", 15, Some(at + 25));
+        commit(&mut driver, NOW, &system(1), &both.encode());
+        driver.flush(NOW).unwrap();
+        let stored = world.stored();
+        assert_eq!(stored.total("requests"), 10 + 15, "restart={restart}");
+        assert_eq!(stored.of("requests").map(|c| c.resets).sum::<u64>(), 1);
+    }
+}
+
+#[test]
+fn a_backfill_keeps_the_inferred_start_for_the_next_import() {
+    let at = LONG_AGO;
+    for (restart, later_ms) in [(false, NOW), (false, at + 30), (true, at + 30), (true, NOW)] {
+        let world = World::default();
+        let mut driver = world.open(small(LOGGED), NOW).unwrap();
+        let baseline = Frame::new(1, 1)
+            .total(at + 20, "a", "requests", 10, None)
+            .total(at + 21, "a", "requests", 12, None);
+        let earlier = Frame::new(1, 2).total(at + 10, "a", "requests", 7, Some(at));
+        for frame in [baseline, earlier] {
+            commit(&mut driver, NOW, &system(1), &frame.encode());
+        }
+        if restart {
+            drop(driver);
+            driver = world.open(small(LOGGED), NOW).unwrap();
+        }
+        // A drop under the same start contributes zero.
+        let later = Frame::new(1, 3).total(later_ms, "a", "requests", 4, Some(at));
+        commit(&mut driver, NOW, &system(1), &later.encode());
+        driver.flush(NOW).unwrap();
+        assert_eq!(
+            world.stored().total("requests"),
+            12,
+            "restart={restart} later={later_ms}"
+        );
+    }
+}
+
+#[test]
+fn a_backfill_cannot_seed_zero_over_the_live_total() {
+    for flush in [false, true] {
+        let world = World::default();
+        let mut config = small(LOGGED);
+        config.max_coverage_bytes = 512; // one counter
+        let mut driver = world.open(config, NOW).unwrap();
+        for frame in [
+            Frame::new(1, 1).total(NOW, "a", "requests", 10, Some(NOW)),
+            Frame::new(1, 2).total(LONG_AGO, "a", "requests", 7, Some(LONG_AGO)),
+            Frame::new(1, 3).total(NOW + 1, "a", "other", 1, Some(NOW)),
+        ] {
+            commit(&mut driver, NOW, &system(1), &frame.encode());
+        }
+        assert_eq!(driver.engine().stream_count(), 1);
+        if flush {
+            driver.flush(NOW).unwrap();
+        }
+        drop(driver);
+        let mut driver = world.open(config, NOW).unwrap();
+        let stored = world.stored();
+        assert_eq!(stored.total("requests"), 7 + 10);
+        let names = world.files_ending(".flush");
+        assert_eq!(names.len(), 1);
+        let file = FlushFile::decode(&world.state().files[&names[0]]).unwrap();
+        assert_eq!(file.block_count(), 2);
+        assert!(!stored.cursors[file.key(0).unwrap()].is_empty());
+        assert!(!stored.imports[file.key(1).unwrap()].is_empty());
+        let backfill = stored
+            .of("requests")
+            .find(|chunk| chunk.key == file.key(1).unwrap())
+            .unwrap();
+        assert_eq!(backfill.latest, None);
+        let later = Frame::new(1, 4).total(NOW + 2, "a", "requests", 15, Some(NOW));
+        commit(&mut driver, NOW, &system(1), &later.encode());
+        driver.flush(NOW).unwrap();
+        assert_eq!(world.stored().total("requests"), 7 + 15, "flush={flush}");
+    }
+}
+
 pub(super) fn bounded(spare: u64) -> StoreConfig {
     let mut config = small(LOGGED);
     config.max_ring_bytes = Engine::new(config, 1, 2, NOW).unwrap().ring_bytes() + spare;
@@ -722,6 +1230,44 @@ fn growth_after_a_flush_cannot_displace_kept_events_on_reopen() {
     assert!(whole > 0 && split > 0);
 }
 
+// d257c67b accepted [129, 1] in a fresh run. The first frame contains
+// 10, 3, 12 without starts, the second a delta of 1 recorded as skipped.
+// There is no reset flag in v3. A backfill must not assume continuity.
+#[test]
+fn a_resolved_stale_frame_remains_skipped() {
+    let record = vec![
+        94, 1, 0, 0, 161, 254, 255, 255, 1, 0, 0, 0, 0, 0, 0, 0, 0, 104, 229, 207, 139, 1, 0, 0, 0,
+        0, 0, 0, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 104, 229, 207, 139, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 129, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 1, 0, 0, 0, 0, 2, 0, 0, 0, 1, 3, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1,
+        97, 148, 121, 174, 207, 139, 1, 0, 0, 168, 121, 174, 207, 139, 1, 0, 0, 1, 0, 0, 0, 156, 9,
+        131, 60, 30, 8, 34, 5, 98, 161, 65, 178, 178, 254, 98, 53, 185, 25, 3, 181, 19, 140, 187,
+        67, 189, 53, 94, 30, 190, 215, 106, 162, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 150, 85, 101,
+        255, 105, 241, 34, 68, 152, 187, 205, 75, 143, 31, 165, 5, 147, 211, 33, 86, 223, 26, 122,
+        119, 197, 10, 179, 239, 174, 138, 5, 121, 2, 0, 1, 97, 8, 114, 101, 113, 117, 101, 115,
+        116, 115, 0, 1, 0, 12, 0, 168, 243, 185, 253, 188, 49, 3, 0, 0, 0, 1, 236, 220, 219, 1, 2,
+        0, 1, 226, 220, 219, 1, 6, 3, 1, 216, 220, 219, 1, 2, 9, 95, 0, 0, 0, 150, 85, 101, 255,
+        105, 241, 34, 68, 152, 187, 205, 75, 143, 31, 165, 5, 147, 211, 33, 86, 223, 26, 122, 119,
+        197, 10, 179, 239, 174, 138, 5, 121, 1, 0, 10, 0, 148, 243, 185, 253, 188, 49, 0, 12, 0,
+        168, 243, 185, 253, 188, 49, 0, 150, 85, 101, 255, 105, 241, 34, 68, 152, 187, 205, 75,
+        143, 31, 165, 5, 147, 211, 33, 86, 223, 26, 122, 119, 197, 10, 179, 239, 174, 138, 5, 121,
+        0, 0, 12, 0, 168, 243, 185, 253, 188, 49, 0, 60, 57, 58, 63,
+    ];
+    let world = World::default();
+    world.state().files.insert(FIRST.into(), record);
+    let mut driver = world.open(small(LOGGED), NOW).unwrap();
+    assert_eq!(world.stored().total("hits"), 0);
+    assert_eq!(driver.engine().knows_batch(1, 1, 129), Known::Duplicate);
+    assert_eq!(driver.engine().knows_batch(1, 1, 1), Known::Stale);
+    let at = LONG_AGO;
+    let both = Frame::new(1, 130)
+        .total(at + 10, "a", "requests", 7, Some(at))
+        .total(at + 50, "a", "requests", 15, Some(at + 25));
+    commit(&mut driver, NOW, &system(1), &both.encode());
+    driver.flush(NOW).unwrap();
+    assert_eq!(world.stored().total("requests"), 10 + 15);
+}
+
 const FIRST: &str = "00000000000000000001.log";
 
 fn v1() -> Vec<u8> {
@@ -740,16 +1286,15 @@ fn v1() -> Vec<u8> {
 
 #[test]
 fn older_records_need_the_old_writer_only_when_uncovered() {
-    // A v3 envelope with no refusals has the same body as v2.
-    let mut engine = Engine::new(small(LOGGED), 1, 2, NOW).unwrap();
-    let mut env = Envelope::new(&system(1)).unwrap();
-    env.push_frame(&Frame::new(1, 1).delta(NOW, "a", "hits", 1).encode())
-        .unwrap();
-    let record = engine.prepare(NOW, &env).unwrap();
-    let mut payload = record[8..record.len() - 4].to_vec();
-    assert_eq!(payload[20], 3);
-    payload[20] = 2;
-    for bytes in [v1(), reframe(&payload)] {
+    // The v2 writer on cff53048 also skipped batch 1 after 129.
+    let v2 = vec![
+        122, 0, 0, 0, 133, 255, 255, 255, 1, 0, 0, 0, 0, 0, 0, 0, 0, 104, 229, 207, 139, 1, 0, 0,
+        0, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 104, 229, 207, 139, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 129, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 1, 0, 0, 0, 0, 2, 0, 0, 0, 1, 1, 0, 0, 0, 8, 0, 0, 0, 1, 97, 4, 104, 105, 116,
+        115, 0, 0, 1, 232, 7, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 143, 112, 15,
+    ];
+    for bytes in [v1(), v2] {
         check_upgrade(bytes);
     }
 }
@@ -800,19 +1345,21 @@ fn checkpoint_versions_read_the_same_runs_and_restore_written() {
     d.flush(NOW).unwrap();
     let bytes = world.state().files["checkpoint"].clone();
     let mut payload = bytes[8..bytes.len() - 4].to_vec();
-    assert_eq!(payload[0], 3);
+    assert_eq!(payload[0], 4);
     assert_eq!(&payload[25..33], &(NOW + 1).to_le_bytes());
     payload[25..33].fill(0xff);
-    for version in [3, 2, 1] {
+    for version in [4, 3, 2, 1] {
+        payload[0] = version;
+        if version == 3 {
+            assert_eq!(payload.pop(), Some(0)); // v3 lacks reset history
+        }
         if version == 2 {
-            payload[0] = 2;
             // Header, native table with one single-run sender, then no HTTP owners.
             let owners = 33 + 20 + 57;
             assert_eq!(&payload[owners..owners + 4], &[0; 4]);
             payload.drain(owners..owners + 4);
         }
         if version == 1 {
-            payload[0] = 1;
             payload.drain(25..33);
             assert_eq!(payload.pop(), Some(0)); // v1 has no ended flag
         }
@@ -824,7 +1371,7 @@ fn checkpoint_versions_read_the_same_runs_and_restore_written() {
         assert_eq!(engine.stream_count(), 1);
         if version >= 2 {
             assert_eq!(engine.compact_before(), Err(StoreError::Limit));
-            // Before numbered blocks, both versions reserved a zero word.
+            // Before numbered blocks, v2 and v3 reserved a zero word.
             // A restart with an earlier clock still advances past the seal.
             let mut legacy = payload.clone();
             legacy[25..33].fill(0);
@@ -923,9 +1470,10 @@ pub(super) fn read_checked(
 }
 
 #[test]
-fn v3_interior_truncation_and_mutation_after_repairing_the_crc() {
+fn resolved_log_interior_truncation_and_mutation_after_repairing_the_crc() {
     let bytes = mixed_log();
     let payload = &bytes[8..bytes.len() - 4];
+    assert_eq!(payload[20], 5);
     let read = |data: &[u8]| read_checked(small(LOGGED), NOW, data);
     for at in 0..payload.len() {
         assert!(read(&payload[..at]).is_err(), "{at}");

@@ -481,6 +481,106 @@ fn every_answer_is_that_of_a_plain_list() {
     });
 }
 
+/// The range evaluator adds settled increases. A reset keeps the earlier
+/// increases in the window, whereas an end removes the previous lifetime.
+#[test]
+fn range_columns_preserve_backfilled_counter_lifetimes() {
+    let at = NOW - 3600 * SECOND;
+    for ended in [false, true] {
+        let mut server = server(SETTINGS);
+        let total = |frame: &mut Frame, tick: u64, value, start| {
+            frame.put(
+                at + tick * SECOND,
+                "a",
+                "hits",
+                "",
+                wire::SeriesKind::CumulativeCounterInt,
+                start,
+                wire::SampleValue::Counter(wire::CounterValue::Integer(value)),
+            );
+        };
+        let mut first = Frame::new(1);
+        total(&mut first, 2, 10, None);
+        if ended {
+            first.put(
+                at + 2500,
+                "a",
+                "hits",
+                "",
+                wire::SeriesKind::CumulativeCounterInt,
+                None,
+                wire::SampleValue::EndOfSeries,
+            );
+        }
+        total(&mut first, 3, if ended { 12 } else { 3 }, None);
+        total(&mut first, 4, if ended { 20 } else { 12 }, None);
+        server.push(7, "", &first.encode()).unwrap();
+        server.flush().unwrap();
+        let mut both = Frame::new(2);
+        total(&mut both, 1, 7, Some(at));
+        total(&mut both, 5, if ended { 25 } else { 15 }, Some(at + 2700));
+        server.push(7, "", &both.encode()).unwrap();
+        server.flush().unwrap();
+        let query = "metrics('a', 'hits') | increase(10s) | sum | every 1s | stale 10s";
+        // ask also compares every byte with full live keyframes.
+        let got = rows(&ask(&mut server, query, at + SECOND, Some(at + 6 * SECOND)));
+        let sums = if ended {
+            [7, 10, 0, 8, 13]
+        } else {
+            [7, 10, 13, 22, 25]
+        };
+        for (i, sum) in sums.into_iter().enumerate() {
+            let ts = at + (i as u64 + 1) * SECOND;
+            assert_eq!(got[&ts][""], Some(f64::from(sum)), "ended={ended} ts={ts}");
+        }
+    }
+}
+
+#[test]
+fn a_repeated_end_cannot_hide_a_later_backfill() {
+    let at = NOW - 3600 * SECOND;
+    let mut server = server(SETTINGS);
+    let kind = wire::SeriesKind::CumulativeCounterInt;
+    let count = |n| wire::SampleValue::Counter(wire::CounterValue::Integer(n));
+    let mut first = Frame::new(1);
+    first.put(at + 20 * SECOND, "a", "hits", "", kind, None, count(10));
+    for tick in [25, 35] {
+        first.put(
+            at + tick * SECOND,
+            "a",
+            "hits",
+            "",
+            kind,
+            None,
+            wire::SampleValue::EndOfSeries,
+        );
+    }
+    server.push(7, "", &first.encode()).unwrap();
+    server.flush().unwrap();
+    let mut backfill = Frame::new(2);
+    backfill.put(
+        at + 30 * SECOND,
+        "a",
+        "hits",
+        "",
+        kind,
+        Some(at + 26 * SECOND),
+        count(12),
+    );
+    server.push(7, "", &backfill.encode()).unwrap();
+    server.flush().unwrap();
+    let query = "metrics('a', 'hits') | increase(10s) | sum | every 1s | stale 10s";
+    let got = rows(&ask(
+        &mut server,
+        query,
+        at + 30 * SECOND,
+        Some(at + 37 * SECOND),
+    ));
+    for tick in 30..=36 {
+        assert_eq!(got[&(at + tick * SECOND)][""], Some(12.0), "tick={tick}");
+    }
+}
+
 /// Compare every byte with live keyframes, including gaps after an end,
 /// ties in the ranking, and a histogram spanning the block/ring boundary.
 #[test]
@@ -528,6 +628,10 @@ fn range_columns_agree_with_live_membership_and_buckets() {
         }
         for (metric, fold) in [
             ("hits", "sum"),
+            ("hits", "min"),
+            ("hits", "max"),
+            ("hits", "min by (region)"),
+            ("hits", "max by (region)"),
             ("hits", "sum by (region) | topk(2, value)"),
             ("delay", "histogram_quantile(0.95) by (region)"),
         ] {
@@ -537,6 +641,53 @@ fn range_columns_agree_with_live_membership_and_buckets() {
             ask(&mut server, &query, start, Some(NOW + 18 * SECOND));
         }
     });
+}
+
+/// Extrema remain byte-for-byte equal to the full replay across stale gaps and
+/// returning series, with equal and signed-zero inputs included in the trace.
+#[test]
+fn range_extrema_match_reference_after_returning_series() {
+    let mut server = server(SETTINGS);
+    for tick in 0..5 {
+        let ts = NOW + tick * SECOND;
+        assert_eq!(server.observe(ts, tick * SECOND), Gate::Open);
+        let mut frame = Frame::new(tick + 1);
+        let values = match tick {
+            0 => [("eu", -0.0), ("us", 0.0), ("", 0.0)],
+            1 => [("eu", -3.0), ("", 0.0), ("", 0.0)],
+            3 => [("us", -3.0), ("", 0.0), ("", 0.0)],
+            4 => [("eu", 2.0), ("", 0.0), ("", 0.0)],
+            _ => [("", 0.0), ("", 0.0), ("", 0.0)],
+        };
+        for (region, value) in values {
+            if region.is_empty() {
+                continue;
+            }
+            frame.put(
+                ts,
+                "a",
+                "load",
+                region,
+                wire::SeriesKind::GaugeFloat,
+                None,
+                wire::SampleValue::Gauge(wire::GaugeValue::Float(
+                    wire::Finite::new(value).unwrap(),
+                )),
+            );
+        }
+        server.push(7, "", &frame.encode()).unwrap();
+        if tick == 1 {
+            server.flush().unwrap();
+        }
+    }
+    for aggregate in ["min", "max"] {
+        for by in ["", " by (region)"] {
+            let query =
+                format!("metrics('a', 'load') | raw | {aggregate}{by} | every 1s | stale 2s");
+            let answer = ask(&mut server, &query, NOW, Some(NOW + 5 * SECOND));
+            assert_eq!(answer.get("quality").get("exact"), &Json::Bool(true));
+        }
+    }
 }
 
 /// The two unit increments must round together, even across the silent
@@ -1743,12 +1894,22 @@ fn an_answer_without_memory_is_none_and_holds_nothing() {
         server.flush().unwrap();
         let mut frame = Frame::new(2);
         frame.delta(NOW + 1, "a", "hits", "us", 6);
+        frame.put(
+            NOW + 1,
+            "a",
+            "load",
+            "eu",
+            wire::SeriesKind::GaugeFloat,
+            None,
+            wire::SampleValue::Gauge(wire::GaugeValue::Float(wire::Finite::new(1.5).unwrap())),
+        );
         server.push(1, "", &frame.encode()).unwrap();
         server
     };
     for query in [
         "metrics('a', 'hits') | increase(1s) | sum by (region) | every 100ms",
         "metrics('a', 'hits') | rate(5m) | sum | every 100ms",
+        "metrics('a', 'load') | raw | max by (region) | every 100ms",
     ] {
         let bytes = request(
             "POST",

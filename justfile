@@ -70,7 +70,7 @@ test-crate crate test_base mode="":
             rustc --version --verbose
             printf '%s\n%s\n' "$flags_text" "$source_hash"
         } | sha256sum | cut -d' ' -f1 )
-        cache_dir="$cache_root/${dependency}-${key}"
+        cache_dir="$cache_root/${dependency}-O${opt_level}-${key}"
         mkdir -p "$cache_root"
         exec 9>"$cache_root/$dependency.lock"
         flock 9
@@ -84,7 +84,7 @@ test-crate crate test_base mode="":
         fi
         cp "$cache_dir/lib$dependency.rlib" "$destination/lib$dependency.rlib"
         # Keep the current entry and one other profile or source revision, so the cache is bounded by construction.
-        entries=("$cache_root/$dependency"-*)
+        entries=("$cache_root/$dependency-O${opt_level}"-*)
         kept=0
         for entry in "${entries[@]}"; do
             [[ -d "$entry" && "$entry" != "$cache_dir" ]] || continue
@@ -165,7 +165,7 @@ test-crate crate test_base mode="":
         )
     fi
 
-# Replace the committed browser build of metrics_sdk, which test-crate compares with a new one.
+# Replace the committed browser build of metrics_sdk, which check-sdk-generated compares with a new one.
 generate-sdk:
     snek fetch metrics_sdk
     snek js --size --out js/metrics/generated metrics_sdk
@@ -175,6 +175,7 @@ check-sdk-generated:
     #!/usr/bin/env bash
     set -euo pipefail
     snek fetch metrics_sdk
+    mkdir -p .tmp
     out=$(mktemp -d .tmp/sdk-generated.XXXXXXXX)
     trap 'rm -rf "$out"' EXIT
     snek js --size --out "$out" metrics_sdk

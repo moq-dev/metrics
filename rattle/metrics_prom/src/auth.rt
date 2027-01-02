@@ -110,21 +110,21 @@ impl<'a> Text<'a> {
 }
 
 #[derive(Drop)]
-struct Pair<'a> { key: usize, value: Text<'a> }
+struct Pair<'a> { key: Text<'a>, value: Text<'a> }
 
 /// The labels of a series as they were sent, but for its name and scope.
 #[derive(Drop)]
 pub(crate) struct Series<'a> {
     name: Option<Text<'a>>,
     scope: Option<Text<'a>>,
-    keys: Vec<Text<'a>>,
     pairs: Vec<Pair<'a>>,
+    nonempty: usize,
     /// There were more labels than the wire carries. The rest weren't kept.
     oversized: bool,
 }
 
 impl<'a> Series<'a> {
-    pub(crate) fn new() -> Series<'a> { Series { name: None, scope: None, keys: Vec::new(), pairs: Vec::new(), oversized: false } }
+    pub(crate) fn new() -> Series<'a> { Series { name: None, scope: None, pairs: Vec::new(), nonempty: 0, oversized: false } }
 
     pub(crate) fn add(&mut self, key: Text<'a>, value: Text<'a>) -> Result<(), PromError> {
         if key.as_str() == NAME_LABEL { return self.set_name(value); }
@@ -134,19 +134,21 @@ impl<'a> Series<'a> {
             return Ok(());
         }
         if key.as_str().is_empty() { return Err(PromError::Invalid); }
-        if self.keys.len() >= MAX_SEEN_LABEL_KEYS {
+        if self.pairs.len() >= MAX_SEEN_LABEL_KEYS {
             self.oversized = true;
             return Ok(());
         }
-        let key_index = self.keys.len();
-        self.keys.try_push(key).map_err(|_| PromError::Allocation)?;
-        // To Prometheus an empty label is an absent one.
-        if value.as_str().is_empty() { return Ok(()); }
-        if self.pairs.len() >= MAX_LABELS {
+        // Keep checking even discarded keys for duplicates. Only the first
+        // MAX_LABELS nonempty labels participate in type selection.
+        let value = if value.as_str().is_empty() { value }
+        else if self.nonempty >= MAX_LABELS {
             self.oversized = true;
-            return Ok(());
-        }
-        self.pairs.try_push(Pair { key: key_index, value }).map_err(|_| PromError::Allocation)
+            Text::Raw("")
+        } else {
+            self.nonempty = self.nonempty.saturating_add(1);
+            value
+        };
+        self.pairs.try_push(Pair { key, value }).map_err(|_| PromError::Allocation)
     }
 
     pub(crate) fn set_name(&mut self, name: Text<'a>) -> Result<(), PromError> {
@@ -155,61 +157,53 @@ impl<'a> Series<'a> {
         Ok(())
     }
 
-    pub(crate) fn has_label(&self, key: &str) -> bool { self.pairs.iter().any(|pair| self.keys.get(pair.key).is_some_and(|it| it.as_str() == key)) }
+    pub(crate) fn has_label(&self, key: &str) -> bool { self.pairs.iter().any(|pair| pair.key.as_str() == key && !pair.value.as_str().is_empty()) }
 
     pub(crate) fn name(&self) -> Result<&str, PromError> {
         match &self.name { Some(name) => Ok(name.as_str()), None => Err(PromError::Invalid) }
     }
 
     /// The scope that the series names, or else that of the request, if the peer may write this metric there.
-    pub(crate) fn authorized(&self, grant: &Grant, role: PrincipalRole, default_scope: &str) -> Result<Scope, PromError> {
+    pub(crate) fn authorized<'s>(&self, grant: &Grant, role: PrincipalRole, default_scope: &str, last: &'s mut Option<Scope>) -> Result<&'s Scope, PromError> {
         let text = match &self.scope {
             Some(text) => if text.as_str().is_empty() { default_scope } else { text.as_str() },
             None => default_scope,
         };
         if text.len() > MAX_SCOPE_BYTES { return Err(PromError::Invalid); }
-        let mut own = String::new();
-        own.try_push_str(text).map_err(|_| PromError::Allocation)?;
-        let Some(scope) = Scope::from_string(own) else { return Err(PromError::Invalid); };
-        authorize(grant, role, &scope, self.name()?)?;
+        // Keep the parsed scope across series, but every name still needs its own authorization.
+        if !last.as_ref().is_some_and(|scope| scope.as_str() == text) {
+            *last = Some(Scope::parse(text).map_err(|error| match error {
+                metrics_core::CoreError::Allocation => PromError::Allocation,
+                metrics_core::CoreError::Invalid => PromError::Invalid,
+            })?);
+        }
+        let scope = last.as_ref().ok_or(PromError::Invalid)?;
+        authorize(grant, role, scope, self.name()?)?;
         Ok(scope)
     }
 
-    /// Validate once, including duplicate keys whose empty values will be omitted.
-    /// Keep only borrowed pairs in canonical order until a sample is stored.
-    pub(crate) fn prepare(&self) -> Result<Option<Prepared<'_>>, PromError> {
-        let mut pairs = Vec::new();
-        for key in &self.keys {
-            pairs.try_push((key.as_str(), "")).map_err(|_| PromError::Allocation)?;
-        }
-        for pair in &self.pairs {
-            let slot = pairs.get_mut(pair.key).ok_or(PromError::Invalid)?;
-            slot.1 = pair.value.as_str();
-        }
-        pairs.sort_unstable_by(|left, right| left.0.cmp(right.0));
+    /// Sort the borrowed labels in place. Even keys with empty values must be unique.
+    pub(crate) fn prepare(&mut self) -> Result<bool, PromError> {
+        self.pairs.sort_unstable_by(|left, right| left.key.as_str().cmp(right.key.as_str()));
         let mut previous = None;
-        for (key, _) in &pairs {
-            if previous == Some(*key) { return Err(PromError::Invalid); }
-            previous = Some(*key);
+        for pair in &self.pairs {
+            if previous == Some(pair.key.as_str()) { return Err(PromError::Invalid); }
+            previous = Some(pair.key.as_str());
         }
-        if self.oversized || !valid_text(self.name()?, MAX_NAME_BYTES) { return Ok(None); }
-        pairs.retain(|pair| !pair.1.is_empty());
-        for (key, value) in &pairs {
-            if validate_label_text(key, value).is_err() { return Ok(None); }
+        if self.oversized || !valid_text(self.name()?, MAX_NAME_BYTES) { return Ok(false); }
+        self.pairs.retain(|pair| !pair.value.as_str().is_empty());
+        for pair in &self.pairs {
+            if validate_label_text(pair.key.as_str(), pair.value.as_str()).is_err() { return Ok(false); }
         }
-        Ok(Some(Prepared { pairs }))
+        Ok(true)
     }
-}
 
-#[derive(Drop)]
-pub(crate) struct Prepared<'a> { pairs: Vec<(&'a str, &'a str)> }
-
-impl<'a> Prepared<'a> {
+    /// Only materialize the wire's owned labels for a sample that will be stored.
     pub(crate) fn labels(&self) -> Result<Labels, PromError> {
         let mut pairs = Vec::new();
         pairs.try_reserve(self.pairs.len()).map_err(|_| PromError::Allocation)?;
-        for (key, value) in &self.pairs {
-            let label = Label::new(key, value).map_err(crate::collect::of_wire)?;
+        for pair in &self.pairs {
+            let label = Label::new(pair.key.as_str(), pair.value.as_str()).map_err(crate::collect::of_wire)?;
             pairs.push_within_capacity(label).map_err(|_| PromError::Allocation)?;
         }
         Labels::new(pairs).map_err(crate::collect::of_wire)

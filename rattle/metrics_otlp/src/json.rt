@@ -9,7 +9,8 @@ use crate::report::OtlpError;
 pub(crate) const MAX_DEPTH: usize = 64;
 /// The longest decimal of a binary64 has 1,077 characters, as in `-0.` and 1,074 digits.
 const MAX_NUMBER_BYTES: usize = 1100;
-/// What a message of up to 256 MiB needs for its length. It is written once the message is.
+/// Charge the same four bytes per length as the original transcoder, even
+/// though only canonical length groups are sent to the protobuf reader.
 const LENGTH_BYTES: usize = 4;
 
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
@@ -207,8 +208,8 @@ struct Scanner<'a> {
 struct Transcoder<'a> {
     text: Scanner<'a>,
     out: Vec<u8>,
-    /// A key or number without its escapes.
-    scratch: Vec<u8>,
+    /// Padding charged to the request budget but absent from the output.
+    saved: usize,
 }
 
 /// `limit` is for the output.
@@ -216,7 +217,7 @@ pub(crate) fn transcode(data: &[u8], limit: usize) -> Result<Vec<u8>, OtlpError>
     ensures { (out : _) → result ≡ Ok out → length out ≤ limit }
 {
     std::str::from_utf8(data).map_err(|_| OtlpError::Malformed)?;
-    let mut json = Transcoder { text: Scanner { data, at: 0 }, out: Vec::new(), scratch: Vec::new() };
+    let mut json = Transcoder { text: Scanner { data, at: 0 }, out: Vec::new(), saved: 0 };
     let mut stack: Vec<Frame> = Vec::new();
     let mut expect = Expect::Value;
     let mut slot = Slot { number: 0, kind: Kind::Message(Message::Request) };
@@ -225,7 +226,7 @@ pub(crate) fn transcode(data: &[u8], limit: usize) -> Result<Vec<u8>, OtlpError>
     for _ in 0..data.len() {
         json.text.space();
         let byte = json.text.byte()?;
-        if json.out.len() > limit { return Err(OtlpError::Limit); }
+        if json.out.len().saturating_add(json.saved) > limit { return Err(OtlpError::Limit); }
         match expect {
             Expect::Key | Expect::FirstKey => {
                 if byte == b'}' && expect == Expect::FirstKey {
@@ -272,6 +273,7 @@ pub(crate) fn transcode(data: &[u8], limit: usize) -> Result<Vec<u8>, OtlpError>
     }
     json.text.space();
     if !stack.is_empty() || expect != Expect::Next || json.text.at != data.len() { return Err(OtlpError::Malformed); }
+    if json.out.len().saturating_add(json.saved) > limit { return Err(OtlpError::Limit); }
     if json.out.len() > limit { return Err(OtlpError::Limit); }
     let Transcoder { out, .. } = json;
     Ok(out)
@@ -294,9 +296,10 @@ impl<'a> Scanner<'a> {
     }
 
     /// What is between the quotes, of which the first is behind us.
-    fn string(&mut self) -> Result<&'a [u8], OtlpError> {
+    fn string(&mut self) -> Result<(&'a [u8], bool), OtlpError> {
         let start = self.at;
         let mut is_escaped = false;
+        let mut escapes = false;
         for index in start..self.data.len() {
             let byte = *self.data.get(index).ok_or(OtlpError::Malformed)?;
             if byte < 32 { return Err(OtlpError::Malformed); }
@@ -304,9 +307,10 @@ impl<'a> Scanner<'a> {
                 is_escaped = false;
             } else if byte == b'\\' {
                 is_escaped = true;
+                escapes = true;
             } else if byte == b'"' {
                 self.at = index.saturating_add(1);
-                return self.data.get(start..index).ok_or(OtlpError::Malformed);
+                return Ok((self.data.get(start..index).ok_or(OtlpError::Malformed)?, escapes));
             }
         }
         Err(OtlpError::Malformed)
@@ -354,19 +358,29 @@ impl<'a> Transcoder<'a> {
     fn begin(&mut self, number: u8) -> Result<usize, OtlpError> {
         tag(&mut self.out, number, 2)?;
         let at = self.out.len();
-        self.out.try_extend_from_copies(&[0u8; LENGTH_BYTES]).map_err(|_| OtlpError::Allocation)?;
+        push(&mut self.out, 0)?;
+        self.saved = self.saved.saturating_add(LENGTH_BYTES - 1);
         Ok(at)
     }
 
-    /// A length of four bytes, padded with redundant groups like those of OpenTelemetry .NET.
+    /// Most fields fit the one-byte slot. Only larger messages move their
+    /// contents, once per enclosing schema level (opaque fields emit nothing).
     fn end(&mut self, at: usize) -> Result<(), OtlpError> {
-        let length = self.out.len().saturating_sub(at).saturating_sub(LENGTH_BYTES);
-        if length >= 1 << 28 { return Err(OtlpError::Limit); }
-        for index in 0..LENGTH_BYTES {
-            let group = ((length >> (index * 7)) % 128) as u8;
-            let byte = self.out.get_mut(at.saturating_add(index)).ok_or(OtlpError::Malformed)?;
-            *byte = if index + 1 < LENGTH_BYTES { group | 128 } else { group };
+        let start = at.checked_add(1).ok_or(OtlpError::Malformed)?;
+        let length = self.out.len().checked_sub(start).ok_or(OtlpError::Malformed)?;
+        let first = self.out.get_mut(at).ok_or(OtlpError::Malformed)?;
+        if length < 128 {
+            *first = length as u8;
+            return Ok(());
         }
+        *first = ((length % 128) as u8) | 128;
+        let before = self.out.len();
+        varint(&mut self.out, (length >> 7) as u64)?;
+        let extra = self.out.len().saturating_sub(before);
+        let tail = self.out.get_mut(start..).ok_or(OtlpError::Malformed)?;
+        if extra > tail.len() { return Err(OtlpError::Malformed); }
+        tail.rotate_right(extra);
+        self.saved = self.saved.saturating_sub(extra);
         Ok(())
     }
 
@@ -399,12 +413,16 @@ impl<'a> Transcoder<'a> {
     }
 
     fn key(&mut self, frame: &mut Frame) -> Result<Slot, OtlpError> {
-        let raw = self.text.string()?;
-        self.scratch.clear();
-        unescape(raw, &mut self.scratch)?;
+        let (raw, escaped) = self.text.string()?;
+        let slot = if escaped {
+            let start = self.out.len();
+            unescape(raw, &mut self.out)?;
+            let slot = slot(frame.message, self.out.get(start..).ok_or(OtlpError::Malformed)?);
+            self.out.truncate(start);
+            slot
+        } else { slot(frame.message, raw) };
         self.text.space();
         if self.text.byte()? != b':' { return Err(OtlpError::Malformed); }
-        let slot = slot(frame.message, &self.scratch);
         if slot.kind != Kind::Skip {
             // Readers disagree on which of two equal keys counts.
             let bit = 1u32 << (slot.number % 32);
@@ -424,34 +442,43 @@ impl<'a> Transcoder<'a> {
             b't' => { self.text.word(b"rue")?; self.truth(slot, true) }
             b'f' => { self.text.word(b"alse")?; self.truth(slot, false) }
             b'"' => {
-                let raw = self.text.string()?;
+                let (raw, escaped) = self.text.string()?;
                 match slot.kind {
                     // Even what nobody reads has to be a string.
                     Kind::Skip | Kind::Blob => {
-                        self.scratch.clear();
-                        unescape(raw, &mut self.scratch)?;
+                        if escaped {
+                            let start = self.out.len();
+                            unescape(raw, &mut self.out)?;
+                            self.out.truncate(start);
+                        }
                         if slot.kind == Kind::Skip { return Ok(()); }
                         let at = self.begin(slot.number)?;
                         self.end(at)
                     }
                     Kind::Text => {
                         let at = self.begin(slot.number)?;
-                        unescape(raw, &mut self.out)?;
+                        if escaped { unescape(raw, &mut self.out)?; }
+                        else { self.out.try_extend_from_copies(raw).map_err(|_| OtlpError::Allocation)?; }
                         self.end(at)
                     }
                     Kind::Bool => Err(OtlpError::Malformed),
                     kind => {
                         if raw.len() > MAX_NUMBER_BYTES { return Err(OtlpError::Limit); }
-                        self.scratch.clear();
-                        unescape(raw, &mut self.scratch)?;
-                        numeric(&mut self.out, slot.number, kind, &self.scratch, is_element)
+                        let bits = if escaped {
+                            let start = self.out.len();
+                            unescape(raw, &mut self.out)?;
+                            let bits = number_bits(kind, self.out.get(start..).ok_or(OtlpError::Malformed)?, is_element, true)?;
+                            self.out.truncate(start);
+                            bits
+                        } else { number_bits(kind, raw, is_element, true)? };
+                        numeric(&mut self.out, slot, bits)
                     }
                 }
             }
             b'-' | b'0'..=b'9' => {
                 let raw = self.text.number(first)?;
                 if slot.kind == Kind::Skip { return Ok(()); }
-                numeric(&mut self.out, slot.number, slot.kind, raw, is_element)
+                numeric(&mut self.out, slot, number_bits(slot.kind, raw, is_element, false)?)
             }
             _ => Err(OtlpError::Malformed),
         }
@@ -467,6 +494,7 @@ impl<'a> Transcoder<'a> {
 }
 
 fn varint(out: &mut Vec<u8>, value: u64) -> Result<(), OtlpError> {
+    if value < 128 { return push(out, value as u8); }
     metrics_core::put_varint(out, value).ok_or(OtlpError::Allocation)
 }
 
@@ -480,33 +508,36 @@ fn fixed(out: &mut Vec<u8>, number: u8, bits: u64) -> Result<(), OtlpError> {
 }
 
 // Proto3 JSON has 64-bit integers as strings, and lets every number be one.
-fn numeric(out: &mut Vec<u8>, number: u8, kind: Kind, raw: &[u8], is_element: bool) -> Result<(), OtlpError> {
+fn number_bits(kind: Kind, raw: &[u8], is_element: bool, quoted: bool) -> Result<u64, OtlpError> {
     let text = std::str::from_utf8(raw).map_err(|_| OtlpError::Malformed)?;
     match kind {
-        Kind::Fixed64 => fixed(out, number, natural(text)?),
-        Kind::Signed64 => fixed(out, number, integer(text)?.cast_unsigned()),
-        Kind::Double => fixed(out, number, double(text)?),
+        Kind::Fixed64 => natural(text),
+        Kind::Signed64 | Kind::Int64 => Ok(integer(text)?.cast_unsigned()),
+        Kind::Double => double(text, quoted),
         Kind::Uint32 => {
             let value = natural(text)?;
             if value > u32::MAX as u64 { return Err(OtlpError::Malformed); }
-            tag(out, number, 0)?;
-            varint(out, value)
+            Ok(value)
         }
         Kind::Sint32 => {
             let value = i32::try_from(integer(text)?).map_err(|_| OtlpError::Malformed)?;
-            tag(out, number, 0)?;
-            varint(out, metrics_core::zigzag(value as i64))
+            Ok(metrics_core::zigzag(value as i64))
         }
-        Kind::Int64 => {
-            let value = integer(text)?.cast_unsigned();
-            tag(out, number, 0)?;
-            varint(out, value)
+        Kind::Counts | Kind::FixedCounts if is_element => natural(text),
+        Kind::Doubles if is_element => double(text, quoted),
+        _ => Err(OtlpError::Malformed),
+    }
+}
+
+fn numeric(out: &mut Vec<u8>, slot: Slot, bits: u64) -> Result<(), OtlpError> {
+    match slot.kind {
+        Kind::Fixed64 | Kind::Signed64 | Kind::Double => fixed(out, slot.number, bits),
+        Kind::Uint32 | Kind::Sint32 | Kind::Int64 => {
+            tag(out, slot.number, 0)?;
+            varint(out, bits)
         }
-        Kind::Counts if is_element => varint(out, natural(text)?),
-        Kind::FixedCounts if is_element => {
-            out.try_extend_from_copies(&natural(text)?.to_le_bytes()).map_err(|_| OtlpError::Allocation)
-        }
-        Kind::Doubles if is_element => out.try_extend_from_copies(&double(text)?.to_le_bytes()).map_err(|_| OtlpError::Allocation),
+        Kind::Counts => varint(out, bits),
+        Kind::FixedCounts | Kind::Doubles => out.try_extend_from_copies(&bits.to_le_bytes()).map_err(|_| OtlpError::Allocation),
         _ => Err(OtlpError::Malformed),
     }
 }
@@ -522,7 +553,9 @@ fn integer(text: &str) -> Result<i64, OtlpError> {
 }
 
 /// The bits. The decoder drops what isn't finite, with one too large for a float.
-fn double(text: &str) -> Result<u64, OtlpError> {
+fn double(text: &str, quoted: bool) -> Result<u64, OtlpError> {
+    // Bare numbers have already passed Scanner::number.
+    if !quoted { return Ok(text.parse::<f64>().map_err(|_| OtlpError::Malformed)?.to_bits()); }
     match text {
         "NaN" => return Ok(0x7ff8_0000_0000_0000),
         "Infinity" => return Ok(0x7ff0_0000_0000_0000),

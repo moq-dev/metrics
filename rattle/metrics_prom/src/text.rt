@@ -25,13 +25,26 @@ pub enum TextFormat {
 pub fn decode_text(data: &[u8], format: TextFormat, context: &Context<'_>) -> Result<Decoded, PromError> {
     if data.len() > MAX_REQUEST_BYTES { return Err(PromError::Limit); }
     let text = std::str::from_utf8(data).map_err(|_| PromError::InvalidUtf8)?;
+    match decode_samples(text, format, context) {
+        // Previously a syntax error in a typed series took precedence over an
+        // authorization or budget error in a sample. Preserve that on refusal.
+        Err(error) if error == PromError::Unauthorized || error == PromError::Limit => {
+            read_created(text, format, &mut Collector::new(context), true)?;
+            Err(error)
+        }
+        result => result,
+    }
+}
+
+fn decode_samples(text: &str, format: TextFormat, context: &Context<'_>) -> Result<Decoded, PromError> {
     let mut collector = Collector::new(context);
-    let mut created = read_created(text, format, &mut collector)?;
+    let mut last = None;
+    let mut created = read_created(text, format, &mut collector, false)?;
     created.sort_unstable_by(|a, b| a.order(b));
     let mut lines = Lines { rest: text, family: None, ended: false };
     for _ in 0..text.len() {
         let Some(line) = lines.next_sample(format)? else { break; };
-        read_sample(line, format, lines.family.as_ref(), &created, &mut collector)?;
+        read_sample(line, format, lines.family.as_ref(), &created, &mut collector, &mut last)?;
     }
     if format == TextFormat::OpenMetrics && !lines.ended { return Err(PromError::Truncated); }
     Ok(collector.finish())
@@ -314,16 +327,29 @@ fn compare_labels(ours: &[Label], theirs: &[Label], without: &str) -> Ordering {
 /// Bounds what these take beside the batches, as labels take more room here than in the text.
 const CREATED_BYTES: usize = 256;
 
-fn read_created(text: &str, format: TextFormat, collector: &mut Collector<'_>) -> Result<Vec<Created>, PromError> {
+fn read_created(text: &str, format: TextFormat, collector: &mut Collector<'_>, check_all: bool) -> Result<Vec<Created>, PromError> {
     let mut created = Vec::new();
     let mut bytes = 0usize;
     let mut lines = Lines { rest: text, family: None, ended: false };
     for _ in 0..text.len() {
         let Some(mut line) = lines.next_sample(format)? else { break; };
         let Some(family) = &lines.family else { continue; };
-        let series = line.series(format)?;
+        if !check_all {
+            if !matches!(family.metric, MetricType::Counter | MetricType::Histogram | MetricType::Summary) { continue; }
+            // A braced name may be quoted or supplied by __name__ in any position.
+            // None of the escapes can manufacture part of the suffix.
+            if line.peek() == Some(b'{') {
+                if !line.left().windows(8).any(|part| part == b"_created") { continue; }
+            } else {
+                let Some(rest) = line.text.get(line.at..).and_then(|name| name.strip_prefix(family.name.as_str())) else { continue; };
+                if !rest.starts_with("_created") { continue; }
+            }
+        }
+        let mut series = line.series(format)?;
         if !family.is_created(series.name()?) { continue; }
-        let scope = collector.authorize(&series)?;
+        let mut scope = None;
+        collector.authorize(&series, &mut scope)?;
+        let scope = scope.ok_or(PromError::Invalid)?;
         line.skip_blanks();
         let start = millis_of(number(line.token())?);
         let time = read_time(&mut line, format)?;
@@ -331,11 +357,11 @@ fn read_created(text: &str, format: TextFormat, collector: &mut Collector<'_>) -
             collector.discard_start();
             continue;
         }
-        let Some(prepared) = series.prepare()? else {
+        if !series.prepare()? {
             collector.discard_start();
             continue;
         };
-        let labels = prepared.labels()?;
+        let labels = series.labels()?;
         // An exporter that doesn't know the start may say 0, which would count everything since 1970.
         let start_ms = match start {
             None | Some(0) => {
@@ -378,35 +404,36 @@ fn read_time(line: &mut Line<'_>, format: TextFormat) -> Result<Time, PromError>
     Ok(time)
 }
 
-fn read_sample(mut line: Line<'_>, format: TextFormat, family: Option<&Family<'_>>, created: &[Created], collector: &mut Collector<'_>) -> Result<(), PromError> {
-    let series = line.series(format)?;
+fn read_sample(mut line: Line<'_>, format: TextFormat, family: Option<&Family<'_>>, created: &[Created], collector: &mut Collector<'_>, last: &mut Option<Scope>) -> Result<(), PromError> {
+    let mut series = line.series(format)?;
     let name = series.name()?;
     // The first pass has read it.
     if let Some(family) = family { if family.is_created(name) { return Ok(()); } }
     // Even a sample that isn't stored has to be one that the peer may write.
-    let scope = collector.authorize(&series)?;
+    let scope = collector.authorize(&series, last)?;
     line.skip_blanks();
     let value = number(line.token())?;
     let at_ms = match read_time(&mut line, format)? {
         Time::Unwritten => collector.now_ms(),
         Time::At(at_ms) => at_ms,
-        Time::Outside => return collector.drop_sample(&scope, Reason::Timestamp),
+        Time::Outside => return collector.drop_sample(scope, Reason::Timestamp),
     };
-    let Some(prepared) = series.prepare()? else { return collector.drop_sample(&scope, Reason::Labels); };
+    if !series.prepare()? { return collector.drop_sample(scope, Reason::Labels); };
+    let name = series.name()?;
     let metric = match family { Some(family) => family.metric_of(name), None => MetricType::Unknown }.of_series(&series);
     let (kind, value) = match metric.float(name, value) {
         Ok(stored) => stored,
-        Err(reason) => return collector.drop_sample(&scope, reason),
+        Err(reason) => return collector.drop_sample(scope, reason),
     };
-    let labels = prepared.labels()?;
+    let labels = series.labels()?;
     let start_ms = match family {
         Some(family) if kind == SeriesKind::CumulativeCounterFloat => {
             let without = if metric == MetricType::Histogram { "le" } else { "" };
-            find_start(created, &scope, family.name.as_str(), &labels, without, at_ms, collector)
+            find_start(created, scope, family.name.as_str(), &labels, without, at_ms, collector)
         }
         _ => None,
     };
-    collector.push(&scope, name, labels, kind, Times { at_ms, start_ms }, value)
+    collector.push(scope, name, labels, kind, Times { at_ms, start_ms }, value, &mut None)
 }
 
 /// The last start that isn't after the sample. A text with history may have one from before and after each restart.

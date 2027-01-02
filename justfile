@@ -157,3 +157,16 @@ bench-live:
     rustc --edition=2024 -C opt-level=3 -C codegen-units=1 --crate-type=lib --crate-name metrics_live "$out/src/lib.rs" --out-dir "$out"
     rustc --edition=2024 -C opt-level=3 tests/bench/live.rs --extern "metrics_live=$out/libmetrics_live.rlib" -o "$out/bench"
     "$out/bench"
+
+# Measure the edge decoders from request bytes to authorized batches, including drop.
+bench-ingest:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out=.tmp/bench-ingest
+    for crate in metrics_prom metrics_otlp; do
+        snek fetch "$crate"
+        snek rs emit "$crate" --out "$out/$crate"
+        rustc --edition=2024 -C opt-level=3 -C codegen-units=1 --crate-type=lib --crate-name "$crate" "$out/$crate/lib.rs" --out-dir "$out"
+    done
+    rustc --edition=2024 -C opt-level=3 tests/bench/ingest.rs --extern "metrics_prom=$out/libmetrics_prom.rlib" --extern "metrics_otlp=$out/libmetrics_otlp.rlib" -o "$out/bench"
+    "$out/bench"

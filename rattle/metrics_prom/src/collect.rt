@@ -112,6 +112,11 @@ fn count(length: usize) -> u32 { u32::try_from(length).unwrap_or(u32::MAX) }
 #[derive(Copy, Clone, Drop)]
 pub(crate) struct Times { pub(crate) at_ms: u64, pub(crate) start_ms: Option<u64> }
 
+/// The name and labels are fixed throughout a Remote Write TimeSeries.
+/// The last group either stays the same or becomes this series.
+#[derive(Copy, Clone, Drop)]
+pub(crate) struct SeriesCost { bytes: usize, strings: usize }
+
 #[derive(Drop)]
 pub(crate) struct Collector<'a> {
     context: &'a Context<'a>,
@@ -150,8 +155,8 @@ impl<'a> Collector<'a> {
         if self.has_room(0, self.referred) { Ok(()) } else { Err(PromError::Limit) }
     }
 
-    pub(crate) fn authorize(&self, series: &Series<'_>) -> Result<Scope, PromError> {
-        series.authorized(self.context.grant, self.context.role, self.context.scope)
+    pub(crate) fn authorize<'s>(&self, series: &Series<'_>, last: &'s mut Option<Scope>) -> Result<&'s Scope, PromError> {
+        series.authorized(self.context.grant, self.context.role, self.context.scope, last)
     }
 
     pub(crate) fn discard_start(&mut self) { self.out.starts_discarded = self.out.starts_discarded.saturating_add(1); }
@@ -186,7 +191,7 @@ impl<'a> Collector<'a> {
         }
     }
 
-    pub(crate) fn push(&mut self, scope: &Scope, name: &str, labels: Labels, kind: SeriesKind, times: Times, value: SampleValue) -> Result<(), PromError> {
+    pub(crate) fn push(&mut self, scope: &Scope, name: &str, labels: Labels, kind: SeriesKind, times: Times, value: SampleValue, series: &mut Option<SeriesCost>) -> Result<(), PromError> {
         let start_ms = match times.start_ms {
             _ if matches!(kind, SeriesKind::GaugeFloat) || matches!(value, SampleValue::EndOfSeries) => None,
             Some(start) if start > times.at_ms => {
@@ -196,17 +201,21 @@ impl<'a> Collector<'a> {
             start => start,
         };
         let sample = MetricSample::new_typed(times.at_ms, scope.as_str(), name, labels, kind, start_ms, value).map_err(of_wire)?;
-        self.place(sample)
+        self.place(sample, series)
     }
 
-    fn place(&mut self, sample: MetricSample) -> Result<(), PromError>
+    fn place(&mut self, sample: MetricSample, series: &mut Option<SeriesCost>) -> Result<(), PromError>
         ensures { self.new.samples ≤ 1024 }
     {
-        let bytes = decoded_bytes(&sample);
-        let strings = match self.out.batches.last() {
-            Some(batch) => fresh_strings(batch.groups().last(), &sample),
-            None => fresh_strings(None, &sample),
+        let mut cost = match *series {
+            Some(cost) => cost,
+            None => {
+                let last = self.out.batches.last().and_then(|batch| batch.groups().last());
+                SeriesCost { bytes: series_bytes(&sample), strings: fresh_strings(last, &sample) }
+            }
         };
+        let bytes = cost.bytes.saturating_add(histogram_bytes(sample.value()));
+        let strings = cost.strings;
         let has_room = !self.out.batches.is_empty() && self.samples < MAX_BATCH_SAMPLES
             && self.bytes.saturating_add(bytes) <= MAX_DECODED_BYTES
             && self.strings.saturating_add(strings) <= MAX_DICTIONARY_ENTRIES;
@@ -226,7 +235,12 @@ impl<'a> Collector<'a> {
             self.samples = 1;
             self.strings = strings;
         }
-        self.out.batches.last_mut().ok_or(PromError::Invalid)?.push_sample(sample).map_err(of_wire)
+        let batch = self.out.batches.last_mut().ok_or(PromError::Invalid)?;
+        let groups = batch.group_count();
+        batch.push_sample(sample).map_err(of_wire)?;
+        if groups != batch.group_count() { cost.strings = 0; }
+        *series = Some(cost);
+        Ok(())
     }
 }
 
@@ -250,16 +264,19 @@ const STRING_BYTES: usize = 56;
 
 fn string_bytes(text: &str) -> usize { text.len().saturating_mul(2).saturating_add(STRING_BYTES) }
 
-fn decoded_bytes(sample: &MetricSample) -> usize {
-    let mut total = SAMPLE_BYTES
+fn series_bytes(sample: &MetricSample) -> usize {
+    SAMPLE_BYTES
         .saturating_add(string_bytes(sample.scope().as_str()))
         .saturating_add(string_bytes(sample.name()))
-        .saturating_add(labels_bytes(sample.labels()));
-    if let SampleValue::Histogram(histogram) = sample.value() {
+        .saturating_add(labels_bytes(sample.labels()))
+}
+
+fn histogram_bytes(value: &SampleValue) -> usize {
+    if let SampleValue::Histogram(histogram) = value {
         let runs = histogram.positive_len().saturating_add(histogram.negative_len());
-        total = total.saturating_add(HISTOGRAM_BYTES).saturating_add(runs.saturating_mul(RUN_BYTES));
+        return HISTOGRAM_BYTES.saturating_add(runs.saturating_mul(RUN_BYTES));
     }
-    total
+    0
 }
 
 pub(crate) fn labels_bytes(labels: &Labels) -> usize {

@@ -45,9 +45,11 @@ impl<'a> Cursor<'a> {
 
     /// Protobuf allows redundant leading groups, unlike our own formats. OpenTelemetry .NET pads each length with them.
     pub(crate) fn varint(&mut self) -> Result<u64, OtlpError> {
-        if let Some(value) = metrics_core::get_varint(self.data, &mut self.at) { return Ok(value); }
-        let mut value = 0u64;
-        for index in 0..metrics_core::varint::MAX_VARINT_BYTES {
+        let first = *self.data.get(self.at).ok_or(OtlpError::Malformed)?;
+        self.at = self.at.saturating_add(1);
+        if first < 128 { return Ok(first as u64); }
+        let mut value = (first & 127) as u64;
+        for index in 1..metrics_core::varint::MAX_VARINT_BYTES {
             let byte = *self.data.get(self.at).ok_or(OtlpError::Malformed)?;
             self.at = self.at.checked_add(1).ok_or(OtlpError::Malformed)?;
             if index == 9 && byte > 1 { return Err(OtlpError::Malformed); }
@@ -72,11 +74,7 @@ impl<'a> Cursor<'a> {
         if number == 0 || tag > u32::MAX as u64 { return Err(OtlpError::Malformed); }
         let value = match tag & 7 {
             0 => Value::Varint(self.varint()?),
-            1 => {
-                let mut bits = 0u64;
-                for (index, byte) in self.take(8)?.iter().enumerate() { bits |= (*byte as u64) << ((index % 8) * 8); }
-                Value::Fixed64(bits)
-            }
+            1 => Value::Fixed64(u64::from_le_bytes(self.take(8)?.try_into().map_err(|_| OtlpError::Malformed)?)),
             2 => {
                 let length = usize::try_from(self.varint()?).map_err(|_| OtlpError::Malformed)?;
                 Value::Bytes(self.take(length)?)
@@ -94,4 +92,41 @@ pub(crate) fn once<T: Copy + Drop>(slot: &mut Option<T>, value: T) -> Result<(),
     if slot.is_some() { return Err(OtlpError::Malformed); }
     *slot = Some(value);
     Ok(())
+}
+
+/// A descriptor can follow its children. Keep a single child inline and
+/// remember only the suffix for siblings, even if there are millions of
+/// empty messages. Delay wire-type checks until the descriptor is validated.
+#[derive(Copy, Clone, Drop)]
+pub(crate) struct Children<'a> {
+    first: Option<Value<'a>>,
+    rest: &'a [u8],
+    more: bool,
+}
+
+impl<'a> Children<'a> {
+    pub(crate) fn new() -> Children<'a> { Children { first: None, rest: &[], more: false } }
+
+    pub(crate) fn remember(&mut self, value: Value<'a>, cursor: &Cursor<'a>) {
+        if self.first.is_some() { self.more = true; }
+        else {
+            self.first = Some(value);
+            self.rest = cursor.data.get(cursor.at..).unwrap_or(&[]);
+        }
+    }
+
+    pub(crate) fn limit(&self) -> usize { self.rest.len().saturating_add(1) }
+
+    pub(crate) fn cursor(&self) -> Cursor<'a> {
+        Cursor::new(if self.more { self.rest } else { &[] })
+    }
+
+    pub(crate) fn next(&mut self, cursor: &mut Cursor<'a>, number: u64) -> Result<Option<&'a [u8]>, OtlpError> {
+        if let Some(value) = self.first.take() { return Ok(Some(value.bytes()?)); }
+        for _ in 0..cursor.data.len() {
+            let Some(field) = cursor.next()? else { break; };
+            if field.number == number { return Ok(Some(field.value.bytes()?)); }
+        }
+        Ok(None)
+    }
 }

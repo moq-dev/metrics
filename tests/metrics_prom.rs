@@ -1143,6 +1143,44 @@ fn long_requests_split_into_batches_that_can_be_encoded() {
     assert_eq!(refusal(&scopes(1025), format), PromError::Limit);
 }
 
+/// The last appended group can differ from the series currently receiving
+/// points. Splitting that series at any sample must preserve all wire frames.
+#[test]
+fn repeated_series_keep_the_same_batch_charges() {
+    let keys: Vec<_> = (0..10).map(|i| format!("key{i}")).collect();
+    let labels = |name| {
+        let mut pairs = vec![(NAME, name)];
+        pairs.extend(keys.iter().map(|key| (key.as_str(), name)));
+        pairs
+    };
+    let mut together = Request::default();
+    let mut separate = Request::default();
+    for name in ["a", "b"] {
+        let point = sample(0, 0, 0);
+        together.series(2, &labels(name), &point);
+        separate.series(2, &labels(name), &point);
+    }
+    let mut repeated = vec![];
+    for at in 1..=430 {
+        let point = sample(1f64.to_bits(), at, 0);
+        repeated.extend(&point);
+        separate.series(2, &labels("a"), &point);
+    }
+    together.series(2, &labels("a"), &repeated);
+    let request = together.bytes(true);
+    let decoded = TENANT.prw2(&request).unwrap();
+    assert_eq!(decoded.batch_count(), 2);
+    assert_eq!(
+        answer(Ok(decoded)),
+        answer(TENANT.prw2(&separate.bytes(false)))
+    );
+    let one = Peer {
+        max_batches: 1,
+        ..TENANT
+    };
+    assert!(matches!(one.prw2(&request), Err(PromError::Limit)));
+}
+
 fn excessive_indexes() -> [Vec<u8>; 3] {
     // Two bytes per empty entry. Neither symbols nor spans require data to fill the index.
     let spans = |tag| {
@@ -1555,9 +1593,65 @@ fn mutated_requests_fail_or_give_batches_that_encode() {
     assert!(accepted > 0 || std::env::var("METRICS_FUZZ_SEED").is_ok());
 }
 
+/// Write the same corpus on either revision to compare exact errors, losses and frames.
+fn generated_requests(parity: &mut fuzz::Parity) {
+    for seed in 0..fuzz::iterations(64) {
+        let rng = &mut fuzz::Rng::new(seed);
+        let mut request = Request::default();
+        let mut text = String::from("# TYPE load counter\n");
+        for i in 0..1 + rng.below(5) {
+            let host = format!("host{i}");
+            let mut labels = vec![(NAME, "load_total"), ("host", &host), ("empty", "")];
+            let scope = *rng.pick(&["tenant", SCOPE, "tenant/a", ""]);
+            if rng.one_in(2) {
+                labels.push(("moq_scope", scope));
+            }
+            rng.shuffle(&mut labels);
+            let mut samples = vec![];
+            for at in 0..1 + rng.below(4) {
+                let value = rng.below(500);
+                samples.extend(sample((value as f64).to_bits(), 2000 + at as i64, 1000));
+                text.push_str(&format!(
+                    "load_total{{host=\"{host}\"}} {value} {}\n",
+                    2000 + at
+                ));
+            }
+            request.series(1, &labels, &samples);
+            if rng.one_in(2) {
+                let name = *rng.pick(&["\"load_created\"", "__name__=\"load_created\""]);
+                text.push_str(&format!("{{host=\"{host}\",{name}}} 1\n"));
+            }
+        }
+        let open = format!("{text}# EOF\n");
+        for (question, input) in [
+            ("prw2", request.bytes(rng.one_in(2))),
+            ("prometheus", text.into_bytes()),
+            ("openmetrics", open.into_bytes()),
+        ] {
+            let valid = ask(question, &input);
+            assert!(valid.contains('|'), "{seed}: {question} {valid}");
+            parity.add(question, &input, &valid);
+            let end = rng.below(input.len() as u64) as usize;
+            let damaged = fuzz::mutate(rng, &input);
+            for bytes in [&input[..end], &damaged] {
+                parity.add(question, bytes, &ask(question, bytes));
+            }
+        }
+    }
+}
+
+#[test]
+fn typed_series_syntax_precedes_refusals() {
+    let input = "# TYPE load gauge\nload{moq_scope=\"outside\"} 1\nbad{";
+    assert_eq!(refusal(input, TextFormat::Prometheus), PromError::Invalid);
+    let input = "# TYPE load counter\nbad{\nload_created{moq_scope=\"outside\"} 1\n";
+    assert_eq!(refusal(input, TextFormat::OpenMetrics), PromError::Invalid);
+}
+
 #[test]
 fn records_answers_for_wasm32() {
     let mut parity = fuzz::Parity::new();
+    generated_requests(&mut parity);
     for question in QUESTIONS {
         for input in golden(question) {
             // The short one is cut at every byte, and the captures at some.

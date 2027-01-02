@@ -9,8 +9,9 @@ use crate::report::OtlpError;
 const MAX_WHOLE: u64 = 1 << 53;
 
 #[derive(Drop)]
-pub(crate) enum Text {
-    Some(String),
+pub(crate) enum Text<'a> {
+    Borrowed(&'a str),
+    Formatted(String),
     /// Missing or empty, which is the same for a label.
     Empty,
     /// A list, a map, bytes, or longer than any label.
@@ -21,18 +22,17 @@ pub(crate) fn push(out: &mut String, text: &str) -> Result<(), OtlpError> {
     out.try_push_str(text).map_err(|_| OtlpError::Allocation)
 }
 
-pub(crate) fn push_digits(out: &mut String, value: u64) -> Result<(), OtlpError> {
-    let mut place = 10_000_000_000_000_000_000u64;
-    let mut is_leading = true;
-    for _ in 0..20 {
-        let digit = (value / place.max(1) % 10) as u8;
-        if digit != 0 || !is_leading || place <= 1 {
-            is_leading = false;
-            out.try_push((b'0' + digit) as char).map_err(|_| OtlpError::Allocation)?;
-        }
-        place /= 10;
+pub(crate) fn push_digits(out: &mut String, mut value: u64) -> Result<(), OtlpError> {
+    let mut digits = [0u8; 20];
+    let mut start = digits.len();
+    for digit in digits.iter_mut().rev() {
+        *digit = b'0'.saturating_add((value % 10) as u8);
+        start = start.saturating_sub(1);
+        value /= 10;
+        if value == 0 { break; }
     }
-    Ok(())
+    let bytes = digits.get(start..).ok_or(OtlpError::Malformed)?;
+    push(out, std::str::from_utf8(bytes).map_err(|_| OtlpError::Malformed)?)
 }
 
 fn push_signed(out: &mut String, value: i64) -> Result<(), OtlpError> {
@@ -74,7 +74,7 @@ pub(crate) fn push_float(out: &mut String, bits: u64) -> Result<(), OtlpError> {
 }
 
 /// The text of an `AnyValue`.
-pub(crate) fn text(data: &[u8]) -> Result<Text, OtlpError> {
+pub(crate) fn text(data: &[u8]) -> Result<Text<'_>, OtlpError> {
     let mut value = None;
     let mut cursor = Cursor::new(data);
     for _ in 0..data.len() {
@@ -88,14 +88,14 @@ pub(crate) fn text(data: &[u8]) -> Result<Text, OtlpError> {
             let text = value.text()?;
             if text.is_empty() { return Ok(Text::Empty); }
             if text.len() > MAX_LABEL_VALUE_BYTES { return Ok(Text::Unsupported); }
-            push(&mut out, text)?;
+            return Ok(Text::Borrowed(text));
         }
-        (2, value) => push(&mut out, if value.varint()? != 0 { "true" } else { "false" })?,
+        (2, value) => return Ok(Text::Borrowed(if value.varint()? != 0 { "true" } else { "false" })),
         (3, value) => push_signed(&mut out, value.varint()?.cast_signed())?,
         (4, value) => push_float(&mut out, value.fixed()?)?,
         _ => return Ok(Text::Unsupported),
     }
-    Ok(Text::Some(out))
+    Ok(Text::Formatted(out))
 }
 
 /// The key and value of a `KeyValue`.
@@ -135,17 +135,20 @@ pub(crate) struct Shared {
 impl Shared {
     pub(crate) fn new() -> Shared { Shared { labels: Labels::empty(), omitted: 0 } }
 
-    pub(crate) fn add(&mut self, key: &str, text: Text) -> Result<(), OtlpError> {
-        match text {
-            Text::Empty => {}
-            Text::Unsupported => self.omitted = self.omitted.saturating_add(1),
-            Text::Some(value) => match self.labels.insert(key, value.as_str()) {
-                Ok(()) => {}
-                // More labels than a point can have don't cost the other resources of the request theirs.
-                Err(WireError::Invalid | WireError::Limit) => self.omitted = self.omitted.saturating_add(1),
-                // Which of two values counts is anyone's guess.
-                Err(error) => return Err(crate::report::wire_error(error)),
-            },
+    pub(crate) fn add(&mut self, key: &str, text: Text<'_>) -> Result<(), OtlpError> {
+        let value = match &text {
+            Text::Empty => return Ok(()),
+            Text::Unsupported => {
+                self.omitted = self.omitted.saturating_add(1);
+                return Ok(());
+            }
+            Text::Formatted(value) => value.as_str(),
+            Text::Borrowed(value) => *value,
+        };
+        match self.labels.insert(key, value) {
+            Ok(()) => {}
+            Err(WireError::Invalid | WireError::Limit) => self.omitted = self.omitted.saturating_add(1),
+            Err(error) => return Err(crate::report::wire_error(error)),
         }
         Ok(())
     }

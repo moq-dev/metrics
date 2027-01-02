@@ -63,7 +63,7 @@ Malformed text or protobuf, a repeated label, a series without a name, or a malf
 | Native histogram spans and deltas | 65,536 of each per side, including empty spans |
 | Scopes with samples left out | 1,024 |
 
-A request over any of these is refused with `Limit`. Symbols, spans and deltas take at most a constant number of bytes for each byte of the request. References let a few bytes stand for a long text, so the text that they stand for is limited as well, and the decoder sorts borrowed labels once per series. Only stored samples receive owned labels.
+A request over any of these is refused with `Limit`. Symbols, spans and deltas take at most a constant number of bytes for each byte of the request. References let a few bytes stand for a long text, so the text that they stand for is limited as well, and the decoder sorts borrowed labels once per series. Only stored samples receive owned labels. A Remote Write series shares its parsed scope and label costs across points. The parser still checks each metric name against the grant and role, including on a reused scope.
 
 ## Proven vs. tested
 

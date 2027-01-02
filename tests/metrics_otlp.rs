@@ -921,6 +921,25 @@ fn numbers_normalize_to_float_and_preserve_temporality() {
 }
 
 #[test]
+fn checking_exponential_bounds_never_copies_the_runs() {
+    let who = tenant();
+    let measure = |point, dropped| {
+        let body = pb(&simple(vec![exponential("latency", 2, vec![point])]));
+        let before = alloc::allocations();
+        let export = accepted(decode_protobuf(&body, &who, run(), 7));
+        let calls = alloc::allocations() - before;
+        assert_eq!(export.point_count(), 1);
+        assert_eq!(export.rejected_data_points(), 0);
+        assert_eq!(export.bounds_dropped(), dropped);
+        calls
+    };
+    let point = histogram_point();
+    let unbounded = measure(without(without(point.clone(), 12), 13), 0);
+    assert_eq!(measure(point.clone(), 0), unbounded);
+    assert_eq!(measure(with(point, 13, "max", Double(3.0)), 1), unbounded);
+}
+
+#[test]
 fn exponential_histograms_keep_their_buckets() {
     let expected = Shape {
         scale: 0,
@@ -1230,7 +1249,7 @@ fn explicit_histogram_edges_drop_only_bad_points() {
 }
 
 #[test]
-fn quoted_json_numbers_reuse_the_key_buffer() {
+fn quoted_json_numbers_need_no_extra_allocations() {
     let who = tenant();
     let measure = |value: &str| {
         let points = vec![format!(r#"{{"timeUnixNano":5000000,"asInt":{value}}}"#); 128].join(",");
@@ -1982,7 +2001,7 @@ fn both_encodings_mean_the_same_however_they_are_written() {
                 .filter(|row| matches!(row.value, Sample::Histogram(_)))
                 .count() as u64;
         }
-        // The two passes over each message make the order of its fields irrelevant.
+        // Descriptors and attributes may follow the points that use them.
         let shuffled = protobuf(&node, &mut Style(Some(rng)));
         let expected = dump(expected);
         let read = || decode_protobuf(&shuffled, &tenant(), run(), 7);
@@ -2614,6 +2633,20 @@ fn hostile_requests_are_bounded_and_answered_alike() {
     let mut golden: Vec<Vec<u8>> = exports().into_iter().map(|(_, body)| body).collect();
     golden.extend([pb(&node), js(&node).into_bytes()]);
     let mut parity = Parity::new();
+    // This corpus also compares revisions byte for byte, including all frames and partial responses.
+    for seed in 0..fuzz::iterations(64) {
+        let rng = &mut Rng::new(seed);
+        let node = arbitrary(rng);
+        let binary = protobuf(&node, &mut Style(Some(rng)));
+        let json = json(&node, &mut Style(Some(rng))).into_bytes();
+        for body in [binary, json] {
+            let end = rng.below(body.len() as u64) as usize;
+            let damaged = fuzz::mutate(rng, &body);
+            for input in [&body[..], &body[..end], &damaged] {
+                parity.add("export", input, &dump(decode(input)));
+            }
+        }
+    }
     for body in &golden {
         parity.add("export", body, &dump(decode(body)));
         assert!(check(body) > 1 << 32);

@@ -60,23 +60,36 @@ impl<'a> Parts<'a> {
         let positive = runs(self.positive.unwrap_or(&[]))?;
         let negative = runs(self.negative.unwrap_or(&[]))?;
         let zeros = self.zero_count.unwrap_or(0);
-        let bounds = self.bounds();
-        let has_bounds = self.min.is_some() || self.max.is_some();
-        let supplied_bounds = bounds.is_some();
-        match ExpHistogram::from_owned_runs(scale, limit, threshold, zeros, positive, negative, count, sum, bounds) {
-            Ok(histogram) => return Ok((histogram, has_bounds && !supplied_bounds)),
-            Err(SketchError::InvalidBounds) if supplied_bounds => {}
-            Err(error) => return Err(stop(error)),
-        }
-        let positive = runs(self.positive.unwrap_or(&[]))?;
-        let negative = runs(self.negative.unwrap_or(&[]))?;
-        let histogram = ExpHistogram::from_owned_runs(scale, limit, threshold, zeros, positive, negative, count, sum, None).map_err(stop)?;
-        Ok((histogram, true))
+        let bounds = match self.bounds() {
+            Some(bounds) if count != 0
+                && fits(bounds.max(), false, &positive, &negative, scale, threshold, zeros)
+                && fits(bounds.min(), true, &negative, &positive, scale, threshold, zeros) => Some(bounds),
+            _ => None,
+        };
+        let dropped = bounds.is_none() && (self.min.is_some() || self.max.is_some());
+        let histogram = ExpHistogram::from_owned_runs(scale, limit, threshold, zeros, positive, negative, count, sum, bounds).map_err(stop)?;
+        Ok((histogram, dropped))
     }
 
     fn bounds(&self) -> Option<Bounds> {
         Bounds::new(Finite::from_bits(self.min?)?, Finite::from_bits(self.max?)?).ok()
     }
+}
+
+/// Decide whether to omit the exporter's extrema before transferring the runs.
+/// Match metrics_sketch::exp::extreme. The sketch still validates the whole
+/// histogram, including retained bounds, in from_owned_runs.
+fn fits(value: Finite, lower: bool, outer: &[BucketRun], inner: &[BucketRun], scale: Scale, threshold: NonNegativeFinite, zeros: u64) -> bool {
+    let (run, negative) = match outer.last() {
+        Some(run) => (run, lower),
+        None if zeros != 0 => return value.bits() % (1u64 << 63) <= threshold.bits(),
+        None => match inner.first() {
+            Some(run) => (run, !lower),
+            None => return false,
+        },
+    };
+    let sign = 1u64 << 63;
+    value.bits() % sign != 0 && (value.bits() >= sign) == negative && metrics_sketch::bucket_index(value, scale) == run.offset
 }
 
 fn stop(error: SketchError) -> Stop {
@@ -91,46 +104,59 @@ fn signed(value: Option<u64>) -> Result<i32, OtlpError> {
     i32::try_from(metrics_core::unzigzag(value.unwrap_or(0))).map_err(|_| OtlpError::Malformed)
 }
 
-/// Bucket counts come packed, or each with its own tag from OpenTelemetry .NET.
+#[derive(Drop)]
+struct Runs {
+    next: usize,
+    runs: Vec<BucketRun>,
+}
+
 fn runs(data: &[u8]) -> Result<Vec<BucketRun>, Stop> {
+    let mut out = Runs { next: 0, runs: Vec::new() };
     let mut offset = None;
+    let mut failure = None;
     let mut cursor = Cursor::new(data);
     for _ in 0..data.len() {
         let Some(field) = cursor.next()? else { break; };
         if field.number == 1 { once(&mut offset, field.value.varint()?)?; }
-    }
-    let mut out = Runs { next: signed(offset)? as i64, runs: Vec::new() };
-    let mut cursor = Cursor::new(data);
-    for _ in 0..data.len() {
-        let Some(field) = cursor.next()? else { break; };
-        if field.number != 2 { continue; }
-        match field.value {
-            Value::Varint(count) => out.push(count)?,
-            value => {
-                let packed = value.bytes()?;
-                let mut counts = Cursor::new(packed);
-                for _ in 0..packed.len() {
-                    if counts.is_done() { break; }
-                    out.push(counts.varint()?)?;
-                }
+        // Outer framing and offset errors precede any count error. Within
+        // the counts, a late offset can overflow an earlier nonzero run.
+        if field.number == 2 && failure.is_none() {
+            match out.counts(field.value) {
+                Err(Stop::Request(OtlpError::Allocation)) => return Err(Stop::Request(OtlpError::Allocation)),
+                Err(error) => failure = Some(error),
+                Ok(()) => {}
             }
         }
     }
+    let offset = signed(offset)?;
+    if offset != 0 {
+        for run in &mut out.runs {
+            run.offset = run.offset.checked_add(offset).ok_or(Stop::Point(Reason::Histogram))?;
+        }
+    }
+    if let Some(error) = failure { return Err(error); }
     Ok(out.runs)
 }
 
-#[derive(Drop)]
-struct Runs {
-    next: i64,
-    runs: Vec<BucketRun>,
-}
-
 impl Runs {
+    /// Bucket counts come packed, or each with its own tag from OpenTelemetry .NET.
+    fn counts(&mut self, value: Value) -> Result<(), Stop> {
+        if let Value::Varint(count) = value { return self.push(count); }
+        let packed = value.bytes()?;
+        let mut counts = Cursor::new(packed);
+        for _ in 0..packed.len() {
+            if counts.is_done() { break; }
+            self.push(counts.varint()?)?;
+        }
+        Ok(())
+    }
+
     fn push(&mut self, count: u64) -> Result<(), Stop> {
-        let offset = self.next;
+        let index = self.next;
         self.next = self.next.saturating_add(1);
         if count == 0 { return Ok(()); }
-        let offset = i32::try_from(offset).map_err(|_| Stop::Point(Reason::Histogram))?;
+        // There is at least one input byte for each index.
+        let offset = i32::try_from(index).map_err(|_| Stop::Point(Reason::Histogram))?;
         if self.runs.len() >= MAX_BUCKETS { return Err(Stop::Point(Reason::Histogram)); }
         self.runs.try_push(BucketRun { offset, count }).map_err(|_| Stop::Request(OtlpError::Allocation))
     }

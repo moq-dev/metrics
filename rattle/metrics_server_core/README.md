@@ -41,7 +41,7 @@ Whatever two readers of HTTP could take for different requests is refused: bodie
 }
 ```
 
-- `track` is the name of the plan as a [MoQ track](../metrics_serve/README.md). It is the same for everyone who asks the same, and has no range in it. The values follow the same rules as the live track. Numeric sums, averages and counts can slide directly over ordered columns. Plans that need admission, ranking or bucket state use the live evaluator and track changes in visible groups.
+- `track` is the name of the plan as a [MoQ track](../metrics_serve/README.md). It is the same for everyone who asks the same, and has no range in it. The values follow the same rules as the live track. Numeric sums, averages, counts, minima and maxima can slide directly over ordered columns. Plans that need admission, ranking or bucket state use the live evaluator and track changes in visible groups.
 - `resolution_ms` is the width of the coarsest blocks that were read, and 1 for raw ones and the window. Once the raw blocks are gone, only steps of whole minutes or hours have an answer, and a `rate` or `increase` also needs such a window. All else is refused as `resolution_unavailable`.
 - Steps that a rollup could answer have what came before the step, but not what is at that very millisecond. It is in the next step, since a bucket ends right before the next one begins. So an answer is the same before and after its samples are rolled up. All other steps, and the live track, have that millisecond too.
 - `quality` says what may be missing or folded, at the scope where it is. Trouble at scopes that the plan doesn't have isn't in it.

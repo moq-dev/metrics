@@ -1,7 +1,7 @@
 //! Who sent a frame, and what tells the series and tenants of its samples from others.
 
 use metrics_block::BlockHash;
-use metrics_core::{Grant, PrincipalRole, Scope};
+use metrics_core::{DataQuality, Grant, PrincipalRole, Scope};
 use metrics_ring::{Source, StreamKind};
 use metrics_ring::identity::Stamped;
 use metrics_wire::{Batch, WireError};
@@ -70,7 +70,12 @@ impl FrameSource {
     pub fn decode(bytes: &[u8]) -> Result<FrameSource, StoreError> {
         let mut fields = Fields::new(bytes);
         let emitter_id = fields.u64()?;
-        let grant = if fields.flag()? { Grant::parse(fields.text()?).map_err(|_| StoreError::Invalid)? } else { Grant::root() };
+        let grant = if fields.flag()? {
+            Grant::parse(fields.text()?).map_err(|error| match error {
+                metrics_core::CoreError::Allocation => StoreError::Allocation,
+                metrics_core::CoreError::Invalid => StoreError::Invalid,
+            })?
+        } else { Grant::root() };
         let role = match fields.u8()? { 0 => PrincipalRole::Tenant, 1 => PrincipalRole::Relay, 2 => PrincipalRole::System, _ => return Err(StoreError::Corrupt) };
         let mut labels = Vec::new();
         for _ in 0..fields.u32()? {
@@ -141,6 +146,9 @@ pub struct Envelope {
     pub(crate) frames: Vec<Vec<u8>>,
     /// What each of the frames has.
     pub(crate) batches: Vec<Batch>,
+    /// Losses from authorized samples omitted before framing, ordered by scope and flag.
+    pub(crate) losses: Vec<(Scope, DataQuality, u64, u64)>,
+    pub(crate) loss_bytes: usize,
     /// The digest of an HTTP request, and until when a repeat of it is told apart.
     pub(crate) request: Option<(u128, u64)>,
 }
@@ -154,7 +162,7 @@ impl Envelope {
             ring_source: FrameSource::decode(source)?.into_ring_source(),
             frames: Vec::new(),
             batches: Vec::new(),
-            request: None,
+            request: None, losses: Vec::new(), loss_bytes: 0,
         })
     }
 
@@ -169,6 +177,25 @@ impl Envelope {
         self.batches.try_reserve(1).map_err(|_| StoreError::Allocation)?;
         self.frames.try_push(bytes).map_err(|_| StoreError::Allocation)?;
         self.batches.try_push(batch).map_err(|_| StoreError::Allocation)
+    }
+
+    /// One inclusive range per scope and flag. Only the authenticated source can mark a scope.
+    /// Batches and marks share the same admission, log and commit boundary.
+    pub fn note_loss(&mut self, name: &str, flag: DataQuality, first: u64, last: u64) -> Result<(), StoreError> {
+        if first > last || last == u64::MAX || name.len() > metrics_wire::model::MAX_SCOPE_BYTES { return Err(StoreError::Invalid); }
+        if flag != DataQuality::TYPE_MISMATCH_SKIPPED && flag != DataQuality::CARDINALITY_SHED && flag != DataQuality::LATE_OR_LAGGED { return Err(StoreError::Invalid); }
+        if let Some((previous, prior, _, _)) = self.losses.last() {
+            if (previous.as_str(), prior.bits()) >= (name, flag.bits()) { return Err(StoreError::Invalid); }
+        }
+        let scope = Scope::from_string(copy_text(name)?).ok_or(StoreError::Invalid)?;
+        if !self.source.may_write(&scope, "") { return Err(StoreError::Unauthorized); }
+        // Charge a whole partition even if other marks share it. The fixed part
+        // covers the footer metadata, write span, counts, range and quality.
+        let bytes = 4 * 10 + 2 + 10 * 5 + 5 * 10 + 6;
+        let charge = name.len().saturating_mul(2).saturating_add(bytes);
+        self.losses.try_push((scope, flag, first, last)).map_err(|_| StoreError::Allocation)?;
+        self.loss_bytes = self.loss_bytes.saturating_add(charge);
+        Ok(())
     }
 
     /// Reserve before logging. Count repeated dictionary strings and a page per group/event, so the
@@ -190,7 +217,7 @@ impl Envelope {
                 for field in event.fields() { bytes = bytes.saturating_add(5).saturating_add(field.key().len() as u64); }
             }
         }
-        bytes
+        bytes.saturating_add(self.loss_bytes as u64)
     }
 
     /// The quota is a property of the authenticated grant, never the frame.

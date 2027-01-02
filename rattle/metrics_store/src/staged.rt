@@ -5,7 +5,7 @@ use metrics_compact::{CompactError, RawSample, Samples};
 use metrics_core::{DataQuality, Scope, TimeRange};
 use metrics_ring::StreamKind;
 use metrics_ring::identity::Stamped;
-use crate::codec::{copy_text, of_block};
+use crate::codec::{copy_text, of_block, put_bytes, put_u64, put_u8};
 use crate::coverage::Anchor;
 use crate::error::StoreError;
 use crate::press::Press;
@@ -120,6 +120,7 @@ impl StagedTenant {
             self.marks.insert(id, Mark { scope, quality, folded: None, shed: None, late: None })?;
         }
         let mark = self.marks.get_mut(id).ok_or(StoreError::Invalid)?;
+        if mark.scope.as_ref().map_or("", |scope| scope.as_str()) != name { return Err(StoreError::Invalid); }
         mark.quality = mark.quality.union(quality);
         if quality.contains(DataQuality::OVERFLOW_FOLDED) { mark.folded = live; }
         if quality.contains(DataQuality::CARDINALITY_SHED) { mark.shed = live; }
@@ -167,7 +168,25 @@ impl Staged {
 
     pub(crate) fn tenant(&mut self, scope: &str, batch: Option<BlockHash>) -> Result<&mut StagedTenant, StoreError> {
         let name = tenant_of(scope);
-        let id = name_id(name)?;
+        self.partition(name_id(name)?, name, batch)
+    }
+
+    /// A parser loss has no cursor or import. It shares a footer only with
+    /// marks of precisely the same tenant and interval, never with data.
+    pub(crate) fn loss_partition(&mut self, name: &str, first: u64, last: u64) -> Result<&mut StagedTenant, StoreError> {
+        if first > last || last == u64::MAX { return Err(StoreError::Corrupt); }
+        let mut key = Vec::new();
+        put_u8(&mut key, 0)?;
+        put_bytes(&mut key, name.as_bytes())?;
+        put_u64(&mut key, first)?;
+        put_u64(&mut key, last)?;
+        let tenant = self.partition(BlockHash::of(&key).map_err(of_block)?, name, None)?;
+        if tenant.times.has_any() && (tenant.times.first_ms != first || tenant.times.last_ms != last) { return Err(StoreError::Corrupt); }
+        tenant.times = Times { first_ms: first, last_ms: last };
+        Ok(tenant)
+    }
+
+    fn partition(&mut self, id: BlockHash, name: &str, batch: Option<BlockHash>) -> Result<&mut StagedTenant, StoreError> {
         if !self.tenants.has(id) {
             let fresh = StagedTenant {
                 scope: Scope::from_string(copy_text(name)?), series: Table::new(), events: Table::new(), marks: Table::new(), imports: Vec::new(), times: Times::new(),
@@ -175,6 +194,7 @@ impl Staged {
             self.tenants.insert(id, fresh)?;
         }
         let tenant = self.tenants.get_mut(id).ok_or(StoreError::Invalid)?;
+        if tenant.scope.as_ref().map_or("", |scope| scope.as_str()) != name { return Err(StoreError::Invalid); }
         if let Some(batch) = batch { if tenant.imports.last() != Some(&batch) { tenant.imports.try_push(batch).map_err(|_| StoreError::Allocation)?; } }
         Ok(tenant)
     }
@@ -240,10 +260,14 @@ impl Staged {
         self.bytes = self.bytes.saturating_add(incoming.bytes);
         for (id, fresh) in incoming.tenants.into_items() {
             let Some(tenant) = self.tenants.get_mut(id) else { self.tenants.insert(id, fresh)?; continue; };
+            if tenant.scope != fresh.scope { return Err(StoreError::Corrupt); }
             if fresh.times.has_any() { tenant.times.add(fresh.times.first_ms); tenant.times.add(fresh.times.last_ms); }
             for import in fresh.imports { tenant.imports.try_push(import).map_err(|_| StoreError::Allocation)?; }
             for (key, mark) in fresh.marks.into_items() {
-                if let Some(old) = tenant.marks.get_mut(key) { old.quality = old.quality.union(mark.quality); }
+                if let Some(old) = tenant.marks.get_mut(key) {
+                    if old.scope != mark.scope { return Err(StoreError::Corrupt); }
+                    old.quality = old.quality.union(mark.quality);
+                }
                 else { tenant.marks.insert(key, mark)?; }
             }
             for (key, event) in fresh.events.into_items() { tenant.events.insert(key, event)?; }
@@ -256,7 +280,7 @@ impl Staged {
         Ok(())
     }
 
-    /// Takes everything out as one block for each tenant, whose pages are yet to be compressed.
+    /// Takes everything out as one block for each partition, whose pages are yet to be compressed.
     pub(crate) fn take(&mut self, layout: Layout, press: &mut Press, span: Option<CursorSpan>) -> Result<(), StoreError> {
         let staged = std::mem::replace(self, Staged::new());
         for (_, mut tenant) in staged.tenants.into_items() {

@@ -9,7 +9,8 @@ use metrics_core::{Scope, TimeRange};
 use metrics_query::{AuthorizedPlan, QueryError};
 use metrics_ring::{BackpressureReason, CollectorTime, CommitSummary, HashSeed, HotRing, IngestOutcome, Limits, LimitsConfig, PointKind, RingError, RingInitError, SealToken, SeriesKey, StreamKind};
 use metrics_ring::table::Window;
-use metrics_ring::write::Outcome;
+use metrics_ring::write::{Dropped, Outcome};
+use crate::dedup::Receipt;
 use metrics_ring::identity::Stamped;
 use metrics_wire::SamplePointValue;
 use metrics_wire::model::{Label, SeriesGroup};
@@ -149,6 +150,8 @@ struct Append {
     owner: Option<String>,
     retirements: usize,
     summary: CommitSummary,
+    dropped_histograms: u32,
+    receipt: Option<Receipt>,
     /// Exclusive ends in Window::samples and Window::events. None for a repeated frame.
     ends: Vec<Option<(usize, usize)>>,
 }
@@ -293,7 +296,7 @@ impl Engine {
         let id = envelope.source.emitter_id();
         let before = self.dedup.emitter(id);
         let mut emitter = None;
-        let mut history = 0u64;
+        let mut history = envelope.loss_bytes as u64;
         for (batch, bytes) in envelope.batches.iter().zip(&envelope.frames) {
             if !fresh_batch(before, &mut emitter, id, batch, now_ms)? { continue; }
             if self.window.get().has_jumped(now) { return Err(StoreError::ClockJump); }
@@ -349,6 +352,41 @@ impl Engine {
             &append.staged, emitter, emitters, append.retirements, &append.ends)
     }
 
+    /// Resolve the original histogram markers against the very same trace
+    /// encoded in the log. History was already resolved by staging, so skip
+    /// the corresponding late entries in the live trace.
+    pub fn prepared_receipt(&mut self, envelope: &Envelope, histogram_ends: &[(usize, usize, usize)]) -> Option<Receipt> {
+        let append = self.append.as_mut()?;
+        let summary = append.summary;
+        let mut dropped_histograms = append.dropped_histograms;
+        if summary.dropped() > summary.unmatched_ends {
+            let mut from = 0;
+            for (index, (batch, end)) in envelope.batches.iter().zip(&append.ends).enumerate() {
+                let Some((to, _)) = end else { continue; };
+                for item in self.window.samples().get(from..*to)? {
+                    let Outcome::Dropped(reason) = &item.outcome else { continue; };
+                    if matches!(reason, Dropped::UnmatchedEnd) { continue; }
+                    let point = batch.groups().get(item.group)?.points().get(item.point)?;
+                    if crate::history::is_history(point.timestamp_ms(), append.now_ms, self.window_ms) { continue; }
+                    let histogram = match point.value() {
+                        SamplePointValue::Histogram(_) => true,
+                        SamplePointValue::EndOfSeries => histogram_ends.binary_search_by(|key| key.cmp(&(index, item.group, item.point))).is_ok(),
+                        _ => false,
+                    };
+                    if histogram { dropped_histograms = dropped_histograms.saturating_add(1); }
+                }
+                from = *to;
+            }
+        }
+        let receipt = Receipt { summary, dropped_histograms };
+        append.receipt = Some(receipt);
+        Some(receipt)
+    }
+
+    pub fn request_receipt(&self, envelope: &Envelope) -> Option<Receipt> {
+        self.dedup.receipt(envelope.request?.0)
+    }
+
     pub fn abort_append(&mut self) {
         self.now_ms = self.window.abort().unix_ms();
         self.coverage.abort();
@@ -395,7 +433,7 @@ impl Engine {
         self.staged.append(append.staged)?;
         if let Some(emitter) = append.emitter {
             if let Some(name) = append.owner.as_deref() { self.dedup.retire(name, append.now_ms, append.retirements)?; }
-            self.dedup.install(append.owner.as_deref(), emitter, append.request)?;
+            self.dedup.install(append.owner.as_deref(), emitter, append.request, append.receipt)?;
         }
         if self.coverage.forgotten_ms() > self.dedup.native.forgotten_watermark_ms() { self.settle(); }
         Ok(())
@@ -411,6 +449,7 @@ impl Engine {
         let mut refused = Refused::new();
         let mut ends = Vec::new();
         let mut summary = blank_summary();
+        let mut dropped_histograms = 0u32;
         let id = envelope.source.emitter_id();
         let before = self.dedup.emitter(id);
         let mut emitter = None;
@@ -422,7 +461,7 @@ impl Engine {
             let import = Import { source: &envelope.source, batch, now_ms, window_ms: self.window_ms };
             let mixed = import.has_any_history();
             if mixed {
-                stage(self.window.get(), &mut self.coverage, &self.staged, &mut staged, import, &mut summary)?;
+                stage(self.window.get(), &mut self.coverage, &self.staged, &mut staged, import, &mut summary, &mut dropped_histograms)?;
                 staged.charge(bytes.len());
             }
             self.apply_live(&envelope.ring_source, import, &mut refused, empty, mixed, &mut summary)?;
@@ -432,9 +471,19 @@ impl Engine {
             self.note_full(&mut taken, import)?;
             ends.try_push(Some((self.window.samples().len(), self.window.events().len()))).map_err(|_| StoreError::Allocation)?;
         }
+        // No new persistent state for a send consisting solely of parser errors.
+        // Repeats have already stopped in admit. Refusals discard this provisional history.
+        if summary.stored != 0 || summary.folded != 0 {
+            for (scope, flag, first, last) in &envelope.losses {
+                staged.loss_partition(tenant_of(scope.as_str()), *first, *last)?.note_mark(scope.as_str(), *flag, None)?;
+                taken.times.add(*first);
+                taken.times.add(*last);
+            }
+            staged.charge(envelope.loss_bytes);
+        }
         let owner = match envelope.owner() { Some(name) => Some(crate::codec::copy_text(name)?), None => None };
         let retirements = owner.as_deref().map_or(0, |name| self.dedup.retirements(name, self.config.owner_tables()));
-        Ok(Append { owner, retirements, before: status, now_ms, taken, staged, refused, emitter, request: envelope.request, summary, ends })
+        Ok(Append { owner, retirements, before: status, now_ms, taken, staged, refused, emitter, request: envelope.request, summary, dropped_histograms, receipt: None, ends })
     }
 
     /// Apply one frame and record the refusals and coverage of its accepted points.
@@ -1032,6 +1081,12 @@ impl<'a> RangeReader<'a> {
     pub fn take_batch(&mut self) -> Result<RangeFrame, QueryError> {
         let (found, resolution) = self.reader.take_batch()?;
         Ok(range_frame(found, resolution, self.start_ms, self.until))
+    }
+
+    /// Take exact-scope parser losses before applying matchers that could
+    /// not be pushed into the scan. Otherwise finish/catalog include them.
+    pub fn take_losses(&mut self) -> Result<Vec<(String, metrics_core::DataQuality)>, QueryError> {
+        self.reader.gather.take_losses()
     }
 
     pub fn catalog(self) -> Result<crate::gather::Catalog, QueryError> {

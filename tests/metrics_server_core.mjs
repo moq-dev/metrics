@@ -48,6 +48,10 @@ function conversation(bytes) {
 }
 
 replay(api, "metrics_server_core", {
+	snappy: (bytes) => {
+		const { tag, fields } = api.split(own.decode(api.copy(bytes), 8192n));
+		return tag === "Ok" ? Buffer.from(types.Vec_u8.split(fields[0])).toString("hex") : api.split(fields[0]).tag;
+	},
 	conversation,
 	admission(bytes) {
 		const queue = own.Admission.new(2n, 6n, 2n, 4n, 4n);

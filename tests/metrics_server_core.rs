@@ -4,6 +4,8 @@ mod admission;
 mod alloc;
 #[path = "common/fuzz.rs"]
 mod fuzz;
+#[path = "metrics_server_core/snappy.rs"]
+mod snappy;
 
 use fuzz::{Parity, Rng, cases, mutate, mutate_text};
 use metrics_server_core::{self as core, Gate, Refusal, Server};
@@ -167,10 +169,14 @@ fn asked(query: &str, start_ms: u64, end_ms: Option<u64>) -> String {
 fn read(response: &[u8]) -> (u16, String) {
     let text = std::str::from_utf8(response).unwrap();
     let (head, body) = text.split_once("\r\n\r\n").unwrap();
-    assert!(
-        head.contains(&format!("\r\ncontent-length: {}", body.len())),
-        "{head}"
-    );
+    if head.starts_with("HTTP/1.1 204 ") {
+        assert!(body.is_empty() && !head.contains("content-length:"));
+    } else {
+        assert!(
+            head.contains(&format!("\r\ncontent-length: {}", body.len())),
+            "{head}"
+        );
+    }
     (
         head.strip_prefix("HTTP/1.1 ").unwrap()[..3]
             .parse()
@@ -1152,7 +1158,7 @@ fn each_route_takes_only_who_may_have_it() {
         ("POST", write, "", "x", 401),
         ("POST", write, "read", "x", 403),
         ("POST", write, "gone", "x", 403),
-        ("POST", write, "write", "x", 501),
+        ("POST", write, "write", "x", 415),
         ("POST", "/api/v1/import/prometheus", "read", "x", 403),
         ("POST", "/v1/metrics", "read", "x", 403),
         ("GET", "/", "", "", 401),
@@ -1163,9 +1169,9 @@ fn each_route_takes_only_who_may_have_it() {
         Json::parse(&body);
     }
     let refused_write = send(&mut server, "POST", write, "write", "x");
-    assert_eq!(refused_write.0, 501);
+    assert_eq!(refused_write.0, 415);
     assert!(
-        refused_write.1.contains("\"status\":\"error\""),
+        refused_write.1.contains("unsupported_media_type"),
         "{}",
         refused_write.1
     );
@@ -2042,6 +2048,184 @@ fn ingest_allocation_refusal_can_only_commit_once_or_halt() {
     let duplicate = clean.respond(&bytes).unwrap().unwrap();
     assert!(read(&duplicate).1.contains("\"duplicate\":true"));
 
+    sweep_ingest(bytes, count, accepted, duplicate, None);
+}
+
+// io.prometheus.write.v2.Request with one unscoped counter, encoded
+// as a single literal. Exercise both the parser and durable append.
+fn remote_request(partial: bool) -> Vec<u8> {
+    remote_at(NOW, partial)
+}
+
+fn remote_at(time: u64, partial: bool) -> Vec<u8> {
+    let mut series = b"\x0a\x02\x01\x02\x12\x10\x09".to_vec();
+    series.extend(7f64.to_le_bytes());
+    series.push(16);
+    series.extend(fuzz::varint(time));
+    if partial {
+        // A negative sample with the default timestamp, in the same series.
+        series.extend([18, 9, 9]);
+        series.extend((-1f64).to_le_bytes());
+    }
+    series.extend([42, 2, 8, 1]);
+    remote_literal(series)
+}
+
+fn histogram_request() -> Vec<u8> {
+    // An empty native histogram followed by a native stale marker.
+    let mut series = vec![10, 2, 1, 2, 26, 7, 120];
+    series.extend(fuzz::varint(NOW));
+    series.extend([26, 16, 25]);
+    series.extend(0x7ff0_0000_0000_0002u64.to_le_bytes());
+    series.push(120);
+    series.extend(fuzz::varint(NOW + 1));
+    series.extend([42, 2, 8, 3]);
+    remote_literal(series)
+}
+
+fn remote_literal(series: Vec<u8>) -> Vec<u8> {
+    let mut data = b"\x22\x00\x22\x08__name__\x22\x04hits\x2a".to_vec();
+    data.push(series.len() as u8);
+    data.extend(series);
+    assert!(data.len() <= 60);
+    let mut bytes = format!(
+        "POST /api/v1/write HTTP/1.1\r\nhost: x\r\nauthorization: Bearer write\r\n\
+         content-encoding: snappy\r\nx-prometheus-remote-write-version: 2.0.0\r\n\
+         content-type: application/x-protobuf;proto=io.prometheus.write.v2.Request\r\n\
+         content-length: {}\r\n\r\n",
+        data.len() + 2
+    )
+    .into_bytes();
+    bytes.extend([data.len() as u8, (data.len() as u8 - 1) << 2]);
+    bytes.extend(data);
+    bytes
+}
+
+#[test]
+fn remote_losses_keep_collector_time_through_rollup() {
+    let mut server = server(&format!("{SETTINGS}\nraw-ms 7200000"));
+    // The omitted counter has timestamp zero, outside raw retention.
+    let send = remote_request(true);
+    for _ in 0..2 {
+        assert_eq!(read(&server.respond(&send).unwrap().unwrap()).0, 400);
+    }
+    let verify = |server: &mut Server| {
+        let end = NOW.div_ceil(MINUTE) * MINUTE;
+        let query = "metrics('a', 'hits') | increase(1m) | sum | every 1m | stale 1m";
+        for (time, marked) in [(end - MINUTE, false), (end, true), (end + MINUTE, false)] {
+            let result = ask(server, query, time, Some(time + 1));
+            let flags = result.get("quality").get("flags").items();
+            assert_eq!(flags.len(), usize::from(marked), "{result:?}");
+            if marked {
+                assert_eq!(flags[0].str(), "type_mismatch_skipped");
+            }
+        }
+    };
+    verify(&mut server);
+    let mut now = NOW;
+    wait(&mut server, &mut now, NOW + 4 * HOUR);
+    let mut later = Frame::new(1);
+    later.delta(now, "a", "other", "", 1);
+    server.push(1, "", &later.encode()).unwrap();
+    server.flush().unwrap();
+    assert!(server.compact("a").unwrap() > 0);
+    verify(&mut server);
+}
+
+#[test]
+fn remote_losses_compact_by_retained_bucket() {
+    let settings = format!("{SETTINGS}\nraw-ms 7200000\nminute-ms 21600000\nhour-ms 43200000");
+    let first = NOW.div_ceil(HOUR) * HOUR;
+    // The clean stream has identical samples. Subtract its block count to
+    // measure just the loss footers, independent of sample merge geometry.
+    let run = |partial| {
+        let mut server = server(&settings);
+        let mut now = NOW;
+        for minute in [1, 3, 5, 7, 9, 11] {
+            for second in [0, 15, 30, 45] {
+                let t = first + minute * MINUTE + second * SECOND;
+                wait(&mut server, &mut now, t);
+                let send = remote_at(t, partial);
+                let reply = server.respond(&send).unwrap().unwrap();
+                assert_eq!(read(&reply).0, if partial { 400 } else { 204 });
+                assert_eq!(server.respond(&send).unwrap().unwrap(), reply);
+                server.flush().unwrap();
+            }
+        }
+        let mut counts = Vec::new();
+        for (hours, every, width, buckets) in [
+            (1, "1s", SECOND, vec![(60, true), (61, false), (75, true)]),
+            (4, "1m", MINUTE, vec![(1, true), (2, false), (3, true)]),
+            (9, "1h", HOUR, vec![(0, true), (1, false)]),
+            (14, "1h", HOUR, vec![]),
+        ] {
+            wait(&mut server, &mut now, first + hours * HOUR);
+            let mut later = Frame::new(hours);
+            later.delta(now, "a", "other", "", 1);
+            server.push(1, "", &later.encode()).unwrap();
+            server.flush().unwrap();
+            server.compact("a").unwrap();
+            counts.push(server.block_count());
+            let query = format!(
+                "metrics('a', 'hits') | increase({every}) | sum | every {every} | stale {every}"
+            );
+            for (bucket, marked) in buckets {
+                let end = first + (bucket + 1) * width;
+                let result = ask(&mut server, &query, end, Some(end + 1));
+                let flags = result.get("quality").get("flags").items();
+                assert_eq!(flags.len(), usize::from(partial && marked), "{result:?}");
+                if partial && marked {
+                    assert_eq!(flags[0].str(), "type_mismatch_skipped");
+                }
+            }
+        }
+        counts
+    };
+    let clean = run(false);
+    let lossy = run(true);
+    for ((all, samples), marks) in lossy.iter().zip(clean).zip([24, 6, 1, 0]) {
+        assert_eq!(*all, samples + marks, "{lossy:?}");
+    }
+}
+
+#[test]
+fn remote_allocation_refusal_can_only_commit_once_or_halt() {
+    for (bytes, status, samples) in [
+        (remote_request(false), 204, 1),
+        (remote_request(true), 400, 1),
+        (histogram_request(), 204, 2),
+    ] {
+        let mut clean = server(SETTINGS);
+        let before = alloc::allocations();
+        let accepted = clean.respond(&bytes).unwrap().unwrap();
+        let count = alloc::allocations() - before;
+        assert_eq!(read(&accepted).0, status, "{:?}", read(&accepted));
+        if status == 400 {
+            assert!(read(&accepted).1.contains("\"negative_counter\":1"));
+        }
+        let duplicate = clean.respond(&bytes).unwrap().unwrap();
+        assert_eq!(accepted, duplicate);
+        sweep_ingest(bytes, count, accepted, duplicate, Some(samples));
+    }
+}
+
+fn assert_remote_commit(server: &mut Server, samples: u32) {
+    let (status, body) = send(server, "GET", "/health", "root", "");
+    assert_eq!(status, 200);
+    let health = Json::parse(&body);
+    assert_eq!(health.get("samples").number(), f64::from(samples), "{body}");
+    for key in ["series", "unflushed_records"] {
+        assert_eq!(health.get(key).number(), 1.0, "{key}: {body}");
+    }
+}
+
+fn sweep_ingest(
+    bytes: Vec<u8>,
+    count: u64,
+    accepted: Vec<u8>,
+    duplicate: Vec<u8>,
+    remote: Option<u32>,
+) {
     for refusal in [alloc::Refusal::Once, alloc::Refusal::Onward] {
         for after in 0..count {
             let _step = alloc::Step::new("ingest", "refused allocation", after);
@@ -2050,8 +2234,16 @@ fn ingest_allocation_refusal_can_only_commit_once_or_halt() {
                 let (reply, refused) = alloc::refuse(after, refusal, || server.respond(&bytes));
                 assert!(refused > 0);
                 if let Ok(answer) = reply {
-                    let (status, body) = read(&answer.unwrap());
-                    assert!([401, 503].contains(&status), "{status} {body}");
+                    let answer = answer.unwrap();
+                    let (status, body) = read(&answer);
+                    if matches!(status, 204 | 400) {
+                        // The store may fail to memoize the series digest after
+                        // computing it. Success still requires a full durable write.
+                        assert_eq!(answer, accepted);
+                        assert_remote_commit(&mut server, remote.unwrap());
+                    } else {
+                        assert!([401, 503].contains(&status), "{status} {body}");
+                    }
                 }
                 // Refusal before the log write leaves the request fresh. Failure
                 // publishing the record halts. Losing just the ACK leaves a duplicate.
@@ -2069,6 +2261,9 @@ fn ingest_allocation_refusal_can_only_commit_once_or_halt() {
                         read(&retry)
                     );
                     assert_eq!(server.respond(&bytes).unwrap().unwrap(), duplicate);
+                    if let Some(samples) = remote {
+                        assert_remote_commit(&mut server, samples);
+                    }
                 }
             });
         }
@@ -2522,6 +2717,7 @@ fn floats_are_short_and_come_back() {
 #[test]
 fn hostile_input_is_the_same_everywhere() {
     let mut parity = Parity::new();
+    snappy::parity(&mut parity);
     admission::parity(&mut parity);
     let show = |value: Option<String>| value.unwrap_or("nothing".to_owned());
     let asked = asked(
@@ -2532,6 +2728,12 @@ fn hostile_input_is_the_same_everywhere() {
     let requests = [
         mixed_native_request(),
         mixed_native_request(),
+        remote_request(false),
+        remote_request(false),
+        remote_request(true),
+        remote_request(true),
+        histogram_request(),
+        histogram_request(),
         request("GET", "/health", "root", ""),
         request("POST", "/v1/query", "root", &asked),
         request("POST", "/v1/query", "read", &asked),

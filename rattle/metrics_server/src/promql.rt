@@ -139,8 +139,7 @@ fn project(scope: Option<&Scope>, class: OverflowClass, metric: &str, labels: &[
     Ok(Some(row))
 }
 
-fn convert(frame: RangeFrame) -> Result<Input, QueryError> {
-    let mut quality = DataQuality::EXACT;
+fn convert(frame: RangeFrame, mut quality: DataQuality) -> Result<Input, QueryError> {
     for (_, mark) in frame.quality() { quality = quality.union(*mark); }
     let mut series = Vec::new();
     if frame.series().len() > MAX_SERIES { return Err(QueryError::Limit); }
@@ -199,18 +198,20 @@ impl<'a> Reader<'a> {
         let scan = scan(self.authority, &leaves, None).map_err(query)?;
         let matrix_leaf = expr.node_count() == 1 && leaves.first().and_then(|leaf| leaf.window_ms()).is_some();
         if step.is_some() && matrix_leaf { return Err(query(QueryError::TypeMismatch)); }
+        let mut work = MAX_WORK;
         let input = if leaves.is_empty() {
             if !self.store.steady() { return Ok(None); }
             Input { series: Vec::new(), quality: DataQuality::EXACT }
         } else {
             let stop = end.checked_add(1).ok_or(query(QueryError::Invalid))?;
-            let Some(frame) = self.store.scan(&scan, Some(start.saturating_sub(lookback)), stop, self.deadline)? else { return Ok(None); };
-            convert(frame.finish().map_err(query)?).map_err(query)?
+            let Some(mut frame) = self.store.scan(&scan, Some(start.saturating_sub(lookback)), stop, self.deadline)? else { return Ok(None); };
+            let quality = eval::loss_quality(&leaves, &frame.take_losses().map_err(query)?, &mut work).map_err(query)?;
+            convert(frame.finish().map_err(query)?, quality).map_err(query)?
         };
         if crate::sys::micros() >= self.deadline { return Err(Fault::Timeout); }
         let data = match step {
-            Some(ms) => eval::evaluate_range(expr, self.authority.grant(), scan.selector(), self.store.seeds, &input.series, start, end, ms, stale).map(Answer::Range),
-            None => eval::evaluate_instant(expr, self.authority.grant(), scan.selector(), self.store.seeds, &input.series, start, stale).map(Answer::Instant),
+            Some(ms) => eval::evaluate_range(expr, self.authority.grant(), scan.selector(), self.store.seeds, &input.series, start, end, ms, stale, work).map(Answer::Range),
+            None => eval::evaluate_instant(expr, self.authority.grant(), scan.selector(), self.store.seeds, &input.series, start, stale, work).map(Answer::Instant),
         }.map_err(query)?;
         let matrix = step.is_some() || matrix_leaf;
         Ok(Some(Evaluation { quality: input.quality.union(data.quality()), data, matrix, at: start }))
@@ -232,9 +233,11 @@ impl<'a> Reader<'a> {
         let mut scan = scan(self.authority, &leaves, params.metric.as_deref()).map_err(query)?;
         scan.identities();
         let stop = end.checked_add(1).ok_or(query(QueryError::Invalid))?;
-        let Some(reader) = self.store.scan(&scan, params.start, stop, self.deadline)? else { return Ok(None); };
+        let Some(mut reader) = self.store.scan(&scan, params.start, stop, self.deadline)? else { return Ok(None); };
+        let mut work = MAX_WORK;
+        let losses = eval::loss_quality(&leaves, &reader.take_losses().map_err(query)?, &mut work).map_err(query)?;
         let catalog = reader.catalog().map_err(query)?;
-        let mut quality = catalog.quality;
+        let mut quality = catalog.quality.union(losses);
         let mut series = Vec::new();
         let mut types = Vec::new();
         let mut left = eval::MAX_INPUT_BYTES;
@@ -254,7 +257,6 @@ impl<'a> Reader<'a> {
         }
         let mut selected = Vec::new();
         selected.try_resize(series.len(), false).map_err(|_| query(QueryError::Allocation))?;
-        let mut work = MAX_WORK;
         for leaf in leaves {
             let matched = eval::scan_raw_series(self.authority.grant(), scan.selector(), leaf, self.store.seeds, &series, &mut work).map_err(query)?;
             quality = quality.union(matched.quality);

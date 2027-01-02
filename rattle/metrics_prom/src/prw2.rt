@@ -193,6 +193,7 @@ fn read_series<'a>(data: &[u8], symbols: &[&'a str], series: &mut Series<'a>, co
             }
             2 | 3 if first.is_none() => first = Some(field),
             2 | 3 if next == data.len() => next = start,
+            4 => { field.value.bytes()?; collector.exemplar(); }
             5 => metric = read_type(field.value.bytes()?, metric)?,
             _ => {}
         }
@@ -240,18 +241,21 @@ fn read_series<'a>(data: &[u8], symbols: &[&'a str], series: &mut Series<'a>, co
             _ => continue,
         };
         let Some(times) = times else {
-            collector.drop_sample(scope, Reason::Timestamp)?;
+            collector.drop_sample(scope, Reason::Timestamp, collector.now_ms())?;
             continue;
         };
         if !prepared {
-            collector.drop_sample(scope, Reason::Labels)?;
+            collector.drop_sample(scope, Reason::Labels, times.at_ms)?;
             continue;
         };
         match reading {
             Ok((kind, value)) => {
+                let end = kind == SeriesKind::CumulativeHistogram && matches!(value, metrics_wire::SampleValue::EndOfSeries);
                 collector.push_series(scope, series, kind, times, value, &mut group)?;
+                if histograms { collector.histogram(); }
+                if end { collector.histogram_end(group, times.at_ms, histograms)?; }
             }
-            Err(reason) => collector.drop_sample(scope, reason)?,
+            Err(reason) => collector.drop_sample(scope, reason, times.at_ms)?,
         }
     }
     if floats && histograms { Err(PromError::Invalid) } else { Ok(()) }

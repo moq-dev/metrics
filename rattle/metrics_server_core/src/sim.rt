@@ -41,14 +41,16 @@ impl Server {
         let source = FrameSource::new(emitter_id, grant, role, Labels::empty()).encode().map_err(refusal)?;
         let mut envelope = Envelope::new(&source).map_err(refusal)?;
         envelope.push_frame(frame).map_err(refusal)?;
-        self.take(&envelope, samples).map(|_| ())
+        self.take(&crate::http::PreparedIngest::native(envelope, samples)).map(|_| ())
     }
 
-    fn take(&mut self, envelope: &Envelope, samples: u64) -> Result<metrics_ring::CommitSummary, Refusal> {
+    fn take(&mut self, prepared: &crate::http::PreparedIngest) -> Result<metrics_store::dedup::Receipt, Refusal> {
+        let envelope = &prepared.envelope;
         let record = if let Some(record) = self.engine.prepare_or_flush(envelope)? { record } else {
             self.flush()?;
             self.engine.prepare(envelope)?
         };
+        let dropped_histograms = prepared.check(&mut self.engine)?;
         if self.engine.store().has_log() {
             // The simulated write always succeeds, but reserving its segment may fail.
             if let Err(error) = self.journal.append(self.engine.store()) {
@@ -60,13 +62,14 @@ impl Server {
                 return Err(refusal(error));
             }
         }
-        self.engine.commit_append(samples)
+        let summary = self.engine.commit_append(prepared.samples)?;
+        Ok(metrics_store::dedup::Receipt { summary, dropped_histograms })
     }
 
     /// Takes what the server says of itself.
     pub fn push_own(&mut self) -> Result<(), Refusal> {
         let envelope = self.engine.own_metrics(0).map_err(refusal)?;
-        self.take(&envelope, health::FIGURES as u64).map(|_| ())
+        self.take(&crate::http::PreparedIngest::native(envelope, health::FIGURES as u64)).map(|_| ())
     }
 
     pub fn observe(&mut self, wall_ms: u64, boot_ms: u64) -> Gate { self.engine.observe(Reading::new(wall_ms, boot_ms)) }
@@ -74,12 +77,7 @@ impl Server {
 
     /// Stores all that isn't yet, and says whether there was anything.
     pub fn flush(&mut self) -> Result<bool, Refusal> {
-        let now_ms = self.engine.now_ms();
-        let store = self.engine.store_mut();
-        for _ in 0..MANY {
-            if let Some(done) = self.journal.mock_step(store, &mut self.objects, now_ms).map_err(refusal)? { return Ok(done); }
-        }
-        Err(Refusal::Backpressure)
+        flush(&mut self.engine, &mut self.journal, &mut self.objects).map_err(refusal)
     }
 
     /// Rolls up and merges the blocks of a tenant, deletes those that nobody needs, and says how many steps that took.
@@ -110,7 +108,7 @@ impl Server {
     }
 
     fn serve(&mut self, request: &Request<'_>) -> Result<Response, QueryError> {
-        let Server { engine, auth, objects, .. } = self;
+        let Server { engine, auth, objects, journal } = self;
         let (route, principal) = match route(request, auth, None)? { Ok(found) => found, Err(refused) => return Ok(refused) };
         match route {
             Route::Health => Ok(Response::new(if engine.is_open() { 200 } else { 503 }, health::report(&health::snapshot(engine), "")?)),
@@ -124,26 +122,44 @@ impl Server {
             }
             Route::Query => {
                 if !engine.is_open() { return Response::error(503, "clock_not_confirmed"); }
+                if engine.store().has_unread() { flush(engine, journal, objects).map_err(of_store)?; }
                 match answer(engine, objects, request, principal) { Ok(body) => Ok(Response::new(200, body)), Err(error) => Response::refused(error, false) }
             }
             Route::Ingest => {
-                if request.encoding != crate::http::Encoding::Identity { return Response::error(415, "unsupported_encoding"); }
+                let format = match crate::http::ingest_format(request.path, request.content_type, request.encoding, request.version) {
+                    Ok(format) => format,
+                    Err(_) => return Response::error(415, "unsupported_media_type"),
+                };
+                let decoded = match request.encoding {
+                    crate::http::Encoding::Identity => None,
+                    crate::http::Encoding::Zstd => return Response::error(415, "unsupported_encoding"),
+                    crate::http::Encoding::Snappy => match crate::http::unsnap(request.body, format) {
+                        Ok(bytes) => Some(bytes),
+                        Err(error) => return crate::http::ingest_error(format, error),
+                    }
+                };
                 let (grant, role, id) = match principal.grant() {
                     Grant::Root => (Grant::root(), principal.role(), principal.id()),
                     Grant::Prefix(scope) => (Grant::parse(scope.as_str()).map_err(QueryError::from_core)?, principal.role(), principal.id()),
                 };
-                let prepared = match crate::http::prepare_ingest(request.body, request.content_type, request.emitter, grant, role, id, engine.now_ms()) {
+                let prepared = match crate::http::prepare_ingest(decoded.as_deref().unwrap_or(request.body), format, request.emitter, grant, role, id, engine.now_ms(), engine.quality_window) {
                     Ok(prepared) => prepared,
-                    Err(error) => return crate::http::ingest_error(error),
+                    Err(error) => return crate::http::ingest_error(format, error),
                 };
-                match self.take(&prepared.envelope, prepared.samples) {
-                    Ok(summary) => crate::http::ingest_accepted(summary),
-                    Err(Refusal::Duplicate) => crate::http::ingest_duplicate(),
-                    Err(refusal) => crate::http::ingest_refusal_response(refusal),
-                }
+                let result = self.take(&prepared);
+                prepared.respond(prepared.replay(&self.engine, result))
             },
         }
     }
+}
+
+fn flush(engine: &mut Engine, journal: &mut Journal, objects: &mut MockStore) -> Result<bool, StoreError> {
+    let now_ms = engine.now_ms();
+    let store = engine.store_mut();
+    for _ in 0..MANY {
+        if let Some(done) = journal.mock_step(store, objects, now_ms)? { return Ok(done); }
+    }
+    Err(StoreError::Backpressure)
 }
 
 fn compact(engine: &mut Engine, objects: &mut MockStore, tenant: &str) -> Result<usize, StoreError> {

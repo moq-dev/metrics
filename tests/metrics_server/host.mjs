@@ -126,7 +126,7 @@ export function call(server, method, path, { token, client, body, headers: extra
 		const sent = request({ host: "127.0.0.1", port: server.port, method, path, headers, ca: read("root.pem"), servername: "localhost", agent: false, ...identity(client) }, (response) => {
 			let text = "";
 			response.on("data", (part) => (text += part));
-			response.on("end", () => done({ status: response.statusCode, body: JSON.parse(text), text }));
+			response.on("end", () => done({ status: response.statusCode, body: text ? JSON.parse(text) : null, text, headers: response.headers }));
 		});
 		sent.on("error", fail);
 		sent.end(body);

@@ -36,6 +36,33 @@ A setting that is unknown, repeated, or contradicts another ends the start with 
 
 `SIGTERM` and `SIGINT` close peer connections (including outstanding queries), store everything in blocks, and end with status 0.
 
+## Prometheus Remote Write 2.0
+
+Send `POST /api/v1/write` over HTTPS with a credential that has `push`. For Prometheus 3.x, start with `--enable-feature=st-storage,metadata-wal-records` to send counter starts and types. Add this to `prometheus.yml` and put the bearer token in the named file.
+
+```yaml
+remote_write:
+  - url: https://metrics.example.org/api/v1/write
+    protobuf_message: io.prometheus.write.v2.Request
+    authorization:
+      credentials_file: /etc/prometheus/metrics-token
+    queue_config:
+      retry_on_http_429: true
+```
+
+A prefix credential supplies the default scope. Use the `moq_scope` label for a descendant or to specify a scope with unrestricted credentials. The server checks every series against the grant and role, including samples the [parser](../metrics_prom/README.md) drops. An unauthorized scope or reserved name refuses the request with 403. An untyped float becomes a gauge. A counter without a start establishes a baseline and contributes only subsequent increases.
+
+Send `X-Prometheus-Remote-Write-Version: 2.0.0`, `Content-Type: application/x-protobuf;proto=io.prometheus.write.v2.Request` and `Content-Encoding: snappy` (raw block) or `zstd`. Use `Content-Length`. Remote Write 1.0, other versions and unsupported media or encodings receive 415. The compressed and decoded bodies each have an 8 MiB ceiling. The parser gets eight native batches of up to 1,024 samples each and a combined 16 MiB expanded text budget. The standard 2,000-sample send size fits the [container metrics example](../../tests/metrics_server/remote-write.mjs). A body, parser budget or envelope that cannot fit receives 413. Prometheus discards 413 responses. Reduce `queue_config.max_samples_per_send` for unusually large labels or histograms before sending them.
+
+All batches share one [namespace reservation and retry identity](#threads). A retry with the same credential, optional `X-Moq-Emitter-Id` and decoded protobuf within the retry window counts once, even across a compression change or a frame-log restart.
+
+- Full success returns 204. The three `X-Prometheus-Remote-Write-*-Written` headers count accepted samples, native histograms and exemplars separately. Ending an already absent series succeeds. A gauge NaN, such as an idle summary quantile, means no value. It counts as an accepted sample and in `X-Moq-No-Value-Samples`, without creating a numeric point.
+- An invalid value, unsupported exemplar, permanent series limit or other permanent sample error returns 400. The server commits all valid samples together, reports their written counts and lists the reasons for rejected inputs in JSON `drops`. Prometheus discards the failed inputs. Leave `send_exemplars` disabled. A malformed request or a scope violation rejects the entire send.
+- Byte pressure takes precedence over permanent errors. The server rolls back the whole envelope, including historical samples and quality marks, and returns 429 with zero written. When the store has resolved individual samples, `drops.rolled_back` counts otherwise valid samples. Retry 429 and 5xx responses with backoff, using the same body.
+- A retry in the same process returns the original counts while the request ledger holds them. After a restart, the log and checkpoint preserve request identity but lack the original breakdown. A recognized retry then reports zero new writes and returns 204, or 400 with any permanent errors still evident in the protobuf.
+
+When a send stores samples, native query quality and PromQL warnings also report parser losses for the affected scopes. Each flag covers the first through last dropped sample of that kind in the request. Invalid timestamps, times before raw retention and times beyond the ring’s allowed clock skew use collector time. A query includes its lookback window. After raw retention, compaction combines loss intervals that touch the same minute buckets. After minute retention, it does the same by hour. At most 1,024 scopes can report losses per request. A send containing only parser errors returns the drop counts without creating a log record or block.
+
 ## Prometheus reads
 
 Use the server's HTTPS origin as the Prometheus data source in Grafana. Give it a bearer token or client certificate with [`subscribe`](../metrics_server_core/README.md#who-may-do-what). Each route accepts GET with URL parameters or POST with URL-encoded form data. Encode a literal plus as `%2B`.
@@ -142,17 +169,17 @@ Each namespace gets the following allowances.
 - Up to 65,536 distinct requests in 900 seconds, about 72.8 pushes per second sustained. At ten pushes per second this leaves 56,536 burst slots. Retry state grows on demand.
 - Up to `max-emitters` active senders (1,024 by default). The store protects each watermark for the hot window plus the allowed future skew. Internal writes have a separate allowance.
 
-The [allocator benchmarks](../../tests/metrics_store/bench.rs) on 64-bit Linux measured these costs per namespace. Retry costs average ten namespaces with one active sender each. Peak includes spare capacity, checkpoint construction and flush scratch above the idle engine. Series, connections and uploads have separate budgets.
+The [allocator benchmarks](../../tests/metrics_store/bench.rs) on 64-bit Linux measured these costs per namespace. Retry costs average ten namespaces with one active sender each. Each allocated digest slot includes room for the original written counts and storage drop reasons, even for native requests. Peak includes spare capacity, checkpoint construction and flush scratch above the idle engine. Series, connections and uploads have separate budgets.
 
 | Load | Live bytes | Peak bytes |
 | --- | ---: | ---: |
 | Idle, 2 × 1,024 preallocated sender slots | 335,872 | 335,872 |
-| Steady, 9,000 digests at ten requests/s | 3,166,764 | 4,031,164 |
-| Burst, 65,536 digests | 12,696,108 | 18,987,964 |
+| Steady, 9,000 digests at ten requests/s | 3,691,052 | 4,555,452 |
+| Burst, 65,536 digests | 14,793,260 | 21,085,116 |
 
 At 64 namespaces the sender shares cost 20.5 MiB, about 8% of the 256 MiB ring. The whole idle ring charges 78,382,496 bytes, up from 60,231,328 at ten namespaces. At 128 it charges 100,779,424 bytes, including more root prefixes and their overflow series. The default is the largest power of two that keeps the sender shares below a tenth of the ring. The root prefix allowance grows for larger policies within the configured child and series limits. At the default, declared upload lengths can total 1 GiB across all connections. The server allocates bodies and jobs as they arrive. The shared connection limit still applies.
 
-A full request or sender table returns HTTP 429 on new writes needing a slot. Two retry tables per configured namespace allow one full policy replacement with all outgoing senders still protected. Further rotations can fill the remaining tables. Lowering the setting preserves all checkpoint and log tables for duplicate checks. New writes wait for enough old digests and sender protections to expire, then reclaim only the oldest eligible tables needed to fit. A retry of a committed request returns HTTP 200 with `duplicate: true` and zero counts. A 413 `envelope_too_large` means the write cannot fit even after a flush. Split it into smaller batches before resending.
+A full request or sender table returns HTTP 429 on new writes needing a slot. Two retry tables per configured namespace allow one full policy replacement with all outgoing senders still protected. Further rotations can fill the remaining tables. Lowering the setting preserves all checkpoint and log tables for duplicate checks. New writes wait for enough old digests and sender protections to expire, then reclaim only the oldest eligible tables needed to fit. A retry of a committed native request returns HTTP 200 with `duplicate: true` and zero counts. A 413 `envelope_too_large` means the write cannot fit even after a flush. Split it into smaller batches before resending.
 
 A peer has 10 seconds to send its request or make progress receiving an answer and may be idle for 60 seconds. Time spent queued or executing a query does not count against the peer. Once delivered to the worker, a range answer must also drain within 10 seconds plus a share of the 60-second idle interval proportional to its size (70 seconds for 64 MiB). There are at most 4096 connections, and all the memory of one is bounded. If the limit of open files (`ulimit -n`, or `LimitNOFILE` of systemd) is too low for that, there are fewer, and the start says how many: 32 descriptors and 8 for each worker are kept for files. 4,144 are enough for all with 2 workers. If none is left for a peer, the server doesn't start.
 

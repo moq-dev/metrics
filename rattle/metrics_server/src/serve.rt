@@ -88,26 +88,26 @@ fn authorize(auth: &AuthTable, request: &Request<'_>, certificate: Option<&[u8; 
 
 #[partial]
 #[unconfined]
-pub fn ingest(shared: &Shared, body: &[u8], encoding: metrics_server_core::http::Encoding, content_type: Option<&str>, emitter: Option<&str>, grant: Grant, role: PrincipalRole, principal_id: u64, now_ms: u64) -> Result<Response, Errno> {
+pub fn ingest(shared: &Shared, body: &[u8], encoding: metrics_server_core::http::Encoding, format: http::Format, emitter: Option<&str>, grant: Grant, role: PrincipalRole, principal_id: u64, now_ms: u64) -> Result<Response, Errno> {
     let decoded = match encoding {
         metrics_server_core::http::Encoding::Identity => None,
-        metrics_server_core::http::Encoding::Zstd => Some(match crate::zstd::decompress_bounded(body, metrics_server_core::http::MAX_INGEST_DECODED) {
+        metrics_server_core::http::Encoding::Snappy => Some(match http::unsnap(body, format) {
             Ok(bytes) => bytes,
-            Err(crate::zstd::DecodeError::Allocation) => return http::ingest_error(metrics_server_core::http::IngestError::Allocation).map_err(|_| NO_MEMORY),
-            Err(crate::zstd::DecodeError::Limit) => return http::ingest_error(metrics_server_core::http::IngestError::TooLarge).map_err(|_| NO_MEMORY),
-            Err(crate::zstd::DecodeError::Invalid) => return Response::error(400, "invalid_zstd").map_err(|_| NO_MEMORY),
+            Err(error) => return http::ingest_error(format, error).map_err(|_| NO_MEMORY),
+        }),
+        metrics_server_core::http::Encoding::Zstd => Some(match crate::zstd::decompress_bounded(body, format.limit()) {
+            Ok(bytes) => bytes,
+            Err(crate::zstd::DecodeError::Allocation) => return http::ingest_error(format, http::IngestError::Allocation).map_err(|_| NO_MEMORY),
+            Err(crate::zstd::DecodeError::Limit) => return http::ingest_error(format, http::IngestError::TooLarge).map_err(|_| NO_MEMORY),
+            Err(crate::zstd::DecodeError::Invalid) => return http::ingest_error(format, http::IngestError::InvalidZstd).map_err(|_| NO_MEMORY),
         }),
     };
     let frame = decoded.as_deref().unwrap_or(body);
-    let prepared = match http::prepare_ingest(frame, content_type, emitter, grant, role, principal_id, now_ms) {
+    let prepared = match http::prepare_ingest(frame, format, emitter, grant, role, principal_id, now_ms, shared.store.quality_window) {
         Ok(prepared) => prepared,
-        Err(error) => return http::ingest_error(error).map_err(|_| NO_MEMORY),
+        Err(error) => return http::ingest_error(format, error).map_err(|_| NO_MEMORY),
     };
-    match shared.store.push(&prepared.envelope, prepared.samples) {
-        Ok(summary) => http::ingest_accepted(summary).map_err(|_| NO_MEMORY),
-        Err(metrics_server_core::Refusal::Duplicate) => http::ingest_duplicate().map_err(|_| NO_MEMORY),
-        Err(refusal) => http::ingest_refusal_response(refusal).map_err(|_| NO_MEMORY),
-    }
+    prepared.respond(shared.store.push(&prepared)).map_err(|_| NO_MEMORY)
 }
 
 #[derive(Drop)]
@@ -352,7 +352,7 @@ impl Connection {
                 }
             };
             if let Some(tenant) = upload {
-                if http::ingest_content_type(head.content_type).is_err() {
+                if http::ingest_format(head.path, head.content_type, head.encoding, head.version).is_err() {
                     self.refuse_head(head.len, head.length);
                     self.begin(Response::error(415, "unsupported_media_type").map_err(|_| NO_MEMORY)?)?;
                     return Ok(true);
@@ -495,11 +495,12 @@ fn respond(shared: &Shared, peer: Peer, request: &Request<'_>, certificate: Opti
             http::failure(prom, 503, "query_busy").map_err(|_| NO_MEMORY)?
         }
         Action::Ingest(grant, role, principal_id) => {
+            let format = http::ingest_format(request.path, request.content_type, request.encoding, request.version).map_err(|_| INVALID)?;
             if upload == 0 || revision != upload_revision {
                 return Ok(Some(Response::error(503, "credentials_changed").map_err(|_| NO_MEMORY)?));
             }
             *permit = Some(Permit { revision, prom: false, deadline: u64::MAX });
-            let work = Work::Ingest { grant, role, encoding: request.encoding, principal_id, emitter: request.emitter, content_type: request.content_type, upload, body: request.body };
+            let work = Work::Ingest { grant, role, encoding: request.encoding, principal_id, emitter: request.emitter, format, upload, body: request.body };
             if shared.writes.submit(peer, revision, work)? != 0 { return Ok(None); }
             Response::error(503, "ingest_busy").map_err(|_| NO_MEMORY)?
         },

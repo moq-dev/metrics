@@ -296,6 +296,28 @@ pub(crate) fn charge(left: &mut usize, units: usize) -> Result<(), QueryError>
     Ok(())
 }
 
+/// A dropped sample identifies only its exact scope. Each selector must
+/// satisfy all its scope matchers, including those omitted by pushdown.
+pub fn loss_quality(leaves: &[&Selector], losses: &[(String, DataQuality)], work: &mut usize) -> Result<DataQuality, QueryError> {
+    let mut scratch = crate::regex::Scratch::new();
+    let mut quality = DataQuality::EXACT;
+    for (scope, mark) in losses {
+        let mut selected = leaves.is_empty();
+        for leaf in leaves {
+            let mut matches = true;
+            for matcher in &leaf.matchers {
+                if matcher.key.as_str() == "moq_scope" && !matcher.accepts(scope.as_str(), work, &mut scratch)? {
+                    matches = false;
+                    break;
+                }
+            }
+            if matches { selected = true; break; }
+        }
+        if selected { quality = quality.union(*mark); }
+    }
+    Ok(quality)
+}
+
 fn named(leaf: &Selector, item: &Series, work: &mut usize, scratch: &mut crate::regex::Scratch) -> Result<bool, QueryError> {
     if !leaf.name.is_empty() && leaf.name != item.name { return Ok(false); }
     for m in &leaf.matchers {
@@ -1127,7 +1149,7 @@ fn instant(expr: &Expression, selected: &[Option<Scan>], plans: &[Option<Groupin
 }
 
 pub fn evaluate_instant(expr: &Expression, grant: &Grant, scope: Option<&ScopeSelector>, state: SeededState, series: &[Series],
-                        at: u64, stale_ms: u64) -> Result<Vector, QueryError>
+                        at: u64, stale_ms: u64, remaining: usize) -> Result<Vector, QueryError>
     ensures granted {
         (value : _) (p : _) → result ≡ Ok value → grant.now ≡ core_types.scope-Grant.Prefix p →
         (s : _) × (scope ≡ Some s) × (boundary_prefix p.text s.now.prefix.text ≡ true)
@@ -1135,7 +1157,7 @@ pub fn evaluate_instant(expr: &Expression, grant: &Grant, scope: Option<&ScopeSe
 {
     authorize(grant, scope)?;
     if stale_ms == 0 || stale_ms > MAX_WINDOW_MS { return Err(QueryError::Invalid); }
-    let mut work = MAX_WORK;
+    let mut work = remaining.min(MAX_WORK);
     let selected = scans(expr, grant, scope, state, series, &mut work)?;
     instant(expr, &selected, &[], state, series, at, stale_ms, &mut work, None)
 }
@@ -1239,7 +1261,7 @@ fn plain_range(scan: &Scan, series: &[Series], start: u64, end: u64, step: u64, 
 
 /// Prometheus query_range includes the last step when aligned.
 pub fn evaluate_range(expr: &Expression, grant: &Grant, scope: Option<&ScopeSelector>, state: SeededState, series: &[Series],
-                      start: u64, end: u64, step: u64, stale_ms: u64) -> Result<Matrix, QueryError>
+                      start: u64, end: u64, step: u64, stale_ms: u64, remaining: usize) -> Result<Matrix, QueryError>
     ensures granted {
         (value : _) (p : _) → result ≡ Ok value → grant.now ≡ core_types.scope-Grant.Prefix p →
         (s : _) × (scope ≡ Some s) × (boundary_prefix p.text s.now.prefix.text ≡ true)
@@ -1250,7 +1272,7 @@ pub fn evaluate_range(expr: &Expression, grant: &Grant, scope: Option<&ScopeSele
     if let Some(Node::Leaf(s)) = expr.nodes().last() {
         if s.window.is_some() { return Err(QueryError::TypeMismatch); }
     }
-    let mut work = MAX_WORK;
+    let mut work = remaining.min(MAX_WORK);
     let selected = scans(expr, grant, scope, state, series, &mut work)?;
     if expr.node_count() == 1 {
         if let Some(Some(scan)) = selected.first() {

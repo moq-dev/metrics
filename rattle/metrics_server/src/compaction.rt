@@ -53,8 +53,8 @@ impl Compaction {
         let before = before.map_err(store)?;
         let keys = store_of.objects().list(prefix.as_str(), None).map_err(disk)?;
         let mut compactor = match known { Some(compactor) => compactor, None => match self.first(store_of, prefix.as_str(), &keys)? { Some(compactor) => compactor, None => return Ok(None) } };
-        for key in &keys {
-            if compactor.has(key.as_str()) { continue; }
+        for at in compactor.missing(&keys).map_err(store)? {
+            let key = keys.get(at).ok_or(Fault::Store(StoreError::Invalid))?;
             if rest.sleep(0) { return Ok(None); }
             let tail = store_of.tail(key.as_str())?;
             compactor.add_tail(key.as_str(), tail.bytes(), tail.total(), before).map_err(store)?;
@@ -161,7 +161,7 @@ fn expire(store_of: &Store, rest: &mut Rest, compactor: &mut Compactor) -> Resul
         None => Ok(()),
     };
     store_of.give(held);
-    for key in &gone { compactor.forget(key.as_str()); }
+    compactor.forget(&mut gone).map_err(store)?;
     result
 }
 

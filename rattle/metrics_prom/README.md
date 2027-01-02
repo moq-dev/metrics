@@ -3,12 +3,12 @@
 `metrics_prom` turns what Prometheus and its shippers send into batches of [`metrics_wire`](../metrics_wire/README.md) v4. It reads Prometheus 0.0.4 text, OpenMetrics 1.0 text and Remote Write 2.0 protobuf. It does no I/O: the caller authenticates the peer, bounds and undoes the compression, and stores the batches.
 
 ```rust
-let context = Context { grant: &grant, role, scope: "team/a", run_id, batch_id, now_ms, max_batches: 16 };
+let context = Context { grant: &grant, role, scope: "team/a", run_id, batch_id, now_ms, quality_window: metrics_core::TimeRange::live(0), max_batches: 16 };
 let decoded = decode_prw2(&body, &context)?;
 let decoded = decode_text(&body, TextFormat::OpenMetrics, &context)?;
 ```
 
-`Context` is all that the caller knows about the request. Nothing in it comes from the body.
+`Context` is all that the caller knows about the request. Nothing in it comes from the body. A receiver can set `quality_window` to the interval from its raw retention cutoff through its allowed clock skew. Drops outside that window use `now_ms` for quality reporting.
 
 ## Scopes
 
@@ -34,7 +34,7 @@ Times are stored as they were sent, however old. Text without a time gets `now_m
 
 Native histograms keep their buckets exactly. Prometheus names a bucket by its upper edge and `ExpHistogram` by its lower one, so the offset is one less. The wire carries 160 buckets for each sign. A histogram with more has its scale halved until it fits, which joins neighbors and loses no counts.
 
-Exemplars, help and units are passed over.
+Remote Write counts skipped exemplars and accepted native histogram messages separately for the HTTP response. `no_value()` gives the subset of `invalid_value` representing a gauge with no value. Help and units are passed over.
 
 ## What is left out
 

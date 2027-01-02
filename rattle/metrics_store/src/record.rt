@@ -224,15 +224,20 @@ fn read_history(fields: &mut Fields<'_>, staged: &mut Staged, now: u64) -> Resul
     for _ in 0..fields.u32()? {
         let name = read_text(fields)?;
         if name.is_empty() || tenant_of(name) != name { return Err(StoreError::Corrupt); }
-        let tenant = incoming.tenant(name, None)?;
         let first = fields.u64()?;
         let last = fields.u64()?;
+        let imports = fields.u32()?;
+        let tenant = if imports == 0 { incoming.loss_partition(name, first, last)? } else { incoming.tenant(name, None)? };
         if first <= last { tenant.times.add(first); tenant.times.add(last); }
-        for _ in 0..fields.u32()? { tenant.imports.try_push(fields.hash()?).map_err(|_| StoreError::Allocation)?; }
+        for _ in 0..imports { tenant.imports.try_push(fields.hash()?).map_err(|_| StoreError::Allocation)?; }
         for _ in 0..fields.u32()? {
             let scope = read_text(fields)?;
             if tenant_of(scope) != name { return Err(StoreError::Corrupt); }
             tenant.note_mark(scope, DataQuality::from_bits(fields.u8()?).ok_or(StoreError::Corrupt)?, None)?;
+        }
+        if imports == 0 {
+            if tenant.marks.is_empty() || fields.u32()? != 0 || fields.u32()? != 0 { return Err(StoreError::Corrupt); }
+            continue;
         }
         for _ in 0..fields.u32()? {
             let id = fields.hash()?;
@@ -557,6 +562,6 @@ pub(crate) fn decode(fields: &mut Fields<'_>, header: crate::format::Log<'_>, li
             dedup.retire(name, now, retired)?;
         }
     }
-    if dedup.install(header.owner, header.emitter, header.request)? < header.count { return Err(StoreError::Limit); }
+    if dedup.install(header.owner, header.emitter, header.request, None)? < header.count { return Err(StoreError::Limit); }
     Ok(())
 }

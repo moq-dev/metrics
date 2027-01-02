@@ -8,16 +8,16 @@ use std::sync::{Condvar, Leveled, Mutex};
 
 use metrics_server_core::auth::ReadAuthority;
 use metrics_core::{Grant, SeededState, TimeRange};
-use metrics_ring::CommitSummary;
 use metrics_query::parse::parse_authorized;
 use metrics_server_core::health;
+use metrics_server_core::http::PreparedIngest;
 use metrics_server_core::clock::Reading;
 use metrics_server_core::config::{ConfigError, ServerConfig};
 use metrics_server_core::engine::{Engine, Gate, Refusal};
 use metrics_store::engine::RangeReader;
 use metrics_store::RawScan;
 use metrics_server_core::question::{Asked, Question};
-use metrics_store::{BlockCache, Fetch, PageSpan, Envelope, Journal, Persist, Recovery, Reload, RangeFrame, StoreError, StreamId};
+use metrics_store::{BlockCache, Fetch, PageSpan, Journal, Persist, Recovery, Reload, RangeFrame, StoreError, StreamId};
 use metrics_block::{BlockHash, Codec};
 use crate::disk::{Log, Objects, join};
 use crate::fault::{Fault, disk, query, store};
@@ -57,6 +57,7 @@ struct Slot {
 
 pub struct Store {
     pub(crate) seeds: SeededState,
+    pub(crate) quality_window: (u64, u64),
     held: Mutex<Slot, Leveled>,
     changed: Condvar,
     cache: Mutex<BlockCache, Leveled>,
@@ -96,11 +97,12 @@ impl Store {
         let objects = Objects::open(data.child("blocks").map_err(disk)?).map_err(disk)?;
         objects.load_expired(engine.store_mut()).map_err(disk)?;
         let seeds = engine.seeds();
+        let quality_window = engine.quality_window;
         let held = Held {
             engine, pins: Vec::new(), last_pin: 0, log, journal: Journal::new(), error: None,
         };
         let slot = Slot { health: (health::snapshot(&held.engine), None), writer: Some(held) };
-        Ok(Store { seeds, held: Mutex::with_level(slot), changed: Condvar::new(), cache: Mutex::with_level(BlockCache::seeded(cache_bytes, seed).map_err(store)?), objects })
+        Ok(Store { seeds, quality_window, held: Mutex::with_level(slot), changed: Condvar::new(), cache: Mutex::with_level(BlockCache::seeded(cache_bytes, seed).map_err(store)?), objects })
     }
 
     #[partial]
@@ -155,9 +157,10 @@ impl Store {
     /// without a log.
     #[partial]
     #[unconfined]
-    pub fn push(&self, envelope: &Envelope, samples: u64) -> Result<CommitSummary, Refusal> {
+    pub fn push(&self, prepared: &PreparedIngest) -> Result<metrics_store::dedup::Receipt, Refusal> {
         let mut held = self.take();
-        let result = held.push(self, envelope, samples);
+        let result = held.push(self, prepared);
+        let result = prepared.replay(&held.engine, result);
         if result.is_err() { held.engine.totals.refused = held.engine.totals.refused.saturating_add(1); }
         self.give(held);
         result
@@ -499,10 +502,11 @@ impl Held {
 
     #[partial]
     #[unconfined]
-    fn push(&mut self, store_of: &Store, envelope: &Envelope, samples: u64) -> Result<CommitSummary, Refusal> {
+    fn push(&mut self, store_of: &Store, prepared: &PreparedIngest) -> Result<metrics_store::dedup::Receipt, Refusal> {
         if self.engine.is_open() && !self.is_steady() { return Err(Refusal::ClockJump); }
         // A record that nobody knows the end of has to be gone before the log goes on.
         if let Err(fault) = self.mend() { self.error = Some(fault); return Err(Refusal::Backpressure); }
+        let envelope = &prepared.envelope;
         let record = if let Some(record) = self.engine.prepare_or_flush(envelope)? { record } else {
             if let Err(fault) = self.flush(store_of) {
                 self.error = Some(fault);
@@ -510,6 +514,7 @@ impl Held {
             }
             self.engine.prepare(envelope)?
         };
+        let dropped_histograms = prepared.check(&mut self.engine)?;
         if self.engine.store().has_log() {
             if let Err(fault) = self.write(record.as_slice()) {
                 self.engine.abort_append();
@@ -518,7 +523,8 @@ impl Held {
                 return Err(Refusal::Backpressure);
             }
         }
-        self.engine.commit_append(samples)
+        let summary = self.engine.commit_append(prepared.samples)?;
+        Ok(metrics_store::dedup::Receipt { summary, dropped_histograms })
     }
 
     #[partial]

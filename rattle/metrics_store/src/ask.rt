@@ -58,6 +58,10 @@ struct Filter { name: Option<String>, predicates: Predicates, scope: Option<Pred
 impl Filter {
     fn accepts(&self, metric: &str, path: &str, overflow: bool) -> Match {
         if self.name.as_deref().is_some_and(|n| n != metric) { return Match::No; }
+        self.accepts_path(path, overflow)
+    }
+
+    fn accepts_path(&self, path: &str, overflow: bool) -> Match {
         let Some(op) = &self.scope else { return Match::Yes; };
         if let Some(glob) = &self.path {
             if glob.matches(path, false) { return Match::Yes; }
@@ -182,6 +186,15 @@ impl<'a> Ask<'a> {
             if let Grant::Prefix(prefix) = scan.access.grant() { return metrics_core::scope::at_boundary(prefix.as_str(), scope); }
         }
         true
+    }
+
+    /// Parser losses describe this exact scope. Also honor projected
+    /// moq_scope predicates, which are separate from the grant.
+    pub(crate) fn accepts_loss(&self, scope: &str) -> bool {
+        if self.selector().is_some_and(|selector| !selector.matches(scope, false)) { return false; }
+        let Ask::Scan(scan) = self else { return self.wants() == Wants::Points; };
+        matches!(scan.first.accepts_path(scope, false), Match::Yes)
+            || scan.alternatives.iter().any(|filter| matches!(filter.accepts_path(scope, false), Match::Yes))
     }
 
     pub(crate) fn wants(&self) -> Wants {

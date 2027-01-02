@@ -17,7 +17,8 @@ use crate::table::Table;
 use crate::expiry::{Expired, Intact};
 use crate::tiers::{Block, RetentionHorizons, choose, is_lacking, overlaps};
 
-/// Names of one listing. A tenant has far fewer blocks, as compaction merges them.
+/// Names across the entire read, including all visible tenants for a root
+/// scan. Each distinct loss interval still inside raw retention uses a slot.
 const MAX_LISTED: usize = 1 << 20;
 const HOUR_MS: u64 = 3_600_000;
 
@@ -60,7 +61,7 @@ pub(crate) struct Reader {
     is_planned: bool,
     /// The coarsest tier of what is read.
     resolution: Resolution,
-    gather: Gather,
+    pub(crate) gather: Gather,
     has_counted: bool,
     has_mismatched: bool,
 }
@@ -356,7 +357,11 @@ impl Reader {
         let index = &block.index;
         for mark in index.qualities() {
             let scope = index.text(mark.scope()).ok_or(QueryError::Invalid)?;
-            self.gather.mark(scope, ask.part_of(scope, mark.quality().ok_or(QueryError::Invalid)?))?;
+            // A parser knows the exact scope. Unlike ring overflow, it never
+            // represents children which failed to get their own scope.
+            if block.provenance.is_empty() && !ask.accepts_loss(scope) { continue; }
+            let separate = block.provenance.is_empty() && matches!(ask, Ask::Scan(_));
+            self.gather.note(scope, ask.part_of(scope, mark.quality().ok_or(QueryError::Invalid)?), separate)?;
         }
         if ask.wants() == Wants::Events || index.chunk_count() == 0 { return Ok(()); }
         let chosen = ask.candidates(index, self.range)?;

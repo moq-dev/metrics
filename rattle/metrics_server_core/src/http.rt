@@ -5,8 +5,9 @@
 
 use metrics_query::QueryError;
 use metrics_block::BlockHash;
-use metrics_core::{Grant, PrincipalRole};
+use metrics_core::{DataQuality, Grant, PrincipalRole, TimeRange};
 use metrics_ring::CommitSummary;
+use metrics_store::dedup::Receipt;
 use metrics_store::{Envelope, FrameSource, StoreError};
 use metrics_wire::{Batch, Labels, SeriesKind, WireError};
 use metrics_wire::model::MAX_FRAME_BYTES;
@@ -24,13 +25,22 @@ pub const MAX_INGEST_BODY: usize = MAX_FRAME_BYTES;
 /// The largest native ingest body after bounded decompression.
 pub const MAX_INGEST_DECODED: usize = MAX_FRAME_BYTES;
 /// The most bytes of one request, so more never have to be kept.
-pub const MAX_REQUEST: usize = MAX_HEAD + MAX_INGEST_BODY;
+pub const MAX_REQUEST: usize = MAX_HEAD + metrics_prom::MAX_REQUEST_BYTES;
 
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub enum Method { Get, Post }
 
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
-pub enum Encoding { Identity, Zstd }
+pub enum Encoding { Identity, Zstd, Snappy }
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum Format { Native, RemoteWrite }
+
+impl Format {
+    pub fn limit(self) -> usize {
+        match self { Format::Native => MAX_INGEST_DECODED, Format::RemoteWrite => metrics_prom::MAX_REQUEST_BYTES }
+    }
+}
 
 /// The request line and headers, available before the body is read.
 #[derive(Copy, Clone, Drop)]
@@ -40,6 +50,7 @@ pub struct Head<'a> {
     pub token: Option<&'a str>,
     pub length: usize,
     pub encoding: Encoding,
+    pub version: Option<&'a str>,
     pub content_type: Option<&'a str>,
     pub emitter: Option<&'a str>,
     pub keeps: bool,
@@ -53,6 +64,7 @@ pub struct Request<'a> {
     pub path: &'a str,
     pub token: Option<&'a str>,
     pub encoding: Encoding,
+    pub version: Option<&'a str>,
     pub content_type: Option<&'a str>,
     pub emitter: Option<&'a str>,
     pub body: &'a [u8],
@@ -63,7 +75,7 @@ pub struct Request<'a> {
 }
 
 #[derive(Eq, PartialEq, Drop)]
-pub struct Response { pub status: u16, pub body: String }
+pub struct Response { pub status: u16, pub body: String, pub written: Option<(u64, u64, u64)> }
 
 fn is_token(byte: u8) -> bool { byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte) }
 
@@ -85,6 +97,7 @@ struct Headers<'a> {
     length: Option<usize>,
     encoding: Encoding,
     has_encoding: bool,
+    version: Option<&'a str>,
     content_type: Option<&'a str>,
     emitter: Option<&'a str>,
     has_host: bool,
@@ -92,7 +105,7 @@ struct Headers<'a> {
 }
 
 fn headers<'a>(head: &'a str) -> Result<Headers<'a>, u16> {
-    let mut found = Headers { token: None, length: None, encoding: Encoding::Identity, has_encoding: false, content_type: None, emitter: None, has_host: false, closes: false };
+    let mut found = Headers { token: None, length: None, encoding: Encoding::Identity, has_encoding: false, version: None, content_type: None, emitter: None, has_host: false, closes: false };
     let mut count = 0usize;
     for line in head.split("\r\n") {
         if line.is_empty() { continue; }
@@ -108,7 +121,7 @@ fn headers<'a>(head: &'a str) -> Result<Headers<'a>, u16> {
         } else if name.eq_ignore_ascii_case("content-length") {
             if found.length.is_some() { return Err(400); }
             let Some(length) = read_number(value) else { return Err(400); };
-            if length > MAX_INGEST_BODY as u64 { return Err(413); }
+            if length > metrics_prom::MAX_REQUEST_BYTES as u64 { return Err(413); }
             found.length = Some(length as usize);
         } else if name.eq_ignore_ascii_case("transfer-encoding") || name.eq_ignore_ascii_case("upgrade") {
             return Err(501);
@@ -116,8 +129,12 @@ fn headers<'a>(head: &'a str) -> Result<Headers<'a>, u16> {
             if found.has_encoding { return Err(400); }
             found.has_encoding = true;
             found.encoding = if value.eq_ignore_ascii_case("identity") { Encoding::Identity }
+                else if value.eq_ignore_ascii_case("snappy") { Encoding::Snappy }
                 else if value.eq_ignore_ascii_case("zstd") { Encoding::Zstd }
                 else { return Err(415); };
+        } else if name.eq_ignore_ascii_case("x-prometheus-remote-write-version") {
+            if found.version.is_some() { return Err(415); }
+            found.version = Some(value);
         } else if name.eq_ignore_ascii_case("content-type") {
             if found.content_type.is_some() { return Err(400); }
             found.content_type = Some(value);
@@ -149,7 +166,7 @@ fn request_line<'a>(text: &'a str) -> Result<(Method, &'a str, Headers<'a>), u16
     Ok((method, path, headers(rest)?))
 }
 
-fn route_body_limit(path: &str) -> usize { if path == "/v1/ingest" { MAX_INGEST_BODY } else { MAX_BODY } }
+fn route_body_limit(path: &str) -> usize { match path { "/v1/ingest" => MAX_INGEST_BODY, "/api/v1/write" => Format::RemoteWrite.limit(), _ => MAX_BODY } }
 
 /// Parses only the request line and headers. This is deliberately usable before a body is buffered.
 pub fn parse_head(bytes: &[u8]) -> Result<Option<Head<'_>>, u16>
@@ -161,7 +178,7 @@ pub fn parse_head(bytes: &[u8]) -> Result<Option<Head<'_>>, u16>
     let (method, path, found) = request_line(text)?;
     let length = match (method, found.length) { (Method::Post, None) => return Err(411), (_, length) => length.unwrap_or(0) };
     if length > route_body_limit(path) { return Err(413); }
-    Ok(Some(Head { method, path, token: found.token, length, encoding: found.encoding, content_type: found.content_type, emitter: found.emitter, keeps: !found.closes, len: head }))
+    Ok(Some(Head { method, path, token: found.token, length, encoding: found.encoding, version: found.version, content_type: found.content_type, emitter: found.emitter, keeps: !found.closes, len: head }))
 }
 
 /// Recovers a complete head's declared body length after a head-level refusal so the native
@@ -196,7 +213,7 @@ pub fn parse(bytes: &[u8]) -> Result<Option<Request<'_>>, u16>
     let end = found.len.saturating_add(found.length);
     // Whoever waits for more has less than a whole request, so what it keeps is bounded.
     let Some(body) = bytes.get(found.len..end) else { return if bytes.len() >= MAX_REQUEST { Err(413) } else { Ok(None) }; };
-    Ok(Some(Request { method: found.method, path: found.path, token: found.token, encoding: found.encoding, content_type: found.content_type, emitter: found.emitter, body, keeps: found.keeps, len: end }))
+    Ok(Some(Request { method: found.method, path: found.path, token: found.token, encoding: found.encoding, version: found.version, content_type: found.content_type, emitter: found.emitter, body, keeps: found.keeps, len: end }))
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
@@ -215,16 +232,15 @@ pub fn failure(prom: bool, status: u16, code: &str) -> Result<Response, QueryErr
     if prom { crate::prom::error(status, code) } else { Response::error(status, code) }
 }
 
-/// Finds the route of a request, for somebody who may have it. The paths of push are there so that nobody without `push`
-/// gets another answer than that, but nothing is mounted at them yet.
+/// Require push permission even for adapters whose handlers are still unimplemented.
 fn route_path<'a>(method: Method, path: &str, token: Option<&str>, table: &'a AuthTable, certificate: Option<&[u8; 32]>) -> Result<Result<(Route, &'a Principal), Response>, QueryError> {
     let prom = path.starts_with("/api/v1/");
     let (action, expected, route) = match path {
         "/health" => (Action::Health, Method::Get, Some(Route::Health)),
         "/v1/query" => (Action::Query, Method::Post, Some(Route::Query)),
-        "/v1/ingest" => (Action::Push, Method::Post, Some(Route::Ingest)),
+        "/v1/ingest" | "/api/v1/write" => (Action::Push, Method::Post, Some(Route::Ingest)),
         path if crate::prom::endpoint(path).is_some() => (Action::Query, method, Some(Route::Prometheus)),
-        "/api/v1/write" | "/api/v1/import/prometheus" | "/v1/metrics" => (Action::Push, Method::Post, None),
+        "/api/v1/import/prometheus" | "/v1/metrics" => (Action::Push, Method::Post, None),
         _ => {
             // Only somebody who is known learns what isn't here.
             return Ok(Err(match table.identify(token, certificate) { Ok(_) => failure(prom, 404, "not_found")?, Err(reason) => denied(reason, prom)? }));
@@ -242,7 +258,7 @@ pub fn route_head<'a>(head: &Head<'_>, table: &'a AuthTable, certificate: Option
 pub fn route<'a>(request: &Request<'_>, table: &'a AuthTable, certificate: Option<&[u8; 32]>) -> Result<Result<(Route, &'a Principal), Response>, QueryError> {
     let found = route_path(request.method, request.path, request.token, table, certificate)?;
     if let Ok((route, _)) = &found {
-        if request.encoding == Encoding::Zstd && *route != Route::Ingest { return Ok(Err(Response::error(415, "unsupported_encoding")?)); }
+        if request.encoding != Encoding::Identity && *route != Route::Ingest { return Ok(Err(Response::error(415, "unsupported_encoding")?)); }
     }
     if let Ok((Route::Prometheus, _)) = &found {
         if request.method == Method::Get && !request.body.is_empty() { return Ok(Err(crate::prom::error(400, "unexpected_body")?)); }
@@ -252,14 +268,14 @@ pub fn route<'a>(request: &Request<'_>, table: &'a AuthTable, certificate: Optio
 }
 
 impl Response {
-    pub fn new(status: u16, body: String) -> Response { Response { status, body } }
+    pub fn new(status: u16, body: String) -> Response { Response { status, body, written: None } }
 
     pub fn error(status: u16, code: &str) -> Result<Response, QueryError> {
         let mut body = String::new();
         push(&mut body, "{\"error\":")?;
         push_text(&mut body, code)?;
         push(&mut body, "}")?;
-        Ok(Response { status, body })
+        Ok(Response { status, body, written: None })
     }
 
     /// Why a query has no answer.
@@ -283,8 +299,22 @@ impl Response {
         push_number(&mut head, self.status as u64)?;
         push(&mut head, " ")?;
         push(&mut head, reason(self.status))?;
-        push(&mut head, "\r\ncontent-type: application/json\r\ncache-control: no-store\r\ncontent-length: ")?;
-        push_number(&mut head, self.body.len() as u64)?;
+        push(&mut head, "\r\ncache-control: no-store")?;
+        if self.status != 204 {
+            push(&mut head, "\r\ncontent-type: application/json\r\ncontent-length: ")?;
+            push_number(&mut head, self.body.len() as u64)?;
+        }
+        if let Some((samples, histograms, no_value)) = self.written {
+            push(&mut head, "\r\nx-prometheus-remote-write-samples-written: ")?;
+            push_number(&mut head, samples)?;
+            push(&mut head, "\r\nx-prometheus-remote-write-histograms-written: ")?;
+            push_number(&mut head, histograms)?;
+            push(&mut head, "\r\nx-prometheus-remote-write-exemplars-written: 0")?;
+            if no_value != 0 {
+                push(&mut head, "\r\nx-moq-no-value-samples: ")?;
+                push_number(&mut head, no_value)?;
+            }
+        }
         if self.status == 401 { push(&mut head, "\r\nwww-authenticate: Bearer")?; }
         if self.status == 503 { push(&mut head, "\r\nretry-after: 1")?; }
         if !keeps { push(&mut head, "\r\nconnection: close")?; }
@@ -305,6 +335,7 @@ impl Response {
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        204 => "No Content",
         400 => "Bad Request",
         409 => "Conflict",
         401 => "Unauthorized",
@@ -333,16 +364,27 @@ pub fn code_of(status: u16) -> &'static str {
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub enum IngestError {
     UnsupportedMediaType,
+    Unauthorized,
     EmitterRequired,
     TooLarge,
     EnvelopeTooLarge,
     InvalidWire,
+    InvalidZstd,
     Allocation,
     Invalid,
 }
 
 #[derive(Drop)]
-pub struct PreparedIngest { pub envelope: Envelope, pub samples: u64 }
+pub struct PreparedIngest { pub envelope: Envelope, pub samples: u64, remote: Option<Remote> }
+
+#[derive(Drop)]
+struct Remote {
+    histograms: u64,
+    histogram_ends: Vec<(usize, usize, usize)>,
+    no_value: u64,
+    drops: metrics_prom::DropCounts,
+    exemplars: u64,
+}
 
 fn ingest_has_delta(batch: &Batch) -> bool {
     for group in batch.groups() {
@@ -351,10 +393,24 @@ fn ingest_has_delta(batch: &Batch) -> bool {
     false
 }
 
-pub fn ingest_content_type(value: Option<&str>) -> Result<(), IngestError> {
-    let Some(value) = value else { return Err(IngestError::UnsupportedMediaType); };
-    if value.eq_ignore_ascii_case("application/x-moq-metrics-v4") || value.eq_ignore_ascii_case("application/octet-stream") { Ok(()) }
-    else { Err(IngestError::UnsupportedMediaType) }
+/// Authenticate the route before negotiating the body, then queue only a typed format.
+pub fn ingest_format(path: &str, content: Option<&str>, encoding: Encoding, version: Option<&str>) -> Result<Format, IngestError> {
+    let value = content.ok_or(IngestError::UnsupportedMediaType)?;
+    if path == "/v1/ingest" && matches!(encoding, Encoding::Identity | Encoding::Zstd)
+        && (value.eq_ignore_ascii_case("application/x-moq-metrics-v4") || value.eq_ignore_ascii_case("application/octet-stream")) {
+        return Ok(Format::Native);
+    }
+    if path == "/api/v1/write" && matches!(encoding, Encoding::Snappy | Encoding::Zstd) && version == Some("2.0.0") {
+        if let Some((media, parameter)) = value.split_once(';') {
+            if let Some((name, message)) = trim(parameter).split_once('=') {
+                if trim(media).eq_ignore_ascii_case("application/x-protobuf") && trim(name).eq_ignore_ascii_case("proto")
+                    && matches!(trim(message), "io.prometheus.write.v2.Request" | "\"io.prometheus.write.v2.Request\"") {
+                    return Ok(Format::RemoteWrite);
+                }
+            }
+        }
+    }
+    Err(IngestError::UnsupportedMediaType)
 }
 
 fn ingest_store(error: StoreError) -> IngestError {
@@ -365,63 +421,103 @@ fn ingest_store(error: StoreError) -> IngestError {
     }
 }
 
-fn ingest_identity(principal_id: u64, emitter: Option<&str>) -> Result<u64, IngestError> {
+/// Preserve the native digest, and separate edge protocols even for the same credential and emitter.
+/// A retry can switch compression or encounter different batch packing without changing its identity.
+fn identity(format: Format, principal_id: u64, emitter: Option<&str>, frame: &[u8]) -> Result<(u64, u128), IngestError> {
     let mut bytes = Vec::new();
-    bytes.try_extend_from_slice(b"moq-metrics-ingest-v4-emitter").map_err(|_| IngestError::Allocation)?;
-    bytes.try_extend_from_slice(&principal_id.to_be_bytes()).map_err(|_| IngestError::Allocation)?;
-    if let Some(emitter) = emitter {
-        bytes.try_push(1).map_err(|_| IngestError::Allocation)?;
-        bytes.try_extend_from_slice(&(emitter.len() as u64).to_be_bytes()).map_err(|_| IngestError::Allocation)?;
-        bytes.try_extend_from_slice(emitter.as_bytes()).map_err(|_| IngestError::Allocation)?;
-    } else { bytes.try_push(0).map_err(|_| IngestError::Allocation)?; }
-    Ok((BlockHash::of(bytes.as_slice()).map_err(|_| IngestError::Allocation)?.low % 0x1_0000_0000_0000_0000) as u64)
-}
-
-fn ingest_request_id(principal_id: u64, emitter: Option<&str>, frame: &[u8]) -> Result<u128, IngestError> {
-    let mut bytes = Vec::new();
-    bytes.try_extend_from_slice(b"moq-metrics-ingest-v4-emitter").map_err(|_| IngestError::Allocation)?;
-    bytes.try_extend_from_slice(&principal_id.to_be_bytes()).map_err(|_| IngestError::Allocation)?;
-    if let Some(emitter) = emitter {
-        bytes.try_push(1).map_err(|_| IngestError::Allocation)?;
-        bytes.try_extend_from_slice(&(emitter.len() as u64).to_be_bytes()).map_err(|_| IngestError::Allocation)?;
-        bytes.try_extend_from_slice(emitter.as_bytes()).map_err(|_| IngestError::Allocation)?;
-    } else { bytes.try_push(0).map_err(|_| IngestError::Allocation)?; }
-    bytes.try_extend_from_slice(&(frame.len() as u64).to_be_bytes()).map_err(|_| IngestError::Allocation)?;
-    bytes.try_extend_from_slice(frame).map_err(|_| IngestError::Allocation)?;
-    let digest = BlockHash::of(bytes.as_slice()).map_err(|_| IngestError::Allocation)?;
-    Ok(digest.high ^ digest.low)
-}
-
-/// Validates one already-decoded frame and builds the exact envelope submitted
-/// by both the simulator and native server.
-pub fn prepare_ingest(frame: &[u8], content: Option<&str>, emitter: Option<&str>, grant: Grant, role: PrincipalRole, principal_id: u64, now_ms: u64) -> Result<PreparedIngest, IngestError> {
-    ingest_content_type(content)?;
-    let batch = match Batch::decode(frame) {
-        Ok(batch) => batch,
-        Err(WireError::Allocation) => return Err(IngestError::Allocation),
-        Err(WireError::Limit) => return Err(IngestError::TooLarge),
-        Err(_) => return Err(IngestError::InvalidWire),
+    let domain: &[u8] = match format {
+        Format::Native => b"moq-metrics-ingest-v4-emitter",
+        Format::RemoteWrite => b"moq-metrics-prw2-emitter",
     };
-    if ingest_has_delta(&batch) && emitter.is_none() { return Err(IngestError::EmitterRequired); }
-    let emitter_id = ingest_identity(principal_id, emitter)?;
-    let source = FrameSource::new(emitter_id, grant, role, Labels::empty()).encode().map_err(ingest_store)?;
-    let mut envelope = Envelope::new(source.as_slice()).map_err(ingest_store)?;
-    envelope.push_frame(frame).map_err(ingest_store)?;
-    envelope.set_request(ingest_request_id(principal_id, emitter, frame)?, now_ms.saturating_add(metrics_store::REQUEST_WINDOW_MS));
-    Ok(PreparedIngest { envelope, samples: batch.sample_count() as u64 })
+    bytes.try_reserve_exact(frame.len().saturating_add(domain.len()).saturating_add(25).saturating_add(emitter.map_or(0, |s| s.len()))).map_err(|_| IngestError::Allocation)?;
+    bytes.try_extend_from_copies(domain).map_err(|_| IngestError::Allocation)?;
+    bytes.try_extend_from_copies(&principal_id.to_be_bytes()).map_err(|_| IngestError::Allocation)?;
+    if let Some(emitter) = emitter {
+        bytes.try_push(1).map_err(|_| IngestError::Allocation)?;
+        bytes.try_extend_from_copies(&(emitter.len() as u64).to_be_bytes()).map_err(|_| IngestError::Allocation)?;
+        bytes.try_extend_from_copies(emitter.as_bytes()).map_err(|_| IngestError::Allocation)?;
+    } else { bytes.try_push(0).map_err(|_| IngestError::Allocation)?; }
+    let id = (BlockHash::of(bytes.as_slice()).map_err(|_| IngestError::Allocation)?.low % 0x1_0000_0000_0000_0000) as u64;
+    bytes.try_extend_from_copies(&(frame.len() as u64).to_be_bytes()).map_err(|_| IngestError::Allocation)?;
+    bytes.try_extend_from_copies(frame).map_err(|_| IngestError::Allocation)?;
+    let digest = BlockHash::of(bytes.as_slice()).map_err(|_| IngestError::Allocation)?;
+    Ok((id, digest.high ^ digest.low))
 }
 
-pub fn ingest_error(error: IngestError) -> Result<Response, QueryError> {
+fn of_prom(error: metrics_prom::PromError) -> IngestError {
+    match error {
+        metrics_prom::PromError::Unsupported => IngestError::UnsupportedMediaType,
+        metrics_prom::PromError::Unauthorized => IngestError::Unauthorized,
+        metrics_prom::PromError::Allocation => IngestError::Allocation,
+        metrics_prom::PromError::Limit => IngestError::TooLarge,
+        _ => IngestError::Invalid,
+    }
+}
+
+/// Validates the whole decoded request before handing the writer a single envelope.
+pub fn prepare_ingest(frame: &[u8], format: Format, emitter: Option<&str>, grant: Grant, role: PrincipalRole, principal_id: u64, now_ms: u64, window: (u64, u64)) -> Result<PreparedIngest, IngestError> {
+    if frame.len() > format.limit() { return Err(IngestError::TooLarge); }
+    let (id, digest) = identity(format, principal_id, emitter, frame)?;
+    let mut prepared = match format {
+        Format::Native => {
+            let batch = match Batch::decode(frame) {
+                Ok(batch) => batch,
+                Err(WireError::Allocation) => return Err(IngestError::Allocation),
+                Err(WireError::Limit) => return Err(IngestError::TooLarge),
+                Err(_) => return Err(IngestError::InvalidWire),
+            };
+            if ingest_has_delta(&batch) && emitter.is_none() { return Err(IngestError::EmitterRequired); }
+            let source = FrameSource::new(id, grant, role, Labels::empty()).encode().map_err(ingest_store)?;
+            let mut envelope = Envelope::new(source.as_slice()).map_err(ingest_store)?;
+            envelope.push_frame(frame).map_err(ingest_store)?;
+            PreparedIngest::native(envelope, batch.sample_count() as u64)
+        }
+        Format::RemoteWrite => {
+            let scope = match &grant { Grant::Root => "", Grant::Prefix(prefix) => prefix.as_str() };
+            // Two decoded bodies cover a 2,000-series send with 16 long labels
+            // per series, including the parser's per-reference allocation charges.
+            let max_batches = (2 * metrics_prom::MAX_REQUEST_BYTES / metrics_wire::model::MAX_DECODED_BYTES) as u32;
+            let quality_window = TimeRange::closed(now_ms.saturating_sub(window.0), now_ms.saturating_add(window.1).saturating_add(1)).ok_or(IngestError::Invalid)?;
+            let context = metrics_prom::Context { quality_window, grant: &grant, role, scope, run_id: metrics_wire::model::RunId::new(digest).map_err(|_| IngestError::Invalid)?, batch_id: 1, now_ms, max_batches };
+            let decoded = metrics_prom::decode_prw2(frame, &context).map_err(of_prom)?;
+            let mut samples = 0u64;
+            for batch in decoded.batches() { samples = samples.saturating_add(batch.sample_count() as u64); }
+            let mut envelope = crate::engine::envelope(id, grant, role, Labels::empty(), decoded.batches()).map_err(ingest_store)?;
+            if samples > 0 {
+                for i in 0..decoded.quality_count() {
+                    let scope = decoded.quality_scope(i).ok_or(IngestError::Invalid)?;
+                    for flag in [DataQuality::CARDINALITY_SHED, DataQuality::LATE_OR_LAGGED, DataQuality::TYPE_MISMATCH_SKIPPED] {
+                        if let Some((first, last)) = decoded.quality_times(i, flag) {
+                            envelope.note_loss(scope, flag, first, last).map_err(ingest_store)?;
+                        }
+                    }
+                }
+            }
+            let remote = Remote {
+                histograms: decoded.histograms(), no_value: decoded.no_value(), drops: decoded.drops(),
+                exemplars: decoded.exemplars(), histogram_ends: decoded.into_histogram_ends().map_err(of_prom)?,
+            };
+            PreparedIngest { envelope, samples, remote: Some(remote) }
+        }
+    };
+    prepared.envelope.set_request(digest, now_ms.saturating_add(metrics_store::REQUEST_WINDOW_MS));
+    Ok(prepared)
+}
+
+pub fn ingest_error(format: Format, error: IngestError) -> Result<Response, QueryError> {
     let (status, code) = match error {
+        IngestError::Unauthorized => (403, "forbidden"),
         IngestError::UnsupportedMediaType => (415, "unsupported_media_type"),
         IngestError::EmitterRequired => (400, "emitter_id_required"),
         IngestError::TooLarge => (413, "decoded_body_too_large"),
         IngestError::EnvelopeTooLarge => (413, "envelope_too_large"),
+        IngestError::InvalidZstd => (400, "invalid_zstd"),
         IngestError::InvalidWire => (400, "invalid_metrics_wire"),
         IngestError::Allocation => (503, "out_of_memory"),
         IngestError::Invalid => (400, "invalid_ingest"),
     };
-    Response::error(status, code)
+    let response = Response::error(status, code)?;
+    Ok(if format == Format::RemoteWrite { response.counts(0, 0, 0) } else { response })
 }
 
 pub fn ingest_accepted(summary: CommitSummary) -> Result<Response, QueryError> {
@@ -434,20 +530,8 @@ pub fn ingest_accepted(summary: CommitSummary) -> Result<Response, QueryError> {
     push_number(&mut body, summary.dropped() as u64)?;
     push(&mut body, ",\"dropped_events\":")?;
     push_number(&mut body, summary.dropped_events() as u64)?;
-    push(&mut body, ",\"drops\":{\"cardinality\":")?;
-    push_number(&mut body, summary.dropped_cardinality as u64)?;
-    push(&mut body, ",\"late\":")?;
-    push_number(&mut body, summary.dropped_late as u64)?;
-    push(&mut body, ",\"future\":")?;
-    push_number(&mut body, summary.dropped_future as u64)?;
-    push(&mut body, ",\"kind\":")?;
-    push_number(&mut body, summary.dropped_kind as u64)?;
-    push(&mut body, ",\"range\":")?;
-    push_number(&mut body, summary.dropped_range as u64)?;
-    push(&mut body, ",\"bytes\":")?;
-    push_number(&mut body, summary.dropped_bytes as u64)?;
-    push(&mut body, ",\"unmatched_ends\":")?;
-    push_number(&mut body, summary.unmatched_ends as u64)?;
+    push(&mut body, ",\"drops\":{")?;
+    store_drops(&mut body, summary)?;
     push(&mut body, ",\"duplicate_events\":")?;
     push_number(&mut body, summary.dropped_events_duplicate as u64)?;
     push(&mut body, ",\"event_limit\":")?;
@@ -456,12 +540,31 @@ pub fn ingest_accepted(summary: CommitSummary) -> Result<Response, QueryError> {
     Ok(Response::new(200, body))
 }
 
+fn store_drops(body: &mut String, summary: CommitSummary) -> Result<(), QueryError> {
+    push(body, "\"cardinality\":")?;
+    push_number(body, summary.dropped_cardinality as u64)?;
+    push(body, ",\"late\":")?;
+    push_number(body, summary.dropped_late as u64)?;
+    push(body, ",\"future\":")?;
+    push_number(body, summary.dropped_future as u64)?;
+    push(body, ",\"kind\":")?;
+    push_number(body, summary.dropped_kind as u64)?;
+    push(body, ",\"range\":")?;
+    push_number(body, summary.dropped_range as u64)?;
+    push(body, ",\"bytes\":")?;
+    push_number(body, summary.dropped_bytes as u64)?;
+    push(body, ",\"unmatched_ends\":")?;
+    push_number(body, summary.unmatched_ends as u64)?;
+    Ok(())
+}
+
 pub fn ingest_duplicate() -> Result<Response, QueryError> {
     Ok(Response::new(200, own("{\"duplicate\":true,\"accepted_samples\":0,\"accepted_events\":0,\"dropped_samples\":0,\"dropped_events\":0}")?))
 }
 
 pub fn ingest_refusal_response(refusal: Refusal) -> Result<Response, QueryError> {
     let (status, code) = match refusal {
+        Refusal::Dropped(_) => (429, "backpressure"),
         Refusal::Unauthorized => (403, "forbidden"),
         Refusal::Duplicate => (200, "duplicate"),
         Refusal::Stale => (409, "stale"),
@@ -473,4 +576,104 @@ pub fn ingest_refusal_response(refusal: Refusal) -> Result<Response, QueryError>
         Refusal::Invalid => (400, "invalid_ingest"),
     };
     Response::error(status, code)
+}
+
+pub fn unsnap(body: &[u8], format: Format) -> Result<Vec<u8>, IngestError> {
+    crate::snappy::decode(body, format.limit()).map_err(|e| match e {
+        crate::snappy::DecodeError::Limit => IngestError::TooLarge,
+        crate::snappy::DecodeError::Allocation => IngestError::Allocation,
+        crate::snappy::DecodeError::Invalid => IngestError::Invalid,
+    })
+}
+
+impl PreparedIngest {
+    pub fn native(envelope: Envelope, samples: u64) -> PreparedIngest { PreparedIngest { envelope, samples, remote: None } }
+
+    /// Byte pressure must abort even if the same request also has permanent drops.
+    /// Keep a receipt for the accepted subset before the host writes the log.
+    pub fn check(&self, engine: &mut crate::engine::Engine) -> Result<u32, Refusal> {
+        let Some(remote) = &self.remote else { return Ok(0); };
+        if let Some(receipt) = engine.store_mut().prepared_receipt(&self.envelope, &remote.histogram_ends) {
+            let result = receipt.summary;
+            if result.dropped_bytes != 0 {
+                engine.abort_append();
+                return Err(Refusal::Dropped(result));
+            }
+            let total = result.stored.saturating_add(result.folded).saturating_add(result.dropped());
+            if total as u64 == self.samples && receipt.dropped_histograms as u64 <= remote.histograms {
+                return Ok(receipt.dropped_histograms);
+            }
+        }
+        engine.abort_append();
+        Err(Refusal::Halted)
+    }
+
+    /// Resolve a retry under the same writer lock as admission.
+    pub fn replay(&self, engine: &crate::engine::Engine, result: Result<Receipt, Refusal>) -> Result<Receipt, Refusal> {
+        if self.remote.is_some() && matches!(result, Err(Refusal::Duplicate)) {
+            if let Some(receipt) = engine.store().request_receipt(&self.envelope) { return Ok(receipt); }
+        }
+        result
+    }
+
+    pub fn respond(&self, result: Result<Receipt, Refusal>) -> Result<Response, QueryError> {
+        let Some(remote) = &self.remote else {
+            return match result {
+                Ok(receipt) => ingest_accepted(receipt.summary),
+                Err(Refusal::Duplicate) => ingest_duplicate(),
+                Err(refusal) => ingest_refusal_response(refusal),
+            };
+        };
+        let (summary, samples, histograms, no_value, retry) = match result {
+            Ok(receipt) => {
+                let summary = receipt.summary;
+                // An absent series is already ended. A gauge NaN explicitly has no value.
+                let accepted = summary.stored.saturating_add(summary.folded).saturating_add(summary.unmatched_ends);
+                let histograms = remote.histograms.saturating_sub(receipt.dropped_histograms as u64);
+                let samples = (accepted as u64).saturating_sub(histograms).saturating_add(remote.no_value);
+                (Some(summary), samples, histograms, remote.no_value, false)
+            }
+            // Recovery knows the digest but not the original breakdown. Claim
+            // zero new writes. A request of only no-ops never needed a record.
+            Err(Refusal::Duplicate) => {
+                let empty = if self.samples == 0 { remote.no_value } else { 0 };
+                (None, empty, 0, empty, false)
+            }
+            Err(Refusal::Dropped(summary)) => (Some(summary), 0, 0, 0, true),
+            Err(refusal) => return Ok(ingest_refusal_response(refusal)?.counts(0, 0, 0)),
+        };
+        let drops = remote.drops;
+        if drops.total() == remote.no_value && remote.exemplars == 0 && summary.map_or(true, |s| s.dropped() == s.unmatched_ends) {
+            return Ok(Response::new(204, String::new()).counts(samples, histograms, no_value));
+        }
+        let mut body = own("{\"error\":\"rejected_data\",\"drops\":{\"invalid_value\":")?;
+        push_number(&mut body, drops.invalid_value.saturating_sub(remote.no_value))?;
+        push(&mut body, ",\"negative_counter\":")?;
+        push_number(&mut body, drops.negative_counter)?;
+        push(&mut body, ",\"timestamp\":")?;
+        push_number(&mut body, drops.timestamp)?;
+        push(&mut body, ",\"labels\":")?;
+        push_number(&mut body, drops.labels)?;
+        push(&mut body, ",\"unsupported\":")?;
+        push_number(&mut body, drops.unsupported)?;
+        push(&mut body, ",\"exemplars\":")?;
+        push_number(&mut body, remote.exemplars)?;
+        if let Some(summary) = summary {
+            push(&mut body, ",")?;
+            store_drops(&mut body, summary)?;
+            if retry {
+                push(&mut body, ",\"rolled_back\":")?;
+                push_number(&mut body, self.samples.saturating_sub(summary.dropped() as u64))?;
+            }
+        }
+        push(&mut body, "}}")?;
+        Ok(Response::new(if retry { 429 } else { 400 }, body).counts(samples, histograms, no_value))
+    }
+}
+
+impl Response {
+    fn counts(mut self, samples: u64, histograms: u64, no_value: u64) -> Response {
+        self.written = Some((samples, histograms, no_value));
+        self
+    }
 }

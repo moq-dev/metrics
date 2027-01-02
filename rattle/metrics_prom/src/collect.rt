@@ -1,6 +1,6 @@
 //! Turns authorized samples into batches that `metrics_wire` can always encode.
 
-use metrics_core::{DataQuality, Finite, Grant, NonNegativeFinite, PrincipalRole, Scope};
+use metrics_core::{DataQuality, Finite, Grant, NonNegativeFinite, PrincipalRole, Scope, TimeRange};
 use metrics_wire::batch::Batch;
 use metrics_wire::model::{
     CounterValue, GaugeValue, Labels, MetricSample, RunId, SampleValue, SeriesGroup, SeriesKind, WireError,
@@ -27,6 +27,8 @@ pub struct Context<'a> {
     pub batch_id: u64,
     /// The time of text samples that have none.
     pub now_ms: u64,
+    /// Times for which the receiver can record losses. Outside it use collector time.
+    pub quality_window: TimeRange,
     /// A request that needs more is refused. A batch decodes to at most 2 MiB.
     pub max_batches: u32,
 }
@@ -81,7 +83,26 @@ impl MetricType {
 }
 
 #[derive(Drop)]
-pub struct ScopeQuality { scope: String, quality: DataQuality }
+pub struct ScopeQuality {
+    scope: String,
+    quality: DataQuality,
+    mismatch: Option<(u64, u64)>,
+    shed: Option<(u64, u64)>,
+    late: Option<(u64, u64)>,
+}
+
+impl ScopeQuality {
+    fn note(&mut self, flag: DataQuality, at_ms: u64) {
+        self.quality = self.quality.union(flag);
+        let range = if flag == DataQuality::TYPE_MISMATCH_SKIPPED { &mut self.mismatch }
+            else if flag == DataQuality::CARDINALITY_SHED { &mut self.shed }
+            else { &mut self.late };
+        *range = Some(match *range {
+            Some((first, last)) => (first.min(at_ms), last.max(at_ms)),
+            None => (at_ms, at_ms),
+        });
+    }
+}
 
 /// What a request came to.
 #[derive(Drop)]
@@ -90,6 +111,10 @@ pub struct Decoded {
     quality: Vec<ScopeQuality>,
     drops: DropCounts,
     starts_discarded: u64,
+    histograms: u64,
+    histogram_ends: Vec<((usize, usize), u64, usize, bool)>,
+    exemplars: u64,
+    no_value: u64,
 }
 
 impl Decoded {
@@ -97,12 +122,48 @@ impl Decoded {
     pub fn into_batches(self) -> Vec<Batch> { self.batches }
     pub fn batch_count(&self) -> u32 { count(self.batches.len()) }
     pub fn batch(&self, index: u32) -> Option<&Batch> { self.batches.get(index as usize) }
+    /// Remote Write counts native histogram messages separately, including their stale markers.
+    pub fn histograms(&self) -> u64 { self.histograms }
+    /// A float and a histogram can both end the same series. Only those
+    /// markers lose their wire type. Match them to canonical points in
+    /// timestamp order, preserving input order for ties across TimeSeries.
+    pub fn into_histogram_ends(mut self) -> Result<Vec<(usize, usize, usize)>, PromError> {
+        let mut ends = Vec::new();
+        if self.histogram_ends.is_empty() { return Ok(ends); }
+        self.histogram_ends.sort_unstable_by(|a, b| a.cmp(b));
+        let mut at = 0usize;
+        for (batch, frame) in self.batches.iter().enumerate() {
+            for (group, series) in frame.groups().iter().enumerate() {
+                if series.kind() != SeriesKind::CumulativeHistogram { continue; }
+                for offset in 0..series.points().len() {
+                    let point = series.points().get(offset).ok_or(PromError::Invalid)?;
+                    if !matches!(point.value(), metrics_wire::SamplePointValue::EndOfSeries) { continue; }
+                    let marker = self.histogram_ends.get(at).ok_or(PromError::Invalid)?;
+                    if marker.0 != (batch, group) || marker.1 != point.timestamp_ms() { return Err(PromError::Invalid); }
+                    if marker.3 { ends.try_push((batch, group, offset)).map_err(|_| PromError::Allocation)?; }
+                    at = at.saturating_add(1);
+                }
+            }
+        }
+        Ok(ends)
+    }
+    pub fn exemplars(&self) -> u64 { self.exemplars }
+    /// The subset of invalid_value that means an idle gauge (e.g. a summary quantile).
+    pub fn no_value(&self) -> u64 { self.no_value }
     pub fn drops(&self) -> DropCounts { self.drops }
     /// Samples that were kept as of an unknown start, since the one that was sent is later than the sample or no time.
     pub fn starts_discarded(&self) -> u64 { self.starts_discarded }
     /// The scopes that are incomplete, in order.
     pub fn quality_count(&self) -> u32 { count(self.quality.len()) }
     pub fn quality_scope(&self, index: u32) -> Option<&str> { Some(self.quality.get(index as usize)?.scope.as_str()) }
+    /// Inclusive bounds of the losses for just this flag, independent of the accepted samples.
+    pub fn quality_times(&self, index: u32, flag: DataQuality) -> Option<(u64, u64)> {
+        let entry = self.quality.get(index as usize)?;
+        if flag == DataQuality::TYPE_MISMATCH_SKIPPED { entry.mismatch }
+        else if flag == DataQuality::CARDINALITY_SHED { entry.shed }
+        else if flag == DataQuality::LATE_OR_LAGGED { entry.late }
+        else { None }
+    }
     pub fn quality(&self, index: u32) -> Option<DataQuality> { Some(self.quality.get(index as usize)?.quality) }
 }
 
@@ -134,7 +195,7 @@ pub(crate) struct Collector<'a> {
 
 impl<'a> Collector<'a> {
     pub(crate) fn new(context: &'a Context<'a>) -> Collector<'a> {
-        let out = Decoded { batches: Vec::new(), quality: Vec::new(), drops: DropCounts::none(), starts_discarded: 0 };
+        let out = Decoded { batches: Vec::new(), quality: Vec::new(), drops: DropCounts::none(), starts_discarded: 0, histograms: 0, histogram_ends: Vec::new(), exemplars: 0, no_value: 0 };
         Collector { context, out, bytes: 0, samples: 0, strings: 0, referred: 0, dictionary: Dictionary::new(), incomplete: 0 }
     }
 
@@ -159,15 +220,31 @@ impl<'a> Collector<'a> {
         series.authorized(self.context.grant, self.context.role, self.context.scope, last)
     }
 
+    pub(crate) fn histogram(&mut self) { self.out.histograms = self.out.histograms.saturating_add(1); }
+
+    pub(crate) fn histogram_end(&mut self, group: Option<Group>, time: u64, native: bool) -> Result<(), PromError> {
+        let key = (self.out.batches.len().checked_sub(1).ok_or(PromError::Invalid)?, group.ok_or(PromError::Invalid)?.index as usize);
+        let inputs = &mut self.out.histogram_ends;
+        let order = inputs.len();
+        inputs.try_push((key, time, order, native)).map_err(|_| PromError::Allocation)?;
+        Ok(())
+    }
+    pub(crate) fn exemplar(&mut self) { self.out.exemplars = self.out.exemplars.saturating_add(1); }
+
     pub(crate) fn discard_start(&mut self) { self.out.starts_discarded = self.out.starts_discarded.saturating_add(1); }
 
-    pub(crate) fn drop_sample(&mut self, scope: &Scope, reason: Reason) -> Result<(), PromError> {
+    pub(crate) fn drop_sample(&mut self, scope: &Scope, reason: Reason, at_ms: u64) -> Result<(), PromError> {
         self.out.drops.add(reason);
-        if reason == Reason::NoValue { return Ok(()); }
+        if reason == Reason::NoValue {
+            self.out.no_value = self.out.no_value.saturating_add(1);
+            return Ok(());
+        }
+        let flag = quality_of(reason);
+        let at_ms = if self.context.quality_window.contains(at_ms) { at_ms } else { self.context.now_ms };
         // Most follow another of the same series, and scopes may be long.
         if let Some(entry) = self.out.quality.get_mut(self.incomplete) {
             if entry.scope.as_str() == scope.as_str() {
-                entry.quality = entry.quality.union(quality_of(reason));
+                entry.note(flag, at_ms);
                 return Ok(());
             }
         }
@@ -176,14 +253,16 @@ impl<'a> Collector<'a> {
             Ok(at) => {
                 self.incomplete = at;
                 let entry = self.out.quality.get_mut(at).ok_or(PromError::Invalid)?;
-                entry.quality = entry.quality.union(quality_of(reason));
+                entry.note(flag, at_ms);
                 Ok(())
             }
             Err(at) => {
                 if self.out.quality.len() >= MAX_QUALITY_SCOPES { return Err(PromError::Limit); }
                 let mut own = String::new();
                 own.try_push_str(scope.as_str()).map_err(|_| PromError::Allocation)?;
-                self.out.quality.try_push(ScopeQuality { scope: own, quality: quality_of(reason) }).map_err(|_| PromError::Allocation)?;
+                let mut entry = ScopeQuality { scope: own, quality: DataQuality::EXACT, mismatch: None, shed: None, late: None };
+                entry.note(flag, at_ms);
+                self.out.quality.try_push(entry).map_err(|_| PromError::Allocation)?;
                 self.out.quality[at..].rotate_right(1);
                 self.incomplete = at;
                 Ok(())

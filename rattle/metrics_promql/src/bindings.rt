@@ -4,17 +4,20 @@ ghost { from Rattle.metrics_query.specs use boundary_prefix };
 ghost { use Rattle.metrics_core.types as core_types };
 use crate::eval::{self, Point, Series, MAX_POINTS, MAX_SERIES};
 use crate::parse::Expression;
-use crate::vector::{self, Value, Vector};
-use metrics_core::{DataQuality, Finite, Grant, NonNegativeFinite, ScopeKind, ScopeSelector};
+use crate::vector;
+use metrics_core::{HashSeed, SeededState, DataQuality, Finite, Grant, NonNegativeFinite, ScopeKind, ScopeSelector};
 use metrics_query::{AuthorizedPlan, QueryError};
 use metrics_sketch::ExpHistogram;
 use std::num::casts::FloatCast;
 
 #[derive(Drop)]
-pub struct Input { series: Vec<Series>, points: usize }
+pub struct Input { state: SeededState, series: Vec<Series>, points: usize }
 
 impl Input {
-    pub fn new() -> Input { Input { series: Vec::new(), points: 0 } }
+    /// Supply process-local random words, independent of the input.
+    pub fn new(key0: u64, key1: u64) -> Option<Input> {
+        Some(Input { state: SeededState::new(HashSeed::new(key0, key1)?), series: Vec::new(), points: 0 })
+    }
     pub fn add(&mut self, item: Series) -> Result<(), QueryError> {
         let size = self.points.checked_add(item.len()).ok_or(QueryError::Limit)?;
         if self.series.len() >= MAX_SERIES || size > MAX_POINTS { return Err(QueryError::Limit); }
@@ -30,6 +33,10 @@ impl Series {
     }
     pub fn counter(&mut self, at: u64, bits: u64, start: Option<u64>) -> Result<(), QueryError> {
         self.push(at, Point::Counter(NonNegativeFinite::from_bits(bits).ok_or(QueryError::Invalid)?, start))
+    }
+    pub fn increase(&mut self, at: u64, change: u64, total: u64, start: Option<u64>) -> Result<(), QueryError> {
+        self.push(at, Point::Increase(NonNegativeFinite::from_bits(change).ok_or(QueryError::Invalid)?,
+            NonNegativeFinite::from_bits(total).ok_or(QueryError::Invalid)?, start))
     }
     pub fn histogram(&mut self, at: u64, h: ExpHistogram) -> Result<(), QueryError> {
         self.push(at, Point::Histogram(h))
@@ -59,12 +66,12 @@ impl Access {
         eval::lower_selector(expr.selector(at).ok_or(QueryError::Invalid)?, &self.grant,
             self.scope.as_ref().ok_or(QueryError::Unsupported)?)
     }
-    pub fn instant(&self, expr: &Expression, input: &Input, at: u64, stale: u64) -> Result<Vector, QueryError> {
-        eval::evaluate_instant(expr, &self.grant, self.scope.as_ref(), &input.series, at, stale)
+    pub fn instant(&self, expr: &Expression, input: &Input, at: u64, stale: u64) -> Result<Answer, QueryError> {
+        eval::evaluate_instant(expr, &self.grant, self.scope.as_ref(), input.state, &input.series, at, stale).map(|v| Answer { inner: vector::Answer::Instant(v) })
     }
     pub fn range(&self, expr: &Expression, input: &Input, start: u64, end: u64, step: u64,
-                 stale: u64) -> Result<Vector, QueryError> {
-        eval::evaluate_range(expr, &self.grant, self.scope.as_ref(), &input.series, start, end, step, stale)
+                 stale: u64) -> Result<Answer, QueryError> {
+        eval::evaluate_range(expr, &self.grant, self.scope.as_ref(), input.state, &input.series, start, end, step, stale).map(|m| Answer { inner: vector::Answer::Range(m) })
     }
 }
 
@@ -74,27 +81,28 @@ pub fn series(scope: &str, overflow: bool, name: &str, quality: u8) -> Result<Se
 
 pub fn encode(plan: &AuthorizedPlan) -> Result<Vec<u8>, QueryError> { plan.plan().canonical_bytes() }
 
-impl Vector {
-    pub fn len(&self) -> usize { self.samples.len() }
-    pub fn flags(&self) -> u8 { self.quality.bits() }
-    pub fn timestamp(&self, index: usize) -> Option<u64> { Some(self.samples.get(index)?.timestamp_ms()) }
-    pub fn number(&self, index: usize) -> Option<u64> {
-        let Value::Number(v) = self.samples.get(index)?.value() else { return None; };
-        Some(v.bits())
-    }
-    /// PromQL histogram_count and histogram_sum as f64 bits, per second after rate().
+// Keep the owning enum opaque across mir2rs.
+#[derive(Drop)]
+pub struct Answer { inner: vector::Answer }
+
+impl Answer {
+    pub fn len(&self) -> usize { self.inner.len() }
+    pub fn is_scalar(&self) -> bool { self.inner.is_scalar() }
+    pub fn flags(&self) -> u8 { self.inner.quality().bits() }
+    pub fn timestamp(&self, index: usize) -> Option<u64> { Some(self.inner.cell(index)?.at) }
+    pub fn number(&self, index: usize) -> Option<u64> { Some(self.inner.cell(index)?.number?.bits()) }
     pub fn histogram_count(&self, index: usize) -> Option<u64> {
-        let Value::Histogram(h, ms) = self.samples.get(index)?.value() else { return None; };
-        Some(vector::per_second(h.count().cast(), *ms)?.bits())
+        let (h, ms) = self.inner.cell(index)?.histogram?;
+        Some(vector::per_second(h.count().cast(), ms)?.bits())
     }
     pub fn histogram_sum(&self, index: usize) -> Option<u64> {
-        let Value::Histogram(h, ms) = self.samples.get(index)?.value() else { return None; };
-        Some(vector::per_second(h.sum().get(), *ms)?.bits())
+        let (h, ms) = self.inner.cell(index)?.histogram?;
+        Some(vector::per_second(h.sum().get(), ms)?.bits())
     }
-    /// The scope of a sample, which is empty for the overflow of all scopes and for a value made of several series.
-    pub fn scope_at(&self, index: usize) -> Option<&str> { Some(self.samples.get(index)?.scope()) }
-    pub fn overflow_at(&self, index: usize) -> Option<bool> { Some(self.samples.get(index)?.is_overflow()) }
+    pub fn scope_at(&self, index: usize) -> Option<&str> { Some(self.inner.cell(index)?.origin.scope.as_str()) }
+    pub fn overflow_at(&self, index: usize) -> Option<bool> { Some(self.inner.cell(index)?.origin.overflow) }
     pub fn label_at<'a>(&'a self, index: usize, key: &str) -> Option<&'a str> {
-        Some(self.samples.get(index)?.label(key))
+        let cell = self.inner.cell(index)?;
+        Some(if key == "__name__" { cell.name } else { cell.labels.get(key) })
     }
 }

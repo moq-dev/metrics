@@ -1,116 +1,205 @@
-//! Finds samples by their labels, so that joins, groups and duplicate checks never compare every pair.
-use crate::eval::charge;
+//! Open addressing over borrowed projections. Only new keys go into the byte arena.
+//! The hash selects candidates. Equality always checks the complete projection.
+use crate::eval::{MAX_OUTPUT_BYTES, charge};
 use crate::vector::{Labels, Sample};
 use crate::parse::Matching;
+use metrics_core::SeededState;
 use metrics_query::QueryError;
 
-// No label, name or scope has a control character, so no text can imitate these.
-const SEPARATOR: char = '\n';
-const END: char = '\u{1}';
+#[derive(Copy, Clone, Drop)]
+struct Entry { hash: u64, start: usize, end: usize, row: usize, twice: bool }
 
 #[derive(Drop)]
-struct Entry { key: String, row: usize, twice: bool }
-
-/// Rows in the order of their keys.
-#[derive(Drop)]
-pub(crate) struct Index { entries: Vec<Entry> }
+pub(crate) struct Index {
+    state: SeededState,
+    slots: Vec<Option<Entry>>,
+    bytes: Vec<u8>,
+    count: usize,
+}
 
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub(crate) enum Found { Nothing, One(usize), Many }
 
-// Bytes are cheap to compare and copy, but not free.
 pub(crate) fn bulk(bytes: usize) -> usize { bytes / 64 }
 
-fn put(out: &mut String, text: &str, end: char) -> Result<(), QueryError> {
-    out.try_push_str(text).map_err(|_| QueryError::Allocation)?;
-    out.try_push(end).map_err(|_| QueryError::Allocation)
+#[derive(Copy, Clone, Drop)]
+pub(crate) struct Key<'a> {
+    labels: &'a Labels,
+    keys: &'a [String],
+    include: bool,
+    name: &'a str,
+    scope: &'a str,
+    // 0 and 1 distinguish exact and overflow. 2 indexes all scopes for unscoped probes.
+    class: u8,
 }
 
-/// The labels in or out of `keys`, then the name, then END and the scope with its overflow flag. Labels are sorted.
-pub(crate) fn key(labels: &Labels, keys: &[String], include: bool, name: &str, origin: Option<(&str, bool)>,
-                  work: &mut usize) -> Result<String, QueryError> {
-    let mut out = String::new();
-    for (label, value) in &labels.pairs {
-        if keys.contains(label) != include { continue; }
-        put(&mut out, label, SEPARATOR)?;
-        put(&mut out, value, SEPARATOR)?;
-    }
-    put(&mut out, name, END)?;
-    match origin {
-        Some((scope, true)) => { put(&mut out, "!", SEPARATOR)?; put(&mut out, scope, SEPARATOR)?; },
-        Some((scope, false)) if !scope.is_empty() => put(&mut out, scope, SEPARATOR)?,
-        _ => {},
-    }
-    charge(work, labels.pairs.len().saturating_add(bulk(out.len())).saturating_add(1))?;
-    Ok(out)
+pub(crate) fn key<'a>(labels: &'a Labels, keys: &'a [String], include: bool, name: &'a str,
+                      origin: Option<(&'a str, bool)>) -> Key<'a> {
+    let (scope, overflow) = origin.unwrap_or(("", false));
+    Key { labels, keys, include, name, scope, class: if overflow { 1 } else { 0 } }
 }
 
-/// Two samples match if these are equal. Only `on` can compare names, and it never compares scopes.
-fn match_key(s: &Sample, m: &Matching, scoped: bool, work: &mut usize) -> Result<String, QueryError> {
+// Text validation forbids NUL, including in projected scopes.
+fn put(out: &mut Vec<u8>, text: &str) -> Result<(), QueryError> {
+    out.try_extend_from_slice(text.as_bytes()).map_err(|_| QueryError::Allocation)?;
+    out.try_push(0).map_err(|_| QueryError::Allocation)
+}
+
+fn take<'a>(bytes: &'a [u8], text: &str) -> Option<&'a [u8]> {
+    if !bytes.starts_with(text.as_bytes()) || bytes.get(text.len()).copied() != Some(0) { return None; }
+    bytes.get(text.len().saturating_add(1)..)
+}
+
+impl<'a> Key<'a> {
+    fn hash(&self, state: SeededState, work: &mut usize) -> Result<(u64, usize), QueryError> {
+        let mut h = state.hasher();
+        h.word(0x7072_6f6d_716c);
+        h.word(self.class as u64);
+        h.text(self.name);
+        h.text(self.scope);
+        // Class byte and two NUL terminators, then two more per pair.
+        let mut bytes = self.name.len().saturating_add(self.scope.len()).saturating_add(3);
+        for (label, value) in &self.labels.pairs {
+            if self.keys.contains(label) != self.include { continue; }
+            bytes = bytes.saturating_add(label.len()).saturating_add(value.len()).saturating_add(2);
+            h.text(label);
+            h.text(value);
+        }
+        charge(work, self.labels.pairs.len().saturating_add(bulk(bytes)).saturating_add(1))?;
+        Ok((h.finish(), bytes))
+    }
+
+    fn write(&self, out: &mut Vec<u8>) -> Result<(), QueryError> {
+        out.try_push(self.class).map_err(|_| QueryError::Allocation)?;
+        put(out, self.name)?;
+        put(out, self.scope)?;
+        for (label, value) in &self.labels.pairs {
+            if self.keys.contains(label) != self.include { continue; }
+            put(out, label)?;
+            put(out, value)?;
+        }
+        Ok(())
+    }
+
+    fn matches(&self, bytes: &[u8]) -> Option<bool> {
+        let (class, rest) = bytes.split_first()?;
+        if *class != self.class { return None; }
+        let mut rest = take(take(rest, self.name)?, self.scope)?;
+        for (label, value) in &self.labels.pairs {
+            if self.keys.contains(label) != self.include { continue; }
+            rest = take(take(rest, label)?, value)?;
+        }
+        Some(rest.is_empty())
+    }
+}
+
+fn match_key<'a>(s: &'a Sample, m: &'a Matching) -> Key<'a> {
     let name = if m.on && m.keys.iter().any(|k| k.as_str() == "__name__") { s.label("__name__") } else { "" };
-    let origin = if scoped && !m.on { Some((s.scope(), s.is_overflow())) } else { None };
-    key(s.labels(), &m.keys, m.on, name, origin, work)
+    let origin = if m.on { None } else { Some((s.scope(), s.is_overflow())) };
+    key(s.labels(), &m.keys, m.on, name, origin)
 }
 
 impl Index {
-    pub fn new() -> Index { Index { entries: Vec::new() } }
+    pub fn new(state: SeededState) -> Index {
+        Index { state, slots: Vec::new(), bytes: Vec::new(), count: 0 }
+    }
 
-    pub fn of(samples: &[Sample], m: &Matching, work: &mut usize) -> Result<Index, QueryError> {
-        let mut out = Index::new();
+    pub fn of(samples: &[Sample], probes: &[Sample], m: &Matching, state: SeededState, work: &mut usize) -> Result<Index, QueryError> {
+        let mut out = Index::new(state);
+        let any_scope = !m.on && probes.iter().any(|s| !s.has_scope());
         for (row, s) in samples.iter().enumerate() {
-            let key = match_key(s, m, true, work)?;
-            out.insert(key, row, work)?;
+            let k = match_key(s, m);
+            out.insert(k, row, work)?;
+            if any_scope { out.insert(Key { scope: "", class: 2, ..k }, row, work)?; }
         }
         Ok(out)
     }
 
-    // The place of the first key that isn't less.
-    fn place(&self, key: &str, work: &mut usize) -> Result<usize, QueryError>
-        ensures { (at : _) → result ≡ Ok at → at ≤ length self.now.entries }
-    {
-        charge(work, bulk(key.len()).saturating_add(usize::BITS.saturating_sub(self.entries.len().leading_zeros()) as usize))?;
-        Ok(self.entries.partition_point(|it| it.key.as_str() < key))
+    // Budget a replacement alongside both live allocations. A failed insertion
+    // discards this query-local table and fails the whole evaluation.
+    fn admit(&self, slots: usize, bytes: usize) -> Result<(), QueryError> {
+        let entries = self.slots.capacity().saturating_add(slots);
+        let peak = entries.saturating_mul(std::mem::size_of::<Option<Entry>>())
+            .saturating_add(self.bytes.capacity()).saturating_add(bytes);
+        if peak > MAX_OUTPUT_BYTES { return Err(QueryError::Limit); }
+        Ok(())
     }
 
-    /// Adds the row, or gives the one that already has this key.
-    pub fn insert(&mut self, key: String, row: usize, work: &mut usize) -> Result<Option<usize>, QueryError> {
-        let at = self.place(&key, work)?;
-        if let Some(entry) = self.entries.get_mut(at) {
-            if entry.key == key { entry.twice = true; return Ok(Some(entry.row)); }
+    // A power of two, at most half full. Every probe, including rehashes, spends work.
+    fn grow(&mut self, work: &mut usize) -> Result<(), QueryError> {
+        let size = self.slots.len().checked_mul(2).ok_or(QueryError::Limit)?.max(8);
+        self.admit(size, 0)?;
+        let mut slots: Vec<Option<Entry>> = Vec::new();
+        slots.try_resize(size, None).map_err(|_| QueryError::Allocation)?;
+        for old in &self.slots {
+            let Some(entry) = old else { continue; };
+            let mut placed = false;
+            for offset in 0..size {
+                charge(work, 1)?;
+                let at = ((entry.hash % 0x1_0000_0000) as usize).wrapping_add(offset) & size.saturating_sub(1);
+                let slot = slots.get_mut(at).ok_or(QueryError::Invalid)?;
+                if slot.is_none() { *slot = Some(*entry); placed = true; break; }
+            }
+            if !placed { return Err(QueryError::Invalid); }
         }
-        // Everything behind it moves.
-        charge(work, self.entries.len().saturating_sub(at) / 16)?;
-        self.entries.try_insert(at, Entry { key, row, twice: false }).map_err(|_| QueryError::Allocation)?;
+        self.slots = slots;
+        Ok(())
+    }
+
+    fn place(&self, key: &Key, hash: u64, work: &mut usize) -> Result<usize, QueryError> {
+        let size = self.slots.len();
+        for offset in 0..size {
+            charge(work, 1)?;
+            let at = ((hash % 0x1_0000_0000) as usize).wrapping_add(offset) & size.saturating_sub(1);
+            let Some(entry) = self.slots.get(at).ok_or(QueryError::Invalid)? else { return Ok(at); };
+            if entry.hash != hash { continue; }
+            let bytes = self.bytes.get(entry.start..entry.end).ok_or(QueryError::Invalid)?;
+            charge(work, bulk(bytes.len()))?;
+            if key.matches(bytes) == Some(true) { return Ok(at); }
+        }
+        Err(QueryError::Invalid)
+    }
+
+    pub fn insert(&mut self, key: Key, row: usize, work: &mut usize) -> Result<Option<usize>, QueryError> {
+        let (hash, width) = key.hash(self.state, work)?;
+        if self.count >= self.slots.len() / 2 { self.grow(work)?; }
+        let at = self.place(&key, hash, work)?;
+        if let Some(entry) = self.slots.get_mut(at).ok_or(QueryError::Invalid)? {
+            entry.twice = true;
+            return Ok(Some(entry.row));
+        }
+        charge(work, bulk(width))?;
+        let start = self.bytes.len();
+        let end = start.checked_add(width).ok_or(QueryError::Limit)?;
+        if end > self.bytes.capacity() {
+            let size = self.bytes.capacity().saturating_mul(2).max(end);
+            self.admit(0, size)?;
+            self.bytes.try_reserve_exact(size.saturating_sub(start)).map_err(|_| QueryError::Allocation)?;
+        }
+        key.write(&mut self.bytes)?;
+        *self.slots.get_mut(at).ok_or(QueryError::Invalid)? = Some(Entry { hash, start, end: self.bytes.len(), row, twice: false });
+        self.count = self.count.checked_add(1).ok_or(QueryError::Limit)?;
         Ok(None)
     }
 
-    fn exact(&self, key: &str, work: &mut usize) -> Result<Found, QueryError> {
-        let at = self.place(key, work)?;
-        Ok(match self.entries.get(at) {
-            Some(entry) if entry.key.as_str() == key => if entry.twice { Found::Many } else { Found::One(entry.row) },
-            _ => Found::Nothing,
+    pub(crate) fn find_key(&self, key: &Key, work: &mut usize) -> Result<Found, QueryError> {
+        if self.count == 0 { return Ok(Found::Nothing); }
+        let (hash, _) = key.hash(self.state, work)?;
+        let at = self.place(key, hash, work)?;
+        Ok(match self.slots.get(at).ok_or(QueryError::Invalid)? {
+            Some(entry) => if entry.twice { Found::Many } else { Found::One(entry.row) },
+            None => Found::Nothing,
         })
     }
 
-    /// The rows that match a sample. One made of several series has no scope, and matches rows of any.
     pub fn find(&self, s: &Sample, m: &Matching, work: &mut usize) -> Result<Found, QueryError> {
-        let bare = match_key(s, m, false, work)?;
-        if m.on || !s.has_scope() {
-            let at = self.place(&bare, work)?;
-            let Some(entry) = self.entries.get(at) else { return Ok(Found::Nothing); };
-            if !entry.key.starts_with(bare.as_str()) { return Ok(Found::Nothing); }
-            let next = self.entries.get(at.saturating_add(1));
-            if entry.twice || next.is_some_and(|it| it.key.starts_with(bare.as_str())) { return Ok(Found::Many); }
-            return Ok(Found::One(entry.row));
-        }
-        let scoped = match_key(s, m, true, work)?;
-        match (self.exact(&scoped, work)?, self.exact(&bare, work)?) {
+        let k = match_key(s, m);
+        if m.on { return self.find_key(&k, work); }
+        if !s.has_scope() { return self.find_key(&Key { class: 2, ..k }, work); }
+        let bare = Key { scope: "", class: 0, ..k };
+        match (self.find_key(&k, work)?, self.find_key(&bare, work)?) {
             (Found::Nothing, other) | (other, Found::Nothing) => Ok(other),
             _ => Ok(Found::Many),
         }
-    }
-
-    pub(crate) fn find_key(&self, key: &str, work: &mut usize) -> Result<Found, QueryError> {
-        self.exact(key, work)
     }
 }

@@ -5,8 +5,8 @@ ghost { from Rattle.metrics_query.specs use boundary_prefix };
 use crate::parse::{Expression, Function, Matcher, Node, Selector, own};
 use crate::histogram::{self, failed};
 use crate::index::{self, Index};
-use crate::vector::{self, Labels, Origin, Sample, Value, Vector};
-use metrics_core::{DataQuality, Finite, Grant, NonNegativeFinite, Scope, valid_text};
+use crate::vector::{self, Groups, Labels, Matrix, Origin, Sample, Value, Vector};
+use metrics_core::{SeededState, DataQuality, Finite, Grant, NonNegativeFinite, Scope, valid_text};
 use metrics_query::ast::*;
 use metrics_sketch::ExpHistogram;
 use std::num::MaybeNan;
@@ -91,8 +91,8 @@ impl Series {
     pub fn name(&self) -> &str { self.name.as_str() }
     pub fn pairs(&self) -> &[(String, String)] { &self.labels.pairs }
     fn scope(&self) -> &str { self.scope.as_ref().map(|s| s.as_str()).unwrap_or("") }
-    fn key(&self, name: &str, work: &mut usize) -> Result<String, QueryError> {
-        index::key(&self.labels, &[], false, name, Some((self.scope(), self.overflow)), work)
+    fn key<'a>(&'a self, name: &'a str) -> index::Key<'a> {
+        index::key(&self.labels, &[], false, name, Some((self.scope(), self.overflow)))
     }
     pub fn label(&mut self, key: &str, value: &str) -> Result<(), QueryError> {
         self.labels.insert(key, value)
@@ -258,7 +258,7 @@ pub struct Scan {
 
 /// None means all scopes, including root overflow. Only Grant::Root allows it.
 pub fn scan_raw_series(grant: &Grant, scope: Option<&ScopeSelector>, leaf: &Selector,
-                       series: &[Series], work: &mut usize) -> Result<Scan, QueryError>
+                       state: SeededState, series: &[Series], work: &mut usize) -> Result<Scan, QueryError>
     ensures granted {
         (value : _) (p : _) → result ≡ Ok value → grant.now ≡ core_types.scope-Grant.Prefix p →
         (s : _) × (scope ≡ Some s) × (boundary_prefix p.text s.now.prefix.text ≡ true)
@@ -271,7 +271,7 @@ pub fn scan_raw_series(grant: &Grant, scope: Option<&ScopeSelector>, leaf: &Sele
     authorize(grant, scope)?;
     if series.len() > MAX_SERIES { return Err(QueryError::Limit); }
     let mut out = Scan { indices: Vec::new(), quality: DataQuality::EXACT, ambiguous: false };
-    let mut seen = Index::new();
+    let mut seen = Index::new(state);
     let mut kinds_mask: Vec<u8> = Vec::new();
     for (index, item) in series.iter().enumerate() {
         // Nothing about a series outside the grant may reach the result.
@@ -287,7 +287,7 @@ pub fn scan_raw_series(grant: &Grant, scope: Option<&ScopeSelector>, leaf: &Sele
         if inside && labeled(leaf, item, work)? {
             // Once here, so that no step of a range has to look for duplicates.
             let key_row = kinds_mask.len();
-            if let Some(same) = seen.insert(item.key(&item.name, work)?, key_row, work)? {
+            if let Some(same) = seen.insert(item.key(&item.name), key_row, work)? {
                 let old = kinds_mask.get_mut(same).ok_or(QueryError::Invalid)?;
                 if *old & item.kinds != 0 { return Err(QueryError::Invalid); }
                 *old |= item.kinds;
@@ -628,13 +628,48 @@ fn sample(item: &Series, name: &str, value: Value, at: u64, work: &mut usize) ->
     Sample::new(&item.labels, name, value, at, origin)
 }
 
-fn read(leaf: &Selector, call: Option<Function>, scan: &Scan, series: &[Series], leaf_index: usize,
+// A direct aggregation projects the same labels at every step. Plan only
+// membership here. Values still fold in the order of the live samples.
+#[derive(Drop)]
+struct Grouping<'a> { f: Function, keys: &'a [String], ids: Vec<usize> }
+
+fn groupings<'a>(expr: &'a Expression, selected: &[Option<Scan>], state: SeededState, series: &[Series],
+                 work: &mut usize) -> Result<Vec<Option<Grouping<'a>>>, QueryError> {
+    let mut plans = Vec::new();
+    for (index, node) in expr.nodes().iter().enumerate() {
+        let mut plan = None;
+        if let Node::Leaf(leaf) = node {
+            let after = index.saturating_add(if leaf.window.is_some() { 2 } else { 1 });
+            if let Some(Node::Call(f, keys)) = expr.nodes().get(after) {
+                if matches!(f, Function::Sum | Function::Avg | Function::Count | Function::Min | Function::Max) {
+                    let scan = selected.get(index).and_then(|s| s.as_ref()).ok_or(QueryError::Invalid)?;
+                    let mut groups = Index::new(state);
+                    let mut ids = Vec::new();
+                    let named = leaf.window.is_none() && keys.iter().any(|k| k.as_str() == "__name__");
+                    for (pos, row) in scan.indices.iter().enumerate() {
+                        let item = series.get(*row).ok_or(QueryError::Invalid)?;
+                        let name = if named { item.name() } else { "" };
+                        let k = index::key(&item.labels, keys, true, name, None);
+                        let id = groups.insert(k, pos, work)?.unwrap_or(pos);
+                        ids.try_push(id).map_err(|_| QueryError::Allocation)?;
+                    }
+                    plan = Some(Grouping { f: *f, keys, ids });
+                }
+            }
+        }
+        plans.try_push(plan).map_err(|_| QueryError::Allocation)?;
+    }
+    Ok(plans)
+}
+
+fn read(leaf: &Selector, call: Option<Function>, scan: &Scan, plan: Option<&Grouping>, state: SeededState, series: &[Series], leaf_index: usize,
         now: u64, stale: u64, work: &mut usize, mut cache: Option<&mut RangeCache>) -> Result<Vector, QueryError> {
     let mut out = Vector::new(false);
+    let mut groups = Groups::new();
     let mut skipped = false;
     let mut usable = false;
     out.quality = scan.quality;
-    let mut seen = Index::new();
+    let mut seen = Index::new(state);
     for series_pos in 0..scan.indices.len() {
         let index = scan.indices.get(series_pos).ok_or(QueryError::Invalid)?;
         let item = series.get(*index).ok_or(QueryError::Invalid)?;
@@ -683,28 +718,35 @@ fn read(leaf: &Selector, call: Option<Function>, scan: &Scan, series: &[Series],
                 Some(value) => Some(value),
                 None => window_value(points, f, now, window, work)?,
             } else { continue; };
-            let row = sample(item, "", value, now, work)?;
             // Dropping different names can make duplicates that the scan didn't see.
-            if (leaf.name.is_empty() || scan.ambiguous) && seen.insert(item.key("", work)?, *index, work)?.is_some() {
+            if (leaf.name.is_empty() || scan.ambiguous) && seen.insert(item.key(""), *index, work)?.is_some() {
                 return Err(QueryError::Invalid);
             }
-            out.append(row)?;
+            if let Some(plan) = plan {
+                let id = plan.ids.get(series_pos).ok_or(QueryError::Invalid)?;
+                groups.add(plan.f, plan.keys, *id, &item.labels, "", value, now, work)?;
+            } else { out.append(sample(item, "", value, now, work)?)?; }
             continue;
         }
-        if scan.ambiguous && seen.insert(item.key(&item.name, work)?, *index, work)?.is_some() {
+        if scan.ambiguous && seen.insert(item.key(&item.name), *index, work)?.is_some() {
             return Err(QueryError::Invalid);
         }
         for (at, point) in points {
             if matches!(point, Point::End) { continue; }
             let at = if leaf.window.is_some() { *at } else { now };
-            out.append(sample(item, &item.name, point_value(point, work)?, at, work)?)?;
+            let value = point_value(point, work)?;
+            if let Some(plan) = plan {
+                let id = plan.ids.get(series_pos).ok_or(QueryError::Invalid)?;
+                groups.add(plan.f, plan.keys, *id, &item.labels, &item.name, value, at, work)?;
+            } else { out.append(sample(item, &item.name, value, at, work)?)?; }
         }
     }
     out.finish_kinds(skipped, usable)?;
+    if let Some(plan) = plan { return groups.finish(plan.f, out.quality); }
     Ok(out)
 }
 
-fn scans(expr: &Expression, grant: &Grant, scope: Option<&ScopeSelector>, series: &[Series],
+fn scans(expr: &Expression, grant: &Grant, scope: Option<&ScopeSelector>, state: SeededState, series: &[Series],
          work: &mut usize) -> Result<Vec<Option<Scan>>, QueryError>
     ensures confined {
         (value : _) (p : _) → result ≡ Ok value → grant.now ≡ core_types.scope-Grant.Prefix p →
@@ -716,19 +758,19 @@ fn scans(expr: &Expression, grant: &Grant, scope: Option<&ScopeSelector>, series
     let mut selected = Vec::new();
     for node in expr.nodes() {
         let ids = if let Node::Leaf(leaf) = node {
-            Some(scan_raw_series(grant, scope, leaf, series, work)?)
+            Some(scan_raw_series(grant, scope, leaf, state, series, work)?)
         } else { None };
         selected.try_push(ids).map_err(|_| QueryError::Allocation)?;
     }
     Ok(selected)
 }
 
-fn instant(expr: &Expression, selected: &[Option<Scan>], series: &[Series],
+fn instant(expr: &Expression, selected: &[Option<Scan>], plans: &[Option<Grouping>], state: SeededState, series: &[Series],
            at: u64, stale: u64, work: &mut usize, mut cache: Option<&mut RangeCache>) -> Result<Vector, QueryError> {
     let mut stack: Vec<Vector> = Vec::new();
-    let mut consumed = false;
+    let mut consumed = 0usize;
     for (index, node) in expr.nodes().iter().enumerate() {
-        if consumed { consumed = false; continue; }
+        if consumed > 0 { consumed = consumed.saturating_sub(1); continue; }
         let result = match node {
             Node::Number(n) => Vector::scalar(*n, at, work)?,
             Node::Leaf(leaf) => {
@@ -736,27 +778,29 @@ fn instant(expr: &Expression, selected: &[Option<Scan>], series: &[Series],
                 if leaf.window.is_some() {
                     if let Some(Node::Call(f, _)) = expr.nodes().get(index.saturating_add(1)) {
                         function = Some(*f);
-                        consumed = true;
+                        consumed = 1;
                     }
                 }
+                let plan = plans.get(index).and_then(|entry| entry.as_ref());
+                if plan.is_some() { consumed = consumed.saturating_add(1); }
                 let result = if let Some(range_cache) = cache.as_mut() {
                     let range_cache = &mut **range_cache;
                     read(leaf, function, selected.get(index).and_then(|s| s.as_ref()).ok_or(QueryError::Invalid)?,
-                        series, index, at, stale, work, Some(range_cache))?
+                        plan, state, series, index, at, stale, work, Some(range_cache))?
                 } else {
                     read(leaf, function, selected.get(index).and_then(|s| s.as_ref()).ok_or(QueryError::Invalid)?,
-                        series, index, at, stale, work, None)?
+                        plan, state, series, index, at, stale, work, None)?
                 };
                 result
             },
             Node::Call(f, keys) => {
                 let input = stack.pop().ok_or(QueryError::Invalid)?;
-                vector::apply(*f, keys, input, expr.selector(index.saturating_sub(1)), at, work)?
+                vector::apply(*f, keys, input, expr.selector(index.saturating_sub(1)), at, state, work)?
             },
             Node::Binary(op, matching) => {
                 let b = stack.pop().ok_or(QueryError::Invalid)?;
                 let a = stack.pop().ok_or(QueryError::Invalid)?;
-                vector::binary(*op, matching, a, b, work)?
+                vector::binary(*op, matching, a, b, state, work)?
             },
         };
         stack.try_push(result).map_err(|_| QueryError::Allocation)?;
@@ -764,7 +808,7 @@ fn instant(expr: &Expression, selected: &[Option<Scan>], series: &[Series],
     stack.pop().ok_or(QueryError::Invalid)
 }
 
-pub fn evaluate_instant(expr: &Expression, grant: &Grant, scope: Option<&ScopeSelector>, series: &[Series],
+pub fn evaluate_instant(expr: &Expression, grant: &Grant, scope: Option<&ScopeSelector>, state: SeededState, series: &[Series],
                         at: u64, stale_ms: u64) -> Result<Vector, QueryError>
     ensures granted {
         (value : _) (p : _) → result ≡ Ok value → grant.now ≡ core_types.scope-Grant.Prefix p →
@@ -774,8 +818,8 @@ pub fn evaluate_instant(expr: &Expression, grant: &Grant, scope: Option<&ScopeSe
     authorize(grant, scope)?;
     if stale_ms == 0 || stale_ms > MAX_WINDOW_MS { return Err(QueryError::Invalid); }
     let mut work = MAX_WORK;
-    let selected = scans(expr, grant, scope, series, &mut work)?;
-    instant(expr, &selected, series, at, stale_ms, &mut work, None)
+    let selected = scans(expr, grant, scope, state, series, &mut work)?;
+    instant(expr, &selected, &[], state, series, at, stale_ms, &mut work, None)
 }
 
 fn build_range_cache(expr: &Expression, selected: &[Option<Scan>], series: &[Series]) -> Result<Option<RangeCache>, QueryError> {
@@ -832,9 +876,54 @@ fn build_range_cache(expr: &Expression, selected: &[Option<Scan>], series: &[Ser
     Ok(Some(RangeCache { leaves, front_count: 0 }))
 }
 
+// A plain selector keeps its identity through every step. The scan has checked
+// uniqueness. Bind the column lazily so a stale series leaves no empty row.
+fn plain_range(scan: &Scan, series: &[Series], start: u64, end: u64, step: u64, stale: u64,
+               work: &mut usize) -> Result<Matrix, QueryError> {
+    let mut out = Matrix::new();
+    out.quality = scan.quality;
+    let mut cursors = Vec::new();
+    for index in &scan.indices {
+        let item = series.get(*index).ok_or(QueryError::Invalid)?;
+        out.quality = out.quality.union(item.quality);
+        let next = item.points.partition_point(|(ts, _)| *ts <= start);
+        cursors.try_push((next, None)).map_err(|_| QueryError::Allocation)?;
+    }
+    let mut now = start;
+    for _ in 0..MAX_OUTPUT {
+        for (pos, (next, row)) in cursors.iter_mut().enumerate() {
+            charge(work, 1)?;
+            let index = scan.indices.get(pos).ok_or(QueryError::Invalid)?;
+            let item = series.get(*index).ok_or(QueryError::Invalid)?;
+            for (ts, _) in item.points.get(*next..).ok_or(QueryError::Invalid)? {
+                if *ts > now { break; }
+                charge(work, 1)?;
+                *next = next.saturating_add(1);
+            }
+            let Some((ts, point)) = next.checked_sub(1).and_then(|last| item.points.get(last)) else { continue; };
+            if matches!(point, Point::End) || now.saturating_sub(*ts) > stale { continue; }
+            charge(work, 1)?;
+            let at = match row {
+                Some(row) => *row,
+                None => {
+                    item.labels.charge_copy(work, item.name.len().saturating_add(item.scope().len()))?;
+                    let origin = if item.projected { Origin::none() } else { Origin::new(item.scope(), item.overflow)? };
+                    let at = out.column(item.labels.project(&[], false)?, own(&item.name)?, origin)?;
+                    *row = Some(at);
+                    at
+                },
+            };
+            out.push(at, now, point_value(point, work)?)?;
+        }
+        if end.saturating_sub(now) < step { return Ok(out); }
+        now = now.checked_add(step).ok_or(QueryError::Overflow)?;
+    }
+    Err(QueryError::Limit)
+}
+
 /// Prometheus query_range includes the last step when aligned.
-pub fn evaluate_range(expr: &Expression, grant: &Grant, scope: Option<&ScopeSelector>, series: &[Series],
-                      start: u64, end: u64, step: u64, stale_ms: u64) -> Result<Vector, QueryError>
+pub fn evaluate_range(expr: &Expression, grant: &Grant, scope: Option<&ScopeSelector>, state: SeededState, series: &[Series],
+                      start: u64, end: u64, step: u64, stale_ms: u64) -> Result<Matrix, QueryError>
     ensures granted {
         (value : _) (p : _) → result ≡ Ok value → grant.now ≡ core_types.scope-Grant.Prefix p →
         (s : _) × (scope ≡ Some s) × (boundary_prefix p.text s.now.prefix.text ≡ true)
@@ -846,29 +935,39 @@ pub fn evaluate_range(expr: &Expression, grant: &Grant, scope: Option<&ScopeSele
         if s.window.is_some() { return Err(QueryError::TypeMismatch); }
     }
     let mut work = MAX_WORK;
-    let selected = scans(expr, grant, scope, series, &mut work)?;
+    let selected = scans(expr, grant, scope, state, series, &mut work)?;
+    if expr.node_count() == 1 {
+        if let Some(Some(scan)) = selected.first() {
+            if !scan.ambiguous { return plain_range(scan, series, start, end, step, stale_ms, &mut work); }
+        }
+    }
+    let plans = groupings(expr, &selected, state, series, &mut work)?;
     let mut cache = build_range_cache(expr, &selected, series)?;
-    let mut out = Vector::new(false);
+    let mut out = Matrix::new();
+    let mut index = Index::new(state);
     let mut skipped = false;
     let mut usable = false;
     let mut at = start;
     for _ in 0..MAX_OUTPUT {
         // A step without a usable kind fails the query only if every step is like that.
         let row = match cache.as_mut() {
-            Some(range_cache) => instant(expr, &selected, series, at, stale_ms, &mut work, Some(range_cache)),
-            None => instant(expr, &selected, series, at, stale_ms, &mut work, None),
+            Some(range_cache) => instant(expr, &selected, &plans, state, series, at, stale_ms, &mut work, Some(range_cache)),
+            None => instant(expr, &selected, &plans, state, series, at, stale_ms, &mut work, None),
         };
         match row {
             Ok(row) => {
                 usable = usable || row.usable || !row.samples.is_empty();
                 out.quality = out.quality.union(row.quality);
-                for sample in row.samples { out.append(sample)?; }
+                for sample in row.samples { out.append(&mut index, sample, &mut work)?; }
             },
             Err(QueryError::TypeMismatch) => skipped = true,
             Err(error) => return Err(error),
         }
         if end.saturating_sub(at) < step {
-            out.finish_kinds(skipped, usable)?;
+            if skipped {
+                if !usable { return Err(QueryError::TypeMismatch); }
+                out.quality = out.quality.union(DataQuality::TYPE_MISMATCH_SKIPPED);
+            }
             return Ok(out);
         }
         at = at.checked_add(step).ok_or(QueryError::Overflow)?;

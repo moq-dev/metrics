@@ -170,3 +170,14 @@ bench-ingest:
     done
     rustc --edition=2024 -C opt-level=3 tests/bench/ingest.rs --extern "metrics_prom=$out/libmetrics_prom.rlib" --extern "metrics_otlp=$out/libmetrics_otlp.rlib" -o "$out/bench"
     "$out/bench"
+
+# Measure range evaluation and peak evaluator heap, excluding input preparation.
+bench-promql:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out=.tmp/crates/metrics_promql/bench
+    snek fetch metrics_promql
+    snek rs emit metrics_promql --out "$out/src"
+    rustc --edition=2024 -C opt-level=3 -C codegen-units=1 --crate-type=lib --crate-name metrics_promql "$out/src/lib.rs" --out-dir "$out"
+    rustc --edition=2024 -C opt-level=3 tests/bench/promql.rs --extern "metrics_promql=$out/libmetrics_promql.rlib" -o "$out/bench"
+    "$out/bench"

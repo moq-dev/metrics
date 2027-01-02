@@ -1,8 +1,8 @@
-//! Prometheus JSON. Sort borrowed keys once to transpose step-major samples without copying labels.
+//! Prometheus JSON. Range matrices already own a single header per series.
 use metrics_block::SeriesKind;
 use metrics_core::{DataQuality, Finite};
 use metrics_promql::eval::{MAX_SERIES, Series};
-use metrics_promql::vector::{Sample, Value};
+use metrics_promql::vector::{Answer, Matrix, Sample, Value};
 use metrics_query::QueryError;
 use metrics_server_core::answer::push_flags;
 use metrics_server_core::evaluate::sort;
@@ -272,19 +272,66 @@ fn rows(out: &mut String, samples: &[Sample], matrix: bool, limit: Option<u64>) 
     Ok(omitted(count, limit))
 }
 
+// The evaluator has already grouped each series. Sort just the headers for
+// deterministic output and apply the limit before encoding either lane.
+fn columns(out: &mut String, matrix: &Matrix, limit: Option<u64>) -> Result<bool, QueryError> {
+    let mut order = Vec::new();
+    for (at, column) in matrix.columns.iter().enumerate() {
+        order.try_push(((column.name.as_str(), column.pairs()), at)).map_err(|_| QueryError::Allocation)?;
+    }
+    sort(&mut order)?;
+    let mut prior = None;
+    let mut count = 0usize;
+    push(out, "[")?;
+    for (key, at) in order {
+        if prior == Some(key) { return Err(QueryError::Invalid); }
+        prior = Some(key);
+        if !next(out, &mut count, limit)? { continue; }
+        let column = matrix.columns.get(at).ok_or(QueryError::Invalid)?;
+        push(out, "{\"metric\":")?;
+        metric(out, key.0, key.1)?;
+        if !column.numbers.is_empty() {
+            push(out, ",\"values\":[")?;
+            for (i, (time, value)) in column.numbers.iter().enumerate() {
+                if i > 0 { push(out, ",")?; }
+                timestamp(out, *time)?;
+                quoted(out, *value)?;
+                push(out, "]")?;
+            }
+            push(out, "]")?;
+        }
+        if !column.histograms.is_empty() {
+            push(out, ",\"histograms\":[")?;
+            for (i, (time, h, ms)) in column.histograms.iter().enumerate() {
+                if i > 0 { push(out, ",")?; }
+                timestamp(out, *time)?;
+                histogram(out, h, *ms)?;
+                push(out, "]")?;
+            }
+            push(out, "]")?;
+        }
+        push(out, "}")?;
+    }
+    push(out, "]")?;
+    Ok(omitted(count, limit))
+}
+
 pub fn result(answer: &Evaluation, limit: Option<u64>) -> Result<String, QueryError> {
     let mut out = success()?;
-    let scalar = !answer.matrix && answer.vector.is_scalar();
+    let scalar = answer.data.is_scalar();
     push(&mut out, "{\"resultType\":")?;
     push_text(&mut out, if scalar { "scalar" } else if answer.matrix { "matrix" } else { "vector" })?;
     push(&mut out, ",\"result\":")?;
-    let samples = answer.vector.samples();
-    let truncated = if scalar {
-        if let Some(sample) = samples.first() { point(&mut out, sample)?; }
-        else if !answer.quality.is_exact() { timestamp(&mut out, answer.at)?; push(&mut out, "\"NaN\"]")?; }
-        else { return Err(QueryError::Invalid); }
-        false
-    } else { rows(&mut out, samples, answer.matrix, limit)? };
+    let truncated = match &answer.data {
+        Answer::Range(matrix) => columns(&mut out, matrix, limit)?,
+        Answer::Instant(v) if scalar => {
+            if let Some(sample) = v.samples().first() { point(&mut out, sample)?; }
+            else if !answer.quality.is_exact() { timestamp(&mut out, answer.at)?; push(&mut out, "\"NaN\"]")?; }
+            else { return Err(QueryError::Invalid); }
+            false
+        },
+        Answer::Instant(v) => rows(&mut out, v.samples(), answer.matrix, limit)?,
+    };
     push(&mut out, "}")?;
     finish(out, answer.quality, truncated)
 }

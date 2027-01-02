@@ -167,6 +167,8 @@ export async function dashboard() {
 		assert.equal(panel.data.resultType, "matrix");
 		assert.equal(panel.data.result.length, 1);
 		assert.deepEqual(panel.data.result[0].values, [[t - 2, "2"], [t - 1, "2"], [t, "2"]]);
+		const matrix = await read("query_range", { query: "duration", ...interval, step: "1s" });
+		assert.deepEqual(matrix.data, (await instant("duration[3s]")).data);
 		const rate = await instant("rate(duration[3s])");
 		assert.equal(rate.data.result[0].histogram[1].count, "2");
 		assert.equal(rate.data.result[0].histogram[1].sum, "4");
@@ -182,6 +184,9 @@ export async function dashboard() {
 		const limited = await root("topk(2, servers)", { limit: 1 });
 		assert.deepEqual(limited.data.result.map((s) => s.value[1]), ["8"]);
 		assert.ok(limited.warnings[0].includes("truncated"));
+		const limitedPanel = await read("query_range", { query: "servers", ...interval, step: 1, limit: 1 }, "GET", "operator");
+		assert.deepEqual(limitedPanel.data.result.map((s) => s.metric.moq_scope), ["soak2/eu"]);
+		assert.ok(limitedPanel.warnings[0].includes("truncated"));
 		const ratio = await root('servers{moq_scope="soak2/us"} / ignoring(moq_scope) servers{moq_scope="soak2/eu"}');
 		assert.deepEqual(ratio.data.result, [{ metric: {}, value: [t, "4"] }]);
 		const wide = (await root("wide")).data.result[0].metric;

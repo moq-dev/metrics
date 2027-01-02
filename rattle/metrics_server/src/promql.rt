@@ -4,7 +4,7 @@ use metrics_block::{BlockError, Label, OverflowClass, SeriesKind};
 use metrics_core::{DataQuality, Finite, Grant, NonNegativeFinite, PrincipalRole, Scope, ScopeKind, ScopeSelector};
 use metrics_promql::eval::{self, MAX_SERIES, MAX_WORK, Point, Series};
 use metrics_promql::parse::{Expression, Selector, parse};
-use metrics_promql::vector::Vector;
+use metrics_promql::vector::Answer;
 use metrics_query::QueryError;
 use metrics_server_core::evaluate::sort;
 use metrics_server_core::prom::{Endpoint, Parameters};
@@ -21,7 +21,7 @@ const LOOKBACK_MS: u64 = 300_000;
 const SCOPE: &str = "moq_scope";
 
 #[derive(Drop)]
-pub struct Evaluation { pub vector: Vector, pub quality: DataQuality, pub matrix: bool, pub at: u64 }
+pub struct Evaluation { pub data: Answer, pub quality: DataQuality, pub matrix: bool, pub at: u64 }
 
 #[derive(Copy, Clone, Drop)]
 pub struct Reader<'a> { pub store: &'a Store, pub session: u64, pub grant: &'a Grant, pub role: PrincipalRole, pub deadline: u64 }
@@ -192,12 +192,12 @@ impl<'a> Reader<'a> {
             convert(frame.finish().map_err(query)?).map_err(query)?
         };
         if crate::sys::micros() >= self.deadline { return Err(Fault::Timeout); }
-        let vector = match step {
-            Some(ms) => eval::evaluate_range(expr, self.grant, scan.selector(), &input.series, start, end, ms, stale),
-            None => eval::evaluate_instant(expr, self.grant, scan.selector(), &input.series, start, stale),
+        let data = match step {
+            Some(ms) => eval::evaluate_range(expr, self.grant, scan.selector(), self.store.seeds, &input.series, start, end, ms, stale).map(Answer::Range),
+            None => eval::evaluate_instant(expr, self.grant, scan.selector(), self.store.seeds, &input.series, start, stale).map(Answer::Instant),
         }.map_err(query)?;
         let matrix = step.is_some() || matrix_leaf;
-        Ok(Some(Evaluation { quality: input.quality.union(vector.quality()), vector, matrix, at: start }))
+        Ok(Some(Evaluation { quality: input.quality.union(data.quality()), data, matrix, at: start }))
     }
 
     #[partial]
@@ -234,7 +234,7 @@ impl<'a> Reader<'a> {
         let mut selected = [false; MAX_SERIES];
         let mut work = MAX_WORK;
         for leaf in leaves {
-            let matched = eval::scan_raw_series(self.grant, scan.selector(), leaf, &series, &mut work).map_err(query)?;
+            let matched = eval::scan_raw_series(self.grant, scan.selector(), leaf, self.store.seeds, &series, &mut work).map_err(query)?;
             quality = quality.union(matched.quality);
             for at in &matched.indices { *selected.get_mut(*at).ok_or(query(QueryError::Invalid))? = true; }
         }

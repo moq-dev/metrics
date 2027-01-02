@@ -29,14 +29,14 @@ fn arithmetic_and_interpreter() {
     assert_eq!(parse_case(&[]), 0);
     assert_eq!(regex_case(&[]), 0);
     let out = Access::root()
-        .instant(&parse("2+3*4").unwrap(), &Input::new(), 0, 1)
+        .instant(&parse("2+3*4").unwrap(), &Input::new(1, 2).unwrap(), 0, 1)
         .unwrap();
     assert_eq!(out.number(0), Some(14f64.to_bits()));
 }
 
 #[test]
 fn elementary_math_and_power_are_real_operations() {
-    let input = Input::new();
+    let input = Input::new(1, 2).unwrap();
     let access = Access::root();
     for (query, expected) in [
         ("2^3", 8.0),
@@ -97,7 +97,7 @@ fn selector_predicate_limit_counts_name_matcher() {
 }
 
 fn counter_input() -> Input {
-    let mut input = Input::new();
+    let mut input = Input::new(1, 2).unwrap();
     let mut requests = series("tenant/a", false, "requests", 0).unwrap();
     requests.label("job", "api").unwrap();
     for (at, value, start) in [
@@ -138,7 +138,7 @@ fn otlp_explicit_histogram_flows_through_ring_into_promql() {
         );
     }
 
-    let mut input = Input::new();
+    let mut input = Input::new(1, 2).unwrap();
     let mut key = ring.next_series(None);
     while let Some(series_key) = key {
         let name = ring.series_name(series_key).unwrap();
@@ -178,7 +178,7 @@ fn otlp_explicit_histogram_flows_through_ring_into_promql() {
 }
 
 fn classic_input(rows: &[(&str, &str, &str, f64)]) -> Input {
-    let mut input = Input::new();
+    let mut input = Input::new(1, 2).unwrap();
     for (name, group, le, value) in rows {
         let mut item = series("tenant/a", false, name, 0).unwrap();
         if !group.is_empty() {
@@ -288,7 +288,7 @@ fn positive_quantile_underflow_is_reported() {
 fn classic_quantile_fits_a_full_hour_of_routes() {
     // Fill the 1,024 series slots. Charging 64 comparisons per bucket
     // consumes nearly all MAX_WORK before scanning any of the labels.
-    let mut input = Input::new();
+    let mut input = Input::new(1, 2).unwrap();
     for route in 0..64 {
         for bucket in (1..=16).rev() {
             let mut item = series("tenant/a", false, "latency_bucket", 0).unwrap();
@@ -316,7 +316,7 @@ fn classic_quantile_fits_a_full_hour_of_routes() {
 #[test]
 fn mixed_sum_is_input_order_independent() {
     fn run(histogram_first: bool) -> (usize, u8) {
-        let mut input = Input::new();
+        let mut input = Input::new(1, 2).unwrap();
         let mut number = series("tenant/a", false, "mixed_number", 0).unwrap();
         number.gauge(0, 1.0_f64.to_bits()).unwrap();
         let mut native = series("tenant/a", false, "mixed_histogram", 0).unwrap();
@@ -343,7 +343,7 @@ fn mixed_sum_is_input_order_independent() {
 
 #[test]
 fn unary_plus_preserves_names_and_histograms() {
-    let mut input = Input::new();
+    let mut input = Input::new(1, 2).unwrap();
     let mut gauge = series("tenant/a", false, "up", 0).unwrap();
     gauge.gauge(0, 1.0_f64.to_bits()).unwrap();
     input.add(gauge).unwrap();
@@ -375,7 +375,7 @@ fn negative_classic_buckets_are_excluded() {
 
 #[test]
 fn overflow_and_skipped_histogram_remain_a_usable_empty_result() {
-    let mut input = Input::new();
+    let mut input = Input::new(1, 2).unwrap();
     let mut zero = series("tenant/a", false, "zero", 0).unwrap();
     zero.gauge(0, 0.0_f64.to_bits()).unwrap();
     input.add(zero).unwrap();
@@ -392,7 +392,7 @@ fn overflow_and_skipped_histogram_remain_a_usable_empty_result() {
 
 #[test]
 fn duplicate_kind_mask_rejects_repeated_kinds_per_key() {
-    let mut input = Input::new();
+    let mut input = Input::new(1, 2).unwrap();
     for (scope, kind) in [
         ("tenant/a", 1u8),
         ("tenant/a", 2),
@@ -416,7 +416,7 @@ fn duplicate_kind_mask_rejects_repeated_kinds_per_key() {
 
 #[test]
 fn count_mixed_kinds_and_sum_overflow_report_quality() {
-    let mut input = Input::new();
+    let mut input = Input::new(1, 2).unwrap();
     let mut gauge = series("tenant/a", false, "mixed_count", 0).unwrap();
     gauge.gauge(0, 1.0_f64.to_bits()).unwrap();
     input.add(gauge).unwrap();
@@ -435,7 +435,7 @@ fn count_mixed_kinds_and_sum_overflow_report_quality() {
             .number(0),
         Some(2.0_f64.to_bits())
     );
-    let mut overflow = Input::new();
+    let mut overflow = Input::new(1, 2).unwrap();
     for name in ["overflow_a", "overflow_b"] {
         let mut item = series("tenant/a", false, name, 0).unwrap();
         item.gauge(0, 1e308_f64.to_bits()).unwrap();
@@ -519,7 +519,7 @@ fn counters_resets_staleness_and_histogram_kinds_are_explicit() {
         .unwrap();
     assert_eq!(increase.number(0), Some(19.5_f64.to_bits()));
 
-    let mut mixed = Input::new();
+    let mut mixed = Input::new(1, 2).unwrap();
     let mut wrong = series("tenant/b", false, "requests", 0).unwrap();
     wrong.gauge(30_000, 1.0_f64.to_bits()).unwrap();
     mixed.add(wrong).unwrap();
@@ -533,7 +533,7 @@ fn counters_resets_staleness_and_histogram_kinds_are_explicit() {
         Err(QueryError::TypeMismatch)
     ));
 
-    let mut stale = Input::new();
+    let mut stale = Input::new(1, 2).unwrap();
     let mut up = series("tenant/c", false, "up", 0).unwrap();
     up.gauge(0, 1.0_f64.to_bits()).unwrap();
     up.gauge(10_000, 3.0_f64.to_bits()).unwrap();
@@ -554,7 +554,7 @@ fn counters_resets_staleness_and_histogram_kinds_are_explicit() {
         .instant(&parse("up").unwrap(), &stale, 20_000, 30_000)
         .unwrap();
     assert_eq!(instant.len(), 0);
-    let mut ended = Input::new();
+    let mut ended = Input::new(1, 2).unwrap();
     let mut requests = series("tenant/d", false, "requests", 0).unwrap();
     requests
         .counter(10_000, 1.0_f64.to_bits(), Some(0))
@@ -577,7 +577,7 @@ fn counters_resets_staleness_and_histogram_kinds_are_explicit() {
 
 #[test]
 fn joins_grants_and_quality_flags_are_contained() {
-    let mut input = Input::new();
+    let mut input = Input::new(1, 2).unwrap();
     let mut up_a = series("tenant/a", false, "up", 0).unwrap();
     up_a.label("job", "api").unwrap();
     up_a.label("pod", "a").unwrap();
@@ -609,7 +609,7 @@ fn joins_grants_and_quality_flags_are_contained() {
     assert!(scoped.lower(&parse("up").unwrap(), 0).is_ok());
     assert!(Access::prefix("tenant/a", ScopeKind::Exact, "tenant/b").is_err());
 
-    let mut typed = Input::new();
+    let mut typed = Input::new(1, 2).unwrap();
     let mut counter = series("tenant/a", false, "mixed", 0).unwrap();
     counter.counter(30_000, 3.0_f64.to_bits(), Some(0)).unwrap();
     counter.counter(40_000, 4.0_f64.to_bits(), Some(0)).unwrap();
@@ -751,7 +751,7 @@ fn matches_prometheus_reference_vectors() {
             .unwrap()
             .to_owned()
     };
-    let mut input = Input::new();
+    let mut input = Input::new(1, 2).unwrap();
     let mut pending = String::new();
     let mut cases: Vec<(String, u64, Vec<(String, f64)>)> = Vec::new();
     for line in include_str!("metrics_promql.yml").lines() {
@@ -783,13 +783,13 @@ fn matches_prometheus_reference_vectors() {
     for (query, at, expected) in &cases {
         // Reading a histogram's count or sum is this crate's binding, not a query function.
         let call = |name: &str| query.strip_prefix(name).and_then(|q| q.strip_suffix(')'));
-        let (inner, read): (&str, fn(&Vector, usize) -> Option<u64>) =
+        let (inner, read): (&str, fn(&Answer, usize) -> Option<u64>) =
             if let Some(q) = call("histogram_count(") {
-                (q, Vector::histogram_count)
+                (q, Answer::histogram_count)
             } else if let Some(q) = call("histogram_sum(") {
-                (q, Vector::histogram_sum)
+                (q, Answer::histogram_sum)
             } else {
-                (query, Vector::number)
+                (query, Answer::number)
             };
         let got = Access::root()
             .instant(&parse(inner).unwrap(), &input, *at, 300_000)
@@ -836,7 +836,7 @@ fn matches_prometheus_reference_vectors() {
 
 #[test]
 fn histogram_rate_is_per_second() {
-    let mut input = Input::new();
+    let mut input = Input::new(1, 2).unwrap();
     for (name, job) in [("latency", "a"), ("other", "b")] {
         let mut item = series("tenant/a", false, name, 0).unwrap();
         item.label("job", job).unwrap();
@@ -874,7 +874,7 @@ fn histogram_rate_is_per_second() {
 fn overflow_outside_the_grant_is_never_reported() {
     const OVERFLOW_EXCLUDED: u8 = 2;
     let folded_name = |overflow_scope: &str, name: &str, access: &Access, query: &str| {
-        let mut input = Input::new();
+        let mut input = Input::new(1, 2).unwrap();
         let mut up = series("tenant/a", false, "up", 0).unwrap();
         up.label("job", "api").unwrap();
         up.gauge(30_000, 1.0_f64.to_bits()).unwrap();
@@ -975,7 +975,7 @@ const QUERIES: &[&str] = &[
 ];
 
 /// Everything a caller can read from an answer.
-fn rows(out: &Vector) -> Vec<String> {
+fn rows(out: &Answer) -> Vec<String> {
     let mut rows = vec![format!("{} {}", out.flags(), out.is_scalar())];
     rows.extend((0..out.len()).map(|row| {
         let labels = ["__name__", "job", "pod", "zone"].map(|key| out.label_at(row, key));
@@ -1021,7 +1021,7 @@ fn refused_allocations_fail_whole_and_leak_nothing() {
             let mut item = series("tenant/a", false, "up", 0)?;
             item.label("job", "api")?;
             item.gauge(1, 0)?;
-            let mut input = Input::new();
+            let mut input = Input::new(1, 2).unwrap();
             input.add(item)?;
             Ok(input)
         },
@@ -1107,7 +1107,7 @@ fn mutated_queries_stay_bounded() {
 
 #[test]
 fn classic_quantile_work_budget_is_bounded() {
-    let mut input = Input::new();
+    let mut input = Input::new(1, 2).unwrap();
     for group in 0..341 {
         let value = format!("{group:03}");
         for (le, count) in [("1", 1.0_f64), ("2", 2.0), ("+Inf", 3.0)] {
@@ -1261,7 +1261,7 @@ fn regexes_match_like_an_independent_matcher() {
 #[test]
 fn remainders_are_exact() {
     let evaluate = |x: f64, y: f64| {
-        let mut input = Input::new();
+        let mut input = Input::new(1, 2).unwrap();
         for (name, value) in [("x", x), ("y", y)] {
             let mut item = series("tenant/a", false, name, 0).unwrap();
             item.gauge(0, value.to_bits()).unwrap();
@@ -1311,7 +1311,7 @@ fn gauge(input: &mut Input, scope: &str, overflow: bool, name: &str, pod: &str, 
 
 #[test]
 fn scopes_with_equal_labels_stay_apart() {
-    let mut input = Input::new();
+    let mut input = Input::new(1, 2).unwrap();
     for (scope, overflow, value) in [
         ("tenant/a", false, 1.0),
         ("tenant/a", true, 2.0),
@@ -1363,7 +1363,7 @@ fn scopes_with_equal_labels_stay_apart() {
 #[test]
 fn counter_starts_follow_the_ring() {
     let increase = |points: &[(u64, f64, Option<u64>)]| {
-        let mut input = Input::new();
+        let mut input = Input::new(1, 2).unwrap();
         let mut item = series("tenant/a", false, "requests", 0).unwrap();
         for (at, value, start) in points {
             item.counter(*at, value.to_bits(), *start).unwrap();
@@ -1421,7 +1421,7 @@ fn ranges_are_their_instants() {
 
 #[test]
 fn histogram_range_cache_is_bit_exact_for_varying_windows() {
-    let mut input = Input::new();
+    let mut input = Input::new(1, 2).unwrap();
     let mut item = series("tenant/a", false, "varying", 0).unwrap();
     for (step, scale) in [
         (0u64, 3i8),
@@ -1462,7 +1462,7 @@ fn histogram_range_cache_is_bit_exact_for_varying_windows() {
 
 #[test]
 fn histogram_range_cache_combines_front_and_back_values() {
-    let mut input = Input::new();
+    let mut input = Input::new(1, 2).unwrap();
     let mut item = series("tenant/a", false, "shifting", 0).unwrap();
     for step in 0..24u64 {
         let mut point = histogram(3);
@@ -1486,7 +1486,7 @@ fn histogram_range_cache_combines_front_and_back_values() {
 
 #[test]
 fn histogram_range_cache_falls_back_once_on_capacity_downscale() {
-    let mut input = Input::new();
+    let mut input = Input::new(1, 2).unwrap();
     let mut item = series("tenant/a", false, "drift", 0).unwrap();
     for step in 0..24u64 {
         let mut point = histogram(3);
@@ -1526,7 +1526,7 @@ fn a_wrong_kind_never_hides_the_right_one() {
     assert!(range.len() > 2);
     assert_eq!(range.flags(), TYPE_MISMATCH_SKIPPED);
     // An operator that finds only the wrong kind at some steps doesn't fail the others.
-    let mut mixed = Input::new();
+    let mut mixed = Input::new(1, 2).unwrap();
     let mut item = series("tenant/a", false, "size", 0).unwrap();
     let mut points = histogram(3);
     observed(&mut points, 1.5, 4);
@@ -1549,7 +1549,7 @@ fn a_wrong_kind_never_hides_the_right_one() {
 #[test]
 fn ordinary_panels_fit_the_work_budget() {
     // An hour of 120 pods every 15 s is an ordinary panel, joined and grouped too. The input nearly fills MAX_POINTS.
-    let mut input = Input::new();
+    let mut input = Input::new(1, 2).unwrap();
     for (name, scale) in [("requests", 2.0), ("errors", 1.0)] {
         for pod in 0..120 {
             let mut item = series("tenant/a", false, name, 0).unwrap();
@@ -1590,7 +1590,7 @@ fn ordinary_panels_fit_the_work_budget() {
     // Native histograms use the same one-hour, 15-second panel shape. The
     // range evaluator reuses the five-minute windows instead of rebuilding
     // every histogram from all twenty points at every step.
-    let mut histograms = Input::new();
+    let mut histograms = Input::new(1, 2).unwrap();
     for pod in 0..120 {
         let mut item = series("tenant/a", false, "h", 0).unwrap();
         item.label("job", "api").unwrap();
@@ -1613,7 +1613,7 @@ fn ordinary_panels_fit_the_work_budget() {
 
 #[test]
 fn range_charges_only_emitted_rows_and_bounds_retained_label_copies() {
-    let mut input = Input::new();
+    let mut input = Input::new(1, 2).unwrap();
     for pod in 0..100 {
         let mut item = series("tenant", false, "hits", 0).unwrap();
         item.label("pod", &pod.to_string()).unwrap();
@@ -1634,13 +1634,13 @@ fn range_charges_only_emitted_rows_and_bounds_retained_label_copies() {
         wide.label(&format!("k{i:0127}"), &"v".repeat(256)).unwrap();
     }
     wide.gauge(0, 0).unwrap();
-    let mut input = Input::new();
+    let mut input = Input::new(1, 2).unwrap();
     input.add(wide).unwrap();
     let query = parse("wide").unwrap();
     let (result, peak) = alloc::peak(|| access.range(&query, &input, 0, 10_000, 1, 300_000));
-    assert!(matches!(result, Err(QueryError::Limit)));
-    // One 64 MiB output plus headroom for a growing vector and the in-flight step.
-    assert!(peak < 2 * (64 << 20), "peak {peak}");
+    assert_eq!(result.unwrap().len(), 10_001);
+    // One wide identity, 16-byte points and 8-byte order entries, including geometric growth.
+    assert!(peak < 1 << 20, "peak {peak}");
 
     // Only one scalar-sized row survives each step. The intermediate binary
     // operators still copy over a GiB of text if their work is left uncharged.
@@ -1653,7 +1653,7 @@ fn range_charges_only_emitted_rows_and_bounds_retained_label_copies() {
 
 #[test]
 fn full_label_copies_fit_without_rounding_each_set_up_to_32_pairs() {
-    let mut input = Input::new();
+    let mut input = Input::new(1, 2).unwrap();
     for pod in 0..25 {
         let mut item = series("tenant", false, "up", 0).unwrap();
         item.label("pod", &pod.to_string()).unwrap();
@@ -1674,7 +1674,7 @@ fn full_label_copies_fit_without_rounding_each_set_up_to_32_pairs() {
 fn wide_labels_run_out_of_work() {
     let access = Access::root();
     // The widest series that the wire takes, alike in all but the last label, run out of work soon.
-    let mut input = Input::new();
+    let mut input = Input::new(1, 2).unwrap();
     for pod in 0..1024 {
         let mut item = series("tenant/a", false, "up", 0).unwrap();
         for label in 0..63 {
@@ -1694,7 +1694,7 @@ fn wide_labels_run_out_of_work() {
 fn costly_regexes_run_out_of_work() {
     let access = Access::root();
     // Costly regexes over many series run out of work instead of holding the evaluator.
-    let mut input = Input::new();
+    let mut input = Input::new(1, 2).unwrap();
     for pod in 0..1024 {
         let long = format!("{}{pod}", "a".repeat(500));
         gauge(&mut input, "tenant/a", false, "up", &long, 1.0);
@@ -1711,7 +1711,7 @@ fn costly_regexes_run_out_of_work() {
 fn histogram_merges_run_out_of_work() {
     let access = Access::root();
     // Full histograms whose merges have to try coarser scales.
-    let mut input = Input::new();
+    let mut input = Input::new(1, 2).unwrap();
     for pod in 0..64 {
         let mut item = series("tenant/a", false, "h", 0).unwrap();
         item.label("pod", &pod.to_string()).unwrap();
@@ -1739,7 +1739,7 @@ fn histogram_merges_run_out_of_work() {
 
 #[test]
 fn names_are_whatever_the_wire_accepts() {
-    let mut input = Input::new();
+    let mut input = Input::new(1, 2).unwrap();
     for name in ["moq.bytes", "moq-sessions active"] {
         gauge(&mut input, "tenant/a", false, name, "x", 3.0);
     }
@@ -1760,7 +1760,7 @@ fn names_are_whatever_the_wire_accepts() {
     let out = Access::root().instant(&query, &input, 0, 1);
     assert!(matches!(out, Err(QueryError::Invalid)));
 
-    let mut unary_input = Input::new();
+    let mut unary_input = Input::new(1, 2).unwrap();
     gauge(&mut unary_input, "tenant/a", false, "up", "api", 2.0);
     gauge(&mut unary_input, "tenant/a", false, "limit", "api", 4.0);
     let out = Access::root().instant(
@@ -1790,7 +1790,7 @@ fn names_are_whatever_the_wire_accepts() {
 
 #[test]
 fn one_zero_denominator_drops_one_sample() {
-    let mut input = Input::new();
+    let mut input = Input::new(1, 2).unwrap();
     for (pod, errors, total) in [("busy", 1.0, 2.0), ("idle", 0.0, 0.0)] {
         gauge(&mut input, "tenant/a", false, "errors", pod, errors);
         gauge(&mut input, "tenant/a", false, "total", pod, total);
@@ -1813,7 +1813,7 @@ fn one_zero_denominator_drops_one_sample() {
 #[test]
 fn joins_and_sets_match_like_every_pair_would() {
     fuzz::cases("promql joins", 1500, |rng| {
-        let mut input = Input::new();
+        let mut input = Input::new(1, 2).unwrap();
         let mut sides = [vec![], vec![]];
         for (name, side) in ["left", "right"].iter().zip(&mut sides) {
             for _ in 0..rng.below(5) {
@@ -1920,7 +1920,7 @@ fn lowered_plans_refuse_nothing_that_matches() {
         } else {
             word(rng)
         };
-        let mut input = Input::new();
+        let mut input = Input::new(1, 2).unwrap();
         let mut item = series("tenant/a", false, "up", 0).unwrap();
         item.label("pod", &value).unwrap();
         item.gauge(0, 0).unwrap();
@@ -1933,4 +1933,144 @@ fn lowered_plans_refuse_nothing_that_matches() {
     if std::env::var_os("METRICS_FUZZ_SEED").is_none() {
         assert!(narrowed > 0, "no plan ever refused a label");
     }
+}
+
+#[test]
+fn seeded_ranges_keep_instant_order_rounding_and_quality() {
+    assert!(Input::new(0, 0).is_none());
+    fuzz::cases("range steps", 12, |rng| {
+        let mut data = Input::new(rng.next(), rng.next() | 1).unwrap();
+        let access = Access::root();
+        for pod in 0..5 {
+            let mut gauge = series("tenant/a", false, "load", 0).unwrap();
+            let mut counter = series("tenant/a", false, "hits", 0).unwrap();
+            let mut delta = series("tenant/a", false, "changes", 0).unwrap();
+            for item in [&mut gauge, &mut counter, &mut delta] {
+                item.label("pod", &pod.to_string()).unwrap();
+                item.label("job", if pod % 2 == 0 { "api" } else { "db" })
+                    .unwrap();
+            }
+            for value in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+                assert_eq!(gauge.gauge(0, value.to_bits()), Err(QueryError::Invalid));
+            }
+            let mut start = 0;
+            let mut total = 0.0;
+            for t in 1..=32 {
+                let at = t * 1_000;
+                if t >= 5 && rng.one_in(4) {
+                    continue;
+                }
+                let value = match t {
+                    1 => 1e16,
+                    2 | 3 => 1.0,
+                    4 => -1e16,
+                    _ => *rng.pick(&[1.0, -1.0, -0.0, 1e16, -1e16, f64::MIN_POSITIVE]),
+                };
+                if pod != 0 && (13..17).contains(&t) {
+                    gauge.counter(at, 1f64.to_bits(), None).unwrap();
+                } else {
+                    gauge.gauge(at, value.to_bits()).unwrap();
+                }
+                if rng.one_in(5) {
+                    start = at;
+                    total = 0.0;
+                }
+                total += value.abs();
+                counter.counter(at, total.to_bits(), Some(start)).unwrap();
+                delta
+                    .increase(
+                        at,
+                        value.abs().to_bits(),
+                        total.to_bits(),
+                        (t % 7 != 0).then_some(at - 1000),
+                    )
+                    .unwrap();
+                if t > 4 && rng.one_in(6) {
+                    gauge.end(at).unwrap();
+                    counter.end(at).unwrap();
+                    delta.end(at).unwrap();
+                }
+            }
+            data.add(gauge).unwrap();
+            data.add(counter).unwrap();
+            data.add(delta).unwrap();
+        }
+        for text in [
+            "load",
+            "avg_over_time(load[3s])",
+            "max_over_time(load[5s])",
+            "min_over_time(load[4s])",
+            "sum by (job) (load)",
+            "topk(3,load)",
+            "rate(hits[6s])",
+            "irate(hits[6s])",
+            "increase(changes[3s])",
+            "sum by (job) (rate(changes[5s]))",
+            "hits / changes",
+        ] {
+            let expr = parse(text).unwrap();
+            let mut expected = Vec::new();
+            let mut flags = 0;
+            for at in (1_000..=36_000).step_by(1_000) {
+                let step = access.instant(&expr, &data, at, 1500).unwrap();
+                flags |= step.flags();
+                expected.extend(rows(&step).split_off(1));
+            }
+            let range = access
+                .range(&expr, &data, 1_000, 36_000, 1_000, 1500)
+                .unwrap();
+            assert_eq!(range.flags(), flags, "{text}");
+            assert_eq!(rows(&range).split_off(1), expected, "{text}");
+        }
+    });
+}
+
+#[test]
+fn matrix_growth_refusal_keeps_mixed_lanes_and_sparse_order_atomic() {
+    let mut input = Input::new(123, 456).unwrap();
+    for i in 0..6 {
+        let mut row = series("tenant/a", false, "changing", 0).unwrap();
+        row.label("pod", &i.to_string()).unwrap();
+        row.gauge(i, (i as f64).to_bits()).unwrap();
+        row.histogram(6, histogram(1)).unwrap();
+        row.end(8).unwrap();
+        row.gauge(9, 5f64.to_bits()).unwrap();
+        input.add(row).unwrap();
+    }
+    let access = Access::root();
+    for text in ["changing", "sum by (pod)(changing)"] {
+        let query = parse(text).unwrap();
+        let mut expected = Vec::new();
+        for now in 0..=10 {
+            expected.extend(rows(&access.instant(&query, &input, now, 2).unwrap()).split_off(1));
+        }
+        let range = || access.range(&query, &input, 0, 10, 1, 2);
+        assert_eq!(rows(&range().unwrap()).split_off(1), expected);
+        alloc::sweep(
+            "mixed matrix",
+            || (),
+            || (),
+            |_, _| range(),
+            |error| *error == QueryError::Allocation,
+            |_, out| out.map(|it| rows(&it)),
+        );
+    }
+}
+
+#[test]
+fn wide_index_stops_before_overlapping_arenas_exceed_the_byte_budget() {
+    let mut input = Input::new(123, 456).unwrap();
+    for i in (0..1024).rev() {
+        let mut item = series("tenant", false, "wide", 0).unwrap();
+        for j in 0..63 {
+            item.label(&format!("k{j:0255}"), &"v".repeat(512)).unwrap();
+        }
+        item.label("pod", &format!("{i:04}")).unwrap();
+        item.gauge(0, 0).unwrap();
+        input.add(item).unwrap();
+    }
+    let expr = parse("sum(wide)").unwrap();
+    let (result, peak) = alloc::peak(|| Access::root().instant(&expr, &input, 0, 1));
+    assert!(matches!(result, Err(QueryError::Limit)));
+    assert!(peak < 64 << 20, "peak {peak}");
 }

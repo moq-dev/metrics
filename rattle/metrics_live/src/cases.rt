@@ -247,3 +247,50 @@ pub fn frame_case(data: &[u8]) -> u64 {
     for index in 0..frame.removed_count() { out = mix(out, frame.removed_id(index).unwrap_or(0) as u64); }
     out | 1
 }
+
+/// Exercise a two-frame publication without exporting a borrowed Publication to wasm.
+/// Each nibble says which tenant and kind had a visible mark at that boundary.
+pub fn publish_pair(ring: HotRing, engine: &mut Engine, now: CollectorTime, source: &Source, first: &Batch, second: &Batch) -> Option<u64> {
+    let mut window = metrics_ring::table::Window::new(ring);
+    let mut result = 0u64;
+    for abort in [true, false] {
+        window.begin(now).ok()?;
+        let mut bytes = 0u32;
+        for batch in [first, second] {
+            let IngestOutcome::Committed(summary) = window.apply(source, batch) else { return None; };
+            bytes = bytes.saturating_add(summary.dropped_bytes);
+        }
+        // Byte pressure is visible live but contributes no stored cardinality mark.
+        for sample in window.samples() {
+            if matches!(sample.outcome, metrics_ring::write::Outcome::Dropped(metrics_ring::write::Dropped::Bytes)) {
+                if sample.mark.is_some() { return None; }
+                bytes = bytes.checked_sub(1)?;
+            }
+        }
+        if bytes != 0 { return None; }
+        if window.get().loss_writes() != 0 { return None; }
+        if abort {
+            window.abort();
+            if window.get().loss_writes() != 0 { return None; }
+            continue;
+        }
+        let mut publication = window.commit()?;
+        let mut samples = 0usize;
+        let mut events = 0usize;
+        for batch in [first, second] {
+            samples = samples.saturating_add(batch.sample_count() as usize);
+            events = events.saturating_add(batch.events().len());
+            publication.publish(samples, events);
+            let ring = publication.ring();
+            engine.absorb(ring, now).ok()?;
+            for name in ["b", "c"] {
+                let selector = metrics_core::ScopeSelector::new(metrics_core::ScopeKind::Recursive, name).ok()?;
+                for events in [false, true] {
+                    result = (result << 1) | (ring.tenant_loss(&selector, events).at == Some(now.unix_ms())) as u64;
+                }
+            }
+        }
+        engine.advance(publication.ring(), now).ok()?;
+    }
+    Some(result)
+}

@@ -38,6 +38,7 @@ fn eighths(limit: u32, share: u32) -> u64 { (limit as u64).saturating_mul(share 
 #[derive(Copy, Clone, Drop)]
 pub struct Reached {
     pub node: PrefixSlot,
+    pub(crate) tenant: u64,
     /// Why that isn't the whole scope.
     pub refusal: Option<Refusal>,
 }
@@ -183,12 +184,14 @@ impl HotRing {
     {
         let mut node = self.tables.root;
         let mut tag = 0u64;
+        let mut tenant = 0u64;
         let mut start = 0usize;
         let mut refusal = Some(Refusal::Cardinality);
         for _ in 0..MAX_SCOPE_PARTS {
             let end = segment_end(scope, start);
             let (Some(segment), Some(text)) = (scope.get(start..end), scope.get(..end)) else { break; };
             tag = self.seeds.prefix(tag, segment);
+            if start == 0 { tenant = tag; }
             node = match self.child(tag, node, text) {
                 Some(found) => found,
                 None => match self.add_prefix(tag, node, text) { Ok(made) => made, Err(error) => { refusal = Some(error); break; } },
@@ -197,24 +200,26 @@ impl HotRing {
             start = end.saturating_add(1);
         }
         self.tables.hold(node);
-        Reached { node, refusal }
+        Reached { node, tenant, refusal }
     }
 
     /// The longest prefix of the scope that is here already.
-    pub(crate) fn nearest(&self, scope: &str) -> PrefixSlot {
+    pub(crate) fn nearest(&self, scope: &str) -> (PrefixSlot, u64) {
         let mut node = self.tables.root;
         let mut tag = 0u64;
+        let mut tenant = 0u64;
         let mut start = 0usize;
         for _ in 0..MAX_SCOPE_PARTS {
             let end = segment_end(scope, start);
             let (Some(segment), Some(text)) = (scope.get(start..end), scope.get(..end)) else { break; };
             tag = self.seeds.prefix(tag, segment);
+            if start == 0 { tenant = tag; }
             let Some(found) = self.child(tag, node, text) else { break; };
             node = found;
             if end >= scope.len() { break; }
             start = end.saturating_add(1);
         }
-        node
+        (node, tenant)
     }
 
     fn child(&self, tag: u64, parent: PrefixSlot, text: &str) -> Option<PrefixSlot> {
@@ -252,22 +257,20 @@ impl HotRing {
         ensures texts { self.new.symbols ≡ self.old.symbols }
     {
         let mut at = node;
-        for _ in 0..MAX_SCOPE_PARTS { match self.tables.drop_prefix(at) { Some(up) => at = up, None => return } }
+        for _ in 0..MAX_SCOPE_PARTS { match self.tables.drop_prefix(at, self.now_ms) { Some(up) => at = up, None => return } }
     }
 
     /// Notes on the nearest prefix that its series aren't complete, because a sample was folded or dropped just now.
-    pub(crate) fn mark_prefix(&mut self, log: &mut Journal, scope: &str, is_folded: bool) -> Result<(), Refusal>
+    pub(crate) fn mark_prefix(&mut self, log: &mut Journal, scope: &str, kind: crate::write::SampleMark) -> Result<(), Refusal>
         ensures { specs.ledger.Goes self.old log.old.ops self.new log.new.ops }
     {
         // A window publishes its marks one frame at a time from the trace.
         if self.writing() { return Ok(()); }
         log.reserve(1)?;
-        let node = self.nearest(scope);
-        let now = Some(self.now_ms);
-        let Some(prefix) = self.tables.prefixes.get(node) else { return Ok(()); };
-        let (folded, dropped) = (prefix.last_overflow_ms, prefix.last_cardinality_drop_ms);
-        if !log.note(Op::Marks(node, folded, dropped)) { return Err(Refusal::Allocation); }
-        self.tables.set_marks(node, if is_folded { now } else { folded }, if is_folded { dropped } else { now });
+        let (node, tenant) = self.nearest(scope);
+        let Some(prefix) = self.prefix_key(node) else { return Ok(()); };
+        // A later sample may reclaim this prefix, or the whole batch may abort.
+        if !log.note(Op::Marks(crate::loss::Origin { prefix, tenant }, kind)) { return Err(Refusal::Allocation); }
         Ok(())
     }
 

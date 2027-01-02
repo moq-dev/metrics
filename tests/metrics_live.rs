@@ -567,21 +567,34 @@ fn is_below(prefix: &str, scope: &str) -> bool {
 }
 
 /// When refusals expire in the selected prefixes and in their ancestors within this tenant.
-fn refused_until(ring: &HotRing, query: &Query) -> (u64, u64) {
+fn refusal_horizon(query: &Query) -> u64 {
     let window = match query.rate {
         Rate::Raw => 0,
         Rate::Rate(ms) | Rate::Increase(ms) | Rate::Delta(ms) => ms,
     };
-    let horizon = window.max(query.stale_ms);
+    window.max(query.stale_ms)
+}
+
+fn tenant_until(ring: &HotRing, query: &Query) -> u64 {
+    let selector = ScopeSelector::new(ScopeKind::Recursive, query.prefix).unwrap();
+    ring.tenant_loss(&selector, false)
+        .at
+        .map_or(0, |at| at + refusal_horizon(query))
+}
+
+fn refused_until(ring: &HotRing, query: &Query) -> (u64, u64) {
+    let horizon = refusal_horizon(query);
     let until = |prefix| {
         ring.last_cardinality_drop_ms(prefix)
             .map_or(0, |at| at + horizon)
     };
+    let tenant = tenant_until(ring, query);
     let parts: Vec<_> = query.prefix.split('/').collect();
     let above = (1..parts.len()).rev().map(|count| parts[..count].join("/"));
     let above = above
         .filter_map(|scope| ring.find_prefix(&scope))
         .map(until)
+        .chain([tenant])
         .max()
         .unwrap_or(0);
     let Some(top) = ring.find_prefix(query.prefix) else {
@@ -1054,11 +1067,9 @@ fn follow_random_traffic(
             if lagged || due.contains(id) {
                 let (selected, above) = refused_until(&f.ring, query);
                 let current = selected.max(above);
-                *until = if lagged {
-                    current
-                } else {
-                    (*until).max(current)
-                };
+                *until = (*until).max(current);
+            } else {
+                *until = (*until).max(tenant_until(&f.ring, query));
             }
         }
         (lagged, due)
@@ -3162,9 +3173,9 @@ fn a_tail_has_every_cursor_after_the_seal_once() {
                     seen[0] += 1;
                 }
                 // What the ring let go of before the tail could read it is gone, and it says so.
-                let is_told = quality
-                    .get("cdn")
-                    .is_some_and(|it| it & (LAGGED | SHED) != 0);
+                let is_told = quality.iter().any(|(scope, it)| {
+                    (scope == "cdn" || scope.starts_with("cdn/")) && it & (LAGGED | SHED) != 0
+                });
                 if (was_lagged || (!is_prompt && is_told)) && got != want {
                     assert!(got.iter().all(|row| want.get(row.0) == Some(row.1)));
                     seen[1] += 1;
@@ -3463,6 +3474,625 @@ fn a_tail_loses_nothing_to_a_refused_allocation() {
                 want.retain(|cursor, _| *cursor > frame.meta().after);
                 assert_eq!(read_tail(&frame).0, want, "{query} {after}");
             }
+        }
+    }
+}
+
+fn quality(engine: &mut Engine, id: ViewId) -> u8 {
+    Frame::decode(&engine.frame(id).unwrap())
+        .unwrap()
+        .meta()
+        .quality
+        .bits()
+}
+
+#[test]
+fn unseen_evictions_follow_the_original_prefix_or_its_tenant() {
+    for (prune, keep_unflushed) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut f = Fixture::new(
+            LimitsConfig {
+                keep_unflushed,
+                max_events: 1,
+                max_events_per_scope: 1,
+                idle_ttl_ms: 10,
+                ..roomy()
+            },
+            LiveConfig::new(),
+        );
+        let views = ["a/x", "a/y", "b/**"].map(|path| {
+            let query = format!("events('{path}')");
+            let metric = format!("metrics('{path}', 'load') | raw | sum");
+            (
+                f.view(&query).0,
+                f.view(&format!("{query} | count")).0,
+                f.tail(&query),
+                f.view(&metric).0,
+                f.tail(&metric),
+            )
+        });
+        if !prune {
+            f.gauge("a/x", "anchor", &[], 1.0);
+        }
+        f.gauge("a/x", "load", &[], 2.0);
+        f.event(1, "a/x", "seen", &[]);
+        if keep_unflushed {
+            let token = f.ring.seal();
+            f.ring.mark_flushed(token).unwrap();
+        }
+        f.now += 6;
+        if !prune {
+            f.event(2, "a/x", "seen", &[]);
+        }
+        f.now += 5;
+        f.sweep();
+        if prune {
+            f.event(2, "b/x", "seen", &[]);
+        }
+        assert_eq!(f.ring.find_prefix("a").is_none(), prune);
+        f.gauge("b/x", "load", &[], 3.0);
+        f.advance();
+        for (i, (raw, count, events, metric, points)) in views.into_iter().enumerate() {
+            let lost = i == 0 || (prune && i == 1);
+            let mark = if lost {
+                BTreeMap::from([(if prune { "a" } else { "a/x" }.to_owned(), SHED)])
+            } else {
+                BTreeMap::new()
+            };
+            for id in [raw, count] {
+                assert_eq!(quality(&mut f.engine, id), if lost { SHED } else { 0 });
+            }
+            for id in [events, points] {
+                assert_eq!(read_tail(&f.engine.tail_frame(id).unwrap()).1, mark);
+            }
+            assert_eq!(quality(&mut f.engine, metric), 0);
+        }
+        // The last event was delivered. Evicting it in another drain loses nothing.
+        if keep_unflushed {
+            let token = f.ring.seal();
+            f.ring.mark_flushed(token).unwrap();
+        }
+        f.now += 1000;
+        f.event(3, "a/x", "seen", &[]);
+        f.advance();
+        for (raw, count, events, _, _) in views {
+            for id in [raw, count] {
+                assert_eq!(quality(&mut f.engine, id), 0);
+            }
+            assert!(
+                read_tail(&f.engine.tail_frame(events).unwrap())
+                    .1
+                    .is_empty()
+            );
+        }
+    }
+}
+
+#[test]
+fn first_refusals_at_a_full_ring_reach_only_the_refused_tenants() {
+    for limit in ["tenants", "prefixes", "bytes", "lag"] {
+        for refused in [&["b"][..], &["c"], &["b", "c"]] {
+            let mut config = roomy();
+            config.max_tenants = 1;
+            match limit {
+                "prefixes" => {
+                    config.max_tenants = 2;
+                    config.max_prefixes = 3;
+                }
+                "bytes" => {
+                    config.max_tenants = 4;
+                    config.max_bytes = Fixture::new(config, LiveConfig::new()).ring.memory_bytes();
+                }
+                "lag" => config.max_deltas = 1,
+                _ => (),
+            }
+            let mut f = Fixture::new(config, LiveConfig::new());
+            let views = ["b", "c", "other"].map(|tenant| {
+                let raw = format!("events('{tenant}/**')");
+                let metric = format!("metrics('{tenant}/**', 'load') | raw | sum");
+                (
+                    tenant,
+                    f.view(&raw).0,
+                    f.view(&metric).0,
+                    f.tail(&raw),
+                    f.tail(&metric),
+                )
+            });
+            if limit != "bytes" {
+                f.gauge("a/x", "load", &[], 1.0);
+            }
+            if limit == "lag" {
+                f.event(1, "a/x", "seen", &[]);
+            }
+            for tenant in refused {
+                let scope = format!("{tenant}/new");
+                f.gauge(&scope, "load", &[], 1.0);
+                f.event(1, &scope, "seen", &[]);
+            }
+            let lag = if limit == "lag" { LAGGED } else { 0 };
+            f.advance();
+            for (tenant, raw, metric, events, points) in views {
+                let shed = if refused.contains(&tenant) { SHED } else { 0 };
+                for id in [raw, metric] {
+                    assert_eq!(quality(&mut f.engine, id), shed | lag, "{limit} {tenant}");
+                }
+                for id in [events, points] {
+                    let marks = read_tail(&f.engine.tail_frame(id).unwrap()).1;
+                    assert_eq!(
+                        marks.get(tenant).copied().unwrap_or(0),
+                        shed | lag,
+                        "{limit} {tenant}"
+                    );
+                }
+                for query in [
+                    format!("events('{tenant}/new')"),
+                    format!("metrics('{tenant}/new', 'load') | raw | sum"),
+                ] {
+                    assert_eq!(f.fresh(&query, LiveConfig::new()).unwrap().quality, shed);
+                }
+            }
+        }
+    }
+}
+
+// This oracle keeps every tenant by name. One event fits at a scope, two tenants
+// fit in the tree, and no two tenants in this set share a bucket.
+#[test]
+fn random_loss_by_tenant_matches_a_fifo_and_refusal_map() {
+    fuzz::cases("tenant attribution", 48, |rng| {
+        let names = ["a", "b", "c", "d", "e", "f"];
+        let buckets = names.map(bucket);
+        assert_eq!(
+            buckets.into_iter().collect::<BTreeSet<_>>().len(),
+            names.len()
+        );
+        let mut f = Fixture::new(
+            LimitsConfig {
+                max_tenants: 2,
+                max_events_per_scope: 1,
+                max_deltas: if rng.one_in(4) { 3 } else { 128 },
+                idle_ttl_ms: 10,
+                window_ms: 10,
+                ..roomy()
+            },
+            LiveConfig::new(),
+        );
+        let views = names.map(|tenant| {
+            let query = format!("events('{tenant}/**')");
+            (
+                tenant,
+                f.view(&format!("{query} | count")).0,
+                f.tail(&query),
+            )
+        });
+        let mut resident = BTreeMap::new();
+        let mut lost = BTreeSet::new();
+        let mut dropped = BTreeSet::new();
+        let mut lagged = false;
+        for seq in 1..=24 {
+            if rng.one_in(7) {
+                f.now += 11;
+                f.sweep();
+                for (tenant, unseen) in std::mem::take(&mut resident) {
+                    if unseen {
+                        lost.insert(tenant);
+                    }
+                }
+            }
+            let tenant = *rng.pick(&names);
+            f.event(seq, tenant, "seen", &[]);
+            if resident.len() == 2 && !resident.contains_key(tenant) {
+                dropped.insert(tenant);
+            } else if resident.insert(tenant, true) == Some(true) {
+                lost.insert(tenant);
+            }
+            if rng.one_in(4) {
+                lagged |= f.ring.is_lagged();
+                f.engine.absorb(&mut f.ring, clock(f.now)).unwrap();
+                resident.values_mut().for_each(|v| *v = false);
+            }
+        }
+        lagged |= f.ring.is_lagged();
+        f.advance();
+        for (tenant, count, tail) in views {
+            let flags = quality(&mut f.engine, count);
+            let marks = read_tail(&f.engine.tail_frame(tail).unwrap()).1;
+            let actual = marks.get(tenant).copied().unwrap_or_default();
+            assert!(marks.keys().all(|name| name == tenant));
+            for got in [flags, actual] {
+                assert_eq!(got & LAGGED != 0, lagged);
+                let must_shed = dropped.contains(tenant) || (!lagged && lost.contains(tenant));
+                let may_shed = dropped.contains(tenant) || lost.contains(tenant);
+                assert!(!must_shed || got & SHED != 0, "missed {tenant}");
+                assert!(may_shed || got & SHED == 0, "unrelated {tenant}");
+            }
+        }
+    });
+}
+
+fn bucket(name: &str) -> u64 {
+    SeededState::new(new_seed(11, 12).unwrap()).prefix(0, name) % 1024
+}
+
+fn collision(name: &str) -> String {
+    (0..)
+        .map(|n| format!("z{n}"))
+        .find(|s| bucket(s) == bucket(name))
+        .unwrap()
+}
+
+#[test]
+fn a_long_step_remembers_a_drop_across_a_quiet_bucket_takeover() {
+    for prune in [false, true] {
+        let mut f = Fixture::new(
+            LimitsConfig {
+                max_tenants: 1,
+                max_children_per_prefix: 1,
+                idle_ttl_ms: 960_000,
+                ..roomy()
+            },
+            LiveConfig {
+                max_window_ms: 3_600_000,
+                ..LiveConfig::new()
+            },
+        );
+        let (metric, mut mr) = f.view("metrics('b/**', 'load') | increase(1h) | sum | every 30m");
+        let (count, mut cr) = f.view("events('b/**') | count | every 1h");
+        f.tick(0, metric, &mut mr).unwrap();
+        f.tick(0, count, &mut cr).unwrap();
+        f.gauge(if prune { "b/x" } else { "a/x" }, "anchor", &[], 1.0);
+        f.gauge("b/new", "load", &[], 1.0);
+        f.event(1, "b/new", "seen", &[]);
+        f.engine.absorb(&mut f.ring, clock(f.now)).unwrap();
+        f.sleep(1_200_000);
+        f.gauge("a/x", "anchor", &[], 2.0);
+        let other = collision("b");
+        f.gauge(&other, "load", &[], 1.0);
+        f.event(2, &other, "seen", &[]);
+        // On prune the old timestamp was transferred just now. The bucket must be shared.
+        let b = ScopeSelector::new(ScopeKind::Recursive, "b").unwrap();
+        assert_eq!(f.ring.tenant_loss(&b, false).at.is_some(), prune);
+        f.engine.absorb(&mut f.ring, clock(f.now)).unwrap();
+        f.sleep(600_000);
+        assert_eq!(f.tick(0, metric, &mut mr), Ok(SHED));
+        f.sleep(1_800_000);
+        assert_eq!(f.tick(0, count, &mut cr), Ok(SHED));
+    }
+}
+
+#[test]
+fn saturation_never_displaces_a_recent_loss() {
+    let mut f = Fixture::new(
+        LimitsConfig {
+            max_tenants: 1,
+            ..roomy()
+        },
+        LiveConfig::new(),
+    );
+    f.gauge("a", "anchor", &[], 1.0);
+    let bytes = f.ring.memory_bytes();
+    let names: Vec<_> = (0..2048).map(|i| format!("t{i}")).collect();
+    for name in &names {
+        f.gauge(name, "load", &[], 1.0);
+        f.event(1, name, "seen", &[]);
+    }
+    assert_eq!(bytes, f.ring.memory_bytes());
+    for name in &names {
+        let selector = ScopeSelector::new(ScopeKind::Exact, name).unwrap();
+        for events in [false, true] {
+            assert_eq!(f.ring.tenant_loss(&selector, events).at, Some(NOW));
+        }
+    }
+    f.sleep(901_000);
+    f.gauge("a", "anchor", &[], 1.0);
+    let other = collision(&names[0]);
+    f.gauge(&other, "load", &[], 1.0);
+    let old = ScopeSelector::new(ScopeKind::Recursive, &names[0]).unwrap();
+    let new = ScopeSelector::new(ScopeKind::Recursive, &other).unwrap();
+    assert_eq!(f.ring.tenant_loss(&old, false).at, None);
+    assert_eq!(f.ring.tenant_loss(&new, false).at, Some(f.now));
+    assert_eq!(f.ring.tenant_loss(&new, true).at, None);
+}
+
+#[test]
+fn an_envelope_publishes_only_committed_marks_one_frame_at_a_time() {
+    for bytes in [false, true] {
+        let mut config = LimitsConfig {
+            max_tenants: 1,
+            ..roomy()
+        };
+        if bytes {
+            config.max_bytes = Fixture::new(config, LiveConfig::new()).ring.memory_bytes();
+        }
+        let mut f = Fixture::new(config, LiveConfig::new());
+        if !bytes {
+            f.gauge("a", "anchor", &[], 1.0);
+        }
+        let batches = ["b/new", "c/new"].map(|scope| {
+            let mut batch = f.batch();
+            batch
+                .push_event(Event::new(1, NOW, scope, "seen", Labels::empty()).unwrap())
+                .unwrap();
+            batch
+                .push_sample(
+                    MetricSample::new_typed(
+                        NOW,
+                        scope,
+                        "load",
+                        Labels::empty(),
+                        SeriesKind::GaugeFloat,
+                        None,
+                        gauge(1.0),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            batch
+        });
+        // Bits per frame in order: sample b, event b, sample c, event c.
+        assert_eq!(
+            publish_pair(
+                f.ring,
+                &mut f.engine,
+                clock(NOW),
+                &f.source,
+                &batches[0],
+                &batches[1]
+            ),
+            Some(0b1100_1111)
+        );
+    }
+}
+
+#[test]
+fn eviction_in_a_later_frame_of_one_write_precedes_delivery() {
+    let mut f = Fixture::new(
+        LimitsConfig {
+            max_events_per_scope: 1,
+            ..roomy()
+        },
+        LiveConfig::new(),
+    );
+    let a = f.view("events('a/**') | count").0;
+    let b = f.view("events('b/**') | count").0;
+    let tail = f.tail("events('a/**')");
+    let batches = [1, 2].map(|seq| {
+        let mut batch = f.batch();
+        batch
+            .push_event(Event::new(seq, NOW, "a/x", "seen", Labels::empty()).unwrap())
+            .unwrap();
+        batch
+    });
+    assert_eq!(
+        publish_pair(
+            f.ring,
+            &mut f.engine,
+            clock(NOW),
+            &f.source,
+            &batches[0],
+            &batches[1]
+        ),
+        Some(0)
+    );
+    assert_eq!(quality(&mut f.engine, a), SHED);
+    assert_eq!(quality(&mut f.engine, b), 0);
+    assert_eq!(
+        read_tail(&f.engine.tail_frame(tail).unwrap()).1,
+        BTreeMap::from([("a/x".into(), SHED)])
+    );
+}
+
+#[test]
+fn refusing_an_allocation_after_a_drop_leaves_no_signal() {
+    let selector = ScopeSelector::new(ScopeKind::Recursive, "b").unwrap();
+    alloc::sweep(
+        "refusal before event staging",
+        || {
+            let mut f = Fixture::new(
+                LimitsConfig {
+                    max_tenants: 1,
+                    ..roomy()
+                },
+                LiveConfig::new(),
+            );
+            f.gauge("a", "anchor", &[], 1.0);
+            let mut batch = f.batch();
+            batch
+                .push_sample(
+                    MetricSample::new_typed(
+                        NOW,
+                        "b/new",
+                        "load",
+                        Labels::empty(),
+                        SeriesKind::GaugeFloat,
+                        None,
+                        gauge(1.0),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            batch
+                .push_event(Event::new(1, NOW, "a", "kept", Labels::empty()).unwrap())
+                .unwrap();
+            batch
+                .push_event(Event::new(1, NOW, "b/new", "seen", Labels::empty()).unwrap())
+                .unwrap();
+            (f, batch)
+        },
+        || (),
+        |(f, batch), ()| match f.ring.ingest(clock(NOW), &f.source, batch) {
+            IngestOutcome::Committed(_) => Ok(()),
+            IngestOutcome::Backpressure(reason) => Err(reason),
+            other => panic!("{other:?}"),
+        },
+        |reason| matches!(reason, BackpressureReason::AllocationFailed),
+        |(f, _), result| {
+            let root = f.ring.root_prefix().unwrap();
+            let marks = [
+                f.ring.tenant_loss(&selector, false).at,
+                f.ring.tenant_loss(&selector, true).at,
+                f.ring.last_cardinality_drop_ms(root),
+                f.ring.last_event_drop_ms(root),
+            ];
+            assert_eq!(marks, [result.map(|()| NOW); 4]);
+            (marks, f.ring.memory_bytes())
+        },
+    );
+}
+
+#[test]
+fn simultaneous_byte_pressure_keeps_independent_tenant_history() {
+    let mut config = roomy();
+    config.max_bytes = Fixture::new(config, LiveConfig::new()).ring.memory_bytes();
+    fuzz::cases("byte refusal attribution", 16, |rng| {
+        let mut f = Fixture::new(config, LiveConfig::new());
+        let names: Vec<_> = (0..32).map(|i| format!("p{i}")).collect();
+        let mut losses = BTreeMap::<(&str, bool), u64>::new();
+        for _ in 0..40 {
+            f.now += rng.below(100);
+            // Two distinct tenants lose writes in the same millisecond.
+            let first = rng.below(32);
+            for i in [first, (first + 1 + rng.below(31)) % 32] {
+                let tenant = names[i as usize].as_str();
+                let events = rng.one_in(2);
+                if events {
+                    f.event(f.sent + 1, tenant, "step", &[]);
+                } else {
+                    f.gauge(tenant, "load", &[], 1.0);
+                }
+                losses.insert((tenant, events), f.now);
+            }
+            if rng.one_in(2) {
+                f.sweep();
+            }
+            if rng.one_in(2) {
+                f.advance();
+            }
+            for tenant in &names {
+                let selector = ScopeSelector::new(ScopeKind::Exact, tenant).unwrap();
+                let same = |name: &str| bucket(name) == bucket(tenant);
+                let shared = losses
+                    .keys()
+                    .filter(|(name, _)| same(name))
+                    .map(|(name, _)| name)
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    > 1;
+                for events in [false, true] {
+                    let expected = losses
+                        .iter()
+                        .filter(|((name, kind), _)| {
+                            *kind == events && (*name == tenant || (shared && same(name)))
+                        })
+                        .map(|(_, at)| *at)
+                        .max();
+                    assert_eq!(f.ring.tenant_loss(&selector, events).at, expected);
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn pressure_that_cannot_displace_a_pin_marks_nobody() {
+    let mut f = Fixture::new(
+        LimitsConfig {
+            keep_unflushed: true,
+            max_events: 1,
+            max_events_per_scope: 1,
+            max_points_per_series: 1,
+            ..roomy()
+        },
+        LiveConfig::new(),
+    );
+    let views = ["a", "b"].map(|name| {
+        let events = format!("events('{name}')");
+        let metric = format!("metrics('{name}', 'load') | raw | sum");
+        (
+            f.view(&events).0,
+            f.view(&metric).0,
+            f.tail(&events),
+            f.tail(&metric),
+        )
+    });
+    f.gauge("a", "load", &[], 1.0);
+    f.event(1, "a", "seen", &[]);
+    f.now += 1;
+    let mut metric = f.batch();
+    metric
+        .push_sample(
+            MetricSample::new_typed(
+                f.now,
+                "a",
+                "load",
+                Labels::empty(),
+                SeriesKind::GaugeFloat,
+                None,
+                gauge(2.0),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let mut events = f.batch();
+    events
+        .push_event(Event::new(2, f.now, "b", "seen", Labels::empty()).unwrap())
+        .unwrap();
+    for batch in [metric, events] {
+        assert!(matches!(
+            f.ring.ingest(clock(f.now), &f.source, &batch),
+            IngestOutcome::Backpressure(BackpressureReason::Unflushed)
+        ));
+    }
+    f.advance();
+    for (raw, metric, events, points) in views {
+        for id in [raw, metric] {
+            assert_eq!(quality(&mut f.engine, id), 0);
+        }
+        for id in [events, points] {
+            assert!(read_tail(&f.engine.tail_frame(id).unwrap()).1.is_empty());
+        }
+    }
+}
+
+#[test]
+fn unseen_overflow_evictions_include_beside_scopes_but_never_the_shared_root() {
+    for (detail, scope) in [(1, "a/x"), (0, "a"), (0, "")] {
+        let mut f = Fixture::new(
+            LimitsConfig {
+                max_series_per_scope: 1,
+                max_tenants: 1,
+                max_prefix_detail: detail,
+                idle_ttl_ms: 10,
+                ..roomy()
+            },
+            LiveConfig::new(),
+        );
+        f.gauge("a/x", "anchor", &[], 1.0);
+        let tails = ["a/x", "a/x/**", "a/*", "b/**"]
+            .map(|path| f.tail(&format!("metrics('{path}', 'hits') | increase(5s) | sum")));
+        let outcome = f.send(
+            NOW,
+            if scope.is_empty() { "c/x" } else { "a/x" },
+            "hits",
+            &[],
+            SeriesKind::DeltaCounterInt { window_ms: 1000 },
+            integer(1),
+        );
+        assert_eq!(outcome.folded, 1);
+        // Refresh only the anchor. The overflow goes before the first drain.
+        f.now += 6;
+        f.gauge("a/x", "anchor", &[], 2.0);
+        f.now += 5;
+        f.sweep();
+        assert!(f.ring.find_prefix("a/x").is_some());
+        f.advance();
+        for (i, id) in tails.into_iter().enumerate() {
+            let marks = read_tail(&f.engine.tail_frame(id).unwrap()).1;
+            let expected = if i < 3 && !scope.is_empty() {
+                BTreeMap::from([(scope.to_string(), SHED)])
+            } else {
+                BTreeMap::new()
+            };
+            assert_eq!(marks, expected, "overflow {scope:?}, tail {i}");
         }
     }
 }

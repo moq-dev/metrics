@@ -6,7 +6,7 @@ use metrics_sketch::ExpHistogram;
 use metrics_wire::model::{CounterValue, Event, Label, SamplePoint, SamplePointValue, SeriesGroup, MAX_BATCH_SAMPLES};
 use crate::adapter;
 use crate::event::EventLog;
-use crate::write::Trace;
+use crate::write::{SampleMark, Trace};
 use crate::delta::{Deltas, IngestDelta};
 use crate::emitter::{Emitter, Known};
 use crate::error::{BackpressureReason, Refusal, RingError, RingInitError};
@@ -179,6 +179,7 @@ impl HotRing {
             .saturating_add(Slab::<StoredEvents, StoredEvent>::bytes(of.max_events))
             .saturating_add(Slab::<Emitters, Emitter>::bytes(of.max_emitters))
             .saturating_add(Slab::<Tombstones, Tombstone>::bytes(of.max_series))
+            .saturating_add(crate::loss::Losses::bytes())
             .saturating_add(Deltas::bytes(of.max_deltas));
         let mut budget = Budget::new(of.max_bytes);
         if !budget.charge(required_bytes) { return Err(RingInitError::InsufficientMemoryBudget { required_bytes, max_bytes: of.max_bytes }); }
@@ -487,7 +488,7 @@ impl HotRing {
             Op::Created(id) => { self.remove(id); }
             Op::Used(_) => (),
             Op::Kept(node, len) => self.tables.forget(node, len),
-            Op::Marks(node, overflow, drop) => self.tables.set_marks(node, overflow, drop),
+            Op::Marks(_, _) => (),
             Op::State(id, state) => self.tables.set_state(id, state),
             Op::Snapshot(id, before) => self.tables.revert(id, Op::Snapshot(id, before)),
             Op::Pushed(id, delta) => self.tables.revert(id, Op::Pushed(id, delta)),
@@ -510,6 +511,7 @@ impl HotRing {
                 }
                 Op::State(id, _) | Op::Used(id) => self.touch(*id),
                 Op::Pushed(_, delta) | Op::Joined(_, _, _, _, delta) => self.publish(*delta),
+                Op::Marks(origin, kind) => self.mark_sample(*origin, *kind),
                 _ => (),
             }
         }
@@ -579,8 +581,8 @@ impl HotRing {
             count(&mut self.stats.folded);
             summary.folded = summary.folded.saturating_add(1);
         } else { summary.stored = summary.stored.saturating_add(1); }
-        if is_folded || refusal == Some(Refusal::Cardinality) {
-            self.mark_prefix(log, identity.scope, is_folded).map_err(|_| BackpressureReason::AllocationFailed)?;
+        if is_folded || matches!(refusal, Some(Refusal::Cardinality) | Some(Refusal::Memory) | Some(Refusal::TooLarge)) {
+            self.mark_prefix(log, identity.scope, SampleMark::of(is_folded, refusal)).map_err(|_| BackpressureReason::AllocationFailed)?;
         }
         Ok(())
     }
@@ -696,9 +698,13 @@ impl HotRing {
     {
         let tag = self.tables.tag(id);
         let key = self.series_key(id);
+        let origin = self.tables.series_of(id).and_then(|series| self.origin(series.node));
         let Some(series) = self.remove(id) else { return; };
         if !series.state.is_used && series.state.last.is_none() && series.last_histogram.is_none() { return; }
-        if let (Some(series), true) = (key, series.state.is_used) { self.deltas.publish(IngestDelta::SeriesEvicted { series }); }
+        if let (Some(key), Some(origin), true) = (key, origin, series.state.is_used) {
+            let cursor = series.points.get(series.points.len().saturating_sub(1)).map_or(0, |point| point.cursor);
+            self.deltas.publish(IngestDelta::SeriesEvicted { series: key, origin, cursor });
+        }
         count(&mut self.evicted.series);
         for at in 0..series.points.len() {
             count(&mut self.evicted.points);
@@ -885,7 +891,7 @@ impl Window {
         self.trace.begin(self.ring.cursor);
         self.pending = Some(Write {
             start: self.ring.mark(&self.log), clock,
-            events: EventLog::new(), boundaries: Vec::new(), sender: None, batches: Vec::new(),
+            events: EventLog::new(self.ring.cursor), boundaries: Vec::new(), sender: None, batches: Vec::new(),
         });
         self.ring.rollback_ms = Some(self.ring.forgotten_ms);
         self.ring.batch = self.ring.batch.saturating_add(1);
@@ -986,7 +992,7 @@ impl Window {
         // Even an envelope containing only loss marks needs a nonempty
         // cursor span so that a flush can publish those marks exactly once.
         if self.ring.cursor.saturating_sub(1) == self.ring.flushed &&
-            (!self.trace.marks.is_empty() || write.events.results.iter().any(|result| matches!(result, crate::event::EventResult::Dropped(_, _)))) {
+            (self.trace.has_stored_marks || write.events.results.iter().any(|result| matches!(result, crate::event::EventResult::Dropped(_, _)))) {
             self.ring.cursor = self.ring.cursor.saturating_add(1);
         }
         self.ring.rollback_ms = None;

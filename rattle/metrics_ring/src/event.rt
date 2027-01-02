@@ -59,13 +59,13 @@ fn copy_event(event: &Event, labels: &Stamped<'_>) -> Result<Event, WireError> {
 #[derive(Drop)]
 pub(crate) enum StagedEvent {
     Store(StoredEvent, Vec<EventSlot>),
-    Dropped(PrefixSlot),
+    Dropped(PrefixSlot, u64),
     Skipped(bool),
 }
 
 impl StagedEvent {
     fn node(&self) -> Option<PrefixSlot> {
-        match self { StagedEvent::Store(event, _) => Some(event.node), StagedEvent::Dropped(node) => Some(*node), StagedEvent::Skipped(_) => None }
+        match self { StagedEvent::Store(event, _) => Some(event.node), StagedEvent::Dropped(node, _) => Some(*node), StagedEvent::Skipped(_) => None }
     }
 }
 
@@ -181,13 +181,13 @@ impl HotRing {
     }
 
     /// Stamp the held prefix before release can prune it and pass its marks to its parent.
-    fn refuse_event_at(&mut self, node: PrefixSlot, summary: &mut CommitSummary, log: &mut EventLog)
+    fn refuse_event_at(&mut self, node: PrefixSlot, tenant: u64, summary: &mut CommitSummary, log: &mut EventLog)
         ensures { specs.ledger.Beside self.old self.new }
         ensures same { specs.story.Same summary.old summary.new }
     {
         self.refuse_event(summary);
         if log.active { log.record(EventResult::Dropped(self.stats.events_dropped, None)); }
-        else { self.tables.mark_event_drop(node, self.now_ms, self.stats.events_dropped); }
+        else { self.mark_drop(node, tenant, self.stats.events_dropped); }
     }
 
     fn refuse_duplicate(&mut self, summary: &mut CommitSummary)
@@ -211,7 +211,7 @@ impl HotRing {
         let labels = Stamped { peer: event.labels().pairs(), verified: source.metadata.pairs() };
         let reached = self.reach(event.scope().as_str());
         let bytes = event_bytes(event, &labels);
-        if reached.refusal.is_none() && !self.tables.budget.could_hold(bytes) { return Ok(Some(StagedEvent::Dropped(reached.node))); }
+        if reached.refusal.is_none() && !self.tables.budget.could_hold(bytes) { return Ok(Some(StagedEvent::Dropped(reached.node, reached.tenant))); }
         let mut copied = match reached.refusal { Some(refusal) => Err(refusal), None => Err(Refusal::Cardinality) };
         if reached.refusal.is_none() {
             copied = match copy_event(event, &labels) {
@@ -225,7 +225,7 @@ impl HotRing {
                 node: reached.node, emitter_id: source.emitter_id, run_id, cursor: 0, seen_ms: self.now_ms, bytes, event: copied,
             }, Vec::new()))),
             Err(Refusal::Allocation) => { self.release(reached.node); Err(Refusal::Allocation) }
-            Err(_) => Ok(Some(StagedEvent::Dropped(reached.node))),
+            Err(_) => Ok(Some(StagedEvent::Dropped(reached.node, reached.tenant))),
         }
     }
 
@@ -259,10 +259,10 @@ impl HotRing {
                     // One batch can have the same event twice.
                     if self.has_event(event.emitter_id, event.run_id, &event.event) { self.refuse_duplicate(summary); log.record(EventResult::Duplicate); }
                     else if self.append_event(event, log) { log.record(EventResult::Kept); summary.events_stored = summary.events_stored.saturating_add(1); }
-                    else { self.refuse_event_at(node, summary, log); }
+                    else { self.refuse_event_at(node, 0, summary, log); }
                 }
                 StagedEvent::Skipped(_) => (),
-                StagedEvent::Dropped(_) => self.refuse_event_at(node, summary, log),
+                StagedEvent::Dropped(_, tenant) => self.refuse_event_at(node, tenant, summary, log),
             }
             self.release(node);
         }
@@ -316,8 +316,9 @@ impl HotRing {
         if self.tables.events.get(index).map_or(true, |stored| self.pins(stored.cursor)) { return false; }
         if !log.reserve_removal() { return false; }
         let Some(event) = self.event_key(index) else { return false; };
+        let Some(origin) = self.tables.events.get(index).and_then(|stored| self.origin(stored.node)) else { return false; };
         let Some(stored) = self.tables.remove_event(index) else { return false; };
-        let delta = IngestDelta::EventEvicted { event, cursor: stored.cursor };
+        let delta = IngestDelta::EventEvicted { event, cursor: stored.cursor, origin, staged: log.active && stored.cursor >= log.first };
         count(&mut self.stats.evicted_events);
         if stored.cursor > self.flushed { count(&mut self.stats.unflushed_events); }
         if log.active {
@@ -338,7 +339,7 @@ pub enum EventResult {
     Duplicate,
     Outside,
     /// The sequence to mark on the nearest surviving prefix.
-    Dropped(u64, Option<crate::key::PrefixKey>),
+    Dropped(u64, Option<crate::loss::Origin>),
 }
 
 #[derive(Drop)]
@@ -346,6 +347,7 @@ struct Edit { delta: IngestDelta, index: EventSlot, removed: Option<StoredEvent>
 
 #[derive(Drop)]
 pub(crate) struct EventLog {
+    first: u64,
     active: bool,
     pub(crate) failed: bool,
     edits: Vec<Edit>,
@@ -356,10 +358,10 @@ pub(crate) struct EventLog {
 
 impl EventLog {
     pub(crate) fn direct() -> EventLog {
-        EventLog { active: false, failed: false, edits: Vec::new(), results: Vec::new(), displaced: Vec::new() }
+        EventLog { first: 0, active: false, failed: false, edits: Vec::new(), results: Vec::new(), displaced: Vec::new() }
     }
 
-    pub(crate) fn new() -> EventLog { EventLog { active: true, ..EventLog::direct() } }
+    pub(crate) fn new(first: u64) -> EventLog { EventLog { first, active: true, ..EventLog::direct() } }
     pub(crate) fn len(&self) -> usize { self.edits.len() }
 
     fn reserve(&mut self) -> bool {
@@ -399,8 +401,8 @@ impl EventLog {
     pub(crate) fn marks(&self, ring: &mut HotRing, from: usize, to: usize, publish: bool) {
         for index in from..to {
             if let Some(EventResult::Dropped(seq, Some(key))) = self.results.get(index) {
-                if let Some(node) = ring.prefix_slot(*key) {
-                    if publish { ring.mark_drop(node, *seq); }
+                if let Some(node) = ring.prefix_slot(key.prefix) {
+                    if publish { ring.mark_drop(node, key.tenant, *seq); }
                     ring.release(node);
                 }
             }
@@ -455,7 +457,14 @@ impl HotRing {
         ensures { specs.ledger.Beside self.old self.new }
     { self.tables.hold(node); }
 
-    fn mark_drop(&mut self, node: PrefixSlot, seq: u64) { self.tables.mark_event_drop(node, self.now_ms, seq); }
+    fn mark_drop(&mut self, node: PrefixSlot, tenant: u64, seq: u64)
+        ensures { specs.ledger.Beside self.old self.new }
+    {
+        self.tables.mark_event_drop(node, self.now_ms, seq);
+        if node == self.tables.root {
+            self.tables.losses.record(tenant, self.now_ms, self.tables.limits.of.window_ms, None, Some(self.now_ms), seq);
+        }
+    }
 
     fn take_event(&mut self, index: EventSlot) -> Option<StoredEvent> { self.tables.remove_event(index) }
 

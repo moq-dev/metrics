@@ -1,0 +1,128 @@
+//! Losses without a surviving tenant prefix. A collision widens attribution,
+//! never replaces an active tenant's marks. No peer text is retained.
+
+use metrics_core::ScopeSelector;
+use crate::key::PrefixKey;
+use crate::prefix::{segment_end, PrefixSlot};
+use crate::table::HotRing;
+
+const BUCKETS: usize = 1024;
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct Origin {
+    pub prefix: PrefixKey,
+    pub(crate) tenant: u64,
+}
+
+#[derive(Copy, Clone, Drop)]
+struct Bucket {
+    tenant: u64,
+    written: u64,
+    shared: bool,
+    has_sample: bool,
+    sample: u64,
+    has_event: bool,
+    event: u64,
+    seq: u64,
+}
+
+impl Bucket {
+    fn empty() -> Bucket {
+        Bucket { tenant: 0, written: 0, shared: false, has_sample: false, sample: 0, has_event: false, event: 0, seq: 0 }
+    }
+
+    // Use the transfer clock, even if the prefix being pruned has very old marks.
+    fn merge(&mut self, tenant: u64, now: u64, window: u64, sample: Option<u64>, event: Option<u64>, seq: u64)
+        ensures written { self.new.written ≡ now }
+        ensures accepts {
+            ((self.new.tenant ≡ tenant) ⊎ (self.new.shared ≡ true))
+            × ((at : _) → sample ≡ Some at → (self.new.has_sample ≡ true) × (at ≤ self.new.sample))
+            × ((at : _) → event ≡ Some at → (self.new.has_event ≡ true) × (at ≤ self.new.event) × (seq ≤ self.new.seq))
+        }
+        ensures retains {
+            now ≤ self.old.written + window →
+            ((self.old.has_sample ≡ true) ⊎ (self.old.has_event ≡ true)) →
+            ((self.new.tenant ≡ self.old.tenant) ⊎ (self.new.shared ≡ true))
+            × (self.old.shared ≡ true → self.new.shared ≡ true)
+            × (self.old.has_sample ≡ true → (self.new.has_sample ≡ true) × (self.old.sample ≤ self.new.sample))
+            × (self.old.has_event ≡ true → (self.new.has_event ≡ true) × (self.old.event ≤ self.new.event) × (self.old.seq ≤ self.new.seq))
+        }
+    {
+        if (!self.has_sample && !self.has_event) || now.saturating_sub(self.written) > window {
+            self.tenant = tenant;
+            self.shared = false;
+            self.has_sample = false;
+            self.has_event = false;
+            self.sample = 0;
+            self.event = 0;
+            self.seq = 0;
+        }
+        self.shared = self.shared || self.tenant != tenant;
+        self.written = now;
+        if let Some(at) = sample { self.has_sample = true; self.sample = self.sample.max(at); }
+        if let Some(at) = event { self.has_event = true; self.event = self.event.max(at); self.seq = self.seq.max(seq); }
+    }
+}
+
+#[derive(Drop)]
+pub(crate) struct Losses {
+    buckets: Vec<Bucket>,
+    writes: u64,
+}
+
+fn index(tag: u64) -> usize { (tag % (BUCKETS as u64)) as usize }
+
+impl Losses {
+    pub(crate) fn bytes() -> u64 { (BUCKETS as u64).saturating_mul(std::mem::size_of::<Bucket>() as u64) }
+
+    pub(crate) fn new() -> Option<Losses> {
+        let mut buckets = Vec::new();
+        buckets.try_reserve_exact(BUCKETS).ok()?;
+        buckets.try_resize(BUCKETS, Bucket::empty()).ok()?;
+        Some(Losses { buckets, writes: 0 })
+    }
+
+    pub(crate) fn record(&mut self, tag: u64, now: u64, window: u64, sample: Option<u64>, event: Option<u64>, seq: u64) {
+        if sample.is_none() && event.is_none() { return; }
+        if let Some(bucket) = self.buckets.get_mut(index(tag)) {
+            bucket.merge(tag, now, window, sample, event, seq);
+            self.writes = self.writes.saturating_add(1);
+        }
+    }
+}
+
+pub fn tenant(scope: &str) -> &str { scope.get(..segment_end(scope, 0)).unwrap_or(scope) }
+
+#[derive(Copy, Clone, Drop)]
+pub struct Loss {
+    pub at: Option<u64>,
+    pub seq: u64,
+}
+
+impl HotRing {
+    pub(crate) fn origin(&self, node: PrefixSlot) -> Option<Origin> {
+        Some(Origin { prefix: self.prefix_key(node)?, tenant: self.tables.prefixes.get(node)?.tenant })
+    }
+
+    /// A surviving prefix still tells siblings apart. Never infer a scope from a reused slot.
+    pub fn concerns(&self, origin: Origin, selector: &ScopeSelector, overflow: bool) -> bool {
+        match self.prefix_scope(origin.prefix) {
+            Some(scope) => selector.matches(scope, overflow),
+            None => origin.tenant == self.seeds.prefix(0, tenant(selector.prefix())),
+        }
+    }
+
+    pub fn loss_writes(&self) -> u64 { self.tables.losses.writes }
+
+    pub fn tenant_loss(&self, selector: &ScopeSelector, events: bool) -> Loss {
+        let none = Loss { at: None, seq: 0 };
+        let tag = self.seeds.prefix(0, tenant(selector.prefix()));
+        let Some(bucket) = self.tables.losses.buckets.get(index(tag)) else { return none; };
+        if !bucket.shared && bucket.tenant != tag { return none; }
+        if events {
+            if bucket.has_event { Loss { at: Some(bucket.event), seq: bucket.seq } } else { none }
+        } else if bucket.has_sample { Loss { at: Some(bucket.sample), seq: 0 } } else { none }
+    }
+
+    pub fn newest_cursor(&self) -> u64 { self.cursor.saturating_sub(1) }
+}

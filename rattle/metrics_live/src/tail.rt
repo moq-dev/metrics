@@ -187,6 +187,9 @@ pub struct TailView {
     mark_seed: u64,
     /// All up to here was looked at. What is up to `fixed` never changes again, and what is up to `sent` was in a frame.
     looked: u64,
+    before: u64,
+    writes: u64,
+    tenant_shed: bool,
     fixed: u64,
     sent: u64,
     max_pending: usize,
@@ -256,9 +259,10 @@ impl TailView {
         let mark_seed = seeds.prefix(5, "");
         let mut view = TailView {
             spec, index: Index::new(), members: Arena::new(), pending: Vec::new(), marks: Order::new(mark_seed), mark_seed,
-            looked: after, fixed: after, sent: after, max_pending: max_pending as usize, now_ms, noted_ms: now_ms,
+            looked: after, before: after, writes: 0, tenant_shed: false, fixed: after, sent: after, max_pending: max_pending as usize, now_ms, noted_ms: now_ms,
         };
         view.recover(ring, plan)?;
+        view.start(ring, plan, now_ms);
         Ok(view)
     }
 
@@ -289,6 +293,7 @@ impl TailView {
             let Some((cursor, one)) = at.and_then(|at| found.at(at)) else { break; };
             self.take(ring, plan, *cursor, *one)?;
         }
+        self.looked = ring.newest_cursor();
         Ok(())
     }
 
@@ -326,9 +331,16 @@ impl TailView {
             IngestDelta::Point { series, cursor, .. } => self.take(ring, plan, *cursor, Found::Point(*series)),
             IngestDelta::EventStored { event, cursor } => self.take(ring, plan, *cursor, Found::Event(*event)),
             IngestDelta::Joined { series, cursor, .. } => self.join(ring, *series, *cursor),
-            IngestDelta::SeriesEvicted { series } => { self.let_go(*series); Ok(()) }
-            // A copy is here already.
-            IngestDelta::EventEvicted { .. } => Ok(()),
+            IngestDelta::SeriesEvicted { series, origin, cursor } => {
+                // This must precede any filtering by subscribed series. The series may never have been admitted.
+                if self.spec.is_some() && *cursor > self.before { self.lost(ring, plan, *origin, series.is_overflow())?; }
+                self.let_go(*series);
+                Ok(())
+            }
+            IngestDelta::EventEvicted { origin, cursor, staged, .. } => {
+                if self.spec.is_none() && (*staged || *cursor > self.before) { self.lost(ring, plan, *origin, false)?; }
+                Ok(())
+            }
         }
     }
 
@@ -345,10 +357,7 @@ impl TailView {
 
     fn take_point(&mut self, ring: &HotRing, plan: &AuthorizedPlan, key: SeriesKey, cursor: u64) -> Result<(), QueryError> {
         if self.spec.is_none() { return Ok(()); }
-        let Some(id) = self.find(ring, plan, key)? else {
-            // It went before anyone could look at it, and it may have been one of the plan.
-            return if ring.series_kind(key).is_none() { self.shed(plan) } else { Ok(()) };
-        };
+        let Some(id) = self.find(ring, plan, key)? else { return Ok(()); };
         let Some(member) = self.members.get(id) else { return Ok(()); };
         let Some(point) = read(ring, key, cursor)? else { return self.shed(plan); };
         let mark = match member.standing {
@@ -369,7 +378,7 @@ impl TailView {
     }
 
     fn take_event(&mut self, ring: &HotRing, plan: &AuthorizedPlan, key: EventKey, cursor: u64) -> Result<(), QueryError> {
-        let (Some(event), Some(emitter_id), Some(run_id)) = (ring.event(key), ring.event_emitter_id(key), ring.event_run_id(key)) else { return self.shed(plan); };
+        let (Some(event), Some(emitter_id), Some(run_id)) = (ring.event(key), ring.event_emitter_id(key), ring.event_run_id(key)) else { return Ok(()); };
         if !events::matches(plan, event)? { return Ok(()); }
         if self.pending.len() >= self.max_pending { return self.shed(plan); }
         let event = TailEvent { cursor, emitter_id, run_id, event: events::copy(event)? };
@@ -429,16 +438,39 @@ impl TailView {
         if self.marks.insert(scope, quality) { Ok(()) } else { Err(QueryError::Allocation) }
     }
 
-    pub fn start(&mut self, now_ms: u64) { self.now_ms = self.now_ms.max(now_ms); }
+    fn lost(&mut self, ring: &HotRing, plan: &AuthorizedPlan, origin: metrics_ring::loss::Origin, overflow: bool) -> Result<(), QueryError> {
+        let prefix = ring.prefix_scope(origin.prefix);
+        // Overflow beside the selection may contain its points. The shared root
+        // has no tenant and cannot establish loss for a scoped reader.
+        let beside = overflow && prefix.map_or(false, |scope| !scope.is_empty() && crate::route::is_beside(plan.scope(), scope));
+        if !beside && !ring.concerns(origin, plan.scope(), overflow) { return Ok(()); }
+        let scope = match prefix {
+            Some(scope) => own(scope)?,
+            None => own(metrics_ring::loss::tenant(plan.scope().prefix()))?,
+        };
+        self.mark(plan, scope, DataQuality::CARDINALITY_SHED)
+    }
+
+    pub fn start(&mut self, ring: &HotRing, plan: &AuthorizedPlan, now_ms: u64) {
+        self.before = self.looked;
+        self.now_ms = self.now_ms.max(now_ms);
+        if let Some((at, _)) = crate::view::tenant_drop(ring, plan, self.spec.is_none(), &mut self.writes) {
+            if at >= self.noted_ms { self.tenant_shed = true; }
+        }
+    }
 
     /// Says that all up to a cursor is fixed and was applied, and looks for what the ring refused since the last time.
     pub fn advance(&mut self, ring: &HotRing, plan: &AuthorizedPlan, fixed: u64) -> Result<(), QueryError> {
         let mut prefixes = DropPrefixes::new(ring, plan).ok_or(QueryError::Invalid)?;
         for _ in 0..ring.prefix_count() {
             let Some(prefix) = prefixes.next(ring) else { break; };
-            let dropped = if self.spec.is_some() { ring.last_cardinality_drop_ms(prefix) } else { ring.last_event_drop_ms(prefix) };
+            let dropped = if self.spec.is_some() { ring.last_sample_drop_ms(prefix) } else { ring.last_event_drop_ms(prefix) };
             if dropped.map_or(true, |dropped| dropped < self.noted_ms) { continue; }
             self.mark(plan, own(ring.prefix_scope(prefix).ok_or(QueryError::Invalid)?)?, DataQuality::CARDINALITY_SHED)?;
+        }
+        if self.tenant_shed {
+            self.mark(plan, own(metrics_ring::loss::tenant(plan.scope().prefix()))?, DataQuality::CARDINALITY_SHED)?;
+            self.tenant_shed = false;
         }
         self.noted_ms = self.now_ms;
         self.fixed = self.fixed.max(fixed);

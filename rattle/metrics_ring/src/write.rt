@@ -9,6 +9,17 @@ use crate::source::CommitSummary;
 use crate::table::HotRing;
 
 #[derive(Copy, Clone, Drop)]
+pub enum SampleMark { Folded, Cardinality, Bytes }
+
+impl SampleMark {
+    pub(crate) fn of(folded: bool, refusal: Option<crate::error::Refusal>) -> SampleMark {
+        if folded { SampleMark::Folded }
+        else if refusal == Some(crate::error::Refusal::Cardinality) { SampleMark::Cardinality }
+        else { SampleMark::Bytes }
+    }
+}
+
+#[derive(Copy, Clone, Drop)]
 pub enum Dropped { Outside, Late, Kind, Range, Cardinality, Bytes, UnmatchedEnd }
 
 #[derive(Drop)]
@@ -29,7 +40,8 @@ pub(crate) struct Trace {
     pub(crate) failed: bool,
     pub(crate) held: u64,
     pub(crate) samples: Vec<Sample>,
-    pub(crate) marks: Vec<usize>,
+    pub(crate) marks: Vec<(usize, Option<crate::loss::Origin>)>,
+    pub(crate) has_stored_marks: bool,
     first: u64,
     /// Only allocated if a cumulative increase made in this write leaves
     /// the ring. Index by cursor within the write, never by absolute cursor.
@@ -37,7 +49,7 @@ pub(crate) struct Trace {
 }
 
 impl Trace {
-    pub(crate) fn direct() -> Trace { Trace { active: false, failed: false, held: 0, samples: Vec::new(), marks: Vec::new(), first: 0, displaced: Vec::new() } }
+    pub(crate) fn direct() -> Trace { Trace { active: false, failed: false, held: 0, samples: Vec::new(), marks: Vec::new(), has_stored_marks: false, first: 0, displaced: Vec::new() } }
     pub(crate) fn begin(&mut self, first: u64) {
         self.active = true;
         self.failed = false;
@@ -45,24 +57,34 @@ impl Trace {
         self.first = first;
         self.samples.truncate(0);
         self.marks.truncate(0);
+        self.has_stored_marks = false;
         self.displaced.truncate(0);
     }
 
     pub(crate) fn sample(&mut self, ring: &HotRing, group: usize, point: usize, log: &Journal, start: usize, before: CommitSummary, after: &CommitSummary) {
         if !self.active || self.failed { return; }
         let Some(outcome) = resolve(ring, log, start, before, after, self) else { self.failed = true; return; };
-        if before.folded != after.folded || before.dropped_cardinality != after.dropped_cardinality {
-            if self.marks.try_push(self.samples.len()).is_err() { self.failed = true; return; }
+        if before.folded != after.folded || before.dropped_cardinality != after.dropped_cardinality || before.dropped_bytes != after.dropped_bytes {
+            if self.marks.try_push((self.samples.len(), None)).is_err() { self.failed = true; return; }
         }
         if self.samples.try_push(Sample { group, point, outcome, mark: None }).is_err() { self.failed = true; }
     }
 
     pub(crate) fn finish(&mut self, ring: &mut HotRing, batch: &metrics_wire::batch::Batch, from: usize) {
         for at in from..self.marks.len() {
-            let Some(index) = self.marks.get(at) else { break; };
+            let Some((index, target)) = self.marks.get_mut(at) else { break; };
             let Some(sample) = self.samples.get_mut(*index) else { break; };
             let Some(group) = batch.groups().get(sample.group) else { break; };
-            sample.mark = ring.hold_mark(group.scope().as_str());
+            // Keep the tag only for refusals and folds. A byte refusal must
+            // neither pin a prefix during placement nor change the stored cut.
+            let scope = group.scope().as_str();
+            if matches!(sample.outcome, Outcome::Dropped(Dropped::Bytes)) {
+                *target = ring.mark_origin(scope);
+            } else {
+                *target = ring.hold_mark(scope);
+                sample.mark = target.map(|origin| origin.prefix);
+                self.has_stored_marks = true;
+            }
         }
     }
 
@@ -71,31 +93,57 @@ impl Trace {
     pub(crate) fn marks_until(&self, ring: &mut HotRing, from: usize, end: usize, publish: bool) -> usize {
         let mut next = from;
         for at in from..self.marks.len() {
-            let Some(index) = self.marks.get(at) else { break; };
+            let Some((index, target)) = self.marks.get(at) else { break; };
             if *index >= end { break; }
             next = at.saturating_add(1);
             let Some(sample) = self.samples.get(*index) else { continue; };
-            let Some(node) = sample.mark.and_then(|key| ring.prefix_slot(key)) else { continue; };
+            let Some(origin) = target else { continue; };
             if publish {
-                if let Some(prefix) = ring.tables.prefixes.get(node) {
-                    let folded = matches!(&sample.outcome, Outcome::Stored(_));
-                    let overflow = if folded { Some(ring.now_ms) } else { prefix.last_overflow_ms };
-                    let drop = if folded { prefix.last_cardinality_drop_ms } else { Some(ring.now_ms) };
-                    ring.tables.set_marks(node, overflow, drop);
-                }
+                let kind = match &sample.outcome {
+                    Outcome::Stored(_) => SampleMark::Folded,
+                    Outcome::Dropped(Dropped::Bytes) => SampleMark::Bytes,
+                    _ => SampleMark::Cardinality,
+                };
+                ring.mark_sample(*origin, kind);
             }
-            ring.release(node);
+            if let Some(node) = sample.mark.and_then(|key| ring.prefix_slot(key)) { ring.release(node); }
         }
         next
     }
 }
 
 impl HotRing {
-    pub(crate) fn hold_mark(&mut self, scope: &str) -> Option<crate::key::PrefixKey> {
-        let node = self.nearest(scope);
-        let key = self.prefix_key(node)?;
-        self.tables.hold(node);
-        Some(key)
+    fn mark_origin(&self, scope: &str) -> Option<crate::loss::Origin> {
+        let (node, tenant) = self.nearest(scope);
+        Some(crate::loss::Origin { prefix: self.prefix_key(node)?, tenant })
+    }
+
+    pub(crate) fn hold_mark(&mut self, scope: &str) -> Option<crate::loss::Origin> {
+        let origin = self.mark_origin(scope)?;
+        self.tables.hold(self.prefix_slot(origin.prefix)?);
+        Some(origin)
+    }
+
+    pub(crate) fn mark_sample(&mut self, origin: crate::loss::Origin, kind: SampleMark)
+        ensures { specs.ledger.Framed self.old self.new × specs.ledger.Alikes self.old.tables self.new.tables }
+        ensures tags { specs.ledger.SameTags self.old.tables self.new.tables }
+        ensures names { specs.ledger.SameNames self.old self.new }
+    {
+        let node = self.prefix_slot(origin.prefix).unwrap_or(self.tables.root);
+        if let Some(prefix) = self.tables.prefixes.get(node) {
+            let mut overflow = prefix.last_overflow_ms;
+            let mut drop = prefix.last_cardinality_drop_ms;
+            let mut bytes = prefix.last_bytes_drop_ms;
+            match kind {
+                SampleMark::Folded => overflow = Some(self.now_ms),
+                SampleMark::Cardinality => drop = Some(self.now_ms),
+                SampleMark::Bytes => bytes = Some(self.now_ms),
+            }
+            self.tables.set_marks(node, overflow, drop, bytes);
+            if !matches!(kind, SampleMark::Folded) && node == self.tables.root {
+                self.tables.losses.record(origin.tenant, self.now_ms, self.tables.limits.of.window_ms, Some(self.now_ms), None, 0);
+            }
+        }
     }
 }
 

@@ -62,6 +62,7 @@ pub struct MetricView {
     /// When a sample below the plan's prefix was last refused, and how many the ring had refused then.
     dropped_ms: Option<u64>,
     drops_seen: Option<u64>,
+    writes: u64,
 }
 
 /// What a series of the ring is to a plan. Nothing if the plan isn't about it.
@@ -83,7 +84,7 @@ impl MetricView {
     /// a group there have one here.
     pub fn new(ring: &HotRing, plan: &AuthorizedPlan, seeds: &SeededState, config: &LiveConfig, now_ms: u64, old: Option<&MetricView>) -> Result<MetricView, QueryError> {
         let evaluator = Evaluator::new(plan, seeds, config, now_ms)?;
-        let mut view = MetricView { evaluator, index: Index::new(), keys: Vec::new(), dropped_ms: None, drops_seen: None };
+        let mut view = MetricView { evaluator, index: Index::new(), keys: Vec::new(), dropped_ms: old.and_then(|view| view.dropped_ms), drops_seen: None, writes: 0 };
         if let Some(old) = old {
             for (id, key) in old.keys.iter().enumerate() {
                 let (Some(key), Ok(id)) = (key, u32::try_from(id)) else { continue; };
@@ -92,6 +93,7 @@ impl MetricView {
         }
         view.backfill(ring, plan, seeds)?;
         view.note_drops(ring, plan);
+        view.note_tenant(ring, plan);
         Ok(view)
     }
 
@@ -176,7 +178,7 @@ impl MetricView {
                 let Some(id) = self.find(ring, plan, seeds, *series)? else { return Ok(()); };
                 self.evaluator.join(id, *timestamp_ms, *cursor, *value, buckets(ring, *series, *cursor, *value))
             }
-            IngestDelta::SeriesEvicted { series } => self.evict(*series),
+            IngestDelta::SeriesEvicted { series, .. } => self.evict(*series),
             _ => Ok(()),
         }
     }
@@ -190,9 +192,18 @@ impl MetricView {
     }
 
     /// Sets the time for the changes that come next. `advance` has to follow them.
-    pub fn start(&mut self, now_ms: u64) { self.evaluator.start(now_ms); }
+    pub fn start(&mut self, ring: &HotRing, plan: &AuthorizedPlan, now_ms: u64) {
+        self.evaluator.start(now_ms);
+        self.note_tenant(ring, plan);
+    }
 
-    /// Looks at the series that are due, and no others. Refused samples are only looked for if a frame is due, since that
+    fn note_tenant(&mut self, ring: &HotRing, plan: &AuthorizedPlan) {
+        if let Some((at, _)) = tenant_drop(ring, plan, false, &mut self.writes) {
+            self.dropped_ms = Some(self.dropped_ms.map_or(at, |old| old.max(at)));
+        }
+    }
+
+    /// Looks at the series that are due, and no others. Prefix marks are only looked for if a frame is due, since that
     /// goes through the prefixes of the plan, and any peer can have samples refused.
     pub fn advance(&mut self, ring: &HotRing, plan: &AuthorizedPlan, is_frame_due: bool) -> Result<(), QueryError> {
         self.evaluator.advance()?;
@@ -205,7 +216,8 @@ impl MetricView {
 
     /// Looks for refused samples at the prefixes that the plan is about, if the ring refused any since.
     fn note_drops(&mut self, ring: &HotRing, plan: &AuthorizedPlan) {
-        let total = ring.stats().cardinality_dropped;
+        let stats = ring.stats();
+        let total = stats.cardinality_dropped.saturating_add(stats.bytes_dropped);
         if self.drops_seen == Some(total) { return; }
         self.drops_seen = Some(total);
         if let Some(at) = drops(ring, plan, false).0 { self.dropped_ms = Some(self.dropped_ms.map_or(at, |old| old.max(at))); }
@@ -276,6 +288,15 @@ impl DropPrefixes {
     }
 }
 
+/// Read once per change, even when the next frame is farther away than the ring window.
+pub(crate) fn tenant_drop(ring: &HotRing, plan: &AuthorizedPlan, events: bool, writes: &mut u64) -> Option<(u64, u64)> {
+    let now = ring.loss_writes();
+    if *writes == now && now != u64::MAX { return None; }
+    *writes = now;
+    let loss = ring.tenant_loss(plan.scope(), events);
+    Some((loss.at?, loss.seq))
+}
+
 pub(crate) fn drops(ring: &HotRing, plan: &AuthorizedPlan, events: bool) -> (Option<u64>, u64) {
     let Some(mut prefixes) = DropPrefixes::new(ring, plan) else { return (None, 0); };
     let mut latest: Option<u64> = None;
@@ -285,7 +306,7 @@ pub(crate) fn drops(ring: &HotRing, plan: &AuthorizedPlan, events: bool) -> (Opt
         let last = if events {
             seq = seq.max(ring.last_event_drop_seq(prefix));
             ring.last_event_drop_ms(prefix)
-        } else { ring.last_cardinality_drop_ms(prefix) };
+        } else { ring.last_sample_drop_ms(prefix) };
         if let Some(time) = last { latest = Some(latest.map_or(time, |old| old.max(time))); }
     }
     (latest, seq)

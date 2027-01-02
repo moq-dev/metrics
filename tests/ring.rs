@@ -2921,7 +2921,7 @@ impl View {
                         None => self.totals.push((series, number(value))),
                     }
                 }
-                IngestDelta::SeriesEvicted { series } => {
+                IngestDelta::SeriesEvicted { series, .. } => {
                     let at = self.totals.iter().position(|it| it.0 == series);
                     self.totals.swap_remove(at.expect("it was here"));
                 }

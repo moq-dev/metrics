@@ -17,6 +17,10 @@ Generated Rust and JavaScript use `subscribe_query`, which takes the text of a q
 
 The [evaluator](src/evaluator.rt), the [event log](src/log.rt) and the [tally of event counts](src/tally.rt) know nothing of a ring. [`metrics_serve`](../metrics_serve/README.md) feeds them from stored history, so its groups say what a view says.
 
+Each `absorb` checks for changed tenant marks, including drains with no matching series. A view remembers them across steps longer than the ring window. It still walks the selected prefixes when a frame is due. A shared loss bucket can conservatively flag tenants with colliding hashes. The shared root never supplies a live mark.
+
+An event or series can disappear between storage and delivery. Views skip missing keys and use the eviction's original scope and cursor to decide who missed data. A tail marks that scope, or the tenant if its prefix was pruned. A metric view removes the whole evicted series, so an unseen series changes no result there. Queue overflow still forces recovery with `LATE_OR_LAGGED`.
+
 Event views backfill and recover from the ring's list for each selected prefix. An exact view follows one list. Direct and recursive views merge those lists in cursor order, keeping one head per nonempty list. They advance the cursor after each successful event so a retry can resume even if the log trimmed earlier identities.
 
 ## Tails
@@ -125,6 +129,7 @@ Sums and counts take values out again in constant time. Merged buckets take work
 | Warm histogram merges and expiries reuse storage even across widely separated offsets. | **Tested** in Rust by refusing every allocation on those calls and checking quantile bits against the sketch. |
 | Leaders and holders of an extremum that fall, end or go silent are replaced at once. | **Tested** in Rust. |
 | A tally with pending counts never returns the idle sentinel. | **Proven** by the postconditions of [`has_news` and `idle_until`](src/tally.rt). |
+| Loss reaches the affected tenant even before series membership is known. | **Tested** in [Rust](../../tests/metrics_live.rs) against a per-tenant model, with byte pressure, collisions, pruning, delayed frames and lag. |
 | Each event comes once, also after lost changes and for an emitter that starts over, and is in one step of a count. | **Tested** in Rust. No theorem says it. |
 | A refused allocation leaves `subscribe` and `frame` without effect. In `advance` it costs a view one rebuild, after which it says what it would have said. | **Tested** in Rust by refusing each allocation in turn, once and from then on. No theorem says it. |
 | `Frame::decode` takes every frame of the engine and no part of one, and reading what it takes never fails. | **Tested** in Rust with every prefix of frames of each shape, and seeded mutations. That it never panics is proven. |

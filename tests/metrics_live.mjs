@@ -163,7 +163,31 @@ api.arena(() => {
 	send(4n, NOW + 11n, "a/new/deep", false);
 	check("a/new/deep", NOW + 11n, 4);
 	ok(ring.HotRing.sweep(hot, clock(NOW + 22n)));
+	check("a/new", NOW + 22n, 4);
 	check("b/new", NOW + 22n, 0);
+	send(5n, NOW + 22n, "b/old", false);
+	send(6n, NOW + 22n, "c/new", true);
+	check("c/new", NOW + 22n, 4);
+	check("d/new", NOW + 22n, 0);
+});
+
+// The earlier frame's event is already gone when the host drains it.
+api.arena(() => {
+	const { fields } = ring.LimitsConfig.split(ring.LimitsConfig.new(16_000_000n, 8, 8, 2));
+	const hot = ok(ring.HotRing.new(ok(ring.Limits.new(ring.LimitsConfig.make({ ...fields, max_events_per_scope: 1 }))), ok(ring.new_seed(11n, 12n)), clock(NOW)));
+	const engine = ok(own.Engine.new(hot, own.LiveConfig.new(), ok(ring.new_seed(13n, 14n))));
+	const source = ring.Source.new(1n, core.Grant.root(), core.PrincipalRole.make("System", {}), labels([]));
+	const ids = ["a/x", "a/y", "b/**"].map((path) => ok(call(own.subscribe_query, engine, hot, clock(NOW), `events('${path}') | count`, core.Grant.root())));
+	const batches = [1n, 2n].map((seq) => {
+		const batch = wire.Batch.new(ok(wire.RunId.new(1n)), seq);
+		ok(wire.Batch.push_event(batch, ok(call(wire.Event.new, seq, NOW, "a/x", "seen", labels([])))));
+		return batch;
+	});
+	assert.equal(ok(own.publish_pair(hot, engine, clock(NOW), source, ...batches)), 0n);
+	assert.deepEqual(ids.map((id) => {
+		const frame = ok(own.Frame.decode(api.copy(types.Vec_u8.split(ok(own.Engine.frame(engine, id))))));
+		return core.DataQuality.bits(own.Meta.split(own.Frame.meta(frame)).fields.quality);
+	}), [4, 0, 0]);
 });
 
 // A retained future end takes exactly one slot. A due end frees the whole window.

@@ -29,6 +29,7 @@ pub struct Tables {
     pub(crate) unused: u32,
     pub(crate) prefixes: Slab<Scopes, Prefix>,
     pub(crate) root: PrefixSlot,
+    pub(crate) losses: crate::loss::Losses,
     pub(crate) events: Slab<StoredEvents, StoredEvent>,
     ghost booked: { specs.tables.Booked budget exact overflow prefixes events },
     ghost counted: { specs.tables.Counted exact overflow prefixes events },
@@ -106,7 +107,7 @@ fn list_child(prefixes: &mut Slab<Scopes, Prefix>, node: PrefixSlot, at: PrefixS
     prefix.first_child.replace(at)
 }
 
-fn unlist_child(prefixes: &mut Slab<Scopes, Prefix>, node: PrefixSlot, at: PrefixSlot, next: Option<PrefixSlot>, overflow_ms: Option<u64>, drop_ms: Option<u64>, event_drop_ms: Option<u64>, event_drop_seq: u64)
+fn unlist_child(prefixes: &mut Slab<Scopes, Prefix>, node: PrefixSlot, at: PrefixSlot, next: Option<PrefixSlot>, overflow_ms: Option<u64>, drop_ms: Option<u64>, bytes_ms: Option<u64>, event_drop_ms: Option<u64>, event_drop_seq: u64)
     ensures { specs.slab.Swaps specs.tables.UnlistsChild node.index prefixes.old prefixes.new }
     ensures ends { specs.tables.Points node.index (λ old new. specs.tables.SameEnds (record old { first_child = specs.tables.instead (specs.tables.is_slot old.first_child at) next old.first_child }) new) prefixes.old prefixes.new }
 {
@@ -115,6 +116,7 @@ fn unlist_child(prefixes: &mut Slab<Scopes, Prefix>, node: PrefixSlot, at: Prefi
     if prefix.first_child == Some(at) { prefix.first_child = next; }
     prefix.last_overflow_ms = later(prefix.last_overflow_ms, overflow_ms);
     prefix.last_cardinality_drop_ms = later(prefix.last_cardinality_drop_ms, drop_ms);
+    prefix.last_bytes_drop_ms = later(prefix.last_bytes_drop_ms, bytes_ms);
     prefix.last_event_drop_ms = later(prefix.last_event_drop_ms, event_drop_ms);
     prefix.last_event_drop_seq = prefix.last_event_drop_seq.max(event_drop_seq);
 }
@@ -147,10 +149,10 @@ fn set_held(prefixes: &mut Slab<Scopes, Prefix>, node: PrefixSlot, held: u32)
     ensures ends { specs.tables.Points node.index (λ old new. specs.tables.SameEnds (old) new) prefixes.old prefixes.new }
 { if let Some(prefix) = prefixes.get_mut(node) { prefix.held = held; } }
 
-fn set_marks(prefixes: &mut Slab<Scopes, Prefix>, node: PrefixSlot, overflow_ms: Option<u64>, drop_ms: Option<u64>)
+fn set_marks(prefixes: &mut Slab<Scopes, Prefix>, node: PrefixSlot, overflow_ms: Option<u64>, drop_ms: Option<u64>, bytes_ms: Option<u64>)
     ensures { specs.slab.Swaps specs.tables.Stays node.index prefixes.old prefixes.new }
     ensures ends { specs.tables.Points node.index (λ old new. specs.tables.SameEnds (old) new) prefixes.old prefixes.new }
-{ if let Some(prefix) = prefixes.get_mut(node) { prefix.last_overflow_ms = overflow_ms; prefix.last_cardinality_drop_ms = drop_ms; } }
+{ if let Some(prefix) = prefixes.get_mut(node) { prefix.last_overflow_ms = overflow_ms; prefix.last_cardinality_drop_ms = drop_ms; prefix.last_bytes_drop_ms = bytes_ms; } }
 
 fn mark_event_drop(prefixes: &mut Slab<Scopes, Prefix>, node: PrefixSlot, now_ms: u64, seq: u64)
     ensures { specs.slab.Swaps specs.tables.Stays node.index prefixes.old prefixes.new }
@@ -253,10 +255,10 @@ impl Tables {
         let mut budget = budget;
         budget.settle();
         let mut prefixes = Slab::new(of.max_prefixes)?;
-        let root = prefixes.insert(0, Prefix::new(None, "")?, None).ok()?;
+        let root = prefixes.insert(0, Prefix::new(None, "", 0)?, None).ok()?;
         Some(Tables {
             limits, budget, exact: Slab::new(of.max_series)?, overflow: Slab::new(limits.overflow_slots())?, detail: 0, unused: 0,
-            prefixes, root, events: Slab::new(of.max_events)?,
+            prefixes, root, events: Slab::new(of.max_events)?, losses: crate::loss::Losses::new()?,
         })
     }
 
@@ -403,7 +405,8 @@ impl Tables {
         if !self.has_child_left(parent) || self.prefixes.is_full() { return Err(Refusal::Cardinality); }
         let bytes = text_bytes(text);
         if self.budget.left() < bytes { return Err(self.full(bytes)); }
-        let made = Prefix::new(Some(parent), text).ok_or(Refusal::Allocation)?;
+        let tenant = if parent == self.root { tag } else { self.prefixes.get(parent).map_or(tag, |prefix| prefix.tenant) };
+        let made = Prefix::new(Some(parent), text, tenant).ok_or(Refusal::Allocation)?;
         let made = self.prefixes.insert(tag, made, None).map_err(|_| Refusal::Allocation)?;
         self.budget.charge(bytes);
         let next = list_child(&mut self.prefixes, parent, made);
@@ -415,7 +418,7 @@ impl Tables {
     pub fn full(&self, bytes: u64) -> Refusal { if self.budget.could_hold(bytes) { Refusal::Memory } else { Refusal::TooLarge } }
 
     /// Frees a prefix that nothing uses, and gives the shorter one, which takes over its watermarks.
-    pub fn drop_prefix(&mut self, at: PrefixSlot) -> Option<PrefixSlot>
+    pub fn drop_prefix(&mut self, at: PrefixSlot, now: u64) -> Option<PrefixSlot>
         ensures { specs.ledger.Aside self.old self.new }
         ensures homes { specs.ledger.Homes self.old self.new }
     {
@@ -424,7 +427,10 @@ impl Tables {
         let prefix = self.prefixes.remove(at)?;
         self.budget.refund(prefix.charged());
         let up = prefix.parent?;
-        unlist_child(&mut self.prefixes, up, at, next, prefix.last_overflow_ms, prefix.last_cardinality_drop_ms, prefix.last_event_drop_ms, prefix.last_event_drop_seq);
+        unlist_child(&mut self.prefixes, up, at, next, prefix.last_overflow_ms, prefix.last_cardinality_drop_ms, prefix.last_bytes_drop_ms, prefix.last_event_drop_ms, prefix.last_event_drop_seq);
+        if up == self.root {
+            self.losses.record(prefix.tenant, now, self.limits.of.window_ms, later(prefix.last_cardinality_drop_ms, prefix.last_bytes_drop_ms), prefix.last_event_drop_ms, prefix.last_event_drop_seq);
+        }
         Some(up)
     }
 
@@ -439,10 +445,10 @@ impl Tables {
     { let held = self.held(node); set_held(&mut self.prefixes, node, held.saturating_sub(1)); }
 
     /// Sets when a sample was last folded and dropped at a prefix.
-    pub fn set_marks(&mut self, node: PrefixSlot, overflow_ms: Option<u64>, drop_ms: Option<u64>)
+    pub fn set_marks(&mut self, node: PrefixSlot, overflow_ms: Option<u64>, drop_ms: Option<u64>, bytes_ms: Option<u64>)
         ensures { specs.ledger.Aside self.old self.new }
         ensures scopes { specs.ledger.Scopes self.old self.new }
-    { set_marks(&mut self.prefixes, node, overflow_ms, drop_ms); }
+    { set_marks(&mut self.prefixes, node, overflow_ms, drop_ms, bytes_ms); }
 
     pub fn mark_event_drop(&mut self, node: PrefixSlot, now_ms: u64, seq: u64)
         ensures { specs.ledger.Aside self.old self.new }

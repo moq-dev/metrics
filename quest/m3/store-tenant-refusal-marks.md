@@ -15,7 +15,7 @@ On main the mark of such a refusal is only at the root, which a scoped query rig
 
 The last row isn't about prefixes, but a fix of the others has to go through the same cut.
 
-Non-goals: live views and tails, which [the live quest](/quest/m3/live-ring-tenant-loss-attribution.md) owns; what the ring refuses; exact counts of losses; samples refused for lack of bytes, which get no mark at any scope today; and blocks that are stored already, whose root marks name nobody.
+Non-goals: live views and tails; what the ring refuses; exact counts of losses; samples refused for lack of bytes, which have only live marks; and blocks that are stored already, whose root marks name nobody.
 
 ## Plan
 
@@ -96,7 +96,6 @@ Non-goals: live views and tails, which [the live quest](/quest/m3/live-ring-tena
 
 ## Related
 
-- [Attribute ring losses to their tenant through refusal, eviction and pruning](/quest/m3/live-ring-tenant-loss-attribution.md) - does the same for live views and edits the same README paragraph; whichever lands second adapts
 - [Order gauge writes by a durable write ordinal through flush, restart, merge and rollup](/quest/m3/store-write-order.md) - gives each raw block a span of ordinals, and so those of only marks
 - [Fix metrics_store hot-path bugs, direct ring reads, batch query eval, and recovery seeding](/quest/m3/perf-store-engine-and-query-path.md) - replaces the draft of an unflushed read
 - [Decouple moq-metrics flush/WAL/readers and scale across tenant-routed core shards](/quest/m3/perf-server-pipeline-and-sharding.md) - takes the flush and its many small objects off the lock

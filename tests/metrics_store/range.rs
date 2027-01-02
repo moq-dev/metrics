@@ -1540,7 +1540,7 @@ const LAGGED: u8 = 8;
 const MISMATCHED: u8 = 16;
 
 #[test]
-fn a_refusal_at_the_root_is_not_a_tenant_loss() {
+fn only_an_unrestricted_store_scan_inherits_a_root_refusal() {
     let mut config = small(LOGGED);
     config.max_children_per_prefix = 1;
     let world = World::default();
@@ -1579,9 +1579,30 @@ fn a_refusal_at_the_root_is_not_a_tenant_loss() {
             .gauge(NOON, "a/no-room", "load", 8)
             .encode(),
     );
+    let root = |driver: &mut StoreDriver| {
+        let scan = RawScan::new(
+            Grant::root(),
+            None,
+            Some("load".into()),
+            vec![],
+            SECOND,
+            SECOND,
+            RawOperator::Raw,
+        )
+        .unwrap();
+        let frame = driver
+            .scan_raw_series(scan, range, CompactConfig::new(), NOON)
+            .unwrap();
+        assert_eq!(
+            Answer::of(&frame).quality,
+            BTreeMap::from([(String::new(), SHED)])
+        );
+    };
+    root(&mut driver);
     check(&mut driver);
     assert!(driver.flush(NOON).unwrap());
     check(&mut driver);
+    root(&mut driver);
 }
 
 /// Both the root and b/busy have refused a gauge and an event. Only the root has folded a delta.

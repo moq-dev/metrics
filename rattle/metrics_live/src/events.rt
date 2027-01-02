@@ -23,6 +23,8 @@ pub struct EventView {
     counts: Option<Tally>,
     /// All selected events up to here were looked at.
     looked: u64,
+    before: u64,
+    writes: u64,
     now_ms: u64,
     dropped_ms: Option<u64>,
     drop_seq: u64,
@@ -64,12 +66,13 @@ impl EventView {
     pub fn new(ring: &HotRing, plan: &AuthorizedPlan, seeds: &SeededState, config: &LiveConfig, now_ms: u64) -> Result<EventView, QueryError> {
         let QueryKind::Events { rollup, .. } = plan.kind() else { return Err(QueryError::Unsupported); };
         let mut view = EventView {
-            log: EventLog::new(seeds, config.max_events), counts: None, looked: 0, now_ms, dropped_ms: None, drop_seq: 0, seen_drop_seq: 0, drops_seen: None,
+            log: EventLog::new(seeds, config.max_events), counts: None, looked: 0, before: 0, writes: 0, now_ms, dropped_ms: None, drop_seq: 0, seen_drop_seq: 0, drops_seen: None,
             window_ms: ring.window_ms(),
         };
         // Until there is a count, nothing is added to it.
         view.recover_as(ring, plan, seeds, rollup.is_some())?;
         view.note_drops(ring, plan);
+        view.note_tenant(ring, plan);
         view.seen_drop_seq = view.drop_seq;
         if rollup.is_some() {
             view.log.count_only(view.looked);
@@ -88,6 +91,7 @@ impl EventView {
         self.log.start_turn();
         self.look(ring, plan, seeds, is_count)?;
         self.log.end_turn();
+        self.looked = ring.newest_cursor();
         Ok(())
     }
 
@@ -149,7 +153,11 @@ impl EventView {
                 self.take(ring, plan, seeds, *event, *cursor, is_count)?;
                 self.looked = self.looked.max(*cursor);
             }
-            IngestDelta::EventEvicted { cursor, .. } => self.log.let_go(*cursor),
+            IngestDelta::EventEvicted { cursor, origin, staged, .. } => {
+                // A staged event can be gone before even the first frame of its envelope is published.
+                if (*staged || *cursor > self.before) && ring.concerns(*origin, plan.scope(), false) { self.log.shed(); }
+                self.log.let_go(*cursor);
+            }
             _ => (),
         }
         Ok(())
@@ -157,9 +165,8 @@ impl EventView {
 
     /// Either all of this happens or nothing, so an event that memory failed for can be looked at again.
     fn take(&mut self, ring: &HotRing, plan: &AuthorizedPlan, seeds: &SeededState, key: EventKey, cursor: u64, is_count: bool) -> Result<(), QueryError> {
-        // The event went before anyone could look at it, and it may have been one of the plan.
+        // Only the eviction can say whose event it was.
         let (Some(event), Some(emitter_id), Some(run_id)) = (ring.event(key), ring.event_emitter_id(key), ring.event_run_id(key)) else {
-            self.log.shed();
             return Ok(());
         };
         if !matches(plan, event)? { return Ok(()); }
@@ -174,9 +181,18 @@ impl EventView {
     }
 
     /// Sets the time for the changes that come next. `advance` has to follow them.
-    pub fn start(&mut self, now_ms: u64) {
+    pub fn start(&mut self, ring: &HotRing, plan: &AuthorizedPlan, now_ms: u64) {
+        self.before = self.looked;
+        self.note_tenant(ring, plan);
         self.now_ms = self.now_ms.max(now_ms);
         if let Some(counts) = &mut self.counts { counts.start(now_ms); }
+    }
+
+    fn note_tenant(&mut self, ring: &HotRing, plan: &AuthorizedPlan) {
+        if let Some((at, seq)) = crate::view::tenant_drop(ring, plan, true, &mut self.writes) {
+            self.dropped_ms = Some(self.dropped_ms.map_or(at, |old| old.max(at)));
+            self.drop_seq = self.drop_seq.max(seq);
+        }
     }
 
     fn note_drops(&mut self, ring: &HotRing, plan: &AuthorizedPlan) {

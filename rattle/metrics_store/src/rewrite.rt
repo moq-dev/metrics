@@ -25,12 +25,27 @@ impl Rewrite {
             let Some(time) = now else { return Ok(Action::Done); };
             self.action = if compactor.plan(time)? { Action::Read } else { Action::Done };
         }
-        if self.action == Action::Read && compactor.wants().is_none() {
-            self.primary.clear();
-            self.scratch = None;
-            self.action = if compactor.finish()? { Action::Compress } else { Action::Plan };
+        if self.action == Action::Compress && compactor.page().is_none() {
+            self.action = if compactor.is_working() { Action::Read } else { Action::Publish };
         }
-        if self.action == Action::Compress && compactor.page().is_none() { self.action = Action::Publish; }
+        if self.action == Action::Read {
+            if compactor.page().is_some() {
+                self.action = Action::Compress;
+                return Ok(self.action);
+            }
+            if compactor.wants().is_none() {
+                self.primary.clear();
+                self.scratch = None;
+                compactor.flush_work_tail()?;
+                if compactor.page().is_some() {
+                    self.action = Action::Compress;
+                    return Ok(self.action);
+                }
+                self.action = if compactor.finish()? {
+                    if compactor.page().is_some() { Action::Compress } else { Action::Publish }
+                } else { Action::Plan };
+            }
+        }
         Ok(self.action)
     }
 

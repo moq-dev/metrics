@@ -1,19 +1,22 @@
-//! Merges blocks into one, or rolls them up into one of the next tier. It asks for one page at a time.
+//! Merges blocks into one, or rolls them up into one of the next tier. It asks for one page at a time
+//! and streams finished output pages immediately through `BlockWriter`.
 //!
 //! The footers alone say which sources each block has. So counts of one instant add up, since `checked` has made sure
 //! that no source is in twice. Gauges and events carry what tells a repeat, and only the last or the first counts.
 
 use core::cmp::Ordering;
-use metrics_block::{BlockBuilder, Chunk, Codec, Draft, EventSpan, Index, Latest, Meta, Resolution, SeriesKind, Total};
+use metrics_block::{
+    Block, BlockWriter, Chunk, ChunkKey, Codec, Draft, EventSpan, Index, LabelId, Latest, Meta,
+    OverflowClass, Resolution, SealedPage, SeriesKind, Total, merge_dictionaries,
+};
 use metrics_core::{DataQuality, TimeRange};
-use crate::catalog::copy_text;
 use crate::choose::{checked, choose};
 use crate::error::{CompactError, of_block, refused};
-use crate::happen::{Happenings, Name, copy_scope, tally};
-use crate::head::{Head, compare, labels, scope_or_root, text};
+use crate::happen::{Happenings, Tally, sort_events, tally};
+use crate::head::{Head, compare_heads, compare_tally};
 use crate::order::sort;
 use crate::plan::Job;
-use crate::points::{Columns, Points};
+use crate::points::{Columns, Points, concat_disjoint};
 use crate::provenance::Provenance;
 use crate::rollup::{stamp, width_ms};
 
@@ -22,7 +25,7 @@ use crate::rollup::{stamp, width_ms};
 pub struct Shape { codec: Codec, page_items: u32, chunk_samples: u32 }
 
 impl Shape {
-    /// Takes the `page_items` of a `BlockBuilder`, and how many samples a chunk may have.
+    /// Takes the `page_items` of a `BlockWriter`, and how many samples a chunk may have.
     pub fn new(codec: Codec, page_items: u32, chunk_samples: u32) -> Result<Shape, CompactError>
         ensures { (it : _) → result ≡ Ok it → (0 < it.page_items) × (0 < it.chunk_samples) }
     {
@@ -31,16 +34,34 @@ impl Shape {
     }
 }
 
+/// A raw chunk buffered on the disjoint columnar fast path, retaining its write order metadata in
+/// case a later overlapping chunk forces a fallback to `Points`.
+#[derive(Drop)]
+struct Buffered { chunk: Chunk, is_known: bool, written: u64, rank: usize }
+
+#[derive(Drop)]
+enum Gathering {
+    Disjoint { chunks: Vec<Buffered>, last_ts: Option<u64>, total_samples: usize },
+    Merged(Points),
+}
+
 /// The series that chunks are being gathered for.
 #[derive(Drop)]
-struct Open { head: usize, header: usize, kind: SeriesKind, points: Points, ends: Vec<u64>, latest: Option<Latest> }
+struct Open { head: usize, header: usize, kind: SeriesKind, gathering: Gathering, ends: Vec<u64>, latest: Option<Latest> }
 
-/// What to do about the least of the next chunks.
+/// What to do about the least of the next chunks or tallied event counts.
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
-enum Next { Take(usize), Pass(usize), Open(usize), End }
+enum Next { Take(usize), Pass(usize), Open(usize), Tally, End }
 
 fn needs_events(is_known: bool, span: &EventSpan, start_ms: u64, end_ms: u64) -> bool {
     !is_known || (span.start_ms < end_ms && start_ms < span.end_ms)
+}
+
+fn copy_labels(labels: &[LabelId]) -> Result<Vec<LabelId>, CompactError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(labels.len()).map_err(|_| CompactError::Allocation)?;
+    out.try_extend_from_copies(labels).map_err(|_| CompactError::Allocation)?;
+    Ok(out)
 }
 
 /// A merge that waits for a page, or is done.
@@ -53,9 +74,12 @@ pub struct Merger {
     start_ms: u64,
     end_ms: u64,
     /// `None` if no input is kept, so that there is nothing to write.
-    builder: Option<BlockBuilder>,
+    writer: Option<BlockWriter>,
     /// `None` once all events are in.
     happenings: Option<Happenings>,
+    /// Tallied `EventCount` rollup series, sorted in canonical `(scope, kind, labels)` order.
+    tallies: Vec<Option<Tally>>,
+    tally_at: usize,
     open: Option<Open>,
     /// The head that needs a page, and which.
     waits: Option<(usize, usize)>,
@@ -64,7 +88,7 @@ pub struct Merger {
     /// Bound each run without walking every input again after a page read.
     chunks: usize,
     event_head: usize,
-    /// Whether everything is in the builder. An error leaves it `false` for good.
+    /// Whether everything is in the writer. An error leaves it `false` for good.
     is_done: bool,
 }
 
@@ -113,7 +137,8 @@ impl Merger {
         if start_ms >= end_ms {
             // Nothing is kept, so there is nothing to read and no range to write.
             return Ok(Merger {
-                heads, width, shape, start_ms, end_ms, builder: None, happenings: None, open: None, waits: None,
+                heads, width, shape, start_ms, end_ms, writer: None, happenings: None,
+                tallies: Vec::new(), tally_at: 0, open: None, waits: None,
                 heap: Vec::new(), chunks: 0, event_head: 0, is_done: true,
             });
         }
@@ -122,9 +147,28 @@ impl Merger {
         let meta = Meta {
             resolution: output, written, codec: shape.codec, range, cursor_spans: kept.spans()?, import_batch_hashes: kept.imports()?, replaces,
         };
+        let (merged, remaps) = {
+            let mut dicts: Vec<&[String]> = Vec::new();
+            dicts.try_reserve_exact(heads.len()).map_err(|_| CompactError::Allocation)?;
+            for head in &heads {
+                dicts.try_push(if head.is_known { &[] } else { head.index.strings() }).map_err(|_| CompactError::Allocation)?;
+            }
+            merge_dictionaries(&dicts).map_err(of_block)?
+        };
+        for (i, map) in remaps.into_iter().enumerate() {
+            if let Some(head) = heads.get_mut(i) { head.remap = map; }
+        }
+        let mut writer = BlockWriter::new(meta, merged, shape.page_items).map_err(of_block)?;
+        for head in &heads {
+            if head.is_known { continue; }
+            for it in head.index.qualities() {
+                let Some(quality) = it.quality() else { return refused(CompactError::Invalid); };
+                writer.push_quality_id(head.remap_id(it.scope())?, quality).map_err(of_block)?;
+            }
+        }
         let mut merger = Merger {
-            heads, width, shape, start_ms, end_ms, builder: Some(BlockBuilder::new(meta, shape.page_items)), happenings: Some(Happenings::new()),
-            open: None, waits: None, heap: Vec::new(), chunks: 0, event_head: 0, is_done: false,
+            heads, width, shape, start_ms, end_ms, writer: Some(writer), happenings: Some(Happenings::new()),
+            tallies: Vec::new(), tally_at: 0, open: None, waits: None, heap: Vec::new(), chunks: 0, event_head: 0, is_done: false,
         };
         merger.init_heap()?;
         merger.run()?;
@@ -150,7 +194,7 @@ impl Merger {
             return Ok(first.header().is_some());
         };
         // Keep the original input order on ties. In particular, known gauges follow fresh inputs.
-        Ok(match compare(&first.index, a, &second.index, b)? {
+        Ok(match compare_heads(first, a, second, b)? {
             Ordering::Less => true,
             Ordering::Equal => one < two,
             Ordering::Greater => false,
@@ -195,17 +239,56 @@ impl Merger {
         Some((offset, len))
     }
 
+    /// Number of finished output pages waiting to be compressed and supplied back.
+    pub fn ready_count(&self) -> usize { self.writer.as_ref().map_or(0, |w| w.ready_count()) }
+
+    /// A finished raw output page ready for compression.
+    pub fn ready_page(&self, offset: usize) -> Option<&[u8]> { self.writer.as_ref()?.ready_page(offset) }
+
+    /// `(items, raw_len)` of a ready output page, for parallel worker sealing via `SealedPage::new`.
+    pub fn ready_meta(&self, offset: usize) -> Option<(u32, usize)> { self.writer.as_ref()?.ready_meta(offset) }
+
+    /// Whether the caller has streamed at least one compressed output page during this merge.
+    pub fn is_streaming(&self) -> bool { self.writer.as_ref().map_or(false, |w| w.is_streaming()) }
+
+    /// Whether any output will be written (`false` when all inputs were already covered).
+    pub fn has_output(&self) -> bool { self.writer.is_some() }
+
+    /// Accepts the compressed bytes for the oldest ready output page, freeing its raw page immediately.
+    pub fn supply_stored(&mut self, stored: Vec<u8>) -> Result<(), CompactError> {
+        let Some(writer) = self.writer.as_mut() else { return refused(CompactError::Invalid); };
+        writer.supply_stored(stored).map_err(of_block)
+    }
+
+    /// Accepts a pre-hashed `SealedPage` for the oldest ready output page.
+    pub fn supply_sealed(&mut self, sealed: SealedPage) -> Result<(), CompactError> {
+        let Some(writer) = self.writer.as_mut() else { return refused(CompactError::Invalid); };
+        writer.supply_sealed(sealed).map_err(of_block)
+    }
+
+    /// Flushes the final partial page into the ready queue once reading is complete.
+    pub fn flush_tail(&mut self) -> Result<(), CompactError> {
+        if !self.is_done { return refused(CompactError::Invalid); }
+        let Some(writer) = self.writer.as_mut() else { return Ok(()); };
+        writer.flush_tail().map_err(of_block)
+    }
+
     /// Takes the page that `wants` asked for, decompressed. After an error only another merger can go on.
     pub fn supply(&mut self, page: &[u8]) -> Result<(), CompactError> {
         let Some((at, number)) = self.waits.take() else { return refused(CompactError::Invalid); };
-        let Some(head) = self.heads.get_mut(at) else { return refused(CompactError::Invalid); };
+        let keep_fields = self.width == 1;
         match &mut self.happenings {
             Some(happenings) => {
+                let Some(head) = self.heads.get_mut(at) else { return refused(CompactError::Invalid); };
+                let Some(writer) = self.writer.as_ref() else { return refused(CompactError::Invalid); };
                 let events = head.index.events(number, page).map_err(of_block)?;
-                happenings.read(&head.index, &events, head.is_known)?;
+                happenings.read(&head.index, &head.remap, writer.strings(), &events, head.is_known, keep_fields)?;
                 head.event_page = number.saturating_add(1);
             }
-            None => head.supply(page)?,
+            None => {
+                let Some(head) = self.heads.get_mut(at) else { return refused(CompactError::Invalid); };
+                head.supply(page)?;
+            }
         }
         self.run()
     }
@@ -213,17 +296,21 @@ impl Merger {
     /// The merged block, whose pages are yet to be compressed. `None` if another block has all of it already, so that
     /// there is nothing to write.
     pub fn finish(self) -> Result<Option<Draft>, CompactError> {
-        let Merger { heads, builder, is_done, .. } = self;
+        let Merger { writer, is_done, .. } = self;
         if !is_done { return refused(CompactError::Invalid); }
-        let Some(mut builder) = builder else { return Ok(None); };
-        for head in &heads {
-            if head.is_known { continue; }
-            for it in head.index.qualities() {
-                let Some(quality) = it.quality() else { return refused(CompactError::Invalid); };
-                builder.push_quality(scope_or_root(&head.index, it.scope())?, quality).map_err(of_block)?;
-            }
-        }
-        Ok(Some(builder.build().map_err(of_block)?))
+        let Some(writer) = writer else { return Ok(None); };
+        Ok(Some(writer.into_draft().map_err(of_block)?))
+    }
+
+    /// Finalizes a streamed merge in place without copying the body or re-hashing pages.
+    /// Returns `Ok(None)` if nothing is kept or if the footer exceeds either budget.
+    pub fn finish_streamed(
+        self, max_footer_bytes: u64, max_reopened_heap_bytes: u64,
+    ) -> Result<Option<(Block, Index)>, CompactError> {
+        let Merger { writer, is_done, .. } = self;
+        if !is_done { return refused(CompactError::Invalid); }
+        let Some(writer) = writer else { return Ok(None); };
+        writer.finish_streamed(max_footer_bytes, max_reopened_heap_bytes).map_err(of_block)
     }
 
     /// Goes on until it needs a page or is done.
@@ -232,13 +319,22 @@ impl Merger {
             if let Some(waits) = self.next_events() { self.waits = Some(waits); return Ok(()); }
             self.close_events()?;
         }
-        // Each turn passes a chunk, and the last one ends.
-        for _ in 0..=self.chunks {
+        // Each turn passes a chunk or emits one tally, and the last one ends.
+        let bound = self.chunks.saturating_add(self.tallies.len());
+        for _ in 0..=bound {
             match self.next()? {
                 Next::End => {
                     self.close()?;
                     self.is_done = true;
                     return Ok(());
+                }
+                Next::Tally => {
+                    self.close()?;
+                    let at = self.tally_at;
+                    self.tally_at = at.saturating_add(1);
+                    let Some(slot) = self.tallies.get_mut(at) else { return refused(CompactError::Invalid); };
+                    let Some(Tally { scope, kind, labels, points }) = slot.take() else { return refused(CompactError::Invalid); };
+                    self.write_ids(scope, OverflowClass::Exact, kind, labels, SeriesKind::EventCount, points, Vec::new(), None)?;
                 }
                 Next::Pass(at) => {
                     if let Some(head) = self.heads.get_mut(at) { head.pass(); }
@@ -249,7 +345,12 @@ impl Merger {
                     let Some(head) = self.heads.get(at) else { return refused(CompactError::Invalid); };
                     let Some(header) = head.header() else { return refused(CompactError::Invalid); };
                     let kind = header.key.kind;
-                    self.open = Some(Open { head: at, header: head.at(), kind, points: Points::new(kind), ends: Vec::new(), latest: None });
+                    let gathering = if self.width == 1 {
+                        Gathering::Disjoint { chunks: Vec::new(), last_ts: None, total_samples: 0 }
+                    } else {
+                        Gathering::Merged(Points::new(kind))
+                    };
+                    self.open = Some(Open { head: at, header: head.at(), kind, gathering, ends: Vec::new(), latest: None });
                     if !self.take(at)? { return Ok(()); }
                 }
                 Next::Take(at) => if !self.take(at)? { return Ok(()); }
@@ -276,38 +377,53 @@ impl Merger {
         let Some(happenings) = self.happenings.take() else { return Ok(()); };
         let events = happenings.once()?;
         if self.width == 1 {
-            for event in events {
-                let Some(builder) = self.builder.as_mut() else { return refused(CompactError::Invalid); };
-                builder.push_event(event).map_err(of_block)?;
+            let ordered = sort_events(events)?;
+            let Some(writer) = self.writer.as_mut() else { return refused(CompactError::Invalid); };
+            for ev in ordered {
+                writer.push_event_ids(ev.key, ev.labels, ev.fields).map_err(of_block)?;
             }
+            writer.finish_events().map_err(of_block)?;
             return Ok(());
         }
-        for it in tally(events)? {
-            let (name, points) = it.parts()?;
-            self.write(&name, SeriesKind::EventCount, points, Vec::new(), None)?;
-        }
+        let Some(writer) = self.writer.as_mut() else { return refused(CompactError::Invalid); };
+        writer.finish_events().map_err(of_block)?;
+        self.tallies = tally(events)?;
+        self.tally_at = 0;
         Ok(())
     }
 
-    /// Finds the least series among the next chunks, the first head's if several have it.
+    /// Finds the least series among the next chunks and pending `EventCount` tallies, the first head's if several have it.
     fn next(&self) -> Result<Next, CompactError> {
-        let Some(&at) = self.heap.first() else { return Ok(Next::End); };
+        let tally_next = self.tallies.get(self.tally_at).and_then(|slot| slot.as_ref());
+        let Some(&at) = self.heap.first() else {
+            return Ok(if tally_next.is_some() { Next::Tally } else { Next::End });
+        };
         let Some(head) = self.heads.get(at) else { return refused(CompactError::Invalid); };
-        let Some(header) = head.header() else { return Ok(Next::End); };
+        let Some(header) = head.header() else {
+            return Ok(if tally_next.is_some() { Next::Tally } else { Next::End });
+        };
         let is_open = match &self.open {
             None => false,
             Some(open) => {
                 let Some(owner) = self.heads.get(open.head) else { return refused(CompactError::Invalid); };
                 let Some(first) = owner.index.headers().get(open.header) else { return refused(CompactError::Invalid); };
-                compare(&head.index, header, &owner.index, first)? == Ordering::Equal
+                compare_heads(head, header, owner, first)? == Ordering::Equal
             }
         };
         if head.is_known {
             // A repeat can only be told from a gauge's own time. Counts of other sources always add up.
             let can_repeat = header.key.kind.is_gauge() && header.key.first_ms < self.end_ms && self.start_ms <= header.last_ms;
-            return Ok(if is_open && can_repeat { Next::Take(at) } else { Next::Pass(at) });
+            if is_open && can_repeat { return Ok(Next::Take(at)); }
+            return Ok(Next::Pass(at));
         }
-        Ok(if is_open { Next::Take(at) } else { Next::Open(at) })
+        if is_open { return Ok(Next::Take(at)); }
+        if let Some(t) = tally_next {
+            let Some(writer) = self.writer.as_ref() else { return refused(CompactError::Invalid); };
+            if compare_tally(head, header, t.scope, t.kind, &t.labels, writer.strings())? == Ordering::Greater {
+                return Ok(Next::Tally);
+            }
+        }
+        Ok(Next::Open(at))
     }
 
     /// Takes the next chunk of a head into the open series. `false` if its page has to be read first.
@@ -322,34 +438,107 @@ impl Merger {
         };
         self.heap_down(0)?;
         let Some(open) = &mut self.open else { return refused(CompactError::Invalid); };
-        open.points.read(&chunk, is_known, written, rank)?;
-        if is_known { return Ok(true); }
-        open.ends.try_extend_from_copies(chunk.ends()).map_err(|_| CompactError::Allocation)?;
-        let latest = chunk.into_latest();
-        if is_newest(&open.latest, &latest) { open.latest = latest; }
+        if !is_known {
+            open.ends.try_extend_from_copies(chunk.ends()).map_err(|_| CompactError::Allocation)?;
+        }
+        let mut spilled: Option<Vec<Buffered>> = None;
+        if let Gathering::Disjoint { chunks, last_ts, total_samples } = &mut open.gathering {
+            let fits = !is_known && match chunk.timestamps().first() {
+                None => true,
+                Some(first) => last_ts.map_or(true, |prev| prev < *first),
+            };
+            if fits {
+                if let Some(last) = chunk.timestamps().last() { *last_ts = Some(*last); }
+                *total_samples = total_samples.checked_add(chunk.timestamps().len()).ok_or(CompactError::Limit)?;
+                chunks.try_push(Buffered { chunk, is_known, written, rank }).map_err(|_| CompactError::Allocation)?;
+                return Ok(true);
+            }
+            let mut taken = Vec::new();
+            std::mem::swap(chunks, &mut taken);
+            spilled = Some(taken);
+        }
+        if let Some(buffered) = spilled {
+            let mut points = Points::new(open.kind);
+            for item in buffered {
+                let Buffered { chunk: bchunk, is_known: bknown, written: bwritten, rank: brank } = item;
+                if !bknown {
+                    let latest = bchunk.latest();
+                    if is_newest_ref(&open.latest, latest) {
+                        // Extract latest while moving chunk into `read_owned`.
+                        let (k, ts, st, rs, vals, ends, lat) = bchunk.into_parts();
+                        open.latest = lat;
+                        let rebuilt = Chunk::new(k, ts, st, rs, vals, ends, None).map_err(of_block)?;
+                        points.read_owned(rebuilt, bknown, bwritten, brank)?;
+                        continue;
+                    }
+                }
+                points.read_owned(bchunk, bknown, bwritten, brank)?;
+            }
+            open.gathering = Gathering::Merged(points);
+        }
+        let Gathering::Merged(points) = &mut open.gathering else { return refused(CompactError::Invalid); };
+        if !is_known && is_newest_ref(&open.latest, chunk.latest()) {
+            let (k, ts, st, rs, vals, ends, lat) = chunk.into_parts();
+            open.latest = lat;
+            let rebuilt = Chunk::new(k, ts, st, rs, vals, ends, None).map_err(of_block)?;
+            points.read_owned(rebuilt, is_known, written, rank)?;
+        } else {
+            points.read_owned(chunk, is_known, written, rank)?;
+        }
         Ok(true)
     }
 
-    /// Writes the open series.
+    /// Writes the open series directly using output dictionary ids.
     fn close(&mut self) -> Result<(), CompactError> {
         let Some(open) = self.open.take() else { return Ok(()); };
-        let Open { head, header, kind, points, ends, latest } = open;
-        let name = {
+        let Open { head, header, kind, gathering, ends, mut latest } = open;
+        let (scope, class, metric, labels) = {
             let Some(head) = self.heads.get(head) else { return refused(CompactError::Invalid); };
             let Some(header) = head.index.headers().get(header) else { return refused(CompactError::Invalid); };
-            let (index, key) = (&head.index, &header.key);
-            Name { scope: scope_or_root(index, key.scope)?, class: key.class, metric: copy_text(text(index, key.metric)?)?, labels: labels(index, &key.labels)? }
+            let key = &header.key;
+            (head.remap_id(key.scope)?, key.class, head.remap_id(key.metric)?, head.remap_labels(&key.labels)?)
         };
-        self.write(&name, kind, points, ends, latest)
+        match gathering {
+            Gathering::Disjoint { chunks, last_ts: _, total_samples } => {
+                let mut owned = Vec::new();
+                owned.try_reserve_exact(chunks.len()).map_err(|_| CompactError::Allocation)?;
+                for Buffered { chunk, .. } in chunks {
+                    if is_newest_ref(&latest, chunk.latest()) {
+                        let (k, ts, st, rs, vals, cends, lat) = chunk.into_parts();
+                        latest = lat;
+                        let rebuilt = Chunk::new(k, ts, st, rs, vals, cends, None).map_err(of_block)?;
+                        owned.try_push(rebuilt).map_err(|_| CompactError::Allocation)?;
+                    } else {
+                        owned.try_push(chunk).map_err(|_| CompactError::Allocation)?;
+                    }
+                }
+                let out_chunks = concat_disjoint(kind, owned, total_samples, self.shape.chunk_samples as usize, ends, latest)?;
+                let count = out_chunks.len();
+                let mut at = 0usize;
+                for chunk in out_chunks {
+                    let Some((first_ms, _)) = chunk.span() else { return refused(CompactError::Invalid); };
+                    let chunk_labels = if at.saturating_add(1) == count { copy_labels(&labels)? } else { copy_labels(&labels)? };
+                    let key = ChunkKey { scope, class, metric, labels: chunk_labels, kind, first_ms };
+                    let Some(writer) = self.writer.as_mut() else { return refused(CompactError::Invalid); };
+                    writer.push_chunk_ids(key, chunk).map_err(of_block)?;
+                    at = at.saturating_add(1);
+                }
+                Ok(())
+            }
+            Gathering::Merged(points) => self.write_ids(scope, class, metric, labels, kind, points, ends, latest),
+        }
     }
 
     /// Settles the points of a series, and cuts them into chunks that don't overlap.
-    fn write(&mut self, name: &Name, kind: SeriesKind, points: Points, mut ends: Vec<u64>, latest: Option<Latest>) -> Result<(), CompactError> {
+    fn write_ids(
+        &mut self, scope: u32, class: OverflowClass, metric: u32, labels: Vec<LabelId>,
+        kind: SeriesKind, points: Points, mut ends: Vec<u64>, latest: Option<Latest>,
+    ) -> Result<(), CompactError> {
         sort(&mut ends)?;
         let (points, is_exact) = points.settle(self.width)?;
         if !is_exact {
-            let Some(builder) = self.builder.as_mut() else { return refused(CompactError::Invalid); };
-            builder.push_quality(copy_scope(&name.scope)?, DataQuality::CARDINALITY_SHED).map_err(of_block)?;
+            let Some(writer) = self.writer.as_mut() else { return refused(CompactError::Invalid); };
+            writer.push_quality_id(scope, DataQuality::CARDINALITY_SHED).map_err(of_block)?;
         }
         if points.len() == 0 && ends.is_empty() && latest.is_none() { return Ok(()); }
         let kind = if self.width == 1 { kind } else { rolled(kind) };
@@ -361,17 +550,18 @@ impl Merger {
                 let before = match next.0.timestamps.first() { Some(first) => ends.partition_point(|end| *end < *first), None => ends.len() };
                 let Some((some, more)) = ends.split_at_checked(before) else { return refused(CompactError::Invalid); };
                 ends = more;
-                self.push(name, kind, columns, values, some, None)?;
+                self.push(scope, class, metric, copy_labels(&labels)?, kind, columns, values, some, None)?;
             }
             written = Some(next);
         }
         let Some((columns, values)) = written else { return refused(CompactError::Invalid); };
         if columns.timestamps.is_empty() && ends.is_empty() { return Ok(()); }
-        self.push(name, kind, columns, values, ends, latest)
+        self.push(scope, class, metric, labels, kind, columns, values, ends, latest)
     }
 
     fn push(
-        &mut self, name: &Name, kind: SeriesKind, columns: Columns, values: metrics_block::Values, ends: &[u64], latest: Option<Latest>,
+        &mut self, scope: u32, class: OverflowClass, metric: u32, labels: Vec<LabelId>,
+        kind: SeriesKind, columns: Columns, values: metrics_block::Values, ends: &[u64], latest: Option<Latest>,
     ) -> Result<(), CompactError> {
         let Columns { timestamps, starts, resets, has_resets } = columns;
         let starts = if kind.is_gauge() { Vec::new() } else { starts };
@@ -381,8 +571,10 @@ impl Merger {
             if some.last() != Some(end) { some.try_push(*end).map_err(|_| CompactError::Allocation)?; }
         }
         let chunk = Chunk::new(kind, timestamps, starts, resets, values, some, latest).map_err(of_block)?;
-        let Some(builder) = self.builder.as_mut() else { return refused(CompactError::Invalid); };
-        builder.push_series(name.of(chunk)?).map_err(of_block)
+        let Some((first_ms, _)) = chunk.span() else { return refused(CompactError::Invalid); };
+        let key = ChunkKey { scope, class, metric, labels, kind, first_ms };
+        let Some(writer) = self.writer.as_mut() else { return refused(CompactError::Invalid); };
+        writer.push_chunk_ids(key, chunk).map_err(of_block)
     }
 }
 
@@ -419,7 +611,7 @@ fn rolled(kind: SeriesKind) -> SeriesKind {
 }
 
 /// Whether the next total takes the place of the last: it was sampled later, then started later, then is as great.
-fn is_newest(last: &Option<Latest>, next: &Option<Latest>) -> bool {
+fn is_newest_ref(last: &Option<Latest>, next: Option<&Latest>) -> bool {
     match (last, next) {
         (_, None) => false,
         (None, Some(_)) => true,

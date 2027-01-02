@@ -1,0 +1,445 @@
+//! Streaming pre-sorted block writer with upfront dictionary merging.
+//!
+//! Accepts already-canonical events (first) and chunks (second) addressed by ids in a pre-merged
+//! sorted dictionary, yielding each finished raw page immediately for compression without buffering
+//! the whole block in memory.
+
+use core::cmp::Ordering;
+use metrics_core::DataQuality;
+use crate::block::{Block, MAGIC, root};
+use crate::build::{Draft, Mark, extend_runs, merged_marks, new_draft};
+use crate::chunk::Chunk;
+use crate::dictionary::copy_text;
+use crate::error::BlockError;
+use crate::event::{EventKey, Events, Field};
+use crate::index::{Index, Meta, apart, cached_granules, is_scope, is_scope_or_root, make_granule_starts, make_page_offsets, make_uncertain};
+use crate::model::{BlockHash, ChunkKey, Codec, EventSpan, Header, LabelId, MAX_PAGE_BYTES, OverflowClass, Page, Posting, Resolution};
+use crate::order::sort;
+use crate::page::{encode_chunks, encode_events};
+use crate::wire::{Reader, Wire, ascending, put_word, refused};
+
+ghost { from Rattle.metrics_block.specs.Block use holds };
+
+/// A compressed page paired with its proven footer descriptor.
+///
+/// The private fields and invariant ensure no caller can supply a mismatched page hash, allowing
+/// worker threads to compress and hash pages in parallel before deterministic ordered sealing.
+#[derive(Drop)]
+pub struct SealedPage {
+    pub(crate) page: Page,
+    pub(crate) stored: Vec<u8>,
+    ghost valid: { holds page stored ≡ true },
+}
+
+impl SealedPage {
+    pub fn new(items: u32, raw_len: usize, stored: Vec<u8>) -> Result<SealedPage, BlockError> {
+        let page = Page::of(items, raw_len, &stored)?;
+        Ok(SealedPage { page, stored })
+    }
+
+    pub fn page(&self) -> Page { self.page }
+    pub fn stored(&self) -> &[u8] { &self.stored }
+}
+
+fn dict_less(inputs: &[&[String]], pos: &[usize], left: usize, right: usize) -> bool {
+    let Some(a) = inputs.get(left).and_then(|d| pos.get(left).and_then(|p| d.get(*p))) else { return false; };
+    let Some(b) = inputs.get(right).and_then(|d| pos.get(right).and_then(|p| d.get(*p))) else { return true; };
+    match a.as_str().cmp(b.as_str()) {
+        Ordering::Less => true,
+        Ordering::Equal => left < right,
+        Ordering::Greater => false,
+    }
+}
+
+fn dict_heap_down(heap: &mut Vec<usize>, inputs: &[&[String]], pos: &[usize], mut at: usize) {
+    for _ in 0..heap.len() {
+        let left = at.saturating_mul(2).saturating_add(1);
+        if left >= heap.len() { break; }
+        let right = left.saturating_add(1);
+        let child = if right < heap.len() && dict_less(inputs, pos, heap[right], heap[left]) { right } else { left };
+        if !dict_less(inputs, pos, heap[child], heap[at]) { break; }
+        heap.swap(at, child);
+        at = child;
+    }
+}
+
+/// Merges already-sorted dictionaries in `O(D log K)` time, returning the unified strictly ascending
+/// dictionary and a strictly monotonic id map for each input.
+pub fn merge_dictionaries(inputs: &[&[String]]) -> Result<(Vec<String>, Vec<Vec<u32>>), BlockError> {
+    let mut total = 0usize;
+    let mut remaps = Vec::new();
+    remaps.try_reserve_exact(inputs.len()).map_err(|_| BlockError::Allocation)?;
+    let mut pos = Vec::new();
+    pos.try_reserve_exact(inputs.len()).map_err(|_| BlockError::Allocation)?;
+    let mut heap = Vec::new();
+    heap.try_reserve_exact(inputs.len()).map_err(|_| BlockError::Allocation)?;
+    let mut max_single = 0usize;
+    for (i, dict) in inputs.iter().enumerate() {
+        if !ascending(*dict) { return refused(BlockError::NonCanonical); }
+        total = total.checked_add(dict.len()).ok_or(BlockError::Limit)?;
+        if dict.len() > max_single { max_single = dict.len(); }
+        let mut map = Vec::new();
+        map.try_reserve_exact(dict.len()).map_err(|_| BlockError::Allocation)?;
+        remaps.try_push(map).map_err(|_| BlockError::Allocation)?;
+        pos.try_push(0usize).map_err(|_| BlockError::Allocation)?;
+        if !dict.is_empty() { heap.try_push(i).map_err(|_| BlockError::Allocation)?; }
+    }
+    for parent in (0..heap.len() / 2).rev() { dict_heap_down(&mut heap, inputs, &pos, parent); }
+    let mut merged: Vec<String> = Vec::new();
+    merged.try_reserve(max_single).map_err(|_| BlockError::Allocation)?;
+    for _ in 0..total {
+        let Some(&i) = heap.first() else { break; };
+        let Some(&at) = pos.get(i) else { return refused(BlockError::Invalid); };
+        let Some(text) = inputs.get(i).and_then(|d| d.get(at)) else { return refused(BlockError::Invalid); };
+        let same = match merged.last() { Some(last) => last.as_str() == text.as_str(), None => false };
+        if !same {
+            if merged.len() as u64 >= 0xffff_ffff { return refused(BlockError::Limit); }
+            merged.try_push(copy_text(text.as_str())?).map_err(|_| BlockError::Allocation)?;
+        }
+        let Ok(id) = u32::try_from(merged.len().saturating_sub(1)) else { return refused(BlockError::Limit); };
+        if let Some(map) = remaps.get_mut(i) { map.try_push(id).map_err(|_| BlockError::Allocation)?; }
+        let next = at.saturating_add(1);
+        if let Some(slot) = pos.get_mut(i) { *slot = next; }
+        let has_more = inputs.get(i).map_or(false, |d| next < d.len());
+        if has_more {
+            dict_heap_down(&mut heap, inputs, &pos, 0);
+        } else if let Some(last) = heap.pop() {
+            if !heap.is_empty() {
+                if let Some(root_slot) = heap.get_mut(0) { *root_slot = last; }
+                dict_heap_down(&mut heap, inputs, &pos, 0);
+            }
+        }
+    }
+    Ok((merged, remaps))
+}
+
+#[derive(Drop)]
+struct ReadyPage {
+    items: u32,
+    raw: Vec<u8>,
+}
+
+/// Streams a block from pre-sorted dictionary-addressed events and chunks.
+#[derive(Drop)]
+pub struct BlockWriter {
+    meta: Meta,
+    page_items: u32,
+    strings: Vec<String>,
+    marks: Vec<Mark>,
+    headers: Vec<Header>,
+    having: Vec<(LabelId, u32)>,
+    spans: Vec<EventSpan>,
+    stored_pages: Vec<Page>,
+    body: Vec<u8>,
+    ready: Vec<ReadyPage>,
+    ready_head: usize,
+    streamed: bool,
+    events: Events,
+    event_bytes: u64,
+    last_event: Option<EventKey>,
+    events_closed: bool,
+    granule_start: usize,
+    granule_chunks: Vec<Chunk>,
+    granule_samples: u64,
+    granule_bytes: u64,
+    last_valid_scope: Option<u32>,
+}
+
+fn valid_labels(strings: usize, labels: &[LabelId]) -> bool {
+    let mut next = 0usize;
+    for label in labels {
+        if next > label.key as usize || (label.key as usize) >= strings || (label.value as usize) >= strings { return false; }
+        next = label.key as usize + 1;
+    }
+    true
+}
+
+fn valid_fields(strings: usize, fields: &[Field]) -> bool {
+    let mut next = 0usize;
+    for field in fields {
+        if next > field.key as usize || (field.key as usize) >= strings { return false; }
+        next = field.key as usize + 1;
+    }
+    true
+}
+
+fn event_most_bytes(labels: &[LabelId], fields: &[Field]) -> u64 {
+    let mut most = 100 + 11 * (labels.len() as u64).min(0xffff_ffff);
+    for field in fields { most = most.saturating_add(10).saturating_add(field.value.len() as u64); }
+    most
+}
+
+fn postings_from(having: &mut Vec<(LabelId, u32)>) -> Result<Vec<Posting>, BlockError> {
+    sort(having)?;
+    let mut postings: Vec<Posting> = Vec::new();
+    for (label, chunk) in having.iter() {
+        if let Some(last) = postings.last_mut() {
+            if last.label == *label { extend_runs(&mut last.runs, *chunk)?; continue; }
+        }
+        let mut runs = Vec::new();
+        extend_runs(&mut runs, *chunk)?;
+        postings.try_push(Posting { label: *label, runs }).map_err(|_| BlockError::Allocation)?;
+    }
+    Ok(postings)
+}
+
+impl BlockWriter {
+    pub fn new(mut meta: Meta, strings: Vec<String>, page_items: u32) -> Result<BlockWriter, BlockError> {
+        if page_items == 0 { return refused(BlockError::Invalid); }
+        if meta.resolution == Resolution::Raw && meta.written.is_none() { return refused(BlockError::Invalid); }
+        if meta.range.end_ms().is_none() { return refused(BlockError::Invalid); }
+        if !ascending(&strings) { return refused(BlockError::NonCanonical); }
+        sort(&mut meta.import_batch_hashes)?;
+        sort(&mut meta.replaces)?;
+        let mut body = Vec::new();
+        put_word(&mut body, MAGIC)?;
+        Ok(BlockWriter {
+            meta, page_items, strings, marks: Vec::new(), headers: Vec::new(), having: Vec::new(),
+            spans: Vec::new(), stored_pages: Vec::new(), body, ready: Vec::new(), ready_head: 0,
+            streamed: false, events: Events::empty(), event_bytes: 0, last_event: None,
+            events_closed: false, granule_start: 0, granule_chunks: Vec::new(), granule_samples: 0,
+            granule_bytes: 0, last_valid_scope: None,
+        })
+    }
+
+    pub fn strings(&self) -> &[String] { &self.strings }
+
+    pub fn push_quality_id(&mut self, scope: u32, quality: DataQuality) -> Result<(), BlockError> {
+        if !is_scope_or_root(&self.strings, scope) { return refused(BlockError::Invalid); }
+        self.marks.try_push(Mark { scope, bits: quality.bits() }).map_err(|_| BlockError::Allocation)
+    }
+
+    fn check_scope(&mut self, scope: u32) -> Result<(), BlockError> {
+        if self.last_valid_scope == Some(scope) { return Ok(()); }
+        if !is_scope(&self.strings, scope) { return refused(BlockError::Invalid); }
+        self.last_valid_scope = Some(scope);
+        Ok(())
+    }
+
+    /// Streams one canonical event (strictly ascending by `EventKey`). All events must precede chunks.
+    pub fn push_event_ids(&mut self, key: EventKey, labels: Vec<LabelId>, fields: Vec<Field>) -> Result<(), BlockError> {
+        if self.events_closed { return refused(BlockError::NonCanonical); }
+        if self.last_event >= Some(key) { return refused(BlockError::NonCanonical); }
+        if key.run == 0 || (key.kind as usize) >= self.strings.len() { return refused(BlockError::Invalid); }
+        if key.ts_ms < self.meta.start_ms() || key.ts_ms >= self.meta.end_ms() { return refused(BlockError::Invalid); }
+        self.check_scope(key.scope)?;
+        if !valid_labels(self.strings.len(), &labels) || !valid_fields(self.strings.len(), &fields) {
+            return refused(BlockError::Invalid);
+        }
+        let more = event_most_bytes(&labels, &fields);
+        if self.events.len() != 0 && (self.events.len() as u64 >= self.page_items as u64 || self.event_bytes.saturating_add(more) > MAX_PAGE_BYTES as u64) {
+            self.flush_event_page()?;
+        }
+        // Reserve every column before pushing so an OOM leaves `events` even.
+        self.events.scopes.try_reserve(1).map_err(|_| BlockError::Allocation)?;
+        self.events.kinds.try_reserve(1).map_err(|_| BlockError::Allocation)?;
+        self.events.timestamps.try_reserve(1).map_err(|_| BlockError::Allocation)?;
+        self.events.emitters.try_reserve(1).map_err(|_| BlockError::Allocation)?;
+        self.events.runs.try_reserve(1).map_err(|_| BlockError::Allocation)?;
+        self.events.seqs.try_reserve(1).map_err(|_| BlockError::Allocation)?;
+        self.events.labels.try_reserve(1).map_err(|_| BlockError::Allocation)?;
+        self.events.fields.try_reserve(1).map_err(|_| BlockError::Allocation)?;
+        self.events.scopes.try_push(key.scope).map_err(|_| BlockError::Allocation)?;
+        self.events.kinds.try_push(key.kind).map_err(|_| BlockError::Allocation)?;
+        self.events.timestamps.try_push(key.ts_ms).map_err(|_| BlockError::Allocation)?;
+        self.events.emitters.try_push(key.emitter).map_err(|_| BlockError::Allocation)?;
+        self.events.runs.try_push(key.run).map_err(|_| BlockError::Allocation)?;
+        self.events.seqs.try_push(key.seq).map_err(|_| BlockError::Allocation)?;
+        self.events.labels.try_push(labels).map_err(|_| BlockError::Allocation)?;
+        self.events.fields.try_push(fields).map_err(|_| BlockError::Allocation)?;
+        self.event_bytes = self.event_bytes.saturating_add(more);
+        self.last_event = Some(key);
+        Ok(())
+    }
+
+    fn flush_event_page(&mut self) -> Result<(), BlockError> {
+        if self.events.len() == 0 { return Ok(()); }
+        let (Some(first), Some(last)) = (self.events.scopes.first(), self.events.scopes.last()) else { return refused(BlockError::Invalid); };
+        let mut start_ms = u64::MAX;
+        let mut end_ms = 0u64;
+        for ts_ms in &self.events.timestamps {
+            start_ms = start_ms.min(*ts_ms);
+            end_ms = end_ms.max(ts_ms.saturating_add(1));
+        }
+        let span = EventSpan { first_scope: *first, last_scope: *last, start_ms, end_ms };
+        let raw = encode_events(self.strings.len(), &span, &self.events)?;
+        let Ok(items) = u32::try_from(self.events.len()) else { return refused(BlockError::Limit); };
+        if items == 0 || raw.len() as u64 > MAX_PAGE_BYTES as u64 { return refused(BlockError::Limit); }
+        self.spans.try_reserve(1).map_err(|_| BlockError::Allocation)?;
+        self.ready.try_reserve(1).map_err(|_| BlockError::Allocation)?;
+        self.spans.try_push(span).map_err(|_| BlockError::Allocation)?;
+        self.ready.try_push(ReadyPage { items, raw }).map_err(|_| BlockError::Allocation)?;
+        self.events = Events::empty();
+        self.event_bytes = 0;
+        Ok(())
+    }
+
+    pub fn finish_events(&mut self) -> Result<(), BlockError> {
+        if self.events_closed { return Ok(()); }
+        self.flush_event_page()?;
+        self.events_closed = true;
+        Ok(())
+    }
+
+    /// Streams one canonical chunk (strictly ascending by `ChunkKey`, disjoint timestamps per series).
+    pub fn push_chunk_ids(&mut self, key: ChunkKey, chunk: Chunk) -> Result<(), BlockError> {
+        if !self.events_closed { self.finish_events()?; }
+        let Some((first_ms, last_ms)) = chunk.span() else { return refused(BlockError::Invalid); };
+        if key.first_ms != first_ms || key.kind != chunk.kind { return refused(BlockError::Invalid); }
+        if first_ms < self.meta.start_ms() || last_ms >= self.meta.end_ms() { return refused(BlockError::Invalid); }
+        if (key.metric as usize) >= self.strings.len() || !valid_labels(self.strings.len(), &key.labels) {
+            return refused(BlockError::Invalid);
+        }
+        if key.class != OverflowClass::Exact {
+            if !is_scope_or_root(&self.strings, key.scope) { return refused(BlockError::Invalid); }
+        } else {
+            self.check_scope(key.scope)?;
+        }
+        let Ok(samples) = u32::try_from(chunk.timestamps.len()) else { return refused(BlockError::Limit); };
+        let Ok(chunk_idx) = u32::try_from(self.headers.len()) else { return refused(BlockError::Limit); };
+        let header = Header { key, last_ms, samples };
+        if let Some(prev) = self.headers.last() {
+            if prev.key.cmp(&header.key) != Ordering::Less || !apart(prev, &header) {
+                return refused(BlockError::NonCanonical);
+            }
+        }
+        let more_bytes = chunk.most_bytes();
+        if !self.granule_chunks.is_empty() && self.granule_bytes.saturating_add(more_bytes) > MAX_PAGE_BYTES as u64 {
+            self.flush_granule()?;
+        }
+        self.headers.try_reserve(1).map_err(|_| BlockError::Allocation)?;
+        self.having.try_reserve(header.key.labels.len()).map_err(|_| BlockError::Allocation)?;
+        self.granule_chunks.try_reserve(1).map_err(|_| BlockError::Allocation)?;
+        for label in &header.key.labels {
+            self.having.try_push((*label, chunk_idx)).map_err(|_| BlockError::Allocation)?;
+        }
+        self.headers.try_push(header).map_err(|_| BlockError::Allocation)?;
+        self.granule_chunks.try_push(chunk).map_err(|_| BlockError::Allocation)?;
+        self.granule_bytes = self.granule_bytes.saturating_add(more_bytes);
+        self.granule_samples = self.granule_samples.saturating_add(samples as u64);
+        if self.granule_samples >= self.page_items as u64 {
+            self.flush_granule()?;
+        }
+        Ok(())
+    }
+
+    fn flush_granule(&mut self) -> Result<(), BlockError> {
+        if self.granule_chunks.is_empty() { return Ok(()); }
+        let Some(headers) = self.headers.get(self.granule_start..) else { return refused(BlockError::Invalid); };
+        let raw = encode_chunks(headers, &self.granule_chunks)?;
+        let Ok(items) = u32::try_from(self.granule_chunks.len()) else { return refused(BlockError::Limit); };
+        if items == 0 || raw.len() as u64 > MAX_PAGE_BYTES as u64 { return refused(BlockError::Limit); }
+        self.ready.try_push(ReadyPage { items, raw }).map_err(|_| BlockError::Allocation)?;
+        self.granule_chunks.clear();
+        self.granule_start = self.headers.len();
+        self.granule_samples = 0;
+        self.granule_bytes = 0;
+        Ok(())
+    }
+
+    /// Flushes any remaining open event page or granule into the ready queue.
+    pub fn flush_tail(&mut self) -> Result<(), BlockError> {
+        self.finish_events()?;
+        self.flush_granule()
+    }
+
+    pub fn ready_count(&self) -> usize { self.ready.len().saturating_sub(self.ready_head) }
+
+    pub fn ready_page(&self, offset: usize) -> Option<&[u8]> {
+        Some(self.ready.get(self.ready_head.checked_add(offset)?)?.raw.as_slice())
+    }
+
+    pub fn ready_meta(&self, offset: usize) -> Option<(u32, usize)> {
+        let page = self.ready.get(self.ready_head.checked_add(offset)?)?;
+        Some((page.items, page.raw.len()))
+    }
+
+    pub fn is_streaming(&self) -> bool { self.streamed }
+
+    /// Compresses/hashes one ready page on the caller's thread and appends it directly to the block body.
+    pub fn supply_stored(&mut self, stored: Vec<u8>) -> Result<(), BlockError> {
+        let Some((items, raw_len)) = self.ready_meta(0) else { return refused(BlockError::Invalid); };
+        let sealed = SealedPage::new(items, raw_len, stored)?;
+        self.supply_sealed(sealed)
+    }
+
+    /// Appends an already-hashed `SealedPage` (produced in parallel on worker threads) in order.
+    pub fn supply_sealed(&mut self, sealed: SealedPage) -> Result<(), BlockError> {
+        if self.meta.codec == Codec::Raw { return refused(BlockError::Unsupported); }
+        let Some((items, raw_len)) = self.ready_meta(0) else { return refused(BlockError::Invalid); };
+        let SealedPage { page, stored } = sealed;
+        if stored.is_empty() || page.items != items || page.raw_len as usize != raw_len {
+            return refused(BlockError::Invalid);
+        }
+        if self.stored_pages.len() as u64 >= 0xffff_ffff { return refused(BlockError::Limit); }
+        self.body.try_reserve(stored.len()).map_err(|_| BlockError::Allocation)?;
+        self.stored_pages.try_reserve(1).map_err(|_| BlockError::Allocation)?;
+        self.body.try_extend_from_copies(&stored).map_err(|_| BlockError::Allocation)?;
+        self.stored_pages.try_push(page).map_err(|_| BlockError::Allocation)?;
+        if let Some(slot) = self.ready.get_mut(self.ready_head) { slot.raw = Vec::new(); }
+        self.ready_head = self.ready_head.saturating_add(1);
+        self.streamed = true;
+        if self.ready_head >= self.ready.len() {
+            self.ready.clear();
+            self.ready_head = 0;
+        }
+        Ok(())
+    }
+
+    /// Builds a `Draft` when no pages were consumed via streaming `supply_stored`.
+    pub fn into_draft(mut self) -> Result<Draft, BlockError> {
+        if self.streamed { return refused(BlockError::Invalid); }
+        self.flush_tail()?;
+        let BlockWriter { meta, strings, mut marks, headers, mut having, spans, ready, .. } = self;
+        let qualities = merged_marks(&mut marks)?;
+        let postings = postings_from(&mut having)?;
+        let mut described = Vec::new();
+        described.try_reserve_exact(ready.len()).map_err(|_| BlockError::Allocation)?;
+        let mut raw_pages = Vec::new();
+        raw_pages.try_reserve_exact(ready.len()).map_err(|_| BlockError::Allocation)?;
+        for ReadyPage { items, raw } in ready {
+            let page = if meta.codec == Codec::Raw {
+                Page::of(items, raw.len(), &raw)?
+            } else {
+                if items == 0 || raw.len() as u64 > MAX_PAGE_BYTES as u64 { return refused(BlockError::Limit); }
+                Page { items, stored_len: raw.len() as u32, raw_len: raw.len() as u32, hash: BlockHash { high: 0, low: 0 } }
+            };
+            described.try_push(page).map_err(|_| BlockError::Allocation)?;
+            raw_pages.try_push(raw).map_err(|_| BlockError::Allocation)?;
+        }
+        let page_offsets = make_page_offsets(&described)?;
+        let granule_starts = make_granule_starts(cached_granules(spans.len(), &described))?;
+        let uncertain = make_uncertain(&headers)?;
+        let index = Index { uncertain, meta, strings, qualities, headers, postings, spans, pages: described, page_offsets, granule_starts };
+        if !index.is_valid() { return refused(BlockError::Invalid); }
+        new_draft(index, raw_pages)
+    }
+
+    /// Finalizes a streamed block in place without re-hashing pages or copying the body.
+    /// Returns `Ok(None)` if the footer or reopened directory exceeds the caller's budgets.
+    pub fn finish_streamed(mut self, max_footer_bytes: u64, max_reopened_heap_bytes: u64) -> Result<Option<(Block, Index)>, BlockError> {
+        self.flush_tail()?;
+        if self.ready_count() != 0 { return refused(BlockError::Invalid); }
+        let BlockWriter { meta, strings, mut marks, headers, mut having, spans, stored_pages, mut body, .. } = self;
+        if meta.codec == Codec::Raw && !stored_pages.is_empty() { return refused(BlockError::Unsupported); }
+        let qualities = merged_marks(&mut marks)?;
+        let postings = postings_from(&mut having)?;
+        let page_offsets = make_page_offsets(&stored_pages)?;
+        let granule_starts = make_granule_starts(cached_granules(spans.len(), &stored_pages))?;
+        let uncertain = make_uncertain(&headers)?;
+        let index = Index { uncertain, meta, strings, qualities, headers, postings, spans, pages: stored_pages, page_offsets, granule_starts };
+        if !index.is_valid() { return refused(BlockError::Invalid); }
+        let start = body.len();
+        index.put(&mut body)?;
+        let Some((_, footer)) = body.split_at_checked(start) else { return refused(BlockError::Invalid); };
+        if footer.len() as u64 > max_footer_bytes || footer.len() as u64 > 0xffff_ffff { return Ok(None); }
+        let reopened = Index::get(&mut Reader::new(footer))?;
+        if reopened.decoded_heap_bytes() > max_reopened_heap_bytes { return Ok(None); }
+        let footer_len = footer.len() as u32;
+        let hash = root(footer, footer_len)?;
+        put_word(&mut body, footer_len)?;
+        hash.put(&mut body)?;
+        put_word(&mut body, MAGIC)?;
+        Ok(Some((Block { bytes: body, hash }, index)))
+    }
+}

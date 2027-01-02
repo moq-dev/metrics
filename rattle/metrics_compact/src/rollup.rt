@@ -91,6 +91,9 @@ impl<T: Copy + Drop> Level<T> {
         Level { ts_ms, value, written, rank, known, counted: known }
     }
 
+    pub(crate) fn is_known(&self) -> bool { self.known }
+    pub(crate) fn is_counted(&self) -> bool { self.counted }
+
     pub(crate) fn absorb(&mut self, later: Level<T>) {
         self.counted = self.counted || later.counted;
         if (self.written, self.rank) <= (later.written, later.rank) {
@@ -190,7 +193,7 @@ pub(crate) struct Point<S: Sample> {
 
 impl<S: Sample> Point<S> {
     /// Adds a later point to this one, which keeps its time.
-    fn absorb(&mut self, later: Point<S>) -> Result<bool, CompactError>
+    pub(crate) fn absorb(&mut self, later: Point<S>) -> Result<bool, CompactError>
         ensures {
             result ≡ Ok true → (S-Sample.mass self.new.sample ≡ S-Sample.mass self.old.sample + S-Sample.mass later.sample)
             × (self.new.resets ≡ self.old.resets + later.resets)
@@ -222,6 +225,8 @@ pub(crate) fn fuse<S: Sample>(points: Vec<Point<S>>, width: u64) -> Result<(Vec<
     ensures rises { (out : _) (exact : _) → result ≡ Ok (out, exact) → specs.rises None out ≡ true }
 {
     let mut out: Vec<Point<S>> = Vec::new();
+    let reserve = if width == 1 { points.len() } else { points.len().min(16) };
+    out.try_reserve(reserve).map_err(|_| CompactError::Allocation)?;
     let mut open: Option<Point<S>> = None;
     let mut exact = true;
     for mut point in points {

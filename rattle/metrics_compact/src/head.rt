@@ -1,14 +1,14 @@
 //! How far a merge has read one block. Its footer says whose chunk comes next, so that no page is read too soon.
 
 use core::cmp::Ordering;
-use metrics_block::{Chunk, Header, Index, Label, LabelId};
-use metrics_core::Scope;
-use crate::catalog::copy_text;
-use crate::error::{CompactError, of_block, of_core, refused};
+use metrics_block::{Chunk, Header, Index, LabelId, OverflowClass, SeriesKind};
+use crate::error::{CompactError, of_block, refused};
 
 #[derive(Drop)]
 pub(crate) struct Head {
     pub(crate) index: Index,
+    /// Map from this block's dictionary ids to the merged output dictionary. Empty for `is_known` heads.
+    pub(crate) remap: Vec<u32>,
     /// The place of the block in `Job::blocks`.
     pub(crate) input: usize,
     pub(crate) rank: usize,
@@ -28,7 +28,22 @@ pub(crate) struct Head {
 impl Head {
     pub(crate) fn new(index: Index, input: usize, is_known: bool, rank: usize) -> Head {
         let page = index.event_spans().len();
-        Head { index, input, is_known, rank, event_page: 0, at: 0, page, first: 0, chunks: None }
+        Head { index, remap: Vec::new(), input, is_known, rank, event_page: 0, at: 0, page, first: 0, chunks: None }
+    }
+
+    pub(crate) fn remap_id(&self, id: u32) -> Result<u32, CompactError> {
+        self.remap.get(id as usize).copied().ok_or(CompactError::Invalid)
+    }
+
+    pub(crate) fn remap_labels(&self, ids: &[LabelId]) -> Result<Vec<LabelId>, CompactError> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(ids.len()).map_err(|_| CompactError::Allocation)?;
+        for id in ids {
+            let key = self.remap_id(id.key)?;
+            let value = self.remap_id(id.value)?;
+            out.try_push(LabelId { key, value, is_folded: id.is_folded }).map_err(|_| CompactError::Allocation)?;
+        }
+        Ok(out)
     }
 
     /// The place of the next chunk.
@@ -41,6 +56,7 @@ impl Head {
     pub(crate) fn supply(&mut self, page: &[u8]) -> Result<(), CompactError> {
         let read = self.index.chunks(self.page, page).map_err(of_block)?;
         let mut chunks = Vec::new();
+        chunks.try_reserve_exact(read.len()).map_err(|_| CompactError::Allocation)?;
         for chunk in read { chunks.try_push(Some(chunk)).map_err(|_| CompactError::Allocation)?; }
         self.chunks = Some(chunks);
         Ok(())
@@ -66,27 +82,68 @@ impl Head {
     }
 }
 
-/// A copy of a scope, which every event has.
-pub(crate) fn scope(index: &Index, id: u32) -> Result<Scope, CompactError> { Scope::parse(text(index, id)?).map_err(of_core) }
-
-/// A copy of a scope, or `None` for the root, whose text is empty.
-pub(crate) fn scope_or_root(index: &Index, id: u32) -> Result<Option<Scope>, CompactError> {
-    if text(index, id)?.is_empty() { return Ok(None); }
-    Ok(Some(scope(index, id)?))
-}
-
 /// The text of an id, which every footer that opened has.
 pub(crate) fn text(index: &Index, id: u32) -> Result<&str, CompactError> {
     match index.text(id) { Some(text) => Ok(text), None => refused(CompactError::Invalid) }
 }
 
-pub(crate) fn labels(index: &Index, ids: &[LabelId]) -> Result<Vec<Label>, CompactError> {
-    let mut out = Vec::new();
-    for id in ids {
-        let label = Label { key: copy_text(text(index, id.key)?)?, value: copy_text(text(index, id.value)?)?, is_folded: id.is_folded };
-        out.try_push(label).map_err(|_| CompactError::Allocation)?;
+fn merged_text(merged: &[String], id: u32) -> Result<&str, CompactError> {
+    match merged.get(id as usize) { Some(text) => Ok(text.as_str()), None => refused(CompactError::Invalid) }
+}
+
+/// Fast id-based comparison when both heads are non-known (mapped into the unified sorted dictionary),
+/// falling back to text comparison when either head is a known overlap block.
+pub(crate) fn compare_heads(a: &Head, one: &Header, b: &Head, two: &Header) -> Result<Ordering, CompactError> {
+    if a.is_known || b.is_known { return compare(&a.index, one, &b.index, two); }
+    let (one, two) = (&one.key, &two.key);
+    match a.remap_id(one.scope)?.cmp(&b.remap_id(two.scope)?) { Ordering::Equal => {} other => { return Ok(other); } }
+    match one.class.cmp(&two.class) { Ordering::Equal => {} other => { return Ok(other); } }
+    match a.remap_id(one.metric)?.cmp(&b.remap_id(two.metric)?) { Ordering::Equal => {} other => { return Ok(other); } }
+    let mut at = 0usize;
+    for label in &one.labels {
+        let Some(other) = two.labels.get(at) else { return Ok(Ordering::Greater); };
+        match a.remap_id(label.key)?.cmp(&b.remap_id(other.key)?) { Ordering::Equal => {} other => { return Ok(other); } }
+        match a.remap_id(label.value)?.cmp(&b.remap_id(other.value)?) { Ordering::Equal => {} other => { return Ok(other); } }
+        match label.is_folded.cmp(&other.is_folded) { Ordering::Equal => {} other => { return Ok(other); } }
+        at = at.wrapping_add(1);
     }
-    Ok(out)
+    if at < two.labels.len() { return Ok(Ordering::Less); }
+    Ok(one.kind.cmp(&two.kind))
+}
+
+/// Compares a head's chunk header against a tallied `EventCount` series addressed by merged dictionary ids.
+pub(crate) fn compare_tally(
+    head: &Head, header: &Header, scope: u32, kind: u32, labels: &[LabelId], merged: &[String],
+) -> Result<Ordering, CompactError> {
+    let key = &header.key;
+    if !head.is_known {
+        match head.remap_id(key.scope)?.cmp(&scope) { Ordering::Equal => {} other => { return Ok(other); } }
+        match key.class.cmp(&OverflowClass::Exact) { Ordering::Equal => {} other => { return Ok(other); } }
+        match head.remap_id(key.metric)?.cmp(&kind) { Ordering::Equal => {} other => { return Ok(other); } }
+        let mut at = 0usize;
+        for label in &key.labels {
+            let Some(other) = labels.get(at) else { return Ok(Ordering::Greater); };
+            match head.remap_id(label.key)?.cmp(&other.key) { Ordering::Equal => {} other => { return Ok(other); } }
+            match head.remap_id(label.value)?.cmp(&other.value) { Ordering::Equal => {} other => { return Ok(other); } }
+            match label.is_folded.cmp(&other.is_folded) { Ordering::Equal => {} other => { return Ok(other); } }
+            at = at.wrapping_add(1);
+        }
+        if at < labels.len() { return Ok(Ordering::Less); }
+        return Ok(key.kind.cmp(&SeriesKind::EventCount));
+    }
+    match text(&head.index, key.scope)?.cmp(merged_text(merged, scope)?) { Ordering::Equal => {} other => { return Ok(other); } }
+    match key.class.cmp(&OverflowClass::Exact) { Ordering::Equal => {} other => { return Ok(other); } }
+    match text(&head.index, key.metric)?.cmp(merged_text(merged, kind)?) { Ordering::Equal => {} other => { return Ok(other); } }
+    let mut at = 0usize;
+    for label in &key.labels {
+        let Some(other) = labels.get(at) else { return Ok(Ordering::Greater); };
+        match text(&head.index, label.key)?.cmp(merged_text(merged, other.key)?) { Ordering::Equal => {} other => { return Ok(other); } }
+        match text(&head.index, label.value)?.cmp(merged_text(merged, other.value)?) { Ordering::Equal => {} other => { return Ok(other); } }
+        match label.is_folded.cmp(&other.is_folded) { Ordering::Equal => {} other => { return Ok(other); } }
+        at = at.wrapping_add(1);
+    }
+    if at < labels.len() { return Ok(Ordering::Less); }
+    Ok(key.kind.cmp(&SeriesKind::EventCount))
 }
 
 /// Which of two series comes first. It is the order of every footer, by text as the ids of two blocks don't compare.

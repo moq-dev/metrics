@@ -44,7 +44,7 @@ struct Listed { key: String, directory: Directory }
 
 /// Blocks that become one.
 #[derive(Drop)]
-struct Work { inputs: Vec<usize>, count: usize, merger: Merger }
+struct Work { inputs: Vec<usize>, count: usize, output: Resolution, merger: Merger }
 
 #[derive(Drop)]
 pub struct Compactor { tenant: Option<Scope>, limits: Limits, max_bytes: u64, shape: Shape, retention: Retention, listed: Vec<Listed>, deferred: BlockSet, batch: Option<usize>, work: Option<Work>, press: Press }
@@ -167,7 +167,8 @@ impl Compactor {
             inputs.try_push(at).map_err(|_| StoreError::Allocation)?;
             indexes.try_push(listed.directory.index.copy().map_err(of_block)?).map_err(|_| StoreError::Allocation)?;
         }
-        self.work = Some(Work { inputs, count: task.inputs.len(), merger: Merger::new(job, indexes, self.shape).map_err(of_compact)? });
+        let output = job.output();
+        self.work = Some(Work { inputs, count: task.inputs.len(), output, merger: Merger::new(job, indexes, self.shape).map_err(of_compact)? });
         Ok(true)
     }
 
@@ -195,19 +196,36 @@ impl Compactor {
         match &mut self.work { Some(work) => work.merger.supply(raw).map_err(of_compact), None => Err(StoreError::Invalid) }
     }
 
+    /// Whether a merge step is currently active.
+    pub(crate) fn is_working(&self) -> bool { self.work.is_some() }
+
+    /// Flushes the final partial output page once all input pages have been read.
+    pub(crate) fn flush_work_tail(&mut self) -> Result<(), StoreError> {
+        match &mut self.work { Some(work) => work.merger.flush_tail().map_err(of_compact), None => Ok(()) }
+    }
+
     /// Ends the step once it needs no page. On false, plan again after a split or deferred input.
     pub fn finish(&mut self) -> Result<bool, StoreError> {
         let Some(work) = self.work.take() else { return Err(StoreError::Invalid); };
-        let draft = work.merger.finish().map_err(of_compact)?;
         let first = *work.inputs.first().ok_or(StoreError::Invalid)?;
         let source = &self.listed.get(first).ok_or(StoreError::Invalid)?.directory;
-        let mut minimum = 1;
-        if let Some(draft) = draft {
-            if draft.index().resolution() == source.index.resolution() { minimum = 2; }
-            let tenant = match &self.tenant { Some(tenant) => Some(crate::staged::copy_scope(tenant)?), None => None };
-            if self.press.admit(tenant, draft, self.max_bytes)? {
+        let minimum = if work.output == source.index.resolution() { 2 } else { 1 };
+        let tenant = match &self.tenant { Some(tenant) => Some(crate::staged::copy_scope(tenant)?), None => None };
+        if work.merger.is_streaming() {
+            let footer_budget = self.max_bytes.min(crate::cold::MAX_FOOTER_BYTES as u64);
+            let heap_budget = self.max_bytes.min(crate::gather::MAX_ANSWER_BYTES);
+            if let Some((block, index)) = work.merger.finish_streamed(footer_budget, heap_budget).map_err(of_compact)? {
+                self.press.push_streamed(tenant, block, index)?;
                 self.batch = None;
                 return Ok(true);
+            }
+        } else {
+            let draft = work.merger.finish().map_err(of_compact)?;
+            if let Some(draft) = draft {
+                if self.press.admit(tenant, draft, self.max_bytes)? {
+                    self.batch = None;
+                    return Ok(true);
+                }
             }
         }
         // Split at input boundaries, never across one block's provenance. A merge needs two inputs.
@@ -222,17 +240,59 @@ impl Compactor {
 
     /// Keep only the authenticated directory of a published output. Its body is already in the press.
     pub(crate) fn published(&mut self) -> Result<(), StoreError> {
-        let output = self.output().ok_or(StoreError::Invalid)?;
-        let key = copy_text(output.key())?;
-        let bytes = output.bytes();
-        let directory = Directory::open(key.as_str(), bytes, bytes.len() as u64)?;
+        let key = copy_text(self.output().ok_or(StoreError::Invalid)?.key())?;
+        let directory = match self.press.take_directory() {
+            Some(directory) => directory,
+            None => {
+                let bytes = self.output().ok_or(StoreError::Invalid)?.bytes();
+                Directory::open(key.as_str(), bytes, bytes.len() as u64)?
+            }
+        };
         self.listed.try_push(Listed { key, directory }).map_err(|_| StoreError::Allocation)
     }
 
+    /// Number of finished raw output pages ready for parallel compression.
+    pub fn ready_count(&self) -> usize {
+        if let Some(work) = &self.work {
+            let count = work.merger.ready_count();
+            if count > 0 { return count; }
+        }
+        self.press.ready_count()
+    }
+
+    /// One finished raw output page ready for compression, by offset from the next expected page.
+    pub fn ready_page(&self, offset: usize) -> Option<&[u8]> {
+        if let Some(work) = &self.work {
+            if work.merger.ready_count() > 0 { return work.merger.ready_page(offset); }
+        }
+        self.press.ready_page(offset)
+    }
+
+    /// `(items, raw_len)` of a ready streaming output page, for parallel worker sealing.
+    pub fn ready_meta(&self, offset: usize) -> Option<(u32, usize)> {
+        let work = self.work.as_ref()?;
+        if work.merger.ready_count() > 0 { work.merger.ready_meta(offset) } else { None }
+    }
+
     /// The next page to compress.
-    pub fn page(&self) -> Option<&[u8]> { self.press.page() }
+    pub fn page(&self) -> Option<&[u8]> { self.ready_page(0) }
+
     /// Takes that page back compressed.
-    pub fn supply(&mut self, stored: Vec<u8>) -> Result<(), StoreError> { self.press.supply(stored) }
+    pub fn supply(&mut self, stored: Vec<u8>) -> Result<(), StoreError> {
+        if let Some(work) = &mut self.work {
+            if work.merger.ready_count() > 0 {
+                if stored.is_empty() { return Err(StoreError::Corrupt); }
+                return work.merger.supply_stored(stored).map_err(of_compact);
+            }
+        }
+        self.press.supply(stored)
+    }
+
+    /// Takes a pre-hashed `SealedPage` for the oldest ready streaming output page.
+    pub fn supply_sealed(&mut self, sealed: metrics_block::SealedPage) -> Result<(), StoreError> {
+        let Some(work) = &mut self.work else { return Err(StoreError::Invalid); };
+        work.merger.supply_sealed(sealed).map_err(of_compact)
+    }
 
     fn output(&self) -> Option<&SealedBlock> { self.press.blocks().first() }
     pub fn output_key(&self) -> Option<&str> { Some(self.output()?.key()) }

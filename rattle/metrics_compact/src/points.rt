@@ -3,11 +3,12 @@
 use core::slice::sort::{Order, sort_stably, spare_len};
 use std::marker::Unconditional;
 use std::slot::Slots;
-use metrics_block::{Chunk, IntRollup, RealRollup, SeriesKind, StoredHistogram, Values};
+use metrics_block::{Chunk, IntRollup, Latest, RealRollup, SeriesKind, StoredHistogram, Values};
 use metrics_core::{Finite, NonNegativeFinite};
 use metrics_sketch::ExpHistogram;
 use crate::error::{CompactError, of_block, refused};
-use crate::rollup::{Amount, Count, Level, Point, Sample, fuse, int_rollup, lift, real_rollup};
+use crate::order::sort;
+use crate::rollup::{Amount, Count, Level, Point, Sample, fuse, int_rollup, real_rollup, stamp};
 
 ghost { from Rattle.core.specs.Sequences.Sort use Moves };
 ghost { from Rattle.core.specs.Traits.Cmp use nat_cmp };
@@ -22,9 +23,21 @@ impl<level l, S: Sample> Order<l, Point<S>> for ByTime {
     fn is_less(&mut self, left: &Point<S>, right: &Point<S>) -> bool { left.ts_ms < right.ts_ms }
 }
 
+fn is_sorted_by_time<S: Sample>(points: &[Point<S>]) -> bool {
+    let mut prev = 0u64;
+    let mut begun = false;
+    for point in points {
+        if begun && point.ts_ms < prev { return false; }
+        prev = point.ts_ms;
+        begun = true;
+    }
+    true
+}
+
 fn sort_by_time<S: Sample>(points: &mut Vec<Point<S>>) -> Result<(), CompactError>
     ensures moves { Moves points }
 {
+    if is_sorted_by_time(points) { return Ok(()); }
     let mut spare = Slots::try_with_capacity(spare_len::<Point<S>>(points.len())).map_err(|_| CompactError::Allocation)?;
     sort_stably(points.as_mut_slice(), spare.as_mut_slice(), ByTime);
     Ok(())
@@ -59,6 +72,7 @@ pub(crate) enum Points {
 fn read<S: Sample, F: Fn(&Values, usize) -> Result<Option<S>, CompactError> + Unconditional + Drop>(
     out: &mut Vec<Point<S>>, chunk: &Chunk, take: F,
 ) -> Result<(), CompactError> {
+    out.try_reserve(chunk.timestamps().len()).map_err(|_| CompactError::Allocation)?;
     let mut at = 0usize;
     for ts_ms in chunk.timestamps() {
         let Some(sample) = take(chunk.values(), at)? else { return refused(CompactError::Invalid); };
@@ -76,9 +90,21 @@ impl<level l, T: Copy + Drop<l>> Order<l, Level<T>> for ByTime {
     fn is_less(&mut self, left: &Level<T>, right: &Level<T>) -> bool { left.ts_ms < right.ts_ms }
 }
 
+fn is_sorted_levels<T: Copy + Drop>(points: &[Level<T>]) -> bool {
+    let mut prev = 0u64;
+    let mut begun = false;
+    for point in points {
+        if begun && point.ts_ms < prev { return false; }
+        prev = point.ts_ms;
+        begun = true;
+    }
+    true
+}
+
 fn sort_levels<T: Copy + Drop>(points: &mut Vec<Level<T>>) -> Result<(), CompactError>
     ensures moves { Moves points }
 {
+    if is_sorted_levels(points) { return Ok(()); }
     let mut spare = Slots::try_with_capacity(spare_len::<Level<T>>(points.len())).map_err(|_| CompactError::Allocation)?;
     sort_stably(points.as_mut_slice(), spare.as_mut_slice(), ByTime);
     Ok(())
@@ -87,6 +113,7 @@ fn sort_levels<T: Copy + Drop>(points: &mut Vec<Level<T>>) -> Result<(), Compact
 fn levels<T: Copy + Drop>(mut points: Vec<Level<T>>) -> Result<Vec<Level<T>>, CompactError> {
     sort_levels(&mut points)?;
     let mut out: Vec<Level<T>> = Vec::new();
+    out.try_reserve(points.len()).map_err(|_| CompactError::Allocation)?;
     for point in points {
         if let Some(last) = out.last_mut() {
             if last.ts_ms == point.ts_ms { last.absorb(point); continue; }
@@ -94,6 +121,74 @@ fn levels<T: Copy + Drop>(mut points: Vec<Level<T>>) -> Result<Vec<Level<T>>, Co
         out.try_push(point).map_err(|_| CompactError::Allocation)?;
     }
     Ok(out)
+}
+
+/// Fuses gauge deduplication (`levels`), lifting (`lift`), and bucket aggregation (`fuse`) into a
+/// single pass with one output allocation instead of three sequential `Vec`s.
+fn fuse_levels<T: Copy + Drop, S: Sample, F: Fn(T, u64, u64, bool) -> S + Unconditional + Drop>(
+    mut points: Vec<Level<T>>, width: u64, roll: F,
+) -> Result<(Vec<Point<S>>, bool), CompactError> {
+    sort_levels(&mut points)?;
+    let mut out: Vec<Point<S>> = Vec::new();
+    out.try_reserve(points.len().min(16)).map_err(|_| CompactError::Allocation)?;
+    let mut open_ts: Option<Level<T>> = None;
+    let mut open_bucket: Option<Point<S>> = None;
+    let mut exact = true;
+    for point in points {
+        match open_ts {
+            None => { open_ts = Some(point); }
+            Some(mut last) => {
+                if last.ts_ms == point.ts_ms {
+                    last.absorb(point);
+                    open_ts = Some(last);
+                } else {
+                    if !last.is_known() {
+                        let Some(bucket) = stamp(last.ts_ms, width) else { return refused(CompactError::Limit); };
+                        let sample = roll(last.value, last.ts_ms, last.written, last.is_counted());
+                        let rolled = Point { ts_ms: bucket, start_ms: None, resets: 0, sample };
+                        open_bucket = Some(match open_bucket {
+                            None => rolled,
+                            Some(mut b) => {
+                                if bucket < b.ts_ms { return refused(CompactError::Invalid); }
+                                if bucket == b.ts_ms {
+                                    let fits = b.absorb(rolled)?;
+                                    exact = exact && fits;
+                                    b
+                                } else {
+                                    out.try_push(b).map_err(|_| CompactError::Allocation)?;
+                                    rolled
+                                }
+                            }
+                        });
+                    }
+                    open_ts = Some(point);
+                }
+            }
+        }
+    }
+    if let Some(last) = open_ts {
+        if !last.is_known() {
+            let Some(bucket) = stamp(last.ts_ms, width) else { return refused(CompactError::Limit); };
+            let sample = roll(last.value, last.ts_ms, last.written, last.is_counted());
+            let rolled = Point { ts_ms: bucket, start_ms: None, resets: 0, sample };
+            open_bucket = Some(match open_bucket {
+                None => rolled,
+                Some(mut b) => {
+                    if bucket < b.ts_ms { return refused(CompactError::Invalid); }
+                    if bucket == b.ts_ms {
+                        let fits = b.absorb(rolled)?;
+                        exact = exact && fits;
+                        b
+                    } else {
+                        out.try_push(b).map_err(|_| CompactError::Allocation)?;
+                        rolled
+                    }
+                }
+            });
+        }
+    }
+    if let Some(last) = open_bucket { out.try_push(last).map_err(|_| CompactError::Allocation)?; }
+    Ok((out, exact))
 }
 
 fn read_levels<T: Copy + Drop, F: Fn(usize) -> Option<T> + Unconditional + Drop>(
@@ -122,6 +217,7 @@ fn write_levels<T: Copy + Drop>(points: Vec<Level<T>>, columns: &mut Columns) ->
 fn cut<S: Drop>(points: Vec<S>, most: usize) -> Result<Vec<Vec<S>>, CompactError> {
     let mut parts = Vec::new();
     let mut part = Vec::new();
+    part.try_reserve(points.len().min(most)).map_err(|_| CompactError::Allocation)?;
     for point in points {
         if part.len() >= most {
             parts.try_push(part).map_err(|_| CompactError::Allocation)?;
@@ -135,12 +231,18 @@ fn cut<S: Drop>(points: Vec<S>, most: usize) -> Result<Vec<Vec<S>>, CompactError
 
 fn wrap<S: Drop, F: Fn(Vec<S>) -> Points + Unconditional + Drop>(parts: Vec<Vec<S>>, wrap: F) -> Result<Vec<Points>, CompactError> {
     let mut out = Vec::new();
+    out.try_reserve_exact(parts.len()).map_err(|_| CompactError::Allocation)?;
     for part in parts { out.try_push(wrap(part)).map_err(|_| CompactError::Allocation)?; }
     Ok(out)
 }
 
 /// Puts points into columns.
 fn write<S: Sample>(points: Vec<Point<S>>, columns: &mut Columns, samples: &mut Vec<S>) -> Result<(), CompactError> {
+    let len = points.len();
+    columns.timestamps.try_reserve_exact(len).map_err(|_| CompactError::Allocation)?;
+    columns.starts.try_reserve_exact(len).map_err(|_| CompactError::Allocation)?;
+    columns.resets.try_reserve_exact(len).map_err(|_| CompactError::Allocation)?;
+    samples.try_reserve_exact(len).map_err(|_| CompactError::Allocation)?;
     for point in points {
         columns.timestamps.try_push(point.ts_ms).map_err(|_| CompactError::Allocation)?;
         columns.starts.try_push(point.start_ms).map_err(|_| CompactError::Allocation)?;
@@ -153,6 +255,7 @@ fn write<S: Sample>(points: Vec<Point<S>>, columns: &mut Columns, samples: &mut 
 
 fn each<S: Sample, T: Drop, F: Fn(S) -> Result<T, CompactError> + Unconditional + Drop>(samples: Vec<S>, turn: F) -> Result<Vec<T>, CompactError> {
     let mut out = Vec::new();
+    out.try_reserve_exact(samples.len()).map_err(|_| CompactError::Allocation)?;
     for sample in samples { out.try_push(turn(sample)?).map_err(|_| CompactError::Allocation)?; }
     Ok(out)
 }
@@ -194,6 +297,24 @@ impl Points {
     pub(crate) fn count(&mut self, ts_ms: u64) -> Result<(), CompactError> {
         let Points::Counts(out) = self else { return refused(CompactError::Invalid); };
         out.try_push(Point { ts_ms, start_ms: None, resets: 0, sample: Count(1) }).map_err(|_| CompactError::Allocation)
+    }
+
+    /// Reads an owned chunk into `Points`, moving histogram bucket runs without cloning.
+    pub(crate) fn read_owned(&mut self, chunk: Chunk, is_known: bool, written: u64, rank: usize) -> Result<(), CompactError> {
+        if let Points::Histograms(out) = self {
+            let (_, timestamps, starts, resets, values, _, _) = chunk.into_parts();
+            let Values::Histograms(stored) = values else { return refused(CompactError::Invalid); };
+            if stored.len() != timestamps.len() { return refused(CompactError::Invalid); }
+            out.try_reserve(timestamps.len()).map_err(|_| CompactError::Allocation)?;
+            for (at, item) in stored.into_iter().enumerate() {
+                let Some(&ts_ms) = timestamps.get(at) else { return refused(CompactError::Invalid); };
+                let start_ms = starts.get(at).copied().flatten();
+                let reset = resets.get(at).copied().unwrap_or(0);
+                out.try_push(Point { ts_ms, start_ms, resets: reset, sample: item.into_restored().map_err(of_block)? }).map_err(|_| CompactError::Allocation)?;
+            }
+            return Ok(());
+        }
+        self.read(&chunk, is_known, written, rank)
     }
 
     pub(crate) fn read(&mut self, chunk: &Chunk, is_known: bool, written: u64, rank: usize) -> Result<(), CompactError> {
@@ -238,15 +359,13 @@ impl Points {
             }
             Points::RealRollups(it) => { let (it, fits) = gather(it, width)?; (Points::RealRollups(it), fits) }
             Points::Ints(it) => {
-                let it = levels(it)?;
-                if width == 1 { return Ok((Points::Ints(it), true)); }
-                let (it, fits) = fuse(lift(it, int_rollup)?, width)?;
+                if width == 1 { return Ok((Points::Ints(levels(it)?), true)); }
+                let (it, fits) = fuse_levels(it, width, int_rollup)?;
                 (Points::IntRollups(it), fits)
             }
             Points::Reals(it) => {
-                let it = levels(it)?;
-                if width == 1 { return Ok((Points::Reals(it), true)); }
-                let (it, fits) = fuse(lift(it, real_rollup)?, width)?;
+                if width == 1 { return Ok((Points::Reals(levels(it)?), true)); }
+                let (it, fits) = fuse_levels(it, width, real_rollup)?;
                 (Points::RealRollups(it), fits)
             }
         })
@@ -286,4 +405,326 @@ impl Points {
         };
         Ok((columns, values))
     }
+}
+
+fn copy_slice<T: Copy + Drop>(items: &[T]) -> Result<Vec<T>, CompactError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(items.len()).map_err(|_| CompactError::Allocation)?;
+    out.try_extend_from_copies(items).map_err(|_| CompactError::Allocation)?;
+    Ok(out)
+}
+
+fn dedup_ends(ends: &[u64]) -> Result<Vec<u64>, CompactError> {
+    let mut some: Vec<u64> = Vec::new();
+    for end in ends {
+        if some.last() != Some(end) { some.try_push(*end).map_err(|_| CompactError::Allocation)?; }
+    }
+    Ok(some)
+}
+
+fn empty_values(kind: SeriesKind) -> Values {
+    match kind {
+        SeriesKind::CounterInt | SeriesKind::CumulativeInt | SeriesKind::EventCount => Values::Integers(Vec::new()),
+        SeriesKind::CounterFloat | SeriesKind::CumulativeFloat => Values::Positives(Vec::new()),
+        SeriesKind::GaugeInt => Values::Signed(Vec::new()),
+        SeriesKind::GaugeFloat => Values::Reals(Vec::new()),
+        SeriesKind::Histogram | SeriesKind::CumulativeHistogram => Values::Histograms(Vec::new()),
+        SeriesKind::GaugeIntRollup => Values::IntRollups(Vec::new()),
+        SeriesKind::GaugeFloatRollup => Values::RealRollups(Vec::new()),
+    }
+}
+
+/// Concatenates strictly disjoint columnar chunks without unpacking into row-oriented `Point`s,
+/// sorting, restoring/re-encoding `StoredHistogram`s, or re-running decimal trials on uniform scales.
+pub(crate) fn concat_disjoint(
+    kind: SeriesKind, chunks: Vec<Chunk>, total_samples: usize, chunk_samples: usize, mut ends: Vec<u64>, latest: Option<Latest>,
+) -> Result<Vec<Chunk>, CompactError> {
+    if !ends.is_empty() { sort(&mut ends)?; }
+    if total_samples == 0 {
+        if ends.is_empty() && latest.is_none() { return Ok(Vec::new()); }
+        let some = dedup_ends(&ends)?;
+        if some.is_empty() { return Ok(Vec::new()); }
+        let chunk = Chunk::new(kind, Vec::new(), Vec::new(), Vec::new(), empty_values(kind), some, latest).map_err(of_block)?;
+        let mut out = Vec::new();
+        out.try_push(chunk).map_err(|_| CompactError::Allocation)?;
+        return Ok(out);
+    }
+
+    // Single-chunk fast path: validate histograms in place and forward owned chunk with zero copies.
+    if chunks.len() == 1 && total_samples <= chunk_samples {
+        let mut iter = chunks.into_iter();
+        let Some(chunk) = iter.next() else { return refused(CompactError::Invalid); };
+        let (k, timestamps, starts, mut resets, mut values, _, _) = chunk.into_parts();
+        if k != kind { return refused(CompactError::Invalid); }
+        if !resets.is_empty() && !resets.iter().any(|r| *r != 0) { resets = Vec::new(); }
+        if let Values::Histograms(ref mut hs) = values {
+            for h in hs { h.validate().map_err(of_block)?; }
+        }
+        let some = dedup_ends(&ends)?;
+        let out_chunk = Chunk::new(kind, timestamps, starts, resets, values, some, latest).map_err(of_block)?;
+        let mut out = Vec::new();
+        out.try_push(out_chunk).map_err(|_| CompactError::Allocation)?;
+        return Ok(out);
+    }
+
+    // Check whether any input chunk carries non-zero resets, and whether float chunks share a uniform scale.
+    let mut has_resets = false;
+    let mut uniform_scale: Option<Option<u8>> = None;
+    for chunk in &chunks {
+        if chunk.kind() != kind { return refused(CompactError::Invalid); }
+        if chunk.timestamps().is_empty() { continue; }
+        if !has_resets && chunk.resets().iter().any(|r| *r != 0) { has_resets = true; }
+        let scale = match chunk.values() {
+            Values::ScaledReals(d, _) | Values::ScaledPositives(d, _) => Some(*d),
+            _ => None,
+        };
+        uniform_scale = Some(match uniform_scale {
+            None => scale,
+            Some(prev) => if prev == scale { prev } else { None },
+        });
+    }
+    let common_scale = uniform_scale.flatten();
+
+    let mut timestamps = Vec::new();
+    timestamps.try_reserve_exact(total_samples).map_err(|_| CompactError::Allocation)?;
+    let mut starts = Vec::new();
+    if !kind.is_gauge() { starts.try_reserve_exact(total_samples).map_err(|_| CompactError::Allocation)?; }
+    let mut resets = Vec::new();
+    if has_resets { resets.try_reserve_exact(total_samples).map_err(|_| CompactError::Allocation)?; }
+
+    let values = match kind {
+        SeriesKind::CounterInt | SeriesKind::CumulativeInt | SeriesKind::EventCount => {
+            let mut vals: Vec<u64> = Vec::new();
+            vals.try_reserve_exact(total_samples).map_err(|_| CompactError::Allocation)?;
+            for chunk in chunks {
+                let (_, ts, st, rs, v, _, _) = chunk.into_parts();
+                let n = ts.len();
+                if n == 0 { continue; }
+                timestamps.try_extend_from_copies(&ts).map_err(|_| CompactError::Allocation)?;
+                starts.try_extend_from_copies(&st).map_err(|_| CompactError::Allocation)?;
+                if has_resets { append_resets(&mut resets, &rs, n)?; }
+                let Values::Integers(items) = v else { return refused(CompactError::Invalid); };
+                vals.try_extend_from_copies(&items).map_err(|_| CompactError::Allocation)?;
+            }
+            Values::Integers(vals)
+        }
+        SeriesKind::GaugeInt => {
+            let mut vals: Vec<i64> = Vec::new();
+            vals.try_reserve_exact(total_samples).map_err(|_| CompactError::Allocation)?;
+            for chunk in chunks {
+                let (_, ts, _, _, v, _, _) = chunk.into_parts();
+                if ts.is_empty() { continue; }
+                timestamps.try_extend_from_copies(&ts).map_err(|_| CompactError::Allocation)?;
+                let Values::Signed(items) = v else { return refused(CompactError::Invalid); };
+                vals.try_extend_from_copies(&items).map_err(|_| CompactError::Allocation)?;
+            }
+            Values::Signed(vals)
+        }
+        SeriesKind::GaugeIntRollup => {
+            let mut vals: Vec<IntRollup> = Vec::new();
+            vals.try_reserve_exact(total_samples).map_err(|_| CompactError::Allocation)?;
+            for chunk in chunks {
+                let (_, ts, _, _, v, _, _) = chunk.into_parts();
+                if ts.is_empty() { continue; }
+                timestamps.try_extend_from_copies(&ts).map_err(|_| CompactError::Allocation)?;
+                let Values::IntRollups(items) = v else { return refused(CompactError::Invalid); };
+                vals.try_extend_from_copies(&items).map_err(|_| CompactError::Allocation)?;
+            }
+            Values::IntRollups(vals)
+        }
+        SeriesKind::GaugeFloatRollup => {
+            let mut vals: Vec<RealRollup> = Vec::new();
+            vals.try_reserve_exact(total_samples).map_err(|_| CompactError::Allocation)?;
+            for chunk in chunks {
+                let (_, ts, _, _, v, _, _) = chunk.into_parts();
+                if ts.is_empty() { continue; }
+                timestamps.try_extend_from_copies(&ts).map_err(|_| CompactError::Allocation)?;
+                let Values::RealRollups(items) = v else { return refused(CompactError::Invalid); };
+                vals.try_extend_from_copies(&items).map_err(|_| CompactError::Allocation)?;
+            }
+            Values::RealRollups(vals)
+        }
+        SeriesKind::Histogram | SeriesKind::CumulativeHistogram => {
+            let mut vals: Vec<StoredHistogram> = Vec::new();
+            vals.try_reserve_exact(total_samples).map_err(|_| CompactError::Allocation)?;
+            for chunk in chunks {
+                let (_, ts, st, rs, v, _, _) = chunk.into_parts();
+                let n = ts.len();
+                if n == 0 { continue; }
+                timestamps.try_extend_from_copies(&ts).map_err(|_| CompactError::Allocation)?;
+                starts.try_extend_from_copies(&st).map_err(|_| CompactError::Allocation)?;
+                if has_resets { append_resets(&mut resets, &rs, n)?; }
+                let Values::Histograms(items) = v else { return refused(CompactError::Invalid); };
+                for mut h in items {
+                    h.validate().map_err(of_block)?;
+                    vals.try_push(h).map_err(|_| CompactError::Allocation)?;
+                }
+            }
+            Values::Histograms(vals)
+        }
+        SeriesKind::GaugeFloat => {
+            if let Some(d) = common_scale {
+                let mut units: Vec<i64> = Vec::new();
+                units.try_reserve_exact(total_samples).map_err(|_| CompactError::Allocation)?;
+                for chunk in chunks {
+                    let (_, ts, _, _, v, _, _) = chunk.into_parts();
+                    if ts.is_empty() { continue; }
+                    timestamps.try_extend_from_copies(&ts).map_err(|_| CompactError::Allocation)?;
+                    let Values::ScaledReals(_, items) = v else { return refused(CompactError::Invalid); };
+                    units.try_extend_from_copies(&items).map_err(|_| CompactError::Allocation)?;
+                }
+                Values::ScaledReals(d, units)
+            } else {
+                let mut vals: Vec<Finite> = Vec::new();
+                vals.try_reserve_exact(total_samples).map_err(|_| CompactError::Allocation)?;
+                for chunk in chunks {
+                    let (_, ts, _, _, v, _, _) = chunk.into_parts();
+                    let n = ts.len();
+                    if n == 0 { continue; }
+                    timestamps.try_extend_from_copies(&ts).map_err(|_| CompactError::Allocation)?;
+                    match v {
+                        Values::Reals(items) => vals.try_extend_from_copies(&items).map_err(|_| CompactError::Allocation)?,
+                        other => {
+                            for i in 0..n {
+                                let Some(f) = other.real(i) else { return refused(CompactError::Invalid); };
+                                vals.try_push(f).map_err(|_| CompactError::Allocation)?;
+                            }
+                        }
+                    }
+                }
+                Values::reals(vals).map_err(of_block)?
+            }
+        }
+        SeriesKind::CounterFloat | SeriesKind::CumulativeFloat => {
+            if let Some(d) = common_scale {
+                let mut units: Vec<u64> = Vec::new();
+                units.try_reserve_exact(total_samples).map_err(|_| CompactError::Allocation)?;
+                for chunk in chunks {
+                    let (_, ts, st, rs, v, _, _) = chunk.into_parts();
+                    let n = ts.len();
+                    if n == 0 { continue; }
+                    timestamps.try_extend_from_copies(&ts).map_err(|_| CompactError::Allocation)?;
+                    starts.try_extend_from_copies(&st).map_err(|_| CompactError::Allocation)?;
+                    if has_resets { append_resets(&mut resets, &rs, n)?; }
+                    let Values::ScaledPositives(_, items) = v else { return refused(CompactError::Invalid); };
+                    units.try_extend_from_copies(&items).map_err(|_| CompactError::Allocation)?;
+                }
+                Values::ScaledPositives(d, units)
+            } else {
+                let mut vals: Vec<NonNegativeFinite> = Vec::new();
+                vals.try_reserve_exact(total_samples).map_err(|_| CompactError::Allocation)?;
+                for chunk in chunks {
+                    let (_, ts, st, rs, v, _, _) = chunk.into_parts();
+                    let n = ts.len();
+                    if n == 0 { continue; }
+                    timestamps.try_extend_from_copies(&ts).map_err(|_| CompactError::Allocation)?;
+                    starts.try_extend_from_copies(&st).map_err(|_| CompactError::Allocation)?;
+                    if has_resets { append_resets(&mut resets, &rs, n)?; }
+                    match v {
+                        Values::Positives(items) => vals.try_extend_from_copies(&items).map_err(|_| CompactError::Allocation)?,
+                        other => {
+                            for i in 0..n {
+                                let Some(f) = other.real(i) else { return refused(CompactError::Invalid); };
+                                let pos = NonNegativeFinite::from_bits(f.bits()).ok_or(CompactError::Invalid)?;
+                                vals.try_push(pos).map_err(|_| CompactError::Allocation)?;
+                            }
+                        }
+                    }
+                }
+                Values::positives(vals).map_err(of_block)?
+            }
+        }
+    };
+
+    // Fast path: all samples fit in a single output chunk (common case: e.g. 16 × 30 = 480 <= 1024).
+    if total_samples <= chunk_samples {
+        let some = dedup_ends(&ends)?;
+        let out_chunk = Chunk::new(kind, timestamps, starts, resets, values, some, latest).map_err(of_block)?;
+        let mut out = Vec::new();
+        out.try_push(out_chunk).map_err(|_| CompactError::Allocation)?;
+        return Ok(out);
+    }
+
+    // Split into `chunk_samples`-sized chunks directly in columnar form.
+    split_columns(kind, timestamps, starts, resets, values, &ends, latest, chunk_samples)
+}
+
+fn append_resets(out: &mut Vec<u64>, rs: &[u64], n: usize) -> Result<(), CompactError> {
+    if rs.len() == n {
+        out.try_extend_from_copies(rs).map_err(|_| CompactError::Allocation)
+    } else if rs.is_empty() {
+        for _ in 0..n { out.try_push(0).map_err(|_| CompactError::Allocation)?; }
+        Ok(())
+    } else {
+        refused(CompactError::Invalid)
+    }
+}
+
+fn split_columns(
+    kind: SeriesKind, timestamps: Vec<u64>, starts: Vec<Option<u64>>, resets: Vec<u64>,
+    values: Values, mut ends: &[u64], mut latest: Option<Latest>, chunk_samples: usize,
+) -> Result<Vec<Chunk>, CompactError> {
+    if chunk_samples == 0 { return refused(CompactError::Invalid); }
+    let total = timestamps.len();
+    let count = total.saturating_add(chunk_samples.saturating_sub(1)) / chunk_samples;
+    let mut out = Vec::new();
+    out.try_reserve_exact(count).map_err(|_| CompactError::Allocation)?;
+    let mut hist_slots: Vec<Option<StoredHistogram>> = Vec::new();
+    let values_ref = match values {
+        Values::Histograms(hs) => {
+            hist_slots.try_reserve_exact(hs.len()).map_err(|_| CompactError::Allocation)?;
+            for h in hs { hist_slots.try_push(Some(h)).map_err(|_| CompactError::Allocation)?; }
+            None
+        }
+        other => Some(other),
+    };
+    let mut at = 0usize;
+    for part in 0..count {
+        let end = at.saturating_add(chunk_samples).min(total);
+        let is_last = part.saturating_add(1) == count;
+        let ts_slice = timestamps.get(at..end).ok_or(CompactError::Invalid)?;
+        let part_ts = copy_slice(ts_slice)?;
+        let part_st = if starts.is_empty() { Vec::new() } else { copy_slice(starts.get(at..end).ok_or(CompactError::Invalid)?)? };
+        let part_rs = if resets.is_empty() {
+            Vec::new()
+        } else {
+            let slice = resets.get(at..end).ok_or(CompactError::Invalid)?;
+            if slice.iter().any(|r| *r != 0) { copy_slice(slice)? } else { Vec::new() }
+        };
+        let part_vals = match &values_ref {
+            None => {
+                let mut hs = Vec::new();
+                hs.try_reserve_exact(end.saturating_sub(at)).map_err(|_| CompactError::Allocation)?;
+                for i in at..end {
+                    let Some(slot) = hist_slots.get_mut(i) else { return refused(CompactError::Invalid); };
+                    let Some(h) = slot.take() else { return refused(CompactError::Invalid); };
+                    hs.try_push(h).map_err(|_| CompactError::Allocation)?;
+                }
+                Values::Histograms(hs)
+            }
+            Some(Values::Integers(xs)) => Values::Integers(copy_slice(xs.get(at..end).ok_or(CompactError::Invalid)?)?),
+            Some(Values::Positives(xs)) => Values::positives(copy_slice(xs.get(at..end).ok_or(CompactError::Invalid)?)?).map_err(of_block)?,
+            Some(Values::ScaledPositives(d, xs)) => Values::ScaledPositives(*d, copy_slice(xs.get(at..end).ok_or(CompactError::Invalid)?)?),
+            Some(Values::Signed(xs)) => Values::Signed(copy_slice(xs.get(at..end).ok_or(CompactError::Invalid)?)?),
+            Some(Values::Reals(xs)) => Values::reals(copy_slice(xs.get(at..end).ok_or(CompactError::Invalid)?)?).map_err(of_block)?,
+            Some(Values::ScaledReals(d, xs)) => Values::ScaledReals(*d, copy_slice(xs.get(at..end).ok_or(CompactError::Invalid)?)?),
+            Some(Values::IntRollups(xs)) => Values::IntRollups(copy_slice(xs.get(at..end).ok_or(CompactError::Invalid)?)?),
+            Some(Values::RealRollups(xs)) => Values::RealRollups(copy_slice(xs.get(at..end).ok_or(CompactError::Invalid)?)?),
+            Some(Values::Histograms(_)) => return refused(CompactError::Invalid),
+        };
+        let (part_ends, part_latest) = if is_last {
+            (dedup_ends(ends)?, latest.take())
+        } else {
+            let next_first = *timestamps.get(end).ok_or(CompactError::Invalid)?;
+            let before = ends.partition_point(|e| *e < next_first);
+            let Some((some, more)) = ends.split_at_checked(before) else { return refused(CompactError::Invalid); };
+            ends = more;
+            (dedup_ends(some)?, None)
+        };
+        let chunk = Chunk::new(kind, part_ts, part_st, part_rs, part_vals, part_ends, part_latest).map_err(of_block)?;
+        out.try_push(chunk).map_err(|_| CompactError::Allocation)?;
+        at = end;
+        if is_last { break; }
+    }
+    Ok(out)
 }

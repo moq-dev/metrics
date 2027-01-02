@@ -1,8 +1,8 @@
 //! The samples of one series: timestamps, starts, values and end markers, each in a column of its own.
 
 use metrics_core::{Finite, NonNegativeFinite};
-use metrics_sketch::exp::{Bounds, BucketRun, ExpHistogram};
-use metrics_sketch::mapping::{BucketLimit, Scale};
+use metrics_sketch::exp::{Bounds, BucketRun, ExpHistogram, extreme};
+use metrics_sketch::mapping::{BucketLimit, Scale, bounds as scale_bounds, populated, zero_boundary};
 use crate::columns::{Buckets, Deltas, IntRollup, IntRollups, Positives, RealRollup, RealRollups, Reals, Starts, Times, finite, get_changed, get_list, put_changed, put_list};
 use crate::error::BlockError;
 use crate::model::SeriesKind;
@@ -47,6 +47,19 @@ fn finite_bits(value: Finite) -> Result<u64, BlockError>
 {
     let bits = value.bits();
     Ok(bits)
+}
+
+fn validate_runs(xs: &[BucketRun], scale: i8, edge: i32) -> Option<u64> {
+    let (lo, hi) = scale_bounds(scale);
+    let mut previous = i32::MIN;
+    let mut total = 0u64;
+    for run in xs {
+        if run.count == 0 || run.offset <= previous || run.offset < lo || run.offset > hi { return None; }
+        if run.offset < edge || !populated(run.offset, scale) { return None; }
+        previous = run.offset;
+        total = total.checked_add(run.count)?;
+    }
+    Some(total)
 }
 
 impl StoredHistogram {
@@ -99,6 +112,67 @@ impl StoredHistogram {
         let restored = ExpHistogram::from_owned_runs(scale, max_buckets, zero_threshold, self.zero_count, positive, negative, self.count, sum, bounds);
         let Ok(histogram) = restored else { return refused(BlockError::Invalid); };
         Ok(histogram)
+    }
+
+    /// Consumes this stored histogram into an `ExpHistogram` without cloning its bucket runs.
+    pub fn into_restored(self) -> Result<ExpHistogram, BlockError> {
+        let StoredHistogram { scale, max_buckets, zero_threshold, zero_count, count, sum, bounds, positive, negative } = self;
+        if scale < -128 || scale > 127 || max_buckets > 65535 || zero_threshold >= 0x7ff0_0000_0000_0000 { return refused(BlockError::Invalid); }
+        let Ok(scale) = Scale::new(scale as i8) else { return refused(BlockError::Invalid); };
+        let Ok(max_buckets) = BucketLimit::new(max_buckets as u16) else { return refused(BlockError::Invalid); };
+        let Some(zero_threshold) = NonNegativeFinite::from_bits(zero_threshold) else { return refused(BlockError::Invalid); };
+        let Some(sum) = Finite::from_bits(sum) else { return refused(BlockError::Invalid); };
+        let bounds = match bounds {
+            None => None,
+            Some((min, max)) => {
+                let Some(min) = Finite::from_bits(min) else { return refused(BlockError::Invalid); };
+                let Some(max) = Finite::from_bits(max) else { return refused(BlockError::Invalid); };
+                let Ok(bounds) = Bounds::new(min, max) else { return refused(BlockError::Invalid); };
+                Some(bounds)
+            }
+        };
+        let restored = ExpHistogram::from_owned_runs(scale, max_buckets, zero_threshold, zero_count, positive, negative, count, sum, bounds);
+        let Ok(histogram) = restored else { return refused(BlockError::Invalid); };
+        Ok(histogram)
+    }
+
+    /// Validates this stored histogram in place without allocating or cloning its bucket runs,
+    /// performing the same checks and empty-sum canonicalization as `restore`.
+    pub fn validate(&mut self) -> Result<(), BlockError> {
+        let (scale, max_buckets, zero_threshold) = (self.scale, self.max_buckets, self.zero_threshold);
+        if scale < -128 || scale > 127 || max_buckets > 65535 || zero_threshold >= 0x7ff0_0000_0000_0000 { return refused(BlockError::Invalid); }
+        let Ok(scale) = Scale::new(scale as i8) else { return refused(BlockError::Invalid); };
+        let Ok(max_buckets) = BucketLimit::new(max_buckets as u16) else { return refused(BlockError::Invalid); };
+        let Some(zero_threshold) = NonNegativeFinite::from_bits(zero_threshold) else { return refused(BlockError::Invalid); };
+        let Some(sum) = Finite::from_bits(self.sum) else { return refused(BlockError::Invalid); };
+        let bounds = match self.bounds {
+            None => None,
+            Some((min, max)) => {
+                let Some(min) = Finite::from_bits(min) else { return refused(BlockError::Invalid); };
+                let Some(max) = Finite::from_bits(max) else { return refused(BlockError::Invalid); };
+                let Ok(bounds) = Bounds::new(min, max) else { return refused(BlockError::Invalid); };
+                Some(bounds)
+            }
+        };
+        if self.positive.len() > max_buckets.get() as usize || self.negative.len() > max_buckets.get() as usize {
+            return refused(BlockError::Invalid);
+        }
+        let s = scale.get();
+        let edge = zero_boundary(zero_threshold, scale);
+        let Some(pos) = validate_runs(&self.positive, s, edge) else { return refused(BlockError::Invalid); };
+        let Some(neg) = validate_runs(&self.negative, s, edge) else { return refused(BlockError::Invalid); };
+        let Some(mass) = pos.checked_add(neg).and_then(|n| n.checked_add(self.zero_count)) else { return refused(BlockError::Invalid); };
+        if mass != self.count { return refused(BlockError::Invalid); }
+        let sum = if self.count == 0 && sum.bits() == 0x8000_0000_0000_0000 { Finite::zero() } else { sum };
+        let ok = match bounds {
+            None => self.count != 0 || sum.bits() == 0,
+            Some(b) => self.count != 0 && !(b.min().get() > b.max().get())
+                && extreme(scale, zero_threshold, self.zero_count, &self.positive, &self.negative, false, b.max())
+                && extreme(scale, zero_threshold, self.zero_count, &self.negative, &self.positive, true, b.min()),
+        };
+        if !ok { return refused(BlockError::Invalid); }
+        self.sum = sum.bits();
+        Ok(())
     }
 
     /// More bytes than it is written in.
@@ -369,6 +443,11 @@ impl Chunk {
     pub fn ends(&self) -> &[u64] { &self.ends }
     pub fn latest(&self) -> Option<&Latest> { self.latest.as_ref() }
     pub fn into_latest(self) -> Option<Latest> { self.latest }
+
+    /// Moves all columns out of this chunk without copying.
+    pub fn into_parts(self) -> (SeriesKind, Vec<u64>, Vec<Option<u64>>, Vec<u64>, Values, Vec<u64>, Option<Latest>) {
+        (self.kind, self.timestamps, self.starts, self.resets, self.values, self.ends, self.latest)
+    }
 
     /// More bytes than it is written in, reckoned from its lengths alone.
     pub(crate) fn most_bytes(&self) -> u64 {

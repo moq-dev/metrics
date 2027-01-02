@@ -227,3 +227,16 @@ bench-range:
     done
     rustc --edition=2024 -C opt-level=3 tests/bench/range.rs --extern "metrics_wire=$out/libmetrics_wire.rlib" --extern "metrics_server_core=$out/libmetrics_server_core.rlib" -o "$out/bench"
     "$out/bench"
+
+# Frozen compaction benchmark: 16 raw blocks, 10k series, mixed scopes and events (rollup + raw merge + metadata).
+bench-compact *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out=.tmp/bench-compact
+    for crate in metrics_block metrics_store; do
+        snek fetch "$crate"
+        snek rs emit "$crate" --out "$out/$crate"
+        rustc --edition=2024 -C opt-level=3 -C codegen-units=1 --crate-type=lib --crate-name "$crate" "$out/$crate/lib.rs" --out-dir "$out"
+    done
+    rustc --edition=2024 -C opt-level=3 tests/bench/compact.rs --extern "metrics_block=$out/libmetrics_block.rlib" --extern "metrics_store=$out/libmetrics_store.rlib" -o "$out/bench"
+    "$out/bench" {{args}}

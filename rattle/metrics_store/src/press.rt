@@ -1,9 +1,9 @@
-//! Blocks on their way from drafts to storage. Compression is the host's, one page at a time.
+//! Blocks on their way from drafts to storage. Compression is the host's, one page or batch at a time.
 
-use metrics_block::Draft;
+use metrics_block::{Block, Draft, Index};
 use metrics_core::Scope;
 use crate::codec::of_block;
-use crate::cold::ColdKey;
+use crate::cold::{ColdKey, Directory};
 use crate::error::StoreError;
 
 /// A block whose pages are compressed one by one. The tenant is `None` for what no tenant has.
@@ -12,7 +12,7 @@ struct Pressing { tenant: Option<Scope>, draft: Draft, stored: Vec<Vec<u8>> }
 
 /// A block as it is stored, and its name there.
 #[derive(Drop)]
-pub struct SealedBlock { key: ColdKey, bytes: Vec<u8> }
+pub struct SealedBlock { key: ColdKey, bytes: Vec<u8>, directory: Option<Directory> }
 
 impl SealedBlock {
     pub fn key(&self) -> &str { self.key.as_str() }
@@ -41,11 +41,34 @@ impl Press {
         Ok(true)
     }
 
-    /// The next page to compress.
-    pub(crate) fn page(&self) -> Option<&[u8]> {
-        let pressing = self.waiting.last()?;
-        Some(pressing.draft.pages().get(pressing.stored.len())?.as_slice())
+    /// Records a block that was already streamed and sealed by `BlockWriter::finish_streamed`,
+    /// retaining its validated `Directory` so publication need not re-decode or re-hash it.
+    pub(crate) fn push_streamed(&mut self, tenant: Option<Scope>, block: Block, index: Index) -> Result<(), StoreError> {
+        let (resolution, (start_ms, end_ms)) = (index.resolution(), index.time_range());
+        let key = ColdKey::new(&tenant, resolution, start_ms, end_ms, block.hash)?;
+        crate::cold::tail_bytes(key.as_str(), &block.bytes, block.bytes.len() as u64)?;
+        let directory = Directory { total: block.bytes.len() as u64, hash: block.hash, index, verified: true };
+        self.blocks.try_push(SealedBlock { key, bytes: block.bytes, directory: Some(directory) }).map_err(|_| StoreError::Allocation)
     }
+
+    pub(crate) fn take_directory(&mut self) -> Option<Directory> {
+        self.blocks.first_mut()?.directory.take()
+    }
+
+    /// Number of remaining raw pages in the current pressing block.
+    pub(crate) fn ready_count(&self) -> usize {
+        let Some(pressing) = self.waiting.last() else { return 0; };
+        pressing.draft.pages().len().saturating_sub(pressing.stored.len())
+    }
+
+    /// A remaining raw page in the current pressing block, by offset from the next expected page.
+    pub(crate) fn ready_page(&self, offset: usize) -> Option<&[u8]> {
+        let pressing = self.waiting.last()?;
+        Some(pressing.draft.pages().get(pressing.stored.len().checked_add(offset)?)?.as_slice())
+    }
+
+    /// The next page to compress.
+    pub(crate) fn page(&self) -> Option<&[u8]> { self.ready_page(0) }
 
     /// Takes that page back compressed. The last page of a block seals it.
     pub(crate) fn supply(&mut self, stored: Vec<u8>) -> Result<(), StoreError> {
@@ -62,7 +85,7 @@ impl Press {
         let block = draft.seal_stored(stored).map_err(of_block)?;
         let key = ColdKey::new(&tenant, resolution, start_ms, end_ms, block.hash)?;
         crate::cold::tail_bytes(key.as_str(), &block.bytes, block.bytes.len() as u64)?;
-        self.blocks.try_push(SealedBlock { key, bytes: block.bytes }).map_err(|_| StoreError::Allocation)
+        self.blocks.try_push(SealedBlock { key, bytes: block.bytes, directory: None }).map_err(|_| StoreError::Allocation)
     }
 
     pub(crate) fn is_done(&self) -> bool { self.waiting.is_empty() }

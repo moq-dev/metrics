@@ -27,10 +27,6 @@ const WITH_NATIVE_FFI = ["metrics_block", "metrics_server", "metrics_store"];
 // Shrink-only: drop a crate in the change that makes it pass. Never add one.
 const WITHOUT_NO_MORE_DEFAULT = [];
 const WITH_MODULE_ALLOWANCES = [];
-// Gate tasks that the merge queue does NOT run, each with the quest that ends this. Until then whoever changes what such a
-// task tests runs it by hand. Shrink-only as well.
-const QUEUE_PLATFORM = "linux/aarch64";
-const NOT_QUEUED = { "test-server": "quest/m3/ci-x86-server-gate-and-guard-fixes.md" };
 
 const INPUTS = [
 	"quest.toml",
@@ -55,7 +51,7 @@ function toml(text) {
 // Returns every problem in a repository given as a map from path to text.
 function problems(
 	files,
-	{ osFacing, withNativeFfi, withoutNoMoreDefault, withModuleAllowances, notQueued },
+	{ osFacing, withNativeFfi, withoutNoMoreDefault, withModuleAllowances },
 	exists = (target) => files.has(target) || [...files.keys()].some((key) => key.startsWith(`${target}/`)),
 ) {
 	const found = [];
@@ -96,7 +92,7 @@ function problems(
 			);
 		}
 	}
-	found.push(...repositoryProblems(files, notQueued, exists));
+	found.push(...repositoryProblems(files));
 	return found;
 }
 
@@ -422,26 +418,25 @@ function allowanceProblems(p, text, { lacksDefault, hasModules }) {
 	return found;
 }
 
-function repositoryProblems(files, notQueued, exists) {
+function repositoryProblems(files) {
 	const found = [];
 	// The snek pin selects the MIR format and both code generators.
 	for (const [key, task] of Object.entries(toml(files.get("quest.toml")).tests)) {
 		if (key !== "prove" && key !== "published" && !key.startsWith("test-")) continue;
 		if (!task.paths?.includes("flake.lock")) found.push(`[tests.${key}] paths must include flake.lock`);
 	}
-	// The queue runs the gate on ARM64 Linux alone, so a task that can't run there lands untested.
+	// The queue runs every task on ARM64, and those with this tag on x86-64. A task that neither takes would land untested.
 	const { repo, tests } = toml(files.get("quest.toml"));
-	const isQueued = (task) => (task.platforms ?? repo?.platforms ?? [QUEUE_PLATFORM]).includes(QUEUE_PLATFORM);
 	for (const [key, task] of Object.entries(tests)) {
 		if (task.tier !== "gate") continue;
 		if (task.os || task.arch) found.push(`[tests.${key}] must select hosts with platforms, not os or arch`);
-		if (!isQueued(task) && !Object.hasOwn(notQueued, key)) {
-			found.push(`[tests.${key}] must run on ${QUEUE_PLATFORM}, the only platform of the merge queue`);
+		const platforms = task.platforms ?? repo?.platforms ?? ["linux/aarch64"];
+		const isTagged = task.tags?.includes("x86_64") ?? false;
+		if (platforms.includes("linux/aarch64")) {
+			if (isTagged) found.push(`[tests.${key}] runs on ARM64 in the queue. Remove its x86_64 tag`);
+		} else if (!isTagged || !platforms.includes("linux/x86_64")) {
+			found.push(`[tests.${key}] must run on linux/aarch64, or on linux/x86_64 with the x86_64 tag, to gate the queue`);
 		}
-	}
-	for (const [key, quest] of Object.entries(notQueued)) {
-		if (tests[key]?.tier !== "gate" || isQueued(tests[key])) found.push(`The queue no longer skips ${key}. Remove it from notQueued in tests/crates.mjs`);
-		if (!exists(quest)) found.push(`${key} is in notQueued of tests/crates.mjs without its quest ${quest}`);
 	}
 	if (files.has("Cargo.toml")) found.push("Remove the root Cargo.toml. Rust is generated from rattle/");
 	// A shebang runs, so it is not a comment.
@@ -469,7 +464,6 @@ function selfTest() {
 		withNativeFfi: ["metrics_pure", "metrics_os"],
 		withoutNoMoreDefault: ["metrics_open"],
 		withModuleAllowances: ["metrics_mods"],
-		notQueued: { "test-os": "quest/os.md" },
 	};
 	const allows = (entries) => `mod Allows where\nallowances = [\n${entries}\n]\n`;
 	const allowances = {
@@ -502,7 +496,7 @@ function selfTest() {
 		for (const script of scripts) valid.set(script, "");
 		const other = name === "metrics_open" ? "rattle/metrics_mods/**" : "rattle/metrics_open/**";
 		const paths = ["flake.lock", `rattle/${name}/**`, other, `tests/${short}.rs`, ...scripts, "tests/common/**"];
-		const host = name === "metrics_os" ? 'tags = ["crate"]\nplatforms = ["linux/x86_64"]' : 'tags = ["crate"]';
+		const host = name === "metrics_os" ? 'tags = ["crate","x86_64"]\nplatforms = ["linux/x86_64"]' : 'tags = ["crate"]';
 		tasks += `[tests.test-${short}]\ntier = "gate"\n${host}\nrun = "just test-crate ${name} ${short}${modes[name] ?? ""}"\npaths = ${JSON.stringify(paths)}\n`;
 	}
 	valid.set("quest.toml", tasks);
@@ -526,7 +520,6 @@ function selfTest() {
 	valid.set(`${os}/src/a.rt`, "pub fn confine() { linux::landlock_restrict_self(0, 0); }\nfn key() {}\n");
 	valid.set(`${os}/src/b/mod.rt`, "");
 	valid.set(`${os}/src/b/c.rt`, "");
-	valid.set("quest/os.md", "");
 
 	const edit = (p, from, to) => (files) => {
 		if (!files.get(p).includes(from)) throw new Error(`Self-test fixture ${p} lacks ${from}`);
@@ -558,9 +551,9 @@ function selfTest() {
 		[editTask("test-pure", 'tags = ["crate"]', 'tags = ["crate"]\nplatforms = ["linux/x86_64"]'), "[tests.test-pure] must run on linux/aarch64"],
 		[(files) => files.set("quest.toml", `[repo]\nplatforms = ["linux/x86_64"]\n${files.get("quest.toml")}`), ...["pure", "open", "mods"].map((name) => `[tests.test-${name}] must run on linux/aarch64`)],
 		[editTask("test-pure", 'tags = ["crate"]', 'tags = ["crate"]\nos = ["linux"]\narch = ["x86_64"]'), "must select hosts with platforms"],
-		[editTask("test-os", 'platforms = ["linux/x86_64"]', ""), "The queue no longer skips test-os"],
-		[(_, lists) => (lists.notQueued["test-gone"] = "quest/os.md"), "The queue no longer skips test-gone"],
-		[remove("quest/os.md"), "without its quest quest/os.md"],
+		[editTask("test-os", '"crate","x86_64"', '"crate"'), "[tests.test-os] must run on linux/aarch64"],
+		[editTask("test-os", 'platforms = ["linux/x86_64"]', 'platforms = ["macos/aarch64"]'), "[tests.test-os] must run on linux/aarch64"],
+		[editTask("test-os", 'platforms = ["linux/x86_64"]', ""), "[tests.test-os] runs on ARM64 in the queue"],
 		[
 			edit(`${pure}/snek.toml`, "metrics_open", "metrics_gone"),
 			"Missing rattle/metrics_gone/snek.toml",
@@ -655,7 +648,7 @@ function selfTest() {
 		[append("justfile", "tool:\n    nix --option a 'b c' build github:a/b\n"), "must not run nix build"],
 		[append("justfile", "tool:\n    nix run nixpkgs#tool\n"), "must not run nix build"],
 		[append("justfile", "tool:\n    #!/usr/bin/env -S nix shell nixpkgs#tool\n"), "must not run nix build"],
-		...Object.keys(lists).filter((list) => list !== "notQueued").map((list) => [
+		...Object.keys(lists).map((list) => [
 			(_, lists) => {
 				if (list === "osFacing") lists.osFacing.metrics_gone = {};
 				else lists[list].push("metrics_gone");
@@ -693,7 +686,6 @@ if (process.argv[2] === "--self-test") {
 			withNativeFfi: WITH_NATIVE_FFI,
 			withoutNoMoreDefault: WITHOUT_NO_MORE_DEFAULT,
 			withModuleAllowances: WITH_MODULE_ALLOWANCES,
-			notQueued: NOT_QUEUED,
 		},
 		(target) => existsSync(target),
 	);

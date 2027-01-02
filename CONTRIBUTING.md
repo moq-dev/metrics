@@ -68,4 +68,4 @@ PRs target `main` and land as squash commits, so the PR title becomes the commit
 
 ## Landing
 
-PR branches run no CI. The merge queue checks each squashed pick and runs `nix develop .#check --command just ci --fail-fast` on ARM64 Linux against the combined diff of a protected candidate, using the reusable workflow on `main`. It **doesn't** run `test-server`, which needs x86-64 Linux, until [this quest](quest/m3/ci-x86-server-gate-and-guard-fixes.md) adds a runner. Before a change that reaches `metrics_server` lands, run `just ci` on x86-64 Linux and say so in the PR.
+PR branches run no CI. The merge queue checks each squashed pick and runs `nix develop .#check --command just ci --fail-fast` on ARM64 Linux against the combined diff of a protected candidate, using the reusable workflow on `main`. Tasks that ARM64 can't run carry the `x86_64` tag in `quest.toml` and run beside it on x86-64 Linux. Landing requires both.

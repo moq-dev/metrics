@@ -32,6 +32,8 @@ test-crate crate test_base mode="":
     if [[ $crate == metrics_server ]]; then
         # It calls foreign code, so nothing makes Rust or wasm32 of it. Rattle's compiler makes the program, and the suites run that.
         if [[ -n ${3:-} ]]; then echo "metrics_server takes no test mode" >&2; exit 1; fi
+        # In the queue nothing else on the x86-64 runner gets the compiler.
+        snek toolchain
         snek prove --o3 "$crate"
         mkdir -p "$out/rs"
         cp ".tmp/proofs/$crate" "$out/moq-metrics"

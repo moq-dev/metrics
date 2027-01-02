@@ -157,12 +157,19 @@ fn prepare(config: &ServerConfig) -> Result<(Shared, Directory, Vec<u8>, Vec<Des
     if !foreign::configure(chain.as_slice(), key.as_slice(), clients.as_slice(), config.is_mtls_required) {
         return Err(misused("the certificate, its key and client-authority have to be PEM, and the first two belong together"));
     }
-    let (auth, known) = upkeep::read_auth(&certificates, config.auth.as_str()).map_err(|errno| refused("can't use auth: ", errno))?;
+    let read_auth = || upkeep::read_auth(&certificates, config.auth.as_str()).map_err(|errno| refused("can't use auth: ", errno));
+    let initial = read_auth()?;
     let now = upkeep::now().map_err(|errno| refused("no clock: ", errno))?;
     let store = Store::open(config, &data, words, now).map_err(|error| match error {
         StartError::Config(error) => misused(explain(error)),
         StartError::Fault(fault) => Refused { status: 1, what: "can't bring back the store: ", why: fault.explain() },
     })?;
+    // Validate before touching the store, then renew before announcing readiness
+    // if replay used up the credential check interval.
+    let ready = upkeep::now().map_err(|errno| refused("no clock: ", errno))?;
+    let (auth, known) = if ready.boot_ms.saturating_sub(initial.0.checked_ms) >= metrics_server_core::auth::REVOCATION_MS / 2 {
+        read_auth()?
+    } else { initial };
     for listener in &listeners { net::listen(listener).map_err(|errno| refused("can't listen: ", errno))?; }
     let mut wakes = Vec::new();
     for _ in &listeners {
@@ -200,7 +207,8 @@ fn run(given: &Given) -> Result<(), Refused> {
             let worker = listeners.len();
             scope.spawn(move || or_give_up(shared, "a worker", serve::work(shared, listener, sessions, worker)));
         }
-        scope.spawn(move || or_give_up(shared, "the upkeep", upkeep::keep(shared, certificates, config.auth.as_str(), known)));
+        scope.spawn(move || or_give_up(shared, "credential reload", upkeep::reload(shared, certificates, config.auth.as_str(), known)));
+        scope.spawn(move || or_give_up(shared, "the upkeep", upkeep::keep(shared)));
         scope.spawn(move || or_give_up(shared, "compaction", upkeep::compact(shared, config.compact, config.compact_every_ms)));
         if let Some(load) = load {
             scope.spawn(move || or_give_up(shared, "the load", soak::push(shared, load)));

@@ -74,4 +74,8 @@ replay(api, "metrics_server_core", {
 	clock: (bytes) => String(own.clock_case(word(bytes, 0), word(bytes, 1), word(bytes, 2), word(bytes, 3))),
 });
 api.arena(() => assert.equal(own.served_case(api.copy(new Uint8Array())), true));
+api.arena(() => {
+	assert.equal(own.fresh(10n, 1009n), true);
+	assert.equal(own.fresh(10n, 1010n), false);
+});
 console.log("metrics_server_core wasm32 contract passed");

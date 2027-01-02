@@ -18,6 +18,7 @@ pub const TOO_BIG: Errno = Errno(27);
 const HERE: u32 = 0xffff_ff9c;
 const CLOSE_ON_EXEC: u32 = 0x8_0000;
 const NO_TERMINAL: u32 = 0o400;
+const NONBLOCK: u32 = 0o4000;
 const DIRECTORY: u32 = 0o20_0000;
 const WRITE_ONLY: u32 = 1;
 const READ_WRITE: u32 = 2;
@@ -164,6 +165,26 @@ impl Directory {
     #[unconfined]
     pub fn read(&self, name: &str) -> Result<Vec<u8>, Errno> {
         let file = Descriptor::of(linux::openat(self.number(), Name::new(&[name])?.bytes(), CLOSE_ON_EXEC | NO_TERMINAL, 0))?;
+        Self::contents(&file)
+    }
+
+    /// A named pipe must not hold shutdown hostage waiting for a writer. Check
+    /// the open descriptor so even a concurrent rename cannot swap in a device.
+    #[partial]
+    #[unconfined]
+    pub fn read_policy(&self, name: &str) -> Result<Vec<u8>, Errno> {
+        let file = Descriptor::of(linux::openat(self.number(), Name::new(&[name])?.bytes(), CLOSE_ON_EXEC | NO_TERMINAL | NONBLOCK, 0))?;
+        // Linux x86-64 struct stat, st_mode at offset 24. Require S_IFREG.
+        let mut status = [0; 144];
+        check(linux::fstat(file.number(), &mut status))?;
+        let mode = u16::from_le_bytes([status[24], status[25]]);
+        if mode & 0o170000 != 0o100000 { return Err(INVALID); }
+        Self::contents(&file)
+    }
+
+    #[partial]
+    #[unconfined]
+    fn contents(file: &Descriptor) -> Result<Vec<u8>, Errno> {
         // To the end, and then back.
         let size = check(linux::lseek(file.number(), 0, 2))?;
         if size > MAX_FILE { return Err(TOO_BIG); }

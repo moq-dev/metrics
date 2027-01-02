@@ -21,7 +21,7 @@ The default requires Landlock ABI 4 or later (Linux 6.7+). The ABI reported by t
 | `cert-dir` | required | The directory of the next four |
 | `certificate`, `key` | `server.pem`, `server.key` | The server's own, as PEM |
 | `client-authority` | `clients.pem` | The roots of client certificates |
-| `auth` | `auth.json` | [Who may do what](../metrics_server_core/README.md#who-may-do-what). It is read again every second |
+| `auth` | `auth.json` | [Who may do what](../metrics_server_core/README.md#who-may-do-what). See [credential reload](#credential-reload) |
 | `require-client-certificate` | `false` | Whether the handshake fails without one |
 | `hot-ms`, `raw-ms`, `minute-ms`, `hour-ms` | 15 min, 7 d, 30 d, 400 d | How long the window, raw blocks and both rollups are kept. Each has to be longer than the one before |
 | `flush-ms` | 30 s | The longest that samples are only in the log. Less than `hot-ms` |
@@ -83,10 +83,21 @@ A long pause confirmed by both clocks causes a flush before the server advances 
 
 **Any unconfirmed jump freezes retention until restart**, even when service resumes. Compaction stops planning and deleting blocks. The `retention_frozen` field in `/health` stays true even after the service status returns to `ok`. Check the host clock independently before restarting, and watch free space while expiration is suspended. A restart trusts the host's current time for retention. A future checkpoint keeps its ingestion watermark without moving the new process's query cutoff.
 
+## Credential reload
+
+Replace `auth.json` atomically with a regular file. The server opens the file in nonblocking mode and checks the open descriptor, so a FIFO is rejected without waiting for a writer. A dedicated thread waits 500 ms between checks, independently of the store writer. On a valid change, standard error reports `read auth.json again in … us, checks … ms apart`. The first number includes reading, parsing, publishing and waking workers. The second measures the time between the starts of consecutive checks. Even a whitespace edit invalidates **all** outstanding authorizations, including those of unaffected peers.
+
+Before a response starts, invalidation returns HTTP 503 (`credentials_changed`) and closes the connection. Once delivery starts, the worker cuts it short. Discard an incomplete response and retry with current credentials. The kernel can still deliver bytes it already accepted. A blocked reader can finish later, but its result is discarded. Idle connections authenticate again on each request.
+
+Workers check the table at admission and before every authorized socket write. The check expires after one second on `CLOCK_BOOTTIME`, counting from before opening the file and including suspend. If a read stalls, fails or runs out of memory, or the thread gets too little CPU, **even an operator's `/health` returns HTTP 503 with `{"error":"credentials_stale"}`** once the table expires. This replaces the usual health report. Prometheus endpoints use the same code in their error envelope.
+
+- On a read error the server logs `can't use auth.json` with the error number and a warning that credentials expire. It logs again when the error changes. Restore read access. The next successful check restores service automatically and logs `can use auth.json again`. A blocked or unscheduled thread cannot log the stall itself. Check file I/O and CPU scheduling if the 503 appears without a warning. Linux can still block regular file I/O, which can delay shutdown until the filesystem responds.
+- A readable but malformed edit logs `malformed, keeping the last valid policy` and keeps that policy in force. A revocation in that edit has no effect. Correct the file and check for the reload message.
+
 ## Threads
 
 - Each socket worker owns its listener, `epoll` and TLS sessions. It answers health checks from a snapshot of the last completed store operation. A slow disk read leaves the worker free to serve peers. Check that `now_ms` advances to monitor writer progress. A stuck writer can leave the last status at `ok`.
-- Two readers handle native range queries, PromQL and metadata. A reader takes a cut of the ring and lists blocks with the writer, then returns the writer before reading pages and evaluating the query. Expiration protects the hashes on each active listing alongside live stream leases. Other tenants can still reclaim blocks. A successful credentials reload invalidates pending queries authorized under the previous table (retryable HTTP 503, `credentials_changed`). The next request uses the new table.
+- Two readers handle native range queries, PromQL and metadata. A reader takes a cut of the ring and lists blocks with the writer, then returns the writer before reading pages and evaluating the query. Expiration protects the hashes on each active listing alongside live stream leases. Other tenants can still reclaim blocks.
 - Upkeep checks the clock ten times a second and flushes when due. A single writer serializes log changes, flushes and block retirement. Threads wait for it outside the mutex.
 - Compaction reads and writes blocks separately. It checks for shutdown between pages. With a trusted clock, it can still expire old blocks when writing a new one fails.
 
@@ -123,6 +134,7 @@ TLS is version 1.3 only. A new certificate needs a restart.
 | A Grafana-style sequence of metadata, instant and range requests observes only the subscriber’s data, including classic and native histogram quantiles. | **Tested** over TLS on the ring and again after restart in [promql.mjs](../../tests/metrics_server/promql.mjs). |
 | A stalled block read leaves other tenants and health checks responsive. Slow peers keep their reservations. | **Tested** with a FIFO, a single socket worker and paused TLS readers. |
 | A peer without a credential gets 401, and one that asks for another tenant, for what its credential isn't for, or with a revoked token or certificate gets 403. | **Tested** over TLS, with tokens and client certificates. |
+| Revocation cuts off queued and running queries within one second and interrupts a response already draining. | **Tested** over TLS with both readers blocked on a FIFO, a missing credentials file, shutdown with a FIFO in its place and paused native and PromQL range responses. Scheduling latency and kernel delivery are outside the proof. |
 | With `require-client-certificate`, no request is read from a peer without a certificate of the authority. | **Tested**, also with one of another authority and with TLS 1.2. |
 | No path leads out of the two directories. | **Tested** with symbolic links to files that the same user may read. |
 | Requests that come in pieces, many at once, never end, or aren't HTTP or TLS harm nobody else. | **Tested** over sockets. |

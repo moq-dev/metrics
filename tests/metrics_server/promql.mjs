@@ -20,7 +20,7 @@ function record(time, frames) {
 	return Buffer.concat([u32(payload.length), u32(~payload.length), payload, u32(~crc)]);
 }
 
-async function dashboardData(data, time) {
+async function sampleLog(data, time, populate) {
 	const api = await load();
 	const { metrics_sdk: sdk, metrics_wire: wire, types } = api;
 	const text = (s) => api.copy(new TextEncoder().encode(s));
@@ -40,14 +40,28 @@ async function dashboardData(data, time) {
 		frames.push(api.copyBytes(ok(sdk.encode_batch(1n, BigInt(frames.length + 1), text(scope), text(name), labels(pairs),
 			types.Vec_metrics_sdk_api_BatchSample.make(samples), types.Vec_metrics_sdk_api_BatchEvent.make([])))));
 	});
+	const histogram = (values, scale) => sdk.BatchValue.make("Histogram", {
+		_0: ok(sdk.sketch_histogram(api.copy(new Uint8Array(values.buffer)), scale, 160)),
+	});
+	populate(add, sdk, histogram);
+	mkdirSync(join(data, "log"), { recursive: true });
+	writeFileSync(join(data, "log", "00000000000000000001.log"), record(time, frames));
+}
+
+// One observation per bucket. A range of 6,400 steps repeats this histogram
+// often enough to exceed even a 16 MiB TCP send buffer.
+export function wideHistogram(data, time) {
+	return sampleLog(data, time, (add, sdk, histogram) => {
+		const values = Float64Array.from({ length: 64 }, (_, i) => 2 ** ((i + 0.5) / 64));
+		add("soak0/api", "duration", {}, "DeltaHistogram", () => histogram(values, 6), [0]);
+	});
+}
+
+function dashboardData(add, sdk, histogram) {
 	for (const [le, increase] of [["1", 2n], ["2", 4n], ["+Inf", 4n]]) {
 		add("soak0/api", "duration_bucket", { le, zone: "east" }, "DeltaCounterInt", () => sdk.BatchValue.make("CounterInt", { _0: increase }));
 	}
-	add("soak0/api", "duration", { zone: "east" }, "DeltaHistogram", () => {
-		const values = new Float64Array([2, 2]);
-		const histogram = ok(sdk.sketch_histogram(api.copy(new Uint8Array(values.buffer)), 2, 160));
-		return sdk.BatchValue.make("Histogram", { _0: histogram });
-	});
+	add("soak0/api", "duration", { zone: "east" }, "DeltaHistogram", () => histogram(new Float64Array([2, 2]), 2));
 	add("soak0/api", "queue", { zone: 'west"\\' }, "GaugeInt", (ago) => sdk.BatchValue.make("GaugeInt", { _0: BigInt(8 - ago) }));
 	add("soak1/api", "duration", { secret: "private" }, "GaugeInt", () => sdk.BatchValue.make("GaugeInt", { _0: 99n }));
 	const gauge = (n) => () => sdk.BatchValue.make("GaugeInt", { _0: n });
@@ -64,14 +78,12 @@ async function dashboardData(data, time) {
 	// More than 65,536 points, but only 65 distinct label sets.
 	const dense = Array.from({ length: 1024 }, (_, i) => (1023 - i) / 1000);
 	for (let i = 0; i < 65; i++) add("soak2/api", "dense", { slot: String(i) }, "GaugeInt", gauge(1n), dense);
-	mkdirSync(join(data, "log"), { recursive: true });
-	writeFileSync(join(data, "log", "00000000000000000001.log"), record(time, frames));
 }
 
 export async function dashboard() {
 	const data = fresh("dashboard");
 	const t = Math.floor(Date.now() / 1000) - 2 + 0.007;
-	await dashboardData(data, Math.round(t * 1000));
+	await sampleLog(data, Math.round(t * 1000), dashboardData);
 	for (const source of ["ring", "blocks"]) {
 		const server = await start("serve", data);
 		const read = async (route, params, method = "GET", token = "reader", want = 200) => {

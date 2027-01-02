@@ -1027,6 +1027,20 @@ fn bounded_corrections_need_three_readings_and_a_durable_cut() {
 }
 
 #[test]
+fn credentials_expire_by_boot_time_even_if_the_wall_clock_stops() {
+    for checked in [0, 1, NOW, u64::MAX - SECOND, u64::MAX] {
+        for elapsed in [0, 1, SECOND - 1, SECOND, SECOND + 1] {
+            if let Some(now) = checked.checked_add(elapsed) {
+                assert_eq!(core::fresh(checked, now), elapsed < SECOND);
+            }
+        }
+        if checked != 0 {
+            assert!(!core::fresh(checked, checked - 1));
+        }
+    }
+}
+
+#[test]
 fn backward_correction_keeps_history_staging_and_retention_on_ring_time() {
     let mut server = server(SETTINGS);
     let high = NOW + 9 * SECOND;

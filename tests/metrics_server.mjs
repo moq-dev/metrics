@@ -13,12 +13,40 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { connect } from "node:tls";
 import { CERTS, HOME, LEVELS, LOAD, answer, ask, call, clean, credentials, fresh, growth, health, identity, load, prepare, read, refuses, run, sha256, start, stop, ticks, until } from "./metrics_server/host.mjs";
 
-import { dashboard } from "./metrics_server/promql.mjs";
+import { dashboard, wideHistogram } from "./metrics_server/promql.mjs";
 
 before(prepare);
 after(clean);
 
 const QUICK = ["--flush-ms", "1000", "--hot-ms", "120000", "--compact-every-ms", "700"];
+
+async function paused(server, path, body, token) {
+	const socket = connect({ host: "127.0.0.1", port: server.port, ca: read("root.pem"), servername: "localhost" });
+	await once(socket, "secureConnect");
+	socket.write(`POST ${path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${token}\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`);
+	const [head] = await once(socket, "data");
+	socket.pause();
+	assert.match(head.toString(), /^HTTP\/1.1 200 OK/);
+	const length = Number(/content-length: (\d+)/.exec(head)[1]);
+	assert.ok(length > 16 * 2 ** 20 && length <= 32 * 2 ** 20, String(length));
+	return { socket, length, received: head.length - head.indexOf("\r\n\r\n") - 4 };
+}
+
+async function revokeDuringDelivery(server, own, path, body) {
+	// The header has already gone out. The kernel can still deliver bytes it
+	// accepted before revocation, but the worker must discard the rest.
+	const draining = await paused(server, path, body, "reader");
+	writeFileSync(join(own, "next"), JSON.stringify({ ...credentials, revoked: [...credentials.revoked, sha256("reader")] }));
+	renameSync(join(own, "next"), join(own, "auth.json"));
+	await until("revocation during TLS delivery", () => server.said.includes("read auth.json again"));
+	const closed = new Promise((resolve) => draining.socket.once("close", resolve));
+	draining.socket.on("data", (chunk) => draining.received += chunk.length);
+	draining.socket.on("error", (error) => assert.equal(error.code, "ECONNRESET"));
+	draining.socket.resume();
+	await closed;
+	assert.ok(draining.received < draining.length);
+	assert.equal((await call(server, "POST", path, { token: "reader", body })).status, 403);
+}
 
 describe("moq-metrics", { concurrency: true }, () => {
 	test("nothing starts that isn't safe", { concurrency: true }, async (t) => {
@@ -92,7 +120,7 @@ describe("moq-metrics", { concurrency: true }, () => {
 		await stop(server);
 	});
 
-	test("credentials change while it runs, and a broken file changes nothing", async () => {
+	test("a malformed edit keeps the old policy but an unreadable file expires it", async () => {
 		const own = fresh("certs");
 		mkdirSync(own);
 		for (const name of ["server.pem", "server.key", "clients.pem"]) writeFileSync(join(own, name), read(name));
@@ -113,6 +141,25 @@ describe("moq-metrics", { concurrency: true }, () => {
 		put(JSON.stringify({ ...credentials, revoked: sha256("operator") }));
 		await until("the next complaint", () => complaints() > before);
 		assert.equal(await status(), 403);
+		// Losing the file during a malformed edit must log the new outage.
+		assert.match(again.said, /malformed, keeping the last valid policy/);
+		rmSync(join(own, "auth.json"));
+		await until("read error after parse error", () => again.said.includes("errno 2, credentials expire"));
+		await until("stale credentials", async () => (await status()) === 503);
+		const stale = await call(again, "GET", "/health", { token: "operator" });
+		assert.deepEqual(stale.body, { error: "credentials_stale" });
+		const prom = await call(again, "GET", "/api/v1/query?query=1", { token: "reader" });
+		assert.equal(prom.status, 503);
+		assert.deepEqual(prom.body, { status: "error", errorType: "unavailable", error: "credentials_stale" });
+		const outage = again.said.length;
+		put(JSON.stringify(credentials));
+		await until("operator restored", async () => again.said.slice(outage).includes("can use auth.json again") && (await status()) === 200);
+		// Leave the FIFO in place through SIGTERM. A blocking open would never
+		// report the non-regular file and the reload thread could never join.
+		execFileSync("mkfifo", [join(own, "stalled")]);
+		renameSync(join(own, "stalled"), join(own, "auth.json"));
+		await until("FIFO refused", () => again.said.includes("errno 22, credentials expire"));
+		await until("FIFO cannot renew access", async () => (await status()) === 503);
 		await stop(again);
 	});
 
@@ -205,23 +252,34 @@ describe("moq-metrics", { concurrency: true }, () => {
 		// Occupy both readers across a credential change. Neither an outstanding
 		// snapshot nor a request waiting in the queue may use the revoked grant.
 		const request = () => ask(server, LEVELS, end - 60_000, undefined, { token: "reader" });
-		const metadata = () => call(server, "GET", "/api/v1/labels", { token: "reader" });
-		const active = [request(), metadata()];
+		const certificate = () => call(server, "GET", "/api/v1/labels", { client: "relay" });
+		const active = [request(), certificate()];
 		await until("both readers", async () => (await health(server)).readers === 2);
 		const queued = call(server, "GET", "/api/v1/query?query=frames", { token: "reader" });
-		writeFileSync(join(own, "next"), JSON.stringify({ ...credentials, revoked: [...credentials.revoked, sha256("reader")] }));
+		const relay = credentials.credentials.find((entry) => entry.role === "relay" && entry.certificate_sha256);
+		writeFileSync(join(own, "next"), JSON.stringify({ ...credentials, revoked: [...credentials.revoked, sha256("reader"), relay.certificate_sha256] }));
 		renameSync(join(own, "next"), join(own, "auth.json"));
-		await until("the reload", () => server.said.includes("read auth.json again"));
-		await unblock();
-		for (const response of await Promise.all(active)) {
-			assert.equal(response.status, 503);
-			assert.equal(response.body.error, "credentials_changed");
+		// Revoke access while both readers are still blocked. Waiting until the
+		// FIFO opens would allow a stalled disk to defeat the one-second deadline.
+		try {
+			const results = await Promise.race([Promise.all([...active, queued]), sleep(1000).then(() => null)]);
+			assert.ok(results, "access survived the one-second revocation interval");
+			const pending = results.pop();
+			assert.deepEqual(results[1].body, { status: "error", errorType: "unavailable", error: "credentials_changed" });
+			assert.equal(pending.body.status, "error");
+			for (const response of results) {
+				assert.equal(response.status, 503);
+				assert.equal(response.body.error, "credentials_changed");
+			}
+			// If the socket arrived after reload, the fresh lookup refuses it directly.
+			assert.ok(pending.status === 403 || (pending.status === 503 && pending.body.error === "credentials_changed"));
+			assert.equal((await health(server)).readers, 2);
+		} finally {
+			await unblock();
 		}
-		// If the socket arrived after reload, the fresh lookup refuses it directly.
-		const pending = await queued;
-		assert.ok(pending.status === 403 || (pending.status === 503 && pending.body.error === "credentials_changed"));
 		assert.equal((await request()).status, 403);
-		assert.equal((await health(server)).readers, 0);
+		assert.equal((await certificate()).status, 403);
+		await until("the pins released", async () => (await health(server)).readers === 0);
 		renameSync(file + ".saved", file);
 		const warm = await answer(server, LEVELS, end - 60_000, end);
 		assert.ok(warm.series.length);
@@ -239,7 +297,10 @@ describe("moq-metrics", { concurrency: true }, () => {
 	test("slow TLS readers share a byte budget and give it back", async () => {
 		// A paused client can still drain a whole 9 MB reply into a 16 MiB Linux TCP send buffer.
 		// Keep 600 gauges visible for 2,000 steps so each reply exceeds that buffer.
-		const server = await start("soak", fresh("data"), "--workers", "1", ...load({ series: 2400, tenants: 1, every: 100 }, 0));
+		const own = fresh("certs");
+		mkdirSync(own);
+		for (const name of ["server.pem", "server.key", "clients.pem", "auth.json"]) writeFileSync(join(own, name), read(name));
+		const server = await run(["soak", "--listen", "127.0.0.1:0", "--data-dir", fresh("data"), "--cert-dir", own, "--durability", "frame-log", "--workers", "1", ...load({ series: 2400, tenants: 1, every: 100 }, 0)]);
 		const state = await until("the gauges", async () => {
 			const state = await health(server);
 			return state.samples >= 2400 && state;
@@ -247,17 +308,7 @@ describe("moq-metrics", { concurrency: true }, () => {
 		const start_ms = Math.ceil(state.now_ms / 100) * 100 + 100;
 		const query = "metrics('soak0/**', 'load') | raw | sum by (instance) | every 100ms | stale 5m";
 		const body = JSON.stringify({ query, start_ms, end_ms: start_ms + 200_000 });
-		const slow = async () => {
-			const socket = connect({ host: "127.0.0.1", port: server.port, ca: read("root.pem"), servername: "localhost" });
-			await once(socket, "secureConnect");
-			socket.write(`POST /v1/query HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer operator\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`);
-			const [head] = await once(socket, "data");
-			socket.pause();
-			assert.match(head.toString(), /^HTTP\/1.1 200 OK/);
-			const length = Number(/content-length: (\d+)/.exec(head)[1]);
-			assert.ok(length > 16 * 2 ** 20 && length <= 32 * 2 ** 20, String(length));
-			return socket;
-		};
+		const slow = () => paused(server, "/v1/query", body, "operator");
 		// Each retained body has 32 MiB capacity. Four leave room for a dashboard burst.
 		const sockets = await Promise.all(Array.from({ length: 4 }, slow));
 		const small = () => ask(server, LEVELS, start_ms - 1000, start_ms);
@@ -272,8 +323,24 @@ describe("moq-metrics", { concurrency: true }, () => {
 		assert.equal(refused.status, 503);
 		assert.equal(refused.body.error, "query_busy");
 		assert.equal((await health(server)).status, "ok");
-		for (const socket of sockets) socket.destroy();
+		for (const { socket } of sockets) socket.destroy();
 		await until("a released reservation", async () => (await small()).status === 200);
+		await revokeDuringDelivery(server, own, "/v1/query", body);
+		assert.equal((await small()).status, 200);
+		await stop(server);
+	});
+
+	test("revocation cuts off a PromQL range already draining over TLS", async () => {
+		const own = fresh("certs");
+		mkdirSync(own);
+		for (const name of ["server.pem", "server.key", "clients.pem", "auth.json"]) writeFileSync(join(own, name), read(name));
+		const data = fresh("prom");
+		const t = Math.floor(Date.now() / 1000) - 10;
+		await wideHistogram(data, t * 1000);
+		const server = await run(["serve", "--listen", "127.0.0.1:0", "--data-dir", data, "--cert-dir", own, "--durability", "frame-log"]);
+		const body = new URLSearchParams({ query: "duration", start: t, end: t + 6.399, step: "1ms" }).toString();
+		await revokeDuringDelivery(server, own, "/api/v1/query_range", body);
+		assert.equal((await health(server)).status, "ok");
 		await stop(server);
 	});
 

@@ -167,18 +167,25 @@ impl MetricView {
         Ok(Some(id))
     }
 
-    /// One change of the ring. An error leaves the view wrong, so it has to be built again.
-    pub fn apply(&mut self, ring: &HotRing, plan: &AuthorizedPlan, seeds: &SeededState, delta: &IngestDelta) -> Result<(), QueryError> {
+    pub(crate) fn member(&self, key: SeriesKey) -> Option<u32> { self.index.get(key).checked_sub(2) }
+
+    pub(crate) fn apply(&mut self, ring: &HotRing, plan: &AuthorizedPlan, seeds: &SeededState, delta: &IngestDelta, lookup: &mut Lookup) -> Result<(), QueryError> {
         match delta {
-            IngestDelta::Point { series, cursor, timestamp_ms, value, .. } => {
+            IngestDelta::Point { series, .. } | IngestDelta::Joined { series, .. } => {
                 let Some(id) = self.find(ring, plan, seeds, *series)? else { return Ok(()); };
-                self.evaluator.take(id, *timestamp_ms, *cursor, *value, buckets(ring, *series, *cursor, *value))
-            }
-            IngestDelta::Joined { series, cursor, timestamp_ms, value } => {
-                let Some(id) = self.find(ring, plan, seeds, *series)? else { return Ok(()); };
-                self.evaluator.join(id, *timestamp_ms, *cursor, *value, buckets(ring, *series, *cursor, *value))
+                self.update(ring, id, delta, lookup)
             }
             IngestDelta::SeriesEvicted { series, .. } => self.evict(*series),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn update(&mut self, ring: &HotRing, id: u32, delta: &IngestDelta, lookup: &mut Lookup) -> Result<(), QueryError> {
+        match *delta {
+            IngestDelta::Point { series, cursor, timestamp_ms, value, .. } =>
+                self.evaluator.take(id, timestamp_ms, cursor, value, lookup.buckets(ring, series, cursor, value)),
+            IngestDelta::Joined { series, cursor, timestamp_ms, value } =>
+                self.evaluator.join(id, timestamp_ms, cursor, value, lookup.buckets(ring, series, cursor, value)),
             _ => Ok(()),
         }
     }
@@ -312,12 +319,26 @@ pub(crate) fn drops(ring: &HotRing, plan: &AuthorizedPlan, events: bool) -> (Opt
     (latest, seq)
 }
 
-/// The buckets of a point that the ring just told of.
-fn buckets<'a>(ring: &'a HotRing, key: SeriesKey, cursor: u64, value: PointValue) -> Option<&'a ExpHistogram> {
-    if !matches!(value, PointValue::Histogram) { return None; }
-    let index = ring.first_after(key, cursor.checked_sub(1)?)?;
-    if ring.point_cursor(key, index)? != cursor { return None; }
-    ring.histogram(key, index)
+/// One lookup per delta, shared by metric views and tails, including
+/// negative results when the point was already displaced.
+#[derive(Drop)]
+pub(crate) struct Lookup { resolved: Option<Option<u32>> }
+
+impl Lookup {
+    pub(crate) fn new() -> Lookup { Lookup { resolved: None } }
+
+    pub(crate) fn index(&mut self, ring: &HotRing, key: SeriesKey, cursor: u64) -> Option<u32> {
+        if let Some(index) = self.resolved { return index; }
+        let index = cursor.checked_sub(1).and_then(|before| ring.first_after(key, before))
+            .filter(|at| ring.point_cursor(key, *at) == Some(cursor));
+        self.resolved = Some(index);
+        index
+    }
+
+    fn buckets<'a>(&mut self, ring: &'a HotRing, key: SeriesKey, cursor: u64, value: PointValue) -> Option<&'a ExpHistogram> {
+        if !matches!(value, PointValue::Histogram) { return None; }
+        ring.histogram(key, self.index(ring, key, cursor)?)
+    }
 }
 
 /// The longest prefix of the scope that is in the ring, and the empty one if no other is.

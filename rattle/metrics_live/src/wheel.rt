@@ -1,110 +1,131 @@
-//! When each member of a view is next due. Setting a time relinks a constant number of members, and asking who is due
-//! looks at those in the slots of the time that went by, so a tick costs nothing for members that aren't due.
+//! Radix-16 timing wheel. A deadline goes in the highest nibble
+//! where it differs from the cursor. Within a level occupied digits
+//! are in time order, and every lower level comes before a higher one.
+//! A jump skips empty slots in one bitmap lookup, even across years.
 
 const NONE: u32 = u32::MAX;
-const SLOTS: u64 = 512;
+const LEVELS: usize = 16;
+const SLOTS: usize = 16 * LEVELS;
 
 #[derive(Copy, Clone, Drop)]
 struct Node {
     due_ms: u64,
-    /// The slot that has it in its list, or `NONE`.
     slot: u32,
     next: u32,
     previous: u32,
 }
 
+#[derive(Copy, Clone, Drop)]
+struct Slot {
+    head: u32,
+    // A lower bound if the earliest member was cancelled. An early
+    // wake promotes the slot once, never scans it again at that level.
+    earliest: u64,
+}
+
 #[derive(Drop)]
 pub struct Wheel {
-    heads: Vec<u32>,
+    slots: Vec<Slot>,
     nodes: Vec<Node>,
-    /// How much time one slot stands for.
-    width_ms: u64,
-    /// The turn whose slot is looked at. All that was due in earlier ones is done.
-    turn: u64,
-    resume: u32,
+    digits: [u32; LEVELS],
+    levels: u32,
+    cursor: u64,
+}
+
+fn slot_of(cursor: u64, due: u64) -> u32 {
+    let shift = 63u32.saturating_sub((cursor ^ due).leading_zeros()) & 60;
+    (shift << 2) | ((due >> shift) & 15) as u32
 }
 
 impl Wheel {
-    /// Members are mostly due within `span_ms`. Later ones are looked at once each time the wheel goes around.
-    pub fn new(now_ms: u64, span_ms: u64) -> Option<Wheel> {
-        let mut heads = Vec::new();
-        heads.try_reserve_exact(SLOTS as usize).ok()?;
-        heads.try_resize(SLOTS as usize, NONE).ok()?;
-        let width_ms = (span_ms / SLOTS).saturating_add(1);
-        Some(Wheel { heads, nodes: Vec::new(), width_ms, turn: now_ms.checked_div(width_ms).unwrap_or(0), resume: NONE })
+    pub fn new(now_ms: u64) -> Option<Wheel> {
+        let mut slots = Vec::new();
+        slots.try_resize(SLOTS, Slot { head: NONE, earliest: u64::MAX }).ok()?;
+        Some(Wheel { slots, nodes: Vec::new(), digits: [0; LEVELS], levels: 0, cursor: now_ms })
     }
 
-    /// Makes room for members with numbers below this. `false` without memory.
     pub fn cover(&mut self, bound: u32) -> bool {
         if bound as usize <= self.nodes.len() { return true; }
         self.nodes.try_resize(bound as usize, Node { due_ms: 0, slot: NONE, next: NONE, previous: NONE }).is_ok()
     }
-
-    fn head(&self, turn: u64) -> u32 { self.heads.get((turn % SLOTS) as usize).copied().unwrap_or(NONE) }
 
     pub fn clear(&mut self, id: u32) {
         let Some(node) = self.nodes.get_mut(id as usize) else { return; };
         let Node { slot, next, previous, .. } = *node;
         if slot == NONE { return; }
         node.slot = NONE;
-        if self.resume == id { self.resume = next; }
         if let Some(node) = self.nodes.get_mut(next as usize) { node.previous = previous; }
         if let Some(node) = self.nodes.get_mut(previous as usize) { node.next = next; }
-        else if let Some(head) = self.heads.get_mut(slot as usize) { *head = next; }
+        else if let Some(bucket) = self.slots.get_mut(slot as usize) {
+            bucket.head = next;
+            if next == NONE {
+                bucket.earliest = u64::MAX;
+                let level = slot >> 4;
+                if let Some(bits) = self.digits.get_mut(level as usize) {
+                    *bits &= !(1u32 << (slot & 15));
+                    if *bits == 0 { self.levels &= !(1u32 << (level & 15)); }
+                }
+            }
+        }
     }
 
     pub fn set(&mut self, id: u32, due_ms: u64) {
-        let turn = due_ms.checked_div(self.width_ms).unwrap_or(0).max(self.turn);
-        let slot = (turn % SLOTS) as u32;
-        if let Some(node) = self.nodes.get_mut(id as usize) {
-            if node.slot == slot { node.due_ms = due_ms; return; }
-        }
-        self.clear(id);
-        let next = self.head(turn);
+        let due_ms = due_ms.max(self.cursor);
+        let slot = slot_of(self.cursor, due_ms);
         let Some(node) = self.nodes.get_mut(id as usize) else { return; };
-        *node = Node { due_ms, slot, next, previous: NONE };
-        if let Some(node) = self.nodes.get_mut(next as usize) { node.previous = id; }
-        if let Some(head) = self.heads.get_mut(slot as usize) { *head = id; }
-    }
-
-    /// Goes back to the first member that may be due by now. After a long pause each slot is looked at once.
-    pub fn start(&mut self, now_ms: u64) {
-        let now = now_ms.checked_div(self.width_ms).unwrap_or(0);
-        self.turn = self.turn.max(now.saturating_sub(SLOTS));
-        self.resume = self.head(self.turn);
-    }
-
-    /// No member is due before this. It may be too early, but never by more than what one turn of a slot takes to tell.
-    pub fn idle_until(&self) -> u64 {
-        for ahead in 0..SLOTS {
-            let turn = self.turn.saturating_add(ahead);
-            let mut at = self.head(turn);
-            let mut first = u64::MAX;
-            for _ in 0..self.nodes.len() {
-                let Some(node) = self.nodes.get(at as usize) else { break; };
-                first = first.min(node.due_ms);
-                at = node.next;
-            }
-            // Those that are due after a whole turn of the wheel are looked at again then.
-            if first != u64::MAX { return first.min(turn.saturating_add(1).saturating_mul(self.width_ms)); }
+        if node.slot == slot {
+            node.due_ms = due_ms;
+            if let Some(bucket) = self.slots.get_mut(slot as usize) { bucket.earliest = bucket.earliest.min(due_ms); }
+            return;
         }
-        u64::MAX
+        if node.slot != NONE { self.clear(id); }
+        let Some(bucket) = self.slots.get_mut(slot as usize) else { return; };
+        let next = bucket.head;
+        bucket.head = id;
+        bucket.earliest = bucket.earliest.min(due_ms);
+        if next == NONE {
+            let level = slot >> 4;
+            if let Some(bits) = self.digits.get_mut(level as usize) { *bits |= 1u32 << (slot & 15); }
+            self.levels |= 1u32 << (level & 15);
+        } else if let Some(node) = self.nodes.get_mut(next as usize) { node.previous = id; }
+        if let Some(node) = self.nodes.get_mut(id as usize) { *node = Node { due_ms, slot, next, previous: NONE }; }
     }
 
-    /// Takes out the next member that is due by now. The caller sets it again for a later time, or not at all.
+    fn first(&self) -> Option<u32> {
+        let level = self.levels.trailing_zeros();
+        let digit = self.digits.get(level as usize)?.trailing_zeros();
+        Some((level << 4) | digit)
+    }
+
+    pub fn idle_until(&self) -> u64 {
+        self.first().and_then(|slot| self.slots.get(slot as usize)).map_or(u64::MAX, |bucket| bucket.earliest)
+    }
+
+    /// Consume a due head directly, including entire synchronized batches.
+    /// Only split a coarse slot when it may hide an earlier deadline behind
+    /// a future head. All its members move strictly down, so at most fifteen
+    /// splits expose the next deadline. No work depends on elapsed time.
     pub fn next_due(&mut self, now_ms: u64) -> Option<u32> {
-        let now = now_ms.checked_div(self.width_ms).unwrap_or(0);
-        for _ in 0..=SLOTS + 1 {
-            for _ in 0..self.nodes.len() {
-                let id = self.resume;
-                let Some(node) = self.nodes.get(id as usize) else { break; };
-                let is_due = node.due_ms <= now_ms;
-                self.resume = node.next;
-                if is_due { self.clear(id); return Some(id); }
+        for _ in 0..LEVELS {
+            let Some(slot) = self.first() else { self.cursor = self.cursor.max(now_ms); return None; };
+            let bucket = *self.slots.get(slot as usize)?;
+            let due = self.nodes.get(bucket.head as usize)?.due_ms;
+            if due <= now_ms { self.clear(bucket.head); return Some(bucket.head); }
+            let shift = (slot >> 2) & 60;
+            let start = (due >> shift) << shift;
+            if bucket.earliest > now_ms || shift == 0 {
+                // Stop before the first occupied interval, so its digit
+                // stays above the cursor even if its first deadline is late.
+                self.cursor = self.cursor.max(now_ms.min(start.saturating_sub(1)));
+                return None;
             }
-            if self.turn >= now { return None; }
-            self.turn = self.turn.saturating_add(1);
-            self.resume = self.head(self.turn);
+            self.cursor = start;
+            for _ in 0..self.nodes.len() {
+                let head = self.slots.get(slot as usize)?.head;
+                let Some(node) = self.nodes.get(head as usize) else { break; };
+                let time = node.due_ms;
+                self.set(head, time);
+            }
         }
         None
     }

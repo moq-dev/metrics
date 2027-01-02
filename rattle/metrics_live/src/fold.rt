@@ -37,13 +37,19 @@ pub struct Fold {
     pub series: u64,
     /// Those of them that `count` counts one by one.
     singles: u64,
-    sum: ExactSum,
-    /// How many series have each value.
-    extrema: Order<u64, u32>,
-    distinct: Order<String, u32>,
-    buckets: Buckets,
+    state: State,
     /// Whether the buckets are being merged again from what the series have.
     pub is_merging: bool,
+}
+
+/// Keep the large histogram scratch space out of every scalar group.
+/// The quantile variant owns exactly one fallibly allocated bucket set.
+#[derive(Drop)]
+enum State {
+    Sum(ExactSum),
+    Extrema(Order<u64, u32>),
+    Distinct(Order<String, u32>),
+    Quantile(Vec<Buckets>),
 }
 
 fn no_buckets() -> Buckets { Buckets { merged: None, scratch: Scratch::new(), count: 0, scales: [0; SCALES], widest: 0, is_broken: false, is_lost: false } }
@@ -111,11 +117,22 @@ impl Buckets {
 
 impl Fold {
     /// The seed is one that no peer knows.
-    pub fn new(seed: u64) -> Fold {
-        Fold {
-            series: 0, singles: 0, sum: ExactSum::new(), extrema: Order::new(seed), distinct: Order::new(seed), buckets: no_buckets(), is_merging: false,
-        }
+    pub fn new(seed: u64, combine: Combine) -> Result<Fold, QueryError> {
+        let state = match combine {
+            Combine::Least | Combine::Most => State::Extrema(Order::new(seed)),
+            Combine::Distinct => State::Distinct(Order::new(seed)),
+            Combine::Quantile(_) => {
+                let mut buckets = Vec::new();
+                buckets.try_reserve_exact(1).map_err(|_| QueryError::Allocation)?;
+                buckets.try_push(no_buckets()).map_err(|_| QueryError::Allocation)?;
+                State::Quantile(buckets)
+            }
+            _ => State::Sum(ExactSum::new()),
+        };
+        Ok(Fold { series: 0, singles: 0, state, is_merging: false })
     }
+
+    pub fn sums(&self) -> bool { matches!(self.state, State::Sum(_)) }
 
     pub fn arrive(&mut self, is_single: bool) {
         self.series = self.series.saturating_add(1);
@@ -129,72 +146,90 @@ impl Fold {
 
     /// An error leaves the group wrong, so its view is built again.
     pub fn add(&mut self, amount: Amount, histograms: &Points) -> Result<(), QueryError> {
-        match amount {
-            Amount::Count(value) => self.sum.add_whole(value as i128),
-            Amount::Whole(value) => self.sum.add_whole(value as i128),
-            Amount::Float(value) => {
-                if !self.sum.widen() { return Err(QueryError::Allocation); }
-                self.sum.add_float(value);
+        match (&mut self.state, amount) {
+            (State::Sum(sum), Amount::Count(value)) => sum.add_whole(value as i128),
+            (State::Sum(sum), Amount::Whole(value)) => sum.add_whole(value as i128),
+            (State::Sum(sum), Amount::Float(value)) => {
+                if !sum.widen() { return Err(QueryError::Allocation); }
+                sum.add_float(value);
             }
-            Amount::Buckets(id) => if let Some(histogram) = histograms.get(id) { self.buckets.add(histogram)?; },
-            Amount::End => (),
+            (State::Quantile(buckets), Amount::Buckets(id)) => {
+                if let Some(one) = histograms.get(id) { buckets.get_mut(0).ok_or(QueryError::Invalid)?.add(one)?; }
+            }
+            _ => (),
         }
         Ok(())
     }
 
     pub fn take(&mut self, amount: Amount, histograms: &Points) -> Result<(), QueryError> {
-        match amount {
-            Amount::Count(value) => self.sum.take_whole(value as i128),
-            Amount::Whole(value) => self.sum.take_whole(value as i128),
-            Amount::Float(value) => self.sum.take_float(value),
-            Amount::Buckets(id) => if let Some(histogram) = histograms.get(id) { self.buckets.take(histogram)?; },
-            Amount::End => (),
+        match (&mut self.state, amount) {
+            (State::Sum(sum), Amount::Count(value)) => sum.take_whole(value as i128),
+            (State::Sum(sum), Amount::Whole(value)) => sum.take_whole(value as i128),
+            (State::Sum(sum), Amount::Float(value)) => sum.take_float(value),
+            (State::Quantile(buckets), Amount::Buckets(id)) => {
+                if let Some(one) = histograms.get(id) { buckets.get_mut(0).ok_or(QueryError::Invalid)?.take(one)?; }
+            }
+            _ => (),
         }
         Ok(())
     }
 
-    pub fn needs_merge(&self, is_thorough: bool) -> bool { self.buckets.needs_merge(is_thorough) }
-    pub fn forget_buckets(&mut self) { self.buckets.clear(); self.is_merging = true; }
+    pub fn needs_merge(&self, is_thorough: bool) -> bool {
+        let State::Quantile(buckets) = &self.state else { return false; };
+        buckets.first().map_or(false, |one| one.needs_merge(is_thorough))
+    }
+
+    pub fn forget_buckets(&mut self) {
+        if let State::Quantile(buckets) = &mut self.state {
+            if let Some(one) = buckets.get_mut(0) { one.clear(); self.is_merging = true; }
+        }
+    }
+
     /// What still doesn't merge won't until something is taken out.
-    pub fn settle_buckets(&mut self) { self.buckets.is_lost = false; self.is_merging = false; }
+    pub fn settle_buckets(&mut self) {
+        if let State::Quantile(buckets) = &mut self.state {
+            if let Some(one) = buckets.get_mut(0) { one.is_lost = false; self.is_merging = false; }
+        }
+    }
 
     pub fn add_extreme(&mut self, order: u64) -> Result<(), QueryError> {
-        if let Some(count) = self.extrema.get_mut(&order) { *count = count.saturating_add(1); return Ok(()); }
-        if self.extrema.insert(order, 1) { Ok(()) } else { Err(QueryError::Allocation) }
+        let State::Extrema(extrema) = &mut self.state else { return Err(QueryError::Invalid); };
+        if extrema.increment(order) { Ok(()) } else { Err(QueryError::Allocation) }
     }
 
     pub fn take_extreme(&mut self, order: u64) {
-        if let Some(count) = self.extrema.get_mut(&order) {
-            if *count > 1 { *count = *count - 1; return; }
-        }
-        self.extrema.remove(&order);
+        if let State::Extrema(extrema) = &mut self.state { extrema.decrement_or_remove(order); }
     }
 
     pub fn add_distinct(&mut self, value: &String) -> Result<(), QueryError> {
-        if let Some(count) = self.distinct.get_mut(value) { *count = count.saturating_add(1); return Ok(()); }
+        let State::Distinct(distinct) = &mut self.state else { return Err(QueryError::Invalid); };
+        if let Some(count) = distinct.get_mut(value) { *count = count.saturating_add(1); return Ok(()); }
         let mut owned = String::new();
         owned.try_push_str(value.as_str()).map_err(|_| QueryError::Allocation)?;
-        if self.distinct.insert(owned, 1) { Ok(()) } else { Err(QueryError::Allocation) }
+        if distinct.insert(owned, 1) { Ok(()) } else { Err(QueryError::Allocation) }
     }
 
     pub fn take_distinct(&mut self, value: &String) {
-        if let Some(count) = self.distinct.get_mut(value) {
+        let State::Distinct(distinct) = &mut self.state else { return (); };
+        if let Some(count) = distinct.get_mut(value) {
             if *count > 1 { *count = *count - 1; return; }
         }
-        self.distinct.remove(value);
+        distinct.remove(value);
     }
 
     /// Whether nothing was counted since `restart`.
-    pub fn is_zero(&self) -> bool { self.sum.is_zero() }
+    pub fn is_zero(&self) -> bool { matches!(&self.state, State::Sum(sum) if sum.is_zero()) }
 
     /// The sum of whole numbers starts over, for counts of one step.
-    pub fn restart(&mut self) { self.sum = ExactSum::new(); }
+    pub fn restart(&mut self) { if let State::Sum(sum) = &mut self.state { *sum = ExactSum::new(); } }
 
     /// What the group's row says, or nothing if no number does, as for a quantile of no observations.
     pub fn value(&self, spec: &Spec) -> Result<Option<Finite>, QueryError> {
         if let Combine::Quantile(parts) = spec.combine {
-            if self.buckets.is_broken { return Ok(None); }
-            let Some(merged) = &self.buckets.merged else { return Ok(None); };
+            let State::Quantile(buckets) = &self.state else { return Err(QueryError::Invalid); };
+            let buckets = buckets.first().ok_or(QueryError::Invalid)?;
+            if buckets.is_broken { return Ok(None); }
+            let Some(merged) = &buckets.merged else { return Ok(None); };
             let q = Finite::new(number(parts as u64) / number(1_000_000)).ok_or(QueryError::Invalid)?;
             return merged.quantile(q);
         }
@@ -202,17 +237,17 @@ impl Fold {
     }
 
     fn scalar(&self, spec: &Spec) -> Option<Finite> {
-        match spec.combine {
-            Combine::Sum | Combine::Average => spec.scaled(&self.sum, self.series),
-            Combine::Count => {
-                let observations = self.sum.value()?;
+        match (&self.state, spec.combine) {
+            (State::Sum(sum), Combine::Sum | Combine::Average) => spec.scaled(sum, self.series),
+            (State::Sum(sum), Combine::Count) => {
+                let observations = sum.value()?;
                 if self.singles == 0 { return Some(observations); }
                 Finite::new(observations.get() + number(self.singles))
             }
-            Combine::Least => of_order(*self.extrema.at(self.extrema.after(None)?)?.0),
-            Combine::Most => of_order(*self.extrema.at(self.extrema.before(None)?)?.0),
-            Combine::Distinct => Finite::new(number(self.distinct.len() as u64)),
-            Combine::Quantile(_) => None,
+            (State::Extrema(extrema), Combine::Least) => of_order(*extrema.at(extrema.after(None)?)?.0),
+            (State::Extrema(extrema), Combine::Most) => of_order(*extrema.at(extrema.before(None)?)?.0),
+            (State::Distinct(distinct), Combine::Distinct) => Finite::new(number(distinct.len() as u64)),
+            _ => None,
         }
     }
 }

@@ -35,7 +35,7 @@ fn keys(plan: &AuthorizedPlan) -> &[GroupKey] {
 
 impl Tally {
     pub fn new(plan: &AuthorizedPlan, seeds: &SeededState, max_groups: u32, now_ms: u64) -> Tally {
-        Tally { spec: Spec::new(RateOp::Raw, &AggregateOp::Sum, plan.window().staleness_ms), table: Table::new(seeds, None, max_groups), seen_ms: Vec::new(), pending: Vec::new(), wheel: None, folded: 0, is_restarted: false, now_ms }
+        Tally { spec: Spec::new(RateOp::Raw, &AggregateOp::Sum, plan.window().staleness_ms), table: Table::new(seeds, None, max_groups, crate::spec::Combine::Sum), seen_ms: Vec::new(), pending: Vec::new(), wheel: None, folded: 0, is_restarted: false, now_ms }
     }
 
     pub fn group_count(&self) -> u32 { self.table.len() }
@@ -52,7 +52,7 @@ impl Tally {
         let name = route::name_of(series, plan, keys(plan))?;
         let bound = (self.table.bound() as usize).saturating_add(1);
         if self.seen_ms.len() < bound { self.seen_ms.try_resize(bound, 0u64).map_err(|_| QueryError::Allocation)?; }
-        if self.wheel.is_none() { self.wheel = Wheel::new(self.now_ms, self.spec.stale_ms); }
+        if self.wheel.is_none() { self.wheel = Wheel::new(self.now_ms); }
         let wheel = self.wheel.as_mut().ok_or(QueryError::Allocation)?;
         if !wheel.cover(self.table.bound().saturating_add(1)) { return Err(QueryError::Allocation); }
         self.pending.try_reserve(1).map_err(|_| QueryError::Allocation)?;
@@ -79,7 +79,6 @@ impl Tally {
     /// Lets go of groups that were silent for too long.
     pub fn advance(&mut self) {
         let Some(wheel) = &mut self.wheel else { return; };
-        wheel.start(self.now_ms);
         for _ in 0..self.table.len() {
             let Some(id) = wheel.next_due(self.now_ms) else { break; };
             if let Some(fold) = self.table.fold_mut(id) { fold.leave(true); }

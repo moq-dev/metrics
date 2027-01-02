@@ -790,11 +790,10 @@ fn batch_of(ring: &HotRing, query: &Query, now: u64) -> Answer {
                 Rate::Delta(_) => points
                     .first()
                     .map(|first| points.last().unwrap().1 - first.1),
-                // The exact accumulator starts at +0 even when a still-active
-                // counter has no points in the window. f64::sum starts at -0.
-                Rate::Increase(_) => Some(points.iter().fold(0.0, |sum, it| sum + it.1)),
-                Rate::Rate(ms) => {
-                    Some(points.iter().map(|it| it.1).sum::<f64>() * 1000.0 / ms as f64)
+                // The inputs are eighths. Accumulate them before applying the
+                // rate so the scan never has to undo a rounded division.
+                Rate::Increase(_) | Rate::Rate(_) => {
+                    Some(points.iter().fold(0.0, |sum, it| sum + it.1))
                 }
             }),
         }
@@ -807,26 +806,19 @@ fn batch_of(ring: &HotRing, query: &Query, now: u64) -> Answer {
     }
     for (name, group) in groups {
         let numbers = group.values.iter().flatten().copied();
-        // Rates are only scaled once they are added up, so this has to add up what they were before.
-        let sum = match query.rate {
-            Rate::Rate(ms) => numbers
-                .clone()
-                .map(|it| it * ms as f64 / 1000.0)
-                .sum::<f64>(),
-            _ => numbers.clone().sum::<f64>(),
-        };
-        let scaled = match query.rate {
+        let scale = |sum: f64| match query.rate {
             Rate::Rate(ms) => sum * 1000.0 / ms as f64,
             _ => sum,
         };
+        let scaled = scale(numbers.clone().fold(0.0, |sum, value| sum + value));
         let observed = group.histograms.iter();
         let value = match query.aggregate {
             Aggregate::Sum => {
                 Some(scaled + observed.map(|(summary, _)| summary.sum.get()).sum::<f64>())
             }
             Aggregate::Avg => Some(scaled / group.values.len() as f64),
-            Aggregate::Min => numbers.reduce(f64::min),
-            Aggregate::Max => numbers.reduce(f64::max),
+            Aggregate::Min => numbers.map(scale).reduce(f64::min),
+            Aggregate::Max => numbers.map(scale).reduce(f64::max),
             Aggregate::Count => Some(
                 group.values.len() as f64
                     + observed
@@ -865,13 +857,6 @@ fn quantile(parts: &[(HistogramSummary, Vec<BucketRun>)], milli: u32) -> Option<
     value.map(|value| value.get())
 }
 
-fn close(one: Option<f64>, two: Option<f64>) -> bool {
-    match (one, two) {
-        (Some(one), Some(two)) => (one - two).abs() <= 1e-9 * one.abs().max(two.abs()),
-        (one, two) => one.is_none() && two.is_none(),
-    }
-}
-
 /// Holds what a reader has against the batch answer.
 fn check(query: &Query, got: &BTreeMap<Vec<Key>, Option<f64>>, want: &Answer, what: &str) {
     let context = || {
@@ -884,7 +869,12 @@ fn check(query: &Query, got: &BTreeMap<Vec<Key>, Option<f64>>, want: &Answer, wh
     for (name, value) in got {
         let expected = want.rows.get(name);
         assert!(expected.is_some(), "no group {name:?}: {}", context());
-        assert!(close(*value, *expected.unwrap()), "{name:?}: {}", context());
+        assert_eq!(
+            value.map(f64::to_bits),
+            expected.unwrap().map(f64::to_bits),
+            "{name:?}: {}",
+            context()
+        );
     }
     let Some((k, by_value)) = query.top else {
         assert_eq!(got.len(), want.rows.len(), "{}", context());
@@ -917,7 +907,7 @@ fn check(query: &Query, got: &BTreeMap<Vec<Key>, Option<f64>>, want: &Answer, wh
         sorted(want.rows.values().copied().collect()),
     );
     for (one, two) in had.iter().zip(&all) {
-        assert!(one == two || close(Some(*one), Some(*two)), "{}", context());
+        assert_eq!(one.to_bits(), two.to_bits(), "{}", context());
     }
 }
 
@@ -1448,6 +1438,63 @@ fn the_extremes_go_with_the_series_that_have_them() {
     f.end("cdn/c", "load", &[]);
     f.tick(1, most, &mut max).unwrap();
     assert_eq!(max.only(), Some(4.0));
+}
+
+#[test]
+fn a_long_window_expires_each_deadline_once_across_radix_boundaries() {
+    let mut f = Fixture::roomy();
+    let (id, mut reader) = f.view("metrics('cdn/**', 'load') | raw | sum | stale 15m");
+    // The oldest deadline is cancelled. The remaining times share successively
+    // shorter prefixes of the millisecond clock, with ties and a large jump.
+    let mut due = BTreeMap::new();
+    for (n, offset) in [0, 1, 15, 16, 17, 255, 256, 4095, 4096, 4096, 65535, 65536]
+        .into_iter()
+        .enumerate()
+    {
+        f.now = NOW + offset;
+        let scope = format!("cdn/s{n}");
+        f.gauge(&scope, "load", &[], 1.0);
+        f.advance();
+        due.insert(scope, f.now + 900_000);
+    }
+    f.gauge("cdn/s0", "load", &[], 1.0);
+    f.advance();
+    due.insert("cdn/s0".to_owned(), f.now + 900_000);
+    let times: BTreeSet<_> = due.values().flat_map(|at| [at - 1, *at]).collect();
+    for now in times {
+        f.now = now;
+        alloc::needs_no_memory(|| f.advance());
+        reader.read(&f.engine.frame(id).unwrap());
+        let active = due.values().filter(|at| **at > now).count();
+        if active == 0 {
+            assert!(reader.rows.is_empty());
+        } else {
+            assert_eq!(reader.only(), Some(active as f64), "{now}");
+        }
+    }
+}
+
+#[test]
+fn delta_extrema_reuse_existing_ranks_without_allocating_an_exact_sum() {
+    let mut f = Fixture::roomy();
+    let (id, mut reader) = f.view("metrics('cdn/**', 'load') | delta(10s) | min | stale 1m");
+    // Keep both ranks present. Introducing a new rank can grow the ordered index.
+    for scope in ["cdn/a", "cdn/b", "cdn/c"] {
+        f.gauge(scope, "load", &[], 0.125);
+    }
+    f.advance();
+    f.now += 1000;
+    f.gauge("cdn/b", "load", &[], -1.75);
+    f.advance();
+    f.now += 1000;
+    f.gauge("cdn/a", "load", &[], -1.75);
+    alloc::needs_no_memory(|| f.advance());
+    assert_eq!(f.tick(0, id, &mut reader), Ok(0));
+    assert_eq!(reader.only(), Some(-1.875));
+    f.now += 8000;
+    alloc::needs_no_memory(|| f.advance());
+    assert_eq!(f.tick(0, id, &mut reader), Ok(0));
+    assert_eq!(reader.only().unwrap().to_bits(), 0);
 }
 
 #[test]
@@ -3484,6 +3531,44 @@ fn quality(engine: &mut Engine, id: ViewId) -> u8 {
         .meta()
         .quality
         .bits()
+}
+
+#[test]
+fn filtered_events_advance_the_cursor_but_never_hide_an_unseen_eviction() {
+    let mut f = Fixture::new(
+        LimitsConfig {
+            max_events: 1,
+            max_events_per_scope: 1,
+            ..roomy()
+        },
+        LiveConfig::new(),
+    );
+    let (metric, _) = f.view("metrics('cdn/**', 'load') | raw | sum");
+    let (exact, mut selected) = f.view("events('cdn/**', 'chosen')");
+    let (all, mut every) = f.view("events('cdn/**')");
+    let tail = f.tail("events('cdn/**', 'chosen')");
+    // Drain without sealing the tail. Its cursor must include this skipped event.
+    f.event(1, "cdn/a", "other", &[]);
+    f.engine.absorb(&mut f.ring, clock(f.now)).unwrap();
+    f.event(2, "cdn/a", "chosen", &[]);
+    assert_eq!(f.tick(1, exact, &mut selected), Ok(0));
+    assert_eq!(selected.events.len(), 1);
+    assert_eq!(selected.events[0].seq, 2);
+    assert_eq!(f.tick(0, all, &mut every), Ok(0));
+    assert_eq!(every.events.len(), 2);
+    let (held, marks) = read_tail(&f.engine.tail_frame(tail).unwrap());
+    assert_eq!(held.len(), 1);
+    assert!(marks.is_empty());
+    // Neither stored event matches. The first one vanishes in the same drain.
+    f.now += 1000;
+    f.event(3, "cdn/a", "other", &[]);
+    f.event(4, "cdn/a", "other", &[]);
+    f.advance();
+    assert_eq!(quality(&mut f.engine, exact), SHED);
+    assert_eq!(quality(&mut f.engine, metric), 0);
+    let (held, marks) = read_tail(&f.engine.tail_frame(tail).unwrap());
+    assert!(held.is_empty());
+    assert_eq!(marks["cdn/a"], SHED);
 }
 
 #[test]

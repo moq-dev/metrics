@@ -1,67 +1,53 @@
-# [M] Eliminate O(V) fan-out and wheel pile-up in metrics_live
+# [M] Reduce per-member work in live windows and synchronized expiry
 
 ## Goal
 
-Push `rattle/metrics_live` toward single-core hardware limits for incremental materialized views and synchronized window expiry:
-- Cut `just bench-live` 20-view per-sample apply cost from the measured **1,792 ns/sample** (~9,850 cycles/sample on 5.5 GHz x86-64) to **≤ 400 ns/sample** (≥ 4.5× speedup).
-- Cut synchronized 10,000-series expiry latency from the measured **7.7–8.7 ms** (11 ms on Neoverse-V3) to **≤ 1.5 ms** (≥ 5× speedup), with zero heap allocations on steady-state histogram merges and expiries.
-
-Non-goals: weakening `metrics_live`'s `#![never_panics]`, `#![total]`, `no_more` / `fallible_allocations`, or grant/scope confinement proofs, or changing `ML01` frame binary compatibility.
+On the frozen `just bench-live` workloads, bring spread apply for 20 views down to **400 ns/sample** and synchronized expiry over 10,000 series to **1.5 ms**. Keep steady histogram merges and expiries allocation-free. Preserve bit-exact results, ML01 compatibility, grant and scope confinement, totality, panic freedom and fallible allocation.
 
 ## Plan
 
-The frozen benchmark in [#171](https://github.com/moq-dev/metrics/pull/171) adds 80 distinct absent metric names to the same spread traffic, keeping the matching views fixed. Use the emitted benchmark's `--focused` flag for the three timed workloads. Build with the same `just bench-live` recipe on each side, retain the executables and run them alternately through one gate on the same core. The 20-view spread apply measurement includes expiry between ticks. The synchronized column is the median of the per-run median advances before the next second, excluding frames.
+[PR #190](https://github.com/moq-dev/metrics/pull/190) routes points by metric and ring slot and events by kind, fuses updates, specializes group state, packs ordered links and schedules deadlines on a radix wheel. The 80 additional absent names now cost little. Both absolute targets remain open.
 
-On an Intel Core Ultra 7 270K Plus P-core (48 KiB L1d, 3 MiB L2, shared 36 MiB L3, up to 5.5 GHz), the targets allow at most 2,200 cycles/sample and 825 cycles/series for simultaneous expiry. A 24-byte index entry per series and view costs 4.8 MB across 20 views or 24 MB across 100, before the members and their rings. Sequential access alone touches about 7.5 or 37.5 distinct 64-byte lines per sample just for these tables. A baseline `perf stat` counted 234M cache misses across 1.2M samples including setup, ingest and teardown. The baseline profile put 8.9% of cycles in `Evaluator::take` and 8.2% in `MetricView::find` across all three workloads. Profile again after each change.
-
-Five alternating pairs per step except where noted, median [min, max]. Compare only within a row on this shared host.
+Five alternating pairs on one Intel Core Ultra 7 270K Plus P-core per comparison, median [min, max]. Compare within rows only. The 20-view spread measurement includes expiry between ticks. The synchronized measurement excludes frame construction.
 
 | Change | 20 spread ns/sample | 20 synchronized expiry µs | 100 spread ns/sample |
 | --- | --- | --- | --- |
-| Recycled points and sparse merge | 2157 [1869, 2693] → 1648 [1461, 1927] | 9269 [8786, 10491] → 7024 [6624, 7881] | 3094 [2617, 3837] → 2630 [2410, 3666] |
-| Covered intervals in place | 1502 [1483, 1670] → 1382 [1330, 1456] | 6691 [6399, 6840] → 5872 [5630, 6117] | 2343 [2275, 2564] → 2169 [1946, 2645] |
-| Eager per-delta lookup (reverted, 5 AB + 5 BA) | 1399.5 [1294, 1553] → 1404.5 [1263, 1610] | 5722.5 [5328, 6744] → 5728 [5404, 6163] | 2168.5 [1929, 2555] → 2072.5 [1790, 2434] |
-| Before review vs frozen baseline | 2879 [1980, 3388] → 2098 [1486, 2274] | 13369 [9572, 13772] → 7501 [5863, 8799] | 3725 [2987, 4888] → 3284 [2113, 4255] |
-| After review vs frozen baseline | 1867 [1767, 2160] → 1583 [1298, 2313] | 8832 [8492, 12667] → 5894 [5773, 8087] | 2585 [2310, 3305] → 2110 [1966, 2699] |
-| With #147 on both sides (5 AB + 5 BA) | 2106 [1858, 4050] → 1512 [1369, 2003] | 10113 [8539, 16519] → 6227.5 [5788, 9964] | 3222 [2590, 4071] → 2595 [2049, 5782] |
+| Subscriber routing | 1305 [1106, 1492] → 1271 [1039, 1291] | 5806 [5609, 6296] → 4956 [4928, 5599] | 2043 [1768, 2340] → 1236 [1079, 1557] |
+| Fused update and folds | 1157 [1004, 1176] → 1001 [834, 1069] | 4287 [4036, 4440] → 4048 [4020, 4432] | 1181 [1151, 1234] → 1021 [855, 1067] |
+| Ordered links, names and frame reads | 1229 [1196, 1338] → 1087 [1016, 1196] | 5285 [5078, 6013] → 5221 [5183, 5443] | 1270 [1058, 1448] → 1156 [1013, 1573] |
+| Wheel alone (exploratory) | 1087 [1036, 1132] → 1069 [1041, 1147] | 5104 [4941, 5350] → 5270 [5000, 5511] | 1061 [1045, 1129] → 1076 [1043, 1151] |
+| Wheel and active window update vs ordered index | 1038 [1031, 1078] → 1029 [990, 1127] | 4937 [4757, 5654] → 4469 [4326, 4981] | 1051 [1022, 1075] → 1058 [1003, 1232] |
+| Through wheel vs d257c67b | 2242 [1627, 2363] → 1450 [1267, 1835] | 7693 [7172, 7913] → 6040 [5625, 6184] | 2984 [2687, 4035] → 1501 [1374, 1717] |
+| Event routing | 1360 [1230, 1788] → 1534 [1158, 1890] | 5715 [4587, 6468] → 6052 [5638, 6693] | 1314 [1029, 1877] → 1492 [1181, 1816] |
+| Event routing repeat | 1243 [1030, 1552] → 1316 [992, 1627] | 5491 [4497, 6189] → 5387 [4727, 6026] | 1320 [1031, 1434] → 1209 [1008, 1423] |
+| Final vs d257c67b | 1348 [1224, 2511] → 985 [868, 1071] | 6726 [5902, 7163] → 5137 [4740, 5278] | 2263 [2211, 2687] → 987 [904, 1010] |
 
-The ten pairs against 5d50eed use the same committed-frame ring on both sides. Median within-pair reductions were 31.5% for spread apply (10/10 wins), 37.9% for synchronized expiry (10/10), and 20.6% for 100 views (9/10). All runs are included. Frame times were 87.5 [69, 146] → 87.5 [77, 122] µs for 20 spread views, 126.5 [96, 197] → 133.5 [104, 219] µs for synchronized expiry and 87.5 [74, 122] → 110 [91, 156] µs for 100 views. Both targets remain open.
+Frame construction was timed separately.
 
-The five pairs after review and before #147 include right-sizing buffers on slot reuse and preserving scratch space through scale recovery. Median within-pair reductions were 15.4% for spread apply (4/5 wins), 33.3% for synchronized expiry (5/5), and 18.4% for 100 views (5/5). Frame construction rose from 75 [74, 90] to 88 [72, 120] µs for 20 spread views, from 108 [106, 143] to 126 [113, 183] µs for synchronized expiry and from 80 [72, 102] to 99 [93, 121] µs for 100 views. Preserve the separate frame measurement.
+| Change | 20 spread µs | 20 synchronized µs | 100 spread µs |
+| --- | --- | --- | --- |
+| Subscriber routing | 76 [72, 88] → 79 [71, 83] | 115 [107, 119] → 111 [101, 125] | 95 [92, 101] → 91 [86, 132] |
+| Fused update and folds | 63 [60, 68] → 60 [54, 60] | 79 [73, 94] → 73 [70, 80] | 73 [69, 90] → 66 [63, 72] |
+| Ordered links, names and frame reads | 76 [71, 84] → 74 [73, 78] | 117 [113, 141] → 116 [110, 123] | 102 [99, 114] → 96 [91, 101] |
+| Wheel alone (exploratory) | 72 [68, 76] → 70 [66, 76] | 110 [100, 120] → 109 [98, 118] | 86 [84, 95] → 89 [83, 97] |
+| Wheel and active window update vs ordered index | 69 [68, 83] → 72 [66, 77] | 100 [90, 127] → 106 [91, 122] | 84 [79, 110] → 95 [84, 115] |
+| Through wheel vs d257c67b | 121 [101, 124] → 95 [86, 100] | 166 [145, 171] → 153 [145, 156] | 129 [125, 155] → 122 [114, 131] |
+| Event routing | 85 [84, 108] → 97 [84, 113] | 147 [104, 167] → 155 [148, 160] | 115 [90, 144] → 130 [111, 158] |
+| Event routing repeat | 88 [61, 101] → 87 [67, 92] | 137 [109, 177] → 127 [110, 148] | 115 [80, 118] → 107 [85, 121] |
+| Final vs d257c67b | 88 [84, 118] → 73 [71, 75] | 139 [120, 152] → 129 [108, 141] | 112 [106, 127] → 100 [91, 105] |
 
-Eagerly calling `first_after` once per histogram delta before scanning all views helped 100 views (median paired reduction 4.8%) but lost 7 of 10 spread pairs at 20 views (median paired increase 1.9%). Resolve once **on demand** with the subscriber index, including tails and joins. Verify the cursor before passing on the borrowed point and preserve the missing-point path. The ring point handle is separate work.
+The frozen inputs have no events. Across five alternating pairs with 100 unrelated metric subscriptions and one matching event plan, median absorb time fell from 521 [499, 652] to 399 [366, 584] ns/event. Each run used 40 fresh rings with eight batches of 128 events per ring, without evictions. The two metric-only comparisons of this step were mixed. The 20-view spread medians rose in both, while expiry and 100 views moved in opposite directions across runs. The gain for this step is in event dispatch.
 
-Quantile views now keep only the runs needed to undo each point, reuse their buffers, and merge both signs at the common scale and wider zero interval. A covered contiguous interval updates in place. Keep the per-sign `MAX_BUCKETS` bound for hostile sparse offsets, and preserve the zero-allocation update/expiry tests. Frame construction still materializes a checked sketch per dirty quantile group. Measure the cost of the remaining copies into each view before sharing their ownership across windows.
+The focused cycles profile, including setup and ingestion, put 14.0% in `Evaluator::transition`, 8.5% in `Evaluator::take`, 7.9% in ordered search and 4.6% in `Engine::absorb`. The earlier 10.8% in `MetricView::find` disappeared from the top functions. Even the fastest retained wheel trial exceeds both budgets.
 
-Decided 2027-01-02 (`Maintainer:`, `/quest-plan` full hot-path physics suite):
-- Route `IngestDelta`s through an inverted metric-name index and per-series subscriber list. Reject keeping O(V) fan-out as view count grows. Steady-state routing must cost O(matching views).
-- Use reusable sorted sparse run buffers capped at `MAX_BUCKETS` per sign. Reject unbounded dense arrays and allocating a fresh merged sketch on every update or expiry.
-
-Remaining work
-
-- **1. Inverted view routing (`rattle/metrics_live/src/{engine,view,route}.rt`):**
-  - Replace the per-delta scan with a metric-name index and compact per-series subscriber lists. The current query grammar matches metric names exactly and allows wildcard scopes. Keep a separate list for any wildcard metrics. Bound the index by configured views and ring slots, never by all metric names ever observed.
-  - Preserve all loss paths. Include excluded and mismatched overflow, joins, ends, eviction after the key stops resolving, slot reuse, lag/rebuild and idle views. Scope-wide drop marks reach every affected plan regardless of name. Check against the seeded subscription churn test and the independent scan.
-  - Handle losses in `Engine::absorb` before filtering by subscribers. After each committed frame, an eviction may need to reach a tenant's views and tails even when no view saw the series. Keep the tenant lookup independent of series membership and consult tenant marks even on a drain with no matching points.
-  - Avoid re-parsing/allocating `Scope` via `Scope::parse` on already-validated ring scopes during `route::place_in` (`route.rt:27-35, 95-122`).
-- **2. Fuse `Evaluator::take` + `Member::settle` & specialize `Fold` (`rattle/metrics_live/src/{evaluator,member,fold,exact}.rt`):**
-  - Fuse `member.insert()` and `self.settle(id)` (`evaluator.rt:169-173`, `member.rt:128-134, 176-184`) into a single state transition so gauge updates perform 1 `unrank` + 1 `ExactSum` transition instead of subtracting and immediately re-adding the unchanged old gauge value.
-  - Replace the monolithic `Fold` struct (embedding `ExactSum`, `extrema`, `distinct` and `Buckets` regardless of operator) with an operator-specialized `Fold` enum so `sum`/`avg`/`count` views stay compact and cache-resident.
-  - Add a zero-alloc fast path in `ExactSum` / `Member::value()` (`member.rt:240-260`, `exact.rt:7-130`) so integer sums and `delta(10s)` gauge checks do not heap-allocate a 288 B `ExactSum` on every step, and avoid copying 288 B `[0u64; 36]` onto the stack per float group during `Table::refresh` (`group.rt:272-292`).
-- **3. Fast ordered index & hierarchical timing wheel (`rattle/metrics_live/src/{order,wheel,group,frame}.rt`):**
-  - Optimize `Order` (`order.rt:10-87`): track `self.top_level` instead of descending from hardcoded `HEIGHT - 1 = 9` on small lists, pack node links more tightly, and add single-pass `upsert`/`decrement_or_remove` so extremum updates (`fold.rt:156-166`) take 1 traversal instead of 4 (`get_mut` + `remove` + `get_mut` + `insert`). Use O(1) hash lookup for equality keys in `Table::names` and `folded`, preserving ordered iteration of `Table::names` for keyframes and top-k by key.
-  - Replace the 512-slot single-level timing wheel (`wheel.rt:5, 33, 67-108` — whose slot width degrades to 59 ms at 30 s, 1,758 ms at 15 m, and 19.7 min at 7 d, causing slot pile-up and repeated unexpired rescans plus 64-bit `due_ms / width_ms` divisions on every sample) with a power-of-two hierarchical timing wheel (bit-shift slot indexing, zero divisions, millisecond precision for short windows, zero unexpired-member rescanning).
-  - Optimize `Frame::decode` (`frame.rt:134-143, 191-236`) to use `u32::from_le_bytes`/`u64::from_le_bytes` slices instead of byte loops and validate UTF-8 once.
-- **4. Verification & physics hillclimb:**
-  - Use `just bench-live` (both spread and synchronized 10k-series expiry, plus a 100-view fan-out workload) as the frozen harness.
-  - Gate every optimization with ≥ 5 alternating A/B trials via `quest gate`, reporting median and range, and revert non-wins.
-  - Verify bit-exact differential equivalence against the independent scan oracle, OOM refusal sweeps, and wasm32 parity in `tests/metrics_live.{rs,mjs}`; regenerate and publish MIR and pass `nix develop --command just ci`.
+- At 5.5 GHz, 1.5 ms allows about 190 cycles per expiring member. The harness has roughly 43,500 window memberships across counters, gauges and histograms. The emitted x86-64 `Member` is 192 bytes, and each ring entry is 32 bytes. Sixteen slots per full ten-sample window plus the members alone take about 29 MiB of a shared 36 MiB L3, before histogram runs, ring storage or indexes. Measure moving cold per-series state out of the update path and sharing time-ordered entries across compatible windows. Account for joins, per-view budgets, late points, differing admission times and independent recovery.
+- Spread apply allows 2,200 cycles per sample for about six matching plans plus expiry between ticks. Profile the cost of repeated histogram copies and ordered extrema searches. Keep the sparse per-sign `MAX_BUCKETS` bound and full comparisons on keyed hashes. Preserve tenant marks on every drain and eviction attribution independent of series membership.
+- Build both sides with the same `just bench-live` recipe. Alternate retained executables with `--focused` through one `quest gate` on one core for at least five pairs per change. Keep only measured gains, reporting median and range for both targets, 100 views and frame construction. Check the independent scan, subscription churn, allocation refusal and wasm32 parity, regenerate and publish affected MIR and run `nix develop --command just ci`.
 
 ## Related
 
-- [Pack Tier-1 ring memory and eliminate hot-path ingest and wire overhead](/quest/m3/perf-ring-and-wire.md) - supplies the ring point handle in `IngestDelta::Point` and `metrics_sketch` trusted copy/merge helpers
-- [Expose fallible bounded collection operations in std::collections](https://github.com/kixel-ai/rattle/issues/109) - upstream BTreeMap removal/iteration support tracked alongside `#142` and `#246`
+- [Pack Tier-1 ring memory and speed up steady-state ingest](/quest/m3/perf-ring-and-wire.md) - ring point handles and histogram copy costs
 
 ## Hosts
 
-- linux - Rattle proving, MIR regeneration, and benchmark hillclimbing require Linux
+- linux - Rattle proofs, MIR regeneration and profiling

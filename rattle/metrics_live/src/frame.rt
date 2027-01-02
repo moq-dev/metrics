@@ -144,15 +144,11 @@ pub struct Frame {
 }
 
 fn number_at(bytes: &[u8], at: usize) -> Option<u64> {
-    let mut value = 0u64;
-    for index in 0..8u32 { value |= (*bytes.get(at.checked_add(index as usize)?)? as u64) << (index * 8); }
-    Some(value)
+    Some(u64::from_le_bytes(*bytes.get(at..)?.split_first_chunk::<8>()?.0))
 }
 
 fn count_at(bytes: &[u8], at: usize) -> Option<u32> {
-    let mut value = 0u32;
-    for index in 0..4u32 { value |= (*bytes.get(at.checked_add(index as usize)?)? as u32) << (index * 8); }
-    Some(value)
+    Some(u32::from_le_bytes(*bytes.get(at..)?.split_first_chunk::<4>()?.0))
 }
 
 fn size_at(bytes: &[u8], at: usize) -> Option<usize> { Some(count_at(bytes, at)? as usize) }
@@ -207,8 +203,13 @@ impl Layout {
 
     /// Every string is text, and all of the table is some string's. The padding is zero.
     fn has_text(&self, bytes: &[u8]) -> Option<()> {
-        for index in 0..self.strings { self.string(bytes, index)?; }
-        let end = match self.strings.checked_sub(1) { Some(last) => self.end_of(bytes, last)?, None => 0 };
+        let text = std::str::from_utf8(bytes.get(self.text_at..self.end)?).ok()?;
+        let mut end = 0usize;
+        for index in 0..self.strings {
+            let next = self.end_of(bytes, index)?;
+            text.get(end..next)?;
+            end = next;
+        }
         if end != self.text { return None; }
         for at in after(self.ends_at, self.strings, 4)?..self.masks_at { if *bytes.get(at)? != 0 { return None; } }
         Some(())
@@ -228,7 +229,9 @@ impl Layout {
             if has_bit(bytes, self.masks_at, 0, row) { Finite::from_bits(bits)?; } else if bits != 0 { return None; }
         }
         for index in 0..self.strings {
-            if self.is_folded_at(bytes, index) && !self.string(bytes, index)?.is_empty() { return None; }
+            if !self.is_folded_at(bytes, index) { continue; }
+            let start = match index.checked_sub(1) { Some(before) => self.end_of(bytes, before)?, None => 0 };
+            if self.end_of(bytes, index)? != start { return None; }
         }
         Some(())
     }

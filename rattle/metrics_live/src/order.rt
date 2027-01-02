@@ -8,18 +8,24 @@ use crate::arena::Arena;
 const NONE: u32 = u32::MAX;
 /// Each level has a quarter of the nodes below it, so these are enough for a million.
 const HEIGHT: usize = 10;
+/// Only one node in 64 on average needs the upper seven links.
+const INLINE: usize = 3;
+const UPPER: usize = HEIGHT - INLINE;
 
 #[derive(Drop)]
 struct Node<K, V> {
     key: K,
     value: V,
-    next: [u32; HEIGHT],
+    next: [u32; INLINE],
+    upper: u32,
     previous: u32,
 }
 
 #[derive(Drop)]
 pub struct Order<K, V> {
     nodes: Arena<Node<K, V>>,
+    upper: Arena<[u32; UPPER]>,
+    levels: usize,
     first: [u32; HEIGHT],
     last: u32,
     /// Heights come from this, so whoever doesn't know the seed can't make a list slow by what they add and take out.
@@ -27,7 +33,7 @@ pub struct Order<K, V> {
 }
 
 impl<K, V> Order<K, V> {
-    pub fn new(seed: u64) -> Order<K, V> { Order { nodes: Arena::new(), first: [NONE; HEIGHT], last: NONE, random: seed } }
+    pub fn new(seed: u64) -> Order<K, V> { Order { nodes: Arena::new(), upper: Arena::new(), levels: 0, first: [NONE; HEIGHT], last: NONE, random: seed } }
 
     pub fn len(&self) -> u32 { self.nodes.len() }
 
@@ -48,13 +54,18 @@ impl<K, V> Order<K, V> {
 
     /// The next node on a level, after one or from the start.
     fn next(&self, place: u32, level: usize) -> u32 {
-        let next = match self.nodes.get(place) { Some(node) => &node.next, None => &self.first };
-        next.get(level).copied().unwrap_or(NONE)
+        let Some(node) = self.nodes.get(place) else { return self.first.get(level).copied().unwrap_or(NONE); };
+        if level < INLINE { return node.next.get(level).copied().unwrap_or(NONE); }
+        self.upper.get(node.upper).and_then(|links| links.get(level - INLINE)).copied().unwrap_or(NONE)
     }
 
     fn link(&mut self, place: u32, level: usize, to: u32) {
-        let next = match self.nodes.get_mut(place) { Some(node) => &mut node.next, None => &mut self.first };
-        if let Some(next) = next.get_mut(level) { *next = to; }
+        let next = match self.nodes.get_mut(place) {
+            None => self.first.get_mut(level),
+            Some(node) if level < INLINE => node.next.get_mut(level),
+            Some(node) => self.upper.get_mut(node.upper).and_then(|links| links.get_mut(level.saturating_sub(INLINE))),
+        };
+        if let Some(next) = next { *next = to; }
     }
 
     fn link_back(&mut self, place: u32, to: u32) {
@@ -75,8 +86,8 @@ impl<K: Ord, V> Order<K, V> {
     fn path_by<F: Fn(&K) -> Ordering + Unconditional + Drop>(&self, compare: F) -> [u32; HEIGHT] {
         let mut path = [NONE; HEIGHT];
         let mut at = NONE;
-        for down in 0..HEIGHT {
-            let level = (HEIGHT - 1).saturating_sub(down);
+        for down in 0..self.levels {
+            let level = self.levels.saturating_sub(1).saturating_sub(down);
             for _ in 0..self.nodes.len() {
                 let next = self.next(at, level);
                 let Some(node) = self.nodes.get(next) else { break; };
@@ -113,16 +124,28 @@ impl<K: Ord, V> Order<K, V> {
     pub fn insert(&mut self, key: K, value: V) -> bool where K: Drop, V: Drop {
         let path = self.path(&key);
         if self.found(&path, &key).is_some() { return false; }
+        self.insert_at(key, value, path)
+    }
+
+    fn insert_at(&mut self, key: K, value: V, path: [u32; HEIGHT]) -> bool where K: Drop, V: Drop {
         let height = self.height();
-        let mut next = [NONE; HEIGHT];
-        for level in 0..height {
-            let after = self.next(path.get(level).copied().unwrap_or(NONE), level);
-            if let Some(next) = next.get_mut(level) { *next = after; }
-        }
+        let upper = if height > INLINE {
+            let Some(id) = self.upper.insert([NONE; UPPER]) else { return false; };
+            id
+        } else { NONE };
         let previous = path.first().copied().unwrap_or(NONE);
-        let after = next.first().copied().unwrap_or(NONE);
-        let Some(place) = self.nodes.insert(Node { key, value, next, previous }) else { return false; };
-        for level in 0..height { self.link(path.get(level).copied().unwrap_or(NONE), level, place); }
+        let after = self.next(previous, 0);
+        let Some(place) = self.nodes.insert(Node { key, value, next: [NONE; INLINE], previous, upper }) else {
+            if upper != NONE { self.upper.remove(upper); }
+            return false;
+        };
+        for level in 0..height {
+            let before = path.get(level).copied().unwrap_or(NONE);
+            let next = self.next(before, level);
+            self.link(place, level, next);
+            self.link(before, level, place);
+        }
+        self.levels = self.levels.max(height);
         self.link_back(after, place);
         true
     }
@@ -139,12 +162,41 @@ impl<K: Ord, V> Order<K, V> {
     }
 
     fn unlink(&mut self, place: u32, path: [u32; HEIGHT]) -> Option<(K, V)> where K: Drop, V: Drop {
-        let Node { key, value, next, previous } = self.nodes.remove(place)?;
-        for level in 0..HEIGHT {
+        let after = self.next(place, 0);
+        for level in 0..self.levels {
             let before = path.get(level).copied().unwrap_or(NONE);
-            if self.next(before, level) == place { self.link(before, level, next.get(level).copied().unwrap_or(NONE)); }
+            if self.next(before, level) != place { break; }
+            let to = self.next(place, level);
+            self.link(before, level, to);
         }
-        self.link_back(next.first().copied().unwrap_or(NONE), previous);
+        let Node { key, value, previous, upper, .. } = self.nodes.remove(place)?;
+        if upper != NONE { self.upper.remove(upper); }
+        for _ in 0..self.levels {
+            let level = self.levels.saturating_sub(1);
+            if self.first.get(level).copied() != Some(NONE) { break; }
+            self.levels = level;
+        }
+        self.link_back(after, previous);
         Some((key, value))
+    }
+}
+
+impl Order<u64, u32> {
+    /// Reuse the search path when a value arrives for the first time.
+    pub fn increment(&mut self, key: u64) -> bool {
+        let path = self.path(&key);
+        let Some(place) = self.found(&path, &key) else { return self.insert_at(key, 1, path); };
+        let Some(count) = self.value_mut(place) else { return false; };
+        *count = count.saturating_add(1);
+        true
+    }
+
+    pub fn decrement_or_remove(&mut self, key: u64) {
+        let path = self.path(&key);
+        let Some(place) = self.found(&path, &key) else { return; };
+        if let Some(count) = self.value_mut(place) {
+            if *count > 1 { *count = *count - 1; return; }
+        }
+        self.unlink(place, path);
     }
 }

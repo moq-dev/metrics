@@ -1572,20 +1572,27 @@ impl<'a> BatchedRange<'a> {
                 if invalid.get(id).copied().unwrap_or(false) { continue; }
                 charge(&mut self.work, native.cells.len().saturating_mul(usize::BITS as usize))?;
                 native.cells.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+                let mut points = Vec::new();
+                let mut histograms = Vec::new();
+                for (cell, histogram) in native.cells {
+                    let at = *edges.get(cell.saturating_add(1)).ok_or(QueryError::Invalid)?;
+                    let index = histograms.len();
+                    histograms.try_push(histogram).map_err(|_| QueryError::Allocation)?;
+                    points.try_push((at, Datum::Histogram(index))).map_err(|_| QueryError::Allocation)?;
+                }
+                let item = Series { scope: None, overflow: false, name: String::new(), labels: native.labels, projected: true,
+                    points, histograms, point_budget: MAX_INPUT_BYTES, runs: 0, kinds: HISTOGRAM, quality: DataQuality::EXACT };
+                let mut cache = HistogramWindow { start: 0, end: 0, front: Vec::new(), back_fold: None, max_buckets: 0, zero_threshold: 0, fallback_until: 0, initialized: false };
                 let mut at = self.start;
                 for step in 0..steps {
                     charge(&mut self.work, 1)?;
-                    let lower = at.saturating_sub(window);
-                    let from_cell = edges.partition_point(|edge| *edge < lower);
-                    let to_cell = edges.partition_point(|edge| *edge < at);
-                    let from = native.cells.partition_point(|(cell, _)| *cell < from_cell);
-                    let to = native.cells.partition_point(|(cell, _)| *cell < to_cell);
-                    if let Some(value) = native_window(&native.cells, from, to, function, window, &mut self.work)? {
+                    let (from, to) = recent_bounds(&item, at, self.stale, Some(window))?;
+                    if let Some(value) = cached_window(&mut cache, &mut self.remaining, &item, from, to, function, at, window, &mut self.work)? {
                         let (before, after) = {
                             let group = self.groups.get_mut(step as usize).ok_or(QueryError::Invalid)?;
                             group.bind_budget(self.remaining);
                             let before = group.remaining();
-                            group.add(Function::Sum, self.group_keys, id, &native.labels, "", value, at, &mut self.work)?;
+                            group.add(Function::Sum, self.group_keys, id, &item.labels, "", value, at, &mut self.work)?;
                             (before, group.remaining())
                         };
                         self.remaining = self.remaining.checked_sub(before.saturating_sub(after)).ok_or(QueryError::Limit)?;

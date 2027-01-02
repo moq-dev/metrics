@@ -175,22 +175,7 @@ impl Index {
     /// Checks both magic words, the footer root digest against `expected_hash`, exact framing,
     /// and every stored page against this already-opened directory without re-decoding the footer.
     pub fn verify_body(&self, block: &[u8], expected_hash: BlockHash) -> Result<(), BlockError> {
-        if block.len() < MAGIC_BYTES { return refused(BlockError::Truncated); }
-        if get_word(&mut Reader::new(block))? != MAGIC { return refused(BlockError::Unsupported); }
-        let trailer = Trailer::read(block)?;
-        if trailer.hash != expected_hash { return refused(BlockError::Checksum); }
-        let end = end_from(MAGIC_BYTES as u64, &self.pages)?;
-        let need = end.checked_add(trailer.footer_len as u64)
-            .and_then(|n| n.checked_add(TRAILER_BYTES as u64))
-            .ok_or(BlockError::Limit)?;
-        if block.len() as u64 != need { return refused(BlockError::Invalid); }
-        let start = usize::try_from(end).map_err(|_| BlockError::Limit)?;
-        let Some((_, tail)) = block.split_at_checked(start) else { return refused(BlockError::Truncated); };
-        let Some((footer, _)) = tail.split_at_checked(trailer.footer_len as usize) else { return refused(BlockError::Truncated); };
-        if root(footer, trailer.footer_len)? != expected_hash { return refused(BlockError::Checksum); }
-        let Some((_, data)) = block.split_at_checked(MAGIC_BYTES) else { return refused(BlockError::Truncated); };
-        if !check_pages(&self.pages, data)? { return refused(BlockError::Checksum); }
-        Ok(())
+        verify_pages_body(&self.pages, block, expected_hash)
     }
 
     /// Where a page's stored bytes are in the block, and how many there are.
@@ -225,6 +210,27 @@ fn check_pages(pages: &[Page], data: &[u8]) -> Result<bool, BlockError>
         if !page.holds(bytes)? { return Ok(false); }
     }
     Ok(true)
+}
+
+/// Checks both magic words, the footer root digest against `expected_hash`, exact framing,
+/// and every stored page using only the page table from an already-opened directory.
+pub fn verify_pages_body(pages: &[Page], block: &[u8], expected_hash: BlockHash) -> Result<(), BlockError> {
+    if block.len() < MAGIC_BYTES { return refused(BlockError::Truncated); }
+    if get_word(&mut Reader::new(block))? != MAGIC { return refused(BlockError::Unsupported); }
+    let trailer = Trailer::read(block)?;
+    if trailer.hash != expected_hash { return refused(BlockError::Checksum); }
+    let end = end_from(MAGIC_BYTES as u64, pages)?;
+    let need = end.checked_add(trailer.footer_len as u64)
+        .and_then(|n| n.checked_add(TRAILER_BYTES as u64))
+        .ok_or(BlockError::Limit)?;
+    if block.len() as u64 != need { return refused(BlockError::Invalid); }
+    let start = usize::try_from(end).map_err(|_| BlockError::Limit)?;
+    let Some((_, tail)) = block.split_at_checked(start) else { return refused(BlockError::Truncated); };
+    let Some((footer, _)) = tail.split_at_checked(trailer.footer_len as usize) else { return refused(BlockError::Truncated); };
+    if root(footer, trailer.footer_len)? != expected_hash { return refused(BlockError::Checksum); }
+    let Some((_, data)) = block.split_at_checked(MAGIC_BYTES) else { return refused(BlockError::Truncated); };
+    if !check_pages(pages, data)? { return refused(BlockError::Checksum); }
+    Ok(())
 }
 
 /// Checks both magic words, the complete directory and every stored page.

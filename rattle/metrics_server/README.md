@@ -125,6 +125,7 @@ Workers check the table at admission and before every authorized socket write. T
 - A separate ingest worker serializes pushes in round-robin order across authenticated namespaces. It shares the store writer with upkeep.
 - Upkeep checks the clock ten times a second and flushes when due. A single writer serializes log changes, flushes and block retirement. Threads wait for it outside the mutex.
 - Compaction reads and writes blocks separately. It checks for shutdown between pages. With a trusted clock, it can still expire old blocks when writing a new one fails.
+- Seven background compression workers share a leveled level-0 pool (`CompressPool`) with the calling thread for parallel page encoding, disjoint series merging/rollup, zstd compression/decompression, chunk decoding, and SHA-256 verification during flushes and compaction. Batches seal pages in deterministic FIFO admission order, and calls fall back inline before startup or during shutdown.
 
 Queries and uploads share a tenant identity across tokens, client certificates, emitter IDs and narrower grants. It is the first segment of the authenticated prefix, respecting escaped slashes. All unrestricted grants use a single separate identity.
 

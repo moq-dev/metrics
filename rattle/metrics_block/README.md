@@ -12,7 +12,9 @@ It uses the [shared scopes, time ranges, finite values and `DataQuality`](../met
 4. `Index::select` answers a `ScopeSelector`, class, metric, labels and half-open `TimeRange` from the footer, and `Index::place` says which page has a chunk. `Index::select_events` uses the same typed scope and range boundary to pick pages that may have events. `None` selects every scope, including root overflow. `Index::extent` says which bytes a page is.
 5. Check the bytes with `Page::holds`, or let `Index::stored` cut them out of a whole block and check them. Decompress them to exactly `Page::raw_len` bytes, then call `Index::chunks` or `Index::events`.
 
-`verify` checks both magic words, the directory and every stored page. A suffix alone cannot check the leading magic or unread pages. The name must come from a trusted listing. SHA-256 binds the contents to that name but does not identify the writer.
+`verify` checks both magic words, the directory and every stored page. `Index::verify_body` and `verify_pages_body` perform the same whole-block verification against an already-opened directory without re-decoding the footer. A suffix alone cannot check the leading magic or unread pages. The name must come from a trusted listing. SHA-256 binds the contents to that name but does not identify the writer.
+
+For pre-sorted callers such as compaction, `merge_dictionaries` merges sorted input dictionaries upfront and `BlockWriter` streams canonical events and chunks immediately into `PendingPage` / `SealedPage` batches without buffering the whole uncompressed block or re-sorting. `parse_chunks` decodes raw chunk page bytes independently before `Index::check_chunks` validates them against directory headers.
 
 ## Format
 

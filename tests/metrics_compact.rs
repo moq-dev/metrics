@@ -3036,3 +3036,162 @@ fn only_publishable_raw_runs_can_block_an_adjacent_hour() {
         }
     }
 }
+
+#[test]
+fn rollup_merges_event_tallies_in_canonical_order_across_mixed_scopes() {
+    let mut f1 = ring(7, 1, 1)
+        .cell(
+            "a/svc",
+            0,
+            1_000,
+            Cell::Count {
+                sum: 10,
+                resets: 0,
+                start: Some(START),
+            },
+        )
+        .cell("m/svc", 4, 2_000, Cell::Level(42));
+    f1.facts.events.insert(
+        ("z/events".into(), 1, 1, 1),
+        ("deploy".into(), START + 1_500, Labels::new(), vec![]),
+    );
+    f1.facts.events.insert(
+        ("a/audit".into(), 1, 1, 2),
+        ("login".into(), START + 2_500, Labels::new(), vec![]),
+    );
+
+    let mut f2 = ring(7, 2, 2)
+        .cell(
+            "a/svc",
+            0,
+            31_000,
+            Cell::Count {
+                sum: 25,
+                resets: 1,
+                start: Some(START + 30_000),
+            },
+        )
+        .cell("m/svc", 4, 32_000, Cell::Level(99));
+    f2.facts.events.insert(
+        ("z/events".into(), 1, 1, 3),
+        ("deploy".into(), START + 31_500, Labels::new(), vec![]),
+    );
+
+    let out = job(Resolution::OneMinute, &[f1, f2])
+        .unwrap()
+        .expect("1m rollup");
+    let index = Index::open(&out.bytes, out.bytes.len() as u64).unwrap();
+    let scopes: Vec<String> = (0..index.chunk_count())
+        .map(|i| {
+            let info = index.chunk_info(i).unwrap();
+            index.text(info.scope).unwrap().to_string()
+        })
+        .collect();
+    assert_eq!(scopes, vec!["a/audit", "a/svc", "m/svc", "z/events"]);
+    let actual = read(&out.bytes, MOST_SAMPLES as usize);
+    assert_eq!(actual.cells.len(), 4);
+    assert_eq!(
+        actual.cells.get(&(
+            ("z/events".into(), "deploy".into(), Labels::new(), EVENTS),
+            START + MINUTE - 1
+        )),
+        Some(&Cell::Count {
+            sum: 2,
+            resets: 0,
+            start: None
+        })
+    );
+    assert_eq!(
+        actual.cells.get(&(
+            ("a/audit".into(), "login".into(), Labels::new(), EVENTS),
+            START + MINUTE - 1
+        )),
+        Some(&Cell::Count {
+            sum: 1,
+            resets: 0,
+            start: None
+        })
+    );
+    assert_eq!(
+        actual.cells.get(&(name("a/svc", 0), START + MINUTE - 1)),
+        Some(&Cell::Count {
+            sum: 35,
+            resets: 1,
+            start: Some(START + 30_000)
+        })
+    );
+    assert_eq!(
+        actual.cells.get(&(name("m/svc", 4), START + MINUTE - 1)),
+        Some(&Cell::Rollup {
+            min: 42,
+            max: 99,
+            sum: 141,
+            count: 2,
+            last: 99,
+            last_ts: START + 32_000,
+            written: 2,
+        })
+    );
+}
+
+#[test]
+fn disjoint_fast_path_splits_chunks_and_spills_cleanly_on_gauge_correction() {
+    let mut f1 = ring(7, 1, 1);
+    let mut f2 = ring(7, 2, 2);
+    // 15 samples per block -> 30 total > chunk_samples(20) forces columnar split_columns.
+    for i in 0..15u64 {
+        let t1 = i * 1_000;
+        let t2 = (15 + i) * 1_000;
+        f1 = f1
+            .cell(
+                "a",
+                0,
+                t1,
+                Cell::Count {
+                    sum: i + 1,
+                    resets: 0,
+                    start: Some(START),
+                },
+            )
+            .cell("a", 4, t1, Cell::Level((i as i128) * 4))
+            .cell("a", 5, t1, Cell::Level((i as i128) * 2 + 1));
+        f2 = f2
+            .cell(
+                "a",
+                0,
+                t2,
+                Cell::Count {
+                    sum: i + 10,
+                    resets: 0,
+                    start: Some(START),
+                },
+            )
+            .cell("a", 4, t2, Cell::Level((15 + i as i128) * 4))
+            .cell("a", 5, t2, Cell::Level((15 + i as i128) * 2 + 1));
+    }
+    let merged = job(Resolution::Raw, &[f1.clone(), f2.clone()])
+        .unwrap()
+        .expect("raw merge");
+    let rolled = job(Resolution::OneMinute, &[f1, f2])
+        .unwrap()
+        .expect("1m rollup");
+    let index = Index::open(&merged.bytes, merged.bytes.len() as u64).unwrap();
+    // Each of the 3 series has 30 samples split across 2 chunks of at most 20 samples.
+    assert_eq!(index.chunk_count(), 6);
+    let raw_facts = read(&merged.bytes, MOST_SAMPLES as usize);
+    assert_eq!(raw_facts.cells.len(), 90);
+    let roll_facts = read(&rolled.bytes, MOST_SAMPLES as usize);
+    assert_eq!(roll_facts.cells.len(), 3);
+    assert_eq!(
+        roll_facts.cells.get(&(name("a", 4), START + MINUTE - 1)),
+        Some(&Cell::Rollup {
+            min: 0,
+            max: 29 * 4,
+            sum: (0..30i128).map(|i| i * 4).sum(),
+            count: 30,
+            last: 29 * 4,
+            last_ts: START + 29_000,
+            written: 2,
+        })
+    );
+}

@@ -69,6 +69,15 @@ pub fn decode_chunks(headers: &[Header], page: &[u8]) -> Result<Vec<Chunk>, Bloc
     Ok(chunks)
 }
 
+/// Decodes raw chunk page bytes without header validation, so worker threads can decode in parallel
+/// before the caller validates against `Index::check_chunks`.
+pub fn parse_chunks(page: &[u8]) -> Result<Vec<Chunk>, BlockError> {
+    let mut input = Reader::new(page);
+    let chunks: Vec<Chunk> = get_list(&mut input)?;
+    if input.len() != 0 { return refused(BlockError::Invalid); }
+    Ok(chunks)
+}
+
 impl Page {
     /// Describes a page to the footer, once its bytes are as they will be stored.
     pub fn of(items: u32, raw_len: usize, stored: &[u8]) -> Result<Page, BlockError>
@@ -145,6 +154,14 @@ impl Index {
         let Some((described, headers)) = self.granule(at - self.spans.len()) else { return refused(BlockError::Invalid); };
         if page.len() as u64 != described.raw_len as u64 { return refused(BlockError::Invalid); }
         decode_chunks(headers, page)
+    }
+
+    /// Validates chunks decoded by `parse_chunks` against the granule headers of page `at`.
+    pub fn check_chunks(&self, at: usize, raw_len: usize, chunks: &[Chunk]) -> Result<(), BlockError> {
+        if at < self.spans.len() { return refused(BlockError::Invalid); }
+        let Some((described, headers)) = self.granule(at - self.spans.len()) else { return refused(BlockError::Invalid); };
+        if raw_len as u64 != described.raw_len as u64 || !all_describe(headers, chunks) { return refused(BlockError::Invalid); }
+        Ok(())
     }
 
     /// Reads the events of a page once it is decompressed.

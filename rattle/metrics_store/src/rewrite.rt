@@ -1,10 +1,14 @@
 //! One merge step at a time. The host can yield before every read, codec call and publication.
 //! Primary inputs are bounded by the planner's fan-in and byte limits. Overlaps share one scratch range.
 
+use crate::codec::copy_text;
 use crate::cold::{PageSpan, RangeResponse};
-use crate::compact::Compactor;
+use crate::compact::{Compactor, VerifiedBlock};
 use crate::error::StoreError;
 use crate::fetch::{ByteRange, Fetch};
+
+/// Number of ready output pages buffered before dispatching a parallel compression batch.
+const BATCH_PAGES: usize = 32;
 
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub enum Action { Plan, Read, Compress, Publish, Done }
@@ -25,28 +29,59 @@ impl Rewrite {
             let Some(time) = now else { return Ok(Action::Done); };
             self.action = if compactor.plan(time)? { Action::Read } else { Action::Done };
         }
-        if self.action == Action::Compress && compactor.page().is_none() {
-            self.action = if compactor.is_working() { Action::Read } else { Action::Publish };
+        if self.action == Action::Compress && compactor.ready_count() == 0 {
+            if compactor.is_working() {
+                compactor.resume_work()?;
+                self.action = Action::Read;
+            } else {
+                self.action = Action::Publish;
+            }
         }
         if self.action == Action::Read {
-            if compactor.page().is_some() {
+            let threshold = if compactor.is_parallel() { BATCH_PAGES } else { 1 };
+            if compactor.ready_count() >= threshold {
                 self.action = Action::Compress;
+                return Ok(self.action);
+            }
+            if compactor.has_pending_series() {
                 return Ok(self.action);
             }
             if compactor.wants().is_none() {
                 self.primary.clear();
                 self.scratch = None;
                 compactor.flush_work_tail()?;
-                if compactor.page().is_some() {
+                if compactor.ready_count() > 0 {
                     self.action = Action::Compress;
                     return Ok(self.action);
                 }
                 self.action = if compactor.finish()? {
-                    if compactor.page().is_some() { Action::Compress } else { Action::Publish }
+                    if compactor.ready_count() > 0 { Action::Compress } else { Action::Publish }
                 } else { Action::Plan };
             }
         }
         Ok(self.action)
+    }
+
+    pub fn has_primary(&self, at: usize) -> bool {
+        for (block, _) in &self.primary { if *block == at { return true; } }
+        false
+    }
+
+    /// Registers a whole primary block already verified in parallel via `VerifyTask::verify`.
+    pub fn accept_verified(&mut self, compactor: &mut Compactor, verified: VerifiedBlock) -> Result<(), StoreError> {
+        let VerifiedBlock { at, hash, bytes } = verified;
+        if self.has_primary(at) { return Ok(()); }
+        let key = copy_text(compactor.key(at).ok_or(StoreError::Invalid)?)?;
+        compactor.mark_verified(at, hash, bytes.len() as u64)?;
+        self.primary.try_push((at, Fetch::from_verified(key, bytes))).map_err(|_| StoreError::Allocation)
+    }
+
+    /// Slices a page out of an already-verified primary block without re-hashing.
+    pub fn primary_stored(&self, at: usize, page: PageSpan) -> Result<Option<&[u8]>, StoreError> {
+        for (block, input) in &self.primary {
+            if *block == at { return Ok(Some(input.stored_verified(page)?)); }
+        }
+        Ok(None)
     }
 
     fn opened(&self, at: usize, page: PageSpan, key: &str) -> Option<&Fetch> {

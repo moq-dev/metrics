@@ -2988,3 +2988,250 @@ fn gauge_rollups_keep_nonmonotone_ordinals_and_zero_count_corrections() {
         }
     }
 }
+
+#[test]
+fn block_writer_matches_block_builder_and_rejects_corrupt_inputs() {
+    let mut builder = BlockBuilder::new(meta(Codec::Zstd), 2);
+    let scopes = ["a/alpha", "m/mid", "z/zeta"];
+    for (i, s) in scopes.iter().enumerate() {
+        builder
+            .push_event(Event {
+                scope: scope(s),
+                kind: "deploy".into(),
+                ts_ms: START + 100 + i as u64,
+                emitter: 7,
+                run: 1,
+                seq: i as u64 + 1,
+                labels: vec![label("env", "prod", false)],
+                fields: vec![("rev".into(), format!("r{i}"))],
+            })
+            .unwrap();
+        let chunk = Chunk::new(
+            SeriesKind::CounterInt,
+            vec![START + 10 + i as u64, START + 20 + i as u64],
+            vec![Some(START), Some(START)],
+            vec![],
+            Values::Integers(vec![5, 9]),
+            vec![],
+            None,
+        )
+        .unwrap();
+        builder
+            .push_series(Series {
+                scope: Some(scope(s)),
+                class: OverflowClass::Exact,
+                metric: "requests".into(),
+                labels: vec![label("env", "prod", false)],
+                chunk,
+            })
+            .unwrap();
+    }
+    builder
+        .push_quality(Some(scope("a/alpha")), DataQuality::CARDINALITY_SHED)
+        .unwrap();
+    let draft = builder.build().unwrap();
+    let expected = seal(draft, Codec::Zstd);
+
+    // Build the exact same block via streaming BlockWriter + SealedPage.
+    let merged: Vec<String> = [
+        "a/alpha", "deploy", "env", "m/mid", "prod", "requests", "rev", "z/zeta",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let id = |text: &str| merged.iter().position(|s| s == text).unwrap() as u32;
+
+    let mut writer = BlockWriter::new(meta(Codec::Zstd), merged.clone(), 2).unwrap();
+    for (i, s) in scopes.iter().enumerate() {
+        writer
+            .push_event_ids(
+                EventKey {
+                    scope: id(s),
+                    kind: id("deploy"),
+                    ts_ms: START + 100 + i as u64,
+                    emitter: 7,
+                    run: 1,
+                    seq: i as u64 + 1,
+                },
+                vec![LabelId {
+                    key: id("env"),
+                    value: id("prod"),
+                    is_folded: false,
+                }],
+                vec![Field {
+                    key: id("rev"),
+                    value: format!("r{i}"),
+                }],
+            )
+            .unwrap();
+        while writer.ready_count() > 0 {
+            let (items, raw_len) = writer.ready_meta(0).unwrap();
+            let stored = zstd::compress(writer.ready_page(0).unwrap(), 3).unwrap();
+            writer
+                .supply_sealed(SealedPage::new(items, raw_len, stored).unwrap())
+                .unwrap();
+        }
+    }
+    writer.finish_events().unwrap();
+    while writer.ready_count() > 0 {
+        let stored = zstd::compress(writer.ready_page(0).unwrap(), 3).unwrap();
+        writer.supply_stored(stored).unwrap();
+    }
+    for (i, s) in scopes.iter().enumerate() {
+        let chunk = Chunk::new(
+            SeriesKind::CounterInt,
+            vec![START + 10 + i as u64, START + 20 + i as u64],
+            vec![Some(START), Some(START)],
+            vec![],
+            Values::Integers(vec![5, 9]),
+            vec![],
+            None,
+        )
+        .unwrap();
+        writer
+            .push_chunk_ids(
+                ChunkKey {
+                    scope: id(s),
+                    class: OverflowClass::Exact,
+                    metric: id("requests"),
+                    labels: vec![LabelId {
+                        key: id("env"),
+                        value: id("prod"),
+                        is_folded: false,
+                    }],
+                    kind: SeriesKind::CounterInt,
+                    first_ms: START + 10 + i as u64,
+                },
+                chunk,
+            )
+            .unwrap();
+        while writer.ready_count() > 0 {
+            let (items, raw_len) = writer.ready_meta(0).unwrap();
+            let stored = zstd::compress(writer.ready_page(0).unwrap(), 3).unwrap();
+            writer
+                .supply_sealed(SealedPage::new(items, raw_len, stored).unwrap())
+                .unwrap();
+        }
+    }
+    writer
+        .push_quality_id(id("a/alpha"), DataQuality::CARDINALITY_SHED)
+        .unwrap();
+    writer.flush_tail().unwrap();
+    while writer.ready_count() > 0 {
+        let stored = zstd::compress(writer.ready_page(0).unwrap(), 3).unwrap();
+        writer.supply_stored(stored).unwrap();
+    }
+    let (streamed, index) = writer
+        .finish_streamed(1 << 20, 1 << 20)
+        .unwrap()
+        .expect("within budget");
+    assert_eq!(streamed.hash, expected.hash);
+    assert_eq!(streamed.bytes, expected.bytes);
+
+    // verify_body and verify_pages_body match verify() on valid, truncated, and mutated blocks.
+    index.verify_body(&streamed.bytes, streamed.hash).unwrap();
+    assert_eq!(
+        index.verify_body(&streamed.bytes[..streamed.bytes.len() - 1], streamed.hash),
+        Err(BlockError::Invalid)
+    );
+    let mut bad_magic = streamed.bytes.clone();
+    bad_magic[0] ^= 1;
+    assert_eq!(
+        index.verify_body(&bad_magic, streamed.hash),
+        Err(BlockError::Unsupported)
+    );
+    let mut bad_page = streamed.bytes.clone();
+    bad_page[8] ^= 0xff;
+    assert_eq!(
+        index.verify_body(&bad_page, streamed.hash),
+        Err(BlockError::Checksum)
+    );
+    assert!(verify(&bad_page).is_err());
+
+    // parse_chunks matches Index::chunks and rejects trailing/corrupt bytes.
+    let granule = index.event_page_count();
+    let stored = index.stored(granule, &streamed.bytes).unwrap();
+    let raw = zstd::decompress(stored, index.page(granule).unwrap().raw_len).unwrap();
+    let parsed = parse_chunks(&raw).unwrap();
+    assert_eq!(parsed.len(), index.chunks(granule, &raw).unwrap().len());
+    let mut bad_raw = raw.clone();
+    bad_raw.push(0);
+    assert_eq!(parse_chunks(&bad_raw).err(), Some(BlockError::Invalid));
+
+    // Order violations and footer budget refusals are rejected.
+    let mut bad = BlockWriter::new(meta(Codec::Zstd), merged.clone(), 4).unwrap();
+    bad.push_chunk_ids(
+        ChunkKey {
+            scope: id("z/zeta"),
+            class: OverflowClass::Exact,
+            metric: id("requests"),
+            labels: vec![],
+            kind: SeriesKind::CounterInt,
+            first_ms: START + 10,
+        },
+        Chunk::new(
+            SeriesKind::CounterInt,
+            vec![START + 10],
+            vec![None],
+            vec![],
+            Values::Integers(vec![1]),
+            vec![],
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        bad.push_chunk_ids(
+            ChunkKey {
+                scope: id("a/alpha"),
+                class: OverflowClass::Exact,
+                metric: id("requests"),
+                labels: vec![],
+                kind: SeriesKind::CounterInt,
+                first_ms: START + 10,
+            },
+            Chunk::new(
+                SeriesKind::CounterInt,
+                vec![START + 10],
+                vec![None],
+                vec![],
+                Values::Integers(vec![1]),
+                vec![],
+                None,
+            )
+            .unwrap(),
+        ),
+        Err(BlockError::NonCanonical)
+    );
+    assert_eq!(
+        bad.push_event_ids(
+            EventKey {
+                scope: id("a/alpha"),
+                kind: id("deploy"),
+                ts_ms: START + 10,
+                emitter: 1,
+                run: 1,
+                seq: 1,
+            },
+            vec![],
+            vec![],
+        ),
+        Err(BlockError::NonCanonical)
+    );
+    bad.flush_tail().unwrap();
+    let stored = zstd::compress(bad.ready_page(0).unwrap(), 3).unwrap();
+    bad.supply_stored(stored).unwrap();
+    assert!(bad.finish_streamed(1, 1 << 20).unwrap().is_none());
+
+    // OOM sweep over streaming BlockWriter.
+    let is_refusal = |error: &BlockError| *error == BlockError::Allocation;
+    alloc::sweep(
+        "BlockWriter::new",
+        || (),
+        || merged.clone(),
+        |_, strings| BlockWriter::new(meta(Codec::Zstd), strings, 2),
+        is_refusal,
+        |_, out| out.map(|w| w.ready_count()),
+    );
+}

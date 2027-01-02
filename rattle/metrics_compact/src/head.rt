@@ -21,14 +21,21 @@ pub(crate) struct Head {
     page: usize,
     /// The first chunk of that page.
     first: usize,
-    /// The chunks of the page, once it is read.
-    chunks: Option<Vec<Option<Chunk>>>,
+    /// The chunks of the page, once it is read (reversed so `pop()` takes the next chunk in O(1)).
+    chunks: Option<Vec<Chunk>>,
+    /// Whether `take()` already popped the current chunk from `chunks`.
+    taken: bool,
+    /// Optional prefetched next granule page (`page + 1`) decoded in parallel (reversed).
+    next_chunks: Option<Vec<Chunk>>,
 }
 
 impl Head {
     pub(crate) fn new(index: Index, input: usize, is_known: bool, rank: usize) -> Head {
         let page = index.event_spans().len();
-        Head { index, remap: Vec::new(), input, is_known, rank, event_page: 0, at: 0, page, first: 0, chunks: None }
+        Head {
+            index, remap: Vec::new(), input, is_known, rank, event_page: 0, at: 0, page, first: 0,
+            chunks: None, taken: false, next_chunks: None,
+        }
     }
 
     pub(crate) fn remap_id(&self, id: u32) -> Result<u32, CompactError> {
@@ -54,30 +61,69 @@ impl Head {
     pub(crate) fn wants(&self) -> Option<usize> { if self.chunks.is_some() { None } else { Some(self.page) } }
 
     pub(crate) fn supply(&mut self, page: &[u8]) -> Result<(), CompactError> {
-        let read = self.index.chunks(self.page, page).map_err(of_block)?;
-        let mut chunks = Vec::new();
-        chunks.try_reserve_exact(read.len()).map_err(|_| CompactError::Allocation)?;
-        for chunk in read { chunks.try_push(Some(chunk)).map_err(|_| CompactError::Allocation)?; }
-        self.chunks = Some(chunks);
+        let mut read = self.index.chunks(self.page, page).map_err(of_block)?;
+        read.reverse();
+        self.chunks = Some(read);
+        self.taken = false;
         Ok(())
+    }
+
+    /// Returns the next granule page index this head needs (`self.page` if unloaded,
+    /// or `self.page + 1` if not yet prefetched).
+    pub(crate) fn prefetch_page(&self) -> Option<usize> {
+        if self.at >= self.index.headers().len() { return None; }
+        let pages = self.index.pages().len();
+        if self.chunks.is_none() {
+            if self.page < pages { return Some(self.page); }
+            return None;
+        }
+        let next = self.page.checked_add(1)?;
+        if self.next_chunks.is_none() && next < pages { return Some(next); }
+        None
+    }
+
+    pub(crate) fn needs_current(&self) -> bool {
+        self.at < self.index.headers().len() && self.chunks.is_none() && self.page < self.index.pages().len()
+    }
+
+    /// Accepts chunks already decoded by `parse_chunks` on a worker thread, validating them
+    /// against this block's directory headers.
+    pub(crate) fn supply_parsed(&mut self, page: usize, raw_len: usize, mut read: Vec<Chunk>) -> Result<(), CompactError> {
+        self.index.check_chunks(page, raw_len, &read).map_err(of_block)?;
+        read.reverse();
+        if page == self.page && self.chunks.is_none() {
+            self.chunks = Some(read);
+            self.taken = false;
+            return Ok(());
+        }
+        if page == self.page.saturating_add(1) && self.next_chunks.is_none() {
+            self.next_chunks = Some(read);
+            return Ok(());
+        }
+        refused(CompactError::Invalid)
     }
 
     /// Gives the next chunk, whose page must be there.
     pub(crate) fn take(&mut self) -> Result<Chunk, CompactError> {
-        let place = self.at.saturating_sub(self.first);
+        if self.taken { return refused(CompactError::Invalid); }
         let Some(chunks) = &mut self.chunks else { return refused(CompactError::Invalid); };
-        let Some(slot) = chunks.get_mut(place) else { return refused(CompactError::Invalid); };
-        match slot.take() { Some(chunk) => Ok(chunk), None => refused(CompactError::Invalid) }
+        let Some(chunk) = chunks.pop() else { return refused(CompactError::Invalid); };
+        self.taken = true;
+        Ok(chunk)
     }
 
     /// Goes on to the next chunk.
     pub(crate) fn pass(&mut self) {
+        if !self.taken {
+            if let Some(chunks) = &mut self.chunks { let _ = chunks.pop(); }
+        }
+        self.taken = false;
         self.at = self.at.saturating_add(1);
         let items = match self.index.pages().get(self.page) { Some(page) => page.items as usize, None => 0 };
         if self.at.saturating_sub(self.first) >= items {
             self.first = self.at;
             self.page = self.page.saturating_add(1);
-            self.chunks = None;
+            self.chunks = self.next_chunks.take();
         }
     }
 }

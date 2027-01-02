@@ -21,6 +21,7 @@ use metrics_store::{BlockCache, Fetch, PageSpan, Envelope, Journal, Persist, Rec
 use metrics_block::{BlockHash, Codec};
 use crate::disk::{Log, Objects, join};
 use crate::fault::{Fault, disk, query, store};
+use crate::jobs::{CompressDone, CompressItem, CompressPool};
 use crate::sys::{Directory, Kind, NOT_FOUND, clocks};
 use crate::zstd;
 
@@ -60,6 +61,7 @@ pub struct Store {
     held: Mutex<Slot, Leveled>,
     changed: Condvar,
     cache: Mutex<BlockCache, Leveled>,
+    pub compressors: CompressPool,
     objects: Objects,
     ghost writer: { held ≡ specs.at 1 },
     ghost cache_level: { cache ≡ specs.at 0 },
@@ -100,7 +102,7 @@ impl Store {
             engine, pins: Vec::new(), last_pin: 0, log, journal: Journal::new(), error: None,
         };
         let slot = Slot { health: (health::snapshot(&held.engine), None), writer: Some(held) };
-        Ok(Store { seeds, held: Mutex::with_level(slot), changed: Condvar::new(), cache: Mutex::with_level(BlockCache::seeded(cache_bytes, seed).map_err(store)?), objects })
+        Ok(Store { seeds, held: Mutex::with_level(slot), changed: Condvar::new(), cache: Mutex::with_level(BlockCache::seeded(cache_bytes, seed).map_err(store)?), compressors: CompressPool::new(), objects })
     }
 
     #[partial]
@@ -373,11 +375,26 @@ impl Store {
     /// Only the stored page leaves the cache. Decompression never holds up another hit.
     #[partial]
     #[unconfined]
-    pub fn cached(&self, key: &str, page: PageSpan) -> Result<Option<Vec<u8>>, Fault> {
+    pub fn has_cached(&self, key: &str) -> bool {
+        let cache = self.cache.lock();
+        let has = cache.has_block(key);
+        cache.unlock();
+        has
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn cached_stored(&self, key: &str, page: PageSpan) -> Result<Option<Vec<u8>>, Fault> {
         let mut cache = self.cache.lock();
         let cached = cached_page(&mut cache, key, page.at);
         cache.unlock();
-        let Some(stored) = cached? else { return Ok(None); };
+        cached
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn cached(&self, key: &str, page: PageSpan) -> Result<Option<Vec<u8>>, Fault> {
+        let Some(stored) = self.cached_stored(key, page)? else { return Ok(None); };
         Ok(Some(decode(page, &stored)?))
     }
 
@@ -580,8 +597,24 @@ impl Held {
             match request {
                 Persist::Idle => return Ok(false),
                 Persist::Compress => {
-                    let stored = zstd::compress(engine.page().ok_or(invalid)?)?;
-                    self.engine.store_mut().supply(stored).map_err(store)?;
+                    let count = engine.ready_count().min(32);
+                    if count > 1 {
+                        let mut tasks = Vec::new();
+                        tasks.try_reserve_exact(count).map_err(|_| Fault::Store(StoreError::Allocation))?;
+                        for i in 0..count {
+                            let page = engine.ready_page(i).ok_or(invalid)?;
+                            let mut raw = Vec::new();
+                            raw.try_extend_from_copies(page).map_err(|_| Fault::Store(StoreError::Allocation))?;
+                            tasks.try_push(CompressItem::Raw(raw)).map_err(|_| Fault::Store(StoreError::Allocation))?;
+                        }
+                        for done in store_of.compressors.run_batch(tasks)? {
+                            let CompressDone::Raw(stored) = done else { return Err(invalid); };
+                            self.engine.store_mut().supply(stored).map_err(store)?;
+                        }
+                    } else {
+                        let stored = zstd::compress(engine.page().ok_or(invalid)?)?;
+                        self.engine.store_mut().supply(stored).map_err(store)?;
+                    }
                     continue;
                 }
                 Persist::File => self.log.replace(self.journal.name().ok_or(invalid)?, engine.flush_file().ok_or(invalid)?).map_err(disk)?,

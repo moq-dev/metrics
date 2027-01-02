@@ -87,7 +87,7 @@ The proof ends at MIR. Translation by `mir2rs` and `snek js`, `rustc`, WebAssemb
 
 ## Memory
 
-A binary min-heap picks the next series in input order on ties. Building it takes linear time in the number of heads, and advancing one head takes logarithmically many comparisons. A merge holds one page of each input, the output, and all of its events. `Limits::new` bounds how many blocks and stored bytes a job merges, except that a rollup always takes at least one block. It doesn't bound the raw blocks of the same time that a `1m` rollup reads to find repeats. Those are all that overlap its inputs, and each costs a page and its events.
+A binary min-heap picks the next series in input order on ties using merged dictionary ids. Building it takes linear time in the number of heads, and advancing one head takes logarithmically many comparisons. Input dictionaries are merged upfront (`O(D log K)`), and `BlockWriter` streams finished event and granule pages immediately for compression without buffering the whole uncompressed block. `Limits::new` bounds how many blocks and stored bytes a job merges, except that a rollup always takes at least one block. It doesn't bound the raw blocks of the same time that a `1m` rollup reads to find repeats. Those are all that overlap its inputs, and each costs a page and its events.
 
 ## Checks
 

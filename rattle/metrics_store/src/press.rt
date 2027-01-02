@@ -60,16 +60,25 @@ impl Press {
         self.blocks.first_mut()?.directory.take()
     }
 
-    /// Number of remaining raw pages in the current pressing block.
+    /// Total remaining raw pages across all pressing blocks, in admission order.
     pub(crate) fn ready_count(&self) -> usize {
-        let Some(pressing) = self.waiting.last() else { return 0; };
-        pressing.draft.pages().len().saturating_sub(pressing.stored.len())
+        let mut total = 0usize;
+        for pressing in self.waiting.iter().rev() {
+            total = total.saturating_add(pressing.draft.pages().len().saturating_sub(pressing.stored.len()));
+        }
+        total
     }
 
-    /// A remaining raw page in the current pressing block, by offset from the next expected page.
-    pub(crate) fn ready_page(&self, offset: usize) -> Option<&[u8]> {
-        let pressing = self.waiting.last()?;
-        Some(pressing.draft.pages().get(pressing.stored.len().checked_add(offset)?)?.as_slice())
+    /// A remaining raw page across pressing blocks in FIFO admission order, by offset from the next expected page.
+    pub(crate) fn ready_page(&self, mut offset: usize) -> Option<&[u8]> {
+        for pressing in self.waiting.iter().rev() {
+            let left = pressing.draft.pages().len().saturating_sub(pressing.stored.len());
+            if offset < left {
+                return Some(pressing.draft.pages().get(pressing.stored.len().checked_add(offset)?)?.as_slice());
+            }
+            offset = offset.saturating_sub(left);
+        }
+        None
     }
 
     /// The next page to compress.

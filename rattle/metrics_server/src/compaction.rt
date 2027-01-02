@@ -1,8 +1,9 @@
 //! Merges the blocks of each tenant, rolls them up, and deletes what was replaced or is too old.
 
-use metrics_store::{Action, CompactConfig, Compactor, Rewrite, StoreError};
+use metrics_store::{Action, ByteRange, CompactConfig, Compactor, Rewrite, StoreError};
 use crate::disk::join;
 use crate::fault::{Fault, disk, store};
+use crate::jobs::{CompressDone, CompressItem};
 use crate::store::{Held, Store, decode};
 use crate::net::Rest;
 use crate::sys::NOT_FOUND;
@@ -83,17 +84,78 @@ impl Compaction {
 #[partial]
 #[unconfined]
 fn make(store_of: &Store, rest: &mut Rest, compactor: &mut Compactor) -> Result<(), Fault> {
+    compactor.set_parallel(true);
     let mut job = Rewrite::new();
     let held = store_of.take();
     let mut time = held.engine.retention_time();
     store_of.give(held);
     let invalid = Fault::Store(StoreError::Invalid);
+    let mut verified_primaries = false;
     loop {
         if rest.sleep(0) { return Ok(()); }
         match job.next(compactor, time).map_err(store)? {
             Action::Done => return Ok(()),
-            Action::Plan => {}
+            Action::Plan => { verified_primaries = false; }
             Action::Read => {
+                if !verified_primaries {
+                    verified_primaries = true;
+                    let count = compactor.primary_count();
+                    let mut tasks = Vec::new();
+                    for i in 0..count {
+                        if rest.sleep(0) { return Ok(()); }
+                        let Some(at) = compactor.primary_at(i) else { continue; };
+                        if job.has_primary(at) { continue; }
+                        let key = compactor.key(at).ok_or(invalid)?;
+                        if store_of.has_cached(key) { continue; }
+                        let total = compactor.total(at).ok_or(invalid)?;
+                        let reply = store_of.objects().read(key, ByteRange::Exact { offset: 0, len: total }).map_err(disk)?;
+                        if reply.total_len != total { return Err(Fault::Store(StoreError::Corrupt)); }
+                        let task = compactor.verify_task(at, reply.bytes).map_err(store)?;
+                        tasks.try_push(CompressItem::Verify(task)).map_err(|_| Fault::Store(StoreError::Allocation))?;
+                    }
+                    if !tasks.is_empty() {
+                        for done in store_of.compressors.run_batch(tasks)? {
+                            let CompressDone::Verify(verified) = done else { return Err(invalid); };
+                            job.accept_verified(compactor, verified).map_err(store)?;
+                        }
+                    }
+                }
+                let series = compactor.take_series(16).map_err(store)?;
+                if !series.is_empty() {
+                    let mut tasks = Vec::new();
+                    tasks.try_reserve_exact(series.len()).map_err(|_| Fault::Store(StoreError::Allocation))?;
+                    for task in series {
+                        tasks.try_push(CompressItem::Series(task)).map_err(|_| Fault::Store(StoreError::Allocation))?;
+                    }
+                    for done in store_of.compressors.run_batch(tasks)? {
+                        let CompressDone::Series(finished) = done else { return Err(invalid); };
+                        compactor.supply_series(finished).map_err(store)?;
+                    }
+                    continue;
+                }
+                let wants = compactor.prefetch_wants(16).map_err(store)?;
+                if !wants.is_empty() {
+                    let mut tasks = Vec::new();
+                    for (at, block, page) in wants {
+                        let stored = if let Some(bytes) = job.primary_stored(at, page).map_err(store)? {
+                            let mut copy = Vec::new();
+                            copy.try_extend_from_copies(bytes).map_err(|_| Fault::Store(StoreError::Allocation))?;
+                            Some(copy)
+                        } else if let Some(key) = compactor.key(at) {
+                            store_of.cached_stored(key, page)?
+                        } else { None };
+                        if let Some(stored) = stored {
+                            tasks.try_push(CompressItem::Decode { block, page: page.at, codec: page.codec, raw_len: page.raw_len, stored }).map_err(|_| Fault::Store(StoreError::Allocation))?;
+                        }
+                    }
+                    if !tasks.is_empty() {
+                        for done in store_of.compressors.run_batch(tasks)? {
+                            let CompressDone::Decode { block, page, raw_len, chunks } = done else { return Err(invalid); };
+                            compactor.supply_parsed(block, page, raw_len, chunks).map_err(store)?;
+                        }
+                        continue;
+                    }
+                }
                 let (at, page) = compactor.wants().ok_or(invalid)?;
                 let key = compactor.key(at).ok_or(invalid)?;
                 let raw = if let Some(raw) = store_of.cached(key, page)? { raw } else {
@@ -107,11 +169,25 @@ fn make(store_of: &Store, rest: &mut Rest, compactor: &mut Compactor) -> Result<
                 continue;
             }
             Action::Compress => {
+                let pending = compactor.take_pending(32).map_err(store)?;
+                if !pending.is_empty() {
+                    let mut tasks = Vec::new();
+                    tasks.try_reserve_exact(pending.len()).map_err(|_| Fault::Store(StoreError::Allocation))?;
+                    for page in pending {
+                        tasks.try_push(CompressItem::Seal(page)).map_err(|_| Fault::Store(StoreError::Allocation))?;
+                    }
+                    for done in store_of.compressors.run_batch(tasks)? {
+                        let CompressDone::Seal(sealed) = done else { return Err(invalid); };
+                        compactor.supply_sealed(sealed).map_err(store)?;
+                    }
+                    continue;
+                }
                 let stored = zstd::compress(compactor.page().ok_or(invalid)?)?;
                 compactor.supply(stored).map_err(store)?;
                 continue;
             }
             Action::Publish => {
+                verified_primaries = false;
                 store_of.publish(compactor.output_key().ok_or(invalid)?, compactor.output_bytes().ok_or(invalid)?)?;
                 job.published(compactor).map_err(store)?;
                 let mut held = store_of.take();

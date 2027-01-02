@@ -114,9 +114,38 @@ pub fn merge_dictionaries(inputs: &[&[String]]) -> Result<(Vec<String>, Vec<Vec<
 }
 
 #[derive(Drop)]
-struct ReadyPage {
+enum PendingKind {
+    Raw(Vec<u8>),
+    Chunks(Vec<Chunk>),
+}
+
+/// An unencoded or raw output page ready for parallel encoding, compression and hashing.
+#[derive(Drop)]
+pub struct PendingPage {
     items: u32,
-    raw: Vec<u8>,
+    kind: PendingKind,
+}
+
+impl PendingPage {
+    pub fn items(&self) -> u32 { self.items }
+
+    fn raw_slice(&self) -> Option<&[u8]> {
+        match &self.kind { PendingKind::Raw(bytes) => Some(bytes.as_slice()), PendingKind::Chunks(_) => None }
+    }
+
+    /// Encodes a pending page into its raw wire bytes. Safe to run on worker threads in parallel.
+    pub fn into_raw(self) -> Result<Vec<u8>, BlockError> {
+        let raw = match self.kind {
+            PendingKind::Raw(bytes) => bytes,
+            PendingKind::Chunks(chunks) => {
+                let mut page = Vec::new();
+                crate::columns::put_list(&chunks, &mut page)?;
+                page
+            }
+        };
+        if raw.len() as u64 > MAX_PAGE_BYTES as u64 { return refused(BlockError::Limit); }
+        Ok(raw)
+    }
 }
 
 /// Streams a block from pre-sorted dictionary-addressed events and chunks.
@@ -131,8 +160,11 @@ pub struct BlockWriter {
     spans: Vec<EventSpan>,
     stored_pages: Vec<Page>,
     body: Vec<u8>,
-    ready: Vec<ReadyPage>,
+    ready: Vec<Option<PendingPage>>,
     ready_head: usize,
+    inflight: Vec<u32>,
+    inflight_head: usize,
+    defer_encode: bool,
     streamed: bool,
     events: Events,
     event_bytes: u64,
@@ -196,11 +228,14 @@ impl BlockWriter {
         Ok(BlockWriter {
             meta, page_items, strings, marks: Vec::new(), headers: Vec::new(), having: Vec::new(),
             spans: Vec::new(), stored_pages: Vec::new(), body, ready: Vec::new(), ready_head: 0,
+            inflight: Vec::new(), inflight_head: 0, defer_encode: false,
             streamed: false, events: Events::empty(), event_bytes: 0, last_event: None,
             events_closed: false, granule_start: 0, granule_chunks: Vec::new(), granule_samples: 0,
             granule_bytes: 0, last_valid_scope: None,
         })
     }
+
+    pub fn set_defer_encode(&mut self, defer: bool) { self.defer_encode = defer; }
 
     pub fn strings(&self) -> &[String] { &self.strings }
 
@@ -268,7 +303,7 @@ impl BlockWriter {
         self.spans.try_reserve(1).map_err(|_| BlockError::Allocation)?;
         self.ready.try_reserve(1).map_err(|_| BlockError::Allocation)?;
         self.spans.try_push(span).map_err(|_| BlockError::Allocation)?;
-        self.ready.try_push(ReadyPage { items, raw }).map_err(|_| BlockError::Allocation)?;
+        self.ready.try_push(Some(PendingPage { items, kind: PendingKind::Raw(raw) })).map_err(|_| BlockError::Allocation)?;
         self.events = Events::empty();
         self.event_bytes = 0;
         Ok(())
@@ -325,12 +360,20 @@ impl BlockWriter {
 
     fn flush_granule(&mut self) -> Result<(), BlockError> {
         if self.granule_chunks.is_empty() { return Ok(()); }
-        let Some(headers) = self.headers.get(self.granule_start..) else { return refused(BlockError::Invalid); };
-        let raw = encode_chunks(headers, &self.granule_chunks)?;
         let Ok(items) = u32::try_from(self.granule_chunks.len()) else { return refused(BlockError::Limit); };
-        if items == 0 || raw.len() as u64 > MAX_PAGE_BYTES as u64 { return refused(BlockError::Limit); }
-        self.ready.try_push(ReadyPage { items, raw }).map_err(|_| BlockError::Allocation)?;
-        self.granule_chunks.clear();
+        if items == 0 { return refused(BlockError::Limit); }
+        let pending = if self.defer_encode {
+            let mut chunks = Vec::new();
+            std::mem::swap(&mut self.granule_chunks, &mut chunks);
+            PendingPage { items, kind: PendingKind::Chunks(chunks) }
+        } else {
+            let Some(headers) = self.headers.get(self.granule_start..) else { return refused(BlockError::Invalid); };
+            let raw = encode_chunks(headers, &self.granule_chunks)?;
+            if raw.len() as u64 > MAX_PAGE_BYTES as u64 { return refused(BlockError::Limit); }
+            self.granule_chunks.clear();
+            PendingPage { items, kind: PendingKind::Raw(raw) }
+        };
+        self.ready.try_push(Some(pending)).map_err(|_| BlockError::Allocation)?;
         self.granule_start = self.headers.len();
         self.granule_samples = 0;
         self.granule_bytes = 0;
@@ -346,12 +389,35 @@ impl BlockWriter {
     pub fn ready_count(&self) -> usize { self.ready.len().saturating_sub(self.ready_head) }
 
     pub fn ready_page(&self, offset: usize) -> Option<&[u8]> {
-        Some(self.ready.get(self.ready_head.checked_add(offset)?)?.raw.as_slice())
+        self.ready.get(self.ready_head.checked_add(offset)?)?.as_ref()?.raw_slice()
     }
 
     pub fn ready_meta(&self, offset: usize) -> Option<(u32, usize)> {
-        let page = self.ready.get(self.ready_head.checked_add(offset)?)?;
-        Some((page.items, page.raw.len()))
+        let page = self.ready.get(self.ready_head.checked_add(offset)?)?.as_ref()?;
+        Some((page.items, page.raw_slice()?.len()))
+    }
+
+    /// Takes up to `max` pending pages in FIFO order for parallel worker encoding, compression,
+    /// and SHA-256 sealing. Caller must supply the resulting `SealedPage`s in exact order.
+    pub fn take_pending(&mut self, max: usize) -> Result<Vec<PendingPage>, BlockError> {
+        if self.meta.codec == Codec::Raw { return refused(BlockError::Unsupported); }
+        let take = self.ready_count().min(max);
+        let mut out = Vec::new();
+        out.try_reserve_exact(take).map_err(|_| BlockError::Allocation)?;
+        self.inflight.try_reserve(take).map_err(|_| BlockError::Allocation)?;
+        for _ in 0..take {
+            let Some(slot) = self.ready.get_mut(self.ready_head) else { return refused(BlockError::Invalid); };
+            let Some(page) = slot.take() else { return refused(BlockError::Invalid); };
+            self.inflight.try_push(page.items).map_err(|_| BlockError::Allocation)?;
+            out.try_push(page).map_err(|_| BlockError::Allocation)?;
+            self.ready_head = self.ready_head.saturating_add(1);
+            self.streamed = true;
+        }
+        if self.ready_head >= self.ready.len() {
+            self.ready.clear();
+            self.ready_head = 0;
+        }
+        Ok(out)
     }
 
     pub fn is_streaming(&self) -> bool { self.streamed }
@@ -366,22 +432,35 @@ impl BlockWriter {
     /// Appends an already-hashed `SealedPage` (produced in parallel on worker threads) in order.
     pub fn supply_sealed(&mut self, sealed: SealedPage) -> Result<(), BlockError> {
         if self.meta.codec == Codec::Raw { return refused(BlockError::Unsupported); }
-        let Some((items, raw_len)) = self.ready_meta(0) else { return refused(BlockError::Invalid); };
+        let from_inflight = self.inflight_head < self.inflight.len();
         let SealedPage { page, stored } = sealed;
-        if stored.is_empty() || page.items != items || page.raw_len as usize != raw_len {
-            return refused(BlockError::Invalid);
+        if stored.is_empty() { return refused(BlockError::Invalid); }
+        if from_inflight {
+            let Some(&items) = self.inflight.get(self.inflight_head) else { return refused(BlockError::Invalid); };
+            if page.items != items { return refused(BlockError::Invalid); }
+        } else {
+            let Some((items, raw_len)) = self.ready_meta(0) else { return refused(BlockError::Invalid); };
+            if page.items != items || page.raw_len as usize != raw_len { return refused(BlockError::Invalid); }
         }
         if self.stored_pages.len() as u64 >= 0xffff_ffff { return refused(BlockError::Limit); }
         self.body.try_reserve(stored.len()).map_err(|_| BlockError::Allocation)?;
         self.stored_pages.try_reserve(1).map_err(|_| BlockError::Allocation)?;
         self.body.try_extend_from_copies(&stored).map_err(|_| BlockError::Allocation)?;
         self.stored_pages.try_push(page).map_err(|_| BlockError::Allocation)?;
-        if let Some(slot) = self.ready.get_mut(self.ready_head) { slot.raw = Vec::new(); }
-        self.ready_head = self.ready_head.saturating_add(1);
         self.streamed = true;
-        if self.ready_head >= self.ready.len() {
-            self.ready.clear();
-            self.ready_head = 0;
+        if from_inflight {
+            self.inflight_head = self.inflight_head.saturating_add(1);
+            if self.inflight_head >= self.inflight.len() {
+                self.inflight.clear();
+                self.inflight_head = 0;
+            }
+        } else {
+            if let Some(slot) = self.ready.get_mut(self.ready_head) { *slot = None; }
+            self.ready_head = self.ready_head.saturating_add(1);
+            if self.ready_head >= self.ready.len() {
+                self.ready.clear();
+                self.ready_head = 0;
+            }
         }
         Ok(())
     }
@@ -397,7 +476,10 @@ impl BlockWriter {
         described.try_reserve_exact(ready.len()).map_err(|_| BlockError::Allocation)?;
         let mut raw_pages = Vec::new();
         raw_pages.try_reserve_exact(ready.len()).map_err(|_| BlockError::Allocation)?;
-        for ReadyPage { items, raw } in ready {
+        for slot in ready {
+            let Some(pending) = slot else { continue; };
+            let items = pending.items;
+            let raw = pending.into_raw()?;
             let page = if meta.codec == Codec::Raw {
                 Page::of(items, raw.len(), &raw)?
             } else {
@@ -419,7 +501,7 @@ impl BlockWriter {
     /// Returns `Ok(None)` if the footer or reopened directory exceeds the caller's budgets.
     pub fn finish_streamed(mut self, max_footer_bytes: u64, max_reopened_heap_bytes: u64) -> Result<Option<(Block, Index)>, BlockError> {
         self.flush_tail()?;
-        if self.ready_count() != 0 { return refused(BlockError::Invalid); }
+        if self.ready_count() != 0 || self.inflight_head < self.inflight.len() { return refused(BlockError::Invalid); }
         let BlockWriter { meta, strings, mut marks, headers, mut having, spans, stored_pages, mut body, .. } = self;
         if meta.codec == Codec::Raw && !stored_pages.is_empty() { return refused(BlockError::Unsupported); }
         let qualities = merged_marks(&mut marks)?;

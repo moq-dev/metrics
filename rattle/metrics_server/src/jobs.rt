@@ -244,3 +244,245 @@ pub fn run(shared: &Shared, pool: &Pool) -> Result<(), Errno> {
     }
     Ok(())
 }
+
+/// Worker threads dedicated to parallel page encoding, zstd compression, decompression,
+/// chunk decoding, and SHA-256 verification. Plus the calling thread gives 8 active cores.
+pub const COMPRESSORS: usize = 7;
+
+#[derive(Drop)]
+pub enum CompressItem {
+    Raw(Vec<u8>),
+    Seal(metrics_block::PendingPage),
+    Verify(metrics_store::VerifyTask),
+    Series(metrics_compact::SeriesTask),
+    Decode { block: usize, page: usize, codec: metrics_block::Codec, raw_len: u32, stored: Vec<u8> },
+}
+
+#[derive(Drop)]
+pub enum CompressDone {
+    Raw(Vec<u8>),
+    Seal(metrics_block::SealedPage),
+    Verify(metrics_store::VerifiedBlock),
+    Series(metrics_compact::SeriesDone),
+    Decode { block: usize, page: usize, raw_len: usize, chunks: Vec<metrics_block::Chunk> },
+}
+
+fn compact_fault(error: metrics_compact::CompactError) -> Fault {
+    match error {
+        metrics_compact::CompactError::Allocation => Fault::Store(metrics_store::StoreError::Allocation),
+        metrics_compact::CompactError::Limit => Fault::Store(metrics_store::StoreError::Limit),
+        _ => Fault::Store(metrics_store::StoreError::Corrupt),
+    }
+}
+
+fn block_fault(error: metrics_block::BlockError) -> Fault {
+    match error {
+        metrics_block::BlockError::Allocation => Fault::Store(metrics_store::StoreError::Allocation),
+        metrics_block::BlockError::Limit => Fault::Store(metrics_store::StoreError::Limit),
+        _ => Fault::Store(metrics_store::StoreError::Corrupt),
+    }
+}
+
+#[partial]
+#[unconfined]
+fn run_item(item: CompressItem) -> Result<CompressDone, Fault> {
+    match item {
+        CompressItem::Raw(raw) => Ok(CompressDone::Raw(crate::zstd::compress(raw.as_slice())?)),
+        CompressItem::Seal(pending) => {
+            let items = pending.items();
+            let raw = pending.into_raw().map_err(block_fault)?;
+            let raw_len = raw.len();
+            let stored = crate::zstd::compress(raw.as_slice())?;
+            let sealed = metrics_block::SealedPage::new(items, raw_len, stored).map_err(block_fault)?;
+            Ok(CompressDone::Seal(sealed))
+        }
+        CompressItem::Verify(task) => Ok(CompressDone::Verify(task.verify().map_err(Fault::Store)?)),
+        CompressItem::Series(task) => Ok(CompressDone::Series(task.run().map_err(compact_fault)?)),
+        CompressItem::Decode { block, page, codec, raw_len, stored } => {
+            let raw = match codec {
+                metrics_block::Codec::Raw => stored,
+                metrics_block::Codec::Zstd => crate::zstd::decompress(stored.as_slice(), raw_len as usize)?,
+            };
+            let len = raw.len();
+            let chunks = metrics_block::parse_chunks(raw.as_slice()).map_err(block_fault)?;
+            Ok(CompressDone::Decode { block, page, raw_len: len, chunks })
+        }
+    }
+}
+
+#[derive(Drop)]
+struct CompressBatch {
+    id: u64,
+    pending: Vec<(usize, CompressItem)>,
+    done: Vec<Option<Result<CompressDone, Fault>>>,
+    remaining: usize,
+}
+
+#[derive(Drop)]
+struct CompressQueue {
+    batches: Vec<CompressBatch>,
+    next_id: u64,
+    workers: usize,
+    stopped: bool,
+}
+
+pub struct CompressPool {
+    queue: Mutex<CompressQueue, Leveled>,
+    changed: Condvar,
+    ghost level: { queue ≡ specs.at 0 },
+}
+
+impl Drop for CompressPool {
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn drop(&mut self);
+}
+
+impl CompressPool {
+    pub fn new() -> CompressPool {
+        let queue = CompressQueue { batches: Vec::new(), next_id: 1, workers: 0, stopped: false };
+        CompressPool { queue: Mutex::with_level(queue), changed: Condvar::new() }
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn stop(&self) {
+        let mut queue = self.queue.lock();
+        queue.stopped = true;
+        queue.unlock();
+        self.changed.notify_all();
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn run_batch(&self, items: Vec<CompressItem>) -> Result<Vec<CompressDone>, Fault> {
+        let count = items.len();
+        if count == 0 { return Ok(Vec::new()); }
+        let use_pool = if count <= 1 {
+            false
+        } else {
+            let queue = self.queue.lock();
+            let active = !queue.stopped && queue.workers > 0;
+            queue.unlock();
+            active
+        };
+        if !use_pool {
+            let mut out = Vec::new();
+            out.try_reserve_exact(count).map_err(|_| Fault::Store(metrics_store::StoreError::Allocation))?;
+            for item in items { out.try_push(run_item(item)?).map_err(|_| Fault::Store(metrics_store::StoreError::Allocation))?; }
+            return Ok(out);
+        }
+        let mut pending = Vec::new();
+        pending.try_reserve_exact(count).map_err(|_| Fault::Store(metrics_store::StoreError::Allocation))?;
+        let mut done: Vec<Option<Result<CompressDone, Fault>>> = Vec::new();
+        done.try_reserve_exact(count).map_err(|_| Fault::Store(metrics_store::StoreError::Allocation))?;
+        for (idx, item) in items.into_iter().enumerate() {
+            pending.try_push((idx, item)).map_err(|_| Fault::Store(metrics_store::StoreError::Allocation))?;
+            done.try_push(None).map_err(|_| Fault::Store(metrics_store::StoreError::Allocation))?;
+        }
+        pending.reverse();
+        let mut queue = self.queue.lock();
+        let id = queue.next_id;
+        queue.next_id = id.wrapping_add(1);
+        let pushed = queue.batches.try_push(CompressBatch { id, pending, done, remaining: count });
+        queue.unlock();
+        if pushed.is_err() { return Err(Fault::Store(metrics_store::StoreError::Allocation)); }
+        self.changed.notify_all();
+        // Calling thread helps drain its own batch, preventing stalls even if workers are busy or stopping.
+        loop {
+            let mut queue = self.queue.lock();
+            let mut next = None;
+            for batch in &mut queue.batches {
+                if batch.id == id {
+                    next = batch.pending.pop();
+                    break;
+                }
+            }
+            queue.unlock();
+            let Some((idx, item)) = next else { break; };
+            let result = run_item(item);
+            let mut queue = self.queue.lock();
+            for batch in &mut queue.batches {
+                if batch.id == id {
+                    if let Some(slot) = batch.done.get_mut(idx) { *slot = Some(result); }
+                    batch.remaining = batch.remaining.saturating_sub(1);
+                    break;
+                }
+            }
+            queue.unlock();
+        }
+        let finished = loop {
+            let mut queue = self.queue.lock();
+            let mut found = None;
+            let mut at = 0usize;
+            for batch in &queue.batches {
+                if batch.id == id {
+                    if batch.remaining == 0 { found = Some(at); }
+                    break;
+                }
+                at = at.saturating_add(1);
+            }
+            if let Some(pos) = found {
+                if pos < queue.batches.len() {
+                    let batch = queue.batches.swap_remove(pos);
+                    queue.unlock();
+                    break batch.done;
+                }
+            }
+            let changed = self.changed.listen();
+            queue.unlock();
+            changed.wait();
+        };
+        let mut out = Vec::new();
+        out.try_reserve_exact(count).map_err(|_| Fault::Store(metrics_store::StoreError::Allocation))?;
+        for slot in finished {
+            let result = slot.ok_or(Fault::Store(metrics_store::StoreError::Invalid))?;
+            out.try_push(result?).map_err(|_| Fault::Store(metrics_store::StoreError::Allocation))?;
+        }
+        Ok(out)
+    }
+}
+
+#[partial]
+#[unconfined]
+pub fn run_compressor(pool: &CompressPool) {
+    let mut queue = pool.queue.lock();
+    queue.workers = queue.workers.saturating_add(1);
+    queue.unlock();
+    loop {
+        let mut queue = pool.queue.lock();
+        let mut work = None;
+        for batch in &mut queue.batches {
+            if let Some((idx, item)) = batch.pending.pop() {
+                work = Some((batch.id, idx, item));
+                break;
+            }
+        }
+        let stopped = queue.stopped;
+        let changed = pool.changed.listen();
+        queue.unlock();
+        let Some((id, idx, item)) = work else {
+            if stopped { break; }
+            changed.wait();
+            continue;
+        };
+        let result = run_item(item);
+        let mut queue = pool.queue.lock();
+        let mut notify = false;
+        for batch in &mut queue.batches {
+            if batch.id == id {
+                if let Some(slot) = batch.done.get_mut(idx) { *slot = Some(result); }
+                batch.remaining = batch.remaining.saturating_sub(1);
+                if batch.remaining == 0 { notify = true; }
+                break;
+            }
+        }
+        queue.unlock();
+        if notify { pool.changed.notify_all(); }
+    }
+    let mut queue = pool.queue.lock();
+    queue.workers = queue.workers.saturating_sub(1);
+    queue.unlock();
+    pool.changed.notify_all();
+}

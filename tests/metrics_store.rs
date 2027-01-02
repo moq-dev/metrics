@@ -3520,3 +3520,198 @@ fn lowering_push_capacity_preserves_checkpoint_and_unsealed_log_retries() {
         assert_eq!(world.stored().total("hits"), 7);
     }
 }
+
+#[test]
+fn parallel_compaction_matches_sequential_bytes_and_rejects_corruption() {
+    let world = World::default();
+    let config = small(LOGGED);
+    let mut d = world.open(config, NOW).unwrap();
+    for b in 0..4u64 {
+        let ts = NOW + b * 5_000;
+        let frame = Frame::new(1, b + 1)
+            .delta(ts, "a/svc", "hits", 10 + b)
+            .gauge(ts, "a/svc", "load", (b as i64) * 3 - 5)
+            .event(b + 1, ts, "a/z-events", "deploy")
+            .encode();
+        assert_eq!(
+            d.append_all(
+                ts,
+                &source(1, Some("a"), PrincipalRole::Tenant, &[]),
+                &[&frame],
+                None
+            ),
+            AppendOutcome::Committed
+        );
+        d.flush(ts).unwrap();
+    }
+    let keys = world.list("a/", None).unwrap();
+    assert_eq!(keys.len(), 4);
+    let mut objects = BTreeMap::new();
+    for key in &keys {
+        objects.insert(key.clone(), world.get(key).unwrap());
+    }
+
+    let run = |parallel: bool| -> (String, Vec<u8>) {
+        let mut cfg = CompactConfig::new();
+        cfg.fanout = 2;
+        cfg.page_items = 2;
+        let mut compactor = Compactor::new(Some("a"), cfg).unwrap();
+        compactor.set_parallel(parallel);
+        for (key, bytes) in &objects {
+            let tail_len = bytes.len().min(65536);
+            compactor
+                .add_tail(
+                    key,
+                    &bytes[bytes.len() - tail_len..],
+                    bytes.len() as u64,
+                    u64::MAX,
+                )
+                .unwrap();
+        }
+        let mut job = Rewrite::new();
+        let now = Some(NOW + 2 * MINUTE);
+        let mut verified = false;
+        loop {
+            match job.next(&mut compactor, now).unwrap() {
+                Action::Plan => {
+                    verified = false;
+                }
+                Action::Read => {
+                    if parallel && !verified {
+                        verified = true;
+                        let mut tasks = Vec::new();
+                        for i in 0..compactor.primary_count() {
+                            let at = compactor.primary_at(i).unwrap();
+                            let key = compactor.key(at).unwrap();
+                            tasks.push(compactor.verify_task(at, objects[key].clone()).unwrap());
+                        }
+                        let results: Vec<_> = std::thread::scope(|s| {
+                            let handles: Vec<_> = tasks
+                                .into_iter()
+                                .map(|t| s.spawn(move || t.verify().unwrap()))
+                                .collect();
+                            handles.into_iter().map(|h| h.join().unwrap()).collect()
+                        });
+                        for v in results {
+                            job.accept_verified(&mut compactor, v).unwrap();
+                        }
+                    }
+                    if parallel {
+                        let series = compactor.take_series(16).unwrap();
+                        if !series.is_empty() {
+                            let done: Vec<_> = std::thread::scope(|s| {
+                                let handles: Vec<_> = series
+                                    .into_iter()
+                                    .map(|t| s.spawn(move || t.run().unwrap()))
+                                    .collect();
+                                handles.into_iter().map(|h| h.join().unwrap()).collect()
+                            });
+                            for batch in done {
+                                compactor.supply_series(batch).unwrap();
+                            }
+                            continue;
+                        }
+                        let wants = compactor.prefetch_wants(16).unwrap();
+                        let mut decode_tasks = Vec::new();
+                        for (at, block, page) in wants {
+                            if let Some(stored) = job.primary_stored(at, page).unwrap() {
+                                decode_tasks.push((block, page.at, page.raw_len, stored.to_vec()));
+                            }
+                        }
+                        if !decode_tasks.is_empty() {
+                            let decoded: Vec<_> = std::thread::scope(|s| {
+                                let handles: Vec<_> = decode_tasks
+                                    .into_iter()
+                                    .map(|(block, page, raw_len, stored)| {
+                                        s.spawn(move || {
+                                            let raw = zstd::decompress(&stored, raw_len).unwrap();
+                                            let chunks = parse_chunks(&raw).unwrap();
+                                            (block, page, raw.len(), chunks)
+                                        })
+                                    })
+                                    .collect();
+                                handles.into_iter().map(|h| h.join().unwrap()).collect()
+                            });
+                            for (block, page, raw_len, chunks) in decoded {
+                                compactor
+                                    .supply_parsed(block, page, raw_len, chunks)
+                                    .unwrap();
+                            }
+                            continue;
+                        }
+                    }
+                    let (at, page) = compactor.wants().unwrap();
+                    let key = compactor.key(at).unwrap().to_string();
+                    if let Some(range) = job.request(&compactor).unwrap() {
+                        let reply = world.range(&key, range).unwrap();
+                        job.accept(&mut compactor, reply).unwrap();
+                    }
+                    let stored = job.stored(&compactor).unwrap();
+                    let raw = zstd::decompress(stored, page.raw_len).unwrap();
+                    compactor.read(&raw).unwrap();
+                }
+                Action::Compress => {
+                    if parallel {
+                        let pending = compactor.take_pending(16).unwrap();
+                        if !pending.is_empty() {
+                            let sealed: Vec<_> = std::thread::scope(|s| {
+                                let handles: Vec<_> = pending
+                                    .into_iter()
+                                    .map(|p| {
+                                        s.spawn(move || {
+                                            let items = p.items();
+                                            let raw = p.into_raw().unwrap();
+                                            let raw_len = raw.len();
+                                            let stored = zstd::compress(&raw, 3).unwrap();
+                                            SealedPage::new(items, raw_len, stored).unwrap()
+                                        })
+                                    })
+                                    .collect();
+                                handles.into_iter().map(|h| h.join().unwrap()).collect()
+                            });
+                            for s in sealed {
+                                compactor.supply_sealed(s).unwrap();
+                            }
+                            continue;
+                        }
+                    }
+                    let stored = zstd::compress(compactor.page().unwrap(), 3).unwrap();
+                    compactor.supply(stored).unwrap();
+                }
+                Action::Publish => {
+                    return (
+                        compactor.output_key().unwrap().to_string(),
+                        compactor.output_bytes().unwrap().to_vec(),
+                    );
+                }
+                Action::Done => panic!("expected rollup output"),
+            }
+        }
+    };
+
+    let (seq_key, seq_bytes) = run(false);
+    let (par_key, par_bytes) = run(true);
+    assert_eq!(par_key, seq_key);
+    assert_eq!(par_bytes, seq_bytes);
+    metrics_block::verify(&par_bytes).unwrap();
+
+    // Mutated block bytes must be rejected by VerifyTask::verify just like check_block.
+    let mut compactor = Compactor::new(Some("a"), CompactConfig::new()).unwrap();
+    let first_key = &keys[0];
+    let good = &objects[first_key];
+    compactor
+        .add_tail(first_key, good, good.len() as u64, u64::MAX)
+        .unwrap();
+    let mut bad = good.clone();
+    bad[6] ^= 0x55;
+    assert_eq!(
+        compactor.verify_task(0, bad).unwrap().verify().err(),
+        Some(StoreError::Corrupt)
+    );
+    assert_eq!(
+        compactor
+            .verify_task(0, good[..good.len() - 1].to_vec())
+            .err(),
+        Some(StoreError::Corrupt)
+    );
+}

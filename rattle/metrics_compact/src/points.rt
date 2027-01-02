@@ -437,7 +437,7 @@ fn empty_values(kind: SeriesKind) -> Values {
 /// Concatenates strictly disjoint columnar chunks without unpacking into row-oriented `Point`s,
 /// sorting, restoring/re-encoding `StoredHistogram`s, or re-running decimal trials on uniform scales.
 pub(crate) fn concat_disjoint(
-    kind: SeriesKind, chunks: Vec<Chunk>, total_samples: usize, chunk_samples: usize, mut ends: Vec<u64>, latest: Option<Latest>,
+    kind: SeriesKind, chunks: Vec<(Chunk, u64)>, total_samples: usize, chunk_samples: usize, mut ends: Vec<u64>, latest: Option<Latest>,
 ) -> Result<Vec<Chunk>, CompactError> {
     if !ends.is_empty() { sort(&mut ends)?; }
     if total_samples == 0 {
@@ -453,7 +453,7 @@ pub(crate) fn concat_disjoint(
     // Single-chunk fast path: validate histograms in place and forward owned chunk with zero copies.
     if chunks.len() == 1 && total_samples <= chunk_samples {
         let mut iter = chunks.into_iter();
-        let Some(chunk) = iter.next() else { return refused(CompactError::Invalid); };
+        let Some((chunk, _)) = iter.next() else { return refused(CompactError::Invalid); };
         let (k, timestamps, starts, mut resets, mut values, _, _) = chunk.into_parts();
         if k != kind { return refused(CompactError::Invalid); }
         if !resets.is_empty() && !resets.iter().any(|r| *r != 0) { resets = Vec::new(); }
@@ -470,7 +470,7 @@ pub(crate) fn concat_disjoint(
     // Check whether any input chunk carries non-zero resets, and whether float chunks share a uniform scale.
     let mut has_resets = false;
     let mut uniform_scale: Option<Option<u8>> = None;
-    for chunk in &chunks {
+    for (chunk, _) in &chunks {
         if chunk.kind() != kind { return refused(CompactError::Invalid); }
         if chunk.timestamps().is_empty() { continue; }
         if !has_resets && chunk.resets().iter().any(|r| *r != 0) { has_resets = true; }
@@ -496,7 +496,7 @@ pub(crate) fn concat_disjoint(
         SeriesKind::CounterInt | SeriesKind::CumulativeInt | SeriesKind::EventCount => {
             let mut vals: Vec<u64> = Vec::new();
             vals.try_reserve_exact(total_samples).map_err(|_| CompactError::Allocation)?;
-            for chunk in chunks {
+            for (chunk, _) in chunks {
                 let (_, ts, st, rs, v, _, _) = chunk.into_parts();
                 let n = ts.len();
                 if n == 0 { continue; }
@@ -511,7 +511,7 @@ pub(crate) fn concat_disjoint(
         SeriesKind::GaugeInt => {
             let mut vals: Vec<i64> = Vec::new();
             vals.try_reserve_exact(total_samples).map_err(|_| CompactError::Allocation)?;
-            for chunk in chunks {
+            for (chunk, _) in chunks {
                 let (_, ts, _, _, v, _, _) = chunk.into_parts();
                 if ts.is_empty() { continue; }
                 timestamps.try_extend_from_copies(&ts).map_err(|_| CompactError::Allocation)?;
@@ -523,7 +523,7 @@ pub(crate) fn concat_disjoint(
         SeriesKind::GaugeIntRollup => {
             let mut vals: Vec<IntRollup> = Vec::new();
             vals.try_reserve_exact(total_samples).map_err(|_| CompactError::Allocation)?;
-            for chunk in chunks {
+            for (chunk, _) in chunks {
                 let (_, ts, _, _, v, _, _) = chunk.into_parts();
                 if ts.is_empty() { continue; }
                 timestamps.try_extend_from_copies(&ts).map_err(|_| CompactError::Allocation)?;
@@ -535,7 +535,7 @@ pub(crate) fn concat_disjoint(
         SeriesKind::GaugeFloatRollup => {
             let mut vals: Vec<RealRollup> = Vec::new();
             vals.try_reserve_exact(total_samples).map_err(|_| CompactError::Allocation)?;
-            for chunk in chunks {
+            for (chunk, _) in chunks {
                 let (_, ts, _, _, v, _, _) = chunk.into_parts();
                 if ts.is_empty() { continue; }
                 timestamps.try_extend_from_copies(&ts).map_err(|_| CompactError::Allocation)?;
@@ -547,7 +547,7 @@ pub(crate) fn concat_disjoint(
         SeriesKind::Histogram | SeriesKind::CumulativeHistogram => {
             let mut vals: Vec<StoredHistogram> = Vec::new();
             vals.try_reserve_exact(total_samples).map_err(|_| CompactError::Allocation)?;
-            for chunk in chunks {
+            for (chunk, _) in chunks {
                 let (_, ts, st, rs, v, _, _) = chunk.into_parts();
                 let n = ts.len();
                 if n == 0 { continue; }
@@ -566,7 +566,7 @@ pub(crate) fn concat_disjoint(
             if let Some(d) = common_scale {
                 let mut units: Vec<i64> = Vec::new();
                 units.try_reserve_exact(total_samples).map_err(|_| CompactError::Allocation)?;
-                for chunk in chunks {
+                for (chunk, _) in chunks {
                     let (_, ts, _, _, v, _, _) = chunk.into_parts();
                     if ts.is_empty() { continue; }
                     timestamps.try_extend_from_copies(&ts).map_err(|_| CompactError::Allocation)?;
@@ -577,7 +577,7 @@ pub(crate) fn concat_disjoint(
             } else {
                 let mut vals: Vec<Finite> = Vec::new();
                 vals.try_reserve_exact(total_samples).map_err(|_| CompactError::Allocation)?;
-                for chunk in chunks {
+                for (chunk, _) in chunks {
                     let (_, ts, _, _, v, _, _) = chunk.into_parts();
                     let n = ts.len();
                     if n == 0 { continue; }
@@ -599,7 +599,7 @@ pub(crate) fn concat_disjoint(
             if let Some(d) = common_scale {
                 let mut units: Vec<u64> = Vec::new();
                 units.try_reserve_exact(total_samples).map_err(|_| CompactError::Allocation)?;
-                for chunk in chunks {
+                for (chunk, _) in chunks {
                     let (_, ts, st, rs, v, _, _) = chunk.into_parts();
                     let n = ts.len();
                     if n == 0 { continue; }
@@ -613,7 +613,7 @@ pub(crate) fn concat_disjoint(
             } else {
                 let mut vals: Vec<NonNegativeFinite> = Vec::new();
                 vals.try_reserve_exact(total_samples).map_err(|_| CompactError::Allocation)?;
-                for chunk in chunks {
+                for (chunk, _) in chunks {
                     let (_, ts, st, rs, v, _, _) = chunk.into_parts();
                     let n = ts.len();
                     if n == 0 { continue; }

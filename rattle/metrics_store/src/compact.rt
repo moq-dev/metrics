@@ -1,7 +1,7 @@
 //! Compaction of the blocks of one tenant. The host lists, reads and stores them, and this says which and what.
 
-use metrics_block::{BlockHash, Codec, Index, Resolution};
-use metrics_compact::{BlockInfo, Catalog, Limits, Merger, Provenance, Shape, Task};
+use metrics_block::{BlockHash, Chunk, Codec, Index, Page, PendingPage, Resolution, SealedPage, verify_pages_body};
+use metrics_compact::{BlockInfo, Catalog, Limits, Merger, Provenance, SeriesDone, SeriesTask, Shape, Task};
 use metrics_compact::retain::{Policy, Retention, prune};
 use metrics_compact::set::BlockSet;
 use metrics_core::Scope;
@@ -42,12 +42,37 @@ impl CompactConfig {
 #[derive(Drop)]
 struct Listed { key: String, directory: Directory }
 
+/// Self-contained whole-block verification work for a worker thread.
+#[derive(Drop)]
+pub struct VerifyTask {
+    at: usize,
+    hash: BlockHash,
+    pages: Vec<Page>,
+    bytes: Vec<u8>,
+}
+
+/// Cryptographically verified block bytes produced only by `VerifyTask::verify`.
+#[derive(Drop)]
+pub struct VerifiedBlock {
+    pub(crate) at: usize,
+    pub(crate) hash: BlockHash,
+    pub(crate) bytes: Vec<u8>,
+}
+
+impl VerifyTask {
+    /// Verifies both magic words, footer root digest, exact framing, and every stored page.
+    pub fn verify(self) -> Result<VerifiedBlock, StoreError> {
+        verify_pages_body(&self.pages, &self.bytes, self.hash).map_err(of_block)?;
+        Ok(VerifiedBlock { at: self.at, hash: self.hash, bytes: self.bytes })
+    }
+}
+
 /// Blocks that become one.
 #[derive(Drop)]
 struct Work { inputs: Vec<usize>, count: usize, output: Resolution, merger: Merger }
 
 #[derive(Drop)]
-pub struct Compactor { tenant: Option<Scope>, limits: Limits, max_bytes: u64, shape: Shape, retention: Retention, listed: Vec<Listed>, infos: Vec<BlockInfo>, deferred: BlockSet, batch: Option<usize>, work: Option<Work>, press: Press }
+pub struct Compactor { tenant: Option<Scope>, limits: Limits, max_bytes: u64, shape: Shape, retention: Retention, listed: Vec<Listed>, infos: Vec<BlockInfo>, deferred: BlockSet, batch: Option<usize>, work: Option<Work>, press: Press, parallel: bool }
 
 /// A scope of a block, which may have only events, or only marks of what was lost.
 fn first_scope(index: &Index) -> Option<&str> {
@@ -84,8 +109,17 @@ impl Compactor {
             listed: Vec::new(), infos: Vec::new(), deferred: BlockSet::new(), batch: None,
             work: None,
             press: Press::new(),
+            parallel: false,
         })
     }
+
+    /// Enables deferred granule encoding and batched compression for multi-threaded hosts.
+    pub fn set_parallel(&mut self, enabled: bool) {
+        self.parallel = enabled;
+        if let Some(work) = &mut self.work { work.merger.set_defer_encode(enabled); }
+    }
+
+    pub fn is_parallel(&self) -> bool { self.parallel }
 
     /// Add the entire tenant listing using one Engine::compact_before
     /// snapshot taken before the first list request.
@@ -177,8 +211,98 @@ impl Compactor {
             indexes.try_push(listed.directory.index.copy().map_err(of_block)?).map_err(|_| StoreError::Allocation)?;
         }
         let output = job.output();
-        self.work = Some(Work { inputs, count: task.inputs.len(), output, merger: Merger::new(job, indexes, self.shape).map_err(of_compact)? });
+        let mut merger = Merger::new(job, indexes, self.shape).map_err(of_compact)?;
+        merger.set_defer_encode(self.parallel);
+        self.work = Some(Work { inputs, count: task.inputs.len(), output, merger });
         Ok(true)
+    }
+
+    /// Number of primary inputs in the active job.
+    pub fn primary_count(&self) -> usize { self.work.as_ref().map_or(0, |w| w.count) }
+
+    /// Listed index of primary input `i` if it fits the whole-block read budget.
+    pub fn primary_at(&self, i: usize) -> Option<usize> {
+        let work = self.work.as_ref()?;
+        if i >= work.count { return None; }
+        let at = *work.inputs.get(i)?;
+        if self.total(at)? <= self.max_bytes { Some(at) } else { None }
+    }
+
+    /// Builds an owned verification task for parallel whole-block SHA-256 verification.
+    pub fn verify_task(&self, at: usize, bytes: Vec<u8>) -> Result<VerifyTask, StoreError> {
+        let block = self.listed.get(at).ok_or(StoreError::Invalid)?;
+        if block.directory.total != bytes.len() as u64 { return Err(StoreError::Corrupt); }
+        let mut pages = Vec::new();
+        pages.try_extend_from_copies(block.directory.index.pages()).map_err(|_| StoreError::Allocation)?;
+        Ok(VerifyTask { at, hash: block.directory.hash, pages, bytes })
+    }
+
+    pub(crate) fn mark_verified(&mut self, at: usize, hash: BlockHash, total: u64) -> Result<(), StoreError> {
+        let block = self.listed.get_mut(at).ok_or(StoreError::Invalid)?;
+        if block.directory.hash != hash || block.directory.total != total { return Err(StoreError::Corrupt); }
+        block.directory.verified = true;
+        Ok(())
+    }
+
+    /// Returns up to `max` `(listed_at, work_block, PageSpan)` granule pages across primary inputs
+    /// ready for parallel decompression and `parse_chunks` decoding.
+    pub fn prefetch_wants(&self, max: usize) -> Result<Vec<(usize, usize, PageSpan)>, StoreError> {
+        let Some(work) = &self.work else { return Ok(Vec::new()); };
+        let wants = work.merger.prefetch_wants(max).map_err(of_compact)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(wants.len()).map_err(|_| StoreError::Allocation)?;
+        for (block, page) in wants {
+            let Some(&at) = work.inputs.get(block) else { return Err(StoreError::Invalid); };
+            let dir = &self.listed.get(at).ok_or(StoreError::Invalid)?.directory;
+            let span = PageSpan::of(&dir.index, page, dir.total).ok_or(StoreError::Invalid)?;
+            out.try_push((at, block, span)).map_err(|_| StoreError::Allocation)?;
+        }
+        Ok(out)
+    }
+
+    /// Supplies a granule page decoded on a worker thread via `parse_chunks`.
+    pub fn supply_parsed(&mut self, block: usize, page: usize, raw_len: usize, chunks: Vec<Chunk>) -> Result<(), StoreError> {
+        match &mut self.work {
+            Some(work) => work.merger.supply_parsed(block, page, raw_len, chunks).map_err(of_compact),
+            None => Err(StoreError::Invalid),
+        }
+    }
+
+    /// Takes up to `max` pending output pages in FIFO order for parallel encoding, compression, and hashing.
+    pub fn take_pending(&mut self, max: usize) -> Result<Vec<PendingPage>, StoreError> {
+        match &mut self.work {
+            Some(work) => work.merger.take_pending(max).map_err(of_compact),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Whether the active merge has disjoint series queued or in flight for parallel execution.
+    pub(crate) fn has_pending_series(&self) -> bool {
+        self.work.as_ref().map_or(false, |w| w.merger.has_pending_series())
+    }
+
+    /// Takes up to `max` balanced parallel series batches (`concat_disjoint`/`rollup_disjoint`) in FIFO order.
+    pub fn take_series(&mut self, max: usize) -> Result<Vec<SeriesTask>, StoreError> {
+        match &mut self.work {
+            Some(work) => work.merger.take_series(max).map_err(of_compact),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Supplies one completed `SeriesDone` batch in exact FIFO order.
+    pub fn supply_series(&mut self, done: SeriesDone) -> Result<(), StoreError> {
+        match &mut self.work {
+            Some(work) => work.merger.supply_series(done).map_err(of_compact),
+            None => Err(StoreError::Invalid),
+        }
+    }
+
+    /// Resumes the active merge after a compression drain paused `supply_series`.
+    pub(crate) fn resume_work(&mut self) -> Result<(), StoreError> {
+        match &mut self.work {
+            Some(work) => work.merger.resume().map_err(of_compact),
+            None => Ok(()),
+        }
     }
 
     /// The page that the step needs next, as the place of its block in the listing and of the page in the block.
@@ -299,7 +423,7 @@ impl Compactor {
     }
 
     /// Takes a pre-hashed `SealedPage` for the oldest ready streaming output page.
-    pub fn supply_sealed(&mut self, sealed: metrics_block::SealedPage) -> Result<(), StoreError> {
+    pub fn supply_sealed(&mut self, sealed: SealedPage) -> Result<(), StoreError> {
         let Some(work) = &mut self.work else { return Err(StoreError::Invalid); };
         work.merger.supply_sealed(sealed).map_err(of_compact)
     }

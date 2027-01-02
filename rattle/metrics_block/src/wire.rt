@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::marker::Model;
 use crate::error::BlockError;
-use metrics_core::{get_varint as core_get_varint, put_varint as core_put_varint, unzigzag as core_unzigzag, valid_text, zigzag as core_zigzag};
+use metrics_core::{put_varint as core_put_varint, unzigzag as core_unzigzag, valid_text, zigzag as core_zigzag};
 
 ghost { from Rattle.metrics_block.specs.Format use Format, Reads, Writes };
 ghost { from Rattle.metrics_core.specs.Scopes use clean };
@@ -208,19 +208,15 @@ pub(crate) fn put_varint(out: &mut Vec<u8>, value: u64) -> Result<(), BlockError
 }
 
 #[inline(never)]
-fn read_varint_slow(input: &mut Reader<'_>) -> Result<u64, BlockError>
-    ensures { Reads specs.varint result input.old input.new }
-{
-    let bytes = input.bytes;
-    let mut cursor = 0usize;
-    if let Some(value) = core_get_varint(bytes, &mut cursor) {
-        let Some((_, rest)) = bytes.split_at_checked(cursor) else { return refused(BlockError::Invalid); };
-        input.bytes = rest;
-        return Ok(value);
+fn read_varint_slow<'a>(bytes: &'a [u8]) -> Result<(u64, &'a [u8]), BlockError>
+    ensures {
+        (result ≡ Err types.error-BlockError.Allocation)
+        ⊎ (elim result [
+            Ok pair ↦ specs.varint.read bytes.now ≡ Some (pair.0, pair.1.now)
+          | Err _ ↦ specs.varint.read bytes.now ≡ None
+        ])
     }
-    // The shared helper deliberately returns one failure value. Preserve the
-    // block error taxonomy by inspecting only the bounded ten-byte prefix.
-    // This pass never advances the reader and has no successful decode path.
+{
     let mut probe = Reader::new(bytes);
     let mut value = 0u64;
     for index in 0..metrics_core::varint::MAX_VARINT_BYTES {
@@ -233,7 +229,7 @@ fn read_varint_slow(input: &mut Reader<'_>) -> Result<u64, BlockError>
             return refused(BlockError::NonCanonical);
         }
         value |= ((byte & 0x7f) as u64) << shift;
-        if byte & 0x80 == 0 { return refused(BlockError::Invalid); }
+        if byte & 0x80 == 0 { return Ok((value, probe.bytes)); }
     }
     refused(BlockError::Overflow)
 }
@@ -257,7 +253,9 @@ pub(crate) fn read_varint(input: &mut Reader<'_>) -> Result<u64, BlockError>
             }
         }
     }
-    read_varint_slow(input)
+    let (value, rest) = read_varint_slow(bytes)?;
+    input.bytes = rest;
+    Ok(value)
 }
 
 impl Wire for u8 {

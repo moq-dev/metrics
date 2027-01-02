@@ -528,6 +528,10 @@ fn range_columns_agree_with_live_membership_and_buckets() {
         }
         for (metric, fold) in [
             ("hits", "sum"),
+            ("hits", "min"),
+            ("hits", "max"),
+            ("hits", "min by (region)"),
+            ("hits", "max by (region)"),
             ("hits", "sum by (region) | topk(2, value)"),
             ("delay", "histogram_quantile(0.95) by (region)"),
         ] {
@@ -537,6 +541,53 @@ fn range_columns_agree_with_live_membership_and_buckets() {
             ask(&mut server, &query, start, Some(NOW + 18 * SECOND));
         }
     });
+}
+
+/// Extrema remain byte-for-byte equal to the full replay across stale gaps and
+/// returning series, with equal and signed-zero inputs included in the trace.
+#[test]
+fn range_extrema_match_reference_after_returning_series() {
+    let mut server = server(SETTINGS);
+    for tick in 0..5 {
+        let ts = NOW + tick * SECOND;
+        assert_eq!(server.observe(ts, tick * SECOND), Gate::Open);
+        let mut frame = Frame::new(tick + 1);
+        let values = match tick {
+            0 => [("eu", -0.0), ("us", 0.0), ("", 0.0)],
+            1 => [("eu", -3.0), ("", 0.0), ("", 0.0)],
+            3 => [("us", -3.0), ("", 0.0), ("", 0.0)],
+            4 => [("eu", 2.0), ("", 0.0), ("", 0.0)],
+            _ => [("", 0.0), ("", 0.0), ("", 0.0)],
+        };
+        for (region, value) in values {
+            if region.is_empty() {
+                continue;
+            }
+            frame.put(
+                ts,
+                "a",
+                "load",
+                region,
+                wire::SeriesKind::GaugeFloat,
+                None,
+                wire::SampleValue::Gauge(wire::GaugeValue::Float(
+                    wire::Finite::new(value).unwrap(),
+                )),
+            );
+        }
+        server.push(7, "", &frame.encode()).unwrap();
+        if tick == 1 {
+            server.flush().unwrap();
+        }
+    }
+    for aggregate in ["min", "max"] {
+        for by in ["", " by (region)"] {
+            let query =
+                format!("metrics('a', 'load') | raw | {aggregate}{by} | every 1s | stale 2s");
+            let answer = ask(&mut server, &query, NOW, Some(NOW + 5 * SECOND));
+            assert_eq!(answer.get("quality").get("exact"), &Json::Bool(true));
+        }
+    }
 }
 
 /// The two unit increments must round together, even across the silent
@@ -1743,12 +1794,22 @@ fn an_answer_without_memory_is_none_and_holds_nothing() {
         server.flush().unwrap();
         let mut frame = Frame::new(2);
         frame.delta(NOW + 1, "a", "hits", "us", 6);
+        frame.put(
+            NOW + 1,
+            "a",
+            "load",
+            "eu",
+            wire::SeriesKind::GaugeFloat,
+            None,
+            wire::SampleValue::Gauge(wire::GaugeValue::Float(wire::Finite::new(1.5).unwrap())),
+        );
         server.push(1, "", &frame.encode()).unwrap();
         server
     };
     for query in [
         "metrics('a', 'hits') | increase(1s) | sum by (region) | every 100ms",
         "metrics('a', 'hits') | rate(5m) | sum | every 100ms",
+        "metrics('a', 'load') | raw | max by (region) | every 100ms",
     ] {
         let bytes = request(
             "POST",

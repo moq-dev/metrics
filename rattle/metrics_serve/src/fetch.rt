@@ -8,17 +8,23 @@ use crate::tracks::ResolvedTrack;
 use crate::wire::GroupEnd;
 
 #[derive(Copy, Clone, Drop)]
-pub struct FetchCursor { next_ms: Option<u64>, end_ms: u64 }
+pub struct FetchCursor { next_ms: Option<u64>, end_ms: u64, exact: bool }
 
 impl FetchCursor {
     /// Each request evaluates from the epoch boundary, even when the requested start falls inside a group.
     pub fn open(track: ResolvedTrack, range: TimeRange, config: &ServeConfig, seed: HashSeed) -> Result<QueryStream, QueryError> {
         let end_ms = range.end_ms().ok_or(QueryError::Invalid)?;
-        let cursor = FetchCursor { next_ms: Some(range.start_ms()), end_ms };
+        let cursor = FetchCursor { next_ms: Some(range.start_ms()), end_ms, exact: true };
         QueryStream::new(track, range, config, seed, Some(cursor))
     }
 
+    pub(crate) fn cut(&mut self, now: u64, exact: bool) {
+        self.end_ms = self.end_ms.min(now.saturating_add(1));
+        self.exact = exact;
+    }
+
     pub(crate) fn gap(&mut self, until: u64) -> Option<(u64, u64)> {
+        if !self.exact { return None; }
         let start_ms = self.next_ms?;
         let end_ms = until.min(self.end_ms);
         if end_ms <= start_ms { return None; }

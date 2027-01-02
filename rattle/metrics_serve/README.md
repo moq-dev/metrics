@@ -21,7 +21,7 @@ A subscriber gets the path of a preset from `preset_track(scope, name)`. It refu
 
 ## Groups
 
-The timescale is 1,000. Each metric or count step ends at `(k + 1) * every_ms - 1`. An epoch has `keyframe_every` whole steps, reduced to fit 30 seconds when possible. For a step longer than 30 seconds the epoch is one step. Raw events use the same epoch grid and batch events with equal millisecond timestamps together. New batches contain only new events.
+The timescale is 1,000. Each metric or count step ends at `(k + 1) * every_ms - 1`. An epoch has `keyframe_every` whole steps, reduced to fit 30 seconds when possible. For a step longer than 30 seconds the epoch is one step. Raw events use the same epoch grid and batch events with equal millisecond timestamps together. New batches contain only new events. A raw group ends explicitly one millisecond after its last batch.
 
 | Host event | Meaning |
 | --- | --- |
@@ -32,21 +32,22 @@ The timescale is 1,000. Each metric or count step ends at `(k + 1) * every_ms - 
 
 ML01's sequence field now counts frames within the group. `read_header` returns `frame_index` and `frame_ts_ms`. The group key comes from the transport. A reader expecting one payload per group sees only full snapshots if it reads only frame zero. A reader requiring stream-wide continuity sees a sequence reset at each new group.
 
-Never splice deltas from different evaluations or publisher identities. A step already delivered cannot change. A late point can therefore affect the next live frame and an earlier replay frame. If it makes an earlier step active for the first time, even the first-active key can differ. Use `live_boundary()` as the exclusive end of a preceding FETCH so the entire open epoch belongs to one evaluation. Consume that live group from frame zero.
+Never splice deltas from different evaluations or publisher identities. A step already delivered cannot change. A late point can therefore affect the next live frame and an earlier replay frame. If it makes an earlier step active for the first time, even the first-active key can differ. Use `live_boundary()` as the exclusive end of a preceding FETCH so the entire open epoch belongs to one evaluation. While the track is quiet this is the start of the epoch containing its next step. Consume that live group from frame zero.
 
 ## How a host uses it
 
 1. Resolve the track with the subscriber's `ReadGrant`. Use `Views::subscribe` and `open_view` for live reads. For historical reads use `FetchCursor::open` with a closed range and `open_source`. Each request has its own cursor and consumes no shared live slot.
-2. Complete the store listing and page reads. The store seals a cursor, includes the unflushed ring at that cut, and attaches a live tail only for a subscription. Start from the epoch containing the request start plus the preceding window needed for evaluation. This also covers blocks flushed before a restart.
-3. Push the store answer, then poll until there is no event. Only completed steps go out. A request that starts partway through a group includes its keyframe. A closed request stops at its exclusive end. A subscription only warms the current epoch and never publishes earlier epochs.
-4. While `wants_frame` holds, push any available tail frame before polling the clock. A wrong store cursor or sequence is refused without changing state. After allocation refusal retry the pending publication unless `is_broken` requires a fresh evaluation.
-5. Cancel store readers returned by `expire` after the grace.
+2. Complete the store listing and page reads. The store seals a cursor, includes the unflushed ring at that cut, and attaches a live tail only for a subscription. For a durable single writer, a live range wholly inside the unflushed window beyond any possible older block needs no listing. A fresh process accounts for accepted future timestamps. A replicated store must still check its shared listing. Read the preceding window to prime the epoch, including blocks flushed before a restart.
+3. Push the store answer, then poll until there is no event. Check `cut_quality()` even if there are no frames. A range-wide mark alone has no timestamp, so it annotates actual frames and prevents gap proofs for that cut. A subscription stops at its opening time before taking the tail, even if reading blocks took several steps.
+4. FETCH returns whole intersecting groups. Apply playback bounds after decoding, since a group can begin before the requested start or continue past the end. A cut through an unfinished epoch gives only the completed steps as of the cut and **no EndGroup**. Never cache that prefix as a finished group. No gap extends past the cut.
+5. While `wants_frame` holds, push any available tail frame before polling the clock. A wrong store cursor or sequence is refused without changing state. After allocation refusal retry the pending publication unless `is_broken` requires a fresh evaluation.
+6. Cancel store readers returned by `expire` after the grace.
 
-Each view holds at most one store-bounded warmup answer. Future tail frames share `max_pending` points, ends and events. A raw batch larger than that budget fails as a whole. No queue of encoded frames accumulates in the publisher.
+Each view holds at most one store-bounded warmup answer. Each eligible observation goes straight into its evaluator step in cursor order, even for a long step. Tail frames with later observations share `max_pending` points, ends and events. A raw batch larger than that budget fails as a whole. No queue of encoded frames accumulates in the publisher.
 
 ## Catalog
 
-`CatalogGroup::snapshot` makes one implicitly ended frame from a router and the current ring. The caller supplies the requesting principal's `ReadGrant`. The encoder checks the router before allocation, filters names by both grant and broadcast prefix, and never lists ended series or label values. The distinct metric and event types must fit `max_series` and `live.max_events`. The configured presets already fit `MAX_PRESETS`.
+`CatalogGroup::snapshot` makes one implicitly ended frame from a router and the current ring. The caller supplies the requesting principal's `ReadGrant`. The store refuses reads while an append is tentative. The encoder checks the router before allocation, filters names by both grant and broadcast prefix, and never lists ended series or label values. The distinct metric and event types must fit `max_series` and `live.max_events`. The configured presets already fit `MAX_PRESETS`.
 
 The frame starts with ASCII `MC01`. Each entry has a one-byte tag, a little-endian u16 byte length and UTF-8 text. The end of the frame ends the list. Preset tracks (`view/<name>`, tag 0) come in configuration order, followed by distinct schemas sorted by tag and name. Tag 1 is an event kind. Tags 2–4 are delta integer, float and histogram, 5–7 are their cumulative counterparts, and 8–9 are integer and float gauges.
 
@@ -61,8 +62,8 @@ The frame starts with ASCII `MC01`. Each entry has a one-byte tag, a little-endi
 | The track of a preset is its scope, `/.metrics/view/` and its name, and nothing else. | **Proven** as the contract of [`preset_track`](src/tracks.rt). That the name has no `/` and isn't `.` or `..` is **tested**, in Rust and wasm32 against `add_preset` and `resolve_for`. |
 | Every series that a view counts is of a scope under both the grant's prefix and the plan's, whatever frame the store gave. | **Proven**. `Evaluator::admit` and `Tally::add` of `metrics_live` require it of each caller, and [`standing_of` and `is_counted`](src/feed.rt) ensure it. |
 | So is every event that `event_of` lets through. | **Proven** as `granted` and `selected` of [`event_of`](src/feed.rt). That a view takes its events from nowhere else is plain to see in [`feed_events`](src/view.rt), and no theorem says it. |
-| Frame timestamps strictly increase, a known predecessor is smaller than the new key, and only frame zero carries the ML01 keyframe bit. | **Proven** by `grows`, `first` and `delta` on [`poll`](src/stream.rt) and [`publish`](src/progress.rt). Decoding the numeric fields and matching them to the event is **tested**. |
-| Every schema scope accepted by the catalog filter lies under both prefixes and excludes system scopes for non-system readers. | **Proven** by [`visible`](src/catalog.rt). The encoding and use of that filter are **tested**. |
+| Frame timestamps strictly increase, a known predecessor is smaller than the new key, only frame zero carries the ML01 keyframe bit, and the encoded timestamp and index agree with the event, including the key of frame zero. | **Proven** by `grows`, `first` and `delta` on [`poll`](src/stream.rt) and [`publish`](src/progress.rt). The independent reader is **tested** against the encoder. |
+| Every schema scope accepted by the catalog filter lies under both prefixes and excludes system scopes for non-system readers. | **Proven** by [`visible`](../metrics_store/src/schema.rt). The encoding and use of that filter are **tested**. |
 | A frame of the store is only taken if it goes on from the cursor of the last, and that cursor never goes back. | **Proven** as `stitched` and `cursors` of [`Progress::accept`](src/progress.rt), and `cursors` of `QueryStream::push`. |
 | At the end of each step a reader of the groups has what a live view of the same samples says: names, values and events, and at least its quality flags. | **Tested** in [Rust](../../tests/metrics_serve.rs) with random traffic against a `metrics_live` engine that never saw the store: every aggregate, rates, `prefix(n)`, `topk`, negative and fractional gauges, histograms, resets, late samples, `EndOfSeries`, events and their counts, from flushed and compacted blocks into the live tail. No theorem says it. |
 | Raw blocks and their rollups give the same groups. | **Tested** in Rust for minutes against a live engine, and for the sums of hours against those. |

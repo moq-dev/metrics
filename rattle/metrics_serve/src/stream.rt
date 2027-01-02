@@ -2,6 +2,7 @@
 //! replays just its current epoch. Each poll lends the host at most one event.
 
 ghost { from native.List use get_elem? };
+ghost { from Rattle.core.specs.Numbers.Bits use of_little_endian };
 
 use metrics_core::{DataQuality, HashSeed, SeededState, TimeRange};
 use metrics_live::order::Order;
@@ -26,24 +27,37 @@ struct Pending {
     warm: Option<Backlog>,
     tail: Order<(u64, u64), (Backlog, u32)>,
     room: u32,
+    every: u64,
+    started: bool,
 }
 
 impl Pending {
-    fn add(&mut self, frame: RangeFrame, seed: u64, first: bool) -> Result<(), QueryError> {
+    fn add(&mut self, frame: RangeFrame, seed: u64, first: bool, view: &mut View, at: u64) -> Result<(), QueryError> {
         if first {
             self.warm = Some(Backlog::new(frame, seed)?);
             return Ok(());
         }
+        // A correction in a later frame wins even when another series
+        // in that frame has an older timestamp. Feed by step then cursor.
+        if self.next_ms() <= at { self.feed(view, at)?; self.started = true; }
         let mut cost = frame.event_count();
+        let mut future = frame.events().last().map_or(false, |event| event.ts_ms > at);
         for series in frame.series() {
+            if series.chunk.timestamps().last().map_or(false, |t| *t > at) ||
+                series.chunk.ends().last().map_or(false, |t| *t > at) { future = true; }
             let points = series.chunk.timestamps().len().saturating_add(series.chunk.ends().len());
             cost = cost.saturating_add(u32::try_from(points).unwrap_or(u32::MAX).max(1));
         }
-        if cost > self.room { return Err(QueryError::Limit); }
+        if future && cost > self.room { return Err(QueryError::Limit); }
         let sequence = frame.meta().sequence;
-        let backlog = Backlog::new(frame, seed)?;
-        if let Some(at) = backlog.next_ms() {
-            if !self.tail.insert((at, sequence), (backlog, cost)) { return Err(QueryError::Allocation); }
+        let mut backlog = Backlog::new(frame, seed)?;
+        if backlog.next_ms().map_or(false, |time| time <= at) {
+            view.feed(&mut backlog, at, at)?;
+            self.started = true;
+        }
+        if let Some(time) = backlog.next_ms() {
+            let step = floor(time, self.every).saturating_add(self.every.saturating_sub(1));
+            if !self.tail.insert((step, sequence), (backlog, cost)) { return Err(QueryError::Allocation); }
             self.room = self.room.saturating_sub(cost);
         }
         Ok(())
@@ -68,7 +82,8 @@ impl Pending {
             view.feed(&mut backlog, at, at)?;
             if let Some(next) = backlog.next_ms() {
                 if next <= at { return Err(QueryError::Limit); }
-                if !self.tail.insert((next, sequence), (backlog, cost)) { return Err(QueryError::Allocation); }
+                let step = floor(next, self.every).saturating_add(self.every.saturating_sub(1));
+                if !self.tail.insert((step, sequence), (backlog, cost)) { return Err(QueryError::Allocation); }
             } else { self.room = self.room.saturating_add(cost); }
         }
         Ok(())
@@ -96,6 +111,8 @@ struct Body {
     told: DataQuality,
     expires: Option<u64>,
     broken: bool,
+    raw: bool,
+    cut_quality: DataQuality,
 }
 
 #[derive(Drop)]
@@ -104,10 +121,18 @@ enum Action { Frame(u64, u64, Vec<u8>), End(GroupEnd), Gap(u64, u64), Wait }
 impl Body {
     fn take(&mut self, frame: RangeFrame, now: u64) -> Result<(), QueryError> {
         let first = matches!(self.phase, Phase::Waiting);
-        let limit = self.range.end_ms().map_or(now, |end| end.saturating_sub(1));
+        let limit = match self.source.end_ms() {
+            Some(end) => now.min(end.saturating_sub(1)),
+            None if first => now.min(self.range.start_ms()),
+            None => now,
+        };
         let mut quality = DataQuality::EXACT;
         for (_, more) in frame.quality() { quality = quality.union(*more); }
-        self.pending.add(frame, self.seed, first)?;
+        self.pending.add(frame, self.seed, first, &mut self.view, self.next_ms)?;
+        if first {
+            self.cut_quality = quality;
+            if let Some(fetch) = &mut self.fetch { fetch.cut(now, quality.is_exact()); }
+        }
         self.marks.hold(quality, limit.saturating_add(self.view.horizon_ms()).saturating_add(self.every));
         if first { self.phase = Phase::Cut(limit); }
         Ok(())
@@ -118,7 +143,7 @@ impl Body {
     fn step(&mut self, limit: u64) -> Result<Option<u64>, QueryError> {
         let mut at = self.next_ms;
         if at > limit { return Ok(None); }
-        let mut wake = self.pending.next_ms().min(self.view.idle_until());
+        let mut wake = if self.pending.started { at } else { self.pending.next_ms().min(self.view.idle_until()) };
         let marks = self.marks.at(at);
         if self.told != self.view.quality(false).union(marks) { wake = wake.min(at); }
         if !marks.is_exact() { wake = wake.min(self.marks.next_change(at)); }
@@ -135,6 +160,7 @@ impl Body {
         }
         self.next_ms = at.checked_add(self.every).ok_or(QueryError::Overflow)?;
         self.pending.feed(&mut self.view, at)?;
+        self.pending.started = false;
         self.view.advance(at)?;
         Ok(Some(at))
     }
@@ -163,7 +189,8 @@ impl Body {
             };
             if progress.index() != 0 {
                 let boundary = floor(progress.key().ok_or(QueryError::Invalid)?, self.span).saturating_add(self.span);
-                if at.map_or(false, |step| step >= boundary) || (at.is_none() && (self.fetch.is_some() || (limit >= boundary && self.view.is_empty()))) {
+                let complete = limit.saturating_add(1) >= boundary;
+                if at.map_or(false, |step| step >= boundary) || (at.is_none() && complete && (self.fetch.is_some() || self.view.is_empty())) {
                     // Expiry can coincide with the first step of the next epoch.
                     // No empty keyframe should mask the preceding group.
                     if let Some(step) = at {
@@ -177,7 +204,10 @@ impl Body {
             }
             let Some(at) = at else {
                 if let Some(fetch) = &mut self.fetch {
-                    if let Some((start, end)) = fetch.gap(u64::MAX) { return Ok(Action::Gap(start, end)); }
+                    // A prefix of an open epoch is never a cacheable complete Group.
+                    if progress.index() == 0 {
+                        if let Some((start, end)) = fetch.gap(u64::MAX) { return Ok(Action::Gap(start, end)); }
+                    }
                     self.phase = Phase::Finished;
                 } else { self.phase = Phase::Live; }
                 return Ok(Action::Wait);
@@ -187,6 +217,9 @@ impl Body {
                 // with its original expiry, before this epoch starts.
                 let draft = self.view.draft(false)?;
                 self.view.commit(draft);
+                if at.saturating_add(1) == self.epoch && !self.view.is_empty() {
+                    if let Some(fetch) = &mut self.fetch { fetch.covered(GroupEnd::Implicit); }
+                }
                 self.due = None;
                 continue;
             }
@@ -195,18 +228,25 @@ impl Body {
             let draft = self.view.draft(first)?;
             let quality = self.view.quality(first).union(self.marks.at(at));
             let empty = draft.empty();
-            let send = if first { !empty || !quality.is_exact() } else { draft.is_news || self.told != quality };
+            // A range-wide store flag has no observation time. It annotates
+            // real rows and the cut, never inventing earlier active steps.
+            let send = if first { !empty || !self.view.quality(true).is_exact() } else { draft.is_news || self.told != quality };
             if send {
                 if first {
                     if let Some(fetch) = &mut self.fetch {
                         if let Some((start, end)) = fetch.gap(at) { return Ok(Action::Gap(start, end)); }
+                        if self.range.end_ms().map_or(false, |end| at >= end) {
+                            self.phase = Phase::Finished;
+                            self.due = None;
+                            return Ok(Action::Wait);
+                        }
                     }
                 }
                 let bytes = self.view.write(&draft, progress.index(), at, quality)?;
                 self.view.commit(draft);
                 self.told = quality;
                 self.due = None;
-                self.expires = if empty { Some(at.saturating_add(1)) } else { None };
+                self.expires = if self.raw || (empty && quality.is_exact()) { Some(at.saturating_add(1)) } else { None };
                 return Ok(Action::Frame(at, floor(at, self.span).saturating_add(self.span), bytes));
             }
             self.view.commit(draft);
@@ -243,17 +283,26 @@ impl QueryStream {
         let every = if raw { 1 } else { every };
         let prior = if counts { plan.window().staleness_ms } else { 0 };
         let begin = epoch.saturating_sub(floor(prior.saturating_add(every.saturating_sub(1)), every));
-        let view = View::new(plan, seeds, config, begin)?;
+        let previous = if !counts && !raw { begin.saturating_sub(every) } else { begin };
+        let view = View::new(plan, seeds, config, previous)?;
         let lead = floor(view.lead_ms().saturating_add(every.saturating_sub(1)), every);
         let start = begin.saturating_sub(lead);
         let source = match range.end_ms() {
-            Some(end) => TimeRange::closed(start, end).ok_or(QueryError::Invalid)?,
+            Some(end) => {
+                // Fetch a whole intersecting epoch, including its suffix.
+                // A cut before the first completed step needs no such suffix.
+                let last = floor(end.saturating_sub(1), span);
+                let read_end = if last > start && end <= last.saturating_add(every.saturating_sub(1)) {
+                    last
+                } else { last.saturating_add(span) };
+                TimeRange::closed(start, read_end).ok_or(QueryError::Invalid)?
+            }
             None => TimeRange::live(start),
         };
-        let next_ms = begin.checked_add(every.saturating_sub(1)).ok_or(QueryError::Overflow)?;
-        let pending = Pending { warm: None, tail: Order::new(seeds.prefix(9, "")), room: config.live.max_pending };
+        let next_ms = previous.checked_add(every.saturating_sub(1)).ok_or(QueryError::Overflow)?;
+        let pending = Pending { warm: None, tail: Order::new(seeds.prefix(9, "")), room: config.live.max_pending, every, started: false };
         let body = Body { view, range, source, fetch, phase: Phase::Waiting, pending, seed: seeds.prefix(8, ""), every, span, next_ms, epoch, due: None,
-            marks: Marks::new(), told: DataQuality::EXACT, expires: None, broken: false };
+            marks: Marks::new(), told: DataQuality::EXACT, expires: None, broken: false, raw, cut_quality: DataQuality::EXACT };
         Ok(QueryStream { progress: Progress::new(), body })
     }
 
@@ -264,9 +313,13 @@ impl QueryStream {
     /// Exclusive upper bound for a preceding FETCH. A late sample can move
     /// the first active step earlier on replay. Keep that whole epoch live.
     pub fn live_boundary(&self) -> Option<u64> {
-        if self.body.fetch.is_some() || self.body.broken || self.progress.index() == 0 { return None; }
-        Some(floor(self.progress.key()?, self.body.span))
+        if self.body.fetch.is_some() || self.body.broken { return None; }
+        let at = if self.progress.index() == 0 { self.body.due.unwrap_or(self.body.next_ms).max(self.body.epoch) } else { self.progress.key()? };
+        Some(floor(at, self.body.span))
     }
+
+    /// Even a cut with no rows may be inexact. Do not certify silence in that case.
+    pub fn cut_quality(&self) -> DataQuality { self.body.cut_quality }
 
     pub fn wants_frame(&self) -> bool { !self.body.broken && self.body.due.is_none() && matches!(self.body.phase, Phase::Waiting | Phase::Live) }
     pub fn is_finished(&self) -> bool { matches!(self.body.phase, Phase::Finished) }
@@ -290,13 +343,17 @@ impl QueryStream {
             (group_key_ms : _) (prev : _) (frame_0_payload : _) → result ≡ Ok (Some (types.wire-TrackEvent.StartGroup group_key_ms prev frame_0_payload)) →
             (self.old.progress.free_ms ≤ group_key_ms) × (group_key_ms < self.new.progress.free_ms) ×
             (self.new.progress.index ≡ 1) × (get_elem? frame_0_payload 5 ≡ Some 1) ×
+            (group_key_ms ≡ of_little_endian (take 8 (drop 16 frame_0_payload))) ×
+            (of_little_endian (take 8 (drop 8 frame_0_payload)) ≡ 0) ×
             ((p : _) → prev ≡ types.wire-Prev.Key p → p < group_key_ms)
         }
         ensures delta {
             (group_key_ms frame_index frame_ts_ms : ℕ) (payload : _) → result ≡ Ok (Some (types.wire-TrackEvent.AppendFrame group_key_ms frame_index frame_ts_ms payload)) →
             (self.old.progress.free_ms ≤ frame_ts_ms) × (frame_ts_ms < self.new.progress.free_ms) ×
             (group_key_ms < frame_ts_ms) × (0 < frame_index) × (frame_index ≡ self.old.progress.index) ×
-            (self.old.progress.key ≡ Some group_key_ms) × (get_elem? payload 5 ≡ Some 0)
+            (self.old.progress.key ≡ Some group_key_ms) × (get_elem? payload 5 ≡ Some 0) ×
+            (frame_ts_ms ≡ of_little_endian (take 8 (drop 16 payload))) ×
+            (frame_index ≡ of_little_endian (take 8 (drop 8 payload)))
         }
     {
         match self.body.next(&self.progress, now_ms)? {

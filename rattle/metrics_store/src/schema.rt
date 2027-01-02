@@ -1,0 +1,62 @@
+//! Distinct names visible at a committed ring cut. Never lend the ring to a reader.
+
+ghost { use Rattle.metrics_core.specs as core_specs };
+ghost { use Rattle.metrics_core.types as core_types };
+
+use metrics_core::{HashSeed, ReadGrant, Scope, SeededState};
+use metrics_core::scope::at_boundary;
+use metrics_live::order::Order;
+use metrics_query::QueryError;
+use metrics_ring::StreamKind;
+use crate::engine::Engine;
+
+fn visible(access: &ReadGrant, prefix: &Scope, scope: &str) -> bool
+    ensures selected { result ≡ true → core_specs.boundary_prefix prefix.now.text scope.now ≡ true }
+    ensures granted { (p : _) → access.now.grant ≡ core_types.scope-Grant.Prefix p → result ≡ true → core_specs.boundary_prefix p.text scope.now ≡ true }
+    ensures non_system { result ≡ true → ¬ (access.now.role ≡ core_types.scope-PrincipalRole.System) → core_specs.system_scope scope.now ≡ false }
+{
+    if !at_boundary(prefix.as_str(), scope) { return false; }
+    if metrics_core::scope::is_system_scope(scope) && !access.allows_system() { return false; }
+    match access.grant() { metrics_core::Grant::Root => true, metrics_core::Grant::Prefix(p) => at_boundary(p.as_str(), scope) }
+}
+
+fn tag(kind: StreamKind) -> u8 {
+    match kind {
+        StreamKind::DeltaInteger => 2, StreamKind::DeltaFloat => 3, StreamKind::DeltaHistogram => 4,
+        StreamKind::CumulativeInteger => 5, StreamKind::CumulativeFloat => 6, StreamKind::CumulativeHistogram => 7,
+        StreamKind::GaugeInteger => 8, StreamKind::GaugeFloat => 9,
+    }
+}
+
+pub fn names<'a>(store: &'a Engine, access: &ReadGrant, prefix: &Scope, max_series: u32, max_events: u32, seed: HashSeed) -> Result<Order<(u8, &'a str), ()>, QueryError> {
+    if !access.allows(prefix) { return Err(QueryError::Unauthorized); }
+    if store.is_halted() || store.has_unread() { return Err(QueryError::Invalid); }
+    let ring = store.ring();
+    let mut names = Order::new(SeededState::new(seed).prefix(10, ""));
+    let mut series = None;
+    for _ in 0..ring.series_count() {
+        let Some(key) = ring.next_series(series) else { break; };
+        series = Some(key);
+        if ring.series_ended_ms(key).is_some() { continue; }
+        let scope = ring.series_scope(key).ok_or(QueryError::Invalid)?;
+        if !visible(access, prefix, scope) { continue; }
+        let kind = tag(ring.series_kind(key).ok_or(QueryError::Invalid)?);
+        let name = ring.series_name(key).ok_or(QueryError::Invalid)?;
+        if names.get(&(kind, name)).is_some() { continue; }
+        if names.len() >= max_series { return Err(QueryError::Limit); }
+        if !names.insert((kind, name), ()) { return Err(QueryError::Allocation); }
+    }
+    let count = names.len();
+    let mut event = ring.oldest_event();
+    for _ in 0..ring.event_count() {
+        let key = event.ok_or(QueryError::Invalid)?;
+        event = ring.newer_event(key);
+        let scope = ring.event_scope(key).ok_or(QueryError::Invalid)?;
+        if !visible(access, prefix, scope) { continue; }
+        let name = ring.event_kind(key).ok_or(QueryError::Invalid)?;
+        if names.get(&(1, name)).is_some() { continue; }
+        if names.len().saturating_sub(count) >= max_events { return Err(QueryError::Limit); }
+        if !names.insert((1, name), ()) { return Err(QueryError::Allocation); }
+    }
+    Ok(names)
+}

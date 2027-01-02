@@ -897,7 +897,7 @@ fn history_and_the_live_tail_say_what_a_live_view_says() {
             let prefix = shorter.groups(&mut world);
             let same: Vec<_> = history
                 .iter()
-                .filter(|p| header(p).frame_ts_ms < end)
+                .take_while(|p| !header(p).is_keyframe || header(p).frame_ts_ms < end)
                 .cloned()
                 .collect();
             assert_eq!(prefix, same, "{}", case.query);
@@ -1842,7 +1842,7 @@ fn a_window_starts_before_its_range() {
     let query = "metrics('cdn/**', 'bytes') | rate(90s) | sum | every 1m | stale 1m";
     // Whole steps, so that a range of whole minutes stays one.
     assert_eq!(source(query, START, None), (START - 2 * MINUTE, None));
-    assert_eq!(source(query, 5000, Some(9000)), (0, Some(9000)));
+    assert_eq!(source(query, 5000, Some(9000)), (0, Some(MINUTE)));
     assert_eq!(source("events('cdn/**')", START, None), (START, None));
     assert_eq!(
         source("events('cdn/**') | count | stale 5s", START, None),
@@ -2618,15 +2618,238 @@ fn one_timestamp_is_never_split_to_fit_the_pending_budget() {
     assert!(follow.events(&mut world).is_empty());
     world.now += SECOND;
     world.samples(vec![
-        bytes(world.now, "cdn/a", &[], 1),
-        bytes(world.now, "cdn/b", &[], 1),
+        bytes(world.now + 10 * SECOND, "cdn/a", &[], 1),
+        bytes(world.now + 10 * SECOND, "cdn/b", &[], 1),
     ]);
     let frame = world.store.poll(follow.source, world.now).unwrap().unwrap();
     follow.stream.push(frame, world.now).unwrap();
     assert!(follow.stream.poll(world.now).unwrap().is_none());
     world.now += SECOND;
-    world.samples(vec![bytes(world.now, "cdn/c", &[], 1)]);
+    world.samples(vec![bytes(world.now + 10 * SECOND, "cdn/c", &[], 1)]);
     let frame = world.store.poll(follow.source, world.now).unwrap().unwrap();
     assert_eq!(follow.stream.push(frame, world.now), Err(QueryError::Limit));
     assert!(follow.stream.is_broken());
+}
+
+#[test]
+fn fetch_returns_whole_groups_and_never_certifies_the_future() {
+    let mut world = World::new(START + 999);
+    world.samples(vec![bytes(world.now, "cdn/a", &[], 3)]);
+    world.now += SECOND;
+    world.samples(vec![bytes(world.now, "cdn/a", &[], 7)]);
+    let mut future = world.open(TOTAL, TimeRange::closed(START, START + MINUTE).unwrap());
+    let current = future.events(&mut world);
+    assert_eq!(keys_of(&current), [START + 999]);
+    assert!(
+        matches!(current.last(), Some(TrackEvent::AppendFrame { frame_ts_ms, .. }) if *frame_ts_ms == world.now)
+    );
+    world.now += MINUTE;
+    let mut short = world.open(TOTAL, TimeRange::closed(START, START + 1500).unwrap());
+    let mut long = world.open(TOTAL, TimeRange::closed(START, START + 30000).unwrap());
+    let first = short.events(&mut world);
+    assert_eq!(keys_of(&first), [START + 999]);
+    assert!(
+        first
+            .iter()
+            .any(|e| matches!(e, TrackEvent::EndGroup { .. }))
+    );
+    let bytes: Vec<_> = first.into_iter().filter_map(payload).collect();
+    assert_eq!(bytes, long.groups(&mut world));
+    assert_eq!(header(&bytes[1]).frame_ts_ms, START + 1999);
+}
+
+#[test]
+fn an_early_poll_does_not_consume_a_later_step() {
+    let mut world = World::new(START + 700);
+    let mut stream = stream_of(TOTAL, TimeRange::live(world.now), &world.config);
+    let source = open_source(&mut world.store, &stream, tiers(), world.now).unwrap();
+    world.now = START + 800;
+    world.samples(vec![bytes(world.now, "cdn/a", &[], 7)]);
+    world.now = START + 1200;
+    stream
+        .push(world.history(source).unwrap(), world.now)
+        .unwrap();
+    assert!(stream.poll(world.now).unwrap().is_none());
+    assert_eq!(stream.live_boundary(), Some(START));
+    let frame = world.store.poll(source, world.now).unwrap().unwrap();
+    stream.push(frame, world.now).unwrap();
+    let group = payload(stream.poll(world.now).unwrap().unwrap()).unwrap();
+    assert_eq!(header(&group).frame_ts_ms, START + 999);
+    let mut reader = Reader::default();
+    reader.read(&group);
+    assert_eq!(reader.table(), only(7.0));
+
+    let mut world = World::new(START);
+    let query = "metrics('cdn/**','bytes') | increase(5s) | sum | every 1500ms";
+    let mut live = world.open(query, TimeRange::live(START));
+    let mut raw = world.open("events('cdn/**')", TimeRange::live(START));
+    assert!(live.events(&mut world).is_empty());
+    assert!(raw.events(&mut world).is_empty());
+    world.now += 200;
+    world.event(1, world.now, "cdn/a", "ready", &[]);
+    world.now = START + 500;
+    assert_eq!(keys_of(&raw.events(&mut world)), [START + 200]);
+    world.now = START + 999;
+    assert!(live.events(&mut world).is_empty());
+    world.now = START + 1200;
+    world.samples(vec![bytes(world.now, "cdn/a", &[], 1)]);
+    world.now = START + 1499;
+    assert_eq!(keys_of(&live.events(&mut world)), [world.now]);
+}
+
+#[test]
+fn a_long_step_absorbs_eligible_points_as_they_arrive() {
+    let mut config = ServeConfig::new();
+    config.live.max_pending = 2;
+    let mut world = World::with(START, ROOMY, config);
+    let query = "metrics('cdn/**', 'bytes') | increase(90s) | sum | every 1m";
+    let mut live = world.open(query, TimeRange::live(START));
+    assert!(live.groups(&mut world).is_empty());
+    for i in 1..=60 {
+        world.now = START + i * SECOND - 1;
+        world.samples(vec![
+            bytes(world.now, "cdn/a", &[], 1),
+            bytes(world.now, "cdn/b", &[], 2),
+        ]);
+        let groups = live.groups(&mut world);
+        if i < 60 {
+            assert!(groups.is_empty());
+        } else {
+            let mut reader = Reader::default();
+            reader.read(&groups[0]);
+            assert_eq!(reader.table(), only(180.0));
+        }
+    }
+}
+
+#[test]
+fn the_catalog_cannot_see_a_tentative_write() {
+    let mut world = World::new(START);
+    let mut batch = world.batch();
+    batch
+        .push_sample(
+            live::MetricSample::new_typed(
+                START,
+                "cdn/a",
+                "bytes",
+                live::Labels::empty(),
+                live::SeriesKind::DeltaCounterInt { window_ms: SECOND },
+                None,
+                integer(3),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let source = FrameSource::new(1, Grant::root(), PrincipalRole::System, Labels::empty());
+    let mut envelope = Envelope::new(&source.encode().unwrap()).unwrap();
+    envelope.push_frame(&batch.encode().unwrap()).unwrap();
+    let router = TrackRouter::new("cdn").unwrap();
+    let relay = ReadGrant::new(Grant::root(), PrincipalRole::Relay).unwrap();
+    let snapshot = |world: &World| {
+        CatalogGroup::snapshot(
+            &router,
+            &relay,
+            &world.store,
+            &world.config,
+            seed(7, 8),
+            START,
+        )
+    };
+    world.store.prepare(START, &envelope).unwrap();
+    assert!(matches!(snapshot(&world), Err(QueryError::Invalid)));
+    world.store.abort_append();
+    assert_eq!(snapshot(&world).unwrap().payload, b"MC01");
+    world.store.prepare(START, &envelope).unwrap();
+    world.store.commit_append().unwrap();
+    assert_eq!(snapshot(&world).unwrap().payload, b"MC01\x02\x05\0bytes");
+}
+
+#[test]
+fn hot_coverage_omits_listing_only_after_the_cold_frontier() {
+    let mut world = World::new(START);
+    let mut limits = StoreConfig::new(DurabilityMode::DurableFrameLog);
+    limits.max_ring_bytes = 32 << 20;
+    limits.max_series = 128;
+    limits.max_series_per_scope = 128;
+    limits.max_children_per_prefix = 8;
+    limits.max_emitters = 4;
+    world.store = Engine::new(limits, 1, 2, START).unwrap();
+    world.now += 2 * MINUTE + 999;
+    world.samples(vec![bytes(world.now, "cdn/a", &[], 11)]);
+    let mut sub = stream_of(TOTAL, TimeRange::live(world.now), &world.config);
+    let source = open_source(&mut world.store, &sub, tiers(), world.now).unwrap();
+    assert_eq!(world.store.list_prefix(source, 0), None);
+    sub.push(world.history(source).unwrap(), world.now).unwrap();
+    let hot = payload(sub.poll(world.now).unwrap().unwrap()).unwrap();
+    world.flush();
+    let mut other = world.open(TOTAL, TimeRange::live(world.now));
+    assert_eq!(other.groups(&mut world), [hot]);
+}
+
+#[test]
+fn sparse_gaps_follow_explicit_ends_and_respect_carried_state() {
+    let mut world = World::new(START + 29999);
+    world.samples(vec![bytes(world.now, "cdn/a", &[], 3)]);
+    world.event(1, START + 300, "cdn/a", "ready", &[]);
+    world.now += MINUTE;
+    let mut held = world.open(
+        TOTAL,
+        TimeRange::closed(START + 30000, START + 60000).unwrap(),
+    );
+    assert!(
+        matches!(held.events(&mut world).first(), Some(TrackEvent::StartGroup{group_key_ms,..}) if *group_key_ms == START + 30999)
+    );
+    let mut raw = world.open(
+        "events('cdn/**')",
+        TimeRange::closed(START, START + MINUTE).unwrap(),
+    );
+    let events = raw.events(&mut world);
+    assert!(
+        matches!(events.last(), Some(TrackEvent::EmptySpan { start_ms, end_ms }) if (*start_ms, *end_ms) == (START + 301, START + MINUTE))
+    );
+}
+
+#[test]
+fn gauge_corrections_follow_the_store_cursor_within_a_step() {
+    let mut world = World::new(START);
+    let query = "metrics('cdn/**','load') | raw | sum | every 5s | stale 15s";
+    let mut live = world.open(query, TimeRange::live(START));
+    assert!(live.groups(&mut world).is_empty());
+    let load = |at, scope, value| Sample {
+        name: "load",
+        kind: live::SeriesKind::GaugeInt,
+        value: whole_gauge(value),
+        ..bytes(at, scope, &[], 0)
+    };
+    world.now = START + 1999;
+    world.samples(vec![load(START + 1900, "cdn/a", 1)]);
+    assert!(live.groups(&mut world).is_empty());
+    world.now += SECOND;
+    world.samples(vec![
+        load(START + 1900, "cdn/a", 2),
+        load(START + 500, "cdn/b", 4),
+    ]);
+    assert!(live.groups(&mut world).is_empty());
+    world.now = START + 4999;
+    let mut reader = Reader::default();
+    reader.read(&live.groups(&mut world)[0]);
+    assert_eq!(reader.table(), only(6.0));
+}
+
+#[test]
+fn range_wide_loss_is_neither_a_sparse_key_nor_a_gap_proof() {
+    let mut world = World::with(START, (64, 2, 1), ServeConfig::new());
+    world.now += MINUTE;
+    let load = |scope| Sample {
+        name: "load",
+        kind: live::SeriesKind::GaugeInt,
+        value: whole_gauge(7),
+        ..bytes(world.now, scope, &[], 0)
+    };
+    world.samples(vec![load("cdn/a"), load("cdn/b")]);
+    world.now += SECOND;
+    let query = "metrics('cdn/**','absent') | raw | sum";
+    let mut fetch = world.open(query, TimeRange::closed(START, world.now + 1).unwrap());
+    assert_ne!(fetch.stream.cut_quality().bits() & SHED, 0);
+    assert!(fetch.events(&mut world).is_empty());
 }

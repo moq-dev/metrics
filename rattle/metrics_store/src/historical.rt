@@ -144,7 +144,7 @@ pub struct Increase {
 #[derive(Drop)]
 pub struct SnapshotSeries {
     /// First conflicting timestamp among the incoming snapshots of this series.
-    conflict_ms: Option<u64>,
+    pub(crate) conflict_ms: Option<u64>,
     snapshots: Vec<Snapshot>,
     increases: Vec<Increase>,
     /// The place of the latest snapshot that counts, and the start of its lifetime.
@@ -186,32 +186,48 @@ fn step(before: &Snapshot, start_ms: Option<u64>, now: &Snapshot) -> Result<Opti
 impl SnapshotSeries {
     fn new() -> SnapshotSeries { SnapshotSeries { conflict_ms: None, snapshots: Vec::new(), increases: Vec::new(), reached: 0, start_ms: None } }
 
-    /// Reckons every increase from the snapshots alone, in one pass.
-    fn rebuild_increases(snapshots: Vec<Snapshot>, conflict_ms: Option<u64>) -> Result<SnapshotSeries, StoreError> {
+    /// The import has no snapshots inside the counted span. End the earlier increases at its first anchor and
+    /// start again from its last. Even at the same time these can be different totals.
+    pub(crate) fn anchor(&mut self, first: Snapshot, last: Snapshot) -> Result<(), StoreError> {
+        let split = self.snapshots.partition_point(|point| point.ts_ms < first.ts_ms);
+        self.snapshots.try_insert(split, last).map_err(|_| StoreError::Allocation)?;
+        self.snapshots.try_insert(split, first).map_err(|_| StoreError::Allocation)?;
+        self.rebuild_increases(Some(split.saturating_add(1)))
+    }
+
+    /// Reckons increases in time order. The step across a counted span can carry a start inferred
+    /// from earlier history through an anchor with no start, but never contributes another increase.
+    fn rebuild_increases(&mut self, counted_at: Option<usize>) -> Result<(), StoreError> {
         let mut increases = Vec::new();
-        increases.try_reserve(snapshots.len()).map_err(|_| StoreError::Allocation)?;
+        increases.try_reserve(self.snapshots.len()).map_err(|_| StoreError::Allocation)?;
         let mut last: Option<&Snapshot> = None;
         let mut reached = 0usize;
         let mut start_ms = None;
-        for (at, now) in snapshots.iter().enumerate() {
+        for (at, now) in self.snapshots.iter().enumerate() {
+            let counted = Some(at) == counted_at;
             let found = match last {
                 None if now.is_opening => Some((now.value.copy()?, 0)),
                 None => None,
+                Some(_) if counted && now.start_ms.is_some() => None,
                 Some(before) => {
                     let found = step(before, start_ms, now)?;
-                    if found.is_none() { continue; }
+                    if found.is_none() && !counted { continue; }
                     found
                 }
             };
             let goes_on = last.is_some() && found.as_ref().map_or(false, |found| found.1 == 0);
             if !goes_on || now.start_ms.is_some() { start_ms = now.start_ms; }
+            last = Some(now);
+            reached = at;
+            if counted { continue; }
             if let Some((value, resets)) = found {
                 increases.try_push(Increase { ts_ms: now.ts_ms, start_ms, resets, value }).map_err(|_| StoreError::Allocation)?;
             }
-            last = Some(now);
-            reached = at;
         }
-        Ok(SnapshotSeries { conflict_ms, snapshots, increases, reached, start_ms })
+        self.increases = increases;
+        self.reached = reached;
+        self.start_ms = start_ms;
+        Ok(())
     }
 
     /// The snapshots that are here together with later ones that are in order. Nothing of either is lost if this fails.
@@ -301,14 +317,16 @@ impl SnapshotTable {
                 Some(known) => known.joined(fresh, outcome)?,
                 None => SnapshotSeries::new().joined(fresh, outcome)?,
             };
-            merged.try_push((place.series, SnapshotSeries::rebuild_increases(snapshots, conflict_ms.take())?)).map_err(|_| StoreError::Allocation)?;
+            let mut series = SnapshotSeries::new();
+            series.snapshots = snapshots;
+            series.conflict_ms = conflict_ms.take();
+            series.rebuild_increases(None)?;
+            merged.try_push((place.series, series)).map_err(|_| StoreError::Allocation)?;
         }
         Ok(merged)
     }
 
     pub(crate) fn into_series(self) -> Vec<(BlockHash, SnapshotSeries)> { self.series.into_items() }
-
-    pub(crate) fn conflict_ms(&self, id: BlockHash) -> Option<u64> { self.series.get(id)?.conflict_ms }
 
     pub fn series_count(&self) -> usize { self.series.len() }
     pub fn snapshot_count(&self, series: BlockHash) -> usize { self.series.get(series).map_or(0, |known| known.snapshots.len()) }

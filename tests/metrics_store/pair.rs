@@ -64,9 +64,7 @@ impl Senders {
             let scope = *rng.pick(&["a", "b/x"]);
             let (start_ms, total) = self.totals.entry(scope).or_insert((START - DAY, 0));
             if rng.one_in(6) {
-                // History counts one twice that starts at its first sample:
-                // https://github.com/moq-dev/metrics/issues/130
-                (*start_ms, *total) = (now_ms - 1, 0);
+                (*start_ms, *total) = (now_ms, 0);
             }
             *total += rng.below(5);
             Total {

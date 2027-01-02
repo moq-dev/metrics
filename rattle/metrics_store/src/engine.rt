@@ -7,7 +7,7 @@ use metrics_block::{BlockHash, Codec, Index, SeriesKind as BlockKind};
 use metrics_compact::set::BlockSet;
 use metrics_core::{Scope, TimeRange};
 use metrics_query::{AuthorizedPlan, QueryError};
-use metrics_ring::{CollectorTime, HashSeed, HotRing, IngestOutcome, Limits, LimitsConfig, PointKind, RingError, RingInitError, SealToken, SeriesKey, StreamKind};
+use metrics_ring::{BackpressureReason, CollectorTime, HashSeed, HotRing, IngestOutcome, Limits, LimitsConfig, PointKind, RingError, RingInitError, SealToken, SeriesKey, StreamKind};
 use metrics_ring::table::Window;
 use metrics_ring::identity::Stamped;
 use metrics_wire::SamplePointValue;
@@ -165,17 +165,6 @@ pub struct Engine {
     pub(crate) expired: crate::table::Table<crate::expiry::Expired>,
 }
 
-pub(crate) fn of_outcome(outcome: IngestOutcome) -> StoreError {
-    match outcome {
-        IngestOutcome::Unauthorized => StoreError::Unauthorized,
-        IngestOutcome::Duplicate => StoreError::Duplicate,
-        IngestOutcome::Stale => StoreError::Stale,
-        IngestOutcome::ClockJump { .. } => StoreError::ClockJump,
-        IngestOutcome::Backpressure(_) => StoreError::Backpressure,
-        IngestOutcome::Committed(_) => StoreError::Invalid,
-    }
-}
-
 impl Engine {
     /// The words have to be fresh random ones for each start of the process. `now_ms` is the host's clock.
     pub fn new(config: StoreConfig, key0: u64, key1: u64, now_ms: u64) -> Result<Engine, StoreError> {
@@ -268,6 +257,21 @@ impl Engine {
         Ok(())
     }
 
+    /// Start an append. None requests one flush, followed by one call to prepare.
+    /// Check eligibility even when full so a duplicate or permanent refusal needs no I/O.
+    pub fn prepare_or_flush(&mut self, now_ms: u64, envelope: &Envelope) -> Result<Option<Vec<u8>>, StoreError> {
+        if self.needs_flush(now_ms) {
+            return match self.admit(now_ms, envelope) {
+                Ok(()) | Err(StoreError::Backpressure) => Ok(None),
+                Err(error) => Err(error),
+            };
+        }
+        match self.prepare(now_ms, envelope) {
+            Err(StoreError::Backpressure) if self.needs_flush(now_ms) => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
     /// Apply once, keeping the undo journal through encoding and the host write.
     /// On a write error the host calls abort_append, even for a torn record.
     pub fn prepare(&mut self, now_ms: u64, envelope: &Envelope) -> Result<Vec<u8>, StoreError> {
@@ -341,6 +345,7 @@ impl Engine {
 
     fn take(&mut self, host_ms: u64, envelope: &Envelope, status: (metrics_ring::Stats, u64, u32, usize)) -> Result<Append, StoreError> {
         let now_ms = self.now_ms.max(host_ms);
+        let empty = self.window.is_empty();
         let mut taken = self.taken;
         taken.start(host_ms);
         taken.footer_charge = taken.footer_charge.saturating_add(envelope.footer_charge());
@@ -364,7 +369,22 @@ impl Engine {
             }
             self.catch_up(import)?;
             let outcome = self.window.apply(&envelope.ring_source, batch);
-            match outcome { IngestOutcome::Committed(_) => (), outcome => return Err(of_outcome(outcome)) }
+            match outcome {
+                IngestOutcome::Committed(_) => (),
+                IngestOutcome::Unauthorized => return Err(StoreError::Unauthorized),
+                IngestOutcome::Duplicate => return Err(StoreError::Duplicate),
+                IngestOutcome::Stale => return Err(StoreError::Stale),
+                IngestOutcome::ClockJump { .. } => return Err(StoreError::ClockJump),
+                IngestOutcome::Backpressure(BackpressureReason::Unflushed) => {
+                    // If only this envelope's own entries are pinned, it must be split.
+                    if !self.window.has_unflushed() { return Err(StoreError::Limit); }
+                    self.taken.is_full = true;
+                    return Err(StoreError::Backpressure);
+                }
+                IngestOutcome::Backpressure(BackpressureReason::AllocationFailed) => return Err(StoreError::Allocation),
+                IngestOutcome::Backpressure(BackpressureReason::MemoryBudget) if empty => return Err(StoreError::Limit),
+                IngestOutcome::Backpressure(_) => return Err(StoreError::Backpressure),
+            }
             self.cover(import)?;
             emitter = Some(EmitterWatermark::next(emitter.or(before), id, run, number, now_ms)?);
             taken.samples = taken.samples.saturating_add(batch.sample_count() as u64);
@@ -491,7 +511,7 @@ impl Engine {
     }
 
     /// The points and events that the ring has given up before they were stored.
-    fn lost_now(&self) -> u64 {
+    pub fn lost_now(&self) -> u64 {
         let stats = self.window.get().stats();
         stats.unflushed_points.saturating_add(stats.unflushed_events)
     }
@@ -678,9 +698,10 @@ impl Engine {
         crate::expiry::clear(&mut self.expired, prefix)
     }
 
-    /// Whether something isn't in the ring and may not be stored either: history that waits for a flush, or a flush that
-    /// isn't done. No reader can start before `commit` is through with it.
-    pub fn has_unread(&self) -> bool { self.append.is_some() || self.pending.is_some() || !self.staged.is_empty() }
+    /// The reader can take a closed flush from memory, even while publication is blocked.
+    pub fn has_unread(&self) -> bool {
+        self.append.is_some() || self.pending.as_ref().map_or(false, |flush| flush.file().is_empty()) || !self.staged.is_empty()
+    }
 
     /// Cuts the ring here, and gives what it has up to the cut and no block has yet to a new reader.
     fn read(&mut self, ask: Ask<'_>, range: TimeRange, config: CompactConfig, now_ms: u64) -> Result<(Reader, u64), QueryError> {
@@ -689,6 +710,10 @@ impl Engine {
         let mut reader = Reader::new(ask, range, RetentionHorizons::new(config, now_ms)?, &self.expired, now_ms)?;
         if let Some(boundary) = &mut self.boundary { boundary.promote(self.window.get()); }
         let token = self.window.idle().ok_or(QueryError::Invalid)?.seal();
+        if let Some(flush) = &self.pending {
+            for block in flush.press.blocks() { reader.add_pending(block.key(), block.bytes())?; }
+            return Ok((reader, token.cursor()));
+        }
         if token.cursor() <= self.window.get().flushed_cursor() { return Ok((reader, token.cursor())); }
         let sealing = self.sealing(token, Layout { codec: Codec::Raw, page_items: self.config.page_items });
         // Loss is marked at now_ms.
@@ -772,6 +797,8 @@ impl Engine {
     pub fn add_cached(&mut self, id: StreamId, cache: &mut BlockCache) -> Result<(), QueryError> { self.readers.add_cached(id, cache) }
     /// Chooses what to read once no block is wanted, and holds that until it is read. `false` if more blocks are wanted.
     pub fn plan_reads(&mut self, id: StreamId) -> Result<bool, QueryError> { self.readers.plan(id) }
+    /// Decompress these bytes instead of fetching the current page when present.
+    pub fn pending_page(&self, id: StreamId) -> Result<Option<&[u8]>, QueryError> { self.readers.reader(id).ok_or(QueryError::Invalid)?.pending_page() }
     /// The name of the block that the next page is in.
     pub fn wants_page_of(&self, id: StreamId) -> Option<&str> { Some(self.readers.reader(id)?.wants_page()?.0) }
     pub fn wants_page(&self, id: StreamId) -> Option<PageSpan> { self.page_at(id, 0) }
@@ -847,6 +874,7 @@ impl<'a> RangeReader<'a> {
     }
 
     pub fn add_block_tail(&mut self, tail: &[u8], total: u64) -> Result<(), QueryError> { self.reader.add_block_tail(tail, total) }
+    pub fn pending_page(&self) -> Result<Option<&[u8]>, QueryError> { self.reader.pending_page() }
     pub fn wants_page(&self) -> Option<(&str, PageSpan)> { self.reader.wants_page() }
     pub fn page_at(&self, ahead: usize) -> Option<PageSpan> { self.reader.page_at(ahead) }
     pub fn page_range(&self) -> Option<(u64, u64)> { self.reader.page_range() }

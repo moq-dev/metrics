@@ -12,12 +12,16 @@
 | --- | --- | --- | --- |
 | `Committed(CommitSummary)` | All of it was applied. The summary counts what was stored, folded and dropped for each reason. | Used up | Acknowledges |
 | `Duplicate` | It counted before. | Used up | Acknowledges again |
-| `Backpressure(reason)` | The emitter table, the byte budget or the heap had no room, so all changes were taken back. | Free | Lets it come again |
+| `Backpressure(reason)` | The emitter table, byte budget or heap had no room, or an entry was pinned. The batch was undone. | Free | Lets it come again |
 | `Stale` | It is too far behind its run to tell whether it counted. | | Drops it |
 | `Unauthorized` | A scope is outside of the grant, or a name is reserved for another role. This is looked at first, for every sample and event. | Free | Refuses it |
 | `ClockJump` | The collector's time went ahead by more than `max_clock_jump_ms`. | Free | Checks its clock, and calls `advance_clock` |
 
 A store that writes a log wraps the ring in `Window`. Between `begin` and `commit`, placement and baseline seeding share a journal across all frames from the source. The journal owns displaced points and events. An abort restores their slots, order, counts and marks without allocating. The initial sweep can expire data. A flushed, ended series may give up its slot even while a baseline is being seeded. Losing a tombstone permanently advances the forgotten time. A failed seed advances it only if the write commits. Both kinds of eviction may stand after an abort. Expiry also keeps its collector time. A successful write publishes each frame’s deltas and quality marks together so live views can drain the queue between frames.
+
+With `keep_unflushed`, every point and event after the flushed cursor is pinned. Only `mark_flushed` releases a pin. A seal on its own leaves it in place. An ended series with a pinned point keeps its slot. Each expiry list stops at its first pinned entry and can continue at the next sweep after a flush.
+
+If a point or event needs a pinned entry’s space, `Backpressure(Unflushed)` refuses the whole batch. Flush before trying the same ID again. A batch that would have to evict its own first entries must be split. An event can reclaim bytes only from its own scope. If all event slots are taken, it may also reuse the oldest flushed slot across scopes. Without `keep_unflushed`, expiry and pressure can evict entries regardless of the cursor.
 
 A limit on cardinality is no reason to send a batch again, so what is over it is dropped, counted and committed. So is a histogram that is larger than the whole budget. A Delta sample that only lacks bytes refuses its batch.
 
@@ -82,7 +86,7 @@ An integer total is exact or the sample is refused whole. A histogram's counts a
 - **Completeness:** `last_overflow_ms` and `last_cardinality_drop_ms` say when a prefix last folded or refused a sample. `last_event_drop_ms` and `last_event_drop_seq` are a coarse, prefix-scoped signal for event drops. They are not an exact per-tenant count. A prefix that goes leaves all of these watermarks to its parent.
 - **Blocks:** `seal` fixes all points that are here and gives a `SealToken`. `mark_flushed` takes it once they are stored. It refuses a token of another ring, or one that is older than what is flushed.
 
-If a series or the budget is full, its oldest points go though they are still in the window. `series_evicted_ms` is the latest time of those, so what is asked of the series up to then may lack samples.
+If a series or the budget is full, its oldest unpinned points can go while still in the window. `series_evicted_ms` is the latest time of those, so what is asked of the series up to then may lack samples.
 
 A key finds nothing once what it names is gone, nor in another ring. Until then `SeriesKey::index` is the slot of its series, so a reader such as [`metrics_live`](../metrics_live/README.md) can keep a table beside the ring without hashing.
 
@@ -112,6 +116,7 @@ A key finds nothing once what it names is gone, nor in another ring. Until then 
 | Between calls, the pool counts exactly the references that the names and labels of all series have. So a text whose last series went is free again, whatever was refused or undone. | **Proven**. A new ring is [`Accounted`](specs/Ledger.antt), and each public method that changes a `HotRing` directly has the postcondition `repaid`, or, for `advance_clock`, that only the time changes. [`stays_accounted`](proofs/References.antt) joins the two. The `Window` and `Publication` paths are **tested**. |
 | A ring's epoch isn't 0, what is flushed is sealed, and what is sealed was stored. | **Proven** as invariants of `HotRing`. |
 | `memory_bytes` is what was charged for the tables and for all that is in them, and never more than `max_bytes`. | **Proven** as the postcondition of `memory_bytes`, and as an invariant of [`Tables`](src/tables.rt) that sums all slots. |
+| With `keep_unflushed`, popping a pinned point or evicting a pinned event leaves it in place. | **Proven** as the `retained` postconditions of `Series::pop` and `HotRing::evict_event`. Whole-series reclamation and expiry are **tested** for exact and overflow series. |
 | If `mark_flushed` succeeds, the token is of this ring, and its cursor is the one that is flushed. | **Proven** as its postcondition. |
 | Series, overflow series, prefixes, points, events, emitters, tombstones, symbols and waiting changes stay within their limits. So do the series, overflow names, events and children at each prefix, the tenants, and the values that a prefix keeps of one label. Its count of each is the number that is there, and only tenants and the empty prefix have reserved floors. | **Proven** as invariants of `HotRing`, `Tables`, [`Slab`](src/slab.rt) and [`Ring`](src/ring.rt). |
 | A batch that is refused as `Backpressure` also leaves the bytes and the queue of changes as they were, but for what was too old or had ended. The same batch then does what it would have done. | **Tested** in [Rust](../../tests/ring.rs) by refusing each allocation in turn, once and from then on, and by using up the budget. No theorem says it. |

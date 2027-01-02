@@ -20,11 +20,11 @@ The test adapter reports four possible outcomes for an append.
 
 ## Appending an envelope
 
-A host can call `admit` before an optional flush to reject unauthorized or repeated input early. Only `prepare` determines whether the envelope fits. It applies each fresh frame once, journals the live changes and cumulative coverage, then encodes one [v2 record](src/record.rt) from those results. A refusal undoes the whole envelope. The initial sweep may still remove expired data and advance the collector clock. A flushed, ended series may give up its slot. When a Delta histogram displaces unflushed buckets, those bytes still count toward the store budget. A flushed point releases its bytes and a folded point pays only for the merged buckets.
+Start with `prepare_or_flush`. It checks authorization and repeats even when the span needs a flush. A returned record is ready to write. On `None`, flush once and call `prepare` once with the same envelope. Only `prepare` determines whether the envelope fits. It applies each fresh frame once, journals the live changes and cumulative coverage, then encodes one [v2 record](src/record.rt) from those results. A refusal undoes the whole envelope. The initial sweep may still remove expired data and advance the collector clock. A flushed, ended series may give up its slot. A flushed point releases its bytes and a folded point pays only for the merged buckets.
 
 In logged mode the host calls `Journal::append`, writes the prepared record and acknowledges the synced length with `appended`. On any error it calls `abort_append`. Only the journal decides whether repair is needed. After acknowledgement, or immediately in memory-only mode, the host calls `commit_append` to publish live deltas, history rows, deduplication and the footer charge. The reader queue drains once per fresh frame with that frame’s marks. Commit makes no placement decisions. The coverage undo buffer keeps its capacity for the next append. If publishing runs out of memory the engine halts. Readers cannot take a new cut or poll a subscription during a pending write.
 
-The log preserves acknowledged contributions even when they outgrow the window. A running window can still evict unflushed data under pressure. [Pinning unflushed items](../../quest/m3/ring-unflushed-pin-guards.md) tracks that separate live-path limitation.
+The store pins unflushed points and events through expiry and pressure. When placement would evict one, `prepare` undoes the envelope, marks the span full and returns `Backpressure`. If publication fails, the host returns `Backpressure` and the sender can retry the same IDs. If the envelope alone would evict its own entries, `Limit` tells the sender to split it. Recovery can still read a log larger than the ring because it builds blocks directly.
 
 ## The directory
 
@@ -142,11 +142,11 @@ A `RawScan` has every series by itself, with its folded labels and its overflow 
 
 ### What a reader holds
 
-Once its plan is made, a registered stream holds each block that it still has to read, and `compact` deletes none of those. It lets go when history is taken, when any step fails, and when it is cancelled. There are at most 256 readers. The reader allows up to 256 MiB for the decoded footers of a query, including spare capacity, nested allocations and page directories. It also limits the answer to 256 MiB. Exceeding either budget gives `Limit`, so even a small answer can require a narrower time range.
+Once its plan is made, a registered stream holds each block that it still has to read, and `compact` deletes none of those. It lets go when history is taken, when any step fails, and when it is cancelled. There are at most 256 readers. The reader allows up to 256 MiB for decoded footers (including spare capacity, nested allocations and page directories) and copies of pending blocks together. It also limits the answer to 256 MiB. Exceeding either budget gives `Limit`, so even a small answer can require a narrower time range.
 
 A host can also call `Engine::range_reader` for a detached one-shot query. It borrows the authorized plan and leaves the engine after the ring cut. The host must serialize the cut and listing with flush publication, limit concurrency itself, and protect all `listed()` hashes until the last read, including on error. Detached readers are outside the 256 registered streams and `Engine::leased()`. The native server adds their hashes to the lease set before expiration.
 
-A flush that failed has samples that no reader could find, so a reader ends that flush first, or fails.
+A reader needs staged history sealed into blocks. Once the flush file is complete in memory, reads can proceed even if writing the file or publishing a block fails. The reader holds the overlapping blocks of its partitions and ignores matching names in the object listing. Check `pending_page` before fetching each requested page. If present, decode those bytes with the requested codec and supply the result as usual. Listing and reading older objects still require a working read path.
 
 ### Reading an immutable object
 

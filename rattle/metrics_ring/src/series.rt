@@ -293,12 +293,23 @@ impl Series {
         }
     }
 
+    /// Points are appended in cursor order, including late deltas. Check the newest
+    /// before reclaiming the entire series, and the oldest before popping one point.
+    pub(crate) fn pinned(&self, limits: LimitsConfig, flushed: u64) -> bool {
+        limits.keep_unflushed && self.points.get(self.points.len().saturating_sub(1)).map_or(false, |point| point.cursor > flushed)
+    }
+
     fn pop(&mut self, store: &mut Store<'_>) -> Result<(), Refusal>
         requires { specs.series.Paid self.old store.old.budget.old }
         ensures { specs.series.Moves self.old self.new store.old store.new }
         ensures sheds { specs.series.Sheds self.old self.new }
+        ensures retained {
+            store.old.limits.keep_unflushed ≡ true → (point : _) → get_elem? self.old.points.items 0 ≡ Some point
+            → store.old.flushed < point.cursor → (self.new ≡ self.old) × (result ≡ Err types.error-Refusal.Unflushed)
+        }
         ensures room { result ≡ Ok tt → (length self.new.points.items ≡ length self.old.points.items - 1) × (self.new.points.capacity ≡ self.old.points.capacity) }
     {
+        if store.limits.keep_unflushed && self.points.get(0).map_or(false, |point| point.cursor > store.flushed) { return Err(Refusal::Unflushed); }
         store.log.reserve(1)?;
         let Some(point) = self.points.pop() else { return Ok(()); };
         let histogram = self.histograms.pop();

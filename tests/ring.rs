@@ -1079,6 +1079,247 @@ fn late_samples_count_within_the_window() {
 }
 
 #[test]
+fn a_seal_alone_never_lets_the_ring_overwrite_a_point() {
+    let mut f = Fixture::new(LimitsConfig {
+        keep_unflushed: true,
+        max_points_per_series: 5,
+        ..wide()
+    });
+    for value in 1..=4 {
+        f.delta("a", "n", value);
+    }
+    let seal = f.ring.seal();
+    f.delta("a", "n", 5);
+    let key = f.only("a", false, "n");
+    let pressure = IngestOutcome::Backpressure(BackpressureReason::Unflushed);
+    let sixth = one(6, NOW, "a", "n", 6);
+    assert_eq!(f.ingest(NOW, &sixth), pressure);
+    assert_eq!(f.ring.flushed_cursor(), 0);
+    assert_eq!(f.ring.series_point_count(key), Some(5));
+    assert_eq!(f.ring.point_counter(key, 0), Some(CounterValue::Integer(1)));
+    f.ring.mark_flushed(seal).unwrap();
+    for value in 6..=9 {
+        let batch = one(value, NOW, "a", "n", value);
+        assert_eq!(committed(f.ingest(NOW, &batch)).stored, 1);
+        assert_eq!(f.ingest(NOW, &batch), IngestOutcome::Duplicate);
+    }
+    let mut mixed = one(10, NOW, "b", "other", 12);
+    mixed
+        .push_sample(MetricSample::new(NOW, "a", "n", Labels::empty(), DELTA, integer(10)).unwrap())
+        .unwrap();
+    let before = (dump(&f.ring), f.ring.memory_bytes());
+    assert_eq!(f.ingest(NOW, &mixed), pressure);
+    assert_eq!((dump(&f.ring), f.ring.memory_bytes()), before);
+    assert_eq!(
+        f.counted(key).iter().map(|p| p.1).collect::<Vec<_>>(),
+        [5, 6, 7, 8, 9]
+    );
+    let seal = f.ring.seal();
+    assert_eq!(seal.cursor(), 9);
+    f.ring.mark_flushed(seal).unwrap();
+    assert_eq!(committed(f.ingest(NOW, &mixed)).stored, 2);
+    assert_eq!(f.total(key), 55);
+    assert_eq!(f.ring.stats().unflushed_points, 0);
+}
+
+#[test]
+fn event_pressure_rolls_back_the_samples_and_all_events() {
+    for global in [false, true] {
+        let mut f = Fixture::new(LimitsConfig {
+            max_events: if global { 3 } else { 8 },
+            max_events_per_scope: 2,
+            keep_unflushed: true,
+            ..wide()
+        });
+        f.event(event(1, "a"));
+        f.event(event(2, "b"));
+        let mut batch = one(3, NOW, "a", "hits", 5);
+        batch.push_event(event(3, "a")).unwrap();
+        batch
+            .push_event(event(4, if global { "c" } else { "a" }))
+            .unwrap();
+        let before = (dump(&f.ring), f.ring.memory_bytes(), f.ring.stats());
+        let seal = f.ring.seal();
+        assert_eq!(
+            f.ingest(NOW, &batch),
+            IngestOutcome::Backpressure(BackpressureReason::Unflushed)
+        );
+        assert_eq!((dump(&f.ring), f.ring.memory_bytes()), (before.0, before.1));
+        assert_eq!(
+            f.ring.stats(),
+            Stats {
+                backpressure_batches: 1,
+                ..before.2
+            }
+        );
+        f.ring.mark_flushed(seal).unwrap();
+        let s = committed(f.ingest(NOW, &batch));
+        assert_eq!((s.stored, s.events_stored), (1, 2));
+        assert_eq!(f.ingest(NOW, &batch), IngestOutcome::Duplicate);
+        assert_eq!(f.ring.stats().unflushed_events, 0);
+        assert_eq!(
+            f.event_keys()
+                .iter()
+                .map(|k| f.ring.event_seq(*k).unwrap())
+                .collect::<Vec<_>>(),
+            [2, 3, 4]
+        );
+    }
+}
+
+#[test]
+fn event_removals_and_same_batch_duplicates_survive_every_allocation_failure() {
+    let fresh = || {
+        let mut f = Fixture::new(LimitsConfig {
+            keep_unflushed: true,
+            max_events: 3,
+            max_events_per_scope: 2,
+            ..wide()
+        });
+        f.event(event(1, "a"));
+        f.event(event(2, "b"));
+        f.event(event(3, "a"));
+        let seal = f.ring.seal();
+        f.ring.mark_flushed(seal).unwrap();
+        f
+    };
+    let mut reference = fresh();
+    let mut batch = reference.batch();
+    // Take the local head, ignore a duplicate, then take the oldest
+    // remaining global head. The already removed local slot is reused.
+    for (seq, scope) in [(4, "a"), (4, "a"), (4, "c")] {
+        batch.push_event(event(seq, scope)).unwrap();
+    }
+    let start = alloc::allocations();
+    let summary = committed(reference.ingest(NOW, &batch));
+    let count = alloc::allocations() - start;
+    assert_eq!(
+        (summary.events_stored, summary.dropped_events_duplicate),
+        (2, 1)
+    );
+    assert_eq!(
+        reference
+            .event_keys()
+            .iter()
+            .map(|k| reference.ring.event_seq(*k).unwrap())
+            .collect::<Vec<_>>(),
+        [3, 4, 4]
+    );
+    for refusal in [alloc::Refusal::Once, alloc::Refusal::Onward] {
+        for after in 0..count {
+            let mut f = fresh();
+            let before = (dump(&f.ring), f.ring.memory_bytes());
+            let (outcome, _) = alloc::refuse(after, refusal, || f.ingest(NOW, &batch));
+            assert_eq!(
+                outcome,
+                IngestOutcome::Backpressure(BackpressureReason::AllocationFailed)
+            );
+            assert_eq!((dump(&f.ring), f.ring.memory_bytes()), before);
+            assert_eq!(committed(f.ingest(NOW, &batch)), summary);
+            assert_eq!(dump(&f.ring), dump(&reference.ring));
+        }
+    }
+}
+
+#[test]
+fn a_gauge_or_an_end_marker_also_refuses_the_whole_batch() {
+    for value in [
+        SampleValue::Gauge(GaugeValue::Integer(2)),
+        SampleValue::EndOfSeries,
+    ] {
+        let mut f = Fixture::new(LimitsConfig {
+            max_points_per_series: 1,
+            keep_unflushed: true,
+            ..wide()
+        });
+        f.send(
+            NOW,
+            "a",
+            "load",
+            &[],
+            UNKNOWN,
+            SampleValue::Gauge(GaugeValue::Integer(1)),
+        );
+        let seal = f.ring.seal();
+        let mut batch = one(2, NOW, "b", "hits", 1);
+        batch
+            .push_sample(
+                MetricSample::new_typed(
+                    NOW + 1,
+                    "a",
+                    "load",
+                    Labels::empty(),
+                    SeriesKind::GaugeInt,
+                    None,
+                    value,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let before = (dump(&f.ring), f.ring.memory_bytes());
+        assert_eq!(
+            f.ingest(NOW, &batch),
+            IngestOutcome::Backpressure(BackpressureReason::Unflushed)
+        );
+        assert_eq!((dump(&f.ring), f.ring.memory_bytes()), before);
+        f.ring.mark_flushed(seal).unwrap();
+        assert_eq!(committed(f.ingest(NOW, &batch)).stored, 2);
+        assert_eq!(f.ingest(NOW, &batch), IngestOutcome::Duplicate);
+    }
+}
+
+#[test]
+fn keeping_unflushed_does_not_make_an_impossible_sample_retryable() {
+    let mut f = Fixture::new(LimitsConfig {
+        keep_unflushed: true,
+        ..tight(3000, 1)
+    });
+    let mut batch = f.batch();
+    batch
+        .push_sample(MetricSample::new(NOW, "a", "big", Labels::empty(), DELTA, big(1)).unwrap())
+        .unwrap();
+    assert_eq!(committed(f.ingest(NOW, &batch)).dropped_bytes, 1);
+    assert_eq!(f.ingest(NOW, &batch), IngestOutcome::Duplicate);
+}
+
+#[test]
+fn a_pinned_series_and_event_survive_reclaim_and_expiry() {
+    let mut f = Fixture::new(LimitsConfig {
+        keep_unflushed: true,
+        window_ms: 10,
+        idle_ttl_ms: 10,
+        ..narrow(1, 1, 4)
+    });
+    f.delta("a", "first", 1);
+    f.send(NOW + 1, "a", "first", &[], DELTA, SampleValue::EndOfSeries);
+    f.event(event(1, "a"));
+    assert_eq!(f.delta("b", "second", 2).folded, 1);
+    let overflow = f.only("b", true, "second");
+    assert_eq!(f.send(NOW, "b", "latency", &[], DELTA, big(1)).folded, 1);
+    let histogram = f.only("b", true, "latency");
+    let key = f.only("a", false, "first");
+    let seal = f.ring.seal();
+    f.ring.sweep(clock(NOW + 11)).unwrap();
+    assert_eq!(f.ring.series_point_count(key), Some(2));
+    assert_eq!(
+        f.ring.point_counter(overflow, 0),
+        Some(CounterValue::Integer(2))
+    );
+    assert_eq!(f.ring.point_histogram(histogram, 0).unwrap().count, 150);
+    assert_eq!(f.ring.event_count(), 1);
+    f.ring.mark_flushed(seal).unwrap();
+    f.ring.sweep(clock(NOW + 11)).unwrap();
+    assert_eq!((f.ring.series_count(), f.ring.event_count()), (0, 0));
+    assert_eq!(
+        (
+            f.ring.stats().unflushed_points,
+            f.ring.stats().unflushed_events
+        ),
+        (0, 0)
+    );
+}
+
+#[test]
 fn the_ring_wraps_and_counts_what_was_not_flushed() {
     let mut f = Fixture::new(LimitsConfig {
         max_points_per_series: 5,
@@ -1592,6 +1833,38 @@ fn a_busy_series_leaves_room_for_new_ones() {
     assert!(f.ring.stats().evicted_points > 0);
     assert_eq!(f.delta("b", "new", 1).stored, 1);
     assert_eq!(f.event(event(1, "b")).events_stored, 1);
+}
+
+#[test]
+fn pins_do_not_let_point_growth_spend_the_reserve_for_new_series() {
+    // While growing from four points to eight both buffers are charged.
+    // Leave exactly their combined cost, including the scope.
+    let mut sizing = Fixture::new(tight(40_000, 2));
+    let fixed = sizing.ring.memory_bytes();
+    for _ in 0..4 {
+        sizing.delta("a", "busy", 1);
+    }
+    let first = sizing.ring.memory_bytes();
+    sizing.delta("a", "busy", 1);
+    let growth = sizing.ring.memory_bytes() - first;
+    assert!(growth > 0);
+    let mut f = Fixture::new(LimitsConfig {
+        keep_unflushed: true,
+        ..tight(first - fixed + 2 * growth, 2)
+    });
+    for _ in 0..4 {
+        f.delta("a", "busy", 1);
+    }
+    let fifth = one(5, NOW, "a", "busy", 1);
+    assert_eq!(
+        f.ingest(NOW, &fifth),
+        IngestOutcome::Backpressure(BackpressureReason::Unflushed)
+    );
+    let other = one(6, NOW, "b", "new", 1);
+    assert_eq!(committed(f.ingest(NOW, &other)).stored, 1);
+    let seal = f.ring.seal();
+    f.ring.mark_flushed(seal).unwrap();
+    assert_eq!(committed(f.ingest(NOW, &fifth)).stored, 1);
 }
 
 #[test]

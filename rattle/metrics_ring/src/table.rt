@@ -164,10 +164,6 @@ fn take_point(groups: &[SeriesGroup], heads: &[u16], cursors: &mut [Cursor], slo
 impl HotRing {
     pub(crate) fn writing(&self) -> bool { self.rollback_ms.is_some() }
 
-    pub(crate) fn can_reclaim(&self, series: &Series) -> bool {
-        !self.writing() || series.points.get(series.points.len().saturating_sub(1)).map_or(true, |point| point.cursor <= self.flushed)
-    }
-
     /// Allocates every table at once. The seed has to be fresh for each start of the process, since `ring_epoch` and
     /// every hash come from it. `initial_time` is the first time that the collector's clock is trusted at.
     pub fn new(limits: Limits, seed: HashSeed, initial_time: CollectorTime) -> Result<HotRing, RingInitError>
@@ -291,13 +287,13 @@ impl HotRing {
         for _ in 0..self.tables.exact.len() {
             let Some(oldest) = self.tables.exact.oldest() else { break; };
             let Some(series) = self.tables.exact.get(oldest) else { break; };
-            if !self.is_idle(series.seen_ms) { break; }
+            if !self.is_idle(series.seen_ms) || series.pinned(self.tables.limits.of, self.flushed) { break; }
             self.evict(SeriesId::Exact(oldest));
         }
         for _ in 0..self.tables.overflow.len() {
             let Some(oldest) = self.tables.overflow.oldest() else { break; };
             let Some(series) = self.tables.overflow.get(oldest) else { break; };
-            if !self.is_idle(series.seen_ms) { break; }
+            if !self.is_idle(series.seen_ms) || series.pinned(self.tables.limits.of, self.flushed) { break; }
             self.evict(SeriesId::Overflow(oldest));
         }
         for _ in 0..self.emitters.len() {
@@ -308,7 +304,7 @@ impl HotRing {
             let Some(oldest) = self.tables.events.oldest() else { break; };
             let Some(event) = self.tables.events.get(oldest) else { break; };
             if event.seen_ms.saturating_add(self.tables.limits.of.window_ms) >= self.now_ms { break; }
-            self.evict_event(oldest, &mut EventLog::direct());
+            if !self.evict_event(oldest, &mut EventLog::direct()) { break; }
         }
     }
 
@@ -540,7 +536,7 @@ impl HotRing {
             Refusal::Range => (&mut self.stats.range_dropped, &mut summary.dropped_range),
             Refusal::Kind => (&mut self.stats.kind_dropped, &mut summary.dropped_kind),
             Refusal::Cardinality => (&mut self.stats.cardinality_dropped, &mut summary.dropped_cardinality),
-            Refusal::Memory | Refusal::TooLarge | Refusal::Allocation => (&mut self.stats.bytes_dropped, &mut summary.dropped_bytes),
+            Refusal::Memory | Refusal::TooLarge | Refusal::Allocation | Refusal::Unflushed => (&mut self.stats.bytes_dropped, &mut summary.dropped_bytes),
         };
         count(total);
         *dropped = dropped.saturating_add(1);
@@ -598,6 +594,7 @@ impl HotRing {
         self.undo(log, mark);
         match refusal {
             Refusal::Allocation => Err(BackpressureReason::AllocationFailed),
+            Refusal::Unflushed => Err(BackpressureReason::Unflushed),
             Refusal::Memory if is_delta => Err(BackpressureReason::MemoryBudget),
             _ => { self.refuse(refusal, summary); Ok(()) }
         }
@@ -672,6 +669,7 @@ impl HotRing {
             match self.change(log, id, point, Change::End, None) {
                 Ok(()) => is_ended = true,
                 Err(Refusal::Allocation) => return Err(Refusal::Allocation),
+                Err(Refusal::Unflushed) => return Err(Refusal::Unflushed),
                 Err(refusal) => { self.undo(log, mark); refused = Some(refusal); }
             }
         }
@@ -858,6 +856,20 @@ struct Write {
 impl Window {
     pub fn new(ring: HotRing) -> Window { Window { ring, pending: None, log: Journal::new(), trace: Trace::direct() } }
     pub fn get(&self) -> &HotRing { &self.ring }
+
+    /// Include baselines seeded before any sample arrived. They consume
+    /// space until expiry even though series_count omits them.
+    pub fn is_empty(&self) -> bool {
+        let tables = &self.ring.tables;
+        tables.exact.len() == 0 && tables.overflow.len() == 0 && tables.events.len() == 0
+    }
+
+    /// A flush can only release cursors that predate the tentative write.
+    pub fn has_unflushed(&self) -> bool {
+        let next = self.pending.as_ref().map_or(self.ring.cursor, |write| write.start.cursor);
+        next.saturating_sub(1) > self.ring.flushed
+    }
+
     pub fn idle(&mut self) -> Option<&mut HotRing> { if self.pending.is_some() { None } else { Some(&mut self.ring) } }
 
     pub fn begin(&mut self, now: CollectorTime) -> Result<(), RingError> {

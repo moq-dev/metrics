@@ -8,6 +8,8 @@ mod bench;
 mod fuzz;
 #[path = "metrics_store/host.rs"]
 mod host;
+#[path = "metrics_store/pressure.rs"]
+mod pressure;
 #[path = "metrics_store/range.rs"]
 mod range;
 #[path = "metrics_store/ranged.rs"]
@@ -1787,14 +1789,17 @@ fn history_needs_no_room_in_the_window() {
     let config = tight_ring();
     let mut driver = world.open(config, NOW).unwrap();
     let source = system(1);
-    let mut last = 0;
-    while driver.append(NOW, &source, &histogram_batch(last + 1, NOW, 50))
-        == AppendOutcome::Committed
-    {
-        last += 1;
-        assert!(last < 100, "the window never fills up");
+    // Keep sending through the first pressure flush. The same live frame
+    // used to be retried forever once the ring no longer had free bytes.
+    let mut live = 0;
+    for id in 1..=100 {
+        commit(&mut driver, NOW, &source, &histogram_batch(id, NOW, 8));
+        live += 8;
+        if driver.engine().flushed() > 0 {
+            break;
+        }
     }
-    let live = last * 50;
+    assert!(driver.engine().flushed() > 0);
     let old = histogram_batch(1000, LONG_AGO, 500);
     commit(&mut driver, NOW, &source, &old);
     driver.flush(NOW).unwrap();
@@ -2296,7 +2301,7 @@ fn a_restart_only_charges_the_fresh_part_of_an_envelope() {
     let mut empty = World::default().open(config, NOW).unwrap();
     assert_eq!(
         empty.append(NOW, &source, &duplicate),
-        AppendOutcome::Refused(StoreError::Backpressure)
+        AppendOutcome::Refused(StoreError::Limit)
     );
     let mut driver = world.open(config, NOW).unwrap();
     let frames = [duplicate.as_slice(), fresh.as_slice()];

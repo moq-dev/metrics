@@ -619,54 +619,107 @@ fn growth_after_a_flush_cannot_displace_kept_events_on_reopen() {
     c.max_series_per_scope = 4;
     c.max_emitters = 1;
     let fixed = Engine::new(c, 1, 2, NOW).unwrap().ring_bytes();
-    let deltas =
-        |id, from| (from..from + 5).fold(Frame::new(1, id), |f, i| f.delta(NOW + i, "a", "h", i));
-    let (mut whole, mut evicted) = (0, 0);
+    // A tight budget can require the sender to split an envelope. Send the
+    // same values again with the still-free batch IDs, one item at a time.
+    let mut split = 0;
+    let mut whole = 0;
     for spare in [600, 760, 920, 1080, 1240, 1480, 1800, 2040, 2520, 2960] {
         c.max_ring_bytes = fixed + spare;
         for n in 1..=8 {
-            let ev = (1..=n)
-                .fold(Frame::new(1, 2), |f, i| f.event(i, NOW, "b", "j"))
-                .encode();
             for together in [true, false] {
-                let mut script = vec![
-                    step(NOW, deltas(1, 1), true),
-                    (NOW, 1, vec![ev.clone()], false),
-                ];
-                if together {
-                    script[1].2.push(deltas(3, 11).encode());
+                let run = |restart| {
+                    let world = World::default();
+                    let mut d = world.open(c, NOW).unwrap();
+                    let mut id = 1;
+                    let mut splits = 0;
+                    let items = |mut f: Frame, from, to| {
+                        for i in from..to {
+                            f = if i < 5 {
+                                f.delta(NOW + i + 1, "a", "h", i + 1)
+                            } else if i < 5 + n {
+                                f.event(i - 4, NOW, "b", "j")
+                            } else {
+                                let value = i + 6 - n;
+                                f.delta(NOW + value, "a", "h", value)
+                            };
+                        }
+                        f.encode()
+                    };
+                    let mut from = 0;
+                    for to in [5, 5 + n, 10 + n] {
+                        if together && to == 5 + n {
+                            continue;
+                        }
+                        let mut frames = Vec::new();
+                        if together && from == 5 {
+                            frames.push(items(Frame::new(1, id), from, 5 + n));
+                            frames.push(items(Frame::new(1, id + 1), 5 + n, to));
+                        } else {
+                            frames.push(items(Frame::new(1, id), from, to));
+                        }
+                        let refs: Vec<_> = frames.iter().map(Vec::as_slice).collect();
+                        let before = d.engine().logged();
+                        match d.append_all(NOW, &system(1), &refs, None) {
+                            AppendOutcome::Committed => id += frames.len() as u64,
+                            AppendOutcome::Refused(StoreError::Limit) => {
+                                assert_eq!(d.engine().logged(), before);
+                                splits += 1;
+                                for i in from..to {
+                                    commit(
+                                        &mut d,
+                                        NOW,
+                                        &system(1),
+                                        &items(Frame::new(1, id), i, i + 1),
+                                    );
+                                    id += 1;
+                                }
+                            }
+                            outcome => panic!("{spare} {n} {together} {from} {outcome:?}"),
+                        }
+                        if to == 5 {
+                            d.flush(NOW).unwrap();
+                        }
+                        from = to;
+                    }
+                    if restart {
+                        drop(d);
+                        d = world.open(c, NOW).unwrap();
+                    }
+                    d.flush(NOW).unwrap();
+                    (world, splits)
+                };
+                let (live, splits) = run(false);
+                let (recovered, replay_splits) = run(true);
+                assert_eq!(splits, replay_splits);
+                if splits == 0 {
+                    whole += 1;
                 } else {
-                    script.push(step(NOW, deltas(3, 11), false));
+                    split += 1;
                 }
-                let live = run(c, &script, false);
-                let recovered = run(c, &script, true);
                 let ls = live.stored();
                 let rs = recovered.stored();
-                // The first flush is the common starting point. In the next
-                // interval even a point that live evicted was acknowledged.
-                let tail = |s: &Stored| {
-                    s.of("h")
-                        .flat_map(|c| &c.counts)
-                        .filter(|n| **n >= 11)
-                        .copied()
-                        .collect::<Vec<_>>()
-                };
-                assert_eq!(tail(&rs), [11, 12, 13, 14, 15], "{spare} {n} {together}");
-                let events = |s: &Stored| s.events.keys().map(|k| k.5).collect::<Vec<_>>();
-                let expected: Vec<_> = (1..=n).collect();
-                if tail(&ls).len() == 5 && events(&ls) == expected {
-                    whole += 1;
-                    assert_eq!(contents(&live), contents(&recovered));
-                } else {
-                    if tail(&ls).len() < 5 {
-                        evicted += 1;
-                    }
-                    assert_eq!(events(&rs), expected, "{spare} {n} {together}");
+                for stored in [&ls, &rs] {
+                    let mut values = stored
+                        .of("h")
+                        .flat_map(|c| c.counts.iter().copied())
+                        .collect::<Vec<_>>();
+                    values.sort_unstable();
+                    assert_eq!(
+                        values,
+                        [1, 2, 3, 4, 5, 11, 12, 13, 14, 15],
+                        "{spare} {n} {together}"
+                    );
+                    assert_eq!(
+                        stored.events.keys().map(|k| k.5).collect::<Vec<_>>(),
+                        (1..=n).collect::<Vec<_>>()
+                    );
+                    assert!(stored.events.values().all(|n| *n == 1));
                 }
+                assert_eq!(contents(&live), contents(&recovered));
             }
         }
     }
-    assert!(whole > 0 && evicted > 0);
+    assert!(whole > 0 && split > 0);
 }
 
 const FIRST: &str = "00000000000000000001.log";
@@ -913,8 +966,32 @@ fn restart_keeps_both_runs_request_ids_and_sparse_batch_windows() {
     assert_eq!(run(true), run(false));
 }
 
+// The smaller ring used to accept this envelope and evict part of it.
+// It must now refuse it whole, but it must still reopen the larger log.
+fn at_capacity(small: StoreConfig, fits: StoreConfig, frames: Vec<Vec<u8>>) -> [Stored; 2] {
+    let world = World::default();
+    let refs: Vec<_> = frames.iter().map(Vec::as_slice).collect();
+    let mut driver = world.open(small, NOW).unwrap();
+    assert_eq!(
+        driver.append_all(NOW, &system(1), &refs, None),
+        AppendOutcome::Refused(StoreError::Limit)
+    );
+    assert_eq!(driver.engine().logged(), 0);
+    drop(driver);
+    let mut driver = world.open(fits, NOW).unwrap();
+    assert_eq!(
+        driver.append_all(NOW, &system(1), &refs, None),
+        AppendOutcome::Committed
+    );
+    drop(driver);
+    world.open(small, NOW).unwrap().flush(NOW).unwrap();
+    let live = run(fits, &[(NOW, 1, frames, false)], false);
+    assert_eq!(contents(&live), contents(&world));
+    [live.stored(), world.stored()]
+}
+
 #[test]
-fn evicted_event_kept_twice_in_one_envelope_reopens_once() {
+fn repeated_event_in_a_full_envelope_counts_once_live_and_on_reopen() {
     let mut c = small(LOGGED);
     c.max_events_per_scope = 1025;
     let mut first = Frame::new(1, 1);
@@ -925,19 +1002,14 @@ fn evicted_event_kept_twice_in_one_envelope_reopens_once() {
         .event(1025, NOW, "a", "open")
         .event(1026, NOW, "a", "open");
     let again = Frame::new(1, 3).event(1, NOW, "a", "open");
-    let world = run(
-        c,
-        &[(
-            NOW,
-            1,
-            vec![first.encode(), more.encode(), again.encode()],
-            false,
-        )],
-        true,
-    );
-    let stored = world.stored();
-    assert_eq!(stored.events.len(), 1026);
-    assert!(stored.events.values().all(|n| *n == 1));
+    let fits = StoreConfig {
+        max_events_per_scope: 1026,
+        ..c
+    };
+    for stored in at_capacity(c, fits, vec![first.encode(), more.encode(), again.encode()]) {
+        assert_eq!(stored.events.len(), 1026);
+        assert!(stored.events.values().all(|n| *n == 1));
+    }
 }
 
 #[test]
@@ -985,7 +1057,7 @@ fn untyped_end_after_recovery_closes_the_previous_lifetime() {
 }
 
 #[test]
-fn a_join_keeps_its_original_time_even_after_the_point_is_displaced() {
+fn a_join_keeps_its_original_time_when_the_envelope_fills_the_ring() {
     let mut c = small(LOGGED);
     c.max_series_per_scope = 1;
     c.window_ms = 2 * HOUR;
@@ -997,16 +1069,22 @@ fn a_join_keeps_its_original_time_even_after_the_point_is_displaced() {
     for i in 1..=1024 {
         tail = labeled(tail, NOW - i * 1000, "extra", 1);
     }
-    let pop = labeled(Frame::new(1, 4), NOW - 1025 * 1000, "extra", 1);
-    let frames = vec![first.encode(), join.encode(), tail.encode(), pop.encode()];
-    let stored = run(c, &[(NOW, 1, frames, false)], true).stored();
-    let counts: Vec<_> = stored
-        .of("h")
-        .flat_map(|chunk| chunk.times.iter().zip(&chunk.counts))
-        .filter(|(ts, _)| **ts >= NOW)
-        .map(|(ts, n)| (*ts, *n))
-        .collect();
-    assert!(counts.contains(&(NOW, 5)), "{counts:?}");
+    let last = labeled(Frame::new(1, 4), NOW - 1025 * 1000, "extra", 1);
+    let frames = vec![first.encode(), join.encode(), tail.encode(), last.encode()];
+    let fits = StoreConfig {
+        max_points_per_series: 1026,
+        ..c
+    };
+    for stored in at_capacity(c, fits, frames) {
+        assert_eq!(stored.total("h"), 1031);
+        let counts: Vec<_> = stored
+            .of("h")
+            .flat_map(|chunk| chunk.times.iter().zip(&chunk.counts))
+            .filter(|(ts, _)| **ts >= NOW)
+            .map(|(ts, n)| (*ts, *n))
+            .collect();
+        assert!(counts.contains(&(NOW, 5)), "{counts:?}");
+    }
 }
 
 #[test]

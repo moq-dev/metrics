@@ -718,3 +718,114 @@ fn two_collectors_with_logs_lose_nothing() {
 fn two_collectors_without_logs_lose_at_most_a_flush() {
     two_collectors_owe_what_they_acknowledged("a_doubled_pair", DOUBLED);
 }
+
+/// Bypass the host's early tick. Both expiry and byte pressure must meet
+/// unflushed entries, even when the clock advances between writes.
+#[test]
+fn tight_windows_store_every_acknowledgement_once() {
+    fuzz::cases("pinned windows", 8, |rng| {
+        for events in [false, true] {
+            let mut c = crate::recovery::bounded(512);
+            c.window_ms = 100;
+            c.flush_ms = 50;
+            let mut engine = Engine::new(c, rng.next(), rng.next(), NOW).unwrap();
+            let mut now = NOW;
+            let mut all = BTreeMap::new();
+            let mut expected = Vec::new();
+            for id in 1..=24 {
+                // The first step crosses the TTL, then issue a burst long
+                // enough that the host must flush irrespective of age.
+                now += if id == 2 || rng.one_in(7) { 101 } else { 1 };
+                engine.advance_clock(now);
+                let count = 1 + rng.below(500);
+                let f = Frame::new(1, id);
+                let f = if events {
+                    f.event(id, now, "a", "start")
+                } else {
+                    f.delta(now, "a", "requests", count)
+                };
+                let mut e = Envelope::new(&system(1)).unwrap();
+                e.push_frame(&f.encode()).unwrap();
+                match engine.prepare(now, &e) {
+                    Ok(_) => (),
+                    Err(StoreError::Backpressure) => {
+                        assert!(engine.needs_flush(now));
+                        all.extend(crate::append::blocks(&mut engine));
+                        engine.prepare(now, &e).unwrap();
+                    }
+                    Err(error) => panic!("batch {id}: {error:?}"),
+                }
+                engine.commit_append().unwrap();
+                assert_eq!(engine.lost_now(), 0);
+                assert!(engine.ring_bytes() <= c.max_ring_bytes);
+                expected.push(if events { id } else { count });
+            }
+            assert!(engine.flushed() > 0);
+            all.extend(crate::append::blocks(&mut engine));
+            let stored = Stored::read(&all);
+            let mut got: Vec<_> = if events {
+                assert!(stored.events.values().all(|n| *n == 1));
+                stored.events.keys().map(|id| id.5).collect()
+            } else {
+                stored
+                    .of("requests")
+                    .flat_map(|chunk| chunk.counts.iter().copied())
+                    .collect()
+            };
+            got.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(got, expected);
+        }
+    });
+}
+
+#[test]
+fn a_reader_can_start_while_the_flush_sink_is_down() {
+    for at in [1, 2, 3, 4] {
+        for loss in [Loss::Nothing, Loss::Answer] {
+            let world = World::default();
+            let mut d = world.open(small(LOGGED), NOW).unwrap();
+            let past = NOW - HOUR;
+            let f = Frame::new(1, 1)
+                .delta(NOW, "a", "requests", 7)
+                .delta(past, "a", "requests", 5)
+                .delta(NOW, "b", "requests", 11);
+            commit(&mut d, NOW, &system(1), &f.encode());
+            world.arm(Some(Fault {
+                at,
+                loss,
+                is_crash: false,
+            }));
+            assert!(d.flush(NOW).is_err());
+            assert!(!d.engine().is_halted());
+            assert!(d.engine().needs_flush(NOW));
+            let writes = world.state().writes.len();
+            world.arm(Some(Fault {
+                at: 1,
+                loss: Loss::Nothing,
+                is_crash: false,
+            }));
+            let question = Question {
+                scope: ScopeKind::Recursive,
+                prefix: "a",
+                ask: What::Increase("requests", SECOND),
+                every_ms: SECOND,
+                start_ms: past,
+                end_ms: Some(NOW + SECOND),
+                code: None,
+            };
+            let answer = d
+                .query(question.plan(), question.range(), tiers(), NOW)
+                .unwrap();
+            let expected = [
+                delta(past, "a", "requests", 5),
+                delta(NOW, "a", "requests", 7),
+            ];
+            assert_eq!(Answer::of(&answer), question.answer(&expected));
+            assert_eq!(world.state().writes.len(), writes);
+            world.arm(None);
+            d.flush(NOW).unwrap();
+            assert_eq!(world.stored().total("requests"), 23);
+        }
+    }
+}

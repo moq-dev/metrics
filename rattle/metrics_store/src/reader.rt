@@ -9,7 +9,7 @@ use metrics_compact::rollup::width_ms;
 use metrics_core::{DataQuality, TimeRange};
 use metrics_query::QueryError;
 use crate::ask::{Ask, Judge, Verdict, Wants, of_block, of_compact, of_store};
-use crate::codec::copy_text;
+use crate::codec::{copy_bytes, copy_text};
 use crate::cold::{BlockCache, Directory, PageSpan, ROOT_PARTITION, partition, read_key};
 use crate::gather::{Gather, Gathering, MAX_ANSWER_BYTES, Name};
 use crate::source::tenant_of;
@@ -50,7 +50,9 @@ pub(crate) struct Reader {
     /// The tiers that may answer, from the finest to the coarsest. The last one is tried first.
     tiers: Vec<Resolution>,
     blocks: Vec<Block>,
-    footer_bytes: u64,
+    /// An unpublished flush belongs to the cut even after the writer commits it.
+    pending: Table<(usize, Vec<u8>)>,
+    resident_bytes: u64,
     work: Vec<Work>,
     next: usize,
     is_planned: bool,
@@ -85,7 +87,7 @@ impl Reader {
         if selector.is_some() && ask.includes_root() { prefixes.try_push(partition(None).map_err(of_store)?).map_err(|_| QueryError::Allocation)?; }
         let mut reader = Reader {
             range, horizons, prefixes, places: Table::new(), partitions: Vec::new(), listed: Vec::new(), next_listed: 0, tiers: Vec::new(),
-            blocks: Vec::new(), footer_bytes: 0, work: Vec::new(), next: 0, is_planned: false, resolution: Resolution::Raw, gather: Gather::new(),
+            blocks: Vec::new(), pending: Table::new(), resident_bytes: 0, work: Vec::new(), next: 0, is_planned: false, resolution: Resolution::Raw, gather: Gather::new(),
             has_counted: false, has_mismatched: false,
         };
         // Include records even for partitions without blocks. A scoped read
@@ -125,11 +127,44 @@ impl Reader {
     pub(crate) fn offer(&mut self, key: &str) -> Result<(), QueryError> {
         if !self.tiers.is_empty() || self.is_planned || !self.prefixes.iter().any(|prefix| key.starts_with(prefix.as_str())) { return Err(QueryError::Invalid); }
         let parts = read_key(key).ok_or(QueryError::Invalid)?;
+        if let Some((at, _)) = self.pending.get(parts.hash) {
+            // Publication may have succeeded even if its acknowledgement failed.
+            return if self.listed.get(*at).map_or(false, |item| item.key.as_str() == key) { Ok(()) } else { Err(QueryError::Invalid) };
+        }
         if self.listed.len() >= MAX_LISTED { return Err(QueryError::Limit); }
         let partition = self.partition(parts.partition)?;
         self.listed.try_push(Listed {
             key: copy_text(key).map_err(of_store)?, partition, resolution: parts.resolution, start_ms: parts.start_ms, end_ms: parts.end_ms, hash: parts.hash, is_wanted: false, total: 0,
         }).map_err(|_| QueryError::Allocation)
+    }
+
+    /// The writer admits no new envelopes during publication. These immutable
+    /// blocks are therefore the entire tail, including any staged history.
+    pub(crate) fn add_pending(&mut self, key: &str, bytes: &[u8]) -> Result<(), QueryError> {
+        if !self.prefixes.iter().any(|prefix| key.starts_with(prefix.as_str())) { return Ok(()); }
+        let parts = read_key(key).ok_or(QueryError::Invalid)?;
+        if !overlaps(parts.start_ms, parts.end_ms, &self.range) { return Ok(()); }
+        let at = self.listed.len();
+        self.offer(key)?;
+        self.resident_bytes = self.resident_bytes.saturating_add(bytes.len() as u64);
+        if self.resident_bytes > MAX_ANSWER_BYTES { return Err(QueryError::Limit); }
+        let directory = Directory::open(key, bytes, bytes.len() as u64).map_err(of_store)?;
+        self.pending.insert(parts.hash, (at, copy_bytes(bytes).map_err(of_store)?)).map_err(of_store)?;
+        self.next_listed = at;
+        self.add_index(directory.index, directory.total)
+    }
+
+    /// Stored bytes for the current request, if publication was pending at the cut.
+    pub(crate) fn pending_page(&self) -> Result<Option<&[u8]>, QueryError> {
+        let Some(work) = self.work.get(self.next) else { return Ok(None); };
+        let block = self.blocks.get(work.block).ok_or(QueryError::Invalid)?;
+        let Some((_, hash)) = block.stored else { return Ok(None); };
+        let Some((_, bytes)) = self.pending.get(hash) else { return Ok(None); };
+        // Directory::open verified the complete immutable block at the cut.
+        let page = self.page_at(0).ok_or(QueryError::Invalid)?;
+        let start = usize::try_from(page.offset).map_err(|_| QueryError::Invalid)?;
+        let end = start.checked_add(page.stored_len as usize).ok_or(QueryError::Invalid)?;
+        Ok(Some(bytes.get(start..end).ok_or(QueryError::Invalid)?))
     }
 
     /// Adds what the ring has of a partition and no block has yet.
@@ -139,8 +174,8 @@ impl Reader {
     }
 
     fn add(&mut self, partition: usize, block: Block) -> Result<(), QueryError> {
-        self.footer_bytes = self.footer_bytes.saturating_add(block.index.decoded_heap_bytes());
-        if self.footer_bytes > MAX_ANSWER_BYTES { return Err(QueryError::Limit); }
+        self.resident_bytes = self.resident_bytes.saturating_add(block.index.decoded_heap_bytes());
+        if self.resident_bytes > MAX_ANSWER_BYTES { return Err(QueryError::Limit); }
         let at = self.blocks.len();
         self.blocks.try_push(block).map_err(|_| QueryError::Allocation)?;
         self.partitions.get_mut(partition).ok_or(QueryError::Invalid)?.blocks.try_push(at).map_err(|_| QueryError::Allocation)

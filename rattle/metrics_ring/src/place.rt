@@ -170,7 +170,7 @@ impl HotRing {
             Some(refusal) => refusal,
             None => match self.admit(log, reached.node, tag, identity) { Ok(id) => return Ok(id), Err(refusal) => refusal },
         };
-        if refusal == Refusal::Allocation || !identity.kind.is_delta() { return Err(refusal); }
+        if refusal == Refusal::Allocation || refusal == Refusal::Unflushed || !identity.kind.is_delta() { return Err(refusal); }
         match self.fold(log, reached.node, identity) {
             // Bytes can become free, so the sample isn't lost for good. Its batch comes again.
             Err(Refusal::Cardinality) if refusal == Refusal::Memory => Err(Refusal::Memory),
@@ -335,7 +335,7 @@ impl HotRing {
             if scan.left == 0 { return false; }
             scan.left = scan.left.saturating_sub(1);
             scan.at = self.tables.exact.newer(index);
-            let is_over = self.tables.exact.get(index).map_or(false, |series| self.can_reclaim(series) && series.over_ms().is_some() && series.batch != self.batch && self.houses(series, text.len()));
+            let is_over = self.tables.exact.get(index).map_or(false, |series| series.over_ms().is_some() && series.batch != self.batch && !series.pinned(self.tables.limits.of, self.flushed) && self.houses(series, text.len()));
             if is_over { self.evict(SeriesId::Exact(index)); }
         }
         false
@@ -531,7 +531,7 @@ impl HotRing {
                 None => false,
             };
             let is_enough = self.tables.budget.left().saturating_add(series.charged()) >= bytes || frees_prefix;
-            let is_over = self.can_reclaim(series) && series.over_ms().is_some() && series.batch != self.batch;
+            let is_over = series.over_ms().is_some() && series.batch != self.batch && !series.pinned(self.tables.limits.of, self.flushed);
             if is_over && is_enough && (frees_prefix || !needs_prefix) { self.evict(SeriesId::Exact(index)); return; }
             at = self.tables.exact.newer(index);
         }

@@ -44,11 +44,10 @@ impl Server {
     }
 
     fn take(&mut self, envelope: &Envelope, samples: u64) -> Result<(), Refusal> {
-        if self.engine.needs_flush() {
-            match self.engine.admit(envelope) { Ok(()) | Err(Refusal::Backpressure) => {} Err(refusal) => return Err(refusal) }
+        let record = if let Some(record) = self.engine.prepare_or_flush(envelope)? { record } else {
             self.flush()?;
-        }
-        let record = self.engine.prepare(envelope)?;
+            self.engine.prepare(envelope)?
+        };
         if self.engine.store().has_log() {
             // The simulated write always succeeds, but reserving its segment may fail.
             if let Err(error) = self.journal.append(self.engine.store()) {
@@ -197,6 +196,12 @@ fn history(mut reader: metrics_store::engine::RangeReader<'_>, objects: &mut Moc
     let mut open: Option<Fetch> = None;
     for _ in 0..MANY {
         let Some((key, page)) = reader.wants_page() else { return reader.finish(); };
+        if let Some(stored) = reader.pending_page()? {
+            let mut raw = Vec::new();
+            raw.try_extend_from_copies(stored).map_err(|_| QueryError::Allocation)?;
+            reader.supply(&raw)?;
+            continue;
+        }
         if !matches!(&open, Some(input) if input.covers(key, page)) {
             let mut input = Fetch::pages(key, page, reader.wants_whole(), reader.page_range()).map_err(of_store)?;
             input.mock(objects).map_err(of_store)?;

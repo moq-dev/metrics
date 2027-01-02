@@ -2140,42 +2140,42 @@ fn a_reader_refuses_what_is_not_its_store() {
     assert_eq!(Answer::of(&ask(&mut driver).unwrap()).total(), 1);
 }
 
-/// A flush that failed waits with samples that are neither in the ring's part nor in a block. A reader ends it first, or
-/// is refused.
+/// A reader needs the listing, even when it can read the pending flush from memory.
 #[test]
-fn a_reader_waits_for_a_flush_that_failed() {
-    let world = World::default();
-    let config = CompactConfig::new();
-    let mut driver = world.open(small(LOGGED), NOON).unwrap();
-    // One of them is history, which only a block can have.
-    send(
-        &mut driver,
-        NOON,
-        (1, 1),
-        &[
-            delta(NOON, "a/x", "requests", 1),
-            delta(NOON - HOUR, "a/x", "requests", 2),
-        ],
-    );
-    let ask = |driver: &mut StoreDriver| {
-        driver.query(
-            increase("a", "requests", SECOND, SECOND),
-            TimeRange::live(START),
-            config,
-            NOON,
-        )
-    };
+fn a_reader_releases_its_cut_if_the_listing_fails_during_a_flush() {
     for at in 1..=3 {
+        let world = World::default();
+        let config = CompactConfig::new();
+        let mut driver = world.open(small(LOGGED), NOON).unwrap();
+        // One of them is history, which only a block can have.
+        send(
+            &mut driver,
+            NOON,
+            (1, 1),
+            &[
+                delta(NOON, "a/x", "requests", 1),
+                delta(NOON - HOUR, "a/x", "requests", 2),
+            ],
+        );
+        let ask = |driver: &mut StoreDriver| {
+            driver.query(
+                increase("a", "requests", SECOND, SECOND),
+                TimeRange::live(START),
+                config,
+                NOON,
+            )
+        };
         world.arm(Some(Fault {
             at,
             loss: Loss::Answer,
             is_crash: true,
         }));
         assert!(ask(&mut driver).is_err());
+        assert!(world.is_down());
         assert_eq!(driver.engine().reader_count(), 0);
+        world.arm(None);
+        assert_eq!(Answer::of(&ask(&mut driver).unwrap()).total(), 3);
     }
-    world.arm(None);
-    assert_eq!(Answer::of(&ask(&mut driver).unwrap()).total(), 3);
 }
 
 /// A store that a host drives without a disk, and without compressing pages. It is what `metrics_store.mjs` has as well.

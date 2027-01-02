@@ -26,14 +26,18 @@ fn flush(engine: &mut Engine) -> Vec<u8> {
     file
 }
 
-fn assert_unchanged(mut actual: Engine, mut expected: Engine, incoming: &Envelope) {
+fn assert_unchanged(actual: Engine, expected: Engine, incoming: &Envelope) {
+    assert_eq!(actual.needs_flush(NOW), expected.needs_flush(NOW));
+    assert_same_data(actual, expected, incoming);
+}
+
+fn assert_same_data(mut actual: Engine, mut expected: Engine, incoming: &Envelope) {
     assert!(!actual.is_halted());
     assert_eq!(actual.logged(), expected.logged());
     assert_eq!(actual.flushed(), expected.flushed());
     assert_eq!(actual.covered(), expected.covered());
     assert_eq!(actual.stream_count(), expected.stream_count());
     assert_eq!(actual.has_unread(), expected.has_unread());
-    assert_eq!(actual.needs_flush(NOW), expected.needs_flush(NOW));
     assert_eq!(actual.admit(NOW, incoming), expected.admit(NOW, incoming));
     assert!(same_window(&actual, &expected));
     // Includes all point values, cursors, scope quality, imported batches, history,
@@ -54,7 +58,9 @@ fn assert_unchanged(mut actual: Engine, mut expected: Engine, incoming: &Envelop
 #[test]
 fn each_failed_allocation_or_cancelled_write_undoes_the_entire_envelope() {
     fuzz::cases("reversible envelope", 8, |rng| {
-        let mut config = bounded(*rng.pick(&[510, 700, 1600, 4096, 16_384]));
+        // Keep room for the entire generated envelope. The separate tight
+        // sweep below refuses each allocation on the pressure path.
+        let mut config = bounded(*rng.pick(&[8192, 12_288, 16_384]));
         config.max_coverage_bytes = *rng.pick(&[1, 512, 1024, 2048]);
         config.max_series_per_scope = 1 + rng.below(3) as u32;
         let initial = envelope(&[Frame::new(1, 1)
@@ -182,7 +188,17 @@ fn real_placement_decides_each_frame_before_the_write() {
         }
         let incoming = envelope(&frames);
         let logged = engine.logged();
-        let record = engine.prepare(NOW, &incoming).unwrap();
+        // A fifth gauge cannot replace the envelope's first one. The
+        // prefix and oversized sample limits still commit marked drops.
+        if spare != 510 {
+            assert_eq!(engine.prepare(NOW, &incoming), Err(StoreError::Limit));
+            assert_eq!(engine.logged(), logged);
+            assert!(!engine.needs_flush(NOW));
+            continue;
+        }
+        let record = engine
+            .prepare(NOW, &incoming)
+            .unwrap_or_else(|e| panic!("{spare}: {e:?}"));
         assert!(!record.is_empty());
         assert_eq!(engine.logged(), logged);
         engine.commit_append().unwrap();
@@ -245,7 +261,9 @@ fn a_later_frame_can_refuse_after_history_seeding_events_and_samples() {
         engine.prepare(NOW + SECOND, &incoming),
         Err(StoreError::Backpressure)
     );
-    assert_unchanged(engine, fresh(), &incoming);
+    assert!(engine.needs_flush(NOW));
+    assert!(!fresh().needs_flush(NOW));
+    assert_same_data(engine, fresh(), &incoming);
 }
 
 #[test]
@@ -403,7 +421,7 @@ fn a_folded_histogram_pays_only_for_its_merged_buckets() {
     assert_eq!(counts, [16 * 150]);
 }
 
-fn blocks(engine: &mut Engine) -> BTreeMap<String, Vec<u8>> {
+pub(super) fn blocks(engine: &mut Engine) -> BTreeMap<String, Vec<u8>> {
     assert!(engine.seal(NOW + SECOND).unwrap());
     while let Some(page) = engine.page() {
         let stored = crate::zstd::compress(page, 1).unwrap();
@@ -618,4 +636,59 @@ fn failed_reservation_and_length_acknowledgement_leave_no_live_append() {
     journal.repaired();
     assert_eq!(world.read(&name).unwrap(), first_bytes);
     assert_unchanged(engine, initial().0, &next);
+}
+
+#[test]
+fn every_allocation_before_a_pin_refusal_leaves_the_envelope_retryable() {
+    for events in [false, true] {
+        let c = bounded(512);
+        let initial = envelope(&[if events {
+            Frame::new(1, 1)
+                .event(1, NOW, "a", "open")
+                .event(2, NOW, "a", "open")
+                .encode()
+        } else {
+            (1..=4)
+                .fold(Frame::new(1, 1), |f, i| f.delta(NOW + i, "a", "hits", i))
+                .encode()
+        }]);
+        let incoming = envelope(&[
+            Frame::new(1, 2)
+                .delta(LONG_AGO, "a", "historical", 5)
+                .encode(),
+            if events {
+                Frame::new(1, 3).event(3, NOW, "a", "open").encode()
+            } else {
+                Frame::new(1, 3).delta(NOW + 5, "a", "hits", 5).encode()
+            },
+        ]);
+        let fresh = || {
+            let mut e = Engine::new(c, 1, 2, NOW).unwrap();
+            e.apply(NOW, &initial).unwrap();
+            e
+        };
+        let mut reference = fresh();
+        let before = alloc::allocations();
+        assert_eq!(
+            reference.prepare(NOW, &incoming),
+            Err(StoreError::Backpressure)
+        );
+        let count = alloc::allocations() - before;
+        assert!(reference.needs_flush(NOW));
+        for refusal in [alloc::Refusal::Once, alloc::Refusal::Onward] {
+            for after in 0..count {
+                let mut e = fresh();
+                let (result, _) = alloc::refuse(after, refusal, || e.prepare(NOW, &incoming));
+                assert!(
+                    matches!(
+                        result,
+                        Err(StoreError::Allocation | StoreError::Backpressure)
+                    ),
+                    "{after} {result:?}"
+                );
+                assert_eq!(e.needs_flush(NOW), result == Err(StoreError::Backpressure));
+                assert_same_data(e, fresh(), &incoming);
+            }
+        }
+    }
 }

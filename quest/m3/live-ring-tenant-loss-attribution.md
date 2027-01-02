@@ -75,7 +75,6 @@ Non-goals: which samples and events the ring refuses or evicts, loss marks of st
 - [fix(metrics_store)!: apply live envelopes reversibly before logging](https://github.com/moq-dev/metrics/pull/147) - owns the journal that these marks go through
 - [Eliminate O(V) fan-out and wheel pile-up in metrics_live](/quest/m3/perf-live-views.md) - routes deltas by series, so an eviction nobody saw also has to reach the views of its tenant; whichever lands second adapts
 - [Pack Tier-1 ring memory and eliminate hot-path ingest and wire overhead](/quest/m3/perf-ring-and-wire.md) - changes the same deltas and their queue
-- [Keep unflushed series and events through expiry and pressure](/quest/m3/ring-unflushed-pin-guards.md) - changes when the ring evicts, but not what an eviction says
 
 ## Hosts
 

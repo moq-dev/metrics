@@ -231,23 +231,22 @@ impl StoreDriver {
             self.last_error = Some(error);
             return AppendOutcome::Ambiguous;
         }
-        if self.engine.needs_flush(now_ms) {
-            // An unauthorized or repeated batch doesn't wait for a flush, and doesn't cause one either.
-            match self.engine.admit(now_ms, envelope) {
-                Ok(()) | Err(StoreError::Backpressure) => (),
-                Err(StoreError::Duplicate) => return AppendOutcome::Duplicate,
-                Err(error) => return AppendOutcome::Refused(error),
+        let prepared = match self.engine.prepare_or_flush(now_ms, envelope) {
+            Ok(Some(record)) => Ok(record),
+            Err(error) => Err(error),
+            Ok(None) => {
+                if let Err(error) = self.flush(now_ms) {
+                    self.last_error = Some(error);
+                    return if self.engine.is_halted() {
+                        AppendOutcome::Ambiguous
+                    } else {
+                        AppendOutcome::Refused(StoreError::Backpressure)
+                    };
+                }
+                self.engine.prepare(now_ms, envelope)
             }
-            if let Err(error) = self.flush(now_ms) {
-                self.last_error = Some(error);
-                return if self.engine.is_halted() {
-                    AppendOutcome::Ambiguous
-                } else {
-                    AppendOutcome::Refused(StoreError::Backpressure)
-                };
-            }
-        }
-        let record = match self.engine.prepare(now_ms, envelope) {
+        };
+        let record = match prepared {
             Ok(record) => record,
             Err(StoreError::Duplicate) => return AppendOutcome::Duplicate,
             Err(error) => return AppendOutcome::Refused(error),
@@ -575,15 +574,17 @@ impl StoreDriver {
         self.engine.cancel(id)
     }
 
-    /// Stores what is neither in the ring nor in a block that is stored, as a reader would miss it.
+    /// Finish sealing staged history. A closed flush remains readable on a write error.
     fn make_readable(&mut self, now_ms: u64) -> Result<(), DriverError> {
         if self.engine.is_halted() {
             return Err(StoreError::Ambiguous.into());
         }
-        // The first one may only end a flush that is from before some of it.
-        for _ in 0..2 {
-            if self.engine.has_unread() {
-                self.flush(now_ms)?;
+        if self.engine.has_unread() {
+            if let Err(error) = self.flush(now_ms) {
+                if self.engine.has_unread() {
+                    return Err(error);
+                }
+                self.last_error = Some(error);
             }
         }
         if self.engine.has_unread() {
@@ -637,7 +638,9 @@ impl StoreDriver {
         let mut open: Option<Fetch> = None;
         while let Some(key) = self.engine.wants_page_of(id) {
             let page = self.engine.wants_page(id).ok_or(StoreError::Invalid)?;
-            let stored = if self.cache.has_block(key) {
+            let stored = if let Some(bytes) = self.engine.pending_page(id)? {
+                bytes
+            } else if self.cache.has_block(key) {
                 self.cache.stored(key, page.at)?
             } else {
                 if !open.as_ref().is_some_and(|input| input.covers(key, page)) {

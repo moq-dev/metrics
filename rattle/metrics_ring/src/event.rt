@@ -1,5 +1,6 @@
 //! Structured events. Each prefix has a list of its own, whose oldest make room for its newest.
 
+use std::collections::{BTreeMap, BTreeSet};
 use metrics_wire::batch::Batch;
 use metrics_wire::model::{Event, Field, Label, Labels, WireError};
 use crate::delta::IngestDelta;
@@ -57,18 +58,22 @@ fn copy_event(event: &Event, labels: &Stamped<'_>) -> Result<Event, WireError> {
 
 #[derive(Drop)]
 pub(crate) enum StagedEvent {
-    Store(StoredEvent),
+    Store(StoredEvent, Vec<EventSlot>),
     Dropped(PrefixSlot),
     Skipped(bool),
 }
 
 impl StagedEvent {
     fn node(&self) -> Option<PrefixSlot> {
-        match self { StagedEvent::Store(event) => Some(event.node), StagedEvent::Dropped(node) => Some(*node), StagedEvent::Skipped(_) => None }
+        match self { StagedEvent::Store(event, _) => Some(event.node), StagedEvent::Dropped(node) => Some(*node), StagedEvent::Skipped(_) => None }
     }
 }
 
 impl HotRing {
+    pub(crate) fn pins(&self, cursor: u64) -> bool
+        ensures { result ≡ false → self.now.tables.limits.of.keep_unflushed ≡ true → cursor ≤ self.now.flushed }
+    { self.tables.limits.of.keep_unflushed && cursor > self.flushed }
+
     /// Hold each prefix until commit, including those where a limit prevented storing the event.
     /// On an allocation failure no drop has been marked and all the holds can be released together.
     pub(crate) fn stage_events(&mut self, source: &Source, batch: &Batch, summary: &mut CommitSummary) -> Result<Vec<StagedEvent>, BackpressureReason>
@@ -93,8 +98,79 @@ impl HotRing {
                 Err(_) => { self.refuse_event(summary); let _ = staged.try_push(StagedEvent::Skipped(false)); }
             }
         }
+        if self.tables.limits.of.keep_unflushed {
+            if let Err(reason) = self.place_events(&mut staged) {
+                self.release_events(staged);
+                return Err(reason);
+            }
+        }
         Ok(staged)
     }
+
+    fn release_events(&mut self, staged: Vec<StagedEvent>)
+        ensures { specs.ledger.Beside self.old self.new }
+    { for item in staged { if let Some(node) = item.node() { self.release(node); } } }
+
+    /// Assign each insertion its exact removals. Direct ingest must leave the event slab
+    /// untouched until the whole batch commits. New entries are pinned, so only the old
+    /// FIFO heads can be consumed. A global victim is also the head of its scope.
+    fn place_events(&self, staged: &mut [StagedEvent]) -> Result<(), BackpressureReason> {
+        let limits = self.tables.limits.of;
+        let events = &self.tables.events;
+        let mut free = limits.max_events.saturating_sub(events.len());
+        let mut oldest = events.oldest();
+        let mut left = self.tables.budget.left();
+        let mut heads = BTreeMap::<u32, (u32, Option<EventSlot>)>::new();
+        let mut seen = BTreeSet::<(u32, u64)>::new();
+        let many = staged.len() > 1;
+        for item in staged {
+            let StagedEvent::Store(event, removals) = item else { continue; };
+            let node = event.node.index();
+            if many && !seen.try_put((node, event.event.seq())).map_err(|_| BackpressureReason::AllocationFailed)? { continue; }
+            let Some(prefix) = self.tables.prefixes.get(event.node) else { continue; };
+            let (mut count, mut first) = heads.get(&node).copied().unwrap_or((prefix.events, prefix.first_event));
+            for _ in 0..prefix.events {
+                if count < limits.max_events_per_scope && event.bytes <= left && free > 0 { break; }
+                let Some(at) = first else { break; };
+                let old = events.get(at).ok_or(BackpressureReason::MemoryBudget)?;
+                if self.pins(old.cursor) { break; }
+                removals.try_push(at).map_err(|_| BackpressureReason::AllocationFailed)?;
+                left = left.saturating_add(old.bytes);
+                count = count.saturating_sub(1);
+                first = events.next(at);
+                free = free.saturating_add(1);
+            }
+            if count >= limits.max_events_per_scope || event.bytes > left {
+                return Err(if count > 0 { BackpressureReason::Unflushed } else { BackpressureReason::MemoryBudget });
+            }
+            if free == 0 {
+                for _ in 0..events.len() {
+                    let Some(at) = oldest else { break; };
+                    oldest = events.newer(at);
+                    let old = events.get(at).ok_or(BackpressureReason::MemoryBudget)?;
+                    let other = old.node.index();
+                    let prefix = self.tables.prefixes.get(old.node).ok_or(BackpressureReason::MemoryBudget)?;
+                    let (n, head) = heads.get(&other).copied().unwrap_or((prefix.events, prefix.first_event));
+                    if head != Some(at) { continue; }
+                    if self.pins(old.cursor) { break; }
+                    removals.try_push(at).map_err(|_| BackpressureReason::AllocationFailed)?;
+                    if many { heads.try_put(other, (n.saturating_sub(1), events.next(at))).map_err(|_| BackpressureReason::AllocationFailed)?; }
+                    left = left.saturating_add(old.bytes);
+                    free = 1;
+                    break;
+                }
+            }
+            if free == 0 { return Err(BackpressureReason::Unflushed); }
+            free = free.saturating_sub(1);
+            left = left.saturating_sub(event.bytes);
+            if many { heads.try_put(node, (count.saturating_add(1), first)).map_err(|_| BackpressureReason::AllocationFailed)?; }
+        }
+        Ok(())
+    }
+
+    fn displace(&mut self, removals: Vec<EventSlot>, log: &mut EventLog)
+        ensures { specs.ledger.Tidies self.old self.new }
+    { for at in removals { self.evict_event(at, log); } }
 
     fn refuse_event(&mut self, summary: &mut CommitSummary)
         ensures { specs.ledger.Still self.old self.new }
@@ -134,6 +210,8 @@ impl HotRing {
         if self.has_event(source.emitter_id, run_id, event) { return Ok(None); }
         let labels = Stamped { peer: event.labels().pairs(), verified: source.metadata.pairs() };
         let reached = self.reach(event.scope().as_str());
+        let bytes = event_bytes(event, &labels);
+        if reached.refusal.is_none() && !self.tables.budget.could_hold(bytes) { return Ok(Some(StagedEvent::Dropped(reached.node))); }
         let mut copied = match reached.refusal { Some(refusal) => Err(refusal), None => Err(Refusal::Cardinality) };
         if reached.refusal.is_none() {
             copied = match copy_event(event, &labels) {
@@ -144,8 +222,8 @@ impl HotRing {
         }
         match copied {
             Ok(copied) => Ok(Some(StagedEvent::Store(StoredEvent {
-                node: reached.node, emitter_id: source.emitter_id, run_id, cursor: 0, seen_ms: self.now_ms, bytes: event_bytes(event, &labels), event: copied,
-            }))),
+                node: reached.node, emitter_id: source.emitter_id, run_id, cursor: 0, seen_ms: self.now_ms, bytes, event: copied,
+            }, Vec::new()))),
             Err(Refusal::Allocation) => { self.release(reached.node); Err(Refusal::Allocation) }
             Err(_) => Ok(Some(StagedEvent::Dropped(reached.node))),
         }
@@ -176,7 +254,8 @@ impl HotRing {
             }
             let Some(node) = item.node() else { continue; };
             match item {
-                StagedEvent::Store(event) => {
+                StagedEvent::Store(event, removals) => {
+                    self.displace(removals, log);
                     // One batch can have the same event twice.
                     if self.has_event(event.emitter_id, event.run_id, &event.event) { self.refuse_duplicate(summary); log.record(EventResult::Duplicate); }
                     else if self.append_event(event, log) { log.record(EventResult::Kept); summary.events_stored = summary.events_stored.saturating_add(1); }
@@ -200,12 +279,13 @@ impl HotRing {
         for _ in 0..prefix.events {
             let Some(prefix) = self.tables.prefixes.get(node) else { return false; };
             let has_room = prefix.events < self.tables.limits.of.max_events_per_scope && !self.tables.events.is_full() && self.tables.budget.left() >= bytes;
-            if has_room || log.failed { break; }
+            if has_room || log.failed || self.tables.limits.of.keep_unflushed { break; }
             let Some(oldest) = prefix.first_event else { break; };
             self.evict_event(oldest, log);
         }
         if self.tables.budget.left() < bytes { return false; }
         if self.tables.events.is_full() {
+            if self.tables.limits.of.keep_unflushed { return false; }
             let Some(oldest) = self.tables.events.oldest() else { return false; };
             self.evict_event(oldest, log);
         }
@@ -225,13 +305,18 @@ impl HotRing {
     pub(crate) fn event_key(&self, at: EventSlot) -> Option<EventKey> { Some(EventKey { slot: self.tables.events.key(at)?, ring: self.ring_tag() }) }
 
     #[cold]
-    pub(crate) fn evict_event(&mut self, index: EventSlot, log: &mut EventLog)
+    pub(crate) fn evict_event(&mut self, index: EventSlot, log: &mut EventLog) -> bool
         ensures { specs.ledger.Tidies self.old self.new }
+        ensures retained {
+            self.old.tables.limits.of.keep_unflushed ≡ true → (event : _) → specs.slab.at self.old.tables.events.entries index.index ≡ Some event
+            → self.old.flushed < event.cursor → self.new ≡ self.old
+        }
         ensures gone { specs.ledger.Drops index.index self.old.tables.events self.new.tables.events }
     {
-        if !log.reserve_removal() { return; }
-        let Some(event) = self.event_key(index) else { return; };
-        let Some(stored) = self.tables.remove_event(index) else { return; };
+        if self.tables.events.get(index).map_or(true, |stored| self.pins(stored.cursor)) { return false; }
+        if !log.reserve_removal() { return false; }
+        let Some(event) = self.event_key(index) else { return false; };
+        let Some(stored) = self.tables.remove_event(index) else { return false; };
         let delta = IngestDelta::EventEvicted { event, cursor: stored.cursor };
         count(&mut self.stats.evicted_events);
         if stored.cursor > self.flushed { count(&mut self.stats.unflushed_events); }
@@ -242,6 +327,7 @@ impl HotRing {
             self.deltas.publish(delta);
             self.prune(stored.node);
         }
+        true
     }
 }
 

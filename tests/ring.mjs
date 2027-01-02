@@ -229,6 +229,26 @@ test("series, overflow, histograms and changes", () => {
 	assert.equal(HotRing.flushed_cursor(ring), 8n);
 });
 
+test("only a flush releases pinned points and events", () => {
+	const ring = newRing(NOW, [16_000_000n, 8, 8, 8], {
+		keep_unflushed: true, max_points_per_series: 5, max_events_per_scope: 1,
+	});
+	const source = root(1n);
+	const send = (batch) => outcome(HotRing.ingest(ring, clock(NOW), source, batch));
+	const point = (id) => push(newBatch(id), NOW, "a", "n", delta(), integer(id));
+	for (let id = 1n; id <= 5n; id++) assert.equal(send(point(id)), "Committed 1 0 0 0 0");
+	assert.equal(send(pushEvent(newBatch(6n), 1n, NOW, "a", "seen")), "Committed 0 0 0 1 0");
+	const seal = HotRing.seal(ring);
+	const before = dump(ring);
+	assert.equal(send(point(7n)), "Backpressure(Unflushed)");
+	assert.equal(send(pushEvent(newBatch(8n), 2n, NOW, "a", "seen")), "Backpressure(Unflushed)");
+	assert.equal(dump(ring), before);
+	assert.equal(ringError(HotRing.mark_flushed(ring, seal)), null);
+	assert.equal(send(point(7n)), "Committed 1 0 0 0 0");
+	assert.equal(send(pushEvent(newBatch(8n), 2n, NOW, "a", "seen")), "Committed 0 0 0 1 0");
+	assert.equal(send(point(7n)), "Duplicate");
+});
+
 test("a queue of changes that is full says so until it is synced", () => {
 	const ring = newRing(NOW, [16_000_000n, 8, 8, 8], { max_deltas: 2 });
 	const source = root(1n);

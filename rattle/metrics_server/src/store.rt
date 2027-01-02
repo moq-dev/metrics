@@ -266,7 +266,10 @@ impl Store {
         let mut open = None;
         while let Some((key, page)) = reader.wants_page() {
             if deadline != u64::MAX && crate::sys::micros() >= deadline { return Err(Fault::Timeout); }
-            let raw = self.page(key, page, Pages::Detached(&reader), &mut open)?;
+            let raw = match reader.pending_page().map_err(query)? {
+                Some(bytes) => decode(page, bytes)?,
+                None => self.page(key, page, Pages::Detached(&reader), &mut open)?,
+            };
             reader.supply(raw.as_slice()).map_err(query)?;
         }
         Ok(reader)
@@ -327,8 +330,11 @@ impl Store {
             let held = self.take();
             let wanted = held.wants_page(id);
             self.give(held);
-            let Some((key, page)) = wanted? else { break; };
-            let raw = self.page(key.as_str(), page, Pages::Registered(id), &mut open)?;
+            let Some((key, page, pending)) = wanted? else { break; };
+            let raw = match pending {
+                Some(bytes) => decode(page, &bytes)?,
+                None => self.page(key.as_str(), page, Pages::Registered(id), &mut open)?,
+            };
             let mut held = self.take();
             let result = held.engine.store_mut().supply_page(id, raw.as_slice());
             self.give(held);
@@ -490,15 +496,13 @@ impl Held {
         if self.engine.is_open() && !self.is_steady() { return Err(Refusal::ClockJump); }
         // A record that nobody knows the end of has to be gone before the log goes on.
         if let Err(fault) = self.mend() { self.error = Some(fault); return Err(Refusal::Backpressure); }
-        if self.engine.needs_flush() {
-            // What is refused for good doesn't wait for a flush, and doesn't cause one either.
-            match self.engine.admit(envelope) { Ok(()) | Err(Refusal::Backpressure) => {} Err(refusal) => return Err(refusal) }
+        let record = if let Some(record) = self.engine.prepare_or_flush(envelope)? { record } else {
             if let Err(fault) = self.flush(store_of) {
                 self.error = Some(fault);
                 return Err(if self.engine.store().is_halted() { Refusal::Halted } else { Refusal::Backpressure });
             }
-        }
-        let record = self.engine.prepare(envelope)?;
+            self.engine.prepare(envelope)?
+        };
         if self.engine.store().has_log() {
             if let Err(fault) = self.write(record.as_slice()) {
                 self.engine.abort_append();
@@ -595,12 +599,17 @@ impl Held {
         Ok(())
     }
 
-    /// Stores what is neither in the ring nor in a block that is stored, as a reader would miss it.
+    /// Finish sealing staged history. A closed flush remains readable on a write error.
     #[partial]
     #[unconfined]
     pub fn make_readable(&mut self, store_of: &Store) -> Result<(), Fault> {
         if self.engine.store().is_halted() { return Err(Fault::Store(StoreError::Ambiguous)); }
-        for _ in 0..2 { if self.engine.store().has_unread() { self.flush(store_of)?; } }
+        if self.engine.store().has_unread() {
+            if let Err(fault) = self.flush(store_of) {
+                if self.engine.store().has_unread() { return Err(fault); }
+                self.error = Some(fault);
+            }
+        }
         if self.engine.store().has_unread() { return Err(Fault::Store(StoreError::Backpressure)); }
         Ok(())
     }
@@ -682,10 +691,15 @@ impl Held {
         Ok(if self.engine.store_mut().plan_reads(id).map_err(query)? { Wants::Nothing } else { Wants::Plan })
     }
 
-    fn wants_page(&self, id: StreamId) -> Result<Option<(String, PageSpan)>, Fault> {
+    fn wants_page(&self, id: StreamId) -> Result<Option<(String, PageSpan, Option<Vec<u8>>)>, Fault> {
         let engine = self.engine.store();
         let (Some(key), Some(page)) = (engine.wants_page_of(id), engine.wants_page(id)) else { return Ok(None); };
-        Ok(Some((join(&[key]).map_err(disk)?, page)))
+        let pending = if let Some(stored) = engine.pending_page(id).map_err(query)? {
+            let mut copy = Vec::new();
+            copy.try_extend_from_copies(stored).map_err(|_| Fault::Store(StoreError::Allocation))?;
+            Some(copy)
+        } else { None };
+        Ok(Some((join(&[key]).map_err(disk)?, page, pending)))
     }
 }
 

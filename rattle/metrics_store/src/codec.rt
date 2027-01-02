@@ -92,6 +92,29 @@ pub(crate) fn frame(payload: &[u8]) -> Result<Vec<u8>, StoreError> {
     Ok(out)
 }
 
+/// Starts a framed buffer in place, reserving a lower bound on payload size and 8 header bytes.
+pub(crate) fn begin_frame(reserve: usize) -> Result<Vec<u8>, StoreError> {
+    let mut out = Vec::new();
+    out.try_reserve(reserve.saturating_add(FRAME_BYTES)).map_err(|_| StoreError::Allocation)?;
+    put_u64(&mut out, 0)?;
+    Ok(out)
+}
+
+/// Patches the 8-byte length/complement header and appends the CRC32C without copying the payload.
+pub(crate) fn finish_frame(mut out: Vec<u8>) -> Result<Vec<u8>, StoreError> {
+    let payload_len = out.len().checked_sub(8).ok_or(StoreError::Invalid)?;
+    let len = u32::try_from(payload_len).map_err(|_| StoreError::Limit)?;
+    let crc = crc32c(out.get(8..).ok_or(StoreError::Invalid)?);
+    let head = len.to_le_bytes();
+    let inv = (!len).to_le_bytes();
+    for i in 0..4 {
+        if let Some(slot) = out.get_mut(i) { *slot = head[i]; }
+        if let Some(slot) = out.get_mut(i + 4) { *slot = inv[i]; }
+    }
+    put_u32(&mut out, crc)?;
+    Ok(out)
+}
+
 fn is_blank(bytes: &[u8]) -> bool {
     for byte in bytes { if *byte != 0 { return false; } }
     true

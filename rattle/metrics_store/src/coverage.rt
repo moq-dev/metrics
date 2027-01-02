@@ -102,30 +102,47 @@ impl Coverage {
 
     pub(crate) fn get(&self, series: BlockHash) -> Option<&Span> { Some(&self.spans.items.get(*self.spans.index.get(&series)?)?.1) }
 
+    /// Check a cached slot in O(1) before falling back to the skip list.
+    pub(crate) fn slot_of(&self, slot: usize, series: BlockHash) -> Option<usize> {
+        if self.spans.items.get(slot).map_or(false, |entry| entry.0 == series) { return Some(slot); }
+        self.spans.index.get(&series).copied()
+    }
+
+    pub(crate) fn get_at(&self, slot: usize, series: BlockHash) -> Option<(&Span, usize)> {
+        let at = self.slot_of(slot, series)?;
+        Some((&self.spans.items.get(at)?.1, at))
+    }
+
     /// A stream that isn't here may have been counted up to this time.
     pub(crate) fn forgotten_ms(&self) -> u64 { self.forgotten_ms }
 
     pub(crate) fn len(&self) -> usize { self.spans.items.len() }
 
     /// Adds a stream that isn't here yet.
-    fn put(&mut self, series: BlockHash, span: Span) -> Result<(), StoreError> {
+    fn put(&mut self, series: BlockHash, span: Span) -> Result<usize, StoreError> {
         let bytes = span.bytes();
         self.reserve()?;
         if self.logging { write_change(&mut self.changes, series, Some(&span.first), &span.last, span.has_reset)?; }
+        let at = self.spans.items.len();
         self.spans.insert(series, span)?;
         if self.before.is_some() { let _ = self.undo.try_push(Undo::Inserted); }
         self.bytes = self.bytes.saturating_add(bytes);
-        if self.bytes > self.max_bytes { self.forget_oldest()?; }
-        Ok(())
+        if self.bytes > self.max_bytes { self.forget_oldest()?; return Ok(usize::MAX); }
+        Ok(at)
     }
 
     /// Widens what is counted of a stream. Neither end ever moves inward.
     pub(crate) fn cover(&mut self, series: BlockHash, first: Anchor, last: Anchor, has_reset: bool) -> Result<(), StoreError> {
-        let Some(&at) = self.spans.index.get(&series) else { return self.put(series, Span { first, last, has_reset }); };
-        self.extend(at, Some(first), last, has_reset)
+        self.cover_at(usize::MAX, series, first, last, has_reset)?;
+        Ok(())
     }
 
-    fn extend(&mut self, at: usize, first: Option<Anchor>, mut last: Anchor, has_reset: bool) -> Result<(), StoreError> {
+    pub(crate) fn cover_at(&mut self, slot: usize, series: BlockHash, first: Anchor, last: Anchor, has_reset: bool) -> Result<usize, StoreError> {
+        let Some(at) = self.slot_of(slot, series) else { return self.put(series, Span { first, last, has_reset }); };
+        if self.extend(at, Some(first), last, has_reset)? { Ok(usize::MAX) } else { Ok(at) }
+    }
+
+    fn extend(&mut self, at: usize, first: Option<Anchor>, mut last: Anchor, has_reset: bool) -> Result<bool, StoreError> {
         self.reserve()?;
         let (id, known) = self.spans.items.get_mut(at).ok_or(StoreError::Invalid)?;
         if self.logging { write_change(&mut self.changes, *id, first.as_ref(), &last, has_reset)?; }
@@ -146,13 +163,20 @@ impl Coverage {
         } else { None };
         if self.before.is_some() { let _ = self.undo.try_push(Undo::Changed(at, old_first, old_last, old_reset)); }
         self.bytes = self.bytes.saturating_sub(before).saturating_add(known.bytes());
-        if self.bytes > self.max_bytes { self.forget_oldest()?; }
-        Ok(())
+        if self.bytes > self.max_bytes { self.forget_oldest()?; return Ok(true); }
+        Ok(false)
     }
 
     /// Moves the last of a stream on to what the ring has. A stream that was let go may be counted all along since.
     pub(crate) fn advance(&mut self, series: BlockHash, last: Anchor, has_reset: bool) -> Result<(), StoreError> {
-        if let Some(&at) = self.spans.index.get(&series) { return self.extend(at, None, last, has_reset); }
+        self.advance_at(usize::MAX, series, last, has_reset)?;
+        Ok(())
+    }
+
+    pub(crate) fn advance_at(&mut self, slot: usize, series: BlockHash, last: Anchor, has_reset: bool) -> Result<usize, StoreError> {
+        if let Some(at) = self.slot_of(slot, series) {
+            return Ok(if self.extend(at, None, last, has_reset)? { usize::MAX } else { at });
+        }
         let mut first = last.copy()?;
         first.ts_ms = first.ts_ms.min(self.forgotten_ms);
         self.put(series, Span { first, last, has_reset })
@@ -189,6 +213,8 @@ impl Coverage {
     pub(crate) fn write_changes(&self, out: &mut Vec<u8>) -> Result<(), StoreError> {
         put_bytes(out, &self.changes)
     }
+
+    pub(crate) fn changes_len(&self) -> usize { self.changes.len() }
 
     pub(crate) fn apply_changes(&mut self, bytes: &[u8], tracks_resets: bool) -> Result<(), StoreError> {
         let mut fields = Fields::new(bytes);

@@ -1,6 +1,5 @@
 //! Resolved append records. Target numbers are dense, local to one envelope and defined
 //! at first use. No ring slot, cursor, hash seed or placement policy survives.
-use std::collections::BTreeMap;
 use metrics_block::{BlockHash, Event, Label, Latest, OverflowClass, SeriesKind, StoredHistogram, Total};
 use metrics_compact::RawSample;
 use metrics_core::{DataQuality, Finite, NonNegativeFinite, Scope, get_varint, put_varint, unzigzag, zigzag};
@@ -9,7 +8,7 @@ use metrics_ring::event::EventResult;
 use metrics_ring::table::Window;
 use metrics_ring::write::{Dropped, Outcome};
 use metrics_wire::{CounterValue, GaugeValue, SamplePointValue};
-use crate::codec::{Fields, copy_text, frame, of_block, put_raw, put_hash, put_len, put_u8, put_u32, put_u64, put_u128};
+use crate::codec::{Fields, begin_frame, copy_text, finish_frame, of_block, put_raw, put_hash, put_len, put_u8, put_u32, put_u64, put_u128};
 use crate::coverage::{Anchor, Coverage, read_anchor};
 use crate::dedup::{Ledger, EmitterWatermark};
 use crate::error::StoreError;
@@ -258,18 +257,53 @@ fn read_history(fields: &mut Fields<'_>, staged: &mut Staged, now: u64) -> Resul
     staged.append(incoming)
 }
 
+/// Reusable generation-stamped target index for `record::encode`, avoiding per-envelope `BTreeMap` churn.
 #[derive(Drop)]
-struct Names { ids: BTreeMap<u64, usize>, next: usize, last: Option<(u64, usize)> }
+pub(crate) struct NameScratch {
+    generation: u32,
+    exact: Vec<(u32, u32)>,
+    overflow: Vec<(u32, u32)>,
+}
 
-impl Names {
+impl NameScratch {
+    pub(crate) fn new() -> NameScratch { NameScratch { generation: 0, exact: Vec::new(), overflow: Vec::new() } }
+
+    fn reset(&mut self) -> u32 {
+        let next = self.generation.wrapping_add(1);
+        if next == 0 {
+            for slot in &mut self.exact { *slot = (0, 0); }
+            for slot in &mut self.overflow { *slot = (0, 0); }
+            self.generation = 1;
+        } else {
+            self.generation = next;
+        }
+        self.generation
+    }
+}
+
+#[derive(Drop)]
+struct Names<'a> { scratch: &'a mut NameScratch, generation: u32, next: u32, last: Option<(u64, u32)> }
+
+impl<'a> Names<'a> {
     fn target(&mut self, out: &mut Vec<u8>, ring: &HotRing, key: SeriesKey) -> Result<(), StoreError> {
         let slot = ((key.index() as u64) << 1) | key.is_overflow() as u64;
         if let Some((recent, id)) = self.last { if recent == slot { return number(out, id as u64); } }
-        if let Some(id) = self.ids.get(&slot) { self.last = Some((slot, *id)); return number(out, *id as u64); }
-        self.last = Some((slot, self.next));
-        number(out, self.next as u64)?;
-        self.ids.try_put(slot, self.next).map_err(|_| StoreError::Allocation)?;
-        self.next = self.next.saturating_add(1);
+        let idx = key.index() as usize;
+        let table = if key.is_overflow() { &mut self.scratch.overflow } else { &mut self.scratch.exact };
+        if let Some(&(g, id)) = table.get(idx) {
+            if g == self.generation {
+                self.last = Some((slot, id));
+                return number(out, id as u64);
+            }
+        }
+        if idx >= table.len() {
+            table.try_resize(idx.saturating_add(1), (0, 0)).map_err(|_| StoreError::Allocation)?;
+        }
+        let id = self.next;
+        self.last = Some((slot, id));
+        number(out, id as u64)?;
+        if let Some(entry) = table.get_mut(idx) { *entry = (self.generation, id); }
+        self.next = self.next.checked_add(1).ok_or(StoreError::Limit)?;
         let kind = ring.series_kind(key).ok_or(StoreError::Invalid)?;
         put_u8(out, kind_tag(block_kind(kind))?)?;
         put_u8(out, match ring.series_class(key).ok_or(StoreError::Invalid)? {
@@ -303,7 +337,7 @@ fn refusal(out: &mut Vec<u8>, ring: &HotRing, key: Option<PrefixKey>, scope: &Sc
     Ok(())
 }
 
-fn points(out: &mut Vec<u8>, names: &mut Names, window: &Window, envelope: &Envelope, batch: &metrics_wire::Batch, items: &[metrics_ring::write::Sample], now: u64) -> Result<(), StoreError> {
+fn points(out: &mut Vec<u8>, names: &mut Names<'_>, window: &Window, envelope: &Envelope, batch: &metrics_wire::Batch, items: &[metrics_ring::write::Sample], now: u64) -> Result<(), StoreError> {
     let ring = window.get();
     // Trace order may interleave groups. Define each refused group on
     // first use so a long tenant name costs only one copy per group.
@@ -399,8 +433,14 @@ fn events(out: &mut Vec<u8>, window: &Window, envelope: &Envelope, batch: &metri
     Ok(())
 }
 
-pub(crate) fn encode(sequence: u64, envelope: &Envelope, window: &Window, coverage: &Coverage, staged: &Staged, emitter: EmitterWatermark, emitters: usize, retirements: usize, ends: &[Option<(usize, usize)>]) -> Result<Vec<u8>, StoreError> {
-    let mut out = Vec::new();
+pub(crate) fn encode(sequence: u64, envelope: &Envelope, window: &Window, coverage: &Coverage, staged: &Staged, emitter: EmitterWatermark, emitters: usize, retirements: usize, ends: &[Option<(usize, usize)>], stored: u32, scratch: &mut NameScratch) -> Result<Vec<u8>, StoreError> {
+    // Strict lower bound on payload bytes: header + 1 byte per sample/event + 4 more per stored sample + coverage changes.
+    let reserve = 64usize
+        .saturating_add(window.samples().len())
+        .saturating_add((stored as usize).saturating_mul(4))
+        .saturating_add(window.events().len())
+        .saturating_add(coverage.changes_len());
+    let mut out = begin_frame(reserve)?;
     put_u64(&mut out, sequence)?;
     put_u64(&mut out, emitter.seen_ms)?;
     // A zero-length FrameSource is impossible in v1.
@@ -411,7 +451,8 @@ pub(crate) fn encode(sequence: u64, envelope: &Envelope, window: &Window, covera
     emitter.write(&mut out)?;
     put_len(&mut out, emitters)?;
     if let Some((digest, until)) = envelope.request { put_u128(&mut out, digest)?; put_u64(&mut out, until)?; }
-    let mut names = Names { ids: BTreeMap::new(), next: 0, last: None };
+    let generation = scratch.reset();
+    let mut names = Names { scratch, generation, next: 0, last: None };
     let (mut s, mut e) = (0, 0);
     put_len(&mut out, ends.len())?;
     for (batch, end) in envelope.batches.iter().zip(ends) {
@@ -426,7 +467,7 @@ pub(crate) fn encode(sequence: u64, envelope: &Envelope, window: &Window, covera
     coverage.write_changes(&mut out)?;
     // An optional HTTP suffix only on writes that retired old owners.
     if retirements != 0 { put_len(&mut out, retirements)?; }
-    frame(&out)
+    finish_frame(out)
 }
 
 #[derive(Copy, Clone, Drop)]

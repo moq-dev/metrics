@@ -4,24 +4,35 @@
 use metrics_block::BlockHash;
 use metrics_ring::SeriesKey;
 
-/// The digest of each series, at the place that the ring has it. A key is never used again for another series.
+/// The digest of each series and its last known coverage slot, at the place that the ring has it. A key is never used again for another series.
 #[derive(Drop)]
-pub(crate) struct Identities { known: Vec<Option<(SeriesKey, BlockHash)>> }
+pub(crate) struct Identities { known: Vec<Option<(SeriesKey, BlockHash, usize)>> }
 
 impl Identities {
     pub(crate) fn new() -> Identities { Identities { known: Vec::new() } }
 
     pub(crate) fn get(&self, key: SeriesKey) -> Option<BlockHash> {
+        Some(self.get_slot(key)?.0)
+    }
+
+    pub(crate) fn get_slot(&self, key: SeriesKey) -> Option<(BlockHash, usize)> {
         // Many streams have the same overflow series.
         if key.is_overflow() { return None; }
-        match self.known.get(key.index() as usize)? { Some((of, id)) if *of == key => Some(*id), _ => None }
+        match self.known.get(key.index() as usize)? { Some((of, id, slot)) if *of == key => Some((*id, *slot)), _ => None }
     }
 
     /// Without memory for it, the digest is made again next time.
-    pub(crate) fn remember(&mut self, key: SeriesKey, id: BlockHash) {
+    pub(crate) fn remember(&mut self, key: SeriesKey, id: BlockHash, slot: usize) {
         if key.is_overflow() { return; }
         let at = key.index() as usize;
         if at >= self.known.len() && self.known.try_resize(at.saturating_add(1), None).is_err() { return; }
-        if let Some(place) = self.known.get_mut(at) { *place = Some((key, id)); }
+        if let Some(place) = self.known.get_mut(at) { *place = Some((key, id, slot)); }
+    }
+
+    pub(crate) fn set_slot(&mut self, key: SeriesKey, slot: usize) {
+        if key.is_overflow() { return; }
+        if let Some(Some((of, _, saved))) = self.known.get_mut(key.index() as usize) {
+            if *of == key { *saved = slot; }
+        }
     }
 }

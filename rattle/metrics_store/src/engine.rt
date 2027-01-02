@@ -135,6 +135,15 @@ impl Taken {
     fn start(&mut self, host_ms: u64) { if self.since_ms.is_none() { self.since_ms = Some(host_ms); } }
 }
 
+/// Result of admission checks, reused by `take` to avoid repeating footer and history scans.
+#[derive(Copy, Clone, Drop)]
+struct Admitted {
+    footer: u64,
+    emitter: EmitterWatermark,
+    any_history: bool,
+    all_fresh: bool,
+}
+
 /// Everything that waits for the host's write. The window and coverage keep
 /// their own undo entries until the same commit point.
 #[derive(Drop)]
@@ -194,6 +203,11 @@ pub struct Engine {
     dedup: Ledger,
     coverage: Coverage,
     identities: Identities,
+    record_names: crate::record::NameScratch,
+    /// Reusable per-group trace state: (exact SeriesKey, has_reset, saw_non_stored).
+    group_trace: Vec<(Option<SeriesKey>, bool, bool)>,
+    /// True once coverage can hold a cumulative stream missing from or ahead of the ring.
+    needs_catch_up: bool,
     staged: Staged,
     refused: Refused,
     pending: Option<Flush>,
@@ -235,6 +249,9 @@ impl Engine {
                 config.window_ms.saturating_add(limits.config().max_future_ms)),
             coverage: Coverage::new(config.max_coverage_bytes, key0),
             identities: Identities::new(),
+            record_names: crate::record::NameScratch::new(),
+            group_trace: Vec::new(),
+            needs_catch_up: false,
             staged: Staged::new(),
             refused: Refused::new(),
             pending: None,
@@ -285,6 +302,10 @@ impl Engine {
 
     /// Check authorization and eligibility before deciding to flush. Placement happens only in `prepare`.
     pub fn admit(&self, now_ms: u64, envelope: &Envelope) -> Result<(), StoreError> {
+        self.check_admit(now_ms, envelope).map(|_| ())
+    }
+
+    fn check_admit(&self, now_ms: u64, envelope: &Envelope) -> Result<Admitted, StoreError> {
         let now_ms = self.now_ms.max(now_ms);
         if self.is_halted { return Err(StoreError::Ambiguous); }
         for batch in &envelope.batches { if !envelope.source.allows(batch) { return Err(StoreError::Unauthorized); } }
@@ -294,13 +315,15 @@ impl Engine {
         let before = self.dedup.emitter(id);
         let mut emitter = None;
         let mut history = 0u64;
+        let mut all_fresh = true;
+        let mut any_history = false;
         for (batch, bytes) in envelope.batches.iter().zip(&envelope.frames) {
-            if !fresh_batch(before, &mut emitter, id, batch, now_ms)? { continue; }
+            if !fresh_batch(before, &mut emitter, id, batch, now_ms)? { all_fresh = false; continue; }
             if self.window.get().has_jumped(now) { return Err(StoreError::ClockJump); }
             let import = Import { source: &envelope.source, batch, now_ms, window_ms: self.window_ms };
-            if import.has_any_history() { history = history.saturating_add(bytes.len() as u64); }
+            if import.has_any_history() { any_history = true; history = history.saturating_add(bytes.len() as u64); }
         }
-        if emitter.is_none() { return Err(StoreError::Duplicate); }
+        let Some(emitter) = emitter else { return Err(StoreError::Duplicate); };
         // A single envelope is atomic. Leave room for the next one, or seal at this boundary.
         let footer = envelope.footer_charge();
         if footer > crate::cold::MAX_FOOTER_BYTES as u64 / 2 { return Err(StoreError::Limit); }
@@ -308,7 +331,7 @@ impl Engine {
         if history > 0 && !self.staged.is_empty() && self.staged.bytes().saturating_add(history) > self.config.max_staged_bytes { return Err(StoreError::Backpressure); }
         if let Some(name) = envelope.owner() { self.dedup.admit(name, envelope.source.emitter_id(), now_ms, self.config.owner_tables())?; }
         if self.pending.is_some() || self.append.is_some() { return Err(StoreError::Backpressure); }
-        Ok(())
+        Ok(Admitted { footer, emitter, any_history, all_fresh })
     }
 
     /// Start an append. None requests one flush, followed by one call to prepare.
@@ -329,24 +352,24 @@ impl Engine {
     /// Apply once, keeping the undo journal through encoding and the host write.
     /// On a write error the host calls abort_append, even for a torn record.
     pub fn prepare(&mut self, now_ms: u64, envelope: &Envelope) -> Result<Vec<u8>, StoreError> {
-        self.admit(now_ms, envelope)?;
-        let result = self.prepare_record(now_ms, envelope);
+        let admitted = self.check_admit(now_ms, envelope)?;
+        let result = self.prepare_record(now_ms, envelope, admitted);
         if result.is_err() { self.abort_append(); }
         result
     }
 
-    fn prepare_record(&mut self, now_ms: u64, envelope: &Envelope) -> Result<Vec<u8>, StoreError> {
+    fn prepare_record(&mut self, now_ms: u64, envelope: &Envelope, admitted: Admitted) -> Result<Vec<u8>, StoreError> {
         let now = self.now_ms.max(now_ms);
         let before = self.status();
         self.window.begin(CollectorTime::new(now)).map_err(|_| StoreError::ClockJump)?;
         self.coverage.begin(self.has_log());
-        self.append = Some(self.take(now_ms, envelope, before)?);
+        self.append = Some(self.take(now_ms, envelope, before, admitted)?);
         if !self.has_log() { return Ok(Vec::new()); }
         let append = self.append.as_ref().ok_or(StoreError::Invalid)?;
         let emitter = append.emitter.ok_or(StoreError::Invalid)?;
         let emitters = self.dedup.table(append.owner.as_deref()).map_or(1, |table| table.after_install(emitter.emitter_id));
         crate::record::encode(self.logged.checked_add(1).ok_or(StoreError::Limit)?, envelope, &self.window, &self.coverage,
-            &append.staged, emitter, emitters, append.retirements, &append.ends)
+            &append.staged, emitter, emitters, append.retirements, &append.ends, append.summary.stored, &mut self.record_names)
     }
 
     pub fn abort_append(&mut self) {
@@ -401,35 +424,35 @@ impl Engine {
         Ok(())
     }
 
-    fn take(&mut self, host_ms: u64, envelope: &Envelope, status: (metrics_ring::Stats, u64, u32, usize)) -> Result<Append, StoreError> {
+    fn take(&mut self, host_ms: u64, envelope: &Envelope, status: (metrics_ring::Stats, u64, u32, usize), admitted: Admitted) -> Result<Append, StoreError> {
         let now_ms = self.now_ms.max(host_ms);
         let empty = self.window.is_empty();
         let mut taken = self.taken;
         taken.start(host_ms);
-        taken.footer_charge = taken.footer_charge.saturating_add(envelope.footer_charge());
+        taken.footer_charge = taken.footer_charge.saturating_add(admitted.footer);
         let mut staged = Staged::new();
         let mut refused = Refused::new();
         let mut ends = Vec::new();
         let mut summary = blank_summary();
         let id = envelope.source.emitter_id();
         let before = self.dedup.emitter(id);
-        let mut emitter = None;
+        let mut emitter = if admitted.all_fresh { Some(admitted.emitter) } else { None };
         for (batch, bytes) in envelope.batches.iter().zip(&envelope.frames) {
-            if !fresh_batch(before, &mut emitter, id, batch, now_ms)? {
+            if !admitted.all_fresh && !fresh_batch(before, &mut emitter, id, batch, now_ms)? {
                 ends.try_push(None).map_err(|_| StoreError::Allocation)?;
                 continue;
             }
             let import = Import { source: &envelope.source, batch, now_ms, window_ms: self.window_ms };
-            let mixed = import.has_any_history();
+            let mixed = admitted.any_history && import.has_any_history();
             if mixed {
                 stage(self.window.get(), &mut self.coverage, &self.staged, &mut staged, import, &mut summary)?;
                 staged.charge(bytes.len());
+                self.needs_catch_up = true;
             }
-            self.apply_live(&envelope.ring_source, import, &mut refused, empty, mixed, &mut summary)?;
             taken.samples = taken.samples.saturating_add(batch.sample_count() as u64);
             taken.events = taken.events.saturating_add(batch.event_count() as u64);
             taken.note_times(import);
-            self.note_full(&mut taken, import)?;
+            self.apply_live(&envelope.ring_source, import, &mut refused, &mut taken, empty, mixed, &mut summary)?;
             ends.try_push(Some((self.window.samples().len(), self.window.events().len()))).map_err(|_| StoreError::Allocation)?;
         }
         let owner = match envelope.owner() { Some(name) => Some(crate::codec::copy_text(name)?), None => None };
@@ -438,8 +461,12 @@ impl Engine {
     }
 
     /// Apply one frame and record the refusals and coverage of its accepted points.
-    fn apply_live(&mut self, source: &metrics_ring::Source, import: Import<'_>, refused: &mut Refused, empty: bool, mixed: bool, summary: &mut CommitSummary) -> Result<(), StoreError> {
-        self.catch_up(import)?;
+    fn apply_live(&mut self, source: &metrics_ring::Source, import: Import<'_>, refused: &mut Refused, taken: &mut Taken, empty: bool, mixed: bool, summary: &mut CommitSummary) -> Result<(), StoreError> {
+        let stats = self.window.get().stats();
+        if self.needs_catch_up || stats.evicted_series != 0 {
+            self.needs_catch_up = true;
+            if self.coverage.len() > 0 { self.catch_up(import)?; }
+        }
         let samples = self.window.samples().len();
         let events = self.window.events().len();
         let stats = self.window.get().stats();
@@ -466,19 +493,19 @@ impl Engine {
             IngestOutcome::Backpressure(BackpressureReason::MemoryBudget) if empty => return Err(StoreError::Limit),
             IngestOutcome::Backpressure(_) => return Err(StoreError::Backpressure),
         }
-        self.cover(import, samples, stats.resets.saturating_add(stats.ended))
+        self.cover(import, samples, stats.resets.saturating_add(stats.ended), taken)
     }
 
     fn find(&self, import: Import<'_>, group: &SeriesGroup, kind: StreamKind) -> Option<SeriesKey> {
         self.window.get().find_series(group.scope(), group.name(), import.source.stamp(group.labels()), kind)
     }
 
-    /// The digest that names a stream, with the key that the ring has for it if it does.
-    fn identify(&mut self, key: Option<SeriesKey>, import: Import<'_>, group: &SeriesGroup, kind: StreamKind) -> Result<BlockHash, StoreError> {
-        if let Some(id) = key.and_then(|key| self.identities.get(key)) { return Ok(id); }
+    /// The digest and cached coverage slot that name a stream.
+    fn identify(&mut self, key: Option<SeriesKey>, import: Import<'_>, group: &SeriesGroup, kind: StreamKind) -> Result<(BlockHash, usize), StoreError> {
+        if let Some(found) = key.and_then(|key| self.identities.get_slot(key)) { return Ok(found); }
         let id = import.stream(group, kind)?.id;
-        if let Some(key) = key { self.identities.remember(key, id); }
-        Ok(id)
+        if let Some(key) = key { self.identities.remember(key, id, usize::MAX); }
+        Ok((id, usize::MAX))
     }
 
     /// Moves the live streams of a batch on to what is counted of them, so that they add only what is new. History did
@@ -496,12 +523,15 @@ impl Engine {
 
     fn seed_kind(&mut self, import: Import<'_>, group: &SeriesGroup, kind: StreamKind) -> Result<(), StoreError> {
         let key = self.find(import, group, kind);
-        let id = self.identify(key, import, group, kind)?;
-        let Some(span) = self.coverage.get(id) else { return Ok(()); };
-        if let Some(live) = key.and_then(|key| self.window.get().series(key)) {
-            let learns_start = live.state.start_ms.is_none() && span.last.start_ms.is_some();
-            let learns_end = span.last.ended && live.over_ms().is_none();
-            if live.state.last_ms.map_or(false, |ms| ms > span.last.ts_ms || (ms == span.last.ts_ms && !learns_start && !learns_end)) { return Ok(()); }
+        let (id, slot) = self.identify(key, import, group, kind)?;
+        let Some((span, at)) = self.coverage.get_at(slot, id) else { return Ok(()); };
+        if let Some(key) = key {
+            if at != slot { self.identities.set_slot(key, at); }
+            if let Some(live) = self.window.get().series(key) {
+                let learns_start = live.state.start_ms.is_none() && span.last.start_ms.is_some();
+                let learns_end = span.last.ended && live.over_ms().is_none();
+                if live.state.last_ms.map_or(false, |ms| ms > span.last.ts_ms || (ms == span.last.ts_ms && !learns_start && !learns_end)) { return Ok(()); }
+            }
         }
         let seed = self.window.seed(group.scope(), group.name(), import.source.stamp(group.labels()), span.last.start_ms, span.last.ts_ms, span.last.value.as_point(), span.last.ended);
         match seed {
@@ -512,47 +542,108 @@ impl Engine {
         }
     }
 
-    /// Notes how far the streams of a batch are counted now.
-    fn cover(&mut self, import: Import<'_>, first_sample: usize, breaks: u64) -> Result<(), StoreError> {
-        // Only the ring knows which points it accepted. Inspect this frame's
-        // trace once on a reset or end, even if the last sample grew past it.
-        let mut reset = [false; MAX_BATCH_ITEMS as usize];
+    fn is_series_full(&self, key: SeriesKey, flushed: u64, room: u64) -> bool {
+        let ring = self.window.get();
+        let Some(count) = ring.series_point_count(key) else { return false; };
+        if count as u64 <= room { return false; }
+        ring.first_after(key, flushed).map_or(false, |first| count.saturating_sub(first) as u64 > room)
+    }
+
+    /// Notes how far the streams of a batch are counted now, and whether any series or scope lacks room for another batch.
+    fn cover(&mut self, import: Import<'_>, first_sample: usize, breaks: u64, taken: &mut Taken) -> Result<(), StoreError> {
+        let event_room = self.config.max_events_per_scope.saturating_sub(MAX_BATCH_ITEMS) as u64;
+        if taken.events > event_room { taken.is_full = true; }
+        let room = self.config.max_points_per_series.saturating_sub(MAX_BATCH_ITEMS) as u64;
+        let check_full = taken.samples > room && !taken.is_full;
+        let flushed = self.window.get().flushed_cursor();
         let stats = self.window.get().stats();
-        if breaks == u64::MAX || breaks != stats.resets.saturating_add(stats.ended) {
-            for item in self.window.samples().get(first_sample..).ok_or(StoreError::Invalid)? {
-                let Outcome::Stored(at) = &item.outcome else { continue; };
-                let (delta, _) = self.window.stored(*at).ok_or(StoreError::Invalid)?;
-                let metrics_ring::IngestDelta::Point { kind, series, cursor, .. } = delta else { continue; };
-                // An earlier end in this frame is pinned. After a restart
-                // only coverage may remember the previous lifetime's end.
-                if kind == PointKind::Baseline {
-                    let state = self.window.get().series(series).ok_or(StoreError::Invalid)?;
-                    if !state.points.get(0).map_or(false, |first| first.cursor < cursor) {
-                        let group = import.batch.groups().get(item.group).ok_or(StoreError::Invalid)?;
-                        let id = match self.identities.get(series) { Some(id) => id, None => import.stream(group, state.kind)?.id };
-                        if !self.coverage.get(id).map_or(false, |span| span.last.ended) { continue; }
+        let check_breaks = breaks == u64::MAX || breaks != stats.resets.saturating_add(stats.ended);
+        let group_count = import.batch.groups().len();
+        self.group_trace.clear();
+        self.group_trace.try_resize(group_count, (None, false, false)).map_err(|_| StoreError::Allocation)?;
+        for item in self.window.samples().get(first_sample..).ok_or(StoreError::Invalid)? {
+            match &item.outcome {
+                Outcome::Stored(at) => {
+                    let (delta, _) = self.window.stored(*at).ok_or(StoreError::Invalid)?;
+                    match delta {
+                        metrics_ring::IngestDelta::Point { kind, series, cursor, .. } => {
+                            if !series.is_overflow() {
+                                self.group_trace.get_mut(item.group).ok_or(StoreError::Invalid)?.0 = Some(series);
+                                if check_full && !taken.is_full && self.is_series_full(series, flushed, room) { taken.is_full = true; }
+                            }
+                            if check_breaks {
+                                // An earlier end in this frame is pinned. After a restart
+                                // only coverage may remember the previous lifetime's end.
+                                if kind == PointKind::Baseline {
+                                    let state = self.window.get().series(series).ok_or(StoreError::Invalid)?;
+                                    if !state.points.get(0).map_or(false, |first| first.cursor < cursor) {
+                                        let (id, slot) = match self.identities.get_slot(series) {
+                                            Some(found) => found,
+                                            None => {
+                                                let group = import.batch.groups().get(item.group).ok_or(StoreError::Invalid)?;
+                                                (import.stream(group, state.kind)?.id, usize::MAX)
+                                            }
+                                        };
+                                        if !self.coverage.get_at(slot, id).map_or(false, |(span, _)| span.last.ended) { continue; }
+                                    }
+                                    self.group_trace.get_mut(item.group).ok_or(StoreError::Invalid)?.1 = true;
+                                } else if kind == PointKind::Reset {
+                                    self.group_trace.get_mut(item.group).ok_or(StoreError::Invalid)?.1 = true;
+                                }
+                            }
+                        }
+                        metrics_ring::IngestDelta::Joined { series, .. } => {
+                            if !series.is_overflow() {
+                                self.group_trace.get_mut(item.group).ok_or(StoreError::Invalid)?.0 = Some(series);
+                                if check_full && !taken.is_full && self.is_series_full(series, flushed, room) { taken.is_full = true; }
+                            }
+                        }
+                        _ => (),
                     }
-                } else if kind != PointKind::Reset { continue; }
-                *reset.get_mut(item.group).ok_or(StoreError::Invalid)? = true;
+                }
+                Outcome::Ended(_) | Outcome::Dropped(_) => {
+                    self.group_trace.get_mut(item.group).ok_or(StoreError::Invalid)?.2 = true;
+                }
             }
         }
         for (index, group) in import.batch.groups().iter().enumerate() {
+            let (key, has_reset, fallback) = self.group_trace.get(index).copied().ok_or(StoreError::Invalid)?;
             if let Some(kind) = StreamKind::from_series_kind(group.kind()) {
-                if kind.is_cumulative() { self.cover_kind(import, group, kind, *reset.get(index).ok_or(StoreError::Invalid)?)?; }
+                if kind.is_cumulative() {
+                    let found = match key {
+                        Some(k) => Some(k),
+                        None if fallback => self.find(import, group, kind),
+                        None => None,
+                    };
+                    if let Some(k) = found {
+                        if key.is_none() && check_full && !taken.is_full && self.is_series_full(k, flushed, room) { taken.is_full = true; }
+                        self.cover_key(k, import, group, kind, has_reset)?;
+                    }
+                } else if check_full && !taken.is_full && key.is_none() && fallback {
+                    if let Some(k) = self.find(import, group, kind) {
+                        if self.is_series_full(k, flushed, room) { taken.is_full = true; }
+                    }
+                }
             } else {
-                for kind in CUMULATIVE { self.cover_kind(import, group, kind, false)?; }
+                for kind in CUMULATIVE {
+                    if let Some(k) = self.find(import, group, kind) { self.cover_key(k, import, group, kind, false)?; }
+                }
             }
         }
         Ok(())
     }
 
-    fn cover_kind(&mut self, import: Import<'_>, group: &SeriesGroup, kind: StreamKind, has_reset: bool) -> Result<(), StoreError> {
-        let Some(key) = self.find(import, group, kind) else { return Ok(()); };
+    fn cover_key(&mut self, key: SeriesKey, import: Import<'_>, group: &SeriesGroup, kind: StreamKind, has_reset: bool) -> Result<(), StoreError> {
         let Some(last) = live_anchor(self.window.get(), key)? else { return Ok(()); };
-        let id = self.identify(Some(key), import, group, kind)?;
-        if self.coverage.get(id).is_some() { return self.coverage.advance(id, last, has_reset); }
-        let first = match self.first_of(key, group)? { Some(first) => first, None => last.copy()? };
-        self.coverage.cover(id, first, last, has_reset)
+        let (id, slot) = self.identify(Some(key), import, group, kind)?;
+        let next = if let Some(at) = self.coverage.slot_of(slot, id) {
+            self.coverage.advance_at(at, id, last, has_reset)?
+        } else {
+            let first = match self.first_of(key, group)? { Some(first) => first, None => last.copy()? };
+            self.coverage.cover_at(slot, id, first, last, has_reset)?
+        };
+        if next != slot { self.identities.set_slot(key, next); }
+        Ok(())
     }
 
     /// Where the count of a stream begins that this very batch began. That is the start of its lifetime if all since then
@@ -570,22 +661,6 @@ impl Engine {
             }));
         }
         Ok(None)
-    }
-
-    /// Notes whether a series or scope may lack room for another batch by now. No series has more points than there were
-    /// samples, so most of the time there is nothing to look up.
-    fn note_full(&self, taken: &mut Taken, import: Import<'_>) -> Result<(), StoreError> {
-        let room = self.config.max_events_per_scope.saturating_sub(MAX_BATCH_ITEMS) as u64;
-        if taken.events > room { taken.is_full = true; }
-        let room = self.config.max_points_per_series.saturating_sub(MAX_BATCH_ITEMS) as u64;
-        if taken.samples <= room || taken.is_full { return Ok(()); }
-        for group in import.batch.groups() {
-            let Some(kind) = StreamKind::from_series_kind(group.kind()) else { continue; };
-            let Some(key) = self.find(import, group, kind) else { continue; };
-            let (Some(first), Some(count)) = (self.window.get().first_after(key, self.window.get().flushed_cursor()), self.window.get().series_point_count(key)) else { continue; };
-            if count.saturating_sub(first) as u64 > room { taken.is_full = true; }
-        }
-        Ok(())
     }
 
     /// Whether to flush before anything else is taken.
@@ -734,6 +809,7 @@ impl Engine {
         self.logged = covered;
         self.dedup = dedup;
         self.coverage = coverage;
+        self.needs_catch_up = true;
         Ok(())
     }
 
@@ -806,6 +882,7 @@ impl Engine {
         fields.finish()?;
         self.advance_clock(taken);
         self.logged = sequence;
+        self.needs_catch_up = true;
         Ok(())
     }
 

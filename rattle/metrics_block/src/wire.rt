@@ -32,6 +32,7 @@ impl<'a> Reader<'a> {
         ensures { result ≡ length self.now }
     { self.bytes.len() }
 
+    #[inline(always)]
     pub(crate) fn raw(&mut self, len: usize) -> Result<&'a [u8], BlockError>
         ensures { (bytes : _) → result ≡ Ok bytes → (specs.raw len).read self.old ≡ Some (bytes.now, self.new) }
         ensures refuses { (error : _) → result ≡ Err error → (specs.raw len).read self.old ≡ None }
@@ -181,7 +182,8 @@ pub(crate) fn put_varint(out: &mut Vec<u8>, value: u64) -> Result<(), BlockError
     core_put_varint(out, value).ok_or(BlockError::Allocation)
 }
 
-pub(crate) fn read_varint(input: &mut Reader<'_>) -> Result<u64, BlockError>
+#[inline(never)]
+fn read_varint_slow(input: &mut Reader<'_>) -> Result<u64, BlockError>
     ensures { Reads specs.varint result input.old input.new }
 {
     let bytes = input.bytes;
@@ -211,11 +213,34 @@ pub(crate) fn read_varint(input: &mut Reader<'_>) -> Result<u64, BlockError>
     refused(BlockError::Overflow)
 }
 
+#[inline(always)]
+pub(crate) fn read_varint(input: &mut Reader<'_>) -> Result<u64, BlockError>
+    ensures { Reads specs.varint result input.old input.new }
+{
+    let bytes = input.bytes;
+    if let Some((b0, rest1)) = bytes.split_first() {
+        let b0 = *b0;
+        if b0 < 0x80 {
+            input.bytes = rest1;
+            return Ok(b0 as u64);
+        }
+        if let Some((b1, rest2)) = rest1.split_first() {
+            let b1 = *b1;
+            if b1 < 0x80 && b1 != 0 {
+                input.bytes = rest2;
+                return Ok(((b0 & 0x7f) as u64) + ((b1 as u64) << 7));
+            }
+        }
+    }
+    read_varint_slow(input)
+}
+
 impl Wire for u8 {
     ghost format = { specs.byte };
 
     fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> { put_byte(out, *self) }
 
+    #[inline(always)]
     fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> { Ok(input.raw(1)?[0]) }
 }
 
@@ -225,6 +250,7 @@ impl Wire for u64 {
 
     fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> { put_varint(out, *self) }
 
+    #[inline(always)]
     fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> { read_varint(input) }
 }
 
@@ -234,6 +260,7 @@ impl Wire for bool {
 
     fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> { (if *self { 1u8 } else { 0u8 }).put(out) }
 
+    #[inline(always)]
     fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
         let byte = u8::get(input)?;
         if byte == 0 { return Ok(false); }
@@ -247,6 +274,7 @@ impl Wire for u32 {
 
     fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> { (*self as u64).put(out) }
 
+    #[inline(always)]
     fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
         let wide = u64::get(input)?;
         if wide > 0xffff_ffff { return refused(BlockError::Limit); }
@@ -282,6 +310,7 @@ impl Wire for i64 {
         core_zigzag(*self).put(out)
     }
 
+    #[inline(always)]
     fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
         let encoded = u64::get(input)?;
         Ok(core_unzigzag(encoded))

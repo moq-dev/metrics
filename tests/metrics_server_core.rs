@@ -1695,13 +1695,21 @@ fn ingest_allocation_refusal_can_only_commit_once_or_halt() {
 
 // io.prometheus.write.v2.Request with one unscoped counter, encoded
 // as a single literal. Exercise both the parser and durable append.
-fn remote_request() -> Vec<u8> {
-    let mut data =
-        b"\x22\x00\x22\x08__name__\x22\x04hits\x2a\x1a\x0a\x02\x01\x02\x12\x10\x09".to_vec();
-    data.extend(7f64.to_le_bytes());
-    data.push(16);
-    data.extend(fuzz::varint(NOW));
-    data.extend([42, 2, 8, 1]);
+fn remote_request(partial: bool) -> Vec<u8> {
+    let mut series = b"\x0a\x02\x01\x02\x12\x10\x09".to_vec();
+    series.extend(7f64.to_le_bytes());
+    series.push(16);
+    series.extend(fuzz::varint(NOW));
+    if partial {
+        // A negative sample with the default timestamp, in the same series.
+        series.extend([18, 9, 9]);
+        series.extend((-1f64).to_le_bytes());
+    }
+    series.extend([42, 2, 8, 1]);
+    let mut data = b"\x22\x00\x22\x08__name__\x22\x04hits\x2a".to_vec();
+    data.push(series.len() as u8);
+    data.extend(series);
+    assert!(data.len() <= 60);
     let mut bytes = format!(
         "POST /api/v1/write HTTP/1.1\r\nhost: x\r\nauthorization: Bearer write\r\n\
          content-encoding: snappy\r\nx-prometheus-remote-write-version: 2.0.0\r\n\
@@ -1717,15 +1725,20 @@ fn remote_request() -> Vec<u8> {
 
 #[test]
 fn remote_allocation_refusal_can_only_commit_once_or_halt() {
-    let bytes = remote_request();
-    let mut clean = server(SETTINGS);
-    let before = alloc::allocations();
-    let accepted = clean.respond(&bytes).unwrap().unwrap();
-    let count = alloc::allocations() - before;
-    assert_eq!(read(&accepted).0, 204, "{:?}", read(&accepted));
-    let duplicate = clean.respond(&bytes).unwrap().unwrap();
-    assert_eq!(accepted, duplicate);
-    sweep_ingest(bytes, count, accepted, duplicate);
+    for (partial, status) in [(false, 204), (true, 400)] {
+        let bytes = remote_request(partial);
+        let mut clean = server(SETTINGS);
+        let before = alloc::allocations();
+        let accepted = clean.respond(&bytes).unwrap().unwrap();
+        let count = alloc::allocations() - before;
+        assert_eq!(read(&accepted).0, status, "{:?}", read(&accepted));
+        if partial {
+            assert!(read(&accepted).1.contains("\"negative_counter\":1"));
+        }
+        let duplicate = clean.respond(&bytes).unwrap().unwrap();
+        assert_eq!(accepted, duplicate);
+        sweep_ingest(bytes, count, accepted, duplicate);
+    }
 }
 
 fn assert_remote_commit(server: &mut Server) {
@@ -1748,7 +1761,7 @@ fn sweep_ingest(bytes: Vec<u8>, count: u64, accepted: Vec<u8>, duplicate: Vec<u8
                 if let Ok(answer) = reply {
                     let answer = answer.unwrap();
                     let (status, body) = read(&answer);
-                    if status == 204 {
+                    if matches!(status, 204 | 400) {
                         // The store may fail to memoize the series digest after
                         // computing it. Success still requires a full durable write.
                         assert_eq!(answer, accepted);
@@ -1773,7 +1786,7 @@ fn sweep_ingest(bytes: Vec<u8>, count: u64, accepted: Vec<u8>, duplicate: Vec<u8
                         read(&retry)
                     );
                     assert_eq!(server.respond(&bytes).unwrap().unwrap(), duplicate);
-                    if read(&accepted).0 == 204 {
+                    if matches!(read(&accepted).0, 204 | 400) {
                         assert_remote_commit(&mut server);
                     }
                 }
@@ -2220,8 +2233,10 @@ fn hostile_input_is_the_same_everywhere() {
     let requests = [
         mixed_native_request(),
         mixed_native_request(),
-        remote_request(),
-        remote_request(),
+        remote_request(false),
+        remote_request(false),
+        remote_request(true),
+        remote_request(true),
         request("GET", "/health", "root", ""),
         request("POST", "/v1/query", "root", &asked),
         request("POST", "/v1/query", "read", &asked),

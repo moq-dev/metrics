@@ -7,6 +7,7 @@ use metrics_query::QueryError;
 use metrics_block::BlockHash;
 use metrics_core::{Grant, PrincipalRole};
 use metrics_ring::CommitSummary;
+use metrics_store::dedup::Receipt;
 use metrics_store::{Envelope, FrameSource, StoreError};
 use metrics_wire::{Batch, Labels, SeriesKind, WireError};
 use metrics_wire::model::MAX_FRAME_BYTES;
@@ -362,7 +363,6 @@ pub fn code_of(status: u16) -> &'static str {
 
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub enum IngestError {
-    Rejected { drops: metrics_prom::DropCounts, exemplars: u64, valid: u64 },
     UnsupportedMediaType,
     Unauthorized,
     EmitterRequired,
@@ -377,8 +377,14 @@ pub enum IngestError {
 #[derive(Drop)]
 pub struct PreparedIngest { pub envelope: Envelope, pub samples: u64, remote: Option<Remote> }
 
-#[derive(Copy, Clone, Drop)]
-struct Remote { histograms: u64, no_value: u64 }
+#[derive(Drop)]
+struct Remote {
+    histograms: u64,
+    histogram_points: Vec<(usize, usize, usize)>,
+    no_value: u64,
+    drops: metrics_prom::DropCounts,
+    exemplars: u64,
+}
 
 fn ingest_has_delta(batch: &Batch) -> bool {
     for group in batch.groups() {
@@ -475,11 +481,12 @@ pub fn prepare_ingest(frame: &[u8], format: Format, emitter: Option<&str>, grant
             let decoded = metrics_prom::decode_prw2(frame, &context).map_err(of_prom)?;
             let mut samples = 0u64;
             for batch in decoded.batches() { samples = samples.saturating_add(batch.sample_count() as u64); }
-            if decoded.drops().total() != decoded.no_value() || decoded.exemplars() != 0 {
-                return Err(IngestError::Rejected { drops: decoded.drops(), exemplars: decoded.exemplars(), valid: samples });
-            }
             let envelope = crate::engine::envelope(id, grant, role, Labels::empty(), decoded.batches()).map_err(ingest_store)?;
-            PreparedIngest { envelope, samples, remote: Some(Remote { histograms: decoded.histograms(), no_value: decoded.no_value() }) }
+            let remote = Remote {
+                histograms: decoded.histograms(), no_value: decoded.no_value(), drops: decoded.drops(),
+                exemplars: decoded.exemplars(), histogram_points: decoded.into_histogram_points().map_err(of_prom)?,
+            };
+            PreparedIngest { envelope, samples, remote: Some(remote) }
         }
     };
     prepared.envelope.set_request(digest, now_ms.saturating_add(metrics_store::REQUEST_WINDOW_MS));
@@ -488,24 +495,6 @@ pub fn prepare_ingest(frame: &[u8], format: Format, emitter: Option<&str>, grant
 
 pub fn ingest_error(format: Format, error: IngestError) -> Result<Response, QueryError> {
     let (status, code) = match error {
-        IngestError::Rejected { drops, exemplars, valid } => {
-            let mut body = own("{\"error\":\"rejected_data\",\"drops\":{\"invalid_value\":")?;
-            push_number(&mut body, drops.invalid_value)?;
-            push(&mut body, ",\"negative_counter\":")?;
-            push_number(&mut body, drops.negative_counter)?;
-            push(&mut body, ",\"timestamp\":")?;
-            push_number(&mut body, drops.timestamp)?;
-            push(&mut body, ",\"labels\":")?;
-            push_number(&mut body, drops.labels)?;
-            push(&mut body, ",\"unsupported\":")?;
-            push_number(&mut body, drops.unsupported)?;
-            push(&mut body, ",\"exemplars\":")?;
-            push_number(&mut body, exemplars)?;
-            push(&mut body, ",\"rolled_back\":")?;
-            push_number(&mut body, valid)?;
-            push(&mut body, "}}")?;
-            return Ok(Response::new(400, body).counts(0, 0, 0));
-        }
         IngestError::Unauthorized => (403, "forbidden"),
         IngestError::UnsupportedMediaType => (415, "unsupported_media_type"),
         IngestError::EmitterRequired => (400, "emitter_id_required"),
@@ -564,7 +553,7 @@ pub fn ingest_duplicate() -> Result<Response, QueryError> {
 
 pub fn ingest_refusal_response(refusal: Refusal) -> Result<Response, QueryError> {
     let (status, code) = match refusal {
-        Refusal::Dropped(_) => (400, "dropped_samples"),
+        Refusal::Dropped(_) => (429, "backpressure"),
         Refusal::Unauthorized => (403, "forbidden"),
         Refusal::Duplicate => (200, "duplicate"),
         Refusal::Stale => (409, "stale"),
@@ -589,47 +578,85 @@ pub fn unsnap(body: &[u8], format: Format) -> Result<Vec<u8>, IngestError> {
 impl PreparedIngest {
     pub fn native(envelope: Envelope, samples: u64) -> PreparedIngest { PreparedIngest { envelope, samples, remote: None } }
 
-    /// Called after the last batch and before the first log byte. No partial storage
-    /// outcome can be mistaken for complete success on a later retry.
-    pub fn check(&self, engine: &mut crate::engine::Engine) -> Result<(), Refusal> {
-        if self.remote.is_none() { return Ok(()); }
-        let summary = engine.store().prepared_summary();
-        if let Some(result) = summary {
-            // Ending an absent series is idempotent, including after eviction.
-            let handled = result.stored.saturating_add(result.folded).saturating_add(result.unmatched_ends);
-            if result.dropped() == result.unmatched_ends && handled as u64 == self.samples { return Ok(()); }
+    /// Byte pressure must abort even if the same request also has permanent drops.
+    /// Keep a receipt for the accepted subset before the host writes the log.
+    pub fn check(&self, engine: &mut crate::engine::Engine) -> Result<u32, Refusal> {
+        let Some(remote) = &self.remote else { return Ok(0); };
+        if let Some(receipt) = engine.store_mut().prepared_receipt(&self.envelope, &remote.histogram_points) {
+            let result = receipt.summary;
+            if result.dropped_bytes != 0 {
+                engine.abort_append();
+                return Err(Refusal::Dropped(result));
+            }
+            let total = result.stored.saturating_add(result.folded).saturating_add(result.dropped());
+            if total as u64 == self.samples && receipt.dropped_histograms as u64 <= remote.histograms {
+                return Ok(receipt.dropped_histograms);
+            }
         }
         engine.abort_append();
-        Err(match summary { Some(result) => Refusal::Dropped(result), None => Refusal::Invalid })
+        Err(Refusal::Halted)
     }
 
-    pub fn respond(&self, result: Result<CommitSummary, Refusal>) -> Result<Response, QueryError> {
-        let Some(remote) = self.remote else {
+    /// Resolve a retry under the same writer lock as admission.
+    pub fn replay(&self, engine: &crate::engine::Engine, result: Result<Receipt, Refusal>) -> Result<Receipt, Refusal> {
+        if self.remote.is_some() && matches!(result, Err(Refusal::Duplicate)) {
+            if let Some(receipt) = engine.store().request_receipt(&self.envelope) { return Ok(receipt); }
+        }
+        result
+    }
+
+    pub fn respond(&self, result: Result<Receipt, Refusal>) -> Result<Response, QueryError> {
+        let Some(remote) = &self.remote else {
             return match result {
-                Ok(summary) => ingest_accepted(summary),
+                Ok(receipt) => ingest_accepted(receipt.summary),
                 Err(Refusal::Duplicate) => ingest_duplicate(),
                 Err(refusal) => ingest_refusal_response(refusal),
             };
         };
-        match result {
-            Ok(_) | Err(Refusal::Duplicate) => {
-                // Prometheus accepts a gauge NaN as an explicit absence of a value.
-                // Count that input even though there is no numeric point to persist.
-                let samples = self.samples.saturating_sub(remote.histograms).saturating_add(remote.no_value);
-                Ok(Response::new(204, String::new()).counts(samples, remote.histograms, remote.no_value))
+        let (summary, samples, histograms, no_value, retry) = match result {
+            Ok(receipt) => {
+                let summary = receipt.summary;
+                // An absent series is already ended. A gauge NaN explicitly has no value.
+                let accepted = summary.stored.saturating_add(summary.folded).saturating_add(summary.unmatched_ends);
+                let histograms = remote.histograms.saturating_sub(receipt.dropped_histograms as u64);
+                let samples = (accepted as u64).saturating_sub(histograms).saturating_add(remote.no_value);
+                (Some(summary), samples, histograms, remote.no_value, false)
             }
-            Err(Refusal::Dropped(summary)) => {
-                let mut body = own("{\"error\":\"rejected_data\",\"drops\":{\"rolled_back\":")?;
-                push_number(&mut body, self.samples.saturating_sub(summary.dropped() as u64))?;
-                push(&mut body, ",")?;
-                store_drops(&mut body, summary)?;
-                push(&mut body, "}}")?;
-                // A permanent series limit or invalid sample cannot be cured by retrying.
-                let busy = summary.dropped_bytes != 0 && summary.dropped() == summary.dropped_bytes.saturating_add(summary.unmatched_ends);
-                Ok(Response::new(if busy { 429 } else { 400 }, body).counts(0, 0, 0))
+            // Recovery knows the digest but not the original breakdown. Claim
+            // zero new writes. A request of only no-ops never needed a record.
+            Err(Refusal::Duplicate) => {
+                let empty = if self.samples == 0 { remote.no_value } else { 0 };
+                (None, empty, 0, empty, false)
             }
-            Err(refusal) => Ok(ingest_refusal_response(refusal)?.counts(0, 0, 0)),
+            Err(Refusal::Dropped(summary)) => (Some(summary), 0, 0, 0, true),
+            Err(refusal) => return Ok(ingest_refusal_response(refusal)?.counts(0, 0, 0)),
+        };
+        let drops = remote.drops;
+        if drops.total() == remote.no_value && remote.exemplars == 0 && summary.map_or(true, |s| s.dropped() == s.unmatched_ends) {
+            return Ok(Response::new(204, String::new()).counts(samples, histograms, no_value));
         }
+        let mut body = own("{\"error\":\"rejected_data\",\"drops\":{\"invalid_value\":")?;
+        push_number(&mut body, drops.invalid_value.saturating_sub(remote.no_value))?;
+        push(&mut body, ",\"negative_counter\":")?;
+        push_number(&mut body, drops.negative_counter)?;
+        push(&mut body, ",\"timestamp\":")?;
+        push_number(&mut body, drops.timestamp)?;
+        push(&mut body, ",\"labels\":")?;
+        push_number(&mut body, drops.labels)?;
+        push(&mut body, ",\"unsupported\":")?;
+        push_number(&mut body, drops.unsupported)?;
+        push(&mut body, ",\"exemplars\":")?;
+        push_number(&mut body, remote.exemplars)?;
+        if let Some(summary) = summary {
+            push(&mut body, ",")?;
+            store_drops(&mut body, summary)?;
+            if retry {
+                push(&mut body, ",\"rolled_back\":")?;
+                push_number(&mut body, self.samples.saturating_sub(summary.dropped() as u64))?;
+            }
+        }
+        push(&mut body, "}}")?;
+        Ok(Response::new(if retry { 429 } else { 400 }, body).counts(samples, histograms, no_value))
     }
 }
 

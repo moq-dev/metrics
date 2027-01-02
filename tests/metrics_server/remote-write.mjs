@@ -46,11 +46,11 @@ function request(...series) {
 		if (!index.has(text)) index.set(text, names.push(text) - 1);
 		return index.get(text);
 	};
-	const records = series.flatMap(({ name, scope, points, kind = 2, exemplars = false, tags = {} }) => {
+	const records = series.flatMap(({ name, scope, points, kind = 2, native = kind === 3, exemplars = false, tags = {} }) => {
 		const labels = [1, symbol(name)];
 		if (scope) labels.push(2, symbol(scope));
 		for (const [key, value] of Object.entries(tags)) labels.push(symbol(key), symbol(value));
-		const data = points.flatMap(([time, value, start]) => kind === 3
+		const data = points.flatMap(([time, value, start]) => native
 			? bytes(3, [...number(1, value), ...number(6, value), ...number(15, time)])
 			: bytes(2, [...fixed(value), ...number(2, time), ...number(3, start ?? 0)]));
 		return bytes(5, [...bytes(1, labels.flatMap(varint)), ...data, ...bytes(5, number(1, kind)), ...exemplars ? bytes(4, []) : []]);
@@ -99,14 +99,14 @@ async function listen(server) {
 	return `127.0.0.1:${server.address().port}`;
 }
 
-// A single OpenMetrics counter, with a start that is observable separately
-// from the scrape time. The receiver forwards the actual remote-write body.
+// The scrape includes a valid counter with an observable start and an invalid
+// gauge. Forward the actual send, including its Snappy block and metadata.
 async function prometheus() {
 	const server = await start("serve", fresh("live"));
 	const created = Math.floor((await health(server)).now_ms / 1000) - 10;
 	const target = createServer((_, res) => {
 		res.setHeader("Content-Type", "application/openmetrics-text;version=1.0.0;charset=utf-8");
-		res.end(`# TYPE demo counter\ndemo_total 42\ndemo_created ${created}\n# EOF\n`);
+		res.end(`# TYPE demo counter\ndemo_total 42\ndemo_created ${created}\n# TYPE invalid gauge\ninvalid +Inf\n# EOF\n`);
 	});
 	const address = await listen(target);
 	const { promise, resolve, reject } = Promise.withResolvers();
@@ -126,8 +126,9 @@ async function prometheus() {
 			assert.ok(data.includes(Buffer.from(number(3, created * 1000))), "counter start");
 			assert.ok(data.includes(Buffer.from(bytes(5, number(1, 1)))), "counter metadata");
 			const reply = await call(server, req.method, req.url, { body: block, headers: req.headers });
-			written(reply, 204, 1);
-			res.writeHead(reply.status, reply.headers).end();
+			written(reply, 400, 1);
+			assert.equal(reply.body.drops.invalid_value, 1);
+			res.writeHead(reply.status, reply.headers).end(reply.text);
 			resolve(data);
 		} catch (error) {
 			res.writeHead(400).end();
@@ -149,7 +150,7 @@ remote_write:
     protobuf_message: io.prometheus.write.v2.Request
     queue_config: {batch_send_deadline: 10ms, max_shards: 1}
     write_relabel_configs:
-      - {source_labels: [__name__], regex: demo_total, action: keep}
+      - {source_labels: [__name__], regex: demo_total|invalid, action: keep}
 `);
 	const child = spawn("prometheus", ["--enable-feature=st-storage,metadata-wal-records", "--web.listen-address=127.0.0.1:0", "--storage.tsdb.path=" + fresh("tsdb"), "--config.file=" + config]);
 	let logs = "";
@@ -166,7 +167,7 @@ remote_write:
 		receiver.close();
 		target.close();
 	}
-	written(await write(server, raw), 204, 1);
+	written(await write(server, raw), 400, 1);
 	const now = (await health(server)).now_ms;
 	const result = await answer(server, "metrics('soak0', 'demo_total') | increase(1m) | sum | every 1s", created * 1000, now + 1001);
 	assert.ok(result.series.flatMap((s) => s.points).some(([, n]) => n === 42), JSON.stringify(result));
@@ -190,7 +191,7 @@ export function remoteWrite() {
 		for (const socket of peers) socket.destroy();
 		await stop(server);
 	});
-	test("Prometheus 3.x sends Snappy, metadata and a start. A zstd replay counts once", prometheus);
+	test("Prometheus 3.x sends a bad gauge beside a counter. A zstd replay counts once", prometheus);
 	test("negotiation, limits, authorization and PRW1 refuse before writing", async () => {
 		const server = await start("serve", fresh("negative"));
 		const data = capture("vmagent");
@@ -247,21 +248,32 @@ export function remoteWrite() {
 		const t = Math.floor((await health(server)).now_ms / 1000) * 1000;
 		const points = [[t - 2000, 3], [t - 1000, 0x7ff0000000000002n]];
 		const reply = await write(server, request({ name: "g", points }, { name: "bad", kind: 1, points: [[t, NaN], [t, Infinity], [t, -Infinity], [t, -1]] }));
-		written(reply, 400, 0);
-		assert.equal(reply.body.drops.rolled_back, 2);
-		assert.equal((await health(server)).refused, 1);
-		assert.equal((await health(server)).samples, 0);
-		written(await write(server, request({ name: "g", points })), 204, 2);
+		written(reply, 400, 2);
+		assert.equal(reply.body.drops.rolled_back, undefined);
+		assert.equal((await health(server)).samples, 2);
 		assert.equal(reply.body.drops.invalid_value, 3);
 		assert.equal(reply.body.drops.negative_counter, 1);
 		const gauge = await answer(server, "metrics('soak0', 'g') | raw | sum | every 1s | stale 30s", t - 2000, t + 1);
 		assert.deepEqual(gauge.series.flatMap((s) => s.points), [[t - 2000, 3]]);
 		const histogram = request({ name: "latency", kind: 3, points: [[t, 2]], exemplars: true });
 		for (const reply of [await write(server, histogram), await write(server, histogram)]) {
-			written(reply, 400, 0);
+			written(reply, 400, 0, 1);
 			assert.equal(reply.body.drops.exemplars, 1);
 		}
-		written(await write(server, request({ name: "latency", kind: 3, points: [[t, 2]] })), 204, 0, 1);
+		const mixed = request(
+			{ name: "latency", kind: 3, points: [[t + 1, 3], [t + 3600000, 5]] },
+			{ name: "latency", kind: 3, native: false, points: [[t + 3600000, 0x7ff0000000000002n]] },
+			{ name: "ok", points: [[t, 11]] },
+		);
+		for (const reply of [await write(server, mixed), await write(server, mixed)]) {
+			written(reply, 400, 1, 1);
+			assert.equal(reply.body.drops.future, 2);
+		}
+		const past = { name: "archived", kind: 3, points: [[t - 3600000, 4]] };
+		written(await write(server, request(past)), 204, 0, 1);
+		const overlap = await write(server, request(past, { name: "recent", points: [[t, 9]] }));
+		written(overlap, 400, 1);
+		assert.equal(overlap.body.drops.late, 1);
 		const future = await write(server, request({ name: "future", points: [[t + 3600000, 4]] }));
 		written(future, 400, 0);
 		assert.equal(future.body.drops.future, 1);
@@ -270,19 +282,57 @@ export function remoteWrite() {
 		assert.equal(bad.body.drops.negative_counter, 1);
 		await stop(server);
 	});
-	test("mixed history and live data roll back together, then survive a lost reply and restart", async () => {
-		const dir = fresh("atomic");
+	test("a standing series limit commits valid siblings and preserves the loss mark", async () => {
+		const dir = fresh("series");
 		let server = await start("serve", dir, "--max-series-per-scope", "1");
+		const t = Math.floor((await health(server)).now_ms / 1000) * 1000;
+		written(await write(server, request({ name: "known", points: [[t - 1000, 1]] })), 204, 1);
+		const raw = request(
+			{ name: "excess", kind: 3, points: [[t, 2]] },
+			{ name: "known", points: [[t, 42]] },
+			{ name: "other", points: [[t, 3]] },
+		);
+		for (const reply of [await write(server, raw), await write(server, raw)]) {
+			written(reply, 400, 1);
+			assert.equal(reply.body.drops.cardinality, 2);
+		}
+		const check = async () => {
+			const gauge = await answer(server, "metrics('soak0', 'known') | raw | sum | every 1s", t, t + 1);
+			assert.deepEqual(gauge.series.flatMap((s) => s.points), [[t, 42]]);
+			assert.ok(gauge.quality.flags.includes("cardinality_shed"), JSON.stringify(gauge));
+		};
+		await check();
+		await stop(server);
+		server = await start("serve", dir);
+		written(await write(server, raw), 204, 0);
+		await check();
+		await stop(server);
+	});
+	test("byte pressure beats permanent drops and rolls back history before a lost reply and restart", async () => {
+		const dir = fresh("atomic");
+		// Size from the empty tables on this ABI. Only the last live series
+		// need room in the ring, after more than a batch of history.
+		const probe = await start("serve", fresh("size"));
+		const budget = (await health(probe)).ring_bytes + 4096;
+		await stop(probe);
+		let server = await start("serve", dir, "--ring-bytes", String(budget));
 		const t = Math.floor((await health(server)).now_ms / 1000) * 1000 - 1000;
 		const raw = request(
 			{ name: "old", kind: 1, points: [[t - 3601000, 100], [t - 3600000, 107]] },
-			{ name: "level", points: Array.from({ length: 1050 }, (_, i) => [t - 1050 + i, i]) },
+			{ name: "level", points: Array.from({ length: 1050 }, (_, i) => [t - 3601050 + i, i]) },
 			{ name: "last", kind: 1, points: [[t - 1000, 101], [t, 106]] },
+			{ name: "bad", kind: 1, points: [[t, -1]] },
+			{ name: "ahead", points: [[t + 3600000, 4]] },
+			...Array.from({ length: 100 }, (_, i) => ({ name: "pressure_" + i, points: [[t, i]] })),
 		);
 		const refused = await write(server, raw);
-		written(refused, 400, 0);
-		assert.ok(refused.body.drops.cardinality > 0);
-		assert.equal((await health(server)).samples, 0);
+		written(refused, 429, 0);
+		assert.equal(refused.body.drops.negative_counter, 1);
+		assert.equal(refused.body.drops.future, 1);
+		assert.ok(refused.body.drops.bytes > 0);
+		assert.equal(refused.body.drops.rolled_back + refused.body.drops.bytes, 1154);
+		const empty = await health(server);
+		for (const field of ["samples", "series", "unflushed_records", "bytes_dropped", "future_dropped"]) assert.equal(empty[field], 0, field);
 		const increases = async (name, when) => (await answer(server, `metrics('soak0', '${name}') | increase(5s) | sum | every 1s`, when, when + 1)).series.flatMap((s) => s.points);
 		assert.deepEqual(await increases("old", t - 3600000), []);
 		await stop(server);
@@ -295,11 +345,18 @@ export function remoteWrite() {
 		lost.write(body);
 		await once(lost, "readable");
 		lost.destroy();
-		assert.deepEqual(await increases("last", t), [[t, 5]]);
+		// A query seals staged history. Keep the log unsealed through the crash.
+		const replay = await write(server, raw);
+		written(replay, 400, 1154);
+		assert.equal(replay.body.drops.negative_counter, 1);
+		assert.equal(replay.body.drops.future, 1);
+		assert.equal((await health(server)).unflushed_records, 1);
 		server.child.kill("SIGKILL");
 		await server.ended;
 		server = await start("serve", dir);
-		written(await write(server, raw), 204, 1054);
+		const recovered = await write(server, raw);
+		written(recovered, 400, 0);
+		assert.equal(recovered.body.drops.negative_counter, 1);
 		assert.deepEqual(await increases("old", t - 3600000), [[t - 3600000, 7]]);
 		assert.deepEqual(await increases("last", t), [[t, 5]]);
 		await stop(server);

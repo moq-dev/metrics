@@ -1,6 +1,7 @@
 //! Bounded durable deduplication.
 
 use metrics_live::order::Order;
+use metrics_ring::CommitSummary;
 use crate::codec::{Fields, frame, put_len, put_u128, put_u64, put_u8, unframe_whole};
 use crate::error::StoreError;
 
@@ -93,12 +94,17 @@ impl<V: Copy + Drop> Timed<V> {
     }
 }
 
+/// A live receipt accompanies the digest until expiry. Checkpoints and log
+/// recovery retain the identity alone, never a guessed written count.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct Receipt { pub summary: CommitSummary, pub dropped_histograms: u32 }
+
 #[derive(Drop)]
 pub struct DedupCheckpoint {
     emitters: Timed<EmitterWatermark>,
     /// Emitters that weren't seen for longer than the others. A retry of theirs is still told apart.
     evicted: Timed<EmitterWatermark>,
-    requests: Timed<()>,
+    requests: Timed<Option<Receipt>>,
     forgotten_watermark_ms: u64,
     max_emitters: usize,
     max_requests: usize,
@@ -218,11 +224,15 @@ impl DedupCheckpoint {
 
     /// Refuse a full table. Forgetting even one unexpired request would let it count twice.
     pub fn remember_request(&mut self, digest: u128, expires_ms: u64) -> Result<(), StoreError> {
-        if let Some((age, _)) = self.requests.get(digest) {
-            return self.requests.update(digest, age.ms.max(expires_ms), ());
+        self.record(digest, expires_ms, None)
+    }
+
+    fn record(&mut self, digest: u128, expires_ms: u64, receipt: Option<Receipt>) -> Result<(), StoreError> {
+        if let Some((age, saved)) = self.requests.get(digest) {
+            return self.requests.update(digest, age.ms.max(expires_ms), receipt.or(saved));
         }
         if self.requests.len() >= self.max_requests { return Err(StoreError::Backpressure); }
-        self.requests.insert(digest, expires_ms, ())
+        self.requests.insert(digest, expires_ms, receipt)
     }
 
     pub fn request_known(&self, digest: u128, now_ms: u64) -> bool {
@@ -284,7 +294,7 @@ impl DedupCheckpoint {
         for _ in 0..requests {
             let digest = fields.u128()?;
             if checkpoint.requests.get(digest).is_some() { return Err(StoreError::Corrupt); }
-            checkpoint.requests.insert(digest, fields.u64()?, ())?;
+            checkpoint.requests.insert(digest, fields.u64()?, None)?;
         }
         Ok(checkpoint)
     }
@@ -437,6 +447,14 @@ impl Ledger {
         self.native.request_known(digest, now) || self.tenants.iter().any(|item| item.1.request_known(digest, now))
     }
 
+    pub(crate) fn receipt(&self, digest: u128) -> Option<Receipt> {
+        if let Some((_, receipt)) = self.native.requests.get(digest) { return receipt; }
+        for (_, table) in &self.tenants {
+            if let Some((_, receipt)) = table.requests.get(digest) { return receipt; }
+        }
+        None
+    }
+
     pub(crate) fn emitter(&self, id: u64) -> Option<EmitterWatermark> {
         if let Some(value) = self.native.emitter(id) { return Some(value); }
         for (_, table) in &self.tenants {
@@ -459,7 +477,7 @@ impl Ledger {
 
     /// Called only after durable append (failure halts the writer) or on a
     /// private recovery image. The frame and watermark publish together.
-    pub(crate) fn install(&mut self, name: Option<&str>, emitter: EmitterWatermark, request: Option<(u128, u64)>) -> Result<usize, StoreError> {
+    pub(crate) fn install(&mut self, name: Option<&str>, emitter: EmitterWatermark, request: Option<(u128, u64)>, receipt: Option<Receipt>) -> Result<usize, StoreError> {
         let now = emitter.seen_ms;
         let key = emitter.emitter_id as u128;
         let target = if let Some(text) = name {
@@ -478,7 +496,7 @@ impl Ledger {
         table.install(emitter)?;
         if let Some((digest, expires)) = request {
             table.tick(now);
-            table.remember_request(digest, expires)?;
+            table.record(digest, expires, receipt)?;
         }
         Ok(table.emitter_count())
     }

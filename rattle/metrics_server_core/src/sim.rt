@@ -44,13 +44,13 @@ impl Server {
         self.take(&crate::http::PreparedIngest::native(envelope, samples)).map(|_| ())
     }
 
-    fn take(&mut self, prepared: &crate::http::PreparedIngest) -> Result<metrics_ring::CommitSummary, Refusal> {
+    fn take(&mut self, prepared: &crate::http::PreparedIngest) -> Result<metrics_store::dedup::Receipt, Refusal> {
         let envelope = &prepared.envelope;
         let record = if let Some(record) = self.engine.prepare_or_flush(envelope)? { record } else {
             self.flush()?;
             self.engine.prepare(envelope)?
         };
-        prepared.check(&mut self.engine)?;
+        let dropped_histograms = prepared.check(&mut self.engine)?;
         if self.engine.store().has_log() {
             // The simulated write always succeeds, but reserving its segment may fail.
             if let Err(error) = self.journal.append(self.engine.store()) {
@@ -62,7 +62,8 @@ impl Server {
                 return Err(refusal(error));
             }
         }
-        self.engine.commit_append(prepared.samples)
+        let summary = self.engine.commit_append(prepared.samples)?;
+        Ok(metrics_store::dedup::Receipt { summary, dropped_histograms })
     }
 
     /// Takes what the server says of itself.
@@ -143,14 +144,10 @@ impl Server {
                 };
                 let prepared = match crate::http::prepare_ingest(decoded.as_deref().unwrap_or(request.body), format, request.emitter, grant, role, id, engine.now_ms()) {
                     Ok(prepared) => prepared,
-                    Err(error) => {
-                        if matches!(error, crate::http::IngestError::Rejected { .. }) {
-                            engine.totals.refused = engine.totals.refused.saturating_add(1);
-                        }
-                        return crate::http::ingest_error(format, error);
-                    }
+                    Err(error) => return crate::http::ingest_error(format, error),
                 };
-                prepared.respond(self.take(&prepared))
+                let result = self.take(&prepared);
+                prepared.respond(prepared.replay(&self.engine, result))
             },
         }
     }

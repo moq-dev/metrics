@@ -9,6 +9,8 @@ use metrics_core::{Scope, TimeRange};
 use metrics_query::{AuthorizedPlan, QueryError};
 use metrics_ring::{BackpressureReason, CollectorTime, CommitSummary, HashSeed, HotRing, IngestOutcome, Limits, LimitsConfig, PointKind, RingError, RingInitError, SealToken, SeriesKey, StreamKind};
 use metrics_ring::table::Window;
+use metrics_ring::write::{Dropped, Outcome};
+use crate::dedup::Receipt;
 use metrics_ring::identity::Stamped;
 use metrics_wire::SamplePointValue;
 use metrics_wire::model::{Label, SeriesGroup};
@@ -149,6 +151,8 @@ struct Append {
     owner: Option<String>,
     retirements: usize,
     summary: CommitSummary,
+    dropped_histograms: u32,
+    receipt: Option<Receipt>,
     /// Exclusive ends in Window::samples and Window::events. None for a repeated frame.
     ends: Vec<Option<(usize, usize)>>,
 }
@@ -350,8 +354,37 @@ impl Engine {
             &append.staged, emitter, emitters, append.retirements, &append.ends)
     }
 
-    /// Inspect the provisional result while it is still possible to abort before writing the log.
-    pub fn prepared_summary(&self) -> Option<CommitSummary> { Some(self.append.as_ref()?.summary) }
+    /// Resolve the original histogram positions against the very same trace
+    /// encoded in the log. History was already resolved by staging, so skip
+    /// the corresponding late entries in the live trace.
+    pub fn prepared_receipt(&mut self, envelope: &Envelope, points: &[(usize, usize, usize)]) -> Option<Receipt> {
+        let append = self.append.as_mut()?;
+        let summary = append.summary;
+        let mut dropped_histograms = append.dropped_histograms;
+        if !points.is_empty() && summary.dropped() > summary.unmatched_ends {
+            let mut from = 0;
+            for (index, (batch, end)) in envelope.batches.iter().zip(&append.ends).enumerate() {
+                let Some((to, _)) = end else { continue; };
+                for item in self.window.samples().get(from..*to)? {
+                    let Outcome::Dropped(reason) = &item.outcome else { continue; };
+                    if matches!(reason, Dropped::UnmatchedEnd) { continue; }
+                    if points.binary_search_by(|key| key.cmp(&(index, item.group, item.point))).is_err() { continue; }
+                    let point = batch.groups().get(item.group)?.points().get(item.point)?;
+                    if !crate::history::is_history(point.timestamp_ms(), append.now_ms, self.window_ms) {
+                        dropped_histograms = dropped_histograms.saturating_add(1);
+                    }
+                }
+                from = *to;
+            }
+        }
+        let receipt = Receipt { summary, dropped_histograms };
+        append.receipt = Some(receipt);
+        Some(receipt)
+    }
+
+    pub fn request_receipt(&self, envelope: &Envelope) -> Option<Receipt> {
+        self.dedup.receipt(envelope.request?.0)
+    }
 
     pub fn abort_append(&mut self) {
         self.now_ms = self.window.abort().unix_ms();
@@ -399,7 +432,7 @@ impl Engine {
         self.staged.append(append.staged)?;
         if let Some(emitter) = append.emitter {
             if let Some(name) = append.owner.as_deref() { self.dedup.retire(name, append.now_ms, append.retirements)?; }
-            self.dedup.install(append.owner.as_deref(), emitter, append.request)?;
+            self.dedup.install(append.owner.as_deref(), emitter, append.request, append.receipt)?;
         }
         if self.coverage.forgotten_ms() > self.dedup.native.forgotten_watermark_ms() { self.settle(); }
         Ok(())
@@ -415,6 +448,7 @@ impl Engine {
         let mut refused = Refused::new();
         let mut ends = Vec::new();
         let mut summary = blank_summary();
+        let mut dropped_histograms = 0u32;
         let id = envelope.source.emitter_id();
         // Admission saw this snapshot. A fresh run can displace a previous run before its retry.
         let before = self.dedup.emitter(id);
@@ -429,7 +463,7 @@ impl Engine {
             let import = Import { source: &envelope.source, batch, now_ms, window_ms: self.window_ms };
             let mixed = import.has_any_history();
             if mixed {
-                stage(self.window.get(), &mut self.coverage, &self.staged, &mut staged, import, &mut summary)?;
+                stage(self.window.get(), &mut self.coverage, &self.staged, &mut staged, import, &mut summary, &mut dropped_histograms)?;
                 staged.charge(bytes.len());
             }
             self.catch_up(import)?;
@@ -468,7 +502,7 @@ impl Engine {
         }
         let owner = match envelope.owner() { Some(name) => Some(crate::codec::copy_text(name)?), None => None };
         let retirements = owner.as_deref().map_or(0, |name| self.dedup.retirements(name, self.config.owner_tables()));
-        Ok(Append { owner, retirements, before: status, now_ms, taken, staged, refused, emitter, request: envelope.request, summary, ends })
+        Ok(Append { owner, retirements, before: status, now_ms, taken, staged, refused, emitter, request: envelope.request, summary, dropped_histograms, receipt: None, ends })
     }
 
     fn find(&self, import: Import<'_>, group: &SeriesGroup, kind: StreamKind) -> Option<SeriesKey> {

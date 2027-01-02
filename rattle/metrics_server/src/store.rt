@@ -8,7 +8,6 @@ use std::sync::{Condvar, Leveled, Mutex};
 
 use metrics_server_core::auth::ReadAuthority;
 use metrics_core::{Grant, SeededState, TimeRange};
-use metrics_ring::CommitSummary;
 use metrics_query::parse::parse_authorized;
 use metrics_server_core::health;
 use metrics_server_core::http::PreparedIngest;
@@ -156,9 +155,10 @@ impl Store {
     /// without a log.
     #[partial]
     #[unconfined]
-    pub fn push(&self, prepared: &PreparedIngest) -> Result<CommitSummary, Refusal> {
+    pub fn push(&self, prepared: &PreparedIngest) -> Result<metrics_store::dedup::Receipt, Refusal> {
         let mut held = self.take();
         let result = held.push(self, prepared);
+        let result = prepared.replay(&held.engine, result);
         if result.is_err() { held.engine.totals.refused = held.engine.totals.refused.saturating_add(1); }
         self.give(held);
         result
@@ -500,7 +500,7 @@ impl Held {
 
     #[partial]
     #[unconfined]
-    fn push(&mut self, store_of: &Store, prepared: &PreparedIngest) -> Result<CommitSummary, Refusal> {
+    fn push(&mut self, store_of: &Store, prepared: &PreparedIngest) -> Result<metrics_store::dedup::Receipt, Refusal> {
         if self.engine.is_open() && !self.is_steady() { return Err(Refusal::ClockJump); }
         // A record that nobody knows the end of has to be gone before the log goes on.
         if let Err(fault) = self.mend() { self.error = Some(fault); return Err(Refusal::Backpressure); }
@@ -512,7 +512,7 @@ impl Held {
             }
             self.engine.prepare(envelope)?
         };
-        prepared.check(&mut self.engine)?;
+        let dropped_histograms = prepared.check(&mut self.engine)?;
         if self.engine.store().has_log() {
             if let Err(fault) = self.write(record.as_slice()) {
                 self.engine.abort_append();
@@ -521,7 +521,8 @@ impl Held {
                 return Err(Refusal::Backpressure);
             }
         }
-        self.engine.commit_append(prepared.samples)
+        let summary = self.engine.commit_append(prepared.samples)?;
+        Ok(metrics_store::dedup::Receipt { summary, dropped_histograms })
     }
 
     #[partial]

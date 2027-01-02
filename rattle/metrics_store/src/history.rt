@@ -118,7 +118,7 @@ struct Work<'a> {
 }
 
 /// Stages all history of a batch, and moves on what is counted.
-pub(crate) fn stage(ring: &HotRing, coverage: &mut Coverage, previous: &Staged, staged: &mut Staged, import: Import<'_>, summary: &mut CommitSummary) -> Result<(), StoreError> {
+pub(crate) fn stage(ring: &HotRing, coverage: &mut Coverage, previous: &Staged, staged: &mut Staged, import: Import<'_>, summary: &mut CommitSummary, dropped_histograms: &mut u32) -> Result<(), StoreError> {
     let mut snapshots = 0u32;
     let batch = import_digest(import.source.emitter_id(), import.batch.run_id(), import.batch.batch_id())?;
     let mut works: Table<Work<'_>> = Table::new();
@@ -142,6 +142,7 @@ pub(crate) fn stage(ring: &HotRing, coverage: &mut Coverage, previous: &Staged, 
                 staged.end(&stream, batch, point.timestamp_ms())?;
             } else if kind.is_cumulative() {
                 snapshots = snapshots.saturating_add(1);
+                if kind == StreamKind::CumulativeHistogram { *dropped_histograms = dropped_histograms.saturating_add(1); }
                 gather(coverage, staged, &stream, batch, counted, point, &mut incoming)?;
                 continue;
             } else if !stage_sample(staged, &stream, batch, point, group.kind())? {
@@ -151,7 +152,7 @@ pub(crate) fn stage(ring: &HotRing, coverage: &mut Coverage, previous: &Staged, 
             summary.stored = summary.stored.saturating_add(1);
         }
     }
-    let added = stage_increases(coverage, staged, batch, &works, incoming)?;
+    let added = stage_increases(coverage, staged, batch, &works, incoming, dropped_histograms)?;
     summary.stored = summary.stored.saturating_add(added);
     // A covered, conflicting or forgotten snapshot made no new contribution.
     summary.dropped_late = summary.dropped_late.saturating_add(snapshots.checked_sub(added).ok_or(StoreError::Invalid)?);
@@ -208,7 +209,7 @@ fn anchored(series: BlockHash, anchor: &Anchor) -> Result<Snapshot, StoreError> 
     Ok(Snapshot { series, ts_ms: anchor.ts_ms, start_ms: anchor.start_ms, value: anchor.value.copy()?, is_opening: false })
 }
 
-fn stage_increases(coverage: &mut Coverage, staged: &mut Staged, batch: BlockHash, works: &Table<Work<'_>>, incoming: Vec<Snapshot>) -> Result<u32, StoreError> {
+fn stage_increases(coverage: &mut Coverage, staged: &mut Staged, batch: BlockHash, works: &Table<Work<'_>>, incoming: Vec<Snapshot>, dropped_histograms: &mut u32) -> Result<u32, StoreError> {
     if incoming.is_empty() { return Ok(0); }
     let mut added = 0u32;
     let mut table = SnapshotTable::new();
@@ -222,7 +223,11 @@ fn stage_increases(coverage: &mut Coverage, staged: &mut Staged, batch: BlockHas
     for (id, series) in all {
         let Some(work) = works.get(id) else { return Err(StoreError::Invalid); };
         if let Some(ts_ms) = series.conflict_ms { staged.mark(work.stream.scope.as_str(), batch, ts_ms, DataQuality::LATE_OR_LAGGED)?; }
-        added = added.saturating_add(stage_series(coverage, staged, batch, work, series)?);
+        let count = stage_series(coverage, staged, batch, work, series)?;
+        if work.stream.kind == StreamKind::CumulativeHistogram {
+            *dropped_histograms = dropped_histograms.checked_sub(count).ok_or(StoreError::Invalid)?;
+        }
+        added = added.saturating_add(count);
     }
     Ok(added)
 }

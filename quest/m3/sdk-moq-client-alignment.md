@@ -32,7 +32,6 @@ Decided 2027-01-02 (`Maintainer:`, `/quest-plan` MoQ alignment):
 
 ## Required
 
-- [Align query broadcast/track namespace to .metrics and decouple path limits](/quest/m3/moq-query-namespace.md) - supplies `.metrics/<scope>` Broadcast + `q/`/`view/`/`catalog` Track naming from `metrics_sdk`
 - [Refactor metrics_serve to multi-frame keyframe+delta Groups and split SUBSCRIBE/FETCH](/quest/m3/moq-serve-multiframe-and-fetch.md) - supplies multi-frame keyframe+delta Group fixtures and `catalog` track format
 
 ## Related

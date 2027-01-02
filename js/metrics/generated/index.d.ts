@@ -17,8 +17,8 @@ export type NumericArray = Int8Array | Uint8Array | Int16Array | Uint16Array | I
 export type Field = Owned | null | boolean | number | bigint | NumericArray;
 export interface Option_u64 extends Owned { readonly __brand: unique symbol }
 export interface Result_Option_u64_metrics_sdk_api_SdkError extends Owned { readonly __brand: unique symbol }
-export interface Result_String_metrics_sdk_api_SdkError extends Owned { readonly __brand: unique symbol }
 export interface Result_Vec_u8_metrics_sdk_api_SdkError extends Owned { readonly __brand: unique symbol }
+export interface Result_metrics_query_canonical_QueryTrack_metrics_sdk_api_SdkError extends Owned { readonly __brand: unique symbol }
 export interface Result_metrics_sdk_api_BatchHistogram_metrics_sdk_api_SdkError extends Owned { readonly __brand: unique symbol }
 export interface Result_metrics_sdk_api_DecodedFrame_metrics_sdk_api_SdkError extends Owned { readonly __brand: unique symbol }
 export interface Result_metrics_sdk_api_TimedGroup_metrics_sdk_api_SdkError extends Owned { readonly __brand: unique symbol }
@@ -30,6 +30,7 @@ export interface Vec_metrics_sdk_api_BatchLabel extends Owned { readonly __brand
 export interface Vec_metrics_sdk_api_BatchSample extends Owned { readonly __brand: unique symbol }
 export interface Vec_metrics_sketch_exp_BucketRun extends Owned { readonly __brand: unique symbol }
 export interface Vec_u8 extends Owned { readonly __brand: unique symbol }
+export interface metrics_query_canonical_QueryTrack extends Owned { readonly __brand: unique symbol }
 export interface metrics_sdk_api_BatchEvent extends Owned { readonly __brand: unique symbol }
 export interface metrics_sdk_api_BatchHistogram extends Owned { readonly __brand: unique symbol }
 export interface metrics_sdk_api_BatchLabel extends Owned { readonly __brand: unique symbol }
@@ -51,6 +52,12 @@ export interface Api {
   copyOut(value: Owned): Field[] | NumericArray;
   copyBytes(value: Owned): Uint8Array;
   copyInto(value: Owned, bytes: Uint8Array): void;
+  readonly metrics_query: {
+    readonly QueryTrack: {
+      "make"(fields: { readonly "broadcast": String; readonly "track": String; }): metrics_query_canonical_QueryTrack;
+      "split"(value: metrics_query_canonical_QueryTrack): { readonly tag: ""; readonly fields: { readonly "broadcast": String; readonly "track": String; } };
+    };
+  };
   readonly metrics_sdk: {
     readonly BatchEvent: {
       "make"(fields: { readonly "seq": bigint; readonly "timestamp_ms": bigint; readonly "labels": Vec_metrics_sdk_api_BatchLabel; readonly "fields": Vec_metrics_sdk_api_BatchLabel; }): metrics_sdk_api_BatchEvent;
@@ -98,14 +105,14 @@ export interface Api {
       "make"(fields: { readonly "group_start_ms": bigint; readonly "sequence": bigint; readonly "quality": number; readonly "is_keyframe": boolean; readonly "kind": number; }): metrics_sdk_api_TimedGroup;
       "split"(value: metrics_sdk_api_TimedGroup): { readonly tag: ""; readonly fields: { readonly "group_start_ms": U64; readonly "sequence": U64; readonly "quality": U53; readonly "is_keyframe": boolean; readonly "kind": U53; } };
     };
-    "authorized_track"(arg0: Region, arg1: Region): Result_String_metrics_sdk_api_SdkError;
+    "authorized_track"(arg0: Region, arg1: Region): Result_metrics_query_canonical_QueryTrack_metrics_sdk_api_SdkError;
     "decode_frame"(arg0: Region): Result_metrics_sdk_api_DecodedFrame_metrics_sdk_api_SdkError;
     "delta_bits"(arg0: bigint, arg1: bigint): Result_u64_metrics_sdk_api_SdkError;
     "encode_batch"(arg0: bigint, arg1: bigint, arg2: Region, arg3: Region, arg4: Vec_metrics_sdk_api_BatchLabel, arg5: Vec_metrics_sdk_api_BatchSample, arg6: Vec_metrics_sdk_api_BatchEvent): Result_Vec_u8_metrics_sdk_api_SdkError;
     "histogram_quantile_bits"(arg0: Region, arg1: number, arg2: number, arg3: bigint): Result_Option_u64_metrics_sdk_api_SdkError;
-    "preset_track"(arg0: Region, arg1: Region): Result_String_metrics_sdk_api_SdkError;
+    "preset_track"(arg0: Region, arg1: Region): Result_metrics_query_canonical_QueryTrack_metrics_sdk_api_SdkError;
     "query_plan"(arg0: Region): Result_Vec_u8_metrics_sdk_api_SdkError;
-    "query_track"(arg0: Region): Result_String_metrics_sdk_api_SdkError;
+    "query_track"(arg0: Region): Result_metrics_query_canonical_QueryTrack_metrics_sdk_api_SdkError;
     "sketch_histogram"(arg0: Region, arg1: number, arg2: number): Result_metrics_sdk_api_BatchHistogram_metrics_sdk_api_SdkError;
     "timed_group_header"(arg0: Region): Result_metrics_sdk_api_TimedGroup_metrics_sdk_api_SdkError;
     "validate_metric_name"(arg0: Region): Result_unit_metrics_sdk_api_SdkError;
@@ -143,15 +150,15 @@ export interface Api {
       "make"(tag: "Err", fields: { readonly "_0": metrics_sdk_api_SdkError; }): Result_Option_u64_metrics_sdk_api_SdkError;
       "split"(value: Result_Option_u64_metrics_sdk_api_SdkError): { readonly tag: "Ok"; readonly fields: { readonly "_0": Option_u64; } } | { readonly tag: "Err"; readonly fields: { readonly "_0": metrics_sdk_api_SdkError; } };
     };
-    readonly Result_String_metrics_sdk_api_SdkError: {
-      "make"(tag: "Ok", fields: { readonly "_0": String; }): Result_String_metrics_sdk_api_SdkError;
-      "make"(tag: "Err", fields: { readonly "_0": metrics_sdk_api_SdkError; }): Result_String_metrics_sdk_api_SdkError;
-      "split"(value: Result_String_metrics_sdk_api_SdkError): { readonly tag: "Ok"; readonly fields: { readonly "_0": String; } } | { readonly tag: "Err"; readonly fields: { readonly "_0": metrics_sdk_api_SdkError; } };
-    };
     readonly Result_Vec_u8_metrics_sdk_api_SdkError: {
       "make"(tag: "Ok", fields: { readonly "_0": Vec_u8; }): Result_Vec_u8_metrics_sdk_api_SdkError;
       "make"(tag: "Err", fields: { readonly "_0": metrics_sdk_api_SdkError; }): Result_Vec_u8_metrics_sdk_api_SdkError;
       "split"(value: Result_Vec_u8_metrics_sdk_api_SdkError): { readonly tag: "Ok"; readonly fields: { readonly "_0": Vec_u8; } } | { readonly tag: "Err"; readonly fields: { readonly "_0": metrics_sdk_api_SdkError; } };
+    };
+    readonly Result_metrics_query_canonical_QueryTrack_metrics_sdk_api_SdkError: {
+      "make"(tag: "Ok", fields: { readonly "_0": metrics_query_canonical_QueryTrack; }): Result_metrics_query_canonical_QueryTrack_metrics_sdk_api_SdkError;
+      "make"(tag: "Err", fields: { readonly "_0": metrics_sdk_api_SdkError; }): Result_metrics_query_canonical_QueryTrack_metrics_sdk_api_SdkError;
+      "split"(value: Result_metrics_query_canonical_QueryTrack_metrics_sdk_api_SdkError): { readonly tag: "Ok"; readonly fields: { readonly "_0": metrics_query_canonical_QueryTrack; } } | { readonly tag: "Err"; readonly fields: { readonly "_0": metrics_sdk_api_SdkError; } };
     };
     readonly Result_metrics_sdk_api_BatchHistogram_metrics_sdk_api_SdkError: {
       "make"(tag: "Ok", fields: { readonly "_0": metrics_sdk_api_BatchHistogram; }): Result_metrics_sdk_api_BatchHistogram_metrics_sdk_api_SdkError;

@@ -47,6 +47,24 @@ function conversation(bytes) {
 	}).join("\n");
 }
 
+api.arena(() => {
+	const server = inner(own.Server.new(text(SETTINGS), text(AUTH), NOW, 0n));
+	for (const [scope, fits] of [["x".repeat(4087), true], ["x".repeat(4088), false], ["x".repeat(4096), false], [Array(31).fill("a").join("/"), true], [Array(32).fill("a").join("/"), false], ["a\\/.metrics/b", true]]) {
+		const body = JSON.stringify({ query: "metrics('" + scope + "','hits')|sum", start_ms: Number(NOW), end_ms: Number(NOW) + 1000 });
+		const request = "POST /v1/query HTTP/1.1\r\nhost: x\r\nauthorization: Bearer root\r\ncontent-length: " + body.length + "\r\n\r\n" + body;
+		const response = inner(inner(own.Server.respond(server, text(request))));
+		const [head, json] = decoder.decode(types.Vec_u8.split(response)).split("\r\n\r\n");
+		assert.match(head, /^HTTP\/1.1 200 /);
+		const answer = JSON.parse(json);
+		assert.equal(Object.hasOwn(answer, "broadcast"), fits);
+		assert.equal(Object.hasOwn(answer, "track"), fits);
+		if (fits) {
+			assert.equal(answer.broadcast, ".metrics/" + scope);
+			assert.match(answer.track, /^q\/[\w-]+$/);
+		}
+	}
+});
+
 replay(api, "metrics_server_core", {
 	conversation,
 	admission(bytes) {

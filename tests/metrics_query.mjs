@@ -24,6 +24,10 @@ function query(api) {
 		assert.equal(tag, "Ok");
 		return fields._0;
 	};
+	const pair = (value) => {
+		const { broadcast, track } = own.QueryTrack.split(result("metrics_query_canonical_QueryTrack", value)).fields;
+		return { broadcast: types.String.split(broadcast), track: types.String.split(track) };
+	};
 	const parse = (text) => result("metrics_query_ast_Plan", own.parse(lend(text)));
 	const authorized = (text, g) => result("metrics_query_ast_AuthorizedPlan", own.parse_authorized_binding(lend(text), g));
 	return {
@@ -33,8 +37,8 @@ function query(api) {
 			const vec = result("Vec_u8", own.encode_plan(parse(text)));
 			return Buffer.from(types.Vec_u8.split(vec));
 		},
-		decodeEncode: (track, g) => {
-			const plan = result("metrics_query_ast_AuthorizedPlan", own.decode_track_binding(lend(track), g));
+		decodeEncode: ({broadcast, track}, g) => {
+			const plan = result("metrics_query_ast_AuthorizedPlan", own.decode_track_binding(lend(broadcast), lend(track), g));
 			const vec = result("Vec_u8", own.authorized_encode(plan));
 			return Buffer.from(types.Vec_u8.split(vec));
 		},
@@ -48,13 +52,11 @@ function query(api) {
 			return Buffer.from(types.Vec_u8.split(vec));
 		},
 		authorizedName: (plan) => {
-			const value = result("String", own.authorized_name(plan));
-			return types.String.split(value);
+			return pair(own.authorized_name(plan));
 		},
 		authorizedLabelMatch: (plan, key, value) => own.authorized_label_match(plan, lend(key), lend(value)),
 		track: (text) => {
-			const value = result("String", own.name_plan(parse(text)));
-			return types.String.split(value);
+			return pair(own.name_plan(parse(text)));
 		},
 		matchesScope: (text, g, s, overflow) => own.authorized_matches_scope(authorized(text, g), s, overflow),
 		matches: (text, key, value) => own.labels_case(parse(text), lend(key), lend(value)),
@@ -109,7 +111,19 @@ api.arena(() => {
 
 	const authorized = q.authorized("metrics('cdn/p1/**','bytes')|where name=='pod'|sum", g);
 	assert.deepEqual(q.authorizedEncode(authorized), q.encode("metrics('cdn/p1/**','bytes')|where name=='pod'|sum"));
-	assert.equal(q.authorizedName(authorized).startsWith("cdn/p1/.metrics/q/"), true);
+	assert.equal(q.authorizedName(authorized).broadcast, ".metrics/cdn/p1");
+	assert.match(q.authorizedName(authorized).track, /^q\//);
+	for (const [scope, fits] of [["a".repeat(4087), true], ["a".repeat(4088), false], ["a".repeat(4096), false], [Array(31).fill("x").join("/"), true], [Array(32).fill("x").join("/"), false], ["a\\/.metrics/b", true]]) {
+		const text = "events('" + scope + "')";
+		const bytes = q.encode(text);
+		assert.deepEqual(q.canonical(bytes, all()), bytes);
+		if (!fits) assert.throws(() => q.track(text), /Limit/);
+		else {
+			const pair = q.track(text);
+			assert.deepEqual(pair, { broadcast: ".metrics/" + scope, track: q.track("events('a')").track });
+			assert.deepEqual(q.decodeEncode(pair, all()), bytes);
+		}
+	}
 	assert.equal(q.authorizedLabelMatch(authorized, "name", "pod"), true);
 	assert.equal(q.authorizedLabelMatch(authorized, "name", "other"), false);
 	assert.equal(api.metrics_query.authorized_matches_scope(authorized, q.scope("cdn/p1/child"), false), true);
@@ -137,7 +151,10 @@ const authorized = (value) => attempt("metrics_query_ast_AuthorizedPlan", value,
 const cdn = () => query(api).grant("cdn/p1");
 replay(api, "metrics_query", {
 	plan: (input) => authorized(own.decode_plan_binding(api.copy(input), cdn())),
-	track: (input) => authorized(own.decode_track_binding(api.copy(input), cdn())),
+	track: (input) => {
+		const at = input.indexOf(0xff);
+		return authorized(own.decode_track_binding(api.copy(input.subarray(0, at)), api.copy(input.subarray(at + 1)), cdn()));
+	},
 	text: (input) => attempt("metrics_query_ast_Plan", own.parse_bytes(api.copy(input)), (plan) => bytes(own.encode_plan(plan))),
 });
 

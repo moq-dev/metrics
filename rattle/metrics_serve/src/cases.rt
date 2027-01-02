@@ -20,9 +20,9 @@ fn grant(scope: &str) -> Result<ReadGrant, QueryError> {
     ReadGrant::new(grant, PrincipalRole::Tenant).ok_or(QueryError::Unauthorized)
 }
 
-fn is_refused(router: &TrackRouter, path: &str, scope: &str) -> bool {
+fn is_refused(router: &TrackRouter, broadcast: &str, path: &str, scope: &str) -> bool {
     let Ok(access) = grant(scope) else { return false; };
-    match router.resolve_for(path, access) { Ok(_) => false, Err(error) => error == QueryError::Unauthorized }
+    match router.resolve_for(broadcast, path, access) { Ok(_) => false, Err(error) => error == QueryError::Unauthorized }
 }
 
 /// An alias is the same query and the same view as the track that says it, and no way around a grant or role.
@@ -31,23 +31,23 @@ fn aliased() -> Result<bool, QueryError> {
     let mut router = TrackRouter::new("a/b")?;
     router.add_preset("totals", query)?;
     if router.add_preset("other", "metrics('a/**','bytes') | increase(1s) | sum") != Err(QueryError::Unauthorized) { return Ok(false); }
-    let track = metrics_query::parse::parse(query)?.track_name()?;
-    for path in [track.as_str(), "a/b/.metrics/view/totals"] { if !is_refused(&router, path, "a/c") { return Ok(false); } }
-    if !is_refused(&router, "a/b/.metrics/view/none", "a/b") || !is_refused(&router, "a/c/.metrics/view/totals", "a") { return Ok(false); }
+    let track = metrics_query::parse::parse(query)?.moq_track()?;
+    for path in [track.track.as_str(), "view/totals"] { if !is_refused(&router, &track.broadcast, path, "a/c") { return Ok(false); } }
+    if !is_refused(&router, ".metrics/a/b", "view/none", "a/b") || !is_refused(&router, ".metrics/a/c", "view/totals", "a") { return Ok(false); }
     let mut self_router = TrackRouter::new(".self")?;
     let self_query = "metrics('.self','server.samples') | increase(1s) | sum";
     self_router.add_preset("own", self_query)?;
-    let self_track = metrics_query::parse::parse(self_query)?.track_name()?;
-    for path in [self_track.as_str(), ".self/.metrics/view/own"] {
+    let self_track = metrics_query::parse::parse(self_query)?.moq_track()?;
+    for path in [self_track.track.as_str(), "view/own"] {
         let Some(relay) = ReadGrant::new(Grant::root(), PrincipalRole::Relay) else { return Ok(false); };
-        if self_router.resolve_for(path, relay).is_ok() { return Ok(false); }
+        if self_router.resolve_for(&self_track.broadcast, path, relay).is_ok() { return Ok(false); }
         let Some(system) = ReadGrant::new(Grant::root(), PrincipalRole::System) else { return Ok(false); };
-        if self_router.resolve_for(path, system).is_err() { return Ok(false); }
+        if self_router.resolve_for(&self_track.broadcast, path, system).is_err() { return Ok(false); }
     }
     let Some(seed) = HashSeed::new(1, 2) else { return Ok(false); };
     let mut views = Views::new(ServeConfig::new(), seed)?;
-    let first = views.subscribe(router.resolve_for(track.as_str(), grant("a")?)?, TimeRange::live(5))?;
-    let second = views.subscribe(router.resolve_for("a/b/.metrics/view/totals", grant("a/b")?)?, TimeRange::live(9))?;
+    let first = views.subscribe(router.resolve_for(&track.broadcast, &track.track, grant("a")?)?, TimeRange::live(5))?;
+    let second = views.subscribe(router.resolve_for(".metrics/a/b", "view/totals", grant("a/b")?)?, TimeRange::live(9))?;
     if !first.is_new || second.is_new || first.view != second.view || views.subscribers(first.view) != Some(2) { return Ok(false); }
     if !views.unsubscribe(first.view, 10) || !views.unsubscribe(first.view, 20) || views.unsubscribe(first.view, 30) { return Ok(false); }
     Ok(views.next_expiry_ms() == Some(10_020) && views.expire(10_019).is_none() && views.expire(10_020) == Some(first.view) && views.view_count() == 0)

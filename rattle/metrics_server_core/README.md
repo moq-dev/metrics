@@ -26,7 +26,8 @@ Whatever two readers of HTTP could take for different requests is refused: bodie
 
 ```json
 {
-  "track": "acme/.metrics/q/…",
+  "broadcast": ".metrics/acme",
+  "track": "q/…",
   "start_ms": 1767225600000,
   "end_ms": 1767225660000,
   "every_ms": 10000,
@@ -40,7 +41,8 @@ Whatever two readers of HTTP could take for different requests is refused: bodie
 }
 ```
 
-- `track` is the name of the plan as a [MoQ track](../metrics_serve/README.md). It is the same for everyone who asks the same, and has no range in it. The values follow the same rules as the live track. Numeric sums, averages, counts, minima, maxima, `count_distinct`, `topk` and event counts can slide directly over ordered columns. Plans that need histogram buckets, group folding, delta extrema, overflow classes, tag-collision fallback or wide `topk` tables use the live evaluator and track changes in visible groups.
+- `broadcast` and `track` identify the [live MoQ query](../metrics_serve/README.md) independently of its time range. Both fields are omitted if the scope exceeds 4,087 bytes or 31 segments, or the encoded track exceeds 1,024 bytes. The standalone plan must fit in 5,120 bytes.
+- The values follow the same rules as the live track. Numeric sums, averages, counts, minima, maxima, `count_distinct`, `topk` and event counts can slide directly over ordered columns. Plans that need histogram buckets, group folding, delta extrema, overflow classes, tag-collision fallback or wide `topk` tables use the live evaluator and track changes in visible groups.
 - `resolution_ms` is the width of the coarsest blocks that were read, and 1 for raw ones and the window. Once the raw blocks are gone, only steps of whole minutes or hours have an answer, and a `rate` or `increase` also needs such a window. All else is refused as `resolution_unavailable`.
 - Steps that a rollup could answer have what came before the step, but not what is at that very millisecond. It is in the next step, since a bucket ends right before the next one begins. So an answer is the same before and after its samples are rolled up. All other steps, and the live track, have that millisecond too.
 - `quality` says what may be missing or folded, at the scope where it is. Trouble at scopes that the plan doesn't have isn't in it.

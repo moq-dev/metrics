@@ -38,9 +38,10 @@ fn canonical_queries_are_v3_and_authorized() {
         "metrics('cdn/p1/**', 'egress_bytes') | rate(10s) | sum by (country) | topk(10, value)";
     let track = query_track(query).unwrap();
     assert_eq!(
-        track,
-        "cdn/p1/.metrics/q/AwIADGVncmVzc19ieXRlcwGQTgABAAdjb3VudHJ5AQoA6Aew6gEA"
+        track.track,
+        "q/AwIADGVncmVzc19ieXRlcwGQTgABAAdjb3VudHJ5AQoA6Aew6gEA"
     );
+    assert_eq!(track.broadcast, ".metrics/cdn/p1");
     assert_eq!(query_plan(query).unwrap()[0], 3);
     assert_eq!(authorized_track(query, "cdn/p1").unwrap(), track);
     assert!(authorized_track(query, "cdn/p2").is_err());
@@ -177,14 +178,21 @@ fn hostile_inputs_agree_with_the_server() {
 
 #[test]
 fn names_follow_the_scope_and_preset_rules() {
-    assert_eq!(
-        preset_track("acme", "totals").unwrap(),
-        "acme/.metrics/view/totals"
-    );
-    assert_eq!(
-        preset_track("a\\/b", "totals").unwrap(),
-        "a\\/b/.metrics/view/totals"
-    );
+    for scope in [
+        "acme",
+        r"a\/b",
+        r"a\/.metrics/b",
+        &"a".repeat(4087),
+        &vec!["a"; 31].join("/"),
+    ] {
+        let preset = preset_track(scope, "totals").unwrap();
+        assert_eq!(preset.broadcast, format!(".metrics/{scope}"));
+        assert_eq!(preset.track, "view/totals");
+        let query = format!("events('{scope}')");
+        let pair = query_track(&query).unwrap();
+        assert_eq!(pair.broadcast, preset.broadcast);
+        assert_eq!(pair, authorized_track(&query, scope).unwrap());
+    }
     for name in ["../q/foo", "..", ".", "", "a/b", "a\u{85}", "a\nb"] {
         assert_eq!(
             preset_track("acme", name),
@@ -228,10 +236,15 @@ fn names_follow_the_scope_and_preset_rules() {
     );
     // The wire has names with a slash, but a preset can't.
     assert_eq!(validate_metric_name("http/requests"), Ok(()));
-    // No track is over 1024 bytes, which the server would refuse.
-    let (longest, over) = ("a".repeat(1024 - 15 - 1), "a".repeat(1024 - 15));
-    assert_eq!(preset_track(&longest, "x").unwrap().len(), 1024);
-    assert_eq!(preset_track(&over, "x"), Err(SdkError::Limit));
+    for scope in [&"x".repeat(4088), &"x".repeat(4096), &deep[2..]] {
+        assert_eq!(
+            alloc::needs_no_memory(|| preset_track(scope, "x")),
+            Err(SdkError::Limit)
+        );
+        let query = format!("events('{scope}')");
+        assert_eq!(query_track(&query), Err(SdkError::Limit));
+        assert!(query_plan(&query).is_ok());
+    }
 }
 
 #[test]

@@ -1,15 +1,51 @@
 //! Stable binary plan encoding and self-describing MoQ track names.
 use crate::ast::*;
-use metrics_core::put_varint;
+ghost { from std.List use ◌++◌ };
 
 pub(crate) const VERSION: u8 = 3;
-pub(crate) const TRACK_PATH: &str = "/.metrics/q/";
+pub const BROADCAST_PREFIX: &str = ".metrics/";
+pub const QUERY_PREFIX: &str = "q/";
+// Unpadded base64url needs ceil(4n/3) bytes. The prefix takes two of the 1024.
+const MAX_TRACK_PAYLOAD: usize = (MAX_TRACK_BYTES - 2) * 3 / 4;
+
+#[derive(Eq, PartialEq, Drop)]
+pub struct QueryTrack { pub broadcast: String, pub track: String }
+
+pub(crate) fn check_broadcast(scope: &str, depth: u8) -> Result<(), QueryError>
+    ensures { result ≡ Ok tt → (length scope.now + 9 ≤ 4096) × (depth < 32) }
+    ensures bytes { 4087 < length scope.now → result ≡ Err types.ast-QueryError.Limit }
+    ensures parts { 31 < depth → result ≡ Err types.ast-QueryError.Limit }
+{
+    if scope.len() > MAX_SCOPE_BYTES - BROADCAST_PREFIX.len() || depth as usize >= MAX_SCOPE_PARTS {
+        return Err(QueryError::Limit);
+    }
+    Ok(())
+}
+
+/// Validate the scope before copying any part of a preset or catalog address.
+pub fn broadcast_path(scope: &str) -> Result<String, QueryError>
+    ensures { (path : _) → result ≡ Ok path → (path ≡ specs.broadcast_prefix ++ scope.now) × (length path ≤ 4096) × (specs.scope_depth scope.now < 32) × specs.ValidScope scope.now }
+    ensures bytes { specs.ValidScope scope.now → 4087 < length scope.now → result ≡ Err types.ast-QueryError.Limit }
+    ensures parts { specs.ValidScope scope.now → 31 < specs.scope_depth scope.now → result ≡ Err types.ast-QueryError.Limit }
+{
+    let depth = metrics_core::scope::depth(scope).ok_or(QueryError::Invalid)?;
+    check_broadcast(scope, depth)?;
+    build_broadcast(scope)
+}
+
+fn build_broadcast(scope: &str) -> Result<String, QueryError>
+    ensures { (path : _) → result ≡ Ok path → path ≡ specs.broadcast_prefix ++ scope.now }
+{
+    let mut path = String::new();
+    path.try_push_str(BROADCAST_PREFIX).map_err(|_| QueryError::Allocation)?;
+    path.try_push_str(scope).map_err(|_| QueryError::Allocation)?;
+    Ok(path)
+}
 
 impl Plan {
-    pub(crate) fn encode(&self, include_scope: bool) -> Result<Vec<u8>, QueryError>
-        ensures { (bytes : _) → result ≡ Ok bytes → length bytes ≤ types.ast-MAX_TRACK_BYTES }
-    {
-        let mut out = Vec::new();
+    // Both formats use the same bounded, heap-free writer. Only a complete encoding can allocate.
+    fn encode(&self, include_scope: bool, bytes: &mut [u8]) -> Result<usize, QueryError> {
+        let mut out = Writer { bytes, at: 0 };
         put_byte(&mut out, VERSION)?;
         put_byte(&mut out, match self.scope.kind {
             ScopeKind::Exact => 0, ScopeKind::Direct => 1, ScopeKind::Recursive => 2, ScopeKind::Overflow => 3,
@@ -73,32 +109,41 @@ impl Plan {
                     put_text(&mut out, s.as_str())?,
             }
         }
-        if out.len() > MAX_TRACK_BYTES { return Err(QueryError::Limit); }
-        Ok(out)
+        Ok(out.at)
     }
 
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, QueryError>
-        ensures { (bytes : _) → result ≡ Ok bytes → length bytes ≤ types.ast-MAX_TRACK_BYTES }
-    { self.encode(true) }
-
-    pub fn track_name(&self) -> Result<String, QueryError>
-        ensures { (name : _) → result ≡ Ok name → (length name ≤ types.ast-MAX_TRACK_BYTES) × (take (length self.now.scope.prefix.text) name ≡ self.now.scope.prefix.text) }
+        ensures { (bytes : _) → result ≡ Ok bytes → length bytes ≤ types.ast-MAX_PLAN_BYTES }
     {
-        let prefix = self.scope.prefix();
-        let header = prefix.len().checked_add(TRACK_PATH.len()).ok_or(QueryError::Limit)?;
-        if header > MAX_TRACK_BYTES { return Err(QueryError::Limit); }
-        let encoded = base64url(&self.encode(false)?)?;
-        if encoded.len() > MAX_TRACK_BYTES - header { return Err(QueryError::Limit); }
-        let mut out = String::new();
-        out.try_push_str(prefix).map_err(|_| QueryError::Allocation)?;
-        out.try_push_str(TRACK_PATH).map_err(|_| QueryError::Allocation)?;
-        out.try_push_str(encoded.as_str()).map_err(|_| QueryError::Allocation)?;
+        let mut bytes = [0u8; MAX_PLAN_BYTES];
+        let n = self.encode(true, &mut bytes)?;
+        let mut out = Vec::new();
+        out.try_extend_from_slice(bytes.get(..n).ok_or(QueryError::Limit)?).map_err(|_| QueryError::Allocation)?;
         Ok(out)
+    }
+
+    pub fn moq_track(&self) -> Result<QueryTrack, QueryError>
+        ensures broadcast { (pair : _) → result ≡ Ok pair → pair.broadcast ≡ specs.broadcast_prefix ++ self.now.scope.prefix.text }
+        ensures bounds { (pair : _) → result ≡ Ok pair → (length pair.broadcast ≤ 4096) × (specs.scope_depth self.now.scope.prefix.text < 32) × (length pair.track ≤ types.ast-MAX_TRACK_BYTES) }
+        ensures query { (pair : _) → result ≡ Ok pair → take 2 pair.track ≡ specs.query_prefix }
+        ensures bytes { 4087 < length self.now.scope.prefix.text → result ≡ Err types.ast-QueryError.Limit }
+        ensures parts { 31 < specs.scope_depth self.now.scope.prefix.text → result ≡ Err types.ast-QueryError.Limit }
+    {
+        let scope = self.scope.prefix();
+        check_broadcast(scope, self.scope.depth())?;
+        let mut bytes = [0u8; MAX_TRACK_PAYLOAD];
+        let n = self.encode(false, &mut bytes)?;
+        let encoded = base64url(bytes.get(..n).ok_or(QueryError::Limit)?)?;
+        let mut track = String::new();
+        track.try_push_str(QUERY_PREFIX).map_err(|_| QueryError::Allocation)?;
+        track.try_push_str(&encoded).map_err(|_| QueryError::Allocation)?;
+        if track.len() > MAX_TRACK_BYTES { return Err(QueryError::Limit); }
+        Ok(QueryTrack { broadcast: build_broadcast(scope)?, track })
     }
 }
 
 pub fn encode_plan(plan: &Plan) -> Result<Vec<u8>, QueryError> { plan.canonical_bytes() }
-pub fn name_plan(plan: &Plan) -> Result<String, QueryError> { plan.track_name() }
+pub fn name_plan(plan: &Plan) -> Result<QueryTrack, QueryError> { plan.moq_track() }
 
 pub fn canonical_round_trip(bytes: &[u8], grant: &metrics_core::Grant) -> Result<Vec<u8>, QueryError>
     ensures { (value : List ℕ) → result ≡ Ok value → value ≡ bytes.now }
@@ -109,24 +154,39 @@ pub fn canonical_round_trip(bytes: &[u8], grant: &metrics_core::Grant) -> Result
     Ok(canonical)
 }
 
-fn put_byte(out: &mut Vec<u8>, byte: u8) -> Result<(), QueryError> {
-    out.try_push(byte).map_err(|_| QueryError::Allocation)
+#[derive(Drop)]
+struct Writer<'a> { bytes: &'a mut [u8], at: usize }
+
+fn put_byte(out: &mut Writer<'_>, byte: u8) -> Result<(), QueryError> {
+    *out.bytes.get_mut(out.at).ok_or(QueryError::Limit)? = byte;
+    out.at = out.at.checked_add(1).ok_or(QueryError::Limit)?;
+    Ok(())
 }
-fn put_u64(out: &mut Vec<u8>, value: u64) -> Result<(), QueryError> {
-    put_varint(out, value).ok_or(QueryError::Allocation)
+
+// Unsigned LEB128 into fixed storage, with the same ten-byte maximum as metrics_core.
+fn put_u64(out: &mut Writer<'_>, mut value: u64) -> Result<(), QueryError> {
+    for _ in 0..metrics_core::varint::MAX_VARINT_BYTES {
+        if value < 128 { return put_byte(out, value as u8); }
+        put_byte(out, ((value % 128) as u8) | 0x80)?;
+        value >>= 7;
+    }
+    Err(QueryError::Overflow)
 }
-fn put_text(out: &mut Vec<u8>, text: &str) -> Result<(), QueryError> {
+
+fn put_text(out: &mut Writer<'_>, text: &str) -> Result<(), QueryError> {
     put_u64(out, text.len() as u64)?;
-    if out.len().saturating_add(text.len()) > MAX_TRACK_BYTES { return Err(QueryError::Limit); }
-    out.try_extend_from_slice(text.as_bytes()).map_err(|_| QueryError::Allocation)
+    let end = out.at.checked_add(text.len()).ok_or(QueryError::Limit)?;
+    out.bytes.get_mut(out.at..end).ok_or(QueryError::Limit)?.copy_from_slice(text.as_bytes());
+    out.at = end;
+    Ok(())
 }
-fn put_optional(out: &mut Vec<u8>, text: &Option<String>) -> Result<(), QueryError> {
+fn put_optional(out: &mut Writer<'_>, text: &Option<String>) -> Result<(), QueryError> {
     match text {
         Some(value) => put_text(out, value.as_str()),
         None => put_u64(out, 0),
     }
 }
-fn put_groups(out: &mut Vec<u8>, groups: &[GroupKey]) -> Result<(), QueryError> {
+fn put_groups(out: &mut Writer<'_>, groups: &[GroupKey]) -> Result<(), QueryError> {
     put_u64(out, groups.len() as u64)?;
     for group in groups {
         match group {

@@ -639,7 +639,8 @@ describe("moq-metrics", { concurrency: true }, () => {
 		for (const [tenant, scope] of ["soak0", "soak1"].entries()) {
 			const body = await answer(server, `metrics('${scope}/**', 'frames') | increase(1s) | sum by (region)`, from, to);
 			assert.equal(body.quality.exact, true, JSON.stringify(body.quality));
-			assert.match(body.track, new RegExp(`^${scope}/\\.metrics/q/[A-Za-z0-9_-]+$`));
+			assert.equal(body.broadcast, ".metrics/" + scope);
+			assert.match(body.track, /^q\/[A-Za-z0-9_-]+$/);
 			const want = growth(tenant);
 			assert.deepEqual(body.series.map((series) => series.labels.region).sort(), Object.keys(want).sort());
 			for (const { labels, points } of body.series) {

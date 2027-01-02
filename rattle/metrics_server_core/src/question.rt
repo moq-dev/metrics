@@ -3,7 +3,7 @@
 use metrics_core::TimeRange;
 use metrics_live::spec::Spec;
 use metrics_query::{AuthorizedPlan, EventRollup, GroupKey, QueryError, QueryKind};
-use metrics_query::canonical::name_plan;
+use metrics_query::QueryTrack;
 use metrics_query::parse::parse;
 use metrics_store::allows_width;
 use crate::auth::ReadAuthority;
@@ -65,7 +65,7 @@ pub(crate) fn method(plan: &AuthorizedPlan) -> Option<Method<'_>> {
 #[derive(Drop)]
 pub struct Question {
     pub(crate) plan: AuthorizedPlan,
-    pub(crate) track: String,
+    pub(crate) track: Option<QueryTrack>,
     pub(crate) start_ms: u64,
     pub(crate) end_ms: u64,
     pub(crate) every_ms: u64,
@@ -85,12 +85,24 @@ impl Question {
         let first_ms = asked.start_ms.div_ceil(every_ms).checked_mul(every_ms).ok_or(QueryError::Overflow)?;
         let steps = if first_ms >= end_ms { 0 } else { (end_ms - first_ms).div_ceil(every_ms) };
         if method(&plan).is_some() && steps > MAX_STEPS { return Err(QueryError::Limit); }
-        let track = name_plan(plan.plan())?;
+        let track = match plan.plan().moq_track() {
+            Ok(pair) => Some(pair),
+            Err(QueryError::Limit) => {
+                // Standalone plans still have a limit even when MoQ has no address for them.
+                plan.plan().canonical_bytes()?;
+                None
+            },
+            Err(error) => return Err(error),
+        };
         Ok(Question { plan, track, start_ms: asked.start_ms, end_ms, every_ms, first_ms, steps })
     }
 
     /// Where the plan could be followed live.
-    pub fn track(&self) -> &str { self.track.as_str() }
+    pub fn track(&self) -> Option<&QueryTrack> { self.track.as_ref() }
+
+    pub(crate) fn header_size(&self) -> usize {
+        self.track().map_or(64, |pair| pair.broadcast.len().saturating_add(pair.track.len()).max(64))
+    }
     pub fn steps(&self) -> u64 { self.steps }
 
     /// How long the buckets of the coarsest rollup are that could answer, or 1 if none can.

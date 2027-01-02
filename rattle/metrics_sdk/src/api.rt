@@ -1,12 +1,13 @@
 //! Stable, owned values at the browser boundary.
 
 ghost { from Rattle.metrics_core.specs use Text, ValidScope };
+ghost { from Rattle.metrics_query.specs use broadcast_prefix };
 ghost { from Rattle.metrics_serve.specs use view_path };
 ghost { from std.List use ◌++◌ };
 
-use metrics_core::{CoreError, Finite, Grant, NonNegativeFinite, Scope, valid_scope, valid_text};
+use metrics_core::{Finite, Grant, NonNegativeFinite, valid_scope, valid_text};
 use metrics_live::frame::{meta_of, Frame};
-use metrics_query::QueryError;
+use metrics_query::{QueryError, QueryTrack};
 use metrics_query::parse::parse;
 use metrics_query::canonical::name_plan;
 use metrics_query::parse::parse_authorized;
@@ -44,10 +45,6 @@ impl SdkError {
             QueryError::Overflow => SdkError::Overflow,
             QueryError::TypeMismatch | QueryError::ResolutionUnavailable => SdkError::TypeMismatch,
         }
-    }
-
-    fn core(error: CoreError) -> SdkError {
-        match error { CoreError::Invalid => SdkError::Invalid, CoreError::Allocation => SdkError::Allocation }
     }
 
     fn wire(error: WireError) -> SdkError {
@@ -185,11 +182,10 @@ pub fn validate_metric_name(name: &str) -> Result<(), SdkError>
 }
 
 /// The track of a preset, for just the scopes and names that `metrics_serve` can have one for.
-pub fn preset_track(scope: &str, name: &str) -> Result<String, SdkError>
-    ensures { (path : _) → result ≡ Ok path → ValidScope scope.now × (path ≡ (scope.now ++ view_path) ++ name.now) }
+pub fn preset_track(scope: &str, name: &str) -> Result<QueryTrack, SdkError>
+    ensures { (pair : _) → result ≡ Ok pair → ValidScope scope.now × (pair.broadcast ≡ broadcast_prefix ++ scope.now) × (pair.track ≡ view_path ++ name.now) }
 {
-    let scope = Scope::parse(scope).map_err(SdkError::core)?;
-    track_of_preset(&scope, name).map_err(SdkError::query)
+    track_of_preset(scope, name).map_err(SdkError::query)
 }
 
 /// Validates a complete ML01 frame and returns an owned flat-buffer copy.
@@ -239,8 +235,8 @@ pub fn timed_group_header(bytes: &[u8]) -> Result<TimedGroup, SdkError> {
     })
 }
 
-/// Compiles a canonical v3 query track path.
-pub fn query_track(query: &str) -> Result<String, SdkError> {
+/// Compiles the broadcast and track for a canonical v3 query.
+pub fn query_track(query: &str) -> Result<QueryTrack, SdkError> {
     let plan = parse(query).map_err(SdkError::query)?;
     name_plan(&plan).map_err(SdkError::query)
 }
@@ -252,7 +248,7 @@ pub fn query_plan(query: &str) -> Result<Vec<u8>, SdkError> {
 }
 
 /// Compiles and authorizes a query against a typed scope grant.
-pub fn authorized_track(query: &str, grant: &str) -> Result<String, SdkError> {
+pub fn authorized_track(query: &str, grant: &str) -> Result<QueryTrack, SdkError> {
     let grant = Grant::parse(grant).map_err(|_| SdkError::Unauthorized)?;
     let plan = parse_authorized(query, &grant).map_err(SdkError::query)?;
     name_plan(plan.plan()).map_err(SdkError::query)

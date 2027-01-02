@@ -1,10 +1,12 @@
 //! Compaction of the blocks of one tenant. The host lists, reads and stores them, and this says which and what.
 
-use metrics_block::{BlockHash, Codec, Index, Resolution};
+use metrics_block::{BlockBuilder, BlockHash, Codec, Index, Meta, Resolution, WriteSpan};
+use metrics_compact::rollup::width_ms;
 use metrics_compact::{BlockInfo, Catalog, Limits, Merger, Provenance, Shape, Task};
 use metrics_compact::retain::{Policy, Retention, prune};
 use metrics_compact::set::BlockSet;
-use metrics_core::Scope;
+use metrics_core::{Scope, TimeRange};
+use crate::order::sort;
 use crate::codec::{copy_text, of_block};
 use crate::cold::{BlockCache, Directory, PageSpan, RangeResponse, read_key};
 use crate::fetch::ByteRange;
@@ -42,12 +44,31 @@ impl CompactConfig {
 #[derive(Drop)]
 struct Listed { key: String, directory: Directory }
 
+fn loss_only(index: &Index) -> bool {
+    let meta = index.meta();
+    meta.cursor_spans.is_empty() && meta.import_batch_hashes.is_empty() && index.headers().is_empty()
+        && index.event_spans().is_empty() && !index.qualities().is_empty()
+}
+
 /// Blocks that become one.
 #[derive(Drop)]
 struct Work { inputs: Vec<usize>, count: usize, merger: Merger }
 
 #[derive(Drop)]
-pub struct Compactor { tenant: Option<Scope>, limits: Limits, max_bytes: u64, shape: Shape, retention: Retention, listed: Vec<Listed>, deferred: BlockSet, batch: Option<usize>, work: Option<Work>, press: Press }
+pub struct Compactor {
+    tenant: Option<Scope>,
+    limits: Limits,
+    max_bytes: u64,
+    max_inputs: usize,
+    shape: Shape,
+    retention: Retention,
+    listed: Vec<Listed>,
+    deferred: BlockSet,
+    batch: Option<usize>,
+    losses: Option<Vec<Vec<usize>>>,
+    work: Option<Work>,
+    press: Press,
+}
 
 /// A scope of a block, which may have only events, or only marks of what was lost.
 fn first_scope(index: &Index) -> Option<&str> {
@@ -78,7 +99,7 @@ impl Compactor {
         Ok(Compactor {
             tenant: crate::cold::tenant_scope(tenant)?,
             limits: Limits::new(config.fanout, config.max_inputs, config.max_bytes).map_err(|_| StoreError::Invalid)?,
-            max_bytes: config.max_bytes,
+            max_bytes: config.max_bytes, max_inputs: config.max_inputs as usize, losses: None,
             shape: Shape::new(Codec::Zstd, config.page_items, config.chunk_samples).map_err(|_| StoreError::Invalid)?,
             retention,
             listed: Vec::new(), deferred: BlockSet::new(), batch: None,
@@ -127,18 +148,96 @@ impl Compactor {
         Ok(())
     }
 
-    fn infos(&self) -> Result<Vec<BlockInfo>, StoreError> {
+    fn infos(&self, include_losses: bool) -> Result<Vec<BlockInfo>, StoreError> {
         let mut infos = Vec::new();
-        for block in &self.listed { infos.try_push(BlockInfo::of(&block.directory.index, block.directory.hash, block.directory.total).map_err(of_compact)?).map_err(|_| StoreError::Allocation)?; }
+        for block in &self.listed {
+            if !include_losses && loss_only(&block.directory.index) { continue; }
+            infos.try_push(BlockInfo::of(&block.directory.index, block.directory.hash, block.directory.total).map_err(of_compact)?).map_err(|_| StoreError::Allocation)?;
+        }
         Ok(infos)
     }
 
     /// Loss-only footers remain in the retention listing. They cannot supply
     /// samples, even as previously covered inputs overlapping a fresh rollup.
     fn catalog(&self) -> Result<Catalog, StoreError> {
-        let mut infos = self.infos()?;
-        infos.retain(|info| !info.provenance.is_empty());
-        Catalog::new(infos).map_err(of_compact)
+        Catalog::new(self.infos(false)?).map_err(of_compact)
+    }
+
+    /// A query reaching an expired tier must align both ends to the next
+    /// tier's buckets. Two intervals with the same first and last buckets
+    /// therefore intersect exactly the same eligible queries. In raw time
+    /// this only combines identical intervals.
+    fn loss_jobs(&self, now_ms: u64) -> Result<Vec<Vec<usize>>, StoreError> {
+        let raw = now_ms.saturating_sub(self.retention.window_ms(Resolution::Raw));
+        let minute = now_ms.saturating_sub(self.retention.window_ms(Resolution::OneMinute));
+        let mut replaced = BlockSet::new();
+        for block in &self.listed {
+            if loss_only(&block.directory.index) { replaced.insert_all(&block.directory.index.meta().replaces).map_err(of_compact)?; }
+        }
+        let mut sorted = Vec::new();
+        for (at, block) in self.listed.iter().enumerate() {
+            let dir = &block.directory;
+            if !loss_only(&dir.index) || replaced.has(dir.hash) || dir.total > self.max_bytes { continue; }
+            let (start, end) = dir.index.time_range();
+            let tier = if end <= minute { Resolution::OneHour } else if end <= raw { Resolution::OneMinute } else { Resolution::Raw };
+            let width = width_ms(tier);
+            let key = (tier, start / width, end.saturating_sub(1) / width);
+            sorted.try_push((key, dir.hash, at)).map_err(|_| StoreError::Allocation)?;
+        }
+        sort(&mut sorted)?;
+        let mut jobs = Vec::new();
+        let mut group = Vec::new();
+        let mut previous = None;
+        let mut bytes = 0u64;
+        for (key, _, at) in sorted {
+            let size = self.total(at).ok_or(StoreError::Invalid)?;
+            if previous != Some(key) || group.len() >= self.max_inputs || size > self.max_bytes.saturating_sub(bytes) {
+                if group.len() >= 2 {
+                    jobs.try_push(group).map_err(|_| StoreError::Allocation)?;
+                    group = Vec::new();
+                } else { group.clear(); }
+                bytes = 0;
+            }
+            previous = Some(key);
+            bytes = bytes.saturating_add(size);
+            group.try_push(at).map_err(|_| StoreError::Allocation)?;
+        }
+        if group.len() >= 2 { jobs.try_push(group).map_err(|_| StoreError::Allocation)?; }
+        Ok(jobs)
+    }
+
+    /// No pages or sample provenance. Publish through the normal press and
+    /// retire only after the replacement is verified and readers let go.
+    fn merge_losses(&mut self, inputs: &[usize]) -> Result<bool, StoreError> {
+        let mut replaces = Vec::new();
+        let mut written = WriteSpan { first: u64::MAX, last: 0 };
+        let (mut start, mut end) = (u64::MAX, 0u64);
+        for at in inputs {
+            let dir = &self.listed.get(*at).ok_or(StoreError::Invalid)?.directory;
+            let meta = dir.index.meta();
+            let span = meta.written.ok_or(StoreError::Corrupt)?;
+            written.first = written.first.min(span.first);
+            written.last = written.last.max(span.last);
+            start = start.min(meta.start_ms());
+            end = end.max(meta.end_ms());
+            replaces.try_push(dir.hash).map_err(|_| StoreError::Allocation)?;
+        }
+        let range = TimeRange::closed(start, end).ok_or(StoreError::Invalid)?;
+        let meta = Meta { resolution: Resolution::Raw, written: Some(written), codec: Codec::Zstd, range,
+            cursor_spans: Vec::new(), import_batch_hashes: Vec::new(), replaces };
+        let mut builder = BlockBuilder::new(meta, crate::cold::PAGE_ITEMS);
+        for at in inputs {
+            let index = &self.listed.get(*at).ok_or(StoreError::Invalid)?.directory.index;
+            for mark in index.qualities() {
+                let text = index.text(mark.scope()).ok_or(StoreError::Corrupt)?;
+                let scope = Scope::from_string(copy_text(text)?).ok_or(StoreError::Corrupt)?;
+                builder.push_quality(Some(scope), mark.quality().ok_or(StoreError::Corrupt)?).map_err(of_block)?;
+            }
+        }
+        let tenant = crate::staged::copy_scope(self.tenant.as_ref().ok_or(StoreError::Corrupt)?)?;
+        if !self.press.admit(Some(tenant), builder.build().map_err(of_block)?, self.max_bytes)? { return Ok(false); }
+        self.press.begin()?;
+        Ok(true)
     }
 
     fn task(&self, catalog: &Catalog, now_ms: u64) -> Result<Option<Task>, StoreError> {
@@ -164,8 +263,12 @@ impl Compactor {
     pub fn plan(&mut self, now_ms: u64) -> Result<bool, StoreError> {
         self.work = None;
         self.press = Press::new();
+        // Publication only appends to the listing. Build disjoint jobs once
+        // per round and let the next round combine any remaining fan-in.
+        if self.losses.is_none() { self.losses = Some(self.loss_jobs(now_ms)?); }
+        if self.losses.as_ref().is_some_and(|jobs| !jobs.is_empty()) { return Ok(true); }
         let catalog = self.catalog()?;
-        let Some(task) = self.task(&catalog, now_ms)? else { return Ok(false); };
+        let Some(task) = self.task(&catalog, now_ms)? else { self.losses = None; return Ok(false); };
         let job = catalog.job(&task).map_err(of_compact)?;
         let mut inputs = Vec::new();
         let mut indexes = Vec::new();
@@ -205,6 +308,7 @@ impl Compactor {
 
     /// Ends the step once it needs no page. On false, plan again after a split or deferred input.
     pub fn finish(&mut self) -> Result<bool, StoreError> {
+        if let Some(group) = self.losses.as_mut().and_then(|jobs| jobs.pop()) { return self.merge_losses(&group); }
         let Some(work) = self.work.take() else { return Err(StoreError::Invalid); };
         let draft = work.merger.finish().map_err(of_compact)?;
         let first = *work.inputs.first().ok_or(StoreError::Invalid)?;
@@ -311,12 +415,14 @@ impl Compactor {
         Ok(pending)
     }
 
-    // Loss-only footers have no source to roll up. Keep their original
-    // interval until even an hourly query can no longer reach it.
+    // A replacement can retire its inputs immediately. A surviving
+    // loss-only footer must outlive every tier that can still read it.
     fn prunable(&self, infos: &[BlockInfo], now_ms: u64, leased: &BlockSet) -> Result<Vec<usize>, StoreError> {
         let mut gone = prune(infos, &Policy::new(self.retention), now_ms, leased).map_err(of_compact)?;
         let cutoff = now_ms.saturating_sub(self.retention.window_ms(Resolution::OneHour));
-        gone.retain(|at| infos.get(*at).is_some_and(|info| !info.provenance.is_empty() || info.end_ms <= cutoff));
+        let mut replaced = BlockSet::new();
+        for info in infos { if info.provenance.is_empty() { replaced.insert_all(&info.replaces).map_err(of_compact)?; } }
+        gone.retain(|at| infos.get(*at).is_some_and(|info| !info.provenance.is_empty() || info.end_ms <= cutoff || replaced.has(info.hash)));
         Ok(gone)
     }
 
@@ -324,7 +430,7 @@ impl Compactor {
     /// deletion, and it checks again against the current listing, time and leases.
     pub fn to_verify(&self, now_ms: u64, leased: &BlockSet) -> Result<Vec<usize>, StoreError> {
         if self.listed.iter().all(|block| block.directory.verified) { return Ok(Vec::new()); }
-        let infos = self.infos()?;
+        let infos = self.infos(true)?;
         let gone = self.prunable(&infos, now_ms, leased)?;
         self.required(&infos, &gone)
     }
@@ -332,16 +438,34 @@ impl Compactor {
     /// The blocks that may be deleted, by their places in the listing. Fail the whole
     /// decision if any replacement, coverage or horizon it uses still needs checking.
     pub fn expired(&self, now_ms: u64, leased: &BlockSet, engine: &crate::engine::Engine) -> Result<crate::expiry::Expiry, StoreError> {
-        let infos = self.infos()?;
+        let infos = self.infos(true)?;
         let gone = self.prunable(&infos, now_ms, leased)?;
         if !self.required(&infos, &gone)?.is_empty() { return Err(StoreError::Invalid); }
         crate::expiry::Expiry::prepare(engine, crate::cold::directory(&self.tenant)?, &infos, gone, self.retention, now_ms)
     }
 
-    /// Takes a block out of the listing that was deleted, so that the next round needn't read all others again.
-    pub fn forget(&mut self, key: &str) { self.listed.retain(|block| block.key.as_str() != key); }
+    /// Reconcile a round in bulk, outside the writer lock. Compare full
+    /// object names even when a tenant has many retained intervals.
+    pub fn forget(&mut self, gone: &mut Vec<String>) -> Result<(), StoreError> {
+        if gone.is_empty() { return Ok(()); }
+        sort(gone)?;
+        self.losses = None;
+        self.listed.retain(|block| gone.binary_search_by(|key| key.cmp(&block.key)).is_err());
+        Ok(())
+    }
 
-    pub fn has(&self, key: &str) -> bool { self.listed.iter().any(|block| block.key.as_str() == key) }
+    pub fn missing(&self, keys: &[String]) -> Result<Vec<usize>, StoreError> {
+        let mut known = Vec::new();
+        for block in &self.listed { known.try_push(block.key.as_str()).map_err(|_| StoreError::Allocation)?; }
+        sort(&mut known)?;
+        let mut missing = Vec::new();
+        for (at, key) in keys.iter().enumerate() {
+            if known.binary_search_by(|name| (*name).cmp(key.as_str())).is_err() {
+                missing.try_push(at).map_err(|_| StoreError::Allocation)?;
+            }
+        }
+        Ok(missing)
+    }
 
     pub fn len(&self) -> usize { self.listed.len() }
     pub fn key(&self, block: usize) -> Option<&str> { Some(self.listed.get(block)?.key.as_str()) }

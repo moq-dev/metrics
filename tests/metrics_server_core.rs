@@ -1796,10 +1796,14 @@ fn ingest_allocation_refusal_can_only_commit_once_or_halt() {
 // io.prometheus.write.v2.Request with one unscoped counter, encoded
 // as a single literal. Exercise both the parser and durable append.
 fn remote_request(partial: bool) -> Vec<u8> {
+    remote_at(NOW, partial)
+}
+
+fn remote_at(time: u64, partial: bool) -> Vec<u8> {
     let mut series = b"\x0a\x02\x01\x02\x12\x10\x09".to_vec();
     series.extend(7f64.to_le_bytes());
     series.push(16);
-    series.extend(fuzz::varint(NOW));
+    series.extend(fuzz::varint(time));
     if partial {
         // A negative sample with the default timestamp, in the same series.
         series.extend([18, 9, 9]);
@@ -1868,6 +1872,62 @@ fn remote_losses_keep_collector_time_through_rollup() {
     server.flush().unwrap();
     assert!(server.compact("a").unwrap() > 0);
     verify(&mut server);
+}
+
+#[test]
+fn remote_losses_compact_by_retained_bucket() {
+    let settings = format!("{SETTINGS}\nraw-ms 7200000\nminute-ms 21600000\nhour-ms 43200000");
+    let first = NOW.div_ceil(HOUR) * HOUR;
+    // The clean stream has identical samples. Subtract its block count to
+    // measure just the loss footers, independent of sample merge geometry.
+    let run = |partial| {
+        let mut server = server(&settings);
+        let mut now = NOW;
+        for minute in [1, 3, 5, 7, 9, 11] {
+            for second in [0, 15, 30, 45] {
+                let t = first + minute * MINUTE + second * SECOND;
+                wait(&mut server, &mut now, t);
+                let send = remote_at(t, partial);
+                let reply = server.respond(&send).unwrap().unwrap();
+                assert_eq!(read(&reply).0, if partial { 400 } else { 204 });
+                assert_eq!(server.respond(&send).unwrap().unwrap(), reply);
+                server.flush().unwrap();
+            }
+        }
+        let mut counts = Vec::new();
+        for (hours, every, width, buckets) in [
+            (1, "1s", SECOND, vec![(60, true), (61, false), (75, true)]),
+            (4, "1m", MINUTE, vec![(1, true), (2, false), (3, true)]),
+            (9, "1h", HOUR, vec![(0, true), (1, false)]),
+            (14, "1h", HOUR, vec![]),
+        ] {
+            wait(&mut server, &mut now, first + hours * HOUR);
+            let mut later = Frame::new(hours);
+            later.delta(now, "a", "other", "", 1);
+            server.push(1, "", &later.encode()).unwrap();
+            server.flush().unwrap();
+            server.compact("a").unwrap();
+            counts.push(server.block_count());
+            let query = format!(
+                "metrics('a', 'hits') | increase({every}) | sum | every {every} | stale {every}"
+            );
+            for (bucket, marked) in buckets {
+                let end = first + (bucket + 1) * width;
+                let result = ask(&mut server, &query, end, Some(end + 1));
+                let flags = result.get("quality").get("flags").items();
+                assert_eq!(flags.len(), usize::from(partial && marked), "{result:?}");
+                if partial && marked {
+                    assert_eq!(flags[0].str(), "type_mismatch_skipped");
+                }
+            }
+        }
+        counts
+    };
+    let clean = run(false);
+    let lossy = run(true);
+    for ((all, samples), marks) in lossy.iter().zip(clean).zip([24, 6, 1, 0]) {
+        assert_eq!(*all, samples + marks, "{lossy:?}");
+    }
 }
 
 #[test]

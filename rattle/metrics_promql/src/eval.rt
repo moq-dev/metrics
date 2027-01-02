@@ -296,6 +296,28 @@ pub(crate) fn charge(left: &mut usize, units: usize) -> Result<(), QueryError>
     Ok(())
 }
 
+/// A dropped sample identifies only its exact scope. Each selector must
+/// satisfy all its scope matchers, including those omitted by pushdown.
+pub fn loss_quality(leaves: &[&Selector], losses: &[(String, DataQuality)], work: &mut usize) -> Result<DataQuality, QueryError> {
+    let mut scratch = crate::regex::Scratch::new();
+    let mut quality = DataQuality::EXACT;
+    for (scope, mark) in losses {
+        let mut selected = leaves.is_empty();
+        for leaf in leaves {
+            let mut matches = true;
+            for matcher in &leaf.matchers {
+                if matcher.key.as_str() == "moq_scope" && !matcher.accepts(scope.as_str(), work, &mut scratch)? {
+                    matches = false;
+                    break;
+                }
+            }
+            if matches { selected = true; break; }
+        }
+        if selected { quality = quality.union(*mark); }
+    }
+    Ok(quality)
+}
+
 fn named(leaf: &Selector, item: &Series, work: &mut usize, scratch: &mut crate::regex::Scratch) -> Result<bool, QueryError> {
     if !leaf.name.is_empty() && leaf.name != item.name { return Ok(false); }
     for m in &leaf.matchers {

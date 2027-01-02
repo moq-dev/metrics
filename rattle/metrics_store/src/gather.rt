@@ -208,6 +208,7 @@ pub(crate) struct Gather {
     /// The events that were counted or taken, or that a rollup has, and when each was.
     seen: Table<u64>,
     marks: Table<(String, DataQuality)>,
+    losses: Table<(String, DataQuality)>,
     bytes: u64,
     max_series: usize,
     points_left: usize,
@@ -235,7 +236,7 @@ pub(crate) struct Gathering {
 }
 
 impl Gather {
-    pub(crate) fn new(seeds: SeededState) -> Gather { Gather { seeds, heads: BTreeMap::new(), series: Vec::new(), events: Vec::new(), seen: Table::new(), marks: Table::new(), bytes: 0, max_series: MAX_ITEMS, points_left: MAX_ITEMS, last_ms: None } }
+    pub(crate) fn new(seeds: SeededState) -> Gather { Gather { seeds, heads: BTreeMap::new(), series: Vec::new(), events: Vec::new(), seen: Table::new(), marks: Table::new(), losses: Table::new(), bytes: 0, max_series: MAX_ITEMS, points_left: MAX_ITEMS, last_ms: None } }
 
     pub(crate) fn restrict(&mut self, series: usize, points: usize) {
         self.max_series = self.max_series.min(series);
@@ -246,11 +247,29 @@ impl Gather {
 
     /// Notes what is wrong at a scope. The empty one is the root.
     pub(crate) fn mark(&mut self, scope: &str, quality: DataQuality) -> Result<(), QueryError> {
+        self.note(scope, quality, false)
+    }
+
+    pub(crate) fn note(&mut self, scope: &str, quality: DataQuality, loss: bool) -> Result<(), QueryError> {
         if quality.is_exact() { return Ok(()); }
         let id = BlockHash::of(scope.as_bytes()).map_err(of_block)?;
-        if let Some(known) = self.marks.get_mut(id) { known.1 = known.1.union(quality); return Ok(()); }
-        self.charge(ITEM_BYTES.saturating_add(scope.len() as u64))?;
-        self.marks.insert(id, (copy_text(scope).map_err(of_store)?, quality)).map_err(of_store)
+        let marks = if loss { &mut self.losses } else { &mut self.marks };
+        if let Some(known) = marks.get_mut(id) {
+            if known.0.as_str() != scope { return Err(QueryError::Invalid); }
+            known.1 = known.1.union(quality);
+            return Ok(());
+        }
+        charge(&mut self.bytes, ITEM_BYTES.saturating_add(scope.len() as u64))?;
+        marks.insert(id, (copy_text(scope).map_err(of_store)?, quality)).map_err(of_store)
+    }
+
+    pub(crate) fn take_losses(&mut self) -> Result<Vec<(String, DataQuality)>, QueryError> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(self.losses.len()).map_err(|_| QueryError::Allocation)?;
+        for (_, loss) in std::mem::replace(&mut self.losses, Table::new()).into_items() {
+            out.try_push(loss).map_err(|_| QueryError::Allocation)?;
+        }
+        Ok(out)
     }
 
     fn see(&mut self, ts_ms: u64) { self.last_ms = Some(self.last_ms.map_or(ts_ms, |last_ms| last_ms.max(ts_ms))); }
@@ -560,11 +579,13 @@ impl Gather {
         }
         let mut quality = DataQuality::EXACT;
         for (_, (_, mark)) in self.marks.into_items() { quality = quality.union(mark); }
+        for (_, (_, mark)) in self.losses.into_items() { quality = quality.union(mark); }
         Ok(Catalog { series, quality })
     }
 
     /// Puts it in order. What shares an instant is put together as a merge would.
-    pub(crate) fn finish(self) -> Result<Gathering, QueryError> {
+    pub(crate) fn finish(mut self) -> Result<Gathering, QueryError> {
+        for (_, (scope, mark)) in std::mem::replace(&mut self.losses, Table::new()).into_items() { self.mark(scope.as_str(), mark)?; }
         let Gather { series: all, events, seen, mut marks, last_ms, .. } = self;
         let mut series = Vec::new();
         let mut ids = Vec::new();

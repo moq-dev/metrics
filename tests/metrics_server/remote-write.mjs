@@ -321,6 +321,26 @@ export function remoteWrite() {
 				for (const name of ["soak0", "soak0/api/child", "soak0/other"]) await read(name, t, []);
 			}
 			await prom(scope, t, [], "other-reader");
+			const interval = { start: t / 1000 - 1, end: t / 1000 };
+			for (const [filter, flags] of [
+				['moq_scope!="soak0/web"', shed],
+				['moq_scope!~"soak0/(web|test)"', shed],
+				['moq_scope=~"soak0/.*",moq_scope!="soak0/api"', mismatch],
+				['moq_scope=~"soak0/(api|test)"', shed],
+				['moq_scope!~"soak0/(web|api)"', []],
+			]) {
+				const query = `level{${filter}}`;
+				for (const [route, args] of [
+					["query", { query, time: t / 1000 }],
+					["query_range", { query, ...interval, step: 1 }],
+					["series", { "match[]": query, ...interval }],
+				]) {
+					const path = "/api/v1/" + route + "?" + new URLSearchParams(args);
+					const result = await call(server, "GET", path, { token: "reader" });
+					assert.equal(result.status, 200, result.text);
+					assert.deepEqual(result.body.warnings ?? [], flags, path + " " + result.text);
+				}
+			}
 		};
 		for (const reply of [await write(server, data), await write(server, data)]) written(reply, 400, 2);
 		assert.equal((await health(server)).unflushed_records, 1);

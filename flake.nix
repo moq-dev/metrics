@@ -86,6 +86,7 @@
               pkgs.webpack-cli
               # tests/metrics_promql.mjs compares PromQL answers with Prometheus through promtool.
               pkgs.prometheus.cli
+              pkgs.flock
               # tests/metrics_server.rs makes certificates with it.
               pkgs.openssl
             ]

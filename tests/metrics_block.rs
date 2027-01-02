@@ -743,7 +743,7 @@ fn event_places(index: &Index, at: usize, block: &[u8]) -> Vec<(String, u64)> {
 
 #[test]
 fn blocks_give_back_what_went_in() {
-    for seed in 0..400 {
+    for seed in fuzz::seed_range(0, 400) {
         let wanted = random(seed);
         let block = build(&wanted, seed);
         assert_eq!(verify(&block.bytes), Ok(block.hash), "seed {seed}");
@@ -835,7 +835,7 @@ const TRAILER: usize = 40;
 #[test]
 fn postings_select_what_a_scan_does() {
     let mut hits = 0;
-    for seed in 0..200 {
+    for seed in fuzz::seed_range(0, 200) {
         let block = build(&random(seed), seed);
         let index = Index::open(&block.bytes, block.bytes.len() as u64).unwrap();
         let rng = &mut Rng::new(seed + 1000);
@@ -900,17 +900,19 @@ fn postings_select_what_a_scan_does() {
         }
         assert_eq!(index.place(index.chunk_count()), None);
     }
-    assert!(
-        hits > 1000,
-        "the queries have to find something, not {hits}"
-    );
+    if fuzz::is_full(200) {
+        assert!(
+            hits > 1000,
+            "the queries have to find something, not {hits}"
+        );
+    }
 }
 
 /// `select_events` against the events that each page has.
 #[test]
 fn event_pages_are_picked_by_scope_and_time() {
     let (mut picked, mut skipped) = (0, 0);
-    for seed in 0..200 {
+    for seed in fuzz::seed_range(0, 200) {
         let block = build(&random(seed), seed);
         let index = Index::open(&block.bytes, block.bytes.len() as u64).unwrap();
         let pages: Vec<_> = (0..index.event_page_count())
@@ -943,10 +945,12 @@ fn event_pages_are_picked_by_scope_and_time() {
             assert!(!chosen.has(pages.len()));
         }
     }
-    assert!(
-        picked > 1000 && skipped > 1000,
-        "picked {picked} and skipped {skipped}"
-    );
+    if fuzz::is_full(200) {
+        assert!(
+            picked > 1000 && skipped > 1000,
+            "picked {picked} and skipped {skipped}"
+        );
+    }
 }
 
 /// What would pass the limit of a page goes to the next one, however many items a page may have.
@@ -2375,7 +2379,7 @@ fn a_page_has_the_bytes_that_the_readme_says() {
 fn scaled_floats_come_back_bit_for_bit() {
     let rng = &mut Rng::new(5);
     let mut scaled = 0;
-    for _ in 0..20_000 {
+    for _ in 0..fuzz::iterations(20_000) {
         let decimals = rng.below(12) as i32;
         let values: Vec<f64> = (0..4)
             .map(|_| {
@@ -2411,7 +2415,9 @@ fn scaled_floats_come_back_bit_for_bit() {
             );
         }
     }
-    assert!(scaled > 5000, "{scaled}");
+    if fuzz::is_full(20_000) {
+        assert!(scaled > 5000, "{scaled}");
+    }
     // Zero has a sign, which an integer hasn't.
     let zeros = Values::reals(vec![Finite::new(-0.0).unwrap()]).unwrap();
     assert!(matches!(zeros, Values::Reals(_)));

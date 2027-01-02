@@ -13,7 +13,7 @@ Decided 2027-01-02 (`Maintainer:`, `/quest-plan` vision update `kixel-ai/quest#3
 
 Steps:
 - **Selective `-C opt-level=1` in `just test-crate`:**
-  - Compile the generated crate library, its `others` dependencies, and the Rust test binary with `-C opt-level=1 -C debug-assertions=on -C overflow-checks=on` for execution-bound crates (`metrics_otlp`, `metrics_promql`, `metrics_compact`, `metrics_store`, `metrics_query`, `metrics_block`, `metrics_prom`, `metrics_live`, `metrics_wire`, `metrics_ring`), while keeping compile-bound crates whose `-O0` test runtime is already < 3 s (`metrics_server_core`, `metrics_serve`, `metrics_sdk`, `metrics_core`, `metrics_sketch`, `metrics_alert`) at `-O0` (verify each crate's compile + test total on ARM64 and x86-64 and keep only measured wins).
+  - Compile the generated crate library, its `others` dependencies, and the Rust test binary with `-C opt-level=1 -C debug-assertions=on -C overflow-checks=on` for measured wins (`metrics_otlp`, `metrics_promql`, `metrics_compact`, `metrics_store`, `metrics_query`, `metrics_block`, `metrics_prom`, `metrics_wire`), while keeping `metrics_live` and `metrics_ring` at `-O0` because their ARM64 wall totals regressed (and keeping compile-bound crates whose `-O0` test runtime is already < 3 s at `-O0`). The full table is in `## Validation`. Cross-platform verification on x86-64 remains a required follow-up before settling these defaults, and those measurements are unavailable on this ARM64-only host.
   - `rustc` turns overflow checks and debug assertions off above level 0, so keep both on. Measured on x86-64, they cost little: `metrics_otlp` tests take 1.15 s instead of 1.00 s, `metrics_query` 0.28 s instead of 0.18 s, and `metrics_compact` 1.6 s either way.
 - **Share compiled `others` `.rlib`s across `just test-crate` runs:**
   - Today `just test-crate` emits and compiles `metrics_wire` 3× (`test-wire`, `test-server-core`, `test-store`) and `metrics_block`, `metrics_live`, `metrics_otlp`, `metrics_ring` 2× each inside private `.tmp/crates/<crate>/deps/` folders.
@@ -27,6 +27,24 @@ Steps:
 - **Verification:**
   - Measure before/after wall-clock and CPU per crate via `nix develop --command just test` and record the per-crate table in `## Validation`.
   - Confirm a deep `METRICS_FUZZ_SCALE` run passes, that default case counts are unchanged, and `nix develop .#check --command just check` + `nix develop --command just ci` pass.
+
+### Validation
+
+Measured with five alternating `-O0`/`-O1` pairs per crate through `quest gate`, clearing the crate and shared rlib outputs before each run. Times are compile plus native test wall seconds and process CPU seconds, shown as median [range]. Hardware class was ARM Neoverse-V3, 128 cores, Linux aarch64. x86-64 measurements are unavailable on this host.
+
+| crate | `-O0` wall / CPU | `-O1` wall / CPU | decision |
+| --- | --- | --- | --- |
+| `metrics_otlp` | 33.789 [33.488–34.076] / 65.199 [65.096–65.267] | 9.155 [8.911–9.446] / 11.247 [11.164–11.276] | O1 |
+| `metrics_promql` | 46.965 [44.723–47.532] / 141.777 [140.985–142.144] | 21.248 [20.065–21.717] / 23.671 [23.099–24.027] | O1 |
+| `metrics_compact` | 42.662 [42.451–43.519] / 165.245 [164.652–165.638] | 15.967 [15.530–16.426] / 26.545 [26.260–27.072] | O1 |
+| `metrics_store` | 60.368 [58.891–62.213] / 180.237 [178.933–181.263] | 57.246 [55.142–61.098] / 63.001 [61.738–64.280] | O1 |
+| `metrics_query` | 21.142 [20.903–21.567] / 20.915 [20.896–20.984] | 3.344 [3.235–3.562] / 3.453 [3.384–3.501] | O1 |
+| `metrics_block` | 15.562 [14.848–15.798] / 37.591 [37.344–37.714] | 9.054 [8.671–9.891] / 12.076 [11.814–12.483] | O1 |
+| `metrics_prom` | 12.387 [12.219–12.555] / 21.451 [21.422–21.528] | 6.434 [6.279–6.582] / 7.680 [7.501–7.738] | O1 |
+| `metrics_live` | 13.160 [12.140–14.221] / 29.295 [28.710–29.563] | 15.822 [14.035–20.884] / 18.585 [17.379–19.252] | O0 |
+| `metrics_wire` | 6.338 [6.202–6.791] / 14.858 [14.794–15.052] | 4.824 [4.534–4.934] / 5.529 [5.430–5.593] | O1 |
+| `metrics_ring` | 9.812 [9.226–10.149] / 12.352 [12.192–12.403] | 14.774 [14.391–15.051] / 14.967 [14.892–15.270] | O0 |
+
 
 ## Related
 

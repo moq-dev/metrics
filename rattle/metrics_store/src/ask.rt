@@ -1,10 +1,11 @@
 //! What a reader asks for, and what each series and event is to it. The live tail answers a plan by the same rules.
 
 ghost { use Rattle.metrics_core.types as core_types };
+ghost { use Rattle.metrics_core.specs as core_specs };
 
 use metrics_block::{BlockError, Header, Index, Label, OverflowClass, Query, Selection, SeriesKind};
 use metrics_compact::CompactError;
-use metrics_core::{DataQuality, Grant, Scope, ScopeSelector, TimeRange};
+use metrics_core::{DataQuality, Grant, ReadGrant, Scope, ScopeSelector, TimeRange, is_system_scope};
 use metrics_live::route::{Match, Place, is_beside, place_of};
 use metrics_query::{AuthorizedPlan, LabelPredicate, Plan, PredicateOp, QueryError, QueryKind, RateOp, SignalKind, SignalOperatorMatrix, matches_labels};
 use metrics_query::ast::{Glob, Predicates, MAX_PREDICATES};
@@ -71,7 +72,7 @@ impl Filter {
 /// A scan of series as they are, for PromQL and operators of the store. Nothing is aggregated.
 #[derive(Drop)]
 pub struct RawScan {
-    grant: Grant,
+    access: ReadGrant,
     selector: Option<ScopeSelector>,
     first: Filter,
     alternatives: Vec<Filter>,
@@ -82,13 +83,13 @@ pub struct RawScan {
 }
 
 impl RawScan {
-    /// Without a selector this is of every scope and of what overflowed at the root, which only the root grant may see.
-    pub fn new(grant: Grant, selector: Option<ScopeSelector>, name: Option<String>, predicates: Vec<LabelPredicate>, step_ms: u64, window_ms: u64, operator: RawOperator) -> Result<RawScan, QueryError> {
-        let is_allowed = match &selector { Some(selector) => grant.allows_selector(selector), None => matches!(grant, Grant::Root) };
+    /// Without a selector this is of every scope allowed by `access` and of root overflow, which only a root grant may see.
+    pub fn new(access: ReadGrant, selector: Option<ScopeSelector>, name: Option<String>, predicates: Vec<LabelPredicate>, step_ms: u64, window_ms: u64, operator: RawOperator) -> Result<RawScan, QueryError> {
+        let is_allowed = match &selector { Some(selector) => access.allows_selector(selector), None => access.allows_root_overflow() };
         if !is_allowed { return Err(QueryError::Unauthorized); }
         if step_ms == 0 || window_ms == 0 { return Err(QueryError::Invalid); }
         if predicates.len() > MAX_PREDICATES { return Err(QueryError::Limit); }
-        Ok(RawScan { grant, selector, first: Filter { name, predicates: Predicates::new(predicates)?, scope: None, path: None }, alternatives: Vec::new(), names_only: false, step_ms, window_ms, operator })
+        Ok(RawScan { access, selector, first: Filter { name, predicates: Predicates::new(predicates)?, scope: None, path: None }, alternatives: Vec::new(), names_only: false, step_ms, window_ms, operator })
     }
 
     /// An OR of necessary restrictions over the same grant, range and snapshot.
@@ -121,8 +122,8 @@ impl RawScan {
     }
 
     fn place(&self, scope: &Scope, is_overflow: bool) -> Place {
+        if !self.access.allows(scope) { return Place::Elsewhere; }
         let Some(selector) = &self.selector else { return Place::Selected; };
-        if !self.grant.allows(scope) { return Place::Elsewhere; }
         if selector.matches_scope(scope, is_overflow) { return Place::Selected; }
         if is_overflow && is_beside(selector, scope.as_str()) { Place::Beside } else { Place::Elsewhere }
     }
@@ -160,13 +161,25 @@ pub fn allows_width(plan: &AuthorizedPlan, width_ms: u64) -> bool {
 impl<'a> Ask<'a> {
     /// Whether to inspect root overflow series for a possible match. Root marks have no such evidence.
     pub(crate) fn includes_root(&self) -> bool {
-        match self { Ask::Scan(scan) => scan.grant.allows_root_overflow(), Ask::Plan(_) => true }
+        match self { Ask::Scan(scan) => scan.access.allows_root_overflow(), Ask::Plan(_) => true }
     }
 
-    /// Skip every prefix outside a raw scan's grant before copying its ring samples or marks.
-    pub(crate) fn includes_scope(&self, scope: &str) -> bool {
+    /// Whether the `.self` partition may participate in this read.
+    pub(crate) fn includes_system(&self) -> bool {
+        match self { Ask::Scan(scan) => scan.access.allows_system(), Ask::Plan(_) => true }
+    }
+
+    /// Skip every prefix outside a raw scan's authority before copying its ring samples or marks.
+    pub(crate) fn includes_scope(&self, scope: &str) -> bool
+        ensures non_system {
+            (scan : _) → self.now ≡ types.ask-Ask.Scan scan →
+            ¬ (scan.now.access.role ≡ core_types.scope-PrincipalRole.System) →
+            core_specs.system_scope scope.now ≡ true → result ≡ false
+        }
+    {
         if let Ask::Scan(scan) = self {
-            if let Grant::Prefix(prefix) = &scan.grant { return metrics_core::scope::at_boundary(prefix.as_str(), scope); }
+            if !scope.is_empty() && !scan.access.allows_system() && is_system_scope(scope) { return false; }
+            if let Grant::Prefix(prefix) = scan.access.grant() { return metrics_core::scope::at_boundary(prefix.as_str(), scope); }
         }
         true
     }
@@ -237,12 +250,17 @@ impl<'a> Ask<'a> {
     pub(crate) fn part_of(&self, scope: &str, quality: DataQuality) -> DataQuality
         ensures root {
             scope.now ≡ [] → ¬ (result.field-0 ≡ 0) →
-            (scan : _) × (self.now ≡ types.ask-Ask.Scan scan) × (scan.now.selector ≡ None) × (scan.now.grant ≡ core_types.scope-Grant.Root)
+            (scan : _) × (self.now ≡ types.ask-Ask.Scan scan) × (scan.now.selector ≡ None) × (scan.now.access.grant ≡ core_types.scope-Grant.Root)
+        }
+        ensures non_system {
+            (scan : _) → self.now ≡ types.ask-Ask.Scan scan →
+            ¬ (scan.now.access.role ≡ core_types.scope-PrincipalRole.System) →
+            core_specs.system_scope scope.now ≡ true → result.field-0 ≡ 0
         }
     {
         if scope.is_empty() {
             return match self {
-                Ask::Scan(scan) if scan.selector.is_none() && scan.grant.allows_root_overflow() => quality,
+                Ask::Scan(scan) if scan.selector.is_none() && scan.access.allows_root_overflow() => quality,
                 _ => DataQuality::EXACT,
             };
         }

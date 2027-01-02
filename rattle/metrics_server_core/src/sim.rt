@@ -93,7 +93,8 @@ impl Server {
     pub fn reference(&mut self, bytes: &[u8]) -> Result<String, QueryError> {
         let request = parse(bytes).map_err(|_| QueryError::Invalid)?.ok_or(QueryError::Invalid)?;
         let Ok((Route::Query, principal)) = route(&request, &self.auth, None)? else { return Err(QueryError::Unauthorized); };
-        let question = Question::new(&Asked::parse(request.body)?, principal.read()?.grant(), self.engine.now_ms())?;
+        let authority = principal.read()?;
+        let question = Question::new(&Asked::parse(request.body)?, &authority, self.engine.now_ms())?;
         let frame = history(self.engine.open(&question)?, &mut self.objects)?;
         crate::answer::reference(&question, frame, &self.engine.seeds())
     }
@@ -114,10 +115,13 @@ impl Server {
         match route {
             Route::Health => Ok(Response::new(if engine.is_open() { 200 } else { 503 }, health::report(&health::snapshot(engine), "")?)),
             // The simulator exercises the entire HTTP edge. Evaluation needs native math.
-            Route::Prometheus => match crate::prom::Parameters::parse(request.path, request.body) {
-                Ok(_) => crate::prom::error(501, "native_only"),
-                Err(error) => Response::refused(error, true),
-            },
+            Route::Prometheus => {
+                if let Err(error) = principal.read() { return Response::refused(error, true); }
+                match crate::prom::Parameters::parse(request.path, request.body) {
+                    Ok(_) => crate::prom::error(501, "native_only"),
+                    Err(error) => Response::refused(error, true),
+                }
+            }
             Route::Query => {
                 if !engine.is_open() { return Response::error(503, "clock_not_confirmed"); }
                 match answer(engine, objects, request, principal) { Ok(body) => Ok(Response::new(200, body)), Err(error) => Response::refused(error, false) }
@@ -203,7 +207,8 @@ fn compact(engine: &mut Engine, objects: &mut MockStore, tenant: &str) -> Result
 }
 
 fn answer(engine: &mut Engine, objects: &mut MockStore, request: &Request<'_>, principal: &Principal) -> Result<String, QueryError> {
-    let question = Question::new(&Asked::parse(request.body)?, principal.read()?.grant(), engine.now_ms())?;
+    let authority = principal.read()?;
+    let question = Question::new(&Asked::parse(request.body)?, &authority, engine.now_ms())?;
     let frame = history(engine.open(&question)?, objects)?;
     engine.answer(&question, frame)
 }

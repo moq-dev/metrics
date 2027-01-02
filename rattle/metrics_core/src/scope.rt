@@ -147,8 +147,7 @@ impl Scope {
     pub fn is_system_scope(&self) -> bool
         ensures { result ≡ specs.system_scope self.now.text }
     {
-        let path = self.as_str().as_bytes();
-        path == b".self" || path.starts_with(b".self/")
+        is_system_scope(self.as_str())
     }
 
     pub fn as_str(&self) -> &str
@@ -262,20 +261,28 @@ impl Grant {
     }
 }
 
+/// Whether a scope path is `.self` or one of its descendants.
+pub fn is_system_scope(text: &str) -> bool
+    ensures { result ≡ specs.system_scope text.now }
+{
+    let path = text.as_bytes();
+    path == b".self" || path.starts_with(b".self/")
+}
+
 #[repr(u8)]
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub enum PrincipalRole { Tenant, Relay, System }
 
 impl PrincipalRole {
-    /// Read permission in addition to the grant. Relay subscriptions include system scopes.
+    /// Read permission in addition to the grant. Only `System` may read `.self` or its descendants.
     pub fn allows_read(&self, scope: &Scope) -> bool
         ensures system { self.now ≡ types.scope-PrincipalRole.System → result ≡ true }
-        ensures relay { self.now ≡ types.scope-PrincipalRole.Relay → result ≡ true }
+        ensures relay { self.now ≡ types.scope-PrincipalRole.Relay → result ≡ not (specs.system_scope scope.now.text) }
         ensures tenant { self.now ≡ types.scope-PrincipalRole.Tenant → result ≡ not (specs.system_scope scope.now.text) }
     {
         match self {
-            PrincipalRole::Tenant => !scope.is_system_scope(),
-            PrincipalRole::Relay | PrincipalRole::System => true,
+            PrincipalRole::System => true,
+            PrincipalRole::Tenant | PrincipalRole::Relay => !scope.is_system_scope(),
         }
     }
 
@@ -294,6 +301,115 @@ impl PrincipalRole {
                 !scope.is_system_scope() && !(bytes == b"moq" || bytes.starts_with(b"moq."))
             }
         }
+    }
+}
+
+/// A validated `(Grant, PrincipalRole)` pair for reads.
+///
+/// Enforces that `Tenant` never holds `Grant::Root` and only `System` may read `.self`
+/// or its descendants (either by prefix grant or through an unrestricted root read).
+#[derive(Eq, PartialEq, Drop)]
+pub struct ReadGrant {
+    grant: Grant,
+    role: PrincipalRole,
+    ghost valid: {
+        (grant ≡ types.scope-Grant.Root → ¬ (role ≡ types.scope-PrincipalRole.Tenant))
+        × ((p : _) → grant ≡ types.scope-Grant.Prefix p →
+           ¬ (role ≡ types.scope-PrincipalRole.System) → specs.system_scope p.text ≡ false)
+    },
+}
+
+impl ReadGrant {
+    /// Whether `(grant, role)` is a valid credential configuration for reads.
+    pub fn valid(grant: &Grant, role: PrincipalRole) -> bool
+        ensures root_tenant { grant.now ≡ types.scope-Grant.Root → role ≡ types.scope-PrincipalRole.Tenant → result ≡ false }
+        ensures system_prefix {
+            (p : _) → grant.now ≡ types.scope-Grant.Prefix p → ¬ (role ≡ types.scope-PrincipalRole.System) →
+            specs.system_scope p.text ≡ true → result ≡ false
+        }
+    {
+        match grant {
+            Grant::Root => !matches!(role, PrincipalRole::Tenant),
+            Grant::Prefix(scope) => role.allows_read(scope),
+        }
+    }
+
+    /// Construct a validated read grant, refusing tenant root grants and non-system `.self` prefixes.
+    pub fn new(grant: Grant, role: PrincipalRole) -> Option<ReadGrant>
+        ensures root_tenant { grant ≡ types.scope-Grant.Root → role ≡ types.scope-PrincipalRole.Tenant → result ≡ None }
+        ensures system_prefix {
+            (p : _) → grant ≡ types.scope-Grant.Prefix p → ¬ (role ≡ types.scope-PrincipalRole.System) →
+            specs.system_scope p.text ≡ true → result ≡ None
+        }
+        ensures preserves { (r : _) → result ≡ Some r → (r.grant ≡ grant) × (r.role ≡ role) }
+    {
+        if Self::valid(&grant, role) { Some(ReadGrant { grant, role }) } else { None }
+    }
+
+    pub fn grant(&self) -> &Grant
+        ensures { result.now ≡ self.now.grant }
+    { &self.grant }
+
+    pub fn role(&self) -> PrincipalRole
+        ensures { result ≡ self.now.role }
+    { self.role }
+
+    pub fn copy(&self) -> Result<ReadGrant, CoreError>
+        ensures { (r : _) → result ≡ Ok r → (r.grant ≡ self.now.grant) × (r.role ≡ self.now.role) }
+    {
+        let grant = match &self.grant {
+            Grant::Root => Grant::Root,
+            Grant::Prefix(scope) => Grant::Prefix(Scope::parse(scope.as_str())?),
+        };
+        Ok(ReadGrant { grant, role: self.role })
+    }
+
+    pub fn allows_root_overflow(&self) -> bool
+        ensures { result ≡ true → self.now.grant ≡ types.scope-Grant.Root }
+        ensures root { self.now.grant ≡ types.scope-Grant.Root → result ≡ true }
+    {
+        self.grant.allows_root_overflow()
+    }
+
+    /// Whether this read authority may observe `.self` or its descendants at all.
+    pub fn allows_system(&self) -> bool
+        ensures { result ≡ true → self.now.role ≡ types.scope-PrincipalRole.System }
+        ensures system_root { self.now.role ≡ types.scope-PrincipalRole.System → self.now.grant ≡ types.scope-Grant.Root → result ≡ true }
+    {
+        match (&self.grant, self.role) {
+            (Grant::Root, PrincipalRole::System) => true,
+            (Grant::Prefix(p), PrincipalRole::System) => p.is_system_scope(),
+            _ => false,
+        }
+    }
+
+    pub fn allows(&self, scope: &Scope) -> bool
+        ensures prefix { (p : _) → self.now.grant ≡ types.scope-Grant.Prefix p → result ≡ true → specs.boundary_prefix p.text scope.now.text ≡ true }
+        ensures non_system { ¬ (self.now.role ≡ types.scope-PrincipalRole.System) → specs.system_scope scope.now.text ≡ true → result ≡ false }
+        ensures system_root { self.now.grant ≡ types.scope-Grant.Root → self.now.role ≡ types.scope-PrincipalRole.System → result ≡ true }
+    {
+        self.grant.allows(scope) && self.role.allows_read(scope)
+    }
+
+    pub fn allows_selector(&self, selector: &ScopeSelector) -> bool
+        ensures prefix { (p : _) → self.now.grant ≡ types.scope-Grant.Prefix p → result ≡ true → specs.boundary_prefix p.text selector.now.prefix.text ≡ true }
+        ensures non_system { ¬ (self.now.role ≡ types.scope-PrincipalRole.System) → specs.system_scope selector.now.prefix.text ≡ true → result ≡ false }
+        ensures system_root { self.now.grant ≡ types.scope-Grant.Root → self.now.role ≡ types.scope-PrincipalRole.System → result ≡ true }
+    {
+        self.allows(&selector.prefix)
+    }
+
+    /// Whether an explicit exact Prometheus `moq_scope="<scope>"` matcher is permitted.
+    ///
+    /// For `Relay`, naming `.self` or a descendant is explicitly forbidden (403).
+    /// For `Tenant`, out-of-grant matchers stay empty (200), keeping tenant semantics unchanged.
+    /// For `System`, `.self` is permitted.
+    pub fn allows_prom_scope(&self, scope: &str) -> bool
+        ensures relay { self.now.role ≡ types.scope-PrincipalRole.Relay → specs.system_scope scope.now ≡ true → result ≡ false }
+        ensures system { self.now.role ≡ types.scope-PrincipalRole.System → result ≡ true }
+        ensures tenant { self.now.role ≡ types.scope-PrincipalRole.Tenant → result ≡ true }
+    {
+        !matches!(self.role, PrincipalRole::Relay) || !is_system_scope(scope)
     }
 }
 

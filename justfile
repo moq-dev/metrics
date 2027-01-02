@@ -229,3 +229,18 @@ bench-range:
     done
     rustc --edition=2024 -C opt-level=3 tests/bench/range.rs --extern "metrics_wire=$out/libmetrics_wire.rlib" --extern "metrics_server_core=$out/libmetrics_server_core.rlib" -o "$out/bench"
     "$out/bench"
+
+# Measure metrics_store ingest, direct ring reads, startup recovery and cached directories.
+bench-store *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    out=.tmp/bench-store
+    libs=()
+    for crate in metrics_wire metrics_block metrics_store; do
+        snek fetch "$crate"
+        snek rs emit "$crate" --out "$out/$crate"
+        rustc --edition=2024 -C opt-level=3 -C codegen-units=1 --crate-type=lib --crate-name "$crate" "$out/$crate/lib.rs" --out-dir "$out"
+        libs+=(--extern "$crate=$out/lib$crate.rlib")
+    done
+    rustc --edition=2024 -C opt-level=3 tests/bench/store.rs "${libs[@]}" -o "$out/bench"
+    "$out/bench" {{args}}

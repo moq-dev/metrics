@@ -1781,3 +1781,102 @@ fn multi_flush_coverage_eviction_seeds_stream_from_oldest_flush() {
         );
     }
 }
+
+// A record writes each live counter that moved once, before any edit that depends on it. Ends, restarts,
+// new streams and evictions in between must leave the same coverage behind a replay.
+#[test]
+fn merged_counter_edits_leave_the_same_coverage_after_reopening() {
+    fuzz::cases("merged coverage edits", 64, |rng| {
+        let mut config = small(LOGGED);
+        if rng.one_in(2) {
+            config.max_coverage_bytes = 1024 + 512 * rng.below(8);
+        }
+        let names = ["r0", "r1", "r2", "r3", "r4", "r5"];
+        let mut totals = [0u64; 6];
+        let mut batch = 0;
+        let mut ts = NOW;
+        let mut script = Vec::new();
+        for _ in 0..6 {
+            let mut frames = Vec::new();
+            for _ in 0..1 + rng.below(6) {
+                batch += 1;
+                let mut frame = Frame::new(1, batch);
+                for _ in 0..1 + rng.below(5) {
+                    ts += rng.below(3);
+                    let at = rng.below(6) as usize;
+                    frame = if rng.one_in(6) {
+                        frame.sample(
+                            ts,
+                            "a",
+                            names[at],
+                            &[],
+                            wire::SeriesKind::CumulativeCounterInt,
+                            None,
+                            wire::SampleValue::EndOfSeries,
+                        )
+                    } else {
+                        totals[at] = if rng.one_in(8) { 0 } else { totals[at] } + rng.below(9);
+                        let start = rng.one_in(4).then_some(START);
+                        frame.total(ts, "a", names[at], totals[at], start)
+                    };
+                }
+                frames.push(frame.encode());
+            }
+            script.push((frames, rng.one_in(5)));
+        }
+        let world = World::default();
+        let mut driver = world.open(config, NOW).unwrap();
+        for (i, (frames, flush)) in script.iter().enumerate() {
+            let frames: Vec<_> = frames.iter().map(Vec::as_slice).collect();
+            let result = driver.append_all(ts, &system(1), &frames, None);
+            assert_eq!(result, AppendOutcome::Committed);
+            if *flush && i < 5 {
+                driver.flush(ts).unwrap();
+            }
+        }
+        // Recovery flushes what is in the log, like the live store does next.
+        let crashed = World::default();
+        crashed.state().files = world.state().files.clone();
+        crashed.state().objects = world.state().objects.clone();
+        drop(crashed.open(config, ts).unwrap());
+        driver.flush(ts).unwrap();
+        let [live, replayed] = [&world, &crashed].map(|world| {
+            let bytes = world.state().files["checkpoint"].clone();
+            // All but the frame around it and the last write ordinal, which counts the flushes of each.
+            let payload = &bytes[8..bytes.len() - 4];
+            (payload[..25].to_vec(), payload[33..].to_vec())
+        });
+        assert_eq!(live, replayed);
+    });
+}
+
+#[test]
+fn a_record_holds_one_edit_per_moved_counter() {
+    let logged = |frames: u64| {
+        let world = World::default();
+        let mut driver = world.open(small(LOGGED), NOW).unwrap();
+        let first = Frame::new(1, 1).total(NOW, "a", "requests", 1, Some(START));
+        commit(&mut driver, NOW, &system(1), &first.encode());
+        let log = || -> usize {
+            let files = world.files_ending(".log");
+            files
+                .iter()
+                .map(|name| world.state().files[name].len())
+                .sum()
+        };
+        let before = log();
+        let frames: Vec<_> = (0..frames)
+            .map(|i| {
+                Frame::new(1, 2 + i)
+                    .total(NOW + 1 + i, "a", "requests", 2 + i, Some(START))
+                    .encode()
+            })
+            .collect();
+        let frames: Vec<_> = frames.iter().map(Vec::as_slice).collect();
+        let result = driver.append_all(NOW + 9, &system(1), &frames, None);
+        assert_eq!(result, AppendOutcome::Committed);
+        log() - before
+    };
+    // Every edit names its stream by a 32-byte digest.
+    assert!(logged(8) - logged(1) < 7 * 32);
+}

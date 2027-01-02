@@ -755,7 +755,8 @@ impl HotRing {
     /// late. Gives `false` and changes nothing if the stream is already that far.
     ///
     /// The labels are as for `find_series`. Readers see the series once it has a sample.
-    /// Without room for it, streams from before the snapshot count as seen, so its next sample adds nothing.
+    /// On Limit the time is remembered and any older resident snapshot is
+    /// discarded. The next sample of the same lifetime adds nothing.
     /// This is for the collector's own storage, and checks no grant.
     pub fn seed_cumulative_baseline(&mut self, scope: &metrics_core::Scope, name: &str, labels: Stamped<'_>, start_ms: Option<u64>, last_ms: u64, last: SamplePointValue<'_>, ended: bool) -> Result<bool, RingError>
         ensures repaid { specs.ledger.Repays self.old self.new }
@@ -763,7 +764,7 @@ impl HotRing {
         let mut log = Journal::new();
         let start = self.mark(&log);
         let result = self.seed_into(&mut log, scope, name, labels, start_ms, last_ms, last, ended, false);
-        if result.is_ok() { self.commit(&log, 0, log.len()); } else { self.undo(&mut log, start); }
+        if matches!(result, Ok(_) | Err(RingError::Limit)) { self.commit(&log, 0, log.len()); } else { self.undo(&mut log, start); }
         result
     }
 
@@ -798,13 +799,15 @@ impl HotRing {
             // Rebase replaces the previous snapshot. It refunds those buckets before
             // charging the new ones, and rollback restores them in the opposite order.
             let credit = found.and_then(|id| self.tables.series_of(id)).map_or(0, |series| adapter::heap_of(&series.last_histogram));
-            if self.tables.budget.left().saturating_add(credit) < adapter::heap_bytes(buckets) {
-                self.forget_seed(last_ms);
-                return Err(RingError::Limit);
-            }
-            let Ok(copy) = adapter::copy(buckets) else { self.forget_seed(last_ms); return Err(RingError::AllocationFailed); };
-            Some(copy)
+            if self.tables.budget.left().saturating_add(credit) >= adapter::heap_bytes(buckets) {
+                Some(adapter::copy(buckets).map_err(|_| RingError::AllocationFailed)?)
+            } else { None }
         } else { None };
+        // The watermark alone cannot protect a resident stream. A later
+        // sample would still subtract its stale buckets and count history
+        // again. Journal the removal just like any other replacement.
+        let limited = buckets.is_some() && snapshot.is_none();
+        if limited && found.is_none() { self.forget_seed(last_ms); return Err(RingError::Limit); }
         let seated = match found { Some(id) => Ok(id), None => self.seat(log, &identity, adapter::heap_of(&snapshot)) };
         match seated {
             Ok(id) => {
@@ -814,11 +817,12 @@ impl HotRing {
                     None => None,
                 };
                 if !log.note(Op::State(id, series.state)) { return Err(RingError::AllocationFailed); }
-                if snapshot.is_some() && !log.note(Op::Snapshot(id, old)) { return Err(RingError::AllocationFailed); }
+                if buckets.is_some() && !log.note(Op::Snapshot(id, old)) { return Err(RingError::AllocationFailed); }
                 self.rebase(id, start_ms, last_ms, value, snapshot, ended, confirmed);
+                if limited { self.forget_seed(last_ms); return Err(RingError::Limit); }
                 Ok(true)
             }
-            Err(error) => { self.forget_seed(last_ms); Err(error) }
+            Err(error) => { if error == RingError::Limit { self.forget_seed(last_ms); } Err(error) }
         }
     }
 
@@ -844,7 +848,7 @@ impl HotRing {
     fn rebase(&mut self, id: SeriesId, start_ms: Option<u64>, last_ms: u64, value: Option<CounterValue>, snapshot: Option<ExpHistogram>, ended: bool, confirmed: bool)
         ensures repaid { specs.ledger.Repays self.old self.new }
     {
-        if let Some(copy) = snapshot { self.undo_one(Op::Snapshot(id, Some(copy))); }
+        if value.is_none() { self.undo_one(Op::Snapshot(id, snapshot)); }
         self.tables.set_baseline(id, start_ms, last_ms, value, ended, confirmed);
     }
 }

@@ -3579,7 +3579,15 @@ fn rebasing_credits_one_snapshot_and_a_real_refusal_remembers_the_time() {
     assert_eq!(f.ring.memory_bytes(), empty + one);
     let wider = histogram(2, 0, 10., &[(0, 3), (2, 3), (4, 4)]);
     assert_eq!(seed(&mut f, NOW, &wider), Err(RingError::Limit));
-    assert_eq!(f.ring.memory_bytes(), empty + one);
+    // A standalone recovery seed releases the stale buckets, while the
+    // newer time still rules out restoring the previous snapshot.
+    assert!(f.ring.memory_bytes() < empty + one);
+    assert_eq!(seed(&mut f, NOW, &second), Ok(false));
+    let later = SampleValue::Histogram(histogram(2, 0, 11., &[(0, 11)]));
+    assert_eq!(f.send(NOW + 1, "a", "h", &[], since(1), later).stored, 1);
+    let key = f.only("a", false, "h");
+    assert_eq!(f.ring.point_kind(key, 0), Some(PointKind::Baseline));
+    assert_eq!(f.total(key), 0);
     // Free the one slot. An unrelated lifetime that predates the failed
     // snapshot must start at a baseline even though it has no tombstone.
     f.now += 10_000_000;

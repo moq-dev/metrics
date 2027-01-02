@@ -205,7 +205,7 @@ fn close(window: &mut Window, coverage: &mut Coverage, staged: &mut Staged, batc
         staged.end(&work.stream, batch, ts)?;
         last.ts_ms = ts;
         last.ended = true;
-        advance_resident(window, &work.stream, &last)?;
+        advance_resident(window, staged, batch, &work.stream, &last)?;
     }
     if coverage.get(id).is_none() {
         return coverage.cover(id, span.first.copy()?, last, span.has_reset || interior);
@@ -215,12 +215,12 @@ fn close(window: &mut Window, coverage: &mut Coverage, staged: &mut Staged, batc
 
 /// Coverage can forget this stream before catch_up runs. Its resident
 /// baseline must already reflect the totals and ends that were counted.
-fn advance_resident(window: &mut Window, stream: &Stream<'_>, last: &Anchor) -> Result<(), StoreError> {
+fn advance_resident(window: &mut Window, staged: &mut Staged, batch: BlockHash, stream: &Stream<'_>, last: &Anchor) -> Result<(), StoreError> {
     if window.get().find_series(stream.scope, stream.name, stream.labels, stream.kind).is_none() { return Ok(()); }
     match window.seed(stream.scope, stream.name, stream.labels, last.start_ms, last.ts_ms, last.value.as_point(), last.ended, last.start_confirmed) {
         Ok(_) => Ok(()),
         Err(RingError::AllocationFailed) => Err(StoreError::Allocation),
-        Err(RingError::Limit) => Err(StoreError::Limit),
+        Err(RingError::Limit) => staged.mark(stream.scope.as_str(), batch, last.ts_ms, DataQuality::LATE_OR_LAGGED),
         Err(_) => Err(StoreError::Invalid),
     }
 }
@@ -384,7 +384,7 @@ fn stage_series(window: &mut Window, coverage: &mut Coverage, staged: &mut Stage
     // A backfill adds no new baseline. The first anchor may be a synthetic
     // zero at exactly the time of the live total.
     if work.counted.map_or(true, |(_, end)| last.ts_ms > end) { staged.note_latest(stream, last.copy()?)?; }
-    advance_resident(window, stream, &last)?;
+    advance_resident(window, staged, batch, stream, &last)?;
     if !work.ends.is_empty() {
         work.baseline = Some(Span { first: first.copy()?, last: last.copy()?, has_reset });
     }

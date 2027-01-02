@@ -84,6 +84,8 @@ A start carried forward from an earlier snapshot can identify a repeated lifetim
 
 The writer takes the anchors for every stream in a historical frame before updating coverage. It records end-only streams first, so a closure that no longer fits in coverage advances the durable watermark before the new totals are installed.
 
+If a newer historical histogram outgrows the ring, the store still commits the import. The ring discards the old buckets and remembers the time of the new snapshot. The next live report of that lifetime supplies a baseline and adds zero. Growth since the import may be lost, so the store marks the scope `LATE_OR_LAGGED`. Aborting the write restores the old snapshot and budget.
+
 Live uncertainty reaches current followers on their next frame. The stored warning uses the input batch digest even if it is the only item outside the ring. This lets a range reader or compaction identify its source after a flush or a restart.
 
 The first end closes a cumulative span even when the marker comes in its own import. Further ends count as handled but add no closing row until an accepted snapshot reopens the stream. The first snapshot without a start after an end supplies a new baseline. When the previous start is unknown, an explicit start must be later than the end to identify a new lifetime.

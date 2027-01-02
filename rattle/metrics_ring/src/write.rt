@@ -165,6 +165,7 @@ fn resolve(ring: &HotRing, log: &Journal, start: usize, before: CommitSummary, a
     }
     let mut ended = 0u8;
     let mut prior = None;
+    let mut missing_buckets = false;
     for at in start..log.len() {
         match log.get(at)? {
             // Preserve the store's byte budget for outstanding Delta buckets.
@@ -179,6 +180,7 @@ fn resolve(ring: &HotRing, log: &Journal, start: usize, before: CommitSummary, a
                 *trace.displaced.get_mut(index)? = at;
             }
             Op::State(_, state) => prior = Some(state),
+            Op::Snapshot(_, None) => missing_buckets = true,
             Op::Joined(_, _, _, _, _) => return Some(Outcome::Stored(at)),
             Op::Pushed(id, delta) => {
                 if let IngestDelta::Point { kind: PointKind::EndOfSeries, .. } = delta {
@@ -188,6 +190,12 @@ fn resolve(ring: &HotRing, log: &Journal, start: usize, before: CommitSummary, a
                     if let IngestDelta::Point { kind: PointKind::Increase, start_ms, .. } = delta {
                         let state = prior?;
                         if crate::series::overlapping_start(state.start_ms, state.start_confirmed, state.last_ms?, *start_ms) {
+                            trace.uncertain.try_push(trace.samples.len()).ok()?;
+                        }
+                    } else if let IngestDelta::Point { kind: PointKind::Baseline, start_ms, .. } = delta {
+                        // A seed without room for its buckets keeps only the
+                        // time. After eviction only the watermark may remain.
+                        if missing_buckets && (prior?.last_ms.is_some() || start_ms.is_some()) {
                             trace.uncertain.try_push(trace.samples.len()).ok()?;
                         }
                     }

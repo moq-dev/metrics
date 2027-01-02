@@ -126,6 +126,27 @@ fn each_failed_allocation_or_cancelled_write_undoes_the_entire_envelope() {
 }
 
 #[test]
+fn refusing_a_wide_import_restores_the_resident_histogram() {
+    let (config, first, history, next) = growing_histogram();
+    let initial = envelope(&[first]);
+    let fresh = || {
+        let mut engine = Engine::new(config, 1, 2, NOW - SECOND).unwrap();
+        engine.apply(NOW - SECOND, &initial).unwrap();
+        engine
+    };
+    let mut engine = fresh();
+    let incoming = envelope(&[history.clone(), wide(3)]);
+    assert_eq!(
+        engine.prepare(NOW, &incoming),
+        Err(StoreError::Backpressure)
+    );
+    // After the later frame refuses, a live retry must still see the
+    // original buckets, time and budget.
+    assert_same_data(engine, fresh(), &envelope(&[next]));
+    check_rollback(fresh, envelope(&[history]));
+}
+
+#[test]
 fn refusing_a_histogram_copy_undoes_the_envelope() {
     let initial = envelope(&[Frame::new(1, 1).delta(NOW, "a", "bytes", 2).encode()]);
     let fresh = || {

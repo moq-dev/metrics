@@ -24,6 +24,46 @@ fn late(stored: &Stored, scope: &str) -> bool {
 }
 
 #[test]
+fn a_wide_import_cannot_leave_a_stale_histogram_in_the_ring() {
+    let (config, first, history, next) = growing_histogram();
+    for evict in [true, false] {
+        let mut config = config;
+        if evict {
+            // Enough for the opening span, too little for the wide snapshot.
+            config.max_coverage_bytes = 1024;
+        }
+        for checkpoint in [None, Some(false), Some(true)] {
+            let world = World::default();
+            let mut d = world.open(config, NOW - SECOND).unwrap();
+            commit(&mut d, NOW - SECOND, &system(1), &first);
+            assert_eq!(d.engine().stream_count(), 1);
+            commit(&mut d, NOW, &system(1), &history);
+            assert_eq!(d.engine().stream_count(), usize::from(!evict));
+            let mut d = recover(&world, d, config, checkpoint);
+            if checkpoint.is_some() {
+                let stored = world.stored();
+                assert_eq!(stored.total("h"), 110);
+                assert!(late(&stored, "a"));
+            }
+            commit(&mut d, NOW, &system(1), &next);
+            d.flush(NOW).unwrap();
+            let stored = world.stored();
+            assert_eq!(stored.total("other"), 7);
+            let mut counts: Vec<_> = stored
+                .of("h")
+                .flat_map(|c| c.counts.iter().copied())
+                .collect();
+            counts.sort_unstable();
+            assert_eq!(counts, [0, 10, 100], "{evict} {checkpoint:?}");
+            assert!(late(&stored, "a"));
+            assert!(!late(&stored, "b"));
+            // Both the import and the live baseline carry their own warning.
+            assert_eq!(stored.all_imports().len(), 2);
+        }
+    }
+}
+
+#[test]
 fn an_inferred_start_cannot_prove_an_overlapping_restart() {
     let at = LONG_AGO;
     let config = small(LOGGED);

@@ -710,7 +710,7 @@ impl HotRing {
         let key = self.series_key(id);
         let origin = self.tables.series_of(id).and_then(|series| self.origin(series.node));
         let Some(series) = self.remove(id) else { return; };
-        if !series.state.is_used && series.state.last.is_none() && series.last_histogram.is_none() { return; }
+        if !series.state.is_used && series.state.last.is_none() && series.last_histogram().is_none() { return; }
         if let (Some(key), Some(origin), true) = (key, origin, series.state.is_used) {
             let cursor = series.points.get(series.points.len().saturating_sub(1)).map_or(0, |point| point.cursor);
             self.deltas.publish(IngestDelta::SeriesEvicted { series: key, origin, cursor });
@@ -795,7 +795,7 @@ impl HotRing {
         let snapshot = if let Some(buckets) = buckets {
             // Rebase replaces the previous snapshot. It refunds those buckets before
             // charging the new ones, and rollback restores them in the opposite order.
-            let credit = found.and_then(|id| self.tables.series_of(id)).map_or(0, |series| adapter::heap_of(&series.last_histogram));
+            let credit = found.and_then(|id| self.tables.series_of(id)).map_or(0, |series| adapter::heap_of_ref(series.last_histogram()));
             if self.tables.budget.left().saturating_add(credit) < adapter::heap_bytes(buckets) {
                 self.forget_seed(last_ms);
                 return Err(RingError::Limit);
@@ -807,7 +807,7 @@ impl HotRing {
         match seated {
             Ok(id) => {
                 let series = self.tables.series_of(id).ok_or(RingError::InvalidKind)?;
-                let old = match &series.last_histogram {
+                let old = match series.last_histogram() {
                     Some(old) => Some(adapter::copy(old).map_err(|_| RingError::AllocationFailed)?),
                     None => None,
                 };

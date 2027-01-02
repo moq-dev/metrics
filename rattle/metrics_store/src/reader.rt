@@ -4,13 +4,13 @@
 //! it says that the plan is made. Then it supplies the pages that are wanted, and gets the answer.
 
 use metrics_block::{BlockHash, Index, Resolution};
-use metrics_compact::provenance::in_write_order;
+use metrics_compact::provenance::ordered_blocks;
 use metrics_compact::rollup::width_ms;
 use metrics_core::{DataQuality, TimeRange};
 use metrics_query::QueryError;
 use crate::ask::{Ask, Judge, Verdict, Wants, of_block, of_compact, of_store};
 use crate::codec::{copy_bytes, copy_text};
-use crate::cold::{BlockCache, Directory, PageSpan, ROOT_PARTITION, partition, read_key};
+use crate::cold::{BlockCache, Directory, PageSpan, ROOT_PARTITION, SYSTEM_PARTITION, partition, read_key};
 use crate::gather::{Gather, Gathering, MAX_ANSWER_BYTES, Name};
 use crate::source::tenant_of;
 use crate::table::Table;
@@ -41,6 +41,7 @@ pub(crate) struct Work { block: usize, page: usize, is_known: bool }
 pub(crate) struct Reader {
     range: TimeRange,
     horizons: RetentionHorizons,
+    exclude_system: bool,
     prefixes: Vec<String>,
     /// Partitions by the digest of their name.
     places: Table<usize>,
@@ -86,15 +87,18 @@ impl Reader {
         let first = match selector { Some(selector) => partition(Some(tenant_of(selector.prefix()))).map_err(of_store)?, None => String::new() };
         prefixes.try_push(first).map_err(|_| QueryError::Allocation)?;
         if selector.is_some() && ask.includes_root() { prefixes.try_push(partition(None).map_err(of_store)?).map_err(|_| QueryError::Allocation)?; }
+        let exclude_system = !ask.includes_system();
         let mut reader = Reader {
-            range, horizons, prefixes, places: Table::new(), partitions: Vec::new(), listed: Vec::new(), next_listed: 0, tiers: Vec::new(),
+            range, horizons, exclude_system, prefixes, places: Table::new(), partitions: Vec::new(), listed: Vec::new(), next_listed: 0, tiers: Vec::new(),
             blocks: Vec::new(), pending: Table::new(), resident_bytes: 0, batches: None, work: Vec::new(), next: 0, is_planned: false, resolution: Resolution::Raw, gather: Gather::new(seeds),
             has_counted: false, has_mismatched: false,
         };
         // Include records even for partitions without blocks. A scoped read
         // needs at most two lookups, never a walk of other tenants.
         if selector.is_none() {
+            let excluded = if exclude_system { Some(BlockHash::of(SYSTEM_PARTITION.as_bytes()).map_err(of_block)?) } else { None };
             for (id, record) in records.items() {
+                if excluded == Some(*id) { continue; }
                 reader.include(*id, false, Intact::of(record, range, now))?;
             }
         } else if !records.is_empty() {
@@ -128,6 +132,7 @@ impl Reader {
     pub(crate) fn offer(&mut self, key: &str) -> Result<(), QueryError> {
         if !self.tiers.is_empty() || self.is_planned || !self.prefixes.iter().any(|prefix| key.starts_with(prefix.as_str())) { return Err(QueryError::Invalid); }
         let parts = read_key(key).ok_or(QueryError::Invalid)?;
+        if self.exclude_system && parts.partition == SYSTEM_PARTITION { return Ok(()); }
         if let Some((at, _)) = self.pending.get(parts.hash) {
             // Publication may have succeeded even if its acknowledgement failed.
             return if self.listed.get(*at).map_or(false, |item| item.key.as_str() == key) { Ok(()) } else { Err(QueryError::Invalid) };
@@ -144,6 +149,7 @@ impl Reader {
     pub(crate) fn add_pending(&mut self, key: &str, bytes: &[u8]) -> Result<(), QueryError> {
         if !self.prefixes.iter().any(|prefix| key.starts_with(prefix.as_str())) { return Ok(()); }
         let parts = read_key(key).ok_or(QueryError::Invalid)?;
+        if self.exclude_system && parts.partition == SYSTEM_PARTITION { return Ok(()); }
         if !overlaps(parts.start_ms, parts.end_ms, &self.range) { return Ok(()); }
         let at = self.listed.len();
         self.offer(key)?;
@@ -170,6 +176,7 @@ impl Reader {
 
     /// Adds what the ring has of a partition and no block has yet.
     pub(crate) fn add_ring(&mut self, partition: &str, index: Index, pages: Vec<Vec<u8>>) -> Result<(), QueryError> {
+        if self.exclude_system && partition == SYSTEM_PARTITION { return Ok(()); }
         let partition = self.partition(partition)?;
         self.add(partition, Block::new(None, index, pages)?)
     }
@@ -307,25 +314,29 @@ impl Reader {
 
     fn is_in_range(&self, block: usize) -> bool { self.blocks.get(block).map_or(false, |block| block.overlaps(&self.range)) }
 
-    /// Only this partition's stored blocks rank its epochs, as in a merge. The ring
-    /// cut is known to follow all the stored writes, even when its last sample is late.
+    /// Legacy epochs are ranked separately in each tenant. The ring cut
+    /// participates in exactly the same ordinal order as a published cut.
     fn written(&self, taken: &[usize], out: &mut Vec<usize>) -> Result<(), QueryError> {
+        if taken.len() == 1 {
+            let at = taken.first().ok_or(QueryError::Invalid)?;
+            if self.is_in_range(*at) { out.try_push(*at).map_err(|_| QueryError::Allocation)?; }
+            return Ok(());
+        }
         let mut blocks = Vec::new();
         let mut places = Vec::new();
-        let mut ring = None;
+        let mut has_ring = false;
         for at in taken {
             let block = self.blocks.get(*at).ok_or(QueryError::Invalid)?;
             if !block.overlaps(&self.range) { continue; }
             if block.stored.is_none() {
-                if ring.is_some() { return Err(QueryError::Invalid); }
-                ring = Some(*at);
-                continue;
+                if has_ring { return Err(QueryError::Invalid); }
+                has_ring = true;
             }
+            let meta = block.index.meta();
             places.try_push(*at).map_err(|_| QueryError::Allocation)?;
-            blocks.try_push((&block.provenance, block.index.meta().end_ms())).map_err(|_| QueryError::Allocation)?;
+            blocks.try_push((&block.provenance, meta.end_ms(), meta.written.map_or(0, |span| span.last), block.stored.map(|it| it.1))).map_err(|_| QueryError::Allocation)?;
         }
-        for place in in_write_order(&blocks).map_err(of_compact)? { out.try_push(*places.get(place).ok_or(QueryError::Invalid)?).map_err(|_| QueryError::Allocation)?; }
-        if let Some(at) = ring { out.try_push(at).map_err(|_| QueryError::Allocation)?; }
+        for place in ordered_blocks(&blocks).map_err(of_compact)? { out.try_push(*places.get(place).ok_or(QueryError::Invalid)?).map_err(|_| QueryError::Allocation)?; }
         Ok(())
     }
 
@@ -501,7 +512,7 @@ impl Reader {
             if let Some(batches) = batches {
                 if batches.measuring { gather.measure(&name, chunk, range, *next, at, batches)?; continue; }
             }
-            gather.take_chunk(&name, chunk, range)?;
+            gather.take_chunk(&name, chunk, range, index.meta().written.map_or(0, |span| span.last))?;
         }
         if cursor != end { return Err(QueryError::Invalid); }
         Ok(())

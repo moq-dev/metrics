@@ -790,7 +790,19 @@ impl HotRing {
         let identity = Identity { scope: scope.as_str(), name, kind, class: SeriesClass::Exact, labels, plan: &[] };
         let found = self.find(&identity);
         if let Some(id) = found {
-            if self.tables.series_of(id).map_or(false, |series| series.state.last_ms.map_or(false, |seen| seen >= last_ms)) { return Ok(false); }
+            let mut state = self.tables.series_of(id).ok_or(RingError::InvalidKind)?.state;
+            // At equal time a pending import can establish a start or close
+            // the baseline. Never replace its value or reopen an ended stream.
+            let learns_start = state.start_ms.is_none() && start_ms.is_some();
+            let learns_end = ended && state.ended_ms != Some(last_ms);
+            if self.writing() && state.last_ms == Some(last_ms) && (learns_start || learns_end) {
+                if !log.note(Op::State(id, state)) { return Err(RingError::AllocationFailed); }
+                if learns_start { state.start_ms = start_ms; }
+                if learns_end { state.ended_ms = Some(last_ms); }
+                self.undo_one(Op::State(id, state));
+                return Ok(true);
+            }
+            if state.last_ms.map_or(false, |seen| seen >= last_ms) { return Ok(false); }
         }
         let snapshot = if let Some(buckets) = buckets {
             // Rebase replaces the previous snapshot. It refunds those buckets before

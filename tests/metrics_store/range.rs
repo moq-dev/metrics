@@ -4,7 +4,7 @@
 
 use crate::alloc;
 use crate::fuzz::{self, Rng};
-use crate::host::{DriverError, StoreDriver};
+use crate::host::{AppendOutcome, DriverError, StoreDriver};
 use crate::world::*;
 use metrics_store::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -592,13 +592,12 @@ impl Fleet {
                     ));
                 }
                 2 => {
-                    // The ring takes no level from before its last one. Of two at one time, nobody can say which was last.
+                    // The ring takes no level from before its last one. Equal times are corrections.
                     let level = rng.below(1000) as i64 - 500;
                     let id = id(scope, "load", &[]);
                     let is_live = ts_ms + window_ms >= self.now_ms;
                     let newest = self.newest.entry(id.clone()).or_default();
-                    let is_there = |sent: &Sent| matches!(sent, Sent::Level(other, at, _) if *other == id && *at == ts_ms);
-                    if is_live && ts_ms <= *newest || self.all.iter().any(is_there) {
+                    if is_live && ts_ms < *newest {
                         continue;
                     }
                     if is_live {
@@ -898,7 +897,7 @@ fn event(ts_ms: u64, scope: &str, run_id: u128, seq: u64) -> Sent {
 fn scan(operator: RawOperator, name: &str, step_ms: u64) -> RawScan {
     let selector = selector(ScopeKind::Recursive, "a");
     RawScan::new(
-        Grant::root(),
+        ReadGrant::new(Grant::root(), PrincipalRole::System).unwrap(),
         Some(selector),
         Some(name.to_owned()),
         Vec::new(),
@@ -1596,7 +1595,7 @@ fn a_refusal_at_the_root_is_only_the_refused_tenants_loss() {
     };
     let root = |driver: &mut StoreDriver| {
         let scan = RawScan::new(
-            Grant::root(),
+            ReadGrant::new(Grant::root(), PrincipalRole::System).unwrap(),
             None,
             Some("load".into()),
             vec![],
@@ -1688,13 +1687,28 @@ fn loss_follows_the_selected_branch_up_to_the_tenant() {
             BTreeMap::from([(String::new(), EXCLUDED)])
         );
         // Selecting a tenant with the root grant is still scoped. Only an unrestricted scan sees everything.
-        for (grant, path, marks, hits) in [
-            (Grant::root(), None, &all, 4),
-            (Grant::root(), Some("b"), &local, 3),
-            (Grant::parse("b").unwrap(), Some("b/busy/x"), &local, 1),
+        for (access, path, marks, hits) in [
+            (
+                ReadGrant::new(Grant::root(), PrincipalRole::System).unwrap(),
+                None,
+                &all,
+                4,
+            ),
+            (
+                ReadGrant::new(Grant::root(), PrincipalRole::System).unwrap(),
+                Some("b"),
+                &local,
+                3,
+            ),
+            (
+                ReadGrant::new(Grant::parse("b").unwrap(), PrincipalRole::Tenant).unwrap(),
+                Some("b/busy/x"),
+                &local,
+                1,
+            ),
         ] {
             let scan = RawScan::new(
-                grant,
+                access,
                 path.map(|s| selector(ScopeKind::Recursive, s)),
                 Some("hits".to_owned()),
                 vec![],
@@ -1910,7 +1924,7 @@ fn what_is_wrong_at_one_scope_says_nothing_of_another() {
             (PredicateOp::Equal("b".into()), false),
         ] {
             let mut narrowed = RawScan::new(
-                Grant::parse("a").unwrap(),
+                ReadGrant::new(Grant::parse("a").unwrap(), PrincipalRole::Tenant).unwrap(),
                 Some(selector(ScopeKind::Recursive, "a")),
                 Some("hits".into()),
                 Vec::new(),
@@ -1933,7 +1947,7 @@ fn what_is_wrong_at_one_scope_says_nothing_of_another() {
             );
         }
         let everything = RawScan::new(
-            Grant::root(),
+            ReadGrant::new(Grant::root(), PrincipalRole::System).unwrap(),
             None,
             Some("hits".to_owned()),
             Vec::new(),
@@ -1961,7 +1975,7 @@ fn what_is_wrong_at_one_scope_says_nothing_of_another() {
     }
     for grant in ["a", "b/c"] {
         let scan = RawScan::new(
-            Grant::parse(grant).unwrap(),
+            ReadGrant::new(Grant::parse(grant).unwrap(), PrincipalRole::Tenant).unwrap(),
             None,
             None,
             Vec::new(),
@@ -1976,7 +1990,7 @@ fn what_is_wrong_at_one_scope_says_nothing_of_another() {
         );
     }
     let other = RawScan::new(
-        Grant::parse("a").unwrap(),
+        ReadGrant::new(Grant::parse("a").unwrap(), PrincipalRole::Tenant).unwrap(),
         Some(selector(ScopeKind::Recursive, "ab")),
         None,
         Vec::new(),
@@ -1985,6 +1999,19 @@ fn what_is_wrong_at_one_scope_says_nothing_of_another() {
         RawOperator::Raw,
     );
     assert_eq!(other.err(), Some(QueryError::Unauthorized));
+    // A relay root scan cannot select `.self` or its descendants explicitly.
+    for path in [".self", ".self/node"] {
+        let denied = RawScan::new(
+            ReadGrant::new(Grant::root(), PrincipalRole::Relay).unwrap(),
+            Some(selector(ScopeKind::Recursive, path)),
+            None,
+            Vec::new(),
+            1,
+            1,
+            RawOperator::Raw,
+        );
+        assert_eq!(denied.err(), Some(QueryError::Unauthorized), "{path}");
+    }
 }
 
 /// A compaction leaves every block alone that somebody still reads, and nobody holds one for longer than that.
@@ -2615,7 +2642,7 @@ fn a_host_in_a_browser_reads_the_same() {
 
 /// One ring flushes a and b together, then advances a alone. A narrow scan sees
 /// just the first flush until a's first three blocks become one longer block.
-fn restarted_gauges(corrected: &str, flush: bool) {
+fn restarted_gauges(corrected: &str, flush: bool, history: bool) {
     let world = World::default();
     let now = NOW + 50;
     let mut driver = world.open(small(LOGGED), now).unwrap();
@@ -2634,8 +2661,13 @@ fn restarted_gauges(corrected: &str, flush: bool) {
         commit(&mut driver, now, &system(1), &frame.encode());
         driver.flush(now).unwrap();
     }
-    drop(driver);
-    let mut driver = world.open(small(LOGGED), now).unwrap();
+    let now = if history {
+        now + HOUR
+    } else {
+        driver = world.open(small(LOGGED), now).unwrap();
+        now
+    };
+    driver.advance_clock(now);
     let frame = Frame::new(1, 5).gauge(NOW + 5, corrected, "load", 9).gauge(
         NOW + 19,
         corrected,
@@ -2652,35 +2684,37 @@ fn restarted_gauges(corrected: &str, flush: bool) {
         ..CompactConfig::new()
     };
     let check = |driver: &mut StoreDriver| {
-        for scope in [Some(selector(ScopeKind::Recursive, corrected)), None] {
-            let all = scope.is_none();
-            let scan = RawScan::new(
-                Grant::root(),
-                scope,
-                Some("load".into()),
-                vec![],
-                1,
-                1,
-                RawOperator::Raw,
-            )
-            .unwrap();
-            let answer = driver
-                .scan_raw_series(
-                    scan,
-                    TimeRange::closed(NOW + 5, NOW + 20).unwrap(),
-                    config,
-                    now + 2 * MINUTE,
+        for end in [20, 100] {
+            for scope in [Some(selector(ScopeKind::Recursive, corrected)), None] {
+                let all = scope.is_none();
+                let scan = RawScan::new(
+                    ReadGrant::new(Grant::root(), PrincipalRole::System).unwrap(),
+                    scope,
+                    Some("load".into()),
+                    vec![],
+                    1,
+                    1,
+                    RawOperator::Raw,
                 )
                 .unwrap();
-            let at = (0..answer.series_count())
-                .find(|at| answer.series_scope(*at) == Some(corrected))
-                .unwrap();
-            assert_eq!(answer.point(at, 0).unwrap().ts_ms, NOW + 5);
-            assert_eq!(
-                answer.point_signed(at, 0),
-                Some(9),
-                "tenant {corrected}, root scan {all}"
-            );
+                let answer = driver
+                    .scan_raw_series(
+                        scan,
+                        TimeRange::closed(NOW + 5, NOW + end).unwrap(),
+                        config,
+                        now + 2 * MINUTE,
+                    )
+                    .unwrap();
+                let at = (0..answer.series_count())
+                    .find(|at| answer.series_scope(*at) == Some(corrected))
+                    .unwrap();
+                assert_eq!(answer.point(at, 0).unwrap().ts_ms, NOW + 5);
+                assert_eq!(
+                    answer.point_signed(at, 0),
+                    Some(9),
+                    "tenant {corrected}, root scan {all}"
+                );
+            }
         }
     };
     let raw = || {
@@ -2692,24 +2726,36 @@ fn restarted_gauges(corrected: &str, flush: bool) {
             .count()
     };
     check(&mut driver);
-    assert_eq!(raw(), 4);
+    let before = 4 + usize::from(flush && corrected == "a");
+    assert_eq!(raw(), before);
     driver.compact(Some("a"), config, now + 2 * MINUTE).unwrap();
-    assert_eq!(
-        raw(),
-        2,
-        "the queried block now also covers two later flushes"
+    // The first merge spans three flushes. With five inputs a second
+    // merge takes the first output and the other two, retaining the
+    // intermediate file until its own inputs are gone.
+    assert_eq!(raw(), 2);
+    assert!(
+        world
+            .state()
+            .objects
+            .keys()
+            .any(|key| key.starts_with(&format!("a/raw/{:019}-{:019}-", NOW + 5, NOW + 40)))
     );
     check(&mut driver);
+    if flush {
+        drop(driver);
+        let mut reopened = world.open(small(LOGGED), now + 2 * MINUTE).unwrap();
+        check(&mut reopened);
+    }
 }
 
 #[test]
 fn a_raw_merge_cannot_overtake_the_live_correction_after_a_restart() {
-    restarted_gauges("a", false);
+    restarted_gauges("a", false, false);
 }
 
 #[test]
 fn a_raw_merge_cannot_reorder_another_tenant_in_a_root_scan() {
-    restarted_gauges("b", true);
+    restarted_gauges("b", true, false);
 }
 
 /// Replay an interrupted rewrite while both the sources and their replacements may be visible.
@@ -2902,7 +2948,7 @@ fn backward_restart_raw_event() {
         0
     );
     let root = RawScan::new(
-        Grant::root(),
+        ReadGrant::new(Grant::root(), PrincipalRole::System).unwrap(),
         None,
         None,
         vec![],
@@ -2915,10 +2961,50 @@ fn backward_restart_raw_event() {
         refusal(driver.scan_raw_series(root, range, config, corrected)),
         QueryError::ResolutionUnavailable
     );
+    // An unrestricted relay scan ignores `.self` expiry gaps even while `System` sees `ResolutionUnavailable`.
+    drop(driver);
+    let self_expired = world.state().expired.remove("a/").unwrap();
+    assert_eq!(partition(Some(".self")).unwrap(), "%2Eself/");
+    world
+        .state()
+        .expired
+        .insert("%2Eself/".to_owned(), self_expired.clone());
+    let mut driver = world.open(small(LOGGED), corrected).unwrap();
+    let sys_scan = RawScan::new(
+        ReadGrant::new(Grant::root(), PrincipalRole::System).unwrap(),
+        None,
+        None,
+        vec![],
+        SECOND,
+        SECOND,
+        RawOperator::Raw,
+    )
+    .unwrap();
+    assert_eq!(
+        refusal(driver.scan_raw_series(sys_scan, range, config, corrected)),
+        QueryError::ResolutionUnavailable
+    );
+    let relay_scan = RawScan::new(
+        ReadGrant::new(Grant::root(), PrincipalRole::Relay).unwrap(),
+        None,
+        None,
+        vec![],
+        SECOND,
+        SECOND,
+        RawOperator::Raw,
+    )
+    .unwrap();
+    let relay_frame = driver
+        .scan_raw_series(relay_scan, range, config, corrected)
+        .unwrap();
+    assert_eq!(relay_frame.quality_count(), 0);
     // The only warning left for a scoped read lives in the root directory, with no blocks.
     drop(driver);
-    let bytes = world.state().expired.remove("a/").unwrap();
-    world.state().expired.insert("%root/".to_owned(), bytes);
+    world.state().expired.remove("%2Eself/").unwrap();
+    world
+        .state()
+        .expired
+        .insert("%root/".to_owned(), self_expired);
     let mut driver = world.open(small(LOGGED), corrected).unwrap();
     let frame = driver
         .query(event_plan("b"), range, config, corrected)
@@ -3531,4 +3617,708 @@ fn upgraded_minutes_stop_at_the_cutoff_inside_an_incomplete_hour() {
         Answer::of(&read(&mut driver, cutoff, restart).unwrap()).total(),
         1
     );
+}
+
+#[test]
+fn correction_flushed_after_restart() {
+    restarted_gauges("a", true, false);
+}
+#[test]
+fn correction_from_history() {
+    restarted_gauges("a", true, true);
+}
+
+struct Writes {
+    world: World,
+    driver: StoreDriver,
+    mode: DurabilityMode,
+    now: u64,
+    batch: u64,
+    levels: BTreeMap<u64, i64>,
+}
+impl Writes {
+    fn new(mode: DurabilityMode, seed: u64) -> Self {
+        let world = World::seeded(&mut Rng::new(seed));
+        let now = NOON + 100;
+        let driver = world.open(small(mode), now).unwrap();
+        Self {
+            world,
+            driver,
+            mode,
+            now,
+            batch: 0,
+            levels: BTreeMap::new(),
+        }
+    }
+    fn write(&mut self, offset: u64, level: i64) {
+        self.batch += 1;
+        let ts = NOON + offset;
+        send(
+            &mut self.driver,
+            self.now,
+            (1, self.batch),
+            &[Sent::Level(id("a", "load", &[]), ts, level)],
+        );
+        self.levels.insert(ts, level);
+    }
+    fn flush(&mut self) {
+        self.driver.flush(self.now).unwrap();
+    }
+    fn reopen(&mut self) {
+        self.driver = self.world.open(small(self.mode), self.now).unwrap();
+    }
+    fn clock(&mut self, offset: u64) {
+        self.now = NOON + offset;
+        self.driver.advance_clock(self.now);
+    }
+    fn compact(&mut self) {
+        self.driver
+            .compact(
+                Some("a"),
+                CompactConfig {
+                    fanout: 2,
+                    max_inputs: 2,
+                    ..tiers()
+                },
+                self.now,
+            )
+            .unwrap();
+    }
+    // Retention keeps the newest end of each tier as a horizon.
+    fn horizon(&mut self) {
+        self.batch += 1;
+        send(
+            &mut self.driver,
+            self.now,
+            (1, self.batch),
+            &[delta(self.now, "a", "horizon", 1)],
+        );
+        self.flush();
+    }
+    fn check(&mut self) {
+        let mut ranges = vec![
+            (1, NOON, NOON + 2 * HOUR),
+            (MINUTE, NOON, NOON + 2 * HOUR),
+            (HOUR, NOON, NOON + 2 * HOUR),
+        ];
+        ranges.extend(self.levels.keys().map(|&ts| (1, ts, ts + 1)));
+        for (width, start, end) in ranges {
+            if self.now
+                > start
+                    + match width {
+                        1 => tiers().raw_ms,
+                        MINUTE => tiers().minute_ms,
+                        _ => tiers().hour_ms,
+                    }
+            {
+                continue;
+            }
+            let q = Question {
+                scope: ScopeKind::Recursive,
+                prefix: "a",
+                ask: What::Level,
+                every_ms: width,
+                start_ms: start,
+                end_ms: Some(end),
+                code: None,
+            };
+            let frame = if width == 1 {
+                self.driver.scan_raw_series(
+                    scan(RawOperator::Raw, "load", 1),
+                    q.range(),
+                    tiers(),
+                    self.now,
+                )
+            } else {
+                self.driver.query(q.plan(), q.range(), tiers(), self.now)
+            }
+            .unwrap();
+            let expected: BTreeMap<_, _> = self
+                .levels
+                .range(start..end)
+                .map(|(&ts, &level)| (ts / width, level))
+                .collect();
+            let actual = Answer::of(&frame).by(width);
+            assert_eq!(
+                actual.levels.get(&id("a", "load", &[])),
+                Some(&expected),
+                "batch {}, now {}, {q:?}, tier {:?}",
+                self.batch,
+                self.now,
+                frame.meta().resolution
+            );
+        }
+    }
+}
+fn corrected_minute(expired: bool) {
+    for restart in [false, true] {
+        let mut w = Writes::new(LOGGED, 150);
+        w.write(5, 6);
+        w.flush();
+        w.clock(if expired { 4 * HOUR } else { 2 * MINUTE });
+        if expired {
+            w.horizon();
+        }
+        w.compact();
+        if expired {
+            assert_eq!(
+                w.world
+                    .stored()
+                    .of("load")
+                    .filter(|c| c.resolution == metrics_block::Resolution::Raw)
+                    .count(),
+                0
+            );
+        }
+        w.check();
+        if restart {
+            w.reopen();
+        }
+        w.write(5, 3);
+        w.flush();
+        w.check();
+        w.compact();
+        w.check();
+        w.clock(5 * HOUR);
+        w.horizon();
+        w.compact();
+        w.compact();
+        assert_eq!(
+            w.world
+                .stored()
+                .of("load")
+                .filter(|c| c.resolution == metrics_block::Resolution::Raw)
+                .count(),
+            0
+        );
+        w.check();
+        w.reopen();
+        w.check();
+    }
+}
+#[test]
+fn correction_rolled_up() {
+    corrected_minute(false);
+}
+#[test]
+fn correction_after_expiry() {
+    corrected_minute(true);
+}
+
+#[test]
+fn correction_model() {
+    for mode in [LOGGED, DOUBLED] {
+        interleaved_hours(mode);
+        for seed in 1..=4 {
+            let mut rng = Rng::new(seed);
+            let mut w = Writes::new(mode, seed);
+            w.clock(15 * MINUTE + 4);
+            w.write(5, 8);
+            w.check();
+            w.write(5, 6);
+            w.check();
+            w.clock(15 * MINUTE + 6);
+            w.check();
+            assert_eq!(w.driver.engine().flushed(), 0);
+            w.write(5, 3);
+            assert_eq!(w.driver.engine().flushed(), 0);
+            w.check();
+            // The ring can refuse an earlier live timestamp. Keep all of
+            // the randomized instants behind its window from here on.
+            w.clock(18 * MINUTE);
+            w.check();
+            for step in 0..16 {
+                let ts = *rng.pick(&[5, 5, 45, MINUTE + 5, 2 * MINUTE + 5]);
+                w.write(ts, rng.below(100) as i64);
+                w.check();
+                if rng.one_in(2) {
+                    w.flush();
+                    w.check();
+                }
+                if rng.one_in(3) {
+                    w.reopen();
+                    w.check();
+                }
+                if rng.one_in(2) {
+                    w.compact();
+                    w.check();
+                }
+                if step == 4 || step == 10 {
+                    w.clock(w.now - NOON + HOUR);
+                    w.check();
+                }
+            }
+            for t in [4, 13] {
+                w.clock(t * HOUR);
+                w.horizon();
+                w.compact();
+                w.check();
+                w.reopen();
+                w.check();
+            }
+        }
+    }
+}
+
+/// Written with 9f86f54c, converting its checkpoint to the v1 layout.
+/// Main at 14bd9621 rolled the correction up separately, without the
+/// original raw block in that listing, so both legacy minutes survive.
+/// Two unmerged minutes end in 6 and 3, a second minute has a raw
+/// correction from 7 to 2 and the pending log supplies the third.
+fn old_world() -> World {
+    let world = World::default();
+    for line in include_str!("../fixtures/write-order.hex").lines() {
+        let (key, hex) = line.split_once(' ').unwrap();
+        let bytes = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        if key.ends_with(".blk") {
+            world.state().objects.insert(key.into(), bytes);
+        } else {
+            world.state().files.insert(key.into(), bytes);
+        }
+    }
+    world
+}
+
+#[test]
+fn old_blocks_and_log() {
+    let world = old_world();
+    let mut competing = vec![];
+    for (key, bytes) in &world.state().objects {
+        if !key.starts_with("a/1m/") {
+            continue;
+        }
+        let index = metrics_block::Index::open(bytes, bytes.len() as u64).unwrap();
+        for page in index.event_page_count()..index.page_count() {
+            let raw = crate::zstd::decompress(
+                index.stored(page, bytes).unwrap(),
+                index.page(page).unwrap().raw_len,
+            )
+            .unwrap();
+            for chunk in index.chunks(page, &raw).unwrap() {
+                for at in 0..chunk.timestamps().len() {
+                    let bucket = chunk.int_rollup(at).unwrap();
+                    if bucket.last_ts_ms == NOON + 5 {
+                        competing.push((bucket.last, bucket.written));
+                    }
+                }
+            }
+        }
+    }
+    competing.sort();
+    assert_eq!(competing, [(3, 0), (6, 0)]);
+    let now = NOON + 2 * HOUR;
+    let mut driver = world.open(small(LOGGED), now).unwrap();
+    // These are the answers from 9f86f54c on this directory. The old
+    // ordering already disagreed across the tiers.
+    for (width, values) in [
+        (SECOND, vec![6, 2, 8]),
+        (MINUTE, vec![6, 7, 8]),
+        (HOUR, vec![8]),
+    ] {
+        let q = Question {
+            scope: ScopeKind::Recursive,
+            prefix: "a",
+            ask: What::Level,
+            every_ms: width,
+            start_ms: NOON,
+            end_ms: Some(NOON + HOUR),
+            code: None,
+        };
+        let frame = driver.query(q.plan(), q.range(), tiers(), now).unwrap();
+        let actual = Answer::of(&frame).by(width);
+        assert_eq!(
+            actual.levels[&id("a", "load", &[])]
+                .values()
+                .copied()
+                .collect::<Vec<_>>(),
+            values
+        );
+    }
+    let mut w = Writes {
+        world,
+        driver,
+        mode: LOGGED,
+        now,
+        batch: 5,
+        levels: BTreeMap::new(),
+    };
+    for offset in [5, MINUTE + 5, 2 * MINUTE + 5] {
+        w.write(offset, 1);
+    }
+    w.flush();
+    w.check();
+    w.compact();
+    w.check();
+    w.reopen();
+    w.check();
+}
+
+#[test]
+fn surviving_blocks_can_expire_before_the_first_write() {
+    for old in [false, true] {
+        let mut w = Writes::new(LOGGED, 150);
+        w.write(5, 6);
+        w.flush();
+        w.clock(2 * HOUR);
+        w.horizon();
+        if old {
+            w.world
+                .state()
+                .objects
+                .retain(|key, _| key.contains(&format!("{:019}", w.now)));
+            w.world
+                .state()
+                .objects
+                .extend(old_world().state().objects.clone());
+        }
+        w.world.state().files.clear();
+        w.clock(5 * HOUR);
+        w.reopen();
+        assert!(w.world.state().objects.keys().any(|k| k.contains("/raw/")));
+        w.compact();
+        let state = w.world.state();
+        assert_eq!(
+            state.objects.keys().filter(|k| k.contains("/raw/")).count(),
+            1
+        );
+        assert!(state.objects.keys().any(|k| k.contains("/1m/")));
+        assert!(state.files.is_empty());
+    }
+}
+
+#[test]
+fn corrections_after_losing_or_restoring_a_directory() {
+    for restore in [false, true] {
+        let mut w = Writes::new(LOGGED, 150);
+        w.write(5, 5);
+        w.flush();
+        let backup = w.world.state().files.clone();
+        w.write(5, 8);
+        w.flush();
+        w.clock(2 * MINUTE);
+        w.world.state().files = if restore { backup } else { BTreeMap::new() };
+        w.reopen();
+        w.check();
+        w.write(5, 3);
+        w.check();
+        w.flush();
+        w.check();
+        w.compact();
+        w.check();
+        w.reopen();
+        w.check();
+    }
+}
+
+#[test]
+fn compaction_never_takes_half_a_flush() {
+    for reverse in [false, true] {
+        let mut w = Writes::new(LOGGED, 150);
+        w.clock(20 * MINUTE);
+        let instant = 19 * MINUTE + 5;
+        w.write(instant, 5);
+        w.flush();
+        w.compact();
+        w.write(instant, 9);
+        w.write(5, 7);
+        w.world.arm(Some(Fault {
+            at: 2,
+            loss: Loss::Nothing,
+            is_crash: false,
+        }));
+        assert!(w.driver.flush(w.now).is_err());
+        assert_eq!(w.driver.engine().flush_block_count(), 2);
+        w.world.arm(None);
+        let before = w.driver.engine().compact_before().unwrap();
+        let mut keys = vec![];
+        for at in 0..2 {
+            let engine = w.driver.engine();
+            keys.push((
+                engine.flush_key(at).unwrap().to_owned(),
+                engine.flush_bytes(at).unwrap().to_vec(),
+            ));
+        }
+        if reverse {
+            keys.reverse();
+        }
+        w.compact();
+        for (key, bytes) in keys {
+            assert!(w.world.put_if_absent(&key, &bytes).unwrap());
+            let present = w.world.state().objects.clone();
+            w.compact();
+            assert_eq!(w.world.state().objects, present);
+            assert_eq!(w.driver.engine().compact_before().unwrap(), before);
+            w.check();
+        }
+        w.flush();
+        w.check();
+        w.compact();
+        w.check();
+        w.reopen();
+        w.check();
+    }
+}
+
+fn crash_correction(mode: DurabilityMode, fault: Option<Fault>) -> u64 {
+    let mut w = Writes::new(mode, 150);
+    w.write(5, 6);
+    w.flush();
+    w.clock(2 * MINUTE);
+    w.compact();
+    w.check();
+    let start = w.world.state().writes.len();
+    let frame = Frame::new(1, 2)
+        .gauge(NOON + 5, "a", "load", 3)
+        .delta(NOON + 5, "a", "hits", 7)
+        .encode();
+    w.world.arm(fault);
+    let outcome = w.driver.append(w.now, &system(1), &frame);
+    if outcome == AppendOutcome::Committed {
+        let _ = w.driver.flush(w.now);
+    }
+    let count = w.world.state().writes.len() - start;
+    assert_eq!(w.world.is_down(), fault.is_some());
+    w.world.arm(None);
+    w.reopen();
+    let retry = w.driver.append(w.now, &system(1), &frame);
+    if mode == LOGGED && outcome == AppendOutcome::Committed {
+        assert_eq!(retry, AppendOutcome::Duplicate);
+    }
+    assert!(matches!(
+        retry,
+        AppendOutcome::Duplicate | AppendOutcome::Committed
+    ));
+    w.levels.insert(NOON + 5, 3);
+    w.check();
+    w.flush();
+    w.check();
+    w.compact();
+    w.check();
+    w.reopen();
+    w.check();
+    assert_eq!(w.world.stored().total("hits"), 7);
+    count as u64
+}
+
+#[test]
+fn correction_model_crashes_at_every_write() {
+    for mode in [LOGGED, DOUBLED] {
+        for at in 1..=crash_correction(mode, None) {
+            for loss in LOSSES {
+                crash_correction(
+                    mode,
+                    Some(Fault {
+                        at,
+                        loss,
+                        is_crash: true,
+                    }),
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn acknowledged_request_retries_after_recovery_keep_the_original_order() {
+    let mut w = Writes::new(LOGGED, 150);
+    let request = |w: &mut Writes, batch| {
+        let f = Frame::new(1, batch)
+            .gauge(NOON + 5, "a", "load", 6)
+            .delta(NOON + 5, "a", "hits", 7)
+            .encode();
+        w.driver
+            .append_all(w.now, &system(1), &[&f], Some((77, NOON + HOUR)))
+    };
+    assert_eq!(request(&mut w, 1), AppendOutcome::Committed);
+    w.batch = 1;
+    w.levels.insert(NOON + 5, 6);
+    w.check();
+    w.reopen();
+    w.check();
+    w.write(5, 3);
+    w.check();
+    for batch in 3..=5 {
+        assert_eq!(request(&mut w, batch), AppendOutcome::Duplicate);
+        w.check();
+        w.reopen();
+        w.check();
+        assert_eq!(w.world.stored().total("hits"), 7);
+    }
+    w.clock(2 * MINUTE);
+    w.compact();
+    w.check();
+}
+
+fn interleaved_hours(mode: DurabilityMode) {
+    let mut w = Writes::new(mode, 150);
+    w.clock(2 * HOUR);
+    // A and C start in hour zero. The write in between starts in
+    // hour one, at an instant A also has. A+C must not overtake it.
+    w.write(5, 8);
+    w.write(HOUR + 5, 5);
+    w.flush();
+    w.check();
+    w.write(HOUR + 5, 9);
+    w.flush();
+    w.check();
+    w.write(10, 7);
+    w.flush();
+    w.check();
+    w.compact();
+    w.check();
+    w.reopen();
+    w.check();
+}
+
+/// An unrestricted relay scan omits `.self` series and `.self` loss marks in both the ring and flushed blocks.
+#[test]
+fn relay_root_scan_omits_self_series_and_loss_marks() {
+    let mut config = small(LOGGED);
+    config.max_series_per_scope = 2;
+    let world = World::default();
+    let mut driver = world.open(config, NOON).unwrap();
+    let tiers = CompactConfig::new();
+    let range = TimeRange::closed(NOON, NOON + MINUTE).unwrap();
+    let mut frame = Frame::new(1, 1);
+    frame = frame
+        .delta(NOON, "a/web", "hits", 5)
+        .delta(NOON, ".self", "hits", 11)
+        .delta(NOON, ".self", "server.a", 1)
+        .delta(NOON, ".self", "server.b", 2)
+        .delta(NOON, ".self", "server.c", 3)
+        .delta(NOON, ".self/node", "hits", 13);
+    commit(&mut driver, NOON, &system(1), &frame.encode());
+    for source in ["ring", "blocks"] {
+        let sys_scan = RawScan::new(
+            ReadGrant::new(Grant::root(), PrincipalRole::System).unwrap(),
+            None,
+            Some("hits".to_owned()),
+            vec![],
+            SECOND,
+            SECOND,
+            RawOperator::Increase,
+        )
+        .unwrap();
+        let sys = driver
+            .scan_raw_series(sys_scan, range, tiers, NOON)
+            .unwrap();
+        let sys_answer = Answer::of(&sys);
+        assert!(sys_answer.total() >= 16, "{source}: {sys_answer:?}");
+        assert!(
+            sys_answer.quality.contains_key(".self"),
+            "{source}: expected .self loss mark for System, got {:?}",
+            sys_answer.quality
+        );
+
+        let relay_scan = RawScan::new(
+            ReadGrant::new(Grant::root(), PrincipalRole::Relay).unwrap(),
+            None,
+            Some("hits".to_owned()),
+            vec![],
+            SECOND,
+            SECOND,
+            RawOperator::Increase,
+        )
+        .unwrap();
+        let relay = driver
+            .scan_raw_series(relay_scan, range, tiers, NOON)
+            .unwrap();
+        let relay_answer = Answer::of(&relay);
+        assert_eq!(relay_answer.total(), 5, "{source}: relay saw .self data");
+        assert!(
+            relay_answer.quality.is_empty(),
+            "{source}: relay saw .self quality marks: {:?}",
+            relay_answer.quality
+        );
+        if source == "ring" {
+            assert!(driver.flush(NOON).unwrap());
+        }
+    }
+}
+
+#[test]
+#[ignore = "optimized builds only"]
+fn read_stored_gauges() {
+    use std::{hint::black_box, time::Instant};
+    let world = World::default();
+    let now = NOON + HOUR;
+    let mut driver = world.open(small(LOGGED), now).unwrap();
+    for i in 0..32 {
+        let mut f = Frame::new(1, i + 1);
+        for j in 0..64 {
+            let at = i * 64 + j;
+            f = f.gauge(NOON + at * 1000, "a", "load", at as i64);
+        }
+        commit(&mut driver, now, &system(1), &f.encode());
+        driver.flush(now).unwrap();
+    }
+    for (kind, end, n) in [("narrow", NOON + SECOND, 2000), ("wide", NOON + HOUR, 300)] {
+        let q = Question {
+            scope: ScopeKind::Recursive,
+            prefix: "a",
+            ask: What::Level,
+            every_ms: SECOND,
+            start_ms: NOON,
+            end_ms: Some(end),
+            code: None,
+        };
+        let mut read = || black_box(driver.query(q.plan(), q.range(), tiers(), now).unwrap());
+        assert_eq!(
+            Answer::of(&read()).levels[&id("a", "load", &[])].len(),
+            if kind == "wide" { 2048 } else { 1 }
+        );
+        let start = Instant::now();
+        for _ in 0..n {
+            read();
+        }
+        println!("{kind}_ns {}", start.elapsed().as_nanos() / n);
+    }
+}
+
+#[test]
+fn reordering_gauges_keeps_settled_increases() {
+    let mut w = Writes::new(LOGGED, 150);
+    w.clock(2 * HOUR);
+    let mut expected = None;
+    for batch in 1..=4 {
+        let mut frame = Frame::new(1, batch)
+            .gauge(NOON + 5, "a", "load", 10 - batch as i64)
+            .delta(NOON + 5, "a", "hits", batch)
+            .shape(NOON + 5, "a", "latency", 2 * batch);
+        if batch == 1 {
+            frame = frame.total(NOON + 5, "a", "total", 10, Some(NOON)).total(
+                NOON + 5,
+                "a",
+                "total",
+                11,
+                Some(NOON),
+            );
+        }
+        commit(&mut w.driver, w.now, &system(1), &frame.encode());
+        w.flush();
+        let current = w.world.stored().total("total");
+        assert_eq!(current, *expected.get_or_insert(current));
+        if batch % 2 == 0 {
+            w.compact();
+            w.reopen();
+            w.compact();
+            let stored = w.world.stored();
+            for resolution in [
+                metrics_block::Resolution::Raw,
+                metrics_block::Resolution::OneMinute,
+                metrics_block::Resolution::OneHour,
+            ] {
+                let totals = stored.totals(resolution);
+                assert_eq!(totals[&("a".into(), "total".into())], current);
+                assert_eq!(
+                    totals[&("a".into(), "hits".into())],
+                    batch * (batch + 1) / 2
+                );
+                assert_eq!(totals[&("a".into(), "latency".into())], batch * (batch + 1));
+            }
+        }
+    }
 }

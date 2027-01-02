@@ -15,6 +15,35 @@ fn envelope(frames: &[Vec<u8>]) -> Envelope {
     envelope
 }
 
+#[test]
+fn descending_batches_are_checked_before_any_write() {
+    let frame = |id| Frame::new(1, id).delta(NOW, "a", "hits", 1).encode();
+    let high = frame(129);
+    let low = frame(1);
+    let world = World::default();
+    let mut driver = world.open(small(LOGGED), NOW).unwrap();
+    let stale = envelope(&[high.clone(), low.clone()]);
+    let admission = driver.engine().admit(NOW, &stale);
+    let answer = driver.append_all(NOW, &system(1), &[&high, &low], None);
+    assert_eq!(admission, Err(StoreError::Stale));
+    assert_eq!(answer, AppendOutcome::Refused(StoreError::Stale));
+    assert!(world.state().writes.is_empty());
+    assert_eq!(driver.engine().knows_batch(1, 1, 129), Known::New);
+    // 127 behind is still inside the window, and both frames are retryable.
+    let inside = frame(2);
+    let frames = [high.as_slice(), inside.as_slice()];
+    assert_eq!(
+        driver.append_all(NOW, &system(1), &frames, None),
+        AppendOutcome::Committed
+    );
+    assert_eq!(
+        driver.append_all(NOW, &system(1), &frames, None),
+        AppendOutcome::Duplicate
+    );
+    driver.flush(NOW).unwrap();
+    assert_eq!(world.stored().total("hits"), 2);
+}
+
 fn flush(engine: &mut Engine) -> Vec<u8> {
     assert!(engine.seal(NOW + SECOND).unwrap());
     while let Some(page) = engine.page().map(<[u8]>::to_vec) {
@@ -107,6 +136,56 @@ fn refusing_a_histogram_copy_undoes_the_envelope() {
     let incoming = envelope(&[Frame::new(1, 2)
         .observations(NOW, "a", "latency", 1, 0.5, 1)
         .encode()]);
+    check_rollback(fresh, incoming);
+}
+
+#[test]
+fn a_cancelled_historical_end_leaves_the_baseline_open() {
+    let initial = envelope(&[Frame::new(1, 1)
+        .total(LONG_AGO, "a", "requests", 10, None)
+        .encode()]);
+    let fresh = || {
+        let mut engine = Engine::new(small(LOGGED), 1, 2, NOW).unwrap();
+        engine.apply(NOW, &initial).unwrap();
+        engine
+    };
+    let incoming = envelope(&[
+        Frame::new(1, 2)
+            .sample(
+                LONG_AGO,
+                "a",
+                "requests",
+                &[],
+                wire::SeriesKind::UntypedEndOfSeries,
+                None,
+                wire::SampleValue::EndOfSeries,
+            )
+            .encode(),
+        Frame::new(1, 3)
+            .total(LONG_AGO + 1, "a", "requests", 12, None)
+            .encode(),
+    ]);
+    check_rollback(fresh, incoming);
+}
+
+#[test]
+fn a_cancelled_backfill_undoes_its_inferred_start_and_reset() {
+    let initial = envelope(&[Frame::new(1, 1)
+        .total(NOW, "a", "requests", 10, None)
+        .encode()]);
+    let fresh = || {
+        let mut engine = Engine::new(small(LOGGED), 1, 2, NOW).unwrap();
+        engine.apply(NOW, &initial).unwrap();
+        engine
+    };
+    let incoming = envelope(&[
+        Frame::new(1, 2)
+            .total(LONG_AGO, "a", "requests", 7, Some(LONG_AGO))
+            .encode(),
+        Frame::new(1, 3)
+            .total(NOW + 1, "a", "requests", 3, None)
+            .encode(),
+    ]);
     check_rollback(fresh, incoming);
 }
 

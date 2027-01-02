@@ -38,8 +38,52 @@ pub fn own(text: &str) -> Result<String, QueryError> {
 
 const PAIRS: &str = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 
-pub fn push_number(out: &mut String, mut value: u64) -> Result<(), QueryError> {
-    let mut digits = [0u8; 20];
+const POW10: [u64; 19] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+];
+
+pub(crate) fn push_ascii(out: &mut String, bytes: &[u8]) -> Result<(), QueryError> {
+    push(out, std::str::from_utf8(bytes).map_err(|_| QueryError::Invalid)?)
+}
+
+fn push_bytes(buf: &mut Vec<u8>, bytes: &[u8]) -> Result<(), QueryError> {
+    buf.try_extend_from_copies(bytes).map_err(|_| QueryError::Allocation)
+}
+
+fn put_byte(dst: &mut [u8; 64], pos: &mut usize, byte: u8) -> Result<(), QueryError> {
+    let slot = dst.get_mut(*pos).ok_or(QueryError::Invalid)?;
+    *slot = byte;
+    *pos = pos.saturating_add(1);
+    Ok(())
+}
+
+fn put_slice(dst: &mut [u8; 64], pos: &mut usize, src: &[u8]) -> Result<(), QueryError> {
+    let end = pos.saturating_add(src.len());
+    let target = dst.get_mut(*pos..end).ok_or(QueryError::Invalid)?;
+    target.copy_from_slice(src);
+    *pos = end;
+    Ok(())
+}
+
+pub(crate) fn format_u64(mut value: u64, digits: &mut [u8; 20]) -> usize {
     let mut start = 20usize;
     for i in 0usize..10 {
         let pair = (value % 100) as usize * 2;
@@ -52,18 +96,27 @@ pub fn push_number(out: &mut String, mut value: u64) -> Result<(), QueryError> {
             break;
         }
     }
+    start
+}
+
+pub fn push_number(out: &mut String, value: u64) -> Result<(), QueryError> {
+    let mut digits = [0u8; 20];
+    let start = format_u64(value, &mut digits);
     let bytes = digits.get(start..).ok_or(QueryError::Invalid)?;
-    push(out, std::str::from_utf8(bytes).map_err(|_| QueryError::Invalid)?)
+    push_ascii(out, bytes)
 }
 
 pub(crate) fn push_bool(out: &mut String, value: bool) -> Result<(), QueryError> { push(out, if value { "true" } else { "false" }) }
 
-/// The fewest digits that are read back as the same float, with an exponent where plain digits would take many zeros.
-pub fn push_float(out: &mut String, value: Finite) -> Result<(), QueryError> {
+const ZEROS: &[u8] = b"000000000000000000";
+
+/// Format the shortest JSON decimal of `value` into a stack buffer without heap allocation.
+fn format_float(dst: &mut [u8; 64], value: Finite) -> Result<usize, QueryError> {
+    let mut pos = 0usize;
     let bits = value.bits();
     let size = bits % 0x8000_0000_0000_0000;
-    if size == 0 { return push(out, "0"); }
-    if size != bits { push(out, "-")?; }
+    if size == 0 { put_byte(dst, &mut pos, b'0')?; return Ok(pos); }
+    if size != bits { put_byte(dst, &mut pos, b'-')?; }
     // Below 2^53 integral binary64 values print as their exact integer.
     // Test the fractional bits before doing shortest-decimal conversion.
     let power = size >> 52;
@@ -71,34 +124,64 @@ pub fn push_float(out: &mut String, value: Finite) -> Result<(), QueryError> {
         let shift = (1075 - power) as u32;
         let significand = (1u64 << 52) | (size & ((1u64 << 52) - 1));
         let whole = significand >> shift;
-        if whole << shift == significand { return push_number(out, whole); }
+        if whole << shift == significand {
+            let mut raw = [0u8; 20];
+            let start = format_u64(whole, &mut raw);
+            put_slice(dst, &mut pos, raw.get(start..).ok_or(QueryError::Invalid)?)?;
+            return Ok(pos);
+        }
     }
     let Some((digits, place)) = core::str::print_float::f64_digits(f64::from_bits(size)) else { return Err(QueryError::Overflow); };
     let exponent = (core::str::print_float::ONES as i64).saturating_sub(place as i64);
-    // Eighteen zeros are the most that fit a `u64` with a digit before them.
-    let mut unit = 1u64;
-    for _ in 0..exponent.unsigned_abs().min(18) { unit = unit.saturating_mul(10); }
-    let unit = unit.max(1);
+    let mut raw = [0u8; 20];
+    let start = format_u64(digits, &mut raw);
+    let slice = raw.get(start..).ok_or(QueryError::Invalid)?;
+    let count = slice.len();
     if exponent >= 0 {
-        if let Some(whole) = digits.checked_mul(unit) {
-            if exponent <= 18 && whole <= MAX_WHOLE { return push_number(out, whole); }
+        if let Some(unit) = POW10.get(exponent as usize).copied() {
+            if let Some(whole) = digits.checked_mul(unit) {
+                if whole <= MAX_WHOLE {
+                    put_slice(dst, &mut pos, slice)?;
+                    put_slice(dst, &mut pos, ZEROS.get(..exponent as usize).ok_or(QueryError::Invalid)?)?;
+                    return Ok(pos);
+                }
+            }
         }
     } else if exponent >= -18 {
-        push_number(out, digits / unit)?;
-        push(out, ".")?;
-        let rest = digits % unit;
-        let mut place = unit / 10;
-        for _ in 0..18 {
-            if place <= 1 || place <= rest { break; }
-            push(out, "0")?;
-            place /= 10;
+        let frac = exponent.unsigned_abs() as usize;
+        if count > frac {
+            let split = count.saturating_sub(frac);
+            put_slice(dst, &mut pos, slice.get(..split).ok_or(QueryError::Invalid)?)?;
+            put_byte(dst, &mut pos, b'.')?;
+            put_slice(dst, &mut pos, slice.get(split..).ok_or(QueryError::Invalid)?)?;
+            return Ok(pos);
         }
-        return push_number(out, rest);
+        put_slice(dst, &mut pos, b"0.")?;
+        put_slice(dst, &mut pos, ZEROS.get(..frac.saturating_sub(count)).ok_or(QueryError::Invalid)?)?;
+        put_slice(dst, &mut pos, slice)?;
+        return Ok(pos);
     }
-    push_number(out, digits)?;
-    push(out, "e")?;
-    if exponent < 0 { push(out, "-")?; }
-    push_number(out, exponent.unsigned_abs())
+    put_slice(dst, &mut pos, slice)?;
+    put_byte(dst, &mut pos, b'e')?;
+    if exponent < 0 { put_byte(dst, &mut pos, b'-')?; }
+    let mut exp = [0u8; 20];
+    let exp_start = format_u64(exponent.unsigned_abs(), &mut exp);
+    put_slice(dst, &mut pos, exp.get(exp_start..).ok_or(QueryError::Invalid)?)?;
+    Ok(pos)
+}
+
+/// Append the shortest JSON decimal of `value` directly to an ASCII byte buffer.
+pub(crate) fn write_float(buf: &mut Vec<u8>, value: Finite) -> Result<(), QueryError> {
+    let mut raw = [0u8; 64];
+    let len = format_float(&mut raw, value)?;
+    push_bytes(buf, raw.get(..len).ok_or(QueryError::Invalid)?)
+}
+
+/// The fewest digits that are read back as the same float, with an exponent where plain digits would take many zeros.
+pub fn push_float(out: &mut String, value: Finite) -> Result<(), QueryError> {
+    let mut raw = [0u8; 64];
+    let len = format_float(&mut raw, value)?;
+    push_ascii(out, raw.get(..len).ok_or(QueryError::Invalid)?)
 }
 
 fn hex(digit: u32) -> char { "0123456789abcdef".as_bytes().get(digit as usize).map_or('0', |byte| *byte as char) }

@@ -115,6 +115,7 @@ enum Cell {
         count: u64,
         last: i128,
         last_ts: u64,
+        written: u64,
     },
 }
 
@@ -169,6 +170,7 @@ impl Cell {
                     count: d,
                     last: e,
                     last_ts: f,
+                    written: g,
                 },
                 Cell::Rollup {
                     min,
@@ -177,9 +179,10 @@ impl Cell {
                     count,
                     last,
                     last_ts,
+                    written,
                 },
             ) => {
-                let (last_ts, last) = (f, e).max((last_ts, last));
+                let (last_ts, written, last) = (f, g, e).max((last_ts, written, last));
                 Cell::Rollup {
                     min: a.min(min),
                     max: b.max(max),
@@ -187,6 +190,7 @@ impl Cell {
                     count: d + count,
                     last,
                     last_ts,
+                    written,
                 }
             }
             (one, two) => panic!("{one:?} and {two:?} don't add up"),
@@ -239,7 +243,11 @@ impl Facts {
     }
 
     /// The scan that a rollup has to agree with.
-    fn rolled(&self, width: u64) -> Facts {
+    fn rolled(&self, width: u64, flushes: &[Flush]) -> Facts {
+        let writes: BTreeMap<_, _> = flushes
+            .iter()
+            .flat_map(|f| f.facts.cells.keys().map(move |key| (key, f.ordinal)))
+            .collect();
         let mut out = Facts {
             ends: self.ends.clone(),
             latest: self.latest.clone(),
@@ -264,6 +272,7 @@ impl Facts {
                     count: 1,
                     last: *it,
                     last_ts: *ts,
+                    written: writes[&(name.clone(), *ts)],
                 },
                 other => other.clone(),
             };
@@ -288,6 +297,7 @@ impl Facts {
 /// One flush: where it came from, and what it had.
 #[derive(Clone)]
 struct Flush {
+    ordinal: u64,
     /// The ring's epoch and its first and last cursor, or a batch.
     source: Result<(u128, u64, u64), BlockHash>,
     start_ms: u64,
@@ -529,6 +539,7 @@ impl History {
             .chain(facts.events.values().map(|it| it.1));
         let (from, to) = times.fold((start_ms, end_ms), |(a, b), ts| (a.min(ts), b.max(ts + 1)));
         let flush = Flush {
+            ordinal: self.flushes.len() as u64 + 1,
             source,
             start_ms: from,
             end_ms: to,
@@ -642,6 +653,10 @@ fn seal(flush: &Flush, page_items: u32) -> Block {
     let facts = &flush.facts;
     let mut meta = Meta {
         resolution: Resolution::Raw,
+        written: Some(WriteSpan {
+            first: flush.ordinal,
+            last: flush.ordinal,
+        }),
         codec: Codec::Raw,
         range: TimeRange::closed(flush.start_ms, flush.end_ms).unwrap(),
         cursor_spans: vec![],
@@ -762,6 +777,7 @@ fn read(block: &[u8], most_samples: usize) -> Facts {
                             count: it.count,
                             last: it.last.into(),
                             last_ts: it.last_ts_ms,
+                            written: it.written,
                         }
                     }
                     SeriesKind::GaugeFloatRollup => {
@@ -775,6 +791,7 @@ fn read(block: &[u8], most_samples: usize) -> Facts {
                             count: it.count,
                             last,
                             last_ts: it.last_ts_ms,
+                            written: it.written,
                         }
                     }
                     SeriesKind::Histogram | SeriesKind::CumulativeHistogram => {
@@ -960,6 +977,7 @@ impl Store {
         }
         let catalog = self.catalog();
         for task in catalog.plan_merges(&limits).unwrap() {
+            catalog.job(&task).unwrap();
             // One of the tasks may have failed.
             if !rng.one_in(8) {
                 self.compact(&catalog, &task, rng.one_in(3));
@@ -1057,12 +1075,12 @@ fn every_tier_agrees(seeds: std::ops::Range<u64>) {
         );
         compare(
             &store.facts(Resolution::OneMinute),
-            &truth.rolled(MINUTE),
+            &truth.rolled(MINUTE, &history.flushes),
             &format!("seed {seed}, minutes"),
         );
         compare(
             &store.facts(Resolution::OneHour),
-            &truth.rolled(HOUR),
+            &truth.rolled(HOUR, &history.flushes),
             &format!("seed {seed}, hours"),
         );
     }
@@ -1105,6 +1123,7 @@ fn count(sum: u128) -> Cell {
 
 fn ring(epoch: u128, first: u64, last: u64) -> Flush {
     Flush {
+        ordinal: first.max(1),
         source: Ok((epoch, first, last)),
         start_ms: START,
         end_ms: START + MINUTE,
@@ -1170,8 +1189,9 @@ fn spans(block: &Block) -> Vec<(u128, u64, u64)> {
 
 #[test]
 fn a_restart_counts_again_from_cursor_one() {
-    let flushes = [ring(8, 1, 10), ring(3, 1, 10), ring(8, 1, 10)]
+    let mut flushes = [ring(8, 1, 10), ring(3, 1, 10), ring(8, 1, 10)]
         .map(|it| it.cell("a", REQUESTS, 5, count(7)));
+    flushes[1].ordinal = 2;
     let block = job(Resolution::Raw, &flushes[..2]).unwrap().unwrap();
     assert_eq!(spans(&block), [(3, 1, 10), (8, 1, 10)]);
     assert_eq!(
@@ -1182,7 +1202,11 @@ fn a_restart_counts_again_from_cursor_one() {
 
 #[test]
 fn a_gap_is_kept_for_what_fills_it() {
-    let flush = |first, last| ring(8, first, last).cell("a", REQUESTS, first, count(first.into()));
+    let flush = |first, last| {
+        let mut f = ring(8, first, last).cell("a", REQUESTS, first, count(first.into()));
+        f.ordinal = last;
+        f
+    };
     let apart = job(Resolution::Raw, &[flush(1, 10), flush(21, 30)])
         .unwrap()
         .unwrap();
@@ -1238,7 +1262,8 @@ fn a_retry_in_the_same_millisecond_adds_nothing() {
 #[test]
 fn a_burst_and_a_restarted_emitter_keep_every_event() {
     let burst = (1..=9).fold(ring(8, 1, 9), |it, seq| it.event(1, seq, 5));
-    let restarted = ring(9, 1, 2).event(2, 1, 5).event(2, 2, 5);
+    let mut restarted = ring(9, 1, 2).event(2, 1, 5).event(2, 2, 5);
+    restarted.ordinal = 2;
     // The sixth came twice, under other cursors.
     let repeated = ring(8, 10, 10).event(1, 6, 5);
     let flushes = [burst, restarted, repeated];
@@ -1265,9 +1290,9 @@ fn a_burst_and_a_restarted_emitter_keep_every_event() {
 }
 
 #[test]
-fn the_last_writer_of_a_gauge_wins_until_it_is_rolled_up() {
+fn the_last_writer_of_a_gauge_wins_through_rollup() {
     let flushes = [ring(8, 1, 1), ring(8, 2, 2)];
-    let [one, two] = [(0, 5), (1, 9)].map(|(at, value): (usize, i128)| {
+    let [one, two] = [(0, 6), (1, 3)].map(|(at, value): (usize, i128)| {
         flushes[at].clone().cell("a", DEPTH, 5, Cell::Level(value))
     });
     let value = |flushes: &[Flush]| {
@@ -1277,14 +1302,15 @@ fn the_last_writer_of_a_gauge_wins_until_it_is_rolled_up() {
             .next()
             .unwrap()
     };
-    assert_eq!(value(&[one.clone(), two.clone()]), Cell::Level(9));
-    assert_eq!(value(&[two.clone(), one.clone()]), Cell::Level(9));
+    assert_eq!(value(&[one.clone(), two.clone()]), Cell::Level(3));
+    assert_eq!(value(&[two.clone(), one.clone()]), Cell::Level(3));
     // The later flush has only late samples, so that its time ends first.
     let mut late = two.clone();
     late.end_ms = START + 6;
-    assert_eq!(value(&[one.clone(), late.clone()]), Cell::Level(9));
+    assert_eq!(value(&[one.clone(), late.clone()]), Cell::Level(3));
     // A ring that started later wins over the greater cursors of the one before.
     let mut restarted = ring(3, 1, 1).cell("a", DEPTH, 5, Cell::Level(7));
+    restarted.ordinal = 3;
     restarted.end_ms = START + 2 * MINUTE;
     assert_eq!(
         value(&[restarted, two.clone(), one.clone()]),
@@ -1303,7 +1329,6 @@ fn the_last_writer_of_a_gauge_wins_until_it_is_rolled_up() {
             .unwrap(),
         false,
     );
-    let before = store.facts(Resolution::OneMinute);
     store.put(seal(&two, 20));
     let second = store.catalog();
     let task = second
@@ -1318,8 +1343,22 @@ fn the_last_writer_of_a_gauge_wins_until_it_is_rolled_up() {
     store.compact(&second, &task, false);
     assert_eq!(
         store.facts(Resolution::OneMinute),
-        before,
-        "a correction comes too late"
+        Facts {
+            cells: BTreeMap::from([(
+                (name("a", DEPTH), START + MINUTE - 1),
+                Cell::Rollup {
+                    min: 3,
+                    max: 6,
+                    sum: 6,
+                    count: 1,
+                    last: 3,
+                    last_ts: START + 5,
+                    written: 2,
+                }
+            )]),
+            ..Facts::default()
+        },
+        "a correction changes last without another count"
     );
     assert!(
         store
@@ -2016,7 +2055,7 @@ fn the_hours_get_everything_while_finer_tiers_are_pruned() {
         }
         compare(
             &store.facts(Resolution::OneHour),
-            &truth(&history.flushes).rolled(HOUR),
+            &truth(&history.flushes).rolled(HOUR, &history.flushes),
             &format!("seed {seed}, hours"),
         );
     }
@@ -2058,7 +2097,9 @@ fn a_backfill_past_the_minutes_stays_until_the_hours_have_it() {
     assert!(!store.blocks.contains_key(&old_hash));
     assert_eq!(
         store.facts(Resolution::OneHour).cells,
-        truth(&[old]).rolled(HOUR).cells
+        truth(std::slice::from_ref(&old))
+            .rolled(HOUR, std::slice::from_ref(&old))
+            .cells
     );
 }
 
@@ -2124,8 +2165,8 @@ fn samples_validate_before_accepting_and_settle_by_time() {
     let mut samples = Samples::new(SeriesKind::GaugeInt);
     assert_eq!(samples.kind(), SeriesKind::GaugeInt);
     for (start, resets, value) in [
-        (Some(11), 0, RawSample::Signed(1)),
-        (None, 1, RawSample::Signed(1)),
+        (Some(11), 0, RawSample::Signed(1, 0)),
+        (None, 1, RawSample::Signed(1, 0)),
         (None, 0, RawSample::Integer(1)),
     ] {
         assert_eq!(
@@ -2152,7 +2193,7 @@ fn samples_survive_each_refused_allocation() {
     alloc::sweep(
         "Samples::push",
         new,
-        || RawSample::Signed(7),
+        || RawSample::Signed(7, 0),
         |s, value| s.push(10, None, 0, value),
         refused,
         |s, _| s.is_empty(),
@@ -2194,6 +2235,9 @@ fn listed_span(tier: Resolution, first: u64, last: u64, end: u64) -> BlockInfo {
     );
     let mut info = BlockInfo::of(&open(&block.bytes), block.hash, 30).unwrap();
     info.resolution = tier;
+    if tier != Resolution::Raw {
+        info.written = None;
+    }
     info.end_ms = START + end;
     info.hash.high = end as u128;
     info
@@ -2241,7 +2285,7 @@ fn a_stranded_superset_cannot_hide_a_known_gauge_or_event() {
         .unwrap()
         .unwrap();
     store.compact(&catalog, &task, false);
-    let before = store.facts(minutes);
+    let mut expected = store.facts(minutes);
     let mut duplicate = flush(1, 5);
     duplicate.end_ms += 1;
     for raw in [duplicate, flush(1, 10), flush(11, 12)] {
@@ -2259,7 +2303,18 @@ fn a_stranded_superset_cannot_hide_a_known_gauge_or_event() {
         "fresh and one covered copy"
     );
     store.compact(&catalog, &task, false);
-    assert_eq!(store.facts(minutes), before);
+    // The last write repeats the value under a fresh cursor. Its
+    // ordinal advances, but neither count nor sum changes.
+    let Cell::Rollup { written, .. } = expected
+        .cells
+        .get_mut(&(name("a", DEPTH), START + MINUTE - 1))
+        .unwrap()
+    else {
+        panic!("missing gauge");
+    };
+    assert_eq!(*written, 1);
+    *written = 11;
+    assert_eq!(store.facts(minutes), expected);
 }
 
 #[test]
@@ -2316,6 +2371,7 @@ fn saturated_rollup_counts_still_produce_readable_buckets() {
             let mut builder = BlockBuilder::new(
                 Meta {
                     resolution: tier,
+                    written: None,
                     codec: Codec::Raw,
                     range: TimeRange::closed(START, START + MINUTE).unwrap(),
                     cursor_spans: vec![CursorSpan {
@@ -2330,6 +2386,7 @@ fn saturated_rollup_counts_still_produce_readable_buckets() {
             );
             let count = 1u64 << 63;
             let roll = IntRollup {
+                written: 1,
                 min: value,
                 max: value,
                 last: value,
@@ -2373,6 +2430,7 @@ fn saturated_rollup_counts_still_produce_readable_buckets() {
                 max: value,
                 last: value,
                 last_ts: stamp,
+                written: 1,
                 count: u64::MAX,
                 sum: value * u64::MAX as i128,
             }
@@ -2463,31 +2521,38 @@ fn a_late_third_flush_cannot_move_a_gauge_past_its_correction() {
     assert_eq!(facts.cells[&(name("a", DEPTH), START + 5)], Cell::Level(9));
 }
 
-/// The oracle is the last append to each key. For the observed answer, use the same
-/// ordering and de-duplication as a raw merge on the reader's time selection.
+/// A range can read a subset that it would be unsafe to merge back
+/// into storage. Read the live blocks without creating a replacement.
 fn check_gauges(store: &Store, expected: &BTreeMap<(Name, u64), Cell>) {
     let catalog = store.catalog();
-    let raw: Vec<_> = (0..catalog.len())
-        .filter_map(|at| {
-            let index = open(store.get(catalog.hash(at).unwrap()));
-            (index.resolution() == Resolution::Raw).then(|| (at, index.time_range()))
-        })
-        .collect();
+    let mut raw = vec![];
+    for at in 0..catalog.len() {
+        let bytes = store.get(catalog.hash(at).unwrap());
+        let index = open(bytes);
+        if index.resolution() == Resolution::Raw {
+            let span = index.written().unwrap();
+            let (start, end) = index.time_range();
+            for &(first, last, a, b, _) in &raw {
+                assert!(
+                    end <= a || b <= start || span.last < first || last < span.first,
+                    "live raw rectangles intersect"
+                );
+            }
+            raw.push((span.first, span.last, start, end, bytes));
+        }
+    }
+    raw.sort_by_key(|it| it.1);
     let mut windows = BTreeSet::from([(0, u64::MAX)]);
     for (_, ts) in expected.keys() {
         windows.insert((*ts, ts + 1));
     }
     for (from, to) in windows {
-        let inputs = raw
-            .iter()
-            .filter_map(|&(at, (start, end))| (start < to && from < end).then_some(at))
-            .collect();
-        let task = Task {
-            output: Resolution::Raw,
-            inputs,
-        };
-        let output = store.run(&catalog, &task).unwrap().unwrap();
-        let mut actual = read(&output.bytes, MOST_SAMPLES as usize).cells;
+        let mut actual = BTreeMap::new();
+        for &(_, _, start, end, bytes) in &raw {
+            if start < to && from < end {
+                actual.extend(read(bytes, MOST_SAMPLES as usize).cells);
+            }
+        }
         actual.retain(|(_, t), _| from <= *t && *t < to);
         let mut wanted = expected.clone();
         wanted.retain(|(_, t), _| from <= *t && *t < to);
@@ -2499,6 +2564,10 @@ fn check_raw_plan(flushes: &[Flush], sizes: &[u64], covered: &[usize]) {
     let mut store = Store::default();
     let mut expected = BTreeMap::new();
     let mut listing = vec![];
+    let mut flushes = flushes.to_vec();
+    for (i, flush) in flushes.iter_mut().enumerate() {
+        flush.ordinal = i as u64 + 1;
+    }
     for (flush, size) in flushes.iter().zip(sizes) {
         expected.extend(flush.facts.cells.clone());
         let block = seal(flush, 20);
@@ -2539,8 +2608,6 @@ fn raw_order_across_a_restart() {
 
 #[test]
 fn raw_order_in_a_narrow_window() {
-    // Only a wide read sees the newest end of epoch 3. A merge must not promote
-    // it above epoch 8 in the narrow read of the correction.
     let mut last = ring(3, 2, 2).cell("b", DEPTH, 25, Cell::Level(1));
     last.start_ms = START + 21;
     last.end_ms = START + 30;
@@ -2549,46 +2616,7 @@ fn raw_order_in_a_narrow_window() {
         correction(8, 1, 20, "a", 9),
         last,
     ];
-    // Wide and narrow reads can already disagree across epochs. Keep their original
-    // winners by comparing both windows before and after replacing the two inputs.
-    let mut store = Store::default();
-    for flush in &flushes {
-        store.put(seal(flush, 20));
-    }
-    store.put(job(Resolution::OneMinute, &flushes).unwrap().unwrap());
-    let read_window = |store: &Store, end| {
-        let catalog = store.catalog();
-        let inputs = (0..catalog.len())
-            .filter(|&at| {
-                let index = open(store.get(catalog.hash(at).unwrap()));
-                index.resolution() == Resolution::Raw && index.time_range().0 < end
-            })
-            .collect();
-        let output = store
-            .run(
-                &catalog,
-                &Task {
-                    output: Resolution::Raw,
-                    inputs,
-                },
-            )
-            .unwrap()
-            .unwrap();
-        read(&output.bytes, MOST_SAMPLES as usize).cells[&(name("a", DEPTH), START + 5)].clone()
-    };
-    let check = |store: &Store| {
-        assert_eq!(read_window(store, START + 6), Cell::Level(9));
-        assert_eq!(read_window(store, START + 30), Cell::Level(5));
-    };
-    check(&store);
-    let catalog = store.catalog();
-    for task in catalog
-        .plan_merges(&Limits::new(2, 2, 1 << 20).unwrap())
-        .unwrap()
-    {
-        store.compact(&catalog, &task, false);
-        check(&store);
-    }
+    check_raw_plan(&flushes, &[1200, 1300, 1500], &[0, 1, 2]);
 }
 
 #[test]
@@ -2623,6 +2651,13 @@ fn raw_order_survives_every_step() {
                     rng.pick(&["a", "b"]),
                     i128::from(rng.next() as i64),
                 );
+                flush.ordinal = restart * 5 + cursor;
+                if cursor % 2 == 0 {
+                    flush.source = Err(BlockHash {
+                        high: epoch,
+                        low: cursor.into(),
+                    });
+                }
                 // Read another correction in a window that excludes all previous epochs.
                 flush = flush.cell(
                     "c",
@@ -2667,6 +2702,9 @@ fn raw_order_survives_every_step() {
             if tasks.is_empty() {
                 break;
             }
+            for task in &tasks {
+                catalog.job(task).unwrap();
+            }
             let task = rng.pick(&tasks);
             merged |= task.output == Resolution::Raw;
             store.compact(&catalog, task, true);
@@ -2693,35 +2731,47 @@ fn raw_order_survives_every_step() {
 }
 
 #[test]
-fn short_lived_epochs_keep_their_raw_blocks_until_expiry() {
-    let mut store = Store::default();
-    let flushes: Vec<_> = (1..=32)
-        .map(|epoch| correction(epoch.into(), 1, 100 + epoch, "a", epoch.into()))
-        .collect();
-    for flush in &flushes {
-        store.put(seal(flush, 20));
-    }
-    store.put(job(Resolution::OneMinute, &flushes).unwrap().unwrap());
-    let catalog = store.catalog();
-    assert_eq!(catalog.len(), 33);
-    assert!(
-        catalog
+fn short_epochs_and_interleaved_imports_merge() {
+    for imports in [false, true] {
+        let mut store = Store::default();
+        let flushes: Vec<_> = (1..=32)
+            .map(|epoch| {
+                let mut f = correction(epoch.into(), 1, 100 + epoch, "a", epoch.into());
+                f.ordinal = epoch;
+                if imports && epoch % 2 == 0 {
+                    f.source = Err(BlockHash {
+                        high: 0,
+                        low: epoch.into(),
+                    });
+                }
+                f
+            })
+            .collect();
+        for flush in &flushes {
+            store.put(seal(flush, 20));
+        }
+        store.put(job(Resolution::OneMinute, &flushes).unwrap().unwrap());
+        let catalog = store.catalog();
+        assert_eq!(catalog.len(), 33);
+        let tasks = catalog
             .plan_merges(&Limits::new(2, 2, 1 << 20).unwrap())
-            .unwrap()
-            .is_empty()
-    );
-    let expected = &flushes.last().unwrap().facts.cells;
-    check_gauges(&store, expected);
-    let keys: Vec<_> = store.blocks.keys().copied().collect();
-    let policy = Policy::new(retention(0, u64::MAX, u64::MAX));
-    let gone = prune_listed(store.listing(), &policy, START + HOUR, &BlockSet::new()).unwrap();
-    assert_eq!(gone.len(), 31);
-    for at in gone {
-        store.blocks.remove(&keys[at]);
+            .unwrap();
+        assert_eq!(tasks.len(), 16);
+        for task in tasks {
+            store.compact(&catalog, &task, false);
+        }
+        let expected = &flushes.last().unwrap().facts.cells;
+        check_gauges(&store, expected);
+        let keys: Vec<_> = store.blocks.keys().copied().collect();
+        let policy = Policy::new(retention(0, u64::MAX, u64::MAX));
+        let gone = prune_listed(store.listing(), &policy, START + HOUR, &BlockSet::new()).unwrap();
+        assert_eq!(gone.len(), 15);
+        for at in gone {
+            store.blocks.remove(&keys[at]);
+        }
+        check_gauges(&store, expected);
     }
-    check_gauges(&store, expected);
 }
-
 #[test]
 fn a_deferred_raw_input_breaks_the_run_without_stopping_later_merges() {
     let mut blocks: Vec<_> = (1..=4)
@@ -2748,4 +2798,241 @@ fn an_import_cannot_be_batched_past_a_late_correction() {
         correction(3, 2, 10, "a", 9),
     ];
     check_raw_plan(&flushes, &[1200, 1300, 1500], &[0, 1, 2]);
+}
+
+#[test]
+#[ignore = "optimized builds only"]
+fn plan_and_merge() {
+    use std::{hint::black_box, time::Instant};
+    let mut rows: Vec<_> = (1..=20_000)
+        .map(|i| listed_span(Resolution::Raw, i, i, i * 1000))
+        .collect();
+    rows.push(listed_span(Resolution::OneMinute, 1, 20_000, 20_000_001));
+    let start = Instant::now();
+    let catalog = Catalog::new(rows).unwrap();
+    let limits = Limits::new(8, 32, 1 << 24).unwrap();
+    assert!(!black_box(catalog.plan_merges(&limits).unwrap()).is_empty());
+    println!("cold_plan_us {}", start.elapsed().as_micros());
+    let start = Instant::now();
+    for _ in 0..20 {
+        assert!(!black_box(catalog.plan_merges(&limits).unwrap()).is_empty());
+    }
+    println!("plan_us {}", start.elapsed().as_micros() / 20);
+    let mut store = Store::default();
+    for i in 1..=32 {
+        let mut f = ring(8, i, i);
+        for j in 0..1000 {
+            f = f.cell("a", DEPTH, j, Cell::Level(i as i128));
+        }
+        store.put(seal(&f, 1000));
+    }
+    let catalog = store.catalog();
+    let task = Task {
+        output: Resolution::Raw,
+        inputs: (0..32).collect(),
+    };
+    let start = Instant::now();
+    for _ in 0..50 {
+        black_box(store.run(&catalog, &task).unwrap().unwrap());
+    }
+    println!("merge_us {}", start.elapsed().as_micros() / 50);
+}
+
+#[test]
+fn a_merge_cannot_cross_an_earlier_or_later_spanning_block() {
+    for spans in [
+        [(1, 5), (3, 3), (6, 6)],
+        [(4, 4), (2, 6), (1, 1)],
+        [(1, 1), (3, 3), (3, 3)],
+    ] {
+        let mut raw = vec![];
+        for (id, ((first, last), (start, end))) in spans
+            .into_iter()
+            .zip([
+                (0, 3_700_000),
+                (3_800_000, 3_900_000),
+                (3_600_000, 3_650_000),
+            ])
+            .enumerate()
+        {
+            let mut info = listed_span(Resolution::Raw, id as u64 + 1, id as u64 + 1, end);
+            info.start_ms = START + start;
+            info.written = Some(WriteSpan { first, last });
+            raw.push(info);
+        }
+        raw.push(listed_span(Resolution::OneMinute, 1, 3, 4_000_000));
+        let catalog = Catalog::new(raw).unwrap();
+        let limits = Limits::new(2, 2, 1 << 20).unwrap();
+        assert!(catalog.plan_merges(&limits).unwrap().is_empty());
+        // End order is X, M, B. Neither direction can skip M.
+        assert_eq!(
+            catalog
+                .job(&Task {
+                    output: Resolution::Raw,
+                    inputs: vec![0, 2]
+                })
+                .err(),
+            Some(CompactError::Partial)
+        );
+    }
+}
+
+/// Strip a single-byte first ordinal and width, then hash the old directory
+/// again. The payload of an unnumbered raw block is unchanged.
+fn unnumbered(flush: &Flush) -> Block {
+    let mut bytes = seal(flush, 20).bytes;
+    let trailer = bytes.len() - 40;
+    let len = u32::from_le_bytes(bytes[trailer..trailer + 4].try_into().unwrap());
+    let start = trailer - len as usize;
+    assert_eq!(&bytes[start..start + 3], &[3, 1, 0]);
+    bytes.truncate(trailer);
+    bytes.splice(start..start + 3, [0]);
+    bytes.extend((len - 2).to_le_bytes());
+    let hash = BlockHash::of(&[b"MB04".as_slice(), &bytes[start..]].concat()).unwrap();
+    bytes.extend(hash.high.to_be_bytes());
+    bytes.extend(hash.low.to_be_bytes());
+    bytes.extend(b"MB04");
+    Block { hash, bytes }
+}
+
+#[test]
+fn unnumbered_gauges_compare_against_the_covering_rollup() {
+    for (end, last) in [(20, 5), (MINUTE + 1, 9)] {
+        let mut store = Store::default();
+        let mut first = ring(7, 1, 1).cell("a", DEPTH, 5, Cell::Level(5));
+        first.end_ms = START + 10;
+        let mut second = ring(8, 1, 1).cell("a", DEPTH, 5, Cell::Level(9));
+        second.end_ms = START + end;
+        let limits = Limits::new(2, 8, 1 << 20).unwrap();
+        for flush in [first, second] {
+            store.put(unnumbered(&flush));
+            let catalog = store.catalog();
+            let task = catalog
+                .plan_rollup(&limits, Resolution::OneMinute, u64::MAX)
+                .unwrap()
+                .unwrap();
+            store.compact(&catalog, &task, false);
+        }
+        let facts = store.facts(Resolution::OneMinute);
+        assert!(
+            matches!(facts.cells.values().next(),Some(Cell::Rollup{count:1,last:v,..}) if *v==last)
+        );
+        let catalog = store.catalog();
+        let inputs = (0..catalog.len())
+            .filter(|&i| open(store.get(catalog.hash(i).unwrap())).resolution() == Resolution::Raw)
+            .collect();
+        assert_eq!(
+            catalog
+                .job(&Task {
+                    output: Resolution::Raw,
+                    inputs
+                })
+                .err(),
+            Some(CompactError::Partial)
+        );
+        assert!(
+            catalog
+                .plan_merges(&limits)
+                .unwrap()
+                .iter()
+                .all(|task| task.output != Resolution::Raw)
+        );
+    }
+}
+
+#[test]
+fn raw_plans_skip_partially_repeated_sources_even_with_distinct_write_spans() {
+    let mut rows = vec![];
+    for (i, (first, last)) in [(1, 4), (3, 6), (7, 7), (8, 8)].into_iter().enumerate() {
+        let mut row = listed_span(Resolution::Raw, first, last, 100 + i as u64);
+        let ordinal = i as u64 + 1;
+        row.written = Some(WriteSpan {
+            first: ordinal,
+            last: ordinal,
+        });
+        rows.push(row);
+    }
+    rows.push(listed_span(Resolution::OneMinute, 1, 8, 200));
+    let catalog = Catalog::new(rows).unwrap();
+    let tasks = catalog
+        .plan_merges(&Limits::new(2, 8, 1000).unwrap())
+        .unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].inputs, vec![2, 3]);
+    catalog.job(&tasks[0]).unwrap();
+}
+
+#[test]
+fn an_entire_raw_plan_keeps_replacements_apart() {
+    let mut store = Store::default();
+    for (write, start, end) in [(1, 0, 3700), (3, 3800, 3900), (5, 0, 100), (7, 3600, 3650)] {
+        let mut f = ring(7, write, write).cell("a", DEPTH, start * 1000, Cell::Level(write.into()));
+        f.start_ms = START + start * 1000;
+        f.end_ms = START + end * 1000;
+        store.put(seal(&f, 20));
+    }
+    let limits = Limits::new(2, 8, 1 << 20).unwrap();
+    let catalog = store.catalog();
+    let minutes = catalog
+        .plan_rollup(&limits, Resolution::OneMinute, u64::MAX)
+        .unwrap()
+        .unwrap();
+    store.compact(&catalog, &minutes, false);
+    let catalog = store.catalog();
+    let tasks = catalog.plan_merges(&limits).unwrap();
+    assert!(tasks.iter().any(|task| task.output == Resolution::Raw));
+    for task in tasks {
+        catalog.job(&task).unwrap();
+        store.compact(&catalog, &task, false);
+    }
+    let after = store.listing();
+    for (i, a) in after.iter().enumerate() {
+        let Some(x) = a.written else { continue };
+        for b in &after[..i] {
+            let Some(y) = b.written else { continue };
+            assert!(
+                x.last < y.first
+                    || y.last < x.first
+                    || a.end_ms <= b.start_ms
+                    || b.end_ms <= a.start_ms
+            );
+        }
+    }
+}
+
+#[test]
+fn only_publishable_raw_runs_can_block_an_adjacent_hour() {
+    for byte_cut in [false, true] {
+        let mut rows = vec![];
+        let mut add = |first: u64, start: u64, end: u64| {
+            let mut row = listed_span(Resolution::Raw, first, first, end * 1000);
+            row.start_ms = START + start * 1000;
+            rows.push(row);
+        };
+        add(1, 0, 3700);
+        add(2, 3800, 3900);
+        add(3, 0, 100);
+        if byte_cut {
+            add(4, 100, 200);
+        }
+        add(5, 3600, 3650);
+        add(6, 3900, 3950);
+        rows.push(listed_span(Resolution::OneMinute, 1, 6, 4_000_000));
+        let catalog = Catalog::new(rows).unwrap();
+        let limits = Limits::new(3, 8, if byte_cut { 80 } else { 1000 }).unwrap();
+        let tasks = catalog.plan_merges(&limits).unwrap();
+        assert_eq!(tasks.len(), 1);
+        catalog.job(&tasks[0]).unwrap();
+        let ends: Vec<_> = tasks[0]
+            .inputs
+            .iter()
+            .map(|&at| catalog.hash(at).unwrap().high / 1000)
+            .collect();
+        // listed_span puts the end time in the high half of the hash.
+        if byte_cut {
+            assert_eq!(ends, [3700, 100]);
+        } else {
+            assert_eq!(ends, [3900, 3650, 3950]);
+        }
+    }
 }

@@ -16,6 +16,8 @@ mod range;
 mod ranged;
 #[path = "metrics_store/recovery.rs"]
 mod recovery;
+#[path = "metrics_store/upgrade.rs"]
+mod upgrade;
 #[path = "metrics_store/world.rs"]
 mod world;
 #[path = "../rattle/metrics_block/ffi/zstd.rs"]
@@ -2095,6 +2097,37 @@ fn a_page_that_lies_about_its_length_costs_no_memory() {
 }
 
 #[test]
+fn a_promotion_preserves_every_other_emitters_retry_history() {
+    let full = || {
+        let mut checkpoint = DedupCheckpoint::new(4, 1, 0).unwrap();
+        for emitter in 1..=8 {
+            checkpoint.commit(emitter, 1, 1, emitter).unwrap();
+        }
+        checkpoint
+    };
+    // The evicted table holds 1..=4. Promote a younger entry.
+    alloc::sweep(
+        "full promotion",
+        full,
+        || (),
+        |state, ()| state.commit(2, 2, 2, 9),
+        |error| *error == StoreError::Allocation,
+        |state, _| state.encode().unwrap(),
+    );
+    let mut checkpoint = full();
+    checkpoint.commit(2, 2, 2, 9).unwrap();
+    let checkpoint = DedupCheckpoint::decode(&checkpoint.encode().unwrap(), 4, 1).unwrap();
+    for emitter in 1..=8 {
+        assert_eq!(
+            checkpoint.knows(emitter, 1, 1),
+            Known::Duplicate,
+            "{emitter}"
+        );
+    }
+    assert_eq!(checkpoint.knows(2, 2, 2), Known::Duplicate);
+}
+
+#[test]
 fn bounded_run_watermarks_evict_to_stale_and_checkpoint_crc_fails_closed() {
     let mut checkpoint = DedupCheckpoint::new(2, 2, 0).unwrap();
     checkpoint.commit(1, 1, 200, 10).unwrap();
@@ -2901,7 +2934,7 @@ fn conflicting_history_marks_only_the_affected_scope() {
 
 fn read_hits(selector: Option<ScopeSelector>, predicates: Vec<LabelPredicate>) -> RawScan {
     RawScan::new(
-        Grant::root(),
+        ReadGrant::new(Grant::root(), PrincipalRole::System).unwrap(),
         selector,
         Some("hits".into()),
         predicates,
@@ -2987,6 +3020,7 @@ fn random_raw_block(rng: &mut fuzz::Rng) -> (String, Vec<u8>) {
     let mut builder = b::BlockBuilder::new(
         b::Meta {
             resolution: b::Resolution::Raw,
+            written: Some(b::WriteSpan { first: 1, last: 1 }),
             codec: b::Codec::Raw,
             range: b::TimeRange::closed(NOW, end).unwrap(),
             cursor_spans: vec![b::CursorSpan {

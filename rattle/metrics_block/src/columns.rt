@@ -250,6 +250,23 @@ impl Column for Positives {
     }
 }
 
+/// A rollup stores two independent deltas. The older tags have only time.
+fn put_stamp(out: &mut Vec<u8>, ts: u64, written: u64, ordered: bool, next: (u64, u64)) -> Result<(), BlockError>
+    ensures { Writes (specs.stamp ts written ordered) next result out.old out.new }
+{
+    if !ordered { return refused(BlockError::Invalid); }
+    next.0.wrapping_sub(ts).cast_signed().put(out)?;
+    next.1.wrapping_sub(written).cast_signed().put(out)
+}
+
+fn get_stamp(input: &mut Reader<'_>, ts: u64, written: u64, ordered: bool) -> Result<(u64, u64), BlockError>
+    ensures { Reads (specs.stamp ts written ordered) result input.old input.new }
+{
+    let time = ts.wrapping_add(i64::get(input)?.cast_unsigned());
+    if !ordered { return Ok((time, 0)); }
+    Ok((time, written.wrapping_add(i64::get(input)?.cast_unsigned())))
+}
+
 /// What an integer gauge did in one bucket of a rollup.
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
 pub struct IntRollup {
@@ -261,6 +278,7 @@ pub struct IntRollup {
     /// The value of the last sample, and when that was.
     pub last: i64,
     pub last_ts_ms: u64,
+    pub written: u64,
 }
 
 impl IntRollup {
@@ -268,8 +286,7 @@ impl IntRollup {
     pub fn is_possible(&self) -> bool
         ensures { result ≡ specs.possible_int self.now }
     {
-        self.count != 0
-            && self.min <= self.last && self.last <= self.max
+        self.min <= self.last && self.last <= self.max
             && (self.count as i128) * (self.min as i128) <= self.sum
             && self.sum <= (self.count as i128) * (self.max as i128)
     }
@@ -285,29 +302,30 @@ pub struct RealRollup {
     /// The value of the last sample, and when that was.
     pub last: Finite,
     pub last_ts_ms: u64,
+    pub written: u64,
 }
 
 impl RealRollup {
-    /// Whether some samples may have made it: there is one, and the last lies between the least and the greatest.
+    /// Whether some samples may have made it: a correction adds no mass, and the last lies between the least and the greatest.
     pub fn is_possible(&self) -> bool
         ensures { result ≡ specs.possible_real self.now }
-    { self.count != 0 && !(self.last.get() < self.min.get()) && !(self.max.get() < self.last.get()) }
+    { (self.count != 0 || self.sum.bits() == 0) && !(self.last.get() < self.min.get()) && !(self.max.get() < self.last.get()) }
 }
 
 /// Rollups of an integer gauge. The last value and its time go by the bucket before, and the extremes by the last value.
 #[derive(Drop)]
-pub(crate) struct IntRollups { last: i64, ts: u64 }
+pub(crate) struct IntRollups { last: i64, ts: u64, written: u64, ordered: bool }
 
 impl IntRollups {
-    pub(crate) fn new() -> Self
-        ensures { result ≡ record { last = pos 0; ts = 0 } }
-    { IntRollups { last: 0, ts: 0 } }
+    pub(crate) fn new(ordered: bool) -> Self
+        ensures { result ≡ record { last = pos 0; ts = 0; written = 0; ordered = ordered } }
+    { IntRollups { last: 0, ts: 0, written: 0, ordered } }
 }
 
 impl Column for IntRollups {
     type Item = IntRollup;
     ghost format = { specs.int_rollup };
-    ghost after = { λ _ now. record { last = now.last; ts = now.last_ts_ms } };
+    ghost after = { λ state now. record { ordered = state.ordered; written = now.written; last = now.last; ts = now.last_ts_ms } };
 
     fn put(&mut self, item: &IntRollup, out: &mut Vec<u8>) -> Result<(), BlockError> {
         let it = *item;
@@ -317,8 +335,8 @@ impl Column for IntRollups {
         it.max.wrapping_sub(it.last).put(out)?;
         it.sum.put(out)?;
         it.count.put(out)?;
-        it.last_ts_ms.wrapping_sub(self.ts).cast_signed().put(out)?;
-        *self = IntRollups { last: it.last, ts: it.last_ts_ms };
+        put_stamp(out, self.ts, self.written, self.ordered, (it.last_ts_ms, it.written))?;
+        *self = IntRollups { last: it.last, ts: it.last_ts_ms, written: it.written, ordered: self.ordered };
         Ok(())
     }
 
@@ -328,28 +346,29 @@ impl Column for IntRollups {
         let max = last.wrapping_add(i64::get(input)?);
         let sum = i128::get(input)?;
         let count = u64::get(input)?;
-        let last_ts_ms = self.ts.wrapping_add(i64::get(input)?.cast_unsigned());
-        let it = IntRollup { min, max, sum, count, last, last_ts_ms };
+        let stamp = get_stamp(input, self.ts, self.written, self.ordered)?;
+        let (last_ts_ms, written) = stamp;
+        let it = IntRollup { min, max, sum, count, last, last_ts_ms, written };
         if !it.is_possible() { return refused(BlockError::Invalid); }
-        *self = IntRollups { last, ts: last_ts_ms };
+        *self = IntRollups { last, ts: last_ts_ms, written, ordered: self.ordered };
         Ok(it)
     }
 }
 
 /// Rollups of a float gauge, whose floats go by the bits that differ.
 #[derive(Drop)]
-pub(crate) struct RealRollups { last: u64, ts: u64 }
+pub(crate) struct RealRollups { last: u64, ts: u64, written: u64, ordered: bool }
 
 impl RealRollups {
-    pub(crate) fn new() -> Self
-        ensures { result ≡ record { last = 0; ts = 0 } }
-    { RealRollups { last: 0, ts: 0 } }
+    pub(crate) fn new(ordered: bool) -> Self
+        ensures { result ≡ record { last = 0; ts = 0; written = 0; ordered = ordered } }
+    { RealRollups { last: 0, ts: 0, written: 0, ordered } }
 }
 
 impl Column for RealRollups {
     type Item = RealRollup;
     ghost format = { specs.real_rollup };
-    ghost after = { λ _ now. record { last = now.last.bits; ts = now.last_ts_ms } };
+    ghost after = { λ state now. record { ordered = state.ordered; written = now.written; last = now.last.bits; ts = now.last_ts_ms } };
 
     fn put(&mut self, item: &RealRollup, out: &mut Vec<u8>) -> Result<(), BlockError> {
         let it = *item;
@@ -359,8 +378,8 @@ impl Column for RealRollups {
         Reals { last: it.last.bits() }.put(&it.max, out)?;
         Reals { last: 0 }.put(&it.sum, out)?;
         it.count.put(out)?;
-        it.last_ts_ms.wrapping_sub(self.ts).cast_signed().put(out)?;
-        *self = RealRollups { last: it.last.bits(), ts: it.last_ts_ms };
+        put_stamp(out, self.ts, self.written, self.ordered, (it.last_ts_ms, it.written))?;
+        *self = RealRollups { last: it.last.bits(), ts: it.last_ts_ms, written: it.written, ordered: self.ordered };
         Ok(())
     }
 
@@ -370,10 +389,11 @@ impl Column for RealRollups {
         let max = Reals { last: last.bits() }.get(input)?;
         let sum = Reals { last: 0 }.get(input)?;
         let count = u64::get(input)?;
-        let last_ts_ms = self.ts.wrapping_add(i64::get(input)?.cast_unsigned());
-        let it = RealRollup { min, max, sum, count, last, last_ts_ms };
+        let stamp = get_stamp(input, self.ts, self.written, self.ordered)?;
+        let (last_ts_ms, written) = stamp;
+        let it = RealRollup { min, max, sum, count, last, last_ts_ms, written };
         if !it.is_possible() { return refused(BlockError::Invalid); }
-        *self = RealRollups { last: last.bits(), ts: last_ts_ms };
+        *self = RealRollups { last: last.bits(), ts: last_ts_ms, written, ordered: self.ordered };
         Ok(it)
     }
 }

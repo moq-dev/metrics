@@ -3,7 +3,8 @@
 use std::cmp::Ordering;
 
 ghost { from Rattle.metrics_core.specs use Text, internal_key };
-ghost { from Rattle.metrics_wire.specs.Labels use Peer };
+ghost { from Rattle.metrics_wire.specs.Labels use Peer, label_key, label_value, storage };
+ghost { from Rattle.core.specs.Text.Utf8 use IsUtf8 };
 
 pub use metrics_core::{Finite, NonNegativeFinite, Scope, valid_text};
 use metrics_core::CoreError;
@@ -60,18 +61,59 @@ impl RunId {
 }
 
 #[derive(Eq, PartialEq, Drop)]
+enum LabelBytes { Inline([u8; 24]), Long(String) }
+
+/// The inline payload occupies the same space as a String on 64-bit
+/// targets. Longer pairs share one allocation. The split is always
+/// between the original valid UTF-8 strings.
+#[derive(Eq, PartialEq, Drop)]
 pub struct Label {
-    key: String,
-    value: String,
-    ghost bounded: { Text key 128 × Text value 256 },
+    payload: LabelBytes,
+    split: u8,
+    size: u16,
+    ghost fits: { split + size ≤ length (storage payload) },
+    ghost bounded: { Text (take split (storage payload)) 128 × Text (take size (drop split (storage payload))) 256 },
+    ghost valid: { IsUtf8 (take split (storage payload)) × IsUtf8 (take size (drop split (storage payload))) },
 }
 
 impl Label {
+    fn pack(key: &str, value: &str) -> Result<Label, WireError>
+        requires { Text key.now 128 × Text value.now 256 }
+        ensures { (label : _) → result ≡ Ok label → (label_key label ≡ key.now) × (label_value label ≡ value.now) }
+    {
+        let k = key.as_bytes();
+        let v = value.as_bytes();
+        let length = k.len() + v.len();
+        let payload = if length <= 24 {
+            let mut bytes = [0u8; 24];
+            let (left, right) = bytes.split_at_mut(k.len());
+            left.copy_from_slice(k);
+            right.split_at_mut(v.len()).0.copy_from_slice(v);
+            LabelBytes::Inline(bytes)
+        } else {
+            let mut text = String::new();
+            text.try_reserve(length).map_err(|_| WireError::Allocation)?;
+            text.try_push_str(key).map_err(|_| WireError::Allocation)?;
+            text.try_push_str(value).map_err(|_| WireError::Allocation)?;
+            LabelBytes::Long(text)
+        };
+        Ok(Label { payload, split: k.len() as u8, size: v.len() as u16 })
+    }
+
+    fn bytes(&self) -> &[u8]
+        ensures { result.now ≡ storage self.now.payload }
+    {
+        match &self.payload {
+            LabelBytes::Inline(bytes) => bytes,
+            LabelBytes::Long(text) => text.as_bytes(),
+        }
+    }
+
     pub fn new(key: &str, value: &str) -> Result<Label, WireError>
-        ensures { (label : _) → result ≡ Ok label → (label.key ≡ key.now) × (label.value ≡ value.now) × (internal_key label.key ≡ false) }
+        ensures { (label : _) → result ≡ Ok label → (label_key label ≡ key.now) × (label_value label ≡ value.now) × (internal_key (label_key label) ≡ false) }
     {
         validate_label_text(key, value)?;
-        Ok(Label { key: own(key)?, value: own(value)? })
+        Self::pack(key, value)
     }
 
     /// The dictionary already excluded empty text and controls. Labels::new
@@ -80,23 +122,52 @@ impl Label {
         requires { Text key.now 4096 × Text value.now 4096 }
     {
         if key.len() > MAX_LABEL_KEY_BYTES || value.len() > MAX_LABEL_VALUE_BYTES { return Err(WireError::Invalid); }
-        Ok(Label { key: own(key)?, value: own(value)? })
+        Self::pack(key, value)
     }
 
     /// Internal collector metadata may use reserved `__` keys. This constructor
     /// is deliberately separate from the peer-facing wire constructor.
     pub fn new_internal(key: &str, value: &str) -> Result<Label, WireError>
-        ensures { (label : _) → result ≡ Ok label → (label.key ≡ key.now) × (label.value ≡ value.now) }
+        ensures { (label : _) → result ≡ Ok label → (label_key label ≡ key.now) × (label_value label ≡ value.now) }
     {
         if !valid_text(key, MAX_LABEL_KEY_BYTES) || !valid_text(value, MAX_LABEL_VALUE_BYTES) { return Err(WireError::Invalid); }
-        Ok(Label { key: own(key)?, value: own(value)? })
+        Self::pack(key, value)
     }
     pub fn key(&self) -> &str
-        ensures { result.now ≡ self.now.key }
-    { &self.key }
+        ensures { result.now ≡ label_key self.now }
+    {
+        // The invariant proves UTF-8 separately for each slice.
+        unsafe { std::str::from_utf8_unchecked(self.bytes().split_at(self.split as usize).0) }
+    }
     pub fn value(&self) -> &str
-        ensures { result.now ≡ self.now.value }
-    { &self.value }
+        ensures { result.now ≡ label_value self.now }
+    {
+        let rest = self.bytes().split_at(self.split as usize).1;
+        unsafe { std::str::from_utf8_unchecked(rest.split_at(self.size as usize).0) }
+    }
+}
+
+/// A borrowed peer label can be checked before admission and copied
+/// into a batch later without scanning either string again.
+#[derive(Copy, Clone, Drop)]
+pub struct LabelRef<'a> {
+    key: &'a str,
+    value: &'a str,
+    ghost valid: { Text key.now 128 × (internal_key key.now ≡ false) × Text value.now 256 },
+}
+
+impl<'a> LabelRef<'a> {
+    pub fn new(key: &'a str, value: &'a str) -> Result<LabelRef<'a>, WireError>
+        ensures { (label : _) → result ≡ Ok label → (label.key.now ≡ key.now) × (label.value.now ≡ value.now) }
+    {
+        validate_label_text(key, value)?;
+        Ok(LabelRef { key, value })
+    }
+    pub fn key(&self) -> &'a str { self.key }
+    pub fn value(&self) -> &'a str { self.value }
+    pub fn to_label(&self) -> Result<Label, WireError>
+        ensures { (label : _) → result ≡ Ok label → (label_key label ≡ self.now.key.now) × (label_value label ≡ self.now.value.now) × (internal_key (label_key label) ≡ false) }
+    { Label::pack(self.key, self.value) }
 }
 
 pub fn validate_label_text(key: &str, value: &str) -> Result<(), WireError>
@@ -182,7 +253,7 @@ impl Labels {
         ensures { (at : _) → result ≡ Ok at → (at ≤ length self.now.pairs) × (length self.now.pairs < 64) }
     {
         if self.pairs.len() >= MAX_LABELS { return Err(WireError::Limit); }
-        match self.pairs.binary_search_by(|it| it.key.as_str().cmp(key)) {
+        match self.pairs.binary_search_by(|it| it.key().cmp(key)) {
             Ok(_) => Err(WireError::NonCanonical),
             Err(at) => Ok(at),
         }
@@ -367,6 +438,22 @@ impl MetricSample {
         Ok(MetricSample { timestamp_ms, scope, name, labels, kind, start_ms, value })
     }
 
+    /// A decoder may already have parsed and authorized the scope.
+    pub fn from_scope(
+        timestamp_ms: u64,
+        scope: &Scope,
+        name: &str,
+        labels: Labels,
+        kind: SeriesKind,
+        start_ms: Option<u64>,
+        value: SampleValue,
+    ) -> Result<MetricSample, WireError> {
+        validate_sample(timestamp_ms, &labels, kind, start_ms, &value)?;
+        if !valid_text(name, MAX_NAME_BYTES) { return Err(WireError::Invalid); }
+        let scope = scope.try_clone().map_err(|_| WireError::Allocation)?;
+        Ok(MetricSample { timestamp_ms, scope, name: own(name)?, labels, kind, start_ms, value })
+    }
+
     pub fn series_kind(&self) -> SeriesKind { self.kind }
     pub fn start_ms(&self) -> Option<u64> { self.start_ms }
 }
@@ -469,11 +556,13 @@ where
     F: Fn(&T) -> u64 + Unconditional + Drop,
     ensures keeps { (error : _) → result ≡ Err error → points.new ≡ points.old }
 {
-    let at = match points.last() {
-        Some(last) if time(last) > now => points.partition_point(|it| time(it) <= now),
-        _ => points.len(),
-    };
-    points.try_insert(at, point).map_err(|_| WireError::Allocation)
+    if let Some(last) = points.last() {
+        if time(last) > now {
+            let at = points.partition_point(|it| time(it) <= now);
+            return points.try_insert(at, point).map_err(|_| WireError::Allocation);
+        }
+    }
+    points.try_push(point).map_err(|_| WireError::Allocation)
 }
 
 impl SeriesPoints {

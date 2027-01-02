@@ -2,10 +2,9 @@
 
 ## Goal
 
-Eliminate the core CPU, memory, and I/O multiplication bugs inside `rattle/metrics_store`, `rattle/metrics_server_core`, and `rattle/metrics_serve` — unblocked immediately ahead of server threading/sharding:
+Eliminate the core CPU, memory, and I/O multiplication bugs inside `rattle/metrics_store` — unblocked immediately ahead of server threading/sharding:
 - Cut store-engine ingest CPU overhead (excluding disk sync) by **≥ 5×** by fixing the `note_full()` pathology (497k wasted `find_series` + binary searches per 5 s), double `admit()`, triple `has_any_history()`, and 30,000 `BlockHash` `BTreeMap` lookups per tick.
 - Eliminate per-query `Sealing::draft()` (`BlockBuilder` serialization of up to 50k unflushed samples under lock on every query) by reading matching ring series directly.
-- Finish the **≥ 10×** cut of range query evaluation + JSON latency. [#188](https://github.com/moq-dev/metrics/pull/188) reached 18.3× for a global sum, 6.9× for a sum by 512 regions, and 1.7× and 1.5× for a grouped and a global max.
 - Cut startup recovery time from **1.6 s** to **≤ 200 ms** (≥ 8× speedup) on the normal un-evicted path by trusting `Coverage` in `newest.checkpoint()` when `forgotten_ms == 0` instead of decompressing 36 `.flush` files (~5,760 zstd decompressions + 180k redundant baseline seeds) and scanning the WAL in 1 pass instead of 3.
 - Share decoded block `Index`es via zero-copy `Arc<Index>` inside `BlockCache` (eliminating `Index::copy()` deep-cloning under the global cache mutex on every query; retiring local-disk whole-block byte caching follows in [Decouple moq-metrics flush/WAL/readers and scale across tenant-routed core shards](/quest/m3/perf-server-pipeline-and-sharding.md) on top of `MB04` ranged reads).
 
@@ -24,20 +23,18 @@ Decided 2027-01-02 (`Maintainer:`, `/quest-plan` full hot-path physics suite; `O
 - **2. Direct zero-copy ring reads for queries (`rattle/metrics_store/src/{engine,reader,flush}.rt`):**
   - Delete the per-query `HotRing::seal()` + `Sealing::draft()` `BlockBuilder` path (`metrics_store/src/engine.rt:554-584`, `flush.rt:33-65`): capture the cut cursor and matching live ring series slices directly into the query snapshot (zero `BlockBuilder`, zero temporary `Index`, zero raw page encoding on every query).
   - Carry the pending `Refused` entries and their time ranges into that snapshot, even for tenants without a prefix. Preserve narrower marks while the tenant prefix survives. Check unflushed reads against `tests/metrics_store/refused.rs`.
-- **3. Finish range evaluation (`rattle/metrics_server_core/src/{columns,evaluate,text}.rt`):**
-  - Grouped answers: rendering and cleanup take 6.5 ms for 122,880 points (about 53 ns each) and would miss the target of 5.8 ms even with free evaluation. Profile it with `just bench-range`, then cut the work per point.
-  - `min`, `max` and top-k still replay the live ordered state at each step. Fold them over the ordered columns as `columns.rt` does for sums, and keep admission order and ties equal to `reference` in `sim.rt`. Histograms, distinct and event counts replay that state too. Give each a direct fold, or measure why it doesn't pay.
-- **4. Fast recovery seeding & single-pass WAL replay (`rattle/metrics_store/src/{engine,durable}.rt`, `rattle/metrics_server/src/store.rt`):**
+- **3. Fast recovery seeding & single-pass WAL replay (`rattle/metrics_store/src/{engine,durable}.rt`, `rattle/metrics_server/src/store.rt`):**
   - Trust `Coverage` restored from `newest.checkpoint()` whenever `forgotten_ms == 0` (nothing was evicted from `Coverage` — the normal operating path), skipping `.flush` file block verification, decompression, and 180,000 redundant `seed_cumulative_baseline` calls (`store.rt:490-493, 537-573`). When `forgotten_ms > 0` (`Coverage::forget_oldest` evicted older streams, `coverage.rt:82`), keep seeding from every `.flush` file still inside the window so evicted older streams never lose their last stored baseline and silently drop increases; add a multi-flush `Coverage` eviction recovery regression test covering streams present only in older `.flush` files.
   - Collapse the 3× full-WAL CRC32C passes in `read_log()` + `recover()` (`store.rt:498-505, 583, 590-593`) into a single scan-and-index pass (1× CRC32C total).
-- **5. Zero-copy `Arc<Index>` sharing in `BlockCache` (`rattle/metrics_store/src/{cold,reader}.rt`):**
+- **4. Zero-copy `Arc<Index>` sharing in `BlockCache` (`rattle/metrics_store/src/{cold,reader}.rt`):**
   - Refactor `BlockCache` to store and return shared `Arc<Index>` handles so `add_cached` never deep-clones `Index::copy()` under the global cache mutex on every query (compatible with `MB03` today and directly reused by `MB04` footer-only local caching in `m3/perf-server-pipeline-and-sharding.md`).
-- **6. Verification & physics hillclimb:**
+- **5. Verification & physics hillclimb:**
   - Freeze repeatable microbenchmarks for store `take()` and crash recovery (36 flushes + 5 s WAL, both `forgotten_ms == 0` and multi-flush eviction), gating every change with ≥ 5 alternating A/B trials via `quest gate` and reverting non-wins. Any Rust benchmark harness added here is tracked for native-Rattle porting in [Rewrite benchmarks in native Rattle](/quest/m5/native-rattle-benchmarks.md).
   - Preserve all `metrics_store`, `metrics_server_core`, and `metrics_serve` crash/HA simulations, cumulative restart-spike regressions, OOM refusal sweeps, and wasm32 parity; regenerate and publish MIR and pass `nix develop --command just ci`.
 
 ## Related
 
+- [Finish direct range evaluation](/quest/m3/perf-range-evaluation.md) - folds the columns that these reads return
 - [Pack Tier-1 ring memory and eliminate hot-path ingest and wire overhead](/quest/m3/perf-ring-and-wire.md) - makes direct ring snapshots even smaller and faster
 - [Decouple moq-metrics flush/WAL/readers and scale across tenant-routed core shards](/quest/m3/perf-server-pipeline-and-sharding.md) - builds multi-core off-lock server execution directly on top of these engine fixes
 

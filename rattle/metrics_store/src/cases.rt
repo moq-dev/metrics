@@ -10,6 +10,7 @@ use crate::codec::copy_bytes;
 use crate::cold::{BlockCache, ColdKey, MockStore};
 use crate::compact::{CompactConfig, Compactor};
 use crate::rewrite::{Action, Rewrite};
+use crate::dedup::{BATCH_WINDOW, DedupCheckpoint, Known};
 use crate::durable::{DurabilityMode, record_at, scan_segment};
 use crate::engine::{Engine, StoreConfig};
 use crate::driver::Journal;
@@ -54,6 +55,13 @@ fn restarted() -> Result<bool, StoreError> {
     let first = envelope(1, NOW_MS, 5)?;
     let second = envelope(2, NOW_MS + 5, 8)?;
     let mut engine = small_engine()?;
+    let mut descending = envelope(BATCH_WINDOW + 1, NOW_MS, 5)?;
+    descending.push_frame(&total_frame(1, NOW_MS, 5).map_err(of_wire)?)?;
+    if engine.admit(NOW_MS, &descending) != Err(StoreError::Stale) { return Ok(false); }
+    let mut checkpoint = DedupCheckpoint::new(2, 1, 0)?;
+    for id in 1..=4 { checkpoint.commit(id, 1, 1, id)?; }
+    checkpoint.commit(2, 2, 1, 5)?;
+    if checkpoint.knows(1, 1, 1) != Known::Duplicate { return Ok(false); }
     engine.admit(NOW_MS, &first)?;
     engine.apply(NOW_MS, &first)?;
     if engine.admit(NOW_MS, &first) != Err(StoreError::Duplicate) || !engine.seal(NOW_MS)? { return Ok(false); }
@@ -177,12 +185,12 @@ fn increase_of(frame: &RangeFrame) -> u64 {
 }
 
 /// Lose the publication reply. No replacement is admitted before the host confirms identical bytes.
-fn retry_rewrite(objects: &mut MockStore) -> Result<bool, StoreError> {
+fn retry_rewrite(objects: &mut MockStore, before: u64) -> Result<bool, StoreError> {
     let mut compactor = Compactor::new(Some("tenant"), CompactConfig::new())?;
     for key in objects.list("tenant/", None)? {
         let mut tail = Fetch::tail(key.as_str())?;
         tail.mock(objects)?;
-        compactor.add_tail(key.as_str(), tail.bytes(), tail.total())?;
+        compactor.add_tail(key.as_str(), tail.bytes(), tail.total(), before)?;
     }
     let before = compactor.len();
     let mut job = Rewrite::new();
@@ -245,7 +253,7 @@ fn stitched() -> Result<bool, QueryError> {
     if increase_of(&next) != 2 || new.sequence != 1 || new.after != old.until || new.until <= new.after || new.handoff_ms != NOW_MS + 8 { return Ok(false); }
     if engine.poll(id, NOW_MS + 2005)?.is_some() || !engine.cancel(id) || engine.cancel(id) { return Ok(false); }
 
-    if !retry_rewrite(&mut objects).map_err(of_store)? { return Ok(false); }
+    if !retry_rewrite(&mut objects, engine.compact_before().map_err(of_store)?).map_err(of_store)? { return Ok(false); }
 
     // A minute doesn't go into 90 seconds, and by then only rollups are kept.
     let later = NOW_MS + 8 * 86_400_000;
@@ -253,7 +261,8 @@ fn stitched() -> Result<bool, QueryError> {
     let refused = match history(&mut engine, &mut objects, id) { Ok(_) => None, Err(error) => Some(error) };
     if refused != Some(QueryError::ResolutionUnavailable) || engine.reader_count() != 0 { return Ok(false); }
     let grant = Grant::parse("tenant").map_err(QueryError::from_core)?;
-    let denied = match RawScan::new(grant, None, None, Vec::new(), 1000, 1000, RawOperator::Raw) { Ok(_) => None, Err(error) => Some(error) };
+    let access = metrics_core::ReadGrant::new(grant, PrincipalRole::Tenant).ok_or(QueryError::Unauthorized)?;
+    let denied = match RawScan::new(access, None, None, Vec::new(), 1000, 1000, RawOperator::Raw) { Ok(_) => None, Err(error) => Some(error) };
     Ok(denied == Some(QueryError::Unauthorized))
 }
 
@@ -340,8 +349,9 @@ pub fn batch_case(limit: u64, points: usize) -> Result<bool, QueryError> {
     flush(&mut journal, &mut engine, &mut objects, NOW_MS + 1).map_err(of_store)?;
     send_pair(&mut engine, 2)?;
     let grant = Grant::parse("tenant").map_err(QueryError::from_core)?;
+    let access = metrics_core::ReadGrant::new(grant, PrincipalRole::Tenant).ok_or(QueryError::Unauthorized)?;
     let selector = ScopeSelector::new(ScopeKind::Recursive, "tenant").map_err(QueryError::from_core)?;
-    let scan = RawScan::new(grant, Some(selector), None, Vec::new(), 1, 1, RawOperator::Raw)?;
+    let scan = RawScan::new(access, Some(selector), None, Vec::new(), 1, 1, RawOperator::Raw)?;
     let range = TimeRange::closed(NOW_MS, NOW_MS + 4).ok_or(QueryError::Invalid)?;
     let mut reader = engine.scan_reader(&scan, range, CompactConfig::new(), NOW_MS + 2)?;
     reader.restrict(3, points);

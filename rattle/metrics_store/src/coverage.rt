@@ -28,7 +28,12 @@ impl Anchor {
 }
 
 #[derive(Drop)]
-pub(crate) struct Span { pub(crate) first: Anchor, pub(crate) last: Anchor }
+pub(crate) struct Span {
+    pub(crate) first: Anchor,
+    pub(crate) last: Anchor,
+    /// Also true when an older writer left continuity unknown.
+    pub(crate) has_reset: bool,
+}
 
 impl Span {
     /// The table has its digest twice, and room that it grew by.
@@ -53,7 +58,7 @@ impl Spans {
 #[derive(Drop)]
 enum Undo {
     Inserted,
-    Changed(usize, Option<Anchor>, Option<Anchor>),
+    Changed(usize, Option<Anchor>, Option<Anchor>, bool),
     Rebuilt(Spans),
 }
 
@@ -77,7 +82,8 @@ impl Coverage {
         for _ in 0..self.undo.len() {
             match self.undo.pop() {
                 Some(Undo::Inserted) => if let Some((id, _)) = self.spans.items.pop() { self.spans.index.remove(&id); },
-                Some(Undo::Changed(at, first, last)) => if let Some((_, span)) = self.spans.items.get_mut(at) {
+                Some(Undo::Changed(at, first, last, has_reset)) => if let Some((_, span)) = self.spans.items.get_mut(at) {
+                    span.has_reset = has_reset;
                     if let Some(first) = first { span.first = first; }
                     if let Some(last) = last { span.last = last; }
                 }
@@ -105,7 +111,7 @@ impl Coverage {
     fn put(&mut self, series: BlockHash, span: Span) -> Result<(), StoreError> {
         let bytes = span.bytes();
         self.reserve()?;
-        if self.logging { write_change(&mut self.changes, series, Some(&span.first), &span.last)?; }
+        if self.logging { write_change(&mut self.changes, series, Some(&span.first), &span.last, span.has_reset)?; }
         self.spans.insert(series, span)?;
         if self.before.is_some() { let _ = self.undo.try_push(Undo::Inserted); }
         self.bytes = self.bytes.saturating_add(bytes);
@@ -114,34 +120,42 @@ impl Coverage {
     }
 
     /// Widens what is counted of a stream. Neither end ever moves inward.
-    pub(crate) fn cover(&mut self, series: BlockHash, first: Anchor, last: Anchor) -> Result<(), StoreError> {
-        let Some(&at) = self.spans.index.get(&series) else { return self.put(series, Span { first, last }); };
-        self.extend(at, Some(first), last)
+    pub(crate) fn cover(&mut self, series: BlockHash, first: Anchor, last: Anchor, has_reset: bool) -> Result<(), StoreError> {
+        let Some(&at) = self.spans.index.get(&series) else { return self.put(series, Span { first, last, has_reset }); };
+        self.extend(at, Some(first), last, has_reset)
     }
 
-    fn extend(&mut self, at: usize, first: Option<Anchor>, last: Anchor) -> Result<(), StoreError> {
+    fn extend(&mut self, at: usize, first: Option<Anchor>, mut last: Anchor, has_reset: bool) -> Result<(), StoreError> {
         self.reserve()?;
         let (id, known) = self.spans.items.get_mut(at).ok_or(StoreError::Invalid)?;
-        if self.logging { write_change(&mut self.changes, *id, first.as_ref(), &last)?; }
+        if self.logging { write_change(&mut self.changes, *id, first.as_ref(), &last, has_reset)?; }
         let before = known.bytes();
-        let first_is_live = first.is_none();
+        let live = first.is_none();
+        let old_reset = known.has_reset;
+        known.has_reset = old_reset || has_reset || (known.last.ended && !last.ended && last.ts_ms > known.last.ts_ms);
         let old_first = match first {
             Some(value) if value.ts_ms < known.first.ts_ms => Some(std::mem::replace(&mut known.first, value)),
             _ => None,
         };
-        let old_last = if last.ts_ms > known.last.ts_ms || (first_is_live && last.ts_ms == known.last.ts_ms) { Some(std::mem::replace(&mut known.last, last)) } else { None };
-        if self.before.is_some() { let _ = self.undo.try_push(Undo::Changed(at, old_first, old_last)); }
+        // Live snapshots win ties in log order. An earlier import can only
+        // teach us the start of the existing total, never reopen a stream.
+        let learned = !old_reset && known.last.start_ms.is_none() && last.start_ms.is_some();
+        let old_last = if last.ts_ms > known.last.ts_ms || (last.ts_ms == known.last.ts_ms && (live || learned)) {
+            if !live && last.ts_ms == known.last.ts_ms { last.ended = known.last.ended; }
+            Some(std::mem::replace(&mut known.last, last))
+        } else { None };
+        if self.before.is_some() { let _ = self.undo.try_push(Undo::Changed(at, old_first, old_last, old_reset)); }
         self.bytes = self.bytes.saturating_sub(before).saturating_add(known.bytes());
         if self.bytes > self.max_bytes { self.forget_oldest()?; }
         Ok(())
     }
 
     /// Moves the last of a stream on to what the ring has. A stream that was let go may be counted all along since.
-    pub(crate) fn advance(&mut self, series: BlockHash, last: Anchor) -> Result<(), StoreError> {
-        if let Some(&at) = self.spans.index.get(&series) { return self.extend(at, None, last); }
+    pub(crate) fn advance(&mut self, series: BlockHash, last: Anchor, has_reset: bool) -> Result<(), StoreError> {
+        if let Some(&at) = self.spans.index.get(&series) { return self.extend(at, None, last, has_reset); }
         let mut first = last.copy()?;
         first.ts_ms = first.ts_ms.min(self.forgotten_ms);
-        self.put(series, Span { first, last })
+        self.put(series, Span { first, last, has_reset })
     }
 
     /// Lets the quarter go that was seen the longest ago, so that this is rare. What they had counted can't be told any
@@ -161,7 +175,7 @@ impl Coverage {
         for (series, span) in &self.spans.items {
             if span.last.ts_ms <= until { continue; }
             bytes = bytes.saturating_add(span.bytes());
-            kept.insert(*series, Span { first: span.first.copy()?, last: span.last.copy()? })?;
+            kept.insert(*series, Span { first: span.first.copy()?, last: span.last.copy()?, has_reset: span.has_reset })?;
         }
         let old = std::mem::replace(&mut self.spans, kept);
         if self.before.is_some() { let _ = self.undo.try_push(Undo::Rebuilt(old)); }
@@ -176,7 +190,7 @@ impl Coverage {
         put_bytes(out, &self.changes)
     }
 
-    pub(crate) fn apply_changes(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
+    pub(crate) fn apply_changes(&mut self, bytes: &[u8], tracks_resets: bool) -> Result<(), StoreError> {
         let mut fields = Fields::new(bytes);
         for _ in 0..bytes.len() {
             if fields.rest().is_empty() { break; }
@@ -184,10 +198,11 @@ impl Coverage {
             let first = if fields.flag()? { Some(read_anchor(&mut fields)?) } else { None };
             let mut last = read_anchor(&mut fields)?;
             last.ended = fields.flag()?;
+            let has_reset = !tracks_resets || fields.flag()?;
             if let Some(first) = first {
                 if first.ts_ms > last.ts_ms { return Err(StoreError::Corrupt); }
-                self.cover(id, first, last)?;
-            } else { self.advance(id, last)?; }
+                self.cover(id, first, last, has_reset)?;
+            } else { self.advance(id, last, has_reset)?; }
         }
         fields.finish()
     }
@@ -200,32 +215,35 @@ impl Coverage {
             span.first.latest()?.write(out).map_err(of_block)?;
             span.last.latest()?.write(out).map_err(of_block)?;
             put_u8(out, span.last.ended as u8)?;
+            put_u8(out, span.has_reset as u8)?;
         }
         Ok(())
     }
 
     /// Reads what `encode` wrote. A smaller bound than it had lets the oldest go.
-    pub(crate) fn decode(fields: &mut Fields<'_>, version: u8, max_bytes: u64, seed: u64) -> Result<Coverage, StoreError> {
+    pub(crate) fn decode(fields: &mut Fields<'_>, layout: crate::format::Checkpoint, max_bytes: u64, seed: u64) -> Result<Coverage, StoreError> {
         let mut coverage = Coverage::new(max_bytes, seed);
         coverage.forgotten_ms = fields.u64()?;
         for _ in 0..fields.u32()? {
             let series = fields.hash()?;
             let first = read_anchor(fields)?;
             let mut last = read_anchor(fields)?;
-            if version >= 2 { last.ended = fields.flag()?; }
+            if layout.ended { last.ended = fields.flag()?; }
+            let has_reset = !layout.resets || fields.flag()?;
             if coverage.get(series).is_some() || first.ts_ms > last.ts_ms { return Err(StoreError::Corrupt); }
-            coverage.put(series, Span { first, last })?;
+            coverage.put(series, Span { first, last, has_reset })?;
         }
         Ok(coverage)
     }
 }
 
-fn write_change(out: &mut Vec<u8>, series: BlockHash, first: Option<&Anchor>, last: &Anchor) -> Result<(), StoreError> {
+fn write_change(out: &mut Vec<u8>, series: BlockHash, first: Option<&Anchor>, last: &Anchor, has_reset: bool) -> Result<(), StoreError> {
     put_hash(out, series)?;
     put_u8(out, first.is_some() as u8)?;
     if let Some(first) = first { first.latest()?.write(out).map_err(of_block)?; }
     last.latest()?.write(out).map_err(of_block)?;
-    put_u8(out, last.ended as u8)
+    put_u8(out, last.ended as u8)?;
+    put_u8(out, has_reset as u8)
 }
 
 pub(crate) fn read_anchor(fields: &mut Fields<'_>) -> Result<Anchor, StoreError> {

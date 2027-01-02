@@ -10,6 +10,7 @@ use crate::error::{CompactError, of_block, refused};
 use crate::rollup::{Amount, Count, Level, Point, Sample, fuse, int_rollup, lift, real_rollup};
 
 ghost { from Rattle.core.specs.Sequences.Sort use Moves };
+ghost { from Rattle.core.specs.Traits.Cmp use nat_cmp };
 
 /// By time alone, so that points of one instant stay in the order of the inputs.
 #[derive(Drop)]
@@ -47,8 +48,8 @@ pub(crate) fn gather<S: Sample>(mut points: Vec<Point<S>>, width: u64) -> Result
 pub(crate) enum Points {
     Counts(Vec<Point<Count>>),
     Amounts(Vec<Point<Amount>>),
-    Ints(Vec<Point<Level<i64>>>),
-    Reals(Vec<Point<Level<Finite>>>),
+    Ints(Vec<Level<i64>>),
+    Reals(Vec<Level<Finite>>),
     Histograms(Vec<Point<ExpHistogram>>),
     IntRollups(Vec<Point<IntRollup>>),
     RealRollups(Vec<Point<RealRollup>>),
@@ -56,21 +57,69 @@ pub(crate) enum Points {
 
 /// Takes each sample of a chunk by its place.
 fn read<S: Sample, F: Fn(&Values, usize) -> Result<Option<S>, CompactError> + Unconditional + Drop>(
-    out: &mut Vec<Point<S>>, chunk: &Chunk, is_known: bool, take: F,
+    out: &mut Vec<Point<S>>, chunk: &Chunk, take: F,
 ) -> Result<(), CompactError> {
     let mut at = 0usize;
     for ts_ms in chunk.timestamps() {
         let Some(sample) = take(chunk.values(), at)? else { return refused(CompactError::Invalid); };
         let start_ms = match chunk.starts().get(at) { Some(start) => *start, None => None };
         let resets = match chunk.resets().get(at) { Some(resets) => *resets, None => 0 };
-        out.try_push(Point { ts_ms: *ts_ms, start_ms, resets, is_known, sample }).map_err(|_| CompactError::Allocation)?;
+        out.try_push(Point { ts_ms: *ts_ms, start_ms, resets, sample }).map_err(|_| CompactError::Allocation)?;
         at = at.wrapping_add(1);
     }
     Ok(())
 }
 
+impl<level l, T: Copy + Drop<l>> Order<l, Level<T>> for ByTime {
+    ghost goes_by = { λ _ cmp. Lift {0, l} ((x y : _) → nat_cmp x.ts_ms y.ts_ms ≡ cmp x y) };
+
+    fn is_less(&mut self, left: &Level<T>, right: &Level<T>) -> bool { left.ts_ms < right.ts_ms }
+}
+
+fn sort_levels<T: Copy + Drop>(points: &mut Vec<Level<T>>) -> Result<(), CompactError>
+    ensures moves { Moves points }
+{
+    let mut spare = Slots::try_with_capacity(spare_len::<Level<T>>(points.len())).map_err(|_| CompactError::Allocation)?;
+    sort_stably(points.as_mut_slice(), spare.as_mut_slice(), ByTime);
+    Ok(())
+}
+
+fn levels<T: Copy + Drop>(mut points: Vec<Level<T>>) -> Result<Vec<Level<T>>, CompactError> {
+    sort_levels(&mut points)?;
+    let mut out: Vec<Level<T>> = Vec::new();
+    for point in points {
+        if let Some(last) = out.last_mut() {
+            if last.ts_ms == point.ts_ms { last.absorb(point); continue; }
+        }
+        out.try_push(point).map_err(|_| CompactError::Allocation)?;
+    }
+    Ok(out)
+}
+
+fn read_levels<T: Copy + Drop, F: Fn(usize) -> Option<T> + Unconditional + Drop>(
+    out: &mut Vec<Level<T>>, chunk: &Chunk, known: bool, written: u64, rank: usize, take: F,
+) -> Result<(), CompactError> {
+    out.try_reserve(chunk.timestamps().len()).map_err(|_| CompactError::Allocation)?;
+    for (at, ts) in chunk.timestamps().iter().enumerate() {
+        let value = take(at).ok_or(CompactError::Invalid)?;
+        out.try_push(Level::new(*ts, value, written, rank, known)).map_err(|_| CompactError::Allocation)?;
+    }
+    Ok(())
+}
+
+fn write_levels<T: Copy + Drop>(points: Vec<Level<T>>, columns: &mut Columns) -> Result<Vec<T>, CompactError> {
+    let mut values = Vec::new();
+    columns.timestamps.try_reserve_exact(points.len()).map_err(|_| CompactError::Allocation)?;
+    values.try_reserve_exact(points.len()).map_err(|_| CompactError::Allocation)?;
+    for point in points {
+        columns.timestamps.try_push(point.ts_ms).map_err(|_| CompactError::Allocation)?;
+        values.try_push(point.value).map_err(|_| CompactError::Allocation)?;
+    }
+    Ok(values)
+}
+
 /// Cuts points into lists of at most `most`.
-fn cut<S: Sample>(points: Vec<Point<S>>, most: usize) -> Result<Vec<Vec<Point<S>>>, CompactError> {
+fn cut<S: Drop>(points: Vec<S>, most: usize) -> Result<Vec<Vec<S>>, CompactError> {
     let mut parts = Vec::new();
     let mut part = Vec::new();
     for point in points {
@@ -84,7 +133,7 @@ fn cut<S: Sample>(points: Vec<Point<S>>, most: usize) -> Result<Vec<Vec<Point<S>
     Ok(parts)
 }
 
-fn wrap<S: Sample, F: Fn(Vec<Point<S>>) -> Points + Unconditional + Drop>(parts: Vec<Vec<Point<S>>>, wrap: F) -> Result<Vec<Points>, CompactError> {
+fn wrap<S: Drop, F: Fn(Vec<S>) -> Points + Unconditional + Drop>(parts: Vec<Vec<S>>, wrap: F) -> Result<Vec<Points>, CompactError> {
     let mut out = Vec::new();
     for part in parts { out.try_push(wrap(part)).map_err(|_| CompactError::Allocation)?; }
     Ok(out)
@@ -144,24 +193,24 @@ impl Points {
     /// Adds an event to the points of an event count.
     pub(crate) fn count(&mut self, ts_ms: u64) -> Result<(), CompactError> {
         let Points::Counts(out) = self else { return refused(CompactError::Invalid); };
-        out.try_push(Point { ts_ms, start_ms: None, resets: 0, is_known: false, sample: Count(1) }).map_err(|_| CompactError::Allocation)
+        out.try_push(Point { ts_ms, start_ms: None, resets: 0, sample: Count(1) }).map_err(|_| CompactError::Allocation)
     }
 
-    pub(crate) fn read(&mut self, chunk: &Chunk, is_known: bool) -> Result<(), CompactError> {
+    pub(crate) fn read(&mut self, chunk: &Chunk, is_known: bool, written: u64, rank: usize) -> Result<(), CompactError> {
         match self {
-            Points::Counts(out) => read(out, chunk, is_known, |values, at| Ok(values.integer(at).map(Count))),
-            Points::Amounts(out) => read(out, chunk, is_known, |values, at| match values.real(at) {
+            Points::Counts(out) => read(out, chunk, |values, at| Ok(values.integer(at).map(Count))),
+            Points::Amounts(out) => read(out, chunk, |values, at| match values.real(at) {
                 None => Ok(None),
                 Some(value) => Ok(Some(Amount(NonNegativeFinite::from_bits(value.bits()).ok_or(CompactError::Invalid)?))),
             }),
-            Points::Ints(out) => read(out, chunk, is_known, |values, at| Ok(values.signed(at).map(Level))),
-            Points::Reals(out) => read(out, chunk, is_known, |values, at| Ok(values.real(at).map(Level))),
-            Points::Histograms(out) => read(out, chunk, is_known, |values, at| match values.histogram(at) {
+            Points::Ints(out) => read_levels(out, chunk, is_known, written, rank, |at| chunk.values().signed(at)),
+            Points::Reals(out) => read_levels(out, chunk, is_known, written, rank, |at| chunk.values().real(at)),
+            Points::Histograms(out) => read(out, chunk, |values, at| match values.histogram(at) {
                 None => Ok(None),
                 Some(stored) => Ok(Some(stored.restore().map_err(of_block)?)),
             }),
-            Points::IntRollups(out) => read(out, chunk, is_known, |values, at| Ok(values.int_rollup(at))),
-            Points::RealRollups(out) => read(out, chunk, is_known, |values, at| Ok(values.real_rollup(at))),
+            Points::IntRollups(out) => read(out, chunk, |values, at| Ok(values.int_rollup(at))),
+            Points::RealRollups(out) => read(out, chunk, |values, at| Ok(values.real_rollup(at))),
         }
     }
 
@@ -189,13 +238,13 @@ impl Points {
             }
             Points::RealRollups(it) => { let (it, fits) = gather(it, width)?; (Points::RealRollups(it), fits) }
             Points::Ints(it) => {
-                let (it, _) = gather(it, 1)?;
+                let it = levels(it)?;
                 if width == 1 { return Ok((Points::Ints(it), true)); }
                 let (it, fits) = fuse(lift(it, int_rollup)?, width)?;
                 (Points::IntRollups(it), fits)
             }
             Points::Reals(it) => {
-                let (it, _) = gather(it, 1)?;
+                let it = levels(it)?;
                 if width == 1 { return Ok((Points::Reals(it), true)); }
                 let (it, fits) = fuse(lift(it, real_rollup)?, width)?;
                 (Points::RealRollups(it), fits)
@@ -225,12 +274,8 @@ impl Points {
                 write(it, &mut columns, &mut out)?;
                 Values::positives(each(out, |it: Amount| Ok(it.0))?).map_err(of_block)?
             }
-            Points::Ints(it) => { let mut out = Vec::new(); write(it, &mut columns, &mut out)?; Values::Signed(each(out, |it: Level<i64>| Ok(it.0))?) }
-            Points::Reals(it) => {
-                let mut out = Vec::new();
-                write(it, &mut columns, &mut out)?;
-                Values::reals(each(out, |it: Level<Finite>| Ok(it.0))?).map_err(of_block)?
-            }
+            Points::Ints(it) => Values::Signed(write_levels(it, &mut columns)?),
+            Points::Reals(it) => Values::reals(write_levels(it, &mut columns)?).map_err(of_block)?,
             Points::Histograms(it) => {
                 let mut out = Vec::new();
                 write(it, &mut columns, &mut out)?;

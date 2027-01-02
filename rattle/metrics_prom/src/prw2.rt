@@ -54,6 +54,14 @@ impl<'a> Cursor<'a> {
     /// The next field, or none at the end.
     fn field(&mut self) -> Result<Option<Field<'a>>, PromError> {
         if self.at >= self.data.len() { return Ok(None); }
+        // Short length-delimited fields dominate both the symbol table
+        // and TimeSeries. Two one-byte varints are already canonical.
+        if let Some(&[tag, len]) = self.data[self.at..].first_chunk::<2>() {
+            if tag >= 8 && tag < 128 && tag & 7 == 2 && len < 128 {
+                self.at = self.at.saturating_add(2);
+                return Ok(Some(Field { number: (tag >> 3) as u64, value: Value::Bytes(self.take(len as u64)?) }));
+            }
+        }
         let key = self.varint()?;
         let number = key >> 3;
         if number == 0 || number >= 1 << 29 { return Err(PromError::Invalid); }
@@ -165,6 +173,7 @@ fn read_series<'a>(data: &[u8], symbols: &[&'a str], series: &mut Series<'a>, co
     let mut next = data.len();
     let mut fields = Cursor::new(data);
     for _ in 0..data.len() {
+        let start = fields.at;
         let Some(field) = fields.field()? else { break; };
         match field.number {
             1 => {
@@ -182,10 +191,8 @@ fn read_series<'a>(data: &[u8], symbols: &[&'a str], series: &mut Series<'a>, co
                     }
                 }
             }
-            2 | 3 if first.is_none() => {
-                first = Some(field);
-                next = fields.at;
-            }
+            2 | 3 if first.is_none() => first = Some(field),
+            2 | 3 if next == data.len() => next = start,
             5 => metric = read_type(field.value.bytes()?, metric)?,
             _ => {}
         }
@@ -202,7 +209,7 @@ fn read_series<'a>(data: &[u8], symbols: &[&'a str], series: &mut Series<'a>, co
     let mut floats = false;
     let mut histograms = false;
     // Metadata normally follows the sample. Retain the first sample inline so a
-    // single-sample series never revisits its labels or sample field.
+    // single-sample series never revisits any fields, even trailing metadata.
     let mut fields = Cursor { data, at: next };
     for _ in 0..data.len() {
         let field = match first.take() {

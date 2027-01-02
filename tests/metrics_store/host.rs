@@ -399,11 +399,12 @@ impl StoreDriver {
         config: CompactConfig,
         now_ms: u64,
     ) -> Result<Compacted, DriverError> {
+        let before = self.engine.compact_before()?;
         let mut compactor = Compactor::new(tenant, config)?;
         for key in self.objects.list(&partition(tenant)?, None)? {
             // Recheck the live object before trusting it to retire sources, even after a failed earlier run.
             let tail = self.fetch(Fetch::tail(&key)?)?;
-            compactor.add_tail(&key, tail.bytes(), tail.total())?;
+            compactor.add_tail(&key, tail.bytes(), tail.total(), before)?;
             if tail.total() == tail.bytes().len() as u64 {
                 self.cache.insert_block(&key, tail.bytes())?;
             }

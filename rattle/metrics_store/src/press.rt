@@ -35,10 +35,15 @@ impl Press {
     pub(crate) fn admit(&mut self, tenant: Option<Scope>, draft: Draft, budget: u64) -> Result<bool, StoreError> {
         if draft.footer_bound() > budget.min(crate::cold::MAX_FOOTER_BYTES as u64) { return Ok(false); }
         if draft.reopened_heap_bytes().map_err(of_block)? > budget.min(crate::gather::MAX_ANSWER_BYTES) { return Ok(false); }
-        // A block of only marks has no pages.
-        if draft.pages().is_empty() { self.seal(tenant, draft, Vec::new())?; }
-        else { self.waiting.try_push(Pressing { tenant, draft, stored: Vec::new() }).map_err(|_| StoreError::Allocation)?; }
+        self.waiting.try_push(Pressing { tenant, draft, stored: Vec::new() }).map_err(|_| StoreError::Allocation)?;
         Ok(true)
+    }
+
+    /// Pop in admission order. The live block must seed a timestamp before
+    /// history at the same time, including when a flush comes from the log.
+    pub(crate) fn begin(&mut self) -> Result<(), StoreError> {
+        self.waiting.reverse();
+        self.seal_ready()
     }
 
     /// The next page to compress.
@@ -50,11 +55,20 @@ impl Press {
     /// Takes that page back compressed. The last page of a block seals it.
     pub(crate) fn supply(&mut self, stored: Vec<u8>) -> Result<(), StoreError> {
         if stored.is_empty() { return Err(StoreError::Corrupt); }
-        let Some(mut pressing) = self.waiting.pop() else { return Err(StoreError::Invalid); };
+        let Some(pressing) = self.waiting.last_mut() else { return Err(StoreError::Invalid); };
         pressing.stored.try_push(stored).map_err(|_| StoreError::Allocation)?;
-        if pressing.stored.len() < pressing.draft.pages().len() { return self.waiting.try_push(pressing).map_err(|_| StoreError::Allocation); }
-        let Pressing { tenant, draft, stored } = pressing;
-        self.seal(tenant, draft, stored)
+        self.seal_ready()
+    }
+
+    /// Blocks of only marks have no pages and seal as soon as their turn comes.
+    fn seal_ready(&mut self) -> Result<(), StoreError> {
+        for _ in 0..self.waiting.len() {
+            let Some(next) = self.waiting.last() else { break; };
+            if next.stored.len() < next.draft.pages().len() { break; }
+            let Pressing { tenant, draft, stored } = self.waiting.pop().ok_or(StoreError::Invalid)?;
+            self.seal(tenant, draft, stored)?;
+        }
+        Ok(())
     }
 
     fn seal(&mut self, tenant: Option<Scope>, draft: Draft, stored: Vec<Vec<u8>>) -> Result<(), StoreError> {

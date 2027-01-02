@@ -941,6 +941,34 @@ fn wide_histograms_halve_their_scale_until_they_fit() {
 }
 
 #[test]
+fn short_fields_and_interleaved_metadata_preserve_sample_order() {
+    let names = [(NAME, "load"), ("z", "last"), ("a", "first")];
+    let first = sample(1f64.to_bits(), 1, 0);
+    let second = sample(2f64.to_bits(), 2, 0);
+    let two = [&first[..], &second].concat();
+    let expected = dump(&TENANT.prw2(&Request::one(2, &names, &two)).unwrap());
+    for field in [15, 16] {
+        for len in [0, 1, 127, 128] {
+            let mut body = first.clone();
+            put_bytes(&mut body, 5, &[8, 1]);
+            put_bytes(&mut body, field, &vec![0xff; len]);
+            body.extend(&second);
+            let request = Request::one(2, &names, &body);
+            assert_eq!(dump(&TENANT.prw2(&request).unwrap()), expected);
+        }
+    }
+    for (bad, error) in [
+        (&[2, 0][..], PromError::Invalid),
+        (&[122, 0x80, 0][..], PromError::Invalid),
+        (&[122, 127, 0][..], PromError::Truncated),
+    ] {
+        let body = [&first[..], bad].concat();
+        let request = Request::one(0, &names, &body);
+        assert_eq!(TENANT.prw2(&request).err(), Some(error));
+    }
+}
+
+#[test]
 fn malformed_requests_are_refused_whole() {
     let one = sample(1f64.to_bits(), 1, 0);
     let good = Request::one(1, &[(NAME, "a_total")], &one);

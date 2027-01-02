@@ -13,7 +13,7 @@ pub(super) fn check(
 ) -> u64 {
     let select = || selector(ScopeKind::Recursive, tenant);
     let scan = RawScan::new(
-        Grant::parse(tenant).unwrap(),
+        ReadGrant::new(Grant::parse(tenant).unwrap(), PrincipalRole::Tenant).unwrap(),
         Some(select()),
         Some("load".into()),
         vec![],

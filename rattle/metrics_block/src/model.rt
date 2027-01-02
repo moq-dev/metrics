@@ -14,18 +14,37 @@ pub const MAX_PAGE_BYTES: u32 = 0x0400_0000;
 #[derive(Copy, Clone, Eq, PartialEq, PartialOrd, Ord, Drop)]
 pub enum Resolution { Raw, OneMinute, OneHour }
 
-impl Wire for Resolution {
+/// Inclusive range of flush ordinals represented by a raw block.
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub struct WriteSpan { pub first: u64, pub last: u64 }
+
+#[derive(Copy, Clone, Drop)]
+pub(crate) struct Tier { pub(crate) resolution: Resolution, pub(crate) written: Option<WriteSpan> }
+
+impl Wire for Tier {
     ghost format = { specs.resolution };
 
     fn put(&self, out: &mut Vec<u8>) -> Result<(), BlockError> {
-        (match self { Resolution::Raw => 0u8, Resolution::OneMinute => 1u8, Resolution::OneHour => 2u8 }).put(out)
+        if let Some(span) = self.written {
+            if self.resolution != Resolution::Raw || span.first == 0 || span.last < span.first { return refused(BlockError::Invalid); }
+            3u8.put(out)?;
+            span.first.put(out)?;
+            return (span.last - span.first).put(out);
+        }
+        (match self.resolution { Resolution::Raw => 0u8, Resolution::OneMinute => 1u8, Resolution::OneHour => 2u8 }).put(out)
     }
 
     fn get(input: &mut Reader<'_>) -> Result<Self, BlockError> {
         let tag = u8::get(input)?;
-        if tag == 0 { return Ok(Resolution::Raw); }
-        if tag == 1 { return Ok(Resolution::OneMinute); }
-        if tag == 2 { return Ok(Resolution::OneHour); }
+        if tag == 0 { return Ok(Tier { resolution: Resolution::Raw, written: None }); }
+        if tag == 1 { return Ok(Tier { resolution: Resolution::OneMinute, written: None }); }
+        if tag == 2 { return Ok(Tier { resolution: Resolution::OneHour, written: None }); }
+        if tag == 3 {
+            let first = u64::get(input)?;
+            let width = u64::get(input)?;
+            if first == 0 || width > u64::MAX - first { return refused(BlockError::Invalid); }
+            return Ok(Tier { resolution: Resolution::Raw, written: Some(WriteSpan { first, last: first + width }) });
+        }
         refused(BlockError::Unsupported)
     }
 }

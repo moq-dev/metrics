@@ -1,4 +1,4 @@
-//! Resolved log v3 and HTTP v4. Target numbers are dense, local to one envelope and defined
+//! Resolved append records. Target numbers are dense, local to one envelope and defined
 //! at first use. No ring slot, cursor, hash seed or placement policy survives.
 use std::collections::BTreeMap;
 use metrics_block::{BlockHash, Event, Label, Latest, OverflowClass, SeriesKind, StoredHistogram, Total};
@@ -93,8 +93,8 @@ fn read_sample(fields: &mut Fields<'_>, kind: SeriesKind) -> Result<RawSample, S
     Ok(match kind {
         SeriesKind::CounterInt | SeriesKind::CumulativeInt => RawSample::Integer(read_number(fields)?),
         SeriesKind::CounterFloat | SeriesKind::CumulativeFloat => RawSample::Float(NonNegativeFinite::from_bits(fields.u64()?).ok_or(StoreError::Corrupt)?),
-        SeriesKind::GaugeInt => RawSample::Signed(unzigzag(read_number(fields)?)),
-        SeriesKind::GaugeFloat => RawSample::Real(Finite::from_bits(fields.u64()?).ok_or(StoreError::Corrupt)?),
+        SeriesKind::GaugeInt => RawSample::Signed(unzigzag(read_number(fields)?), 0),
+        SeriesKind::GaugeFloat => RawSample::Real(Finite::from_bits(fields.u64()?).ok_or(StoreError::Corrupt)?, 0),
         SeriesKind::Histogram | SeriesKind::CumulativeHistogram => {
             let anchor = read_anchor(fields)?;
             let crate::historical::SnapshotValue::Histogram(value) = anchor.value else { return Err(StoreError::Corrupt); };
@@ -207,8 +207,8 @@ fn history(out: &mut Vec<u8>, staged: &Staged, now: u64) -> Result<(), StoreErro
                         match value {
                             RawSample::Integer(n) => number(out, *n)?,
                             RawSample::Float(n) => put_u64(out, n.bits())?,
-                            RawSample::Signed(n) => number(out, zigzag(*n))?,
-                            RawSample::Real(n) => put_u64(out, n.bits())?,
+                            RawSample::Signed(n, _) => number(out, zigzag(*n))?,
+                            RawSample::Real(n, _) => put_u64(out, n.bits())?,
                             RawSample::Histogram(h) => histogram(out, h)?,
                         }
                     }
@@ -405,13 +405,11 @@ pub(crate) fn encode(sequence: u64, envelope: &Envelope, window: &Window, covera
     put_u64(&mut out, emitter.seen_ms)?;
     // A zero-length FrameSource is impossible in v1.
     put_u32(&mut out, 0)?;
-    if let Some(name) = envelope.owner() {
-        put_u8(&mut out, 4)?;
-        crate::codec::put_bytes(&mut out, name.as_bytes())?;
-    } else { put_u8(&mut out, 3)?; }
+    put_u8(&mut out, crate::format::LOG)?;
+    put_u8(&mut out, envelope.request.is_some() as u8)?;
+    if let Some(name) = envelope.owner() { crate::codec::put_bytes(&mut out, name.as_bytes())?; }
     emitter.write(&mut out)?;
     put_len(&mut out, emitters)?;
-    put_u8(&mut out, envelope.request.is_some() as u8)?;
     if let Some((digest, until)) = envelope.request { put_u128(&mut out, digest)?; put_u64(&mut out, until)?; }
     let mut names = Names { ids: BTreeMap::new(), next: 0, last: None };
     let (mut s, mut e) = (0, 0);
@@ -426,7 +424,7 @@ pub(crate) fn encode(sequence: u64, envelope: &Envelope, window: &Window, covera
     }
     history(&mut out, staged, emitter.seen_ms)?;
     coverage.write_changes(&mut out)?;
-    // An optional v4 suffix only on writes that retired old owners.
+    // An optional HTTP suffix only on writes that retired old owners.
     if retirements != 0 { put_len(&mut out, retirements)?; }
     frame(&out)
 }
@@ -539,20 +537,8 @@ fn read_events(fields: &mut Fields<'_>, live: &mut Staged, now: u64) -> Result<(
 
 /// Called only on a complete checksummed payload. The owning recovery is
 /// discarded on any error, before publication or retirement can begin.
-pub(crate) fn decode(fields: &mut Fields<'_>, live: &mut Staged, staged: &mut Staged, coverage: &mut Coverage, dedup: &mut Ledger) -> Result<u64, StoreError> {
-    let now = fields.u64()?;
-    if fields.u32()? != 0 { return Err(StoreError::UncoveredV1); }
-    let owner = match fields.u8()? {
-        2 => return Err(StoreError::UncoveredV2),
-        3 => None,
-        4 => Some(crate::dedup::owner(fields.text()?)?),
-        _ => return Err(StoreError::Unsupported),
-    };
-    let emitter = EmitterWatermark::read(fields)?;
-    if emitter.seen_ms != now { return Err(StoreError::Corrupt); }
-    let count = fields.u32()? as usize;
-    let request = if fields.flag()? { Some((fields.u128()?, fields.u64()?)) }
-        else if owner.is_some() { return Err(StoreError::Corrupt); } else { None };
+pub(crate) fn decode(fields: &mut Fields<'_>, header: crate::format::Log<'_>, live: &mut Staged, staged: &mut Staged, coverage: &mut Coverage, dedup: &mut Ledger) -> Result<(), StoreError> {
+    let now = header.now;
     let mut names = Vec::new();
     let mut fresh = false;
     for _ in 0..fields.u32()? {
@@ -563,14 +549,14 @@ pub(crate) fn decode(fields: &mut Fields<'_>, live: &mut Staged, staged: &mut St
     }
     if !fresh { return Err(StoreError::Corrupt); }
     read_history(fields, staged, now)?;
-    coverage.apply_changes(fields.bytes()?)?;
-    if let Some(name) = owner {
+    coverage.apply_changes(fields.bytes()?, header.resets)?;
+    if let Some(name) = header.owner {
         if !fields.rest().is_empty() {
             let retired = fields.u32()? as usize;
             if retired == 0 { return Err(StoreError::Corrupt); }
             dedup.retire(name, now, retired)?;
         }
     }
-    if dedup.install(owner, emitter, request)? < count { return Err(StoreError::Limit); }
-    Ok(now)
+    if dedup.install(header.owner, header.emitter, header.request)? < header.count { return Err(StoreError::Limit); }
+    Ok(())
 }

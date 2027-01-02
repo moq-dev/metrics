@@ -267,9 +267,10 @@ impl World {
     fn compact(&mut self, tenant: &str) {
         self.script.add(COMPACT, self.now, tenant.as_bytes());
         let mut compactor = Compactor::new(Some(tenant), tiers()).unwrap();
+        let before = self.store.compact_before().unwrap();
         for (key, block) in &self.objects {
             if key.starts_with(&format!("{tenant}/")) {
-                compactor.add(key, block).unwrap();
+                compactor.add(key, block, before).unwrap();
             }
         }
         while compactor.plan(self.now).unwrap() {
@@ -288,7 +289,7 @@ impl World {
             }
             let key = compactor.output_key().unwrap().to_owned();
             let block = compactor.output_bytes().unwrap().to_vec();
-            compactor.add(&key, &block).unwrap();
+            compactor.add(&key, &block, before).unwrap();
             self.objects.insert(key, block);
         }
         let leased = self.store.leased().unwrap();
@@ -418,9 +419,8 @@ fn resolved(query: &str, grant: &str) -> ResolvedTrack {
     let plan = parse(query).unwrap_or_else(|error| panic!("{query}: {error:?}"));
     let track = name_plan(&plan).unwrap();
     let router = TrackRouter::new(scope_of(query)).unwrap();
-    router
-        .resolve_for(&track, Grant::parse(grant).unwrap())
-        .unwrap()
+    let access = ReadGrant::new(Grant::parse(grant).unwrap(), PrincipalRole::Tenant).unwrap();
+    router.resolve_for(&track, access).unwrap()
 }
 
 fn stream_of(query: &str, range: TimeRange, config: &ServeConfig) -> QueryStream {
@@ -976,21 +976,28 @@ fn a_grant_for_another_scope_opens_neither_a_query_nor_a_preset() {
     router.add_preset("totals", query).unwrap();
     let track = name_plan(&parse(query).unwrap()).unwrap();
     let preset = "cdn/p1/.metrics/view/totals";
-    let ask = |path: &str, grant: Grant| match router.resolve_for(path, grant) {
-        Ok(track) => Ok(track.canonical().to_vec()),
-        Err(error) => Err(error),
+    let ask = |path: &str, grant: Grant, role: PrincipalRole| match ReadGrant::new(grant, role) {
+        Some(access) => match router.resolve_for(path, access) {
+            Ok(track) => Ok(track.canonical().to_vec()),
+            Err(error) => Err(error),
+        },
+        None => Err(QueryError::Unauthorized),
     };
-    let canonical = ask(&track, Grant::root()).unwrap();
+    let canonical = ask(&track, Grant::root(), PrincipalRole::System).unwrap();
+    assert_eq!(
+        ask(&track, Grant::root(), PrincipalRole::Relay),
+        Ok(canonical.clone())
+    );
     for path in [track.as_str(), preset] {
         for grant in ["cdn/p1", "cdn"] {
             assert_eq!(
-                ask(path, Grant::parse(grant).unwrap()),
+                ask(path, Grant::parse(grant).unwrap(), PrincipalRole::Tenant),
                 Ok(canonical.clone())
             );
         }
         // Beside it, below it, and one that only starts with the same text.
         for grant in ["cdn/p2", "edge", "cdn/p1/below", "cdn/p", "cdn/p11"] {
-            let refused = ask(path, Grant::parse(grant).unwrap());
+            let refused = ask(path, Grant::parse(grant).unwrap(), PrincipalRole::Tenant);
             assert_eq!(refused, Err(QueryError::Unauthorized), "{path} by {grant}");
         }
     }
@@ -1007,15 +1014,54 @@ fn a_grant_for_another_scope_opens_neither_a_query_nor_a_preset() {
         &track.replace("cdn/p1", "cdn/p1/x"),
     ] {
         assert_eq!(
-            ask(path, Grant::root()),
+            ask(path, Grant::root(), PrincipalRole::System),
             Err(QueryError::Unauthorized),
             "{path}"
         );
     }
     assert_eq!(
-        ask(&"x".repeat(2000), Grant::root()),
+        ask(&"x".repeat(2000), Grant::root(), PrincipalRole::System),
         Err(QueryError::Limit)
     );
+
+    // Only `System` may resolve `.self` and its descendants, for direct query tracks and presets alike.
+    for scope in [".self", ".self/node"] {
+        let mut own = TrackRouter::new(scope).unwrap();
+        let query = format!("metrics('{scope}', 'server.samples') | increase(1s) | sum");
+        own.add_preset("health", &query).unwrap();
+        let track = name_plan(&parse(&query).unwrap()).unwrap();
+        let preset = format!("{scope}/.metrics/view/health");
+        for path in [track.as_str(), preset.as_str()] {
+            let relay_root = ReadGrant::new(Grant::root(), PrincipalRole::Relay).unwrap();
+            assert_eq!(
+                own.resolve_for(path, relay_root).err(),
+                Some(QueryError::Unauthorized),
+                "relay root must not resolve {path}"
+            );
+            assert!(ReadGrant::new(Grant::parse(scope).unwrap(), PrincipalRole::Relay).is_none());
+            assert!(ReadGrant::new(Grant::parse(scope).unwrap(), PrincipalRole::Tenant).is_none());
+            let tenant =
+                ReadGrant::new(Grant::parse("cdn").unwrap(), PrincipalRole::Tenant).unwrap();
+            assert_eq!(
+                own.resolve_for(path, tenant).err(),
+                Some(QueryError::Unauthorized),
+                "tenant must not resolve {path}"
+            );
+            let sys_root = ReadGrant::new(Grant::root(), PrincipalRole::System).unwrap();
+            let sys_prefix =
+                ReadGrant::new(Grant::parse(scope).unwrap(), PrincipalRole::System).unwrap();
+            assert!(own.resolve_for(path, sys_root).is_ok());
+            assert!(own.resolve_for(path, sys_prefix).is_ok());
+        }
+    }
+    // Look-alikes that are not `.self` stay readable to relays.
+    for scope in [".selfish", "cdn/.self"] {
+        let own = TrackRouter::new(scope).unwrap();
+        let query = format!("metrics('{scope}', 'bytes') | increase(1s) | sum");
+        let track = name_plan(&parse(&query).unwrap()).unwrap();
+        let relay = ReadGrant::new(Grant::root(), PrincipalRole::Relay).unwrap();
+        assert!(own.resolve_for(&track, relay).is_ok());
+    }
 }
 
 #[test]
@@ -1035,8 +1081,9 @@ fn only_the_one_encoding_of_a_query_is_a_track() {
     };
     fuzz::cases("tracks", 3000, |rng| {
         let path = fuzz::mutate_text(rng, &track);
-        let grant = Grant::parse("cdn/p1").unwrap();
-        if let Ok(found) = TRACK_HEAP.check(path.len(), || router.resolve_for(&path, grant)) {
+        let access =
+            ReadGrant::new(Grant::parse("cdn/p1").unwrap(), PrincipalRole::Tenant).unwrap();
+        if let Ok(found) = TRACK_HEAP.check(path.len(), || router.resolve_for(&path, access)) {
             taken += 1;
             // Each name says something else.
             assert_eq!(found.canonical() == canonical, path == track);
@@ -1082,7 +1129,10 @@ fn a_view_is_shared_by_its_query_and_goes_after_the_grace() {
     let mut router = TrackRouter::new("cdn").unwrap();
     router.add_preset("regions", query).unwrap();
     let preset = router
-        .resolve_for("cdn/.metrics/view/regions", Grant::parse("cdn").unwrap())
+        .resolve_for(
+            "cdn/.metrics/view/regions",
+            ReadGrant::new(Grant::parse("cdn").unwrap(), PrincipalRole::Tenant).unwrap(),
+        )
         .unwrap();
     let track = resolved(query, "cdn");
     assert_eq!(
@@ -1747,8 +1797,8 @@ fn tracks_and_views_without_memory_change_nothing() {
         alloc::sweep(
             "resolve_for",
             router,
-            || Grant::parse("cdn").unwrap(),
-            |router, grant| router.resolve_for(path, grant),
+            || ReadGrant::new(Grant::parse("cdn").unwrap(), PrincipalRole::Tenant).unwrap(),
+            |router, access| router.resolve_for(path, access),
             is_refusal,
             |_, found| found.map(|found| found.canonical().to_vec()),
         );

@@ -25,9 +25,11 @@ It uses the [shared scopes, time ranges, finite values and `DataQuality`](../met
 
 Unsigned integers are LEB128 varints, as in `metrics_core::varint`, and signed ones are zigzag varints. A `u128` is its high and its low half. Tags and `bool`s take a byte. A number that takes more bytes than it needs is refused. Each list starts with its length. Text is UTF-8 without control characters, by `metrics_core::valid_text`.
 
+**Upgrade.** The first flush with write ordinals is a one-way upgrade. Older readers reject the new MB04 tags as unsupported. This reader still accepts all four resolution tags. Tags 1 and 2 are minutes and hours. Tag 3 denotes raw data followed by two unsigned varints, the first write ordinal and the difference from first to last inclusive. The first must be positive and the addition must fit in 64 bits. Tag 0 is legacy raw data with no span. Only readers accept that form. The encoded directory includes the span before page compression, so its full size counts toward footer admission.
+
 **The footer** has these in order:
 
-1. Resolution (`Raw`, `OneMinute`, `OneHour`), codec (`Raw`, `Zstd`), the half-open time range, cursor spans `(ring_epoch, min_cursor, max_cursor)`, and the sorted hashes of imported batches and of replaced blocks (32 bytes each).
+1. Resolution and write span, codec (`Raw`, `Zstd`), the half-open time range, cursor spans `(ring_epoch, min_cursor, max_cursor)`, and the sorted hashes of imported batches and of replaced blocks (32 bytes each).
 2. The dictionary: every scope, metric, label key, label value, event kind and field key, strictly ascending. So ids compare as their text does, and all scopes below a scope are one range of ids, which `Index::select` and `Index::select_events` look up instead of comparing the text of each chunk.
 3. The `DataQuality` of each scope that has more than exact data.
 4. A header for each chunk: scope, overflow class, metric, sorted labels, kind, first and last timestamp, and number of samples. They are in the order of these fields.
@@ -64,11 +66,11 @@ A label is a key, a value and whether overflow folded the value. So a folded val
 | Floats that are whole numbers of 10<sup>-n</sup>, up to 9 decimals | `n`, then the units like integers |
 | Any other finite floats | XOR with the last one's bits: the count of zeros below the change and one, then the change without them. `0` if nothing changed |
 | Histograms | Every field of `ExpHistogram`, whose bucket offsets are differences |
-| Rollups of a gauge | The last value like a gauge of its type, the least and the greatest by their difference from that, the sum, the count, and the difference to the last time. The sum of integers has 128 bits and lies between the minimum and maximum multiplied by the count. Floats go by the XOR |
+| Rollups of a gauge | The last value like a gauge of its type, the least and the greatest by their difference from that, the sum, the count, the difference to the last time and the signed, wrapping difference to the last write ordinal, both from the preceding bucket and initially zero. The sum of integers has 128 bits and lies between the minimum and maximum multiplied by the count. Floats go by the XOR |
 
 `Values::reals` and `Values::positives` pick the decimal form only if every value comes back bit for bit. `Values::rounded` is the one lossy choice, and rounds half units away from zero. Already integral units are unchanged.
 
-**A rollup** has one sample for each bucket of a minute or an hour, stamped with the bucket's last millisecond. A counter or histogram has the same kind as the raw series, a gauge is a `GaugeIntRollup` or `GaugeFloatRollup`, and events are counted by an `EventCount` series named after their kind. A rollup of no samples, or whose last value isn't between the least and the greatest, is refused.
+**A rollup** has one sample for each bucket of a minute or an hour, stamped with the bucket's last millisecond. A counter or histogram has the same kind as the raw series, a gauge is a `GaugeIntRollup` or `GaugeFloatRollup`, and events are counted by an `EventCount` series named after their kind. The last value must lie between the extrema. A zero count requires a zero sum and carries a correction of a previously counted instant. Writers use value tags 9 and 10 for integer and real gauge rollups. Readers also accept tags 7 and 8 and give those last values ordinal zero.
 
 **A page of events** has columns of scope, kind, timestamp, emitter id, run (never zero), sequence number, labels, and sorted fields. Emitter ids are `u64`s, coded like sequence numbers by the difference from the last.
 
@@ -88,7 +90,9 @@ The builder ends a page before what it holds could pass 64 MiB, so only a single
 
 ## Size and speed
 
-These measurements predate MB04. See [cold reads](../metrics_store/README.md#cold-read-measurements) for the new format. `just bench-block` measured this on an x86-64 server that also had other work, with zstd at level 3. The target is at most 2 bytes a sample for steady counters and gauges. All sizes include the footer.
+For 1,440 minute buckets of a drifting integer gauge flushed once a minute, `just bench-block` measured 17,302 bytes before write ordinals and 21,625 bytes with them. At zstd level 3 the page grew from 3,187 to 3,273 bytes, an extra 86 bytes (2.7%).
+
+The measurements below predate MB04. See [cold reads](../metrics_store/README.md#cold-read-measurements) for the new format. `just bench-block` measured this on an x86-64 server that also had other work, with zstd at level 3. The target is at most 2 bytes a sample for steady counters and gauges. All sizes include the footer.
 
 | Series | 1 s for an hour | With 5 ms jitter |
 | --- | --- | --- |

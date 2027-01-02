@@ -45,6 +45,7 @@ const flushed = (cursor, at, rise, last = cursor, resolution = "Raw", end = MINU
 	const none = (type) => types[`Vec_metrics_block_model_${type}`].make([]);
 	const span = block.CursorSpan.make({ ring_epoch: 7n, min_cursor: cursor, max_cursor: last });
 	const meta = block.Meta.make({
+		written: some("metrics_block_model_WriteSpan", resolution === "Raw" ? block.WriteSpan.make({ first: cursor, last }) : null),
 		resolution: tier(resolution), codec: block.Codec.make("Raw", {}), range: option(api.metrics_core.TimeRange.closed(START, START + end)),
 		cursor_spans: types.Vec_metrics_block_model_CursorSpan.make([span]), import_batch_hashes: none("BlockHash"), replaces: none("BlockHash"),
 	});
@@ -128,7 +129,7 @@ api.arena(() => {
 
 api.arena(() => {
 	const samples = own.Samples.new(block.SeriesKind.make("GaugeInt", {}));
-	const push = (start, resets) => result(own.Samples.push(samples, 10n, some("u64", start), resets, own.RawSample.make("Signed", { _0: 7n })));
+	const push = (start, resets) => result(own.Samples.push(samples, 10n, some("u64", start), resets, own.RawSample.make("Signed", { _0: 7n, _1: 10n })));
 	assert.deepEqual(push(11n, 0n), { error: "Invalid" });
 	assert.deepEqual(push(null, 1n), { error: "Invalid" });
 	assert.equal(own.Samples.is_empty(samples), true);

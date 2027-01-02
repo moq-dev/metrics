@@ -63,7 +63,7 @@ Whatever two readers of HTTP could take for different requests is refused: bodie
 
 `scope` is the prefix that the credential is for. Only a `relay` or `system` may leave it out, for all scopes. `subscribe` and `push` are false if they aren't there. A digest in `revoked` gets 403 whatever else the file says. The file counts as a whole or not at all. An unknown name in it is an error, and so are `credentials` or `revoked` that aren't lists.
 
-Tokens are opaque. The server doesn't read the claims of a JWT ([issue 109](https://github.com/moq-dev/metrics/issues/109)).
+Tokens are opaque. The server doesn't read the claims of a JWT ([issue 109](https://github.com/moq-dev/metrics/issues/109)). The [compact JWS reader](src/jws.rt) and lifetime check are independent components. Neither creates a principal. The shared [claim rules](https://github.com/moq-dev/moq/issues/15234) still need separate push grants and fallible allocation.
 
 ## The clock
 
@@ -92,6 +92,9 @@ Every 10 seconds the numbers of `/health` go into the same store as `server.*` a
 | --- | --- |
 | Nothing in `src` panics, runs forever or has undefined behavior, for any settings, credentials, requests and stored data. No failed allocation aborts. | **Proven** by Rattle for the MIR of [src](src). [Allows.antt](specs/Allows.antt) allows nothing but fallible allocations, for named functions. |
 | Only a credential with `subscribe` gets to queries, only one with `push` to ingest, and only the role `system` to `/health`. | **Proven** for `authorize`. That each route asks for the right one is **tested**. |
+| A fresh table was checked less than one second ago by boot time. | **Proven** for `fresh`. |
+| An accepted lifetime requires an open gate, an unset jump latch, a wall reading at or after `nbf`, and both the reading and the observed high-water time before `exp`. | **Proven** for `valid_lifetime`. Refusal after a backward step and re-anchor is **tested**. |
+| A parsed Ed25519 envelope fits in one HTTP head and has a 64-byte signature. | **Proven** for `Unverified::ed25519`. Canonical base64url, header restrictions, rejection of duplicate JSON keys and allocation failures are **tested**. |
 | A plan has only scopes of its sender's grant, and an answer with values only counts series of both. | **Proven** in [metrics_query](../metrics_query/README.md) for the plan, and in [metrics_serve](../metrics_serve/README.md) for each series that its view counts. That the store gives no event of another scope is **tested**. |
 | While the clock is in doubt nothing is admitted, and `resume` needs agreement with the old clock or a candidate after at least three readings with retention frozen. | **Proven** for `admit`, `apply`, `observe`, `is_steady` and `resume`. That all is stored before is **tested**. |
 | Retention requires an open gate and an unfrozen clock. | **Proven** for `retention_time`. The latch stays set across `observe` and `resume`. A two-year wall step and a confirmed two-year pause are **tested** against stored blocks. |

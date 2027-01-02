@@ -21,7 +21,7 @@ The default requires Landlock ABI 4 or later (Linux 6.7+). The ABI reported by t
 | `cert-dir` | required | The directory of the next four |
 | `certificate`, `key` | `server.pem`, `server.key` | The server's own, as PEM |
 | `client-authority` | `clients.pem` | The roots of client certificates |
-| `auth` | `auth.json` | [Who may do what](../metrics_server_core/README.md#who-may-do-what). It is read again every second |
+| `auth` | `auth.json` | [Who may do what](../metrics_server_core/README.md#who-may-do-what). A dedicated thread checks it twice per second |
 | `require-client-certificate` | `false` | Whether the handshake fails without one |
 | `hot-ms`, `raw-ms`, `minute-ms`, `hour-ms` | 15 min, 7 d, 30 d, 400 d | How long the window, raw blocks and both rollups are kept. Each has to be longer than the one before |
 | `flush-ms` | 30 s | The longest that samples are only in the log. Less than `hot-ms` |
@@ -61,9 +61,12 @@ A long pause confirmed by both clocks causes a flush before the server advances 
 ## Threads
 
 - Each socket worker owns its listener, `epoll` and TLS sessions. It answers health checks from a snapshot of the last completed store operation. A slow disk read leaves the worker free to serve peers. Check that `now_ms` advances to monitor writer progress. A stuck writer can leave the last status at `ok`.
-- Two readers handle range queries. A reader takes a cut of the ring and lists blocks with the writer, then returns the writer before reading pages and evaluating the query. Expiration protects the hashes on each active listing alongside live stream leases. Other tenants can still reclaim blocks. A successful credentials reload invalidates pending queries authorized under the previous table (retryable HTTP 503, `credentials_changed`). The next request uses the new table.
+- Two readers handle range queries. A reader takes a cut of the ring and lists blocks with the writer, then returns the writer before reading pages and evaluating the query. Expiration protects the hashes on each active listing alongside live stream leases. Other tenants can still reclaim blocks.
+- A separate thread checks credentials independently of the writer. Replace `auth.json` atomically. A changed, valid file invalidates **all** outstanding authorizations, including those of unaffected peers. Before a response starts, the worker returns HTTP 503 (`credentials_changed`) and closes the connection. After it starts, the worker drops the rest. Bytes already accepted by the kernel may still arrive. A blocked disk read can finish later, but its result is discarded. Idle connections authenticate again on each request.
 - Upkeep checks the clock ten times a second and flushes when due. A single writer serializes log changes, flushes and block retirement. Threads wait for it outside the mutex.
 - Compaction reads and writes blocks separately. It checks for shutdown between pages. With a trusted clock, it can still expire old blocks when writing a new one fails.
+
+Workers check the table's age at admission and before socket writes. A read that hangs, fails or runs out of memory cannot extend access beyond one second from the last check, measured from before opening the file using `CLOCK_BOOTTIME`. While stale, new requests get HTTP 503 (`credentials_stale`). A readable but malformed edit keeps the last complete policy in force and logs a warning. Check for the reload message before treating an edit as applied.
 
 The shared JSON budget is 256 MiB, equal to the default block cache. A reader reserves 64 MiB before evaluation, then charges only the allocated body capacity until it drains or is discarded. At most 512 jobs can await processing and delivery, bounding request body copies to another 64 MiB at 128 KiB per request. A full queue or insufficient space for one evaluation alongside retained answers gives HTTP 503 (`query_busy`). Each connection also has bounded request and TLS buffers. OpenSSL's BIO pair holds one [maximum TLS 1.3 record](https://www.rfc-editor.org/rfc/rfc8446#section-5.2) per direction (16,645 bytes each). The worker drains ciphertext in 16 KiB chunks before sealing more. The JSON budget excludes query working memory, TLS, request buffers and small HTTP headers, errors and health responses.
 
@@ -97,6 +100,8 @@ TLS is version 1.3 only. A new certificate needs a restart.
 | Nothing starts with settings that contradict each other, or without its certificates, credentials or durability. | **Tested** with the program, for each such setting. |
 | A stalled block read leaves other tenants and health checks responsive. Slow peers keep their reservations. | **Tested** with a FIFO, a single socket worker and paused TLS readers. |
 | A peer without a credential gets 401, and one that asks for another tenant, for what its credential isn't for, or with a revoked token or certificate gets 403. | **Tested** over TLS, with tokens and client certificates. |
+| Revocation cuts off queued and running queries within one second and interrupts a response already draining. | **Tested** over TLS with both readers blocked on a FIFO, a stalled credentials read and a paused peer. Scheduling latency and kernel delivery are outside the proof. |
+| The Ed25519 verifier checks the exact signing input and refuses a changed key, message or signature. | **Tested** directly against OpenSSL with a signature from Node. No route calls this function yet. A signed JWT alone gets 401 over TLS. |
 | With `require-client-certificate`, no request is read from a peer without a certificate of the authority. | **Tested**, also with one of another authority and with TLS 1.2. |
 | No path leads out of the two directories. | **Tested** with symbolic links to files that the same user may read. |
 | Requests that come in pieces, many at once, never end, or aren't HTTP or TLS harm nobody else. | **Tested** over sockets. |

@@ -8,6 +8,8 @@ Non-goals: issuing tokens, removing client certificates or opaque bearer tokens,
 
 ## Plan
 
+The pinned [`moq_auth`](https://github.com/kixel-ai/snek/blob/d365086ff6a24bdb2ec04ad92686643d0d7663aa/rattle/moq_auth/src/claims.rt) lacks `push` and uses infallible allocation. Keep JWT access disabled until the shared rules cover both requirements. The compact Ed25519 envelope, OpenSSL verifier, lifetime predicate and live credential invalidation can be tested independently. When wiring the first verifier call, add its generated axiom and rationale to the native verdict.
+
 Decided 2027-01-01 (maintainer, `/quest-plan`):
 - ✅ **Split `moq-auth` out of `server-tier3-and-auth` (`[L]`):** `moq-auth` JWT verification only touches `rattle/metrics_server_core/src/auth.rt` and one OpenSSL signature-verification entry point in `rattle/metrics_server/native_ffi/seam.c`, with zero dependency on `MB04` ranged reads or unified store drivers; splitting it unlocks unified relay/collector tokens immediately after server hardening (rejected: keeping `#109` blocked behind the 4-quest storage/ranged-read chain).
 
@@ -32,6 +34,7 @@ Decided 2027-01-01 (maintainer, `/quest-plan`):
 
 ## Related
 
+- [Fallible Rattle claim checks for each role](https://github.com/moq-dev/moq/issues/15234) - the collector needs separate `push` and `subscribe` ceilings without allocation aborts
 - [Mount Service::Moq query tracks on moq-metrics and relay fan-out soak](/quest/m3/moq-query-tracks.md) - shares `moq-auth` token grants across relay and collector sessions
 
 ## Hosts

@@ -973,9 +973,84 @@ fn pages_end_before_they_get_too_big() {
     assert!(sizes[0] > 60 << 20 && sizes[0] <= 64 << 20 && sizes[1] > 6 << 20);
 }
 
+// Chunks are the densest: 280 bytes for at least eight (kind, five list lengths, value tag and latest flag).
+// A list in a chunk or in the footer takes less for each byte that it adds.
+const BLOCK_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
+    per_byte: 3 * size_of::<Chunk>() / 8,
+    fixed: 4 * size_of::<Chunk>(),
+};
+
+fn open_block(block: &[u8]) -> Result<Index, BlockError> {
+    BLOCK_HEAP.check(block.len(), || Index::open(block, block.len() as u64))
+}
+
+fn read_events(index: &Index, at: usize, bytes: &[u8]) -> Result<Events, BlockError> {
+    BLOCK_HEAP.check(bytes.len(), || index.events(at, bytes))
+}
+
+fn read_chunks(index: &Index, at: usize, bytes: &[u8]) -> Result<Vec<Chunk>, BlockError> {
+    BLOCK_HEAP.check(bytes.len(), || index.chunks(at, bytes))
+}
+
+#[test]
+fn impossible_chunk_counts_do_not_reserve_slots() {
+    // 4,096 missing chunks, then two with a byte each instead of at least eight.
+    // Both fail at the first bad field without allocating the declared list.
+    let read = |bytes: &[u8]| alloc::bounded(bytes.len(), 0, || page_case(bytes));
+    assert_eq!(read(&[0x80, 0x20]), 2); // Truncated
+    assert_eq!(read(&[2, 0xff, 0xff]), 3); // Unsupported kind
+}
+
+#[test]
+fn the_densest_pages_fit_the_heap_limit() {
+    // A counter that only ended.
+    let ended = [0, 0, 0, 0, 0, 0, 1, 0, 0];
+    // A gauge and a counter with one sample, at 0 and of 0.
+    let gauge = [4, 1, 0, 0, 0, 3, 1, 0, 0, 0];
+    let counter = [0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0];
+    for chunk in [&ended[..], &gauge, &counter] {
+        // A list reserves up to 4,096 slots at once, and grows from there.
+        for count in [1, 2, 3, 5, 9, 4096, 4097] {
+            let page = [fuzz::varint(count as u64), chunk.repeat(count)].concat();
+            // All chunks are read before they are held against the footer, which has none here.
+            let answer = BLOCK_HEAP.check(page.len(), || page_case(&page));
+            assert_eq!(answer, 1, "{count} of {chunk:?}"); // Invalid
+        }
+    }
+    let samples = Samples {
+        kind: SeriesKind::GaugeInt,
+        timestamps: vec![START],
+        starts: vec![],
+        resets: vec![],
+        data: Data::Signed(vec![0]),
+        ends: vec![],
+        latest: None,
+    };
+    // The index also keeps the position of each header that overflowed.
+    for class in [OverflowClass::Exact, OverflowClass::OverflowDetail] {
+        let mut builder = BlockBuilder::new(meta(Codec::Raw), u32::MAX);
+        for at in 0..4097 {
+            builder
+                .push_series(Series {
+                    scope: scope_or_root("a"),
+                    class,
+                    metric: format!("m{at}"),
+                    labels: vec![],
+                    chunk: chunk(&samples).unwrap(),
+                })
+                .unwrap();
+        }
+        let block = seal(builder.build().unwrap(), Codec::Raw).bytes;
+        let index = open_block(&block).unwrap();
+        assert_eq!(index.page_count(), 1);
+        let chunks = read_chunks(&index, 0, index.stored(0, &block).unwrap()).unwrap();
+        assert_eq!(chunks.len(), 4097);
+    }
+}
+
 /// Reads all that a hostile block lets us.
-fn explore(block: &[u8], total: u64) -> bool {
-    let Ok(index) = Index::open(block, total) else {
+fn explore(block: &[u8]) -> bool {
+    let Ok(index) = open_block(block) else {
         return false;
     };
     let raw = |at| {
@@ -986,7 +1061,7 @@ fn explore(block: &[u8], total: u64) -> bool {
         }
     };
     for page in 0..index.event_page_count() {
-        let Some(Ok(events)) = raw(page).map(|bytes| index.events(page, &bytes)) else {
+        let Some(Ok(events)) = raw(page).map(|bytes| read_events(&index, page, &bytes)) else {
             return false;
         };
         for at in 0..events.len() {
@@ -998,7 +1073,7 @@ fn explore(block: &[u8], total: u64) -> bool {
         }
     }
     for at in index.event_page_count()..index.page_count() {
-        let Some(Ok(chunks)) = raw(at).map(|page| index.chunks(at, &page)) else {
+        let Some(Ok(chunks)) = raw(at).map(|page| read_chunks(&index, at, &page)) else {
             return false;
         };
         for chunk in &chunks {
@@ -1038,20 +1113,19 @@ fn resealed(block: &[u8], footer: &[u8]) -> Vec<u8> {
 #[test]
 fn every_truncation_and_flipped_bit_is_refused() {
     let block = golden_block().unwrap().bytes;
-    assert!(explore(&block, block.len() as u64));
+    assert!(explore(&block));
+    // BlockHash::of reserves only the final two 64-byte SHA-256 blocks.
+    let check = |bytes: &[u8]| alloc::bounded(bytes.len(), 128, || verify(bytes));
     for len in 0..block.len() {
-        assert!(
-            Index::open(&block[..len], len as u64).is_err(),
-            "{len} bytes"
-        );
-        assert!(verify(&block[..len]).is_err(), "{len} bytes");
+        assert!(open_block(&block[..len]).is_err(), "{len} bytes");
+        assert!(check(&block[..len]).is_err(), "{len} bytes");
     }
     for bit in 0..8 * block.len() {
         let mut bytes = block.clone();
         bytes[bit / 8] ^= 1 << (bit % 8);
-        assert!(verify(&bytes).is_err(), "bit {bit}");
+        assert!(check(&bytes).is_err(), "bit {bit}");
         assert!(
-            !explore(&bytes, block.len() as u64) || bit / 8 < 4 || is_hash(bit / 8, block.len()),
+            !explore(&bytes) || bit / 8 < 4 || is_hash(bit / 8, block.len()),
             "bit {bit} of {}",
             8 * block.len()
         );
@@ -1068,18 +1142,18 @@ fn hostile_footers_and_pages_never_break_the_reader() {
     let block = golden_block().unwrap().bytes;
     let footer_len = Trailer::read(&block).unwrap().footer_len as usize;
     let footer = &block[block.len() - TRAILER - footer_len..block.len() - TRAILER];
-    assert!(explore(&resealed(&block, footer), block.len() as u64));
+    assert!(explore(&resealed(&block, footer)));
     let index = Index::open(&block, block.len() as u64).unwrap();
     assert_eq!(survives(&index, &block), Some(true));
     let (mut opened, mut rebuilt) = (0, 0);
     let iterations = fuzz::iterations(30_000);
     fuzz::cases("block footers", 30_000, |rng| {
         let hostile = resealed(&block, &fuzz::mutate(rng, footer));
-        if let Ok(index) = Index::open(&hostile, hostile.len() as u64) {
+        if let Ok(index) = open_block(&hostile) {
             opened += 1;
             rebuilt += u64::from(survives(&index, &hostile) == Some(true));
         }
-        explore(&hostile, hostile.len() as u64);
+        explore(&hostile);
     });
     let is_whole = std::env::var("METRICS_FUZZ_SEED").is_err();
     assert!(
@@ -1093,12 +1167,12 @@ fn hostile_footers_and_pages_never_break_the_reader() {
         let at = rng.below(index.page_count() as u64) as usize;
         let bytes = mutated_page(rng, &index, at, &block);
         if at < index.event_page_count() {
-            let Ok(events) = index.events(at, &bytes) else {
+            let Ok(events) = read_events(&index, at, &bytes) else {
                 return;
             };
             read += 1;
             assert!((0..events.len()).all(|it| events.key(it).is_some()));
-        } else if let Ok(chunks) = index.chunks(at, &bytes) {
+        } else if let Ok(chunks) = read_chunks(&index, at, &bytes) {
             read += 1;
             for chunk in chunks {
                 let Some(samples) = readable(&chunk) else {
@@ -1191,7 +1265,7 @@ fn contents(index: &Index, block: &[u8]) -> Option<Contents> {
     for page in 0..index.page_count() {
         let bytes = index.stored(page, block).ok()?;
         if page < index.event_page_count() {
-            let read = index.events(page, bytes).ok()?;
+            let read = read_events(index, page, bytes).ok()?;
             for at in 0..read.len() {
                 let key = read.key(at)?;
                 events.push(Told {
@@ -1210,7 +1284,7 @@ fn contents(index: &Index, block: &[u8]) -> Option<Contents> {
             }
             continue;
         }
-        for chunk in index.chunks(page, bytes).ok()? {
+        for chunk in read_chunks(index, page, bytes).ok()? {
             series.push((key(index, series.len()), readable(&chunk)?));
         }
     }
@@ -1524,7 +1598,7 @@ fn refused_allocations_change_and_leak_nothing() {
 /// How the reader takes a page of the golden block, which `metrics_block.mjs` asks wasm32 too.
 fn page_answer(index: &Index, at: usize, bytes: &[u8]) -> String {
     if at < index.event_page_count() {
-        return match index.events(at, bytes) {
+        return match read_events(index, at, bytes) {
             Err(error) => format!("{error:?}"),
             Ok(events) => (0..events.len())
                 .map(|it| events.key(it).unwrap())
@@ -1532,7 +1606,7 @@ fn page_answer(index: &Index, at: usize, bytes: &[u8]) -> String {
                 .collect(),
         };
     }
-    let chunks = match index.chunks(at, bytes) {
+    let chunks = match read_chunks(index, at, bytes) {
         Err(error) => return format!("{error:?}"),
         Ok(chunks) => chunks,
     };
@@ -1589,14 +1663,15 @@ fn records_answers_for_wasm32() {
             0 => fuzz::mutate(rng, &block),
             _ => resealed(&block, &fuzz::mutate(rng, footer)),
         };
-        parity.add("block", &hostile, &hostile_case(&hostile).to_string());
+        let answer = BLOCK_HEAP.check(hostile.len(), || hostile_case(&hostile));
+        parity.add("block", &hostile, &answer.to_string());
         let at = rng.below(index.page_count() as u64) as usize;
         let bytes = mutated_page(rng, &index, at, &block);
         let answer = page_answer(&index, at, &bytes);
         parity.add("page", &[&[at as u8], &bytes[..]].concat(), &answer);
     }
     for bytes in hostile_columns().into_iter().chain(hostile_layouts()) {
-        let answer = hostile_case(&bytes);
+        let answer = BLOCK_HEAP.check(bytes.len(), || hostile_case(&bytes));
         assert!(answer < 256);
         parity.add("block", &bytes, &answer.to_string());
     }
@@ -1997,7 +2072,7 @@ fn readers_refuse_what_is_no_scope() {
         let opened = |text: &str| {
             let footer = replaced(&footer_of(&block), b"a/12345678", text.as_bytes());
             let block = resealed(&block, &footer);
-            Index::open(&block, block.len() as u64).err()
+            open_block(&block).err()
         };
         assert_eq!(opened("a/87654321"), None, "list {at}");
         for bad in [
@@ -2027,7 +2102,7 @@ fn readers_refuse_an_exact_series_of_the_root() {
     let opened = |class| {
         let footer = replaced(&footer_of(&block), &header(1), &header(class));
         let block = resealed(&block, &footer);
-        Index::open(&block, block.len() as u64).err()
+        open_block(&block).err()
     };
     assert_eq!([opened(1), opened(2)], [None, None]);
     assert_eq!(opened(0), Some(BlockError::Invalid));
@@ -2061,7 +2136,10 @@ fn no_event_is_without_a_run_or_a_scope() {
     assert_eq!((page[run], other[run]), (1, 2));
     let mut hostile = page.to_vec();
     hostile[run] = 0;
-    assert_eq!(index.events(0, &hostile).err(), Some(BlockError::Invalid));
+    assert_eq!(
+        read_events(&index, 0, &hostile).err(),
+        Some(BlockError::Invalid)
+    );
 }
 
 /// A page may name any text between its first and its last scope, but only a scope is taken.
@@ -2081,7 +2159,10 @@ fn pages_of_events_name_only_scopes() {
     assert!(index.events(0, page).is_ok());
     let mut hostile = page.to_vec();
     hostile[2] = 1;
-    assert_eq!(index.events(0, &hostile).err(), Some(BlockError::Invalid));
+    assert_eq!(
+        read_events(&index, 0, &hostile).err(),
+        Some(BlockError::Invalid)
+    );
 }
 
 #[test]
@@ -2100,7 +2181,7 @@ fn a_block_has_a_closed_range() {
     let len = old.len();
     old[len - 1] = b'2';
     assert_eq!(
-        Index::open(&old, len as u64).err(),
+        open_block(&old).err(),
         Some(BlockError::Unsupported),
         "MB02 had looser scopes and runs"
     );
@@ -2476,13 +2557,13 @@ fn hostile_layouts() -> Vec<Vec<u8>> {
 #[test]
 fn malformed_columns_and_layouts_fail_after_checksum_verification() {
     for bytes in hostile_columns() {
-        let index = Index::open(&bytes, bytes.len() as u64).unwrap();
+        let index = open_block(&bytes).unwrap();
         let page = index.stored(0, &bytes).unwrap();
         assert_eq!(page_answer(&index, 0, page), "Invalid");
     }
     for bytes in hostile_layouts() {
         assert!(matches!(
-            Index::open(&bytes, bytes.len() as u64),
+            open_block(&bytes),
             Err(BlockError::Invalid | BlockError::Limit)
         ));
     }

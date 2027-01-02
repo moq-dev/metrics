@@ -15,6 +15,15 @@ const MAX_REQUEST_BYTES: usize = 4 << 20;
 const MAX_POINTS: usize = 16 << 10;
 const MAX_DECODED: i64 = 640 << 20;
 const MAX_EXPANDED_SAMPLES: usize = 262_144;
+// The bounds of a classic histogram are the densest, as each becomes a sample. In JSON one takes at least four bytes with
+// its count. It holds a slot of 352 while the samples grow, 192 for its four labels and 48 for their text. Its text and
+// cost take two slots of 24 each, its bound and count two of 8 each, and both are copied from JSON in 16 bytes.
+// A histogram without bounds held 4,032 bytes, its two samples and the first batch among them.
+// Labels shared by large batches have a separate budget test below.
+const REQUEST_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
+    per_byte: (3 * (352 + 16) + 192 + 48 + 2 * (24 + 24 + 8 + 8)) / 4,
+    fixed: 4096,
+};
 const TIME: u64 = 1_700_000_060_000_000_000;
 const START: u64 = 1_700_000_000_000_000_000;
 
@@ -1976,10 +1985,12 @@ fn both_encodings_mean_the_same_however_they_are_written() {
         // The two passes over each message make the order of its fields irrelevant.
         let shuffled = protobuf(&node, &mut Style(Some(rng)));
         let expected = dump(expected);
-        let got_pb = dump(decode_protobuf(&shuffled, &tenant(), run(), 7));
+        let read = || decode_protobuf(&shuffled, &tenant(), run(), 7);
+        let got_pb = dump(REQUEST_HEAP.check(shuffled.len(), read));
         assert_eq!(got_pb, expected);
         let written = json(&node, &mut Style(Some(rng)));
-        let got_json = dump(decode_json(written.as_bytes(), &tenant(), run(), 7));
+        let read = || decode_json(written.as_bytes(), &tenant(), run(), 7);
+        let got_json = dump(REQUEST_HEAP.check(written.len(), read));
         assert_eq!(got_json, expected, "{written}");
     });
     if std::env::var("METRICS_FUZZ_SEED").is_err() {
@@ -1990,7 +2001,8 @@ fn both_encodings_mean_the_same_however_they_are_written() {
 #[test]
 fn ambiguous_protobuf_is_refused() {
     let read = |bytes: &[u8]| {
-        decode_protobuf(bytes, &tenant(), run(), 7)
+        REQUEST_HEAP
+            .check(bytes.len(), || decode_protobuf(bytes, &tenant(), run(), 7))
             .map(|_| ())
             .map_err(name)
     };
@@ -2177,7 +2189,7 @@ fn json_is_read_strictly() {
         .filter(|(name, _)| name.ends_with("json"))
     {
         for cut in 0..body.len() {
-            let result = decode_json(&body[..cut], &tenant(), run(), 7);
+            let result = REQUEST_HEAP.check(cut, || decode_json(&body[..cut], &tenant(), run(), 7));
             assert!(
                 matches!(result, Err(OtlpError::Malformed)),
                 "{exporter} cut at {cut}"
@@ -2555,33 +2567,75 @@ fn refused_allocations_refuse_the_request() {
 }
 
 #[test]
+fn the_densest_requests_fit_the_heap_limit() {
+    let json = |metric: String| {
+        let body = format!(
+            r#"{{"resourceMetrics":[{{"scopeMetrics":[{{"metrics":[{{"name":"a",{metric}}}]}}]}}]}}"#
+        );
+        let read = || decode_json(body.as_bytes(), &tenant(), run(), 7);
+        accepted(REQUEST_HEAP.check(body.len(), read))
+    };
+    for bounds in [
+        0, 1, 2, 3, 6, 7, 14, 15, 30, 31, 62, 63, 126, 127, 128, 129, 160,
+    ] {
+        let texts: Vec<_> = (0..bounds).map(|at| at.to_string()).collect();
+        let export = json(format!(
+            r#""histogram":{{"aggregationTemporality":2,"dataPoints":[{{"timeUnixNano":1000000,"count":1,"explicitBounds":[{}],"bucketCounts":[1{}]}}]}}"#,
+            texts.join(","),
+            ",0".repeat(bounds)
+        ));
+        let samples: u32 = batches(&export).iter().map(Batch::sample_count).sum();
+        assert_eq!(samples as usize, bounds + 2);
+    }
+    let point = || without(number(Signed(1), &[]), 2);
+    for count in [1, 2, 3, 5, 9, 17, 33, 65, 129, 257, 513, 1024, 1025, 4097] {
+        let empty = Node(vec![(3, "timeUnixNano", Fixed(TIME))]);
+        let gauges = (0..count).map(|at| gauge(&format!("a{at:x}"), vec![point()]));
+        for node in [
+            simple(vec![gauge("a", vec![point(); count])]),
+            simple(gauges.collect()),
+            simple(vec![exponential("a", 2, vec![empty.clone(); count])]),
+            simple(vec![explicit("a", 2, vec![empty.clone(); count])]),
+        ] {
+            let (binary, text) = (pb(&node), js(&node));
+            let read = || decode_protobuf(&binary, &tenant(), run(), 7);
+            accepted(REQUEST_HEAP.check(binary.len(), read));
+            let read = || decode_json(text.as_bytes(), &tenant(), run(), 7);
+            accepted(REQUEST_HEAP.check(text.len(), read));
+        }
+    }
+}
+
+#[test]
 fn hostile_requests_are_bounded_and_answered_alike() {
+    let decode = |body: &[u8]| REQUEST_HEAP.check(body.len(), || tenant_case(body));
+    let check = |body: &[u8]| REQUEST_HEAP.check(body.len(), || otlp_case(body));
     let node = golden();
     let mut golden: Vec<Vec<u8>> = exports().into_iter().map(|(_, body)| body).collect();
     golden.extend([pb(&node), js(&node).into_bytes()]);
     let mut parity = Parity::new();
     for body in &golden {
-        parity.add("export", body, &dump(tenant_case(body)));
-        assert!(otlp_case(body) > 1 << 32);
+        parity.add("export", body, &dump(decode(body)));
+        assert!(check(body) > 1 << 32);
     }
     let (mut refused, mut taken) = (0, 0);
     fuzz::cases("hostile requests", 3000, |rng| {
         let body = rng.pick(&golden).clone();
         let body = fuzz::mutate(rng, &body);
-        let answer = dump(tenant_case(&body));
+        let answer = dump(decode(&body));
         if answer.contains('\n') {
             taken += 1
         } else {
             refused += 1
         }
-        assert_eq!(otlp_case(&body) >= 1 << 32, answer.contains('\n'));
+        assert_eq!(check(&body) >= 1 << 32, answer.contains('\n'));
     });
     // The corpus is written outside of the cases, which may not leave anything on the heap.
     for seed in 0..fuzz::iterations(400) {
         let mut rng = Rng::new(seed);
         let body = rng.pick(&golden).clone();
         let body = fuzz::mutate(&mut rng, &body);
-        parity.add("export", &body, &dump(tenant_case(&body)));
+        parity.add("export", &body, &dump(decode(&body)));
     }
     parity.write();
     if std::env::var("METRICS_FUZZ_SEED").is_err() {

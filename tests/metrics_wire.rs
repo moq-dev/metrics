@@ -517,10 +517,18 @@ fn hostile_frames_are_refused_or_read_back_the_same() {
         cases.push((0..length).map(|_| rng.next() as u8).collect());
     }
     for cut in 0..golden.len() {
-        assert!(Batch::decode(&golden[..cut]).is_err(), "cut at {cut}");
+        assert!(
+            FRAME_HEAP
+                .check(cut, || Batch::decode(&golden[..cut]))
+                .is_err(),
+            "cut at {cut}"
+        );
     }
     let trailing = [&golden[..], &[0]].concat();
-    assert!(matches!(Batch::decode(&trailing), Err(WireError::Invalid)));
+    assert!(matches!(
+        FRAME_HEAP.check(trailing.len(), || Batch::decode(&trailing)),
+        Err(WireError::Invalid)
+    ));
     for index in 0..golden.len() {
         for flip in [1, 0x5a, 0x80, 0xff] {
             let mut mutated = golden.clone();
@@ -553,9 +561,13 @@ fn hostile_frames_are_refused_or_read_back_the_same() {
     parity.write();
 }
 
-/// A bound for the frames tested here, so that a count can't claim memory for items that it hasn't sent. It is no bound
-/// for every frame: many uses of one long string take more, up to the 2 MiB of `DecodeBudget`.
-const MEMORY_PER_BYTE: usize = 64;
+/// The end marker of a delta histogram is the densest: a point of 136 for two bytes. Until the frame turns out to be too
+/// short, the groups may have claimed the same bytes, with 128 and an index of 8 for at least six. Other frames can cost
+/// more by reusing a long string many times, up to the 2 MiB of `DecodeBudget`.
+const FRAME_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
+    per_byte: 136 / 2 + (128usize + 8).div_ceil(6),
+    fixed: 0,
+};
 
 /// An accepted frame is the one that `encode` writes, except that a magnitude or an empty sum may be a negative zero.
 fn assert_canonical(data: &[u8], frame: &[u8]) {
@@ -568,15 +580,63 @@ fn assert_canonical(data: &[u8], frame: &[u8]) {
     }
 }
 
+#[test]
+fn the_densest_frames_fit_the_heap_limit() {
+    let end = |name: &str, labels: &[(&str, &str)], kind| {
+        let labels = self::labels(labels);
+        MetricSample::new_typed(1, "a", name, labels, kind, None, SampleValue::EndOfSeries).unwrap()
+    };
+    let check = |batch: Batch| {
+        let frame = batch.encode().unwrap();
+        FRAME_HEAP
+            .check(frame.len(), || Batch::decode(&frame))
+            .unwrap();
+    };
+    for count in [1, 2, 3, 5, 9, 17, 33, 64, 513, 1024] {
+        let names: Vec<_> = (0..count).map(|at| format!("{at:x}")).collect();
+        let new = || Batch::new(RunId::new(1).unwrap(), 1);
+        let (mut points, mut groups, mut events) = (new(), new(), new());
+        let empty = new().encode().unwrap().len();
+        for name in &names {
+            let kind = SeriesKind::DeltaHistogram { window_ms: 1 };
+            points.push_sample(end("a", &[], kind)).unwrap();
+            groups
+                .push_sample(end("a", &[("k", name)], SeriesKind::GaugeInt))
+                .unwrap();
+            let mut event = Event::new(1, 1, "a", "a", labels(&[("a", name)])).unwrap();
+            event.push_field("a", "a").unwrap();
+            events.push_event(event).unwrap();
+        }
+        // Past the empty frame's header come the dictionary of "a" and the number of groups, which claims all there is.
+        let frame = points.encode().unwrap();
+        let (head, rest) = frame.split_at(empty);
+        assert_eq!(rest[0], 1);
+        let claimed = fuzz::varint((rest.len() as u64 - 1) / 6);
+        let hostile = [head, &claimed, &rest[1..]].concat();
+        let read = FRAME_HEAP.check(hostile.len(), || Batch::decode(&hostile));
+        assert!(read.is_err() || claimed == [1]);
+        [points, groups, events].into_iter().for_each(check);
+        if count <= 64 {
+            let (mut wide, mut event) =
+                (new(), Event::new(1, 1, "a", "a", Labels::empty()).unwrap());
+            let pairs: Vec<_> = names.iter().map(|name| (&name[..], "a")).collect();
+            wide.push_sample(end("a", &pairs, SeriesKind::GaugeInt))
+                .unwrap();
+            check(wide);
+            for name in &names {
+                event.push_field(name, "a").unwrap();
+            }
+            let mut wide = new();
+            wide.push_event(event).unwrap();
+            check(wide);
+        }
+    }
+}
+
 /// What a frame reads as, or its error. A batch has to survive its own frame.
 fn frame_answer(data: &[u8]) -> String {
-    let hostile = hostile_case(data);
-    let (decoded, held) = alloc::peak(|| Batch::decode(data));
-    assert!(
-        held <= (data.len() * MEMORY_PER_BYTE) as i64,
-        "{held} bytes for a frame of {}",
-        data.len()
-    );
+    let (hostile, decoded) =
+        FRAME_HEAP.check(data.len(), || (hostile_case(data), Batch::decode(data)));
     match decoded {
         Err(error) => {
             assert!((1..=8).contains(&hostile) && error != WireError::Allocation);

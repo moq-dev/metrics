@@ -16,6 +16,14 @@ const STALE_NAN: u64 = 0x7ff0_0000_0000_0002;
 const OPENMETRICS: &str = include_str!("metrics_prom/openmetrics.txt");
 const PROMETHEUS: &str = include_str!("metrics_prom/prometheus.txt");
 
+// A histogram of two bytes (`0x1a 0`) is the densest, with a point of 136 while the points grow. A line of text takes
+// at least four bytes, and its series a group of 128, an index of 8, four points of 24, its name and the scope.
+// The first sample makes four slots of a batch (96), a group, an index and the widest point.
+const REQUEST_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
+    per_byte: 3 * 136 / 2,
+    fixed: 4 * (96 + 128 + 8 + 136),
+};
+
 fn unhex(text: &str) -> Vec<u8> {
     let text = text.trim();
     (0..text.len())
@@ -938,7 +946,12 @@ fn malformed_requests_are_refused_whole() {
     assert!(TENANT.prw2(&good).is_ok());
     assert_eq!(TENANT.prw2(&[]).unwrap().batch_count(), 0);
 
-    let refused = |data: &[u8]| TENANT.prw2(data).err().expect("a refusal");
+    let refused = |data: &[u8]| {
+        REQUEST_HEAP
+            .check(data.len(), || TENANT.prw2(data))
+            .err()
+            .expect("a refusal")
+    };
     let mut both = one.clone();
     both.extend(Native::new(0, &[(0, &[1])], &[]).bytes(|_| {}));
     let requests = [
@@ -1146,7 +1159,10 @@ fn excessive_indexes() -> [Vec<u8>; 3] {
 #[test]
 fn empty_symbols_and_spans_cannot_amplify_the_request() {
     for input in excessive_indexes() {
-        assert!(matches!(TENANT.prw2(&input), Err(PromError::Limit)));
+        assert!(matches!(
+            REQUEST_HEAP.check(input.len(), || TENANT.prw2(&input)),
+            Err(PromError::Limit)
+        ));
     }
     let one = Peer {
         max_batches: 1,
@@ -1165,6 +1181,51 @@ fn empty_symbols_and_spans_cannot_amplify_the_request() {
         unlimited.prw2(&[0x22, 0].repeat(8 * 1024 * 1024 / 16 + 1)),
         Err(PromError::Limit)
     ));
+}
+
+#[test]
+fn the_densest_requests_fit_the_heap_limit() {
+    let text = |input: String| {
+        let read = || TENANT.text(input.as_bytes(), TextFormat::Prometheus);
+        REQUEST_HEAP.check(input.len(), read).unwrap();
+    };
+    let prw2 = |input: Vec<u8>| {
+        REQUEST_HEAP
+            .check(input.len(), || TENANT.prw2(&input))
+            .unwrap();
+    };
+    text("a 1".into());
+    let hex = |count| (0..count).map(|at| format!("{at:x}"));
+    for count in [1, 2, 3, 5, 9, 17, 33, 65, 129, 257, 513, 1024, 1025, 4097] {
+        text("a 1\n".repeat(count));
+        text(hex(count).map(|name| format!("a{name} 1\n")).collect());
+        text(
+            hex(count)
+                .map(|it| format!("a{{b=\"{it}\"}} 1\n"))
+                .collect(),
+        );
+        prw2([0x22, 0].repeat(count)); // Empty symbols.
+        for (metric, sample) in [(2, 0x12), (3, 0x1a)] {
+            prw2(Request::one(
+                metric,
+                &[(NAME, "a")],
+                &[sample, 0].repeat(count),
+            ));
+            let mut series = Request::default();
+            for name in hex(count) {
+                series.series(metric, &[(NAME, &format!("a{name}"))], &[sample, 0]);
+            }
+            prw2(series.bytes(false));
+        }
+        if count <= 63 {
+            let pairs: Vec<_> = hex(count).map(|it| format!("a{it}=\"b\"")).collect();
+            text(format!("a{{{}}} 1", pairs.join(",")));
+        }
+        if count <= 129 {
+            let native = Native::new(0, &[(0, &vec![1; count])], &[]).bytes(|_| {});
+            prw2(Request::one(3, &[(NAME, "a")], &native));
+        }
+    }
 }
 
 #[test]
@@ -1286,7 +1347,10 @@ fn seeded_requests_read_as_they_were_written() {
             }
             request.series(metric, &labels, &samples);
         }
-        let decoded = TENANT.prw2(&request.bytes(rng.one_in(2))).unwrap();
+        let bytes = request.bytes(rng.one_in(2));
+        let decoded = REQUEST_HEAP
+            .check(bytes.len(), || TENANT.prw2(&bytes))
+            .unwrap();
         let mut got = dump(&decoded);
         got.sort();
         expected.sort();
@@ -1314,7 +1378,8 @@ fn numbers_read_to_the_nearest() {
             1 => format!("{value:e}"),
             _ => format!("{value}"),
         };
-        let lines = dump(&openmetrics(&format!("a {text} {time}\n# EOF\n")));
+        let input = format!("a {text} {time}\n# EOF\n");
+        let lines = dump(&REQUEST_HEAP.check(input.len(), || openmetrics(&input)));
         assert_eq!(
             lines,
             [format!(
@@ -1442,7 +1507,7 @@ fn answer(result: Result<Decoded, PromError>) -> String {
 const QUESTIONS: [&str; 3] = ["openmetrics", "prometheus", "prw2"];
 
 fn ask(question: &str, input: &[u8]) -> String {
-    let (short, long) = match question {
+    let (short, long) = REQUEST_HEAP.check(input.len(), || match question {
         "openmetrics" => (
             openmetrics_case(input),
             TENANT.text(input, TextFormat::OpenMetrics),
@@ -1452,7 +1517,7 @@ fn ask(question: &str, input: &[u8]) -> String {
             TENANT.text(input, TextFormat::Prometheus),
         ),
         _ => (prw2_case(input), TENANT.prw2(input)),
-    };
+    });
     assert_eq!(short >= 0x100, long.is_ok());
     answer(long)
 }

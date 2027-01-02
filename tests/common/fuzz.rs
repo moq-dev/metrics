@@ -4,7 +4,32 @@
 //! its case, and `METRICS_FUZZ_SEED` runs only that one.
 #![allow(dead_code)]
 
-use crate::alloc::{Step, leaks_nothing};
+use crate::alloc::{self, Step, leaks_nothing};
+
+/// A decoder's heap allowance. Measure only the read, after mutation and before recording the answer.
+/// `per_byte` is what the densest valid items hold for each of their bytes, and `fixed` what the first ones do. A list
+/// that grows holds three slots for each item, as the old half lives until the new one has its items. One that has
+/// grown holds two, and the least is four. The slots are those of 64-bit targets. Each suite reads its densest inputs,
+/// at lengths that leave the most slots spare.
+///
+/// Text that many items share is no part of this, since a few bytes can name it again. The codecs' own budgets bound that.
+#[derive(Clone, Copy)]
+pub struct HeapLimit {
+    pub per_byte: usize,
+    pub fixed: usize,
+}
+
+impl HeapLimit {
+    #[track_caller]
+    pub fn check<T>(self, input_len: usize, read: impl FnOnce() -> T) -> T {
+        let limit = input_len
+            .checked_mul(self.per_byte)
+            .unwrap()
+            .checked_add(self.fixed)
+            .unwrap();
+        alloc::bounded(input_len, limit, read)
+    }
+}
 
 fn setting(name: &str) -> Option<u64> {
     let value = std::env::var(name).ok()?;

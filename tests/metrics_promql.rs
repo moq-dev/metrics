@@ -12,6 +12,17 @@ use metrics_ring::{
 
 // `DataQuality::TYPE_MISMATCH_SKIPPED` in `metrics_core`.
 const TYPE_MISMATCH_SKIPPED: u8 = 16;
+// A sign is the densest: one byte for a token of 16, an operator of 64 and then a node of 72 while the nodes grow.
+// The first operand makes four slots of each and of a shape of 16.
+const PARSE_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
+    per_byte: 2 * (16 + 64) + 3 * 72,
+    fixed: 4 * (16 + 64 + 72 + 16),
+};
+// An open group is the densest: a character of 4, a frame of 40 and two states of 40 while those grow.
+const REGEX_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
+    per_byte: 2 * (4 + 40) + 3 * 2 * 40,
+    fixed: 4 * (4 + 40 + 40),
+};
 
 #[test]
 fn arithmetic_and_interpreter() {
@@ -1074,7 +1085,7 @@ fn mutated_queries_stay_bounded() {
     fuzz::cases("promql queries", 3000, |rng| {
         let golden = *rng.pick(QUERIES);
         let text = fuzz::mutate_text(rng, golden);
-        let Ok(expression) = parse(&text) else {
+        let Ok(expression) = PARSE_HEAP.check(text.len(), || parse(&text)) else {
             return;
         };
         assert!(expression.node_count() <= 64 && expression.depth() <= 32);
@@ -1189,12 +1200,42 @@ impl Pattern {
 }
 
 #[test]
+fn the_densest_queries_and_patterns_fit_the_heap_limits() {
+    for count in [
+        1, 2, 3, 4, 5, 8, 9, 15, 16, 17, 31, 32, 33, 64, 65, 129, 250,
+    ] {
+        // Whether it parses or not, as unclosed groups and too many of anything hold memory until they are refused.
+        let query = |text: String, most: usize| {
+            let read = PARSE_HEAP.check(text.len(), || parse(&text));
+            assert!(read.is_ok() || count > most, "{text}");
+        };
+        let list = |item: &str, separator: &str| vec![item; count].join(separator);
+        let keys: Vec<_> = (0..count).map(|at| format!("a{at:x}")).collect();
+        query(format!("{}a", "-".repeat(count)), 31);
+        query("(".repeat(count), 0);
+        query(list("a", "+"), 32);
+        query(list("a", "^"), 32);
+        query(list("a", "^on(a)"), 32);
+        query(format!("sum(a)by({})", keys.join(",")), 16);
+        query(format!("a{{{}}}", list("a=\"\"", ",")), 32);
+        query(format!("a{{{}}}", list("a=~\"a?\"", ",")), 32);
+        query(format!("a{{a=~\"{}\"}}", "a?".repeat(count)), 129);
+        for atom in ["a", "a?", "()", "(", "|", "(|", "[a]", "[a]?"] {
+            let text = atom.repeat(count);
+            let _ = REGEX_HEAP.check(text.len(), || compile(&text));
+        }
+    }
+}
+
+#[test]
 fn regexes_match_like_an_independent_matcher() {
     let mut matched = [0u64; 2];
     fuzz::cases("promql regexes", 3000, |rng| {
         let pattern = Pattern::random(rng, 3);
-        let machine =
-            compile(&pattern.text()).unwrap_or_else(|e| panic!("{}: {e:?}", pattern.text()));
+        let source = pattern.text();
+        let machine = REGEX_HEAP
+            .check(source.len(), || compile(&source))
+            .unwrap_or_else(|e| panic!("{source}: {e:?}"));
         for _ in 0..8 {
             let letters = (0..rng.below(7)).map(|_| *rng.pick(&['a', 'b', 'c', '\u{e9}']));
             let text: Vec<char> = letters.collect();
@@ -1810,7 +1851,8 @@ fn lowered_plans_refuse_nothing_that_matches() {
             pattern += *rng.pick(&["", ".", ".*", "|", ".+", "?"]);
         }
         let op = *rng.pick(&["=~", "!~", "=", "!="]);
-        let Ok(query) = parse(&format!("up{{pod{op}\"{pattern}\"}}")) else {
+        let text = format!("up{{pod{op}\"{pattern}\"}}");
+        let Ok(query) = PARSE_HEAP.check(text.len(), || parse(&text)) else {
             return;
         };
         let plan = access.lower(&query, 0).unwrap();

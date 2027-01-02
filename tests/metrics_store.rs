@@ -1268,7 +1268,7 @@ fn a_busy_series_is_flushed_before_it_is_full() {
 #[test]
 fn damage_is_refused_and_never_cut_off() {
     let world = World::default();
-    let mut driver = world.open(small(LOGGED), NOW).unwrap();
+    let (mut driver, startup) = alloc::peak(|| world.open(small(LOGGED), NOW).unwrap());
     commit(
         &mut driver,
         NOW,
@@ -1289,6 +1289,16 @@ fn damage_is_refused_and_never_cut_off() {
     let mut names: Vec<_> = whole.keys().cloned().collect();
     names.retain(|name| !name.ends_with(".tmp"));
     assert_eq!(names.len(), 3, "{names:?}");
+    // Opening an empty store accounts for the ring. Replaying these files cost
+    // at most another 5,570 bytes for 822 bytes of log, checkpoint and flush.
+    let heap = fuzz::HeapLimit {
+        per_byte: 16,
+        fixed: startup as usize,
+    };
+    let recover = move |world: &World| {
+        let bytes = world.state().files.values().map(Vec::len).sum();
+        heap.check(bytes, || world.open(small(LOGGED), NOW))
+    };
     std::thread::scope(|scope| {
         for bit in 0..8 {
             let (names, whole) = (&names, &whole);
@@ -1301,10 +1311,7 @@ fn damage_is_refused_and_never_cut_off() {
                     let mut files = whole.clone();
                     files.get_mut(name).unwrap()[at] ^= 1 << bit;
                     world.state().files = files.clone();
-                    assert!(
-                        world.open(small(LOGGED), NOW).is_err(),
-                        "{name}: bit {bit} of {at}"
-                    );
+                    assert!(recover(&world).is_err(), "{name}: bit {bit} of {at}");
                     assert_eq!(world.state().files, files);
                 }
             });
@@ -1321,7 +1328,7 @@ fn damage_is_refused_and_never_cut_off() {
         let mut files = whole.clone();
         files.get_mut(log).unwrap().truncate(len);
         world.state().files = files;
-        let driver = world.open(small(LOGGED), NOW).unwrap();
+        let driver = recover(&world).unwrap();
         assert_eq!(
             (driver.engine().logged(), world.state().files[log].len()),
             (3, last)
@@ -2044,9 +2051,61 @@ fn bounded_run_watermarks_evict_to_stale_and_checkpoint_crc_fails_closed() {
     let last = corrupt.len() - 1;
     corrupt[last] ^= 1;
     assert!(matches!(
-        DedupCheckpoint::decode(&corrupt, 2, 2),
+        alloc::bounded(corrupt.len(), 0, || DedupCheckpoint::decode(&corrupt, 2, 2)),
         Err(StoreError::Corrupt)
     ));
+}
+
+#[test]
+fn hostile_checkpoints_are_bounded() {
+    // Each entry sits in a list by key and one by age, whose slots take 112 bytes, or 224 with an emitter.
+    // A request of 24 bytes costs the most: while its second list doubles, five slots are held for each.
+    // Each of the six lists starts with four slots.
+    const CHECKPOINT_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
+        per_byte: (5 * 112usize).div_ceil(24),
+        fixed: 4 * (2 * (224 + 112) + 2 * 112),
+    };
+    let config = StoreConfig::new(LOGGED);
+    let limits = (config.max_emitters as usize, config.max_requests as usize);
+    let mut checkpoint = DedupCheckpoint::new(limits.0, limits.1, 0).unwrap();
+    checkpoint.commit(1, 1, 200, 10).unwrap();
+    checkpoint.remember_request(77, 100).unwrap();
+    let encoded = checkpoint.encode().unwrap();
+    let record = record_at(&encoded, 0).unwrap().unwrap();
+    let payload = &encoded[record.start..record.end];
+    let read = |data: &[u8]| {
+        // Repair the framing so damaged counts and truncated lists reach the reader.
+        let len = data.len() as u32;
+        let mut bytes = len.to_le_bytes().to_vec();
+        bytes.extend((!len).to_le_bytes());
+        bytes.extend_from_slice(data);
+        bytes.extend(metrics_block::crc32c(data).to_le_bytes());
+        let result = CHECKPOINT_HEAP.check(bytes.len(), || {
+            DedupCheckpoint::decode(&bytes, limits.0, limits.1)
+        });
+        match &result {
+            Ok(checkpoint) => assert_eq!(checkpoint.encode().unwrap(), bytes),
+            Err(error) => assert_ne!(*error, StoreError::Allocation),
+        }
+        result.is_ok()
+    };
+    assert!(read(payload));
+    // One entry past a doubling leaves the most slots spare.
+    for (emitters, requests) in [(0, 1025), (513, 0), (513, 1025)] {
+        let mut dense = DedupCheckpoint::new(limits.0, limits.1, 0).unwrap();
+        for at in 1..=emitters {
+            dense.commit(at, 1, 200, 10).unwrap();
+        }
+        for at in 1..=requests {
+            dense.remember_request(at, 100).unwrap();
+        }
+        let bytes = dense.encode().unwrap();
+        let record = record_at(&bytes, 0).unwrap().unwrap();
+        assert!(read(&bytes[record.start..record.end]));
+    }
+    fuzz::cases("checkpoint", 3000, |rng| {
+        read(&fuzz::mutate(rng, payload));
+    });
 }
 
 #[test]

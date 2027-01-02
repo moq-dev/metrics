@@ -1027,9 +1027,15 @@ fn only_the_one_encoding_of_a_query_is_a_track() {
     assert_eq!(name_plan(&parse(spaced).unwrap()).unwrap(), track);
     let canonical = resolved(query, "cdn/p1").canonical().to_vec();
     let mut taken = 0;
+    // A track holds a plan, whose densest ones are in `QUERY_HEAP` of tests/metrics_query.rs. Base64 makes each longer.
+    const TRACK_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
+        per_byte: 64,
+        fixed: 480,
+    };
     fuzz::cases("tracks", 3000, |rng| {
         let path = fuzz::mutate_text(rng, &track);
-        if let Ok(found) = router.resolve_for(&path, Grant::parse("cdn/p1").unwrap()) {
+        let grant = Grant::parse("cdn/p1").unwrap();
+        if let Ok(found) = TRACK_HEAP.check(path.len(), || router.resolve_for(&path, grant)) {
             taken += 1;
             // Each name says something else.
             assert_eq!(found.canonical() == canonical, path == track);
@@ -1664,17 +1670,17 @@ fn a_window_starts_before_its_range() {
 #[test]
 fn hostile_headers_are_read_or_refused() {
     let group = recorded().swap_remove(0).1;
+    // The header borrows its input. Frame::decode makes one exact copy of the flat layout.
+    let header = |bytes: &[u8]| alloc::bounded(bytes.len(), 0, || read_header(bytes));
+    let decode = |bytes: &[u8]| alloc::bounded(bytes.len(), bytes.len(), || Frame::decode(bytes));
     for end in 0..group.len() {
-        assert_eq!(read_header(&group[..end]).is_some(), end >= 60, "{end}");
+        assert_eq!(header(&group[..end]).is_some(), end >= 60, "{end}");
+        assert!(decode(&group[..end]).is_err(), "{end}");
     }
     fuzz::cases("headers", 4000, |rng| {
         let hostile = mutate(rng, &group);
-        let header = read_header(&hostile);
-        // Reading takes no memory, whatever the bytes say.
-        let before = alloc::allocations();
-        let _ = read_header(&hostile);
-        assert_eq!(alloc::allocations(), before);
-        if let Ok(frame) = Frame::decode(&hostile) {
+        let header = header(&hostile);
+        if let Ok(frame) = decode(&hostile) {
             let (meta, header) = (frame.meta(), header.expect("a frame has a header"));
             assert_eq!(
                 (meta.timestamp_ms, meta.sequence, meta.is_keyframe),

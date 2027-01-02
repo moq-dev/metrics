@@ -17,6 +17,7 @@ thread_local! {
     static ALLOCATIONS: Cell<u64> = const { Cell::new(0) };
     static LIVE: Cell<i64> = const { Cell::new(0) };
     static PEAK: Cell<i64> = const { Cell::new(0) };
+    static MAX_ALLOC: Cell<usize> = const { Cell::new(0) };
     /// How many more allocations succeed before one is refused.
     static LEFT: Cell<u64> = const { Cell::new(DISARMED) };
     static REFUSAL: Cell<Refusal> = const { Cell::new(Refusal::Once) };
@@ -53,13 +54,18 @@ fn is_refused() -> bool {
 // `realloc` and `alloc_zeroed` keep their default bodies, which call `alloc`. So growing in place counts too.
 unsafe impl GlobalAlloc for Adversary {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        MAX_ALLOC.set(MAX_ALLOC.get().max(layout.size()));
         if is_refused() {
             return std::ptr::null_mut();
+        }
+        let ptr = unsafe { System.alloc(layout) };
+        if ptr.is_null() {
+            return ptr;
         }
         ALLOCATIONS.set(ALLOCATIONS.get() + 1);
         LIVE.set(LIVE.get() + layout.size() as i64);
         PEAK.set(PEAK.get().max(LIVE.get()));
-        unsafe { System.alloc(layout) }
+        ptr
     }
 
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
@@ -81,12 +87,78 @@ pub fn live() -> i64 {
     LIVE.get()
 }
 
+/// Give each measurement its own starting point. An outer call still sees the inner peaks, even on unwind.
+fn measure<T>(call: impl FnOnce() -> T) -> (T, i64, usize) {
+    struct Outer(i64, usize);
+    impl Drop for Outer {
+        fn drop(&mut self) {
+            PEAK.set(self.0.max(PEAK.get()));
+            MAX_ALLOC.set(self.1.max(MAX_ALLOC.get()));
+        }
+    }
+    let before = live();
+    let _outer = Outer(PEAK.replace(before), MAX_ALLOC.replace(0));
+    let result = call();
+    (result, PEAK.get() - before, MAX_ALLOC.get())
+}
+
 /// Gives the most bytes that `call` held at once, on top of what this thread held before.
 pub fn peak<T>(call: impl FnOnce() -> T) -> (T, i64) {
-    let before = live();
-    PEAK.set(before);
-    let result = call();
-    (result, PEAK.get() - before)
+    let (result, held, _) = measure(call);
+    (result, held)
+}
+
+/// Check both live memory and individual requests, including those freed on error or refused outright.
+#[track_caller]
+pub fn bounded<T>(input_len: usize, limit: usize, call: impl FnOnce() -> T) -> T {
+    let (result, held, largest) = measure(call);
+    assert!(
+        held as usize <= limit && largest <= limit,
+        "input {input_len} bytes: peak live {held}, largest request {largest}, limit {limit}"
+    );
+    result
+}
+
+#[test]
+#[should_panic(expected = "input 2 bytes: peak live 4096, largest request 4096, limit 2")]
+fn a_reservation_freed_on_truncation_still_counts() {
+    let input = 4096u16.to_le_bytes();
+    bounded(input.len(), input.len(), || {
+        let len = u16::from_le_bytes(input) as usize;
+        let mut data = Vec::<u8>::new();
+        data.try_reserve_exact(len).unwrap();
+        let payload = input[2..].get(..len).ok_or(())?;
+        data.extend_from_slice(payload);
+        Ok::<_, ()>(data)
+    })
+    .unwrap_err();
+}
+
+#[test]
+#[should_panic(expected = "peak live 384, largest request 256, limit 256")]
+fn overlapping_allocations_count_together() {
+    bounded(256, 256, || (vec![0u8; 128], vec![0u8; 256]));
+}
+
+#[test]
+#[should_panic(expected = "peak live 0, largest request 4096")]
+fn even_a_refused_request_counts() {
+    let _ = bounded(1, 1, || {
+        refuse(0, Refusal::Once, || {
+            Vec::<u8>::new().try_reserve_exact(4096)
+        })
+    });
+}
+
+#[test]
+fn nested_measurements_keep_the_outer_peak_and_start_fresh() {
+    let (_, held, largest) = measure(|| {
+        let first = vec![0u8; 128];
+        assert_eq!(peak(|| drop(vec![0u8; 256])).1, 256);
+        bounded(0, 0, || ());
+        drop(first);
+    });
+    assert_eq!((held, largest), (384, 256));
 }
 
 /// Runs `call` while the allocation after the next `after` ones fails. Gives how many were refused too.

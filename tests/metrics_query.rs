@@ -11,6 +11,53 @@ use metrics_query::{
 };
 
 const GRANT_TEXT: &str = "cdn/p1";
+// The values of an `in` are the densest: two bytes for a string of 8 and a slot of 24, in the list that was read and in
+// the sorted one while it grows. The first items make four slots of a field (16), a predicate (56), a value and a group.
+const QUERY_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
+    per_byte: ((2 + 3) * 24 + 8) / 2,
+    fixed: 4 * (16 + 56 + 24 + 24),
+};
+
+#[test]
+fn the_densest_queries_fit_the_heap_limit() {
+    let names = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef";
+    let head = [&[3, 0, 6], &b"cdn/p1"[..], &[0, 1, b'a', 0, 0]].concat();
+    for count in [1, 2, 3, 4, 5, 8, 9, 15, 16, 17, 31, 32] {
+        let plan = |before: &[u8], item: &dyn Fn(u8, u8) -> Vec<u8>, after: &[u8], valid: bool| {
+            let items = (1..).zip(&names[..count]);
+            let items: Vec<u8> = items.flat_map(|(at, name)| item(at, *name)).collect();
+            let bytes = [&head, before, &[count as u8], &items, after].concat();
+            assert_eq!(plan_answer(&bytes).starts_with("03"), valid, "{bytes:?}");
+        };
+        // Groups, then no top, a window of 100 ms and no predicate.
+        let rest = [0, 100, 100, 0];
+        plan(&[], &|at, _| vec![1, at], &rest, count <= 16);
+        plan(&[], &|_, name| vec![0, 1, name], &rest, count <= 16);
+        let before = [0, 0, 100, 100];
+        plan(&before, &|_, name| vec![1, name, 0, 1, b'a'], &[], true);
+        let within = |_, name| vec![1, name, 4, 2, 1, b'a', 1, b'b'];
+        plan(&before, &within, &[], true);
+        let one = [&before[..], &[1, 1, b'a', 4]].concat();
+        plan(&one, &|_, name| vec![1, name], &[], count > 1);
+
+        let list = |item: &dyn Fn(char) -> String, separator: &str| {
+            let items: Vec<_> = names[..count].iter().map(|it| item(*it as char)).collect();
+            items.join(separator)
+        };
+        let text = |query: String, valid: bool| {
+            let answer = text_answer(query.as_bytes());
+            assert_eq!(answer.starts_with("03"), valid, "{query}: {answer}");
+        };
+        let base = "metrics('cdn/p1','a')";
+        text("a|".repeat(count) + "a", false);
+        let each = list(&|it| format!("where {it} in ('a','b')"), "|");
+        text(format!("{base}|{each}|sum"), true);
+        let values = list(&|it| format!("'{it}'"), ",");
+        text(format!("{base}|where a in ({values})|sum"), count > 1);
+        let groups = list(&|it| it.to_string(), ",");
+        text(format!("{base}|sum by ({groups})"), count <= 16);
+    }
+}
 
 fn grant() -> Grant {
     Grant::parse(GRANT_TEXT).expect("grant parses")
@@ -38,7 +85,9 @@ fn v3_vectors_round_trip_and_track_scope() {
         assert_eq!(authorized_name(&decoded).unwrap(), track);
         for end in 0..bytes.len() {
             assert!(
-                decode_plan_binding(&bytes[..end], &g).is_err(),
+                QUERY_HEAP
+                    .check(end, || decode_plan_binding(&bytes[..end], &g))
+                    .is_err(),
                 "{query} at {end}"
             );
         }
@@ -547,12 +596,16 @@ fn answer(result: Result<Vec<u8>, QueryError>) -> String {
 /// Only canonical bytes are a plan.
 fn plan_answer(bytes: &[u8]) -> String {
     let g = grant();
-    let got = decode_plan_binding(bytes, &g).and_then(|plan| {
-        let track = authorized_name(&plan).unwrap();
-        let again = decode_track_binding(&track, &g).unwrap();
-        assert_eq!(authorized_encode(&again).unwrap(), bytes);
-        authorized_encode(&plan)
-    });
+    let got = QUERY_HEAP
+        .check(bytes.len(), || decode_plan_binding(bytes, &g))
+        .and_then(|plan| {
+            let track = authorized_name(&plan).unwrap();
+            let again = QUERY_HEAP
+                .check(track.len(), || decode_track_binding(&track, &g))
+                .unwrap();
+            assert_eq!(authorized_encode(&again).unwrap(), bytes);
+            authorized_encode(&plan)
+        });
     if let Ok(encoded) = &got {
         assert_eq!(encoded, bytes);
     }
@@ -560,10 +613,12 @@ fn plan_answer(bytes: &[u8]) -> String {
 }
 
 fn track_answer(track: &str) -> String {
-    let got = decode_track_binding(track, &grant()).and_then(|plan| {
-        assert_eq!(authorized_name(&plan).unwrap(), track);
-        authorized_encode(&plan)
-    });
+    let got = QUERY_HEAP
+        .check(track.len(), || decode_track_binding(track, &grant()))
+        .and_then(|plan| {
+            assert_eq!(authorized_name(&plan).unwrap(), track);
+            authorized_encode(&plan)
+        });
     if let Ok(encoded) = &got {
         plan_answer(encoded);
     }
@@ -571,7 +626,9 @@ fn track_answer(track: &str) -> String {
 }
 
 fn text_answer(text: &[u8]) -> String {
-    let got = metrics_query::parse_bytes(text).and_then(|plan| encode_plan(&plan));
+    let got = QUERY_HEAP
+        .check(text.len(), || metrics_query::parse_bytes(text))
+        .and_then(|plan| encode_plan(&plan));
     if let Ok(encoded) = &got {
         let root = Grant::root();
         assert_eq!(

@@ -117,12 +117,19 @@ pub(crate) fn put_all<C: Column>(mut column: C, items: &[C::Item], out: &mut Vec
 /// Enough for an hour of samples, one a second.
 const MAX_RESERVED: usize = 4096;
 
+/// The densest slots are chunks: 280 bytes on 64-bit targets for at least eight bytes
+/// (kind, five list lengths, value tag and latest flag). Even an empty label set takes one byte.
+const SLOT_BYTES_PER_BYTE: usize = 280 / 8;
+
 pub(crate) fn get_all<C: Column>(mut column: C, count: u32, input: &mut Reader<'_>) -> Result<Vec<C::Item>, BlockError>
     ensures { Reads (specs.chain C-Column.format C-Column.after column count) result input.old input.new }
 {
-    // A lying count reserves no more than this. Past it, a list grows by what the input really has.
+    // If the count can't justify the reservation, grow only as we read actual items.
+    // This preserves the column's error for the first bad field.
+    let width = std::mem::size_of::<C::Item>().div_ceil(SLOT_BYTES_PER_BYTE).max(1);
+    let reserve = if count as usize <= input.len() / width { (count as usize).min(MAX_RESERVED) } else { 0 };
     let mut items = Vec::new();
-    items.try_reserve((count as usize).min(MAX_RESERVED)).map_err(|_| BlockError::Allocation)?;
+    items.try_reserve(reserve).map_err(|_| BlockError::Allocation)?;
     for _ in 0..count {
         items.try_push(column.get(input)?).map_err(|_| BlockError::Allocation)?;
     }

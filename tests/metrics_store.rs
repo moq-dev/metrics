@@ -1748,6 +1748,44 @@ fn a_store_without_a_log_needs_a_second_collector() {
     ));
 }
 
+// Size the window for compact live reports. The middle report covers
+// the same observations at a finer scale than the last one.
+fn growing_histogram() -> (StoreConfig, Vec<u8>, Vec<u8>, Vec<u8>) {
+    let mut config = small(LOGGED);
+    let start = NOW - SECOND - config.window_ms;
+    let report = |id, ts, count, scale| {
+        let mut histogram = wire::ExpHistogram::new(
+            wire::Scale::new(scale).unwrap(),
+            wire::BucketLimit::new(160).unwrap(),
+        );
+        for i in 0..count {
+            let value = 1.1 + (i as f64 / 160.0);
+            histogram
+                .observe(wire::Finite::new(value).unwrap(), 1)
+                .unwrap();
+        }
+        Frame::new(1, id).sample(
+            ts,
+            "a",
+            "h",
+            &[],
+            wire::SeriesKind::CumulativeHistogram,
+            Some(start),
+            wire::SampleValue::Histogram(histogram),
+        )
+    };
+    let first = report(1, start + 1, 10, 0).encode();
+    let history = report(2, start + 2, 110, 8)
+        .delta(start + 2, "b", "other", 7)
+        .encode();
+    let next = report(3, NOW, 113, 0).encode();
+    let mut sizing = World::default().open(config, NOW - SECOND).unwrap();
+    commit(&mut sizing, NOW - SECOND, &system(1), &first);
+    commit(&mut sizing, NOW, &system(1), &next);
+    config.max_ring_bytes = sizing.engine().ring_bytes();
+    (config, first, history, next)
+}
+
 fn histogram_batch(batch: u64, from_ms: u64, samples: u64) -> Vec<u8> {
     let real = |value: f64| wire::Finite::new(value).unwrap();
     let wide = || {

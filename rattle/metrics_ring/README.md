@@ -27,7 +27,7 @@ If a point or event needs a pinned entry’s space, `Backpressure(Unflushed)` re
 
 A limit on cardinality is no reason to send a batch again, so what is over it is dropped, counted and committed. So is a histogram that is larger than the whole budget. A Delta sample that only lacks bytes refuses its batch.
 
-`seed_cumulative_baseline` moves a counter or a histogram on to a snapshot that was counted elsewhere: its last one after a restart, or a later one that went straight to storage. An older sample that comes again is then late, and the next one adds only the difference. It rejects a start after the snapshot time with `InvalidKind` and does nothing for a stream that is already that far. `set_forgotten_ms` says that older streams may have been counted already, and so does a baseline that no limit has room for. No lifetime is then counted again.
+`seed_cumulative_baseline` moves a counter or a histogram on to a snapshot that was counted elsewhere: its last one after a restart, or a later one that went straight to storage. An older sample that comes again is then late, and the next one adds only the difference. It rejects a start after the snapshot time with `InvalidKind` and does nothing for a stream that is already that far. `set_forgotten_ms` says that older streams may have been counted already, and so does a baseline that no limit has room for. If a newer histogram cannot fit, the seed returns `Limit` and releases the old snapshot’s buckets. The resident series keeps the newer time, start and end state. Its next report of that lifetime counts as a baseline. A window abort undoes the release and the watermark change.
 
 Wire v4 groups by typed `SeriesKind`. A change in cumulative start time or a verified label override can leave several groups for one ring series. Ingestion merges their pending points by timestamp, preserving push order for equal timestamps and breaking ties by first group use. Other series keep their original positions for admission. The merge uses fixed scratch space bounded by the wire limit of 1,024 samples.
 
@@ -46,7 +46,9 @@ Untyped end markers join same-metadata groups in that timestamp merge. They clos
   | The first of a new cumulative stream with a known start | All of it (`Start`) |
   | The first without a start, or after the series was evicted | Nothing (`Baseline`) |
   | Later ones | The difference (`Increase`) |
-  | A later start, or a decrease without a known start | All of it (`Reset`) |
+  | A later start than the one reported with the last total, or a start after the last timestamp | All of it (`Reset`) |
+  | A newer start at or before the last timestamp, when the last start was missing, carried or restored and the total grew | The difference (`Increase`) |
+  | A decrease without a matching start | All of it (`Reset`) |
   | A decrease under the same start | Nothing (`Reset`) |
   | An older start than the one here | Refused as late |
 

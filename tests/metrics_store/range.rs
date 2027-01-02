@@ -1540,6 +1540,97 @@ const LAGGED: u8 = 8;
 const MISMATCHED: u8 = 16;
 
 #[test]
+fn an_uncertain_live_increase_warns_followers_and_range_readers() {
+    for follow in [false, true] {
+        let world = World::default();
+        let config = small(LOGGED);
+        let mut d = world.open(config, NOON).unwrap();
+        let first = Frame::new(1, 1)
+            .total(NOON, "a/x", "requests", 10, Some(NOON - 1))
+            .total(NOON + 20, "a/x", "requests", 1000, None);
+        commit(&mut d, NOON, &system(1), &first.encode());
+        let compact = CompactConfig::new();
+        let id = d
+            .subscribe(host_plan(0), TimeRange::live(NOON), compact, NOON)
+            .unwrap();
+        let initial = d.next_frame(id, NOON).unwrap().unwrap();
+        assert!(Answer::of(&initial).quality.is_empty());
+        let other = d
+            .subscribe(
+                increase("b", "requests", SECOND, SECOND),
+                TimeRange::live(NOON),
+                compact,
+                NOON,
+            )
+            .unwrap();
+        d.next_frame(other, NOON).unwrap().unwrap();
+        let later = Frame::new(1, 2)
+            .total(NOON + 30, "a/x", "requests", 1003, Some(NOON + 7))
+            .total(NOON + 30, "b", "requests", 8, Some(NOON));
+        commit(&mut d, NOON, &system(1), &later.encode());
+        let now = NOON + SECOND;
+        let frame = if follow {
+            let other = Answer::of(&d.next_frame(other, now).unwrap().unwrap());
+            assert_eq!(other.total(), 8);
+            assert!(other.quality.is_empty());
+            d.next_frame(id, now).unwrap().unwrap()
+        } else {
+            drop(d);
+            let mut d = world.open(config, now).unwrap();
+            d.query(
+                host_plan(0),
+                TimeRange::closed(NOON, now).unwrap(),
+                compact,
+                now,
+            )
+            .unwrap()
+        };
+        let answer = Answer::of(&frame);
+        assert_eq!(answer.total(), if follow { 3 } else { 1003 });
+        assert_eq!(answer.quality.get("a/x"), Some(&LAGGED), "follow={follow}");
+    }
+}
+
+#[test]
+fn a_late_end_alone_keeps_its_warning_through_compaction() {
+    let world = World::default();
+    let mut d = world.open(small(LOGGED), NOON).unwrap();
+    let first = Frame::new(1, 1)
+        .total(NOON, "a", "requests", 10, None)
+        .total(NOON + 20, "a", "requests", 1000, None);
+    commit(&mut d, NOON, &system(1), &first.encode());
+    d.flush(NOON).unwrap();
+    let end = Frame::new(1, 2).sample(
+        NOON + 5,
+        "a",
+        "requests",
+        &[],
+        crate::wire::SeriesKind::UntypedEndOfSeries,
+        None,
+        crate::wire::SampleValue::EndOfSeries,
+    );
+    commit(&mut d, NOON, &system(1), &end.encode());
+    let compact = CompactConfig::new();
+    let range = TimeRange::closed(NOON, NOON + MINUTE).unwrap();
+    for now in [NOON + SECOND, NOON + 2 * MINUTE] {
+        if now > NOON + MINUTE {
+            d.compact(Some("a"), compact, now).unwrap();
+        }
+        let frame = d
+            .query(
+                increase("a", "requests", MINUTE, MINUTE),
+                range,
+                compact,
+                now,
+            )
+            .unwrap();
+        let answer = Answer::of(&frame);
+        assert_eq!(answer.total(), 990);
+        assert_eq!(answer.quality.get("a"), Some(&LAGGED));
+    }
+}
+
+#[test]
 fn a_refusal_at_the_root_is_only_the_refused_tenants_loss() {
     let mut config = small(LOGGED);
     config.max_children_per_prefix = 1;

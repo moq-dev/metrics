@@ -40,8 +40,10 @@ pub(crate) struct Trace {
     pub(crate) failed: bool,
     pub(crate) held: u64,
     pub(crate) samples: Vec<Sample>,
+    pub(crate) uncertain: Vec<usize>,
     pub(crate) marks: Vec<(usize, Option<crate::loss::Origin>)>,
     pub(crate) has_stored_marks: bool,
+    pub(crate) handled_end: bool,
     first: u64,
     /// Only allocated if a cumulative increase made in this write leaves
     /// the ring. Index by cursor within the write, never by absolute cursor.
@@ -49,13 +51,14 @@ pub(crate) struct Trace {
 }
 
 impl Trace {
-    pub(crate) fn direct() -> Trace { Trace { active: false, failed: false, held: 0, samples: Vec::new(), marks: Vec::new(), has_stored_marks: false, first: 0, displaced: Vec::new() } }
+    pub(crate) fn direct() -> Trace { Trace { active: false, failed: false, held: 0, samples: Vec::new(), uncertain: Vec::new(), marks: Vec::new(), has_stored_marks: false, handled_end: false, first: 0, displaced: Vec::new() } }
     pub(crate) fn begin(&mut self, first: u64) {
         self.active = true;
         self.failed = false;
         self.held = 0;
         self.first = first;
         self.samples.truncate(0);
+        self.uncertain.truncate(0);
         self.marks.truncate(0);
         self.has_stored_marks = false;
         self.displaced.truncate(0);
@@ -64,6 +67,7 @@ impl Trace {
     pub(crate) fn sample(&mut self, ring: &HotRing, group: usize, point: usize, log: &Journal, start: usize, before: CommitSummary, after: &CommitSummary) {
         if !self.active || self.failed { return; }
         let Some(outcome) = resolve(ring, log, start, before, after, self) else { self.failed = true; return; };
+        if matches!(&outcome, Outcome::Ended(_)) { self.handled_end = true; }
         if before.folded != after.folded || before.dropped_cardinality != after.dropped_cardinality || before.dropped_bytes != after.dropped_bytes {
             if self.marks.try_push((self.samples.len(), None)).is_err() { self.failed = true; return; }
         }
@@ -160,6 +164,8 @@ fn resolve(ring: &HotRing, log: &Journal, start: usize, before: CommitSummary, a
         ));
     }
     let mut ended = 0u8;
+    let mut prior = None;
+    let mut missing_buckets = false;
     for at in start..log.len() {
         match log.get(at)? {
             // Preserve the store's byte budget for outstanding Delta buckets.
@@ -173,12 +179,26 @@ fn resolve(ring: &HotRing, log: &Journal, start: usize, before: CommitSummary, a
                 if index >= trace.displaced.len() { trace.displaced.try_resize(index.checked_add(1)?, 0usize).ok()?; }
                 *trace.displaced.get_mut(index)? = at;
             }
+            Op::State(_, state) => prior = Some(state),
+            Op::Snapshot(_, None) => missing_buckets = true,
             Op::Joined(_, _, _, _, _) => return Some(Outcome::Stored(at)),
             Op::Pushed(id, delta) => {
                 if let IngestDelta::Point { kind: PointKind::EndOfSeries, .. } = delta {
                     let series = ring.tables.series_of(*id)?;
                     ended |= 1u8.checked_shl(series.kind as u32).unwrap_or(0);
                 } else {
+                    if let IngestDelta::Point { kind: PointKind::Increase, start_ms, .. } = delta {
+                        let state = prior?;
+                        if crate::series::overlapping_start(state.start_ms, state.start_confirmed, state.last_ms?, *start_ms) {
+                            trace.uncertain.try_push(trace.samples.len()).ok()?;
+                        }
+                    } else if let IngestDelta::Point { kind: PointKind::Baseline, start_ms, .. } = delta {
+                        // A seed without room for its buckets keeps only the
+                        // time. After eviction only the watermark may remain.
+                        if missing_buckets && (prior?.last_ms.is_some() || start_ms.is_some()) {
+                            trace.uncertain.try_push(trace.samples.len()).ok()?;
+                        }
+                    }
                     return Some(Outcome::Stored(at));
                 }
             }

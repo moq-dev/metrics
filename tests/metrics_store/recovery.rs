@@ -2,6 +2,411 @@
 //! Compare the contents of the published blocks with the input, independently of the ring.
 use super::*;
 
+fn recover(
+    world: &World,
+    mut d: StoreDriver,
+    config: StoreConfig,
+    checkpoint: Option<bool>,
+) -> StoreDriver {
+    let Some(flush) = checkpoint else { return d };
+    if flush {
+        d.flush(NOW).unwrap();
+    }
+    drop(d);
+    world.open(config, NOW).unwrap()
+}
+
+fn late(stored: &Stored, scope: &str) -> bool {
+    stored
+        .quality
+        .iter()
+        .any(|(_, name, q)| name == scope && q & 8 != 0)
+}
+
+#[test]
+fn a_wide_import_cannot_leave_a_stale_histogram_in_the_ring() {
+    let (config, first, history, next) = growing_histogram();
+    for evict in [true, false] {
+        let mut config = config;
+        if evict {
+            // Enough for the opening span, too little for the wide snapshot.
+            config.max_coverage_bytes = 1024;
+        }
+        for checkpoint in [None, Some(false), Some(true)] {
+            let world = World::default();
+            let mut d = world.open(config, NOW - SECOND).unwrap();
+            commit(&mut d, NOW - SECOND, &system(1), &first);
+            assert_eq!(d.engine().stream_count(), 1);
+            commit(&mut d, NOW, &system(1), &history);
+            assert_eq!(d.engine().stream_count(), usize::from(!evict));
+            let mut d = recover(&world, d, config, checkpoint);
+            if checkpoint.is_some() {
+                let stored = world.stored();
+                assert_eq!(stored.total("h"), 110);
+                assert!(late(&stored, "a"));
+            }
+            commit(&mut d, NOW, &system(1), &next);
+            d.flush(NOW).unwrap();
+            let stored = world.stored();
+            assert_eq!(stored.total("other"), 7);
+            let mut counts: Vec<_> = stored
+                .of("h")
+                .flat_map(|c| c.counts.iter().copied())
+                .collect();
+            counts.sort_unstable();
+            assert_eq!(counts, [0, 10, 100], "{evict} {checkpoint:?}");
+            assert!(late(&stored, "a"));
+            assert!(!late(&stored, "b"));
+            // Both the import and the live baseline carry their own warning.
+            assert_eq!(stored.all_imports().len(), 2);
+        }
+    }
+}
+
+#[test]
+fn an_inferred_start_cannot_prove_an_overlapping_restart() {
+    let at = LONG_AGO;
+    let config = small(LOGGED);
+    for checkpoint in [None, Some(false), Some(true)] {
+        for next in [NOW, at + 50] {
+            let world = World::default();
+            let mut d = world.open(config, NOW).unwrap();
+            let first = Frame::new(1, 1).total(at + 20, "a", "r", 10, None).total(
+                at + 40,
+                "a",
+                "r",
+                1_000_000,
+                None,
+            );
+            let earlier = Frame::new(1, 2).total(at + 10, "a", "r", 7, Some(at));
+            for frame in [first, earlier] {
+                commit(&mut d, NOW, &system(1), &frame.encode());
+            }
+            let mut d = recover(&world, d, config, checkpoint);
+            let later = Frame::new(1, 3).total(next, "a", "r", 1_000_003, Some(at + 27));
+            commit(&mut d, NOW, &system(1), &later.encode());
+            // Replay the resolved increase and its quality mark as well.
+            let mut d = recover(&world, d, config, checkpoint);
+            d.flush(NOW).unwrap();
+            let stored = world.stored();
+            // 999,990 already counted, 7 + 3 from the backfill, then only 3.
+            assert_eq!(stored.total("r"), 1_000_003, "{checkpoint:?} {next}");
+            assert!(late(&stored, "a"), "{checkpoint:?} {next}");
+            assert_eq!(stored.of("r").map(|c| c.resets).sum::<u64>(), 0);
+            // The warning has the batch as its source even for live input.
+            assert_eq!(stored.all_imports().len(), 3);
+        }
+    }
+}
+
+fn full_coverage(world: &World, config: StoreConfig) -> StoreDriver {
+    let at = NOW - SECOND - config.window_ms;
+    let mut d = world.open(config, NOW - SECOND).unwrap();
+    // On the fourth insertion the two oldest leave coverage but remain
+    // in the ring. The three remaining slots end at 40, 60 and 70.
+    for (id, name, tick) in [
+        (1, "b", 1),
+        (2, "x", 2),
+        (3, "c", 60),
+        (4, "d", 70),
+        (5, "r", 40),
+    ] {
+        let frame = Frame::new(1, id).total(at + tick, "a", name, 12, Some(at + tick - 1));
+        commit(&mut d, NOW - SECOND, &system(1), &frame.encode());
+    }
+    assert_eq!(d.engine().stream_count(), 3);
+    d
+}
+
+#[test]
+fn closing_one_stream_cannot_displace_another_end_in_the_same_frame() {
+    let mut config = small(LOGGED);
+    config.max_coverage_bytes = 3 * 512;
+    let at = NOW - SECOND - config.window_ms;
+    for order in [[("b", 51), ("r", 55)], [("r", 55), ("b", 51)]] {
+        for checkpoint in [None, Some(false), Some(true)] {
+            let world = World::default();
+            let mut d = full_coverage(&world, config);
+            let mut frame = Frame::new(1, 6);
+            for (name, tick) in order {
+                frame = frame.sample(
+                    at + tick,
+                    "a",
+                    name,
+                    &[],
+                    wire::SeriesKind::CumulativeCounterInt,
+                    None,
+                    wire::SampleValue::EndOfSeries,
+                );
+            }
+            commit(&mut d, NOW, &system(1), &frame.encode());
+            let mut d = recover(&world, d, config, checkpoint);
+            let inside = Frame::new(1, 7).total(at + 53, "a", "r", 20, Some(at + 45));
+            commit(&mut d, NOW, &system(1), &inside.encode());
+            let later = Frame::new(1, 8).total(NOW, "a", "r", 18, None);
+            commit(&mut d, NOW, &system(1), &later.encode());
+            d.flush(NOW).unwrap();
+            let stored = world.stored();
+            assert_eq!(stored.total("r"), 12, "{order:?} {checkpoint:?}");
+            assert!(late(&stored, "a"));
+            assert_eq!(
+                stored
+                    .of("r")
+                    .flat_map(|c| c.ends.iter().copied())
+                    .collect::<Vec<_>>(),
+                [at + 55]
+            );
+        }
+    }
+}
+
+#[test]
+fn restoring_a_second_stream_cannot_evict_the_baseline_being_imported() {
+    let mut config = small(LOGGED);
+    config.max_coverage_bytes = 3 * 512;
+    let at = NOW - SECOND - config.window_ms;
+    for kind in [
+        wire::SeriesKind::UntypedEndOfSeries,
+        wire::SeriesKind::CumulativeCounterInt,
+    ] {
+        for checkpoint in [None, Some(false), Some(true)] {
+            let world = World::default();
+            let mut d = full_coverage(&world, config);
+            // Both points are now history. Restoring b too early would displace r.
+            let frame = Frame::new(1, 6)
+                .total(at + 50, "a", "r", 15, Some(at + 39))
+                .sample(
+                    at + 51,
+                    "a",
+                    "b",
+                    &[],
+                    kind,
+                    None,
+                    wire::SampleValue::EndOfSeries,
+                );
+            commit(&mut d, NOW, &system(1), &frame.encode());
+            let mut d = recover(&world, d, config, checkpoint);
+            // The imported total also has to reach the next live write.
+            let after = Frame::new(1, 7).total(NOW + 1, "a", "r", 18, Some(at + 39));
+            commit(&mut d, NOW, &system(1), &after.encode());
+            // A restart cannot make a snapshot before b's end count again.
+            let inside = Frame::new(1, 8).total(at + 45, "a", "b", 20, Some(at + 30));
+            commit(&mut d, NOW, &system(1), &inside.encode());
+            d.flush(NOW).unwrap();
+            let stored = world.stored();
+            let mut counts: Vec<_> = stored
+                .of("r")
+                .flat_map(|c| c.counts.iter().copied())
+                .collect();
+            counts.sort_unstable();
+            assert_eq!(counts, [3, 3, 12], "{checkpoint:?}");
+            assert_eq!(stored.total("r"), 18, "{checkpoint:?}");
+            assert_eq!(stored.total("b"), 12, "{checkpoint:?}");
+            assert!(late(&stored, "a"));
+            assert_eq!(
+                stored
+                    .of("b")
+                    .flat_map(|c| c.ends.clone())
+                    .collect::<Vec<_>>(),
+                [at + 51]
+            );
+        }
+    }
+}
+
+#[test]
+fn a_late_live_end_breaks_continuity_before_a_backfill() {
+    let config = small(LOGGED);
+    for kind in [
+        wire::SeriesKind::CumulativeCounterInt,
+        wire::SeriesKind::UntypedEndOfSeries,
+    ] {
+        for checkpoint in [None, Some(false), Some(true)] {
+            let world = World::default();
+            let mut d = world.open(config, NOW).unwrap();
+            let first = Frame::new(1, 1).total(NOW, "a", "r", 10, None).total(
+                NOW + 20,
+                "a",
+                "r",
+                1000,
+                None,
+            );
+            for frame in [first, end(2, NOW + 5, "r", kind)] {
+                commit(&mut d, NOW, &system(1), &frame.encode());
+            }
+            let mut d = recover(&world, d, config, checkpoint);
+            let earlier = Frame::new(1, 3).total(LONG_AGO, "a", "r", 7, Some(LONG_AGO));
+            let later = Frame::new(1, 4).total(NOW + 30, "a", "r", 1003, Some(NOW + 7));
+            for frame in [earlier, later] {
+                commit(&mut d, NOW, &system(1), &frame.encode());
+            }
+            d.flush(NOW).unwrap();
+            let stored = world.stored();
+            assert_eq!(stored.total("r"), 990 + 10 + 3, "{checkpoint:?}");
+            assert!(late(&stored, "a"), "{checkpoint:?}");
+        }
+    }
+}
+
+#[test]
+fn a_late_end_only_breaks_spans_it_intersects() {
+    let config = small(LOGGED);
+    for checkpoint in [None, Some(false), Some(true)] {
+        let world = World::default();
+        let mut d = world.open(config, NOW).unwrap();
+        let first = Frame::new(1, 1)
+            .total(NOW, "a", "earlier", 10, None)
+            .total(NOW + 20, "a", "earlier", 1000, None)
+            .total(NOW, "b", "inside", 10, None)
+            .total(NOW + 20, "b", "inside", 1000, None);
+        let kind = wire::SeriesKind::UntypedEndOfSeries;
+        let markers = end(2, NOW - 1, "earlier", kind).sample(
+            NOW + 5,
+            "b",
+            "inside",
+            &[],
+            kind,
+            None,
+            wire::SampleValue::EndOfSeries,
+        );
+        for frame in [first, markers] {
+            commit(&mut d, NOW, &system(1), &frame.encode());
+        }
+        let mut d = recover(&world, d, config, checkpoint);
+        let mut earlier = Frame::new(1, 3);
+        let mut later = Frame::new(1, 4);
+        for (scope, name) in [("a", "earlier"), ("b", "inside")] {
+            earlier = earlier.total(LONG_AGO, scope, name, 7, Some(LONG_AGO));
+            later = later.total(NOW + 30, scope, name, 4, Some(LONG_AGO));
+        }
+        for frame in [earlier, later] {
+            commit(&mut d, NOW, &system(1), &frame.encode());
+        }
+        d.flush(NOW).unwrap();
+        let stored = world.stored();
+        // Only the uninterrupted span can recognize the earlier lifetime.
+        assert_eq!(stored.total("earlier"), 1000);
+        assert_eq!(stored.total("inside"), 1004);
+        assert!(!late(&stored, "a"));
+        assert!(late(&stored, "b"));
+    }
+}
+
+#[test]
+fn an_ended_sibling_cannot_hide_a_late_untyped_end() {
+    let world = World::default();
+    let mut d = world.open(small(LOGGED), NOW).unwrap();
+    let first = Frame::new(1, 1)
+        .total(NOW, "a", "r", 10, None)
+        .total(NOW + 20, "a", "r", 1000, None)
+        .gauge(NOW, "a", "r", 5);
+    for frame in [
+        first,
+        end(2, NOW + 1, "r", wire::SeriesKind::GaugeInt),
+        end(3, NOW + 5, "r", wire::SeriesKind::UntypedEndOfSeries),
+        Frame::new(1, 4).total(LONG_AGO, "a", "r", 7, Some(LONG_AGO)),
+        Frame::new(1, 5).total(NOW + 30, "a", "r", 4, Some(LONG_AGO)),
+    ] {
+        commit(&mut d, NOW, &system(1), &frame.encode());
+    }
+    d.flush(NOW).unwrap();
+    let stored = world.stored();
+    assert_eq!(stored.total("r"), 1004);
+    assert!(late(&stored, "a"));
+}
+
+#[test]
+fn mixed_start_streams_match_a_plain_sum_through_recovery() {
+    fuzz::cases("mixed counter lifetimes", 24, |rng| {
+        let mut config = small(LOGGED);
+        config.max_coverage_bytes = 3 * 512;
+        let world = World::default();
+        let mut d = world.open(config, NOW).unwrap();
+        let at = NOW - config.window_ms;
+        let mut first = Frame::new(1, 1).total(at, "a", "idle", 1, Some(at)).total(
+            at + 1,
+            "a",
+            "old",
+            2,
+            Some(at),
+        );
+        let mut backfill = Frame::new(1, 3);
+        let mut next = Frame::new(1, 4);
+        let mut live = Frame::new(1, 5);
+        let mut expected = BTreeMap::new();
+        let mut names = ["alpha", "beta", "gamma"];
+        rng.shuffle(&mut names);
+        for (i, name) in names.into_iter().enumerate() {
+            let start = at + 5 + rng.below(4);
+            let before = 8 + rng.below(30);
+            let middle = before + 1 + rng.below(1000);
+            let known = (i == 0).then_some(start);
+            first = first.total(at + 20, "a", name, before, known).total(
+                at + 40,
+                "a",
+                name,
+                middle,
+                known,
+            );
+            // Both the known and backfilled series have now counted through
+            // middle. A hidden restart could have contributed part of that
+            // total, so the reference counts only subsequent growth.
+            backfill = backfill.total(at + 10, "a", name, rng.below(before), Some(start));
+            let mut sum = middle;
+            let mut total = middle;
+            let mut since = if i == 0 {
+                start
+            } else {
+                at + 21 + rng.below(18)
+            };
+            for step in 0..6 {
+                let tick = at + 50 + step * 10;
+                let added = rng.below(50);
+                let restart = step > 0 && rng.one_in(3);
+                if restart {
+                    since = tick - 1;
+                    total = 0;
+                }
+                total += added;
+                sum += added;
+                let reported = (step == 0 || restart || rng.one_in(2)).then_some(since);
+                if tick < at + 80 {
+                    next = next.total(tick, "a", name, total, reported);
+                } else {
+                    live = live.total(tick, "a", name, total, reported);
+                }
+            }
+            expected.insert(name, sum);
+        }
+        commit(&mut d, NOW, &system(1), &first.encode());
+        let kind = *rng.pick(&[
+            wire::SeriesKind::UntypedEndOfSeries,
+            wire::SeriesKind::CumulativeCounterInt,
+        ]);
+        let late_end = end(2, at + 25, names[2], kind);
+        commit(&mut d, NOW, &system(1), &late_end.encode());
+        let now = NOW + 80;
+        let frames = [backfill, next, live];
+        let restart = rng.below(3) as usize;
+        for (i, frame) in frames.into_iter().enumerate() {
+            if i == restart {
+                if rng.one_in(2) {
+                    d.flush(now).unwrap();
+                }
+                drop(d);
+                d = world.open(config, now).unwrap();
+            }
+            commit(&mut d, now, &system(1), &frame.encode());
+        }
+        d.flush(now).unwrap();
+        let stored = world.stored();
+        for (name, sum) in expected {
+            assert_eq!(stored.total(name), sum, "{name} restart={restart}");
+        }
+        assert!(late(&stored, "a"));
+    });
+}
+
 #[test]
 fn an_ended_counter_can_restart_and_end_again_after_reopen() {
     let at = LONG_AGO;

@@ -126,6 +126,27 @@ fn each_failed_allocation_or_cancelled_write_undoes_the_entire_envelope() {
 }
 
 #[test]
+fn refusing_a_wide_import_restores_the_resident_histogram() {
+    let (config, first, history, next) = growing_histogram();
+    let initial = envelope(&[first]);
+    let fresh = || {
+        let mut engine = Engine::new(config, 1, 2, NOW - SECOND).unwrap();
+        engine.apply(NOW - SECOND, &initial).unwrap();
+        engine
+    };
+    let mut engine = fresh();
+    let incoming = envelope(&[history.clone(), wide(3)]);
+    assert_eq!(
+        engine.prepare(NOW, &incoming),
+        Err(StoreError::Backpressure)
+    );
+    // After the later frame refuses, a live retry must still see the
+    // original buckets, time and budget.
+    assert_same_data(engine, fresh(), &envelope(&[next]));
+    check_rollback(fresh, envelope(&[history]));
+}
+
+#[test]
 fn refusing_a_histogram_copy_undoes_the_envelope() {
     let initial = envelope(&[Frame::new(1, 1).delta(NOW, "a", "bytes", 2).encode()]);
     let fresh = || {
@@ -186,6 +207,23 @@ fn a_cancelled_backfill_undoes_its_inferred_start_and_reset() {
             .total(NOW + 1, "a", "requests", 3, None)
             .encode(),
     ]);
+    check_rollback(fresh, incoming);
+}
+
+#[test]
+fn refusing_an_uncertain_increase_restores_the_unconfirmed_start() {
+    let initial = envelope(&[Frame::new(1, 1)
+        .total(NOW, "a", "r", 10, Some(LONG_AGO))
+        .total(NOW + 20, "a", "r", 1000, None)
+        .encode()]);
+    let fresh = || {
+        let mut engine = Engine::new(small(LOGGED), 1, 2, NOW).unwrap();
+        engine.apply(NOW, &initial).unwrap();
+        engine
+    };
+    let incoming = envelope(&[Frame::new(1, 2)
+        .total(NOW + 30, "a", "r", 1003, Some(NOW + 7))
+        .encode()]);
     check_rollback(fresh, incoming);
 }
 

@@ -145,12 +145,15 @@ pub struct Increase {
 pub struct SnapshotSeries {
     /// First conflicting timestamp among the incoming snapshots of this series.
     pub(crate) conflict_ms: Option<u64>,
+    /// An accepted increase whose start may overlap a previously counted lifetime.
+    pub(crate) uncertain_ms: Option<u64>,
     snapshots: Vec<Snapshot>,
     increases: Vec<Increase>,
     /// The place of the latest snapshot that counts, and the start of its lifetime.
     reached: usize,
     start_ms: Option<u64>,
     pub(crate) has_reset: bool,
+    pub(crate) start_confirmed: bool,
 }
 
 /// What an import changed.
@@ -166,11 +169,11 @@ fn count(counter: &mut u32) { *counter = counter.saturating_add(1); }
 
 /// The increase from one snapshot to a later one, and whether the stream started over between them. Nothing if the later
 /// one is of an older lifetime, or can't follow.
-fn step(before: &Snapshot, last_ms: u64, start_ms: Option<u64>, now: &Snapshot) -> Result<Option<(SnapshotValue, u64)>, StoreError> {
+fn step(before: &Snapshot, last_ms: u64, start_ms: Option<u64>, now: &Snapshot, overlaps: bool) -> Result<Option<(SnapshotValue, u64)>, StoreError> {
     let (is_same, is_fresh) = match (start_ms, now.start_ms) {
         (Some(old), Some(new)) => {
             if new < old { return Ok(None); }
-            (new == old, new > old)
+            (new == old, new > old && !overlaps)
         }
         (None, Some(new)) => (false, new > last_ms),
         (_, None) => (false, false),
@@ -185,28 +188,30 @@ fn step(before: &Snapshot, last_ms: u64, start_ms: Option<u64>, now: &Snapshot) 
 }
 
 impl SnapshotSeries {
-    fn new() -> SnapshotSeries { SnapshotSeries { conflict_ms: None, snapshots: Vec::new(), increases: Vec::new(), reached: 0, start_ms: None, has_reset: false } }
+    fn new() -> SnapshotSeries { SnapshotSeries { conflict_ms: None, uncertain_ms: None, start_confirmed: false, snapshots: Vec::new(), increases: Vec::new(), reached: 0, start_ms: None, has_reset: false } }
 
     /// The import has no snapshots inside the counted span. End the earlier increases at its first anchor and
     /// start again from its last. Even at the same time these can be different totals.
-    pub(crate) fn anchor(&mut self, first: Snapshot, last: Snapshot, has_reset: bool, ends: &[u64]) -> Result<(), StoreError> {
+    pub(crate) fn anchor(&mut self, first: Snapshot, last: Snapshot, confirmed: bool, has_reset: bool, ends: &[u64]) -> Result<(), StoreError> {
         let split = self.snapshots.partition_point(|point| point.ts_ms < first.ts_ms);
         self.snapshots.try_insert(split, last).map_err(|_| StoreError::Allocation)?;
         self.snapshots.try_insert(split, first).map_err(|_| StoreError::Allocation)?;
-        self.rebuild_increases(Some(split.saturating_add(1)), has_reset, ends)
+        self.rebuild_increases(Some((split.saturating_add(1), confirmed)), has_reset, ends)
     }
 
     /// Only an uninterrupted span can carry an inferred start to its far end.
     /// Comparing the two totals cannot detect a reset followed by enough growth.
-    pub(crate) fn rebuild_increases(&mut self, counted_at: Option<usize>, has_reset: bool, ends: &[u64]) -> Result<(), StoreError> {
+    pub(crate) fn rebuild_increases(&mut self, counted_at: Option<(usize, bool)>, has_reset: bool, ends: &[u64]) -> Result<(), StoreError> {
         let mut increases = Vec::new();
         increases.try_reserve(self.snapshots.len()).map_err(|_| StoreError::Allocation)?;
         let mut last: Option<&Snapshot> = None;
         let mut reached = 0usize;
         let mut start_ms = None;
         self.has_reset = has_reset;
+        self.uncertain_ms = None;
+        self.start_confirmed = false;
         for (at, now) in self.snapshots.iter().enumerate() {
-            let counted = Some(at) == counted_at;
+            let counted = counted_at.is_some_and(|(index, _)| at == index);
             let found = match last {
                 None if now.is_opening => Some((now.value.copy()?, 0)),
                 None => None,
@@ -221,7 +226,12 @@ impl SnapshotSeries {
                         start_ms = None;
                         if counted { None } else { Some((now.value.zero()?, 0)) }
                     } else {
-                        let found = step(before, ended.unwrap_or(before.ts_ms), start_ms, now)?;
+                        let last_ms = ended.unwrap_or(before.ts_ms);
+                        let overlaps = metrics_ring::series::overlapping_start(start_ms, self.start_confirmed, last_ms, now.start_ms);
+                        let found = step(before, last_ms, start_ms, now, overlaps)?;
+                        if !counted && overlaps && found.as_ref().is_some_and(|change| change.1 == 0) {
+                            self.uncertain_ms = Some(now.ts_ms);
+                        }
                         if found.is_none() && !counted { continue; }
                         found
                     }
@@ -229,6 +239,7 @@ impl SnapshotSeries {
             };
             let goes_on = last.is_some() && found.as_ref().map_or(false, |found| found.1 == 0);
             if !goes_on || now.start_ms.is_some() { start_ms = now.start_ms; }
+            self.start_confirmed = now.start_ms.is_some() && (!counted || counted_at.is_some_and(|(_, confirmed)| confirmed));
             last = Some(now);
             reached = at;
             if counted { continue; }

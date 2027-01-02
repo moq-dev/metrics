@@ -755,19 +755,20 @@ impl HotRing {
     /// late. Gives `false` and changes nothing if the stream is already that far.
     ///
     /// The labels are as for `find_series`. Readers see the series once it has a sample.
-    /// Without room for it, streams from before the snapshot count as seen, so its next sample adds nothing.
+    /// On Limit the time is remembered and any older resident snapshot is
+    /// discarded. The next sample of the same lifetime adds nothing.
     /// This is for the collector's own storage, and checks no grant.
     pub fn seed_cumulative_baseline(&mut self, scope: &metrics_core::Scope, name: &str, labels: Stamped<'_>, start_ms: Option<u64>, last_ms: u64, last: SamplePointValue<'_>, ended: bool) -> Result<bool, RingError>
         ensures repaid { specs.ledger.Repays self.old self.new }
     {
         let mut log = Journal::new();
         let start = self.mark(&log);
-        let result = self.seed_into(&mut log, scope, name, labels, start_ms, last_ms, last, ended);
-        if result.is_ok() { self.commit(&log, 0, log.len()); } else { self.undo(&mut log, start); }
+        let result = self.seed_into(&mut log, scope, name, labels, start_ms, last_ms, last, ended, false);
+        if matches!(result, Ok(_) | Err(RingError::Limit)) { self.commit(&log, 0, log.len()); } else { self.undo(&mut log, start); }
         result
     }
 
-    fn seed_into(&mut self, log: &mut Journal, scope: &metrics_core::Scope, name: &str, labels: Stamped<'_>, start_ms: Option<u64>, last_ms: u64, last: SamplePointValue<'_>, ended: bool) -> Result<bool, RingError>
+    fn seed_into(&mut self, log: &mut Journal, scope: &metrics_core::Scope, name: &str, labels: Stamped<'_>, start_ms: Option<u64>, last_ms: u64, last: SamplePointValue<'_>, ended: bool, confirmed: bool) -> Result<bool, RingError>
         ensures repaid { specs.ledger.Repays self.old self.new }
     {
         if !metrics_core::valid_text(name, metrics_wire::model::MAX_NAME_BYTES) { return Err(RingError::InvalidName); }
@@ -787,7 +788,7 @@ impl HotRing {
             let learns_end = ended && state.ended_ms != Some(last_ms);
             if self.writing() && state.last_ms == Some(last_ms) && (learns_start || learns_end) {
                 if !log.note(Op::State(id, state)) { return Err(RingError::AllocationFailed); }
-                if learns_start { state.start_ms = start_ms; }
+                if learns_start { state.start_ms = start_ms; state.start_confirmed = confirmed; }
                 if learns_end { state.ended_ms = Some(last_ms); }
                 self.undo_one(Op::State(id, state));
                 return Ok(true);
@@ -798,13 +799,15 @@ impl HotRing {
             // Rebase replaces the previous snapshot. It refunds those buckets before
             // charging the new ones, and rollback restores them in the opposite order.
             let credit = found.and_then(|id| self.tables.series_of(id)).map_or(0, |series| adapter::heap_of(&series.last_histogram));
-            if self.tables.budget.left().saturating_add(credit) < adapter::heap_bytes(buckets) {
-                self.forget_seed(last_ms);
-                return Err(RingError::Limit);
-            }
-            let Ok(copy) = adapter::copy(buckets) else { self.forget_seed(last_ms); return Err(RingError::AllocationFailed); };
-            Some(copy)
+            if self.tables.budget.left().saturating_add(credit) >= adapter::heap_bytes(buckets) {
+                Some(adapter::copy(buckets).map_err(|_| RingError::AllocationFailed)?)
+            } else { None }
         } else { None };
+        // The watermark alone cannot protect a resident stream. A later
+        // sample would still subtract its stale buckets and count history
+        // again. Journal the removal just like any other replacement.
+        let limited = buckets.is_some() && snapshot.is_none();
+        if limited && found.is_none() { self.forget_seed(last_ms); return Err(RingError::Limit); }
         let seated = match found { Some(id) => Ok(id), None => self.seat(log, &identity, adapter::heap_of(&snapshot)) };
         match seated {
             Ok(id) => {
@@ -814,11 +817,12 @@ impl HotRing {
                     None => None,
                 };
                 if !log.note(Op::State(id, series.state)) { return Err(RingError::AllocationFailed); }
-                if snapshot.is_some() && !log.note(Op::Snapshot(id, old)) { return Err(RingError::AllocationFailed); }
-                self.rebase(id, start_ms, last_ms, value, snapshot, ended);
+                if buckets.is_some() && !log.note(Op::Snapshot(id, old)) { return Err(RingError::AllocationFailed); }
+                self.rebase(id, start_ms, last_ms, value, snapshot, ended, confirmed);
+                if limited { self.forget_seed(last_ms); return Err(RingError::Limit); }
                 Ok(true)
             }
-            Err(error) => { self.forget_seed(last_ms); Err(error) }
+            Err(error) => { if error == RingError::Limit { self.forget_seed(last_ms); } Err(error) }
         }
     }
 
@@ -841,11 +845,11 @@ impl HotRing {
     }
 
     /// Puts a snapshot in the place of the last one of a series.
-    fn rebase(&mut self, id: SeriesId, start_ms: Option<u64>, last_ms: u64, value: Option<CounterValue>, snapshot: Option<ExpHistogram>, ended: bool)
+    fn rebase(&mut self, id: SeriesId, start_ms: Option<u64>, last_ms: u64, value: Option<CounterValue>, snapshot: Option<ExpHistogram>, ended: bool, confirmed: bool)
         ensures repaid { specs.ledger.Repays self.old self.new }
     {
-        if let Some(copy) = snapshot { self.undo_one(Op::Snapshot(id, Some(copy))); }
-        self.tables.set_baseline(id, start_ms, last_ms, value, ended);
+        if value.is_none() { self.undo_one(Op::Snapshot(id, snapshot)); }
+        self.tables.set_baseline(id, start_ms, last_ms, value, ended, confirmed);
     }
 }
 
@@ -910,9 +914,9 @@ impl Window {
         Ok(())
     }
 
-    pub fn seed(&mut self, scope: &metrics_core::Scope, name: &str, labels: Stamped<'_>, start_ms: Option<u64>, last_ms: u64, last: SamplePointValue<'_>, ended: bool) -> Result<bool, RingError> {
+    pub fn seed(&mut self, scope: &metrics_core::Scope, name: &str, labels: Stamped<'_>, start_ms: Option<u64>, last_ms: u64, last: SamplePointValue<'_>, ended: bool, confirmed: bool) -> Result<bool, RingError> {
         if self.pending.is_none() { return Err(RingError::InvalidKind); }
-        self.ring.seed_into(&mut self.log, scope, name, labels, start_ms, last_ms, last, ended)
+        self.ring.seed_into(&mut self.log, scope, name, labels, start_ms, last_ms, last, ended, confirmed)
     }
 
     pub fn apply(&mut self, source: &Source, batch: &Batch) -> IngestOutcome {
@@ -934,6 +938,7 @@ impl Window {
             Known::New => (),
         }
         let marks = self.trace.marks.len();
+        self.trace.handled_end = false;
         let mut summary = CommitSummary::new();
         if let Err(reason) = ring.apply_samples(&mut self.log, source, batch, &mut summary, &mut self.trace) { return IngestOutcome::Backpressure(reason); }
         let oom = IngestOutcome::Backpressure(BackpressureReason::AllocationFailed);
@@ -953,6 +958,10 @@ impl Window {
         IngestOutcome::Committed(summary)
     }
 
+    /// Indices in the pending sample trace whose lifetime was uncertain.
+    pub fn uncertain(&self) -> &[usize] { match &self.pending { Some(_) => &self.trace.uncertain, None => &[] } }
+    /// Includes repeated ends that changed no series in the last frame.
+    pub fn handled_end(&self) -> bool { self.pending.is_some() && self.trace.handled_end }
     pub fn samples(&self) -> &[crate::write::Sample] { match &self.pending { Some(_) => &self.trace.samples, None => &[] } }
     pub fn events(&self) -> &[crate::event::EventResult] { match &self.pending { Some(write) => &write.events.results, None => &[] } }
 

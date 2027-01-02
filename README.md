@@ -59,7 +59,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for individual `just` commands, MIR hash 
 ## Further reading
 
 - [VISION.md](VISION.md) — architecture pillars, north star, and anti-goals.
-- [quest/README.md](quest/README.md) — milestone roadmap (`m0`–`m4`) and settled design decisions.
+- [quest/README.md](quest/README.md) — milestone roadmap (`m0`–`m5`) and settled design decisions.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — development environment, proofs, commits, and landing.
 
 ## License

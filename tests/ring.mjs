@@ -397,5 +397,6 @@ replay(api, "metrics_ring", {
 		return `${outcome(HotRing.ingest(ring, clock(110n), root(1n), value))};${dump(ring)}`;
 	},
 	script: (input) => `${BigInt.asUintN(64, own.ring_cases(api.copy(input)))}`,
+	points: (input) => `${BigInt.asUintN(64, own.point_cases(api.copy(input)))}`,
 });
 console.log("metrics_ring wasm32 contract passed");

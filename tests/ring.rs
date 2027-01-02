@@ -311,7 +311,11 @@ fn answers_the_recorded_cases_like_the_interpreter() {
             .map(|at| u8::from_str_radix(&parts[1][at..at + 2], 16).unwrap())
             .collect();
         assert_ne!(parts[2], "0", "{line}");
-        assert_eq!(ring_cases(&input).to_string(), parts[2], "{line}");
+        let answer = match parts[0] {
+            "point_cases" => point_cases(&input),
+            _ => ring_cases(&input),
+        };
+        assert_eq!(answer.to_string(), parts[2], "{line}");
         count += 1;
     }
     assert!(count > 10);
@@ -1826,7 +1830,7 @@ fn a_cumulative_histogram_goes_on_without_free_bytes() {
 #[test]
 fn a_busy_series_leaves_room_for_new_ones() {
     let mut f = Fixture::new(tight(40_000, 4));
-    for at in 0..900 {
+    for at in 0..3000 {
         f.now = NOW + at;
         assert_eq!(f.delta("a", "busy", 1).stored, 1);
     }
@@ -3565,7 +3569,8 @@ fn mutated_frames_never_break_the_ring() {
 
     let scripts: Vec<Vec<u8>> = include_str!("../rattle/metrics_ring/mir/cases.txt")
         .lines()
-        .map(|line| line.split(' ').nth(1).unwrap())
+        .filter_map(|line| line.strip_prefix("ring_cases "))
+        .map(|line| line.split(' ').next().unwrap())
         .map(|hex| {
             (0..hex.len())
                 .step_by(2)
@@ -3577,6 +3582,10 @@ fn mutated_frames_never_break_the_ring() {
         let script = rng.pick(&scripts).clone();
         let script = fuzz::mutate(rng, &script);
         parity.add("script", &script, &ring_cases(&script).to_string());
+    }
+    for _ in 0..40 {
+        let script: Vec<u8> = (0..1 + rng.below(600)).map(|_| rng.next() as u8).collect();
+        parity.add("points", &script, &point_cases(&script).to_string());
     }
     parity.write();
 }
@@ -3655,18 +3664,12 @@ fn an_event_is_charged_what_it_has_on_the_heap() {
 
 #[test]
 fn compact_points_answer_like_whole_ones() {
-    let mut parity = fuzz::Parity::new();
     fuzz::cases("point_cases", 400, |random| {
         let script: Vec<u8> = (0..4000).map(|_| random.next() as u8).collect();
         // Short ones too, which end while the ring is small.
         let script = &script[..random.below(4001) as usize];
         assert_ne!(point_cases(script), 0);
     });
-    for seed in 0..40 {
-        let mut random = fuzz::Rng::new(seed);
-        let script: Vec<u8> = (0..1 + random.below(600)).map(|_| random.next() as u8).collect();
-        parity.add("points", &script, &point_cases(&script).to_string());
-    }
 }
 
 /// A point as the changes said it, and the buckets that it had right afterwards.
@@ -3697,10 +3700,13 @@ fn buckets(ring: &HotRing, key: SeriesKey, index: u32) -> String {
 #[derive(Default)]
 struct Mirror {
     series: Vec<(SeriesKey, std::collections::VecDeque<Whole>)>,
+    longest: usize,
 }
 
 impl Mirror {
-    fn follow(&mut self, ring: &mut HotRing) {
+    /// How many points the ring told of since the last time.
+    fn follow(&mut self, ring: &mut HotRing) -> usize {
+        let mut told = 0;
         let mut touched = Vec::new();
         while let Some(delta) = ring.next_delta() {
             match delta {
@@ -3727,6 +3733,7 @@ impl Mirror {
                         None => self.series.push((series, [whole].into())),
                     }
                     touched.push(series);
+                    told += 1;
                 }
                 IngestDelta::Joined {
                     series,
@@ -3756,6 +3763,7 @@ impl Mirror {
                         }
                     }
                     touched.push(series);
+                    told += 1;
                 }
                 IngestDelta::SeriesEvicted { series, .. } => {
                     self.series.retain(|it| it.0 != series);
@@ -3768,11 +3776,13 @@ impl Mirror {
         for key in touched {
             self.check(ring, key);
         }
+        told
     }
 
     fn check(&mut self, ring: &HotRing, key: SeriesKey) {
         let whole = &mut self.series.iter_mut().find(|it| it.0 == key).unwrap().1;
         let count = ring.series_point_count(key).unwrap() as usize;
+        self.longest = self.longest.max(count);
         whole.drain(..whole.len().checked_sub(count).expect("a point from nowhere"));
         for (index, it) in whole.iter().enumerate() {
             let index = index as u32;
@@ -3864,7 +3874,11 @@ struct Traffic {
     sent: u64,
     /// The heap that the ring itself holds.
     held: i64,
+    /// Batches and samples that had no room.
     refused: u64,
+    /// Whether the heap refuses some batches.
+    is_heap_short: bool,
+    /// Batches that the heap refused.
     undone: u64,
 }
 
@@ -3884,6 +3898,7 @@ impl Traffic {
             sent: 0,
             held,
             refused: 0,
+            is_heap_short: false,
             undone: 0,
         }
     }
@@ -3898,7 +3913,9 @@ impl Traffic {
 
     fn sample(&mut self) -> MetricSample {
         let random = &mut self.random;
-        let (scope, stream) = (random.below(5), random.below(7));
+        // Some scopes get more, so that their series are long.
+        let scope = random.below(5).min(random.below(5));
+        let stream = random.below(7);
         let late = match random.below(12) {
             0 => random.below(70_000),
             1 | 2 => random.below(3000),
@@ -3964,32 +3981,37 @@ impl Traffic {
     }
 
     fn step(&mut self) {
-        self.now += match self.random.below(60) {
+        self.now += match self.random.below(2000) {
             0 => self.random.below(40_000),
-            _ => self.random.below(400),
+            _ => self.random.below(16),
         };
         let now = clock(self.now);
         match self.random.below(21) {
             0..=14 => {
                 let batch = self.batch();
-                if let IngestOutcome::Backpressure(reason) = self.ingest(&batch) {
-                    assert_ne!(reason, BackpressureReason::AllocationFailed);
-                    self.refused += 1;
+                match self.ingest(&batch) {
+                    IngestOutcome::Committed(it) => self.refused += it.dropped_bytes as u64,
+                    IngestOutcome::Backpressure(
+                        BackpressureReason::Unflushed | BackpressureReason::MemoryBudget,
+                    ) => self.refused += 1,
+                    it => panic!("{it:?}"),
                 }
             }
-            15..=17 => {
+            15..=17 if self.is_heap_short => {
                 // The heap refuses something. Then nothing happened, and the same batch can come again.
                 let batch = self.batch();
                 self.call(|ring, _| ring.sweep(now)).unwrap();
                 self.follow();
-                let after = self.random.below(24);
+                let after = self.random.below(5);
                 let refusal = *self.random.pick(&[alloc::Refusal::Once, alloc::Refusal::Onward]);
                 let (outcome, _) = self.call(|ring, source| {
                     alloc::refuse(after, refusal, || ring.ingest(now, source, &batch))
                 });
                 if outcome == IngestOutcome::Backpressure(BackpressureReason::AllocationFailed) {
                     self.undone += 1;
-                    assert!(self.ring.next_delta().is_none());
+                    // A series that made room for the batch stays out. Of the batch itself, nothing stays.
+                    let told = self.mirror.follow(&mut self.ring);
+                    assert_eq!(told, 0);
                     self.mirror.check_all(&self.ring);
                     self.ingest(&batch);
                 }
@@ -4026,19 +4048,34 @@ fn traffic_limits(max_points_per_series: u32) -> LimitsConfig {
 
 #[test]
 fn traffic_reads_as_it_did_before_points_were_compact() {
-    // What the ring of whole points answered, recorded with this test on that layout.
-    const RECORDED: [u64; 12] = [0; 12];
+    // What the ring of whole points answered, recorded with this test on that layout. The heap refuses nothing here:
+    // each layout allocates at other times, and what a refused batch evicted before that stays out.
+    const RECORDED: [u64; 12] = [
+        0x2977_605b_8e70_951e,
+        0x35c9_e366_2527_9431,
+        0x8b9f_caf1_ebf7_79fe,
+        0x951e_828f_de46_a216,
+        0x1565_67ca_bfbd_1193,
+        0x7fa6_6f9d_771c_8556,
+        0xd481_6d20_a032_f1ca,
+        0x41fc_82fd_2638_567c,
+        0xc794_fed5_1d91_5eba,
+        0x845c_06f5_5146_a511,
+        0xb04e_04e6_1e84_5b04,
+        0x0ea3_bd53_7669_76a9,
+    ];
     let mut digests = [0; 12];
     for (seed, digest) in digests.iter_mut().enumerate() {
         let points = [3, 40, 64, 100, 128, 300][seed % 6];
         // Half of these cross the end of the compact timestamps on the way.
         let now = if seed % 2 == 0 { NOW } else { (1 << 48) - 90_000 };
         let mut traffic = Traffic::new(seed as u64, traffic_limits(points), now);
-        for _ in 0..1500 {
+        for _ in 0..8000 {
             traffic.step();
         }
         traffic.mirror.check_all(&traffic.ring);
-        assert!(traffic.undone > 100 && traffic.refused == 0);
+        assert_eq!(traffic.refused, 0);
+        assert!(traffic.mirror.longest >= points.min(200) as usize, "{}", traffic.mirror.longest);
         *digest = self::digest(&traffic.ring);
     }
     assert_eq!(digests, RECORDED, "{digests:#x?}");
@@ -4046,24 +4083,30 @@ fn traffic_reads_as_it_did_before_points_were_compact() {
 
 #[test]
 fn points_survive_without_free_bytes_and_while_they_are_pinned() {
-    let mut refused = 0;
+    let (mut refused, mut undone) = (0, 0);
     for seed in 0..16 {
         let mut random = fuzz::Rng::new(seed + 100);
         let keep_unflushed = seed % 2 == 0;
         let config = LimitsConfig {
             keep_unflushed,
-            max_bytes: 380_000 + random.below(200_000),
             ..traffic_limits(1 + random.below(200) as u32)
+        };
+        let tables = Traffic::new(seed, config, NOW).ring.memory_bytes();
+        let config = LimitsConfig {
+            max_bytes: tables + 10_000 + random.below(150_000),
+            ..config
         };
         let now = if seed % 4 < 2 { NOW } else { (1 << 48) - 90_000 };
         let mut traffic = Traffic::new(seed, config, now);
+        traffic.is_heap_short = true;
         let empty = traffic.ring.memory_bytes();
-        for _ in 0..1000 {
+        for _ in 0..4000 {
             traffic.step();
             let charged = traffic.ring.memory_bytes();
             assert!(charged <= config.max_bytes && traffic.held <= charged as i64);
         }
         refused += traffic.refused;
+        undone += traffic.undone;
         // Nothing stays charged once everything went.
         let ring = &mut traffic.ring;
         let token = ring.seal();
@@ -4071,5 +4114,5 @@ fn points_survive_without_free_bytes_and_while_they_are_pinned() {
         ring.sweep(clock(traffic.now + 200_000)).unwrap();
         assert_eq!((ring.series_count(), ring.memory_bytes()), (0, empty));
     }
-    assert!(refused > 100);
+    assert!(refused > 500 && undone > 500, "{refused} {undone}");
 }

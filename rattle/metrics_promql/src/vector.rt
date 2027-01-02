@@ -1,5 +1,5 @@
 //! Vector operators compare label projections, never caller-supplied hashes.
-use crate::eval::{MAX_OUTPUT, MAX_OUTPUT_BYTES, charge};
+use crate::eval::{MAX_OUTPUT_BYTES, charge};
 use crate::index::{Found, Index, key};
 use crate::parse::{Function, Matching, Op, Selector, own};
 use metrics_query::ast::{MAX_LABELS, MAX_NAME_BYTES, MAX_TEXT_BYTES, QueryError};
@@ -28,7 +28,8 @@ impl Labels {
         self.pairs.try_insert(at, (own("moq_scope")?, own(scope)?)).map_err(|_| QueryError::Allocation)
     }
     pub fn get(&self, key: &str) -> &str {
-        for (k, v) in &self.pairs { if k.as_str() == key { return v.as_str(); } }
+        let at = self.pairs.partition_point(|(k, _)| k.as_str() < key);
+        if let Some((k, v)) = self.pairs.get(at) { if k.as_str() == key { return v.as_str(); } }
         ""
     }
     pub(crate) fn charge_copy(&self, work: &mut usize, extra_bytes: usize) -> Result<(), QueryError> {
@@ -133,9 +134,11 @@ impl Vector {
         v.append(Sample::new(&Labels::new(), "", Value::Number(n), at, Origin::none())?)?;
         Ok(v)
     }
+    pub(crate) fn bytes(&self) -> usize { MAX_OUTPUT_BYTES.saturating_sub(self.remaining) }
     pub(crate) fn append(&mut self, s: Sample) -> Result<(), QueryError> {
-        if self.samples.len() >= MAX_OUTPUT { return Err(QueryError::Limit); }
-        let remaining = self.remaining.checked_sub(s.bytes()).ok_or(QueryError::Limit)?;
+        let extra = s.bytes().saturating_sub(std::mem::size_of::<Sample>());
+        let cost = growth(&self.samples).saturating_add(extra);
+        let remaining = self.remaining.checked_sub(cost).ok_or(QueryError::Limit)?;
         self.samples.try_push(s).map_err(|_| QueryError::Allocation)?;
         self.remaining = remaining;
         Ok(())
@@ -222,7 +225,7 @@ fn remainder(a: Finite, b: Finite, work: &mut usize) -> Result<MaybeNan<f64>, Qu
     Ok(if a.bits() >> 63 == 1 { -size } else { size })
 }
 
-fn arithmetic(op: Op, a: Finite, b: Finite, work: &mut usize) -> Result<Value, QueryError> {
+pub(crate) fn arithmetic(op: Op, a: Finite, b: Finite, work: &mut usize) -> Result<Value, QueryError> {
     let x = a.get();
     let y = b.get();
     let xf = f64::from_bits(a.bits());
@@ -521,7 +524,8 @@ impl Groups {
             let histogram = matches!(value, Value::Histogram(_, _));
             let value = if f == Function::Count { Value::Number(one()?) } else { value };
             let sample = Sample { labels, name, value, at, origin: Origin::none() };
-            self.remaining = self.remaining.checked_sub(sample.bytes()).ok_or(QueryError::Limit)?;
+            let extra = sample.bytes().saturating_sub(std::mem::size_of::<Sample>());
+            self.remaining = self.remaining.checked_sub(growth(&self.groups).saturating_add(extra)).ok_or(QueryError::Limit)?;
             self.groups.try_push(Group {
                 sample, count: 1, invalid: false, overflow: false,
                 number, histogram,
@@ -567,33 +571,86 @@ fn aggregate(f: Function, keys: &[String], input: Vector, state: SeededState, wo
     groups.finish(f, input.quality)
 }
 
-fn topk(k: u32, keys: &[String], input: Vector, state: SeededState, work: &mut usize) -> Result<Vector, QueryError> {
+// The root is the worst retained row. A later equal row always loses,
+// including when several tied rows move down together after a replacement.
+#[derive(Copy, Clone, Drop)]
+pub(crate) struct Rank { pub row: usize, pub value: Finite }
+
+fn worse(a: Rank, b: Rank) -> bool {
+    a.value.get() < b.value.get() || (a.value.get() == b.value.get() && a.row > b.row)
+}
+
+pub(crate) fn retain(heap: &mut Vec<Rank>, k: usize, entry: Rank, work: &mut usize) -> Result<(), QueryError> {
+    if k == 0 { return Ok(()); }
+    if heap.len() < k {
+        let mut i = heap.len();
+        heap.try_push(entry).map_err(|_| QueryError::Allocation)?;
+        for _ in 0..usize::BITS {
+            if i == 0 { break; }
+            charge(work, 1)?;
+            let parent = i.saturating_sub(1) / 2;
+            let old = *heap.get(parent).ok_or(QueryError::Invalid)?;
+            if !worse(entry, old) { break; }
+            *heap.get_mut(i).ok_or(QueryError::Invalid)? = old;
+            i = parent;
+        }
+        *heap.get_mut(i).ok_or(QueryError::Invalid)? = entry;
+    } else {
+        charge(work, 1)?;
+        if !worse(*heap.first().ok_or(QueryError::Invalid)?, entry) { return Ok(()); }
+        let mut i = 0usize;
+        for _ in 0..usize::BITS {
+            let mut child = i.saturating_mul(2).saturating_add(1);
+            let Some(left) = heap.get(child) else { break; };
+            charge(work, 1)?;
+            let mut old = *left;
+            if let Some(right) = heap.get(child.saturating_add(1)) {
+                if worse(*right, old) { child = child.saturating_add(1); old = *right; }
+            }
+            if !worse(old, entry) { break; }
+            *heap.get_mut(i).ok_or(QueryError::Invalid)? = old;
+            i = child;
+        }
+        *heap.get_mut(i).ok_or(QueryError::Invalid)? = entry;
+    }
+    Ok(())
+}
+
+pub(crate) fn ranked(heap: &mut [Rank], work: &mut usize) -> Result<(), QueryError> {
+    charge(work, heap.len().saturating_mul(usize::BITS.saturating_sub(heap.len().leading_zeros()) as usize))?;
+    heap.sort_unstable_by(|a, b| {
+        if worse(*a, *b) { Ordering::Greater } else if worse(*b, *a) { Ordering::Less } else { Ordering::Equal }
+    });
+    Ok(())
+}
+
+fn topk(k: u32, keys: &[String], mut input: Vector, state: SeededState, work: &mut usize) -> Result<Vector, QueryError> {
     let mut out = Vector::new(false);
     out.quality = input.quality;
     let mut skipped = false;
     let mut usable = false;
     let mut index = Index::new(state);
-    let mut groups: Vec<Vec<Sample>> = Vec::new();
-    // Stable insertion into the best k per group. Ties keep input order.
-    for mut s in input.samples {
-        if !matches!(s.value, Value::Number(_)) { skipped = true; continue; }
+    let mut groups: Vec<Vec<Rank>> = Vec::new();
+    for (row, s) in input.samples.iter().enumerate() {
+        let Value::Number(value) = &s.value else { skipped = true; continue; };
         usable = true;
         if k == 0 { continue; }
-        let known = index.insert(key(&s.labels, keys, true, group_name(&s, keys), None), groups.len(), work)?;
+        let known = index.insert(key(&s.labels, keys, true, group_name(s, keys), None), groups.len(), work)?;
         if known.is_none() { groups.try_push(Vec::new()).map_err(|_| QueryError::Allocation)?; }
         let group = match known {
-            Some(row) => groups.get_mut(row),
+            Some(i) => groups.get_mut(i),
             None => groups.last_mut(),
         }.ok_or(QueryError::Invalid)?;
-        charge(work, group.len())?;
-        for row in group.iter_mut() {
-            if let (Value::Number(a), Value::Number(b)) = (&row.value, &s.value) {
-                if a.get() < b.get() { std::mem::swap(row, &mut s); }
-            }
-        }
-        if group.len() < k as usize { group.try_push(s).map_err(|_| QueryError::Allocation)?; }
+        retain(group, k as usize, Rank { row, value: *value }, work)?;
     }
-    for group in groups { for s in group { out.append(s)?; } }
+    for mut group in groups {
+        ranked(&mut group, work)?;
+        for best in group {
+            let slot = input.samples.get_mut(best.row).ok_or(QueryError::Invalid)?;
+            let empty = Sample { labels: Labels::new(), name: String::new(), value: Value::Number(best.value), at: 0, origin: Origin::none() };
+            out.append(std::mem::replace(slot, empty))?;
+        }
+    }
     out.finish_kinds(skipped, usable)?;
     Ok(out)
 }
@@ -771,7 +828,6 @@ impl Matrix {
     }
 
     pub(crate) fn push(&mut self, row: usize, at: u64, value: Value) -> Result<(), QueryError> {
-        if self.order.len() >= MAX_OUTPUT { return Err(QueryError::Limit); }
         let column = self.columns.get_mut(row).ok_or(QueryError::Invalid)?;
         let cost = growth(&self.order).saturating_add(match &value {
             Value::Number(_) => growth(&column.numbers),
@@ -806,7 +862,7 @@ impl Matrix {
 }
 
 // Charge the entire new allocation before growth, including overlap with the old one.
-fn growth<T: Drop>(items: &Vec<T>) -> usize {
+pub(crate) fn growth<T: Drop>(items: &Vec<T>) -> usize {
     if items.len() < items.capacity() { return 0; }
     items.capacity().saturating_mul(2).max(4).saturating_mul(std::mem::size_of::<T>())
 }
@@ -820,7 +876,7 @@ fn label_bytes(labels: &Labels, name: &String, origin: &Origin) -> usize {
     bytes
 }
 
-fn histogram_bytes(h: &ExpHistogram) -> usize {
+pub(crate) fn histogram_bytes(h: &ExpHistogram) -> usize {
     let mut bytes = 0usize;
     for runs in [h.positive_len(), h.negative_len()] {
         if runs != 0 {

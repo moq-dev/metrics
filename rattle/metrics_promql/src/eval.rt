@@ -2,7 +2,7 @@
 //! over these indices at each step, charging one shared work budget.
 ghost { use Rattle.metrics_core.types as core_types };
 ghost { from Rattle.metrics_query.specs use boundary_prefix };
-use crate::parse::{Expression, Function, Matcher, Node, Selector, own};
+use crate::parse::{Expression, Function, Matcher, Node, Op, Selector, own, simple};
 use crate::histogram::{self, failed};
 use crate::index::{self, Index};
 use crate::vector::{self, Groups, Labels, Matrix, Origin, Sample, Value, Vector};
@@ -12,12 +12,18 @@ use metrics_sketch::ExpHistogram;
 use std::num::MaybeNan;
 use std::num::casts::FloatCast;
 
-pub const MAX_SERIES: usize = 1024;
-pub const MAX_POINTS: usize = MAX_SERIES * MAX_PIPELINE_FIELDS;
-pub const MAX_OUTPUT: usize = MAX_POINTS;
 // Same byte envelope as one HTTP answer, including retained per-step copies.
 pub const MAX_OUTPUT_BYTES: usize = 64 << 20;
-pub const MAX_WORK: usize = MAX_POINTS * MAX_PIPELINE_FIELDS * 4;
+// Input and the raw store scan each have a separate 256 MiB allowance.
+pub const MAX_INPUT_BYTES: usize = 256 << 20;
+// Gather charges at least 64 bytes per point, including end markers.
+// Budget 64 bytes per selector per identity even if every selector scans
+// the same empty series: index, grouping, join pair and two cursors.
+pub const MAX_POINTS: usize = MAX_INPUT_BYTES / 64;
+pub const MAX_SERIES: usize = MAX_OUTPUT_BYTES / 64 / crate::parse::MAX_AST_NODES;
+pub const MAX_WORK: usize = 16_777_216;
+// Preserve the step bound even when a selector emits nothing.
+const MAX_STEPS: usize = 65_536;
 
 #[derive(Drop)]
 pub enum Point {
@@ -29,31 +35,41 @@ pub enum Point {
 struct HistogramWindow {
     start: usize,
     end: usize,
-    back_from: usize,
     front: Vec<ExpHistogram>,
     back_fold: Option<ExpHistogram>,
     max_buckets: u16,
     zero_threshold: u64,
     fallback_until: usize,
     initialized: bool,
-    valid: bool,
 }
 
 #[derive(Drop)]
 struct RangeCache {
-    leaves: Vec<Option<Vec<Option<HistogramWindow>>>>,
-    front_count: usize,
+    leaves: Vec<Vec<HistogramWindow>>,
+    cursors: Vec<Vec<(usize, usize)>>,
+    extrema: Vec<Vec<Extrema>>,
+    remaining: usize,
 }
-
-const MAX_FRONT_HISTOGRAMS: usize = MAX_POINTS;
 
 const COUNTER: u8 = 1;
 const GAUGE: u8 = 2;
 const HISTOGRAM: u8 = 4;
 
-impl Point {
+// Keep the timestamp lane compact even for mixed series. Only histograms
+// need storage for two bucket vectors, their limits, bounds and sum.
+#[derive(Drop)]
+enum Datum {
+    // The last field counts the exact integer run ending at this point.
+    Counter(NonNegativeFinite, Option<u64>, u32),
+    // A missing interval start is equivalent to an empty interval ending
+    // at the sample. Only a strictly earlier start supplies a baseline.
+    Increase(NonNegativeFinite, NonNegativeFinite, u64, u32),
+    Gauge(Finite), Histogram(usize), End,
+}
+
+impl Datum {
     fn kind(&self) -> u8 {
-        match self { Point::Counter(_, _) | Point::Increase(_, _, _) => COUNTER, Point::Gauge(_) => GAUGE, Point::Histogram(_) => HISTOGRAM, Point::End => 0 }
+        match self { Datum::Counter(_, _, _) | Datum::Increase(_, _, _, _) => COUNTER, Datum::Gauge(_) => GAUGE, Datum::Histogram(_) => HISTOGRAM, Datum::End => 0 }
     }
 }
 
@@ -74,10 +90,23 @@ pub struct Series {
     name: String,
     labels: Labels,
     projected: bool,
-    points: Vec<(u64, Point)>,
+    points: Vec<(u64, Datum)>,
+    histograms: Vec<ExpHistogram>,
+    point_budget: usize,
+    runs: usize,
     // Every kind among the points, as bits.
     kinds: u8,
     quality: DataQuality,
+}
+
+// A binding can append without knowing the length. Grow by half to
+// limit unused space across thousands of parallel series, budgeting both
+// allocations during replacement. A pre-sized store lane skips this path.
+fn slot<T: Drop>(items: &mut Vec<T>, left: &mut usize) -> Result<(), QueryError> {
+    if items.len() < items.capacity() { return Ok(()); }
+    let count = items.len().saturating_add(items.len() / 2).max(4);
+    charge(left, count.saturating_mul(std::mem::size_of::<T>()))?;
+    items.try_reserve_exact(count.saturating_sub(items.len())).map_err(|_| QueryError::Allocation)
 }
 
 impl Series {
@@ -86,7 +115,7 @@ impl Series {
         let path = if scope.is_empty() && overflow { None }
             else { Some(Scope::from_string(own(scope)?).ok_or(QueryError::Invalid)?) };
         if !valid_text(name, MAX_NAME_BYTES) { return Err(QueryError::Invalid); }
-        Ok(Series { scope: path, overflow, name: own(name)?, labels: Labels::new(), projected: false, points: Vec::new(), kinds: 0, quality })
+        Ok(Series { scope: path, overflow, name: own(name)?, labels: Labels::new(), projected: false, points: Vec::new(), histograms: Vec::new(), point_budget: MAX_INPUT_BYTES, runs: 0, kinds: 0, quality })
     }
     pub fn name(&self) -> &str { self.name.as_str() }
     pub fn pairs(&self) -> &[(String, String)] { &self.labels.pairs }
@@ -106,24 +135,94 @@ impl Series {
         Ok(())
     }
 
+    pub fn heap_bytes(&self) -> usize {
+        let mut bytes = self.name.capacity().saturating_add(self.scope().len().max(8))
+            .saturating_add(self.histograms.capacity().saturating_mul(std::mem::size_of::<ExpHistogram>()))
+            .saturating_add(self.points.capacity().saturating_mul(std::mem::size_of::<(u64, Datum)>()))
+            .saturating_add(self.runs)
+            .saturating_add(self.labels.pairs.capacity().saturating_mul(std::mem::size_of::<(String, String)>()));
+        for (key, value) in &self.labels.pairs {
+            bytes = bytes.saturating_add(key.capacity()).saturating_add(value.capacity());
+        }
+        bytes
+    }
+
+    /// The store knows the upper bound before coalescing kinds. Reserve once
+    /// and enforce the remaining input budget before retaining each histogram.
+    pub fn reserve_points(&mut self, count: usize, bytes: usize) -> Result<(), QueryError> {
+        if !self.points.is_empty() || count > MAX_POINTS || bytes > MAX_INPUT_BYTES { return Err(QueryError::Limit); }
+        if count.saturating_mul(std::mem::size_of::<(u64, Datum)>()) > bytes { return Err(QueryError::Limit); }
+        self.points.try_reserve_exact(count).map_err(|_| QueryError::Allocation)?;
+        self.point_budget = bytes;
+        Ok(())
+    }
+
     pub fn push(&mut self, at: u64, point: Point) -> Result<(), QueryError> {
         if self.points.len() >= MAX_POINTS { return Err(QueryError::Limit); }
         if let Some((previous, prior)) = self.points.last() {
-            let ends_here = matches!(point, Point::End) && !matches!(prior, Point::End);
+            let ends_here = matches!(point, Point::End) && !matches!(prior, Datum::End);
             if *previous > at || (*previous == at && !ends_here) { return Err(QueryError::Invalid); }
         }
         if let Point::Counter(_, Some(start)) | Point::Increase(_, _, Some(start)) = &point {
             if *start > at { return Err(QueryError::Invalid); }
         }
-        let kinds = self.kinds | point.kind();
-        self.points.try_push((at, point)).map_err(|_| QueryError::Allocation)?;
+        let used = self.points.capacity().saturating_mul(std::mem::size_of::<(u64, Datum)>())
+            .saturating_add(self.histograms.capacity().saturating_mul(std::mem::size_of::<ExpHistogram>()))
+            .saturating_add(self.runs);
+        let mut left = self.point_budget.checked_sub(used).ok_or(QueryError::Limit)?;
+        slot(&mut self.points, &mut left)?;
+        let datum = match point {
+            Point::Counter(v, start) => {
+                let run = if !exact_integer(v) { 0 } else { match self.points.last() {
+                    Some((_, Datum::Counter(y, old, n))) if start == *old && v.get() >= y.get() => n.saturating_add(1),
+                    _ => 1,
+                } };
+                Datum::Counter(v, start, run)
+            },
+            Point::Increase(d, v, start) => {
+                let run = if !exact_integer(v) || !exact_integer(d) || d.get() > v.get() { 0 } else { match self.points.last() {
+                    Some((_, Datum::Increase(_, y, _, n))) if v.get() - y.get() == d.get() => n.saturating_add(1),
+                    _ => 1,
+                } };
+                Datum::Increase(d, v, start.unwrap_or(at), run)
+            },
+            Point::Gauge(v) => Datum::Gauge(v),
+            Point::End => Datum::End,
+            Point::Histogram(h) => {
+                let bytes = vector::histogram_bytes(&h);
+                charge(&mut left, bytes)?;
+                slot(&mut self.histograms, &mut left)?;
+                let at = self.histograms.len();
+                self.histograms.try_push(h).map_err(|_| QueryError::Allocation)?;
+                self.runs = self.runs.saturating_add(bytes);
+                Datum::Histogram(at)
+            },
+        };
+        let kinds = self.kinds | datum.kind();
+        self.points.try_push((at, datum)).map_err(|_| QueryError::Allocation)?;
         self.kinds = kinds;
         Ok(())
     }
 }
 
-fn simple(text: &str) -> bool {
-    !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '/')
+// Up to 2^53 every integer is exactly representable as binary64. For an
+// unbroken nondecreasing sequence each subtraction and every partial sum
+// of changes is then exact and bounded by the final total. Check differences
+// (not rounded additions) for the store's read-relative totals.
+fn exact_integer(n: NonNegativeFinite) -> bool {
+    let bits = n.bits();
+    if bits == 0 { return true; }
+    let exponent = bits >> 52;
+    if exponent < 1023 || bits > 0x4340_0000_0000_0000 { return false; }
+    let fraction = 1075u64.saturating_sub(exponent).min(52);
+    bits & (1u64 << fraction).saturating_sub(1) == 0
+}
+
+fn exact_window(points: &[(u64, Datum)]) -> bool {
+    match points.last() {
+        Some((_, Datum::Counter(_, _, n))) | Some((_, Datum::Increase(_, _, _, n))) => *n as usize >= points.len(),
+        _ => false,
+    }
 }
 
 // A missing label reads as "" in PromQL but always fails a v3 predicate.
@@ -197,18 +296,18 @@ pub(crate) fn charge(left: &mut usize, units: usize) -> Result<(), QueryError>
     Ok(())
 }
 
-fn named(leaf: &Selector, item: &Series, work: &mut usize) -> Result<bool, QueryError> {
+fn named(leaf: &Selector, item: &Series, work: &mut usize, scratch: &mut crate::regex::Scratch) -> Result<bool, QueryError> {
     if !leaf.name.is_empty() && leaf.name != item.name { return Ok(false); }
     for m in &leaf.matchers {
-        if m.key.as_str() == "__name__" && !m.accepts(&item.name, work)? { return Ok(false); }
+        if m.key.as_str() == "__name__" && !m.accepts(&item.name, work, scratch)? { return Ok(false); }
     }
     Ok(true)
 }
 
 // This checks every matcher. The predicates of the plan only repeat some of them for the store, without a charge.
-fn labeled(leaf: &Selector, item: &Series, work: &mut usize) -> Result<bool, QueryError> {
+fn labeled(leaf: &Selector, item: &Series, work: &mut usize, scratch: &mut crate::regex::Scratch) -> Result<bool, QueryError> {
     for m in &leaf.matchers {
-        if m.key.as_str() != "__name__" && !m.accepts(item.labels.get(&m.key), work)? { return Ok(false); }
+        if m.key.as_str() != "__name__" && !m.accepts(item.labels.get(&m.key), work, scratch)? { return Ok(false); }
     }
     Ok(true)
 }
@@ -273,6 +372,7 @@ pub fn scan_raw_series(grant: &Grant, scope: Option<&ScopeSelector>, leaf: &Sele
     let mut out = Scan { indices: Vec::new(), quality: DataQuality::EXACT, ambiguous: false };
     let mut seen = Index::new(state);
     let mut kinds_mask: Vec<u8> = Vec::new();
+    let mut scratch = crate::regex::Scratch::new();
     for (index, item) in series.iter().enumerate() {
         // Nothing about a series outside the grant may reach the result.
         if !is_visible(grant, &item.scope) { continue; }
@@ -283,8 +383,8 @@ pub fn scan_raw_series(grant: &Grant, scope: Option<&ScopeSelector>, leaf: &Sele
             (Some(_), None) => false,
         };
         if !inside && !item.overflow { continue; }
-        if !named(leaf, item, work)? { continue; }
-        if inside && labeled(leaf, item, work)? {
+        if !named(leaf, item, work, &mut scratch)? { continue; }
+        if inside && labeled(leaf, item, work, &mut scratch)? {
             // Once here, so that no step of a range has to look for duplicates.
             let key_row = kinds_mask.len();
             if let Some(same) = seen.insert(item.key(&item.name), key_row, work)? {
@@ -307,7 +407,7 @@ fn float(n: u64) -> MaybeNan<f64> { n.cast() }
 
 // Prometheus extrapolatedRate. A gap >= 1.1 mean intervals contributes
 // half an interval at that edge. Do not extrapolate through counter zero.
-fn counter(points: &[(u64, Point)], f: Function, now: u64, window: u64) -> Result<Option<Value>, QueryError> {
+fn counter(points: &[(u64, Datum)], f: Function, now: u64, window: u64) -> Result<Option<Value>, QueryError> {
     let mut delta = MaybeNan::new(0.0);
     let mut prior: Option<(u64, MaybeNan<f64>)> = None;
     let mut known_start: Option<u64> = None;
@@ -316,10 +416,10 @@ fn counter(points: &[(u64, Point)], f: Function, now: u64, window: u64) -> Resul
     let mut first = 0u64;
     let mut count = 0u64;
     for (at, p) in points {
-        if matches!(p, Point::End) { continue; }
+        if matches!(p, Datum::End) { continue; }
         let (x, start, increase) = match p {
-            Point::Counter(value, start) => (value.get(), *start, None),
-            Point::Increase(change, total, _) => (total.get(), None, Some(change.get())),
+            Datum::Counter(value, start, _) => (value.get(), *start, None),
+            Datum::Increase(change, total, _, _) => (total.get(), None, Some(change.get())),
             _ => return Err(QueryError::TypeMismatch),
         };
         // The same rule as metrics_ring. A start that first shows up only means a reset if it is after the last sample.
@@ -338,7 +438,7 @@ fn counter(points: &[(u64, Point)], f: Function, now: u64, window: u64) -> Resul
             if increase.is_none() { initial = Some(x); }
             // An interval entirely inside the window supplies its own baseline.
             // Cumulative starts never reach here as interval starts.
-            if let Point::Increase(change, _, Some(begin)) = p {
+            if let Datum::Increase(change, _, begin, _) = p {
                 if f != Function::Irate && *begin < *at && now.saturating_sub(*begin) <= window {
                     first = *begin;
                     delta = change.get();
@@ -351,6 +451,31 @@ fn counter(points: &[(u64, Point)], f: Function, now: u64, window: u64) -> Resul
     }
     if count < 2 && !interval { return Ok(None); }
     let (last, _) = prior.ok_or(QueryError::Invalid)?;
+    extrapolate(f, now, window, first, last, count, delta, interval, initial)
+}
+
+fn exact_rate(points: &[(u64, Datum)], f: Function, now: u64, window: u64) -> Result<Option<Value>, QueryError> {
+    let Some((last, end)) = points.last() else { return Ok(None); };
+    let pos = if f == Function::Irate { points.len().saturating_sub(2) } else { 0 };
+    let (first, start) = points.get(pos).ok_or(QueryError::Invalid)?;
+    let count = points.len().saturating_sub(pos) as u64;
+    match (start, end) {
+        (Datum::Counter(a, _, _), Datum::Counter(b, _, _)) =>
+            extrapolate(f, now, window, *first, *last, count, b.get() - a.get(), false, Some(a.get())),
+        (Datum::Increase(d, a, begin, _), Datum::Increase(_, b, _, _)) => {
+            let delta = b.get() - a.get();
+            if f != Function::Irate && *begin < *first && now.saturating_sub(*begin) <= window {
+                return extrapolate(f, now, window, *begin, *last, count, delta + d.get(), true, None);
+            }
+            extrapolate(f, now, window, *first, *last, count, delta, false, None)
+        },
+        _ => Err(QueryError::Invalid),
+    }
+}
+
+fn extrapolate(f: Function, now: u64, window: u64, first: u64, last: u64, count: u64,
+               mut delta: MaybeNan<f64>, interval: bool, initial: Option<MaybeNan<f64>>) -> Result<Option<Value>, QueryError> {
+    if count < 2 && !interval { return Ok(None); }
     let span = float(last.checked_sub(first).ok_or(QueryError::Invalid)?);
     let second = MaybeNan::new(1000.0);
     if interval {
@@ -360,7 +485,7 @@ fn counter(points: &[(u64, Point)], f: Function, now: u64, window: u64) -> Resul
         return Ok(Some(vector::numeric(delta)?));
     }
     if f == Function::Irate { return Ok(Some(vector::numeric(delta * second / span)?)); }
-    let mean = span / float(count - 1);
+    let mean = span / float(count.saturating_sub(1));
     let threshold = mean * MaybeNan::new(1.1);
     let mut before = float(window.saturating_sub(now.saturating_sub(first)));
     let mut after = float(now.saturating_sub(last));
@@ -375,12 +500,12 @@ fn counter(points: &[(u64, Point)], f: Function, now: u64, window: u64) -> Resul
     Ok(Some(vector::numeric(delta * factor)?))
 }
 
-fn over_time(points: &[(u64, Point)], f: Function) -> Result<Option<Value>, QueryError> {
+fn over_time(points: &[(u64, Datum)], f: Function) -> Result<Option<Value>, QueryError> {
     let mut value: Option<MaybeNan<f64>> = None;
     let mut count = 0u64;
     for (_, p) in points {
-        if matches!(p, Point::End) { continue; }
-        let Point::Gauge(v) = p else { return Err(QueryError::TypeMismatch); };
+        if matches!(p, Datum::End) { continue; }
+        let Datum::Gauge(v) = p else { return Err(QueryError::TypeMismatch); };
         let x = v.get();
         value = Some(match value {
             None => x,
@@ -395,17 +520,18 @@ fn over_time(points: &[(u64, Point)], f: Function) -> Result<Option<Value>, Quer
     Ok(Some(vector::numeric(result)?))
 }
 
-fn point_value(point: &Point, work: &mut usize) -> Result<Value, QueryError> {
+fn point_value(item: &Series, point: &Datum, work: &mut usize) -> Result<Value, QueryError> {
     match point {
-        Point::Counter(v, _) | Point::Increase(_, v, _) => vector::numeric(v.get()),
-        Point::Gauge(v) => Ok(Value::Number(*v)),
-        Point::Histogram(h) => {
+        Datum::Counter(v, _, _) | Datum::Increase(_, v, _, _) => vector::numeric(v.get()),
+        Datum::Gauge(v) => Ok(Value::Number(*v)),
+        Datum::Histogram(h) => {
+            let h = item.histograms.get(*h).ok_or(QueryError::Invalid)?;
             charge(work, histogram::cost(h))?;
             let copy = ExpHistogram::from_runs(h.scale(), h.max_buckets(), h.zero_threshold(), h.zero_count(),
                 h.positive(), h.negative(), h.count(), h.sum(), h.bounds()).map_err(failed)?;
             Ok(Value::Histogram(copy, vector::PLAIN_MS))
         },
-        Point::End => Err(QueryError::Invalid),
+        Datum::End => Err(QueryError::Invalid),
     }
 }
 
@@ -431,24 +557,35 @@ fn merge_cached(left: &mut ExpHistogram, right: &ExpHistogram, work: &mut usize)
     }
 }
 
-fn clear_window(cache: &mut HistogramWindow, front_count: &mut usize, at: usize) {
-    *front_count = front_count.saturating_sub(cache.front.len());
+fn clear_window(cache: &mut HistogramWindow, remaining: &mut usize, at: usize) {
+    for h in &cache.front { *remaining = remaining.saturating_add(vector::histogram_bytes(h)); }
+    if let Some(h) = &cache.back_fold { *remaining = remaining.saturating_add(vector::histogram_bytes(h)); }
     cache.front.clear();
     cache.back_fold = None;
     cache.start = at;
     cache.end = at;
-    cache.back_from = at;
     cache.fallback_until = 0;
     cache.initialized = false;
-    cache.valid = true;
 }
 
-fn exact_histogram_sum(points: &[(u64, Point)]) -> Result<(Finite, u64), QueryError> {
+// The cache is optional. If another suffix would exceed the shared
+// allowance, release this lane and merge directly under the original work
+// budget. Allocation errors and work exhaustion still fail the query.
+fn uncached(cache: &mut HistogramWindow, remaining: &mut usize, from: usize, to: usize) -> Result<Option<Value>, QueryError> {
+    clear_window(cache, remaining, from);
+    *remaining = remaining.saturating_add(cache.front.capacity().saturating_mul(std::mem::size_of::<ExpHistogram>()));
+    cache.front = Vec::new();
+    cache.fallback_until = to;
+    Ok(None)
+}
+
+fn exact_histogram_sum(item: &Series, points: &[(u64, Datum)]) -> Result<(Finite, u64), QueryError> {
     let mut sum = Finite::zero();
     let mut count = 0u64;
     for (_, point) in points {
-        if matches!(point, Point::End) { continue; }
-        let Point::Histogram(histogram) = point else { return Err(QueryError::TypeMismatch); };
+        if matches!(point, Datum::End) { continue; }
+        let Datum::Histogram(histogram) = point else { return Err(QueryError::TypeMismatch); };
+        let histogram = item.histograms.get(*histogram).ok_or(QueryError::Invalid)?;
         sum = Finite::new(sum.get() + histogram.sum().get()).ok_or(QueryError::Overflow)?;
         count = count.checked_add(histogram.count()).ok_or(QueryError::Overflow)?;
     }
@@ -456,18 +593,20 @@ fn exact_histogram_sum(points: &[(u64, Point)]) -> Result<(Finite, u64), QueryEr
     Ok((sum, count))
 }
 
-fn window_value(points: &[(u64, Point)], f: Function, now: u64, window: u64,
+fn window_value(item: &Series, points: &[(u64, Datum)], f: Function, now: u64, window: u64,
                 work: &mut usize) -> Result<Option<Value>, QueryError> {
     if matches!(f, Function::MaxOverTime | Function::MinOverTime | Function::AvgOverTime) {
         return over_time(points, f);
     }
-    if let Some((_, Point::Histogram(first))) = points.iter().find(|(_, p)| !matches!(p, Point::End)) {
+    if let Some((_, Datum::Histogram(first))) = points.iter().find(|(_, p)| !matches!(p, Datum::End)) {
         // Store histogram points contain interval increases.
         if f != Function::Increase && f != Function::Rate { return Err(QueryError::TypeMismatch); }
+        let first = item.histograms.get(*first).ok_or(QueryError::Invalid)?;
         let mut h = ExpHistogram::new(first.scale(), first.max_buckets());
         for (_, point) in points {
-            if matches!(point, Point::End) { continue; }
-            let Point::Histogram(next) = point else { return Err(QueryError::TypeMismatch); };
+            if matches!(point, Datum::End) { continue; }
+            let Datum::Histogram(next) = point else { return Err(QueryError::TypeMismatch); };
+            let next = item.histograms.get(*next).ok_or(QueryError::Invalid)?;
             histogram::merge(&mut h, next, work)?;
         }
         let per = if f == Function::Rate { window } else { vector::PLAIN_MS };
@@ -476,22 +615,22 @@ fn window_value(points: &[(u64, Point)], f: Function, now: u64, window: u64,
     counter(points, f, now, window)
 }
 
-fn cached_window(cache: &mut HistogramWindow, front_count: &mut usize, item: &Series,
+fn cached_window(cache: &mut HistogramWindow, remaining: &mut usize, item: &Series,
                  from: usize, to: usize, f: Function, now: u64, window: u64,
                  work: &mut usize) -> Result<Option<Value>, QueryError> {
-    if !cache.valid || from < cache.fallback_until { return Ok(None); }
+    if from < cache.fallback_until { return Ok(None); }
     if from >= to || from < cache.start || from >= cache.end {
-        clear_window(cache, front_count, from);
+        clear_window(cache, remaining, from);
         if from >= to { return Ok(None); }
     }
     let points = item.points.get(from..to).ok_or(QueryError::Invalid)?;
     let mut first: Option<&ExpHistogram> = None;
     for (_, point) in points {
-        if let Point::Histogram(histogram) = point {
-            first = Some(histogram);
+        if let Datum::Histogram(histogram) = point {
+            first = item.histograms.get(*histogram);
             break;
         }
-        if !matches!(point, Point::End) { return Ok(None); }
+        if !matches!(point, Datum::End) { return Ok(None); }
     }
     let Some(first) = first else { return Ok(None); };
     if !cache.initialized {
@@ -500,79 +639,71 @@ fn cached_window(cache: &mut HistogramWindow, front_count: &mut usize, item: &Se
         cache.initialized = true;
         cache.start = from;
         cache.end = from;
-        cache.back_from = from;
     } else if first.max_buckets().get() != cache.max_buckets
         || first.zero_threshold().bits() != cache.zero_threshold {
-        clear_window(cache, front_count, from);
-        cache.fallback_until = to;
-        return Ok(None);
+        return uncached(cache, remaining, from, to);
     }
     for i in cache.end..to {
         let Some((_, point)) = item.points.get(i) else { return Err(QueryError::Invalid); };
-        let Point::Histogram(next) = point else {
-            if matches!(point, Point::End) { continue; }
-            clear_window(cache, front_count, from);
-            cache.fallback_until = to;
-            return Ok(None);
+        let Datum::Histogram(next) = point else {
+            if matches!(point, Datum::End) { continue; }
+            return uncached(cache, remaining, from, to);
         };
+        let next = item.histograms.get(*next).ok_or(QueryError::Invalid)?;
         if next.max_buckets().get() != cache.max_buckets
             || next.zero_threshold().bits() != cache.zero_threshold {
-            clear_window(cache, front_count, from);
-            cache.fallback_until = to;
-            return Ok(None);
+            return uncached(cache, remaining, from, to);
         }
-        let copy = copy_histogram(next, work)?;
         if let Some(back) = &mut cache.back_fold {
-            if !merge_cached(back, &copy, work)? {
-                clear_window(cache, front_count, from);
-                cache.fallback_until = to;
-                return Ok(None);
+            let before = vector::histogram_bytes(back);
+            let merged = merge_cached(back, next, work)?;
+            *remaining = remaining.saturating_add(before);
+            if !merged || charge(remaining, vector::histogram_bytes(back)).is_err() {
+                // The old runs were refunded and the new runs were never charged.
+                cache.back_fold = None;
+                return uncached(cache, remaining, from, to);
             }
         } else {
-            cache.back_fold = Some(copy);
+            if charge(remaining, vector::histogram_bytes(next)).is_err() { return uncached(cache, remaining, from, to); }
+            cache.back_fold = Some(copy_histogram(next, work)?);
         }
     }
     cache.end = to;
     let remove = from.checked_sub(cache.start).ok_or(QueryError::Invalid)?;
     for _ in 0..remove {
         let Some((_, point)) = item.points.get(cache.start) else { return Err(QueryError::Invalid); };
-        if matches!(point, Point::Histogram(_)) {
+        if matches!(point, Datum::Histogram(_)) {
             if cache.front.is_empty() {
-                let count = cache.end.checked_sub(cache.back_from).ok_or(QueryError::Invalid)?;
-                let mut suffix: Option<ExpHistogram> = None;
+                // All remaining points are in the back fold. Transfer only
+                // live suffixes, skipping every already expired timestamp.
+                let count = cache.end.checked_sub(from).ok_or(QueryError::Invalid)?;
+                if count > cache.front.capacity() {
+                    let width = std::mem::size_of::<ExpHistogram>();
+                    let old = cache.front.capacity().saturating_mul(width);
+                    if charge(remaining, count.saturating_mul(width)).is_err() { return uncached(cache, remaining, from, to); }
+                    cache.front.try_reserve_exact(count).map_err(|_| QueryError::Allocation)?;
+                    *remaining = remaining.saturating_add(old);
+                }
+                if let Some(h) = &cache.back_fold { *remaining = remaining.saturating_add(vector::histogram_bytes(h)); }
+                cache.back_fold = None;
                 for k in 0..count {
                     let i = cache.end - 1 - k;
                     let Some((_, next_point)) = item.points.get(i) else { return Err(QueryError::Invalid); };
-                    let Point::Histogram(next) = next_point else { continue; };
-                    let copy = copy_histogram(next, work)?;
-                    let joined = match suffix {
-                        None => copy,
-                        Some(old) => {
-                            let mut joined = copy;
-                            if !merge_cached(&mut joined, &old, work)? {
-                                clear_window(cache, front_count, from);
-                                cache.fallback_until = to;
-                                return Ok(None);
-                            }
-                            joined
-                        },
-                    };
-                    if *front_count >= MAX_FRONT_HISTOGRAMS {
-                        clear_window(cache, front_count, from);
-                        cache.fallback_until = to;
-                        return Ok(None);
+                    let Datum::Histogram(next) = next_point else { continue; };
+                    let next = item.histograms.get(*next).ok_or(QueryError::Invalid)?;
+                    let mut joined = copy_histogram(next, work)?;
+                    if let Some(old) = cache.front.last() {
+                        if !merge_cached(&mut joined, old, work)? {
+                            return uncached(cache, remaining, from, to);
+                        }
                     }
-                    let stored = copy_histogram(&joined, work)?;
-                    cache.front.try_push(stored).map_err(|_| QueryError::Allocation)?;
-                    *front_count = front_count.checked_add(1).ok_or(QueryError::Overflow)?;
-                    suffix = Some(joined);
+                    if charge(remaining, vector::histogram_bytes(&joined)).is_err() { return uncached(cache, remaining, from, to); }
+                    cache.front.try_push(joined).map_err(|_| QueryError::Allocation)?;
                 }
-                cache.back_from = cache.end;
-                cache.back_fold = None;
+                cache.start = from;
+                break;
             }
-            if cache.front.pop().is_some() {
-                *front_count = front_count.checked_sub(1).ok_or(QueryError::Invalid)?;
-            }
+            if let Some(h) = cache.front.pop() { *remaining = remaining.saturating_add(vector::histogram_bytes(&h)); }
         }
         cache.start = cache.start.checked_add(1).ok_or(QueryError::Overflow)?;
     }
@@ -580,9 +711,7 @@ fn cached_window(cache: &mut HistogramWindow, front_count: &mut usize, item: &Se
         (Some(front), Some(back)) => {
             let mut joined = copy_histogram(front, work)?;
             if !merge_cached(&mut joined, back, work)? {
-                clear_window(cache, front_count, from);
-                cache.fallback_until = to;
-                return Ok(None);
+                return uncached(cache, remaining, from, to);
             }
             joined
         },
@@ -590,20 +719,63 @@ fn cached_window(cache: &mut HistogramWindow, front_count: &mut usize, item: &Se
         (None, Some(back)) => copy_histogram(back, work)?,
         (None, None) => return Ok(None),
     };
-    let (exact, count) = exact_histogram_sum(points)?;
-    charge(work, histogram::cost(&value))?;
-    value = match ExpHistogram::from_runs(value.scale(), value.max_buckets(), value.zero_threshold(),
-        value.zero_count(), value.positive(), value.negative(), count, exact, value.bounds()) {
-        Ok(histogram) => histogram,
-        Err(metrics_sketch::SketchError::Allocation) => return Err(QueryError::Allocation),
-        Err(_) => {
-            clear_window(cache, front_count, from);
-            cache.fallback_until = to;
-            return window_value(points, f, now, window, work);
-        },
-    };
+    let (exact, count) = exact_histogram_sum(item, points)?;
+    // Only buckets are associative. The direct sum also detects overflow
+    // in an intermediate prefix, even if a later term would cancel it.
+    if exact.bits() != value.sum().bits() || count != value.count() {
+        charge(work, histogram::cost(&value))?;
+        value = match ExpHistogram::from_runs(value.scale(), value.max_buckets(), value.zero_threshold(),
+            value.zero_count(), value.positive(), value.negative(), count, exact, value.bounds()) {
+            Ok(histogram) => histogram,
+            Err(metrics_sketch::SketchError::Allocation) => return Err(QueryError::Allocation),
+            Err(_) => {
+                clear_window(cache, remaining, from);
+                cache.fallback_until = to;
+                return window_value(item, points, f, now, window, work);
+            },
+        };
+    }
     let per = if f == Function::Rate { window } else { vector::PLAIN_MS };
     Ok(Some(Value::Histogram(value, per)))
+}
+
+// As in the direct min/max fold, the later equal value wins, even
+// for opposite signed zeros. Each gauge
+// enters once, then expires at the head or loses to a later, better gauge.
+#[derive(Drop)]
+struct Extrema { next: usize, head: usize, queue: Vec<(usize, Finite)> }
+
+fn extreme(cache: &mut Extrema, item: &Series, from: usize, to: usize, maximum: bool,
+           remaining: &mut usize, work: &mut usize) -> Result<Option<Value>, QueryError> {
+    let queue = &mut cache.queue;
+    for _ in cache.head..queue.len() {
+        if queue.get(cache.head).ok_or(QueryError::Invalid)?.0 >= from { break; }
+        cache.head = cache.head.saturating_add(1);
+    }
+    // Compact only when the expired prefix pays for every move.
+    let live = queue.len().saturating_sub(cache.head);
+    if cache.head > 0 && cache.head >= live {
+        for i in 0..live {
+            let value = *queue.get(cache.head.saturating_add(i)).ok_or(QueryError::Invalid)?;
+            *queue.get_mut(i).ok_or(QueryError::Invalid)? = value;
+        }
+        queue.truncate(live);
+        cache.head = 0;
+    }
+    for i in from.max(cache.next)..to {
+        charge(work, 1)?;
+        let (_, point) = item.points.get(i).ok_or(QueryError::Invalid)?;
+        let Datum::Gauge(x) = point else { continue; };
+        for _ in cache.head..queue.len() {
+            let (_, y) = queue.last().ok_or(QueryError::Invalid)?;
+            if (maximum && x.get() < y.get()) || (!maximum && x.get() > y.get()) { break; }
+            queue.pop();
+        }
+        charge(remaining, vector::growth(queue))?;
+        queue.try_push((i, *x)).map_err(|_| QueryError::Allocation)?;
+    }
+    cache.next = to;
+    Ok(queue.get(cache.head).map(|(_, v)| Value::Number(*v)))
 }
 
 // The bounds of the window, or the point that a plain selector reads at `now`.
@@ -612,12 +784,39 @@ fn recent_bounds(item: &Series, now: u64, stale: u64, window: Option<u64>) -> Re
     let start = match window {
         Some(width) => item.points.partition_point(|(at, _)| *at <= now && now.saturating_sub(*at) >= width),
         None => match end.checked_sub(1).and_then(|last| item.points.get(last)) {
-            Some((at, point)) if !matches!(point, Point::End) && now.saturating_sub(*at) <= stale => end.saturating_sub(1),
+            Some((at, point)) if !matches!(point, Datum::End) && now.saturating_sub(*at) <= stale => end.saturating_sub(1),
             _ => end,
         },
     };
     if item.points.get(start..end).is_none() { return Err(QueryError::Invalid); }
     Ok((start, end))
+}
+
+// Range time is monotone. Each endpoint crosses a timestamp at most
+// once per leaf. The initial searches also skip any pre-window history.
+fn advance(item: &Series, cursor: &mut (usize, usize), now: u64, stale: u64,
+           window: Option<u64>, work: &mut usize) -> Result<(usize, usize), QueryError> {
+    if cursor.1 == 0 {
+        *cursor = recent_bounds(item, now, stale, window)?;
+        return Ok(*cursor);
+    }
+    for (at, _) in item.points.get(cursor.1..).ok_or(QueryError::Invalid)? {
+        if *at > now { break; }
+        charge(work, 1)?;
+        cursor.1 = cursor.1.saturating_add(1);
+    }
+    if let Some(width) = window {
+        for (at, _) in item.points.get(cursor.0..cursor.1).ok_or(QueryError::Invalid)? {
+            if now.saturating_sub(*at) < width { break; }
+            charge(work, 1)?;
+            cursor.0 = cursor.0.saturating_add(1);
+        }
+    } else {
+        let last = cursor.1.saturating_sub(1);
+        let (at, point) = item.points.get(last).ok_or(QueryError::Invalid)?;
+        cursor.0 = if matches!(point, Datum::End) || now.saturating_sub(*at) > stale { cursor.1 } else { last };
+    }
+    Ok(*cursor)
 }
 
 fn sample(item: &Series, name: &str, value: Value, at: u64, work: &mut usize) -> Result<Sample, QueryError> {
@@ -631,7 +830,91 @@ fn sample(item: &Series, name: &str, value: Value, at: u64, work: &mut usize) ->
 // A direct aggregation projects the same labels at every step. Plan only
 // membership here. Values still fold in the order of the live samples.
 #[derive(Drop)]
-struct Grouping<'a> { f: Function, keys: &'a [String], ids: Vec<usize> }
+struct Grouping<'a> { f: Function, keys: &'a [String], ids: Vec<usize>, join: Option<Join> }
+
+#[derive(Drop)]
+struct Join { op: Op, pairs: Vec<(usize, usize)>, quality: DataQuality }
+
+// A pair of plain numeric selectors with unique on() keys can be matched
+// before looking at timestamps. Sparse duplicates, group_left, implicit
+// scopes and mixed kinds need the per-instant cardinality and warning checks.
+fn plan_join(expr: &Expression, selected: &[Option<Scan>], index: usize, series: &[Series],
+             state: SeededState, work: &mut usize) -> Result<Option<Join>, QueryError> {
+    let Some(Node::Leaf(b)) = expr.nodes().get(index.saturating_add(1)) else { return Ok(None); };
+    let Some(Node::Binary(op, m)) = expr.nodes().get(index.saturating_add(2)) else { return Ok(None); };
+    let Some(Node::Call(f, keys)) = expr.nodes().get(index.saturating_add(3)) else { return Ok(None); };
+    if b.window.is_some() || op.set() || !m.on || m.group_left || m.keys.iter().any(|k| k.as_str() == "__name__")
+        || !keys.iter().all(|k| m.keys.contains(k))
+        || !matches!(f, Function::Sum | Function::Avg | Function::Count | Function::Min | Function::Max) { return Ok(None); }
+    let left = selected.get(index).and_then(|s| s.as_ref()).ok_or(QueryError::Invalid)?;
+    let right = selected.get(index.saturating_add(1)).and_then(|s| s.as_ref()).ok_or(QueryError::Invalid)?;
+    if left.ambiguous || right.ambiguous { return Ok(None); }
+    let mut quality = left.quality.union(right.quality);
+    let mut rights = Index::new(state);
+    for (pos, row) in right.indices.iter().enumerate() {
+        let item = series.get(*row).ok_or(QueryError::Invalid)?;
+        quality = quality.union(item.quality);
+        if item.kinds & HISTOGRAM != 0 { return Ok(None); }
+        if rights.insert(index::key(&item.labels, &m.keys, true, "", None), pos, work)?.is_some() { return Ok(None); }
+    }
+    let mut used = Vec::new();
+    used.try_resize(right.indices.len(), false).map_err(|_| QueryError::Allocation)?;
+    let mut pairs = Vec::new();
+    pairs.try_reserve_exact(left.indices.len()).map_err(|_| QueryError::Allocation)?;
+    for (pos, row) in left.indices.iter().enumerate() {
+        let item = series.get(*row).ok_or(QueryError::Invalid)?;
+        quality = quality.union(item.quality);
+        if item.kinds & HISTOGRAM != 0 { return Ok(None); }
+        let key = index::key(&item.labels, &m.keys, true, "", None);
+        if let index::Found::One(i) = rights.find_key(&key, work)? {
+            if std::mem::replace(used.get_mut(i).ok_or(QueryError::Invalid)?, true) { return Ok(None); }
+            pairs.try_push((pos, *right.indices.get(i).ok_or(QueryError::Invalid)?)).map_err(|_| QueryError::Allocation)?;
+        }
+    }
+    Ok(Some(Join { op: *op, pairs, quality }))
+}
+
+fn joined(plan: &Grouping, join: &Join, left: &Scan, series: &[Series], cursors: &mut [(usize, usize)],
+          now: u64, stale: u64, work: &mut usize) -> Result<Vector, QueryError> {
+    let mut groups = Groups::new();
+    let mut quality = join.quality;
+    // Use the left selector's cursor pair for the two plain selectors.
+    // Both are monotone even when just one side is fresh this step.
+    for (pos, peer) in &join.pairs {
+        let item = series.get(*left.indices.get(*pos).ok_or(QueryError::Invalid)?).ok_or(QueryError::Invalid)?;
+        let other = series.get(*peer).ok_or(QueryError::Invalid)?;
+        let (x, y) = cursors.get_mut(*pos).ok_or(QueryError::Invalid)?;
+        charge(work, 4)?;
+        let Some(a) = current(item, x, now, stale, work)? else { continue; };
+        let Some(b) = current(other, y, now, stale, work)? else { continue; };
+        let result = match vector::arithmetic(join.op, a, b, work) {
+            Ok(v) => v,
+            Err(QueryError::Overflow) => {
+                quality = quality.union(DataQuality::OVERFLOW_EXCLUDED);
+                continue;
+            },
+            Err(error) => return Err(error),
+        };
+        let id = plan.ids.get(*pos).ok_or(QueryError::Invalid)?;
+        groups.add(plan.f, plan.keys, *id, &item.labels, "", result, now, work)?;
+    }
+    groups.finish(plan.f, quality)
+}
+
+fn current(item: &Series, end: &mut usize, now: u64, stale: u64, work: &mut usize) -> Result<Option<Finite>, QueryError> {
+    for (at, _) in item.points.get(*end..).ok_or(QueryError::Invalid)? {
+        if *at > now { break; }
+        charge(work, 1)?;
+        *end = end.saturating_add(1);
+    }
+    let Some((at, point)) = end.checked_sub(1).and_then(|at| item.points.get(at)) else { return Ok(None); };
+    if now.saturating_sub(*at) > stale { return Ok(None); }
+    match point {
+        Datum::Counter(x, _, _) | Datum::Increase(_, x, _, _) => Ok(Finite::from_bits(x.bits())),
+        Datum::Gauge(x) => Ok(Some(*x)),
+        _ => Ok(None),
+    }
+}
 
 fn groupings<'a>(expr: &'a Expression, selected: &[Option<Scan>], state: SeededState, series: &[Series],
                  work: &mut usize) -> Result<Vec<Option<Grouping<'a>>>, QueryError> {
@@ -639,9 +922,12 @@ fn groupings<'a>(expr: &'a Expression, selected: &[Option<Scan>], state: SeededS
     for (index, node) in expr.nodes().iter().enumerate() {
         let mut plan = None;
         if let Node::Leaf(leaf) = node {
-            let after = index.saturating_add(if leaf.window.is_some() { 2 } else { 1 });
+            let join = if leaf.window.is_none() { plan_join(expr, selected, index, series, state, work)? } else { None };
+            let after = index.saturating_add(if join.is_some() { 3 } else if leaf.window.is_some() { 2 } else { 1 });
             if let Some(Node::Call(f, keys)) = expr.nodes().get(after) {
-                if matches!(f, Function::Sum | Function::Avg | Function::Count | Function::Min | Function::Max) {
+                if matches!(f, Function::TopK(_)) && keys.is_empty() && leaf.window.is_none() {
+                    plan = Some(Grouping { f: *f, keys, ids: Vec::new(), join: None });
+                } else if matches!(f, Function::Sum | Function::Avg | Function::Count | Function::Min | Function::Max) {
                     let scan = selected.get(index).and_then(|s| s.as_ref()).ok_or(QueryError::Invalid)?;
                     let mut groups = Index::new(state);
                     let mut ids = Vec::new();
@@ -653,7 +939,7 @@ fn groupings<'a>(expr: &'a Expression, selected: &[Option<Scan>], state: SeededS
                         let id = groups.insert(k, pos, work)?.unwrap_or(pos);
                         ids.try_push(id).map_err(|_| QueryError::Allocation)?;
                     }
-                    plan = Some(Grouping { f: *f, keys, ids });
+                    plan = Some(Grouping { f: *f, keys, ids, join });
                 }
             }
         }
@@ -666,9 +952,18 @@ fn read(leaf: &Selector, call: Option<Function>, scan: &Scan, plan: Option<&Grou
         now: u64, stale: u64, work: &mut usize, mut cache: Option<&mut RangeCache>) -> Result<Vector, QueryError> {
     let mut out = Vector::new(false);
     let mut groups = Groups::new();
+    let mut best = Vec::new();
+    let mut numeric = false;
     let mut skipped = false;
     let mut usable = false;
     out.quality = scan.quality;
+    if let Some(plan) = plan {
+        if let Some(join) = &plan.join {
+            let range = cache.as_mut().ok_or(QueryError::Invalid)?;
+            let cursors = range.cursors.get_mut(leaf_index).ok_or(QueryError::Invalid)?;
+            return joined(plan, join, scan, series, cursors, now, stale, work);
+        }
+    }
     let mut seen = Index::new(state);
     for series_pos in 0..scan.indices.len() {
         let index = scan.indices.get(series_pos).ok_or(QueryError::Invalid)?;
@@ -676,47 +971,47 @@ fn read(leaf: &Selector, call: Option<Function>, scan: &Scan, plan: Option<&Grou
         out.quality = out.quality.union(item.quality);
         // A series of the right kind counts even while it has no points here.
         if item.kinds & readable(call) != 0 { usable = true; }
-        let (from, to) = recent_bounds(item, now, stale, leaf.window)?;
+        let (from, to) = if let Some(range) = cache.as_mut() {
+            let cursor = range.cursors.get_mut(leaf_index).and_then(|v| v.get_mut(series_pos)).ok_or(QueryError::Invalid)?;
+            advance(item, cursor, now, stale, leaf.window, work)?
+        } else { recent_bounds(item, now, stale, leaf.window)? };
         let points = item.points.get(from..to).ok_or(QueryError::Invalid)?;
-        charge(work, points.len().saturating_add(1))?;
+        let exact = cache.is_some() && leaf.window.is_some() && call.is_some() && exact_window(points);
         let mut kinds = 0u8;
-        for (_, point) in points { kinds |= point.kind(); }
-        if kinds == 0 {
-            if let Some(range_cache) = cache.as_mut() {
-                if let Some(caches) = range_cache.leaves.get_mut(leaf_index).and_then(|entry| entry.as_mut()) {
-                    if let Some(entry) = caches.get_mut(series_pos) {
-                        if let Some(window_cache) = entry.as_mut() { clear_window(window_cache, &mut range_cache.front_count, from); }
-                    }
-                }
-            }
-            continue;
-        }
-        if kinds != HISTOGRAM {
-            if let Some(range_cache) = cache.as_mut() {
-                if let Some(caches) = range_cache.leaves.get_mut(leaf_index).and_then(|entry| entry.as_mut()) {
-                    if let Some(entry) = caches.get_mut(series_pos) {
-                        if let Some(window_cache) = entry.as_mut() { clear_window(window_cache, &mut range_cache.front_count, from); }
-                    }
+        let mut cached = None;
+        if let Some(range) = cache.as_mut() {
+            if item.kinds == GAUGE {
+                if let Some(queue) = range.extrema.get_mut(leaf_index).and_then(|v| v.get_mut(series_pos)) {
+                    charge(work, 1)?;
+                    cached = extreme(queue, item, from, to, call == Some(Function::MaxOverTime), &mut range.remaining, work)?;
+                    if cached.is_none() { continue; }
+                    kinds = GAUGE;
                 }
             }
         }
+        if exact {
+            charge(work, 1usize.saturating_add(points.len().min(2)))?;
+            if !points.is_empty() { kinds = COUNTER; }
+        } else if cached.is_none() {
+            charge(work, points.len().saturating_add(1))?;
+            for (_, point) in points { kinds |= point.kind(); }
+        }
+        if let Some(range) = cache.as_mut() {
+            if let Some(hist) = range.leaves.get_mut(leaf_index).and_then(|windows| windows.get_mut(series_pos)) {
+                if kinds == HISTOGRAM {
+                    if let (Some(window), Some(f)) = (leaf.window, call) {
+                        cached = cached_window(hist, &mut range.remaining, item, from, to, f, now, window, work)?;
+                    }
+                } else if hist.initialized { clear_window(hist, &mut range.remaining, from); }
+            }
+        }
+        if kinds == 0 { continue; }
         if kinds & readable(call) != kinds || !matches!(kinds, COUNTER | GAUGE | HISTOGRAM) { skipped = true; continue; }
         if let (Some(window), Some(f)) = (leaf.window, call) {
-            let mut cached = None;
-            if matches!(f, Function::Rate | Function::Increase) && item.kinds & HISTOGRAM != 0 {
-                if let Some(range_cache) = cache.as_mut() {
-                    if let Some(caches) = range_cache.leaves.get_mut(leaf_index).and_then(|entry| entry.as_mut()) {
-                        if let Some(entry) = caches.get_mut(series_pos) {
-                            if let Some(window_cache) = entry.as_mut() {
-                            cached = cached_window(window_cache, &mut range_cache.front_count, item, from, to, f, now, window, work)?;
-                            }
-                        }
-                    }
-                }
-            }
             let Some(value) = match cached {
                 Some(value) => Some(value),
-                None => window_value(points, f, now, window, work)?,
+                None if exact => exact_rate(points, f, now, window)?,
+                None => window_value(item, points, f, now, window, work)?,
             } else { continue; };
             // Dropping different names can make duplicates that the scan didn't see.
             if (leaf.name.is_empty() || scan.ambiguous) && seen.insert(item.key(""), *index, work)?.is_some() {
@@ -732,14 +1027,30 @@ fn read(leaf: &Selector, call: Option<Function>, scan: &Scan, plan: Option<&Grou
             return Err(QueryError::Invalid);
         }
         for (at, point) in points {
-            if matches!(point, Point::End) { continue; }
+            if matches!(point, Datum::End) { continue; }
             let at = if leaf.window.is_some() { *at } else { now };
-            let value = point_value(point, work)?;
+            if let Some(Function::TopK(k)) = plan.map(|p| p.f) {
+                if matches!(point, Datum::Histogram(_)) { skipped = true; continue; }
+                let Value::Number(value) = point_value(item, point, work)? else { return Err(QueryError::Invalid); };
+                numeric = true;
+                vector::retain(&mut best, k as usize, vector::Rank { row: *index, value }, work)?;
+                continue;
+            }
+            let value = point_value(item, point, work)?;
             if let Some(plan) = plan {
                 let id = plan.ids.get(series_pos).ok_or(QueryError::Invalid)?;
                 groups.add(plan.f, plan.keys, *id, &item.labels, &item.name, value, at, work)?;
             } else { out.append(sample(item, &item.name, value, at, work)?)?; }
         }
+    }
+    if matches!(plan.map(|p| p.f), Some(Function::TopK(_))) {
+        vector::ranked(&mut best, work)?;
+        for rank in best {
+            let item = series.get(rank.row).ok_or(QueryError::Invalid)?;
+            out.append(sample(item, &item.name, Value::Number(rank.value), now, work)?)?;
+        }
+        out.finish_kinds(skipped, numeric)?;
+        return Ok(out);
     }
     out.finish_kinds(skipped, usable)?;
     if let Some(plan) = plan { return groups.finish(plan.f, out.quality); }
@@ -768,6 +1079,9 @@ fn scans(expr: &Expression, grant: &Grant, scope: Option<&ScopeSelector>, state:
 fn instant(expr: &Expression, selected: &[Option<Scan>], plans: &[Option<Grouping>], state: SeededState, series: &[Series],
            at: u64, stale: u64, work: &mut usize, mut cache: Option<&mut RangeCache>) -> Result<Vector, QueryError> {
     let mut stack: Vec<Vector> = Vec::new();
+    // The stack holds at most one answer's worth of live intermediate rows.
+    // A single operator separately bounds its operands, scratch and result.
+    let mut held = 0usize;
     let mut consumed = 0usize;
     for (index, node) in expr.nodes().iter().enumerate() {
         if consumed > 0 { consumed = consumed.saturating_sub(1); continue; }
@@ -782,7 +1096,7 @@ fn instant(expr: &Expression, selected: &[Option<Scan>], plans: &[Option<Groupin
                     }
                 }
                 let plan = plans.get(index).and_then(|entry| entry.as_ref());
-                if plan.is_some() { consumed = consumed.saturating_add(1); }
+                if let Some(p) = plan { consumed = consumed.saturating_add(if p.join.is_some() { 3 } else { 1 }); }
                 let result = if let Some(range_cache) = cache.as_mut() {
                     let range_cache = &mut **range_cache;
                     read(leaf, function, selected.get(index).and_then(|s| s.as_ref()).ok_or(QueryError::Invalid)?,
@@ -795,14 +1109,18 @@ fn instant(expr: &Expression, selected: &[Option<Scan>], plans: &[Option<Groupin
             },
             Node::Call(f, keys) => {
                 let input = stack.pop().ok_or(QueryError::Invalid)?;
+                held = held.checked_sub(input.bytes()).ok_or(QueryError::Invalid)?;
                 vector::apply(*f, keys, input, expr.selector(index.saturating_sub(1)), at, state, work)?
             },
             Node::Binary(op, matching) => {
                 let b = stack.pop().ok_or(QueryError::Invalid)?;
                 let a = stack.pop().ok_or(QueryError::Invalid)?;
+                held = held.checked_sub(a.bytes().saturating_add(b.bytes())).ok_or(QueryError::Invalid)?;
                 vector::binary(*op, matching, a, b, state, work)?
             },
         };
+        held = held.saturating_add(result.bytes());
+        if held > MAX_OUTPUT_BYTES { return Err(QueryError::Limit); }
         stack.try_push(result).map_err(|_| QueryError::Allocation)?;
     }
     stack.pop().ok_or(QueryError::Invalid)
@@ -822,58 +1140,55 @@ pub fn evaluate_instant(expr: &Expression, grant: &Grant, scope: Option<&ScopeSe
     instant(expr, &selected, &[], state, series, at, stale_ms, &mut work, None)
 }
 
-fn build_range_cache(expr: &Expression, selected: &[Option<Scan>], series: &[Series]) -> Result<Option<RangeCache>, QueryError> {
-    let mut needed = false;
-    for (index, node) in expr.nodes().iter().enumerate() {
-        let Node::Leaf(leaf) = node else { continue; };
-        let Some(Node::Call(call, _)) = expr.nodes().get(index.saturating_add(1)) else { continue; };
-        if leaf.window.is_none() || !matches!(call, Function::Rate | Function::Increase) { continue; }
-        let Some(scan) = selected.get(index).and_then(|entry| entry.as_ref()) else { continue; };
-        for selected_index in &scan.indices {
-            let item = series.get(*selected_index).ok_or(QueryError::Invalid)?;
-            if item.kinds & HISTOGRAM != 0 { needed = true; }
-        }
-    }
-    if !needed { return Ok(None); }
+fn build_range_cache(expr: &Expression, selected: &[Option<Scan>], series: &[Series]) -> Result<RangeCache, QueryError> {
     let mut leaves = Vec::new();
+    let mut extrema = Vec::new();
+    let mut cursors = Vec::new();
+    let mut remaining = MAX_OUTPUT_BYTES;
+    charge(&mut remaining, expr.node_count().saturating_mul(std::mem::size_of::<Vec<HistogramWindow>>()).saturating_mul(3))?;
+    extrema.try_reserve_exact(expr.node_count()).map_err(|_| QueryError::Allocation)?;
+    leaves.try_reserve_exact(expr.node_count()).map_err(|_| QueryError::Allocation)?;
+    cursors.try_reserve_exact(expr.node_count()).map_err(|_| QueryError::Allocation)?;
     for (index, node) in expr.nodes().iter().enumerate() {
-        let mut leaf_cache = None;
+        let mut windows = Vec::new();
+        let mut queues = Vec::new();
+        let mut bounds = Vec::new();
         if let Node::Leaf(leaf) = node {
-            let mut function = None;
-            if leaf.window.is_some() {
-                if let Some(Node::Call(call, _)) = expr.nodes().get(index.saturating_add(1)) {
-                    function = Some(*call);
+            let scan = selected.get(index).and_then(|s| s.as_ref()).ok_or(QueryError::Invalid)?;
+            let count = scan.indices.len();
+            charge(&mut remaining, count.saturating_mul(std::mem::size_of::<(usize, usize)>()))?;
+            bounds.try_resize(count, (0usize, 0usize)).map_err(|_| QueryError::Allocation)?;
+            if leaf.window.is_some() && matches!(expr.nodes().get(index.saturating_add(1)),
+                 Some(Node::Call(Function::MinOverTime | Function::MaxOverTime, _))) {
+                charge(&mut remaining, count.saturating_mul(std::mem::size_of::<Extrema>()))?;
+                queues.try_reserve_exact(count).map_err(|_| QueryError::Allocation)?;
+                for _ in 0..count {
+                    queues.try_push(Extrema { next: 0, head: 0, queue: Vec::new() }).map_err(|_| QueryError::Allocation)?;
                 }
             }
-            if leaf.window.is_some() && matches!(function, Some(Function::Rate | Function::Increase)) {
-                if let Some(scan) = selected.get(index).and_then(|entry| entry.as_ref()) {
-                    let mut series_cache = Vec::new();
-                    for selected_index in &scan.indices {
-                        let item = series.get(*selected_index).ok_or(QueryError::Invalid)?;
-                        if item.kinds & HISTOGRAM != 0 {
-                            series_cache.try_push(Some(HistogramWindow {
-                                start: 0,
-                                end: 0,
-                                back_from: 0,
-                                front: Vec::new(),
-                                back_fold: None,
-                                max_buckets: 0,
-                                zero_threshold: 0,
-                                fallback_until: 0,
-                                initialized: false,
-                                valid: true,
-                            })).map_err(|_| QueryError::Allocation)?;
-                        } else {
-                            series_cache.try_push(None).map_err(|_| QueryError::Allocation)?;
-                        }
+            if leaf.window.is_some() && matches!(expr.nodes().get(index.saturating_add(1)),
+                 Some(Node::Call(Function::Rate | Function::Increase, _))) {
+                let mut needed = false;
+                for row in &scan.indices {
+                    if series.get(*row).ok_or(QueryError::Invalid)?.kinds & HISTOGRAM != 0 { needed = true; break; }
+                }
+                if needed {
+                    charge(&mut remaining, count.saturating_mul(std::mem::size_of::<HistogramWindow>()))?;
+                    windows.try_reserve_exact(count).map_err(|_| QueryError::Allocation)?;
+                    for _ in 0..count {
+                        windows.try_push(HistogramWindow {
+                            start: 0, end: 0, front: Vec::new(), back_fold: None,
+                            max_buckets: 0, zero_threshold: 0, fallback_until: 0, initialized: false,
+                        }).map_err(|_| QueryError::Allocation)?;
                     }
-                    leaf_cache = Some(series_cache);
                 }
             }
         }
-        leaves.try_push(leaf_cache).map_err(|_| QueryError::Allocation)?;
+        extrema.try_push(queues).map_err(|_| QueryError::Allocation)?;
+        leaves.try_push(windows).map_err(|_| QueryError::Allocation)?;
+        cursors.try_push(bounds).map_err(|_| QueryError::Allocation)?;
     }
-    Ok(Some(RangeCache { leaves, front_count: 0 }))
+    Ok(RangeCache { leaves, cursors, extrema, remaining })
 }
 
 // A plain selector keeps its identity through every step. The scan has checked
@@ -890,7 +1205,8 @@ fn plain_range(scan: &Scan, series: &[Series], start: u64, end: u64, step: u64, 
         cursors.try_push((next, None)).map_err(|_| QueryError::Allocation)?;
     }
     let mut now = start;
-    for _ in 0..MAX_OUTPUT {
+    for _ in 0..MAX_STEPS {
+        charge(work, 1)?;
         for (pos, (next, row)) in cursors.iter_mut().enumerate() {
             charge(work, 1)?;
             let index = scan.indices.get(pos).ok_or(QueryError::Invalid)?;
@@ -901,7 +1217,7 @@ fn plain_range(scan: &Scan, series: &[Series], start: u64, end: u64, step: u64, 
                 *next = next.saturating_add(1);
             }
             let Some((ts, point)) = next.checked_sub(1).and_then(|last| item.points.get(last)) else { continue; };
-            if matches!(point, Point::End) || now.saturating_sub(*ts) > stale { continue; }
+            if matches!(point, Datum::End) || now.saturating_sub(*ts) > stale { continue; }
             charge(work, 1)?;
             let at = match row {
                 Some(row) => *row,
@@ -913,7 +1229,7 @@ fn plain_range(scan: &Scan, series: &[Series], start: u64, end: u64, step: u64, 
                     at
                 },
             };
-            out.push(at, now, point_value(point, work)?)?;
+            out.push(at, now, point_value(item, point, work)?)?;
         }
         if end.saturating_sub(now) < step { return Ok(out); }
         now = now.checked_add(step).ok_or(QueryError::Overflow)?;
@@ -948,12 +1264,10 @@ pub fn evaluate_range(expr: &Expression, grant: &Grant, scope: Option<&ScopeSele
     let mut skipped = false;
     let mut usable = false;
     let mut at = start;
-    for _ in 0..MAX_OUTPUT {
+    for _ in 0..MAX_STEPS {
+        charge(&mut work, 1)?;
         // A step without a usable kind fails the query only if every step is like that.
-        let row = match cache.as_mut() {
-            Some(range_cache) => instant(expr, &selected, &plans, state, series, at, stale_ms, &mut work, Some(range_cache)),
-            None => instant(expr, &selected, &plans, state, series, at, stale_ms, &mut work, None),
-        };
+        let row = instant(expr, &selected, &plans, state, series, at, stale_ms, &mut work, Some(&mut cache));
         match row {
             Ok(row) => {
                 usable = usable || row.usable || !row.samples.is_empty();

@@ -215,27 +215,37 @@ fn advance(machine: &Regex, active: &mut Frontier, next: &mut Frontier, ch: Opti
     Ok(false)
 }
 
+// Reuse the two sparse sets for every matcher in one authorized scan.
+// Membership checks the slot against the live prefix, so resetting count
+// invalidates every old entry, including after a short-circuit mismatch.
+#[derive(Drop)]
+pub(crate) struct Scratch { first: Frontier, second: Frontier }
+
+impl Scratch {
+    pub(crate) fn new() -> Scratch { Scratch { first: Frontier::new(), second: Frontier::new() } }
+}
+
 /// Matches the whole value under a budget of its own.
 pub fn is_match(machine: &Regex, value: &str) -> Result<bool, QueryError> {
     let mut left = MAX_MATCH_STEPS;
-    search(machine, value, &mut left)
+    search(machine, value, &mut left, &mut Scratch::new())
 }
 
 /// Matches the whole value and takes every step from `left`. One match never takes more than MAX_MATCH_STEPS.
-pub(crate) fn search(machine: &Regex, value: &str, left: &mut usize) -> Result<bool, QueryError> {
+pub(crate) fn search(machine: &Regex, value: &str, left: &mut usize, scratch: &mut Scratch) -> Result<bool, QueryError> {
     if value.len() > metrics_core::scope::MAX_SCOPE_BYTES { return Err(QueryError::Limit); }
     let budget = (*left).min(MAX_MATCH_STEPS);
     let mut rest = budget;
-    let result = run(machine, value, &mut rest);
+    let result = run(machine, value, &mut rest, scratch);
     *left = left.saturating_sub(budget.saturating_sub(rest));
     result
 }
 
-fn run(machine: &Regex, value: &str, left: &mut usize) -> Result<bool, QueryError> {
-    let mut first = Frontier::new();
-    let mut second = Frontier::new();
-    let mut active = &mut first;
-    let mut next = &mut second;
+fn run(machine: &Regex, value: &str, left: &mut usize, scratch: &mut Scratch) -> Result<bool, QueryError> {
+    let mut active = &mut scratch.first;
+    let mut next = &mut scratch.second;
+    active.count = 0;
+    next.count = 0;
     active.add(machine.states.len().checked_sub(1).ok_or(QueryError::Invalid)?)?;
     for ch in value.chars() {
         advance(machine, active, next, Some(ch), left)?;

@@ -600,7 +600,7 @@ describe("moq-metrics", { concurrency: true }, () => {
 				assert.deepEqual(points.body.data.result.map((row) => row.metric.instance).sort(), expected);
 			}
 		}
-		// The full tenant set exceeds MAX_SERIES. Only two series match this union.
+		// The full tenant set exceeds the HTTP result limit. Only two series match this union.
 		const pair = ['frames{instance="0"}', 'load{instance="9"}'];
 		const union = await get("operator", "query?query=" + encodeURIComponent(pair.join(" or ")));
 		assert.equal(union.status, 200, union.text);
@@ -617,9 +617,18 @@ describe("moq-metrics", { concurrency: true }, () => {
 		assert.equal(expensive.status, 422);
 		assert.equal(expensive.body.error, "limit");
 		const now = Math.ceil(state.now_ms / 1000);
-		const large = await get("reader", "query_range?query=frames&start=" + now + "&end=" + (now + 200) + "&step=1");
-		assert.equal(large.status, 422);
-		assert.equal(large.body.error, "limit");
+		// Two valid readers may each serve more than 65,536 points.
+		const large = (span) => get("reader", "query_range?" + new URLSearchParams({
+			query: "frames", start: now, end: now + span, step: 1, lookback_delta: "4h",
+		}));
+		for (const answer of await Promise.all([large(239), large(239)])) {
+			assert.equal(answer.status, 200, answer.text);
+			assert.equal(answer.body.data.result.length, 513);
+			assert.ok(answer.body.data.result.every((row) => row.values.length === 240));
+		}
+		const rejected = await large(10_000);
+		assert.equal(rejected.status, 422);
+		assert.equal(rejected.body.error, "limit");
 		await stop(server);
 	});
 

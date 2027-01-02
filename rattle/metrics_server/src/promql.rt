@@ -65,8 +65,16 @@ fn scan(grant: &Grant, role: PrincipalRole, leaves: &[&Selector], metric: Option
 
 // Merge storage kinds into one chronological Prometheus identity. At a simultaneous
 // collision keep one stable native kind and report the discarded competing value.
-fn samples(frame: &RangeFrame, chunks: &[usize], out: &mut Series, quality: &mut DataQuality) -> Result<(), QueryError> {
+fn samples(frame: &RangeFrame, chunks: &[usize], out: &mut Series, quality: &mut DataQuality, left: usize) -> Result<(), QueryError> {
+    let mut count = 0usize;
+    for index in chunks {
+        let chunk = &frame.series().get(*index).ok_or(QueryError::Invalid)?.chunk;
+        count = count.saturating_add(chunk.timestamps().len()).saturating_add(chunk.ends().len());
+    }
+    out.reserve_points(count, left)?;
     let mut order = Vec::new();
+    if count.saturating_mul(std::mem::size_of::<(u64, bool, u8, usize, usize)>()) > MAX_ANSWER { return Err(QueryError::Limit); }
+    order.try_reserve_exact(count).map_err(|_| QueryError::Allocation)?;
     for index in chunks {
         let chunk = &frame.series().get(*index).ok_or(QueryError::Invalid)?.chunk;
         let kind = chunk.kind() as u8;
@@ -132,13 +140,12 @@ fn convert(frame: RangeFrame) -> Result<Input, QueryError> {
     for (_, mark) in frame.quality() { quality = quality.union(*mark); }
     let mut series = Vec::new();
     if frame.series().len() > MAX_SERIES { return Err(QueryError::Limit); }
-    let mut left = MAX_ANSWER;
+    let mut left = eval::MAX_INPUT_BYTES;
     let mut projected = Vec::new();
     for (index, item) in frame.series().iter().enumerate() {
         let Some(row) = project(item.scope.as_ref(), item.class, &item.metric, &item.labels, &mut quality)? else { continue; };
-        let mut width = item.metric.len();
-        for (key, value) in row.pairs() { width = width.saturating_add(key.len()).saturating_add(value.len()); }
-        left = left.checked_sub(width).ok_or(QueryError::Limit)?;
+        // Projected identities live through conversion, even before coalescing kinds.
+        left = left.checked_sub(row.heap_bytes()).ok_or(QueryError::Limit)?;
         projected.try_push((Some(row), index, prom_json::kind(item.chunk.kind()))).map_err(|_| QueryError::Allocation)?;
     }
     let mut order = Vec::new();
@@ -154,9 +161,14 @@ fn convert(frame: RangeFrame) -> Result<Input, QueryError> {
         groups.last_mut().ok_or(QueryError::Invalid)?.1.try_push(index).map_err(|_| QueryError::Allocation)?;
         last = Some(key);
     }
+    let slots = groups.len().saturating_mul(std::mem::size_of::<Series>());
+    left = left.checked_sub(slots).ok_or(QueryError::Limit)?;
+    series.try_reserve_exact(groups.len()).map_err(|_| QueryError::Allocation)?;
     for (at, chunks) in groups {
         let mut row = projected.get_mut(at).ok_or(QueryError::Invalid)?.0.take().ok_or(QueryError::Invalid)?;
-        samples(&frame, &chunks, &mut row, &mut quality)?;
+        let header = row.heap_bytes();
+        samples(&frame, &chunks, &mut row, &mut quality, left)?;
+        left = left.checked_sub(row.heap_bytes().saturating_sub(header)).ok_or(QueryError::Limit)?;
         series.try_push(row).map_err(|_| QueryError::Allocation)?;
     }
     Ok(Input { series, quality })
@@ -221,17 +233,23 @@ impl<'a> Reader<'a> {
         let mut quality = catalog.quality;
         let mut series = Vec::new();
         let mut types = Vec::new();
+        let mut left = eval::MAX_INPUT_BYTES;
         for item in &catalog.series {
             if let Some(row) = project(item.scope.as_ref(), item.class, &item.metric, &item.labels, &mut quality).map_err(query)? {
                 if params.endpoint == Endpoint::Metadata {
                     types.try_push((item.metric.as_str(), prom_json::kind(item.kind))).map_err(|_| query(QueryError::Allocation))?;
-                } else { series.try_push(row).map_err(|_| query(QueryError::Allocation))?; }
+                } else {
+                    let bytes = row.heap_bytes().saturating_add(std::mem::size_of::<Series>().saturating_mul(2));
+                    left = left.checked_sub(bytes).ok_or(query(QueryError::Limit))?;
+                    series.try_push(row).map_err(|_| query(QueryError::Allocation))?;
+                }
             }
         }
         if params.endpoint == Endpoint::Metadata {
             return Ok(Some(prom_json::descriptions(params, types, quality).map_err(query)?));
         }
-        let mut selected = [false; MAX_SERIES];
+        let mut selected = Vec::new();
+        selected.try_resize(series.len(), false).map_err(|_| query(QueryError::Allocation))?;
         let mut work = MAX_WORK;
         for leaf in leaves {
             let matched = eval::scan_raw_series(self.grant, scan.selector(), leaf, self.store.seeds, &series, &mut work).map_err(query)?;

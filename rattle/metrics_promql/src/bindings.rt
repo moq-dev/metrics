@@ -11,18 +11,21 @@ use metrics_sketch::ExpHistogram;
 use std::num::casts::FloatCast;
 
 #[derive(Drop)]
-pub struct Input { state: SeededState, series: Vec<Series>, points: usize }
+pub struct Input { state: SeededState, series: Vec<Series>, points: usize, remaining: usize }
 
 impl Input {
     /// Supply process-local random words, independent of the input.
     pub fn new(key0: u64, key1: u64) -> Option<Input> {
-        Some(Input { state: SeededState::new(HashSeed::new(key0, key1)?), series: Vec::new(), points: 0 })
+        Some(Input { state: SeededState::new(HashSeed::new(key0, key1)?), series: Vec::new(), points: 0, remaining: eval::MAX_INPUT_BYTES })
     }
     pub fn add(&mut self, item: Series) -> Result<(), QueryError> {
         let size = self.points.checked_add(item.len()).ok_or(QueryError::Limit)?;
         if self.series.len() >= MAX_SERIES || size > MAX_POINTS { return Err(QueryError::Limit); }
+        let bytes = item.heap_bytes().saturating_add(vector::growth(&self.series));
+        let remaining = self.remaining.checked_sub(bytes).ok_or(QueryError::Limit)?;
         self.series.try_push(item).map_err(|_| QueryError::Allocation)?;
         self.points = size;
+        self.remaining = remaining;
         Ok(())
     }
 }

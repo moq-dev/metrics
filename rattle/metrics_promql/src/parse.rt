@@ -15,17 +15,41 @@ pub struct Matcher {
     pub(crate) value: String,
     pub(crate) negative: bool,
     pub(crate) regex: Option<Regex>,
+    pattern: Pattern,
     // Whether a series without the label passes.
     pub(crate) accepts_missing: bool,
 }
 
+pub(crate) fn simple(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '/')
+}
+
+#[derive(Copy, Clone, Drop)]
+enum Pattern { Literal, Prefix, Suffix, Alternatives, Machine }
+
+fn pattern(text: &str) -> Pattern {
+    if simple(text) { return Pattern::Literal; }
+    if text.strip_suffix(".*").is_some_and(|s| simple(s)) { return Pattern::Prefix; }
+    if text.strip_prefix(".*").is_some_and(|s| simple(s)) { return Pattern::Suffix; }
+    if text.contains('|') && text.split('|').all(|s| simple(s)) { return Pattern::Alternatives; }
+    Pattern::Machine
+}
+
 impl Matcher {
-    /// Takes the steps of the match from `work`.
-    pub(crate) fn accepts(&self, text: &str, work: &mut usize) -> Result<bool, QueryError> {
+    pub(crate) fn accepts(&self, text: &str, work: &mut usize, scratch: &mut regex::Scratch) -> Result<bool, QueryError> {
         *work = work.checked_sub(1).ok_or(QueryError::Limit)?;
-        let yes = match &self.regex {
-            Some(machine) => regex::search(machine, text, work)?,
-            None => text == self.value.as_str(),
+        let source = self.value.as_str();
+        // Still compile every regex under the NFA limit. Simple patterns
+        // examine at most one pattern's worth of literal bytes per input.
+        if self.regex.is_some() && !matches!(self.pattern, Pattern::Machine) {
+            *work = work.checked_sub(source.len()).ok_or(QueryError::Limit)?;
+        }
+        let yes = match self.pattern {
+            Pattern::Literal => text == source,
+            Pattern::Prefix => text.starts_with(source.strip_suffix(".*").ok_or(QueryError::Invalid)?),
+            Pattern::Suffix => text.ends_with(source.strip_prefix(".*").ok_or(QueryError::Invalid)?),
+            Pattern::Alternatives => source.split('|').any(|s| s == text),
+            Pattern::Machine => regex::search(self.regex.as_ref().ok_or(QueryError::Invalid)?, text, work, scratch)?,
         };
         Ok(yes != self.negative)
     }
@@ -238,9 +262,12 @@ impl<'a> Tokens<'a> {
                     if !name.is_empty() || !valid_text(&value, MAX_NAME_BYTES) { return Err(QueryError::Invalid); }
                     name = value;
                 } else {
-                    let mut matcher = Matcher { key: own(key)?, value, negative, regex, accepts_missing: false };
-                    let mut steps = regex::MAX_MATCH_STEPS;
-                    matcher.accepts_missing = matcher.accepts("", &mut steps)?;
+                    let pattern = if regex.is_some() { pattern(&value) } else { Pattern::Literal };
+                    let accepts_missing = match &regex {
+                        Some(machine) => regex::is_match(machine, "")?,
+                        None => value.is_empty(),
+                    } != negative;
+                    let matcher = Matcher { key: own(key)?, value, negative, regex, pattern, accepts_missing };
                     if !matcher.accepts_missing { restrictive = true; }
                     matchers.try_push(matcher).map_err(|_| QueryError::Allocation)?;
                 }

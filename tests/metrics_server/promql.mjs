@@ -6,12 +6,12 @@ import { join } from "node:path";
 import { load } from "../../js/metrics/generated/index.mjs";
 import { ask, call, fresh, health, start, stop } from "./host.mjs";
 
-function record(time, frames) {
+function record(time, frames, sequence) {
 	const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32LE(n >>> 0); return b; };
 	const u64 = (n) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return b; };
 	const sized = (b) => Buffer.concat([u32(b.length), b]);
 	const relay = Buffer.concat([u64(1), Buffer.from([0, 1]), u32(0)]);
-	const payload = Buffer.concat([u64(1), u64(time), sized(relay), Buffer.of(0), u32(frames.length), ...frames.map(sized)]);
+	const payload = Buffer.concat([u64(sequence), u64(time), sized(relay), Buffer.of(0), u32(frames.length), ...frames.map(sized)]);
 	let crc = -1;
 	for (const byte of payload) {
 		crc ^= byte;
@@ -20,7 +20,7 @@ function record(time, frames) {
 	return Buffer.concat([u32(payload.length), u32(~payload.length), payload, u32(~crc)]);
 }
 
-async function sampleLog(data, time, populate) {
+export async function sampleLog(data, time, populate, batch = 1024) {
 	const api = await load();
 	const { metrics_sdk: sdk, metrics_wire: wire, types } = api;
 	const text = (s) => api.copy(new TextEncoder().encode(s));
@@ -45,7 +45,11 @@ async function sampleLog(data, time, populate) {
 	});
 	populate(add, sdk, histogram);
 	mkdirSync(join(data, "log"), { recursive: true });
-	writeFileSync(join(data, "log", "00000000000000000001.log"), record(time, frames));
+	const records = [];
+	for (let i = 0; i < frames.length; i += batch) {
+		records.push(record(time, frames.slice(i, i + batch), records.length + 1));
+	}
+	writeFileSync(join(data, "log", "00000000000000000001.log"), Buffer.concat(records));
 }
 
 // One observation per bucket. A range of 6,400 steps repeats this histogram
@@ -249,7 +253,9 @@ export async function dashboard() {
 		assert.deepEqual((await root("rate(flat[2s])")).data.result[0].value, [t, "2.5"]);
 		const slots = await read("label/slot/values", { "match[]": "dense" }, "GET", "operator");
 		assert.equal(slots.data.length, 65);
-		await read("query", { query: "dense", time: t }, "GET", "operator", 422);
+		const dense = await read("query", { query: "dense", time: t }, "GET", "operator");
+		assert.equal(dense.data.result.length, 65);
+		assert.ok(dense.data.result.every((row) => row.value[1] === "1"));
 		const gap = await read("series", { "match[]": "servers", start: t - 0.8, end: t - 0.2 }, "GET", "operator");
 		assert.deepEqual(gap.data, []);
 		const gauge = await read("query_range", { query: "queue", ...interval, step: "1" }, "POST");

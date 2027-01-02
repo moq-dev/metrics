@@ -286,7 +286,7 @@ fn positive_quantile_underflow_is_reported() {
 
 #[test]
 fn classic_quantile_fits_a_full_hour_of_routes() {
-    // Fill the 1,024 series slots. Charging 64 comparisons per bucket
+    // Scan 1,024 series. Charging 64 comparisons per bucket
     // consumes nearly all MAX_WORK before scanning any of the labels.
     let mut input = Input::new(1, 2).unwrap();
     for route in 0..64 {
@@ -1548,7 +1548,7 @@ fn a_wrong_kind_never_hides_the_right_one() {
 
 #[test]
 fn ordinary_panels_fit_the_work_budget() {
-    // An hour of 120 pods every 15 s is an ordinary panel, joined and grouped too. The input nearly fills MAX_POINTS.
+    // An hour of 120 pods every 15 s is an ordinary panel, joined and grouped too.
     let mut input = Input::new(1, 2).unwrap();
     for (name, scale) in [("requests", 2.0), ("errors", 1.0)] {
         for pod in 0..120 {
@@ -1627,7 +1627,14 @@ fn range_charges_only_emitted_rows_and_bounds_retained_label_copies() {
     let panel = |expr: &str| access.range(&parse(expr).unwrap(), &input, 1000, 2440, 1, 1000);
     let sums = panel("sum(rate(hits[3s]))").unwrap();
     assert_eq!(sums.len(), 1441);
-    assert!(matches!(panel("rate(hits[3s])"), Err(QueryError::Limit)));
+    let (rates, peak) = alloc::peak(|| panel("rate(hits[3s])"));
+    assert_eq!(rates.unwrap().len(), 144_100);
+    assert!(peak < 64 << 20, "peak {peak}");
+    // Even a direct selector runs out of matrix space before the step or work limits.
+    let (too_many, peak) =
+        alloc::peak(|| access.range(&parse("hits").unwrap(), &input, 1_000, 31_000, 1, 300_000));
+    assert!(matches!(too_many, Err(QueryError::Limit)));
+    assert!(peak < 64 << 20, "peak {peak}");
 
     let mut wide = series("tenant", false, "wide", 0).unwrap();
     for i in 0..64 {
@@ -2007,6 +2014,9 @@ fn seeded_ranges_keep_instant_order_rounding_and_quality() {
             "increase(changes[3s])",
             "sum by (job) (rate(changes[5s]))",
             "hits / changes",
+            "sum by (job) (hits / on(job,pod) changes)",
+            "sum by (job) (load / on(job,pod) changes)",
+            "topk by (job) (2,load)",
         ] {
             let expr = parse(text).unwrap();
             let mut expected = Vec::new();
@@ -2073,4 +2083,265 @@ fn wide_index_stops_before_overlapping_arenas_exceed_the_byte_budget() {
     let (result, peak) = alloc::peak(|| Access::root().instant(&expr, &input, 0, 1));
     assert!(matches!(result, Err(QueryError::Limit)));
     assert!(peak < 64 << 20, "peak {peak}");
+}
+
+#[test]
+fn exact_windows_resume_after_breaks_without_exhausting_range_work() {
+    const STEP: u64 = 15_000;
+    let mut input = Input::new(11, 22).unwrap();
+    // Every series has a break. Only windows crossing it need a direct fold.
+    for id in 0..10_000 {
+        let mut row = series("tenant", false, "hits", 0).unwrap();
+        row.label("pod", &id.to_string()).unwrap();
+        for t in 0..260 {
+            let at = t * STEP;
+            let start = if t >= 130 { 130 * STEP } else { 0 };
+            let total = (t % 130 + 1) as f64;
+            match id % 4 {
+                0 => row.counter(at, total.to_bits(), Some(start)).unwrap(),
+                1 => row
+                    .increase(at, 1f64.to_bits(), total.to_bits(), at.checked_sub(STEP))
+                    .unwrap(),
+                2 if t == 130 => row.end(at).unwrap(),
+                3 if t == 130 => row.counter(at, 130.5f64.to_bits(), None).unwrap(),
+                _ => row.counter(at, ((t + 1) as f64).to_bits(), None).unwrap(),
+            }
+        }
+        input.add(row).unwrap();
+    }
+    let access = Access::root();
+    let query = parse("sum(rate(hits[5m]))").unwrap();
+    let range = access
+        .range(&query, &input, 20 * STEP, 259 * STEP, STEP, 300_000)
+        .unwrap();
+    assert_eq!(range.len(), 240);
+    for t in [20, 129, 130, 131, 148, 149, 150, 259] {
+        let step = access.instant(&query, &input, t * STEP, 300_000).unwrap();
+        assert_eq!(range.number((t - 20) as usize), step.number(0), "{t}");
+        assert_eq!(range.flags(), step.flags());
+    }
+}
+
+#[test]
+fn exact_windows_match_instants_at_the_integer_boundary() {
+    let mut input = Input::new(11, 22).unwrap();
+    let access = Access::root();
+    for id in 0..5 {
+        let mut lifetime = series("tenant", false, "hits", 0).unwrap();
+        let mut delta = series("tenant", false, "changes", 0).unwrap();
+        for row in [&mut lifetime, &mut delta] {
+            row.label("pod", &id.to_string()).unwrap();
+        }
+        let mut total = [0.0, 1.0, 9_007_199_254_740_984.0, 1e16, 0.5][id];
+        for t in 1..=8 {
+            let at = t * 1000;
+            let d: f64 = if t == 1 { total } else { 1.0 };
+            if t != 1 {
+                total += d;
+            }
+            lifetime.counter(at, total.to_bits(), Some(0)).unwrap();
+            delta
+                .increase(
+                    at,
+                    d.to_bits(),
+                    total.to_bits(),
+                    (t % 3 != 0).then_some(at - 1000),
+                )
+                .unwrap();
+        }
+        input.add(lifetime).unwrap();
+        input.add(delta).unwrap();
+    }
+    for f in ["rate", "irate", "increase"] {
+        for name in ["hits", "changes"] {
+            let query = parse(&format!("{f}({name}[5s])")).unwrap();
+            let mut expected = Vec::new();
+            for at in (0..=14000).step_by(500) {
+                expected.extend(rows(&access.instant(&query, &input, at, 1).unwrap()).split_off(1));
+            }
+            let range = access.range(&query, &input, 0, 14000, 500, 1).unwrap();
+            assert_eq!(rows(&range).split_off(1), expected, "{f}({name})");
+        }
+    }
+}
+
+#[test]
+fn topk_retains_earlier_ties_when_a_larger_sample_displaces_them() {
+    let mut data = Input::new(1, 2).unwrap();
+    for (i, x) in [2., 2., 4., 2., 5., 4., 0., -0.].into_iter().enumerate() {
+        gauge(&mut data, "tenant/a", false, "up", &i.to_string(), x);
+    }
+    let access = Access::root();
+    for text in ["topk(4,up)", "topk(4, up + 0)"] {
+        let expr = parse(text).unwrap();
+        let step = access.instant(&expr, &data, 0, 10).unwrap();
+        let keys: Vec<_> = (0..step.len())
+            .map(|i| step.label_at(i, "pod").unwrap())
+            .collect();
+        assert_eq!(keys, ["4", "2", "5", "0"]);
+        let range = || access.range(&expr, &data, 0, 1, 1, 10);
+        let result = range().unwrap();
+        for i in 0..8 {
+            assert_eq!(result.label_at(i, "pod").unwrap(), keys[i % 4]);
+        }
+        alloc::sweep(
+            "ranked samples",
+            || (),
+            || (),
+            |_, _| range(),
+            |error| *error == QueryError::Allocation,
+            |_, out| out.map(|it| rows(&it)),
+        );
+    }
+}
+
+#[test]
+fn empty_series_pay_for_headers_and_repeated_selections() {
+    let mut input = Input::new(1, 2).unwrap();
+    for i in 0..16_384 {
+        let mut item = series("tenant", false, "empty", 0).unwrap();
+        item.label("pod", &i.to_string()).unwrap();
+        input.add(item).unwrap();
+    }
+    assert_eq!(
+        input.add(series("tenant", false, "more", 0).unwrap()),
+        Err(QueryError::Limit)
+    );
+    let access = Access::root();
+    let expr = parse(&vec!["empty"; 24].join(" + ")).unwrap();
+    let (answer, peak) = alloc::peak(|| access.range(&expr, &input, 0, 240, 1, 1));
+    assert!(matches!(answer, Err(QueryError::Limit)));
+    assert!(peak < 64 << 20, "peak {peak}");
+}
+
+#[test]
+fn concurrent_readers_bound_live_wide_vectors() {
+    let mut input = Input::new(23, 42).unwrap();
+    for i in 0..900 {
+        let mut item = series("tenant", false, "wide", 0).unwrap();
+        for j in 0..40 {
+            item.label(&format!("k{j:0127}"), &"v".repeat(384)).unwrap();
+        }
+        item.label("pod", &i.to_string()).unwrap();
+        item.gauge(1, 1f64.to_bits()).unwrap();
+        input.add(item).unwrap();
+    }
+    let expr = parse("wide + (wide + (wide + (wide + wide)))").unwrap();
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                let (answer, peak) = alloc::peak(|| Access::root().instant(&expr, &input, 1, 1));
+                assert!(matches!(answer, Err(QueryError::Limit)));
+                // One stack allowance plus one in-progress vector.
+                assert!(peak < 128 << 20, "peak {peak}");
+            });
+        }
+    });
+}
+
+#[test]
+fn histogram_suffix_growth_is_bounded_even_for_one_bucket_inputs() {
+    let mut input = Input::new(123, 456).unwrap();
+    for pod in 0..300 {
+        let mut row = series("tenant", false, "h", 0).unwrap();
+        row.label("pod", &pod.to_string()).unwrap();
+        for t in 0..129 {
+            let mut h = histogram(3);
+            observed(&mut h, 2f64.powf((t as f64 + 0.5) / 8.), 1);
+            row.histogram(t * 1000, h).unwrap();
+        }
+        input.add(row).unwrap();
+    }
+    // The first slide builds 128 increasing suffixes per series, well
+    // below the old 65,536-entry cap, but over the live bucket budget.
+    let query = parse("sum(increase(h[128s]))").unwrap();
+    let access = Access::root();
+    let mut expected = Vec::new();
+    for at in [127000, 128000] {
+        let instant = access.instant(&query, &input, at, 1).unwrap();
+        assert_eq!(instant.len(), 1);
+        expected.extend(rows(&instant).split_off(1));
+    }
+    let (answer, peak) = alloc::peak(|| access.range(&query, &input, 127000, 128000, 1000, 1));
+    assert_eq!(rows(&answer.unwrap()).split_off(1), expected);
+    assert!(peak < 64 << 20, "peak {peak}");
+}
+
+#[test]
+fn sliding_extrema_and_paired_joins_preserve_staleness_and_refuse_atomically() {
+    let mut input = Input::new(1, 2).unwrap();
+    for name in ["left", "right"] {
+        for id in 0..2 {
+            let mut series = series("tenant", false, name, 0).unwrap();
+            series.label("pod", &id.to_string()).unwrap();
+            for (i, x) in [0.0f64, -0.0, 0.0, 3.0, 0.0, -4.0, 2.0, 3.0, 2.0, 1.0]
+                .into_iter()
+                .enumerate()
+            {
+                if name == "right" && i > 4 {
+                    continue;
+                }
+                series.gauge(i as u64 * 1000, x.to_bits()).unwrap();
+                if i == 3 {
+                    series.end(i as u64 * 1000).unwrap();
+                }
+            }
+            input.add(series).unwrap();
+        }
+    }
+    let access = Access::root();
+    for text in [
+        "min_over_time(left[3s])",
+        "max_over_time(left[3s])",
+        "sum(left / on(pod) right)",
+    ] {
+        let expr = parse(text).unwrap();
+        let mut expected = Vec::new();
+        let mut flags = 0;
+        for at in (0..=12000).step_by(1000) {
+            let step = access.instant(&expr, &input, at, 1100).unwrap();
+            flags |= step.flags();
+            expected.extend(rows(&step).split_off(1));
+        }
+        let range = || access.range(&expr, &input, 0, 12000, 1000, 1100);
+        let answer = range().unwrap();
+        assert_eq!(answer.flags(), flags, "{text}");
+        assert_eq!(rows(&answer).split_off(1), expected, "{text}");
+        alloc::sweep(
+            "sliding inputs",
+            || (),
+            || (),
+            |_, _| range(),
+            |error| *error == QueryError::Allocation,
+            |_, out| out.map(|it| rows(&it)),
+        );
+    }
+}
+
+#[test]
+fn input_charges_wide_labels_before_the_series_limit() {
+    let mut input = Input::new(1, 2).unwrap();
+    let labels: Vec<_> = (0..63).map(|j| format!("k{j:0255}")).collect();
+    let value = "v".repeat(512);
+    let (admitted, peak) = alloc::peak(|| {
+        for i in 0..16_384 {
+            let mut row = series("tenant", false, "wide", 0).unwrap();
+            for label in &labels {
+                row.label(label, &value).unwrap();
+            }
+            row.label("pod", &i.to_string()).unwrap();
+            match input.add(row) {
+                Ok(()) => {}
+                Err(QueryError::Limit) => return i,
+                Err(other) => panic!("{other:?}"),
+            }
+        }
+        panic!("wide rows never reached the input byte limit")
+    });
+    assert!(admitted > 1024 && admitted < 16_384);
+    assert!(peak < 256 << 20, "peak {peak}");
+    // A refused addition must not mutate the budget or the admitted series.
+    input
+        .add(series("tenant", false, "small", 0).unwrap())
+        .unwrap();
 }

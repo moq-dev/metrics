@@ -56,8 +56,8 @@ fn frame_and_timed_header_preserve_quality_and_columns() {
     assert_eq!(frame.folded, 2);
     let header = timed_group_header(&bytes).unwrap();
     assert_eq!(
-        (header.sequence, header.group_start_ms, header.quality),
-        (0, 1_699_999_200_100, 1)
+        (header.frame_index, header.frame_ts_ms, header.quality),
+        (0, 1_699_999_200_999, 1)
     );
 }
 

@@ -8,7 +8,8 @@ use metrics_store::{CompactConfig, DurabilityMode, Engine, Envelope, FrameSource
 use metrics_wire::{Batch, CounterValue, MetricSample, RunId, SampleValue, SeriesKind, WireError};
 use metrics_wire::model::Labels;
 use crate::config::ServeConfig;
-use crate::progress::{Progress, Stamp};
+use crate::progress::Progress;
+use crate::wire::TrackEvent;
 use crate::source::open_source;
 use crate::stream::QueryStream;
 use crate::tracks::TrackRouter;
@@ -46,8 +47,8 @@ fn aliased() -> Result<bool, QueryError> {
     }
     let Some(seed) = HashSeed::new(1, 2) else { return Ok(false); };
     let mut views = Views::new(ServeConfig::new(), seed)?;
-    let first = views.subscribe(router.resolve_for(track.as_str(), grant("a")?)?, TimeRange::live(5))?;
-    let second = views.subscribe(router.resolve_for("a/b/.metrics/view/totals", grant("a/b")?)?, TimeRange::live(9))?;
+    let first = views.subscribe(router.resolve_for(track.as_str(), grant("a")?)?, 5)?;
+    let second = views.subscribe(router.resolve_for("a/b/.metrics/view/totals", grant("a/b")?)?, 9)?;
     if !first.is_new || second.is_new || first.view != second.view || views.subscribers(first.view) != Some(2) { return Ok(false); }
     if !views.unsubscribe(first.view, 10) || !views.unsubscribe(first.view, 20) || views.unsubscribe(first.view, 30) { return Ok(false); }
     Ok(views.next_expiry_ms() == Some(10_020) && views.expire(10_019).is_none() && views.expire(10_020) == Some(first.view) && views.view_count() == 0)
@@ -62,13 +63,10 @@ pub fn progress_case(_data: &[u8]) -> bool {
     let mut progress = Progress::new();
     if progress.accept(meta(1, 0, 9)) || !progress.accept(meta(0, 0, 9)) || progress.accept(meta(1, 8, 12)) || progress.accept(meta(1, 9, 8)) { return false; }
     if !progress.accept(meta(1, 9, 12)) { return false; }
-    let first = progress.stamp(1000);
-    if !progress.note(first) || progress.note(first) || progress.note(Stamp { at_ms: 999, sequence: 1 }) { return false; }
-    let second = progress.stamp(500);
-    second == (Stamp { at_ms: 1001, sequence: 1 }) && progress.note(second) && progress.sequence() == 2
+    !progress.accept(meta(1, 9, 12)) && progress.accept(meta(2, 12, 15))
 }
 
-const NOW_MS: u64 = 1_700_000_000_000;
+const NOW_MS: u64 = 1_700_000_000_999;
 
 fn bytes_frame(batch_id: u64, ts_ms: u64, value: u64) -> Result<Vec<u8>, WireError> {
     let mut batch = Batch::new(RunId::new(9)?, batch_id);
@@ -110,10 +108,15 @@ fn history(store: &mut Engine, id: StreamId) -> Result<RangeFrame, QueryError> {
 /// Whether the next group is a keyframe, or not, with one row of this value, at this time.
 fn says(stream: &mut QueryStream, now_ms: u64, at_ms: u64, is_keyframe: bool, value: Finite) -> Result<bool, QueryError> {
     let Some(group) = stream.poll(now_ms)? else { return Ok(false); };
+    let group = match group {
+        TrackEvent::StartGroup { group_key_ms, frame_0_payload, .. } => { if group_key_ms != at_ms || !is_keyframe { return Ok(false); } frame_0_payload }
+        TrackEvent::AppendFrame { frame_index, payload, .. } => { if frame_index != 1 || is_keyframe { return Ok(false); } payload }
+        _ => return Ok(false),
+    };
     let Some(header) = read_header(&group) else { return Ok(false); };
     let frame = Frame::decode(&group)?;
     let Some(row) = frame.row_value(0) else { return Ok(false); };
-    Ok(header.group_start_ms == at_ms && header.is_keyframe == is_keyframe && header.quality.is_exact() && frame.row_count() == 1 && row == value)
+    Ok(header.frame_ts_ms == at_ms && header.is_keyframe == is_keyframe && header.quality.is_exact() && frame.row_count() == 1 && row == value)
 }
 
 /// A sample of history and a later one of the live tail, each in the group of its second.
@@ -123,7 +126,7 @@ fn streamed() -> Result<bool, QueryError> {
     let plan = metrics_query::parse::parse("metrics('a/**','bytes') | increase(1s) | sum")?.authorize(&Grant::root())?;
     let Some(seed) = HashSeed::new(3, 4) else { return Ok(false); };
     let (Some(five), Some(seven)) = (Finite::new(5.0), Finite::new(7.0)) else { return Ok(false); };
-    let mut stream = QueryStream::new(plan, TimeRange::live(NOW_MS), &ServeConfig::new(), seed)?;
+    let mut stream = QueryStream::build(plan, TimeRange::live(NOW_MS), &ServeConfig::new(), seed, None)?;
     let id = open_source(&mut store, &stream, CompactConfig::new(), NOW_MS)?;
     let frame = history(&mut store, id)?;
     stream.push(frame, NOW_MS)?;

@@ -6,6 +6,7 @@ use metrics_query::QueryError;
 use metrics_store::RangeFrame;
 use crate::config::ServeConfig;
 use crate::stream::QueryStream;
+use crate::wire::TrackEvent;
 use crate::tracks::{ResolvedTrack, same_bytes};
 
 /// It finds nothing once its view is gone.
@@ -56,28 +57,23 @@ impl Views {
         Ok(self.views.len().saturating_sub(1))
     }
 
-    /// Adds one who watches a track that was resolved by their own grant. A live range goes on where the shared view is,
-    /// whatever its start, so whoever needs more history asks for that as a closed range. Equal ones share a view until it
-    /// has its first group.
-    pub fn subscribe(&mut self, track: ResolvedTrack, range: TimeRange) -> Result<Subscription, QueryError> {
+    /// Only live subscribers share a view. The transport retains its open
+    /// group through the idle grace so a new reader always starts at frame zero.
+    pub fn subscribe(&mut self, track: ResolvedTrack, now_ms: u64) -> Result<Subscription, QueryError> {
         let (plan, canonical) = track.into_parts();
         let key = self.key_of(&canonical);
         for (at, place) in self.views.iter_mut().enumerate() {
             let Some(view) = place else { continue; };
-            // Whoever comes late to a closed range would miss its first groups.
-            let is_same = if range.end_ms().is_none() { view.stream.range().end_ms().is_none() } else { view.stream.range() == range && view.stream.sequence() == 0 };
-            if view.key != key || !is_same || view.stream.is_broken() || !same_bytes(&view.canonical, &canonical) { continue; }
+            if view.key != key || view.stream.is_broken() || !same_bytes(&view.canonical, &canonical) { continue; }
             let index = u32::try_from(at).map_err(|_| QueryError::Limit)?;
             let subscribers = view.subscribers.checked_add(1).ok_or(QueryError::Limit)?;
-            // Whoever comes after a pause may find none of its groups any more.
-            if view.subscribers == 0 { view.stream.restart(); }
             view.subscribers = subscribers;
             return Ok(Subscription { view: ViewId { index, generation: view.generation }, is_new: false });
         }
-        let stream = QueryStream::new(plan, range, &self.config, self.seed)?;
+        let stream = QueryStream::build(plan, TimeRange::live(now_ms), &self.config, self.seed, None)?;
         let at = self.free()?;
         let index = u32::try_from(at).map_err(|_| QueryError::Limit)?;
-        let generation = self.generation.wrapping_add(1);
+        let generation = self.generation.checked_add(1).ok_or(QueryError::Limit)?;
         let Some(place) = self.views.get_mut(at) else { return Err(QueryError::Invalid); };
         *place = Some(Shared { generation, key, canonical, subscribers: 1, idle_ms: 0, stream });
         self.generation = generation;
@@ -102,7 +98,7 @@ impl Views {
     pub fn push(&mut self, id: ViewId, frame: RangeFrame, now_ms: u64) -> Result<(), QueryError> { self.get_mut(id).ok_or(QueryError::Invalid)?.stream.push(frame, now_ms) }
 
     /// The next group of a view, as `QueryStream::poll` gives it. A view that nobody watches has none, and works none out.
-    pub fn poll(&mut self, id: ViewId, now_ms: u64) -> Result<Option<Vec<u8>>, QueryError> {
+    pub fn poll(&mut self, id: ViewId, now_ms: u64) -> Result<Option<TrackEvent>, QueryError> {
         let view = self.get_mut(id).ok_or(QueryError::Invalid)?;
         if view.subscribers == 0 { return Ok(None); }
         view.stream.poll(now_ms)

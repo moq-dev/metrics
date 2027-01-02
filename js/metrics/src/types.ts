@@ -73,8 +73,8 @@ export interface EventDecodedFrame extends DecodedFrameBase {
 export type DecodedFrame = GroupDecodedFrame | EventDecodedFrame;
 
 export interface TimedGroupHeader {
-  readonly groupStartMs: bigint;
-  readonly sequence: bigint;
+  readonly frameTsMs: bigint;
+  readonly frameIndex: bigint;
   readonly quality: DataQuality;
   readonly isKeyframe: boolean;
   readonly kind: "groups" | "events";

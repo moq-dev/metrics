@@ -222,7 +222,12 @@ impl Shared {
 
     fn step(&mut self, now_ms: u64) {
         let step_ms = self.step_ms();
-        self.next_ms = now_ms.checked_div(step_ms).unwrap_or(0).saturating_add(1).saturating_mul(step_ms);
+        // A tail polled at the beginning of a step must still deliver
+        // observations made before that step's last millisecond.
+        let tail = matches!(self.kind, Kind::Tail(_));
+        let clock = if tail { now_ms.saturating_add(1) } else { now_ms };
+        let next = clock.checked_div(step_ms).unwrap_or(0).saturating_add(1).saturating_mul(step_ms);
+        self.next_ms = if tail { next.saturating_sub(1) } else { next };
     }
 
     fn is_due(&self, now_ms: u64) -> bool { self.subscribers > 0 && self.next_ms <= now_ms }

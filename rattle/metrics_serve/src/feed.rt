@@ -141,16 +141,33 @@ pub struct Backlog {
     places: Vec<Place>,
     /// Each series that has something left, by the time of that.
     order: Option<Order<(u64, u32), ()>>,
+    /// Synchronously sampled columns are already in (time, series) order.
+    aligned: bool,
     due: Vec<(u64, u32)>,
     next: usize,
     event: usize,
 }
 
+fn aligned(frame: &RangeFrame) -> bool {
+    let Some(first) = frame.series().first() else { return false; };
+    let times = first.chunk.timestamps();
+    for series in frame.series() {
+        let other = series.chunk.timestamps();
+        if !series.chunk.ends().is_empty() || other.len() != times.len() { return false; }
+        for (at, time) in times.iter().enumerate() { if other.get(at).copied() != Some(*time) { return false; } }
+    }
+    true
+}
+
 impl Backlog {
     pub fn new(frame: RangeFrame, seed: u64) -> Result<Backlog, QueryError> {
-        let mut backlog = Backlog { frame, places: Vec::new(), order: Some(Order::new(seed)), due: Vec::new(), next: 0, event: 0 };
-        backlog.places.try_resize(backlog.frame.series().len(), Place { point: 0, end: 0 }).map_err(|_| QueryError::Allocation)?;
-        for series in 0..backlog.frame.series_count() { backlog.wait(series)?; }
+        let mut backlog = Backlog::range(frame)?;
+        if aligned(&backlog.frame) {
+            backlog.aligned = true;
+        } else {
+            backlog.order = Some(Order::new(seed));
+            for series in 0..backlog.frame.series_count() { backlog.wait(series)?; }
+        }
         Ok(backlog)
     }
 
@@ -160,11 +177,11 @@ impl Backlog {
     pub fn range(frame: RangeFrame) -> Result<Backlog, QueryError> {
         let mut places = Vec::new();
         places.try_resize(frame.series().len(), Place { point: 0, end: 0 }).map_err(|_| QueryError::Allocation)?;
-        Ok(Backlog { frame, places, order: None, due: Vec::new(), next: 0, event: 0 })
+        Ok(Backlog { frame, places, order: None, aligned: false, due: Vec::new(), next: 0, event: 0 })
     }
 
     pub fn due(&mut self, now: u64) -> Result<&mut Vec<(u64, u32)>, QueryError> {
-        if self.order.is_some() || self.next != self.due.len() { return Err(QueryError::Invalid); }
+        if self.aligned || self.order.is_some() || self.next != self.due.len() { return Err(QueryError::Invalid); }
         self.next = 0;
         self.due.clear();
         for id in 0..self.frame.series_count() {
@@ -197,14 +214,25 @@ impl Backlog {
 
     /// The time of the first point, end or event that is left.
     pub fn next_ms(&self) -> Option<u64> {
-        let order = self.order.as_ref()?;
-        let point = order.after(None).and_then(|first| order.at(first)).map(|first| (first.0).0);
+        let point = if self.aligned {
+            self.peek(u32::try_from(self.next).ok()?).map(|item| item.0)
+        } else {
+            let order = self.order.as_ref()?;
+            order.after(None).and_then(|first| order.at(first)).map(|first| (first.0).0)
+        };
         let event = self.frame.events().get(self.event).map(|event| event.ts_ms);
         match (point, event) { (Some(point), Some(event)) => Some(point.min(event)), (Some(only), None) | (None, Some(only)) => Some(only), (None, None) => None }
     }
 
     /// Goes to the next series that has something up to a time.
     pub fn next_series(&mut self, until_ms: u64) -> Option<u32> {
+        if self.aligned {
+            let id = u32::try_from(self.next).ok()?;
+            if self.peek(id)?.0 > until_ms { return None; }
+            self.next = self.next.saturating_add(1);
+            if self.next == self.frame.series().len() { self.next = 0; }
+            return Some(id);
+        }
         let Some(order) = &mut self.order else {
             let (time, id) = *self.due.get(self.next)?;
             if time > until_ms { return None; }

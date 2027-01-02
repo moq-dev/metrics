@@ -332,6 +332,11 @@ impl World {
 
     /// Opens a stream and gives it history. The groups wait for `Follow::groups`.
     fn open(&mut self, query: &str, range: TimeRange) -> Follow {
+        let range = if range.end_ms().is_some() {
+            range
+        } else {
+            TimeRange::live(self.now)
+        };
         let end = range.end_ms().unwrap_or(0);
         let ask = [
             &range.start_ms().to_le_bytes()[..],
@@ -353,6 +358,7 @@ impl World {
             stream,
             source,
             resolution,
+            ends: vec![],
         }
     }
 
@@ -382,12 +388,18 @@ struct Follow {
     stream: QueryStream,
     source: StreamId,
     resolution: Resolution,
+    ends: Vec<u64>,
 }
 
 impl Follow {
     /// All groups that are due, and what came into the ring before that.
     fn groups(&mut self, world: &mut World) -> Vec<Vec<u8>> {
+        self.events(world).into_iter().filter_map(payload).collect()
+    }
+
+    fn events(&mut self, world: &mut World) -> Vec<TrackEvent> {
         let mut groups = vec![];
+        self.ends.clear();
         // History goes first, since the stream takes nothing new before it is through.
         if !self.stream.wants_frame() {
             self.drain(world.now, &mut groups);
@@ -402,10 +414,52 @@ impl Follow {
         groups
     }
 
-    fn drain(&mut self, now: u64, groups: &mut Vec<Vec<u8>>) {
+    fn drain(&mut self, now: u64, groups: &mut Vec<TrackEvent>) {
         while let Some(group) = self.stream.poll(now).unwrap() {
+            if let TrackEvent::EndGroup {
+                end: GroupEnd::Explicit(at),
+                ..
+            } = &group
+            {
+                self.ends.push(*at);
+            }
             groups.push(group);
         }
+    }
+}
+
+fn payload(event: TrackEvent) -> Option<Vec<u8>> {
+    match event {
+        TrackEvent::StartGroup {
+            group_key_ms,
+            prev,
+            frame_0_payload,
+        } => {
+            let h = header(&frame_0_payload);
+            assert_eq!(
+                (h.frame_ts_ms, h.frame_index, h.is_keyframe),
+                (group_key_ms, 0, true)
+            );
+            if let Prev::Key(key) = prev {
+                assert!(key < group_key_ms);
+            }
+            Some(frame_0_payload)
+        }
+        TrackEvent::AppendFrame {
+            group_key_ms,
+            frame_index,
+            frame_ts_ms,
+            payload,
+        } => {
+            assert!(frame_index > 0 && frame_ts_ms > group_key_ms);
+            let h = header(&payload);
+            assert_eq!(
+                (h.frame_ts_ms, h.frame_index, h.is_keyframe),
+                (frame_ts_ms, frame_index, false)
+            );
+            Some(payload)
+        }
+        TrackEvent::EndGroup { .. } | TrackEvent::EmptySpan { .. } => None,
     }
 }
 
@@ -424,9 +478,13 @@ fn resolved(query: &str, grant: &str) -> ResolvedTrack {
 }
 
 fn stream_of(query: &str, range: TimeRange, config: &ServeConfig) -> QueryStream {
-    let (plan, _) = resolved(query, scope_of(query)).into_parts();
+    let track = resolved(query, scope_of(query));
     // The oracle has the same seed, which says which of two equal rows `topk` takes.
-    QueryStream::new(plan, range, config, seed(7, 8)).unwrap()
+    match range.end_ms() {
+        None => QueryStream::subscribe(track, range.start_ms(), config, seed(7, 8)),
+        Some(_) => FetchCursor::open(track, range, config, seed(7, 8)),
+    }
+    .unwrap()
 }
 
 // ---- Someone who only gets groups
@@ -452,21 +510,25 @@ impl Reader {
         let frame = Frame::decode(group).expect("a frame");
         let (meta, header) = (frame.meta(), read_header(group).expect("a header"));
         assert_eq!(
-            (header.group_start_ms, header.sequence, header.is_keyframe),
+            (header.frame_ts_ms, header.frame_index, header.is_keyframe),
             (meta.timestamp_ms, meta.sequence, meta.is_keyframe)
         );
         assert_eq!(header.quality.bits(), meta.quality.bits());
-        assert_eq!(meta.sequence, self.next.unwrap_or(meta.sequence), "a gap");
+        if !meta.is_keyframe || meta.sequence != 0 {
+            assert_eq!(meta.sequence, self.next.unwrap_or(meta.sequence), "a gap");
+        }
         assert!(meta.is_keyframe || self.next.is_some(), "no first keyframe");
-        let is_later = self.last_ms.is_none_or(|last| last < header.group_start_ms);
-        assert!(is_later, "time went back to {}", header.group_start_ms);
+        let is_later = self.last_ms.is_none_or(|last| last < header.frame_ts_ms);
+        assert!(is_later, "time went back to {}", header.frame_ts_ms);
         self.next = Some(meta.sequence + 1);
-        self.last_ms = Some(header.group_start_ms);
+        self.last_ms = Some(header.frame_ts_ms);
         self.quality = meta.quality.bits();
         (self.folded, self.is_keyframe) = (meta.folded, meta.is_keyframe);
         if meta.is_keyframe {
             self.rows.clear();
-            self.events.clear();
+            if meta.kind != FrameKind::Events || meta.sequence != 0 {
+                self.events.clear();
+            }
         }
         if meta.kind == FrameKind::Events {
             for row in 0..frame.row_count() {
@@ -554,7 +616,7 @@ fn rows(rows: &[(&str, f64)]) -> Table {
         .collect()
 }
 
-fn header(group: &[u8]) -> TimedGroupHeader {
+fn header(group: &[u8]) -> TimedFrameHeader {
     read_header(group).unwrap()
 }
 
@@ -597,10 +659,17 @@ impl Case {
     }
 
     /// Holds groups against each step from a time on. A step without a group says that nothing changed.
-    fn check(&self, reader: &mut Reader, groups: &[Vec<u8>], from: u64) {
+    fn check(&self, reader: &mut Reader, groups: &[Vec<u8>], ends: &[u64], from: u64) {
+        let mut ends = ends.iter().peekable();
         let mut left = groups.iter().peekable();
         for (at, truth) in self.truths.range(from..) {
-            while let Some(group) = left.next_if(|group| header(group).group_start_ms <= *at) {
+            while let Some(end) = ends.next_if(|end| **end <= *at) {
+                while let Some(group) = left.next_if(|group| header(group).frame_ts_ms < *end) {
+                    reader.read(group);
+                }
+                reader.rows.clear();
+            }
+            while let Some(group) = left.next_if(|group| header(group).frame_ts_ms <= *at) {
                 reader.read(group);
             }
             let query = &self.query;
@@ -783,7 +852,6 @@ fn history_and_the_live_tail_say_what_a_live_view_says() {
     fuzz::cases("differential", 24, |rng| {
         let mut config = ServeConfig::new();
         config.live.keyframe_every = 1 + rng.below(12) as u32;
-        config.event_window_ms = 900_000;
         let mut world = World::with(START - 1, ROOMY, config);
         let mut traffic = Traffic::new();
         // Ten of them for each case, so that all come up a few times.
@@ -801,35 +869,57 @@ fn history_and_the_live_tail_say_what_a_live_view_says() {
             world.flush();
             world.compact("cdn");
         }
-        // A view of counts has no earlier window, so it has to start with the oracle.
-        let from = |query: &str, later: u64| match query.starts_with("events") {
-            true => START,
-            false => START + later * SECOND,
-        };
+        let span = SECOND * u64::from(config.live.keyframe_every);
+        let epoch = world.now / span * span;
         let later = rng.below(15);
         let mut follows: Vec<(Follow, Reader)> = cases
             .iter()
             .map(|case| {
-                let range = TimeRange::live(from(&case.query, later));
-                (world.open(&case.query, range), Reader::default())
+                (
+                    world.open(&case.query, TimeRange::live(world.now)),
+                    Reader::default(),
+                )
             })
             .collect();
         for (case, (follow, reader)) in cases.iter().zip(&mut follows) {
-            let groups = follow.groups(&mut world);
-            assert!(header(&groups[0]).is_keyframe);
-            case.check(reader, &groups, from(&case.query, later));
-            // The same range as a closed one, up to the end of a step in the past.
-            let end = world.now + 1 - rng.below(5) * SECOND;
-            let range = TimeRange::closed(from(&case.query, later), end).unwrap();
+            let start = if case.query.starts_with("events") {
+                START
+            } else {
+                START + later * SECOND
+            };
+            let range = TimeRange::closed(start, world.now + 1).unwrap();
             let mut closed = world.open(&case.query, range);
-            let closed_groups = closed.groups(&mut world);
+            let history = closed.groups(&mut world);
             assert!(closed.stream.is_finished() && !closed.stream.wants_frame());
-            let same: Vec<_> = groups
+            case.check(&mut Reader::default(), &history, &closed.ends, start);
+            let end = world.now + 1 - rng.below(5) * SECOND;
+            let mut shorter = world.open(&case.query, TimeRange::closed(start, end).unwrap());
+            let prefix = shorter.groups(&mut world);
+            let same: Vec<_> = history
                 .iter()
-                .filter(|group| header(group).group_start_ms < end)
+                .filter(|p| header(p).frame_ts_ms < end)
                 .cloned()
                 .collect();
-            assert_eq!(closed_groups, same, "{}", case.query);
+            assert_eq!(prefix, same, "{}", case.query);
+
+            let groups = follow.groups(&mut world);
+            assert!(groups.iter().all(|p| header(p).frame_ts_ms >= epoch));
+            if let Some(first) = groups.first() {
+                assert!(header(first).is_keyframe);
+            }
+            // Raw events before the cut came from whole historical groups.
+            // Their cursor space belongs to that evaluation.
+            if case.query.starts_with("events") && !case.query.contains("count") {
+                for p in history.iter().filter(|p| header(p).frame_ts_ms < epoch) {
+                    reader.read(p);
+                }
+                let previous = std::mem::take(&mut reader.events);
+                reader.events = previous
+                    .into_iter()
+                    .map(|(k, v)| (u64::MAX - k, v))
+                    .collect();
+            }
+            case.check(reader, &groups, &follow.ends, epoch.max(START));
         }
         traffic.has_late = true;
         for case in &mut cases {
@@ -839,8 +929,10 @@ fn history_and_the_live_tail_say_what_a_live_view_says() {
             step(rng, &mut world, &mut traffic, &mut cases);
             for (case, (follow, reader)) in cases.iter_mut().zip(&mut follows) {
                 let groups = follow.groups(&mut world);
-                assert!(groups.len() < 2);
-                case.check(reader, &groups, world.now);
+                if !case.query.starts_with("events") {
+                    assert!(groups.len() < 2);
+                }
+                case.check(reader, &groups, &follow.ends, world.now);
             }
         }
     });
@@ -929,10 +1021,15 @@ fn every_tier_gives_the_same_groups() {
             for (group, raw) in groups.iter().zip(raw) {
                 let (group, raw) = (header(group), header(raw));
                 assert!(group == raw, "{}", case.query);
-                assert_eq!(group.group_start_ms % MINUTE, MINUTE - 1);
+                assert_eq!(group.frame_ts_ms % MINUTE, MINUTE - 1);
             }
             case.truths.retain(|at, _| *at < START + 2 * HOUR);
-            case.check(&mut Reader::default(), &groups, range.start_ms());
+            case.check(
+                &mut Reader::default(),
+                &groups,
+                &follow.ends,
+                range.start_ms(),
+            );
         }
         let hourly =
             "metrics('cdn/**', 'bytes') | increase(1h) | sum by (region) | every 1h | stale 2h";
@@ -942,7 +1039,7 @@ fn every_tier_gives_the_same_groups() {
         let groups = follow.groups(&mut world);
         let starts: Vec<_> = groups
             .iter()
-            .map(|group| header(group).group_start_ms)
+            .map(|group| header(group).frame_ts_ms)
             .collect();
         assert_eq!(starts, [START + HOUR - 1, START + 2 * HOUR - 1]);
         let mut reader = Reader::default();
@@ -1120,7 +1217,7 @@ fn presets_are_checked_when_they_are_made() {
 
 #[test]
 fn a_view_is_shared_by_its_query_and_goes_after_the_grace() {
-    let mut world = World::new(START);
+    let mut world = World::new(START + 999);
     let mut config = ServeConfig::new();
     config.live.max_views = 2;
     config.live.idle_grace_ms = 5000;
@@ -1146,13 +1243,13 @@ fn a_view_is_shared_by_its_query_and_goes_after_the_grace() {
     );
 
     // The first subscriber starts it, and by any name it is one view.
-    let first = views.subscribe(preset, TimeRange::live(START)).unwrap();
+    let first = views.subscribe(preset, START).unwrap();
     assert!(first.is_new);
-    let source = open_view(&mut world.store, &views, first.view, tiers(), START);
+    let source = open_view(&mut world.store, &views, first.view, tiers(), world.now);
     let source = source.unwrap();
     let frame = world.history(source).unwrap();
-    views.push(first.view, frame, START).unwrap();
-    let second = views.subscribe(track, TimeRange::live(START - 5)).unwrap();
+    views.push(first.view, frame, world.now).unwrap();
+    let second = views.subscribe(track, START + 5).unwrap();
     assert!(second.view == first.view && !second.is_new);
     assert_eq!(
         (views.view_count(), views.subscribers(first.view)),
@@ -1171,23 +1268,35 @@ fn a_view_is_shared_by_its_query_and_goes_after_the_grace() {
                 }
             }
             while let Some(group) = views.poll(first.view, world.now).unwrap() {
-                reader.read(&group);
-                count += 1;
+                if let Some(group) = payload(group) {
+                    reader.read(&group);
+                    count += 1;
+                }
             }
         }
         (count, reader.is_keyframe)
     };
-    assert_eq!(tick(&mut world, &mut views, 1000), (2, true));
+    assert_eq!(tick(&mut world, &mut views, 1000), (1, true));
     assert_eq!(tick(&mut world, &mut views, 1000).0, 0, "nothing changed");
-    // A closed range is another view, and there is only room for two.
-    let closed = |end| TimeRange::closed(START, START + end).unwrap();
-    let past = views.subscribe(resolved(query, "cdn"), closed(9)).unwrap();
+    // FETCH is independent, even when both live slots are occupied.
+    let other_query = "metrics('cdn/**', 'bytes') | increase(3s) | sum";
+    let past = views
+        .subscribe(resolved(other_query, "cdn"), world.now)
+        .unwrap();
     assert!(past.is_new && past.view != first.view);
-    let again = views.subscribe(resolved(query, "cdn"), closed(9)).unwrap();
+    let again = views
+        .subscribe(resolved(other_query, "cdn"), world.now)
+        .unwrap();
     assert!(again.view == past.view && !again.is_new);
-    match views.subscribe(resolved(query, "cdn"), closed(10)) {
-        Err(error) => assert_eq!(error, QueryError::Limit),
-        Ok(_) => panic!("a third view"),
+    assert!(matches!(
+        views.subscribe(resolved(TOTAL, "cdn"), world.now),
+        Err(QueryError::Limit)
+    ));
+    for end in [2 * SECOND, 3 * SECOND] {
+        let range = TimeRange::closed(START, START + end).unwrap();
+        let mut fetch = world.open(query, range);
+        assert!(!fetch.groups(&mut world).is_empty());
+        assert!(fetch.stream.is_finished());
     }
     // Nobody watches: no group is worked out, and after the grace it is gone.
     assert!(views.unsubscribe(first.view, world.now));
@@ -1196,13 +1305,12 @@ fn a_view_is_shared_by_its_query_and_goes_after_the_grace() {
     let idle = world.now;
     assert_eq!(views.next_expiry_ms(), Some(idle + 5000));
     assert_eq!(tick(&mut world, &mut views, 3000).0, 0);
-    // One who comes back in time gets a keyframe at once.
-    let back = views
-        .subscribe(resolved(query, "cdn"), TimeRange::live(world.now))
-        .unwrap();
+    // Rejoining never splits the open epoch.
+    let back = views.subscribe(resolved(query, "cdn"), world.now).unwrap();
     assert!(back.view == first.view && !back.is_new);
     assert_eq!(views.next_expiry_ms(), None);
-    assert_eq!(tick(&mut world, &mut views, 1000), (1, true));
+    // The row fell to zero and returned to seven. The next seven is unchanged.
+    assert_eq!(tick(&mut world, &mut views, 1000), (2, false));
     let idle = world.now;
     assert!(views.unsubscribe(first.view, idle));
     assert!(views.expire(idle + 4999).is_none());
@@ -1220,9 +1328,7 @@ fn a_view_is_shared_by_its_query_and_goes_after_the_grace() {
         Err(error) => assert_eq!(error, QueryError::Invalid),
         Ok(_) => panic!("a view that is gone"),
     }
-    let next = views
-        .subscribe(resolved(query, "cdn"), TimeRange::live(START))
-        .unwrap();
+    let next = views.subscribe(resolved(query, "cdn"), START).unwrap();
     assert!(next.is_new && next.view != first.view);
 }
 
@@ -1230,7 +1336,7 @@ fn a_view_is_shared_by_its_query_and_goes_after_the_grace() {
 fn whoever_comes_late_starts_at_any_keyframe() {
     let mut config = ServeConfig::new();
     config.live.keyframe_every = 5;
-    let mut world = World::with(START, ROOMY, config);
+    let mut world = World::with(START + 999, ROOMY, config);
     let mut follow = world.open(BY_REGION, TimeRange::live(START));
     let mut groups = follow.groups(&mut world);
     let mut rng = Rng::new(5);
@@ -1278,7 +1384,7 @@ fn whoever_comes_late_starts_at_any_keyframe() {
     // One for each five seconds, at the first step of those, however quiet it is.
     assert!((12..=14).contains(&keyframes), "{keyframes}");
     for at in 1..groups.len() {
-        let turn = |at: usize| header(&groups[at]).group_start_ms / 5000;
+        let turn = |at: usize| header(&groups[at]).frame_ts_ms / 5000;
         let is_first = turn(at) != turn(at - 1) || states[at - 1].is_empty();
         assert_eq!(header(&groups[at]).is_keyframe, is_first, "{at}");
     }
@@ -1302,8 +1408,8 @@ fn a_gap_has_no_groups() {
     }
     send(&mut world, 7);
     world.flush();
-    world.now += 30 * SECOND;
-    let mut follow = world.open(TOTAL, TimeRange::live(START));
+    world.now += 30 * SECOND + 999;
+    let mut follow = world.open(TOTAL, TimeRange::closed(START, world.now + 1).unwrap());
     let groups = follow.groups(&mut world);
     let said: Vec<_> = {
         let mut reader = Reader::default();
@@ -1311,7 +1417,7 @@ fn a_gap_has_no_groups() {
             .iter()
             .map(|group| {
                 reader.read(group);
-                let at = header(group).group_start_ms - START;
+                let at = header(group).frame_ts_ms - START;
                 (at, reader.is_keyframe, reader.table())
             })
             .collect()
@@ -1329,6 +1435,8 @@ fn a_gap_has_no_groups() {
             (hour + 5000, false, empty),
         ]
     );
+    let mut follow = world.open(TOTAL, TimeRange::live(world.now));
+    assert!(follow.groups(&mut world).is_empty());
     // Quiet live ticks have none either, and the next sample starts anew.
     for _ in 0..90 {
         world.now += SECOND;
@@ -1338,15 +1446,12 @@ fn a_gap_has_no_groups() {
     send(&mut world, 9);
     let groups = follow.groups(&mut world);
     assert!(groups.len() == 1 && header(&groups[0]).is_keyframe);
-    // Nothing at all is one group that says so.
+    // No fabricated frame zero for an empty range.
     let nothing = "metrics('none/**', 'bytes') | increase(1s) | sum";
     let range = TimeRange::closed(START, START + HOUR).unwrap();
     let mut follow = world.open(nothing, range);
     let groups = follow.groups(&mut world);
-    assert!(groups.len() == 1 && follow.stream.is_finished());
-    let mut reader = Reader::default();
-    reader.read(&groups[0]);
-    assert!(reader.is_keyframe && reader.rows.is_empty());
+    assert!(groups.is_empty() && follow.stream.is_finished());
 }
 
 #[test]
@@ -1377,7 +1482,7 @@ fn numbers_keep_their_sign_and_fraction() {
         whole("cdn/b", 2),
         shape,
     ]);
-    world.now += 500;
+    world.now += 999;
     let expected = [
         ("metrics('cdn/**', 'load') | raw | sum", -0.75),
         ("metrics('cdn/**', 'load') | raw | min", -1.25),
@@ -1410,7 +1515,7 @@ fn numbers_keep_their_sign_and_fraction() {
 fn more_groups_than_there_is_room_for_are_folded_and_marked() {
     let mut config = ServeConfig::new();
     config.live.max_groups = 70;
-    let mut world = World::with(START, (1024, 512, 32), config);
+    let mut world = World::with(START + 999, (1024, 512, 32), config);
     let names: Vec<String> = (0..200).map(|at| format!("c{at:03}")).collect();
     let mut follow = world.open(
         "metrics('cdn/**', 'bytes') | increase(1s) | sum by (client) | stale 5s",
@@ -1518,7 +1623,7 @@ fn what_the_store_folded_or_lost_is_said_where_it_matters() {
         for (case, (follow, reader)) in cases.iter_mut().zip(&mut follows) {
             if round == 0 {
                 let groups = follow.groups(&mut world);
-                case.check(reader, &groups, START);
+                case.check(reader, &groups, &follow.ends, START);
             }
             case.truths.clear();
         }
@@ -1529,7 +1634,7 @@ fn what_the_store_folded_or_lost_is_said_where_it_matters() {
             run(&mut world, &mut cases, 1);
             for (case, (follow, reader)) in cases.iter_mut().zip(&mut follows) {
                 let groups = follow.groups(&mut world);
-                case.check(reader, &groups, world.now);
+                case.check(reader, &groups, &follow.ends, world.now);
             }
         }
     }
@@ -1551,7 +1656,7 @@ fn what_the_store_folded_or_lost_is_said_where_it_matters() {
 
 #[test]
 fn a_mark_goes_once_it_no_longer_matters() {
-    let mut world = World::with(START, (8, 4, 3), ServeConfig::new());
+    let mut world = World::with(START + 999, (8, 4, 3), ServeConfig::new());
     let mut case = Case::new(&mut world, TOTAL);
     let mut follow = world.open(TOTAL, TimeRange::live(START));
     let mut reader = Reader::default();
@@ -1604,32 +1709,35 @@ fn every_event_of_a_busy_second_is_in_some_group() {
         }
         let numbers: BTreeSet<_> = seen.iter().map(|event| event.3).collect();
         assert_eq!(numbers, (1..=100).collect(), "{} groups", groups.len());
-        assert!(groups.len() >= 13);
+        assert_eq!(groups.len(), 3);
     }
-    // Keyframes lack what there was no room for, and say so until it would be too old for them anyway.
-    let mut follow = world.open("events('cdn/**')", TimeRange::live(START));
-    let mut reader = Reader::default();
-    let mut keyframes = vec![];
+    // A later epoch contains only new events, never a replay of that burst.
+    let mut follow = world.open("events('cdn/**')", TimeRange::live(world.now));
+    follow.groups(&mut world);
     for minutes in 0..20 {
         world.now += MINUTE;
         if minutes % 3 == 0 {
             world.event(200 + minutes, world.now, "cdn/a", "failed", &[]);
         }
-        for group in follow.groups(&mut world) {
+        let groups = follow.groups(&mut world);
+        assert_eq!(groups.len(), usize::from(minutes % 3 == 0));
+        for group in groups {
+            let mut reader = Reader::default();
             reader.read(&group);
+            assert!(reader.is_keyframe);
+            assert_eq!(reader.quality, 0);
+            assert_eq!(
+                reader.seen().iter().map(|e| e.3).collect::<Vec<_>>(),
+                [200 + minutes]
+            );
         }
-        assert!(reader.is_keyframe);
-        keyframes.push(reader.quality);
     }
-    // The last of the burst is from 2 ms after the start, and these keyframes from 62.5 s after it on.
-    assert_eq!(keyframes[..14], [SHED; 14]);
-    assert_eq!(keyframes[14..], [0; 6]);
 }
 
 #[test]
 fn a_frame_that_is_not_the_next_changes_nothing() {
-    let mut world = World::new(START);
-    world.samples(vec![bytes(START, "cdn/a", &[], 5)]);
+    let mut world = World::new(START + 999);
+    world.samples(vec![bytes(world.now, "cdn/a", &[], 5)]);
     let range = TimeRange::live(START);
     let mut follow = world.open(TOTAL, range);
     // History is only taken once, and only by a stream that has none.
@@ -1658,8 +1766,11 @@ fn a_frame_that_is_not_the_next_changes_nothing() {
     // It has the same cursors as history left off at, so it goes on from there.
     let taken = follow.stream.push(other, world.now);
     assert_eq!(taken, Ok(()));
-    let group = follow.stream.poll(world.now).unwrap().unwrap();
-    reader.read(&group);
+    while let Some(event) = follow.stream.poll(world.now).unwrap() {
+        if let Some(group) = payload(event) {
+            reader.read(&group);
+        }
+    }
     assert_eq!(reader.table(), only(7.0));
 }
 
@@ -1679,7 +1790,7 @@ fn the_time_of_groups_never_goes_back() {
         }
         // A host's clock can be wrong. The stream waits then.
         let wrong = world.now - rng.below(5000);
-        assert_eq!(follow.stream.poll(wrong).unwrap(), None);
+        assert!(follow.stream.poll(wrong).unwrap().is_none());
     }
     assert!(count > 50);
 }
@@ -1688,7 +1799,7 @@ fn the_time_of_groups_never_goes_back() {
 fn a_view_bounds_its_series_and_lets_old_ones_go() {
     let mut config = ServeConfig::new();
     config.max_series = 40;
-    let mut world = World::with(START, (4096, 2048, 32), config);
+    let mut world = World::with(START + 999, (4096, 2048, 32), config);
     let mut follow = world.open(TOTAL, TimeRange::live(START));
     let mut reader = Reader::default();
     let mut next = 0;
@@ -1734,13 +1845,13 @@ fn a_window_starts_before_its_range() {
     assert_eq!(source(query, 5000, Some(9000)), (0, Some(9000)));
     assert_eq!(source("events('cdn/**')", START, None), (START, None));
     assert_eq!(
-        source("events('cdn/**') | count", START, None),
-        (START, None)
+        source("events('cdn/**') | count | stale 5s", START, None),
+        (START - 5000, None)
     );
     let mut small = config;
     small.live.max_window_ms = 5000;
-    let (plan, _) = resolved(TOTAL.replace("1s", "9s").as_str(), "cdn").into_parts();
-    match QueryStream::new(plan, TimeRange::live(START), &small, seed(1, 1)) {
+    let track = resolved(TOTAL.replace("1s", "9s").as_str(), "cdn");
+    match QueryStream::subscribe(track, START, &small, seed(1, 1)) {
         Err(error) => assert_eq!(error, QueryError::Limit),
         Ok(_) => panic!("a window that is too long"),
     }
@@ -1763,7 +1874,7 @@ fn hostile_headers_are_read_or_refused() {
             let (meta, header) = (frame.meta(), header.expect("a frame has a header"));
             assert_eq!(
                 (meta.timestamp_ms, meta.sequence, meta.is_keyframe),
-                (header.group_start_ms, header.sequence, header.is_keyframe)
+                (header.frame_ts_ms, header.frame_index, header.is_keyframe)
             );
         }
     });
@@ -1807,7 +1918,7 @@ fn tracks_and_views_without_memory_change_nothing() {
         "subscribe",
         || Views::new(ServeConfig::new(), seed(1, 2)).unwrap(),
         || resolved(query, "cdn"),
-        |views, track| views.subscribe(track, TimeRange::live(5)),
+        |views, track| views.subscribe(track, 5),
         is_refusal,
         |views, _| views.view_count(),
     );
@@ -1843,7 +1954,9 @@ fn a_stream_without_memory_goes_on_or_says_that_it_is_broken() {
             stream.push(frame, now)?;
             let mut groups: Vec<Vec<u8>> = vec![];
             while let Some(group) = stream.poll(now)? {
-                groups.push(group);
+                if let Some(bytes) = payload(group) {
+                    groups.push(bytes);
+                }
             }
             Ok::<_, QueryError>(groups)
         };
@@ -1879,7 +1992,11 @@ fn a_stream_without_memory_goes_on_or_says_that_it_is_broken() {
                     }
                     left -= alloc::allocations() - before;
                     match group.unwrap() {
-                        Some(group) => groups.push(group),
+                        Some(group) => {
+                            if let Some(bytes) = payload(group) {
+                                groups.push(bytes)
+                            }
+                        }
                         None => is_done = true,
                     }
                 }
@@ -1890,7 +2007,9 @@ fn a_stream_without_memory_goes_on_or_says_that_it_is_broken() {
                 }
                 retried += u32::from(!is_done);
                 while let Some(group) = stream.poll(now).unwrap() {
-                    groups.push(group);
+                    if let Some(bytes) = payload(group) {
+                        groups.push(bytes);
+                    }
                 }
                 assert_eq!(groups, clean, "{query}: {after} {refusal:?}");
             }
@@ -1923,12 +2042,48 @@ fn hash(bytes: &[u8]) -> u64 {
 }
 
 /// What one group is, in one line.
-fn line(stream: usize, group: &[u8]) -> String {
+fn line(stream: usize, event: TrackEvent) -> String {
+    let (group, key, link) = match event {
+        TrackEvent::StartGroup {
+            group_key_ms,
+            prev,
+            frame_0_payload,
+        } => (
+            frame_0_payload,
+            group_key_ms,
+            match prev {
+                Prev::Unknown => "unknown".to_owned(),
+                Prev::Key(n) => n.to_string(),
+            },
+        ),
+        TrackEvent::AppendFrame {
+            group_key_ms,
+            frame_index,
+            frame_ts_ms,
+            payload,
+        } => {
+            assert_eq!(
+                (frame_index, frame_ts_ms),
+                (header(&payload).frame_index, header(&payload).frame_ts_ms)
+            );
+            (payload, group_key_ms, "delta".to_owned())
+        }
+        TrackEvent::EndGroup { group_key_ms, end } => {
+            return match end {
+                GroupEnd::Explicit(t) => format!("{stream} end {group_key_ms} {t}"),
+                GroupEnd::Implicit => format!("{stream} end {group_key_ms} implicit"),
+            };
+        }
+        TrackEvent::EmptySpan { start_ms, end_ms } => {
+            return format!("{stream} gap {start_ms} {end_ms}");
+        }
+    };
+    let group = &group[..];
     let header = header(group);
     format!(
-        "{stream} {} {} {} {} {:016x}",
-        header.group_start_ms,
-        header.sequence,
+        "{stream} {key} {link} {} {} {} {} {:016x}",
+        header.frame_ts_ms,
+        header.frame_index,
         header.quality.bits(),
         u8::from(header.is_keyframe),
         hash(group)
@@ -1959,13 +2114,26 @@ fn a_host_in_a_browser_serves_the_same_groups() {
         for _ in 0..6 {
             world.script.add(TICK, world.now, &[]);
             for (at, follow) in follows.iter_mut().enumerate() {
-                for group in follow.groups(&mut world) {
-                    answer.push(line(at, &group));
+                for event in follow.events(&mut world) {
+                    answer.push(line(at, event));
                 }
             }
             step(&mut rng, &mut world, &mut traffic, &mut []);
         }
         assert!(answer.len() > 500, "{}", answer.len());
+        let mut router = TrackRouter::new("cdn").unwrap();
+        router.add_preset("sum", TOTAL).unwrap();
+        let relay = ReadGrant::new(Grant::root(), PrincipalRole::Relay).unwrap();
+        let catalog = CatalogGroup::snapshot(
+            &router,
+            &relay,
+            &world.store,
+            &world.config,
+            seed(7, 8),
+            world.now,
+        )
+        .unwrap();
+        answer.push(format!("catalog {:016x}", hash(&catalog.payload)));
         parity.add("serves", &world.script.0, &answer.join("\n"));
     }
     parity.write();
@@ -1984,7 +2152,7 @@ fn recorded() -> Vec<(&'static str, Vec<u8>)> {
         value: gauge(value),
         ..bytes(START + 100, scope, &[("region", region)], 0)
     };
-    world.now += 100;
+    world.now += 999;
     world.samples(vec![
         load("cdn/a", "eu", -1.5),
         load("cdn/b", "us", 2.25),
@@ -2047,7 +2215,7 @@ fn recorded_groups_are_what_they_were() {
             .collect();
         let (reader, states) = said.entry(name).or_default();
         reader.read(&group);
-        let at = header(&group).group_start_ms - START;
+        let at = header(&group).frame_ts_ms - START;
         let events: Vec<u64> = reader.events.values().map(|event| event.3).collect();
         states.push((
             at,
@@ -2059,7 +2227,7 @@ fn recorded_groups_are_what_they_were() {
     }
     let load = &said["load"].1;
     let first = rows(&[("eu", -1.5), ("sa", 8.0), ("", 6.25)]);
-    assert_eq!(load[0], (100, true, FOLDED, first, vec![]));
+    assert_eq!(load[0], (999, true, FOLDED, first, vec![]));
     assert_eq!(load[1].3, rows(&[("eu", 0.5), ("sa", 8.0), ("", 6.25)]));
     assert!(!load[1].1);
     assert_eq!(load[2].3, rows(&[("eu", 1.5)]), "the others are silent");
@@ -2068,4 +2236,397 @@ fn recorded_groups_are_what_they_were() {
     assert_eq!(events[0].4, [1]);
     assert_eq!(events[1].4, [1, 2]);
     assert!(events[0].1 && !events[1].1);
+}
+
+#[test]
+fn catalog_is_a_single_authorized_snapshot() {
+    let mut world = World::new(START);
+    world.samples(vec![
+        bytes(START, "cdn/a", &[], 1),
+        bytes(START, "cdn/b", &[], 2),
+        Sample {
+            name: "outside",
+            ..bytes(START, "cdn2", &[], 3)
+        },
+    ]);
+    world.event(1, START, "cdn/b", "down", &[]);
+    world.event(2, START, "cdn2", "other", &[]);
+    let mut router = TrackRouter::new("cdn").unwrap();
+    router.add_preset("sum", TOTAL).unwrap();
+    let relay = ReadGrant::new(Grant::root(), PrincipalRole::Relay).unwrap();
+    let tenant = ReadGrant::new(Grant::parse("cdn/a").unwrap(), PrincipalRole::Tenant).unwrap();
+    let snapshot = |router: &TrackRouter, access: &ReadGrant| {
+        CatalogGroup::snapshot(
+            router,
+            access,
+            &world.store,
+            &world.config,
+            seed(7, 8),
+            START,
+        )
+    };
+    assert!(matches!(
+        snapshot(&router, &tenant),
+        Err(QueryError::Unauthorized)
+    ));
+    let sub = TrackRouter::new("cdn/a").unwrap();
+    assert_eq!(
+        snapshot(&sub, &tenant).unwrap().payload,
+        b"MC01\x02\x05\0bytes"
+    );
+    let mut private = TrackRouter::new(".self").unwrap();
+    private
+        .add_preset("secret", "metrics('.self','x') | raw | sum")
+        .unwrap();
+    let (denied, refused) = refuse(0, Refusal::Onward, || snapshot(&private, &relay));
+    assert_eq!(refused, 0);
+    assert!(matches!(denied, Err(QueryError::Unauthorized)));
+    let system = ReadGrant::new(Grant::root(), PrincipalRole::System).unwrap();
+    assert_eq!(
+        snapshot(&private, &system).unwrap().payload,
+        b"MC01\0\x0b\0view/secret"
+    );
+    let group = snapshot(&router, &relay).unwrap();
+    assert_eq!(group.group_key_ms, START);
+    assert!(matches!(group.end, GroupEnd::Implicit));
+    assert_eq!(
+        group.payload,
+        b"MC01\0\x08\0view/sum\x01\x04\0down\x02\x05\0bytes"
+    );
+    for refusal in [Refusal::Once, Refusal::Onward] {
+        for after in 0.. {
+            let (r, n) = refuse(after, refusal, || snapshot(&router, &relay));
+            if n == 0 {
+                assert_eq!(r.unwrap().payload, group.payload);
+                break;
+            }
+            assert!(is_refused(&r));
+        }
+    }
+}
+
+#[test]
+fn catalog_limits_count_distinct_visible_names() {
+    let mut config = ServeConfig::new();
+    config.max_series = 1;
+    config.live.max_events = 1;
+    let router = TrackRouter::new("cdn").unwrap();
+    let relay = ReadGrant::new(Grant::root(), PrincipalRole::Relay).unwrap();
+    let snapshot = |world: &World| {
+        CatalogGroup::snapshot(&router, &relay, &world.store, &config, seed(7, 8), START)
+    };
+    for metrics in [false, true] {
+        let mut world = World::new(START);
+        world.samples(vec![
+            bytes(START, "cdn/a", &[], 1),
+            bytes(START, "cdn/b", &[], 1),
+        ]);
+        world.event(1, START, "cdn/a", "ready", &[]);
+        world.event(2, START, "cdn/b", "ready", &[]);
+        world.event(3, START, "cdn2", "outside", &[]);
+        assert!(snapshot(&world).is_ok());
+        if metrics {
+            world.samples(vec![Sample {
+                name: "count",
+                ..bytes(START, "cdn/b", &[], 1)
+            }]);
+        } else {
+            world.event(4, START, "cdn/b", "down", &[]);
+        }
+        assert!(matches!(snapshot(&world), Err(QueryError::Limit)));
+    }
+}
+
+// Independent model of the active steps of a grouped, one-second increase:
+// a row remains present until five seconds after its most recent sample.
+// The first present step in each ten-second interval is the sole key.
+fn modeled_keys(samples: &[u64], until: u64) -> Vec<u64> {
+    let mut keys = vec![];
+    for t in (START + 999..=until).step_by(1000) {
+        if samples.iter().any(|&s| s <= t && t - s < 5000)
+            && keys.last().is_none_or(|&k| k / 10000 != t / 10000)
+        {
+            keys.push(t);
+        }
+    }
+    keys
+}
+
+fn read_events(follow: &mut Follow, now: u64) -> Vec<TrackEvent> {
+    let mut events = vec![];
+    while let Some(event) = follow.stream.poll(now).unwrap() {
+        events.push(event);
+    }
+    events
+}
+
+fn keys_of(events: &[TrackEvent]) -> Vec<u64> {
+    let mut keys = vec![];
+    let mut open = None;
+    for event in events {
+        match event {
+            TrackEvent::StartGroup {
+                group_key_ms: key,
+                prev,
+                frame_0_payload: bytes,
+            } => {
+                assert_eq!(open, None);
+                match (keys.last(), prev) {
+                    (None, Prev::Unknown) => {}
+                    (Some(previous), Prev::Key(p)) => assert_eq!(previous, p),
+                    _ => panic!("broken predecessor"),
+                }
+                let h = header(bytes);
+                assert_eq!(
+                    (h.frame_index, h.frame_ts_ms, h.is_keyframe),
+                    (0, *key, true)
+                );
+                keys.push(*key);
+                open = Some((*key, 1, *key));
+            }
+            TrackEvent::AppendFrame {
+                group_key_ms,
+                frame_index,
+                frame_ts_ms,
+                payload,
+            } => {
+                let (key, index, last) = open.unwrap();
+                assert_eq!((*group_key_ms, *frame_index), (key, index));
+                let h = header(payload);
+                assert_eq!(
+                    (h.frame_index, h.frame_ts_ms, h.is_keyframe),
+                    (index, *frame_ts_ms, false)
+                );
+                assert!(last < *frame_ts_ms && frame_ts_ms / 10000 == key / 10000);
+                open = Some((key, index + 1, *frame_ts_ms));
+            }
+            TrackEvent::EndGroup { group_key_ms, end } => {
+                let (key, _, last) = open.take().unwrap();
+                assert_eq!(key, *group_key_ms);
+                if let GroupEnd::Explicit(at) = end {
+                    assert!(*at > last);
+                }
+            }
+            TrackEvent::EmptySpan { start_ms, end_ms } => {
+                assert!(open.is_none() && start_ms < end_ms);
+            }
+        }
+    }
+    keys
+}
+
+#[test]
+fn sparse_epoch_keys_survive_flush_compaction_and_restart() {
+    fuzz::cases("epochs", 16, |rng| {
+        let mut config = ServeConfig::new();
+        config.live.keyframe_every = 10;
+        let mut world = World::with(START, ROOMY, config);
+        let times = [
+            START + 1000 + rng.below(900),
+            START + 8000 + rng.below(900),
+            START + 24000 + rng.below(900),
+        ];
+        for &at in &times {
+            world.now = at;
+            world.samples(vec![bytes(at, "cdn/a", &[], 9)]);
+            world.flush();
+        }
+        world.now = START + 26789;
+        world.compact("cdn");
+        let now = world.now;
+        let range = TimeRange::closed(START, now + 1).unwrap();
+        let mut fetch = world.open(TOTAL, range);
+        let history = read_events(&mut fetch, now);
+        assert_eq!(keys_of(&history), modeled_keys(&times, now));
+        assert!(history.iter().any(|e| matches!(
+            e,
+            TrackEvent::EndGroup {
+                end: GroupEnd::Implicit,
+                ..
+            }
+        )));
+        assert!(history.iter().any(|e| matches!(
+            e,
+            TrackEvent::EndGroup {
+                end: GroupEnd::Explicit(_),
+                ..
+            }
+        )));
+        let mut restarted = World::with(now, ROOMY, config);
+        restarted.objects = world.objects;
+        let mut sub = restarted.open(TOTAL, TimeRange::live(now));
+        let live = read_events(&mut sub, now);
+        let key = START + 24999;
+        assert_eq!(keys_of(&live), [key]);
+        let last = history
+            .into_iter()
+            .filter_map(payload)
+            .filter(|p| header(p).frame_ts_ms >= key)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            live.into_iter().filter_map(payload).collect::<Vec<_>>(),
+            last
+        );
+        let mut past = restarted.open(TOTAL, TimeRange::closed(START, key).unwrap());
+        let mut stitched = keys_of(&read_events(&mut past, now));
+        stitched.push(key);
+        assert_eq!(stitched, modeled_keys(&times, now));
+    });
+}
+
+#[test]
+fn hour_window_after_restart_includes_the_flushed_prefix() {
+    let mut world = World::new(START);
+    world.samples(vec![bytes(START, "cdn/a", &[], 7)]);
+    world.flush();
+    let epoch = START + 50 * MINUTE;
+    let mut restarted = World::new(epoch + 7000);
+    restarted.objects = world.objects;
+    restarted.samples(vec![bytes(restarted.now, "cdn/a", &[], 11)]);
+    restarted.now += 999;
+    let query = "metrics('cdn/**','bytes') | increase(1h) | sum | stale 1h";
+    let mut live = restarted.open(query, TimeRange::live(restarted.now));
+    let mut past = restarted.open(query, TimeRange::closed(epoch, restarted.now + 1).unwrap());
+    let group = live.groups(&mut restarted);
+    assert_eq!(group, past.groups(&mut restarted));
+    assert_eq!(header(&group[0]).frame_ts_ms, epoch + 999);
+    let mut reader = Reader::default();
+    reader.read(&group[0]);
+    assert_eq!(reader.table(), only(7.0));
+    reader.read(&group[1]);
+    assert_eq!(reader.table(), only(18.0));
+}
+
+#[test]
+fn late_samples_stitch_only_between_evaluations() {
+    let mut world = World::new(START + 999);
+    let query = "metrics('cdn/**','bytes') | increase(5s) | sum | stale 5s";
+    world.samples(vec![bytes(START + 400, "cdn/a", &[], 3)]);
+    let mut live = world.open(query, TimeRange::live(world.now));
+    let mut before = live.groups(&mut world);
+    world.now += SECOND;
+    world.samples(vec![bytes(START + 500, "cdn/a", &[], 5)]);
+    before.extend(live.groups(&mut world));
+    world.flush();
+    let mut fetch = world.open(query, TimeRange::closed(START, world.now + 1).unwrap());
+    let replay = fetch.groups(&mut world);
+    let key = START + 999;
+    assert_eq!(header(&before[0]).frame_ts_ms, key);
+    assert_eq!(header(&replay[0]).frame_ts_ms, key);
+    assert_ne!(before[0], replay[0]);
+    let mut got = Reader::default();
+    got.read(&before[0]);
+    assert_eq!(got.table(), only(3.0));
+    got.read(&before[1]);
+    assert_eq!(got.table(), only(8.0));
+    let mut other = Reader::default();
+    other.read(&replay[0]);
+    assert_eq!(other.table(), only(8.0));
+    let mut cut = world.open(query, TimeRange::closed(START, key).unwrap());
+    let events = read_events(&mut cut, world.now);
+    assert!(matches!(&events[..],[TrackEvent::EmptySpan{start_ms:START,end_ms}] if *end_ms==key));
+}
+
+#[test]
+fn the_first_late_sample_changes_which_step_was_first_active() {
+    // Counterexample to equal first-active keys across *different* data cuts.
+    // A key cannot be retracted after a live group has been published.
+    let mut world = World::new(START + 999);
+    let query = "metrics('cdn/**','bytes') | increase(5s) | sum | stale 5s";
+    let mut live = world.open(query, TimeRange::live(world.now));
+    assert!(live.groups(&mut world).is_empty());
+    world.now += SECOND;
+    world.samples(vec![bytes(START + 1500, "cdn/a", &[], 3)]);
+    let live_frames = live.groups(&mut world);
+    assert_eq!(header(&live_frames[0]).frame_ts_ms, START + 1999);
+    world.now += SECOND;
+    world.samples(vec![bytes(START + 500, "cdn/a", &[], 5)]);
+    let delta = live.groups(&mut world);
+    assert_eq!(live.stream.live_boundary(), Some(START));
+    assert_eq!(header(&delta[0]).frame_index, 1);
+    world.flush();
+    let mut past = world.open(query, TimeRange::closed(START, world.now + 1).unwrap());
+    let mut fresh = world.open(query, TimeRange::live(world.now));
+    let history = past.groups(&mut world);
+    assert_eq!(history, fresh.groups(&mut world));
+    assert_eq!(header(&history[0]).frame_ts_ms, START + 999);
+}
+
+#[test]
+fn publication_uses_the_cut_at_each_step() {
+    // Each pair gives the observation time and the step in which we learn
+    // about it. Replay knows the whole cut. Live only knows each prefix.
+    fuzz::cases("late cuts", 16, |rng| {
+        let mut config = ServeConfig::new();
+        config.live.keyframe_every = 10;
+        let mut world = World::with(START, ROOMY, config);
+        let mut live = world.open(TOTAL, TimeRange::live(START));
+        assert!(live.events(&mut world).is_empty());
+        let mut samples = vec![];
+        let mut expected = vec![];
+        let mut actual = vec![];
+        for i in 0..40 {
+            world.now = START + i * SECOND + 999;
+            if rng.one_in(5) {
+                let at = START + i.saturating_sub(rng.below(4)) * SECOND + rng.below(999);
+                samples.push(at);
+                world.samples(vec![bytes(at, "cdn/a", &[], 9)]);
+            }
+            if samples.iter().any(|&s| world.now - s < 5000)
+                && expected
+                    .last()
+                    .is_none_or(|&k| k / 10000 != world.now / 10000)
+            {
+                expected.push(world.now);
+            }
+            actual.extend(live.events(&mut world));
+            assert_eq!(keys_of(&actual), expected);
+            if i % 10 == 6 {
+                world.flush();
+                let mut restart = World::with(world.now, ROOMY, config);
+                restart.objects = world.objects.clone();
+                let mut sub = restart.open(TOTAL, TimeRange::live(world.now));
+                let mut fetch =
+                    restart.open(TOTAL, TimeRange::closed(START, world.now + 1).unwrap());
+                let replay = modeled_keys(&samples, world.now);
+                assert_eq!(keys_of(&fetch.events(&mut restart)), replay);
+                let epoch = world.now / 10000;
+                assert_eq!(
+                    keys_of(&sub.events(&mut restart)),
+                    replay
+                        .into_iter()
+                        .filter(|k| k / 10000 == epoch)
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn one_timestamp_is_never_split_to_fit_the_pending_budget() {
+    let mut config = ServeConfig::new();
+    config.live.max_pending = 2;
+    let mut world = World::with(START, ROOMY, config);
+    for seq in 1..=3 {
+        world.event(seq, START, "cdn/a", "ready", &[]);
+    }
+    let mut live = world.open("events('cdn/**')", TimeRange::live(START));
+    assert!(matches!(live.stream.poll(START), Err(QueryError::Limit)));
+    assert!(live.stream.is_broken());
+    let mut follow = world.open(TOTAL, TimeRange::live(START));
+    assert!(follow.events(&mut world).is_empty());
+    world.now += SECOND;
+    world.samples(vec![
+        bytes(world.now, "cdn/a", &[], 1),
+        bytes(world.now, "cdn/b", &[], 1),
+    ]);
+    let frame = world.store.poll(follow.source, world.now).unwrap().unwrap();
+    follow.stream.push(frame, world.now).unwrap();
+    assert!(follow.stream.poll(world.now).unwrap().is_none());
+    world.now += SECOND;
+    world.samples(vec![bytes(world.now, "cdn/c", &[], 1)]);
+    let frame = world.store.poll(follow.source, world.now).unwrap().unwrap();
+    assert_eq!(follow.stream.push(frame, world.now), Err(QueryError::Limit));
+    assert!(follow.stream.is_broken());
 }

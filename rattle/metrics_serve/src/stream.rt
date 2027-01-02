@@ -1,244 +1,315 @@
-//! One track: frames of the store in, timed groups out.
-//!
-//! History is worked out step by step as fast as the host asks. Each step ends in its last millisecond, where the store
-//! puts what it rolled up, so the same range says the same whichever tier it came from, and `[start, end)` has each sample
-//! once. Steps in which nothing changes have no group. After history a live range goes on at the clock's steps, as a view
-//! of `metrics_live` does, with the state that it has.
+//! The same grid and publisher for a closed FETCH and a live SUBSCRIBE. A live cut
+//! replays just its current epoch. Each poll lends the host at most one event.
+
+ghost { from native.List use get_elem? };
 
 use metrics_core::{DataQuality, HashSeed, SeededState, TimeRange};
-use metrics_query::{AuthorizedPlan, QueryError};
+use metrics_live::order::Order;
+use metrics_query::{AuthorizedPlan, QueryError, QueryKind};
 use metrics_query::decode::copy_plan;
 use metrics_store::RangeFrame;
 use crate::config::ServeConfig;
 use crate::feed::Backlog;
+use crate::fetch::FetchCursor;
 use crate::marks::Marks;
-use crate::progress::{Progress, Stamp};
+use crate::progress::Progress;
+use crate::tracks::ResolvedTrack;
 use crate::view::View;
+use crate::wire::{GroupEnd, TrackEvent};
 
-/// History that is left to go through.
+fn floor(at: u64, span: u64) -> u64 { at.saturating_sub(at.checked_rem(span).unwrap_or(0)) }
+
+/// Only the initial store answer can be as large as a range read. Later frames
+/// waiting for their step share one pending budget, including future timestamps.
 #[derive(Drop)]
-struct Past {
-    backlog: Backlog,
-    /// The last time that is worked out.
-    limit_ms: u64,
-    /// The last step that was. The first starts with the range.
-    done_ms: Option<u64>,
+struct Pending {
+    warm: Option<Backlog>,
+    tail: Order<(u64, u64), (Backlog, u32)>,
+    room: u32,
 }
 
-#[derive(Drop)]
-enum Phase {
-    /// Until history comes.
-    Waiting,
-    History(Past),
-    /// The time of the next step.
-    Live(u64),
-    Finished,
+impl Pending {
+    fn add(&mut self, frame: RangeFrame, seed: u64, first: bool) -> Result<(), QueryError> {
+        if first {
+            self.warm = Some(Backlog::new(frame, seed)?);
+            return Ok(());
+        }
+        let mut cost = frame.event_count();
+        for series in frame.series() {
+            let points = series.chunk.timestamps().len().saturating_add(series.chunk.ends().len());
+            cost = cost.saturating_add(u32::try_from(points).unwrap_or(u32::MAX).max(1));
+        }
+        if cost > self.room { return Err(QueryError::Limit); }
+        let sequence = frame.meta().sequence;
+        let backlog = Backlog::new(frame, seed)?;
+        if let Some(at) = backlog.next_ms() {
+            if !self.tail.insert((at, sequence), (backlog, cost)) { return Err(QueryError::Allocation); }
+            self.room = self.room.saturating_sub(cost);
+        }
+        Ok(())
+    }
+
+    fn next_ms(&self) -> u64 {
+        let warm = self.warm.as_ref().and_then(|b| b.next_ms()).unwrap_or(u64::MAX);
+        let tail = self.tail.after(None).and_then(|i| self.tail.at(i)).map_or(u64::MAX, |entry| (entry.0).0);
+        warm.min(tail)
+    }
+
+    fn feed(&mut self, view: &mut View, at: u64) -> Result<(), QueryError> {
+        if let Some(warm) = &mut self.warm {
+            view.feed(warm, at, at)?;
+            if warm.next_ms().is_none() { self.warm = None; }
+        }
+        for _ in 0..self.tail.len() {
+            let Some(first) = self.tail.after(None) else { break; };
+            let Some((key, _)) = self.tail.at(first) else { return Err(QueryError::Invalid); };
+            if key.0 > at { break; }
+            let ((_, sequence), (mut backlog, cost)) = self.tail.remove_at(first).ok_or(QueryError::Invalid)?;
+            view.feed(&mut backlog, at, at)?;
+            if let Some(next) = backlog.next_ms() {
+                if next <= at { return Err(QueryError::Limit); }
+                if !self.tail.insert((next, sequence), (backlog, cost)) { return Err(QueryError::Allocation); }
+            } else { self.room = self.room.saturating_add(cost); }
+        }
+        Ok(())
+    }
 }
 
-/// All of a stream but how far it is.
+#[derive(Copy, Clone, Drop)]
+enum Phase { Waiting, Cut(u64), Live, Finished }
+
 #[derive(Drop)]
 struct Body {
     view: View,
     range: TimeRange,
-    seed: u64,
-    every_ms: u64,
-    /// How long the time is that has one keyframe or more, if anything is sent in it.
-    turn_ms: u64,
-    marks: Marks,
+    source: TimeRange,
+    fetch: Option<FetchCursor>,
     phase: Phase,
-    /// A step that was worked out and that readers weren't told of yet.
-    due_ms: Option<u64>,
-    /// The turn of the last keyframe. Nothing if the next group has to be one.
-    turn: Option<u64>,
-    /// What readers know of the quality.
-    told: Option<DataQuality>,
-    /// Without memory in the middle of a change, nothing says any more what the view has.
-    is_broken: bool,
+    pending: Pending,
+    seed: u64,
+    every: u64,
+    span: u64,
+    next_ms: u64,
+    epoch: u64,
+    due: Option<u64>,
+    marks: Marks,
+    told: DataQuality,
+    expires: Option<u64>,
+    broken: bool,
 }
 
-fn quotient(value: u64, by: u64) -> u64 { value.checked_div(by).unwrap_or(0) }
-
-/// The last millisecond of the step that a time is in.
-fn end_of_step(at_ms: u64, every_ms: u64) -> u64 { quotient(at_ms, every_ms).saturating_mul(every_ms).saturating_add(every_ms.saturating_sub(1)) }
-
-fn next_step(now_ms: u64, every_ms: u64) -> u64 { quotient(now_ms, every_ms).saturating_add(1).saturating_mul(every_ms) }
+#[derive(Drop)]
+enum Action { Frame(u64, u64, Vec<u8>), End(GroupEnd), Gap(u64, u64), Wait }
 
 impl Body {
-    fn wants_frame(&self) -> bool { !self.is_broken && matches!(self.phase, Phase::Waiting | Phase::Live(_)) }
-
-    fn hold(&mut self, frame: &RangeFrame, now_ms: u64) {
+    fn take(&mut self, frame: RangeFrame, now: u64) -> Result<(), QueryError> {
+        let first = matches!(self.phase, Phase::Waiting);
+        let limit = self.range.end_ms().map_or(now, |end| end.saturating_sub(1));
         let mut quality = DataQuality::EXACT;
         for (_, more) in frame.quality() { quality = quality.union(*more); }
-        // At least one step has to come before it is over.
-        self.marks.hold(quality, now_ms.saturating_add(self.view.horizon_ms()).saturating_add(self.every_ms));
-    }
-
-    fn take(&mut self, frame: RangeFrame, now_ms: u64) -> Result<(), QueryError> {
-        let is_live = matches!(self.phase, Phase::Live(_));
-        let limit_ms = match self.range.end_ms() { Some(end_ms) => now_ms.min(end_ms.saturating_sub(1)), None => now_ms }.max(self.range.start_ms());
-        self.hold(&frame, if is_live { now_ms } else { limit_ms });
-        let mut backlog = Backlog::new(frame, self.seed)?;
-        if is_live { return drain(&mut self.view, &mut backlog, now_ms); }
-        self.phase = Phase::History(Past { backlog, limit_ms, done_ms: None });
+        self.pending.add(frame, self.seed, first)?;
+        self.marks.hold(quality, limit.saturating_add(self.view.horizon_ms()).saturating_add(self.every));
+        if first { self.phase = Phase::Cut(limit); }
         Ok(())
     }
 
-    /// Works out the next step, and gives its time. Nothing if none is due.
-    fn step(&mut self, now_ms: u64) -> Result<Option<u64>, QueryError> {
-        let Body { view, range, every_ms, phase, .. } = self;
-        let every_ms = *every_ms;
-        match phase {
-            Phase::Waiting | Phase::Finished => return Ok(None),
-            Phase::Live(next_ms) => {
-                if now_ms < *next_ms { return Ok(None); }
-                view.advance(now_ms)?;
-                *next_ms = next_step(now_ms, every_ms);
-                return Ok(Some(now_ms));
+    /// Advance to a completed step. Skip only steps with no input, expiry, quality
+    /// change or scheduled full refresh. A cut never publishes a partial step.
+    fn step(&mut self, limit: u64) -> Result<Option<u64>, QueryError> {
+        let mut at = self.next_ms;
+        if at > limit { return Ok(None); }
+        let mut wake = self.pending.next_ms().min(self.view.idle_until());
+        let marks = self.marks.at(at);
+        if self.told != self.view.quality(false).union(marks) { wake = wake.min(at); }
+        if !marks.is_exact() { wake = wake.min(self.marks.next_change(at)); }
+        if !self.view.is_empty() || !self.told.is_exact() {
+            wake = wake.min(floor(at.saturating_sub(self.every), self.span).saturating_add(self.span));
+        }
+        if wake > at {
+            at = floor(wake, self.every).saturating_add(self.every.saturating_sub(1));
+            if at > limit {
+                // A later delivery can still belong to the next unfinished step.
+                self.next_ms = floor(limit.saturating_add(1), self.every).saturating_add(self.every.saturating_sub(1));
+                return Ok(None);
             }
-            Phase::History(past) => {
-                let from_ms = match past.done_ms {
-                    None => Some(range.start_ms()),
-                    Some(done_ms) => Some(view.idle_until().min(past.backlog.next_ms().unwrap_or(u64::MAX)).max(done_ms.saturating_add(1))).filter(|next| *next <= past.limit_ms),
-                };
-                if let Some(from_ms) = from_ms {
-                    let until_ms = end_of_step(from_ms, every_ms).min(past.limit_ms);
-                    view.feed(&mut past.backlog, until_ms, until_ms)?;
-                    view.advance(until_ms)?;
-                    // More events than one group can have are in more than one, each at the time that it goes up to.
-                    if let Some(left_ms) = past.backlog.next_ms().filter(|left| *left <= until_ms) {
-                        past.done_ms = Some(left_ms.saturating_sub(1));
-                        return Ok(Some(left_ms));
-                    }
-                    past.done_ms = Some(until_ms);
-                    return Ok(Some(until_ms));
+        }
+        self.next_ms = at.checked_add(self.every).ok_or(QueryError::Overflow)?;
+        self.pending.feed(&mut self.view, at)?;
+        self.view.advance(at)?;
+        Ok(Some(at))
+    }
+
+    fn end(&mut self) -> Action {
+        let end = match self.expires.take() {
+            Some(at) => GroupEnd::Explicit(at),
+            None => GroupEnd::Implicit,
+        };
+        if let Some(fetch) = &mut self.fetch {
+            fetch.covered(end);
+        }
+        Action::End(end)
+    }
+
+    fn next(&mut self, progress: &Progress, now: u64) -> Result<Action, QueryError> {
+        if self.broken { return Err(QueryError::Allocation); }
+        for _ in 0..u64::MAX {
+            let limit = match self.phase { Phase::Waiting | Phase::Finished => return Ok(Action::Wait), Phase::Cut(at) => at, Phase::Live => now };
+            let at = match self.due {
+                Some(at) => Some(at),
+                None => match self.step(limit) {
+                    Ok(step) => { self.due = step; step }
+                    Err(error) => { self.broken = true; return Err(error); }
                 }
-                // What is from after now, by the clock of whoever sent it, waits in the view for its time.
-                if range.end_ms().is_some() { *phase = Phase::Finished; return Ok(None); }
-                let limit_ms = past.limit_ms;
-                drain(view, &mut past.backlog, limit_ms)?;
-                *phase = Phase::Live(next_step(limit_ms, every_ms));
-            }
-        }
-        Ok(None)
-    }
-
-    /// Writes what a step has to say, if anything. Without memory it can be asked for again.
-    fn tell(&mut self, progress: &Progress, at_ms: u64) -> Result<Option<(Stamp, Vec<u8>)>, QueryError> {
-        let turn = quotient(at_ms, self.turn_ms);
-        // After nothing there is nothing to add to, so readers start there too.
-        let is_keyframe = self.turn != Some(turn) || self.view.is_empty();
-        if let Err(error) = self.view.settle(is_keyframe) { self.is_broken = true; return Err(error); }
-        let draft = self.view.draft(is_keyframe)?;
-        let marks = self.marks.at(at_ms);
-        // Keyframes can lack what no delta does. That is no news by itself.
-        let known = self.view.quality(false).union(marks);
-        if !draft.is_news && self.told == Some(known) { self.view.commit(draft); return Ok(None); }
-        let stamp = progress.stamp(at_ms);
-        let bytes = self.view.write(&draft, stamp.sequence, stamp.at_ms, self.view.quality(is_keyframe).union(marks))?;
-        self.view.commit(draft);
-        self.told = Some(known);
-        if is_keyframe { self.turn = Some(turn); }
-        Ok(Some((stamp, bytes)))
-    }
-
-    fn next(&mut self, progress: &Progress, now_ms: u64) -> Result<Option<(Stamp, Vec<u8>)>, QueryError> {
-        if self.is_broken { return Err(QueryError::Allocation); }
-        for _ in 0..u32::MAX {
-            let at_ms = match self.due_ms {
-                Some(at_ms) => at_ms,
-                None => match self.step(now_ms) {
-                    Ok(Some(at_ms)) => { self.due_ms = Some(at_ms); at_ms }
-                    // Where history ends, this comes before a live step that is due, which lacks what came meanwhile.
-                    Ok(None) => return Ok(None),
-                    Err(error) => { self.is_broken = true; return Err(error); }
-                },
             };
-            let told = self.tell(progress, at_ms)?;
-            self.due_ms = None;
-            if told.is_some() { return Ok(told); }
+            if progress.index() != 0 {
+                let boundary = floor(progress.key().ok_or(QueryError::Invalid)?, self.span).saturating_add(self.span);
+                if at.map_or(false, |step| step >= boundary) || (at.is_none() && (self.fetch.is_some() || (limit >= boundary && self.view.is_empty()))) {
+                    // Expiry can coincide with the first step of the next epoch.
+                    // No empty keyframe should mask the preceding group.
+                    if let Some(step) = at {
+                        if self.expires.is_none() && !self.view.is_empty() {
+                            if let Err(error) = self.view.settle(true) { self.broken = true; return Err(error); }
+                            if self.view.draft(true)?.empty() { self.expires = Some(step); }
+                        }
+                    }
+                    return Ok(self.end());
+                }
+            }
+            let Some(at) = at else {
+                if let Some(fetch) = &mut self.fetch {
+                    if let Some((start, end)) = fetch.gap(u64::MAX) { return Ok(Action::Gap(start, end)); }
+                    self.phase = Phase::Finished;
+                } else { self.phase = Phase::Live; }
+                return Ok(Action::Wait);
+            };
+            if at < self.epoch {
+                // A count from the previous step must become a zero row,
+                // with its original expiry, before this epoch starts.
+                let draft = self.view.draft(false)?;
+                self.view.commit(draft);
+                self.due = None;
+                continue;
+            }
+            let first = progress.index() == 0;
+            if let Err(error) = self.view.settle(first) { self.broken = true; return Err(error); }
+            let draft = self.view.draft(first)?;
+            let quality = self.view.quality(first).union(self.marks.at(at));
+            let empty = draft.empty();
+            let send = if first { !empty || !quality.is_exact() } else { draft.is_news || self.told != quality };
+            if send {
+                if first {
+                    if let Some(fetch) = &mut self.fetch {
+                        if let Some((start, end)) = fetch.gap(at) { return Ok(Action::Gap(start, end)); }
+                    }
+                }
+                let bytes = self.view.write(&draft, progress.index(), at, quality)?;
+                self.view.commit(draft);
+                self.told = quality;
+                self.due = None;
+                self.expires = if empty { Some(at.saturating_add(1)) } else { None };
+                return Ok(Action::Frame(at, floor(at, self.span).saturating_add(self.span), bytes));
+            }
+            self.view.commit(draft);
+            self.told = quality;
+            self.due = None;
         }
-        Ok(None)
+        Err(QueryError::Overflow)
     }
 }
 
-/// Takes all that is left.
-fn drain(view: &mut View, backlog: &mut Backlog, now_ms: u64) -> Result<(), QueryError> {
-    for _ in 0..u32::MAX {
-        if backlog.next_ms().is_none() { break; }
-        view.feed(backlog, u64::MAX, now_ms)?;
-    }
-    Ok(())
-}
-
-/// The groups of one plan over one range.
 #[derive(Drop)]
 pub struct QueryStream { progress: Progress, body: Body }
 
 impl QueryStream {
-    /// The caller draws the seed at random, as for a ring. A window that is longer than `config` allows is a `Limit`.
-    pub fn new(plan: AuthorizedPlan, range: TimeRange, config: &ServeConfig, seed: HashSeed) -> Result<QueryStream, QueryError> {
+    pub fn subscribe(track: ResolvedTrack, now_ms: u64, config: &ServeConfig, seed: HashSeed) -> Result<QueryStream, QueryError> {
+        QueryStream::new(track, TimeRange::live(now_ms), config, seed, None)
+    }
+
+    pub(crate) fn new(track: ResolvedTrack, range: TimeRange, config: &ServeConfig, seed: HashSeed, fetch: Option<FetchCursor>) -> Result<QueryStream, QueryError> {
+        let (plan, _) = track.into_parts();
+        QueryStream::build(plan, range, config, seed, fetch)
+    }
+
+    pub(crate) fn build(plan: AuthorizedPlan, range: TimeRange, config: &ServeConfig, seed: HashSeed, fetch: Option<FetchCursor>) -> Result<QueryStream, QueryError> {
+        config.check()?;
         let seeds = SeededState::new(seed);
-        let every_ms = plan.window().every_ms;
-        let body = Body {
-            view: View::new(plan, seeds, config, range.start_ms())?, range, seed: seeds.prefix(8, ""), every_ms, turn_ms: every_ms.saturating_mul(config.live.keyframe_every as u64),
-            marks: Marks::new(), phase: Phase::Waiting, due_ms: None, turn: None, told: None, is_broken: false,
+        let every = plan.window().every_ms;
+        // The longest epoch allowed by the plan is one step when the step already exceeds 30 seconds.
+        let steps = (config.live.keyframe_every as u64).min(30_000u64.checked_div(every).ok_or(QueryError::Invalid)?.max(1));
+        let span = every.checked_mul(steps).ok_or(QueryError::Overflow)?;
+        let epoch = floor(range.start_ms(), span);
+        let counts = matches!(plan.kind(), QueryKind::Events { rollup: Some(_), .. });
+        let raw = matches!(plan.kind(), QueryKind::Events { rollup: None, .. });
+        let every = if raw { 1 } else { every };
+        let prior = if counts { plan.window().staleness_ms } else { 0 };
+        let begin = epoch.saturating_sub(floor(prior.saturating_add(every.saturating_sub(1)), every));
+        let view = View::new(plan, seeds, config, begin)?;
+        let lead = floor(view.lead_ms().saturating_add(every.saturating_sub(1)), every);
+        let start = begin.saturating_sub(lead);
+        let source = match range.end_ms() {
+            Some(end) => TimeRange::closed(start, end).ok_or(QueryError::Invalid)?,
+            None => TimeRange::live(start),
         };
+        let next_ms = begin.checked_add(every.saturating_sub(1)).ok_or(QueryError::Overflow)?;
+        let pending = Pending { warm: None, tail: Order::new(seeds.prefix(9, "")), room: config.live.max_pending };
+        let body = Body { view, range, source, fetch, phase: Phase::Waiting, pending, seed: seeds.prefix(8, ""), every, span, next_ms, epoch, due: None,
+            marks: Marks::new(), told: DataQuality::EXACT, expires: None, broken: false };
         Ok(QueryStream { progress: Progress::new(), body })
     }
 
     pub fn plan(&self) -> &AuthorizedPlan { self.body.view.plan() }
-    /// The plan again, for the reader of the store that this stream gets its frames from.
     pub fn copy_plan(&self) -> Result<AuthorizedPlan, QueryError> { copy_plan(self.body.view.plan()) }
     pub fn range(&self) -> TimeRange { self.body.range }
-
-    /// The range to ask the store for. It starts early enough for the first window to be full, by whole steps, so that a
-    /// tier that fits the range fits this one too.
-    pub fn source_range(&self) -> TimeRange {
-        let every_ms = self.body.every_ms;
-        let lead_ms = quotient(self.body.view.lead_ms().saturating_add(every_ms.saturating_sub(1)), every_ms).saturating_mul(every_ms);
-        let start_ms = self.body.range.start_ms().saturating_sub(lead_ms);
-        match self.body.range.end_ms() { Some(end_ms) => TimeRange::closed(start_ms, end_ms).unwrap_or(self.body.range), None => TimeRange::live(start_ms) }
+    pub fn source_range(&self) -> TimeRange { self.body.source }
+    /// Exclusive upper bound for a preceding FETCH. A late sample can move
+    /// the first active step earlier on replay. Keep that whole epoch live.
+    pub fn live_boundary(&self) -> Option<u64> {
+        if self.body.fetch.is_some() || self.body.broken || self.progress.index() == 0 { return None; }
+        Some(floor(self.progress.key()?, self.body.span))
     }
 
-    /// Whether `push` takes a frame now: history at first, and each one of the live tail once `poll` went through that.
-    pub fn wants_frame(&self) -> bool { self.body.wants_frame() }
-    /// Whether all groups of a closed range are out.
+    pub fn wants_frame(&self) -> bool { !self.body.broken && self.body.due.is_none() && matches!(self.body.phase, Phase::Waiting | Phase::Live) }
     pub fn is_finished(&self) -> bool { matches!(self.body.phase, Phase::Finished) }
-    /// Whether the memory for a change was refused. The stream has to be opened again then.
-    pub fn is_broken(&self) -> bool { self.body.is_broken }
-    /// The number of the next group.
-    pub fn sequence(&self) -> u64 { self.progress.sequence() }
-    /// Groups, series and events that the stream holds.
+    pub fn is_broken(&self) -> bool { self.body.broken }
     pub fn sizes(&self) -> (u32, u32, u32) { self.body.view.sizes() }
 
-    /// Takes the next frame of the store at a time in Unix milliseconds. One that isn't the next is `Invalid` and changes
-    /// nothing, so no sample is counted twice and none is lost unseen.
     pub fn push(&mut self, frame: RangeFrame, now_ms: u64) -> Result<(), QueryError>
         ensures cursors { self.old.progress.until ≤ self.new.progress.until }
         ensures groups { self.new.progress.free_ms ≡ self.old.progress.free_ms }
     {
-        if self.body.is_broken { return Err(QueryError::Allocation); }
-        if !self.body.wants_frame() || !self.progress.accept(frame.meta()) { return Err(QueryError::Invalid); }
+        if self.body.broken { return Err(QueryError::Allocation); }
+        if !self.wants_frame() || !self.progress.accept(frame.meta()) { return Err(QueryError::Invalid); }
         let taken = self.body.take(frame, now_ms);
-        if taken.is_err() { self.body.is_broken = true; }
+        if taken.is_err() { self.body.broken = true; }
         taken
     }
 
-    /// The next timed group, or nothing until there is more history or the next step of the clock. Ask again until nothing
-    /// comes. If `wants_frame` holds, `push` what the store has by now first, since a step goes without what comes later.
-    /// Without memory for a group nothing is lost, unless `is_broken` says so.
-    pub fn poll(&mut self, now_ms: u64) -> Result<Option<Vec<u8>>, QueryError>
+    pub fn poll(&mut self, now_ms: u64) -> Result<Option<TrackEvent>, QueryError>
         ensures grows { self.old.progress.free_ms ≤ self.new.progress.free_ms }
-        ensures strictly { (group : _) → result ≡ Ok (Some group) → self.old.progress.free_ms < self.new.progress.free_ms }
+        ensures first {
+            (group_key_ms : _) (prev : _) (frame_0_payload : _) → result ≡ Ok (Some (types.wire-TrackEvent.StartGroup group_key_ms prev frame_0_payload)) →
+            (self.old.progress.free_ms ≤ group_key_ms) × (group_key_ms < self.new.progress.free_ms) ×
+            (self.new.progress.index ≡ 1) × (get_elem? frame_0_payload 5 ≡ Some 1) ×
+            ((p : _) → prev ≡ types.wire-Prev.Key p → p < group_key_ms)
+        }
+        ensures delta {
+            (group_key_ms frame_index frame_ts_ms : ℕ) (payload : _) → result ≡ Ok (Some (types.wire-TrackEvent.AppendFrame group_key_ms frame_index frame_ts_ms payload)) →
+            (self.old.progress.free_ms ≤ frame_ts_ms) × (frame_ts_ms < self.new.progress.free_ms) ×
+            (group_key_ms < frame_ts_ms) × (0 < frame_index) × (frame_index ≡ self.old.progress.index) ×
+            (self.old.progress.key ≡ Some group_key_ms) × (get_elem? payload 5 ≡ Some 0)
+        }
     {
-        let Some((stamp, bytes)) = self.body.next(&self.progress, now_ms)? else { return Ok(None); };
-        if !self.progress.note(stamp) { self.body.is_broken = true; return Err(QueryError::Overflow); }
-        Ok(Some(bytes))
-    }
-
-    /// Lets the next step have a keyframe, whatever changed, for readers who have none of the groups so far.
-    pub fn restart(&mut self) {
-        self.body.turn = None;
-        self.body.told = None;
+        match self.body.next(&self.progress, now_ms)? {
+            Action::Wait => Ok(None),
+            Action::Gap(start_ms, end_ms) => Ok(Some(TrackEvent::EmptySpan { start_ms, end_ms })),
+            Action::End(end) => {
+                let group_key_ms = self.progress.end().ok_or(QueryError::Invalid)?;
+                Ok(Some(TrackEvent::EndGroup { group_key_ms, end }))
+            }
+            Action::Frame(at, boundary, bytes) => match self.progress.publish(at, boundary, bytes) {
+                Ok(event) => Ok(Some(event)),
+                Err(error) => { self.body.broken = true; Err(error) }
+            }
+        }
     }
 }

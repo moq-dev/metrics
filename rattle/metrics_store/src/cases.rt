@@ -1,6 +1,6 @@
 //! Small contract cases, which the interpreter, Rust and wasm run alike.
 
-use metrics_block::{BlockHash, Index, Resolution};
+use metrics_block::{BlockHash, Resolution};
 use metrics_core::{Grant, PrincipalRole, Scope, ScopeKind, ScopeSelector, TimeRange};
 use metrics_query::{AggregateOp, AuthorizedPlan, Plan, QueryError, QueryKind, RateOp, WindowSpec};
 use metrics_wire::{Batch, CounterValue, MetricSample, RunId, SampleValue, SeriesKind, WireError};
@@ -8,11 +8,13 @@ use metrics_wire::model::Labels;
 use crate::ask::{RawOperator, RawScan, of_store};
 use crate::codec::copy_bytes;
 use crate::cold::{BlockCache, ColdKey, MockStore};
-use crate::compact::CompactConfig;
+use crate::compact::{CompactConfig, Compactor};
+use crate::rewrite::{Action, Rewrite};
 use crate::durable::{DurabilityMode, record_at, scan_segment};
 use crate::engine::{Engine, StoreConfig};
 use crate::driver::Journal;
 use crate::error::StoreError;
+use crate::fetch::Fetch;
 use crate::flush::FlushFile;
 use crate::frame::RangeFrame;
 use crate::historical::{Snapshot, SnapshotTable};
@@ -139,18 +141,26 @@ fn history(engine: &mut Engine, objects: &mut MockStore, id: StreamId) -> Result
     for _ in 0..3 {
         for _ in 0..8 {
             let Some(key) = engine.wants_block(id) else { break; };
-            let block = objects.get(key).map_err(of_store)?;
-            engine.add_block(id, &block)?;
+            let mut tail = Fetch::tail(key).map_err(of_store)?;
+            // A short response must leave the request outstanding for a correct retry.
+            let request = tail.request().ok_or(QueryError::Invalid)?;
+            let mut short = objects.read(key, request).map_err(of_store)?;
+            short.bytes.pop();
+            if tail.accept(short) != Err(StoreError::Corrupt) || tail.request() != Some(request) { return Err(QueryError::Invalid); }
+            tail.mock(objects).map_err(of_store)?;
+            engine.add_block_tail(id, tail.bytes(), tail.total())?;
         }
         if engine.plan_reads(id)? { break; }
     }
     let held = engine.lease_count();
     for _ in 0..8 {
         let (Some(key), Some(page)) = (engine.wants_page_of(id), engine.wants_page(id)) else { break; };
-        let block = objects.get(key).map_err(of_store)?;
-        let index = Index::open(&block, block.len() as u64).map_err(crate::ask::of_block)?;
-        let raw = index.stored(page.at, &block).map_err(crate::ask::of_block)?;
-        engine.supply_page(id, raw)?;
+        let mut input = Fetch::pages(key, page, engine.wants_whole(id), engine.page_range(id)).map_err(of_store)?;
+        let mut changed = objects.read(key, input.request().ok_or(QueryError::Invalid)?).map_err(of_store)?;
+        changed.total_len = changed.total_len.saturating_add(1);
+        if input.accept(changed) != Err(StoreError::Corrupt) { return Err(QueryError::Invalid); }
+        input.mock(objects).map_err(of_store)?;
+        engine.supply_page(id, input.stored(page).map_err(of_store)?)?;
     }
     Ok((engine.take_history(id)?, held))
 }
@@ -165,6 +175,50 @@ fn increase_of(frame: &RangeFrame) -> u64 {
     let mut sum = 0u64;
     for point in 0..frame.point_count(0).unwrap_or(0) { sum = sum.saturating_add(frame.point_integer(0, point).unwrap_or(0)); }
     if frame.series_count() > 1 { 0 } else { sum }
+}
+
+/// Lose the publication reply. No replacement is admitted before the host confirms identical bytes.
+fn retry_rewrite(objects: &mut MockStore) -> Result<bool, StoreError> {
+    let mut compactor = Compactor::new(Some("tenant"), CompactConfig::new())?;
+    for key in objects.list("tenant/", None)? {
+        let mut tail = Fetch::tail(key.as_str())?;
+        tail.mock(objects)?;
+        compactor.add_tail(key.as_str(), tail.bytes(), tail.total())?;
+    }
+    let before = compactor.len();
+    let mut job = Rewrite::new();
+    let now = Some(NOW_MS + 86_400_000);
+    // The fixture has two single-series blocks and one output page.
+    for _ in 0..8 {
+        match job.next(&mut compactor, now)? {
+            Action::Read => {
+                let (at, _) = compactor.wants().ok_or(StoreError::Invalid)?;
+                if let Some(request) = job.request(&compactor)? {
+                    let reply = objects.read(compactor.key(at).ok_or(StoreError::Invalid)?, request)?;
+                    job.accept(&mut compactor, reply)?;
+                }
+                let raw = job.stored(&compactor)?;
+                compactor.read(raw)?;
+            }
+            Action::Compress => {
+                let stored = copy_bytes(compactor.page().ok_or(StoreError::Invalid)?)?;
+                compactor.supply(stored)?;
+            }
+            Action::Publish => {
+                let key = compactor.output_key().ok_or(StoreError::Invalid)?;
+                let bytes = compactor.output_bytes().ok_or(StoreError::Invalid)?;
+                if !objects.put_if_absent(key, bytes)? || compactor.len() != before { return Ok(false); }
+                if job.next(&mut compactor, now)? != Action::Publish { return Ok(false); }
+                let key = compactor.output_key().ok_or(StoreError::Invalid)?;
+                let bytes = compactor.output_bytes().ok_or(StoreError::Invalid)?;
+                if objects.put_if_absent(key, bytes)? || objects.get(key)?.as_slice() != bytes { return Ok(false); }
+                job.published(&mut compactor)?;
+                return Ok(compactor.len() == before.saturating_add(1));
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(false)
 }
 
 /// A block, the ring beyond it and then the live tail are one stream. What a reader asks for in vain leaves nothing held.
@@ -191,6 +245,8 @@ fn stitched() -> Result<bool, QueryError> {
     let (old, new) = (frame.meta(), next.meta());
     if increase_of(&next) != 2 || new.sequence != 1 || new.after != old.until || new.until <= new.after || new.handoff_ms != NOW_MS + 8 { return Ok(false); }
     if engine.poll(id, NOW_MS + 2005)?.is_some() || !engine.cancel(id) || engine.cancel(id) { return Ok(false); }
+
+    if !retry_rewrite(&mut objects).map_err(of_store)? { return Ok(false); }
 
     // A minute doesn't go into 90 seconds, and by then only rollups are kept.
     let later = NOW_MS + 8 * 86_400_000;

@@ -4,7 +4,7 @@
 
 use crate::alloc;
 use crate::fuzz::{self, Rng};
-use crate::native_ffi::driver::{DriverError, StoreDriver};
+use crate::host::{DriverError, StoreDriver};
 use crate::world::*;
 use metrics_store::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -2099,7 +2099,7 @@ fn a_reader_refuses_what_is_not_its_store() {
     };
     let name = blocks(&world).remove(0).3;
     let block = world.state().objects[&name].clone();
-    use crate::native_ffi::object_store::ByteRange;
+
     for at in [0, 4, block.len() / 2, block.len() - 1] {
         let mut damaged = block.clone();
         damaged[at] ^= 1;
@@ -2666,6 +2666,69 @@ fn a_raw_merge_cannot_reorder_another_tenant_in_a_root_scan() {
     restarted_gauges("b", true);
 }
 
+/// Replay an interrupted rewrite while both the sources and their replacements may be visible.
+/// Keep the original answer through pruning, including when the successful unlink lost its reply.
+#[test]
+fn failed_publications_and_retirements_preserve_the_answer() {
+    let config = CompactConfig {
+        fanout: 2,
+        max_inputs: 2,
+        ..tiers()
+    };
+    let now = NOON + 4 * MINUTE;
+    for mode in [LOGGED, DOUBLED] {
+        let run = |fault: Option<Fault>| {
+            let world = World::seeded(&mut Rng::new(1771));
+            let mut driver = world.open(small(mode), NOON).unwrap();
+            for at in 0..4 {
+                let time = NOON + at * MINUTE;
+                send(
+                    &mut driver,
+                    time,
+                    (1, at),
+                    &[delta(time, "a/x", "requests", at + 1)],
+                );
+                driver.flush(time).unwrap();
+            }
+            drop(driver);
+            let mut driver = world.open(small(mode), now).unwrap();
+            let before = world.state().writes.len();
+            world.arm(fault);
+            let result = driver.compact(Some("a"), config, now);
+            assert_eq!(result.is_err(), fault.is_some());
+            let writes = world.state().writes.len() - before;
+            drop(driver);
+            world.arm(None);
+            let mut driver = world.open(small(mode), now).unwrap();
+            for restart in [false, true] {
+                if restart {
+                    driver.compact(Some("a"), config, now).unwrap();
+                    drop(driver);
+                    driver = world.open(small(mode), now).unwrap();
+                }
+                let frame = driver
+                    .query(
+                        increase("a", "requests", SECOND, SECOND),
+                        TimeRange::live(NOON),
+                        config,
+                        now,
+                    )
+                    .unwrap();
+                assert_eq!(Answer::of(&frame).total(), 10, "{mode:?} {fault:?}");
+            }
+            writes as u64
+        };
+        let writes = run(None);
+        assert!(writes > 4);
+        for at in 1..=writes {
+            for loss in LOSSES {
+                for is_crash in [false, true] {
+                    run(Some(Fault { at, loss, is_crash }));
+                }
+            }
+        }
+    }
+}
 #[test]
 fn an_aborted_write_never_reaches_live_readers() {
     let mut host = Host::new();

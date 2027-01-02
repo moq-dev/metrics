@@ -379,7 +379,7 @@ fn a_folded_histogram_pays_only_for_its_merged_buckets() {
 fn blocks(engine: &mut Engine) -> BTreeMap<String, Vec<u8>> {
     assert!(engine.seal(NOW + SECOND).unwrap());
     while let Some(page) = engine.page() {
-        let stored = native_ffi::zstd::compress(page, 1).unwrap();
+        let stored = crate::zstd::compress(page, 1).unwrap();
         engine.supply(stored).unwrap();
     }
     engine.close().unwrap();
@@ -544,4 +544,51 @@ fn a_torn_log_keeps_only_the_journal_pending_until_repair() {
         assert_eq!(world.state().objects, control.state().objects);
         assert_eq!(world.stored().total("hits"), 17);
     }
+}
+
+/// The real descriptor failures are injected by tests/metrics_server/objects.sh.
+/// Exercise the two fallible journal transitions on either side of that write too.
+#[test]
+fn failed_reservation_and_length_acknowledgement_leave_no_live_append() {
+    let first = envelope(&[Frame::new(1, 1).delta(NOW, "a", "hits", 3).encode()]);
+    let next = envelope(&[Frame::new(1, 2)
+        .delta(NOW, "b", "hits", 7)
+        .event(1, NOW, "b", "open")
+        .encode()]);
+    let initial = || {
+        let mut engine = Engine::new(small(LOGGED), 1, 2, NOW).unwrap();
+        let mut journal = Journal::new();
+        let record = engine.prepare(NOW, &first).unwrap();
+        journal.append(&engine).unwrap();
+        journal.appended(record.len() as u64).unwrap();
+        engine.commit_append().unwrap();
+        (engine, journal, record)
+    };
+    let (mut engine, _, _) = initial();
+    engine.prepare(NOW, &next).unwrap();
+    let mut empty = Journal::new();
+    let (result, refused) = alloc::refuse(0, alloc::Refusal::Once, || empty.append(&engine));
+    assert!(refused > 0);
+    assert_eq!(result, Err(StoreError::Allocation));
+    engine.abort_append();
+    assert_eq!((empty.repair(), empty.active()), (None, None));
+    assert_unchanged(engine, initial().0, &next);
+
+    let (mut engine, mut journal, first_bytes) = initial();
+    let world = World::default();
+    let mut disk = world.clone();
+    let name = journal.active().unwrap().to_owned();
+    disk.append(&name, &first_bytes).unwrap();
+    let bytes = engine.prepare(NOW, &next).unwrap();
+    journal.append(&engine).unwrap();
+    disk.append(&name, &bytes).unwrap();
+    // An impossible length forces the checked-add failure after a successful write.
+    assert_eq!(journal.appended(u64::MAX), Err(StoreError::Limit));
+    engine.abort_append();
+    let len = journal.repair().unwrap();
+    assert_eq!(len, first_bytes.len() as u64);
+    disk.truncate(&name, len).unwrap();
+    journal.repaired();
+    assert_eq!(world.read(&name).unwrap(), first_bytes);
+    assert_unchanged(engine, initial().0, &next);
 }

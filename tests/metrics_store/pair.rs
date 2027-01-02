@@ -4,7 +4,7 @@
 //! with what came meanwhile. Each has to answer like the list of exactly those batches that it still owes.
 
 use super::*;
-use crate::native_ffi::driver::AppendOutcome;
+use crate::host::AppendOutcome;
 
 /// How many cases the gate runs of each mode.
 const CASES: u64 = 24;

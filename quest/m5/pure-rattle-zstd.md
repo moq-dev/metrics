@@ -29,10 +29,6 @@ Decided 2027-01-01 (maintainer, `/quest-plan`):
 
 - kixel-ai/snek: shared proven pure-Rattle RFC 8878 Zstandard codec crate ([kixel-ai/snek#939](https://github.com/kixel-ai/snek/issues/939)) merged and pinned in `flake.lock`
 
-## Required
-
-- [Unify metrics_store driver and Linux persistence in Rattle, retiring native_ffi Rust driver](/quest/m3/store-linux-logged-fs.md) - deletes `rattle/metrics_store/native_ffi/driver.rs` before `rattle/metrics_block/ffi/zstd.rs` and `pkgs.zstd` are removed
-
 ## Related
 
 - [Accelerate metrics_block digests, zstd reuse, flat arenas, and multi-posting selection](/quest/m3/perf-block-codec-and-digests.md) - pure-Rattle Zstandard should preserve reusable compression/decompression contexts when retiring `libzstd`

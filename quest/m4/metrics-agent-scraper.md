@@ -22,10 +22,6 @@ Non-goals: server-side HTTP ingest routes (`/quest/m3/ingest-adapters.md`), jour
 
 - [kixel-net PUBLISH ingest listener and emitter in native Rattle](/quest/m3/kixel-push-ingest.md) - transport used by `moq-metrics-agent`
 
-## Related
-
-- [Unify metrics_store driver and Linux persistence in Rattle, retiring native_ffi Rust driver](/quest/m3/store-linux-logged-fs.md) - establishes the confined Linux `std::fs::logged` / `std::os::linux` disk patterns reused for the bounded spool queue
-
 ## Hosts
 
 - linux - Rattle proving and native agent binary build run on Linux

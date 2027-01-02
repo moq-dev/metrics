@@ -4,19 +4,21 @@ mod alloc;
 mod append;
 #[path = "common/fuzz.rs"]
 mod fuzz;
-#[path = "../rattle/metrics_store/native_ffi/mod.rs"]
-mod native_ffi;
+#[path = "metrics_store/host.rs"]
+mod host;
 #[path = "metrics_store/range.rs"]
 mod range;
 #[path = "metrics_store/ranged.rs"]
 mod ranged;
 #[path = "metrics_store/world.rs"]
 mod world;
+#[path = "../rattle/metrics_block/ffi/zstd.rs"]
+mod zstd;
 
+use host::{AppendOutcome, DriverError, StoreDriver};
 use metrics_block::{Resolution, SeriesKind as StoredKind};
 use metrics_store::*;
 use metrics_wire as wire;
-use native_ffi::driver::{AppendOutcome, DriverError, StoreDriver};
 use std::collections::BTreeMap;
 use world::*;
 
@@ -1739,107 +1741,6 @@ fn a_store_without_a_log_needs_a_second_collector() {
     ));
 }
 
-/// Real files, a real process, and a kill that nothing in it can handle.
-#[test]
-fn a_killed_process_loses_no_acknowledged_batch() {
-    use std::io::{BufRead, BufReader, Write};
-    const CHILD: &str = "METRICS_STORE_TEST_CHILD";
-    let config = small(LOGGED);
-    let total = |batch: u64| batch * 3;
-    if let Ok(root) = std::env::var(CHILD) {
-        let root = std::path::PathBuf::from(root);
-        let mut driver =
-            StoreDriver::open(root.join("objects"), root.join("log"), config, 1 << 20, NOW)
-                .unwrap();
-        let mut out = std::io::stdout();
-        for batch in driver.engine().logged() + 1.. {
-            let now_ms = NOW + batch * 5 * SECOND;
-            let frame = Frame::new(1, batch)
-                .total(now_ms, "a", "requests", total(batch), Some(START))
-                .delta(now_ms, "a", "hits", 1)
-                .encode();
-            commit(&mut driver, now_ms, &system(1), &frame);
-            writeln!(out, "\nacknowledged {batch}").unwrap();
-            out.flush().unwrap();
-        }
-    }
-    let root = std::env::temp_dir().join(format!("metrics-store-kill-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    let mut acknowledged = 0;
-    for run in 1..=4 {
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "a_killed_process_loses_no_acknowledged_batch",
-                "--nocapture",
-            ])
-            .env(CHILD, &root)
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let mut number = |line: std::io::Result<String>| {
-            line.unwrap()
-                .strip_prefix("acknowledged ")
-                .map(|batch| batch.parse::<u64>().unwrap())
-        };
-        while acknowledged < run * 20 {
-            acknowledged = lines
-                .by_ref()
-                .find_map(&mut number)
-                .expect("the child stopped");
-        }
-        child.kill().unwrap();
-        child.wait().unwrap();
-        if let Some(last) = lines.filter_map(number).last() {
-            acknowledged = last;
-        }
-    }
-    let now_ms = NOW + (acknowledged + 1) * 5 * SECOND;
-    let mut driver = StoreDriver::open(
-        root.join("objects"),
-        root.join("log"),
-        config,
-        1 << 20,
-        now_ms,
-    )
-    .unwrap();
-    let logged = driver.engine().logged();
-    // At most the last batch was logged without anybody hearing of it.
-    assert!(
-        logged == acknowledged || logged == acknowledged + 1,
-        "{logged} {acknowledged}"
-    );
-    assert!(
-        matches!(
-            StoreDriver::open(
-                root.join("objects"),
-                root.join("log"),
-                config,
-                1 << 20,
-                now_ms
-            ),
-            Err(DriverError::Io(_))
-        ),
-        "one store at a time"
-    );
-    driver.flush(now_ms).unwrap();
-    let objects = native_ffi::object_store::LocalFs::open(root.join("objects")).unwrap();
-    use native_ffi::object_store::ObjectStore;
-    let blocks = objects
-        .list("a", None)
-        .unwrap()
-        .into_iter()
-        .map(|key| (key.clone(), objects.get(&key).unwrap()))
-        .collect();
-    let stored = Stored::read(&blocks);
-    assert_eq!(
-        (stored.total("requests"), stored.total("hits")),
-        (total(logged), logged)
-    );
-    std::fs::remove_dir_all(root).unwrap();
-}
-
 fn histogram_batch(batch: u64, from_ms: u64, samples: u64) -> Vec<u8> {
     let real = |value: f64| wire::Finite::new(value).unwrap();
     let wide = || {
@@ -1908,136 +1809,10 @@ fn history_needs_no_room_in_the_window() {
     assert_eq!((counted(true), counted(false)), (500 * 150, live * 150));
 }
 
-/// Many writers of one name, some with other bytes. Exactly one wins, and what is there is whole.
 #[test]
-fn writers_of_one_object_never_mix() {
-    use native_ffi::object_store::{LocalFs, ObjectStore};
-    let root = std::env::temp_dir().join(format!("metrics-store-writers-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    std::fs::create_dir_all(root.join(".staging")).unwrap();
-    std::fs::write(root.join(".staging/1-1"), b"left by a crash").unwrap();
-    let objects = LocalFs::open(&root).unwrap();
-    for round in 0..20 {
-        let key = format!("tenant/raw/{round}.blk");
-        let wins = std::thread::scope(|scope| {
-            let writers: Vec<_> = (0..8u8)
-                .map(|writer| {
-                    let (key, objects) = (&key, &objects);
-                    scope.spawn(move || {
-                        let bytes = vec![writer; 20_000 + usize::from(writer) * 1000];
-                        objects.put_if_absent(key, &bytes).unwrap()
-                    })
-                })
-                .collect();
-            let wins = writers.into_iter().map(|writer| writer.join().unwrap());
-            wins.filter(|has_won| *has_won).count()
-        });
-        assert_eq!(wins, 1);
-        let bytes = objects.get(&key).unwrap();
-        assert_eq!(bytes, vec![bytes[0]; 20_000 + usize::from(bytes[0]) * 1000]);
-    }
-    assert_eq!(objects.list("tenant", None).unwrap().len(), 20);
-    assert!(objects.put_if_absent(".staging/a", b"").is_err());
-    assert_eq!(std::fs::read_dir(root.join(".staging")).unwrap().count(), 0);
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn object_store_can_list_all_tenant_partitions_for_range_reads() {
-    use native_ffi::object_store::{LocalFs, ObjectStore};
-    let root = std::env::temp_dir().join(format!("metrics-store-root-list-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    let objects = LocalFs::open(&root).unwrap();
-    assert!(objects.put_if_absent("tenant-a/raw/a.blk", b"a").unwrap());
-    assert!(objects.put_if_absent("%root/raw/b.blk", b"b").unwrap());
-    std::fs::write(root.join(".staging/pending.blk"), b"partial").unwrap();
-    assert!(
-        objects
-            .put_if_absent("tenant-a/.staging/nested", b"visible")
-            .unwrap()
-    );
-    let mut keys = objects.list("", None).unwrap();
-    keys.sort();
-    assert_eq!(
-        keys,
-        [
-            "%root/raw/b.blk",
-            "tenant-a/.staging/nested",
-            "tenant-a/raw/a.blk"
-        ]
-    );
-    assert_eq!(objects.list("", Some(&keys[0])).unwrap(), keys[1..]);
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-/// A bucket that is reached by HTTP, as far as conditions, listings and prefixes go.
-#[test]
-fn blocks_go_through_an_http_store() {
-    use native_ffi::object_store::{HttpObjectStore, ObjectStoreError, ObjectTransport};
-    struct Bucket(World);
-    impl ObjectTransport for Bucket {
-        fn request(
-            &self,
-            method: &str,
-            key: &str,
-            body: &[u8],
-            if_none_match: bool,
-        ) -> Result<(u16, Vec<u8>), ObjectStoreError> {
-            let mut state = self.0.state();
-            Ok(match method {
-                "PUT" if if_none_match && state.objects.contains_key(key) => (412, Vec::new()),
-                "PUT" => {
-                    assert!(if_none_match, "a block is never written over");
-                    state.objects.insert(key.to_owned(), body.to_vec());
-                    (200, Vec::new())
-                }
-                "GET" => state
-                    .objects
-                    .get(key)
-                    .map_or((404, Vec::new()), |bytes| (200, bytes.clone())),
-                "LIST" => {
-                    let keys: Vec<_> = state
-                        .objects
-                        .keys()
-                        .filter(|name| name.starts_with(key))
-                        .cloned()
-                        .collect();
-                    (200, keys.join("\n").into_bytes())
-                }
-                "DELETE" => (
-                    if state.objects.remove(key).is_some() {
-                        204
-                    } else {
-                        404
-                    },
-                    Vec::new(),
-                ),
-                "DELETE_PREFIX" => {
-                    let before = state.objects.len();
-                    state.objects.retain(|name, _| !name.starts_with(key));
-                    (
-                        200,
-                        ((before - state.objects.len()) as u32)
-                            .to_le_bytes()
-                            .to_vec(),
-                    )
-                }
-                _ => (405, Vec::new()),
-            })
-        }
-    }
+fn published_blocks_survive_a_missing_checkpoint() {
     let world = World::default();
-    let objects = HttpObjectStore {
-        transport: Bucket(world.clone()),
-    };
-    let mut driver = StoreDriver::open_with_backend(
-        Box::new(objects),
-        Box::new(world.clone()),
-        small(LOGGED),
-        1,
-        NOW,
-    )
-    .unwrap();
+    let mut driver = world.open(small(LOGGED), NOW).unwrap();
     for minute in 0..5 {
         let now_ms = NOW + minute * MINUTE;
         commit(
@@ -2054,19 +1829,7 @@ fn blocks_go_through_an_http_store() {
     // A restart that finds a flush without its checkpoint puts the same blocks again, and the bucket has them.
     world.state().files.remove("checkpoint");
     drop(driver);
-    let objects = HttpObjectStore {
-        transport: Bucket(world.clone()),
-    };
-    assert!(
-        StoreDriver::open_with_backend(
-            Box::new(objects),
-            Box::new(world.clone()),
-            small(LOGGED),
-            1,
-            NOW + HOUR
-        )
-        .is_err()
-    );
+    assert!(world.open(small(LOGGED), NOW + HOUR).is_err());
     let stored = world.stored();
     assert_eq!(stored.total("hits"), 15);
     for chunk in &stored.chunks {
@@ -2114,93 +1877,29 @@ fn names_of_tenants_never_meet() {
 }
 
 #[test]
-fn a_directory_keeps_what_it_acknowledged() {
-    use native_ffi::disk::{LogStore, NativeLogStore};
-    let root = std::env::temp_dir().join(format!("metrics-store-disk-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    let mut disk = NativeLogStore::open(root.join("deep/log")).unwrap();
-    disk.append("1.log", b"one").unwrap();
-    disk.append("1.log", b"two").unwrap();
-    disk.truncate("1.log", 3).unwrap();
-    disk.append("1.log", b"three").unwrap();
-    assert_eq!(disk.read("1.log").unwrap(), b"onethree");
-    disk.truncate("none.log", 0).unwrap();
-    assert!(disk.truncate("none.log", 1).is_err());
-    std::fs::write(root.join("deep/log/checkpoint.tmp"), b"left by a crash").unwrap();
-    disk.replace("checkpoint", b"first").unwrap();
-    disk.replace("checkpoint", b"second").unwrap();
-    assert_eq!(disk.read("checkpoint").unwrap(), b"second");
-    assert!(NativeLogStore::open(root.join("deep/log")).is_err());
-    disk.remove("1.log").unwrap();
-    disk.remove("1.log").unwrap();
-    let mut names = disk.list().unwrap();
-    names.sort();
-    assert_eq!(names, ["checkpoint", "lock"]);
-    drop(disk);
-    NativeLogStore::open(root.join("deep/log")).unwrap();
-    std::fs::remove_dir_all(root).unwrap();
-}
-
-#[test]
-fn native_http_conditional_create_distinguishes_conflict_missing_and_outage() {
-    use native_ffi::object_store::{
-        HttpObjectStore, ObjectStore, ObjectStoreError, ObjectTransport,
-    };
-    struct Transport(u16);
-    impl ObjectTransport for Transport {
-        fn request(
-            &self,
-            _method: &str,
-            _key: &str,
-            _body: &[u8],
-            _if_none_match: bool,
-        ) -> Result<(u16, Vec<u8>), ObjectStoreError> {
-            Ok((self.0, Vec::new()))
-        }
-    }
-    assert!(
-        !HttpObjectStore {
-            transport: Transport(412)
-        }
-        .put_if_absent("k", b"")
-        .unwrap()
-    );
-    assert!(matches!(
-        HttpObjectStore {
-            transport: Transport(409)
-        }
-        .put_if_absent("k", b""),
-        Err(ObjectStoreError::HttpStatus(409))
-    ));
-    assert!(matches!(
-        HttpObjectStore {
-            transport: Transport(404)
-        }
-        .get("k"),
-        Err(ObjectStoreError::NotFound)
-    ));
-    assert!(matches!(
-        HttpObjectStore {
-            transport: Transport(503)
-        }
-        .get("k"),
-        Err(ObjectStoreError::HttpStatus(503))
-    ));
+fn conditional_create_distinguishes_conflict_missing_and_outage() {
+    let world = World::default();
+    let key = "a/raw/block.blk";
+    assert!(matches!(world.get(key), Err(ObjectStoreError::NotFound)));
+    assert!(world.put_if_absent(key, b"one").unwrap());
+    assert!(!world.put_if_absent(key, b"two").unwrap());
+    assert_eq!(world.get(key).unwrap(), b"one");
+    world.state().reads_left = Some(0);
+    assert!(matches!(world.get(key), Err(ObjectStoreError::Io(_))));
 }
 
 #[test]
 fn native_zstd_round_trip_preserves_exact_raw_length() {
     let raw = b"metrics-store-zstd-page";
-    let stored = native_ffi::zstd::compress(raw, 1).expect("zstd compression");
-    let decoded =
-        native_ffi::zstd::decompress(&stored, raw.len() as u32).expect("zstd decompression");
+    let stored = zstd::compress(raw, 1).expect("zstd compression");
+    let decoded = zstd::decompress(&stored, raw.len() as u32).expect("zstd decompression");
     assert_eq!(decoded, raw);
 }
 
 /// The length comes from a footer and the page from an object store, so neither may make a reader ask for memory.
 #[test]
 fn a_page_that_lies_about_its_length_costs_no_memory() {
-    use native_ffi::zstd::{compress, decompress};
+    use zstd::{compress, decompress};
     const MOST: u32 = 64 << 20;
     let raw = b"metrics-store-zstd-page";
     let len = raw.len() as u32;
@@ -2330,26 +2029,6 @@ fn oom_injection_refuses_without_publishing_a_partial_object() {
         assert!(matches!(result, Err(StoreError::Allocation)));
         assert_eq!(store.len(), 0);
     }
-}
-
-#[test]
-fn native_local_object_store_publishes_atomically_and_deletes_only_its_prefix() {
-    use native_ffi::object_store::{LocalFs, ObjectStore};
-    let root = std::env::temp_dir().join(format!("metrics-store-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    let store = LocalFs::open(&root).unwrap();
-    assert!(store.put_if_absent("tenant/a/raw/block", b"a").unwrap());
-    assert!(store.put_if_absent("tenant/ab/raw/block", b"ab").unwrap());
-    assert!(!store.put_if_absent("tenant/a/raw/block", b"new").unwrap());
-    assert_eq!(store.get("tenant/a/raw/block").unwrap(), b"a");
-    assert_eq!(
-        store.list("tenant/a", None).unwrap(),
-        vec!["tenant/a/raw/block"]
-    );
-    assert_eq!(store.delete("tenant/ab/raw/block").unwrap(), true);
-    assert_eq!(store.delete_prefix("tenant/a").unwrap(), 1);
-    assert!(store.get("tenant/a/raw/block").is_err());
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -2721,50 +2400,25 @@ fn cached_directories_survive_hits_without_allocating_and_oom_preserves_lru() {
 
 #[test]
 fn listings_and_deletions_keep_whole_path_segments_and_exclusive_cursors() {
-    use native_ffi::object_store::{
-        HttpObjectStore, ObjectStore, ObjectStoreError, ObjectTransport,
-    };
-    struct Unfiltered;
-    impl ObjectTransport for Unfiltered {
-        fn request(
-            &self,
-            method: &str,
-            key: &str,
-            body: &[u8],
-            _: bool,
-        ) -> Result<(u16, Vec<u8>), ObjectStoreError> {
-            assert_eq!(key, "tenant/a/");
-            if method == "DELETE_PREFIX" {
-                return Ok((200, 2u32.to_le_bytes().to_vec()));
-            }
-            assert_eq!((method, body), ("LIST", b"tenant/a/m".as_slice()));
-            Ok((
-                200,
-                b"tenant/ab/y\ntenant/a/z\ntenant/b/z\ntenant/a/a\ntenant/a/m\ntenant/a/z\n"
-                    .to_vec(),
-            ))
-        }
-    }
-    let http = HttpObjectStore {
-        transport: Unfiltered,
-    };
     let mut mock = MockStore::new().unwrap();
+    let world = World::default();
     for key in ["tenant/a/a", "tenant/a/z", "tenant/ab/y"] {
         mock.put_if_absent(key, b"one").unwrap();
+        world.put_if_absent(key, b"one").unwrap();
     }
     for prefix in ["tenant/a", "tenant/a/"] {
-        assert_eq!(
-            http.list(prefix, Some("tenant/a/m")).unwrap(),
-            ["tenant/a/z"]
-        );
-        assert_eq!(
-            mock.list(prefix, Some("tenant/a/m")).unwrap(),
-            ["tenant/a/z"]
-        );
+        for after in ["tenant/a/a", "tenant/a/m"] {
+            assert_eq!(mock.list(prefix, Some(after)).unwrap(), ["tenant/a/z"]);
+            assert_eq!(world.list(prefix, Some(after)).unwrap(), ["tenant/a/z"]);
+        }
     }
-    assert_eq!(http.delete_prefix("tenant/a").unwrap(), 2);
+    assert!(mock.delete_prefix("").is_err() && world.delete_prefix("").is_err());
     assert_eq!(mock.delete_prefix("tenant/a").unwrap(), 2);
+    assert_eq!(world.delete_prefix("tenant/a").unwrap(), 2);
     assert_eq!(mock.list("", None).unwrap(), ["tenant/ab/y"]);
+    assert_eq!(world.list("", None).unwrap(), ["tenant/ab/y"]);
+    assert!(world.put_if_absent("tenant/a/a", b"again").unwrap());
+    assert_eq!(world.delete_prefix("tenant/a").unwrap(), 1);
 }
 
 #[test]
@@ -2997,16 +2651,9 @@ fn raw_blocks_read_through_the_driver_with_and_without_cache() {
     world.state().objects.insert(key, bytes);
     let mut answers = Vec::new();
     for budget in [1, 1 << 20] {
-        let mut driver = StoreDriver::open_with_backend_seed(
-            Box::new(world.clone()),
-            Box::new(world.clone()),
-            small(LOGGED),
-            budget,
-            NOW,
-            3,
-            4,
-        )
-        .unwrap();
+        let mut driver =
+            StoreDriver::open_with_backend_seed(world.clone(), small(LOGGED), budget, NOW, 3, 4)
+                .unwrap();
         let frame = driver
             .scan_raw_series(
                 read_hits(None, vec![]),

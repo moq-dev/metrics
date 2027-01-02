@@ -19,10 +19,6 @@ Decided 2026-12-30 (maintainer, `/quest-plan`):
   - Document the newly proven claim in `rattle/metrics_store/README.md`'s `<!-- proven -->` table.
   - Regenerate and publish MIR (`nix develop --command quest gate snek prove --write --affected metrics_store`, `nix develop --command snek upload`) and pass `nix develop --command just ci --all`.
 
-## Required
-
-- [Unify metrics_store driver and Linux persistence in Rattle, retiring native_ffi Rust driver](/quest/m3/store-linux-logged-fs.md) - stabilizes `metrics_store`'s unified sans-IO driver and `MB04` ranged reader-lease APIs before writing the Tier-B PCM proof tower
-
 ## Hosts
 
 - linux - Rattle proving and MIR regeneration require x86-64 or ARM64 Linux

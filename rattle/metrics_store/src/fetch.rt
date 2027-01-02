@@ -1,0 +1,102 @@
+//! The object length and bytes in a reply must come from the same immutable version.
+//! A fetch owns one range. A footer may ask once more, for just its missing prefix.
+
+use crate::cold::{Directory, MockStore, PageSpan, RangeResponse, tail_bytes};
+use crate::compact::{CompactConfig, Compactor};
+use crate::codec::copy_text;
+use crate::error::StoreError;
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum ByteRange { Suffix(u64), Exact { offset: u64, len: u64 } }
+
+impl ByteRange {
+    pub fn bounds(&self, total: u64) -> Result<(u64, u64), StoreError> {
+        match *self {
+            ByteRange::Suffix(len) => Ok((total.saturating_sub(len), len.min(total))),
+            ByteRange::Exact { offset, len } => {
+                if offset > total || len > total.saturating_sub(offset) { return Err(StoreError::Invalid); }
+                Ok((offset, len))
+            }
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct Fetch {
+    key: String,
+    request: Option<ByteRange>,
+    offset: u64,
+    total: u64,
+    bytes: Vec<u8>,
+}
+
+impl Fetch {
+    pub fn tail(key: &str) -> Result<Fetch, StoreError> {
+        Ok(Fetch { key: copy_text(key)?, request: Some(ByteRange::Suffix(64 << 10)), offset: 0, total: 0, bytes: Vec::new() })
+    }
+
+    pub fn pages(key: &str, page: PageSpan, whole: bool, span: Option<(u64, u64)>) -> Result<Fetch, StoreError> {
+        let (offset, len) = if whole { (0, page.total) } else { span.ok_or(StoreError::Invalid)? };
+        let request = ByteRange::Exact { offset, len };
+        request.bounds(page.total)?;
+        if page.offset < offset || page.stored_len == 0 || page.offset.saturating_add(page.stored_len as u64) > offset.saturating_add(len) { return Err(StoreError::Invalid); }
+        Ok(Fetch { key: copy_text(key)?, request: Some(request), offset, total: page.total, bytes: Vec::new() })
+    }
+
+    pub fn key(&self) -> &str { self.key.as_str() }
+    pub fn request(&self) -> Option<ByteRange> { self.request }
+    pub fn total(&self) -> u64 { self.total }
+    pub fn bytes(&self) -> &[u8] { self.bytes.as_slice() }
+
+    pub fn accept(&mut self, mut reply: RangeResponse) -> Result<(), StoreError> {
+        let request = self.request.ok_or(StoreError::Invalid)?;
+        let total = reply.total_len;
+        let (offset, len) = request.bounds(total).map_err(|_| StoreError::Corrupt)?;
+        if reply.bytes.len() as u64 != len { return Err(StoreError::Corrupt); }
+        let mut next = None;
+        match request {
+            ByteRange::Suffix(_) => {
+                let need = tail_bytes(self.key.as_str(), &reply.bytes, total)?;
+                if need > len {
+                    next = Some(ByteRange::Exact { offset: total.saturating_sub(need), len: need.saturating_sub(len) });
+                }
+            }
+            ByteRange::Exact { .. } => {
+                if total != self.total { return Err(StoreError::Corrupt); }
+                reply.bytes.try_extend_from_copies(&self.bytes).map_err(|_| StoreError::Allocation)?;
+            }
+        }
+        self.offset = offset;
+        self.total = total;
+        self.bytes = reply.bytes;
+        self.request = next;
+        Ok(())
+    }
+
+    pub fn covers(&self, key: &str, page: PageSpan) -> bool {
+        self.request.is_none() && self.key.as_str() == key && self.total == page.total && page.offset >= self.offset &&
+            page.offset.saturating_sub(self.offset).saturating_add(page.stored_len as u64) <= self.bytes.len() as u64
+    }
+
+    pub fn stored(&self, page: PageSpan) -> Result<&[u8], StoreError> {
+        if !self.covers(self.key.as_str(), page) { return Err(StoreError::Corrupt); }
+        let from = usize::try_from(page.offset.saturating_sub(self.offset)).map_err(|_| StoreError::Corrupt)?;
+        let stored = self.bytes.get(from..from.saturating_add(page.stored_len as usize)).ok_or(StoreError::Corrupt)?;
+        page.check(stored)?;
+        Ok(stored)
+    }
+
+    pub fn tenant(&self, prefix: &str, config: CompactConfig) -> Result<Option<Compactor>, StoreError> {
+        let directory = Directory::open(self.key.as_str(), &self.bytes, self.total)?;
+        Compactor::of_directory(prefix, &directory.index, config)
+    }
+
+    pub fn mock(&mut self, objects: &MockStore) -> Result<(), StoreError> {
+        for _ in 0..2 {
+            let Some(request) = self.request else { break; };
+            self.accept(objects.read(self.key.as_str(), request)?)?;
+        }
+        if self.request.is_some() { return Err(StoreError::Invalid); }
+        Ok(())
+    }
+}

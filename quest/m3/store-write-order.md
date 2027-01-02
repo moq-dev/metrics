@@ -93,7 +93,6 @@ Non-goals: which late samples the ring or retention accepts, order between two c
 - [Stream compaction without re-sorting and parallelize page compression](/quest/m3/perf-streaming-compaction.md) - rewrites the same merge loop, and its disjoint fast path can use the overlap rule
 - [Store and read blocks in S3-compatible Tier 3 object storage with replica prefix isolation](/quest/m3/server-tier3-s3.md) - can restart from a bucket alone, which is why the clock is a floor
 - [Fix metrics_store cumulative backfill double-counting, dedup promotion, and read-fault simulation](/quest/m3/store-counter-recovery-and-dedup-correctness.md) - settles the order of cumulative baselines
-- [Unify metrics_store driver and Linux persistence in Rattle, retiring native_ffi Rust driver](/quest/m3/store-linux-logged-fs.md) - needs no change, as the engine hands out the ordinals
 
 ## Closes
 

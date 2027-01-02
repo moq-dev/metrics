@@ -2,6 +2,7 @@
 //! directory that is open, so that the rules of Landlock are easy to see, and a call that fails says why.
 
 use std::os::linux;
+use metrics_store::{ByteRange, RangeResponse};
 
 /// Why Linux refused a call.
 #[derive(Clone, Copy, Eq, PartialEq, Drop)]
@@ -105,7 +106,7 @@ impl Name {
 pub struct Directory { descriptor: Descriptor }
 
 #[derive(Clone, Copy, Eq, PartialEq, Drop)]
-pub enum Kind { File, Directory, Other }
+pub enum Kind { File, Directory, Link, Other }
 
 impl Directory {
     #[partial]
@@ -180,9 +181,21 @@ impl Directory {
     /// Block reads run outside the writer and may block on storage.
     #[partial]
     #[unconfined]
-    pub fn read_block(&self, name: &str) -> Result<Vec<u8>, Errno> {
+    pub fn read_block(&self, name: &str, range: ByteRange) -> Result<RangeResponse, Errno> {
         let file = Descriptor::of(linux::openat(self.number(), Name::new(&[name])?.bytes(), CLOSE_ON_EXEC | NO_TERMINAL | NO_FOLLOW, 0))?;
-        Self::contents(&file)
+        Self::range(&file, range)
+    }
+
+    /// A replay must work on a full disk. Check for a winner without reading its bytes twice.
+    #[partial]
+    #[unconfined]
+    pub fn present(&self, name: &str) -> Result<bool, Errno> {
+        let flags = CLOSE_ON_EXEC | NO_TERMINAL | NONBLOCK | NO_FOLLOW;
+        match Descriptor::of(linux::openat(self.number(), Name::new(&[name])?.bytes(), flags, 0)) {
+            Ok(_) => Ok(true),
+            Err(NOT_FOUND) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Recovery and publication must never wait for a FIFO writer.
@@ -216,23 +229,30 @@ impl Directory {
     #[partial]
     #[unconfined]
     fn contents(file: &Descriptor) -> Result<Vec<u8>, Errno> {
-        // To the end, and then back.
+        Ok(Self::range(file, ByteRange::Suffix(u64::MAX))?.bytes)
+    }
+
+    /// Measure and read through one descriptor. A premature EOF is never a shorter valid object.
+    #[partial]
+    #[unconfined]
+    fn range(file: &Descriptor, range: ByteRange) -> Result<RangeResponse, Errno> {
         let size = check(linux::lseek(file.number(), 0, 2))?;
         if size > MAX_FILE { return Err(TOO_BIG); }
-        check(linux::lseek(file.number(), 0, 0))?;
-        let mut bytes = zeros(size)?;
+        let total_len = size as u64;
+        let (offset, len) = range.bounds(total_len).map_err(|_| INVALID)?;
+        check(linux::lseek(file.number(), offset as usize, 0))?;
+        let mut bytes = zeros(len as usize)?;
         let mut done = 0;
         while let Some(rest) = bytes.get_mut(done..) {
             if rest.is_empty() { break; }
             match check(linux::read(file.number(), rest)) {
-                Ok(0) => break,
+                Ok(0) => return Err(INVALID),
                 Ok(count) => done = done.saturating_add(count),
                 Err(INTERRUPTED) => {}
                 Err(error) => return Err(error),
             }
         }
-        bytes.truncate(done);
-        Ok(bytes)
+        Ok(RangeResponse { bytes, total_len })
     }
 
     /// A new or previously opened segment must have a durable name before its first append.
@@ -315,7 +335,7 @@ fn read_entries(mut bytes: &[u8], names: &mut Vec<(String, Kind)>) -> Result<(),
         if name != "." && name != ".." {
             let mut own = String::new();
             own.try_push_str(name).map_err(|_| NO_MEMORY)?;
-            names.try_push((own, match kind { 8 => Kind::File, 4 => Kind::Directory, _ => Kind::Other })).map_err(|_| NO_MEMORY)?;
+            names.try_push((own, match kind { 8 => Kind::File, 4 => Kind::Directory, 10 => Kind::Link, _ => Kind::Other })).map_err(|_| NO_MEMORY)?;
         }
         bytes = bytes.get(len..).ok_or(INVALID)?;
     }

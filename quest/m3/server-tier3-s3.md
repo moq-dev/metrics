@@ -9,7 +9,7 @@ Non-goals: changing the `MB05` block format or block naming rules, sharing one p
 ## Plan
 
 Decided 2027-01-01 (maintainer, `/quest-plan`):
-- ✅ **Split Tier 3 S3 from `moq-auth` and build on the unified Rattle store driver:** Sequencing `m3/store-linux-logged-fs.md` ahead of Tier 3 S3 lets S3 plug directly into one unified Rattle driver state machine instead of implementing S3 orchestration on `metrics_server/src/{store,compaction}.rt` and immediately rewriting it (rejected: keeping `store-linux-logged-fs` in `m4` after S3; bundling `#108` and `#109` in one `[L]` quest).
+- ✅ **Split Tier 3 S3 from `moq-auth` and build on the unified Rattle store driver:** Use the same [range requests](/rattle/metrics_store/src/fetch.rt) and [compaction steps](/rattle/metrics_store/src/rewrite.rt) as the local and memory backends.
 - ✅ **Include `tier3-prefix` in Tier 3 configuration:** `VISION.md` specifies dual-push HA pairs writing to isolated buckets or replica prefixes; adding validated `tier3-prefix` alongside `tier3-endpoint` and `tier3-bucket` now prevents HA deployments from needing separate buckets per collector.
 
 - **Configuration, DNS refresh, & Landlock confinement (`rattle/metrics_server_core/src/config.rt`, `rattle/metrics_server/src/{main,confine}.rt`):**
@@ -30,7 +30,6 @@ Decided 2027-01-01 (maintainer, `/quest-plan`):
 
 ## Required
 
-- [Unify metrics_store driver and Linux persistence in Rattle, retiring native_ffi Rust driver](/quest/m3/store-linux-logged-fs.md) - provides the single unified Rattle store driver (including ranged reads and settled server locking/Landlock) that Tier 3 S3 plugs into
 - [Upgrade blocks to MB05 with compressed delta footers and selective chunk decoding](/quest/m3/perf-block-mb05-footer-and-selective-decode.md) - lands compressed delta footers and chunk offset tables before immutable objects are written to Tier 3 S3 so S3 never accumulates `MB04` format debt
 
 ## Closes

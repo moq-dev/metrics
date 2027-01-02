@@ -30,7 +30,6 @@ const OS_FACING = {
 const WITH_NATIVE_FFI = {
 	metrics_block: { directory: "ffi" },
 	metrics_server: { directory: "native_ffi", axioms: 13 },
-	metrics_store: { directory: "native_ffi" },
 };
 
 // Rattle also names specializations with an underscore, as in accept4_no_address.

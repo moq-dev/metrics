@@ -6,7 +6,8 @@ use metrics_compact::retain::{Policy, Retention, prune};
 use metrics_compact::set::BlockSet;
 use metrics_core::Scope;
 use crate::codec::{copy_text, of_block};
-use crate::cold::{BlockCache, Directory, PageSpan, read_key};
+use crate::cold::{BlockCache, Directory, PageSpan, RangeResponse, read_key};
+use crate::fetch::ByteRange;
 use crate::error::StoreError;
 use crate::press::{Press, SealedBlock};
 use crate::source::tenant_of;
@@ -105,6 +106,15 @@ impl Compactor {
     }
 
     pub fn total(&self, at: usize) -> Option<u64> { Some(self.listed.get(at)?.directory.total) }
+
+    pub fn verification(&self, at: usize) -> Result<ByteRange, StoreError> {
+        Ok(ByteRange::Exact { offset: 0, len: self.total(at).ok_or(StoreError::Invalid)? })
+    }
+
+    pub fn verified(&mut self, at: usize, reply: RangeResponse) -> Result<(), StoreError> {
+        if self.total(at) != Some(reply.total_len) { return Err(StoreError::Corrupt); }
+        self.verify_block(at, &reply.bytes)
+    }
 
     pub fn verify_block(&mut self, at: usize, bytes: &[u8]) -> Result<(), StoreError> {
         let block = self.listed.get_mut(at).ok_or(StoreError::Invalid)?;
@@ -205,6 +215,15 @@ impl Compactor {
             self.batch = None;
         }
         Ok(false)
+    }
+
+    /// Keep only the authenticated directory of a published output. Its body is already in the press.
+    pub(crate) fn published(&mut self) -> Result<(), StoreError> {
+        let output = self.output().ok_or(StoreError::Invalid)?;
+        let key = copy_text(output.key())?;
+        let bytes = output.bytes();
+        let directory = Directory::open(key.as_str(), bytes, bytes.len() as u64)?;
+        self.listed.try_push(Listed { key, directory }).map_err(|_| StoreError::Allocation)
     }
 
     /// The next page to compress.

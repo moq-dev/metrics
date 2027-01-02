@@ -1,6 +1,6 @@
 # Durable tiers
 
-`metrics_store` keeps what the [live window](../metrics_ring/README.md) forgets. It decides what a crash may lose, flushes the window into immutable [blocks](../metrics_block/README.md), takes history that is too old for the window, and names, caches and [compacts](../metrics_compact/README.md) the blocks. The crate does no I/O. The [journal and recovery driver](src/driver.rt) orders persistence for both the [Linux server](../metrics_server/src/store.rt) and the [Rust test host](native_ffi/driver.rs). The in-memory server drives the same flush steps with identity compression.
+`metrics_store` keeps what the [live window](../metrics_ring/README.md) forgets. It decides what a crash may lose, flushes the window into immutable [blocks](../metrics_block/README.md), takes history that is too old for the window, and names, caches and [compacts](../metrics_compact/README.md) the blocks. The crate does no I/O. The [journal and recovery driver](src/driver.rt), [range cursor](src/fetch.rt) and [compaction loop](src/rewrite.rt) order operations for the [Linux server](../metrics_server/src/store.rt), the [in-memory simulator](../metrics_server_core/src/sim.rt) and [crash tests](../../tests/metrics_store/host.rs). The simulator uses identity compression.
 
 ## Two ways to be safe
 
@@ -11,7 +11,7 @@ There is no default. `StoreConfig::new` takes a `DurabilityMode`:
 | `DurableFrameLog` | its frame is in the log and the log is synced | Nothing that was acknowledged |
 | `HaMicroBlockOnly { ha_confirmed: true }` | the window has it | What came since the last flush, so a second collector has to take the same batches. `false` is refused |
 
-`StoreDriver::append` gives one of four answers:
+The test adapter reports four possible outcomes for an append.
 
 - `Committed`: it counts.
 - `Duplicate`: it counted before.
@@ -73,7 +73,7 @@ What can't be told is never counted twice:
 
 Blocks are `<tenant>/<resolution>/<start>-<end>-<hash>.blk`, with 19 digits for each time, so a listing is in order of time. The tenant is the first segment of the scopes in it. Characters that a file system may not take are escaped, and what no tenant has is in `%root/`. A block is written only if its name is free. If the name is taken, the bytes have to be the same.
 
-`delete_tenant` removes the objects of a tenant and empties the cache. It doesn't touch the window, the log or the flush files, which have copies of recent blocks for about two windows. Stop the tenant's ingest first, and delete again after that time.
+The test helper `delete_tenant` removes the objects of a tenant and empties the cache. It doesn't touch the window, the log or the flush files, which have copies of recent blocks for about two windows. Stop the tenant's ingest first, and delete again after that time.
 
 `compact` merges and rolls up the blocks of one tenant and deletes what was replaced or is too old. A block that a [reader](#range-reads) holds stays until the last one is through. `stranded` blocks are worth an alarm.
 
@@ -81,7 +81,7 @@ Blocks are `<tenant>/<resolution>/<start>-<end>-<hash>.blk`, with 19 digits for 
 
 ## Range reads
 
-A reader gets every sample and event of a range once, whichever tier has it, and a live range goes on into the window without a gap. `StoreDriver` does the I/O and the `Engine` decides everything else.
+A reader gets every sample and event of a range once, whichever tier has it, and a live range goes on into the window without a gap. The host offers keys to the engine and executes its reads. The test adapter groups those steps into the calls below.
 
 | Call | What it gives |
 | --- | --- |
@@ -142,12 +142,14 @@ A flush that failed has samples that no reader could find, so a reader ends that
 
 A host must get the key from a trusted listing. An [MB04 block](../metrics_block/README.md) binds its directory to that name and every stored page to the directory. The hash does not authenticate the writer. There is no conversion from pre-release MB03. A reader, recovery of a flush file or a compactor encountering that format returns `Corrupt` and leaves the old data in place. Check the format before diagnosing disk damage.
 
-1. Ask for the last 64 KiB. Every response gives bytes and the total length of the same immutable object. A suffix returns exactly the smaller of its request and the object length. An exact request for `(offset, len)` must return all of `[offset, offset + len)`. Zero bytes at EOF is valid. Overflow, a start past EOF, a short response or a change of total length is an error.
-2. Call `tail_bytes(key, suffix, total)` to check the magic, key hash and footer length before allocating or fetching more. If needed, fetch only the missing prefix and concatenate. The 64 MiB limit on the encoded footer is the block codec's single-page limit, one quarter of the default compaction input budget. The 40-byte trailer is separate.
+1. Create a `Fetch::tail(key)` and drive `request` and `accept` until no request remains. The first request asks for the last 64 KiB. Every response gives bytes and the total length of the same immutable object. A suffix returns exactly the smaller of its request and the object length. An exact request for `(offset, len)` must return all of `[offset, offset + len)`. Zero bytes at EOF is valid. Overflow, a start past EOF, a short response or a change of total length is an error.
+2. The cursor calls `tail_bytes(key, suffix, total)` to check the magic, key hash and footer length before allocating or fetching more. If needed, it fetches only the missing prefix and concatenates. The 64 MiB limit on the encoded footer is the block codec's single-page limit, one quarter of the default compaction input budget. The 40-byte trailer is separate.
 3. Give the tail and total to `Engine::add_block_tail`, the detached `RangeReader::add_block_tail` or `Compactor::add_tail`. These authenticate the directory and check its layout, resolution and time range. A zero stored length makes the directory corrupt before any page request. A full probe also checks the leading magic and every page. A suffix alone cannot detect damage to a page it doesn't read.
 4. After planning, `wants_page` and `Compactor::wants` give a `PageSpan` with the object length, page number, offset, stored and raw lengths, codec and digest. Readers can look ahead in the same object with `page_at`. Use `page_range` to combine consecutive pages up to 64 MiB. `wants_whole` chooses the whole object up to that limit when all pages are wanted or the requested bytes reach half the object, so a dense selection costs at most twice its payload. Before decompression call `PageSpan::check` on each exact slice or verify the entire object against its name. Supply exactly the advertised raw length.
 
-The memory and local file backends implement this contract. HTTP ranges and version pinning belong to the S3 driver. The current HTTP test adapter reports an unsupported operation for a range.
+The [memory](src/cold.rt) and [Linux](../metrics_server/src/disk.rt) backends list a tenant or the root in lexical order, strictly after the optional cursor. A read takes a `ByteRange` and gives a `RangeResponse`. Missing keys are distinct from I/O failures. A conditional put returns true only for the creator. On false the publisher compares the existing bytes and reports a conflict on mismatch. A delete reports whether a key was present. HTTP version pinning belongs to the S3 transport.
+
+`Fetch::pages` selects a dense or sparse request. Reuse it while `covers` holds, then replace it. `stored` checks the selected slice against its page digest. `Rewrite::next` advances a compaction job through planning, reads, compression and publication. It asks for one range at a time on cache misses. Only call `published` after the conditional write succeeds. A failed or interrupted job leaves its sources intact until retention has enough verified coverage to remove them.
 
 `BlockCache::insert_tail` can retain just the decoded directory. A directory hit can plan a query, but `get` and `stored` require the bytes. Compaction retains a directory per input across planning steps and reads primary merge inputs once per step within the job budget. For additional overlapping raw blocks and oversized singleton inputs, `Compactor::page_range` combines consecutive wanted event pages up to 64 MiB and selects individual series pages as needed. The driver releases each range before fetching the next. Before deleting, call `Compactor::to_verify(now_ms, leased)` and supply each listed whole object to `verify_block`. Only replacements of actual candidates, coarser blocks sharing the sources of an expiring block and a newer block of its tier when needed require checking. If there are no candidates, verification needs no reads. `expired` makes the deletion decision using the current listing, clock and leases. It refuses the whole decision if any supporting body is still unchecked. This also protects the inputs of a damaged replacement after an interrupted run.
 
@@ -221,8 +223,8 @@ rustc --edition=2024 -Copt-level=3 --test tests/metrics_store.rs --extern "metri
 | Rust and wasm32 give the same frames. | **Tested** in [Node.js](../../tests/metrics_store.mjs), which repeats Rust's answers over blocks, the window and live frames. |
 <!-- /proven -->
 
-The proof ends at MIR. `mir2rs`, `snek js` and `rustc` are tested, not proven. The files in [native_ffi](native_ffi) are plain Rust that no proof covers: the order of the steps in [driver.rs](native_ffi/driver.rs), POSIX files in [disk.rs](native_ffi/disk.rs), the local and HTTP object stores in [object_store.rs](native_ffi/object_store.rs), and the [zstd binding](../metrics_block/ffi/zstd.rs) of `metrics_block`. The HTTP store is given a transport by its caller, and is tested with one in memory, not with S3, B2 or R2. [Issue 94](https://github.com/moq-dev/metrics/issues/94) moves the files to Rattle's `std::fs::logged`.
+The proof ends at MIR. The [Linux harness](../../tests/metrics_server/objects.rt) exercises the same descriptor-relative operations and Landlock policy as the server. The [syscall closure](../metrics_server/specs/Allows.antt) includes directory listing, seek and read, locking, append, truncate, hard-link publication, rename, unlink and sync. Confined `std::fs::logged` streams cannot yet implement this descriptor lifecycle. See [rattle#245](https://github.com/kixel-ai/rattle/issues/245) and [snek#938](https://github.com/kixel-ai/snek/issues/938). The Rust adapter exercises generated MIR against [fault-injecting memory](../../tests/metrics_store/world.rs) and the [block codec binding](../metrics_block/ffi/zstd.rs). Translation, codec calls and power-loss behavior below the syscall boundary remain outside the proof.
 
 ## Checks
 
-`just prove` checks the committed MIR hashes on Linux. `just test-crate metrics_store metrics_store --include-tests` runs the tests above in Rust, and the deterministic cases and recorded readers as wasm32. `METRICS_FUZZ_ITERS=300` runs more of the random ones.
+`just prove` checks the committed MIR hashes on Linux. `just test-crate metrics_store metrics_store --include-tests` runs the memory tests in Rust, and the deterministic cases and recorded readers as wasm32. Run `just test-crate metrics_server metrics_server` on x86-64 Linux for the confined disk harness, syscall traces, SIGKILL and restart. `METRICS_FUZZ_ITERS=300` runs more of the random ones.

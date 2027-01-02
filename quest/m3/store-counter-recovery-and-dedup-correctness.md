@@ -8,7 +8,7 @@ Fix the two cumulative-counter double-counting bugs, the `DedupCheckpoint` promo
 - Fix `DedupCheckpoint` promotion prematurely evicting an unrelated emitter (`rattle/metrics_store/src/dedup.rt`) and fail loud on same-envelope descending stale batches (`rattle/metrics_store/src/engine.rt`).
 - Arm read and list fault injection in `tests/metrics_store/{world,pair}.rs`.
 
-Non-goals: unifying `metrics_store/native_ffi` into the Rattle driver (owned by [Unify metrics_store driver and Linux persistence in Rattle, retiring native_ffi Rust driver](/quest/m3/store-linux-logged-fs.md)), [MB04 ranged reads](/rattle/metrics_store/README.md#reading-an-immutable-object), or `keep_unflushed` capacity pressure ([moq-dev/metrics#141](https://github.com/moq-dev/metrics/issues/141)).
+Non-goals: [MB04 ranged reads](/rattle/metrics_store/README.md#reading-an-immutable-object), or `keep_unflushed` capacity pressure ([moq-dev/metrics#141](https://github.com/moq-dev/metrics/issues/141)).
 
 ## Plan
 
@@ -22,14 +22,13 @@ Non-goals: unifying `metrics_store/native_ffi` into the Rattle driver (owned by 
   - In `DedupCheckpoint` promotion (`dedup.rt:204-215`), remove `key` from `self.evicted` (or account for `key`'s freed slot cleanly with OOM rollback) before checking whether `self.evicted` needs to evict `oldest()`, so promoting an emitter when both tables are at `max_emitters` never shrinks `evicted` to `max_emitters - 1` by dropping an unrelated emitter's retry history.
   - In `Engine::admit` (`engine.rt:204-230`), detect descending stale batch IDs within the same multi-batch envelope (> `BATCH_WINDOW` apart for a fresh run) and fail loud with `StoreError::Stale` **before** logging the record. Keep the existing skip inside `Engine::take` so crash replay of pre-upgrade logs that already contain such an envelope never halts startup.
 - **4. Add read/list fault injection to the store crash/HA simulator (`tests/metrics_store/{world,pair}.rs`):**
-  - Inject transient `LogStore::list` / `LogStore::read` errors during `Collector::open` and arm `reads_left` on `ObjectStore::get` during `pair.rs` queries, verifying clean fail-loud recovery and retry without data corruption or partial state.
+  - Inject transient `World::files` / `World::read` errors during `Collector::open` and arm `reads_left` on `World::read_object` during `pair.rs` queries, verifying clean fail-loud recovery and retry without data corruption or partial state.
 - **5. Verification:**
   - Add targeted regression tests reproducing: (a) historical reset + earlier backfill + later `start_ms` import counting exact delta; (b) `Coverage::cover` updating `start_ms` at equal `last.ts_ms`; (c) live counter + pre-flush historical backfill + coverage eviction + restart seeding the true live total; (d) `DedupCheckpoint` promotion at full `max_emitters` preserving all unrelated evicted emitters; (e) same-envelope descending stale batch refused by `Engine::admit` with `StoreError::Stale` while replaying a pre-existing log containing that envelope still recovers cleanly; and (f) read/list faults in `pair.rs`.
   - Regenerate and publish MIR across `metrics_store` and dependents; pass `nix develop --command just ci`.
 
 ## Related
 
-- [Unify metrics_store driver and Linux persistence in Rattle, retiring native_ffi Rust driver](/quest/m3/store-linux-logged-fs.md) - carries these fixes into the single unified driver
 - [Fix metrics_store hot-path bugs, direct ring reads, batch query eval, and recovery seeding](/quest/m3/perf-store-engine-and-query-path.md) - optimizes `Coverage` lookup and recovery seeding
 
 ## Hosts

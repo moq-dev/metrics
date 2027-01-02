@@ -1,15 +1,13 @@
 //! Test host for generated metrics_store. The journal and recovery choose and order all durable operations.
 
-use super::disk::{LogStore, NativeLogStore};
-use super::object_store::{ByteRange, LocalFs, ObjectStore, ObjectStoreError, RangeResponse};
 use super::zstd;
+use crate::world::{ObjectStoreError, World};
+use metrics_store::{Action, Fetch, Rewrite};
 use metrics_store::{
     AuthorizedPlan, BlockCache, Codec, CompactConfig, Compactor, Engine, Envelope, Journal,
-    PageSpan, Persist, QueryError, RangeFrame, RawScan, Recovery, Reload, StoreConfig, StoreError,
-    StreamId, TimeRange, partition,
+    Persist, QueryError, RangeFrame, RawScan, Recovery, Reload, StoreConfig, StoreError, StreamId,
+    TimeRange, partition,
 };
-use std::io::Read;
-use std::path::PathBuf;
 
 #[derive(Debug)]
 pub enum DriverError {
@@ -83,50 +81,15 @@ const ZSTD_LEVEL: i32 = 3;
 
 pub struct StoreDriver {
     engine: Engine,
-    log: Box<dyn LogStore>,
-    objects: Box<dyn ObjectStore>,
+    objects: World,
     cache: BlockCache,
     journal: Journal,
     last_error: Option<DriverError>,
 }
 
 impl StoreDriver {
-    /// Opens a store whose objects are in a local directory.
-    pub fn open(
-        object_root: impl Into<PathBuf>,
-        log_dir: impl Into<PathBuf>,
-        config: StoreConfig,
-        cache_budget: u64,
-        now_ms: u64,
-    ) -> Result<Self, DriverError> {
-        let objects = LocalFs::open(object_root)?;
-        let log = NativeLogStore::open(log_dir)?;
-        Self::open_with_backend(
-            Box::new(objects),
-            Box::new(log),
-            config,
-            cache_budget,
-            now_ms,
-        )
-    }
-
-    /// Brings back all that a store had acknowledged. It changes nothing of what it can't read, and fails.
-    pub fn open_with_backend(
-        objects: Box<dyn ObjectStore>,
-        log: Box<dyn LogStore>,
-        config: StoreConfig,
-        cache_budget: u64,
-        now_ms: u64,
-    ) -> Result<Self, DriverError> {
-        let (key0, key1) = fresh_seed_words()?;
-        Self::open_with_backend_seed(objects, log, config, cache_budget, now_ms, key0, key1)
-    }
-
-    /// The same with hash words from the caller, for simulations that have to repeat. Each start needs new ones: blocks
-    /// tell by them which start of the ring they are from, so with old ones a reader takes new samples for stored ones.
     pub fn open_with_backend_seed(
-        objects: Box<dyn ObjectStore>,
-        log: Box<dyn LogStore>,
+        objects: World,
         config: StoreConfig,
         cache_budget: u64,
         now_ms: u64,
@@ -136,7 +99,6 @@ impl StoreDriver {
         let engine = Engine::new(config, key0, key1, now_ms)?;
         let mut driver = Self {
             engine,
-            log,
             objects,
             cache: BlockCache::seeded(cache_budget, key1)?,
             journal: Journal::new(),
@@ -148,7 +110,7 @@ impl StoreDriver {
 
     fn recover(&mut self, now_ms: u64) -> Result<(), DriverError> {
         let mut recovery = Recovery::new();
-        for name in self.log.list()? {
+        for name in self.objects.files()? {
             if let Err(error) = recovery.discover(&name) {
                 return Err(if error == StoreError::Invalid {
                     DriverError::UnknownFile(name)
@@ -163,23 +125,25 @@ impl StoreDriver {
             input = None;
             let name = recovery.name().ok_or(StoreError::Invalid);
             match action {
-                Reload::Discard => self.log.remove(name?)?,
-                Reload::Checkpoint | Reload::File | Reload::Segment => match self.log.read(name?) {
-                    Ok(bytes) => input = Some(bytes),
-                    Err(error)
-                        if action == Reload::Checkpoint
-                            && error.kind() == std::io::ErrorKind::NotFound =>
-                    {
-                        ()
+                Reload::Discard => self.objects.remove(name?)?,
+                Reload::Checkpoint | Reload::File | Reload::Segment => {
+                    match self.objects.read(name?) {
+                        Ok(bytes) => input = Some(bytes),
+                        Err(error)
+                            if action == Reload::Checkpoint
+                                && error.kind() == std::io::ErrorKind::NotFound =>
+                        {
+                            ()
+                        }
+                        Err(error) => return Err(error.into()),
                     }
-                    Err(error) => return Err(error.into()),
-                },
-                Reload::Publish => publish(&*self.objects, name?, recovery.bytes()?)?,
-                Reload::Replace => self.log.replace(name?, recovery.bytes()?)?,
+                }
+                Reload::Publish => publish(&self.objects, name?, recovery.bytes()?)?,
+                Reload::Replace => self.objects.replace(name?, recovery.bytes()?)?,
                 Reload::Decompress { raw_len } => {
                     input = Some(decode_page(Codec::Zstd, recovery.bytes()?, raw_len)?)
                 }
-                Reload::Truncate { len } => self.log.truncate(name?, len)?,
+                Reload::Truncate { len } => self.objects.truncate(name?, len)?,
                 Reload::Flush => {
                     self.flush(now_ms)?;
                 }
@@ -290,7 +254,7 @@ impl StoreDriver {
     }
 
     fn write(&mut self, record: &[u8]) -> Result<(), DriverError> {
-        self.log
+        self.objects
             .append(self.journal.active().ok_or(StoreError::Invalid)?, record)?;
         Ok(self.journal.appended(record.len() as u64)?)
     }
@@ -298,9 +262,9 @@ impl StoreDriver {
     fn mend(&mut self) -> Result<(), DriverError> {
         if let Some(len) = self.journal.repair() {
             let name = self.journal.active().ok_or(StoreError::Invalid)?;
-            self.log.truncate(name, len)?;
+            self.objects.truncate(name, len)?;
             if len == 0 {
-                self.log.remove(name)?;
+                self.objects.remove(name)?;
             }
             self.journal.repaired();
         }
@@ -330,17 +294,17 @@ impl StoreDriver {
                     self.engine.supply(stored)?;
                     continue;
                 }
-                Persist::File => self.log.replace(
+                Persist::File => self.objects.replace(
                     self.journal.name().ok_or(StoreError::Invalid)?,
                     self.engine.flush_file().ok_or(StoreError::Invalid)?,
                 )?,
                 Persist::Publish { at } => {
                     let key = self.engine.flush_key(at).ok_or(StoreError::Invalid)?;
                     let block = self.engine.flush_bytes(at).ok_or(StoreError::Invalid)?;
-                    publish(&*self.objects, key, block)?;
+                    publish(&self.objects, key, block)?;
                     let _ = self.cache.insert_block(key, block);
                 }
-                Persist::Checkpoint => self.log.replace(
+                Persist::Checkpoint => self.objects.replace(
                     self.journal.name().ok_or(StoreError::Invalid)?,
                     self.engine.flush_checkpoint().ok_or(StoreError::Invalid)?,
                 )?,
@@ -356,7 +320,7 @@ impl StoreDriver {
 
     fn retire(&mut self) -> Result<(), DriverError> {
         let result = self
-            .log
+            .objects
             .remove(self.journal.retiring().ok_or(StoreError::Invalid)?);
         self.journal.retired(result.is_ok());
         if let Err(error) = result {
@@ -384,49 +348,22 @@ impl StoreDriver {
         Ok(block)
     }
 
-    /// Read only the missing prefix of a long directory. A changed length is never a successful retry.
-    fn tail(&self, key: &str) -> Result<RangeResponse, DriverError> {
-        let probe = self.objects.suffix(key, PROBE)?;
-        if probe.bytes.len() as u64 != probe.total_len.min(PROBE) {
-            return Err(StoreError::Corrupt.into());
+    fn fetch(&self, mut input: Fetch) -> Result<Fetch, DriverError> {
+        while let Some(range) = input.request() {
+            input.accept(self.objects.range(input.key(), range)?)?;
         }
-        let need = metrics_store::tail_bytes(key, &probe.bytes, probe.total_len)?;
-        if need <= probe.bytes.len() as u64 {
-            return Ok(probe);
-        }
-        let mut bytes = self.exact(
-            key,
-            probe.total_len,
-            probe.total_len - need,
-            need - probe.bytes.len() as u64,
-        )?;
-        bytes
-            .try_reserve_exact(probe.bytes.len())
-            .map_err(|_| StoreError::Allocation)?;
-        bytes.extend_from_slice(&probe.bytes);
-        Ok(RangeResponse {
-            bytes,
-            total_len: probe.total_len,
-        })
-    }
-
-    fn exact(&self, key: &str, total: u64, offset: u64, len: u64) -> Result<Vec<u8>, DriverError> {
-        let response = self.objects.range(key, ByteRange::Exact { offset, len })?;
-        if response.total_len != total || response.bytes.len() as u64 != len {
-            return Err(StoreError::Corrupt.into());
-        }
-        Ok(response.bytes)
+        Ok(input)
     }
 
     /// Leave a directory in the LRU when it fits. A miss never makes an unverified cache entry.
-    fn load(&mut self, key: &str) -> Result<Option<RangeResponse>, DriverError> {
+    fn load(&mut self, key: &str) -> Result<Option<Fetch>, DriverError> {
         if self.cache.has_directory(key) {
             return Ok(None);
         }
-        let response = self.tail(key)?;
+        let response = self.fetch(Fetch::tail(key)?)?;
         if self
             .cache
-            .insert_tail(key, &response.bytes, response.total_len)?
+            .insert_tail(key, response.bytes(), response.total())?
         {
             return Ok(None);
         }
@@ -444,68 +381,55 @@ impl StoreDriver {
         let mut compactor = Compactor::new(tenant, config)?;
         for key in self.objects.list(&partition(tenant)?, None)? {
             // Recheck the live object before trusting it to retire sources, even after a failed earlier run.
-            let tail = self.tail(&key)?;
-            compactor.add_tail(&key, &tail.bytes, tail.total_len)?;
-            if tail.total_len == tail.bytes.len() as u64 {
-                self.cache.insert_block(&key, &tail.bytes)?;
+            let tail = self.fetch(Fetch::tail(&key)?)?;
+            compactor.add_tail(&key, tail.bytes(), tail.total())?;
+            if tail.total() == tail.bytes().len() as u64 {
+                self.cache.insert_block(&key, tail.bytes())?;
             }
         }
         let mut written = 0;
-        while compactor.plan(now_ms)? {
-            // Keep primary inputs open for the step. Additional overlaps can be sparse and unbounded in count.
-            let mut open = std::collections::BTreeMap::new();
-            while let Some((block, page)) = compactor.wants() {
-                let key = compactor.key(block).ok_or(StoreError::Invalid)?;
-                let stored = if self.cache.has_block(key) {
-                    self.cache.stored(key, page.at)?
-                } else if !compactor.wants_whole() {
-                    let (offset, len) = compactor.page_range().ok_or(StoreError::Invalid)?;
-                    let bytes = self.exact(key, page.total, offset, len)?;
-                    let mut consumed = 0;
-                    while consumed < len {
-                        let (at, next) = compactor.wants().ok_or(StoreError::Invalid)?;
-                        if at != block || next.offset != offset + consumed {
-                            return Err(StoreError::Invalid.into());
+        let mut job = Rewrite::new();
+        loop {
+            match job.next(&mut compactor, Some(now_ms))? {
+                Action::Plan => continue,
+                Action::Done => break,
+                Action::Read => {
+                    let (at, page) = compactor.wants().ok_or(StoreError::Invalid)?;
+                    let key = compactor.key(at).ok_or(StoreError::Invalid)?;
+                    let stored = if self.cache.has_block(key) {
+                        self.cache.stored(key, page.at)?
+                    } else {
+                        if let Some(range) = job.request(&compactor)? {
+                            let reply = self.objects.range(key, range)?;
+                            job.accept(&mut compactor, reply)?;
                         }
-                        let stored = page_bytes(&bytes, offset, next)?;
-                        next.check(stored)?;
-                        compactor.read(&decode_page(next.codec, stored, next.raw_len)?)?;
-                        consumed += u64::from(next.stored_len);
-                    }
-                    continue;
-                } else {
-                    if let std::collections::btree_map::Entry::Vacant(place) = open.entry(block) {
-                        let bytes = self.exact(key, page.total, 0, page.total)?;
-                        compactor.verify_block(block, &bytes)?;
-                        place.insert(bytes);
-                    }
-                    page_bytes(open.get(&block).ok_or(StoreError::Invalid)?, 0, page)?
-                };
-                compactor.read(&decode_page(page.codec, stored, page.raw_len)?)?;
+                        job.stored(&compactor)?
+                    };
+                    compactor.read(&decode_page(page.codec, stored, page.raw_len)?)?;
+                }
+                Action::Compress => {
+                    let page = compactor.page().ok_or(StoreError::Invalid)?;
+                    compactor.supply(
+                        zstd::compress(page, ZSTD_LEVEL).ok_or(DriverError::Compression)?,
+                    )?;
+                }
+                Action::Publish => {
+                    publish(
+                        &self.objects,
+                        compactor.output_key().ok_or(StoreError::Invalid)?,
+                        compactor.output_bytes().ok_or(StoreError::Invalid)?,
+                    )?;
+                    job.published(&mut compactor)?;
+                    written += 1;
+                }
             }
-            if !compactor.finish()? {
-                continue;
-            }
-            while let Some(page) = compactor.page() {
-                let stored = zstd::compress(page, ZSTD_LEVEL).ok_or(DriverError::Compression)?;
-                compactor.supply(stored)?;
-            }
-            let (Some(key), Some(block)) = (compactor.output_key(), compactor.output_bytes())
-            else {
-                return Err(StoreError::Invalid.into());
-            };
-            let (key, block) = (key.to_owned(), block.to_vec());
-            publish(&*self.objects, &key, &block)?;
-            compactor.add(&key, &block)?;
-            written += 1;
         }
         let stranded = compactor.stranded()?;
         let leased = self.engine.leased()?;
         for at in compactor.to_verify(now_ms, &leased)? {
             let key = compactor.key(at).ok_or(StoreError::Invalid)?;
-            let total = compactor.total(at).ok_or(StoreError::Invalid)?;
-            let bytes = self.exact(key, total, 0, total)?;
-            compactor.verify_block(at, &bytes)?;
+            let reply = self.objects.range(key, compactor.verification(at)?)?;
+            compactor.verified(at, reply)?;
         }
         let mut deleted = 0;
         for at in compactor.expired(now_ms, &leased)? {
@@ -523,7 +447,7 @@ impl StoreDriver {
 
     /// Deletes every stored block of a tenant, and gives how many there were. What is live or waits for a flush goes on.
     pub fn delete_tenant(&mut self, tenant: &str, cache_budget: u64) -> Result<u32, DriverError> {
-        let cache = BlockCache::seeded(cache_budget, fresh_seed_words()?.1)?;
+        let cache = BlockCache::new(cache_budget)?;
         let deleted = self.objects.delete_prefix(&partition(Some(tenant))?)?;
         self.cache = cache;
         Ok(deleted)
@@ -667,9 +591,7 @@ impl StoreDriver {
         loop {
             while let Some(key) = self.engine.wants_block(id).map(str::to_owned) {
                 match self.load(&key)? {
-                    Some(tail) => self
-                        .engine
-                        .add_block_tail(id, &tail.bytes, tail.total_len)?,
+                    Some(tail) => self.engine.add_block_tail(id, tail.bytes(), tail.total())?,
                     None => self.engine.add_cached(id, &mut self.cache)?,
                 }
             }
@@ -681,60 +603,32 @@ impl StoreDriver {
 
     /// Reads those pages. All pages of a block follow each other, so each block is opened once.
     fn read_history(&mut self, id: StreamId) -> Result<RangeFrame, DriverError> {
-        while let Some(key) = self.engine.wants_page_of(id).map(str::to_owned) {
-            if self.cache.has_block(&key) {
-                while self.engine.wants_page_of(id) == Some(&key) {
-                    let page = self.engine.wants_page(id).ok_or(StoreError::Invalid)?;
-                    let raw =
-                        decode_page(page.codec, self.cache.stored(&key, page.at)?, page.raw_len)?;
-                    self.engine.supply_page(id, &raw)?;
-                }
-                continue;
-            }
-            let total = self.engine.wants_page(id).ok_or(StoreError::Invalid)?.total;
-            let whole = self.engine.wants_whole(id);
-            while self.engine.wants_page_of(id) == Some(&key) {
-                let (offset, len) = if whole {
-                    (0, total)
-                } else {
-                    self.engine.page_range(id).ok_or(StoreError::Invalid)?
-                };
-                let bytes = self.exact(&key, total, offset, len)?;
-                if whole {
-                    self.cache.insert_tail(&key, &bytes, total)?;
-                }
-                while self.engine.wants_page_of(id) == Some(&key) {
-                    let page = self.engine.wants_page(id).ok_or(StoreError::Invalid)?;
-                    if page.offset < offset
-                        || page.offset + u64::from(page.stored_len) > offset + len
-                    {
-                        break;
+        let mut open: Option<Fetch> = None;
+        while let Some(key) = self.engine.wants_page_of(id) {
+            let page = self.engine.wants_page(id).ok_or(StoreError::Invalid)?;
+            let stored = if self.cache.has_block(key) {
+                self.cache.stored(key, page.at)?
+            } else {
+                if !open.as_ref().is_some_and(|input| input.covers(key, page)) {
+                    let whole = self.engine.wants_whole(id);
+                    let input =
+                        self.fetch(Fetch::pages(key, page, whole, self.engine.page_range(id))?)?;
+                    if whole {
+                        self.cache.insert_tail(key, input.bytes(), input.total())?;
                     }
-                    let stored = page_bytes(&bytes, offset, page)?;
-                    if !whole {
-                        page.check(stored)?;
-                    }
-                    let raw = decode_page(page.codec, stored, page.raw_len)?;
-                    self.engine.supply_page(id, &raw)?;
+                    open = Some(input);
                 }
-            }
+                open.as_ref().ok_or(StoreError::Invalid)?.stored(page)?
+            };
+            self.engine
+                .supply_page(id, &decode_page(page.codec, stored, page.raw_len)?)?;
         }
         Ok(self.engine.take_history(id)?)
     }
 }
 
-const PROBE: u64 = 64 << 10;
-
-fn page_bytes(bytes: &[u8], offset: u64, page: PageSpan) -> Result<&[u8], DriverError> {
-    let from = usize::try_from(page.offset.checked_sub(offset).ok_or(StoreError::Corrupt)?)
-        .map_err(|_| StoreError::Limit)?;
-    bytes
-        .get(from..from.saturating_add(page.stored_len as usize))
-        .ok_or(StoreError::Corrupt.into())
-}
-
 /// Stores a block under its name. If something has the name, that has to be the very same block.
-fn publish(objects: &dyn ObjectStore, key: &str, block: &[u8]) -> Result<(), DriverError> {
+fn publish(objects: &World, key: &str, block: &[u8]) -> Result<(), DriverError> {
     if objects.put_if_absent(key, block)? || objects.get(key)? == block {
         Ok(())
     } else {
@@ -753,11 +647,4 @@ fn decode_page(codec: Codec, stored: &[u8], raw_len: u32) -> Result<Vec<u8>, Dri
         }
         Codec::Zstd => zstd::decompress(stored, raw_len).ok_or(DriverError::Compression),
     }
-}
-
-fn fresh_seed_words() -> std::io::Result<(u64, u64)> {
-    let mut words = [0u8; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut words)?;
-    let word = |at: usize| u64::from_le_bytes(std::array::from_fn(|byte| words[at + byte]));
-    Ok((word(0), word(8)))
 }

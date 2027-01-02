@@ -40,6 +40,7 @@ test-crate crate test_base mode="":
         rustc --edition=2024 --test "tests/$base.rs" -o "$out/rs/test"
         MOQ_METRICS_BIN="$out/moq-metrics" "$out/rs/test"
         MOQ_METRICS_BIN="$out/moq-metrics" node "tests/$base.mjs"
+        bash tests/metrics_server/objects.sh
         exit 0
     fi
     mode=${3:-}

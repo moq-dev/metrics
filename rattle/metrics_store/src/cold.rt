@@ -247,6 +247,8 @@ pub struct RangeResponse { pub bytes: Vec<u8>, pub total_len: u64 }
 #[derive(Drop)]
 pub struct MockStore { objects: Vec<Object> }
 
+pub fn sort_keys(keys: &mut Vec<String>) -> Result<(), StoreError> { crate::order::sort(keys) }
+
 impl MockStore {
     pub fn new() -> Result<MockStore, StoreError> { Ok(MockStore { objects: Vec::new() }) }
 
@@ -267,20 +269,22 @@ impl MockStore {
 
     pub fn get(&mut self, key: &str) -> Result<Vec<u8>, StoreError> { copy_bytes(self.object(key)?) }
 
-    pub fn suffix(&self, key: &str, len: u64) -> Result<RangeResponse, StoreError> {
+    pub fn read(&self, key: &str, range: crate::fetch::ByteRange) -> Result<RangeResponse, StoreError> {
         let object = self.object(key)?;
         let total_len = object.len() as u64;
-        let start = total_len.saturating_sub(len) as usize;
-        Ok(RangeResponse { bytes: copy_bytes(object.get(start..).ok_or(StoreError::Invalid)?)?, total_len })
+        let (offset, len) = range.bounds(total_len)?;
+        let from = usize::try_from(offset).map_err(|_| StoreError::Invalid)?;
+        let end = usize::try_from(offset.saturating_add(len)).map_err(|_| StoreError::Invalid)?;
+        let slice = object.get(from..end).ok_or(StoreError::Invalid)?;
+        Ok(RangeResponse { bytes: copy_bytes(slice)?, total_len })
+    }
+
+    pub fn suffix(&self, key: &str, len: u64) -> Result<RangeResponse, StoreError> {
+        self.read(key, crate::fetch::ByteRange::Suffix(len))
     }
 
     pub fn range(&self, key: &str, offset: u64, len: u64) -> Result<RangeResponse, StoreError> {
-        let object = self.object(key)?;
-        let total_len = object.len() as u64;
-        let end = offset.checked_add(len).ok_or(StoreError::Invalid)?;
-        if end > total_len { return Err(StoreError::Invalid); }
-        let slice = object.get(offset as usize..end as usize).ok_or(StoreError::Invalid)?;
-        Ok(RangeResponse { bytes: copy_bytes(slice)?, total_len })
+        self.read(key, crate::fetch::ByteRange::Exact { offset, len })
     }
 
     pub fn delete_prefix(&mut self, prefix: &str) -> Result<u32, StoreError> {
@@ -304,14 +308,10 @@ impl MockStore {
             if object.key.starts_with(scoped.as_str()) && start_after.map_or(true, |after| object.key.as_str() > after) {
                 let mut key = String::new();
                 key.try_push_str(object.key.as_str()).map_err(|_| StoreError::Allocation)?;
-                keys.try_reserve(1).map_err(|_| StoreError::Allocation)?;
-                let mut carried = key;
-                for item in &mut keys {
-                    if carried.as_str() < item.as_str() { std::mem::swap(item, &mut carried); }
-                }
-                keys.try_push(carried).map_err(|_| StoreError::Allocation)?;
+                keys.try_push(key).map_err(|_| StoreError::Allocation)?;
             }
         }
+        sort_keys(&mut keys)?;
         Ok(keys)
     }
 

@@ -88,11 +88,13 @@ A long pause confirmed by both clocks causes a flush before the server advances 
 
 The [store journal](../metrics_store/src/driver.rt) chooses the segment, orders flush writes and drives recovery. The [server](src/store.rt) performs those requests with the [Linux backend](src/disk.rt). It holds the writer across a request and releases the mutex before I/O or compression.
 
+On a cache miss the [range cursor](../metrics_store/src/fetch.rt) asks for a 64 KiB suffix, a missing footer prefix if needed and the selected page ranges. The server uses `openat` with `O_NOFOLLOW`, `lseek` and `read` on one descriptor for the length and bytes. Short exact reads fail. The [compactor](src/compaction.rt) samples the engine under the writer before listing a tenant. It releases the writer for reads, compression and verification, then rechecks the clock and all reader pins under the writer before unlinking.
+
 Use a filesystem that supports hard links and directory `fsync`. The operator’s `data-dir` path may contain symlinks. The server syncs each parent on that path and refuses symlinks when opening store directories below it. Each log segment open syncs its directory before the first append. Later appends reuse the descriptor until rotation or a failed write or sync. Every append waits for `fdatasync` in frame-log mode.
 
 Flush files and checkpoints replace their previous names with `renameat`. Immutable blocks use `linkat` in the same directory after syncing an exclusively created staging file. If another publisher wins, only identical bytes count as success. The server syncs existing and new parent entries, including the directory after removing a staging name, expired block or retired segment. Recovery and queries accept raw and zstd pages. The writer continues to use zstd.
 
-[Directory operations](src/sys.rt) use descriptor-relative Linux calls under [the syscall allowlists](specs/Allows.antt) and Landlock. The pinned standard library lacks [confined directory and hard-link operations](https://github.com/kixel-ai/rattle/issues/245). [Hosted syscall parity](https://github.com/kixel-ai/snek/issues/938) is tracked separately.
+[Directory operations](src/sys.rt) use descriptor-relative Linux calls under [the syscall allowlists](specs/Allows.antt) and Landlock. A `std::fs::logged` stream needs a standard-library file. It cannot adopt this descriptor and preserve the open flags, directory barriers and lock. The pinned standard library lacks [confined directory and hard-link operations](https://github.com/kixel-ai/rattle/issues/245). [Hosted syscall parity](https://github.com/kixel-ai/snek/issues/938) is tracked separately.
 
 ## Credential reload
 
@@ -150,6 +152,7 @@ TLS is version 1.3 only. A new certificate needs a restart.
 | No path leads out of the two directories. | **Tested** with symbolic links to files that the same user may read. |
 | Requests that come in pieces, many at once, never end, or aren't HTTP or TLS harm nobody else. | **Tested** over sockets. |
 | `SIGKILL` loses no sample that a query has shown, and none counts twice. | **Tested** with 8 kills in a row while flushes and compaction run, and once more in the soak. A loss of power isn't tested. |
+| The log survives close and reopen, a single competing writer creates each immutable key, and cursors and prefix deletion respect tenant boundaries. | **Tested** by [a separate Linux entry point](../../tests/metrics_server/objects.rt) under the production Landlock policy. |
 | Segment reopen, staging cleanup, immutable publication and retirement sync the directory that owns each name. Raw MB04 pages work with or without a cached block. | **Tested** on Linux with [traced syscalls, injected faults and HTTPS queries](../../tests/metrics_server/storage.mjs). Power loss and filesystem behavior below the syscall boundary are outside these checks. |
 | A start removes only files that the server itself left half written. If the log has a file of somebody else, it removes none from the log. | **Tested** with names that are nearly the same. |
 | Peers that say nothing leave descriptors for the store, and old blocks go even if no new one can be written. | **Tested** with `ulimit`, and with a directory that can't be written. |

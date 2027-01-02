@@ -1,57 +1,52 @@
 //! Cold reads against blocks made independently by the block crate.
 use super::*;
 use metrics_block as b;
-use native_ffi::object_store::{ByteRange, LocalFs, ObjectStore, ObjectStoreError};
-use native_ffi::zstd;
+
+use crate::zstd;
 
 #[test]
 fn suffix_clamps_but_exact_reads_never_return_short() {
     let key = "tenant/raw/test";
-    let root = std::env::temp_dir().join(format!("metrics-ranges-{}", std::process::id()));
-    let disk = LocalFs::open(&root).unwrap();
-    let memory = World::default();
+    let store = World::default();
     let mut mock = MockStore::new().unwrap();
     mock.put_if_absent(key, b"abcd").unwrap();
-    for store in [&disk as &dyn ObjectStore, &memory] {
-        store.put_if_absent(key, b"abcd").unwrap();
-        for len in [0, 1, 4, 9, u64::MAX] {
-            let reply = store.suffix(key, len).unwrap();
-            assert_eq!(reply.total_len, 4);
-            assert_eq!(reply.bytes, b"abcd"[4 - len.min(4) as usize..]);
-            assert_eq!(mock.suffix(key, len).unwrap().bytes, reply.bytes);
-        }
-        for (offset, len) in [
-            (1, 2),
-            (0, 4),
-            (4, 0),
-            (5, 0),
-            (3, 2),
-            (4, 1),
-            (1, u64::MAX),
-        ] {
-            let reply = store.range(key, ByteRange::Exact { offset, len });
-            let other = mock.range(key, offset, len);
-            if offset <= 4 && len <= 4 - offset {
-                let reply = reply.unwrap();
-                assert_eq!(reply.total_len, 4);
-                assert_eq!(
-                    reply.bytes,
-                    b"abcd"[offset as usize..(offset + len) as usize]
-                );
-                assert_eq!(other.unwrap().bytes, reply.bytes);
-            } else {
-                assert!(
-                    matches!(reply, Err(ObjectStoreError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof)
-                );
-                assert!(other.is_err());
-            }
-        }
-        assert!(matches!(
-            store.suffix("missing", 1),
-            Err(ObjectStoreError::NotFound)
-        ));
+    store.put_if_absent(key, b"abcd").unwrap();
+    for len in [0, 1, 4, 9, u64::MAX] {
+        let reply = store.suffix(key, len).unwrap();
+        assert_eq!(reply.total_len, 4);
+        assert_eq!(reply.bytes, b"abcd"[4 - len.min(4) as usize..]);
+        assert_eq!(mock.suffix(key, len).unwrap().bytes, reply.bytes);
     }
-    std::fs::remove_dir_all(root).unwrap();
+    for (offset, len) in [
+        (1, 2),
+        (0, 4),
+        (4, 0),
+        (5, 0),
+        (3, 2),
+        (4, 1),
+        (1, u64::MAX),
+    ] {
+        let reply = store.range(key, ByteRange::Exact { offset, len });
+        let other = mock.range(key, offset, len);
+        if offset <= 4 && len <= 4 - offset {
+            let reply = reply.unwrap();
+            assert_eq!(reply.total_len, 4);
+            assert_eq!(
+                reply.bytes,
+                b"abcd"[offset as usize..(offset + len) as usize]
+            );
+            assert_eq!(other.unwrap().bytes, reply.bytes);
+        } else {
+            assert!(
+                matches!(reply, Err(ObjectStoreError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof)
+            );
+            assert!(other.is_err());
+        }
+    }
+    assert!(matches!(
+        store.suffix("missing", 1),
+        Err(ObjectStoreError::NotFound)
+    ));
 }
 
 const SAMPLES: u64 = 128;
@@ -191,16 +186,8 @@ fn an_empty_compressed_page_is_refused_before_issuing_a_range() {
     let (key, bytes) = named_raw(block);
     let world = World::default();
     world.state().objects.insert(key.clone(), bytes.clone());
-    let mut driver = StoreDriver::open_with_backend_seed(
-        Box::new(world.clone()),
-        Box::new(world.clone()),
-        small(LOGGED),
-        1,
-        END,
-        1,
-        2,
-    )
-    .unwrap();
+    let mut driver =
+        StoreDriver::open_with_backend_seed(world.clone(), small(LOGGED), 1, END, 1, 2).unwrap();
     // One suffix is enough to reject it. Fail any subsequent request, including an
     // exact read of zero bytes, so a non-advancing implementation also fails promptly.
     world.state().reads_left = Some(1);

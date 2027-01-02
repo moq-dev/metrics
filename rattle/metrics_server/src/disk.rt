@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::sys::{Descriptor, Directory, EXISTS, Errno, INVALID, Kind, NO_MEMORY, NOT_FOUND, sync_data, write_all};
 
+use metrics_store::{ByteRange, RangeResponse};
 use metrics_store::driver::{STAGING, filename, numbered};
 /// The directories of a tenant.
 const TIERS: [&str; 3] = ["raw", "1m", "1h"];
@@ -157,16 +158,20 @@ impl Objects {
         Ok(tenants)
     }
 
-    /// The names of all blocks below a tenant's directory, whose name ends with a slash, or of all tenants if it is empty.
+    /// Only published names, in lexical order strictly beyond the cursor.
     #[partial]
     #[unconfined]
-    pub fn list(&self, prefix: &str) -> Result<Vec<String>, Errno> {
+    pub fn list(&self, prefix: &str, start_after: Option<&str>) -> Result<Vec<String>, Errno> {
         let mut keys = Vec::new();
         if prefix.is_empty() {
             for tenant in self.tenants()? { self.list_tenant(tenant.as_str(), &mut keys)?; }
         } else {
-            self.list_tenant(prefix.strip_suffix('/').ok_or(INVALID)?, &mut keys)?;
+            let name = prefix.strip_suffix('/').unwrap_or(prefix);
+            if name.is_empty() || name == "." || name == ".." || name.contains('/') { return Err(INVALID); }
+            self.list_tenant(name, &mut keys)?;
         }
+        if let Some(after) = start_after { keys.retain(|key| key.as_str() > after); }
+        metrics_store::cold::sort_keys(&mut keys).map_err(|_| NO_MEMORY)?;
         Ok(keys)
     }
 
@@ -176,12 +181,23 @@ impl Objects {
         let tenant = match self.root.child(name) { Err(NOT_FOUND) => return Ok(()), other => other? };
         for tier in TIERS {
             let blocks = match tenant.child(tier) { Err(NOT_FOUND) => continue, other => other? };
-            for (block, _) in blocks.list()? {
-                // One that is still being written isn't there yet.
-                if block.as_str().ends_with(".blk") { keys.try_push(join(&[name, "/", tier, "/", block.as_str()])?).map_err(|_| NO_MEMORY)?; }
+            for (block, kind) in blocks.list()? {
+                if kind == Kind::Link || kind == Kind::Directory || !block.as_str().ends_with(".blk") { continue; }
+                keys.try_push(join(&[name, "/", tier, "/", block.as_str()])?).map_err(|_| NO_MEMORY)?;
             }
         }
         Ok(())
+    }
+
+    #[partial]
+    #[unconfined]
+    pub fn delete_prefix(&self, prefix: &str) -> Result<u32, Errno> {
+        if prefix.is_empty() { return Err(INVALID); }
+        let mut count = 0_u32;
+        for key in self.list(prefix, None)? {
+            if self.delete(key.as_str())? { count = count.checked_add(1).ok_or(INVALID)?; }
+        }
+        Ok(count)
     }
 
     /// Resolve each component from its parent. In particular, unlink and sync must
@@ -195,40 +211,41 @@ impl Objects {
 
     #[partial]
     #[unconfined]
-    pub fn get(&self, key: &str) -> Result<Vec<u8>, Errno> {
+    pub fn read(&self, key: &str, range: ByteRange) -> Result<RangeResponse, Errno> {
         let (directory, name) = self.location(key)?;
-        directory.read_block(name)
+        directory.read_block(name, range)
     }
 
-    /// Stores a block, and waits until it is on disk. An existing name must have the very same bytes.
+    /// Verify a lost race through a nonblocking regular-file read.
     #[partial]
     #[unconfined]
-    pub fn put(&self, key: &str, block: &[u8]) -> Result<(), Errno> {
+    pub fn matches_block(&self, key: &str, block: &[u8]) -> Result<bool, Errno> {
+        let (directory, name) = self.location(key)?;
+        Ok(directory.read_file(name)?.as_slice() == block)
+    }
+
+    /// Only the creator returns true.
+    #[partial]
+    #[unconfined]
+    pub fn put_if_absent(&self, key: &str, block: &[u8]) -> Result<bool, Errno> {
         let (tenant, tier, name) = components(key)?;
         self.root.make_child(tenant)?;
         let parent = self.root.child(tenant)?;
         parent.make_child(tier)?;
         let directory = parent.child(tier)?;
         // Replaying an already published flush needs no room for a second copy.
-        match directory.read_file(name) {
-            Ok(there) if there.as_slice() == block => return directory.sync(),
-            Ok(_) => return Err(EXISTS),
-            Err(NOT_FOUND) => {}
-            Err(error) => return Err(error),
-        }
+        if directory.present(name)? { return directory.sync().map(|()| false); }
         let turn = number(self.staged.fetch_add(1, Ordering::Relaxed))?;
         let staged = join(&[turn.as_str(), STAGING])?;
         let staged = staged.as_str();
         let file = directory.create(staged)?;
+        let mut created = false;
         let mut cleanup = Ok(());
         do {
             file.store(block)?;
             match directory.link(staged, name) {
-                Ok(()) => {}
-                // A concurrent publisher won. Only identical content is a success.
-                Err(EXISTS) => {
-                    if directory.read_file(name)?.as_slice() != block { return Err(EXISTS); }
-                }
+                Ok(()) => created = true,
+                Err(EXISTS) => {}
                 Err(error) => return Err(error),
             }
         } finally {
@@ -236,14 +253,17 @@ impl Objects {
             // error on success, but preserve an earlier write or link error.
             cleanup = directory.remove(staged).map(|_| ());
         }
-        cleanup
+        cleanup.map(|()| created)
     }
 
     #[partial]
     #[unconfined]
     pub fn delete(&self, key: &str) -> Result<bool, Errno> {
-        let (directory, name) = self.location(key)?;
-        directory.remove(name)
+        match self.location(key) {
+            Ok((directory, name)) => directory.remove(name),
+            Err(NOT_FOUND) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 }
 

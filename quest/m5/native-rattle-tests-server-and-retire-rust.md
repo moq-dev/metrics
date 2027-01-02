@@ -42,7 +42,6 @@ Decided 2027-01-02 (`Orchestrator:`, `/quest-plan` advice from `claude-opus-5-6`
 - [Port metrics_otlp, metrics_prom, and metrics_promql test suites to native Rattle](/quest/m5/native-rattle-tests-adapters.md) - retires adapter/PromQL `.rs` suites
 - [Port metrics_alert and metrics_server_core test suites to native Rattle](/quest/m5/native-rattle-tests-alert-and-server-core.md) - retires alert/server_core `.rs` suites
 - [Port metrics_store tests and crash/HA simulator to native Rattle](/quest/m5/native-rattle-tests-store.md) - retires store/simulator `.rs` suites
-- [Unify metrics_store driver and Linux persistence in Rattle, retiring native_ffi Rust driver](/quest/m3/store-linux-logged-fs.md) - retires `rattle/metrics_store/native_ffi/*.rs`
 
 ## Hosts
 

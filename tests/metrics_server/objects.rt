@@ -1,0 +1,149 @@
+//! Linux test entry point, compiled in isolation by objects.sh.
+use crate::{confine, tell};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use metrics_store::ByteRange;
+use crate::disk::{Log, Objects, join, number};
+use crate::sys::{BLOCKED, Directory, Errno, INVALID, NOT_FOUND};
+
+#[partial]
+#[unconfined]
+fn journal(data: &Directory) -> Result<(), Errno> {
+    let mut log = Log::open(data.child("log")?)?;
+    if !matches!(Log::open(data.child("log")?), Err(BLOCKED)) { return Err(INVALID); }
+    log.append("1.log", b"one")?;
+    log.append("1.log", b"two")?;
+    log.truncate("1.log", 3)?;
+    log.append("1.log", b"three")?;
+    if log.read("1.log")?.as_slice() != b"onethree" { return Err(INVALID); }
+    log.truncate("none.log", 0)?;
+    if log.truncate("none.log", 1).is_ok() { return Err(INVALID); }
+    log.replace("checkpoint", b"first")?;
+    log.replace("checkpoint", b"second")?;
+    log.remove("1.log")?;
+    log.remove("1.log")?;
+    if log.list()?.len() != 2 { return Err(INVALID); }
+    drop(log);
+    let reopened = Log::open(data.child("log")?)?;
+    if reopened.read("checkpoint")?.as_slice() != b"second" { return Err(INVALID); }
+    Ok(())
+}
+
+#[partial]
+#[unconfined]
+fn race(objects: &Objects, key: &str) -> Result<(), Errno> {
+    let score = AtomicU64::new(0);
+    let wins = &score;
+    thread::scope(move |scope| {
+        for writer in 0_u8..8 {
+            scope.spawn(move || {
+                let mut bytes = Vec::new();
+                let len = 20_000usize.saturating_add((writer as usize).saturating_mul(1000));
+                let result = if bytes.try_resize(len, writer).is_err() { Err(INVALID) } else { objects.put_if_absent(key, &bytes) };
+                let value = match result { Ok(true) => 1, Ok(false) => 0, Err(_) => 10 };
+                wins.fetch_add(value, Ordering::Relaxed);
+            });
+        }
+    });
+    if score.load(Ordering::Relaxed) != 1 { return Err(INVALID); }
+    let bytes = objects.read(key, ByteRange::Suffix(u64::MAX))?.bytes;
+    let winner = *bytes.first().ok_or(INVALID)?;
+    if winner >= 8 || bytes.len() != 20_000usize.saturating_add((winner as usize).saturating_mul(1000)) || bytes.iter().any(|b| *b != winner) { return Err(INVALID); }
+    Ok(())
+}
+
+#[partial]
+#[unconfined]
+fn blocks(objects: &Objects) -> Result<(), Errno> {
+    let key = "%root/raw/b.blk";
+    if objects.list("", None)?.len() != 1 || objects.list("a", None)?.len() != 0 { return Err(INVALID); }
+    if !objects.put_if_absent(key, b"abcd")? || objects.put_if_absent(key, b"other")? { return Err(INVALID); }
+    if !objects.matches_block(key, b"abcd")? || objects.matches_block(key, b"other")? { return Err(INVALID); }
+    for len in [0_u64, 1, 4, 9, u64::MAX] {
+        let reply = objects.read(key, ByteRange::Suffix(len))?;
+        if reply.total_len != 4 || reply.bytes.as_slice() != b"abcd".get(4_u64.saturating_sub(len) as usize..).ok_or(INVALID)? { return Err(INVALID); }
+    }
+    for (offset, len) in [(1_u64, 2_u64), (0, 4), (4, 0), (5, 0), (3, 2), (4, 1), (1, u64::MAX)] {
+        let result = objects.read(key, ByteRange::Exact { offset, len });
+        if offset <= 4 && len <= 4_u64.saturating_sub(offset) {
+            let reply = result?;
+            if reply.total_len != 4 || reply.bytes.as_slice() != b"abcd".get(offset as usize..offset.saturating_add(len) as usize).ok_or(INVALID)? { return Err(INVALID); }
+        } else if result.is_ok() { return Err(INVALID); }
+    }
+    if !matches!(objects.read("a/raw/missing.blk", ByteRange::Suffix(1)), Err(NOT_FOUND)) { return Err(INVALID); }
+    if objects.read("a/raw/link.blk", ByteRange::Suffix(1)).is_ok() || objects.list("alias", None).is_ok() { return Err(INVALID); }
+    for bad in ["", ".", "../", "a/raw", "/"] { if objects.delete_prefix(bad).is_ok() { return Err(INVALID); } }
+    if objects.put_if_absent("a/raw/1.tmp", b"").is_ok() || objects.put_if_absent("../raw/1.blk", b"").is_ok() { return Err(INVALID); }
+    for round in 0..20 {
+        let name = join(&["a/raw/", number(round)?.as_str(), ".blk"])?;
+        race(objects, name.as_str())?;
+    }
+    let all = objects.list("", None)?;
+    if all.len() != 22 || all.first().ok_or(INVALID)?.as_str() != key || all.last().ok_or(INVALID)?.as_str() != "ab/raw/keep.blk" { return Err(INVALID); }
+    if objects.list("", Some(key))?.as_slice() != all.get(1..).ok_or(INVALID)? { return Err(INVALID); }
+    if objects.list("a", Some(all.get(10).ok_or(INVALID)?.as_str()))?.as_slice() != all.get(11..21).ok_or(INVALID)? { return Err(INVALID); }
+    if objects.delete_prefix("a/")? != 20 || objects.delete_prefix("a")? != 0 { return Err(INVALID); }
+    if !objects.delete(key)? || objects.delete(key)? || objects.list("", None)?.len() != 1 { return Err(INVALID); }
+    Ok(())
+}
+
+#[partial]
+#[unconfined]
+fn run() -> Result<(), Errno> {
+    let data = Directory::open("data")?;
+    let certificates = Directory::open("certs")?;
+    confine::confine(&data, &certificates, false)?;
+    if !confine::is_confined(&data) { return Err(INVALID); }
+    if let Ok(root) = data.child("append") { return append(&root); }
+    journal(&data)?;
+    let log = Log::open(data.child("log")?)?;
+    let objects = Objects::open(data.child("blocks")?)?;
+    blocks(&objects)?;
+    drop(log);
+    Ok(())
+}
+
+#[partial]
+#[unconfined]
+pub fn test() -> u8 {
+    match run() {
+        Ok(()) => 0,
+        Err(error) => { tell::tell(&["object tests failed with errno ", tell::plain(error.0 as u64).as_str()]); 1 }
+    }
+}
+
+/// Test the real single-writer path. The runner injects one failed call at each file boundary.
+#[partial]
+#[unconfined]
+fn append(root: &Directory) -> Result<(), Errno> {
+    let mut settings = Vec::new();
+    for (name, value) in [("listen", "127.0.0.1:0"), ("data-dir", "data"), ("cert-dir", "certs"), ("durability", "frame-log")] {
+        settings.try_push((join(&[name])?, join(&[value])?)).map_err(|_| INVALID)?;
+    }
+    let config = metrics_server_core::config::ServerConfig::read(&settings).map_err(|_| INVALID)?;
+    let now = crate::upkeep::now()?;
+    let store = crate::store::Store::open(&config, root, (1, 2), now).map_err(|_| INVALID)?;
+    let load = crate::soak::Load { series: 4, tenants: 1, every_ms: 100, seconds: 0, ago_seconds: 0, has_reader: false };
+    let envelope = crate::soak::tick_of(load, now.wall_ms / 100).map_err(|_| INVALID)?;
+    let held = store.take();
+    let before = held.engine.store().ring_bytes();
+    store.give(held);
+    if store.push(&envelope, load.series).is_err() {
+        let held = store.take();
+        let engine = held.engine.store();
+        let clean = engine.logged() == 0 && engine.covered() == 0 && engine.ring_bytes() == before &&
+            held.engine.totals.samples == 0 && held.engine.totals.batches == 0 && held.engine.admit(&envelope).is_ok();
+        store.give(held);
+        if !clean { return Err(INVALID); }
+        // Even a lost sync reply may leave a complete record. Force repair before checking the files.
+        store.finish().map_err(|_| INVALID)?;
+        if root.child("log")?.list()?.len() != 1 || !store.objects().list("", None)?.is_empty() { return Err(INVALID); }
+        store.push(&envelope, load.series).map_err(|_| INVALID)?;
+        tell::report(&["aborted and retried"]);
+    }
+    let held = store.take();
+    let once = held.engine.store().logged() == 1 && held.engine.totals.samples == load.series && held.engine.totals.batches == 1;
+    store.give(held);
+    if !once { return Err(INVALID); }
+    Ok(())
+}

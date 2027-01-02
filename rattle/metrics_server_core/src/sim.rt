@@ -1,10 +1,9 @@
 //! A whole server in memory, for tests and for hosts that have no disk: the same requests, credentials, clock and store as
 //! the native one, over blocks that are kept as they are.
 
-use metrics_block::{BlockError, Index};
 use metrics_core::{Grant, PrincipalRole};
 use metrics_query::QueryError;
-use metrics_store::{Compactor, Envelope, FrameSource, Journal, MockStore, RangeFrame, StoreError};
+use metrics_store::{Envelope, FrameSource, Journal, MockStore, RangeFrame, StoreError};
 use metrics_wire::{Batch, Labels, WireError};
 use crate::auth::{AuthTable, Principal};
 use crate::cases::read_lines;
@@ -14,7 +13,7 @@ use crate::engine::{Engine, Gate, Refusal, refusal};
 use crate::health;
 use crate::http::{Request, Response, Route, code_of, parse, route};
 use crate::question::{Asked, Question};
-use crate::text::own;
+use metrics_store::{Action, Fetch, Rewrite};
 
 /// More than any test needs of one thing, so that no loop goes on forever.
 const MANY: usize = 100_000;
@@ -23,7 +22,6 @@ const MANY: usize = 100_000;
 pub struct Server { journal: Journal, engine: Engine, auth: AuthTable, objects: MockStore }
 
 fn of_store(error: StoreError) -> QueryError { if error == StoreError::Allocation { QueryError::Allocation } else { QueryError::Invalid } }
-fn of_block(error: BlockError) -> QueryError { if error == BlockError::Allocation { QueryError::Allocation } else { QueryError::Invalid } }
 fn of_wire(error: WireError) -> Refusal { if error == WireError::Allocation { Refusal::Allocation } else { Refusal::Invalid } }
 
 impl Server {
@@ -122,47 +120,58 @@ fn compact(engine: &Engine, objects: &mut MockStore, tenant: &str) -> Result<usi
     let Some(now) = engine.retention_time() else { return Ok(0); };
     let prefix = metrics_store::partition(Some(tenant))?;
     let keys = objects.list(prefix.as_str(), None)?;
-    // As on a disk, only a block says whose directory it is.
     let mut found = None;
     for key in &keys {
-        let block = objects.get(key)?;
-        found = Compactor::of_directory(prefix.as_str(), &open(&block)?, engine.compact_config())?;
+        let mut tail = Fetch::tail(key.as_str())?;
+        tail.mock(objects)?;
+        found = tail.tenant(prefix.as_str(), engine.compact_config())?;
         if found.is_some() { break; }
     }
     let Some(mut compactor) = found else { return Ok(0); };
-    for key in &keys { compactor.add(key.as_str(), &objects.get(key)?)?; }
+    for key in &keys {
+        let mut tail = Fetch::tail(key.as_str())?;
+        tail.mock(objects)?;
+        compactor.add_tail(key.as_str(), tail.bytes(), tail.total())?;
+    }
     let mut steps = 0usize;
+    let mut job = Rewrite::new();
     for _ in 0..MANY {
-        if !compactor.plan(now)? { break; }
-        if step(&mut compactor, objects)? { steps = steps.saturating_add(1); }
+        match job.next(&mut compactor, Some(now))? {
+            Action::Plan => {}
+            Action::Read => {
+                if let Some(request) = job.request(&compactor)? {
+                    let (at, _) = compactor.wants().ok_or(StoreError::Invalid)?;
+                    let reply = objects.read(compactor.key(at).ok_or(StoreError::Invalid)?, request)?;
+                    job.accept(&mut compactor, reply)?;
+                }
+                let page = job.stored(&compactor)?;
+                compactor.read(page)?;
+            }
+            Action::Compress => {
+                let mut stored = Vec::new();
+                stored.try_extend_from_slice(compactor.page().ok_or(StoreError::Invalid)?).map_err(|_| StoreError::Allocation)?;
+                compactor.supply(stored)?;
+            }
+            Action::Publish => {
+                let key = compactor.output_key().ok_or(StoreError::Invalid)?;
+                let bytes = compactor.output_bytes().ok_or(StoreError::Invalid)?;
+                if !objects.put_if_absent(key, bytes)? && objects.get(key)?.as_slice() != bytes { return Err(StoreError::Conflict); }
+                job.published(&mut compactor)?;
+                steps = steps.saturating_add(1);
+            }
+            Action::Done => {
+                let leased = engine.store().leased().map_err(|_| StoreError::Allocation)?;
+                for at in compactor.to_verify(now, &leased)? {
+                    let key = compactor.key(at).ok_or(StoreError::Invalid)?;
+                    let reply = objects.read(key, compactor.verification(at)?)?;
+                    compactor.verified(at, reply)?;
+                }
+                for at in compactor.expired(now, &leased)? { objects.delete(compactor.key(at).ok_or(StoreError::Invalid)?); }
+                return Ok(steps);
+            }
+        }
     }
-    let leased = engine.store().leased().map_err(|_| StoreError::Allocation)?;
-    for at in compactor.expired(now, &leased)? { objects.delete(compactor.key(at).ok_or(StoreError::Invalid)?); }
-    Ok(steps)
-}
-
-fn open(block: &[u8]) -> Result<Index, StoreError> { Index::open(block, block.len() as u64).map_err(|_| StoreError::Corrupt) }
-
-/// Makes the block of a step that was planned. `false` if there is nothing in it.
-fn step(compactor: &mut Compactor, objects: &mut MockStore) -> Result<bool, StoreError> {
-    for _ in 0..MANY {
-        let Some((block, page)) = compactor.wants() else { break; };
-        let block = objects.get(compactor.key(block).ok_or(StoreError::Invalid)?)?;
-        compactor.read(open(&block)?.stored(page.at, &block).map_err(|_| StoreError::Corrupt)?)?;
-    }
-    if !compactor.finish()? { return Ok(false); }
-    for _ in 0..MANY {
-        let Some(page) = compactor.page() else { break; };
-        let mut stored = Vec::new();
-        stored.try_extend_from_slice(page).map_err(|_| StoreError::Allocation)?;
-        compactor.supply(stored)?;
-    }
-    let (Some(key), Some(bytes)) = (compactor.output_key(), compactor.output_bytes()) else { return Err(StoreError::Invalid); };
-    objects.put_if_absent(key, bytes)?;
-    let key = own(key).map_err(|_| StoreError::Allocation)?;
-    let block = objects.get(key.as_str())?;
-    compactor.add(key.as_str(), &block)?;
-    Ok(true)
+    Err(StoreError::Limit)
 }
 
 fn answer(engine: &mut Engine, objects: &mut MockStore, request: &Request<'_>, principal: &Principal) -> Result<String, QueryError> {
@@ -180,15 +189,20 @@ fn history(mut reader: metrics_store::engine::RangeReader<'_>, objects: &mut Moc
     reader.offered()?;
     for _ in 0..MANY {
         let Some(key) = reader.wants_block() else { if reader.plan_reads()? { break; } else { continue; } };
-        let block = objects.get(key).map_err(of_store)?;
-        reader.add_block(&block)?;
+        let mut tail = Fetch::tail(key).map_err(of_store)?;
+        tail.mock(objects).map_err(of_store)?;
+        reader.add_block_tail(tail.bytes(), tail.total())?;
     }
+    let mut open: Option<Fetch> = None;
     for _ in 0..MANY {
-        let Some((key, page)) = reader.wants_page() else { break; };
-        let block = objects.get(key).map_err(of_store)?;
-        let index = Index::open(&block, block.len() as u64).map_err(of_block)?;
-        let raw = index.stored(page.at, &block).map_err(of_block)?;
-        reader.supply(raw)?;
+        let Some((key, page)) = reader.wants_page() else { return reader.finish(); };
+        if !matches!(&open, Some(input) if input.covers(key, page)) {
+            let mut input = Fetch::pages(key, page, reader.wants_whole(), reader.page_range()).map_err(of_store)?;
+            input.mock(objects).map_err(of_store)?;
+            open = Some(input);
+        }
+        let input = open.as_ref().ok_or(QueryError::Invalid)?;
+        reader.supply(input.stored(page).map_err(of_store)?)?;
     }
-    reader.finish()
+    Err(QueryError::Invalid)
 }

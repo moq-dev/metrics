@@ -26,7 +26,6 @@ Decided 2027-01-01 (maintainer, `/quest-plan`):
 ## Related
 
 - [Mount PRW 2.0, text import, and OTLP/HTTP ingest routes on moq-metrics](/quest/m3/ingest-adapters.md) - reuses this shared HTTP ingest foundation, per-route body caps, and durable request-digest dedup
-- [Unify metrics_store driver and Linux persistence in Rattle, retiring native_ffi Rust driver](/quest/m3/store-linux-logged-fs.md) - modifies `rattle/metrics_server/src/store.rt` and `rattle/metrics_store/`
 - [Add per-tenant query admission fairness, unified .self role checks, and monotonic block pins](/quest/m3/server-tenant-isolation-and-pin-safety.md) - shares `rattle/metrics_server/src/{serve,store}.rt`
 
 ## Hosts

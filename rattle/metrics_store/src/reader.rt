@@ -359,6 +359,10 @@ impl Reader {
     /// At most double the requested payload to collapse a dense selection to one read.
     /// A very large object still goes through bounded page ranges.
     pub(crate) fn wants_whole(&self) -> bool {
+        // Make the density decision once. After a miss selected a sparse range, the
+        // remaining pages of that block cannot become denser as the cursor advances.
+        let Some(work) = self.work.get(self.next) else { return false; };
+        if self.next > 0 && self.work.get(self.next.saturating_sub(1)).map_or(false, |prev| prev.block == work.block) { return false; }
         let Some(first) = self.page_at(0) else { return false; };
         if first.total > metrics_block::model::MAX_PAGE_BYTES as u64 { return false; }
         let mut wanted = 0u64;
@@ -368,7 +372,6 @@ impl Reader {
             wanted = wanted.saturating_add(page.stored_len as u64);
             count = count.saturating_add(1);
         }
-        let Some(work) = self.work.get(self.next) else { return false; };
         wanted.saturating_mul(2) >= first.total || self.blocks.get(work.block).map_or(false, |block| count == block.index.page_count())
     }
 

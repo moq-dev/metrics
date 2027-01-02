@@ -9,7 +9,7 @@ Eliminate the core CPU, memory, and I/O multiplication bugs inside `rattle/metri
 - Cut startup recovery time from **1.6 s** to **≤ 200 ms** (≥ 8× speedup) on the normal un-evicted path by trusting `Coverage` in `newest.checkpoint()` when `forgotten_ms == 0` instead of decompressing 36 `.flush` files (~5,760 zstd decompressions + 180k redundant baseline seeds) and scanning the WAL in 1 pass instead of 3.
 - Share decoded block `Index`es via zero-copy `Arc<Index>` inside `BlockCache` (eliminating `Index::copy()` deep-cloning under the global cache mutex on every query; retiring local-disk whole-block byte caching follows in [Decouple moq-metrics flush/WAL/readers and scale across tenant-routed core shards](/quest/m3/perf-server-pipeline-and-sharding.md) on top of `MB04` ranged reads).
 
-Non-goals: multi-threaded server flush/WAL decoupling and tenant sharding (tracked in [Decouple moq-metrics flush/WAL/readers and scale across tenant-routed core shards](/quest/m3/perf-server-pipeline-and-sharding.md)) or unifying `native_ffi` Linux persistence (tracked in [Unify metrics_store driver and Linux persistence in Rattle, retiring native_ffi Rust driver](/quest/m3/store-linux-logged-fs.md)).
+Non-goals: multi-threaded server flush/WAL decoupling and tenant sharding (tracked in [Decouple moq-metrics flush/WAL/readers and scale across tenant-routed core shards](/quest/m3/perf-server-pipeline-and-sharding.md)).
 
 ## Plan
 
@@ -41,7 +41,6 @@ Decided 2027-01-02 (`Maintainer:`, `/quest-plan` full hot-path physics suite; `O
 ## Related
 
 - [Pack Tier-1 ring memory and eliminate hot-path ingest and wire overhead](/quest/m3/perf-ring-and-wire.md) - makes direct ring snapshots even smaller and faster
-- [Unify metrics_store driver and Linux persistence in Rattle, retiring native_ffi Rust driver](/quest/m3/store-linux-logged-fs.md) - carries fast recovery and `Arc<Index>` footer caching into the unified Rattle driver
 - [Decouple moq-metrics flush/WAL/readers and scale across tenant-routed core shards](/quest/m3/perf-server-pipeline-and-sharding.md) - builds multi-core off-lock server execution directly on top of these engine fixes
 
 ## Hosts

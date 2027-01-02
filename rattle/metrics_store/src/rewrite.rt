@@ -1,0 +1,79 @@
+//! One merge step at a time. The host can yield before every read, codec call and publication.
+//! Primary inputs are bounded by the planner's fan-in and byte limits. Overlaps share one scratch range.
+
+use crate::cold::{PageSpan, RangeResponse};
+use crate::compact::Compactor;
+use crate::error::StoreError;
+use crate::fetch::{ByteRange, Fetch};
+
+#[derive(Copy, Clone, Eq, PartialEq, Drop)]
+pub enum Action { Plan, Read, Compress, Publish, Done }
+
+#[derive(Drop)]
+pub struct Rewrite {
+    action: Action,
+    primary: Vec<(usize, Fetch)>,
+    scratch: Option<Fetch>,
+}
+
+impl Rewrite {
+    pub fn new() -> Rewrite { Rewrite { action: Action::Plan, primary: Vec::new(), scratch: None } }
+
+    /// A new plan samples the clock again. Splitting an oversized job returns to Plan too.
+    pub fn next(&mut self, compactor: &mut Compactor, now: Option<u64>) -> Result<Action, StoreError> {
+        if self.action == Action::Plan {
+            let Some(time) = now else { return Ok(Action::Done); };
+            self.action = if compactor.plan(time)? { Action::Read } else { Action::Done };
+        }
+        if self.action == Action::Read && compactor.wants().is_none() {
+            self.primary.clear();
+            self.scratch = None;
+            self.action = if compactor.finish()? { Action::Compress } else { Action::Plan };
+        }
+        if self.action == Action::Compress && compactor.page().is_none() { self.action = Action::Publish; }
+        Ok(self.action)
+    }
+
+    fn opened(&self, at: usize, page: PageSpan, key: &str) -> Option<&Fetch> {
+        for (block, input) in &self.primary { if *block == at { return Some(input); } }
+        let input = self.scratch.as_ref()?;
+        if input.covers(key, page) { Some(input) } else { None }
+    }
+
+    /// On a cache miss request only bytes not already held for this job.
+    pub fn request(&mut self, compactor: &Compactor) -> Result<Option<ByteRange>, StoreError> {
+        let (at, page) = compactor.wants().ok_or(StoreError::Invalid)?;
+        let key = compactor.key(at).ok_or(StoreError::Invalid)?;
+        if self.opened(at, page, key).is_some() { return Ok(None); }
+        self.scratch = None;
+        let input = Fetch::pages(key, page, compactor.wants_whole(), compactor.page_range())?;
+        let request = input.request();
+        self.scratch = Some(input);
+        Ok(request)
+    }
+
+    pub fn accept(&mut self, compactor: &mut Compactor, reply: RangeResponse) -> Result<(), StoreError> {
+        let (at, _) = compactor.wants().ok_or(StoreError::Invalid)?;
+        let mut input = self.scratch.take().ok_or(StoreError::Invalid)?;
+        input.accept(reply)?;
+        if compactor.wants_whole() {
+            compactor.verify_block(at, input.bytes())?;
+            self.primary.try_push((at, input)).map_err(|_| StoreError::Allocation)?;
+        } else { self.scratch = Some(input); }
+        Ok(())
+    }
+
+    pub fn stored(&self, compactor: &Compactor) -> Result<&[u8], StoreError> {
+        let (at, page) = compactor.wants().ok_or(StoreError::Invalid)?;
+        let key = compactor.key(at).ok_or(StoreError::Invalid)?;
+        self.opened(at, page, key).ok_or(StoreError::Invalid)?.stored(page)
+    }
+
+    /// Only a successful immutable publication may become a replacement.
+    pub fn published(&mut self, compactor: &mut Compactor) -> Result<(), StoreError> {
+        if self.action != Action::Publish { return Err(StoreError::Invalid); }
+        compactor.published()?;
+        self.action = Action::Plan;
+        Ok(())
+    }
+}

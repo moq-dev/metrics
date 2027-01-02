@@ -45,10 +45,6 @@ Decided 2027-01-01 (orchestrator, `/quest-import`) and 2027-01-02 (`Orchestrator
   - Let the restarts in `tests/metrics_store/pair.rs` also go back in time, checked against its plain list of what was sent and what expired.
   - Regenerate and publish MIR; pass `nix develop --command just ci` and the native server suite.
 
-## Required
-
-- [Unify metrics_store driver and Linux persistence in Rattle, retiring native_ffi Rust driver](/quest/m3/store-linux-logged-fs.md) - leaves one driver and one persistence layer to add this to, instead of two
-
 ## Related
 
 - [Store and read blocks in S3-compatible Tier 3 object storage with replica prefix isolation](/quest/m3/server-tier3-s3.md) - deletes expired objects too, and restarts from a bucket alone

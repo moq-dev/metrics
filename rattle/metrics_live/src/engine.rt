@@ -2,13 +2,13 @@
 
 use metrics_core::DataQuality;
 use metrics_query::{AuthorizedPlan, EventRollup, QueryError, QueryKind};
-use metrics_ring::{CollectorTime, HashSeed, HotRing, IngestDelta};
+use metrics_ring::{CollectorTime, HashSeed, HotRing, IngestDelta, SeriesKey};
 use metrics_ring::seed::SeededState;
 use crate::events::EventView;
 use crate::group::own;
 use crate::limits::LiveConfig;
 use crate::tail::{TailFrame, TailView};
-use crate::view::MetricView;
+use crate::view::{Lookup, MetricView};
 
 /// A subscription's view, until the last one is gone for a while. It finds nothing after that.
 #[derive(Copy, Clone, Eq, PartialEq, Drop)]
@@ -45,12 +45,138 @@ struct Shared {
     is_rebuilt: bool,
 }
 
+/// One slot per ring slot. Both the ring generation and the list of plans
+/// must still match before member numbers are safe to use.
+#[derive(Drop)]
+struct Subscribers {
+    key: SeriesKey,
+    revision: u64,
+    members: Vec<(u32, u32)>,
+}
+
+#[derive(Drop)]
+struct Routes {
+    /// The grammar has only exact metric names. Tags narrow the search,
+    /// but the plan's full name is always compared before admission.
+    names: Vec<(u64, u32)>,
+    kinds: Vec<(u64, u32)>,
+    any_kind: Vec<u32>,
+    exact: Vec<Subscribers>,
+    overflow: Vec<Subscribers>,
+    revision: u64,
+}
+
+impl Routes {
+    fn new() -> Routes { Routes { names: Vec::new(), kinds: Vec::new(), any_kind: Vec::new(), exact: Vec::new(), overflow: Vec::new(), revision: 1 } }
+
+    fn invalidate(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        if self.revision == 0 {
+            self.exact.clear();
+            self.overflow.clear();
+            self.revision = 1;
+        }
+    }
+
+    fn forget(&mut self, index: usize) {
+        self.kinds.retain(|pair| pair.1 as usize != index);
+        self.any_kind.retain(|id| *id as usize != index);
+        self.names.retain(|pair| pair.1 as usize != index);
+        self.invalidate();
+    }
+
+    fn subscribe(&mut self, plan: &AuthorizedPlan, seeds: &SeededState, index: u32) -> Result<(), QueryError> {
+        let (list, name) = match plan.kind() {
+            QueryKind::Events { kind: None, .. } => return self.any_kind.try_push(index).map_err(|_| QueryError::Allocation),
+            QueryKind::Events { kind: Some(kind), .. } => (&mut self.kinds, kind.as_str()),
+            QueryKind::Metrics { name, .. } => {
+                self.invalidate();
+                (&mut self.names, name.as_str())
+            }
+        };
+        let tag = seeds.bytes(name.as_bytes());
+        let at = list.partition_point(|pair| pair.0 < tag);
+        list.try_insert(at, (tag, index)).map_err(|_| QueryError::Allocation)
+    }
+
+    fn event(&self, views: &mut [Option<Shared>], seeds: &SeededState, ring: &HotRing, kind: &str, delta: &IngestDelta) {
+        let mut lookup = Lookup::new();
+        for index in &self.any_kind {
+            if let Some(Some(view)) = views.get_mut(*index as usize) { view.apply(ring, seeds, delta, &mut lookup); }
+        }
+        if self.kinds.is_empty() { return; }
+        // Both views and tails compare the full kind and scope in events::matches.
+        let tag = seeds.bytes(kind.as_bytes());
+        let start = self.kinds.partition_point(|pair| pair.0 < tag);
+        for at in start..self.kinds.len() {
+            let Some((candidate, index)) = self.kinds.get(at) else { break; };
+            if *candidate != tag { break; }
+            if let Some(Some(view)) = views.get_mut(*index as usize) { view.apply(ring, seeds, delta, &mut lookup); }
+        }
+    }
+
+    fn send(&mut self, views: &mut [Option<Shared>], seeds: &SeededState, ring: &HotRing, key: SeriesKey, delta: &IngestDelta) -> Result<(), QueryError> {
+        if self.names.is_empty() { return Ok(()); }
+        let slots = if key.is_overflow() { &mut self.overflow } else { &mut self.exact };
+        let index = key.index() as usize;
+        for _ in slots.len()..=index {
+            slots.try_push(Subscribers { key, revision: 0, members: Vec::new() }).map_err(|_| QueryError::Allocation)?;
+        }
+        let list = slots.get_mut(index).ok_or(QueryError::Invalid)?;
+        let mut lookup = Lookup::new();
+        if list.key == key && list.revision == self.revision {
+            for (index, id) in &list.members {
+                let Some(Some(shared)) = views.get_mut(*index as usize) else { continue; };
+                if shared.is_broken { continue; }
+                let result = match &mut shared.kind {
+                    Kind::Metrics(view) => view.update(ring, *id, delta, &mut lookup),
+                    Kind::Tail(view) => view.apply(ring, &shared.plan, delta, &mut lookup),
+                    Kind::Events(_) => continue,
+                };
+                if result.is_err() { shared.is_broken = true; }
+            }
+            return Ok(());
+        }
+        // A point may already have lost its key before this drain. Only
+        // previously admitted members can know it. Preserve their loss paths.
+        let Some(name) = ring.series_name(key) else {
+            for view in views { if let Some(view) = view { view.apply(ring, seeds, delta, &mut lookup); } }
+            return Ok(());
+        };
+        list.revision = 0;
+        list.members.clear();
+        let tag = seeds.bytes(name.as_bytes());
+        let start = self.names.partition_point(|pair| pair.0 < tag);
+        for at in start..self.names.len() {
+            let Some((candidate, index)) = self.names.get(at) else { break; };
+            if *candidate != tag { break; }
+            let Some(Some(view)) = views.get_mut(*index as usize) else { continue; };
+            if crate::route::parts(&view.plan).map(|parts| parts.name) != Some(name) { continue; }
+            view.apply(ring, seeds, delta, &mut lookup);
+            let member = match &view.kind {
+                Kind::Metrics(view) => view.member(key),
+                Kind::Tail(view) => view.member(key),
+                Kind::Events(_) => None,
+            };
+            if let Some(id) = member { list.members.try_push((*index, id)).map_err(|_| QueryError::Allocation)?; }
+        }
+        // A join can predate a tail's first point, so it cannot establish
+        // that the tail ignores this series.
+        if matches!(delta, IngestDelta::Point { .. }) {
+            list.key = key;
+            list.revision = self.revision;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Drop)]
 pub struct Engine {
     config: LiveConfig,
     seeds: SeededState,
     ring_epoch: u128,
     views: Vec<Option<Shared>>,
+    routes: Routes,
     generation: u32,
     now_ms: u64,
 }
@@ -71,13 +197,13 @@ fn build(ring: &HotRing, plan: &AuthorizedPlan, seeds: &SeededState, config: &Li
 }
 
 impl Shared {
-    fn apply(&mut self, ring: &HotRing, seeds: &SeededState, delta: &IngestDelta) {
+    fn apply(&mut self, ring: &HotRing, seeds: &SeededState, delta: &IngestDelta, lookup: &mut Lookup) {
         // What is built again takes this change from the ring.
         if self.is_broken { return; }
         let applied = match &mut self.kind {
-            Kind::Metrics(view) => view.apply(ring, &self.plan, seeds, delta),
+            Kind::Metrics(view) => view.apply(ring, &self.plan, seeds, delta, lookup),
             Kind::Events(view) => view.apply(ring, &self.plan, seeds, delta),
-            Kind::Tail(view) => view.apply(ring, &self.plan, delta),
+            Kind::Tail(view) => view.apply(ring, &self.plan, delta, lookup),
         };
         if applied.is_err() { self.is_broken = true; }
     }
@@ -160,7 +286,7 @@ impl Engine {
     pub fn new(ring: &HotRing, config: LiveConfig, seed: HashSeed) -> Result<Engine, QueryError> {
         config.check()?;
         if config.max_points_per_series > crate::limits::MAX_SLOTS { return Err(QueryError::Limit); }
-        Ok(Engine { config, seeds: SeededState::new(seed), ring_epoch: ring.ring_epoch(), views: Vec::new(), generation: 0, now_ms: 0 })
+        Ok(Engine { config, seeds: SeededState::new(seed), ring_epoch: ring.ring_epoch(), views: Vec::new(), routes: Routes::new(), generation: 0, now_ms: 0 })
     }
 
     pub fn view_count(&self) -> u32 {
@@ -179,9 +305,46 @@ impl Engine {
             ring.resync();
             for view in &mut self.views { if let Some(view) = view { view.is_broken = true; } }
         }
+        let mut seen = 0u64;
+        let mut event_seen = 0u64;
         for _ in 0..u32::MAX {
             let Some(delta) = ring.next_delta() else { break; };
-            for view in &mut self.views { if let Some(view) = view { view.apply(ring, &self.seeds, &delta); } }
+            // Loss is a property of a tenant, even for a series no view saw.
+            match delta {
+                IngestDelta::EventStored { event, cursor } => {
+                    event_seen = event_seen.max(cursor);
+                    // A missing event has its own unfiltered eviction below.
+                    if let Some(kind) = ring.event_kind(event) {
+                        self.routes.event(&mut self.views, &self.seeds, ring, kind, &delta);
+                    }
+                }
+                IngestDelta::Point { series, .. } | IngestDelta::Joined { series, .. } => {
+                    if let IngestDelta::Point { cursor, .. } = delta { seen = seen.max(cursor); }
+                    if self.routes.send(&mut self.views, &self.seeds, ring, series, &delta).is_err() {
+                        // A partial list must never be published. Rebuild from the ring.
+                        for view in &mut self.views {
+                            if let Some(view) = view { if crate::route::parts(&view.plan).is_some() { view.is_broken = true; } }
+                        }
+                    }
+                }
+                _ => {
+                    let mut lookup = Lookup::new();
+                    for view in &mut self.views { if let Some(view) = view { view.apply(ring, &self.seeds, &delta, &mut lookup); } }
+                }
+            }
+        }
+        // Even a skipped point or event advanced the reader's cursor. Evictions in
+        // this drain use the cursor captured by start, before any filtering.
+        if seen > 0 || event_seen > 0 {
+            for view in &mut self.views {
+                let Some(view) = view else { continue; };
+                if view.is_broken { continue; }
+                match &mut view.kind {
+                    Kind::Tail(tail) => tail.scanned(seen.max(event_seen)),
+                    Kind::Events(events) => events.scanned(event_seen),
+                    Kind::Metrics(_) => (),
+                }
+            }
         }
         Ok(())
     }
@@ -197,9 +360,10 @@ impl Engine {
         }
         // What a tail gives must not change after. Folded samples that come later get points of their own.
         let fixed = if has_due_tail { Some(ring.seal().cursor()) } else { None };
-        for place in &mut self.views {
+        for (index, place) in self.views.iter_mut().enumerate() {
             let Some(view) = place else { continue; };
-            if view.idle_ms.map_or(false, |idle| idle.saturating_add(self.config.idle_grace_ms) <= self.now_ms) { *place = None; continue; }
+            if view.idle_ms.map_or(false, |idle| idle.saturating_add(self.config.idle_grace_ms) <= self.now_ms) { self.routes.forget(index); *place = None; continue; }
+            if view.is_broken { self.routes.invalidate(); }
             view.advance(ring, &self.seeds, &self.config, self.now_ms, fixed);
         }
         Ok(())
@@ -226,6 +390,7 @@ impl Engine {
             view.subscribers = view.subscribers.checked_add(1).ok_or(QueryError::Limit)?;
             // Nobody looked for refused samples while it was idle.
             if view.idle_ms.take().is_some() {
+                if view.is_broken { self.routes.invalidate(); }
                 view.until_keyframe = 0;
                 view.advance(ring, &self.seeds, &self.config, self.now_ms, None);
             }
@@ -255,9 +420,11 @@ impl Engine {
             until_keyframe: 0, is_broken: false, is_rebuilt: false,
         };
         let Some(place) = self.views.get_mut(free) else { return Err(QueryError::Invalid); };
+        let index = u32::try_from(free).map_err(|_| QueryError::Limit)?;
+        self.routes.subscribe(&shared.plan, &self.seeds, index)?;
         *place = Some(shared);
         self.generation = generation;
-        Ok(ViewId { index: u32::try_from(free).map_err(|_| QueryError::Limit)?, generation })
+        Ok(ViewId { index, generation })
     }
 
     fn free(&mut self) -> Result<usize, QueryError> {
@@ -286,7 +453,7 @@ impl Engine {
         view.subscribers = view.subscribers - 1;
         let is_over = view.subscribers == 0 && matches!(view.kind, Kind::Tail(_));
         if view.subscribers == 0 { view.idle_ms = Some(now_ms); }
-        if is_over { if let Some(place) = self.views.get_mut(id.index as usize) { *place = None; } }
+        if is_over { self.routes.forget(id.index as usize); if let Some(place) = self.views.get_mut(id.index as usize) { *place = None; } }
         true
     }
 

@@ -36,8 +36,8 @@ pub struct Member {
     pub role: Role,
     /// Whether the series adds up samples of others.
     pub is_overflow: bool,
-    /// The tag of its group's name, if the table had no room for that.
-    pub given_up: Option<u64>,
+    /// The directory slot of its group's name, if the table had no room for that.
+    pub given_up: Option<u32>,
     /// Whether `count` counts the series and not what its points say.
     is_single: bool,
     /// By time, and those of one time in the order that they came.
@@ -65,7 +65,7 @@ pub struct Context<'a> {
 fn later(one: Option<u64>, two: u64) -> Option<u64> { Some(one.map_or(two, |one| one.max(two))) }
 
 impl Member {
-    pub fn new(role: Role, is_overflow: bool, is_single: bool, distinct: Option<String>, given_up: Option<u64>) -> Member {
+    pub fn new(role: Role, is_overflow: bool, is_single: bool, distinct: Option<String>, given_up: Option<u32>) -> Member {
         Member {
             role, is_overflow, given_up, is_single, entries: Ring::new(), current: 0, last_ms: None, ended_ms: None,
             is_active: false, sum: ExactSum::new(), ranked: None, distinct,
@@ -84,7 +84,7 @@ impl Member {
     }
 
     fn put_gauges(&self, context: &Context<'_>, fold: &mut Fold, is_minus: bool) -> Result<(), QueryError> {
-        if context.spec.measure == Measure::Increase || !self.is_active { return Ok(()); }
+        if !fold.sums() || context.spec.measure == Measure::Increase || !self.is_active { return Ok(()); }
         let (newest, oldest) = self.gauges(context.spec);
         let (plus, minus) = if is_minus { (oldest, newest) } else { (newest, oldest) };
         if let Some(amount) = plus { fold.add(amount, context.histograms)?; }
@@ -140,16 +140,7 @@ impl Member {
         Ok(if is_replaced { None } else { Some(oldest.timestamp_ms) })
     }
 
-    /// Puts a point where its time belongs. Those after it are taken out of the window until `settle` looks at them again.
-    /// Gives the time of a point that had to go for it.
-    pub fn insert(&mut self, context: &mut Context<'_>, fold: &mut Fold, entry: Entry, max_points: usize) -> Result<Option<u64>, QueryError> {
-        self.unrank(fold);
-        self.put_gauges(context, fold, true)?;
-        let missed = self.insert_at(context, fold, entry, max_points);
-        self.put_gauges(context, fold, false)?;
-        missed
-    }
-
+    /// Insert by time, taking later entries out until advance replays them.
     fn insert_at(&mut self, context: &mut Context<'_>, fold: &mut Fold, entry: Entry, max_points: usize) -> Result<Option<u64>, QueryError> {
         let missed = self.grow(context, fold, entry, max_points)?;
         let mut at = self.entries.len();
@@ -194,14 +185,54 @@ impl Member {
         Ok(())
     }
 
-    /// Brings the window to the current time.
-    pub fn settle(&mut self, context: &mut Context<'_>, fold: &mut Fold) -> Result<(), QueryError> {
+    /// A current, time-ordered increase needs only its two window edges.
+    /// Do not touch the window until we know it needs no growth, replay,
+    /// rank change or activation change. As in advance, add before expiring.
+    pub fn roll(&mut self, context: &mut Context<'_>, fold: &mut Fold, entry: Option<Entry>) -> Result<Option<u64>, QueryError> {
+        if !self.is_active || self.current != self.entries.len() { return Ok(None); }
+        let Some(window) = context.spec.window_ms else { return Ok(None); };
+        let Some(last) = self.last_ms else { return Ok(None); };
+        let newest = match entry {
+            Some(new) => {
+                if self.entries.is_full() || new.amount == Amount::End || new.timestamp_ms < last || new.timestamp_ms > context.now_ms { return Ok(None); }
+                new.timestamp_ms
+            }
+            None => last,
+        };
+        let stale = newest.saturating_add(context.spec.stale_ms);
+        if stale <= context.now_ms { return Ok(None); }
+        if let Some(new) = entry {
+            self.entries.push(new);
+            self.last_ms = Some(newest);
+            fold.add(new.amount, context.histograms)?;
+        }
+        let mut due = stale;
+        for _ in 0..self.entries.len() {
+            let Some(oldest) = self.entries.get(0) else { break; };
+            let until = oldest.timestamp_ms.saturating_add(window);
+            if until > context.now_ms { due = due.min(until); break; }
+            let Some(old) = self.entries.pop() else { break; };
+            fold.take(old.amount, context.histograms)?;
+            if let Amount::Buckets(id) = old.amount { context.histograms.remove(id); }
+        }
+        self.current = self.entries.len();
+        Ok(Some(due))
+    }
+
+    /// Withdraw the old gauge or rank once, including when insertion needs
+    /// to advance a full buffer before it can make room.
+    pub fn settle(&mut self, context: &mut Context<'_>, fold: &mut Fold, entry: Option<Entry>, max_points: usize) -> Result<Option<u64>, QueryError> {
         self.unrank(fold);
         self.put_gauges(context, fold, true)?;
+        let missed = match entry {
+            Some(entry) => self.insert_at(context, fold, entry, max_points)?,
+            None => None,
+        };
         self.advance(context, fold)?;
         self.put_gauges(context, fold, false)?;
         self.set_active(context, fold)?;
-        self.rank(context.spec, fold)
+        self.rank(context.spec, fold)?;
+        Ok(missed)
     }
 
     fn is_expired(&self, spec: &Spec, entry: Entry, now_ms: u64) -> bool {
@@ -268,23 +299,20 @@ impl Member {
     /// The least and the most need the value of each series, and nothing else does.
     fn value(&self, spec: &Spec) -> Result<Option<Finite>, QueryError> {
         if spec.measure == Measure::Increase { return Ok(spec.scaled(&self.sum, 1)); }
-        let mut sum = ExactSum::new();
         let (newest, oldest) = self.gauges(spec);
-        match newest {
-            Some(Amount::Float(value)) => {
-                if oldest.is_none() { return Ok(Some(value)); }
-                if !sum.widen() { return Err(QueryError::Allocation); }
-                sum.add_float(value);
+        // A series has one kind. Binary64 subtraction rounds the exact
+        // difference once, just like the accumulator. order_of unifies zeros.
+        match (newest, oldest) {
+            (Some(Amount::Float(value)), Some(Amount::Float(first))) => Ok(Finite::new(value.get() - first.get())),
+            (Some(Amount::Float(value)), None) => Ok(Some(value)),
+            (Some(amount), first) => {
+                let mut sum = ExactSum::new();
+                sum.add_whole(amount.whole().unwrap_or(0));
+                if let Some(first) = first { sum.take_whole(first.whole().unwrap_or(0)); }
+                Ok(sum.value())
             }
-            Some(amount) => sum.add_whole(amount.whole().unwrap_or(0)),
-            None => return Ok(None),
+            _ => Ok(None),
         }
-        match oldest {
-            Some(Amount::Float(value)) => sum.take_float(value),
-            Some(amount) => sum.take_whole(amount.whole().unwrap_or(0)),
-            None => (),
-        }
-        Ok(sum.value())
     }
 
     fn unrank(&mut self, fold: &mut Fold) { if let Some(order) = self.ranked.take() { fold.take_extreme(order); } }

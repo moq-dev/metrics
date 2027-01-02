@@ -9,7 +9,7 @@
 - `advance(ring, now)` takes in all changes and lets go of what is over by now. Call it often enough that the ring's queue doesn't overflow. A time that the ring would refuse as a jump of the clock is `Invalid` and changes nothing.
 - `subscribe(ring, now, plan)` takes only an `AuthorizedPlan`. Plans with the same canonical bytes share a view, which is found by a SipHash-1-3 tag under the seed and then by comparing the bytes. `unsubscribe` gives up one place. A view without subscribers goes after `idle_grace_ms`. If a subscriber returns during that interval, the next frame is a keyframe.
 - `absorb(ring, now)` only takes in the changes. A host that calls it after each batch loses none, however rarely it calls `advance`.
-- `next_due(last)` goes through the views whose step is over, and `frame(id)` writes the next frame of one. An allocation refusal leaves the view due for the same frame. A type mismatch advances the step. Only `advance` looks for samples that the ring refused, and only for views that are due, so ask for no others.
+- `next_due(last)` goes through the views whose step is over, and `frame(id)` writes the next frame of one. An allocation refusal leaves the view due for the same frame. A type mismatch advances the step. Only due views check prefix marks. Each drain also checks tenant marks.
 
 `LiveConfig` bounds views, groups, points of a series and of a view, events, windows and what waits in a tail. The maximum window is seven days, the query language limit. In a live engine each per-buffer limit must leave room for at least one 32-bit index per slot in a wasm32 vector, including the extra folded group or incoming event. The point budget across all series can use the full `u32` range. Historical queries can also use the full range for points per series because the store bounds them before evaluation.
 
@@ -17,9 +17,13 @@ Generated Rust and JavaScript use `subscribe_query`, which takes the text of a q
 
 The [evaluator](src/evaluator.rt), the [event log](src/log.rt) and the [tally of event counts](src/tally.rt) know nothing of a ring. [`metrics_serve`](../metrics_serve/README.md) feeds them from stored history, so its groups say what a view says.
 
+A sorted list of keyed tags narrows a new series to plans for its exact metric name. The first point checks the full name, grant, scope, labels and signal type. Each ring slot then holds the matching view and member numbers, including excluded overflow and mismatches. A different series generation, changed subscriptions or a rebuild invalidates those numbers. Histogram readers and tails share one cursor-checked point lookup per delta.
+
 Each `absorb` checks for changed tenant marks, including drains with no matching series. A view remembers them across steps longer than the ring window. It still walks the selected prefixes when a frame is due. A shared loss bucket can conservatively flag tenants with colliding hashes. The shared root never supplies a live mark.
 
 An event or series can disappear between storage and delivery. Views skip missing keys and use the eviction's original scope and cursor to decide who missed data. A tail marks that scope, or the tenant if its prefix was pruned. A metric view removes the whole evicted series, so an unseen series changes no result there. Queue overflow still forces recovery with `LATE_OR_LAGGED`.
+
+A separate sorted list routes stored events by keyed kind tag. Views and tails that accept any kind have their own list. Both paths check the full selector. Healthy readers advance past skipped events at the end of each drain. Evictions use the cursor at the start of the drain and reach every affected plan, including plans that never saw the key.
 
 Event views backfill and recover from the ring's list for each selected prefix. An exact view follows one list. Direct and recursive views merge those lists in cursor order, keeping one head per nonempty list. They advance the cursor after each successful event so a retry can resume even if the log trimmed earlier identities.
 
@@ -113,7 +117,9 @@ A sum costs a sample 0.07 µs, an extremum 0.2 to 0.3 µs, and a quantile 0.25 �
 
 The 100-view spread run adds 80 distinct metrics with no traffic, keeping the same matching queries. Pass `--focused` to the benchmark executable for just the 20-view spread, 20-view synchronized and 100-view spread runs.
 
-Sums and counts take values out again in constant time. Merged buckets take work bounded by the run limit and scale range. Extrema, distinct values, names and the ranks of `topk` are in [skip lists](src/order.rt) whose shape depends on the seed. `std`'s `BTreeMap` isn't used, since in the pinned Rattle nothing says that taking out of it ([kixel-ai/rattle#109](https://github.com/kixel-ai/rattle/issues/109)) and walking it ([#142](https://github.com/kixel-ai/rattle/issues/142)) can't abort without memory. A [timing wheel](src/wheel.rt) finds the series that are due.
+Sums and counts take values out again in constant time. Merged buckets take work bounded by the run limit and scale range. Extrema, distinct values, names and the ranks of `topk` are in [skip lists](src/order.rt) whose shape depends on the seed. `std`'s `BTreeMap` isn't used, since in the pinned Rattle nothing says that taking out of it ([kixel-ai/rattle#109](https://github.com/kixel-ai/rattle/issues/109)) and walking it ([#142](https://github.com/kixel-ai/rattle/issues/142)) can't abort without memory. Group lookup uses a keyed hash and compares full names, even for groups folded at the limit. Ordered names still supply keyframes and top-k by key.
+
+The [timing wheel](src/wheel.rt) indexes the first differing hexadecimal digit of a deadline and the clock. Bitmaps skip empty levels and slots. A synchronized batch can drain directly. A coarse slot that may hide earlier deadlines splits into finer slots, down to one millisecond. Cancellation can cause an early wake, but a split moves every remaining deadline down at least one level.
 
 ## Proven and tested
 
@@ -124,7 +130,7 @@ Sums and counts take values out again in constant time. Merged buckets take work
 | Lack of memory never aborts, and only the listed functions can allocate or free. | **Proven**. [Allows.antt](specs/Allows.antt) has `no_more` for everything, and `fallible_allocations` for each function by its name. |
 | A series that a view counts is of a scope under both the grant's prefix and the plan's. | **Proven**. [`Evaluator::admit`](src/evaluator.rt) and [`Tally::add`](src/tally.rt), which are the only ways in, require it of each caller, and `standing` and `place_in` in [route.rt](src/route.rt) ensure it. |
 | Views only run plans that were authorized. | By type: `Engine::subscribe` takes an `AuthorizedPlan`, which only `metrics_query` makes. |
-| A view says what a scan of the whole ring says: rows, values, order, quality flags and counts. | **Tested** in [Rust](../../tests/metrics_live.rs) with an evaluator of its own over random queries and traffic: resets, late and early samples, `EndOfSeries`, silence, evicted series, overflow, mixed kinds and a queue that overflows. No theorem says it. |
+| A view agrees with an independent scan on rows, value bits, order, quality flags and counts. | **Tested** in [Rust](../../tests/metrics_live.rs) with an evaluator of its own over random queries and traffic: resets, late and early samples, `EndOfSeries`, silence, evicted series, overflow, mixed kinds and a queue that overflows. No theorem says it. |
 | Its values have the same bits as those of a view that is made now. | **Tested** in Rust over the same traffic, and for sums near the limits of binary64. No theorem says it. |
 | Warm histogram merges and expiries reuse storage even across widely separated offsets. | **Tested** in Rust by refusing every allocation on those calls and checking quantile bits against the sketch. |
 | Leaders and holders of an extremum that fall, end or go silent are replaced at once. | **Tested** in Rust. |

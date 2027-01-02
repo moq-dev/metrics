@@ -101,8 +101,14 @@ pub fn place_in(series: &Named<'_>, plan: &AuthorizedPlan) -> Result<Place, Quer
     ensures selected { result ≡ Ok types.route-Place.Selected → boundary_prefix plan.now.plan.scope.prefix.text series.now.scope.now ≡ true }
 {
     if series.scope.is_empty() { return Ok(if series.is_overflow() { Place::Beside } else { Place::Elsewhere }); }
-    let scope = Scope::parse(series.scope).map_err(QueryError::from_core)?;
-    Ok(place_of(plan, &scope, series.is_overflow()))
+    let overflow = series.is_overflow();
+    let granted = match plan.grant() {
+        metrics_core::Grant::Root => true,
+        metrics_core::Grant::Prefix(prefix) => metrics_core::scope::at_boundary(prefix.as_str(), series.scope),
+    };
+    if granted && plan.scope().matches(series.scope, overflow) { return Ok(Place::Selected); }
+    if !metrics_core::scope::valid_scope(series.scope) { return Err(QueryError::Invalid); }
+    Ok(if overflow && is_beside(plan.scope(), series.scope) { Place::Beside } else { Place::Elsewhere })
 }
 
 #[derive(Copy, Clone, Drop)]

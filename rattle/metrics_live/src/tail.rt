@@ -3,6 +3,7 @@
 //! A reader that has all up to a seal goes on from there. Only the cursor says what is new, so a sample that comes late
 //! is here whatever its time is, and nothing from before the seal is.
 
+use crate::view::Lookup;
 use metrics_core::DataQuality;
 use metrics_query::{AuthorizedPlan, QueryError, QueryKind};
 use metrics_ring::{EventKey, HotRing, IngestDelta, PointKind, PrefixKey, SeriesClass, SeriesKey, StreamKind};
@@ -207,10 +208,9 @@ fn copy_labels(labels: &[TailLabel]) -> Result<Vec<TailLabel>, QueryError> {
 }
 
 /// The point of a series at a cursor. Nothing if the ring has let go of it.
-fn read(ring: &HotRing, key: SeriesKey, cursor: u64) -> Result<Option<TailPoint>, QueryError> {
-    let Some(at) = cursor.checked_sub(1).and_then(|before| ring.first_after(key, before)) else { return Ok(None); };
+fn read(ring: &HotRing, key: SeriesKey, cursor: u64, lookup: &mut Lookup) -> Result<Option<TailPoint>, QueryError> {
+    let Some(at) = lookup.index(ring, key, cursor) else { return Ok(None); };
     let Some(point) = ring.point(key, at) else { return Ok(None); };
-    if point.cursor != cursor { return Ok(None); }
     let value = match point.value {
         PointValue::Counter(value) => TailValue::Counter(value),
         PointValue::Gauge(value) => TailValue::Gauge(value),
@@ -284,14 +284,14 @@ impl TailView {
             if item.cursor <= self.fixed { continue; }
             let What::Point(id, point) = &mut item.what else { continue; };
             let Some(member) = self.members.get(*id) else { continue; };
-            if let Some(now) = read(ring, member.key, item.cursor)? { *point = now; }
+            if let Some(now) = read(ring, member.key, item.cursor, &mut Lookup::new())? { *point = now; }
         }
         let found = self.find_new(ring, plan)?;
         let mut at = None;
         for _ in 0..found.len() {
             at = found.after(at);
             let Some((cursor, one)) = at.and_then(|at| found.at(at)) else { break; };
-            self.take(ring, plan, *cursor, *one)?;
+            self.take(ring, plan, *cursor, *one, &mut Lookup::new())?;
         }
         self.looked = ring.newest_cursor();
         Ok(())
@@ -326,11 +326,15 @@ impl TailView {
         Ok(found)
     }
 
-    pub fn apply(&mut self, ring: &HotRing, plan: &AuthorizedPlan, delta: &IngestDelta) -> Result<(), QueryError> {
+    pub(crate) fn scanned(&mut self, cursor: u64) { self.looked = self.looked.max(cursor); }
+
+    pub(crate) fn member(&self, key: SeriesKey) -> Option<u32> { self.index.get(key).checked_sub(2) }
+
+    pub(crate) fn apply(&mut self, ring: &HotRing, plan: &AuthorizedPlan, delta: &IngestDelta, lookup: &mut Lookup) -> Result<(), QueryError> {
         match delta {
-            IngestDelta::Point { series, cursor, .. } => self.take(ring, plan, *cursor, Found::Point(*series)),
-            IngestDelta::EventStored { event, cursor } => self.take(ring, plan, *cursor, Found::Event(*event)),
-            IngestDelta::Joined { series, cursor, .. } => self.join(ring, *series, *cursor),
+            IngestDelta::Point { series, cursor, .. } => self.take(ring, plan, *cursor, Found::Point(*series), lookup),
+            IngestDelta::EventStored { event, cursor } => self.take(ring, plan, *cursor, Found::Event(*event), lookup),
+            IngestDelta::Joined { series, cursor, .. } => self.join(ring, *series, *cursor, lookup),
             IngestDelta::SeriesEvicted { series, origin, cursor } => {
                 // This must precede any filtering by subscribed series. The series may never have been admitted.
                 if self.spec.is_some() && *cursor > self.before { self.lost(ring, plan, *origin, series.is_overflow())?; }
@@ -345,21 +349,21 @@ impl TailView {
     }
 
     /// Takes what is at a cursor, unless it was looked at before. An error leaves it for the next time.
-    fn take(&mut self, ring: &HotRing, plan: &AuthorizedPlan, cursor: u64, found: Found) -> Result<(), QueryError> {
+    fn take(&mut self, ring: &HotRing, plan: &AuthorizedPlan, cursor: u64, found: Found, lookup: &mut Lookup) -> Result<(), QueryError> {
         if cursor <= self.looked { return Ok(()); }
         match found {
-            Found::Point(key) => self.take_point(ring, plan, key, cursor)?,
+            Found::Point(key) => self.take_point(ring, plan, key, cursor, lookup)?,
             Found::Event(key) => if self.spec.is_none() { self.take_event(ring, plan, key, cursor)?; },
         }
         self.looked = cursor;
         Ok(())
     }
 
-    fn take_point(&mut self, ring: &HotRing, plan: &AuthorizedPlan, key: SeriesKey, cursor: u64) -> Result<(), QueryError> {
+    fn take_point(&mut self, ring: &HotRing, plan: &AuthorizedPlan, key: SeriesKey, cursor: u64, lookup: &mut Lookup) -> Result<(), QueryError> {
         if self.spec.is_none() { return Ok(()); }
         let Some(id) = self.find(ring, plan, key)? else { return Ok(()); };
         let Some(member) = self.members.get(id) else { return Ok(()); };
-        let Some(point) = read(ring, key, cursor)? else { return self.shed(plan); };
+        let Some(point) = read(ring, key, cursor, lookup)? else { return self.shed(plan); };
         let mark = match member.standing {
             Standing::Excluded => DataQuality::OVERFLOW_EXCLUDED,
             Standing::Mismatched => DataQuality::TYPE_MISMATCH_SKIPPED,
@@ -386,12 +390,12 @@ impl TailView {
     }
 
     /// Reads a point again that took another sample in, which only one can that no seal has fixed.
-    fn join(&mut self, ring: &HotRing, key: SeriesKey, cursor: u64) -> Result<(), QueryError> {
+    fn join(&mut self, ring: &HotRing, key: SeriesKey, cursor: u64, lookup: &mut Lookup) -> Result<(), QueryError> {
         let Some(at) = self.pending.partition_point(|item| item.cursor <= cursor).checked_sub(1) else { return Ok(()); };
         let Some(item) = self.pending.get_mut(at) else { return Ok(()); };
         if item.cursor != cursor { return Ok(()); }
         let What::Point(_, point) = &mut item.what else { return Ok(()); };
-        if let Some(now) = read(ring, key, cursor)? { *point = now; }
+        if let Some(now) = read(ring, key, cursor, lookup)? { *point = now; }
         Ok(())
     }
 

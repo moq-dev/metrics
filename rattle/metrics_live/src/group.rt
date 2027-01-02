@@ -7,7 +7,7 @@ use crate::arena::Arena;
 use crate::fold::Fold;
 use crate::frame::{FrameKind, Layout, Mask, Meta, Writer};
 use crate::order::Order;
-use crate::spec::{order_of, Spec};
+use crate::spec::{order_of, Combine, Spec};
 
 /// The value of one group key. A folded one isn't a text, so no value that a peer can send is taken for it. A label that
 /// the series doesn't have is the empty text, which no label can be.
@@ -107,12 +107,84 @@ impl Changes {
     pub fn is_empty(&self) -> bool { self.named.is_empty() && self.changed.is_empty() && self.removed.is_empty() }
 }
 
+const NONE: u32 = u32::MAX;
+
+/// A folded name stays folded until its last member goes. Keep the name
+/// itself so even equal keyed tags never conflate different groups.
+#[derive(Drop)]
+enum Destination { Exact(u32), Folded(GroupName, u32) }
+
+#[derive(Drop)]
+struct Link { tag: u64, next: u32, destination: Destination }
+
+/// Separate chaining at load <= 1. The number of links cannot exceed
+/// the high water mark of group slots plus folded series.
+#[derive(Drop)]
+struct Directory {
+    heads: Vec<u32>,
+    links: Arena<Link>,
+}
+
+fn bucket(tag: u64, size: usize) -> usize {
+    ((tag & 0xffff_ffff) as usize) & size.saturating_sub(1)
+}
+
+impl Directory {
+    fn new() -> Directory { Directory { heads: Vec::new(), links: Arena::new() } }
+
+    fn find(&self, groups: &Arena<Group>, tag: u64, name: &GroupName) -> Option<u32> {
+        let mut at = *self.heads.get(bucket(tag, self.heads.len()))?;
+        for _ in 0..self.links.len() {
+            let link = self.links.get(at)?;
+            if link.tag == tag {
+                let other = match &link.destination {
+                    Destination::Exact(id) => &groups.get(*id)?.name,
+                    Destination::Folded(other, _) => other,
+                };
+                if name == other { return Some(at); }
+            }
+            at = link.next;
+        }
+        None
+    }
+
+    fn add(&mut self, tag: u64, destination: Destination) -> Result<u32, QueryError> {
+        if self.links.len() as usize >= self.heads.len() {
+            let size = self.heads.len().checked_mul(2).ok_or(QueryError::Limit)?.max(1);
+            self.heads.try_resize(size, NONE).map_err(|_| QueryError::Allocation)?;
+            for head in &mut self.heads { *head = NONE; }
+            for id in 0..self.links.bound() {
+                let Some(link) = self.links.get_mut(id) else { continue; };
+                let head = self.heads.get_mut(bucket(link.tag, size)).ok_or(QueryError::Invalid)?;
+                link.next = *head;
+                *head = id;
+            }
+        }
+        let at = bucket(tag, self.heads.len());
+        let head = self.heads.get_mut(at).ok_or(QueryError::Invalid)?;
+        let id = self.links.insert(Link { tag, next: *head, destination }).ok_or(QueryError::Allocation)?;
+        *head = id;
+        Ok(id)
+    }
+
+    fn remove(&mut self, id: u32) {
+        let Some(link) = self.links.remove(id) else { return; };
+        let at = bucket(link.tag, self.heads.len());
+        let Some(head) = self.heads.get_mut(at) else { return; };
+        if *head == id { *head = link.next; return; }
+        let mut prev = *head;
+        for _ in 0..self.links.len() {
+            let Some(before) = self.links.get_mut(prev) else { return; };
+            if before.next == id { before.next = link.next; return; }
+            prev = before.next;
+        }
+    }
+}
+
 #[derive(Drop)]
 pub struct Table {
     names: Order<GroupName, u32>,
-    /// How many series each name without a group has, by its tag. While it has any, the others of the name go with them,
-    /// so no name is in two places.
-    folded: Order<u64, u32>,
+    directory: Directory,
     /// The all-folded row has its own place beside the exact group budget.
     folded_id: Option<u32>,
     groups: Arena<Group>,
@@ -124,15 +196,16 @@ pub struct Table {
     shown: Vec<u32>,
     turn: u64,
     max_groups: u32,
+    combine: Combine,
 }
 
 fn push(list: &mut Vec<u32>, id: u32) -> Result<(), QueryError> { list.try_push(id).map_err(|_| QueryError::Allocation) }
 
 impl Table {
-    pub fn new(seeds: &SeededState, topk: Option<TopKSpec>, max_groups: u32) -> Table {
+    pub fn new(seeds: &SeededState, topk: Option<TopKSpec>, max_groups: u32, combine: Combine) -> Table {
         Table {
-            names: Order::new(seeds.prefix(1, "")), folded: Order::new(seeds.prefix(6, "")), groups: Arena::new(), dirty: Vec::new(), ranks: Order::new(seeds.prefix(2, "")), topk, shown: Vec::new(),
-            turn: 0, max_groups, folded_id: None,
+            names: Order::new(seeds.prefix(1, "")), directory: Directory::new(), groups: Arena::new(), dirty: Vec::new(), ranks: Order::new(seeds.prefix(2, "")), topk, shown: Vec::new(),
+            turn: 0, max_groups, combine, folded_id: None,
         }
     }
 
@@ -145,34 +218,43 @@ impl Table {
         self.folded_id.and_then(|id| self.groups.get(id)).map_or(false, |group| group.fold.series > 0)
     }
 
-    /// The group of this name, which is made if there is room. Beyond the limit all go to one whose keys are all folded,
-    /// and the second value is the tag of the name that was given up, for `part`.
-    pub fn join(&mut self, seeds: &SeededState, name: GroupName) -> Result<(u32, Option<u64>), QueryError> {
-        if let Some(id) = self.names.get(&name) { return Ok((self.enter(*id), None)); }
+    /// Return the group and, for a name given up, its directory slot for part.
+    pub fn join(&mut self, seeds: &SeededState, name: GroupName) -> Result<(u32, Option<u32>), QueryError> {
         let tag = name.tag(seeds);
+        if let Some(slot) = self.directory.find(&self.groups, tag, &name) {
+            let link = self.directory.links.get_mut(slot).ok_or(QueryError::Invalid)?;
+            let (id, folded) = match &mut link.destination {
+                Destination::Exact(id) => (*id, None),
+                Destination::Folded(_, count) => {
+                    *count = count.saturating_add(1);
+                    (self.folded_id.ok_or(QueryError::Invalid)?, Some(slot))
+                }
+            };
+            return Ok((self.enter(id), folded));
+        }
         let exact = self.groups.len().saturating_sub(self.folded_id.is_some() as u32);
-        let is_full = exact >= self.max_groups && !name.values.is_empty();
-        if !is_full && self.folded.get(&tag).is_none() { return Ok((self.make(seeds, name)?, None)); }
-        let folded = GroupName::folded(name.values.len())?;
-        let given_up = if name == folded { None } else { Some(tag) };
-        if let Some(tag) = given_up {
-            match self.folded.get_mut(&tag) {
-                Some(count) => *count = count.saturating_add(1),
-                None => if !self.folded.insert(tag, 1) { return Err(QueryError::Allocation); },
-            }
+        if exact < self.max_groups || name.values.is_empty() || name.is_folded() {
+            return Ok((self.make(tag, name)?, None));
         }
-        if let Some(id) = self.names.get(&folded) { return Ok((self.enter(*id), given_up)); }
-        match self.make(seeds, folded) {
-            Ok(id) => Ok((id, given_up)),
-            Err(error) => { self.release_tag(given_up); Err(error) }
+        let keys = name.values.len();
+        let slot = self.directory.add(tag, Destination::Folded(name, 1))?;
+        if let Some(id) = self.folded_id { return Ok((self.enter(id), Some(slot))); }
+        match self.make_folded(seeds, keys) {
+            Ok(id) => Ok((id, Some(slot))),
+            Err(error) => { self.directory.remove(slot); Err(error) }
         }
+    }
+
+    fn make_folded(&mut self, seeds: &SeededState, keys: usize) -> Result<u32, QueryError> {
+        let folded = GroupName::folded(keys)?;
+        self.make(folded.tag(seeds), folded)
     }
 
     /// Makes a group of a table that this one takes the place of, so that its name has one again. If no series joins it, it
     /// goes with the next frame.
     pub fn keep(&mut self, seeds: &SeededState, old: &Table, id: u32) -> Result<(), QueryError> {
         let Some(group) = old.groups.get(id) else { return Ok(()); };
-        if self.names.get(&group.name).is_some() || group.name.is_folded() { return Ok(()); }
+        if self.directory.find(&self.groups, group.tag, &group.name).is_some() || group.name.is_folded() { return Ok(()); }
         let (id, given_up) = self.join(seeds, group.name.copy()?)?;
         self.part(id, given_up);
         Ok(())
@@ -183,31 +265,36 @@ impl Table {
         id
     }
 
-    fn make(&mut self, seeds: &SeededState, name: GroupName) -> Result<u32, QueryError> {
+    fn make(&mut self, tag: u64, name: GroupName) -> Result<u32, QueryError> {
         let wanted = (self.groups.bound() as usize).saturating_add(1).saturating_sub(self.dirty.len());
         self.dirty.try_reserve(wanted).map_err(|_| QueryError::Allocation)?;
-        let tag = name.tag(seeds);
         let is_folded = name.is_folded();
         let group = Group {
-            name: name.copy()?, fold: Fold::new(tag), members: 1, tag, is_dirty: false, now: None, sent: None, ranked: None, shown: 0,
+            name: name.copy()?, fold: Fold::new(tag, self.combine)?, members: 1, tag, is_dirty: false, now: None, sent: None, ranked: None, shown: 0,
         };
         let id = self.groups.insert(group).ok_or(QueryError::Allocation)?;
-        if !self.names.insert(name, id) { self.groups.remove(id); return Err(QueryError::Allocation); }
+        let slot = match self.directory.add(tag, Destination::Exact(id)) {
+            Ok(slot) => slot,
+            Err(error) => { self.groups.remove(id); return Err(error); }
+        };
+        if !self.names.insert(name, id) {
+            self.directory.remove(slot);
+            self.groups.remove(id);
+            return Err(QueryError::Allocation);
+        }
         if is_folded { self.folded_id = Some(id); }
         self.mark(id);
         Ok(id)
     }
 
-    fn release_tag(&mut self, given_up: Option<u64>) {
-        if let Some(tag) = given_up {
-            let left = match self.folded.get_mut(&tag) { Some(count) => { *count = count.saturating_sub(1); *count } None => 0 };
-            if left == 0 { self.folded.remove(&tag); }
-        }
-    }
-
     /// Gives up the place of one series. The group goes with the next frame if it was the last.
-    pub fn part(&mut self, id: u32, given_up: Option<u64>) {
-        self.release_tag(given_up);
+    pub fn part(&mut self, id: u32, given_up: Option<u32>) {
+        if let Some(slot) = given_up {
+            if let Some(Link { destination: Destination::Folded(_, count), .. }) = self.directory.links.get_mut(slot) {
+                *count = count.saturating_sub(1);
+                if *count == 0 { self.directory.remove(slot); }
+            }
+        }
         if let Some(group) = self.groups.get_mut(id) { group.members = group.members.saturating_sub(1); }
         self.mark(id);
     }
@@ -346,6 +433,9 @@ impl Table {
             if group.now.is_none() { group.sent = None; }
             if group.members == 0 && group.now.is_none() {
                 if self.folded_id == Some(id) { self.folded_id = None; }
+                if let Some(group) = self.groups.get(id) {
+                    if let Some(slot) = self.directory.find(&self.groups, group.tag, &group.name) { self.directory.remove(slot); }
+                }
                 if let Some(group) = self.groups.remove(id) { self.names.remove(&group.name); }
             } else if group.fold.needs_merge(true) {
                 // The buckets are merged again for the next keyframe, which has to look at the group then.

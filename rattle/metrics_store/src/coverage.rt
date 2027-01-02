@@ -67,14 +67,17 @@ enum Undo {
 pub(crate) struct Coverage {
     spans: Spans, bytes: u64, max_bytes: u64, forgotten_ms: u64, seed: u64,
     logging: bool, changes: Vec<u8>, before: Option<(u64, u64)>, undo: Vec<Undo>,
+    /// Counters that only moved on since the last write to `changes`. They keep their size, so writing each
+    /// once, as it is in the end, leaves a replay the same table and the same evictions.
+    moved: Vec<usize>, marks: Vec<u64>, generation: u64,
 }
 
 impl Coverage {
     pub(crate) fn new(max_bytes: u64, seed: u64) -> Coverage {
-        Coverage { spans: Spans::new(seed), bytes: 0, max_bytes, forgotten_ms: 0, seed, logging: false, changes: Vec::new(), before: None, undo: Vec::new() }
+        Coverage { spans: Spans::new(seed), bytes: 0, max_bytes, forgotten_ms: 0, seed, logging: false, changes: Vec::new(), before: None, undo: Vec::new(), moved: Vec::new(), marks: Vec::new(), generation: 0 }
     }
 
-    pub(crate) fn begin(&mut self, logging: bool) { self.logging = logging; self.changes.clear(); self.before = Some((self.bytes, self.forgotten_ms)); }
+    pub(crate) fn begin(&mut self, logging: bool) { self.logging = logging; self.changes.clear(); self.forget_moved(); self.before = Some((self.bytes, self.forgotten_ms)); }
     pub(crate) fn commit(&mut self) { self.before = None; self.undo.truncate(0); }
 
     pub(crate) fn abort(&mut self) {
@@ -93,6 +96,41 @@ impl Coverage {
         }
         self.bytes = bytes;
         self.forgotten_ms = forgotten;
+    }
+
+    fn forget_moved(&mut self) { self.moved.clear(); self.generation = self.generation.saturating_add(1); }
+
+    fn has_moved(&self, at: usize) -> bool { self.marks.get(at) == Some(&self.generation) }
+
+    fn note_moved(&mut self, at: usize) -> Result<(), StoreError> {
+        if self.has_moved(at) { return Ok(()); }
+        if at >= self.marks.len() { self.marks.try_resize(self.spans.items.len().max(at.saturating_add(1)), 0).map_err(|_| StoreError::Allocation)?; }
+        self.moved.try_push(at).map_err(|_| StoreError::Allocation)?;
+        *self.marks.get_mut(at).ok_or(StoreError::Invalid)? = self.generation;
+        Ok(())
+    }
+
+    /// Writes the counters that moved. This has to come before anything that reads or changes them another way.
+    pub(crate) fn settle(&mut self) -> Result<(), StoreError> {
+        for at in &self.moved {
+            let (id, span) = self.spans.items.get(*at).ok_or(StoreError::Invalid)?;
+            write_change(&mut self.changes, *id, None, &span.last, span.has_reset)?;
+        }
+        self.forget_moved();
+        Ok(())
+    }
+
+    /// An eviction goes by the times of all streams, so a replay needs them as they are now.
+    fn settle_for(&mut self, added: u64) -> Result<(), StoreError> {
+        if self.bytes.saturating_add(added) > self.max_bytes { self.settle()?; }
+        Ok(())
+    }
+
+    /// Whether only the latest of such changes is needed. An end that is taken back leaves a trace that the last
+    /// total alone does not.
+    fn only_moves(&self, known: &Span, last: &Anchor) -> bool {
+        self.bytes <= self.max_bytes && !(known.last.ended && !last.ended)
+            && matches!(&known.last.value, SnapshotValue::Counter(_)) && matches!(&last.value, SnapshotValue::Counter(_))
     }
 
     fn reserve(&mut self) -> Result<(), StoreError> {
@@ -122,7 +160,10 @@ impl Coverage {
     fn put(&mut self, series: BlockHash, span: Span) -> Result<usize, StoreError> {
         let bytes = span.bytes();
         self.reserve()?;
-        if self.logging { write_change(&mut self.changes, series, Some(&span.first), &span.last, span.has_reset)?; }
+        if self.logging {
+            self.settle_for(bytes)?;
+            write_change(&mut self.changes, series, Some(&span.first), &span.last, span.has_reset)?;
+        }
         let at = self.spans.items.len();
         self.spans.insert(series, span)?;
         if self.before.is_some() { let _ = self.undo.try_push(Undo::Inserted); }
@@ -144,8 +185,17 @@ impl Coverage {
 
     fn extend(&mut self, at: usize, first: Option<Anchor>, mut last: Anchor, has_reset: bool) -> Result<bool, StoreError> {
         self.reserve()?;
-        let (id, known) = self.spans.items.get_mut(at).ok_or(StoreError::Invalid)?;
-        if self.logging { write_change(&mut self.changes, *id, first.as_ref(), &last, has_reset)?; }
+        if self.logging {
+            let (id, known) = self.spans.items.get(at).ok_or(StoreError::Invalid)?;
+            if first.is_none() && self.only_moves(known, &last) { self.note_moved(at)?; }
+            else {
+                let id = *id;
+                if self.has_moved(at) { self.settle()?; }
+                self.settle_for(last.bytes().saturating_add(first.as_ref().map_or(0, |first| first.bytes())))?;
+                write_change(&mut self.changes, id, first.as_ref(), &last, has_reset)?;
+            }
+        }
+        let (_, known) = self.spans.items.get_mut(at).ok_or(StoreError::Invalid)?;
         let before = known.bytes();
         let live = first.is_none();
         let old_reset = known.has_reset;
@@ -208,7 +258,7 @@ impl Coverage {
         Ok(())
     }
 
-    /// Record the forward edits in the same order as the undo journal. This
+    /// The forward edits since `begin`, once `settle` has written those of the counters. Replaying them
     /// preserves eviction order without copying untouched checkpoint entries.
     pub(crate) fn write_changes(&self, out: &mut Vec<u8>) -> Result<(), StoreError> {
         put_bytes(out, &self.changes)

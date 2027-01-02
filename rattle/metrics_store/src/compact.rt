@@ -133,6 +133,14 @@ impl Compactor {
         Ok(infos)
     }
 
+    /// Loss-only footers remain in the retention listing. They cannot supply
+    /// samples, even as previously covered inputs overlapping a fresh rollup.
+    fn catalog(&self) -> Result<Catalog, StoreError> {
+        let mut infos = self.infos()?;
+        infos.retain(|info| !info.provenance.is_empty());
+        Catalog::new(infos).map_err(of_compact)
+    }
+
     fn task(&self, catalog: &Catalog, now_ms: u64) -> Result<Option<Task>, StoreError> {
         for output in [Resolution::OneMinute, Resolution::OneHour] {
             if let Some(mut task) = catalog.plan_available(&self.limits, output, now_ms, &self.deferred).map_err(of_compact)? {
@@ -156,7 +164,7 @@ impl Compactor {
     pub fn plan(&mut self, now_ms: u64) -> Result<bool, StoreError> {
         self.work = None;
         self.press = Press::new();
-        let catalog = Catalog::new(self.infos()?).map_err(of_compact)?;
+        let catalog = self.catalog()?;
         let Some(task) = self.task(&catalog, now_ms)? else { return Ok(false); };
         let job = catalog.job(&task).map_err(of_compact)?;
         let mut inputs = Vec::new();
@@ -241,7 +249,7 @@ impl Compactor {
 
     /// How many blocks no rollup can take any more, which is worth an alarm. A store never makes one.
     pub fn stranded(&self) -> Result<usize, StoreError> {
-        let catalog = Catalog::new(self.infos()?).map_err(of_compact)?;
+        let catalog = self.catalog()?;
         let mut count = 0usize;
         for output in [Resolution::OneMinute, Resolution::OneHour] { count = count.saturating_add(catalog.stranded(output).map_err(of_compact)?.len()); }
         Ok(count)

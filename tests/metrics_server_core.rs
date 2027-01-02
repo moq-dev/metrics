@@ -1847,7 +1847,6 @@ fn remote_losses_keep_collector_time_through_rollup() {
     for _ in 0..2 {
         assert_eq!(read(&server.respond(&send).unwrap().unwrap()).0, 400);
     }
-    server.flush().unwrap();
     let verify = |server: &mut Server| {
         let end = NOW.div_ceil(MINUTE) * MINUTE;
         let query = "metrics('a', 'hits') | increase(1m) | sum | every 1m | stale 1m";

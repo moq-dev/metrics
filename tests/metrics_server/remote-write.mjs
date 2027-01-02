@@ -350,6 +350,29 @@ export function remoteWrite() {
 		}
 		await stop(server);
 	});
+	test("the loss scope budget applies before appending and equal intervals share a footer", async () => {
+		const dir = fresh("loss-budget");
+		const server = await start("serve", dir);
+		const t = Math.floor((await health(server)).now_ms / 1000) * 1000;
+		const good = { name: "good", points: [[t, 7]] };
+		const loss = Array.from({ length: 1025 }, (_, i) => ({
+			scope: "soak0/bad" + i, name: "bad", points: [[t, Infinity], [t, -Infinity]],
+		}));
+		written(await write(server, request(good, ...loss)), 413, 0);
+		assert.equal((await health(server)).unflushed_records, 0);
+		loss.pop();
+		const raw = request(good, ...loss);
+		for (const reply of [await write(server, raw), await write(server, raw)]) {
+			written(reply, 400, 1);
+			assert.equal(reply.body.drops.invalid_value, 2048);
+		}
+		const result = await answer(server, "metrics('soak0/**', 'good') | raw | sum | every 1s", t, t + 1);
+		assert.equal(result.quality.scopes.length, 1024);
+		assert.deepEqual(new Set(result.quality.scopes.map((s) => s.scope)), new Set(loss.map((s) => s.scope)));
+		await stop(server);
+		const blocks = readdirSync(dir + "/blocks", { recursive: true }).filter((name) => name.endsWith(".blk"));
+		assert.equal(blocks.length, 2);
+	});
 	test("invalid-only sends leave no log records, series or blocks", async () => {
 		const dir = fresh("garbage");
 		const server = await start("serve", dir);

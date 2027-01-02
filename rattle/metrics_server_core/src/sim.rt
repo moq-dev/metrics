@@ -77,12 +77,7 @@ impl Server {
 
     /// Stores all that isn't yet, and says whether there was anything.
     pub fn flush(&mut self) -> Result<bool, Refusal> {
-        let now_ms = self.engine.now_ms();
-        let store = self.engine.store_mut();
-        for _ in 0..MANY {
-            if let Some(done) = self.journal.mock_step(store, &mut self.objects, now_ms).map_err(refusal)? { return Ok(done); }
-        }
-        Err(Refusal::Backpressure)
+        flush(&mut self.engine, &mut self.journal, &mut self.objects).map_err(refusal)
     }
 
     /// Rolls up and merges the blocks of a tenant, deletes those that nobody needs, and says how many steps that took.
@@ -112,7 +107,7 @@ impl Server {
     }
 
     fn serve(&mut self, request: &Request<'_>) -> Result<Response, QueryError> {
-        let Server { engine, auth, objects, .. } = self;
+        let Server { engine, auth, objects, journal } = self;
         let (route, principal) = match route(request, auth, None)? { Ok(found) => found, Err(refused) => return Ok(refused) };
         match route {
             Route::Health => Ok(Response::new(if engine.is_open() { 200 } else { 503 }, health::report(&health::snapshot(engine), "")?)),
@@ -123,6 +118,7 @@ impl Server {
             },
             Route::Query => {
                 if !engine.is_open() { return Response::error(503, "clock_not_confirmed"); }
+                if engine.store().has_unread() { flush(engine, journal, objects).map_err(of_store)?; }
                 match answer(engine, objects, request, principal) { Ok(body) => Ok(Response::new(200, body)), Err(error) => Response::refused(error, false) }
             }
             Route::Ingest => {
@@ -151,6 +147,15 @@ impl Server {
             },
         }
     }
+}
+
+fn flush(engine: &mut Engine, journal: &mut Journal, objects: &mut MockStore) -> Result<bool, StoreError> {
+    let now_ms = engine.now_ms();
+    let store = engine.store_mut();
+    for _ in 0..MANY {
+        if let Some(done) = journal.mock_step(store, objects, now_ms)? { return Ok(done); }
+    }
+    Err(StoreError::Backpressure)
 }
 
 fn compact(engine: &mut Engine, objects: &mut MockStore, tenant: &str) -> Result<usize, StoreError> {

@@ -78,7 +78,7 @@ The trusted sketch operations apply to validated `ExpHistogram` values. #171 kee
 
 ## Related
 
-- [Fix metrics_store hot-path bugs, direct ring reads, batch query eval, and recovery seeding](/quest/m3/perf-store-engine-and-query-path.md) - reads the new compact Tier-1 ring directly without per-query `BlockBuilder` serialization
+- [Reach 5× on metrics_store ingest](/quest/m3/perf-store-engine-and-query-path.md) - needs this decoding and ring share of ingest
 - [metrics_ring: capacity pressure can evict acknowledged unflushed points](https://github.com/moq-dev/metrics/issues/141) - ensure the new typed ring buffer preserves the unflushed-point retention invariant
 
 ## Hosts

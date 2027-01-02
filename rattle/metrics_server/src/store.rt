@@ -4,7 +4,7 @@
 //! to that writer. Neither system calls nor compression take place under a lock. A range reader
 //! takes a cut and lists its files as one operation, then owns its entire read independently.
 
-use std::sync::{Condvar, Leveled, Mutex};
+use std::sync::{Arc, Condvar, Leveled, Mutex};
 
 use metrics_server_core::auth::ReadAuthority;
 use metrics_core::{Grant, SeededState, TimeRange};
@@ -17,12 +17,31 @@ use metrics_server_core::engine::{Engine, Gate, Refusal};
 use metrics_store::engine::RangeReader;
 use metrics_store::RawScan;
 use metrics_server_core::question::{Asked, Question};
-use metrics_store::{BlockCache, Fetch, PageSpan, Envelope, Journal, Persist, Recovery, Reload, RangeFrame, StoreError, StreamId};
+use metrics_store::{Directory as BlockDirectory, DirectoryCache, DirectoryHandle, Envelope, Fetch, Journal, PageSpan, Persist, RangeFrame, Recovery, Reload, StoreError, StreamId};
 use metrics_block::{BlockHash, Codec};
 use crate::disk::{Log, Objects, join};
 use crate::fault::{Fault, disk, query, store};
 use crate::sys::{Directory, Kind, NOT_FOUND, clocks};
 use crate::zstd;
+
+/// A block directory that the cache and any number of readers hold at once.
+pub struct SharedDirectory(Arc<BlockDirectory>);
+
+impl Drop for SharedDirectory {
+    #[total]
+    fn drop(&mut self);
+}
+
+impl SharedDirectory {
+    fn new(directory: BlockDirectory) -> SharedDirectory { SharedDirectory(Arc::new(directory)) }
+    #[total]
+    fn share(&self) -> SharedDirectory { SharedDirectory(self.0.clone()) }
+}
+
+impl DirectoryHandle for SharedDirectory {
+    #[total]
+    fn directory(&self) -> &BlockDirectory { self.0.as_ref() }
+}
 
 /// A single cut and listing, whether a plan or a raw, half-open time range.
 #[derive(Copy, Clone, Drop)]
@@ -30,7 +49,7 @@ enum Read<'a> { Plan(&'a Question), Raw(&'a RawScan, Option<u64>, u64) }
 
 /// Look ahead only on an actual miss. A registered reader belongs to the writer.
 #[derive(Copy, Clone, Drop)]
-enum Pages<'a, 'b> { Detached(&'a RangeReader<'b>), Registered(StreamId) }
+enum Pages<'a, 'b> { Detached(&'a RangeReader<'b, SharedDirectory>), Registered(StreamId) }
 
 /// What the lock is around.
 #[derive(Drop)]
@@ -60,7 +79,7 @@ pub struct Store {
     pub(crate) seeds: SeededState,
     held: Mutex<Slot, Leveled>,
     changed: Condvar,
-    cache: Mutex<BlockCache, Leveled>,
+    cache: Mutex<DirectoryCache<SharedDirectory>, Leveled>,
     objects: Objects,
     ghost writer: { held ≡ specs.at 1 },
     ghost cache_level: { cache ≡ specs.at 0 },
@@ -101,7 +120,7 @@ impl Store {
             engine, pins: Vec::new(), last_pin: 0, log, journal: Journal::new(), encoder: zstd::ZstdEncoder::new(), error: None,
         };
         let slot = Slot { health: (health::snapshot(&held.engine), None), writer: Some(held) };
-        Ok(Store { seeds, held: Mutex::with_level(slot), changed: Condvar::new(), cache: Mutex::with_level(BlockCache::seeded(cache_bytes, seed).map_err(store)?), objects })
+        Ok(Store { seeds, held: Mutex::with_level(slot), changed: Condvar::new(), cache: Mutex::with_level(DirectoryCache::seeded(cache_bytes, seed).map_err(store)?), objects })
     }
 
     #[partial]
@@ -229,13 +248,13 @@ impl Store {
 
     #[partial]
     #[unconfined]
-    pub fn scan<'a>(&self, scan: &'a RawScan, start: Option<u64>, end: u64, deadline: u64) -> Result<Option<RangeReader<'a>>, Fault> {
+    pub fn scan<'a>(&self, scan: &'a RawScan, start: Option<u64>, end: u64, deadline: u64) -> Result<Option<RangeReader<'a, SharedDirectory>>, Fault> {
         Ok(self.snapshot(Read::Raw(scan, start, end), deadline)?.map(|cut| cut.0))
     }
 
     #[partial]
     #[unconfined]
-    fn snapshot<'a>(&self, read: Read<'a>, deadline: u64) -> Result<Option<(RangeReader<'a>, SeededState)>, Fault> {
+    fn snapshot<'a>(&self, read: Read<'a>, deadline: u64) -> Result<Option<(RangeReader<'a, SharedDirectory>, SeededState)>, Fault> {
         let mut held = self.take();
         let seeds = held.engine.seeds();
         let opened = if held.is_steady() { held.open(self, read) } else { Ok(None) };
@@ -250,20 +269,15 @@ impl Store {
 
     #[partial]
     #[unconfined]
-    fn history<'a>(&self, mut reader: RangeReader<'a>, deadline: u64) -> Result<RangeReader<'a>, Fault> {
+    fn history<'a>(&self, mut reader: RangeReader<'a, SharedDirectory>, deadline: u64) -> Result<RangeReader<'a, SharedDirectory>, Fault> {
         loop {
             while let Some(key) = reader.wants_block() {
                 if deadline != u64::MAX && crate::sys::micros() >= deadline { return Err(Fault::Timeout); }
                 let mut cache = self.cache.lock();
-                if cache.has_directory(key) {
-                    let result = reader.add_cached(&mut cache);
-                    cache.unlock();
-                    result.map_err(query)?;
-                    continue;
-                }
+                let cached = match cache.handle(key) { Some(handle) => Some(handle.share()), None => None };
                 cache.unlock();
-                let tail = self.tail(key)?;
-                reader.add_block_tail(tail.bytes(), tail.total()).map_err(query)?;
+                let handle = match cached { Some(handle) => handle, None => self.directory(key)? };
+                reader.add_handle(handle).map_err(query)?;
             }
             if reader.plan_reads().map_err(query)? { break; }
         }
@@ -350,7 +364,7 @@ impl Store {
         Ok((frame.map_err(query)?, seeds))
     }
 
-    /// Never hold the cache while reading from disk. An oversized directory is still usable by this reader.
+    /// Never hold the cache while reading from disk or decoding footers. An oversized directory is still usable by this reader.
     #[partial]
     #[unconfined]
     fn fetch(&self, mut input: Fetch, cacheable: bool) -> Result<Fetch, Fault> {
@@ -359,13 +373,26 @@ impl Store {
             input.accept(reply).map_err(store)?;
         }
         if cacheable {
-            let mut cache = self.cache.lock();
-            let result = cache.insert_tail(input.key(), input.bytes(), input.total());
-            cache.unlock();
-            result.map_err(store)?;
+            self.keep_tail(&input)?;
         }
         Ok(input)
     }
+
+    #[partial]
+    #[unconfined]
+    fn keep_tail(&self, input: &Fetch) -> Result<SharedDirectory, Fault> {
+        let shared = SharedDirectory::new(BlockDirectory::open(input.key(), input.bytes(), input.total()).map_err(store)?);
+        let mut cache = self.cache.lock();
+        let result = cache.insert_tail(input.key(), input.bytes(), shared.share());
+        cache.unlock();
+        result.map_err(store)?;
+        Ok(shared)
+    }
+
+    /// Reads the directory of a block that isn't in the cache.
+    #[partial]
+    #[unconfined]
+    fn directory(&self, key: &str) -> Result<SharedDirectory, Fault> { self.keep_tail(&self.fetch(Fetch::tail(key).map_err(store)?, false)?) }
 
     #[partial]
     #[unconfined]
@@ -412,8 +439,10 @@ impl Store {
     #[partial]
     #[unconfined]
     fn remember(&self, key: &str, block: &[u8]) {
+        let Ok(directory) = BlockDirectory::of_block(block) else { return; };
+        let shared = SharedDirectory::new(directory);
         let mut cache = self.cache.lock();
-        cache.insert_block(key, block).ok();
+        cache.insert_block(key, block, shared).ok();
         cache.unlock();
     }
 
@@ -439,7 +468,7 @@ impl Store {
 }
 
 #[total]
-fn cached_page(cache: &mut BlockCache, key: &str, page: usize) -> Result<Option<Vec<u8>>, Fault> {
+fn cached_page(cache: &mut DirectoryCache<SharedDirectory>, key: &str, page: usize) -> Result<Option<Vec<u8>>, Fault> {
     if !cache.has_block(key) { return Ok(None); }
     let mut bytes = Vec::new();
     let stored = cache.stored(key, page).map_err(Fault::Store)?;
@@ -625,11 +654,11 @@ impl Held {
     /// Starts a reader for a question. Nothing if nobody is served now.
     #[partial]
     #[unconfined]
-    fn open<'a>(&mut self, store_of: &Store, read: Read<'a>) -> Result<Option<(RangeReader<'a>, u64)>, Fault> {
+    fn open<'a>(&mut self, store_of: &Store, read: Read<'a>) -> Result<Option<(RangeReader<'a, SharedDirectory>, u64)>, Fault> {
         self.make_readable(store_of)?;
         let mut reader = match read {
-            Read::Plan(question) => self.engine.open(question),
-            Read::Raw(scan, start, end) => self.engine.scan(scan, start, end),
+            Read::Plan(question) => self.engine.open_with(question),
+            Read::Raw(scan, start, end) => self.engine.scan_with(scan, start, end),
         }.map_err(query)?;
         if let Read::Raw(..) = read {
             reader.restrict(metrics_promql::eval::MAX_SERIES, metrics_promql::eval::MAX_POINTS);
@@ -687,13 +716,12 @@ impl Held {
     fn wants(&mut self, store_of: &Store, id: StreamId) -> Result<Wants, Fault> {
         if let Some(key) = self.engine.store().wants_block(id) {
             let mut cache = store_of.cache.lock();
-            if cache.has_directory(key) {
-                let result = self.engine.store_mut().add_cached(id, &mut cache);
-                cache.unlock();
-                result.map_err(query)?;
+            let cached = match cache.handle(key) { Some(handle) => Some(handle.share()), None => None };
+            cache.unlock();
+            if let Some(handle) = cached {
+                self.engine.store_mut().add_directory(id, handle.directory()).map_err(query)?;
                 return Ok(Wants::Plan);
             }
-            cache.unlock();
             return Ok(Wants::Block(join(&[key]).map_err(disk)?));
         }
         // From then on it holds the blocks that it needs.

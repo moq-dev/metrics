@@ -46,7 +46,7 @@ Decided 2027-01-02 (`Orchestrator:`, `/quest-plan` advice on server concurrency 
 
 ## Required
 
-- [Fix metrics_store hot-path bugs, direct ring reads, batch query eval, and recovery seeding](/quest/m3/perf-store-engine-and-query-path.md) - removes per-query `BlockBuilder` drafts, `note_full()` overhead, `BlockCache` deep-clones, and slow recovery seeding before multi-core scaling
+- [Reach 5× on metrics_store ingest](/quest/m3/perf-store-engine-and-query-path.md) - makes each core do less per sample
 
 ## Related
 

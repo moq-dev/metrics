@@ -4,7 +4,7 @@
 
 Finish the **≥ 10×** cut of range query evaluation and JSON latency against cff53048 for every aggregation, with the same answers as the live views. [#188](https://github.com/moq-dev/metrics/pull/188) reached 18.3× for a global sum and 6.9× for a sum by 512 regions. [#194](https://github.com/moq-dev/metrics/pull/194) made a grouped max 2.4× and a global max 3.2× faster than replay.
 
-Non-goals: the store read path and recovery, which stay in [the store engine quest](/quest/m3/perf-store-engine-and-query-path.md).
+Non-goals: the store read path and recovery, which belong to [the store engine quest](/quest/m3/perf-store-engine-and-query-path.md).
 
 ## Plan
 
@@ -19,7 +19,7 @@ Work in `rattle/metrics_server_core/src/{columns,evaluate,text,answer}.rt`.
 
 ## Related
 
-- [Fix metrics_store hot-path bugs, direct ring reads and recovery seeding](/quest/m3/perf-store-engine-and-query-path.md) - supplies the columns
+- [Reach 5× on metrics_store ingest](/quest/m3/perf-store-engine-and-query-path.md) - keeps the store benchmarks
 
 ## Hosts
 

@@ -15,7 +15,7 @@ use metrics_wire::SamplePointValue;
 use metrics_wire::model::{Label, SeriesGroup};
 use crate::ask::{Ask, RawScan, of_store};
 use crate::codec::{Fields, frame, of_block, put_u64, put_u8, unframe_whole};
-use crate::cold::{BlockCache, PageSpan, partition, tenant_scope};
+use crate::cold::{BlockCache, Directory, DirectoryHandle, PageSpan, partition, tenant_scope};
 use crate::compact::CompactConfig;
 use crate::coverage::{Anchor, Coverage};
 use crate::dedup::{DedupCheckpoint, Ledger, EmitterWatermark, Known};
@@ -909,7 +909,7 @@ impl Engine {
     }
 
     /// Cuts the ring here, and gives what it has up to the cut and no block has yet to a new reader.
-    fn read(&mut self, ask: Ask<'_>, range: TimeRange, config: CompactConfig, now_ms: u64) -> Result<(Reader, u64), QueryError> {
+    fn read<H: DirectoryHandle + Drop>(&mut self, ask: Ask<'_>, range: TimeRange, config: CompactConfig, now_ms: u64) -> Result<(Reader<H>, u64), QueryError> {
         if self.is_halted || self.has_unread() { return Err(QueryError::Invalid); }
         let selector = ask.selector();
         let mut reader = Reader::new(self.readers.seeds, ask, range, RetentionHorizons::new(config, now_ms)?, &self.expired, now_ms)?;
@@ -938,12 +938,22 @@ impl Engine {
     /// moved to a worker, with no access to the engine after the cut. The host must exclude publication of a flush
     /// between the cut and the listing, and prevent deletion of listed blocks until the reader goes away.
     pub fn range_reader<'a>(&mut self, plan: &'a AuthorizedPlan, range: TimeRange, config: CompactConfig, now_ms: u64) -> Result<RangeReader<'a>, QueryError> {
+        self.range_reader_with(plan, range, config, now_ms)
+    }
+
+    /// Like `range_reader`, for a host that shares its directories.
+    pub fn range_reader_with<'a, H: DirectoryHandle + Drop>(&mut self, plan: &'a AuthorizedPlan, range: TimeRange, config: CompactConfig, now_ms: u64) -> Result<RangeReader<'a, H>, QueryError> {
         let (reader, until) = self.read(Ask::Plan(plan), range, config, now_ms)?;
         Ok(RangeReader { reader, ask: Ask::Plan(plan), start_ms: range.start_ms(), until })
     }
 
     /// Detached raw scan. The same cut, listing and pin contract as range_reader.
     pub fn scan_reader<'a>(&mut self, scan: &'a RawScan, range: TimeRange, config: CompactConfig, now_ms: u64) -> Result<RangeReader<'a>, QueryError> {
+        self.scan_reader_with(scan, range, config, now_ms)
+    }
+
+    /// Like `scan_reader`, for a host that shares its directories.
+    pub fn scan_reader_with<'a, H: DirectoryHandle + Drop>(&mut self, scan: &'a RawScan, range: TimeRange, config: CompactConfig, now_ms: u64) -> Result<RangeReader<'a, H>, QueryError> {
         let ask = Ask::Scan(scan);
         let (reader, until) = self.read(ask, range, config, now_ms)?;
         Ok(RangeReader { reader, ask, start_ms: range.start_ms(), until })
@@ -989,6 +999,8 @@ impl Engine {
     pub fn add_block_tail(&mut self, id: StreamId, tail: &[u8], total: u64) -> Result<(), QueryError> { self.readers.add_block_tail(id, tail, total) }
     /// Takes a cached block checked by the host under the wanted name. The reader keeps its own directory.
     pub fn add_cached(&mut self, id: StreamId, cache: &mut BlockCache) -> Result<(), QueryError> { self.readers.add_cached(id, cache) }
+    /// Copies the wanted directory from a handle that the host shares, with no cache locked.
+    pub fn add_directory(&mut self, id: StreamId, directory: &Directory) -> Result<(), QueryError> { self.readers.add_directory(id, directory) }
     /// Chooses what to read once no block is wanted, and holds that until it is read. `false` if more blocks are wanted.
     pub fn plan_reads(&mut self, id: StreamId) -> Result<bool, QueryError> { self.readers.plan(id) }
     /// Decompress these bytes instead of fetching the current page when present.
@@ -1059,21 +1071,35 @@ fn live_kind(kind: BlockKind) -> Option<StreamKind> {
 
 /// A single snapshot, borrowing the same authorized plan or scan for the listing, pages and evaluation.
 #[derive(Drop)]
-pub struct RangeReader<'a> { reader: Reader, ask: Ask<'a>, start_ms: u64, until: u64 }
+pub struct RangeReader<'a, H = Directory> { reader: Reader<H>, ask: Ask<'a>, start_ms: u64, until: u64 }
 
-impl<'a> RangeReader<'a> {
+impl<'a, H> RangeReader<'a, H> {
     /// Lower the limits before reading any page, counting only selected raw series and points.
     pub fn restrict(&mut self, series: usize, points: usize) { self.reader.restrict(series, points); }
     pub fn prefix(&self, at: usize) -> Option<&str> { self.reader.prefix(at) }
-    pub fn offer(&mut self, key: &str) -> Result<(), QueryError> { self.reader.offer(key) }
-    pub fn offered(&mut self) -> Result<(), QueryError> { self.reader.offered(self.ask) }
     /// All potential input blocks, including fallbacks if a coarser tier cannot answer.
     pub fn listed(&self) -> Result<Vec<BlockHash>, QueryError> { self.reader.listed() }
     pub fn wants_block(&self) -> Option<&str> { self.reader.wants_block() }
+}
+
+impl<'a, H: DirectoryHandle> RangeReader<'a, H> {
+    pub fn pending_page(&self) -> Result<Option<&[u8]>, QueryError> { self.reader.pending_page() }
+    pub fn wants_page(&self) -> Option<(&str, PageSpan)> { self.reader.wants_page() }
+    pub fn page_at(&self, ahead: usize) -> Option<PageSpan> { self.reader.page_at(ahead) }
+    pub fn page_range(&self) -> Option<(u64, u64)> { self.reader.page_range() }
+    pub fn wants_whole(&self) -> bool { self.reader.wants_whole() }
+}
+
+impl<'a, H: DirectoryHandle + Drop> RangeReader<'a, H> {
+    pub fn offer(&mut self, key: &str) -> Result<(), QueryError> { self.reader.offer(key) }
+    pub fn offered(&mut self) -> Result<(), QueryError> { self.reader.offered(self.ask) }
     pub fn add_block(&mut self, block: &[u8]) -> Result<(), QueryError> { self.reader.add_block(block) }
 
     /// Copies the wanted directory from a verified cache entry.
     pub fn add_cached(&mut self, cache: &mut BlockCache) -> Result<(), QueryError> { self.reader.add_cached(cache) }
+
+    /// Shares the wanted directory instead of copying it.
+    pub fn add_handle(&mut self, handle: H) -> Result<(), QueryError> { self.reader.add_handle(handle) }
 
     pub fn plan_reads(&mut self) -> Result<bool, QueryError> {
         if !self.reader.plan(self.ask)? { return Ok(false); }
@@ -1082,11 +1108,6 @@ impl<'a> RangeReader<'a> {
     }
 
     pub fn add_block_tail(&mut self, tail: &[u8], total: u64) -> Result<(), QueryError> { self.reader.add_block_tail(tail, total) }
-    pub fn pending_page(&self) -> Result<Option<&[u8]>, QueryError> { self.reader.pending_page() }
-    pub fn wants_page(&self) -> Option<(&str, PageSpan)> { self.reader.wants_page() }
-    pub fn page_at(&self, ahead: usize) -> Option<PageSpan> { self.reader.page_at(ahead) }
-    pub fn page_range(&self) -> Option<(u64, u64)> { self.reader.page_range() }
-    pub fn wants_whole(&self) -> bool { self.reader.wants_whole() }
     pub fn supply(&mut self, raw: &[u8]) -> Result<(), QueryError> { self.reader.supply(self.ask, raw) }
 
     /// For a raw scan, size complete names instead of retaining the first

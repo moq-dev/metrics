@@ -130,23 +130,29 @@ pub fn tail_bytes(key: &str, tail: &[u8], total: u64) -> Result<u64, StoreError>
     Ok(need)
 }
 
-/// An authenticated directory remains useful even after its object bytes have been evicted.
+/// The index of a block, along with the size and name of the object that authenticated it. It remains useful even
+/// after the bytes of that object have been evicted.
 #[derive(Drop)]
-pub(crate) struct Directory {
+pub struct Directory {
     pub(crate) index: Index,
     pub(crate) total: u64,
     pub(crate) hash: BlockHash,
+    /// The whole object was here, and its pages match the index.
     pub(crate) verified: bool,
 }
 
 impl Directory {
-    pub(crate) fn open(key: &str, tail: &[u8], total: u64) -> Result<Directory, StoreError> {
+    /// Authenticates a tail against its key.
+    pub fn open(key: &str, tail: &[u8], total: u64) -> Result<Directory, StoreError> {
         tail_bytes(key, tail, total)?;
         let parts = read_key(key).ok_or(StoreError::Corrupt)?;
         let directory = Directory::decode(tail, total)?;
         if directory.index.time_range() != (parts.start_ms, parts.end_ms) || directory.index.resolution() != parts.resolution { return Err(StoreError::Corrupt); }
         Ok(directory)
     }
+
+    /// Checks a whole block against itself, whatever its host calls it.
+    pub fn of_block(block: &[u8]) -> Result<Directory, StoreError> { Directory::decode(block, block.len() as u64) }
 
     fn decode(tail: &[u8], total: u64) -> Result<Directory, StoreError> {
         let trailer = Trailer::read(tail).map_err(of_block)?;
@@ -159,6 +165,21 @@ impl Directory {
         if verified { index.check_body(tail).map_err(of_block)?; }
         Ok(Directory { index, total, hash: trailer.hash, verified })
     }
+
+    /// Whether these are the whole bytes that this was read from, going by their trailer.
+    fn is_of(&self, block: &[u8]) -> bool {
+        self.verified && self.total == block.len() as u64 && Trailer::read(block).map_or(false, |trailer| trailer.hash == self.hash)
+    }
+}
+
+/// Owns a directory or shares it. A host that has threads shares an `Arc`, so that no reader copies a directory and
+/// none waits under the lock of a cache for another that does.
+pub trait DirectoryHandle {
+    fn directory(&self) -> &Directory;
+}
+
+impl DirectoryHandle for Directory {
+    fn directory(&self) -> &Directory { self }
 }
 
 /// Checks the whole object, including both magic words, before accepting a publication.
@@ -325,9 +346,9 @@ impl MockStore {
 }
 
 #[derive(Drop)]
-struct CacheEntry {
+struct CacheEntry<H> {
     bytes: Vec<u8>,
-    index: Option<Directory>,
+    directory: Option<H>,
     charged: u64,
     older: Option<u32>,
     newer: Option<u32>,
@@ -336,10 +357,10 @@ struct CacheEntry {
 /// The skip list owns stable arena slots. A second, intrusive order connects slots from least to most recent.
 /// An empty slot reserves a name before eviction, so allocation refusal cannot displace a useful block.
 #[derive(Drop)]
-pub struct BlockCache {
+pub struct DirectoryCache<H> {
     budget: u64,
     used: u64,
-    entries: Order<String, Option<CacheEntry>>,
+    entries: Order<String, Option<CacheEntry<H>>>,
     oldest: Option<u32>,
     newest: Option<u32>,
     ghost bounded: { used ≤ budget },
@@ -353,17 +374,15 @@ fn retained(bytes: &[u8]) -> Result<Vec<u8>, StoreError> {
     Ok(copy)
 }
 
-impl BlockCache {
-    pub fn new(budget: u64) -> Result<BlockCache, StoreError> { Self::seeded(budget, 0) }
-
-    pub fn seeded(budget: u64, seed: u64) -> Result<BlockCache, StoreError> {
+impl<H> DirectoryCache<H> {
+    pub fn seeded(budget: u64, seed: u64) -> Result<DirectoryCache<H>, StoreError> {
         if budget == 0 { return Err(StoreError::Invalid); }
-        Ok(BlockCache { budget, used: 0, entries: Order::new(seed), oldest: None, newest: None })
+        Ok(DirectoryCache { budget, used: 0, entries: Order::new(seed), oldest: None, newest: None })
     }
 
     fn place(&self, key: &str) -> Option<u32> { self.entries.find_by(|name| name.as_str().cmp(key)) }
-    fn entry(&self, at: u32) -> Option<&CacheEntry> { self.entries.at(at)?.1.as_ref() }
-    fn entry_mut(&mut self, at: u32) -> Option<&mut CacheEntry>
+    fn entry(&self, at: u32) -> Option<&CacheEntry<H>> { self.entries.at(at)?.1.as_ref() }
+    fn entry_mut(&mut self, at: u32) -> Option<&mut CacheEntry<H>>
         ensures { (self.new.budget ≡ self.old.budget) × (self.new.used ≡ self.old.used) }
     { self.entries.value_mut(at)?.as_mut() }
 
@@ -400,6 +419,35 @@ impl BlockCache {
         if self.newest != Some(at) { self.unlink(at); self.link(at); }
     }
 
+    /// The handle to a cached directory, to share beyond the lock of the host.
+    pub fn handle(&mut self, key: &str) -> Option<&H> {
+        let at = self.place(key)?;
+        self.touch(at);
+        self.entry(at)?.directory.as_ref()
+    }
+
+    pub fn has_directory(&self, key: &str) -> bool {
+        self.place(key).and_then(|at| self.entry(at)).map_or(false, |entry| entry.directory.is_some())
+    }
+
+    pub fn has_block(&self, key: &str) -> bool {
+        self.place(key).and_then(|at| self.entry(at)).map_or(false, |entry| entry.directory.is_some() && !entry.bytes.is_empty())
+    }
+
+    pub fn get(&mut self, key: &str) -> Result<Vec<u8>, StoreError> {
+        let at = self.place(key).ok_or(StoreError::NotFound)?;
+        let entry = self.entry(at).ok_or(StoreError::NotFound)?;
+        if entry.directory.is_some() && entry.bytes.is_empty() { return Err(StoreError::NotFound); }
+        let bytes = copy_bytes(&entry.bytes)?;
+        self.touch(at);
+        Ok(bytes)
+    }
+
+    pub fn used_bytes(&self) -> u64 { self.used }
+    pub fn len(&self) -> usize { self.entries.len() as usize }
+}
+
+impl<H: Drop> DirectoryCache<H> {
     fn evict(&mut self, room: u64) -> Result<(), StoreError>
         ensures { self.new.budget ≡ self.old.budget }
     {
@@ -413,7 +461,7 @@ impl BlockCache {
         Ok(())
     }
 
-    fn admit(&mut self, key: &str, bytes: &[u8], decoded: u64, index: Option<Directory>) -> Result<bool, StoreError>
+    fn admit(&mut self, key: &str, bytes: &[u8], decoded: u64, directory: Option<H>) -> Result<bool, StoreError>
         ensures { (self.new.budget ≡ self.old.budget) × (self.new.used ≤ self.old.budget) }
     {
         let payload = (bytes.len() as u64).checked_add(decoded).ok_or(StoreError::Limit)?;
@@ -445,7 +493,7 @@ impl BlockCache {
         self.evict(self.budget.saturating_sub(charged))?;
         let used = self.used.checked_add(charged).ok_or(StoreError::Limit)?;
         if used > self.budget { return Err(StoreError::Invalid); }
-        *self.entries.value_mut(at).ok_or(StoreError::Invalid)? = Some(CacheEntry { bytes, index, charged, older: None, newer: None });
+        *self.entries.value_mut(at).ok_or(StoreError::Invalid)? = Some(CacheEntry { bytes, directory, charged, older: None, newer: None });
         self.link(at);
         self.used = used;
         Ok(true)
@@ -454,38 +502,31 @@ impl BlockCache {
     pub fn insert(&mut self, key: &str, bytes: &[u8], decoded_index_bytes: u64) -> Result<bool, StoreError> {
         self.admit(key, bytes, decoded_index_bytes, None)
     }
+}
 
-    /// Decode and verify a whole block once before any eviction. Cache keys can also be local aliases.
-    pub fn insert_block(&mut self, key: &str, block: &[u8]) -> Result<bool, StoreError> {
-        let directory = Directory::decode(block, block.len() as u64)?;
-        self.admit(key, block, directory.index.decoded_heap_bytes(), Some(directory))
+impl<H: DirectoryHandle + Drop> DirectoryCache<H> {
+    /// Keeps a whole block with the directory that was read from it. Cache keys can also be local aliases.
+    pub fn insert_block(&mut self, key: &str, block: &[u8], handle: H) -> Result<bool, StoreError> {
+        let directory = handle.directory();
+        if !directory.is_of(block) { return Err(StoreError::Invalid); }
+        let decoded = directory.index.decoded_heap_bytes();
+        self.admit(key, block, decoded, Some(handle))
     }
 
     /// Charge just the decoded directory for a suffix. A complete probe can keep the pages too.
-    pub fn insert_tail(&mut self, key: &str, tail: &[u8], total: u64) -> Result<bool, StoreError> {
-        let directory = Directory::open(key, tail, total)?;
+    pub fn insert_tail(&mut self, key: &str, tail: &[u8], handle: H) -> Result<bool, StoreError> {
+        let directory = handle.directory();
+        if read_key(key).map(|parts| parts.hash) != Some(directory.hash) { return Err(StoreError::Invalid); }
         let decoded = directory.index.decoded_heap_bytes();
-        let bytes = if directory.verified && total.saturating_add(decoded).saturating_add(key.len() as u64) <= self.budget { tail } else { &[] };
-        self.admit(key, bytes, decoded, Some(directory))
+        let bytes = if directory.is_of(tail) && directory.total.saturating_add(decoded).saturating_add(key.len() as u64) <= self.budget { tail } else { &[] };
+        self.admit(key, bytes, decoded, Some(handle))
     }
+}
 
-    pub(crate) fn directory(&mut self, key: &str) -> Option<&Directory> {
-        let at = self.place(key)?;
-        self.touch(at);
-        self.entry(at)?.index.as_ref()
-    }
+impl<H: DirectoryHandle> DirectoryCache<H> {
+    pub fn codec(&mut self, key: &str) -> Option<Codec> { Some(self.handle(key)?.directory().index.codec()) }
 
-    pub fn has_directory(&self, key: &str) -> bool {
-        self.place(key).and_then(|at| self.entry(at)).map_or(false, |entry| entry.index.is_some())
-    }
-
-    pub fn has_block(&self, key: &str) -> bool {
-        self.place(key).and_then(|at| self.entry(at)).map_or(false, |entry| entry.index.is_some() && !entry.bytes.is_empty())
-    }
-
-    pub fn codec(&mut self, key: &str) -> Option<Codec> { Some(self.directory(key)?.index.codec()) }
-
-    pub fn page(&mut self, key: &str, at: usize) -> Option<Page> { self.directory(key)?.index.page(at) }
+    pub fn page(&mut self, key: &str, at: usize) -> Option<Page> { self.handle(key)?.directory().index.page(at) }
 
     /// A whole entry is immutable and every page was checked on admission.
     pub fn stored(&mut self, key: &str, at: usize) -> Result<&[u8], StoreError> {
@@ -493,20 +534,31 @@ impl BlockCache {
         self.touch(slot);
         let entry = self.entry(slot).ok_or(StoreError::NotFound)?;
         if entry.bytes.is_empty() { return Err(StoreError::NotFound); }
-        let (start, len) = entry.index.as_ref().ok_or(StoreError::NotFound)?.index.extent(at).map_err(of_block)?;
+        let (start, len) = entry.directory.as_ref().ok_or(StoreError::NotFound)?.directory().index.extent(at).map_err(of_block)?;
         let start = usize::try_from(start).map_err(|_| StoreError::Corrupt)?;
         entry.bytes.get(start..start.saturating_add(len as usize)).ok_or(StoreError::Corrupt)
     }
+}
 
-    pub fn get(&mut self, key: &str) -> Result<Vec<u8>, StoreError> {
-        let at = self.place(key).ok_or(StoreError::NotFound)?;
-        let entry = self.entry(at).ok_or(StoreError::NotFound)?;
-        if entry.index.is_some() && entry.bytes.is_empty() { return Err(StoreError::NotFound); }
-        let bytes = copy_bytes(&entry.bytes)?;
-        self.touch(at);
-        Ok(bytes)
-    }
+/// A cache that owns its directories, for hosts with a single thread.
+#[derive(Drop)]
+pub struct BlockCache { inner: DirectoryCache<Directory> }
 
-    pub fn used_bytes(&self) -> u64 { self.used }
-    pub fn len(&self) -> usize { self.entries.len() as usize }
+impl BlockCache {
+    pub fn new(budget: u64) -> Result<BlockCache, StoreError> { Self::seeded(budget, 0) }
+    pub fn seeded(budget: u64, seed: u64) -> Result<BlockCache, StoreError> { Ok(BlockCache { inner: DirectoryCache::seeded(budget, seed)? }) }
+    pub fn insert(&mut self, key: &str, bytes: &[u8], decoded_index_bytes: u64) -> Result<bool, StoreError> { self.inner.insert(key, bytes, decoded_index_bytes) }
+
+    /// Decode and verify a whole block once before any eviction. Cache keys can also be local aliases.
+    pub fn insert_block(&mut self, key: &str, block: &[u8]) -> Result<bool, StoreError> { self.inner.insert_block(key, block, Directory::of_block(block)?) }
+    pub fn insert_tail(&mut self, key: &str, tail: &[u8], total: u64) -> Result<bool, StoreError> { self.inner.insert_tail(key, tail, Directory::open(key, tail, total)?) }
+    pub(crate) fn directory(&mut self, key: &str) -> Option<&Directory> { self.inner.handle(key) }
+    pub fn has_directory(&self, key: &str) -> bool { self.inner.has_directory(key) }
+    pub fn has_block(&self, key: &str) -> bool { self.inner.has_block(key) }
+    pub fn codec(&mut self, key: &str) -> Option<Codec> { self.inner.codec(key) }
+    pub fn page(&mut self, key: &str, at: usize) -> Option<Page> { self.inner.page(key, at) }
+    pub fn stored(&mut self, key: &str, at: usize) -> Result<&[u8], StoreError> { self.inner.stored(key, at) }
+    pub fn get(&mut self, key: &str) -> Result<Vec<u8>, StoreError> { self.inner.get(key) }
+    pub fn used_bytes(&self) -> u64 { self.inner.used_bytes() }
+    pub fn len(&self) -> usize { self.inner.len() }
 }

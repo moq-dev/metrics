@@ -10,13 +10,13 @@ use metrics_core::{DataQuality, TimeRange};
 use metrics_query::QueryError;
 use crate::ask::{Ask, Judge, Verdict, Wants, of_block, of_compact, of_store};
 use crate::codec::{copy_bytes, copy_text};
-use crate::cold::{BlockCache, Directory, PageSpan, ROOT_PARTITION, SYSTEM_PARTITION, partition, read_key};
+use crate::cold::{BlockCache, Directory, DirectoryHandle, PageSpan, ROOT_PARTITION, SYSTEM_PARTITION, partition, read_key};
 use crate::flush::RingPart;
 use crate::gather::{Gather, Gathering, MAX_ANSWER_BYTES, Name};
 use crate::source::tenant_of;
 use crate::table::Table;
 use crate::expiry::{Expired, Intact};
-use crate::tiers::{Block, BlockData, RetentionHorizons, choose, is_lacking, overlaps};
+use crate::tiers::{Block, BlockData, BlockIndex, RetentionHorizons, choose, is_lacking, overlaps};
 
 /// Names of one listing. A tenant has far fewer blocks, as compaction merges them.
 const MAX_LISTED: usize = 1 << 20;
@@ -39,7 +39,7 @@ struct Partition {
 pub(crate) struct Work { block: usize, page: usize, is_known: bool }
 
 #[derive(Drop)]
-pub(crate) struct Reader {
+pub(crate) struct Reader<H = Directory> {
     range: TimeRange,
     horizons: RetentionHorizons,
     exclude_system: bool,
@@ -51,7 +51,7 @@ pub(crate) struct Reader {
     next_listed: usize,
     /// The tiers that may answer, from the finest to the coarsest. The last one is tried first.
     tiers: Vec<Resolution>,
-    blocks: Vec<Block>,
+    blocks: Vec<Block<H>>,
     /// An unpublished flush belongs to the cut even after the writer commits it.
     pending: Table<(usize, Vec<u8>)>,
     resident_bytes: u64,
@@ -81,8 +81,127 @@ impl Hull {
     fn meets(&self, listed: &Listed) -> bool { listed.start_ms < self.end_ms && self.start_ms < listed.end_ms }
 }
 
-impl Reader {
-    pub(crate) fn new(seeds: metrics_core::SeededState, ask: Ask<'_>, range: TimeRange, horizons: RetentionHorizons, records: &Table<Expired>, now: u64) -> Result<Reader, QueryError> {
+impl<H> Reader<H> {
+    pub(crate) fn restrict(&mut self, series: usize, points: usize) { self.gather.restrict(series, points); }
+
+    /// Below which names the blocks are that have to be offered. The empty one is of all.
+    pub(crate) fn prefix(&self, at: usize) -> Option<&str> { Some(self.prefixes.get(at)?.as_str()) }
+
+    /// The name of the next block to add.
+    pub(crate) fn wants_block(&self) -> Option<&str> { Some(self.listed.get(self.next_listed)?.key.as_str()) }
+
+    /// The keys from the snapshot listing that the host must protect during planning.
+    pub(crate) fn listed(&self) -> Result<Vec<BlockHash>, QueryError> {
+        let mut out = Vec::new();
+        for block in &self.listed { out.try_push(block.hash).map_err(|_| QueryError::Allocation)?; }
+        Ok(out)
+    }
+
+    /// The stored blocks that pages are still wanted of, each once.
+    pub(crate) fn holds(&self) -> Result<Vec<BlockHash>, QueryError> {
+        let mut out: Vec<BlockHash> = Vec::new();
+        let mut last = None;
+        for work in &self.work {
+            if last == Some((work.block, work.is_known)) { continue; }
+            last = Some((work.block, work.is_known));
+            let Some(stored) = self.blocks.get(work.block).and_then(|block| block.stored()) else { continue; };
+            out.try_push(stored.1).map_err(|_| QueryError::Allocation)?;
+        }
+        Ok(out)
+    }
+}
+
+impl<H: DirectoryHandle> Reader<H> {
+    /// Stored bytes for the current request, if publication was pending at the cut.
+    pub(crate) fn pending_page(&self) -> Result<Option<&[u8]>, QueryError> {
+        let Some(work) = self.work.get(self.next) else { return Ok(None); };
+        let block = self.blocks.get(work.block).ok_or(QueryError::Invalid)?;
+        let Some((_, hash)) = block.stored() else { return Ok(None); };
+        let Some((_, bytes)) = self.pending.get(hash) else { return Ok(None); };
+        // Directory::open verified the complete immutable block at the cut.
+        let page = self.page_at(0).ok_or(QueryError::Invalid)?;
+        let start = usize::try_from(page.offset).map_err(|_| QueryError::Invalid)?;
+        let end = start.checked_add(page.stored_len as usize).ok_or(QueryError::Invalid)?;
+        Ok(Some(bytes.get(start..end).ok_or(QueryError::Invalid)?))
+    }
+
+    fn is_in_range(&self, block: usize) -> bool { self.blocks.get(block).map_or(false, |block| block.overlaps(&self.range)) }
+
+    /// Legacy epochs are ranked separately in each tenant. The ring cut
+    /// participates in exactly the same ordinal order as a published cut.
+    fn written(&self, taken: &[usize], out: &mut Vec<usize>) -> Result<(), QueryError> {
+        if taken.len() == 1 {
+            let at = taken.first().ok_or(QueryError::Invalid)?;
+            if self.is_in_range(*at) { out.try_push(*at).map_err(|_| QueryError::Allocation)?; }
+            return Ok(());
+        }
+        let mut blocks = Vec::new();
+        let mut places = Vec::new();
+        let mut has_ring = false;
+        for at in taken {
+            let block = self.blocks.get(*at).ok_or(QueryError::Invalid)?;
+            if !block.overlaps(&self.range) { continue; }
+            if block.stored().is_none() {
+                if has_ring { return Err(QueryError::Invalid); }
+                has_ring = true;
+            }
+            let (_, end_ms) = block.time_range();
+            places.try_push(*at).map_err(|_| QueryError::Allocation)?;
+            blocks.try_push((&block.provenance, end_ms, block.written(), block.stored().map(|it| it.1))).map_err(|_| QueryError::Allocation)?;
+        }
+        for place in ordered_blocks(&blocks).map_err(of_compact)? { out.try_push(*places.get(place).ok_or(QueryError::Invalid)?).map_err(|_| QueryError::Allocation)?; }
+        Ok(())
+    }
+
+    pub(crate) fn wants_page(&self) -> Option<(&str, PageSpan)> {
+        let work = self.work.get(self.next)?;
+        let stored = self.blocks.get(work.block)?.stored()?;
+        Some((self.listed.get(stored.0)?.key.as_str(), self.page_at(0)?))
+    }
+
+    /// Look ahead in the current object's ordered requests without advancing the reader.
+    pub(crate) fn page_at(&self, ahead: usize) -> Option<PageSpan> {
+        let work = self.work.get(self.next.checked_add(ahead)?)?;
+        if self.work.get(self.next)?.block != work.block { return None; }
+        let block = self.blocks.get(work.block)?;
+        PageSpan::of(block.index()?, work.page, self.listed.get(block.stored()?.0)?.total)
+    }
+
+    /// At most double the requested payload to collapse a dense selection to one read.
+    /// A very large object still goes through bounded page ranges.
+    pub(crate) fn wants_whole(&self) -> bool {
+        // Make the density decision once. After a miss selected a sparse range, the
+        // remaining pages of that block cannot become denser as the cursor advances.
+        let Some(work) = self.work.get(self.next) else { return false; };
+        if self.next > 0 && self.work.get(self.next.saturating_sub(1)).map_or(false, |prev| prev.block == work.block) { return false; }
+        let Some(first) = self.page_at(0) else { return false; };
+        if first.total > metrics_block::model::MAX_PAGE_BYTES as u64 { return false; }
+        let mut wanted = 0u64;
+        let mut count = 0usize;
+        for ahead in 0..self.work.len() {
+            let Some(page) = self.page_at(ahead) else { break; };
+            wanted = wanted.saturating_add(page.stored_len as u64);
+            count = count.saturating_add(1);
+        }
+        wanted.saturating_mul(2) >= first.total || self.blocks.get(work.block).and_then(|block| block.index()).map_or(false, |index| count == index.page_count())
+    }
+
+    /// A maximal contiguous prefix under the single-page byte bound.
+    pub(crate) fn page_range(&self) -> Option<(u64, u64)> {
+        let first = self.page_at(0)?;
+        let mut len = first.stored_len as u64;
+        for ahead in 1..self.work.len() {
+            let Some(page) = self.page_at(ahead) else { break; };
+            let next = len.checked_add(page.stored_len as u64)?;
+            if first.offset.checked_add(len)? != page.offset || next > metrics_block::model::MAX_PAGE_BYTES as u64 { break; }
+            len = next;
+        }
+        Some((first.offset, len))
+    }
+}
+
+impl<H: DirectoryHandle + Drop> Reader<H> {
+    pub(crate) fn new(seeds: metrics_core::SeededState, ask: Ask<'_>, range: TimeRange, horizons: RetentionHorizons, records: &Table<Expired>, now: u64) -> Result<Reader<H>, QueryError> {
         let selector = ask.selector();
         let mut prefixes = Vec::new();
         let first = match selector { Some(selector) => partition(Some(tenant_of(selector.prefix()))).map_err(of_store)?, None => String::new() };
@@ -110,11 +229,6 @@ impl Reader {
         }
         Ok(reader)
     }
-
-    pub(crate) fn restrict(&mut self, series: usize, points: usize) { self.gather.restrict(series, points); }
-
-    /// Below which names the blocks are that have to be offered. The empty one is of all.
-    pub(crate) fn prefix(&self, at: usize) -> Option<&str> { Some(self.prefixes.get(at)?.as_str()) }
 
     fn partition(&mut self, name: &str) -> Result<usize, QueryError> {
         let id = BlockHash::of(name.as_bytes()).map_err(of_block)?;
@@ -159,20 +273,7 @@ impl Reader {
         let directory = Directory::open(key, bytes, bytes.len() as u64).map_err(of_store)?;
         self.pending.insert(parts.hash, (at, copy_bytes(bytes).map_err(of_store)?)).map_err(of_store)?;
         self.next_listed = at;
-        self.add_index(directory.index, directory.total)
-    }
-
-    /// Stored bytes for the current request, if publication was pending at the cut.
-    pub(crate) fn pending_page(&self) -> Result<Option<&[u8]>, QueryError> {
-        let Some(work) = self.work.get(self.next) else { return Ok(None); };
-        let block = self.blocks.get(work.block).ok_or(QueryError::Invalid)?;
-        let Some((_, hash)) = block.stored() else { return Ok(None); };
-        let Some((_, bytes)) = self.pending.get(hash) else { return Ok(None); };
-        // Directory::open verified the complete immutable block at the cut.
-        let page = self.page_at(0).ok_or(QueryError::Invalid)?;
-        let start = usize::try_from(page.offset).map_err(|_| QueryError::Invalid)?;
-        let end = start.checked_add(page.stored_len as usize).ok_or(QueryError::Invalid)?;
-        Ok(Some(bytes.get(start..end).ok_or(QueryError::Invalid)?))
+        self.add_index(BlockIndex::Owned(directory.index), directory.total)
     }
 
     /// Adds what the ring has of a partition and no block has yet.
@@ -182,7 +283,7 @@ impl Reader {
         self.add(partition, Block::ring_block(part)?)
     }
 
-    fn add(&mut self, partition: usize, block: Block) -> Result<(), QueryError> {
+    fn add(&mut self, partition: usize, block: Block<H>) -> Result<(), QueryError> {
         self.resident_bytes = self.resident_bytes.saturating_add(block.resident_bytes());
         if self.resident_bytes > MAX_ANSWER_BYTES { return Err(QueryError::Limit); }
         let at = self.blocks.len();
@@ -235,9 +336,6 @@ impl Reader {
         self.next_listed = self.listed.len();
     }
 
-    /// The name of the next block to add.
-    pub(crate) fn wants_block(&self) -> Option<&str> { Some(self.listed.get(self.next_listed)?.key.as_str()) }
-
     pub(crate) fn add_block(&mut self, bytes: &[u8]) -> Result<(), QueryError> {
         self.add_block_tail(bytes, bytes.len() as u64)
     }
@@ -245,19 +343,35 @@ impl Reader {
     pub(crate) fn add_block_tail(&mut self, bytes: &[u8], total: u64) -> Result<(), QueryError> {
         let key = self.wants_block().ok_or(QueryError::Invalid)?;
         let directory = Directory::open(key, bytes, total).map_err(of_store)?;
-        self.add_index(directory.index, total)
+        self.add_index(BlockIndex::Owned(directory.index), total)
     }
 
     pub(crate) fn add_cached(&mut self, cache: &mut BlockCache) -> Result<(), QueryError> {
-        let listed = self.listed.get(self.next_listed).ok_or(QueryError::Invalid)?;
-        let directory = cache.directory(listed.key.as_str()).ok_or(QueryError::Invalid)?;
-        if listed.hash != directory.hash { return Err(QueryError::Invalid); }
-        self.add_index(directory.index.copy().map_err(of_block)?, directory.total)
+        let key = self.wants_block().ok_or(QueryError::Invalid)?;
+        self.add_directory(cache.directory(key).ok_or(QueryError::Invalid)?)
     }
 
-    fn add_index(&mut self, index: Index, total: u64) -> Result<(), QueryError> {
+    /// Copies a directory that the host has.
+    pub(crate) fn add_directory(&mut self, directory: &Directory) -> Result<(), QueryError> {
+        self.expect(directory)?;
+        self.add_index(BlockIndex::Owned(directory.index.copy().map_err(of_block)?), directory.total)
+    }
+
+    pub(crate) fn add_handle(&mut self, handle: H) -> Result<(), QueryError> {
+        let directory = handle.directory();
+        self.expect(directory)?;
+        let total = directory.total;
+        self.add_index(BlockIndex::Shared(handle), total)
+    }
+
+    /// Refuses a directory of any block but the wanted one.
+    fn expect(&self, directory: &Directory) -> Result<(), QueryError> {
+        if self.listed.get(self.next_listed).map(|listed| listed.hash) == Some(directory.hash) { Ok(()) } else { Err(QueryError::Invalid) }
+    }
+
+    fn add_index(&mut self, index: BlockIndex<H>, total: u64) -> Result<(), QueryError> {
         let Some(listed) = self.listed.get(self.next_listed) else { return Err(QueryError::Invalid); };
-        if index.resolution() != listed.resolution || index.time_range() != (listed.start_ms, listed.end_ms) { return Err(QueryError::Invalid); }
+        if index.as_index().resolution() != listed.resolution || index.as_index().time_range() != (listed.start_ms, listed.end_ms) { return Err(QueryError::Invalid); }
         let (partition, hash) = (listed.partition, listed.hash);
         self.add(partition, Block::stored_block(self.next_listed, hash, index)?)?;
         self.listed.get_mut(self.next_listed).ok_or(QueryError::Invalid)?.total = total;
@@ -313,39 +427,12 @@ impl Reader {
         Ok(())
     }
 
-    fn is_in_range(&self, block: usize) -> bool { self.blocks.get(block).map_or(false, |block| block.overlaps(&self.range)) }
-
-    /// Legacy epochs are ranked separately in each tenant. The ring cut
-    /// participates in exactly the same ordinal order as a published cut.
-    fn written(&self, taken: &[usize], out: &mut Vec<usize>) -> Result<(), QueryError> {
-        if taken.len() == 1 {
-            let at = taken.first().ok_or(QueryError::Invalid)?;
-            if self.is_in_range(*at) { out.try_push(*at).map_err(|_| QueryError::Allocation)?; }
-            return Ok(());
-        }
-        let mut blocks = Vec::new();
-        let mut places = Vec::new();
-        let mut has_ring = false;
-        for at in taken {
-            let block = self.blocks.get(*at).ok_or(QueryError::Invalid)?;
-            if !block.overlaps(&self.range) { continue; }
-            if block.stored().is_none() {
-                if has_ring { return Err(QueryError::Invalid); }
-                has_ring = true;
-            }
-            let (_, end_ms) = block.time_range();
-            places.try_push(*at).map_err(|_| QueryError::Allocation)?;
-            blocks.try_push((&block.provenance, end_ms, block.written(), block.stored().map(|it| it.1))).map_err(|_| QueryError::Allocation)?;
-        }
-        for place in ordered_blocks(&blocks).map_err(of_compact)? { out.try_push(*places.get(place).ok_or(QueryError::Invalid)?).map_err(|_| QueryError::Allocation)?; }
-        Ok(())
-    }
-
     fn add_event_pages(&mut self, ask: Ask<'_>, at: usize, is_known: bool) -> Result<(), QueryError> {
         if ask.wants() == Wants::Points { return Ok(()); }
         let Some(block) = self.blocks.get(at) else { return Err(QueryError::Invalid); };
         match &block.data {
             BlockData::Stored { index, .. } => {
+                let index = index.as_index();
                 let pages = index.select_events(ask.copy_selector()?, self.range).map_err(of_block)?;
                 for page in 0..index.event_page_count() {
                     if pages.has(page) { self.work.try_push(Work { block: at, page, is_known }).map_err(|_| QueryError::Allocation)?; }
@@ -364,7 +451,7 @@ impl Reader {
     fn judge(&mut self, ask: Ask<'_>, at: usize) -> Result<(), QueryError> {
         let Some(block) = self.blocks.get(at) else { return Err(QueryError::Invalid); };
         let index = match &block.data {
-            BlockData::Stored { index, .. } => index,
+            BlockData::Stored { index, .. } => index.as_index(),
             BlockData::Ring(ring) => {
                 for (scope, quality) in &ring.marks {
                     let text = scope.as_ref().map_or("", |s| s.as_str());
@@ -436,72 +523,6 @@ impl Reader {
         Ok(())
     }
 
-    /// The keys from the snapshot listing that the host must protect during planning.
-    pub(crate) fn listed(&self) -> Result<Vec<BlockHash>, QueryError> {
-        let mut out = Vec::new();
-        for block in &self.listed { out.try_push(block.hash).map_err(|_| QueryError::Allocation)?; }
-        Ok(out)
-    }
-
-    /// The stored blocks that pages are still wanted of, each once.
-    pub(crate) fn holds(&self) -> Result<Vec<BlockHash>, QueryError> {
-        let mut out: Vec<BlockHash> = Vec::new();
-        let mut last = None;
-        for work in &self.work {
-            if last == Some((work.block, work.is_known)) { continue; }
-            last = Some((work.block, work.is_known));
-            let Some(stored) = self.blocks.get(work.block).and_then(|block| block.stored()) else { continue; };
-            out.try_push(stored.1).map_err(|_| QueryError::Allocation)?;
-        }
-        Ok(out)
-    }
-
-    pub(crate) fn wants_page(&self) -> Option<(&str, PageSpan)> {
-        let work = self.work.get(self.next)?;
-        let stored = self.blocks.get(work.block)?.stored()?;
-        Some((self.listed.get(stored.0)?.key.as_str(), self.page_at(0)?))
-    }
-
-    /// Look ahead in the current object's ordered requests without advancing the reader.
-    pub(crate) fn page_at(&self, ahead: usize) -> Option<PageSpan> {
-        let work = self.work.get(self.next.checked_add(ahead)?)?;
-        if self.work.get(self.next)?.block != work.block { return None; }
-        let block = self.blocks.get(work.block)?;
-        PageSpan::of(block.index()?, work.page, self.listed.get(block.stored()?.0)?.total)
-    }
-
-    /// At most double the requested payload to collapse a dense selection to one read.
-    /// A very large object still goes through bounded page ranges.
-    pub(crate) fn wants_whole(&self) -> bool {
-        // Make the density decision once. After a miss selected a sparse range, the
-        // remaining pages of that block cannot become denser as the cursor advances.
-        let Some(work) = self.work.get(self.next) else { return false; };
-        if self.next > 0 && self.work.get(self.next.saturating_sub(1)).map_or(false, |prev| prev.block == work.block) { return false; }
-        let Some(first) = self.page_at(0) else { return false; };
-        if first.total > metrics_block::model::MAX_PAGE_BYTES as u64 { return false; }
-        let mut wanted = 0u64;
-        let mut count = 0usize;
-        for ahead in 0..self.work.len() {
-            let Some(page) = self.page_at(ahead) else { break; };
-            wanted = wanted.saturating_add(page.stored_len as u64);
-            count = count.saturating_add(1);
-        }
-        wanted.saturating_mul(2) >= first.total || self.blocks.get(work.block).and_then(|block| block.index()).map_or(false, |index| count == index.page_count())
-    }
-
-    /// A maximal contiguous prefix under the single-page byte bound.
-    pub(crate) fn page_range(&self) -> Option<(u64, u64)> {
-        let first = self.page_at(0)?;
-        let mut len = first.stored_len as u64;
-        for ahead in 1..self.work.len() {
-            let Some(page) = self.page_at(ahead) else { break; };
-            let next = len.checked_add(page.stored_len as u64)?;
-            if first.offset.checked_add(len)? != page.offset || next > metrics_block::model::MAX_PAGE_BYTES as u64 { break; }
-            len = next;
-        }
-        Some((first.offset, len))
-    }
-
     /// Takes that page decompressed.
     pub(crate) fn supply(&mut self, ask: Ask<'_>, raw: &[u8]) -> Result<(), QueryError> {
         if self.wants_page().is_none() { return Err(QueryError::Invalid); }
@@ -525,7 +546,7 @@ impl Reader {
         let work = *work.get(*next).ok_or(QueryError::Invalid)?;
         let block = blocks.get(work.block).ok_or(QueryError::Invalid)?;
         let index = match &block.data {
-            BlockData::Stored { index, .. } => index,
+            BlockData::Stored { index, .. } => index.as_index(),
             BlockData::Ring(ring) => {
                 if work.page == 0 {
                     return gather.take_ring_events(ask, &ring.events, range, work.is_known);

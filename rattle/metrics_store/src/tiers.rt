@@ -9,6 +9,7 @@ use metrics_compact::set::BlockSet;
 use metrics_core::TimeRange;
 use metrics_query::QueryError;
 use crate::ask::{of_compact, of_store};
+use crate::cold::{Directory, DirectoryHandle};
 use crate::compact::CompactConfig;
 use crate::flush::RingPart;
 use crate::order::sort;
@@ -36,69 +37,72 @@ impl RetentionHorizons {
 pub(crate) fn overlaps(start_ms: u64, end_ms: u64, range: &TimeRange) -> bool { end_ms > range.start_ms() && range.end_ms().map_or(true, |limit| start_ms < limit) }
 
 #[derive(Drop)]
-pub(crate) enum BlockData {
-    Stored { listed: usize, hash: BlockHash, index: Index },
+pub(crate) enum BlockIndex<H> {
+    Owned(Index),
+    Shared(H),
+}
+
+impl<H: DirectoryHandle> BlockIndex<H> {
+    pub(crate) fn as_index(&self) -> &Index {
+        match self {
+            BlockIndex::Owned(index) => index,
+            BlockIndex::Shared(handle) => &handle.directory().index,
+        }
+    }
+}
+
+#[derive(Drop)]
+pub(crate) enum BlockData<H = Directory> {
+    Stored { listed: usize, hash: BlockHash, index: BlockIndex<H> },
     Ring(RingPart),
 }
 
 /// A stored block whose footer is here, or a direct snapshot of what is only in the ring.
 #[derive(Drop)]
-pub(crate) struct Block {
-    pub(crate) data: BlockData,
+pub(crate) struct Block<H = Directory> {
+    pub(crate) data: BlockData<H>,
     pub(crate) provenance: Provenance,
 }
 
-impl Block {
-    pub(crate) fn stored_block(listed: usize, hash: BlockHash, index: Index) -> Result<Block, QueryError> {
-        let provenance = Provenance::of(index.meta()).map_err(of_compact)?;
-        Ok(Block { data: BlockData::Stored { listed, hash, index }, provenance })
-    }
-
-    pub(crate) fn ring_block(part: RingPart) -> Result<Block, QueryError> {
-        let mut cursor_spans = Vec::new();
-        cursor_spans.try_push(part.span).map_err(|_| QueryError::Allocation)?;
-        let range = part.times.range().map_err(of_store)?;
-        let meta = Meta { resolution: Resolution::Raw, written: None, codec: Codec::Raw, range, cursor_spans, import_batch_hashes: Vec::new(), replaces: Vec::new() };
-        let provenance = Provenance::of(&meta).map_err(of_compact)?;
-        Ok(Block { data: BlockData::Ring(part), provenance })
-    }
-
+impl<H> Block<H> {
     pub(crate) fn stored(&self) -> Option<(usize, BlockHash)> {
         match &self.data { BlockData::Stored { listed, hash, .. } => Some((*listed, *hash)), BlockData::Ring(_) => None }
     }
+}
 
+impl<H: DirectoryHandle> Block<H> {
     pub(crate) fn index(&self) -> Option<&Index> {
-        match &self.data { BlockData::Stored { index, .. } => Some(index), BlockData::Ring(_) => None }
+        match &self.data { BlockData::Stored { index, .. } => Some(index.as_index()), BlockData::Ring(_) => None }
     }
 
     pub(crate) fn resolution(&self) -> Resolution {
-        match &self.data { BlockData::Stored { index, .. } => index.resolution(), BlockData::Ring(_) => Resolution::Raw }
+        match &self.data { BlockData::Stored { index, .. } => index.as_index().resolution(), BlockData::Ring(_) => Resolution::Raw }
     }
 
     pub(crate) fn time_range(&self) -> (u64, u64) {
         match &self.data {
-            BlockData::Stored { index, .. } => index.time_range(),
+            BlockData::Stored { index, .. } => index.as_index().time_range(),
             BlockData::Ring(ring) => (ring.times.first_ms, ring.times.last_ms.saturating_add(1)),
         }
     }
 
     pub(crate) fn written(&self) -> u64 {
         match &self.data {
-            BlockData::Stored { index, .. } => index.meta().written.map_or(0, |span| span.last),
+            BlockData::Stored { index, .. } => index.as_index().meta().written.map_or(0, |span| span.last),
             BlockData::Ring(ring) => ring.written,
         }
     }
 
     pub(crate) fn resident_bytes(&self) -> u64 {
         match &self.data {
-            BlockData::Stored { index, .. } => index.decoded_heap_bytes(),
+            BlockData::Stored { index, .. } => index.as_index().decoded_heap_bytes(),
             BlockData::Ring(ring) => ring.bytes,
         }
     }
 
     pub(crate) fn replaces(&self) -> &[BlockHash] {
         match &self.data {
-            BlockData::Stored { index, .. } => &index.meta().replaces,
+            BlockData::Stored { index, .. } => &index.as_index().meta().replaces,
             BlockData::Ring(_) => &[],
         }
     }
@@ -109,10 +113,26 @@ impl Block {
     }
 }
 
-fn block(blocks: &[Block], at: usize) -> Result<&Block, QueryError> { blocks.get(at).ok_or(QueryError::Invalid) }
+impl<H: DirectoryHandle + Drop> Block<H> {
+    pub(crate) fn stored_block(listed: usize, hash: BlockHash, index: BlockIndex<H>) -> Result<Block<H>, QueryError> {
+        let provenance = Provenance::of(index.as_index().meta()).map_err(of_compact)?;
+        Ok(Block { data: BlockData::Stored { listed, hash, index }, provenance })
+    }
+
+    pub(crate) fn ring_block(part: RingPart) -> Result<Block<H>, QueryError> {
+        let mut cursor_spans = Vec::new();
+        cursor_spans.try_push(part.span).map_err(|_| QueryError::Allocation)?;
+        let range = part.times.range().map_err(of_store)?;
+        let meta = Meta { resolution: Resolution::Raw, written: None, codec: Codec::Raw, range, cursor_spans, import_batch_hashes: Vec::new(), replaces: Vec::new() };
+        let provenance = Provenance::of(&meta).map_err(of_compact)?;
+        Ok(Block { data: BlockData::Ring(part), provenance })
+    }
+}
+
+fn block<H>(blocks: &[Block<H>], at: usize) -> Result<&Block<H>, QueryError> { blocks.get(at).ok_or(QueryError::Invalid) }
 
 /// The blocks of a partition that no other one here replaced.
-fn visible(blocks: &[Block], members: &[usize]) -> Result<Vec<usize>, QueryError> {
+fn visible<H: DirectoryHandle>(blocks: &[Block<H>], members: &[usize]) -> Result<Vec<usize>, QueryError> {
     let mut replaced = BlockSet::new();
     for at in members { replaced.insert_all(block(blocks, *at)?.replaces()).map_err(of_compact)?; }
     let mut out = Vec::new();
@@ -137,7 +157,7 @@ pub(crate) struct Choice {
 /// Takes the blocks of one partition from a tier down to raw, and in each those that have the most sources first.
 ///
 /// With `is_told_apart`, whatever comes twice is told apart later, so nothing has to be left out.
-pub(crate) fn choose(blocks: &[Block], members: &[usize], wanted: Resolution, is_told_apart: bool) -> Result<Choice, QueryError> {
+pub(crate) fn choose<H: DirectoryHandle>(blocks: &[Block<H>], members: &[usize], wanted: Resolution, is_told_apart: bool) -> Result<Choice, QueryError> {
     let members = visible(blocks, members)?;
     let mut choice = Choice { taken: Vec::new(), rolled: Vec::new(), left: Vec::new() };
     let mut done = Provenance::empty();
@@ -178,7 +198,7 @@ pub(crate) fn choose(blocks: &[Block], members: &[usize], wanted: Resolution, is
 
 /// Whether a coarser block of the range has sources that a tier and the finer ones lack by now, though the tier still
 /// keeps that time. Then they can't answer for it.
-pub(crate) fn is_lacking(blocks: &[Block], members: &[usize], wanted: Resolution, range: &TimeRange, from_ms: u64, until_ms: u64) -> Result<bool, QueryError> {
+pub(crate) fn is_lacking<H: DirectoryHandle>(blocks: &[Block<H>], members: &[usize], wanted: Resolution, range: &TimeRange, from_ms: u64, until_ms: u64) -> Result<bool, QueryError> {
     let members = visible(blocks, members)?;
     let mut all = Provenance::empty();
     for at in &members {

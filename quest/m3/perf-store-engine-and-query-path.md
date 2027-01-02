@@ -1,42 +1,31 @@
-# [M] Fix metrics_store hot-path bugs, direct ring reads and recovery seeding
+# [M] Reach 5× on metrics_store ingest
 
 ## Goal
 
-Eliminate the core CPU, memory, and I/O multiplication bugs inside `rattle/metrics_store` — unblocked immediately ahead of server threading/sharding:
-- Cut store-engine ingest CPU overhead (excluding disk sync) by **≥ 5×** by fixing the `note_full()` pathology (497k wasted `find_series` + binary searches per 5 s), double `admit()`, triple `has_any_history()`, and 30,000 `BlockHash` `BTreeMap` lookups per tick.
-- Eliminate per-query `Sealing::draft()` (`BlockBuilder` serialization of up to 50k unflushed samples under lock on every query) by reading matching ring series directly.
-- Cut startup recovery time from **1.6 s** to **≤ 200 ms** (≥ 8× speedup) on the normal un-evicted path by trusting `Coverage` in `newest.checkpoint()` when `forgotten_ms == 0` instead of decompressing 36 `.flush` files (~5,760 zstd decompressions + 180k redundant baseline seeds) and scanning the WAL in 1 pass instead of 3.
-- Share decoded block `Index`es via zero-copy `Arc<Index>` inside `BlockCache` (eliminating `Index::copy()` deep-cloning under the global cache mutex on every query; retiring local-disk whole-block byte caching follows in [Decouple moq-metrics flush/WAL/readers and scale across tenant-routed core shards](/quest/m3/perf-server-pipeline-and-sharding.md) on top of `MB04` ranged reads).
+Cut store-engine ingest CPU (`Engine::prepare` plus `commit_append`, excluding disk sync) to at most a fifth of what it took at ab626155, on both 10,000-series benchmarks of `just bench-store`. So far it takes 1/2.4 without live readers and 1/2.0 with them.
 
-Non-goals: multi-threaded server flush/WAL decoupling and tenant sharding (tracked in [Decouple moq-metrics flush/WAL/readers and scale across tenant-routed core shards](/quest/m3/perf-server-pipeline-and-sharding.md)).
+Direct ring reads, recovery in at most 200 ms and shared block directories have landed. Log size on `ingest_151` must stay at or below 677,472 bytes.
 
 ## Plan
 
-Decided 2027-01-02 (`Maintainer:`, `/quest-plan` full hot-path physics suite; `Orchestrator:`, `/quest-plan` advice on zero-copy `Arc<Index>` sharing):
-- ✅ **Share decoded `Index`es via `Arc<Index>` inside `BlockCache` now, and retire local-disk whole-block byte caching once `MB04` ranged reads land:** Today `BlockCache` deep-clones `Index::copy()` under the global cache mutex on every cached block of every query (`metrics_server/src/store.rt:280-285`). Returning `Arc<Index>` requires zero block-format changes and lands immediately on `MB03`, while retiring whole-block local-disk byte caching in favor of Linux page cache + `pread` + authenticated standalone footers runs cleanly in `m3/perf-server-pipeline-and-sharding.md` using [MB04 tail and page authentication](/rattle/metrics_store/README.md#reading-an-immutable-object) (rejected: weakening `MB03` tail integrity or blocking this entire quest behind `MB04`).
+Medians of five alternating pairs on an Intel Xeon 6975P-C that other jobs shared, in ns/sample:
 
-- **1. Fix ingest-path bugs and `Coverage` lookup overhead (`rattle/metrics_store/src/{engine,coverage,identity}.rt`, `rattle/metrics_server/src/store.rt`):**
-  - Fix `note_full()` (`metrics_store/src/engine.rt:355-367`): track the maximum unflushed point count of any single series (or check per-series length directly during `take()`) instead of comparing aggregate `taken.samples` (500,000 across 10k series) against per-series `max_points_per_series - MAX_BATCH_ITEMS` (3,072), eliminating ~497,000 wasted `find_series()` + `first_after()` calls per 5 s flush.
-  - Eliminate double `admit()` (`metrics_server/src/store.rt:607, 614`) and triple `import.has_any_history()` (`metrics_store/src/engine.rt:214-235, 265`): check admission once (re-checking only if a flush actually ran) and reuse the per-batch history flag.
-  - Index `Coverage` spans (`coverage.rt:58-73`, `table.rt:27`) by a side slot table aligned with `SeriesKey::index()` (alongside `Identities`), turning 4× `BTreeMap<BlockHash, usize>` lookups per cumulative series (30,000 256-bit `BlockHash` tree lookups per 10k-sample tick!) into O(1) array indexing.
-  - Batch `readers.absorb()` (`engine.rt:258, 275`) once per envelope/tick instead of 11 times per 10-batch tick when `max_deltas` accommodates the tick.
-- **2. Direct zero-copy ring reads for queries (`rattle/metrics_store/src/{engine,reader,flush}.rt`):**
-  - Delete the per-query `HotRing::seal()` + `Sealing::draft()` `BlockBuilder` path (`metrics_store/src/engine.rt:554-584`, `flush.rt:33-65`): capture the cut cursor and matching live ring series slices directly into the query snapshot (zero `BlockBuilder`, zero temporary `Index`, zero raw page encoding on every query).
-  - Carry the pending `Refused` entries and their time ranges into that snapshot, even for tenants without a prefix. Preserve narrower marks while the tenant prefix survives. Check unflushed reads against `tests/metrics_store/refused.rs`.
-- **3. Fast recovery seeding & single-pass WAL replay (`rattle/metrics_store/src/{engine,durable}.rt`, `rattle/metrics_server/src/store.rt`):**
-  - Trust `Coverage` restored from `newest.checkpoint()` whenever `forgotten_ms == 0` (nothing was evicted from `Coverage` — the normal operating path), skipping `.flush` file block verification, decompression, and 180,000 redundant `seed_cumulative_baseline` calls (`store.rt:490-493, 537-573`). When `forgotten_ms > 0` (`Coverage::forget_oldest` evicted older streams, `coverage.rt:82`), keep seeding from every `.flush` file still inside the window so evicted older streams never lose their last stored baseline and silently drop increases; add a multi-flush `Coverage` eviction recovery regression test covering streams present only in older `.flush` files.
-  - Collapse the 3× full-WAL CRC32C passes in `read_log()` + `recover()` (`store.rt:498-505, 583, 590-593`) into a single scan-and-index pass (1× CRC32C total).
-- **4. Zero-copy `Arc<Index>` sharing in `BlockCache` (`rattle/metrics_store/src/{cold,reader}.rt`):**
-  - Refactor `BlockCache` to store and return shared `Arc<Index>` handles so `add_cached` never deep-clones `Index::copy()` under the global cache mutex on every query (compatible with `MB03` today and directly reused by `MB04` footer-only local caching in `m3/perf-server-pipeline-and-sharding.md`).
-- **5. Verification & physics hillclimb:**
-  - Freeze repeatable microbenchmarks for store `take()` and crash recovery (36 flushes + 5 s WAL, both `forgotten_ms == 0` and multi-flush eviction), gating every change with ≥ 5 alternating A/B trials via `quest gate` and reverting non-wins. Any Rust benchmark harness added here is tracked for native-Rattle porting in [Rewrite benchmarks in native Rattle](/quest/m5/native-rattle-benchmarks.md).
-  - Preserve all `metrics_store`, `metrics_server_core`, and `metrics_serve` crash/HA simulations, cumulative restart-spike regressions, OOM refusal sweeps, and wasm32 parity; regenerate and publish MIR and pass `nix develop --command just ci`.
+| Benchmark | ab626155 | Now | Goal |
+|---|---:|---:|---:|
+| `ingest_10k` | 2,078 | 865 | 416 |
+| `ingest_10k_live` | 2,256 | 1,141 | 451 |
+| `ingest_151` | 577 | 360 | - |
+
+- The profile is flat. No function takes over 8% of its samples, and encoding the benchmark's own frames is part of them. First time `prepare` and `commit_append` apart from that, by phase: frame decoding, placement, ring writes, record encoding and coverage.
+- Expect gains only from doing less per sample across these phases, such as resolving a group's series once per frame. Frame decoding and ring layout belong to [Pack Tier-1 ring memory and eliminate hot-path ingest and wire overhead](/quest/m3/perf-ring-and-wire.md), so measure again after it lands.
+- `needs_catch_up` in `metrics_store/src/engine.rt` never clears. After one eviction, import or recovery, the process stays on the slower path, which no benchmark shows. Add one that evicts first, then clear the flag once the ring and coverage agree again.
+- Gate each step on at least five alternating pairs through `quest gate`, and revert those without a gain. Keep the crash and HA simulations, restart regressions, refusal sweeps and wasm32 parity.
 
 ## Related
 
-- [Finish direct range evaluation](/quest/m3/perf-range-evaluation.md) - folds the columns that these reads return
-- [Pack Tier-1 ring memory and eliminate hot-path ingest and wire overhead](/quest/m3/perf-ring-and-wire.md) - makes direct ring snapshots even smaller and faster
-- [Decouple moq-metrics flush/WAL/readers and scale across tenant-routed core shards](/quest/m3/perf-server-pipeline-and-sharding.md) - builds multi-core off-lock server execution directly on top of these engine fixes
+- [Pack Tier-1 ring memory and eliminate hot-path ingest and wire overhead](/quest/m3/perf-ring-and-wire.md) - owns the decoding and ring share of ingest
+- [Finish direct range evaluation](/quest/m3/perf-range-evaluation.md) - folds the columns that ring and block reads return
+- [Decouple moq-metrics flush/WAL/readers and scale across tenant-routed core shards](/quest/m3/perf-server-pipeline-and-sharding.md) - runs this engine on more cores
 
 ## Hosts
 

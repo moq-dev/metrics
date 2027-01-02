@@ -11,11 +11,12 @@ use metrics_query::QueryError;
 use crate::ask::{Ask, Judge, Verdict, Wants, of_block, of_compact, of_store};
 use crate::codec::{copy_bytes, copy_text};
 use crate::cold::{BlockCache, Directory, PageSpan, ROOT_PARTITION, partition, read_key};
+use crate::flush::RingPart;
 use crate::gather::{Gather, Gathering, MAX_ANSWER_BYTES, Name};
 use crate::source::tenant_of;
 use crate::table::Table;
 use crate::expiry::{Expired, Intact};
-use crate::tiers::{Block, RetentionHorizons, choose, is_lacking, overlaps};
+use crate::tiers::{Block, BlockData, RetentionHorizons, choose, is_lacking, overlaps};
 
 /// Names of one listing. A tenant has far fewer blocks, as compaction merges them.
 const MAX_LISTED: usize = 1 << 20;
@@ -159,7 +160,7 @@ impl Reader {
     pub(crate) fn pending_page(&self) -> Result<Option<&[u8]>, QueryError> {
         let Some(work) = self.work.get(self.next) else { return Ok(None); };
         let block = self.blocks.get(work.block).ok_or(QueryError::Invalid)?;
-        let Some((_, hash)) = block.stored else { return Ok(None); };
+        let Some((_, hash)) = block.stored() else { return Ok(None); };
         let Some((_, bytes)) = self.pending.get(hash) else { return Ok(None); };
         // Directory::open verified the complete immutable block at the cut.
         let page = self.page_at(0).ok_or(QueryError::Invalid)?;
@@ -169,13 +170,13 @@ impl Reader {
     }
 
     /// Adds what the ring has of a partition and no block has yet.
-    pub(crate) fn add_ring(&mut self, partition: &str, index: Index, pages: Vec<Vec<u8>>) -> Result<(), QueryError> {
+    pub(crate) fn add_ring(&mut self, partition: &str, part: RingPart) -> Result<(), QueryError> {
         let partition = self.partition(partition)?;
-        self.add(partition, Block::new(None, index, pages)?)
+        self.add(partition, Block::ring_block(part)?)
     }
 
     fn add(&mut self, partition: usize, block: Block) -> Result<(), QueryError> {
-        self.resident_bytes = self.resident_bytes.saturating_add(block.index.decoded_heap_bytes());
+        self.resident_bytes = self.resident_bytes.saturating_add(block.resident_bytes());
         if self.resident_bytes > MAX_ANSWER_BYTES { return Err(QueryError::Limit); }
         let at = self.blocks.len();
         self.blocks.try_push(block).map_err(|_| QueryError::Allocation)?;
@@ -251,7 +252,7 @@ impl Reader {
         let Some(listed) = self.listed.get(self.next_listed) else { return Err(QueryError::Invalid); };
         if index.resolution() != listed.resolution || index.time_range() != (listed.start_ms, listed.end_ms) { return Err(QueryError::Invalid); }
         let (partition, hash) = (listed.partition, listed.hash);
-        self.add(partition, Block::new(Some((self.next_listed, hash)), index, Vec::new())?)?;
+        self.add(partition, Block::stored_block(self.next_listed, hash, index)?)?;
         self.listed.get_mut(self.next_listed).ok_or(QueryError::Invalid)?.total = total;
         self.pass();
         Ok(())
@@ -321,13 +322,13 @@ impl Reader {
         for at in taken {
             let block = self.blocks.get(*at).ok_or(QueryError::Invalid)?;
             if !block.overlaps(&self.range) { continue; }
-            if block.stored.is_none() {
+            if block.stored().is_none() {
                 if has_ring { return Err(QueryError::Invalid); }
                 has_ring = true;
             }
-            let meta = block.index.meta();
+            let (_, end_ms) = block.time_range();
             places.try_push(*at).map_err(|_| QueryError::Allocation)?;
-            blocks.try_push((&block.provenance, meta.end_ms(), meta.written.map_or(0, |span| span.last), block.stored.map(|it| it.1))).map_err(|_| QueryError::Allocation)?;
+            blocks.try_push((&block.provenance, end_ms, block.written(), block.stored().map(|it| it.1))).map_err(|_| QueryError::Allocation)?;
         }
         for place in ordered_blocks(&blocks).map_err(of_compact)? { out.try_push(*places.get(place).ok_or(QueryError::Invalid)?).map_err(|_| QueryError::Allocation)?; }
         Ok(())
@@ -336,9 +337,18 @@ impl Reader {
     fn add_event_pages(&mut self, ask: Ask<'_>, at: usize, is_known: bool) -> Result<(), QueryError> {
         if ask.wants() == Wants::Points { return Ok(()); }
         let Some(block) = self.blocks.get(at) else { return Err(QueryError::Invalid); };
-        let pages = block.index.select_events(ask.copy_selector()?, self.range).map_err(of_block)?;
-        for page in 0..block.index.event_page_count() {
-            if pages.has(page) { self.work.try_push(Work { block: at, page, is_known }).map_err(|_| QueryError::Allocation)?; }
+        match &block.data {
+            BlockData::Stored { index, .. } => {
+                let pages = index.select_events(ask.copy_selector()?, self.range).map_err(of_block)?;
+                for page in 0..index.event_page_count() {
+                    if pages.has(page) { self.work.try_push(Work { block: at, page, is_known }).map_err(|_| QueryError::Allocation)?; }
+                }
+            }
+            BlockData::Ring(ring) => {
+                if !ring.events.is_empty() {
+                    self.work.try_push(Work { block: at, page: 0, is_known }).map_err(|_| QueryError::Allocation)?;
+                }
+            }
         }
         Ok(())
     }
@@ -346,7 +356,40 @@ impl Reader {
     /// Notes what the footer of a block says of the scopes that are asked for, and which pages have something of them.
     fn judge(&mut self, ask: Ask<'_>, at: usize) -> Result<(), QueryError> {
         let Some(block) = self.blocks.get(at) else { return Err(QueryError::Invalid); };
-        let index = &block.index;
+        let index = match &block.data {
+            BlockData::Stored { index, .. } => index,
+            BlockData::Ring(ring) => {
+                for (scope, quality) in &ring.marks {
+                    let text = scope.as_ref().map_or("", |s| s.as_str());
+                    self.gather.mark(text, ask.part_of(text, *quality))?;
+                }
+                if ask.wants() == Wants::Events || ring.series.is_empty() { return Ok(()); }
+                let mut needs_work = false;
+                for series in &ring.series {
+                    let Some((first_ms, last_ms)) = chunk_bounds(&series.chunk) else { continue; };
+                    if !is_span_in(first_ms, last_ms, &self.range) { continue; }
+                    let scope = series.scope.as_ref().map_or("", |s| s.as_str());
+                    let quality = match ask.judge_series(series.scope.as_ref(), series.class, series.metric.as_str(), &series.labels, series.chunk.kind())? {
+                        Verdict::Unrelated => continue,
+                        Verdict::Counted => {
+                            self.has_counted = true;
+                            if ask.names_only() && (self.range.contains(first_ms) || self.range.contains(last_ms)) {
+                                self.gather.identify_series(series)?;
+                            } else {
+                                needs_work = true;
+                            }
+                            if series.class == metrics_block::OverflowClass::Exact { continue; }
+                            DataQuality::OVERFLOW_FOLDED
+                        }
+                        Verdict::Excluded => DataQuality::OVERFLOW_EXCLUDED,
+                        Verdict::Mismatched => { self.has_mismatched = true; DataQuality::TYPE_MISMATCH_SKIPPED }
+                    };
+                    self.gather.mark(scope, quality)?;
+                }
+                if needs_work { self.work.try_push(Work { block: at, page: 1, is_known: false }).map_err(|_| QueryError::Allocation)?; }
+                return Ok(());
+            }
+        };
         for mark in index.qualities() {
             let scope = index.text(mark.scope()).ok_or(QueryError::Invalid)?;
             self.gather.mark(scope, ask.part_of(scope, mark.quality().ok_or(QueryError::Invalid)?))?;
@@ -400,7 +443,7 @@ impl Reader {
         for work in &self.work {
             if last == Some((work.block, work.is_known)) { continue; }
             last = Some((work.block, work.is_known));
-            let Some(stored) = self.blocks.get(work.block).and_then(|block| block.stored) else { continue; };
+            let Some(stored) = self.blocks.get(work.block).and_then(|block| block.stored()) else { continue; };
             out.try_push(stored.1).map_err(|_| QueryError::Allocation)?;
         }
         Ok(out)
@@ -408,7 +451,7 @@ impl Reader {
 
     pub(crate) fn wants_page(&self) -> Option<(&str, PageSpan)> {
         let work = self.work.get(self.next)?;
-        let stored = self.blocks.get(work.block)?.stored?;
+        let stored = self.blocks.get(work.block)?.stored()?;
         Some((self.listed.get(stored.0)?.key.as_str(), self.page_at(0)?))
     }
 
@@ -417,7 +460,7 @@ impl Reader {
         let work = self.work.get(self.next.checked_add(ahead)?)?;
         if self.work.get(self.next)?.block != work.block { return None; }
         let block = self.blocks.get(work.block)?;
-        PageSpan::of(&block.index, work.page, self.listed.get(block.stored?.0)?.total)
+        PageSpan::of(block.index()?, work.page, self.listed.get(block.stored()?.0)?.total)
     }
 
     /// At most double the requested payload to collapse a dense selection to one read.
@@ -436,7 +479,7 @@ impl Reader {
             wanted = wanted.saturating_add(page.stored_len as u64);
             count = count.saturating_add(1);
         }
-        wanted.saturating_mul(2) >= first.total || self.blocks.get(work.block).map_or(false, |block| count == block.index.page_count())
+        wanted.saturating_mul(2) >= first.total || self.blocks.get(work.block).and_then(|block| block.index()).map_or(false, |index| count == index.page_count())
     }
 
     /// A maximal contiguous prefix under the single-page byte bound.
@@ -474,8 +517,45 @@ impl Reader {
         let Reader { blocks, work, next, gather, range, batches, .. } = self;
         let work = *work.get(*next).ok_or(QueryError::Invalid)?;
         let block = blocks.get(work.block).ok_or(QueryError::Invalid)?;
-        let raw = match raw { Some(raw) => raw, None => block.pages.get(work.page).ok_or(QueryError::Invalid)?.as_slice() };
-        let index = &block.index;
+        let index = match &block.data {
+            BlockData::Stored { index, .. } => index,
+            BlockData::Ring(ring) => {
+                if work.page == 0 {
+                    return gather.take_ring_events(ask, &ring.events, range, work.is_known);
+                }
+                let (mut cursor, end) = match batches {
+                    Some(batches) if !batches.measuring => batches.page()?,
+                    _ => (0, 0),
+                };
+                let mut labels: Vec<(&str, &str, bool)> = Vec::new();
+                for (at, series) in ring.series.iter().enumerate() {
+                    if end != 0 {
+                        if cursor == end || batches.as_ref().ok_or(QueryError::Invalid)?.chunks.get(cursor).map(|slot| slot.2) != Some(at) { continue; }
+                        cursor = cursor.saturating_add(1);
+                    }
+                    let Some((first_ms, last_ms)) = chunk_bounds(&series.chunk) else { continue; };
+                    if !is_span_in(first_ms, last_ms, range) { continue; }
+                    let scope = series.scope.as_ref().map_or("", |s| s.as_str());
+                    if ask.judge_series(series.scope.as_ref(), series.class, series.metric.as_str(), &series.labels, series.chunk.kind())? != Verdict::Counted { continue; }
+                    if ask.names_only() {
+                        if series.chunk.timestamps().iter().any(|time| range.contains(*time)) || series.chunk.ends().iter().any(|time| range.contains(*time)) {
+                            gather.identify_series(series)?;
+                        }
+                        continue;
+                    }
+                    labels.clear();
+                    for label in &series.labels { labels.try_push((label.key.as_str(), label.value.as_str(), label.is_folded)).map_err(|_| QueryError::Allocation)?; }
+                    let name = Name { scope, class: series.class, metric: series.metric.as_str(), labels: &labels };
+                    if let Some(batches) = batches {
+                        if batches.measuring { gather.measure(&name, &series.chunk, range, *next, at, batches)?; continue; }
+                    }
+                    gather.take_chunk(&name, &series.chunk, range, ring.written)?;
+                }
+                if cursor != end { return Err(QueryError::Invalid); }
+                return Ok(());
+            }
+        };
+        let raw = raw.ok_or(QueryError::Invalid)?;
         if work.page < index.event_page_count() {
             let events = index.events(work.page, raw).map_err(of_block)?;
             return gather.take_events(ask, index, &events, range, work.is_known);
@@ -553,4 +633,23 @@ impl Reader {
     }
 }
 
-fn is_header_in(header: &metrics_block::Header, range: &TimeRange) -> bool { header.last_ms >= range.start_ms() && range.end_ms().map_or(true, |end_ms| header.key.first_ms < end_ms) }
+fn is_span_in(first_ms: u64, last_ms: u64, range: &TimeRange) -> bool { last_ms >= range.start_ms() && range.end_ms().map_or(true, |end_ms| first_ms < end_ms) }
+
+fn is_header_in(header: &metrics_block::Header, range: &TimeRange) -> bool { is_span_in(header.key.first_ms, header.last_ms, range) }
+
+fn chunk_bounds(chunk: &metrics_block::Chunk) -> Option<(u64, u64)> {
+    let mut first = u64::MAX;
+    let mut last = 0u64;
+    let mut any = false;
+    if let (Some(&f), Some(&l)) = (chunk.timestamps().first(), chunk.timestamps().last()) {
+        first = first.min(f);
+        last = last.max(l);
+        any = true;
+    }
+    if let (Some(&f), Some(&l)) = (chunk.ends().first(), chunk.ends().last()) {
+        first = first.min(f);
+        last = last.max(l);
+        any = true;
+    }
+    if any { Some((first, last)) } else { None }
+}

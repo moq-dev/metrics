@@ -2,7 +2,7 @@
 //!
 //! Only provenance says what is in a block. Its times don't: a merge may span many rollups, and late data any of them.
 
-use metrics_block::{BlockHash, Index, Resolution};
+use metrics_block::{BlockHash, Codec, Index, Meta, Resolution};
 use metrics_compact::Provenance;
 use metrics_compact::retain::Retention;
 use metrics_compact::set::BlockSet;
@@ -10,6 +10,7 @@ use metrics_core::TimeRange;
 use metrics_query::QueryError;
 use crate::ask::{of_compact, of_store};
 use crate::compact::CompactConfig;
+use crate::flush::RingPart;
 use crate::order::sort;
 
 /// Since when each tier keeps all that came in. What is older may be gone from it.
@@ -34,25 +35,78 @@ impl RetentionHorizons {
 
 pub(crate) fn overlaps(start_ms: u64, end_ms: u64, range: &TimeRange) -> bool { end_ms > range.start_ms() && range.end_ms().map_or(true, |limit| start_ms < limit) }
 
-/// A block whose footer is here.
+#[derive(Drop)]
+pub(crate) enum BlockData {
+    Stored { listed: usize, hash: BlockHash, index: Index },
+    Ring(RingPart),
+}
+
+/// A stored block whose footer is here, or a direct snapshot of what is only in the ring.
 #[derive(Drop)]
 pub(crate) struct Block {
-    /// Its place in the listing and its hash. What is only in the ring has neither.
-    pub(crate) stored: Option<(usize, BlockHash)>,
-    pub(crate) index: Index,
-    /// All pages of what is only in the ring.
-    pub(crate) pages: Vec<Vec<u8>>,
+    pub(crate) data: BlockData,
     pub(crate) provenance: Provenance,
 }
 
 impl Block {
-    pub(crate) fn new(stored: Option<(usize, BlockHash)>, index: Index, pages: Vec<Vec<u8>>) -> Result<Block, QueryError> {
+    pub(crate) fn stored_block(listed: usize, hash: BlockHash, index: Index) -> Result<Block, QueryError> {
         let provenance = Provenance::of(index.meta()).map_err(of_compact)?;
-        Ok(Block { stored, index, pages, provenance })
+        Ok(Block { data: BlockData::Stored { listed, hash, index }, provenance })
     }
 
-    pub(crate) fn resolution(&self) -> Resolution { self.index.resolution() }
-    pub(crate) fn overlaps(&self, range: &TimeRange) -> bool { overlaps(self.index.meta().start_ms(), self.index.meta().end_ms(), range) }
+    pub(crate) fn ring_block(part: RingPart) -> Result<Block, QueryError> {
+        let mut cursor_spans = Vec::new();
+        cursor_spans.try_push(part.span).map_err(|_| QueryError::Allocation)?;
+        let range = part.times.range().map_err(of_store)?;
+        let meta = Meta { resolution: Resolution::Raw, written: None, codec: Codec::Raw, range, cursor_spans, import_batch_hashes: Vec::new(), replaces: Vec::new() };
+        let provenance = Provenance::of(&meta).map_err(of_compact)?;
+        Ok(Block { data: BlockData::Ring(part), provenance })
+    }
+
+    pub(crate) fn stored(&self) -> Option<(usize, BlockHash)> {
+        match &self.data { BlockData::Stored { listed, hash, .. } => Some((*listed, *hash)), BlockData::Ring(_) => None }
+    }
+
+    pub(crate) fn index(&self) -> Option<&Index> {
+        match &self.data { BlockData::Stored { index, .. } => Some(index), BlockData::Ring(_) => None }
+    }
+
+    pub(crate) fn resolution(&self) -> Resolution {
+        match &self.data { BlockData::Stored { index, .. } => index.resolution(), BlockData::Ring(_) => Resolution::Raw }
+    }
+
+    pub(crate) fn time_range(&self) -> (u64, u64) {
+        match &self.data {
+            BlockData::Stored { index, .. } => index.time_range(),
+            BlockData::Ring(ring) => (ring.times.first_ms, ring.times.last_ms.saturating_add(1)),
+        }
+    }
+
+    pub(crate) fn written(&self) -> u64 {
+        match &self.data {
+            BlockData::Stored { index, .. } => index.meta().written.map_or(0, |span| span.last),
+            BlockData::Ring(ring) => ring.written,
+        }
+    }
+
+    pub(crate) fn resident_bytes(&self) -> u64 {
+        match &self.data {
+            BlockData::Stored { index, .. } => index.decoded_heap_bytes(),
+            BlockData::Ring(ring) => ring.bytes,
+        }
+    }
+
+    pub(crate) fn replaces(&self) -> &[BlockHash] {
+        match &self.data {
+            BlockData::Stored { index, .. } => &index.meta().replaces,
+            BlockData::Ring(_) => &[],
+        }
+    }
+
+    pub(crate) fn overlaps(&self, range: &TimeRange) -> bool {
+        let (start_ms, end_ms) = self.time_range();
+        overlaps(start_ms, end_ms, range)
+    }
 }
 
 fn block(blocks: &[Block], at: usize) -> Result<&Block, QueryError> { blocks.get(at).ok_or(QueryError::Invalid) }
@@ -60,10 +114,10 @@ fn block(blocks: &[Block], at: usize) -> Result<&Block, QueryError> { blocks.get
 /// The blocks of a partition that no other one here replaced.
 fn visible(blocks: &[Block], members: &[usize]) -> Result<Vec<usize>, QueryError> {
     let mut replaced = BlockSet::new();
-    for at in members { replaced.insert_all(&block(blocks, *at)?.index.meta().replaces).map_err(of_compact)?; }
+    for at in members { replaced.insert_all(block(blocks, *at)?.replaces()).map_err(of_compact)?; }
     let mut out = Vec::new();
     for at in members {
-        if block(blocks, *at)?.stored.map_or(false, |stored| replaced.has(stored.1)) { continue; }
+        if block(blocks, *at)?.stored().map_or(false, |stored| replaced.has(stored.1)) { continue; }
         out.try_push(*at).map_err(|_| QueryError::Allocation)?;
     }
     Ok(out)
@@ -136,7 +190,7 @@ pub(crate) fn is_lacking(blocks: &[Block], members: &[usize], wanted: Resolution
         let block = block(blocks, *at)?;
         // A rollup crossing a cutoff or a recorded loss can be missing
         // sources outside the query. It cannot establish a gap inside it.
-        let (start, end) = block.index.time_range();
+        let (start, end) = block.time_range();
         let is_kept = block.resolution() > wanted && block.overlaps(range) && start >= from_ms && end <= until_ms;
         if is_kept && !all.covers(&block.provenance) { return Ok(true); }
     }

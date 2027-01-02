@@ -376,9 +376,8 @@ impl Gather {
     }
 
     /// Decoded timestamps strictly increase. Copy the selected part of
-    /// an ordered raw gauge in one operation and record one write span.
-    /// A later overlap promotes all columns, including the ordinal runs.
-    fn take_levels(&mut self, name: &Name<'_>, chunk: &Chunk, range: &TimeRange, written: u64) -> Result<Option<usize>, QueryError> {
+    /// an ordered raw scalar chunk in one operation, recording one write span for gauges.
+    fn take_ordered(&mut self, name: &Name<'_>, chunk: &Chunk, range: &TimeRange, written: u64) -> Result<Option<usize>, QueryError> {
         let times = chunk.timestamps();
         let start = times.partition_point(|ts| *ts < range.start_ms());
         let end = match range.end_ms() { Some(end) => times.partition_point(|ts| *ts < end), None => times.len() };
@@ -389,13 +388,34 @@ impl Gather {
         self.charge(ITEM_BYTES.saturating_mul(selected.len() as u64))?;
         self.see(*last);
         let samples = &mut self.series.get_mut(id).ok_or(QueryError::Invalid)?.samples;
-        if let Collected::Ordered { times, writes, values, .. } = samples {
+        if let Collected::Ordered { times, starts, resets, writes, values, kind, .. } = samples {
             if times.last().map_or(true, |prior| prior < first) {
-                if writes.last().map_or(0, |run| run.1) != written {
-                    writes.try_push((times.len(), written)).map_err(|_| QueryError::Allocation)?;
+                if kind.is_gauge() {
+                    if writes.last().map_or(0, |run| run.1) != written {
+                        writes.try_push((times.len(), written)).map_err(|_| QueryError::Allocation)?;
+                    }
+                } else {
+                    starts.try_extend_from_copies(chunk.starts().get(start..end).ok_or(QueryError::Invalid)?).map_err(|_| QueryError::Allocation)?;
+                    if !chunk.resets().is_empty() || !resets.is_empty() {
+                        if resets.is_empty() { resets.try_resize(times.len(), 0).map_err(|_| QueryError::Allocation)?; }
+                        if chunk.resets().is_empty() {
+                            resets.try_resize(times.len().saturating_add(selected.len()), 0).map_err(|_| QueryError::Allocation)?;
+                        } else {
+                            resets.try_extend_from_copies(chunk.resets().get(start..end).ok_or(QueryError::Invalid)?).map_err(|_| QueryError::Allocation)?;
+                        }
+                    }
                 }
                 times.try_extend_from_copies(selected).map_err(|_| QueryError::Allocation)?;
                 match (values, chunk.values()) {
+                    (Values::Integers(out), Values::Integers(src)) => out.try_extend_from_copies(src.get(start..end).ok_or(QueryError::Invalid)?).map_err(|_| QueryError::Allocation)?,
+                    (Values::Positives(out), Values::Positives(src)) => out.try_extend_from_copies(src.get(start..end).ok_or(QueryError::Invalid)?).map_err(|_| QueryError::Allocation)?,
+                    (Values::Positives(out), Values::ScaledPositives(_, _)) => {
+                        out.try_reserve(selected.len()).map_err(|_| QueryError::Allocation)?;
+                        for at in start..end {
+                            let val = chunk.real(at).and_then(|v| NonNegativeFinite::new(v.get())).ok_or(QueryError::Invalid)?;
+                            out.try_push(val).map_err(|_| QueryError::Allocation)?;
+                        }
+                    }
                     (Values::Signed(out), Values::Signed(src)) => out.try_extend_from_copies(src.get(start..end).ok_or(QueryError::Invalid)?).map_err(|_| QueryError::Allocation)?,
                     (Values::Reals(out), Values::Reals(src)) => out.try_extend_from_copies(src.get(start..end).ok_or(QueryError::Invalid)?).map_err(|_| QueryError::Allocation)?,
                     (Values::Reals(out), Values::ScaledReals(_, _)) => {
@@ -409,8 +429,9 @@ impl Gather {
         }
         let merge = samples.merge()?;
         for (i, time) in selected.iter().enumerate() {
-            let (_, sample) = sample_of(chunk, start.saturating_add(i), *time, written)?.ok_or(QueryError::Invalid)?;
-            merge.push(*time, None, 0, sample).map_err(of_compact)?;
+            let at = start.saturating_add(i);
+            let (_, sample) = sample_of(chunk, at, *time, written)?.ok_or(QueryError::Invalid)?;
+            merge.push(*time, chunk.start_ms(at), chunk.reset_count(at).unwrap_or(0), sample).map_err(of_compact)?;
         }
         Ok(Some(id))
     }
@@ -420,8 +441,8 @@ impl Gather {
     pub(crate) fn take_chunk(&mut self, name: &Name<'_>, chunk: &Chunk, range: &TimeRange, written: u64) -> Result<(), QueryError> {
         let kind = match chunk.kind() { SeriesKind::GaugeIntRollup => SeriesKind::GaugeInt, SeriesKind::GaugeFloatRollup => SeriesKind::GaugeFloat, kind => kind };
         let mut id = None;
-        if matches!(chunk.kind(), SeriesKind::GaugeInt | SeriesKind::GaugeFloat) {
-            id = self.take_levels(name, chunk, range, written)?;
+        if matches!(chunk.kind(), SeriesKind::CounterInt | SeriesKind::CumulativeInt | SeriesKind::CounterFloat | SeriesKind::CumulativeFloat | SeriesKind::GaugeInt | SeriesKind::GaugeFloat) {
+            id = self.take_ordered(name, chunk, range, written)?;
         } else {
             for (at, ts_ms) in chunk.timestamps().iter().enumerate() {
                 if !range.contains(*ts_ms) { continue; }
@@ -466,6 +487,25 @@ impl Gather {
         };
         self.see(event.ts_ms);
         self.events.try_push(taken).map_err(|_| QueryError::Allocation)
+    }
+
+    /// Takes events directly from a ring snapshot, without building a block page.
+    pub(crate) fn take_ring_events(&mut self, ask: Ask<'_>, events: &[Event], range: &TimeRange, is_known: bool) -> Result<(), QueryError> {
+        for ev in events {
+            if !is_known && !range.contains(ev.ts_ms) { continue; }
+            let scope = ev.scope.as_str();
+            if ask.place_scope(Some(&ev.scope), false) != Place::Selected { continue; }
+            let id = event_id(scope, ev.emitter, ev.run, ev.seq)?;
+            if is_known { self.is_new(id, ev.ts_ms)?; continue; }
+            let kind = ev.kind.as_str();
+            let mut labels = Vec::new();
+            for label in &ev.labels { labels.try_push((label.key.as_str(), label.value.as_str(), label.is_folded)).map_err(|_| QueryError::Allocation)?; }
+            if !ask.takes_event(kind, &labels)? || !self.is_new(id, ev.ts_ms)? { continue; }
+            let mut fields = Vec::new();
+            for (k, v) in &ev.fields { fields.try_push((k.as_str(), v.as_str())).map_err(|_| QueryError::Allocation)?; }
+            self.take_event(ask, Found { scope, kind, ts_ms: ev.ts_ms, emitter: ev.emitter, run: ev.run, seq: ev.seq, labels: &labels, fields: &fields })?;
+        }
+        Ok(())
     }
 
     /// Takes the events of a page that are asked for and in the range. Of one that a rollup counted, only which they are.
@@ -539,6 +579,17 @@ impl Gather {
         for series in tail.series() { self.take_tail_series(series, from_ms)?; }
         for event in tail.events() { if event.event.timestamp_ms() >= from_ms { self.take_tail_event(ask, event, delivered)?; } }
         for (scope, quality) in tail.quality() { self.mark(scope.as_str(), *quality)?; }
+        Ok(())
+    }
+
+    /// Record the identity of a ring series without retaining its samples.
+    pub(crate) fn identify_series(&mut self, series: &Series) -> Result<(), QueryError> {
+        let mut labels = Vec::new();
+        for label in &series.labels {
+            labels.try_push((label.key.as_str(), label.value.as_str(), label.is_folded)).map_err(|_| QueryError::Allocation)?;
+        }
+        let name = Name { scope: series.scope.as_ref().map_or("", |s| s.as_str()), class: series.class, metric: series.metric.as_str(), labels: &labels };
+        self.add_series(&name, series.chunk.kind())?;
         Ok(())
     }
 

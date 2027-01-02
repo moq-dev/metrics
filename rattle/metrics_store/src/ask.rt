@@ -222,14 +222,19 @@ impl<'a> Ask<'a> {
     }
 
     /// Where a scope is, seen from those that are selected. The empty one is the root, where only overflow is.
-    fn place(&self, scope: &str, is_overflow: bool) -> Result<Place, QueryError> {
-        if scope.is_empty() {
-            if !self.includes_root() { return Ok(Place::Elsewhere); }
-            if self.selector().is_none() { return Ok(Place::Selected); }
-            return Ok(if is_overflow { Place::Beside } else { Place::Elsewhere });
-        }
+    pub(crate) fn place_scope(&self, scope: Option<&Scope>, is_overflow: bool) -> Place {
+        let Some(scope) = scope else {
+            if !self.includes_root() { return Place::Elsewhere; }
+            if self.selector().is_none() { return Place::Selected; }
+            return if is_overflow { Place::Beside } else { Place::Elsewhere };
+        };
+        match self { Ask::Plan(plan) => place_of(plan, scope, is_overflow), Ask::Scan(scan) => scan.place(scope, is_overflow) }
+    }
+
+    pub(crate) fn place(&self, scope: &str, is_overflow: bool) -> Result<Place, QueryError> {
+        if scope.is_empty() { return Ok(self.place_scope(None, is_overflow)); }
         let scope = Scope::parse(scope).map_err(QueryError::from_core)?;
-        Ok(match self { Ask::Plan(plan) => place_of(plan, &scope, is_overflow), Ask::Scan(scan) => scan.place(&scope, is_overflow) })
+        Ok(self.place_scope(Some(&scope), is_overflow))
     }
 
     /// A refusal can be recorded on an ancestor before a selected child exists. The shared root
@@ -313,6 +318,64 @@ impl<'a> Ask<'a> {
         for label in labels { if is_named(predicates, label.0) { pairs.try_push((label.0, label.1)).map_err(|_| QueryError::Allocation)?; } }
         Ok(matches_labels(predicates, &pairs))
     }
+
+    /// Judge a series directly from memory without building a temporary block index.
+    pub(crate) fn judge_series(&self, scope: Option<&Scope>, class: OverflowClass, metric: &str, labels: &[Label], kind: SeriesKind) -> Result<Verdict, QueryError> {
+        let is_wanted = match self.wants() { Wants::Points => kind != SeriesKind::EventCount, Wants::Counts => kind == SeriesKind::EventCount, Wants::Events => false };
+        if !is_wanted { return Ok(Verdict::Unrelated); }
+        if let Some(name) = self.name() { if metric != name { return Ok(Verdict::Unrelated); } }
+        let overflow = class != OverflowClass::Exact;
+        let place = self.place_scope(scope, overflow);
+        if place == Place::Elsewhere { return Ok(Verdict::Unrelated); }
+        let matches = self.matches_series(scope.map_or("", |s| s.as_str()), class, metric, labels)?;
+        if matches == Match::No { return Ok(Verdict::Unrelated); }
+        let is_counted = place == Place::Selected && matches == Match::Yes;
+        if !self.takes(kind) { return Ok(if is_counted { Verdict::Mismatched } else { Verdict::Unrelated }); }
+        Ok(if is_counted { Verdict::Counted } else { Verdict::Excluded })
+    }
+
+    fn matches_series(&self, scope: &str, class: OverflowClass, metric: &str, labels: &[Label]) -> Result<Match, QueryError> {
+        let Ask::Scan(scan) = self else { return test_series_labels(class, labels, Tests::Plan(self.predicates())); };
+        let mut answer = filter_series(scan.first.accepts(metric, scope, class != OverflowClass::Exact), class, labels, &scan.first.predicates)?;
+        for filter in &scan.alternatives {
+            if answer == Match::Yes { break; }
+            let found = filter_series(filter.accepts(metric, scope, class != OverflowClass::Exact), class, labels, &filter.predicates)?;
+            if found != Match::No { answer = found; }
+        }
+        Ok(answer)
+    }
+}
+
+fn filter_series(scope: Match, class: OverflowClass, labels: &[Label], predicates: &Predicates) -> Result<Match, QueryError> {
+    if scope == Match::No { return Ok(Match::No); }
+    let matched = test_series_labels(class, labels, Tests::Prepared(predicates))?;
+    Ok(if matched == Match::Yes { scope } else { matched })
+}
+
+fn test_series_labels(class: OverflowClass, labels: &[Label], tests: Tests<'_>) -> Result<Match, QueryError> {
+    let predicates = tests.items();
+    if predicates.is_empty() { return Ok(Match::Yes); }
+    if predicates.len() == 1 {
+        let target = predicates[0].key.as_str();
+        for label in labels {
+            if label.key.as_str() != target { continue; }
+            if label.is_folded { return Ok(Match::Unknown); }
+            return Ok(if tests.matches(&[(target, label.value.as_str())]) { Match::Yes } else { Match::No });
+        }
+        if class == OverflowClass::OverflowCatchAll { return Ok(Match::Unknown); }
+        return Ok(if tests.matches(&[]) { Match::Yes } else { Match::No });
+    }
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    for label in labels {
+        let key = label.key.as_str();
+        if !is_named(predicates, key) { continue; }
+        if label.is_folded { return Ok(Match::Unknown); }
+        pairs.try_push((key, label.value.as_str())).map_err(|_| QueryError::Allocation)?;
+    }
+    if class == OverflowClass::OverflowCatchAll {
+        for predicate in predicates { if !pairs.iter().any(|pair| pair.0 == predicate.key.as_str()) { return Ok(Match::Unknown); } }
+    }
+    Ok(if tests.matches(&pairs) { Match::Yes } else { Match::No })
 }
 
 /// Whether a predicate is about this label. More labels than a peer can send may be there, so only those are looked at.

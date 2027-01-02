@@ -21,6 +21,8 @@ const RECORD_BYTES: usize = 128;
 const POINT_BYTES: usize = 160;
 const PAIR_BYTES: usize = 48;
 const STRING_BYTES: usize = 24;
+/// Four 64-bit indices in each branch or leaf of the transient dictionary index.
+const NODE_BYTES: usize = 32;
 // The fewest bytes that one item of each list takes in a frame, and so what a count has to have left behind it.
 /// A length and the one byte that no string is without.
 const MIN_TEXT_BYTES: usize = 2;
@@ -410,6 +412,16 @@ fn get_count(data: &[u8], at: &mut usize, max: usize, item_bytes: usize) -> Resu
     Ok(count)
 }
 
+/// Exclude the minimum encoding of later siblings before a nested list can reserve
+/// against that input. Each successful read still advances the original cursor.
+fn before_tail(data: &[u8], later: usize, item_bytes: usize) -> Result<&[u8], WireError>
+    ensures { (head : _) → result ≡ Ok head → length head.now + later * item_bytes ≡ length data.now }
+{
+    let tail = later.checked_mul(item_bytes).ok_or(WireError::Overflow)?;
+    let end = data.len().checked_sub(tail).ok_or(WireError::Truncated)?;
+    data.get(0..end).ok_or(WireError::Truncated)
+}
+
 fn put_index(out: &mut Vec<u8>, dict: &Dictionary<'_>, text: &str, budget: &mut DecodeBudget) -> Result<(), WireError>
 {
     budget.charge_string(text.len())?;
@@ -525,12 +537,14 @@ fn min_point_bytes(kind: SeriesKind) -> usize
 
 fn get_points(data: &[u8], at: &mut usize, kind: SeriesKind, budget: &mut DecodeBudget) -> Result<SeriesPoints, WireError>
 {
-    let count = get_count(data, at, MAX_BATCH_SAMPLES, min_point_bytes(kind))?;
+    let minimum = min_point_bytes(kind);
+    let count = get_count(data, at, MAX_BATCH_SAMPLES, minimum)?;
     budget.points(count)?;
     let mut points = SeriesPoints::new(kind);
     points.reserve_exact(count)?;
     let mut last = None;
-    for _ in 0..count {
+    for later in (0..count).rev() {
+        let data = before_tail(data, later, minimum)?;
         let timestamp_ms = get_time(data, at, last)?;
         let start_ms = if kind.is_cumulative() {
             match get_byte(data, at)? {
@@ -617,8 +631,9 @@ fn get_groups(data: &[u8], at: &mut usize, names: &mut Names<'_>, budget: &mut D
     let mut index: Vec<crate::batch::GroupIndex> = Vec::new();
     groups.try_reserve_exact(count).map_err(|_| WireError::Allocation)?;
     index.try_reserve_exact(count).map_err(|_| WireError::Allocation)?;
-    for _ in 0..count {
-        let group = get_group(data, at, names, budget)?;
+    for later in (0..count).rev() {
+        let head = before_tail(data, later, MIN_RECORD_BYTES)?;
+        let group = get_group(head, at, names, budget)?;
         let Err(at) = crate::batch::find_group(&groups, &index, &group.scope, &group.name, &group.labels, group.kind) else {
             return Err(WireError::NonCanonical);
         };
@@ -645,8 +660,9 @@ fn get_events(data: &[u8], at: &mut usize, names: &mut Names<'_>, budget: &mut D
     budget.charge_vector(count, RECORD_BYTES)?;
     let mut events: Vec<Event> = Vec::new();
     events.try_reserve_exact(count).map_err(|_| WireError::Allocation)?;
-    for _ in 0..count {
-        let event = get_event(data, at, names, budget)?;
+    for later in (0..count).rev() {
+        let head = before_tail(data, later, MIN_RECORD_BYTES)?;
+        let event = get_event(head, at, names, budget)?;
         events.try_push(event).map_err(|_| WireError::Allocation)?;
     }
     Ok(events)
@@ -668,14 +684,23 @@ fn get_dictionary<'a>(data: &'a [u8], at: &mut usize, budget: &mut DecodeBudget)
 {
     let count = get_count(data, at, MAX_DICTIONARY_ENTRIES, MIN_TEXT_BYTES)?;
     budget.charge_vector(count, STRING_BYTES)?;
+    // One leaf per entry and a branch per split. The index only overlaps the
+    // dictionary (at most one frame of text), never the decoded records.
+    let nodes = count.checked_mul(2).ok_or(WireError::Overflow)?.saturating_sub(1);
+    let before = budget.used;
+    budget.charge_vector(nodes, NODE_BYTES)?;
+    let scratch = budget.used.checked_sub(before).ok_or(WireError::Overflow)?;
     let mut dict = Dictionary::new();
+    dict.reserve(count, nodes)?;
     for _ in 0..count {
         let text = get_text(data, at, MAX_SCOPE_BYTES, budget)?;
         // The index reads a NUL as the end of a string, and no field of a record may have any control character.
         if !valid_text(text, MAX_SCOPE_BYTES) { return Err(WireError::Invalid); }
         dict.add(text)?;
     }
-    Ok(Names { texts: dict.into_values(), used: 0 })
+    let texts = dict.into_values();
+    budget.used = budget.used.checked_sub(scratch).ok_or(WireError::Overflow)?;
+    Ok(Names { texts, used: 0 })
 }
 
 pub(crate) fn encode_batch(batch: &Batch) -> Result<Vec<u8>, WireError>

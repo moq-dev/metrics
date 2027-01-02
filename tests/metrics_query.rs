@@ -67,6 +67,23 @@ fn encoded(query: &str) -> Vec<u8> {
 }
 
 #[test]
+fn track_length_is_checked_before_encoding_and_before_copying_the_name() {
+    let events = |len| parse(&format!("events('{}')", "a".repeat(len))).unwrap();
+    let too_long = events(1024 - "/.metrics/q/".len() + 1);
+    let result = alloc::needs_no_memory(|| name_plan(&too_long));
+    assert_eq!(result, Err(QueryError::Limit));
+
+    let extra = name_plan(&events(1)).unwrap().len() - 1;
+    let full = events(1024 - extra);
+    assert_eq!(name_plan(&full).unwrap().len(), 1024);
+    let over = events(1025 - extra);
+    // The encoded suffix is the same for each prefix. A longer prefix must never be copied.
+    let (error, held) = alloc::peak(|| name_plan(&over).err());
+    assert_eq!(error, Some(QueryError::Limit));
+    assert!(held < (1025 - extra) as i64);
+}
+
+#[test]
 fn v3_vectors_round_trip_and_track_scope() {
     let g = grant();
     for line in include_str!("metrics_query_vectors.txt").lines() {

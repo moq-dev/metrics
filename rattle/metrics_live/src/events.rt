@@ -5,22 +5,23 @@ ghost { from Rattle.metrics_query.specs use boundary_prefix };
 ghost { use Rattle.metrics_core.types as core_types };
 
 use metrics_core::DataQuality;
-use metrics_query::{AuthorizedPlan, QueryError, QueryKind};
+use metrics_query::{AuthorizedPlan, QueryError, QueryKind, ScopeKind};
 use metrics_ring::{EventKey, HotRing, IngestDelta};
 use metrics_ring::seed::SeededState;
 use metrics_wire::model::{Event, Label, Labels, WireError};
 use crate::group::own;
 use crate::limits::LiveConfig;
 use crate::log::{EventLog, Identity};
+use crate::order::Order;
 use crate::route::Named;
 use crate::tally::Tally;
-use crate::view::drops;
+use crate::view::{drops, next_below};
 
 #[derive(Drop)]
 pub struct EventView {
     log: EventLog,
     counts: Option<Tally>,
-    /// All events up to here were looked at.
+    /// All selected events up to here were looked at.
     looked: u64,
     now_ms: u64,
     dropped_ms: Option<u64>,
@@ -91,19 +92,52 @@ impl EventView {
     }
 
     fn look(&mut self, ring: &HotRing, plan: &AuthorizedPlan, seeds: &SeededState, is_count: bool) -> Result<(), QueryError> {
-        // A retry may come after earlier identities were trimmed. Commit the cursor after each
-        // successful take, in ring order across all prefixes, so those events cannot count twice.
-        let mut at = ring.oldest_event();
-        for _ in 0..ring.event_count() {
-            let Some(key) = at else { break; };
-            let cursor = ring.event_cursor(key).ok_or(QueryError::Invalid)?;
-            if cursor > self.looked {
-                self.take(ring, plan, seeds, key, cursor, is_count)?;
-                self.looked = cursor;
+        let Some(top) = ring.find_prefix(plan.scope().prefix()) else { return Ok(()); };
+        let kind = plan.scope().kind;
+        if kind == ScopeKind::Overflow { return Ok(()); }
+        if kind == ScopeKind::Exact {
+            let mut at = ring.first_event(top);
+            for _ in 0..ring.event_count() {
+                let Some(key) = at else { break; };
+                let cursor = ring.event_cursor(key).ok_or(QueryError::Invalid)?;
+                self.visit(ring, plan, seeds, key, cursor, is_count)?;
+                at = ring.next_event(key);
             }
-            self.log.is_here(cursor);
-            at = ring.newer_event(key);
+            return Ok(());
         }
+
+        // Merge the cursor-ordered lists with one head per nonempty selected
+        // prefix. Removing a head frees its arena slot for that list's successor.
+        let mut heads = Order::new(seeds.prefix(6, ""));
+        let mut at = if kind == ScopeKind::Direct { ring.first_child(top) } else { Some(top) };
+        for _ in 0..ring.prefix_count() {
+            let Some(prefix) = at else { break; };
+            if let Some(key) = ring.first_event(prefix) {
+                let cursor = ring.event_cursor(key).ok_or(QueryError::Invalid)?;
+                if !heads.insert(cursor, key) { return Err(QueryError::Allocation); }
+            }
+            at = next_below(ring, top, prefix, kind);
+        }
+        for _ in 0..ring.event_count() {
+            let Some(first) = heads.after(None) else { break; };
+            let (cursor, key) = heads.remove_at(first).ok_or(QueryError::Invalid)?;
+            self.visit(ring, plan, seeds, key, cursor, is_count)?;
+            if let Some(next) = ring.next_event(key) {
+                let cursor = ring.event_cursor(next).ok_or(QueryError::Invalid)?;
+                if !heads.insert(cursor, next) { return Err(QueryError::Allocation); }
+            }
+        }
+        Ok(())
+    }
+
+    fn visit(&mut self, ring: &HotRing, plan: &AuthorizedPlan, seeds: &SeededState, key: EventKey, cursor: u64, is_count: bool) -> Result<(), QueryError> {
+        // A retry may come after earlier identities were trimmed. Commit only a
+        // successful take, in cursor order, so no event counts twice.
+        if cursor > self.looked {
+            self.take(ring, plan, seeds, key, cursor, is_count)?;
+            self.looked = cursor;
+        }
+        self.log.is_here(cursor);
         Ok(())
     }
 

@@ -195,70 +195,76 @@ fn has_bit(bytes: &[u8], masks_at: usize, word: usize, bit: usize) -> bool {
     number_at(bytes, at).map_or(false, |word| word >> (bit % 64) as u32 & 1 == 1)
 }
 
+impl Layout {
+    fn end_of(&self, bytes: &[u8], string: usize) -> Option<usize> { size_at(bytes, after(self.ends_at, string, 4)?) }
+
+    fn string<'a>(&self, bytes: &'a [u8], index: usize) -> Option<&'a str> {
+        if index >= self.strings { return None; }
+        let start = match index.checked_sub(1) { Some(before) => self.end_of(bytes, before)?, None => 0 };
+        let text = bytes.get(self.text_at.checked_add(start)?..self.text_at.checked_add(self.end_of(bytes, index)?)?)?;
+        std::str::from_utf8(text).ok()
+    }
+
+    /// Every string is text, and all of the table is some string's. The padding is zero.
+    fn has_text(&self, bytes: &[u8]) -> Option<()> {
+        for index in 0..self.strings { self.string(bytes, index)?; }
+        let end = match self.strings.checked_sub(1) { Some(last) => self.end_of(bytes, last)?, None => 0 };
+        if end != self.text { return None; }
+        for at in after(self.ends_at, self.strings, 4)?..self.masks_at { if *bytes.get(at)? != 0 { return None; } }
+        Some(())
+    }
+
+    /// Bits past the last one of a mask are zero.
+    fn has_mask(&self, bytes: &[u8], word: usize, bits: usize) -> Option<()> {
+        for bit in bits..words(bits).saturating_mul(64) { if has_bit(bytes, self.masks_at, word, bit) { return None; } }
+        Some(())
+    }
+
+    fn has_groups(&self, bytes: &[u8]) -> Option<()> {
+        self.has_mask(bytes, 0, self.rows)?;
+        self.has_mask(bytes, words(self.rows), self.strings)?;
+        for row in 0..self.rows {
+            let bits = number_at(bytes, after(self.numbers_at, row, 8)?)?;
+            if has_bit(bytes, self.masks_at, 0, row) { Finite::from_bits(bits)?; } else if bits != 0 { return None; }
+        }
+        for index in 0..self.strings {
+            if self.is_folded_at(bytes, index) && !self.string(bytes, index)?.is_empty() { return None; }
+        }
+        Some(())
+    }
+
+    fn has_events(&self, bytes: &[u8]) -> Option<()> {
+        let mut strings = 0usize;
+        for row in 0..self.rows {
+            if self.event_count_at(bytes, row, 0)? as usize != strings { return None; }
+            let pairs = (self.event_count_at(bytes, row, 1)? as usize).checked_add(self.event_count_at(bytes, row, 2)? as usize)?;
+            strings = strings.checked_add(2)?.checked_add(pairs.checked_mul(2)?)?;
+        }
+        if strings == self.strings { Some(()) } else { None }
+    }
+
+    fn is_folded_at(&self, bytes: &[u8], index: usize) -> bool { has_bit(bytes, self.masks_at, words(self.rows), index) }
+
+    fn event_count_at(&self, bytes: &[u8], row: usize, column: usize) -> Option<u32> {
+        count_at(bytes, after(self.ids_at, row.checked_mul(EVENT_COUNTS)?.checked_add(column)?, 4)?)
+    }
+}
+
 impl Frame {
     /// Nothing for bytes that no view writes, in time that grows with their number.
     pub fn decode(bytes: &[u8]) -> Result<Frame, QueryError> {
         let Some(meta) = meta_of(bytes) else { return Err(QueryError::Invalid); };
         let Some(layout) = layout_of(bytes, &meta) else { return Err(QueryError::Invalid); };
+        layout.has_text(bytes).ok_or(QueryError::Invalid)?;
+        match meta.kind {
+            FrameKind::Groups => layout.has_groups(bytes),
+            FrameKind::Events => layout.has_events(bytes),
+        }.ok_or(QueryError::Invalid)?;
         let mut owned = Vec::new();
         owned.try_reserve_exact(bytes.len()).map_err(|_| QueryError::Allocation)?;
         owned.try_extend_from_slice(bytes).map_err(|_| QueryError::Allocation)?;
-        let frame = Frame { bytes: owned, meta, layout };
-        let is_valid = frame.has_text().is_some() && match meta.kind {
-            FrameKind::Groups => frame.has_groups().is_some(),
-            FrameKind::Events => frame.has_events().is_some(),
-        };
-        if is_valid { Ok(frame) } else { Err(QueryError::Invalid) }
+        Ok(Frame { bytes: owned, meta, layout })
     }
-
-    fn end_of(&self, string: usize) -> Option<usize> { size_at(&self.bytes, after(self.layout.ends_at, string, 4)?) }
-
-    fn string(&self, index: usize) -> Option<&str> {
-        if index >= self.layout.strings { return None; }
-        let start = match index.checked_sub(1) { Some(before) => self.end_of(before)?, None => 0 };
-        let text = self.bytes.get(self.layout.text_at.checked_add(start)?..self.layout.text_at.checked_add(self.end_of(index)?)?)?;
-        std::str::from_utf8(text).ok()
-    }
-
-    /// Every string is text, and all of the table is some string's. The padding is zero.
-    fn has_text(&self) -> Option<()> {
-        for index in 0..self.layout.strings { self.string(index)?; }
-        let end = match self.layout.strings.checked_sub(1) { Some(last) => self.end_of(last)?, None => 0 };
-        if end != self.layout.text { return None; }
-        for at in after(self.layout.ends_at, self.layout.strings, 4)?..self.layout.masks_at { if *self.bytes.get(at)? != 0 { return None; } }
-        Some(())
-    }
-
-    /// Bits past the last one of a mask are zero.
-    fn has_mask(&self, word: usize, bits: usize) -> Option<()> {
-        for bit in bits..words(bits).saturating_mul(64) { if has_bit(&self.bytes, self.layout.masks_at, word, bit) { return None; } }
-        Some(())
-    }
-
-    fn has_groups(&self) -> Option<()> {
-        self.has_mask(0, self.layout.rows)?;
-        self.has_mask(words(self.layout.rows), self.layout.strings)?;
-        for row in 0..self.layout.rows {
-            let bits = number_at(&self.bytes, after(self.layout.numbers_at, row, 8)?)?;
-            if has_bit(&self.bytes, self.layout.masks_at, 0, row) { Finite::from_bits(bits)?; } else if bits != 0 { return None; }
-        }
-        for index in 0..self.layout.strings {
-            if self.is_folded_at(index) && !self.string(index)?.is_empty() { return None; }
-        }
-        Some(())
-    }
-
-    fn has_events(&self) -> Option<()> {
-        let mut strings = 0usize;
-        for row in 0..self.layout.rows {
-            if self.event_count_at(row, 0)? as usize != strings { return None; }
-            let pairs = (self.event_count_at(row, 1)? as usize).checked_add(self.event_count_at(row, 2)? as usize)?;
-            strings = strings.checked_add(2)?.checked_add(pairs.checked_mul(2)?)?;
-        }
-        if strings == self.layout.strings { Some(()) } else { None }
-    }
-
-    fn is_folded_at(&self, index: usize) -> bool { has_bit(&self.bytes, self.layout.masks_at, words(self.layout.rows), index) }
 
     pub fn meta(&self) -> Meta { self.meta }
     /// The validated flat-buffer offsets, exported for zero-copy consumers.
@@ -301,10 +307,10 @@ impl Frame {
     /// The value of a group key, which is empty for a label that the group doesn't have. Nothing for a folded one.
     pub fn row_key(&self, row: u32, column: u32) -> Option<&str> {
         let place = self.place(row, column)?;
-        if self.is_folded_at(place) { None } else { self.string(place) }
+        if self.layout.is_folded_at(&self.bytes, place) { None } else { self.layout.string(&self.bytes, place) }
     }
 
-    pub fn row_key_folded(&self, row: u32, column: u32) -> Option<bool> { Some(self.is_folded_at(self.place(row, column)?)) }
+    pub fn row_key_folded(&self, row: u32, column: u32) -> Option<bool> { Some(self.layout.is_folded_at(&self.bytes, self.place(row, column)?)) }
 
     /// Groups to forget, before the rows are read.
     pub fn removed_id(&self, index: u32) -> Option<u32> {
@@ -319,11 +325,11 @@ impl Frame {
 
     fn event_count_at(&self, row: usize, column: usize) -> Option<u32> {
         if self.meta.kind != FrameKind::Events || row >= self.layout.rows { return None; }
-        count_at(&self.bytes, after(self.layout.ids_at, row.checked_mul(EVENT_COUNTS)?.checked_add(column)?, 4)?)
+        self.layout.event_count_at(&self.bytes, row, column)
     }
 
     fn event_string(&self, row: u32, offset: usize) -> Option<&str> {
-        self.string((self.event_count_at(row as usize, 0)? as usize).checked_add(offset)?)
+        self.layout.string(&self.bytes, (self.event_count_at(row as usize, 0)? as usize).checked_add(offset)?)
     }
 
     /// Grows with each event of a ring, so a reader who gets one again knows it.

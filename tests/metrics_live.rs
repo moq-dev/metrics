@@ -2260,6 +2260,52 @@ fn event_rollup_backfill_allocates_only_for_identities() {
 }
 
 #[test]
+fn event_recovery_merges_only_selected_prefixes_in_cursor_order() {
+    let run = |query: &str, noise: u64, expected: &[u64]| {
+        let mut f = Fixture::new(
+            LimitsConfig {
+                max_deltas: 1,
+                ..roomy()
+            },
+            LiveConfig::new(),
+        );
+        let (id, mut reader) = f.view(query);
+        f.tick(0, id, &mut reader).unwrap();
+        for (seq, scope) in ["a/x", "a/y", "a", "a/x/deep", "a/y", "a/x"]
+            .into_iter()
+            .enumerate()
+        {
+            f.event(seq as u64 + 1, scope, "seen", &[]);
+        }
+        for seq in 0..noise {
+            f.event(seq + 7, "ab/x", "seen", &[("region", "other")]);
+        }
+        assert!(f.ring.is_lagged());
+        let before = alloc::allocations();
+        f.advance();
+        let allocations = alloc::allocations() - before;
+        reader.read(&f.engine.frame(id).unwrap());
+        assert_eq!(reader.quality, LAGGED);
+        let seqs: Vec<_> = reader.events.iter().map(|event| event.seq).collect();
+        assert_eq!(seqs, expected, "{query}");
+        allocations
+    };
+    for (query, expected) in [
+        ("events('a/x')", &[1, 6][..]),
+        ("events('a/*')", &[1, 2, 5, 6]),
+        ("events('a/**')", &[1, 2, 3, 4, 5, 6]),
+        ("events('overflow(a)')", &[]),
+        ("events('absent/**')", &[]),
+    ] {
+        assert_eq!(
+            run(query, 0, expected),
+            run(query, 256, expected),
+            "{query}"
+        );
+    }
+}
+
+#[test]
 fn recovery_commits_each_event_before_its_identity_can_be_trimmed() {
     let setup = || {
         let mut f = Fixture::new(
@@ -2524,6 +2570,9 @@ fn hostile_frames_and_scripts_are_the_same_everywhere() {
     for frame in &golden {
         let answer = frame_case(frame);
         assert_ne!(answer, 0);
+        let (error, refused) =
+            alloc::refuse(0, alloc::Refusal::Onward, || Frame::decode(frame).err());
+        assert_eq!((error, refused), (Some(QueryError::Allocation), 1));
         parity.add("frame", frame, &answer.to_string());
         for end in 0..frame.len() {
             assert_eq!(frame_case(&frame[..end]), 0, "cut off at {end}");
@@ -2535,6 +2584,11 @@ fn hostile_frames_and_scripts_are_the_same_everywhere() {
             mutate(rng, &frame)
         };
         let answer = frame_case(&frame);
+        if answer == 0 {
+            // Even a mutation past the header must fail before the frame is copied.
+            let error = alloc::needs_no_memory(|| Frame::decode(&frame).err());
+            assert_eq!(error, Some(QueryError::Invalid));
+        }
         // Whatever is taken has no byte that means nothing, so another frame reads otherwise.
         if answer != 0 && !golden.contains(&frame) {
             taken += 1;
@@ -2914,6 +2968,57 @@ fn a_tail_only_goes_on_from_a_seal_of_its_ring_and_is_its_own() {
     assert!(f.engine.unsubscribe(one) && !f.engine.unsubscribe(one));
     assert_eq!(f.engine.view_count(), 2);
     assert_eq!(f.engine.tail_frame(one).err(), invalid);
+}
+
+#[test]
+fn tails_report_own_drops_but_never_those_of_a_pruned_tenant() {
+    let mut f = Fixture::new(
+        LimitsConfig {
+            max_children_per_prefix: 1,
+            idle_ttl_ms: 10,
+            ..roomy()
+        },
+        LiveConfig::new(),
+    );
+    let a = [
+        f.tail("metrics('a/**', 'load') | raw | sum"),
+        f.tail("events('a/new')"),
+    ];
+    let b = [
+        f.tail("metrics('b/new', 'load') | raw | sum"),
+        f.tail("events('b/**')"),
+    ];
+    f.gauge("a/old", "load", &[], 1.0);
+    f.gauge("a/new", "load", &[], 2.0);
+    f.event(1, "a/new", "seen", &[]);
+    for id in a {
+        assert_eq!(
+            read_tail(&f.follow(0, id)).1,
+            BTreeMap::from([("a".into(), SHED)])
+        );
+    }
+
+    f.now += 11;
+    f.sweep();
+    assert!(f.ring.find_prefix("a").is_none());
+    let root = f.ring.root_prefix().unwrap();
+    assert_eq!(f.ring.last_cardinality_drop_ms(root), Some(NOW));
+    assert_eq!(f.ring.last_event_drop_ms(root), Some(NOW));
+    f.gauge("b/old", "load", &[], 1.0);
+    for id in b {
+        assert_eq!(read_tail(&f.follow(0, id)).1, BTreeMap::new());
+    }
+
+    f.now += 1000;
+    f.gauge("b/old", "load", &[], 1.0);
+    f.gauge("b/new", "load", &[], 2.0);
+    f.event(2, "b/new", "seen", &[]);
+    for id in b {
+        assert_eq!(
+            read_tail(&f.follow(0, id)).1,
+            BTreeMap::from([("b".into(), SHED)])
+        );
+    }
 }
 
 #[test]

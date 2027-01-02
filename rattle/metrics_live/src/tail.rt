@@ -17,7 +17,7 @@ use crate::group::own;
 use crate::order::Order;
 use crate::spec::Spec;
 use crate::route::{Standing, parts};
-use crate::view::{IGNORED, Index, NEW, nearest, next_below, standing};
+use crate::view::{DropPrefixes, IGNORED, Index, NEW, nearest, next_below, standing};
 
 #[derive(Drop)]
 pub enum TailValue {
@@ -225,7 +225,7 @@ fn read(ring: &HotRing, key: SeriesKey, cursor: u64) -> Result<Option<TailPoint>
 }
 
 /// The prefixes that may have something of the plan, and whether each is one that the plan is about. The others are above
-/// it, where overflow and marks may be of its scopes.
+/// it, where overflow may be of its scopes.
 fn places(ring: &HotRing, plan: &AuthorizedPlan) -> Result<Vec<(PrefixKey, bool)>, QueryError> {
     let mut out = Vec::new();
     let Some(top) = nearest(ring, plan.scope().prefix()) else { return Ok(out); };
@@ -433,10 +433,12 @@ impl TailView {
 
     /// Says that all up to a cursor is fixed and was applied, and looks for what the ring refused since the last time.
     pub fn advance(&mut self, ring: &HotRing, plan: &AuthorizedPlan, fixed: u64) -> Result<(), QueryError> {
-        for (prefix, _) in places(ring, plan)? {
+        let mut prefixes = DropPrefixes::new(ring, plan).ok_or(QueryError::Invalid)?;
+        for _ in 0..ring.prefix_count() {
+            let Some(prefix) = prefixes.next(ring) else { break; };
             let dropped = if self.spec.is_some() { ring.last_cardinality_drop_ms(prefix) } else { ring.last_event_drop_ms(prefix) };
             if dropped.map_or(true, |dropped| dropped < self.noted_ms) { continue; }
-            self.mark(plan, own(ring.prefix_scope(prefix).unwrap_or(""))?, DataQuality::CARDINALITY_SHED)?;
+            self.mark(plan, own(ring.prefix_scope(prefix).ok_or(QueryError::Invalid)?)?, DataQuality::CARDINALITY_SHED)?;
         }
         self.noted_ms = self.now_ms;
         self.fixed = self.fixed.max(fixed);

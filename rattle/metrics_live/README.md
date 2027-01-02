@@ -17,6 +17,8 @@ Generated Rust and JavaScript use `subscribe_query`, which takes the text of a q
 
 The [evaluator](src/evaluator.rt), the [event log](src/log.rt) and the [tally of event counts](src/tally.rt) know nothing of a ring. [`metrics_serve`](../metrics_serve/README.md) feeds them from stored history, so its groups say what a view says.
 
+Event views backfill and recover from the ring's list for each selected prefix. An exact view follows one list. Direct and recursive views merge those lists in cursor order, keeping one head per nonempty list. They advance the cursor after each successful event so a retry can resume even if the log trimmed earlier identities.
+
 ## Tails
 
 A reader that has everything up to a cursor goes on with a tail. [`metrics_store`](../metrics_store/README.md) uses one after it read the history of a range.
@@ -66,7 +68,7 @@ Every frame has the `DataQuality` of its values.
 
 ## Frames
 
-A frame is one buffer that a reader checks once, with `Frame::decode`, and then reads in place. All numbers are little-endian. Offsets are from the start of the frame, and columns follow each other in this order without gaps.
+A reader calls `Frame::decode` to check the header, text, masks and rows on the borrowed buffer. It copies only a valid frame, then reads the copy in place. All numbers are little-endian. Offsets are from the start of the frame, and columns follow each other in this order without gaps.
 
 | Bytes | Field |
 | --- | --- |
@@ -117,6 +119,7 @@ Sums, counts and merged buckets take values out again in constant time. Extrema,
 | A view says what a scan of the whole ring says: rows, values, order, quality flags and counts. | **Tested** in [Rust](../../tests/metrics_live.rs) with an evaluator of its own over random queries and traffic: resets, late and early samples, `EndOfSeries`, silence, evicted series, overflow, mixed kinds and a queue that overflows. No theorem says it. |
 | Its values have the same bits as those of a view that is made now. | **Tested** in Rust over the same traffic, and for sums near the limits of binary64. No theorem says it. |
 | Leaders and holders of an extremum that fall, end or go silent are replaced at once. | **Tested** in Rust. |
+| A tally with pending counts never returns the idle sentinel. | **Proven** by the postconditions of [`has_news` and `idle_until`](src/tally.rt). |
 | Each event comes once, also after lost changes and for an emitter that starts over, and is in one step of a count. | **Tested** in Rust. No theorem says it. |
 | A refused allocation leaves `subscribe` and `frame` without effect. In `advance` it costs a view one rebuild, after which it says what it would have said. | **Tested** in Rust by refusing each allocation in turn, once and from then on. No theorem says it. |
 | `Frame::decode` takes every frame of the engine and no part of one, and reading what it takes never fails. | **Tested** in Rust with every prefix of frames of each shape, and seeded mutations. That it never panics is proven. |

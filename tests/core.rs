@@ -94,7 +94,8 @@ fn validation_counts_segments_and_bytes_not_escaped_slashes() {
         Scope::parse(&"a".repeat(4097)),
         Err(CoreError::Invalid)
     ));
-    assert!(Scope::parse(&["a"; 32].join("/")).is_ok());
+    assert_eq!(Scope::parse(&["a"; 32].join("/")).unwrap().depth(), 32);
+    assert_eq!(Scope::parse(r"a\/b/c\\/d").unwrap().depth(), 3);
     assert!(matches!(
         Scope::parse(&["a"; 33].join("/")),
         Err(CoreError::Invalid)

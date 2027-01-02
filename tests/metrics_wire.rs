@@ -561,11 +561,11 @@ fn hostile_frames_are_refused_or_read_back_the_same() {
     parity.write();
 }
 
-/// The end marker of a delta histogram is the densest: a point of 136 for two bytes. Until the frame turns out to be too
-/// short, the groups may have claimed the same bytes, with 128 and an index of 8 for at least six. Other frames can cost
-/// more by reusing a long string many times, up to the 2 MiB of `DecodeBudget`.
+/// A delta histogram end marker takes 136 heap bytes for two on the wire. Later
+/// groups, events and points keep their own minimum bytes even on truncation.
+/// Repeated references to long strings can cost more, up to the decoded budget.
 const FRAME_HEAP: fuzz::HeapLimit = fuzz::HeapLimit {
-    per_byte: 136 / 2 + (128usize + 8).div_ceil(6),
+    per_byte: 136 / 2,
     fixed: 0,
 };
 
@@ -613,7 +613,13 @@ fn the_densest_frames_fit_the_heap_limit() {
         assert_eq!(rest[0], 1);
         let claimed = fuzz::varint((rest.len() as u64 - 1) / 6);
         let hostile = [head, &claimed, &rest[1..]].concat();
-        let read = FRAME_HEAP.check(hostile.len(), || Batch::decode(&hostile));
+        // Six bytes per claimed group leave too little for the nested
+        // histogram list. Only the groups and their index (128 + 8) fit.
+        let reservation = fuzz::HeapLimit {
+            per_byte: (128usize + 8).div_ceil(6),
+            fixed: 0,
+        };
+        let read = reservation.check(hostile.len(), || Batch::decode(&hostile));
         assert!(read.is_err() || claimed == [1]);
         [points, groups, events].into_iter().for_each(check);
         if count <= 64 {

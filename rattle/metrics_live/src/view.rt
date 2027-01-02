@@ -239,29 +239,54 @@ fn has_end(ring: &HotRing, key: SeriesKey, ended_ms: u64) -> bool {
     false
 }
 
-/// A refusal may have been stamped before the selected child existed. Include its ancestors
-/// within the tenant. The root also collects watermarks from unrelated, pruned tenants.
+/// A refusal may have been stamped before a selected child existed. Walk the
+/// selected subtree, then its ancestors strictly below the shared root. Keep
+/// individual prefixes for tails, which attach each mark to its original scope.
+#[derive(Drop)]
+pub(crate) struct DropPrefixes {
+    top: PrefixKey,
+    root: Option<PrefixKey>,
+    at: Option<PrefixKey>,
+    below: bool,
+    kind: ScopeKind,
+}
+
+impl DropPrefixes {
+    pub(crate) fn new(ring: &HotRing, plan: &AuthorizedPlan) -> Option<DropPrefixes> {
+        let scope = plan.scope();
+        let top = nearest(ring, scope.prefix())?;
+        Some(DropPrefixes {
+            top, root: ring.root_prefix(), at: Some(top),
+            below: ring.prefix_scope(top) == Some(scope.prefix()), kind: scope.kind,
+        })
+    }
+
+    pub(crate) fn next(&mut self, ring: &HotRing) -> Option<PrefixKey> {
+        let prefix = self.at?;
+        // The root collects watermarks from unrelated, pruned tenants.
+        if Some(prefix) == self.root { return None; }
+        if self.below {
+            self.at = next_below(ring, self.top, prefix, self.kind);
+            if self.at.is_none() {
+                self.below = false;
+                self.at = ring.prefix_parent(self.top);
+            }
+        } else { self.at = ring.prefix_parent(prefix); }
+        Some(prefix)
+    }
+}
+
 pub(crate) fn drops(ring: &HotRing, plan: &AuthorizedPlan, events: bool) -> (Option<u64>, u64) {
-    let Some(top) = nearest(ring, plan.scope().prefix()) else { return (None, 0); };
-    let root = ring.root_prefix();
+    let Some(mut prefixes) = DropPrefixes::new(ring, plan) else { return (None, 0); };
     let mut latest: Option<u64> = None;
     let mut seq = 0u64;
-    let mut at = Some(top);
-    let mut below = ring.prefix_scope(top) == Some(plan.scope().prefix());
     for _ in 0..ring.prefix_count() {
-        let Some(prefix) = at else { break; };
-        if Some(prefix) == root { break; }
+        let Some(prefix) = prefixes.next(ring) else { break; };
         let last = if events {
             seq = seq.max(ring.last_event_drop_seq(prefix));
             ring.last_event_drop_ms(prefix)
         } else { ring.last_cardinality_drop_ms(prefix) };
         if let Some(time) = last { latest = Some(latest.map_or(time, |old| old.max(time))); }
-        if below {
-            at = next_below(ring, top, prefix, plan.scope().kind);
-            if at.is_some() { continue; }
-            below = false;
-            at = ring.prefix_parent(top);
-        } else { at = ring.prefix_parent(prefix); }
     }
     (latest, seq)
 }
